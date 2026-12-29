@@ -1567,6 +1567,131 @@ fn moving_a_retained_layer_composites_its_raster_without_reemitting_content() {
 }
 
 #[test]
+fn stopped_retained_layer_repaints_full_panel_on_both_buffers() {
+    use std::sync::atomic::Ordering;
+    let (device, queue) = headless_device();
+    let format = wgpu::TextureFormat::Rgba8Unorm;
+    let scale = 1.25_f32;
+    let extent = [600u32, 400];
+    let panel_size = Rect::new(0.0, 0.0, 160.0, 120.0);
+    let popup_rect = Rect::new(300.0, 40.0, 140.0, 120.0);
+
+    for with_elevated in [false, true] {
+        let mut renderer = UiRenderer::new(&device, &queue, format, SurfaceColorSpace::Srgb, None);
+        let node = TestColorNode::default();
+        let content_renders = node.direct_calls.clone();
+        renderer.register_custom_node(*TEST_CUSTOM_NODE, Box::new(node));
+        let mut driver = CompositorDriver::new(&device, &queue, renderer);
+        let base_targets = [create_target(&device, extent), create_target(&device, extent)];
+        let elev_targets = [create_target(&device, extent), create_target(&device, extent)];
+
+        let build = |offset: [f32; 2], revision: u64, indicator: [f32; 4], dirty: Vec<Rect>, full: bool| {
+            let mut transforms = TransformTree::new();
+            let panel = transforms.push(Some(TransformId::ROOT), offset, [1.0, 1.0]);
+            transforms.resolve();
+            let mut list = DisplayList::new(Size::new(extent[0] as f32 / scale, extent[1] as f32 / scale), scale);
+            list.push(DrawCmd::QuadSdf {
+                rect: panel_size, radii: Radii::uniform(10.0), shape: ShapeKind::Squircle,
+                fill: [0.2, 0.22, 0.25, 1.0], border_color: [0.0; 4], border_width: 0.0,
+                transform: panel, clip: None, effect: EffectId::ROOT,
+            });
+            list.push(DrawCmd::QuadSdf {
+                rect: Rect::new(10.0, 12.0, 40.0, 40.0), radii: Radii::ZERO, shape: ShapeKind::Squircle,
+                fill: [0.95, 0.25, 0.2, 1.0], border_color: [0.0; 4], border_width: 0.0,
+                transform: panel, clip: None, effect: EffectId::ROOT,
+            });
+            list.push(DrawCmd::Custom(CustomDraw {
+                node: *TEST_CUSTOM_NODE, rect: Rect::new(12.0, 64.0, 36.0, 36.0), cache_key: None, cache_group: 0,
+                params: CustomParams::encode(&TestColorParams { rgb: [0.25, 0.65, 0.85] }), extra: None,
+                transform: panel, clip: None, effect: EffectId::ROOT,
+            }));
+            list.push(DrawCmd::QuadSdf {
+                rect: Rect::new(120.0, 88.0, 24.0, 20.0), radii: Radii::ZERO, shape: ShapeKind::Squircle,
+                fill: indicator, border_color: [0.0; 4], border_width: 0.0,
+                transform: panel, clip: None, effect: EffectId::ROOT,
+            });
+            list.layers.push(RetainedLayer {
+                id: 1, revision, start: 0, end: 4, transform: panel, clip: None, effect: EffectId::ROOT, reserved_elevated: false,
+            });
+            if with_elevated {
+                let start = list.commands.len();
+                list.push(DrawCmd::Popover {
+                    outline: ctk_scene::PopupOutline { rect: popup_rect, radius: 12.0, shape: ShapeKind::Squircle, pointer: None },
+                    background_clip: ctk_scene::BackgroundClip::BorderBox,
+                    fill: [0.18, 0.18, 0.2, 0.85], border_color: [1.0, 1.0, 1.0, 0.12], border_width: 1.0,
+                    glass: Some(GlassMode::ElevatedBlur), contrast: None, transform: TransformId::ROOT, clip: None, effect: EffectId::ROOT,
+                });
+                list.layers.push(RetainedLayer {
+                    id: 2, revision: 1, start, end: list.commands.len(),
+                    transform: TransformId::ROOT, clip: None, effect: EffectId::ROOT, reserved_elevated: true,
+                });
+            }
+            let mut tx = SceneTransaction { transforms, ..empty_tx(list, ClipTree::new()) };
+            tx.dirty_rects = dirty;
+            tx.full_redraw = full;
+            tx
+        };
+
+        let mut step = 0usize;
+        let mut present = |tx: &SceneTransaction| {
+            let slot = step % 2;
+            let age = if step < 2 { 0 } else { 2 };
+            let fresh = if with_elevated && step < 2 { 1u8 } else { 0u8 };
+            let before = content_renders.load(Ordering::Relaxed);
+            let elev: &[_] = if with_elevated { std::slice::from_ref(&elev_targets[slot].1) } else { &[] };
+            let out = driver.render_layers(&device, &queue, slot, &base_targets[slot].1, elev, fresh, extent, age, Some(tx));
+            step += 1;
+            (out, content_renders.load(Ordering::Relaxed) - before)
+        };
+
+        let panel_rect = |o: [f32; 2]| panel_size.translate(o[0], o[1]);
+        let col_a = [0.2, 0.8, 0.3, 1.0];
+        let col_b = [0.95, 0.85, 0.15, 1.0];
+
+        let _ = present(&build([40.0, 30.0], 1, col_a, Vec::new(), true));
+        let _ = present(&build([41.4, 30.0], 1, col_a, Vec::new(), true));
+        let (_, bake_renders) = present(&build([43.0, 30.0], 1, col_a, vec![panel_rect([41.4, 30.0]).union(panel_rect([43.0, 30.0]))], false));
+        assert_eq!(bake_renders, 1, "moving panel bakes its raster once (elevated={with_elevated})");
+        let (o_reuse1, reuse1_renders) = present(&build([43.4, 30.0], 1, col_a, vec![panel_rect([43.0, 30.0]).union(panel_rect([43.4, 30.0]))], false));
+        assert_eq!(reuse1_renders, 0, "moving panel reuses its raster (elevated={with_elevated})");
+        let (o_reuse2, reuse2_renders) = present(&build([44.0, 30.0], 1, col_a, vec![panel_rect([43.4, 30.0]).union(panel_rect([44.0, 30.0]))], false));
+        assert_eq!(reuse2_renders, 0, "moving panel keeps reusing its raster (elevated={with_elevated})");
+        assert!(!o_reuse1.profile.full_redraw && !o_reuse2.profile.full_redraw);
+        let expected_move = panel_rect([43.4, 30.0]).union(panel_rect([44.0, 30.0])).to_pixel_rect(scale, extent).align_16(extent);
+        assert_eq!(o_reuse2.profile.present_damage, vec![expected_move],
+            "steady motion must not widen damage beyond moved panel (elevated={with_elevated})");
+
+        let final_panel = panel_rect([44.0, 30.0]);
+        let (o_stop, stop_renders) = present(&build([44.0, 30.0], 2, col_b, vec![final_panel], false));
+        assert_eq!(stop_renders, 1, "stopped panel draws content directly again (elevated={with_elevated})");
+        assert!(!o_stop.profile.full_redraw);
+
+        let _ = present(&build([44.0, 30.0], 2, col_b, Vec::new(), false));
+
+        let (ref_base, ref_base_view) = create_target(&device, extent);
+        let (ref_elev, ref_elev_view) = create_target(&device, extent);
+        let mut ref_renderer = UiRenderer::new(&device, &queue, format, SurfaceColorSpace::Srgb, None);
+        ref_renderer.register_custom_node(*TEST_CUSTOM_NODE, Box::new(TestColorNode::default()));
+        let mut ref_driver = CompositorDriver::new(&device, &queue, ref_renderer);
+        let ref_elevs: &[_] = if with_elevated { std::slice::from_ref(&ref_elev_view) } else { &[] };
+        ref_driver.render_layers(&device, &queue, 0, &ref_base_view, ref_elevs, u8::from(with_elevated), extent, 0, Some(&build([44.0, 30.0], 2, col_b, Vec::new(), true)));
+        let ref_px = readback_rgba8(&device, &queue, &ref_base, extent);
+        let _ = ref_elev;
+
+        for (slot, (tex, _)) in base_targets.iter().enumerate() {
+            let got = readback_rgba8(&device, &queue, tex, extent);
+            let diffs = got.as_chunks::<4>().0.iter().zip(ref_px.as_chunks::<4>().0).filter(|(a, b)| a != b).count();
+            assert_eq!(diffs, 0, "target {slot} must match full redraw pixel by pixel (elevated={with_elevated})");
+        }
+
+        let expected_panel_px = final_panel.to_pixel_rect(scale, extent);
+        let recorded_union = o_stop.profile.present_damage.iter().fold(ctk_scene::PixelRect::EMPTY, |a, &r| a.union(r));
+        assert_eq!(recorded_union.intersect(expected_panel_px), expected_panel_px,
+            "stop frame must record full panel in damage history (elevated={with_elevated}): {recorded_union:?} vs {expected_panel_px:?}");
+    }
+}
+
+#[test]
 fn custom_render_node_caches_layer_and_supports_direct_draw() {
     let (device, queue) = headless_device();
     let extent = [256u32, 256u32];
@@ -5393,4 +5518,244 @@ fn per_lease_chrome_acceptance_installs_only_accepted_lease() {
     drop(lease_c);
     drop(lease_d);
     assert_eq!(*installed.lock().unwrap(), vec!["A"], "rejecting both leases installs neither");
+}
+
+#[test]
+fn flat_rebuilt_dialog_redraws_only_moved_card_and_matches_full_redraw() {
+    let (device, queue) = headless_device();
+    let extent = [640u32, 480];
+    let dialog = Rect::new(40.0, 30.0, 560.0, 420.0);
+    let build = |card: Rect, dirty: Vec<Rect>, full: bool| {
+        let mut transforms = TransformTree::new();
+        let card_tx = transforms.push(Some(TransformId::ROOT), [card.x, card.y], [1.0, 1.0]);
+        transforms.resolve();
+        let mut list = DisplayList::new(Size::new(extent[0] as f32, extent[1] as f32), 1.0);
+        list.push(DrawCmd::QuadSdf {
+            rect: dialog, radii: Radii::uniform(12.0), shape: ShapeKind::Squircle,
+            fill: [0.94, 0.94, 0.96, 1.0], border_color: [0.0, 0.0, 0.0, 0.1], border_width: 1.0,
+            transform: TransformId::ROOT, clip: None, effect: EffectId::ROOT,
+        });
+        for i in 0..4 {
+            list.push(DrawCmd::QuadSdf {
+                rect: Rect::new(64.0 + i as f32 * 120.0, 340.0, 96.0, 64.0), radii: Radii::uniform(8.0), shape: ShapeKind::Squircle,
+                fill: [0.82, 0.84, 0.88, 1.0], border_color: [0.0; 4], border_width: 0.0,
+                transform: TransformId::ROOT, clip: None, effect: EffectId::ROOT,
+            });
+        }
+        list.push(DrawCmd::QuadSdf {
+            rect: Rect::new(0.0, 0.0, card.width, card.height), radii: Radii::uniform(8.0), shape: ShapeKind::Squircle,
+            fill: [0.18, 0.45, 0.92, 1.0], border_color: [0.0; 4], border_width: 0.0,
+            transform: card_tx, clip: None, effect: EffectId::ROOT,
+        });
+        let mut tx = SceneTransaction { transforms, ..empty_tx(list, ClipTree::new()) };
+        tx.dirty_rects = dirty;
+        tx.full_redraw = full;
+        tx
+    };
+
+    let (inc_tex, inc_view) = create_target(&device, extent);
+    let mut driver = CompositorDriver::new(
+        &device, &queue, UiRenderer::new(&device, &queue, wgpu::TextureFormat::Rgba8Unorm, SurfaceColorSpace::Srgb, None),
+    );
+    let card_a = Rect::new(80.0, 80.0, 64.0, 64.0);
+    let card_b = Rect::new(240.0, 80.0, 64.0, 64.0);
+    let card_c = Rect::new(240.0, 208.0, 64.0, 64.0);
+
+    let p0 = driver.render(&device, &queue, &inc_view, extent, 0, Some(&build(card_a, Vec::new(), true)));
+    assert!(p0.full_redraw);
+
+    let p1 = driver.render(&device, &queue, &inc_view, extent, 1, Some(&build(card_b, vec![dialog], false)));
+    assert!(!p1.full_redraw, "moving a small card inside a >70% rebuilt dialog must not full-redraw");
+    let screen_px = u64::from(extent[0]) * u64::from(extent[1]);
+    assert!(p1.damage_px < screen_px / 5, "expected only old+new card damage, got {} of {}", p1.damage_px, screen_px);
+    assert!(p1.present_damage.iter().all(|r| r.intersect(ctk_scene::PixelRect::new(400, 340, 120, 80)).is_empty()));
+
+    let (full_tex, full_view) = create_target(&device, extent);
+    let mut full_driver = CompositorDriver::new(
+        &device, &queue, UiRenderer::new(&device, &queue, wgpu::TextureFormat::Rgba8Unorm, SurfaceColorSpace::Srgb, None),
+    );
+    full_driver.render(&device, &queue, &full_view, extent, 0, Some(&build(card_b, Vec::new(), true)));
+    assert_eq!(readback_rgba8(&device, &queue, &inc_tex, extent), readback_rgba8(&device, &queue, &full_tex, extent));
+
+    let skipped = driver.render(&device, &queue, &inc_view, extent, 1, Some(&build(card_c, Vec::new(), false)));
+    assert_eq!(skipped.damage_px, 0);
+    let after_skip = driver.render(&device, &queue, &inc_view, extent, 1, Some(&build(card_c, vec![dialog], false)));
+    assert!(!after_skip.full_redraw);
+    assert!(after_skip.damage_px > 0 && after_skip.damage_px < screen_px / 5);
+    full_driver.render(&device, &queue, &full_view, extent, 0, Some(&build(card_c, Vec::new(), true)));
+    assert_eq!(readback_rgba8(&device, &queue, &inc_tex, extent), readback_rgba8(&device, &queue, &full_tex, extent));
+}
+
+#[test]
+fn rebuilt_dialog_narrowing_survives_flat_layered_flat_transitions() {
+    let (device, queue) = headless_device();
+    let extent = [640u32, 480];
+    let format = crate::composed::CHROME_FORMAT;
+    let dialog = Rect::new(40.0, 30.0, 560.0, 420.0);
+    let popup = Rect::new(440.0, 48.0, 140.0, 140.0);
+    let make_tex = |label| {
+        device.create_texture(&wgpu::TextureDescriptor {
+            label: Some(label),
+            size: wgpu::Extent3d { width: extent[0], height: extent[1], depth_or_array_layers: 1 },
+            mip_level_count: 1, sample_count: 1, dimension: wgpu::TextureDimension::D2, format,
+            usage: crate::composed::CHROME_USAGE, view_formats: &[],
+        })
+    };
+    let chrome = crate::ComposedChrome::default();
+    chrome.set_textures(&device, [make_tex("flf base 0"), make_tex("flf base 1")]);
+    let mut driver = CompositorDriver::new(
+        &device, &queue, UiRenderer::new(&device, &queue, format, SurfaceColorSpace::Srgb, None),
+    );
+    let build = |card: Rect, elevated: bool, dirty: Vec<Rect>, full: bool| {
+        let mut transforms = TransformTree::new();
+        let card_tx = transforms.push(Some(TransformId::ROOT), [card.x, card.y], [1.0, 1.0]);
+        transforms.resolve();
+        let mut list = DisplayList::new(Size::new(extent[0] as f32, extent[1] as f32), 1.0);
+        list.push(DrawCmd::QuadSdf {
+            rect: dialog, radii: Radii::uniform(12.0), shape: ShapeKind::Squircle,
+            fill: [0.94, 0.94, 0.96, 1.0], border_color: [0.0, 0.0, 0.0, 0.1], border_width: 1.0,
+            transform: TransformId::ROOT, clip: None, effect: EffectId::ROOT,
+        });
+        list.push(DrawCmd::QuadSdf {
+            rect: Rect::new(0.0, 0.0, card.width, card.height), radii: Radii::uniform(8.0), shape: ShapeKind::Squircle,
+            fill: [0.18, 0.45, 0.92, 1.0], border_color: [0.0; 4], border_width: 0.0,
+            transform: card_tx, clip: None, effect: EffectId::ROOT,
+        });
+        if elevated {
+            let start = list.commands.len();
+            list.push(DrawCmd::Popover {
+                outline: ctk_scene::PopupOutline { rect: popup, radius: 12.0, shape: ShapeKind::Squircle, pointer: None },
+                background_clip: ctk_scene::BackgroundClip::BorderBox,
+                fill: [0.18, 0.18, 0.2, 0.85], border_color: [1.0, 1.0, 1.0, 0.12], border_width: 1.0,
+                glass: Some(GlassMode::ElevatedBlur), contrast: None, transform: TransformId::ROOT, clip: None, effect: EffectId::ROOT,
+            });
+            list.layers.push(ctk_scene::RetainedLayer {
+                id: 7, revision: 1, start, end: list.commands.len(),
+                transform: TransformId::ROOT, clip: None, effect: EffectId::ROOT, reserved_elevated: true,
+            });
+        }
+        let mut tx = SceneTransaction { transforms, ..empty_tx(list, ClipTree::new()) };
+        tx.dirty_rects = dirty;
+        tx.full_redraw = full;
+        tx
+    };
+    let mut present = |tx: &SceneTransaction| {
+        let cls = crate::classify_glass(tx, extent);
+        let (slot, base, elev, age, fresh) = chrome.acquire_layers(&device, cls.elevated.len()).unwrap();
+        let bv = base.create_view(&Default::default());
+        let ev: Vec<_> = elev.iter().map(|t| t.create_view(&Default::default())).collect();
+        let out = driver.render_layers(&device, &queue, slot, &bv, &ev, fresh, extent, age, Some(tx));
+        drop(ev);
+        drop(bv);
+        let elev_layers = elev.into_iter().map(|texture| crate::ElevatedChromeLayer { texture, coverage: Vec::new() }).collect();
+        chrome.publish(&base, elev_layers, 1, 0, extent, 1.0, 0.0, None, &out.base_damage, &out.elevated_damage, Vec::new(), Vec::new(), None, false, false, None);
+        (out, base)
+    };
+
+    let screen_px = u64::from(extent[0]) * u64::from(extent[1]);
+    let c0 = Rect::new(80.0, 80.0, 64.0, 64.0);
+    let c1 = Rect::new(208.0, 80.0, 64.0, 64.0);
+    let c2 = Rect::new(208.0, 208.0, 64.0, 64.0);
+    let c3 = Rect::new(80.0, 208.0, 64.0, 64.0);
+
+    let _ = present(&build(c0, false, Vec::new(), true));
+    let _ = present(&build(c0, false, Vec::new(), false));
+    let _ = present(&build(c0, false, Vec::new(), false));
+    let (o_flat1, _) = present(&build(c1, false, vec![dialog], false));
+    assert!(!o_flat1.profile.full_redraw && o_flat1.profile.damage_px < screen_px / 5);
+
+    let _ = present(&build(c1, true, vec![popup], false));
+    let _ = present(&build(c1, true, Vec::new(), false));
+    let (o_layered, _) = present(&build(c2, true, vec![dialog], false));
+    assert!(!o_layered.profile.full_redraw && o_layered.profile.damage_px < screen_px / 5);
+
+    let _ = present(&build(c2, false, vec![popup], false));
+    let _ = present(&build(c2, false, Vec::new(), false));
+    let (o_flat2, base_final) = present(&build(c3, false, vec![dialog], false));
+    assert!(!o_flat2.profile.full_redraw, "returning layered -> flat must resume narrowed redraws");
+    assert!(o_flat2.profile.damage_px > 0 && o_flat2.profile.damage_px < screen_px / 5);
+
+    let (full_tex, full_view) = create_target(&device, extent);
+    let mut full_driver = CompositorDriver::new(
+        &device, &queue, UiRenderer::new(&device, &queue, format, SurfaceColorSpace::Srgb, None),
+    );
+    full_driver.render(&device, &queue, &full_view, extent, 0, Some(&build(c3, false, Vec::new(), true)));
+    assert_eq!(readback_rgba8(&device, &queue, &base_final, extent), readback_rgba8(&device, &queue, &full_tex, extent));
+}
+
+#[test]
+fn in_place_texture_update_still_redraws_in_flat_frame() {
+    let (device, queue) = headless_device();
+    let extent = [320u32, 240];
+    let img_rect = Rect::new(48.0, 48.0, 64.0, 64.0);
+    let dialog = Rect::new(16.0, 16.0, 288.0, 208.0);
+    let img_tex = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("in-place texture"),
+        size: wgpu::Extent3d { width: 4, height: 4, depth_or_array_layers: 1 },
+        mip_level_count: 1, sample_count: 1, dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Rgba8Unorm,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        view_formats: &[],
+    });
+    let write_color = |rgba: [u8; 4]| {
+        let data: Vec<u8> = rgba.into_iter().cycle().take(4 * 4 * 4).collect();
+        queue.write_texture(
+            img_tex.as_image_copy(),
+            &data,
+            wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(16), rows_per_image: Some(4) },
+            wgpu::Extent3d { width: 4, height: 4, depth_or_array_layers: 1 },
+        );
+    };
+    let (target_tex, target_view) = create_target(&device, extent);
+    let mut driver = CompositorDriver::new(
+        &device, &queue, UiRenderer::new(&device, &queue, wgpu::TextureFormat::Rgba8Unorm, SurfaceColorSpace::Srgb, None),
+    );
+    write_color([240, 20, 20, 255]);
+    driver.renderer.register_texture(&device, 9001, &img_tex.create_view(&Default::default()));
+
+    let build = |card_y: f32, dirty: Vec<Rect>, full: bool| {
+        let mut list = DisplayList::new(Size::new(extent[0] as f32, extent[1] as f32), 1.0);
+        list.push(DrawCmd::QuadSdf {
+            rect: dialog, radii: Radii::uniform(8.0), shape: ShapeKind::Squircle,
+            fill: [0.9, 0.9, 0.92, 1.0], border_color: [0.0; 4], border_width: 0.0,
+            transform: TransformId::ROOT, clip: None, effect: EffectId::ROOT,
+        });
+        list.push(DrawCmd::Image {
+            rect: img_rect, rotation: Default::default(), uv: [0.0, 0.0, 1.0, 1.0],
+            texture_id: 9001, tint: [1.0; 4], radii: Radii::ZERO, cutout: false,
+            transform: TransformId::ROOT, clip: None, effect: EffectId::ROOT,
+        });
+        list.push(DrawCmd::QuadSdf {
+            rect: Rect::new(200.0, card_y, 48.0, 48.0), radii: Radii::uniform(6.0), shape: ShapeKind::Squircle,
+            fill: [0.2, 0.7, 0.3, 1.0], border_color: [0.0; 4], border_width: 0.0,
+            transform: TransformId::ROOT, clip: None, effect: EffectId::ROOT,
+        });
+        let mut tx = empty_tx(list, ClipTree::new());
+        tx.dirty_rects = dirty;
+        tx.full_redraw = full;
+        tx
+    };
+
+    driver.render(&device, &queue, &target_view, extent, 0, Some(&build(48.0, Vec::new(), true)));
+    let before = readback_rgba8(&device, &queue, &target_tex, extent);
+    assert!(px_at(&before, extent[0], 80, 80)[0] > 200);
+
+    write_color([20, 40, 240, 255]);
+    driver.renderer.register_texture(&device, 9001, &img_tex.create_view(&Default::default()));
+    let prof = driver.render(&device, &queue, &target_view, extent, 1, Some(&build(48.0, vec![img_rect], false)));
+    assert!(!prof.full_redraw && prof.damage_px > 0);
+    let after = readback_rgba8(&device, &queue, &target_tex, extent);
+    let p = px_at(&after, extent[0], 80, 80);
+    assert!(p[2] > 200 && p[0] < 40, "in-place texture update must repaint image: {p:?}");
+
+    write_color([20, 220, 60, 255]);
+    driver.renderer.register_texture(&device, 9001, &img_tex.create_view(&Default::default()));
+    let both = driver.render(
+        &device, &queue, &target_view, extent, 1,
+        Some(&build(144.0, vec![img_rect, Rect::new(200.0, 48.0, 48.0, 48.0), Rect::new(200.0, 144.0, 48.0, 48.0)], false)),
+    );
+    assert!(!both.full_redraw);
+    let after_both = readback_rgba8(&device, &queue, &target_tex, extent);
+    let p2 = px_at(&after_both, extent[0], 80, 80);
+    assert!(p2[1] > 200 && p2[2] < 80, "simultaneous card move must not drop in-place texture update: {p2:?}");
 }

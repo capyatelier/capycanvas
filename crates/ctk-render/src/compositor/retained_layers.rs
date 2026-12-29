@@ -4,7 +4,7 @@ use ctk_scene::{
     ClipId, DrawCmd, EffectId, PixelRect, Rect, RetainedLayer, SceneExtract, SceneTransaction, Size, f32_key,
 };
 
-use super::{CUSTOM_CACHE_IDLE_FRAMES, PassTarget, ResolvedClip, UiRenderer, resolve_cached_clip};
+use super::{CUSTOM_CACHE_IDLE_FRAMES, PassTarget, UiRenderer, resolve_cached_clip};
 use crate::layer_cache::LayerHandle;
 
 const MAX_LAYER_EXTENT: u32 = 4096;
@@ -194,14 +194,15 @@ impl UiRenderer {
         &mut self, blit: &LayerBlit, tx: &SceneTransaction, target_extent: [u32; 2], damage_cull: Option<PixelRect>,
     ) {
         let opacity = tx.effects.effective_opacity(blit.effect);
-        let resolved = resolve_cached_clip(&self.resolved_clips, blit.clip, blit.dest);
-        let px_rect = blit.dest.to_pixel_rect(1.0, target_extent);
-        if opacity <= 0.0 || matches!(resolved, ResolvedClip::Culled) || px_rect.is_empty()
+        let Some(sc) = resolve_cached_clip(&self.resolved_clips, blit.clip, blit.dest).to_shader_clip() else { return };
+        let clipped = if sc.rect[2] >= 0.0 { blit.dest.intersect(Rect::from_array(sc.rect)) } else { blit.dest };
+        let px_rect = clipped.to_pixel_rect(1.0, target_extent);
+        if opacity <= 0.0 || px_rect.is_empty()
             || damage_cull.is_some_and(|cull| px_rect.intersect(cull).is_empty())
         {
             return;
         }
-        let Some(sc) = resolved.to_shader_clip() else { return };
+        self.drawn_rasters.push(px_rect);
         self.emit_cached_layer_blit(blit.handle, blit.dest, blit.extent, opacity, sc, px_rect);
     }
 }

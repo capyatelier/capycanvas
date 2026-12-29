@@ -607,7 +607,8 @@ optimized APK SHA-256 `e74cd6b9b8f0dc15e1beb2f5e6ff6348bae20025ebc6e1f6adbd9dca7
 | Attached filter drag inside a clipping run | 60 | Not yet measured on the ctk client | |
 | Navigation with 8 visible paint layers | 60 | | |
 | Drawing with 8 visible paint layers, G-Pen 1024 px | 60 | **Not met.** Navigator open, Fit: 50.12 fresh updates/s (48.65–51.65), completion gap p99 29.30–32.87 ms | Retained-Navigator painting below; seven photo layers and one drawing layer |
-| Panel, tab, column or toolbar drag and docking | 60 | Not yet measured on the ctk client | |
+| Panel, tab, column or toolbar drag and docking | 60 | **Met** for a floating panel: 59.8 → 59.8 fps, p95 gap 16.8 ms. Tab, column and toolbar drags unmeasured | 2026-12-29, `ee0a11fd97` → redraw only what changed; three 4 s runs per build, 12 MP photo at Fit; `artifacts/ui-redraw-2026-12-29/` |
+| Preferences: slider drag and list scroll | 60 | **Met.** Slider 46.6 → 59.6 fps, p95 gap 33.4 → 16.7 ms; Keyboard Shortcuts scroll 59.5 → 59.5 fps | Same runs as the floating panel |
 | Tool Set hover and press animation | 60 | Not yet measured on the ctk client | |
 | Watercolor painting beside the Sketch sliders | 60 | **Not met on either build.** GPU composition p50 3.85 → 4.04 ms, p95 5.21 → 5.38 ms; GPU work per frame mean 10.09 → 10.19 ms; presents while painting 43.2 → 42.7/s | 2026-12-25, `0944225802` → ink regions finished off screen and copied; one 9 s trace of four strokes per build after a warm-up trace, debug APK, 1920 × 1200 canvas, Sketch; `artifacts/ui-front-buffer-2026-12-24/ink-copy/` |
 | Panel or column resize | 60 | Not yet measured on the ctk client | |

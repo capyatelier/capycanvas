@@ -612,6 +612,7 @@ pub struct UiRenderer {
     pub(crate) layer_cache: LayerCache,
     retained_layers: HashMap<u64, RetainedLayerState>,
     layer_blits: Vec<LayerBlit>,
+    drawn_rasters: Vec<PixelRect>,
     frame_begun: bool,
     glass_classified: bool,
     texture_generation: u64,
@@ -784,6 +785,7 @@ impl UiRenderer {
             layer_cache,
             retained_layers: HashMap::new(),
             layer_blits: Vec::new(),
+            drawn_rasters: Vec::new(),
             frame_begun: false,
             glass_classified: false,
             texture_generation: 0,
@@ -799,14 +801,17 @@ impl UiRenderer {
 
     pub fn set_font_context(&mut self, font_cx: parley::FontContext) {
         self.glyph_atlas.set_font_context(font_cx);
+        self.texture_generation = self.texture_generation.wrapping_add(1);
     }
 
     pub fn set_text_locale(&mut self, locale: Option<parley::Language>) {
         self.glyph_atlas.set_text_locale(locale);
+        self.texture_generation = self.texture_generation.wrapping_add(1);
     }
 
     pub fn set_letter_finder(&mut self, find_letters: crate::LetterFinder) {
         self.glyph_atlas.set_letter_finder(find_letters);
+        self.texture_generation = self.texture_generation.wrapping_add(1);
     }
 
     pub fn set_clips_window(&mut self, clips: bool) {
@@ -833,6 +838,7 @@ impl UiRenderer {
 
     pub fn register_custom_node(&mut self, id: CustomNodeId, node: Box<dyn CustomRenderNode>) {
         self.custom_nodes.insert(id, node);
+        self.texture_generation = self.texture_generation.wrapping_add(1);
     }
 
     pub(crate) fn pipeline_format(&self) -> wgpu::TextureFormat {
@@ -852,6 +858,7 @@ impl UiRenderer {
     pub fn register_icons(&mut self, icons: Arc<dyn IconSet>) {
         self.icon_atlas.register(icons);
         self.sync_large_icons(None);
+        self.texture_generation = self.texture_generation.wrapping_add(1);
     }
 
     fn sync_large_icons(&mut self, device: Option<&wgpu::Device>) {
@@ -860,7 +867,7 @@ impl UiRenderer {
         }
         let Some(device) = device else { return };
         for (id, view) in self.icon_atlas.take_created() {
-            self.register_texture(device, id, &view);
+            self.insert_texture(device, id, &view);
         }
     }
 
@@ -914,7 +921,7 @@ impl UiRenderer {
         self.icon_atlas.raster_count()
     }
 
-    pub fn register_texture(&mut self, device: &wgpu::Device, id: u64, view: &wgpu::TextureView) {
+    fn insert_texture(&mut self, device: &wgpu::Device, id: u64, view: &wgpu::TextureView) {
         let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("ui registered texture"),
             layout: &self.pipelines.tex_sampler_layout,
@@ -930,6 +937,10 @@ impl UiRenderer {
             ],
         });
         self.external_textures.insert(id, group);
+    }
+
+    pub fn register_texture(&mut self, device: &wgpu::Device, id: u64, view: &wgpu::TextureView) {
+        self.insert_texture(device, id, view);
         self.texture_generation = self.texture_generation.wrapping_add(1);
     }
 
@@ -2040,6 +2051,7 @@ impl UiRenderer {
         self.resolved_clips.clear();
         self.merged_batch_count = 0;
         self.batches.clear();
+        self.drawn_rasters.clear();
 
         let scale = tx.display_list.scale.max(0.1);
         let curve = self.pipelines.host.corner_curve();
@@ -3699,8 +3711,10 @@ struct LayerSnapshotHeader {
 
 struct LayerSnapshot {
     header: LayerSnapshotHeader,
+    display_list: Arc<ctk_scene::DisplayList>,
     punches: Vec<([u32; 4], u32, PixelRect)>,
-    commands: Vec<(DrawCmd, LayerCmdPlacement, PixelRect)>,
+    commands: Vec<(usize, LayerCmdPlacement, PixelRect)>,
+    rasters: Vec<PixelRect>,
 }
 
 fn cmd_placement(tx: &SceneTransaction, cmd: &DrawCmd, scale: f32) -> Option<LayerCmdPlacement> {
@@ -3721,11 +3735,11 @@ fn layer_commands(
     tx: &SceneTransaction,
     range: std::ops::Range<usize>,
     scale: f32,
-) -> impl Iterator<Item = (&DrawCmd, LayerCmdPlacement)> {
+) -> impl Iterator<Item = (usize, &DrawCmd, LayerCmdPlacement)> {
     let end = range.end.min(tx.display_list.commands.len());
     let start = range.start.min(end);
-    tx.display_list.commands[start..end].iter()
-        .filter_map(move |cmd| cmd_placement(tx, cmd, scale).map(|placement| (cmd, placement)))
+    tx.display_list.commands[start..end].iter().enumerate()
+        .filter_map(move |(offset, cmd)| cmd_placement(tx, cmd, scale).map(|placement| (start + offset, cmd, placement)))
 }
 
 fn strip_tree_ids(cmd: &DrawCmd) -> DrawCmd {
@@ -3737,17 +3751,33 @@ fn strip_tree_ids(cmd: &DrawCmd) -> DrawCmd {
     copy
 }
 
-fn cmd_matches_stripped(stored: &DrawCmd, live: &DrawCmd) -> bool {
-    if live.transform() == ctk_scene::TransformId::ROOT && live.clip().is_none() && live.effect() == ctk_scene::EffectId::ROOT {
-        stored == live
-    } else {
-        *stored == strip_tree_ids(live)
-    }
+fn cmds_match(a: &DrawCmd, b: &DrawCmd) -> bool {
+    std::ptr::eq(a, b)
+        || (std::mem::discriminant(a) == std::mem::discriminant(b)
+            && if (a.transform(), a.clip(), a.effect()) == (b.transform(), b.clip(), b.effect()) {
+                a == b
+            } else {
+                strip_tree_ids(a) == strip_tree_ids(b)
+            })
 }
 
 fn layer_punches(punches: &[crate::GlassPunch], range: std::ops::Range<usize>, extent: [u32; 2]) -> impl Iterator<Item = ([u32; 4], u32, PixelRect)> + '_ {
     punches.iter().filter(move |p| range.contains(&p.cmd_idx))
         .map(move |p| (p.overlap.to_array().map(f32_key), f32_key(p.strength), p.painted.expand(1.5).to_pixel_rect(1.0, extent)))
+}
+
+fn narrow_damage(supplied: &[PixelRect], changes: Option<&[PixelRect]>, extent: [u32; 2]) -> Vec<PixelRect> {
+    let Some(changes) = changes.filter(|c| !c.is_empty()) else {
+        return supplied.to_vec();
+    };
+    let mut out: Vec<PixelRect> = Vec::new();
+    for hit in supplied.iter().flat_map(|r| changes.iter().map(|c| r.intersect(*c).align_16(extent))) {
+        if !hit.is_empty() && !out.iter().any(|e| e.intersect(hit) == hit) {
+            out.retain(|e| hit.intersect(*e) != *e);
+            out.push(hit);
+        }
+    }
+    out
 }
 
 impl LayerSnapshot {
@@ -3766,16 +3796,22 @@ impl LayerSnapshot {
         let scale = tx.display_list.scale.max(0.1);
         Self {
             header: Self::header(renderer, tx, extent),
+            display_list: Arc::clone(&tx.display_list),
             punches: layer_punches(&renderer.glass_classification.punches, range.clone(), extent).collect(),
-            commands: layer_commands(tx, range, scale).map(|(cmd, placement)| {
+            commands: layer_commands(tx, range, scale).map(|(idx, cmd, placement)| {
                 let bounds = match cmd {
                     DrawCmd::QuadSdf { rect, transform, .. } => surface_pixels(&tx.transforms, *transform, *rect, scale).expand(1.5).to_pixel_rect(1.0, extent),
                     DrawCmd::FillQuad(fill) => surface_pixels(&tx.transforms, fill.transform, fill.rect, scale).expand(1.5).to_pixel_rect(1.0, extent),
                     _ => cmd.paint_world_bounds(&tx.transforms).expand(crate::composed::SHADOW_REACH).to_pixel_rect(scale, extent),
                 };
-                (strip_tree_ids(cmd), placement, bounds)
+                (idx, placement, bounds)
             }).collect(),
+            rasters: Vec::new(),
         }
+    }
+
+    fn entry_matches(&self, a: (usize, LayerCmdPlacement, PixelRect), earlier: &Self, b: (usize, LayerCmdPlacement, PixelRect)) -> bool {
+        a.1 == b.1 && a.2 == b.2 && cmds_match(&self.display_list.commands[a.0], &earlier.display_list.commands[b.0])
     }
 
     fn changes_since(&self, earlier: &Self) -> Option<Vec<PixelRect>> {
@@ -3783,12 +3819,12 @@ impl LayerSnapshot {
             return None;
         }
         let (old, new) = (&earlier.commands[..], &self.commands[..]);
-        let head = old.iter().zip(new).take_while(|(a, b)| a == b).count();
+        let head = old.iter().zip(new).take_while(|&(&a, &b)| self.entry_matches(b, earlier, a)).count();
         let (old, new) = (&old[head..], &new[head..]);
-        let tail = old.iter().rev().zip(new.iter().rev()).take_while(|(a, b)| a == b).count();
+        let tail = old.iter().rev().zip(new.iter().rev()).take_while(|&(&a, &b)| self.entry_matches(b, earlier, a)).count();
         let (old, new) = (&old[..old.len() - tail], &new[..new.len() - tail]);
         let aligned = old.len() == new.len();
-        let mut out: Vec<PixelRect> = old.iter().zip(new).filter(|(a, b)| aligned && a != b).flat_map(|(a, b)| [a.2, b.2])
+        let mut out: Vec<PixelRect> = old.iter().zip(new).filter(|&(&a, &b)| aligned && !self.entry_matches(b, earlier, a)).flat_map(|(a, b)| [a.2, b.2])
             .chain(old.iter().chain(new).filter(|_| !aligned).map(|c| c.2))
             .collect();
         if self.punches != earlier.punches {
@@ -3798,11 +3834,12 @@ impl LayerSnapshot {
             }
             out.extend(prev.into_iter().map(|p| p.2));
         }
+        out.extend_from_slice(&earlier.rasters);
         Some(out)
     }
 
     fn matches(&self, renderer: &UiRenderer, tx: &SceneTransaction, range: std::ops::Range<usize>, extent: [u32; 2]) -> bool {
-        if self.header != Self::header(renderer, tx, extent) {
+        if !self.rasters.is_empty() || self.header != Self::header(renderer, tx, extent) {
             return false;
         }
         if !self.punches.iter().copied().eq(layer_punches(&renderer.glass_classification.punches, range.clone(), extent)) {
@@ -3810,8 +3847,8 @@ impl LayerSnapshot {
         }
         let scale = tx.display_list.scale.max(0.1);
         let mut stored = self.commands.iter();
-        layer_commands(tx, range, scale).all(|(cmd, placement)| {
-            stored.next().is_some_and(|(c, p, _)| *p == placement && cmd_matches_stripped(c, cmd))
+        layer_commands(tx, range, scale).all(|(_, cmd, placement)| {
+            stored.next().is_some_and(|&(idx, p, _)| p == placement && cmds_match(&self.display_list.commands[idx], cmd))
         }) && stored.next().is_none()
     }
 }
@@ -3864,6 +3901,14 @@ impl CompositorDriver {
         self.slot_layer_versions = [Vec::new(), Vec::new()];
         self.slot_elevated_bounds = [Vec::new(), Vec::new()];
         self.prev_elevated_bounds.clear();
+    }
+
+    fn commit_layer_snapshot(&mut self, index: usize, mut snap: LayerSnapshot) {
+        snap.rasters = std::mem::take(&mut self.renderer.drawn_rasters);
+        if self.prev_layer_snapshots.len() <= index {
+            self.prev_layer_snapshots.resize_with(index + 1, || None);
+        }
+        self.prev_layer_snapshots[index] = Some(snap);
     }
 
     pub fn take_gpu_timings(&mut self, device: &wgpu::Device) -> Vec<u64> {
@@ -3956,6 +4001,9 @@ impl CompositorDriver {
         if extent_changed {
             self.clear_layer_state();
             self.damage.clear();
+        }
+        if self.damage.history_len() == 0 {
+            self.prev_layer_snapshots.clear();
         }
         let (scene, mut explicit_full, mut present_damage, supplied_empty) = match tx {
             Some(scene) => {
@@ -4069,12 +4117,13 @@ impl CompositorDriver {
                         .is_some_and(|snap| snap.matches(&self.renderer, active_scene, range.clone(), target_extent));
                     let changed = !matches || (i == 0 && (extent_changed || fading || explicit_full));
                     let mut base_changes = None;
+                    let mut next_snapshot = None;
                     if changed {
                         let next = LayerSnapshot::capture(&self.renderer, active_scene, range.clone(), target_extent);
                         if i == 0 {
                             base_changes = self.prev_layer_snapshots[0].as_ref().and_then(|earlier| next.changes_since(earlier));
                         }
-                        self.prev_layer_snapshots[i] = Some(next);
+                        next_snapshot = Some(next);
                         if i > 0 { self.layer_versions[i] += 1; }
                     }
                     let (view, redraw_rects, is_full, damage_cull) = if i == 0 {
@@ -4087,16 +4136,7 @@ impl CompositorDriver {
                             };
                         } else if changed {
                             if !(explicit_full || fading) {
-                                base_damage = base_changes.as_deref().map_or_else(|| present_damage.clone(), |changes| {
-                                    let mut out: Vec<PixelRect> = Vec::new();
-                                    for hit in present_damage.iter().flat_map(|r| changes.iter().map(|c| r.intersect(*c).align_16(target_extent))) {
-                                        if !hit.is_empty() && !out.iter().any(|e| e.intersect(hit) == hit) {
-                                            out.retain(|e| hit.intersect(*e) != *e);
-                                            out.push(hit);
-                                        }
-                                    }
-                                    out
-                                });
+                                base_damage = narrow_damage(&present_damage, base_changes.as_deref(), target_extent);
                             }
                             if base_damage.is_empty() { base_damage.push(full_rect); }
                         }
@@ -4121,6 +4161,7 @@ impl CompositorDriver {
                             if transition {
                                 self.damage.push_frame(&base_damage, buffer_age, target_extent);
                                 self.slot_layer_versions[slot][0] = version;
+                                if let Some(snap) = next_snapshot { self.prev_layer_snapshots[0] = Some(snap); }
                                 continue;
                             }
                             rects.push(full_rect);
@@ -4161,11 +4202,15 @@ impl CompositorDriver {
                             (&elevated_views[k], vec![full_rect], true, None)
                         } else {
                             let area = prev_slot_bounds.union(cur_bounds);
-                            if area.is_empty() { continue; }
+                            if area.is_empty() {
+                                if let Some(snap) = next_snapshot { self.prev_layer_snapshots[i] = Some(snap); }
+                                continue;
+                            }
                             (&elevated_views[k], vec![area], false, Some(area))
                         }
                     };
                     self.renderer.prepare_range(device, queue, active_scene, target_extent, range, damage_cull, &mut alloc_count);
+                    if let Some(snap) = next_snapshot { self.commit_layer_snapshot(i, snap); }
                     let enc_clock = Clock::start();
                     let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("ui layer encoder") });
                     draw_calls += self.composition.encode_layer(
@@ -4213,6 +4258,18 @@ impl CompositorDriver {
             }
             self.clear_layer_state();
             self.last_layer_extent = target_extent;
+        }
+
+        let mut next_snapshot = None;
+        if let Some(active_scene) = scene
+            && !explicit_full
+            && !present_damage.is_empty()
+        {
+            let next = LayerSnapshot::capture(&self.renderer, active_scene, 0..active_scene.display_list.commands.len(), target_extent);
+            let changes = self.prev_layer_snapshots.first().and_then(Option::as_ref)
+                .and_then(|earlier| next.changes_since(earlier));
+            present_damage = narrow_damage(&present_damage, changes.as_deref(), target_extent);
+            next_snapshot = Some(next);
         }
 
         let (redraw_rects, is_full) = if explicit_full {
@@ -4294,6 +4351,15 @@ impl CompositorDriver {
             present_damage
         };
         self.damage.push_frame(&recorded_present, buffer_age, target_extent);
+        if let Some(active_scene) = scene
+            && !redraw_rects.is_empty()
+            && (is_full || !recorded_present.is_empty())
+        {
+            let snap = next_snapshot.unwrap_or_else(|| {
+                LayerSnapshot::capture(&self.renderer, active_scene, 0..active_scene.display_list.commands.len(), target_extent)
+            });
+            self.commit_layer_snapshot(0, snap);
+        }
 
         let damage_px: u64 = redraw_rects.iter().map(|r| r.area()).sum();
         let base_damage = if is_full { vec![PixelRect::full(target_extent)] } else { recorded_present.clone() };
