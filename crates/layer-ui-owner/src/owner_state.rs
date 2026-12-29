@@ -293,7 +293,11 @@ pub enum OwnerMsg {
     },
     ReleaseKeys,
     PenButton { held: Option<layer_ui::PenButton>, origin: Option<[f32; 2]> },
-    StylusAction(layer_ui::StylusAction),
+    PencilSettings(layer_ui::PencilSettings),
+    PencilGesture {
+        gesture: layer_ui::PencilGesture,
+        position_logical: Option<[f32; 2]>,
+    },
     ShowDrawings,
     Blur,
     EndHeldPens,

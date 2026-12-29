@@ -1,5 +1,6 @@
 use super::*;
 use crate::interaction::{Restore, TouchGesture};
+use crate::shortcut_page::{PencilAction, resolve_pencil_gesture, triggers};
 
 impl<R: CanvasRenderer> UiSession<R> {
     pub fn decline_indirect_finger_hold(&mut self, id: u64) {
@@ -125,25 +126,19 @@ impl<R: CanvasRenderer> UiSession<R> {
                         reply.handled = true;
                         return Ok(());
                     }
-                    UiAction::QuickMenu {
-                        action: QuickMenuAction::Toggle { menu, origin: self.quick_menu.tap_midpoint },
-                    }
+                    UiAction::QuickMenu { action: QuickMenuAction::Toggle { menu, origin: self.quick_menu.tap_midpoint } }
                 } else {
-                    let Some(definition) = self.state.settings.gesture_definition(trigger, self.state.platform) else { return Ok(()); };
-                    let ShortcutAction::Action { action } = definition.action else { return Ok(()); };
-                    *action
+                    let Some(action) = self.trigger_action(self.state.settings.gesture_binding(trigger)) else { return Ok(()); };
+                    action
                 }
             }
         };
-        reply.handled = true;
         if let Some(snapshot) = self.interaction.gesture_camera.take()
             && let Some(change) = self.restore_gesture_camera(snapshot)
         {
             reply.change = reply.change.merged(change);
         }
-        if !matches!(action, UiAction::Invoke { command } if !self.command(command).enabled) {
-            reply.change = reply.change.merged(self.dispatch(action)?);
-        }
+        self.run_trigger_action(action, false, reply)?;
         if matches!(gesture, TouchGesture::Tap(_)) {
             for (id, position) in self.live_touch_contacts() {
                 self.capture_gesture_camera(true);
@@ -222,7 +217,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             if self.input_suppressed(trigger) {
                 return Ok(());
             }
-            if crate::shortcut_page::triggers(self.state.platform).any(|t| t.id == trigger) {
+            if triggers(self.state.platform).any(|t| t.id == trigger) {
                 let change = self.capture_pressed_input(
                     Some(trigger),
                     PreferenceAction::PickQuickMenuOpener {
@@ -267,30 +262,92 @@ impl<R: CanvasRenderer> UiSession<R> {
                 let change = self.press_momentary(trigger.into(), *action)?;
                 reply.change = reply.change.merged(change);
             }
-            ShortcutAction::Action { action } => {
-                if !matches!(*action, UiAction::Invoke { command } if !self.command(command).enabled && !self.defers(&action)) {
-                    let change = self.dispatch(*action)?;
-                    reply.change = reply.change.merged(change);
-                }
-            }
+            ShortcutAction::Action { action } => self.run_trigger_action(*action, true, reply)?,
             ShortcutAction::Gallery { .. } => {}
         }
         Ok(())
     }
 
-    pub(super) fn stylus_action(&mut self, action: StylusAction, reply: &mut InputReply) -> Result<(), String> {
-        if self.state.settings_open || self.interaction.facts.popup_open || self.state.command_search.is_some() {
+    fn trigger_action(&self, id: &str) -> Option<UiAction> {
+        if id.is_empty() {
+            return None;
+        }
+        crate::shortcuts::definitions(self.state.platform).iter().find_map(|(d, _)| match &d.action {
+            ShortcutAction::Action { action } if d.id == id => Some((**action).clone()),
+            _ => None,
+        })
+    }
+
+    fn run_trigger_action(&mut self, action: UiAction, allow_deferred: bool, reply: &mut InputReply) -> Result<(), String> {
+        reply.handled = true;
+        if !matches!(action, UiAction::Invoke { command } if !self.command(command).enabled && !(allow_deferred && self.defers(&action))) {
+            reply.change = reply.change.merged(self.dispatch(action)?);
+        }
+        Ok(())
+    }
+
+    pub(super) fn set_pencil_settings(&mut self, settings: PencilSettings, reply: &mut InputReply) {
+        reply.handled = true;
+        if self.state.preferences.pencil_settings == Some(settings) {
+            return;
+        }
+        self.state.preferences.pencil_settings = Some(settings);
+        self.state.preferences.refresh_capture(&self.state.settings, self.state.platform, &self.state.localization);
+        self.refresh_commands();
+        reply.change = reply.change.merged(self.changed(regions::SETTINGS | regions::COMMANDS, false));
+    }
+
+    pub(super) fn pencil_gesture(&mut self, gesture: PencilGesture, position: Option<[f32; 2]>, reply: &mut InputReply) -> Result<(), String> {
+        if let Some(menu) = self.state.preferences.quick_menu_capture_id()
+            && self.state.settings_open
+        {
+            reply.handled = true;
+            if self.state.preferences.pencil_settings.is_some() {
+                let change = self.capture_pressed_input(
+                    None,
+                    PreferenceAction::PickQuickMenuOpener {
+                        menu,
+                        opener: QuickMenuOpener::Gesture { trigger: crate::shortcuts::pencil_trigger(gesture).into() },
+                    },
+                )?;
+                reply.change = reply.change.merged(change);
+            }
             return Ok(());
         }
-        self.note_tool();
-        let restore = match (action, self.interaction.tools[1]) {
-            (StylusAction::SwitchEraser, _) if !self.command(CommandId::Eraser).selected => Restore::Toggle(CommandId::Eraser, true),
-            (_, Some(choice)) => Restore::Tool(choice),
-            (_, None) => return Ok(()),
+        if self.state.settings_open || self.interaction.facts.popup_open || self.state.command_search.is_some() || !self.quick_menu_drawing_open() {
+            return Ok(());
+        }
+        let Some(pencil) = self.state.preferences.pencil_settings else {
+            return Ok(());
         };
-        reply.handled = true;
-        self.interaction.restores.push(restore);
-        self.settle_holds_into(reply)
+        match resolve_pencil_gesture(&self.state.settings, pencil, gesture, self.state.platform, &self.state.localization).action {
+            PencilAction::Blocked(_) | PencilAction::Nothing => Ok(()),
+            action @ (PencilAction::SwitchEraser | PencilAction::SwitchPrevious) => {
+                self.note_tool();
+                let restore = match (action, self.interaction.tools[1]) {
+                    (PencilAction::SwitchEraser, _) if !self.command(CommandId::Eraser).selected => Restore::Toggle(CommandId::Eraser, true),
+                    (_, Some(choice)) => Restore::Tool(choice),
+                    (_, None) => return Ok(()),
+                };
+                reply.handled = true;
+                self.interaction.restores.push(restore);
+                self.settle_holds_into(reply)
+            }
+            PencilAction::QuickMenu { menu, tab, .. } => {
+                if !self.canvas_idle() {
+                    return Ok(());
+                }
+                reply.handled = true;
+                let origin = self.quick_menu_pencil_origin(position);
+                let regions = self.trigger_quick_menu(menu, tab, Some(origin))?;
+                reply.change = reply.change.merged(self.changed(regions, false));
+                Ok(())
+            }
+            PencilAction::Action { id, .. } => match self.trigger_action(&id) {
+                Some(action) => self.run_trigger_action(action, true, reply),
+                None => Ok(()),
+            },
+        }
     }
 
     pub(super) fn navigation_axes(&mut self, pan: [f32; 2], zoom: f32, reply: &mut InputReply) -> Result<(), String> {

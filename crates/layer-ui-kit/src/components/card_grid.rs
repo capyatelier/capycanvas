@@ -37,7 +37,7 @@ pub enum CardPicture<'a> {
     Plus,
     TabPreview(&'a QuickMenuTabPreview),
     Opener { opener: &'a QuickMenuOpener, key_parts: &'a [String] },
-    ListenDevices,
+    ListenDevices { pen_buttons: bool },
 }
 
 pub struct FormCard<'a> {
@@ -223,7 +223,7 @@ pub(super) fn card_grid_layout<I>(grid: &FormCardGrid<'_, I>, area: Rect, rtl: b
         CardGridKind::Pictures => (if narrow { 2 } else { 3 }, if narrow { 12.0 } else { 14.0 }, 148.0),
         CardGridKind::Tabs => (if narrow { 2 } else { 3 }, if narrow { 12.0 } else { 14.0 }, if narrow { 204.0 } else { 194.0 }),
         CardGridKind::Keys => (4, if narrow { 8.0 } else { 12.0 }, if narrow { 100.0 } else { 92.0 }),
-        CardGridKind::Taps => (3, if narrow { 8.0 } else { 12.0 }, 122.0),
+        CardGridKind::Taps => (grid.cards.len().clamp(1, 3), if narrow { 8.0 } else { 12.0 }, 122.0),
         CardGridKind::Single => (1, 0.0, if grid.cards.first().is_some_and(|c| c.destructive && matches!(c.picture, CardPicture::None)) { 44.0 } else if narrow { 200.0 } else { 230.0 }),
     };
     let total = grid.cards.len() + usize::from(grid.trailing.is_some());
@@ -293,7 +293,7 @@ fn paint_one_card<O: Copy + Eq + Hash, I: Copy + Hash>(
     let radius = if kind == CardGridKind::Single && !card.destructive { LISTEN_RADIUS } else { CARD_RADIUS };
     let radii = Radii::uniform(radius);
     let a11y_label = if card.title.is_empty() { card.tip } else { card.title };
-    let clickable = interactive && card.enabled && card.actions.is_none() && !matches!(card.picture, CardPicture::ListenDevices)
+    let clickable = interactive && card.enabled && card.actions.is_none() && !matches!(card.picture, CardPicture::ListenDevices { .. })
         && !(kind == CardGridKind::Tabs && index.is_some());
     let state = if clickable {
         bind_tipped_control(ctx, binding, FormPart { item: id, target }, rect, true, MountedFocus::Button, card.tip, |r| {
@@ -310,7 +310,7 @@ fn paint_one_card<O: Copy + Eq + Hash, I: Copy + Hash>(
             ctx.a11y_owned_scrolled(Some(binding.parent), node, binding.owner, rect, binding.clip, || labeled_node(Role::Group, "", a11y_label, Some(rect)));
         }
         Interaction::default()
-    } else if interactive && (card.actions.is_some() || matches!(card.picture, CardPicture::ListenDevices)) {
+    } else if interactive && (card.actions.is_some() || matches!(card.picture, CardPicture::ListenDevices { .. })) {
         if ctx.declares_a11y() {
             let (_, node) = (binding.bind)(FormPart { item: id, target: FormTarget::Label }, "");
             let text = if card.actions.is_some() { card.subtitle } else { card.title };
@@ -383,7 +383,8 @@ fn paint_one_card<O: Copy + Eq + Hash, I: Copy + Hash>(
                     let (ts, tw, pic_h, gap) = (TypeStyle { size: 18.0, line_height: 24.0, weight: 700.0 }, inner.width, 70.0, 30.0);
                     let th = ctx.measure_text(card.title, ts, Some(tw)).height.clamp(24.0, 72.0);
                     let top = inner.y + ((inner.height - (pic_h + gap + th)) * 0.5).max(0.0);
-                    paint_listen_devices(ctx, theme, Rect::new(inner.x, top, inner.width, pic_h));
+                    let pen_buttons = matches!(card.picture, CardPicture::ListenDevices { pen_buttons: true });
+                    paint_listen_devices(ctx, theme, Rect::new(inner.x, top, inner.width, pic_h), pen_buttons);
                     ctx.declare(Rect::new(inner.x + (inner.width - tw) * 0.5, top + pic_h + gap, tw, th))
                         .text(card.title, ts, ink, TextAlign::Center).text_wrap(TextWrap::WordChar).max_lines(Some(3)).finish();
                 }
@@ -425,13 +426,21 @@ fn paint_one_card<O: Copy + Eq + Hash, I: Copy + Hash>(
                 } else {
                     TypeStyle { size: if compact { 11.0 } else { 13.0 }, line_height: if compact { 14.0 } else { 16.0 }, weight: 500.0 }
                 };
-                let (sub_ts, sub_gap) = (TypeStyle { size: 12.0, line_height: 15.0, weight: 400.0 }, if kind == CardGridKind::Taps && has_t && has_s { 4.0 } else { 0.0 });
+                let (sub_ts, sub_gap) = (
+                    if kind == CardGridKind::Keys {
+                        TypeStyle { size: if compact { 10.0 } else { 11.0 }, line_height: if compact { 12.0 } else { 13.0 }, weight: 400.0 }
+                    } else {
+                        TypeStyle { size: 12.0, line_height: 15.0, weight: 400.0 }
+                    },
+                    if kind == CardGridKind::Taps && has_t && has_s { 4.0 } else if has_t && has_s { 2.0 } else { 0.0 },
+                );
                 let pad_x = if kind == CardGridKind::Keys && compact { 2.0 } else { 6.0 };
                 let pic_pad_x = if kind == CardGridKind::Keys { if compact { 8.0 } else { 14.0 } } else { 6.0 };
                 let top_inset = if kind == CardGridKind::Keys && card.remove.is_some() { 6.0 } else { 0.0 };
-                let sub_h = if has_s { ctx.measure_text(card.subtitle, sub_ts, Some((rect.width - pad_x * 2.0).max(8.0))).height.clamp(15.0, 30.0) } else { 0.0 };
+                let sub_h = if has_s { ctx.measure_text(card.subtitle, sub_ts, Some((rect.width - pad_x * 2.0).max(8.0))).height.clamp(sub_ts.line_height, sub_ts.line_height * 2.0) } else { 0.0 };
                 let text_h = if has_t { title_ts.line_height } else { 0.0 } + sub_gap + sub_h;
-                let pic_h = (rect.height - top_inset - text_h - 14.0).clamp(30.0, 50.0);
+                let min_pic = if kind == CardGridKind::Keys && has_s { 24.0 } else { 30.0 };
+                let pic_h = (rect.height - top_inset - text_h - 14.0).clamp(min_pic, 50.0);
                 let mut y = rect.y + top_inset + (rect.height - top_inset - (pic_h + if text_h > 0.0 { 4.0 + text_h } else { 0.0 })) * 0.5;
                 if let CardPicture::Opener { opener, key_parts } = card.picture {
                     paint_opener_picture(ctx, theme, Rect::new(rect.x + pic_pad_x, y, (rect.width - pic_pad_x * 2.0).max(8.0), pic_h), opener, key_parts);

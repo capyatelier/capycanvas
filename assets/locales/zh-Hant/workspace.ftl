@@ -810,6 +810,7 @@ quick-menu-now-opens = 目前用來開啟「{ $menu }」
 quick-menu-now-used-for = 目前用於「{ $action }」
 quick-menu-replace-opener = 取代
 quick-menu-or-finger-tap = 或手指輕點
+quick-menu-or-apple-pencil = 或使用 Apple Pencil
 quick-menu-pen-button-note = 如果繪圖筆按鈕在此沒有反應，請在繪圖板設定中將它設為按鍵，然後再按一次。
 quick-menu-remove-named = 移除 { $name }
 workspace-tool-description-correct-line = 直接在向量線條上塗抹以加粗、變細、平滑、捏合或重繪線條

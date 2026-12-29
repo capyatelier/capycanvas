@@ -287,3 +287,14 @@ shortcut-context-move-transform = pemindahan dan transformasi
 shortcut-context-color-sampling = pengambilan sampel warna
 
 shortcut-context-navigation = navigasi
+shortcut-apple-pencil = Apple Pencil
+shortcut-pencil-double-tap = Ketuk dua kali Pencil
+shortcut-pencil-squeeze = Remas Pencil
+shortcut-pencil-double-tap-short = Ketuk dua kali
+shortcut-pencil-squeeze-short = Remas
+shortcut-pencil-squeeze-pro = Remas (Apple Pencil Pro)
+shortcut-ipad-setting = Pengaturan iPad
+shortcut-pencil-switch-eraser = Beralih ke Penghapus
+shortcut-pencil-switch-previous = Beralih ke Alat Terakhir
+shortcut-pencil-off-in-ipad = Mati di Pengaturan iPad
+shortcut-pencil-ipad-shortcut = Pintasan iPad

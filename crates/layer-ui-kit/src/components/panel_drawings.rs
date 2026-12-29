@@ -275,45 +275,55 @@ fn paint_keycap<T, O>(ctx: &mut PaintCtx<'_, T, O>, theme: &CapyTheme, rect: Rec
 
 fn paint_mouse<T, O>(ctx: &mut PaintCtx<'_, T, O>, theme: &CapyTheme, rect: Rect) {
     let c = &theme.palette;
-    let (ox, oy, s) = fit_box(rect, 96.0, 64.0);
+    let (ox, oy, s) = fit_box(rect, 40.0, 64.0);
     let r = |x: f32, y: f32, w: f32, h: f32| Rect::new(ox + x * s, oy + y * s, w * s, h * s);
-    let (body, rad) = (r(30.0, 6.0, 36.0, 52.0), 18.0 * s);
+    let (body, rad) = (r(2.0, 6.0, 36.0, 52.0), 18.0 * s);
     ctx.with_clip(body, Radii::uniform(rad), |ctx| {
         ctx.declare(body).fill(device_fill(theme)).finish();
-        ctx.declare(r(48.0, 6.0, 18.0, 22.0)).fill(c.accent).finish();
+        ctx.declare(r(20.0, 6.0, 18.0, 22.0)).fill(c.accent).finish();
     });
     ctx.declare(body).radius(rad).border(Border::new(c.text, (2.0 * s).max(1.2))).finish();
-    bar(ctx, r(30.0, 27.0, 36.0, 2.0), 0.0, c.text);
-    bar(ctx, r(47.0, 6.0, 2.0, 22.0), 0.0, c.text);
+    bar(ctx, r(2.0, 27.0, 36.0, 2.0), 0.0, c.text);
+    bar(ctx, r(19.0, 6.0, 2.0, 22.0), 0.0, c.text);
+}
+
+fn paint_stylus_body<T, O>(
+    ctx: &mut PaintCtx<'_, T, O>, theme: &CapyTheme, (ox, oy, s): (f32, f32, f32), [cx, cy]: [f32; 2], barrel: f32,
+) -> impl Fn(f32, f32) -> [f32; 2] + use<T, O> {
+    let c = &theme.palette;
+    let (cs, sn) = ((-32.0_f32).to_radians().cos(), (-32.0_f32).to_radians().sin());
+    let rot = move |x: f32, y: f32| {
+        [ox + (cx + (x - 48.0) * cs - (y - 32.0) * sn) * s, oy + (cy + (x - 48.0) * sn + (y - 32.0) * cs) * s]
+    };
+    let stroke = (2.0 * s).max(1.2);
+    let (outer_w, inner_w, half) = (barrel * s + stroke * 2.0, (barrel * s - stroke * 1.4).max(2.0), barrel * 0.5);
+    ctx.polyline(vec![
+        PolylineVertex::new(rot(11.0, 32.0), stroke, c.text.0),
+        PolylineVertex::new(rot(26.5, 32.0), outer_w, c.text.0),
+        PolylineVertex::new(rot(82.5, 32.0), outer_w, c.text.0),
+    ], false);
+    ctx.polyline(vec![
+        PolylineVertex::new(rot(15.0, 32.0), (stroke * 0.4).max(0.5), device_fill(theme).0),
+        PolylineVertex::new(rot(26.5, 32.0), inner_w, device_fill(theme).0),
+        PolylineVertex::new(rot(82.5, 32.0), inner_w, device_fill(theme).0),
+    ], false);
+    ctx.polyline(vec![
+        PolylineVertex::new(rot(26.5, 32.0 - half), stroke, c.text.0),
+        PolylineVertex::new(rot(26.5, 32.0 + half), stroke, c.text.0),
+    ], false);
+    rot
 }
 
 fn paint_pen<T, O>(ctx: &mut PaintCtx<'_, T, O>, theme: &CapyTheme, rect: Rect, num: Option<u8>) {
     let c = &theme.palette;
-    let (ox, oy, s) = fit_box(rect, 96.0, 64.0);
-    let (cs, sn) = ((-32.0_f32).to_radians().cos(), (-32.0_f32).to_radians().sin());
-    let rot = |x: f32, y: f32| [ox + (48.0 + (x - 48.0) * cs - (y - 32.0) * sn) * s, oy + (32.0 + (x - 48.0) * sn + (y - 32.0) * cs) * s];
-    let stroke = (2.0 * s).max(1.2);
-    let (outer_w, inner_w) = (16.0 * s + stroke * 2.0, (16.0 * s - stroke * 1.4).max(2.0));
-    ctx.polyline(vec![
-        PolylineVertex::new(rot(10.0, 32.0), stroke, c.text.0),
-        PolylineVertex::new(rot(26.0, 32.0), outer_w, c.text.0),
-        PolylineVertex::new(rot(83.0, 32.0), outer_w, c.text.0),
-    ], false);
-    ctx.polyline(vec![
-        PolylineVertex::new(rot(14.5, 32.0), (stroke * 0.4).max(0.5), device_fill(theme).0),
-        PolylineVertex::new(rot(26.0, 32.0), inner_w, device_fill(theme).0),
-        PolylineVertex::new(rot(83.0, 32.0), inner_w, device_fill(theme).0),
-    ], false);
-    ctx.polyline(vec![
-        PolylineVertex::new(rot(26.0, 24.0), stroke, c.text.0),
-        PolylineVertex::new(rot(26.0, 40.0), stroke, c.text.0),
-    ], false);
+    let fit @ (ox, oy, s) = fit_box(rect, 78.0, 64.0);
+    let rot = paint_stylus_body(ctx, theme, fit, [36.0, 32.0], 16.0);
     ctx.polyline(vec![
         PolylineVertex::new(rot(42.0, 32.0), (8.5 * s).max(2.5), c.accent.0),
         PolylineVertex::new(rot(60.0, 32.0), (8.5 * s).max(2.5), c.accent.0),
     ], false);
     if let Some(n) = num {
-        let badge = Rect::new(ox + 13.0 * s, oy + 6.0 * s, 22.0 * s, 22.0 * s);
+        let badge = Rect::new(ox + 1.5 * s, oy + 6.0 * s, 22.0 * s, 22.0 * s);
         circle(ctx, badge.x + badge.width * 0.5, badge.y + badge.height * 0.5, 11.0 * s, c.accent);
         let ts = TypeStyle { size: (14.0 * s).max(9.0), line_height: (16.0 * s).max(10.0), weight: 700.0 };
         let tr = Rect::new(badge.x, badge.y + (badge.height - ts.line_height) * 0.5, badge.width, ts.line_height);
@@ -331,6 +341,36 @@ fn paint_taps<T, O>(ctx: &mut PaintCtx<'_, T, O>, theme: &CapyTheme, rect: Rect,
         ctx.declare(Rect::new(cx - or, cy - or, or * 2.0, or * 2.0)).circle()
             .border(Border::new(c.accent.with_alpha(0.45), (1.6 * s).max(1.0))).finish();
         circle(ctx, cx, cy, ir, c.accent);
+    }
+}
+
+fn paint_pencil_double_tap<T, O>(ctx: &mut PaintCtx<'_, T, O>, theme: &CapyTheme, rect: Rect) {
+    let c = &theme.palette;
+    let fit @ (_, _, s) = fit_box(rect, 96.0, 64.0);
+    let rot = paint_stylus_body(ctx, theme, fit, [50.0, 35.0], 12.0);
+    let [tx, ty] = rot(38.0, 17.5);
+    let stroke = (1.6 * s).max(1.0);
+    for (rad, alpha) in [(13.0 * s, 0.30), (9.0 * s, 0.55)] {
+        ctx.declare(Rect::new(tx - rad, ty - rad, rad * 2.0, rad * 2.0))
+            .circle().border(Border::new(c.accent.with_alpha(alpha), stroke)).finish();
+    }
+    circle(ctx, tx, ty, 4.6 * s, c.accent);
+}
+
+fn paint_pencil_squeeze<T, O>(ctx: &mut PaintCtx<'_, T, O>, theme: &CapyTheme, rect: Rect) {
+    let c = &theme.palette;
+    let fit @ (_, _, s) = fit_box(rect, 96.0, 64.0);
+    let rot = paint_stylus_body(ctx, theme, fit, [48.0, 32.0], 12.0);
+    let (stroke, soft) = ((2.4 * s).max(1.4), (2.0 * s).max(1.1));
+    for dir in [-1.0_f32, 1.0] {
+        for (offset, width, color) in [(14.5, soft, c.accent.with_alpha(0.45)), (10.0, stroke, c.accent)] {
+            let (tip, wing) = (32.0 + dir * offset, 32.0 + dir * (offset + 6.5));
+            ctx.polyline(vec![
+                PolylineVertex::new(rot(35.0, wing), width, color.0),
+                PolylineVertex::new(rot(41.5, tip), width, color.0),
+                PolylineVertex::new(rot(48.0, wing), width, color.0),
+            ], false);
+        }
     }
 }
 
@@ -356,19 +396,25 @@ pub(super) fn paint_opener_picture<T, O>(ctx: &mut PaintCtx<'_, T, O>, theme: &C
             "touch.tap.2" => paint_taps(ctx, theme, rect, 2),
             "touch.tap.3" => paint_taps(ctx, theme, rect, 3),
             "touch.tap.4" => paint_taps(ctx, theme, rect, 4),
+            "pencil.double_tap" => paint_pencil_double_tap(ctx, theme, rect),
+            "pencil.squeeze" => paint_pencil_squeeze(ctx, theme, rect),
             _ => {}
         },
     }
 }
 
-pub(super) fn paint_listen_devices<T, O>(ctx: &mut PaintCtx<'_, T, O>, theme: &CapyTheme, rect: Rect) {
-    let gap = (rect.width * 0.07).clamp(12.0, 32.0);
+pub(super) fn paint_listen_devices<T, O>(ctx: &mut PaintCtx<'_, T, O>, theme: &CapyTheme, rect: Rect, pen_buttons: bool) {
+    let gap = (rect.width * 0.07).clamp(16.0, 32.0);
     let dev_h = rect.height.min(74.0);
-    let dev_w = (dev_h * 1.5).min((rect.width - gap * 2.0) * 0.36);
-    let cap_s = (dev_h * 0.78).min(56.0);
-    let x0 = rect.x + (rect.width - (cap_s + dev_w * 2.0 + gap * 2.0)) * 0.5;
-    let cy = rect.y + rect.height * 0.5;
-    paint_keycap(ctx, theme, Rect::new(x0, cy - cap_s * 0.5, cap_s, cap_s), "");
-    paint_mouse(ctx, theme, Rect::new(x0 + cap_s + gap, cy - dev_h * 0.5, dev_w, dev_h));
-    paint_pen(ctx, theme, Rect::new(x0 + cap_s + dev_w + gap * 2.0, cy - dev_h * 0.5, dev_w, dev_h), None);
+    let (cap_s, mouse_w, pen_w) = ((dev_h * 0.78).min(56.0), dev_h * (40.0 / 64.0), dev_h * (78.0 / 64.0));
+    let gaps = if pen_buttons { 2.0 } else { 1.0 };
+    let scale = ((rect.width - gap * gaps) / (cap_s + mouse_w + if pen_buttons { pen_w } else { 0.0 })).clamp(0.25, 1.0);
+    let (h, cap, mouse, pen) = (dev_h * scale, cap_s * scale, mouse_w * scale, pen_w * scale);
+    let total_w = cap + gap + mouse + if pen_buttons { gap + pen } else { 0.0 };
+    let (x0, cy) = (rect.x + (rect.width - total_w) * 0.5, rect.y + rect.height * 0.5);
+    paint_keycap(ctx, theme, Rect::new(x0, cy - cap * 0.5, cap, cap), "");
+    paint_mouse(ctx, theme, Rect::new(x0 + cap + gap, cy - h * 0.5, mouse, h));
+    if pen_buttons {
+        paint_pen(ctx, theme, Rect::new(x0 + cap + mouse + gap * 2.0, cy - h * 0.5, pen, h), None);
+    }
 }

@@ -1361,6 +1361,7 @@ quick-menu-now-opens = Saat ini membuka { $menu }
 quick-menu-now-used-for = Saat ini digunakan untuk { $action }
 quick-menu-replace-opener = Ganti
 quick-menu-or-finger-tap = Atau ketukan jari
+quick-menu-or-apple-pencil = Atau dengan Apple Pencil
 quick-menu-pen-button-note = Jika tombol pena tidak merespons di sini, atur menjadi tombol papan ketik di pengaturan tablet Anda, lalu tekan lagi.
 quick-menu-remove-named = Hapus { $name }
 workspace-tool-description-correct-line = Tebalkan, tipiskan, haluskan, cubit, atau gambar ulang goresan vektor langsung pada garis

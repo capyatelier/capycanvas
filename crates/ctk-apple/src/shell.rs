@@ -207,9 +207,13 @@ fn open_shell(mtm: objc2::MainThreadMarker, config: ShellLaunchConfig, parts: Sh
         presses: HashMap::new(),
         mouse_buttons_down: 0,
         router_deadline_ns: None,
+        #[cfg(target_os = "ios")]
+        pencil_settings: None,
     };
     SHELL.with(|cell| *cell.borrow_mut() = Some(state));
     layout_changed();
+    #[cfg(target_os = "ios")]
+    crate::uikit::report_pencil_settings(mtm);
     Ok(opened)
 }
 
@@ -443,6 +447,8 @@ pub(crate) struct ShellState {
     presses: HashMap<u64, u64>,
     mouse_buttons_down: u8,
     router_deadline_ns: Option<u64>,
+    #[cfg(target_os = "ios")]
+    pencil_settings: Option<content_input::PencilSettings>,
 }
 
 impl ShellState {
@@ -540,14 +546,35 @@ impl ShellState {
     }
 
     #[cfg(target_os = "ios")]
-    pub(crate) fn pen_switch(&self, switch: content_input::PenSwitch) {
+    pub(crate) fn pencil_settings(&mut self, settings: content_input::PencilSettings) {
+        if self.pencil_settings == Some(settings) {
+            return;
+        }
+        self.pencil_settings = Some(settings);
         if let Some(sink) = &self.content_sink {
-            sink.on_content_event(RoutedContentEvent::PenSwitch(switch));
+            sink.on_content_event(RoutedContentEvent::PencilSettings(settings));
+        }
+    }
+
+    #[cfg(target_os = "ios")]
+    pub(crate) fn pencil_gesture(
+        &mut self,
+        settings: content_input::PencilSettings,
+        gesture: content_input::PencilGesture,
+        position_logical: Option<[f32; 2]>,
+    ) {
+        self.pencil_settings(settings);
+        if let Some(sink) = &self.content_sink {
+            sink.on_content_event(RoutedContentEvent::PencilGesture { gesture, position_logical });
         }
     }
 
     fn bind_content_sink(&mut self, sink: Arc<dyn ContentEventSink>) {
         sink.on_content_event(RoutedContentEvent::ContentGeometry { layout: self.shared.shell.layout.load_full() });
+        #[cfg(target_os = "ios")]
+        if let Some(settings) = self.pencil_settings {
+            sink.on_content_event(RoutedContentEvent::PencilSettings(settings));
+        }
         self.content_sink = Some(sink);
     }
 

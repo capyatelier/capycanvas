@@ -363,6 +363,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         // A recording is window state, shared by parked and active documents.
         self.engine.recording = previous.engine.recording.clone();
         self.state.platform = previous.state.platform;
+        self.state.preferences.pencil_settings = previous.state.preferences.pencil_settings;
         self.platform_prediction_available = previous.platform_prediction_available;
         self.gallery_shown = previous.gallery_shown;
         self.interaction.touch_policy = previous.interaction.touch_policy;

@@ -313,14 +313,36 @@ classes. Bluetooth support alone does not make a device compatible.
 
 ## Touch gestures and pen buttons
 
-The Touch page maps finger taps and Pen & Mouse maps pen side buttons to the same
-shortcut definitions, and the Quick Menus page manages each quick menu's tabs and
-openers (keys, right-click, pen buttons and finger taps). By default a two-finger tap undoes, a three-finger tap redoes, and Pen button 1
-samples color while held, while the starter quick menu (**Essentials**) opens with Y, right-click
-(except in Clip Studio Paint Style) and Pen button 2. Four-finger taps and Pen button 3
-on Linux do nothing until chosen. An unbound pen button stays with the tablet driver and the host's
-previous behavior. Tap overrides are stored under `gestures`, keyed by trigger ID.
-An empty value turns off a default. Quick menus are stored in `quick_menus` and each menu's last tab in `quick_menu_tabs`.
+The Touch page maps finger taps and Pen & Mouse maps pen side buttons (or, on
+iPad, Apple Pencil double-tap and squeeze) to the same shortcut definitions, and
+the Quick Menus page manages each quick menu's tabs and openers (keys,
+right-click, pen buttons, finger taps and Apple Pencil gestures). By default a
+two-finger tap undoes, a three-finger tap redoes, and Pen button 1 samples color
+while held, while the starter quick menu (**Essentials**) opens with Y,
+right-click (except in Clip Studio Paint Style) and Pen button 2. Four-finger
+taps and Pen button 3 on Linux do nothing until chosen. An unbound pen button
+stays with the tablet driver and the host's previous behavior. Tap and Apple
+Pencil overrides are stored under `gestures`, keyed by trigger ID. An empty
+value turns off a default (or, for Apple Pencil, chooses Nothing instead of
+following iPad Settings). Quick menus are stored in `quick_menus` and each
+menu's last tab in `quick_menu_tabs`.
+
+On iPad, when the shell reports iPad Settings › Apple Pencil, Pen & Mouse shows
+an **Apple Pencil** group (in place of Pen buttons) with **Double-tap** and
+**Squeeze (Apple Pencil Pro)**, and Quick Menus › **Add Shortcut** adds **Or
+with Apple Pencil** cards and leaves out the pen side-button note and drawing.
+With no override in `gestures` or `quick_menus`, both gestures follow iPad
+Settings (Switch to Eraser, Switch to Last Tool, Show Tool Palette on the first
+quick menu's last tab, Show Color Palette on the first menu with a Color tab,
+Show Ink Attributes on the first menu with a Tool Set tab; Off and a system
+shortcut win over any choice saved in Capy and run nothing). Both gestures are
+one-shot and open the shared finger-tap picker, which lists **iPad setting**
+(for Apple Pencil), **Nothing**, **Quick Menus** and the actions. A gesture
+opens a quick menu at the hovering tip, else the last Pencil position on the
+canvas, else the center of the free canvas; repeating it closes the menu, while
+another gesture's requested tab switches in place without overwriting the menu's
+last tab unless the painter picks a tab. Removing a Pencil gesture from a menu's
+Opens with sets it to Nothing rather than back to iPad setting.
 
 Each pen button opens its own page with an action per tool category, stored
 under `pen_buttons`. Tools, brushes and modes last while the button is held;

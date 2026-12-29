@@ -1,6 +1,6 @@
 //! Transient application interaction state. Never saved in a workspace and
 //! never mixed into the high-rate pen history queue.
-use crate::{ContactPhase, UiChange};
+use crate::{ContactPhase, PencilGesture, PencilSettings, UiChange};
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -43,14 +43,6 @@ impl From<layer_engine::ToolKind> for PointerKind {
             _ => Self::Pen,
         }
     }
-}
-
-/// The system's choice for a stylus gesture, such as an Apple Pencil double-tap.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum StylusAction {
-    SwitchEraser,
-    SwitchPrevious,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -280,8 +272,13 @@ pub enum UiInput {
         button: PenButton,
         pressed: bool,
     },
-    StylusAction {
-        action: StylusAction,
+    PencilSettings {
+        settings: PencilSettings,
+    },
+    PencilGesture {
+        gesture: PencilGesture,
+        #[serde(default)]
+        position: Option<[f32; 2]>,
     },
     Axes {
         pan: [f32; 2],

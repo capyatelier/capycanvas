@@ -371,7 +371,7 @@ fn shortcut_page_categories_filters_and_key_search() {
 
     preference(&mut s, PreferenceAction::OpenActionPicker { trigger: "touch.tap.2".into() });
     let picker = s.preferences().unwrap().shortcut_page.picker.unwrap();
-    assert!(!picker.nothing);
+    assert!(!picker.leading.iter().any(|a| a.selected));
     let pencil = picker.sections.iter().flat_map(|s| &s.actions).find(|a| a.id == "brush.2").unwrap();
     assert_eq!(pencil.detail, "Brush for the Pencil tool");
     let undo = picker.sections.iter().flat_map(|s| &s.actions).find(|a| a.id == "command.Undo").unwrap();

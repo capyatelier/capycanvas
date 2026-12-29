@@ -100,7 +100,7 @@ pub(super) fn form<'a>(snap: &'a UiSnapshot, view: &'a PreferencesView, fields: 
         } else {
             card(
                 ctk::hash_key(("qm-listen", opener_page.menu)),
-                CardPicture::ListenDevices,
+                CardPicture::ListenDevices { pen_buttons: opener_page.has_pen_buttons },
                 opener_page.message.as_deref().unwrap_or(&opener_page.prompt),
             )
         };
@@ -108,28 +108,35 @@ pub(super) fn form<'a>(snap: &'a UiSnapshot, view: &'a PreferencesView, fields: 
             id: D::QuickMenuOpenerBox,
             grid: Box::new(FormCardGrid { kind: CardGridKind::Single, cards: vec![box_card], trailing: None, visuals, drag: None }),
         });
-        if !opener_page.finger_taps.is_empty() {
-            blocks.push(FormBlock::Heading(&copy.or_finger_tap));
-            blocks.push(FormBlock::Cards {
-                id: D::QuickMenuOpenerTaps,
-                grid: Box::new(FormCardGrid {
-                    kind: CardGridKind::Taps,
-                    cards: opener_page.finger_taps.iter().enumerate().map(|(i, tap)| FormCard {
-                        subtitle: &tap.detail,
-                        enabled: tap.enabled,
-                        ..card(
-                            ctk::hash_key(("qm-tap", i)),
-                            CardPicture::Opener { opener: &tap.opener, key_parts: &[] },
-                            &tap.label,
-                        )
-                    }).collect(),
-                    trailing: None,
-                    visuals,
-                    drag: None,
-                }),
-            });
+        for (id, heading, key_tag, choices) in [
+            (D::QuickMenuOpenerTaps, &copy.or_finger_tap, "qm-tap", &opener_page.finger_taps),
+            (D::QuickMenuOpenerPencil, &copy.or_apple_pencil, "qm-pencil", &opener_page.pencil_gestures),
+        ] {
+            if !choices.is_empty() {
+                blocks.push(FormBlock::Heading(heading));
+                blocks.push(FormBlock::Cards {
+                    id,
+                    grid: Box::new(FormCardGrid {
+                        kind: CardGridKind::Taps,
+                        cards: choices.iter().enumerate().map(|(i, choice)| FormCard {
+                            subtitle: &choice.detail,
+                            enabled: choice.enabled,
+                            ..card(
+                                ctk::hash_key((key_tag, i)),
+                                CardPicture::Opener { opener: &choice.opener, key_parts: &[] },
+                                &choice.label,
+                            )
+                        }).collect(),
+                        trailing: None,
+                        visuals,
+                        drag: None,
+                    }),
+                });
+            }
         }
-        blocks.push(FormBlock::Note(&copy.pen_button_note));
+        if opener_page.has_pen_buttons {
+            blocks.push(FormBlock::Note(&copy.pen_button_note));
+        }
         return Some(Form { blocks });
     }
 
@@ -140,6 +147,7 @@ pub(super) fn form<'a>(snap: &'a UiSnapshot, view: &'a PreferencesView, fields: 
             grid: Box::new(FormCardGrid {
                 kind: CardGridKind::Keys,
                 cards: detail.openers.iter().map(|opener| FormCard {
+                    subtitle: &opener.detail,
                     tip: &opener.label,
                     remove: Some(&opener.remove_label),
                     pulse: opener.highlight,
@@ -266,12 +274,13 @@ pub(super) fn activate(view: &PreferencesView, item: D, target: FormTarget) -> O
             let capture = view.capture.as_ref().filter(|c| c.conflict.is_some())?;
             Some(Activation::Action(preference(capture.confirm_action())))
         }
-        (D::QuickMenuOpenerTaps, FormTarget::Option(index)) => {
+        (D::QuickMenuOpenerTaps | D::QuickMenuOpenerPencil, FormTarget::Option(index)) => {
             let opener_page = page.opener_page.as_ref()?;
-            let tap = opener_page.finger_taps.get(index).filter(|t| t.enabled)?;
+            let choices = if item == D::QuickMenuOpenerTaps { &opener_page.finger_taps } else { &opener_page.pencil_gestures };
+            let choice = choices.get(index).filter(|c| c.enabled)?;
             Some(Activation::Action(preference(PreferenceAction::PickQuickMenuOpener {
                 menu: opener_page.menu,
-                opener: tap.opener.clone(),
+                opener: choice.opener.clone(),
             })))
         }
         (D::QuickMenuOpeners, FormTarget::Option(index)) => {
@@ -1832,5 +1841,80 @@ mod tests {
                 }),
             })]
         );
+    }
+
+    #[test]
+    fn apple_pencil_preferences_picker_and_opener_page_on_ipad_light_and_dark() {
+        let vp = [1100.0, 820.0];
+        for dark in [false, true] {
+            let mut m = Mounted::open(Platform::Ios, vp, dark);
+            m.session.input(layer_ui::UiInput::PencilSettings {
+                settings: layer_ui::PencilSettings {
+                    double_tap: layer_ui::PencilPreferredAction::SwitchEraser,
+                    squeeze: layer_ui::PencilPreferredAction::ShowToolPalette,
+                },
+            }).unwrap();
+            m.sync([preference(PreferenceAction::Page { page: SettingsPage::Input })]);
+            let snap = snapshot_of(&mut m.session);
+            let prefs = m.session.preferences().unwrap();
+            let fields = FormHost::default();
+            let input_form = super::super::preferences_form(&snap, &prefs, &fields, None, None);
+            let headings: Vec<&str> = input_form.blocks.iter().filter_map(|b| match b {
+                FormBlock::Heading(h) => Some(*h),
+                _ => None,
+            }).collect();
+            assert!(headings.contains(&"Apple Pencil"));
+            assert!(!headings.contains(&"Eraser end"), "empty Eraser end heading is hidden on iPad");
+
+            let open_sq = m.click(D::Trigger(0, 1), FormTarget::Activate);
+            assert_eq!(open_sq, [preference(PreferenceAction::OpenActionPicker { trigger: layer_ui::PENCIL_SQUEEZE_TRIGGER.into() })]);
+            m.sync(open_sq);
+            assert!(m.hit(D::PickerNothing, FormTarget::Option(0)).is_some(), "iPad setting option");
+            assert!(m.hit(D::PickerNothing, FormTarget::Option(1)).is_some(), "Nothing option");
+            let pick_essentials = m.click(D::PickerSection(0), FormTarget::Option(0));
+            assert_eq!(pick_essentials, [preference(PreferenceAction::ChooseAction { id: layer_ui::quick_menu_action_id(STARTER_QUICK_MENU_ID) })]);
+            m.sync(pick_essentials);
+
+            m.sync([
+                preference(PreferenceAction::Page { page: SettingsPage::QuickMenus }),
+                preference(PreferenceAction::EditQuickMenu { menu: STARTER_QUICK_MENU_ID }),
+            ]);
+            let detail = m.session.preferences().unwrap().quick_menus.detail.unwrap();
+            assert!(detail.openers.iter().any(|o| o.label == "Pencil squeeze"));
+
+            m.session.input(layer_ui::UiInput::PencilSettings {
+                settings: layer_ui::PencilSettings {
+                    double_tap: layer_ui::PencilPreferredAction::SwitchEraser,
+                    squeeze: layer_ui::PencilPreferredAction::Ignore,
+                },
+            }).unwrap();
+            m.sync([]);
+            let sq_card = m.hit(D::QuickMenuOpeners, FormTarget::Option(2)).expect("Pencil squeeze opener card");
+            let built_blocked = m.host.build_scene(vp, 1.0, Some(dark), m.t + 1);
+            let off_run = built_blocked.scene.text_runs_in_view().into_iter().find(|(run, r)| {
+                run.text.as_ref() == "Off in iPad Settings"
+                    && r.x >= sq_card.x && r.max_x() <= sq_card.max_x() + 0.5
+                    && r.y >= sq_card.y && r.max_y() <= sq_card.max_y() + 0.5
+            });
+            assert!(off_run.is_some(), "Opens with card paints Off in iPad Settings inside card bounds");
+
+            m.session.input(layer_ui::UiInput::PencilSettings {
+                settings: layer_ui::PencilSettings {
+                    double_tap: layer_ui::PencilPreferredAction::SwitchEraser,
+                    squeeze: layer_ui::PencilPreferredAction::ShowToolPalette,
+                },
+            }).unwrap();
+            m.sync([preference(PreferenceAction::BeginQuickMenuOpener { menu: STARTER_QUICK_MENU_ID, replace: None })]);
+            let view = m.session.preferences().unwrap();
+            assert_eq!(view.quick_menus.opener_page.as_ref().unwrap().title, "Add Shortcut");
+            let snap = snapshot_of(&mut m.session);
+            let opener_fields = FormHost::default();
+            let opener_form = form(&snap, &view, &opener_fields, None).unwrap();
+            assert!(!opener_form.blocks.iter().any(|b| matches!(b, FormBlock::Note(_))), "pen button note omitted on iPad");
+            assert!(m.hit(D::QuickMenuOpenerPencil, FormTarget::Option(0)).is_some());
+            let pick_dt = m.click(D::QuickMenuOpenerPencil, FormTarget::Option(0));
+            m.sync(pick_dt);
+            assert_eq!(m.session.preferences().unwrap().quick_menus.opener_page.unwrap().conflict.unwrap().label, "Pencil double-tap");
+        }
     }
 }

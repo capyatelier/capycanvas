@@ -297,6 +297,8 @@ impl ModelMsg for OwnerMsg {
             | OwnerMsg::PointerHover(_)
             | OwnerMsg::StopScroll
             | OwnerMsg::EndHeldPens
+            | OwnerMsg::PencilSettings(_)
+            | OwnerMsg::PencilGesture { .. }
             | OwnerMsg::CanvasGeometry { .. } => Route::Input,
             OwnerMsg::Shutdown => Route::Shutdown,
             _ => Route::Queued,
@@ -313,6 +315,8 @@ impl ModelMsg for OwnerMsg {
             OwnerMsg::Pointer { phase: ContactPhase::Down, .. }
             | OwnerMsg::StopScroll
             | OwnerMsg::EndHeldPens
+            | OwnerMsg::PencilSettings(_)
+            | OwnerMsg::PencilGesture { .. }
             | OwnerMsg::CanvasGeometry { .. } => true,
             _ => false,
         }
@@ -4979,7 +4983,10 @@ impl OwnerLoopState {
             }
             OwnerMsg::ReleaseKeys => self.rt.apply_input(layer_ui::UiInput::ReleaseKeys),
             OwnerMsg::PenButton { held, origin } => self.rt.sync_pen_side_button(held, origin),
-            OwnerMsg::StylusAction(action) => self.rt.apply_input(layer_ui::UiInput::StylusAction { action }),
+            OwnerMsg::PencilSettings(settings) => self.rt.apply_input(layer_ui::UiInput::PencilSettings { settings }),
+            OwnerMsg::PencilGesture { gesture, position_logical } => {
+                self.rt.apply_input(layer_ui::UiInput::PencilGesture { gesture, position: position_logical });
+            }
             OwnerMsg::ShowDrawings => {
                 self.rt.stop_pan_momentum();
                 let _ = self.rt.ui_tx.send(UiMsg::App(CapyUiEvent::ShowDrawings, Delivery::BeforeRender));
@@ -10140,20 +10147,57 @@ mod tests {
 
     #[test]
     fn a_pencil_double_tap_or_squeeze_switches_between_the_brush_and_the_eraser() {
-        use content_input::PenSwitch;
+        use content_input::{PencilGesture, PencilPreferredAction, PencilSettings};
         use ctk_runtime::router::{ContentEventSink, RoutedContentEvent};
         let mut owner = super::fixture::OwnerFixture::new([1200, 800]);
         owner.turn();
         let sink = crate::capy_app::CapyContentSink::new(owner.sender(), Arc::new(crate::capy_app::wayland_pen_device_info));
-        let mut erases_after = |switch| {
-            sink.on_content_event(RoutedContentEvent::PenSwitch(switch));
+        sink.on_content_event(RoutedContentEvent::PencilSettings(PencilSettings {
+            double_tap: PencilPreferredAction::SwitchEraser,
+            squeeze: PencilPreferredAction::SwitchPrevious,
+        }));
+        owner.turn();
+        let mut erases_after = |gesture| {
+            sink.on_content_event(RoutedContentEvent::PencilGesture { gesture, position_logical: None });
             owner.turn();
             owner.session().command(layer_ui::CommandId::Eraser).selected
         };
-        assert!(erases_after(PenSwitch::Eraser));
-        assert!(!erases_after(PenSwitch::Eraser), "a second one returns to the brush");
-        assert!(erases_after(PenSwitch::Previous), "the last used tool is the eraser");
-        assert!(!erases_after(PenSwitch::Previous));
+        assert!(erases_after(PencilGesture::DoubleTap));
+        assert!(!erases_after(PencilGesture::DoubleTap), "a second one returns to the brush");
+        assert!(erases_after(PencilGesture::Squeeze), "the last used tool is the eraser");
+        assert!(!erases_after(PencilGesture::Squeeze));
+    }
+
+    #[test]
+    fn a_squeeze_that_ends_before_the_pen_lifts_opens_no_menu_in_the_same_turn() {
+        use content_input::{PencilGesture, PencilPreferredAction, PencilSettings};
+        let mut owner = super::fixture::OwnerFixture::new([1200, 800]);
+        owner.turn();
+        owner.dispatch(UiAction::Invoke { command: layer_ui::CommandId::NewVectorLayer });
+        owner.turn();
+        let squeeze = || OwnerMsg::PencilGesture { gesture: PencilGesture::Squeeze, position_logical: None };
+        owner.send(OwnerMsg::PencilSettings(PencilSettings {
+            double_tap: PencilPreferredAction::SwitchEraser,
+            squeeze: PencilPreferredAction::ShowToolPalette,
+        }));
+        let device = Arc::new(content_input::InputDevice::pen(1, content_input::Axes::PRESSURE, content_input::DeviceFeatures::default(), 0));
+        let info = Arc::new(crate::capy_app::headless_pen_device_info(&device));
+        let mut normalizer = content_input::ContactNormalizer::new();
+        let mut contact = |x: f32, phase, time_ns| {
+            let sample = content_input::Sample { position: [x, 400.], pressure: 0.5, tilt: [0.; 2], twist: 0., distance: 0., time_ns, phase, estimate: None };
+            let meta = content_input::BatchMeta::new(Arc::clone(&device), 1, content_input::ToolKind::Pen, content_input::SampleFlags::PRIMARY, time_ns);
+            OwnerMsg::Contact { batch: normalizer.normalize_real(meta, &[sample]).pop().unwrap(), info: Arc::clone(&info) }
+        };
+        owner.send(contact(500., PenPhase::Down, 10_000_000));
+        owner.turn();
+        owner.send(contact(600., PenPhase::Move, 20_000_000));
+        owner.send(squeeze());
+        owner.send(contact(620., PenPhase::Up, 30_000_000));
+        owner.turn();
+        assert!(owner.session().state().customization.quick_menu.is_none());
+        owner.send(squeeze());
+        owner.turn();
+        assert!(owner.session().state().customization.quick_menu.is_some());
     }
 
     #[test]

@@ -37,6 +37,10 @@ fn trigger_groups(view: &PreferencesView) -> Vec<(&str, Vec<&TriggerRow>)> {
     groups
 }
 
+pub(super) fn has_trigger_rows(view: &PreferencesView, section: &str) -> bool {
+    trigger_page(view) && trigger_groups(view).iter().any(|(title, rows)| *title == section && !rows.is_empty())
+}
+
 pub(super) fn trigger_rows<'a>(view: &'a PreferencesView, section: &str, blocks: &mut Vec<FormBlock<'a, D>>) {
     if !trigger_page(view) { return; }
     for (index, (_, rows)) in trigger_groups(view).into_iter().enumerate().filter(|(_, (title, _))| *title == section) {
@@ -81,8 +85,9 @@ pub(super) fn field_values(view: &PreferencesView) -> Option<(D, FormValue<'_>)>
 fn visible_modifiers(view: &PreferencesView) -> impl Iterator<Item = &layer_ui::ModifierKeyRow> { view.shortcut_page.modifiers.iter().filter(|m| m.visible) }
 
 fn picker_ids(picker: &ActionPickerView) -> impl Iterator<Item = (Option<u16>, usize, &str)> {
-    picker.nothing_visible.then_some((None, 0, "")).into_iter().chain(picker.sections.iter().enumerate()
-        .flat_map(|(section, s)| s.actions.iter().enumerate().map(move |(index, action)| (Some(section as u16), index, action.id.as_str()))))
+    picker.leading.iter().enumerate().map(|(index, action)| (None, index, action.id.as_str()))
+        .chain(picker.sections.iter().enumerate()
+            .flat_map(|(section, s)| s.actions.iter().enumerate().map(move |(index, action)| (Some(section as u16), index, action.id.as_str()))))
 }
 
 fn groups(view: &PreferencesView) -> Vec<(&str, Vec<&ShortcutRow>)> {
@@ -159,7 +164,9 @@ pub(super) fn activate(view: &PreferencesView, item: D, target: FormTarget) -> O
             action(PreferenceAction::OpenPenButtonPicker { trigger: editor.trigger.clone(), category: editor.actions.get(index)?.category })
         }
         (D::ResetPen, _) => action(PreferenceAction::ResetTrigger { trigger: pen(view)?.trigger.clone() }),
-        (D::PickerNothing, _) => action(PreferenceAction::ChooseAction { id: String::new() }),
+        (D::PickerNothing, FormTarget::Option(index)) => {
+            action(PreferenceAction::ChooseAction { id: picker(view)?.leading.get(index)?.id.clone() })
+        }
         (D::PickerReset, _) => action(PreferenceAction::ResetTrigger { trigger: picker(view).filter(|picker| picker.modified)?.trigger.clone() }),
         (D::PickerSection(section), FormTarget::Option(index)) => {
             let id = picker_ids(picker(view)?).find(|(s, i, _)| *s == Some(section) && *i == index)?.2.to_owned();
@@ -392,14 +399,22 @@ fn picker_search<'a>(view: &'a PreferencesView, picker: &'a ActionPickerView, fi
     let search = cell(D::PickerSearch, "", FormControl::Field { field: fields.field(D::PickerSearch), placeholder: &copy.search_actions, unit: "", steps: false },
         Caption::Hidden, 1.0);
     let reset = picker.modified.then(|| cell(D::PickerReset, "", FormControl::Icon { icon: "edit-undo-symbolic", label: &copy.reset_default }, Caption::Hidden, 0.0));
-    Form { blocks: vec![FormBlock::Lead(&picker.description), cells(std::iter::once(search).chain(reset).collect())] }
+    let mut blocks = Vec::new();
+    if !picker.description.is_empty() {
+        blocks.push(FormBlock::Lead(&picker.description));
+    }
+    blocks.push(cells(std::iter::once(search).chain(reset).collect()));
+    Form { blocks }
 }
 
 fn picker_form<'a>(view: &'a PreferencesView, picker: &'a ActionPickerView) -> Form<'a, D> {
     let copy = &view.shortcut_copy;
     let mut blocks = Vec::new();
-    if picker.nothing_visible {
-        blocks.push(FormBlock::Picks { id: D::PickerNothing, entries: vec![FormEntry { selected: picker.nothing, ..entry(&picker.nothing_label) }] });
+    if !picker.leading.is_empty() {
+        blocks.push(FormBlock::Picks {
+            id: D::PickerNothing,
+            entries: picker.leading.iter().map(|a| FormEntry { selected: a.selected, ..entry(&a.label) }).collect(),
+        });
     }
     if picker.is_empty() {
         blocks.push(FormBlock::Heading(&copy.no_results));

@@ -39,6 +39,9 @@ impl Platform {
     pub fn pen_buttons(self) -> bool {
         matches!(self, Self::Gtk | Self::Windows | Self::Android | Self::Mac) || self.web()
     }
+    pub fn apple_pencil(self) -> bool {
+        matches!(self, Self::Ios)
+    }
     pub fn touch_primary(self) -> bool {
         matches!(self, Self::Ios | Self::Android)
     }
@@ -865,6 +868,8 @@ pub struct PreferencesState {
     pub(crate) quick_menu_highlight: Option<(u64, crate::QuickMenuHighlightTarget)>,
     #[serde(skip)]
     next_highlight_token: u64,
+    #[serde(skip)]
+    pub(crate) pencil_settings: Option<PencilSettings>,
 }
 #[derive(Clone, Debug)]
 enum PreferenceErrorSource {
@@ -894,6 +899,7 @@ struct PreferenceErrorAction {
     capture: Option<ShortcutCapture>,
     editing_shortcut: Option<String>,
     shortcut_page: crate::shortcut_page::ShortcutPageState,
+    pencil_settings: Option<PencilSettings>,
 }
 impl PreferenceErrorSource {
     fn message(&self, platform: Platform, localizer: &Localizer) -> Option<String> {
@@ -906,6 +912,7 @@ impl PreferenceErrorSource {
             capture: source.capture.clone(),
             editing_shortcut: source.editing_shortcut.clone(),
             shortcut_page: source.shortcut_page.clone(),
+            pencil_settings: source.pencil_settings,
             ..Default::default()
         }.try_edit(&mut source.settings.clone(), source.action.clone(), platform, localizer).err().map(|error| error.message(localizer))
     }
@@ -1032,7 +1039,8 @@ impl PreferencesState {
     }
     pub(crate) fn close(&mut self) {
         let next_highlight_token = self.next_highlight_token;
-        *self = Self { next_highlight_token, ..Self::default() };
+        let pencil_settings = self.pencil_settings;
+        *self = Self { next_highlight_token, pencil_settings, ..Self::default() };
     }
     pub(crate) fn close_quick_menu_picker(&mut self) {
         self.quick_menu_picker = None;
@@ -2069,6 +2077,15 @@ impl PreferencesState {
     ) -> PreferencesView {
         let query = crate::search::normalize(self.query.trim());
         let mut pages = settings.localized_pages(platform, localizer);
+        if self.pencil_settings.is_some()
+            && let Some(input) = pages.iter_mut().find(|page| page.id == SettingsPage::Input)
+        {
+            let at = input.groups.len().saturating_sub(1);
+            input.groups.insert(at, PreferenceGroup {
+                title: localizer.text(MessageId::SHORTCUT_APPLE_PENCIL).to_string(),
+                rows: Vec::new(),
+            });
+        }
         let canonical_pages = settings.pages(platform);
         for row in pages
             .iter_mut()
@@ -2140,15 +2157,15 @@ impl PreferencesState {
                 }
             }
         }
-        let shortcuts = crate::shortcut_page::rows_localized(settings, platform, &self.shortcut_page, &self.shortcut_query, localizer);
-        let shortcut_page = crate::shortcut_page::view_localized(settings, platform, &self.shortcut_page, &self.shortcut_query, &shortcuts, localizer);
+        let shortcuts = crate::shortcut_page::rows_localized(settings, platform, self.pencil_settings, &self.shortcut_page, &self.shortcut_query, localizer);
+        let shortcut_page = crate::shortcut_page::view_localized(settings, platform, self.pencil_settings, &self.shortcut_page, &self.shortcut_query, &shortcuts, localizer);
         let english = Localizer::shared(UiLanguage::English);
         let canonical_shortcuts = if query.is_empty() || localizer.language() == UiLanguage::English { Vec::new() } else {
-            crate::shortcut_page::rows_localized(settings, platform, &self.shortcut_page, &self.shortcut_query, &english)
+            crate::shortcut_page::rows_localized(settings, platform, self.pencil_settings, &self.shortcut_page, &self.shortcut_query, &english)
         };
         let canonical_by_id: std::collections::BTreeMap<_, _> = canonical_shortcuts.iter().map(|row| (row.id.as_str(), row)).collect();
         let canonical_triggers = if query.is_empty() || localizer.language() == UiLanguage::English { Vec::new() } else {
-            crate::shortcut_page::trigger_rows(settings, platform, &english)
+            crate::shortcut_page::trigger_rows(settings, platform, self.pencil_settings, &english)
         };
         let qm_page_title = SettingsPage::QuickMenus.localized_title(localizer);
         let qm_english_title = SettingsPage::QuickMenus.title();
@@ -2204,12 +2221,13 @@ impl PreferencesState {
             highlight,
             drawing_open,
             platform,
+            self.pencil_settings,
             localizer,
         );
         for trigger in &shortcut_page.triggers {
             let canonical = canonical_triggers.iter().find(|row| row.id == trigger.id).unwrap_or(trigger);
-            if !query.is_empty() && crate::search::normalize(&format!("{} {} {} {} {} {} {} {}", SettingsPage::Shortcuts.localized_title(localizer), trigger.label, trigger.action, trigger.detail,
-                SettingsPage::Shortcuts.title(), canonical.label, canonical.action, canonical.detail)).contains(&query) {
+            if !query.is_empty() && crate::search::normalize(&format!("{} {} {} {} {} {} {} {} {} {}", SettingsPage::Shortcuts.localized_title(localizer), trigger.section, trigger.label, trigger.action, trigger.detail,
+                SettingsPage::Shortcuts.title(), canonical.section, canonical.label, canonical.action, canonical.detail)).contains(&query) {
                 search_results.push(PreferenceSearchResult {
                     title: trigger.label.clone(),
                     description: trigger.page.localized_title(localizer),
@@ -2426,6 +2444,7 @@ impl PreferencesState {
                         capture: self.capture.clone(),
                         editing_shortcut: self.editing_shortcut.clone(),
                         shortcut_page: self.shortcut_page.clone(),
+                        pencil_settings: self.pencil_settings,
                     })),
                 },
             });
@@ -2670,7 +2689,7 @@ impl PreferencesState {
                 {
                     let replacing = self.replacing_quick_menu_opener.clone();
                     settings
-                        .set_quick_menu_opener(menu_id, opener.clone(), replacing.as_ref(), replace, platform, localizer)
+                        .set_quick_menu_opener(menu_id, opener.clone(), replacing.as_ref(), replace, platform, self.pencil_settings, localizer)
                         .map_err(PreferenceEditError::Localized)?;
                     self.highlight_quick_menu(crate::QuickMenuHighlightTarget::Opener(menu_id, opener));
                     self.clear_quick_menu_opener_capture();
@@ -2708,7 +2727,7 @@ impl PreferencesState {
                     claimed.quick_menus = Some(menus.iter().filter(|m| m.id == crate::STARTER_QUICK_MENU_ID).cloned().collect());
                     for menu in menus.iter_mut().filter(|m| m.id != crate::STARTER_QUICK_MENU_ID) {
                         if let Some(openers) = &mut menu.openers {
-                            openers.retain(|o| !claimed.opener_claimed_by_other(menu.id, o, platform, localizer));
+                            openers.retain(|o| !o.is_pencil() && !claimed.opener_claimed_by_other(menu.id, o, platform, self.pencil_settings, localizer));
                         }
                     }
                     settings.quick_menus = Some(menus);
@@ -2834,15 +2853,18 @@ impl PreferencesState {
                     return Ok(());
                 }
                 let (trigger, _) = self.shortcut_page.picker.clone().ok_or(localizer.text(MessageId::SETTINGS_CHOOSE_A_GESTURE_OR_PEN_BUTTON_FIRST).to_string())?;
-                crate::shortcut_page::choose_localized(settings, platform, &trigger, &id, localizer)?;
+                crate::shortcut_page::choose_localized(settings, platform, self.pencil_settings, &trigger, &id, localizer)?;
                 self.shortcut_page.picker = None;
             }
             PreferenceAction::ResetTrigger { trigger } => {
-                if !crate::GESTURE_TRIGGERS.iter().any(|t| t.id == trigger) {
+                let Some(def) = crate::GESTURE_TRIGGERS.iter().find(|t| t.id == trigger) else {
                     return Err(PreferenceEditError::Localized(localizer.text(MessageId::SETTINGS_UNKNOWN_GESTURE_OR_PEN_BUTTON).to_string()));
-                }
+                };
                 settings.gestures.remove(&trigger);
                 settings.pen_buttons.remove(&trigger);
+                if !def.held {
+                    settings.steal_quick_menu_opener(&crate::QuickMenuOpener::Gesture { trigger: trigger.clone() }, platform, localizer);
+                }
                 self.shortcut_page.picker = None;
             }
             PreferenceAction::CloseActionPicker => {
@@ -3024,7 +3046,7 @@ impl PreferencesState {
         localizer: &Localizer,
     ) {
         let replacing = self.replacing_quick_menu_opener.clone();
-        match settings.try_set_quick_menu_opener(menu, opener.clone(), replacing.as_ref(), false, platform, localizer) {
+        match settings.try_set_quick_menu_opener(menu, opener.clone(), replacing.as_ref(), false, platform, self.pencil_settings, localizer) {
             Ok(crate::quick_menus::SetOpenerOutcome::Saved(_)) => {
                 self.highlight_quick_menu(crate::QuickMenuHighlightTarget::Opener(menu, opener));
                 self.clear_quick_menu_opener_capture();
@@ -3113,7 +3135,7 @@ impl PreferencesState {
             {
                 capture.shortcut = opener.localized_label(platform, localizer);
                 capture.conflict = settings
-                    .opener_owner(menu_id, opener, platform, localizer)
+                    .opener_owner(menu_id, opener, platform, self.pencil_settings, localizer)
                     .and_then(|owner| owner.detail(localizer));
                 capture.chord = None;
                 capture.error = None;

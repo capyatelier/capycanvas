@@ -1,4 +1,6 @@
 use crate::*;
+use crate::shortcut_page::{PencilAction, resolve_pencil_gesture, trigger_owner_label, triggers};
+use crate::shortcuts::pencil_gesture_for_trigger;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
@@ -97,6 +99,10 @@ pub enum QuickMenuOpener {
 }
 
 impl QuickMenuOpener {
+    pub(crate) fn is_pencil(&self) -> bool {
+        matches!(self, Self::Gesture { trigger } if pencil_gesture_for_trigger(trigger).is_some())
+    }
+
     pub fn is_valid(&self) -> bool {
         match self {
             Self::Key { chord } => chord.validate_for(false).is_ok(),
@@ -556,6 +562,7 @@ pub struct QuickMenuPageCopy {
     pub remove_opener: String,
     pub remove_tab: String,
     pub or_finger_tap: String,
+    pub or_apple_pencil: String,
     pub pen_button_note: String,
     pub cancel: String,
     pub replace: String,
@@ -635,6 +642,7 @@ pub struct QuickMenuPickerView {
 pub struct QuickMenuOpenerRow {
     pub opener: QuickMenuOpener,
     pub label: String,
+    pub detail: String,
     pub key_parts: Vec<String>,
     pub remove_label: String,
     pub highlight: Option<u64>,
@@ -664,6 +672,8 @@ pub struct QuickMenuOpenerPageView {
     pub message: Option<String>,
     pub conflict: Option<QuickMenuOpenerConflict>,
     pub finger_taps: Vec<QuickMenuOpenerChoice>,
+    pub pencil_gestures: Vec<QuickMenuOpenerChoice>,
+    pub has_pen_buttons: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -834,10 +844,10 @@ pub(crate) struct RightClickTrack {
 #[derive(Clone, Debug, Default)]
 pub(crate) struct QuickMenuRuntime {
     pub last_tabs: BTreeMap<u32, QuickMenuTabKey>,
-    pub opened_tab: Option<QuickMenuTabKey>,
     pub pre_drag_tab: Option<(u32, QuickMenuTabKey)>,
     pub top_left: Option<[f32; 2]>,
     pub last_pointer: Option<[f32; 2]>,
+    pub last_pencil: Option<[f32; 2]>,
     pub hold: Option<(QuickMenuHoldSource, u32)>,
     pub right_click: Option<RightClickTrack>,
     pub tap_midpoint: Option<[f32; 2]>,
@@ -998,16 +1008,21 @@ impl Settings {
             .map(|(id, _)| crate::shortcut_page::target_label(all, id, l))
     }
 
+    pub(crate) fn quick_menu_name(&self, id: u32, l: &Localizer) -> String {
+        self.effective_quick_menus(l)
+            .iter()
+            .find(|m| m.id == id)
+            .map_or_else(|| l.text(MessageId::QUICK_MENU_STARTER_NAME).to_string(), |m| m.first_tab_name(l))
+    }
+
     pub fn can_restore_starter(&self, platform: Platform, l: &Localizer) -> bool {
         let menus = self.effective_quick_menus(l);
         let Some(current) = menus.iter().find(|m| m.id == STARTER_QUICK_MENU_ID) else {
             return menus.len() < MAX_QUICK_MENUS;
         };
         let reference = starter_quick_menu(l);
-        if !current.matches_starter_tabs(&reference) {
-            return true;
-        }
-        self.quick_menu_openers(current, platform) != self.quick_menu_openers(&reference, platform)
+        !current.matches_starter_tabs(&reference)
+            || self.quick_menu_openers(current, platform) != self.quick_menu_openers(&reference, platform)
     }
 
     pub(crate) fn opener_owner(
@@ -1015,6 +1030,7 @@ impl Settings {
         menu_id: u32,
         opener: &QuickMenuOpener,
         platform: Platform,
+        pencil: Option<PencilSettings>,
         l: &Localizer,
     ) -> Option<QuickMenuOpenerOwner> {
         match opener {
@@ -1030,34 +1046,31 @@ impl Settings {
                     QuickMenuOpenerOwner::Action(label)
                 })
             }
-            QuickMenuOpener::RightClick => {
-                if let Some(owner) = self.quick_menu_for_right_click(platform, l) {
-                    if owner == menu_id {
-                        return Some(QuickMenuOpenerOwner::SameMenu);
-                    }
-                    let name = self
-                        .effective_quick_menus(l)
-                        .iter()
-                        .find(|m| m.id == owner)
-                        .map_or_else(|| l.text(MessageId::QUICK_MENU_STARTER_NAME).to_string(), |m| m.first_tab_name(l));
-                    return Some(QuickMenuOpenerOwner::OtherMenu(name));
-                }
-                self.plain_right_click_non_pan_owner(platform, l).map(QuickMenuOpenerOwner::Action)
-            }
+            QuickMenuOpener::RightClick => match self.quick_menu_for_right_click(platform, l) {
+                Some(owner) if owner == menu_id => Some(QuickMenuOpenerOwner::SameMenu),
+                Some(owner) => Some(QuickMenuOpenerOwner::OtherMenu(self.quick_menu_name(owner, l))),
+                None => self.plain_right_click_non_pan_owner(platform, l).map(QuickMenuOpenerOwner::Action),
+            },
             QuickMenuOpener::Gesture { trigger } => {
-                let def = crate::GESTURE_TRIGGERS.iter().find(|t| t.id == trigger)?;
+                let def = GESTURE_TRIGGERS.iter().find(|t| t.id == trigger)?;
                 if let Some(owner) = self.quick_menu_for_gesture(trigger, platform, l) {
-                    if owner == menu_id {
-                        return Some(QuickMenuOpenerOwner::SameMenu);
-                    }
-                    let name = self
-                        .effective_quick_menus(l)
-                        .iter()
-                        .find(|m| m.id == owner)
-                        .map_or_else(|| l.text(MessageId::QUICK_MENU_STARTER_NAME).to_string(), |m| m.first_tab_name(l));
-                    return Some(QuickMenuOpenerOwner::OtherMenu(name));
+                    return Some(if owner == menu_id {
+                        QuickMenuOpenerOwner::SameMenu
+                    } else {
+                        QuickMenuOpenerOwner::OtherMenu(self.quick_menu_name(owner, l))
+                    });
                 }
-                crate::shortcut_page::trigger_owner_label(self, def, platform, l).map(QuickMenuOpenerOwner::Action)
+                if let Some(gesture) = pencil_gesture_for_trigger(trigger)
+                    && let Some(pencil) = pencil
+                {
+                    return match resolve_pencil_gesture(self, pencil, gesture, platform, l).action {
+                        PencilAction::Blocked(_) => trigger_owner_label(self, def, platform, l).map(QuickMenuOpenerOwner::Action),
+                        PencilAction::QuickMenu { menu, name, .. } => (menu != menu_id).then_some(QuickMenuOpenerOwner::OtherMenu(name)),
+                        PencilAction::Nothing => None,
+                        other => Some(QuickMenuOpenerOwner::Action(other.label(l))),
+                    };
+                }
+                trigger_owner_label(self, def, platform, l).map(QuickMenuOpenerOwner::Action)
             }
         }
     }
@@ -1067,10 +1080,11 @@ impl Settings {
         menu_id: u32,
         opener: &QuickMenuOpener,
         platform: Platform,
+        pencil: Option<PencilSettings>,
         l: &Localizer,
     ) -> bool {
         matches!(
-            self.opener_owner(menu_id, opener, platform, l),
+            self.opener_owner(menu_id, opener, platform, pencil, l),
             Some(QuickMenuOpenerOwner::OtherMenu(_) | QuickMenuOpenerOwner::Action(_))
         )
     }
@@ -1082,7 +1096,7 @@ impl Settings {
         platform: Platform,
         l: &Localizer,
     ) -> bool {
-        match self.opener_owner(menu_id, opener, platform, l) {
+        match self.opener_owner(menu_id, opener, platform, None, l) {
             Some(QuickMenuOpenerOwner::Action(_)) => true,
             Some(QuickMenuOpenerOwner::OtherMenu(_)) => self.explicit_opener_claimed_elsewhere(menu_id, opener),
             Some(QuickMenuOpenerOwner::SameMenu) | None => false,
@@ -1166,6 +1180,7 @@ impl Settings {
         Ok(changed)
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn try_set_quick_menu_opener(
         &mut self,
         menu: u32,
@@ -1173,6 +1188,7 @@ impl Settings {
         replacing: Option<&QuickMenuOpener>,
         replace_conflict: bool,
         platform: Platform,
+        pencil: Option<PencilSettings>,
         l: &Localizer,
     ) -> Result<SetOpenerOutcome, String> {
         let Some(existing) = self.effective_quick_menus(l).iter().find(|m| m.id == menu).cloned() else {
@@ -1201,22 +1217,24 @@ impl Settings {
         }
         let mut next = self.clone();
         let mut stole = false;
-        if let Some(owner @ (QuickMenuOpenerOwner::OtherMenu(_) | QuickMenuOpenerOwner::Action(_))) =
-            next.opener_owner(menu, &opener, platform, l)
+        let owner = next
+            .opener_owner(menu, &opener, platform, pencil, l)
+            .filter(|owner| *owner != QuickMenuOpenerOwner::SameMenu);
+        let owned = owner.is_some();
+        if let Some(owner) = owner && !replace_conflict {
+            return Ok(SetOpenerOutcome::Conflict(owner));
+        }
+        if let QuickMenuOpener::Gesture { trigger } = &opener
+            && (owned || opener.is_pencil())
         {
-            if !replace_conflict {
-                return Ok(SetOpenerOutcome::Conflict(owner));
+            stole |= !next.steal_quick_menu_opener(&opener, platform, l).is_empty();
+            if !next.gesture_binding(trigger).is_empty() || opener.is_pencil() && !next.gestures.contains_key(trigger) {
+                next.gestures.insert(trigger.clone(), String::new());
+                stole = true;
             }
-            if let QuickMenuOpener::Gesture { trigger } = &opener {
-                stole |= !next.steal_quick_menu_opener(&opener, platform, l).is_empty();
-                if !next.gesture_binding(trigger).is_empty() {
-                    next.gestures.insert(trigger.clone(), String::new());
-                    stole = true;
-                }
-                if !next.pen_actions(trigger).is_empty() {
-                    next.pen_buttons.insert(trigger.clone(), Default::default());
-                    stole = true;
-                }
+            if !next.pen_actions(trigger).is_empty() {
+                next.pen_buttons.insert(trigger.clone(), Default::default());
+                stole = true;
             }
         }
         if matches!(opener, QuickMenuOpener::RightClick) {
@@ -1251,6 +1269,7 @@ impl Settings {
         Ok(SetOpenerOutcome::Saved(stole || added))
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn set_quick_menu_opener(
         &mut self,
         menu: u32,
@@ -1258,9 +1277,10 @@ impl Settings {
         replacing: Option<&QuickMenuOpener>,
         replace_conflict: bool,
         platform: Platform,
+        pencil: Option<PencilSettings>,
         l: &Localizer,
     ) -> Result<bool, String> {
-        match self.try_set_quick_menu_opener(menu, opener, replacing, replace_conflict, platform, l)? {
+        match self.try_set_quick_menu_opener(menu, opener, replacing, replace_conflict, platform, pencil, l)? {
             SetOpenerOutcome::Saved(changed) => Ok(changed),
             SetOpenerOutcome::SameMenu => Ok(false),
             SetOpenerOutcome::Conflict(owner) => Err(owner.detail(l).unwrap_or_else(|| "Opener is already assigned".into())),
@@ -1273,9 +1293,10 @@ impl Settings {
         opener: QuickMenuOpener,
         replace: bool,
         platform: Platform,
+        pencil: Option<PencilSettings>,
         l: &Localizer,
     ) -> Result<bool, String> {
-        self.set_quick_menu_opener(menu, opener, None, replace, platform, l)
+        self.set_quick_menu_opener(menu, opener, None, replace, platform, pencil, l)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1288,6 +1309,7 @@ impl Settings {
         highlight: Option<(u64, &QuickMenuHighlightTarget)>,
         drawing_open: bool,
         platform: Platform,
+        pencil: Option<PencilSettings>,
         l: &Localizer,
     ) -> QuickMenusPageView {
         let menus = self.effective_quick_menus(l);
@@ -1296,27 +1318,38 @@ impl Settings {
             args.set("name", name);
             l.format(MessageId::QUICK_MENU_REMOVE_NAMED, &args)
         };
+        let openers = |menu: &QuickMenu| {
+            let shown = self.quick_menu_openers(menu, platform);
+            shown.into_iter().filter(move |opener| pencil.is_some() || !opener.is_pencil())
+        };
         let list_rows = menus
             .iter()
             .map(|menu| QuickMenuListRow {
                 id: menu.id,
                 tabs: menu.tabs.iter().map(|tab| QuickMenuListTab { title: tab.title(l), icon: tab.icon(), preview: tab.preview() }).collect(),
-                openers: self.quick_menu_openers(menu, platform).into_iter().map(|o| o.localized_label(platform, l)).collect(),
+                openers: openers(menu).map(|o| o.localized_label(platform, l)).collect(),
                 highlight: highlight.and_then(|(tok, target)| (*target == QuickMenuHighlightTarget::Menu(menu.id)).then_some(tok)),
             })
             .collect();
         let detail = editing.and_then(|id| menus.iter().find(|m| m.id == id)).map(|menu| {
-            let openers = self
-                .quick_menu_openers(menu, platform)
-                .into_iter()
+            let openers = openers(menu)
                 .map(|opener| {
                     let label = opener.localized_label(platform, l);
+                    let detail = match (&opener, pencil) {
+                        (QuickMenuOpener::Gesture { trigger }, Some(pencil)) => pencil_gesture_for_trigger(trigger)
+                            .and_then(|g| match resolve_pencil_gesture(self, pencil, g, platform, l).action {
+                                PencilAction::Blocked(msg) => Some(l.text(msg).to_string()),
+                                _ => None,
+                            })
+                            .unwrap_or_default(),
+                        _ => String::new(),
+                    };
                     let key_parts = opener.key_parts(platform, l);
                     let remove_label = remove_named(&label);
                     let hl = highlight.and_then(|(tok, target)| {
                         matches!(target, QuickMenuHighlightTarget::Opener(m, o) if *m == menu.id && o == &opener).then_some(tok)
                     });
-                    QuickMenuOpenerRow { opener, label, key_parts, remove_label, highlight: hl }
+                    QuickMenuOpenerRow { opener, label, detail, key_parts, remove_label, highlight: hl }
                 })
                 .collect::<Vec<_>>();
             let can_remove = menu.tabs.len() > 1;
@@ -1370,19 +1403,21 @@ impl Settings {
             }
         });
         let opener_page = detail.as_ref().zip(opener_capture).map(|(detail, (replacing, pending, message))| {
+            let has_pen_buttons = platform.pen_buttons();
             let title = match replacing {
                 Some(old) => {
                     let mut args = crate::localization::FluentArgs::new();
                     args.set("opener", old.localized_label(platform, l));
                     l.format(MessageId::QUICK_MENU_CHANGE_OPENER_TITLE, &args)
                 }
-                None => l.text(MessageId::QUICK_MENU_ADD_OPENER_TITLE).to_string(),
+                None if has_pen_buttons => l.text(MessageId::QUICK_MENU_ADD_OPENER_TITLE).to_string(),
+                None => l.text(MessageId::NATIVE_SHORTCUTS_ADD_SHORTCUT).to_string(),
             };
             let mut prompt_args = crate::localization::FluentArgs::new();
             prompt_args.set("menu", detail.title.as_str());
             let prompt = l.format(MessageId::QUICK_MENU_PRESS_KEY_PROMPT, &prompt_args);
             let conflict = pending.and_then(|opener| {
-                let owner = self.opener_owner(detail.id, opener, platform, l)?;
+                let owner = self.opener_owner(detail.id, opener, platform, pencil, l)?;
                 let conflict_detail = owner.detail(l)?;
                 Some(QuickMenuOpenerConflict {
                     opener: opener.clone(),
@@ -1391,21 +1426,35 @@ impl Settings {
                     detail: conflict_detail,
                 })
             });
-            let finger_taps = crate::shortcut_page::triggers(platform)
-                .filter(|t| !t.held)
-                .map(|trigger| {
-                    let opener = QuickMenuOpener::Gesture { trigger: trigger.id.into() };
-                    let owner = self.opener_owner(detail.id, &opener, platform, l);
-                    let same = owner == Some(QuickMenuOpenerOwner::SameMenu);
-                    let detail_text = owner.and_then(|o| o.detail(l)).unwrap_or_default();
-                    QuickMenuOpenerChoice {
-                        label: opener.localized_label(platform, l),
-                        opener,
-                        detail: detail_text,
-                        enabled: !same,
-                    }
-                })
+            let opener_choice = |trigger: &str, label: String| {
+                let opener = QuickMenuOpener::Gesture { trigger: trigger.into() };
+                let owner = self.opener_owner(detail.id, &opener, platform, pencil, l);
+                let blocked = pencil
+                    .zip(pencil_gesture_for_trigger(trigger))
+                    .and_then(|(p, g)| match resolve_pencil_gesture(self, p, g, platform, l).action {
+                        PencilAction::Blocked(msg) => Some(l.text(msg).to_string()),
+                        _ => None,
+                    });
+                QuickMenuOpenerChoice {
+                    label,
+                    opener,
+                    detail: blocked.or_else(|| owner.as_ref().and_then(|o| o.detail(l))).unwrap_or_default(),
+                    enabled: owner != Some(QuickMenuOpenerOwner::SameMenu),
+                }
+            };
+            let finger_taps = triggers(platform)
+                .filter(|t| !t.held && pencil_gesture_for_trigger(t.id).is_none())
+                .map(|t| opener_choice(t.id, t.localized_label(l)))
                 .collect();
+            let pencil_gestures = pencil.map_or_else(Vec::new, |_| {
+                [
+                    (PENCIL_DOUBLE_TAP_TRIGGER, MessageId::SHORTCUT_PENCIL_DOUBLE_TAP_SHORT),
+                    (PENCIL_SQUEEZE_TRIGGER, MessageId::SHORTCUT_PENCIL_SQUEEZE_SHORT),
+                ]
+                .into_iter()
+                .map(|(trigger, label)| opener_choice(trigger, l.text(label).to_string()))
+                .collect()
+            });
             QuickMenuOpenerPageView {
                 menu: detail.id,
                 title,
@@ -1413,6 +1462,8 @@ impl Settings {
                 message: message.map(str::to_owned),
                 conflict,
                 finger_taps,
+                pencil_gestures,
+                has_pen_buttons,
             }
         });
         QuickMenusPageView {
@@ -1437,6 +1488,7 @@ impl Settings {
                 remove_opener: l.text(MessageId::QUICK_MENU_REMOVE_OPENER).to_string(),
                 remove_tab: l.text(MessageId::QUICK_MENU_REMOVE_TAB).to_string(),
                 or_finger_tap: l.text(MessageId::QUICK_MENU_OR_FINGER_TAP).to_string(),
+                or_apple_pencil: l.text(MessageId::QUICK_MENU_OR_APPLE_PENCIL).to_string(),
                 pen_button_note: l.text(MessageId::QUICK_MENU_PEN_BUTTON_NOTE).to_string(),
                 cancel: l.text(MessageId::COMMON_CANCEL).to_string(),
                 replace: l.text(MessageId::QUICK_MENU_REPLACE_OPENER).to_string(),
@@ -1559,7 +1611,7 @@ impl Settings {
         openers.retain(|opener| match opener {
             QuickMenuOpener::Key { .. } => true,
             QuickMenuOpener::RightClick => right_click,
-            QuickMenuOpener::Gesture { trigger } => crate::shortcut_page::triggers(platform).any(|t| t.id == trigger),
+            QuickMenuOpener::Gesture { trigger } => triggers(platform).any(|t| t.id == trigger),
         });
         openers
     }

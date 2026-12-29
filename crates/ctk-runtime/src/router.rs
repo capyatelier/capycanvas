@@ -158,7 +158,11 @@ pub enum RoutedContentEvent {
     StopScroll,
     Contact { batch: ContentBatch, route: ContactRoute },
     PenSurfaceContact { batch: ContentBatch },
-    PenSwitch(content_input::PenSwitch),
+    PencilSettings(content_input::PencilSettings),
+    PencilGesture {
+        gesture: content_input::PencilGesture,
+        position_logical: Option<[f32; 2]>,
+    },
     Blur,
     EndHeldPens,
     ContentGeometry { layout: Arc<crate::state::ShellLayout> },

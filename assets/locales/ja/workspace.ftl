@@ -810,6 +810,7 @@ quick-menu-now-opens = 現在は「{ $menu }」を開きます
 quick-menu-now-used-for = 現在は「{ $action }」で使われています
 quick-menu-replace-opener = 置き換え
 quick-menu-or-finger-tap = または指タップ
+quick-menu-or-apple-pencil = またはApple Pencilで
 quick-menu-pen-button-note = ペンボタンがここで反応しない場合は、タブレット設定でキーを割り当ててからもう一度押してください。
 quick-menu-remove-named = { $name }を削除
 workspace-tool-description-correct-line = ベクターの線を直接なぞって太く、細く、滑らかに、つまみ、描き直します

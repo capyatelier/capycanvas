@@ -48,7 +48,7 @@ pub enum DialogItem {
     AddModifier, ModifierSame, ModifierActions, ResetModifier, RemoveModifier, PickerSearch, PickerNothing, PickerSection(u16), PickerReset,
     KeymapDifferences, Trigger(u16, u16), PenSame, PenActions, ResetPen,
     KeymapLink(u8), ShortcutSheetClose, ShortcutBinding(u8), AddShortcut, ResetShortcut, CaptureShortcut, CancelCapture, ConfirmCapture, EditorGestures,
-    QuickMenuList, QuickMenuNew, QuickMenuPickerGroup(u8), QuickMenuOpeners, QuickMenuOpenerBox, QuickMenuOpenerTaps, QuickMenuTabs, QuickMenuDelete,
+    QuickMenuList, QuickMenuNew, QuickMenuPickerGroup(u8), QuickMenuOpeners, QuickMenuOpenerBox, QuickMenuOpenerTaps, QuickMenuOpenerPencil, QuickMenuTabs, QuickMenuDelete,
     ColorWheel, ColorShapes, ColorPair, ColorHex, ColorForm(usize), ColorValues(usize), ColorValue(usize, usize), ColorIntensity,
     ColorRecent, ColorSwatches, ColorPick, ColorSearch, ColorSheet(usize),
     Brush(crate::brush_settings::BrushItem),
@@ -1938,7 +1938,8 @@ fn preferences_form<'a>(snap: &'a UiSnapshot, view: &'a PreferencesView, fields:
             blocks.push(FormBlock::Heading(""));
             blocks.push(FormBlock::Row(FormRow { id: DialogItem::ProfileLibrary, label: title, description: help, control: FormControl::Action(manage), enabled: true }));
         }
-        if !group.title.is_empty() { blocks.push(FormBlock::Heading(group.title.as_str())); }
+        let has_rows = group.rows.iter().any(|row| row.visible) || shortcuts::has_trigger_rows(view, &group.title);
+        if !group.title.is_empty() && has_rows { blocks.push(FormBlock::Heading(group.title.as_str())); }
         for pref in group.rows.iter().filter(|row| row.visible) {
             let id = DialogItem::Preference(pref.id);
             let mut tiles = None;

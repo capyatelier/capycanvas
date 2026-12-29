@@ -2,7 +2,12 @@ use crate::localization::{Localizer, UiLanguage, MessageId};
 use crate::shortcuts::{ShortcutSection, ShortcutLabel, shortcut_brush_detail, shortcut_cannot_hold, shortcut_context_choice, shortcut_context_empty, shortcut_context_summary, shortcut_hold_help, shortcut_key_context, shortcut_key_unassigned, shortcut_list_and};
 use crate::shortcuts::{BindingScope, KeyChord, SHORTCUT_SECTIONS, ShortcutDefinition, ShortcutRow, definitions, hold_id};
 use crate::shortcuts::HoldKey;
-use crate::{CommandId, GESTURE_TRIGGERS, GestureTrigger, ModifierKeyAction, ModifierKeyEditor, Platform, Settings, ToolCategory, UiAction};
+use crate::{
+    CommandId, GESTURE_TRIGGERS, GestureTrigger, ModifierKeyAction, ModifierKeyEditor,
+    PENCIL_IPAD_SETTING_ACTION, Panel, PencilGesture, PencilPreferredAction, PencilSettings,
+    Platform, QuickMenuTabKey, STARTER_QUICK_MENU_ID, Settings, ToolCategory, UiAction,
+};
+use crate::shortcuts::pencil_gesture_for_trigger;
 
 use serde::{Deserialize, Serialize};
 
@@ -132,14 +137,12 @@ pub struct ActionPickerView {
     pub description: String,
     pub query: String,
     pub modified: bool,
-    pub nothing: bool,
-    pub nothing_label: std::sync::Arc<str>,
-    pub nothing_visible: bool,
+    pub leading: Vec<PickerAction>,
     pub sections: Vec<PickerSection>,
 }
 
 impl ActionPickerView {
-    pub fn is_empty(&self) -> bool { !self.nothing_visible && self.sections.is_empty() }
+    pub fn is_empty(&self) -> bool { self.leading.is_empty() && self.sections.is_empty() }
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -176,10 +179,97 @@ fn scope_caption(scope: &BindingScope, l: &Localizer) -> String {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum PencilAction {
+    Blocked(MessageId),
+    SwitchEraser,
+    SwitchPrevious,
+    QuickMenu { menu: u32, name: String, tab: Option<QuickMenuTabKey> },
+    Action { id: String, label: String },
+    Nothing,
+}
+
+impl PencilAction {
+    pub(crate) fn label(&self, l: &Localizer) -> String {
+        match self {
+            Self::Blocked(msg) => l.text(*msg).to_string(),
+            Self::SwitchEraser => l.text(MessageId::SHORTCUT_PENCIL_SWITCH_ERASER).to_string(),
+            Self::SwitchPrevious => l.text(MessageId::SHORTCUT_PENCIL_SWITCH_PREVIOUS).to_string(),
+            Self::QuickMenu { name, .. } => name.clone(),
+            Self::Action { label, .. } => label.clone(),
+            Self::Nothing => l.text(MessageId::SHORTCUT_NOTHING).to_string(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ResolvedPencil {
+    pub(crate) action: PencilAction,
+    pub(crate) from_ipad: bool,
+}
+
+pub(crate) fn resolve_pencil_gesture(
+    settings: &Settings,
+    pencil: PencilSettings,
+    gesture: PencilGesture,
+    platform: Platform,
+    l: &Localizer,
+) -> ResolvedPencil {
+    let trigger = crate::shortcuts::pencil_trigger(gesture);
+    let capy_choice = if let Some(menu) = settings.quick_menu_for_gesture(trigger, platform, l) {
+        Some(PencilAction::QuickMenu { menu, name: settings.quick_menu_name(menu, l), tab: None })
+    } else {
+        settings.gestures.get(trigger).map(|bound| {
+            (!bound.is_empty())
+                .then(|| definitions(platform).iter().find(|(d, _)| d.id == *bound))
+                .flatten()
+                .map_or(PencilAction::Nothing, |(d, _)| PencilAction::Action { id: d.id.clone(), label: d.label.resolve(l) })
+        })
+    };
+    let ipad_menu = |panel: Option<Panel>| {
+        let menus = settings.effective_quick_menus(l);
+        let found = match panel {
+            Some(panel) => menus
+                .iter()
+                .find(|m| m.tab_for_panel(panel).is_some())
+                .map(|m| (m, Some(QuickMenuTabKey::Panel { panel })))
+                .or_else(|| menus.first().map(|m| (m, None))),
+            None => menus
+                .iter()
+                .find(|m| m.id == STARTER_QUICK_MENU_ID)
+                .or_else(|| menus.first())
+                .map(|m| (m, None)),
+        };
+        found.map_or(PencilAction::Nothing, |(m, tab)| PencilAction::QuickMenu {
+            menu: m.id,
+            name: m.first_tab_name(l),
+            tab,
+        })
+    };
+    match (pencil.action_for(gesture), capy_choice) {
+        (PencilPreferredAction::Ignore, _) => ResolvedPencil { action: PencilAction::Blocked(MessageId::SHORTCUT_PENCIL_OFF_IN_IPAD), from_ipad: false },
+        (PencilPreferredAction::RunSystemShortcut, _) => ResolvedPencil { action: PencilAction::Blocked(MessageId::SHORTCUT_PENCIL_IPAD_SHORTCUT), from_ipad: false },
+        (_, Some(action)) => ResolvedPencil { action, from_ipad: false },
+        (PencilPreferredAction::SwitchEraser, None) => ResolvedPencil { action: PencilAction::SwitchEraser, from_ipad: true },
+        (PencilPreferredAction::SwitchPrevious, None) => ResolvedPencil { action: PencilAction::SwitchPrevious, from_ipad: true },
+        (PencilPreferredAction::ShowToolPalette, None) => ResolvedPencil { action: ipad_menu(None), from_ipad: true },
+        (PencilPreferredAction::ShowColorPalette, None) => ResolvedPencil { action: ipad_menu(Some(Panel::Color)), from_ipad: true },
+        (PencilPreferredAction::ShowInkAttributes, None) => ResolvedPencil { action: ipad_menu(Some(Panel::Brushes)), from_ipad: true },
+    }
+}
+
 pub(crate) fn triggers(platform: Platform) -> impl Iterator<Item = &'static GestureTrigger> {
     GESTURE_TRIGGERS
         .iter()
-        .filter(move |t| if t.held { platform.pen_buttons() } else { platform.touch_gestures() })
+        .filter(move |t| {
+            if pencil_gesture_for_trigger(t.id).is_some() {
+                platform.apple_pencil()
+            } else if t.held {
+                platform.pen_buttons()
+            } else {
+                platform.touch_gestures()
+            }
+        })
         .filter(move |t| t.id != "pen.button.tertiary" || platform == Platform::Gtk)
         .filter(move |t| t.id != "pen.button.secondary" || platform != Platform::Windows)
 }
@@ -307,19 +397,13 @@ fn actions_summary(all: &[(ShortcutDefinition, ShortcutSection)], actions: &std:
     }
 }
 
-fn trigger_quick_menu_label(
-    settings: &Settings,
-    trigger: &crate::GestureTrigger,
-    platform: Platform,
-    l: &Localizer,
-) -> Option<String> {
-    let id = settings.quick_menu_for_gesture(trigger.id, platform, l)?;
-    settings.effective_quick_menus(l).iter().find(|m| m.id == id).map(|m| m.first_tab_name(l))
+fn trigger_quick_menu_label(settings: &Settings, trigger: &GestureTrigger, platform: Platform, l: &Localizer) -> Option<String> {
+    settings.quick_menu_for_gesture(trigger.id, platform, l).map(|id| settings.quick_menu_name(id, l))
 }
 
 pub(crate) fn trigger_owner_label(
     settings: &Settings,
-    trigger: &crate::GestureTrigger,
+    trigger: &GestureTrigger,
     platform: Platform,
     l: &Localizer,
 ) -> Option<String> {
@@ -521,8 +605,9 @@ fn in_page_order(platform: Platform, shown: impl Fn(&ShortcutDefinition) -> bool
     rows.into_iter()
 }
 
-pub(crate) fn rows_localized(settings: &Settings, platform: Platform, state: &ShortcutPageState, query: &str, l: &Localizer) -> Vec<ShortcutRow> {
+pub(crate) fn rows_localized(settings: &Settings, platform: Platform, pencil: Option<PencilSettings>, state: &ShortcutPageState, query: &str, l: &Localizer) -> Vec<ShortcutRow> {
     let all = definitions(platform);
+    let has_pencil = pencil.is_some();
     let filtering = filtering(state, query);
     let single = crate::search::ascii_key_query(query.trim());
     let query = crate::search::normalize(query.trim());
@@ -543,6 +628,7 @@ pub(crate) fn rows_localized(settings: &Settings, platform: Platform, state: &Sh
             let hold = hold_id(&definition.id);
             let keys = effective(&definition.id);
             let gestures: Vec<String> = triggers(platform)
+                .filter(|t| has_pencil || pencil_gesture_for_trigger(t.id).is_none())
                 .filter(|t| {
                     if t.held {
                         return settings.pen_actions(t.id).values().any(|id| *id == definition.id);
@@ -623,7 +709,7 @@ pub(crate) fn rows_localized(settings: &Settings, platform: Platform, state: &Sh
             .filter_map(|o| match o {
                 crate::QuickMenuOpener::RightClick => Some(o.localized_label(platform, l)),
                 crate::QuickMenuOpener::Gesture { trigger }
-                    if triggers(platform).any(|t| t.id == trigger) =>
+                    if triggers(platform).any(|t| t.id == trigger && (has_pencil || pencil_gesture_for_trigger(t.id).is_none())) =>
                 {
                     Some(o.localized_label(platform, l))
                 }
@@ -694,13 +780,34 @@ fn empty(state: &ShortcutPageState, query: &str, platform: Platform, l: &Localiz
     ShortcutEmpty { title, description }
 }
 
-pub(crate) fn trigger_rows(settings: &Settings, platform: Platform, l: &Localizer) -> Vec<TriggerRow> {
+pub(crate) fn trigger_rows(settings: &Settings, platform: Platform, pencil: Option<PencilSettings>, l: &Localizer) -> Vec<TriggerRow> {
     let all = definitions(platform);
-    let mut ordered: Vec<_> = triggers(platform).collect();
-    ordered.sort_by_key(|trigger| !trigger.held);
+    let mut ordered: Vec<_> = triggers(platform)
+        .filter(|t| pencil.is_some() || pencil_gesture_for_trigger(t.id).is_none())
+        .collect();
+    ordered.sort_by_key(|t| if t.held { 0u8 } else if pencil_gesture_for_trigger(t.id).is_some() { 1 } else { 2 });
     ordered
         .into_iter()
         .map(|trigger| {
+            if let Some(gesture) = pencil_gesture_for_trigger(trigger.id)
+                && let Some(pencil) = pencil
+            {
+                let resolved = resolve_pencil_gesture(settings, pencil, gesture, platform, l);
+                let label = l.text(match gesture {
+                    PencilGesture::DoubleTap => MessageId::SHORTCUT_PENCIL_DOUBLE_TAP_SHORT,
+                    PencilGesture::Squeeze => MessageId::SHORTCUT_PENCIL_SQUEEZE_PRO,
+                }).to_string();
+                return TriggerRow {
+                    id: trigger.id.into(),
+                    page: crate::SettingsPage::Input,
+                    section: l.text(MessageId::SHORTCUT_APPLE_PENCIL).to_string(),
+                    label,
+                    action: resolved.action.label(l),
+                    detail: if resolved.from_ipad { l.text(MessageId::SHORTCUT_IPAD_SETTING).to_string() } else { String::new() },
+                    modified: settings.gestures.contains_key(trigger.id)
+                        || settings.quick_menu_for_gesture(trigger.id, platform, l).is_some(),
+                };
+            }
             let (action, detail) = if let Some(label) = trigger_quick_menu_label(settings, trigger, platform, l) {
                 (label, String::new())
             } else if trigger.held {
@@ -715,7 +822,9 @@ pub(crate) fn trigger_rows(settings: &Settings, platform: Platform, l: &Localize
                 label: trigger.localized_label(l),
                 action,
                 detail,
-                modified: settings.gestures.contains_key(trigger.id) || settings.pen_buttons.contains_key(trigger.id),
+                modified: settings.gestures.contains_key(trigger.id)
+                    || settings.pen_buttons.contains_key(trigger.id)
+                    || (!trigger.held && settings.quick_menu_for_gesture(trigger.id, platform, l).is_some()),
             }
         })
         .collect()
@@ -724,12 +833,14 @@ pub(crate) fn trigger_rows(settings: &Settings, platform: Platform, l: &Localize
 pub(crate) fn view_localized(
     settings: &Settings,
     platform: Platform,
+    pencil: Option<PencilSettings>,
     state: &ShortcutPageState,
     query: &str,
     rows: &[ShortcutRow], l: &Localizer) -> ShortcutPageView {
     let all = definitions(platform);
     let filtering = filtering(state, query);
-    let triggers = trigger_rows(settings, platform, l);
+    let triggers = trigger_rows(settings, platform, pencil, l);
+    let english = Localizer::shared(UiLanguage::English);
     let sections = |query: &str, action: &dyn Fn(&ShortcutDefinition) -> Option<PickerAction>| {
         let query = crate::search::normalize(query.trim());
         SHORTCUT_SECTIONS
@@ -739,17 +850,21 @@ pub(crate) fn view_localized(
                 let actions: Vec<_> = in_page_order(platform, ShortcutDefinition::assignable)
                     .filter(|(_, group)| group == section)
                     .filter_map(|(d, _)| action(d))
-                    .filter(|a| matches(&query, &format!("{} {} {} {}", section.localized_label(l), a.label, a.detail, all.iter().find(|(d, _)| d.id == a.id).map_or_else(String::new, |(d, _)| d.label.resolve(&Localizer::shared(UiLanguage::English))))))
+                    .filter(|a| matches(&query, &format!("{} {} {} {}", section.localized_label(l), a.label, a.detail, all.iter().find(|(d, _)| d.id == a.id).map_or_else(String::new, |(d, _)| d.label.resolve(&english)))))
                     .collect();
                 (!actions.is_empty()).then(|| PickerSection { title: section.localized_label(l), actions })
             })
             .collect::<Vec<_>>()
     };
-    let nothing_label = l.text(MessageId::SHORTCUT_NOTHING);
-    let canonical_nothing = Localizer::shared(UiLanguage::English).text(MessageId::SHORTCUT_NOTHING);
-    let nothing_visible = |query: &str| {
+    let leading_choice = |query: &str, id: &str, msg: MessageId, selected: bool| {
         let query = crate::search::normalize(query.trim());
-        matches(&query, &nothing_label) || matches(&query, &canonical_nothing)
+        let label = l.text(msg);
+        (matches(&query, &label) || matches(&query, &english.text(msg))).then(|| PickerAction {
+            id: id.into(),
+            label: label.to_string(),
+            detail: String::new(),
+            selected,
+        })
     };
     let about = |d: &ShortcutDefinition| crate::shortcuts::brush_size_drag(&d.id).map(|drag| l.text(drag.similar_apps).to_string())
         .or_else(|| brush_tool(d, l).filter(|tool| !tool.is_empty()).map(|tool| shortcut_brush_detail(l, tool)));
@@ -771,9 +886,7 @@ pub(crate) fn view_localized(
             description: shortcut_hold_help(l, label.clone()),
             query: picker_query.clone(),
             modified: false,
-            nothing: current.is_empty(),
-            nothing_label: nothing_label.clone(),
-            nothing_visible: nothing_visible(picker_query),
+            leading: leading_choice(picker_query, "", MessageId::SHORTCUT_NOTHING, current.is_empty()).into_iter().collect(),
             sections: sections(picker_query, &|d| {
                 hold_id(&d.id)?;
                 Some(PickerAction {
@@ -798,9 +911,7 @@ pub(crate) fn view_localized(
             description: l.text(MessageId::SHORTCUT_PEN_ACTION_HELP).to_string(),
             query: picker_query.clone(),
             modified: false,
-            nothing: current.is_empty(),
-            nothing_label: nothing_label.clone(),
-            nothing_visible: nothing_visible(picker_query),
+            leading: leading_choice(picker_query, "", MessageId::SHORTCUT_NOTHING, current.is_empty()).into_iter().collect(),
             sections: sections(picker_query, &|d| {
                 let keys = settings.shortcut_label_localized(&d.id, platform, l);
                 let detail = if hold_id(&d.id).is_some() { Some(l.text(MessageId::SHORTCUT_HELD_MODE).to_string()) } else { (!keys.is_empty()).then_some(keys) };
@@ -815,33 +926,67 @@ pub(crate) fn view_localized(
     });
     let picker = modifier_picker.or(pen_picker).or_else(|| state.picker.as_ref().and_then(|(id, picker_query)| {
         let trigger = GESTURE_TRIGGERS.iter().find(|t| t.id == *id)?;
-        let current = settings.gesture_binding(trigger.id);
+        let is_pencil = pencil_gesture_for_trigger(trigger.id).is_some();
+        let current_menu = settings.quick_menu_for_gesture(trigger.id, platform, l);
+        let ipad_selected = is_pencil && current_menu.is_none() && !settings.gestures.contains_key(trigger.id);
+        let nothing_selected = current_menu.is_none()
+            && if is_pencil { settings.gestures.get(trigger.id).is_some_and(String::is_empty) } else { settings.gesture_binding(trigger.id).is_empty() };
+        let current = if current_menu.is_none() && !ipad_selected { settings.gesture_binding(trigger.id) } else { "" };
+        let mut picker_sections = Vec::new();
+        if !trigger.held {
+            let norm_query = crate::search::normalize(picker_query.trim());
+            let qm_title = l.text(MessageId::SETTINGS_PAGE_QUICK_MENUS).to_string();
+            let qm_english = english.text(MessageId::SETTINGS_PAGE_QUICK_MENUS);
+            let menu_actions: Vec<_> = settings
+                .effective_quick_menus(l)
+                .iter()
+                .filter_map(|menu| {
+                    let label = menu.first_tab_name(l);
+                    let en_label = menu.first_tab_name(&english);
+                    matches(&norm_query, &format!("{qm_title} {qm_english} {label} {en_label}")).then(|| PickerAction {
+                        id: crate::quick_menu_action_id(menu.id),
+                        label,
+                        detail: String::new(),
+                        selected: current_menu == Some(menu.id),
+                    })
+                })
+                .collect();
+            if !menu_actions.is_empty() {
+                picker_sections.push(PickerSection { title: qm_title, actions: menu_actions });
+            }
+        }
+        picker_sections.extend(sections(picker_query, &|d| {
+            let held = trigger.held.then(|| hold_id(&d.id)).flatten();
+            if d.target.is_some() && held.is_none() { return None; }
+            let keys = settings.shortcut_label_localized(&d.id, platform, l);
+            let mode = if held.is_some() { Some(l.text(MessageId::SHORTCUT_HELD_MODE).to_string()) } else { (!keys.is_empty()).then_some(keys) };
+            Some(PickerAction {
+                id: d.id.clone(),
+                label: d.label.resolve(l),
+                detail: about(d).into_iter().chain(mode).collect::<Vec<_>>().join(" · "),
+                selected: !current.is_empty() && (d.id == current || held.as_deref() == Some(current)),
+            })
+        }));
         Some(ActionPickerView {
             dialog: crate::DialogIntent::editor(Some(crate::DialogPrimary::Close)),
             trigger: trigger.id.into(),
             title: trigger.localized_label(l),
-            description: if trigger.held {
+            description: if is_pencil {
+                String::new()
+            } else if trigger.held {
                 l.text(MessageId::SHORTCUT_HELD_ACTION_HELP).to_string()
             } else {
                 l.text(MessageId::SHORTCUT_TAP_ACTION_HELP).to_string()
             },
             query: picker_query.clone(),
-            modified: settings.gestures.contains_key(trigger.id),
-            nothing: current.is_empty(),
-            nothing_label: nothing_label.clone(),
-            nothing_visible: nothing_visible(picker_query),
-            sections: sections(picker_query, &|d| {
-                let held = trigger.held.then(|| hold_id(&d.id)).flatten();
-                if d.target.is_some() && held.is_none() { return None; }
-                let keys = settings.shortcut_label_localized(&d.id, platform, l);
-                let mode = if held.is_some() { Some(l.text(MessageId::SHORTCUT_HELD_MODE).to_string()) } else { (!keys.is_empty()).then_some(keys) };
-                Some(PickerAction {
-                    id: d.id.clone(),
-                    label: d.label.resolve(l),
-                    detail: about(d).into_iter().chain(mode).collect::<Vec<_>>().join(" · "),
-                    selected: d.id == current || held.as_deref() == Some(current),
-                })
-            }),
+            modified: settings.gestures.contains_key(trigger.id) || current_menu.is_some(),
+            leading: is_pencil
+                .then(|| leading_choice(picker_query, PENCIL_IPAD_SETTING_ACTION, MessageId::SHORTCUT_IPAD_SETTING, ipad_selected))
+                .flatten()
+                .into_iter()
+                .chain(leading_choice(picker_query, "", MessageId::SHORTCUT_NOTHING, nothing_selected))
+                .collect(),
+            sections: picker_sections,
         })
     }));
     let modifiers = modifier_rows_localized(settings, platform, state, query, l);
@@ -869,8 +1014,39 @@ pub(crate) fn view_localized(
     }
 }
 
-pub(crate) fn choose_localized(settings: &mut Settings, platform: Platform, trigger: &str, id: &str, l: &Localizer) -> Result<(), String> {
+pub(crate) fn choose_localized(
+    settings: &mut Settings,
+    platform: Platform,
+    pencil: Option<PencilSettings>,
+    trigger: &str,
+    id: &str,
+    l: &Localizer,
+) -> Result<(), String> {
     let trigger = GESTURE_TRIGGERS.iter().find(|t| t.id == trigger).ok_or_else(|| l.text(MessageId::SHORTCUT_UNKNOWN_GESTURE_OR_PEN_BUTTON).to_string())?;
+    let is_pencil = pencil_gesture_for_trigger(trigger.id).is_some();
+    if id == PENCIL_IPAD_SETTING_ACTION {
+        if !is_pencil {
+            return Err(l.text(MessageId::SHORTCUT_UNKNOWN_ACTION).to_string());
+        }
+        settings.steal_quick_menu_opener(&crate::QuickMenuOpener::Gesture { trigger: trigger.id.to_owned() }, platform, l);
+        settings.gestures.remove(trigger.id);
+        return Ok(());
+    }
+    if let Some(menu_id) = crate::parse_quick_menu_action_id(id) {
+        if trigger.held || !settings.effective_quick_menus(l).iter().any(|m| m.id == menu_id) {
+            return Err(l.text(MessageId::SHORTCUT_UNKNOWN_ACTION).to_string());
+        }
+        settings.set_quick_menu_opener(
+            menu_id,
+            crate::QuickMenuOpener::Gesture { trigger: trigger.id.to_owned() },
+            None,
+            true,
+            platform,
+            pencil,
+            l,
+        )?;
+        return Ok(());
+    }
     let held = trigger.held.then(|| hold_id(id)).flatten();
     let id = held.as_deref().unwrap_or(id);
     if !id.is_empty() {
@@ -883,7 +1059,7 @@ pub(crate) fn choose_localized(settings: &mut Settings, platform: Platform, trig
         }
     }
     settings.steal_quick_menu_opener(&crate::QuickMenuOpener::Gesture { trigger: trigger.id.to_owned() }, platform, l);
-    if id == settings.gesture_default(trigger.id) {
+    if !is_pencil && id == settings.gesture_default(trigger.id) {
         settings.gestures.remove(trigger.id);
     } else {
         settings.gestures.insert(trigger.id.into(), id.into());
@@ -912,7 +1088,7 @@ mod tests {
     fn single_cjk_character_searches_action_names() {
         let settings = Settings::default();
         let localizer = Localizer::shared(UiLanguage::Japanese);
-        let rows = rows_localized(&settings, Platform::Gtk, &ShortcutPageState::default(), "選", &localizer);
+        let rows = rows_localized(&settings, Platform::Gtk, None, &ShortcutPageState::default(), "選", &localizer);
         assert!(rows.iter().any(|row| row.id == CommandId::SelectAll.shortcut_id() && row.visible));
     }
 
@@ -920,7 +1096,7 @@ mod tests {
     fn normalized_names_and_ascii_key_queries_have_distinct_routes() {
         let settings = Settings::default();
         let localizer = Localizer::shared(UiLanguage::English);
-        let visible = |query| rows_localized(&settings, Platform::Gtk, &ShortcutPageState::default(), query, &localizer)
+        let visible = |query| rows_localized(&settings, Platform::Gtk, None, &ShortcutPageState::default(), query, &localizer)
             .into_iter().any(|row| row.id == CommandId::Undo.shortcut_id() && row.visible);
         assert!(visible("Ｕｎｄｏ"));
         assert!(visible("Ｕ"));
@@ -935,10 +1111,10 @@ mod tests {
         let saved = serde_json::to_string(&settings).unwrap();
         let localizer = Localizer::shared(UiLanguage::Japanese);
         let state = ShortcutPageState { category: Some(ShortcutSection::Tools.id().into()), ..Default::default() };
-        let rows = rows_localized(&settings, Platform::Gtk, &state, "", &localizer);
+        let rows = rows_localized(&settings, Platform::Gtk, None, &state, "", &localizer);
         assert!(rows.iter().filter(|row| row.visible).all(|row| row.group == ShortcutSection::Tools.id()));
         assert!(rows.iter().any(|row| row.visible));
-        let page = view_localized(&settings, Platform::Gtk, &state, "", &rows, &localizer);
+        let page = view_localized(&settings, Platform::Gtk, None, &state, "", &rows, &localizer);
         let tools = page.categories.iter().find(|category| category.id == ShortcutSection::Tools.id()).unwrap();
         assert_eq!(tools.id, "Tools");
         assert_eq!(tools.label, "ツール");
@@ -974,7 +1150,7 @@ mod tests {
         let settings = Settings::default();
         let state = ShortcutPageState::default();
         let english = Localizer::shared(UiLanguage::English);
-        let page = view_localized(&settings, Platform::Gtk, &state, "", &[], &english);
+        let page = view_localized(&settings, Platform::Gtk, None, &state, "", &[], &english);
         let expected = [("Drawing tools", "With drawing tools"), ("Erasing tools", "With erasing tools"), ("Blending tools", "With blending tools"), ("Warping tools", "With warping tools"), ("Retouching tools", "With retouching tools"), ("Selection tools", "With selection tools"), ("Fill and gradient tools", "With fill and gradient tools"), ("Shape and ruler tools", "With shape and ruler tools"), ("Move and transform tools", "With move and transform tools"), ("Color sampling tools", "With color sampling tools"), ("Navigation tools", "With navigation tools")];
         for (category, (choice, summary)) in CONTEXTS.into_iter().zip(expected) {
             assert_eq!(page.contexts.iter().find(|choice| choice.category == Some(category)).unwrap().label, choice);
@@ -986,7 +1162,7 @@ mod tests {
         assert_eq!(editor.actions.iter().find(|action| action.category == Some(ToolCategory::Selection)).unwrap().label, "Selection tools");
         assert_eq!(shortcut_key_context(&english, "Alt".into(), ToolCategory::Selection.localized_label(&english).to_string()), "Alt · Selection tools");
         let japanese = Localizer::shared(UiLanguage::Japanese);
-        let page = view_localized(&settings, Platform::Gtk, &state, "", &[], &japanese);
+        let page = view_localized(&settings, Platform::Gtk, None, &state, "", &[], &japanese);
         assert_eq!(page.contexts.iter().find(|choice| choice.category == Some(ToolCategory::Selection)).unwrap().label, "選択範囲のツール");
     }
 
@@ -995,7 +1171,7 @@ mod tests {
         let settings = Settings::default();
         for language in [UiLanguage::English, UiLanguage::Japanese] {
             let localizer = Localizer::shared(language);
-            let rows = rows_localized(&settings, Platform::Gtk, &ShortcutPageState::default(), "", &localizer);
+            let rows = rows_localized(&settings, Platform::Gtk, None, &ShortcutPageState::default(), "", &localizer);
             for command in CommandId::TOOLS {
                 if command.paint_tool().is_none() { continue; }
                 let row = rows.iter().find(|row| row.id == command.shortcut_id()).unwrap();
@@ -1012,7 +1188,7 @@ mod tests {
         for language in [UiLanguage::English, UiLanguage::Japanese] {
             let l = Localizer::shared(language);
             let mut state = ShortcutPageState::default();
-            let rows = rows_localized(&settings, Platform::Gtk, &state, "", &l);
+            let rows = rows_localized(&settings, Platform::Gtk, None, &state, "", &l);
             let all = settings.shortcut_definitions(Platform::Gtk, &l);
             for row in &rows {
                 let scope = &all.iter().find(|(d, _)| d.id == row.id).unwrap().0.scope;
@@ -1025,9 +1201,11 @@ mod tests {
             }
             for (query, visible) in [(l.text(MessageId::SHORTCUT_NOTHING).to_string(), true), ("ＮＯＴＨＩＮＧ".into(), true), ("unmatched action xyz".into(), false)] {
                 state.picker = Some(("touch.tap.2".into(), query));
-                let picker = view_localized(&settings, Platform::Gtk, &state, "", &rows, &l).picker.unwrap();
-                assert_eq!(picker.nothing_visible, visible);
-                assert_eq!(picker.nothing_label, l.text(MessageId::SHORTCUT_NOTHING));
+                let picker = view_localized(&settings, Platform::Gtk, None, &state, "", &rows, &l).picker.unwrap();
+                assert_eq!(!picker.leading.is_empty(), visible);
+                if visible {
+                    assert_eq!(picker.leading[0].label, l.text(MessageId::SHORTCUT_NOTHING).as_ref());
+                }
                 assert_eq!(picker.trigger, "touch.tap.2");
             }
         }

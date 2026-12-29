@@ -433,13 +433,34 @@ pub struct GestureTrigger {
     pub default: &'static str,
     pub held: bool,
 }
-pub const GESTURE_TRIGGERS: [GestureTrigger; 6] = [
+pub const PENCIL_DOUBLE_TAP_TRIGGER: &str = "pencil.double_tap";
+pub const PENCIL_SQUEEZE_TRIGGER: &str = "pencil.squeeze";
+pub const PENCIL_IPAD_SETTING_ACTION: &str = "pencil.ipad_setting";
+
+pub(crate) fn pencil_trigger(gesture: PencilGesture) -> &'static str {
+    match gesture {
+        PencilGesture::DoubleTap => PENCIL_DOUBLE_TAP_TRIGGER,
+        PencilGesture::Squeeze => PENCIL_SQUEEZE_TRIGGER,
+    }
+}
+
+pub(crate) fn pencil_gesture_for_trigger(trigger: &str) -> Option<PencilGesture> {
+    match trigger {
+        PENCIL_DOUBLE_TAP_TRIGGER => Some(PencilGesture::DoubleTap),
+        PENCIL_SQUEEZE_TRIGGER => Some(PencilGesture::Squeeze),
+        _ => None,
+    }
+}
+
+pub const GESTURE_TRIGGERS: [GestureTrigger; 8] = [
     GestureTrigger { id: "touch.tap.2", label: MessageId::SHORTCUT_TWO_FINGER_TAP, default: "command.Undo", held: false },
     GestureTrigger { id: "touch.tap.3", label: MessageId::SHORTCUT_THREE_FINGER_TAP, default: "command.Redo", held: false },
     GestureTrigger { id: "touch.tap.4", label: MessageId::SHORTCUT_FOUR_FINGER_TAP, default: "command.ZenMode", held: false },
     GestureTrigger { id: "pen.button.primary", label: MessageId::SHORTCUT_LOWER_SIDE_BUTTON, default: "hold.eyedropper", held: true },
     GestureTrigger { id: "pen.button.secondary", label: MessageId::SHORTCUT_UPPER_SIDE_BUTTON, default: "", held: true },
     GestureTrigger { id: "pen.button.tertiary", label: MessageId::SHORTCUT_THIRD_SIDE_BUTTON, default: "", held: true },
+    GestureTrigger { id: PENCIL_DOUBLE_TAP_TRIGGER, label: MessageId::SHORTCUT_PENCIL_DOUBLE_TAP, default: "", held: false },
+    GestureTrigger { id: PENCIL_SQUEEZE_TRIGGER, label: MessageId::SHORTCUT_PENCIL_SQUEEZE, default: "", held: false },
 ];
 pub const MODIFIER_CAPTURE: &str = "modifier";
 pub(crate) const MODIFIER_PREFIX: &str = "modifier:";
@@ -1500,13 +1521,6 @@ impl Settings {
             return Default::default();
         }
         crate::shortcut_page::CONTEXTS.into_iter().map(|c| (c, target.clone())).collect()
-    }
-    pub(crate) fn gesture_definition(&self, trigger: &str, platform: Platform) -> Option<ShortcutDefinition> {
-        let id = self.gesture_binding(trigger);
-        if id.is_empty() {
-            return None;
-        }
-        definitions(platform).iter().map(|(d, _)| d).find(|d| d.id == id).cloned()
     }
     fn validate_gestures(&self, l: &Localizer) -> Result<(), String> {
         if self.keymap.as_ref().is_some_and(|k| crate::keymaps::preset(&k.id).is_none()) {

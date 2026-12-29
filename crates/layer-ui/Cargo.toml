@@ -8,6 +8,7 @@ description = "Portable workspace layout, UI state, actions, and canvas interact
 
 [dependencies]
 contact-gestures = { path = "../contact-gestures" }
+content-input = { path = "../content-input" }
 fluent-bundle = "0.16"
 unic-langid = "0.9"
 unicode-normalization = "0.1"

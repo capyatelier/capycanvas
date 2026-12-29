@@ -787,6 +787,7 @@ quick-menu-now-opens = Öffnet jetzt { $menu }
 quick-menu-now-used-for = Jetzt verwendet für { $action }
 quick-menu-replace-opener = Ersetzen
 quick-menu-or-finger-tap = Oder ein Fingertippen
+quick-menu-or-apple-pencil = Oder mit Apple Pencil
 quick-menu-pen-button-note = Wenn eine Stifttaste hier nichts tut, weise ihr in den Tableteinstellungen eine Taste zu und drücke sie erneut.
 quick-menu-remove-named = { $name } entfernen
 workspace-tool-description-correct-line = Vektorlinien direkt auf der Linie verdicken, verjüngen, glätten, kneifen oder neu zeichnen

@@ -1137,7 +1137,11 @@ fn tap_bindings_are_configurable_and_validated() {
     assert!(serde_json::to_value(Settings::default()).unwrap().get("gestures").is_none());
     let triggers = |platform| crate::shortcut_page::triggers(platform).map(|t| t.id).collect::<Vec<_>>();
     assert_eq!(triggers(Platform::Mac), ["pen.button.primary", "pen.button.secondary"], "macOS reports tablet side buttons, not finger taps");
-    assert_eq!(triggers(Platform::Ios), ["touch.tap.2", "touch.tap.3", "touch.tap.4"], "iPadOS reports finger taps, not pen buttons");
+    assert_eq!(
+        triggers(Platform::Ios),
+        ["touch.tap.2", "touch.tap.3", "touch.tap.4", "pencil.double_tap", "pencil.squeeze"],
+        "iPadOS reports finger taps and Apple Pencil gestures, not pen side buttons"
+    );
     assert_eq!(triggers(Platform::Android).len(), 5, "only Linux reports a third side button");
     assert_eq!(
         triggers(Platform::Windows),
@@ -1291,28 +1295,37 @@ fn a_new_drawing_keeps_the_hosts_tap_timing() {
 #[test]
 fn stylus_actions_switch_to_the_eraser_or_the_previous_tool() {
     let mut s = session(Platform::Ios);
+    s.input(UiInput::PencilSettings {
+        settings: PencilSettings {
+            double_tap: PencilPreferredAction::SwitchEraser,
+            squeeze: PencilPreferredAction::SwitchPrevious,
+        },
+    })
+    .unwrap();
     let pen = s.state.brush.preset;
-    let stylus = |s: &mut UiSession<Recorder>, action| s.input(UiInput::StylusAction { action }).unwrap();
-    assert!(!stylus(&mut s, StylusAction::SwitchPrevious).handled, "there is no previous tool yet");
-    assert!(stylus(&mut s, StylusAction::SwitchEraser).handled);
+    let pencil = |s: &mut UiSession<Recorder>, gesture| {
+        s.input(UiInput::PencilGesture { gesture, position: None }).unwrap()
+    };
+    assert!(!pencil(&mut s, PencilGesture::Squeeze).handled, "there is no previous tool yet");
+    assert!(pencil(&mut s, PencilGesture::DoubleTap).handled);
     assert!(s.command(CommandId::Eraser).selected);
-    stylus(&mut s, StylusAction::SwitchEraser);
+    pencil(&mut s, PencilGesture::DoubleTap);
     assert!(painting_with(&s, pen), "switching again returns to the brush");
 
     invoke(&mut s, CommandId::Lasso);
-    stylus(&mut s, StylusAction::SwitchPrevious);
+    pencil(&mut s, PencilGesture::Squeeze);
     assert!(painting_with(&s, pen));
-    stylus(&mut s, StylusAction::SwitchPrevious);
+    pencil(&mut s, PencilGesture::Squeeze);
     assert!(s.command(CommandId::Lasso).selected);
 
     bind(&mut s, "pen.button.primary", "hold.eyedropper");
     s.input(UiInput::PenButton { button: PenButton::Primary, pressed: true }).unwrap();
     s.input(UiInput::PenButton { button: PenButton::Primary, pressed: false }).unwrap();
-    stylus(&mut s, StylusAction::SwitchPrevious);
+    pencil(&mut s, PencilGesture::Squeeze);
     assert!(painting_with(&s, pen), "a held tool is not the previous tool");
 
     s.pen(event(&s, 1, PenPhase::Down, 1.));
-    stylus(&mut s, StylusAction::SwitchEraser);
+    pencil(&mut s, PencilGesture::DoubleTap);
     assert!(painting_with(&s, pen), "a stroke keeps its tool");
     s.pen(event(&s, 2, PenPhase::Move, 1.));
     s.pen(event(&s, 3, PenPhase::Up, 1.));
@@ -1320,7 +1333,7 @@ fn stylus_actions_switch_to_the_eraser_or_the_previous_tool() {
     assert!(s.command(CommandId::Eraser).selected, "the switch follows the stroke");
 
     s.dispatch(UiAction::Invoke { command: CommandId::KeyboardShortcuts }).unwrap();
-    assert!(!stylus(&mut s, StylusAction::SwitchEraser).handled);
+    assert!(!pencil(&mut s, PencilGesture::DoubleTap).handled);
     assert!(s.command(CommandId::Eraser).selected);
 }
 
@@ -3215,4 +3228,600 @@ fn three_finger_gestures_never_move_the_canvas_and_rule_three_handles_withdrawal
     tp(&mut mac, 4, ContactPhase::Up, [140., 100.], 850);
     tp(&mut mac, 5, ContactPhase::Up, [200., 100.], 855);
     tp(&mut mac, 6, ContactPhase::Up, [260., 100.], 860);
+}
+
+fn ipad_session(double_tap: PencilPreferredAction, squeeze: PencilPreferredAction) -> UiSession<Recorder> {
+    let mut s = session(Platform::Ios);
+    s.input(UiInput::PencilSettings {
+        settings: PencilSettings { double_tap, squeeze },
+    })
+    .unwrap();
+    s
+}
+
+fn pencil_rows(s: &mut UiSession<Recorder>) -> (crate::TriggerRow, crate::TriggerRow) {
+    s.dispatch(UiAction::OpenSettings { page: SettingsPage::Input }).unwrap();
+    let view = s.preferences().unwrap();
+    let input = view.pages.iter().find(|p| p.id == SettingsPage::Input).unwrap();
+    let group_titles: Vec<&str> = input.groups.iter().map(|g| g.title.as_str()).collect();
+    let pencil_pos = group_titles.iter().position(|t| *t == "Apple Pencil").expect("Apple Pencil group");
+    let nav_pos = group_titles.iter().position(|t| *t == "Navigation").expect("Navigation group");
+    assert_eq!(pencil_pos + 1, nav_pos);
+    let dt = view.shortcut_page.triggers.iter().find(|t| t.id == PENCIL_DOUBLE_TAP_TRIGGER).unwrap().clone();
+    let sq = view.shortcut_page.triggers.iter().find(|t| t.id == PENCIL_SQUEEZE_TRIGGER).unwrap().clone();
+    s.dispatch(UiAction::CloseSettings).unwrap();
+    (dt, sq)
+}
+
+#[test]
+fn apple_pencil_follows_every_ipad_setting_and_updates_rows() {
+    let mut s = ipad_session(PencilPreferredAction::SwitchEraser, PencilPreferredAction::ShowToolPalette);
+    let pen = s.state.brush.preset;
+
+    let (dt, sq) = pencil_rows(&mut s);
+    assert_eq!((dt.section.as_str(), dt.label.as_str(), dt.action.as_str(), dt.detail.as_str()), ("Apple Pencil", "Double-tap", "Switch to Eraser", "iPad setting"));
+    assert_eq!((sq.section.as_str(), sq.label.as_str(), sq.action.as_str(), sq.detail.as_str()), ("Apple Pencil", "Squeeze (Apple Pencil Pro)", "Essentials", "iPad setting"));
+
+    assert!(s.input(UiInput::PencilGesture { gesture: PencilGesture::DoubleTap, position: None }).unwrap().handled);
+    assert!(s.command(CommandId::Eraser).selected);
+    assert!(s.input(UiInput::PencilGesture { gesture: PencilGesture::DoubleTap, position: None }).unwrap().handled);
+    assert!(painting_with(&s, pen));
+
+    assert!(s.input(UiInput::PencilGesture { gesture: PencilGesture::Squeeze, position: Some([320., 240.]) }).unwrap().handled);
+    let drawer = s.state.customization.quick_menu.as_ref().expect("Essentials opened");
+    assert_eq!(drawer.quick_menu.as_ref().unwrap().menu, STARTER_QUICK_MENU_ID);
+    assert_eq!(drawer.quick_menu.as_ref().unwrap().origin, [320., 240.]);
+    assert_eq!(drawer.columns[0][0], Panel::QuickMenuToolbar(STARTER_QUICK_MENU_TOOLBAR_ID));
+    assert!(s.input(UiInput::PencilGesture { gesture: PencilGesture::Squeeze, position: None }).unwrap().handled);
+    assert!(s.state.customization.quick_menu.is_none());
+
+    s.input(UiInput::PencilSettings {
+        settings: PencilSettings {
+            double_tap: PencilPreferredAction::SwitchPrevious,
+            squeeze: PencilPreferredAction::ShowColorPalette,
+        },
+    })
+    .unwrap();
+    let (dt, sq) = pencil_rows(&mut s);
+    assert_eq!((dt.action.as_str(), dt.detail.as_str()), ("Switch to Last Tool", "iPad setting"));
+    assert_eq!((sq.action.as_str(), sq.detail.as_str()), ("Essentials", "iPad setting"));
+    invoke(&mut s, CommandId::Lasso);
+    assert!(s.input(UiInput::PencilGesture { gesture: PencilGesture::DoubleTap, position: None }).unwrap().handled);
+    assert!(painting_with(&s, pen));
+    assert!(s.input(UiInput::PencilGesture { gesture: PencilGesture::Squeeze, position: None }).unwrap().handled);
+    assert_eq!(s.state.customization.quick_menu.as_ref().unwrap().columns[0][0], Panel::Color);
+    s.dispatch(UiAction::QuickMenu { action: QuickMenuAction::Close }).unwrap();
+
+    s.input(UiInput::PencilSettings {
+        settings: PencilSettings {
+            double_tap: PencilPreferredAction::ShowInkAttributes,
+            squeeze: PencilPreferredAction::Ignore,
+        },
+    })
+    .unwrap();
+    let (dt, sq) = pencil_rows(&mut s);
+    assert_eq!((dt.action.as_str(), dt.detail.as_str()), ("Essentials", "iPad setting"));
+    assert_eq!((sq.action.as_str(), sq.detail.as_str()), ("Off in iPad Settings", ""));
+    assert!(s.input(UiInput::PencilGesture { gesture: PencilGesture::DoubleTap, position: None }).unwrap().handled);
+    assert_eq!(s.state.customization.quick_menu.as_ref().unwrap().columns[0][0], Panel::Brushes);
+    s.dispatch(UiAction::QuickMenu { action: QuickMenuAction::Close }).unwrap();
+    assert!(!s.input(UiInput::PencilGesture { gesture: PencilGesture::Squeeze, position: None }).unwrap().handled);
+
+    s.input(UiInput::PencilSettings {
+        settings: PencilSettings {
+            double_tap: PencilPreferredAction::RunSystemShortcut,
+            squeeze: PencilPreferredAction::ShowToolPalette,
+        },
+    })
+    .unwrap();
+    let (dt, _) = pencil_rows(&mut s);
+    assert_eq!((dt.action.as_str(), dt.detail.as_str()), ("iPad shortcut", ""));
+    assert!(!s.input(UiInput::PencilGesture { gesture: PencilGesture::DoubleTap, position: None }).unwrap().handled);
+}
+
+#[test]
+fn apple_pencil_handles_missing_tab_deleted_essentials_and_no_quick_menus() {
+    let mut s = ipad_session(PencilPreferredAction::ShowColorPalette, PencilPreferredAction::ShowToolPalette);
+    s.dispatch(UiAction::QuickMenu { action: QuickMenuAction::RemoveTab { menu: STARTER_QUICK_MENU_ID, panel: Panel::Color } }).unwrap();
+    s.dispatch(UiAction::QuickMenu { action: QuickMenuAction::CreateMenu { tab: QuickMenuNewTab::Panel { panel: Panel::Layers } } }).unwrap();
+    let second_id = s.state.settings.effective_quick_menus(&s.state.localization).last().unwrap().id;
+    s.dispatch(UiAction::QuickMenu { action: QuickMenuAction::AddTab { menu: second_id, tab: QuickMenuNewTab::Panel { panel: Panel::Color } } }).unwrap();
+
+    let (dt, sq) = pencil_rows(&mut s);
+    assert_eq!((dt.action.as_str(), dt.detail.as_str()), ("Layers", "iPad setting"));
+    assert_eq!((sq.action.as_str(), sq.detail.as_str()), ("Essentials", "iPad setting"));
+    s.input(UiInput::PencilGesture { gesture: PencilGesture::DoubleTap, position: None }).unwrap();
+    let drawer = s.state.customization.quick_menu.as_ref().unwrap();
+    assert_eq!(drawer.quick_menu.as_ref().unwrap().menu, second_id);
+    assert_eq!(drawer.columns[0][0], Panel::Color);
+    s.dispatch(UiAction::QuickMenu { action: QuickMenuAction::Close }).unwrap();
+
+    s.dispatch(UiAction::QuickMenu { action: QuickMenuAction::RemoveTab { menu: second_id, panel: Panel::Color } }).unwrap();
+    let (dt, _) = pencil_rows(&mut s);
+    assert_eq!((dt.action.as_str(), dt.detail.as_str()), ("Essentials", "iPad setting"));
+    s.input(UiInput::PencilGesture { gesture: PencilGesture::DoubleTap, position: None }).unwrap();
+    assert_eq!(s.state.customization.quick_menu.as_ref().unwrap().quick_menu.as_ref().unwrap().menu, STARTER_QUICK_MENU_ID);
+    s.dispatch(UiAction::QuickMenu { action: QuickMenuAction::Close }).unwrap();
+
+    s.dispatch(UiAction::QuickMenu { action: QuickMenuAction::DeleteMenu { menu: STARTER_QUICK_MENU_ID } }).unwrap();
+    let (dt, sq) = pencil_rows(&mut s);
+    assert_eq!((dt.action.as_str(), sq.action.as_str()), ("Layers", "Layers"));
+    s.input(UiInput::PencilGesture { gesture: PencilGesture::Squeeze, position: None }).unwrap();
+    assert_eq!(s.state.customization.quick_menu.as_ref().unwrap().quick_menu.as_ref().unwrap().menu, second_id);
+    s.dispatch(UiAction::QuickMenu { action: QuickMenuAction::Close }).unwrap();
+
+    s.dispatch(UiAction::QuickMenu { action: QuickMenuAction::DeleteMenu { menu: second_id } }).unwrap();
+    let (dt, sq) = pencil_rows(&mut s);
+    assert_eq!((dt.action.as_str(), dt.detail.as_str()), ("Nothing", "iPad setting"));
+    assert_eq!((sq.action.as_str(), sq.detail.as_str()), ("Nothing", "iPad setting"));
+    assert!(!s.input(UiInput::PencilGesture { gesture: PencilGesture::DoubleTap, position: None }).unwrap().handled);
+    assert!(!s.input(UiInput::PencilGesture { gesture: PencilGesture::Squeeze, position: None }).unwrap().handled);
+    assert!(s.state.customization.quick_menu.is_none());
+}
+
+#[test]
+fn apple_pencil_off_and_system_shortcut_win_over_saved_capy_choices() {
+    let mut s = ipad_session(PencilPreferredAction::SwitchEraser, PencilPreferredAction::ShowToolPalette);
+    s.dispatch(UiAction::OpenSettings { page: SettingsPage::Input }).unwrap();
+    s.dispatch(UiAction::Preferences { action: PreferenceAction::OpenActionPicker { trigger: PENCIL_DOUBLE_TAP_TRIGGER.into() } }).unwrap();
+    s.dispatch(UiAction::Preferences { action: PreferenceAction::ChooseAction { id: CommandId::Eraser.shortcut_id() } }).unwrap();
+    s.dispatch(UiAction::Preferences { action: PreferenceAction::OpenActionPicker { trigger: PENCIL_SQUEEZE_TRIGGER.into() } }).unwrap();
+    s.dispatch(UiAction::Preferences { action: PreferenceAction::ChooseAction { id: crate::quick_menu_action_id(STARTER_QUICK_MENU_ID) } }).unwrap();
+    s.dispatch(UiAction::CloseSettings).unwrap();
+
+    s.input(UiInput::PencilSettings {
+        settings: PencilSettings {
+            double_tap: PencilPreferredAction::Ignore,
+            squeeze: PencilPreferredAction::RunSystemShortcut,
+        },
+    })
+    .unwrap();
+    assert!(!s.input(UiInput::PencilGesture { gesture: PencilGesture::DoubleTap, position: None }).unwrap().handled);
+    assert!(!s.command(CommandId::Eraser).selected);
+    assert!(!s.input(UiInput::PencilGesture { gesture: PencilGesture::Squeeze, position: None }).unwrap().handled);
+    assert!(s.state.customization.quick_menu.is_none());
+
+    let (dt, sq) = pencil_rows(&mut s);
+    assert_eq!((dt.action.as_str(), dt.detail.as_str()), ("Off in iPad Settings", ""));
+    assert_eq!((sq.action.as_str(), sq.detail.as_str()), ("iPad shortcut", ""));
+
+    s.dispatch(UiAction::OpenSettings { page: SettingsPage::Input }).unwrap();
+    s.dispatch(UiAction::Preferences { action: PreferenceAction::OpenActionPicker { trigger: PENCIL_DOUBLE_TAP_TRIGGER.into() } }).unwrap();
+    let dt_picker = s.preferences().unwrap().shortcut_page.picker.unwrap();
+    assert!(dt_picker.leading.iter().all(|a| !a.selected));
+    assert!(dt_picker.sections.iter().flat_map(|sec| &sec.actions).any(|a| a.id == CommandId::Eraser.shortcut_id() && a.selected));
+    s.dispatch(UiAction::Preferences { action: PreferenceAction::OpenActionPicker { trigger: PENCIL_SQUEEZE_TRIGGER.into() } }).unwrap();
+    let sq_picker = s.preferences().unwrap().shortcut_page.picker.unwrap();
+    assert!(sq_picker.leading.iter().all(|a| !a.selected));
+    assert!(sq_picker.sections[0].actions.iter().any(|a| a.id == crate::quick_menu_action_id(STARTER_QUICK_MENU_ID) && a.selected));
+
+    s.dispatch(UiAction::Preferences { action: PreferenceAction::CloseActionPicker }).unwrap();
+    s.dispatch(UiAction::Preferences { action: PreferenceAction::Page { page: SettingsPage::QuickMenus } }).unwrap();
+    s.dispatch(UiAction::Preferences { action: PreferenceAction::EditQuickMenu { menu: STARTER_QUICK_MENU_ID } }).unwrap();
+    let detail_openers = s.preferences().unwrap().quick_menus.detail.unwrap().openers;
+    let sq_opener = detail_openers
+        .iter()
+        .find(|o| o.opener == QuickMenuOpener::Gesture { trigger: PENCIL_SQUEEZE_TRIGGER.into() })
+        .unwrap();
+    assert_eq!((sq_opener.label.as_str(), sq_opener.detail.as_str()), ("Pencil squeeze", "iPad shortcut"));
+    s.dispatch(UiAction::Preferences { action: PreferenceAction::BeginQuickMenuOpener { menu: STARTER_QUICK_MENU_ID, replace: None } }).unwrap();
+    let cards = s.preferences().unwrap().quick_menus.opener_page.unwrap().pencil_gestures;
+    assert_eq!(cards.len(), 2);
+    assert_eq!((cards[0].label.as_str(), cards[0].detail.as_str(), cards[0].enabled), ("Double-tap", "Off in iPad Settings", true));
+    assert_eq!((cards[1].label.as_str(), cards[1].detail.as_str(), cards[1].enabled), ("Squeeze", "iPad shortcut", false));
+    s.dispatch(UiAction::CloseSettings).unwrap();
+
+    s.input(UiInput::PencilSettings {
+        settings: PencilSettings {
+            double_tap: PencilPreferredAction::ShowInkAttributes,
+            squeeze: PencilPreferredAction::SwitchPrevious,
+        },
+    })
+    .unwrap();
+    assert!(s.input(UiInput::PencilGesture { gesture: PencilGesture::DoubleTap, position: None }).unwrap().handled);
+    assert!(s.command(CommandId::Eraser).selected);
+    assert!(s.input(UiInput::PencilGesture { gesture: PencilGesture::Squeeze, position: None }).unwrap().handled);
+    assert_eq!(s.state.customization.quick_menu.as_ref().unwrap().quick_menu.as_ref().unwrap().menu, STARTER_QUICK_MENU_ID);
+}
+
+#[test]
+fn apple_pencil_menu_toggle_tab_switch_in_place_last_tab_and_origins() {
+    let mut s = ipad_session(PencilPreferredAction::ShowColorPalette, PencilPreferredAction::ShowToolPalette);
+    let tools_panel = Panel::QuickMenuToolbar(STARTER_TOOLS_TOOLBAR_ID);
+    let tools_key = QuickMenuTabKey::Toolbar { id: STARTER_TOOLS_TOOLBAR_ID };
+    let palettes_key = QuickMenuTabKey::Panel { panel: Panel::Palettes };
+
+    let saves = |s: &UiSession<Recorder>| s.state.requests.iter().filter(|r| matches!(r.kind, HostRequestKind::SaveSettings { .. })).count();
+    let saves0 = saves(&s);
+    s.input(UiInput::PencilGesture { gesture: PencilGesture::Squeeze, position: Some([220., 180.]) }).unwrap();
+    s.input(UiInput::PencilGesture { gesture: PencilGesture::Squeeze, position: None }).unwrap();
+    assert!(s.state.customization.quick_menu.is_none());
+    assert_eq!(saves(&s), saves0, "merely opening and closing via Squeeze writes nothing");
+    assert!(s.state.settings.quick_menu_tabs.is_empty());
+
+    s.input(UiInput::PencilGesture { gesture: PencilGesture::DoubleTap, position: None }).unwrap();
+    s.input(UiInput::PencilGesture { gesture: PencilGesture::DoubleTap, position: None }).unwrap();
+    assert_eq!(saves(&s), saves0, "merely opening a requested tab and closing writes nothing");
+    assert!(s.state.settings.quick_menu_tabs.is_empty());
+
+    s.input(UiInput::PencilGesture { gesture: PencilGesture::Squeeze, position: Some([220., 180.]) }).unwrap();
+    s.dispatch(UiAction::QuickMenu { action: QuickMenuAction::SelectTab { menu: STARTER_QUICK_MENU_ID, panel: tools_panel, top_left: Some([200., 150.]) } }).unwrap();
+    s.input(UiInput::PencilGesture { gesture: PencilGesture::Squeeze, position: None }).unwrap();
+    assert!(s.state.customization.quick_menu.is_none());
+    assert_eq!(s.state.settings.quick_menu_tabs.get(&STARTER_QUICK_MENU_ID), Some(&tools_key));
+    let saves_after_pick = saves(&s);
+    assert_eq!(saves_after_pick, saves0 + 1);
+
+    s.input(UiInput::PencilGesture { gesture: PencilGesture::Squeeze, position: Some([220., 180.]) }).unwrap();
+    assert_eq!(s.state.customization.quick_menu.as_ref().unwrap().columns[0][0], tools_panel);
+    s.input(UiInput::PencilGesture { gesture: PencilGesture::DoubleTap, position: Some([500., 500.]) }).unwrap();
+    let switched = s.state.customization.quick_menu.as_ref().unwrap();
+    assert_eq!(switched.columns[0][0], Panel::Color);
+    assert_eq!(switched.quick_menu.as_ref().unwrap().origin, [220., 180.]);
+    assert!(switched.quick_menu.as_ref().unwrap().top_left.is_some());
+
+    s.input(UiInput::PencilGesture { gesture: PencilGesture::DoubleTap, position: None }).unwrap();
+    assert!(s.state.customization.quick_menu.is_none());
+    assert_eq!(s.state.settings.quick_menu_tabs.get(&STARTER_QUICK_MENU_ID), Some(&tools_key));
+    assert_eq!(saves(&s), saves_after_pick, "closing after gesture tab switch writes nothing");
+
+    s.input(UiInput::PencilGesture { gesture: PencilGesture::Squeeze, position: None }).unwrap();
+    assert_eq!(s.state.customization.quick_menu.as_ref().unwrap().columns[0][0], tools_panel);
+    s.input(UiInput::PencilGesture { gesture: PencilGesture::Squeeze, position: None }).unwrap();
+    assert!(s.state.customization.quick_menu.is_none());
+
+    s.input(UiInput::PencilGesture { gesture: PencilGesture::DoubleTap, position: None }).unwrap();
+    assert_eq!(s.state.customization.quick_menu.as_ref().unwrap().columns[0][0], Panel::Color);
+    s.dispatch(UiAction::QuickMenu { action: QuickMenuAction::SelectTab { menu: STARTER_QUICK_MENU_ID, panel: Panel::Palettes, top_left: None } }).unwrap();
+    s.input(UiInput::PencilGesture { gesture: PencilGesture::DoubleTap, position: None }).unwrap();
+    assert_eq!(s.state.customization.quick_menu.as_ref().unwrap().columns[0][0], Panel::Color);
+    s.input(UiInput::PencilGesture { gesture: PencilGesture::DoubleTap, position: None }).unwrap();
+    assert!(s.state.customization.quick_menu.is_none());
+    assert_eq!(s.state.settings.quick_menu_tabs.get(&STARTER_QUICK_MENU_ID), Some(&palettes_key));
+
+    let mut fresh = ipad_session(PencilPreferredAction::ShowColorPalette, PencilPreferredAction::ShowToolPalette);
+    let free = fresh.state.workspace.layout.free_area(fresh.quick_menu_viewport());
+    let center = [free.x + free.width * 0.5, free.y + free.height * 0.5];
+    fresh.input(UiInput::PencilGesture { gesture: PencilGesture::Squeeze, position: None }).unwrap();
+    assert_eq!(fresh.state.customization.quick_menu.as_ref().unwrap().quick_menu.as_ref().unwrap().origin, center);
+    fresh.dispatch(UiAction::QuickMenu { action: QuickMenuAction::Close }).unwrap();
+
+    let mut pen_hover = event(&fresh, 1, PenPhase::Hover, 0.);
+    pen_hover.surface_position = layer_core::Point { x: 145., y: 215. };
+    fresh.cursor_input(Some(pen_hover));
+    fresh.cursor_input(None);
+    fresh.dispatch(UiAction::OpenSettings { page: SettingsPage::Input }).unwrap();
+    fresh.input(UiInput::Pointer {
+        id: 1, phase: ContactPhase::Down, kind: PointerKind::Touch, button: PointerButton::Primary,
+        position: [700., 600.], time_ns: 1,
+    }).unwrap();
+    fresh.dispatch(UiAction::CloseSettings).unwrap();
+    fresh.input(UiInput::PencilGesture { gesture: PencilGesture::Squeeze, position: None }).unwrap();
+    assert_eq!(fresh.state.customization.quick_menu.as_ref().unwrap().quick_menu.as_ref().unwrap().origin, [145., 215.]);
+    fresh.dispatch(UiAction::QuickMenu { action: QuickMenuAction::Close }).unwrap();
+    fresh.input(UiInput::PencilGesture { gesture: PencilGesture::Squeeze, position: Some([410., 310.]) }).unwrap();
+    assert_eq!(fresh.state.customization.quick_menu.as_ref().unwrap().quick_menu.as_ref().unwrap().origin, [410., 310.]);
+
+    let mut next_doc = session(Platform::Ios);
+    next_doc.inherit_window_state(&fresh).unwrap();
+    next_doc.input(UiInput::PencilGesture { gesture: PencilGesture::Squeeze, position: None }).unwrap();
+    assert_eq!(next_doc.state.customization.quick_menu.as_ref().unwrap().quick_menu.as_ref().unwrap().origin, center);
+}
+
+#[test]
+fn apple_pencil_opener_removal_goes_to_nothing_and_undo_restores_it() {
+    let mut s = ipad_session(PencilPreferredAction::SwitchEraser, PencilPreferredAction::ShowToolPalette);
+    let opener = QuickMenuOpener::Gesture { trigger: PENCIL_SQUEEZE_TRIGGER.into() };
+    s.dispatch(UiAction::QuickMenu {
+        action: QuickMenuAction::AddOpener { menu: STARTER_QUICK_MENU_ID, opener: opener.clone(), replace: true },
+    }).unwrap();
+    s.dispatch(UiAction::QuickMenu {
+        action: QuickMenuAction::RemoveOpener { menu: STARTER_QUICK_MENU_ID, opener: opener.clone() },
+    }).unwrap();
+    assert_eq!(s.state.settings.gestures.get(PENCIL_SQUEEZE_TRIGGER).map(String::as_str), Some(""));
+    let (_, sq) = pencil_rows(&mut s);
+    assert_eq!((sq.action.as_str(), sq.detail.as_str()), ("Nothing", ""));
+    assert!(!s.input(UiInput::PencilGesture { gesture: PencilGesture::Squeeze, position: None }).unwrap().handled);
+    assert!(s.state.customization.quick_menu.is_none());
+
+    let notice_id = s.state.notice.as_ref().unwrap().id;
+    s.dispatch(UiAction::Notice { id: notice_id, accept: true, action: Some(NoticeActionId::Undo) }).unwrap();
+    let (_, sq) = pencil_rows(&mut s);
+    assert_eq!((sq.action.as_str(), sq.detail.as_str()), ("Essentials", ""));
+    assert!(s.input(UiInput::PencilGesture { gesture: PencilGesture::Squeeze, position: None }).unwrap().handled);
+    assert_eq!(s.state.customization.quick_menu.as_ref().unwrap().quick_menu.as_ref().unwrap().menu, STARTER_QUICK_MENU_ID);
+}
+
+#[test]
+fn apple_pencil_and_finger_tap_shared_picker_lists_ipad_setting_nothing_menus_and_actions() {
+    let mut s = ipad_session(PencilPreferredAction::SwitchEraser, PencilPreferredAction::ShowToolPalette);
+    s.dispatch(UiAction::QuickMenu { action: QuickMenuAction::CreateMenu { tab: QuickMenuNewTab::Panel { panel: Panel::Layers } } }).unwrap();
+    let layers_id = s.state.settings.effective_quick_menus(&s.state.localization).last().unwrap().id;
+
+    s.dispatch(UiAction::OpenSettings { page: SettingsPage::Input }).unwrap();
+    s.dispatch(UiAction::Preferences { action: PreferenceAction::OpenActionPicker { trigger: PENCIL_SQUEEZE_TRIGGER.into() } }).unwrap();
+    let picker = s.preferences().unwrap().shortcut_page.picker.unwrap();
+    assert_eq!(
+        picker.leading.iter().map(|a| (a.id.as_str(), a.label.as_str(), a.selected)).collect::<Vec<_>>(),
+        [(PENCIL_IPAD_SETTING_ACTION, "iPad setting", true), ("", "Nothing", false)]
+    );
+    assert_eq!(picker.sections[0].title, "Quick Menus");
+    assert_eq!(picker.sections[0].actions.iter().map(|a| a.label.as_str()).collect::<Vec<_>>(), ["Essentials", "Layers"]);
+
+    s.dispatch(UiAction::Preferences { action: PreferenceAction::SearchActionPicker { query: "Layers".into() } }).unwrap();
+    let filtered = s.preferences().unwrap().shortcut_page.picker.unwrap();
+    assert!(filtered.leading.is_empty());
+    assert_eq!(filtered.sections[0].title, "Quick Menus");
+    assert_eq!(filtered.sections[0].actions.len(), 1);
+    assert_eq!(filtered.sections[0].actions[0].label, "Layers");
+
+    s.dispatch(UiAction::Preferences { action: PreferenceAction::ChooseAction { id: crate::quick_menu_action_id(layers_id) } }).unwrap();
+    s.dispatch(UiAction::Preferences { action: PreferenceAction::OpenActionPicker { trigger: PENCIL_SQUEEZE_TRIGGER.into() } }).unwrap();
+    let picked_menu = s.preferences().unwrap().shortcut_page.picker.unwrap();
+    assert!(picked_menu.leading.iter().all(|a| !a.selected) && picked_menu.modified);
+    assert!(picked_menu.sections[0].actions.iter().any(|a| a.id == crate::quick_menu_action_id(layers_id) && a.selected));
+
+    s.dispatch(UiAction::Preferences { action: PreferenceAction::ChooseAction { id: crate::quick_menu_action_id(STARTER_QUICK_MENU_ID) } }).unwrap();
+    assert_eq!(s.state.settings.quick_menu_for_gesture(PENCIL_SQUEEZE_TRIGGER, Platform::Ios, &s.state.localization), Some(STARTER_QUICK_MENU_ID));
+    s.dispatch(UiAction::Preferences { action: PreferenceAction::OpenActionPicker { trigger: PENCIL_SQUEEZE_TRIGGER.into() } }).unwrap();
+    s.dispatch(UiAction::Preferences { action: PreferenceAction::ChooseAction { id: String::new() } }).unwrap();
+    assert_eq!(s.state.settings.quick_menu_for_gesture(PENCIL_SQUEEZE_TRIGGER, Platform::Ios, &s.state.localization), None);
+    assert_eq!(s.state.settings.gestures.get(PENCIL_SQUEEZE_TRIGGER).map(String::as_str), Some(""));
+
+    s.dispatch(UiAction::Preferences { action: PreferenceAction::OpenActionPicker { trigger: PENCIL_SQUEEZE_TRIGGER.into() } }).unwrap();
+    s.dispatch(UiAction::Preferences { action: PreferenceAction::ChooseAction { id: CommandId::Undo.shortcut_id() } }).unwrap();
+    assert_eq!(s.state.settings.gestures.get(PENCIL_SQUEEZE_TRIGGER).map(String::as_str), Some("command.Undo"));
+
+    s.dispatch(UiAction::Preferences { action: PreferenceAction::OpenActionPicker { trigger: PENCIL_SQUEEZE_TRIGGER.into() } }).unwrap();
+    s.dispatch(UiAction::Preferences { action: PreferenceAction::ChooseAction { id: PENCIL_IPAD_SETTING_ACTION.into() } }).unwrap();
+    assert!(!s.state.settings.gestures.contains_key(PENCIL_SQUEEZE_TRIGGER));
+
+    s.dispatch(UiAction::Preferences { action: PreferenceAction::Page { page: SettingsPage::Touch } }).unwrap();
+    s.dispatch(UiAction::Preferences { action: PreferenceAction::OpenActionPicker { trigger: "touch.tap.2".into() } }).unwrap();
+    let tap_picker = s.preferences().unwrap().shortcut_page.picker.unwrap();
+    assert_eq!(tap_picker.leading.iter().map(|a| a.id.as_str()).collect::<Vec<_>>(), [""]);
+    assert_eq!(tap_picker.sections[0].title, "Quick Menus");
+    s.dispatch(UiAction::Preferences { action: PreferenceAction::ChooseAction { id: crate::quick_menu_action_id(layers_id) } }).unwrap();
+    assert_eq!(s.state.settings.quick_menu_for_gesture("touch.tap.2", Platform::Ios, &s.state.localization), Some(layers_id));
+    s.dispatch(UiAction::Preferences { action: PreferenceAction::ResetTrigger { trigger: "touch.tap.2".into() } }).unwrap();
+    assert_eq!(s.state.settings.quick_menu_for_gesture("touch.tap.2", Platform::Ios, &s.state.localization), None);
+    assert_eq!(s.state.settings.gesture_binding("touch.tap.2"), CommandId::Undo.shortcut_id());
+
+    let mut desktop = session(Platform::Gtk);
+    desktop.dispatch(UiAction::OpenSettings { page: SettingsPage::Input }).unwrap();
+    desktop.dispatch(UiAction::Preferences { action: PreferenceAction::OpenPenButtonPicker { trigger: "pen.button.primary".into(), category: None } }).unwrap();
+    let pen_picker = desktop.preferences().unwrap().shortcut_page.picker.unwrap();
+    assert_eq!(pen_picker.leading.iter().map(|a| a.id.as_str()).collect::<Vec<_>>(), [""]);
+    assert!(pen_picker.sections.iter().all(|sec| sec.title != "Quick Menus"));
+}
+
+#[test]
+fn apple_pencil_capture_on_opener_page_leaves_drawing_alone_and_uses_ipad_layout() {
+    let mut s = ipad_session(PencilPreferredAction::SwitchEraser, PencilPreferredAction::ShowToolPalette);
+    s.state.settings.gestures.insert(PENCIL_DOUBLE_TAP_TRIGGER.into(), CommandId::Undo.shortcut_id());
+    s.pen(event(&s, 1, PenPhase::Down, 1.));
+    s.pen(event(&s, 2, PenPhase::Up, 1.));
+    s.frame(3, 3).unwrap();
+    assert!(s.command(CommandId::Undo).enabled);
+
+    s.dispatch(UiAction::OpenSettings { page: SettingsPage::QuickMenus }).unwrap();
+    s.dispatch(UiAction::Preferences { action: PreferenceAction::EditQuickMenu { menu: STARTER_QUICK_MENU_ID } }).unwrap();
+    s.dispatch(UiAction::Preferences { action: PreferenceAction::BeginQuickMenuOpener { menu: STARTER_QUICK_MENU_ID, replace: None } }).unwrap();
+    let opener_page = s.preferences().unwrap().quick_menus.opener_page.unwrap();
+    assert_eq!(opener_page.title, "Add Shortcut");
+    assert!(!opener_page.has_pen_buttons);
+    assert_eq!(opener_page.pencil_gestures.len(), 2);
+    assert_eq!((opener_page.pencil_gestures[0].label.as_str(), opener_page.pencil_gestures[0].detail.as_str()), ("Double-tap", "Now used for Undo"));
+    assert_eq!((opener_page.pencil_gestures[1].label.as_str(), opener_page.pencil_gestures[1].detail.as_str()), ("Squeeze", ""));
+
+    assert!(s.input(UiInput::PencilGesture { gesture: PencilGesture::DoubleTap, position: None }).unwrap().handled);
+    assert!(s.command(CommandId::Undo).enabled, "capture on opener page leaves the drawing alone");
+    let conflict = s.preferences().unwrap().quick_menus.opener_page.unwrap().conflict.unwrap();
+    assert_eq!(conflict.label, "Pencil double-tap");
+    assert_eq!(conflict.detail, "Now used for Undo");
+    let confirm = s.preferences().unwrap().capture.unwrap().confirm_action();
+    s.dispatch(UiAction::Preferences { action: confirm }).unwrap();
+    assert_eq!(s.state.settings.quick_menu_for_gesture(PENCIL_DOUBLE_TAP_TRIGGER, Platform::Ios, &s.state.localization), Some(STARTER_QUICK_MENU_ID));
+    let detail = s.preferences().unwrap().quick_menus.detail.unwrap();
+    assert!(detail.openers.iter().any(|o| o.label == "Pencil double-tap"));
+}
+
+#[test]
+fn apple_pencil_during_stroke_defers_actions_and_blocks_menus_and_overlays() {
+    let mut s = ipad_session(PencilPreferredAction::SwitchEraser, PencilPreferredAction::ShowToolPalette);
+    let pen = s.state.brush.preset;
+    let layers_before = s.state.layers.len();
+    s.state.settings.gestures.insert(PENCIL_DOUBLE_TAP_TRIGGER.into(), "layer.duplicate".into());
+
+    s.pen(event(&s, 1, PenPhase::Down, 1.));
+    s.pen(event(&s, 2, PenPhase::Move, 1.));
+    assert!(!s.input(UiInput::PencilGesture { gesture: PencilGesture::Squeeze, position: None }).unwrap().handled);
+    assert!(s.state.customization.quick_menu.is_none(), "quick menu does not open during a stroke");
+    assert!(s.input(UiInput::PencilGesture { gesture: PencilGesture::DoubleTap, position: None }).unwrap().handled);
+    assert_eq!(s.state.layers.len(), layers_before, "layer command waits for the stroke to finish");
+    s.pen(event(&s, 3, PenPhase::Up, 1.));
+    s.frame(4, 4).unwrap();
+    assert_eq!(s.state.layers.len(), layers_before + 1, "deferred layer command runs after the stroke");
+
+    s.state.settings.gestures.remove(PENCIL_DOUBLE_TAP_TRIGGER);
+    s.pen(event(&s, 5, PenPhase::Down, 1.));
+    s.pen(event(&s, 6, PenPhase::Move, 1.));
+    assert!(s.input(UiInput::PencilGesture { gesture: PencilGesture::DoubleTap, position: None }).unwrap().handled);
+    assert!(painting_with(&s, pen), "eraser switch waits during the stroke");
+    s.pen(event(&s, 7, PenPhase::Up, 1.));
+    s.frame(8, 8).unwrap();
+    assert!(s.command(CommandId::Eraser).selected, "eraser switch runs after the stroke");
+
+    s.state.settings.gestures.insert(PENCIL_DOUBLE_TAP_TRIGGER.into(), CommandId::Undo.shortcut_id());
+    s.pen(event(&s, 9, PenPhase::Down, 1.));
+    s.pen(event(&s, 10, PenPhase::Up, 1.));
+    assert!(s.input(UiInput::PencilGesture { gesture: PencilGesture::DoubleTap, position: None }).unwrap().handled);
+    s.frame(11, 11).unwrap();
+    assert!(s.command(CommandId::Redo).enabled, "queued undo runs once the committing stroke finishes");
+
+    s.state.settings.gestures.insert(PENCIL_DOUBLE_TAP_TRIGGER.into(), CommandId::AddLayer.shortcut_id());
+    let add_layer = UiAction::Invoke { command: CommandId::AddLayer };
+    s.pen(event(&s, 12, PenPhase::Down, 1.));
+    s.pen(event(&s, 13, PenPhase::Up, 1.));
+    assert!(!s.command(CommandId::AddLayer).enabled && s.defers(&add_layer));
+    let before_add = s.state.layers.len();
+    assert!(s.input(UiInput::PencilGesture { gesture: PencilGesture::DoubleTap, position: None }).unwrap().handled);
+    assert_eq!(s.state.layers.len(), before_add, "disabled-while-committing command waits for stroke");
+    s.frame(14, 14).unwrap();
+    assert_eq!(s.state.layers.len(), before_add + 1, "disabled-while-committing command runs after stroke");
+
+    invoke(&mut s, CommandId::SearchCommands);
+    assert!(s.state.command_search.is_some());
+    assert!(!s.input(UiInput::PencilGesture { gesture: PencilGesture::Squeeze, position: None }).unwrap().handled);
+    s.state.command_search = None;
+    s.interaction.facts.popup_open = true;
+    assert!(!s.input(UiInput::PencilGesture { gesture: PencilGesture::Squeeze, position: None }).unwrap().handled);
+}
+
+#[test]
+fn finger_drawing_three_finger_tap_opens_quick_menu() {
+    let mut s = session(Platform::Ios);
+    s.state.settings.finger_drawing = FingerDrawing::On;
+    s.dispatch(UiAction::QuickMenu {
+        action: QuickMenuAction::AddOpener {
+            menu: STARTER_QUICK_MENU_ID,
+            opener: QuickMenuOpener::Gesture { trigger: "touch.tap.3".into() },
+            replace: true,
+        },
+    })
+    .unwrap();
+    let deliver = |s: &mut UiSession<Recorder>, id: u64, phase: ContactPhase, pos: [f32; 2], ms: u64| {
+        let time_ns = 1_000_000_000 + ms * 1_000_000;
+        let reply = s.input(pointer_input(id, phase, PointerKind::Touch, PointerButton::Primary, pos, time_ns)).unwrap();
+        let pen_phase = match phase {
+            ContactPhase::Down => PenPhase::Down,
+            ContactPhase::Move => PenPhase::Move,
+            ContactPhase::Up => PenPhase::Up,
+            ContactPhase::Cancel => PenPhase::Cancel,
+        };
+        if reply.paint || reply.cancel_paint {
+            s.pen(PenEvent {
+                device_id: 1000 + id,
+                sequence: ms,
+                timestamp_ns: time_ns,
+                surface_position: layer_core::Point { x: pos[0], y: pos[1] },
+                tool: layer_engine::ToolKind::Finger,
+                phase: if reply.cancel_paint { PenPhase::Cancel } else { pen_phase },
+                ..event(s, ms, pen_phase, 1.)
+            });
+        }
+        reply
+    };
+    let mut started_provisional = false;
+    for id in 0..3 {
+        let r = deliver(&mut s, 10 + id, ContactPhase::Down, [300. + 80. * id as f32, 400.], 100 + id * 20);
+        started_provisional |= r.paint;
+    }
+    assert!(started_provisional, "first finger starts a provisional stroke");
+    for id in 0..3 {
+        deliver(&mut s, 10 + id, ContactPhase::Move, [302. + 80. * id as f32, 401.], 160);
+    }
+    for id in 0..3 {
+        deliver(&mut s, 10 + id, ContactPhase::Up, [302. + 80. * id as f32, 401.], 220 + id * 10);
+    }
+    assert_eq!(
+        s.state.customization.quick_menu.as_ref().and_then(|d| d.quick_menu.as_ref()).map(|q| q.menu),
+        Some(STARTER_QUICK_MENU_ID)
+    );
+    s.frame(1_300_000_000, 1_300_000_000).unwrap();
+    assert_eq!(s.engine.undo_len(), 0, "provisional finger stroke was cancelled");
+}
+
+#[test]
+fn apple_pencil_leaves_a_drawing_behind_the_gallery_alone() {
+    let mut s = ipad_session(PencilPreferredAction::SwitchEraser, PencilPreferredAction::ShowToolPalette);
+    s.state.settings.gestures.insert(PENCIL_DOUBLE_TAP_TRIGGER.into(), CommandId::Undo.shortcut_id());
+    s.pen(event(&s, 1, PenPhase::Down, 1.));
+    s.pen(event(&s, 2, PenPhase::Up, 1.));
+    s.frame(3, 3).unwrap();
+    s.set_gallery_shown(true);
+    for gesture in [PencilGesture::DoubleTap, PencilGesture::Squeeze] {
+        assert!(!s.input(UiInput::PencilGesture { gesture, position: None }).unwrap().handled);
+    }
+    assert!(s.command(CommandId::Undo).enabled);
+    s.set_gallery_shown(false);
+    assert!(s.input(UiInput::PencilGesture { gesture: PencilGesture::DoubleTap, position: None }).unwrap().handled);
+    assert!(!s.command(CommandId::Undo).enabled);
+}
+
+#[test]
+fn resetting_all_shortcuts_returns_apple_pencil_to_the_ipad_setting() {
+    let mut s = ipad_session(PencilPreferredAction::SwitchEraser, PencilPreferredAction::ShowToolPalette);
+    s.dispatch(UiAction::QuickMenu { action: QuickMenuAction::CreateMenu { tab: QuickMenuNewTab::Panel { panel: Panel::Layers } } }).unwrap();
+    let menu = s.state.settings.effective_quick_menus(&s.state.localization).last().unwrap().id;
+    s.dispatch(UiAction::QuickMenu { action: QuickMenuAction::DeleteMenu { menu: STARTER_QUICK_MENU_ID } }).unwrap();
+    let opener = QuickMenuOpener::Gesture { trigger: PENCIL_SQUEEZE_TRIGGER.into() };
+    s.dispatch(UiAction::QuickMenu { action: QuickMenuAction::AddOpener { menu, opener: opener.clone(), replace: true } }).unwrap();
+    s.dispatch(UiAction::OpenSettings { page: SettingsPage::Shortcuts }).unwrap();
+    s.dispatch(UiAction::Preferences { action: PreferenceAction::ResetAllShortcuts }).unwrap();
+    s.dispatch(UiAction::CloseSettings).unwrap();
+    let menus = s.state.settings.effective_quick_menus(&s.state.localization).into_owned();
+    assert!(menus.iter().all(|m| !s.state.settings.quick_menu_openers(m, Platform::Ios).contains(&opener)));
+    assert_eq!(pencil_rows(&mut s).1.detail, "iPad setting");
+}
+
+#[test]
+fn apple_pencil_absent_without_fact_and_settings_round_trip_every_platform() {
+    for platform in Platform::ALL {
+        let mut s = session(platform);
+        s.dispatch(UiAction::OpenSettings { page: SettingsPage::Input }).unwrap();
+        let view = s.preferences().unwrap();
+        let input = view.pages.iter().find(|p| p.id == SettingsPage::Input).unwrap();
+        assert!(input.groups.iter().all(|g| g.title != "Apple Pencil"), "{platform:?}");
+        assert!(view.shortcut_page.triggers.iter().all(|t| t.id != PENCIL_DOUBLE_TAP_TRIGGER && t.id != PENCIL_SQUEEZE_TRIGGER), "{platform:?}");
+        s.dispatch(UiAction::Preferences { action: PreferenceAction::Page { page: SettingsPage::QuickMenus } }).unwrap();
+        s.dispatch(UiAction::Preferences { action: PreferenceAction::EditQuickMenu { menu: STARTER_QUICK_MENU_ID } }).unwrap();
+        s.dispatch(UiAction::Preferences { action: PreferenceAction::BeginQuickMenuOpener { menu: STARTER_QUICK_MENU_ID, replace: None } }).unwrap();
+        assert!(s.preferences().unwrap().quick_menus.opener_page.unwrap().pencil_gestures.is_empty(), "{platform:?}");
+        s.dispatch(UiAction::CloseSettings).unwrap();
+        assert!(!s.input(UiInput::PencilGesture { gesture: PencilGesture::DoubleTap, position: None }).unwrap().handled, "{platform:?}");
+    }
+
+    let english = Localizer::shared(UiLanguage::English);
+    let mut settings = Settings::default();
+    settings.gestures.insert(PENCIL_DOUBLE_TAP_TRIGGER.into(), CommandId::Undo.shortcut_id());
+    settings.gestures.insert(PENCIL_SQUEEZE_TRIGGER.into(), String::new());
+    settings.add_quick_menu_opener(
+        STARTER_QUICK_MENU_ID,
+        QuickMenuOpener::Gesture { trigger: PENCIL_SQUEEZE_TRIGGER.into() },
+        true,
+        Platform::Ios,
+        None,
+        &english,
+    ).unwrap();
+    let json = serde_json::to_string(&settings).unwrap();
+    let keymap = crate::keymaps::export(&settings);
+    for platform in Platform::ALL {
+        let preview = crate::keymaps::import_typed(&Settings::default(), &keymap, platform, &english).unwrap().preview;
+        assert_eq!(preview.body.contains("Pencil"), platform.apple_pencil(), "{platform:?}: {}", preview.body);
+        let restored = Settings::restore_for(platform, &json, &english);
+        assert_eq!(restored.gestures.get(PENCIL_DOUBLE_TAP_TRIGGER).map(String::as_str), Some("command.Undo"), "{platform:?}");
+        assert_eq!(restored.gestures.get(PENCIL_SQUEEZE_TRIGGER).map(String::as_str), Some(""), "{platform:?}");
+        assert_eq!(
+            restored.quick_menu_for_gesture(PENCIL_SQUEEZE_TRIGGER, platform, &english),
+            platform.apple_pencil().then_some(STARTER_QUICK_MENU_ID),
+            "{platform:?}"
+        );
+        let mut s = session(platform);
+        s.dispatch(UiAction::RestoreSettings { settings: Box::new(restored) }).unwrap();
+        s.dispatch(UiAction::OpenSettings { page: SettingsPage::QuickMenus }).unwrap();
+        s.dispatch(UiAction::Preferences { action: PreferenceAction::EditQuickMenu { menu: STARTER_QUICK_MENU_ID } }).unwrap();
+        let page = s.preferences().unwrap().quick_menus;
+        assert!(page.detail.unwrap().openers.iter().all(|o| !o.opener.is_pencil()), "{platform:?}");
+        assert!(page.menus.iter().flat_map(|row| &row.openers).all(|label| !label.contains("Pencil")), "{platform:?}");
+    }
+
+    for bad in [
+        r#"{"gestures":{"pencil.double_tap":"unknown.action"}}"#,
+        r#"{"gestures":{"pencil.squeeze":"hold.eyedropper"}}"#,
+        r#"{"gestures":{"pencil.squeeze":42}}"#,
+    ] {
+        let restored = Settings::restore(bad);
+        assert!(!restored.gestures.contains_key(PENCIL_DOUBLE_TAP_TRIGGER) && !restored.gestures.contains_key(PENCIL_SQUEEZE_TRIGGER), "{bad}");
+    }
 }

@@ -287,8 +287,9 @@ pub use customization::{ToolbarNameRefusal,
 pub use interaction::{
     NavigationMode, control_takes_key, settings_search_key,
     ChromeEvent, ChromeFacts, GlidePanStep, InputReply, Modifiers, PenButton, PointerButton, PointerKind, ScrollAmount, ScrollResult,
-    StylusAction, TouchCancelReason, TouchPolicy, UiInput,
+    TouchCancelReason, TouchPolicy, UiInput,
 };
+pub use content_input::{PencilGesture, PencilPreferredAction, PencilSettings};
 pub use layout::{
     Axis, BarEntry, Bounds, CollapsedColumn, CollapsedColumnPlacement, CollapsedGroup, OpenColumn,
     ColumnIcon, ColumnStack, CompactEdgeStrip, Divider, DockBand, DockItem,
@@ -332,7 +333,7 @@ pub use shortcut_page::{
     ShortcutContextChoice, ShortcutEmpty, ShortcutPageView, ShortcutShow, ShortcutShowChoice, TriggerRow,
 };
 pub use shortcuts::{
-    BindingScope, GAMEPAD_BUTTONS, GESTURE_TRIGGERS, GalleryKey, GestureTrigger, HoldKey, KeyChord, NativeKeyBinding, MODIFIER_CAPTURE, RIGHT_MOUSE_BUTTON, ShortcutAction, ShortcutCapture, ShortcutCaptureIcon, ShortcutDefinition, ShortcutKeyInput, ShortcutRow, ShownConflict, TextEditAction, shortcut_definitions, shortcut_key, DEAD_KEY,
+    BindingScope, GAMEPAD_BUTTONS, GESTURE_TRIGGERS, GalleryKey, GestureTrigger, HoldKey, KeyChord, NativeKeyBinding, MODIFIER_CAPTURE, PENCIL_DOUBLE_TAP_TRIGGER, PENCIL_IPAD_SETTING_ACTION, PENCIL_SQUEEZE_TRIGGER, RIGHT_MOUSE_BUTTON, ShortcutAction, ShortcutCapture, ShortcutCaptureIcon, ShortcutDefinition, ShortcutKeyInput, ShortcutRow, ShownConflict, TextEditAction, shortcut_definitions, shortcut_key, DEAD_KEY,
     TextEditMenuItem, text_edit_context_menu, text_edit_menu, text_edit_menu_localized,
 };
 pub use theme::{

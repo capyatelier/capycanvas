@@ -787,6 +787,7 @@ quick-menu-now-opens = Ouvre actuellement { $menu }
 quick-menu-now-used-for = Actuellement utilisé pour { $action }
 quick-menu-replace-opener = Remplacer
 quick-menu-or-finger-tap = Ou un toucher au doigt
+quick-menu-or-apple-pencil = Ou avec l’Apple Pencil
 quick-menu-pen-button-note = Si un bouton du stylet ne réagit pas ici, associez-lui une touche dans les réglages de votre tablette, puis appuyez à nouveau dessus.
 quick-menu-remove-named = Retirer { $name }
 workspace-tool-description-correct-line = Épaissir, affiner, lisser, pincer ou redessiner les traits vectoriels directement sur la ligne

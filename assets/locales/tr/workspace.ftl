@@ -784,6 +784,7 @@ quick-menu-now-opens = Şu anda { $menu } menüsünü açıyor
 quick-menu-now-used-for = Şu anda { $action } için kullanılıyor
 quick-menu-replace-opener = Değiştir
 quick-menu-or-finger-tap = Veya parmak dokunuşu
+quick-menu-or-apple-pencil = Veya Apple Pencil ile
 quick-menu-pen-button-note = Bir kalem düğmesi burada tepki vermezse tablet ayarlarından ona bir tuş atayın, ardından tekrar basın.
 quick-menu-remove-named = { $name } kaldır
 workspace-tool-description-correct-line = Vektör çizgilerini doğrudan çizgi üzerinde kalınlaştırın, inceltin, yumuşatın, çekin veya yeniden çizin

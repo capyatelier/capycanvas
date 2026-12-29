@@ -787,6 +787,7 @@ quick-menu-now-opens = Now opens { $menu }
 quick-menu-now-used-for = Now used for { $action }
 quick-menu-replace-opener = Replace
 quick-menu-or-finger-tap = Or a finger tap
+quick-menu-or-apple-pencil = Or with Apple Pencil
 quick-menu-pen-button-note = If a pen button does nothing here, set it to a key in your tablet’s settings, then press it again.
 quick-menu-remove-named = Remove { $name }
 workspace-tool-description-correct-line = Thicken, thin, smooth, pinch or redraw vector strokes directly on the line

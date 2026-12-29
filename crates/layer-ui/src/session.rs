@@ -1265,7 +1265,11 @@ impl<R: CanvasRenderer> UiSession<R> {
         let mut event = event.filter(|event| event.phase != PenPhase::Cancel);
         match &mut event {
             Some(event) => {
-                self.quick_menu_observe_pointer([event.surface_position.x, event.surface_position.y]);
+                let pos = [event.surface_position.x, event.surface_position.y];
+                self.quick_menu_observe_pointer(pos);
+                if PointerKind::from(event.tool) == PointerKind::Pen {
+                    self.quick_menu_observe_pencil(pos);
+                }
                 self.eraser_end(event);
             }
             None => {
@@ -1560,8 +1564,11 @@ impl<R: CanvasRenderer> UiSession<R> {
         self.engine.backend_mut().shader_input();
         let mut reply = InputReply::default();
         let silent_touch = self.touch.navigation_only && matches!(input, UiInput::Pointer { kind: PointerKind::Touch, .. });
-        if let UiInput::Pointer { position, .. } = &input {
+        if let UiInput::Pointer { kind, position, .. } = &input {
             self.quick_menu_observe_pointer(*position);
+            if *kind == PointerKind::Pen && !self.state.settings_open {
+                self.quick_menu_observe_pencil(*position);
+            }
         }
         if !silent_touch && let UiInput::Pointer { phase: ContactPhase::Down, kind, button, position, .. } = &input {
             if self.state.customization.header_editing {
@@ -2257,7 +2264,8 @@ impl<R: CanvasRenderer> UiSession<R> {
                 }
             }
             UiInput::PenButton { button, pressed } => self.pen_button(button, pressed, &mut reply)?,
-            UiInput::StylusAction { action } => self.stylus_action(action, &mut reply)?,
+            UiInput::PencilSettings { settings } => self.set_pencil_settings(settings, &mut reply),
+            UiInput::PencilGesture { gesture, position } => self.pencil_gesture(gesture, position, &mut reply)?,
             UiInput::Axes { pan, zoom } => self.navigation_axes(pan, zoom, &mut reply)?,
             UiInput::TrackpadTouch { position, .. } => {
                 if !position.into_iter().all(f32::is_finite) { return Err("Invalid trackpad position".into()); }
@@ -6690,6 +6698,9 @@ impl<R: CanvasRenderer> UiSession<R> {
         }
         self.prepare_tilt_input(event);
         if !event.flags.contains(layer_engine::SampleFlags::PREDICTED) {
+            if PointerKind::from(event.tool) == PointerKind::Pen {
+                self.quick_menu_observe_pencil([event.surface_position.x, event.surface_position.y]);
+            }
             self.bubble_stroke(event.phase, [event.surface_position.x, event.surface_position.y]);
         }
         if event.phase == PenPhase::Down
@@ -8798,6 +8809,9 @@ impl<R: CanvasRenderer> UiSession<R> {
         {
             self.navigation.rotation_snap.reset();
             self.touch.reset_rotation();
+        }
+        if self.state.settings.quick_menu_tabs != settings.quick_menu_tabs {
+            self.quick_menu.last_tabs = settings.quick_menu_tabs.clone();
         }
         self.state.settings = settings;
         self.state.preferences.refresh_capture(&self.state.settings, self.state.platform, &self.state.localization);

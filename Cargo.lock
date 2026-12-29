@@ -2197,6 +2197,7 @@ name = "layer-ui"
 version = "1.2.0"
 dependencies = [
  "contact-gestures",
+ "content-input",
  "fasteval",
  "flate2",
  "fluent-bundle",

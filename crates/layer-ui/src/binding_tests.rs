@@ -455,7 +455,13 @@ fn previous_tool_shortcut_switches_brushes_and_tools_and_ignores_busy_states() {
     assert!(painting_with(&fresh, second));
     tap(&mut fresh, "/", Modifiers::default());
     assert!(fresh.command(CommandId::Lasso).selected);
-    fresh.input(UiInput::StylusAction { action: StylusAction::SwitchPrevious }).unwrap();
+    fresh.input(UiInput::PencilSettings {
+        settings: PencilSettings {
+            double_tap: PencilPreferredAction::SwitchPrevious,
+            squeeze: PencilPreferredAction::Ignore,
+        },
+    }).unwrap();
+    fresh.input(UiInput::PencilGesture { gesture: PencilGesture::DoubleTap, position: None }).unwrap();
     assert!(painting_with(&fresh, second));
 
     held_key(&mut fresh, "Alt_L", true, Modifiers::default());

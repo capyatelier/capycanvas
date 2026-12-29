@@ -741,7 +741,17 @@ pub(crate) fn import_typed(settings: &Settings, text: &str, platform: crate::Pla
         }
     }
     for trigger in crate::GESTURE_TRIGGERS {
+        let is_pencil = crate::shortcuts::pencil_gesture_for_trigger(trigger.id).is_some();
+        if is_pencil && !platform.apple_pencil() {
+            continue;
+        }
         let binding = |settings: &Settings| {
+            if is_pencil
+                && settings.quick_menu_for_gesture(trigger.id, platform, localization).is_none()
+                && !settings.gestures.contains_key(trigger.id)
+            {
+                return crate::shortcuts::ShortcutLabel::Message(crate::MessageId::SHORTCUT_IPAD_SETTING);
+            }
             crate::shortcut_page::trigger_owner_label(settings, &trigger, platform, localization).map_or(
                 crate::shortcuts::ShortcutLabel::Message(crate::MessageId::SHORTCUT_NOTHING),
                 crate::shortcuts::ShortcutLabel::Literal,

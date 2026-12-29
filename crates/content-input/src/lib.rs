@@ -127,10 +127,38 @@ impl PressButton {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum PenSwitch {
-    Eraser,
-    Previous,
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PencilGesture {
+    DoubleTap,
+    Squeeze,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PencilPreferredAction {
+    Ignore,
+    SwitchEraser,
+    SwitchPrevious,
+    ShowColorPalette,
+    ShowInkAttributes,
+    ShowToolPalette,
+    RunSystemShortcut,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct PencilSettings {
+    pub double_tap: PencilPreferredAction,
+    pub squeeze: PencilPreferredAction,
+}
+
+impl PencilSettings {
+    pub fn action_for(self, gesture: PencilGesture) -> PencilPreferredAction {
+        match gesture {
+            PencilGesture::DoubleTap => self.double_tap,
+            PencilGesture::Squeeze => self.squeeze,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]

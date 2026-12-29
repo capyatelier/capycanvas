@@ -1116,10 +1116,12 @@ impl ContentEventSink for CapyContentSink {
                 let info = self.resolve_pen_info(batch.device());
                 self.owner.send(OwnerMsg::PenSurfaceContact { batch, info });
             }
-            RoutedContentEvent::PenSwitch(switch) => self.owner.send(OwnerMsg::StylusAction(match switch {
-                content_input::PenSwitch::Eraser => layer_ui::StylusAction::SwitchEraser,
-                content_input::PenSwitch::Previous => layer_ui::StylusAction::SwitchPrevious,
-            })),
+            RoutedContentEvent::PencilSettings(settings) => {
+                self.owner.send(OwnerMsg::PencilSettings(settings));
+            }
+            RoutedContentEvent::PencilGesture { gesture, position_logical } => {
+                self.owner.send(OwnerMsg::PencilGesture { gesture, position_logical });
+            }
             RoutedContentEvent::Blur => {
                 self.owner.send(OwnerMsg::Blur);
             }

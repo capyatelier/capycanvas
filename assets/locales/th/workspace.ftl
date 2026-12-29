@@ -772,6 +772,7 @@ quick-menu-now-opens = ตอนนี้เปิด { $menu }
 quick-menu-now-used-for = ตอนนี้ใช้สำหรับ { $action }
 quick-menu-replace-opener = แทนที่
 quick-menu-or-finger-tap = หรือการแตะด้วยนิ้ว
+quick-menu-or-apple-pencil = หรือด้วย Apple Pencil
 quick-menu-pen-button-note = หากปุ่มปากกาไม่ตอบสนองที่นี่ ให้ตั้งค่าเป็นแป้นพิมพ์ในการตั้งค่าแท็บเล็ต แล้วกดอีกครั้ง
 quick-menu-remove-named = เอา { $name } ออก
 workspace-tool-description-correct-line = ปรับความหนา ทำให้เรียบ ดึง หรือวาดเส้นเวกเตอร์ใหม่บนเส้นได้โดยตรง

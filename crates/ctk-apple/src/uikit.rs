@@ -14,7 +14,7 @@ use ctk::{KeyModifiers, TextFieldKind};
 use ctk_runtime::ime::KeyboardRequest;
 use std::ops::Range;
 use crate::vsync::{Vsync, VsyncTarget};
-use content_input::{PenPhase, PenSwitch};
+use content_input::{PenPhase, PencilGesture, PencilPreferredAction, PencilSettings};
 use ctk::{EdgeInsets, MouseButton, PointerPhase, WindowCapabilities};
 use ctk_runtime::router::RouterInput;
 use ctk_runtime::lifecycle::Lifecycle;
@@ -37,7 +37,7 @@ use objc2::runtime::ProtocolObject;
 use objc2_ui_kit::{
     UIDevice, UIDocumentPickerDelegate, UIDocumentPickerViewController, UIDragDropSession, UIDropInteraction, UIDropInteractionDelegate, UIDropOperation, UIDropProposal, UIDropSession, UIInteraction, UIScribbleInteraction, UIScribbleInteractionDelegate,
     UIApplication, UIApplicationDelegate, UICoordinateSpace, UIEvent, UIGestureRecognizerState,
-    UIHoverGestureRecognizer, UIGestureRecognizer, UIPanGestureRecognizer, UIPencilInteraction, UIPencilInteractionDelegate, UIPencilInteractionPhase,
+    UIHoverGestureRecognizer, UIGestureRecognizer, UIPanGestureRecognizer, UIPencilHoverPose, UIPencilInteraction, UIPencilInteractionDelegate, UIPencilInteractionPhase,
     UIPencilInteractionSqueeze, UIPencilInteractionTap, UIPencilPreferredAction, UIPinchGestureRecognizer, UIRectEdge, UIRotationGestureRecognizer, UIResponder, UIScene, UISceneConnectionOptions, UISceneDelegate,
     UISceneSession, UIStatusBarAnimation, UIStatusBarStyle, UITouch, UITouchType, UITraitEnvironment, UIUpdateActionPhase, UIUpdateLink, UIUserInterfaceIdiom, UIView, UIViewAutoresizing,
     UIViewController, UIWindow, UIWindowScene, UIWindowSceneDelegate,
@@ -789,10 +789,12 @@ impl CtkView {
         let interaction = UIScribbleInteraction::initWithDelegate(UIScribbleInteraction::alloc(mtm), ProtocolObject::from_ref(&*scribble));
         view.addInteraction(ProtocolObject::from_ref(&*interaction));
         view.ivars().scribble.replace(Some(scribble));
-        let gestures = PencilGestures::new(mtm);
-        let interaction = UIPencilInteraction::initWithDelegate(UIPencilInteraction::alloc(mtm), ProtocolObject::from_ref(&*gestures));
-        view.addInteraction(ProtocolObject::from_ref(&*interaction));
-        view.ivars().pencil_gestures.replace(Some(gestures));
+        if device_idiom(UIDevice::currentDevice(mtm).userInterfaceIdiom()) == DeviceIdiom::Pad {
+            let gestures = PencilGestures::new(mtm);
+            let interaction = UIPencilInteraction::initWithDelegate(UIPencilInteraction::alloc(mtm), ProtocolObject::from_ref(&*gestures));
+            view.addInteraction(ProtocolObject::from_ref(&*interaction));
+            view.ivars().pencil_gestures.replace(Some(gestures));
+        }
         view.observe_keyboard();
         view
     }
@@ -1022,14 +1024,14 @@ define_class!(
 
     unsafe impl UIPencilInteractionDelegate for PencilGestures {
         #[unsafe(method(pencilInteraction:didReceiveTap:))]
-        fn tapped(&self, _interaction: &UIPencilInteraction, _tap: &UIPencilInteractionTap) {
-            switch_pen(UIPencilInteraction::preferredTapAction(self.mtm()));
+        fn tapped(&self, _interaction: &UIPencilInteraction, tap: &UIPencilInteractionTap) {
+            send_pencil_gesture(self.mtm(), PencilGesture::DoubleTap, hover_position(tap.hoverPose()));
         }
 
         #[unsafe(method(pencilInteraction:didReceiveSqueeze:))]
         fn squeezed(&self, _interaction: &UIPencilInteraction, squeeze: &UIPencilInteractionSqueeze) {
             if squeeze.phase() == UIPencilInteractionPhase::Ended {
-                switch_pen(UIPencilInteraction::preferredSqueezeAction(self.mtm()));
+                send_pencil_gesture(self.mtm(), PencilGesture::Squeeze, hover_position(squeeze.hoverPose()));
             }
         }
     }
@@ -1041,13 +1043,44 @@ impl PencilGestures {
     }
 }
 
-fn switch_pen(preferred: UIPencilPreferredAction) {
-    let switch = match preferred {
-        UIPencilPreferredAction::SwitchEraser => PenSwitch::Eraser,
-        UIPencilPreferredAction::SwitchPrevious => PenSwitch::Previous,
-        _ => return,
-    };
-    with_state(|state| state.pen_switch(switch));
+fn pencil_preferred_action(action: UIPencilPreferredAction) -> PencilPreferredAction {
+    match action {
+        UIPencilPreferredAction::SwitchEraser => PencilPreferredAction::SwitchEraser,
+        UIPencilPreferredAction::SwitchPrevious => PencilPreferredAction::SwitchPrevious,
+        UIPencilPreferredAction::ShowColorPalette => PencilPreferredAction::ShowColorPalette,
+        UIPencilPreferredAction::ShowInkAttributes => PencilPreferredAction::ShowInkAttributes,
+        UIPencilPreferredAction::ShowContextualPalette => PencilPreferredAction::ShowToolPalette,
+        UIPencilPreferredAction::RunSystemShortcut => PencilPreferredAction::RunSystemShortcut,
+        _ => PencilPreferredAction::Ignore,
+    }
+}
+
+fn read_pencil_settings(mtm: MainThreadMarker) -> Option<PencilSettings> {
+    if device_idiom(UIDevice::currentDevice(mtm).userInterfaceIdiom()) != DeviceIdiom::Pad {
+        return None;
+    }
+    Some(PencilSettings {
+        double_tap: pencil_preferred_action(UIPencilInteraction::preferredTapAction(mtm)),
+        squeeze: pencil_preferred_action(UIPencilInteraction::preferredSqueezeAction(mtm)),
+    })
+}
+
+pub(crate) fn report_pencil_settings(mtm: MainThreadMarker) {
+    if let Some(settings) = read_pencil_settings(mtm) {
+        with_state(|state| state.pencil_settings(settings));
+    }
+}
+
+fn hover_position(pose: Option<Retained<UIPencilHoverPose>>) -> Option<[f32; 2]> {
+    let point = pose?.location();
+    let pos = [point.x as f32, point.y as f32];
+    pos.iter().all(|v| v.is_finite()).then_some(pos)
+}
+
+fn send_pencil_gesture(mtm: MainThreadMarker, gesture: PencilGesture, position_logical: Option<[f32; 2]>) {
+    if let Some(settings) = read_pencil_settings(mtm) {
+        with_state(|state| state.pencil_gesture(settings, gesture, position_logical));
+    }
 }
 
 define_class!(
@@ -1870,6 +1903,7 @@ define_class!(
             if let Ok(scene) = scene.retain().downcast::<UIWindowScene>() {
                 for_each_scene_controller(&scene, ImmersiveController::refresh_system_overlays);
             }
+            report_pencil_settings(MainThreadMarker::from(self));
             shell::layout_changed();
             shell::lifecycle_changed(Lifecycle::Active);
         }

@@ -781,6 +781,7 @@ quick-menu-now-opens = Hiện đang mở { $menu }
 quick-menu-now-used-for = Hiện đang dùng cho { $action }
 quick-menu-replace-opener = Thay thế
 quick-menu-or-finger-tap = Hoặc chạm bằng ngón tay
+quick-menu-or-apple-pencil = Hoặc bằng Apple Pencil
 quick-menu-pen-button-note = Nếu nút bút không phản hồi ở đây, hãy gán một phím cho nút đó trong cài đặt bảng vẽ rồi nhấn lại.
 quick-menu-remove-named = Xóa { $name }
 workspace-tool-description-correct-line = Làm dày, làm mảnh, làm mượt, kéo hoặc vẽ lại nét vector trực tiếp trên đường nét

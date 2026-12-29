@@ -790,6 +790,7 @@ quick-menu-now-opens = Сейчас открывает «{ $menu }»
 quick-menu-now-used-for = Сейчас используется для «{ $action }»
 quick-menu-replace-opener = Заменить
 quick-menu-or-finger-tap = Или касание пальцами
+quick-menu-or-apple-pencil = Или с Apple Pencil
 quick-menu-pen-button-note = Если кнопка пера здесь не срабатывает, назначьте ей клавишу в настройках планшета и нажмите снова.
 quick-menu-remove-named = Убрать «{ $name }»
 workspace-tool-description-correct-line = Утолщайте, утончайте, сглаживайте, тяните или перерисовывайте векторные линии прямо по штриху

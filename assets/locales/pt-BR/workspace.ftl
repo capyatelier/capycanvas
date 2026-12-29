@@ -790,6 +790,7 @@ quick-menu-now-opens = Agora abre { $menu }
 quick-menu-now-used-for = Agora usado para { $action }
 quick-menu-replace-opener = Substituir
 quick-menu-or-finger-tap = Ou um toque com os dedos
+quick-menu-or-apple-pencil = Ou com o Apple Pencil
 quick-menu-pen-button-note = Se um botão da caneta não fizer nada aqui, atribua a ele uma tecla nas configurações da mesa digitalizadora e pressione-o novamente.
 quick-menu-remove-named = Remover { $name }
 workspace-tool-description-correct-line = Engrosse, afine, suavize, belisque ou redesenhe traços vetoriais diretamente na linha

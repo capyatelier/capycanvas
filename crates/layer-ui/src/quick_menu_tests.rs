@@ -1290,7 +1290,7 @@ fn quick_menu_shortcut_editor_effective_right_click_keymap_round_trip_and_atomic
     let starter = &s.state.settings.effective_quick_menus(&english)[0];
     assert!(!s.state.settings.quick_menu_openers(starter, Platform::Gtk).contains(&QuickMenuOpener::RightClick));
     assert!(s.preferences().unwrap().shortcuts.iter().find(|r| r.id == qm_id).unwrap().gestures.iter().all(|g| !g.contains("Right")));
-    let rc_owner = s.state.settings.opener_owner(STARTER_QUICK_MENU_ID, &QuickMenuOpener::RightClick, Platform::Gtk, &english);
+    let rc_owner = s.state.settings.opener_owner(STARTER_QUICK_MENU_ID, &QuickMenuOpener::RightClick, Platform::Gtk, None, &english);
     assert!(matches!(rc_owner, Some(QuickMenuOpenerOwner::OtherMenu(_) | QuickMenuOpenerOwner::Action(_))));
     s.dispatch(UiAction::QuickMenu {
         action: QuickMenuAction::AddOpener { menu: STARTER_QUICK_MENU_ID, opener: QuickMenuOpener::RightClick, replace: true },
@@ -1761,6 +1761,24 @@ fn quick_menu_toolbar_cannot_resize_below_reflow_height() {
     s.dispatch(UiAction::QuickMenu {
         action: QuickMenuAction::Resize { edge: ResizeEdge::Right, phase: ContactPhase::Cancel, position: [500.0, 400.0], viewport: vp },
     }).unwrap();
+}
+
+#[test]
+fn removing_the_open_tab_shows_the_remembered_one_and_the_same_key_still_closes_the_menu() {
+    let mut s = session(Platform::Gtk);
+    s.set_viewport([1280.0, 800.0], [1280, 800]).unwrap();
+    let quick_menu = |s: &mut UiSession<Recorder>, action| s.dispatch(UiAction::QuickMenu { action }).unwrap();
+    let toggle = || QuickMenuAction::Toggle { menu: STARTER_QUICK_MENU_ID, origin: None };
+    let select = |panel| QuickMenuAction::SelectTab { menu: STARTER_QUICK_MENU_ID, panel, top_left: None };
+    quick_menu(&mut s, toggle());
+    quick_menu(&mut s, select(Panel::Brushes));
+    quick_menu(&mut s, toggle());
+    quick_menu(&mut s, toggle());
+    quick_menu(&mut s, select(Panel::Color));
+    quick_menu(&mut s, QuickMenuAction::RemoveTab { menu: STARTER_QUICK_MENU_ID, panel: Panel::Color });
+    assert_eq!(s.state.customization.quick_menu.as_ref().unwrap().columns, vec![vec![Panel::Brushes]]);
+    quick_menu(&mut s, toggle());
+    assert!(s.state.customization.quick_menu.is_none());
 }
 
 #[test]
@@ -2932,7 +2950,7 @@ fn stale_replace_never_unbinds_a_new_owner_for_shortcuts_and_openers() {
     q.dispatch(UiAction::Preferences { action: PreferenceAction::RecordShortcut { chord: y.clone() } }).unwrap();
     let stale_key = q.preferences().unwrap().capture.unwrap().confirm_action();
     let mut moved_y = q.state.settings.clone();
-    let _ = moved_y.set_quick_menu_opener(menu_c, QuickMenuOpener::Key { chord: y.clone() }, None, true, Platform::Gtk, &english);
+    let _ = moved_y.set_quick_menu_opener(menu_c, QuickMenuOpener::Key { chord: y.clone() }, None, true, Platform::Gtk, None, &english);
     q.dispatch(UiAction::RestoreSettings { settings: Box::new(moved_y) }).unwrap();
     q.dispatch(UiAction::Preferences { action: stale_key }).unwrap();
     assert_eq!(q.state.settings.quick_menu_for_key(&y, Platform::Gtk, &english), Some(menu_c));
@@ -2982,7 +3000,7 @@ fn stale_replace_never_unbinds_a_new_owner_for_shortcuts_and_openers() {
     }).unwrap();
     let stale_rc = q.preferences().unwrap().capture.unwrap().confirm_action();
     let mut moved_rc = q.state.settings.clone();
-    let _ = moved_rc.set_quick_menu_opener(menu_c, QuickMenuOpener::RightClick, None, true, Platform::Gtk, &english);
+    let _ = moved_rc.set_quick_menu_opener(menu_c, QuickMenuOpener::RightClick, None, true, Platform::Gtk, None, &english);
     q.dispatch(UiAction::RestoreSettings { settings: Box::new(moved_rc) }).unwrap();
     q.dispatch(UiAction::Preferences { action: stale_rc }).unwrap();
     assert_eq!(q.state.settings.quick_menu_for_right_click(Platform::Gtk, &english), Some(menu_c));
@@ -3033,7 +3051,7 @@ fn undo_restores_menu_right_click_when_essentials_only_holds_it_as_default() {
     }).unwrap();
     let notice_id = s.state.notice.as_ref().unwrap().id;
     let mut external = s.state.settings.clone();
-    let _ = external.set_quick_menu_opener(menu_c, QuickMenuOpener::RightClick, None, true, Platform::Gtk, &english);
+    let _ = external.set_quick_menu_opener(menu_c, QuickMenuOpener::RightClick, None, true, Platform::Gtk, None, &english);
     s.dispatch(UiAction::RestoreSettings { settings: Box::new(external) }).unwrap();
     s.dispatch(UiAction::Notice { id: notice_id, accept: true, action: Some(NoticeActionId::Undo) }).unwrap();
     assert_eq!(s.state.settings.quick_menu_for_right_click(Platform::Gtk, &english), Some(menu_c));
