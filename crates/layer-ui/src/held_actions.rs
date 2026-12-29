@@ -2,6 +2,7 @@ use super::*;
 use crate::interaction::Restore;
 
 pub(super) const ERASER_END: &str = "pen.eraser";
+pub(super) const FINGER_TOOL: &str = "finger.tool";
 
 fn hold_token(chord: &KeyChord) -> String {
     let mut token = String::new();
@@ -537,6 +538,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                 self.cancel_picker();
             }
             self.interaction.hold_base = None;
+            self.finger.tool_hold = None;
         }
     }
 

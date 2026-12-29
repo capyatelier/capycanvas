@@ -4166,6 +4166,13 @@ impl<R: CanvasRenderer> UiSession<R> {
     }
 
     pub fn dispatch(&mut self, action: UiAction) -> Result<UiChange, String> {
+        let swapped = self.swap_finger_tool_for_dispatch(true);
+        let result = self.dispatch_body(action);
+        if swapped { self.swap_finger_tool_for_dispatch(false); }
+        result
+    }
+
+    fn dispatch_body(&mut self, action: UiAction) -> Result<UiChange, String> {
         let action = if self.defers(&action) { action } else { self.resolve_cycle_tool(action) };
         if self.stale_layer_edit(&action) {
             return Ok(UiChange::default());
@@ -6382,7 +6389,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                 if save_settings {
                     settings.validate_localized(self.localization())?;
                     self.apply_settings(settings)?;
-                    if self.finger.object.is_some() && self.finger_mode() != FingerDrawing::Object { self.let_go_of_finger_object(true); }
+                    if self.finger.object.is_some() && self.finger_effective_mode() != FingerDrawing::Object { self.let_go_of_finger_object(true); }
                 }
                 (regions, save_settings && !palette_only)
             }
@@ -6741,7 +6748,8 @@ impl<R: CanvasRenderer> UiSession<R> {
             && !event.flags.contains(layer_engine::SampleFlags::PREDICTED)
             && self.liquify_preview_active()
             && let Err(error) = self.liquify_contact(ContactPhase::Up) { self.notify(error); }
-        self.admit_pen(event)
+        self.admit_pen(event);
+        self.end_unused_finger_tool(event.phase != PenPhase::Cancel);
     }
 
     pub fn filter_pen_contact(&mut self, mut event: PenEvent) -> Option<PenEvent> {
@@ -6817,6 +6825,11 @@ impl<R: CanvasRenderer> UiSession<R> {
         if result.is_ok() && self.engine.recording.is_active() {
             self.engine
                 .record_raw_input(event, self.state.camera.input_transform());
+        }
+        if result.is_ok() && event.tool == layer_engine::ToolKind::Finger && matches!(event.phase, PenPhase::Up | PenPhase::Cancel)
+            && !event.flags.contains(layer_engine::SampleFlags::PREDICTED)
+        {
+            self.finger_tool_end(event.phase == PenPhase::Up);
         }
         result
     }
@@ -7639,8 +7652,10 @@ impl<R: CanvasRenderer> UiSession<R> {
             self.refresh_document();
             changed |= regions::DOCUMENT;
         }
+        self.end_unused_finger_tool(true);
         let settled = self.settle_holds()?.unwrap_or_default();
         changed |= settled.regions;
+        changed |= self.finish_finger_tool();
         changed |= std::mem::take(&mut self.interaction.hold_regions);
         changed |= self.advance_axes(now_ns)?;
         let gestured = self.advance_touch_gestures(held_until_ns)?;
@@ -8973,8 +8988,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         }
         self.engine.set_brush(brush.clone()).map_err(error)?;
         if cancel_gesture {
-            self.layer_interaction.tool = LayerCanvasTool::Paint;
-            self.state.layer_tools.tool = LayerCanvasTool::Paint;
+            self.set_canvas_tool(LayerCanvasTool::Paint);
         }
         self.state.brush.preset = id;
         self.state.brush.base = self.tools.base_id(id);
@@ -8985,7 +8999,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         };
         self.state.brush.diameter = brush.diameter;
         self.state.brush.opacity = brush.opacity;
-        if switched {
+        if switched && !self.finger_tool_borrowing() {
             self.on_live_brush_switched();
             self.brush_history.seed(id, &self.tools.values(id));
             if let Some(session) = self.brush_settings.as_mut() {
@@ -9529,6 +9543,7 @@ impl<R: CanvasRenderer> UiSession<R> {
     }
 
     fn refresh_tools(&mut self) {
+        if self.finger_tool_borrowing() { return; }
         self.refresh_library_faces();
         self.state.layer_tools.selection_tool = self.selection_tools.options.tool;
         if self.layer_interaction.vector_transform_return.is_some_and(|(layer, _)| {
@@ -9986,6 +10001,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         self.changed_with_canvas_bar_layout(regions, canvas_wake, None)
     }
     fn changed_with_canvas_bar_layout(&mut self, regions: u32, canvas_wake: bool, resolved_bar: Option<ResolvedLayout>) -> UiChange {
+        let held = self.finger_tool_borrowing();
         let (trial_regions, trial_wake) = self.reconcile_trial();
         let canvas_wake = canvas_wake || trial_wake;
         self.state.text_typing = self.text_typing_view();
@@ -9997,15 +10013,20 @@ impl<R: CanvasRenderer> UiSession<R> {
         if self.state.phone.menu_navigation.retain(menu.as_ref()) { regions |= regions::LAYOUT | regions::CUSTOMIZATION; }
         regions |= if std::mem::take(&mut self.host_requests_changed) { regions::HOST } else { 0 };
         regions |= if std::mem::take(&mut self.settings_changed) { regions::SETTINGS } else { 0 };
-        if regions & (regions::COMMANDS | regions::LAYOUT) != 0 && self.refresh_tool_set() {
-            regions |= regions::BRUSH;
+        if held && (self.interaction.applying_hold || self.finger.withdrawing) {
+            regions &= !(regions::BRUSH | regions::COMMANDS | regions::SETTINGS_BAR | regions::CUSTOMIZATION | regions::SETTINGS);
         }
-        if regions & (regions::DOCUMENT | regions::BRUSH) != 0 && self.follow_layer_brush() {
-            regions |= regions::BRUSH;
-        }
-        if regions & (regions::DOCUMENT | regions::BRUSH) != 0 && self.vector_tool_context_changed() {
-            self.refresh_tools();
-            regions |= regions::BRUSH | regions::COMMANDS;
+        if !held {
+            if regions & (regions::COMMANDS | regions::LAYOUT) != 0 && self.refresh_tool_set() {
+                regions |= regions::BRUSH;
+            }
+            if regions & (regions::DOCUMENT | regions::BRUSH) != 0 && self.follow_layer_brush() {
+                regions |= regions::BRUSH;
+            }
+            if regions & (regions::DOCUMENT | regions::BRUSH) != 0 && self.vector_tool_context_changed() {
+                self.refresh_tools();
+                regions |= regions::BRUSH | regions::COMMANDS;
+            }
         }
         if regions & regions::COMMAND_SEARCH != 0 {
             self.command_search.revision += 1;
@@ -10015,25 +10036,28 @@ impl<R: CanvasRenderer> UiSession<R> {
             if std::mem::take(&mut self.host_requests_changed) { regions |= regions::HOST; }
         }
         self.update_shader_idle();
-        regions |= self.update_toolbar_context();
-        self.sync_phone_bound_sliders();
-        if self.note_tool() && self.refresh_commands() {
-            regions |= regions::COMMANDS;
+        if !held {
+            regions |= self.update_toolbar_context();
+            self.sync_phone_bound_sliders();
+            if self.note_tool() && self.refresh_commands() {
+                regions |= regions::COMMANDS;
+            }
         }
         if regions & regions::CAMERA != 0 {
             self.storage_activity.touch();self.canvas_bar_camera_moved();
             self.sync_outline_map();
             if std::mem::take(&mut self.host_requests_changed) { regions |= regions::HOST; }
         }
-        if regions & (regions::CUSTOMIZATION | regions::LAYOUT | regions::BRUSH) != 0 {
+        if !held && regions & (regions::CUSTOMIZATION | regions::LAYOUT | regions::BRUSH) != 0 {
             regions |= self.sync_brush_drawer();
         }
         let narrow = resolved_bar.as_ref().and_then(|layout| self.state.canvas_bar.as_ref().map(|bar|
             (bar.context.kind, bar.context.kind.shortens() && layout.work_area.width < canvas_bar::CANVAS_BAR_NARROW_WIDTH)))
             .or_else(|| if regions == 0 { self.canvas_bar_retained_narrow() } else { None });
-        let bar_changed = (regions == 0 || resolved_bar.is_some() || regions & !(regions::CAMERA | regions::COLOR_PREVIEW | regions::COMMAND_SEARCH) != 0)
+        let bar_changed = !held
+            && (regions == 0 || resolved_bar.is_some() || regions & !(regions::CAMERA | regions::COLOR_PREVIEW | regions::COMMAND_SEARCH) != 0)
             && self.update_canvas_bar(narrow);
-        let settings_bar_regions = if self.settings_bar_misses_trial() || regions == 0 || resolved_bar.is_some() || regions & !(regions::CAMERA | regions::COLOR_PREVIEW | regions::COMMAND_SEARCH) != 0 {
+        let settings_bar_regions = if !held && (self.settings_bar_misses_trial() || regions == 0 || resolved_bar.is_some() || regions & !(regions::CAMERA | regions::COLOR_PREVIEW | regions::COMMAND_SEARCH) != 0) {
             self.update_settings_bar()
         } else {
             0
@@ -10049,7 +10073,8 @@ impl<R: CanvasRenderer> UiSession<R> {
             | self.refresh_screen_view()
             | self.sync_phone_serials();
         let picker_open = self.brush_settings.as_ref().is_some_and(|s| s.picker.is_some_and(DrawerPicker::is_tool_picker));
-        if (regions & regions::COMMANDS != 0 || (picker_open && regions & (regions::DOCUMENT | regions::BRUSH) != 0))
+        if !held
+            && (regions & regions::COMMANDS != 0 || (picker_open && regions & (regions::DOCUMENT | regions::BRUSH) != 0))
             && (regions & regions::BRUSH == 0 || picker_open)
             && self.brush_settings.is_some()
             && (picker_open || !self.state.tool_actions.is_empty())
@@ -10064,7 +10089,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             self.refresh_panel_copy(false);
             self.sync_renderer_telemetry();
         }
-        if regions & (regions::LAYOUT | regions::CUSTOMIZATION | regions::BRUSH | regions::DOCUMENT | regions::COMMANDS) != 0 {
+        if !held && regions & (regions::LAYOUT | regions::CUSTOMIZATION | regions::BRUSH | regions::DOCUMENT | regions::COMMANDS) != 0 {
             regions |= self.sync_edit_last_stroke_presentation();
         }
         self.state.theme = self.state.settings.theme.unwrap_or(self.system_theme);
@@ -10102,7 +10127,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             && self.refresh_canvas_bar_presentation(resolved_bar.as_ref(), bar_layout_changed) {
             regions |= regions::CANVAS_BAR_GEOMETRY;
         }
-        if regions & (regions::LAYOUT | regions::BRUSH | regions::CANVAS_BAR | regions::SETTINGS_BAR | regions::DOCUMENT) != 0 {
+        if !held && regions & (regions::LAYOUT | regions::BRUSH | regions::CANVAS_BAR | regions::SETTINGS_BAR | regions::DOCUMENT) != 0 {
             self.sync_phone_bound_sliders();
         }
         if regions != 0 {
@@ -10234,6 +10259,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         0
     }
     fn refresh_commands(&mut self) -> bool {
+        if self.finger_tool_borrowing() { return false; }
         self.typing.steady_key = None;
         #[cfg(test)]
         test_support::COMMAND_REFRESHES.with(|count| count.set(count.get() + 1));
@@ -10712,7 +10738,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         self.state.layer_tools.quick_mask = self.selection_masks.quick();
         self.state.layer_tools.working_generation = self.engine.document().working.generation;
         self.state.layer_tools.vector_editing = self.painter_vector_layer().is_some();
-        self.state.layer_tools.tool = self.layer_interaction.tool;
+        self.set_canvas_tool(self.layer_interaction.tool);
         self.state.layer_tools.balloon_shape = self.balloons.options.shape;
         let references = self.reference_selection();
         self.state.layer_tools.can_reference = !references.is_empty();

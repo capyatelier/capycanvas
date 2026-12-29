@@ -470,7 +470,7 @@ impl<R:CanvasRenderer> UiSession<R> {
         if self.filter_trial.is_some() || !self.uses_fill_gesture() {
             self.region_tools.finger=None;return;
         }
-        if phase==ContactPhase::Down && self.finger_drawing() && !self.touch.is_active() && self.interaction.pointer.is_none() && !self.state.settings_open {
+        if phase==ContactPhase::Down && self.finger_mode()==FingerDrawing::On && !self.touch.is_active() && self.interaction.pointer.is_none() && !self.state.settings_open {
             self.region_tools.finger=Some(id);let down=self.fill_finger_event(id,PenPhase::Down,position,time_ns);self.admit_pen(down);
         }else if self.region_tools.finger==Some(id) {
             let pen=self.fill_finger_event(id,pen_phase(phase),position,time_ns);self.admit_pen(pen);

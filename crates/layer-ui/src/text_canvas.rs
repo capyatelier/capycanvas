@@ -198,15 +198,15 @@ impl<R: CanvasRenderer> UiSession<R> {
         [f64::from(p.x), f64::from(p.y)]
     }
     pub(in crate::session) fn finger_types(&self, position: [f32; 2]) -> bool {
-        self.layer_interaction.tool == LayerCanvasTool::Text && match self.finger_mode() {
+        self.layer_interaction.tool == LayerCanvasTool::Text && match self.finger_effective_mode() {
             FingerDrawing::On => true,
             FingerDrawing::Object | FingerDrawing::MoveCanvas => self.text_holds(position),
-            FingerDrawing::Auto | FingerDrawing::Off => false,
+            _ => false,
         }
     }
     pub(in crate::session) fn tap_text(&mut self, position: [f32; 2], down_ns: u64, up_ns: u64) -> Result<bool, String> {
-        let mode = self.finger_mode();
-        if self.trying() || matches!(mode, FingerDrawing::Off | FingerDrawing::On) { return Ok(false); }
+        let mode = self.finger_effective_mode();
+        if self.trying() || matches!(mode, FingerDrawing::Off | FingerDrawing::On | FingerDrawing::Eraser | FingerDrawing::Lasso | FingerDrawing::Blend) { return Ok(false); }
         if self.layer_interaction.tool == LayerCanvasTool::Text {
             if self.finger_types(position) { return Ok(false); }
             let point = self.text_point(position);

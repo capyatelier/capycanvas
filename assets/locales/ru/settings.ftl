@@ -190,9 +190,8 @@ settings-rotate-with-two-fingers = Вращать двумя пальцами
 settings-quick-pinch-fit = Быстро свести пальцы, чтобы вписать холст
 settings-quick-pinch-restore = Развести пальцы, чтобы вернуть вид
 
-settings-one-finger-drag = Перетаскивание одним пальцем
+settings-finger-tool = Инструмент для пальца
 settings-finger-draw = Рисовать
-settings-finger-move-canvas = Перемещать холст
 settings-navigation = Навигация
 settings-more-touch-settings = Другие настройки касания…
 settings-auto = Авто

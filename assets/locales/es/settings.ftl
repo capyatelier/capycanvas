@@ -182,9 +182,8 @@ settings-rotate-with-two-fingers = Girar con dos dedos
 settings-quick-pinch-fit = Pellizcar rápido para encajar
 settings-quick-pinch-restore = Pellizcar hacia fuera para restaurar la vista
 
-settings-one-finger-drag = Arrastrar con un dedo
+settings-finger-tool = Herramienta del dedo
 settings-finger-draw = Dibujar
-settings-finger-move-canvas = Mover el lienzo
 settings-navigation = Navegación
 settings-more-touch-settings = Más ajustes táctiles…
 settings-auto = Automático

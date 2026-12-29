@@ -1546,7 +1546,7 @@ impl CommandId {
             Self::ResetLayout => MessageId::COMMAND_RESET_LAYOUT,
             Self::PutBackBubbles => MessageId::COMMAND_PUT_BACK_BUBBLES,
             Self::ZenMode => MessageId::COMMAND_ZEN_MODE,
-            Self::OneFingerDrag => MessageId::SETTINGS_ONE_FINGER_DRAG,
+            Self::OneFingerDrag => MessageId::SETTINGS_FINGER_TOOL,
             Self::Fullscreen => MessageId::COMMAND_FULLSCREEN,
             Self::NewWindow => MessageId::COMMAND_NEW_WINDOW,
             Self::CloseWindow => MessageId::COMMAND_CLOSE_WINDOW,

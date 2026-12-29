@@ -35,7 +35,8 @@ fn finger_policy_uses_device_class_independently_of_window_and_persists_modes() 
                 s.state.settings.pen_seen = seen;
                 for viewport in [[320, 568], [891, 412], [1000, 1000]] {
                     s.set_viewport(viewport.map(|v| v as f32), viewport).unwrap();
-                    assert_eq!(s.finger_drawing(), mode == FingerDrawing::On || (mode == FingerDrawing::Auto && device != DeviceClass::Desktop && !seen));
+                    assert_eq!(s.finger_drawing(), matches!(mode, FingerDrawing::On | FingerDrawing::Eraser | FingerDrawing::Lasso | FingerDrawing::Blend)
+                        || (mode == FingerDrawing::Auto && device != DeviceClass::Desktop && !seen));
                 }
                 let restored = Settings::restore(&serde_json::to_string(&s.state.settings).unwrap());
                 assert_eq!((restored.finger_drawing, restored.pen_seen), (mode, seen));
@@ -617,9 +618,13 @@ fn one_finger_drag_resolves_auto_and_reads_saved_modes() {
     for (device, seen, effective) in [(DeviceClass::Tablet, false, FingerDrawing::On), (DeviceClass::Tablet, true, FingerDrawing::Object),
         (DeviceClass::Phone, false, FingerDrawing::On), (DeviceClass::Desktop, false, FingerDrawing::Object)] {
         assert_eq!(FingerDrawing::Auto.effective(device, seen), effective);
-        for mode in [FingerDrawing::On, FingerDrawing::Object, FingerDrawing::MoveCanvas, FingerDrawing::Off] { assert_eq!(mode.effective(device, seen), mode); }
+        for mode in [FingerDrawing::On, FingerDrawing::Object, FingerDrawing::MoveCanvas, FingerDrawing::Eraser, FingerDrawing::Lasso, FingerDrawing::Blend, FingerDrawing::Off] {
+            assert_eq!(mode.effective(device, seen), mode);
+        }
     }
-    for (saved, mode) in [("auto", FingerDrawing::Auto), ("on", FingerDrawing::On), ("object", FingerDrawing::Object), ("off", FingerDrawing::Off), ("move_canvas", FingerDrawing::MoveCanvas)] {
+    for (saved, mode) in [("auto", FingerDrawing::Auto), ("on", FingerDrawing::On), ("object", FingerDrawing::Object),
+        ("move_canvas", FingerDrawing::MoveCanvas), ("eraser", FingerDrawing::Eraser), ("lasso", FingerDrawing::Lasso),
+        ("blend", FingerDrawing::Blend), ("off", FingerDrawing::Off)] {
         let restored = Settings::restore(&format!(r#"{{"finger_drawing":"{saved}","pan_speed":1.5}}"#));
         assert_eq!(restored.finger_drawing, mode);
         assert_eq!(Settings::restore(&serde_json::to_string(&restored).unwrap()).finger_drawing, mode);
@@ -671,12 +676,14 @@ fn one_finger_drag_tile_opens_its_choices_and_the_command_reveals_the_preference
     let anchor = DrawerAnchor::Header { id: entry.id };
     for (index, mode) in FingerDrawing::ALL.into_iter().enumerate() {
         let menu = s.context_menu(ContextTarget::ToolVariants { anchor }).unwrap();
+        assert_eq!(menu.title, "Finger tool");
         assert_eq!(menu.sections.iter().map(|section| section.iter().map(|item| item.label.as_str()).collect::<Vec<_>>()).collect::<Vec<_>>(),
-            [vec!["Auto", "Draw", "Object", "Move canvas", "Off"], vec!["More Touch Settings…"]]);
+            [vec!["Auto", "Draw", "Object", "Hand", "Eraser", "Lasso", "Blend", "Off"], vec!["More Touch Settings…"]]);
+        assert!(menu.sections[0].iter().zip(FingerDrawing::ALL).all(|(item, m)| item.icon.as_deref() == Some(&format!("layer-{}-symbolic", m.icon()))));
         s.dispatch(menu.sections[0][index].action.clone().unwrap()).unwrap();
         assert_eq!(s.state.settings.finger_drawing, mode);
         let items = s.context_menu(ContextTarget::ToolVariants { anchor }).unwrap().sections.concat();
-        assert_eq!(items[..5].iter().map(|item| item.selected).collect::<Vec<_>>(), (0..5).map(|i| Some(i == index)).collect::<Vec<_>>());
+        assert_eq!(items[..8].iter().map(|item| item.selected).collect::<Vec<_>>(), (0..8).map(|i| Some(i == index)).collect::<Vec<_>>());
         assert!(items.iter().all(|item| !item.keep_open()));
         assert_eq!(s.header_view().items.into_iter().find(|item| item.id == entry.id).unwrap().icon, "finger-draw");
     }
@@ -690,8 +697,8 @@ fn one_finger_drag_tile_opens_its_choices_and_the_command_reveals_the_preference
         Some(UiAction::Preferences { action: PreferenceAction::Edit { id: PreferenceId::FingerDrawing, .. } }))));
     assert!(crate::shortcuts::definitions(Platform::Gtk).iter().any(|(definition, _)| definition.id == CommandId::OneFingerDrag.shortcut_id()));
     s.dispatch(UiAction::Invoke { command: CommandId::SearchCommands }).unwrap();
-    s.dispatch(UiAction::CommandSearch { action: CommandSearchAction::Query { text: "One-finger".into() } }).unwrap();
-    assert!(s.state.command_search.as_ref().unwrap().results.iter().any(|entry| entry.label == "One-finger drag"));
+    s.dispatch(UiAction::CommandSearch { action: CommandSearchAction::Query { text: "Finger tool".into() } }).unwrap();
+    assert!(s.state.command_search.as_ref().unwrap().results.iter().any(|entry| entry.label == "Finger tool"));
     s.dispatch(UiAction::CommandSearch { action: CommandSearchAction::Close }).unwrap();
     assert!(!s.state.settings_open);
     s.dispatch(UiAction::ActivateHeaderItem { id: entry.id }).unwrap();
@@ -2055,4 +2062,379 @@ fn finger_object_tool_choice_restores_layer_unless_tool_edits_object() {
     prev_sc.s.dispatch(UiAction::PreviousTool).unwrap();
     assert!(!prev_sc.s.finger_object_held() && prev_sc.s.layer_interaction.tool == LayerCanvasTool::Select
         && prev_sc.s.engine.document().working.occurrence == Some(prev_sc.paint_layer), "PreviousTool restores layer and activates previous tool");
+}
+
+#[test]
+fn finger_tool_table_borrows_eraser_lasso_and_blend_without_flashing() {
+    const FLASH: u32 = regions::BRUSH | regions::SETTINGS_BAR | regions::CUSTOMIZATION | regions::SETTINGS;
+    let tick = |s: &mut UiSession<Recorder>, ms: u64| -> u32 {
+        let mut r = 0;
+        for step in 0..8 {
+            let t = 1_000_000_000 + (ms + step * 20) * 1_000_000;
+            r |= s.frame(t, t).unwrap().regions;
+            if !s.engine.has_active_stroke() && !s.engine.has_pending_input() && s.interaction.held_tool.is_none() { break; }
+        }
+        r
+    };
+    let modes = [FingerDrawing::Eraser, FingerDrawing::Lasso, FingerDrawing::Blend];
+    let actives = [CommandId::Brush, CommandId::Eraser, CommandId::Text, CommandId::Move, CommandId::Hand];
+    for mode in modes {
+        for active in actives {
+            let mut s = session(Platform::Android);
+            s.set_device_class(DeviceClass::Tablet);
+            s.state.settings.finger_drawing = mode;
+            invoke(&mut s, active);
+            let base_choice = s.current_tool_choice();
+            let base_snap = UiSnapshot::from_state(s.state(), UiChange::default(), 0);
+            let p0 = [300., 300.];
+            let p1 = [380., 310.];
+            let p2 = [340., 370.];
+
+            let (cp0, undo0, strokes0, cam0) = (s.engine.checkpoint(), s.engine.undo_len(), s.engine.metrics().committed_strokes, s.state.camera.view());
+            assert_eq!((undo0, s.command(CommandId::Undo).enabled, s.command(CommandId::Deselect).enabled), (0, false, false));
+            s.renderer_mut().recorded_dabs.clear();
+            let mut snap = base_snap.clone();
+            let r_down = finger_sample(&mut s, 1, ContactPhase::Down, p0, 10);
+            snap = snap.publish_session(&mut s, r_down.change, 0);
+            assert_eq!((snap.brush.brush.preset, snap.document.layer_tools.tool), (base_snap.brush.brush.preset, base_snap.document.layer_tools.tool),
+                "{mode:?}/{active:?}: mid-drag snapshot keeps current tool");
+            finger_sample(&mut s, 1, ContactPhase::Move, p1, 30);
+            finger_sample(&mut s, 1, ContactPhase::Move, p2, 50);
+            finger_sample(&mut s, 1, ContactPhase::Up, p2, 70);
+            let drag_reg = tick(&mut s, 90);
+            assert_eq!(drag_reg & FLASH, 0, "{mode:?}/{active:?}: drag end reports no toolbar/settings flash ({drag_reg:#x})");
+            assert_eq!(s.current_tool_choice(), base_choice, "{mode:?}/{active:?}: tool restored after drag");
+            if active == CommandId::Hand {
+                assert_ne!(s.state.camera.view(), cam0, "{mode:?}/Hand: finger pans like Object");
+                assert_eq!((s.engine.checkpoint(), s.engine.metrics().committed_strokes, s.has_selection()), (cp0, strokes0, false));
+            } else if mode == FingerDrawing::Lasso {
+                assert!(s.has_selection(), "{mode:?}/{active:?}: lasso creates selection");
+                assert!(s.command(CommandId::Deselect).enabled && s.command(CommandId::Undo).enabled,
+                    "{mode:?}/{active:?}: Deselect and Undo enabled right after finger Up");
+                assert_ne!(drag_reg & regions::COMMANDS, 0, "{mode:?}/{active:?}: Up publishes COMMANDS for Deselect/Undo");
+                assert_eq!(s.engine.undo_len(), undo0 + 1, "{mode:?}/{active:?}: one undo step");
+                invoke(&mut s, CommandId::Undo);
+                assert!(!s.has_selection(), "{mode:?}/{active:?}: undo clears selection");
+            } else {
+                assert_eq!(s.engine.metrics().committed_strokes, strokes0 + 1, "{mode:?}/{active:?}: stroke committed");
+                assert_eq!(s.engine.undo_len(), undo0 + 1, "{mode:?}/{active:?}: one undo step");
+                assert!(s.command(CommandId::Undo).enabled, "{mode:?}/{active:?}: Undo enabled right after finger Up");
+                assert_ne!(drag_reg & regions::COMMANDS, 0, "{mode:?}/{active:?}: Up publishes COMMANDS for Undo");
+                let first = s.renderer_mut().recorded_dabs.first().expect("first dab").center;
+                let expected = s.state.camera.input_transform().map(Point { x: p0[0], y: p0[1] });
+                assert!(first.distance(expected) < 1.5, "{mode:?}/{active:?}: first sample in stroke");
+                invoke(&mut s, CommandId::Undo);
+                assert_eq!(s.engine.checkpoint(), cp0, "{mode:?}/{active:?}: undo restores artwork");
+            }
+
+            if active != CommandId::Hand {
+                let mut reg = 0;
+                reg |= finger_sample(&mut s, 2, ContactPhase::Down, p0, 400).change.regions;
+                reg |= finger_sample(&mut s, 2, ContactPhase::Up, p0, 430).change.regions;
+                reg |= tick(&mut s, 450);
+                assert_eq!(reg & FLASH, 0, "{mode:?}/{active:?}: tap reports no toolbar/settings flash ({reg:#x})");
+                assert_eq!(s.current_tool_choice(), base_choice, "{mode:?}/{active:?}: tool after tap");
+                if mode != FingerDrawing::Lasso { invoke(&mut s, CommandId::Undo); }
+            }
+
+            let (cp_p, undo_p, cam_p) = (s.engine.checkpoint(), s.engine.undo_len(), s.state.camera.view());
+            let mut reg_p = 0;
+            reg_p |= finger_sample(&mut s, 10, ContactPhase::Down, [300., 300.], 1000).change.regions;
+            reg_p |= finger_sample(&mut s, 11, ContactPhase::Down, [420., 300.], 1020).change.regions;
+            assert_eq!(reg_p & (FLASH | regions::COMMANDS), 0, "{mode:?}/{active:?}: pinch withdrawal reports no flash ({reg_p:#x})");
+            reg_p |= finger_sample(&mut s, 10, ContactPhase::Move, [250., 300.], 1050).change.regions;
+            reg_p |= finger_sample(&mut s, 11, ContactPhase::Move, [470., 300.], 1050).change.regions;
+            reg_p |= finger_sample(&mut s, 10, ContactPhase::Up, [250., 300.], 1080).change.regions;
+            reg_p |= finger_sample(&mut s, 11, ContactPhase::Up, [470., 300.], 1080).change.regions;
+            reg_p |= tick(&mut s, 1100);
+            assert_eq!(reg_p & FLASH, 0, "{mode:?}/{active:?}: pinch reports no toolbar/settings flash ({reg_p:#x})");
+            assert_eq!((s.current_tool_choice(), s.engine.checkpoint(), s.engine.undo_len()), (base_choice, cp_p, undo_p), "{mode:?}/{active:?}: pinch leaves nothing");
+            assert_ne!(s.state.camera.view(), cam_p, "{mode:?}/{active:?}: pinch zooms");
+
+            let (cp_2, undo_2) = (s.engine.checkpoint(), s.engine.undo_len());
+            let mut reg_2 = 0;
+            reg_2 |= finger_sample(&mut s, 20, ContactPhase::Down, [300., 300.], 2000).change.regions;
+            reg_2 |= finger_sample(&mut s, 21, ContactPhase::Down, [360., 300.], 2020).change.regions;
+            reg_2 |= finger_sample(&mut s, 20, ContactPhase::Up, [300., 300.], 2060).change.regions;
+            reg_2 |= finger_sample(&mut s, 21, ContactPhase::Up, [360., 300.], 2070).change.regions;
+            reg_2 |= tick(&mut s, 2100);
+            assert_eq!(reg_2 & FLASH, 0, "{mode:?}/{active:?}: two-finger tap reports no flash ({reg_2:#x})");
+            assert_eq!((s.current_tool_choice(), s.engine.checkpoint(), s.engine.undo_len()), (base_choice, cp_2, undo_2), "{mode:?}/{active:?}: two-finger tap leaves nothing");
+
+            let (cp_h, undo_h) = (s.engine.checkpoint(), s.engine.undo_len());
+            let mut reg_h = 0;
+            reg_h |= finger_sample(&mut s, 30, ContactPhase::Down, [320., 320.], 3000).change.regions;
+            let mid = 1_000_000_000 + 3050 * 1_000_000;
+            reg_h |= s.frame(mid, mid).unwrap().regions;
+            assert_eq!(reg_h & (FLASH | regions::COMMANDS), 0, "{mode:?}/{active:?}: pre-hold frame reports no flash ({reg_h:#x})");
+            let hold_t = 1_000_000_000 + 3000 * 1_000_000 + canvas_hold_ns(&s) + 10_000_000;
+            let _ = s.frame(hold_t, hold_t).unwrap();
+            assert!(s.eyedropper.picking.previous.is_some(), "{mode:?}/{active:?}: hold opens picker");
+            let _ = finger_sample(&mut s, 30, ContactPhase::Up, [320., 320.], 4200);
+            let _ = tick(&mut s, 4210);
+            if let Some(req) = s.renderer_mut().sample_requests.last().cloned() {
+                s.renderer_mut().sample_reply = Some(layer_render::ColorSample { request_id: req.request_id, rgba: [0.2, 0.4, 0.8, 1.0], layer: None });
+            }
+            let _ = tick(&mut s, 4350);
+            assert_eq!((s.current_tool_choice(), s.engine.checkpoint(), s.engine.undo_len()), (base_choice, cp_h, undo_h), "{mode:?}/{active:?}: hold restores tool and leaves nothing");
+
+            if active != CommandId::Hand {
+                let (cp_pen, strokes_pen) = (s.engine.checkpoint(), s.engine.metrics().committed_strokes);
+                let _ = finger_sample(&mut s, 40, ContactPhase::Down, [300., 300.], 5000);
+                let _ = pointer_stroke(&mut s, PointerKind::Pen, 80, [420., 420.], [480., 420.], 5030);
+                let _ = finger_sample(&mut s, 40, ContactPhase::Up, [320., 300.], 5150);
+                let _ = tick(&mut s, 5200);
+                assert_eq!(s.current_tool_choice(), base_choice, "{mode:?}/{active:?}: pen wins and keeps base tool");
+                if matches!(active, CommandId::Brush | CommandId::Eraser) {
+                    assert_eq!(s.engine.metrics().committed_strokes, strokes_pen + 1, "{mode:?}/{active:?}: only pen stroke committed");
+                    assert_ne!(s.engine.checkpoint(), cp_pen);
+                }
+            }
+        }
+    }
+
+    let mut sc = object_scene();
+    sc.s.state.settings.finger_drawing = FingerDrawing::Blend;
+    invoke(&mut sc.s, CommandId::Brush);
+    sc.s.dispatch(UiAction::SelectLayer { id: occurrence_token(sc.vector_layer) }).unwrap();
+    sc.s.dismiss_notice();
+    finger_drag(&mut sc.s, 1, [300., 300.], [360., 300.], 1000);
+    assert!(sc.s.state.notice.is_some(), "Blend on vector layer shows existing refusal notice");
+
+    let mut sc_open = object_scene();
+    sc_open.s.state.settings.finger_drawing = FingerDrawing::Eraser;
+    invoke(&mut sc_open.s, CommandId::Text);
+    let txt = surface_at(&sc_open.s, sc_open.text_at);
+    let emp = surface_at(&sc_open.s, sc_open.empty_at);
+    pointer_stroke(&mut sc_open.s, PointerKind::Pen, 90, [txt.x, txt.y], [txt.x, txt.y], 100);
+    lay_out(&mut sc_open.s);
+    assert!(sc_open.s.state.text_typing.is_some());
+    finger_tap(&mut sc_open.s, 2, [emp.x, emp.y], 500);
+    assert!(sc_open.s.state.text_typing.is_none(), "with open text, Eraser mode acts as Object and closes text on outside tap");
+
+    let mut crop = crop_session();
+    invoke(&mut crop, CommandId::Crop);
+    crop.state.settings.finger_drawing = FingerDrawing::Lasso;
+    let before_crop = crop_frame(&crop);
+    let corner = on_surface(&crop, before_crop.corners()[2]);
+    finger_drag(&mut crop, 3, [corner.x, corner.y], [corner.x - 40., corner.y - 30.], 1000);
+    assert_ne!(crop_frame(&crop), before_crop, "during Crop, Lasso mode acts as Object on handles");
+    assert!(!crop.has_selection(), "during Crop, Lasso mode does not create a lasso selection");
+}
+
+#[test]
+fn finger_tool_hold_keeps_concurrent_updates_in_sync() {
+    let assert_matches_full = |s: &mut UiSession<Recorder>, snap: &UiSnapshot, label: &str| {
+        s.swap_held_finger_brush();
+        let full = UiSnapshot::from_state(s.state(), UiChange::default(), 0);
+        s.swap_held_finger_brush();
+        assert_eq!(snap.brush.brush, full.brush.brush, "{label}: brush");
+        assert_eq!(snap.brush.colors, full.brush.colors, "{label}: colors");
+        assert_eq!(snap.brush.tool_settings, full.brush.tool_settings, "{label}: tool_settings");
+        assert_eq!(snap.brush_settings.as_deref(), s.state.brush_settings.as_ref(), "{label}: brush_settings");
+        assert_eq!(snap.document.layer_tools.tool, full.document.layer_tools.tool, "{label}: tool");
+        assert_eq!(snap.commands, full.commands, "{label}: commands");
+        assert_eq!(snap.settings.settings, full.settings.settings, "{label}: settings");
+        assert_eq!(format!("{:?}", snap.customization), format!("{:?}", full.customization), "{label}: customization");
+        assert_eq!(snap.layout.workspace, full.layout.workspace, "{label}: layout");
+    };
+    let step_frames = |s: &mut UiSession<Recorder>, snap: &mut UiSnapshot, ms: u64| {
+        for step in 0..8 {
+            let t = 1_000_000_000 + (ms + step * 20) * 1_000_000;
+            let ch = s.frame(t, t).unwrap();
+            *snap = snap.publish_session(s, ch, 0);
+            if !s.engine.has_active_stroke() && !s.engine.has_pending_input() && s.interaction.held_tool.is_none() { break; }
+        }
+    };
+    let (other_brush_id, eraser_preset) = {
+        let mut s = session(Platform::Android);
+        invoke(&mut s, CommandId::Brush);
+        let brush = s.state.brush.preset;
+        invoke(&mut s, CommandId::Eraser);
+        (brush, s.state.brush.preset)
+    };
+    let baseline_dabs = {
+        let mut s = session(Platform::Android);
+        s.set_device_class(DeviceClass::Tablet);
+        s.state.settings.finger_drawing = FingerDrawing::Eraser;
+        invoke(&mut s, CommandId::Airbrush);
+        let mut snap = UiSnapshot::from_state(s.state(), UiChange::default(), 0);
+        s.renderer_mut().recorded_dabs.clear();
+        let _ = finger_sample(&mut s, 1, ContactPhase::Down, [300., 300.], 10);
+        let _ = finger_sample(&mut s, 1, ContactPhase::Move, [340., 300.], 30);
+        let mid = 1_000_000_000 + 40 * 1_000_000;
+        let _ = s.frame(mid, mid).unwrap();
+        let _ = finger_sample(&mut s, 1, ContactPhase::Move, [380., 300.], 60);
+        let _ = finger_sample(&mut s, 1, ContactPhase::Up, [380., 300.], 80);
+        step_frames(&mut s, &mut snap, 100);
+        s.renderer_mut().recorded_dabs.clone()
+    };
+    assert!(!baseline_dabs.is_empty());
+
+    let cases: [(&str, UiAction); 10] = [
+        ("color", UiAction::SetColor { rgba: [0.1, 0.8, 0.2, 1.0] }),
+        ("size", UiAction::SetBrushSize { value: 42.0 }),
+        ("strength", UiAction::SetBrushStrength { value: 0.45 }),
+        ("hardness", UiAction::SetToolSetting { id: "hardness".into(), value: 0.25 }),
+        ("reset_setting", UiAction::ResetToolSetting { id: "hardness".into() }),
+        ("brush_editor", UiAction::BrushSettings { action: BrushSettingsAction::SetType { brush_type: crate::BrushType::Ink } }),
+        ("tool", UiAction::Invoke { command: CommandId::Pencil }),
+        ("brush", UiAction::SelectBrush { id: other_brush_id }),
+        ("setting", UiAction::Preferences { action: PreferenceAction::Edit { id: PreferenceId::PanSpeed, value: PreferenceValue::Number(1.75) } }),
+        ("layout", UiAction::Customize { action: CustomizationAction::SetTileStyle { panel: Panel::Toolbar, style: TileStyle::Labeled } }),
+    ];
+    for (name, action) in cases {
+        let mut s = session(Platform::Android);
+        s.set_device_class(DeviceClass::Tablet);
+        s.state.settings.finger_drawing = FingerDrawing::Eraser;
+        invoke(&mut s, CommandId::Airbrush);
+        let default_hardness = s.state.tool_settings.iter().find(|t| t.id == "hardness").unwrap().value;
+        if name == "reset_setting" {
+            s.dispatch(UiAction::SetToolSetting { id: "hardness".into(), value: 0.25 }).unwrap();
+        } else if name == "brush_editor" {
+            s.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::Open }).unwrap();
+        }
+        let initial_preset = s.state.brush.preset;
+        let eraser_values_before = s.tools.values(eraser_preset);
+        let mut snap = UiSnapshot::from_state(s.state(), UiChange::default(), 0);
+        s.renderer_mut().recorded_dabs.clear();
+
+        let r_down = finger_sample(&mut s, 1, ContactPhase::Down, [300., 300.], 10);
+        snap = snap.publish_session(&mut s, r_down.change, 0);
+        let r_m1 = finger_sample(&mut s, 1, ContactPhase::Move, [340., 300.], 30);
+        snap = snap.publish_session(&mut s, r_m1.change, 0);
+        let mid = 1_000_000_000 + 40 * 1_000_000;
+        let ch_mid = s.frame(mid, mid).unwrap();
+        snap = snap.publish_session(&mut s, ch_mid, 0);
+        assert!(s.finger_tool_held(), "{name}: hold active mid-stroke");
+
+        let ch_act = s.dispatch(action).unwrap();
+        snap = snap.publish_session(&mut s, ch_act, 0);
+        assert_matches_full(&mut s, &snap, &format!("{name}/during"));
+
+        let r_m2 = finger_sample(&mut s, 1, ContactPhase::Move, [380., 300.], 60);
+        snap = snap.publish_session(&mut s, r_m2.change, 0);
+        let r_up = finger_sample(&mut s, 1, ContactPhase::Up, [380., 300.], 80);
+        snap = snap.publish_session(&mut s, r_up.change, 0);
+        step_frames(&mut s, &mut snap, 100);
+        assert!(!s.finger_tool_held(), "{name}: hold ended after Up");
+        assert_matches_full(&mut s, &snap, &format!("{name}/after"));
+        assert_eq!(s.tools.values(eraser_preset), eraser_values_before, "{name}: eraser saved settings unchanged");
+        if !matches!(name, "tool" | "brush") {
+            assert_eq!(s.renderer_mut().recorded_dabs, baseline_dabs, "{name}: finger stroke unchanged");
+        }
+
+        match name {
+            "color" => {
+                assert!((s.state.brush.color[1] - 0.8).abs() < 0.02, "color kept");
+                assert_eq!(s.state.brush.preset, initial_preset, "color keeps pen brush");
+            }
+            "size" => {
+                assert!((s.state.brush.diameter - 42.0).abs() < 0.01, "size kept on pen brush");
+                assert_eq!(s.state.brush.preset, initial_preset, "size keeps pen brush");
+            }
+            "strength" => {
+                let field = crate::ToolbarNumericBinding::BrushStrength.field(&s.state).unwrap();
+                assert!((field.value - 0.45).abs() < 0.01, "strength kept on pen brush");
+                assert_eq!(s.state.brush.preset, initial_preset, "strength keeps pen brush");
+            }
+            "hardness" => {
+                let h = s.state.tool_settings.iter().find(|t| t.id == "hardness").unwrap().value;
+                assert!((h - 0.25).abs() < 0.01, "hardness kept on pen brush");
+                assert_eq!(s.state.brush.preset, initial_preset);
+            }
+            "reset_setting" => {
+                let h = s.state.tool_settings.iter().find(|t| t.id == "hardness").unwrap().value;
+                assert!((h - default_hardness).abs() < 0.01, "hardness reset on pen brush");
+                assert_eq!(s.state.brush.preset, initial_preset);
+            }
+            "brush_editor" => {
+                assert_eq!(crate::BrushType::of(s.engine.configured_brush()), Some(crate::BrushType::Ink), "brush editor change kept on pen brush");
+                assert_eq!(s.state.brush.preset, initial_preset);
+            }
+            "tool" => assert_eq!(s.state.brush.tool, Tool::Pencil, "chosen tool kept"),
+            "brush" => assert_eq!(s.state.brush.preset, other_brush_id, "chosen brush kept"),
+            "setting" => assert!((s.state.settings.pan_speed - 1.75).abs() < 0.01, "setting kept"),
+            "layout" => assert_eq!(s.state.workspace.layout.panel(Panel::Toolbar).unwrap().tile_style, TileStyle::Labeled, "layout kept"),
+            _ => unreachable!(),
+        }
+    }
+}
+
+fn finger_eraser_with_an_unloaded_image() -> (UiSession<Recorder>, String, std::sync::Arc<[u8]>) {
+    let mut s = session(Platform::Android);
+    s.set_device_class(DeviceClass::Tablet);
+    s.state.settings.finger_drawing = FingerDrawing::Eraser;
+    let borrowed = layer_core::DefaultBrushPreset::TornPaper as u32;
+    s.dispatch(UiAction::SelectBrush { id: borrowed }).unwrap();
+    invoke(&mut s, CommandId::Brush);
+    let pixels: std::sync::Arc<[u8]> = vec![220u8; 16 * 16].into();
+    let tip = layer_core::tip_masks::tip_identity(16, 16, &pixels);
+    s.try_mutate_session(|m| m.tools.set_tip(borrowed, crate::TipTarget::Primary,
+        crate::brush_settings::SavedBrushTip::image(layer_core::tip_masks::tip_asset_id(&tip)))).unwrap();
+    finger_frames(&mut s, 1);
+    assert_eq!(tip_request(&s, &tip), None, "the image is not wanted before the finger draws");
+    (s, tip, pixels)
+}
+
+#[test]
+fn a_finger_eraser_asks_the_host_for_its_brush_image_and_draws_once_it_arrives() {
+    let (mut s, tip, pixels) = finger_eraser_with_an_unloaded_image();
+    let base = s.current_tool_choice();
+    let mut regions = finger_sample(&mut s, 1, ContactPhase::Down, [300., 300.], 10).change.regions;
+    for ms in [12, 14] { regions |= s.frame(1_000_000_000 + ms * 1_000_000, 1_000_000_000 + ms * 1_000_000).unwrap().regions; }
+    assert!(tip_request(&s, &tip).is_some() && regions & regions::HOST != 0, "the host hears about the image at the touch");
+    assert_eq!(regions & regions::SETTINGS_BAR, 0, "the pen's tool settings stay as they are");
+    finger_sample(&mut s, 1, ContactPhase::Move, [380., 310.], 30);
+    s.dispatch(UiAction::SetBrushSize { value: 77. }).unwrap();
+    finger_sample(&mut s, 1, ContactPhase::Up, [380., 310.], 50);
+    finger_frames(&mut s, 60);
+    assert!(s.holding_input() && s.engine.metrics().committed_strokes == 0);
+    s.tip_loaded(&tip, 16, 16, pixels).unwrap();
+    assert_eq!(s.engine.configured_brush().tip.assets(), [layer_core::AssetId::from(layer_core::tip_masks::tip_asset_id(&tip).as_str())]);
+    for step in 0..12 { finger_frames(&mut s, 80 + step * 20); }
+    assert_eq!(s.engine.metrics().committed_strokes, 1, "the waiting stroke is drawn");
+    assert_eq!((s.current_tool_choice(), s.state.brush.diameter), (base, 77.), "the pen keeps its tool and gets the new size");
+}
+
+#[test]
+fn a_waiting_finger_stroke_that_is_dropped_gives_the_tool_back() {
+    for ending in ["cancel", "failed"] {
+        let (mut s, tip, _) = finger_eraser_with_an_unloaded_image();
+        let (base, brush) = (s.current_tool_choice(), s.engine.configured_brush().clone());
+        finger_sample(&mut s, 1, ContactPhase::Down, [300., 300.], 10);
+        finger_sample(&mut s, 1, ContactPhase::Move, [380., 310.], 30);
+        assert!(s.holding_input(), "{ending}");
+        if ending == "cancel" { finger_sample(&mut s, 1, ContactPhase::Cancel, [380., 310.], 50); } else {
+            let request = tip_request(&s, &tip).unwrap();
+            s.dispatch(UiAction::CompleteRequest { id: request, error: Some("missing".into()) }).unwrap();
+            finger_sample(&mut s, 1, ContactPhase::Up, [380., 310.], 50);
+        }
+        for step in 0..12 { finger_frames(&mut s, 80 + step * 20); }
+        assert!(!s.holding_input() && s.finger.tool_hold.is_none(), "{ending}");
+        assert_eq!(s.engine.metrics().committed_strokes, 0, "{ending}");
+        assert_eq!((s.current_tool_choice(), s.engine.configured_brush().clone()), (base, brush), "{ending}: the pen keeps its tool");
+    }
+}
+
+#[test]
+fn a_finger_stroke_right_after_a_pen_stroke_waits_for_its_own_tool() {
+    for (mode, preset) in [(FingerDrawing::Eraser, layer_core::DefaultBrushPreset::HardEraser), (FingerDrawing::Blend, layer_core::DefaultBrushPreset::Smudge)] {
+        let mut s = session(Platform::Android);
+        s.set_device_class(DeviceClass::Tablet);
+        s.state.settings.finger_drawing = mode;
+        s.dispatch(UiAction::SelectBrush { id: preset as u32 }).unwrap();
+        invoke(&mut s, CommandId::Brush);
+        let base = s.current_tool_choice();
+        finger_frames(&mut s, 1);
+        for (sequence, phase) in [(1, PenPhase::Down), (2, PenPhase::Move), (3, PenPhase::Up)] { s.pen(event(&s, sequence, phase, 0.5)); }
+        finger_sample(&mut s, 7, ContactPhase::Down, [300., 300.], 20);
+        for step in 0..3 { finger_frames(&mut s, 24 + step * 6); }
+        assert_eq!(s.current_tool_choice().preset, preset as u32, "{mode:?}: the finger draws with its own tool");
+        finger_sample(&mut s, 7, ContactPhase::Move, [380., 310.], 50);
+        finger_sample(&mut s, 7, ContactPhase::Up, [380., 310.], 60);
+        for step in 0..12 { finger_frames(&mut s, 80 + step * 20); }
+        assert_eq!(s.engine.metrics().committed_strokes, 2, "{mode:?}");
+        assert_eq!(s.current_tool_choice(), base, "{mode:?}: the pen keeps its tool");
+    }
 }

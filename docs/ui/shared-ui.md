@@ -595,19 +595,22 @@ never navigate. In Object mode — and in Auto after a pen has drawn, or on desk
 finger never draws, fills, starts a marquee or moves a whole paint layer or
 selected pixels; with a drawing, fill, selection or figure tool active it taps
 any visible unlocked text, balloon, path, shape, image or ruler line to select
-and drag it (double-tapping text or balloons to edit words) while the pen keeps
-its tool and layer, and with Move, Edit points, Ruler, Transform, Crop or Text
-active it works directly on objects, guides, handles and open text.
+and drag it (double-tapping text or balloons to edit words) while the pen,
+toolbar, sliders and hovering cursor keep the painter's tool and layer, and with
+Move, Edit points, Ruler, Transform, Crop or Text active it works directly on
+objects, guides, handles and open text.
 Off prevents stray touches: one finger never claims objects, handles or open
 text and never changes the drawing or selection, while multi-finger gestures,
 color-picker holds, panel edges and navigation tools stay active. Draw admits
-full-pressure finger contacts through the drawing tools. A second finger within
-the tap window, or a picker hold, withdraws the provisional contact without an
-Undo step. Pen contact wins; rejected fingers stay ignored until they lift.
-Move canvas always pans with one finger like the Hand tool, including over
-objects and handles and with Zoom or Rotate selected. Holding still picks a
-color in every mode. Settings → Touch,
-the One-finger drag tile and the phone ☰ menu sheet choose the mode on every
+full-pressure finger contacts through the drawing tools. Eraser, Lasso and Blend
+borrow those tools with their own brush and settings without flashing the
+toolbar or sliders, and fall back to Object while something waiting for an
+answer or Hand, Zoom or Rotate is active. A second finger within the tap window,
+or a picker hold, withdraws the provisional contact without an Undo step. Pen
+contact wins; rejected fingers stay ignored until they lift. Hand always pans
+with one finger like the Hand tool, including over objects and handles and with
+Zoom or Rotate selected. Holding still picks a color in every mode. Settings →
+Touch, the Finger tool tile and the phone ☰ menu sheet choose the mode on every
 touch host.
 Mouse and stylus event collectors remain native.
 Wheel input follows Pen & Mouse → Navigation → Mouse wheel (Pan by default, or Zoom).

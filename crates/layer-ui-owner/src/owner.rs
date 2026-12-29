@@ -18884,18 +18884,20 @@ mod tests {
                     h.owner.clock.advance_ms(16);
                     let now = h.owner.clock.now_ns();
                     h.send_touch_at(&[(1, phase, [edge + outward * past, 500.])], now, false);
+                    h.owner.report_startup(layer_render_wgpu::StartupProgress::COMPLETE);
                     h.owner.turn();
                 };
                 send(&mut h, Down, -20.);
                 send(&mut h, Move, -6.);
                 let painting = h.owner.session().engine().has_active_stroke();
-                assert_eq!(painting, h.owner.session().finger_drawing(), "{mode:?} {side:?}: ink starts before the finger reaches the edge");
+                assert_eq!(painting, h.owner.session().finger_drawing() && mode != FingerDrawing::Lasso, "{mode:?} {side:?}: ink starts before the finger reaches the edge");
                 for past in [12., 120., 300.] { send(&mut h, Move, past); }
                 send(&mut h, Up, 300.);
                 h.owner.settle(32);
                 let session = h.owner.session();
                 assert!(!session.layout([1600., 1000.]).groups.iter().any(|g| g.id == column), "{mode:?} {side:?}: the column closes");
                 assert_eq!(session.engine().metrics().committed_strokes, 0, "{mode:?} {side:?}");
+                assert!(session.engine().document().working.selection.is_none(), "{mode:?} {side:?}");
             }
         }
     }

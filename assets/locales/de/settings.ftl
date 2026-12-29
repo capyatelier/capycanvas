@@ -182,9 +182,8 @@ settings-rotate-with-two-fingers = Mit zwei Fingern drehen
 settings-quick-pinch-fit = Schnell zusammenziehen zum Einpassen
 settings-quick-pinch-restore = Aufziehen zum Wiederherstellen der Ansicht
 
-settings-one-finger-drag = Mit einem Finger ziehen
+settings-finger-tool = Fingerwerkzeug
 settings-finger-draw = Zeichnen
-settings-finger-move-canvas = Leinwand verschieben
 settings-navigation = Navigation
 settings-more-touch-settings = Weitere Touch-Einstellungen…
 settings-auto = Automatisch

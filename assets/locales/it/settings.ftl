@@ -178,9 +178,8 @@ settings-rotate-with-two-fingers = Ruota con due dita
 settings-quick-pinch-fit = Pizzica rapidamente per adattare
 settings-quick-pinch-restore = Allarga le dita per ripristinare la vista
 
-settings-one-finger-drag = Trascinamento con un dito
+settings-finger-tool = Strumento del dito
 settings-finger-draw = Disegna
-settings-finger-move-canvas = Sposta la tela
 settings-navigation = Navigazione
 settings-more-touch-settings = Altre impostazioni tocco…
 settings-auto = Automatico

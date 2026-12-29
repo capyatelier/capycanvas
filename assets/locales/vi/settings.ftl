@@ -178,9 +178,8 @@ settings-rotate-with-two-fingers = Xoay bằng hai ngón tay
 settings-quick-pinch-fit = Chụm nhanh để vừa khung
 settings-quick-pinch-restore = Mở hai ngón tay để khôi phục góc nhìn
 
-settings-one-finger-drag = Kéo một ngón
+settings-finger-tool = Công cụ ngón tay
 settings-finger-draw = Vẽ
-settings-finger-move-canvas = Di chuyển khung vẽ
 settings-navigation = Điều hướng
 settings-more-touch-settings = Thêm cài đặt cảm ứng…
 settings-auto = Tự động

@@ -314,9 +314,9 @@ bridge joining a tile to its sheet.
 ☰ opens the phone menu inside a floating sheet (`EdgeSheetFrame`). Its icon
 strip is pinned at the bottom of the sheet in both orientations, nearest the
 thumb, running: Gallery (omitted on hosts without a gallery), Preferences,
-Search Commands, One-finger drag, Zen mode and Swap Sides. Swap Sides shows the
-selected highlight and checked state and keeps the menu open; One-finger drag
-shows the current mode's icon and opens its page of four choices (choosing one
+Search Commands, Finger tool, Zen mode and Swap Sides. Swap Sides shows the
+selected highlight and checked state and keeps the menu open; Finger tool
+shows the finger icon and opens its page of eight choices (choosing one
 returns to the root); Gallery, Preferences and Search close the menu and open
 their screen or sheet; Zen closes the menu and hides the controls.
 
@@ -352,10 +352,11 @@ switcher when it shows no switcher. Sketch's title bar has a switcher but no
 drawing tabs, so its Main Menu includes the drawing row; Paint and Photo show
 both.
 
-## One-finger drag
+## Finger tool
 
-Shared Rust implements the modes below on every touch host. Holding still picks
-a color and Hand, Zoom and Rotate still work in every mode. Two fingers navigate
+Shared Rust implements the modes below on every touch host (the command
+`OneFingerDrag` and its page keep their saved IDs). Holding still picks a color
+and Hand, Zoom and Rotate still work in every mode. Two fingers navigate
 (ignoring late extra fingers and panning until the last lifts), and two to four
 fingers tap.
 
@@ -363,12 +364,15 @@ fingers tap.
 | --- | --- |
 | **Auto** (default) | On phones and tablets, draws until a pen first draws on this installation; after that, and on desktops, behaves as Object. |
 | **Draw** | Does what a pen does, with every tool. |
-| **Object** | With Move, Edit points, Ruler, Transform, Crop or Text active, works on objects, handles and open text without drawing. With any other tool active, taps any visible unlocked text, balloon, shape, path, image or ruler line to select and drag it (double-tapping text or balloons to edit words) while the pen keeps its own tool and layer. |
-| **Move canvas** | Always pans the canvas like the Hand tool, including over objects and handles and with Zoom or Rotate selected. Holding still picks a color. |
+| **Object** | With Move, Edit points, Ruler, Transform, Crop or Text active, works on objects, handles and open text without drawing. With any other tool active, taps any visible unlocked text, balloon, shape, path, image or ruler line to select and drag it (double-tapping text or balloons to edit words) while the pen keeps its own tool, sliders, Tool Set, hovering cursor and layer. |
+| **Hand** | Always pans the canvas like the Hand tool, including over objects and handles and with Zoom or Rotate selected. Holding still picks a color. |
+| **Eraser** | Borrows the Eraser tool with its own brush and settings while the pen, mouse, toolbar and sliders keep the current tool. While an open text, transform, crop, warp, filter trial, perspective match, or Hand/Zoom/Rotate is active, behaves as Object. |
+| **Lasso** | Borrows the Lasso tool, leaving its selection when lifted and restoring the current tool at once, without flashing the toolbar or settings. While waiting for an answer or in Hand/Zoom/Rotate, behaves as Object. |
+| **Blend** | Borrows the Blend tool with its own brush and settings while keeping the current tool on the toolbar, sliders, pen and mouse. On unsupported layers shows Blend's own notice; while waiting for an answer or in Hand/Zoom/Rotate, behaves as Object. |
 | **Off** | Prevents stray touches: one finger never changes the drawing, selection, objects, handles or open text. Multi-finger gestures, color-picker holds, panel edges and navigation tools still work. |
 
 Every platform starts in Auto. The finger icon in the ☰ menu sheet opens a page
-of the five choices and More Touch Settings…; the One-finger drag tile opens
+of the eight choices and More Touch Settings…; the Finger tool tile opens
 the same choices as a menu. Settings → Touch offers them too. Linux counts as
 Desktop at every window size, so Auto does not draw; choose Draw to test finger
 painting.
@@ -396,7 +400,7 @@ painting.
 
 ### Pen detection and device class
 
-- Settings stores `finger_drawing` (`Auto`, `On`, `Object`, `MoveCanvas`, `Off`),
+- Settings stores `finger_drawing` (`Auto`, `On`, `Object`, `MoveCanvas`, `Eraser`, `Lasso`, `Blend`, `Off`),
   internal `pen_seen`, and `phone_swap_sides`. All default so older preferences
   read unchanged.
 - A pen counts only when its drawing is admitted in shared input routing: not

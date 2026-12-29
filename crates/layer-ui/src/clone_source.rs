@@ -95,13 +95,14 @@ impl<R: CanvasRenderer> UiSession<R> {
     pub(super) fn clone_source_contact(&self, kind: PointerKind, position: [f32; 2]) -> bool {
         self.cloning()
             && self.interaction.navigation.is_none()
-            && (self.clone_disc_hit(position) || (self.retouch.armed && (kind != PointerKind::Touch || self.finger_drawing())))
+            && (kind != PointerKind::Touch || self.finger_tool_command().is_none())
+            && (self.clone_disc_hit(position) || (self.retouch.armed && (kind != PointerKind::Touch || self.finger_mode() == FingerDrawing::On)))
     }
 
     pub(super) fn begin_clone_source_contact(&mut self, id: u64, kind: PointerKind, position: [f32; 2]) {
         let before = self.engine.clone_source();
         let p = self.surface_to_document(position);
-        let sets = self.retouch.armed && (kind != PointerKind::Touch || self.finger_drawing());
+        let sets = self.retouch.armed && (kind != PointerKind::Touch || self.finger_mode() == FingerDrawing::On);
         let grab = match before.point.filter(|_| !sets) {
             Some(center) => [center.x - p.x, center.y - p.y],
             None => {

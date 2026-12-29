@@ -546,8 +546,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         {
             self.clear_vector_group_scope();
         }
-        self.layer_interaction.tool = tool;
-        self.state.layer_tools.tool = tool;
+        self.set_canvas_tool(tool);
         self.layer_interaction.changed = true;
         self.refresh_tools();
         Ok(())

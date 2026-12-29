@@ -182,9 +182,8 @@ settings-rotate-with-two-fingers = 두 손가락으로 회전
 settings-quick-pinch-fit = 빠르게 오므려 화면에 맞추기
 settings-quick-pinch-restore = 벌려서 이전 보기로 복원
 
-settings-one-finger-drag = 한 손가락 드래그
+settings-finger-tool = 손가락 도구
 settings-finger-draw = 그리기
-settings-finger-move-canvas = 캔버스 이동
 settings-navigation = 화면 이동
 settings-more-touch-settings = 기타 터치 설정…
 settings-auto = 자동

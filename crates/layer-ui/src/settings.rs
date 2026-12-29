@@ -56,9 +56,9 @@ pub enum DeviceClass { #[default] Desktop, Phone, Tablet }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum FingerDrawing { #[default] Auto, On, Object, Off, MoveCanvas }
+pub enum FingerDrawing { #[default] Auto, On, Object, MoveCanvas, Eraser, Lasso, Blend, Off }
 impl FingerDrawing {
-    pub const ALL: [Self; 5] = [Self::Auto, Self::On, Self::Object, Self::MoveCanvas, Self::Off];
+    pub const ALL: [Self; 8] = [Self::Auto, Self::On, Self::Object, Self::MoveCanvas, Self::Eraser, Self::Lasso, Self::Blend, Self::Off];
     pub fn effective(self, device: DeviceClass, pen_seen: bool) -> Self {
         match self {
             Self::Auto if device != DeviceClass::Desktop && !pen_seen => Self::On,
@@ -66,12 +66,35 @@ impl FingerDrawing {
             mode => mode,
         }
     }
+    pub const fn tool_command(self) -> Option<CommandId> {
+        match self {
+            Self::Eraser => Some(CommandId::Eraser),
+            Self::Lasso => Some(CommandId::Lasso),
+            Self::Blend => Some(CommandId::Blend),
+            _ => None,
+        }
+    }
+    pub const fn icon(self) -> &'static str {
+        match self {
+            Self::Auto => "taper-auto",
+            Self::On => "brush",
+            Self::Object => "move",
+            Self::MoveCanvas => "hand",
+            Self::Eraser => "eraser",
+            Self::Lasso => "lasso",
+            Self::Blend => "blend",
+            Self::Off => "none",
+        }
+    }
     pub fn localized_label(self, localizer: &Localizer) -> std::sync::Arc<str> {
         localizer.text(match self {
             Self::Auto => MessageId::SETTINGS_AUTO,
             Self::On => MessageId::SETTINGS_FINGER_DRAW,
             Self::Object => MessageId::TOOL_OPERATION_OBJECT,
-            Self::MoveCanvas => MessageId::SETTINGS_FINGER_MOVE_CANVAS,
+            Self::MoveCanvas => MessageId::TOOL_MODE_HAND,
+            Self::Eraser => MessageId::TOOL_GROUP_ERASER,
+            Self::Lasso => MessageId::TOOL_MODE_LASSO,
+            Self::Blend => MessageId::TOOL_GROUP_BLEND,
             Self::Off => MessageId::SETTINGS_OFF,
         })
     }
@@ -1569,10 +1592,10 @@ impl Settings {
             vec![PreferenceGroup {
                 title: localizer.text(MessageId::SHORTCUT_TOUCH_GESTURES).to_string(),
                 rows: vec![
-                    row(FingerDrawing, &localizer.text(MessageId::SETTINGS_ONE_FINGER_DRAG), "", PreferenceKind::Choice {
+                    row(FingerDrawing, &localizer.text(MessageId::SETTINGS_FINGER_TOOL), "", PreferenceKind::Choice {
                         presentation: ChoicePresentation::Dropdown,
                         options: crate::FingerDrawing::ALL.iter().map(|mode| mode.localized_label(localizer).to_string()).collect(),
-                        icons: Vec::new(),
+                        icons: crate::FingerDrawing::ALL.iter().map(|mode| mode.icon().into()).collect(),
                         selected: crate::FingerDrawing::ALL.iter().position(|mode| *mode == self.finger_drawing).unwrap() as u32,
                     }),
                 ],

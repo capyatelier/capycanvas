@@ -101,20 +101,26 @@ Stroke prediction. **Adjust…** closes Preferences and opens a floating
 calibration utility so painters can test the curve on the canvas. Apply saves
 the preview; Cancel and Close discard it. **[Pen tilt](pen-tilt.md)** follows, with a per-pen response curve and direction correction in the same utility.
 
-**One-finger drag**, in the Touch page's Fingers group on touch platforms (all but macOS),
-offers Auto (default), Draw, Object, Move canvas and Off. Auto draws on phones and
-tablets until a pen first draws, and resolves to Object after that and on
-desktops. Object lets one finger tap and drag any visible unlocked text,
-balloon, shape, path, image or ruler line while the pen keeps its own tool and
-layer, and works on handles and open text without drawing or moving whole paint
-layers. Off blocks single-finger changes to the drawing, selection, objects and
-open text while keeping gestures, color-picker holds and navigation tools. Move
-canvas pans with one finger the way the Hand tool does. Linux and Windows are
-desktops regardless of window size. The One-finger drag tile (first in Paint's
-top bar on every touch platform, or from Add Tools…) and the finger icon in the
-phone layout's ☰ menu sheet open the same five choices, then **More Touch
-Settings…**, which opens the Touch page. Pen detection persists across windows
-and restarts; hover, refused drawing and cancelled held contacts do not count.
+**Finger tool**, in the Touch page's Fingers group on touch platforms (all but macOS),
+offers Auto (default), Draw, Object, Hand, Eraser, Lasso, Blend and Off (saved
+values `auto`, `on`, `object`, `move_canvas`, `eraser`, `lasso`, `blend`, `off`;
+unknown values read as `auto`). Auto draws on phones and tablets until a pen
+first draws, and resolves to Object after that and on desktops. Object lets one
+finger tap and drag any visible unlocked text, balloon, shape, path, image or
+ruler line while the pen, toolbar, sliders, Tool Set and hovering cursor keep
+the painter's tool and layer, and works on handles and open text without drawing
+or moving whole paint layers. Hand pans with one finger the way the Hand tool
+does. Eraser, Lasso and Blend borrow those tools with their own brush and
+settings via the held-action stack without flashing the toolbar or sliders, and
+behave as Object while something waiting for an answer or Hand/Zoom/Rotate is
+active. Off blocks single-finger changes to the drawing, selection, objects and
+open text while keeping gestures, color-picker holds and navigation tools. Linux
+and Windows are desktops regardless of window size. The Finger tool tile (first
+in Paint's top bar on every touch platform, or from Add Tools…; command and page
+IDs stay `OneFingerDrag`) and the finger icon in the phone layout's ☰ menu sheet
+open the same eight choices, then **More Touch Settings…**, which opens the
+Touch page. Pen detection persists across windows and restarts; hover, refused
+drawing and cancelled held contacts do not count.
 Swap Sides in the ☰ menu sheet's bottom icon strip saves
 `phone_swap_sides` per installation. Existing preferences retain their values
 when these fields are absent.

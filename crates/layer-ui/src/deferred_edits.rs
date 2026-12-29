@@ -475,6 +475,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             self.discarded_contacts.push(event.device_id);
             return;
         }
+        if self.deferred_edits.is_empty() { self.finger_tool_begin(&event); }
         if starts_contact(&event) && self.brush_unavailable() {
             self.discarded_contacts.push(event.device_id);
             self.raise_message_notice(MessageId::COMMON_BRUSH_UNAVAILABLE);
@@ -527,6 +528,9 @@ impl<R: CanvasRenderer> UiSession<R> {
             self.notify(error);
         }
         if trial_serial.is_some() { regions::SETTINGS_BAR } else { regions::DOCUMENT }
+    }
+    pub(super) fn finger_stroke_waits(&self) -> bool {
+        self.deferred_edits.iter().any(|edit| matches!(&edit.input, EditInput::Pen { event, .. } if event.tool == layer_engine::ToolKind::Finger))
     }
     pub fn holding_input(&self) -> bool {
         self.deferred_edits.iter().any(|edit| matches!(edit.input, EditInput::Pen { .. }))
@@ -609,7 +613,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         self.paint_ready_for(self.paints_second_tip(self.selected_stroke_tool()))
     }
     fn contact_paint_ready(&self, event: &PenEvent) -> bool {
-        !self.engine.live_edit_settle_pending()
+        !self.engine.live_edit_settle_pending() && !self.finger_tool_waits(event)
             && self.paint_ready_for(self.paints_second_tip(self.contact_stroke_tool(event)))
     }
     fn paint_ready_for(&self, second_tip: bool) -> bool {
@@ -998,6 +1002,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                 if let Some(edit) = deferred.pop_front() { self.release_deferred(&edit); }
                 continue;
             }
+            if let EditInput::Pen { event, .. } = &edit.input { self.finger_tool_begin(event); }
             if let EditInput::Pen { event, .. } = &edit.input
                 && starts_contact(event)
                 && let Some(message) = self.contact_failure(event)

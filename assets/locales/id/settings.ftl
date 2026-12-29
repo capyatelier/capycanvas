@@ -330,9 +330,8 @@ settings-rotate-with-two-fingers = Putar dengan dua jari
 settings-quick-pinch-fit = Cubit cepat untuk menyesuaikan
 settings-quick-pinch-restore = Renggangkan untuk memulihkan tampilan
 
-settings-one-finger-drag = Seret satu jari
+settings-finger-tool = Alat jari
 settings-finger-draw = Menggambar
-settings-finger-move-canvas = Geser kanvas
 settings-navigation = Navigasi
 settings-more-touch-settings = Pengaturan sentuh lainnya…
 settings-auto = Otomatis

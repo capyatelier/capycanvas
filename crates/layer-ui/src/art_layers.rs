@@ -1588,8 +1588,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                 }
                 self.cancel_vector_color_scrub();
                 self.cancel_vector_width_scrub();
-                self.layer_interaction.tool = tool;
-                self.state.layer_tools.tool = tool;
+                self.set_canvas_tool(tool);
                 self.refresh_tools();
             }
             LayerAction::Deselect => {
@@ -1808,7 +1807,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                     }
                     LayerAction::AddMask { replace, .. } => {
                         let _ = self.cancel_active_tool_slider();
-                        self.layer_interaction.tool = LayerCanvasTool::Paint; self.state.layer_tools.tool = LayerCanvasTool::Paint; self.refresh_tools();
+                        self.set_canvas_tool(LayerCanvasTool::Paint); self.refresh_tools();
                         if let Some(mask) = &layer.mask && !replace {
                             let mut working = self.engine.document().working.clone();
                             working.occurrence = Some(id); working.target = Some(SourceTarget::Coverage(mask.source)); working.inspect_mask = None;

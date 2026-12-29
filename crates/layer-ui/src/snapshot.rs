@@ -545,8 +545,10 @@ impl UiSnapshot {
     }
 
     pub fn finger_drawing(&self) -> bool {
-        self.settings.settings.finger_drawing.effective(self.layout.phone.device_class, self.settings.settings.pen_seen)
-            == crate::FingerDrawing::On
+        matches!(
+            self.settings.settings.finger_drawing.effective(self.layout.phone.device_class, self.settings.settings.pen_seen),
+            crate::FingerDrawing::On | crate::FingerDrawing::Eraser | crate::FingerDrawing::Lasso | crate::FingerDrawing::Blend
+        )
     }
 
     pub fn from_state(state: &UiState, change: UiChange, acked_action_seq: u64) -> Self {
@@ -1019,8 +1021,10 @@ impl UiSnapshot {
         projection: Option<crate::proof_panel::PrintProofRevision>,
         project: impl FnOnce(&UiSession<R>) -> crate::proof_panel::PrintProofView,
     ) -> Self {
-        session.sync_phone_bound_sliders();
+        if !session.finger_tool_held() { session.sync_phone_bound_sliders(); }
+        session.swap_held_finger_brush();
         let mut next = self.publish_delta(session.state(), change, acked_action_seq);
+        session.swap_held_finger_brush();
         next.document_id = session.engine().document().artwork.id.bytes();
         next.edge_workspace_revision = session.edge_workspace_revision();
         next.phone_sheet_edge_revision = session.phone_sheet_edge_revision();

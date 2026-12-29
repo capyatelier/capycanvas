@@ -158,11 +158,12 @@ impl<R: CanvasRenderer> UiSession<R> {
         if self.points_layer().is_some() { self.hash_vector_points_hits(&mut h); }
         self.letters.picked().map(|r| (r.start, r.len)).hash(&mut h);
         self.finger.object.as_ref().map(|o| o.kind).hash(&mut h);
+        self.finger_tool_command().is_some().hash(&mut h);
         h.finish()
     }
 
     pub(super) fn canvas_object_hit_snapshot(&self) -> Option<Arc<CanvasObjectHitSnapshot>> {
-        if self.vector_simplify.is_some() || self.finger_mode() == FingerDrawing::Off { return None; }
+        if self.vector_simplify.is_some() || self.finger_mode() == FingerDrawing::Off || self.finger_tool_command().is_some() { return None; }
         let key = self.canvas_object_hit_key();
         if let Some((cached_key, cached)) = &*self.canvas_object_hits.borrow() && *cached_key == key {
             return cached.clone();

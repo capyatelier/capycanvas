@@ -166,9 +166,8 @@ settings-rotate-with-two-fingers = หมุนด้วยสองนิ้ว
 settings-quick-pinch-fit = จีบนิ้วเร็วเพื่อพอดีหน้าจอ
 settings-quick-pinch-restore = กางนิ้วเพื่อคืนค่ามุมมอง
 
-settings-one-finger-drag = ลากด้วยนิ้วเดียว
+settings-finger-tool = เครื่องมือสำหรับนิ้ว
 settings-finger-draw = วาด
-settings-finger-move-canvas = เลื่อนผืนผ้าใบ
 settings-navigation = การนำทาง
 settings-more-touch-settings = การตั้งค่าสัมผัสเพิ่มเติม…
 settings-auto = อัตโนมัติ

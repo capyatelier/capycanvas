@@ -30,6 +30,14 @@ enum PickedFingerObject {
     Ruler(layer_core::authored::PortableId),
 }
 
+#[derive(Clone, Debug)]
+pub(super) struct FingerToolHold {
+    pub brush: BrushState,
+    pub engine_brush: layer_core::BrushSnapshot,
+    pub canvas_tool: LayerCanvasTool,
+    pub swapped: bool,
+}
+
 #[derive(Default)]
 pub(super) struct FingerInput {
     pub(super) device: DeviceClass,
@@ -41,6 +49,8 @@ pub(super) struct FingerInput {
     pub admitted_pen: bool,
     pub(super) object: Option<FingerObjectHold>,
     pub(super) object_applying: bool,
+    pub(super) tool_hold: Option<FingerToolHold>,
+    pub(super) withdrawing: bool,
 }
 impl FingerInput {
     pub fn new(platform: Platform) -> Self {
@@ -114,16 +124,115 @@ impl<R: CanvasRenderer> UiSession<R> {
     pub fn finger_mode(&self) -> FingerDrawing {
         self.state.settings.finger_drawing.effective(self.finger.device, self.state.settings.pen_seen)
     }
-    pub fn finger_drawing(&self) -> bool { self.finger_mode() == FingerDrawing::On }
+    pub(super) fn finger_waits_for_answer(&self) -> bool {
+        self.typing.open() || self.operation.active() || self.cropping() || self.refining_edge()
+            || self.trying() || self.rulers.matching.is_some() || self.rulers.prompt.is_some()
+            || self.objects.placing() || self.letters.open() || self.choosing_text_path()
+            || self.choosing_balloon_target() || self.targeted_curve.is_some() || self.eyedropper.calibration.is_some()
+    }
+    pub(super) fn finger_tool_command(&self) -> Option<CommandId> {
+        self.finger_mode().tool_command().filter(|_| !self.finger_waits_for_answer() && self.navigation_mode().is_none())
+    }
+    pub(super) fn finger_effective_mode(&self) -> FingerDrawing {
+        let mode = self.finger_mode();
+        if mode.tool_command().is_some() && self.finger_tool_command().is_none() { FingerDrawing::Object } else { mode }
+    }
+    pub fn finger_drawing(&self) -> bool {
+        matches!(self.finger_effective_mode(), FingerDrawing::On | FingerDrawing::Eraser | FingerDrawing::Lasso | FingerDrawing::Blend)
+    }
+    pub(super) fn finger_tool_borrowing(&self) -> bool {
+        self.finger.tool_hold.as_ref().is_some_and(|h| !h.swapped)
+    }
+    fn finger_tool_wanted(&self, event: &PenEvent) -> Option<CommandId> {
+        if event.tool != layer_engine::ToolKind::Finger || event.phase != PenPhase::Down
+            || event.flags.contains(layer_engine::SampleFlags::PREDICTED) || self.finger.tool_hold.is_some() { return None; }
+        self.finger_tool_command()
+    }
+    pub(super) fn finger_tool_waits(&self, event: &PenEvent) -> bool {
+        self.finger_tool_wanted(event).is_some() && (self.pen_contact || self.paint_contact_busy())
+    }
+    pub(super) fn finger_tool_begin(&mut self, event: &PenEvent) {
+        let Some(command) = self.finger_tool_wanted(event) else { return; };
+        self.capture_finger_draft(event);
+        self.finger.tool_hold = Some(FingerToolHold {
+            brush: self.state.brush.clone(),
+            engine_brush: self.engine.configured_brush().clone(),
+            canvas_tool: self.layer_interaction.tool,
+            swapped: false,
+        });
+        self.press_hold(held_actions::FINGER_TOOL.into(), UiAction::Invoke { command });
+        self.settle_finger_tool();
+        if self.interaction.held_tool.is_none() {
+            self.release_hold(held_actions::FINGER_TOOL);
+            self.finger.tool_hold = None;
+        }
+    }
+    fn settle_finger_tool(&mut self) {
+        let earlier = std::mem::take(&mut self.deferred_change);
+        let settled = self.settle_holds().ok().flatten().unwrap_or_default();
+        self.deferred_change = earlier.merged(UiChange { regions: settled.regions & regions::HOST, ..settled });
+    }
+    pub(super) fn set_canvas_tool(&mut self, tool: LayerCanvasTool) {
+        self.layer_interaction.tool = tool;
+        if !self.finger_tool_borrowing() { self.state.layer_tools.tool = tool; }
+    }
+    pub(crate) fn finger_tool_held(&self) -> bool { self.finger_tool_borrowing() }
+    pub(crate) fn swap_held_finger_brush(&mut self) {
+        if let Some(hold) = self.finger.tool_hold.as_mut().filter(|h| !h.swapped) {
+            std::mem::swap(&mut self.state.brush, &mut hold.brush);
+        }
+    }
+    pub(super) fn swap_finger_tool_for_dispatch(&mut self, enter: bool) -> bool {
+        let Some(hold) = self.finger.tool_hold.as_mut() else { return false; };
+        if enter && (self.interaction.applying_hold || hold.swapped) { return false; }
+        if !enter && !hold.swapped { return false; }
+        let color = self.state.brush.color;
+        std::mem::swap(&mut self.state.brush, &mut hold.brush);
+        if !enter { self.state.brush.color = color; }
+        std::mem::swap(&mut self.layer_interaction.tool, &mut hold.canvas_tool);
+        let next_brush = std::mem::replace(&mut hold.engine_brush, self.engine.configured_brush().clone());
+        hold.swapped = enter;
+        let next_tool = stroke_tool(self.state.brush.tool, &self.state.colors);
+        if self.engine.configured_brush() != &next_brush {
+            let _ = self.engine.set_brush(next_brush);
+        }
+        self.engine.set_tool(next_tool);
+        true
+    }
+    pub(super) fn finish_finger_tool(&mut self) -> u32 {
+        if self.finger.tool_hold.is_none() || self.interaction.held_tool.is_some() { return 0; }
+        self.finger.tool_hold = None;
+        let gen_changed = self.state.layer_tools.working_generation != self.engine.document().working.generation;
+        self.refresh_document();
+        let mut regions = if gen_changed { regions::DOCUMENT } else { 0 };
+        if self.refresh_commands() { regions |= regions::DOCUMENT | regions::COMMANDS; }
+        regions
+    }
+    pub(super) fn end_unused_finger_tool(&mut self, finished: bool) {
+        if self.finger.raw.is_none() && !self.finger_stroke_waits() { self.finger_tool_end(finished); }
+    }
+    pub(super) fn finger_tool_end(&mut self, finished: bool) {
+        if self.finger.tool_hold.is_none() { return; }
+        self.release_hold(held_actions::FINGER_TOOL);
+        self.settle_finger_tool();
+        if !finished { return; }
+        let refreshed = self.finish_finger_tool();
+        if refreshed != 0 {
+            let change = self.changed(refreshed, true);
+            if change.regions != 0 { self.defer_publication(change); }
+        }
+    }
     pub(crate) fn one_finger_drag_menu(&self) -> ContextMenu {
         let localization = self.localization();
         let items = FingerDrawing::ALL.iter().enumerate().map(|(index, mode)| {
-            ContextMenuItem::command(mode.localized_label(localization).to_string(), UiAction::Preferences {
-                action: PreferenceAction::Edit { id: PreferenceId::FingerDrawing, value: PreferenceValue::Choice(index as u32) } }).radio(*mode == self.state.settings.finger_drawing)
+            let mut item = ContextMenuItem::command(mode.localized_label(localization).to_string(), UiAction::Preferences {
+                action: PreferenceAction::Edit { id: PreferenceId::FingerDrawing, value: PreferenceValue::Choice(index as u32) } }).radio(*mode == self.state.settings.finger_drawing);
+            item.icon = Some(format!("layer-{}-symbolic", mode.icon()).into());
+            item
         }).collect();
         let settings = ContextMenuItem::command(localization.text(MessageId::SETTINGS_MORE_TOUCH_SETTINGS).to_string(),
             UiAction::OpenSettings { page: SettingsPage::Touch });
-        ContextMenu { title: localization.text(MessageId::SETTINGS_ONE_FINGER_DRAG).to_string(), sections: vec![items, vec![settings]] }
+        ContextMenu { title: localization.text(MessageId::SETTINGS_FINGER_TOOL).to_string(), sections: vec![items, vec![settings]] }
     }
     pub(super) fn capture_finger_draft(&mut self, event: &PenEvent) {
         if event.tool != layer_engine::ToolKind::Finger || event.phase != PenPhase::Down
@@ -164,8 +273,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                 let mut working = draft.working;
                 working.selection.clone_from(&current.selection);
                 if working != *current { self.engine.preview_edit(layer_core::Edit::Working(working)).map_err(error)?; }
-                self.layer_interaction.tool = draft.tool;
-                self.state.layer_tools.tool = draft.tool;
+                self.set_canvas_tool(draft.tool);
                 self.layer_interaction.path = draft.path;
                 self.vector_paths.restore_contact(draft.paths);
                 self.vector_points = draft.points;
@@ -180,13 +288,23 @@ impl<R: CanvasRenderer> UiSession<R> {
             }
         }
         self.finger.withdrawn = true;
+        if self.finger.tool_hold.is_some() {
+            self.release_hold(held_actions::FINGER_TOOL);
+            self.settle_finger_tool();
+        }
         reply.cancel_paint = true;
         reply.paint_cancelled = true;
         self.refresh_document();
         self.refresh_tools();
         self.refresh_commands();
         let bubbles = self.take_bubble_changes();
-        reply.change = reply.change.merged(self.changed(regions::DOCUMENT | regions::BRUSH | regions::COMMANDS | regions::CAMERA | bubbles, true));
+        self.finger.withdrawing = true;
+        let change = self.changed(regions::DOCUMENT | regions::BRUSH | regions::COMMANDS | regions::CAMERA | bubbles, true);
+        self.finger.withdrawing = false;
+        reply.change = reply.change.merged(change);
+        if self.finger.tool_hold.is_some() && self.interaction.held_tool.is_none() {
+            self.finger.tool_hold = None;
+        }
         Ok(())
     }
     pub(super) fn finger_input(&mut self, input: &UiInput, cancel_reason: TouchCancelReason, reply: &mut InputReply) -> Result<bool, String> {
@@ -219,10 +337,10 @@ impl<R: CanvasRenderer> UiSession<R> {
                         }
                     } else if !self.trying()
                         && (self.finger_drawing()
-                            || (self.finger_mode() == FingerDrawing::Object && self.object_touch_hit(position))
+                            || (self.finger_effective_mode() == FingerDrawing::Object && self.object_touch_hit(position))
                             || self.finger_types(position))
                         && self.interaction.pointer.is_none()
-                        && !self.uses_fill_gesture() && self.navigation_mode().is_none()
+                        && (!self.uses_fill_gesture() || self.finger_tool_command().is_some()) && self.navigation_mode().is_none()
                         && !self.zen_peek.swiping()
                         && !self.workspace_transition && !self.workspace_read_only() && !self.state.settings_open
                         && !self.interaction.facts.popup_open && self.state.command_search.is_none()
@@ -370,7 +488,7 @@ impl<R: CanvasRenderer> UiSession<R> {
     }
 
     pub(super) fn tap_finger_object(&mut self, position: [f32; 2], down_ns: u64, up_ns: u64) -> Result<bool, String> {
-        if self.finger_mode() != FingerDrawing::Object || self.trying() || self.operation.active()
+        if self.finger_effective_mode() != FingerDrawing::Object || self.trying() || self.operation.active()
             || self.objects.placing() || self.typing.open()
             || (self.finger.object.is_none() && Self::finger_object_direct_tool(self.layer_interaction.tool))
         { return Ok(false); }

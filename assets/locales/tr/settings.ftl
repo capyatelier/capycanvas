@@ -182,9 +182,8 @@ settings-rotate-with-two-fingers = İki parmakla döndür
 settings-quick-pinch-fit = Hızlı sıkıştırarak sığdır
 settings-quick-pinch-restore = Ters sıkıştırmayla görünümü geri yükle
 
-settings-one-finger-drag = Tek parmakla sürükleme
+settings-finger-tool = Parmak aracı
 settings-finger-draw = Çiz
-settings-finger-move-canvas = Tuvali kaydır
 settings-navigation = Gezinme
 settings-more-touch-settings = Diğer dokunma ayarları…
 settings-auto = Otomatik

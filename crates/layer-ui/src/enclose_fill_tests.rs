@@ -374,12 +374,13 @@ mod enclose_fill_checks {
         for (platform,mode) in Platform::ALL.into_iter().flat_map(|platform|FingerDrawing::ALL.map(move |mode|(platform,mode))) {
             let mut s=session(platform);s.state.settings.finger_drawing=mode;invoke(&mut s,CommandId::Fill);
             let pointer=|id,phase,x|UiInput::Pointer {id,kind:PointerKind::Touch,button:PointerButton::Primary,position:[x,240.],time_ns:id*1_000_000,phase};
+            let borrows = mode.tool_command().is_some();
             for (id,x) in [(41,200.),(42,400.)] {
-                for phase in [ContactPhase::Down,ContactPhase::Up] {assert!(!s.input(pointer(id,phase,x)).unwrap().paint);}
+                for phase in [ContactPhase::Down,ContactPhase::Up] {assert_eq!(s.input(pointer(id,phase,x)).unwrap().paint, borrows);}
             }
             s.frame(50_000_000,50_000_000).unwrap();
-            if !s.finger_drawing() {
-                assert!(s.renderer_mut().region_requests.is_empty() && !s.engine.can_undo(), "{platform:?}/{mode:?}");
+            if s.finger_mode() != FingerDrawing::On {
+                assert!(s.renderer_mut().region_requests.is_empty() && (borrows || !s.engine.can_undo()), "{platform:?}/{mode:?}");
                 continue;
             }
             let first=s.renderer_mut().region_requests.last().unwrap().clone();
@@ -397,11 +398,12 @@ mod enclose_fill_checks {
         for (platform,mode) in Platform::ALL.into_iter().flat_map(|platform|FingerDrawing::ALL.map(move |mode|(platform,mode))) {
             let mut s=session(platform);s.state.settings.finger_drawing=mode;invoke(&mut s,CommandId::Fill);
             let pointer=|id,phase|UiInput::Pointer {id,kind:PointerKind::Touch,button:PointerButton::Primary,position:[200.,240.],time_ns:10_000_000,phase};
-            assert!(!s.input(pointer(41,ContactPhase::Down)).unwrap().paint);s.frame(20_000_000,20_000_000).unwrap();
-            if !s.finger_drawing() {
+            let borrows = mode.tool_command().is_some();
+            assert_eq!(s.input(pointer(41,ContactPhase::Down)).unwrap().paint, borrows);s.frame(20_000_000,20_000_000).unwrap();
+            if s.finger_mode() != FingerDrawing::On {
                 assert!(s.renderer_mut().region_requests.is_empty());
                 s.input(pointer(41,ContactPhase::Up)).unwrap();s.frame(30_000_000,30_000_000).unwrap();
-                assert!(!s.engine.can_undo(), "{platform:?}/{mode:?}");
+                assert!(borrows || !s.engine.can_undo(), "{platform:?}/{mode:?}");
                 continue;
             }
             let request=s.renderer_mut().region_requests.last().unwrap().clone();reply(&mut s,&request);s.frame(30_000_000,30_000_000).unwrap();
