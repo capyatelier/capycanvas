@@ -384,3 +384,62 @@ fn colored_strip_dabs_separate_picture_opacity_keep_fallback_rgb_and_drop_on_mix
     assert_eq!(mask_brush.active_ribbon_color(), None);
     assert!(mask_brush.grain.as_ref().is_some_and(|g| g.texture.is_some() && g.color.is_none()));
 }
+
+#[test]
+fn classic_second_color_mix_interpolates_encoded_rgb_before_the_shifts() {
+    let hex = |v: u32| [v >> 16, v >> 8, v].map(|c| f64::from(c & 255) / 255.);
+    for space in RgbSpace::ALL {
+        for (first, second) in [(0x000000, 0xffffff), (0xffffff, 0x000000), (0x208040, 0xffdf40)] {
+            let (first, second) = (hex(first), hex(second));
+            let mut brush = adjusted_brush(space, first, [0.; 3]);
+            let [r, g, b] = second.map(|v| space.decode(v) as f32);
+            brush.color_dynamics.secondary_color_rgba_linear = [r, g, b, 1.];
+            for share in [0.025_f32, 0.075, 0.5] {
+                let resolved = |brush: &BrushSnapshot, hue: f32| {
+                    let values = Registers { secondary_color: share, hue, ..Registers::default() };
+                    resolve_color(space, brush.color_rgba_linear, &values, 1., brush, 321, 123)
+                };
+                brush.color_dynamics.classic_second_color_mix = false;
+                let light = resolved(&brush, 0.);
+                let expected_light: [f32; 4] = std::array::from_fn(|c| {
+                    let [a, b] = [brush.color_rgba_linear[c], brush.color_dynamics.secondary_color_rgba_linear[c]].map(f64::from);
+                    (a + (b - a) * f64::from(share)) as f32
+                });
+                assert_eq!(light.map(f32::to_bits), expected_light.map(f32::to_bits));
+
+                brush.color_dynamics.classic_second_color_mix = true;
+                let classic = resolved(&brush, 0.);
+                assert_eq!(classic[3], light[3]);
+                let mixed: [f64; 3] = std::array::from_fn(|c| first[c] + (second[c] - first[c]) * f64::from(share));
+                for c in 0..3 {
+                    let actual = space.encode(f64::from(classic[c]));
+                    assert!((actual - mixed[c]).abs() < 1. / 255., "{space:?} {share} {c}: {actual} vs {}", mixed[c]);
+                }
+                let turned = resolved(&brush, 0.25);
+                let (h, s, l) = rgb_to_hsl(mixed);
+                for (c, expected) in hsl_to_rgb((h + 0.25).rem_euclid(1.), s, l).into_iter().enumerate() {
+                    let actual = space.encode(f64::from(turned[c]));
+                    assert!((actual - expected).abs() < 1. / 255., "{space:?} {share} {c}: {actual} vs {expected}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn classic_second_color_mix_takes_one_share_from_target_and_both_jitters() {
+    let mut brush = adjusted_brush(RgbSpace::Srgb, [0.; 3], [0.; 3]);
+    brush.color_dynamics.secondary_color_rgba_linear = [1.; 4];
+    brush.color_dynamics.stamp_secondary_jitter = 0.15;
+    brush.color_dynamics.stroke_secondary_jitter = 0.2;
+    let values = Registers { secondary_color: 0.1, ..Registers::default() };
+    for (stamp, stroke) in [(3, 5), (321, 123), (77, 9)] {
+        let mut resolved = |classic| {
+            brush.color_dynamics.classic_second_color_mix = classic;
+            f64::from(resolve_color(RgbSpace::Srgb, brush.color_rgba_linear, &values, 1., &brush, stamp, stroke)[0])
+        };
+        let share = resolved(false);
+        assert!(share > 0.1 && share < 0.45);
+        assert!((RgbSpace::Srgb.encode(resolved(true)) - share).abs() < 1e-6);
+    }
+}

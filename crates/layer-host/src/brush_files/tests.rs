@@ -675,6 +675,7 @@ fn photoshop_brush_pose_holds_overridden_inputs_as_fixed_values_without_rules() 
         panic!("missing second_color_mix: {:?}", reopened.main.settings);
     };
     assert!((mix - 0.91).abs() < 1e-4, "second_color_mix {mix}");
+    assert!(!brush.color_dynamics.classic_second_color_mix);
 
     let barrel = Descriptor::new("brushPreset")
         .with("Nm  ", txt("Held Angle"))
@@ -2892,7 +2893,12 @@ fn clip_studio_sub_colour_blends_with_the_secondary_colour() {
     let random = |on: u32, least: u32| SqlValue::Blob(make_effector(on, [0, 0, 0, least], &[]));
     let secondary = |db: Vec<u8>| {
         let read = read_sut(&db, "sub.sut", None, &mut BrushJobBudget::for_process(), &AtomicBool::new(false)).unwrap();
-        read.manifest.brushes.iter().map(|b| ["stamp_secondary_jitter", "stroke_secondary_jitter", "stroke_hue_jitter"].map(|k| b.settings.get(k).copied())).collect::<Vec<_>>()
+        let painted = read.imported.pack.brushes.iter().map(|b| b.painted().unwrap().color_dynamics);
+        read.manifest.brushes.iter().zip(painted).map(|(b, colors)| {
+            let jitters = ["stamp_secondary_jitter", "stroke_secondary_jitter", "stroke_hue_jitter"].map(|k| b.settings.get(k).copied());
+            assert_eq!(colors.classic_second_color_mix, jitters[..2].iter().any(Option::is_some), "{}", b.name);
+            jitters
+        }).collect::<Vec<_>>()
     };
     let older = test_database(&[
         ("Node", "CREATE TABLE Node(NodeName TEXT, NodeVariantID INTEGER)", (1..=3).map(|id| vec![SqlValue::Text(format!("Old {id}")), SqlValue::Int(id)]).collect()),

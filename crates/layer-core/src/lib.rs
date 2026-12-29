@@ -1613,6 +1613,8 @@ pub struct BrushColorDynamics {
     /// Straight linear document RGB and independent coverage alpha. Preset
     /// owners convert profiled colors into document coordinates before use.
     pub secondary_color_rgba_linear: [f32; 4],
+    #[serde(default, deserialize_with = "crate::deserialize_or_default", skip_serializing_if = "std::ops::Not::not")]
+    pub classic_second_color_mix: bool,
     pub stamp_hue_jitter: f32,
     pub stamp_saturation_jitter: f32,
     pub stamp_lightness_jitter: f32,
@@ -1628,6 +1630,7 @@ impl Default for BrushColorDynamics {
         Self {
             secondary_color_source: SecondColorSource::ColorPanel,
             secondary_color_rgba_linear: [0.02, 0.02, 0.018, 1.0],
+            classic_second_color_mix: false,
             stamp_hue_jitter: 0.0,
             stamp_saturation_jitter: 0.0,
             stamp_lightness_jitter: 0.0,

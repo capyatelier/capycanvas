@@ -815,6 +815,12 @@ mod tests {
             assert_eq!(restored(back.pack).brush(stamp).unwrap().second_brush.unwrap().join, join, "{join:?}");
         }
 
+        let mut switched = plain_pack.clone();
+        switched.library.as_mut().unwrap().brushes.get_mut(&PortableBrushRef::Builtin(DefaultBrushPreset::GPen)).unwrap()
+            .changes.settings.insert("classic_second_color_mix".into(), 1.0);
+        let switched_manifest: Json = serde_json::from_slice(&switched.manifest().unwrap()).unwrap();
+        assert_eq!(switched_manifest["version"], json!(6));
+
         let unknown_mode_files: Vec<(String, Vec<u8>)> = unzip(&sharp_bytes).into_iter().map(|(name, mut data)| {
             if name == "manifest.json" {
                 data = change_json(&mut data, |json| {
@@ -1081,5 +1087,30 @@ mod tests {
 
         std::fs::remove_dir_all(&directory).unwrap();
         std::fs::remove_dir_all(&shared_dir).unwrap();
+    }
+
+    #[test]
+    fn copies_shares_and_backups_keep_classic_second_color_mix() {
+        let loc = Localizer::shared(UiLanguage::English);
+        let mut brush = layer_core::default_brush(DefaultBrushPreset::Paintbrush);
+        brush.color_dynamics.stamp_secondary_jitter = 0.15;
+        brush.color_dynamics.classic_second_color_mix = true;
+        let recipe = layer_core::recipe::from_snapshot(&brush, &PortableId::random().to_string(), "Grass", layer_core::recipe::Tool::Brush, &|a| a.0.to_string()).recipe;
+        let own = layer_ui::OWN_BRUSH_FIRST;
+        let mut tools: ToolMemory = serde_json::from_value(json!({"brushes": {own.to_string(): {
+            "base": DefaultBrushPreset::Paintbrush as u32, "name": "Grass", "recipe": SavedRecipe::try_from(&recipe).unwrap().text(),
+        }}})).unwrap();
+        let copy = tools.duplicate(own, &loc).unwrap();
+        let through_file = |target| {
+            let pack = tools.capture_brush_pack(&target, &loc).unwrap();
+            let mut bytes = Vec::new();
+            write_capybrushes(&mut bytes, &pack, |_, _| Err(BrushImportRefusal::MissingAsset)).unwrap();
+            read(&bytes).unwrap().pack
+        };
+        let shared = through_file(BrushExportTarget::Brush { id: copy });
+        assert!(shared.brushes[0].painted().unwrap().color_dynamics.classic_second_color_mix);
+        let back = restored(through_file(BrushExportTarget::LibraryBackup));
+        let kept: Vec<_> = back.own_brush_uids().map(|(id, _)| back.brush(id).unwrap().color_dynamics.classic_second_color_mix).collect();
+        assert_eq!(kept, [true, true]);
     }
 }

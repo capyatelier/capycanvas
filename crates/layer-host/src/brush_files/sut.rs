@@ -1642,6 +1642,9 @@ pub fn read_sut(
         budget.charge_brushes(1)?;
         brush.set = ensure_folder_set(&folder_path, &mut manifest.sets, &mut sets_by_path);
         flatten_aspect_rules(&mut recipe);
+        if ["stamp_secondary_jitter", "stroke_secondary_jitter"].into_iter().any(|key| brush.settings.contains_key(key)) {
+            recipe.main.settings.insert("classic_second_color_mix", layer_core::recipe::table::Value::Switch(true));
+        }
         for rule in &tilt_rules {
             recipe.main.rules.extend(tilt_rule(rule, base_roundness));
         }

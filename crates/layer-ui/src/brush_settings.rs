@@ -669,6 +669,7 @@ pub(crate) fn rebase_brush_onto(source: &BrushSnapshot, target: BrushType, templ
     out.path.fade_steps = source.path.fade_steps;
     if tool_settings::paints_color(&out) && tool_settings::paints_color(source) {
         out.color_dynamics = source.color_dynamics;
+        out.color_dynamics.classic_second_color_mix &= target == BrushType::Stamp;
     }
     if target == BrushType::Stamp {
         out.shape = source.shape;

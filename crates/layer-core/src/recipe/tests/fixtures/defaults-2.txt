@@ -1,1 +1,2 @@
 0: corner_sharpness
+`false`: classic_second_color_mix

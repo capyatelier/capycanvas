@@ -3553,7 +3553,7 @@ fn resolve_one_sided_color(
     let primary = brush.color_rgba_linear;
     let id = dh == 0.0 && sk == 1.0 && sb == 0.0 && vk == 1.0 && vb == 0.0;
     if id && mix == 0.0 { return [primary[0], primary[1], primary[2], alpha]; }
-    let mut enc = [0, 1, 2].map(|i| space.encode(f64::from(primary[i])) as f32);
+    let mut enc = encoded_rgb(space, primary);
     if !id {
         let val = enc[0].max(enc[1]).max(enc[2]);
         let delta = val - enc[0].min(enc[1]).min(enc[2]);
@@ -3567,13 +3567,20 @@ fn resolve_one_sided_color(
             v - v * s * k.min(4.0 - k).clamp(0.0, 1.0)
         });
     }
-    if mix > 0.0 {
-        for i in 0..3 {
-            enc[i] += (space.encode(f64::from(dyn_.secondary_color_rgba_linear[i])) as f32 - enc[i]) * mix;
-        }
-    }
-    let lin = enc.map(|c| space.decode(f64::from(c)) as f32);
+    let lin = mixed_as_encoded(space, enc, dyn_.secondary_color_rgba_linear, mix);
     [lin[0], lin[1], lin[2], alpha]
+}
+
+fn encoded_rgb(space: RgbSpace, color: [f32; 4]) -> [f32; 3] {
+    [0, 1, 2].map(|i| space.encode(f64::from(color[i])) as f32)
+}
+
+fn mixed_as_encoded(space: RgbSpace, mut enc: [f32; 3], second: [f32; 4], share: f32) -> [f32; 3] {
+    if share > 0.0 {
+        let second = encoded_rgb(space, second);
+        for i in 0..3 { enc[i] += (second[i] - enc[i]) * share; }
+    }
+    enc.map(|c| space.decode(f64::from(c)) as f32)
 }
 
 fn resolve_color(
@@ -3589,7 +3596,11 @@ fn resolve_color(
     let secondary_mix = shifted(values.secondary_color.clamp(0.0, 1.0), hash_to_unit,
         (0x7e95_761e, d.stamp_secondary_jitter), (0x85a3_08d3, d.stroke_secondary_jitter)).clamp(0.0, 1.0);
     let sec = d.secondary_color_rgba_linear;
-    let mut linear = [0, 1, 2].map(|i| mix_color(primary[i], sec[i], secondary_mix));
+    let mut linear = if d.classic_second_color_mix && secondary_mix > 0.0 && secondary_mix < 1.0 {
+        mixed_as_encoded(space, encoded_rgb(space, primary), sec, secondary_mix)
+    } else {
+        [0, 1, 2].map(|i| mix_color(primary[i], sec[i], secondary_mix))
+    };
     let hue = shifted(values.hue.clamp(-1.0, 1.0), signed_unit, (0xa341_316c, d.stamp_hue_jitter), (0x9e37_79b9, d.stroke_hue_jitter));
     let sat = shifted(values.saturation.clamp(-1.0, 1.0), signed_unit, (0xc801_3ea4, d.stamp_saturation_jitter), (0x243f_6a88, d.stroke_saturation_jitter));
     let lit = shifted(values.lightness.clamp(-1.0, 1.0), signed_unit, (0xad90_777d, d.stamp_lightness_jitter), (0xb7e1_5163, d.stroke_lightness_jitter));
@@ -6209,7 +6220,8 @@ mod tests {
 
     #[test]
     fn stroke_color_matches_main_dab_for_both_amplitude_laws() {
-        for law in [layer_core::AmplitudeLaw::Symmetric, layer_core::AmplitudeLaw::OneSided] {
+        use layer_core::AmplitudeLaw::{OneSided, Symmetric};
+        for (law, classic_second_color_mix) in [(Symmetric, false), (Symmetric, true), (OneSided, false)] {
             let mut brush = layer_core::default_brush(layer_core::DefaultBrushPreset::Paintbrush);
             brush.diameter = 24.0;
             brush.spacing = 0.5;
@@ -6225,9 +6237,10 @@ mod tests {
                 stroke_lightness_jitter: 0.3,
                 stroke_secondary_jitter: 0.45,
                 secondary_color_rgba_linear: [0.1, 0.55, 0.8, 1.0],
+                classic_second_color_mix,
                 ..Default::default()
             };
-            if law == layer_core::AmplitudeLaw::OneSided {
+            if law == OneSided {
                 brush.options = Some(std::sync::Arc::new(layer_core::BrushOptions {
                     darkness_jitter: [0.0, 0.35],
                     ..Default::default()
@@ -6254,7 +6267,7 @@ mod tests {
                     main_dab.color_rgba_linear[2].to_bits(),
                 ];
                 let second_rgb = DabGenerator::stroke_color_for(RgbSpace::Srgb, StrokeId(id), &brush).map(f32::to_bits);
-                assert_eq!(second_rgb, main_rgb, "{law:?} stroke {id}");
+                assert_eq!(second_rgb, main_rgb, "{law:?} {classic_second_color_mix} stroke {id}");
             }
         }
     }

@@ -1179,6 +1179,7 @@ mod tests {
         let rich_dynamics = BrushColorDynamics {
             secondary_color_source: layer_core::SecondColorSource::Brush,
             secondary_color_rgba_linear: [0.13, 0.47, 0.89, 1.0],
+            classic_second_color_mix: true,
             stamp_hue_jitter: 0.17,
             stamp_saturation_jitter: 0.23,
             stamp_lightness_jitter: 0.19,

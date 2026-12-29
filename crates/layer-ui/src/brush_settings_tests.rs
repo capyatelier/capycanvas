@@ -5700,3 +5700,33 @@ fn imported_and_recipe_colored_tips_and_strips_keep_colors_reselect_and_show_til
     assert_eq!((own_ga_tex.group, own_ga_tex.colored, own_ga_tex.preview_side), (Some(BrushPictureGroup::Brushes), false, 64));
     assert_eq!(own_ga_tex.preview_key.as_ref(), ga_tex_asset);
 }
+
+#[test]
+fn classic_second_color_mix_has_no_control_and_survives_edits_resets_and_copies() {
+    use crate::BrushSettingsAction as A;
+    assert!(!crate::tool_settings::defined("classic_second_color_mix"));
+    assert!(crate::tool_settings::choice("classic_second_color_mix").is_none());
+
+    let mut brush = layer_core::default_brush(DefaultBrushPreset::Paintbrush);
+    brush.color_dynamics.stamp_secondary_jitter = 0.15;
+    brush.color_dynamics.classic_second_color_mix = true;
+    let recipe = layer_core::recipe::from_snapshot(&brush, &"a".repeat(32), "Grass", layer_core::recipe::Tool::Brush, &|a| a.0.to_string()).recipe;
+    let mut s = session(Platform::Gtk);
+    let own_id = crate::tools::OWN_BRUSH_FIRST;
+    let own = crate::tools::OwnBrush::from_recipe(DefaultBrushPreset::Paintbrush as u32, recipe.name.clone(), layer_core::recipe::SavedRecipe::try_from(&recipe).unwrap());
+    s.mutate_session(|m| { m.tools.brushes.insert(own_id, own); }).unwrap();
+    s.dispatch(UiAction::SelectBrush { id: own_id }).unwrap();
+    s.dispatch(UiAction::BrushSettings { action: A::Open }).unwrap();
+    let colors = |s: &UiSession<Recorder>| s.engine.configured_brush().color_dynamics;
+
+    s.dispatch(UiAction::SetToolSetting { id: "stamp_secondary_jitter".into(), value: 0.0 }).unwrap();
+    s.dispatch(UiAction::BrushSettings { action: A::UpdateDefault }).unwrap();
+    s.dispatch(UiAction::SetToolSetting { id: "stamp_secondary_jitter".into(), value: 0.4 }).unwrap();
+    assert_eq!((colors(&s).stamp_secondary_jitter, colors(&s).classic_second_color_mix), (0.4, true));
+    s.dispatch(UiAction::BrushSettings { action: A::ResetAll }).unwrap();
+    assert_eq!((colors(&s).stamp_secondary_jitter, colors(&s).classic_second_color_mix), (0.0, true));
+    s.dispatch(UiAction::BrushSettings { action: A::Duplicate }).unwrap();
+    assert!(s.state.brush.preset != own_id && colors(&s).classic_second_color_mix);
+    s.dispatch(UiAction::BrushSettings { action: A::SetType { brush_type: BrushType::Ink } }).unwrap();
+    assert!(!colors(&s).classic_second_color_mix);
+}

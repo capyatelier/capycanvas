@@ -565,6 +565,9 @@ pub const SETTINGS: &[(&str, &[Setting])] = &[
             .per_print(Target::Lightness).main_only(MainOnly::Color).needs(&[PAINTS]),
         share("second_color_mix", S | I | D | C, 0.0, Slot, "How much of the second color is mixed into the paint.")
             .per_print(Target::SecondaryColor).main_only(MainOnly::Color).needs(&[PAINTS]),
+        switch("classic_second_color_mix", S, false, Switch(|b| &mut b.color_dynamics.classic_second_color_mix),
+            "Mixes the main and second colors by their RGB numbers in the drawing's color space, as older apps do, instead of like colored light.")
+            .main_only(MainOnly::Color).needs(&[PAINTS]).since(2),
         choice("secondary_color_source", S | I | D | C | P, "color_panel", words!(b => b.color_dynamics.secondary_color_source, SecondColorSource { "color_panel" ColorPanel, "brush" Brush }),
             "Takes the second color from the Color panel or from the brush itself.")
             .main_only(MainOnly::Color)

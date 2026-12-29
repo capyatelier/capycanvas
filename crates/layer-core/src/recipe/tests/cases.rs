@@ -156,11 +156,13 @@ fn the_second_brush_refuses_what_belongs_to_the_main_one() {
     let mut pair: Json = serde_json::from_str(&recipe_text("examples/pair")).unwrap();
     for setting in table::settings().filter_map(|s| s.on(Engine::Stamp)) {
         let Some(reason) = setting.main_only else { continue };
+        pair["version"] = json!(setting.version);
         pair["parts"][1]["settings"][setting.id] = json!(1);
         let expected = format!("$.parts[1].settings.{}: is set on the main brush only: {}", setting.id, reason.why());
         assert!(mistakes(&pair).contains(&expected), "{expected}");
         pair["parts"][1]["settings"].as_object_mut().unwrap().remove(setting.id);
     }
+    pair["version"] = json!(1);
     pair["parts"][1]["combine"] = json!("linear_height");
     assert_eq!(mistakes(&pair), ["$.parts[1].combine: \"linear_height\" is not one of the words here"]);
     pair["parts"][1]["combine"] = json!("wash");
@@ -404,5 +406,34 @@ fn the_four_hand_pair_fixtures_read_write_and_compile_cleanly() {
         let second = compiled.brush.second_brush.as_ref().expect(name);
         assert!(second.join.is_active(), "{name}");
         assert_ne!(second.brush.seed, compiled.brush.seed, "{name}");
+    }
+}
+
+#[test]
+fn classic_second_color_mix_is_a_version_2_stamp_word_that_edits_keep() {
+    let convert = |b: &BrushSnapshot| from_snapshot(b, &"0".repeat(32), "Grass", Tool::Brush, &|a| a.0.to_string()).recipe;
+    let mut brush = crate::default_brush(crate::DefaultBrushPreset::Paintbrush);
+    brush.color_dynamics.stamp_secondary_jitter = 0.15;
+    let plain: Json = serde_json::from_str(&write(&convert(&brush))).unwrap();
+    assert_eq!(plain["version"], json!(1));
+    assert!(plain["parts"][0]["settings"].get("classic_second_color_mix").is_none());
+
+    brush.color_dynamics.classic_second_color_mix = true;
+    let recipe = convert(&brush);
+    let mut written: Json = serde_json::from_str(&write(&recipe)).unwrap();
+    assert_eq!((&written["version"], &written["parts"][0]["settings"]["classic_second_color_mix"]), (&json!(2), &json!(true)));
+    let compiled = compile(&opened(&written.to_string()), &|_, name| Some(name.into())).unwrap().brush;
+    assert!(compiled.color_dynamics.classic_second_color_mix);
+
+    let mut edited = compiled.clone();
+    edited.diameter = 48.0;
+    edited.color_dynamics.stamp_secondary_jitter = 0.0;
+    let kept = updated(&recipe, &compiled, &edited, &|a| a.0.to_string()).recipe;
+    assert_eq!(kept.main.settings.get("classic_second_color_mix"), Some(&Value::Switch(true)));
+
+    written["version"] = json!(1);
+    assert!(matches!(read(written.to_string().as_bytes()), Reading::Mistakes(_)));
+    for engine in Engine::ALL.iter().filter(|engine| **engine != Engine::Stamp) {
+        assert!(table::setting_on(*engine, "classic_second_color_mix").is_none(), "{engine:?}");
     }
 }
