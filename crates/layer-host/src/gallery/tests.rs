@@ -129,28 +129,39 @@ impl MemoryStore {
     }
 }
 
+pub(super) fn check_over(over: Over<'_>, existing: Option<&[u8]>, rel: &str) -> Result<(), GalleryBackendError> {
+    match (over, existing) {
+        (Over::Exactly(_), None) => Err(GalleryBackendError::NotFound(rel.to_owned())),
+        (Over::Exactly(seen), Some(bytes)) if DestinationFingerprint::read(bytes).unwrap() == *seen => Ok(()),
+        (Over::Nothing | Over::Exactly(_), Some(_)) => Err(GalleryBackendError::AlreadyExists(rel.to_owned())),
+        (Over::Nothing, None) | (Over::Anything, _) => Ok(()),
+    }
+}
+
 impl SaveStore for MemoryStore {
     fn existing_stems<'a>(&'a self, folder: &'a FolderId, rel_dir: &'a str) -> GalleryFuture<'a, Result<Vec<String>, GalleryBackendError>> {
         Box::pin(async move { Ok(stems_from_entries(self.list(folder, rel_dir).await?)) })
     }
 
-    fn commit_staged<'a>(&'a self, folder: &'a FolderId, rel: &'a str, no_replace: bool, staged: &'a mut StagedStoreWrite) -> GalleryFuture<'a, Result<StoreWriteMeta, GalleryBackendError>> {
+    fn commit_staged<'a>(&'a self, folder: &'a FolderId, rel: &'a str, over: Over<'a>, staged: &'a mut StagedStoreWrite) -> GalleryFuture<'a, Result<StoreWriteMeta, GalleryBackendError>> {
         let StagedStoreWrite::Bytes(bytes_slice, fp) = staged else {
             return ready(Err(GalleryBackendError::Io("Staged bytes unavailable".into())));
         };
         let (bytes_vec, fingerprint) = (bytes_slice.clone(), fp.clone());
         let mut guard = self.data.lock().unwrap();
-        if no_replace { self.fire_before_commit(&mut guard); }
+        self.fire_before_commit(&mut guard);
         let Some(fd) = guard.get_mut(folder) else { return ready(Err(GalleryBackendError::Unreachable("missing".into()))) };
         if self.find_dir(fd, rel).is_some() { return ready(Err(GalleryBackendError::Io("Is a directory".into()))); }
-        if no_replace && self.find_file(fd, rel).is_some() {
-            return ready(Err(GalleryBackendError::AlreadyExists(rel.to_owned())));
+        let old = self.find_file(fd, rel);
+        if let Err(refused) = check_over(over, old.as_ref().map(|old| fd.files[old].bytes.as_slice()), rel) {
+            return ready(Err(refused));
         }
         let len = bytes_vec.len() as u64;
-        if let Some(old) = self.find_file(fd, rel) && old != rel { fd.files.remove(&old); }
+        if let Some(old) = old && old != rel { fd.files.remove(&old); }
+        let modified_ms = if matches!(over, Over::Nothing) { 1_000 } else { 2_000 };
         let stored = self.tamper_next_write.lock().unwrap().take().unwrap_or(bytes_vec);
-        Self::put_file_in(&mut guard, folder, rel, stored, if no_replace { 1_000 } else { 2_000 });
-        ready(Ok(StoreWriteMeta { fingerprint, modified_ms: if no_replace { 1_000 } else { 2_000 }, bytes: len, local_path: None, actual_rel_path: None }))
+        Self::put_file_in(&mut guard, folder, rel, stored, modified_ms);
+        ready(Ok(StoreWriteMeta { fingerprint, modified_ms, bytes: len, local_path: None, actual_rel_path: None }))
     }
 
     fn observe_file<'a>(&'a self, folder: &'a FolderId, rel_path: &'a str, limit: Option<u64>) -> GalleryFuture<'a, FileObservation> {
@@ -1007,7 +1018,7 @@ fn persistent_thumb_store_survives_reload_enforces_lru_and_batches_recency_touch
         fn existing_stems<'a>(&'a self, _: &'a FolderId, _: &'a str) -> GalleryFuture<'a, Result<Vec<String>, GalleryBackendError>> {
             ready(Err(GalleryBackendError::ReadOnly("readonly".into())))
         }
-        fn commit_staged<'a>(&'a self, _: &'a FolderId, _: &'a str, _: bool, _: &'a mut StagedStoreWrite) -> GalleryFuture<'a, Result<StoreWriteMeta, GalleryBackendError>> {
+        fn commit_staged<'a>(&'a self, _: &'a FolderId, _: &'a str, _: Over<'a>, _: &'a mut StagedStoreWrite) -> GalleryFuture<'a, Result<StoreWriteMeta, GalleryBackendError>> {
             ready(Err(GalleryBackendError::ReadOnly("readonly".into())))
         }
         fn observe_file<'a>(&'a self, folder: &'a FolderId, rel_path: &'a str, limit: Option<u64>) -> GalleryFuture<'a, FileObservation> {
@@ -2298,8 +2309,8 @@ fn save_target_flatpak_single_file_dir_refuses_beside_without_publishing() {
         fn existing_stems<'a>(&'a self, _: &'a FolderId, _: &'a str) -> GalleryFuture<'a, Result<Vec<String>, GalleryBackendError>> {
             ready(Err(GalleryBackendError::CannotCreateBeside("single file".into())))
         }
-        fn commit_staged<'a>(&'a self, f: &'a FolderId, p: &'a str, n: bool, s: &'a mut StagedStoreWrite) -> GalleryFuture<'a, Result<StoreWriteMeta, GalleryBackendError>> {
-            self.0.commit_staged(f, p, n, s)
+        fn commit_staged<'a>(&'a self, f: &'a FolderId, p: &'a str, over: Over<'a>, s: &'a mut StagedStoreWrite) -> GalleryFuture<'a, Result<StoreWriteMeta, GalleryBackendError>> {
+            self.0.commit_staged(f, p, over, s)
         }
         fn observe_file<'a>(&'a self, f: &'a FolderId, p: &'a str, l: Option<u64>) -> GalleryFuture<'a, FileObservation> {
             self.0.observe_file(f, p, l)
@@ -2315,6 +2326,36 @@ fn save_target_flatpak_single_file_dir_refuses_beside_without_publishing() {
     assert!(matches!(res, Err(GalleryBackendError::CannotCreateBeside(_))), "expected CannotCreateBeside, got {res:?}");
     assert_eq!(store.0.read_bytes(&folder, "Art.capy").as_deref(), Some(&b"rival"[..]));
     assert_eq!(block(store.0.list(&folder, "")).unwrap().len(), 1);
+}
+
+fn save_with_a_change_after_the_look(store: &MemoryStore, change: BeforeCommitHook) -> Result<(String, StoreWriteMeta, Option<String>), GalleryBackendError> {
+    let folder = FolderId::primary();
+    let print = |bytes: &[u8]| DestinationFingerprint::read(bytes).unwrap();
+    store.put_file(&folder, "Sketch.capy", b"original".to_vec(), 1_000);
+    store.inject_before_commit(change);
+    let staged = StagedStoreWrite::Bytes(b"ours".to_vec(), print(b"ours"));
+    block(save_staged(store, &folder, "Sketch.capy", &Expected::Known(vec![print(b"original")]), "Linux", Ok(staged)))
+}
+
+#[test]
+fn save_target_changed_between_the_look_and_the_write_stays_and_ours_goes_beside() {
+    let (store, folder) = (MemoryStore::new(false, false), FolderId::primary());
+    let (path, _, copy) = save_with_a_change_after_the_look(&store, Box::new(|data| {
+        MemoryStore::put_file_in(data, &FolderId::primary(), "Sketch.capy", b"theirs".to_vec(), 2_500);
+    })).unwrap();
+    assert_eq!((path.as_str(), copy.as_deref()), ("Sketch (Linux).capy", Some("Sketch (Linux)")));
+    assert_eq!(store.read_bytes(&folder, "Sketch.capy").as_deref(), Some(&b"theirs"[..]));
+    assert_eq!(store.read_bytes(&folder, &path).as_deref(), Some(&b"ours"[..]));
+}
+
+#[test]
+fn save_target_deleted_between_the_look_and_the_write_is_not_created_again() {
+    let store = MemoryStore::new(false, false);
+    let saved = save_with_a_change_after_the_look(&store, Box::new(|data| {
+        data.get_mut(&FolderId::primary()).unwrap().files.clear();
+    }));
+    assert!(matches!(saved, Err(GalleryBackendError::NotFound(_))), "expected NotFound, got {saved:?}");
+    assert!(store.is_empty_folder(&FolderId::primary()));
 }
 
 #[test]

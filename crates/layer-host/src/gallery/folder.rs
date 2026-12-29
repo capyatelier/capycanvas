@@ -2,7 +2,7 @@ use super::thumb_cache::{MemoryThumbStore, ThumbCacheWrite, ThumbnailCache};
 use super::{
     BeforePublishFn, CachedThumbnail, GalleryBackend, GalleryBackendError, GalleryDecodedThumb, GalleryFuture,
     GalleryListing, GalleryListingEntry, GallerySaveResult, GalleryStageTarget, GalleryStore,
-    ImageThumbSource, LocalFiles, OpenedGalleryFile, PackageWriter, SaveStore, StagedGalleryFile, StagedStoreWrite, StoreEntry, StoreFolder, StoreRead, StoreWriteMeta,
+    ImageThumbSource, LocalFiles, OpenedGalleryFile, Over, PackageWriter, SaveStore, StagedGalleryFile, StagedStoreWrite, StoreEntry, StoreFolder, StoreRead, StoreWriteMeta,
     ThumbImage, ThumbMeta, ThumbRead, ThumbnailRead, WriteFn, capy_stem, cloud_state_allows_read, join_rel, premultiply_rgba, split_rel,
 };
 use layer_core::{PortableId, ProjectLimits};
@@ -66,34 +66,34 @@ pub async fn save_staged<S: SaveStore + ?Sized>(
     };
     let (parent_dir, file_name) = split_rel(rel_path);
     let stem = Some(layer_ui::gallery::capy_file_stem(file_name)).filter(|s| !s.is_empty()).unwrap_or("Drawing");
-    #[derive(Clone, Copy)]
-    enum Action { Create, Replace, Beside }
-    let action = match expected {
-        Expected::New => Action::Create,
-        Expected::Known(known) => match before_write(known, &store.observe_file(folder, rel_path, Some(observe_limit(known))).await) {
-            SaveTargetDecision::Replace => Action::Replace,
-            SaveTargetDecision::Beside => Action::Beside,
-            SaveTargetDecision::Gone => return Err(GalleryBackendError::NotFound(rel_path.to_owned())),
-            SaveTargetDecision::Keep => return Err(GalleryBackendError::Unreachable("Drawings folder can't be reached".into())),
-        },
+    let observed;
+    let over = match expected {
+        Expected::New => Some(Over::Nothing),
+        Expected::Known(known) => {
+            observed = store.observe_file(folder, rel_path, Some(observe_limit(known))).await;
+            match before_write(known, &observed) {
+                SaveTargetDecision::Replace(seen) => Some(Over::Exactly(seen)),
+                SaveTargetDecision::Beside => None,
+                SaveTargetDecision::Gone => return Err(GalleryBackendError::NotFound(rel_path.to_owned())),
+                SaveTargetDecision::Keep => return Err(GalleryBackendError::Unreachable("Drawings folder can't be reached".into())),
+            }
+        }
     };
-    let mut staged = match (staged, action) {
-        (Ok(staged), _) => staged,
-        (Err(err), Action::Beside) => return Err(GalleryBackendError::CannotCreateBeside(err.to_string())),
-        (Err(err), _) => return Err(err),
+    let mut staged = match staged {
+        Err(err) if over.is_none() => return Err(GalleryBackendError::CannotCreateBeside(err.to_string())),
+        staged => staged?,
     };
     let intended = staged.fingerprint().clone();
-    let (final_rel, conflict_copy, mut meta) = match action {
-        Action::Create => match store.commit_staged(folder, rel_path, true, &mut staged).await {
-            Ok(meta) => (meta.actual_rel_path.clone().unwrap_or_else(|| rel_path.to_owned()), None, meta),
-            Err(GalleryBackendError::AlreadyExists(_)) => commit_staged_beside(store, folder, parent_dir, stem, device_name, &mut staged).await?,
-            Err(err) => return Err(err),
+    let committed = match over {
+        Some(over) => match store.commit_staged(folder, rel_path, over, &mut staged).await {
+            Err(GalleryBackendError::AlreadyExists(_)) => None,
+            committed => Some(committed?),
         },
-        Action::Replace => {
-            let meta = store.commit_staged(folder, rel_path, false, &mut staged).await?;
-            (meta.actual_rel_path.clone().unwrap_or_else(|| rel_path.to_owned()), None, meta)
-        }
-        Action::Beside => commit_staged_beside(store, folder, parent_dir, stem, device_name, &mut staged).await?,
+        None => None,
+    };
+    let (final_rel, conflict_copy, mut meta) = match committed {
+        Some(meta) => (meta.actual_rel_path.clone().unwrap_or_else(|| rel_path.to_owned()), None, meta),
+        None => commit_staged_beside(store, folder, parent_dir, stem, device_name, &mut staged).await?,
     };
     drop(staged);
     if !verified_write(&intended, &store.observe_file(folder, &final_rel, Some(intended.bytes.saturating_add(1))).await) {
@@ -126,7 +126,7 @@ async fn commit_staged_unique<S: SaveStore + ?Sized>(
         let refs: Vec<&str> = existing.iter().map(String::as_str).collect();
         let chosen = pick(&refs);
         let rel = join_rel(dir, &format!("{chosen}.{CAPY_EXT}"));
-        match store.commit_staged(folder, &rel, true, staged).await {
+        match store.commit_staged(folder, &rel, Over::Nothing, staged).await {
             Ok(meta) => {
                 let final_rel = meta.actual_rel_path.clone().unwrap_or(rel);
                 let final_name = capy_stem(split_rel(&final_rel).1).map(str::to_owned).unwrap_or(chosen);

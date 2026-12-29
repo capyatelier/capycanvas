@@ -2,7 +2,7 @@ use super::folder::FolderGallery;
 use super::native::{FsStore, GalleryFolderRoot};
 use super::thumb_cache::ThumbnailCache;
 use super::{
-    GalleryBackendError, GalleryFuture, GalleryStore, OpenedGalleryFile, SaveStore, StagedStoreWrite, StoreEntry, StoreFolder,
+    GalleryBackendError, GalleryFuture, GalleryStore, OpenedGalleryFile, Over, SaveStore, StagedStoreWrite, StoreEntry, StoreFolder,
     StoreRead, StoreWriteMeta, WriteFn, capy_stem, flat_entries_in_dir, join_rel, ready, split_rel, stems_from_entries,
 };
 use layer_core::atomic_file::StagedFile;
@@ -512,13 +512,13 @@ impl<B: AndroidGalleryBridge + 'static> SaveStore for SafStore<B> {
         Box::pin(async move { Ok(stems_from_entries(self.list(folder, rel_dir).await?)) })
     }
 
-    fn commit_staged<'a>(&'a self, folder: &'a FolderId, rel_path: &'a str, no_replace: bool, staged: &'a mut StagedStoreWrite) -> GalleryFuture<'a, Result<StoreWriteMeta, GalleryBackendError>> {
-        if Self::is_fallback(folder) { self.notify_external_change(); return self.fallback.commit_staged(folder, rel_path, no_replace, staged); }
+    fn commit_staged<'a>(&'a self, folder: &'a FolderId, rel_path: &'a str, over: Over<'a>, staged: &'a mut StagedStoreWrite) -> GalleryFuture<'a, Result<StoreWriteMeta, GalleryBackendError>> {
+        if Self::is_fallback(folder) { self.notify_external_change(); return self.fallback.commit_staged(folder, rel_path, over, staged); }
         ready((|| {
             let StagedStoreWrite::File(file, fp) = staged else {
                 return Err(GalleryBackendError::Io("Staged file unavailable".into()));
             };
-            self.commit_temp_file(folder, rel_path, file.path(), no_replace, fp.clone())
+            self.commit_temp_file(folder, rel_path, file.path(), matches!(over, Over::Nothing), fp.clone())
         })())
     }
 

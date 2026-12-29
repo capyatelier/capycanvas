@@ -18,16 +18,16 @@ pub enum Expected {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum SaveTargetDecision {
-    Replace,
+pub enum SaveTargetDecision<'a> {
+    Replace(&'a DestinationFingerprint),
     Beside,
     Gone,
     Keep,
 }
 
-pub fn before_write(known: &[DestinationFingerprint], observed: &FileObservation) -> SaveTargetDecision {
+pub fn before_write<'a>(known: &[DestinationFingerprint], observed: &'a FileObservation) -> SaveTargetDecision<'a> {
     match observed {
-        FileObservation::Present(actual) if known.iter().any(|fp| fp == actual) => SaveTargetDecision::Replace,
+        FileObservation::Present(actual) if known.contains(actual) => SaveTargetDecision::Replace(actual),
         FileObservation::Present(_) => SaveTargetDecision::Beside,
         FileObservation::Missing => SaveTargetDecision::Gone,
         FileObservation::Unreadable => SaveTargetDecision::Keep,
@@ -130,8 +130,8 @@ mod tests {
 
         let one = std::slice::from_ref(&a);
         let both = [a.clone(), attempted.clone()];
-        assert_eq!(before_write(one, &FileObservation::Present(a.clone())), SaveTargetDecision::Replace);
-        assert_eq!(before_write(&both, &FileObservation::Present(attempted.clone())), SaveTargetDecision::Replace);
+        assert_eq!(before_write(one, &FileObservation::Present(a.clone())), SaveTargetDecision::Replace(&a));
+        assert_eq!(before_write(&both, &FileObservation::Present(attempted.clone())), SaveTargetDecision::Replace(&attempted));
         assert_eq!(before_write(one, &FileObservation::Present(a_same_len.clone())), SaveTargetDecision::Beside);
         assert_eq!(before_write(&[], &FileObservation::Present(a.clone())), SaveTargetDecision::Beside);
         assert_eq!(before_write(one, &FileObservation::Missing), SaveTargetDecision::Gone);

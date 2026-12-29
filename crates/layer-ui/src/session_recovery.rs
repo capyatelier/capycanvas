@@ -788,7 +788,7 @@ pub(crate) mod tests {
             let mut protected=restore_observed(&stored,observed.clone());assert!(protected.state.document_file.modified);
             assert_eq!(protected.files.saved_checkpoint,saved);assert_eq!(protected.files.destination,Some(expected.clone()));
             let obs = observed.clone().map_or(crate::FileObservation::Missing, crate::FileObservation::Present);
-            assert_ne!(crate::before_write(&protected.known_destination_fingerprints(), &obs), crate::SaveTargetDecision::Replace);
+            assert!(!matches!(crate::before_write(&protected.known_destination_fingerprints(), &obs), crate::SaveTargetDecision::Replace(_)));
             protected.request_document_close().unwrap();let request=protected.state.requests.last().unwrap().id;
             protected.respond_document_close(request,CloseDecision::Cancel).unwrap();assert!(!protected.state.document_file.close_ready);
             layer(&mut protected,LayerAction::New{group:false,clipped:false});protected.frame(2,2).unwrap();

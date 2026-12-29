@@ -2556,7 +2556,7 @@ impl layer_host::gallery::SaveStore for HandleSaveStore<'_> {
     fn existing_stems<'a>(&'a self, _: &'a layer_ui::gallery::FolderId, _: &'a str) -> layer_host::gallery::GalleryFuture<'a, Result<Vec<String>, layer_host::gallery::GalleryBackendError>> {
         Box::pin(std::future::ready(Ok(Vec::new())))
     }
-    fn commit_staged<'a>(&'a self, _: &'a layer_ui::gallery::FolderId, rel_path: &'a str, _: bool, staged: &'a mut layer_host::gallery::StagedStoreWrite) -> layer_host::gallery::GalleryFuture<'a, Result<layer_host::gallery::StoreWriteMeta, layer_host::gallery::GalleryBackendError>> {
+    fn commit_staged<'a>(&'a self, _: &'a layer_ui::gallery::FolderId, rel_path: &'a str, _: layer_host::gallery::Over<'a>, staged: &'a mut layer_host::gallery::StagedStoreWrite) -> layer_host::gallery::GalleryFuture<'a, Result<layer_host::gallery::StoreWriteMeta, layer_host::gallery::GalleryBackendError>> {
         use layer_host::gallery::{GalleryBackendError as E, StoreWriteMeta};
         if rel_path != self.name { return Box::pin(std::future::ready(Err(E::CannotCreateBeside(String::new())))); }
         let (bytes, fp) = match staged.as_bytes_mut() {
@@ -3585,7 +3585,7 @@ mod tests {
             &AtomicBool::new(false),
         ));
         assert_eq!(observed, FileObservation::Unreadable);
-        assert_ne!(layer_ui::before_write(std::slice::from_ref(&fp), &observed), layer_ui::SaveTargetDecision::Replace);
+        assert!(!matches!(layer_ui::before_write(std::slice::from_ref(&fp), &observed), layer_ui::SaveTargetDecision::Replace(_)));
     }
 
     #[test]

@@ -1,7 +1,7 @@
 use super::folder::FolderGallery;
 use super::thumb_cache::ThumbnailCache;
 use super::{
-    GalleryBackendError, GalleryFuture, GalleryStore, LocalFiles, OpenedGalleryFile, SaveStore,
+    GalleryBackendError, GalleryFuture, GalleryStore, LocalFiles, OpenedGalleryFile, Over, SaveStore,
     StagedStoreWrite, StoreEntry, StoreFolder, StoreRead, StoreWriteMeta, WriteFn, ready, stem_from_name,
 };
 use layer_core::atomic_file::{
@@ -343,8 +343,8 @@ impl SaveStore for FsStore {
         }))
     }
 
-    fn commit_staged<'a>(&'a self, folder: &'a FolderId, rel_path: &'a str, no_replace: bool, staged: &'a mut StagedStoreWrite) -> GalleryFuture<'a, Result<StoreWriteMeta, GalleryBackendError>> {
-        ready(self.resolve_path(folder, rel_path).and_then(|path| self.commit_staged_sync(&path, rel_path, no_replace, staged)))
+    fn commit_staged<'a>(&'a self, folder: &'a FolderId, rel_path: &'a str, over: Over<'a>, staged: &'a mut StagedStoreWrite) -> GalleryFuture<'a, Result<StoreWriteMeta, GalleryBackendError>> {
+        ready(self.resolve_path(folder, rel_path).and_then(|path| self.commit_staged_sync(&path, rel_path, matches!(over, Over::Nothing), staged)))
     }
 
     fn observe_file<'a>(&'a self, folder: &'a FolderId, rel_path: &'a str, limit: Option<u64>) -> GalleryFuture<'a, FileObservation> {

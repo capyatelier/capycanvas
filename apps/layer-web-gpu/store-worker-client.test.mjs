@@ -579,9 +579,11 @@ test('two tabs racing gallery-write with the same expected fingerprint preserve 
     await assert.rejects(tabA(request('gallery-read',{path:'.recently-deleted/.meta.json'})),{name:'NotFoundError'});
     await assert.rejects(tabA(request('gallery-read',{path:'Missing.capy'})),{name:'NotFoundError'});
 
-    await tabA(request('gallery-write',{path:'Recreated.capy',no_replace:false,expected:fp1},[vB.slice()]));
-    const recreated=await tabA(request('gallery-read',{path:'Recreated.capy'}));
-    assert.equal(new TextDecoder().decode(recreated.buffers[0]),'capy-drawing-tab-b-edit');
+    for(const path of ['Deleted.capy','Deleted stack/Page.capy']) {
+      await assert.rejects(tabA(request('gallery-write',{path,no_replace:false,expected:fp1},[vB.slice()])),{name:'NotFoundError'});
+    }
+    const {entries}=await tabA(request('gallery-list'));
+    assert.deepEqual(Array.from(entries,entry=>entry.path),['.recently-deleted','Shared.capy']);
     assert.ok(broadcasts.length>=3);
   } finally {
     globalThis.Worker=originalWorker;

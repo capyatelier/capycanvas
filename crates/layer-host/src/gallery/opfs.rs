@@ -97,7 +97,7 @@ mod wasm {
         MAX_CACHE_FILE_BYTES, StoredThumbEntry, ThumbCacheStore, ThumbnailCache,
     };
     use crate::gallery::{
-        GalleryBackendError, GalleryFuture, GalleryStore, OpenedGalleryFile, SaveStore, StagedStoreWrite, StoreEntry,
+        GalleryBackendError, GalleryFuture, GalleryStore, OpenedGalleryFile, Over, SaveStore, StagedStoreWrite, StoreEntry,
         StoreFolder, StoreRead, StoreWriteMeta, WriteFn, flat_entries_in_dir, ready, split_rel, stems_from_entries,
     };
     use layer_ui::gallery::{
@@ -206,8 +206,11 @@ mod wasm {
             Ok((array.to_vec(), modified_ms))
         }
 
-        async fn write_raw(&self, folder: &FolderId, dir_key: Option<&str>, path: &str, bytes: &[u8], no_replace: bool) -> Result<RawWriteReply, GalleryBackendError> {
-            let mut meta = json!({ "path": path, "no_replace": no_replace });
+        async fn write_raw(&self, folder: &FolderId, dir_key: Option<&str>, path: &str, bytes: &[u8], over: Over<'_>) -> Result<RawWriteReply, GalleryBackendError> {
+            let mut meta = json!({ "path": path, "no_replace": matches!(over, Over::Nothing) });
+            if let Over::Exactly(seen) = over {
+                meta["expected"] = json!(seen);
+            }
             if let Some(key) = dir_key {
                 meta["dir_key"] = json!(key);
             }
@@ -239,11 +242,11 @@ mod wasm {
             Box::pin(async move { Ok(stems_from_entries(self.list(folder, rel_dir).await?)) })
         }
 
-        fn commit_staged<'a>(&'a self, folder: &'a FolderId, rel_path: &'a str, no_replace: bool, staged: &'a mut StagedStoreWrite) -> GalleryFuture<'a, Result<StoreWriteMeta, GalleryBackendError>> {
+        fn commit_staged<'a>(&'a self, folder: &'a FolderId, rel_path: &'a str, over: Over<'a>, staged: &'a mut StagedStoreWrite) -> GalleryFuture<'a, Result<StoreWriteMeta, GalleryBackendError>> {
             Box::pin(async move {
                 let (bytes, fp) = staged.as_bytes_mut()?;
                 let dir_key = self.resolve_dir_key(folder)?;
-                let reply = self.write_raw(folder, dir_key.as_deref(), rel_path, bytes, no_replace).await?;
+                let reply = self.write_raw(folder, dir_key.as_deref(), rel_path, bytes, over).await?;
                 Ok(StoreWriteMeta { fingerprint: fp.clone(), modified_ms: reply.modified_ms, bytes: reply.size, local_path: None, actual_rel_path: None })
             })
         }
@@ -561,8 +564,9 @@ mod wasm {
 mod tests {
     use super::*;
     use crate::gallery::folder::FolderGallery;
+    use crate::gallery::tests::check_over;
     use crate::gallery::{
-        GalleryBackend, GalleryFuture, GalleryStore, OpenedGalleryFile, SaveStore, StagedStoreWrite, StoreEntry, StoreFolder,
+        GalleryBackend, GalleryFuture, GalleryStore, OpenedGalleryFile, Over, SaveStore, StagedStoreWrite, StoreEntry, StoreFolder,
         StoreRead, StoreWriteMeta, WriteFn, default_observe_file, flat_entries_in_dir, ready, split_rel, stems_from_entries,
     };
     use layer_ui::gallery::{
@@ -687,7 +691,7 @@ mod tests {
             Box::pin(async move { Ok(stems_from_entries(self.list(folder, rel_dir).await?)) })
         }
 
-        fn commit_staged<'a>(&'a self, _folder: &'a FolderId, rel_path: &'a str, no_replace: bool, staged: &'a mut StagedStoreWrite) -> GalleryFuture<'a, Result<StoreWriteMeta, GalleryBackendError>> {
+        fn commit_staged<'a>(&'a self, _folder: &'a FolderId, rel_path: &'a str, over: Over<'a>, staged: &'a mut StagedStoreWrite) -> GalleryFuture<'a, Result<StoreWriteMeta, GalleryBackendError>> {
             Box::pin(async move {
                 let StagedStoreWrite::Bytes(bytes, fp) = staged else {
                     return Err(GalleryBackendError::Io("Staged bytes unavailable".into()));
@@ -695,9 +699,9 @@ mod tests {
                 let (bytes, fingerprint) = (bytes.clone(), fp.clone());
                 yield_once().await;
                 let mut guard = self.state.lock().unwrap();
-                if no_replace && guard.files.contains_key(rel_path) {
+                if let Err(refused) = check_over(over, guard.files.get(rel_path).map(|(bytes, _)| bytes.as_slice()), rel_path) {
                     guard.scan_cache = None;
-                    return Err(map_opfs_error(Some("AlreadyExistsError"), "Gallery entry already exists".into(), rel_path));
+                    return Err(refused);
                 }
                 guard.next_ms += 10;
                 let modified_ms = guard.next_ms;

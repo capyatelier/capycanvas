@@ -15070,8 +15070,8 @@ mod tests {
             fn existing_stems<'a>(&'a self, folder: &'a FolderId, rel_dir: &'a str) -> GalleryFuture<'a, Result<Vec<String>, GalleryBackendError>> {
                 self.inner.existing_stems(folder, rel_dir)
             }
-            fn commit_staged<'a>(&'a self, folder: &'a FolderId, rel_path: &'a str, no_replace: bool, staged: &'a mut layer_host::gallery::StagedStoreWrite) -> GalleryFuture<'a, Result<StoreWriteMeta, GalleryBackendError>> {
-                self.inner.commit_staged(folder, rel_path, no_replace, staged)
+            fn commit_staged<'a>(&'a self, folder: &'a FolderId, rel_path: &'a str, over: layer_host::gallery::Over<'a>, staged: &'a mut layer_host::gallery::StagedStoreWrite) -> GalleryFuture<'a, Result<StoreWriteMeta, GalleryBackendError>> {
+                self.inner.commit_staged(folder, rel_path, over, staged)
             }
             fn observe_file<'a>(&'a self, folder: &'a FolderId, rel_path: &'a str, limit: Option<u64>) -> GalleryFuture<'a, layer_ui::FileObservation> {
                 self.inner.observe_file(folder, rel_path, limit)
@@ -15351,8 +15351,8 @@ mod tests {
         fn existing_stems<'a>(&'a self, folder: &'a FolderId, rel_dir: &'a str) -> layer_host::gallery::GalleryFuture<'a, Result<Vec<String>, GalleryBackendError>> {
             self.inner.existing_stems(folder, rel_dir)
         }
-        fn commit_staged<'a>(&'a self, folder: &'a FolderId, rel_path: &'a str, no_replace: bool, staged: &'a mut layer_host::gallery::StagedStoreWrite) -> layer_host::gallery::GalleryFuture<'a, Result<layer_host::gallery::StoreWriteMeta, GalleryBackendError>> {
-            self.inner.commit_staged(folder, rel_path, no_replace, staged)
+        fn commit_staged<'a>(&'a self, folder: &'a FolderId, rel_path: &'a str, over: layer_host::gallery::Over<'a>, staged: &'a mut layer_host::gallery::StagedStoreWrite) -> layer_host::gallery::GalleryFuture<'a, Result<layer_host::gallery::StoreWriteMeta, GalleryBackendError>> {
+            self.inner.commit_staged(folder, rel_path, over, staged)
         }
         fn observe_file<'a>(&'a self, folder: &'a FolderId, rel_path: &'a str, limit: Option<u64>) -> layer_host::gallery::GalleryFuture<'a, layer_ui::FileObservation> {
             self.inner.observe_file(folder, rel_path, limit)

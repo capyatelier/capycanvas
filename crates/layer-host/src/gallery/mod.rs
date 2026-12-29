@@ -628,9 +628,16 @@ impl StagedStoreWrite {
     }
 }
 
+#[derive(Clone, Copy, Debug)]
+pub enum Over<'a> {
+    Nothing,
+    Exactly(&'a DestinationFingerprint),
+    Anything,
+}
+
 pub trait SaveStore: GalleryThread {
     fn existing_stems<'a>(&'a self, folder: &'a FolderId, rel_dir: &'a str) -> GalleryFuture<'a, Result<Vec<String>, GalleryBackendError>>;
-    fn commit_staged<'a>(&'a self, folder: &'a FolderId, rel_path: &'a str, no_replace: bool, staged: &'a mut StagedStoreWrite) -> GalleryFuture<'a, Result<StoreWriteMeta, GalleryBackendError>>;
+    fn commit_staged<'a>(&'a self, folder: &'a FolderId, rel_path: &'a str, over: Over<'a>, staged: &'a mut StagedStoreWrite) -> GalleryFuture<'a, Result<StoreWriteMeta, GalleryBackendError>>;
     fn observe_file<'a>(&'a self, folder: &'a FolderId, rel_path: &'a str, limit: Option<u64>) -> GalleryFuture<'a, FileObservation>;
 }
 
@@ -651,14 +658,14 @@ pub trait GalleryStore: SaveStore {
     fn write_new<'a>(&'a self, folder: &'a FolderId, rel_path: &'a str, write: WriteFn<'a>) -> GalleryFuture<'a, Result<StoreWriteMeta, GalleryBackendError>> {
         Box::pin(async move {
             let mut staged = self.stage_write(folder, split_rel(rel_path).0, true, write).await?;
-            self.commit_staged(folder, rel_path, true, &mut staged).await
+            self.commit_staged(folder, rel_path, Over::Nothing, &mut staged).await
         })
     }
     fn write_metadata<'a>(&'a self, folder: &'a FolderId, rel_path: &'a str, bytes: &'a [u8]) -> GalleryFuture<'a, Result<(), GalleryBackendError>> {
         Box::pin(async move {
             let mut writer = |out: &mut dyn Write| out.write_all(bytes).map_err(|e| e.to_string());
             let mut staged = self.stage_write(folder, split_rel(rel_path).0, true, &mut writer).await?;
-            self.commit_staged(folder, rel_path, false, &mut staged).await.map(|_| ())
+            self.commit_staged(folder, rel_path, Over::Anything, &mut staged).await.map(|_| ())
         })
     }
     fn rename_no_replace<'a>(&'a self, folder: &'a FolderId, from_rel: &'a str, to_rel: &'a str) -> GalleryFuture<'a, Result<(), GalleryBackendError>>;

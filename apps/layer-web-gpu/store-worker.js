@@ -105,9 +105,17 @@ async function writeSyncOrWritable(handle,bytes,allowSync=true) {
   try {await writable.write(bytes);await writable.close();}
   catch(error){try{await writable.abort();}catch{}throw error;}
 }
-async function galleryWriteAtomic(name,bytes,noReplace=false,dirKey=null) {
-  const [dir,leaf]=await galleryParent(name,true,dirKey);
+async function sha256Hex(bytes) {
+  const digest=new Uint8Array(await crypto.subtle.digest('SHA-256',bytes));
+  return Array.from(digest,byte=>byte.toString(16).padStart(2,'0')).join('');
+}
+async function galleryWriteAtomic(name,bytes,noReplace=false,expected=null,dirKey=null) {
+  const [dir,leaf]=await galleryParent(name,!expected,dirKey);
   if(noReplace&&await galleryExists(dir,leaf))throw Object.assign(Error('Gallery entry already exists'),{name:'AlreadyExistsError'});
+  if(expected) {
+    const current=await (await dir.getFileHandle(leaf)).getFile();
+    if(current.size!==expected.bytes||await sha256Hex(await current.arrayBuffer())!==expected.sha256)throw Object.assign(Error('Gallery entry changed'),{name:'ConflictError'});
+  }
   if(dirKey) {
     const existed=Boolean(await galleryExists(dir,leaf));
     const targetHandle=await dir.getFileHandle(leaf,{create:true});
@@ -305,7 +313,7 @@ async function execute(request,owner,accepted) {
     }
     case 'gallery-write': {
       const bytes=buffers[0]??new Uint8Array(0);
-      return galleryWriteAtomic(meta.path,bytes,Boolean(meta.no_replace),meta.dir_key??null);
+      return galleryWriteAtomic(meta.path,bytes,Boolean(meta.no_replace),meta.expected??null,meta.dir_key??null);
     }
     case 'gallery-rename': {
       const dirKey=meta.dir_key??null;
