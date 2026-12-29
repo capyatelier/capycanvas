@@ -130,15 +130,15 @@ pub(super) struct MaskRenderer {
     tier: Arc<crate::residency::Tier>,
 }
 pub(super) struct Pipelines {
-    pub(super) brush: [Deferred<wgpu::RenderPipeline>; 4],
+    pub(super) brush: [Deferred<wgpu::RenderPipeline>; 6],
     pub(super) initialize: Deferred<wgpu::RenderPipeline>,
     init_layout: crate::bindings::Layout,
     empty_selection: wgpu::Buffer,
 }
 impl MaskRenderer {
     pub(super) fn brush_index(style: &layer_render::DabStyle) -> usize {
-        usize::from(style.contact.is_some_and(|c| c.dry.is_some())) * 2
-            + usize::from(style.mode == DabMode::Erase)
+        let shape = if style.hard_contact() { 2 } else { usize::from(style.contact.is_some_and(|c| c.dry.is_some())) };
+        shape * 2 + usize::from(style.mode == DabMode::Erase)
     }
     pub fn from_pipelines(pipelines: Arc<Pipelines>, tier: &Arc<crate::residency::Tier>) -> Self {
         Self { definitions: BTreeMap::new(), pages: BTreeMap::new(), command_pages: BTreeMap::new(),
@@ -172,7 +172,8 @@ impl Pipelines {
             bind_group_layouts: &[Some(style), Some(target)],
             immediate_size: 0,
         });
-        let contact_shader = advanced_brush_shader(device);
+        let relief_shader = advanced_brush_shader(device);
+        let hard_shader = Deferred::wgsl(device, "hard contact mask brush", dry_material::hard_mask_source());
         let contact = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("mask relief contact layout"),
             bind_group_layouts: &[Some(style), Some(target), Some(advanced_texture)],
@@ -192,7 +193,7 @@ impl Pipelines {
                 device.for_recipe(),
                 analytic.clone(),
                 contact.clone(),
-                if i < 2 { shader.clone() } else { contact_shader.clone() },
+                [&shader, &relief_shader, &hard_shader][i / 2].clone(),
             );
             Deferred::pipeline(move |mode| {
                 brush_pipeline_format_recipe(
@@ -200,7 +201,7 @@ impl Pipelines {
                     &device,
                     if i < 2 { &analytic } else { &contact },
                     &shader,
-                    if i < 2 { "analytic_fragment" } else { "coverage_fragment" },
+                    ["analytic_fragment", "coverage_fragment", "contact_fragment"][i / 2],
                     wgpu::BlendState {
                         color: blend,
                         alpha: blend,
@@ -640,8 +641,8 @@ impl WgpuRasterizer {
                 let result=(|| {
                 let write=if predicted {page.revise(&version,&receipt)?}else {page.write(&intent,&receipt)?};
                 let pixels=write.value();
-                let dry = batch.style.contact.is_some_and(|c| c.dry.is_some());
-                let pipeline = &self.layer_masks.brush[MaskRenderer::brush_index(&batch.style)];
+                let brush = MaskRenderer::brush_index(&batch.style);
+                let pipeline = &self.layer_masks.brush[brush];
                 let source = self.device.portable_blend().then(|| self.portable_blend.source(&self.device,&pixels.view,wgpu::TextureFormat::Rgba32Float));
                 let count = if source.is_some() { batch.dab_count } else { 1 };
                 for dab in 0..count {
@@ -665,7 +666,7 @@ impl WgpuRasterizer {
                     self.paint_target_binding(&batch.style),
                     &[self.layer_target_offset(batch.target, coordinate)],
                 );
-                if dry {
+                if brush >= 2 {
                     let key = Self::texture_set_key(&batch.style);
                     pass.set_bind_group(2, &self.texture_sets.iter().find(|s| s.key == key)
                         .expect("mask contact textures are prepared before encoding").bind_group, &[]);

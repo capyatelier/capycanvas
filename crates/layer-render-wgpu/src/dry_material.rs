@@ -32,6 +32,8 @@ pub(super) fn display_set(coordinate: [u32; 2], sets: usize) -> usize {
     (coordinate[0] as usize % 4 + 4 * (coordinate[1] as usize % 2)) % sets
 }
 pub(super) const RECTANGULAR: u32 = 1 << 18;
+pub(super) const HARD: u32 = 1 << 19;
+const UNBROKEN_RADIUS: f32 = 0.75;
 pub(super) const AGGREGATE: u32 = 8192;
 pub(super) const FINE_TIP: u32 = 16384;
 pub(super) const COMPLETION: u32 = 65536;
@@ -121,7 +123,9 @@ fn coverage_source_with_relief(flags: u32, allow_relief: bool) -> Cow<'static, s
 }
 
 pub(super) fn specialize_contact(source: Cow<'static,str>, flags:u32)->Cow<'static,str> {
-    if flags==u32::MAX {return source;}
+    let hard = flags != u32::MAX && flags & HARD != 0;
+    let source = source.replace("override CONTACT_HARD: bool = false;", &format!("const CONTACT_HARD: bool = {hard};"));
+    if matches!(flags, u32::MAX | HARD) {return source.into();}
     source.replace("override CONTACT_FLAGS: u32 = 4294967295u;",
         &format!("const CONTACT_FLAGS: u32 = {flags}u;")).into()
 }
@@ -130,8 +134,16 @@ pub(super) fn specialize_copies(source: Cow<'static, str>, copies: bool) -> Cow<
     source.replace("override CONTACT_COPIES: bool = true;", &format!("const CONTACT_COPIES: bool = {copies};")).into()
 }
 
+pub(super) fn hard_mask_source() -> Cow<'static, str> {
+    specialize_contact(compose_wgsl(&[include_str!("brush_types.wgsl"), include_str!("mask_contact_input.wgsl"),
+        &include_str!("brush_textures.wgsl").replace("@group(3)", "@group(2)"), include_str!("contact_mask.wgsl"),
+        &coverage_source_with_relief(u32::MAX, false), include_str!("selection_clip.wgsl"), include_str!("symmetry.wgsl")]), HARD)
+}
+
 pub(super) fn material_source(space:layer_core::color::RgbSpace,float_sampling:&str,entries:Entries,flags:u32,operation:MaterialOperation)->Cow<'static,str> {
     use MaterialOperation as M;
+    let specialized = flags;
+    let flags = if flags == HARD { u32::MAX } else { flags };
     let kernel=matches!(entries,Entries::Kernel(..));
     let start=if let Entries::Kernel(start,_)=entries {start} else {Start::Sampled};
     let clone=if operation==M::Clone {compose_wgsl(&[include_str!("retouch_sample.wgsl"),include_str!("material_clone.wgsl")])} else {include_str!("clone_absent.wgsl").into()};
@@ -187,7 +199,7 @@ pub(super) fn material_source(space:layer_core::color::RgbSpace,float_sampling:&
     let absent=if kernel {0} else {64};
     let normal = blend_kind == Blend::Normal;
     let multiply = blend_kind == Blend::Multiply;
-    specialize_contact(source,flags)
+    specialize_contact(source,specialized)
         .replace("override MATERIAL_OPERATION: u32;",&format!("const MATERIAL_OPERATION: u32 = {}u;",operation as u32))
         .replace("override CONTACT_ABSENT: u32 = 0u;",&format!("const CONTACT_ABSENT: u32 = {absent}u;"))
         .replace("override FOOTPRINT_GRAIN: bool = true;",&format!("const FOOTPRINT_GRAIN: bool = {};",operation!=M::Smudge))
@@ -273,7 +285,20 @@ pub(super) fn mark_copies(style: &layer_render::DabStyle, dabs: &mut [DabGpu]) {
     }
 }
 
+fn unbroken(radii: [f32; 2]) -> [f32; 2] {
+    let least = radii[0].max(radii[1]).min(UNBROKEN_RADIUS);
+    radii.map(|radius| radius.max(least))
+}
+
 pub(super) fn prepare_geometry(style: &layer_render::DabStyle, dabs: &mut [DabGpu]) {
+    if style.hard_contact() {
+        for d in &mut *dabs {
+            let mut dab = d.dab.dab();
+            dab.radii = unbroken(dab.radii);
+            [dab.previous[0], dab.previous[1]] = unbroken([dab.previous[0], dab.previous[1]]);
+            *d = dab.into();
+        }
+    }
     let Some(dry)=style.contact.and_then(|c|c.dry) else {return};
     for d in dabs {
         let m=d.metric;
@@ -364,6 +389,12 @@ pub(super) fn contact_flags(contact: Option<layer_core::BrushContact>) -> u32 {
         | if c.rectangular { RECTANGULAR } else { 0 }
 }
 
+pub(super) fn style_flags(style: &layer_render::DabStyle) -> u32 {
+    contact_flags(style.contact)
+        | if style.rendering.accumulation == BrushAccumulation::Uniform { 128 } else { 0 }
+        | if style.hard_contact() { HARD } else { 0 }
+}
+
 fn style_entry() -> wgpu::BindGroupLayoutEntry {
     crate::bindings::buffer(0, wgpu::ShaderStages::COMPUTE, wgpu::BufferBindingType::Uniform, true,
         NonZeroU64::new(mem::size_of::<StyleGpu>() as u64))
@@ -436,6 +467,7 @@ fn variant_flags() -> std::collections::BTreeSet<u32> {
     }
     flags.extend(flags.clone().into_iter().filter(|f| f & 64 != 0 && f & 4096 == 0).map(|f| f | 32768));
     flags.extend(flags.clone().into_iter().filter(|f| f & 64 == 0).map(|f| f | 128));
+    flags.extend(flags.clone().into_iter().filter(|f| f & 65 == 1).map(|f| f | HARD));
     flags.extend(flags.clone().into_iter().filter(|f| f & 64 != 0).map(|f| f | AGGREGATE));
     flags.extend(flags.clone().into_iter().filter(|f| f & 64 != 0).map(|f| f | COMPLETION));
     flags.extend(flags.clone().into_iter().filter(|f| f & 64 != 0 && (f & 4096 == 0 || f & COMPLETION != 0)).map(|f| f | FINE_TIP));
@@ -493,7 +525,8 @@ impl Pipelines {
         let gather = Deferred::compute(device, "dry display inputs", &pipeline_layout(&gather_layout), &pages, "gather_display");
         let kernels = make_kernels(u32::MAX, Blend::Normal, false);
         let variants = variant_keys().flat_map(|(flags, blend)| [(flags, blend, false), (flags, blend, true)])
-            .chain([Blend::Normal, Blend::Multiply, Blend::Other].map(|blend| (u32::MAX, blend, true)))
+            .chain([(u32::MAX, true), (HARD, false), (HARD, true)].into_iter()
+                .flat_map(|(flags, copies)| [Blend::Normal, Blend::Multiply, Blend::Other].map(|blend| (flags, blend, copies))))
             .map(|key @ (flags, blend, copies)| (key, make_kernels(flags, blend, copies))).collect();
         let multiply = make_kernels(u32::MAX, Blend::Multiply, false);
         let blended = make_kernels(u32::MAX, Blend::Other, false);
@@ -513,11 +546,11 @@ impl Pipelines {
     }
 
     pub(super) fn selected_kernel(&self,style:&layer_render::DabStyle,operation:MaterialOperation,coverage:bool,extra:u32)->&Deferred<wgpu::ComputePipeline> {
-        let flags = extra | contact_flags(style.contact)
-            | if style.rendering.accumulation == BrushAccumulation::Uniform { 128 } else { 0 };
+        let flags = extra | style_flags(style);
         let blend = Blend::of(style.rendering.blend_mode);
         let copies = style.symmetry.is_some();
         self.variants.get(&(flags, blend, copies)).unwrap_or_else(|| match blend {
+            _ if flags & HARD != 0 => &self.variants[&(HARD, blend, copies)],
             _ if copies => &self.variants[&(u32::MAX, blend, true)],
             Blend::Normal => &self.kernels,
             Blend::Multiply => &self.multiply,
@@ -756,6 +789,7 @@ fn analytic_contact_eligible(style: &layer_render::DabStyle) -> bool {
     style.execution == BrushExecution::Dry && !style.alpha_locked && style.selection.is_none()
         && matches!(style.tip, BrushTip::AnalyticEllipse)
         && style.contact.is_some_and(|contact| contact.dry.is_none())
+        && !style.hard_contact()
 }
 
 pub(super) fn display_preview_eligible(style: &layer_render::DabStyle) -> bool {
@@ -1232,11 +1266,14 @@ mod tests {
             naga::valid::Validator::new(naga::valid::ValidationFlags::all(), naga::valid::Capabilities::all())
                 .validate(module).unwrap();
         };
-        let mut families = std::collections::BTreeSet::from([u32::MAX]);
+        let mask = hard_mask_source();
+        assert_logical_operators_grouped(&mask);
+        validate(&naga::front::wgsl::parse_str(&mask).unwrap());
+        let mut families = std::collections::BTreeSet::from([u32::MAX, HARD]);
         for preset in layer_core::CONTACT_BRUSH_PRESETS {
             let flags = contact_flags(layer_core::default_brush(preset).contact);
             families.insert(flags);
-            if flags & 64 == 0 { families.insert(flags | 128); } else {
+            if flags & 64 == 0 { families.extend([flags | 128, flags | HARD, flags | 128 | HARD]); } else {
                 families.extend([
                     flags | AGGREGATE,
                     flags | COMPLETION,
@@ -1259,8 +1296,8 @@ mod tests {
                         let module = naga::front::wgsl::parse_str(&source).unwrap();
                         assert_no_member_after_a_bool(&module);
                         assert_no_bool_struct_results_in_loops(&module);
-                        assert_eq!(module.overrides.iter().any(|(_, v)| v.name.as_deref() == Some("CONTACT_FLAGS")), flags == u32::MAX);
-                        if flags != u32::MAX { assert!(source.contains(&format!("const CONTACT_FLAGS: u32 = {flags}u;"))); }
+                        assert_eq!(module.overrides.iter().any(|(_, v)| v.name.as_deref() == Some("CONTACT_FLAGS")), matches!(flags, u32::MAX | HARD));
+                        if !matches!(flags, u32::MAX | HARD) { assert!(source.contains(&format!("const CONTACT_FLAGS: u32 = {flags}u;"))); }
                         assert!(!module.overrides.iter().any(|(_, v)| v.name.as_deref() == Some("MATERIAL_OPERATION")));
                         assert!(source.contains(&format!("const MATERIAL_OPERATION: u32 = {}u;", operation as u32)));
                         validate(&module);
@@ -1745,7 +1782,15 @@ mod tests {
             vec![0x1, 0x5, 0xf, 0x25, 0x2b, 0x2d, 0x2f, 0x843, 0x1043, 0x1843, 0x8843, 0x40001]
         );
         let blended = |kind| variant_keys().filter(|&(_, blend)| blend == kind).count();
-        assert_eq!((variant_flags().len(), blended(Blend::Multiply), blended(Blend::Other)), (104, 60, 60));
+        assert_eq!((variant_flags().len(), blended(Blend::Multiply), blended(Blend::Other)), (120, 76, 76));
+    }
+
+    #[test]
+    fn hard_ink_previews_on_document_pixels() {
+        let mut style = crate::layer_tests::preset_style(layer_core::DefaultBrushPreset::GPen);
+        assert!(analytic_contact_eligible(&style));
+        style.rendering.anti_aliasing = false;
+        assert!(!display_preview_eligible(&style) && !reduced_preview_eligible(&style));
     }
 
     #[test]

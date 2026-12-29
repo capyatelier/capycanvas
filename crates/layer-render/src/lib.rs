@@ -238,7 +238,7 @@ impl Dab {
             turned(&mut self.previous_contact[2..]);
         } else if !self.is_second_tip() && let Some(contact) = style.contact.filter(|_| style.execution != BrushExecution::Watercolor) {
             turned(&mut self.previous[2..]);
-            if contact.has_strands() {
+            if contact.has_strands() || style.hard_contact() {
                 let heading = copy.vector([self.previous_contact[1], self.previous_contact[3]]);
                 [self.previous_contact[1], self.previous_contact[3]] = heading;
             }
@@ -466,6 +466,10 @@ impl DabStyle {
 
     pub fn is_stamp(&self) -> bool {
         layer_core::is_stamp_config(self.execution, self.contact)
+    }
+
+    pub fn hard_contact(&self) -> bool {
+        layer_core::is_hard_contact(self.execution, self.contact, self.rendering)
     }
 
     pub fn needs_document_paper(&self) -> bool {

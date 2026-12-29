@@ -15,7 +15,8 @@ fn stamp(@builtin(global_invocation_id) id: vec3<u32>) {
     var packed=0u;
     for(var sample=0u;sample<4u;sample++) {
         let pixel=vec2<u32>(column*4u+sample,id.y);
-        let world=mix(params.bounds.xy,params.bounds.zw,(vec2<f32>(pixel)+0.5)/vec2<f32>(f32(params.width),f32(params.height)));
+        var world=mix(params.bounds.xy,params.bounds.zw,(vec2<f32>(pixel)+0.5)/vec2<f32>(f32(params.width),f32(params.height)));
+        if CONTACT_HARD {world=floor(world)+0.5;}
         let field=contact_field(world);
         var alpha=0.0;
         for(var k=params.first;k<end;k++) {

@@ -2,6 +2,7 @@
 override CONTACT_FLAGS: u32 = 4294967295u;
 override CONTACT_ABSENT: u32 = 0u;
 override CONTACT_COPIES: bool = true;
+override CONTACT_HARD: bool = false;
 fn contact_feature(bit: u32, dynamic: bool) -> bool {
     return (CONTACT_ABSENT & bit) == 0u && select((CONTACT_FLAGS & bit) != 0u, dynamic, CONTACT_FLAGS == 4294967295u);
 }

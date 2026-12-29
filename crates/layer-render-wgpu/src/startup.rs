@@ -510,7 +510,7 @@ impl ShaderBrushKey {
             paint,
             erase,
             blend: style.rendering.blend_mode,
-            dry_material: dry_material::contact_flags(style.contact) | if style.rendering.accumulation == BrushAccumulation::Uniform { 128 } else { 0 }
+            dry_material: dry_material::style_flags(&style)
                 | if dry_material::dry_flow(&style) { dry_material::COMPLETION } else { 0 },
             blender: destination_material::transported(&style).then(|| destination_material::blender(&style)),
             reach: dry_material::Reach::of(brush),

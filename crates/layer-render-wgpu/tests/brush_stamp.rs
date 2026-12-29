@@ -111,6 +111,21 @@ fn asynchronous_brush_stamp_matches_completed_production_taps_and_preserves_artw
 }
 
 #[test]
+fn a_hard_ink_stamp_shows_the_whole_pixels_a_tap_paints() {
+    let mut doc=support::named_document(&["Ink"],SIZE,BlendSpace::Perceptual);
+    let paper=support::named_occurrence(&doc,"Paper");doc.artwork.occurrences.get_mut(paper).unwrap().visible=false;
+    let mut r=WgpuRasterizer::new_native_headless(doc.composition().color).expect("hardware GPU required");
+    for (id,(preset,diameter)) in (1..).zip([(DefaultBrushPreset::GPen,1.),(DefaultBrushPreset::GPen,80.),(DefaultBrushPreset::RoughGPen,40.)]) {
+        let mut brush=default_brush(preset);brush.diameter=diameter;brush.color_rgba_linear=[0.,0.,0.,1.];brush.rendering.anti_aliasing=false;
+        let dabs=tap(&brush);let style=DabStyle::for_brush(&brush,StrokeTool::Brush);
+        let request=BrushStampRequest {style:style.clone(),dabs:dabs.clone(),bounds:Rect::from_extent(SIZE),shape_strength:None,size:SIZE,colored_ground:None};
+        let stamp=preview(&mut r,id+100,&request);
+        assert!(stamp.contains(&255) && stamp.iter().all(|a|matches!(a,0|255)),"{preset:?} {diameter}");
+        check(&mut r,&doc,id,&format!("hard-{preset:?}-{diameter}"),request,style,&dabs);
+    }
+}
+
+#[test]
 fn a_stamp_coarser_than_the_canvas_keeps_the_canvas_ink_in_each_column() {
     let (extent,size)=([1600,320],[400,80]);
     let mut doc=support::named_document(&["Ink"],extent,BlendSpace::Perceptual);

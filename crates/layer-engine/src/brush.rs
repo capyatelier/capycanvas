@@ -262,7 +262,7 @@ pub struct DabGenerator {
     filtered_speed: f32,
     speed_known: bool,
     caches_ready: bool,
-    contact_heading: bool,
+    contact_link: ContactLink,
     rng: u32,
     stroke_seed: u32,
     dab_index: u32,
@@ -368,7 +368,7 @@ impl Default for DabGenerator {
             filtered_speed: 0.0,
             speed_known: false,
             caches_ready: false,
-            contact_heading: false,
+            contact_link: ContactLink::Pose,
             rng: 1,
             stroke_seed: 1,
             dab_index: 0,
@@ -427,7 +427,7 @@ impl DabGenerator {
         self.stroke_seed = self.rng;
     }
     fn init_contact_caches(&mut self, brush: &BrushSnapshot) {
-        self.contact_heading = has_strands(brush);
+        self.contact_link = ContactLink::of(brush);
         self.caches_ready = true;
         self.corners = sharpens(brush).then(corners::Corners::default);
     }
@@ -1936,7 +1936,7 @@ impl DabGenerator {
         let Some(mut dab) = self.last_contact else {
             return;
         };
-        let incoming = incoming_heading(&dab);
+        let incoming = incoming_heading(&dab, self.contact_link);
         let linked = dab.previous[0] > 0.0;
         let modeled = if linked {
             dab.previous = [dab.radii[0], dab.radii[1], dab.rotation[0], dab.rotation[1]];
@@ -1948,8 +1948,8 @@ impl DabGenerator {
         dab.center = endpoint;
         dab.motion = [endpoint.x - modeled.x, endpoint.y - modeled.y];
         if dab.motion == [0.; 2] { return; }
-        if linked && self.contact_heading {
-            extend_strands(incoming, &mut dab, contact_diameter(brush, self.diameter_scale));
+        if linked && self.contact_link != ContactLink::Pose {
+            extend_link(incoming, &mut dab, contact_diameter(brush, self.diameter_scale), self.contact_link);
         }
         output.push(dab);
     }
@@ -2319,6 +2319,8 @@ impl DabGenerator {
         let hardness = finite_or(values.hardness, brush.hardness)
             .clamp(0., if liquify { layer_core::liquify::MAX_HARDNESS } else { 1. });
         let deformation = values.deform_strength.clamp(0., 1.);
+        let [held_tilt, held_seed] = if self.contact_link == ContactLink::Motion { [0.; 2] }
+            else { [contact_tilt, bleed.map_or((self.stroke_seed & 65535) as f32, |b| b.1)] };
         let dab = Dab {
             center,
             radii,
@@ -2343,9 +2345,9 @@ impl DabGenerator {
             previous: [0.0; 4],
             contact: dry_relief.map_or([
                 shaped_pressure,
-                contact_tilt,
+                held_tilt,
                 point.stroke_distance / scaled_diameter,
-                bleed.map_or((self.stroke_seed & 65535) as f32, |b| b.1),
+                held_seed,
             ], |r| [pressure, r[0], r[1], r[2]]),
             dilution: values.dilution.clamp(0.0, 1.0),
             previous_contact: if liquify {
@@ -2495,7 +2497,7 @@ impl DabGenerator {
                     self.apply_ordered_grain(evaluated, brush, variant, size_s, spread, unthinned_center, &mut dab);
                 }
             } else if is_swept_contact(brush) {
-                connect_contact(connect.then_some(self.last_contact).flatten(), &mut dab, self.contact_heading);
+                connect_contact(connect.then_some(self.last_contact).flatten(), &mut dab, self.contact_link);
             }
             include_dab(damage, dab);
             if connect { self.last_contact = Some(dab); }
@@ -2784,7 +2786,7 @@ impl DabGenerator {
     ) {
         let mut dab = evaluated.dab;
         let opening = self.last_contact.is_none();
-        connect_contact(self.last_contact, &mut dab, false);
+        connect_contact(self.last_contact, &mut dab, ContactLink::Pose);
         self.last_contact = Some(dab);
         if dab.motion != [0.; 2] || opening {
             let ending = self.dry_completion
@@ -3029,16 +3031,28 @@ fn tip_diameter(brush: &BrushSnapshot, diameter: f32) -> f32 {
     finite_or(diameter, brush.diameter).clamp(lower, upper).clamp(0.01, MAX_BRUSH_DIAMETER)
 }
 
-fn connect_contact(previous: Option<Dab>, dab: &mut Dab, heading: bool) {
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) enum ContactLink { Pose, Heading, Motion }
+
+impl ContactLink {
+    pub(super) fn of(brush: &BrushSnapshot) -> Self {
+        if has_strands(brush) { Self::Heading }
+        else if layer_core::is_hard_contact(brush.execution, brush.contact, brush.rendering)
+            && brush.contact.is_some_and(|contact| contact.fiber_strength == 0.) { Self::Motion }
+        else { Self::Pose }
+    }
+}
+
+fn connect_contact(previous: Option<Dab>, dab: &mut Dab, link: ContactLink) {
     let previous = previous.unwrap_or(*dab);
     dab.previous = [previous.radii[0], previous.radii[1], previous.rotation[0], previous.rotation[1]];
     dab.previous_contact = previous.contact;
     dab.motion = [dab.center.x - previous.center.x, dab.center.y - previous.center.y];
-    if heading { carry_heading(incoming_heading(&previous), dab); }
+    if link != ContactLink::Pose { carry_heading(incoming_heading(&previous, link), dab, link); }
 }
 
-pub(super) fn incoming_heading(dab: &Dab) -> [f32; 2] {
-    if dab.motion[0] != 0.0 || dab.motion[1] != 0.0 { dab.motion } else { [dab.previous_contact[1], dab.previous_contact[3]] }
+pub(super) fn incoming_heading(dab: &Dab, link: ContactLink) -> [f32; 2] {
+    if dab.motion != [0.; 2] || link == ContactLink::Motion { dab.motion } else { [dab.previous_contact[1], dab.previous_contact[3]] }
 }
 
 pub(super) fn contact_diameter(brush: &BrushSnapshot, diameter_scale: f32) -> f32 {
@@ -3049,15 +3063,15 @@ pub(super) fn has_strands(brush: &BrushSnapshot) -> bool {
     is_swept_contact(brush) && brush.contact.is_some_and(|c| c.has_strands())
 }
 
-fn carry_heading(incoming: [f32; 2], dab: &mut Dab) {
-    let length = incoming[0].hypot(incoming[1]);
+fn carry_heading(incoming: [f32; 2], dab: &mut Dab, link: ContactLink) {
+    let length = if link == ContactLink::Motion { 1. } else { incoming[0].hypot(incoming[1]) };
     let heading = if length > 0. { incoming.map(|v| v / length) } else { [0.; 2] };
     [dab.previous_contact[1], dab.previous_contact[3]] = heading;
 }
 
-pub(super) fn extend_strands(incoming: [f32; 2], dab: &mut Dab, diameter: f32) {
-    carry_heading(incoming, dab);
-    dab.contact[2] = dab.previous_contact[2] + dab.motion[0].hypot(dab.motion[1]) / diameter;
+pub(super) fn extend_link(incoming: [f32; 2], dab: &mut Dab, diameter: f32, link: ContactLink) {
+    carry_heading(incoming, dab, link);
+    if link == ContactLink::Heading { dab.contact[2] = dab.previous_contact[2] + dab.motion[0].hypot(dab.motion[1]) / diameter; }
 }
 
 fn dry_radii(radii: [f32; 2], pose: layer_core::BrushDryPose) -> [f32; 2] {

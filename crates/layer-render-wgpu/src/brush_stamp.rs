@@ -105,8 +105,8 @@ impl BrushStamps {
         let completion=request.style.contact.is_some_and(|c|c.dry.is_some()) && footprints.iter().any(|d|d.is_completion());
         let fine=(request.style.contact.is_some_and(|c|c.dry.is_some_and(|d|d.corner==0.)) || completion)
             && footprints.iter().any(|d|(0..2).any(|i|0.5*(d.radii[i]+d.previous[i])<8.));
-        let flags=dry_material::contact_flags(request.style.contact)
-            | if request.style.rendering.accumulation==BrushAccumulation::Uniform {128} else {0}
+        let coarse=step[0].max(step[1])>1.;
+        let flags=dry_material::style_flags(&request.style) & if coarse {!dry_material::HARD} else {!0}
             | if fine {16384} else {0}
             | if completion {dry_material::COMPLETION} else {0};
         let pipeline=if let Some(index)=self.pipelines.iter().position(|(key,_)|*key==flags) {

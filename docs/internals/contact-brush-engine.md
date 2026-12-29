@@ -384,6 +384,12 @@ spans meet without notches at every softness. Thickness changes the rectangle's
 short side and costs nothing extra per pixel. Its path keeps bends to a quarter
 pixel, because square corners don't hide the facets that round tips do.
 
+With `BrushRendering::anti_aliasing` off, ink uses the `CONTACT_HARD` kernels. They
+cover a pixel where the edge reaches half coverage, and the pixel under the
+centerline in each row or column, so lines thinner than a pixel stay connected.
+Strength and Opacity then scale whole pixels; Build-up keeps its dose per distance
+inside that outline. The renderer's `hard_ink_tests` cover pens, erasers and masks.
+
 ## Verification
 
 The renderer's `dry_media` integration suite compares elliptical and beveled-block

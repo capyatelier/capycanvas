@@ -153,6 +153,8 @@ mod taper_tests;
 #[cfg(test)]
 mod symmetry_tests;
 #[cfg(test)]
+mod hard_ink_tests;
+#[cfg(test)]
 mod stamp_lead_tests;
 #[cfg(test)]
 mod delivered_pixel_tests;
@@ -7030,7 +7032,7 @@ fn advanced_brush_shader(device: &PipelineDevice) -> Deferred<wgpu::ShaderModule
             device.create_shader_module(wgpu::ShaderModuleDescriptor {
                 label: Some("layer relief mask brush shader"),
                 source: wgpu::ShaderSource::Wgsl(compose_wgsl(&[
-                    include_str!("brush_types.wgsl"), include_str!("advanced_brush.wgsl"),
+                    include_str!("brush_types.wgsl"), include_str!("mask_contact_input.wgsl"), include_str!("advanced_brush.wgsl"),
                     include_str!("brush_math.wgsl"), include_str!("paper_sample.wgsl"),
                     include_str!("contact_field.wgsl"), &dry_material::relief_source(u32::MAX),
                     include_str!("selection_clip.wgsl"), include_str!("symmetry.wgsl"),

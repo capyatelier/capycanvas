@@ -2028,6 +2028,10 @@ pub fn is_stamp_config(execution: BrushExecution, contact: Option<BrushContact>)
     execution == BrushExecution::Dry && contact.is_none()
 }
 
+pub fn is_hard_contact(execution: BrushExecution, contact: Option<BrushContact>, rendering: BrushRendering) -> bool {
+    execution == BrushExecution::Dry && !rendering.anti_aliasing && contact.is_some_and(|contact| contact.dry.is_none())
+}
+
 impl BrushSnapshot {
     pub fn reference_diameter(&self) -> f32 {
         self.diameter * self.contact.and_then(|c| c.dry).map_or(1., |d| d.extent())
@@ -2342,7 +2346,12 @@ impl BrushSnapshot {
             if let Some(contact) = &mut brush.contact {
                 contact.paper = 0.;
             }
-            brush.rendering = Default::default();
+            let hard = is_hard_contact(brush.execution, brush.contact, brush.rendering);
+            brush.rendering = BrushRendering {
+                anti_aliasing: brush.rendering.anti_aliasing,
+                accumulation: if hard { brush.rendering.accumulation } else { Default::default() },
+                ..Default::default()
+            };
         }
         brush.tip_colors = Default::default();
         brush.transport = None;
@@ -5272,6 +5281,19 @@ mod tests {
         };
         ok_mask_stamp.validate().unwrap();
         default_brush(DefaultBrushPreset::WatercolorWash).normalized_for_mask().validate().unwrap();
+    }
+
+    #[test]
+    fn a_mask_copy_keeps_hard_edges_and_the_overlap_of_hard_ink() {
+        for (preset, anti_aliasing, accumulation) in [
+            (DefaultBrushPreset::GPen, true, BrushAccumulation::Flow),
+            (DefaultBrushPreset::GPen, false, BrushAccumulation::Uniform),
+            (DefaultBrushPreset::Paintbrush, false, BrushAccumulation::Flow),
+        ] {
+            let mut brush = default_brush(preset);
+            brush.rendering = BrushRendering { anti_aliasing, accumulation: BrushAccumulation::Uniform, ..Default::default() };
+            assert_eq!(brush.normalized_for_mask().rendering, BrushRendering { anti_aliasing, accumulation, ..Default::default() }, "{preset:?}");
+        }
     }
 
     #[test]

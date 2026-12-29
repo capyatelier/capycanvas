@@ -150,6 +150,21 @@ fn ink_load(distance: f32) -> f32 {
     return 1.0;
 }
 
+fn within_pixel(offset: vec2<f32>) -> f32 {
+    return select(0.0, 1.0, all(offset > vec2<f32>(-0.5)) && all(offset <= vec2<f32>(0.5)));
+}
+
+fn hairline(from_start: vec2<f32>, motion: vec2<f32>) -> f32 {
+    let steep = abs(motion.y) > abs(motion.x);
+    let length = select(motion.x, motion.y, steep);
+    let along = select(from_start.x, from_start.y, steep) / select(length, 1.0, length == 0.0);
+    return max(within_pixel(from_start - motion * clamp(along, 0.0, 1.0)), within_pixel(from_start - motion));
+}
+
+fn carries_incoming_motion() -> bool {
+    return CONTACT_HARD && !contact_feature(8u, style.contact_b.z > 0.0);
+}
+
 fn evolving_contact_prepared(
     world: vec2<f32>, center: vec2<f32>, radii: vec2<f32>, rotation: vec2<f32>,
     motion: vec2<f32>, previous: vec4<f32>, sensors: vec4<f32>,
@@ -188,7 +203,11 @@ fn evolving_contact_prepared(
     }
     let local = rotate(world - mix(start, center, progress), orientation.x, -orientation.y) / axes;
     let radius = length(local);
-    if !rectangular_contact() && radius > CONTACT_REACH { return vec2<f32>(0.0); }
+    var line = vec2<f32>(0.0);
+    var incoming = vec2<f32>(0.0);
+    if carries_incoming_motion() { incoming = previous_sensors.yw; }
+    if CONTACT_HARD { line = vec2<f32>(hairline(world - start, motion), hairline(world - start + incoming, incoming)); }
+    if !rectangular_contact() && radius > CONTACT_REACH && line.x == 0.0 { return vec2<f32>(0.0); }
     let input = mix(previous_sensors, sensors, progress);
     let pressure = clamp(input.x, 0.0, 1.0);
     let start_pressure = clamp(previous_sensors.x, 0.0, 1.0);
@@ -197,7 +216,11 @@ fn evolving_contact_prepared(
     let start_orientation = select(rotation, previous.zw / max(length(previous.zw), 0.00001),
         dot(previous.zw, previous.zw) > 0.00001);
     let start_axes = max(previous.xy, vec2<f32>(0.005));
-    let start_local = rotate(world - start, start_orientation.x, -start_orientation.y) / start_axes;
+    var start_local = rotate(world - start, start_orientation.x, -start_orientation.y) / start_axes;
+    if carries_incoming_motion() {
+        let nib_incoming = rotate(incoming, start_orientation.x, -start_orientation.y) / start_axes;
+        start_local += nib_incoming * clamp(-dot(start_local, nib_incoming) / max(dot(nib_incoming, nib_incoming), 0.000001), 0.0, 1.0);
+    }
     let start_radius = length(start_local);
     let radii_from = vec2<f32>(radius, start_radius);
     let edge_aa = vec2<f32>(aa, contact_edge_aa(start_local, start_axes, start_radius));
@@ -221,11 +244,20 @@ fn evolving_contact_prepared(
         let end_rectangle = soft_rectangle(max(radii, vec2<f32>(0.005)), edge_softness(hardness, radii), boundary);
         let start_rectangle = soft_rectangle(start_axes, softness.y, boundaries.y);
         let start_faces = (start_rectangle.half - abs(start_local) * start_axes) / start_rectangle.ramp;
+        var start_depth = min(start_faces.x, start_faces.y);
+        if carries_incoming_motion() {
+            start_depth = swept_rectangle_depth(start_rectangle, start_rectangle, world - start, incoming, start_orientation, start_orientation);
+        }
         edge = smoothstep(vec2<f32>(0.0), vec2<f32>(1.0), vec2<f32>(
             swept_rectangle_depth(end_rectangle, start_rectangle, world - center, motion, rotation, start_orientation),
-            min(start_faces.x, start_faces.y)));
+            start_depth));
     } else {
         edge = min(edge, vec2<f32>(contact_box_limit(local, axes, boundary), contact_box_limit(start_local, start_axes, boundaries.y)));
+    }
+    if CONTACT_HARD {
+        edge = step(vec2<f32>(0.5), edge);
+        line = max(line - edge, vec2<f32>(0.0));
+        edge += line;
     }
     var coverage = vec2<f32>(edge.x, select(0.0, edge.y, contact_uniform() && distance2 > 0.000001));
     if !contact_uniform() {
@@ -239,8 +271,12 @@ fn evolving_contact_prepared(
             / max(dot(integral_motion, integral_motion), 0.000001);
         let travel = length(integral_motion);
         let sweep_aa = min(sqrt(distance2) / max(axes.x * axes.y * travel, 0.000001), 1.0);
-        let q = max(boundary * boundary - dot(integral_offset - integral_motion * integral_projected,
-            integral_offset - integral_motion * integral_projected), 0.0);
+        let across_travel = integral_offset - integral_motion * integral_projected;
+        var q = max(boundary * boundary - dot(across_travel, across_travel), 0.0);
+        if CONTACT_HARD {
+            let rim = boundary - 0.5 * feather.x + 0.25 * aa;
+            q = max(rim * rim - dot(across_travel, across_travel) * (1.0 - line.x), 0.0);
+        }
         let reach = sqrt(q);
         let a = clamp(-integral_projected * travel, -reach, reach);
         let b = clamp((1.0 - integral_projected) * travel, -reach, reach);
@@ -255,6 +291,9 @@ fn evolving_contact_prepared(
         coverage.x = integral * directional_feed * feed * smoothstep(0.0, sweep_aa * 2.0, q);
         if distance2 <= 0.000001 {
             coverage.x = 0.08 * max(1.0 - radius * radius, 0.0);
+        }
+        if CONTACT_HARD {
+            coverage.x = edge.x * select(integral * directional_feed * feed, 0.08, distance2 <= 0.000001);
         }
     }
     if coverage.x <= 0.0 { return vec2<f32>(0.0); }

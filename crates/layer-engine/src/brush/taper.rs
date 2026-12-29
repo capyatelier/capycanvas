@@ -1,5 +1,5 @@
 use super::{
-    completion, connect_contact, contact_diameter, corners::{CornerPoint, is_corner_dab, sharpens}, dry_radii, extend_strands, has_completions, has_strands,
+    completion, connect_contact, contact_diameter, corners::{CornerPoint, is_corner_dab, sharpens}, dry_radii, extend_link, has_completions, ContactLink,
     incoming_heading, random_variant, size_jitter, supports_tip_variation, tip_diameter,
     DabGenerator, DynamicPoint, EvaluatedDab, Evaluation,
 };
@@ -1081,12 +1081,12 @@ impl HeldStroke {
         let Some(plan) = tip.taper else {
             return;
         };
-        let strands = has_strands(brush).then(|| contact_diameter(brush, tip.diameter_scale));
+        let linking = (ContactLink::of(brush), contact_diameter(brush, tip.diameter_scale));
         let tail = std::mem::take(&mut tip.records);
         let preview_corners = std::mem::take(&mut tip.corner_points);
         let chain = self.chain(&tail);
         if chain.len() == 0 {
-            Self::finish_present(output, start, 0, Vec::new(), self.previous, Vec::new(), strands);
+            Self::finish_present(output, start, 0, Vec::new(), self.previous, Vec::new(), linking);
             if self.corners.len() > self.open.corners || !preview_corners.is_empty() {
                 let visible = tip.modeled_length();
                 let (profile, reach) = self.profile(&plan, &tail, real.unwrap_or(visible), visible, tip.lift_speed(), self.window.cap);
@@ -1198,7 +1198,7 @@ impl HeldStroke {
         let joint = held_records.last().copied().zip(shaped.last().copied()).or(self.previous);
         let mut body = Vec::new();
         tip.shape(brush, &profile, &tail_records, joint, &tail_dabs, true, resolution, &mut body);
-        Self::finish_present(output, start, recorded, body, joint, shaped, strands);
+        Self::finish_present(output, start, recorded, body, joint, shaped, linking);
         if !stamp_indices.is_empty() { compensate_stamp_flow(&chain, &stamp_indices, &mut output[start..]); }
         self.push_corners(tip, brush, &profile, &reach, &chain, 0..self.corners.len() - self.open.corners, &preview_corners, output);
         if has_completions(brush) {
@@ -1211,20 +1211,20 @@ impl HeldStroke {
 
     fn finish_present(
         output: &mut Vec<Dab>, start: usize, recorded: usize, body: Vec<Dab>,
-        joint: Option<(ContactRecord, Dab)>, held: Vec<Dab>, strands: Option<f32>,
+        joint: Option<(ContactRecord, Dab)>, held: Vec<Dab>, (linking, diameter): (ContactLink, f32),
     ) {
         let shaped = body.len();
         output.splice(start..start + recorded, body);
         if let Some(mut link) = output[start..start + shaped].last().copied().or(joint.map(|(_, dab)| dab)) {
             for dab in &mut output[start + shaped..] {
-                let incoming = incoming_heading(&link);
+                let incoming = incoming_heading(&link, linking);
                 *dab = Dab {
                     center: dab.center, motion: dab.motion,
                     previous: [link.radii[0], link.radii[1], link.rotation[0], link.rotation[1]],
                     previous_contact: link.contact, ..link
                 };
-                if let Some(diameter) = strands { extend_strands(incoming, dab, diameter); }
-                if strands.is_some() { link = *dab; }
+                if linking != ContactLink::Pose { extend_link(incoming, dab, diameter, linking); }
+                link = *dab;
             }
         }
         output.splice(start..start, held);
@@ -1336,7 +1336,7 @@ pub(crate) fn landing_preview(brush: &BrushSnapshot, dabs: &[Dab], scale: f32) -
     if TaperPlan::new(brush, 1.).is_none() || varies(brush) || brush.contact.is_none() {
         return dabs.to_vec();
     }
-    let (heading, corners) = (has_strands(brush), sharpens(brush));
+    let (heading, corners) = (ContactLink::of(brush), sharpens(brush));
     let (points, dabs): (Vec<Dab>, Vec<Dab>) = dabs.iter().copied().partition(|dab| corners && is_corner_dab(dab));
     let mut linked: Option<Dab> = None;
     selection_by(dabs.len(), |a, m, e| dabs[m].contact[2].floor() == dabs[m - 1].contact[2].floor() && redundant_at(&dabs[a], &dabs[e], &dabs[m], scale, PREVIEW_SHARE).is_some())
@@ -1490,7 +1490,7 @@ impl DabGenerator {
         let dry = brush.contact.is_some_and(|c| c.dry.is_some());
         let stamp = brush.is_stamp();
         let connected = brush.contact.is_some();
-        let heading = has_strands(brush);
+        let heading = ContactLink::of(brush);
         let shaped_dab = |e: &EvaluatedDab, s| if dry { e.dab } else { self.copy_contact(e, brush, 0, s).0 };
         let thinning = resolution.preview;
         let mut linked = previous.map(|(_, dab)| dab);
