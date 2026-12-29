@@ -3817,7 +3817,7 @@ impl OwnerRuntime {
             device_id: 1,
             sequence: self.touch_seq,
             timestamp_ns: time_ns,
-            view_revision: 0,
+            view_revision: self.session.state().camera.revision,
             surface_position: Point {
                 x: position[0],
                 y: position[1],
@@ -15932,6 +15932,60 @@ mod tests {
         let q_last = *q_pts.last().expect("stroke end on newly created vector layer");
         assert!((q_first[0] as f32 - d_move_b[0]).hypot(q_first[1] as f32 - d_move_b[1]) < 2.0, "queued NewVectorLayer must precede CanvasGeometry B and Down B: {q_first:?}");
         assert!((q_last[0] as f32 - d_up_b[0]).hypot(q_last[1] as f32 - d_up_b[1]) < 2.0, "Up B must map under camera B: {q_last:?}");
+    }
+
+    #[test]
+    fn mouse_and_finger_strokes_that_wait_stay_where_they_were_drawn_when_the_view_moves() {
+        use layer_engine::recording::{Event, Record, StopReason};
+        for finger in [false, true] {
+            let mut owner = ready_to_paint(super::fixture::OwnerFixture::with_storage_detached([1200, 800], None), layer_core::DefaultBrushPreset::Paintbrush);
+            let drawing = layer_ui::FingerDrawing::ALL.iter().position(|mode| *mode == layer_ui::FingerDrawing::On).unwrap();
+            owner.dispatch(UiAction::Preferences { action: layer_ui::PreferenceAction::Edit { id: layer_ui::PreferenceId::FingerDrawing, value: layer_ui::PreferenceValue::Choice(drawing as u32) } });
+            for _ in 0..20 {
+                owner.send(canvas_scroll(Pixels([2., 1.]), Held, owner.clock.now_ns()));
+                owner.settle(4);
+            }
+            finish_a_stroke_slowly(&mut owner);
+
+            let drawn = owner.session().state().camera.clone();
+            let recording = owner.session().engine().recording.clone();
+            recording.lock().unwrap().start("waiting-stroke").unwrap();
+            let path = [(ContactPhase::Down, [420., 300.]), (ContactPhase::Move, [560., 400.]), (ContactPhase::Move, [700., 500.]), (ContactPhase::Up, [700., 500.])];
+            for (phase, position_physical) in path {
+                owner.clock.advance_ms(60);
+                let time_ns = owner.clock.now_ns();
+                owner.send(if finger {
+                    OwnerMsg::Touch(vec![crate::owner_state::CanvasTouch {
+                        id: 1, phase, position_physical, time: ctk_runtime::router::InputTimestamp::same(time_ns), route: ctk_runtime::router::ContactRoute::Direct,
+                        cancel_reason: layer_ui::TouchCancelReason::Rollback, navigation_only: false,
+                    }])
+                } else {
+                    OwnerMsg::Pointer { id: 1, phase, button: PointerButton::Primary, position_physical, time_ns }
+                });
+                owner.turn();
+            }
+            owner.send(canvas_scroll(Pixels([120., 60.]), Held, owner.clock.now_ns()));
+            owner.settle(16);
+            assert_ne!(owner.session().state().camera.view(), drawn.view(), "the view moves while the stroke waits");
+            assert!(owner.session().engine().has_pending_input(), "finger {finger}: the stroke waits for the one before it");
+
+            owner.hold_backing(false);
+            owner.settle(64);
+            let records = {
+                let mut recorder = recording.lock().unwrap();
+                recorder.stop(StopReason::Manual);
+                layer_engine::recording::read(recorder.bytes().unwrap().as_slice()).unwrap()
+            };
+            let painted: Vec<_> = records.iter().filter_map(|record| match record {
+                Record::Predictor(Event::Sample(sample)) => Some(layer_core::StrokePoint::from(*sample).position),
+                _ => None,
+            }).collect();
+            let transform = drawn.input_transform();
+            let expected = |[x, y]: [f32; 2]| transform.map(layer_core::Point { x, y });
+            for (painted, expected) in [(painted[0], expected(path[0].1)), (*painted.last().unwrap(), expected(path[3].1))] {
+                assert!((painted.x - expected.x).hypot(painted.y - expected.y) < 1., "finger {finger}: painted at {painted:?}, drawn at {expected:?}");
+            }
+        }
     }
 
     #[test]
