@@ -1408,15 +1408,14 @@ impl HostRequests {
         let destination = SaveDestination::chosen(&file, session.localization())?;
         match output {
             StagedOutput::Save(fingerprint) => {
-                let job = CaptureControl::default();
                 let worker = self.uses_web_worker().then(|| self.psd_worker.clone()).flatten();
                 let failed = session.localization().text(layer_ui::MessageId::COMMON_ACTION_FAILED).to_string();
-                self.running.insert(id, job.clone());
+                self.running.insert(id, CaptureControl::default());
                 self.submit_async(id, move || async move {
                     let result = async {
                         file.commit_bytes(bytes).await.map_err(|e| SaveFailure::Error(e.to_string()))?;
                         if file.entry().is_some() {
-                            let readback = observe_handle(&file, Some(fingerprint.bytes.saturating_add(1)), worker.as_ref(), job.cancellation_flag()).await;
+                            let readback = observe_handle(&file, Some(fingerprint.bytes.saturating_add(1)), worker.as_ref()).await;
                             if !verified_write(&fingerprint, &readback) {
                                 return Err(SaveFailure::Unverified { attempted: fingerprint, detail: failed });
                             }
@@ -2204,7 +2203,7 @@ impl HostRequests {
                 }
             }
             ResultKind::Saved(result, file) => {
-                let saved = result.as_ref().ok().filter(|_| !cancelled).map(|s| (s.location.clone(), s.conflict_copy.is_some()));
+                let saved = result.as_ref().ok().map(|s| (s.location.clone(), s.conflict_copy.is_some()));
                 let change = finish_save(session, id.request, result, job.cancellation_flag());
                 if let (Ok(_), Some((saved_loc, is_sibling))) = (&change, saved) {
                     if is_sibling {
@@ -2451,7 +2450,7 @@ impl CapturedSave {
             None if self.host.download => Expected::New,
             None => match match &self.target {
                 SaveTarget::Path(path) => self.host.local_files.observe(path, None),
-                SaveTarget::Handle(file) => observe_handle(file, None, self.host.worker.as_ref(), cancelled).await,
+                SaveTarget::Handle(file) => observe_handle(file, None, self.host.worker.as_ref()).await,
             } {
                 FileObservation::Missing => Expected::New,
                 FileObservation::Present(fp) => Expected::Known(vec![fp]),
@@ -2534,13 +2533,12 @@ async fn encode_package(package: layer_core::package::codec::PreparedPackage, ca
     Ok((bytes, fingerprint))
 }
 
-async fn observe_handle(file: &FileHandle, limit: Option<u64>, worker: Option<&WorkerLane>, cancelled: &AtomicBool) -> FileObservation {
+async fn observe_handle(file: &FileHandle, limit: Option<u64>, worker: Option<&WorkerLane>) -> FileObservation {
     let snapshot = match file.current().await {
         Ok(snapshot) => snapshot,
         Err(ServiceError::NotFound) => return FileObservation::Missing,
         Err(_) => return FileObservation::Unreadable,
     };
-    if cancelled.load(Ordering::Relaxed) { return FileObservation::Unreadable; }
     if let Some(lane) = worker { return psd_worker::observe_file_in_worker(lane, &snapshot, limit).await; }
     snapshot.read().map_or(FileObservation::Unreadable, |reader| DestinationFingerprint::observe_reader(reader, limit))
 }
@@ -2564,6 +2562,7 @@ impl layer_host::gallery::SaveStore for HandleSaveStore<'_> {
             Err(err) => return Box::pin(std::future::ready(Err(err))),
         };
         let len = bytes.len() as u64;
+        if self.cancelled.load(Ordering::Relaxed) { return Box::pin(std::future::ready(Err(E::Io("The save was cancelled".into())))); }
         Box::pin(async move {
             self.file.commit_bytes(bytes).await.map_err(|err| match err {
                 ServiceError::NotFound => E::NotFound(err.to_string()),
@@ -2574,7 +2573,7 @@ impl layer_host::gallery::SaveStore for HandleSaveStore<'_> {
         })
     }
     fn observe_file<'a>(&'a self, _: &'a layer_ui::gallery::FolderId, _: &'a str, limit: Option<u64>) -> layer_host::gallery::GalleryFuture<'a, FileObservation> {
-        Box::pin(observe_handle(self.file, limit, self.worker, self.cancelled))
+        Box::pin(observe_handle(self.file, limit, self.worker))
     }
 }
 
@@ -2595,7 +2594,8 @@ pub(super) fn finish_save<R: CanvasRenderer>(session: &mut UiSession<R>, id: u32
         Ok(saved) => {
             let outside = !session.state().document_file.origin.is_gallery();
             if outside { session.retarget_project_save(id, saved.location.clone())?; }
-            let mut change = session.complete_document_request(id, Ok(true))?;
+            let reset = if cancelled.load(Ordering::Relaxed) { session.reset_document_close() } else { UiChange::default() };
+            let mut change = reset.merged(session.complete_document_request(id, Ok(true))?);
             if outside { session.record_destination_fingerprint(&saved.location, saved.fingerprint)?; }
             if let Some((original, copy)) = saved.conflict_copy {
                 let mut args = layer_ui::FluentArgs::new();
@@ -2606,8 +2606,8 @@ pub(super) fn finish_save<R: CanvasRenderer>(session: &mut UiSession<R>, id: u32
             }
             Ok(change)
         }
-        Err(_) if cancelled.load(Ordering::Relaxed) => session.complete_document_request(id, Ok(false)),
         Err(SaveFailure::Unverified { attempted, detail }) => Ok(session.complete_document_request(id, Err(detail))?.merged(session.record_unverified_destination_write(attempted)?)),
+        Err(_) if cancelled.load(Ordering::Relaxed) => session.complete_document_request(id, Ok(false)),
         Err(SaveFailure::Error(error)) => session.complete_document_request(id, Err(error)),
         Err(SaveFailure::AskDialog { .. }) => session.complete_document_request(id, Ok(false)),
     }
@@ -3582,7 +3582,6 @@ mod tests {
             &FileHandle::new(FailingSnapshot(original)),
             Some(fp.bytes + 1),
             None,
-            &AtomicBool::new(false),
         ));
         assert_eq!(observed, FileObservation::Unreadable);
         assert!(!matches!(layer_ui::before_write(std::slice::from_ref(&fp), &observed), layer_ui::SaveTargetDecision::Replace(_)));
@@ -3613,6 +3612,81 @@ mod tests {
         settle(&mut owner, "the next save settles", |owner| !owner.state().document_file.busy);
         assert_eq!(chooser.chooser_requests().len(), 3, "the next save asks for a location");
         assert_eq!((backup.asked(), backup.contents()), (0, ORCA.to_vec()));
+    }
+
+    fn cancel_the_held_write(owner: &mut Fixture, held: &Mutex<Vec<Completion<()>>>) {
+        turn_until(owner, "the save reaches the file", |_| !held.lock().unwrap().is_empty());
+        owner.send(OwnerMsg::CancelRequest(progress(owner).expect("the save shows its progress").job));
+        owner.turn();
+        let commit = held.lock().unwrap().remove(0);
+        commit(Ok(()));
+        settle(owner, "the save settles", |owner| !owner.state().document_file.busy);
+    }
+
+    #[test]
+    fn a_save_cancelled_after_its_write_began_stays_unsaved_when_the_file_holds_other_bytes() {
+        let held = Arc::new(Mutex::new(Vec::new()));
+        let file = PickedFile { held: Some(held.clone()), ..PickedFile::new("web-file:1/Orca.capy", ORCA) };
+        let (mut owner, _) = opened(&file);
+        edit(&mut owner);
+        *file.tamper_commit.lock().unwrap() = Some(b"half a drawing".to_vec());
+        owner.dispatch(UiAction::Invoke { command: CommandId::SaveDocument });
+        cancel_the_held_write(&mut owner, &held);
+        assert_eq!(file.contents(), b"half a drawing");
+        assert!(owner.host_error().is_some(), "the painter hears about the unconfirmed file");
+        owner.dispatch(UiAction::Invoke { command: CommandId::Undo });
+        settle(&mut owner, "undo settles", |owner| !owner.session().engine().can_undo());
+        assert!(owner.state().document_file.modified, "undo never vouches for a file that holds other bytes");
+    }
+
+    #[test]
+    fn a_save_as_cancelled_after_its_write_began_is_saved_and_keeps_its_file() {
+        let (mut owner, chooser) = opened(&PickedFile::new("web-file:1/Orca.capy", ORCA));
+        let held = Arc::new(Mutex::new(Vec::new()));
+        let copy = PickedFile { held: Some(held.clone()), ..PickedFile::new("web-file:2/Copy.capy", b"previous") };
+        chooser.answer(FileChoice::Selected(vec![FileHandle::new(copy.clone())]));
+        let layers = edit(&mut owner);
+        owner.dispatch(UiAction::Invoke { command: CommandId::SaveDocumentAs });
+        cancel_the_held_write(&mut owner, &held);
+        assert_eq!(copy.layers(), layers);
+        assert!(!owner.state().document_file.modified, "the file holds the drawing");
+        assert_eq!(owner.state().document_file.location.as_ref().map(|location| location.uri.as_str()), Some("web-file:2/Copy.capy"));
+        assert_eq!(owner.host_error(), None);
+        edit(&mut owner);
+        owner.dispatch(UiAction::Invoke { command: CommandId::SaveDocument });
+        turn_until(&mut owner, "the next save reaches the same file", |_| !held.lock().unwrap().is_empty());
+        assert_eq!(chooser.chooser_requests().len(), 2, "the next save asks for no location");
+        let commit = held.lock().unwrap().remove(0);
+        commit(Ok(()));
+        settle(&mut owner, "the next save settles", |owner| !owner.state().document_file.busy);
+        assert!(!owner.state().document_file.modified);
+    }
+
+    #[test]
+    fn cancelling_the_save_of_a_closing_drawing_keeps_it_open_even_when_the_file_was_written() {
+        let held = Arc::new(Mutex::new(Vec::new()));
+        let file = PickedFile { held: Some(held.clone()), ..PickedFile::new("web-file:1/Orca.capy", ORCA) };
+        let (mut owner, _) = opened(&file);
+        let layers = edit(&mut owner);
+        let drawing = owner.session().engine().document().owner;
+        let tab = owner.runtime().drawing_tabs.selected();
+        owner.send(OwnerMsg::CloseDrawingTab(tab.to_string()));
+        turn_until(&mut owner, "the close asks", |owner| layer_ui::pending_close_confirm(&owner.state().requests).is_some());
+        let (id, _) = layer_ui::pending_close_confirm(&owner.state().requests).unwrap();
+        owner.send(OwnerMsg::RespondDocumentClose { id, decision: layer_ui::CloseDecision::Save, reply: None });
+        cancel_the_held_write(&mut owner, &held);
+        assert_eq!((file.layers(), owner.session().engine().document().owner), (layers, drawing), "the drawing stays open");
+        assert!(!owner.state().document_file.modified && !owner.state().document_file.close_ready);
+    }
+
+    #[test]
+    fn a_save_cancelled_before_its_write_begins_leaves_the_file() {
+        let (file, bytes) = MemoryHandle::pair("web-file:1/Orca.capy", "Orca.capy", ORCA);
+        let store = HandleSaveStore { file: &file, name: "Orca.capy", worker: None, cancelled: &AtomicBool::new(true) };
+        let saved = pollster::block_on(layer_host::gallery::save_staged(&store, &layer_ui::gallery::FolderId::primary(), "Orca.capy",
+            &Expected::Known(vec![fingerprint(ORCA)]), "", Ok(layer_host::gallery::StagedStoreWrite::Bytes(b"newer".to_vec(), fingerprint(b"newer")))));
+        assert!(saved.is_err());
+        assert_eq!(&*bytes.lock().unwrap(), ORCA);
     }
 
     const FILE_REQUESTS: &str = "capy-file-requests";
