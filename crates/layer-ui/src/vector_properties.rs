@@ -321,6 +321,7 @@ pub(super) struct VectorRestyleScrub {
 }
 
 impl VectorRestyleScrub {
+    pub(super) fn recolors_texts(&self) -> bool { self.with_texts }
     fn new(layer: OccurrenceHandle, items: Arc<BTreeSet<ItemId>>, original: VectorObject) -> Self {
         let positions = original.selected_paths(&items).into_iter().map(|(position, _)| position).collect();
         Self { layer, items, original, positions, latest: None, width: None, gesture_id: 0, fg_changed: false, bg_changed: false, with_texts: false, last_colors: None }

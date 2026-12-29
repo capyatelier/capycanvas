@@ -6,6 +6,7 @@ use layer_render::{BackendError, FilterPreviewImage, FilterPreviewRequest, Frame
 thread_local! {
     pub(super) static LAYOUT_RESOLVES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     pub(super) static COMMAND_REFRESHES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub(super) static DOCUMENT_REFRESHES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     pub(super) static FILTER_DOCUMENT_PREPARATIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     pub(super) static FILTER_BAR_SOURCE_BUILDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }

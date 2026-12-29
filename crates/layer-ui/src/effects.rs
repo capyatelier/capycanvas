@@ -1409,6 +1409,9 @@ impl EffectGesture {
     pub(super) fn is_trial(&self) -> bool {
         matches!(self.original, PropertyBaseline::Trial { .. })
     }
+    pub(super) fn is_text(&self) -> bool {
+        matches!(self.original, PropertyBaseline::Text { .. })
+    }
     pub(super) fn matches_target(&self, layer: u64, key: &str, layer_opacity: bool, trial_serial: Option<u64>) -> bool {
         occurrence_token(self.original.occurrence()) == layer
             && self.key == key

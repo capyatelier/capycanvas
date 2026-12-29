@@ -511,6 +511,18 @@ pub(super) struct TextTyping {
 }
 impl TextTyping {
     pub(super) fn open(&self) -> bool { self.visit.is_some() }
+    pub(super) fn dragging(&self) -> bool {
+        matches!(
+            self.press,
+            Some(
+                canvas::Press::Edge { dragged: true, .. }
+                    | canvas::Press::Slide { dragged: true, .. }
+                    | canvas::Press::Select { dragged: true, .. }
+                    | canvas::Press::Draw { .. }
+            )
+        )
+    }
+    pub(super) fn cancel_press(&mut self) -> bool { self.press.take().is_some() }
     pub(super) fn reading_allowed(&self) -> bool { self.open() && self.trial.is_none() && self.fonts_for.is_none() }
     pub(super) fn editing_placed(&self) -> bool { self.visit.as_ref().is_some_and(|v| v.place.is_some() || v.balloon.is_some_and(|b| !b.created_path)) }
     pub(super) fn composing(&self) -> bool { self.visit.as_ref().is_some_and(|visit| visit.words.marked.is_some()) }
@@ -598,9 +610,42 @@ impl<R: CanvasRenderer> UiSession<R> {
         let wanted = self.typing.visit.as_ref().is_some_and(|visit| Arc::ptr_eq(&laid.token, &visit.token)
             && visit.shown.as_ref().is_none_or(|shown| laid.revision > shown.revision || laid.revision == shown.revision && shown.laid.waits()));
         if !wanted { return Ok(UiChange::default()); }
+        let quiet = self.quiet_preview_active();
+        let history_before = quiet.then(|| (
+            self.text_history_ready(false),
+            self.text_history_ready(true),
+            self.engine.can_undo(),
+            self.engine.can_redo(),
+        ));
         let synced = self.typing.steady_key.clone();
         self.show_text(laid)?;
         self.run_text()?;
+        if let Some(before) = history_before {
+            self.quiet_refresh_owed = true;
+            let followed = self.show_caret();
+            let after = (
+                self.text_history_ready(false),
+                self.text_history_ready(true),
+                self.engine.can_undo(),
+                self.engine.can_redo(),
+            );
+            if after != before && self.refresh_commands() {
+                return Ok(self.changed(regions::COMMANDS | followed, true));
+            }
+            return Ok(UiChange {
+                revision: self.state.revision,
+                regions: followed,
+                canvas_wake: true,
+                presentation_wake: true,
+                ..Default::default()
+            });
+        }
+        let flushed = self.flush_quiet_refresh();
+        if flushed != 0 {
+            self.typing.steady_key = self.typing_steady_key();
+            let followed = self.show_caret();
+            return Ok(self.changed(flushed | followed, true));
+        }
         let options_changed = self.offer_text_options();
         let now = self.typing_steady_key();
         if !options_changed
@@ -882,6 +927,18 @@ impl<R: CanvasRenderer> UiSession<R> {
         if awaited {
             self.state.text_typing = self.text_typing_view();
             return Ok(UiChange::default());
+        }
+        if self.quiet_preview_active() {
+            self.quiet_refresh_owed = true;
+            if let Some(size) = self.typing.next_size {
+                self.set_live_tool_size(size as f32);
+            }
+            return Ok(UiChange {
+                revision: self.state.revision,
+                canvas_wake: true,
+                presentation_wake: true,
+                ..Default::default()
+            });
         }
         self.layer_interaction.changed = true;
         self.offer_text_options();
@@ -1273,7 +1330,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             name,
         })
     }
-    fn offer_text_options(&mut self) -> bool {
+    pub(super) fn offer_text_options(&mut self) -> bool {
         if self.typing.offered == self.text_now() { return false; }
         if self.layer_interaction.tool == LayerCanvasTool::Text
             && !self.letters.open()
@@ -1322,7 +1379,9 @@ impl<R: CanvasRenderer> UiSession<R> {
         let Some(mut visit) = self.typing.visit.take() else { return Ok(()) };
         let shown = self.write_text(&mut visit, laid);
         self.typing.visit = Some(visit);
-        self.layer_interaction.changed = true;
+        if !self.quiet_preview_active() {
+            self.layer_interaction.changed = true;
+        }
         shown
     }
     fn write_text(&mut self, visit: &mut Visit, laid: Laid) -> Result<(), String> {
@@ -1748,7 +1807,9 @@ impl<R: CanvasRenderer> UiSession<R> {
             visit.reframed();
         }
         if preview {
-            self.offer_text_options();
+            if !self.quiet_preview_active() {
+                self.offer_text_options();
+            }
             return;
         }
         visit.burst = None;

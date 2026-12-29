@@ -1547,7 +1547,7 @@ impl<R: CanvasRenderer> UiSession<R> {
     }
 
     pub(super) fn update_canvas_bar(&mut self, narrow: Option<(CanvasBarKind, bool)>) -> bool {
-        if self.canvas_bar_contact() || self.operation.dragging() {
+        if self.canvas_bar_contact() || self.operation.dragging() || self.quiet_preview_active() {
             return false;
         }
         self.track_selection();
@@ -1764,7 +1764,7 @@ impl<R: CanvasRenderer> UiSession<R> {
 
     pub(super) fn update_settings_bar(&mut self) -> u32 {
         let handle_drag = self.trial_handle_dragging();
-        if !self.settings_bar_misses_trial() && ((!handle_drag && self.canvas_bar_contact()) || self.operation.dragging()) {
+        if !self.settings_bar_misses_trial() && ((!handle_drag && (self.canvas_bar_contact() || self.quiet_preview_active())) || self.operation.dragging()) {
             return 0;
         }
         let zen = if self.phone_layout().is_some() {

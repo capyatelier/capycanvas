@@ -191,6 +191,9 @@ pub(super) struct TextLetters {
 impl TextLetters {
     pub(super) fn open(&self) -> bool { self.target.is_some() }
     pub(super) fn gesturing(&self) -> bool { self.gesture.is_some() }
+    pub(super) fn dragging(&self) -> bool {
+        matches!(self.gesture, Some(LetterGesture::Move(_) | LetterGesture::Transform { .. }))
+    }
     pub(super) fn picked(&self) -> Option<TextRange> { self.target.as_ref()?.picked }
     pub(super) fn target_ids(&self) -> Option<(OccurrenceHandle, ItemId)> {
         let t = self.target.as_ref()?;
@@ -993,7 +996,9 @@ impl<R: CanvasRenderer> UiSession<R> {
                         )?;
                     }
                 }
-                self.refresh_tools();
+                if !self.quiet_preview_active() {
+                    self.refresh_tools();
+                }
             } else {
                 let change = self.set_picked_letter_size(size)?;
                 doc_changed |= (change.regions & regions::DOCUMENT) != 0;
@@ -1003,7 +1008,8 @@ impl<R: CanvasRenderer> UiSession<R> {
             doc_changed |= self.commit_letter_size_scrub()?;
         }
         let wake = doc_changed || value.is_some();
-        Ok(Some((regions::BRUSH | if doc_changed { regions::DOCUMENT | regions::COMMANDS | regions::CANVAS_BAR } else { 0 }, wake)))
+        let brush = if self.quiet_preview_active() { 0 } else { regions::BRUSH };
+        Ok(Some((brush | if doc_changed { regions::DOCUMENT | regions::COMMANDS | regions::CANVAS_BAR } else { 0 }, wake)))
     }
 
     pub(super) fn commit_letter_size_scrub(&mut self) -> Result<bool, String> {
@@ -1358,9 +1364,9 @@ impl<R: CanvasRenderer> UiSession<R> {
                                 }
                             }
                         }
+                        self.layer_interaction.changed = true;
                     }
                 }
-                self.layer_interaction.changed = true;
                 Ok(true)
             }
             PenPhase::Up => {

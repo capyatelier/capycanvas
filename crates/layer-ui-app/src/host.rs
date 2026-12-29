@@ -1179,7 +1179,8 @@ pub struct WorkspaceHost {
     ime_reset_seq: u64,
     last_owner_reset: u64,
     key_modifiers: KeyModifiers,
-    repaint_panel: Option<Panel>,
+    repaint: Option<scene::RepaintScope>,
+    full_rebuild_dirty: bool,
     snapped_pointer_capture: bool,
     edge_back: ctk::EdgeBackTrack,
 }
@@ -1213,7 +1214,7 @@ impl WorkspaceHost {
             inputs: Default::default(), scroll_offsets: Vec::new(),
             pending_layer_context: None, text_edit_target: None, canvas_text: CanvasText::default(),
             ime_owner: None, ime_reset_seq: 0, last_owner_reset: 0,
-            key_modifiers: KeyModifiers::default(), repaint_panel: None,
+            key_modifiers: KeyModifiers::default(), repaint: None, full_rebuild_dirty: false,
             snapped_pointer_capture: false,
             edge_back: ctk::EdgeBackTrack::default(),
         }
@@ -1444,7 +1445,9 @@ impl WorkspaceHost {
         self.state.panels.contains(Panel::Stats) && self.state.snapshot.as_mut().is_some_and(|current| sample.apply(current))
     }
 
-    pub fn repaint_panel(&mut self, panel: Panel) { self.repaint_panel = Some(panel); }
+    pub fn repaint_panel(&mut self, panel: Panel) {
+        if !self.full_rebuild_dirty { self.repaint = Some(scene::RepaintScope::Panel(panel)); }
+    }
     pub fn snapshot(&self) -> Option<&Arc<UiSnapshot>> { self.state.snapshot.as_ref() }
     pub fn content_gesture_region(&self) -> Option<Arc<dyn ctk::pointer::ContentGestureRegion>> {
         let layout = &self.state.layout;
@@ -3392,6 +3395,10 @@ impl WorkspaceHost {
         }
         let mut changed = scene::update_snapshot(&mut self.state, &mut self.components, next.clone(), now_ns) | toolbar_changed;
         changed |= self.sync_brush_loading_notice(&next, false, now_ns);
+        if changed {
+            self.full_rebuild_dirty = true;
+            self.repaint = None;
+        }
         let invalidated_lanes = self.state.phone.take_invalidated_lanes();
         for lane in ctk::ContactLane::ALL {
             if invalidated_lanes[lane.index()] && self.components.has_lane_capture(lane) {
@@ -3549,6 +3556,7 @@ impl WorkspaceHost {
         win.needs_rebuild |= scrollbar_changed;
         if win.has_intents() { win.needs_rebuild = true; }
         self.begin_chrome_contact(contact.as_ref());
+        let was_full_dirty = self.full_rebuild_dirty;
         let mut out = self.finish_outcome(win, now_ns);
         if down && !background_touch && event_source.is_primary() && out.consumed && self.typing_on_canvas() && self.canvas_text.has_open_word() {
             let had_composing = self.canvas_text.is_composing();
@@ -3571,6 +3579,22 @@ impl WorkspaceHost {
                 self.inputs.capture_for(lane, 0, layout.clone());
             } else {
                 self.inputs.capture_for(lane, geometry_seq, layout.clone());
+            }
+        }
+        if out.needs_rebuild && !was_full_dirty && !out.ime_changed {
+            let single_owner = (!down
+                && had_capture
+                && !scrollbar_changed
+                && !out.contact_dismissed
+                && !self.state.pending_full_redraw
+                && self.state.popups.top_menu().is_none()
+                && self.state.popups.tooltip().is_none())
+                .then(|| self.components.captured_owner_in(lane))
+                .flatten()
+                .and_then(|owner| self.state.panels.slider_repaint_owner(owner));
+            if let Some(owner) = single_owner {
+                self.full_rebuild_dirty = false;
+                self.repaint = Some(scene::RepaintScope::Owner(owner));
             }
         }
         self.prepend_chrome_contact(contact, &mut out);
@@ -3774,6 +3798,10 @@ impl WorkspaceHost {
             }
             self.sync_ime_composing();
         }
+        if out.needs_rebuild {
+            self.full_rebuild_dirty = true;
+            self.repaint = None;
+        }
         out
     }
 
@@ -3959,7 +3987,8 @@ impl WorkspaceHost {
             self.sync_popup_viewport(usable_popup_rect(vp, insets));
         }
         let hovered = self.components.hovered().is_some();
-        let mut built = scene::build_scene_inner(&mut self.state, &mut self.components, &mut self.damage, vp, sc, theme, now_ns, inventory, self.repaint_panel.take());
+        let repaint = if std::mem::take(&mut self.full_rebuild_dirty) { None } else { self.repaint.take() };
+        let mut built = scene::build_scene_inner(&mut self.state, &mut self.components, &mut self.damage, vp, sc, theme, now_ns, inventory, repaint);
         if geometry_changed
             && self.components.focus().focused_entry().is_some_and(|e| e.takes_text)
             && let Some(upd) = self.reveal_focused_entry()

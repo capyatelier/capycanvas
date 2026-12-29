@@ -4243,6 +4243,44 @@ fn brush_only_publication_skips_unchanged_mounted_chrome_builds() {
 }
 
 #[test]
+fn slider_drag_rebuilds_only_its_own_panel_group_and_keeps_live_number() {
+    let _font_lock = lock_font_epoch();
+    let vp = [1600., 1000.];
+    let mut session = test_session();
+    p6_show_panel(&mut session, Panel::Properties);
+    let snap = apply_host_measurements(&mut session, vp, 1., 0);
+    let mut host = WorkspaceHost::new();
+    host.update_snapshot(snap.clone(), 0);
+    let _ = host.build_scene(vp, 1., Some(true), 0);
+    host.record_submitted_scene(1);
+    host.ack_scene_presented(1);
+    let layer_id = snap.document.layer_properties.layer.expect("active layer");
+    let slider = crate::SliderId::LayerOpacity(layer_id);
+    let rect = host.target_rect(TargetQuery::LayerOpacitySlider).expect("layer opacity slider");
+    let y = rect.y + rect.height * 0.5;
+    let start = [rect.x + rect.width * 0.2, y];
+    let down = host.dispatch_pointer(ctk::PointerEvent::mouse(ctk::MouseButton::Primary, ctk::PointerPhase::Down, start, vp, 10_000_000));
+    assert!(down.consumed);
+    let _ = host.build_scene(vp, 1., Some(true), 10_000_000);
+    host.record_submitted_scene(2);
+    host.ack_scene_presented(2);
+    let mut prev_val = host.optimistic_slider(&slider);
+    for step in 1..=20u64 {
+        let now = 500_000_000 + step * 16_000_000;
+        let pos = [rect.x + rect.width * (0.2 + 0.6 * step as f32 / 20.0), y];
+        let out = host.dispatch_pointer(ctk::PointerEvent::mouse(ctk::MouseButton::Primary, ctk::PointerPhase::Move, pos, vp, now));
+        assert!(out.needs_rebuild);
+        let (_, builds) = capture_mounted_builds(|| host.build_scene(vp, 1., Some(true), now));
+        assert!(builds.len() == 1 && matches!(builds[0], crate::hit::ComponentKey::Group(_)), "step {step} rebuilt unrelated panels: {builds:?}");
+        let val = host.optimistic_slider(&slider);
+        assert!(val.is_some() && val != prev_val, "step {step} did not advance slider value: {prev_val:?} -> {val:?}");
+        prev_val = val;
+    }
+    let up = host.dispatch_pointer(ctk::PointerEvent::mouse(ctk::MouseButton::Primary, ctk::PointerPhase::Up, [rect.x + rect.width * 0.8, y], vp, 900_000_000));
+    assert!(up.consumed);
+}
+
+#[test]
 fn changing_only_type_metrics_rebuilds_the_mounted_camera_readout() {
     let mut session = test_session();
     let viewport = [1600., 1000.];

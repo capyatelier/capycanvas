@@ -1423,14 +1423,20 @@ pub(crate) fn update_snapshot(
     snap_changed || reconciled || panels_rec || stale || refreshed
 }
 
+#[derive(Clone, Copy)]
+pub(crate) enum RepaintScope {
+    Panel(Panel),
+    Owner(ComponentKey),
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn build_scene_inner(
     state: &mut HostState, components: &mut Components<CapyComponent>, damage: &mut PodDamageTracker,
     viewport: [f32; 2], scale: f32, theme: CapyTheme, now_ns: u64,
-    mut inventory: Option<&mut WorkspaceInventory>, repaint_panel: Option<Panel>,
+    mut inventory: Option<&mut WorkspaceInventory>, repaint_scope: Option<RepaintScope>,
 ) -> BuiltScene {
     let (viewport, scale) = ([viewport[0].max(1.0), viewport[1].max(1.0)], scale.max(0.5));
-    let repaint = repaint_panel.filter(|_| viewport == state.last_viewport && scale == state.last_scale
+    let repaint = repaint_scope.filter(|_| viewport == state.last_viewport && scale == state.last_scale
         && !state.pending_full_redraw && !state.is_animating(components) && !state.screen_switch.is_animating() && inventory.is_none()
         && state.layout.resolved.is_some()
         && (state.layout.header_geometry.is_some() || state.layout.resolved.as_ref().is_some_and(|r| r.phone.is_some())));
@@ -1918,7 +1924,10 @@ pub(crate) fn build_scene_inner(
     };
     let mut tabs = workspace::previous_tabs(state).cloned().unwrap_or_default();
     let mut live_tab_groups = Vec::new();
-    let owners = repaint.map(|panel| state.panels.paint_owners(panel));
+    let owners = repaint.map(|scope| match scope {
+        RepaintScope::Panel(panel) => state.panels.paint_owners(panel),
+        RepaintScope::Owner(key) => vec![key],
+    });
     components.build_selected(
         &CapyCtx::build(state, frame), (viewport, scale), now_ns, &mut splice, |key| owners.as_ref().is_none_or(|owners| owners.contains(key)),
         |comp, subtree, tr| {

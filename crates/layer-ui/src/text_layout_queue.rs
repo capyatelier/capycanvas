@@ -332,6 +332,9 @@ impl TextEditQueue {
     pub(super) fn has_pending(&self) -> bool {
         self.pending.is_some()
     }
+    pub(super) fn is_preview(&self) -> bool {
+        self.pending.as_ref().is_some_and(|p| p.mode == TextEditMode::Preview)
+    }
 
     pub(super) fn has_pending_move(&self) -> bool {
         self.pending.as_ref().is_some_and(|p| p.moved().is_some())
@@ -662,9 +665,13 @@ impl<R: CanvasRenderer> UiSession<R> {
                 written: None,
             });
         }
-        self.layer_interaction.changed = true;
-        self.refresh_document();
-        self.refresh_commands();
+        if mode != TextEditMode::Preview {
+            self.layer_interaction.changed = true;
+            self.refresh_document();
+            self.refresh_commands();
+        } else {
+            self.quiet_refresh_owed = true;
+        }
         Ok(true)
     }
 
@@ -878,7 +885,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                 };
                 if commit_now {
                     let _ = self.commit_ready_pending_text_edit()?;
-                    let mut flags = regions::DOCUMENT | regions::COMMANDS | regions::CANVAS_BAR;
+                    let mut flags = regions::DOCUMENT | regions::COMMANDS | regions::CANVAS_BAR | self.flush_quiet_refresh();
                     if refresh_tools { flags |= regions::BRUSH; }
                     return Ok(self.changed(flags, true));
                 }
@@ -895,6 +902,21 @@ impl<R: CanvasRenderer> UiSession<R> {
                             if text.ready_result.is_some() { text.shown_preview.clone_from(&text.ready_result); }
                         }
                     }
+                }
+                if self.text_edits.is_preview() && !self.tries_fonts() {
+                    self.quiet_refresh_owed = true;
+                    return Ok(UiChange {
+                        revision: self.state.revision,
+                        canvas_wake: !same_as_shown,
+                        presentation_wake: true,
+                        ..Default::default()
+                    });
+                }
+                let flushed = self.flush_quiet_refresh();
+                if flushed != 0 {
+                    let mut flags = flushed;
+                    if refresh_tools { flags |= regions::BRUSH; }
+                    return Ok(self.changed(flags, true));
                 }
                 self.layer_interaction.changed = true;
                 if !refresh_tools
@@ -919,7 +941,8 @@ impl<R: CanvasRenderer> UiSession<R> {
             EditLayoutOutcome::Failed if self.text_edits.pending.as_ref().is_some_and(|p| reply.revision < p.revision) => Ok(UiChange::default()),
             EditLayoutOutcome::Failed => {
                 self.cancel_pending_text_edit();
-                Ok(self.changed(regions::DOCUMENT | regions::COMMANDS | regions::CANVAS_BAR, true))
+                let flushed = self.flush_quiet_refresh();
+                Ok(self.changed(regions::DOCUMENT | regions::COMMANDS | regions::CANVAS_BAR | flushed, true))
             }
         }
     }

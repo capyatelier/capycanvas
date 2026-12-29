@@ -247,7 +247,7 @@ pub struct ToolSettingsPanel {
     pub(super) dynamics_scroll: Option<ScrollView>,
     pub(crate) sliders: AppSliderGroup,
     pub(crate) scroll: ScrollView,
-    controls: NumericPanelControls,
+    pub(super) controls: NumericPanelControls,
     gradient: super::gradient::GradientEditor,
     curve_drag: Option<super::properties::CurveDrag>,
     curve_points: usize,

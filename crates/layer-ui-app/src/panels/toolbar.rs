@@ -49,6 +49,9 @@ struct ToolbarInteraction {
 }
 
 impl ToolbarPanel {
+    pub(super) fn has_active_slider_drag(&self) -> bool {
+        self.controls.state.has_active_drag() || self.tiles.brush_slider.is_dragging()
+    }
     pub fn new(panel: Panel, secondary: Option<ctk::MountId>) -> Self {
         let sliders = SliderGroup::with_filter(|id| {
             matches!(

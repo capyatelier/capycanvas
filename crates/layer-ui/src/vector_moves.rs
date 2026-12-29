@@ -598,7 +598,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         if !pressed { return if held.as_deref() == Some(key) { self.finish_vector_move(None).map(|()| true) } else { Ok(false) }; }
         if allowed && key == "escape" && (self.cancel_text_path_choice() || self.cancel_balloon_pick()) { self.refresh_tools(); return Ok(true); }
         if allowed && key == "escape" && held.is_some() { return Ok(self.cancel_vector_move()); }
-        if allowed && !modifiers.command && !modifiers.alt && !modifiers.shift && self.vector_moves.gesture.is_none() && !self.balloons.dragging() && self.editing_vector_layer().is_some() {
+        if allowed && !modifiers.command && !modifiers.alt && !modifiers.shift && self.vector_moves.gesture.is_none() && !self.quiet_preview_active() && self.editing_vector_layer().is_some() {
             if key == "escape" && self.layer_interaction.tool == LayerCanvasTool::EditPoints {
                 return self.object_tool(LayerCanvasTool::Move).map(|()| true);
             }

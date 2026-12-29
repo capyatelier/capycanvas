@@ -2105,7 +2105,8 @@ impl OwnerRuntime {
 
     fn publish_snapshot(&mut self, mut change: UiChange, source: SnapshotSource) {
         let batched = std::mem::take(&mut self.batch_force_notify);
-        let ack_advanced = self.sync_acked_seq() != self.snapshot.acked_action_seq;
+        let ack_advanced = self.sync_acked_seq() != self.snapshot.acked_action_seq
+            && !self.session.quiet_preview_active();
         let turn_pending = self.shown_snapshot.geometry_epoch < self.applied_geometry.turned_at;
         let force_notify_ui = matches!(source, SnapshotSource::Action) || batched || ack_advanced || turn_pending;
         let effective_source = if force_notify_ui { SnapshotSource::Action } else { source };
@@ -2300,6 +2301,7 @@ impl OwnerRuntime {
         self.pending_regions |= change.regions;
         self.batch_regions |= change.regions;
         self.needs_present |= change.needs_present();
+        self.cursor_dirty |= change.presentation_wake;
     }
 
     fn poll_brush_swatches(&mut self) {
@@ -2517,7 +2519,9 @@ impl OwnerRuntime {
                     }
                 }
                 self.batch_regions |= change.regions;
-                self.batch_force_notify = true;
+                if change.regions != 0 || !self.session.quiet_preview_active() {
+                    self.batch_force_notify = true;
+                }
                 self.batch_accepted_ns = self.batch_accepted_ns.max(accepted_ns);
                 self.observe_workspace_regions(change.regions);
                 if (change.regions & layer_ui::regions::HOST) != 0 {
@@ -5286,7 +5290,8 @@ impl ModelApp for OwnerLoopState {
         self.rt.publish_language();
         self.rt.receive_canvas_replies();
         if self.rt.session.renderer_mut().hdr_display != self.rt.session.state().hdr_display_available
-            || self.rt.sync_acked_seq() != self.rt.snapshot.acked_action_seq
+            || (self.rt.sync_acked_seq() != self.rt.snapshot.acked_action_seq
+                && !self.rt.session.quiet_preview_active())
         {
             let change = UiChange { revision: self.rt.session.state().revision, ..Default::default() };
             self.rt.publish_snapshot(change, SnapshotSource::Action);
@@ -6107,6 +6112,63 @@ mod tests {
             }
         }
         assert!(saw_acked);
+    }
+
+    #[test]
+    fn quiet_text_slider_drag_withholds_snapshots_until_release() {
+        let mut owner = super::fixture::OwnerFixture::new([1200, 800]);
+        owner.turn();
+        owner.worker.report_startup(layer_render_wgpu::StartupProgress::COMPLETE);
+        owner.worker.show_drawing();
+        owner.settle(64);
+        owner.send(OwnerMsg::DispatchAsync {
+            action: UiAction::Invoke { command: layer_ui::CommandId::Text },
+            seq: 1,
+            accepted_ns: 1_000_000,
+        });
+        owner.settle(64);
+        let probe = UiAction::SetToolSetting { id: "size".into(), value: 36.0 };
+        let source = layer_ui::ControlSurface::ALL.into_iter().find_map(|surface| {
+            owner.runtime().snapshot.controls.find_action(surface, &probe)
+        }).expect("offered text size control");
+        let cid = layer_ui::ContactId::new(1, std::num::NonZeroU64::new(1).unwrap());
+        let turn = owner.runtime().snapshot.phone_turn_generation;
+        owner.send(OwnerMsg::DispatchAsync {
+            action: layer_ui::ControlInput::down(
+                source,
+                cid,
+                turn,
+                UiAction::ToolSettingContact { id: "size".into(), phase: ContactPhase::Down, value: Some(36.0), gesture_id: 0 },
+            ),
+            seq: 2,
+            accepted_ns: 2_000_000,
+        });
+        owner.settle(16);
+        while owner.ui.try_recv().is_ok() {}
+        for step in 1..=20u64 {
+            owner.send(OwnerMsg::DispatchAsync {
+                action: layer_ui::ControlInput::moved(
+                    cid,
+                    UiAction::ToolSettingContact { id: "size".into(), phase: ContactPhase::Move, value: Some(36.0 + step as f32), gesture_id: 0 },
+                ),
+                seq: 2 + step,
+                accepted_ns: (2 + step) * 16_000_000,
+            });
+            owner.turn();
+        }
+        let snapshots_during: usize = owner.ui.try_iter().filter(|m| matches!(m, UiMsg::Snapshot(_))).count();
+        assert_eq!(snapshots_during, 0, "quiet slider move published {snapshots_during} snapshots");
+        owner.send(OwnerMsg::DispatchAsync {
+            action: layer_ui::ControlInput::up(
+                cid,
+                UiAction::ToolSettingContact { id: "size".into(), phase: ContactPhase::Up, value: Some(56.0), gesture_id: 0 },
+            ),
+            seq: 23,
+            accepted_ns: 400_000_000,
+        });
+        owner.settle(64);
+        let after: Vec<_> = owner.ui.try_iter().filter_map(|m| match m { UiMsg::Snapshot(s) => Some(s), _ => None }).collect();
+        assert!(!after.is_empty() && after.last().unwrap().acked_action_seq >= 23, "release must publish final acked snapshot");
     }
 
     #[test]

@@ -1552,4 +1552,336 @@ mod text_properties_tests {
             imported.report.items,
         );
     }
+
+    const CHROME_IGNORED: u32 = regions::COLOR_PREVIEW
+        | regions::PRESSURE_CALIBRATION
+        | regions::TILT_CALIBRATION
+        | regions::CANVAS_BAR_GEOMETRY;
+
+    fn quiet_counts(f: impl FnOnce() -> usize) -> (usize, usize, usize) {
+        let d0 = test_support::DOCUMENT_REFRESHES.with(std::cell::Cell::get);
+        let c0 = test_support::COMMAND_REFRESHES.with(std::cell::Cell::get);
+        let panels = f();
+        (
+            test_support::DOCUMENT_REFRESHES.with(std::cell::Cell::get) - d0,
+            test_support::COMMAND_REFRESHES.with(std::cell::Cell::get) - c0,
+            panels,
+        )
+    }
+
+    fn count_panel_change(change: &UiChange) -> usize {
+        usize::from((change.regions & !CHROME_IGNORED) != 0)
+    }
+
+    fn drag_pen_event(seq: u64, clock: u64, p: Point, phase: PenPhase) -> PenEvent {
+        PenEvent {
+            device_id: 1,
+            sequence: seq,
+            timestamp_ns: clock,
+            view_revision: 0,
+            surface_position: p,
+            pressure: if matches!(phase, PenPhase::Up | PenPhase::Cancel) { 0.0 } else { 0.5 },
+            tilt_radians: [0.0; 2],
+            twist_radians: 0.0,
+            distance: 0.0,
+            phase,
+            tool: layer_engine::ToolKind::Mouse,
+            flags: layer_engine::SampleFlags::PRIMARY,
+        }
+    }
+
+    fn step_pen(s: &mut UiSession<Recorder>, seq: u64, phase: PenPhase, doc: [f64; 2], clock: &mut u64) -> usize {
+        let p = surface_at(s, doc);
+        s.pen(drag_pen_event(seq, *clock, p, phase));
+        *clock += 16_000_000;
+        let frame = s.frame(*clock, *clock + 16_000_000).unwrap();
+        let mut panels = count_panel_change(&frame);
+        while let Some(job) = s.take_text_layout() {
+            let reply = s.finish_text_layout(job.run()).unwrap();
+            panels += count_panel_change(&reply);
+            *clock += 16_000_000;
+            let after = s.frame(*clock, *clock + 16_000_000).unwrap();
+            panels += count_panel_change(&after);
+        }
+        panels
+    }
+
+    fn step_action(s: &mut UiSession<Recorder>, action: UiAction, clock: &mut u64) -> usize {
+        let change = s.dispatch(action).unwrap();
+        let mut panels = count_panel_change(&change);
+        *clock += 16_000_000;
+        let frame = s.frame(*clock, *clock + 16_000_000).unwrap();
+        panels += count_panel_change(&frame);
+        while let Some(job) = s.take_text_layout() {
+            let reply = s.finish_text_layout(job.run()).unwrap();
+            panels += count_panel_change(&reply);
+            *clock += 16_000_000;
+            let after = s.frame(*clock, *clock + 16_000_000).unwrap();
+            panels += count_panel_change(&after);
+        }
+        panels
+    }
+
+    fn wheel_pick(step: f32) -> ColorAction {
+        ColorAction::PickWheel {
+            part: ColorWheelPart::Field,
+            point: [70.0 + step * 3.0, 70.0 + (step * 1.5).sin() * 20.0],
+            size: 200.0,
+        }
+    }
+
+    fn balloon_with_30_words(s: &mut UiSession<Recorder>) -> (OccurrenceHandle, ItemId, [f64; 2], [f64; 2]) {
+        invoke(s, CommandId::Balloon);
+        s.dispatch(UiAction::SetToolSetting { id: "size".into(), value: 24.0 }).unwrap();
+        let (a, m, b) = (surface_at(s, [200.0, 160.0]), surface_at(s, [420.0, 290.0]), surface_at(s, [640.0, 420.0]));
+        press(s, 10, &[a, m, b]);
+        lay_out(s);
+        let words = "We have been walking over this long and narrow ridge twice already today and still nobody has seen the pond that you promised would be waiting for us behind the old trees";
+        text(s, TextAction::Write { write: TextWrite::text(words) });
+        text(s, TextAction::Done);
+        invoke(s, CommandId::Move);
+        let (layer, pid) = s.selected_vector_items().map(|sel| (sel.layer, *sel.items.iter().next().unwrap())).unwrap();
+        let grips = s.balloon_handle_grips();
+        let corner = grips.iter().copied().max_by(|a, b| (a[0] + a[1]).total_cmp(&(b[0] + b[1]))).unwrap();
+        let tail = grips.iter().copied().max_by(|a, b| a[1].total_cmp(&b[1])).unwrap();
+        (layer, pid, corner, tail)
+    }
+
+    fn plain_oval_corner(s: &mut UiSession<Recorder>) -> [f64; 2] {
+        invoke(s, CommandId::NewVectorLayer);
+        s.object_tool(LayerCanvasTool::Figure { shape: FigureShape::Ellipse, paint: FigurePaint::Outline }).unwrap();
+        let (a, m, b) = (surface_at(s, [200.0, 160.0]), surface_at(s, [380.0, 280.0]), surface_at(s, [560.0, 400.0]));
+        press(s, 10, &[a, m, b]);
+        invoke(s, CommandId::Move);
+        let bounds = s.selected_vector_bounds().expect("oval selected");
+        [f64::from(bounds[2]), f64::from(bounds[3])]
+    }
+
+    #[test]
+    fn quiet_drags_match_dragged_oval_and_refresh_once_at_release() {
+        let mut clock = 1_000_000_000u64;
+
+        let mut oval_s = props_session();
+        let oval_corner = plain_oval_corner(&mut oval_s);
+        step_pen(&mut oval_s, 100, PenPhase::Down, oval_corner, &mut clock);
+        let oval = quiet_counts(|| {
+            (1..=20).map(|i| step_pen(&mut oval_s, 100 + i, PenPhase::Move, [oval_corner[0] - i as f64 * 4.0, oval_corner[1] - i as f64 * 2.0], &mut clock)).sum()
+        });
+        step_pen(&mut oval_s, 130, PenPhase::Up, [oval_corner[0] - 80.0, oval_corner[1] - 40.0], &mut clock);
+
+        let oval_color = {
+            let mut s = props_session();
+            let _ = plain_oval_corner(&mut s);
+            let scope = ColorContactScope::new(1, s.color_edit_context(), ColorContactKind::Wheel);
+            step_action(&mut s, UiAction::ScopedColorContact {
+                scope,
+                phase: ContactPhase::Down,
+                action: Some(wheel_pick(0.0)),
+            }, &mut clock);
+            let counts = quiet_counts(|| {
+                (1..=20).map(|i| {
+                    step_action(&mut s, UiAction::ScopedColorContact {
+                        scope,
+                        phase: ContactPhase::Move,
+                        action: Some(wheel_pick(i as f32)),
+                    }, &mut clock)
+                }).sum()
+            });
+            step_action(&mut s, UiAction::ScopedColorContact { scope, phase: ContactPhase::Up, action: None }, &mut clock);
+            counts
+        };
+
+        let mut bs = props_session();
+        let (blayer, bpid, bcorner, btail) = balloon_with_30_words(&mut bs);
+        let steps_before = bs.engine.undo_len();
+        step_pen(&mut bs, 200, PenPhase::Down, btail, &mut clock);
+        let tail = quiet_counts(|| {
+            (1..=20).map(|i| step_pen(&mut bs, 200 + i, PenPhase::Move, [btail[0] - i as f64 * 5.0, btail[1] + i as f64 * 3.0], &mut clock)).sum()
+        });
+        assert!(tail.0 <= oval.0 && tail.1 <= oval.1 && tail.2 <= oval.2, "balloon tail {tail:?} exceeded oval {oval:?}");
+        let tail_up = quiet_counts(|| step_pen(&mut bs, 230, PenPhase::Up, [btail[0] - 100.0, btail[1] + 60.0], &mut clock));
+        assert!(tail_up.0 >= 1 && tail_up.2 >= 1 && bs.engine.undo_len() == steps_before + 1, "tail release must refresh and commit: {tail_up:?}");
+
+        let steps_before = bs.engine.undo_len();
+        step_pen(&mut bs, 300, PenPhase::Down, bcorner, &mut clock);
+        let corner = quiet_counts(|| {
+            (1..=20).map(|i| step_pen(&mut bs, 300 + i, PenPhase::Move, [bcorner[0] - i as f64 * 5.0, bcorner[1] - i as f64 * 3.0], &mut clock)).sum()
+        });
+        assert!(corner.0 <= oval.0 && corner.1 <= oval.1 && corner.2 <= oval.2, "balloon corner {corner:?} exceeded oval {oval:?}");
+        let corner_up = quiet_counts(|| step_pen(&mut bs, 330, PenPhase::Up, [bcorner[0] - 100.0, bcorner[1] - 60.0], &mut clock));
+        assert!(corner_up.0 >= 1 && corner_up.2 >= 1 && bs.engine.undo_len() == steps_before + 1, "corner release must refresh and commit: {corner_up:?}");
+        let _ = (blayer, bpid);
+
+        let mut ws = props_session();
+        let (wlayer, witem) = create_box_text(&mut ws, "abcde fghijklmnopqrs", 36.0, TextFlow::Horizontal);
+        text(&mut ws, TextAction::Edit);
+        let (_, wframe0, _) = current_text(&ws, wlayer, witem);
+        let right = [AT[0] + wframe0.size.unwrap()[0], AT[1] + wframe0.size.unwrap()[1] * 0.5];
+        step_pen(&mut ws, 400, PenPhase::Down, right, &mut clock);
+        let mut caret_present = true;
+        let box_side = quiet_counts(|| {
+            (1..=20).map(|i| {
+                let p = step_pen(&mut ws, 400 + i, PenPhase::Move, [right[0] - i as f64 * 3.0, right[1]], &mut clock);
+                let mut segs = Vec::new();
+                ws.append_layer_overlay(&mut segs);
+                caret_present &= !segs.is_empty();
+                p
+            }).sum()
+        });
+        assert!(caret_present, "frame/caret overlay vanished during box drag");
+        assert!(box_side.0 <= oval.0 && box_side.1 <= oval.1 + 1 && box_side.2 <= oval.2 + 1, "box side {box_side:?} exceeded oval {oval:?}");
+        let box_up = quiet_counts(|| step_pen(&mut ws, 430, PenPhase::Up, [right[0] - 60.0, right[1]], &mut clock));
+        assert!(box_up.0 >= 1 && box_up.2 >= 1, "box side release must refresh: {box_up:?}");
+        let (_, wframe, _) = current_text(&ws, wlayer, witem);
+        assert!(wframe.size.unwrap()[0] < 210.0);
+
+        step_action(&mut ws, UiAction::ToolSettingContact { id: "size".into(), phase: ContactPhase::Down, value: Some(36.0), gesture_id: 1 }, &mut clock);
+        let open_size = quiet_counts(|| {
+            (1..=20).map(|i| step_action(&mut ws, UiAction::ToolSettingContact {
+                id: "size".into(),
+                phase: ContactPhase::Move,
+                value: Some(36.0 + i as f32),
+                gesture_id: 1,
+            }, &mut clock)).sum()
+        });
+        assert!(open_size.0 <= oval.0 && open_size.1 <= oval.1 && open_size.2 <= oval.2, "open size slider {open_size:?} exceeded oval {oval:?}");
+        let open_up = quiet_counts(|| step_action(&mut ws, UiAction::ToolSettingContact {
+            id: "size".into(),
+            phase: ContactPhase::Up,
+            value: Some(56.0),
+            gesture_id: 1,
+        }, &mut clock));
+        assert!(open_up.0 >= 1 || open_up.2 >= 1, "open size release must refresh: {open_up:?}");
+
+        let mut cs = props_session();
+        let (clayer, citem) = create_point_text(&mut cs, "abcde fghijklmnopqrs", 32.0, TextFlow::Horizontal);
+        step_action(&mut cs, slide(clayer, ContactPhase::Down, "text_size", 32.0), &mut clock);
+        let closed_size = quiet_counts(|| {
+            (1..=20).map(|i| step_action(&mut cs, slide(clayer, ContactPhase::Move, "text_size", 32.0 + i as f64), &mut clock)).sum()
+        });
+        assert!(closed_size.0 <= oval.0 && closed_size.1 <= oval.1 && closed_size.2 <= oval.2, "closed size slider {closed_size:?} exceeded oval {oval:?}");
+        let closed_up = quiet_counts(|| step_action(&mut cs, slide(clayer, ContactPhase::Up, "text_size", 52.0), &mut clock));
+        assert!(closed_up.0 >= 1 && closed_up.2 >= 1, "closed size release must refresh: {closed_up:?}");
+        assert_eq!(ctrl(&cs, "text_size").unwrap().value, EffectValue::Number(52.0));
+        assert_eq!(first_char(&cs, clayer, citem).size, Some(52.0));
+
+        step_action(&mut cs, slide(clayer, ContactPhase::Down, "text_tracking", 0.0), &mut clock);
+        let tracking = quiet_counts(|| {
+            (1..=20).map(|i| step_action(&mut cs, slide(clayer, ContactPhase::Move, "text_tracking", i as f64 * 0.01), &mut clock)).sum()
+        });
+        assert!(tracking.0 <= oval.0 && tracking.1 <= oval.1 && tracking.2 <= oval.2, "letter spacing {tracking:?} exceeded oval {oval:?}");
+        let track_up = quiet_counts(|| step_action(&mut cs, slide(clayer, ContactPhase::Up, "text_tracking", 0.2), &mut clock));
+        assert!(track_up.0 >= 1 && track_up.2 >= 1, "letter spacing release must refresh: {track_up:?}");
+        assert_eq!(ctrl(&cs, "text_tracking").unwrap().value, EffectValue::Number(0.2));
+
+        let color_before = first_char(&cs, clayer, citem).paint.clone();
+        let scope = ColorContactScope::new(2, cs.color_edit_context(), ColorContactKind::Wheel);
+        step_action(&mut cs, UiAction::ScopedColorContact {
+            scope,
+            phase: ContactPhase::Down,
+            action: Some(wheel_pick(0.0)),
+        }, &mut clock);
+        let color = quiet_counts(|| {
+            (1..=20).map(|i| {
+                step_action(&mut cs, UiAction::ScopedColorContact {
+                    scope,
+                    phase: ContactPhase::Move,
+                    action: Some(wheel_pick(i as f32)),
+                }, &mut clock)
+            }).sum()
+        });
+        assert!(color.0 <= oval_color.0 && color.1 <= oval_color.1 && color.2 <= oval_color.2, "text color wheel {color:?} exceeded oval {oval_color:?}");
+        let color_up = quiet_counts(|| step_action(&mut cs, UiAction::ScopedColorContact { scope, phase: ContactPhase::Up, action: None }, &mut clock));
+        assert!(color_up.0 >= 1 && color_up.2 >= 1, "color wheel release must refresh: {color_up:?}");
+        assert_ne!(first_char(&cs, clayer, citem).paint, color_before, "color wheel scrub must commit new text color");
+    }
+
+    #[test]
+    fn quiet_drags_escape_cancels_instead_of_deselecting_and_all_exits_refresh() {
+        let mut clock = 2_000_000_000u64;
+
+        let mut s = props_session();
+        let (layer, item) = create_point_text(&mut s, "Sea house", 30.0, TextFlow::Horizontal);
+        step_action(&mut s, slide(layer, ContactPhase::Down, "text_size", 42.0), &mut clock);
+        step_action(&mut s, slide(layer, ContactPhase::Move, "text_size", 50.0), &mut clock);
+        let cancel_up = quiet_counts(|| step_action(&mut s, slide(layer, ContactPhase::Cancel, "text_size", 50.0), &mut clock));
+        assert!(cancel_up.0 >= 1 && sizes_of(&s, layer) == [Some(30.0)] && ctrl(&s, "text_size").unwrap().value == EffectValue::Number(30.0));
+
+        step_action(&mut s, slide(layer, ContactPhase::Down, "text_size", 44.0), &mut clock);
+        let esc = quiet_counts(|| {
+            let reply = s.input(UiInput::Key { key: "escape".into(), latin: None, pressed: true, repeat: false, modifiers: Modifiers::default(), editing: false, divider: None }).unwrap();
+            count_panel_change(&reply.change)
+        });
+        assert!(
+            esc.0 >= 1
+                && s.selected_text() == Some((layer, item))
+                && sizes_of(&s, layer) == [Some(30.0)]
+                && ctrl(&s, "text_size").unwrap().value == EffectValue::Number(30.0),
+            "escape must cancel active slider without deselecting: esc={esc:?} sel={:?} sizes={:?} prop={:?}",
+            s.selected_text(),
+            sizes_of(&s, layer),
+            ctrl(&s, "text_size").map(|c| &c.value),
+        );
+
+        step_action(&mut s, slide(layer, ContactPhase::Down, "text_size", 48.0), &mut clock);
+        let blur = quiet_counts(|| {
+            let reply = s.input(UiInput::Blur).unwrap();
+            count_panel_change(&reply.change)
+        });
+        assert!(blur.0 >= 1 && sizes_of(&s, layer) == [Some(30.0)] && ctrl(&s, "text_size").unwrap().value == EffectValue::Number(30.0));
+
+        let late_job = {
+            s.dispatch(slide(layer, ContactPhase::Down, "text_size", 45.0)).unwrap();
+            s.dispatch(slide(layer, ContactPhase::Move, "text_size", 60.0)).unwrap();
+            let job = s.take_text_layout().unwrap();
+            s.dispatch(slide(layer, ContactPhase::Up, "text_size", 60.0)).unwrap();
+            job
+        };
+        let late = quiet_counts(|| {
+            let change = s.finish_text_layout(late_job.run()).unwrap();
+            count_panel_change(&change)
+        });
+        assert!(late.0 >= 1 && late.2 >= 1 && sizes_of(&s, layer) == [Some(60.0)] && ctrl(&s, "text_size").unwrap().value == EffectValue::Number(60.0));
+
+        let (mut rs, layout) = refusing_session();
+        let (rlayer, _) = create_point_text(&mut rs, "Sea house", 24.0, TextFlow::Horizontal);
+        rs.dispatch(slide(rlayer, ContactPhase::Down, "text_size", 34.0)).unwrap();
+        lay_out(&mut rs);
+        rs.dispatch(slide(rlayer, ContactPhase::Move, "text_size", 46.0)).unwrap();
+        layout.1.store(1, std::sync::atomic::Ordering::Relaxed);
+        let job = rs.take_text_layout().unwrap();
+        let err_out = quiet_counts(|| {
+            let change = rs.finish_text_layout(job.run()).unwrap();
+            count_panel_change(&change)
+        });
+        assert!(err_out.0 >= 1 && err_out.2 >= 1 && sizes_of(&rs, rlayer) == [Some(24.0)] && ctrl(&rs, "text_size").unwrap().value == EffectValue::Number(24.0));
+
+        let mut bs = props_session();
+        let (_, _, bcorner, _) = balloon_with_30_words(&mut bs);
+        step_pen(&mut bs, 500, PenPhase::Down, bcorner, &mut clock);
+        step_pen(&mut bs, 501, PenPhase::Move, [bcorner[0] - 40.0, bcorner[1] - 20.0], &mut clock);
+        let b_blur = quiet_counts(|| {
+            let reply = bs.input(UiInput::Blur).unwrap();
+            clock += 16_000_000;
+            let f = bs.frame(clock, clock + 16_000_000).unwrap();
+            count_panel_change(&reply.change) + count_panel_change(&f)
+        });
+        assert!(b_blur.0 >= 1 && !bs.balloons.dragging(), "blur must cancel balloon corner drag and refresh");
+
+        let mut ws = props_session();
+        let (wlayer, witem) = create_box_text(&mut ws, "abcde fghijklmnopqrs", 36.0, TextFlow::Horizontal);
+        text(&mut ws, TextAction::Edit);
+        let (_, wframe0, _) = current_text(&ws, wlayer, witem);
+        let right = [AT[0] + wframe0.size.unwrap()[0], AT[1] + wframe0.size.unwrap()[1] * 0.5];
+        step_pen(&mut ws, 600, PenPhase::Down, right, &mut clock);
+        ws.pen(drag_pen_event(601, clock, surface_at(&ws, [right[0] - 50.0, right[1]]), PenPhase::Move));
+        let box_late = ws.take_text_layout().unwrap();
+        ws.pen(drag_pen_event(602, clock + 16_000_000, surface_at(&ws, [right[0] - 50.0, right[1]]), PenPhase::Up));
+        let box_reply = quiet_counts(|| {
+            let c = ws.finish_text_layout(box_late.run()).unwrap();
+            count_panel_change(&c)
+        });
+        assert!(box_reply.0 >= 1 && box_reply.2 >= 1, "late box layout reply after release must refresh: {box_reply:?}");
+        let _ = item;
+    }
 }

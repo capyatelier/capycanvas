@@ -394,6 +394,7 @@ pub struct UiSession<R: CanvasRenderer> {
     pub(crate) state: Box<UiState>,
     last_toolbar_context: Option<ToolbarContext>,
     frame_commands_pending: bool,
+    pub(super) quiet_refresh_owed: bool,
     published_idle: IdleGates,
     pub(crate) brush_stamps: crate::toolbar_preview::StampRequests,
     canvas_bar: canvas_bar::CanvasBarState,
@@ -958,6 +959,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             effect_catalog,
             last_toolbar_context: None,
             frame_commands_pending: false,
+            quiet_refresh_owed: false,
             published_idle: IdleGates::default(),
             brush_stamps: Default::default(),
             canvas_bar: Default::default(),
@@ -1496,6 +1498,10 @@ impl<R: CanvasRenderer> UiSession<R> {
             None => self.route_input(input, cancel_reason)?,
         };
         reply.change = held.merged(reply.change);
+        let flushed = self.flush_quiet_refresh();
+        if flushed != 0 {
+            reply.change = reply.change.merged(self.changed(flushed, true));
+        }
         if !self.touch.contacts.active() { self.finger.withdrawn = false; }
         if self.canvas_bar_holds_changed() {
             reply.change = reply.change.merged(self.changed(0, false));
@@ -4132,6 +4138,18 @@ impl<R: CanvasRenderer> UiSession<R> {
             change.regions |= retired | self.settle_open_step();
             change.canvas_wake |= retired & regions::DOCUMENT != 0;
         }
+        if self.quiet_preview_active() {
+            self.quiet_refresh_owed = true;
+        } else {
+            let flushed = self.flush_quiet_refresh();
+            if flushed != 0 {
+                let extra = self.changed(flushed, true);
+                match &mut result {
+                    Ok(change) => *change = change.merged(extra),
+                    Err(_) => self.defer_publication(extra),
+                }
+            }
+        }
         result
     }
 
@@ -5273,30 +5291,34 @@ impl<R: CanvasRenderer> UiSession<R> {
                         extra_regions |= self.effect_action(EffectAction::Gesture { phase: ContactPhase::Move, action })?;
                         self.effect_gesture.is_some().then_some(rows)
                     }
-                    EffectAction::Gesture { phase: ContactPhase::Move, action }
+                    EffectAction::Gesture { phase: phase @ (ContactPhase::Down | ContactPhase::Move), action }
                         if matches!(
                             action.as_ref(),
                             EffectAction::Set { key, .. } | EffectAction::Number { key, .. }
-                                if text_properties::is_text_outline_property(key)
-                                    || (self.typing.open() && text_letter_properties::is_text_property(key))
+                                if text_letter_properties::is_text_property(key)
                         ) && self.selection_masks.target().is_none() =>
                     {
-                        let (EffectAction::Set { layer, key, .. } | EffectAction::Number { layer, key, .. }) = action.as_ref() else { unreachable!() };
-                        let handle = occurrence_handle(*layer)?;
-                        let typing_story = self.typing.open() && !text_properties::is_text_outline_property(key);
-                        extra_regions |= self.effect_action(EffectAction::Gesture { phase: ContactPhase::Move, action })?;
-                        if typing_story {
-                            self.refresh_layer_properties();
-                            extra_regions |= BRUSH;
+                        let (EffectAction::Set { key, .. } | EffectAction::Number { key, .. }) = action.as_ref() else { unreachable!() };
+                        let sync = effects::property_value(&self.state.layer_properties, key, &action, self.state.colors.definition(), &self.state.localization)
+                            .ok()
+                            .map(|val| (key.clone(), val));
+                        extra_regions |= self.effect_action(EffectAction::Gesture { phase, action })?;
+                        if let Some((key, layer_core::EffectValue::Number(v))) = sync {
+                            if let Some(c) = self.state.layer_properties.controls.iter_mut().find(|c| c.key == key) {
+                                c.value = layer_core::EffectValue::Number(v);
+                            }
+                            if key == "text_size" && self.typing.open() {
+                                self.set_live_tool_size(v);
+                            }
                         }
-                        self.effect_gesture.is_some().then_some(vec![handle])
+                        None
                     }
                     other => {
                         extra_regions |= self.effect_action(other)?;
                         None
                     }
                 };
-                if self.effect_preview_waiting() {
+                if self.effect_preview_waiting() || (self.quiet_preview_active() && updated_rows.is_none() && !trial_target) {
                     (extra_regions, true)
                 } else if trial_target {
                     let picker_changed = picker_before != self.eyedropper.picking.previous.is_some();
@@ -5306,7 +5328,9 @@ impl<R: CanvasRenderer> UiSession<R> {
                     changed_layer_rows = Some(rows);
                     (DOCUMENT | extra_regions, true)
                 } else {
-                    self.refresh_document();
+                    if !self.quiet_refresh_owed {
+                        self.refresh_document();
+                    }
                     if extra_regions & (LAYOUT | CUSTOMIZATION) != 0 {
                         self.refresh_chrome();
                     }
@@ -6516,7 +6540,15 @@ impl<R: CanvasRenderer> UiSession<R> {
             if !host_report {self.restored_view=None;}
             if self.sync_work_area().1 {changed|=CAMERA;wake=true;}
         }
-        if self.engine.document().revision != revision || self.layer_interaction.changed {
+        let quiet_preview = self.quiet_preview_active();
+        let flushed = if quiet_preview {
+            self.quiet_refresh_owed = true;
+            0
+        } else {
+            self.flush_quiet_refresh()
+        };
+        changed |= flushed;
+        if flushed == 0 && !quiet_preview && (self.engine.document().revision != revision || self.layer_interaction.changed) {
             let interaction_changed = std::mem::take(&mut self.layer_interaction.changed);
             if let Some(handles) = changed_layer_rows.as_deref().filter(|_| !interaction_changed) {
                 self.refresh_layer_rows(handles);
@@ -6538,7 +6570,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         if closes_quick_menu && self.quick_menu_is_open() {
             changed |= self.close_quick_menu_internal(true)?;
         }
-        if self.refresh_commands() {
+        if flushed == 0 && (!quiet_preview || changed & COMMANDS != 0) && self.refresh_commands() {
             changed |= COMMANDS;
         }
         if cropping && !self.cropping() { changed |= regions::CAMERA; }
@@ -7496,10 +7528,19 @@ impl<R: CanvasRenderer> UiSession<R> {
         }
         changed |= self.recolor_selected_vector_paths(before_colors)?.0;
         self.sync_letters_after_edit();
-        let unpublished_preview = preview == Some([revision, self.engine.document().revision]) && !self.layer_interaction.changed
-            && self.engine.document().working.generation == working_generation
-            && self.path_styles() == self.vector_moves.shown_styles
-            && self.text_properties() == self.letters.shown_properties;
+        let quiet_preview = self.quiet_preview_active();
+        let flushed = if quiet_preview {
+            self.quiet_refresh_owed = true;
+            0
+        } else {
+            self.flush_quiet_refresh()
+        };
+        changed |= flushed;
+        let unpublished_preview = quiet_preview || flushed != 0
+            || (preview == Some([revision, self.engine.document().revision]) && !self.layer_interaction.changed
+                && self.engine.document().working.generation == working_generation
+                && self.path_styles() == self.vector_moves.shown_styles
+                && self.text_properties() == self.letters.shown_properties);
         if (self.engine.document().revision != revision || self.layer_interaction.changed) && !unpublished_preview {
             self.layer_interaction.changed = false;
             self.refresh_document();
@@ -7519,9 +7560,10 @@ impl<R: CanvasRenderer> UiSession<R> {
         let analyses_changed = self.poll_effect_analyses(now_ns)?;
         changed |= analyses_changed;
         let (undo_after, redo_after, _) = self.provisional_history_state();
-        let commands_changed = commands_pending || changed != 0 || (pinch != 0 && !self.animating_view())
-            || pending_edits != self.engine.has_pending_document_edits()
-            || command_activity != (self.canvas_idle(), undo_after, redo_after);
+        let commands_changed = flushed == 0 && ((!quiet_preview
+            && (commands_pending || changed != 0 || (pinch != 0 && !self.animating_view())
+                || pending_edits != self.engine.has_pending_document_edits()))
+            || command_activity != (self.canvas_idle(), undo_after, redo_after));
         if commands_changed && self.refresh_commands() {
             changed |= regions::COMMANDS;
         }
@@ -7552,6 +7594,44 @@ impl<R: CanvasRenderer> UiSession<R> {
         let after = self.engine.document().revision;
         let trial_after = self.filter_trial.as_ref().map(|t| t.candidate.revision);
         ((before != after).then_some([before, after]), trial_before != trial_after)
+    }
+    pub fn quiet_preview_active(&self) -> bool {
+        self.balloons.dragging()
+            || self.typing.dragging()
+            || (self.text_edits.is_preview() && !self.tries_fonts())
+            || self.effect_gesture.as_ref().is_some_and(effects::EffectGesture::is_text)
+            || self.controls.active_setting.as_ref().is_some_and(|e| self.is_quiet_text_setting(&e.setting_id))
+            || self.vector_moves.color_scrub.as_ref().is_some_and(vector_properties::VectorRestyleScrub::recolors_texts)
+            || self.letters.dragging()
+            || self.letters.color_scrub_active()
+            || self.letters.size_scrub_active()
+            || (self.typing.open() && self.color_history.has_contact())
+    }
+    pub(super) fn flush_quiet_refresh(&mut self) -> u32 {
+        if !self.quiet_refresh_owed || self.quiet_preview_active() { return 0; }
+        self.quiet_refresh_owed = false;
+        self.layer_interaction.changed = false;
+        self.offer_text_options();
+        self.refresh_document();
+        self.refresh_commands();
+        regions::DOCUMENT | regions::COMMANDS | regions::BRUSH | regions::CANVAS_BAR
+    }
+    pub(super) fn set_live_tool_size(&mut self, value: f32) {
+        if let Some(s) = self.state.tool_settings.iter_mut().find(|s| s.id == "size") {
+            s.value = value;
+        }
+        if let Some(bar) = &mut self.state.settings_bar {
+            for item in &mut bar.items {
+                if let ToolOption::Numeric(s) = &mut item.option && s.id == "size" {
+                    s.value = value;
+                }
+            }
+        }
+    }
+    pub(super) fn is_quiet_text_setting(&self, id: &str) -> bool {
+        (id == "size" && matches!(self.layer_interaction.tool, LayerCanvasTool::Text | LayerCanvasTool::Balloon))
+            || id == text_balloon::BALLOON_MARGIN
+            || id == TEXT_BEND
     }
     pub(crate) fn transforming_or_placing(&self) -> bool {
         self.operation.transforming() || self.objects.placing()
@@ -10433,6 +10513,8 @@ impl<R: CanvasRenderer> UiSession<R> {
     }
 
     fn refresh_document(&mut self) {
+        #[cfg(test)]
+        test_support::DOCUMENT_REFRESHES.with(|count| count.set(count.get() + 1));
         self.typing.steady_key = None;
         self.prune_stale_pending_text_edit();
         self.sync_object_session();

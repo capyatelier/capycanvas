@@ -12,6 +12,7 @@ pub(crate) struct ColorHistories {
     claimed: bool,
 }
 impl ColorHistories {
+    pub(super) fn has_contact(&self) -> bool { self.contact.is_some() }
     pub(super) fn open_text_before_contact(&self) -> Option<(OccurrenceHandle, VectorObject)> { self.contact.as_ref()?.open_text_before.clone() }
 }
 

@@ -940,13 +940,27 @@ impl PanelRegistry {
         offset
     }
 
-    pub(crate) fn paint_owners(&self, panel: Panel) -> Vec<ComponentKey> {
-        self.instances.values().filter(|i| i.panel == panel).map(|i| match i.slot {
+    fn owner_key(i: &PanelInstance) -> ComponentKey {
+        match i.slot {
             PanelSlot::Group(id) => ComponentKey::Group(id), PanelSlot::Drawer(id) => ComponentKey::Drawer(id),
             PanelSlot::Bubble(id) => ComponentKey::Bubble(id),
             PanelSlot::SettingsBar => ComponentKey::Panel(PanelSlot::SettingsBar, i.panel),
             PanelSlot::SettingsBarPopover => ComponentKey::Panel(PanelSlot::SettingsBarPopover, i.panel),
-        }).collect()
+        }
+    }
+    pub(crate) fn paint_owners(&self, panel: Panel) -> Vec<ComponentKey> {
+        self.instances.values().filter(|i| i.panel == panel).map(Self::owner_key).collect()
+    }
+    pub(crate) fn slider_repaint_owner(&self, captured: ComponentKey) -> Option<ComponentKey> {
+        let ComponentKey::Panel(slot, panel) = captured else { return None };
+        self.instances.values().find(|i| {
+            i.slot == slot && i.panel == panel
+                && (i.body.sliders().is_some_and(SliderGroup::has_active)
+                    || matches!(&i.body, PanelBody::Layers(p) if p.numbers.state.has_active_drag())
+                    || matches!(&i.body, PanelBody::Properties(p) if p.numbers.state.has_active_drag())
+                    || matches!(&i.body, PanelBody::ToolSettings(p) if p.controls.state.has_active_drag())
+                    || matches!(&i.body, PanelBody::Toolbar(p) if p.has_active_slider_drag()))
+        }).map(Self::owner_key)
     }
     pub(crate) fn mount_for(&self, slot: PanelSlot, panel: Panel) -> Option<MountId> {
         self.instances.iter().find_map(|(&m, i)| (i.slot == slot && i.panel == panel).then_some(m))

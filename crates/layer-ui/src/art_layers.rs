@@ -2506,6 +2506,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         if self.cancel_selection_contact() { return Ok(true); }
         let tonal=self.cancel_tonal();
         let effect = self.cancel_effect_gesture()?;
+        let typing_press = self.typing.cancel_press();
         let sweep = self.cancel_visibility_sweep()?;
         let sdr = self.cancel_sdr_gesture()?;
         let transform = self.cancel_object_interaction()? || self.cancel_transform()? || self.cancel_vector_move() | self.cancel_vector_path() | self.cancel_vector_points() | self.cancel_vector_correct() | self.cancel_vector_width_scrub();
@@ -2521,7 +2522,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         self.restore_fill_cancel();
         self.layer_interaction.fill_texture = None;
         if self.layer_interaction.path.is_empty() {
-            return Ok(tool_slider || tonal || selection || region || transform || effect || sweep || sdr || matching || prompt || shape_drag);
+            return Ok(tool_slider || tonal || selection || region || transform || effect || typing_press || sweep || sdr || matching || prompt || shape_drag);
         }
         if let Some((id, original)) = self.layer_interaction.original.take() {
             self.engine
