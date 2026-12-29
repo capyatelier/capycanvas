@@ -2880,3 +2880,254 @@ fn finger_object_handle_and_started_body_drag_do_not_open_color_picker() {
         still_hold_picks(&mut s, 61, [800., 500.], 2_000, &format!("canvas_{mode:?}"));
     }
 }
+
+#[test]
+fn finger_in_object_mode_matches_pen_for_crop_at_panel_and_text_on_path() {
+    use layer_core::authored::{
+        Affine64,
+        text::TextState,
+        vector::{Anchor, Fill, ItemId, Paint, PaintEntry, PathGeometry, PathItem, Record, Stroke, Style, Subpath, VectorObject},
+    };
+    let make_s = |mode: FingerDrawing| {
+        let mut s = session(Platform::Gtk);
+        s.set_viewport([1600., 1000.], [1600, 1000]).unwrap();
+        s.install_text_layout(&(Arc::new(Typesetter::new(FONTS.clone())) as Arc<dyn TextLayout>));
+        s.state.camera.zoom = 1.0;
+        s.state.camera.revision += 1;
+        s.state.settings.finger_drawing = mode;
+        s
+    };
+    let add_rect = |s: &mut UiSession<Recorder>, layer: OccurrenceHandle, r: [f64; 4], filled: bool| -> ItemId {
+        let anchors = [[r[0], r[1]], [r[0] + r[2], r[1]], [r[0] + r[2], r[1] + r[3]], [r[0], r[1] + r[3]]].map(Anchor::corner);
+        let entry = if filled {
+            PaintEntry::Fill(Fill { paint: Paint::color(layer_core::color::RgbColor::BLACK), unknown: None })
+        } else {
+            PaintEntry::Stroke(Stroke::new(Paint::color(layer_core::color::RgbColor::BLACK), 2.0))
+        };
+        let path = PathItem::new(ItemId(1), Arc::new(PathGeometry::new(vec![Subpath::new(&anchors, true)]).unwrap()), Arc::new(Style::new(vec![entry])));
+        let doc = s.engine.document();
+        let obj = doc.scene().vector_layer(layer).unwrap().clone();
+        let (added, updated) = VectorObject::from_records(vec![Record::Path(path)]).copy_items_into(&[ItemId(1)].into(), &obj, None).unwrap();
+        let id = *added.iter().next().unwrap();
+        let edit = doc.vector_object_edit(layer, updated).unwrap();
+        s.layer_edit(edit).unwrap();
+        id
+    };
+    let tap_doc = |s: &mut UiSession<Recorder>, by_finger: bool, id: u64, at: [f64; 2], ms: u64| {
+        let sp = surface_at(s, at);
+        if by_finger {
+            finger_tap(s, id, [sp.x, sp.y], ms);
+            finger_frames(s, ms + 200);
+        } else {
+            let t0 = 1_000_000_000 + ms * 1_000_000;
+            let r0 = s.input(pointer_input(id, ContactPhase::Down, PointerKind::Pen, PointerButton::Primary, [sp.x, sp.y], t0)).unwrap();
+            if r0.paint { s.pen(PenEvent { device_id: id, sequence: 0, timestamp_ns: t0, surface_position: sp, tool: ToolKind::Pen, phase: PenPhase::Down, ..event(s, 0, PenPhase::Down, 1.) }); }
+            let r1 = s.input(pointer_input(id, ContactPhase::Up, PointerKind::Pen, PointerButton::Primary, [sp.x, sp.y], t0 + 50_000_000)).unwrap();
+            if r1.paint { s.pen(PenEvent { device_id: id, sequence: 1, timestamp_ns: t0 + 50_000_000, surface_position: sp, tool: ToolKind::Pen, phase: PenPhase::Up, ..event(s, 0, PenPhase::Up, 0.) }); }
+        }
+        lay_out(s);
+    };
+    let make_balloon = |s: &mut UiSession<Recorder>| {
+        invoke(s, CommandId::Balloon);
+        let (p0, p1) = (surface_at(s, [200., 200.]), surface_at(s, [380., 300.]));
+        press(s, 10, &[p0, p1]);
+        write(s, "Hi");
+        text(s, TextAction::Done);
+        let layer = s.engine.document().working.occurrence.unwrap();
+        let bid = s.engine.document().scene().vector_layer(layer).unwrap().paths().find(|(_, p)| p.balloon.is_some()).unwrap().1.id;
+        (layer, bid)
+    };
+    let hit_doc = |s: &UiSession<Recorder>, at: [f64; 2]| {
+        let sp = surface_at(s, at);
+        s.object_touch_hit([sp.x, sp.y])
+    };
+
+    for (tag, by_finger, held) in [("pen", false, false), ("finger_move", true, false), ("finger_held", true, true)] {
+        let mut s = make_s(FingerDrawing::Object);
+        let (layer, bid) = make_balloon(&mut s);
+        let [ox, oy] = s.engine.document().scene().occurrence_offset64(layer);
+        add_rect(&mut s, layer, [100. - ox, 100. - oy, 260., 260.], false);
+        if held {
+            invoke(&mut s, CommandId::Brush);
+            let b = s.engine.document().scene().vector_layer(layer).unwrap().item_bounds(bid).unwrap();
+            tap_doc(&mut s, true, 1, [(b[0] + b[2]) * 0.5 + ox, (b[1] + b[3]) * 0.5 + oy], 100);
+            assert!(s.finger_object_held(), "{tag}: balloon held");
+        } else {
+            invoke(&mut s, CommandId::Move);
+            s.select_vector_items(layer, [bid].into()).unwrap();
+        }
+        s.dispatch(UiAction::Balloon { action: BalloonAction::CropAtPanel }).unwrap();
+        assert!(s.choosing_balloon_target(), "{tag}: crop prompt open");
+        let empty = [950., 800.];
+        tap_doc(&mut s, by_finger, 2, empty, 500);
+        assert!(s.choosing_balloon_target(), "{tag}: empty canvas tap keeps prompt open");
+        assert_eq!(s.finger_object_held(), held, "{tag}: empty tap keeps held state");
+        assert!(s.engine.document().scene().vector_layer(layer).unwrap().path_item(bid).unwrap().clip.is_none(), "{tag}: empty tap leaves uncropped");
+
+        let interior = [150., 150.];
+        tap_doc(&mut s, by_finger, 3, interior, 1_000);
+        assert!(!s.choosing_balloon_target(), "{tag}: unfilled panel closes prompt");
+        assert!(s.engine.document().scene().vector_layer(layer).unwrap().path_item(bid).unwrap().clip.is_some(), "{tag}: unfilled panel cropped");
+        assert!(!hit_doc(&s, empty) && !hit_doc(&s, interior), "{tag}: after answer finger hits only objects");
+    }
+
+    for (xform_name, m, local_pt) in [
+        ("moved", Affine64([1., 0., 0., 1., 300., 200.]), [150., 150.]),
+        ("scaled", Affine64([2., 0., 0., 2., 0., 0.]), [250., 250.]),
+        ("rotated", Affine64([0., 1., -1., 0., 800., 100.]), [150., 150.]),
+    ] {
+        for (who, by_finger) in [("pen", false), ("finger", true)] {
+            let mut s = make_s(FingerDrawing::Object);
+            let (layer, bid) = make_balloon(&mut s);
+            let [ox, oy] = s.engine.document().scene().occurrence_offset64(layer);
+            let pid = add_rect(&mut s, layer, [100. - ox, 100. - oy, 260., 260.], true);
+            invoke(&mut s, CommandId::Move);
+            s.select_vector_items(layer, [bid, pid].into()).unwrap();
+            invoke(&mut s, CommandId::GroupObjects);
+            let gid = *s.selected_vector_items().unwrap().items.iter().next().unwrap();
+            let obj = s.engine.document().scene().vector_layer(layer).unwrap().clone();
+            let moved_obj = obj.transform_items(&[gid].into(), m, true).unwrap();
+            s.show_moved_object(layer, obj, moved_obj, super::text_layout_queue::TextEditMode::Commit).unwrap();
+            lay_out(&mut s);
+            s.select_vector_items(layer, [bid].into()).unwrap();
+            s.dispatch(UiAction::Balloon { action: BalloonAction::CropAtPanel }).unwrap();
+            let outer = s.engine.document().scene().vector_layer(layer).unwrap().outer_placement(pid).unwrap();
+            let q = outer.map([local_pt[0] - ox, local_pt[1] - oy]);
+            let tap_pt = [q[0] + ox, q[1] + oy];
+            tap_doc(&mut s, by_finger, 10, tap_pt, 500);
+            assert!(!s.choosing_balloon_target(), "group_{xform_name}/{who}: prompt closed");
+            assert!(s.engine.document().scene().vector_layer(layer).unwrap().path_item(bid).unwrap().clip.is_some(), "group_{xform_name}/{who}: cropped");
+        }
+    }
+
+    {
+        let mut s = make_s(FingerDrawing::Object);
+        let (layer, bid) = make_balloon(&mut s);
+        let [ox, oy] = s.engine.document().scene().occurrence_offset64(layer);
+        add_rect(&mut s, layer, [100. - ox, 100. - oy, 260., 260.], false);
+        invoke(&mut s, CommandId::Move);
+        s.select_vector_items(layer, [bid].into()).unwrap();
+        s.dispatch(UiAction::Balloon { action: BalloonAction::CropAtPanel }).unwrap();
+        assert!(hit_doc(&s, [950., 800.]) && hit_doc(&s, [150., 150.]));
+        invoke(&mut s, CommandId::CancelTransform);
+        assert!(!s.choosing_balloon_target());
+        assert!(!hit_doc(&s, [950., 800.]) && !hit_doc(&s, [150., 150.]), "cancel restores object-only hits");
+    }
+
+    for (tag, by_finger, held) in [("pen", false, false), ("finger_move", true, false), ("finger_held", true, true)] {
+        let mut s = make_s(FingerDrawing::Object);
+        start_text(&mut s);
+        text(&mut s, TextAction::Look { look: TextLook::Size(40.) });
+        write(&mut s, "Hello");
+        text(&mut s, TextAction::Done);
+        let text_layer = s.engine.document().working.occurrence.unwrap();
+        let [tox, toy] = s.engine.document().scene().occurrence_offset64(text_layer);
+        let tid = s.engine.document().scene().vector_layer(text_layer).unwrap().texts().next().unwrap().id;
+        invoke(&mut s, CommandId::NewVectorLayer);
+        let path_layer = s.engine.document().working.occurrence.unwrap();
+        let [pox, poy] = s.engine.document().scene().occurrence_offset64(path_layer);
+        let line = PathItem::new(
+            ItemId(1),
+            Arc::new(PathGeometry::new(vec![Subpath::new(&[Anchor::corner([200. - pox, 500. - poy]), Anchor::corner([600. - pox, 500. - poy])], false)]).unwrap()),
+            Arc::new(Style::new(vec![PaintEntry::Stroke(Stroke::new(Paint::color(layer_core::color::RgbColor::BLACK), 3.0))])),
+        );
+        let second_line = PathItem::new(
+            ItemId(2),
+            Arc::new(PathGeometry::new(vec![Subpath::new(&[Anchor::corner([200. - pox, 650. - poy]), Anchor::corner([600. - pox, 650. - poy])], false)]).unwrap()),
+            Arc::new(Style::new(vec![PaintEntry::Stroke(Stroke::new(Paint::color(layer_core::color::RgbColor::BLACK), 3.0))])),
+        );
+        put_paths(&mut s, path_layer, vec![line, second_line]);
+        if held {
+            invoke(&mut s, CommandId::Brush);
+            let b = s.engine.document().scene().vector_layer(text_layer).unwrap().item_bounds(tid).unwrap();
+            tap_doc(&mut s, true, 20, [(b[0] + b[2]) * 0.5 + tox, (b[1] + b[3]) * 0.5 + toy], 100);
+            assert!(s.finger_object_held(), "{tag}: text held");
+        } else {
+            s.layer_action(LayerAction::SelectContent { id: occurrence_token(text_layer) }).unwrap();
+            invoke(&mut s, CommandId::Move);
+            s.select_vector_items(text_layer, [tid].into()).unwrap();
+        }
+        invoke(&mut s, CommandId::TextOnPath);
+        assert!(s.choosing_text_path(), "{tag}: text-path prompt open");
+        let empty = [950., 800.];
+        tap_doc(&mut s, by_finger, 21, empty, 500);
+        assert!(s.choosing_text_path(), "{tag}: empty tap keeps text-path prompt open");
+        assert_eq!(s.finger_object_held(), held, "{tag}: empty tap keeps text held");
+
+        let on_line = [400., 500.];
+        tap_doc(&mut s, by_finger, 22, on_line, 1_000);
+        assert!(!s.choosing_text_path(), "{tag}: other-layer path closes prompt");
+        let on_path = match s.engine.document().scene().vector_layer(text_layer).unwrap().text_item(tid).unwrap().state() {
+            TextState::Editable { frame, .. } => frame.curve.is_some(),
+            _ => false,
+        };
+        assert!(on_path, "{tag}: text placed on other layer's path");
+        assert!(!hit_doc(&s, empty) && !hit_doc(&s, [400., 650.]), "{tag}: after text-on-path finger hits only active layer objects");
+    }
+
+    {
+        let mut s = make_s(FingerDrawing::Object);
+        start_text(&mut s);
+        write(&mut s, "Hi");
+        text(&mut s, TextAction::Done);
+        let text_layer = s.engine.document().working.occurrence.unwrap();
+        let tid = s.engine.document().scene().vector_layer(text_layer).unwrap().texts().next().unwrap().id;
+        invoke(&mut s, CommandId::NewVectorLayer);
+        let path_layer = s.engine.document().working.occurrence.unwrap();
+        let [pox, poy] = s.engine.document().scene().occurrence_offset64(path_layer);
+        let line = PathItem::new(
+            ItemId(1),
+            Arc::new(PathGeometry::new(vec![Subpath::new(&[Anchor::corner([200. - pox, 500. - poy]), Anchor::corner([600. - pox, 500. - poy])], false)]).unwrap()),
+            Arc::new(Style::new(vec![PaintEntry::Stroke(Stroke::new(Paint::color(layer_core::color::RgbColor::BLACK), 3.0))])),
+        );
+        put_paths(&mut s, path_layer, vec![line]);
+        s.layer_action(LayerAction::SelectContent { id: occurrence_token(text_layer) }).unwrap();
+        invoke(&mut s, CommandId::Move);
+        s.select_vector_items(text_layer, [tid].into()).unwrap();
+        invoke(&mut s, CommandId::TextOnPath);
+        assert!(hit_doc(&s, [950., 800.]) && hit_doc(&s, [400., 500.]));
+        invoke(&mut s, CommandId::CancelTransform);
+        assert!(!s.choosing_text_path());
+        assert!(!hit_doc(&s, [950., 800.]) && !hit_doc(&s, [400., 500.]), "cancel text-on-path restores object-only hits");
+    }
+
+    {
+        let mut s = make_s(FingerDrawing::Off);
+        let (layer, bid) = make_balloon(&mut s);
+        let [ox, oy] = s.engine.document().scene().occurrence_offset64(layer);
+        add_rect(&mut s, layer, [100. - ox, 100. - oy, 260., 260.], false);
+        invoke(&mut s, CommandId::Move);
+        s.select_vector_items(layer, [bid].into()).unwrap();
+        s.dispatch(UiAction::Balloon { action: BalloonAction::CropAtPanel }).unwrap();
+        assert!(!hit_doc(&s, [150., 150.]), "Off ignores canvas during CropAtPanel");
+        tap_doc(&mut s, true, 30, [150., 150.], 500);
+        assert!(s.choosing_balloon_target(), "Off finger tap does not answer CropAtPanel");
+        assert!(s.engine.document().scene().vector_layer(layer).unwrap().path_item(bid).unwrap().clip.is_none());
+        invoke(&mut s, CommandId::CancelTransform);
+
+        let mut s2 = make_s(FingerDrawing::Off);
+        start_text(&mut s2);
+        write(&mut s2, "Hi");
+        text(&mut s2, TextAction::Done);
+        let text_layer = s2.engine.document().working.occurrence.unwrap();
+        let tid = s2.engine.document().scene().vector_layer(text_layer).unwrap().texts().next().unwrap().id;
+        invoke(&mut s2, CommandId::NewVectorLayer);
+        let path_layer = s2.engine.document().working.occurrence.unwrap();
+        let [pox, poy] = s2.engine.document().scene().occurrence_offset64(path_layer);
+        let line = PathItem::new(
+            ItemId(1),
+            Arc::new(PathGeometry::new(vec![Subpath::new(&[Anchor::corner([200. - pox, 500. - poy]), Anchor::corner([600. - pox, 500. - poy])], false)]).unwrap()),
+            Arc::new(Style::new(vec![PaintEntry::Stroke(Stroke::new(Paint::color(layer_core::color::RgbColor::BLACK), 3.0))])),
+        );
+        put_paths(&mut s2, path_layer, vec![line]);
+        s2.layer_action(LayerAction::SelectContent { id: occurrence_token(text_layer) }).unwrap();
+        invoke(&mut s2, CommandId::Move);
+        s2.select_vector_items(text_layer, [tid].into()).unwrap();
+        invoke(&mut s2, CommandId::TextOnPath);
+        assert!(!hit_doc(&s2, [400., 500.]), "Off ignores canvas during TextOnPath");
+        tap_doc(&mut s2, true, 31, [400., 500.], 500);
+        assert!(s2.choosing_text_path(), "Off finger tap does not answer TextOnPath");
+        invoke(&mut s2, CommandId::CancelTransform);
+        assert!(!s2.choosing_text_path());
+    }
+}

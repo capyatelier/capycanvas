@@ -19,7 +19,7 @@ against, and the process and pitfalls that keep the ports aligned.
   (`PhoneMenuNavigation`, `PhoneMenuView`). `dialog_presentation.rs` covers
   pages, alerts, canvas panels, headers and escape. Drawer sizing and color fit
   live in `drawers.rs` and `drawer_geometry.rs`; notices in
-  `notice_placement.rs`; One-finger drag in `finger_input.rs`; screen-rotation
+  `notice_placement.rs`; Finger tool in `finger_input.rs`; screen-rotation
   compensation in `camera.rs` (`Camera::resize_rotated`).
 - **The native transport is in `crates/layer-host`:**
   - **Snapshot fields:** `layout.phone`, `state.phone`, `phone_tools`,
@@ -122,7 +122,7 @@ visitors:
   - the Drawings page with several drawings, the current check, unsaved dots,
     close buttons and New drawing;
   - the bottom-pinned icon strip in both orientations: Gallery, Preferences,
-    Search, One-finger drag (its page), Zen and Swap Sides;
+    Search, Finger tool (its page), Zen and Swap Sides;
   - sideways subpage push and back swipe cancelled, halfway and completed, with
     the bottom strip staying stationary;
   - a scroll that cancels a row press and a release that activates at most one
@@ -212,7 +212,7 @@ Then run journeys, with assertions rather than full sheet pairing:
 ### Behaviour that images cannot show
 
 Assert these in Rust or XCTest:
-- **One-finger drag:**
+- **Finger tool:**
   - provisional finger strokes withdrawn by a second finger and by a hold,
     leaving no undo step;
   - Auto paints with a finger until a pen draws, survives a restart, and

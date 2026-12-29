@@ -147,6 +147,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             self.state.brush.tool, self.selection_masks.target(), self.rulers.visible,
             (self.rulers.station_point, self.rulers.selected, self.rulers.matching.is_some(), self.rulers.prompt.is_some()),
             self.clone_disc().map(|p| [p.x.to_bits(), p.y.to_bits()])).hash(&mut h);
+        (self.choosing_text_path(), self.choosing_balloon_target()).hash(&mut h);
         if let Some(m) = &self.rulers.matching {
             (m.target, m.edges.len()).hash(&mut h);
             for [a, b] in &m.edges {
