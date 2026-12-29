@@ -7915,6 +7915,134 @@ mod tests {
     }
 
     #[test]
+    fn pen_button_short_press_keeps_quick_menu_open_after_release_during_canvas_stroke() {
+        use content_input::{BatchMeta, ContactNormalizer, PressButton, Sample, SampleFlags, ToolKind};
+        use ctk_runtime::router::{ContactInput, InputRouter, PenPhase, RouterAction, RouterInput};
+        use ctk_runtime::state::{CompSender, SharedState, ShellUiSender, UiMsg, UiSender};
+        use std::sync::mpsc;
+
+        let vp = [1280.0, 800.0];
+        let (session, mut snap, seq) = measured_preset(vp, Platform::Gtk, layer_ui::WorkspacePreset::initial(Platform::Gtk, false), 1.0);
+        let (owner, _rx) = crate::owner::owner_channel(Arc::new(TestNoopWaker));
+        let mut app = CapyCtkApp::new(Arc::new(AtomicBool::new(false)), owner, Arc::new(CapyChrome::default()));
+        snap.launch = layer_ui::LaunchView::SETTLED;
+        let _ = app.notify(AppEvent::Snapshot { snapshot: Arc::new(snap.clone()), now_ns: 1_000_000 });
+        let _ = app.build_scene(vp, 1.0, 2_000_000);
+
+        let shared = Arc::new(SharedState::<UiSnapshot>::default());
+        shared.ui.publish_presented_hits(1, ctk_scene::HitRegionBuilder::new(ctk_scene::CornerCurve::SQUIRCLE).build());
+        let (comp_tx, _comp_rx) = mpsc::channel();
+        let (ui_tx, ui_rx) = mpsc::channel::<UiMsg<UiSnapshot, CapyUiEvent>>();
+        let router = InputRouter::new(
+            shared.runtime_core(),
+            CompSender::new(comp_tx, Arc::new(TestNoopWaker)),
+            ShellUiSender::from_ui_tx(UiSender::new(ui_tx, Arc::new(TestNoopWaker))),
+        );
+        struct Harness {
+            vp: [f32; 2],
+            session: layer_ui::UiSession<TestDummyRenderer>,
+            snap: UiSnapshot,
+            seq: u64,
+            app: CapyCtkApp,
+            router: InputRouter,
+            ui_rx: mpsc::Receiver<UiMsg<UiSnapshot, CapyUiEvent>>,
+            pen_device: Arc<content_input::InputDevice>,
+            normalizer: ContactNormalizer,
+            owner_pen_button: Option<layer_ui::PenButton>,
+        }
+
+        impl Harness {
+            fn sync_owner_pen(&mut self, held: Option<layer_ui::PenButton>, origin: Option<[f32; 2]>, now_ns: u64) {
+                if held == self.owner_pen_button {
+                    return;
+                }
+                if let Some(prev) = std::mem::replace(&mut self.owner_pen_button, held) {
+                    let change = self.session.input(layer_ui::UiInput::PenButton { button: prev, pressed: false }).unwrap().change;
+                    self.seq += 1;
+                    self.snap = self.snap.publish_session(&mut self.session, change, self.seq);
+                }
+                if let Some(next) = held {
+                    self.session.set_quick_menu_canvas_pointer(origin);
+                    let change = self.session.input(layer_ui::UiInput::PenButton { button: next, pressed: true }).unwrap().change;
+                    self.seq += 1;
+                    self.snap = self.snap.publish_session(&mut self.session, change, self.seq);
+                }
+                let _ = self.app.notify(AppEvent::Snapshot { snapshot: Arc::new(self.snap.clone()), now_ns });
+                let _ = self.app.build_scene(self.vp, 1.0, now_ns);
+            }
+
+            fn step(&mut self, phase: PenPhase, pos: [f32; 2], button: PressButton, t_ns: u64) {
+                let sample = Sample { position: pos, pressure: if phase == PenPhase::Hover { 0.0 } else { 0.5 }, tilt: [0.0; 2], twist: 0.0, distance: 0.0, time_ns: t_ns, phase, estimate: None };
+                let meta = BatchMeta::new(Arc::clone(&self.pen_device), 7, ToolKind::Pen, SampleFlags::NONE, t_ns).with_button(button);
+                let batch = self.normalizer.normalize_real(meta, &[sample]).pop().unwrap();
+                let mut content_batch = None;
+                self.router.handle(RouterInput::Contact(ContactInput { batch, scale: 1.0, modifiers: ctk::KeyModifiers::default(), press_grant: None }), |action| {
+                    if let RouterAction::ContentContact { batch, .. } = action {
+                        content_batch = Some(batch);
+                    }
+                });
+                if let Some(batch) = content_batch {
+                    let origin = batch.samples().first().map(|s| s.position);
+                    self.sync_owner_pen(press_button_to_pen(batch.button()), origin, t_ns);
+                }
+                let msgs: Vec<_> = self.ui_rx.try_iter().collect();
+                for msg in msgs {
+                    if let UiMsg::PenButton { button, position_logical, canceled, input_ns } = msg {
+                        let out = self.app.handle_input(AppInput::PenButton { button, pos: position_logical, canceled, input_ns, now_ns: t_ns });
+                        for op in out.ops {
+                            match op {
+                                OutcomeOp::Action(CapyAction(OwnerMsg::PenButton { held, origin })) => {
+                                    self.sync_owner_pen(held, origin, t_ns);
+                                }
+                                OutcomeOp::Action(CapyAction(OwnerMsg::DispatchAsync { action, .. })) => {
+                                    let change = self.session.dispatch(action).unwrap();
+                                    self.seq += 1;
+                                    self.snap = self.snap.publish_session(&mut self.session, change, self.seq);
+                                    let _ = self.app.notify(AppEvent::Snapshot { snapshot: Arc::new(self.snap.clone()), now_ns: t_ns });
+                                    let _ = self.app.build_scene(self.vp, 1.0, t_ns);
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut h = Harness {
+            vp,
+            session,
+            snap,
+            seq,
+            app,
+            router,
+            ui_rx,
+            pen_device: Arc::new(test_pen_device(7, 0, 0, "Pen", 0, 0)),
+            normalizer: ContactNormalizer::new(),
+            owner_pen_button: None,
+        };
+
+        h.step(PenPhase::Hover, [640.0, 400.0], PressButton::Secondary, 10_000_000);
+        assert!(h.session.state().customization.quick_menu.is_some());
+        let close = h.session.dispatch(UiAction::QuickMenu { action: layer_ui::QuickMenuAction::Close }).unwrap();
+        h.seq += 1;
+        h.snap = h.snap.publish_session(&mut h.session, close, h.seq);
+        let _ = h.app.notify(AppEvent::Snapshot { snapshot: Arc::new(h.snap.clone()), now_ns: 15_000_000 });
+        let _ = h.app.build_scene(vp, 1.0, 15_000_000);
+
+        h.step(PenPhase::Down, [640.0, 400.0], PressButton::Secondary, 20_000_000);
+        h.step(PenPhase::Move, [680.0, 400.0], PressButton::Primary, 500_000_000);
+        h.step(PenPhase::Up, [680.0, 400.0], PressButton::Primary, 550_000_000);
+        h.step(PenPhase::Hover, [680.0, 400.0], PressButton::Primary, 600_000_000);
+        assert!(h.session.state().customization.quick_menu.is_none());
+
+        h.step(PenPhase::Hover, [680.0, 400.0], PressButton::Secondary, 1_200_000_000);
+        assert!(h.session.state().customization.quick_menu.is_some(), "short press opens the quick menu");
+        h.step(PenPhase::Hover, [680.0, 400.0], PressButton::Primary, 1_250_000_000);
+        assert!(h.session.state().customization.quick_menu.is_some(), "short press after a canvas-stroke release keeps the quick menu open");
+    }
+
+    #[test]
     fn ui_loop_lower_bound_allows_keyboard_and_resize_while_fencing_turns() {
         use ctk_runtime::platform::ShellHandle;
         use ctk_runtime::state::{CompMsg, CompSender, Delivery, DisplayRotation, SharedState, ShellCmd, ShellLayout, SurfaceConfigure, SurfaceSize, UiMsg};

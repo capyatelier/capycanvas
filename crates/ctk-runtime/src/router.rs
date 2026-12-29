@@ -1017,15 +1017,6 @@ impl InputRouter {
         self.cancel_active_touches(&active, scale, time, emit);
         self.retire_buffered_touch_terminals(pending, true);
         self.cancel_pointer_and_pens(scale, time, emit);
-        if self.pen_side_button != content_input::PressButton::Primary {
-            self.pen_side_button = content_input::PressButton::Primary;
-            self.ui_tx.send(ShellUiMsg::PenButton {
-                button: content_input::PressButton::Primary,
-                position_logical: [0.0, 0.0],
-                canceled: true,
-                input_ns: time.event_ns,
-            });
-        }
         if reason == TouchCancelReason::Turn {
             self.withdraw_content_hover(&mut *emit);
             self.shared.shell.remember_hover(None);
@@ -1071,6 +1062,19 @@ impl InputRouter {
             }
         }
         self.arbiter.end_live_pens();
+        self.cancel_pen_side_button([0.0, 0.0], time.event_ns);
+    }
+
+    fn cancel_pen_side_button(&mut self, position_logical: [f32; 2], input_ns: u64) {
+        if self.pen_side_button != content_input::PressButton::Primary {
+            self.pen_side_button = content_input::PressButton::Primary;
+            self.ui_tx.send(ShellUiMsg::PenButton {
+                button: content_input::PressButton::Primary,
+                position_logical,
+                canceled: true,
+                input_ns,
+            });
+        }
     }
 
     fn end_contacts(&mut self, scale: f32, time: InputTimestamp, emit: &mut dyn FnMut(RouterAction)) {
@@ -2808,19 +2812,8 @@ impl InputRouter {
         let scale = scale.max(f32::EPSILON);
         let logical = |sample: &ValidatedSample| [sample.position[0] / scale, sample.position[1] / scale];
         let (first, last) = (*batch.first(), *batch.last());
-        if batch.kind() == BatchKind::Real
-            && first.phase == PenPhase::Hover
-            && last.phase == PenPhase::Hover
-            && batch.button() != self.pen_side_button
-        {
-            self.pen_side_button = batch.button();
-            self.ui_tx.send(ShellUiMsg::PenButton {
-                button: batch.button(),
-                position_logical: logical(&last),
-                canceled: false,
-                input_ns: last.time_ns,
-            });
-        }
+        let hover = first.phase == PenPhase::Hover && last.phase == PenPhase::Hover;
+        let was_ignored = !hover && self.pen_captures.get(&tool_id).is_some_and(|c| c.target.is_ignored());
         let route = match batch.kind() {
             BatchKind::Real => {
                 if first.phase == PenPhase::Down && self.hits_ready(pinned) { self.stop_canvas_scroll(&mut *emit); }
@@ -2883,6 +2876,23 @@ impl InputRouter {
                 }
             }
         };
+        if batch.kind() == BatchKind::Real && (hover || route != PenRoute::Content) {
+            let ignored = was_ignored
+                || (!hover && self.pen_captures.get(&tool_id).is_some_and(|c| c.target.is_ignored()));
+            if !ignored {
+                if last.phase == PenPhase::Cancel {
+                    self.cancel_pen_side_button(logical(&last), last.time_ns);
+                } else if batch.button() != self.pen_side_button {
+                    self.pen_side_button = batch.button();
+                    self.ui_tx.send(ShellUiMsg::PenButton {
+                        button: batch.button(),
+                        position_logical: logical(&last),
+                        canceled: false,
+                        input_ns: last.time_ns,
+                    });
+                }
+            }
+        }
         if route != PenRoute::Content {
             if route == PenRoute::Ui && batch.kind() == BatchKind::Real && self.shared.ui.presented_hits.load().regions.pen_surface_at(logical(&last)) {
                 emit(RouterAction::PenSurfaceContact { batch });
@@ -3174,15 +3184,7 @@ impl InputRouter {
         let _ = self.arbiter.on_pen_event(tool_id, PointerPhase::Leave, None, None);
         self.shared.shell.clear_hover_source(PointerSource::Pen { tool_id });
         let was_over_chrome = std::mem::take(&mut self.pen_over_chrome);
-        if self.pen_side_button != content_input::PressButton::Primary {
-            self.pen_side_button = content_input::PressButton::Primary;
-            self.ui_tx.send(ShellUiMsg::PenButton {
-                button: content_input::PressButton::Primary,
-                position_logical: [0.0, 0.0],
-                canceled: true,
-                input_ns,
-            });
-        }
+        self.cancel_pen_side_button([0.0, 0.0], input_ns);
         if let Some(ContactCapture { pos: last_pos, target: CaptureTarget::Ui, .. }) = self.pen_captures.remove(&tool_id) {
             self.deliver_ui_pointer(
                 PointerPhase::Cancel,
@@ -5058,6 +5060,76 @@ mod tests {
                 assert!(f.comp_rx.try_recv().is_err(), "side buttons never move the canvas");
             }
         }
+    }
+
+    #[test]
+    fn pen_button_changes_during_ui_canvas_and_canceled_contacts_deliver_once() {
+        use content_input::PressButton;
+        let contact = |batch| RouterInput::Contact(ContactInput { batch, scale: 1., modifiers: KeyModifiers::default(), press_grant: None });
+        let take_pen_buttons = |f: &mut RouterFixture| -> Vec<(PressButton, bool)> {
+            f.ui_rx.try_iter().filter_map(|msg| match msg {
+                ShellUiMsg::PenButton { button, canceled, .. } => Some((button, canceled)),
+                _ => None,
+            }).collect()
+        };
+
+        let mut f = RouterFixture::new();
+        let mut pen = ContactNormalizer::new();
+        let _ = f.send(contact(test_batch_with(&mut pen, 7, PressButton::Secondary, BatchKind::Real, &[test_sample(PenPhase::Hover, [120.0, 80.0], 1)])));
+        assert_eq!(take_pen_buttons(&mut f), vec![(PressButton::Secondary, false)]);
+        let _ = f.send(contact(test_batch_with(&mut pen, 7, PressButton::Secondary, BatchKind::Real, &[test_sample(PenPhase::Down, [120.0, 80.0], 2)])));
+        assert!(take_pen_buttons(&mut f).is_empty());
+        let _ = f.send(contact(test_batch_with(&mut pen, 7, PressButton::Primary, BatchKind::Predicted, &[test_sample(PenPhase::Move, [122.0, 80.0], 3)])));
+        assert!(take_pen_buttons(&mut f).is_empty(), "predicted samples never report button changes");
+        let _ = f.send(contact(test_batch_with(&mut pen, 7, PressButton::Primary, BatchKind::Real, &[test_sample(PenPhase::Move, [124.0, 80.0], 4)])));
+        assert_eq!(take_pen_buttons(&mut f), vec![(PressButton::Primary, false)]);
+        let _ = f.send(contact(test_batch_with(&mut pen, 7, PressButton::Secondary, BatchKind::Real, &[test_sample(PenPhase::Move, [128.0, 80.0], 5)])));
+        assert_eq!(take_pen_buttons(&mut f), vec![(PressButton::Secondary, false)]);
+        let _ = f.send(contact(test_batch_with(&mut pen, 7, PressButton::Primary, BatchKind::Real, &[test_sample(PenPhase::Up, [128.0, 80.0], 6)])));
+        assert_eq!(take_pen_buttons(&mut f), vec![(PressButton::Primary, false)]);
+        let _ = f.send(contact(test_batch_with(&mut pen, 7, PressButton::Primary, BatchKind::Real, &[test_sample(PenPhase::Hover, [128.0, 80.0], 7)])));
+        assert!(take_pen_buttons(&mut f).is_empty());
+
+        let mut fc = RouterFixture::new();
+        let mut penc = ContactNormalizer::new();
+        let _ = fc.send(contact(test_batch_with(&mut penc, 8, PressButton::Secondary, BatchKind::Real, &[test_sample(PenPhase::Hover, [600.0, 400.0], 1)])));
+        assert_eq!(take_pen_buttons(&mut fc), vec![(PressButton::Secondary, false)]);
+        let down = test_batch_with(&mut penc, 8, PressButton::Secondary, BatchKind::Real, &[test_sample(PenPhase::Down, [600.0, 400.0], 2)]);
+        assert!(matches!(fc.send(contact(down)).as_slice(), [RouterAction::ContentContact { .. }]));
+        assert!(take_pen_buttons(&mut fc).is_empty());
+        let rel = test_batch_with(&mut penc, 8, PressButton::Primary, BatchKind::Real, &[test_sample(PenPhase::Move, [640.0, 410.0], 3)]);
+        assert!(matches!(fc.send(contact(rel)).as_slice(), [RouterAction::ContentContact { .. }]));
+        assert!(take_pen_buttons(&mut fc).is_empty());
+        let up = test_batch_with(&mut penc, 8, PressButton::Primary, BatchKind::Real, &[test_sample(PenPhase::Up, [640.0, 410.0], 4)]);
+        assert!(matches!(fc.send(contact(up)).first(), Some(RouterAction::ContentContact { .. })));
+        assert!(take_pen_buttons(&mut fc).is_empty());
+        let _ = fc.send(contact(test_batch_with(&mut penc, 8, PressButton::Primary, BatchKind::Real, &[test_sample(PenPhase::Hover, [640.0, 410.0], 5)])));
+        assert_eq!(take_pen_buttons(&mut fc), vec![(PressButton::Primary, false)], "post-stroke hover reports release so app hold state clears");
+        let _ = fc.send(contact(test_batch_with(&mut penc, 8, PressButton::Primary, BatchKind::Real, &[test_sample(PenPhase::Hover, [640.0, 410.0], 6)])));
+        assert!(take_pen_buttons(&mut fc).is_empty());
+
+        let mut fx = RouterFixture::new();
+        let mut penx = ContactNormalizer::new();
+        let _ = fx.send(contact(test_batch_with(&mut penx, 9, PressButton::Secondary, BatchKind::Real, &[test_sample(PenPhase::Hover, [120.0, 80.0], 1)])));
+        assert_eq!(take_pen_buttons(&mut fx), vec![(PressButton::Secondary, false)]);
+        let _ = fx.send(contact(test_batch_with(&mut penx, 9, PressButton::Secondary, BatchKind::Real, &[test_sample(PenPhase::Down, [120.0, 80.0], 2)])));
+        assert!(take_pen_buttons(&mut fx).is_empty());
+        let _ = fx.send(contact(test_batch_with(&mut penx, 9, PressButton::Secondary, BatchKind::Real, &[test_sample(PenPhase::Cancel, [120.0, 80.0], 3)])));
+        assert_eq!(take_pen_buttons(&mut fx), vec![(PressButton::Primary, true)]);
+        let _ = fx.send(contact(test_batch_with(&mut penx, 9, PressButton::Primary, BatchKind::Real, &[test_sample(PenPhase::Hover, [120.0, 80.0], 4)])));
+        assert!(take_pen_buttons(&mut fx).is_empty());
+
+        let mut fb = RouterFixture::new();
+        let mut penb = ContactNormalizer::new();
+        let _ = fb.send(contact(test_batch_with(&mut penb, 10, PressButton::Secondary, BatchKind::Real, &[test_sample(PenPhase::Hover, [120.0, 80.0], 1)])));
+        assert_eq!(take_pen_buttons(&mut fb), vec![(PressButton::Secondary, false)]);
+        let _ = fb.send(contact(test_batch_with(&mut penb, 10, PressButton::Secondary, BatchKind::Real, &[test_sample(PenPhase::Down, [120.0, 80.0], 2)])));
+        assert!(take_pen_buttons(&mut fb).is_empty());
+        let _ = fb.send(RouterInput::WindowFocus { focused: false, scale: 1.0, time: InputTimestamp::same(3) });
+        assert_eq!(take_pen_buttons(&mut fb), vec![(PressButton::Primary, true)]);
+        let _ = fb.send(contact(test_batch_with(&mut penb, 10, PressButton::Secondary, BatchKind::Real, &[test_sample(PenPhase::Move, [122.0, 80.0], 4)])));
+        let _ = fb.send(contact(test_batch_with(&mut penb, 10, PressButton::Secondary, BatchKind::Real, &[test_sample(PenPhase::Cancel, [122.0, 80.0], 5)])));
+        assert!(take_pen_buttons(&mut fb).is_empty(), "suppressed post-blur contact never re-presses the side button");
     }
 
     #[test]
