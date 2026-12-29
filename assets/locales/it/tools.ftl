@@ -1199,6 +1199,7 @@ balloon-separate-balloons = Separa nuvolette
 balloon-crop-at-panel = Ritaglia sulla vignetta
 balloon-remove-panel-crop = Rimuovi ritaglio vignetta
 balloon-outside-panel = La nuvoletta è completamente fuori dalla sua vignetta. Scegli prima Rimuovi ritaglio vignetta.
+balloon-not-over-panel = Sposta prima la nuvoletta sopra questa forma, poi ritagliala.
 balloon-choose-flow-shape = Tocca una forma da aggirare con il testo
 balloon-choose-link-balloon = Tocca un’altra nuvoletta da collegare
 balloon-choose-panel-shape = Tocca una forma chiusa per ritagliare

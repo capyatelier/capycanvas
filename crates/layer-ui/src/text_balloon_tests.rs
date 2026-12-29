@@ -2887,13 +2887,11 @@ fn a_balloon_outside_its_panel_refuses_outline_commands_and_stays_when_a_stroke_
     let (mut s, layer, [balloon, _]) = balloons_on_one_layer();
     let [ox, oy] = s.engine.document().scene().occurrence_offset64(layer);
     let [x0, y0, x1, y1] = balloon_paths(&s).iter().find(|path| path.1 == balloon).unwrap().2.geometry.hull();
-    add_path_on_layer(&mut s, layer, closed_rect_subpath([x0 - 200., y0, 100., 100.]));
+    let panel = layer_core::authored::vector::PathGeometry::new(vec![closed_rect_subpath([x0 - 200., y0, 100., 100.])]).unwrap();
     s.select_vector_items(layer, [balloon].into()).unwrap();
     s.dispatch(UiAction::Balloon { action: BalloonAction::SetFit { mode: BalloonFitChoice::Keep } }).unwrap();
     lay_out(&mut s);
-    s.dispatch(UiAction::Balloon { action: BalloonAction::CropAtPanel }).unwrap();
-    let at = surface_at(&s, [x0 + ox - 150., y0 + oy + 50.]);
-    press(&mut s, 200, &[at, at]);
+    s.apply_balloon_clip(layer, balloon, Some((panel, layer_core::authored::vector::FillRule::NonZero))).unwrap();
     lay_out(&mut s);
     let y = 0.5 * (y0 + y1);
     let line = add_path_on_layer(&mut s, layer, closed_rect_subpath([x1 - 5., y - 20., 40., 40.]));
@@ -2957,4 +2955,37 @@ fn cropping_joined_balloons_lays_out_the_words_of_each_in_one_step() {
     lay_out(&mut s);
     assert!(balloon_paths(&s)[0].2.clip.is_none() && ends(&s) > right);
     assert_eq!(s.engine.undo_len(), steps + 2);
+}
+
+#[test]
+fn crop_at_panel_refuses_a_shape_that_misses_a_balloon_and_changes_nothing() {
+    for (joined, place) in [(false, "beside"), (false, "only at the tail"), (true, "beside the second balloon")] {
+        for tapped in [false, true] {
+            let (mut s, layer, [balloon, _]) = balloons_on_one_layer();
+            if joined { drag_canvas(&mut s, 100, [1500., 700.], [1000., 640.]); }
+            let path = balloon_paths(&s).into_iter().find(|path| path.1 == balloon).unwrap().2;
+            let [x0, y0, x1, y1] = path.balloon.as_ref().unwrap().bodies[0].outline().unwrap().0.hull();
+            let tip = path.geometry.hull()[3];
+            assert!(tip > y1 + 20., "the tail reaches out of the body");
+            let shape = match place {
+                "beside" => [x0 - 200., y0, 150., 100.],
+                "only at the tail" => [x0 - 200., y1 + 5., x1 - x0 + 400., 200.],
+                _ => [x0 - 200., y0 - 50., 300., y1 - y0 + 100.],
+            };
+            let panel = add_path_on_layer(&mut s, layer, closed_rect_subpath(shape));
+            let object = |s: &UiSession<Recorder>| s.engine.document().scene().vector_layer(layer).unwrap().clone();
+            let (before, steps) = (object(&s), s.engine.undo_len());
+            let crop = UiAction::Balloon { action: BalloonAction::CropAtPanel };
+            s.select_vector_items(layer, if tapped { [balloon].into() } else { [balloon, panel].into() }).unwrap();
+            s.dispatch(crop).unwrap();
+            if tapped {
+                let [ox, oy] = s.engine.document().scene().occurrence_offset64(layer);
+                let at = surface_at(&s, [shape[0] + ox + 5., shape[1] + oy + shape[3] - 5.]);
+                press(&mut s, 200, &[at, at]);
+            }
+            lay_out(&mut s);
+            assert_eq!(s.state.notice.as_ref().map(|notice| notice.text.as_str()), Some("Move the balloon over this shape first, then crop it."), "{place} {tapped}");
+            assert!(object(&s) == before && s.engine.undo_len() == steps, "{place} {tapped}");
+        }
+    }
 }

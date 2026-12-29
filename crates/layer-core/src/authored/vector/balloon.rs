@@ -633,6 +633,14 @@ impl BalloonRecipe {
         Self::single(BalloonBodyKind::Drawn { geometry, rule }, [x0, y0, x1 - x0, y1 - y0], 0.0, None)
     }
 
+    pub fn every_body_touches(&self, (clip, rule): &(PathGeometry, FillRule)) -> Result<bool, &'static str> {
+        for body in &self.bodies {
+            let (outline, fill) = body.outline()?;
+            if cut_outline((&outline, fill), &[(clip, *rule)], Affine64::default(), LAYOUT_TOLERANCE)?.is_none() { return Ok(false); }
+        }
+        Ok(true)
+    }
+
     pub fn resolve_tail_centerline(&self, tail: &BalloonTail) -> Result<PathGeometry, &'static str> {
         let start = self.body(tail.body_key).ok_or("Balloon tail names a missing body")?.attachment(tail.attach)?;
         let end = match tail.kind {

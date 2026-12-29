@@ -2023,6 +2023,11 @@ impl<R: CanvasRenderer> UiSession<R> {
         let panel_to_layer = object.outer_placement(panel_id).ok_or("Panel placement missing")?;
         let balloon_to_layer = object.outer_placement(balloon_id).ok_or("Balloon placement missing")?;
         let clip = clip_geometry_for_path(&panel.geometry, panel.fill_rule, panel_to_layer, balloon_to_layer)?;
+        let recipe = object.path_item(balloon_id).and_then(|path| path.balloon.as_ref()).ok_or("Balloon missing")?;
+        if !recipe.every_body_touches(&clip)? {
+            self.raise_message_notice(MessageId::BALLOON_NOT_OVER_PANEL);
+            return Ok(());
+        }
         self.apply_balloon_clip(layer, balloon_id, Some(clip))
     }
 
@@ -2032,7 +2037,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         self.apply_balloon_clip(layer, path_id, None)
     }
 
-    fn apply_balloon_clip(&mut self, layer: OccurrenceHandle, path_id: ItemId, clip: Option<(PathGeometry, FillRule)>) -> Result<(), String> {
+    pub(super) fn apply_balloon_clip(&mut self, layer: OccurrenceHandle, path_id: ItemId, clip: Option<(PathGeometry, FillRule)>) -> Result<(), String> {
         if self.engine.document().is_locked(layer) {
             return Err(self.localization().text(MessageId::COMMANDS_THE_ACTIVE_LAYER_IS_LOCKED).to_string());
         }

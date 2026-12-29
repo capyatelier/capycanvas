@@ -1200,6 +1200,7 @@ balloon-separate-balloons = Separar balões
 balloon-crop-at-panel = Recortar no quadro
 balloon-remove-panel-crop = Remover recorte do quadro
 balloon-outside-panel = O balão está totalmente fora do quadro. Escolha primeiro Remover recorte do quadro.
+balloon-not-over-panel = Mova primeiro o balão para cima desta forma e depois recorte-o.
 balloon-choose-flow-shape = Toque em uma forma para o texto contornar
 balloon-choose-link-balloon = Toque em outro balão para ligar
 balloon-choose-panel-shape = Toque em uma forma fechada para recortar

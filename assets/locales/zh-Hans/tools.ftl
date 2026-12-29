@@ -1169,6 +1169,7 @@ balloon-separate-balloons = 拆分气泡
 balloon-crop-at-panel = 按分格裁切
 balloon-remove-panel-crop = 移除分格裁切
 balloon-outside-panel = 气泡完全位于分格之外。请先选择“移除分格裁切”。
+balloon-not-over-panel = 请先将气泡移到此形状上，再进行裁切。
 balloon-choose-flow-shape = 轻点要绕开的形状
 balloon-choose-link-balloon = 轻点另一个要连接的气泡
 balloon-choose-panel-shape = 轻点用于裁切的闭合形状

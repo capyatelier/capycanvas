@@ -1199,6 +1199,7 @@ balloon-separate-balloons = Séparer les bulles
 balloon-crop-at-panel = Rogner à la case
 balloon-remove-panel-crop = Retirer le rognage de case
 balloon-outside-panel = La bulle est entièrement hors de sa case. Choisissez d’abord Retirer le rognage de case.
+balloon-not-over-panel = Placez d’abord la bulle sur cette forme, puis rognez-la.
 balloon-choose-flow-shape = Touchez une forme à contourner
 balloon-choose-link-balloon = Touchez une autre bulle à relier
 balloon-choose-panel-shape = Touchez une forme fermée pour rogner

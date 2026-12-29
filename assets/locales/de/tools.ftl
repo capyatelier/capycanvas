@@ -1199,6 +1199,7 @@ balloon-separate-balloons = Sprechblasen trennen
 balloon-crop-at-panel = Am Panel zuschneiden
 balloon-remove-panel-crop = Panel-Zuschnitt entfernen
 balloon-outside-panel = Die Sprechblase liegt ganz außerhalb ihres Panels. Wählen Sie zuerst „Panel-Zuschnitt entfernen“.
+balloon-not-over-panel = Schieben Sie die Sprechblase zuerst über diese Form und schneiden Sie sie dann zu.
 balloon-choose-flow-shape = Form zum Umfließen antippen
 balloon-choose-link-balloon = Weitere Sprechblase zum Verbinden antippen
 balloon-choose-panel-shape = Geschlossene Form zum Zuschneiden antippen
