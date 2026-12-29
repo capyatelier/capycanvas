@@ -1556,7 +1556,8 @@ struct ContentYield {
 }
 
 impl ContentYield {
-    fn until(&mut self, content_due: bool, content_hidden: bool, now_ns: u64, period_ns: u64) -> Option<u64> {
+    fn until(&mut self, ui_goes: bool, content_due: bool, content_hidden: bool, now_ns: u64, period_ns: u64) -> Option<u64> {
+        if !ui_goes { return None; }
         if !content_due || content_hidden {
             self.since_ns = None;
             return None;
@@ -1640,10 +1641,10 @@ impl<App: CtkApp> CompositorLoop<App> {
         };
 
         let yields_to_content = slot_open && self.configure.pending.is_none();
-        let content_due = yields_to_content && self.shared.canvas_geometry.content_frame_due();
+        let content_due = self.shared.canvas_geometry.content_frame_due();
         let period_ns = self.shared.compositor.ui_clock.refresh().unwrap_or(FALLBACK_UI_PERIOD_NS);
         let content_hidden = render_frame.is_some_and(|frame| frame.hides_content || frame.covers_canvas);
-        if let Some(until_ns) = self.content_yield.until(content_due, content_hidden, now_ns, period_ns) {
+        if let Some(until_ns) = self.content_yield.until(yields_to_content, content_due, content_hidden, now_ns, period_ns) {
             return Some(until_ns);
         }
 
@@ -2352,23 +2353,46 @@ mod tests {
     fn a_ui_frame_yields_to_a_due_canvas_frame_for_at_most_one_refresh() {
         let period = 8_333_333;
         let mut content = ContentYield::default();
-        assert_eq!(content.until(false, false, 1_000, period), None, "nothing due: the UI frame goes now");
-        assert_eq!(content.until(true, false, 2_000, period), Some(2_000 + period), "a queued stroke frame goes to the GPU first");
-        assert_eq!(content.until(true, false, 2_000 + period / 2, period), Some(2_000 + period), "the yield keeps its first deadline");
-        assert_eq!(content.until(true, false, 2_000 + period, period), None, "a canvas frame that never submits holds the UI one refresh at most");
-        assert_eq!(content.until(true, false, 2_000 + 3 * period, period), None);
-        assert_eq!(content.until(false, false, 2_000 + 3 * period, period), None);
-        assert_eq!(content.until(true, false, 2_000 + 4 * period, period), Some(2_000 + 5 * period), "the next stroke frame starts a new yield");
+        assert_eq!(content.until(true, false, false, 1_000, period), None, "nothing due: the UI frame goes now");
+        assert_eq!(content.until(true, true, false, 2_000, period), Some(2_000 + period), "a queued stroke frame goes to the GPU first");
+        assert_eq!(content.until(true, true, false, 2_000 + period / 2, period), Some(2_000 + period), "the yield keeps its first deadline");
+        assert_eq!(content.until(true, true, false, 2_000 + period, period), None, "a canvas frame that never submits holds the UI one refresh at most");
+        assert_eq!(content.until(true, true, false, 2_000 + 3 * period, period), None);
+        assert_eq!(content.until(true, false, false, 2_000 + 3 * period, period), None);
+        assert_eq!(content.until(true, true, false, 2_000 + 4 * period, period), Some(2_000 + 5 * period), "the next stroke frame starts a new yield");
+    }
+
+    #[test]
+    fn ui_frames_keep_their_rate_when_each_canvas_frame_is_submitted_after_their_slot_closes() {
+        let period = 16_666_667;
+        let clock = TestPresentationClock::default();
+        let first = 100_000_000_000u64;
+        clock.observe(first, period);
+        let (mut pacer, mut content) = (UiLatchPacer::default(), ContentYield::default());
+        let (mut submitted, mut shown_at) = (0, Vec::new());
+        for step in 0..600 {
+            let now_ns = first + step * 1_000_000;
+            let content_due = (now_ns - first) % period < 3_000_000 || (now_ns - first) % period > 13_000_000;
+            let slot = pacer.slot(&clock, now_ns, submitted).unwrap();
+            let open = matches!(slot, LatchSlot::Open { .. });
+            if content.until(open, content_due, false, now_ns, period).is_none() && let LatchSlot::Open { present_ns, .. } = slot {
+                submitted = present_ns;
+                shown_at.push(now_ns);
+            }
+        }
+        let longest = shown_at.windows(2).map(|pair| pair[1] - pair[0]).max().unwrap_or(u64::MAX);
+        assert!(longest <= 2 * period, "the UI stood still for {} ms with {} frames shown", longest / 1_000_000, shown_at.len());
+        assert!(shown_at.len() >= 30, "only {} of 36 frames shown", shown_at.len());
     }
 
     #[test]
     fn a_ui_frame_that_hides_the_canvas_never_waits_for_its_frames() {
         let period = 8_333_333;
         let mut content = ContentYield::default();
-        assert_eq!(content.until(true, true, 2_000, period), None, "a flight over a hidden canvas goes now");
-        assert_eq!(content.until(true, false, 3_000, period), Some(3_000 + period), "the shown canvas gets its yield back");
-        assert_eq!(content.until(true, true, 4_000, period), None);
-        assert_eq!(content.until(true, false, 5_000, period), Some(5_000 + period), "hiding the canvas ends the yield");
+        assert_eq!(content.until(true, true, true, 2_000, period), None, "a flight over a hidden canvas goes now");
+        assert_eq!(content.until(true, true, false, 3_000, period), Some(3_000 + period), "the shown canvas gets its yield back");
+        assert_eq!(content.until(true, true, true, 4_000, period), None);
+        assert_eq!(content.until(true, true, false, 5_000, period), Some(5_000 + period), "hiding the canvas ends the yield");
     }
 
     #[test]
