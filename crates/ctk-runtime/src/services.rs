@@ -18,6 +18,7 @@ pub type Completion<T> = Box<dyn FnOnce(Result<T, ServiceError>)>;
 pub enum ServiceError {
     Unsupported,
     Denied,
+    NotFound,
     Failed(String),
 }
 
@@ -26,6 +27,7 @@ impl fmt::Display for ServiceError {
         match self {
             Self::Unsupported => f.write_str("This device does not offer that service"),
             Self::Denied => f.write_str("The system denied access"),
+            Self::NotFound => f.write_str("The file could not be found"),
             Self::Failed(reason) => f.write_str(reason),
         }
     }

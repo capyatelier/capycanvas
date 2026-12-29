@@ -87,7 +87,7 @@ pub fn map_opfs_error(error_name: Option<&str>, detail: String, name: &str) -> G
 }
 
 #[cfg(target_arch = "wasm32")]
-pub use wasm::{OpfsGalleryBackend, OpfsStore, OpfsThumbStore};
+pub use wasm::{OpfsFileHasher, OpfsGalleryBackend, OpfsStore, OpfsThumbStore};
 
 #[cfg(target_arch = "wasm32")]
 mod wasm {
@@ -97,11 +97,11 @@ mod wasm {
         MAX_CACHE_FILE_BYTES, StoredThumbEntry, ThumbCacheStore, ThumbnailCache,
     };
     use crate::gallery::{
-        GalleryBackendError, GalleryFuture, GalleryStore, OpenedGalleryFile, StoreEntry,
-        StoreFolder, StoreRead, StoreWriteMeta, WriteFn, flat_entries_in_dir, ready, split_rel,
+        GalleryBackendError, GalleryFuture, GalleryStore, OpenedGalleryFile, SaveStore, StagedStoreWrite, StoreEntry,
+        StoreFolder, StoreRead, StoreWriteMeta, WriteFn, flat_entries_in_dir, ready, split_rel, stems_from_entries,
     };
     use layer_ui::gallery::{
-        FolderId, FolderRole, GalleryAccessState, GalleryFolderKind,
+        FileObservation, FolderId, FolderRole, GalleryAccessState, GalleryFolderKind,
     };
     use layer_ui::{DestinationFingerprint, FingerprintWriter};
     use serde::Deserialize;
@@ -114,6 +114,8 @@ mod wasm {
     use wasm_bindgen::{JsCast, JsValue};
 
     const BROWSER_FOLDER_NAME: &str = "Browser storage";
+
+    pub type OpfsFileHasher = Rc<dyn Fn(web_sys::File, Option<u64>) -> GalleryFuture<'static, FileObservation>>;
 
     #[derive(Deserialize)]
     struct RawListReply { entries: Vec<RawEntry> }
@@ -131,6 +133,7 @@ mod wasm {
         scan_cache: Rc<ScanCache<RawEntry>>,
         added: RefCell<Vec<layer_ui::SavedAddedFolder>>,
         added_caches: RefCell<HashMap<FolderId, Rc<ScanCache<RawEntry>>>>,
+        file_hasher: Option<OpfsFileHasher>,
     }
 
     impl Default for OpfsStore {
@@ -143,6 +146,7 @@ mod wasm {
                 scan_cache: Rc::new(ScanCache::new()),
                 added: RefCell::new(Vec::new()),
                 added_caches: RefCell::new(HashMap::new()),
+                file_hasher: None,
             }
         }
 
@@ -202,13 +206,10 @@ mod wasm {
             Ok((array.to_vec(), modified_ms))
         }
 
-        async fn write_raw(&self, folder: &FolderId, dir_key: Option<&str>, path: &str, bytes: &[u8], no_replace: bool, expected: Option<&DestinationFingerprint>) -> Result<RawWriteReply, GalleryBackendError> {
+        async fn write_raw(&self, folder: &FolderId, dir_key: Option<&str>, path: &str, bytes: &[u8], no_replace: bool) -> Result<RawWriteReply, GalleryBackendError> {
             let mut meta = json!({ "path": path, "no_replace": no_replace });
             if let Some(key) = dir_key {
                 meta["dir_key"] = json!(key);
-            }
-            if let Some(fp) = expected {
-                meta["expected"] = json!({ "bytes": fp.bytes, "sha256": fp.sha256 });
             }
             let cache = self.cache_for(folder);
             let result = layer_web_store::call("gallery-write", meta, Some(bytes))
@@ -233,7 +234,45 @@ mod wasm {
         }
     }
 
+    impl SaveStore for OpfsStore {
+        fn existing_stems<'a>(&'a self, folder: &'a FolderId, rel_dir: &'a str) -> GalleryFuture<'a, Result<Vec<String>, GalleryBackendError>> {
+            Box::pin(async move { Ok(stems_from_entries(self.list(folder, rel_dir).await?)) })
+        }
+
+        fn commit_staged<'a>(&'a self, folder: &'a FolderId, rel_path: &'a str, no_replace: bool, staged: &'a mut StagedStoreWrite) -> GalleryFuture<'a, Result<StoreWriteMeta, GalleryBackendError>> {
+            Box::pin(async move {
+                let (bytes, fp) = staged.as_bytes_mut()?;
+                let dir_key = self.resolve_dir_key(folder)?;
+                let reply = self.write_raw(folder, dir_key.as_deref(), rel_path, bytes, no_replace).await?;
+                Ok(StoreWriteMeta { fingerprint: fp.clone(), modified_ms: reply.modified_ms, bytes: reply.size, local_path: None, actual_rel_path: None })
+            })
+        }
+
+        fn observe_file<'a>(&'a self, folder: &'a FolderId, rel_path: &'a str, limit: Option<u64>) -> GalleryFuture<'a, FileObservation> {
+            Box::pin(async move {
+                let Ok(dir_key) = self.resolve_dir_key(folder) else { return FileObservation::Unreadable };
+                let Some(hasher) = self.file_hasher.clone() else { return FileObservation::Unreadable };
+                let mut meta = json!({ "path": rel_path });
+                if let Some(key) = &dir_key {
+                    meta["dir_key"] = json!(key);
+                }
+                let value = match layer_web_store::call("gallery-file", meta, None).await {
+                    Ok(value) => value,
+                    Err(err) if err.name.as_deref() == Some("NotFoundError") => return FileObservation::Missing,
+                    Err(_) => return FileObservation::Unreadable,
+                };
+                let Ok(file) = js_sys::Reflect::get(&value, &JsValue::from_str("file")).and_then(|v| v.dyn_into::<web_sys::File>()) else {
+                    return FileObservation::Unreadable;
+                };
+                hasher(file, limit).await
+            })
+        }
+    }
+
     impl GalleryStore for OpfsStore {
+        fn stage_write<'a>(&'a self, _folder: &'a FolderId, _rel_dir: &'a str, _create_dir: bool, write: WriteFn<'a>) -> GalleryFuture<'a, Result<StagedStoreWrite, GalleryBackendError>> {
+            ready(serialize_write(write).map(|(bytes, fp)| StagedStoreWrite::Bytes(bytes, fp)))
+        }
         fn folders(&self) -> Vec<StoreFolder> {
             let mut out = vec![StoreFolder {
                 id: FolderId::primary(), role: FolderRole::Primary,
@@ -348,26 +387,6 @@ mod wasm {
                     uri,
                     local_path: None, bytes_data: None, blob: Some(file), modified_ms, bytes,
                 })
-            })
-        }
-
-        fn write_new<'a>(&'a self, folder: &'a FolderId, rel_path: &'a str, write: WriteFn<'a>) -> GalleryFuture<'a, Result<StoreWriteMeta, GalleryBackendError>> {
-            let encoded = serialize_write(write);
-            Box::pin(async move {
-                let dir_key = self.resolve_dir_key(folder)?;
-                let (bytes, fingerprint) = encoded?;
-                let reply = self.write_raw(folder, dir_key.as_deref(), rel_path, &bytes, true, None).await?;
-                Ok(StoreWriteMeta { fingerprint, modified_ms: reply.modified_ms, bytes: reply.size, local_path: None, actual_rel_path: None })
-            })
-        }
-
-        fn replace_checked<'a>(&'a self, folder: &'a FolderId, rel_path: &'a str, expected: Option<&'a DestinationFingerprint>, write: WriteFn<'a>) -> GalleryFuture<'a, Result<StoreWriteMeta, GalleryBackendError>> {
-            let encoded = serialize_write(write);
-            Box::pin(async move {
-                let dir_key = self.resolve_dir_key(folder)?;
-                let (bytes, fingerprint) = encoded?;
-                let reply = self.write_raw(folder, dir_key.as_deref(), rel_path, &bytes, false, expected).await?;
-                Ok(StoreWriteMeta { fingerprint, modified_ms: reply.modified_ms, bytes: reply.size, local_path: None, actual_rel_path: None })
             })
         }
 
@@ -504,6 +523,11 @@ mod wasm {
                 ThumbnailCache::with_store(Arc::new(OpfsThumbStore::new())),
             )
         }
+
+        pub fn with_file_hasher(mut self, hasher: OpfsFileHasher) -> Self {
+            self.store_mut().file_hasher = Some(hasher);
+            self
+        }
     }
 
     impl Default for OpfsGalleryBackend {
@@ -538,11 +562,11 @@ mod tests {
     use super::*;
     use crate::gallery::folder::FolderGallery;
     use crate::gallery::{
-        GalleryBackend, GalleryFuture, GalleryStore, OpenedGalleryFile, StoreEntry, StoreFolder,
-        StoreRead, StoreWriteMeta, WriteFn, flat_entries_in_dir, ready, split_rel,
+        GalleryBackend, GalleryFuture, GalleryStore, OpenedGalleryFile, SaveStore, StagedStoreWrite, StoreEntry, StoreFolder,
+        StoreRead, StoreWriteMeta, WriteFn, default_observe_file, flat_entries_in_dir, ready, split_rel, stems_from_entries,
     };
     use layer_ui::gallery::{
-        FolderId, FolderRole, GalleryAccessState, GalleryEntryId, GalleryFolderKind, GalleryRef,
+        FileObservation, FolderId, FolderRole, GalleryAccessState, GalleryEntryId, GalleryFolderKind, GalleryRef,
     };
     use layer_ui::{DestinationFingerprint, FingerprintWriter};
     use std::collections::{BTreeMap, BTreeSet};
@@ -596,12 +620,6 @@ mod tests {
                 None => Poll::Pending,
             }
         }
-    }
-
-    fn fingerprint_bytes(bytes: &[u8]) -> DestinationFingerprint {
-        let mut fp = FingerprintWriter::new(std::io::sink());
-        fp.write_all(bytes).unwrap();
-        fp.finish()
     }
 
     #[derive(Clone)]
@@ -664,7 +682,41 @@ mod tests {
         }
     }
 
+    impl SaveStore for AsyncMockOpfsStore {
+        fn existing_stems<'a>(&'a self, folder: &'a FolderId, rel_dir: &'a str) -> GalleryFuture<'a, Result<Vec<String>, GalleryBackendError>> {
+            Box::pin(async move { Ok(stems_from_entries(self.list(folder, rel_dir).await?)) })
+        }
+
+        fn commit_staged<'a>(&'a self, _folder: &'a FolderId, rel_path: &'a str, no_replace: bool, staged: &'a mut StagedStoreWrite) -> GalleryFuture<'a, Result<StoreWriteMeta, GalleryBackendError>> {
+            Box::pin(async move {
+                let StagedStoreWrite::Bytes(bytes, fp) = staged else {
+                    return Err(GalleryBackendError::Io("Staged bytes unavailable".into()));
+                };
+                let (bytes, fingerprint) = (bytes.clone(), fp.clone());
+                yield_once().await;
+                let mut guard = self.state.lock().unwrap();
+                if no_replace && guard.files.contains_key(rel_path) {
+                    guard.scan_cache = None;
+                    return Err(map_opfs_error(Some("AlreadyExistsError"), "Gallery entry already exists".into(), rel_path));
+                }
+                guard.next_ms += 10;
+                let modified_ms = guard.next_ms;
+                let len = bytes.len() as u64;
+                guard.files.insert(rel_path.to_owned(), (bytes, modified_ms));
+                guard.scan_cache = None;
+                Ok(StoreWriteMeta { fingerprint, modified_ms, bytes: len, local_path: None, actual_rel_path: None })
+            })
+        }
+
+        fn observe_file<'a>(&'a self, folder: &'a FolderId, rel_path: &'a str, limit: Option<u64>) -> GalleryFuture<'a, FileObservation> {
+            Box::pin(default_observe_file(self, folder, rel_path, limit))
+        }
+    }
+
     impl GalleryStore for AsyncMockOpfsStore {
+        fn stage_write<'a>(&'a self, _folder: &'a FolderId, _rel_dir: &'a str, _create_dir: bool, write: WriteFn<'a>) -> GalleryFuture<'a, Result<StagedStoreWrite, GalleryBackendError>> {
+            ready(Self::serialize(write).map(|(bytes, fp)| StagedStoreWrite::Bytes(bytes, fp)))
+        }
         fn folders(&self) -> Vec<StoreFolder> {
             vec![StoreFolder {
                 id: FolderId::primary(),
@@ -734,47 +786,6 @@ mod tests {
                     modified_ms: *modified_ms,
                     bytes: bytes.len() as u64,
                 })
-            })
-        }
-
-        fn write_new<'a>(&'a self, _folder: &'a FolderId, rel_path: &'a str, write: WriteFn<'a>) -> GalleryFuture<'a, Result<StoreWriteMeta, GalleryBackendError>> {
-            let encoded = Self::serialize(write);
-            Box::pin(async move {
-                let (bytes, fingerprint) = encoded?;
-                yield_once().await;
-                let mut guard = self.state.lock().unwrap();
-                if guard.files.contains_key(rel_path) {
-                    guard.scan_cache = None;
-                    return Err(map_opfs_error(Some("AlreadyExistsError"), "Gallery entry already exists".into(), rel_path));
-                }
-                guard.next_ms += 10;
-                let modified_ms = guard.next_ms;
-                let len = bytes.len() as u64;
-                guard.files.insert(rel_path.to_owned(), (bytes, modified_ms));
-                guard.scan_cache = None;
-                Ok(StoreWriteMeta { fingerprint, modified_ms, bytes: len, local_path: None, actual_rel_path: None })
-            })
-        }
-
-        fn replace_checked<'a>(&'a self, _folder: &'a FolderId, rel_path: &'a str, expected: Option<&'a DestinationFingerprint>, write: WriteFn<'a>) -> GalleryFuture<'a, Result<StoreWriteMeta, GalleryBackendError>> {
-            let encoded = Self::serialize(write);
-            Box::pin(async move {
-                let (bytes, fingerprint) = encoded?;
-                yield_once().await;
-                let mut guard = self.state.lock().unwrap();
-                if let Some(exp) = expected
-                    && let Some((existing, _)) = guard.files.get(rel_path)
-                    && fingerprint_bytes(existing) != *exp
-                {
-                    guard.scan_cache = None;
-                    return Err(map_opfs_error(Some("ConflictError"), "Gallery entry changed".into(), rel_path));
-                }
-                guard.next_ms += 10;
-                let modified_ms = guard.next_ms;
-                let len = bytes.len() as u64;
-                guard.files.insert(rel_path.to_owned(), (bytes, modified_ms));
-                guard.scan_cache = None;
-                Ok(StoreWriteMeta { fingerprint, modified_ms, bytes: len, local_path: None, actual_rel_path: None })
             })
         }
 
@@ -974,23 +985,24 @@ mod tests {
         };
         let initial = pollster::block_on(backend.write_package(
             &seed_ref,
-            None,
+            &layer_ui::Expected::New,
             "Web",
             Box::new(|w| w.write_all(b"initial-v1").map_err(|e| e.to_string())),
         ))
         .unwrap();
 
+        let existing = layer_ui::Expected::Known(vec![initial.fingerprint.clone()]);
         let (refresh_res, tab_a_res, tab_b_res) = drive_triple(
             backend.list(2_000),
             backend.write_package(
                 &seed_ref,
-                Some(&initial.fingerprint),
+                &existing,
                 "Web",
                 Box::new(|w| w.write_all(b"tab-a-stroke").map_err(|e| e.to_string())),
             ),
             backend.write_package(
                 &seed_ref,
-                Some(&initial.fingerprint),
+                &existing,
                 "Web",
                 Box::new(|w| w.write_all(b"tab-b-stroke").map_err(|e| e.to_string())),
             ),

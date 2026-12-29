@@ -10,7 +10,7 @@ mod key_input;
 mod shortcut_actions;
 pub use gallery::GalleryReply;
 pub use recovery::RecoveryReply;
-pub use requests::{HostCompletion, OpenedPath};
+pub use requests::{HostCompletion, OpenedPath, observe_file_in_worker};
 use requests::HostRequests;
 
 use crate::capy_app::{
@@ -7564,9 +7564,11 @@ mod tests {
         session.dispatch(UiAction::Invoke { command: layer_ui::CommandId::SaveDocument }).unwrap();
         let is_save = |r: &layer_ui::HostRequest| matches!(r.kind, layer_ui::HostRequestKind::Document { request: layer_ui::DocumentRequest::Save { .. } });
         let id = session.state().requests.iter().find(|r| is_save(r)).unwrap().id;
-        let destination = requests::SaveDestination::existing(session.save_destination_expectation().unwrap());
+        let (location, expected) = session.save_expected().unwrap();
+        let destination = requests::SaveDestination::existing(location, expected);
         let job = AtomicBool::new(false);
         let result = requests::CapturedSave::new(&mut session, id, destination)
+            .map_err(requests::SaveFailure::Error)
             .and_then(|save| pollster::block_on(save.write_async(&job, async |_, cancelled| {
                 cancelled.store(true, Ordering::Relaxed);
                 Ok(None)
@@ -8551,28 +8553,30 @@ mod tests {
             Some(location), [800, 600], Platform::Gtk, localization).unwrap();
         let is_save = |r: &layer_ui::HostRequest| matches!(r.kind, layer_ui::HostRequestKind::Document { request: layer_ui::DocumentRequest::Save { .. } });
         let add_layer = |session: &mut UiSession<DummyRenderer>| { session.dispatch(UiAction::Invoke { command: layer_ui::CommandId::AddLayer }).unwrap(); };
-        let start = |session: &mut UiSession<DummyRenderer>| {
+        let start = |session: &mut UiSession<DummyRenderer>, new_file: bool| {
             session.dispatch(UiAction::Invoke { command: layer_ui::CommandId::SaveDocument }).unwrap();
             let id = session.state().requests.iter().find(|r| is_save(r)).unwrap().id;
-            let destination = requests::SaveDestination::existing(session.save_destination_expectation().unwrap());
+            let (location, expected) = session.save_expected().unwrap();
+            let expected = if new_file { layer_ui::Expected::New } else { expected };
+            let destination = requests::SaveDestination::existing(location, expected);
             (id, requests::CapturedSave::new(session, id, destination).unwrap())
         };
         let job = AtomicBool::new(false);
         add_layer(&mut session);
-        let (id, save) = start(&mut session);
+        let (id, save) = start(&mut session, true);
         let failed = save.write(&job, async |_, _| Err("The disk is full".into()));
         requests::finish_save(&mut session, id, failed, &job).unwrap();
         assert!(session.state().document_file.modified, "a failed save keeps the drawing modified");
         assert!(session.state().host_error.is_some(), "a failed save is reported");
         assert!(!path.exists());
-        let (id, save) = start(&mut session);
+        let (id, save) = start(&mut session, true);
         add_layer(&mut session);
         let written = save.write(&job, async |_, _| Ok(None));
         assert!(written.is_ok(), "the retry writes the drawing");
         requests::finish_save(&mut session, id, written, &job).unwrap();
         assert!(path.exists());
         assert!(session.state().document_file.modified, "an edit made while saving is still unsaved");
-        let (id, save) = start(&mut session);
+        let (id, save) = start(&mut session, false);
         let written = save.write(&job, async |_, _| Ok(None));
         requests::finish_save(&mut session, id, written, &job).unwrap();
         assert!(!session.state().document_file.modified, "the next save covers it");
@@ -11209,11 +11213,12 @@ mod tests {
                 _ => None,
             }).unwrap();
             if let Some(location) = location {
-                let expected = session.save_destination_expectation().unwrap();
-                assert_eq!(expected.location, location);
-                let destination = requests::SaveDestination::existing(expected);
+                let (loc, expected) = session.save_expected().unwrap();
+                assert_eq!(loc, location);
+                let destination = requests::SaveDestination::existing(loc, expected);
                 let job = AtomicBool::new(false);
                 let result = requests::CapturedSave::new(session, id, destination)
+                    .map_err(requests::SaveFailure::Error)
                     .and_then(|save| save.write(&job, async |_, _| Ok(None)));
                 requests::finish_save(session, id, result, &job).unwrap();
             } else {
@@ -11239,7 +11244,18 @@ mod tests {
         assert!(!active.state().document_file.close_ready);
         assert_eq!(store.order(), &[2, 1]);
 
-        let valid_tab1 = make_session(Some(valid_path.clone()), "tab1.capy");
+        let mut valid_tab1 = make_session(Some(valid_path.clone()), "tab1.capy");
+        let _ = valid_tab1.dispatch(UiAction::Invoke { command: layer_ui::CommandId::SaveDocument }).unwrap();
+        let init_id = valid_tab1.state().requests.iter().find_map(|req| match &req.kind {
+            layer_ui::HostRequestKind::Document { request: layer_ui::DocumentRequest::Save { .. } } => Some(req.id),
+            _ => None,
+        }).unwrap();
+        let (init_loc, _) = valid_tab1.save_expected().unwrap();
+        let init_job = AtomicBool::new(false);
+        let init_saved = requests::CapturedSave::new(&mut valid_tab1, init_id, requests::SaveDestination::existing(init_loc, layer_ui::Expected::New))
+            .map_err(requests::SaveFailure::Error)
+            .and_then(|save| save.write(&init_job, async |_, _| Ok(None)));
+        requests::finish_save(&mut valid_tab1, init_id, init_saved, &init_job).unwrap();
         active = valid_tab1;
         let _ = active
             .dispatch(UiAction::Invoke { command: layer_ui::CommandId::AddLayer })

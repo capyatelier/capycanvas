@@ -27,7 +27,8 @@ use layer_ui::gallery::{
     GalleryImportBatchResult, GalleryImportFileKind, GalleryImportable,
     GalleryImportFileOutcome, GalleryImportProgressState, GalleryImportSummaryState,
     GalleryLeaveAction, GalleryRef, GalleryRoute, GallerySaveSchedule, GallerySaveTrigger,
-    GallerySaving, GalleryState, GalleryThumb, GalleryView, GalleryWriteDisposition, MAX_SEEN_IMPORT_REPORTS_BYTES,
+    GallerySaving, GalleryState, GalleryThumb, GalleryView, GalleryWriteDisposition,
+    GalleryWriteOutcome, MAX_SEEN_IMPORT_REPORTS_BYTES,
     OpenConflictAction, RenameTarget, ScreenMode, SeenImportReports, classify_import_file_kind,
     default_stack_name, is_system_import_file, next_untitled_number,
     resolve_open_conflict, stack_join, stack_parent, stack_rebase, unique_name,
@@ -501,7 +502,7 @@ struct CapturedGalleryWrite {
     context: Option<layer_canvas_host::render_thread::ContextCapture>,
     gpu: Option<layer_render_wgpu::snapshot::SnapshotGpu>,
     existing_ref: Option<GalleryRef>,
-    expected_fp: Option<DestinationFingerprint>,
+    known_fps: Vec<DestinationFingerprint>,
     stack: Option<String>,
     desired_name: String,
     save_folder: FolderId,
@@ -1412,7 +1413,7 @@ pub(super) fn active_document_paper_color(doc: &layer_core::Document) -> Option<
     Some(rgba.map(|c| c.clamp(0.0, 1.0)))
 }
 
-fn resolve_device_name() -> String {
+pub(super) fn resolve_device_name() -> String {
     for key in ["HOSTNAME", "COMPUTERNAME"] {
         if let Ok(name) = std::env::var(key)
             && !name.trim().is_empty()
@@ -1522,6 +1523,7 @@ impl OwnerRuntime {
             None
         };
         let platform = self.requests.platform();
+        self.requests.set_local_files(backend.local_files());
         let seen_reports_path = roots.as_ref().map(|roots| roots.import_reports_seen());
         self.gallery = OwnerGallery::new(
             Some(lane),
@@ -2931,7 +2933,7 @@ impl OwnerRuntime {
             .then(|| session.engine().backend().capture_context())
             .transpose()?;
         let gpu = self.session.engine().backend().snapshot_gpu().ok().or_else(|| self.gallery.snapshot_gpu.clone());
-        let expected_fp = session.destination_fingerprint().cloned();
+        let known_fps = session.known_destination_fingerprints();
         let existing_ref = self
             .gallery
             .tabs
@@ -2981,7 +2983,7 @@ impl OwnerRuntime {
             context,
             gpu,
             existing_ref,
-            expected_fp,
+            known_fps,
             stack,
             desired_name,
             save_folder: self.gallery.state.save_folder_id(),
@@ -3017,7 +3019,7 @@ impl OwnerRuntime {
             context,
             gpu,
             existing_ref,
-            expected_fp,
+            known_fps,
             stack,
             desired_name,
             save_folder,
@@ -3084,20 +3086,20 @@ impl OwnerRuntime {
                         );
                     }
                 };
-                let target = match existing_ref {
-                    Some(target) => target,
+                let (target, expected) = match existing_ref {
+                    Some(target) => (target, layer_ui::Expected::Known(known_fps)),
                     None => match backend
                         .create_unique_entry(&save_folder, stack.as_deref(), &desired_name)
                         .await
                     {
-                        Ok(target) => target,
+                        Ok(target) => (target, layer_ui::Expected::New),
                         Err(error) => {
                             return (token, Err(error), preview_thumb);
                         }
                     },
                 };
                 let result = backend
-                    .write_package(&target, expected_fp.as_ref(), &device_name, write)
+                    .write_package(&target, &expected, &device_name, write)
                     .await;
                 if let Ok(saved) = &result {
                     let meta = ThumbMeta { canvas_size: Some(canvas_size), has_import_report, has_import_notes };
@@ -3199,12 +3201,12 @@ impl OwnerRuntime {
         let rev = session.engine().document().revision;
         let modified = session.state().document_file.modified;
         let now_ms = self.monotonic_ms();
-        let disposition = {
+        let (disposition, holds_dirty) = {
             let tab = self.ensure_gallery_tab_mut(closing_tab, identity, cp, rev, modified, now_ms);
-            tab.schedule.request_write(GallerySaveTrigger::CloseTab, cp, now_ms)
+            (tab.schedule.request_write(GallerySaveTrigger::CloseTab, cp, now_ms), tab.schedule.is_dirty(cp))
         };
         match disposition {
-            GalleryWriteDisposition::Skip => false,
+            GalleryWriteDisposition::Skip => holds_dirty && self.hold_closing_recovery(closing_tab).is_some(),
             GalleryWriteDisposition::WriteNow => {
                 let leaving_ms = self.next_leaving_modified_ms(wall_now_ms());
                 let leaving_tile = self.prepare_leaving_gallery_tile(closing_tab, leaving_ms);
@@ -4243,7 +4245,8 @@ impl OwnerRuntime {
             if let Some((lane, backend)) = self.acquire_open_lane(ticket, &target, None, open_report) {
                 let (owner, target_clone) = (self.gallery.owner.clone(), target.clone());
                 lane.request_async(|| false, move || async move {
-                    let observed = backend.observe_file(&target_clone, expected_fp.as_ref()).await;
+                    let limit = expected_fp.as_ref().map(|fp| fp.bytes.saturating_add(1));
+                    let observed = backend.observe_file(&target_clone, limit).await;
                     resolve_open_conflict(dirty, expected_fp.as_ref(), &observed)
                 }, move |outcome| {
                     let action = match outcome { Outcome::Done(action) => Some(action), Outcome::Cancelled | Outcome::Failed(_) => None };
@@ -5003,7 +5006,13 @@ impl OwnerRuntime {
                 let in_flight = self.gallery.in_flight_writes.remove(&write_id).unwrap();
                 let (original_name, write_target, leaving_tile, held_recovery, mut pending_closing) =
                     (in_flight.original_name, in_flight.target, in_flight.leaving_tile, in_flight.held_recovery, in_flight.pending_closing);
-                let succeeded = result.is_ok();
+                let (outcome, attempted_fp) = match &result {
+                    Ok(_) => (GalleryWriteOutcome::Saved, None),
+                    Err(GalleryBackendError::Unverified { attempted, .. }) => (GalleryWriteOutcome::Waits, Some(attempted.clone())),
+                    Err(GalleryBackendError::NotFound(_)) => (GalleryWriteOutcome::Waits, None),
+                    Err(_) => (GalleryWriteOutcome::Failed, None),
+                };
+                let succeeded = outcome == GalleryWriteOutcome::Saved;
                 let matches_live_tab = self.drawing_tabs.order().contains(&tab_id)
                     && self
                         .drawing_tabs
@@ -5168,6 +5177,18 @@ impl OwnerRuntime {
                         }
                         if matches_live_tab {
                             self.gallery.tabs.get_mut(&tab_id).unwrap().pending_psd_first_save_notice = false;
+                            if let GalleryBackendError::Unverified { attempted, .. } = &error {
+                                if tab_id == self.drawing_tabs.selected() {
+                                    if let Ok(change) = self.session.record_unverified_destination_write(attempted.clone()) {
+                                        self.batch_regions |= change.regions;
+                                    }
+                                } else if let Some(entry) = self.drawing_tabs.entries.get_mut(&tab_id)
+                                    && let Some(parked) = entry.parked.as_deref_mut()
+                                    && let Ok(change) = parked.record_unverified_destination_write(attempted.clone())
+                                {
+                                    parked.defer_publication(change);
+                                }
+                            }
                         }
                         if pending_closing.is_none() {
                             if !matches_live_tab && !self.gallery.in_flight_writes.values().any(|w| w.key == key) {
@@ -5182,14 +5203,20 @@ impl OwnerRuntime {
                             if let Some(access) = error.access_state() {
                                 self.gallery.state.banner = Some(access);
                             }
-                            self.session.notify_window(error.to_string());
+                            let notice = match &error {
+                                GalleryBackendError::NotFound(_) => layer_ui::DocumentDeliveryMessage::DestinationChanged
+                                    .message(&self.localization)
+                                    .to_string(),
+                                other => other.to_string(),
+                            };
+                            self.session.notify_window(notice);
                         }
                     }
                 }
                 if let Some(mut follow_up) = pending_closing.take() {
                     if let Some((saved_id, fingerprint, location)) = follow_up_target {
                         follow_up.existing_ref = Some(saved_id.clone());
-                        follow_up.expected_fp = Some(fingerprint.clone());
+                        follow_up.known_fps = vec![fingerprint.clone()];
                         if let Some(held_id) = held_recovery {
                             let origin = DocumentOrigin::Gallery {
                                 folder: saved_id.folder,
@@ -5203,6 +5230,10 @@ impl OwnerRuntime {
                                 saved_cp,
                             );
                         }
+                    } else if let Some(attempted) = attempted_fp
+                        && !follow_up.known_fps.contains(&attempted)
+                    {
+                        follow_up.known_fps.push(attempted);
                     }
                     let follow_up_leaving = leaving_tile.map(|lt| LeavingTile {
                         modified_ms: lt.modified_ms,
@@ -5234,7 +5265,7 @@ impl OwnerRuntime {
                         .tabs
                         .get_mut(&tab_id)
                         .and_then(|tab| {
-                            tab.schedule.finish_write(saved_cp, succeeded, current_cp, now_ms)
+                            tab.schedule.finish_write(saved_cp, outcome, current_cp, now_ms)
                         });
                     if let Some(trigger) = follow_up {
                         self.start_gallery_save_tab(tab_id, trigger);
@@ -7086,7 +7117,6 @@ async fn read_gallery_drawing(
             uri: opened_file.uri.clone(),
             name: opened_file.name.clone(),
         });
-    let local_path = opened_file.local_path.clone();
     let file = opened_gallery_handle(opened_file)
         .ok_or_else(|| localization.text(MessageId::COMMON_ACTION_FAILED).to_string())?;
     let cancelled = AtomicBool::new(false);
@@ -7102,11 +7132,6 @@ async fn read_gallery_drawing(
         return Err(localization.text(MessageId::COMMON_ACTION_FAILED).to_string());
     };
     let super::requests::OpenedDrawing { project: document, location, fingerprint, .. } = *drawing;
-    let fingerprint = fingerprint.or_else(|| {
-        local_path
-            .as_deref()
-            .and_then(|path| DestinationFingerprint::observe_path(path, None))
-    });
     let location = location.unwrap_or(fallback_location);
     Ok((target, document, location, fingerprint, modified_ms, bytes))
 }
@@ -10332,15 +10357,15 @@ mod tests {
         fn observe_file<'a>(
             &'a self,
             id: &'a GalleryRef,
-            expected: Option<&'a DestinationFingerprint>,
+            limit: Option<u64>,
         ) -> layer_host::gallery::GalleryFuture<'a, layer_ui::gallery::FileObservation> {
-            self.inner.observe_file(id, expected)
+            self.inner.observe_file(id, limit)
         }
 
         fn write_package<'a>(
             &'a self,
             target: &'a GalleryRef,
-            expected: Option<&'a DestinationFingerprint>,
+            expected: &'a layer_ui::Expected,
             device_name: &'a str,
             write: layer_host::gallery::PackageWriter,
         ) -> layer_host::gallery::GalleryFuture<'a, Result<GallerySaveResult, GalleryBackendError>> {
@@ -12478,7 +12503,7 @@ mod tests {
         let target = pollster::block_on(backend.create_unique_entry(&FolderId::primary(), None, "Existing")).unwrap();
         pollster::block_on(backend.write_package(
             &target,
-            None,
+            &layer_ui::Expected::New,
             "Browser",
             Box::new(move |mut w| prepared.write(&mut w, &AtomicBool::new(false))),
         )).unwrap();
@@ -12541,7 +12566,7 @@ mod tests {
         let target = pollster::block_on(backend.create_unique_entry(&FolderId::primary(), None, "Existing")).unwrap();
         pollster::block_on(backend.write_package(
             &target,
-            None,
+            &layer_ui::Expected::New,
             "Browser",
             Box::new(move |mut w| prepared.write(&mut w, &AtomicBool::new(false))),
         )).unwrap();
@@ -12651,7 +12676,7 @@ mod tests {
         let target = pollster::block_on(backend.create_unique_entry(&FolderId::primary(), None, "Existing")).unwrap();
         pollster::block_on(backend.write_package(
             &target,
-            None,
+            &layer_ui::Expected::New,
             "Android",
             Box::new(move |mut w| prepared.write(&mut w, &AtomicBool::new(false))),
         ))
@@ -13015,7 +13040,7 @@ mod tests {
         let target = pollster::block_on(backend.create_unique_entry(&FolderId::primary(), Some("Studies"), "Fern")).unwrap();
         pollster::block_on(backend.write_package(
             &target,
-            None,
+            &layer_ui::Expected::New,
             "Browser",
             Box::new(move |mut w| prepared.write(&mut w, &AtomicBool::new(false))),
         ))
@@ -15041,7 +15066,22 @@ mod tests {
             open_reads: Arc<std::sync::atomic::AtomicUsize>,
         }
 
+        impl layer_host::gallery::SaveStore for CountingFsStore {
+            fn existing_stems<'a>(&'a self, folder: &'a FolderId, rel_dir: &'a str) -> GalleryFuture<'a, Result<Vec<String>, GalleryBackendError>> {
+                self.inner.existing_stems(folder, rel_dir)
+            }
+            fn commit_staged<'a>(&'a self, folder: &'a FolderId, rel_path: &'a str, no_replace: bool, staged: &'a mut layer_host::gallery::StagedStoreWrite) -> GalleryFuture<'a, Result<StoreWriteMeta, GalleryBackendError>> {
+                self.inner.commit_staged(folder, rel_path, no_replace, staged)
+            }
+            fn observe_file<'a>(&'a self, folder: &'a FolderId, rel_path: &'a str, limit: Option<u64>) -> GalleryFuture<'a, layer_ui::FileObservation> {
+                self.inner.observe_file(folder, rel_path, limit)
+            }
+        }
+
         impl GalleryStore for CountingFsStore {
+            fn stage_write<'a>(&'a self, folder: &'a FolderId, rel_dir: &'a str, create_dir: bool, write: WriteFn<'a>) -> GalleryFuture<'a, Result<layer_host::gallery::StagedStoreWrite, GalleryBackendError>> {
+                self.inner.stage_write(folder, rel_dir, create_dir, write)
+            }
             fn folders(&self) -> Vec<StoreFolder> { self.inner.folders() }
             fn case_insensitive(&self) -> bool { self.inner.case_insensitive() }
             fn probe_access<'a>(&'a self, folder: &'a FolderId) -> GalleryFuture<'a, GalleryAccessState> {
@@ -15056,12 +15096,6 @@ mod tests {
             }
             fn open_gallery_file<'a>(&'a self, folder: &'a FolderId, rel_path: &'a str) -> GalleryFuture<'a, Result<OpenedGalleryFile, GalleryBackendError>> {
                 self.inner.open_gallery_file(folder, rel_path)
-            }
-            fn write_new<'a>(&'a self, folder: &'a FolderId, rel_path: &'a str, write: WriteFn<'a>) -> GalleryFuture<'a, Result<StoreWriteMeta, GalleryBackendError>> {
-                self.inner.write_new(folder, rel_path, write)
-            }
-            fn replace_checked<'a>(&'a self, folder: &'a FolderId, rel_path: &'a str, expected: Option<&'a DestinationFingerprint>, write: WriteFn<'a>) -> GalleryFuture<'a, Result<StoreWriteMeta, GalleryBackendError>> {
-                self.inner.replace_checked(folder, rel_path, expected, write)
             }
             fn rename_no_replace<'a>(&'a self, folder: &'a FolderId, from_rel: &'a str, to_rel: &'a str) -> GalleryFuture<'a, Result<(), GalleryBackendError>> {
                 self.inner.rename_no_replace(folder, from_rel, to_rel)
@@ -15313,7 +15347,22 @@ mod tests {
         }
     }
 
+    impl layer_host::gallery::SaveStore for RecordingGalleryStore {
+        fn existing_stems<'a>(&'a self, folder: &'a FolderId, rel_dir: &'a str) -> layer_host::gallery::GalleryFuture<'a, Result<Vec<String>, GalleryBackendError>> {
+            self.inner.existing_stems(folder, rel_dir)
+        }
+        fn commit_staged<'a>(&'a self, folder: &'a FolderId, rel_path: &'a str, no_replace: bool, staged: &'a mut layer_host::gallery::StagedStoreWrite) -> layer_host::gallery::GalleryFuture<'a, Result<layer_host::gallery::StoreWriteMeta, GalleryBackendError>> {
+            self.inner.commit_staged(folder, rel_path, no_replace, staged)
+        }
+        fn observe_file<'a>(&'a self, folder: &'a FolderId, rel_path: &'a str, limit: Option<u64>) -> layer_host::gallery::GalleryFuture<'a, layer_ui::FileObservation> {
+            self.inner.observe_file(folder, rel_path, limit)
+        }
+    }
+
     impl layer_host::gallery::GalleryStore for RecordingGalleryStore {
+        fn stage_write<'a>(&'a self, folder: &'a FolderId, rel_dir: &'a str, create_dir: bool, write: layer_host::gallery::WriteFn<'a>) -> layer_host::gallery::GalleryFuture<'a, Result<layer_host::gallery::StagedStoreWrite, GalleryBackendError>> {
+            self.inner.stage_write(folder, rel_dir, create_dir, write)
+        }
         fn folders(&self) -> Vec<layer_host::gallery::StoreFolder> { self.inner.folders() }
         fn case_insensitive(&self) -> bool { self.inner.case_insensitive() }
         fn probe_access<'a>(&'a self, folder: &'a FolderId) -> layer_host::gallery::GalleryFuture<'a, GalleryAccessState> {
@@ -15328,12 +15377,6 @@ mod tests {
         }
         fn open_gallery_file<'a>(&'a self, folder: &'a FolderId, rel_path: &'a str) -> layer_host::gallery::GalleryFuture<'a, Result<OpenedGalleryFile, GalleryBackendError>> {
             self.inner.open_gallery_file(folder, rel_path)
-        }
-        fn write_new<'a>(&'a self, folder: &'a FolderId, rel_path: &'a str, write: layer_host::gallery::WriteFn<'a>) -> layer_host::gallery::GalleryFuture<'a, Result<layer_host::gallery::StoreWriteMeta, GalleryBackendError>> {
-            self.inner.write_new(folder, rel_path, write)
-        }
-        fn replace_checked<'a>(&'a self, folder: &'a FolderId, rel_path: &'a str, expected: Option<&'a DestinationFingerprint>, write: layer_host::gallery::WriteFn<'a>) -> layer_host::gallery::GalleryFuture<'a, Result<layer_host::gallery::StoreWriteMeta, GalleryBackendError>> {
-            self.inner.replace_checked(folder, rel_path, expected, write)
         }
         fn rename_no_replace<'a>(&'a self, folder: &'a FolderId, from_rel: &'a str, to_rel: &'a str) -> layer_host::gallery::GalleryFuture<'a, Result<(), GalleryBackendError>> {
             self.inner.rename_no_replace(folder, from_rel, to_rel)
@@ -18389,8 +18432,8 @@ mod tests {
             });
             Box::pin(std::future::ready(opened.ok_or_else(|| GalleryBackendError::NotFound(id.entry.0.clone()))))
         }
-        fn observe_file<'a>(&'a self, _: &'a GalleryRef, _: Option<&'a DestinationFingerprint>) -> layer_host::gallery::GalleryFuture<'a, layer_ui::gallery::FileObservation> { Box::pin(std::future::ready(layer_ui::gallery::FileObservation::Missing)) }
-        fn write_package<'a>(&'a self, _: &'a GalleryRef, _: Option<&'a DestinationFingerprint>, _: &'a str, _: layer_host::gallery::PackageWriter) -> layer_host::gallery::GalleryFuture<'a, Result<GallerySaveResult, GalleryBackendError>> { Box::pin(std::future::ready(Err(GalleryBackendError::Invalid("unused".into())))) }
+        fn observe_file<'a>(&'a self, _: &'a GalleryRef, _: Option<u64>) -> layer_host::gallery::GalleryFuture<'a, layer_ui::gallery::FileObservation> { Box::pin(std::future::ready(layer_ui::gallery::FileObservation::Missing)) }
+        fn write_package<'a>(&'a self, _: &'a GalleryRef, _: &'a layer_ui::Expected, _: &'a str, _: layer_host::gallery::PackageWriter) -> layer_host::gallery::GalleryFuture<'a, Result<GallerySaveResult, GalleryBackendError>> { Box::pin(std::future::ready(Err(GalleryBackendError::Invalid("unused".into())))) }
         fn create_unique_entry<'a>(&'a self, _: &'a FolderId, _: Option<&'a str>, _: &'a str) -> layer_host::gallery::GalleryFuture<'a, Result<GalleryRef, GalleryBackendError>> { Box::pin(std::future::ready(Err(GalleryBackendError::Invalid("unused".into())))) }
         fn rename_drawing<'a>(&'a self, _: &'a GalleryRef, _: &'a str) -> layer_host::gallery::GalleryFuture<'a, Result<GalleryRef, GalleryBackendError>> { Box::pin(std::future::ready(Err(GalleryBackendError::Invalid("unused".into())))) }
         fn rename_stack<'a>(&'a self, _: Option<&'a FolderId>, _: &'a str, _: &'a str) -> layer_host::gallery::GalleryFuture<'a, Result<Vec<(GalleryRef, GalleryRef)>, GalleryBackendError>> { Box::pin(std::future::ready(Err(GalleryBackendError::Invalid("unused".into())))) }
@@ -27434,6 +27477,234 @@ mod tests {
             !owner.runtime().gallery.state.subdirectories.iter().any(|(f, name)| *f == FolderId::primary() && name == "Studies"),
             "no Studies subfolder may appear in primary"
         );
+
+        drop(owner);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn save_target_gallery_unverified_write_keeps_unsaved_through_undo_and_retries_same_file() {
+        let (dir, roots) = temp_roots("save-target-unverified-retry");
+        let _ = layer_core::temp_files::set_directory(roots.temp.clone());
+        let primary = dir.join("documents");
+        std::fs::create_dir_all(&primary).unwrap();
+        let fail_probe_on = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let probes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let fail_c = Arc::clone(&fail_probe_on);
+        let probes_c = Arc::clone(&probes);
+        let backend = Arc::new(
+            layer_host::gallery::NativeGalleryBackend::new(
+                vec![
+                    layer_host::gallery::GalleryFolderRoot {
+                        id: FolderId::primary(),
+                        role: layer_ui::gallery::FolderRole::Primary,
+                        kind: layer_ui::gallery::GalleryFolderKind::Documents { folder_name: None },
+                        path: primary.clone(),
+                        access_override: None,
+                    },
+                    layer_host::gallery::GalleryFolderRoot {
+                        id: FolderId::fallback(),
+                        role: layer_ui::gallery::FolderRole::Fallback,
+                        kind: layer_ui::gallery::GalleryFolderKind::OnDevice,
+                        path: roots.fallback_gallery(),
+                        access_override: None,
+                    },
+                ],
+                layer_host::gallery::ThumbnailCache::new(roots.thumbnails()),
+            )
+            .with_cloud_probe(Arc::new(move |_, _| {
+                let n = probes_c.fetch_add(1, Ordering::SeqCst) + 1;
+                if fail_c.load(Ordering::Acquire) == n {
+                    layer_ui::gallery::CloudState::Evicted
+                } else {
+                    layer_ui::gallery::CloudState::Local
+                }
+            })),
+        );
+        let mut owner = OwnerFixture::with_gallery([1280, 800], roots, backend);
+        assert!(settle_until(&mut owner, |o| matches!(o.runtime().gallery.launch, Launch::Decided)));
+
+        let drawing = create_saved_drawing(&mut owner, "RetrySame");
+        let tab = owner.runtime().drawing_tabs.selected();
+        owner.report_launch_presented();
+        owner.settle(32);
+        assert!(!owner.session().state().document_file.modified);
+
+        owner.dispatch(UiAction::Invoke { command: CommandId::AddLayer });
+        assert!(settle_until(&mut owner, |o| o.session().state().document_file.modified));
+
+        probes.store(0, Ordering::Release);
+        fail_probe_on.store(2, Ordering::Release);
+        owner.dispatch(UiAction::Invoke { command: CommandId::SaveDocument });
+        assert!(settle_until(&mut owner, |o| {
+            !o.session().state().document_file.busy
+                && o.runtime().gallery.in_flight_writes.is_empty()
+                && probes.load(Ordering::Acquire) >= 2
+        }) || owner.runtime().gallery.in_flight_writes.is_empty());
+
+        assert!(owner.session().state().document_file.modified, "unverified write must keep drawing unsaved");
+        let cp = owner.session().document_checkpoint();
+        assert_eq!(owner.runtime().gallery.tabs[&tab].schedule.next_due_ms(cp), None, "idle retry timer must be cleared");
+
+        owner.dispatch(UiAction::Invoke { command: CommandId::Undo });
+        assert!(settle_until(&mut owner, |o| o.session().document_checkpoint() == o.session().saved_checkpoint()));
+        assert!(owner.session().state().document_file.modified, "undo to saved step must still show unsaved after unverified write");
+
+        fail_probe_on.store(0, Ordering::Release);
+        owner.dispatch(UiAction::Invoke { command: CommandId::SaveDocument });
+        assert!(settle_until(&mut owner, |o| {
+            !o.session().state().document_file.modified && o.runtime().gallery.in_flight_writes.is_empty()
+        }));
+        let capy_files: Vec<_> = std::fs::read_dir(&primary)
+            .unwrap()
+            .flatten()
+            .filter_map(|e| e.file_name().into_string().ok())
+            .filter(|name| name.ends_with(".capy"))
+            .collect();
+        assert_eq!(capy_files, vec![drawing.entry.0.clone()], "manual retry must update the same file, not create a second one");
+
+        std::fs::remove_file(primary.join(&drawing.entry.0)).unwrap();
+        owner.dispatch(UiAction::Invoke { command: CommandId::AddLayer });
+        assert!(settle_until(&mut owner, |o| o.session().state().document_file.modified));
+        let expected_notice = layer_ui::DocumentDeliveryMessage::DestinationChanged
+            .message(owner.session().localization())
+            .to_string();
+        let before_notice = owner.session().last_notice_id();
+        owner.dispatch(UiAction::Invoke { command: CommandId::SaveDocument });
+        assert!(settle_until(&mut owner, |o| {
+            o.session().last_notice_id() > before_notice
+                && o.runtime().gallery.in_flight_writes.is_empty()
+        }));
+        assert_eq!(owner.notice().as_deref(), Some(expected_notice.as_str()));
+
+        drop(owner);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn save_target_gallery_transient_failure_retries_and_close_recovery_rules() {
+        let (dir, roots) = temp_roots("save-target-retry-and-close");
+        let _ = layer_core::temp_files::set_directory(roots.temp.clone());
+        let primary = dir.join("documents");
+        std::fs::create_dir_all(&primary).unwrap();
+        let fail_probe_on = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let probes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (fail_c, probes_c) = (Arc::clone(&fail_probe_on), Arc::clone(&probes));
+        let inner = Arc::new(
+            layer_host::gallery::NativeGalleryBackend::new(
+                vec![
+                    layer_host::gallery::GalleryFolderRoot {
+                        id: FolderId::primary(),
+                        role: layer_ui::gallery::FolderRole::Primary,
+                        kind: layer_ui::gallery::GalleryFolderKind::Documents { folder_name: None },
+                        path: primary.clone(),
+                        access_override: None,
+                    },
+                    layer_host::gallery::GalleryFolderRoot {
+                        id: FolderId::fallback(),
+                        role: layer_ui::gallery::FolderRole::Fallback,
+                        kind: layer_ui::gallery::GalleryFolderKind::OnDevice,
+                        path: roots.fallback_gallery(),
+                        access_override: None,
+                    },
+                ],
+                layer_host::gallery::ThumbnailCache::new(roots.thumbnails()),
+            )
+            .with_cloud_probe(Arc::new(move |_, _| {
+                let n = probes_c.fetch_add(1, Ordering::SeqCst) + 1;
+                if fail_c.load(Ordering::Acquire) == n {
+                    layer_ui::gallery::CloudState::Evicted
+                } else {
+                    layer_ui::gallery::CloudState::Local
+                }
+            })),
+        );
+        let backend = ControlledGalleryBackend::new(inner);
+        let mut owner = OwnerFixture::with_gallery([1280, 800], roots, backend.clone());
+        assert!(settle_until(&mut owner, |o| {
+            matches!(o.runtime().gallery.launch, Launch::Decided)
+                && o.runtime().recovery.as_ref().is_some_and(|r| r.is_ready())
+        }));
+
+        let drawing = create_saved_drawing(&mut owner, "Transient");
+        owner.dispatch(UiAction::Invoke { command: CommandId::AddLayer });
+        assert!(settle_until(&mut owner, |o| o.session().engine().document().artwork.paint.iter().count() == 3));
+        let w1 = backend.writes_started() + 1;
+        backend.fail_write_number(w1, "folder temporarily away");
+        owner.dispatch(UiAction::Invoke { command: CommandId::SaveDocument });
+        assert!(settle_until(&mut owner, |o| backend.writes_finished() == w1 && o.runtime().gallery.in_flight_writes.is_empty()));
+        assert!(owner.session().state().document_file.modified);
+
+        owner.clock.advance_ms(layer_ui::gallery::GALLERY_IDLE_SAVE_MS + 5_000);
+        owner.turn();
+        assert!(settle_until(&mut owner, |o| {
+            backend.writes_finished() == w1 + 1
+                && !o.session().state().document_file.modified
+                && o.runtime().gallery.in_flight_writes.is_empty()
+        }), "transient failure must retry after idle time without a new edit");
+        assert_eq!(capy_layer_count(&primary.join(&drawing.entry.0)), 3);
+
+        owner.dispatch(UiAction::Invoke { command: CommandId::AddLayer });
+        assert!(settle_until(&mut owner, |o| o.session().engine().document().artwork.paint.iter().count() == 4));
+        let w3 = backend.writes_started() + 1;
+        backend.fail_write_number(w3, "folder temporarily away");
+        owner.dispatch(UiAction::Invoke { command: CommandId::SaveDocument });
+        assert!(settle_until(&mut owner, |o| backend.writes_finished() == w3 && o.runtime().gallery.in_flight_writes.is_empty()));
+        owner.dispatch(UiAction::Invoke { command: CommandId::CloseDocument });
+        assert!(settle_until(&mut owner, |o| {
+            backend.writes_finished() == w3 + 1
+                && o.runtime().gallery.in_flight_writes.is_empty()
+                && o.runtime().held_recovery_count() == 0
+        }), "transient failure must retry on closing the tab");
+        assert_eq!(capy_layer_count(&primary.join(&drawing.entry.0)), 4);
+
+        let follow = create_saved_drawing(&mut owner, "CloseUnverified");
+        owner.dispatch(UiAction::Invoke { command: CommandId::AddLayer });
+        assert!(settle_until(&mut owner, |o| o.session().engine().document().artwork.paint.iter().count() == 3));
+        let wf = backend.writes_started() + 1;
+        backend.set_hold_writes(true);
+        probes.store(0, Ordering::Release);
+        fail_probe_on.store(2, Ordering::Release);
+        owner.dispatch(UiAction::Invoke { command: CommandId::SaveDocument });
+        assert!(settle_until(&mut owner, |_| backend.writes_started() == wf));
+        owner.dispatch(UiAction::Invoke { command: CommandId::AddLayer });
+        assert!(settle_until(&mut owner, |o| o.session().engine().document().artwork.paint.iter().count() == 4));
+        owner.dispatch(UiAction::Invoke { command: CommandId::CloseDocument });
+        assert!(settle_until(&mut owner, |o| o.runtime().gallery.state.screen == ScreenMode::Gallery));
+        backend.set_hold_writes(false);
+        assert!(settle_until(&mut owner, |o| {
+            backend.writes_finished() == wf + 1
+                && o.runtime().gallery.in_flight_writes.is_empty()
+                && o.runtime().held_recovery_count() == 0
+        }));
+        let follow_files: Vec<_> = capy_files_in(&primary)
+            .into_iter()
+            .filter(|p| p.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with("CloseUnverified")))
+            .collect();
+        assert_eq!(follow_files, vec![primary.join(&follow.entry.0)], "follow-up after unverified save must land in the same file");
+        assert_eq!(capy_layer_count(&primary.join(&follow.entry.0)), 4);
+
+        create_named_drawing(&mut owner, "UntouchedImport", None);
+        let import_tab = owner.runtime().drawing_tabs.selected();
+        let import_cp = owner.session().document_checkpoint();
+        owner.app_mut().rt.gallery.tabs.get_mut(&import_tab).unwrap().schedule =
+            GallerySaveSchedule::for_pending_import(import_cp);
+        owner.dispatch(UiAction::Invoke { command: CommandId::CloseDocument });
+        assert!(settle_until(&mut owner, |o| o.runtime().gallery.state.screen == ScreenMode::Gallery));
+        assert_eq!(owner.runtime().held_recovery_count(), 0, "closing an untouched import must not hold recovery");
+
+        let _wait = create_saved_drawing(&mut owner, "CloseWaiting");
+        owner.dispatch(UiAction::Invoke { command: CommandId::AddLayer });
+        assert!(settle_until(&mut owner, |o| o.session().state().document_file.modified));
+        let ww = backend.writes_started() + 1;
+        probes.store(0, Ordering::Release);
+        fail_probe_on.store(2, Ordering::Release);
+        owner.dispatch(UiAction::Invoke { command: CommandId::SaveDocument });
+        assert!(settle_until(&mut owner, |o| backend.writes_finished() == ww && o.runtime().gallery.in_flight_writes.is_empty()));
+        fail_probe_on.store(0, Ordering::Release);
+        owner.dispatch(UiAction::Invoke { command: CommandId::CloseDocument });
+        assert!(settle_until(&mut owner, |o| o.runtime().gallery.state.screen == ScreenMode::Gallery));
+        assert_eq!(owner.runtime().held_recovery_count(), 1, "closing a tab waiting after an unverified save must hold recovery");
 
         drop(owner);
         let _ = std::fs::remove_dir_all(&dir);

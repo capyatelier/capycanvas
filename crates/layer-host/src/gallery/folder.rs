@@ -2,17 +2,20 @@ use super::thumb_cache::{MemoryThumbStore, ThumbCacheWrite, ThumbnailCache};
 use super::{
     BeforePublishFn, CachedThumbnail, GalleryBackend, GalleryBackendError, GalleryDecodedThumb, GalleryFuture,
     GalleryListing, GalleryListingEntry, GallerySaveResult, GalleryStageTarget, GalleryStore,
-    ImageThumbSource, OpenedGalleryFile, PackageWriter, StagedGalleryFile, StoreEntry, StoreFolder, StoreRead, StoreWriteMeta,
+    ImageThumbSource, LocalFiles, OpenedGalleryFile, PackageWriter, SaveStore, StagedGalleryFile, StagedStoreWrite, StoreEntry, StoreFolder, StoreRead, StoreWriteMeta,
     ThumbImage, ThumbMeta, ThumbRead, ThumbnailRead, WriteFn, capy_stem, cloud_state_allows_read, join_rel, premultiply_rgba, split_rel,
 };
 use layer_core::{PortableId, ProjectLimits};
 use layer_core::package::codec::{PackageSummary, read_summary};
-use layer_ui::DestinationFingerprint;
+use layer_ui::{
+    DestinationFingerprint, Expected, SaveTargetDecision, before_write,
+    observe_limit, verified_write,
+};
 use layer_ui::gallery::{
     CloudState, FileObservation, FolderId, FolderRole, GALLERY_TRASH_DIR, GALLERY_TRASH_META_FILE,
     GalleryAccessState, GalleryDrawing, GalleryEntryId, GalleryFolder, GalleryImportable, GalleryRef, NameError,
-    SaveConflictAction, TrashIndex, TrashRecord, conflict_copy_name, expired_trash_files,
-    MAX_FOLDER_DEPTH, MAX_LISTED_FOLDERS, is_listed_folder, listed_import_kind, resolve_save_conflict,
+    TrashIndex, TrashRecord, conflict_copy_name, expired_trash_files,
+    MAX_FOLDER_DEPTH, MAX_LISTED_FOLDERS, is_listed_folder, listed_import_kind,
     restore_target, sanitize_name, stack_join, stack_leaf, stack_parent, unique_name, validate_drawing_name,
     validate_stack_name, validate_stack_path,
 };
@@ -37,9 +40,109 @@ enum EntryPlacement {
     },
 }
 
+pub(super) async fn save_checked<S: GalleryStore + ?Sized>(
+    store: &S,
+    folder: &FolderId,
+    rel_path: &str,
+    expected: &Expected,
+    device_name: &str,
+    write: WriteFn<'_>,
+) -> Result<(String, StoreWriteMeta, Option<String>), GalleryBackendError> {
+    let staged = store.stage_write(folder, split_rel(rel_path).0, matches!(expected, Expected::New), write).await;
+    save_staged(store, folder, rel_path, expected, device_name, staged).await
+}
+
+pub async fn save_staged<S: SaveStore + ?Sized>(
+    store: &S,
+    folder: &FolderId,
+    rel_path: &str,
+    expected: &Expected,
+    device_name: &str,
+    staged: Result<StagedStoreWrite, GalleryBackendError>,
+) -> Result<(String, StoreWriteMeta, Option<String>), GalleryBackendError> {
+    let staged = match staged {
+        Err(err) if !matches!(err, GalleryBackendError::ReadOnly(_)) => return Err(err),
+        staged => staged,
+    };
+    let (parent_dir, file_name) = split_rel(rel_path);
+    let stem = Some(layer_ui::gallery::capy_file_stem(file_name)).filter(|s| !s.is_empty()).unwrap_or("Drawing");
+    #[derive(Clone, Copy)]
+    enum Action { Create, Replace, Beside }
+    let action = match expected {
+        Expected::New => Action::Create,
+        Expected::Known(known) => match before_write(known, &store.observe_file(folder, rel_path, Some(observe_limit(known))).await) {
+            SaveTargetDecision::Replace => Action::Replace,
+            SaveTargetDecision::Beside => Action::Beside,
+            SaveTargetDecision::Gone => return Err(GalleryBackendError::NotFound(rel_path.to_owned())),
+            SaveTargetDecision::Keep => return Err(GalleryBackendError::Unreachable("Drawings folder can't be reached".into())),
+        },
+    };
+    let mut staged = match (staged, action) {
+        (Ok(staged), _) => staged,
+        (Err(err), Action::Beside) => return Err(GalleryBackendError::CannotCreateBeside(err.to_string())),
+        (Err(err), _) => return Err(err),
+    };
+    let intended = staged.fingerprint().clone();
+    let (final_rel, conflict_copy, mut meta) = match action {
+        Action::Create => match store.commit_staged(folder, rel_path, true, &mut staged).await {
+            Ok(meta) => (meta.actual_rel_path.clone().unwrap_or_else(|| rel_path.to_owned()), None, meta),
+            Err(GalleryBackendError::AlreadyExists(_)) => commit_staged_beside(store, folder, parent_dir, stem, device_name, &mut staged).await?,
+            Err(err) => return Err(err),
+        },
+        Action::Replace => {
+            let meta = store.commit_staged(folder, rel_path, false, &mut staged).await?;
+            (meta.actual_rel_path.clone().unwrap_or_else(|| rel_path.to_owned()), None, meta)
+        }
+        Action::Beside => commit_staged_beside(store, folder, parent_dir, stem, device_name, &mut staged).await?,
+    };
+    drop(staged);
+    if !verified_write(&intended, &store.observe_file(folder, &final_rel, Some(intended.bytes.saturating_add(1))).await) {
+        return Err(GalleryBackendError::Unverified { attempted: intended, detail: "Saved drawing could not be verified".into() });
+    }
+    meta.fingerprint = intended;
+    Ok((final_rel, meta, conflict_copy))
+}
+
+async fn commit_staged_beside<S: SaveStore + ?Sized>(
+    store: &S, folder: &FolderId, dir: &str, stem: &str, device_name: &str, staged: &mut StagedStoreWrite,
+) -> Result<(String, Option<String>, StoreWriteMeta), GalleryBackendError> {
+    commit_staged_unique(store, folder, dir, staged, |e| conflict_copy_name(stem, device_name, e))
+        .await
+        .map(|(name, rel, meta)| (rel, Some(name), meta))
+        .map_err(|err| match err { GalleryBackendError::ReadOnly(msg) => GalleryBackendError::CannotCreateBeside(msg), other => other })
+}
+
+async fn commit_staged_unique<S: SaveStore + ?Sized>(
+    store: &S,
+    folder: &FolderId,
+    dir: &str,
+    staged: &mut StagedStoreWrite,
+    mut pick: impl FnMut(&[&str]) -> String,
+) -> Result<(String, String, StoreWriteMeta), GalleryBackendError> {
+    let mut tried = Vec::new();
+    for _ in 0..MAX_UNIQUE_RETRIES {
+        let mut existing = store.existing_stems(folder, dir).await?;
+        existing.extend(tried.iter().cloned());
+        let refs: Vec<&str> = existing.iter().map(String::as_str).collect();
+        let chosen = pick(&refs);
+        let rel = join_rel(dir, &format!("{chosen}.{CAPY_EXT}"));
+        match store.commit_staged(folder, &rel, true, staged).await {
+            Ok(meta) => {
+                let final_rel = meta.actual_rel_path.clone().unwrap_or(rel);
+                let final_name = capy_stem(split_rel(&final_rel).1).map(str::to_owned).unwrap_or(chosen);
+                return Ok((final_name, final_rel, meta));
+            }
+            Err(GalleryBackendError::AlreadyExists(_)) => tried.push(chosen),
+            Err(err) => return Err(err),
+        }
+    }
+    Err(GalleryBackendError::AlreadyExists("Could not choose a unique file name".into()))
+}
+
 pub struct FolderGallery<S: GalleryStore> {
     store: S,
     thumbs: ThumbnailCache,
+    write_lock: futures_util::lock::Mutex<()>,
 }
 
 impl<S: GalleryStore> FolderGallery<S> {
@@ -51,11 +154,10 @@ impl<S: GalleryStore> FolderGallery<S> {
     }
 
     pub fn with_cache(store: S, cache: ThumbnailCache) -> Self {
-        Self { store, thumbs: cache }
+        Self { store, thumbs: cache, write_lock: futures_util::lock::Mutex::new(()) }
     }
 
     pub fn store(&self) -> &S { &self.store }
-    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn store_mut(&mut self) -> &mut S { &mut self.store }
 
     async fn put_thumb(&self, id: &GalleryRef, modified_ms: u64, bytes: u64, meta: ThumbMeta, image: Option<ThumbImage>) {
@@ -117,10 +219,7 @@ impl<S: GalleryStore> FolderGallery<S> {
     }
 
     async fn existing_stems(&self, folder: &FolderId, rel_dir: &str) -> Vec<String> {
-        self.store.list(folder, rel_dir).await.unwrap_or_default().into_iter()
-            .filter(|e| !e.is_dir && !e.name.starts_with('.'))
-            .filter_map(|e| capy_stem(&e.name).map(str::to_owned))
-            .collect()
+        self.store.existing_stems(folder, rel_dir).await.unwrap_or_default()
     }
 
     async fn existing_stacks(&self, folder: &FolderId, parent: &str) -> Vec<String> {
@@ -271,8 +370,7 @@ impl<S: GalleryStore> FolderGallery<S> {
             return Ok(());
         }
         let bytes = serde_json::to_vec(index).map_err(|err| GalleryBackendError::Io(err.to_string()))?;
-        let mut writer = |w: &mut dyn std::io::Write| w.write_all(&bytes).map_err(|e| e.to_string());
-        self.store.replace_checked(folder, &meta_rel, None, &mut writer).await.map(|_| ())
+        self.store.write_metadata(folder, &meta_rel, &bytes).await
     }
 
     fn build_listing_entry(
@@ -385,52 +483,11 @@ impl<S: GalleryStore> FolderGallery<S> {
         &self,
         folder: &FolderId,
         target_dir: &str,
-        mut pick: impl FnMut(&[&str]) -> String,
+        pick: impl FnMut(&[&str]) -> String,
         write: WriteFn<'_>,
     ) -> Result<(String, String, StoreWriteMeta), GalleryBackendError> {
-        let mut tried = Vec::new();
-        for _ in 0..MAX_UNIQUE_RETRIES {
-            let mut existing = self.existing_stems(folder, target_dir).await;
-            existing.extend(tried.iter().cloned());
-            let refs: Vec<&str> = existing.iter().map(String::as_str).collect();
-            let chosen = pick(&refs);
-            let rel = join_rel(target_dir, &format!("{chosen}.{CAPY_EXT}"));
-            match self.store.write_new(folder, &rel, &mut *write).await {
-                Ok(meta) => {
-                    let final_rel = meta.actual_rel_path.clone().unwrap_or(rel);
-                    let final_name = capy_stem(split_rel(&final_rel).1)
-                        .map(str::to_owned)
-                        .unwrap_or(chosen);
-                    return Ok((final_name, final_rel, meta));
-                }
-                Err(GalleryBackendError::AlreadyExists(_)) => tried.push(chosen),
-                Err(err) => return Err(err),
-            }
-        }
-        Err(GalleryBackendError::AlreadyExists("Could not choose a unique file name".into()))
-    }
-
-    async fn write_conflict_copy(
-        &self,
-        original: &GalleryRef,
-        parent_dir: &str,
-        stem: &str,
-        device_name: &str,
-        write: WriteFn<'_>,
-    ) -> Result<GallerySaveResult, GalleryBackendError> {
-        let (chosen, rel, meta) = self.write_unique_new(
-            &original.folder,
-            parent_dir,
-            |existing| conflict_copy_name(stem, device_name, existing),
-            write,
-        ).await?;
-        let copy_ref = GalleryRef { folder: original.folder.clone(), entry: GalleryEntryId::new(rel).map_err(GalleryBackendError::Invalid)? };
-        self.thumbs.invalidate(&copy_ref).await;
-        Ok(GallerySaveResult {
-            id: copy_ref, name: chosen.clone(), local_path: meta.local_path,
-            fingerprint: meta.fingerprint, modified_ms: meta.modified_ms, bytes: meta.bytes,
-            conflict_copy: Some(chosen),
-        })
+        let mut staged = self.store.stage_write(folder, target_dir, true, write).await?;
+        commit_staged_unique(&self.store, folder, target_dir, &mut staged, pick).await
     }
 
     async fn move_entries_to_dir(&self, ids: &[GalleryRef], target_dir: &str) -> Result<Vec<(GalleryRef, GalleryRef)>, GalleryBackendError> {
@@ -735,67 +792,44 @@ impl<S: GalleryStore> GalleryBackend for FolderGallery<S> {
         })
     }
 
-    fn observe_file<'a>(&'a self, id: &'a GalleryRef, expected: Option<&'a DestinationFingerprint>) -> GalleryFuture<'a, FileObservation> {
+    fn observe_file<'a>(&'a self, id: &'a GalleryRef, limit: Option<u64>) -> GalleryFuture<'a, FileObservation> {
         Box::pin(async move {
             if id.validate().is_err() || self.ensure_readable(&id.folder).await.is_err() {
                 return FileObservation::Unreadable;
             }
-            self.store.observe_file(&id.folder, &id.entry.0, expected).await
+            self.store.observe_file(&id.folder, &id.entry.0, limit).await
         })
     }
 
-    fn write_package<'a>(&'a self, target: &'a GalleryRef, expected: Option<&'a DestinationFingerprint>, device_name: &'a str, mut write: PackageWriter) -> GalleryFuture<'a, Result<GallerySaveResult, GalleryBackendError>> {
+    fn local_files(&self) -> LocalFiles { self.store.local_files() }
+
+    fn write_package<'a>(&'a self, target: &'a GalleryRef, expected: &'a Expected, device_name: &'a str, mut write: PackageWriter) -> GalleryFuture<'a, Result<GallerySaveResult, GalleryBackendError>> {
         Box::pin(async move {
             target.validate().map_err(GalleryBackendError::Invalid)?;
             self.ensure_writable(&target.folder).await?;
-            let (parent_dir, file_name) = split_rel(&target.entry.0);
-            let stem = capy_stem(file_name)
-                .ok_or_else(|| GalleryBackendError::Invalid("Gallery files must use .capy".into()))?
-                .to_owned();
-            let observed = self.store.observe_file(&target.folder, &target.entry.0, expected).await;
-            let existing = self.existing_stems(&target.folder, parent_dir).await;
-            let refs: Vec<&str> = existing.iter().map(String::as_str).collect();
-            match resolve_save_conflict(&stem, device_name, &refs, expected, &observed) {
-                SaveConflictAction::DeferOffline => Err(GalleryBackendError::Unreachable("Drawings folder can't be reached".into())),
-                SaveConflictAction::WriteInPlace => {
-                    let result = if expected.is_some() {
-                        self.store.replace_checked(&target.folder, &target.entry.0, expected, &mut *write).await
-                    } else {
-                        self.store.write_new(&target.folder, &target.entry.0, &mut *write).await
-                    };
-                    match result {
-                        Ok(meta) => {
-                            let (final_id, final_name) = match meta.actual_rel_path {
-                                Some(actual_rel) if actual_rel != target.entry.0 => {
-                                    let entry = GalleryEntryId::new(actual_rel.clone())
-                                        .map_err(GalleryBackendError::Invalid)?;
-                                    let real_name = capy_stem(split_rel(&actual_rel).1)
-                                        .map(str::to_owned)
-                                        .unwrap_or(stem);
-                                    (GalleryRef { folder: target.folder.clone(), entry }, real_name)
-                                }
-                                _ => (target.clone(), stem),
-                            };
-                            self.thumbs.invalidate(target).await;
-                            if final_id != *target {
-                                self.thumbs.invalidate(&final_id).await;
-                            }
-                            Ok(GallerySaveResult {
-                                id: final_id, name: final_name, local_path: meta.local_path,
-                                fingerprint: meta.fingerprint, modified_ms: meta.modified_ms, bytes: meta.bytes,
-                                conflict_copy: None,
-                            })
-                        }
-                        Err(GalleryBackendError::AlreadyExists(_)) => {
-                            self.write_conflict_copy(target, parent_dir, &stem, device_name, &mut *write).await
-                        }
-                        Err(err) => Err(err),
+            let stem = capy_stem(split_rel(&target.entry.0).1)
+                .ok_or_else(|| GalleryBackendError::Invalid("Gallery files must use .capy".into()))?;
+            let _lock = self.write_lock.lock().await;
+            let (final_rel, meta, conflict_copy) = match save_checked(&self.store, &target.folder, &target.entry.0, expected, device_name, &mut *write).await {
+                Ok(saved) => saved,
+                Err(err @ GalleryBackendError::Unreachable(_)) => {
+                    if matches!(self.store.probe_cloud(&target.folder, &target.entry.0).await, CloudState::Evicted) {
+                        let _ = self.store.start_download(&target.folder, &target.entry.0).await;
                     }
+                    return Err(err);
                 }
-                SaveConflictAction::WriteConflictCopy { .. } => {
-                    self.write_conflict_copy(target, parent_dir, &stem, device_name, &mut *write).await
-                }
+                Err(err) => return Err(err),
+            };
+            let name = capy_stem(split_rel(&final_rel).1).unwrap_or(stem).to_owned();
+            let final_id = GalleryRef { folder: target.folder.clone(), entry: GalleryEntryId::new(final_rel).map_err(GalleryBackendError::Invalid)? };
+            self.thumbs.invalidate(target).await;
+            if final_id != *target {
+                self.thumbs.invalidate(&final_id).await;
             }
+            Ok(GallerySaveResult {
+                id: final_id, name, local_path: meta.local_path, fingerprint: meta.fingerprint,
+                modified_ms: meta.modified_ms, bytes: meta.bytes, conflict_copy,
+            })
         })
     }
 

@@ -1238,6 +1238,30 @@ pub(in crate::owner) async fn read_brush_file_in_worker(
     Outcome::Done(Ok(ReadBrushes { pack, pictures, notes, skipped }))
 }
 
+pub fn fingerprint_file_worker_job(input: Vec<u8>, file: Box<dyn WorkerReadAt>) -> Result<WorkerFileOutput, String> {
+    let limit = (input.len() == 8).then(|| u64::from_le_bytes(input.try_into().unwrap()));
+    let to_read = limit.map_or(file.byte_len(), |max| file.byte_len().min(max));
+    let mut writer = FingerprintWriter::new(io::sink());
+    let mut buf = vec![0u8; WORKER_STAGE_STEP_BYTES];
+    let mut offset = 0u64;
+    while offset < to_read {
+        let len = (to_read - offset).min(buf.len() as u64) as usize;
+        file.read_exact_at(offset, &mut buf[..len]).map_err(|e| e.to_string())?;
+        writer.write_all(&buf[..len]).map_err(|e| e.to_string())?;
+        offset += len as u64;
+    }
+    Ok(WorkerFileOutput { meta: serde_json::to_vec(&writer.finish()).map_err(|e| e.to_string())?, buffers: Vec::new() })
+}
+
+pub async fn observe_file_in_worker(lane: &WorkerLane, file: &FileHandle, limit: Option<u64>) -> layer_ui::FileObservation {
+    let req = limit.map_or_else(Vec::new, |max| max.to_le_bytes().to_vec());
+    match lane.call_file(fingerprint_file_worker_job, req, worker_input_file(file)).await {
+        Outcome::Done(output) => serde_json::from_slice::<DestinationFingerprint>(&output.meta)
+            .map_or(layer_ui::FileObservation::Unreadable, layer_ui::FileObservation::Present),
+        Outcome::Cancelled | Outcome::Failed(_) => layer_ui::FileObservation::Unreadable,
+    }
+}
+
 pub(in crate::owner) fn encode_drawing_open_request() -> Vec<u8> {
     let limit = layer_ui::ImportSource::Master.input_bytes_limit(ProjectLimits::default(), layer_ui::photo_decode_limits());
     encode_capy_stage_request(limit, None)

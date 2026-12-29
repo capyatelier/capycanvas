@@ -14,14 +14,15 @@ pub use android::{
     AndroidGalleryBackend, AndroidGalleryBridge, AndroidRawEntry, AndroidWriteReply, SafStore,
     android_shared_folder_name,
 };
-pub use folder::FolderGallery;
+pub use folder::{FolderGallery, save_staged};
+use folder::save_checked;
 #[cfg(not(target_arch = "wasm32"))]
 pub use native::{
     AddedFolderGuard, AddedFolderResolver, CloudStateProbe, DownloadStarter, FsStore,
     GalleryFolderRoot, NativeGalleryBackend, ResolvedAddedFolder,
 };
 #[cfg(target_arch = "wasm32")]
-pub use opfs::{OpfsGalleryBackend, OpfsStore, OpfsThumbStore};
+pub use opfs::{OpfsFileHasher, OpfsGalleryBackend, OpfsStore, OpfsThumbStore};
 pub use thumb_cache::{
     MAX_THUMBNAIL_CACHE_BYTES, MemoryThumbStore, StoredThumbEntry, ThumbCacheStore,
     ThumbCacheWrite, ThumbnailCache,
@@ -34,7 +35,7 @@ use layer_ui::gallery::{
     CloudState, FileObservation, FolderId, FolderRole, GalleryAccessState, GalleryDrawing, GalleryImportable,
     GalleryFolder, GalleryFolderKind, GalleryRef,
 };
-use layer_ui::{DestinationFingerprint, FingerprintWriter};
+use layer_ui::{DestinationFingerprint, Expected, icloud_placeholder_stem};
 use std::future::Future;
 #[cfg(not(target_arch = "wasm32"))]
 use std::io::{Read, Seek, SeekFrom};
@@ -104,6 +105,8 @@ pub enum GalleryBackendError {
     DiskFull { name: String, detail: String },
     NotFound(String),
     AlreadyExists(String),
+    CannotCreateBeside(String),
+    Unverified { attempted: DestinationFingerprint, detail: String },
     Invalid(String),
     Io(String),
 }
@@ -123,8 +126,9 @@ impl std::fmt::Display for GalleryBackendError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Unreachable(m) | Self::ReadOnly(m) | Self::NotFound(m)
-            | Self::AlreadyExists(m) | Self::Invalid(m) | Self::Io(m) => f.write_str(m),
-            Self::DiskFull { detail, .. } => f.write_str(detail),
+            | Self::AlreadyExists(m) | Self::CannotCreateBeside(m)
+            | Self::Invalid(m) | Self::Io(m) => f.write_str(m),
+            Self::DiskFull { detail, .. } | Self::Unverified { detail, .. } => f.write_str(detail),
         }
     }
 }
@@ -523,22 +527,6 @@ impl StoreRead {
         }
     }
 
-    pub fn fingerprint(self) -> Result<DestinationFingerprint, GalleryBackendError> {
-        let mut writer = FingerprintWriter::new(std::io::sink());
-        match self {
-            #[cfg(not(target_arch = "wasm32"))]
-            Self::File { mut file, .. } => {
-                std::io::copy(&mut file, &mut writer)
-                    .map_err(|err| GalleryBackendError::Io(err.to_string()))?;
-            }
-            Self::Bytes(bytes) => {
-                writer.write_all(&bytes)
-                    .map_err(|err| GalleryBackendError::Io(err.to_string()))?;
-            }
-        }
-        Ok(writer.finish())
-    }
-
     pub fn copy_bytes(&mut self, output: &mut dyn Write) -> Result<(), String> {
         match self {
             #[cfg(not(target_arch = "wasm32"))]
@@ -569,7 +557,84 @@ impl StoreRead {
     }
 }
 
-pub trait GalleryStore: GalleryThread {
+#[derive(Clone, Default)]
+pub struct LocalFiles {
+    #[cfg(not(target_arch = "wasm32"))]
+    probe: Option<CloudStateProbe>,
+    #[cfg(not(target_arch = "wasm32"))]
+    starter: Option<DownloadStarter>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl LocalFiles {
+    pub(crate) fn new(probe: Option<CloudStateProbe>, starter: Option<DownloadStarter>) -> Self { Self { probe, starter } }
+
+    pub fn observe(&self, path: &Path, limit: Option<u64>) -> FileObservation {
+        let (Some(parent), Some(name)) = (
+            path.parent().filter(|p| !p.as_os_str().is_empty()),
+            path.file_name().and_then(|n| n.to_str()).filter(|n| !n.is_empty()),
+        ) else {
+            return FileObservation::Unreadable;
+        };
+        FsStore::for_local_dir(parent.to_path_buf(), self.probe.clone(), None)
+            .observe_sync(&FolderId::primary(), name, limit)
+    }
+
+    pub async fn save(&self, path: &Path, expected: &Expected, device_name: &str, write: WriteFn<'_>) -> Result<(String, StoreWriteMeta, Option<String>), GalleryBackendError> {
+        let parent = path.parent().filter(|p| path.is_absolute() && !p.as_os_str().is_empty())
+            .ok_or_else(|| GalleryBackendError::Invalid("Choose a destination folder".into()))?;
+        let name = path.file_name().and_then(|n| n.to_str()).filter(|n| !n.is_empty())
+            .ok_or_else(|| GalleryBackendError::Invalid("Invalid destination file name".into()))?;
+        let store = FsStore::for_local_dir(parent.to_path_buf(), self.probe.clone(), self.starter.clone());
+        let folder = FolderId::primary();
+        let res = save_checked(&store, &folder, name, expected, device_name, write).await;
+        if matches!(res, Err(GalleryBackendError::Unreachable(_))) && matches!(store.probe_cloud(&folder, name).await, CloudState::Evicted) {
+            let _ = store.start_download(&folder, name).await;
+        }
+        res
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+impl LocalFiles {
+    pub fn observe(&self, _: &Path, _: Option<u64>) -> FileObservation { FileObservation::Unreadable }
+    pub async fn save(&self, _: &Path, _: &Expected, _: &str, _: WriteFn<'_>) -> Result<(String, StoreWriteMeta, Option<String>), GalleryBackendError> {
+        Err(GalleryBackendError::Unreachable("Local files are unavailable on Web".into()))
+    }
+}
+
+pub enum StagedStoreWrite {
+    #[cfg(not(target_arch = "wasm32"))]
+    File(layer_core::atomic_file::StagedFile, DestinationFingerprint),
+    Bytes(Vec<u8>, DestinationFingerprint),
+}
+
+impl StagedStoreWrite {
+    pub fn fingerprint(&self) -> &DestinationFingerprint {
+        match self {
+            #[cfg(not(target_arch = "wasm32"))]
+            Self::File(_, fp) => fp,
+            Self::Bytes(_, fp) => fp,
+        }
+    }
+
+    pub fn as_bytes_mut(&mut self) -> Result<(&mut Vec<u8>, &DestinationFingerprint), GalleryBackendError> {
+        match self {
+            Self::Bytes(bytes, fp) => Ok((bytes, fp)),
+            #[cfg(not(target_arch = "wasm32"))]
+            Self::File(..) => Err(GalleryBackendError::Io("Staged bytes unavailable".into())),
+        }
+    }
+}
+
+pub trait SaveStore: GalleryThread {
+    fn existing_stems<'a>(&'a self, folder: &'a FolderId, rel_dir: &'a str) -> GalleryFuture<'a, Result<Vec<String>, GalleryBackendError>>;
+    fn commit_staged<'a>(&'a self, folder: &'a FolderId, rel_path: &'a str, no_replace: bool, staged: &'a mut StagedStoreWrite) -> GalleryFuture<'a, Result<StoreWriteMeta, GalleryBackendError>>;
+    fn observe_file<'a>(&'a self, folder: &'a FolderId, rel_path: &'a str, limit: Option<u64>) -> GalleryFuture<'a, FileObservation>;
+}
+
+pub trait GalleryStore: SaveStore {
+    fn stage_write<'a>(&'a self, folder: &'a FolderId, rel_dir: &'a str, create_dir: bool, write: WriteFn<'a>) -> GalleryFuture<'a, Result<StagedStoreWrite, GalleryBackendError>>;
     fn folders(&self) -> Vec<StoreFolder>;
     fn case_insensitive(&self) -> bool;
     fn probe_access<'a>(&'a self, folder: &'a FolderId) -> GalleryFuture<'a, GalleryAccessState>;
@@ -582,8 +647,19 @@ pub trait GalleryStore: GalleryThread {
     fn open_import_file<'a>(&'a self, folder: &'a FolderId, rel_path: &'a str) -> GalleryFuture<'a, Result<OpenedGalleryFile, GalleryBackendError>> {
         self.open_gallery_file(folder, rel_path)
     }
-    fn write_new<'a>(&'a self, folder: &'a FolderId, rel_path: &'a str, write: WriteFn<'a>) -> GalleryFuture<'a, Result<StoreWriteMeta, GalleryBackendError>>;
-    fn replace_checked<'a>(&'a self, folder: &'a FolderId, rel_path: &'a str, expected: Option<&'a DestinationFingerprint>, write: WriteFn<'a>) -> GalleryFuture<'a, Result<StoreWriteMeta, GalleryBackendError>>;
+    fn write_new<'a>(&'a self, folder: &'a FolderId, rel_path: &'a str, write: WriteFn<'a>) -> GalleryFuture<'a, Result<StoreWriteMeta, GalleryBackendError>> {
+        Box::pin(async move {
+            let mut staged = self.stage_write(folder, split_rel(rel_path).0, true, write).await?;
+            self.commit_staged(folder, rel_path, true, &mut staged).await
+        })
+    }
+    fn write_metadata<'a>(&'a self, folder: &'a FolderId, rel_path: &'a str, bytes: &'a [u8]) -> GalleryFuture<'a, Result<(), GalleryBackendError>> {
+        Box::pin(async move {
+            let mut writer = |out: &mut dyn Write| out.write_all(bytes).map_err(|e| e.to_string());
+            let mut staged = self.stage_write(folder, split_rel(rel_path).0, true, &mut writer).await?;
+            self.commit_staged(folder, rel_path, false, &mut staged).await.map(|_| ())
+        })
+    }
     fn rename_no_replace<'a>(&'a self, folder: &'a FolderId, from_rel: &'a str, to_rel: &'a str) -> GalleryFuture<'a, Result<(), GalleryBackendError>>;
     fn remove<'a>(&'a self, folder: &'a FolderId, rel_path: &'a str, recursive: bool) -> GalleryFuture<'a, Result<(), GalleryBackendError>>;
     fn mkdir<'a>(&'a self, folder: &'a FolderId, rel_dir: &'a str) -> GalleryFuture<'a, Result<(), GalleryBackendError>>;
@@ -605,15 +681,7 @@ pub trait GalleryStore: GalleryThread {
     fn set_added_folders(&self, _folders: &[layer_ui::SavedAddedFolder]) -> Vec<(FolderId, String)> { Vec::new() }
     fn is_primary_folder_token(&self, _token: &str) -> bool { false }
 
-    fn observe_file<'a>(&'a self, folder: &'a FolderId, rel_path: &'a str, _expected: Option<&'a DestinationFingerprint>) -> GalleryFuture<'a, FileObservation> {
-        Box::pin(async move {
-            match self.open_read(folder, rel_path).await {
-                Ok(read) => read.fingerprint().map_or(FileObservation::Unreadable, FileObservation::Present),
-                Err(GalleryBackendError::NotFound(_)) => FileObservation::Missing,
-                Err(_) => FileObservation::Unreadable,
-            }
-        })
-    }
+    fn local_files(&self) -> LocalFiles { LocalFiles::default() }
 
     #[cfg(not(target_arch = "wasm32"))]
     fn stage_dir<'a>(&'a self, _folder: &'a FolderId, _rel_dir: &'a str) -> GalleryFuture<'a, Result<Option<PathBuf>, GalleryBackendError>> {
@@ -660,8 +728,9 @@ pub trait GalleryBackend: GalleryThread {
     fn open_import_file<'a>(&'a self, id: &'a GalleryRef) -> GalleryFuture<'a, Result<OpenedGalleryFile, GalleryBackendError>> {
         self.open_file(id)
     }
-    fn observe_file<'a>(&'a self, id: &'a GalleryRef, expected: Option<&'a DestinationFingerprint>) -> GalleryFuture<'a, FileObservation>;
-    fn write_package<'a>(&'a self, target: &'a GalleryRef, expected: Option<&'a DestinationFingerprint>, device_name: &'a str, write: PackageWriter) -> GalleryFuture<'a, Result<GallerySaveResult, GalleryBackendError>>;
+    fn observe_file<'a>(&'a self, id: &'a GalleryRef, limit: Option<u64>) -> GalleryFuture<'a, FileObservation>;
+    fn write_package<'a>(&'a self, target: &'a GalleryRef, expected: &'a Expected, device_name: &'a str, write: PackageWriter) -> GalleryFuture<'a, Result<GallerySaveResult, GalleryBackendError>>;
+    fn local_files(&self) -> LocalFiles { LocalFiles::default() }
     fn create_unique_entry<'a>(&'a self, folder: &'a FolderId, stack: Option<&'a str>, desired_name: &'a str) -> GalleryFuture<'a, Result<GalleryRef, GalleryBackendError>>;
     fn rename_drawing<'a>(&'a self, id: &'a GalleryRef, new_name: &'a str) -> GalleryFuture<'a, Result<GalleryRef, GalleryBackendError>>;
     fn rename_stack<'a>(&'a self, location: Option<&'a FolderId>, old_name: &'a str, new_name: &'a str) -> GalleryFuture<'a, Result<Vec<(GalleryRef, GalleryRef)>, GalleryBackendError>>;
@@ -796,6 +865,30 @@ pub(crate) fn split_rel(rel: &str) -> (&str, &str) {
 pub(crate) fn capy_stem(file_name: &str) -> Option<&str> {
     let (stem, ext) = file_name.rsplit_once('.')?;
     (!stem.is_empty() && ext.eq_ignore_ascii_case("capy")).then_some(stem)
+}
+
+pub(crate) fn stem_from_name(name: &str) -> Option<String> {
+    icloud_placeholder_stem(name)
+        .or_else(|| (!name.starts_with('.')).then(|| capy_stem(name)).flatten())
+        .map(str::to_owned)
+}
+
+pub(crate) fn stems_from_entries(entries: Vec<StoreEntry>) -> Vec<String> {
+    entries.into_iter().filter(|e| !e.is_dir).filter_map(|e| stem_from_name(&e.name)).collect()
+}
+
+#[cfg(test)]
+pub(crate) async fn default_observe_file<S: GalleryStore + ?Sized>(store: &S, folder: &FolderId, rel_path: &str, limit: Option<u64>) -> FileObservation {
+    if !store.probe_cloud(folder, rel_path).await.allows_read() {
+        return FileObservation::Unreadable;
+    }
+    match store.open_read(folder, rel_path).await {
+        #[cfg(not(target_arch = "wasm32"))]
+        Ok(StoreRead::File { file, .. }) => DestinationFingerprint::observe_reader(file, limit),
+        Ok(StoreRead::Bytes(bytes)) => DestinationFingerprint::observe_reader(bytes.as_slice(), limit),
+        Err(GalleryBackendError::NotFound(_)) => FileObservation::Missing,
+        Err(_) => FileObservation::Unreadable,
+    }
 }
 
 pub(crate) fn flat_entries_in_dir(flat: &[(&str, bool, u64, u64)], rel_dir: &str) -> Vec<StoreEntry> {

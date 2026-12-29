@@ -298,7 +298,7 @@ impl<R:CanvasRenderer> UiSession<R> {
         self.files.unpublished=restore.state.unpublished || (!gallery_saved && restore.state.location.is_some()
             && !restore.state.destination.as_ref().zip(observed.as_ref()).is_some_and(|(expected,actual)|expected==actual));
         self.files.destination=restore.state.destination;
-        self.files.check_destination=restore.state.location.is_some();
+        self.files.attempted_destination=None;
         self.state.document_file.export_uri=restore.state.last_export.as_ref().map(|last|last.location.uri.clone());
         self.files.last_export=restore.last_export;
         self.state.document_file.location=restore.state.location;
@@ -337,15 +337,8 @@ impl<R:CanvasRenderer> UiSession<R> {
     pub fn record_destination_fingerprint(&mut self,location:&DocumentLocation,fingerprint:DestinationFingerprint)->Result<(),String> {
         fingerprint.validate()?;
         if self.state.document_file.location.as_ref()!=Some(location) {return Err("The save destination changed".into());}
-        self.files.destination=Some(fingerprint);self.files.check_destination=false;
+        self.files.destination=Some(fingerprint);self.files.attempted_destination=None;
         Ok(())
-    }
-    pub fn destination_matches(&self,observed:Option<&DestinationFingerprint>)->bool {
-        match (&self.files.destination,observed) {
-            (Some(expected),Some(actual))=>expected==actual,
-            (None,_)=>!self.files.check_destination,
-            _=>false,
-        }
     }
 }
 
@@ -792,7 +785,8 @@ pub(crate) mod tests {
         for observed in [None,Some(changed)] {
             let mut protected=restore_observed(&stored,observed.clone());assert!(protected.state.document_file.modified);
             assert_eq!(protected.files.saved_checkpoint,saved);assert_eq!(protected.files.destination,Some(expected.clone()));
-            assert!(!protected.destination_matches(observed.as_ref()));
+            let obs = observed.clone().map_or(crate::FileObservation::Missing, crate::FileObservation::Present);
+            assert_ne!(crate::before_write(&protected.known_destination_fingerprints(), &obs), crate::SaveTargetDecision::Replace);
             protected.request_document_close().unwrap();let request=protected.state.requests.last().unwrap().id;
             protected.respond_document_close(request,CloseDecision::Cancel).unwrap();assert!(!protected.state.document_file.close_ready);
             layer(&mut protected,LayerAction::New{group:false,clipped:false});protected.frame(2,2).unwrap();

@@ -127,7 +127,7 @@ fn pending_import_schedule_writes_only_on_save_and_leave_and_discards_on_close()
     let mut saved = GallerySaveSchedule::for_pending_import(1);
     saved.begin_write(1);
     assert!(!saved.is_pending_import_untouched());
-    assert_eq!(saved.finish_write(1, true, 1, 200), None);
+    assert_eq!(saved.finish_write(1, GalleryWriteOutcome::Saved, 1, 200), None);
     assert_eq!(saved.leave_action(1, 300), GalleryLeaveAction::KeepTabClean);
 }
 
@@ -144,7 +144,7 @@ fn save_schedule_coalesces_pauses_and_discards_untouched_blanks_on_leave() {
     assert_eq!(manual.request_write(GallerySaveTrigger::ManualSave, 1, 100), GalleryWriteDisposition::WriteNow);
     manual.begin_write(1);
     assert!(!manual.is_staged_untouched());
-    assert_eq!(manual.finish_write(1, true, 1, 200), None);
+    assert_eq!(manual.finish_write(1, GalleryWriteOutcome::Saved, 1, 200), None);
     assert_eq!(manual.leave_action(1, 300), GalleryLeaveAction::KeepTabClean);
 
     staged.note_edit(2, 10_000);
@@ -179,7 +179,7 @@ fn save_schedule_coalesces_pauses_and_discards_untouched_blanks_on_leave() {
         GalleryWriteDisposition::DeferUntilInFlightFinishes { wait_for_flush: true }
     );
     assert_eq!(staged.pending_trigger(), Some(GallerySaveTrigger::Quit));
-    let follow_up = staged.finish_write(2, true, 3, 17_000);
+    let follow_up = staged.finish_write(2, GalleryWriteOutcome::Saved, 3, 17_000);
     assert_eq!(follow_up, Some(GallerySaveTrigger::Quit));
     assert!(follow_up.unwrap().waits_for_flush());
     assert!(staged.is_dirty(3));
@@ -188,7 +188,7 @@ fn save_schedule_coalesces_pauses_and_discards_untouched_blanks_on_leave() {
     if follow_up.is_some() {
         staged.begin_write(3);
         written_file_checkpoint = 3;
-        assert_eq!(staged.finish_write(3, true, 3, 18_000), None);
+        assert_eq!(staged.finish_write(3, GalleryWriteOutcome::Saved, 3, 18_000), None);
     }
     assert_eq!(written_file_checkpoint, 3);
     assert!(!staged.is_dirty(3));
@@ -207,13 +207,37 @@ fn conflict_policy_never_merges_and_restores_deleted_open_drawings() {
     assert_eq!(resolve_open_conflict(true, Some(&a), &FileObservation::Missing), OpenConflictAction::UseOpenTab);
     assert_eq!(resolve_open_conflict(false, Some(&a), &FileObservation::Unreadable), OpenConflictAction::DeferOffline);
 
-    assert_eq!(resolve_save_conflict("Harbour", "iPad", &[], Some(&a), &FileObservation::Present(a.clone())), SaveConflictAction::WriteInPlace);
-    assert_eq!(resolve_save_conflict("Harbour", "iPad", &[], Some(&a), &FileObservation::Missing), SaveConflictAction::WriteInPlace);
-    assert_eq!(
-        resolve_save_conflict("Harbour", "iPad", &["Harbour (iPad)"], Some(&a), &FileObservation::Present(b)),
-        SaveConflictAction::WriteConflictCopy { copy_name: "Harbour (iPad) 2".into() }
-    );
-    assert_eq!(resolve_save_conflict("Harbour", "iPad", &[], Some(&a), &FileObservation::Unreadable), SaveConflictAction::DeferOffline);
+    let mut transient = GallerySaveSchedule::for_opened(1);
+    transient.note_edit(2, 1_000);
+    transient.begin_write(2);
+    assert_eq!(transient.finish_write(2, GalleryWriteOutcome::Failed, 2, 3_000), None);
+    assert_eq!(transient.next_due_ms(2), Some(3_000 + GALLERY_IDLE_SAVE_MS));
+    assert_eq!(transient.request_write(GallerySaveTrigger::IdlePause, 2, 3_000 + GALLERY_IDLE_SAVE_MS), GalleryWriteDisposition::WriteNow);
+    assert_eq!(transient.request_write(GallerySaveTrigger::CloseTab, 2, 3_500), GalleryWriteDisposition::WriteNow);
+
+    let mut waiting = GallerySaveSchedule::for_opened(1);
+    waiting.note_edit(2, 1_000);
+    waiting.begin_write(2);
+    assert_eq!(waiting.request_write(GallerySaveTrigger::Quit, 2, 2_500), GalleryWriteDisposition::DeferUntilInFlightFinishes { wait_for_flush: true });
+    assert_eq!(waiting.finish_write(2, GalleryWriteOutcome::Waits, 2, 3_000), None);
+    assert_eq!(waiting.pending_trigger(), None);
+    assert_eq!(waiting.next_due_ms(2), None);
+    assert!(waiting.is_dirty(1));
+    assert_eq!(waiting.request_write(GallerySaveTrigger::IdlePause, 2, 500_000), GalleryWriteDisposition::Skip);
+    assert_eq!(waiting.request_write(GallerySaveTrigger::CloseTab, 2, 500_000), GalleryWriteDisposition::Skip);
+    assert_eq!(waiting.request_write(GallerySaveTrigger::ManualSave, 1, 500_000), GalleryWriteDisposition::WriteNow);
+    waiting.note_edit(1, 3_500);
+    assert!(waiting.is_dirty(1));
+    assert_eq!(waiting.next_due_ms(1), Some(3_500 + GALLERY_IDLE_SAVE_MS));
+    waiting.note_edit(3, 4_000);
+    assert_eq!(waiting.next_due_ms(3), Some(4_000 + GALLERY_IDLE_SAVE_MS));
+
+    let mut edited = GallerySaveSchedule::for_opened(1);
+    edited.note_edit(2, 1_000);
+    edited.begin_write(2);
+    edited.note_edit(3, 2_000);
+    assert_eq!(edited.request_write(GallerySaveTrigger::Quit, 3, 2_500), GalleryWriteDisposition::DeferUntilInFlightFinishes { wait_for_flush: true });
+    assert_eq!(edited.finish_write(2, GalleryWriteOutcome::Waits, 3, 3_000), Some(GallerySaveTrigger::Quit));
 }
 
 #[test]

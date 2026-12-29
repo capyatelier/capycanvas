@@ -8,10 +8,7 @@ pub mod trash;
 #[cfg(test)]
 mod tests;
 
-pub use conflicts::{
-    FileObservation, OpenConflictAction, SaveConflictAction, resolve_open_conflict,
-    resolve_save_conflict,
-};
+pub use conflicts::{FileObservation, OpenConflictAction, resolve_open_conflict};
 pub use import_batch::{
     GALLERY_IMPORT_SUMMARY_COLLAPSED_LIMIT, GALLERY_IMPORT_SUMMARY_DIALOG_SIZE,
     GalleryImportBatchResult, GalleryImportFileKind, GalleryImportFileOutcome,
@@ -28,7 +25,7 @@ pub use naming::{
 };
 pub use schedule::{
     GALLERY_IDLE_SAVE_MS, GalleryLeaveAction, GallerySaveSchedule, GallerySaveTrigger,
-    GalleryWriteDisposition,
+    GalleryWriteDisposition, GalleryWriteOutcome,
 };
 pub use starter::{STARTER_DRAWINGS, StarterDrawing};
 pub use trash::{
@@ -185,6 +182,12 @@ pub enum CloudState {
     Downloading { progress_permille: u16 },
     Uploading,
     Conflict,
+}
+
+impl CloudState {
+    pub fn allows_read(self) -> bool {
+        !matches!(self, Self::Evicted | Self::Downloading { .. })
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]

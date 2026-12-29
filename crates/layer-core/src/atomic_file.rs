@@ -9,6 +9,7 @@ pub const WRITE_PROBE_PREFIX: &str = ".capy-write-probe";
 pub enum AtomicPublishError {
     AlreadyExists,
     Io(std::io::Error),
+    SyncDir(String),
     Other(String),
 }
 
@@ -24,8 +25,73 @@ impl std::fmt::Display for AtomicPublishError {
         match self {
             Self::AlreadyExists => f.write_str("File already exists"),
             Self::Io(err) => err.fmt(f),
-            Self::Other(msg) => f.write_str(msg),
+            Self::SyncDir(msg) | Self::Other(msg) => f.write_str(msg),
         }
+    }
+}
+
+pub struct StagedFile {
+    temp: TempCleanup,
+    parent_dir: PathBuf,
+}
+
+impl StagedFile {
+    pub fn write(
+        parent_dir: &Path,
+        write: impl FnOnce(&mut BufWriter<File>) -> Result<(), String>,
+    ) -> Result<Self, AtomicPublishError> {
+        let dir = if parent_dir.as_os_str().is_empty() { Path::new(".") } else { parent_dir };
+        #[cfg(windows)]
+        let dir = fs::canonicalize(dir).map_err(AtomicPublishError::Io)?;
+        #[cfg(not(windows))]
+        let dir = dir.to_path_buf();
+        let (temp_path, file) = create_temp_file(&dir, ".capy-save")?;
+        let temp = TempCleanup(temp_path);
+        let mut writer = BufWriter::new(file);
+        write(&mut writer).map_err(AtomicPublishError::Other)?;
+        writer
+            .flush()
+            .and_then(|()| crate::package::session_store::sync_file(writer.get_ref()))
+            .map_err(AtomicPublishError::Io)?;
+        drop(writer);
+        Ok(Self { temp, parent_dir: dir })
+    }
+
+    pub fn path(&self) -> &Path { &self.temp.0 }
+
+    pub fn publish(&mut self, target: &Path, no_replace: bool) -> Result<(), AtomicPublishError> {
+        self.publish_with_sync(target, no_replace, sync_parent_dir)
+    }
+
+    fn publish_with_sync(
+        &mut self,
+        target: &Path,
+        no_replace: bool,
+        sync_parent: impl FnOnce(&Path) -> Result<(), String>,
+    ) -> Result<(), AtomicPublishError> {
+        #[cfg(windows)]
+        let target_owned = self.parent_dir.join(
+            target.file_name().ok_or_else(|| AtomicPublishError::Other("Invalid destination".into()))?,
+        );
+        #[cfg(windows)]
+        let destination = target_owned.as_path();
+        #[cfg(unix)]
+        let destination = target;
+        if no_replace {
+            move_no_replace(&self.temp.0, destination).map_err(|err| {
+                if err.kind() == ErrorKind::AlreadyExists {
+                    AtomicPublishError::AlreadyExists
+                } else {
+                    AtomicPublishError::Io(err)
+                }
+            })?;
+        } else {
+            #[cfg(unix)]
+            fs::rename(&self.temp.0, destination).map_err(AtomicPublishError::Io)?;
+            #[cfg(windows)]
+            move_file_ex_w(&self.temp.0, destination, 1 | 8).map_err(AtomicPublishError::Io)?;
+        }
+        sync_parent(&self.parent_dir).map_err(AtomicPublishError::SyncDir)
     }
 }
 
@@ -63,25 +129,9 @@ pub fn atomic_publish_no_replace(
         .parent()
         .ok_or_else(|| AtomicPublishError::Other("Choose a destination folder".into()))?;
     let parent_dir = if parent.as_os_str().is_empty() { Path::new(".") } else { parent };
-    let (temp_path, file) = create_temp_file(parent_dir, ".capy-save")?;
-    let cleanup = TempCleanup(temp_path);
-    let mut writer = BufWriter::new(file);
-    write(&mut writer).map_err(AtomicPublishError::Other)?;
-    writer
-        .flush()
-        .and_then(|()| crate::package::session_store::sync_file(writer.get_ref()))
-        .map_err(AtomicPublishError::Io)?;
-    drop(writer);
+    let mut staged = StagedFile::write(parent_dir, write)?;
     ready().map_err(AtomicPublishError::Other)?;
-    move_no_replace(&cleanup.0, path).map_err(|err| {
-        if err.kind() == ErrorKind::AlreadyExists {
-            AtomicPublishError::AlreadyExists
-        } else {
-            AtomicPublishError::Io(err)
-        }
-    })?;
-    let _ = sync_parent_dir(parent_dir);
-    Ok(())
+    staged.publish(path, true)
 }
 
 #[cfg(unix)]
@@ -476,38 +526,19 @@ fn publish_using(
 ) -> Result<(), crate::package::session_store::AtomicReplaceError> {
     let parent = path.parent().ok_or("Choose a destination folder")?;
     let parent_dir = if parent.as_os_str().is_empty() { Path::new(".") } else { parent };
-    #[cfg(windows)]
-    let (parent_dir, target_owned) = {
-        let canonical = fs::canonicalize(parent_dir).map_err(|e| e.to_string())?;
-        let name = path.file_name().ok_or("Invalid recovery destination")?;
-        let target = canonical.join(name);
-        (canonical, target)
-    };
-    #[cfg(windows)]
-    let (parent_dir, destination) = (parent_dir.as_path(), target_owned.as_path());
-    #[cfg(unix)]
-    let destination = path;
-
-    let (temp_path, file) = create_temp_file(parent_dir, ".capy-save")
-        .map_err(|e| format!("Cannot save drawing: {e}"))?;
-    let cleanup = TempCleanup(temp_path);
-    let mut writer = BufWriter::new(file);
-    write(&mut writer)?;
-    writer
-        .flush()
-        .and_then(|()| crate::package::session_store::sync_file(writer.get_ref()))
-        .map_err(|e| format!("Cannot finish saving: {e}"))?;
-    drop(writer);
-    ready()?;
-    #[cfg(unix)]
-    fs::rename(&cleanup.0, destination).map_err(|e| format!("Cannot replace drawing: {e}"))?;
-    #[cfg(windows)]
-    move_file_ex_w(&cleanup.0, destination, 1 | 8).map_err(|e| e.to_string())?;
-    sync_parent(parent_dir).map_err(|error| crate::package::session_store::AtomicReplaceError {
-        published: true,
-        error,
+    let mut staged = StagedFile::write(parent_dir, write).map_err(|err| match err {
+        AtomicPublishError::Io(e) => format!("Cannot save drawing: {e}"),
+        AtomicPublishError::Other(msg) => msg,
+        other => other.to_string(),
     })?;
-    Ok(())
+    ready()?;
+    staged.publish_with_sync(path, false, sync_parent).map_err(|err| match err {
+        AtomicPublishError::SyncDir(error) => {
+            crate::package::session_store::AtomicReplaceError { published: true, error }
+        }
+        AtomicPublishError::Io(e) => format!("Cannot replace drawing: {e}").into(),
+        other => other.to_string().into(),
+    })
 }
 
 #[cfg(test)]
@@ -599,6 +630,11 @@ mod tests {
         rename_no_replace(&src, &moved).unwrap();
         assert!(!src.exists());
         assert_eq!(fs::read(&moved).unwrap(), b"source");
+
+        let sync_fail_path = dir.join("sync-fail.capy");
+        let mut staged = StagedFile::write(&dir, |buf| buf.write_all(b"synced").map_err(|e| e.to_string())).unwrap();
+        let sync_err = staged.publish_with_sync(&sync_fail_path, true, |_| Err("dir sync failed".into())).unwrap_err();
+        assert!(matches!(sync_err, AtomicPublishError::SyncDir(msg) if msg == "dir sync failed"));
 
         fs::remove_dir_all(dir).unwrap();
     }

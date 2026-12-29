@@ -455,6 +455,7 @@ impl Host {
         }
         match opened.map_err(failed)? {
             fd if fd >= 0 => Ok(unsafe { std::os::fd::FromRawFd::from_raw_fd(fd) }),
+            -2 => Err(std::io::Error::new(std::io::ErrorKind::NotFound, "The file could not be found")),
             _ => Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, "The dropped file can no longer be read")),
         }
     }
@@ -900,7 +901,7 @@ impl PlatformFile for ContentFile {
     fn current(&self, done: Completion<FileHandle>) {
         let opened = host().map_err(std::io::Error::other).and_then(|host| host.open_content(&self.uri, "r"));
         done(opened.map(|file| FileHandle::new(Self { uri: self.uri.clone(), name: self.name.clone(), opened: Some(file) }))
-            .map_err(|error| ServiceError::Failed(error.to_string())));
+            .map_err(|error| if error.kind() == std::io::ErrorKind::NotFound { ServiceError::NotFound } else { ServiceError::Failed(error.to_string()) }));
     }
 }
 

@@ -2,9 +2,10 @@ use super::folder::FolderGallery;
 use super::native::{FsStore, GalleryFolderRoot};
 use super::thumb_cache::ThumbnailCache;
 use super::{
-    GalleryBackendError, GalleryFuture, GalleryStore, OpenedGalleryFile, StoreEntry, StoreFolder,
-    StoreRead, StoreWriteMeta, WriteFn, capy_stem, flat_entries_in_dir, join_rel, ready, split_rel,
+    GalleryBackendError, GalleryFuture, GalleryStore, OpenedGalleryFile, SaveStore, StagedStoreWrite, StoreEntry, StoreFolder,
+    StoreRead, StoreWriteMeta, WriteFn, capy_stem, flat_entries_in_dir, join_rel, ready, split_rel, stems_from_entries,
 };
+use layer_core::atomic_file::StagedFile;
 use layer_core::package::session_store::atomic_replace;
 use layer_ui::gallery::naming::names_collide;
 use layer_ui::gallery::{
@@ -14,7 +15,7 @@ use layer_ui::gallery::{
 use layer_ui::{DestinationFingerprint, FingerprintWriter};
 use std::collections::HashMap;
 use std::fs::{self, File};
-use std::io::{BufWriter, Write};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
@@ -437,46 +438,33 @@ impl<B: AndroidGalleryBridge + 'static> SafStore<B> {
         Ok(StoreRead::File { file, len })
     }
 
-    fn write_target(&self, folder: &FolderId, rel_path: &str, no_replace: bool, expected: Option<&DestinationFingerprint>, write: WriteFn<'_>) -> Result<StoreWriteMeta, GalleryBackendError> {
+    fn stage_temp(&self, write: WriteFn<'_>) -> Result<StagedStoreWrite, GalleryBackendError> {
+        fs::create_dir_all(&self.temp_dir).map_err(|e| GalleryBackendError::Io(e.to_string()))?;
+        let mut produced = None;
+        let staged = StagedFile::write(&self.temp_dir, |buf| {
+            let mut fp = FingerprintWriter::new(buf);
+            write(&mut fp)?;
+            fp.flush().map_err(|e| e.to_string())?;
+            produced = Some(fp.finish());
+            Ok(())
+        })
+        .map_err(|e| GalleryBackendError::Io(e.to_string()))?;
+        let fingerprint = produced.ok_or_else(|| GalleryBackendError::Io("Package writer produced no output".into()))?;
+        Ok(StagedStoreWrite::File(staged, fingerprint))
+    }
+
+    fn commit_temp_file(
+        &self,
+        folder: &FolderId,
+        rel_path: &str,
+        temp_path: &Path,
+        no_replace: bool,
+        fingerprint: DestinationFingerprint,
+    ) -> Result<StoreWriteMeta, GalleryBackendError> {
         let (folder_name, tree_uri) = self.resolve_target(folder)?;
-        if Self::is_trash_meta(rel_path) && expected.is_none() {
-            let mut bytes = Vec::new();
-            let mut fp = FingerprintWriter::new(&mut bytes);
-            write(&mut fp).map_err(GalleryBackendError::Io)?;
-            let fingerprint = fp.finish();
-            let meta_path = self.trash_meta_path(folder);
-            if let Some(p) = meta_path.parent() { fs::create_dir_all(p).map_err(|e| GalleryBackendError::Io(e.to_string()))?; }
-            atomic_replace(&meta_path, &bytes).map_err(GalleryBackendError::Io)?;
-            if tree_uri.is_some() {
-                let temp = self.next_temp_path("json")?;
-                let _g = TempFileGuard(temp.clone());
-                fs::write(&temp, &bytes).map_err(|e| GalleryBackendError::Io(e.to_string()))?;
-                let _ = self.bridge.write_from_file(&folder_name, tree_uri.as_deref(), rel_path, &temp, false);
-            }
-            self.notify_external_change();
-            return Ok(StoreWriteMeta { fingerprint, modified_ms: 0, bytes: bytes.len() as u64, local_path: None, actual_rel_path: None });
-        }
-        let temp = self.next_temp_path("capy")?;
-        let _g = TempFileGuard(temp.clone());
-        let mut buf = BufWriter::new(File::create(&temp).map_err(|e| GalleryBackendError::Io(e.to_string()))?);
-        let fingerprint = {
-            let mut fp = FingerprintWriter::new(&mut buf);
-            write(&mut fp).map_err(GalleryBackendError::Io)?;
-            fp.flush().map_err(|e| GalleryBackendError::Io(e.to_string()))?;
-            fp.finish()
-        };
-        drop(buf);
         let _guard = self.write_lock.lock().unwrap();
-        if let Some(expected_fp) = expected {
-            match self.observe_target(folder, &folder_name, rel_path, tree_uri.as_deref()) {
-                FileObservation::Present(actual) if actual == *expected_fp => {}
-                FileObservation::Missing => {}
-                FileObservation::Present(_) => return Err(GalleryBackendError::AlreadyExists("Conflict".into())),
-                FileObservation::Unreadable => return Err(GalleryBackendError::Unreachable("Drawings folder can't be reached".into())),
-            }
-        }
         let bridge_rel = to_bridge_rel(rel_path, tree_uri.as_deref());
-        let reply = self.bridge.write_from_file(&folder_name, tree_uri.as_deref(), &bridge_rel, &temp, no_replace)?;
+        let reply = self.bridge.write_from_file(&folder_name, tree_uri.as_deref(), &bridge_rel, temp_path, no_replace)?;
         let (parent_dir, requested_leaf) = split_rel(rel_path);
         let actual_rel_path = reply
             .actual_name
@@ -495,17 +483,57 @@ impl<B: AndroidGalleryBridge + 'static> SafStore<B> {
         Ok(StoreWriteMeta { fingerprint, modified_ms: reply.modified_ms, bytes: reply.size, local_path: None, actual_rel_path })
     }
 
-    fn observe_target(&self, folder: &FolderId, folder_name: &str, rel_path: &str, tree_uri: Option<&str>) -> FileObservation {
+    fn write_trash_metadata(&self, folder: &FolderId, rel_path: &str, bytes: &[u8]) -> Result<(), GalleryBackendError> {
+        let (folder_name, tree_uri) = self.resolve_target(folder)?;
+        let meta_path = self.trash_meta_path(folder);
+        if let Some(p) = meta_path.parent() { fs::create_dir_all(p).map_err(|e| GalleryBackendError::Io(e.to_string()))?; }
+        atomic_replace(&meta_path, bytes).map_err(GalleryBackendError::Io)?;
+        if tree_uri.is_some() {
+            let temp = self.next_temp_path("json")?;
+            let _g = TempFileGuard(temp.clone());
+            fs::write(&temp, bytes).map_err(|e| GalleryBackendError::Io(e.to_string()))?;
+            let _ = self.bridge.write_from_file(&folder_name, tree_uri.as_deref(), rel_path, &temp, false);
+        }
+        self.notify_external_change();
+        Ok(())
+    }
+
+    fn observe_target(&self, folder: &FolderId, folder_name: &str, rel_path: &str, tree_uri: Option<&str>, limit: Option<u64>) -> FileObservation {
         let Ok(listed) = self.list_bridge_entries(folder, folder_name, tree_uri) else { return FileObservation::Unreadable };
         let Some(entry) = listed.iter().find(|e| !e.directory && e.rel_path == rel_path) else { return FileObservation::Missing };
-        let Ok(mut file) = self.bridge.open_read(&entry.uri) else { return FileObservation::Unreadable };
-        let mut w = FingerprintWriter::new(std::io::sink());
-        if std::io::copy(&mut file, &mut w).is_err() { return FileObservation::Unreadable; }
-        FileObservation::Present(w.finish())
+        let Ok(file) = self.bridge.open_read(&entry.uri) else { return FileObservation::Unreadable };
+        DestinationFingerprint::observe_reader(file, limit)
+    }
+}
+
+impl<B: AndroidGalleryBridge + 'static> SaveStore for SafStore<B> {
+    fn existing_stems<'a>(&'a self, folder: &'a FolderId, rel_dir: &'a str) -> GalleryFuture<'a, Result<Vec<String>, GalleryBackendError>> {
+        if Self::is_fallback(folder) { return self.fallback.existing_stems(folder, rel_dir); }
+        Box::pin(async move { Ok(stems_from_entries(self.list(folder, rel_dir).await?)) })
+    }
+
+    fn commit_staged<'a>(&'a self, folder: &'a FolderId, rel_path: &'a str, no_replace: bool, staged: &'a mut StagedStoreWrite) -> GalleryFuture<'a, Result<StoreWriteMeta, GalleryBackendError>> {
+        if Self::is_fallback(folder) { self.notify_external_change(); return self.fallback.commit_staged(folder, rel_path, no_replace, staged); }
+        ready((|| {
+            let StagedStoreWrite::File(file, fp) = staged else {
+                return Err(GalleryBackendError::Io("Staged file unavailable".into()));
+            };
+            self.commit_temp_file(folder, rel_path, file.path(), no_replace, fp.clone())
+        })())
+    }
+
+    fn observe_file<'a>(&'a self, folder: &'a FolderId, rel_path: &'a str, limit: Option<u64>) -> GalleryFuture<'a, FileObservation> {
+        if Self::is_fallback(folder) { return self.fallback.observe_file(folder, rel_path, limit); }
+        let Ok((folder_name, tree_uri)) = self.resolve_target(folder) else { return ready(FileObservation::Unreadable) };
+        ready(self.observe_target(folder, &folder_name, rel_path, tree_uri.as_deref(), limit))
     }
 }
 
 impl<B: AndroidGalleryBridge + 'static> GalleryStore for SafStore<B> {
+    fn stage_write<'a>(&'a self, folder: &'a FolderId, rel_dir: &'a str, create_dir: bool, write: WriteFn<'a>) -> GalleryFuture<'a, Result<StagedStoreWrite, GalleryBackendError>> {
+        if Self::is_fallback(folder) { return self.fallback.stage_write(folder, rel_dir, create_dir, write); }
+        ready(self.stage_temp(write))
+    }
     fn folders(&self) -> Vec<StoreFolder> {
         let mut out = vec![StoreFolder {
             id: FolderId::primary(), role: FolderRole::Primary,
@@ -627,14 +655,9 @@ impl<B: AndroidGalleryBridge + 'static> GalleryStore for SafStore<B> {
         }))
     }
 
-    fn write_new<'a>(&'a self, folder: &'a FolderId, rel_path: &'a str, write: WriteFn<'a>) -> GalleryFuture<'a, Result<StoreWriteMeta, GalleryBackendError>> {
-        if Self::is_fallback(folder) { self.notify_external_change(); return self.fallback.write_new(folder, rel_path, write); }
-        ready(self.write_target(folder, rel_path, true, None, write))
-    }
-
-    fn replace_checked<'a>(&'a self, folder: &'a FolderId, rel_path: &'a str, expected: Option<&'a DestinationFingerprint>, write: WriteFn<'a>) -> GalleryFuture<'a, Result<StoreWriteMeta, GalleryBackendError>> {
-        if Self::is_fallback(folder) { self.notify_external_change(); return self.fallback.replace_checked(folder, rel_path, expected, write); }
-        ready(self.write_target(folder, rel_path, false, expected, write))
+    fn write_metadata<'a>(&'a self, folder: &'a FolderId, rel_path: &'a str, bytes: &'a [u8]) -> GalleryFuture<'a, Result<(), GalleryBackendError>> {
+        if Self::is_fallback(folder) { self.notify_external_change(); return self.fallback.write_metadata(folder, rel_path, bytes); }
+        ready(self.write_trash_metadata(folder, rel_path, bytes))
     }
 
     fn rename_no_replace<'a>(&'a self, folder: &'a FolderId, from_rel: &'a str, to_rel: &'a str) -> GalleryFuture<'a, Result<(), GalleryBackendError>> {
@@ -723,12 +746,6 @@ impl<B: AndroidGalleryBridge + 'static> GalleryStore for SafStore<B> {
         }))
     }
 
-    fn observe_file<'a>(&'a self, folder: &'a FolderId, rel_path: &'a str, expected: Option<&'a DestinationFingerprint>) -> GalleryFuture<'a, FileObservation> {
-        if Self::is_fallback(folder) { return self.fallback.observe_file(folder, rel_path, expected); }
-        let Ok((folder_name, tree_uri)) = self.resolve_target(folder) else { return ready(FileObservation::Unreadable) };
-        ready(self.observe_target(folder, &folder_name, rel_path, tree_uri.as_deref()))
-    }
-
     fn reconnect_folder<'a>(&'a self, uri: &'a str, _name: &'a str) -> GalleryFuture<'a, Result<(), GalleryBackendError>> {
         ready((|| {
             let trimmed = uri.trim();
@@ -769,47 +786,7 @@ impl<B: AndroidGalleryBridge + 'static> GalleryStore for SafStore<B> {
             self.notify_external_change();
             return self.fallback.publish_staged_path(folder, staged_path, rel_path, fingerprint);
         }
-        ready(self.resolve_target(folder).and_then(|(folder_name, tree_uri)| {
-            let _guard = self.write_lock.lock().unwrap();
-            let bridge_rel = to_bridge_rel(rel_path, tree_uri.as_deref());
-            let reply = self.bridge.write_from_file(
-                &folder_name,
-                tree_uri.as_deref(),
-                &bridge_rel,
-                staged_path,
-                true,
-            )?;
-            let (parent_dir, requested_leaf) = split_rel(rel_path);
-            let actual_rel_path = reply
-                .actual_name
-                .as_deref()
-                .map(str::trim)
-                .filter(|name| !name.is_empty() && !name.contains('/') && !name.contains('\\') && *name != requested_leaf)
-                .map(|name| join_rel(parent_dir, name));
-            let indexed_rel = actual_rel_path.as_deref().unwrap_or(rel_path).to_owned();
-            let indexed_bridge_rel = to_bridge_rel(&indexed_rel, tree_uri.as_deref());
-            self.index.lock().unwrap().entry(folder.clone()).or_default().insert(
-                indexed_rel,
-                IndexedEntry {
-                    uri: reply.uri,
-                    bridge_rel: indexed_bridge_rel,
-                    modified_ms: reply.modified_ms,
-                    size: reply.size,
-                },
-            );
-            self.scan_cache.lock().unwrap().remove(folder);
-            self.notify_external_change();
-            Ok((
-                StoreWriteMeta {
-                    fingerprint,
-                    modified_ms: reply.modified_ms,
-                    bytes: reply.size,
-                    local_path: None,
-                    actual_rel_path,
-                },
-                false,
-            ))
-        }))
+        ready(self.commit_temp_file(folder, rel_path, staged_path, true, fingerprint).map(|meta| (meta, false)))
     }
 }
 
@@ -1042,7 +1019,7 @@ pub(super) mod tests {
             out
         };
         let pkg_copy = pkg_bytes.clone();
-        pollster::block_on(backend.write_package(&created, None, "Tablet", Box::new(move |w| w.write_all(&pkg_copy).map_err(|e| e.to_string())))).unwrap();
+        pollster::block_on(backend.write_package(&created, &layer_ui::Expected::New, "Tablet", Box::new(move |w| w.write_all(&pkg_copy).map_err(|e| e.to_string())))).unwrap();
         assert_eq!(pollster::block_on(backend.list(2_000)).unwrap().folders[0].access, GalleryAccessState::Ready);
 
         let duplicated = pollster::block_on(backend.duplicate_drawing(&created, &FolderId::primary())).unwrap();
@@ -1053,7 +1030,7 @@ pub(super) mod tests {
         assert_ne!(fs::read(bridge.mediastore_dir.join(&duplicated.entry.0)).unwrap(), pkg_bytes);
 
         let fb_id = pollster::block_on(backend.create_unique_entry(&FolderId::fallback(), None, "Offline")).unwrap();
-        pollster::block_on(backend.write_package(&fb_id, None, "Tablet", Box::new(|w| w.write_all(b"fb").map_err(|e| e.to_string())))).unwrap();
+        pollster::block_on(backend.write_package(&fb_id, &layer_ui::Expected::New, "Tablet", Box::new(|w| w.write_all(b"fb").map_err(|e| e.to_string())))).unwrap();
         let moved = pollster::block_on(backend.move_to_primary(std::slice::from_ref(&fb_id))).unwrap();
         assert_eq!(moved[0].1.folder, FolderId::primary());
         assert_eq!(fs::read(bridge.mediastore_dir.join("Offline.capy")).unwrap(), b"fb");
@@ -1110,7 +1087,7 @@ pub(super) mod tests {
         let id = pollster::block_on(backend.create_unique_entry(&FolderId::primary(), None, "Sketch")).unwrap();
         let saved = pollster::block_on(backend.write_package(
             &id,
-            None,
+            &layer_ui::Expected::New,
             "Tablet",
             Box::new(|w| w.write_all(b"v1-original").map_err(|e| e.to_string())),
         )).unwrap();
@@ -1120,7 +1097,7 @@ pub(super) mod tests {
         let injected_flag = Arc::clone(&injected);
         let result = pollster::block_on(backend.write_package(
             &id,
-            Some(&saved.fingerprint),
+            &layer_ui::Expected::Known(vec![saved.fingerprint.clone()]),
             "Tablet",
             Box::new(move |w| {
                 if !injected_flag.swap(true, Ordering::AcqRel) {
@@ -1234,7 +1211,7 @@ pub(super) mod tests {
         let entry = pollster::block_on(backend.create_unique_entry(&added_id, Some("Portraits"), "Head")).unwrap();
         pollster::block_on(backend.write_package(
             &entry,
-            None,
+            &layer_ui::Expected::New,
             "Tablet",
             Box::new(|w| w.write_all(b"saf-added-bytes").map_err(|e| e.to_string())),
         )).unwrap();
@@ -1335,7 +1312,7 @@ pub(super) mod tests {
         let page = pollster::block_on(backend.create_unique_entry(&added, Some("Chapter 1"), "Page")).unwrap();
         pollster::block_on(backend.write_package(
             &page,
-            None,
+            &layer_ui::Expected::New,
             "Tablet",
             Box::new(|w| w.write_all(b"page-bytes").map_err(|e| e.to_string())),
         )).unwrap();
@@ -1430,7 +1407,7 @@ pub(super) mod tests {
         let req_target = pollster::block_on(suffix_backend.create_unique_entry(&FolderId::primary(), Some("Studies"), "Sketch")).unwrap();
         let saved = pollster::block_on(suffix_backend.write_package(
             &req_target,
-            None,
+            &layer_ui::Expected::New,
             "Tablet",
             Box::new(|w| w.write_all(b"real-suffixed-bytes").map_err(|e| e.to_string())),
         )).unwrap();
@@ -1446,7 +1423,7 @@ pub(super) mod tests {
         fs::write(saf_dir.join(".tmp-999-1.capy"), b"staged-replacement").unwrap();
         let checked_update = pollster::block_on(suffix_backend.write_package(
             &saved.id,
-            Some(&saved.fingerprint),
+            &layer_ui::Expected::Known(vec![saved.fingerprint.clone()]),
             "Tablet",
             Box::new(|w| w.write_all(b"updated-suffixed-bytes").map_err(|e| e.to_string())),
         )).unwrap();
@@ -1546,7 +1523,7 @@ pub(super) mod tests {
         };
         let original = pollster::block_on(backend.create_unique_entry(&FolderId::primary(), None, "Untitled 1")).unwrap();
         let bytes_copy = pkg_bytes.clone();
-        pollster::block_on(backend.write_package(&original, None, "Tablet", Box::new(move |w| w.write_all(&bytes_copy).map_err(|e| e.to_string())))).unwrap();
+        pollster::block_on(backend.write_package(&original, &layer_ui::Expected::New, "Tablet", Box::new(move |w| w.write_all(&bytes_copy).map_err(|e| e.to_string())))).unwrap();
         let duplicate = pollster::block_on(backend.duplicate_drawing(&original, &FolderId::primary())).unwrap();
         let dup_bytes = fs::read(shared.join(&duplicate.entry.0)).unwrap();
 
@@ -1692,7 +1669,7 @@ pub(super) mod tests {
         assert_eq!(after_rename.subfolders, vec![(FolderId::primary(), "Studies".to_owned())]);
 
         let drawing = pollster::block_on(restarted.create_unique_entry(&FolderId::primary(), Some("Studies"), "Page 1")).unwrap();
-        pollster::block_on(restarted.write_package(&drawing, None, "Tablet", Box::new(|w| w.write_all(b"page-1").map_err(|e| e.to_string())))).unwrap();
+        pollster::block_on(restarted.write_package(&drawing, &layer_ui::Expected::New, "Tablet", Box::new(|w| w.write_all(b"page-1").map_err(|e| e.to_string())))).unwrap();
         let populated = pollster::block_on(restarted.list(4_000)).unwrap();
         assert_eq!(populated.subfolders, vec![(FolderId::primary(), "Studies".to_owned())]);
         assert_eq!(populated.entries.len(), 1);

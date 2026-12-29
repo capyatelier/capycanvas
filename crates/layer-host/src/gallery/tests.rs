@@ -23,7 +23,11 @@ fn write_pkg(
     device: &str,
     bytes: Vec<u8>,
 ) -> Result<GallerySaveResult, GalleryBackendError> {
-    block(backend.write_package(id, expected, device, Box::new(move |w| w.write_all(&bytes).map_err(|e| e.to_string()))))
+    let target = match expected {
+        Some(fp) => Expected::Known(vec![fp.clone()]),
+        None => Expected::New,
+    };
+    block(backend.write_package(id, &target, device, Box::new(move |w| w.write_all(&bytes).map_err(|e| e.to_string()))))
 }
 
 fn temp_dir(label: &str) -> PathBuf {
@@ -67,6 +71,7 @@ struct MemoryStore {
     data: Mutex<BTreeMap<FolderId, MemFolderData>>,
     cloud_probe: Option<MemCloudProbe>,
     before_commit: Mutex<Option<BeforeCommitHook>>,
+    tamper_next_write: Mutex<Option<Vec<u8>>>,
     reads: AtomicUsize,
 }
 
@@ -84,7 +89,7 @@ impl MemoryStore {
             });
             data.insert(FolderId::fallback(), MemFolderData::default());
         }
-        Self { folders, case_insensitive, data: Mutex::new(data), cloud_probe: None, before_commit: Mutex::new(None), reads: AtomicUsize::new(0) }
+        Self { folders, case_insensitive, data: Mutex::new(data), cloud_probe: None, before_commit: Mutex::new(None), tamper_next_write: Mutex::new(None), reads: AtomicUsize::new(0) }
     }
 
     fn with_cloud_probe(mut self, probe: MemCloudProbe) -> Self { self.cloud_probe = Some(probe); self }
@@ -95,6 +100,7 @@ impl MemoryStore {
     fn has_dir(&self, folder: &FolderId, rel: &str) -> bool { self.data.lock().unwrap().get(folder).is_some_and(|f| f.dirs.contains(rel)) }
     fn is_empty_folder(&self, folder: &FolderId) -> bool { self.data.lock().unwrap().get(folder).is_none_or(|f| f.dirs.is_empty() && f.files.is_empty()) }
     fn inject_before_commit(&self, hook: BeforeCommitHook) { *self.before_commit.lock().unwrap() = Some(hook); }
+    fn tamper_next_write(&self, bytes: Vec<u8>) { *self.tamper_next_write.lock().unwrap() = Some(bytes); }
     fn fire_before_commit(&self, data: &mut BTreeMap<FolderId, MemFolderData>) { if let Some(h) = self.before_commit.lock().unwrap().take() { h(data); } }
     fn cloud_of(&self, folder: &FolderId, rel: &str) -> CloudState { self.cloud_probe.as_ref().map_or(CloudState::Local, |p| p(folder, rel)) }
 
@@ -123,7 +129,45 @@ impl MemoryStore {
     }
 }
 
+impl SaveStore for MemoryStore {
+    fn existing_stems<'a>(&'a self, folder: &'a FolderId, rel_dir: &'a str) -> GalleryFuture<'a, Result<Vec<String>, GalleryBackendError>> {
+        Box::pin(async move { Ok(stems_from_entries(self.list(folder, rel_dir).await?)) })
+    }
+
+    fn commit_staged<'a>(&'a self, folder: &'a FolderId, rel: &'a str, no_replace: bool, staged: &'a mut StagedStoreWrite) -> GalleryFuture<'a, Result<StoreWriteMeta, GalleryBackendError>> {
+        let StagedStoreWrite::Bytes(bytes_slice, fp) = staged else {
+            return ready(Err(GalleryBackendError::Io("Staged bytes unavailable".into())));
+        };
+        let (bytes_vec, fingerprint) = (bytes_slice.clone(), fp.clone());
+        let mut guard = self.data.lock().unwrap();
+        if no_replace { self.fire_before_commit(&mut guard); }
+        let Some(fd) = guard.get_mut(folder) else { return ready(Err(GalleryBackendError::Unreachable("missing".into()))) };
+        if self.find_dir(fd, rel).is_some() { return ready(Err(GalleryBackendError::Io("Is a directory".into()))); }
+        if no_replace && self.find_file(fd, rel).is_some() {
+            return ready(Err(GalleryBackendError::AlreadyExists(rel.to_owned())));
+        }
+        let len = bytes_vec.len() as u64;
+        if let Some(old) = self.find_file(fd, rel) && old != rel { fd.files.remove(&old); }
+        let stored = self.tamper_next_write.lock().unwrap().take().unwrap_or(bytes_vec);
+        Self::put_file_in(&mut guard, folder, rel, stored, if no_replace { 1_000 } else { 2_000 });
+        ready(Ok(StoreWriteMeta { fingerprint, modified_ms: if no_replace { 1_000 } else { 2_000 }, bytes: len, local_path: None, actual_rel_path: None }))
+    }
+
+    fn observe_file<'a>(&'a self, folder: &'a FolderId, rel_path: &'a str, limit: Option<u64>) -> GalleryFuture<'a, FileObservation> {
+        Box::pin(default_observe_file(self, folder, rel_path, limit))
+    }
+}
+
 impl GalleryStore for MemoryStore {
+    fn stage_write<'a>(&'a self, _folder: &'a FolderId, _rel_dir: &'a str, _create_dir: bool, write: WriteFn<'a>) -> GalleryFuture<'a, Result<StagedStoreWrite, GalleryBackendError>> {
+        let mut buf = Vec::new();
+        let mut fp = FingerprintWriter::new(&mut buf);
+        if let Err(err) = write(&mut fp) { return ready(Err(GalleryBackendError::Io(err))); }
+        let fingerprint = fp.finish();
+        let mut guard = self.data.lock().unwrap();
+        self.fire_before_commit(&mut guard);
+        ready(Ok(StagedStoreWrite::Bytes(buf, fingerprint)))
+    }
     fn folders(&self) -> Vec<StoreFolder> { self.folders.clone() }
     fn case_insensitive(&self) -> bool { self.case_insensitive }
     fn probe_cloud<'a>(&'a self, folder: &'a FolderId, rel: &'a str) -> GalleryFuture<'a, CloudState> { ready(self.cloud_of(folder, rel)) }
@@ -162,42 +206,6 @@ impl GalleryStore for MemoryStore {
             local_path: None, bytes_data: Some(f.bytes.clone()), open_native: None,
             modified_ms: f.modified_ms, bytes: f.bytes.len() as u64,
         }))
-    }
-
-    fn write_new<'a>(&'a self, folder: &'a FolderId, rel: &'a str, write: WriteFn<'a>) -> GalleryFuture<'a, Result<StoreWriteMeta, GalleryBackendError>> {
-        let mut buf = Vec::new();
-        let mut fp = FingerprintWriter::new(&mut buf);
-        if let Err(err) = write(&mut fp) { return ready(Err(GalleryBackendError::Io(err))); }
-        let fingerprint = fp.finish();
-        let mut guard = self.data.lock().unwrap();
-        self.fire_before_commit(&mut guard);
-        let Some(fd) = guard.get_mut(folder) else { return ready(Err(GalleryBackendError::Unreachable("missing".into()))) };
-        if self.find_file(fd, rel).is_some() || self.find_dir(fd, rel).is_some() {
-            return ready(Err(GalleryBackendError::AlreadyExists(rel.to_owned())));
-        }
-        let bytes = buf.len() as u64;
-        Self::put_file_in(&mut guard, folder, rel, buf, 1_000);
-        ready(Ok(StoreWriteMeta { fingerprint, modified_ms: 1_000, bytes, local_path: None, actual_rel_path: None }))
-    }
-
-    fn replace_checked<'a>(&'a self, folder: &'a FolderId, rel: &'a str, expected: Option<&'a DestinationFingerprint>, write: WriteFn<'a>) -> GalleryFuture<'a, Result<StoreWriteMeta, GalleryBackendError>> {
-        let mut buf = Vec::new();
-        let mut fp = FingerprintWriter::new(&mut buf);
-        if let Err(err) = write(&mut fp) { return ready(Err(GalleryBackendError::Io(err))); }
-        let fingerprint = fp.finish();
-        let mut guard = self.data.lock().unwrap();
-        self.fire_before_commit(&mut guard);
-        let Some(fd) = guard.get_mut(folder) else { return ready(Err(GalleryBackendError::Unreachable("missing".into()))) };
-        if self.find_dir(fd, rel).is_some() { return ready(Err(GalleryBackendError::Io("Is a directory".into()))); }
-        if let Some(exp) = expected && let Some(key) = self.find_file(fd, rel) {
-            let mut cur = FingerprintWriter::new(std::io::sink());
-            let _ = cur.write_all(&fd.files[&key].bytes);
-            if cur.finish() != *exp { return ready(Err(GalleryBackendError::AlreadyExists("Conflict".into()))); }
-        }
-        let bytes = buf.len() as u64;
-        if let Some(old) = self.find_file(fd, rel) && old != rel { fd.files.remove(&old); }
-        Self::put_file_in(&mut guard, folder, rel, buf, 2_000);
-        ready(Ok(StoreWriteMeta { fingerprint, modified_ms: 2_000, bytes, local_path: None, actual_rel_path: None }))
     }
 
     fn rename_no_replace<'a>(&'a self, folder: &'a FolderId, from: &'a str, to: &'a str) -> GalleryFuture<'a, Result<(), GalleryBackendError>> {
@@ -428,7 +436,7 @@ fn policy_creates_conflict_copy_and_expires_old_trash() {
     let saved = write_pkg(&b, &id, None, "Linux", v1).unwrap();
 
     b.store().put_file(&FolderId::primary(), &id.entry.0, v2.clone(), 2_000);
-    assert!(matches!(block(b.observe_file(&id, Some(&saved.fingerprint))), FileObservation::Present(fp) if fp != saved.fingerprint));
+    assert!(matches!(block(b.observe_file(&id, Some(saved.fingerprint.bytes + 1))), FileObservation::Present(fp) if fp != saved.fingerprint));
     let conflict = write_pkg(&b, &id, Some(&saved.fingerprint), "Linux", v3.clone()).unwrap();
     assert_eq!(conflict.conflict_copy.as_deref(), Some("Sketch (Linux)"));
     assert_eq!(b.store().read_bytes(&FolderId::primary(), &id.entry.0), Some(v2));
@@ -995,7 +1003,22 @@ fn persistent_thumb_store_survives_reload_enforces_lru_and_batches_recency_touch
         reads: Arc<AtomicUsize>,
     }
 
+    impl SaveStore for SharedMemoryStore {
+        fn existing_stems<'a>(&'a self, _: &'a FolderId, _: &'a str) -> GalleryFuture<'a, Result<Vec<String>, GalleryBackendError>> {
+            ready(Err(GalleryBackendError::ReadOnly("readonly".into())))
+        }
+        fn commit_staged<'a>(&'a self, _: &'a FolderId, _: &'a str, _: bool, _: &'a mut StagedStoreWrite) -> GalleryFuture<'a, Result<StoreWriteMeta, GalleryBackendError>> {
+            ready(Err(GalleryBackendError::ReadOnly("readonly".into())))
+        }
+        fn observe_file<'a>(&'a self, folder: &'a FolderId, rel_path: &'a str, limit: Option<u64>) -> GalleryFuture<'a, FileObservation> {
+            Box::pin(default_observe_file(self, folder, rel_path, limit))
+        }
+    }
+
     impl GalleryStore for SharedMemoryStore {
+        fn stage_write<'a>(&'a self, _: &'a FolderId, _: &'a str, _: bool, _: WriteFn<'a>) -> GalleryFuture<'a, Result<StagedStoreWrite, GalleryBackendError>> {
+            ready(Err(GalleryBackendError::ReadOnly("readonly".into())))
+        }
         fn folders(&self) -> Vec<StoreFolder> {
             vec![StoreFolder {
                 id: FolderId::primary(),
@@ -1039,12 +1062,6 @@ fn persistent_thumb_store_survives_reload_enforces_lru_and_batches_recency_touch
                 modified_ms: f.modified_ms,
                 bytes: f.bytes.len() as u64,
             }).ok_or_else(|| GalleryBackendError::NotFound(rel_path.to_owned())))
-        }
-        fn write_new<'a>(&'a self, _: &'a FolderId, _: &'a str, _: WriteFn<'a>) -> GalleryFuture<'a, Result<StoreWriteMeta, GalleryBackendError>> {
-            ready(Err(GalleryBackendError::ReadOnly("readonly".into())))
-        }
-        fn replace_checked<'a>(&'a self, _: &'a FolderId, _: &'a str, _: Option<&'a DestinationFingerprint>, _: WriteFn<'a>) -> GalleryFuture<'a, Result<StoreWriteMeta, GalleryBackendError>> {
-            ready(Err(GalleryBackendError::ReadOnly("readonly".into())))
         }
         fn rename_no_replace<'a>(&'a self, _: &'a FolderId, _: &'a str, _: &'a str) -> GalleryFuture<'a, Result<(), GalleryBackendError>> {
             ready(Err(GalleryBackendError::ReadOnly("readonly".into())))
@@ -2190,4 +2207,199 @@ fn recently_deleted_shows_only_through_its_sidebar_entry_and_the_old_home_folder
     }
     fs::remove_dir_all(native_dir).unwrap();
     fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn save_target_gallery_missing_and_deleted_folder_never_recreate() {
+    let v1 = sample_package_bytes([128, 128], [10, 20, 30, 255]);
+    let v2 = sample_package_bytes([128, 128], [200, 30, 40, 255]);
+
+    let mem = FolderGallery::with_memory_cache(MemoryStore::new(false, false));
+    let id = block(mem.create_unique_entry(&FolderId::primary(), None, "Removed")).unwrap();
+    let saved = write_pkg(&mem, &id, None, "Linux", v1.clone()).unwrap();
+    mem.store().inject_before_commit(Box::new(|data| {
+        data.get_mut(&FolderId::primary()).unwrap().files.remove("Removed.capy");
+    }));
+    let res = write_pkg(&mem, &id, Some(&saved.fingerprint), "Linux", v2.clone());
+    assert!(matches!(res, Err(GalleryBackendError::NotFound(_))), "expected NotFound, got {res:?}");
+    assert_eq!(mem.store().read_bytes(&FolderId::primary(), "Removed.capy"), None);
+
+    let dir = temp_dir("save-target-missing");
+    let (primary, cache) = (dir.join("primary"), dir.join("cache"));
+    let fs_backend = make_backend(&primary, None, &cache);
+    let stack_id = GalleryRef { folder: FolderId::primary(), entry: GalleryEntryId::new("Stack/Removed.capy").unwrap() };
+    let fs_saved = write_pkg(&fs_backend, &stack_id, None, "Linux", v1).unwrap();
+    let stack_dir = primary.join("Stack");
+    let target_path = stack_dir.join("Removed.capy");
+    let delete_path = target_path.clone();
+    let fs_res = block(fs_backend.write_package(
+        &stack_id,
+        &Expected::Known(vec![fs_saved.fingerprint.clone()]),
+        "Linux",
+        Box::new(move |w| {
+            fs::remove_file(&delete_path).unwrap();
+            w.write_all(&v2).map_err(|e| e.to_string())
+        }),
+    ));
+    assert!(matches!(fs_res, Err(GalleryBackendError::NotFound(_))), "expected NotFound, got {fs_res:?}");
+    assert!(!target_path.exists());
+
+    fs::remove_dir_all(&stack_dir).unwrap();
+    let folder_gone = write_pkg(&fs_backend, &stack_id, Some(&fs_saved.fingerprint), "Linux", b"v3".to_vec());
+    assert!(matches!(folder_gone, Err(GalleryBackendError::NotFound(_))), "expected NotFound for deleted folder, got {folder_gone:?}");
+    assert!(!stack_dir.exists(), "saving a known file must not recreate its deleted folder");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn save_target_gallery_tampered_and_save_checked_faults() {
+    let evicted = Arc::new(AtomicBool::new(false));
+    let ev = Arc::clone(&evicted);
+    let mem = MemoryStore::new(false, false).with_cloud_probe(Arc::new(move |_, _| {
+        if ev.load(Ordering::Acquire) { CloudState::Evicted } else { CloudState::Local }
+    }));
+    let folder = FolderId::primary();
+    let write_bytes = |data: Vec<u8>| move |w: &mut dyn Write| w.write_all(&data).map_err(|e| e.to_string());
+
+    let (_, s1, _) = block(save_checked(&mem, &folder, "Check.capy", &Expected::New, "Linux", &mut write_bytes(b"v1".to_vec()))).unwrap();
+    let (_, _, name_taken) = block(save_checked(&mem, &folder, "Check.capy", &Expected::New, "Linux", &mut write_bytes(b"v1-new".to_vec()))).unwrap();
+    assert_eq!(name_taken.as_deref(), Some("Check (Linux)"));
+
+    let (_, _, unknown_present) = block(save_checked(&mem, &folder, "Check.capy", &Expected::Known(vec![]), "Linux", &mut write_bytes(b"v2".to_vec()))).unwrap();
+    assert_eq!(unknown_present.as_deref(), Some("Check (Linux) 2"));
+    assert_eq!(mem.read_bytes(&folder, "Check.capy").as_deref(), Some(&b"v1"[..]));
+
+    let unknown_missing = block(save_checked(&mem, &folder, "Absent.capy", &Expected::Known(vec![]), "Linux", &mut write_bytes(b"x".to_vec())));
+    assert!(matches!(unknown_missing, Err(GalleryBackendError::NotFound(_))));
+
+    mem.tamper_next_write(b"different bytes on disk".to_vec());
+    let tampered = block(save_checked(&mem, &folder, "Check.capy", &Expected::Known(vec![s1.fingerprint.clone()]), "Linux", &mut write_bytes(b"v3".to_vec())));
+    assert!(matches!(tampered, Err(GalleryBackendError::Unverified { .. })), "tampered write must fail read-back, got {tampered:?}");
+
+    evicted.store(true, Ordering::Release);
+    let unreadable = block(save_checked(&mem, &folder, "Check.capy", &Expected::Known(vec![s1.fingerprint]), "Linux", &mut write_bytes(b"v4".to_vec())));
+    assert!(matches!(unreadable, Err(GalleryBackendError::Unreachable(_))));
+}
+
+#[test]
+fn save_target_flatpak_single_file_dir_refuses_beside_without_publishing() {
+    assert!(native::is_flatpak_single_file_dir(Path::new("/run/user/1000/doc/a1b2c3d4")));
+    assert!(native::is_flatpak_single_file_dir(Path::new("/run/user/1000/doc/a1b2c3d4/")));
+    assert!(!native::is_flatpak_single_file_dir(Path::new("/run/user/1000/doc/a1b2c3d4/folder")));
+    assert!(!native::is_flatpak_single_file_dir(Path::new("/run/user/abc/doc/a1b2c3d4")));
+    assert!(!native::is_flatpak_single_file_dir(Path::new("/home/artist/Drawings")));
+
+    let portal_fs = FsStore::for_local_dir(PathBuf::from("/run/user/1000/doc/a1b2c3d4"), None, None);
+    let portal_stems = block(portal_fs.existing_stems(&FolderId::primary(), ""));
+    assert!(matches!(portal_stems, Err(GalleryBackendError::CannotCreateBeside(_))));
+
+    struct PortalStore(MemoryStore);
+    impl SaveStore for PortalStore {
+        fn existing_stems<'a>(&'a self, _: &'a FolderId, _: &'a str) -> GalleryFuture<'a, Result<Vec<String>, GalleryBackendError>> {
+            ready(Err(GalleryBackendError::CannotCreateBeside("single file".into())))
+        }
+        fn commit_staged<'a>(&'a self, f: &'a FolderId, p: &'a str, n: bool, s: &'a mut StagedStoreWrite) -> GalleryFuture<'a, Result<StoreWriteMeta, GalleryBackendError>> {
+            self.0.commit_staged(f, p, n, s)
+        }
+        fn observe_file<'a>(&'a self, f: &'a FolderId, p: &'a str, l: Option<u64>) -> GalleryFuture<'a, FileObservation> {
+            self.0.observe_file(f, p, l)
+        }
+    }
+
+    let store = PortalStore(MemoryStore::new(false, false));
+    let folder = FolderId::primary();
+    store.0.put_file(&folder, "Art.capy", b"rival".to_vec(), 1_000);
+    let old_fp = DestinationFingerprint::read(&b"mine"[..]).unwrap();
+    let staged = StagedStoreWrite::Bytes(b"updated".to_vec(), DestinationFingerprint::read(&b"updated"[..]).unwrap());
+    let res = block(save_staged(&store, &folder, "Art.capy", &Expected::Known(vec![old_fp]), "Linux", Ok(staged)));
+    assert!(matches!(res, Err(GalleryBackendError::CannotCreateBeside(_))), "expected CannotCreateBeside, got {res:?}");
+    assert_eq!(store.0.read_bytes(&folder, "Art.capy").as_deref(), Some(&b"rival"[..]));
+    assert_eq!(block(store.0.list(&folder, "")).unwrap().len(), 1);
+}
+
+#[test]
+fn save_target_gallery_icloud_placeholder_not_recreated_and_reserves_name() {
+    let dir = temp_dir("save-target-icloud");
+    let (primary, cache) = (dir.join("primary"), dir.join("cache"));
+    fs::create_dir_all(&primary).unwrap();
+    let stub = primary.join(".Sketch.capy.icloud");
+    fs::write(&stub, b"icloud-stub").unwrap();
+    let backend = make_backend(&primary, None, &cache);
+
+    let free = block(backend.create_unique_entry(&FolderId::primary(), None, "Sketch")).unwrap();
+    assert_eq!(free.entry.0, "Sketch 2.capy");
+
+    let bound = GalleryRef { folder: FolderId::primary(), entry: GalleryEntryId::new("Sketch.capy").unwrap() };
+    assert_eq!(LocalFiles::default().observe(&primary.join("Sketch.capy"), None), FileObservation::Unreadable);
+    let v1 = sample_package_bytes([64, 64], [10, 20, 30, 255]);
+    let fake_fp = DestinationFingerprint::read(v1.as_slice()).unwrap();
+    let res = write_pkg(&backend, &bound, Some(&fake_fp), "Mac", v1);
+    assert!(res.is_err(), "placeholder must refuse write, got {res:?}");
+    assert!(!primary.join("Sketch.capy").exists());
+    assert_eq!(fs::read(&stub).unwrap(), b"icloud-stub");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn save_target_gallery_evicted_cloud_file_refuses_write_and_starts_download() {
+    let dir = temp_dir("save-target-evicted");
+    let (primary, cache) = (dir.join("primary"), dir.join("cache"));
+    fs::create_dir_all(&primary).unwrap();
+    let placeholder = primary.join("Cloud.capy");
+    fs::write(&placeholder, b"onedrive-placeholder").unwrap();
+    let downloads = Arc::new(AtomicUsize::new(0));
+    let dl = Arc::clone(&downloads);
+    let backend = make_backend(&primary, None, &cache)
+        .with_cloud_probe(Arc::new(|_, _| CloudState::Evicted))
+        .with_download_starter(Arc::new(move |_| {
+            dl.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }));
+
+    let bound = GalleryRef { folder: FolderId::primary(), entry: GalleryEntryId::new("Cloud.capy").unwrap() };
+    let v1 = sample_package_bytes([64, 64], [50, 60, 70, 255]);
+    let fp = DestinationFingerprint::read(b"onedrive-placeholder".as_slice()).unwrap();
+    let res = write_pkg(&backend, &bound, Some(&fp), "Windows", v1);
+    assert!(res.is_err(), "evicted file must refuse write, got {res:?}");
+    assert_eq!(fs::read(&placeholder).unwrap(), b"onedrive-placeholder");
+    assert_eq!(downloads.load(Ordering::SeqCst), 1);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn save_target_gallery_conflict_encodes_once_and_save_twice_updates_same_file() {
+    let dir = temp_dir("save-target-once");
+    let (primary, cache) = (dir.join("primary"), dir.join("cache"));
+    let backend = make_backend(&primary, None, &cache);
+    let v1 = sample_package_bytes([64, 64], [1, 2, 3, 255]);
+    let v2 = sample_package_bytes([64, 64], [4, 5, 6, 255]);
+    let v3 = sample_package_bytes([64, 64], [7, 8, 9, 255]);
+    let rival = sample_package_bytes([64, 64], [99, 88, 77, 255]);
+
+    let id = block(backend.create_unique_entry(&FolderId::primary(), None, "Sketch")).unwrap();
+    let s1 = write_pkg(&backend, &id, None, "Linux", v1).unwrap();
+    let s2 = write_pkg(&backend, &id, Some(&s1.fingerprint), "Linux", v2.clone()).unwrap();
+    assert_eq!((&s2.id, s2.conflict_copy.as_deref()), (&id, None));
+    assert_eq!(fs::read(primary.join("Sketch.capy")).unwrap(), v2);
+
+    let encodes = Arc::new(AtomicUsize::new(0));
+    let encodes_c = Arc::clone(&encodes);
+    let target_path = primary.join("Sketch.capy");
+    let rival_c = rival.clone();
+    let v3_c = v3.clone();
+    let conflict = block(backend.write_package(
+        &id,
+        &Expected::Known(vec![s2.fingerprint.clone()]),
+        "Linux",
+        Box::new(move |w| {
+            encodes_c.fetch_add(1, Ordering::SeqCst);
+            fs::write(&target_path, &rival_c).unwrap();
+            w.write_all(&v3_c).map_err(|e| e.to_string())
+        }),
+    )).unwrap();
+    assert_eq!(conflict.conflict_copy.as_deref(), Some("Sketch (Linux)"));
+    assert_eq!(encodes.load(Ordering::SeqCst), 1);
+    assert_eq!(fs::read(primary.join("Sketch.capy")).unwrap(), rival);
+    assert_eq!(fs::read(primary.join("Sketch (Linux).capy")).unwrap(), v3);
+    let _ = fs::remove_dir_all(&dir);
 }

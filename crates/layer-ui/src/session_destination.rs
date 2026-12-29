@@ -1,27 +1,57 @@
 use super::*;
 use sha2::{Digest, Sha256};
 use std::io::Read;
+use std::path::{Path, PathBuf};
 use super::session_recovery::DestinationFingerprint;
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct DestinationExpectation {
-    pub location: DocumentLocation,
-    pub fingerprint: Option<DestinationFingerprint>,
-    pub required: bool,
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum FileObservation {
+    Missing,
+    Present(DestinationFingerprint),
+    Unreadable,
 }
-impl DestinationExpectation {
-    pub fn matches(&self, observed: Option<&DestinationFingerprint>) -> bool {
-        match (&self.fingerprint, observed) {
-            (Some(expected), Some(actual)) => expected == actual,
-            (None, _) => !self.required,
-            _ => false,
-        }
-    }
-    pub fn can_reuse_path(&self,path:&std::path::Path)->bool {
-        std::fs::OpenOptions::new().write(true).open(path).is_ok()
-            && (!self.required || self.matches(DestinationFingerprint::observe_path(path,self.fingerprint.as_ref()).as_ref()))
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Expected {
+    New,
+    Known(Vec<DestinationFingerprint>),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SaveTargetDecision {
+    Replace,
+    Beside,
+    Gone,
+    Keep,
+}
+
+pub fn before_write(known: &[DestinationFingerprint], observed: &FileObservation) -> SaveTargetDecision {
+    match observed {
+        FileObservation::Present(actual) if known.iter().any(|fp| fp == actual) => SaveTargetDecision::Replace,
+        FileObservation::Present(_) => SaveTargetDecision::Beside,
+        FileObservation::Missing => SaveTargetDecision::Gone,
+        FileObservation::Unreadable => SaveTargetDecision::Keep,
     }
 }
+
+pub fn verified_write(intended: &DestinationFingerprint, observed: &FileObservation) -> bool {
+    matches!(observed, FileObservation::Present(actual) if actual == intended)
+}
+
+pub fn observe_limit(known: &[DestinationFingerprint]) -> u64 {
+    known.iter().map(|fp| fp.bytes).max().map_or(1, |max| max.saturating_add(1))
+}
+
+pub fn icloud_placeholder_path(path: &Path) -> Option<PathBuf> {
+    let name = path.file_name()?.to_str()?;
+    (!(name.starts_with('.') && name.ends_with(".icloud"))).then(|| path.with_file_name(format!(".{name}.icloud")))
+}
+
+pub fn icloud_placeholder_stem(name: &str) -> Option<&str> {
+    let (stem, ext) = name.strip_prefix('.')?.strip_suffix(".icloud")?.rsplit_once('.')?;
+    (!stem.is_empty() && ext.eq_ignore_ascii_case("capy")).then_some(stem)
+}
+
 pub struct FingerprintWriter<W> {writer:W,hash:Sha256,bytes:u64}
 impl<W:std::io::Write> FingerprintWriter<W> {
     pub fn new(writer:W)->Self {Self {writer,hash:Sha256::new(),bytes:0}}
@@ -37,15 +67,18 @@ impl<W:std::io::Write> std::io::Write for FingerprintWriter<W> {
     fn flush(&mut self)->std::io::Result<()> {self.writer.flush()}
 }
 impl DestinationFingerprint {
-    pub fn observe(&self,reader:impl Read)->Option<Self> {
-        self.validate().ok()?;
-        let observed=Self::read(reader.take(self.bytes.saturating_add(1))).ok()?;
-        (observed.bytes==self.bytes).then_some(observed)
+    pub fn observe_reader(reader: impl Read, limit: Option<u64>) -> FileObservation {
+        match limit { Some(max) => Self::read(reader.take(max)), None => Self::read(reader) }
+            .map_or(FileObservation::Unreadable, FileObservation::Present)
     }
-    pub fn observe_path(path:&std::path::Path,expected:Option<&Self>)->Option<Self> {
-        let expected=expected?;let file=std::fs::File::open(path).ok()?;
-        if file.metadata().ok()?.len()!=expected.bytes {return None;}
-        expected.observe(file)
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn observe_path_with_cloud(path: &Path, limit: Option<u64>, cloud: crate::gallery::CloudState) -> FileObservation {
+        if !cloud.allows_read() { return FileObservation::Unreadable; }
+        match std::fs::File::open(path) {
+            Ok(file) if file.metadata().is_ok_and(|m| m.is_file()) => Self::observe_reader(file, limit),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => FileObservation::Missing,
+            _ => FileObservation::Unreadable,
+        }
     }
     pub fn read(mut reader: impl Read) -> Result<Self, String> {
         let mut hash = Sha256::new();
@@ -63,88 +96,112 @@ impl DestinationFingerprint {
         }
         Ok(Self { bytes, sha256: format!("{:x}", hash.finalize()) })
     }
-    #[cfg(not(target_arch = "wasm32"))]
-    pub fn read_path(path: &std::path::Path) -> Result<Self, String> {
-        Self::read(std::fs::File::open(path).map_err(|error| error.to_string())?)
-    }
 }
 impl<R: CanvasRenderer> UiSession<R> {
-    pub fn save_destination_expectation(&self) -> Option<DestinationExpectation> {
-        self.state.document_file.location.as_ref().map(|location| DestinationExpectation {
-            location: location.clone(),
-            fingerprint: self.files.destination.clone(),
-            required: self.files.check_destination,
-        })
+    pub fn known_destination_fingerprints(&self) -> Vec<DestinationFingerprint> {
+        let mut known = Vec::new();
+        if let Some(fp) = &self.files.destination { known.push(fp.clone()); }
+        if let Some(fp) = &self.files.attempted_destination && !known.contains(fp) { known.push(fp.clone()); }
+        known
+    }
+    pub fn save_expected(&self) -> Option<(DocumentLocation, Expected)> {
+        self.state.document_file.location.as_ref().map(|loc| (loc.clone(), Expected::Known(self.known_destination_fingerprints())))
+    }
+    pub fn record_unverified_destination_write(&mut self, attempted: DestinationFingerprint) -> Result<UiChange, String> {
+        attempted.validate()?;
+        self.files.attempted_destination = Some(attempted);
+        self.refresh_file_state();
+        self.refresh_document();
+        self.refresh_commands();
+        Ok(self.changed(regions::DOCUMENT | regions::COMMANDS | regions::HOST, false))
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
     #[test]
-    #[cfg(not(target_arch="wasm32"))]
-    fn saved_destinations_require_write_access_and_unchanged_originals() {
-        let root=std::env::temp_dir().join(format!("capy-save-access-{}",layer_core::PortableId::random()));
-        std::fs::create_dir(&root).unwrap();
-        let path=root.join("drawing.capy");
-        std::fs::write(&path,b"original drawing").unwrap();
-        let permissions=std::fs::metadata(&path).unwrap().permissions();
-        let expected=DestinationExpectation {
-            location:DocumentLocation {uri:path.to_string_lossy().into_owned(),name:"drawing.capy".into()},
-            fingerprint:Some(DestinationFingerprint::read_path(&path).unwrap()),required:true,
-        };
-        assert!(expected.can_reuse_path(&path));
-        let mut readonly=permissions.clone();readonly.set_readonly(true);
-        std::fs::set_permissions(&path,readonly).unwrap();
-        assert!(!expected.can_reuse_path(&path));
-        assert!(!DestinationExpectation {required:false,..expected.clone()}.can_reuse_path(&path));
-        assert_eq!(std::fs::read(&path).unwrap(),b"original drawing");
-        std::fs::set_permissions(&path,permissions).unwrap();
-        std::fs::write(&path,b"modified drawing").unwrap();
-        assert!(!expected.can_reuse_path(&path));
-        assert!(DestinationExpectation {required:false,..expected.clone()}.can_reuse_path(&path));
-        std::fs::remove_file(&path).unwrap();
-        assert!(!expected.can_reuse_path(&path));
-        std::fs::remove_dir(root).unwrap();
+    fn before_write_and_verified_write_cover_every_observation() {
+        let a = DestinationFingerprint::read(&b"artist's saved drawing"[..]).unwrap();
+        let a_same_len = DestinationFingerprint::read(&b"Artist's saved drawing"[..]).unwrap();
+        let attempted = DestinationFingerprint::read(&b"new attempt"[..]).unwrap();
+        assert_eq!(a.bytes, a_same_len.bytes);
+
+        let one = std::slice::from_ref(&a);
+        let both = [a.clone(), attempted.clone()];
+        assert_eq!(before_write(one, &FileObservation::Present(a.clone())), SaveTargetDecision::Replace);
+        assert_eq!(before_write(&both, &FileObservation::Present(attempted.clone())), SaveTargetDecision::Replace);
+        assert_eq!(before_write(one, &FileObservation::Present(a_same_len.clone())), SaveTargetDecision::Beside);
+        assert_eq!(before_write(&[], &FileObservation::Present(a.clone())), SaveTargetDecision::Beside);
+        assert_eq!(before_write(one, &FileObservation::Missing), SaveTargetDecision::Gone);
+        assert_eq!(before_write(&[], &FileObservation::Missing), SaveTargetDecision::Gone);
+        assert_eq!(before_write(one, &FileObservation::Unreadable), SaveTargetDecision::Keep);
+        assert_eq!(before_write(&[], &FileObservation::Unreadable), SaveTargetDecision::Keep);
+
+        assert!(verified_write(&attempted, &FileObservation::Present(attempted.clone())));
+        assert!(!verified_write(&attempted, &FileObservation::Present(a)));
+        assert!(!verified_write(&attempted, &FileObservation::Missing));
+        assert!(!verified_write(&attempted, &FileObservation::Unreadable));
     }
+
     #[test]
-    fn observing_external_originals_bounds_reads_and_protects_unreadable_files() {
-        use std::io::Read;
-        let expected=DestinationFingerprint::read(&b"saved"[..]).unwrap();
-        let mut growing=std::io::repeat(7);let mut read=0;
-        struct Count<'a,R>(&'a mut R,&'a mut u64);impl<R:Read> Read for Count<'_,R> {fn read(&mut self,bytes:&mut [u8])->std::io::Result<usize>{let count=self.0.read(bytes)?;*self.1+=count as u64;Ok(count)}}
-        let reader=Count(&mut growing,&mut read);
-        assert!(expected.observe(reader).is_none());assert_eq!(read,expected.bytes+1);
-        assert!(expected.observe(&b"short"[..]).is_some());assert!(expected.observe(&b"tiny"[..]).is_none());
-        struct Denied;impl Read for Denied {fn read(&mut self,_:&mut [u8])->std::io::Result<usize>{Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied))}}
-        assert!(expected.observe(Denied).is_none());
+    fn observing_external_originals_bounds_reads_and_protects_unreadable_and_placeholders() {
+        let expected = DestinationFingerprint::read(&b"saved"[..]).unwrap();
+        let mut growing = std::io::repeat(7);
+        let mut read = 0;
+        struct Count<'a, R>(&'a mut R, &'a mut u64);
+        impl<R: Read> Read for Count<'_, R> {
+            fn read(&mut self, bytes: &mut [u8]) -> std::io::Result<usize> {
+                let count = self.0.read(bytes)?;
+                *self.1 += count as u64;
+                Ok(count)
+            }
+        }
+        let limit = observe_limit(std::slice::from_ref(&expected));
+        assert_eq!(limit, expected.bytes + 1);
+        let observed = DestinationFingerprint::observe_reader(Count(&mut growing, &mut read), Some(limit));
+        assert_eq!(read, expected.bytes + 1);
+        assert_eq!(before_write(std::slice::from_ref(&expected), &observed), SaveTargetDecision::Beside);
+
+        struct Denied;
+        impl Read for Denied {
+            fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
+                Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied))
+            }
+        }
+        assert_eq!(DestinationFingerprint::observe_reader(Denied, Some(limit)), FileObservation::Unreadable);
+        assert_eq!(icloud_placeholder_stem(".Sketch.capy.icloud"), Some("Sketch"));
+        assert_eq!(icloud_placeholder_stem("Sketch.capy"), None);
+
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let root = std::env::temp_dir().join(format!("capy-save-obs-{}", layer_core::PortableId::random()));
+            std::fs::create_dir(&root).unwrap();
+            let path = root.join("Sketch.capy");
+            assert_eq!(DestinationFingerprint::observe_path_with_cloud(&path, Some(10), crate::gallery::CloudState::Local), FileObservation::Missing);
+            assert_eq!(DestinationFingerprint::observe_path_with_cloud(&path, Some(10), crate::gallery::CloudState::Evicted), FileObservation::Unreadable);
+            let _ = std::fs::remove_dir_all(&root);
+        }
     }
+
     #[test]
     fn fingerprint_writer_hashes_successful_short_writes() {
         struct Short(Vec<u8>);
         impl std::io::Write for Short {
-            fn write(&mut self,bytes:&[u8])->std::io::Result<usize> {let length=bytes.len().min(3);self.0.extend_from_slice(&bytes[..length]);Ok(length)}
-            fn flush(&mut self)->std::io::Result<()> {Ok(())}
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                let length = bytes.len().min(3);
+                self.0.extend_from_slice(&bytes[..length]);
+                Ok(length)
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
         }
-        let mut output=Short(Vec::new());
-        let mut writer=FingerprintWriter::new(&mut output);
-        std::io::Write::write_all(&mut writer,b"saved pixels and metadata").unwrap();
-        let fingerprint=writer.finish();
-        assert_eq!(fingerprint,DestinationFingerprint::read(output.0.as_slice()).unwrap());
-    }
-    #[test]
-    fn destination_fingerprints_detect_equal_length_external_changes() {
-        let fingerprint = DestinationFingerprint::read(&b"artist's saved drawing"[..]).unwrap();
-        let changed = DestinationFingerprint::read(&b"Artist's saved drawing"[..]).unwrap();
-        assert_eq!(fingerprint.bytes, changed.bytes);
-        let expected = DestinationExpectation {
-            location: DocumentLocation { uri: "/drawing.capy".into(), name: "drawing.capy".into() },
-            fingerprint: Some(fingerprint.clone()), required: true,
-        };
-        assert!(expected.matches(Some(&fingerprint)));
-        assert!(!expected.matches(Some(&changed)));
-        assert!(!expected.matches(None));
-        assert!(!DestinationExpectation { fingerprint: None, ..expected.clone() }.matches(Some(&fingerprint)));
-        assert!(DestinationExpectation { fingerprint: None, required: false, ..expected }.matches(None));
+        let mut output = Short(Vec::new());
+        let mut writer = FingerprintWriter::new(&mut output);
+        std::io::Write::write_all(&mut writer, b"saved pixels and metadata").unwrap();
+        let fingerprint = writer.finish();
+        assert_eq!(fingerprint, DestinationFingerprint::read(output.0.as_slice()).unwrap());
     }
 }

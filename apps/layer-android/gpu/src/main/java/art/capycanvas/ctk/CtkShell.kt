@@ -750,6 +750,8 @@ object CtkShell {
     @JvmStatic
     fun openContent(uri: String, mode: String): Int = try {
         activity?.contentResolver?.openFileDescriptor(Uri.parse(uri), mode)?.detachFd() ?: -1
+    } catch (_: java.io.FileNotFoundException) {
+        -2
     } catch (_: Exception) {
         -1
     }

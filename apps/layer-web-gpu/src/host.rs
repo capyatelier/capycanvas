@@ -154,8 +154,18 @@ impl HostServices for WebHostServices {
         &self,
         _roots: Option<&layer_host::StorageRoots>,
     ) -> Option<Arc<dyn layer_ui_owner::GalleryBackend>> {
+        let mut backend = layer_host::gallery::OpfsGalleryBackend::new();
+        if let Ok(lane) = FrameLoopHost.worker_lane("capy-gallery-hash") {
+            backend = backend.with_file_hasher(std::rc::Rc::new(move |file, limit| {
+                let lane = lane.clone();
+                Box::pin(async move {
+                    let handle = ctk_web::blob_file(file);
+                    layer_ui_owner::observe_file_in_worker(&lane, &handle, limit).await
+                })
+            }));
+        }
         #[expect(clippy::arc_with_non_send_sync, reason = "GalleryBackend trait requires Arc across hosts while OPFS backend is single-threaded on Wasm")]
-        Some(Arc::new(layer_host::gallery::OpfsGalleryBackend::new()))
+        Some(Arc::new(backend))
     }
 
     fn watch_gallery(

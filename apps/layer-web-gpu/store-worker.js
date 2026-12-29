@@ -105,29 +105,9 @@ async function writeSyncOrWritable(handle,bytes,allowSync=true) {
   try {await writable.write(bytes);await writable.close();}
   catch(error){try{await writable.abort();}catch{}throw error;}
 }
-async function sha256Hex(bytes) {
-  const digest=new Uint8Array(await crypto.subtle.digest('SHA-256',bytes));
-  let hex='';
-  for(const byte of digest)hex+=byte.toString(16).padStart(2,'0');
-  return hex;
-}
-async function galleryWriteAtomic(name,bytes,noReplace=false,expected=null,dirKey=null) {
+async function galleryWriteAtomic(name,bytes,noReplace=false,dirKey=null) {
   const [dir,leaf]=await galleryParent(name,true,dirKey);
   if(noReplace&&await galleryExists(dir,leaf))throw Object.assign(Error('Gallery entry already exists'),{name:'AlreadyExistsError'});
-  if(expected!=null) {
-    if(typeof expected.bytes!=='number'||!Number.isSafeInteger(expected.bytes)||expected.bytes<0||typeof expected.sha256!=='string') {
-      throw Object.assign(Error('Invalid expected gallery fingerprint'),{name:'DataError'});
-    }
-    let existingHandle=null;
-    try {existingHandle=await dir.getFileHandle(leaf);}
-    catch(error){if(error.name!=='NotFoundError')throw error;}
-    if(existingHandle) {
-      const info=await existingHandle.getFile();
-      if(info.size!==expected.bytes)throw Object.assign(Error('Gallery entry changed'),{name:'ConflictError'});
-      const existingBytes=new Uint8Array(await info.arrayBuffer());
-      if(await sha256Hex(existingBytes)!==expected.sha256.toLowerCase())throw Object.assign(Error('Gallery entry changed'),{name:'ConflictError'});
-    }
-  }
   if(dirKey) {
     const existed=Boolean(await galleryExists(dir,leaf));
     const targetHandle=await dir.getFileHandle(leaf,{create:true});
@@ -325,7 +305,7 @@ async function execute(request,owner,accepted) {
     }
     case 'gallery-write': {
       const bytes=buffers[0]??new Uint8Array(0);
-      return galleryWriteAtomic(meta.path,bytes,Boolean(meta.no_replace),meta.expected??null,meta.dir_key??null);
+      return galleryWriteAtomic(meta.path,bytes,Boolean(meta.no_replace),meta.dir_key??null);
     }
     case 'gallery-rename': {
       const dirKey=meta.dir_key??null;

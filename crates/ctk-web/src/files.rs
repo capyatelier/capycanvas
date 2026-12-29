@@ -109,7 +109,7 @@ impl PlatformFile for WebFile {
         }
         let Some(file) = self.file_object() else { return done(Ok(Vec::new())); };
         wasm_bindgen_futures::spawn_local(async move {
-            done(file_range(&file, offset, max_bytes).await.map_err(|e| ServiceError::Failed(format!("{e:?}"))));
+            done(file_range(&file, offset, max_bytes).await.map_err(service_error));
         });
     }
     fn entry(&self) -> Option<FileHandle> {
@@ -121,7 +121,7 @@ impl PlatformFile for WebFile {
             done(match request_readwrite(&handle).await {
                 Ok(true) => Ok(()),
                 Ok(false) => Err(ServiceError::Denied),
-                Err(error) => Err(ServiceError::Failed(format!("{error:?}"))),
+                Err(error) => Err(service_error(error)),
             });
         });
     }
@@ -130,7 +130,7 @@ impl PlatformFile for WebFile {
         let (name, uri) = (self.name.clone(), self.uri.clone());
         wasm_bindgen_futures::spawn_local(async move {
             let file = async { call(&handle, "getFile", &[]).await?.dyn_into::<web_sys::File>() }.await;
-            done(file.map(|file| WebFile::snapshot(name, uri, file)).map_err(|e| ServiceError::Failed(format!("{e:?}"))));
+            done(file.map(|file| WebFile::snapshot(name, uri, file)).map_err(service_error));
         });
     }
     fn ensure_readable(&self, done: Completion<()>) {
@@ -321,13 +321,24 @@ fn picker_types(filters: &[FileFilter]) -> js_sys::Array {
     }).collect()
 }
 
-fn refusal(error: JsValue) -> Result<FileChoice, ServiceError> {
+fn service_error(error: JsValue) -> ServiceError {
     let name = js_sys::Reflect::get(&error, &"name".into()).ok().and_then(|name| name.as_string()).unwrap_or_default();
     match name.as_str() {
-        "AbortError" => Ok(FileChoice::Cancelled),
-        "NotAllowedError" | "SecurityError" => Err(ServiceError::Denied),
-        _ => Err(ServiceError::Failed(js_sys::Reflect::get(&error, &"message".into()).ok().and_then(|m| m.as_string()).unwrap_or(name))),
+        "NotFoundError" => ServiceError::NotFound,
+        "NotAllowedError" | "SecurityError" => ServiceError::Denied,
+        _ => ServiceError::Failed(
+            js_sys::Reflect::get(&error, &"message".into())
+                .ok()
+                .and_then(|m| m.as_string())
+                .filter(|m| !m.is_empty())
+                .unwrap_or_else(|| if name.is_empty() { format!("{error:?}") } else { name }),
+        ),
     }
+}
+
+fn refusal(error: JsValue) -> Result<FileChoice, ServiceError> {
+    let name = js_sys::Reflect::get(&error, &"name".into()).ok().and_then(|name| name.as_string()).unwrap_or_default();
+    if name == "AbortError" { Ok(FileChoice::Cancelled) } else { Err(service_error(error)) }
 }
 
 pub(crate) fn choose(request: FileChooserRequest, done: Completion<FileChoice>) {

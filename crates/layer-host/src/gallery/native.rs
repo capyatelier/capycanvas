@@ -1,17 +1,16 @@
 use super::folder::FolderGallery;
 use super::thumb_cache::ThumbnailCache;
 use super::{
-    GalleryBackendError, GalleryFuture, GalleryStore, OpenedGalleryFile, StoreEntry, StoreFolder,
-    StoreRead, StoreWriteMeta, WriteFn, ready,
+    GalleryBackendError, GalleryFuture, GalleryStore, LocalFiles, OpenedGalleryFile, SaveStore,
+    StagedStoreWrite, StoreEntry, StoreFolder, StoreRead, StoreWriteMeta, WriteFn, ready, stem_from_name,
 };
 use layer_core::atomic_file::{
-    AtomicPublishError, atomic_publish_no_replace, can_write_dir, rename_no_replace,
+    AtomicPublishError, StagedFile, atomic_publish_no_replace, can_write_dir, rename_no_replace,
 };
-use layer_core::package::session_store::{atomic_publish, atomic_replace};
 use layer_ui::gallery::{
     CloudState, FileObservation, FolderId, FolderRole, GALLERY_TRASH_DIR, GalleryAccessState, GalleryFolderKind,
 };
-use layer_ui::{DestinationFingerprint, FingerprintWriter};
+use layer_ui::{DestinationFingerprint, FingerprintWriter, icloud_placeholder_path};
 use std::fs::{self, File};
 use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
@@ -65,6 +64,14 @@ impl FsStore {
             cloud_probe: None,
             download_starter: None,
         }
+    }
+
+    pub fn for_local_dir(dir: PathBuf, probe: Option<CloudStateProbe>, starter: Option<DownloadStarter>) -> Self {
+        let mut store = Self::new(vec![GalleryFolderRoot {
+            id: FolderId::primary(), role: FolderRole::Primary, kind: GalleryFolderKind::OnDevice, path: dir, access_override: None,
+        }]);
+        (store.cloud_probe, store.download_starter) = (probe, starter);
+        store
     }
 
     pub fn set_roots(&self, roots: Vec<GalleryFolderRoot>) {
@@ -148,7 +155,15 @@ impl FsStore {
     }
 
     fn probe_cloud_path(&self, path: &Path, listed: Option<&fs::Metadata>) -> CloudState {
-        self.cloud_probe.as_ref().map_or(CloudState::Local, |probe| probe(path, listed))
+        let state = self.cloud_probe.as_ref().map_or(CloudState::Local, |probe| probe(path, listed));
+        if state == CloudState::Local
+            && listed.is_none()
+            && fs::symlink_metadata(path).is_err()
+            && icloud_placeholder_path(path).is_some_and(|p| fs::symlink_metadata(p).is_ok())
+        {
+            return CloudState::Evicted;
+        }
+        state
     }
 
     fn probe_readable_sync(&self, folder: &FolderId) -> bool {
@@ -218,63 +233,24 @@ impl FsStore {
         Ok(out)
     }
 
-    fn write_path(
-        path: &Path,
-        name: &str,
-        replace: bool,
-        expected: Option<&DestinationFingerprint>,
-        write: WriteFn<'_>,
-    ) -> Result<StoreWriteMeta, GalleryBackendError> {
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent).map_err(|err| map_io_error(err, name))?;
+    fn stage_in_dir(dir: &Path, name: &str, create_dir: bool, write: WriteFn<'_>) -> Result<StagedStoreWrite, GalleryBackendError> {
+        if create_dir {
+            fs::create_dir_all(dir).map_err(|err| map_io_error(err, name))?;
         }
         let mut produced = None;
-        if replace {
-            if let Some(expected_fp) = expected {
-                atomic_publish(
-                    path,
-                    |buf| {
-                        let mut w = FingerprintWriter::new(buf);
-                        write(&mut w)?;
-                        w.flush().map_err(|e| e.to_string())?;
-                        produced = Some(w.finish());
-                        Ok(())
-                    },
-                    || {
-                        match observe_local_path(path, Some(expected_fp)) {
-                            FileObservation::Present(actual) if actual == *expected_fp => Ok(()),
-                            FileObservation::Missing => Ok(()),
-                            FileObservation::Present(_) => Err("CONFLICT".into()),
-                            FileObservation::Unreadable => Err("UNREACHABLE".into()),
-                        }
-                    },
-                ).map_err(|msg| match msg.as_str() {
-                    "CONFLICT" => GalleryBackendError::AlreadyExists("Conflict".into()),
-                    "UNREACHABLE" => GalleryBackendError::Unreachable("Drawings folder can't be reached".into()),
-                    _ => map_string_error(msg, name),
-                })?;
-            } else {
-                let mut bytes = Vec::new();
-                let mut w = FingerprintWriter::new(&mut bytes);
-                write(&mut w).map_err(|m| map_string_error(m, name))?;
-                w.flush().map_err(|e| map_io_error(e, name))?;
-                produced = Some(w.finish());
-                atomic_replace(path, &bytes).map_err(|m| map_string_error(m, name))?;
-            }
-        } else {
-            atomic_publish_no_replace(
-                path,
-                |buf| {
-                    let mut w = FingerprintWriter::new(buf);
-                    write(&mut w)?;
-                    w.flush().map_err(|e| e.to_string())?;
-                    produced = Some(w.finish());
-                    Ok(())
-                },
-                || Ok(()),
-            ).map_err(|e| map_publish_error(e, name))?;
-        }
+        let staged = StagedFile::write(dir, |buf| {
+            let mut w = FingerprintWriter::new(buf);
+            write(&mut w)?;
+            w.flush().map_err(|e| e.to_string())?;
+            produced = Some(w.finish());
+            Ok(())
+        })
+        .map_err(|err| map_publish_error(err, name, None))?;
         let fingerprint = produced.ok_or_else(|| GalleryBackendError::Io("Package writer produced no output".into()))?;
+        Ok(StagedStoreWrite::File(staged, fingerprint))
+    }
+
+    fn write_meta_for(path: &Path, name: &str, fingerprint: DestinationFingerprint) -> Result<StoreWriteMeta, GalleryBackendError> {
         let meta = fs::metadata(path).map_err(|e| map_io_error(e, name))?;
         Ok(StoreWriteMeta {
             fingerprint,
@@ -282,6 +258,28 @@ impl FsStore {
             bytes: meta.len(),
             local_path: Some(path.to_path_buf()),
             actual_rel_path: None,
+        })
+    }
+
+    fn has_icloud_placeholder(path: &Path) -> bool {
+        icloud_placeholder_path(path).is_some_and(|p| fs::symlink_metadata(p).is_ok())
+    }
+
+    fn commit_staged_sync(&self, path: &Path, rel_path: &str, no_replace: bool, staged: &mut StagedStoreWrite) -> Result<StoreWriteMeta, GalleryBackendError> {
+        if no_replace && Self::has_icloud_placeholder(path) {
+            return Err(GalleryBackendError::AlreadyExists(rel_path.to_owned()));
+        }
+        let StagedStoreWrite::File(file, fp) = staged else {
+            return Err(GalleryBackendError::Io("Staged file unavailable".into()));
+        };
+        file.publish(path, no_replace).map_err(|e| map_publish_error(e, rel_path, Some(fp)))?;
+        Self::write_meta_for(path, rel_path, fp.clone())
+    }
+
+    pub(crate) fn observe_sync(&self, folder: &FolderId, rel_path: &str, limit: Option<u64>) -> FileObservation {
+        self.resolve_path(folder, rel_path).map_or(FileObservation::Unreadable, |path| {
+            let cloud = self.probe_cloud_path(&path, None);
+            DestinationFingerprint::observe_path_with_cloud(&path, limit, cloud)
         })
     }
 
@@ -308,12 +306,56 @@ impl FsStore {
             AtomicPublishError::Other(ref msg) if msg == "ALREADY_EXISTS" => {
                 GalleryBackendError::AlreadyExists(name.to_owned())
             }
-            other => map_publish_error(other, name),
+            other => map_publish_error(other, name, None),
         })
     }
 }
 
+pub(crate) fn is_flatpak_single_file_dir(dir: &Path) -> bool {
+    use std::path::Component::{Normal, RootDir};
+    let parts: Vec<_> = dir.components().collect();
+    matches!(
+        parts.as_slice(),
+        [RootDir, Normal(r), Normal(u), Normal(uid), Normal(d), Normal(id)]
+            if *r == "run" && *u == "user" && *d == "doc" && !id.is_empty()
+            && uid.to_str().is_some_and(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))
+    )
+}
+
+impl SaveStore for FsStore {
+    fn existing_stems<'a>(&'a self, folder: &'a FolderId, rel_dir: &'a str) -> GalleryFuture<'a, Result<Vec<String>, GalleryBackendError>> {
+        ready(self.resolve_path(folder, rel_dir).and_then(|dir_path| {
+            if is_flatpak_single_file_dir(&dir_path) {
+                return Err(GalleryBackendError::CannotCreateBeside("Cannot create a second file here".into()));
+            }
+            let read_dir = match fs::read_dir(&dir_path) {
+                Ok(dir) => dir,
+                Err(err) if err.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
+                Err(err) if err.kind() == ErrorKind::PermissionDenied => return Err(GalleryBackendError::CannotCreateBeside(err.to_string())),
+                Err(err) => return Err(map_io_error(err, rel_dir)),
+            };
+            Ok(read_dir
+                .flatten()
+                .filter(|e| e.file_type().is_ok_and(|ft| ft.is_file()))
+                .filter_map(|e| e.file_name().into_string().ok())
+                .filter_map(|name| stem_from_name(&name))
+                .collect())
+        }))
+    }
+
+    fn commit_staged<'a>(&'a self, folder: &'a FolderId, rel_path: &'a str, no_replace: bool, staged: &'a mut StagedStoreWrite) -> GalleryFuture<'a, Result<StoreWriteMeta, GalleryBackendError>> {
+        ready(self.resolve_path(folder, rel_path).and_then(|path| self.commit_staged_sync(&path, rel_path, no_replace, staged)))
+    }
+
+    fn observe_file<'a>(&'a self, folder: &'a FolderId, rel_path: &'a str, limit: Option<u64>) -> GalleryFuture<'a, FileObservation> {
+        ready(self.observe_sync(folder, rel_path, limit))
+    }
+}
+
 impl GalleryStore for FsStore {
+    fn stage_write<'a>(&'a self, folder: &'a FolderId, rel_dir: &'a str, create_dir: bool, write: WriteFn<'a>) -> GalleryFuture<'a, Result<StagedStoreWrite, GalleryBackendError>> {
+        ready(self.resolve_path(folder, rel_dir).and_then(|dir| Self::stage_in_dir(&dir, rel_dir, create_dir, write)))
+    }
     fn folders(&self) -> Vec<StoreFolder> {
         self.roots().into_iter().map(|r| StoreFolder {
             id: r.id, role: r.role, kind: r.kind,
@@ -344,14 +386,6 @@ impl GalleryStore for FsStore {
                 modified_ms: metadata_modified_ms(&meta), bytes: meta.len(),
             })
         }))
-    }
-
-    fn write_new<'a>(&'a self, folder: &'a FolderId, rel_path: &'a str, write: WriteFn<'a>) -> GalleryFuture<'a, Result<StoreWriteMeta, GalleryBackendError>> {
-        ready(self.resolve_path(folder, rel_path).and_then(|p| Self::write_path(&p, rel_path, false, None, write)))
-    }
-
-    fn replace_checked<'a>(&'a self, folder: &'a FolderId, rel_path: &'a str, expected: Option<&'a DestinationFingerprint>, write: WriteFn<'a>) -> GalleryFuture<'a, Result<StoreWriteMeta, GalleryBackendError>> {
-        ready(self.resolve_path(folder, rel_path).and_then(|p| Self::write_path(&p, rel_path, true, expected, write)))
     }
 
     fn rename_no_replace<'a>(&'a self, folder: &'a FolderId, from_rel: &'a str, to_rel: &'a str) -> GalleryFuture<'a, Result<(), GalleryBackendError>> {
@@ -391,8 +425,8 @@ impl GalleryStore for FsStore {
         ready(self.resolve_path(folder, rel_path).map_or(CloudState::Local, |p| self.probe_cloud_path(&p, None)))
     }
 
-    fn observe_file<'a>(&'a self, folder: &'a FolderId, rel_path: &'a str, expected: Option<&'a DestinationFingerprint>) -> GalleryFuture<'a, FileObservation> {
-        ready(self.resolve_path(folder, rel_path).map_or(FileObservation::Unreadable, |p| observe_local_path(&p, expected)))
+    fn local_files(&self) -> LocalFiles {
+        LocalFiles::new(self.cloud_probe.clone(), self.download_starter.clone())
     }
 
     fn local_path(&self, folder: &FolderId, rel_path: &str) -> Option<PathBuf> {
@@ -428,13 +462,17 @@ impl GalleryStore for FsStore {
     ) -> GalleryFuture<'a, Result<(StoreWriteMeta, bool), GalleryBackendError>> {
         ready((|| {
             let dst = self.resolve_path(folder, rel_path)?;
+            if Self::has_icloud_placeholder(&dst) {
+                return Err(GalleryBackendError::AlreadyExists(rel_path.to_owned()));
+            }
             if let Some(parent) = dst.parent() {
                 fs::create_dir_all(parent).map_err(|e| map_io_error(e, rel_path))?;
             }
             match rename_no_replace(staged_path, &dst) {
                 Ok(()) => {
                     if let Some(parent) = dst.parent() {
-                        let _ = layer_core::atomic_file::sync_dir(parent);
+                        layer_core::atomic_file::sync_dir(parent)
+                            .map_err(|msg| map_string_error(msg, rel_path))?;
                     }
                 }
                 Err(err) if is_cross_device(&err) => {
@@ -564,24 +602,18 @@ fn metadata_modified_ns(meta: &fs::Metadata) -> u64 {
         .map_or(0, |d| d.as_nanos() as u64)
 }
 
-fn observe_local_path(path: &Path, expected: Option<&DestinationFingerprint>) -> FileObservation {
-    match fs::metadata(path) {
-        Ok(meta) if meta.is_file() => {
-            if let Some(fp) = expected && let Some(m) = DestinationFingerprint::observe_path(path, Some(fp)) {
-                return FileObservation::Present(m);
-            }
-            DestinationFingerprint::read_path(path).map_or(FileObservation::Unreadable, FileObservation::Present)
-        }
-        Ok(_) => FileObservation::Unreadable,
-        Err(err) if err.kind() == ErrorKind::NotFound => FileObservation::Missing,
-        Err(_) => FileObservation::Unreadable,
-    }
-}
-
-fn map_publish_error(error: AtomicPublishError, name: &str) -> GalleryBackendError {
+fn map_publish_error(
+    error: AtomicPublishError,
+    name: &str,
+    attempted: Option<&DestinationFingerprint>,
+) -> GalleryBackendError {
     match error {
         AtomicPublishError::AlreadyExists => GalleryBackendError::AlreadyExists(name.to_owned()),
         AtomicPublishError::Io(err) => map_io_error(err, name),
+        AtomicPublishError::SyncDir(detail) => match attempted {
+            Some(fp) => GalleryBackendError::Unverified { attempted: fp.clone(), detail },
+            None => map_string_error(detail, name),
+        },
         AtomicPublishError::Other(msg) => map_string_error(msg, name),
     }
 }

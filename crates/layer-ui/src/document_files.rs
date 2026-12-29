@@ -482,7 +482,7 @@ pub(super) struct DocumentFiles {
     closing_save: bool,
     pub(super) unpublished: bool,
     pub(super) destination: Option<super::session_recovery::DestinationFingerprint>,
-    pub(super) check_destination: bool,
+    pub(super) attempted_destination: Option<super::session_recovery::DestinationFingerprint>,
     pub(super) pending_modified_change: bool,
     replace_in_place: bool,
     replace_after: Option<bool>,
@@ -509,11 +509,11 @@ pub(super) struct DocumentFiles {
 }
 impl DocumentFiles {
     pub(super) fn session_state(&self,file:&DocumentFileState,camera:super::session_recovery::SessionCamera,[guides_hidden,guides_unsnapped]:[bool;2],active_guide:Option<super::session_recovery::SavedGuideChoice>)->super::session_recovery::SessionDocumentState {
-        let Self {startup:_,close_revision:_,saved_checkpoint,saved_rasters,captured_rasters:_,boundary:_,pinned:_,closing_save:_,unpublished,destination,last_export,pending_export:_,export_dialog:_,properties:_,import_prompt:_,source_dialog:_,color_dialog:_,saved_composite:_,psd_source_name:_,pending_import,pending_import_source,pending_import_mark_seen,import_report:_,check_destination:_,pending_modified_change:_,replace_in_place:_,replace_after:_,pending:_,close_after:_,pending_copy:_,cut:_,paste_center:_,host_error_copy:_}=self;
+        let Self {startup:_,close_revision:_,saved_checkpoint,saved_rasters,captured_rasters:_,boundary:_,pinned:_,closing_save:_,unpublished,destination,attempted_destination,last_export,pending_export:_,export_dialog:_,properties:_,import_prompt:_,source_dialog:_,color_dialog:_,saved_composite:_,psd_source_name:_,pending_import,pending_import_source,pending_import_mark_seen,import_report:_,pending_modified_change:_,replace_in_place:_,replace_after:_,pending:_,close_after:_,pending_copy:_,cut:_,paste_center:_,host_error_copy:_}=self;
         let DocumentFileState {epoch:_,drawing:_,revision:_,location,origin,export_uri:_,unsaved_name,modified:_,recovered,busy:_,close_ready:_,untitled:_}=file;
         let is_pending = matches!(origin, DocumentOrigin::GalleryPending);
         super::session_recovery::SessionDocumentState {camera,location:location.clone(),unsaved_name:unsaved_name.clone(),saved_checkpoint:*saved_checkpoint,
-            unpublished:*unpublished,recovered:*recovered,destination:destination.clone(),last_export:last_export.as_ref().map(super::session_recovery::detach_export),
+            unpublished:*unpublished || attempted_destination.is_some(),recovered:*recovered,destination:destination.clone(),last_export:last_export.as_ref().map(super::session_recovery::detach_export),
             saved_rasters:saved_rasters.persisted(),gallery:origin.is_gallery().then(||origin.clone()),
             pending_import:*pending_import && is_pending,
             pending_import_source:origin.is_gallery().then(||pending_import_source.clone()).flatten(),
@@ -678,6 +678,7 @@ impl<R: CanvasRenderer> UiSession<R> {
     }
     pub(super) fn files_modified(&mut self) -> bool {
         self.files.unpublished
+            || self.files.attempted_destination.is_some()
             || self.input_pending
             || self.engine.has_active_stroke()
             || self.engine.checkpoint() != self.files.saved_checkpoint
@@ -1399,6 +1400,17 @@ impl<R: CanvasRenderer> UiSession<R> {
         Ok(capture)
     }
 
+    pub fn release_project_save(&mut self, id: u32) -> Result<(), String> {
+        if !matches!(self.document_request(id)?, DocumentRequest::Save { .. }) {
+            return Err(FileFailure::InvalidSaveRequest.message(self.localization()));
+        }
+        if let Some(pending) = self.files.pending.as_mut() {
+            pending.1 = None;
+        }
+        self.files.captured_rasters = None;
+        Ok(())
+    }
+
     pub fn apply_lookup(&mut self, request:u32, resource: std::sync::Arc<layer_core::Lut3d>) -> Result<bool,String> {
         self.require_painting()?;
         let DocumentRequest::ImportLookup {target} = self.document_request(request)?.clone() else {return Err("Invalid lookup request".into());};
@@ -1515,7 +1527,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             self.state.document_file.location = Some(location);
             self.state.document_file.recovered = false;
             self.files.destination = None;
-            self.files.check_destination = false;
+            self.files.attempted_destination = None;
         }
         self.refresh_file_state();
         self.files.close_after &= success;
@@ -1581,7 +1593,8 @@ impl<R: CanvasRenderer> UiSession<R> {
     }
 
     pub fn has_unsaved_gallery_edits(&mut self) -> bool {
-        self.engine.checkpoint() != self.files.saved_checkpoint
+        self.files.attempted_destination.is_some()
+            || self.engine.checkpoint() != self.files.saved_checkpoint
             || self.files.saved_rasters.changed(self.engine.document())
     }
 
@@ -1630,7 +1643,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         }
         if let Some(fingerprint) = fingerprint {
             self.files.destination = Some(fingerprint);
-            self.files.check_destination = false;
+            self.files.attempted_destination = None;
         }
         self.refresh_file_state();
         self.refresh_document();
@@ -1662,7 +1675,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         }
         if let Some(fingerprint) = fingerprint {
             self.files.destination = Some(fingerprint);
-            self.files.check_destination = false;
+            self.files.attempted_destination = None;
         }
         self.refresh_document();
         self.refresh_commands();

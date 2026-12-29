@@ -111,9 +111,7 @@ async fn work(window: &mut dyn RecoverySession, owner: &OwnerSender, job: Job) {
         Job::Attempt(key, live) => match window.begin(&key).await {
             Ok(ticket) => {
                 let restored = window.restore(&ticket).await.map(|restored| restored.map(|restored| {
-                    let observed = restored.restore.state.location.as_ref()
-                        .filter(|location| super::requests::is_local_location(location))
-                        .and_then(|location| DestinationFingerprint::observe_path(&super::requests::location_path(location), restored.restore.state.destination.as_ref()));
+                    let observed = observe_restored_destination(&restored.restore.state);
                     (Box::new(restored), observed)
                 }));
                 send(Done::Restored(ticket, restored));
@@ -141,6 +139,15 @@ async fn work(window: &mut dyn RecoverySession, owner: &OwnerSender, job: Job) {
             window.stores().release_binding(binding);
             send(Done::Finished(closed));
         }
+    }
+}
+
+fn observe_restored_destination(state: &layer_ui::SessionDocumentState) -> Option<DestinationFingerprint> {
+    let location = state.location.as_ref().filter(|loc| super::requests::is_local_location(loc))?;
+    let expected = state.destination.as_ref()?;
+    match layer_host::gallery::LocalFiles::default().observe(&super::requests::location_path(location), Some(expected.bytes.saturating_add(1))) {
+        layer_ui::FileObservation::Present(fp) => Some(fp),
+        _ => None,
     }
 }
 
