@@ -16,7 +16,7 @@ pub use composed::{
     GlassPunch, MAX_ELEVATED_LAYERS, PresentChrome, RequestFeedback, chrome_coverage,
     chrome_coverage_range, classify_glass, classify_glass_into, glass_path_triangles,
 };
-pub use compositor::{CompositorDriver, LayerRenderOutput, PassTarget, UiRenderer};
+pub use compositor::{CompositorDriver, LayerRenderOutput, PassTarget, UiRenderer, shape_param};
 pub use icons::IconSet;
 pub use pipeline_host::{CompiledPipeline, DevicePipelineCompiler, PendingPipeline, PipelineCompiler, PipelineHost};
 pub use custom::{

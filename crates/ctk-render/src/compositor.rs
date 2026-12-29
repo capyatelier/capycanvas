@@ -356,7 +356,7 @@ struct PendingCustomBake {
     bake_index: u32,
 }
 
-fn shape_param(shape: ShapeKind) -> f32 {
+pub const fn shape_param(shape: ShapeKind) -> f32 {
     match shape {
         ShapeKind::Squircle => 0.0,
         ShapeKind::Circle => 1.0,
@@ -395,20 +395,6 @@ struct ShadowPatchEntry {
     last_used_frame: u64,
 }
 
-pub(crate) const fn normalize_clip_shape(shape: ShapeKind) -> ShapeKind {
-    match shape {
-        ShapeKind::Superellipse => ShapeKind::Superellipse,
-        ShapeKind::Squircle | ShapeKind::Circle => ShapeKind::Squircle,
-    }
-}
-
-pub(crate) const fn clip_shape_code(shape: ShapeKind) -> u32 {
-    match shape {
-        ShapeKind::Superellipse => 2,
-        ShapeKind::Squircle | ShapeKind::Circle => 0,
-    }
-}
-
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct ShaderClip {
     pub(crate) rect: [f32; 4],
@@ -424,7 +410,7 @@ impl ShaderClip {
     };
 
     pub(crate) const fn shape_code(self) -> u32 {
-        clip_shape_code(self.shape)
+        shape_param(self.shape) as u32
     }
 
     pub(crate) const fn shape_vec(self) -> [u32; 4] {
@@ -499,7 +485,7 @@ impl ResolvedClip {
             Self::Rounded(rect, radii, shape, _) => Some(ShaderClip {
                 rect,
                 radii,
-                shape: normalize_clip_shape(shape),
+                shape,
             }),
         }
     }
@@ -556,7 +542,6 @@ pub(crate) fn resolve_scene_clips(
                 };
                 let r = radii.scale(scale).clamped(cr.width, cr.height).0;
                 let is_int = is_int_rect(cr);
-                let shape = normalize_clip_shape(shape);
                 let safe_inner = curve.and_then(|c| hollow_interior_rect(cr, r, 0.0, shape, c, 1.0, 1.0));
                 CachedClip { rect: cr, radii: r, shape, is_int, safe_inner }
             });
@@ -1155,7 +1140,7 @@ impl UiRenderer {
             ResolvedClip::Culled => return,
             ResolvedClip::Unclipped => (ShaderClip::UNCLIPPED, [0.0; 4]),
             ResolvedClip::Aabb(aabb) => (ShaderClip::UNCLIPPED, aabb),
-            ResolvedClip::Rounded(rect, radii, shape, _) => (ShaderClip { rect, radii, shape: normalize_clip_shape(shape) }, [0.0; 4]),
+            ResolvedClip::Rounded(rect, radii, shape, _) => (ShaderClip { rect, radii, shape }, [0.0; 4]),
         };
         if let Some(clip) = overlap {
             aabb_clip = if aabb_clip[2] > aabb_clip[0] {
@@ -1408,7 +1393,7 @@ impl UiRenderer {
             ResolvedClip::Culled => return true,
             ResolvedClip::Unclipped => (ShaderClip::UNCLIPPED, None),
             ResolvedClip::Aabb(aabb) => (ShaderClip::UNCLIPPED, Some(aabb)),
-            ResolvedClip::Rounded(rect, radii, shape, _) => (ShaderClip { rect, radii, shape: normalize_clip_shape(shape) }, None),
+            ResolvedClip::Rounded(rect, radii, shape, _) => (ShaderClip { rect, radii, shape }, None),
         };
 
         let inv = 1.0 / SHADOW_ATLAS_SIZE as f32;
@@ -2338,7 +2323,7 @@ impl UiRenderer {
                     }
                     let _ = self.pipelines.ensure_lazy(device, LazyKind::ShadowSdf);
                     let sc = match resolved_clip {
-                        ResolvedClip::Rounded(rect, radii, shape, _) => ShaderClip { rect, radii, shape: normalize_clip_shape(shape) },
+                        ResolvedClip::Rounded(rect, radii, shape, _) => ShaderClip { rect, radii, shape },
                         _ => ShaderClip::UNCLIPPED,
                     };
                     let (cutout_rect, cutout_radii, cutout_shape) = match cutout {

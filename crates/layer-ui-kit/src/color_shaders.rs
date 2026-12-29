@@ -804,10 +804,6 @@ impl<const N: usize> NodeBatch<N> {
     }
 }
 
-fn custom_clip_shape_code(shape: ctk_scene::ShapeKind) -> f32 {
-    if shape == ctk_scene::ShapeKind::Superellipse { 2.0 } else { 0.0 }
-}
-
 #[derive(Default)]
 pub struct ColorControlNode {
     pipelines: CustomPipelineSlot,
@@ -848,7 +844,7 @@ impl ColorControlNode {
             p[8], p[9], p[10], p[11],
             cr[0], cr[1], cr[2], cr[3],
             rd[0], rd[1], rd[2], rd[3],
-            custom_clip_shape_code(spec.clip_shape), 0.0, 0.0, 0.0,
+            ctk_render::shape_param(spec.clip_shape), 0.0, 0.0, 0.0,
             kind_id as f32, spec.opacity, 0.0, 0.0,
         ]
     }
@@ -1007,7 +1003,7 @@ impl GradientBarNode {
             radii[0], radii[1], radii[2], radii[3],
             cr[0], cr[1], cr[2], cr[3],
             rd[0], rd[1], rd[2], rd[3],
-            custom_clip_shape_code(spec.clip_shape), 0.0, 0.0, 0.0,
+            ctk_render::shape_param(spec.clip_shape), 0.0, 0.0, 0.0,
         ]
     }
 }

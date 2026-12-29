@@ -560,6 +560,9 @@ fn clip_cov(clip_p: vec2<f32>, packed: vec3<u32>, enabled: bool, clip_shape: u32
         case SHAPE_SUPERELLIPSE: {
             return clamp(0.5 - local_shape_sdf(clip_p, half, vec4<f32>(0.0), SHAPE_SUPERELLIPSE), 0.0, 1.0);
         }
+        case SHAPE_CIRCLE: {
+            return clamp(0.5 - local_shape_sdf(clip_p, half, radii, SHAPE_CIRCLE), 0.0, 1.0);
+        }
         default: {
             return clamp(0.5 - local_shape_sdf(clip_p, half, radii, SHAPE_SQUIRCLE), 0.0, 1.0);
         }

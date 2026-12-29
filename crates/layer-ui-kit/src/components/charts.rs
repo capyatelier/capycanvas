@@ -1503,13 +1503,12 @@ fn paint_dial_marker<T, O>(
     radius: f32,
 ) {
     let r = circle_rect(center[0], center[1], radius);
-    let radii = Radii::uniform(radius);
     ctx.declare(r)
-        .radii(radii)
+        .circle()
         .stroke(theme.palette.dial_marker_ring, MARKER_OUTER_WIDTH, 0.0, StrokeAlign::Center)
         .finish();
     ctx.declare(r)
-        .radii(radii)
+        .circle()
         .stroke(theme.palette.marker_inner_ring, MARKER_INNER_WIDTH, 0.0, StrokeAlign::Center)
         .finish();
 }
@@ -2117,17 +2116,15 @@ pub fn paint_proof_dial<T, O>(
     let center = [ox + geom.field.center[0], oy + geom.field.center[1]];
     let disc_r = geom.field.disc_radius();
     let disc = circle_rect(center[0], center[1], disc_r);
-    let disc_radii = Radii::uniform(disc_r);
     if spec.texture_ready {
-        ctx.with_clip(disc, disc_radii, |ctx| {
+        ctx.with_shaped_clip(disc, Radii::uniform(disc_r), ShapeKind::Circle, |ctx| {
             ctx.declare(disc)
                 .image(spec.texture_id, [0.0, 0.0, 1.0, 1.0], Color::WHITE)
                 .finish();
         });
     } else {
         ctx.declare(disc)
-            .shape(ShapeKind::Circle)
-            .radius(disc_r)
+            .circle()
             .fill(c.surface_subtle)
             .border(Border::new(c.border, 1.0))
             .finish();

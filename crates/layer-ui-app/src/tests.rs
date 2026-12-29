@@ -2406,13 +2406,18 @@ fn proof_dial_renders_cached_texture_and_dispatches_optimistic_dial_actions() {
     Arc::make_mut(&mut snap0.settings).preview_sdr = true;
     host.update_snapshot(Arc::new(snap0), 0);
     let built = host.build_scene([1600.0, 1000.0], 1.0, Some(true), 0);
-    assert!(built.scene.display_list.commands.iter().any(|c| matches!(
-        c,
-        DrawCmd::Image {
-            texture_id,
-            ..
-        } if *texture_id == crate::TextureNamespace::ProofDial.texture_base()
-    )));
+    let (tones, clip) = built.scene.display_list.commands.iter().find_map(|c| match c {
+        DrawCmd::Image { texture_id, rect, clip: Some(clip), .. } if *texture_id == crate::TextureNamespace::ProofDial.texture_base() => Some((*rect, *clip)),
+        _ => None,
+    }).expect("the dial shows its tones");
+    let (_, radii, shape) = built.scene.clips.resolved_shaped(clip, &built.scene.transforms).unwrap();
+    assert_eq!((radii, shape), (ctk_scene::Radii::uniform(tones.width * 0.5), ctk_scene::ShapeKind::Circle), "the tones fill a circle");
+    let dial = ctk_scene::Rect::from_array(host.target_arr(TargetQuery::ProofDial).expect("proof:dial"));
+    let handles: Vec<_> = built.scene.display_list.commands.iter().filter_map(|c| match c {
+        DrawCmd::StrokeQuad { rect, shape, .. } if dial.contains([rect.x + rect.width * 0.5, rect.y + rect.height * 0.5]) => Some(*shape),
+        _ => None,
+    }).collect();
+    assert_eq!(handles, [ctk_scene::ShapeKind::Circle; 6], "three round handles, each with two rings");
 
     let dial = host.target_arr(TargetQuery::ProofDial).expect("proof:dial");
     let center = [dial[0] + dial[2] * 0.5, dial[1] + dial[3] * 0.5];

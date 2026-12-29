@@ -5233,7 +5233,7 @@ fn classify_glass_emits_superellipse_mask_for_superellipse_glass_panel() {
 }
 
 #[test]
-fn resolve_cached_clip_encodes_explicit_clip_shape_and_preserves_squircle_for_circle() {
+fn resolve_cached_clip_encodes_explicit_clip_shape() {
     let mut clips = ClipTree::new();
     let super_clip = clips.push(ClipNode {
         parent: None,
@@ -5295,13 +5295,14 @@ fn resolve_cached_clip_encodes_explicit_clip_shape_and_preserves_squircle_for_ci
     let resolved_ci = crate::compositor::resolve_cached_clip(&cached, Some(circle_clip), corner_item);
     let sc_sq = resolved_sq.to_shader_clip().expect("squircle shader clip");
     let sc_ci = resolved_ci.to_shader_clip().expect("circle shader clip");
-    assert_eq!(sc_sq, sc_ci);
+    assert_eq!((sc_ci.rect, sc_ci.radii, sc_ci.shape, sc_ci.shape_vec()), (sc_sq.rect, sc_sq.radii, ShapeKind::Circle, [1, 0, 0, 0]));
     assert_eq!(sc_sq.shape, ShapeKind::Squircle);
     assert_eq!(sc_sq.shape_code(), 0);
     assert_eq!(sc_sq.shape_vec(), [0, 0, 0, 0]);
     assert_eq!(sc_sq.radii, [24.0; 4]);
     assert!(sc_sq.radii.iter().all(|r| *r >= 0.0));
-    assert_eq!(cached[squircle_clip.index()].unwrap().safe_inner, cached[circle_clip.index()].unwrap().safe_inner);
+    let safe_area = |id: ctk_scene::ClipId| { let [x0, y0, x1, y1] = cached[id.index()].unwrap().safe_inner.unwrap(); (x1 - x0) * (y1 - y0) };
+    assert!(safe_area(circle_clip) < safe_area(squircle_clip));
 
     let cls = crate::classify_glass(&tx, [600, 600]);
     assert_eq!(cls.masks[0].clip_rect, [40.0, 60.0, 400.0, 400.0]);
@@ -5310,7 +5311,7 @@ fn resolve_cached_clip_encodes_explicit_clip_shape_and_preserves_squircle_for_ci
     assert_eq!(cls.masks[1].clip_radii, [24.0; 4]);
     assert_eq!(cls.masks[1].clip_shape, ShapeKind::Squircle);
     assert_eq!(cls.masks[2].clip_radii, [24.0; 4]);
-    assert_eq!(cls.masks[2].clip_shape, ShapeKind::Squircle);
+    assert_eq!(cls.masks[2].clip_shape, ShapeKind::Circle);
 }
 
 #[test]
@@ -5471,6 +5472,29 @@ fn rounded_clip_at_2_75_leaves_corner_clear_and_keeps_safe_interior_conservative
 
     assert_eq!(render_clipped(Rect::new(0.0, 0.0, 200.0, 200.0)), [0, 0, 0, 0], "200x200 quad under radius-60 n=2.75 clip must leave (12.5, 12.5) clear");
     assert_eq!(render_clipped(Rect::new(11.0, 11.0, 178.0, 178.0)), [0, 0, 0, 0], "178x178 quad inside n=4 safe interior must still be clipped at n=2.75");
+}
+
+#[test]
+fn a_circle_clip_cuts_the_same_circle_the_circle_shape_draws() {
+    let (device, queue) = headless_device();
+    let (extent, circle) = ([128, 128], Rect::new(16.0, 16.0, 96.0, 96.0));
+    let render = |shape: ShapeKind, clip: Option<ShapeKind>| {
+        let (tex, view) = create_target(&device, extent);
+        let renderer = UiRenderer::new(&device, &queue, wgpu::TextureFormat::Rgba8Unorm, SurfaceColorSpace::Srgb, None);
+        let mut clips = ClipTree::new();
+        let clip = clip.map(|shape| clips.push(ClipNode { parent: None, rect: circle, radii: Radii::uniform(48.0), shape, transform: TransformId::ROOT }));
+        let mut list = DisplayList::new(Size::new(128.0, 128.0), 1.0);
+        list.push(DrawCmd::QuadSdf {
+            rect: circle, radii: if clip.is_some() { Radii::ZERO } else { Radii::uniform(48.0) }, shape, fill: [1.0; 4],
+            border_color: [0.0; 4], border_width: 0.0, transform: TransformId::ROOT, clip, effect: EffectId::ROOT,
+        });
+        CompositorDriver::new(&device, &queue, renderer).render(&device, &queue, &view, extent, 0, Some(&empty_tx(list, clips)));
+        readback_rgba8(&device, &queue, &tex, extent)
+    };
+    let differs = |a: &[u8], b: &[u8]| a.iter().zip(b).map(|(a, b)| a.abs_diff(*b)).max().unwrap();
+    let drawn = render(ShapeKind::Circle, None);
+    assert!(differs(&drawn, &render(ShapeKind::Squircle, Some(ShapeKind::Circle))) <= 2);
+    assert!(differs(&drawn, &render(ShapeKind::Squircle, Some(ShapeKind::Squircle))) > 200, "a squircle clip reaches further into the corners");
 }
 
 #[test]
