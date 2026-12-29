@@ -5730,3 +5730,18 @@ fn classic_second_color_mix_has_no_control_and_survives_edits_resets_and_copies(
     s.dispatch(UiAction::BrushSettings { action: A::SetType { brush_type: BrushType::Ink } }).unwrap();
     assert!(!colors(&s).classic_second_color_mix);
 }
+
+#[test]
+fn an_eraser_goes_back_to_ink_after_a_stamp_setting_changed() {
+    use crate::{BrushSettingsAction as A, BrushType};
+    for back in [A::SetType { brush_type: BrushType::Ink }, A::ResetSetting { id: "brush_type".into() }] {
+        let mut s = open_brush_settings(DefaultBrushPreset::Eraser);
+        let ink = s.engine.configured_brush().clone();
+        edit_brush(&mut s, A::SetType { brush_type: BrushType::Stamp });
+        s.dispatch(UiAction::SetToolSetting { id: "spacing".into(), value: 0.7 }).unwrap();
+        assert_eq!(BrushType::of(s.engine.configured_brush()), Some(BrushType::Stamp));
+        edit_brush(&mut s, back.clone());
+        assert_eq!(s.engine.configured_brush(), &ink, "{back:?}");
+        assert!(!s.state.brush_settings.as_ref().unwrap().has_changes, "{back:?}");
+    }
+}

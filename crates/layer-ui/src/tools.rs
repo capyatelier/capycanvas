@@ -1651,19 +1651,24 @@ impl ToolMemory {
             self.colors.remove(&id);
         }
     }
-    pub(crate) fn set_brush_type(&mut self, id: u32, brush_type: crate::BrushType) -> Result<(), String> {
-        let base_defaults = self.defaults(id)?;
-        let Some(default_type) = crate::BrushType::of(&base_defaults) else {
-            return Err("This tool cannot change brush type".into());
-        };
-        let before = self.brush_types.get(&id).copied();
-        if brush_type == default_type {
+    fn settle_type(&mut self, id: u32, brush_type: crate::BrushType) -> Result<(), String> {
+        self.brush_types.insert(id, brush_type);
+        let fits = |tools: &Self| Ok::<_, String>(crate::BrushType::of(&tools.defaults(id)?) == Some(brush_type));
+        if fits(self)? {
             self.brush_types.remove(&id);
-        } else {
-            self.brush_types.insert(id, brush_type);
+            if !fits(self)? { self.brush_types.insert(id, brush_type); }
         }
+        Ok(())
+    }
+    pub(crate) fn set_brush_type(&mut self, id: u32, brush_type: crate::BrushType) -> Result<(), String> {
+        if crate::BrushType::of(&self.defaults(id)?).is_none() {
+            return Err("This tool cannot change brush type".into());
+        }
+        let before = self.brush_types.get(&id).copied();
+        self.settle_type(id, brush_type)?;
         let target = self.type_defaults(id)?;
         self.prune_for_type(id, &target);
+        self.settle_type(id, brush_type)?;
         if self.brush_types.get(&id).copied() != before {
             self.bump_brush_generation(id);
             self.reconcile_remembered();
@@ -1672,10 +1677,11 @@ impl ToolMemory {
         Ok(())
     }
     pub(crate) fn reset_brush_type(&mut self, id: u32) -> Result<bool, String> {
-        let removed = self.brush_types.remove(&id).is_some();
+        let removed = self.brush_types.contains_key(&id);
         if removed {
             let target = self.defaults(id)?;
             self.prune_for_type(id, &target);
+            self.settle_type(id, crate::BrushType::of(&target).ok_or("This tool cannot change brush type")?)?;
             self.bump_brush_generation(id);
             self.reconcile_remembered();
             self.refresh_compiled_curves(id);
