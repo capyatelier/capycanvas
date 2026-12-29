@@ -1628,7 +1628,7 @@ impl Settings {
                             &localizer.text(MessageId::SETTINGS_CURSOR_SHAPE),
                             "",
                             PreferenceKind::Choice {
-                                presentation: ChoicePresentation::Dropdown,
+                                presentation: ChoicePresentation::IconDropdown,
                                 options: CursorShape::CHOICES.iter().map(|&shape| cursor_label(shape, localizer)).collect(),
                                 icons: CursorShape::CHOICES.iter().map(|shape| shape.icon().into()).collect(),
                                 selected: CursorShape::CHOICES.iter().position(|&shape| shape == self.cursor_shape).unwrap() as u32,
@@ -1639,7 +1639,7 @@ impl Settings {
                             &localizer.text(MessageId::SETTINGS_BRUSH_OUTLINE),
                             "",
                             PreferenceKind::Choice {
-                                presentation: ChoicePresentation::Dropdown,
+                                presentation: ChoicePresentation::IconDropdown,
                                 options: crate::BrushOutline::CHOICES.iter().map(|&outline| outline_label(outline, localizer)).collect(),
                                 icons: crate::BrushOutline::CHOICES.iter().map(|outline| outline.icon().into()).collect(),
                                 selected: crate::BrushOutline::CHOICES.iter().position(|&outline| outline == self.brush_outline).unwrap() as u32,
@@ -3503,11 +3503,16 @@ mod copy_tests {
                 assert_eq!(row.title, title);
                 assert!(row.description.is_empty());
                 let PreferenceKind::Choice { presentation, options, icons: row_icons, selected: row_selected } = row.kind else { panic!("{id:?}") };
-                assert_eq!(presentation, ChoicePresentation::Dropdown);
+                assert_eq!(presentation, ChoicePresentation::IconDropdown);
                 assert_eq!((options, row_icons, row_selected), (labels.iter().map(|label| label.to_string()).collect(), icons.iter().map(|icon| icon.to_string()).collect(), selected));
                 assert!(settings.edit(id, PreferenceValue::Bool(false), platform).is_err());
                 assert!(settings.edit(id, PreferenceValue::Choice(labels.len() as u32), platform).is_err());
                 assert!(!settings.field(id, platform).unwrap().reset.unwrap().enabled);
+            }
+            for row in settings.pages(platform).into_iter().flat_map(|page| page.groups).flat_map(|group| group.rows) {
+                if let PreferenceKind::Choice { presentation: ChoicePresentation::Dropdown, icons, .. } = row.kind {
+                    assert!(icons.is_empty(), "{:?} has icons that its list never shows", row.id);
+                }
             }
             for (index, shape) in CursorShape::CHOICES.into_iter().enumerate() {
                 settings.edit(PreferenceId::Cursor, PreferenceValue::Choice(index as u32), platform).unwrap();

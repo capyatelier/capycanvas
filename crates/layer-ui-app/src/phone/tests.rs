@@ -21031,6 +21031,30 @@ fn opened_setting(page: layer_ui::SettingsPage, id: layer_ui::PreferenceId, setu
     })
 }
 
+fn assert_icon_list(place: &str, scene: &ctk_scene::SceneTransaction, snap: &UiSnapshot, names: &[String], icon: impl Fn(usize) -> &'static str, chosen: usize) {
+    let selection = layer_ui_kit::CapyTheme::from_palette(&snap.settings.palette_for(layer_ui::Theme::Light), false).palette.selection.0;
+    let rows = menu_rows(scene, names);
+    for (index, row) in rows.iter().enumerate() {
+        assert_eq!(row.icons, [format!("layer-{}-symbolic", icon(index))], "{place}: {}", names[index]);
+        assert_eq!(row.fill.map(|(fill, _)| fill), (index == chosen).then_some(selection), "{place}: {}", names[index]);
+        assert_eq!(row.name_x, rows[0].name_x, "{place}: {} starts where the other names do", names[index]);
+    }
+}
+
+#[test]
+fn the_cursor_shape_and_brush_outline_lists_draw_their_icons_and_fill_the_chosen_row() {
+    use layer_ui::{BrushOutline, CursorShape, PreferenceAction, PreferenceId, PreferenceValue, SettingsPage};
+    let shapes = ["Automatic", "None", "Cross", "Triangle", "Dot", "Single-pixel dot", "Sight", "Tool"];
+    let outlines = ["Always", "Hide while painting", "Never"];
+    for (id, names, icons, chosen) in [(PreferenceId::Cursor, shapes.as_slice(), CursorShape::CHOICES.map(CursorShape::icon).to_vec(), 5),
+        (PreferenceId::BrushOutline, &outlines, BrushOutline::CHOICES.map(BrushOutline::icon).to_vec(), 2)] {
+        let pick = UiAction::Preferences { action: PreferenceAction::Edit { id, value: PreferenceValue::Choice(chosen as u32) } };
+        let h = opened_setting(SettingsPage::Input, id, [pick]);
+        let names: Vec<_> = names.iter().map(|name| name.to_string()).collect();
+        assert_icon_list(&format!("{id:?}"), &h.host.menu_scene(Some(false), 1.0).unwrap(), &h.snap, &names, |index| icons[index], chosen);
+    }
+}
+
 #[test]
 fn every_finger_tool_list_draws_its_icons_and_fills_the_chosen_row() {
     use layer_ui::{FingerDrawing, HeaderAction, HeaderItem, HeaderZone, MessageId, PreferenceId, SettingsPage};
@@ -21053,16 +21077,9 @@ fn every_finger_tool_list_draws_its_icons_and_fills_the_chosen_row() {
     phone.host.set_focused_a11y_node_keyboard(Some(PhoneMenuPart::Row([0, chosen]).node()));
     let page = phone.frame().scene;
 
-    for (place, names, scene, settings) in [("tile", &with_more, &tile.host.menu_scene(Some(false), 1.0).unwrap(), &tile.snap.settings),
-        ("settings", &tools, &setting.host.menu_scene(Some(false), 1.0).unwrap(), &setting.snap.settings), ("phone", &with_more, &page, &phone.snap.settings)] {
-        let selection = layer_ui_kit::CapyTheme::from_palette(&settings.palette_for(layer_ui::Theme::Light), false).palette.selection.0;
-        let rows = menu_rows(scene, names);
-        for (index, row) in rows.iter().enumerate() {
-            let icon = format!("layer-{}-symbolic", FingerDrawing::ALL.get(index).map_or("settings", |mode| mode.icon()));
-            assert_eq!(row.icons, [icon], "{place}: {}", names[index]);
-            assert_eq!(row.fill.map(|(fill, _)| fill), (index == chosen).then_some(selection), "{place}: {}", names[index]);
-            assert_eq!(row.name_x, rows[0].name_x, "{place}: {} starts where the other names do", names[index]);
-        }
+    for (place, names, scene, snap) in [("tile", &with_more, &tile.host.menu_scene(Some(false), 1.0).unwrap(), &tile.snap),
+        ("settings", &tools, &setting.host.menu_scene(Some(false), 1.0).unwrap(), &setting.snap), ("phone", &with_more, &page, &phone.snap)] {
+        assert_icon_list(place, scene, snap, names, |index| FingerDrawing::ALL.get(index).map_or("settings", |mode| mode.icon()), chosen);
     }
     let row = menu_rows(&page, &with_more)[chosen].fill.unwrap().1;
     assert!(page.display_list.commands.iter().any(|cmd| matches!(cmd, DrawCmd::StrokeQuad { .. }) && {
@@ -21072,7 +21089,7 @@ fn every_finger_tool_list_draws_its_icons_and_fills_the_chosen_row() {
 }
 
 #[test]
-fn tool_group_menus_and_the_cursor_shape_list_draw_no_icons() {
+fn tool_group_menus_and_the_color_theme_list_draw_no_icons() {
     use layer_ui::{PreferenceId, SettingsPage, ToolSlotId};
     let group = opened_menu([], |h| {
         let layout = h.host.latest_layout();
@@ -21080,9 +21097,10 @@ fn tool_group_menus_and_the_cursor_shape_list_draw_no_icons() {
             Some((Panel::Toolbar, crate::panels::PanelPart::ToolbarTile { control: ToolbarControl::ToolSlot { slot: ToolSlotId::Operation }, .. }))).then_some(*rect)).unwrap();
         h.host.secondary_click(PhoneHarness::center(rect), h.now + MS);
     });
-    let cursor = opened_setting(SettingsPage::Input, PreferenceId::Cursor, []);
-    for (h, names) in [(group, ["Transform", "Move", "Edit points", "Crop"]), (cursor, ["Automatic", "None", "Cross", "Triangle"])] {
-        let rows = menu_rows(&h.host.menu_scene(Some(false), 1.0).unwrap(), &names.map(str::to_owned));
+    let theme = opened_setting(SettingsPage::Appearance, PreferenceId::Theme, []);
+    for (h, names) in [(group, ["Transform", "Move", "Edit points", "Crop"].as_slice()), (theme, &["System", "Light", "Dark"])] {
+        let names: Vec<_> = names.iter().map(|name| name.to_string()).collect();
+        let rows = menu_rows(&h.host.menu_scene(Some(false), 1.0).unwrap(), &names);
         assert_eq!(rows.iter().flat_map(|row| &row.icons).collect::<Vec<_>>(), ["layer-check-symbolic"]);
         assert!(rows.iter().all(|row| row.fill.is_none() && row.name_x == rows[0].name_x));
     }
