@@ -82,6 +82,7 @@ async fn claim(opening: &mut Opening) -> Result<(Window, SessionManifest, BTreeS
         match SessionManifest::read_index(&window.store).await {
             Ok(Some(saved)) if !saved.drawings.is_empty() => adopted.push((key, window, saved)),
             Ok(saved) => { spare.get_or_insert((key, window, saved.unwrap_or_default())); }
+            Err(_) if window.store.is_set_aside().await == Ok(true) => {}
             Err(error) => {
                 if !transient.load(Ordering::Relaxed) && let Err(failure) = window.store.set_aside().await {
                     opening.unreadable.push(Notice { path: Window::location(&key), error: failure });

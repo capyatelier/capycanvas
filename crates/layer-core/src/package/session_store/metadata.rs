@@ -17,12 +17,13 @@ impl MetadataStore {
         if Generation::new(generation.id,&bytes)!=*generation {return Err("Saved session metadata checksum failed".into());}Ok(bytes)
     }
     pub async fn read(&self)->Result<Option<Vec<u8>>,String> {
-        if io::marker(&*self.io,".damaged").await? {return Ok(None);}
+        if self.is_set_aside().await? {return Err("The saved list was set aside".into());}
         let Some(published)=self.published().await? else {return Ok(None);};
         self.generation(&published.head.current).await.map(Some)
     }
+    pub async fn is_set_aside(&self)->Result<bool,String> {io::marker(&*self.io,".damaged").await}
     pub async fn set_aside(&self)->Result<(),String> {
-        if io::marker(&*self.io,".damaged").await? {return Ok(());}
+        if self.is_set_aside().await? {return Ok(());}
         io::create(&*self.io,".damaged",b"",&AtomicBool::new(false)).await
     }
     pub async fn publish(&self,bytes:&[u8])->Result<(),String> {
@@ -70,7 +71,7 @@ mod tests {
         std::fs::remove_dir_all(root).unwrap();
     }
     #[test]
-    fn a_set_aside_index_reads_as_absent_and_keeps_its_bytes() {
+    fn a_set_aside_index_is_never_taken_for_an_absent_one_and_keeps_its_bytes() {
         let root=std::env::temp_dir().join(format!("capy-metadata-{}",PortableId::random()));
         let io=Arc::new(crate::package::store_io::NativeTransport::new(root.clone()));
         let store=MetadataStore::new(io.clone(),1024);
@@ -78,8 +79,11 @@ mod tests {
             store.publish(b"index").await.unwrap();
             let name=format!("generations/{}.json",head::read(&*io).await.unwrap().unwrap().head.current.id);
             let file=io.open(&name,FileAccess::Write).await.unwrap();file.write_at(0,b"broken").await.unwrap();file.flush().await.unwrap();
-            assert!(store.read().await.is_err());
-            for _ in 0..3 {store.set_aside().await.unwrap();assert_eq!(store.read().await.unwrap(),None);}
+            assert!(store.read().await.is_err() && !store.is_set_aside().await.unwrap());
+            for _ in 0..3 {
+                store.set_aside().await.unwrap();assert!(store.is_set_aside().await.unwrap());
+                assert!(store.read().await.is_err() && store.publish(b"next").await.is_err());
+            }
             name
         });
         assert_eq!(std::fs::read(root.join(name)).unwrap(),b"broken");

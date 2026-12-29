@@ -1596,3 +1596,25 @@ fn a_drawing_its_window_still_lists_survives_a_failed_close_and_the_sweep_of_the
     assert_eq!(sweep(), 0);
     std::fs::remove_dir_all(root).unwrap();
 }
+
+#[test]
+fn a_set_aside_web_window_list_stops_the_sweep_that_would_delete_its_drawings() {
+    let root = scratch("set-aside-web");
+    let drawings = root.join("drawings");
+    copy_tree(&compat("1.1.0").join("drawing-a"), &drawings.join("named"));
+    retiring(&drawings.join("named"));
+    let claim = async |name: &str| Ok(Some(Arc::new(NativeTransport::new(root.join(name))) as Arc<dyn FileTransport>));
+    let window = MetadataStore::new(pollster::block_on(claim("windows/one")).unwrap().unwrap(), 1 << 20);
+    let list = SessionManifest::default().reconcile(vec![SessionDrawing { id: 1, key: "named".into() }], 1, false).unwrap();
+    pollster::block_on(list.publish_index(&window)).unwrap();
+    for generation in std::fs::read_dir(root.join("windows/one/generations")).unwrap() { std::fs::write(generation.unwrap().path(), b"damaged").unwrap(); }
+    let sweep = || {
+        let (_held, named) = pollster::block_on(saved_names(async || Ok(vec!["one".to_owned()]), claim))?;
+        Ok::<_, String>(pollster::block_on(collect_unreferenced_stores(&drawings, &named, &AtomicBool::new(false))))
+    };
+    assert!(sweep().is_err());
+    pollster::block_on(window.set_aside()).unwrap();
+    assert!(sweep().is_err(), "nobody knows any more which drawings the list named");
+    assert!(has_head(&drawings.join("named")));
+    std::fs::remove_dir_all(root).unwrap();
+}

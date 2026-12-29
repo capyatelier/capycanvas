@@ -84,6 +84,7 @@ async fn destination_generation(record:&ImportRecord,listed:bool)->Result<Option
 async fn stage_drawing(record:&ImportRecord,source:&SessionManifest,roots:&mut std::collections::BTreeSet<String>)->Result<Option<(MetadataStore,SessionManifest)>,String> {
     let Some(io)=store_transport::transport(&format!("windows/{}",record.window)).await? else {return Ok(None);};
     let window=MetadataStore::new(io,1024*1024);
+    if window.is_set_aside().await? {return Ok(None);}
     let id=source.drawings.iter().find(|drawing|drawing.key==record.source.key).ok_or("Missing imported drawing membership")?.id;
     let bindings=[(id,record.drawing.clone())].into_iter().collect();
     let previous=SessionManifest::read_index(&window).await?.unwrap_or_default();
