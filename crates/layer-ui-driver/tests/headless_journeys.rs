@@ -1345,16 +1345,14 @@ fn unique_workspaces_dir(tag: &str) -> std::path::PathBuf {
 
 #[test]
 fn window_close_keeps_drawings_without_prompt_and_persists_workspace() {
-    let workspaces_dir = unique_workspaces_dir("close-keep-drawings");
-    let headless = HeadlessApp::launch(
-        HeadlessAppConfig::default()
-            .with_initial_size([1280, 820])
-            .with_workspaces_dir(workspaces_dir.clone()),
-    )
-    .expect("launch headless app");
-    headless
-        .wait_ready(Duration::from_secs(30))
-        .expect("ready");
+    let directory = unique_workspaces_dir("close-keep-drawings");
+    let roots = layer_ui_owner::StorageRoots::within(&directory);
+    let config = || HeadlessAppConfig::default()
+        .with_initial_size([1280, 820])
+        .with_workspaces_dir(roots.workspaces())
+        .with_storage_roots(roots.clone());
+    let headless = HeadlessApp::launch(config()).expect("launch headless app");
+    let layers = headless.open_new_drawing_from_gallery(Duration::from_secs(30)).expect("ready").layer_labels.len();
 
     let before_visible = headless
         .app()
@@ -1431,15 +1429,15 @@ fn window_close_keeps_drawings_without_prompt_and_persists_workspace() {
     assert!(pending_close_confirm(&closed_snap.host.requests).is_none());
     headless.close();
 
-    let reopened = HeadlessApp::launch(
-        HeadlessAppConfig::default()
-            .with_initial_size([1280, 820])
-            .with_workspaces_dir(workspaces_dir.clone()),
-    )
-    .expect("relaunch headless app");
-    reopened
-        .wait_ready(Duration::from_secs(30))
-        .expect("relaunch ready");
+    let reopened = HeadlessApp::launch(config()).expect("relaunch headless app");
+    assert!(
+        reopened.wait_until(Duration::from_secs(30), || {
+            reopened.advance_frame();
+            reopened.app().query_owner().is_ok_and(|q| q.layer_labels.len() == layers + 1)
+        }),
+        "the added layer is there after a relaunch"
+    );
+    reopened.wait_gallery_ready(Duration::from_secs(30)).expect("relaunch ready");
     let reloaded_visible = reopened
         .app()
         .shared
@@ -1465,7 +1463,7 @@ fn window_close_keeps_drawings_without_prompt_and_persists_workspace() {
         "AccessKit window close did not finish shared session close"
     );
     reopened.close();
-    let _ = std::fs::remove_dir_all(&workspaces_dir);
+    let _ = std::fs::remove_dir_all(&directory);
 
     assert_eq!(
         reloaded_visible, desired_visible,
@@ -2503,11 +2501,11 @@ fn per_drawing_close_keeps_window_open_and_queues_window_close_during_prompt() {
         "window close during active prompt must wait until prompt resolves"
     );
 
-    let cancel_rect = headless
+    let discard_rect = headless
         .app()
-        .target_rect(TargetQuery::CloseConfirm(CloseDecision::Cancel))
-        .expect("close-confirm:cancel");
-    headless.pointer_click(rect_center(cancel_rect));
+        .target_rect(TargetQuery::CloseConfirm(CloseDecision::Discard))
+        .expect("close-confirm:discard");
+    headless.pointer_click(rect_center(discard_rect));
     headless.sync_shell();
     assert!(
         headless.wait_until(Duration::from_secs(15), || !headless.app().is_open()),
@@ -10115,20 +10113,11 @@ fn readings_walk_all_seven_jobs_in_light_dark_vertical_and_phones() {
                     }
                 }
             }
-            if dark > 20 { return true; }
-            std::thread::sleep(Duration::from_millis(25));
-            false
+            dark > 20
         }), "expected text ink drawn on canvas");
     };
     let save_shot = |headless: &HeadlessApp, name: &str| {
-        let app = headless.app();
-        for _ in 0..24 {
-            std::thread::sleep(Duration::from_millis(25));
-            headless.advance_ms(16);
-            app.query_owner().unwrap();
-            app.sync_ui();
-        }
-        headless.wait_settled(Duration::from_secs(20)).unwrap();
+        pump(headless, 24);
         if let Some(shots) = &shots { write_window_png(headless, &shots.join(format!("{name}.png"))); }
     };
     let reading_view = |headless: &HeadlessApp| {
