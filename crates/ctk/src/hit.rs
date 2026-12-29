@@ -219,6 +219,15 @@ impl<T> HitRegistry<T> {
         self.targets.len()
     }
 
+    pub(crate) fn truncate(&mut self, len: usize) {
+        self.regions.truncate(len);
+        self.cursors.truncate(len);
+        self.scroll_viewports.truncate(len);
+        self.targeting.truncate(len);
+        self.targets.truncate(len);
+        self.parents.truncate(len);
+    }
+
     pub(crate) fn transform_range(&mut self, range: std::ops::Range<usize>, translation: [f32; 2], scale: f32) {
         self.regions.transform_range(range, translation, scale);
     }

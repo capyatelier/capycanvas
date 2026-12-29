@@ -1260,25 +1260,26 @@ impl<I: Copy + Eq + Hash> Form<'_, I> {
         for (index, (block, slot)) in self.blocks.iter().zip(&layout.slots).enumerate() {
             let shift = rows.as_ref().map_or(0.0, |rows| rows.offset(index));
             let area = slot.area.translate(rect.x, rect.y);
-            if area.intersect(visible).is_empty()
+            let block_visible = !(area.intersect(visible).is_empty()
                 && area.translate(0.0, shift).intersect(visible).is_empty()
-                && !block.has_focused_field(ctx.focused_node())
-            {
+                && !block.has_focused_field(ctx.focused_node()));
+            if !block_visible && ctx.active_scroll().is_none() && !ctx.declares_a11y() {
                 continue;
             }
-            let list_row = rows.as_ref().map(|rows| rows.row(index, area));
+            let list_row = block_visible.then(|| rows.as_ref().map(|rows| rows.row(index, area))).flatten();
             let row = list_row.map(|row| {
                 let motion = row_motion.expect("row motion matches animated rows");
                 let key = hash_key((motion.list, block.key(index)));
                 row.begin_with(ctx, |ctx, offset| (motion.transform)(ctx, key, offset))
             });
-            if slot.separator && !list_row.is_some_and(|row| row.is_hidden()) {
+            if block_visible && slot.separator && !list_row.is_some_and(|row| row.is_hidden()) {
                 let card = layout.cards[slot.card.unwrap_or_default()];
                 ctx.declare(Rect::new(rect.x + card.x, area.y - 1.0, card.width, 1.0)).fill(c.card_shade).finish();
             }
-            let fade_outer = binding.top_fade && !matches!(block, FormBlock::List { .. } | FormBlock::Well { .. });
+            let fade_outer = block_visible && binding.top_fade && !matches!(block, FormBlock::List { .. } | FormBlock::Well { .. });
             let fade_alpha = if fade_outer { scroll_top_fade_opacity(area.translate(0.0, shift), binding.clip, ctx.scroll_y()) } else { 1.0 };
-            let mut paint_block = |ctx: &mut PaintCtx<'_, LocalHit, O>| match block {
+            let cell_visible = if block_visible { visible } else { Rect::ZERO };
+            let paint_block = |ctx: &mut PaintCtx<'_, LocalHit, O>, binding: &mut FormBinding<'_, O, I>| match block {
                 FormBlock::Heading("") | FormBlock::Break => {}
                 FormBlock::Flat(row) => self.paint_row(ctx, theme, &m.flat(), row, None, area, Radii::ZERO, binding, false),
                 FormBlock::TypeFooter(footer) => paint_brush_type_footer(ctx, theme, area, footer, binding, false),
@@ -1452,13 +1453,15 @@ impl<I: Copy + Eq + Hash> Form<'_, I> {
                         let h = m.nav_entry_height(ctx, theme, entry, area.width);
                         let cell = Rect::new(area.x, top, area.width, h);
                         top += h + m.f.nav_row_gap;
-                        let state = bind_control(ctx, binding, FormPart { item: *id, target: FormTarget::Option(index) }, cell, entry.enabled,
-                            MountedFocus::Button, |r| choice_node(Role::Tab, entry, r));
-                        if binding.top_fade {
-                            with_scroll_top_fade(ctx, cell, binding.clip, scroll_y, |ctx| paint_nav_entry(ctx, theme, &m, entry, cell, state));
-                        } else {
-                            paint_nav_entry(ctx, theme, &m, entry, cell, state);
-                        }
+                        paint_visible(ctx, binding, cell, cell_visible, |ctx, binding| {
+                            let state = bind_control(ctx, binding, FormPart { item: *id, target: FormTarget::Option(index) }, cell, entry.enabled,
+                                MountedFocus::Button, |r| choice_node(Role::Tab, entry, r));
+                            if binding.top_fade {
+                                with_scroll_top_fade(ctx, cell, binding.clip, scroll_y, |ctx| paint_nav_entry(ctx, theme, &m, entry, cell, state));
+                            } else {
+                                paint_nav_entry(ctx, theme, &m, entry, cell, state);
+                            }
+                        });
                     }
                 }
                 FormBlock::Setting(setting) => {
@@ -1486,18 +1489,18 @@ impl<I: Copy + Eq + Hash> Form<'_, I> {
                 }
                 FormBlock::Number(num) => paint_number_row(ctx, theme, &m, num, area, binding),
                 FormBlock::More { id, label, set, open, tooltip } => paint_more_row(ctx, theme, &m, MoreRow { id: *id, label, set, open: *open, tooltip }, area, binding),
-                FormBlock::Checks { id, entries } => paint_entry_rows(ctx, theme, &m, binding, *id, entries, area, slot.edges, Trailing::Check),
-                FormBlock::Choices { id, entries } => paint_entry_rows(ctx, theme, &m, binding, *id, entries, area, slot.edges, Trailing::Reserve(0.0)),
-                FormBlock::Links { id, entries } => paint_entry_rows(ctx, theme, &m, binding, *id, entries, area, slot.edges, Trailing::Next),
-                FormBlock::Destinations { id, entries } => paint_entry_rows(ctx, theme, &m, binding, *id, entries, area, slot.edges, Trailing::Open),
+                FormBlock::Checks { id, entries } => paint_entry_rows(ctx, theme, &m, binding, *id, entries, area, slot.edges, cell_visible, Trailing::Check),
+                FormBlock::Choices { id, entries } => paint_entry_rows(ctx, theme, &m, binding, *id, entries, area, slot.edges, cell_visible, Trailing::Reserve(0.0)),
+                FormBlock::Links { id, entries } => paint_entry_rows(ctx, theme, &m, binding, *id, entries, area, slot.edges, cell_visible, Trailing::Next),
+                FormBlock::Destinations { id, entries } => paint_entry_rows(ctx, theme, &m, binding, *id, entries, area, slot.edges, cell_visible, Trailing::Open),
                 FormBlock::QuickMenus { id, list } => paint_boxed_rows(
-                    ctx, theme, &m, binding, *id, list.menus.len(), area, slot.edges, true,
+                    ctx, theme, &m, binding, *id, list.menus.len(), area, slot.edges, cell_visible,
                     |ctx, i| quick_menu_row_height(ctx, theme, list, &list.menus[i], area.width),
                     |_| true,
                     |i, r| labeled_node(Role::Button, "", list.menus[i].accessible_label(list.opens_with, list.not_set), Some(r)),
                     |ctx, i, cell, state, boxed| paint_quick_menu_row(ctx, theme, list, &list.menus[i], cell, state, boxed),
                 ),
-                FormBlock::Picks { id, entries } => paint_entry_rows(ctx, theme, &m, binding, *id, entries, area, slot.edges, Trailing::Mark),
+                FormBlock::Picks { id, entries } => paint_entry_rows(ctx, theme, &m, binding, *id, entries, area, slot.edges, cell_visible, Trailing::Mark),
                 FormBlock::Ordered { id, rows, drag } => {
                     let om = Metrics { pad: m.f.ordered_pad, ..m };
                     let mut top = area.y;
@@ -1510,70 +1513,73 @@ impl<I: Copy + Eq + Hash> Form<'_, I> {
                     }
                     for (index, row) in rows.iter().enumerate() {
                         let cell = Rect::new(area.x, top, area.width, m.ordered_height(&row.entry));
-                        if !m.panel && index > 0 {
-                            ctx.declare(Rect::new(cell.x, cell.y, cell.width, m.list.separator)).fill(c.card_shade).finish();
-                        }
                         top = cell.max_y();
                         cells.push(cell);
-                        let part = |target| FormPart { item: *id, target };
-                        let state = bind_control(ctx, binding, part(FormTarget::Option(index)), cell, row.entry.enabled,
-                            MountedFocus::Button, |r| choice_node(Role::ListItem, &row.entry, r));
-                        let (grip_width, slot_gap) = (m.f.grip_width, m.f.slot_gap);
-                        let action_width = row.action.map_or(0.0, |(label, _)| {
-                            theme.button_natural_width(m.action(), ctx.tone, |style| ctx.measure_text(label, style, None).width.ceil())
-                        });
-                        let reserve = if row.grip { grip_width + slot_gap } else { 0.0 }
-                            + if row.toggle.is_some() { m.control + slot_gap } else { 0.0 }
-                            + if action_width > 0.0 { action_width + slot_gap } else { 0.0 };
-                        let source_opacity = if drag.is_some_and(|drag| drag.from == index) { m.f.drag_source_opacity } else { 1.0 };
-                        ctx.with_opacity(source_opacity, |ctx| {
-                            match &row.editor {
-                                Some(editor) => {
-                                    paint_entry(ctx, theme, &om, &FormEntry { label: "", detail: "", ..row.entry }, cell, state, Trailing::Reserve(reserve), None);
-                                    let input = Rect::new(cell.x + om.pad, cell.y + (cell.height - m.control) * 0.5, (cell.width - om.pad * 2.0 - reserve).max(m.control), m.control);
-                                    paint_field(ctx, theme, binding, FormField { item: editor.id, field: editor.field, name: row.entry.label, invalid: editor.invalid, readout: None }, FieldSlot { placeholder: "", rect: input, enabled: true, class: m.input(), frame: None });
+                        let mut state = Interaction::default();
+                        paint_visible(ctx, binding, cell, cell_visible, |ctx, binding| {
+                            if !m.panel && index > 0 {
+                                ctx.declare(Rect::new(cell.x, cell.y, cell.width, m.list.separator)).fill(c.card_shade).finish();
+                            }
+                            let part = |target| FormPart { item: *id, target };
+                            state = bind_control(ctx, binding, part(FormTarget::Option(index)), cell, row.entry.enabled,
+                                MountedFocus::Button, |r| choice_node(Role::ListItem, &row.entry, r));
+                            let (grip_width, slot_gap) = (m.f.grip_width, m.f.slot_gap);
+                            let action_width = row.action.map_or(0.0, |(label, _)| {
+                                theme.button_natural_width(m.action(), ctx.tone, |style| ctx.measure_text(label, style, None).width.ceil())
+                            });
+                            let reserve = if row.grip { grip_width + slot_gap } else { 0.0 }
+                                + if row.toggle.is_some() { m.control + slot_gap } else { 0.0 }
+                                + if action_width > 0.0 { action_width + slot_gap } else { 0.0 };
+                            let source_opacity = if drag.is_some_and(|drag| drag.from == index) { m.f.drag_source_opacity } else { 1.0 };
+                            ctx.with_opacity(source_opacity, |ctx| {
+                                match &row.editor {
+                                    Some(editor) => {
+                                        paint_entry(ctx, theme, &om, &FormEntry { label: "", detail: "", ..row.entry }, cell, state, Trailing::Reserve(reserve), None);
+                                        let input = Rect::new(cell.x + om.pad, cell.y + (cell.height - m.control) * 0.5, (cell.width - om.pad * 2.0 - reserve).max(m.control), m.control);
+                                        paint_field(ctx, theme, binding, FormField { item: editor.id, field: editor.field, name: row.entry.label, invalid: editor.invalid, readout: None }, FieldSlot { placeholder: "", rect: input, enabled: true, class: m.input(), frame: None });
+                                    }
+                                    None => paint_entry(ctx, theme, &om, &row.entry, cell, state, Trailing::Reserve(reserve), None),
                                 }
-                                None => paint_entry(ctx, theme, &om, &row.entry, cell, state, Trailing::Reserve(reserve), None),
+                            });
+                            let mut right = cell.max_x() - om.pad;
+                            let mut slot = |width: f32| {
+                                right -= width;
+                                let r = Rect::new(right, cell.y + (cell.height - m.control) * 0.5, width, m.control);
+                                right -= slot_gap;
+                                r
+                            };
+                            if row.grip {
+                                let r = slot(grip_width);
+                                let (hit, node) = (binding.bind)(part(FormTarget::Grip(index)), "");
+                                let cursor = ctk::CursorRole::Handle { lifted: drag.is_some() }.icon();
+                                MountedControl { hit, spec: MountedFocus::Button.control(node, cursor), shape: MountedHitShape::Rect }
+                                    .bind(ctx, binding.owner, r, binding.clip);
+                                if ctx.declares_a11y() {
+                                    ctx.a11y_owned_scrolled(Some(binding.parent), node, binding.owner, r, binding.clip, || labeled_node(Role::Button, "", row.entry.label, Some(r)));
+                                }
+                                paint_reorder_grip(ctx, theme, r);
+                            }
+                            if let Some(toggle) = &row.toggle {
+                                let r = slot(m.control);
+                                let state = bind_control(ctx, binding, part(FormTarget::Toggle(index)), r, toggle.enabled, MountedFocus::Button, |r| {
+                                    let role = if toggle.on.is_some() { Role::Switch } else { Role::Button };
+                                    let mut node = labeled_node(role, "", toggle.label, Some(r));
+                                    if let Some(on) = toggle.on { node.set_toggled(toggled(on)); }
+                                    node
+                                });
+                                Button::new(CapyButton::Ghost, r).icon(toggle.icon).state(state.with(Interaction::SELECTED, toggle.on == Some(true))).paint(ctx, theme);
+                            }
+                            if let Some((label, enabled)) = row.action {
+                                let r = slot(action_width);
+                                let state = bind_control(ctx, binding, part(FormTarget::Action(index)), r, enabled, MountedFocus::Button, |r| {
+                                    let mut node = labeled_node(Role::Button, "", label, Some(r));
+                                    set_click_enabled(&mut node, enabled);
+                                    node
+                                });
+                                Button::new(m.action(), r).label(label).state(state).paint(ctx, theme);
                             }
                         });
                         states.push(state);
-                        let mut right = cell.max_x() - om.pad;
-                        let mut slot = |width: f32| {
-                            right -= width;
-                            let r = Rect::new(right, cell.y + (cell.height - m.control) * 0.5, width, m.control);
-                            right -= slot_gap;
-                            r
-                        };
-                        if row.grip {
-                            let r = slot(grip_width);
-                            let (hit, node) = (binding.bind)(part(FormTarget::Grip(index)), "");
-                            let cursor = ctk::CursorRole::Handle { lifted: drag.is_some() }.icon();
-                            MountedControl { hit, spec: MountedFocus::Button.control(node, cursor), shape: MountedHitShape::Rect }
-                                .bind(ctx, binding.owner, r, binding.clip);
-                            if ctx.declares_a11y() {
-                                ctx.a11y_owned_scrolled(Some(binding.parent), node, binding.owner, r, binding.clip, || labeled_node(Role::Button, "", row.entry.label, Some(r)));
-                            }
-                            paint_reorder_grip(ctx, theme, r);
-                        }
-                        if let Some(toggle) = &row.toggle {
-                            let r = slot(m.control);
-                            let state = bind_control(ctx, binding, part(FormTarget::Toggle(index)), r, toggle.enabled, MountedFocus::Button, |r| {
-                                let role = if toggle.on.is_some() { Role::Switch } else { Role::Button };
-                                let mut node = labeled_node(role, "", toggle.label, Some(r));
-                                if let Some(on) = toggle.on { node.set_toggled(toggled(on)); }
-                                node
-                            });
-                            Button::new(CapyButton::Ghost, r).icon(toggle.icon).state(state.with(Interaction::SELECTED, toggle.on == Some(true))).paint(ctx, theme);
-                        }
-                        if let Some((label, enabled)) = row.action {
-                            let r = slot(action_width);
-                            let state = bind_control(ctx, binding, part(FormTarget::Action(index)), r, enabled, MountedFocus::Button, |r| {
-                                let mut node = labeled_node(Role::Button, "", label, Some(r));
-                                set_click_enabled(&mut node, enabled);
-                                node
-                            });
-                            Button::new(m.action(), r).label(label).state(state).paint(ctx, theme);
-                        }
                     }
                     if let Some((drag, row, cell, state)) = drag.and_then(|drag| Some((drag, rows.get(drag.from)?, cells.get(drag.from)?, *states.get(drag.from)?))) {
                         let edge = cells.get(drag.to).map_or(area.y + area.height, |cell| cell.y);
@@ -1584,7 +1590,7 @@ impl<I: Copy + Eq + Hash> Form<'_, I> {
                         });
                     }
                 }
-                FormBlock::Chips { id, entries } => paint_chips(ctx, theme, &m, binding, *id, (area, 0.0), m.chips(ctx, theme, entries, area.width)),
+                FormBlock::Chips { id, entries } => paint_chips(ctx, theme, &m, binding, *id, (area, 0.0), cell_visible, m.chips(ctx, theme, entries, area.width)),
                 FormBlock::Strip { id, entries } => {
                     let mut cells = m.chips(ctx, theme, entries, f32::INFINITY);
                     let pill_h = cells.first().map_or(0.0, |(cell, _)| cell.height);
@@ -1598,23 +1604,25 @@ impl<I: Copy + Eq + Hash> Form<'_, I> {
                     let selected = cells.iter().find(|(_, entry)| entry.selected).map(|(cell, _)| (cell.x - pill_h, cell.width + 2.0 * pill_h));
                     match binding.strip.as_mut().map(|begin| begin(ctx, row, content, selected)) {
                         Some(scroll) => {
-                            paint_chips(ctx, theme, &m, binding, *id, (area, strip_h), cells);
+                            paint_chips(ctx, theme, &m, binding, *id, (area, strip_h), Rect::ZERO, cells);
                             ctx.end_scroll(scroll);
                         }
-                        None => ctx.with_clip(row, Radii::ZERO, |ctx| paint_chips(ctx, theme, &m, binding, *id, (area, strip_h), cells)),
+                        None => ctx.with_clip(row, Radii::ZERO, |ctx| paint_chips(ctx, theme, &m, binding, *id, (area, strip_h), Rect::ZERO, cells)),
                     }
                 }
                 FormBlock::Tiles { id, entries, size: TileSize::Icon } => {
                     for ((index, entry), cell) in entries.iter().enumerate().zip(m.icon_tiles(area, entries.len())) {
-                        let state = bind_control(ctx, binding, FormPart { item: *id, target: FormTarget::Option(index) }, cell, entry.enabled,
-                            MountedFocus::Button, |r| choice_node(Role::RadioButton, entry, r));
-                        Button::new(CapyButton::ImageChoice, cell).state(state.with(Interaction::SELECTED, entry.selected)).paint(ctx, theme);
-                        if let Some(icon) = entry.icon {
-                            let size = m.f.icon_tile[1];
-                            let r = Rect::new(cell.x + (cell.width - size) * 0.5, cell.y + (cell.height - size) * 0.5, size, size);
-                            let ink = if entry.enabled { m.ink } else { m.muted };
-                            ctx.declare(r).icon_id(ctk_scene::IconId::intern(icon), ink, Some(size)).finish();
-                        }
+                        paint_visible(ctx, binding, cell, cell_visible, |ctx, binding| {
+                            let state = bind_control(ctx, binding, FormPart { item: *id, target: FormTarget::Option(index) }, cell, entry.enabled,
+                                MountedFocus::Button, |r| choice_node(Role::RadioButton, entry, r));
+                            Button::new(CapyButton::ImageChoice, cell).state(state.with(Interaction::SELECTED, entry.selected)).paint(ctx, theme);
+                            if let Some(icon) = entry.icon {
+                                let size = m.f.icon_tile[1];
+                                let r = Rect::new(cell.x + (cell.width - size) * 0.5, cell.y + (cell.height - size) * 0.5, size, size);
+                                let ink = if entry.enabled { m.ink } else { m.muted };
+                                ctx.declare(r).icon_id(ctk_scene::IconId::intern(icon), ink, Some(size)).finish();
+                            }
+                        });
                     }
                 }
                 FormBlock::Library(library) => paint_library(ctx, theme, &m, library, area, binding),
@@ -1624,95 +1632,88 @@ impl<I: Copy + Eq + Hash> Form<'_, I> {
                     ctx.hit(area, (binding.bind)(FormPart { item: *id, target: FormTarget::Row }, "").0);
                     let badge_style = TypeStyle { weight: 600.0, ..m.detail };
                     for ((index, entry), cell) in entries.iter().enumerate().zip(cells.iter().copied()).take(shown) {
-                        let cell_visible = !cell.intersect(visible).is_empty();
-                        if !cell_visible && !ctx.declares_a11y() { continue; }
-                        let is_action = entry.action;
-                        if cell_visible && entry.image.is_none()
-                            && let Some(key) = entry.image_key
-                            && let Some(missing) = binding.missing_images.as_deref_mut()
-                        {
-                            missing.push(key);
-                        }
-                        let state = bind_tipped_control(ctx, binding, FormPart { item: *id, target: FormTarget::Option(index) }, cell, entry.enabled,
-                            MountedFocus::Button, entry.label, |r| {
-                                if is_action {
-                                    labeled_node(Role::Button, "", entry.label, Some(r))
-                                } else if *multi_select {
-                                    let mut node = check_node(entry, r);
-                                    node.set_selected(entry.selected);
-                                    node
-                                } else {
-                                    choice_node(Role::RadioButton, entry, r)
-                                }
-                            });
-                        if !cell_visible { continue; }
-                        let paint_tile_cell = |ctx: &mut PaintCtx<'_, LocalHit, O>| {
-                            let ring = if !is_action && (entry.selected || state.is_focus_visible()) { Border::new(c.accent, m.f.tile_ring) } else { Border::NONE };
-                            let fill = ctk::ButtonCatalog::button_style(theme, CapyButton::Standard, ctx.tone, state).fill;
-                            ctx.declare(cell).radii(Radii::uniform(m.f.well_radius)).fill(fill).border(ring).finish();
-                            let fade = |ink: Color| if entry.enabled { ink } else { ink.with_alpha(ink.0[3] * m.f.disabled_opacity) };
-                            if let Some(icon) = entry.icon.filter(|_| entry.image.is_none()) {
-                                let size = theme.metrics.icon.md;
-                                let r = Rect::new(cell.x + ((cell.width - size) * 0.5).round(), cell.y + ((cell.height - size) * 0.5).round(), size, size);
-                                ctx.declare(r).icon_id(ctk_scene::IconId::intern(icon), fade(m.ink), Some(size)).finish();
-                            } else if let Some(texture) = entry.image {
-                                let image = cell.inset(ctk_scene::Edges::all(m.f.well_tile[2]));
-                                let ink = if entry.mask { c.brush_ink } else { Color::WHITE };
-                                ctx.declare(image).radii(Radii::uniform(theme.metrics.radius.xs)).image(texture, [0.0, 0.0, 1.0, 1.0], fade(ink)).finish();
-                                if let Some(icon) = entry.icon {
-                                    let size = theme.metrics.icon.sm;
-                                    let badge = Rect::new(image.x, image.max_y() - size, size, size);
-                                    ctx.declare(badge).radii(Radii::uniform(theme.metrics.radius.xs)).fill(c.panel_opaque).finish();
-                                    ctx.declare(badge).icon_id(ctk_scene::IconId::intern(icon), fade(m.ink), Some(size)).finish();
-                                }
+                        paint_visible(ctx, binding, cell, cell_visible, |ctx, binding| {
+                            let is_action = entry.action;
+                            if entry.image.is_none()
+                                && let Some(key) = entry.image_key
+                                && let Some(missing) = binding.missing_images.as_deref_mut()
+                            {
+                                missing.push(key);
                             }
-                            if let Some(order) = orders.get(index).copied().flatten() {
-                                let label = (order + 1).to_string();
-                                let [my, mx] = m.f.tip_order_margin;
-                                let tw = ctx.measure_text(&label, badge_style, None).width.ceil();
-                                let bw = (tw + 6.0).max(16.0);
-                                let bh = badge_style.line_height.max(14.0);
-                                let badge = Rect::new(cell.max_x() - bw - mx, cell.y + my, bw, bh);
-                                ctx.declare(badge).radii(Radii::uniform(bh * 0.5)).fill(c.accent).finish();
-                                ctx.declare(badge).text(label.as_str(), badge_style, Color::WHITE, TextAlign::Center).max_lines(Some(1)).finish();
+                            let state = bind_tipped_control(ctx, binding, FormPart { item: *id, target: FormTarget::Option(index) }, cell, entry.enabled,
+                                MountedFocus::Button, entry.label, |r| {
+                                    if is_action {
+                                        labeled_node(Role::Button, "", entry.label, Some(r))
+                                    } else if *multi_select {
+                                        let mut node = check_node(entry, r);
+                                        node.set_selected(entry.selected);
+                                        node
+                                    } else {
+                                        choice_node(Role::RadioButton, entry, r)
+                                    }
+                                });
+                            let paint_tile_cell = |ctx: &mut PaintCtx<'_, LocalHit, O>| {
+                                let ring = if !is_action && (entry.selected || state.is_focus_visible()) { Border::new(c.accent, m.f.tile_ring) } else { Border::NONE };
+                                let fill = ctk::ButtonCatalog::button_style(theme, CapyButton::Standard, ctx.tone, state).fill;
+                                ctx.declare(cell).radii(Radii::uniform(m.f.well_radius)).fill(fill).border(ring).finish();
+                                let fade = |ink: Color| if entry.enabled { ink } else { ink.with_alpha(ink.0[3] * m.f.disabled_opacity) };
+                                if let Some(icon) = entry.icon.filter(|_| entry.image.is_none()) {
+                                    let size = theme.metrics.icon.md;
+                                    let r = Rect::new(cell.x + ((cell.width - size) * 0.5).round(), cell.y + ((cell.height - size) * 0.5).round(), size, size);
+                                    ctx.declare(r).icon_id(ctk_scene::IconId::intern(icon), fade(m.ink), Some(size)).finish();
+                                } else if let Some(texture) = entry.image {
+                                    let image = cell.inset(ctk_scene::Edges::all(m.f.well_tile[2]));
+                                    let ink = if entry.mask { c.brush_ink } else { Color::WHITE };
+                                    ctx.declare(image).radii(Radii::uniform(theme.metrics.radius.xs)).image(texture, [0.0, 0.0, 1.0, 1.0], fade(ink)).finish();
+                                    if let Some(icon) = entry.icon {
+                                        let size = theme.metrics.icon.sm;
+                                        let badge = Rect::new(image.x, image.max_y() - size, size, size);
+                                        ctx.declare(badge).radii(Radii::uniform(theme.metrics.radius.xs)).fill(c.panel_opaque).finish();
+                                        ctx.declare(badge).icon_id(ctk_scene::IconId::intern(icon), fade(m.ink), Some(size)).finish();
+                                    }
+                                }
+                                if let Some(order) = orders.get(index).copied().flatten() {
+                                    let label = (order + 1).to_string();
+                                    let [my, mx] = m.f.tip_order_margin;
+                                    let tw = ctx.measure_text(&label, badge_style, None).width.ceil();
+                                    let bw = (tw + 6.0).max(16.0);
+                                    let bh = badge_style.line_height.max(14.0);
+                                    let badge = Rect::new(cell.max_x() - bw - mx, cell.y + my, bw, bh);
+                                    ctx.declare(badge).radii(Radii::uniform(bh * 0.5)).fill(c.accent).finish();
+                                    ctx.declare(badge).text(label.as_str(), badge_style, Color::WHITE, TextAlign::Center).max_lines(Some(1)).finish();
+                                }
+                            };
+                            if binding.top_fade {
+                                with_scroll_top_fade(ctx, cell, binding.clip, ctx.scroll_y(), paint_tile_cell);
+                            } else {
+                                paint_tile_cell(ctx);
                             }
-                        };
-                        if binding.top_fade {
-                            with_scroll_top_fade(ctx, cell, binding.clip, ctx.scroll_y(), paint_tile_cell);
-                        } else {
-                            paint_tile_cell(ctx);
-                        }
+                        });
                     }
                     if chosen > 0 && let Some(&cell) = cells.last() {
-                        let state = bind_tipped_control(ctx, binding, FormPart { item: *id, target: FormTarget::Activate }, cell, true,
-                            MountedFocus::Button, more, |r| labeled_node(Role::Button, "", *more, Some(r)));
-                        Button::new(CapyButton::Standard, cell).state(state).paint(ctx, theme);
-                        paint_menu_label(ctx, theme, &chosen.to_string(), cell, state);
+                        paint_visible(ctx, binding, cell, cell_visible, |ctx, binding| {
+                            let state = bind_tipped_control(ctx, binding, FormPart { item: *id, target: FormTarget::Activate }, cell, true,
+                                MountedFocus::Button, more, |r| labeled_node(Role::Button, "", *more, Some(r)));
+                            Button::new(CapyButton::Standard, cell).state(state).paint(ctx, theme);
+                            paint_menu_label(ctx, theme, &chosen.to_string(), cell, state);
+                        });
                     }
                 }
                 FormBlock::Tiles { id, entries, size } => {
                     let grid = m.tile_grid(area.width, size.min_width());
-                    let range = if ctx.declares_a11y() {
-                        0..entries.len()
-                    } else {
-                        grid.visible_cells(entries.len(), (visible.y - area.y).max(0.0), visible.height)
-                    };
-                    for index in range {
-                        let entry = &entries[index];
+                    for (index, entry) in entries.iter().enumerate() {
                         let cell = grid.cell(area.width, index).translate(area.x, area.y);
-                        let cell_visible = !cell.intersect(visible).is_empty();
-                        if !cell_visible && !ctx.declares_a11y() { continue; }
-                        if cell_visible && entry.image.is_none()
-                            && let Some(key) = entry.image_key
-                            && let Some(missing) = binding.missing_images.as_deref_mut()
-                        {
-                            missing.push(key);
-                        }
-                        let state = bind_control(ctx, binding, FormPart { item: *id, target: FormTarget::Option(index) }, cell, entry.enabled,
-                            MountedFocus::Button, |r| choice_node(Role::RadioButton, entry, r));
-                        if cell_visible {
+                        paint_visible(ctx, binding, cell, cell_visible, |ctx, binding| {
+                            if entry.image.is_none()
+                                && let Some(key) = entry.image_key
+                                && let Some(missing) = binding.missing_images.as_deref_mut()
+                            {
+                                missing.push(key);
+                            }
+                            let state = bind_control(ctx, binding, FormPart { item: *id, target: FormTarget::Option(index) }, cell, entry.enabled,
+                                MountedFocus::Button, |r| choice_node(Role::RadioButton, entry, r));
                             paint_tile(ctx, theme, &m, entry, cell, state, *size);
-                        }
+                        });
                     }
                 }
                 FormBlock::Comparison { labels, textures, aspect } => {
@@ -1754,18 +1755,22 @@ impl<I: Copy + Eq + Hash> Form<'_, I> {
                             let top = if suffix { area.y + ((area.height - size) * 0.5).round() } else { area.y + row as f32 * (size + m.f.swatch_gap) };
                             Rect::new(left + column as f32 * (size + m.f.swatch_gap), top, size, size)
                         } else { m.chip(area, index) };
-                        let state = bind_control(ctx, binding, FormPart { item: *id, target: FormTarget::Option(index) }, cell, true, MountedFocus::Button, |r| {
-                            let mut node = labeled_node(Role::Button, "", chip.label, Some(r));
-                            node.set_selected(chip.selected);
-                            node
+                        paint_visible(ctx, binding, cell, cell_visible, |ctx, binding| {
+                            let state = bind_control(ctx, binding, FormPart { item: *id, target: FormTarget::Option(index) }, cell, true, MountedFocus::Button, |r| {
+                                let mut node = labeled_node(Role::Button, "", chip.label, Some(r));
+                                node.set_selected(chip.selected);
+                                node
+                            });
+                            paint_chip(ctx, theme, chip, cell, state, *layout);
                         });
-                        paint_chip(ctx, theme, chip, cell, state, *layout);
                     }
                     if let Some((label, enabled)) = add {
                         let cell = m.chip(area, chips.len());
-                        let state = bind_control(ctx, binding, FormPart { item: *id, target: FormTarget::Activate }, cell, *enabled, MountedFocus::Button,
-                            |r| labeled_node(Role::Button, "", *label, Some(r)));
-                        Button::new(CapyButton::Standard, cell).icon("list-add-symbolic").state(state).paint(ctx, theme);
+                        paint_visible(ctx, binding, cell, cell_visible, |ctx, binding| {
+                            let state = bind_control(ctx, binding, FormPart { item: *id, target: FormTarget::Activate }, cell, *enabled, MountedFocus::Button,
+                                |r| labeled_node(Role::Button, "", *label, Some(r)));
+                            Button::new(CapyButton::Standard, cell).icon("list-add-symbolic").state(state).paint(ctx, theme);
+                        });
                     }
                 }
                 FormBlock::Curve { id, curve, square, readouts, reset } => {
@@ -1843,7 +1848,13 @@ impl<I: Copy + Eq + Hash> Form<'_, I> {
                     }
                 }
             };
-            if fade_alpha < 0.999 { ctx.with_opacity(fade_alpha, paint_block); } else { paint_block(ctx); }
+            if !block_visible {
+                paint_offscreen(ctx, binding, paint_block);
+            } else if fade_alpha < 0.999 {
+                ctx.with_opacity(fade_alpha, |ctx| paint_block(ctx, binding));
+            } else {
+                paint_block(ctx, binding);
+            }
             if let Some(row) = row { row.end(ctx); }
         }
     }
@@ -2901,40 +2912,65 @@ pub(super) fn paint_badge_pill<T, O>(
     decl.finish();
 }
 
+fn paint_offscreen<O: Copy + Eq + Hash, I>(
+    ctx: &mut PaintCtx<'_, LocalHit, O>,
+    binding: &mut FormBinding<'_, O, I>,
+    paint: impl FnOnce(&mut PaintCtx<'_, LocalHit, O>, &mut FormBinding<'_, O, I>),
+) {
+    if ctx.active_scroll().is_none() && !ctx.declares_a11y() {
+        return;
+    }
+    let missing = binding.missing_images.take();
+    let strip = binding.strip.take();
+    ctx.offscreen(|ctx| paint(ctx, binding));
+    binding.missing_images = missing;
+    binding.strip = strip;
+}
+
+fn paint_visible<O: Copy + Eq + Hash, I>(
+    ctx: &mut PaintCtx<'_, LocalHit, O>,
+    binding: &mut FormBinding<'_, O, I>,
+    rect: Rect,
+    visible: Rect,
+    paint: impl FnOnce(&mut PaintCtx<'_, LocalHit, O>, &mut FormBinding<'_, O, I>),
+) {
+    if visible.is_empty() || !rect.intersect(visible).is_empty() {
+        paint(ctx, binding);
+    } else {
+        paint_offscreen(ctx, binding, paint);
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn paint_boxed_rows<O: Copy + Eq + Hash, I: Copy + Hash>(
     ctx: &mut PaintCtx<'_, LocalHit, O>, theme: &CapyTheme, m: &Metrics, binding: &mut FormBinding<'_, O, I>, id: I, count: usize,
-    area: Rect, edges: [bool; 2], register_offscreen: bool,
+    area: Rect, edges: [bool; 2], visible: Rect,
     mut height: impl FnMut(&PaintCtx<'_, LocalHit, O>, usize) -> f32,
     mut enabled: impl FnMut(usize) -> bool,
     mut node: impl FnMut(usize, Rect) -> Node,
     mut paint: impl FnMut(&mut PaintCtx<'_, LocalHit, O>, usize, Rect, Interaction, Option<Radii>),
 ) {
-    let (mut top, last, visible) = (area.y, count.saturating_sub(1), binding.clip.translate(0.0, ctx.scroll_y()));
+    let (mut top, last) = (area.y, count.saturating_sub(1));
     for index in 0..count {
         let cell = Rect::new(area.x, top, area.width, height(ctx, index));
         top = cell.max_y();
-        let offscreen = !visible.is_empty() && cell.intersect(visible).is_empty();
-        if offscreen && register_offscreen {
-            let (hit, id_node) = (binding.bind)(FormPart { item: id, target: FormTarget::Option(index) }, "");
-            MountedFocus::Button.register_in_rect(ctx, binding.owner, hit, id_node, Some(cell));
-        }
-        if offscreen && !ctx.declares_a11y() { continue; }
-        if m.boxed && index > 0 { ctx.declare(Rect::new(cell.x, cell.y, cell.width, 1.0)).fill(theme.palette.card_shade).finish(); }
-        let state = bind_control(ctx, binding, FormPart { item: id, target: FormTarget::Option(index) }, cell, enabled(index), MountedFocus::Button, |r| node(index, r));
-        let corner = |edge: bool| if edge { m.f.list_radius } else { 0.0 };
-        let [top_e, bot_e] = [edges[0] && index == 0, edges[1] && index == last];
-        paint(ctx, index, cell, state, m.boxed.then(|| Radii::new(corner(top_e), corner(top_e), corner(bot_e), corner(bot_e))));
+        paint_visible(ctx, binding, cell, visible, |ctx, binding| {
+            if m.boxed && index > 0 { ctx.declare(Rect::new(cell.x, cell.y, cell.width, 1.0)).fill(theme.palette.card_shade).finish(); }
+            let state = bind_control(ctx, binding, FormPart { item: id, target: FormTarget::Option(index) }, cell, enabled(index), MountedFocus::Button, |r| node(index, r));
+            let corner = |edge: bool| if edge { m.f.list_radius } else { 0.0 };
+            let [top_e, bot_e] = [edges[0] && index == 0, edges[1] && index == last];
+            paint(ctx, index, cell, state, m.boxed.then(|| Radii::new(corner(top_e), corner(top_e), corner(bot_e), corner(bot_e))));
+        });
     }
 }
 
 #[allow(clippy::too_many_arguments)]
 fn paint_entry_rows<O: Copy + Eq + Hash, I: Copy + Hash>(
     ctx: &mut PaintCtx<'_, LocalHit, O>, theme: &CapyTheme, m: &Metrics, binding: &mut FormBinding<'_, O, I>, id: I, entries: &[FormEntry<'_>],
-    area: Rect, edges: [bool; 2], trailing: Trailing,
+    area: Rect, edges: [bool; 2], visible: Rect, trailing: Trailing,
 ) {
     paint_boxed_rows(
-        ctx, theme, m, binding, id, entries.len(), area, edges, trailing == Trailing::Open,
+        ctx, theme, m, binding, id, entries.len(), area, edges, visible,
         |ctx, i| m.listed_entry_height(ctx, theme, &entries[i], area.width, trailing),
         |i| entries[i].enabled,
         |i, r| match trailing {
@@ -3081,8 +3117,9 @@ fn paint_menu_label<O: Copy + Eq + Hash>(ctx: &mut PaintCtx<'_, LocalHit, O>, th
     ctx.declare(Rect::new(x + text, cell.y + ((cell.height - size) * 0.5).round(), size, size)).icon(style.dropdown_icon, style.chevron_color, None).finish();
 }
 
+#[allow(clippy::too_many_arguments)]
 fn paint_chips<O: Copy + Eq + Hash, I: Copy + Hash>(ctx: &mut PaintCtx<'_, LocalHit, O>, theme: &CapyTheme, m: &Metrics, binding: &mut FormBinding<'_, O, I>,
-    id: I, (area, hit_height): (Rect, f32), cells: Vec<(Rect, &FormEntry<'_>)>) {
+    id: I, (area, hit_height): (Rect, f32), visible: Rect, cells: Vec<(Rect, &FormEntry<'_>)>) {
     for (index, (cell, entry)) in cells.into_iter().enumerate() {
         let cell = cell.translate(area.x, area.y);
         let hit_rect = if hit_height > cell.height {
@@ -3090,18 +3127,20 @@ fn paint_chips<O: Copy + Eq + Hash, I: Copy + Hash>(ctx: &mut PaintCtx<'_, Local
         } else {
             cell
         };
-        let state = bind_control(ctx, binding, FormPart { item: id, target: FormTarget::Option(index) }, hit_rect, entry.enabled,
-            MountedFocus::Button, |r| choice_node(Role::Tab, entry, r));
-        let button = Button::new(m.chip_class(), cell).label(entry.label).state(state.with(Interaction::SELECTED, entry.selected));
-        match entry.icon {
-            Some(icon) => button.icon(ctk_scene::IconId::intern(icon).as_str()),
-            None => button,
-        }.paint(ctx, theme);
-        if entry.marked {
-            let dot = m.label.line_height * 0.4;
-            ctx.declare(Rect::new(cell.max_x() - m.pad - dot, cell.y + (cell.height - dot) * 0.5, dot, dot))
-                .circle().fill(theme.palette.accent).finish();
-        }
+        paint_visible(ctx, binding, hit_rect, visible, |ctx, binding| {
+            let state = bind_control(ctx, binding, FormPart { item: id, target: FormTarget::Option(index) }, hit_rect, entry.enabled,
+                MountedFocus::Button, |r| choice_node(Role::Tab, entry, r));
+            let button = Button::new(m.chip_class(), cell).label(entry.label).state(state.with(Interaction::SELECTED, entry.selected));
+            match entry.icon {
+                Some(icon) => button.icon(ctk_scene::IconId::intern(icon).as_str()),
+                None => button,
+            }.paint(ctx, theme);
+            if entry.marked {
+                let dot = m.label.line_height * 0.4;
+                ctx.declare(Rect::new(cell.max_x() - m.pad - dot, cell.y + (cell.height - dot) * 0.5, dot, dot))
+                    .circle().fill(theme.palette.accent).finish();
+            }
+        });
     }
 }
 
@@ -5148,5 +5187,322 @@ mod tests {
         }).expect("destination title run");
         assert_eq!(title_run.max_lines, Some(2));
         assert!(title_run.rect.height > theme.metrics.typography.body.line_height * 1.5, "long title should wrap onto two lines: {:?}", title_run.rect);
+    }
+
+    struct ScrollFormHarness<F> {
+        theme: CapyTheme,
+        loc: Arc<layer_ui::Localizer>,
+        viewport: Rect,
+        style: FormStyle,
+        scope: ctk::FocusScopeId,
+        pool: ctk::StableTransformPool<u64>,
+        scroll: RefCell<ScrollView>,
+        binding: std::cell::Cell<Option<ctk::ScrollBinding>>,
+        content_height: std::cell::Cell<f32>,
+        missing_images: RefCell<Vec<u64>>,
+        build_form: F,
+    }
+
+    impl<F: Fn() -> Form<'static, u32>> ScrollFormHarness<F> {
+        fn new(viewport: Rect, style: FormStyle, scope: ctk::FocusScopeId, build_form: F) -> Self {
+            Self {
+                theme: CapyTheme::light_default(),
+                loc: layer_ui::Localizer::shared(layer_ui::UiLanguage::English),
+                viewport,
+                style,
+                scope,
+                pool: ctk::StableTransformPool::default(),
+                scroll: RefCell::new(ScrollView::new(ScrollAreaKey(42))),
+                binding: std::cell::Cell::new(None),
+                content_height: std::cell::Cell::new(0.0),
+                missing_images: RefCell::new(Vec::new()),
+                build_form,
+            }
+        }
+    }
+
+    fn modal_scope() -> ctk::FocusScopeId { ctk::FocusScopeId::modal(NodeId(2)) }
+
+    fn mount_scroll_form<F: Fn() -> Form<'static, u32>>(
+        viewport: Rect,
+        a11y: bool,
+        build_form: F,
+    ) -> Components<ScrollFormHarness<F>> {
+        let mut comps = Components::new(ctk_scene::CornerCurve::SQUIRCLE);
+        comps.set_accessibility_active(a11y);
+        comps.push(ScrollFormHarness::new(viewport, FormStyle::Preferences, modal_scope(), build_form));
+        comps
+    }
+
+    impl<F: Fn() -> Form<'static, u32>> Component for ScrollFormHarness<F> {
+        type Key = u8;
+        type BuildCtx<'a> = ();
+        type EventCtx<'a> = ();
+        type Target = LocalHit;
+        type Msg = ();
+        fn key(&self) -> u8 { 1 }
+        fn build(&mut self, _: &mut ctk::BuildInputs<'_, '_, Self>, out: &mut PaintCtx<'_, LocalHit, u8>) {
+            let form = (self.build_form)();
+            let mount = out.mount_id(&1).unwrap();
+            let mut bind = |part: FormPart<u32>, _: &str| (LocalHit::probe(mount, hash_key(part)), NodeId(hash_key(part) | 1));
+            let mut thumb = |_: &mut PaintCtx<'_, LocalHit, u8>, _: FormPart<u32>, _: Rect, _: f32| TransformId::ROOT;
+            let content_height = form.height(out, &self.theme, self.viewport.width, self.style);
+            self.content_height.set(content_height);
+            let mut missing = self.missing_images.borrow_mut();
+            missing.clear();
+            let reveal = ctk::ScrollbarReveal::default();
+            let area = ctk::DialogScrollArea {
+                pool: &self.pool,
+                key: 42u64,
+                class: crate::CapyClass,
+                viewport: self.viewport,
+                content_height,
+                scrollbars: &reveal,
+            };
+            let scroll_hit = LocalHit::probe(mount, 999_999);
+            out.with_focus_scope(self.scope, ctk::FocusScopeKind::ModalDialog, |out| {
+                self.scroll.borrow().paint(out, &self.theme, area, scroll_hit, |out, inner| {
+                    form.paint(out, &self.theme, inner, self.style, &mut FormBinding {
+                        owner: 1u8,
+                        parent: NodeId(1),
+                        clip: self.viewport,
+                        bind: &mut bind,
+                        thumb: &mut thumb,
+                        rows: None,
+                        strip: None,
+                        loc: &self.loc,
+                        missing_images: Some(&mut missing),
+                        top_fade: false,
+                    });
+                });
+            });
+        }
+    }
+
+    fn build_scroll_form<F: Fn() -> Form<'static, u32>>(
+        comps: &mut Components<ScrollFormHarness<F>>,
+        vp: [f32; 2],
+    ) -> (usize, usize, Vec<NodeId>) {
+        let mut assembly = SceneAssembly::new(TransformTree::new(), vp, 1.0, 0.0, ctk_scene::CornerCurve::SQUIRCLE);
+        comps.build_scene(&(), vp, 1.0, &mut assembly.splice_target());
+        let bindings = assembly.scroll_bindings(|hit| (hit.part_key == 999_999).then_some(ScrollAreaKey(42)));
+        let binding = bindings.get(&ScrollAreaKey(42)).copied();
+        comps.get(&1).unwrap().binding.set(binding);
+        let a11y_ids: Vec<NodeId> = comps
+            .build_accessibility(&(), ctk::a11y::TreeBuilder::new(NodeId(1), NodeId(1)), Node::new(Role::Window))
+            .nodes
+            .into_iter()
+            .map(|(id, _)| id)
+            .collect();
+        (assembly.list.commands.len(), assembly.hits.len(), a11y_ids)
+    }
+
+    fn step_tab_and_reveal<F: Fn() -> Form<'static, u32>>(
+        comps: &mut Components<ScrollFormHarness<F>>,
+        vp: [f32; 2],
+        backwards: bool,
+    ) -> NodeId {
+        let (node, _) = comps.traverse_focus_in(&mut (), Some(modal_scope()), backwards);
+        let node = node.expect("tab lands on a focusable control");
+        let reveal = comps.focus().focused_entry().and_then(|e| e.scroll_reveal);
+        if let Some((_, start, size)) = reveal {
+            let h = comps.get(&1).unwrap();
+            let binding = h.binding.get().expect("scroll binding");
+            let _ = h.scroll.borrow_mut().reveal::<()>(start as f32, size as f32, binding);
+        }
+        let _ = build_scroll_form(comps, vp);
+        let entry = comps.focus().focused_entry().expect("focused entry after reveal");
+        assert_eq!(entry.node, node);
+        if let Some((_, start, size)) = entry.scroll_reveal {
+            let h = comps.get(&1).unwrap();
+            let offset = h.scroll.borrow().offset_y();
+            assert!(
+                (start as f32) >= offset - 1.0 && (start + size) as f32 <= offset + h.viewport.height + 1.0,
+                "focused node {node:?} ({start}..+{size}) must be visible inside {offset}..+{}",
+                h.viewport.height
+            );
+        }
+        node
+    }
+
+    fn form_node(item: u32, target: FormTarget) -> NodeId {
+        NodeId(hash_key(FormPart { item, target }) | 1)
+    }
+
+    fn plain_entry(label: &'static str, enabled: bool) -> FormEntry<'static> {
+        FormEntry {
+            label, detail: "", icon: None, swatch: None, image: None, image_key: None,
+            mask: false, selected: false, enabled, marked: false, warning: false, action: false,
+        }
+    }
+
+    #[test]
+    fn tab_and_shift_tab_walk_three_pane_multi_block_page_without_wheel_and_keep_offscreen_paint_free() {
+        let vp = [480.0, 260.0];
+        let pane = Rect::new(20.0, 20.0, 440.0, 220.0);
+        let make_form = || Form {
+            blocks: vec![
+                FormBlock::Heading("Top section"),
+                FormBlock::Row(FormRow { id: 1, label: "Top switch", description: "", control: FormControl::Switch(true), enabled: true }),
+                FormBlock::Row(FormRow { id: 2, label: "Disabled row", description: "", control: FormControl::Switch(false), enabled: false }),
+                FormBlock::Row(FormRow { id: 3, label: "Top action", description: "", control: FormControl::Action("Run"), enabled: true }),
+                FormBlock::Break,
+                FormBlock::Heading("Middle links"),
+                FormBlock::Links { id: 4, entries: vec![plain_entry("Link A", true), plain_entry("Link B", false), plain_entry("Link C", true)] },
+                FormBlock::Break,
+                FormBlock::Heading("Middle chips"),
+                FormBlock::Chips { id: 5, entries: vec![plain_entry("Chip 1", true), plain_entry("Chip 2", true)] },
+                FormBlock::Break,
+                FormBlock::Heading("Lower destinations"),
+                FormBlock::Destinations { id: 6, entries: vec![plain_entry("Dest 1", true), plain_entry("Dest 2", true)] },
+                FormBlock::Break,
+                FormBlock::Heading("Lower tiles"),
+                FormBlock::Tiles {
+                    id: 7,
+                    entries: vec![
+                        FormEntry { image_key: Some(701), ..plain_entry("Tile 1", true) },
+                        FormEntry { image_key: Some(702), ..plain_entry("Tile 2", true) },
+                        FormEntry { image_key: Some(703), ..plain_entry("Tile 3", true) },
+                    ],
+                    size: TileSize::Medium,
+                },
+                FormBlock::Break,
+                FormBlock::Heading("Bottom section"),
+                FormBlock::Row(FormRow { id: 8, label: "Bottom button", description: "", control: FormControl::Button { label: "Reset all", icon: None, destructive: false, tip: "" }, enabled: true }),
+                FormBlock::Row(FormRow { id: 9, label: "Bottom link", description: "", control: FormControl::Link("Learn more"), enabled: true }),
+            ],
+        };
+        let expected = vec![
+            form_node(1, FormTarget::Activate),
+            form_node(3, FormTarget::Activate),
+            form_node(4, FormTarget::Option(0)),
+            form_node(4, FormTarget::Option(2)),
+            form_node(5, FormTarget::Option(0)),
+            form_node(5, FormTarget::Option(1)),
+            form_node(6, FormTarget::Option(0)),
+            form_node(6, FormTarget::Option(1)),
+            form_node(7, FormTarget::Option(0)),
+            form_node(7, FormTarget::Option(1)),
+            form_node(7, FormTarget::Option(2)),
+            form_node(8, FormTarget::Activate),
+            form_node(9, FormTarget::Activate),
+        ];
+
+        let mut comps = mount_scroll_form(pane, false, make_form);
+        let (cmds_no_a11y, hits_no_a11y, a11y_off) = build_scroll_form(&mut comps, vp);
+        assert!(comps.get(&1).unwrap().content_height.get() >= pane.height * 3.0);
+        assert_eq!(a11y_off.len(), 1);
+        assert!(comps.get(&1).unwrap().missing_images.borrow().is_empty(), "offscreen tiles must not request thumbnails");
+
+        let mut comps_a11y = mount_scroll_form(pane, true, make_form);
+        let (cmds_with_a11y, hits_with_a11y, a11y_on) = build_scroll_form(&mut comps_a11y, vp);
+        assert_eq!(cmds_no_a11y, cmds_with_a11y);
+        assert_eq!(hits_no_a11y, hits_with_a11y);
+        assert!(comps_a11y.get(&1).unwrap().missing_images.borrow().is_empty());
+        for node in &expected {
+            assert!(a11y_on.contains(node), "screen reader must see offscreen node {node:?} at scroll_y=0");
+        }
+        assert!(a11y_on.contains(&form_node(2, FormTarget::Activate)));
+
+        let mut forward = Vec::new();
+        for _ in 0..expected.len() {
+            forward.push(step_tab_and_reveal(&mut comps, vp, false));
+        }
+        assert_eq!(forward, expected);
+        assert!(comps.get(&1).unwrap().scroll.borrow().offset_y() > pane.height * 2.0);
+
+        let wrapped = step_tab_and_reveal(&mut comps, vp, false);
+        assert_eq!(wrapped, expected[0]);
+        let wrap_offset = comps.get(&1).unwrap().scroll.borrow().offset_y();
+        assert!(wrap_offset < pane.height * 0.5, "wrap scrolls back near top: {wrap_offset}");
+
+        let mut backward = Vec::new();
+        for _ in 0..expected.len() {
+            backward.push(step_tab_and_reveal(&mut comps, vp, true));
+        }
+        let mut rev_expected = expected.clone();
+        rev_expected.reverse();
+        assert_eq!(backward, rev_expected);
+    }
+
+    #[test]
+    fn tab_and_shift_tab_walk_single_block_larger_than_pane_without_wheel() {
+        let vp = [480.0, 260.0];
+        let pane = Rect::new(20.0, 20.0, 440.0, 220.0);
+        for use_tiles in [false, true] {
+            let make_form = move || {
+                let entries: Vec<_> = (0..24).map(|i| FormEntry {
+                    image_key: Some(1000 + i as u64),
+                    ..plain_entry(if i % 5 == 2 { "Disabled" } else { "Item" }, i % 5 != 2)
+                }).collect();
+                let block = if use_tiles {
+                    FormBlock::Tiles { id: 10, entries, size: TileSize::Medium }
+                } else {
+                    FormBlock::Checks { id: 10, entries }
+                };
+                Form { blocks: vec![block] }
+            };
+            let expected: Vec<NodeId> = (0..24).filter(|i| i % 5 != 2).map(|i| form_node(10, FormTarget::Option(i))).collect();
+
+            let mut comps = mount_scroll_form(pane, false, make_form);
+            let (cmds_no_a11y, hits_no_a11y, _) = build_scroll_form(&mut comps, vp);
+            assert!(comps.get(&1).unwrap().content_height.get() >= pane.height * 3.0);
+            assert!(hits_no_a11y < 16);
+            if use_tiles {
+                let missing = comps.get(&1).unwrap().missing_images.borrow();
+                assert!(!missing.is_empty() && missing.len() < 12, "only visible tiles request thumbnails: {}", missing.len());
+            }
+
+            let mut comps_a11y = mount_scroll_form(pane, true, make_form);
+            let (cmds_with_a11y, _, a11y_on) = build_scroll_form(&mut comps_a11y, vp);
+            assert_eq!(cmds_no_a11y, cmds_with_a11y);
+            for i in 0..24 {
+                assert!(a11y_on.contains(&form_node(10, FormTarget::Option(i))));
+            }
+
+            let mut forward = Vec::new();
+            for _ in 0..expected.len() {
+                forward.push(step_tab_and_reveal(&mut comps, vp, false));
+            }
+            assert_eq!(forward, expected);
+            assert_eq!(step_tab_and_reveal(&mut comps, vp, false), expected[0]);
+
+            let mut backward = Vec::new();
+            for _ in 0..expected.len() {
+                backward.push(step_tab_and_reveal(&mut comps, vp, true));
+            }
+            let mut rev = expected.clone();
+            rev.reverse();
+            assert_eq!(backward, rev);
+        }
+    }
+
+    #[test]
+    fn first_tab_and_shift_tab_after_wheel_scroll_work_without_prior_keyboard() {
+        let vp = [480.0, 260.0];
+        let pane = Rect::new(20.0, 20.0, 440.0, 220.0);
+        let make_form = || Form {
+            blocks: (0..18u32).map(|i| {
+                FormBlock::Row(FormRow { id: i + 1, label: "Setting", description: "", control: FormControl::Switch(false), enabled: true })
+            }).collect(),
+        };
+        let first = form_node(1, FormTarget::Activate);
+        let last = form_node(18, FormTarget::Activate);
+
+        for (backwards, want) in [(false, first), (true, last)] {
+            let mut comps = mount_scroll_form(pane, false, make_form);
+            let _ = build_scroll_form(&mut comps, vp);
+            assert!(comps.get(&1).unwrap().content_height.get() >= pane.height * 3.0);
+            assert_eq!(comps.focused_node(), None);
+
+            let binding = comps.get(&1).unwrap().binding.get().expect("scroll binding");
+            let wheel = ctk::ScrollInput::new([100.0, 100.0], [0.0, pane.height * 1.5], 1_000_000);
+            let _ = comps.get(&1).unwrap().scroll.borrow_mut().handle_scroll::<()>(&wheel, binding);
+            assert!(comps.get(&1).unwrap().scroll.borrow().offset_y() > pane.height);
+            let _ = build_scroll_form(&mut comps, vp);
+
+            let landed = step_tab_and_reveal(&mut comps, vp, backwards);
+            assert_eq!(landed, want);
+        }
     }
 }

@@ -1102,6 +1102,7 @@ impl HitRegionBuilder {
     pub fn new(curve: CornerCurve) -> Self { Self { regions: Vec::new(), curve } }
     pub fn corner_curve(&self) -> CornerCurve { self.curve }
     pub fn clear(&mut self) { self.regions.clear(); }
+    pub fn truncate(&mut self, len: usize) { self.regions.truncate(len); }
     pub fn rect_at(&self, index: usize) -> Option<Rect> { self.regions.get(index).map(|region| region.rect) }
     pub fn set_rect_at(&mut self, index: usize, rect: Rect) { if let Some(region) = self.regions.get_mut(index) { region.rect = rect; } }
     pub fn push(&mut self, rect: Rect, opaque: bool, scroll_id: Option<ScrollId>) -> NodeId {

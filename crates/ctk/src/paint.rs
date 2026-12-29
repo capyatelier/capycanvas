@@ -151,6 +151,7 @@ pub struct PaintCtx<'a, T = (), O = ()> {
     focus_scope: (crate::FocusScopeId, crate::FocusScopeKind),
     entering: bool,
     surface_scale: f32,
+    offscreen: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -292,7 +293,7 @@ impl<'a, T, O> PaintCtx<'a, T, O> {
             out, transform: TransformId::ROOT, clip: None, effect: EffectId::ROOT,
             tone: SurfaceTone::Opaque, interactive: true, surface_moving: false,
             scroll: None, measurer: None, mounts: None,
-            transitions: None, now_ns: 0, last_control_key: None, focus_scope: (crate::FocusScopeId::ROOT, crate::FocusScopeKind::Root), entering: false, surface_scale: 1.0,
+            transitions: None, now_ns: 0, last_control_key: None, focus_scope: (crate::FocusScopeId::ROOT, crate::FocusScopeKind::Root), entering: false, surface_scale: 1.0, offscreen: false,
         }
     }
 
@@ -329,7 +330,7 @@ impl<'a, T, O> PaintCtx<'a, T, O> {
             tone: self.tone, interactive: self.interactive, surface_moving: self.surface_moving,
             scroll: self.scroll, measurer: self.measurer, mounts: self.mounts,
             transitions: self.transitions, now_ns: self.now_ns, last_control_key: None,
-            focus_scope: self.focus_scope, entering: self.entering, surface_scale: self.surface_scale,
+            focus_scope: self.focus_scope, entering: self.entering, surface_scale: self.surface_scale, offscreen: self.offscreen,
         }
     }
 
@@ -338,7 +339,20 @@ impl<'a, T, O> PaintCtx<'a, T, O> {
     pub fn in_popover_scroll(&self) -> bool { self.focus_scope.1 == crate::FocusScopeKind::Popover && self.scroll.is_some() }
     pub fn focused_node(&mut self) -> Option<NodeId> { self.out.focused_node() }
     pub fn keeps_unhit_focus(&mut self, focus: MountedFocus, node: NodeId) -> bool {
-        self.in_popover_scroll() || (focus.takes_text() && self.out.focused_node() == Some(node))
+        self.offscreen || self.in_popover_scroll() || (focus.takes_text() && self.out.focused_node() == Some(node))
+    }
+
+    pub fn offscreen<R>(&mut self, paint: impl FnOnce(&mut Self) -> R) -> R {
+        let mark = self.out.mark();
+        let prev_offscreen = std::mem::replace(&mut self.offscreen, true);
+        let prev_transitions = self.transitions.take();
+        let prev_control = self.last_control_key.take();
+        let result = paint(self);
+        self.out.rewind_paint(mark);
+        self.offscreen = prev_offscreen;
+        self.transitions = prev_transitions;
+        self.last_control_key = prev_control;
+        result
     }
     pub fn scrolled_out(&self, rect: Rect) -> bool {
         self.interactive && self.scroll.is_some_and(|sc| sc.shown(rect).intersect(sc.viewport).is_empty())

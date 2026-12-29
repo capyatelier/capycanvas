@@ -228,6 +228,13 @@ impl FocusManager {
             .or_else(|| (self.focused == Some(node)).then_some(self.focused_mount).flatten())
     }
 
+    pub fn hit_of(&self, node: NodeId) -> Option<crate::LocalHit> {
+        self.admits(node)
+            .then(|| self.entries.iter().find(|entry| entry.node == node))
+            .flatten()
+            .map(|entry| crate::LocalHit::probe(entry.mount, entry.part_key))
+    }
+
     pub fn focus_visible(&self) -> bool {
         self.focused.is_some() && self.modality == FocusModality::Keyboard
     }
@@ -708,5 +715,37 @@ mod tests {
         let unmeasured = [(NodeId(10), None), (NodeId(11), None)];
         assert_eq!(step_directional(&unmeasured, Some(NodeId(10)), FocusDirection::Down), Some(NodeId(11)));
         assert_eq!(step_directional(&unmeasured, Some(NodeId(10)), FocusDirection::Up), Some(NodeId(11)));
+    }
+
+    #[test]
+    fn hit_of_resolves_registered_entries_and_respects_modal_scope() {
+        let mut mounts = MountRegistry::new();
+        let root_mount = mounts.mount(&"root");
+        let dialog_mount = mounts.mount(&"dialog");
+        let mut fm = FocusManager::new();
+        fm.register(FocusEntry {
+            node: NodeId(10),
+            mount: root_mount,
+            part_key: 101,
+            scope: FocusScopeId::ROOT,
+            takes_text: false,
+            takes_space: false,
+            scroll_reveal: None,
+        });
+        assert_eq!(fm.hit_of(NodeId(10)), Some(crate::LocalHit::probe(root_mount, 101)));
+        assert_eq!(fm.hit_of(NodeId(99)), None);
+
+        let modal = fm.push_scope(FocusScopeKind::ModalDialog, None);
+        fm.register(FocusEntry {
+            node: NodeId(20),
+            mount: dialog_mount,
+            part_key: 202,
+            scope: modal,
+            takes_text: false,
+            takes_space: false,
+            scroll_reveal: None,
+        });
+        assert_eq!(fm.hit_of(NodeId(20)), Some(crate::LocalHit::probe(dialog_mount, 202)));
+        assert_eq!(fm.hit_of(NodeId(10)), None);
     }
 }

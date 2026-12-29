@@ -935,7 +935,9 @@ fn scrolled_away_result_hit(ctx: &CapyEventCtx<'_>, node: NodeId) -> Option<Loca
 }
 
 pub(crate) fn overlay_click(ctx: &CapyEventCtx<'_>, node: NodeId) -> Option<Update<AppIntent>> {
-    let hit = overlay_hit(ctx, node).or_else(|| scrolled_away_result_hit(ctx, node))?;
+    let hit = overlay_hit(ctx, node)
+        .or_else(|| ctx.focus_hit(node))
+        .or_else(|| scrolled_away_result_hit(ctx, node))?;
     ctx.parts().with_overlay(hit, |part| match part {
         OverlayPart::CanvasBarAction { .. } | OverlayPart::CanvasBarMenu { .. } | OverlayPart::NoticeAction { .. } | OverlayPart::RestartCanvas
             | OverlayPart::CopyError | OverlayPart::WorkspaceStatusAction { .. } | OverlayPart::ImportCompareBack =>

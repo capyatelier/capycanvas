@@ -297,6 +297,8 @@ impl ClipTree {
         id
     }
 
+    pub fn truncate(&mut self, len: usize) { self.nodes.truncate(len); }
+
     pub fn get(&self, id: ClipId) -> Option<&ClipNode> { self.nodes.get(id.0 as usize) }
     pub fn get_mut(&mut self, id: ClipId) -> Option<&mut ClipNode> { self.nodes.get_mut(id.0 as usize) }
 
@@ -571,6 +573,7 @@ impl ScrollTree {
     pub fn len(&self) -> usize { self.nodes.len() }
     pub fn is_empty(&self) -> bool { self.nodes.is_empty() }
     pub fn nodes(&self) -> &[ScrollNode] { &self.nodes }
+    pub fn truncate(&mut self, len: usize) { self.nodes.truncate(len); }
 
     pub fn splice(&mut self, scrolls: &[ScrollNode]) -> ScrollOffset {
         let offset = ScrollOffset(self.nodes.len() as u32);

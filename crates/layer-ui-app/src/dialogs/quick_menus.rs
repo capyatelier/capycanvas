@@ -524,4 +524,294 @@ mod tests {
             }
         }
     }
+
+    fn tab_key(shift: bool) -> ctk::text_edit::KeyPress {
+        ctk::text_edit::KeyPress {
+            keysym: ctk::text_edit::KEYSYM_TAB,
+            utf8: String::new(),
+            modifiers: ctk::text_edit::KeyModifiers { shift, ..ctk::text_edit::KeyModifiers::default() },
+        }
+    }
+
+    fn content_scroll(host: &WorkspaceHost) -> (ctk::ScrollAreaKey, ctk::ScrollBinding) {
+        host.latest_layout()
+            .scroll_bindings
+            .iter()
+            .filter(|(_, b)| b.viewport_rect.width > 300.0 && b.max_scroll_y > 0.0)
+            .max_by(|a, b| a.1.max_scroll_y.total_cmp(&b.1.max_scroll_y))
+            .map(|(&k, &b)| (k, b))
+            .expect("dialog content scroll binding")
+    }
+
+    fn open_twelve_quick_menus(vp: [f32; 2]) -> Mounted {
+        let mut qm = Mounted::open(Platform::Gtk, vp, false);
+        for _ in 1..12 {
+            qm.session.dispatch(UiAction::QuickMenu {
+                action: layer_ui::QuickMenuAction::CreateMenu {
+                    tab: layer_ui::QuickMenuNewTab::Panel { panel: layer_ui::Panel::Layers },
+                },
+            }).unwrap();
+        }
+        qm.sync([UiAction::Preferences { action: layer_ui::PreferenceAction::CloseQuickMenu }]);
+        qm
+    }
+
+    #[test]
+    fn preferences_appearance_tab_walks_forward_and_wraps_without_wheel() {
+        let vp = [1000.0, 280.0];
+        let mut m = Mounted {
+            session: test_session_for_viewport(Platform::Gtk, vp.map(|v| v as u32)),
+            host: WorkspaceHost::new(),
+            t: 0,
+            viewport: vp,
+            dark: false,
+        };
+        m.sync([UiAction::OpenSettings { page: SettingsPage::Appearance }]);
+        let (scroll_key, binding) = content_scroll(&m.host);
+        assert!(binding.max_scroll_y >= binding.viewport_rect.height * 1.5);
+        assert_eq!(m.host.scroll_offset(scroll_key), 0.0);
+
+        let mut seen = Vec::new();
+        let mut max_seen_scroll = 0.0_f32;
+        for _ in 0..80 {
+            m.t += 16_000_000;
+            let out = m.host.key_event(&tab_key(false), m.t);
+            assert!(out.consumed);
+            let _ = m.host.build_scene(vp, 1.0, Some(false), m.t);
+            let node = m.host.focused_a11y_node().expect("focused node");
+            max_seen_scroll = max_seen_scroll.max(m.host.scroll_offset(scroll_key));
+            if seen.first() == Some(&node) && seen.len() > 5 {
+                break;
+            }
+            seen.push(node);
+        }
+        let zen_icon_last = OverlayPart::Form(FormPart {
+            item: D::Preference(layer_ui::PreferenceId::ZenIcon),
+            target: FormTarget::Option(3),
+        }).node().unwrap();
+        assert!(seen.len() > 10);
+        assert!(seen.contains(&zen_icon_last), "Tab must reach last Appearance control (ZenIcon)");
+        assert!(max_seen_scroll >= binding.max_scroll_y - 48.0, "max_seen_scroll={max_seen_scroll}, max_scroll_y={}", binding.max_scroll_y);
+        assert_eq!(m.host.focused_a11y_node(), seen.first().copied());
+    }
+
+    #[test]
+    fn preferences_appearance_shift_tab_wraps_back_to_last() {
+        let vp = [1000.0, 280.0];
+        let mut m = Mounted {
+            session: test_session_for_viewport(Platform::Gtk, vp.map(|v| v as u32)),
+            host: WorkspaceHost::new(),
+            t: 0,
+            viewport: vp,
+            dark: false,
+        };
+        m.sync([UiAction::OpenSettings { page: SettingsPage::Appearance }]);
+        let (scroll_key, binding) = content_scroll(&m.host);
+
+        let mut seen = Vec::new();
+        for _ in 0..80 {
+            m.t += 16_000_000;
+            let _ = m.host.key_event(&tab_key(false), m.t);
+            let _ = m.host.build_scene(vp, 1.0, Some(false), m.t);
+            let node = m.host.focused_a11y_node().expect("focused node");
+            if seen.first() == Some(&node) && seen.len() > 5 {
+                break;
+            }
+            seen.push(node);
+        }
+        let last_node = *seen.last().unwrap();
+        let zen_icon_last = OverlayPart::Form(FormPart {
+            item: D::Preference(layer_ui::PreferenceId::ZenIcon),
+            target: FormTarget::Option(3),
+        }).node().unwrap();
+        m.t += 16_000_000;
+        let _ = m.host.key_event(&tab_key(true), m.t);
+        let _ = m.host.build_scene(vp, 1.0, Some(false), m.t);
+        assert_eq!(m.host.focused_a11y_node(), Some(last_node));
+        for _ in 0..8 {
+            if m.host.focused_a11y_node() == Some(zen_icon_last) {
+                break;
+            }
+            m.t += 16_000_000;
+            let _ = m.host.key_event(&tab_key(true), m.t);
+            let _ = m.host.build_scene(vp, 1.0, Some(false), m.t);
+        }
+        assert_eq!(m.host.focused_a11y_node(), Some(zen_icon_last));
+        assert!(m.host.scroll_offset(scroll_key) >= binding.max_scroll_y - 48.0);
+    }
+
+    #[test]
+    fn preferences_quick_menus_list_taller_than_pane_walks_all_rows_with_tab() {
+        let vp = [1000.0, 420.0];
+        let mut qm = open_twelve_quick_menus(vp);
+        let (scroll_key, binding) = content_scroll(&qm.host);
+        assert!(binding.max_scroll_y >= binding.viewport_rect.height * 1.5);
+        let last_menu = OverlayPart::Form(FormPart { item: D::QuickMenuList, target: FormTarget::Option(11) }).node().unwrap();
+        let new_menu = OverlayPart::Form(FormPart { item: D::QuickMenuNew, target: FormTarget::Activate }).node().unwrap();
+
+        let mut seen = Vec::new();
+        for _ in 0..40 {
+            qm.t += 16_000_000;
+            let _ = qm.host.key_event(&tab_key(false), qm.t);
+            let _ = qm.host.build_scene(vp, 1.0, Some(false), qm.t);
+            let node = qm.host.focused_a11y_node().expect("focused node");
+            if seen.first() == Some(&node) && seen.len() > 12 {
+                break;
+            }
+            seen.push(node);
+        }
+        assert!(seen.contains(&last_menu));
+        assert!(seen.contains(&new_menu));
+        assert!(qm.host.scroll_offset(scroll_key) < binding.max_scroll_y);
+    }
+
+    #[test]
+    fn preferences_quick_menus_first_tab_after_wheel_scroll() {
+        let vp = [1000.0, 420.0];
+        let mut qm = open_twelve_quick_menus(vp);
+        let (scroll_key, binding) = content_scroll(&qm.host);
+        let center = [binding.viewport_rect.x + binding.viewport_rect.width * 0.5, binding.viewport_rect.y + binding.viewport_rect.height * 0.5];
+        qm.t += 16_000_000;
+        let scrolled = qm.host.scroll_event(center, [0.0, binding.viewport_rect.height * 1.5], qm.t);
+        assert!(scrolled.consumed);
+        let _ = qm.host.build_scene(vp, 1.0, Some(false), qm.t);
+        assert!(qm.host.scroll_offset(scroll_key) > binding.viewport_rect.height * 0.8);
+
+        qm.t += 16_000_000;
+        let out = qm.host.key_event(&tab_key(true), qm.t);
+        assert!(out.consumed);
+        let _ = qm.host.build_scene(vp, 1.0, Some(false), qm.t);
+        let new_menu = OverlayPart::Form(FormPart { item: D::QuickMenuNew, target: FormTarget::Activate }).node().unwrap();
+        let last_menu = OverlayPart::Form(FormPart { item: D::QuickMenuList, target: FormTarget::Option(11) }).node().unwrap();
+        assert!(qm.host.focused_a11y_node().is_some());
+        let mut hit_bottom = false;
+        for _ in 0..4 {
+            if qm.host.focused_a11y_node() == Some(last_menu) || qm.host.focused_a11y_node() == Some(new_menu) {
+                hit_bottom = true;
+                break;
+            }
+            qm.t += 16_000_000;
+            let _ = qm.host.key_event(&tab_key(true), qm.t);
+            let _ = qm.host.build_scene(vp, 1.0, Some(false), qm.t);
+        }
+        assert!(hit_bottom);
+        assert!(qm.host.scroll_offset(scroll_key) > binding.max_scroll_y - 40.0);
+    }
+
+    #[test]
+    fn preferences_quick_menus_screen_reader_sees_all_rows_at_scroll_zero() {
+        let vp = [1000.0, 420.0];
+        let mut qm = open_twelve_quick_menus(vp);
+        qm.host.set_accessibility_active(true);
+        qm.t += 16_000_000;
+        let _ = qm.host.build_scene(vp, 1.0, Some(false), qm.t);
+        let (scroll_key, _) = content_scroll(&qm.host);
+        assert_eq!(qm.host.scroll_offset(scroll_key), 0.0);
+        let tree = qm.host.build_accessibility_tree();
+        for i in 0..12 {
+            let node = OverlayPart::Form(FormPart { item: D::QuickMenuList, target: FormTarget::Option(i) }).node().unwrap();
+            assert!(tree.nodes.iter().any(|(id, _)| *id == node), "missing a11y node for menu {i}");
+        }
+        let new_menu = OverlayPart::Form(FormPart { item: D::QuickMenuNew, target: FormTarget::Activate }).node().unwrap();
+        assert!(tree.nodes.iter().any(|(id, _)| *id == new_menu));
+
+        let twelfth_id = snapshot_of(&mut qm.session).preferences.as_ref().as_ref().unwrap().quick_menus.menus[11].id;
+        let twelfth_node = OverlayPart::Form(FormPart { item: D::QuickMenuList, target: FormTarget::Option(11) }).node().unwrap();
+        qm.t += 16_000_000;
+        let clicked = qm.host.apply_accessibility_action(
+            accesskit::ActionRequest {
+                action: accesskit::Action::Click,
+                target_tree: accesskit::TreeId::ROOT,
+                target_node: twelfth_node,
+                data: None,
+            },
+            qm.t,
+        );
+        assert!(clicked.consumed, "screen reader Click on offscreen 12th menu must be handled");
+        let actions: Vec<_> = clicked.into_ui_actions().collect();
+        assert!(!actions.is_empty());
+        qm.sync(actions);
+        let detail = snapshot_of(&mut qm.session).preferences.as_ref().as_ref().unwrap().quick_menus.detail.as_ref().map(|d| d.id);
+        assert_eq!(detail, Some(twelfth_id), "offscreen 12th menu page must open");
+    }
+
+    #[test]
+    fn preferences_disabled_form_control_in_view_ignores_screen_reader_click() {
+        let vp = [1000.0, 900.0];
+        let mut m = Mounted {
+            session: test_session_for_viewport(Platform::Gtk, vp.map(|v| v as u32)),
+            host: WorkspaceHost::new(),
+            t: 0,
+            viewport: vp,
+            dark: false,
+        };
+        m.host.set_accessibility_active(true);
+        m.sync([UiAction::OpenSettings { page: SettingsPage::Input }]);
+        let node = OverlayPart::Form(FormPart {
+            item: D::Preference(layer_ui::PreferenceId::PlatformPrediction),
+            target: FormTarget::Activate,
+        })
+        .node()
+        .unwrap();
+        let tree = m.host.build_accessibility_tree();
+        let (_, a11y_node) = tree.nodes.iter().find(|(id, _)| *id == node).expect("disabled control in a11y tree");
+        assert!(a11y_node.is_disabled());
+        assert!(!a11y_node.supports_action(accesskit::Action::Click));
+        assert!(!a11y_node.is_hidden());
+        let bounds = a11y_node.bounds().expect("visible control bounds");
+        assert!(bounds.y1 <= f64::from(vp[1]));
+
+        m.t += 16_000_000;
+        let clicked = m.host.apply_accessibility_action(
+            accesskit::ActionRequest {
+                action: accesskit::Action::Click,
+                target_tree: accesskit::TreeId::ROOT,
+                target_node: node,
+                data: None,
+            },
+            m.t,
+        );
+        assert!(!clicked.consumed, "disabled in-view form control must ignore Click");
+        assert!(clicked.into_ui_actions().next().is_none());
+    }
+
+    #[test]
+    fn preferences_disabled_form_control_scrolled_out_of_view_ignores_screen_reader_click() {
+        let vp = [1000.0, 240.0];
+        let mut m = Mounted {
+            session: test_session_for_viewport(Platform::Gtk, vp.map(|v| v as u32)),
+            host: WorkspaceHost::new(),
+            t: 0,
+            viewport: vp,
+            dark: false,
+        };
+        m.host.set_accessibility_active(true);
+        m.sync([UiAction::OpenSettings { page: SettingsPage::Input }]);
+        let (scroll_key, _) = content_scroll(&m.host);
+        assert_eq!(m.host.scroll_offset(scroll_key), 0.0);
+        let node = OverlayPart::Form(FormPart {
+            item: D::Preference(layer_ui::PreferenceId::PlatformPrediction),
+            target: FormTarget::Activate,
+        })
+        .node()
+        .unwrap();
+        let tree = m.host.build_accessibility_tree();
+        let (_, a11y_node) = tree.nodes.iter().find(|(id, _)| *id == node).expect("offscreen disabled control in a11y tree");
+        assert!(a11y_node.is_disabled());
+        assert!(!a11y_node.supports_action(accesskit::Action::Click));
+        assert!(a11y_node.bounds().is_none());
+
+        m.t += 16_000_000;
+        let clicked = m.host.apply_accessibility_action(
+            accesskit::ActionRequest {
+                action: accesskit::Action::Click,
+                target_tree: accesskit::TreeId::ROOT,
+                target_node: node,
+                data: None,
+            },
+            m.t,
+        );
+        assert!(!clicked.consumed, "disabled offscreen form control must ignore Click");
+        assert!(clicked.into_ui_actions().next().is_none());
+    }
 }

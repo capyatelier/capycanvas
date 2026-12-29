@@ -8431,3 +8431,128 @@ fn an_interrupted_drag_drops_a_value_and_puts_anything_else_back() {
     assert_eq!(run(EDGE, [60.0, 4.0]), [PointerPhase::Cancel], "a swipe in from the screen edge");
     assert_eq!(run(TILE, [0.0, -60.0]), [PointerPhase::Cancel], "a tile that was picked up");
 }
+
+#[test]
+fn paint_ctx_offscreen_keeps_focus_and_a11y_without_drawing_hits_or_changing_transitions() {
+    use crate::anim::{AnimProp, Curve, Transition};
+    use crate::paint::{MountedControl, MountedFocus, MountedHitShape, PaintCtx, ScrollSpec};
+    use crate::style::motion::ControlTransitions;
+    use std::time::Duration;
+    use crate::{FocusScopeId, FocusScopeKind, GestureAxis, LocalHit, MountGeneration, MountId, StableTransformPool, WidgetId};
+    use accesskit::{Node, NodeId, Role};
+    use std::cell::RefCell;
+
+    let pool = StableTransformPool::<u64>::new();
+    let vp = Rect::new(20.0, 20.0, 200.0, 100.0);
+    let visible = Rect::new(24.0, 24.0, 80.0, 24.0);
+    let near_offscreen = Rect::new(24.0, 140.0, 80.0, 24.0);
+    let far_offscreen = Rect::new(24.0, 420.0, 80.0, 24.0);
+    let mount = MountId::new(WidgetId::next(), MountGeneration::INITIAL);
+    let vis_hit = LocalHit::probe(mount, 1);
+    let near_hit = LocalHit::probe(mount, 2);
+    let far_hit = LocalHit::probe(mount, 3);
+    let raw_hit = LocalHit::probe(mount, 4);
+    let uncond_hit = LocalHit::probe(mount, 5);
+    let vis_node = NodeId(10);
+    let near_node = NodeId(11);
+    let far_node = NodeId(12);
+    let anim_key = 777u64;
+    let tr = Transition::new(AnimProp::Translation, Curve::Smoothstep, Duration::from_millis(200));
+
+    let transitions = RefCell::new(ControlTransitions::<u8>::new());
+    transitions.borrow_mut().set_current_owner(Some(1));
+    let start_val = transitions.borrow_mut().resolve_value_for(&1, anim_key, None, 0.0, Some(tr), 0);
+    assert_eq!(start_val, 0.0);
+    let mid_val = transitions.borrow_mut().resolve_value_for(&1, anim_key, None, 100.0, Some(tr), 100_000_000);
+    assert!((mid_val - 0.0).abs() < 1e-3);
+    let live_val = transitions.borrow_mut().resolve_value_for(&1, anim_key, None, 100.0, Some(tr), 200_000_000);
+    assert!((live_val - 50.0).abs() < 1.0, "pre-offscreen transition is mid-flight at 50: {live_val}");
+
+    let mut tree: SubtreeBuilder<LocalHit, u8> = SubtreeBuilder::new(
+        [400.0, 300.0], 1.0, true, crate::InteractionSnapshot::empty(), ctk_scene::CornerCurve::SQUIRCLE,
+    );
+    let (mut cmds_before, mut hits_before, mut clips_before, mut effects_before, mut transforms_before, mut overlays_before, mut layers_before) = (0, 0, 0, 0, 0, 0, 0);
+    {
+        let mut ctx = PaintCtx::from_builder(&mut tree).with_transitions(&transitions, 200_000_000);
+        let scope = FocusScopeId::modal(NodeId(2));
+        ctx.with_focus_scope(scope, FocusScopeKind::ModalDialog, |ctx| {
+            ctx.with_scroll(
+                &pool,
+                ScrollSpec { key: 1, viewport: vp, content_height: 600.0, offset_y: 0.0, axis: GestureAxis::Vertical },
+                |_, _| LocalHit::probe(mount, 99),
+                |ctx, _| {
+                    let _ = MountedControl { hit: vis_hit, spec: MountedFocus::Button.control(vis_node, ctk_scene::CursorIcon::Pointer), shape: MountedHitShape::Rect }
+                        .bind(ctx, 1, visible, vp);
+                    ctx.a11y_owned_scrolled(Some(NodeId(1)), vis_node, 1, visible, vp, || Node::new(Role::Button));
+                    ctx.declare(visible).fill(ctk_scene::Color::WHITE).finish();
+
+                    cmds_before = ctx.out.list.commands.len();
+                    hits_before = ctx.out.hits.len();
+                    clips_before = ctx.out.clips.nodes().len();
+                    effects_before = ctx.out.effects.len();
+                    transforms_before = ctx.out.transforms.len();
+                    overlays_before = ctx.out.overlays.len();
+                    layers_before = ctx.out.list.layers.len();
+
+                    let returned = ctx.offscreen(|ctx| {
+                        let v = ctx.transition_value(anim_key, 999.0, Some(tr));
+                        assert_eq!(v, 999.0);
+                        ctx.with_clip(near_offscreen, ctk_scene::Radii::ZERO, |ctx| {
+                            ctx.with_opacity(0.5, |ctx| {
+                                let layer = ctx.begin_retained_layer();
+                                let ov = ctx.begin_overlay();
+                                let _ = MountedControl { hit: near_hit, spec: MountedFocus::Button.control(near_node, ctk_scene::CursorIcon::Pointer), shape: MountedHitShape::Rect }
+                                    .bind(ctx, 1, near_offscreen, vp);
+                                ctx.a11y_owned_scrolled(Some(NodeId(1)), near_node, 1, near_offscreen, vp, || Node::new(Role::Button));
+                                ctx.declare(near_offscreen).fill(ctk_scene::Color::WHITE).finish();
+                                ctx.hit_unconditional(near_offscreen, uncond_hit);
+                                ctx.hit_raw(far_offscreen, None, raw_hit);
+                                ctx.hit_raw_cursor(far_offscreen, None, ctk_scene::CursorIcon::Pointer, raw_hit);
+                                ctx.set_base_rect(far_offscreen, true);
+                                ctx.end_overlay(ov);
+                                ctx.end_retained_layer(layer);
+                            });
+                        });
+                        let _ = MountedControl { hit: far_hit, spec: MountedFocus::Button.control(far_node, ctk_scene::CursorIcon::Pointer), shape: MountedHitShape::Rect }
+                            .bind(ctx, 1, far_offscreen, vp);
+                        ctx.a11y_owned_scrolled(Some(NodeId(1)), far_node, 1, far_offscreen, vp, || Node::new(Role::Button));
+                        ctx.declare(far_offscreen).fill(ctk_scene::Color::WHITE).finish();
+                        42u32
+                    });
+                    assert_eq!(returned, 42);
+                },
+            );
+        });
+    }
+
+    assert_eq!(tree.list.commands.len(), cmds_before, "offscreen must emit no draw commands");
+    assert_eq!(tree.hits.len(), hits_before, "offscreen must emit no hits (including overscan, raw and unconditional)");
+    assert_eq!(tree.clips.nodes().len(), clips_before, "offscreen must not leak clips");
+    assert_eq!(tree.effects.len(), effects_before, "offscreen must not leak effects");
+    assert_eq!(tree.transforms.len(), transforms_before, "offscreen must not leak transforms");
+    assert_eq!(tree.overlays.len(), overlays_before, "offscreen must not leak overlays");
+    assert_eq!(tree.list.layers.len(), layers_before, "offscreen must not leak retained layers");
+    assert!(!tree.elevated, "offscreen must not alter elevated");
+    assert_eq!(tree.base_rect, Rect::ZERO, "offscreen must not alter base_rect");
+
+    let after_val = transitions.borrow_mut().resolve_value_for(&1, anim_key, None, 100.0, Some(tr), 250_000_000);
+    assert!((after_val - 84.375).abs() < 1.0, "offscreen must not disturb active transition: {after_val}");
+
+    let retained = tree.finish(1, None, Rect::ZERO, false, |_| 1);
+    let mut focus_nodes = Vec::new();
+    retained.emit_focus_entries_with(|entry, _| focus_nodes.push((entry.node, entry.scroll_reveal)));
+    assert_eq!(focus_nodes.len(), 3);
+    assert_eq!(focus_nodes[0].0, vis_node);
+    assert_eq!(focus_nodes[1].0, near_node);
+    assert_eq!(focus_nodes[2].0, far_node);
+    assert!(focus_nodes[1].1.is_some() && focus_nodes[2].1.is_some());
+
+    let mut a11y_builder = crate::a11y::TreeBuilder::new(NodeId(1), NodeId(1));
+    let mut bounds = std::collections::HashMap::new();
+    retained.emit_declared_a11y([0.0, 0.0], |_| None, &[], &mut a11y_builder, &mut bounds);
+    let a11y_tree = a11y_builder.finish(Node::new(Role::Window));
+    let a11y_ids: Vec<NodeId> = a11y_tree.update.nodes.into_iter().map(|(id, _)| id).collect();
+    assert!(a11y_ids.contains(&vis_node));
+    assert!(a11y_ids.contains(&near_node));
+    assert!(a11y_ids.contains(&far_node));
+}

@@ -390,6 +390,42 @@ impl<K, T, O> Default for SubtreeCache<K, T, O> {
     }
 }
 
+trait Truncatable {
+    fn len(&self) -> usize;
+    fn truncate(&mut self, len: usize);
+}
+
+impl<T> Truncatable for Vec<T> {
+    fn len(&self) -> usize { Vec::len(self) }
+    fn truncate(&mut self, len: usize) { Vec::truncate(self, len); }
+}
+
+impl Truncatable for ClipTree {
+    fn len(&self) -> usize { self.nodes().len() }
+    fn truncate(&mut self, len: usize) { ClipTree::truncate(self, len); }
+}
+
+impl Truncatable for ScrollTree {
+    fn len(&self) -> usize { ScrollTree::len(self) }
+    fn truncate(&mut self, len: usize) { ScrollTree::truncate(self, len); }
+}
+
+impl<T> Truncatable for HitRegistry<T> {
+    fn len(&self) -> usize { HitRegistry::len(self) }
+    fn truncate(&mut self, len: usize) { HitRegistry::truncate(self, len); }
+}
+
+pub(crate) struct SubtreeMark {
+    lens: [usize; 23],
+    active_parent: Option<usize>,
+    active_bounds: Option<(usize, Rect)>,
+    transient: Option<ctk_scene::NonmodalTransient>,
+    root_transform: Option<TransformId>,
+    base_rect: Rect,
+    modal: Option<ModalFocus>,
+    flags: [bool; 3],
+}
+
 pub struct SubtreeBuilder<T, O> {
     pub list: DisplayList,
     pub clips: ClipTree,
@@ -454,6 +490,37 @@ impl<T, O> SubtreeBuilder<T, O> {
     pub fn declares_a11y(&self) -> bool { self.declares_a11y }
     pub(crate) fn set_declares_a11y(&mut self, enabled: bool) -> bool {
         std::mem::replace(&mut self.declares_a11y, enabled)
+    }
+
+    fn paint_buffers(&mut self) -> [&mut dyn Truncatable; 23] {
+        [
+            &mut self.list.commands, &mut self.list.layers, &mut self.clips, &mut self.effects,
+            &mut self.surfaces, &mut self.scrolls, &mut self.hits, &mut self.hit_owners,
+            &mut self.hit_transforms, &mut self.overlays, &mut self.popup_triggers, &mut self.pen_surfaces,
+            &mut self.transforms, &mut self.declared_scales, &mut self.declared_translations,
+            &mut self.declared_settle_translations, &mut self.declared_live_translations,
+            &mut self.declared_live_clips, &mut self.declared_opacities, &mut self.a11y_transforms,
+            &mut self.content_damage_base, &mut self.interactive_targets, &mut self.interaction_read_targets,
+        ]
+    }
+
+    pub(crate) fn mark(&mut self) -> SubtreeMark {
+        let active_parent = self.hits.active_parent;
+        let active_bounds = self.hits.active_bounds;
+        let (transient, root_transform, base_rect, modal) = (self.transient, self.root_transform, self.base_rect, self.modal);
+        let flags = [self.elevated, self.used_interaction, self.used_focus];
+        let lens = self.paint_buffers().map(|buf| buf.len());
+        SubtreeMark { lens, active_parent, active_bounds, transient, root_transform, base_rect, modal, flags }
+    }
+
+    pub(crate) fn rewind_paint(&mut self, mark: SubtreeMark) {
+        for (buf, len) in self.paint_buffers().into_iter().zip(mark.lens) {
+            buf.truncate(len);
+        }
+        self.hits.active_parent = mark.active_parent; self.hits.active_bounds = mark.active_bounds;
+        self.transient = mark.transient; self.root_transform = mark.root_transform;
+        self.base_rect = mark.base_rect; self.modal = mark.modal;
+        [self.elevated, self.used_interaction, self.used_focus] = mark.flags;
     }
 
     pub fn interaction_for(

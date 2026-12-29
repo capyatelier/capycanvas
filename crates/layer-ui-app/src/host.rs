@@ -918,7 +918,7 @@ impl<'a> CapyCtx<'a> {
 
 pub(crate) struct CapyEventCtx<'a> {
     state: &'a mut HostState, layout: Arc<LayoutTree>, origin: Option<Arc<LayoutTree>>, scroll_offsets: &'a [ScrollHitOffset],
-    focused: Option<NodeId>, focused_hit: Option<LocalHit>, now_ns: u64,
+    focused: Option<NodeId>, focused_hit: Option<LocalHit>, focus_hit: Option<(NodeId, LocalHit)>, now_ns: u64,
 }
 impl<'a> CapyEventCtx<'a> {
     pub(crate) fn new(
@@ -935,7 +935,7 @@ impl<'a> CapyEventCtx<'a> {
     fn with_contact(
         state: &'a mut HostState, layout: Arc<LayoutTree>, origin: Option<Arc<LayoutTree>>, scroll_offsets: &'a [ScrollHitOffset],
         focused: Option<NodeId>, now_ns: u64,
-    ) -> Self { Self { state, layout, origin, scroll_offsets, focused, focused_hit: None, now_ns } }
+    ) -> Self { Self { state, layout, origin, scroll_offsets, focused, focused_hit: None, focus_hit: None, now_ns } }
     pub(crate) fn layout(&self) -> &LayoutTree { &self.layout }
     pub(crate) fn layout_arc(&self) -> Arc<LayoutTree> { self.layout.clone() }
     pub(crate) fn hit_layout(&self) -> &LayoutTree { self.origin.as_deref().unwrap_or(&self.layout) }
@@ -958,6 +958,12 @@ impl<'a> CapyEventCtx<'a> {
     pub(crate) fn state(&self) -> &HostState { self.state }
     pub(crate) fn state_mut(&mut self) -> &mut HostState { self.state }
     pub(crate) fn focused_hit(&self) -> Option<LocalHit> { self.focused_hit }
+    pub(crate) fn focus_hit(&self, node: NodeId) -> Option<LocalHit> {
+        self.focus_hit
+            .filter(|(id, _)| *id == node)
+            .map(|(_, hit)| hit)
+            .or_else(|| (self.focused == Some(node)).then_some(self.focused_hit).flatten())
+    }
     pub(crate) fn focused(&self) -> Option<NodeId> { self.focused }
 
     pub(crate) fn tool_click(
@@ -3193,13 +3199,14 @@ impl WorkspaceHost {
     pub fn apply_accessibility_action(&mut self, req: ActionRequest, now_ns: u64) -> UiEventOutcome {
         let opener_mount = self.state.popups.opener().map(|(m, _)| m);
         let focused = self.components.focused_node();
+        let focus_hit = self.components.focus().hit_of(req.target_node).map(|hit| (req.target_node, hit));
         let presented = self.inputs.presented().is_some();
         let layout = self.presented_input_layout();
         let popup_owner = a11y::popups::POPUP_A11Y_IDS.contains_node(&self.state.popups, req.target_node).then_some(ComponentKey::Popups);
         let ctx_layout = layout.clone();
         let win = dispatch_accessibility_action(
             &mut self.components, &mut self.state, &req, presented.then(|| layout.semantics.as_deref()).flatten(), popup_owner, &self.scroll_offsets,
-            |s, offsets| CapyEventCtx::with_layout(s, ctx_layout, offsets, focused, now_ns),
+            |s, offsets| CapyEventCtx { focus_hit, ..CapyEventCtx::with_layout(s, ctx_layout, offsets, focused, now_ns) },
         );
         self.record_popup_rename_invoker(opener_mount, &win);
         self.finish_outcome(win, now_ns)
