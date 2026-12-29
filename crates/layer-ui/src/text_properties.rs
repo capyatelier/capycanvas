@@ -1022,7 +1022,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         let items: Vec<_> = match self.typing_property_target().filter(|typed| typed.layer == layer) {
             Some(typed) => typed.item.into_iter().collect(),
             None if self.typing.open() => Vec::new(),
-            None => self.texts_in_reach(layer),
+            None => self.texts_for_properties(layer).into_iter().map(|(item, _)| item).collect(),
         };
         let document = self.engine.document();
         let object = document.scene().vector_layer(layer).ok_or_else(invalid)?;

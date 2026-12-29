@@ -2914,3 +2914,19 @@ fn a_balloon_outside_its_panel_refuses_outline_commands_and_stays_when_a_stroke_
     assert!(object(&s).path_item(line).is_none(), "the visible shape is erased");
     assert!(object(&s).path_item(balloon) == before.path_item(balloon), "the hidden balloon stays");
 }
+
+#[test]
+fn the_outline_of_the_words_is_set_with_their_balloon_selected() {
+    let (mut s, layer, [balloon, _]) = balloons_on_one_layer();
+    s.select_vector_items(layer, [balloon].into()).unwrap();
+    let steps = s.engine.undo_len();
+    let widths = |s: &UiSession<Recorder>| {
+        let object = s.engine.document().scene().vector_layer(layer).unwrap();
+        object.records().filter_map(|(_, record)| record.text()).map(|text| (text.links.contains(&balloon), text.outline_stroke().map(|stroke| stroke.width))).collect::<Vec<_>>()
+    };
+    balloon_prop_set(&mut s, layer, "text_outline", layer_core::EffectValue::Toggle(true));
+    assert!(widths(&s).iter().all(|(inside, width)| *inside == width.is_some()), "only the words of this balloon get an outline");
+    balloon_prop_set(&mut s, layer, "text_outline_width", layer_core::EffectValue::Number(3.));
+    assert_eq!(widths(&s).into_iter().find_map(|(inside, width)| inside.then_some(width)), Some(Some(6.)));
+    assert_eq!((s.state.notice.clone(), s.engine.undo_len()), (None, steps + 2));
+}
