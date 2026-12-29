@@ -268,33 +268,49 @@ fn interrupted_held_ink_commits_while_oversized_contacts_are_discarded() {
     let committed=s.engine.metrics().committed_strokes;
     s.renderer_mut().painting_unready=true;
 
-    s.pen(event(&s, 6, PenPhase::Down, 0.5));
+    s.pen(fixed_event(&s, 6, PenPhase::Down));
     for sequence in 7..8 + HELD_SAMPLES as u64 {
-        s.pen(event(&s, sequence, PenPhase::Move, 0.5));
+        s.pen(fixed_event(&s, sequence, PenPhase::Move));
     }
-    assert!(!s.holding_input(), "an oversized contact is dropped");
-    s.pen(event(&s, 9 + HELD_SAMPLES as u64, PenPhase::Up, 0.5));
+    assert!(s.holding_input() && s.deferred_edits.len() == HELD_SAMPLES);
+    assert!(s.discarded_contacts.contains(&1));
+    s.pen(fixed_event(&s, 9 + HELD_SAMPLES as u64, PenPhase::Up));
+    assert!(s.discarded_contacts.is_empty());
     s.renderer_mut().painting_unready = false;
     settle(&mut s);
     assert!(!s.holding_input());
-    assert_eq!(s.engine.metrics().committed_strokes, committed);
-    s.pen(event(&s, 10 + HELD_SAMPLES as u64, PenPhase::Down, 0.5));
-    s.pen(event(&s, 11 + HELD_SAMPLES as u64, PenPhase::Up, 0.5));
+    assert_eq!(s.engine.metrics().committed_strokes, committed + 1);
+    s.pen(fixed_event(&s, 10 + HELD_SAMPLES as u64, PenPhase::Down));
+    s.pen(fixed_event(&s, 11 + HELD_SAMPLES as u64, PenPhase::Up));
     settle(&mut s);
-    assert_eq!(s.engine.metrics().committed_strokes, committed + 1, "the device paints again after its discarded contact ends");
+    assert_eq!(s.engine.metrics().committed_strokes, committed + 2, "the device paints again after its capped contact ends");
 }
 
 #[test]
 fn completed_contacts_keep_the_held_queue_bounded() {
     let mut s = held_session();
     let committed = s.engine.metrics().committed_strokes;
-    for contact in 0..HELD_SAMPLES / 2 + 1 {
-        for (step, phase) in [(0, PenPhase::Down), (1, PenPhase::Up)] {
-            s.pen(event(&s, (contact * 2 + step) as u64, phase, 0.5));
+    let mut seq = 0u64;
+    for _ in 0..HELD_QUEUE_LIMIT / 64 {
+        s.pen(fixed_event(&s, seq, PenPhase::Down));
+        seq += 1;
+        for _ in 0..62 {
+            s.pen(fixed_event(&s, seq, PenPhase::Move));
+            seq += 1;
         }
+        s.pen(fixed_event(&s, seq, PenPhase::Up));
+        seq += 1;
     }
-    assert_eq!(s.deferred_edits.len(), HELD_SAMPLES);
+    s.pen(fixed_event(&s, seq, PenPhase::Down));
+    s.pen(fixed_event(&s, seq + 1, PenPhase::Up));
+    assert_eq!(s.deferred_edits.len(), HELD_QUEUE_LIMIT);
+    assert!(matches!(&s.deferred_edits.front().unwrap().input, EditInput::Pen { event, .. } if event.sequence == 0));
     assert!(s.discarded_contacts.is_empty());
+    assert_eq!(s.notice_message(), Some(MessageId::COMMANDS_WAIT_FOR_CURRENT_EDIT));
+    assert_eq!(
+        notice_text(&s),
+        Some(s.localization().text(MessageId::COMMANDS_WAIT_FOR_CURRENT_EDIT).as_ref()),
+    );
     assert_eq!(s.engine.metrics().committed_strokes, committed);
 }
 
@@ -1658,4 +1674,639 @@ fn fill_up_goes_ahead_of_queued_layer_select_after_selection_capture() {
     assert_ne!(s.engine.checkpoint(), checkpoint_before_up, "Fill must commit to layer A");
     assert!(s.deferred_edits.is_empty(), "queued LayerAction::Select must drain after Fill commits");
     assert_eq!(s.engine.document().working.occurrence, Some(layer_b));
+}
+
+#[test]
+fn held_stroke_uses_direct_input_budget_and_notifies_when_exceeded() {
+    let mut s = session(Platform::Gtk);
+    s.frame(1, 1).unwrap();
+    invoke(&mut s, CommandId::SelectionBrush);
+    let pen_at = |s: &mut UiSession<Recorder>, seq: u64, phase: PenPhase, x: f32| {
+        let mut e = event(s, seq, phase, 1.0);
+        e.surface_position = layer_core::Point { x, y: 100.0 };
+        s.pen(e);
+    };
+    let reply_paint = |s: &mut UiSession<Recorder>, value: u32| {
+        let id = s.engine.backend().selection_updates.last().unwrap().id;
+        s.engine.backend_mut().selection_reply = Some(layer_render::SelectionPaintResult {
+            changed: true,
+            request_id: id,
+            pixels: std::sync::Arc::new(
+                layer_core::SelectionPixels::bytes([4, 1], [0, 0, 4, 1], vec![value]).unwrap(),
+            ),
+        });
+    };
+
+    pen_at(&mut s, 1, PenPhase::Down, 100.0);
+    pen_at(&mut s, 2, PenPhase::Up, 110.0);
+    s.frame(2, 2).unwrap();
+    invoke(&mut s, CommandId::SelectionEditing);
+
+    pen_at(&mut s, 3, PenPhase::Down, 120.0);
+    for seq in 4..5002u64 {
+        pen_at(&mut s, seq, PenPhase::Move, 120.0 + (seq % 40) as f32);
+    }
+    pen_at(&mut s, 5002, PenPhase::Up, 160.0);
+    assert!(s.holding_input(), "5000-sample held stroke B must remain queued behind A");
+    assert_eq!(notice_text(&s), None);
+
+    reply_paint(&mut s, 0xff00_00ff);
+    s.frame(3, 3).unwrap();
+    s.frame(4, 4).unwrap();
+    assert!(s.painted_selections.busy(), "stroke B must start painting after A finishes");
+    reply_paint(&mut s, 0x8080_8080);
+    s.frame(5, 5).unwrap();
+    assert!(!s.painted_selections.busy());
+    assert_eq!(s.engine.undo_len(), 2, "both A and 5000-sample held stroke B must commit");
+
+    let mut held = held_session();
+    held.pen(fixed_event(&held, 1, PenPhase::Down));
+    for seq in 2..=131_073u64 {
+        held.pen(fixed_event(&held, seq, PenPhase::Move));
+    }
+    assert!(held.holding_input() && held.deferred_edits.len() == HELD_SAMPLES);
+    assert_eq!(held.notice_message(), Some(MessageId::COMMON_STROKE_INPUT_LIMIT));
+    assert_eq!(
+        notice_text(&held),
+        Some(held.localization().text(MessageId::COMMON_STROKE_INPUT_LIMIT).as_ref()),
+        "user must be told when held stroke exceeds the input limit"
+    );
+    held.pen(fixed_event(&held, 131_074, PenPhase::Up));
+    held.renderer_mut().painting_unready = false;
+    settle(&mut held);
+    assert!(!held.holding_input() && held.deferred_edits.is_empty());
+    assert_eq!(held.engine.metrics().committed_strokes, 1);
+}
+
+fn fixed_event(session: &UiSession<Recorder>, sequence: u64, phase: PenPhase) -> PenEvent {
+    PenEvent {
+        surface_position: layer_core::Point { x: 200.0, y: 300.0 },
+        ..event(session, sequence, phase, 0.5)
+    }
+}
+
+fn fixed_contact_sample(s: &mut UiSession<Recorder>, sequence: u64, phase: PenPhase) {
+    let event = fixed_event(s, sequence, phase);
+    let contact_phase = match phase {
+        PenPhase::Down => ContactPhase::Down,
+        PenPhase::Up => ContactPhase::Up,
+        PenPhase::Cancel => ContactPhase::Cancel,
+        _ => ContactPhase::Move,
+    };
+    let reply = s
+        .input(UiInput::Pointer {
+            id: event.device_id,
+            phase: contact_phase,
+            kind: PointerKind::Pen,
+            button: PointerButton::Primary,
+            position: [event.surface_position.x, event.surface_position.y],
+            time_ns: event.timestamp_ns,
+        })
+        .unwrap();
+    if reply.paint {
+        s.pen(event);
+    }
+}
+
+#[test]
+fn held_per_contact_allowance_preserves_earlier_contact_and_undo_order() {
+    let mut s = session(Platform::Gtk);
+    s.frame(1, 1).unwrap();
+    s.pen(fixed_event(&s, 1, PenPhase::Down));
+    s.pen(fixed_event(&s, 2, PenPhase::Up));
+    settle(&mut s);
+    assert_eq!(s.engine.undo_len(), 1);
+    let after_first = s.engine.checkpoint();
+
+    s.renderer_mut().painting_unready = true;
+    s.pen(fixed_event(&s, 10, PenPhase::Down));
+    s.pen(fixed_event(&s, 11, PenPhase::Up));
+    invoke(&mut s, CommandId::Undo);
+
+    s.pen(fixed_event(&s, 100, PenPhase::Down));
+    for seq in 101..100 + (HELD_SAMPLES - 2) as u64 {
+        s.pen(fixed_event(&s, seq, PenPhase::Move));
+    }
+    for c in 0..25u64 {
+        let mut corr = fixed_event(&s, 101 + c, PenPhase::Move);
+        corr.flags = SampleFlags(SampleFlags::PRIMARY.0 | SampleFlags::CORRECTION.0);
+        s.pen(corr);
+    }
+    s.pen(fixed_event(&s, 100 + (HELD_SAMPLES - 2) as u64, PenPhase::Up));
+
+    assert_eq!(notice_text(&s), None, "each contact fits within the per-contact real-sample allowance");
+    assert!(
+        matches!(&s.deferred_edits.front().unwrap().input, EditInput::Pen { event, .. } if event.sequence == 10),
+        "first held contact must remain at the front instead of being discarded"
+    );
+
+    s.renderer_mut().painting_unready = false;
+    settle(&mut s);
+    assert!(s.deferred_edits.is_empty());
+    assert_eq!(s.engine.undo_len(), 2, "Undo must reverse the first held contact, not the earlier committed edit");
+    assert!(s.engine.undo().unwrap());
+    assert_eq!(s.engine.checkpoint(), after_first);
+}
+
+#[test]
+fn held_over_budget_contact_keeps_prefix_without_disturbing_earlier_contacts_or_undo() {
+    let mut s = session(Platform::Gtk);
+    s.frame(1, 1).unwrap();
+    s.pen(fixed_event(&s, 1, PenPhase::Down));
+    s.pen(fixed_event(&s, 2, PenPhase::Up));
+    settle(&mut s);
+    let after_first = s.engine.checkpoint();
+
+    s.renderer_mut().painting_unready = true;
+    s.pen(fixed_event(&s, 10, PenPhase::Down));
+    s.pen(fixed_event(&s, 11, PenPhase::Up));
+    invoke(&mut s, CommandId::Undo);
+
+    s.pen(fixed_event(&s, 100, PenPhase::Down));
+    for seq in 101..101 + HELD_SAMPLES as u64 + 5 {
+        s.pen(fixed_event(&s, seq, PenPhase::Move));
+    }
+    assert_eq!(s.notice_message(), Some(MessageId::COMMON_STROKE_INPUT_LIMIT));
+    assert_eq!(
+        notice_text(&s),
+        Some(s.localization().text(MessageId::COMMON_STROKE_INPUT_LIMIT).as_ref()),
+    );
+    assert!(s.discarded_contacts.contains(&1));
+    assert!(
+        matches!(&s.deferred_edits.front().unwrap().input, EditInput::Pen { event, .. } if event.sequence == 10),
+        "over-budget second contact must not evict the first contact"
+    );
+    assert_eq!(s.deferred_edits.len(), 2 + 1 + HELD_SAMPLES);
+
+    s.pen(fixed_event(&s, 101 + HELD_SAMPLES as u64 + 5, PenPhase::Up));
+    assert!(s.discarded_contacts.is_empty());
+
+    s.renderer_mut().painting_unready = false;
+    settle(&mut s);
+    assert!(s.deferred_edits.is_empty());
+    assert_eq!(s.engine.undo_len(), 2, "kept prefix of contact 2 must commit while Undo reverses contact 1");
+    assert!(s.engine.undo().unwrap());
+    assert_eq!(s.engine.checkpoint(), after_first);
+}
+
+#[test]
+fn document_switch_counts_paired_sample_once_and_keeps_earlier_strokes_and_prefix() {
+    let (mut outgoing, mut incoming) = (session(Platform::Gtk), session(Platform::Gtk));
+    outgoing.frame(1, 1).unwrap();
+    incoming.frame(1, 1).unwrap();
+    incoming.park_document().unwrap();
+    let switch = outgoing.prepare_document_switch().unwrap();
+
+    fixed_contact_sample(&mut outgoing, 1, PenPhase::Down);
+    fixed_contact_sample(&mut outgoing, 2, PenPhase::Up);
+    fixed_contact_sample(&mut outgoing, 10, PenPhase::Down);
+    for seq in 11..10 + 65_537u64 {
+        fixed_contact_sample(&mut outgoing, seq, PenPhase::Move);
+    }
+    assert_eq!(notice_text(&outgoing), None, "65,537 paired samples must not hit the 131,072 contact limit");
+    assert_eq!(outgoing.switch_contacts.held.len(), (2 + 65_537) * 2);
+
+    for seq in 10 + 65_537u64..11 + HELD_SAMPLES as u64 + 10 {
+        fixed_contact_sample(&mut outgoing, seq, PenPhase::Move);
+    }
+    assert_eq!(outgoing.notice_message(), Some(MessageId::COMMON_STROKE_INPUT_LIMIT));
+    assert_eq!(
+        notice_text(&outgoing),
+        Some(outgoing.localization().text(MessageId::COMMON_STROKE_INPUT_LIMIT).as_ref()),
+    );
+    assert_eq!(outgoing.switch_contacts.held.len(), (2 + HELD_SAMPLES) * 2);
+    let mut prev_pointer = false;
+    for (_, entry) in &outgoing.switch_contacts.held {
+        match entry {
+            SwitchInput::Pointer(_, _) => prev_pointer = true,
+            SwitchInput::Pen(_) => {
+                assert!(prev_pointer, "every held Pen event must follow its paired Pointer event");
+                prev_pointer = false;
+            }
+        }
+    }
+    fixed_contact_sample(&mut outgoing, 11 + HELD_SAMPLES as u64 + 10, PenPhase::Up);
+
+    outgoing.park_document().unwrap();
+    incoming.inherit_window_state(&outgoing).unwrap();
+    incoming.replace_renderer(Recorder::default()).unwrap();
+    drop(switch);
+    settle(&mut incoming);
+    assert_eq!(incoming.engine.metrics().committed_strokes, 2);
+}
+
+#[test]
+fn direct_ring_overflow_caps_at_contact_budget_without_unbounded_queue_growth() {
+    let mut s = session(Platform::Gtk);
+    s.frame(1, 1).unwrap();
+    s.pen(fixed_event(&s, 1, PenPhase::Down));
+    for seq in 2..=HELD_SAMPLES as u64 + 128 {
+        s.pen(fixed_event(&s, seq, PenPhase::Move));
+    }
+    assert_eq!(s.deferred_edits.len(), HELD_SAMPLES - 8_192);
+    assert!(s.discarded_contacts.contains(&1));
+    assert_eq!(s.notice_message(), Some(MessageId::COMMON_STROKE_INPUT_LIMIT));
+    assert_eq!(
+        notice_text(&s),
+        Some(s.localization().text(MessageId::COMMON_STROKE_INPUT_LIMIT).as_ref()),
+    );
+    s.pen(fixed_event(&s, HELD_SAMPLES as u64 + 129, PenPhase::Up));
+    assert!(s.discarded_contacts.is_empty());
+    settle(&mut s);
+    assert!(s.deferred_edits.is_empty());
+    assert_eq!(s.engine.metrics().committed_strokes, 1);
+}
+
+#[test]
+fn held_queue_storage_overflow_refuses_only_incoming_contact_with_truthful_notice_and_spends_retired_undo() {
+    let mut s = session(Platform::Gtk);
+    s.frame(1, 1).unwrap();
+    s.pen(fixed_event(&s, 1, PenPhase::Down));
+    s.pen(fixed_event(&s, 2, PenPhase::Up));
+    settle(&mut s);
+
+    s.renderer_mut().painting_unready = true;
+    s.pen(fixed_event(&s, 10, PenPhase::Down));
+    s.pen(fixed_event(&s, 11, PenPhase::Up));
+    invoke(&mut s, CommandId::Undo);
+    let mut seq = 100u64;
+    s.pen(fixed_event(&s, seq, PenPhase::Down));
+    seq += 1;
+    for _ in 0..(HELD_SAMPLES - 4) {
+        s.pen(fixed_event(&s, seq, PenPhase::Move));
+        seq += 1;
+    }
+    s.pen(fixed_event(&s, seq, PenPhase::Up));
+    seq += 1;
+    s.pen(fixed_event(&s, seq, PenPhase::Down));
+    seq += 1;
+    for _ in 0..(HELD_SAMPLES - 2) {
+        s.pen(fixed_event(&s, seq, PenPhase::Move));
+        seq += 1;
+    }
+    s.pen(fixed_event(&s, seq, PenPhase::Up));
+    seq += 1;
+    assert_eq!(notice_text(&s), None);
+
+    s.pen(fixed_event(&s, seq, PenPhase::Down));
+    s.pen(fixed_event(&s, seq + 1, PenPhase::Move));
+    s.pen(fixed_event(&s, seq + 2, PenPhase::Up));
+    assert_eq!(s.deferred_edits.len(), HELD_SAMPLES * 2 + 1);
+    assert!(
+        matches!(&s.deferred_edits.front().unwrap().input, EditInput::Pen { event, .. } if event.sequence == 10),
+        "queue storage overflow must preserve the earliest admitted contact"
+    );
+    assert!(matches!(
+        &s.deferred_edits[2].input,
+        EditInput::Action(UiAction::Invoke { command: CommandId::Undo })
+    ));
+    assert_eq!(s.notice_message(), Some(MessageId::COMMANDS_WAIT_FOR_CURRENT_EDIT));
+    assert_eq!(
+        notice_text(&s),
+        Some(s.localization().text(MessageId::COMMANDS_WAIT_FOR_CURRENT_EDIT).as_ref()),
+        "refused contact with no kept paint must not claim the paint was kept"
+    );
+    assert!(s.discarded_contacts.is_empty());
+
+    let mut retired = session(Platform::Gtk);
+    retired.frame(1, 1).unwrap();
+    retired.pen(fixed_event(&retired, 1, PenPhase::Down));
+    retired.pen(fixed_event(&retired, 2, PenPhase::Up));
+    settle(&mut retired);
+    let retired_after_first = retired.engine.checkpoint();
+    retired.renderer_mut().painting_unready = true;
+    retired.pen(fixed_event(&retired, 10, PenPhase::Down));
+    retired.pen(fixed_event(&retired, 11, PenPhase::Up));
+    invoke(&mut retired, CommandId::Undo);
+    retired.renderer_mut().brush_unavailable = true;
+    retired.renderer_mut().painting_unready = false;
+    settle(&mut retired);
+    assert!(retired.deferred_edits.is_empty());
+    assert_eq!(retired.engine.undo_len(), 1, "retiring a held contact must spend its queued Undo");
+    assert_eq!(retired.engine.checkpoint(), retired_after_first);
+}
+
+#[test]
+fn queued_save_as_between_strokes_saves_first_stroke_only_and_draws_second_after() {
+    let mut s = session(Platform::Gtk);
+    s.frame(1, 1).unwrap();
+    let target = s.engine.document().working.target.unwrap();
+    let SourceTarget::Paint(paint) = target else { panic!("paint target") };
+    let empty_root = s.engine.document().target_raster(target).unwrap().identity();
+    let save_requests = |s: &UiSession<Recorder>| {
+        s.state
+            .requests
+            .iter()
+            .filter_map(|r| {
+                matches!(r.kind, HostRequestKind::Document { request: DocumentRequest::Save { .. } })
+                    .then_some(r.id)
+            })
+            .collect::<Vec<_>>()
+    };
+
+    pen_at(&mut s, 1, PenPhase::Down, [200., 300.]);
+    pen_at(&mut s, 2, PenPhase::Up, [200., 300.]);
+    s.dispatch(UiAction::Invoke { command: CommandId::SaveDocumentAs }).unwrap();
+    pen_at(&mut s, 3, PenPhase::Down, [420., 300.]);
+    pen_at(&mut s, 4, PenPhase::Up, [420., 300.]);
+
+    settle(&mut s);
+    let ids = save_requests(&s);
+    assert_eq!(ids.len(), 1, "Save As queued ahead of stroke B must emit one save request");
+    assert_eq!(notice_text(&s), None);
+    assert_eq!(s.engine.metrics().committed_strokes, 1, "only stroke A must be committed before Save As");
+    assert!(s.holding_input(), "stroke B must wait behind Save As");
+
+    let after_a_root = s.engine.document().target_raster(target).unwrap().identity();
+    assert_ne!(after_a_root, empty_root);
+    let project = s
+        .capture_project_save(
+            ids[0],
+            DocumentLocation { uri: "file:///after-a.capy".into(), name: "after-a.capy".into() },
+        )
+        .unwrap();
+    let saved_root = project.artwork.paint.get(paint).unwrap().raster.identity();
+    assert_eq!(saved_root, after_a_root, "saved project must hold stroke A and not stroke B");
+    assert_eq!(project.checkpoint.edit_checkpoint, s.engine.checkpoint());
+    let dabs_before_b = s.renderer_mut().recorded_dabs.len();
+
+    s.complete_document_request(ids[0], Ok(true)).unwrap();
+    settle(&mut s);
+    assert!(s.deferred_edits.is_empty());
+    assert_eq!(s.engine.metrics().committed_strokes, 2, "stroke B must draw and commit after Save As completes");
+    assert!(s.renderer_mut().recorded_dabs.len() > dabs_before_b);
+    assert_ne!(s.engine.document().target_raster(target).unwrap().identity(), saved_root);
+    assert!(save_requests(&s).is_empty(), "completed save request clears without emitting another");
+}
+
+#[test]
+fn queued_export_between_strokes_exports_first_stroke_only_and_draws_second_after() {
+    let mut s = session(Platform::Gtk);
+    s.frame(1, 1).unwrap();
+    let target = s.engine.document().working.target.unwrap();
+    let SourceTarget::Paint(paint) = target else { panic!("paint target") };
+    let empty_root = s.engine.document().target_raster(target).unwrap().identity();
+    let export_requests = |s: &UiSession<Recorder>| {
+        s.state
+            .requests
+            .iter()
+            .filter_map(|r| {
+                matches!(r.kind, HostRequestKind::Document { request: DocumentRequest::Export { .. } })
+                    .then_some(r.id)
+            })
+            .collect::<Vec<_>>()
+    };
+
+    pen_at(&mut s, 1, PenPhase::Down, [200., 300.]);
+    pen_at(&mut s, 2, PenPhase::Up, [200., 300.]);
+    s.dispatch(UiAction::Invoke { command: CommandId::ExportDocument }).unwrap();
+    pen_at(&mut s, 3, PenPhase::Down, [420., 300.]);
+    pen_at(&mut s, 4, PenPhase::Up, [420., 300.]);
+
+    settle(&mut s);
+    let ids = export_requests(&s);
+    assert_eq!(ids.len(), 1, "Export queued ahead of stroke B must emit one export request");
+    assert_eq!(notice_text(&s), None);
+    assert_eq!(s.engine.metrics().committed_strokes, 1, "only stroke A must be committed before Export");
+    assert!(s.holding_input(), "stroke B must wait behind Export");
+
+    let after_a_root = s.engine.document().target_raster(target).unwrap().identity();
+    assert_ne!(after_a_root, empty_root);
+    let exported = s.capture_project_export(ids[0]).unwrap();
+    let exported_root = exported.capture.artwork.paint.get(paint).unwrap().raster.identity();
+    assert_eq!(exported_root, after_a_root, "exported project must hold stroke A and not stroke B");
+    let dabs_before_b = s.renderer_mut().recorded_dabs.len();
+
+    s.complete_document_request(ids[0], Ok(true)).unwrap();
+    settle(&mut s);
+    assert!(s.deferred_edits.is_empty());
+    assert_eq!(s.engine.metrics().committed_strokes, 2, "stroke B must draw and commit after Export completes");
+    assert!(s.renderer_mut().recorded_dabs.len() > dabs_before_b);
+    assert_ne!(s.engine.document().target_raster(target).unwrap().identity(), exported_root);
+    assert!(export_requests(&s).is_empty());
+}
+
+#[test]
+fn retiring_unready_brush_contact_drops_trailing_correction_and_spends_undo() {
+    let mut s = session(Platform::Gtk);
+    s.frame(1, 1).unwrap();
+    s.pen(fixed_event(&s, 1, PenPhase::Down));
+    s.pen(fixed_event(&s, 2, PenPhase::Up));
+    settle(&mut s);
+    assert_eq!(s.engine.undo_len(), 1);
+    let after_a = s.engine.checkpoint();
+
+    s.renderer_mut().painting_unready = true;
+    s.pen(fixed_event(&s, 10, PenPhase::Down));
+    let up = PenEvent {
+        flags: SampleFlags(SampleFlags::PRIMARY.0 | SampleFlags::ESTIMATED.0),
+        ..fixed_event(&s, 11, PenPhase::Up)
+    };
+    s.pen(up);
+    invoke(&mut s, CommandId::Undo);
+    s.pen(PenEvent {
+        pressure: 0.8,
+        flags: SampleFlags(SampleFlags::PRIMARY.0 | SampleFlags::CORRECTION.0),
+        ..up
+    });
+
+    s.renderer_mut().brush_unavailable = true;
+    s.renderer_mut().painting_unready = false;
+    settle(&mut s);
+    assert!(s.deferred_edits.is_empty());
+    assert_eq!(s.engine.undo_len(), 1, "B's late correction must retire with B so B's Undo is spent");
+    assert_eq!(s.engine.checkpoint(), after_a);
+
+    let mut next = session(Platform::Gtk);
+    next.frame(1, 1).unwrap();
+    next.pen(fixed_event(&next, 1, PenPhase::Down));
+    next.pen(fixed_event(&next, 2, PenPhase::Up));
+    settle(&mut next);
+    let after_first = next.engine.checkpoint();
+
+    let pb = layer_core::DefaultBrushPreset::Paintbrush as u32;
+    let pencil = layer_core::DefaultBrushPreset::Pencil as u32;
+    let tip_pixels: Arc<[u8]> = vec![220u8; 16 * 16].into();
+    let tip_id = layer_core::tip_masks::tip_identity(16, 16, &tip_pixels);
+    let tip_asset = layer_core::tip_masks::tip_asset_id(&tip_id);
+    next.try_mutate_session(|m| {
+        m.tools.set_tip(pb, crate::TipTarget::Primary, crate::brush_settings::SavedBrushTip::image(tip_asset.clone()))
+    })
+    .unwrap();
+    next.dispatch(UiAction::SelectBrush { id: pb }).unwrap();
+    next.pen(fixed_event(&next, 10, PenPhase::Down));
+    let up_b = PenEvent {
+        flags: SampleFlags(SampleFlags::PRIMARY.0 | SampleFlags::ESTIMATED.0),
+        ..fixed_event(&next, 11, PenPhase::Up)
+    };
+    next.pen(up_b);
+    invoke(&mut next, CommandId::Undo);
+    next.pen(PenEvent {
+        pressure: 0.8,
+        flags: SampleFlags(SampleFlags::PRIMARY.0 | SampleFlags::CORRECTION.0),
+        ..up_b
+    });
+    next.dispatch(UiAction::SelectBrush { id: pencil }).unwrap();
+    next.pen(fixed_event(&next, 20, PenPhase::Down));
+    let up_c = PenEvent {
+        flags: SampleFlags(SampleFlags::PRIMARY.0 | SampleFlags::ESTIMATED.0),
+        ..fixed_event(&next, 21, PenPhase::Up)
+    };
+    next.pen(up_c);
+    next.pen(PenEvent {
+        pressure: 0.9,
+        flags: SampleFlags(SampleFlags::PRIMARY.0 | SampleFlags::CORRECTION.0),
+        ..up_c
+    });
+
+    let tip_req = next
+        .state
+        .requests
+        .iter()
+        .find_map(|r| {
+            matches!(&r.kind, HostRequestKind::Paper { request: crate::paper_library::PaperRequest::LoadTip { id } } if id == &tip_id)
+                .then_some(r.id)
+        })
+        .unwrap();
+    next.dispatch(UiAction::CompleteRequest { id: tip_req, error: Some("missing".into()) }).unwrap();
+    settle(&mut next);
+    assert!(next.deferred_edits.is_empty());
+    assert_eq!(next.engine.undo_len(), 2, "C on the same device must survive past B's retirement");
+    assert!(next.engine.undo().unwrap());
+    assert_eq!(next.engine.checkpoint(), after_first);
+}
+
+#[test]
+fn refused_wet_capture_contact_drops_trailing_correction_and_spends_undo() {
+    let mut s = session(Platform::Gtk);
+    s.renderer_mut().wet.restores = Some(Vec::new());
+    s.dispatch(UiAction::SelectBrush { id: layer_core::DefaultBrushPreset::WatercolorWash as u32 }).unwrap();
+    let target = s.engine.document().working.target.unwrap();
+    let mut now = 16_000_000u64;
+    let mut step = |s: &mut UiSession<Recorder>| {
+        now += 16_000_000;
+        s.frame(now, now).unwrap();
+    };
+    step(&mut s);
+    for (sequence, phase, point) in [(1, PenPhase::Down, [100., 100.]), (2, PenPhase::Move, [200., 200.]), (3, PenPhase::Up, [200., 200.])] {
+        pen_at(&mut s, sequence, phase, point);
+        step(&mut s);
+    }
+    for _ in 0..33 { step(&mut s); }
+    assert_eq!(s.engine.undo_len(), 1);
+    let after_a = s.engine.checkpoint();
+    for (sequence, phase, point) in [(4, PenPhase::Down, [300., 100.]), (5, PenPhase::Move, [400., 200.]), (6, PenPhase::Up, [400., 200.])] {
+        pen_at(&mut s, sequence, phase, point);
+        step(&mut s);
+    }
+    for _ in 0..33 { step(&mut s); }
+    assert_eq!(s.engine.undo_len(), 2);
+
+    invoke(&mut s, CommandId::Undo);
+    for _ in 0..10 {
+        if s.engine.undo_len() == 1 { break; }
+        step(&mut s);
+    }
+    assert_eq!(s.engine.undo_len(), 1);
+    assert_eq!(s.engine.checkpoint(), after_a);
+    assert!(s.engine.is_wet(), "rewound watercolor wash awaits restore receipt");
+    let restored = s.engine.document().target_raster(target).unwrap().identity();
+
+    invoke(&mut s, CommandId::Fill);
+    let down = PenEvent {
+        flags: SampleFlags(SampleFlags::PRIMARY.0 | SampleFlags::ESTIMATED.0),
+        ..fixed_event(&s, 20, PenPhase::Down)
+    };
+    let up = PenEvent {
+        flags: SampleFlags(SampleFlags::PRIMARY.0 | SampleFlags::ESTIMATED.0),
+        ..fixed_event(&s, 21, PenPhase::Up)
+    };
+    s.pen(down);
+    s.pen(up);
+    invoke(&mut s, CommandId::Undo);
+    s.pen(PenEvent {
+        pressure: 0.85,
+        flags: SampleFlags(SampleFlags::PRIMARY.0 | SampleFlags::CORRECTION.0),
+        ..up
+    });
+    assert!(s.renderer_mut().region_requests.is_empty(), "Fill tap waits for the wet restore");
+
+    s.renderer_mut()
+        .wet
+        .restores
+        .as_mut()
+        .unwrap()
+        .push(layer_render::WetRestore { target, revision: restored, wash: Err(()) });
+    for _ in 0..10 { step(&mut s); }
+    assert!(s.deferred_edits.is_empty(), "refused wet-capture contact, its trailing correction, and its Undo must clear");
+    assert!(s.renderer_mut().region_requests.is_empty(), "refused Fill tap must not issue a region request");
+    assert_eq!(s.engine.undo_len(), 1, "refused wet capture must spend its queued Undo instead of undoing A");
+    assert_eq!(s.engine.checkpoint(), after_a);
+}
+
+#[test]
+fn provisional_display_keeps_pending_stroke_when_undo_stands_behind_held_selection_paint() {
+    for hold_in_deferred in [true, false] {
+        let mut s = session(Platform::Gtk);
+        s.dispatch(UiAction::SelectBrush { id: layer_core::DefaultBrushPreset::Paintbrush as u32 }).unwrap();
+        s.frame(1, 1).unwrap();
+        s.renderer_mut().hold_captures = true;
+        s.pen(event(&s, 1, PenPhase::Down, 0.5));
+        s.pen(event(&s, 2, PenPhase::Up, 0.5));
+        s.frame(20_000_000, 20_000_000).unwrap();
+        assert!(s.engine.raster_edit_pending());
+        let s1_id = s.engine.stamp_display_chain().1;
+        assert!(s1_id.is_some());
+
+        invoke(&mut s, CommandId::SelectionBrush);
+        if hold_in_deferred {
+            s.renderer_mut().painting_unready = true;
+        }
+        s.pen(event(&s, 3, PenPhase::Down, 0.5));
+        s.pen(event(&s, 4, PenPhase::Move, 0.5));
+        s.pen(event(&s, 5, PenPhase::Up, 0.5));
+        if hold_in_deferred {
+            assert!(s.holding_input(), "Paint selection stroke must be held in deferred_edits");
+        } else {
+            assert!(s.painted_selections.busy(), "Paint selection stroke must be active in painted_selections");
+        }
+
+        invoke(&mut s, CommandId::Undo);
+        assert!(
+            s.command(CommandId::Undo).enabled && !s.command(CommandId::Redo).enabled,
+            "hold_in_deferred={hold_in_deferred}: Redo must stay off while a selection paint stroke waits"
+        );
+        invoke(&mut s, CommandId::Redo);
+        assert!(
+            !s.command(CommandId::Redo).enabled,
+            "hold_in_deferred={hold_in_deferred}: disabled Redo behind a waiting selection stroke must stay off"
+        );
+
+        s.renderer_mut().painting_unready = false;
+        s.renderer_mut().hold_captures = false;
+        let mut now = 40_000_000u64;
+        for _ in 0..20 {
+            s.frame(now, now).unwrap();
+            now += 16_000_000;
+            if let Some(id) = s.engine.backend().selection_updates.last().filter(|u| u.finish).map(|u| u.id)
+                && s.engine.backend().selection_reply.is_none()
+            {
+                s.engine.backend_mut().selection_reply = Some(layer_render::SelectionPaintResult {
+                    changed: true,
+                    request_id: id,
+                    pixels: std::sync::Arc::new(
+                        layer_core::SelectionPixels::bytes([4, 1], [0, 0, 4, 1], vec![0xff00_00ff]).unwrap(),
+                    ),
+                });
+            }
+            if !s.engine.raster_edit_pending() && !s.painted_selections.busy() && s.deferred_edits.is_empty() {
+                break;
+            }
+        }
+        assert!(!s.engine.raster_edit_pending());
+        assert!(s.deferred_edits.is_empty());
+        assert!(s.renderer_mut().stamp_display.is_empty());
+        assert_eq!(s.engine.undo_len(), 1, "hold_in_deferred={hold_in_deferred}: Paint stroke must stay committed");
+        assert_eq!(s.engine.redo_len(), 1, "hold_in_deferred={hold_in_deferred}: selection stroke must be in redo");
+    }
 }

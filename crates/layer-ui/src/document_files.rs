@@ -734,7 +734,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             let _ = self.discard_trial_internal();
             self.settle_pending_text_edit()?;
         }
-        if matches!(request, DocumentRequest::Save { .. }) {
+        if matches!(request, DocumentRequest::Save { .. } | DocumentRequest::Export { .. }) {
             self.require_raster_snapshot()?;
         } else if matches!(request, DocumentRequest::ConfirmClose { .. }) {
             self.require_document_snapshot_idle()?;
@@ -871,7 +871,10 @@ impl<R: CanvasRenderer> UiSession<R> {
         }
         let capture = match self.files.pinned.as_ref().filter(|(pinned, _)| *pinned == id) {
             Some((_, capture)) => capture.clone(),
-            None => { self.require_document_idle()?; self.capture_artwork()? }
+            None => {
+                self.require_session_capture()?;
+                self.engine.capture_artwork(self.state.document_file.epoch).map_err(error)?
+            }
         };
         let time = capture.artwork.outputs.get(capture.artwork.default_output).expect("captured output").context.elapsed;
         Ok(DocumentExport {
@@ -1384,16 +1387,16 @@ impl<R: CanvasRenderer> UiSession<R> {
         location: DocumentLocation,
     ) -> Result<ArtworkCapture, String> {
         let pinned = self.files.pinned.as_ref().is_some_and(|(pinned, _)| *pinned == id);
-        if !pinned { self.require_raster_snapshot()?; }
         location.validate().map_err(|error| error.message(self.localization()))?;
         if !matches!(self.document_request(id)?, DocumentRequest::Save { .. })
             || self.files.pending.as_ref().is_some_and(|p| p.1.is_some())
         {
             return Err(FileFailure::InvalidSaveRequest.message(self.localization()));
         }
+        if !pinned { self.require_session_capture()?; }
         let capture = match self.files.pinned.take_if(|(pinned, _)| *pinned == id) {
             Some((_, capture)) => capture,
-            None => self.capture_artwork()?,
+            None => self.engine.capture_artwork(self.state.document_file.epoch).map_err(error)?,
         };
         self.files.pending.as_mut().unwrap().1 = Some((capture.checkpoint, location));
         self.files.captured_rasters = Some(SavedRasters::of(&capture.artwork));

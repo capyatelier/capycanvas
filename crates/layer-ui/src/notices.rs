@@ -390,6 +390,13 @@ impl<R: CanvasRenderer> UiSession<R> {
         self.raise_notice(self.localization().text(message).to_string(), Vec::new());
         self.notices.copy = Some(NoticeCopy::Message(message));
     }
+    #[cfg(test)]
+    pub(super) fn notice_message(&self) -> Option<MessageId> {
+        match self.notices.copy {
+            Some(NoticeCopy::Message(message)) => Some(message),
+            _ => None,
+        }
+    }
 
     pub(super) fn notify_flats_added(&mut self) {
         if self.panel_visible(Panel::Layers) { return; }
