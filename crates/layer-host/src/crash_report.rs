@@ -100,10 +100,10 @@ fn write(details: &str, system: &System, stopped: &[Run], this: Option<&Run>, no
     let events = listed(&system.events);
     if events.is_empty() { text.push_str("Nothing about a crash.\n"); }
     for event in events { let _ = writeln!(text, "{} {}", event.when, event.text); }
-    text.push_str("\nWHAT CAPY CANVAS WAS DOING WHEN IT STOPPED, NEWEST FIRST\n");
-    if stopped.is_empty() { text.push_str("No unexpected stop recorded.\n"); }
+    text.push_str("\nWHAT CAPY CANVAS WAS DOING WHEN IT STOPPED OR THE GRAPHICS CARD FAILED, NEWEST FIRST\n");
+    if stopped.is_empty() { text.push_str("No unexpected stop or graphics card failure recorded.\n"); }
     let mut run = |title: &str, run: &Run| { let _ = writeln!(text, "{title}\n{}\n", run.lines.join("\n")); };
-    for (index, stopped) in stopped.iter().enumerate() { run(&format!("Stopped run {}", index + 1), stopped); }
+    for (index, stopped) in stopped.iter().enumerate() { run(&format!("Failure {}", index + 1), stopped); }
     if let Some(this) = this { run("This run", this); }
     text
 }
@@ -179,8 +179,8 @@ Windows: 10.0.19045.5011
 WHAT THE SYSTEM RECORDED IN THE LAST 30 DAYS
 Nothing about a crash.
 
-WHAT CAPY CANVAS WAS DOING WHEN IT STOPPED, NEWEST FIRST
-Stopped run 1
+WHAT CAPY CANVAS WAS DOING WHEN IT STOPPED OR THE GRAPHICS CARD FAILED, NEWEST FIRST
+Failure 1
 building shader display mip reduction
 
 This run

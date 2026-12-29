@@ -10,6 +10,8 @@ use std::{
 
 const LINE: usize = 160;
 const LINES: u64 = 400;
+const SHADER_LINES: u64 = 160;
+const STEP_LINES: u64 = LINES - SHADER_LINES;
 const KEPT_FROM_START: u64 = 4;
 const STOPPED_RUNS: usize = 3;
 const PACE: Duration = Duration::from_secs(1);
@@ -94,9 +96,12 @@ impl Run {
     }
 }
 
+struct Line { text: String, shader: bool }
+
 struct Records {
     file: Arc<File>,
-    next: u64,
+    steps: u64,
+    shaders: u64,
     canvas_due: Instant,
 }
 
@@ -104,14 +109,15 @@ impl Records {
     fn create(path: &Path) -> io::Result<Self> {
         let mut file = File::create(path)?;
         file.write_all(&vec![b' '; LINE * LINES as usize])?;
-        Ok(Self { file: Arc::new(file), next: 0, canvas_due: Instant::now() })
+        Ok(Self { file: Arc::new(file), steps: 0, shaders: 0, canvas_due: Instant::now() })
     }
 
-    fn append(&mut self, lines: Vec<String>) -> io::Result<Arc<File>> {
-        for line in lines {
-            let slot = self.next.checked_sub(KEPT_FROM_START)
-                .map_or(self.next, |later| KEPT_FROM_START + later % (LINES - KEPT_FROM_START));
-            let mut record = format!("{:08} {line}", self.next);
+    fn append(&mut self, lines: Vec<Line>) -> io::Result<Arc<File>> {
+        for Line { text, shader } in lines {
+            let slot = if shader { STEP_LINES + self.shaders % SHADER_LINES } else {
+                self.steps.checked_sub(KEPT_FROM_START).map_or(self.steps, |later| KEPT_FROM_START + later % (STEP_LINES - KEPT_FROM_START))
+            };
+            let mut record = format!("{:08} {text}", self.steps + self.shaders);
             record.truncate(record.floor_char_boundary(LINE - 1));
             let mut record = record.into_bytes();
             record.resize(LINE - 1, b' ');
@@ -119,7 +125,7 @@ impl Records {
             let mut file = &*self.file;
             file.seek(SeekFrom::Start(slot * LINE as u64))?;
             file.write_all(&record)?;
-            self.next += 1;
+            *(if shader { &mut self.shaders } else { &mut self.steps }) += 1;
         }
         Ok(self.file.clone())
     }
@@ -127,11 +133,13 @@ impl Records {
 
 #[derive(Default)]
 struct Waiting {
-    lines: Vec<String>,
+    lines: Vec<Line>,
     canvas: Canvas,
     memory: Option<CardMemory>,
     windows: usize,
     closed: bool,
+    card_lost: bool,
+    keep: bool,
 }
 
 #[derive(Debug, PartialEq)]
@@ -180,12 +188,16 @@ impl RunLog {
 
     fn open(&self) -> io::Result<()> {
         fs::create_dir_all(&self.directory)?;
-        if Run::read(&self.current()).is_some_and(|run| !run.closed()) {
-            for age in (1..STOPPED_RUNS).rev() { let _ = fs::rename(self.stopped(age), self.stopped(age + 1)); }
-            fs::rename(self.current(), self.stopped(1))?;
-        }
+        if Run::read(&self.current()).is_some_and(|run| !run.closed()) { self.keep()?; }
         *self.records.lock().unwrap() = Some(Records::create(&self.current())?);
         Ok(())
+    }
+
+    fn keep(&self) -> io::Result<()> {
+        for age in (1..STOPPED_RUNS).rev() { let _ = fs::rename(self.stopped(age), self.stopped(age + 1)); }
+        let mut kept = File::create(self.stopped(1))?;
+        kept.write_all(&fs::read(self.current())?)?;
+        kept.sync_data()
     }
 
     pub fn stopped_runs(&self) -> Vec<Run> {
@@ -197,6 +209,11 @@ impl RunLog {
     pub fn note(&self, note: Note<'_>) {
         let mut waiting = self.waiting.lock().unwrap();
         if waiting.closed { return; }
+        match note {
+            Note::CardLost(_) => waiting.card_lost = true,
+            Note::Card { .. } => waiting.keep |= std::mem::take(&mut waiting.card_lost),
+            _ => {}
+        }
         waiting.lines.push(stamped(note));
         drop(waiting);
         self.wake();
@@ -241,7 +258,7 @@ impl RunLog {
         waiting.windows = waiting.windows.saturating_sub(1);
         if waiting.windows > 0 { return; }
         waiting.closed = true;
-        waiting.lines.push(stamped(Note::Closed));
+        if !waiting.card_lost { waiting.lines.push(stamped(Note::Closed)); }
         self.active.store(false, Ordering::Release);
         drop(waiting);
         self.wake();
@@ -255,25 +272,28 @@ impl RunLog {
         let mut records = self.records.lock().unwrap();
         let mut waiting = self.waiting.lock().unwrap();
         let mut lines = std::mem::take(&mut waiting.lines);
+        let keep = std::mem::take(&mut waiting.keep);
         let Some(open) = records.as_mut() else { return Step::Idle; };
         if now >= open.canvas_due && self.active.swap(false, Ordering::AcqRel) {
             open.canvas_due = now + PACE;
             lines.push(stamped(Note::Canvas(waiting.canvas, waiting.memory)));
         }
         drop(waiting);
-        if lines.is_empty() {
+        if lines.is_empty() && !keep {
             return if self.active.load(Ordering::Acquire) { Step::Wait(open.canvas_due.saturating_duration_since(now)) } else { Step::Idle };
         }
         let written = open.append(lines);
         if written.is_err() { *records = None; }
         drop(records);
-        written.and_then(|file| file.sync_data()).map_or(Step::Idle, |()| Step::Wrote)
+        let written = written.and_then(|file| file.sync_data());
+        if keep { let _ = self.keep(); }
+        written.map_or(Step::Idle, |()| Step::Wrote)
     }
 }
 
-fn stamped(note: Note<'_>) -> String {
+fn stamped(note: Note<'_>) -> Line {
     let now = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |since| since.as_millis() as u64);
-    format!("{} {note}", crate::dates::date_time(now))
+    Line { text: format!("{} {note}", crate::dates::date_time(now)), shader: matches!(note, Note::BuildingShader(_) | Note::BuiltShader(..)) }
 }
 
 pub fn codes(message: &str) -> String {
@@ -310,14 +330,51 @@ mod tests {
         let folder = Folder::new();
         let log = folder.log();
         let count = LINES as u32 * 3;
-        for size in 0..count { log.note(Note::PicturePlaced([size, 1])); }
+        for size in 0..count {
+            log.note(Note::PicturePlaced([size, 1]));
+            log.note_before(&[Note::BuildingShader("brush"); 5]);
+        }
         drain(&log, Instant::now());
         assert_eq!(fs::metadata(log.current()).unwrap().len(), LINES * LINE as u64);
         let run = log.this_run().unwrap();
         assert_eq!(run.lines.len(), LINES as usize);
         let placed = |size: u32| Note::PicturePlaced([size, 1]).to_string();
-        assert_eq!(texts(&run)[..5], [placed(0), placed(1), placed(2), placed(3), placed(count - (LINES - KEPT_FROM_START) as u32)]);
-        assert_eq!(texts(&run).last(), Some(&&*placed(count - 1)));
+        let steps = texts(&run).into_iter().filter(|line| line.starts_with("picture")).collect::<Vec<_>>();
+        assert_eq!(steps[..5], [placed(0), placed(1), placed(2), placed(3), placed(count - (STEP_LINES - KEPT_FROM_START) as u32)]);
+        assert_eq!(steps.last(), Some(&&*placed(count - 1)));
+        assert_eq!(texts(&run).last(), Some(&"building shader brush"));
+    }
+
+    #[test]
+    fn a_failed_graphics_card_keeps_the_steps_before_it_once_however_long_the_run_goes_on() {
+        let folder = Folder::new();
+        let log = folder.log();
+        let card = Note::Card { name: "GTX", api: "dx12", driver: "1" };
+        log.note(card);
+        log.note(Note::PicturePlaced([6000, 4000]));
+        for _ in 0..2 { log.note(Note::CardLost("0x887a0006")); }
+        log.note(card);
+        for _ in 0..LINES * 2 {
+            log.note(Note::PicturePlaced([1, 1]));
+            drain(&log, Instant::now());
+        }
+        log.note(card);
+        drain(&log, Instant::now());
+        let kept = log.stopped_runs();
+        assert_eq!(kept.len(), 1);
+        assert_eq!(texts(&kept[0])[..4], ["graphics card GTX, dx12, driver 1", "picture placed, 6000x4000", "graphics card lost 0x887a0006", "graphics card lost 0x887a0006"]);
+    }
+
+    #[test]
+    fn a_run_closed_after_its_graphics_card_failed_for_good_is_kept() {
+        let folder = Folder::new();
+        let log = folder.log();
+        log.window_opened();
+        log.note(Note::CardLost("0x887a0006"));
+        log.window_closed();
+        log.flush();
+        let next = folder.log();
+        assert_eq!(texts(&next.stopped_runs()[0]), ["graphics card lost 0x887a0006"]);
     }
 
     #[test]
