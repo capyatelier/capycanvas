@@ -395,7 +395,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         })
     }
 
-    fn typing_area(&self) -> Option<Bounds> {
+    pub(in crate::session) fn typing_area(&self) -> Option<Bounds> {
         let resolved = self.layout(self.logical_viewport?);
         let mut area = settings_bar_area(&resolved);
         let room = BAR_ROOM.min(area.height * 0.5);
@@ -408,7 +408,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         Some(area)
     }
     pub(super) fn show_caret(&mut self) -> u32 {
-        if self.typing.press.is_some() || !self.typing.visit.as_ref().is_some_and(Visit::settled) { return 0; }
+        if self.typing.press.is_some() || self.quiet_preview_active() || !self.typing.visit.as_ref().is_some_and(Visit::settled) { return 0; }
         let (Some(view), Some(area)) = (self.text_typing_view(), self.typing_area()) else { return 0 };
         let [x, y, width, height] = view.reading.as_ref().map_or(view.caret_rect, |r| r.anchor_rect);
         let shift = [(x, width, area.x, area.width), (y, height, area.y, area.height)].map(|(at, size, start, extent)| {
@@ -417,15 +417,27 @@ impl<R: CanvasRenderer> UiSession<R> {
             if at < low { low + room - at } else if at > high { high - room - at } else { 0. }
         });
         if shift == [0.; 2] { return 0; }
-        let (before, scale) = (self.free_camera(), self.surface_scale());
+        let (before, scale) = (self.state.camera.clone(), self.surface_scale());
         let mut after = before.clone();
         for axis in 0..2 { after.translation[axis] += shift[axis] * scale; }
+        let mut after = after.bounded(self.view_bounds(), after.view_center());
+        if (0..2).all(|axis| (after.translation[axis] - before.translation[axis]).abs() < 0.5) { return 0; }
         after.revision += 1;
         let start = self.typing.lifted.take().filter(|lift| lift.after == before.revision).map_or(before.translation, |lift| lift.before);
         let center = after.view_center();
         self.show_camera(after, center);
         if self.state.phone.keyboard > 0. { self.typing.lifted = Some(Lift { before: start, after: self.state.camera.revision }); }
         regions::CAMERA
+    }
+    pub(in crate::session) fn show_words(&mut self) -> u32 {
+        if self.selected_words_in_view() { 0 } else { self.show_caret() }
+    }
+    pub(in crate::session) fn selected_words_in_view(&self) -> bool {
+        let Some((from, to)) = self.typing.visit.as_ref().map(|visit| visit.shown_selection().ordered()).filter(|(from, to)| from < to) else { return false };
+        let (Some(laid), Some(plane), Some(area)) = (self.shown_laid(), self.typing_plane(), self.typing_area()) else { return false };
+        laid.map.selection_shapes(from, to).iter().any(|quad| {
+            self.screen_bounds(&plane, std::slice::from_ref(quad)).is_some_and(|[x, y, width, height]| Bounds { x, y, width, height }.intersection(area).is_some())
+        })
     }
     pub(in crate::session) fn keyboard_moved(&mut self) -> u32 {
         if self.state.phone.keyboard > 0. { return self.show_caret(); }
@@ -439,10 +451,13 @@ impl<R: CanvasRenderer> UiSession<R> {
     }
 
     pub(super) fn range_screen_bounds(&self, edit: &EditMap, plane: &TextPlane, from: u64, to: u64) -> Option<[f32; 4]> {
+        self.screen_bounds(plane, &edit.selection_shapes(from, to))
+    }
+    fn screen_bounds(&self, plane: &TextPlane, quads: &[layer_text::SelectionQuad]) -> Option<[f32; 4]> {
         let map = self.document_to_logical();
         let logical = |[x, y]: Spot| map(Point { x: x as f32, y: y as f32 });
         let mut bounds: Option<[f32; 4]> = None;
-        for quad in edit.selection_shapes(from, to) {
+        for quad in quads {
             let [a, b, c, d] = quad.corners();
             for t in parts(plane) {
                 for p in [between(a, b, t), between(d, c, t)] {

@@ -776,6 +776,75 @@ fn the_canvas_makes_room_for_a_keyboard_and_returns_when_it_goes() {
     text(&mut s, TextAction::Done);
 }
 
+fn long_text_over_a_keyboard(size: f32) -> UiSession<Recorder> {
+    let mut s = typing_session();
+    s.set_viewport([400., 800.], [400, 800]).unwrap();
+    s.dispatch(UiAction::Phone { action: crate::PhoneAction::Metrics {
+        native: [0.; 2], native_counts: [0; 2], insets: [0.; 4], corners: [0.; 4], safe_area: [0.; 4], gesture_insets: [0.; 4],
+        bars_visible: false, status_bar_top: 0., movable: false, keyboard: 300.,
+    } }).unwrap();
+    invoke(&mut s, CommandId::Text);
+    text(&mut s, TextAction::Look { look: TextLook::Size(size) });
+    click_text(&mut s, 10, [100., 60.]);
+    text(&mut s, TextAction::Write { write: TextWrite::text(["words that go on"; 30].join("\n")) });
+    s
+}
+fn caret_in_view(s: &UiSession<Recorder>) -> bool {
+    let [x, y, width, height] = s.text_typing_view().unwrap().caret_rect;
+    let area = s.typing_area().unwrap();
+    x >= area.x && x + width <= area.x + area.width && y >= area.y && y + height <= area.y + area.height
+}
+
+#[test]
+fn the_view_stands_still_while_a_value_of_a_long_text_is_dragged() {
+    type Slide = fn(&mut UiSession<Recorder>, ContactPhase, f32) -> UiChange;
+    let bar: Slide = |s, phase, value| s.dispatch(UiAction::ToolSettingContact { id: "size".into(), phase, value: Some(value), gesture_id: 1 }).unwrap();
+    let properties: Slide = |s, phase, value| {
+        let layer = occurrence_token(saved_texts(s)[0].0);
+        let action = EffectAction::Number { layer, key: "text_size".into(), operation: crate::NumericOperation::Value { value: f64::from(value) } };
+        s.dispatch(UiAction::Effect { action: EffectAction::Gesture { phase, action: Box::new(action) } }).unwrap()
+    };
+    for (place, slide, all) in [("settings bar", bar, true), ("Properties", properties, true), ("Properties", properties, false)] {
+        for laid_out_at_release in [true, false] {
+            for sizes in [[14., 24., 43.], [43., 30., 12.]] {
+                let case = format!("{place}, all selected {all}, laid out at release {laid_out_at_release}, {sizes:?}");
+                let mut s = long_text_over_a_keyboard(sizes[0]);
+                if all { text(&mut s, TextAction::SelectAll); }
+                let before = s.state.camera.clone();
+                slide(&mut s, ContactPhase::Down, sizes[0]);
+                for size in sizes {
+                    let mut regions = slide(&mut s, ContactPhase::Move, size).regions;
+                    if size == sizes[2] && !laid_out_at_release { break; }
+                    while let Some(job) = s.take_text_layout() { regions |= s.finish_text_layout(job.run()).unwrap().regions; }
+                    assert_eq!((&s.state.camera, regions & regions::CAMERA), (&before, 0), "{case}: moved at {size}");
+                }
+                slide(&mut s, ContactPhase::Up, sizes[2]);
+                lay_out(&mut s);
+                assert_eq!(letter_style(&saved_texts(&s)[0].2, 0).size, Some(f64::from(sizes[2])), "{case}");
+                let moves = s.state.camera.revision - before.revision;
+                assert_eq!(moves, u64::from(!all || sizes[2] < sizes[0]), "{case}");
+                assert!(if all { s.selected_words_in_view() } else { caret_in_view(&s) }, "{case}");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_view_that_cannot_follow_the_caret_any_further_comes_back_with_it() {
+    let mut s = long_text_over_a_keyboard(80.);
+    let limit = s.state.camera.clone();
+    assert!(!caret_in_view(&s));
+    for letter in "more".chars() {
+        s.dispatch(UiAction::Text { action: TextAction::Write { write: TextWrite::text(letter) } }).unwrap();
+        while let Some(job) = s.take_text_layout() { assert_eq!(s.finish_text_layout(job.run()).unwrap().regions & regions::CAMERA, 0); }
+    }
+    assert_eq!(s.state.camera, limit);
+    text(&mut s, TextAction::SelectAll);
+    s.dispatch(UiAction::SetToolSetting { id: "size".into(), value: 14. }).unwrap();
+    lay_out(&mut s);
+    assert!(caret_in_view(&s));
+}
+
 #[test]
 fn the_text_cursor_shows_what_a_drag_would_do() {
     use crate::CanvasSystemCursor as Cursor;

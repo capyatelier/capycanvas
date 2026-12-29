@@ -7614,7 +7614,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         self.offer_text_options();
         self.refresh_document();
         self.refresh_commands();
-        regions::DOCUMENT | regions::COMMANDS | regions::BRUSH | regions::CANVAS_BAR
+        regions::DOCUMENT | regions::COMMANDS | regions::BRUSH | regions::CANVAS_BAR | self.show_words()
     }
     pub(super) fn set_live_tool_size(&mut self, value: f32) {
         if let Some(s) = self.state.tool_settings.iter_mut().find(|s| s.id == "size") {

@@ -622,7 +622,6 @@ impl<R: CanvasRenderer> UiSession<R> {
         self.run_text()?;
         if let Some(before) = history_before {
             self.quiet_refresh_owed = true;
-            let followed = self.show_caret();
             let after = (
                 self.text_history_ready(false),
                 self.text_history_ready(true),
@@ -630,11 +629,10 @@ impl<R: CanvasRenderer> UiSession<R> {
                 self.engine.can_redo(),
             );
             if after != before && self.refresh_commands() {
-                return Ok(self.changed(regions::COMMANDS | followed, true));
+                return Ok(self.changed(regions::COMMANDS, true));
             }
             return Ok(UiChange {
                 revision: self.state.revision,
-                regions: followed,
                 canvas_wake: true,
                 presentation_wake: true,
                 ..Default::default()
@@ -643,8 +641,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         let flushed = self.flush_quiet_refresh();
         if flushed != 0 {
             self.typing.steady_key = self.typing_steady_key();
-            let followed = self.show_caret();
-            return Ok(self.changed(flushed | followed, true));
+            return Ok(self.changed(flushed, true));
         }
         let options_changed = self.offer_text_options();
         let now = self.typing_steady_key();
@@ -659,13 +656,13 @@ impl<R: CanvasRenderer> UiSession<R> {
             if self.text_properties() != self.letters.shown_properties {
                 self.refresh_layer_properties();
             }
-            let followed = self.show_caret();
+            let followed = self.show_words();
             return Ok(self.changed(regions::DOCUMENT | regions::CANVAS_BAR | followed, true));
         }
         self.refresh_document();
         self.refresh_commands();
         self.typing.steady_key = self.typing_steady_key();
-        let followed = self.show_caret();
+        let followed = self.show_words();
         Ok(self.changed(regions::DOCUMENT | regions::BRUSH | regions::COMMANDS | regions::CANVAS_BAR | followed, true))
     }
     fn open_text(&mut self, (place, balloon): (Option<Place>, Option<super::text_balloon::BalloonVisit>), outer: Affine64, words: Words, frame: Arc<Frame>, placement: Affine64, result: Option<Arc<TextResult>>) -> Result<(), String> {
@@ -887,6 +884,7 @@ impl<R: CanvasRenderer> UiSession<R> {
 
     pub(super) fn text_action(&mut self, action: TextAction) -> Result<UiChange, String> {
         let mut awaited = false;
+        let restyles = matches!(action, TextAction::Look { .. } | TextAction::Font { .. });
         match action {
             TextAction::New => self.new_text()?,
             TextAction::Edit => self.edit_selected_text()?,
@@ -946,7 +944,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             self.refresh_document();
         }
         self.refresh_commands();
-        let followed = self.show_caret();
+        let followed = if restyles { self.show_words() } else { self.show_caret() };
         Ok(self.changed(regions::DOCUMENT | regions::BRUSH | regions::COMMANDS | regions::CANVAS_BAR | followed, true))
     }
     fn run_text(&mut self) -> Result<(), String> {
