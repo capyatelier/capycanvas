@@ -154,13 +154,13 @@ pub fn slider_preview_layout(
     length: f32,
     extent: f32,
     view_scale: f32,
-    localizer: &Localizer,
+    title: &str,
 ) -> Result<SliderPreviewLayout, String> {
     let binding = control.slider().ok_or("Not a slider")?;
     if !extent.is_finite() || extent <= 0. || !view_scale.is_finite() || view_scale <= 0. {
         return Err("Invalid stamp extent".into());
     }
-    binding.numeric().validate(value, binding.label()).map_err(|reason| reason.message(localizer))?;
+    binding.numeric().validate(value, binding.label()).map_err(|_| "Invalid slider value")?;
     let tile = style.size()[1];
     let icon = tile * 4. / 9.;
     let inset = (tile - icon) / 2.;
@@ -221,11 +221,7 @@ pub fn slider_preview_layout(
         header_fade: if fitted { 0. } else { 65. * tile / TileStyle::Medium.size()[1] },
         header_fade_opacity: 0.5,
         opacity: 1.,
-        text: format!(
-            "{}: {}",
-            localizer.text(if binding == ToolbarNumericBinding::BrushSize { MessageId::TOOL_CONTROL_GROUP_SIZE } else { binding.label() }),
-            binding.numeric().compact_text(value as f64)
-        ),
+        text: format!("{title}: {}", binding.numeric().compact_text(value as f64)),
     })
 }
 
@@ -722,7 +718,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             .filter(|(_, _, stamp)| !strict_key || matches_key || known_request == Some(stamp.request_id))
             .map(|(_, _, stamp)| stamp.clone());
         Ok(delivered.or(fallback)
-            .map(|mut stamp| { stamp.pending = !current; stamp.view_scale = self.document_scale(); stamp }))
+            .map(|mut stamp| { stamp.pending = !current; stamp.view_scale = self.brush_document_scale(); stamp }))
     }
 }
 

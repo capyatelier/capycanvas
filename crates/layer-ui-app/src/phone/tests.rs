@@ -14168,16 +14168,12 @@ fn phone_brush_editor_scales_all_controls_to_medium_in_portrait_and_landscape() 
                 let _ = h.frame();
                 assert!(hit_rect(&h, BrushItem::PenPopover, FormTarget::Activate).is_none(), "{ctx}: pen popover dismissed");
 
-                h.apply([
-                    UiAction::BrushSettings { action: BrushSettingsAction::Section { section: BrushSettingsSection::Blending } },
-                    UiAction::BrushSettings { action: BrushSettingsAction::More { section: BrushSettingsSection::Blending, fold: layer_ui::BrushSettingsFold::More } },
-                ]);
-                let switch_item = h.snap.brush_settings.as_ref().expect("view").group(BrushSettingsSection::Blending).into_iter().find_map(|group| {
+                let switch_item = h.snap.brush_settings.as_ref().expect("view").group(BrushSettingsSection::Main).into_iter().find_map(|group| {
                     group.choices.iter().find_map(|c| match c.option {
                         ToolOption::Checklist { id, .. } => Some(BrushItem::Choice(id)),
                         _ => None,
                     })
-                }).expect("blending switch");
+                }).expect("main switch");
                 let scroll_body_to = |h: &mut PhoneHarness, sheet: ctk_scene::Rect, check: &dyn Fn(&PhoneHarness) -> Option<ctk_scene::Rect>, label: &str| -> (crate::BuiltScene, ctk_scene::Rect) {
                     let mut built = h.frame();
                     if let Some(r) = check(h) { return (built, r); }

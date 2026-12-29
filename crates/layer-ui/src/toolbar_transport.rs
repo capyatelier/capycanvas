@@ -129,7 +129,8 @@ pub fn toolbar_ui(request: ToolbarUiRequest, localizer: &Localizer) -> Result<se
             extent,
             view_scale,
         } => json!(slider_preview_layout(
-            control, style, value, length, extent, view_scale, localizer
+            control, style, value, length, extent, view_scale,
+            &control.slider().map_or_else(|| "".into(), |binding| localizer.text(binding.caption(false)))
         )?),
         ToolbarUiRequest::SliderBookmarkValue {
             control,

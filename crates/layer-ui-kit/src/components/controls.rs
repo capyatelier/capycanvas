@@ -78,6 +78,7 @@ pub fn paint_panel_menu<T, O>(
 pub struct PanelSliderDraw<'a> {
     pub label: &'a str,
     pub readout: &'a str,
+    pub on_screen: bool,
     pub fill: f32,
     pub rect: Rect,
     pub state: Interaction,
@@ -86,12 +87,18 @@ impl PanelSliderDraw<'_> {
     pub fn paint<T, O, K: Eq + std::hash::Hash>(self, ctx: &mut PaintCtx<'_, T, O>, theme: &CapyTheme, pool: &ctk::StableTransformPool<K>, key: K,
         mut record: impl FnMut(super::ElementKind, Rect, Option<&str>)) -> (ctk::LabeledSliderLayout, TransformId) {
         use super::ElementKind as E;
-        let Self { label, readout, fill, rect, state } = self;
+        let Self { label, readout, on_screen, fill, rect, state } = self;
         let class = CapySlider::Labeled;
         let style = theme.slider_style(class, ctx.tone, state);
         let layout = ctk::LabeledSlider::<CapySlider>::layout(rect, &style);
         let thumb = ctx.slider_thumb(pool, key, layout.track_rect, false, fill);
-        ctk::LabeledSlider { class, label, readout, fill, rect, thumb_transform: thumb, state }.paint_layout(ctx, layout, &style);
+        let text = if on_screen { "" } else { readout };
+        ctk::LabeledSlider { class, label, readout: text, fill, rect, thumb_transform: thumb, state }.paint_layout(ctx, layout, &style);
+        if on_screen {
+            let line = Span::Center { size: style.readout_text.line_height.min(layout.readout_rect.height) };
+            let unit = super::number_row::on_screen_unit(ctx, style.readout_text, readout);
+            super::number_row::paint_on_screen_readout(ctx, place(layout.readout_rect, Span::inset(ctk::READOUT_PAD_X, 4.0), line), readout, unit, style.readout_text, style.readout_color);
+        }
         record(E::Slider, rect, Some(label));
         record(E::TextRun, layout.label_rect, Some(label));
         record(E::TextRun, layout.readout_rect, Some(readout));
@@ -652,7 +659,7 @@ pub fn paint_toolbar_option_compact_number<T, O>(
     theme: &CapyTheme,
     rect: Rect,
     icon: &'static str,
-    value_text: &str,
+    (value_text, on_screen_unit): (&str, Option<[f32; 2]>),
     state: Interaction,
 ) {
     let (m, c) = (&theme.metrics, &theme.palette);
@@ -665,6 +672,12 @@ pub fn paint_toolbar_option_compact_number<T, O>(
     if value_text.is_empty() { return; }
     let lh = m.typography.xs.line_height;
     let text_r = Rect::new(rect.x + 2.0, rect.max_y() - lh - 2.0, (rect.width - 4.0).max(8.0), lh);
+    if let Some(unit) = on_screen_unit {
+        let style = TextStyle::from(m.typography.xs).with_tabular_nums(true);
+        let width = ctx.measure_styled_text(TextMeasureRequest::new(value_text, style)).width.min(text_r.width);
+        super::number_row::paint_on_screen_readout(ctx, place(text_r, Span::Center { size: width }, Span::FILL), value_text, unit, m.typography.xs, fg);
+        return;
+    }
     ctx.declare(text_r)
         .text(value_text, m.typography.xs, fg, TextAlign::Center)
         .text_tabular_nums(true)

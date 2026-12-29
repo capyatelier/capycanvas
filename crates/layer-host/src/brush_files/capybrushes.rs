@@ -815,6 +815,16 @@ mod tests {
             assert_eq!(restored(back.pack).brush(stamp).unwrap().second_brush.unwrap().join, join, "{join:?}");
         }
 
+        let own = layer_ui::OWN_BRUSH_FIRST;
+        for (changed, version) in [(gpen, 6), (stamp, 5), (own, 6), (own + 1, 5)] {
+            let hard: ToolMemory = serde_json::from_value(json!({
+                "brushes": {own.to_string(): {"base": gpen, "name": "Ink"}, (own + 1).to_string(): {"base": stamp, "name": "Stamp"}},
+                "overrides": {changed.to_string(): {"anti_aliasing": 0.0}},
+            })).unwrap();
+            let manifest: Json = serde_json::from_slice(&hard.capture_brush_pack(&BrushExportTarget::LibraryBackup, &loc).unwrap().manifest().unwrap()).unwrap();
+            assert_eq!(manifest["version"], json!(version), "{changed}");
+        }
+
         let mut switched = plain_pack.clone();
         switched.library.as_mut().unwrap().brushes.get_mut(&PortableBrushRef::Builtin(DefaultBrushPreset::GPen)).unwrap()
             .changes.settings.insert("classic_second_color_mix".into(), 1.0);

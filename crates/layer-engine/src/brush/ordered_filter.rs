@@ -750,11 +750,13 @@ mod tests {
     fn screen_diameter_factor_matches_equations() {
         let brush = BrushSnapshot { options: Some(Arc::new(layer_core::BrushOptions { screen_size: true, ..Default::default() })), ..BrushSnapshot::default() };
         let ctx = OrderedStrokeContext { zoom: 4.0, display_scale: 2.0, ..Default::default() };
-        assert!((ctx.diameter_scale(&brush) - 0.5).abs() < 1e-6);
+        assert_eq!(ctx.diameter_scale(&brush), 0.25);
         assert_eq!(OrderedStrokeContext { in_pad: true, ..ctx }.diameter_scale(&brush), 1.0);
         assert_eq!(ctx.diameter_scale(&BrushSnapshot::default()), 1.0);
-        assert_eq!(OrderedStrokeContext { zoom: 1e-6, display_scale: 2.0, ..Default::default() }.diameter_scale(&brush), 1000.0);
-        assert_eq!(OrderedStrokeContext { zoom: 1e6, display_scale: 1.0, ..Default::default() }.diameter_scale(&brush), 0.001);
+        let far = OrderedStrokeContext { zoom: 1e-6, ..ctx };
+        let of_size = |diameter| BrushSnapshot { diameter, ..brush.clone() };
+        assert_eq!([2.0, 20.0, 20_000.0].map(|diameter| far.diameter_scale(&of_size(diameter))), [1000.0, 500.0, 1.0]);
+        assert_eq!(OrderedStrokeContext { zoom: 1e6, ..ctx }.diameter_scale(&brush), 0.001);
     }
 
     #[test]

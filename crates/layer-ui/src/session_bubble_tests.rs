@@ -1424,6 +1424,8 @@ fn the_color_picker_show_sliders_option_updates_its_geometry_and_survives_put_ba
     s.dispatch(show_sliders(&s, id).action.unwrap()).unwrap();
     assert_eq!(view(&s, id).diameter, halo_disc(CONTROL_RINGS.len()));
     assert_eq!(view(&s, id).rings.len(), CONTROL_RINGS.len());
+    s.dispatch(UiAction::SetToolSetting { id: "screen_size".into(), value: 1. }).unwrap();
+    assert!(view(&s, id).rings.iter().any(|ring| ring.setting == "size" && ring.label.as_ref() == "Size on screen"));
 }
 
 #[test]

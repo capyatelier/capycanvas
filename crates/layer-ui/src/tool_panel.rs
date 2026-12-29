@@ -185,7 +185,11 @@ impl UiState {
                 rows.push(ToolPanelRow::Check(command(action, state, caption(state))));
             }
         }
-        rows.extend(self.tool_extra.iter().filter(|o| o.anchor().is_none()).map(option));
+        let switch_after = |o: &ToolOption| match o {
+            ToolOption::Checklist { id, .. } => crate::tool_settings::main_switch_anchor(id, self.tool_panel_settings()),
+            _ => None,
+        };
+        rows.extend(self.tool_extra.iter().filter(|o| o.anchor().is_none() && switch_after(o).is_none()).map(option));
         let number = |setting: &ToolSetting, entry| ToolPanelNumber { setting: setting.clone(), entry, reset: ToolPanelReset::for_setting(setting) };
         let entries = self.setting_entries(self.tool_panel_settings(), compact);
         let taper_shown = self.key_settings.as_ref().is_none_or(|keys| keys.contains(&crate::tool_settings::TAPER));
@@ -254,6 +258,7 @@ impl UiState {
                 Some(ToolPanelRow::Grid { numbers, .. }) => numbers.push(number(control, ToolPanelEntry::Spin)),
                 _ => rows.push(ToolPanelRow::Number(number(control, if compact { ToolPanelEntry::Inline } else { ToolPanelEntry::Slider }))),
             }
+            rows.extend(self.tool_extra.iter().filter(|o| switch_after(o) == Some(control.id)).map(option));
         }
         if !taper_emitted && let Some(taper_opt) = taper_option {
             rows.push(option(taper_opt));

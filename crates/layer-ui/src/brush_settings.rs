@@ -91,6 +91,7 @@ impl BrushSettingsSection {
 
     pub(crate) fn of_setting(id: &str, group_id: &str) -> Self {
         match id {
+            tool_settings::SCREEN_SIZE | tool_settings::ANTI_ALIASING => return Self::Main,
             "size" | "hardness" | "roundness" | "squash_direction" | "angle" | "angle_follow" | "follow_direction" | "follow_tilt" | "follow_twist"
             | "watercolor_tip" | "size_jitter" | "rotation_jitter" | "flip_x" | "flip_y" | "tilt_gradation" | "streak_count" => return Self::Tip,
             "flow" | "strength" | "watercolor_strength" | "spacing" | "spacing_jitter" | "count" | "count_jitter"
@@ -653,6 +654,12 @@ pub(crate) fn rebase_brush_onto(source: &BrushSnapshot, target: BrushType, templ
     if tool_settings::supports(&out, "hardness") {
         out.hardness = source.hardness.clamp(0.0, 1.0);
     }
+    if tool_settings::supports(&out, tool_settings::ANTI_ALIASING) {
+        out.rendering.anti_aliasing = source.rendering.anti_aliasing;
+    }
+    if source.sizes_on_screen() && out.can_size_on_screen() {
+        std::sync::Arc::make_mut(out.options.get_or_insert_default()).screen_size = true;
+    }
     if tool_settings::supports(&out, "spacing") {
         out.spacing = source.spacing.clamp(0.005, 10.0);
     }
@@ -682,7 +689,6 @@ pub(crate) fn rebase_brush_onto(source: &BrushSnapshot, target: BrushType, templ
             out.second_brush = source.second_brush.clone();
             out.second_color = source.second_color.clone();
         }
-        out.rendering.anti_aliasing = source.rendering.anti_aliasing;
     } else {
         if tool_settings::supports(&out, "size_jitter") {
             out.shape.size_jitter = source.shape.size_jitter;
@@ -2274,7 +2280,7 @@ pub(crate) fn choice_setting_id(id: &str) -> &str {
 }
 
 pub(crate) fn default_item<'a>(option: &'a ToolOption, defaults: &BrushSnapshot) -> Option<&'a crate::ToolSetItem> {
-    let ToolOption::Choice { id, items, .. } = option else { return None };
+    let (ToolOption::Choice { id, items, .. } | ToolOption::Checklist { id, items, .. }) = option else { return None };
     let default = tool_settings::value(defaults, choice_setting_id(id))?;
     items.iter().find(|item| choice_value(&item.action) == Some(default))
 }
@@ -3150,7 +3156,7 @@ pub(crate) fn view(
         if !settled(id) && !tool_settings::offered(id, brush) { continue; }
         let target = group(&mut sections, BrushSettingsSection::of_setting(id, ""), localizer);
         target.changed |= changed;
-        let in_tool_panel = (id == tool_settings::TAPER).then(|| input.panel.contains(&tool_settings::TAPER));
+        let in_tool_panel = tool_settings::panel_choice(id, brush).map(|id| input.panel.contains(&id));
         let panel_label = in_tool_panel.map(|shown| {
             if shown { MessageId::BRUSH_SETTINGS_HIDE_FROM_TOOL_PANEL } else { MessageId::BRUSH_SETTINGS_SHOW_IN_TOOL_PANEL }
         });
@@ -3187,7 +3193,7 @@ pub(crate) fn view(
             default_tooltip,
             menu,
         };
-        if enabled && in_tool_panel == Some(true) {
+        if enabled && in_tool_panel == Some(true) && !tool_settings::is_main_switch(id) {
             let mut mirrored = choice.clone();
             mirrored.basic = true;
             main_eye_choices.push(mirrored);
@@ -3669,7 +3675,7 @@ pub(crate) fn view(
         let main_group = group(&mut sections, BrushSettingsSection::Main, localizer);
         main_group.changed |= working_rows.iter().any(|row| row.changed && !matches!(row.setting.id, "drying_time" | "liquify_amount"))
             || main_eye_choices.iter().any(|choice| choice.changed);
-        main_group.choices = main_eye_choices;
+        main_group.choices.extend(main_eye_choices);
         main_group.rows = working_rows;
         main_group.actions = input.actions;
     }
@@ -3692,7 +3698,7 @@ pub(crate) fn view(
     let changes = hidden.len() + hidden_color + sections.iter().map(|group| group.rows.iter().filter(|row| {
         row.changed && (group.section != BrushSettingsSection::Main || tool_settings::is_working_setting(row.setting.id))
     }).count()
-        + group.choices.iter().filter(|choice| choice.changed && group.section != BrushSettingsSection::Main).count()
+        + group.choices.iter().filter(|choice| choice.changed && (group.section != BrushSettingsSection::Main || choice.id().is_some_and(tool_settings::is_main_switch))).count()
         + group.colors.iter().filter(|color| color.changed).count()).sum::<usize>()
         + curve_changes
         + [&tip_well, &second_tip_well].into_iter().flatten().filter(|well| well.changed).count()
@@ -3946,6 +3952,8 @@ fn words_for<'a>(id: &str) -> impl Iterator<Item = &'a str> + use<'a> {
 fn aliases(id: &str) -> &'static [&'static str] {
     match id {
         "size" => &["diameter", "minimum diameter"],
+        tool_settings::SCREEN_SIZE => &["specify by size on screen", "brush size", "zoom", "screen pixels"],
+        tool_settings::ANTI_ALIASING => &["antialiasing", "anti alias", "smooth edges", "pixel", "jagged", "hard edge", "binary"],
         "spacing" => &["gap", "interval"],
         tool_settings::TAPER => &["taper", "taper type"],
         "spacing_jitter" => &["jitter", "gap", "interval", "random spacing"],
@@ -4044,15 +4052,24 @@ impl<'a> BrushSettingsItem<'a> {
 
 impl BrushSettingsGroup {
     pub fn items(&self) -> Vec<BrushSettingsItem<'_>> {
-        let last = u8::from(self.section == BrushSettingsSection::Main) * 3;
+        let main = self.section == BrushSettingsSection::Main;
+        let rank = |id: &str, kind: u8| match id {
+            _ if !main => kind,
+            "size" => 0,
+            tool_settings::SCREEN_SIZE => 1,
+            id if tool_settings::is_working_setting(id) => 2,
+            tool_settings::ANTI_ALIASING => 3,
+            _ => 4 + kind,
+        };
         let mut items: Vec<_> = self.choices.iter().map(|choice| {
-            let kind = if matches!(choice.option, ToolOption::Checklist { .. }) { 4 } else { last };
-            ((tool_settings::position(choice.id().unwrap_or_default()), kind), BrushSettingsItem::Choice(choice))
+            let id = choice.id().unwrap_or_default();
+            let kind = if matches!(choice.option, ToolOption::Checklist { .. }) { 4 } else { u8::from(main) * 3 };
+            ((tool_settings::position(id), rank(id, kind)), BrushSettingsItem::Choice(choice))
         })
             .chain(self.colors.iter().map(|color| ((tool_settings::position(color.id), 1), BrushSettingsItem::Color(color))))
-            .chain(self.rows.iter().map(|row| ((tool_settings::position(row.setting.id), 2), BrushSettingsItem::Row(row))))
+            .chain(self.rows.iter().map(|row| ((tool_settings::position(row.setting.id), rank(row.setting.id, 2)), BrushSettingsItem::Row(row))))
             .collect();
-        if self.section == BrushSettingsSection::Main { items.sort_by_key(|((_, kind), _)| *kind); } else { items.sort_by_key(|(key, _)| *key); }
+        if main { items.sort_by_key(|((_, kind), _)| *kind); } else { items.sort_by_key(|(key, _)| *key); }
         items.into_iter().map(|(_, item)| item).collect()
     }
 

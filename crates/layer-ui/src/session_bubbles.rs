@@ -442,7 +442,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             && (tool_settings::shapes_dab(r.setting) || tool_settings::shapes_taper(r.setting))).and_then(|r| {
             let size = if tool_settings::shapes_taper(r.setting) { TAPER_STAMP } else {
                 let size = ToolbarNumericBinding::BrushSize.field(state)?.value;
-                [size * self.document_scale(); 2]
+                [size * self.brush_document_scale(); 2]
             };
             Some(BubbleStamp { center: r.at, size, color: state.colors.definition() })
         });
@@ -514,7 +514,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         BubbleRing {
             arc,
             setting: setting.id,
-            label: setting.label.clone(),
+            label: if numeric.on_screen { self.localization().text(MessageId::BRUSH_SETTINGS_SCREEN_SIZE) } else { setting.label.clone() },
             icon: tool_setting_icon(setting.id),
             fill: resolved.as_ref().map_or(0., |r| r.fill as f32),
             text: resolved.map(|r| r.text).unwrap_or_default(),

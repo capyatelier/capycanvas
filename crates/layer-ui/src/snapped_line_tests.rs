@@ -933,7 +933,7 @@ mod snapped_line_checks {
             let circle = width(&mut s);
             assert!((circle - 128.).abs() < 3., "{circle}");
             let size = crate::ToolbarNumericBinding::BrushSize.field(&s.state).unwrap();
-            assert_eq!(size.value * size.preview_scale(s.document_scale()), 128., "the slider's preview is the same circle");
+            assert_eq!(size.value * size.preview_scale(s.state.camera.zoom, s.surface_scale()), 128., "the slider's preview is the same circle");
             assert_eq!(s.brush_in_hand().tip, layer_core::BrushTip::AnalyticEllipse);
             let physical = s.state.camera.viewport;
             s.set_viewport(physical.map(|side| side as f32 / 2.), physical).unwrap();

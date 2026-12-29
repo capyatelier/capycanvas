@@ -31,6 +31,7 @@ impl ControlProfile {
 
 const B: MessageId = MessageId::TOOL_SETTING_GROUP_BLENDER;
 const T: &str = super::TAPER;
+const AA: &str = super::ANTI_ALIASING;
 const SOFT_SECTIONS: &[(&str, MessageId)] = &[("streaks", B), ("grain_depth", B)];
 const PULL_BLENDER: &[(&str, MessageId)] = &[("pull", B)];
 
@@ -39,8 +40,10 @@ pub(crate) const DRY_BLOCK: ControlProfile = ControlProfile::new(&["grain_depth"
 pub(crate) const DRY_STIPPLE: ControlProfile = ControlProfile::new(&["count", "scatter_across"], &["spacing", "timed_emission", "size_jitter", "grain_depth"]);
 pub(crate) const POWDER_CAKE: ControlProfile = ControlProfile::new(&["grain_depth"], &["grain_scale", "opacity"]);
 pub(crate) const LINE_PEN: ControlProfile = ControlProfile::new(&["smoothing_strength"], &[T]);
+pub(crate) const LINE_ART_PEN: ControlProfile = ControlProfile::new(&["smoothing_strength"], &[AA, T]);
 pub(crate) const SCATTER_SPRAY: ControlProfile = ControlProfile::new(&["scatter_across", "spacing"], &["size_jitter", "scatter_along"]);
 pub(crate) const HARDNESS_OPACITY: ControlProfile = ControlProfile::new(&["hardness"], &["opacity"]);
+pub(crate) const ERASER: ControlProfile = ControlProfile::new(&["hardness"], &[AA, "opacity"]);
 pub(crate) const HARDNESS: ControlProfile = ControlProfile::new(&["hardness"], &[]);
 pub(crate) const GENERIC_MASK_STAMP: ControlProfile = ControlProfile::new(&["spacing"], &["opacity"]);
 

@@ -50,6 +50,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                 let rate = if contact.mode.drags_diameter() { 1. } else { 2. };
                 let zoom = f64::from(self.state.camera.zoom);
                 let zoom = if contact.mode == NavigationMode::BrushDiameter { zoom.max(1.) } else { zoom };
+                let zoom = if field.numeric.on_screen { 1. } else { zoom };
                 let (start, travel) = if from_smallest { (0., x.hypot(y)) } else { (f64::from(drag.before), x) };
                 if !from_smallest && travel == 0. {
                     drag.before

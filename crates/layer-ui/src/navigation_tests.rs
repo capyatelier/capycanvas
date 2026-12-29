@@ -284,6 +284,27 @@ mod navigation_controls {
     }
 
     #[test]
+    fn a_size_drag_follows_the_hand_at_every_zoom_when_the_brush_is_sized_on_screen() {
+        let held = Modifiers { command: true, alt: true, shift: false };
+        for style in ["capy", "krita"] {
+            let mut s = session(Platform::Gtk);
+            let mut settings = s.state.settings.clone();
+            crate::keymaps::select(&mut settings, style).unwrap();
+            s.apply_settings(settings).unwrap();
+            for (on, zoom) in [(false, 1.), (true, 0.25), (true, 1.), (true, 4.)] {
+                s.dispatch(UiAction::SetToolSetting { id: "screen_size".into(), value: f32::from(u8::from(on)) }).unwrap();
+                s.dispatch(UiAction::SetToolSetting { id: "size".into(), value: 50. }).unwrap();
+                s.dispatch(UiAction::SetZoom { zoom }).unwrap();
+                modifier_keys(&mut s, held, true);
+                pointer(&mut s, ContactPhase::Down, [400., 500.]);
+                pointer(&mut s, ContactPhase::Up, [450., 500.]);
+                modifier_keys(&mut s, held, false);
+                assert_eq!(brush_size(&s, "size"), if style == "krita" { 100. } else { 150. }, "{style}, on {on}, zoom {zoom}");
+            }
+        }
+    }
+
+    #[test]
     fn each_shortcut_style_resizes_the_brush_like_its_app() {
         use NavigationMode::{BrushDiameter, BrushDiameterFromSmallest, BrushSize};
         for platform in Platform::ALL {

@@ -1722,8 +1722,8 @@ fn every_shown_brush_settings_row_changes_engine_output_across_all_presets() {
                     failures.push(format!("{preset:?} choice {id} ({current} -> {target}) did not change DabStyle"));
                 }
             } else {
-                let dabs_before = generate_dabs_for_brush(&setup, false);
-                let dabs_after = generate_dabs_for_brush(&edited, false);
+                let zoomed_in = layer_core::OrderedStrokeContext::for_view(true, 2., 1.);
+                let [dabs_before, dabs_after] = [setup, edited].map(|brush| generate_dabs_for_brush(&zoomed_in.sized(&brush).unwrap_or(brush), false));
                 if dabs_before == dabs_after {
                     failures.push(format!("{preset:?} choice {id} ({current} -> {target}) did not change generated dabs"));
                 }
@@ -4486,6 +4486,7 @@ fn every_setting_of_a_kind_of_brush_shows_on_all_of_them_or_has_a_reason_to_be_m
                     "roundness" => ids.contains("thickness"),
                     "thickness" => ids.contains("roundness"),
                     "hardness" => !round[tip as usize],
+                    "anti_aliasing" => !tool_settings::main_switch_shows(*preset as u32, own, brush),
                     "corner_sharpness" => !layer_engine::can_sharpen(brush),
                     "edge_roughness" | "edge_size" => brush.contact.is_none_or(|contact| contact.edge_relative <= 0.0),
                     "grain_depth" | "grain_depth@random" => !tool_settings::reads_texture(brush),

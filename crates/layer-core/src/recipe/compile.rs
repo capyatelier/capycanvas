@@ -73,6 +73,7 @@ impl Compiler<'_> {
             };
             put(&mut b, &setting, value);
         }
+        if part.engine != Engine::Procreate { b.options = b.options.filter(|options| !options.is_default()); }
         if part.engine == Engine::Watercolor && b.wet_mix.amount_of_paint == 0.0 { b.wet_mix.dilution = 1.0; }
         if part.engine == Engine::Procreate { self.procreate(&mut b); }
         self.colors(&mut b);

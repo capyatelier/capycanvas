@@ -211,8 +211,12 @@ impl ToolSetting {
         }
         self
     }
-    pub fn preview_scale(&self, document_scale: f32) -> f32 {
-        if self.id == "selection_snap_distance" { 2. } else { document_scale }
+    pub fn preview_scale(&self, zoom: f32, surface_scale: f32) -> f32 {
+        match self.id {
+            "selection_snap_distance" => 2.,
+            _ if self.numeric.on_screen => ((layer_core::MAX_CHOSEN_BRUSH_DIAMETER / self.value).max(1.) * zoom).min(1.) / surface_scale,
+            _ => zoom / surface_scale,
+        }
     }
     pub fn tooltip_localized(&self, localizer: &Localizer) -> Arc<str> {
         match self.id {
@@ -667,6 +671,32 @@ pub const WORKING_SETTINGS: [&str; 4] = ["size", "flow", "strength", "watercolor
 pub fn is_working_setting(id: &str) -> bool {
     WORKING_SETTINGS.contains(&id)
 }
+
+pub(crate) const SCREEN_SIZE: &str = "screen_size";
+pub(crate) const ANTI_ALIASING: &str = "anti_aliasing";
+
+pub(crate) fn is_main_switch(id: &str) -> bool { matches!(id, SCREEN_SIZE | ANTI_ALIASING) }
+
+pub(crate) fn main_switch_shows(preset: u32, id: &str, brush: &BrushSnapshot) -> bool {
+    use layer_core::DefaultBrushPreset::{Airbrush, FineDaggerAirbrush};
+    id != ANTI_ALIASING || choice_in_use(id, brush)
+        || !brush.moves_paint_only() && !matches!(crate::tools::preset(preset), Ok(Airbrush | FineDaggerAirbrush))
+}
+
+pub(crate) fn main_switch_anchor<'a>(id: &str, settings: impl Iterator<Item = &'a ToolSetting>) -> Option<&'static str> {
+    let before: &[&str] = match id {
+        SCREEN_SIZE => &["size"],
+        ANTI_ALIASING => &["size", "flow", "strength", "smoothing_strength"],
+        _ => return None,
+    };
+    settings.map(|setting| setting.id).take_while(|id| before.contains(id)).last()
+}
+
+pub(crate) fn panel_choice(id: &str, brush: &BrushSnapshot) -> Option<&'static str> {
+    PANEL_CHOICES.into_iter().find(|&choice| choice == id && supports(brush, choice))
+}
+
+const PANEL_CHOICES: [&str; 3] = [TAPER, SCREEN_SIZE, ANTI_ALIASING];
 
 pub(crate) fn reads_texture(brush: &BrushSnapshot) -> bool {
     brush.grain.is_some() && takes_texture(brush)
@@ -1637,11 +1667,26 @@ const OWN_CHOICES: &[ChoiceSetting] = &[
         set: |b, v| second_brush(b).map(|second| second.brush.shape.follow_direction = f32::from(v)).is_some(),
     },
     ChoiceSetting {
-        id: "anti_aliasing",
-        label: MessageId::BRUSH_SETTINGS_ANTI_ALIASING,
-        group: MessageId::TOOL_SETTING_GROUP_BLENDING,
+        id: SCREEN_SIZE,
+        label: MessageId::BRUSH_SETTINGS_SCREEN_SIZE,
+        group: MessageId::BRUSH_SETTINGS_SECTION_MAIN,
         toggle: true,
-        applicable: BrushSnapshot::is_stamp,
+        applicable: BrushSnapshot::can_size_on_screen,
+        options: Vec::new,
+        get: |b| u8::from(b.sizes_on_screen()),
+        set: |b, v| {
+            let mut options = b.options.as_deref().cloned().unwrap_or_default();
+            options.screen_size = v == 1;
+            b.options = (b.options.is_some() && !options.is_default() || options.screen_size).then(|| Arc::new(options));
+            true
+        },
+    },
+    ChoiceSetting {
+        id: ANTI_ALIASING,
+        label: MessageId::BRUSH_SETTINGS_ANTI_ALIASING,
+        group: MessageId::BRUSH_SETTINGS_SECTION_MAIN,
+        toggle: true,
+        applicable: |b| b.is_stamp() || crate::BrushType::of(b) == Some(crate::BrushType::Ink),
         options: Vec::new,
         get: |b| u8::from(b.rendering.anti_aliasing),
         set: |b, v| { b.rendering.anti_aliasing = v == 1; true },
@@ -1779,7 +1824,7 @@ const LAYOUT: &[(&str, bool)] = &[
     ("stamp_lightness_jitter", true), ("stamp_secondary_jitter", true), ("stroke_hue_jitter", false), ("stroke_saturation_jitter", false),
     ("stroke_lightness_jitter", false), ("stroke_secondary_jitter", false),
     ("blend_mode", true), ("overlap", true), ("opacity", true), ("opacity@random", true), ("flow@random", true), ("wet_edge", true), ("burnt_edge", true),
-    ("alpha_threshold", false), ("anti_aliasing", false),
+    ("alpha_threshold", false),
     (COLOR_MIXING, true), ("paint", true), ("pull", true), ("persistence", true), ("dilution", true), ("charge", true), ("charge_depletion", true),
     ("wet_transparency", false), ("attack", false), ("blur", false), ("wetness_jitter", false), ("over_paint", false), ("average_pickup", false),
 ];
@@ -1791,7 +1836,7 @@ pub(crate) fn position(id: &str) -> usize {
 }
 
 pub(crate) fn choice_basic(id: &str) -> bool {
-    id == TAPER || LAYOUT.iter().any(|&(listed, first)| listed == id && first)
+    id == TAPER || is_main_switch(id) || LAYOUT.iter().any(|&(listed, first)| listed == id && first)
 }
 
 pub(crate) fn choice_in_use(id: &str, brush: &BrushSnapshot) -> bool {
@@ -1799,7 +1844,7 @@ pub(crate) fn choice_in_use(id: &str, brush: &BrushSnapshot) -> bool {
         SECOND_COLOR_SOURCE => brush.color_dynamics.secondary_color_source != SecondColorSource::ColorPanel || brush.uses_second_color(),
         TAPER => brush.taper.mode != TaperMode::Off,
         COLOR_MIXING => brush.wet_mix.mix_space != ColorMixSpace::LinearRgb,
-        "anti_aliasing" => !brush.rendering.anti_aliasing,
+        ANTI_ALIASING => !brush.rendering.anti_aliasing,
         "squash_direction" => (brush.aspect - 1.0).abs() > 1e-4,
         "second_overlap" => part(brush, crate::TipTarget::Second).is_some_and(|second| second.rendering.accumulation != NO_SECOND_TIP.brush.rendering.accumulation),
         _ => choice(id).is_some_and(|c| c.value(brush) != 0),
@@ -2164,7 +2209,8 @@ pub(crate) fn about(id: &str) -> Option<MessageId> {
         "grain_depth@random" => MessageId::TOOL_SETTING_ABOUT_TEXTURE_STRENGTH_VARIATION,
         "blend_mode" => MessageId::TOOL_SETTING_ABOUT_BLEND_MODE,
         "overlap" => MessageId::TOOL_SETTING_ABOUT_OVERLAP,
-        "anti_aliasing" => MessageId::TOOL_SETTING_ABOUT_ANTI_ALIASING,
+        SCREEN_SIZE => MessageId::TOOL_SETTING_ABOUT_SCREEN_SIZE,
+        ANTI_ALIASING => MessageId::TOOL_SETTING_ABOUT_ANTI_ALIASING,
         "squash_direction" => MessageId::TOOL_SETTING_ABOUT_SQUASH_DIRECTION,
         ANGLE_FOLLOW | FOLLOW_START => MessageId::TOOL_SETTING_ABOUT_ANGLE_FOLLOW,
         "follow_direction" => MessageId::TOOL_SETTING_ABOUT_FOLLOW_DIRECTION,
@@ -2468,12 +2514,7 @@ pub(crate) fn panel_defaults(preset: u32, brush: &BrushSnapshot, controls: &[Too
     let profile = crate::tools::control_profile_for(preset, brush);
     let mut ids = ring_defaults(preset, brush, controls);
     for &id in profile.panel {
-        let resolved = if id == TAPER {
-            can_taper(brush).then_some(TAPER)
-        } else {
-            shown(controls, id).map(|setting| setting.id)
-        };
-        if let Some(id) = resolved && !ids.contains(&id) {
+        if let Some(id) = in_panel(id, brush, controls) && !ids.contains(&id) {
             ids.push(id);
         }
     }
@@ -2483,24 +2524,18 @@ pub(crate) fn panel_defaults(preset: u32, brush: &BrushSnapshot, controls: &[Too
 pub(crate) fn chosen(saved: Option<&[String]>, preset: u32, brush: &BrushSnapshot, controls: &[ToolSetting]) -> Vec<&'static str> {
     saved.map_or_else(
         || panel_defaults(preset, brush, controls),
-        |saved| {
-            saved.iter().filter_map(|id| {
-                if id == TAPER {
-                    can_taper(brush).then_some(TAPER)
-                } else {
-                    shown(controls, id).map(|setting| setting.id)
-                }
-            }).collect()
-        },
+        |saved| saved.iter().filter_map(|id| in_panel(id, brush, controls)).collect(),
     )
+}
+
+pub(crate) fn in_panel(id: &str, brush: &BrushSnapshot, controls: &[ToolSetting]) -> Option<&'static str> {
+    panel_choice(id, brush).or_else(|| shown(controls, id).map(|setting| setting.id))
 }
 
 pub(crate) fn panel_ids(saved: Option<&[String]>, preset: u32, brush: &BrushSnapshot, controls: &[ToolSetting]) -> Vec<&'static str> {
     let chosen = chosen(saved, preset, brush, controls);
     let mut ids: Vec<&'static str> = controls.iter().map(|setting| setting.id).filter(|id| always_in_panel(id) || chosen.contains(id)).collect();
-    if can_taper(brush) && chosen.contains(&TAPER) {
-        ids.push(TAPER);
-    }
+    ids.extend(PANEL_CHOICES.into_iter().filter(|choice| chosen.contains(choice)));
     ids
 }
 
@@ -2982,7 +3017,8 @@ fn settings(preset: u32, brush: &BrushSnapshot, localizer: &Localizer, panel: bo
             let order = rank.map_or((1, group_order(group.map_or("", MessageId::key)), section.map_or(index, |(i, _)| i)),
                 |rank| (0, rank, 0));
             let id = row(d.id);
-            let numeric = d.numeric(brush);
+            let mut numeric = d.numeric(brush);
+            numeric.on_screen = d.id == "size" && brush.sizes_on_screen();
             Some((order, ToolSetting { preview: false,
                 id,
                 label: named(d.id, d.label, localizer),
@@ -3387,8 +3423,8 @@ mod tests {
             }
             for &setting in profile.panel {
                 assert!(ids.insert(setting), "{preset:?} repeats {setting}");
-                if setting == TAPER {
-                    assert!(can_taper(&brush), "{preset:?} panel lists taper without support");
+                if PANEL_CHOICES.contains(&setting) {
+                    assert!(supports(&brush, setting), "{preset:?} panel lists {setting} without support");
                 } else {
                     assert!(offered.contains(setting), "{preset:?} panel {setting} is not offered");
                     assert!(value(&brush, setting).is_some(), "{preset:?} has no {setting} binding");

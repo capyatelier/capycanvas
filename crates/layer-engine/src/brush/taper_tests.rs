@@ -203,7 +203,7 @@ fn an_overflowing_mapping_bounds_widths_by_the_largest_size() {
     mappings[0].output_scale = 1e38;
     mappings[0].output_bias = 0.;
     brush.mappings = mappings.into();
-    assert_eq!(TaperPlan::new(&brush, 1.).unwrap().full_width, tip_diameter(&brush, brush.resolved_size_bounds().1));
+    assert_eq!(TaperPlan::new(&brush).unwrap().full_width, tip_diameter(&brush, brush.resolved_size_bounds().1));
 }
 
 #[test]
@@ -307,7 +307,7 @@ fn a_tap_stays_a_full_dot() {
 #[test]
 fn the_start_follows_its_prefix_peak_and_the_end_its_running_peak() {
     let brush = pen(taper(TaperMode::Proportional, [0.3, 0.3]));
-    let plan = TaperPlan::new(&brush, 1.).unwrap();
+    let plan = TaperPlan::new(&brush).unwrap();
     let pose = |d: f32, pressure: f32| DynamicPoint {
         point: crate::test_support::point(d, 0., pressure, d as u32),
         response_lanes: [pressure; 5],
@@ -961,6 +961,7 @@ fn a_held_stamp_preview_with_screen_size_lock_stays_gapless() {
     brush.options = Some(std::sync::Arc::new(layer_core::BrushOptions { screen_size: true, ..Default::default() }));
     brush.taper.pointiness = 0.5;
     let ctx = layer_core::OrderedStrokeContext::for_view(true, 4., 1.);
+    let brush = ctx.sized(&brush).unwrap();
     let (held, preview, staged, _) = run_held_stamp(&brush, ctx, &line(48., |_| 1.), &[], None);
     assert!(!held.capped());
     assert!(staged.len() >= 20, "staged dabs: {}", staged.len());
@@ -1306,7 +1307,7 @@ fn dry_taper_shapes_width_tone_completions_floors_and_body_matches_off() {
     wide.diameter = 512.;
     wide.stabilization.strength = 0.;
     wide.taper = taper(TaperMode::Fixed, [5., 5.]);
-    let plan = TaperPlan::new(&wide, 1.).unwrap();
+    let plan = TaperPlan::new(&wide).unwrap();
     assert_eq!(plan.full_width, 512.);
     let mut generator = DabGenerator::new(RgbSpace::Srgb);
     generator.reset_for_stroke(StrokeId(9), &wide);
@@ -1885,7 +1886,7 @@ fn permanent_fine_marker_fine_dagger_and_blotty_ink_taper_as_mouse_and_finger() 
 
     let mut blotty = blotty_ink_139();
     blotty.taper = blotty.taper_for_input(false);
-    let plan = TaperPlan::new(&blotty, 1.).unwrap();
+    let plan = TaperPlan::new(&blotty).unwrap();
     let max_upper = tip_diameter(&blotty, blotty.mapped_target_range(layer_core::BrushTarget::Diameter, false).1);
     assert!(max_upper > plan.full_width * 1.4, "tilted #139 widens past base full_width");
     let tilted: Vec<_> = fast.iter().map(|p| StrokePoint { tilt: [0.85, 0.0], ..*p }).collect();
@@ -1979,8 +1980,9 @@ fn a_preview_link_after_a_held_press_keeps_the_heading_and_drawn_distance() {
     let contact = brush.contact.as_mut().unwrap();
     (contact.fibers, contact.fiber_strength) = (12., 0.5);
     let ctx = layer_core::OrderedStrokeContext::for_view(true, 4., 1.);
-    let drawn = layer_core::OrderedStrokeContext::apply_diameter_scale(brush.resolved_diameter(), ctx.diameter_scale(&brush));
-    assert_eq!(drawn, brush.resolved_diameter() / 4.);
+    let brush = ctx.sized(&brush).unwrap();
+    let drawn = brush.resolved_diameter();
+    assert_eq!(drawn, 38. / 4.);
     let mut points: Vec<_> = (0..=20u32).map(|i| crate::test_support::point(20. + 3. * i as f32, 64., 0.25, i * 4_000)).collect();
     points.push(crate::test_support::point(80., 64., 1., 380_000));
     let mut generator = DabGenerator::new(RgbSpace::Srgb);

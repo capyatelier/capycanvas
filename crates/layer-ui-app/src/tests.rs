@@ -28612,7 +28612,7 @@ fn a_layer_row_never_paints_another_drawings_thumbnail_and_shows_its_own_at_once
 fn desktop_and_tablet_brush_editor_keep_36px_sliders_and_44x26_switches() {
     use crate::brush_settings::BrushItem;
     use crate::dialogs::DialogItem;
-    use layer_ui::{BrushSettingsAction, BrushSettingsSection, CommandId, ToolOption};
+    use layer_ui::{BrushSettingsAction, BrushSettingsSection, CommandId};
     use layer_ui_kit::components::form::FormTarget;
     use layer_ui_kit::components::number_row::NUMBER_ROW_HEIGHT;
 
@@ -28661,24 +28661,9 @@ fn desktop_and_tablet_brush_editor_keep_36px_sliders_and_44x26_switches() {
         }).expect("desktop pen popover slider");
         assert!((dyn_slider.height - 26.0).abs() <= 0.5, "{label}: pen popover row stays 26px, got {dyn_slider:?}");
 
-        let mut built_sw = None;
-        for section in [BrushSettingsSection::Blending, BrushSettingsSection::Stroke, BrushSettingsSection::Tip, BrushSettingsSection::Texture, BrushSettingsSection::Main] {
-            session.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::Section { section } }).unwrap();
-            for more in session.state().brush_settings.clone().unwrap().more {
-                session.dispatch(UiAction::BrushSettings { action: more.action }).unwrap();
-            }
-            let snap = apply_host_measurements(&mut session, viewport, 1.0, 2);
-            let has_switch = snap.brush_settings.as_ref().is_some_and(|v| v.shown.iter().chain(v.more.iter().map(|more| &more.page)).any(|group| {
-                group.choices.iter().any(|c| matches!(c.option, ToolOption::Checklist { .. }))
-                    || group.actions.iter().any(|a| a.checkable)
-            }));
-            if has_switch {
-                host.update_snapshot(snap, 200_000_000);
-                built_sw = Some(host.build_scene(viewport, 1.0, Some(true), 220_000_000));
-                break;
-            }
-        }
-        let built_sw = built_sw.expect("section with switch");
+        session.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::Section { section: BrushSettingsSection::Main } }).unwrap();
+        host.update_snapshot(apply_host_measurements(&mut session, viewport, 1.0, 2), 200_000_000);
+        let built_sw = host.build_scene(viewport, 1.0, Some(true), 220_000_000);
         let has_44x26 = built_sw.scene.display_list.commands.iter().any(|cmd| match cmd {
             DrawCmd::QuadSdf { .. } => {
                 let w = cmd.world_bounds(&built_sw.scene.transforms);

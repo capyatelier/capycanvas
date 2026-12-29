@@ -2331,6 +2331,42 @@ impl BrushSnapshot {
         brush
     }
 
+    pub fn can_size_on_screen(&self) -> bool {
+        !matches!(self.execution, BrushExecution::Watercolor | BrushExecution::Liquify)
+    }
+
+    pub fn sizes_on_screen(&self) -> bool {
+        self.options.as_ref().is_some_and(|o| o.screen_size) && self.can_size_on_screen()
+    }
+
+    pub fn resized(&self, scale: f32) -> Self {
+        let resize = |length: f32| (length * scale).clamp(0.01, MAX_BRUSH_DIAMETER);
+        let resize_rules = |rules: &mut Arc<[BrushMapping]>| {
+            let pixels = |rule: &BrushMapping| rule.target == BrushTarget::Diameter && rule.combine != BrushCombine::Multiply;
+            if !rules.iter().any(pixels) { return; }
+            for rule in Arc::make_mut(rules).iter_mut().filter(|rule| pixels(rule)) {
+                (rule.output_scale, rule.output_bias) = (rule.output_scale * scale, rule.output_bias * scale);
+            }
+        };
+        let mut brush = self.clone();
+        brush.diameter = resize(self.resolved_diameter());
+        brush.bounds.minimum_size = (self.bounds.minimum_size * scale).min(MAX_BRUSH_DIAMETER);
+        brush.bounds.maximum_size = resize(self.bounds.maximum_size);
+        resize_rules(&mut brush.mappings);
+        if brush.tip_images.iter().any(|image| !image.rules.is_empty()) {
+            Arc::make_mut(&mut brush.tip_images).iter_mut().for_each(|image| resize_rules(&mut image.rules));
+        }
+        if let Some(options) = &mut brush.options {
+            let options = Arc::make_mut(options);
+            (options.screen_size, options.size_tilt) = (false, options.size_tilt * scale);
+        }
+        if let Some(second) = &mut brush.second_brush {
+            *second.brush = second.brush.resized(scale);
+            (second.size_offset, second.main_size) = (second.size_offset * f64::from(scale), None);
+        }
+        brush
+    }
+
     pub fn normalized_for_mask(&self) -> Self {
         let mut brush = self.clone();
         if brush.execution == BrushExecution::Watercolor {

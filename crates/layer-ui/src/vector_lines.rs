@@ -102,10 +102,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         self.vector_lines.active() || self.vector_lines.erasing() || self.vector_moves.gesturing() || self.balloons.dragging() || self.vector_points.gesturing() || self.vector_correct.gesturing() || self.vector_paths.placing() || self.vector_taps.provisional_anchor.is_some()
     }
     pub(super) fn editing_vector_layer(&self) -> Option<OccurrenceHandle> {
-        let document = self.engine.document();
-        let layer = document.working.occurrence?;
-        (document.scene().vector_layer(layer).is_some() && !matches!(document.working.target, Some(SourceTarget::Coverage(_)))
-            && self.selection_masks.target().is_none()).then_some(layer)
+        self.engine.document().working_vector_layer().filter(|_| self.selection_masks.target().is_none())
     }
     fn draws_paths(&self, id: u32) -> bool {
         self.tools.tool_of(id) == Some(Tool::Eraser) || self.tools.brush(id).is_ok_and(|brush| brush.draws_vector_lines())
@@ -241,6 +238,7 @@ impl<R: CanvasRenderer> UiSession<R> {
     }
     pub(super) fn applies_to_paths(&self, setting: &str) -> bool {
         if self.editing_vector_layer().is_none() || self.layer_interaction.tool != LayerCanvasTool::Paint { return true; }
+        if tool_settings::is_main_switch(setting) { return false; }
         if self.state.brush.tool == Tool::Eraser || self.state.colors.transparent() {
             return setting == "size" && self.state.settings.vector_eraser != VectorEraser::ToIntersection;
         }

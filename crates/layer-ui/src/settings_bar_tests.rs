@@ -3487,12 +3487,12 @@ pub(crate) fn audit_table() -> std::collections::BTreeMap<u32, (DefaultBrushPres
         (&[Mechanical, PointyPencil], &["smoothing_strength"], &["taper", "grain_depth", "material_hardness"]),
         (&[Drafting4H], &["smoothing_strength"], &["taper", "grain_depth", "material_hardness", "opacity"]),
         (&[Sketcher], &["angle"], &["taper", "grain_depth", "grain_scale"]),
-        (&[GPen, RoughGPen, MaruPen, KaburaPen, Monoline], &["smoothing_strength"], &["taper"]),
+        (&[GPen, RoughGPen, MaruPen, KaburaPen, Monoline], &["smoothing_strength"], &["anti_aliasing", "taper"]),
         (&[BlottyInk], &["edge_roughness", "smoothing_strength"], &["taper", "edge_size"]),
         (&[FountainPen, CalligraphyPen], &["angle", "smoothing_strength"], &["taper", "roundness"]),
         (&[AntiquePen], &["smoothing_strength"], &["taper", "angle", "roundness"]),
         (&[FloodedReedPen], &["angle"], &["taper", "roundness"]),
-        (&[Fude], &["smoothing_strength"], &["taper", "opacity", "roundness"]),
+        (&[Fude], &["smoothing_strength"], &["anti_aliasing", "taper", "opacity", "roundness"]),
         (&[InkWash, WatercolorWash, WatercolorDetail, WatercolorGlaze, Charger], &["water_load"], &["pull", "watercolor_capacity", "watercolor_character_scale", "watercolor_edge_softness"]),
         (&[WetInk], &["smoothing_strength"], &["taper", "hardness", "opacity"]),
         (&[Sumi, FlyingWhite, SplinterSumi, SplayedSumi, BandedInk], &["grain_paper_tooth"], &["opacity"]),
@@ -3541,10 +3541,11 @@ pub(crate) fn audit_table() -> std::collections::BTreeMap<u32, (DefaultBrushPres
         (&[BristleDab], &["spacing", "pull"], &["charge", "rotation_jitter", "size_jitter"]),
         (&[OilGlaze], &["opacity", "pull"], &["charge", "dilution", "grain_depth"]),
         (&[LeanOilWash], &["grain_depth"], &["angle", "opacity", "roundness"]),
-        (&[BlockEraser], &["thickness", "angle"], &["hardness", "opacity"]),
+        (&[BlockEraser], &["thickness", "angle"], &["anti_aliasing", "hardness", "opacity"]),
         (&[KneadedEraser, Scrape, TornPaper, PaperTowel], &["opacity"], &["grain_edge_softness", "grain_interior_streaks"]),
         (&[Chamois], &["grain_depth"], &["pull", "spread", "streaks"]),
-        (&[Eraser, SoftEraser, HealingBrush], &["hardness"], &["opacity"]),
+        (&[Eraser], &["hardness"], &["anti_aliasing", "opacity"]),
+        (&[SoftEraser, HealingBrush], &["hardness"], &["opacity"]),
         (&[Airbrush], &["hardness"], &["taper", "opacity", "roundness", "timed_emission"]),
         (&[SprayCan], &["spacing"], &["grain_depth", "scatter_across", "timed_emission"]),
         (&[Spatter, ToothbrushSpray], &["scatter_across", "spacing"], &["scatter_along", "size_jitter"]),
@@ -3669,7 +3670,7 @@ fn every_stock_brush_shows_items_in_settings_bar_on_phone_and_desktop() {
             for &need in fixed.iter().chain(expected_primary).chain(expected_extra) {
                 if need == "taper" {
                     assert!(layer_engine::can_taper(s.engine.configured_brush()), "{host} id={id} {preset:?} expects taper");
-                } else {
+                } else if need != "anti_aliasing" {
                     assert!(offered.contains(need), "{host} id={id} {preset:?} missing offered {need}: offered={offered:?}");
                 }
             }
@@ -3682,13 +3683,15 @@ fn every_stock_brush_shows_items_in_settings_bar_on_phone_and_desktop() {
             let panel = s.state.tool_settings_panel();
             let panel_nums: Vec<&str> = panel.numbers().map(|n| n.setting.id).collect();
             let panel_num_set: BTreeSet<&str> = panel_nums.iter().copied().collect();
-            let expected_nums: BTreeSet<&str> = expected_panel.iter().copied().filter(|&x| x != "taper").collect();
+            let expected_nums: BTreeSet<&str> = expected_panel.iter().copied().filter(|&x| !matches!(x, "taper" | "anti_aliasing")).collect();
             assert_eq!(panel_nums.len(), panel_num_set.len(), "{host} id={id} {preset:?} duplicate panel numbers={panel_nums:?}");
             assert_eq!(panel_num_set, expected_nums, "{host} id={id} {preset:?} panel numbers actual={panel_num_set:?} expected={expected_nums:?}");
-            let has_taper_row = panel.rows.iter().any(|row| {
-                matches!(row, crate::ToolPanelRow::Option(crate::ToolOption::Choice { id: "taper", .. }, _))
-            });
-            assert_eq!(has_taper_row, expected_extra.contains(&"taper"), "{host} id={id} {preset:?} panel taper row");
+            for (choice, shown) in [
+                ("taper", panel.rows.iter().any(|row| matches!(row, crate::ToolPanelRow::Option(crate::ToolOption::Choice { id: "taper", .. }, _)))),
+                ("anti_aliasing", panel.rows.iter().any(|row| matches!(row, crate::ToolPanelRow::Option(crate::ToolOption::Checklist { id: "anti_aliasing", .. }, _)))),
+            ] {
+                assert_eq!(shown, expected_extra.contains(&choice), "{host} id={id} {preset:?} panel {choice} row");
+            }
         }
 
         s.dispatch(UiAction::SelectBrush { id: DefaultBrushPreset::HogFlat as u32 }).unwrap();

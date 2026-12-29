@@ -8,8 +8,6 @@ use std::collections::BTreeSet;
 
 fn code<'a>(ids: impl IntoIterator<Item = &'a str>) -> String { ids.into_iter().map(|id| format!("`{id}`")).collect::<Vec<_>>().join(", ") }
 
-fn engines(mask: table::Engines) -> impl Iterator<Item = Engine> { Engine::ALL.iter().copied().filter(move |engine| mask & engine.bit() != 0) }
-
 fn with(has: impl Fn(Engine) -> bool) -> String { code(Engine::ALL.iter().filter(|engine| has(**engine)).map(|engine| engine.id())) }
 
 fn table_of(titles: &[&str], rows: impl IntoIterator<Item = Vec<String>>) -> String {
@@ -45,11 +43,13 @@ fn rules(setting: &Setting) -> &'static str {
 
 fn needed(setting: &Setting) -> String {
     let said = |need| needs::said(need, setting.engines);
-    let since = (setting.version > 1).then(|| format!("version {}", setting.version));
+    let since = later_versions(setting).into_iter().map(|(version, mask)| {
+        if mask == setting.engines { format!("version {version}") } else { format!("on {} version {version}", code(engines(mask).map(Engine::id))) }
+    });
     let own = setting.needs.iter().map(said);
     let ruled = setting.rule_needs.iter().map(|need| format!("a rule on it: {}", said(need)));
     let words = setting.word_needs.iter().flat_map(|(word, needs)| needs.iter().map(move |need| format!("`{word}`: {}", said(need))));
-    since.into_iter().chain(own).chain(ruled).chain(words).collect::<Vec<_>>().join("; ")
+    since.chain(own).chain(ruled).chain(words).collect::<Vec<_>>().join("; ")
 }
 
 fn settings(rows: &[Setting]) -> String {
@@ -138,9 +138,10 @@ fn page() -> String {
 fn defaults_table(version: u8) -> String {
     let mut frozen = BTreeMap::<String, BTreeSet<String>>::new();
     let others = [&SIZE_RATIO, &SIZE_OFFSET, &JOIN_STRENGTH, &TIP_COLOR_STRENGTH];
-    for setting in table::settings().chain(table::procreate_settings()).chain(others).filter(|s| s.version == version) {
-        frozen.entry(default(setting)).or_default().insert(setting.id.into());
-        let varied = engines(setting.engines).filter_map(|engine| Some((engine, setting.on(engine)?))).filter(|(_, own)| own.default != setting.default);
+    for setting in table::settings().chain(table::procreate_settings()).chain(others) {
+        if setting.version == version { frozen.entry(default(setting)).or_default().insert(setting.id.into()); }
+        let varied = engines(setting.engines).filter_map(|engine| Some((engine, setting.on(engine)?)))
+            .filter(|(_, own)| own.version == version && (own.default, own.version) != (setting.default, setting.version));
         for (engine, own) in varied { frozen.entry(default(&own)).or_default().insert(format!("{}@{}", own.id, engine.id())); }
     }
     frozen.into_iter().map(|(value, ids)| format!("{value}: {}\n", ids.into_iter().collect::<Vec<_>>().join(" "))).collect()

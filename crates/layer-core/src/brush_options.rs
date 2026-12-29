@@ -1,4 +1,4 @@
-use crate::{BrushError, BrushTarget, BrushTip};
+use crate::{BrushError, BrushSnapshot, BrushTarget, BrushTip};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
 use std::f32::consts::{FRAC_1_SQRT_2, SQRT_2};
@@ -12,6 +12,7 @@ pub const ANALYTIC_UNIT_SCALE: f32 = 0.8157;
 pub const SPACING_FLOOR: f32 = 0.0083;
 pub const DEFAULT_TILT_ANGLE_FRACTION: f32 = 0.1;
 pub const DEFAULT_PREVIEW_SIZE: f32 = 0.3;
+pub const MAX_CHOSEN_BRUSH_DIAMETER: f32 = 10_000.0;
 
 fn canonical_zero(v: f32) -> f32 { if v == 0.0 { 0.0 } else { v } }
 
@@ -421,7 +422,7 @@ impl BrushOptions {
         let signed = |v: f32| v.is_finite() && (-1.0..=1.0).contains(&v);
         let scalars = [
             self.spacing_speed, self.global_tilt_angle, self.tilt_compression, self.tilt_roundness_max,
-            self.size_tilt, self.run_out, self.grain_depth_min, self.grain_depth_jitter,
+            self.run_out, self.grain_depth_min, self.grain_depth_jitter,
             self.grain_movement, self.grain_zoom, self.taper_pressure,
         ];
         let valid = self.tool_pairs.iter().flatten().all(|p| unit(p.size) && unit(p.opacity))
@@ -429,6 +430,7 @@ impl BrushOptions {
                 .chain(self.axis_jitter).chain(self.darkness_jitter).chain(self.bleed).chain(scalars).all(unit)
             && self.touch_taper.is_none_or(|t| t.into_iter().all(unit))
             && self.pen_taper.is_none_or(|t| t.into_iter().all(unit))
+            && (0.0..=1000.0).contains(&self.size_tilt)
             && signed(self.tilt_roundness_amount) && signed(self.pressure_roundness_amount)
             && self.tilt_gates.values().all(|g| g.angle.is_none_or(unit))
             && self.preview.is_none_or(|p| {
@@ -539,16 +541,16 @@ impl OrderedStrokeContext {
     }
     pub fn rate(self) -> f64 { if self.is_pen { 240.0 } else { 120.0 } }
     pub fn period_ms(self) -> f64 { 1000.0 / self.rate() }
-    pub fn diameter_scale(self, brush: &crate::BrushSnapshot) -> f32 {
-        let lock = brush.options.as_ref().is_some_and(|o| o.screen_size) && !self.in_pad;
-        let ok = self.display_scale.is_finite() && self.zoom.is_finite() && self.display_scale > 0.0 && self.zoom > 0.0;
-        if lock && ok { (self.display_scale / self.zoom).clamp(0.001, 1000.0) } else { 1.0 }
+    pub fn diameter_scale(self, brush: &BrushSnapshot) -> f32 {
+        if self.in_pad || !brush.sizes_on_screen() { return 1.0; }
+        let main = brush.resolved_diameter();
+        let largest = brush.active_second_brush().map_or(main, |second| main.max(second.resolved_diameter(main)));
+        (1.0 / Self::positive_or_one(self.zoom)).clamp(0.001, 1000.0)
+            .min((MAX_CHOSEN_BRUSH_DIAMETER / largest).max(1.0))
     }
-    pub fn apply_diameter_scale(diameter: f32, scale: f32) -> f32 {
-        if scale != 1.0 { (diameter * scale).clamp(0.01, crate::MAX_BRUSH_DIAMETER) } else { diameter }
-    }
-    pub fn scale_diameter(self, brush: &crate::BrushSnapshot, diameter: f32) -> f32 {
-        Self::apply_diameter_scale(diameter, self.diameter_scale(brush))
+    pub fn sized(self, brush: &BrushSnapshot) -> Option<BrushSnapshot> {
+        let scale = self.diameter_scale(brush);
+        (scale != 1.0).then(|| brush.resized(scale))
     }
 }
 

@@ -920,6 +920,8 @@ pub fn tool_option_icon(id: &str, option: &ToolOption) -> Option<&'static str> {
             "straight-parallel" => "ruler-parallel",
             "ellipse-circle" => "aspect-ratio",
             "ellipse-rings" => "ruler-ellipse",
+            tool_settings::SCREEN_SIZE => "size-on-screen",
+            tool_settings::ANTI_ALIASING => "edge-smooth",
             _ => "reference",
         }),
         ToolOption::Gradient(_) | ToolOption::Property { .. } | ToolOption::Levels { .. } => None,

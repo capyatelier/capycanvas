@@ -77,6 +77,7 @@ pub(crate) struct PendingLiveStroke {
     pub too_long: bool,
     pub invalidated: bool,
     pub stroke: Option<Arc<Stroke>>,
+    pub chosen_brush: Option<BrushSnapshot>,
     pub live_holds: Arc<[(u32, u32)]>,
     pub publication: Option<RasterRevision>,
     pub before: RasterRevision,
@@ -499,7 +500,7 @@ impl LiveEditState {
             return (!p.invalidated
                 && self.contact_generation_valid(&p.contact)
                 && p.original_complete)
-                .then(|| p.stroke.as_deref().map(|s| &s.brush))
+                .then(|| p.chosen_brush.as_ref().or(p.stroke.as_deref().map(|s| &s.brush)))
                 .flatten();
         }
         self.editable
@@ -757,7 +758,7 @@ pub(crate) fn resolve_live_brush_and_style(
 
     brush.prepare_motion_kernels(editable.stroke.brush.motion_kernels.0.as_ref());
     let mut style = crate::canvas::prepare_stroke_style(renderer, &mut brush, editable.stroke.tool);
-    if let Some(ctx) = editable.stroke.ordered_context { style.diameter = ctx.scale_diameter(&brush, style.diameter); }
+    if let Some(ctx) = editable.stroke.ordered_context { crate::canvas::size_for_view(renderer, ctx, &mut brush, &mut style, editable.stroke.tool); }
     style.stroke_color = Some(DabGenerator::stroke_color_for(
         doc.composition().color.space,
         editable.seed_stroke_id,

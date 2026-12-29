@@ -1470,7 +1470,7 @@ impl NumericPanelControls {
         ctx.record(ElementKind::TextRun, readout_r, Some(&text));
         ctx.mount_numeric_row(
             id.clone(), None, &setting.numeric, value,
-            NumberRowLayout { label_rect: Rect::ZERO, readout_rect: readout_r, hit_rect: readout_r, track_rect: None, dial_rect: None },
+            NumberRowLayout { readout_rect: readout_r, hit_rect: readout_r, ..Default::default() },
             editing, None,
         );
         ctx.parts.declare_tip(&PanelPartKey::NumericReadout(id), &*setting.tooltip_localized(&ctx.snapshot.settings.localization));
@@ -1664,10 +1664,13 @@ impl NumericPanelControls {
         });
         let bar_track = is_bar.then(|| track.translate(-layout.readout_rect.x, -layout.readout_rect.y).scale(ctx.paint.surface_scale()));
         ctx.mount_numeric_row(id.clone(), slider_part, numeric, value, layout, editor, bar_track);
+        let on_screen = numeric.on_screen.then(|| ctx.snapshot.settings.localization.text(layer_ui::MessageId::BRUSH_SETTINGS_SCREEN_SIZE));
         if layout.track_rect.is_some() {
-            ctx.parts.declare_tip(&PanelPartKey::Slider(id.clone()), tooltip);
+            ctx.parts.declare_tip(&PanelPartKey::Slider(id.clone()), on_screen.as_deref().filter(|_| compact).unwrap_or(tooltip));
         }
-        if style.is_bar() || style.is_color_track() {
+        if let Some(on_screen) = on_screen.filter(|_| !compact) {
+            ctx.parts.declare_tip(&PanelPartKey::NumericReadout(id.clone()), on_screen);
+        } else if style.is_bar() || style.is_color_track() {
             ctx.parts.declare_tip(&PanelPartKey::NumericReadout(id.clone()), tooltip);
         }
         let label_rect = reset_dot.map_or(layout.label_rect, |dot| {
@@ -9545,8 +9548,9 @@ mod tests {
             assert!(ptoggle.x > 225.0, "magnet sits past former Smoothing track at x=222: {ptoggle:?}");
             let _ = find_guides_arrow(&phost);
 
-            let (mut is, mut ihost, mut isnap, mut it) = preset_host(Platform::Gtk, layer_ui::WorkspacePreset::Illustrator, vp);
-            sync_settled(&mut is, &mut ihost, &mut isnap, &mut it, vp, vec![
+            let tall = [1440.0, 1000.0];
+            let (mut is, mut ihost, mut isnap, mut it) = preset_host(Platform::Gtk, layer_ui::WorkspacePreset::Illustrator, tall);
+            sync_settled(&mut is, &mut ihost, &mut isnap, &mut it, tall, vec![
                 UiAction::SetTheme { theme },
                 UiAction::Layer { action: layer_ui::LayerAction::Tool { tool: layer_ui::LayerCanvasTool::Ruler { kind: layer_ui::RulerKind::Perspective } } },
                 UiAction::Invoke { command: CommandId::Pen },
@@ -9556,11 +9560,11 @@ mod tests {
             let panel_arrow = find_guides_arrow(&ihost);
             assert!((panel_toggle.max_x() - panel_arrow.x).abs() < 0.5);
             it += 10_000_000;
-            ihost.dispatch_pointer(PointerEvent::mouse(MouseButton::Primary, PointerPhase::Down, center(panel_arrow), vp, it));
+            ihost.dispatch_pointer(PointerEvent::mouse(MouseButton::Primary, PointerPhase::Down, center(panel_arrow), tall, it));
             let none_act = ihost.active_menu_popup().expect("tool panel guides menu").items.iter()
                 .find(|i| i.label == "None").and_then(|i| i.action.clone()).expect("None menu item");
             assert!(ihost.close_menu_popup());
-            sync_settled(&mut is, &mut ihost, &mut isnap, &mut it, vp, vec![none_act]);
+            sync_settled(&mut is, &mut ihost, &mut isnap, &mut it, tall, vec![none_act]);
             let panel_menu = isnap.tool_panel.rows.iter().find_map(|row| match row {
                 layer_ui::ToolPanelRow::Check(cmd) if cmd.command == CommandId::SnapRulers => cmd.menu.as_deref(),
                 _ => None,

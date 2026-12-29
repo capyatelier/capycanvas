@@ -101,8 +101,9 @@ discrete edits through `SetToolSetting` and `ResetToolSetting`.
   icon (`BrushSettingsSection::icon`) before its label. Only sections the brush
   can use appear, and the chosen pill scrolls fully into view with a part of the
   next one. **Main** is the
-  opening section and holds Size, Strength (which do not count as brush changes),
-  every eye-marked (`ToolMemory::panel`, seeded from `panel_defaults`) setting
+  opening section and holds Size and Strength (which do not count as brush
+  changes), the switches Size on screen and Anti-aliasing where the brush can use
+  them (`tool_settings::main_switch_shows`), every eye-marked (`ToolMemory::panel`, seeded from `panel_defaults`) setting
   and choice (including Taper) with no More fold, a Reset
   action, and quiet source metadata (`OwnBrush::meta`) when present. Choosing a
   section shows its page (`BrushSettingsView::shown`). Change
@@ -200,8 +201,8 @@ discrete edits through `SetToolSetting` and `ResetToolSetting`.
 - **Stamp brushes.** Brushes on the stamp engine add Texture (Apply texture to,
   Texture mode, the Contact settings, scale, rotation, brightness, contrast and
   the switches), Tip gradation, Stroke start in Angle follows, and
-  Blending's blend mode, Overlap (Build up, Glaze, Maximum, Gradual), Threshold
-  and Smooth edges. Choices and switches are stored as their option's number
+  Blending's blend mode, Overlap (Build up, Glaze, Maximum, Gradual) and
+  Threshold. Choices and switches are stored as their option's number
   with the brush's other settings.
 - **Second tip.** Every stamp brush has a Second tip page: the mode menu, the
   second tip's image well, then its rows. The menu lists every mode and turns
@@ -254,10 +255,16 @@ discrete edits through `SetToolSetting` and `ResetToolSetting`.
   commands). The eye on each other row and on Taper shows that control in Main
   and the Tool panel too, per brush, saved as `ToolMemory::panel` (with
   `panel_defaults` adding Taper for Pen and Pencil brushes, Roundness and Tip
-  angle for Calligraphy Pen and Marker, Texture strength for Paintbrush, Dual
+  angle for Calligraphy Pen and Marker, Anti-aliasing for the line-art pens,
+  Eraser and Block Eraser, Texture strength for Paintbrush, Dual
   Texture and Opaque Gouache, and Count and Scatter across for Spray); rows
   always in the Tool panel show a dimmed eye. The bubble's ring keeps its own
   `ring_defaults` list, edited from the bubble.
+- **Size on screen.** While it is on, the brush keeps the size it has at 100%
+  zoom, so Size counts screen pixels. The engine sizes the brush once, at
+  pen-down (`BrushSnapshot::resized`), and a screen icon replaces `px` beside the
+  number (`NumericControl::on_screen`). The option has no effect on vector layers.
+- **Anti-aliasing.** A soft second tip keeps its own edge when this is off.
 - **Pen dynamics.** After a setting's label, glyphs name the pen inputs that
   drive it (pressure, tilt, twist, speed, direction, random, fade), up to three
   and then "+n", and a lighter band on the slider's track shows the range the

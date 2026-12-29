@@ -331,12 +331,15 @@ pub fn settings() -> impl Iterator<Item = &'static Setting> { SETTINGS.iter().fl
 pub fn procreate_settings() -> impl Iterator<Item = &'static Setting> { PROCREATE.iter().flat_map(|(_, rows)| *rows) }
 pub fn setting_on(engine: Engine, id: &str) -> Option<Setting> { settings().find(|s| s.id == id)?.on(engine) }
 pub fn default_of(id: &str) -> Option<Value> { settings().find(|s| s.id == id).map(|s| s.default) }
-pub fn version_of(id: &str) -> u8 { settings().find(|s| s.id == id).map_or(1, |s| s.version) }
+pub fn version_of(engine: Engine, id: &str) -> u8 { settings().find(|s| s.id == id).map_or(1, |s| s.on(engine).unwrap_or(*s).version) }
 
 pub const SETTINGS: &[(&str, &[Setting])] = &[
     ("Size and shape", &[
         number("size", ALL | P, "px", 0.01, 32768.0, 12.0, Number(|b| &mut b.diameter), "How wide the brush is, in pixels of the drawing.")
             .per_print(Target::Diameter).main_only(MainOnly::Size),
+        switch("screen_size", S | I | D | M | F | R | P, false, Switch(|b| &mut options(b).screen_size),
+            "Keeps the brush the size it has at 100% zoom while you zoom. `size` then counts pixels of the screen instead of the drawing.")
+            .main_only(MainOnly::Size).since(2),
         number("aspect", S | I | D | C | M | F | L | R | P, "width ÷ height", 0.02, 50.0, 1.0, Number(|b| &mut b.aspect),
             "Squashes the tip into an oval. The slider shows how thick the oval is, compared with its length: 100% is round, 25% is 4 or 0.25 here.")
             .per_print(Target::Aspect)
@@ -424,7 +427,8 @@ pub const SETTINGS: &[(&str, &[Setting])] = &[
         share("alpha_threshold", S | M | F | L | P, 0.0, Number(|b| &mut b.rendering.alpha_threshold),
             "Cuts away the faint parts of the paint for a solid edge. With Overlap `glaze` or `maximum` the cut is this times Flow.")
             .varies(P, |s| Setting { means: "Cuts away the faint parts of the paint for a solid edge.", ..s }),
-        switch("anti_aliasing", S | P, true, Switch(|b| &mut b.rendering.anti_aliasing), "Softens the jagged pixel steps along an edge."),
+        switch("anti_aliasing", S | I | P, true, Switch(|b| &mut b.rendering.anti_aliasing), "Softens the jagged pixel steps along an edge.")
+            .varies(I, |s| s.since(2)),
     ]),
     ("Texture", &[
         share("grain_depth", S | I | D | M | P, 1.0, Number(|b| &mut grain(b).depth), "How strongly the paper or texture shows in the stroke.")

@@ -1,2 +1,3 @@
 0: corner_sharpness
-`false`: classic_second_color_mix
+`false`: classic_second_color_mix screen_size
+`true`: anti_aliasing@ink

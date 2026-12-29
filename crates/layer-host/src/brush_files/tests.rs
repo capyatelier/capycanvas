@@ -2923,6 +2923,33 @@ fn clip_studio_sub_colour_blends_with_the_secondary_colour() {
 }
 
 #[test]
+fn clip_studio_brushes_keep_their_screen_size_switch() {
+    let brushes = |column: &str, switches: &[Option<i64>]| {
+        let db = test_database(&[
+            ("Node", "CREATE TABLE Node(NodeName TEXT, NodeVariantID INTEGER)", (1..).zip(switches).map(|(id, _)| vec![SqlValue::Text(format!("Pen {id}")), SqlValue::Int(id)]).collect()),
+            (
+                "Variant",
+                &format!("CREATE TABLE Variant(VariantID INTEGER, BrushSize REAL, {column} INTEGER)"),
+                (1..).zip(switches).map(|(id, switch)| vec![SqlValue::Int(id), SqlValue::Real(40.0), switch.map_or(SqlValue::Null, SqlValue::Int)]).collect(),
+            ),
+        ]);
+        let read = read_sut(&db, "screen.sut", None, &mut BrushJobBudget::for_process(), &AtomicBool::new(false)).unwrap();
+        let mut written = Vec::new();
+        write_capybrushes(&mut written, &read.imported.pack, |_, _| Err(BrushImportRefusal::MissingAsset)).unwrap();
+        let shared = read_capybrushes(&mut Cursor::new(written), &mut BrushJobBudget::for_process(), &AtomicBool::new(false)).unwrap();
+        [read.imported.pack, shared.pack].map(|pack| pack.brushes.iter().map(|brush| {
+            let painted = brush.painted().unwrap();
+            assert_eq!(painted.diameter, 40.0);
+            painted.sizes_on_screen().then(|| brush.recipe.read("").unwrap().name)
+        }).collect::<BTreeSet<_>>())
+    };
+    for (column, switches, sized) in [("BrushSizeSyncViewScale", &[Some(0), Some(1), Some(2), None][..], Some("Pen 2")), ("Other", &[Some(1)], None)] {
+        let expected = BTreeSet::from([None, sized.map(String::from)]);
+        assert_eq!(brushes(column, switches), [expected.clone(), expected], "{column}");
+    }
+}
+
+#[test]
 fn fuzz_smoke_mutated_and_truncated_brush_files_never_panic() {
     let cancel = AtomicBool::new(false);
     let mut manifest = BrushArchiveManifest::empty(BrushArchiveKind::Pack);

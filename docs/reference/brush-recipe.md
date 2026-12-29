@@ -33,6 +33,7 @@ Generated from `crates/layer-core/src/recipe/table.rs` by `CAPY_BLESS=1 cargo te
 | ID | Values | Default | Rules | Brush types | What it does | Needs |
 |---|---|---|---|---|---|---|
 | `size` | 0.01 to 32768 px | 12 | per print | `stamp`, `ink`, `dry_media`, `watercolor`, `blend`, `filter`, `liquify`, `retouch`, `procreate` | How wide the brush is, in pixels of the drawing. |  |
+| `screen_size` | `true` or `false` | `false` |  | `stamp`, `ink`, `dry_media`, `blend`, `filter`, `retouch`, `procreate` | Keeps the brush the size it has at 100% zoom while you zoom. `size` then counts pixels of the screen instead of the drawing. | version 2 |
 | `aspect` | 0.02 to 50 width ÷ height; on `procreate` 0.05 to 20 width ÷ height | 1 | per print | `stamp`, `ink`, `dry_media`, `watercolor`, `blend`, `filter`, `liquify`, `retouch`, `procreate` | Squashes the tip into an oval. The slider shows how thick the oval is, compared with its length: 100% is round, 25% is 4 or 0.25 here. |  |
 | `angle` | -360 to 360 ° | 0 | per print | `stamp`, `ink`, `dry_media`, `watercolor`, `blend`, `filter`, `liquify`, `retouch`, `procreate` | How far the tip is turned. | a tip of shape `images` or `rectangle` or `second_color` on the tip or `aspect` away from its default or `engine` `dry_media` or `watercolor` or `retouch` |
 | `follow_direction` | -1 to 1 | 0 |  | `stamp`, `ink`, `dry_media`, `watercolor`, `blend`, `filter`, `liquify`, `retouch`, `procreate` | How closely the tip turns with the stroke. Below 0 it turns the other way. | a tip of shape `images` or `rectangle` or `second_color` on the tip or `aspect` away from its default or `engine` `dry_media` or `watercolor` or `retouch` |
@@ -77,7 +78,7 @@ Generated from `crates/layer-core/src/recipe/table.rs` by `CAPY_BLESS=1 cargo te
 | `shift_along` | -16 to 16 × pressed width | 0 | per print | `stamp` | Moves the print forward along the stroke, or back when below 0. |  |
 | `shift_across` | -16 to 16 × pressed width | 0 | per print | `stamp` | Moves the print to the right of the stroke, or to the left when below 0. |  |
 | `alpha_threshold` | 0 to 1 = 0 to 100% | 0 |  | `stamp`, `blend`, `filter`, `liquify`, `procreate` | Cuts away the faint parts of the paint for a solid edge. With Overlap `glaze` or `maximum` the cut is this times Flow. |  |
-| `anti_aliasing` | `true` or `false` | `true` |  | `stamp`, `procreate` | Softens the jagged pixel steps along an edge. |  |
+| `anti_aliasing` | `true` or `false` | `true` |  | `stamp`, `ink`, `procreate` | Softens the jagged pixel steps along an edge. | on `ink` version 2 |
 
 ## Texture
 
@@ -261,7 +262,7 @@ These settings are the main brush's only.
 | `smoothing_strength`, `pressure_smoothing`, `finger_pressure`, `finger_pressure_erasing`, `motion_filter`, `motion_filter_expression`, `stabilization` | both brushes follow one smoothed stroke, the main brush's |
 | `blend_mode`, `light_blending` | only the joined stroke meets the picture under it |
 | `preview_size`, `preview_pressure_min`, `preview_pressure`, `preview_tilt`, `preview_tilt_direction`, `preview_wet_mix`, `preview_single_stamp` | the picture in the brush list is drawn with the main brush's sample stroke |
-| `size` | its size follows the main brush's, by `size_ratio` and `size_offset_px` |
+| `size`, `screen_size` | its size follows the main brush's, by `size_ratio` and `size_offset_px` |
 
 `m` is the paint of the main brush at a pixel, `s` that of the second one, both from 0 to 1. `result = m × (1 − strength) + join × strength`. A join with * gives less where `m` is faint: with `j` from the table, `join = min(m, j) + min(1, m ÷ (4/255)) × max(j − m, 0)`.
 

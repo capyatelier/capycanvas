@@ -792,9 +792,12 @@ impl BrushPack {
     pub fn manifest(&self) -> Result<Vec<u8>, String> {
         let id = |brush: &PackedBrush| brush.recipe.id().ok_or("A brush has no ID");
         let mut library = self.library.clone();
+        let mut own_types = BTreeMap::new();
         if let Some(library) = &mut library {
             for brush in &self.brushes {
-                let known = library.brushes.entry(PortableBrushRef::Own(id(brush)?)).or_default();
+                let own = PortableBrushRef::Own(id(brush)?);
+                let known = library.brushes.entry(own).or_default();
+                if !known.changes.settings.is_empty() { own_types.insert(own, brush.recipe.engine().and_then(brush_type)); }
                 (known.base, known.meta) = (tools::preset(brush.base).ok().map(PortableBrushRef::Builtin), brush.meta.clone());
                 known.name = brush.recipe.read("").is_none().then(|| brush.name.clone());
             }
@@ -806,9 +809,14 @@ impl BrushPack {
         let needs_color = self.brushes.iter().any(|brush| brush.recipe.uses_picture_color())
             || library.as_ref().is_some_and(|lib| lib.brushes.values().any(|known| known.changes.uses_picture_color()));
         let needs_v2 = library.as_ref().is_some_and(|lib| {
-            lib.brushes.values().any(|known| {
-                known.changes.settings.iter().any(|(id, value)| {
-                    layer_core::recipe::table::version_of(id) > 1
+            lib.brushes.iter().any(|(brush, LibraryBrush { changes, .. })| {
+                let kind = changes.brush_type.or_else(|| match brush {
+                    PortableBrushRef::Builtin(preset) => BrushType::of(&tools::baseline(*preset, [(&changes.settings, changes.images(), None)])),
+                    own => own_types.get(own).copied().flatten(),
+                });
+                let engine = if kind == Some(BrushType::Ink) { Engine::Ink } else { Engine::Stamp };
+                changes.settings.iter().any(|(id, value)| {
+                    layer_core::recipe::table::version_of(engine, id) > 1
                         || id == "second_mode"
                             && value.fract() == 0.0
                             && (0.0..=255.0).contains(value)

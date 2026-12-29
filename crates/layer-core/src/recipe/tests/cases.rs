@@ -1,6 +1,7 @@
 use super::*;
-use crate::{BrushSnapshot, BrushTarget};
+use crate::{BrushOptions, BrushSnapshot, BrushTarget, DefaultBrushPreset};
 use serde_json::json;
+use std::sync::Arc;
 
 pub(super) fn recipe_text(name: &str) -> String {
     let case = cases().find(|case| case["title"] == name).unwrap();
@@ -435,5 +436,29 @@ fn classic_second_color_mix_is_a_version_2_stamp_word_that_edits_keep() {
     assert!(matches!(read(written.to_string().as_bytes()), Reading::Mistakes(_)));
     for engine in Engine::ALL.iter().filter(|engine| **engine != Engine::Stamp) {
         assert!(table::setting_on(*engine, "classic_second_color_mix").is_none(), "{engine:?}");
+    }
+}
+
+#[test]
+fn size_on_screen_and_hard_ink_need_version_2_and_defaults_are_left_out() {
+    let written = |b: &BrushSnapshot| -> Json {
+        serde_json::from_str(&write(&from_snapshot(b, &"0".repeat(32), "Pen", Tool::Brush, &|a| a.0.to_string()).recipe)).unwrap()
+    };
+    let screen = Arc::new(BrushOptions { screen_size: true, ..Default::default() });
+    for (preset, hard_version) in [(DefaultBrushPreset::GPen, 2), (DefaultBrushPreset::Paintbrush, 1)] {
+        let brush = crate::default_brush(preset);
+        let hard = BrushSnapshot { rendering: crate::BrushRendering { anti_aliasing: false, ..brush.rendering }, ..brush.clone() };
+        let on_screen = BrushSnapshot { options: Some(screen.clone()), ..brush.clone() };
+        let plain = written(&brush);
+        assert!(["anti_aliasing", "screen_size"].iter().all(|id| plain["parts"][0]["settings"].get(id).is_none()), "{preset:?}");
+        let expected = plain["version"].as_u64().unwrap();
+        for (id, edited, version) in [("anti_aliasing", hard, hard_version), ("screen_size", on_screen, 2)] {
+            let mut saved = written(&edited);
+            assert_eq!(saved["version"], json!(expected.max(version)), "{preset:?} {id}");
+            let compiled = compile(&opened(&saved.to_string()), &|_, name| Some(name.into())).unwrap().brush;
+            assert_eq!((compiled.rendering.anti_aliasing, &compiled.options), (edited.rendering.anti_aliasing, &edited.options), "{preset:?} {id}");
+            saved["version"] = json!(1);
+            assert_eq!(matches!(read(saved.to_string().as_bytes()), Reading::Mistakes(_)), version > 1 || expected > 1, "{preset:?} {id}");
+        }
     }
 }

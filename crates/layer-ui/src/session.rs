@@ -2514,6 +2514,7 @@ impl<R: CanvasRenderer> UiSession<R> {
     pub(crate) fn document_scale(&self) -> f32 {
         self.state.camera.zoom / self.surface_scale()
     }
+    pub(crate) fn brush_document_scale(&self) -> f32 { self.document_scale() * self.engine.brush_view_scale() }
     fn workspace_viewport(&self)->[f32;2] {
         self.logical_viewport.or(self.interaction.viewport).unwrap_or(self.state.camera.viewport.map(|value|value as f32))
     }
@@ -6030,7 +6031,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                 let setting = self.step_tool_setting_target(&id)
                     .or_else(|| (id != "strength").then(|| self.bound_setting(&id)).flatten())
                     .ok_or("This setting is not used by the selected tool")?;
-                let value = if setting.numeric == NumericControl::brush_size() {
+                let value = if setting.numeric.same_rules(&NumericControl::brush_size()) {
                     step_brush_size(setting.value, steps).ok_or(NumericError::InvalidStep)
                 } else {
                     setting.numeric.resolve(setting.value as f64, NumericOperation::Step { steps: steps as f64 }).map(|resolved| resolved.value as f32)
@@ -9389,8 +9390,8 @@ impl<R: CanvasRenderer> UiSession<R> {
     }
 
     pub(super) fn keeps_offering(&self, id: &str, brush: &layer_core::BrushSnapshot) -> bool {
-        tool_settings::offered(id, brush)
-            || self.brush_settings.as_ref().and_then(|session| session.settled.as_ref()).is_some_and(|(_, ids)| ids.contains(id))
+        let offered = tool_settings::offered(id, brush) && tool_settings::main_switch_shows(self.state.brush.base, id, brush);
+        (!tool_settings::is_main_switch(id) || self.applies_to_paths(id)) && (offered || self.brush_settings.as_ref().and_then(|session| session.settled.as_ref()).is_some_and(|(_, ids)| ids.contains(id)))
     }
 
     pub(super) fn second_tip_setting_applies(&self, id: &str) -> bool {
@@ -9667,6 +9668,9 @@ impl<R: CanvasRenderer> UiSession<R> {
         };
         self.liquify_controls();
         self.watercolor_drying_controls();
+        if self.engine.document().working_vector_layer().is_some() {
+            for setting in &mut self.state.tool_settings { setting.numeric.on_screen = false; }
+        }
         self.state.key_settings = self.brush_editable().then(|| {
             tool_settings::panel_ids(self.tools.panel.get(&self.state.brush.preset).map(Vec::as_slice), self.state.brush.base, self.engine.configured_brush(), &self.state.tool_settings)
         });
@@ -9702,6 +9706,11 @@ impl<R: CanvasRenderer> UiSession<R> {
         if self.brush_editable() && layer_engine::can_taper(self.engine.configured_brush()) {
             self.state.tool_extra.extend(self.taper_choice());
         }
+        let shown = self.state.key_settings.as_deref().unwrap_or_default();
+        let switches = tool_settings::CHOICES.iter().filter(|choice| tool_settings::is_main_switch(choice.id) && shown.contains(&choice.id))
+            .filter(|choice| self.keeps_offering(choice.id, self.engine.configured_brush()))
+            .map(|choice| self.switch_option(choice, self.engine.configured_brush())).collect::<Vec<_>>();
+        self.state.tool_extra.extend(switches);
         if self.brush_editable()
             && let Some(choice) = tool_settings::choice("watercolor_tip")
             && choice.applies(self.engine.configured_brush())
@@ -11613,6 +11622,7 @@ mod tests {
     include!("brush_library_tests.rs");
     include!("eraser_drawer_tests.rs");
     include!("second_tip_settings_tests.rs");
+    include!("main_switch_tests.rs");
     include!("setting_curve_tests.rs");
     include!("pen_response_tests.rs");
     include!("second_tip_page_tests.rs");

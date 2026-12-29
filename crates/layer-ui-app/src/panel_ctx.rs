@@ -764,10 +764,11 @@ impl<'a> PanelContentContext<'a> {
         if rect.width < slider::LABELED_MIN_WIDTH || rect.height < slider::LABELED_MIN_HEIGHT { return; }
         let (value, fill, readout, state) = self.slider_eval(&id, numeric, base_value);
         let (pool, key) = (self.allocator, PropertyTarget::SliderThumb(self.panel_mount, id.clone()));
-        let slider = PanelSliderDraw { label, readout: &readout, fill, rect, state: state.with(Interaction::DISABLED, !enabled) };
+        let slider = PanelSliderDraw { label, readout: &readout, on_screen: numeric.on_screen, fill, rect, state: state.with(Interaction::DISABLED, !enabled) };
         let (layout, thumb) = self.with_inventory(|paint, theme, record| slider.paint(paint, theme, pool, key, record));
         if let Some(hit) = self.bind_slider(id.clone(), thumb, layout.track_rect, false, crate::panels::SliderSurface::Track, enabled.then_some(rect), layout.track_rect, numeric, value) {
-            self.parts.declare_tip(&PanelPartKey::Slider(id.clone()), label);
+            let on_screen = numeric.on_screen.then(|| self.snapshot.settings.localization.text(MessageId::BRUSH_SETTINGS_SCREEN_SIZE));
+            self.parts.declare_tip(&PanelPartKey::Slider(id.clone()), on_screen.as_deref().unwrap_or(label));
             let input = self.scoped_node(slider_input_node_id(self.panel, &id));
             self.declare_numeric(input, &id, numeric, value, layout.readout_rect, NumericNode::Readout(hit));
         }

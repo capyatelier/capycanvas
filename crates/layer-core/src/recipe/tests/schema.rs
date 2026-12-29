@@ -211,11 +211,11 @@ impl Place {
         };
         let here = |setting: &Setting| self.0 == 0 || setting.main_only.is_none();
         for setting in table::settings().filter(|s| here(s)) {
-            if setting.version > 1 {
+            for (version, mask) in later_versions(setting) {
                 out.push(json!({
-                    "title": format!("`{}` needs version {}", setting.id, setting.version),
-                    "if": {"allOf": [{"properties": {"parts": {"minItems": self.0 + 1}}}, self.on(engines(setting.engines)), {"anyOf": self.used(&[setting.id])}]},
-                    "then": {"properties": {"version": {"minimum": setting.version}}},
+                    "title": format!("`{}` needs version {version}", setting.id),
+                    "if": {"allOf": [{"properties": {"parts": {"minItems": self.0 + 1}}}, self.on(engines(mask)), {"anyOf": self.used(&[setting.id])}]},
+                    "then": {"properties": {"version": {"minimum": version}}},
                 }));
             }
             for own in variants(setting, self.0 == 0) {
@@ -268,8 +268,6 @@ impl Place {
         out
     }
 }
-
-fn engines(mask: table::Engines) -> impl Iterator<Item = Engine> { Engine::ALL.iter().copied().filter(move |engine| mask & engine.bit() != 0) }
 
 fn variants(setting: &Setting, on_main: bool) -> Vec<Setting> {
     let mut found: Vec<Setting> = Vec::new();

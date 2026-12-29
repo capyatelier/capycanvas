@@ -249,7 +249,6 @@ pub struct DabGenerator {
     stabilized_input: Option<StrokePoint>,
     input: InputPipeline,
     path: OrderedPath,
-    diameter_scale: f32,
     barrel_twist: bool,
     hover_heading: HoverHeading,
     dry_completion: Option<completion::Path>,
@@ -355,7 +354,6 @@ impl Default for DabGenerator {
             stabilized_input: None,
             input: InputPipeline::default(),
             path: OrderedPath::default(),
-            diameter_scale: 1.0,
             barrel_twist: false,
             hover_heading: HoverHeading::default(),
             dry_completion: Some(Default::default()),
@@ -521,7 +519,7 @@ impl DabGenerator {
     pub fn reset_for_stroke_with_context(&mut self, stroke_id: StrokeId, brush: &BrushSnapshot, ctx: layer_core::OrderedStrokeContext) {
         self.reset_for_stroke_part(stroke_id, brush, ctx, 0);
         let landing_radius = (brush.is_stamp() && holds_first_imprint(brush))
-            .then(|| rest_radius(brush).min(contact_diameter(brush, self.diameter_scale) * LANDING_TIP_FRACTION));
+            .then(|| rest_radius(brush).min(brush.resolved_diameter() * LANDING_TIP_FRACTION));
         self.landing_radius = landing_radius;
         self.second = brush.active_second_brush().map(|second| {
             let resolved = second.resolved_brush(brush);
@@ -545,7 +543,6 @@ impl DabGenerator {
         self.reset();
         self.rng = mix_seed(brush.seed ^ seed_salt, stroke_id.0);
         self.stroke_seed = self.rng;
-        self.diameter_scale = ctx.diameter_scale(brush);
         self.init_contact_caches(brush);
         if brush.stabilization.filter == layer_core::InputFilter::Ordered {
             self.path.ctx = Some(ctx);
@@ -660,7 +657,7 @@ impl DabGenerator {
         taper: Option<ordered_taper::TaperQuery<'_>>,
     ) -> TipGeometry {
         query_tip_geometry(
-            brush, self.ordered_context(), self.diameter_scale, (v.diameter, v.aspect), pose, chord, taper,
+            brush, self.ordered_context(), (v.diameter, v.aspect), pose, chord, taper,
         )
     }
     fn ordered_step(
@@ -817,9 +814,7 @@ impl DabGenerator {
         let clen = cdx.hypot(cdy);
         self.path.chord = [cdy.atan2(cdx), clen];
         let pieces = if clen.is_finite() { ((clen / 4.0).ceil() as usize).clamp(1, 64) } else { 1 };
-        let d_ref = layer_core::OrderedStrokeContext::apply_diameter_scale(
-            brush.resolved_diameter(), self.diameter_scale,
-        );
+        let d_ref = brush.resolved_diameter();
         let sp_speed = brush.options.as_deref().map_or(0.0, |o| o.spacing_speed);
         let max_poses = self.dab_budget.map_or(400_000, |b| b.min(400_000));
         let (mut from, mut arc, mut damage) = (p1, p1.stroke_distance, Rect::EMPTY);
@@ -1921,11 +1916,6 @@ impl DabGenerator {
         self.last.map(|point| point.point.position)
     }
 
-    pub(super) fn diameters(&self, brush: &BrushSnapshot) -> (f32, f32) {
-        let nominal = brush.resolved_diameter();
-        (nominal, layer_core::OrderedStrokeContext::apply_diameter_scale(nominal, self.diameter_scale))
-    }
-
     /// Unless the preview from `start` already reaches the endpoint, add one
     /// preview-only contact centered exactly there without advancing the
     /// committed generator or its random sequence.
@@ -1949,7 +1939,7 @@ impl DabGenerator {
         dab.motion = [endpoint.x - modeled.x, endpoint.y - modeled.y];
         if dab.motion == [0.; 2] { return; }
         if linked && self.contact_link != ContactLink::Pose {
-            extend_link(incoming, &mut dab, contact_diameter(brush, self.diameter_scale), self.contact_link);
+            extend_link(incoming, &mut dab, brush.resolved_diameter(), self.contact_link);
         }
         output.push(dab);
     }
@@ -2085,12 +2075,12 @@ impl DabGenerator {
 
     fn rule_inputs(&self, point: DynamicPoint, brush: &BrushSnapshot, variant: u32, dab_index: u32) -> RuleInputs<'_> {
         let lean = point.point.tilt[0].hypot(point.point.tilt[1]);
-        RuleInputs { stroke: self, point, lean, variant, dab_index, diameters: self.diameters(brush), steady: self.steady }
+        RuleInputs { stroke: self, point, lean, variant, dab_index, diameter: brush.resolved_diameter(), steady: self.steady }
     }
 
     fn mapped_values(&self, inputs: &RuleInputs<'_>, brush: &BrushSnapshot, transfer: Option<Transfer>) -> Registers {
         let mut values = Registers {
-            diameter: inputs.diameters.0,
+            diameter: inputs.diameter,
             opacity: 1.,
             flow: 1.,
             hardness: brush.hardness,
@@ -2161,7 +2151,7 @@ impl DabGenerator {
     fn resolved(
         &self,
         evaluation: &mut Evaluation,
-        RuleInputs { point, lean, variant, dab_index, diameters: (_, scaled_diameter), .. }: RuleInputs<'_>,
+        RuleInputs { point, lean, variant, dab_index, diameter: brush_diameter, .. }: RuleInputs<'_>,
         brush: &BrushSnapshot,
         values: &Registers,
         transfer: Option<Transfer>,
@@ -2242,7 +2232,7 @@ impl DabGenerator {
             evaluation.edge_normal = [-travel[1] / length, travel[0] / length];
         }
         evaluation.last = Some(point);
-        let paint_left = (-brush.wet_mix.charge_depletion * point.stroke_distance / scaled_diameter).exp();
+        let paint_left = (-brush.wet_mix.charge_depletion * point.stroke_distance / brush_diameter).exp();
         let one_sided = brush.shape.amplitude_law == layer_core::AmplitudeLaw::OneSided;
         let one_sided_stamp = one_sided && brush.is_stamp();
         let grain_eligibility = brush.grain.as_ref().map(|grain| layer_core::StampGrainEligibility::resolve(
@@ -2346,7 +2336,7 @@ impl DabGenerator {
             contact: dry_relief.map_or([
                 shaped_pressure,
                 held_tilt,
-                point.stroke_distance / scaled_diameter,
+                point.stroke_distance / brush_diameter,
                 held_seed,
             ], |r| [pressure, r[0], r[1], r[2]]),
             dilution: values.dilution.clamp(0.0, 1.0),
@@ -2959,12 +2949,12 @@ fn chord_arc_length(
 }
 
 fn query_tip_geometry(
-    brush: &BrushSnapshot, ctx: layer_core::OrderedStrokeContext, z: f32,
+    brush: &BrushSnapshot, ctx: layer_core::OrderedStrokeContext,
     (diameter_reg, aspect_reg): (f32, f32), pose: DynamicPoint, [heading, chord_len]: [f32; 2],
     taper: Option<ordered_taper::TaperQuery<'_>>,
 ) -> TipGeometry {
     if brush.shape.amplitude_law == layer_core::AmplitudeLaw::Symmetric {
-        let d = layer_core::OrderedStrokeContext::apply_diameter_scale(tip_diameter(brush, diameter_reg), z);
+        let d = tip_diameter(brush, diameter_reg);
         let a = finite_or(aspect_reg, brush.aspect).clamp(0.02, 50.0);
         return TipGeometry {
             diameter: d, roundness: 1.0 / a, radii: [d * 0.5, d * 0.5 / a], offset: [0.0; 2], taper: None,
@@ -2973,28 +2963,28 @@ fn query_tip_geometry(
     let def = layer_core::BrushOptions::default();
     let (o, (lower_raw, upper_raw), base_d) =
         (brush.options.as_deref().unwrap_or(&def), brush.resolved_size_bounds(), brush.resolved_diameter());
-    let d0 = if base_d.is_finite() { (z * base_d).max(0.5) } else { 1.0 };
-    let (l, u) = (d0.min(z * lower_raw), d0.max(z * upper_raw));
+    let d0 = if base_d.is_finite() { base_d.max(0.5) } else { 1.0 };
+    let (l, u) = (d0.min(lower_raw), d0.max(upper_raw));
     let h_cap = if o.spacing_caps_size {
         layer_core::spacing_ceiling_px(brush.spacing, brush.tip == layer_core::BrushTip::AnalyticEllipse)
     } else { MAX_BRUSH_DIAMETER };
-    let eval_z = |x: f32| (l + (d0 - l) * x.max(0.0)).min(u).min(if z > 1.0 { h_cap } else { f32::INFINITY });
+    let width_at = |x: f32| (l + (d0 - l) * x.max(0.0)).min(u);
     let sz_p = mapping_amount(brush, BrushTarget::Diameter, BrushSensor::Pressure);
     let sz_s = mapping_amount(brush, BrushTarget::Diameter, BrushSensor::Speed);
     let a = if ctx.pressure_active() { signed_pressure_factor(sz_p, pose.response_lanes[0]) } else { 1.0 };
     let x = (a * signed_speed_factor(sz_s, pose.speed).max(0.0)).max(0.0);
     let (point, lanes) = (pose.point, pose.response_lanes);
-    let (drawn, lean) = (eval_z(x), point.tilt[0].hypot(point.tilt[1]));
+    let (drawn, lean) = (width_at(x), point.tilt[0].hypot(point.tilt[1]));
     let alpha = (if lean > 0.0 { point.tilt[1].atan2(point.tilt[0]) } else { 0.0 }) - std::f32::consts::FRAC_PI_2;
     let reach = |ch| layer_core::tilt_reach(lean, o.effective_tilt_angle(ch));
     let r_size = if ctx.has_tilt() && o.size_tilt > 0.0 { reach(layer_core::TiltGateChannel::Size) } else { 0.0 };
     let comp_f = layer_core::tilt_compression_factor(o.tilt_compression, heading, alpha, chord_len);
-    let g = (o.size_tilt * r_size * comp_f * layer_core::tip_size_unit_px(&brush.tip) * z).max(0.0);
-    let d = (drawn + g).min(drawn.max(h_cap * z.min(1.0)));
+    let g = (o.size_tilt * r_size * comp_f * layer_core::tip_size_unit_px(&brush.tip)).max(0.0);
+    let d = (drawn + g).min(drawn.max(h_cap));
     let w = (d - g).max(0.001);
     let base_r = (if brush.aspect > 1.0 { 1.0 / brush.aspect } else { brush.aspect }).clamp(0.05, 1.0);
     let r0 = base_r * (1.0 - o.pressure_roundness_amount * (1.0 - lanes[3].clamp(0.0, 1.0)));
-    let old_r_ratio = (w / (w + g)) * eval_z(x * r0) / drawn.max(0.001) + (g / (w + g));
+    let old_r_ratio = (w / (w + g)) * width_at(x * r0) / drawn.max(0.001) + (g / (w + g));
     let mut r = old_r_ratio;
     if ctx.has_tilt() && (!ctx.in_pad || o.preview.is_some_and(|p| p.tilt_enabled)) {
         let rt = reach(layer_core::TiltGateChannel::Roundness);
@@ -3006,14 +2996,14 @@ fn query_tip_geometry(
         let x1 = if fading {
             (signed_pressure_factor(sz_p, lanes[0] * k) * signed_speed_factor(sz_s, pose.speed).max(0.0)).max(0.0)
         } else { x };
-        if fading && drawn > 0.0 { s *= eval_z(x1) / drawn; }
+        if fading && drawn > 0.0 { s *= width_at(x1) / drawn; }
         let j = w / (w + g);
         let d_factor = j * s + (1.0 - j);
         let round_out = if (fading || j < 1.0) && old_r_ratio > 0.0 {
             let j_new = if d_factor > 0.0 { j * s / d_factor } else { j };
             let r_new = if fading { (lanes[3] * k).clamp(0.0, 1.0) } else { lanes[3].clamp(0.0, 1.0) };
             let r0_new = base_r * (1.0 - o.pressure_roundness_amount * (1.0 - r_new));
-            let new_r_ratio = 1.0 - j_new + j_new * eval_z(x1 * r0_new) / eval_z(x1).max(0.001);
+            let new_r_ratio = 1.0 - j_new + j_new * width_at(x1 * r0_new) / width_at(x1).max(0.001);
             (r * (new_r_ratio / old_r_ratio)).clamp(0.05, 20.0)
         } else { r };
         ordered_taper::TaperHit { d: d_factor, s: s.clamp(0.0, 1.0), o_mult: o_base, k, fading, round_out }
@@ -3053,10 +3043,6 @@ fn connect_contact(previous: Option<Dab>, dab: &mut Dab, link: ContactLink) {
 
 pub(super) fn incoming_heading(dab: &Dab, link: ContactLink) -> [f32; 2] {
     if dab.motion != [0.; 2] || link == ContactLink::Motion { dab.motion } else { [dab.previous_contact[1], dab.previous_contact[3]] }
-}
-
-pub(super) fn contact_diameter(brush: &BrushSnapshot, diameter_scale: f32) -> f32 {
-    layer_core::OrderedStrokeContext::apply_diameter_scale(brush.resolved_diameter(), diameter_scale).max(0.01)
 }
 
 pub(super) fn has_strands(brush: &BrushSnapshot) -> bool {
@@ -3197,7 +3183,7 @@ struct RuleInputs<'a> {
     lean: f32,
     variant: u32,
     dab_index: u32,
-    diameters: (f32, f32),
+    diameter: f32,
     steady: bool,
 }
 
@@ -3273,7 +3259,7 @@ impl RuleInputs<'_> {
             BrushSensor::FadeSteps if brush.path.fade_steps == 0 => 0.0,
             BrushSensor::FadeSteps => self.dab_index as f32 / brush.path.fade_steps as f32,
             BrushSensor::StrokeRandom => hash_to_unit(hash32(self.stroke.stroke_seed ^ salt ^ 0x517c_c1b7)),
-            BrushSensor::StrokeDiameters => point.stroke_distance / self.diameters.1.max(0.01),
+            BrushSensor::StrokeDiameters => point.stroke_distance / self.diameter,
         }
     }
 }
@@ -5834,6 +5820,7 @@ mod tests {
         brush.stabilization.strength = 0.;
         brush.options = Some(Arc::new(layer_core::BrushOptions { screen_size: true, ..Default::default() }));
         let radius = |ctx: layer_core::OrderedStrokeContext| {
+            let brush = ctx.sized(&brush).unwrap_or_else(|| brush.clone());
             let mut g = DabGenerator::new(RgbSpace::Srgb);
             g.reset_for_stroke_with_context(StrokeId(100), &brush, ctx);
             let mut d = Vec::new();

@@ -1,5 +1,5 @@
 use super::{
-    completion, connect_contact, contact_diameter, corners::{CornerPoint, is_corner_dab, sharpens}, dry_radii, extend_link, has_completions, ContactLink,
+    completion, connect_contact, corners::{CornerPoint, is_corner_dab, sharpens}, dry_radii, extend_link, has_completions, ContactLink,
     incoming_heading, random_variant, size_jitter, supports_tip_variation, tip_diameter,
     DabGenerator, DynamicPoint, EvaluatedDab, Evaluation,
 };
@@ -46,7 +46,6 @@ pub(crate) struct TaperPlan {
     mapping: usize,
     pub(super) full_width: f32,
     unit: f32,
-    contact_unit: f32,
     pages: usize,
     stamp: Option<StampThin>,
 }
@@ -214,7 +213,7 @@ fn full_width(brush: &BrushSnapshot, mapping: &BrushMapping) -> f32 {
 }
 
 pub(crate) fn tapers(brush: &BrushSnapshot) -> bool {
-    TaperPlan::new(brush, 1.).is_some()
+    TaperPlan::new(brush).is_some()
 }
 
 pub fn can_taper(brush: &BrushSnapshot) -> bool {
@@ -273,7 +272,7 @@ fn thins_with_pressure(size: &BrushMapping) -> bool {
 }
 
 impl TaperPlan {
-    pub(crate) fn new(brush: &BrushSnapshot, diameter_scale: f32) -> Option<Self> {
+    pub(crate) fn new(brush: &BrushSnapshot) -> Option<Self> {
         let size = size_mapping(brush)?;
         let lengths = brush.taper.lengths()?;
         let full_width = full_width(brush, size.pressure);
@@ -299,7 +298,6 @@ impl TaperPlan {
             mapping: size.index,
             full_width,
             unit: brush.resolved_diameter(),
-            contact_unit: contact_diameter(brush, diameter_scale),
             pages: MAX_HELD_PAGES.max(Self::contact_pages(page_width * extent)),
             stamp: brush.contact.is_none().then(|| StampThin::new(brush)),
         })
@@ -331,7 +329,7 @@ impl TaperPlan {
         if !self.speed_end {
             return 1.0;
         }
-        let widths_per_sec = lift_speed / self.contact_unit;
+        let widths_per_sec = lift_speed / self.unit;
         let t = ((widths_per_sec - 1.0) / 11.0).clamp(0.0, 1.0);
         t * t * (3.0 - 2.0 * t)
     }
@@ -977,10 +975,7 @@ impl HeldStroke {
             let (scale, pressure) = point.record.as_ref().and_then(|record| {
                 let r = if chain.len() > 0 { reach.at(&self.outline.intervals, chain.nearest(record.pose.stroke_distance)) } else { 0.0 };
                 let transfer = profile.transfer(record.pose.stroke_distance, record.peak, r)?;
-                let thinned = layer_core::OrderedStrokeContext::apply_diameter_scale(
-                    generator.mapped_diameter(brush, &profile.plan, record.pose, record, Some(transfer)),
-                    generator.diameter_scale,
-                ) * size_jitter(brush, random_variant(record.copy_seed));
+                let thinned = generator.mapped_diameter(brush, &profile.plan, record.pose, record, Some(transfer)) * size_jitter(brush, random_variant(record.copy_seed));
                 Some((f64::from(thinned * 0.5 / point.dab.radii[0].max(f32::EPSILON)), Some(transfer.apply(record.pose.point.pressure, |p| p))))
             }).unwrap_or((1.0, None));
             point.push_dabs(scale, pressure, |dab| { output.push(dab); true });
@@ -1081,7 +1076,7 @@ impl HeldStroke {
         let Some(plan) = tip.taper else {
             return;
         };
-        let linking = (ContactLink::of(brush), contact_diameter(brush, tip.diameter_scale));
+        let linking = (ContactLink::of(brush), brush.resolved_diameter());
         let tail = std::mem::take(&mut tip.records);
         let preview_corners = std::mem::take(&mut tip.corner_points);
         let chain = self.chain(&tail);
@@ -1333,7 +1328,7 @@ fn selection_by(len: usize, may_skip: impl Fn(usize, usize, usize) -> bool) -> V
 }
 
 pub(crate) fn landing_preview(brush: &BrushSnapshot, dabs: &[Dab], scale: f32) -> Vec<Dab> {
-    if TaperPlan::new(brush, 1.).is_none() || varies(brush) || brush.contact.is_none() {
+    if TaperPlan::new(brush).is_none() || varies(brush) || brush.contact.is_none() {
         return dabs.to_vec();
     }
     let (heading, corners) = (ContactLink::of(brush), sharpens(brush));
@@ -1366,7 +1361,7 @@ impl DabGenerator {
             return mapped_width(brush, &brush.mappings[plan.mapping], pose.point.pressure, transfer);
         }
         let inputs = self.rule_inputs(pose, brush, record.variant, record.index);
-        let mut sum = layer_core::RuleSum::new(BrushTarget::Diameter, inputs.diameters.0);
+        let mut sum = layer_core::RuleSum::new(BrushTarget::Diameter, inputs.diameter);
         for (index, mapping) in brush.mappings.iter().take(MAX_BRUSH_MAPPINGS).enumerate().filter(|(_, mapping)| mapping.target == BrushTarget::Diameter) {
             inputs.take(&mut sum, brush, index, mapping, transfer);
         }
@@ -1386,10 +1381,7 @@ impl DabGenerator {
         let shaped = transfer.map_or(pressure, |transfer| transfer.apply(pressure, |pressure| pressure));
         let mut contact = template.contact;
         let jitter = size_jitter(brush, random_variant(record.copy_seed));
-        let diameter = layer_core::OrderedStrokeContext::apply_diameter_scale(
-            self.mapped_diameter(brush, plan, pose, record, transfer),
-            self.diameter_scale,
-        ) * jitter;
+        let diameter = self.mapped_diameter(brush, plan, pose, record, transfer) * jitter;
         if let Some(dry) = brush.contact.and_then(|c| c.dry) {
             let tilt = pose.point.tilt[0].hypot(pose.point.tilt[1]);
             let radii = dry_radii([diameter * 0.5, diameter * 0.5 / brush.aspect], dry.pose(tilt));
@@ -1403,7 +1395,7 @@ impl DabGenerator {
     }
 
     pub(crate) fn begin_taper(&mut self, brush: &BrushSnapshot) -> bool {
-        self.taper = TaperPlan::new(brush, self.diameter_scale);
+        self.taper = TaperPlan::new(brush);
         if self.taper.is_some() {
             self.dry_completion = None;
         }

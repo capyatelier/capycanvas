@@ -220,6 +220,7 @@ pub struct PhoneSliderPreviewMount<'a> {
     pub generation: u64,
     pub show_bookmark: bool,
     pub stamp_texture: Option<(u64, u32, u32, f32, f32, bool)>,
+    pub on_screen: bool,
     pub localizer: &'a Localizer,
 }
 
@@ -515,6 +516,7 @@ pub fn mount_phone_sliders<O: Copy + Eq + std::hash::Hash>(
                         show_bookmark: preview.show_bookmark,
                         bookmarked,
                         bookmark_state: bm_state,
+                        on_screen: preview.on_screen,
                         localizer: preview.localizer,
                     },
                     generation: preview.generation,
@@ -924,6 +926,7 @@ mod tests {
                 generation: 1,
                 show_bookmark: true,
                 stamp_texture: None,
+                on_screen: false,
                 localizer: &loc,
             }),
         };
@@ -1739,6 +1742,7 @@ mod tests {
                     generation: 1,
                     show_bookmark: true,
                     stamp_texture: None,
+                    on_screen: false,
                     localizer: &loc,
                 }),
             };

@@ -1194,6 +1194,7 @@ pub fn read_sut(
         let in_pixels = num("brushusespray").is_none_or(|v| v == 0.0) && num("brushsizeunit").unwrap_or(0.0) == 0.0;
         let brush_size = length("brushsize", "brushsizeunit").unwrap_or(24.0).clamp(0.5, if in_pixels { largest_brush_size() } else { 2048.0 });
         settings.insert("size".into(), brush_size);
+        if num("brushsizesyncviewscale") == Some(1.0) { settings.insert("screen_size".into(), 1.0); }
         for (column, key) in [("opacity", "opacity"), ("brushflow", "flow")] {
             if let Some(share) = percent(column, 0.0) { settings.insert(key.into(), share); }
         }

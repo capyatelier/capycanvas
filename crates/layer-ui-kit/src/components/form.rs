@@ -2405,7 +2405,7 @@ impl<I: Copy + Eq + Hash> Form<'_, I> {
                 }
                 let pad = m.f.scale_pad;
                 let track = Rect::new(slider.x + pad, slider.y + (slider.height - 4.0) * 0.5, (slider.width - pad * 2.0).max(0.0), 4.0);
-                let layout = NumberRowLayout { hit_rect: slider, track_rect: Some(track), label_rect: Rect::ZERO, readout_rect: Rect::ZERO, dial_rect: None };
+                let layout = NumberRowLayout { hit_rect: slider, track_rect: Some(track), ..NumberRowLayout::default() };
                 let thumb_transform = (binding.thumb)(ctx, part(FormTarget::Slider), layout.scale_travel(theme).unwrap_or(track), fill);
                 NumberRow { layout, label: "", readout: "", mode: NumberRowMode::Scale { fill, thumb_transform }, slider: m.slider,
                     row_state: state, readout_state: state, editor: None, invalid: false }.paint(ctx, theme);
@@ -2674,9 +2674,10 @@ fn paint_number_row<O: Copy + Eq + Hash, I: Copy + Eq + Hash>(
     let (fill, readout) = resolve_slider_fill_and_text(num.numeric, num.value);
     let (slider_hit, slider_node) = (binding.bind)(part(FormTarget::Slider), num.description);
     let slider_state = ctx.interaction_for_owned(&binding.owner, &slider_hit, Some(slider_node)).with(Interaction::DISABLED, !num.enabled);
-    let (readout_hit, readout_node) = (binding.bind)(part(FormTarget::Readout), num.description);
+    let on_screen = num.numeric.on_screen.then(|| binding.loc.text(layer_ui::MessageId::BRUSH_SETTINGS_SCREEN_SIZE));
+    let (readout_hit, readout_node) = (binding.bind)(part(FormTarget::Readout), on_screen.as_deref().unwrap_or(num.description));
     let readout_state = ctx.interaction_for_owned(&binding.owner, &readout_hit, Some(readout_node)).with(Interaction::DISABLED, !num.enabled);
-    let mut layout = NumberRowLayout::brush_setting(ctx, row_rect, theme, num.editor.is_none().then_some(readout.as_str()));
+    let mut layout = NumberRowLayout::brush_setting(ctx, row_rect, theme, num.numeric, num.editor.is_none().then_some(readout.as_str()));
     let dot_reserve = if num.reset.is_some() { m.f.change_button + 2.0 } else { 0.0 };
     let mut pen_caption = Rect { width: (layout.label_rect.width - dot_reserve).max(0.0), ..layout.label_rect };
     let pen = num.dynamics.and_then(|details| {

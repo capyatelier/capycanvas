@@ -1358,8 +1358,7 @@ fn slider_preview_geometry_and_embedded_opacity_are_shared() {
         64.,
         180.,
         1.,
-        1.,
-     &Localizer::shared(UiLanguage::English))
+        1., "Size")
     .unwrap();
     assert_eq!(size.stamp.width, 64.);
     assert_eq!(size.stamp.y, size.stamp.x);
@@ -1374,8 +1373,7 @@ fn slider_preview_geometry_and_embedded_opacity_are_shared() {
         0.42,
         180.,
         1.,
-        1.,
-     &Localizer::shared(UiLanguage::English))
+        1., "Strength")
     .unwrap();
     assert_eq!(opacity.text, "Strength: 42 %");
     assert_eq!(opacity.opacity, 1.);
@@ -1387,8 +1385,7 @@ fn slider_preview_geometry_and_embedded_opacity_are_shared() {
             1.,
             180.,
             1.,
-            1.
-        , &Localizer::shared(UiLanguage::English))
+            1., "Strength")
         .unwrap()
         .stamp
     );
@@ -1400,7 +1397,7 @@ fn slider_preview_geometry_and_embedded_opacity_are_shared() {
     ] {
         let tile = style.size()[1];
         let layout =
-            slider_preview_layout(ToolbarControl::BrushStrengthSlider, style, 1., 0., 1., 1., &Localizer::shared(UiLanguage::English)).unwrap();
+            slider_preview_layout(ToolbarControl::BrushStrengthSlider, style, 1., 0., 1., 1., "Strength").unwrap();
         assert_eq!(layout.radius, style.corner_radius());
         assert_eq!(
             layout.bookmark,
@@ -1419,7 +1416,7 @@ fn slider_preview_geometry_and_embedded_opacity_are_shared() {
         );
         assert_eq!(layout.viewport.y, tile);
         let size =
-            slider_preview_layout(ToolbarControl::BrushSizeSlider, style, 64., 0., 1., 1., &Localizer::shared(UiLanguage::English)).unwrap();
+            slider_preview_layout(ToolbarControl::BrushSizeSlider, style, 64., 0., 1., 1., "Size").unwrap();
         assert_eq!(size.header_fade, 65. * tile / 54., "{style:?} header fade");
         assert!(layout.stamp.y >= tile);
     }
@@ -1431,8 +1428,7 @@ fn slider_preview_geometry_and_embedded_opacity_are_shared() {
             f32::INFINITY,
             180.,
             1.,
-            1.
-        , &Localizer::shared(UiLanguage::English))
+            1., "Size")
         .is_err()
     );
     let invalid = r#"{"size":[64,32],"strength":[]}"#;
@@ -1608,7 +1604,7 @@ fn size_preview_shows_the_tip_at_its_on_screen_size_for_the_current_zoom() {
     let stamp=s.toolbar_stamp(context,None).unwrap().unwrap();
     assert_eq!(stamp.view_scale,1.5);
     let size=|stamp:&BrushStamp|slider_preview_layout(ToolbarControl::BrushSizeSlider,TileStyle::Small,40.,180.,
-        stamp.extent,stamp.view_scale,&Localizer::shared(UiLanguage::English)).unwrap().stamp.width;
+        stamp.extent,stamp.view_scale, "Size").unwrap().stamp.width;
     assert_eq!(size(&stamp),40.*stamp.extent*1.5);
     s.state.camera.zoom=0.5;
     let zoomed_out=s.toolbar_stamp(context,Some(first)).unwrap().unwrap();

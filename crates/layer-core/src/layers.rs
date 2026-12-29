@@ -740,6 +740,10 @@ impl Document {
     pub fn try_drawing_target(&self) -> Result<SourceTarget, DrawingRefusal> {
         self.resolve_drawing_target().map_err(|(refusal, _)| refusal)
     }
+    pub fn working_vector_layer(&self) -> Option<OccurrenceHandle> {
+        let layer = self.working.occurrence.filter(|_| !matches!(self.working.target, Some(SourceTarget::Coverage(_))))?;
+        self.scene().vector_layer(layer).map(|_| layer)
+    }
     pub fn drawing_lock_holder(&self) -> Option<(LayerLock, OccurrenceHandle)> {
         self.resolve_drawing_target().err().and_then(|(_, lock)| lock)
     }

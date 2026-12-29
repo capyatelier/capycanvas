@@ -433,11 +433,8 @@ fn paint_brush_wedge_tile(
     let value = if bound.is_some() { ctx.slider_value(&slider_id, base) } else { base };
     let fill = resolve_slider_fill_and_text(numeric, value).0;
     let (value_only, compact) = (numeric.compact_value(f64::from(value)), numeric.compact_text(f64::from(value)));
-    let title = ctx.snapshot.settings.localization.text(if binding == ToolbarNumericBinding::BrushSize {
-        MessageId::TOOL_CONTROL_GROUP_SIZE
-    } else {
-        binding.label()
-    });
+    let localization = &ctx.snapshot.settings.localization;
+    let title = localization.text(binding.caption(false));
     let tile = BrushSliderTile { id: tile_id, binding };
     let (state, cap_state) = if bound.is_some() {
         let node = ctx.scoped_node(slider_node_id(ctx.panel, &slider_id));
@@ -456,7 +453,7 @@ fn paint_brush_wedge_tile(
     } else { Vec::new() };
     BrushWedgeSlider {
         binding, geom, tile_style,
-        value_text: value_only.as_str(), unit: numeric.unit.as_str(), title: title.as_ref(),
+        value_text: value_only.as_str(), unit: numeric.unit.as_str(), on_screen: numeric.on_screen, title: title.as_ref(),
         bookmarks: &bookmarks, thumb_transform: thumb_tx, state, cap_state,
     }
     .paint(&mut ctx.paint, ctx.theme);
@@ -468,7 +465,7 @@ fn paint_brush_wedge_tile(
     }
     ctx.with_exclusive_touch(|ctx| {
         ctx.bind_slider(slider_id.clone(), thumb_tx, geom.travel_rect, geom.vertical, super::SliderSurface::Scrub, Some(geom.track_rect), geom.track_rect, numeric, value);
-        ctx.parts.declare_tip(&PanelPartKey::Slider(slider_id), title);
+        ctx.parts.declare_tip(&PanelPartKey::Slider(slider_id), localization.text(binding.caption(numeric.on_screen)));
         if !geom.cap_rect.is_empty() && let Some(view) = ctx.snapshot.toolbar_tile(ctx.panel, tile_id, tile.control()) {
             bind_toolbar_tile(ctx, ctx.panel, geom.cap_rect, tile_id, view);
         }
@@ -485,11 +482,12 @@ fn paint_preview_overlay(
     show_bookmark: bool, bookmarked: bool, tile_style: layer_ui::TileStyle, axis: Axis,
     value: f32, handle_rect: Rect, strip_rect: Rect, opener: Rect, generation: u64,
 ) {
+    let bound = control.slider().and_then(|binding| ctx.snapshot.controls.resolve_toolbar_slider(binding));
+    let on_screen = bound.is_some_and(|bound| bound.field.numeric.on_screen);
     let stamp = ctx.shared.toolbar_stamp.get().map(|&(id, w, h, extent, _, untinted)| {
         let camera = &ctx.snapshot.camera;
         let scale = (camera.viewport[0] as f32 / ctx.viewport[0]).max(f32::EPSILON);
-        let bound = control.slider().and_then(|binding| ctx.snapshot.controls.resolve_toolbar_slider(binding));
-        (id, w, h, extent, bound.map_or(camera.zoom / scale, |bound| bound.field.preview_scale(camera.zoom / scale)), untinted)
+        (id, w, h, extent, bound.map_or(camera.zoom / scale, |bound| bound.field.preview_scale(camera.zoom, scale)), untinted)
     });
     ctx.output.requested_toolbar_stamp = true;
     let bm_key = hash_key((9u8, tile_id));
@@ -504,7 +502,7 @@ fn paint_preview_overlay(
             preview: BrushSliderPreviewSpec {
                 control, tile_style, axis, value, handle_rect, strip_rect, viewport: vp, free_rect: None,
                 stamp_texture: stamp, show_bookmark, bookmarked,
-                bookmark_state: bm_state, localizer: &ctx.snapshot.settings.localization,
+                bookmark_state: bm_state, on_screen, localizer: &ctx.snapshot.settings.localization,
             },
             generation,
             opener,

@@ -94,6 +94,13 @@ impl ToolbarNumericBinding {
             Self::BrushStrength => MessageId::TOOL_SETTING_STRENGTH,
         }
     }
+    pub fn caption(&self, on_screen: bool) -> MessageId {
+        match self {
+            Self::BrushSize if on_screen => MessageId::BRUSH_SETTINGS_SCREEN_SIZE,
+            Self::BrushSize => MessageId::TOOL_CONTROL_GROUP_SIZE,
+            Self::BrushStrength => self.label(),
+        }
+    }
     pub fn numeric(&self) -> NumericControl {
         match self {
             Self::BrushSize => NumericControl::brush_size(),
@@ -443,7 +450,7 @@ impl UiState {
         control.is_component().then(|| ToolbarComponentView {
             context: self.toolbar_context(),
             value_label: control.slider().map_or_else(|| "".into(), |binding| self.localization.text(
-                if binding == ToolbarNumericBinding::BrushSize { MessageId::TOOL_CONTROL_GROUP_SIZE } else { binding.label() })),
+                binding.caption(binding.field(self).is_some_and(|field| field.numeric.on_screen)))),
             numeric: control.slider().and_then(|binding| binding.field(self)),
             bookmarks: control.slider().map_or_else(Vec::new, |binding| {
                 let current = binding.field(self).map(|f| f.value);

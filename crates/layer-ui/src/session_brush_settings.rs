@@ -281,12 +281,8 @@ impl<R: CanvasRenderer> UiSession<R> {
             BrushSettingsAction::ShowInToolPanel { setting } => {
                 let preset = self.state.brush.preset;
                 let panel = self.state.key_settings.as_ref().ok_or_else(|| self.localization().text(MessageId::BRUSH_SETTINGS_CHOOSE_BRUSH).to_string())?;
-                let id = if setting == tool_settings::TAPER {
-                    layer_engine::can_taper(self.engine.configured_brush()).then_some(tool_settings::TAPER)
-                } else {
-                    tool_settings::shown(&self.state.tool_settings, &setting).map(|setting| setting.id)
-                        .filter(|id| !tool_settings::always_in_panel(id))
-                }.ok_or("This setting is not used by the brush")?;
+                let id = tool_settings::in_panel(&setting, self.engine.configured_brush(), &self.state.tool_settings)
+                    .filter(|id| !tool_settings::always_in_panel(id)).ok_or("This setting is not used by the brush")?;
                 let mut chosen = panel.iter().filter(|shown| !tool_settings::always_in_panel(shown)).map(|shown| shown.to_string()).collect::<Vec<_>>();
                 match chosen.iter().position(|shown| shown == id) {
                     Some(index) => { chosen.remove(index); }
@@ -1574,6 +1570,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             || self.layer_interaction.tool == LayerCanvasTool::Paint
                 && (tool_settings::choice(id).is_some_and(|choice| {
                     choice.applies(self.engine.configured_brush())
+                        && (!tool_settings::is_main_switch(id) || self.keeps_offering(id, self.engine.configured_brush()))
                         && (!tool_settings::is_color_setting(choice.id)
                             || (!self.is_erasing()
                                 && tool_settings::paints_color_for(self.state.brush.base, self.engine.configured_brush())))
@@ -1707,6 +1704,15 @@ impl<R: CanvasRenderer> UiSession<R> {
         }).collect();
         tool_settings::section_choice(tool_settings::TAPER, MessageId::TOOL_SETTING_TAPER_TYPE, MessageId::TOOL_SETTING_GROUP_TAPER,
             true, &self.state.tool_settings, items, &self.state.localization)
+    }
+
+    pub(super) fn switch_option(&self, choice: &tool_settings::ChoiceSetting, brush: &layer_core::BrushSnapshot) -> ToolOption {
+        let on = choice.value(brush) == 1;
+        ToolOption::Checklist { id: choice.id, label: Arc::from(""), before: None, items: vec![crate::ToolSetItem {
+            enabled: true, disabled_reason: None, tooltip: None, label: self.state.localization.text(choice.label), icon: "",
+            action: UiAction::SetToolSetting { id: choice.id.into(), value: f32::from(u8::from(!on)) },
+            tap_action: None, selected: tool_settings::switched_on(choice.id, on), preview: None, changed: false,
+        }] }
     }
 
     pub(super) fn color_mixing_choice(&self) -> ToolOption {
@@ -1882,7 +1888,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             let segmented = choice.id == tool_settings::SECOND_COLOR_SOURCE;
             let current = if second_mode { tool_settings::shown_second_mode(self.state.brush.base, brush, stroke) } else { choice.value(brush) };
             if choice.toggle {
-                ToolOption::Checklist { id: choice.id, label: std::sync::Arc::from(""), before: None, items: vec![item(choice.id, choice.label, u8::from(current == 0), tool_settings::switched_on(choice.id, current == 1))] }
+                self.switch_option(choice, brush)
             } else {
                 let items = tool_settings::angle_follow(choice.id).map(|_| tool_settings::follow_items(choice, brush, localization, |value, label|
                     crate::ToolSetItem { label, ..item(choice.id, choice.label, value, value == current) }));

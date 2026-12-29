@@ -48,7 +48,7 @@ a number and its unit above a vertical track, or before a horizontal track.
 The readout appears only when the slider is at least four tiles long along its
 track axis. Shorter sliders give that space back to the track without changing
 Show value; the readout returns when the slider grows.
-Small vertical sliders put `px` or `%` below the number. Medium vertical sliders
+Small vertical sliders put `px`, the Size on screen icon or `%` below the number. Medium vertical sliders
 also stack the unit when the value has three or more digits; shorter values and
 other presentations keep them together on one line. The standard font size is
 retained whenever it fits.
@@ -74,7 +74,7 @@ no border. Its header is one row of that toolbar's tiles: the bookmark button
 is a full tile with the tile's icon size in the top-end corner, and the value
 and units are vertically centered beside it. The header fade scales with the
 tile (65px on medium tiles) from 50% panel color to transparent. Size shows
-the current tip at its on-screen size for the current zoom, filling the popup to
+the current tip at the size it has on the screen, filling the popup to
 its rounded edges for oversized tips. A background fade keeps the header legible;
 Strength uses a fitted contact patch rendered by the canonical GPU
 coverage evaluator at full physical pen pressure and the writing tilt pose. The

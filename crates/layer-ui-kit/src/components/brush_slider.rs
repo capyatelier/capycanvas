@@ -413,6 +413,7 @@ pub struct BrushWedgeSlider<'a> {
     pub tile_style: TileStyle,
     pub value_text: &'a str,
     pub unit: &'a str,
+    pub on_screen: bool,
     pub title: &'a str,
     pub bookmarks: &'a [SliderBookmark],
     pub thumb_transform: TransformId,
@@ -524,6 +525,16 @@ impl BrushWedgeSlider<'_> {
         });
     }
 
+    fn paint_unit<T, O>(&self, ctx: &mut PaintCtx<'_, T, O>, rect: Rect, width: f32, style: TypeStyle, color: Color, align: TextAlign) {
+        if self.on_screen {
+            let side = width.min(rect.height);
+            let x = if align == TextAlign::Center { rect.x + (rect.width - side) * 0.5 } else { rect.x };
+            ctx.declare(Rect::new(x, rect.y + (rect.height - side) * 0.5, side, side)).icon(super::number_row::ON_SCREEN_ICON, color, Some(side)).finish();
+        } else {
+            ctx.declare(rect).text(self.unit, style, color, align).max_lines(Some(1)).finish();
+        }
+    }
+
     fn paint_cap<T, O>(
         &self,
         ctx: &mut PaintCtx<'_, T, O>,
@@ -595,10 +606,7 @@ impl BrushWedgeSlider<'_> {
                 .text_tabular_nums(true)
                 .max_lines(Some(1))
                 .finish();
-            ctx.declare(unit_r)
-                .text(self.unit, val_style, unit_color, TextAlign::Center)
-                .max_lines(Some(1))
-                .finish();
+            self.paint_unit(ctx, unit_r, unit_width * fit, val_style, unit_color, TextAlign::Center);
         } else if !self.unit.is_empty() {
             let val_w = tabular_width(val_style);
             let unit_w = ctx.measure_text(self.unit, val_style, None).width;
@@ -613,10 +621,7 @@ impl BrushWedgeSlider<'_> {
                 .finish();
             let ux = start_x + val_w + gap;
             if ux < cap.max_x() - inset {
-                ctx.declare(Rect::new(ux, vy, (cap.max_x() - inset - ux).max(4.0), val_style.line_height))
-                    .text(self.unit, val_style, unit_color, TextAlign::Start)
-                    .max_lines(Some(1))
-                    .finish();
+                self.paint_unit(ctx, Rect::new(ux, vy, (cap.max_x() - inset - ux).max(4.0), val_style.line_height), unit_w, val_style, unit_color, TextAlign::Start);
             }
         } else {
             let val_r = Rect::new(
@@ -1155,6 +1160,7 @@ pub struct BrushSliderPreviewSpec<'a> {
     pub show_bookmark: bool,
     pub bookmarked: bool,
     pub bookmark_state: Interaction,
+    pub on_screen: bool,
     pub localizer: &'a Localizer,
 }
 
@@ -1238,6 +1244,7 @@ pub fn paint_brush_slider_preview<T, O>(
     } else {
         spec.strip_rect.width
     };
+    let title = spec.localizer.text(spec.control.slider()?.caption(spec.on_screen));
     let preview = slider_preview_layout(
         spec.control,
         spec.tile_style,
@@ -1245,7 +1252,7 @@ pub fn paint_brush_slider_preview<T, O>(
         slider_len,
         spec.stamp_texture.map_or(1.0, |(_, _, _, extent, _, _)| extent),
         spec.stamp_texture.map_or(1.0, |(_, _, _, _, view_scale, _)| view_scale),
-        spec.localizer,
+        &title,
     )
     .ok()?;
     let (m, c) = (&theme.metrics, &theme.palette);
@@ -1259,12 +1266,7 @@ pub fn paint_brush_slider_preview<T, O>(
     };
     let mut caption_w = measure_caption(&preview.text);
     if let Some(binding) = spec.control.slider() {
-        let label = spec.localizer.text(if binding == ToolbarNumericBinding::BrushSize {
-            layer_ui::MessageId::TOOL_CONTROL_GROUP_SIZE
-        } else {
-            binding.label()
-        });
-        let widest = format!("{label}: {}", binding.numeric().compact_text(binding.numeric().max));
+        let widest = format!("{title}: {}", binding.numeric().compact_text(binding.numeric().max));
         caption_w = caption_w.max(measure_caption(&widest));
     }
     let extra_w = (caption_w + m.spacing.xs - preview.caption.width).max(0.0).ceil();
@@ -1612,7 +1614,7 @@ mod tests {
             for (binding, y) in [(ToolbarNumericBinding::BrushSize, 161.), (ToolbarNumericBinding::BrushStrength, 441.)] {
                 let geom = BrushSliderGeometry::compute(Rect::new(6., y, 54., 222.), Axis::Vertical,
                     TileStyle::Small, ToolbarSliderStyle { show_value: false, expand: false }, BrushSliderMount::Tile);
-                BrushWedgeSlider { binding, geom, tile_style: TileStyle::Small, value_text: "", unit: "", title: "",
+                BrushWedgeSlider { binding, geom, tile_style: TileStyle::Small, value_text: "", unit: "", on_screen: false, title: "",
                     bookmarks: &[], thumb_transform: TransformId::ROOT, state: Interaction::NONE, cap_state: Interaction::NONE,
                 }.paint(ctx, &theme);
             }
@@ -1640,7 +1642,7 @@ mod tests {
                 geom: BrushSliderGeometry::compute(rect, Axis::Vertical, TileStyle::Small, ToolbarSliderStyle { show_value: true, expand: false }, BrushSliderMount::Tile),
                 tile_style: TileStyle::Small,
                 value_text: "24",
-                unit: "px",
+                unit: "px", on_screen: false,
                 title: "Size",
                 bookmarks: &marks,
                 thumb_transform: TransformId::ROOT,
@@ -1661,7 +1663,7 @@ mod tests {
         }).expect("frosted thumb tint");
         let (_, hovered) = capture([400.0, 400.0], |ctx| {
             BrushWedgeSlider {
-                binding: ToolbarNumericBinding::BrushSize, geom, tile_style: TileStyle::Small, value_text: "24", unit: "px", title: "Size",
+                binding: ToolbarNumericBinding::BrushSize, geom, tile_style: TileStyle::Small, value_text: "24", unit: "px", on_screen: false, title: "Size",
                 bookmarks: &marks, thumb_transform: TransformId::ROOT, state: Interaction::HOVER, cap_state: Interaction::default(),
             }
             .paint(ctx, &theme)
@@ -1675,7 +1677,7 @@ mod tests {
                 geom: BrushSliderGeometry::compute(Rect::new(0.0, 0.0, 220.0, 36.0), Axis::Horizontal, TileStyle::Small, ToolbarSliderStyle { show_value: true, expand: false }, BrushSliderMount::Tile),
                 tile_style: TileStyle::Small,
                 value_text: "80",
-                unit: "%",
+                unit: "%", on_screen: false,
                 title: "Opacity",
                 bookmarks: &marks,
                 thumb_transform: TransformId::ROOT,
@@ -1705,6 +1707,7 @@ mod tests {
                     show_bookmark: true,
                     bookmarked: true,
                     bookmark_state: Interaction::default(),
+                    on_screen: false,
                     localizer: &loc,
                 },
             )
@@ -1733,7 +1736,7 @@ mod tests {
                 let geom = BrushSliderGeometry::compute(rect, axis, TileStyle::Small,
                     ToolbarSliderStyle { show_value, expand: false }, BrushSliderMount::Tile);
                 let (_, mut cmds) = capture([400., 400.], |ctx| BrushWedgeSlider {
-                    binding, geom, tile_style: TileStyle::Small, value_text: "24", unit: "px", title: "",
+                    binding, geom, tile_style: TileStyle::Small, value_text: "24", unit: "px", on_screen: false, title: "",
                     bookmarks: &[], thumb_transform: TransformId::ROOT, state: Interaction::NONE, cap_state: Interaction::NONE,
                 }.paint(ctx, &theme));
                 cmds.retain(|c| !matches!(c, DrawCmd::TextRun(_)));
@@ -1807,7 +1810,7 @@ mod tests {
             let geom = BrushSliderGeometry::compute(rect, axis, TileStyle::Small,
                 ToolbarSliderStyle { show_value: false, expand: false }, BrushSliderMount::Tile);
             let (_, cmds) = capture([300., 300.], |ctx| BrushWedgeSlider {
-                binding, geom, tile_style: TileStyle::Small, value_text: "", unit: "", title: "",
+                binding, geom, tile_style: TileStyle::Small, value_text: "", unit: "", on_screen: false, title: "",
                 bookmarks: marks, thumb_transform: TransformId::ROOT, state, cap_state: Interaction::NONE,
             }.paint(ctx, theme));
             (geom, cmds)
@@ -1945,7 +1948,7 @@ mod tests {
                 geom: scaled_geom,
                 tile_style: TileStyle::Small,
                 value_text: "",
-                unit: "",
+                unit: "", on_screen: false,
                 title: "",
                 bookmarks: &[],
                 thumb_transform: TransformId::ROOT,
@@ -2887,6 +2890,7 @@ mod tests {
                     show_bookmark: true,
                     bookmarked: false,
                     bookmark_state: Interaction::default(),
+                    on_screen: false,
                     localizer: &loc,
                 },
             )
@@ -2971,6 +2975,7 @@ mod tests {
                             show_bookmark: true,
                             bookmarked: true,
                             bookmark_state: Interaction::default(),
+                            on_screen: false,
                             localizer: &loc,
                         },
                     );
@@ -3037,7 +3042,7 @@ mod tests {
                 let tile = tile_style.size()[1];
                 let icon = tile * 4.0 / 9.0;
                 let inset = (tile - icon) * 0.5;
-                let base_preview = slider_preview_layout(control, tile_style, value, strip.height, 1.0, 1.0, &loc).unwrap();
+                let base_preview = slider_preview_layout(control, tile_style, value, strip.height, 1.0, 1.0, &label).unwrap();
                 let expected_extra_w = (widest_w + theme.metrics.spacing.xs - base_preview.caption.width).max(0.0).ceil();
                 assert_eq!(
                     [card.width, card.height],
@@ -3147,6 +3152,7 @@ mod tests {
                     show_bookmark: true,
                     bookmarked: false,
                     bookmark_state: Interaction::default(),
+                    on_screen: false,
                     localizer: &loc,
                 },
             )
@@ -3205,6 +3211,7 @@ mod tests {
                     show_bookmark: true,
                     bookmarked: false,
                     bookmark_state: Interaction::default(),
+                    on_screen: false,
                     localizer: &loc,
                 },
             )
@@ -3250,6 +3257,7 @@ mod tests {
                     show_bookmark: true,
                     bookmarked: self.bookmarked,
                     bookmark_state: state,
+                    on_screen: false,
                     localizer: self.loc,
                 });
             }
@@ -3376,7 +3384,7 @@ mod tests {
                         geom,
                         tile_style: TileStyle::Small,
                         value_text: "",
-                        unit: "",
+                        unit: "", on_screen: false,
                         title: "",
                         bookmarks: &[],
                         thumb_transform: TransformId::ROOT,
@@ -3521,6 +3529,7 @@ mod tests {
                             show_bookmark: true,
                             bookmarked: false,
                             bookmark_state: Interaction::default(),
+                            on_screen: false,
                             localizer: &loc,
                         },
                     )

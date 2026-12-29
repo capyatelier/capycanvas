@@ -15,7 +15,7 @@ use layer_ui::{
     next_phone_serial, Bounds, CanvasBarContext, CanvasBarSlot, CanvasBarView, ContactPhase, ControlInput,
     ControlSurface, DrawerAnchor, MessageId, NumericOperation, PhoneAction,
     PhoneDrawerAnchor, PhoneLayout, PhoneMenuRoute, PhoneSheetIdentity, PhoneSheetKind, PhoneSheetPolicy, PhoneSheetScale,
-    PhoneTileKind, PhoneWorkspaceSwitchOutcome, ToolbarContext, ToolbarNumericBinding, UiAction,
+    PhoneTileKind, PhoneWorkspaceSwitchOutcome, ToolbarContext, UiAction,
     UiSnapshot, phone_pager_eligible,
 };
 use layer_ui_kit::components::brush_slider::{
@@ -2416,7 +2416,7 @@ impl PhoneSlidersComponent {
                 let bookmarks = if num.same_rules(&bind.numeric()) {
                     slider_bookmarks_for(&snap.settings.settings, snap.brush.brush.preset, bind, val)
                 } else { Vec::new() };
-                Some((bind, val.to_bits(), fill.to_bits(), text, bookmarks, bound.bookmark.is_some()))
+                Some((bind, val.to_bits(), fill.to_bits(), text, bookmarks, bound.bookmark.is_some(), num.on_screen))
             }))
         });
         let Some(values) = values else { return };
@@ -2433,8 +2433,7 @@ impl PhoneSlidersComponent {
             let generation = ctx.state().phone.slider_preview_generation(mount);
             let stamp = ctx.state().panels.shared.toolbar_stamp.get().map(|&(id, w, h, extent, _, untinted)| {
                 let scale = (snap.camera.viewport[0] as f32 / ctx.frame().viewport[0]).max(f32::EPSILON);
-                let view = snap.camera.zoom / scale;
-                (id, w, h, extent.to_bits(), snap.controls.resolve_phone_slider(idx).map_or(view, |bound| bound.field.preview_scale(view)).to_bits(), untinted)
+                (id, w, h, extent.to_bits(), snap.controls.resolve_phone_slider(idx).map_or(snap.camera.zoom / scale, |bound| bound.field.preview_scale(snap.camera.zoom, scale)).to_bits(), untinted)
             });
             Some((idx, generation, bookmark_flags[idx], stamp))
         });
@@ -2451,8 +2450,7 @@ impl PhoneSlidersComponent {
                 let allocator = &ctx.state().allocator;
                 let titles = [0, 1].map(|i| {
                     values[i].as_ref().map(|v| {
-                        let bind = v.0;
-                        loc.text(if bind == ToolbarNumericBinding::BrushSize { MessageId::TOOL_CONTROL_GROUP_SIZE } else { bind.label() })
+                        loc.text(v.0.caption(v.6))
                     })
                 });
                 let root_transform = allocator.id_for(PropertyTarget::PhoneSliders);
@@ -2486,6 +2484,7 @@ impl PhoneSlidersComponent {
                     generation,
                     show_bookmark,
                     stamp_texture: stamp.map(|(id, w, h, e, z, untinted)| (id, w, h, f32::from_bits(e), f32::from_bits(z), untinted)),
+                    on_screen: values.get(index).and_then(Option::as_ref).is_some_and(|value| value.6),
                     localizer: loc.as_ref(),
                 });
                 let (parts, _) = mount_phone_sliders(out, ComponentKey::PhoneSliders, mount, &theme, &PhoneSlidersContent {

@@ -141,6 +141,7 @@ struct ActiveStroke {
     extra_targets: Vec<ExtraLiquifyTarget>,
     tool: StrokeTool,
     brush: BrushSnapshot,
+    chosen_brush: Option<BrushSnapshot>,
     style: DabStyle,
     feedback: InstantFeedbackConfig,
     tip: PreviewTip,
@@ -1306,6 +1307,12 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
         &self.settings.brush
     }
 
+    pub fn brush_view_scale(&self) -> f32 {
+        if self.document().working_vector_layer().is_some() { return 1.0; }
+        layer_core::OrderedStrokeContext { zoom: view_zoom(self.transforms.back().unwrap().surface_to_document), ..Default::default() }
+            .diameter_scale(&self.settings.brush)
+    }
+
     /// Cursor-only evaluation at current input, sharing the live stroke's
     /// pressure curve, sensors and random sequence. No paint is submitted.
     pub fn cursor_contacts(
@@ -1355,10 +1362,13 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
             hover.set_space(self.document().composition().color.space);
             hover.set_barrel_twist(event.flags.contains(SampleFlags::BARREL_TWIST));
             let brush = self.input_brush(&event);
-            hover.cursor_seed(self.document().next_stroke_id(), &brush);
+            let scale = self.brush_view_scale();
+            let sized = (scale != 1.0).then(|| brush.resized(scale));
+            let brush = sized.as_ref().unwrap_or(&brush);
+            hover.cursor_seed(self.document().next_stroke_id(), brush);
             hover.hover_cursor_contacts(
                 point,
-                &brush,
+                brush,
                 event.surface_position,
                 self.transforms.back().unwrap().surface_to_document,
             )
@@ -2250,7 +2260,7 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
                 seed_stroke_id: stroke.id,
                 stroke,
                 live_holds: pending.live_holds,
-                accepted_brush: None,
+                accepted_brush: pending.chosen_brush,
                 before: pending.before,
                 last_good_revision: pub_rev_for_live,
                 selection_version: pending.selection_version,
@@ -4710,12 +4720,10 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
                         };
                     }
                 }
-                let det = (f64::from(pre_guide[0]) * f64::from(pre_guide[3])
-                    - f64::from(pre_guide[1]) * f64::from(pre_guide[2])).abs();
-                let zoom = if det > 1e-12 && det.is_finite() { (1.0 / det.sqrt()) as f32 } else { 1.0 };
+                let zoom = view_zoom(pre_guide);
                 let mut style = prepare_stroke_style(&self.backend, &mut brush, tool);
                 let ordered_context = self.resolve_ordered_context(&event, tool, &brush, zoom, false, guided);
-                style.diameter = ordered_context.scale_diameter(&brush, style.diameter);
+                let chosen_brush = size_for_view(&self.backend, ordered_context, &mut brush, &mut style, tool);
                 style.alpha_locked = alpha_locked;
                 if brush.execution == BrushExecution::Liquify
                     && let SourceTarget::Paint(handle) = target
@@ -4803,6 +4811,7 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
                     extra_targets,
                     tool,
                     brush,
+                    chosen_brush,
                     style,
                     feedback,
                     tip: PreviewTip::default(),
@@ -5403,7 +5412,6 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
                 self.restore_rasters.push((stroke.target, before.clone()));
             }
             let mut style = stroke_style(&self.backend, &stroke.brush, stroke.tool);
-            if let Some(ctx) = stroke.ordered_context { style.diameter = ctx.scale_diameter(&stroke.brush, style.diameter); }
             style.alpha_locked = stroke.alpha_locked;
             if stroke.brush.execution == BrushExecution::Liquify
                 && let SourceTarget::Paint(handle) = stroke.target
@@ -5697,6 +5705,7 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
             );
             let completed_stroke = self.capture_live_pending_original(
                 stroke,
+                active.chosen_brush,
                 &active.before,
                 drawn_damage,
                 active.live_contact,
@@ -5762,6 +5771,7 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
         let completed_stroke = if !has_extras {
             self.capture_live_pending_original(
                 stroke,
+                active.chosen_brush,
                 &active.before,
                 drawn_damage,
                 active.live_contact,
@@ -5814,6 +5824,7 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
     fn capture_live_pending_original(
         &mut self,
         stroke: Stroke,
+        chosen_brush: Option<BrushSnapshot>,
         before: &layer_core::raster::RasterRevision,
         visible_bounds: Rect,
         live_contact: Option<crate::live_edit::LiveContactMetadata>,
@@ -5889,6 +5900,7 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
                 too_long,
                 invalidated,
                 stroke: pending_stroke,
+                chosen_brush,
                 live_holds: Arc::from(live_holds),
                 publication,
                 before: before.clone(),
@@ -5975,6 +5987,20 @@ pub(crate) fn stroke_style(renderer: &impl CanvasRenderer, brush: &BrushSnapshot
         style.tip_bounds = style.ink_bounds(|id| renderer.tip_bounds(id));
     }
     style
+}
+
+fn view_zoom(surface_to_document: [f32; 6]) -> f32 {
+    let [a, b, c, d] = [0, 1, 2, 3].map(|i| f64::from(surface_to_document[i]));
+    let area = (a * d - b * c).abs();
+    if area > 1e-12 && area.is_finite() { (1.0 / area.sqrt()) as f32 } else { 1.0 }
+}
+
+pub(crate) fn size_for_view(
+    renderer: &impl CanvasRenderer, context: layer_core::OrderedStrokeContext, brush: &mut BrushSnapshot, style: &mut DabStyle, tool: StrokeTool,
+) -> Option<BrushSnapshot> {
+    let sized = context.sized(brush)?;
+    *style = stroke_style(renderer, &sized, tool);
+    Some(std::mem::replace(brush, sized))
 }
 
 pub(crate) fn prepare_stroke_style(
@@ -6312,6 +6338,7 @@ mod tests {
     include!("recording/canvas_tests.rs");
     include!("pencil_delivery_tests.rs");
     include!("ink_mark_tests.rs");
+    include!("screen_size_tests.rs");
     use super::*;
     use crate::brush::dabs_cover_point;
     fn assert_authored_eq(left: &layer_core::authored::Artwork, right: &layer_core::authored::Artwork) {

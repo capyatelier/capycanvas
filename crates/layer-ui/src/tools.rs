@@ -464,7 +464,7 @@ const PRESETS: &[(DefaultBrushPreset, MessageId, ToolGroup)] = &[
 
 pub(crate) fn control_profile_for(id: u32, brush: &BrushSnapshot) -> &'static crate::tool_settings::profiles::ControlProfile {
     use crate::tool_settings::profiles::{self, ControlProfile};
-    use crate::tool_settings::{TAPER as T, chisel};
+    use crate::tool_settings::{ANTI_ALIASING as AA, TAPER as T, chisel};
     use DefaultBrushPreset::*;
     use layer_core::{BlenderKind, BrushExecution};
 
@@ -502,13 +502,13 @@ pub(crate) fn control_profile_for(id: u32, brush: &BrushSnapshot) -> &'static cr
             Drafting4H => p!(&["smoothing_strength"], &["grain_depth", "material_hardness", "opacity", T]),
             PointyPencil => p!(&["smoothing_strength"], &["material_hardness", T, "grain_depth"]),
             Sketcher => p!(&["angle"], &["grain_scale", T, "grain_depth"]),
-            GPen | RoughGPen | MaruPen | KaburaPen | Monoline => &profiles::LINE_PEN,
+            GPen | RoughGPen | MaruPen | KaburaPen | Monoline => &profiles::LINE_ART_PEN,
             BlottyInk => p!(&["edge_roughness", "smoothing_strength"], &["edge_size", T]),
             FountainPen => p!(&["angle", "smoothing_strength"], &["roundness", T]),
             AntiquePen => p!(&["smoothing_strength"], &["roundness", T, "angle"]),
             CalligraphyPen => p!(&["angle", "smoothing_strength"], &[T, "roundness"]),
             FloodedReedPen => p!(&["angle"], &["roundness", T]),
-            Fude => p!(&["smoothing_strength"], &["roundness", "opacity", T]),
+            Fude => p!(&["smoothing_strength"], &[AA, "roundness", "opacity", T]),
             WetInk => p!(&["smoothing_strength"], &["opacity", T, "hardness"]),
             BlottyInkFlooded => p!(&["edge_roughness", "edge_size"], &["size_jitter", "opacity", T]),
             Chisel => p!(&["angle"], &["grain_depth", "opacity", "roundness"]),
@@ -552,9 +552,10 @@ pub(crate) fn control_profile_for(id: u32, brush: &BrushSnapshot) -> &'static cr
             BristleDab => p!(&["spacing", "pull"], &["size_jitter", "rotation_jitter", "charge"]),
             OilGlaze => p!(&["opacity", "pull"], &["grain_depth", "charge", "dilution"]),
             LeanOilWash => p!(&["grain_depth"], &["opacity", "roundness", "angle"]),
-            BlockEraser => p!(&["thickness", "angle"], &["hardness", "opacity"]),
+            BlockEraser => p!(&["thickness", "angle"], &[AA, "hardness", "opacity"]),
             KneadedEraser | Scrape | TornPaper | PaperTowel => p!(&["opacity"], &["grain_edge_softness", "grain_interior_streaks"]),
-            Eraser | HardEraser | SoftEraser | HealingBrush => &profiles::HARDNESS_OPACITY,
+            Eraser => &profiles::ERASER,
+            HardEraser | SoftEraser | HealingBrush => &profiles::HARDNESS_OPACITY,
             CloneStamp | SpotHealingBrush => &profiles::HARDNESS,
             Airbrush => p!(&["hardness"], &["timed_emission", "opacity", "roundness", T]),
             SprayCan => p!(&["spacing"], &["grain_depth", "scatter_across", "timed_emission"]),
@@ -780,7 +781,8 @@ pub(crate) fn baseline_of<'a>(
     layers: impl IntoIterator<Item = (&'a BTreeMap<String, f32>, crate::SavedBrushImages<'a>, Option<crate::BrushType>)>,
 ) -> BrushSnapshot {
     let Some(stamp) = stamp else { return swept };
-    let edits = |brush: &BrushSnapshot, key: &str| crate::tool_settings::supports(brush, key) || crate::tool_settings::supports_stored(brush, key);
+    let edits = |brush: &BrushSnapshot, key: &str| (brush.is_stamp() || key != crate::tool_settings::ANTI_ALIASING)
+        && (crate::tool_settings::supports(brush, key) || crate::tool_settings::supports_stored(brush, key));
     let mut stamp_edit = false;
     for (settings, images, brush_type) in layers {
         if brush_type.is_some() { break; }
@@ -1560,6 +1562,9 @@ impl ToolMemory {
         if !use_eraser && let Some(superseded) = crate::tool_settings::supersedes(setting) { values.remove(superseded); }
         if edited == defaults || value == default { values.remove(setting); } else { values.insert(setting.into(), value); }
         if values.is_empty() { map.remove(&id); }
+        if setting == crate::tool_settings::ANTI_ALIASING && crate::BrushType::of(&defaults) == Some(crate::BrushType::Ink) {
+            self.settle_type(id, crate::BrushType::Ink)?;
+        }
         if let Some(before) = before && !crate::tool_settings::is_working_setting(setting) && self.overrides.get(&id) != before.as_ref() {
             self.bump_brush_generation(id);
         }

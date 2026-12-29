@@ -192,6 +192,8 @@ pub struct NumericControl {
     pub scrub_snap: Option<f64>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub unset: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub on_screen: bool,
 }
 impl NumericControl {
     pub fn same_rules(&self, other: &Self) -> bool {
@@ -224,6 +226,7 @@ impl NumericControl {
             endpoint_labels: None,
             scrub_snap: None,
             unset: false,
+            on_screen: false,
         }
     }
     pub fn degrees(min: f64, max: f64) -> Self {

@@ -66,7 +66,6 @@ the minimum in the file, and the tip turns up to half a turn either way.
 | Watercolor edge | Left off; reported | Its blur, brightness and texture modes |
 | Ink amount, density, running colour and colour stretch | **Silent.** Paint amount sets charge, stretch sets Pull, running colour can add blur and some mixing settings select Paint. Separate density, blur radius and brightness correction are lost | Clip Studio's mixing model |
 | Stroke correction | **Silent.** Stabilization and post correction join into one smoothing strength that works while you draw. When the file gives neither, the brush can inherit smoothing. Speed and zoom adjustment and sharp corners are lost. The correction taper, which lets a line run on after the pen lifts, is not read | The matching correction |
-| View-linked size | **Silent.** The size stays fixed in drawing pixels as you zoom | Size linked to the view |
 | Short marks | **Silent.** A tap or very short stroke can leave a mark where Clip Studio draws nothing until the pen moves | When the first mark appears |
 | Light pressure | **Silent.** With the same pen pressure, strokes can widen sooner or stay thin and faint longer, depending on the pen and brush curves | Match brush response while keeping the painter's pen settings |
 | Mixing markers | **Silent.** Strokes can look pale, narrow or striped, with gaps or less visible paper texture | Match paint coverage, edge softness and paper texture |

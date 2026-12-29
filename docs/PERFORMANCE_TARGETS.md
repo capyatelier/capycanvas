@@ -239,6 +239,12 @@ measured on low and mid tiers:
   Charcoal, Airbrush, Rake and Oil Paint hold. Pastel Stipple 512 px goes from
   58.2 to 17.5 paint frames/s because the preview no longer redraws a stamp that
   is never painted; due to shown is 80 → 90 ms with one usable stroke after.
+- Ink without anti-aliasing (2026-12-28, `b5f07f2981` → this change; TB336FU standing
+  in for the TCL, photo at Fit, two rounds, strokes with input on time only, updates/s):
+  with anti-aliasing on, G-Pen 32 px 119.2 → 116.9, 512 px 110.0 → 108.3, 1024 px
+  88.6 → 90.8, Eraser 512 px 109.3 → 107.2, 1024 px 86.4 → 85.7, Brush Pen 512 px
+  94.4 → 94.1, Broad Charcoal 512 px 96.1 → 96.2. With it off, G-Pen 120.0, 109.0 and
+  88.4, Eraser 113.1 and 88.8. All stay above 60/s and within the spread between runs.
 - Fine dust under the crumbs of Charcoal Dust (2026-12-27, before → after on
   `9ca2d30bdc`; TB336FU standing in for the TCL, photo at Fit, updates/s, one run
   each): 512 px 78.4 → 25.2. The new version reaches 93.8 at 64 px but only 33.5 at
