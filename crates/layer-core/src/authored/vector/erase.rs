@@ -570,11 +570,10 @@ impl VectorObject {
         (!changes.is_empty()).then(|| self.splice(changes))
     }
     fn erase_along_tree(&self, erasers: &[Eraser], mode: EraseMode) -> Option<Self> {
-        let (mut protected, mut editable_linked) = (IdSet::with_hasher(IdBuild::default()), IdSet::with_hasher(IdBuild::default()));
+        let mut protected = IdSet::with_hasher(IdBuild::default());
         for (_, r) in self.records() {
             match r {
                 Record::Text(t) if t.state().is_settled() => protected.extend(t.links.iter().copied()),
-                Record::Text(t) => editable_linked.extend(t.links.iter().copied()),
                 Record::Opaque(o) => { let mut refs = Vec::new(); collect_props_item_refs(&o.properties, 0, &mut refs); protected.extend(refs); }
                 _ => {}
             }
@@ -584,7 +583,7 @@ impl VectorObject {
             let (hid, lck, cur_m) = stack.last().copied().unwrap_or((false, false, Some(Affine64::default())));
             match r {
                 Record::Path(p) if !hid => {
-                    let erasable = !lck && p.pickable() && !protected.contains(&p.id) && !(p.clip.is_some() && editable_linked.contains(&p.id));
+                    let erasable = !lck && p.pickable() && !protected.contains(&p.id);
                     if let Some(m) = cur_m && let Some(inv) = m.inverse() { placed.insert(p.id, (m, inv, erasable && m.is_similarity())); }
                 }
                 Record::Group(g) => stack.push((hid || g.hidden, lck || g.locked, cur_m.filter(|_| g.clip.is_none() && g.steps.is_none()).and_then(|m| crate::package::text_frame::valid_affine(m.compose(g.placement))))),
@@ -622,14 +621,17 @@ impl VectorObject {
             }
             by_id.extend(erased);
         }
-        if by_id.is_empty() { return None; }
-        let touched: IdSet = by_id.keys().copied().collect();
-        self.detach_and_apply_path_edit(&touched, true, |records| {
+        let apply = |by_id: &std::collections::HashMap<ItemId, Vec<PathItem>, IdBuild>| self.detach_and_apply_path_edit(&by_id.keys().copied().collect(), true, |records| {
             let mut out = Vec::with_capacity(records.len() + by_id.len());
-            for r in records.drain(..) { if let Record::Path(p) = &r && let Some(rep) = by_id.remove(&p.id) { out.extend(rep.into_iter().map(Record::Path)); } else { out.push(r); } }
+            for r in records.drain(..) { if let Record::Path(p) = &r && let Some(rep) = by_id.get(&p.id) { out.extend(rep.iter().cloned().map(Record::Path)); } else { out.push(r); } }
             *records = out;
             Ok(())
-        }).ok()
+        });
+        if by_id.is_empty() { return None; }
+        apply(&by_id).ok().or_else(|| {
+            by_id.retain(|id, _| !self.tree_map().linked_targets.contains(id) || self.detach_and_apply_path_edit(&IdSet::from_iter([*id]), true, |_| Ok(())).is_ok());
+            (!by_id.is_empty()).then(|| apply(&by_id).ok())?
+        })
     }
 }
 

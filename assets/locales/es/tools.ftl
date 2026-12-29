@@ -1198,6 +1198,7 @@ balloon-link-balloons = Unir globos
 balloon-separate-balloons = Separar globos
 balloon-crop-at-panel = Recortar en viñeta
 balloon-remove-panel-crop = Quitar recorte de viñeta
+balloon-outside-panel = El globo está completamente fuera de su viñeta. Elige primero Quitar recorte de viñeta.
 balloon-choose-flow-shape = Toca una forma para que el texto la rodee
 balloon-choose-link-balloon = Toca otro globo para unirlos
 balloon-choose-panel-shape = Toca una forma cerrada para recortar

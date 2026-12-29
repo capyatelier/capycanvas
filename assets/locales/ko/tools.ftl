@@ -1168,6 +1168,7 @@ balloon-link-balloons = 말풍선 연결
 balloon-separate-balloons = 말풍선 분리
 balloon-crop-at-panel = 컷에 맞춰 자르기
 balloon-remove-panel-crop = 컷 자르기 해제
+balloon-outside-panel = 말풍선 전체가 컷 밖에 있습니다. 먼저 컷 자르기 해제를 선택하세요.
 balloon-choose-flow-shape = 글자가 피해 갈 모양을 탭하세요
 balloon-choose-link-balloon = 연결할 다른 말풍선을 탭하세요
 balloon-choose-panel-shape = 자를 닫힌 모양을 탭하세요

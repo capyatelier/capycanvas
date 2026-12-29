@@ -2830,3 +2830,87 @@ fn a_refused_eraser_stroke_takes_back_what_it_showed() {
     assert!(object(&s) == before, "the drawing is as it was");
     assert_eq!(s.engine.undo_len(), steps);
 }
+
+#[test]
+fn the_outline_of_a_cropped_balloon_is_edited_and_its_words_stay_in_the_panel() {
+    let commands = [CommandId::EraseTouchedPart, CommandId::EraseWholePaths, CommandId::EraseToIntersection, CommandId::ReversePath, CommandId::SplitPath, CommandId::MakeCompoundPath];
+    for command in commands {
+        let (mut s, layer, [balloon, _]) = balloons_on_one_layer();
+        let [ox, oy] = s.engine.document().scene().occurrence_offset64(layer);
+        let [x0, y0, x1, y1] = balloon_paths(&s).iter().find(|path| path.1 == balloon).unwrap().2.bounds();
+        let right = 0.35 * x0 + 0.65 * x1;
+        let panel = add_path_on_layer(&mut s, layer, closed_rect_subpath([x0 - 50., y0 - 50., right - x0 + 50., y1 - y0 + 100.]));
+        s.select_vector_items(layer, [balloon].into()).unwrap();
+        s.dispatch(UiAction::Balloon { action: BalloonAction::CropAtPanel }).unwrap();
+        let at = surface_at(&s, [x0 + ox - 45., y0 + oy - 45.]);
+        press(&mut s, 200, &[at, at]);
+        lay_out(&mut s);
+        let object = |s: &UiSession<Recorder>| s.engine.document().scene().vector_layer(layer).unwrap().clone();
+        let letters = |s: &UiSession<Recorder>| placed_texts(s).into_iter().map(|(item, story, result, place)| (item, story, result.clusters.clone(), place)).collect::<Vec<_>>();
+        let (before, words, steps) = (object(&s), letters(&s), s.engine.undo_len());
+        assert!(before.path_item(balloon).unwrap().clip.is_some());
+        let [x0, y0, _, y1] = before.path_item(balloon).unwrap().geometry.hull();
+        let edge = [x0 + ox, 0.5 * (y0 + y1) + oy];
+        match command {
+            CommandId::ReversePath => { invoke(&mut s, command); }
+            CommandId::SplitPath => {
+                invoke(&mut s, CommandId::EditPoints);
+                let anchor = before.path_item(balloon).unwrap().geometry.subpaths()[0].anchor(0).point();
+                drag_canvas(&mut s, 300, [anchor[0] + ox, anchor[1] + oy], [anchor[0] + ox, anchor[1] + oy]);
+                invoke(&mut s, command);
+            }
+            CommandId::MakeCompoundPath => { s.select_vector_items(layer, [balloon, panel].into()).unwrap(); invoke(&mut s, command); }
+            _ => {
+                invoke(&mut s, CommandId::Eraser);
+                invoke(&mut s, command);
+                let points = [-20., 0., 20.].map(|dx| surface_at(&s, [edge[0] + dx, edge[1]]));
+                press(&mut s, 300, &points);
+            }
+        }
+        lay_out(&mut s);
+        assert_eq!((s.state.notice.clone(), s.engine.undo_len()), (None, steps + 1), "{command:?}");
+        assert!(object(&s).path_item(balloon) != before.path_item(balloon), "{command:?}");
+        assert_eq!(letters(&s), words, "{command:?}: the words stay");
+        let item = words.iter().find(|text| before.text_item(text.0).unwrap().links.contains(&balloon)).unwrap().0;
+        let mut opened = reopened(&s);
+        assert_eq!(placed_texts(&opened), placed_texts(&s), "{command:?}: opened again as it was saved");
+        for s in [&mut s, &mut opened] {
+            let [_, end] = type_letter_at_end(s, item);
+            assert!(end < right + 1., "{command:?}: the words stay in the panel");
+            assert_eq!(placed_texts(&reopened(s)), placed_texts(s), "{command:?}");
+        }
+    }
+}
+
+#[test]
+fn a_balloon_outside_its_panel_refuses_outline_commands_and_stays_when_a_stroke_crosses_it() {
+    let (mut s, layer, [balloon, _]) = balloons_on_one_layer();
+    let [ox, oy] = s.engine.document().scene().occurrence_offset64(layer);
+    let [x0, y0, x1, y1] = balloon_paths(&s).iter().find(|path| path.1 == balloon).unwrap().2.geometry.hull();
+    add_path_on_layer(&mut s, layer, closed_rect_subpath([x0 - 200., y0, 100., 100.]));
+    s.select_vector_items(layer, [balloon].into()).unwrap();
+    s.dispatch(UiAction::Balloon { action: BalloonAction::SetFit { mode: BalloonFitChoice::Keep } }).unwrap();
+    lay_out(&mut s);
+    s.dispatch(UiAction::Balloon { action: BalloonAction::CropAtPanel }).unwrap();
+    let at = surface_at(&s, [x0 + ox - 150., y0 + oy + 50.]);
+    press(&mut s, 200, &[at, at]);
+    lay_out(&mut s);
+    let y = 0.5 * (y0 + y1);
+    let line = add_path_on_layer(&mut s, layer, closed_rect_subpath([x1 - 5., y - 20., 40., 40.]));
+    s.select_vector_items(layer, [balloon].into()).unwrap();
+    let object = |s: &UiSession<Recorder>| s.engine.document().scene().vector_layer(layer).unwrap().clone();
+    let (before, steps) = (object(&s), s.engine.undo_len());
+    assert!(before.path_item(balloon).unwrap().clip.is_some());
+    let refusal = s.dispatch(UiAction::Invoke { command: CommandId::ReversePath }).unwrap_err();
+    s.notify(refusal);
+    assert_eq!(s.state.notice.as_ref().unwrap().text, "The balloon is completely outside its panel. Choose Remove Panel Crop first.");
+    assert!(object(&s) == before && s.engine.undo_len() == steps);
+    invoke(&mut s, CommandId::Eraser);
+    invoke(&mut s, CommandId::EraseWholePaths);
+    let points = [-20., 0., 20.].map(|dx| surface_at(&s, [x1 + ox + dx, y + oy]));
+    press(&mut s, 300, &points);
+    lay_out(&mut s);
+    assert_eq!(s.engine.undo_len(), steps + 1);
+    assert!(object(&s).path_item(line).is_none(), "the visible shape is erased");
+    assert!(object(&s).path_item(balloon) == before.path_item(balloon), "the hidden balloon stays");
+}

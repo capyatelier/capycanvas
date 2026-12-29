@@ -1198,6 +1198,7 @@ balloon-link-balloons = Balonları Bağla
 balloon-separate-balloons = Balonları Ayır
 balloon-crop-at-panel = Panelde Kırp
 balloon-remove-panel-crop = Panel Kırpmasını Kaldır
+balloon-outside-panel = Balon tamamen panelinin dışında. Önce Panel Kırpmasını Kaldır seçeneğini kullanın.
 balloon-choose-flow-shape = Metnin etrafından akacağı şekle dokunun
 balloon-choose-link-balloon = Bağlanacak başka bir balona dokunun
 balloon-choose-panel-shape = Kırpılacak kapalı şekle dokunun

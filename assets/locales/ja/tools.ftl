@@ -1168,6 +1168,7 @@ balloon-link-balloons = フキダシを連結
 balloon-separate-balloons = フキダシを分離
 balloon-crop-at-panel = コマで切り抜く
 balloon-remove-panel-crop = コマ切り抜きを解除
+balloon-outside-panel = フキダシ全体がコマの外にあります。先に「コマ切り抜きを解除」を選んでください。
 balloon-choose-flow-shape = 文字を回り込ませる図形をタップ
 balloon-choose-link-balloon = 連結する別のフキダシをタップ
 balloon-choose-panel-shape = 切り抜く閉じた図形をタップ

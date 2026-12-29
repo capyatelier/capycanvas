@@ -1168,6 +1168,7 @@ balloon-link-balloons = 連接對話框
 balloon-separate-balloons = 拆分對話框
 balloon-crop-at-panel = 依分格裁切
 balloon-remove-panel-crop = 移除分格裁切
+balloon-outside-panel = 對話框完全位於分格之外。請先選擇「移除分格裁切」。
 balloon-choose-flow-shape = 輕點要繞開的形狀
 balloon-choose-link-balloon = 輕點另一個要連接的對話框
 balloon-choose-panel-shape = 輕點用於裁切的閉合形狀

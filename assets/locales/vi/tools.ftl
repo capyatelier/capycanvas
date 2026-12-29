@@ -1168,6 +1168,7 @@ balloon-link-balloons = Nối bóng thoại
 balloon-separate-balloons = Tách bóng thoại
 balloon-crop-at-panel = Cắt theo khung truyện
 balloon-remove-panel-crop = Bỏ cắt theo khung
+balloon-outside-panel = Bóng thoại nằm hoàn toàn ngoài khung. Hãy chọn Bỏ cắt theo khung trước.
 balloon-choose-flow-shape = Chạm một hình để chữ chảy quanh
 balloon-choose-link-balloon = Chạm bóng thoại khác để nối
 balloon-choose-panel-shape = Chạm một hình kín để cắt theo

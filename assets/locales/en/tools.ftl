@@ -1199,6 +1199,7 @@ balloon-link-balloons = Link Balloons
 balloon-separate-balloons = Separate Balloons
 balloon-crop-at-panel = Crop at Panel
 balloon-remove-panel-crop = Remove Panel Crop
+balloon-outside-panel = The balloon is completely outside its panel. Choose Remove Panel Crop first.
 balloon-choose-flow-shape = Tap a shape to flow words around
 balloon-choose-link-balloon = Tap another balloon to link
 balloon-choose-panel-shape = Tap a closed shape to crop at

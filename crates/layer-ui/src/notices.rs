@@ -16,6 +16,7 @@ pub fn refusal_message(error: &str) -> Option<MessageId> {
         crate::DRAWING_MEMORY_EXCEEDED => Some(MessageId::DOCUMENTS_TOO_LARGE_MEMORY),
         layer_core::package::storage_budget::STORAGE_UNAVAILABLE => Some(MessageId::DOCUMENTS_REFUSAL_DISK_SPACE),
         layer_core::SAVE_CAPACITY_EXCEEDED => Some(MessageId::DOCUMENTS_REFUSAL_SAVE_CAPACITY),
+        layer_core::authored::vector::OUTSIDE_CLIP => Some(MessageId::BALLOON_OUTSIDE_PANEL),
         _ => None,
     }
 }

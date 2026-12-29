@@ -19,7 +19,7 @@ mod shape;
 pub mod region;
 mod trace;
 mod tree;
-pub use balloon::{BalloonLinkSpec, BalloonMerge, ResolvedAttachment, TextUpdate, baked_body_frame, clip_geometry_for_path, rect_clip};
+pub use balloon::{BalloonLinkSpec, BalloonMerge, OUTSIDE_CLIP, ResolvedAttachment, TextUpdate, baked_body_frame, clip_geometry_for_path, rect_clip};
 pub use tree::EncodedText;
 pub(crate) use tree::drawn_bounds;
 pub use erase::{EraseMode, Eraser, Origin, Painted, build_subpath, portion, remap_origin_knots};

@@ -938,6 +938,8 @@ pub fn clip_geometry_for_path(panel_geo: &PathGeometry, panel_rule: FillRule, pa
     Ok((mapped, panel_rule))
 }
 
+pub const OUTSIDE_CLIP: &str = "Nothing of the outline is inside its clip";
+
 fn cut_outline(outline: (&PathGeometry, FillRule), cuts: &[(&PathGeometry, FillRule)], to_frame: Affine64, tolerance: f64) -> Result<Option<PathGeometry>, &'static str> {
     let mut edge = 1;
     let mut rings = |(geometry, rule): (&PathGeometry, FillRule)| {
@@ -955,7 +957,6 @@ pub(super) enum LinkAction { Keep, Rebind(ItemId, u64), Detach, Drop }
 #[derive(Clone, Copy)]
 pub(super) struct LinkRewrite {
     pub(super) refresh_result: bool,
-    pub(super) allow_clip_detach: bool,
     pub(super) drop_links: bool,
 }
 
@@ -968,7 +969,7 @@ pub(super) fn rewrite_text_links(
     removable: impl Fn(ItemId) -> bool,
     mut action: impl FnMut(ItemId, u64) -> Result<LinkAction, &'static str>,
 ) -> Result<bool, &'static str> {
-    let LinkRewrite { refresh_result, allow_clip_detach, drop_links } = opts;
+    let LinkRewrite { refresh_result, drop_links } = opts;
     if text.links.is_empty() { return Ok(false); }
     let TextState::Editable { frame, result, .. } = &text.state else { return Err("Cannot modify a balloon linked by a settled text"); };
     let orig_place = src.find(text.id).and_then(|p| src.record(p)).and_then(Record::text).map_or(text.placement, |t| t.placement);
@@ -988,7 +989,7 @@ pub(super) fn rewrite_text_links(
             LinkAction::Detach => {
                 let path = src.path_item(pid).ok_or("Linked target is not a path")?;
                 let (rel, _, pa_b, _) = link_chain_in(src, tree, text.id, orig_place, pid).ok_or("Cannot detach link across nonlinear group steps")?;
-                if !allow_clip_detach && (path.clip.is_some() || pa_b.iter().any(|&gid| group_at(src, tree, gid).is_some_and(|g| g.clip.is_some()))) {
+                if refresh_result && pa_b.iter().any(|&gid| group_at(src, tree, gid).is_some_and(|g| g.clip.is_some())) {
                     return Err("Cannot detach a clipped linked region without recomposing");
                 }
                 let (outline, core, scale) = if part_key == 0 { ((close_geometry(&path.geometry)?, path.fill_rule), None, 1.) } else {
@@ -998,10 +999,12 @@ pub(super) fn rewrite_text_links(
                     ((Arc::new(geometry), rule), if region { body.core()? } else { None }, if grown { body.scale } else { 1. })
                 };
                 touched = true;
-                let Some(core) = &core else { return Ok(Some(Operand::Owned { geometry: outline.0, rule: outline.1, transform: rel })) };
+                let cuts: Vec<_> = core.iter().map(|core| (core, FillRule::NonZero)).chain(path.clip.iter().map(|clip| (&clip.0, clip.1))).collect();
+                if cuts.is_empty() { return Ok(Some(Operand::Owned { geometry: outline.0, rule: outline.1, transform: rel })); }
                 rebound = true;
-                let room = cut_outline((&outline.0, outline.1), &[(core, FillRule::NonZero)], rel, LAYOUT_TOLERANCE * scale)?.ok_or("Balloon body has no room for words")?;
-                Ok(Some(Operand::Owned { geometry: Arc::new(room), rule: FillRule::NonZero, transform: Affine64::default() }))
+                let left = cut_outline((&outline.0, outline.1), &cuts, rel, LAYOUT_TOLERANCE * scale)?;
+                if region && left.is_none() { return Err(OUTSIDE_CLIP); }
+                Ok(left.map(|left| Operand::Owned { geometry: Arc::new(left), rule: FillRule::NonZero, transform: Affine64::default() }))
             }
         }
     };
@@ -1117,7 +1120,7 @@ fn rewrite_linked_records(
         let Record::Text(text) = record else { continue };
         if !text.links.contains(&watch_id) { continue; }
         let has_upd = updated_ids.contains(&text.id);
-        uses.reuse_result(text, slots, |text, slots| rewrite_text_links(src, tree, text, slots, LinkRewrite { refresh_result: !has_upd, allow_clip_detach: has_upd, drop_links: true }, |id| id == watch_id, |pid, key| action(has_upd, pid, key)))?;
+        uses.reuse_result(text, slots, |text, slots| rewrite_text_links(src, tree, text, slots, LinkRewrite { refresh_result: !has_upd, drop_links: true }, |id| id == watch_id, |pid, key| action(has_upd, pid, key)))?;
     }
     Ok(())
 }
@@ -1388,7 +1391,7 @@ impl VectorObject {
                 if flat.opaque_contained(tid) { return Err("Copy the whole layer to include settled or opaque items"); }
                 let t_idx = flat.span(tid).ok_or("Text item not found")?.0;
                 let Record::Text(text) = &mut flat.records[t_idx] else { return Err("Item is not a text"); };
-                rewrite_text_links(self, &flat.tree, text, &mut slots, LinkRewrite { refresh_result: true, allow_clip_detach: false, drop_links: true }, |id| id == path_id, |pid, key| {
+                rewrite_text_links(self, &flat.tree, text, &mut slots, LinkRewrite { refresh_result: true, drop_links: true }, |id| id == path_id, |pid, key| {
                     Ok(if pid == path_id && key > 0 && body_keys.contains(&key) { LinkAction::Rebind(ext_id, key) } else { LinkAction::Keep })
                 })?;
             }

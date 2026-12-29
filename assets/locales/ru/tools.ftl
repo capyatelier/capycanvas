@@ -1216,6 +1216,7 @@ balloon-link-balloons = Соединить облачка
 balloon-separate-balloons = Разделить облачка
 balloon-crop-at-panel = Обрезать по кадру
 balloon-remove-panel-crop = Снять обрезку по кадру
+balloon-outside-panel = Облачко целиком находится за пределами кадра. Сначала выберите «Снять обрезку по кадру».
 balloon-choose-flow-shape = Коснитесь фигуры для обтекания текстом
 balloon-choose-link-balloon = Коснитесь другого облачка для соединения
 balloon-choose-panel-shape = Коснитесь замкнутой фигуры для обрезки

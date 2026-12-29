@@ -1331,6 +1331,7 @@ balloon-link-balloons = Hubungkan Balon
 balloon-separate-balloons = Pisahkan Balon
 balloon-crop-at-panel = Potong di Panel
 balloon-remove-panel-crop = Hapus Potongan Panel
+balloon-outside-panel = Balon berada sepenuhnya di luar panelnya. Pilih Hapus Potongan Panel terlebih dahulu.
 balloon-choose-flow-shape = Ketuk bentuk agar teks mengalir mengelilinginya
 balloon-choose-link-balloon = Ketuk balon lain untuk dihubungkan
 balloon-choose-panel-shape = Ketuk bentuk tertutup untuk memotong

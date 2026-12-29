@@ -411,7 +411,7 @@ fn detach_texts(src: &VectorObject, tree: &TreeMap, records: &mut [Record], targ
 
 fn detach_text_targets(src: &VectorObject, tree: &TreeMap, text: &mut TextItem, targets: &IdSet, slots: &mut Vec<Slot>, drop_links: bool) -> Result<bool, &'static str> {
     if !text.links.iter().any(|id| targets.contains(id)) { return Ok(false); }
-    super::balloon::rewrite_text_links(src, tree, text, slots, super::balloon::LinkRewrite { refresh_result: true, allow_clip_detach: false, drop_links }, |id| targets.contains(&id), |pid, _| {
+    super::balloon::rewrite_text_links(src, tree, text, slots, super::balloon::LinkRewrite { refresh_result: true, drop_links }, |id| targets.contains(&id), |pid, _| {
         Ok(if targets.contains(&pid) { super::balloon::LinkAction::Detach } else { super::balloon::LinkAction::Keep })
     })
 }

@@ -1167,6 +1167,7 @@ balloon-link-balloons = เชื่อมบอลลูน
 balloon-separate-balloons = แยกบอลลูน
 balloon-crop-at-panel = ตัดตามกรอบช่อง
 balloon-remove-panel-crop = ลบการตัดตามกรอบช่อง
+balloon-outside-panel = บอลลูนอยู่นอกกรอบช่องทั้งหมด เลือกลบการตัดตามกรอบช่องก่อน
 balloon-choose-flow-shape = แตะรูปทรงเพื่อให้ข้อความหลบ
 balloon-choose-link-balloon = แตะบอลลูนอื่นเพื่อเชื่อมต่อ
 balloon-choose-panel-shape = แตะรูปทรงปิดเพื่อตัดขอบ
