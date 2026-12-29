@@ -3945,7 +3945,7 @@ mod tests {
 
         let mut routed = Vec::new();
         for pressed in [true, false] {
-            router.handle(RouterInput::PointerButton { button: MouseButton::Primary, pressed, scale: 1., modifiers: mods, press_grant: None, time: InputTimestamp::same(if pressed { 30 } else { 31 }) }, |a| routed.push(a));
+            router.handle(RouterInput::PointerButton { button: MouseButton::Primary, pressed, scale: 1., modifiers: mods, press_grant: None, time: InputTimestamp::same(shared.now_ns()) }, |a| routed.push(a));
         }
         assert!(!routed.iter().any(|a| matches!(a, RouterAction::ContentPointer { .. })));
         let staged: Vec<_> = staged_rx.try_iter().collect();
@@ -4063,6 +4063,7 @@ mod tests {
 
         let mods = KeyModifiers::default();
         let mut stage_click = |pt: [f32; 2], t: u64| -> Vec<RouterAction> {
+            let t = shared.now_ns() + t;
             let mut out = Vec::new();
             router.handle(
                 RouterInput::PointerMove { buttons: None, position_logical: pt, scale: 1.0, modifiers: mods, time: InputTimestamp::same(t) },
