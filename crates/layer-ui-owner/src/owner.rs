@@ -13829,6 +13829,44 @@ mod tests {
     }
 
     #[test]
+    fn pasted_pictures_are_named_in_the_app_language() {
+        use ctk_runtime::services::DataPayload;
+        use layer_ui::{CommandId, PreferenceAction, PreferenceId, PreferenceValue, UiAction, UiLanguage, localization::SHIPPED_LANGUAGES};
+        let dir = std::env::temp_dir().join(format!("capy-owner-paste-name-{}", layer_core::PortableId::random()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let _ = layer_core::temp_files::set_directory(dir.clone());
+        let mut png = Vec::new();
+        layer_color::photo::write_png(&mut png, &layer_core::color::source::rgba8_source([20, 16], |_, _| [20, 160, 80, 255])).unwrap();
+        let svg = br##"<svg xmlns="http://www.w3.org/2000/svg" width="40" height="40"><rect width="30" height="30" fill="#aa2233"/></svg>"##;
+
+        let platform = Arc::new(HeldChooser::default());
+        let mut owner = super::fixture::OwnerFixture::with_photo_decoder(
+            Some(layer_host::StorageRoots::within(&dir)),
+            platform.clone(),
+            layer_host::photo_reader::local,
+        );
+        assert!(settle_until(&mut owner, |o| o.runtime().gallery.state.listed), "gallery listed");
+        let japanese = SHIPPED_LANGUAGES.iter().position(|language| *language == UiLanguage::Japanese).unwrap() as u32 + 1;
+        owner.dispatch(UiAction::Preferences { action: PreferenceAction::Edit { id: PreferenceId::Language, value: PreferenceValue::Choice(japanese) } });
+        assert!(settle_until(&mut owner, |o| o.language() == UiLanguage::Japanese), "language changes");
+
+        let named = |owner: &super::fixture::OwnerFixture| owner.session().state().layers.iter().filter(|layer| layer.label == "貼り付けた画像").count();
+        for (pasted, payload) in [
+            ("picture", DataPayload { png: Some(png.into()), ..Default::default() }),
+            ("SVG", DataPayload { svg: Some(svg.to_vec().into()), ..Default::default() }),
+            ("SVG text", DataPayload { text: Some(String::from_utf8(svg.to_vec()).unwrap()), ..Default::default() }),
+        ] {
+            let before = named(&owner);
+            *platform.clipboard.lock().unwrap() = Some(payload);
+            owner.dispatch(UiAction::Invoke { command: CommandId::PasteImage });
+            assert!(settle_until(&mut owner, |o| o.pending_requests() == 0 && named(o) == before + 1), "{pasted}: {:?} {:?}",
+                owner.host_error(), owner.session().state().layers.iter().map(|layer| layer.label.as_str()).collect::<Vec<_>>());
+        }
+        drop(owner);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn svg_paste_as_new_image_keeps_all_files_and_stays_live_with_active_layer_mask() {
         use ctk_runtime::services::DataPayload;
         use layer_core::authored::text::SpanBody;

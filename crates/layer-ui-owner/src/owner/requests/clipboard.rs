@@ -28,8 +28,7 @@ pub(super) enum MixedInput {
         name: String,
         fallback_png: Option<Arc<[u8]>>,
     },
-    File(FileHandle),
-    Png(Arc<[u8]>),
+    Image(ImageSource),
 }
 
 pub(super) enum Imported {
@@ -39,7 +38,7 @@ pub(super) enum Imported {
 
 pub(super) enum ImageSource {
     File(FileHandle),
-    Png(Arc<[u8]>),
+    Png { bytes: Arc<[u8]>, name: String },
 }
 
 fn unsupported_clipboard(localization: &layer_ui::Localizer) -> String {
@@ -84,7 +83,7 @@ pub(super) async fn read_images_async(
                     images.read(file.read().map_err(|error| error.to_string())?, &name, cancelled.cancellation_flag())?;
                 }
             }
-            ImageSource::Png(bytes) => images.read(std::io::Cursor::new(bytes), "Clipboard image", cancelled.cancellation_flag())?,
+            ImageSource::Png { bytes, name } => images.read(std::io::Cursor::new(bytes), &name, cancelled.cancellation_flag())?,
         }
         if images.pending_source().is_some() { return Ok(Imported::Ask(Box::new(images), sources.collect())); }
     }
@@ -109,10 +108,10 @@ pub(super) fn read_images(
                     |mut input, limits, cancelled| decoder(&mut input, limits, cancelled),
                 )?;
             }
-            ImageSource::Png(bytes) => {
+            ImageSource::Png { bytes, name } => {
                 images.read_with_decoder(
                     std::io::Cursor::new(bytes),
-                    "Clipboard image",
+                    &name,
                     cancelled,
                     |mut input, limits, cancelled| decoder(&mut input, limits, cancelled),
                 )?;
@@ -188,13 +187,7 @@ impl HostRequests {
             self.submit_async(id, move || async move {
                 let has_svg = sources_have_svg(&sources).await;
                 if has_svg {
-                    let inputs = sources
-                        .into_iter()
-                        .map(|s| match s {
-                            ImageSource::File(f) => MixedInput::File(f),
-                            ImageSource::Png(b) => MixedInput::Png(b),
-                        })
-                        .collect();
+                    let inputs = sources.into_iter().map(MixedInput::Image).collect();
                     let result = decode_mixed_inputs_async(
                         inputs,
                         photo_open,
@@ -222,13 +215,7 @@ impl HostRequests {
             for source in &sources { if let ImageSource::File(file) = source { let _ = file.ensure_readable().await; } }
             let has_svg = sources_have_svg(&sources).await;
             if has_svg {
-                let inputs = sources
-                    .into_iter()
-                    .map(|s| match s {
-                        ImageSource::File(f) => MixedInput::File(f),
-                        ImageSource::Png(b) => MixedInput::Png(b),
-                    })
-                    .collect();
+                let inputs = sources.into_iter().map(MixedInput::Image).collect();
                 let result = decode_mixed_inputs_async(
                     inputs,
                     photo_open,
@@ -389,8 +376,7 @@ impl HostRequests {
                                 session.state().settings.photo_open,
                                 session.localization().clone(),
                             );
-                            let source_name =
-                                first_svg_name.unwrap_or_else(|| "Clipboard.svg".to_owned());
+                            let source_name = first_svg_name.unwrap_or_default();
                             self.load(OpenOrigin::Request(OpenBatch::single(id)), None, move |_, _| {
                                 let document =
                                     layer_ui::clipboard_placed_document(items, policy, &localization)?;
@@ -428,13 +414,14 @@ impl HostRequests {
     fn paste(&mut self, session: &mut Session, id: RequestId, mode: PasteMode, payload: DataPayload) -> Result<Option<bool>, String> {
         let retained = payload.app.as_ref().and_then(|app| RetainedClipboard.get().filter(|clip| *app.bytes == *clip.nonce.as_bytes()));
         let Some(mut clip) = retained else {
+            let name = DocumentDeliveryMessage::PastedImage.message(session.localization());
             if let Some(svg_bytes) = payload.svg {
                 let context = session.image_placement_context(None, None)?;
                 self.import_mixed_inputs(
                     id,
                     vec![MixedInput::SvgBytes {
                         bytes: svg_bytes.to_vec(),
-                        name: "Clipboard.svg".to_owned(),
+                        name,
                         fallback_png: payload.png,
                     }],
                     mode,
@@ -445,7 +432,7 @@ impl HostRequests {
             }
             let (files, packages): (Vec<_>, Vec<_>) = payload.files.into_iter()
                 .partition(|file| matches!(DropFileKind::from_path(std::path::Path::new(file.name())), DropFileKind::Image | DropFileKind::Drawing));
-            let sources: Vec<_> = files.into_iter().map(ImageSource::File).chain(payload.png.map(ImageSource::Png)).collect();
+            let sources: Vec<_> = files.into_iter().map(ImageSource::File).chain(payload.png.map(|bytes| ImageSource::Png { bytes, name: name.clone() })).collect();
             if !packages.is_empty() {
                 self.classify_files(packages, None);
                 if sources.is_empty() { return Ok(Some(true)); }
@@ -459,7 +446,7 @@ impl HostRequests {
                         id,
                         vec![MixedInput::SvgBytes {
                             bytes: text.into_bytes(),
-                            name: "Clipboard.svg".to_owned(),
+                            name,
                             fallback_png: None,
                         }],
                         mode,
@@ -613,7 +600,7 @@ async fn decode_mixed_inputs_async(
                             let png = fallback_png.unwrap();
                             let pair = decode_photo_source(
                                 std::io::Cursor::new(png),
-                                "Clipboard image",
+                                &name,
                                 photo_open,
                                 target_color.space,
                                 decoder,
@@ -625,16 +612,17 @@ async fn decode_mixed_inputs_async(
                         Err(err) => return Err(layer_ui::encode_svg_import_error(&err)),
                     }
                 } else {
-                    match decode_svg_document(&bytes, &name, convert_color.then_some((target_color, max_convert_bytes)), &limits, fonts, cancelled).await {
+                    let file_name = format!("{name}.svg");
+                    match decode_svg_document(&bytes, &file_name, convert_color.then_some((target_color, max_convert_bytes)), &limits, fonts, cancelled).await {
                         Ok(doc) => {
-                            first_svg_name.get_or_insert(name);
+                            first_svg_name.get_or_insert(file_name);
                             items.push(PlacedItem::Svg(Box::new(doc)));
                         }
                         Err(_) if !cancelled.load(Ordering::Acquire) && fallback_png.is_some() => {
                             let png = fallback_png.unwrap();
                             let pair = decode_photo_source(
                                 std::io::Cursor::new(png),
-                                "Clipboard image",
+                                &name,
                                 photo_open,
                                 target_color.space,
                                 decoder,
@@ -647,7 +635,7 @@ async fn decode_mixed_inputs_async(
                     }
                 }
             }
-            MixedInput::File(file) => {
+            MixedInput::Image(ImageSource::File(file)) => {
                 let _ = file.ensure_readable().await;
                 let file_name = if file.name().is_empty() {
                     "Image".to_owned()
@@ -692,10 +680,10 @@ async fn decode_mixed_inputs_async(
                     }
                 }
             }
-            MixedInput::Png(bytes) => {
+            MixedInput::Image(ImageSource::Png { bytes, name }) => {
                 let pair = decode_photo_source(
                     std::io::Cursor::new(bytes),
-                    "Clipboard image",
+                    &name,
                     photo_open,
                     target_color.space,
                     decoder,
@@ -792,9 +780,9 @@ mod tests {
 
         let mixed = pollster::block_on(decode_mixed_inputs_async(
             vec![
-                MixedInput::File(FileHandle::local(&png_path)),
-                MixedInput::File(FileHandle::local(&svg_path)),
-                MixedInput::File(FileHandle::local(&png2_path)),
+                MixedInput::Image(ImageSource::File(FileHandle::local(&png_path))),
+                MixedInput::Image(ImageSource::File(FileHandle::local(&svg_path))),
+                MixedInput::Image(ImageSource::File(FileHandle::local(&png2_path))),
             ],
             layer_ui::PhotoOpenPolicy::default(),
             color,
@@ -821,7 +809,7 @@ mod tests {
         let fallback = pollster::block_on(decode_mixed_inputs_async(
             vec![MixedInput::SvgBytes {
                 bytes: b"<svg><unclosed".to_vec(),
-                name: "Clipboard.svg".into(),
+                name: "貼り付けた画像".into(),
                 fallback_png: Some(png_arc.clone()),
             }],
             layer_ui::PhotoOpenPolicy::default(),
@@ -839,7 +827,7 @@ mod tests {
         match fallback {
             SvgPasted::Items(items, _) => {
                 assert_eq!(items.len(), 1);
-                assert!(matches!(&items[0], PlacedItem::Image(_, src) if src.extent == [12, 10]));
+                assert!(matches!(&items[0], PlacedItem::Image(name, src) if name == "貼り付けた画像" && src.extent == [12, 10]));
             }
             SvgPasted::Raster(_) => panic!("expected fallback PNG item"),
         }
@@ -847,7 +835,7 @@ mod tests {
         let mask_res = pollster::block_on(decode_mixed_inputs_async(
             vec![MixedInput::SvgBytes {
                 bytes: svg.to_vec(),
-                name: "Clipboard.svg".into(),
+                name: "貼り付けた画像".into(),
                 fallback_png: None,
             }],
             layer_ui::PhotoOpenPolicy::default(),
@@ -881,7 +869,7 @@ mod tests {
         let pasted = pollster::block_on(decode_mixed_inputs_async(
             vec![MixedInput::SvgBytes {
                 bytes: svg.to_vec(),
-                name: "word.svg".into(),
+                name: "word".into(),
                 fallback_png: None,
             }],
             layer_ui::PhotoOpenPolicy::default(),

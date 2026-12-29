@@ -242,7 +242,7 @@ documents-delivery-clipboard-shared = Aplikasi lain tidak dapat membaca salinan 
 
 documents-delivery-clipboard-formats = Salin gambar yang didukung ({ $formats }) untuk ditempelkan.
 
-documents-delivery-pasted-image = Gambar ditempel.{ $extension }
+documents-delivery-pasted-image = Gambar ditempel
 
 documents-delivery-converted-name = { $name } konversi.capy
 
