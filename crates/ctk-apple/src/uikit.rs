@@ -937,10 +937,19 @@ impl CtkView {
         }
     }
 
+    fn points(&self, touch: &UITouch, event: Option<&UIEvent>, phase: PointerPhase) -> Vec<([f32; 2], u64)> {
+        let point = |sample: &UITouch| {
+            let point = sample.locationInView(Some(self));
+            ([point.x as f32, point.y as f32], seconds_to_ns(sample.timestamp()))
+        };
+        (phase == PointerPhase::Move)
+            .then(|| event.and_then(|event| event.coalescedTouchesForTouch(touch)))
+            .flatten()
+            .filter(|samples| samples.count() > 0)
+            .map_or_else(|| vec![point(touch)], |samples| samples.iter().map(|sample| point(&sample)).collect())
+    }
+
     fn route_pointer(&self, touch: &UITouch, event: Option<&UIEvent>, phase: PointerPhase) {
-        let point = touch.locationInView(Some(self));
-        let position = [point.x as f32, point.y as f32];
-        let time_ns = seconds_to_ns(touch.timestamp());
         let modifiers = event.map_or_else(text_input::no_modifiers, |event| key_modifiers(unsafe { msg_send![event, modifierFlags] }));
         let pressed = match phase {
             PointerPhase::Down => {
@@ -952,9 +961,12 @@ impl CtkView {
             PointerPhase::Move => None,
             PointerPhase::Up | PointerPhase::Cancel | PointerPhase::Leave => self.ivars().pointer_button.take().map(|button| (button, false)),
         };
-        with_state(|state| match pressed {
-            Some((button, pressed)) => state.pointer_button(button, pressed, position, modifiers, time_ns),
-            None => state.pointer_move(position, modifiers, time_ns),
+        let points = self.points(touch, event, phase);
+        with_state(|state| for (position, time_ns) in points {
+            match pressed {
+                Some((button, pressed)) => state.pointer_button(button, pressed, position, modifiers, time_ns),
+                None => state.pointer_move(position, modifiers, time_ns),
+            }
         });
     }
 
@@ -969,15 +981,7 @@ impl CtkView {
                 self.route_pointer(&touch, event, phase);
                 continue;
             }
-            let coalesced = (phase == PointerPhase::Move)
-                .then(|| event.and_then(|event| event.coalescedTouchesForTouch(&touch)))
-                .flatten()
-                .filter(|samples| samples.count() > 0);
-            let samples = coalesced.map_or_else(|| vec![touch.clone()], |samples| samples.to_vec());
-            fingers.push((&*touch as *const UITouch as usize, samples.into_iter().map(|sample| {
-                let point = sample.locationInView(Some(self));
-                ([point.x as f32, point.y as f32], seconds_to_ns(sample.timestamp()))
-            }).collect()));
+            fingers.push((&*touch as *const UITouch as usize, self.points(&touch, event, phase)));
         }
         let lifted = matches!(phase, PointerPhase::Up | PointerPhase::Cancel);
         let frame = self.ivars().fingers.borrow_mut().frame(lifted, fingers);

@@ -219,7 +219,7 @@ unsafe extern "system" fn replay_touch(code: i32, w: WPARAM, l: LPARAM) -> LRESU
                         let info = POINTER_INFO { pointerType: PT_TOUCH, pointerId: id, frameId: frame as u32,
                             pointerFlags: windows::Win32::UI::Input::Pointer::POINTER_FLAGS(flags),
                             ptPixelLocation: point, PerformanceCount: ticks, ..Default::default() };
-                        state.route_touch_frame(message, id, &[info]);
+                        state.route_touch_frames(message, id, 1, &[info]);
                     }
                 }
             }
@@ -392,7 +392,7 @@ fn touch_on_a_control_keeps_its_capture_and_a_window_move_handoff_follows_the_sc
             if state.contact_move.is_some_and(|drag| drag.pointer_id == id) {
                 state.follow_contact_move(message, &info)
             } else {
-                state.route_touch_frame(message, id, &[info]);
+                state.route_touch_frames(message, id, 1, &[info]);
                 PointerOutcome::Handled
             }
         };
@@ -519,11 +519,11 @@ fn an_oversized_window_opens_maximized_and_restores_onto_the_work_area() {
 
 #[test]
 fn a_two_finger_pointer_frame_reaches_the_canvas_as_one_batch() {
-    struct Batches(mpsc::Sender<Vec<PointerPhase>>);
+    struct Batches(mpsc::Sender<Vec<(PointerPhase, i32)>>);
     impl ContentEventSink for Batches {
         fn on_content_event(&self, event: RoutedContentEvent) {
             if let RoutedContentEvent::Touch(touches) = event {
-                let _ = self.0.send(touches.iter().map(|touch| touch.phase).collect());
+                let _ = self.0.send(touches.iter().map(|touch| (touch.phase, touch.position_physical[0].round() as i32)).collect());
             }
         }
     }
@@ -532,6 +532,7 @@ fn a_two_finger_pointer_frame_reaches_the_canvas_as_one_batch() {
     let window = NativeWindow::new("ctk.test.touch-frame");
     let (sent, batches) = mpsc::channel();
     let [left, right] = [[300., 200.], [400., 200.]].map(|point| window.screen_point(point));
+    let origin = window.client_rect().left;
     window.on_shell(move |cell, _| {
         let mut state = cell.borrow_mut();
         let (content, bind) = ContentSinkSlot::new();
@@ -541,14 +542,58 @@ fn a_two_finger_pointer_frame_reaches_the_canvas_as_one_batch() {
         state.content.sync(&shared);
         let info = |id, frame, point: POINT, flags| POINTER_INFO { pointerType: PT_TOUCH, pointerId: id, frameId: frame,
             ptPixelLocation: point, pointerFlags: POINTER_FLAGS(flags), ..Default::default() };
-        state.route_touch_frame(WM_POINTERDOWN, 61, &[info(61, 1, left, DOWN)]);
-        state.route_touch_frame(WM_POINTERDOWN, 62, &[info(61, 2, left, MOVE), info(62, 2, right, DOWN)]);
-        let moved = [info(61, 3, POINT { x: left.x - 5, ..left }, MOVE), info(62, 3, POINT { x: right.x + 5, ..right }, MOVE)];
-        state.route_touch_frame(WM_POINTERUPDATE, 61, &moved);
-        state.route_touch_frame(WM_POINTERUPDATE, 62, &moved);
+        state.route_touch_frames(WM_POINTERDOWN, 61, 1, &[info(61, 1, left, DOWN)]);
+        state.route_touch_frames(WM_POINTERDOWN, 62, 2, &[info(61, 2, left, MOVE), info(62, 2, right, DOWN)]);
+        let apart = |frame, by| [info(61, frame, POINT { x: left.x - by, ..left }, MOVE), info(62, frame, POINT { x: right.x + by, ..right }, MOVE)];
+        let moved = [apart(5, 30), apart(4, 20), apart(3, 10)].concat();
+        state.route_touch_frames(WM_POINTERUPDATE, 61, 2, &moved);
+        state.route_touch_frames(WM_POINTERUPDATE, 62, 2, &moved);
     });
+    let [left, right] = [left, right].map(|point| point.x - origin);
+    let apart = |by| vec![(PointerPhase::Move, left - by), (PointerPhase::Move, right + by)];
     assert_eq!(batches.try_iter().collect::<Vec<_>>(),
-        [vec![PointerPhase::Down], vec![PointerPhase::Move, PointerPhase::Down], vec![PointerPhase::Move, PointerPhase::Move]]);
+        [vec![(PointerPhase::Down, left)], vec![(PointerPhase::Move, left), (PointerPhase::Down, right)], apart(10), apart(20), apart(30)]);
+}
+
+#[test]
+fn a_busy_window_still_draws_through_every_mouse_point() {
+    struct Points(mpsc::Sender<(PointerPhase, [i32; 2], u64)>);
+    impl ContentEventSink for Points {
+        fn on_content_event(&self, event: RoutedContentEvent) {
+            if let RoutedContentEvent::Pointer { phase, position_physical, time_ns, .. } = event {
+                let _ = self.0.send((phase, position_physical.map(|value| value.round() as i32), time_ns));
+            }
+        }
+    }
+    let window = NativeWindow::new("ctk.test.mouse-trail");
+    let (sent, points) = mpsc::channel();
+    let path = [[100., 100.], [140., 220.], [180., 100.], [220., 220.], [260., 100.]].map(|point| window.screen_point(point));
+    let client = window.client_rect();
+    let drawn = path.map(|at| [at.x - client.left, at.y - client.top]);
+    window.on_shell(move |cell, _| {
+        let mut state = cell.borrow_mut();
+        let (content, bind) = ContentSinkSlot::new();
+        bind.send(Arc::new(Points(sent))).unwrap();
+        state.content = content;
+        let shared = state.shared.clone();
+        state.content.sync(&shared);
+        let [start, end] = [drawn[0], drawn[4]].map(|[x, y]| LPARAM((x | (y << 16)) as isize));
+        unsafe { SetCursorPos(path[0].x, path[0].y) }.unwrap();
+        state.handle_mouse_button(MouseButton::Primary, true, start);
+        for at in &path[1..] {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            unsafe { SetCursorPos(at.x, at.y) }.unwrap();
+        }
+        state.handle_mouse_move(end, false);
+        state.handle_mouse_button(MouseButton::Primary, false, end);
+    });
+    let points: Vec<_> = points.try_iter().collect();
+    assert_eq!(points.first().map(|point| point.0), Some(PointerPhase::Down));
+    assert_eq!(points.last().map(|point| point.0), Some(PointerPhase::Up));
+    assert!(points.iter().map(|point| point.2).is_sorted());
+    let mut through: Vec<_> = points.iter().map(|point| point.1).collect();
+    through.dedup();
+    assert_eq!(through, drawn);
 }
 
 #[test]

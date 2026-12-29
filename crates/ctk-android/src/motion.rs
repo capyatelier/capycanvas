@@ -94,12 +94,12 @@ pub(crate) fn mouse_inputs(
     held: &mut i32,
     contact: Contact,
     buttons: i32,
-    pos: [f32; 2],
+    path: &[([f32; 2], u64)],
     scale: f32,
     modifiers: KeyModifiers,
-    time_ns: u64,
     mut emit: impl FnMut(RouterInput),
 ) {
+    let Some(&(_, time_ns)) = path.last() else { return };
     let time = InputTimestamp::same(time_ns);
     match contact {
         Contact::Cancel => {
@@ -111,7 +111,10 @@ pub(crate) fn mouse_inputs(
             emit(RouterInput::PointerLeave { scale, time_ns });
         }
         _ => {
-            emit(RouterInput::PointerMove { buttons: None, position_logical: pos, scale, modifiers, time });
+            let drawn = if *held == 0 { &path[path.len() - 1..] } else { path };
+            for &(position_logical, time_ns) in drawn {
+                emit(RouterInput::PointerMove { buttons: None, position_logical, scale, modifiers, time: InputTimestamp::same(time_ns) });
+            }
             let previous = std::mem::replace(held, buttons);
             for &(bit, button) in &MOUSE_BUTTONS {
                 if (previous ^ buttons) & bit != 0 {
@@ -568,7 +571,7 @@ mod tests {
         assert_eq!(mouse_buttons(Contact::Cancel, 0x02), 0);
         let changes = |mut held: i32, next: i32| {
             let mut out = Vec::new();
-            mouse_inputs(&mut held, Contact::Move, next, [0.0, 0.0], 1.0, KeyModifiers::default(), 1, |input| {
+            mouse_inputs(&mut held, Contact::Move, next, &[([0.0, 0.0], 1)], 1.0, KeyModifiers::default(), |input| {
                 if let RouterInput::PointerButton { button, pressed, .. } = input {
                     out.push((button, pressed));
                 }
@@ -578,6 +581,22 @@ mod tests {
         };
         assert_eq!(changes(0x01, 0x03), [(MouseButton::Secondary, true)]);
         assert_eq!(changes(0x05, 0x00), [(MouseButton::Primary, false), (MouseButton::Middle, false)]);
+    }
+
+    #[test]
+    fn a_mouse_drag_passes_through_every_point_the_event_carries() {
+        let path = [([1.0, 2.0], 10), ([3.0, 4.0], 12), ([5.0, 6.0], 14)];
+        let moves = |buttons: i32, contact| {
+            let mut out = Vec::new();
+            mouse_inputs(&mut buttons.clone(), contact, buttons, &path, 1.0, KeyModifiers::default(), |input| {
+                if let RouterInput::PointerMove { position_logical, time, .. } = input {
+                    out.push((position_logical, time.event_ns));
+                }
+            });
+            out
+        };
+        assert_eq!(moves(0x01, Contact::Move), path);
+        assert_eq!(moves(0, Contact::Hover), path[2..], "hovering only needs the newest point");
     }
 
     #[test]
@@ -888,7 +907,7 @@ mod tests {
             let c = mouse_contact(action, flags, 0).expect("mouse contact");
             let b = mouse_buttons(c, raw_buttons);
             let mut content = Vec::new();
-            mouse_inputs(held, c, b, [80.0, 40.0], 1.0, mods, t, |input| {
+            mouse_inputs(held, c, b, &[([80.0, 40.0], t)], 1.0, mods, |input| {
                 router.handle(input, |act| content.push(act));
             });
             let phases: Vec<_> = ui_rx.try_iter().filter_map(|m| match m {
@@ -935,10 +954,10 @@ mod tests {
 
         let mut held = 0;
         let mods = KeyModifiers::default();
-        mouse_inputs(&mut held, Contact::Down, 0x01, [260.0, 40.0], 1.0, mods, 10, |input| {
+        mouse_inputs(&mut held, Contact::Down, 0x01, &[([260.0, 40.0], 10)], 1.0, mods, |input| {
             router.handle(input, |_| {});
         });
-        mouse_inputs(&mut held, Contact::Leave, 0, [260.0, 40.0], 1.0, mods, 20, |input| {
+        mouse_inputs(&mut held, Contact::Leave, 0, &[([260.0, 40.0], 20)], 1.0, mods, |input| {
             router.handle(input, |_| {});
         });
         assert_eq!(held, 0, "Leave clears tracked mouse buttons");
@@ -953,7 +972,7 @@ mod tests {
             let c = mouse_contact(action, 0, 0).unwrap();
             let b = mouse_buttons(c, raw_buttons);
             let pinned_snap = pin.as_ref().map(PinnedPresentation::snapshot);
-            mouse_inputs(&mut held, c, b, [80.0, 40.0], 1.0, mods, 30, |input| {
+            mouse_inputs(&mut held, c, b, &[([80.0, 40.0], 30)], 1.0, mods, |input| {
                 router.handle_pinned(input, pinned_snap, |act| content.push(act));
             });
         }
@@ -1015,7 +1034,7 @@ mod tests {
                 }
                 return out;
             }
-            mouse_inputs(&mut held_mouse, c, b, pos, 1.0, mods, t, |input| router.handle_pinned(input, pin, |a| out.push(a)));
+            mouse_inputs(&mut held_mouse, c, b, &[(pos, t)], 1.0, mods, |input| router.handle_pinned(input, pin, |a| out.push(a)));
             out
         };
 

@@ -2,7 +2,7 @@ use content_input::{
     BatchMeta, ContactNormalizer, ContentBatch, InputDevice, PenPhase, PressButton, Sample, SampleFlags, SurfaceBounds, ToolKind,
 };
 use ctk::{KeyModifiers, PointerPhase};
-use ctk_runtime::router::{ContactInput, InputTimestamp, RouterInput};
+use ctk_runtime::router::{ContactInput, InputTimestamp, MouseButtons, RouterInput};
 use ctk_runtime::shell::InWindowShell;
 use std::sync::Arc;
 
@@ -390,7 +390,7 @@ impl WebPointerNormalizer {
 
     pub(crate) fn route_touch(&mut self, input: &mut InWindowShell, event: &RawWebPointerEvent) {
         let mut time_ns = event.receipt_ns;
-        for sample in self.normalize_touch(event) {
+        for sample in self.normalize_contact(event) {
             time_ns = sample.event_ns;
             let time = InputTimestamp::new(sample.event_ns, sample.receipt_ns);
             input.touch(sample.pointer_id, sample.phase, sample.position_logical, event.scale as f32, time);
@@ -398,6 +398,12 @@ impl WebPointerNormalizer {
         if let Some(pen) = self.hover_unreported_since_touches(event) {
             input.touch_frame();
             input.route(RouterInput::ContactLeave { contact: crate::formats::pen_contact(pen), time_ns });
+        }
+    }
+
+    pub(crate) fn route_mouse_drag(&mut self, input: &mut InWindowShell, event: &RawWebPointerEvent, modifiers: KeyModifiers, buttons: MouseButtons) {
+        for sample in self.normalize_contact(event) {
+            input.mouse_move(sample.position_logical, event.scale as f32, modifiers, Some(buttons), sample.event_ns);
         }
     }
 
@@ -435,7 +441,7 @@ impl WebPointerNormalizer {
         self.touch_last_ns.retain(|&(id, _)| id != pointer_id);
     }
 
-    fn normalize_touch(&mut self, event: &RawWebPointerEvent) -> Vec<WebTouchSample> {
+    fn normalize_contact(&mut self, event: &RawWebPointerEvent) -> Vec<WebTouchSample> {
         let phase = match event.kind {
             WebPointerKind::Down => PointerPhase::Down,
             WebPointerKind::Move => PointerPhase::Move,
@@ -766,6 +772,7 @@ mod tests {
                 ctk_runtime::router::RoutedContentEvent::Contact { batch, .. } => {
                     format!("pen {} {:?}", batch.contact(), batch.samples().iter().map(|sample| sample.phase).collect::<Vec<_>>())
                 }
+                ctk_runtime::router::RoutedContentEvent::Pointer { phase, position_physical, .. } => format!("mouse {phase:?} {position_physical:?}"),
                 ctk_runtime::router::RoutedContentEvent::Touch(touches) => format!("touch {:?}", touches.iter().map(|touch| touch.phase).collect::<Vec<_>>()),
                 _ => return,
             };
@@ -831,6 +838,22 @@ mod tests {
 
     fn pen(norm: &mut WebPointerNormalizer, shell: &mut InWindowShell, kind: WebPointerKind, buttons: u16, ms: f64) {
         norm.route_pen(shell, &event(kind, 1, "pen", buttons, ms), KeyModifiers::default());
+    }
+
+    #[test]
+    fn a_mouse_drag_draws_through_every_point_the_browser_merged_into_one_event() {
+        let (mut norm, (mut shell, content, _ui)) = (pen_normalizer(), shell());
+        let at = |ms: u64| checked_event_ns(ms as f64).unwrap();
+        let mods = KeyModifiers::default();
+        shell.mouse_button(ctk::MouseButton::Primary, true, [100.0, 100.0], 2.0, mods, at(100));
+        let mut drag = event(WebPointerKind::Move, 1, "mouse", 1, 116.0);
+        drag.coalesced = [([120.0, 140.0], 104.0), ([140.0, 100.0], 110.0), ([300.0, 300.0], 116.0)]
+            .map(|(client, ms)| raw_sample(1, "mouse", client, 1, 0.5, ms)).to_vec();
+        norm.route_mouse_drag(&mut shell, &drag, mods, MouseButtons(1));
+        shell.mouse_button(ctk::MouseButton::Primary, false, [300.0, 300.0], 2.0, mods, at(120));
+        let mut drawn = content.0.lock().unwrap().clone();
+        drawn.dedup();
+        assert_eq!(drawn, ["mouse Down [200.0, 200.0]", "mouse Move [240.0, 280.0]", "mouse Move [280.0, 200.0]", "mouse Move [600.0, 600.0]", "mouse Up [600.0, 600.0]"]);
     }
 
     #[test]
@@ -921,7 +944,7 @@ mod tests {
             predicted: Vec::new(),
             receipt_ns: checked_event_ns(5021.0).unwrap(),
         };
-        let samples = norm.normalize_touch(&event);
+        let samples = norm.normalize_contact(&event);
         assert_eq!(samples.len(), 2);
         assert_eq!(samples[0].position_logical, [290.0, 200.0]);
         assert_eq!(samples[1].position_logical, [300.0, 200.0]);
@@ -980,7 +1003,7 @@ mod tests {
             predicted: Vec::new(),
             receipt_ns: receipt_down,
         };
-        let down_samples = norm.normalize_touch(&down);
+        let down_samples = norm.normalize_contact(&down);
         assert_eq!(down_samples.len(), 1);
         assert_eq!(down_samples[0].event_ns, receipt_down);
 
@@ -993,7 +1016,7 @@ mod tests {
             predicted: Vec::new(),
             receipt_ns: checked_event_ns(10_004.0).unwrap(),
         };
-        let move_samples = norm.normalize_touch(&move_backwards);
+        let move_samples = norm.normalize_contact(&move_backwards);
         assert_eq!(move_samples.len(), 1);
         assert!(move_samples[0].event_ns >= down_samples[0].event_ns);
 
@@ -1009,7 +1032,7 @@ mod tests {
             predicted: Vec::new(),
             receipt_ns: checked_event_ns(10_009.0).unwrap(),
         };
-        let mixed_samples = norm.normalize_touch(&move_mixed_coalesced);
+        let mixed_samples = norm.normalize_contact(&move_mixed_coalesced);
         assert_eq!(mixed_samples.len(), 1);
         assert_eq!(mixed_samples[0].event_ns, checked_event_ns(10_008.0).unwrap());
 
@@ -1048,7 +1071,7 @@ mod tests {
             predicted: Vec::new(),
             receipt_ns: checked_event_ns(800.0).unwrap(),
         };
-        let zero_samples = norm.normalize_touch(&zero_down);
+        let zero_samples = norm.normalize_contact(&zero_down);
         assert_eq!(zero_samples[0].event_ns, checked_event_ns(800.0).unwrap());
 
         let foreign_down = RawWebPointerEvent {
@@ -1060,7 +1083,7 @@ mod tests {
             predicted: Vec::new(),
             receipt_ns: checked_event_ns(10_000.0).unwrap(),
         };
-        let foreign_samples = norm.normalize_touch(&foreign_down);
+        let foreign_samples = norm.normalize_contact(&foreign_down);
         assert_eq!(foreign_samples[0].event_ns, checked_event_ns(10_000.0).unwrap());
     }
 
@@ -1150,8 +1173,8 @@ mod tests {
             predicted: Vec::new(),
             receipt_ns: checked_event_ns(10_510.0).unwrap(),
         };
-        let tap_down_s = norm.normalize_touch(&lagged_tap_down);
-        let tap_up_s = norm.normalize_touch(&lagged_tap_up);
+        let tap_down_s = norm.normalize_contact(&lagged_tap_down);
+        let tap_up_s = norm.normalize_contact(&lagged_tap_up);
         assert_eq!(tap_up_s[0].event_ns - tap_down_s[0].event_ns, 200_000_000);
         let (lp, taps) = dispatch_samples(tap_down_s.into_iter().chain(tap_up_s).collect());
         assert_eq!((lp, taps), (0, 1));
@@ -1177,8 +1200,8 @@ mod tests {
             predicted: Vec::new(),
             receipt_ns: checked_event_ns(10_510.0).unwrap(),
         };
-        let scroll_down_s = norm.normalize_touch(&scroll_down);
-        let scroll_move_s = norm.normalize_touch(&scroll_move);
+        let scroll_down_s = norm.normalize_contact(&scroll_down);
+        let scroll_move_s = norm.normalize_contact(&scroll_move);
         assert_eq!(scroll_move_s.len(), 2);
         assert_eq!(scroll_move_s[0].event_ns, checked_event_ns(10_150.0).unwrap());
         assert_eq!(scroll_move_s[1].event_ns, checked_event_ns(10_200.0).unwrap());
@@ -1203,8 +1226,8 @@ mod tests {
             predicted: Vec::new(),
             receipt_ns: checked_event_ns(10_501.0).unwrap(),
         };
-        let delayed_down_s = norm.normalize_touch(&delayed_down);
-        let prompt_up_s = norm.normalize_touch(&prompt_up);
+        let delayed_down_s = norm.normalize_contact(&delayed_down);
+        let prompt_up_s = norm.normalize_contact(&prompt_up);
         assert_eq!(prompt_up_s[0].event_ns - delayed_down_s[0].event_ns, 501_000_000);
         let (lp, taps) = dispatch_samples(delayed_down_s.into_iter().chain(prompt_up_s).collect());
         assert_eq!((lp, taps), (1, 0));
@@ -1227,8 +1250,8 @@ mod tests {
             predicted: Vec::new(),
             receipt_ns: checked_event_ns(20_401.0).unwrap(),
         };
-        let android_down_s = norm.normalize_touch(&android_down);
-        let android_up_s = norm.normalize_touch(&android_up);
+        let android_down_s = norm.normalize_contact(&android_down);
+        let android_up_s = norm.normalize_contact(&android_up);
         assert_eq!(android_up_s[0].event_ns - android_down_s[0].event_ns, 401_000_000);
         let (lp, taps) = dispatch_samples(android_down_s.into_iter().chain(android_up_s).collect());
         assert_eq!((lp, taps), (1, 0));

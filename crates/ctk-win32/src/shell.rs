@@ -48,11 +48,11 @@ use windows::Win32::UI::HiDpi::{
 };
 use windows::Win32::UI::Input::{GetCurrentInputMessageSource, IMDT_TOUCHPAD, INPUT_MESSAGE_SOURCE};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetDoubleClickTime, GetKeyState, ReleaseCapture, SetCapture, TME_LEAVE, TME_NONCLIENT, TRACKMOUSEEVENT,
-    TrackMouseEvent, VK_CONTROL, VK_LWIN, VK_MENU, VK_RWIN, VK_SHIFT,
+    GMMP_USE_DISPLAY_POINTS, GetDoubleClickTime, GetKeyState, GetMouseMovePointsEx, MOUSEMOVEPOINT, ReleaseCapture, SetCapture,
+    TME_LEAVE, TME_NONCLIENT, TRACKMOUSEEVENT, TrackMouseEvent, VK_CONTROL, VK_LWIN, VK_MENU, VK_RWIN, VK_SHIFT,
 };
 use windows::Win32::UI::Input::Pointer::{
-    GetPointerDevice, GetPointerFrameTouchInfo, GetPointerInfo, GetPointerPenInfoHistory, GetPointerType,
+    GetPointerDevice, GetPointerFrameTouchInfoHistory, GetPointerInfo, GetPointerPenInfoHistory, GetPointerType,
     POINTER_FLAG_CANCELED, POINTER_FLAG_DOWN, POINTER_FLAG_INCONTACT, POINTER_FLAG_INRANGE, POINTER_FLAG_UP, POINTER_FLAG_UPDATE,
     POINTER_FLAGS, POINTER_INFO, POINTER_PEN_INFO, POINTER_TOUCH_INFO,
 };
@@ -88,7 +88,7 @@ const ROUTER_TICK_TIMER_ID: usize = 1;
 
 use crate::a11y::{WM_APP_A11Y, Win32A11yHub, Win32AccessibilityBridge, Win32ShellA11y};
 use crate::clock::{
-    WaitableTimerLoopWaker, Win32Clock, pointer_timestamp, qpc_count_to_ns, qpc_now_ns, thread_cpu_ms,
+    WaitableTimerLoopWaker, Win32Clock, input_time_ns, pointer_timestamp, qpc_count_to_ns, qpc_now_ns, thread_cpu_ms,
 };
 use crate::dcomp::{DCompTree, VisualRole};
 use crate::ime::{
@@ -98,6 +98,7 @@ use crate::ime::{
     translated_text,
 };
 use crate::keys::make_key_press;
+use crate::mouse_trail::{TrailPoint, skipped_points, times_between};
 use crate::protocol::{
     ContactMove, FramelessInsets, SingleInstance, arranged_edges, dwm_window_conventions, fit_to_work_area, ZOOM_IN_CUR,
     ZOOM_OUT_CUR, decode_open_paths_payload, extract_cur_resource, normalize_pen_pressure, place_popup_logical,
@@ -848,6 +849,7 @@ struct ShellState {
     pointer_in_client: bool,
     mouse_buttons_down: u8,
     mouse_left_at: Option<POINT>,
+    mouse_trail: Option<(TrailPoint, u64)>,
     configure_serial: u32,
     cursors: Win32CursorCache,
     desired_cursor: ctk::CursorDecision,
@@ -1632,20 +1634,20 @@ impl ShellState {
     }
 
     fn handle_touch_pointer(&mut self, msg: u32, pointer_id: u32) {
-        let mut count = 0;
-        if unsafe { GetPointerFrameTouchInfo(pointer_id, &mut count, None) }.is_err() || count == 0 {
+        let (mut frames, mut pointers) = (0, 0);
+        if unsafe { GetPointerFrameTouchInfoHistory(pointer_id, &mut frames, &mut pointers, None) }.is_err() || frames * pointers == 0 {
             return;
         }
-        let mut frame = vec![POINTER_TOUCH_INFO::default(); count as usize];
-        if unsafe { GetPointerFrameTouchInfo(pointer_id, &mut count, Some(frame.as_mut_ptr())) }.is_err() {
+        let mut touches = vec![POINTER_TOUCH_INFO::default(); (frames * pointers) as usize];
+        if unsafe { GetPointerFrameTouchInfoHistory(pointer_id, &mut frames, &mut pointers, Some(touches.as_mut_ptr())) }.is_err() {
             return;
         }
-        let infos: Vec<POINTER_INFO> = frame.iter().take(count as usize).map(|touch| touch.pointerInfo).collect();
-        self.route_touch_frame(msg, pointer_id, &infos);
+        let infos: Vec<POINTER_INFO> = touches.iter().map(|touch| touch.pointerInfo).collect();
+        self.route_touch_frames(msg, pointer_id, pointers as usize, &infos);
     }
 
-    fn route_touch_frame(&mut self, msg: u32, pointer_id: u32, infos: &[POINTER_INFO]) {
-        let Some(own) = infos.iter().find(|info| info.pointerId == pointer_id) else { return };
+    fn route_touch_frames(&mut self, msg: u32, pointer_id: u32, pointers: usize, newest_first: &[POINTER_INFO]) {
+        let Some(own) = newest_first.iter().find(|info| info.pointerId == pointer_id) else { return };
         let framed = matches!(msg, WM_POINTERDOWN | WM_POINTERUPDATE | WM_POINTERUP);
         if framed && self.routed_touch_frame == Some(own.frameId) {
             return;
@@ -1653,6 +1655,13 @@ impl ShellState {
         if framed {
             self.routed_touch_frame = Some(own.frameId);
         }
+        let frames = if framed { newest_first } else { &newest_first[..pointers] };
+        for infos in frames.chunks(pointers).rev() {
+            self.route_touch_frame(msg, pointer_id, framed, infos);
+        }
+    }
+
+    fn route_touch_frame(&mut self, msg: u32, pointer_id: u32, framed: bool, infos: &[POINTER_INFO]) {
         let moving = self.contact_move.map(|drag| drag.pointer_id);
         let contacts = infos.iter()
             .filter(|info| (framed || info.pointerId == pointer_id) && moving != Some(info.pointerId))
@@ -1700,18 +1709,42 @@ impl ShellState {
             };
             *tracking = unsafe { TrackMouseEvent(&mut tme) }.is_ok();
         }
-        let pos_logical = self.client_point_logical([signed_lo_word(lparam) as f32, signed_hi_word(lparam) as f32]);
         let now = qpc_now_ns();
-        let scale = self.scale.max(0.5) as f32;
-        let modifiers = self.cached_modifiers;
         self.mouse_client_input();
+        if self.mouse_buttons_down > 0 {
+            self.follow_mouse_trail(lparam, now);
+        }
+        self.route_mouse_move(self.client_point_logical([signed_lo_word(lparam) as f32, signed_hi_word(lparam) as f32]), InputTimestamp::same(now));
+    }
+
+    fn route_mouse_move(&mut self, position_logical: [f32; 2], time: InputTimestamp) {
         self.route_input(RouterInput::PointerMove {
             buttons: None,
-            position_logical: pos_logical,
-            scale,
-            modifiers,
-            time: InputTimestamp::same(now),
+            position_logical,
+            scale: self.scale.max(0.5) as f32,
+            modifiers: self.cached_modifiers,
+            time,
         });
+    }
+
+    fn follow_mouse_trail(&mut self, lparam: LPARAM, now_ns: u64) {
+        let mut at = POINT { x: signed_lo_word(lparam), y: signed_hi_word(lparam) };
+        let _ = unsafe { ClientToScreen(self.hwnd, &mut at) };
+        let at = MOUSEMOVEPOINT { x: at.x & 0xFFFF, y: at.y & 0xFFFF, ..Default::default() };
+        let mut history = [MOUSEMOVEPOINT::default(); 64];
+        let count = unsafe { GetMouseMovePointsEx(size_of::<MOUSEMOVEPOINT>() as u32, &at, &mut history, GMMP_USE_DISPLAY_POINTS) };
+        let trail: Vec<TrailPoint> = history[..count.max(0) as usize].iter().map(|point| TrailPoint::from_history(point.x, point.y, point.time)).collect();
+        let Some(newest) = trail.first() else { return };
+        let Some((routed, routed_ns)) = self.mouse_trail.replace((*newest, now_ns)) else { return };
+        if self.mouse_buttons_down == 0 { return; }
+        let skipped = skipped_points(routed, &trail);
+        let Some(first) = skipped.first() else { return };
+        let begin_ns = routed_ns.max(input_time_ns(first.time_ms, now_ns));
+        for (point, event_ns) in skipped.iter().zip(times_between(begin_ns, now_ns, skipped.len())) {
+            let [x, y] = point.screen;
+            let position = self.client_point_logical(self.screen_to_client_phys(POINT { x, y }));
+            self.route_mouse_move(position, InputTimestamp::new(event_ns, now_ns));
+        }
     }
 
     fn mouse_capture_lost(&mut self) {
@@ -1728,6 +1761,7 @@ impl ShellState {
         let scale = self.scale.max(0.5) as f32;
         let modifiers = self.refresh_modifiers();
         self.mouse_left_at = None;
+        self.follow_mouse_trail(lparam, now);
         let mut press_grant = None;
         if pressed {
             if self.mouse_buttons_down == 0 {
@@ -1753,13 +1787,7 @@ impl ShellState {
                 self.active_win32_grants.remove(&prev);
             }
         }
-        self.route_input(RouterInput::PointerMove {
-            buttons: None,
-            position_logical: pos_logical,
-            scale,
-            modifiers,
-            time: InputTimestamp::same(now),
-        });
+        self.route_mouse_move(pos_logical, InputTimestamp::same(now));
         if pressed && button == MouseButton::Secondary {
             self.sync_content_sink();
             let sink = self.content.sink();
@@ -2441,6 +2469,7 @@ fn spawn_win32_shell_thread(
                     pointer_in_client: false,
                     mouse_buttons_down: 0,
                     mouse_left_at: None,
+                    mouse_trail: None,
                     configure_serial: 0,
                     cursors,
                     desired_cursor: ctk::CursorDecision::uniform(CursorIcon::Default),

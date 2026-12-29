@@ -962,8 +962,13 @@ impl WebShell {
     fn mouse(&mut self, kind: &str, event: &web_sys::PointerEvent) {
         let Some(position) = self.mouse_logical(event.as_ref()) else { return };
         let (scale, modifiers, time_ns) = (self.scale as f32, modifiers(self.keyboard, event), event_ns(event.time_stamp()));
+        let held = ctk_runtime::router::MouseButtons(crate::browser::held_mouse_buttons(event.buttons(), self.control_click));
         match kind {
-            "pointermove" => self.input.mouse_move(position, scale, modifiers, Some(ctk_runtime::router::MouseButtons(crate::browser::held_mouse_buttons(event.buttons(), self.control_click))), time_ns),
+            "pointermove" if event.buttons() != 0 => {
+                let drag = self.raw_pointer_event(WebPointerKind::Move, event, false, now_ns());
+                self.pointers.route_mouse_drag(&mut self.input, &drag, modifiers, held);
+            }
+            "pointermove" => self.input.mouse_move(position, scale, modifiers, Some(held), time_ns),
             "pointerdown" | "pointerup" => {
                 let pressed = kind == "pointerdown";
                 if pressed {

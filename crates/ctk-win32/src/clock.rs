@@ -54,10 +54,14 @@ mod imp {
         let event_ns = if info.PerformanceCount != 0 {
             qpc_ticks_to_ns(info.PerformanceCount, qpc_frequency())
         } else {
-            let tick_ms = unsafe { windows::Win32::System::SystemInformation::GetTickCount() };
-            super::input_millis_to_qpc_ns(info.dwTime, tick_ms, receipt_ns)
+            input_time_ns(info.dwTime, receipt_ns)
         };
         ctk_runtime::router::InputTimestamp::new(event_ns, receipt_ns)
+    }
+
+    pub(crate) fn input_time_ns(event_ms: u32, receipt_ns: u64) -> u64 {
+        let tick_ms = unsafe { windows::Win32::System::SystemInformation::GetTickCount() };
+        super::input_millis_to_qpc_ns(event_ms, tick_ms, receipt_ns)
     }
 
     fn ft_to_u64(ft: FILETIME) -> u64 {
@@ -161,7 +165,7 @@ mod imp {
 #[cfg(target_os = "windows")]
 pub use imp::{qpc_now_ns, raise_input_thread, thread_cpu_ms};
 #[cfg(target_os = "windows")]
-pub(crate) use imp::{WaitableTimerLoopWaker, pointer_timestamp, qpc_count_to_ns};
+pub(crate) use imp::{WaitableTimerLoopWaker, input_time_ns, pointer_timestamp, qpc_count_to_ns};
 
 #[cfg(not(target_os = "windows"))]
 pub fn qpc_now_ns() -> u64 {

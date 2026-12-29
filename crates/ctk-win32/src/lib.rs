@@ -3,6 +3,7 @@
 pub mod clock;
 mod ime;
 pub mod keys;
+mod mouse_trail;
 mod pen_id;
 pub mod protocol;
 mod transfer;

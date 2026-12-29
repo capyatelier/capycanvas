@@ -456,9 +456,7 @@ impl ShellState {
                     self.route_pen(&device, tool, contact, &event.samples(pointer, contact), event.predicted, modifiers, pinned_snap, event.receipt_ns);
                 }
                 Tool::Mouse => {
-                    if let Some(sample) = event.samples(pointer, contact).last() {
-                        self.route_mouse(contact, motion::mouse_buttons(contact, event.button_state()), sample, modifiers, pinned_snap);
-                    }
+                    self.route_mouse(contact, motion::mouse_buttons(contact, event.button_state()), &event.samples(pointer, contact), modifiers, pinned_snap);
                 }
                 Tool::Finger | Tool::Palm => {}
             }
@@ -547,11 +545,11 @@ impl ShellState {
         &mut self,
         contact: Contact,
         buttons: i32,
-        sample: &Sample,
+        samples: &[Sample],
         modifiers: KeyModifiers,
         pinned: Option<&Arc<ctk_runtime::state::PresentedHitSnapshot>>,
     ) {
-        let pos = self.logical(sample.position);
+        let path: Vec<_> = samples.iter().map(|sample| (self.logical(sample.position), sample.time_ns)).collect();
         let scale = self.scale() as f32;
         self.content.sync(&self.shared);
         let sink = self.content.sink();
@@ -559,10 +557,9 @@ impl ShellState {
             &mut self.mouse_buttons,
             contact,
             buttons,
-            pos,
+            &path,
             scale,
             modifiers,
-            sample.time_ns,
             |input| {
                 self.router.handle_pinned(input, pinned, |action| {
                     ctk_runtime::router::dispatch_content_action(sink, action);
