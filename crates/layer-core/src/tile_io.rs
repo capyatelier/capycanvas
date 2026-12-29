@@ -93,15 +93,16 @@ struct State {
     buffers:std::collections::BTreeMap<usize,Vec<Arc<[u8]>>>,
     pooled:u64,
     queued: Vec<Key>,
-    cold: BTreeSet<(u64,u64,Key)>,
+    cold: BTreeSet<(ColdRank,Key)>,
 }
+type ColdRank=(bool,u64,u64);
 impl State {
     fn rank(&mut self,key:Key) {
         let Some(entry)=self.entries.get_mut(&key) else {return;};
-        let order=entry.cold.take().map(|(priority,order)|{self.cold.remove(&(priority,order,key));order});
+        let order=entry.cold.take().map(|rank|{self.cold.remove(&(rank,key));rank.2});
         if !matches!(entry.phase,Phase::Cold) || entry.waiters.is_empty() {return;}
-        let (priority,order)=(entry.priority(),order.unwrap_or_else(||{self.clock+=1;self.clock}));
-        entry.cold=Some((priority,order));self.cold.insert((priority,order,key));
+        let rank=(!entry.working(),entry.priority(),order.unwrap_or_else(||{self.clock+=1;self.clock}));
+        entry.cold=Some(rank);self.cold.insert((rank,key));
     }
     fn retire(&mut self,key:&Key,retired:&mut Vec<ByteRange>) {
         let entry=self.remove(key);self.physical-=entry.bytes() as u64;
@@ -110,7 +111,7 @@ impl State {
     fn remove(&mut self,key:&Key)->Entry {
         let entry=self.entries.remove(key).unwrap();
         match &entry.phase {
-            Phase::Cold=>{if let Some((priority,order))=entry.cold {self.cold.remove(&(priority,order,*key));}},
+            Phase::Cold=>{if let Some(rank)=entry.cold {self.cold.remove(&(rank,*key));}},
             Phase::Queued=>self.queued.retain(|queued|queued!=key),
             _=>{},
         }
@@ -129,7 +130,7 @@ struct Entry {
     crc:Option<u32>,
     bounds:std::ops::RangeInclusive<usize>,
     reservation:usize,
-    cold:Option<(u64,u64)>,
+    cold:Option<ColdRank>,
     released:Arc<AtomicBool>,
 }
 impl Entry {
@@ -262,7 +263,7 @@ impl ReadCache {
         retired
     }
     fn pool_room(state:&State)->u64 {
-        state.queued.iter().chain(state.cold.iter().map(|(_,_,key)|key)).map(|key|state.entries[key].reservation as u64).fold(0,u64::saturating_add).min(BUFFER_BYTES)
+        state.queued.iter().chain(state.cold.iter().map(|(_,key)|key)).map(|key|state.entries[key].reservation as u64).fold(0,u64::saturating_add).min(BUFFER_BYTES)
     }
     fn recycle(&self,retired:Vec<ByteRange>) {
         let mut discarded=Vec::new();let mut state=self.0.state.lock().unwrap();
@@ -330,24 +331,24 @@ impl ReadCache {
         let mut retired=if expired || state.physical>self.limit(state.pinned) {self.trim(state,self.limit(state.pinned),expired)}else{Vec::new()};
         let task=loop {
             while state.queued.len()<QUEUED_READS {
-                let Some((_,_,key))=state.cold.pop_first() else {break;};
+                let Some((_,key))=state.cold.pop_first() else {break;};
                 let entry=state.entries.get_mut(&key).unwrap();entry.cold=None;entry.phase=Phase::Queued;state.queued.push(key);
             }
             if state.running.len()>=ACTIVE_READS || state.queued.is_empty() {break None;}
-            let index=(0..state.queued.len()).min_by_key(|&index| {
-                let key=state.queued[index];let entry=&state.entries[&key];
+            let cold=state.cold.first().filter(|((idle,..),_)|!idle).map(|(_,key)|key);
+            let key=*state.queued.iter().chain(cold).min_by_key(|key| {
+                let entry=&state.entries[key];
                 let sharing=state.running.iter().filter(|other|other.0==key.0).count();
                 (!entry.working(),entry.priority(),sharing,entry.used)
             }).unwrap();
-            let key=state.queued[index];
             let Some(source)=state.entries[&key].source.upgrade() else {state.retire(&key,&mut retired);continue;};
             let bytes=state.entries[&key].reservation as u64;
             let limit=if state.entries[&key].working() {self.limit(state.pinned).max(state.pinned.saturating_add(bytes))}else{self.limit(state.pinned)};
             retired.extend(self.trim(state,limit.saturating_sub(bytes),false));
             if state.physical.saturating_add(bytes)>limit {break None;}
-            state.queued.swap_remove(index);
+            state.queued.retain(|queued|*queued!=key);
             let entry=state.entries.get_mut(&key).unwrap();
-            entry.phase=Phase::Reading;let bytes=entry.bytes() as u64;
+            entry.phase=Phase::Reading;let bytes=entry.bytes() as u64;state.rank(key);
             state.physical+=bytes;state.pinned+=bytes;state.running.push(key);
             let class=buffer_class(key.2);
             let buffer=(class<=state.entries[&key].reservation).then(||retired.iter().position(|bytes|bytes.retained_bytes()==class && bytes.unique_allocation()))
@@ -454,6 +455,7 @@ impl ReadWait {
         let source=&self.source;
         let cache=&source.0.cache;let mut state=cache.0.state.lock().unwrap();
         state.entries.get_mut(&wait.key).unwrap().waiters.iter_mut().find(|waiter|waiter.id==wait.id).unwrap().wake=Some(Waker::noop().clone());
+        state.rank(wait.key);
         loop {
             match cache.ready(&mut state,wait.key,&source.0,crc)? {
                 RangeState::Ready(bytes)=>return Ok(bytes),
@@ -499,7 +501,7 @@ impl ReadWait {
             Err(error)=>Poll::Ready(Err(error)),
             Ok(RangeState::Pending)=>{
                 let wake=&mut state.entries.get_mut(&self.key).unwrap().waiters.iter_mut().find(|waiter|waiter.id==self.id).unwrap().wake;
-                if wake.as_ref().is_none_or(|wake|!wake.will_wake(waker)) {*wake=Some(waker.clone());}
+                if wake.as_ref().is_none_or(|wake|!wake.will_wake(waker)) {*wake=Some(waker.clone());state.rank(self.key);}
                 cache.publish(&state);drop(state);cache.schedule();Poll::Pending
             },
         }
@@ -816,7 +818,7 @@ mod tests {
         use std::collections::HashSet;
         let (cold,queued,expected_cold,expected_queued,actual,expected)={
             let state=cache.0.state.lock().unwrap();
-            let cold=state.cold.iter().map(|&(_,_,key)|key).collect::<Vec<_>>();let queued=state.queued.clone();
+            let cold=state.cold.iter().map(|&(_,key)|key).collect::<Vec<_>>();let queued=state.queued.clone();
             let expected_cold=state.entries.iter().filter(|(_,entry)|matches!(entry.phase,Phase::Cold)&&!entry.waiters.is_empty()).map(|(&key,_)|key).collect::<HashSet<_>>();
             let expected_queued=state.entries.iter().filter(|(_,entry)|matches!(entry.phase,Phase::Queued)).map(|(&key,_)|key).collect::<HashSet<_>>();
             let physical=state.entries.values().map(|entry|entry.bytes() as u64).sum::<u64>()+state.pooled;
@@ -1100,6 +1102,30 @@ mod tests {
         reader.finish(17);cache.drive_inner();
         assert_eq!(reader.requests.lock().unwrap().back().unwrap().0,128);
         drop(waits);
+    }
+    #[test]
+    fn reads_with_a_waiting_consumer_pass_a_full_queue_that_waits_for_memory() {
+        let (budget,cache,reader,source)=setup();let _other=allowance(&budget,64);
+        assert!(matches!(source.poll(0,64).unwrap(),RangeState::Pending));cache.drive_inner();reader.finish(17);
+        let RangeState::Ready(held)=source.poll(0,64).unwrap() else {panic!("completed input")};
+        let registered=(1..=QUEUED_READS as u64+1).map(|index|source.wait(index*64,64).unwrap()).collect::<Vec<_>>();
+        cache.drive_inner();
+        assert_eq!(cache.0.state.lock().unwrap().queued.len(),QUEUED_READS);assert!(reader.requests.lock().unwrap().is_empty());
+        let mut waiting=std::pin::pin!(source.wait(64*64,64).unwrap());
+        assert!(std::future::Future::poll(waiting.as_mut(),&mut Context::from_waker(Waker::noop())).is_pending());
+        cache.drive_inner();assert_queue_indexes(&cache);
+        assert_eq!(reader.requests.lock().unwrap().front().map(|request|request.0),Some(64*64));reader.finish(19);
+        #[cfg(not(target_arch="wasm32"))]
+        {
+            struct Immediate;
+            impl RangeReader for Immediate {
+                fn read(&self,_:u64,length:usize,_:Option<u32>,done:ReadCompletion) {done.complete(Ok(vec![23;length].into()));}
+            }
+            let (send,receive)=std::sync::mpsc::channel();let source=cache.source(64,Arc::new(Immediate));
+            std::thread::spawn(move ||send.send(source.wait_on_worker(0,64).map(|bytes|bytes.to_vec())));
+            assert_eq!(receive.recv_timeout(std::time::Duration::from_secs(10)).expect("a blocked worker reads its own range").unwrap(),[23;64]);
+        }
+        assert_queue_indexes(&cache);drop((held,registered));
     }
     #[test]
     fn ready_range_polls_and_lease_drops_do_not_wake_read_workers() {
