@@ -209,6 +209,8 @@ try {
     Start-Sleep -Seconds 2
 
     [CtkMotion]::Maximize($window)
+    Focus-CtkWindow $app
+    New-CtkDrawing $app
     Start-Sleep -Seconds 3
     Save-CtkScreen (Join-Path $Out 'maximized.png')
     $client = [CtkMotion]::Client($window)
