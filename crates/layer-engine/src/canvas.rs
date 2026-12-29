@@ -1925,6 +1925,30 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
     pub fn has_pending_input(&self) -> bool {
         !self.input.is_empty()
     }
+    pub fn has_pending_stroke(&self) -> bool {
+        if self.pending_up.is_some() {
+            return true;
+        }
+        let mut open = self.active_stroke.is_some();
+        let mut commits = false;
+        self.input.for_each(|event| {
+            if event.flags.contains(SampleFlags::CORRECTION)
+                || event.flags.contains(SampleFlags::PREDICTED)
+            {
+                return;
+            }
+            match event.phase {
+                PenPhase::Down => open = true,
+                PenPhase::Up if open => {
+                    commits = true;
+                    open = false;
+                }
+                PenPhase::Cancel => open = false,
+                _ => {}
+            }
+        });
+        commits || open
+    }
 
     pub fn set_layer_opacity(&mut self, id: layer_core::authored::OccurrenceHandle, opacity: f32) -> Result<(), DocumentError> {
         let mut occurrence = self.document().artwork.occurrences.get(id)
@@ -2594,6 +2618,9 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
     }
 
     fn navigate(&mut self, redo: bool) -> Result<bool, DocumentError> {
+        if self.has_active_stroke() {
+            return Err(DocumentError::InvalidLayerOperation("Finish the stroke first"));
+        }
         self.clear_liquify_preview();
         self.require_renderer_color(self.history_color(redo))?;
         if self.wet.history_waits_for_refresh() {
@@ -20118,5 +20145,52 @@ mod tests {
                 assert_eq!(run(true), run(false), "{name} moves_first={moves_first}: committed dabs match control");
             }
         }
+    }
+
+    #[test]
+    fn has_pending_stroke_tracks_whether_running_or_queued_input_can_still_commit() {
+        let (mut input, mut canvas) = engine("Pending stroke", 64, 64);
+        assert!(!canvas.has_pending_stroke());
+
+        input.push(event(1, PenPhase::Hover, 16.)).unwrap();
+        assert!(canvas.has_pending_input() && !canvas.has_pending_stroke());
+        canvas.render_frame().unwrap();
+
+        input.push(event(2, PenPhase::Down, 16.)).unwrap();
+        assert!(canvas.has_pending_stroke());
+        input.push(event(3, PenPhase::Cancel, 16.)).unwrap();
+        assert!(canvas.has_pending_input() && !canvas.has_pending_stroke());
+        canvas.render_frame().unwrap();
+        assert_eq!(canvas.metrics().committed_strokes, 0);
+
+        input.push(event(4, PenPhase::Down, 16.)).unwrap();
+        canvas.render_frame().unwrap();
+        assert!(canvas.has_active_stroke() && canvas.has_pending_stroke());
+        input.push(event(5, PenPhase::Cancel, 16.)).unwrap();
+        assert!(canvas.has_active_stroke() && !canvas.has_pending_stroke());
+        canvas.render_frame().unwrap();
+        assert_eq!(canvas.metrics().committed_strokes, 0);
+
+        input.push(event(6, PenPhase::Down, 16.)).unwrap();
+        input.push(event(7, PenPhase::Move, 24.)).unwrap();
+        input.push(event(8, PenPhase::Up, 32.)).unwrap();
+        input.push(event(9, PenPhase::Down, 40.)).unwrap();
+        input.push(event(10, PenPhase::Cancel, 40.)).unwrap();
+        assert!(canvas.has_pending_stroke());
+        while canvas.has_pending_input() {
+            canvas.render_frame().unwrap();
+        }
+        assert_eq!(canvas.metrics().committed_strokes, 1);
+        assert!(!canvas.has_pending_stroke());
+
+        let estimated = SampleFlags(SampleFlags::PRIMARY.0 | SampleFlags::ESTIMATED.0);
+        input.push(PenEvent { flags: estimated, ..event(11, PenPhase::Down, 16.) }).unwrap();
+        canvas.render_frame_at(1_000_000_000).unwrap();
+        input.push(PenEvent { flags: estimated, ..event(12, PenPhase::Up, 24.) }).unwrap();
+        canvas.render_frame_at(1_016_000_000).unwrap();
+        assert!(canvas.pending_up.is_some() && canvas.has_pending_stroke());
+        input.push(event(13, PenPhase::Down, 32.)).unwrap();
+        input.push(event(14, PenPhase::Cancel, 32.)).unwrap();
+        assert!(canvas.has_pending_stroke());
     }
 }

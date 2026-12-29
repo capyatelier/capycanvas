@@ -828,3 +828,65 @@ fn a_current_published_wash_starts_the_next_contact_in_its_first_frame() {
     assert!(engine.has_active_stroke());
     assert_eq!(root(&engine, target), capture);
 }
+
+#[test]
+fn cancelling_a_submitted_watercolor_stroke_waits_for_cancel_before_navigation_and_keeps_dry_roots() {
+    for rewind_capable in [false, true] {
+        let (mut input, mut engine) = engine("Cancel wet before navigate", 64, 64);
+        if rewind_capable {
+            engine.backend_mut().wet.restores = Some(Vec::new());
+        }
+        engine.render_frame().unwrap();
+        let target = engine.document().working.target.unwrap();
+        let empty = root(&engine, target);
+        wet_stroke(&mut input, &mut engine, 1);
+        let dry_stroke = root(&engine, target);
+        assert!(!engine.is_wet());
+
+        engine.set_brush(default_brush(DefaultBrushPreset::WetWatercolor)).unwrap();
+        input.push(event(10, PenPhase::Down, 16.)).unwrap();
+        engine.render_frame().unwrap();
+        assert!(engine.has_active_stroke() && engine.is_wet());
+
+        input.push(event(11, PenPhase::Cancel, 16.)).unwrap();
+        assert_eq!(engine.undo(), Err(DocumentError::InvalidLayerOperation("Finish the stroke first")), "rewind_capable={rewind_capable}");
+        engine.render_frame().unwrap();
+        assert_eq!(engine.backend().restored_rasters, [(target, dry_stroke)], "rewind_capable={rewind_capable}");
+        if rewind_capable {
+            assert!(engine.is_wet(), "rewind_capable waits for restore receipt");
+            engine.backend_mut().wet.restores.as_mut().unwrap().push(layer_render::WetRestore {
+                target,
+                revision: dry_stroke,
+                wash: Ok(None),
+            });
+            engine.render_frame().unwrap();
+        }
+        assert!(!engine.is_wet(), "cancelled wet stroke on dry layer leaves no wash: rewind_capable={rewind_capable}");
+        assert!(engine.backend().ended.is_empty(), "no wet handoff needed for cancelled stroke: rewind_capable={rewind_capable}");
+        assert!(engine.undo().unwrap(), "rewind_capable={rewind_capable}");
+        assert_eq!(root(&engine, target), empty);
+        if rewind_capable {
+            engine.render_frame().unwrap();
+            engine.backend_mut().wet.restores.as_mut().unwrap().push(layer_render::WetRestore {
+                target,
+                revision: empty,
+                wash: Ok(None),
+            });
+            engine.render_frame().unwrap();
+        }
+        assert!(engine.redo().unwrap(), "rewind_capable={rewind_capable}");
+        assert_eq!(root(&engine, target), dry_stroke, "prior dry raster survives cancel + undo + redo: rewind_capable={rewind_capable}");
+    }
+
+    let (mut input, mut engine, _target) = watercolor_engine("Cancel second wet stroke");
+    wet_stroke(&mut input, &mut engine, 1);
+    assert!(engine.is_wet());
+    for (sequence, phase, x) in [(10, PenPhase::Down, 8.), (11, PenPhase::Move, 20.)] {
+        input.push(event(sequence, phase, x)).unwrap();
+        engine.render_frame().unwrap();
+    }
+    assert!(engine.has_active_stroke());
+    input.push(event(12, PenPhase::Cancel, 20.)).unwrap();
+    engine.render_frame().unwrap();
+    assert!(engine.is_wet(), "cancelling a second wet stroke preserves the earlier committed wash");
+}

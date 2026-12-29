@@ -181,6 +181,17 @@ impl WetTargets {
         for strokes in self.sent.values_mut() { strokes.retain(|sent| *sent != stroke); }
         self.sent.retain(|_, strokes| !strokes.is_empty());
     }
+    pub(super) fn cancelled(&mut self, target: SourceTarget, stroke: StrokeId) {
+        if let Some(strokes) = self.sent.get_mut(&target) {
+            strokes.retain(|sent| *sent != stroke);
+            if strokes.is_empty() { self.sent.remove(&target); }
+        }
+        if !self.sent.contains_key(&target) {
+            self.contexts.remove(&target);
+            self.freezes.remove(&target);
+            if !self.rewind_capable { self.ended.insert(target); }
+        }
+    }
     fn targets(&self) -> BTreeSet<SourceTarget> {
         self.restoring.keys().chain(self.sent.keys()).copied().chain(self.reported.keys().copied().filter(|target| !self.ended.contains(target))).collect()
     }
@@ -432,6 +443,7 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
         if let Some(active) = self.active_stroke.as_ref().filter(|active| active.wet_submitted) {
             self.restore_rasters.retain(|(target, _)| *target != active.target);
             self.wet.expect_restore(active.target, active.before.identity());
+            self.wet.cancelled(active.target, active.id);
             self.restore_rasters.push((active.target, active.before.clone()));
         }
     }

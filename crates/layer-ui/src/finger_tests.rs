@@ -1082,3 +1082,123 @@ fn canvas_finger_hold_settles_up_to_two_slops_opens_at_three_quarters_and_ignore
         assert_eq!(past.state.camera.view() != cam0, mode == FingerDrawing::MoveCanvas, "{mode:?}: 20 pt drag pans in MoveCanvas");
     }
 }
+
+#[derive(Clone, Copy, Debug)]
+enum TapTiming {
+    NoFrame,
+    FrameAfterFirst,
+    FrameAfterAll,
+}
+
+fn tap_fingers(s: &mut UiSession<Recorder>, base_id: u64, count: u64, start_ms: u64, timing: TapTiming) {
+    for i in 0..count {
+        finger_sample(s, base_id + i, ContactPhase::Down, [300. + i as f32 * 80., 400.], start_ms + i * 10);
+        if i == 0 && matches!(timing, TapTiming::FrameAfterFirst) {
+            let t = 1_000_000_000 + (start_ms + 5) * 1_000_000;
+            s.frame(t, t).unwrap();
+            assert!(s.engine.has_active_stroke(), "count={count} timing={timing:?}");
+        }
+    }
+    assert!(s.finger.withdrawn, "count={count} timing={timing:?}");
+    if matches!(timing, TapTiming::FrameAfterAll) {
+        finger_frames(s, start_ms + count * 10 + 10);
+    }
+    for i in 0..count {
+        finger_sample(s, base_id + i, ContactPhase::Up, [300. + i as f32 * 80., 400.], start_ms + 60 + i * 10);
+    }
+    finger_frames(s, start_ms + 110);
+}
+
+fn queue_finished_stroke(s: &mut UiSession<Recorder>, use_pen: bool, start_ms: u64) {
+    let samples = [(ContactPhase::Down, 500., 0), (ContactPhase::Move, 560., 10), (ContactPhase::Up, 620., 20)];
+    for (seq, (phase, x, dt)) in samples.into_iter().enumerate() {
+        if use_pen {
+            let time_ns = 1_000_000_000 + (start_ms + dt) * 1_000_000;
+            assert!(s.input(pointer_input(99, phase, PointerKind::Pen, PointerButton::Primary, [x, 260.], time_ns)).unwrap().paint);
+            s.pen(PenEvent {
+                device_id: 99,
+                sequence: seq as u64 + 1,
+                timestamp_ns: time_ns,
+                surface_position: Point { x, y: 260. },
+                tool: ToolKind::Pen,
+                phase: pen_phase(phase),
+                ..event(s, seq as u64 + 1, pen_phase(phase), 1.)
+            });
+        } else {
+            assert!(finger_sample(s, 99, phase, [x, 260.], start_ms + dt).paint || phase != ContactPhase::Down);
+        }
+    }
+}
+
+#[test]
+fn quick_multi_finger_taps_undo_redo_and_ignore_empty_history_with_or_without_a_frame() {
+    for timing in [TapTiming::FrameAfterAll, TapTiming::NoFrame, TapTiming::FrameAfterFirst] {
+        let mut empty = finger_session();
+        let blank = empty.engine.document().clone();
+        tap_fingers(&mut empty, 1, 2, 10, timing);
+        assert_eq!((empty.engine.undo_len(), empty.engine.redo_len()), (0, 0), "empty 2-tap timing={timing:?}");
+        tap_fingers(&mut empty, 10, 3, 200, timing);
+        assert_eq!((empty.engine.undo_len(), empty.engine.redo_len()), (0, 0), "empty 3-tap timing={timing:?}");
+        assert_live_artwork_eq(empty.engine.document(), &blank);
+
+        for preset in [DefaultBrushPreset::Pencil, DefaultBrushPreset::Paintbrush, DefaultBrushPreset::WetWatercolor] {
+            let mut s = painted_session();
+            s.state.settings.finger_drawing = FingerDrawing::On;
+            s.select_brush(preset as u32).unwrap();
+            let before = s.engine.document().clone();
+            let target = before.working.target.unwrap();
+            let before_raster = before.target_raster(target).unwrap().identity();
+            tap_fingers(&mut s, 1, 2, 10, timing);
+            assert_eq!((s.engine.undo_len(), s.engine.redo_len()), (0, 1), "undo preset={preset:?} timing={timing:?}");
+            assert!(!s.engine.has_active_stroke() && !s.engine.has_pending_input(), "undo settled preset={preset:?} timing={timing:?}");
+            let undone = s.engine.document().clone();
+            let undone_raster = undone.target_raster(target).unwrap().identity();
+            assert!(undone.target_raster(target).unwrap().is_empty(), "undo clears stroke preset={preset:?} timing={timing:?}");
+            assert_eq!(
+                s.renderer_mut().restored_rasters.last().copied(),
+                Some((target, undone_raster)),
+                "undo renderer picture must match undone document preset={preset:?} timing={timing:?}"
+            );
+            tap_fingers(&mut s, 10, 3, 200, timing);
+            assert_eq!((s.engine.undo_len(), s.engine.redo_len()), (1, 0), "redo preset={preset:?} timing={timing:?}");
+            assert!(!s.engine.has_active_stroke() && !s.engine.has_pending_input(), "redo settled preset={preset:?} timing={timing:?}");
+            assert_eq!(s.engine.document().target_raster(target).unwrap().identity(), before_raster,
+                "redo raster preset={preset:?} timing={timing:?}");
+            assert_live_artwork_eq(s.engine.document(), &before);
+            assert_eq!(
+                s.renderer_mut().restored_rasters.last().copied(),
+                Some((target, before_raster)),
+                "redo renderer picture must match redone document preset={preset:?} timing={timing:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn finished_queued_stroke_before_multi_finger_tap_blocks_redo_and_is_undone_first() {
+    for use_pen in [false, true] {
+        let mut undo_s = painted_session();
+        undo_s.state.settings.finger_drawing = FingerDrawing::On;
+        let after_first = undo_s.engine.document().clone();
+        queue_finished_stroke(&mut undo_s, use_pen, 10);
+        tap_fingers(&mut undo_s, 10, 2, 40, TapTiming::NoFrame);
+        assert_eq!((undo_s.engine.undo_len(), undo_s.engine.redo_len()), (1, 1), "use_pen={use_pen}: Undo must take back the queued new stroke");
+        assert_live_artwork_eq(undo_s.engine.document(), &after_first);
+
+        let mut redo_s = painted_session();
+        redo_s.state.settings.finger_drawing = FingerDrawing::On;
+        let first_doc = redo_s.engine.document().clone();
+        invoke(&mut redo_s, CommandId::Undo);
+        assert_eq!((redo_s.engine.undo_len(), redo_s.engine.redo_len()), (0, 1));
+        queue_finished_stroke(&mut redo_s, use_pen, 10);
+        tap_fingers(&mut redo_s, 10, 3, 40, TapTiming::NoFrame);
+        assert_eq!((redo_s.engine.undo_len(), redo_s.engine.redo_len()), (1, 0), "use_pen={use_pen}: Redo must stay off while new stroke is queued");
+        assert_eq!(redo_s.engine.metrics().committed_strokes, 2, "use_pen={use_pen}");
+        let target = redo_s.engine.document().working.target.unwrap();
+        assert_ne!(
+            redo_s.engine.document().target_raster(target).unwrap().identity(),
+            first_doc.target_raster(target).unwrap().identity(),
+            "use_pen={use_pen}: canvas must hold the new stroke, not the redone first stroke"
+        );
+    }
+}

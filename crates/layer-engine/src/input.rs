@@ -363,6 +363,14 @@ impl<T> InputConsumer<T> {
         let slots = inner.slots();
         inner.read_chunk(slots).ok().and_then(|chunk| { let (first, second) = chunk.as_slices(); first.iter().chain(second).find(|item| found(item)).copied() })
     }
+    pub fn for_each(&self, mut visit: impl FnMut(&T)) {
+        let mut inner = self.inner.borrow_mut();
+        let slots = inner.slots();
+        if let Ok(chunk) = inner.read_chunk(slots) {
+            let (first, second) = chunk.as_slices();
+            first.iter().chain(second).for_each(&mut visit);
+        }
+    }
 }
 
 const PREDICTED_POINTS: usize = 32;

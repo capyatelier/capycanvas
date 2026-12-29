@@ -753,7 +753,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         let tracked = pending.or(recent);
         let pending_count = usize::from(pending.is_some());
         let publishing = self.painted_selections.busy() || self.region_tools.publishing_edit();
-        let extra_undo = usize::from(publishing || self.engine.has_pending_input());
+        let extra_undo = usize::from(publishing || self.engine.has_pending_stroke());
         let base_undo = self
             .engine
             .undo_len()
@@ -831,8 +831,8 @@ impl<R: CanvasRenderer> UiSession<R> {
             || (workspace && self.stroke_lifecycle() == StrokeLifecycle::Committing)
             || (self.engine.raster_backing_pending() && !held_actions::selects_tool(action) && !configures_brush(action)
                 && !(configures_transform(action) && self.files.pending.is_none() && !self.region_tools.publishing_edit()))
-            || ((self.engine.has_pending_input() || self.engine.has_active_stroke())
-                && !self.finger.withdrawn && !held_actions::selects_tool(action) && !configures_brush(action))
+            || ((self.engine.has_pending_stroke() || self.engine.has_active_stroke())
+                && !held_actions::selects_tool(action) && !configures_brush(action))
             || (history && self.engine.history_waits_for_wet())
             || (self.engine.live_edit_settle_pending() && detaches_live_edit(action, self.edit_last_stroke.enabled))
             || (self.file_boundary_pending() && !held_actions::selects_tool(action) && !configures_brush(action))
