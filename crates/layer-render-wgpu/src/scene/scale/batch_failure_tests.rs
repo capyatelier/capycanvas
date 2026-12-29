@@ -72,7 +72,10 @@ fn shared_ready_encode_error_discards_jobs_before_any_unit_state_commits() {
         unit.pages.push(write);
         unit.updates.push((target,1));
         unit.motion=Some(crate::scene::vectors::MotionImage {
-            key:(owners[0],crate::scene::vectors::Moving(Arc::new(BTreeSet::new())),0,[0;2],layer_core::Affine64::default().0.map(f64::to_bits),None,None),
+            key: crate::scene::vectors::MotionImageKey {
+                owner: owners[0], items: crate::scene::vectors::Moving(Arc::new(BTreeSet::new())),
+                layer: layer_core::authored::vector::VectorObject::default(), level: 0, offset: [0; 2], edit: None, rebuilt: None,
+            },
             window:page_rect([page,0]).into(),image:Image::new(&r,plan,"staged unit motion"),revision:0,
         });
         assert!(scene.jobs_ready(&r,start));

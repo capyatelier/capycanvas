@@ -714,7 +714,7 @@ fn crossing_a_level_with_selected_paths_prepares_a_few_pages_a_frame_and_keeps_t
     submit_ready(&mut r, FramePacket { view: at(1.), ..packet(editor.document().scene(), extent) });
     r.set_vector_selection(Some(&layer_core::authored::VectorItemSelection { layer, items: items.clone() }));
     submit_ready(&mut r, FramePacket { view: at(1.), composite_all: false, ..packet(editor.document().scene(), extent) });
-    let texture = |r: &WgpuRasterizer| r.scene.as_ref().unwrap().vectors.motion.as_ref().map(|motion| (motion.image.texture.clone(), motion.key.2));
+    let texture = |r: &WgpuRasterizer| r.scene.as_ref().unwrap().vectors.motion.as_ref().map(|motion| (motion.image.texture.clone(), motion.key.level));
     let (prepared, level) = texture(&r).expect("selecting prepares the moving image");
     let mut frames = 0;
     loop {
@@ -5345,4 +5345,215 @@ fn balloon_all_bodies_tails_and_panel_cut_render_cleanly() {
     assert!((px_out[0] - bg[0]).abs() < 0.02, "outside panel cut must show background {bg:?}, got {px_out:?}");
     assert!(px_in[0] > 0.95 && px_in[1] > 0.95, "inside panel cut must show white fill, got {px_in:?}");
     assert!(px_edge[0] > bg[0] - 0.05, "panel cut edge must not draw a dark stroke, got {px_edge:?}");
+}
+
+#[test]
+fn edited_selection_drag_previews_current_content_not_stale_image() {
+    use layer_core::authored::text::{BalloonBodyKind, BalloonRecipe, Frame, Operand, Padding, Region};
+    let extent = [512u32, 450u32];
+    let full_view = layer_render::ViewState { width_px: 512, height_px: 450, document_to_surface: [1., 0., 0., 1., 0., 0.] };
+    let half_view = layer_render::ViewState { width_px: 256, height_px: 225, document_to_surface: [0.5, 0., 0., 0.5, 0., 0.] };
+    let around = |center: [f64; 2], degrees: f64, scale: f64| {
+        let (sin, cos) = degrees.to_radians().sin_cos();
+        let [a, b, c, d] = [cos * scale, sin * scale, -sin * scale, cos * scale];
+        layer_core::authored::Affine64([a, b, c, d, center[0] - a * center[0] - c * center[1], center[1] - b * center[0] - d * center[1]])
+    };
+    let place = |x: f64, y: f64| layer_core::authored::Affine64([1., 0., 0., 1., x, y]);
+    let differing = |a: &[f32], b: &[f32]| a.iter().zip(b).filter(|(x, y)| (*x - *y).abs() > 0.15).count();
+    let new_presenter = |r: &WgpuRasterizer| {
+        crate::present::ViewportPresenter::for_surface(r, wgpu::TextureFormat::Rgba8UnormSrgb, crate::SdrSurfaceColor::Srgb).unwrap()
+    };
+    let shown = |r: &WgpuRasterizer, presenter: &mut crate::present::ViewportPresenter, view: layer_render::ViewState, split: bool| -> Vec<f32> {
+        if !split { return display(r).into_iter().flatten().collect(); }
+        let (tex, target) = crate::create_target(r.device(), [view.width_px, view.height_px], wgpu::TextureFormat::Rgba8UnormSrgb, "motion preview");
+        pollster::block_on(presenter.prepare(r)).unwrap();
+        presenter.present(r, &target, view, [1.; 4]).unwrap();
+        crate::layer_tests::page_bytes(r, &tex).into_iter().map(|v| f32::from(v) / 255.).collect()
+    };
+    let mut fresh = WgpuRasterizer::new_native_headless(Default::default()).unwrap();
+    let mut fresh_presenter = new_presenter(&fresh);
+    let (mut ref_editor, ref_layer) = document(extent, Vec::new());
+    let mut fresh_shown = |doc: &layer_core::Document, layer: OccurrenceHandle, view: layer_render::ViewState, split: bool| {
+        let obj = doc.scene().vector_layer(layer).unwrap().clone();
+        ref_editor.perform(ref_editor.document().vector_object_edit(ref_layer, obj).unwrap()).unwrap();
+        let mut occ = ref_editor.document().scene().occurrence(ref_layer).unwrap().clone();
+        occ.opacity = doc.scene().occurrence(layer).unwrap().opacity;
+        ref_editor.perform(layer_core::Edit::Occurrence(layer_core::RecordChange::replace(&ref_editor.document().artwork.occurrences, ref_layer, Some(occ)).unwrap())).unwrap();
+        submit_ready(&mut fresh, FramePacket { view, ..packet(ref_editor.document().scene(), extent) });
+        shown(&fresh, &mut fresh_presenter, view, split)
+    };
+    let mut check_drags = |r: &mut WgpuRasterizer, presenter: &mut crate::present::ViewportPresenter, editor: &layer_core::Editor, layer: OccurrenceHandle, items: &Arc<std::collections::BTreeSet<ItemId>>, view: layer_render::ViewState, split: bool, label: &str| {
+        submit_ready(r, FramePacket { view, composite_all: false, ..packet(editor.document().scene(), extent) });
+        let bounds = editor.document().scene().vector_layer(layer).unwrap().items_bounds(items).unwrap();
+        let center = [(bounds[0] + bounds[2]) * 0.5, (bounds[1] + bounds[3]) * 0.5];
+        let resting = fresh_shown(editor.document(), layer, view, split);
+        for (kind, transform) in [("move", translation([48., -30.])), ("scale", around(center, 0., 1.25)), ("turn", around(center, 25., 1.0))] {
+            r.set_vector_motion(Some(layer_render::VectorMotion { owner: layer, items: items.clone(), transform }));
+            submit_ready(r, FramePacket { view, composite_all: false, ..packet(editor.document().scene(), extent) });
+            assert_eq!(r.display_motion().is_some(), split, "{label} {kind}: route");
+            let actual = shown(r, presenter, view, split);
+            let moved = committed(editor, layer, items, transform);
+            let expected = fresh_shown(moved.document(), layer, view, split);
+            let (error, moved_by) = (differing(&actual, &expected), differing(&resting, &expected));
+            assert!(moved_by > 200 && error * 10 < moved_by, "{label} {kind}: preview differs from committed ({error} vs {moved_by})");
+        }
+        r.set_vector_motion(None);
+        submit_ready(r, FramePacket { view, composite_all: false, ..packet(editor.document().scene(), extent) });
+    };
+    let commit = |editor: &mut layer_core::Editor, layer: OccurrenceHandle, object: VectorObject| {
+        let edit = editor.document().vector_object_edit(layer, object).unwrap();
+        editor.perform(edit).unwrap();
+    };
+    let neighbor_toggle = |editor: &mut layer_core::Editor, layer: OccurrenceHandle, neighbor: ItemId, rgba: [f32; 4]| {
+        let object = editor.document().scene().vector_layer(layer).unwrap().clone();
+        let Record::Path(path) = shape(neighbor.0, [20., 20., 95., 95.], rgba) else { unreachable!() };
+        commit(editor, layer, object.replace_paths(&[path]).unwrap());
+    };
+    let distort_box = |object: &VectorObject, tid: ItemId| {
+        let [x0, y0, x1, y1] = object.text_room(tid).unwrap();
+        let (w, h) = (x1 - x0, y1 - y0);
+        object.distort_text(tid, Some([[x0, y0], [x1, y0 + h * 0.25], [x1 + w * 0.15, y1 + h * 0.2], [x0 - w * 0.1, y1 - h * 0.1]])).unwrap()
+    };
+    let revs = |r: &WgpuRasterizer| r.scene.as_ref().map_or(0, |s| s.vectors.motion_revision);
+
+    for (route, opacity) in [("presented", 1f32), ("composed", 0.85f32)] {
+        let split = opacity == 1.;
+        let (story, frame, result) = block_letter(70., [0.9, 0.15, 0.1, 1.]);
+        let base = VectorObject::from_records(vec![shape(90, [20., 20., 95., 95.], [0.2, 0.3, 0.8, 1.])]);
+        let (object, tid) = base.with_text(&story, &frame, &result, &[], place(180., 160.)).unwrap();
+        let (mut editor, layer) = document(extent, Vec::new());
+        commit(&mut editor, layer, object);
+        let mut occ = editor.document().scene().occurrence(layer).unwrap().clone();
+        occ.opacity = opacity;
+        editor.perform(layer_core::Edit::Occurrence(layer_core::RecordChange::replace(&editor.document().artwork.occurrences, layer, Some(occ)).unwrap())).unwrap();
+        let items = Arc::new(std::collections::BTreeSet::from([tid]));
+        let mut r = WgpuRasterizer::new_native_headless(editor.document().composition().color).unwrap();
+        let mut p = new_presenter(&r);
+        r.set_vector_selection(Some(&layer_core::authored::VectorItemSelection { layer, items: items.clone() }));
+        check_drags(&mut r, &mut p, &editor, layer, &items, full_view, split, &format!("text/{route}/initial"));
+        let cur = editor.document().scene().vector_layer(layer).unwrap().clone();
+        commit(&mut editor, layer, cur.transform_items(&items, around([215., 195.], 0., 1.8), true).unwrap());
+        check_drags(&mut r, &mut p, &editor, layer, &items, full_view, split, &format!("text/{route}/scale"));
+        let cur = editor.document().scene().vector_layer(layer).unwrap().clone();
+        if split {
+            let before_drag = revs(&r);
+            for step in 1..=5 {
+                let bent = cur.bend_text(tid, Some((1, false, 0.09 * f64::from(step)))).unwrap();
+                commit(&mut editor, layer, bent);
+                r.submit(FramePacket { view: full_view, composite_all: false, ..packet(editor.document().scene(), extent) }).unwrap();
+                r.wait_idle().unwrap();
+            }
+            assert_eq!(revs(&r) - before_drag, 0, "continuous bend steps defer speculative motion preparation");
+            submit_ready(&mut r, FramePacket { view: full_view, composite_all: false, ..packet(editor.document().scene(), extent) });
+            assert_eq!(revs(&r) - before_drag, 1, "resting after bend prepares the moving image once");
+        } else {
+            commit(&mut editor, layer, cur.bend_text(tid, Some((1, false, 0.45))).unwrap());
+        }
+        check_drags(&mut r, &mut p, &editor, layer, &items, full_view, split, &format!("text/{route}/bend"));
+        let cur = editor.document().scene().vector_layer(layer).unwrap().clone();
+        commit(&mut editor, layer, distort_box(&cur, tid));
+        check_drags(&mut r, &mut p, &editor, layer, &items, full_view, split, &format!("text/{route}/distort"));
+        let cur = editor.document().scene().vector_layer(layer).unwrap().clone();
+        let (cs, cf, cr) = block_letter(70., [0.1, 0.85, 0.2, 1.]);
+        commit(&mut editor, layer, cur.replace_text(tid, &cs, &cf, &cr, &[], place(180., 160.)).unwrap());
+        check_drags(&mut r, &mut p, &editor, layer, &items, full_view, split, &format!("text/{route}/color"));
+        let cur = editor.document().scene().vector_layer(layer).unwrap().clone();
+        let (fs, ff, fr) = block_letter(130., [0.1, 0.85, 0.2, 1.]);
+        commit(&mut editor, layer, cur.replace_text(tid, &fs, &ff, &fr, &[], place(180., 160.)).unwrap());
+        check_drags(&mut r, &mut p, &editor, layer, &items, full_view, split, &format!("text/{route}/font-size"));
+        editor.undo().unwrap();
+        check_drags(&mut r, &mut p, &editor, layer, &items, full_view, split, &format!("text/{route}/undo"));
+        editor.redo().unwrap();
+        check_drags(&mut r, &mut p, &editor, layer, &items, full_view, split, &format!("text/{route}/redo"));
+        neighbor_toggle(&mut editor, layer, ItemId(90), [0.95, 0.8, 0.1, 1.]);
+        check_drags(&mut r, &mut p, &editor, layer, &items, full_view, split, &format!("text/{route}/other-item"));
+        submit_ready(&mut r, FramePacket { view: half_view, composite_all: false, ..packet(editor.document().scene(), extent) });
+        let cur = editor.document().scene().vector_layer(layer).unwrap().clone();
+        commit(&mut editor, layer, cur.bend_text(tid, Some((1, false, -0.45))).unwrap());
+        check_drags(&mut r, &mut p, &editor, layer, &items, half_view, split, &format!("text/{route}/zoom-change"));
+    }
+
+    let (mut editor, layer) = document(extent, vec![shape(1, [170., 150., 260., 220.], [0.9, 0.2, 0.15, 1.]), shape(90, [20., 20., 95., 95.], [0.2, 0.3, 0.8, 1.])]);
+    let items = Arc::new(std::collections::BTreeSet::from([ItemId(1)]));
+    let mut r = WgpuRasterizer::new_native_headless(editor.document().composition().color).unwrap();
+    let mut p = new_presenter(&r);
+    r.set_vector_selection(Some(&layer_core::authored::VectorItemSelection { layer, items: items.clone() }));
+    check_drags(&mut r, &mut p, &editor, layer, &items, full_view, true, "shape/initial");
+    let cur = editor.document().scene().vector_layer(layer).unwrap().clone();
+    commit(&mut editor, layer, cur.transform_items(&items, around([215., 185.], 0., 1.8), true).unwrap());
+    check_drags(&mut r, &mut p, &editor, layer, &items, full_view, true, "shape/scale");
+    let cur = editor.document().scene().vector_layer(layer).unwrap().clone();
+    let Record::Path(recolored) = shape(1, [150., 130., 310., 250.], [0.1, 0.8, 0.25, 1.]) else { unreachable!() };
+    commit(&mut editor, layer, cur.replace_paths(&[recolored]).unwrap());
+    check_drags(&mut r, &mut p, &editor, layer, &items, full_view, true, "shape/color");
+    editor.undo().unwrap();
+    check_drags(&mut r, &mut p, &editor, layer, &items, full_view, true, "shape/undo");
+    editor.redo().unwrap();
+    check_drags(&mut r, &mut p, &editor, layer, &items, full_view, true, "shape/redo");
+    neighbor_toggle(&mut editor, layer, ItemId(90), [0.95, 0.8, 0.1, 1.]);
+    check_drags(&mut r, &mut p, &editor, layer, &items, full_view, true, "shape/other-item");
+    submit_ready(&mut r, FramePacket { view: half_view, composite_all: false, ..packet(editor.document().scene(), extent) });
+    let cur = editor.document().scene().vector_layer(layer).unwrap().clone();
+    commit(&mut editor, layer, cur.transform_items(&items, around([230., 190.], 0., 0.75), true).unwrap());
+    check_drags(&mut r, &mut p, &editor, layer, &items, half_view, true, "shape/zoom-change");
+
+    let balloon_style = |rgba: [f32; 4]| Arc::new(Style::new(vec![
+        PaintEntry::Fill(Fill { paint: paint(rgba), unknown: None }),
+        PaintEntry::Stroke(Stroke::new(paint([0.05, 0.05, 0.08, 1.]), 4.)),
+    ]));
+    let linked_frame = Frame::area(vec![Region { operands: Box::from([Operand::Linked { link: 0, part_key: 1 }]), padding: Padding::Disk(8.) }]);
+    let recipe = BalloonRecipe::single(BalloonBodyKind::Ellipse, [140., 120., 200., 130.], 0., None).unwrap();
+    let (bs, _, br) = block_letter(55., [0.9, 0.15, 0.1, 1.]);
+    let base = VectorObject::from_records(vec![shape(90, [20., 20., 95., 95.], [0.2, 0.3, 0.8, 1.])]);
+    let (object, bid, tid) = base.with_balloon_and_text(recipe, balloon_style([1., 0.88, 0.68, 1.]), &bs, &linked_frame, &br, &[], place(210., 155.)).unwrap();
+    let (mut editor, layer) = document(extent, Vec::new());
+    commit(&mut editor, layer, object);
+    let items = Arc::new(std::collections::BTreeSet::from([bid, tid]));
+    let mut r = WgpuRasterizer::new_native_headless(editor.document().composition().color).unwrap();
+    let mut p = new_presenter(&r);
+    r.set_vector_selection(Some(&layer_core::authored::VectorItemSelection { layer, items: items.clone() }));
+    check_drags(&mut r, &mut p, &editor, layer, &items, full_view, true, "balloon/initial");
+    let cur = editor.document().scene().vector_layer(layer).unwrap().clone();
+    commit(&mut editor, layer, cur.transform_items(&items, around([240., 185.], 0., 1.4), true).unwrap());
+    check_drags(&mut r, &mut p, &editor, layer, &items, full_view, true, "balloon/scale");
+    let cur = editor.document().scene().vector_layer(layer).unwrap().clone();
+    commit(&mut editor, layer, cur.bend_text(tid, Some((1, false, 0.45))).unwrap());
+    check_drags(&mut r, &mut p, &editor, layer, &items, full_view, true, "balloon/bend");
+    let cur = editor.document().scene().vector_layer(layer).unwrap().clone();
+    commit(&mut editor, layer, distort_box(&cur, tid));
+    check_drags(&mut r, &mut p, &editor, layer, &items, full_view, true, "balloon/distort");
+    let cur = editor.document().scene().vector_layer(layer).unwrap().clone();
+    let mut bpath = cur.path_item(bid).unwrap().clone();
+    bpath.style = balloon_style([0.25, 0.75, 0.45, 1.]);
+    let (cs, _, cr) = block_letter(55., [0.1, 0.2, 0.9, 1.]);
+    let cur = cur.replace_paths(&[bpath]).unwrap();
+    commit(&mut editor, layer, cur.replace_text(tid, &cs, &linked_frame, &cr, &[], place(210., 155.)).unwrap());
+    check_drags(&mut r, &mut p, &editor, layer, &items, full_view, true, "balloon/color");
+    let cur = editor.document().scene().vector_layer(layer).unwrap().clone();
+    let (fs, _, fr) = block_letter(105., [0.1, 0.2, 0.9, 1.]);
+    commit(&mut editor, layer, cur.replace_text(tid, &fs, &linked_frame, &fr, &[], place(185., 135.)).unwrap());
+    check_drags(&mut r, &mut p, &editor, layer, &items, full_view, true, "balloon/font-size");
+    editor.undo().unwrap();
+    check_drags(&mut r, &mut p, &editor, layer, &items, full_view, true, "balloon/undo");
+    editor.redo().unwrap();
+    check_drags(&mut r, &mut p, &editor, layer, &items, full_view, true, "balloon/redo");
+    neighbor_toggle(&mut editor, layer, ItemId(90), [0.95, 0.8, 0.1, 1.]);
+    check_drags(&mut r, &mut p, &editor, layer, &items, full_view, true, "balloon/other-item");
+    submit_ready(&mut r, FramePacket { view: half_view, composite_all: false, ..packet(editor.document().scene(), extent) });
+    let cur = editor.document().scene().vector_layer(layer).unwrap().clone();
+    commit(&mut editor, layer, cur.bend_text(tid, Some((1, false, -0.45))).unwrap());
+    check_drags(&mut r, &mut p, &editor, layer, &items, half_view, true, "balloon/zoom-change");
+    let cur = editor.document().scene().vector_layer(layer).unwrap().clone();
+    commit(&mut editor, layer, cur.bend_text(tid, Some((1, false, 0.35))).unwrap());
+    r.submit(FramePacket { view: half_view, composite_all: false, ..packet(editor.document().scene(), extent) }).unwrap();
+    r.wait_idle().unwrap();
+    let immediate = translation([40., -24.]);
+    r.set_vector_motion(Some(layer_render::VectorMotion { owner: layer, items: items.clone(), transform: immediate }));
+    submit_ready(&mut r, FramePacket { view: half_view, composite_all: false, ..packet(editor.document().scene(), extent) });
+    let actual = shown(&r, &mut p, half_view, true);
+    let resting = fresh_shown(editor.document(), layer, half_view, true);
+    let moved = committed(&editor, layer, &items, immediate);
+    let expected = fresh_shown(moved.document(), layer, half_view, true);
+    let (error, moved_by) = (differing(&actual, &expected), differing(&resting, &expected));
+    assert!(moved_by > 200 && error * 10 < moved_by, "balloon/immediate-drag: preview differs from committed ({error} vs {moved_by})");
 }

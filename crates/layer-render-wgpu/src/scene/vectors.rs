@@ -863,7 +863,29 @@ pub(super) fn edit_damage(before: &VectorObject, after: &VectorObject) -> Vec<[f
 }
 
 type RebuiltMotionKey = (VectorHandle, i32, [u64; 2], [i32; 4]);
-type MotionImageKey = (OccurrenceHandle, Moving, i32, [i64; 2], [u64; 6], Option<MotionEdit>, Option<[u64; 6]>);
+
+#[derive(Clone, Debug)]
+pub(crate) struct MotionImageKey {
+    pub(crate) owner: OccurrenceHandle,
+    pub(crate) items: Moving,
+    pub(crate) layer: VectorObject,
+    pub(crate) level: i32,
+    pub(crate) offset: [i64; 2],
+    pub(crate) edit: Option<MotionEdit>,
+    pub(crate) rebuilt: Option<[u64; 6]>,
+}
+impl PartialEq for MotionImageKey {
+    fn eq(&self, other: &Self) -> bool { self.level == other.level && self.same_content(other) }
+}
+impl MotionImageKey {
+    pub(crate) fn matches_content(&self, owner: OccurrenceHandle, items: &Arc<BTreeSet<ItemId>>, layer: &VectorObject, offset: [i64; 2], edit: Option<&MotionEdit>, rebuilt: Option<[u64; 6]>) -> bool {
+        self.owner == owner && Arc::ptr_eq(&self.items.0, items) && self.layer.same_root(layer)
+            && self.offset == offset && self.edit.as_ref() == edit && self.rebuilt == rebuilt
+    }
+    fn same_content(&self, other: &Self) -> bool {
+        self.matches_content(other.owner, &other.items.0, &other.layer, other.offset, other.edit.as_ref(), other.rebuilt)
+    }
+}
 
 #[derive(Default)]
 pub(super) struct Vectors {
@@ -1632,9 +1654,9 @@ impl Scene {
         self.vectors.trim();
         crate::performance_trace::counter(c"Capy vector paths derived", self.vectors.derived_paths());
     }
-    pub(crate) fn presented_motion(&self, motion: &layer_render::VectorMotion, rebuild: bool) -> Option<(&wgpu::TextureView, DocRect, i32, [u32; 2], u64)> {
-        let expected_rebuild = rebuild.then(|| motion.transform.0.map(f64::to_bits));
-        let image = self.vectors.motion.as_ref().filter(|m| m.key.0 == motion.owner && Arc::ptr_eq(&m.key.1.0, &motion.items) && m.key.6 == expected_rebuild)?;
+    pub(crate) fn presented_motion(&self, motion: &layer_render::VectorMotion, layer: &VectorObject, offset: [i64; 2], edit: Option<&MotionEdit>, rebuild: bool) -> Option<(&wgpu::TextureView, DocRect, i32, [u32; 2], u64)> {
+        let rebuilt = rebuild.then(|| motion.transform.0.map(f64::to_bits));
+        let image = self.vectors.motion.as_ref().filter(|m| m.key.matches_content(motion.owner, &motion.items, layer, offset, edit, rebuilt))?;
         Some((&image.image.view, image.window, image.image.plan.level, [image.image.texture.width(), image.image.texture.height()], image.revision))
     }
     pub(super) fn prepare_presented_motion(&mut self, r: &mut WgpuRasterizer, packet: FramePacket<'_>, encoder: &mut crate::submission::CommandEncoder) -> Result<(), GpuRasterError> {
@@ -1646,8 +1668,10 @@ impl Scene {
             if r.vector_motion_drawn.is_none() { self.vectors.release_motion(); }
             return Ok(());
         };
+        let Some(layer) = packet.scene.vector_layer(owner).cloned() else { return Ok(()); };
+        let offset = packet.scene.occurrence_offset64(owner).map(|v| v as i64);
         let needs_rebuild = if active_transform.is_some() { r.vector_motion_rebuilt.is_some() } else { motion_needs_rebuild(packet.scene, owner, &items.0, None) };
-        let rebuilt_transform = needs_rebuild.then(|| active_transform.unwrap_or_default().0.map(f64::to_bits));
+        let rebuilt = needs_rebuild.then(|| active_transform.unwrap_or_default().0.map(f64::to_bits));
         let extent = packet.document_extent;
         let area = bounds.in_frame(extent);
         let display = r.scale_display.as_ref().map_or(0, |cache| cache.plan.level);
@@ -1655,13 +1679,20 @@ impl Scene {
             let texels = if level >= 0 { area.area() >> (2 * level) } else { area.area().checked_shl(2 * (-level) as u32).unwrap_or(u64::MAX) };
             texels <= MOTION_PIXELS
         }).unwrap_or(display_mips::MAX_LEVEL as i32);
-        let transform = packet.scene.vector_layer(owner).map_or_else(Affine64::default, VectorObject::transform);
-        let key = (owner, items, level, packet.scene.occurrence_offset64(owner).map(|v| v as i64), transform.0.map(f64::to_bits), edit.clone(), rebuilt_transform);
+        let key = MotionImageKey { owner, items, layer, level, offset, edit: edit.clone(), rebuilt };
         if self.vectors.motion.as_ref().is_some_and(|m| m.key == key) || area.is_empty() { return Ok(()); }
+        if active_transform.is_none() && r.artwork_frame.as_ref().is_some_and(|frame| {
+            let prev = frame.scene.view();
+            !prev.vector_layer(owner).is_some_and(|old| old.same_root(&key.layer))
+                || prev.occurrence_offset64(owner).map(|v| v as i64) != offset
+        }) {
+            self.vectors.deferred = true;
+            return Ok(());
+        }
         let palette = Self::vector_palette(r, packet);
         let plan = display_mips::Plan::window(extent, level, DocRect::from(area).aligned(display_mips::doc_align(level)).in_frame(extent));
-        let shown = self.vectors.motion.as_ref().is_some_and(|m| m.key.0 == key.0 && m.key.1 == key.1 && m.key.3 == key.3 && m.key.4 == key.4 && m.key.5 == key.5 && m.key.6 == key.6);
-        if !needs_rebuild && shown && !self.vectors.motion_ready(packet.scene, owner, &key.1.0, plan.doc_bounds.min, level, plan.size, extent, palette) {
+        let shown = self.vectors.motion.as_ref().is_some_and(|m| m.key.same_content(&key));
+        if !needs_rebuild && shown && !self.vectors.motion_ready(packet.scene, owner, &key.items.0, plan.doc_bounds.min, level, plan.size, extent, palette) {
             self.vectors.deferred = true;
             return Ok(());
         }
@@ -1669,7 +1700,7 @@ impl Scene {
         let batch = match (&r.vector_motion_rebuilt, &edit) {
             (Some(rebuilt), edit) => self.vectors.rebuilt_motion_batch(rebuilt, edited_paths(edit.as_ref()), packet.scene, owner, plan.doc_bounds.min, level, plan.size, extent, palette),
             (None, Some(edit)) => self.vectors.replacement_batch(edit.paths(), packet.scene, owner, plan.doc_bounds.min, level, plan.size, extent, palette),
-            (None, None) => self.vectors.motion_batch(packet.scene, owner, &key.1.0, plan.doc_bounds.min, level, plan.size, extent, palette),
+            (None, None) => self.vectors.motion_batch(packet.scene, owner, &key.items.0, plan.doc_bounds.min, level, plan.size, extent, palette),
         };
         r.encode_clear(encoder, &image.view, "vector motion");
         if batch.tile_count() > 0 {

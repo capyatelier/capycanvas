@@ -1187,7 +1187,7 @@ pub struct WgpuRasterizer {
     edited_layer: Option<layer_render::EditedLayer>,
     vector_motion_edit_drawn: Option<scene::MotionEdit>,
     vector_motion_split: Option<scene::MotionSplit>,
-    vector_motion_layer: Option<layer_core::authored::vector::VectorObject>,
+    vector_motion_layer: Option<(layer_core::authored::vector::VectorObject, [i64; 2])>,
     vector_motion_rebuilt: Option<scene::RebuiltMotion>,
     vector_selection: Option<layer_core::authored::VectorItemSelection>,
     pivot: Option<layer_core::OccurrenceHandle>,
@@ -2001,9 +2001,10 @@ impl WgpuRasterizer {
     }
     pub(crate) fn display_motion(&self)->Option<([&wgpu::TextureView;2],[f32;24],DocRect,u64)> {
         let (motion, _) = self.vector_motion_drawn.as_ref().filter(|_| self.vector_motion_split.is_some())?;
+        let (layer, offset) = self.vector_motion_layer.as_ref()?;
         let (_, moved) = self.vector_motion_moved()?;
         let region = self.vector_motion_region(self.document_extent)?;
-        let (view, window, level, size, revision) = self.scene.as_ref()?.presented_motion(motion, self.vector_motion_rebuilt.is_some())?;
+        let (view, window, level, size, revision) = self.scene.as_ref()?.presented_motion(motion, layer, *offset, self.vector_motion_edit_drawn.as_ref(), self.vector_motion_rebuilt.is_some())?;
         let (above, plan) = self.scale_display.as_ref()?.motion_above(region)?;
         let [x, y] = window.min.map(|v| v as f32);
         let [w, h] = size.map(|v| v as f32);
@@ -5249,12 +5250,16 @@ impl WgpuRasterizer {
             self.vector_preview_drawn = self.vector_preview.clone();
         }
         let requested = self.requested_motion();
-        let motion_changed = requested != self.drawn_motion();
+        let requested_layer = requested.as_ref().and_then(|(motion, _)| {
+            Some((packet.scene.vector_layer(motion.owner)?, packet.scene.occurrence_offset64(motion.owner).map(|v| v as i64)))
+        });
+        let same_layer = requested_layer.zip(self.vector_motion_layer.as_ref())
+            .is_some_and(|((layer, at), (old, old_at))| layer.same_root(old) && at == *old_at);
+        let motion_changed = requested != self.drawn_motion() || (requested.is_some() && !same_layer);
         if motion_changed {
             let (motion, edit) = requested.map_or((None, None), |(motion, edit)| (Some(motion), edit));
             let same = |a: &layer_render::VectorMotion, owner: OccurrenceHandle, items: &Arc<std::collections::BTreeSet<layer_core::authored::vector::ItemId>>| a.owner == owner && Arc::ptr_eq(&a.items, items);
-            let layer = motion.as_ref().and_then(|motion| packet.scene.vector_layer(motion.owner));
-            let same_layer = layer.zip(self.vector_motion_layer.as_ref()).is_some_and(|(layer, old)| layer.same_root(old));
+            let layer = requested_layer.map(|(layer, _)| layer);
             let continued = |motion: &layer_render::VectorMotion| self.vector_motion_drawn.as_ref().filter(|(old, _)| same_layer && same(old, motion.owner, &motion.items));
             let ids = |edit: &Option<scene::MotionEdit>| edit.as_ref().map(|edit| edit.paths().iter().map(|path| path.id).collect::<Vec<_>>());
             let same_paths = ids(&edit) == ids(&self.vector_motion_edit_drawn);
@@ -5267,7 +5272,11 @@ impl WgpuRasterizer {
                 let bounds = match &rebuilt {
                     Some(rebuilt) => rebuilt.bounds(packet.scene, motion.owner, edit.as_ref()),
                     None => continued(motion).map(|(_, bounds)| *bounds)
-                        .or_else(|| self.vector_prepared.as_ref().filter(|((_, (owner, items), _), ..)| same(motion, *owner, &items.0)).map(|((_, _, bounds), ..)| *bounds))
+                        .or_else(|| self.vector_prepared.as_ref().filter(|((_, (owner, items), _), root, at)| {
+                            same(motion, *owner, &items.0)
+                                && layer.is_some_and(|layer| root.same_root(layer))
+                                && *at == packet.scene.occurrence_offset64(motion.owner)
+                        }).map(|((_, _, bounds), ..)| *bounds))
                         .unwrap_or_else(|| scene::motion_bounds(packet.scene, motion.owner, &motion.items))
                         .union(edit.as_ref().map_or(DocRect::default(), |edit| scene::replaced_bounds(packet.scene, motion.owner, edit.paths()))),
                 };
@@ -5286,7 +5295,7 @@ impl WgpuRasterizer {
             self.vector_motion_drawn = drawn;
             self.vector_motion_edit_drawn = edit;
             self.vector_motion_split = split;
-            self.vector_motion_layer = layer.cloned();
+            self.vector_motion_layer = requested_layer.map(|(layer, at)| (layer.clone(), at));
             self.vector_motion_rebuilt = rebuilt;
         }
         let prepared = self.vector_selection.as_ref().filter(|_| self.vector_motion_drawn.is_none())

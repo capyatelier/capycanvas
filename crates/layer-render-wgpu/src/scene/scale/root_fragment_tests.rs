@@ -169,7 +169,15 @@ fn ready_motion_units_keep_the_current_image_out_of_the_spare_slot() {
     let mut vectors=crate::scene::vectors::Vectors::default();
     let plan=display_mips::Plan::at(doc.composition().size,0);
     let first=vectors.motion_image(&r,plan);let second=vectors.motion_image(&r,plan);
-    let key=(doc.scene().order()[0],crate::scene::vectors::Moving(Arc::new(BTreeSet::new())),0,[0;2],layer_core::Affine64::default().0.map(f64::to_bits),None,None);
+    let key = crate::scene::vectors::MotionImageKey {
+        owner: doc.scene().order()[0],
+        items: crate::scene::vectors::Moving(Arc::new(BTreeSet::new())),
+        layer: layer_core::authored::vector::VectorObject::default(),
+        level: 0,
+        offset: [0; 2],
+        edit: None,
+        rebuilt: None,
+    };
     vectors.replace_motion(crate::scene::vectors::MotionImage {key:key.clone(),window:plan.doc_bounds,image:first,revision:0});
     vectors.replace_motion(crate::scene::vectors::MotionImage {key,window:plan.doc_bounds,image:second,revision:0});
     let next=vectors.motion_image(&r,plan);

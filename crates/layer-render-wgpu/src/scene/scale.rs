@@ -2339,9 +2339,12 @@ impl Evaluator<'_> {
             let plan = target.plan;
             return Ok(Value::Image { view: target.view, slot: target.slot, opacity: 1., plan, preview: None, encode: false });
         }
-        let transform = self.packet.scene.vector_layer(owner).map_or_else(layer_core::authored::Affine64::default, layer_core::authored::vector::VectorObject::transform);
-        let rebuilt_transform = needs_rebuild.then(|| motion.transform.0.map(f64::to_bits));
-        let key = (owner, super::vectors::Moving(motion.items.clone()), level, self.packet.scene.occurrence_offset64(owner).map(|v| v as i64), transform.0.map(f64::to_bits), edit.clone(), rebuilt_transform);
+        let Some(layer) = self.packet.scene.vector_layer(owner).cloned() else { return self.materialize(Value::Color([0.; 4]), output); };
+        let rebuilt = needs_rebuild.then(|| motion.transform.0.map(f64::to_bits));
+        let key = super::vectors::MotionImageKey {
+            owner, items: super::vectors::Moving(motion.items.clone()), layer, level,
+            offset: self.packet.scene.occurrence_offset64(owner).map(|v| v as i64), edit: edit.clone(), rebuilt,
+        };
         let source = self.unit.motion.iter().chain(self.previous_motion).chain(self.scene.vectors.motion.iter())
             .find(|image| image.key == key && image.window.intersect(needed) == needed)
             .map(|image| (image.image.view.clone(), image.window.min));
