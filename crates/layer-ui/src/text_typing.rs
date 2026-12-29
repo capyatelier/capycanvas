@@ -1,6 +1,6 @@
 use super::*;
 use super::{filter_trial::ScenePreviewOwner, text_convert::{PathsJob, PathsReply, TextToPaths}, text_layout_queue::{EditLayoutJob, EditLayoutReply, TextChange, TextEditMode}, text_letters::EditableTextItem, text_look::{self, TextLook, TextNow}, text_path::cut_off, text_waiting::{SetTexts, UnsetLayer, WaitingTexts, set_texts}, text_words::{TextMove, TextSpan, Words, text_name}, transform_frame::translation};
-use layer_core::{Edit, Point, Revision, authored::{Affine64, Image, text::{CharStyle, Frame, BoxSizing, ParagraphStyle, ResultMode, Story, TextRange, TextResult, TextState, WritingMode}, text_edits::StoryClip, vector::{Cap, ItemId, Join, Record, TextPlane, VectorObject, origin_shift}}};
+use layer_core::{Edit, Point, Revision, authored::{Affine64, Image, text::{CharStyle, Frame, FrameKind, BoxSizing, ParagraphStyle, ResultMode, Story, TextRange, TextResult, TextState, WritingMode}, text_edits::StoryClip, vector::{Cap, ItemId, Join, Record, TextPlane, VectorObject, origin_shift}}};
 use layer_render::CursorSegment;
 use crate::{font_files::LibraryFonts, font_replacements::replaced_fonts, fonts::{FontGroup, FontPick, FontShelf, FontWords}};
 use layer_text::{AutoBlockAdjustment, Candidates, CaretPos, ComposeInput, Composer, EditMap, FaceKey, FontSource, Load, Outcome, Proposal, ProposalMedia, Query, SelectionRange, Work};
@@ -13,6 +13,15 @@ mod canvas;
 mod reading;
 
 pub use reading::ReadingFieldView;
+
+pub(super) struct TypingCutTarget {
+    pub(super) layer: Option<OccurrenceHandle>,
+    pub(super) frame: Arc<Frame>,
+    pub(super) links: Vec<ItemId>,
+    pub(super) box_rect: Option<[f64; 4]>,
+    pub(super) plane: TextPlane,
+    pub(super) vertical: bool,
+}
 
 const PAUSE: Duration = Duration::from_secs(1);
 const DROP_RECOVERY: Duration = Duration::from_millis(200);
@@ -711,32 +720,26 @@ impl<R: CanvasRenderer> UiSession<R> {
         let cut = visit.shown.as_ref().and_then(|shown| Some((shown.laid.result.as_ref()?, shown.laid.words.text()))).is_some_and(|(result, words)| cut_off(result, words));
         Some((visit.frame.clone(), self.typing_plane()?, cut))
     }
-    pub(super) fn typing_area_cut(&self) -> Option<(OccurrenceHandle, ItemId, u64, bool)> {
+    pub(super) fn typing_cut_target(&self) -> Option<TypingCutTarget> {
         let visit = self.typing.visit.as_ref()?;
-        if visit.frame.kind != layer_core::authored::text::FrameKind::Area {
-            return None;
-        }
         let laid = &visit.shown.as_ref()?.laid;
-        let result = laid.result.as_ref()?;
-        if !cut_off(result, laid.words.text()) {
-            return None;
-        }
+        if !matches!(laid.frame.kind, FrameKind::Area | FrameKind::Box) { return None; }
+        if !cut_off(laid.result.as_ref()?, laid.words.text()) { return None; }
         let vertical = visit.words.story.writing.unwrap_or(WritingMode::HorizontalTb) != WritingMode::HorizontalTb;
-        if let Some(bv) = visit.balloon {
-            return Some((bv.layer, bv.path_id, bv.body_key, vertical));
-        }
-        let place = visit.place?;
-        let object = self.engine.document().scene().vector_layer(place.layer)?;
-        let text = object.text_item(place.item)?;
-        let (pid, key) = visit
-            .frame
-            .linked_operands()
-            .filter(|&(_, _, in_reg)| in_reg)
-            .filter_map(|(link, part_key, _)| {
-                usize::try_from(link).ok().and_then(|i| text.links.get(i).copied()).map(|pid| (pid, part_key))
-            })
-            .last()?;
-        Some((place.layer, pid, key, vertical))
+        let (layer, links) = if let Some(place) = visit.place {
+            let links = self.engine.document().scene().vector_layer(place.layer)
+                .and_then(|o| o.text_item(place.item))
+                .map(|t| t.links.to_vec())
+                .unwrap_or_default();
+            (Some(place.layer), links)
+        } else {
+            (visit.balloon.map(|bv| bv.layer), visit.balloon.map(|bv| vec![bv.path_id]).unwrap_or_default())
+        };
+        let box_rect = (laid.frame.kind == FrameKind::Box).then(|| {
+            let [x0, y0, x1, y1] = visit.shown_bounds(laid, true);
+            [x0, y0, x1 - x0, y1 - y0]
+        });
+        Some(TypingCutTarget { layer, frame: laid.frame.clone(), links, box_rect, plane: self.typing_plane()?, vertical })
     }
     fn shown_laid(&self) -> Option<&Arc<Laid>> {
         let preview = self.typing.reading.as_ref().and_then(|draft| draft.preview_laid.as_ref());

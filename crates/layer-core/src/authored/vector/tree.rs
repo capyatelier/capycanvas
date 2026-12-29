@@ -600,9 +600,13 @@ impl VectorObject {
     pub fn has_tree_or_text(&self) -> bool { self.chunks().iter().any(|c| c.nesting.has_group || c.summary().newer_required) }
     pub fn has_groups(&self) -> bool { self.chunks().iter().any(|c| c.nesting.has_group) }
 
+    pub fn texts(&self) -> impl Iterator<Item = &TextItem> {
+        self.chunks().iter().filter(|c| c.summary().has_texts).flat_map(|c| c.records().iter()).filter_map(Record::text)
+    }
+
     pub fn texts_to_lay_out(&self, before: &Self) -> Vec<ItemId> {
         if !self.has_links() { return Vec::new(); }
-        self.records().filter_map(|(_, r)| r.text()).filter(|text| before.text_item(text.id)
+        self.texts().filter(|text| before.text_item(text.id)
             .is_some_and(|old| !same_frozen_slot(before.slots().get(old.result_slot), self.slots().get(text.result_slot)))).map(|text| text.id).collect()
     }
 

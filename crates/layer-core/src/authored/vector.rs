@@ -780,7 +780,7 @@ impl Record {
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
-pub struct ChunkSummary { pub bounds: Option<[f64; 4]>, pub paths: u32, pub anchors: u64, pub opaque: u32, pub next_item: u64, pub newer_required: bool, pub has_text_links: bool, pub has_unset_texts: bool, pub has_protected: bool, pub max_slot: Option<u64> }
+pub struct ChunkSummary { pub bounds: Option<[f64; 4]>, pub paths: u32, pub anchors: u64, pub opaque: u32, pub next_item: u64, pub newer_required: bool, pub has_texts: bool, pub has_text_links: bool, pub has_unset_texts: bool, pub has_protected: bool, pub max_slot: Option<u64> }
 impl ChunkSummary {
     fn of(records: &[Record]) -> Self {
         let mut summary = Self::default();
@@ -798,6 +798,7 @@ impl ChunkSummary {
                 }
                 Record::Text(text) => {
                     summary.newer_required = true;
+                    summary.has_texts = true;
                     summary.has_text_links |= !text.links.is_empty();
                     summary.has_unset_texts |= text.is_unset();
                     summary.has_protected |= text.state.is_settled();

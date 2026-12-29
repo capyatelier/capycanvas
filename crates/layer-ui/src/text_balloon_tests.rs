@@ -3113,3 +3113,261 @@ fn a_refused_balloon_edit_says_so_and_leaves_the_drawing_as_it_was() {
         assert_eq!(s.engine.undo_len(), steps + 1);
     }
 }
+
+#[test]
+fn cut_words_plus_shows_inside_edge_clear_of_handles_for_every_text_kind() {
+    use super::text_layout_queue::TextEditMode;
+    use layer_core::authored::{
+        Affine64,
+        text::{BoxSizing, CharStyle, FontDescriptor, Frame, FrameKind, Operand, Padding, ParagraphStyle, Region, Story, WritingMode},
+        vector::{FillRule, PathGeometry},
+    };
+    use layer_render::CursorSegment;
+
+    let long_words = "alpha beta gamma delta epsilon zeta eta theta iota kappa lambda mu nu xi omicron pi rho sigma tau upsilon phi chi psi omega extra overflow words here";
+    let plain_story = |writing: WritingMode| {
+        Story::plain(
+            long_words,
+            FontDescriptor { families: ["Comic Neue".into()].into(), ..Default::default() },
+            CharStyle { size: Some(24.0), ..CharStyle::new(0) },
+            ParagraphStyle::default(),
+            writing,
+        ).unwrap()
+    };
+    let result_of = |t: &layer_core::authored::text::TextItem| match t.state() {
+        TextState::Editable { result: Some(r), .. } => r.clone(),
+        _ => panic!("expected laid-out editable text"),
+    };
+    let find_pluses = |segs: &[CursorSegment]| -> Vec<[f32; 2]> {
+        let arms: Vec<([f32; 2], [f32; 2])> = segs.iter().filter(|s| s.marker == 1.0).filter_map(|s| {
+            let dx = s.to[0] - s.from[0];
+            let dy = s.to[1] - s.from[1];
+            let len = dx.hypot(dy);
+            ((len - 8.0).abs() < 1.5).then_some(([(s.from[0] + s.to[0]) * 0.5, (s.from[1] + s.to[1]) * 0.5], [dx / len, dy / len]))
+        }).collect();
+        let mut used = vec![false; arms.len()];
+        let mut centers = Vec::new();
+        for i in 0..arms.len() {
+            if used[i] { continue; }
+            for j in (i + 1)..arms.len() {
+                if used[j] { continue; }
+                let d = (arms[i].0[0] - arms[j].0[0]).hypot(arms[i].0[1] - arms[j].0[1]);
+                let dot = (arms[i].1[0] * arms[j].1[0] + arms[i].1[1] * arms[j].1[1]).abs();
+                if d < 0.75 && dot < 0.35 {
+                    used[i] = true;
+                    used[j] = true;
+                    centers.push(arms[i].0);
+                    break;
+                }
+            }
+        }
+        centers
+    };
+    let inspect = |s: &UiSession<Recorder>, label: &str, expected: usize| -> Vec<[f32; 2]> {
+        let mut all = Vec::new();
+        s.append_layer_overlay(&mut all);
+        let pluses = find_pluses(&all);
+        assert_eq!(pluses.len(), expected, "{label}: expected {expected} plus(es), got {pluses:?}");
+        let handles: Vec<[f32; 2]> = all.iter()
+            .filter(|seg| seg.marker == 2.0 || seg.marker == 5.0)
+            .map(|seg| [(seg.from[0] + seg.to[0]) * 0.5, (seg.from[1] + seg.to[1]) * 0.5])
+            .collect();
+        for &p in &pluses {
+            for &h in &handles {
+                let d = (p[0] - h[0]).hypot(p[1] - h[1]);
+                assert!(d >= 10.0, "{label}: plus {p:?} too close ({d:.2} pt) to handle {h:?}");
+            }
+        }
+        pluses
+    };
+    let assert_same = |a: [f32; 2], b: [f32; 2], label: &str| {
+        let d = (a[0] - b[0]).hypot(a[1] - b[1]);
+        assert!(d < 1.0, "{label}: plus jumped by {d:.2} pt ({a:?} vs {b:?})");
+    };
+    let to_logical = |s: &UiSession<Recorder>, p: [f64; 2]| -> [f32; 2] {
+        let map = s.document_to_logical();
+        map(layer_core::Point { x: p[0] as f32, y: p[1] as f32 })
+    };
+
+    for vertical in [false, true] {
+        let tag = if vertical { "vert" } else { "horiz" };
+        let writing = if vertical { WritingMode::VerticalRl } else { WritingMode::HorizontalTb };
+
+        let mut s = typing_session();
+        invoke(&mut s, CommandId::Balloon);
+        let (a, m, b) = (surface_at(&s, [220., 220.]), surface_at(&s, [340., 300.]), surface_at(&s, [460., 380.]));
+        press(&mut s, 10, &[a, m, b]);
+        lay_out(&mut s);
+        if vertical {
+            text(&mut s, TextAction::Look { look: TextLook::Flow(TextFlow::Vertical) });
+        }
+        write(&mut s, "Hi");
+        text(&mut s, TextAction::Done);
+        invoke(&mut s, CommandId::Move);
+        let (layer, balloon, tid) = {
+            let (l, pid, _) = balloon_paths(&s).remove(0);
+            let obj = s.engine.document().scene().vector_layer(l).unwrap();
+            (l, pid, super::text_balloon::linked_text_for_body(obj, pid, 1).unwrap())
+        };
+        s.select_vector_items(layer, [balloon].into()).unwrap();
+        s.dispatch(UiAction::Balloon { action: BalloonAction::SetFit { mode: BalloonFitChoice::Keep } }).unwrap();
+        lay_out(&mut s);
+        assert!(inspect(&s, &format!("{tag} fitted balloon"), 0).is_empty());
+
+        text(&mut s, TextAction::Edit);
+        write(&mut s, long_words);
+        let open_balloon_plus = inspect(&s, &format!("{tag} open linked balloon"), 1)[0];
+        let body_frame = s.engine.document().scene().vector_layer(layer).unwrap().path_item(balloon).unwrap().balloon.as_ref().unwrap().body(1).unwrap().frame;
+        let offset = s.engine.document().scene().occurrence_offset64(layer);
+        let edge_doc = if vertical {
+            [body_frame[0] + offset[0], body_frame[1] + body_frame[3] * 0.5 + offset[1]]
+        } else {
+            [body_frame[0] + body_frame[2] * 0.5 + offset[0], body_frame[1] + body_frame[3] + offset[1]]
+        };
+        let edge_pt = to_logical(&s, edge_doc);
+        let expected_inset = if vertical { [edge_pt[0] + 14.0, edge_pt[1]] } else { [edge_pt[0], edge_pt[1] - 14.0] };
+        assert_same(open_balloon_plus, expected_inset, &format!("{tag} balloon inset 14pt"));
+        text(&mut s, TextAction::Done);
+        invoke(&mut s, CommandId::Move);
+        s.select_vector_items(layer, [balloon].into()).unwrap();
+        let sel_balloon_plus = inspect(&s, &format!("{tag} selected linked balloon"), 1)[0];
+        assert_same(open_balloon_plus, sel_balloon_plus, &format!("{tag} balloon open vs selected"));
+
+        let edge_hit = [body_frame[0] + body_frame[2] + offset[0], body_frame[1] + body_frame[3] * 0.5 + offset[1]];
+        invoke(&mut s, CommandId::Eraser);
+        invoke(&mut s, CommandId::EraseTouchedPart);
+        let pts = [-18., 0., 18.].map(|dx| surface_at(&s, [edge_hit[0] + dx, edge_hit[1]]));
+        press(&mut s, 60, &pts);
+        lay_out(&mut s);
+        invoke(&mut s, CommandId::Move);
+        s.select_vector_items(layer, [tid].into()).unwrap();
+        assert!(s.engine.document().scene().vector_layer(layer).unwrap().text_item(tid).unwrap().links.is_empty(), "{tag}: outline erase unlinks text into own area");
+        let own_sel_plus = inspect(&s, &format!("{tag} selected own-area after erase"), 1)[0];
+        text(&mut s, TextAction::Edit);
+        let own_open_plus = inspect(&s, &format!("{tag} open own-area after erase"), 1)[0];
+        assert_same(own_open_plus, own_sel_plus, &format!("{tag} own-area open vs selected"));
+        text(&mut s, TextAction::Done);
+
+        let mut bs = typing_session();
+        invoke(&mut bs, CommandId::Text);
+        let (p0, p1) = (surface_at(&bs, [200., 200.]), surface_at(&bs, [420., 300.]));
+        press(&mut bs, 10, &[p0, p1]);
+        lay_out(&mut bs);
+        if vertical {
+            text(&mut bs, TextAction::Look { look: TextLook::Flow(TextFlow::Vertical) });
+        }
+        write(&mut bs, long_words);
+        text(&mut bs, TextAction::Done);
+        let (blayer, bitem) = {
+            let obj_l = bs.engine.document().working.occurrence.unwrap();
+            let obj = bs.engine.document().scene().vector_layer(obj_l).unwrap();
+            let id = obj.records().find_map(|(_, r)| r.text().map(|t| t.id)).unwrap();
+            (obj_l, id)
+        };
+        invoke(&mut bs, CommandId::Move);
+        bs.select_vector_items(blayer, [bitem].into()).unwrap();
+        let set_fixed_box = |s: &mut UiSession<Recorder>, l: OccurrenceHandle, id: ItemId, size: [f64; 2], placement: Affine64| {
+            let obj = s.engine.document().scene().vector_layer(l).unwrap().clone();
+            let t = obj.text_item(id).unwrap();
+            let TextState::Editable { story, frame, result } = t.state() else { panic!() };
+            let next_frame = Frame { kind: FrameKind::Box, size: Some(size), sizing: Some(BoxSizing::Fixed), ..(**frame).clone() };
+            let next_obj = obj.replace_text(id, story, &next_frame, result.as_ref().unwrap(), &[], placement).unwrap();
+            s.layer_edit(s.engine.document().vector_object_edit(l, next_obj).unwrap()).unwrap();
+            s.queue_text_edit((l, id), (**story).clone(), Arc::new(next_frame), placement, TextEditMode::Commit, false).unwrap();
+            lay_out(s);
+        };
+        let orig_place = bs.engine.document().scene().vector_layer(blayer).unwrap().text_item(bitem).unwrap().placement;
+        set_fixed_box(&mut bs, blayer, bitem, [180., 90.], orig_place);
+        bs.select_vector_items(blayer, [bitem].into()).unwrap();
+        let box_sel_plus = inspect(&bs, &format!("{tag} selected fixed box"), 1)[0];
+        text(&mut bs, TextAction::Edit);
+        let box_open_plus = inspect(&bs, &format!("{tag} open fixed box"), 1)[0];
+        assert_same(box_open_plus, box_sel_plus, &format!("{tag} fixed box open vs selected"));
+        text(&mut bs, TextAction::Done);
+
+        let (sin_t, cos_t) = (35.0_f64.to_radians()).sin_cos();
+        let turned = Affine64([cos_t, sin_t, -sin_t, cos_t, orig_place.0[4], orig_place.0[5]]);
+        set_fixed_box(&mut bs, blayer, bitem, [180., 90.], turned);
+        invoke(&mut bs, CommandId::Move);
+        bs.select_vector_items(blayer, [bitem].into()).unwrap();
+        let turned_sel_plus = inspect(&bs, &format!("{tag} selected turned box"), 1)[0];
+        text(&mut bs, TextAction::Edit);
+        let turned_open_plus = inspect(&bs, &format!("{tag} open turned box"), 1)[0];
+        assert_same(turned_open_plus, turned_sel_plus, &format!("{tag} turned box open vs selected"));
+        text(&mut bs, TextAction::Done);
+
+        set_fixed_box(&mut bs, blayer, bitem, [180., 90.], orig_place);
+        let bent_obj = bs.engine.document().scene().vector_layer(blayer).unwrap().bend_text(bitem, Some((1, false, 0.35))).unwrap();
+        bs.layer_edit(bs.engine.document().vector_object_edit(blayer, bent_obj).unwrap()).unwrap();
+        invoke(&mut bs, CommandId::Move);
+        bs.select_vector_items(blayer, [bitem].into()).unwrap();
+        let bent_sel_plus = inspect(&bs, &format!("{tag} selected bent box"), 1)[0];
+        text(&mut bs, TextAction::Edit);
+        let bent_open_plus = inspect(&bs, &format!("{tag} open bent box"), 1)[0];
+        assert_same(bent_open_plus, bent_sel_plus, &format!("{tag} bent box open vs selected"));
+        text(&mut bs, TextAction::Done);
+
+        let unbent = bs.engine.document().scene().vector_layer(blayer).unwrap().bend_text(bitem, None).unwrap();
+        bs.layer_edit(bs.engine.document().vector_object_edit(blayer, unbent).unwrap()).unwrap();
+        let story2 = plain_story(writing);
+        let col1 = Region { operands: Box::from([Operand::Owned { geometry: Arc::new(PathGeometry::new(vec![closed_rect_subpath([0., 0., 120., 100.])]).unwrap()), rule: FillRule::NonZero, transform: Affine64::default() }]), padding: Padding::Disk(4.) };
+        let col2 = Region { operands: Box::from([Operand::Owned { geometry: Arc::new(PathGeometry::new(vec![closed_rect_subpath([180., 0., 120., 100.])]).unwrap()), rule: FillRule::NonZero, transform: Affine64::default() }]), padding: Padding::Disk(4.) };
+        let cols_frame = Frame::area(vec![col1, col2]);
+        let col_place = Affine64([1., 0., 0., 1., 180., 420.]);
+        let res_dummy = result_of(bs.engine.document().scene().vector_layer(blayer).unwrap().text_item(bitem).unwrap());
+        let (with_cols, col_id) = bs.engine.document().scene().vector_layer(blayer).unwrap().with_text(&story2, &cols_frame, &res_dummy, &[], col_place).unwrap();
+        bs.layer_edit(bs.engine.document().vector_object_edit(blayer, with_cols).unwrap()).unwrap();
+        bs.queue_text_edit((blayer, col_id), story2, Arc::new(cols_frame), col_place, TextEditMode::Commit, false).unwrap();
+        lay_out(&mut bs);
+        invoke(&mut bs, CommandId::Move);
+        bs.select_vector_items(blayer, [col_id].into()).unwrap();
+        let col_sel_plus = inspect(&bs, &format!("{tag} selected columns"), 1)[0];
+        let col2_mid_x = to_logical(&bs, [180. + 180. + 60., 420.])[0];
+        assert!((col_sel_plus[0] - col2_mid_x).abs() < 65.0, "{tag} columns plus {col_sel_plus:?} must be on second column near x={col2_mid_x}");
+        text(&mut bs, TextAction::Edit);
+        let col_open_plus = inspect(&bs, &format!("{tag} open columns"), 1)[0];
+        assert_same(col_open_plus, col_sel_plus, &format!("{tag} columns open vs selected"));
+        text(&mut bs, TextAction::Done);
+
+        invoke(&mut bs, CommandId::Move);
+        bs.select_vector_items(blayer, [bitem, col_id].into()).unwrap();
+        inspect(&bs, &format!("{tag} multi-selected texts"), 2);
+
+        let helper_path = add_path_on_layer(&mut bs, blayer, closed_rect_subpath([600., 600., 60., 60.]));
+        bs.select_vector_items(blayer, [bitem, helper_path].into()).unwrap();
+        invoke(&mut bs, CommandId::GroupObjects);
+        let group_id = *bs.selected_vector_items().unwrap().items.iter().next().unwrap();
+        assert!(bs.engine.document().scene().vector_layer(blayer).unwrap().is_group(group_id));
+        inspect(&bs, &format!("{tag} selected group containing cut text"), 1);
+    }
+
+    let mut cs = typing_session();
+    invoke(&mut cs, CommandId::NewVectorLayer);
+    let clayer = cs.engine.document().working.occurrence.unwrap();
+    let curve = Arc::new(PathGeometry::new(vec![layer_core::authored::vector::Subpath::new(
+        &[
+            layer_core::authored::vector::Anchor::corner([200., 300.]),
+            layer_core::authored::vector::Anchor::corner([340., 300.]),
+        ],
+        false,
+    )]).unwrap());
+    let cstory = plain_story(WritingMode::HorizontalTb);
+    let cframe = Frame::path(curve);
+    let dummy = {
+        let mut ts = typing_session();
+        invoke(&mut ts, CommandId::NewText);
+        write(&mut ts, "a");
+        let l = ts.engine.document().working.occurrence.unwrap();
+        let obj = ts.engine.document().scene().vector_layer(l).unwrap();
+        obj.records().find_map(|(_, r)| r.text().map(result_of)).unwrap()
+    };
+    let (with_curve, cid) = cs.engine.document().scene().vector_layer(clayer).unwrap().with_text(&cstory, &cframe, &dummy, &[], Affine64::default()).unwrap();
+    cs.layer_edit(cs.engine.document().vector_object_edit(clayer, with_curve).unwrap()).unwrap();
+    cs.queue_text_edit((clayer, cid), cstory, Arc::new(cframe), Affine64::default(), TextEditMode::Commit, false).unwrap();
+    lay_out(&mut cs);
+    invoke(&mut cs, CommandId::Move);
+    cs.select_vector_items(clayer, [cid].into()).unwrap();
+    inspect(&cs, "selected curve text", 1);
+    text(&mut cs, TextAction::Edit);
+    inspect(&cs, "open curve text", 1);
+}

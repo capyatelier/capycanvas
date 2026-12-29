@@ -13,12 +13,12 @@ use layer_core::{
         text::{
             BalloonBody, BalloonBodyKind, BalloonRecipe, BalloonTailKind, BlockAlign,
             Exclusion, FitMode, Frame, FrameFit, FrameKind, LineBreaks, Operand,
-            Padding, ParagraphStyle, Region, Story, TextAlign, TextState,
+            Padding, ParagraphStyle, Region, Story, TextAlign, TextState, WritingMode,
         },
         vector::{
             Anchor, AnchorKind, AreaCut, BalloonLinkSpec, Cap, Fill, FillRule, ItemId, Join, Paint,
-            PaintEntry, PathGeometry, PathItem, Record, Stroke, Style, Subpath, TextUpdate,
-            VectorObject, baked_body_frame, clip_geometry_for_path,
+            PaintEntry, PathGeometry, PathItem, Record, Stroke, Style, Subpath, TextPlane,
+            TextUpdate, VectorObject, baked_body_frame, clip_geometry_for_path,
             map::PlaneMap,
             region::{Ring, flatten_geometry, normalize_shape, point_in_rings, rings_bounds},
         },
@@ -35,6 +35,7 @@ pub(crate) const BALLOON_OUTLINE: &str = "balloon-outline";
 
 pub(super) const MAX_BALLOON_PX: f64 = 1000.0;
 const BALLOON_GROW_MAX_RATIO: f64 = 8.0;
+const CUT_PLUS_INSET_PT: f64 = 14.0;
 const BALLOON_MARGIN_EM: [f64; 7] = [0.0, 0.2, 0.35, 0.5, 0.7, 1.0, 1.4];
 
 pub(super) fn story_em(story: &Story) -> f64 { super::text_letters::char_style_at(story, 0).size.unwrap_or(16.0).max(1.0) }
@@ -459,8 +460,7 @@ pub(super) fn balloon_for_text(object: &VectorObject, text_id: ItemId) -> Option
 
 pub(super) fn linked_texts_for_balloon(object: &VectorObject, path_id: ItemId) -> Vec<(ItemId, u64)> {
     let mut out = Vec::new();
-    for (_, rec) in object.records() {
-        let Record::Text(text) = rec else { continue };
+    for text in object.texts() {
         if !text.links.contains(&path_id) { continue; }
         let TextState::Editable { frame, .. } = text.state() else { continue };
         for (link, key, in_reg) in frame.linked_operands() {
@@ -493,10 +493,10 @@ fn only_item_beside_linked_texts(object: &VectorObject, items: &BTreeSet<ItemId>
 
 fn linked_texts_for_balloons(object: &VectorObject, balloons: &BTreeSet<ItemId>, same_parent: bool) -> Vec<ItemId> {
     if balloons.is_empty() { return Vec::new(); }
-    object.records().filter_map(|(_, rec)| {
-        let Record::Text(text) = rec else { return None };
-        text.region_links().any(|(id, _)| balloons.contains(&id) && (!same_parent || object.same_parent(text.id, id))).then_some(text.id)
-    }).collect()
+    object.texts()
+        .filter(|text| text.region_links().any(|(id, _)| balloons.contains(&id) && (!same_parent || object.same_parent(text.id, id))))
+        .map(|text| text.id)
+        .collect()
 }
 
 fn linked_texts_for_items(object: &VectorObject, items: &BTreeSet<ItemId>) -> Vec<ItemId> {
@@ -2233,87 +2233,119 @@ impl<R: CanvasRenderer> UiSession<R> {
         }
     }
 
+    fn last_area_target(
+        &self,
+        layer: Option<OccurrenceHandle>,
+        frame: &Frame,
+        links: &[ItemId],
+        text_plane: impl FnOnce() -> Option<TextPlane>,
+        box_rect: Option<[f64; 4]>,
+    ) -> Option<([f64; 4], TextPlane)> {
+        let scene = self.engine.document().scene();
+        match frame.kind {
+            FrameKind::Box => Some((box_rect.or_else(|| frame.size.map(|[w, h]| [0.0, 0.0, w, h]))?, text_plane()?)),
+            FrameKind::Area => {
+                let region = frame.regions.as_deref()?.last()?;
+                let (mut owned, mut linked): (Option<[f64; 4]>, Option<(ItemId, u64)>) = (None, None);
+                for op in region.operands.iter() {
+                    match *op {
+                        Operand::Linked { link, part_key } => {
+                            if let Some(&pid) = usize::try_from(link).ok().and_then(|i| links.get(i)) {
+                                linked = Some((pid, part_key));
+                            }
+                        }
+                        Operand::Owned { ref geometry, transform, .. } => {
+                            let [x0, y0, x1, y1] = transform.map_bounds(geometry.hull());
+                            owned = Some(match owned {
+                                Some([ax0, ay0, ax1, ay1]) => [ax0.min(x0), ay0.min(y0), ax1.max(x1), ay1.max(y1)],
+                                None => [x0, y0, x1, y1],
+                            });
+                        }
+                    }
+                }
+                if let Some((pid, part_key)) = linked {
+                    let layer = layer?;
+                    let object = scene.vector_layer(layer)?;
+                    let path = object.path_item(pid)?;
+                    let outer = object.outer_placement(pid)?;
+                    let to_canvas = translation(scene.occurrence_offset64(layer)).compose(outer);
+                    let (rect, m) = if let Some(body) = path.balloon.as_deref().and_then(|r| r.body(part_key)) {
+                        (body.frame, to_canvas.compose(body_frame_transform(body)))
+                    } else {
+                        let [x0, y0, x1, y1] = path.geometry.hull();
+                        ([x0, y0, x1 - x0, y1 - y0], to_canvas)
+                    };
+                    return Some((rect, TextPlane::new(Vec::new(), [0.0; 4], m)));
+                }
+                let [x0, y0, x1, y1] = owned?;
+                Some(([x0, y0, x1 - x0, y1 - y0], text_plane()?))
+            }
+            _ => None,
+        }
+    }
+
     fn append_area_cut_plus(&self, segments: &mut Vec<CursorSegment>) {
         let to_logical = self.document_to_logical();
         let place = |[x, y]: [f64; 2]| to_logical(Point { x: x as f32, y: y as f32 });
         let unit = self.document_per_logical_point();
         let scene = self.engine.document().scene();
-        let mut draw_for = |layer: OccurrenceHandle, path_id: ItemId, body_key: u64, vertical: bool| {
-            let Some(object) = scene.vector_layer(layer) else { return };
-            let Some(path) = object.path_item(path_id) else { return };
-            let Some(outer) = object.outer_placement(path_id) else { return };
-            let to_canvas = translation(scene.occurrence_offset64(layer)).compose(outer);
-            let ([x, y, w, h], m) = if let Some(body) = path.balloon.as_deref().and_then(|r| r.body(body_key)) {
-                (body.frame, to_canvas.compose(body_frame_transform(body)))
+        let draw_plus = |segments: &mut Vec<CursorSegment>, [x, y, w, h]: [f64; 4], plane: &TextPlane, vertical: bool| {
+            if !(w > 0.0 && h > 0.0 && w.is_finite() && h.is_finite()) { return; }
+            let (edge, a0, a1, inside) = if vertical {
+                ([x, y + h * 0.5], [x, y + h * 0.45], [x, y + h * 0.55], [x + w * 0.05, y + h * 0.5])
             } else {
-                let [x0, y0, x1, y1] = path.geometry.hull();
-                ([x0, y0, x1 - x0, y1 - y0], to_canvas)
+                ([x + w * 0.5, y + h], [x + w * 0.45, y + h], [x + w * 0.55, y + h], [x + w * 0.5, y + h * 0.95])
             };
-            if !(w > 0.0 && h > 0.0 && w.is_finite() && h.is_finite()) {
-                return;
-            }
-            let (middle, axis_a, axis_b) = if vertical {
-                (
-                    m.map([x, y + h * 0.5]),
-                    super::text_path::toward(m.map([x, y]), m.map([x, y + h])),
-                    super::text_path::toward(m.map([x + w, y + h * 0.5]), m.map([x, y + h * 0.5])),
-                )
-            } else {
-                (
-                    m.map([x + w * 0.5, y + h]),
-                    super::text_path::toward(m.map([x, y + h]), m.map([x + w, y + h])),
-                    super::text_path::toward(m.map([x + w * 0.5, y]), m.map([x + w * 0.5, y + h])),
-                )
-            };
-            super::text_path::append_cut_plus(segments, place, middle, axis_a, axis_b, unit);
-        };
-
-        let last_linked_shape = |text: &layer_core::authored::text::TextItem, frame: &Frame| -> Option<(ItemId, u64)> {
-            frame
-                .linked_operands()
-                .filter(|&(_, _, in_reg)| in_reg)
-                .filter_map(|(link, part_key, _)| {
-                    usize::try_from(link).ok().and_then(|i| text.links.get(i).copied()).map(|pid| (pid, part_key))
-                })
-                .last()
+            let (Some(edge_p), Some(p0), Some(p1), Some(in_p)) = (plane.map(edge), plane.map(a0), plane.map(a1), plane.map(inside)) else { return };
+            let axis_a = super::text_path::toward(p0, p1);
+            let inward = super::text_path::toward(edge_p, in_p);
+            let middle = [edge_p[0] + inward[0] * CUT_PLUS_INSET_PT * unit, edge_p[1] + inward[1] * CUT_PLUS_INSET_PT * unit];
+            super::text_path::append_cut_plus(segments, place, middle, axis_a, inward, unit);
         };
 
         if self.typing.open() {
-            if let Some((layer, pid, key, vertical)) = self.typing_area_cut() {
-                draw_for(layer, pid, key, vertical);
+            if let Some(t) = self.typing_cut_target()
+                && let Some((rect, target_plane)) = self.last_area_target(t.layer, &t.frame, &t.links, || Some(t.plane), t.box_rect)
+            {
+                draw_plus(segments, rect, &target_plane, t.vertical);
             }
             return;
         }
 
         let Some(sel) = self.selected_vector_items() else { return };
         let Some(object) = scene.vector_layer(sel.layer) else { return };
-        if !object.has_links() { return; }
-        let mut shown = BTreeSet::new();
-        for (_, rec) in object.records() {
-            let Record::Text(text) = rec else { continue };
+        let mut has_groups = None;
+        let mut is_selected = |mut id: ItemId| -> bool {
+            if sel.items.contains(&id) { return true; }
+            if !*has_groups.get_or_insert_with(|| object.has_groups()) { return false; }
+            while let Some(Some(parent)) = object.parent_of(id) {
+                if sel.items.contains(&parent) { return true; }
+                id = parent;
+            }
+            false
+        };
+        let layer_offset = translation(scene.occurrence_offset64(sel.layer));
+        for text in object.texts() {
+            if text.hidden { continue; }
+            let direct = is_selected(text.id);
+            if !direct && !text.links.iter().any(|&pid| is_selected(pid)) { continue; }
             let TextState::Editable { story, frame, result: Some(result) } = text.state() else { continue };
-            if frame.kind != FrameKind::Area || !super::text_path::cut_off(result, &story.text) {
+            if !matches!(frame.kind, FrameKind::Area | FrameKind::Box) { continue; }
+            if !direct && !frame.linked_operands().any(|(link, _, in_reg)| {
+                in_reg && usize::try_from(link).ok().and_then(|i| text.links.get(i)).is_some_and(|&pid| is_selected(pid))
+            }) {
                 continue;
             }
-            let vertical = story.writing.unwrap_or(layer_core::authored::text::WritingMode::HorizontalTb)
-                != layer_core::authored::text::WritingMode::HorizontalTb;
-            let mut drew_for_selected_path = false;
-            for (link, key, in_reg) in frame.linked_operands() {
-                if !in_reg { continue; }
-                let Some(&pid) = usize::try_from(link).ok().and_then(|i| text.links.get(i)) else { continue };
-                if sel.items.contains(&pid) {
-                    drew_for_selected_path = true;
-                    if shown.insert((pid, key)) {
-                        draw_for(sel.layer, pid, key, vertical);
-                    }
-                }
-            }
-            if !drew_for_selected_path
-                && sel.items.contains(&text.id)
-                && let Some((pid, key)) = last_linked_shape(text, frame)
-                && shown.insert((pid, key))
-            {
-                draw_for(sel.layer, pid, key, vertical);
+            if !super::text_path::cut_off(result, &story.text) { continue; }
+            let vertical = story.writing.unwrap_or(WritingMode::HorizontalTb) != WritingMode::HorizontalTb;
+            let text_plane = || {
+                let to_canvas = layer_offset.compose(object.transform()).compose(object.effective_placement(text.id)?);
+                let maps = text.maps();
+                let room = if maps.is_empty() { [0.0; 4] } else { object.text_room(text.id)? };
+                Some(TextPlane::new(maps, room, to_canvas))
+            };
+            if let Some((rect, plane)) = self.last_area_target(Some(sel.layer), frame, &text.links, text_plane, None) {
+                draw_plus(segments, rect, &plane, vertical);
             }
         }
     }
