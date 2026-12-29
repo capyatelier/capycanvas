@@ -14,7 +14,7 @@ pub(super) struct SelectionPainter {
 }
 pub(super) struct Pipelines {
     layout: crate::bindings::Layout,
-    pub(super) pipelines: [Deferred<wgpu::ComputePipeline>; 3],
+    pub(super) pipelines: [Deferred<wgpu::ComputePipeline>; 4],
 }
 impl std::ops::Deref for SelectionPainter {
     type Target = Pipelines;
@@ -79,8 +79,8 @@ impl Pipelines {
             bind_group_layouts: &[Some(&layout), Some(textures)],
             immediate_size: 0,
         });
-        let pipelines = ["initialize", "paint", "bounds"]
-            .map(|entry| Deferred::compute(device, entry, &pipeline_layout, &shader, entry));
+        let pipelines = [("initialize", false), ("paint", false), ("bounds", false), ("paint", true)].map(|(entry, hard)|
+            Deferred::specialized(device, entry, &pipeline_layout, &shader, entry, if hard { vec![("CONTACT_HARD", 1.)] } else { Vec::new() }));
         Self { layout, pipelines }
     }
 }
@@ -166,10 +166,11 @@ impl SelectionPainter {
             }
             return Ok(true);
         }
+        let paint = if update.style.hard_contact() { 3 } else { 1 };
         {
             r.compilation.check()?;
             let mut required = compile::Needs::default();
-            required.selection_paint(r);
+            required.compute.extend([0, paint, 2].iter().map(|entry| &self.pipelines[*entry]).chain(r.selection_clip.pipelines()).cloned());
             if !required.require(&r.compilation, startup::BRUSH) {
                 return Ok(false);
             }
@@ -366,7 +367,7 @@ impl SelectionPainter {
             );
             dispatch(
                 &mut encoder,
-                &self.pipelines[1],
+                &self.pipelines[paint],
                 &binding,
                 &textures,
                 [1, 256],

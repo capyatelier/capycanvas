@@ -20,11 +20,11 @@ fn request(id: u64, before: Selection, mode: SelectionPaintMode, opacity: f32) -
         restart: false,
     }
 }
-pub(super) fn paint(r: &mut WgpuRasterizer, request: &SelectionPaint) -> Result<bool, GpuRasterError> {
+pub(crate) fn paint(r: &mut WgpuRasterizer, request: &SelectionPaint) -> Result<bool, GpuRasterError> {
     pollster::block_on(r.compilation.prepare_all(r.recipes.selection_paint.pipelines.iter().chain(r.selection_clip.pipelines()))).unwrap();
     r.paint_selection(request)
 }
-pub(super) fn receive(r: &mut WgpuRasterizer, mut request: SelectionPaint) -> Selection {
+pub(crate) fn receive(r: &mut WgpuRasterizer, mut request: SelectionPaint) -> Selection {
     request.dabs.clear();
     request.enclosed = None;
     request.finish = true;
@@ -51,7 +51,7 @@ fn a_selection_readback_completing_while_the_host_waits_wakes_the_host() {
     }
     assert!(waits > 0 && waits < 64, "the host slept {waits} times for one readback");
 }
-fn value(s: &Selection, x: u32, y: u32) -> u8 {
+pub(crate) fn value(s: &Selection, x: u32, y: u32) -> u8 {
     let layer_core::SelectionShape::Pixels(p) = &s.shape else {
         panic!("pixels")
     };

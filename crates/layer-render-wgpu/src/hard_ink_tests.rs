@@ -1,9 +1,11 @@
 use crate::layer_tests::placement::{mask_snapshot, occurrence_id, paint_document, reveal_all, set_mask, set_source};
+use crate::layer_tests::selection_painting;
 use crate::symmetry_tests::Canvas;
 use crate::taper_tests::{draw, engine, settle, stroke, tiles};
-use layer_core::{BrushAccumulation, BrushSnapshot, BrushTaper, DefaultBrushPreset, SourceTarget, StrokeTool, default_brush};
+use layer_core::{BrushAccumulation, BrushSnapshot, BrushTaper, DefaultBrushPreset, Selection, SourceTarget, StrokeTool, default_brush};
+use layer_render::{SelectionPaint, SelectionPaintMode};
 use std::collections::BTreeMap;
-use DefaultBrushPreset::{BlockEraser, GPen};
+use DefaultBrushPreset::{BlockEraser, Eraser, GPen};
 
 const EXTENT: [u32; 2] = [512, 512];
 const SAMPLES: usize = 60;
@@ -96,6 +98,25 @@ impl Sheet {
         self.feed(&events)
     }
 
+    fn selected(&mut self, brush: BrushSnapshot, path: impl Fn(f32) -> ([f32; 2], f32)) -> Vec<u8> {
+        let erased = self.tool == StrokeTool::Eraser;
+        let events = self.events(path);
+        let mut stroke = layer_engine::SelectionStroke::new(self.next, brush, layer_engine::ViewTransform::IDENTITY, Default::default(), None, None);
+        let mut update = SelectionPaint {
+            id: self.next, before: std::sync::Arc::new(if erased { Selection::full() } else { Selection::empty() }),
+            mode: if erased { SelectionPaintMode::Subtract } else { SelectionPaintMode::Add },
+            opacity: 1., gray: 0., gradient: None, style: stroke.style(), dabs: Vec::new(), enclosed: None, finish: false, restart: false,
+        };
+        for events in events.chunks(5) {
+            update.dabs.clear();
+            for event in events { stroke.push(*event, &mut update.dabs); }
+            assert!(selection_painting::paint(self.canvas.1.backend_mut(), &update).unwrap());
+        }
+        let selection = selection_painting::receive(self.canvas.1.backend_mut(), update);
+        (0..EXTENT[1]).flat_map(|y| (0..EXTENT[0]).map(move |x| [x, y]))
+            .map(|[x, y]| selection_painting::value(&selection, x, y)).map(|value| if erased { 255 - value } else { value }).collect()
+    }
+
     fn undo(&mut self) -> Vec<u8> {
         assert!(self.canvas.1.undo().unwrap());
         settle(&mut self.canvas.1);
@@ -169,6 +190,23 @@ fn hard_ink_paints_whole_pixels_in_unbroken_lines_at_any_strength() {
                 assert!(half.iter().zip(&full).all(|(half, full)| half.abs_diff(full / 2) <= 1), "{context} by_flow={by_flow}: {:?}", levels(&half));
                 sheet.undo();
             }
+        }
+    }
+}
+
+#[test]
+fn hard_ink_selects_whole_pixels() {
+    for preset in [GPen, Eraser, BlockEraser] {
+        let mut sheet = Sheet::new(preset, false, false);
+        for (name, diameter, path) in JOURNEYS {
+            let context = format!("{preset:?} {name}");
+            let selected = sheet.selected(hard(preset, diameter), |t| (path(t), 0.8));
+            assert!(levels(&selected).into_keys().eq([0, 255]), "{context}: {:?}", levels(&selected));
+            assert_eq!(pieces(&selected), 1, "{context}");
+            let painted = sheet.drawn(hard(preset, diameter), |t| (path(t), 0.8));
+            let apart = selected.iter().zip(&painted).filter(|(selected, painted)| selected != painted).count();
+            assert!(apart <= 2, "{context}: {apart} pixels differ from a paint layer");
+            sheet.undo();
         }
     }
 }

@@ -12,7 +12,7 @@ mod selection_options;
 #[path = "enclose_fill_tests.rs"]
 mod enclose_fill;
 #[path = "selection_paint_tests.rs"]
-mod selection_painting;
+pub(crate) mod selection_painting;
 #[path = "submission_tests.rs"]
 mod submissions;
 #[path = "paint_transform_tests.rs"]
