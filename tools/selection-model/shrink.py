@@ -46,21 +46,3 @@ def settled(model):
         if parametrize.is_parametrized(module, "weight"):
             state[f"{name}.weight"] = module.weight.detach()
     return state
-
-
-def narrow_layer(mlp, hidden):
-    worth = mlp.lin1.weight.norm(dim=1) * mlp.lin2.weight.norm(dim=0)
-    kept = worth.topk(hidden).indices.sort().values
-    first, second = nn.Linear(mlp.lin1.in_features, hidden), nn.Linear(hidden, mlp.lin2.out_features)
-    with torch.no_grad():
-        first.weight.copy_(mlp.lin1.weight[kept])
-        first.bias.copy_(mlp.lin1.bias[kept])
-        second.weight.copy_(mlp.lin2.weight[:, kept])
-        second.bias.copy_(mlp.lin2.bias)
-    mlp.lin1, mlp.lin2 = first, second
-
-
-def narrow(model, hidden):
-    for layer in model.mask_decoder.transformer.layers:
-        if layer.mlp.lin1.out_features > hidden:
-            narrow_layer(layer.mlp, hidden)

@@ -1,8 +1,5 @@
-import json
 import math
-import sys
 import time
-from pathlib import Path
 
 import cv2
 import numpy as np
@@ -10,10 +7,10 @@ import torch
 import torch.nn.functional as F
 
 from edge import SURE_WEIGHT, settle_outline
-from examples import LARGEST_SHARE, MOST_TRIES, NO_SUBJECT, PADDING, SMALLEST_SHARE, SOLID, Library, composite, finish, outlined_picture, to_pixels
+from examples import LARGEST_SHARE, LATER_ODDS, LOOKS, MOST_TRIES, NO_SUBJECT, OF_A_PART, PADDING, SMALLEST_SHARE, SOLID, Library, composite, finish, outlined_picture, to_pixels
 from model import OutlineDecoder, SelectionModel
 from selecting import MEAN, STD
-from train import save
+from train import read_recipe, save
 
 LINE = 0.8
 ON_LINE, BESIDE_LINE = 1.5, 14
@@ -35,13 +32,20 @@ def on_color_step(area, pixels, moves):
     return settle_outline(pixels, area, certainty, np.zeros((2, *area.shape), bool), moves) > SOLID
 
 
-def outline_example(library, size, moves, rng):
+def choose_picture(library, recipe, rng):
+    if rng.random() < recipe["composed"]:
+        return True, library.offers("exact", None) and composite(library, recipe["size"], rng)
+    look_of, task = LOOKS[rng.integers(2)], OF_A_PART[rng.integers(len(OF_A_PART))] if rng.random() < recipe["parts"] else "whole"
+    return False, library.offers(look_of, task) and outlined_picture(library, look_of, task, recipe["size"], LATER_ODDS, rng)
+
+
+def outline_example(library, recipe, rng):
+    size, moves = recipe["size"], recipe["rough_moves"]
     for _ in range(MOST_TRIES):
-        composed = rng.random() < library.composed_share
-        example = (composite if composed else outlined_picture)(library, size, rng)
-        if example is None or not SMALLEST_SHARE < (example[1] > SOLID).mean() < LARGEST_SHARE:
+        composed, example = choose_picture(library, recipe, rng)
+        if not example or not SMALLEST_SHARE < (example[1] > SOLID).mean() < LARGEST_SHARE:
             continue
-        image, target, _, earlier = example
+        image, target, trusted, earlier = example
         height, width = image.shape[:2]
         areas = [area[:height, :width] > SOLID for area in (target, earlier) if (area > SOLID).any()]
         depths = [distance_inside(on_color_step(area, to_pixels(image), moves) if moves and not composed else area) for area in areas]
@@ -50,7 +54,7 @@ def outline_example(library, size, moves, rng):
         away, inside, known = np.full((size, size), NOWHERE, np.float32), np.zeros((size, size), bool), np.zeros((size, size), bool)
         away[:height, :width] = np.abs(depths).min(0)
         inside[:height, :width] = np.max(depths, 0) > 0
-        known[MARGIN : height - MARGIN, MARGIN : width - MARGIN] = True
+        known[MARGIN : height - MARGIN, MARGIN : width - MARGIN] = trusted[MARGIN : height - MARGIN, MARGIN : width - MARGIN] > SOLID
         return picture, away, inside, known, composed
     raise ValueError(NO_SUBJECT)
 
@@ -62,9 +66,9 @@ class OutlineExamples(torch.utils.data.IterableDataset):
     def __iter__(self):
         torch.set_num_threads(1)
         worker = torch.utils.data.get_worker_info()
-        library, rng = Library(self.recipe["pictures"], self.recipe["mix"]), np.random.default_rng([self.recipe["seed"], worker.id if worker else 0])
+        library, rng = Library(self.recipe["pictures"]), np.random.default_rng([self.recipe["seed"], worker.id if worker else 0])
         while True:
-            yield tuple(torch.as_tensor(part) for part in outline_example(library, self.recipe["size"], self.recipe["rough_moves"], rng))
+            yield tuple(torch.as_tensor(part) for part in outline_example(library, self.recipe, rng))
 
 
 def outline_cost(guess, away, inside, known, trust):
@@ -75,10 +79,7 @@ def outline_cost(guess, away, inside, known, trust):
 
 
 def main():
-    recipe = json.loads(Path(sys.argv[1]).read_text()) | json.loads(sys.argv[2] if len(sys.argv) > 2 else "{}")
-    if Path(recipe["start"]).resolve() == Path(recipe["result"]).resolve():
-        sys.exit("start and result are the same file")
-    print(recipe, flush=True)
+    recipe = read_recipe()
     torch.set_num_threads(1)
     torch.manual_seed(recipe["seed"])
     model = SelectionModel()
@@ -108,7 +109,7 @@ def main():
         if step % recipe["report_every"] == 0:
             print(f"{step} of {recipe['steps']} {step * recipe['batch'] / (time.time() - started):.1f}/s cost {np.mean(costs[-recipe['report_every'] :]):.3f}", flush=True)
         if step % 1000 == 0 or step == recipe["steps"]:
-            save(model, recipe, step)
+            save({f"outline_decoder.{name}": tensor for name, tensor in decoder.state_dict().items()}, recipe, step)
     print("DONE", flush=True)
 
 

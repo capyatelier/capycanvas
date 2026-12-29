@@ -1,4 +1,6 @@
+import csv
 import io
+import json
 import shutil
 import sys
 import urllib.request
@@ -9,11 +11,14 @@ from pathlib import Path
 
 from PIL import ExifTags, Image, ImageOps
 
-from sources import ARTWORKS, CUTOUTS, PHOTOS, outlines, picture, records
+from sources import ARTWORKS, CUTOUTS, PHOTOS, PRODUCTS, outlines, picture, records
 
 LONGEST, QUALITY = 1024, 92
 PHOTO = "https://open-images-dataset.s3.amazonaws.com/{split}/{id}.jpg"
 OUTLINES = "https://storage.googleapis.com/openimages/v5/{split}-masks/{split}-masks-{first}.zip"
+BOXES = "https://storage.googleapis.com/openimages/v5/train-annotations-object-segmentation.csv"
+BOX_SIDES = "BoxXMin", "BoxYMin", "BoxXMax", "BoxYMax"
+PRODUCT = "https://amazon-berkeley-objects.s3.amazonaws.com/images/original/{download}"
 ARTWORK = "https://pd12m.s3.us-west-2.amazonaws.com/images/{download}"
 PACKS = {
     "fluent": "https://codeload.github.com/microsoft/fluentui-emoji/zip/1ffb34c752ecf5d402f04cfb4b392c77f57c54bc",
@@ -58,13 +63,19 @@ def fetch_picture(job):
     save(path, lambda partial: image.save(partial, "JPEG", quality=QUALITY))
 
 
-def fetch_pictures(folder):
-    jobs = [(folder / picture(PHOTOS, record), PHOTO.format(**record)) for record in records(PHOTOS)]
-    jobs += [(folder / picture(ARTWORKS, record), ARTWORK.format(**record)) for record in records(ARTWORKS)]
+def fetch_product(job):
+    try:
+        fetch(*job)
+    except OSError as problem:
+        return f"{job[1]} {problem}"
+
+
+def fetch_all(fetch_one, source, address, folder):
+    jobs = [(folder / picture(source, record), address.format(**record)) for record in records(source)]
     with ThreadPoolExecutor(8) as pool:
-        missing = [problem for problem in pool.map(fetch_picture, jobs) if problem]
+        missing = [problem for problem in pool.map(fetch_one, jobs) if problem]
     if missing:
-        sys.exit("\n".join([f"{len(missing)} of {len(jobs)} pictures are missing. Run this again to fetch them.", *missing]))
+        sys.exit("\n".join([f"{len(missing)} of {len(jobs)} {source} pictures are missing. Run this again to fetch them.", *missing]))
 
 
 def fetch_outlines(folder):
@@ -80,6 +91,15 @@ def fetch_outlines(folder):
                 for outline in outlines(photo):
                     mask = Image.open(io.BytesIO(masks.read(outline["name"]))).convert("L").point(lambda value: 255 if value >= 128 else 0)
                     save(folder / outline["file"], lambda partial: mask.resize(size, Image.Resampling.NEAREST).save(partial, "PNG"))
+
+
+def fetch_boxes(folder):
+    table = folder / "downloads" / Path(BOXES).name
+    fetch(table, BOXES)
+    files = {outline["name"]: outline["file"] for photo in records(PHOTOS) for outline in outlines(photo)}
+    with table.open(newline="") as rows:
+        boxes = {files[row["MaskPath"]]: [float(row[side]) for side in BOX_SIDES] for row in csv.DictReader(rows) if row["MaskPath"] in files}
+    save(folder / PHOTOS / "boxes.json", lambda partial: partial.write_text(json.dumps(boxes)))
 
 
 def fetch_cutouts(folder):
@@ -100,8 +120,11 @@ def fetch_cutouts(folder):
 def main():
     folder = Path(sys.argv[1])
     fetch_cutouts(folder)
-    fetch_pictures(folder)
+    fetch_all(fetch_picture, PHOTOS, PHOTO, folder)
+    fetch_all(fetch_picture, ARTWORKS, ARTWORK, folder)
+    fetch_all(fetch_product, PRODUCTS, PRODUCT, folder)
     fetch_outlines(folder)
+    fetch_boxes(folder)
 
 
 if __name__ == "__main__":

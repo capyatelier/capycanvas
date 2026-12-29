@@ -1,6 +1,6 @@
 import math
 from dataclasses import dataclass, replace
-from functools import partial
+from functools import cached_property, partial
 
 import cv2
 import numpy as np
@@ -23,6 +23,7 @@ SEAM = 2
 SMALLEST, SIZES_PER_DOUBLING, PLACES_PER_SIDE = 160, 2, 16
 FIRST_INPUT, LATER_INPUT, LAST_INPUT, KEPT_READINGS = 256, 384, 768, 3
 LAST_FROM = 1.4 * LATER_INPUT
+HALVED_FROM = 4
 FIRST_ROOM, STROKE_ROOM, ROOM, LEAST_ROOM, LEAST_GROWTH, BORDER = 16, 1.4, 1.5, 8, 1.4, 1 / 16
 
 
@@ -180,9 +181,19 @@ class PaintedSelection:
     def selected(self):
         return self.coverage > 0.5
 
+    @cached_property
+    def halved(self):
+        height, width = self.page[::-1]
+        even = np.pad(self.image, ((0, height % 2), (0, width % 2), (0, 0)), mode="edge")
+        small = cv2.resize(even, (even.shape[1] // 2, even.shape[0] // 2), interpolation=cv2.INTER_AREA)
+        return small.repeat(2, 0).repeat(2, 1)[:height, :width]
+
+    def picture(self, square):
+        return self.image if max(square.lengths) < HALVED_FROM * square.input else self.halved
+
     def reading(self, square):
         kept = self.readings.pop(square, None)
-        self.readings[square] = read_picture(self.model, square.cut(self.image), square.input) if kept is None else kept
+        self.readings[square] = read_picture(self.model, square.cut(self.picture(square)), square.input) if kept is None else kept
         self.readings = dict(list(self.readings.items())[-KEPT_READINGS:])
         return self.readings[square]
 

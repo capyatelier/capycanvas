@@ -3,7 +3,7 @@ from pathlib import Path
 
 LISTS = Path(__file__).parent / "sources"
 HELD_OUT_ONE_IN = 12
-PHOTOS, ARTWORKS, CUTOUTS = "openimages", "pd12m", "cutouts"
+PHOTOS, ARTWORKS, CUTOUTS, PRODUCTS = "openimages", "pd12m", "cutouts", "products"
 MAKERS = {
     PHOTOS: lambda record: record["author"],
     ARTWORKS: lambda record: record["id"],
@@ -30,5 +30,22 @@ def held_out(source, record):
     return int(hashlib.sha256(MAKERS[source](record).encode()).hexdigest(), 16) % HELD_OUT_ONE_IN == 0
 
 
-def split(source, part):
-    return [record for record in records(source) if held_out(source, record) == bool(part)]
+def fractions(box):
+    left, top, right, bottom, width, height = map(int, box.split(","))
+    return [left / width, top / height, right / width, bottom / height]
+
+
+def training_pictures():
+    earlier = {record["picture"]: record for record in records("subjects")}
+    pictures = []
+    for source in (PHOTOS, ARTWORKS):
+        for record in records(source):
+            file = picture(source, record)
+            chosen = dict(file=file, id=record["id"], look="art" if record.get("use") == "art" else "photo", looks=1, boxes=None, outlines=[])
+            if known := earlier.get(file):
+                chosen |= dict(looks=int(known["looks"]), boxes=[fractions(box) for box in known["boxes"].split(";") if box])
+            elif source == PHOTOS:
+                chosen["outlines"] = [outline["file"] for outline in outlines(record)]
+            if record.get("use") != "background" and chosen["boxes"] != []:
+                pictures.append(chosen)
+    return pictures

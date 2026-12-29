@@ -7,11 +7,11 @@ Copyright (c) Meta Platforms, Inc. and affiliates, and TinyViT
 Copyright (c) Microsoft Corporation.
 
 Capy Canvas changed this model:
-- weights/start.safetensors holds the original values at half precision.
-- weights/selection.safetensors was trained further on the pictures listed in
-  sources/, with added inputs for painted areas, two added connections from the
-  picture encoder to the answer, and a decoder reduced from 2048 to 512 hidden
-  values.
+- weights/start.safetensors was trained further on pictures listed in sources/,
+  with added inputs for painted areas, two added connections from the picture
+  encoder to the answer, a decoder reduced from 2048 to 512 hidden values, and an
+  added part that finds outlines.
+- weights/selection.safetensors was trained further from there.
 - The app ships those weights rounded to 4 and 8 bits.
 
 The full license text is in LICENSE-APACHE at the top of this repository.

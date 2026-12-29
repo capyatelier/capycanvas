@@ -1,0 +1,11 @@
+{
+  "pictures": "pictures",
+  "result": "weights/refiner.safetensors",
+  "batch": 4,
+  "windows": 5,
+  "workers": 3,
+  "rate": 0.0004,
+  "seed": 1000,
+  "report_every": 50,
+  "steps": 2400
+}

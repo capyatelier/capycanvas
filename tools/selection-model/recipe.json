@@ -2,24 +2,22 @@
   "pictures": "pictures",
   "start": "weights/start.safetensors",
   "result": "weights/trained.safetensors",
-  "sizes": [768],
-  "size_odds": [1],
-  "batch": 12,
-  "workers": 3,
+  "views": [
+    { "input": 256, "scored": 256, "odds": 0.3 },
+    { "input": 384, "scored": 384, "odds": 0.2 },
+    { "input": 384, "scored": 640, "odds": 0.15 },
+    { "input": 384, "scored": 768, "odds": 0.1 },
+    { "input": 768, "scored": 768, "odds": 0.15 },
+    { "input": 768, "scored": 1024, "odds": 0.1 }
+  ],
+  "batch": 24,
+  "workers": 6,
   "rate": 0.0001,
-  "encoder_rate": 0.3,
-  "added_rate": 5,
+  "added_rate": 2,
+  "checker_rate": 8,
   "strokes": 6,
-  "mix": {
-    "composed": 0.1,
-    "photos": 0.35,
-    "paintings": 0.3,
-    "pieces": 0.25
-  },
-  "seed": 1,
+  "seed": 12,
   "report_every": 100,
-  "hidden": 512,
   "bits": 4,
-  "steps": 30000,
-  "rest": 0.2
+  "steps": 20000
 }

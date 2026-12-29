@@ -15,7 +15,8 @@ Photos and outlines from
   own page. Photos larger than 1,024 px are made smaller.
 - Outlines are by Google LLC, under
   [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/). Changed: made black and
-  white and resized to the photo. Outlines that SAM 2.1 disagrees with are not used.
+  white and resized to the photo. Training uses the boxes around them, and only checks
+  its own outlines against these.
 - Google asks users to check each photo's license for themselves and gives no
   warranty.
 
@@ -29,12 +30,31 @@ dedication or a
 [Public Domain Mark](https://creativecommons.org/publicdomain/mark/1.0/). PD12M names
 the collection a picture comes from, but not its maker or its original page.
 
+## `products.tsv`
+
+Product photos from
+[Amazon Berkeley Objects](https://amazon-berkeley-objects.s3.amazonaws.com/index.html),
+under [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/).
+
+- Credit for the images: Amazon.com.
+- Credit for the dataset: Matthieu Guillaumin, Thomas Dideriksen, Kenan Deng, Himanshu
+  Arora, Jasmine Collins (UC Berkeley) and Jitendra Malik (UC Berkeley).
+- Changed: made smaller, cut out of the white background and placed on other pictures
+  with new light and shadows.
+
 ## `cutouts.tsv`
 
 - `fluent`: [Fluent Emoji](https://github.com/microsoft/fluentui-emoji), Copyright
   (c) Microsoft Corporation, MIT License.
 - `kenney`: game art by [Kenney](https://kenney.nl), CC0, from the copy at
   [eturner58/game-assets](https://github.com/eturner58/game-assets).
+
+## `subjects.tsv`
+
+Where the subjects are in the pictures of the trainings before this one: the corners of
+each box and the size of the grid they were measured on. `looks` is how many times SAM 2.1
+looked at each subject. Some boxes were measured around Open Images' outlines, by Google
+LLC, under CC BY 4.0. Grounding DINO and SAM 2.1 found the others.
 
 ## `test.tsv` and `test-outlines/`
 

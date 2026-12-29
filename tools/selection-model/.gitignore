@@ -4,7 +4,7 @@ __pycache__/
 *.json
 !recipe.json
 !outline-recipe.json
-!close-recipe.json
+!refiner-recipe.json
 weights/*
 !weights/start.safetensors
 !weights/selection.safetensors

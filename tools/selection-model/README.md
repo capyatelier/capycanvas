@@ -14,115 +14,172 @@ every training picture, and the weights it starts from.
 | --- | --- |
 | `sources/` | Lists of every picture used, their licenses, and the test pictures' outlines |
 | `download.py` | Fetches those pictures |
-| `outline_with_teacher.py`, `build_index.py` | Outline the pictures and collect usable ones |
+| `outline_pictures.py`, `teacher.py` | Outline the subjects with SAM 2.1 |
+| `collect.py` | Cuts out the products and lists everything training uses |
+| `train_refiner.py`, `refiner.py`, `refiner-recipe.json` | A helper network that cleans the edges of those outlines |
+| `refine_outlines.py`, `labels.py`, `regions.py` | Clean the outlines and mark the places that can't be trusted |
 | `examples.py`, `strokes.py`, `selecting.py`, `edge.py` | Make examples, paint strokes, and pick and trace the answer as the app does |
-| `model.py`, `shrink.py`, `train.py`, `recipe.json` | The network, 4-bit rounding, training and its settings |
-| `close-recipe.json` | Settings for the second training, which looks at pictures up close |
-| `train_outline.py`, `outline-recipe.json` | Training of the outline part and its settings |
-| `blend.py` | Averages the outline parts of two trainings |
+| `model.py`, `checker.py`, `shrink.py`, `train.py`, `recipe.json` | The network, 4-bit rounding, training and its settings |
+| `train_outline.py`, `outline-recipe.json`, `blend.py` | Training of the lasso part, and averaging two of them |
 | `evaluate.py` | Scores a set of weights |
-| `export.py` | Packs weights into the file the app ships |
-| `make_look_fixture.py` | Writes the reference answers used by the Rust renderer tests |
+| `export.py`, `make_look_fixture.py` | Pack weights into the file the app ships, and write the answers its tests expect |
 | `weights/` | The weights training starts from, and the trained ones |
 
 ## Train it
 
-Needs Linux, Python 3.12, an NVIDIA GPU with 16 GB and about 30 GB of disk. Run
-everything from this folder.
+Needs Linux, Python 3.12 or later, an NVIDIA GPU with 40 GB and about 45 GB of disk.
+Run everything from this folder.
 
 ```sh
 python -m venv venv && venv/bin/pip install -r requirements.txt
 venv/bin/python download.py pictures
-venv/bin/python outline_with_teacher.py pictures
-venv/bin/python build_index.py pictures 8
+venv/bin/python outline_pictures.py pictures
+venv/bin/python collect.py pictures 8
+venv/bin/python train_refiner.py refiner-recipe.json
+venv/bin/python refine_outlines.py pictures
 venv/bin/python train.py recipe.json
-venv/bin/python train.py close-recipe.json
-venv/bin/python train_outline.py outline-recipe.json '{ "rough_moves": 0, "result": "weights/unmoved.safetensors" }'
-venv/bin/python train_outline.py outline-recipe.json
-venv/bin/python blend.py weights/unmoved.safetensors weights/with-outlines.safetensors 0.75 weights/blended.safetensors
-venv/bin/python evaluate.py weights/blended.safetensors result.json
-venv/bin/python export.py weights/blended.safetensors weights/blended.bin
+venv/bin/python evaluate.py weights/trained.safetensors result.json
+venv/bin/python export.py weights/trained.safetensors weights/trained.bin
 ```
 
-The first training makes `weights/trained.safetensors`. The second makes
-`weights/close.safetensors` from it: it changes only the part that chooses the pixels,
-not the part that reads the picture. `train_outline.py` adds the outline part and
-changes nothing else, so Paint selection gives the same answers with or without it. A
-new run comes out close to the shipped one, not identical: graphics
-cards round differently and each worker draws its own examples.
+| Step | Makes | Time on an RTX PRO 6000 |
+| --- | --- | --- |
+| `outline_pictures.py` | `first-outlines/` in `pictures`, and a list of them | 4 hours |
+| `collect.py` | `index.json` there, and a cutout of each product | 5 minutes |
+| `train_refiner.py` | `weights/refiner.safetensors` | 50 minutes |
+| `refine_outlines.py` | `labels/` in `pictures` | 8 hours |
+| `train.py` | `weights/trained.safetensors` | 2 hours |
 
-The network the app ships is `weights/selection.safetensors`. The file records the
-recipe of each training and the SHA-256 of the weights and picture list it used. Its
-trainings came in another order: the outline part was added before the second training,
-which was done in two runs, the first 8,000 steps without flat shapes. No training after
-the first changed the part that reads the picture, so the parts still fit. `export.py` without a second name writes the app's file.
+Both outline steps can be shared between processes or cards: `outline_pictures.py
+pictures 0 3` does the first third, `1 3` and `2 3` the others. After a stop, the same
+command goes on where it was.
+
+`export.py` without a second name writes the app's file, and
+`make_look_fixture.py weights/selection.safetensors` the answers the app's tests
+compare it with.
 
 Tests: `venv/bin/python -m unittest discover -s tests`.
 
+### What a second run gives
+
+A close network, not the same one:
+
+- The shipped refiner was trained in several runs without a fixed seed.
+- The pictures added for this training were shrunk by another method than `download.py`
+  uses. SAM then picks some other subjects in the artworks.
+- The order of the pictures decides which examples are drawn, and graphics cards round
+  differently.
+
+### Where the shipped network comes from
+
+`weights/selection.safetensors` is the network in the app. `train.py` made it from
+`weights/start.safetensors`, which came from
+[MobileSAM](https://github.com/ChaoningZhang/MobileSAM) through two earlier trainings.
+Their scripts are in this folder's history, at `60f7b97ca7` and at the change named
+"Paint snapped selections live around the pen". The part that reads the picture and the
+lasso part are unchanged from there. Each file of
+weights records its recipe and the SHA-256 of the weights and picture list it used.
+
+### The lasso part
+
+`train.py` keeps the lasso part it finds in the weights it starts from. To train a new
+one:
+
+```sh
+venv/bin/python train_outline.py outline-recipe.json '{ "rough_moves": 0, "result": "weights/unmoved.safetensors" }'
+venv/bin/python train_outline.py outline-recipe.json
+venv/bin/python blend.py weights/unmoved.safetensors weights/with-outlines.safetensors 0.75 weights/blended.safetensors
+```
+
+Each training takes about 80 minutes. It changes nothing else, so Paint selection gives
+the same answers with or without it. The shipped lasso part was trained at
+`60f7b97ca7`, on the pictures and outlines of that time.
+
 ## Train it on your own pictures
 
-Put your pictures in a folder, and for each subject an outline of the same size: white
-inside the subject, black outside. List them in `index.json` there. `group` is any name, `weight` how often a picture is used.
+Put your pictures in a folder, and for each subject an outline of the same size in
+`labels/` there: a PNG that is white inside the subject and black outside. List them in
+`index.json`. `look` is `photo` or `art`.
 
 ```json
 {
   "cutouts": [],
   "backdrops": [],
-  "outlined": [
-    { "file": "knight.jpg", "mask": "knight-outline.png", "whole": null, "beside": [], "group": "mine", "weight": 1 },
-    { "file": "knight.jpg", "mask": "knight-helmet.png", "whole": "knight-outline.png", "beside": [], "group": "mine", "weight": 1 }
+  "products": {},
+  "pictures": [
+    { "file": "knight.jpg", "look": "art", "outlines": [
+      { "name": "knight", "whole": null, "beside": [] },
+      { "name": "helmet", "whole": "knight", "beside": [] }
+    ] }
   ]
 }
 ```
 
-The second line is a part. It teaches taking the helmet off and putting it back. Then
-continue from the shipped network:
+The second outline is a part. It teaches taking the helmet off and putting it back.
+`beside` names other subjects in the picture that don't touch this one. Then continue
+from the shipped network:
 
 ```sh
-venv/bin/python train.py close-recipe.json '{
-  "pictures": "my-pictures", "mix": { "mine": 1 },
+venv/bin/python train.py recipe.json '{
+  "pictures": "my-pictures",
   "start": "weights/selection.safetensors", "result": "weights/mine.safetensors",
   "steps": 2000, "rate": 0.00004 }'
 ```
 
-The result has no outline part, so the lassos would follow colors alone. To add one:
+The lasso part stays as it was. To train it on your pictures too:
 
 ```sh
 venv/bin/python train_outline.py outline-recipe.json '{
-  "pictures": "my-pictures", "mix": { "mine": 1, "composed": 0 },
+  "pictures": "my-pictures", "composed": 0,
   "start": "weights/mine.safetensors", "result": "weights/mine-outlines.safetensors" }'
 ```
 
 ## How it was trained
 
-The starting point is [MobileSAM](https://github.com/ChaoningZhang/MobileSAM), an
-open-weight model. We added inputs for the painted area, two connections that keep
+The network is MobileSAM with inputs for the painted area, two connections that keep
 fine edges, and a smaller decoder. Most large layers are rounded to 4 bits, smaller
-ones and those that enlarge the picture to 8, and the smallest keep 16 or 32.
+ones and those that enlarge the picture to 8, and the smallest keep 16 or 32. This
+training changes only the part that chooses the pixels, not the part that reads the
+picture. In the same run it trains `checker.py`, which marks where an answer's edge is
+wrong. The app doesn't use that part yet.
 
-### The selection part
+### The right answers
 
-Strokes are always simulated. The first training shows whole pictures and large
-sections of them, 768 pixels wide. The second shows what the app shows: a square around
-the stroke, shrunk or enlarged to 256, 384 or 512 pixels. Half of them are about one and
-a half times as wide as the subject, most others only a few brush widths, so that a
-large subject runs out of them. Some strokes stop halfway, as they do while you paint.
+No person drew the outlines used here. They are made in two steps.
 
-| First | Second | Picture | Outline |
-| ---: | ---: | --- | --- |
-| 35 % | 30 % | A subject in a photo | Drawn by people for Open Images |
-| 30 % | 26 % | A subject in a painting, print or drawing | Made by the models below |
-| 25 % | 23 % | A part of a subject, such as a head or a hat, in any of these pictures | People or models, as above |
-| 10 % | 9 % | One to three cutouts on another picture, with new light, hair or outlines | Exact, from the cutout |
-| | 12 % | Flat shapes over each other, with or without ink lines | Exact |
+1. SAM 2.1 outlines the subject in a box. For the photos added for this training, people
+   drew the boxes. In the added artworks SAM finds up to six subjects itself. The boxes
+   for earlier pictures are in `sources/subjects.tsv`: around outlines people drew, or
+   found by Grounding DINO. An outline is dropped if SAM rates it below 0.75, or if it
+   overlaps the one a person drew by less than half.
+2. SAM's outlines are 256 pixels wide, too coarse for hair, straps and narrow gaps. The
+   refiner looks at the picture again in small windows along the outline and redraws it.
+   It learned that from pictures whose edges are exact: products, cutouts and shapes.
 
-Training strokes add and remove. Most examples with a part start from something already
-selected: the whole subject, the part alone, or the subject without it. That teaches
-taking a head off a figure and putting it back. In the others nothing is selected yet
-and only the part is wanted.
+A label holds the outline and, next to it, how far each place can be trusted. Places
+where the two disagree over a large area, or where a gap may or may not be open, don't
+count in training.
 
-`examples.py` makes the examples of the second training. The shipped network's first
-training used an earlier version of it, which is in this repository's history.
+### The examples
+
+A third of the examples are photos and a third artworks. The last third are made by
+`examples.py`: products and cutouts placed on another picture, with new light and
+shadows, and flat shapes over each other. Those are synthetic, and their outlines are
+exact. All strokes are simulated too.
+
+| Share | What the stroke has to do |
+| ---: | --- |
+| 12 % | Select a subject from nothing |
+| 22 % | Select only a part, such as a head or a hat |
+| 10 % | Add a part to what is selected |
+| 14 % | Take a part off |
+| 10 % | Bring back a piece that is missing |
+| 10 % | Take off what spilled over |
+| 22 % | Select a subject with open gaps, closed pockets or thin parts |
+
+The network sees what the app shows it: a square around the stroke, shrunk or enlarged
+to 256, 384 or 768 pixels. Its answer is compared at up to 1,024 pixels, so that it
+learns finer edges than it sees. `recipe.json` has the shares.
 
 ### Looking around the pen
 
@@ -133,20 +190,22 @@ closer square also looked, its answer counts too, because it saw more detail, an
 more of the wider square it covered, the more it counts.
 After a stroke on something larger than about 540 pixels, it looks at the last square once
 more, shrunk to 768 pixels instead of 384, for finer edges and gaps.
+Squares at least four times as wide as the network's input are read from a half-size copy
+of the drawing, which is made once. On 113 large pictures this changed nothing certain.
 `selecting.py` does the same with finished strokes.
 
-### The outline part
+### How the lasso part is trained
 
 `train_outline.py` keeps the finished network as it is and trains 120,000 more
 weights (0.12 MB in the app) that read its inner layers. For each
 pixel of the picture, shrunk to 768 pixels, they answer how likely an outline passes
 there. The target is a thin line on the subject's rim, plus the rim of the whole
-subject when the example is a part. The pictures are the same, in other shares: 35 %
-cutouts, 25 % photos, 25 % paintings and 15 % parts. The average error 14 pixels or
+subject when the example is a part. 35 % of the examples are cutouts, 15 % parts, and
+the rest whole subjects in photos and artworks. The average error 14 pixels or
 more inside the subject counts 2.5 times as much as the average error that far
 outside, to keep out stripes, folds and highlights.
 
-Outlines drawn by people or made by a model are often a pixel or two off. They count
+Outlines in photos and artworks can be a pixel or two off. They count
 0.15 as much as the exact ones from cutouts. Training can also redraw them first, at
 most 3 pixels away (`rough_moves`), so that they separate the colors on both sides
 better and stay smooth. The idea of correcting outlines during training is from
@@ -163,45 +222,50 @@ hand. Without a map it uses the colors alone.
 ## Where the pictures come from
 
 Only pictures released by the people who made them, or in the public domain. The
-photos come from Open Images V7, paintings, prints and backgrounds from PD12M, and
-cutouts from Microsoft's Fluent Emoji and Kenney's game art.
+photos come from Open Images V7, artworks and backgrounds from PD12M, products from
+Amazon Berkeley Objects, and cutouts from Microsoft's Fluent Emoji and Kenney's game art.
 [`sources/NOTICES.md`](sources/NOTICES.md) has the credits and licenses.
 
-Outlines that a person didn't draw come from two open-weight models,
+Two open-weight models helped with the outlines,
 [SAM 2.1](https://github.com/facebookresearch/sam2) and
 [Grounding DINO](https://github.com/IDEA-Research/GroundingDINO), both Apache 2.0.
 
-One picture in twelve is kept out of training: all photos under the same author name,
-all variants of an emoji and whole packs of game art stay together. `evaluate.py`
-scores only pictures from that part.
+`evaluate.py` scores only pictures that no training used. One background, cutout and
+earlier picture in twelve is kept out, together with all others by the same maker. The
+11,690 photos added for this training were kept apart by picture only. Some are by
+people who also took a test photo.
 
 ## Scores
 
 ### Paint selection
 
-These are the scores after the first training, on the test list of that time: 341
-subjects and parts in 308 pictures. How closely the selection matches the right answer,
-where 1 is exact:
+200 subjects in 200 pictures that no training used, scored once with the shipped
+weights. How closely the selection matches the right answer, where 1 is exact, in the
+app before and now:
 
-| Selecting from nothing | Subjects | After 1 stroke | After 3 strokes |
-| --- | ---: | ---: | ---: |
-| Art | 95 | 0.92 | 0.95 |
-| Nature and objects | 25 | 0.89 | 0.94 |
-| Photos | 121 | 0.85 | 0.93 |
+| Selecting from nothing | Subjects | After 1 stroke | After 3 strokes | 1 stroke, large page | 3 strokes, large page |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Art | 27 | 0.88 → 0.89 | 0.92 → 0.94 | 0.27 → 0.85 | 0.63 → 0.94 |
+| Nature and objects | 73 | 0.90 → 0.91 | 0.94 → 0.96 | 0.72 → 0.88 | 0.88 → 0.95 |
+| Photos | 100 | 0.91 → 0.91 | 0.95 → 0.95 | 0.69 → 0.85 | 0.88 → 0.94 |
 
-| One correcting stroke | Fixes most of it | Makes it worse | Error left after 3 strokes |
-| --- | ---: | ---: | ---: |
-| Add a missing part | 91 % | 1 % | 3 % |
-| Fill a gap | 78 % | 4 % | 6 % |
-| Take off what spilled over | 75 % | 2 % | 5 % |
-| Take a part off | 61 % | 10 % | 10 % |
+On a large page the picture lies in the middle of another one, 2.7 times as wide and
+as high.
 
-Taking a part off is the weakest and the first thing to improve.
+| One correcting stroke | Tries | Fixes most of it | Makes it worse | Fixes most, large page | Makes it worse, large page |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Add a missing part | 82 | 93 → 96 % | 0 → 0 % | 77 → 96 % | 12 → 0 % |
+| Fill a gap | 200 | 73 → 86 % | 7 → 2 % | 48 → 84 % | 34 → 2 % |
+| Take off what spilled over | 199 | 77 → 88 % | 4 → 0 % | 54 → 86 % | 25 → 2 % |
+| Take a part off | 82 | 73 → 85 % | 10 → 1 % | 32 → 88 % | 28 → 0 % |
+
+The outline itself is the weakest: in photos, 68 % of it lies where it should after
+three strokes, the same as before.
 
 Strokes are simulated: each one is drawn inside the largest remaining mistake, which
-needs the right answer. The photos' outlines were drawn by people for Open Images,
-except those of 33 parts; the rest were made by the models above. `--set tuning` is
-what we compare versions on. `--set final` is scored once, before a network ships.
+needs the right answer. People outlined the photos for Open Images. The other outlines
+come from the models above, like those in training. `--set tuning` is what we compare versions on. `--set final` is
+scored once, before a network ships.
 
 ### Lassos
 

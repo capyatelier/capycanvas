@@ -221,6 +221,7 @@ class SelectionDecoder(nn.Module):
         self.transformer.norm_final_attn = nn.LayerNorm(WIDTH)
         self.iou_token, self.mask_tokens = nn.Embedding(1, WIDTH), nn.Embedding(GUESSES, WIDTH)
         self.output_upscaling = nn.Sequential(nn.ConvTranspose2d(WIDTH, WIDTH // 4, 2, 2), ChannelNorm(WIDTH // 4), nn.GELU(), nn.ConvTranspose2d(WIDTH // 4, WIDTH // 8, 2, 2), nn.GELU())
+        self.cells = None
         self.output_hypernetworks_mlps = nn.ModuleList(Readout(WIDTH // 8) for _ in range(GUESSES))
         self.iou_prediction_head = Readout(GUESSES)
         self.skip4, self.skip8 = nn.Conv2d(64, WIDTH // 8, 1), nn.Conv2d(128, WIDTH // 4, 1)
@@ -240,6 +241,7 @@ class SelectionDecoder(nn.Module):
         widen, norm, bend, widen_again, bend_again = self.output_upscaling
         x = bend(norm(widen(cells.transpose(1, 2).view(batch, width, height, length)) + self.skip8(medium)))
         x = bend_again(widen_again(x) + self.skip4(fine))
+        self.cells = x
         weights = torch.stack([readout(tokens[:, 1 + number]) for number, readout in enumerate(self.output_hypernetworks_mlps)], 1)
         return (weights @ x.flatten(2)).view(batch, GUESSES, height * 4, length * 4), self.iou_prediction_head(tokens[:, 0])
 
