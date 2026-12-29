@@ -6,7 +6,7 @@ use layer_core::authored::{
     vector::{
         Cap, DrawPlan, FillRule, ItemId, Join, Mask, MaskCache, MaskId, OutlineBudget, Paint,
         PaintEntry, PathGeometry, PathItem, PlanOp, Stroke, Style, Subpath, chain_stretch,
-        map::PlaneMap, map_rings_through_chain, region, resolve_mask_rings, rings_bounds_opt,
+        map::PlaneMap, map_rings_through_chain, region, resolve_mask, resolve_mask_rings, rings_bounds_opt,
     },
 };
 
@@ -347,11 +347,7 @@ fn mask_local_bounds(
     if let Mask::Path { geometry, .. } = plan.mask(box_mask) {
         return geometry_local_bounds(geometry, tolerance);
     }
-    if let Some(rings) = cache.get(&(box_mask, tolerance.to_bits())) {
-        return rings_bounds_opt(rings);
-    }
-    let rings = resolve_mask_rings(plan, box_mask, tolerance, next_edge, cache, budget);
-    rings_bounds_opt(&rings)
+    rings_bounds_opt(&resolve_mask_rings(plan, box_mask, tolerance, next_edge, cache, budget))
 }
 
 struct PlanScope {
@@ -791,22 +787,19 @@ fn emit_plan_paint(
             let (lo, hi) = clip_rect(frame.clip);
             budget.visible = Some(inv.map_bounds([lo[0], lo[1], hi[0], hi[1]]));
         }
-        let rings = if opaque_direct
+        let mapped: Vec<Vec<[f64; 2]>> = if opaque_direct
             && let Mask::ClosedStroke { mask: inner, stroke: st } = plan.mask(mask)
         {
             let base = resolve_mask_rings(plan, *inner, local_tol, next_edge, mask_cache, budget);
-            region::stroke_rings_unjoined(&base, st, local_tol)
+            let rings = region::stroke_rings_unjoined(&base, st, local_tol);
+            rings.iter().map(|ring| ring.points.iter().map(|&p| op_frame.map(p)).collect()).collect()
         } else {
-            resolve_mask_rings(plan, mask, local_tol, next_edge, mask_cache, budget)
+            let placed = resolve_mask(plan, mask, local_tol, next_edge, mask_cache, budget);
+            let to_level = frame_affine(&op_frame);
+            placed.iter().flat_map(|one| one.contours(to_level)).map(Iterator::collect).collect()
         };
         budget.visible = prev_vis;
-        if !rings.is_empty() {
-            let mapped: Vec<Vec<[f64; 2]>> = rings
-                .iter()
-                .map(|ring| ring.points.iter().map(|&p| op_frame.map(p)).collect())
-                .collect();
-            bin_rings(out, entry, FillRule::NonZero, &mapped, frame.clip);
-        }
+        bin_rings(out, entry, FillRule::NonZero, &mapped, frame.clip);
         return;
     }
     let Some(maps) = plan.suffix_maps(suffix) else {

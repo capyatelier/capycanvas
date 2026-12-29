@@ -81,7 +81,7 @@ fn make_path(id: u64, x: f64, y: f64, w: f64, h: f64) -> PathItem {
 fn make_result_bytes(fit: f64) -> Vec<u8> {
     let outline = TextOutline {
         rule: FillRule::NonZero,
-        contours: Box::from([OutlineContour {
+        contours: std::sync::Arc::from([OutlineContour {
             start: [0.0, 0.0],
             segments: Box::from([OutlineSegment::Line([20.0, 0.0]), OutlineSegment::Line([20.0, 12.0]), OutlineSegment::Line([0.0, 12.0])]),
         }]),
@@ -701,7 +701,7 @@ fn story_span_rows_s7_0_through_s7_4_and_mark_counter() {
 
     let outline = TextOutline {
         rule: FillRule::NonZero,
-        contours: Box::from([OutlineContour {
+        contours: std::sync::Arc::from([OutlineContour {
             start: [0.0, 0.0],
             segments: Box::from([OutlineSegment::Line([1.0, 0.0]), OutlineSegment::Line([0.0, 1.0])]),
         }]),
@@ -1567,7 +1567,7 @@ fn story_plain_with_text_replace_text_and_box_or_ink_hit() {
 
     let ink_outline = TextOutline {
         rule: FillRule::NonZero,
-        contours: Box::from([OutlineContour {
+        contours: std::sync::Arc::from([OutlineContour {
             start: [0.0, 0.0],
             segments: Box::from([
                 OutlineSegment::Line([160.0, 0.0]),

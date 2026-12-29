@@ -2243,7 +2243,7 @@ pub(crate) async fn emit_vector_plan<Y: AsyncFnMut()>(
     }
     let mut close_text_at: Vec<usize> = Vec::new();
     let mut next_edge = 1u32;
-    let mut mask_cache: HashMap<(MaskId, u64), Vec<region::Ring>> = HashMap::new();
+    let mut mask_cache = MaskCache::new();
     let mut op_idx = 0usize;
 
     while op_idx < plan.ops.len() {

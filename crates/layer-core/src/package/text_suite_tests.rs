@@ -1113,7 +1113,7 @@ fn in_memory_result_validation_matches_wire_decode_on_samples_and_refusals() {
     canon.faces[0].axes = Box::from([(Tag4(*b"wght"), -0.0), (Tag4(*b"wdth"), 100.0)]);
     canon.fragments[0].origin = [-0.0, 16.0];
     canon.clusters[0].stops = Box::from([CaretStop { offset: 0, caret: [-0.0, 16.0], affinity: CaretAffinity::Downstream }]);
-    canon.playback.outlines[0].contours[0].start = [-0.0, 0.0];
+    Arc::make_mut(&mut canon.playback.outlines[0].contours)[0].start = [-0.0, 0.0];
     canon.playback.instances[0].transform = Affine64([1., -0.0, 0., 1., -0.0, 0.]);
     canon.playback.ink = Box::from([ResultDraw::Shape {
         coverage: Box::from([CoverageRef::Instance(0)]),
@@ -1158,9 +1158,9 @@ fn in_memory_result_validation_matches_wire_decode_on_samples_and_refusals() {
         ("r5-face-oob", Box::new(|r| r.clusters[0].primary_face = Some(9))),
         ("r5-bidi-127", Box::new(|r| r.clusters[0].bidi_level = 127)),
         ("r5-nan-stop", Box::new(|r| r.clusters[0].stops = Box::from([CaretStop { offset: 0, caret: [f64::NAN, 0.], affinity: CaretAffinity::Downstream }]))),
-        ("r6-empty-contours", Box::new(|r| r.playback.outlines[0].contours = Box::default())),
-        ("r6-empty-segments", Box::new(|r| r.playback.outlines[0].contours[0].segments = Box::default())),
-        ("r6-nan-point", Box::new(|r| r.playback.outlines[0].contours[0].start = [f32::NAN, 0.0])),
+        ("r6-empty-contours", Box::new(|r| r.playback.outlines[0].contours = Arc::default())),
+        ("r6-empty-segments", Box::new(|r| Arc::make_mut(&mut r.playback.outlines[0].contours)[0].segments = Box::default())),
+        ("r6-nan-point", Box::new(|r| Arc::make_mut(&mut r.playback.outlines[0].contours)[0].start = [f32::NAN, 0.0])),
         ("r7-outline-oob", Box::new(|r| r.playback.instances[0].outline = 9)),
         ("r7-glyph-face-oob", Box::new(|r| r.playback.instances[0].glyph = Some(GlyphProv { face: 9, gid: 1 }))),
         ("r7-glyph-gid-max", Box::new(|r| r.playback.instances[0].glyph = Some(GlyphProv { face: 0, gid: MAX_GLYPH_ID as u32 + 1 }))),

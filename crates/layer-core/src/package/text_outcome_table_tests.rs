@@ -967,7 +967,7 @@ fn review4_reading_bisection_100k_and_r11_negative_axis_order() {
             stamp: ResultStamp { mode: ResultMode::Native, composer: "capy/1".into(), shaper: "hb/1".into(), unicode: "16".into(), data_hash: None },
             outlines: Box::from([TextOutline {
                 rule: FillRule::NonZero,
-                contours: Box::from([OutlineContour { start: [0., 0.], segments: Box::from([OutlineSegment::Line([1., 0.]), OutlineSegment::Line([0., 1.])]) }]),
+                contours: std::sync::Arc::from([OutlineContour { start: [0., 0.], segments: Box::from([OutlineSegment::Line([1., 0.]), OutlineSegment::Line([0., 1.])]) }]),
             }]),
             instances: Box::from([ResultInstance { outline: 0, glyph: None, cluster: Some(0), transform: Affine64::default() }]),
             ink: Box::from([ResultDraw::Shape {

@@ -168,7 +168,7 @@ pub enum OutlineSegment { Line([f32; 2]), Cubic([f32; 2], [f32; 2], [f32; 2]) }
 #[derive(Clone, Debug, PartialEq)]
 pub struct OutlineContour { pub start: [f32; 2], pub segments: Box<[OutlineSegment]> }
 #[derive(Clone, Debug, PartialEq)]
-pub struct TextOutline { pub rule: FillRule, pub contours: Box<[OutlineContour]> }
+pub struct TextOutline { pub rule: FillRule, pub contours: Arc<[OutlineContour]> }
 impl TextOutline {
     pub fn stored_segments(&self) -> usize { self.contours.iter().map(|c| c.segments.len()).sum() }
     pub fn expanded_segments(&self) -> usize { self.contours.iter().map(|c| c.segments.len().saturating_add(1)).sum() }

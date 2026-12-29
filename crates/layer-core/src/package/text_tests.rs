@@ -301,7 +301,7 @@ fn step2_story_all_fields_absent_zero_default_and_outcomes() {
 
     let outline = TextOutline {
         rule: FillRule::NonZero,
-        contours: Box::from([OutlineContour {
+        contours: std::sync::Arc::from([OutlineContour {
             start: [0., 0.],
             segments: Box::from([OutlineSegment::Line([1., 0.]), OutlineSegment::Cubic([1., 0.5], [0.5, 1.], [0., 1.])]),
         }]),
@@ -741,7 +741,7 @@ fn step5_review3_semantic_fault_plus_cut_byte_is_invalid() {
 
     let outline = TextOutline {
         rule: FillRule::NonZero,
-        contours: Box::from([OutlineContour { start: [0., 0.], segments: Box::from([OutlineSegment::Line([1., 0.])]) }]),
+        contours: std::sync::Arc::from([OutlineContour { start: [0., 0.], segments: Box::from([OutlineSegment::Line([1., 0.])]) }]),
     };
     let mut w = WireWriter::new();
     encode_outline(&mut w, &outline);
@@ -780,7 +780,7 @@ fn step5_result_all_fields_coverage_refs_hints_and_package_roundtrip() {
     let frame = Frame::box_frame(64., 32.);
     let outline = TextOutline {
         rule: FillRule::NonZero,
-        contours: Box::from([OutlineContour {
+        contours: std::sync::Arc::from([OutlineContour {
             start: [0., 0.],
             segments: Box::from([OutlineSegment::Line([1., 0.]), OutlineSegment::Line([0., 1.])]),
         }]),

@@ -53,7 +53,7 @@ fn make_story(text: &str) -> Story {
 fn make_result(text: &str, fit: f64) -> TextResult {
     let outline = TextOutline {
         rule: FillRule::NonZero,
-        contours: Box::from([OutlineContour {
+        contours: std::sync::Arc::from([OutlineContour {
             start: [0.0, 0.0],
             segments: Box::from([OutlineSegment::Line([24.0, 0.0]), OutlineSegment::Line([24.0, 14.0]), OutlineSegment::Line([0.0, 14.0])]),
         }]),

@@ -9,6 +9,7 @@ use crate::authored::{
     vector::{FillRule, PathGeometry},
 };
 use crate::color::RgbColor;
+use std::sync::Arc;
 
 #[derive(Clone, Copy)]
 pub struct WireReader<'a> { data: &'a [u8], at: usize }
@@ -192,16 +193,27 @@ pub fn check_outline(
     o: &mut TextOutline, contours_total: &mut usize, segments_total: &mut usize,
     outcome: CheckOutcome, rule_id: u8,
 ) -> CheckResult<usize> {
-    let fin = |p: &mut [f32; 2]| -> CheckResult<()> {
-        for v in p { if !v.is_finite() { return Err(CheckError::invalid(2, "nonfinite f32")); } *v = canon_f32(*v); }
+    let mut negative_zero = false;
+    let mut check = |p: &[f32; 2]| {
+        if !p.iter().all(|v| v.is_finite()) { return Err(CheckError::invalid(2, "nonfinite f32")); }
+        negative_zero |= p.iter().any(|v| *v == 0. && v.is_sign_negative());
         Ok(())
     };
     check_outline_header(o.contours.len(), contours_total, outcome, rule_id)?;
-    for c in o.contours.iter_mut() {
-        fin(&mut c.start)?;
+    for c in o.contours.iter() {
+        check(&c.start)?;
         check_contour_count(c.segments.len(), segments_total, outcome, rule_id)?;
-        for s in c.segments.iter_mut() {
-            match s { OutlineSegment::Line(p) => fin(p)?, OutlineSegment::Cubic(a, b, p) => { fin(a)?; fin(b)?; fin(p)?; } }
+        for s in &c.segments {
+            match s { OutlineSegment::Line(p) => check(p)?, OutlineSegment::Cubic(a, b, p) => { check(a)?; check(b)?; check(p)?; } }
+        }
+    }
+    if negative_zero {
+        let canon = |p: &mut [f32; 2]| *p = (*p).map(canon_f32);
+        for c in Arc::make_mut(&mut o.contours) {
+            canon(&mut c.start);
+            for s in &mut c.segments {
+                match s { OutlineSegment::Line(p) => canon(p), OutlineSegment::Cubic(a, b, p) => { canon(a); canon(b); canon(p); } }
+            }
         }
     }
     Ok(outline_cost(o))

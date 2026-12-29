@@ -931,7 +931,7 @@ pub(crate) fn build_draw_plan(object: &VectorObject) -> DrawPlan {
     }
 }
 
-pub type MaskCache = HashMap<(MaskId, u64), Vec<region::Ring>>;
+pub type MaskCache = HashMap<(MaskId, u64), Arc<[region::PlacedRings]>>;
 
 #[derive(Clone, Copy, Debug, Default)]
 pub struct OutlineBudget {
@@ -996,38 +996,20 @@ pub fn map_rings_through_chain(
     cur
 }
 
-fn resolve_instance_rings(
-    playback: &PlaybackRef,
-    index: u32,
-    tolerance: f64,
-    next_edge: &mut u32,
-) -> Vec<region::Ring> {
+fn place_instance(playback: &PlaybackRef, index: u32, tolerance: f64, next_edge: &mut u32) -> Option<region::PlacedRings> {
     let pb = playback.get();
-    let Some(inst) = pb.instances.get(index as usize) else {
-        return Vec::new();
-    };
+    let inst = pb.instances.get(index as usize)?;
     let [a, b, c, d, _, _] = inst.transform.0;
     let det = a * d - b * c;
     if det.abs() <= 1e-18 || !det.is_finite() {
-        return Vec::new();
+        return None;
     }
-    let Ok(oi) = usize::try_from(inst.outline) else {
-        return Vec::new();
-    };
+    let outline = pb.outlines.get(usize::try_from(inst.outline).ok()?)?;
     let inst_scale = (INSTANCE_FLATTEN_TOLERANCE / tolerance.max(1e-6)) * inst.transform.max_scale();
-    let base = region::normalized_outline_rings(playback, oi, inst_scale);
-    if base.is_empty() {
-        return Vec::new();
-    }
-    let offset = *next_edge;
-    let mut max_id = 0u32;
-    for ring in base.iter() {
-        for &id in &ring.edge_ids {
-            max_id = max_id.max(id);
-        }
-    }
-    *next_edge = next_edge.wrapping_add(max_id.saturating_add(1)).max(1);
-    base.iter().map(|r| r.map_affine_offset(inst.transform, offset)).collect()
+    let shape = region::normalized_outline(outline, inst_scale)?;
+    let edge_offset = *next_edge;
+    *next_edge = next_edge.wrapping_add(shape.last_edge.saturating_add(1)).max(1);
+    Some(region::PlacedRings { shape, transform: inst.transform, edge_offset })
 }
 
 pub fn resolve_mask_rings(
@@ -1038,21 +1020,33 @@ pub fn resolve_mask_rings(
     cache: &mut MaskCache,
     budget: &mut OutlineBudget,
 ) -> Vec<region::Ring> {
+    resolve_mask(plan, mask, tolerance, next_edge, cache, budget).iter().flat_map(region::PlacedRings::rings).collect()
+}
+
+pub fn resolve_mask(
+    plan: &DrawPlan,
+    mask: MaskId,
+    tolerance: f64,
+    next_edge: &mut u32,
+    cache: &mut MaskCache,
+    budget: &mut OutlineBudget,
+) -> Arc<[region::PlacedRings]> {
     let key = (mask, tolerance.to_bits());
     if let Some(cached) = cache.get(&key) {
         return cached.clone();
     }
+    let in_place = |rings| region::PlacedRings::in_place(rings).into_iter().collect::<Vec<_>>();
     let result = match plan.mask(mask) {
         Mask::Empty => Vec::new(),
         Mask::ImageRegion(bid) => {
             let Some(binding) = plan.bindings.get(bid.0 as usize) else {
-                return Vec::new();
+                return Arc::default();
             };
-            image_mask::image_coverage_rings(&binding.image, binding.sampling, binding.transform, tolerance, next_edge)
+            in_place(image_mask::image_coverage_rings(&binding.image, binding.sampling, binding.transform, tolerance, next_edge))
         }
         Mask::Path { geometry, rule } => {
             let shape = region::flatten_geometry(geometry, *rule, |p| p, tolerance, next_edge);
-            region::normalize_shape(&shape.rings, shape.rule)
+            in_place(region::normalize_shape(&shape.rings, shape.rule))
         }
         Mask::PathStroke { geometry, stroke } => {
             let tmp = PathItem::new(
@@ -1065,56 +1059,20 @@ pub fn resolve_mask_rings(
                 .into_iter()
                 .map(region::Ring::simple)
                 .collect();
-            region::normalize_shape(&raw, FillRule::NonZero)
+            in_place(region::normalize_shape(&raw, FillRule::NonZero))
         }
-        Mask::Instance { playback, index } => resolve_instance_rings(playback, *index, tolerance, next_edge),
+        Mask::Instance { playback, index } => place_instance(playback, *index, tolerance, next_edge).into_iter().collect(),
         Mask::Union(range) => {
-            let mut normalized = Vec::new();
+            let mut members = Vec::new();
             let mut stack: Vec<MaskId> = plan.union_members(range.clone()).iter().rev().copied().collect();
             while let Some(mid) = stack.pop() {
                 match plan.mask(mid) {
-                    Mask::Empty => {}
-                    Mask::ImageRegion(bid) => {
-                        if let Some(binding) = plan.bindings.get(bid.0 as usize) {
-                            let rings = image_mask::image_coverage_rings(
-                                &binding.image,
-                                binding.sampling,
-                                binding.transform,
-                                tolerance,
-                                next_edge,
-                            );
-                            if !rings.is_empty() {
-                                normalized.push(rings);
-                            }
-                        }
-                    }
-                    Mask::Union(r) => {
-                        for &c in plan.union_members(r.clone()).iter().rev() {
-                            stack.push(c);
-                        }
-                    }
-                    Mask::Instance { playback, index } => {
-                        let rings = resolve_instance_rings(playback, *index, tolerance, next_edge);
-                        if !rings.is_empty() {
-                            normalized.push(rings);
-                        }
-                    }
-                    Mask::Path { geometry, rule } => {
-                        let shape = region::flatten_geometry(geometry, *rule, |p| p, tolerance, next_edge);
-                        let rings = region::normalize_shape(&shape.rings, shape.rule);
-                        if !rings.is_empty() {
-                            normalized.push(rings);
-                        }
-                    }
-                    _ => {
-                        let resolved = resolve_mask_rings(plan, mid, tolerance, next_edge, cache, budget);
-                        if !resolved.is_empty() {
-                            normalized.push(resolved);
-                        }
-                    }
+                    Mask::Union(r) => stack.extend(plan.union_members(r.clone()).iter().rev()),
+                    Mask::Instance { playback, index } => members.extend(place_instance(playback, *index, tolerance, next_edge)),
+                    _ => members.extend_from_slice(&resolve_mask(plan, mid, tolerance, next_edge, cache, budget)),
                 }
             }
-            region::union_normalized(&normalized)
+            region::union_placed(members)
         }
         Mask::ClosedStroke { mask: inner, stroke } => {
             let base = resolve_mask_rings(plan, *inner, tolerance, next_edge, cache, budget);
@@ -1125,15 +1083,15 @@ pub fn resolve_mask_rings(
             if !complete {
                 budget.incomplete = true;
             }
-            rings
+            in_place(rings)
         }
         Mask::Intersect { mask: inner, cut, rule } => {
             let subj = resolve_mask_rings(plan, *inner, tolerance, next_edge, cache, budget);
             if subj.is_empty() {
-                return Vec::new();
+                return Arc::default();
             }
             let cut_shape = region::flatten_geometry(cut, *rule, |p| p, tolerance, next_edge);
-            region::intersect_regions(&subj, &cut_shape.rings, *rule)
+            in_place(region::intersect_regions(&subj, &cut_shape.rings, *rule))
         }
         Mask::Map { mask: inner, step } => {
             let plane_map = match step {
@@ -1141,20 +1099,18 @@ pub fn resolve_mask_rings(
                 PlanStep::Map(op) => map::PlaneMap::new(op),
             };
             let Some(plane_map) = plane_map else {
-                return Vec::new();
+                return Arc::default();
             };
             match &plane_map {
                 map::PlaneMap::Affine(m) => {
                     let inner_tol = tolerance / m.max_scale().max(1e-6);
-                    resolve_mask_rings(plan, *inner, inner_tol, next_edge, cache, budget)
-                        .into_iter()
-                        .map(|r| r.map_affine(*m))
-                        .collect()
+                    let placed = resolve_mask(plan, *inner, inner_tol, next_edge, cache, budget);
+                    placed.iter().map(|one| region::PlacedRings { transform: m.compose(one.transform), ..one.clone() }).collect()
                 }
                 _ => {
                     let initial = resolve_mask_rings(plan, *inner, tolerance, next_edge, cache, budget);
                     if initial.is_empty() {
-                        return Vec::new();
+                        return Arc::default();
                     }
                     let rings = if let Some(b) = rings_bounds_opt(&initial) {
                         let stretch = plane_map.stretch(b);
@@ -1167,11 +1123,12 @@ pub fn resolve_mask_rings(
                     } else {
                         initial
                     };
-                    region::map_region(&rings, &plane_map, tolerance)
+                    in_place(region::map_region(&rings, &plane_map, tolerance))
                 }
             }
         }
     };
+    let result: Arc<[region::PlacedRings]> = result.into();
     cache.insert(key, result.clone());
     result
 }
@@ -1220,7 +1177,7 @@ mod tests {
     fn sample_outline() -> TextOutline {
         TextOutline {
             rule: FillRule::NonZero,
-            contours: Box::from([OutlineContour {
+            contours: std::sync::Arc::from([OutlineContour {
                 start: [0., 0.],
                 segments: Box::from([OutlineSegment::Line([10., 0.]), OutlineSegment::Line([10., 10.]), OutlineSegment::Line([0., 10.])]),
             }]),

@@ -1524,7 +1524,7 @@ mod text_letters_tests {
         use layer_core::authored::text::OutlineSegment;
         use layer_core::authored::vector::Segment;
         let mut out = Vec::with_capacity(outline.contours.len());
-        for contour in &outline.contours {
+        for contour in outline.contours.iter() {
             let mut cur = inst_transform.map([f64::from(contour.start[0]), f64::from(contour.start[1])]);
             let first = cur;
             let mut segs = Vec::with_capacity(contour.segments.len() + 1);

@@ -1919,3 +1919,42 @@ fn pictures_in_bent_text_turn_with_it_on_the_canvas_and_in_svg() {
         }
     }
 }
+
+#[test]
+fn letters_of_connected_scripts_join_without_a_gap() {
+    use layer_core::authored::vector::{Mask, MaskCache, OutlineBudget, region, resolve_mask_rings};
+    let area = |rings: &[region::Ring]| rings.iter().map(region::Ring::signed_area).sum::<f64>();
+    let holes = |rings: &[region::Ring]| rings.iter().filter(|ring| ring.signed_area() < 0.).count();
+    for (font, words, tracking) in [
+        ("noto-kufi-arabic", "السلام عليكم", 0.),
+        ("amiri", "السلام عليكم", 0.),
+        ("kalam", "नमस्ते क्षेत्र", 0.),
+        ("pacifico", "Illuminated ferry", 0.),
+        ("comic-neue", "Illuminated ferry", -0.1),
+    ] {
+        let (_, bytes, _) = described_library_face(font, 0);
+        let mut fonts = layer_text::MemoryFontSource::new();
+        fonts.add_font_bytes(bytes.into(), 0, Some(font), layer_text::FontOrigin::Library, false).unwrap();
+        let face = fonts.candidates_slice()[0].descriptor.clone();
+        for (size, at) in [(7.3, [0.37, 11.9]), (24., [103.21, 0.5]), (61.7, [-40.63, 7.77]), (240., [1900.1, 2.03])] {
+            let style = CharStyle { size: Some(size), tracking: Some(Length::em(tracking)), ..CharStyle::new(0) };
+            let story = Story::plain(words, face.clone(), style, ParagraphStyle::default(), WritingMode::HorizontalTb).unwrap();
+            let (text, _) = compose_real_text(&fonts, story, Frame::point(), tx(at[0], at[1]));
+            let plan = text.draw_plan();
+            for tolerance in [0.25, 0.01] {
+                let resolve = |mask| resolve_mask_rings(&plan, mask, tolerance, &mut 1, &mut MaskCache::new(), &mut OutlineBudget::default());
+                let (union, members) = (0..).map(layer_core::authored::vector::MaskId).find_map(|id| match plan.mask(id) {
+                    Mask::Union(members) => Some((resolve(id), members.clone())),
+                    _ => None,
+                }).unwrap();
+                let letters: Vec<region::Ring> = plan.union_members(members).iter().flat_map(|&letter| resolve(letter)).collect();
+                let joined = region::normalize_shape(&letters, FillRule::NonZero);
+                let name = format!("{font} {size} {tolerance}");
+                assert_eq!((union.len(), holes(&union)), (joined.len(), holes(&joined)), "{name}");
+                assert!((area(&union) - area(&joined)).abs() <= area(&joined) * 1e-4, "{name}");
+                let border = |rings: &[region::Ring]| area(&region::stroke_rings(rings, &Stroke::new(paint([0., 0., 0., 1.]), size * 0.05), tolerance));
+                assert!((border(&union) - border(&joined)).abs() <= border(&joined) * 1e-3, "{name}");
+            }
+        }
+    }
+}

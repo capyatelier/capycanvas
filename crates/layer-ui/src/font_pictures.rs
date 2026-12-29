@@ -67,7 +67,7 @@ impl Letters {
                 Point::new(x as f32, y as f32)
             };
             let commands = &mut paths[usize::from(outline.rule == FillRule::EvenOdd)].1;
-            for contour in &outline.contours {
+            for contour in outline.contours.iter() {
                 commands.push(Command::MoveTo(at(contour.start)));
                 commands.extend(contour.segments.iter().map(|segment| match *segment {
                     OutlineSegment::Line(to) => Command::LineTo(at(to)),

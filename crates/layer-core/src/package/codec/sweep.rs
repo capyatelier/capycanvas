@@ -233,7 +233,7 @@ pub(super) fn generate(directory: &Path) {
                 stamp: ResultStamp { mode: ResultMode::Native, composer: "capy/1".into(), shaper: "test/1".into(), unicode: "".into(), data_hash: None },
                 outlines: Box::from([TextOutline {
                     rule: FillRule::NonZero,
-                    contours: Box::from([OutlineContour {
+                    contours: std::sync::Arc::from([OutlineContour {
                         start: [0., 0.],
                         segments: Box::from([OutlineSegment::Line([1., 0.]), OutlineSegment::Line([0., 1.])]),
                     }]),

@@ -924,6 +924,27 @@ fn worker_coalescing_cancellation_and_warm_equals_cold_byte_for_byte() {
 }
 
 #[test]
+fn text_laid_out_again_shares_the_outlines_of_its_letters() {
+    let fonts = make_kit_source();
+    let mut composer = Composer::new();
+    let mut lay_out = |size: f64, width: f64| {
+        let optical_size = Some(layer_core::authored::text::OpticalSize::FontDefault);
+        let style = CharStyle { size: Some(size), optical_size, ..CharStyle::default() };
+        let font = FontDescriptor::new(vec![Arc::from("Adwaita Sans")]);
+        let story = Story::plain("We took the blue train", font, style, ParagraphStyle::default(), layer_core::authored::text::WritingMode::HorizontalTb).unwrap();
+        let input = ComposeInput::new(Arc::new(story), Arc::new(Frame::box_frame(width, 400.0)));
+        let Outcome::Ready(set) = composer.compose(&input, &fonts, &mut Work::default()) else { panic!("laid out") };
+        set.result.playback.outlines.clone()
+    };
+    let first = lay_out(20.0, 440.0);
+    for (size, width) in [(20.0, 90.0), (31.0, 440.0)] {
+        let again = lay_out(size, width);
+        assert_eq!(first.len(), again.len());
+        assert!(first.iter().zip(&again).all(|(a, b)| Arc::ptr_eq(&a.contours, &b.contours)), "{size} {width}");
+    }
+}
+
+#[test]
 fn speed_milestone_b_warm_drag_and_even_lines() {
     let fonts = make_kit_source();
     let mut composer = Composer::new();

@@ -2,7 +2,7 @@ use super::{
     FillRule, Join, PathGeometry, Segment, Stroke,
     outline::{add, arc, cross, dot, left_of, sub, unit},
 };
-use crate::authored::text::{OutlineSegment, TextOutline};
+use crate::authored::text::{OutlineContour, OutlineSegment, TextOutline};
 use i_overlay::core::edge_data::{EdgeDataMerge, OverlayEdgeData};
 use i_overlay::core::edge_overlay::{EdgeOverlay, InputEdge};
 use i_overlay::core::fill_rule::FillRule as OverlayFillRule;
@@ -10,6 +10,7 @@ use i_overlay::core::overlay::{ContourDirection, ShapeType};
 use i_overlay::core::overlay_rule::OverlayRule;
 use i_overlay::i_float::int::point::IntPoint;
 use i_overlay::segm::boolean::ShapeCountBoolean;
+use std::sync::Arc;
 
 pub const LAYOUT_TOLERANCE: f64 = 0.35;
 const DEFAULT_SCALE: f64 = 65536.0;
@@ -36,29 +37,22 @@ impl Ring {
         self.map_affine_offset(affine, 0)
     }
 
-    pub fn map_affine_offset(&self, affine: super::Affine64, edge_offset: u32) -> Self {
-        let [a, b, c, d, _, _] = affine.0;
-        let det = a * d - b * c;
+    fn map_affine_offset(&self, affine: super::Affine64, edge_offset: u32) -> Self {
+        let mirrored = mirrors(affine);
         let n = self.points.len();
-        let has_ids = self.edge_ids.len() == n;
         let shift_id = |id: u32| if id == 0 { 0 } else { id.wrapping_add(edge_offset).max(1) };
-        if det < 0.0 && n > 0 {
-            let mut points = Vec::with_capacity(n);
-            let mut edge_ids = Vec::with_capacity(n);
-            for i in (0..n).rev() {
-                points.push(affine.map(self.points[(i + 1) % n]));
-                edge_ids.push(if has_ids { shift_id(self.edge_ids[i]) } else { 0 });
-            }
-            Self { points, edge_ids }
+        let edge_ids = if self.edge_ids.len() == n {
+            (0..n).map(|i| shift_id(self.edge_ids[if mirrored { n - 1 - i } else { i }])).collect()
         } else {
-            let points = self.points.iter().map(|&p| affine.map(p)).collect();
-            let edge_ids = if has_ids {
-                self.edge_ids.iter().map(|&id| shift_id(id)).collect()
-            } else {
-                vec![0; n]
-            };
-            Self { points, edge_ids }
-        }
+            vec![0; n]
+        };
+        Self { points: self.mapped_points(affine, mirrored).collect(), edge_ids }
+    }
+
+    #[inline]
+    fn mapped_points(&self, affine: super::Affine64, reversed: bool) -> impl ExactSizeIterator<Item = [f64; 2]> {
+        let n = self.points.len();
+        (0..n).map(move |i| affine.map(self.points[if reversed && i > 0 { n - i } else { i }]))
     }
 
     pub fn signed_area(&self) -> f64 {
@@ -88,6 +82,97 @@ impl Ring {
         }
         b
     }
+}
+
+fn mirrors(affine: super::Affine64) -> bool {
+    affine.mirror() != [1.; 2]
+}
+
+#[derive(Debug)]
+pub struct NormalizedRings { rings: Vec<Ring>, bounds: [f64; 4], pub(super) last_edge: u32 }
+
+impl NormalizedRings {
+    fn new(rings: Vec<Ring>) -> Option<Self> {
+        let bounds = rings_bounds(&rings)?;
+        let last_edge = rings.iter().flat_map(|ring| &ring.edge_ids).copied().max().unwrap_or(0);
+        Some(Self { rings, bounds, last_edge })
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct PlacedRings { pub(super) shape: Arc<NormalizedRings>, pub(super) transform: super::Affine64, pub(super) edge_offset: u32 }
+
+impl PlacedRings {
+    pub(super) fn in_place(rings: Vec<Ring>) -> Option<Self> {
+        Some(Self { shape: Arc::new(NormalizedRings::new(rings)?), transform: Default::default(), edge_offset: 0 })
+    }
+
+    pub fn rings(&self) -> impl Iterator<Item = Ring> {
+        self.shape.rings.iter().map(|ring| ring.map_affine_offset(self.transform, self.edge_offset))
+    }
+
+    #[inline]
+    pub fn contours(&self, outer: super::Affine64) -> impl Iterator<Item = impl ExactSizeIterator<Item = [f64; 2]>> {
+        let (affine, reversed) = (outer.compose(self.transform), mirrors(self.transform));
+        self.shape.rings.iter().map(move |ring| ring.mapped_points(affine, reversed))
+    }
+
+    fn reach(&self) -> [f64; 4] {
+        let [x0, y0, x1, y1] = self.transform.map_bounds(self.shape.bounds);
+        [x0 - MEETING_DISTANCE, y0 - MEETING_DISTANCE, x1 + MEETING_DISTANCE, y1 + MEETING_DISTANCE]
+    }
+
+    fn edges_in(&self, room: [f64; 4]) -> Vec<[[f64; 2]; 2]> {
+        let mut edges = Vec::new();
+        for mut points in self.contours(Default::default()) {
+            let Some(first) = points.next() else { continue };
+            let mut from = first;
+            for to in points.chain([first]) {
+                if boxes_touch(edge_box([from, to]), room) { edges.push([from, to]); }
+                from = to;
+            }
+        }
+        edges
+    }
+
+    fn covers_a_ring_of(&self, other: &Self) -> bool {
+        let Some(inverse) = self.transform.inverse() else { return true };
+        let local = inverse.compose(other.transform);
+        other.shape.rings.iter().filter_map(|ring| ring.points.first()).any(|&p| point_in_rings(local.map(p), &self.shape.rings))
+    }
+
+    fn meets(&self, other: &Self) -> bool {
+        let (a, b) = (self.reach(), other.reach());
+        let room = [a[0].max(b[0]), a[1].max(b[1]), a[2].min(b[2]), a[3].min(b[3])];
+        let (ours, theirs) = (self.edges_in(room), other.edges_in(room));
+        ours.len() * theirs.len() > COMPARED_EDGES
+            || ours.iter().any(|&a| theirs.iter().any(|&b| edges_meet(a, b)))
+            || self.covers_a_ring_of(other)
+            || other.covers_a_ring_of(self)
+    }
+}
+
+const MEETING_DISTANCE: f64 = 2.0 / DEFAULT_SCALE;
+const COMPARED_EDGES: usize = 4096;
+
+fn boxes_touch(a: [f64; 4], b: [f64; 4]) -> bool {
+    a[0] <= b[2] && b[0] <= a[2] && a[1] <= b[3] && b[1] <= a[3]
+}
+
+fn edge_box([a, b]: [[f64; 2]; 2]) -> [f64; 4] {
+    [a[0].min(b[0]), a[1].min(b[1]), a[0].max(b[0]), a[1].max(b[1])]
+}
+
+fn edges_meet(a: [[f64; 2]; 2], b: [[f64; 2]; 2]) -> bool {
+    let [x0, y0, x1, y1] = edge_box(a);
+    let near = [x0 - MEETING_DISTANCE, y0 - MEETING_DISTANCE, x1 + MEETING_DISTANCE, y1 + MEETING_DISTANCE];
+    let apart = |[from, to]: [[f64; 2]; 2], ends: [[f64; 2]; 2]| {
+        let along = sub(to, from);
+        let [p, q] = ends.map(|end| cross(along, sub(end, from)));
+        let least = MEETING_DISTANCE * along[0].hypot(along[1]);
+        p.min(q) > least || p.max(q) < -least
+    };
+    boxes_touch(near, edge_box(b)) && !apart(a, b) && !apart(b, a)
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -288,6 +373,10 @@ fn find_root(parent: &mut [usize], mut x: usize) -> usize {
 }
 
 pub(super) fn union_components(boxes: &[[f64; 4]]) -> Vec<Vec<usize>> {
+    components_that_meet(boxes, |_, _| true)
+}
+
+fn components_that_meet(boxes: &[[f64; 4]], meet: impl Fn(usize, usize) -> bool) -> Vec<Vec<usize>> {
     let n = boxes.len();
     if n == 0 {
         return Vec::new();
@@ -304,7 +393,7 @@ pub(super) fn union_components(boxes: &[[f64; 4]]) -> Vec<Vec<usize>> {
             let ob = boxes[other];
             if ob[1] <= bx[3] && bx[1] <= ob[3] {
                 let rb = find_root(&mut parent, other);
-                if ra != rb {
+                if ra != rb && meet(idx, other) {
                     parent[rb] = ra;
                     ra = find_root(&mut parent, idx);
                 }
@@ -321,38 +410,17 @@ pub(super) fn union_components(boxes: &[[f64; 4]]) -> Vec<Vec<usize>> {
 }
 
 pub fn union_normalized(shapes: &[Vec<Ring>]) -> Vec<Ring> {
-    let mut normalized: Vec<(&[Ring], [f64; 4])> = Vec::with_capacity(shapes.len());
-    for rings in shapes {
-        if let Some(bounds) = rings_bounds(rings) {
-            normalized.push((rings.as_slice(), bounds));
-        }
-    }
-    if normalized.is_empty() {
-        return Vec::new();
-    }
-    if normalized.len() == 1 {
-        return normalized[0].0.to_vec();
-    }
-    let boxes: Vec<[f64; 4]> = normalized.iter().map(|(_, b)| *b).collect();
-    let components = union_components(&boxes);
-    let mut out = Vec::new();
-    for comp in components {
-        if comp.len() == 1 {
-            out.extend(normalized[comp[0]].0.iter().cloned());
-            continue;
-        }
-        let mut cb = boxes[comp[0]];
-        let mut combined = Vec::new();
-        for &idx in &comp {
-            let b = boxes[idx];
-            cb = [cb[0].min(b[0]), cb[1].min(b[1]), cb[2].max(b[2]), cb[3].max(b[3])];
-            combined.extend(normalized[idx].0.iter().cloned());
-        }
-        if let Some(grid) = Grid::from_bounds(cb) {
-            out.extend(run_overlay(&grid, &combined, &[], OverlayRule::Subject, FillRule::NonZero));
-        }
-    }
-    out
+    let placed = shapes.iter().filter_map(|rings| PlacedRings::in_place(rings.clone())).collect();
+    union_placed(placed).iter().flat_map(PlacedRings::rings).collect()
+}
+
+pub(super) fn union_placed(shapes: Vec<PlacedRings>) -> Vec<PlacedRings> {
+    let boxes: Vec<[f64; 4]> = shapes.iter().map(PlacedRings::reach).collect();
+    components_that_meet(&boxes, |a, b| shapes[a].meets(&shapes[b])).into_iter().filter_map(|group| {
+        if let [alone] = group[..] { return Some(shapes[alone].clone()); }
+        let rings: Vec<Ring> = group.iter().flat_map(|&index| shapes[index].rings()).collect();
+        PlacedRings::in_place(normalize_shape(&rings, FillRule::NonZero))
+    }).collect()
 }
 
 pub fn union_shapes(shapes: &[DirectedShape]) -> Vec<Ring> {
@@ -506,30 +574,16 @@ pub fn map_region(rings: &[Ring], map: &super::map::PlaneMap, tolerance: f64) ->
     union_normalized(&normalized_parts)
 }
 
-enum WeakPlayback {
-    Result(std::sync::Weak<crate::authored::text::TextResult>),
-    Settled(std::sync::Weak<crate::authored::text::TextPlayback>),
-}
-
-impl WeakPlayback {
-    fn alive(&self) -> bool {
-        match self {
-            Self::Result(w) => w.strong_count() > 0,
-            Self::Settled(w) => w.strong_count() > 0,
-        }
-    }
-}
-
 struct OutlineCacheEntry {
-    owner: WeakPlayback,
-    rings: std::sync::Arc<[Ring]>,
+    _contours: Arc<[OutlineContour]>,
+    shape: Option<Arc<NormalizedRings>>,
     bytes: usize,
     used: u64,
 }
 
 #[derive(Default)]
 struct OutlineCache {
-    entries: std::collections::HashMap<(usize, usize, i32), OutlineCacheEntry>,
+    entries: std::collections::HashMap<(usize, FillRule, i32), OutlineCacheEntry>,
     total_bytes: usize,
     clock: u64,
     #[cfg(test)]
@@ -548,48 +602,32 @@ fn rings_memory_bytes(rings: &[Ring]) -> usize {
     rings.iter().map(|r| r.points.len() * 16 + r.edge_ids.len() * 4 + 48).sum::<usize>() + 64
 }
 
-pub fn normalized_outline_rings(
-    playback: &super::plan::PlaybackRef,
-    outline_index: usize,
-    max_scale: f64,
-) -> std::sync::Arc<[Ring]> {
-    let Some(outline) = playback.get().outlines.get(outline_index) else {
-        return std::sync::Arc::from([]);
-    };
-    let (owner_ptr, weak) = match playback {
-        super::plan::PlaybackRef::Result(r) => (std::sync::Arc::as_ptr(r) as usize, WeakPlayback::Result(std::sync::Arc::downgrade(r))),
-        super::plan::PlaybackRef::Settled(p) => (std::sync::Arc::as_ptr(p) as usize, WeakPlayback::Settled(std::sync::Arc::downgrade(p))),
-    };
+fn contours_memory_bytes(contours: &[OutlineContour]) -> usize {
+    contours.iter().map(|contour| size_of_val(contour) + size_of_val(&*contour.segments)).sum()
+}
+
+pub(super) fn normalized_outline(outline: &TextOutline, max_scale: f64) -> Option<Arc<NormalizedRings>> {
     let bucket = max_scale.max(2.0f64.powi(-16)).log2().ceil().clamp(-16.0, 24.0) as i32;
-    let key = (owner_ptr, outline_index, bucket);
+    let key = (Arc::as_ptr(&outline.contours) as *const () as usize, outline.rule, bucket);
     {
         let mut cache = OUTLINE_CACHE.lock().unwrap();
         let next_clock = cache.clock + 1;
-        if let Some(rings) = cache.entries.get_mut(&key).filter(|e| e.owner.alive()).map(|entry| {
+        if let Some(shape) = cache.entries.get_mut(&key).map(|entry| {
             entry.used = next_clock;
-            entry.rings.clone()
+            entry.shape.clone()
         }) {
             cache.clock = next_clock;
             #[cfg(test)] { cache.hits += 1; }
-            return rings;
+            return shape;
         }
     }
     let tol = (0.25 / 2.0f64.powi(bucket)).clamp(1e-6, 0.25);
     let mut next_edge = 1u32;
     let shape = flatten_outline(outline, |p| p, tol, &mut next_edge);
-    let rings: std::sync::Arc<[Ring]> = normalize_shape(&shape.rings, shape.rule).into();
-    let bytes = rings_memory_bytes(&rings);
+    let shape = NormalizedRings::new(normalize_shape(&shape.rings, shape.rule)).map(Arc::new);
+    let bytes = shape.as_ref().map_or(0, |shape| rings_memory_bytes(&shape.rings)) + contours_memory_bytes(&outline.contours);
     let mut cache = OUTLINE_CACHE.lock().unwrap();
     #[cfg(test)] { cache.misses += 1; }
-    let mut freed = 0usize;
-    cache.entries.retain(|_, e| {
-        let alive = e.owner.alive();
-        if !alive {
-            freed = freed.saturating_add(e.bytes);
-        }
-        alive
-    });
-    cache.total_bytes = cache.total_bytes.saturating_sub(freed);
     if bytes <= OUTLINE_CACHE_BYTES {
         if let Some(old) = cache.entries.remove(&key) {
             cache.total_bytes = cache.total_bytes.saturating_sub(old.bytes);
@@ -604,9 +642,9 @@ pub fn normalized_outline_rings(
         cache.clock += 1;
         let used = cache.clock;
         cache.total_bytes += bytes;
-        cache.entries.insert(key, OutlineCacheEntry { owner: weak, rings: rings.clone(), bytes, used });
+        cache.entries.insert(key, OutlineCacheEntry { _contours: outline.contours.clone(), shape: shape.clone(), bytes, used });
     }
-    rings
+    shape
 }
 
 pub fn intersect_regions(subject: &[Ring], cut: &[Ring], cut_rule: FillRule) -> Vec<Ring> {
@@ -1175,6 +1213,35 @@ mod tests {
     }
 
     #[test]
+    fn letters_join_only_where_their_outlines_meet() {
+        let square = |from: f64, to: f64| vec![rect_ring(from, from, to, to, false, 1)];
+        let ring = normalize_shape(&[square(0., 20.), square(5., 15.)].concat(), FillRule::EvenOdd);
+        let corner = vec![Ring::simple(vec![[0., 0.], [20., 0.], [20., 2.], [2., 2.], [2., 20.], [0., 20.]])];
+        let within_the_grid = 10. + 0.4 / DEFAULT_SCALE;
+        let beside = |x: f64| vec![rect_ring(x, 0., 20., 10., false, 1)];
+        let outlined = |rings: &[Ring]| total_area(&stroke_rings(rings, &stroke_with(1., Join::Miter, 4.), 0.05));
+        for (name, shapes, joined) in [
+            ("in a hole", [ring.clone(), square(8., 12.)], false),
+            ("in the corner of an L", [corner, square(5., 15.)], false),
+            ("a little apart", [square(0., 10.), beside(10.001)], false),
+            ("in the filled part", [square(0., 20.), square(8., 12.)], true),
+            ("in the filled part, listed first", [square(8., 12.), square(0., 20.)], true),
+            ("in the filled part of a ring", [ring, square(1., 4.)], true),
+            ("the same twice", [square(0., 10.), square(0., 10.)], true),
+            ("side by side", [square(0., 10.), beside(10.)], true),
+            ("side by side within the grid", [square(0., 10.), beside(within_the_grid)], true),
+            ("crossing", [square(0., 10.), square(5., 15.)], true),
+        ] {
+            let union = union_normalized(&shapes);
+            let everything = normalize_shape(&shapes.concat(), FillRule::NonZero);
+            assert_eq!(union == shapes.concat(), !joined, "{name}");
+            assert_eq!(union.len(), everything.len(), "{name}");
+            close(total_area(&union), total_area(&everything), 1e-3);
+            close(outlined(&union), outlined(&everything), 1e-3);
+        }
+    }
+
+    #[test]
     fn normalized_unions_handle_reversed_shared_t_kiss_crossing_and_holes() {
         let cw_sq = DirectedShape {
             rings: vec![rect_ring(0., 0., 10., 10., false, 1)],
@@ -1331,8 +1398,7 @@ mod tests {
 
     #[test]
     fn outline_normalization_cache_reuses_bucketed_rings_across_placements_and_flips() {
-        use crate::authored::text::{OutlineContour, OutlineSegment, ResultMode, ResultStamp, TextOutline, TextPlayback};
-        use crate::authored::vector::plan::PlaybackRef;
+        use crate::authored::text::OutlineSegment;
         use std::sync::Arc;
 
         let glyph = TextOutline {
@@ -1361,26 +1427,14 @@ mod tests {
             ]
             .into(),
         };
-        let pb = PlaybackRef::Settled(Arc::new(TextPlayback {
-            stamp: ResultStamp {
-                mode: ResultMode::Native,
-                composer: "t".into(),
-                shaper: "t".into(),
-                unicode: "15.1".into(),
-                data_hash: None,
-            },
-            outlines: vec![glyph].into(),
-            instances: Box::default(),
-            ink: Box::default(),
-            silhouette: Box::default(),
-        }));
-        let r0 = normalized_outline_rings(&pb, 0, 1.0);
+        let first = normalized_outline(&glyph, 1.0).unwrap();
         let hits_before = OUTLINE_CACHE.lock().unwrap().hits;
-        let r1 = normalized_outline_rings(&pb, 0, 0.75);
+        let second = normalized_outline(&glyph.clone(), 0.75).unwrap();
         let hits_after = OUTLINE_CACHE.lock().unwrap().hits;
-        assert!(Arc::ptr_eq(&r0, &r1));
+        assert!(Arc::ptr_eq(&first, &second));
         assert!(hits_after > hits_before);
-        close(total_area(&r0), 400.0 - 64.0, 1e-6);
+        let r0 = &first.rings;
+        close(total_area(r0), 400.0 - 64.0, 1e-6);
 
         let flipped: Vec<Ring> = r0
             .iter()
@@ -1389,6 +1443,13 @@ mod tests {
         close(total_area(&flipped), 400.0 - 64.0, 1e-6);
         let combined = union_normalized(&[r0.to_vec(), flipped]);
         close(total_area(&combined), 2.0 * (400.0 - 64.0), 1e-6);
+
+        for _ in 0..OUTLINE_CACHE_ENTRIES + 8 {
+            normalized_outline(&TextOutline { contours: glyph.contours.to_vec().into(), ..glyph }, 1.0).unwrap();
+        }
+        let cache = OUTLINE_CACHE.lock().unwrap();
+        assert!(cache.entries.len() <= OUTLINE_CACHE_ENTRIES && cache.total_bytes <= OUTLINE_CACHE_BYTES);
+        assert_eq!(cache.total_bytes, cache.entries.values().map(|entry| entry.bytes).sum::<usize>());
     }
 
     #[test]

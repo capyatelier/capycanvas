@@ -230,6 +230,7 @@ impl From<Affine64Error> for String {fn from(error:Affine64Error)->Self {error.t
 pub struct Affine64(pub [f64; 6]);
 impl Default for Affine64 { fn default()->Self { Self([1.,0.,0.,1.,0.,0.]) } }
 impl Affine64 {
+    #[inline]
     pub fn map(self,p:[f64;2])->[f64;2] {
         let [a,b,c,d,x,y]=self.0; [a*p[0]+c*p[1]+x,b*p[0]+d*p[1]+y]
     }

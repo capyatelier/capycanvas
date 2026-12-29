@@ -27,7 +27,7 @@ pub use faces::{FaceLine, SealId, VectorFace, vector_face, vector_faces};
 pub use plan::{
     BindingId, CutMask, DrawPlan, ImageBinding, ItemEntry, Mask, MaskCache, MaskId, OutlineBudget,
     PlanOp, PlanStep, PlaybackRef, SuffixId, SuffixNode, chain_stretch, map_rings_through_chain,
-    resolve_mask_rings, rings_bounds_opt,
+    resolve_mask, resolve_mask_rings, rings_bounds_opt,
 };
 pub use points::{AnchorRef, SegmentHit, closest_segment};
 pub use shape::{BEND_STYLES, TextPlane, affine_at_middle, origin_shift};
