@@ -1550,14 +1550,18 @@ impl OwnerRuntime {
         self.navigating_now(now_ns) && !engine.has_active_stroke() && !engine.has_pending_input() && !engine.has_pending_document_edits()
     }
 
+    fn view_moves(&self) -> bool { self.pan_momentum.is_coasting() || self.session.animating_view() }
+
     fn worker_admits(&mut self, now_ns: u64, expedite: bool) -> bool {
         let view_only = self.view_only_frame(now_ns);
+        let engine = self.session.engine();
+        let view_moves = self.view_moves() || engine.backend().owes_view(engine.view());
         let renderer = self.session.renderer_mut();
         for registered in [false, true] {
             if registered {
                 renderer.park();
             }
-            if renderer.ready_for(view_only).unwrap_or(false) && (expedite || renderer.submit_open()) {
+            if renderer.ready_for(view_only).unwrap_or(false) && (expedite || view_moves || renderer.submit_open()) {
                 return true;
             }
         }
@@ -3101,7 +3105,7 @@ impl OwnerRuntime {
         let renderer = self.session.renderer_mut();
         if self.waiting_for_worker {
             renderer.present_chrome().map_err(|e| e.to_string())?;
-            return Ok(FrameOutcome::Blocked { engine_ran: false });
+            return Ok(FrameOutcome::Blocked { engine_ran: false, view: None });
         }
         renderer.present_frames = true;
         let scale = self.scale_factor();
@@ -3197,15 +3201,17 @@ impl OwnerRuntime {
     }
 
     fn frame_outcome(&mut self) -> FrameOutcome {
+        let view_moves = self.view_moves();
         let renderer = self.session.renderer_mut();
         let refused = renderer.take_refused();
+        let view_sent = renderer.take_view_sent();
         if let Some(aim) = renderer.take_sent() {
             return FrameOutcome::Sent(aim);
         }
         if refused {
             renderer.park();
-            self.waiting_for_worker = !renderer.submit_open();
-            return FrameOutcome::Blocked { engine_ran: true };
+            self.waiting_for_worker = !renderer.submit_open() && !view_moves;
+            return FrameOutcome::Blocked { engine_ran: true, view: (view_sent || view_moves).then(|| renderer.aim()) };
         }
         FrameOutcome::Drawn(renderer.aim())
     }
@@ -5075,12 +5081,12 @@ impl OwnerLoopState {
         self.rt.publish_glass_prepared();
         let aim = match outcome {
             FrameOutcome::Sent(aim) | FrameOutcome::Drawn(aim) => aim,
-            FrameOutcome::Blocked { engine_ran } => {
+            FrameOutcome::Blocked { engine_ran, view } => {
                 self.down_expedited |= engine_ran && self.urgency.down;
-                if !self.rt.waiting_for_worker {
+                if view.is_none() && !self.rt.waiting_for_worker {
                     self.rt.signals.waker.wake();
                 }
-                return None;
+                return view.map(|aim| Rendered { start_ns: scheduled.map_or(now_ns, |scheduled| scheduled.start_ns), aim, onset: false, epoch });
             }
             FrameOutcome::Skipped => {
                 self.pace = Pace::Idle;
@@ -5657,7 +5663,7 @@ struct Rendered {
 enum FrameOutcome {
     Sent(FrameAim),
     Drawn(FrameAim),
-    Blocked { engine_ran: bool },
+    Blocked { engine_ran: bool, view: Option<FrameAim> },
     Skipped,
 }
 
@@ -9259,6 +9265,37 @@ mod tests {
         owner.render_now();
         assert!(owner.runtime().waiting_for_worker, "after that one attempt the owner waits for the merge");
         assert_eq!(owner.take_frames(), 0);
+    }
+
+    #[test]
+    fn the_view_keeps_moving_while_a_finished_stroke_settles() {
+        let mut owner = super::fixture::OwnerFixture::new([1200, 800]);
+        owner.turn();
+        owner.worker.report_startup(layer_render_wgpu::StartupProgress::COMPLETE);
+        owner.worker.show_drawing();
+        owner.settle(64);
+        owner.take_frames();
+        owner.worker.settle_merge(true);
+        owner.dispatch(UiAction::Invoke { command: layer_ui::CommandId::AddLayer });
+        owner.settle(64);
+        assert!(owner.runtime().waiting_for_worker, "the settling stroke holds back the next frame");
+        owner.worker.take_views();
+        for step in 0..4 {
+            let before = owner.session().engine().view();
+            let now = owner.clock.now_ns();
+            for _ in 0..3 { owner.send(canvas_scroll(Value120([0, 120]), Detent, now)); }
+            owner.turn();
+            let view = owner.session().engine().view();
+            assert_ne!(view, before, "step {step} moves the view");
+            assert_eq!(owner.worker.take_views(), [view], "one display update shows step {step}");
+        }
+        owner.settle(64);
+        assert!(owner.runtime().waiting_for_worker && owner.worker.take_views().is_empty(), "a still view waits for the stroke");
+        assert_eq!(owner.take_frames(), 0);
+        owner.worker.settle_merge(false);
+        owner.render_now();
+        owner.worker.handle_commands();
+        assert_eq!(owner.take_frames(), 1, "the held frame goes out when the stroke is finished");
     }
 
     #[test]

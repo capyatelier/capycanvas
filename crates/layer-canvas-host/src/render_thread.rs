@@ -1510,6 +1510,7 @@ pub struct RenderWorker {
     shared_dabs: Option<Arc<[Dab]>>,
     guarded_rasters: Vec<(layer_core::raster::RasterRevision, layer_core::StrokeId)>,
     settling_view: Option<Presentation>,
+    view_sent: bool,
     memory_refusals: u64,
     pub startup: layer_render_wgpu::StartupProgress,
     snap_loading: Option<(u16, u16)>,
@@ -1858,7 +1859,7 @@ impl RenderWorker {
         worker.initialized = true;
         let detached = DetachedWorker {
             commands, _chrome: chrome, replies, report: worker.report.clone(), in_flight: worker.in_flight.clone(), wake: worker.wake.clone(),
-            startup_generation: 0, startup_generations: Vec::new(), launch_requests: Vec::new(), pending_launch: None, presents_launches: false, hdr_views: Vec::new(), hidden: false, frames: 0, artwork_captures: 0, artwork_capture_texture: None, held_contexts: None,
+            startup_generation: 0, startup_generations: Vec::new(), launch_requests: Vec::new(), pending_launch: None, presents_launches: false, hdr_views: Vec::new(), hidden: false, frames: 0, views: Vec::new(), artwork_captures: 0, artwork_capture_texture: None, held_contexts: None,
             held_snapshots: None, publishes_backing: false, held_backing: None, live_frames: None, held_live_outcomes: VecDeque::new(), held_frames: None, proof_lut: None, color_samples: Vec::new(),
             showing: AtomicBool::new(false), hold_presented: AtomicBool::new(false), hold_whole: AtomicBool::new(false), last_document: std::sync::Mutex::new(None),
         };
@@ -1921,6 +1922,7 @@ impl RenderWorker {
             shared_dabs: None,
             guarded_rasters: Vec::new(),
             settling_view: None,
+            view_sent: false,
             memory_refusals: 0,
             startup: Default::default(),
             snap_loading: None,
@@ -2048,6 +2050,11 @@ impl RenderWorker {
     pub fn submit_open(&self) -> bool {
         !self.has_pending_submission() && self.slot_free()
     }
+    pub fn owes_view(&self, view: ViewState) -> bool {
+        self.has_pending_submission() && self.geometry.is_some_and(|geometry|
+            self.settling_view.as_ref().is_none_or(|old| !old.matches(view, geometry, &self.cursor, self.picker)))
+    }
+    pub fn take_view_sent(&mut self) -> bool { std::mem::take(&mut self.view_sent) }
     pub fn take_refused(&self) -> bool {
         self.submit_refused.swap(false, Ordering::Relaxed)
     }
@@ -2374,11 +2381,11 @@ impl CanvasRenderer for RenderWorker {
     fn refused_filter_bakes(&self) -> u64 { self.report.filter_refusals.load(Ordering::Acquire) }
     fn poll_pending(&mut self, view: ViewState) -> Result<(), Self::Error> {
         if self.report.memory_refusals.load(Ordering::Acquire) != self.memory_refusals { return Err(MEMORY_REFUSED); }
-        if self.has_pending_submission() && let Some(geometry) = self.geometry
-            && self.settling_view.as_ref().is_none_or(|old| !old.matches(view, geometry, &self.cursor, self.picker)) {
+        if self.owes_view(view) && let Some(geometry) = self.geometry {
             let next = Presentation { view, geometry, cursor: self.cursor.clone(), picker: self.picker };
             self.send(Command::Present(Some(next.clone())))?;
             self.settling_view = Some(next);
+            self.view_sent = true;
         }
         Ok(())
     }
@@ -2936,6 +2943,7 @@ pub struct DetachedWorker {
     hdr_views: Vec<(Option<layer_core::color::hdr::SdrRendition>, bool)>,
     hidden: bool,
     frames: usize,
+    views: Vec<ViewState>,
     artwork_captures: usize,
     artwork_capture_texture: Option<wgpu::Texture>,
     held_contexts: Option<Vec<ContextRequest>>,
@@ -2974,6 +2982,7 @@ impl DetachedWorker {
         while let Ok(command) = self.commands.try_recv() {
             match command {
                 Command::CaptureContext(request) => if let Some(held) = &mut self.held_contexts { held.push(request) },
+                Command::Present(Some(presentation)) => self.views.push(presentation.view),
                 Command::CaptureArtwork(reply) => {
                     self.artwork_captures += 1;
                     reply.send(self.artwork_capture_texture.clone());
@@ -3069,6 +3078,7 @@ impl DetachedWorker {
     }
     pub fn take_frames(&mut self) -> usize { std::mem::take(&mut self.frames) }
     pub fn artwork_captures(&self) -> usize { self.artwork_captures }
+    pub fn take_views(&mut self) -> Vec<ViewState> { std::mem::take(&mut self.views) }
     pub fn set_artwork_capture_texture(&mut self, texture: Option<wgpu::Texture>) {
         self.artwork_capture_texture = texture;
     }
@@ -3815,12 +3825,7 @@ impl Worker {
                 }
                 Command::Present(_) => {
                     self.apply_presentation()?;
-                    if self.host_frame().is_some() {
-                        self.pending_present = true;
-                    } else {
-                        self.present(FrameAim::default(), #[cfg(any(test, feature = "bench"))] None, #[cfg(any(test, feature = "test-support"))] None)?;
-                        self.sync_presented_receipt(report, false);
-                    }
+                    self.pending_present = true;
                 }
                 Command::Frame(frame, _) => {
                     self.chrome_requests.considered(frame.input_order);

@@ -2077,7 +2077,7 @@ impl CanvasSurface for QuietSurface {
     fn has_viewport(&self) -> bool { true }
     fn geometry(&mut self, _: Geometry) -> bool { false }
     fn initial_commit(&self) { self.initial_pending.store(true, Ordering::Release); }
-    fn launch_frame(&self, _: Arc<LaunchCompletion>) {}
+    fn launch_frame(&self, completion: Arc<LaunchCompletion>) { completion.parent_committed(); }
     fn feedback(&mut self, _: u64, _: FrameFeedback) {}
     fn set_viewport_crop(&mut self, _: [u32; 2], _: OutputScale) {}
 }
@@ -2408,9 +2408,15 @@ fn a_launch_frame_requested_just_before_a_still_frame_is_presented() {
     harness.submit_doc(&[], false);
     let held = harness.presented_rx.recv_timeout(Duration::from_secs(5));
     harness.present_ms.store(0, Ordering::Release);
-    let launch = harness.presented_rx.recv_timeout(Duration::from_secs(3));
+    let mut shown = Vec::new();
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while shown.is_empty() && std::time::Instant::now() < deadline {
+        harness.worker.ready().unwrap();
+        shown = harness.worker.take_launch_presented();
+        std::thread::sleep(Duration::from_millis(1));
+    }
     harness.stop();
-    assert!(held.is_ok() && launch.is_ok(), "a still frame queued behind the launch request must not drop the launch frame's present");
+    assert!(held.is_ok() && shown == [7], "a still frame queued behind the launch request must not drop the launch frame's present");
 }
 
 #[test]
