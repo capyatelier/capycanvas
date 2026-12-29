@@ -2425,3 +2425,50 @@ fn saving_tile_paints_actual_paper_color_in_dark_theme_with_no_controls_hits_or_
         "Saving tile preview must not register a tile hit: {hit:?}"
     );
 }
+
+#[test]
+fn gallery_arrangement_and_locate_slot_keep_pinned_slots_and_respect_rtl_and_bounds() {
+    let pinned = [0usize, 2, 5];
+    assert_eq!(GalleryArrangement::movable_slot(&pinned, 0), None);
+    assert_eq!(GalleryArrangement::movable_slot(&pinned, 1), Some(0));
+    assert_eq!(GalleryArrangement::movable_slot(&pinned, 2), None);
+    assert_eq!(GalleryArrangement::movable_slot(&pinned, 3), Some(1));
+    assert_eq!(GalleryArrangement::movable_slot(&pinned, 4), Some(2));
+    assert_eq!(GalleryArrangement::movable_slot(&pinned, 5), None);
+    assert_eq!(GalleryArrangement::visual_slot(&pinned, 0), 1);
+    assert_eq!(GalleryArrangement::visual_slot(&pinned, 1), 3);
+    assert_eq!(GalleryArrangement::visual_slot(&pinned, 2), 4);
+
+    let keys = [1u32, 2, 3];
+    let arr = ctk::Arrangement::lift(&keys, vec![1], 1).unwrap();
+    let center = |r: Rect| [r.x + r.width * 0.5, r.y + r.height * 0.5];
+    for rtl in [false, true] {
+        let spec = GalleryLayoutSpec::compute_with_progress(
+            [1200.0, 800.0],
+            EdgeInsets::default(),
+            0.0,
+            false,
+            rtl,
+            true,
+            false,
+            false,
+            false,
+            6,
+            0.0,
+            SIDEBAR_WIDTH,
+        );
+        let c0 = spec.cell_rect_in_viewport(0, 0.0);
+        let c1 = spec.cell_rect_in_viewport(1, 0.0);
+        let c3 = spec.cell_rect_in_viewport(3, 0.0);
+        let c5 = spec.cell_rect_in_viewport(5, 0.0);
+
+        assert_eq!(spec.locate_slot::<u32, ()>(0.0, 6, &pinned, [c0.x + 10.0, 10.0], &arr), ctk::GridHit::Outside);
+        assert_eq!(spec.locate_slot::<u32, ()>(0.0, 6, &pinned, center(c0), &arr), ctk::GridHit::Keep);
+        assert_eq!(spec.locate_slot::<u32, ()>(0.0, 6, &pinned, center(c5), &arr), ctk::GridHit::Keep);
+        let gutter_x = if rtl { c1.max_x() + (c0.x - c1.max_x()) * 0.5 } else { c0.max_x() + (c1.x - c0.max_x()) * 0.5 };
+        assert_eq!(spec.locate_slot::<u32, ()>(0.0, 6, &pinned, [gutter_x, center(c0)[1]], &arr), ctk::GridHit::Keep);
+        assert_eq!(spec.locate_slot::<u32, ()>(0.0, 6, &pinned, [center(c0)[0], c5.max_y() + 40.0], &arr), ctk::GridHit::RestBefore(None));
+        let trail_x = if rtl { c3.x + 4.0 } else { c3.max_x() - 4.0 };
+        assert_eq!(spec.locate_slot::<u32, ()>(0.0, 6, &pinned, [trail_x, center(c3)[1]], &arr), ctk::GridHit::RestBefore(Some(3)));
+    }
+}

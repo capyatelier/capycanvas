@@ -230,15 +230,25 @@ pub struct GalleryArrangement<'a> {
 }
 
 impl GalleryArrangement<'_> {
+    pub fn movable_slot(pinned: &[usize], visual: usize) -> Option<usize> {
+        pinned.binary_search(&visual).err().map(|before| visual - before)
+    }
+
+    pub fn visual_slot(pinned: &[usize], movable: usize) -> usize {
+        let (mut lo, mut hi) = (0, pinned.len());
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            if pinned[mid] - mid <= movable { lo = mid + 1; } else { hi = mid; }
+        }
+        movable + lo
+    }
+
     pub fn item_at(&self, slot: usize) -> usize {
         let Some(indices) = self.indices else { return slot };
-        if let Some(card_id) = self.drag.slot_at(self.keys, slot)
-            && let Some(&index) = indices.get(&card_id)
-        {
-            return index;
-        }
-        slot.checked_sub(self.keys.len())
-            .and_then(|offset| self.pinned.get(offset).copied())
+        let Some(movable) = Self::movable_slot(self.pinned, slot) else { return slot };
+        self.drag
+            .slot_at(self.keys, movable)
+            .and_then(|card_id| indices.get(&card_id).copied())
             .unwrap_or(slot)
     }
 }
@@ -589,6 +599,37 @@ impl GalleryLayoutSpec {
 
     pub fn slot_paper_rect(&self, index: usize, scroll_offset_y: f32, aspect: Option<f32>) -> Rect {
         self.drawing_rect_for_cell(self.cell_rect_in_viewport(index, scroll_offset_y), aspect)
+    }
+
+    pub fn locate_slot<K: Copy + Eq + std::hash::Hash, T>(
+        &self,
+        scroll_y: f32,
+        total: usize,
+        pinned: &[usize],
+        pos: [f32; 2],
+        arrangement: &ctk::Arrangement<K>,
+    ) -> ctk::GridHit<K, T> {
+        let count = arrangement.slots();
+        match ctk::locate_visible_slot(self.scroll_viewport, pos, count, |p| {
+            let local = [p[0] - self.grid_origin[0], p[1] - (self.grid_origin[1] - scroll_y)];
+            if local[1] > self.grid.height(total) {
+                return Some(count);
+            }
+            let visual = self.grid.slot_at(self.grid_width, local, usize::MAX)?;
+            if visual >= total {
+                return Some(count);
+            }
+            let movable = GalleryArrangement::movable_slot(pinned, visual)?;
+            let rect = self.cell_rect_in_viewport(visual, scroll_y);
+            let across = (p[0] - rect.x) / rect.width - 0.5;
+            let down = (p[1] - rect.y) / rect.height - 0.5;
+            let after = if down.abs() > across.abs() { down > 0.0 } else if self.rtl { across < 0.0 } else { across >= 0.0 };
+            Some(arrangement.slot_for_gap(movable + usize::from(after)))
+        }, arrangement) {
+            ctk::GridHit::Before(target) => ctk::GridHit::RestBefore(target),
+            ctk::GridHit::Outside => ctk::GridHit::Outside,
+            _ => ctk::GridHit::Keep,
+        }
     }
 }
 

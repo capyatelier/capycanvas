@@ -129,16 +129,19 @@ impl<K: Copy + Eq + Hash> Arrangement<K> {
         self.rest.get(slot).copied()
     }
 
-    pub fn before_for_gap(&self, gap_cell: usize) -> Option<K> {
+    pub fn slot_for_gap(&self, gap_cell: usize) -> usize {
         let block_end = self.gap + self.moving.len();
-        let next_gap = if gap_cell <= self.gap {
+        if gap_cell <= self.gap {
             gap_cell
         } else if gap_cell >= block_end {
             (gap_cell - self.moving.len()).min(self.rest.len())
         } else {
             self.gap
-        };
-        self.rest.get(next_gap).copied()
+        }
+    }
+
+    pub fn before_for_gap(&self, gap_cell: usize) -> Option<K> {
+        self.before_for_slot(self.slot_for_gap(gap_cell))
     }
 
     pub fn move_before(&mut self, before: Option<K>) -> bool {

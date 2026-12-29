@@ -79,27 +79,6 @@ impl GalleryKeyCache {
     }
 }
 
-fn slot_cell(spec: &GalleryLayoutSpec, scroll_offset_y: f32, slots: usize, pos: [f32; 2]) -> Option<usize> {
-    let distance = |rect: Rect| {
-        let dx = (rect.x - pos[0]).max(pos[0] - rect.max_x()).max(0.0);
-        let dy = (rect.y - pos[1]).max(pos[1] - rect.max_y()).max(0.0);
-        dx * dx + dy * dy
-    };
-    let (slot, rect) = (0..slots)
-        .map(|slot| (slot, spec.cell_rect_in_viewport(slot, scroll_offset_y)))
-        .min_by(|(_, a), (_, b)| distance(*a).total_cmp(&distance(*b)))?;
-    let across = (pos[0] - rect.x) / rect.width - 0.5;
-    let down = (pos[1] - rect.y) / rect.height - 0.5;
-    let after = if down.abs() > across.abs() {
-        down > 0.0
-    } else if spec.rtl {
-        across < 0.0
-    } else {
-        across >= 0.0
-    };
-    Some(slot + usize::from(after))
-}
-
 pub(crate) struct GalleryScreenComponent {
     scroll_transforms: StableTransformPool<ScrollAreaKey>,
     drag: ctk::GridDrag<GalleryCardId>,
@@ -1029,7 +1008,7 @@ impl GalleryScreenComponent {
             let scroll = binding.map(|b| (&mut ctx.state_mut().gallery_scroll, b));
             let (bar, side, rects, layout) = (&self.bar_parts, &self.sidebar_parts, &self.item_rects, self.layout);
             self.drag.step(event, &cache.keys, ack, scroll, |pos, scroll_y, arr| {
-                let hit = locate_gallery_target(gallery, &cache.indices, bar, side, rects, layout, pos, scroll_y, arr);
+                let hit = locate_gallery_target(gallery, &cache.indices, &cache.pinned, bar, side, rects, layout, pos, scroll_y, arr);
                 if let GridHit::Target((highlight, _)) = &hit { latest.set(*highlight); }
                 hit
             })
@@ -1587,7 +1566,7 @@ impl GalleryScreenComponent {
 
 #[allow(clippy::too_many_arguments)]
 fn locate_gallery_target(
-    gallery: &GalleryView, indices: &HashMap<GalleryCardId, usize>,
+    gallery: &GalleryView, indices: &HashMap<GalleryCardId, usize>, pinned: &[usize],
     bar_parts: &[(GalleryPart, Rect)], sidebar_parts: &[(GalleryPart, Rect)],
     item_rects: &[(GalleryCardId, Rect, Rect)], layout: Option<(GalleryLayoutSpec, f32)>,
     pos: [f32; 2], scroll_y: f32, arrangement: &ctk::Arrangement<GalleryCardId>,
@@ -1613,12 +1592,13 @@ fn locate_gallery_target(
         }
     }
     let Some((spec, _)) = layout else { return GridHit::Keep };
-    if let Some(moving) = moving.as_deref()
+    if spec.scroll_viewport.contains(pos)
+        && let Some(moving) = moving.as_deref()
         && let Some((index, action)) = item_rects.iter().find_map(|&(card_id, cell, preview)| {
             if arrangement.is_moving(card_id) { return None; }
             let &index = indices.get(&card_id)?;
-            let slot = arrangement.slot_of(card_id)?;
-            let settled = spec.cell_rect_in_viewport(slot, scroll_y);
+            let visual = GalleryArrangement::visual_slot(pinned, arrangement.slot_of(card_id)?);
+            let settled = spec.cell_rect_in_viewport(visual, scroll_y);
             let preview = preview.translate(settled.x - cell.x, settled.y - cell.y);
             StackDropZone::new(preview).contains(pos)
                 .then(|| gallery.drop_action(moving, GalleryDropTarget::Card(gallery.items.get(index)?)))
@@ -1628,7 +1608,7 @@ fn locate_gallery_target(
     {
         return GridHit::Target((Some(DropHighlight::Card(index)), action));
     }
-    slot_cell(&spec, scroll_y, arrangement.slots(), pos).map_or(GridHit::Keep, |gap| GridHit::RestBefore(arrangement.before_for_gap(gap)))
+    spec.locate_slot(scroll_y, gallery.items.len(), pinned, pos, arrangement)
 }
 
 fn find_sidebar_index(gallery: &GalleryView, id: u64) -> Option<usize> { gallery.sidebar.iter().position(|e| gallery_sidebar_id(&e.kind) == id) }
@@ -8496,8 +8476,8 @@ mod tests {
         let _ = host.dispatch_pointer(ctk::PointerEvent::from_source(mouse, ctk::PointerPhase::Move, [b_center[0] + 18.0, b_center[1]], viewport, now_ns));
         let _ = host.build_scene(viewport, 1.0, Some(false), now_ns);
         assert!(
-            (gallery_part_rect(&host, item_part(&host, 1)).x - slot0_x).abs() < 1.0,
-            "during B's drag Alpha occupies slot 0 while Saving S is pinned at slot 2"
+            (gallery_part_rect(&host, item_part(&host, 1)).x - a_x_before).abs() < 1.0,
+            "during B's drag Alpha stays at slot 1 while Saving S keeps fixed slot 0"
         );
 
         now_ns += 16_000_000;
@@ -10297,5 +10277,136 @@ mod tests {
         st += 16_000_000;
         let up = single_host.dispatch_pointer(ctk::PointerEvent::from_source(touch, ctk::PointerPhase::Up, rect_center(back_rect), phone_vp, st));
         assert_eq!(gallery_actions(&up.ops), vec![GalleryAction::Unstack { targets: vec![single_sketch] }]);
+    }
+
+    #[test]
+    fn dropping_a_card_over_the_empty_header_does_nothing_and_space_after_last_moves_to_end() {
+        let viewport = [1200.0_f32, 800.0_f32];
+        let mouse = ctk::PointerSource::Mouse { button: ctk::MouseButton::Primary };
+
+        let mut host = gallery_host(viewport, selecting(6));
+        let first = gallery_part_rect(&host, item_part(&host, 0));
+        let last = gallery_part_rect(&host, item_part(&host, 5));
+        let header_blank = [first.x + first.width * 0.5, 24.0];
+        let start = rect_center(last);
+        let mut t = 2_000_000_000u64;
+        let _ = host.dispatch_pointer(ctk::PointerEvent::from_source(mouse, ctk::PointerPhase::Down, start, viewport, t));
+        t += 16_000_000;
+        let _ = host.dispatch_pointer(ctk::PointerEvent::from_source(mouse, ctk::PointerPhase::Move, [start[0], start[1] - 20.0], viewport, t));
+        let _ = host.build_scene(viewport, 1.0, Some(false), t);
+        t += 16_000_000;
+        let _ = host.dispatch_pointer(ctk::PointerEvent::from_source(mouse, ctk::PointerPhase::Move, header_blank, viewport, t));
+        let _ = host.build_scene(viewport, 1.0, Some(false), t);
+        t += 16_000_000;
+        let up = host.dispatch_pointer(ctk::PointerEvent::from_source(mouse, ctk::PointerPhase::Up, header_blank, viewport, t));
+        assert!(
+            gallery_actions(&up.ops).is_empty(),
+            "releasing over empty header space must do nothing: {:?}",
+            gallery_actions(&up.ops)
+        );
+
+        let mut host = gallery_host(viewport, selecting(6));
+        let [c0, c1, c3, c5] = [0, 1, 3, 5].map(|i| gallery_part_rect(&host, item_part(&host, i)));
+        let gutter = [c0.max_x() + (c1.x - c0.max_x()) * 0.5, rect_center(c0)[1]];
+        let mut contact = Contact::new(mouse, viewport);
+        let start = rect_center(c0);
+        contact.send(&mut host, ctk::PointerPhase::Down, start);
+        contact.send(&mut host, ctk::PointerPhase::Move, [start[0] + 16.0, start[1]]);
+        contact.send(&mut host, ctk::PointerPhase::Move, [c3.max_x() - 3.0, rect_center(c3)[1]]);
+        contact.send(&mut host, ctk::PointerPhase::Move, gutter);
+        contact.send(&mut host, ctk::PointerPhase::Up, gutter);
+        assert_eq!(
+            contact.actions,
+            vec![GalleryAction::Reorder {
+                items: vec![GalleryItemKey::Drawing { target: sample_ref("D0") }],
+                before: Some(GalleryItemKey::Drawing { target: sample_ref("D4") }),
+            }],
+            "dropping in a gutter must keep the current shifted place"
+        );
+
+        for after_last in [
+            [c5.max_x() + (c1.x - c0.x) * 0.75, rect_center(c5)[1]],
+            [rect_center(c0)[0], c5.max_y() + 60.0],
+        ] {
+            let mut host = gallery_host(viewport, selecting(6));
+            let c0 = gallery_part_rect(&host, item_part(&host, 0));
+            let mut contact = Contact::new(mouse, viewport);
+            let start = rect_center(c0);
+            contact.send(&mut host, ctk::PointerPhase::Down, start);
+            contact.send(&mut host, ctk::PointerPhase::Move, [start[0] + 16.0, start[1]]);
+            contact.send(&mut host, ctk::PointerPhase::Move, after_last);
+            contact.send(&mut host, ctk::PointerPhase::Up, after_last);
+            assert_eq!(
+                contact.actions,
+                vec![GalleryAction::Reorder {
+                    items: vec![GalleryItemKey::Drawing { target: sample_ref("D0") }],
+                    before: None,
+                }],
+                "dropping in open space after last card ({after_last:?}) must move to the end"
+            );
+        }
+    }
+
+    #[test]
+    fn releasing_a_card_at_its_own_place_beside_a_saving_card_does_not_stack_it_with_its_neighbour() {
+        let viewport = [1200.0_f32, 800.0_f32];
+        let saving_s = GalleryItem::Saving(layer_ui::gallery::GallerySaving {
+            key: DrawingKey::new(915).unwrap(),
+            name: "SavingS".into(),
+            stack: None,
+            folder: FolderId::primary(),
+            canvas_size: Some([1920, 1080]),
+            modified_ms: 9_000_000,
+            on_this_device: false,
+        });
+        let view = GalleryView {
+            screen: ScreenMode::Gallery,
+            select_mode: true,
+            items: vec![
+                saving_s,
+                sample_drawing("Alpha", false, false),
+                sample_drawing("Beta", false, false),
+            ],
+            ..GalleryView::default()
+        };
+        let mut host = gallery_host(viewport, view.clone());
+        let alpha_rect = gallery_part_rect(&host, item_part(&host, 1));
+        let beta_rect = gallery_part_rect(&host, item_part(&host, 2));
+        let alpha_center = rect_center(alpha_rect);
+        let mouse = ctk::PointerSource::Mouse { button: ctk::MouseButton::Primary };
+        let mut t = 2_000_000_000u64;
+        let _ = host.dispatch_pointer(ctk::PointerEvent::from_source(mouse, ctk::PointerPhase::Down, alpha_center, viewport, t));
+        t += 16_000_000;
+        let _ = host.dispatch_pointer(ctk::PointerEvent::from_source(mouse, ctk::PointerPhase::Move, [alpha_center[0] + 18.0, alpha_center[1]], viewport, t));
+        let _ = host.build_scene(viewport, 1.0, Some(false), t);
+        assert_eq!(gallery_part_rect(&host, item_part(&host, 2)), beta_rect, "Beta must stay in slot 2 while SavingS stays pinned at slot 0");
+        t += 16_000_000;
+        let _ = host.dispatch_pointer(ctk::PointerEvent::from_source(mouse, ctk::PointerPhase::Move, alpha_center, viewport, t));
+        let _ = host.build_scene(viewport, 1.0, Some(false), t);
+        t += 16_000_000;
+        let up = host.dispatch_pointer(ctk::PointerEvent::from_source(mouse, ctk::PointerPhase::Up, alpha_center, viewport, t));
+        assert!(
+            gallery_actions(&up.ops).is_empty(),
+            "releasing Alpha at its own original place must not stack it with Beta: {:?}",
+            gallery_actions(&up.ops)
+        );
+
+        let mut stack_host = gallery_host(viewport, view);
+        let alpha_center = rect_center(gallery_part_rect(&stack_host, item_part(&stack_host, 1)));
+        let beta_center = rect_center(gallery_part_rect(&stack_host, item_part(&stack_host, 2)));
+        let mut t = 2_000_000_000u64;
+        let _ = stack_host.dispatch_pointer(ctk::PointerEvent::from_source(mouse, ctk::PointerPhase::Down, alpha_center, viewport, t));
+        t += 16_000_000;
+        let _ = stack_host.dispatch_pointer(ctk::PointerEvent::from_source(mouse, ctk::PointerPhase::Move, [alpha_center[0] + 18.0, alpha_center[1]], viewport, t));
+        let _ = stack_host.build_scene(viewport, 1.0, Some(false), t);
+        t += 16_000_000;
+        let _ = stack_host.dispatch_pointer(ctk::PointerEvent::from_source(mouse, ctk::PointerPhase::Move, beta_center, viewport, t));
+        let _ = stack_host.build_scene(viewport, 1.0, Some(false), t);
+        t += 16_000_000;
+        let up = stack_host.dispatch_pointer(ctk::PointerEvent::from_source(mouse, ctk::PointerPhase::Up, beta_center, viewport, t));
+        assert_eq!(
+            gallery_actions(&up.ops),
+            vec![GalleryAction::Stack { targets: vec![sample_ref("Beta"), sample_ref("Alpha")], into_stack: None }]
+        );
     }
 }
