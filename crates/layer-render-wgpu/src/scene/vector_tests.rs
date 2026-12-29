@@ -5557,3 +5557,98 @@ fn edited_selection_drag_previews_current_content_not_stale_image() {
     let (error, moved_by) = (differing(&actual, &expected), differing(&resting, &expected));
     assert!(moved_by > 200 && error * 10 < moved_by, "balloon/immediate-drag: preview differs from committed ({error} vs {moved_by})");
 }
+
+#[test]
+fn editing_a_vector_layer_and_zooming_out_settles_with_exact_cells() {
+    let extent = [1200u32, 900u32];
+    let view_at = |zoom: f32| layer_render::ViewState {
+        width_px: (extent[0] as f32 * zoom) as u32,
+        height_px: (extent[1] as f32 * zoom) as u32,
+        document_to_surface: [zoom, 0., 0., zoom, 0., 0.],
+    };
+    let mut recs: Vec<Record> = (0..64).map(|i| {
+        let x = 40. + (i % 8) as f64 * 45.;
+        let y = 40. + (i / 8) as f64 * 45.;
+        shape(i + 1, [x, y, x + 36., y + 36.], [0.9, 0.15, 0.1, 1.])
+    }).collect();
+    recs.extend((0..64).map(|i| {
+        let x = 580. + (i % 8) as f64 * 45.;
+        let y = 40. + (i / 8) as f64 * 45.;
+        shape(100 + i, [x, y, x + 36., y + 36.], [0.1, 0.55, 0.9, 1.])
+    }));
+    recs.extend((0..64).map(|i| {
+        let x = 1040. + (i % 4) as f64 * 32.;
+        let y = 40. + (i / 4) as f64 * 24.;
+        shape(200 + i, [x, y, x + 24., y + 18.], [0.15, 0.75, 0.25, 1.])
+    }));
+    let (mut editor, layer) = document(extent, recs);
+    let mut r = WgpuRasterizer::new_native_headless(editor.document().composition().color).unwrap();
+    let mut fresh = WgpuRasterizer::new_native_headless(editor.document().composition().color).unwrap();
+    let (mut ref_editor, ref_layer) = document(extent, Vec::new());
+    let settle_and_check = |r: &mut WgpuRasterizer, fresh: &mut WgpuRasterizer, ref_editor: &mut layer_core::Editor, editor: &layer_core::Editor, zoom: f32, expected_level: i32, label: &str| {
+        let view = view_at(zoom);
+        let frame = FramePacket { view, composite_all: false, ..packet(editor.document().scene(), extent) };
+        crate::test_support::submit_ready(r, frame).unwrap();
+        let mut frames = 1;
+        while r.next_frame() == layer_render::FrameDemand::Work {
+            assert!(frames < 40, "{label}: display never settled after {frames} frames: {:?}", r.outstanding_terms());
+            r.wait_idle().unwrap();
+            crate::test_support::submit_ready(r, FramePacket { reset_layers: false, ..frame }).unwrap();
+            frames += 1;
+        }
+        r.wait_idle().unwrap();
+        let cache = r.scale_display.as_ref().unwrap();
+        assert_eq!(cache.plan.level, expected_level, "{label}: level");
+        let cells = cache.exact_cells();
+        assert!(cells.len() > 1, "{label}: expected multiple cells, got {cells:?}");
+        assert!(cells.iter().all(|(_, exact)| *exact), "{label}: edited and untouched cells must all end exact: {cells:?}");
+        let obj = editor.document().scene().vector_layer(layer).unwrap().clone();
+        ref_editor.perform(ref_editor.document().vector_object_edit(ref_layer, obj).unwrap()).unwrap();
+        submit_ready(fresh, FramePacket { view, ..packet(ref_editor.document().scene(), extent) });
+        assert!(max_error(&display(r), &display(fresh)) < 1e-5, "{label}: display must match a fresh render");
+    };
+    let edit_first = |editor: &mut layer_core::Editor, rgba: [f32; 4]| {
+        let object = editor.document().scene().vector_layer(layer).unwrap().clone();
+        let Record::Path(path) = shape(1, [40., 40., 180., 160.], rgba) else { unreachable!() };
+        editor.perform(editor.document().vector_object_edit(layer, object.replace_paths(&[path]).unwrap()).unwrap()).unwrap();
+    };
+
+    submit_ready(&mut r, FramePacket { view: view_at(1.), ..packet(editor.document().scene(), extent) });
+    edit_first(&mut editor, [0.95, 0.75, 0.1, 1.]);
+    settle_and_check(&mut r, &mut fresh, &mut ref_editor, &editor, 1., 0, "edit at 100%");
+    settle_and_check(&mut r, &mut fresh, &mut ref_editor, &editor, 0.5, 1, "zoom out 100% -> 50%");
+    settle_and_check(&mut r, &mut fresh, &mut ref_editor, &editor, 0.25, 2, "zoom out 50% -> 25%");
+    settle_and_check(&mut r, &mut fresh, &mut ref_editor, &editor, 1., 0, "zoom back in 25% -> 100%");
+
+    edit_first(&mut editor, [0.55, 0.15, 0.85, 1.]);
+    settle_and_check(&mut r, &mut fresh, &mut ref_editor, &editor, 1., 0, "second edit at 100%");
+    settle_and_check(&mut r, &mut fresh, &mut ref_editor, &editor, 0.25, 2, "zoom out 100% -> 25%");
+    settle_and_check(&mut r, &mut fresh, &mut ref_editor, &editor, 0.5, 1, "zoom in 25% -> 50%");
+
+    edit_first(&mut editor, [0.1, 0.8, 0.7, 1.]);
+    settle_and_check(&mut r, &mut fresh, &mut ref_editor, &editor, 1., 0, "third edit at 100%");
+    crate::test_support::submit_ready(&mut r, FramePacket { view: view_at(0.5), composite_all: false, ..packet(editor.document().scene(), extent) }).unwrap();
+    r.wait_idle().unwrap();
+    for step in 1..=3 {
+        let x = 40. + f64::from(step) * 20.;
+        let object = editor.document().scene().vector_layer(layer).unwrap().clone();
+        let Record::Path(path) = shape(1, [x, 40., x + 36., 76.], [0.1, 0.8, 0.7, 1.]) else { unreachable!() };
+        editor.perform(editor.document().vector_object_edit(layer, object.replace_paths(&[path]).unwrap()).unwrap()).unwrap();
+        crate::test_support::submit_ready(&mut r, FramePacket { view: view_at(0.5), composite_all: false, ..packet(editor.document().scene(), extent) }).unwrap();
+        r.wait_idle().unwrap();
+    }
+    settle_and_check(&mut r, &mut fresh, &mut ref_editor, &editor, 0.5, 1, "drag on coarse 50% then rest");
+    let object = editor.document().scene().vector_layer(layer).unwrap().clone();
+    let Record::Path(path) = shape(1, [40., 40., 76., 76.], [0.85, 0.25, 0.5, 1.]) else { unreachable!() };
+    editor.perform(editor.document().vector_object_edit(layer, object.replace_paths(&[path]).unwrap()).unwrap()).unwrap();
+    let counts = crate::test_support::PassCounts::snapshot();
+    let (since, before) = (r.scene.as_ref().unwrap().vectors.frame, r.scene.as_ref().unwrap().vectors.derived_paths());
+    crate::test_support::submit_ready(&mut r, FramePacket { view: view_at(0.5), composite_all: false, ..packet(editor.document().scene(), extent) }).unwrap();
+    r.wait_idle().unwrap();
+    assert!(crate::test_support::PassCounts::snapshot().delta(counts).destination_units <= 2, "settled 50% edit evaluates only the touched cell");
+    assert!(derivation_work(&r, since, before).1 < 64, "settled 50% edit keeps partial tile repaint");
+    assert!(r.scale_display.as_ref().unwrap().exact_cells().iter().all(|(_, exact)| *exact), "settled 50% edit ends exact on its own frame");
+    let rest_counts = crate::test_support::PassCounts::snapshot();
+    submit_ready(&mut r, FramePacket { view: view_at(0.5), composite_all: false, ..packet(editor.document().scene(), extent) });
+    assert_eq!(crate::test_support::PassCounts::snapshot().delta(rest_counts).destination_units, 0, "settled 50% edit evaluates no extra cells at rest");
+}

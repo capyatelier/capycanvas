@@ -898,7 +898,10 @@ impl Store {
     }
     pub(super) fn superseded(&self,key:&Key,view:&wgpu::TextureView,region:PixelRect,input_level:u32)->Option<(&SignatureFrame,bool)> {
         let (page,previous)=(self.pages.get(key)?,self.previous.as_deref()?);
-        (page.image.view==*view && page.matches(Some(previous),region,input_level)).then(||(previous,page.coverage.exact.covers(region)))
+        (page.image.view==*view
+            && !page.matches(self.expected.as_deref(),region,input_level)
+            && page.matches(Some(previous),region,input_level))
+            .then(||(previous,page.coverage.exact.covers(region)))
     }
     pub(in crate::scene) fn advance_epoch(&mut self) {self.victims.epoch+=1;}
     fn capture(&self,key:&Key,region:PixelRect,input_level:u32)->Result<Accepted,GpuRasterError> {
