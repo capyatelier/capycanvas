@@ -300,6 +300,27 @@ pub enum GalleryPathAction {
     OpenSidebar,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum GalleryDropTarget<'a> {
+    Location(Option<&'a FolderId>),
+    Folder { folder: Option<&'a FolderId>, name: &'a str },
+    Back,
+    Card(&'a GalleryItem),
+}
+
+impl<'a> GalleryDropTarget<'a> {
+    pub fn from_sidebar(entry: &'a GallerySidebarEntry) -> Option<Self> {
+        if entry.unavailable {
+            return None;
+        }
+        match &entry.kind {
+            GallerySidebarKind::Location { folder, .. } => Some(Self::Location(folder.as_ref())),
+            GallerySidebarKind::Folder { folder, name } => Some(Self::Folder { folder: folder.as_ref(), name }),
+            GallerySidebarKind::AddFolder | GallerySidebarKind::Trash => None,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum GallerySidebarKind {
@@ -1059,6 +1080,48 @@ impl GalleryView {
             None
         } else {
             Some(GalleryPathAction::OpenSidebar)
+        }
+    }
+
+    pub fn drop_action(&self, items: &[GalleryItemKey], target: GalleryDropTarget<'_>) -> Option<GalleryAction> {
+        if matches!(self.route, GalleryRoute::Trash) || items.is_empty() {
+            return None;
+        }
+        let targets: Vec<GalleryRef> = items
+            .iter()
+            .map(|item| match item {
+                GalleryItemKey::Drawing { target } => Some(target.clone()),
+                GalleryItemKey::Folder { .. } => None,
+            })
+            .collect::<Option<_>>()?;
+        match target {
+            GalleryDropTarget::Location(None) => match (&self.active_location, &self.route) {
+                (Some(_), _) => Some(GalleryAction::MoveToLocation { targets, folder: FolderId::primary() }),
+                (None, GalleryRoute::Stack { .. }) => Some(GalleryAction::Stack { targets, into_stack: Some(String::new()) }),
+                (None, GalleryRoute::Root | GalleryRoute::Trash) => None,
+            },
+            GalleryDropTarget::Location(Some(folder)) => {
+                (self.active_location.as_ref() != Some(folder) || !matches!(self.route, GalleryRoute::Root))
+                    .then(|| GalleryAction::MoveToLocation { targets, folder: folder.clone() })
+            }
+            GalleryDropTarget::Folder { folder, name } => {
+                (self.active_location.as_ref() == folder
+                    && !matches!(&self.route, GalleryRoute::Stack { name: current } if current == name))
+                    .then(|| GalleryAction::Stack { targets, into_stack: Some(name.to_owned()) })
+            }
+            GalleryDropTarget::Back => matches!(self.route, GalleryRoute::Stack { .. })
+                .then_some(GalleryAction::Unstack { targets }),
+            GalleryDropTarget::Card(item) => match item {
+                GalleryItem::Drawing(other) if !targets.contains(&other.id) => Some(GalleryAction::Stack {
+                    targets: std::iter::once(other.id.clone()).chain(targets).collect(),
+                    into_stack: None,
+                }),
+                GalleryItem::Stack(stack) => Some(GalleryAction::Stack {
+                    targets,
+                    into_stack: Some(stack.path.clone()),
+                }),
+                _ => None,
+            },
         }
     }
 

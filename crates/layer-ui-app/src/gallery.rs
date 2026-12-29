@@ -15,8 +15,9 @@ use ctk::{
 };
 use ctk_scene::Rect;
 use layer_ui::gallery::{
-    DrawingKey, FolderId, GalleryAction, GalleryBannerActionKind, GalleryBulkActionKind, GalleryItem, GalleryItemKey, GalleryPathAction,
-    GalleryRef, GalleryRoute, GallerySidebarKind, GalleryThumb, GalleryView, RenameTarget, ScreenMode, format_dimensions, stack_within,
+    DrawingKey, FolderId, GalleryAction, GalleryBannerActionKind, GalleryBulkActionKind, GalleryDropTarget,
+    GalleryItem, GalleryItemKey, GalleryPathAction, GalleryRef, GalleryRoute, GallerySidebarKind,
+    GalleryThumb, GalleryView, RenameTarget, ScreenMode, format_dimensions, stack_within,
 };
 use layer_ui::{CommandId, FluentArgs, Localizer, MessageId, Platform, UiAction};
 use layer_ui_kit::components::breadcrumb::Crumb;
@@ -41,7 +42,7 @@ use crate::textures::gallery_thumb_key;
 
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum GalleryDropTarget { Sidebar(usize), Back, Stack(usize) }
+enum DropHighlight { Sidebar(usize), Card(usize) }
 
 struct GalleryKeyCache {
     gallery: std::sync::Weak<GalleryView>,
@@ -1029,15 +1030,16 @@ impl GalleryScreenComponent {
             let (bar, side, rects, layout) = (&self.bar_parts, &self.sidebar_parts, &self.item_rects, self.layout);
             self.drag.step(event, &cache.keys, ack, scroll, |pos, scroll_y, arr| {
                 let hit = locate_gallery_target(gallery, &cache.indices, bar, side, rects, layout, pos, scroll_y, arr);
-                if let GridHit::Target(target) = hit { latest.set(Some(target)); }
+                if let GridHit::Target((highlight, _)) = &hit { latest.set(*highlight); }
                 hit
             })
         };
         (self.sidebar_drop_target, self.drop_target) = if self.drag.ghost().is_some() {
-            (
-                match latest.get() { Some(GalleryDropTarget::Sidebar(i)) => Some(i), _ => None },
-                match latest.get() { Some(GalleryDropTarget::Stack(i)) => Some(i), _ => None },
-            )
+            match latest.get() {
+                Some(DropHighlight::Sidebar(i)) => (Some(i), None),
+                Some(DropHighlight::Card(i)) => (None, Some(i)),
+                None => (None, None),
+            }
         } else {
             self.drag_select_mode = false;
             (None, None)
@@ -1046,25 +1048,7 @@ impl GalleryScreenComponent {
         let mut update = step_update.flat_map(|_| Update::consumed());
         let indices = &self.key_cache.as_ref().unwrap().indices;
         let action = match step {
-            Some(GridStep::Transfer { moving, target }) => {
-                let dragged: Vec<GalleryRef> = moving.iter().filter_map(|id| find_drawing_ref(gallery, *indices.get(id)?).cloned()).collect();
-                if dragged.is_empty() { None } else {
-                    match target {
-                        GalleryDropTarget::Sidebar(idx) => gallery.sidebar.get(idx).and_then(|e| match &e.kind {
-                            GallerySidebarKind::Folder { name, .. } => Some(GalleryAction::Stack { targets: dragged, into_stack: Some(name.clone()) }),
-                            GallerySidebarKind::Location { folder: Some(folder), .. } => Some(GalleryAction::MoveToLocation { targets: dragged, folder: folder.clone() }),
-                            GallerySidebarKind::Location { folder: None, .. } => Some(GalleryAction::Stack { targets: dragged, into_stack: Some(String::new()) }),
-                            _ => None,
-                        }),
-                        GalleryDropTarget::Back => Some(GalleryAction::Unstack { targets: dragged }),
-                        GalleryDropTarget::Stack(idx) => match gallery.items.get(idx) {
-                            Some(GalleryItem::Drawing(other)) => Some(GalleryAction::Stack { targets: std::iter::once(other.id.clone()).chain(dragged).collect(), into_stack: None }),
-                            Some(GalleryItem::Stack(stack)) => Some(GalleryAction::Stack { targets: dragged, into_stack: Some(stack.path.clone()) }),
-                            _ => None,
-                        },
-                    }
-                }
-            }
+            Some(GridStep::Transfer { target: (_, action), .. }) => Some(action),
             Some(GridStep::Drop { moving, before, order }) => {
                 let to_key = |card: GalleryCardId| gallery.items.get(*indices.get(&card)?).and_then(GalleryItem::key);
                 let items: Vec<GalleryItemKey> = moving.into_iter().filter_map(to_key).collect();
@@ -1607,31 +1591,42 @@ fn locate_gallery_target(
     bar_parts: &[(GalleryPart, Rect)], sidebar_parts: &[(GalleryPart, Rect)],
     item_rects: &[(GalleryCardId, Rect, Rect)], layout: Option<(GalleryLayoutSpec, f32)>,
     pos: [f32; 2], scroll_y: f32, arrangement: &ctk::Arrangement<GalleryCardId>,
-) -> GridHit<GalleryCardId, GalleryDropTarget> {
-    if let Some(idx) = sidebar_parts.iter().find_map(|&(part, rect)| {
-        let GalleryPart::SidebarEntry(id) = part else { return None };
-        rect.contains(pos).then(|| find_sidebar_index(gallery, id)).flatten().filter(|&idx| {
-            gallery.sidebar.get(idx).is_some_and(|e| !e.unavailable && matches!(e.kind, GallerySidebarKind::Location { .. } | GallerySidebarKind::Folder { .. }))
-        })
-    }) { return GridHit::Target(GalleryDropTarget::Sidebar(idx)); }
-    if matches!(gallery.route, GalleryRoute::Stack { .. }) && bar_parts.iter().any(|(part, rect)| rect.contains(pos) && match part {
-        GalleryPart::Back => true,
-        GalleryPart::Crumb(id) => find_crumb_index(gallery, *id).and_then(|i| gallery.path.get(i)).is_some_and(|s| s.link.is_some()),
-        _ => false,
-    }) { return GridHit::Target(GalleryDropTarget::Back); }
+) -> GridHit<GalleryCardId, (Option<DropHighlight>, GalleryAction)> {
+    let moving: Option<Vec<GalleryItemKey>> = arrangement
+        .moving()
+        .iter()
+        .map(|id| gallery.items.get(*indices.get(id)?).and_then(GalleryItem::key))
+        .collect();
+    if let Some(moving) = moving.as_deref() {
+        if let Some((idx, action)) = sidebar_parts.iter().find_map(|&(part, rect)| {
+            let GalleryPart::SidebarEntry(id) = part else { return None };
+            let idx = rect.contains(pos).then(|| find_sidebar_index(gallery, id)).flatten()?;
+            let target = GalleryDropTarget::from_sidebar(gallery.sidebar.get(idx)?)?;
+            Some((idx, gallery.drop_action(moving, target)?))
+        }) {
+            return GridHit::Target((Some(DropHighlight::Sidebar(idx)), action));
+        }
+        if bar_parts.iter().any(|&(part, rect)| part == GalleryPart::Back && rect.contains(pos))
+            && let Some(action) = gallery.drop_action(moving, GalleryDropTarget::Back)
+        {
+            return GridHit::Target((None, action));
+        }
+    }
     let Some((spec, _)) = layout else { return GridHit::Keep };
-    if !matches!(gallery.route, GalleryRoute::Trash)
-        && arrangement.moving().iter().all(|id| indices.get(id).is_some_and(|&i| matches!(gallery.items.get(i), Some(GalleryItem::Drawing(_)))))
-        && let Some(index) = item_rects.iter().find_map(|&(card_id, cell, preview)| {
+    if let Some(moving) = moving.as_deref()
+        && let Some((index, action)) = item_rects.iter().find_map(|&(card_id, cell, preview)| {
             if arrangement.is_moving(card_id) { return None; }
             let &index = indices.get(&card_id)?;
             let slot = arrangement.slot_of(card_id)?;
             let settled = spec.cell_rect_in_viewport(slot, scroll_y);
             let preview = preview.translate(settled.x - cell.x, settled.y - cell.y);
-            (gallery.items.get(index).and_then(GalleryItem::key).is_some() && StackDropZone::new(preview).contains(pos)).then_some(index)
+            StackDropZone::new(preview).contains(pos)
+                .then(|| gallery.drop_action(moving, GalleryDropTarget::Card(gallery.items.get(index)?)))
+                .flatten()
+                .map(|action| (index, action))
         })
     {
-        return GridHit::Target(GalleryDropTarget::Stack(index));
+        return GridHit::Target((Some(DropHighlight::Card(index)), action));
     }
     slot_cell(&spec, scroll_y, arrangement.slots(), pos).map_or(GridHit::Keep, |gap| GridHit::RestBefore(arrangement.before_for_gap(gap)))
 }
@@ -5405,11 +5400,18 @@ mod tests {
                     assert_eq!(contact.actions, expected, "{source:?} published {published} {ending:?}");
                 }
             }
+            let mut folder_selected = view.clone();
+            folder_selected.select_mode = true;
+            folder_selected.selected_folders = BTreeSet::from(["Studies".to_owned()]);
+            folder_selected.selected_count = 1;
             let mut host = gallery_host(viewport, view.clone());
             let first = gallery_part_rect(&host, item_part(&host, 0));
             let folder = rect_center(gallery_part_rect(&host, item_part(&host, 2)));
             let mut contact = Contact::new(source, viewport);
             contact.hold(&mut host, folder);
+            let snap = (**host.snapshot().expect("a gallery snapshot")).clone();
+            host.update_snapshot(gallery_snapshot(&snap, folder_selected), contact.now);
+            let _ = host.build_scene(viewport, 1.0, Some(false), contact.now + 1_000_000);
             contact.send(&mut host, ctk::PointerPhase::Move, [folder[0] - 16.0, folder[1]]);
             let slot = [first.x + 3.0, rect_center(first)[1]];
             contact.send(&mut host, ctk::PointerPhase::Move, slot);
@@ -10063,5 +10065,237 @@ mod tests {
             let _ = host.build_scene(vp, 1.0, Some(true), 2_500_000_000);
             assert!(!host.ime_state().enabled, "{label}: deleting item must end rename");
         }
+    }
+
+    fn drawing_in(folder: FolderId, rel: &str, name: &str, stack: Option<&str>) -> GalleryItem {
+        GalleryItem::Drawing(GalleryDrawing {
+            id: GalleryRef { folder, entry: GalleryEntryId(rel.into()) },
+            name: name.into(),
+            stack: stack.map(str::to_owned),
+            canvas_size: Some([1920, 1080]),
+            modified_ms: 1_700_000_000_000,
+            bytes: 4096,
+            open_tab: None,
+            on_this_device: false,
+            cloud: CloudState::Local,
+            deleted_ms: None,
+            original_stack: None,
+            has_import_report: false,
+            has_import_notes: false,
+            importing: false,
+        })
+    }
+
+    fn has_border_on(built: &crate::BuiltScene, rect: ctk_scene::Rect) -> bool {
+        built.scene.display_list.commands.iter().any(|cmd| match cmd {
+            ctk_scene::DrawCmd::QuadSdf { rect: r, border_width, .. } => {
+                *border_width > 0.0
+                    && (r.x - rect.x).abs() < 1.0
+                    && (r.y - rect.y).abs() < 1.0
+                    && (r.width - rect.width).abs() < 1.0
+                    && (r.height - rect.height).abs() < 1.0
+            }
+            _ => false,
+        })
+    }
+
+    #[test]
+    fn dropping_a_drawing_from_an_added_folders_subfolder_onto_the_main_location_moves_to_primary() {
+        use layer_ui::gallery::{GallerySidebarEntry, GallerySidebarKind};
+        let viewport = [1200.0_f32, 800.0_f32];
+        let added = FolderId("added".into());
+        let sketch = GalleryRef { folder: added.clone(), entry: GalleryEntryId("Studies/Sketch.capy".into()) };
+        let home_kind = GallerySidebarKind::Location { folder: None, removable: false };
+        let home_sub_kind = GallerySidebarKind::Folder { folder: None, name: "HomeSub".into() };
+        let added_kind = GallerySidebarKind::Location { folder: Some(added.clone()), removable: true };
+        let studies_kind = GallerySidebarKind::Folder { folder: Some(added.clone()), name: "Studies".into() };
+        let view = GalleryView {
+            screen: ScreenMode::Gallery,
+            active_location: Some(added.clone()),
+            route: GalleryRoute::Stack { name: "Studies".into() },
+            select_mode: true,
+            selected: BTreeSet::from([sketch.clone()]),
+            selected_count: 1,
+            items: vec![drawing_in(added.clone(), "Studies/Sketch.capy", "Sketch", Some("Studies"))],
+            sidebar: vec![
+                GallerySidebarEntry { label: "Capy Canvas".into(), subtitle: None, count: Some(1), active: false, unavailable: false, depth: 0, kind: home_kind.clone() },
+                GallerySidebarEntry { label: "HomeSub".into(), subtitle: None, count: Some(1), active: false, unavailable: false, depth: 1, kind: home_sub_kind.clone() },
+                GallerySidebarEntry { label: "Added".into(), subtitle: None, count: Some(1), active: false, unavailable: false, depth: 0, kind: added_kind.clone() },
+                GallerySidebarEntry { label: "Studies".into(), subtitle: None, count: Some(1), active: true, unavailable: false, depth: 1, kind: studies_kind.clone() },
+            ],
+            ..GalleryView::default()
+        };
+        let mut session = test_session_with_preset(Platform::Gtk, [1200, 800], WorkspacePreset::Illustrator);
+        let base = apply_host_measurements(&mut session, viewport, 1.0, 1);
+        let mut host = WorkspaceHost::with_platform(Platform::Gtk);
+        host.update_snapshot(gallery_snapshot(&base, view), 0);
+        let _ = host.build_scene(viewport, 1.0, Some(false), 1_000_000_000);
+        let _ = host.build_scene(viewport, 1.0, Some(false), 2_000_000_000);
+        let home_part = GalleryPart::SidebarEntry(layer_ui_kit::components::gallery::gallery_sidebar_id(&home_kind));
+        let _ = host.apply_accessibility_action(
+            accesskit::ActionRequest { action: accesskit::Action::Expand, target_tree: accesskit::TreeId::ROOT, target_node: home_part.node(), data: None },
+            2_100_000_000,
+        );
+        let _ = host.build_scene(viewport, 1.0, Some(false), 2_200_000_000);
+
+        let mouse = ctk::PointerSource::Mouse { button: ctk::MouseButton::Primary };
+        let home_rect = gallery_part_rect(&host, home_part);
+        let home_sub_rect = gallery_part_rect(&host, GalleryPart::SidebarEntry(layer_ui_kit::components::gallery::gallery_sidebar_id(&home_sub_kind)));
+        let studies_rect = gallery_part_rect(&host, GalleryPart::SidebarEntry(layer_ui_kit::components::gallery::gallery_sidebar_id(&studies_kind)));
+        let start = rect_center(gallery_part_rect(&host, item_part(&host, 0)));
+
+        let mut t = 3_000_000_000u64;
+        let _ = host.dispatch_pointer(ctk::PointerEvent::from_source(mouse, ctk::PointerPhase::Down, start, viewport, t));
+        t += 16_000_000;
+        let _ = host.dispatch_pointer(ctk::PointerEvent::from_source(mouse, ctk::PointerPhase::Move, [start[0] + 16.0, start[1]], viewport, t));
+        let _ = host.build_scene(viewport, 1.0, Some(false), t);
+
+        t += 16_000_000;
+        let _ = host.dispatch_pointer(ctk::PointerEvent::from_source(mouse, ctk::PointerPhase::Move, rect_center(home_sub_rect), viewport, t));
+        let over_other_sub = host.build_scene(viewport, 1.0, Some(false), t);
+        assert!(!has_border_on(&over_other_sub, home_sub_rect), "folder in another location must not highlight");
+
+        t += 16_000_000;
+        let _ = host.dispatch_pointer(ctk::PointerEvent::from_source(mouse, ctk::PointerPhase::Move, rect_center(studies_rect), viewport, t));
+        let over_current = host.build_scene(viewport, 1.0, Some(false), t);
+        assert!(!has_border_on(&over_current, studies_rect), "currently open folder must not highlight");
+
+        t += 16_000_000;
+        let _ = host.dispatch_pointer(ctk::PointerEvent::from_source(mouse, ctk::PointerPhase::Move, rect_center(home_rect), viewport, t));
+        let over_home = host.build_scene(viewport, 1.0, Some(false), t);
+        assert!(has_border_on(&over_home, home_rect), "main location must highlight as a drop target");
+
+        t += 16_000_000;
+        let up = host.dispatch_pointer(ctk::PointerEvent::from_source(mouse, ctk::PointerPhase::Up, rect_center(home_rect), viewport, t));
+        assert_eq!(gallery_actions(&up.ops), vec![GalleryAction::MoveToLocation { targets: vec![sketch], folder: FolderId::primary() }]);
+    }
+
+    #[test]
+    fn mixed_folder_and_drawing_selection_on_phone_cannot_drop_onto_back_or_light_up_targets() {
+        use layer_ui::gallery::{GallerySidebarEntry, GallerySidebarKind};
+        let phone_vp = [390.0_f32, 844.0_f32];
+        let sketch = GalleryRef { folder: FolderId::primary(), entry: GalleryEntryId("Parent/Sketch.capy".into()) };
+        let sub_stack = GalleryItem::Stack(GalleryStack {
+            name: "Sub".into(),
+            path: "Parent/Sub".into(),
+            count: 1,
+            cover: None,
+            cover_size: None,
+            behind: Vec::new(),
+            modified_ms: 1_700_000_000_000,
+            has_open_tab: false,
+            has_on_this_device: false,
+        });
+        let mixed_view = GalleryView {
+            screen: ScreenMode::Gallery,
+            route: GalleryRoute::Stack { name: "Parent".into() },
+            select_mode: true,
+            selected: BTreeSet::from([sketch.clone()]),
+            selected_folders: BTreeSet::from(["Parent/Sub".into()]),
+            selected_count: 2,
+            items: vec![
+                sub_stack.clone(),
+                drawing_in(FolderId::primary(), "Parent/Sketch.capy", "Sketch", Some("Parent")),
+                drawing_in(FolderId::primary(), "Parent/Other.capy", "Other", Some("Parent")),
+            ],
+            ..GalleryView::default()
+        };
+        let mut session = test_session_with_preset(Platform::Android, [390, 844], WorkspacePreset::Painter);
+        let base = apply_host_measurements(&mut session, phone_vp, 2.0, 1);
+        let mut host = WorkspaceHost::with_platform(Platform::Android);
+        host.update_snapshot(gallery_snapshot(&base, mixed_view), 0);
+        let _ = host.build_scene(phone_vp, 2.0, Some(false), 1_000_000_000);
+
+        let back_rect = gallery_part_rect(&host, GalleryPart::Back);
+        let start = rect_center(gallery_part_rect(&host, item_part(&host, 1)));
+        let touch = ctk::PointerSource::Touch { id: 1 };
+        let mut t = 2_000_000_000u64;
+        let _ = host.dispatch_pointer(ctk::PointerEvent::from_source(touch, ctk::PointerPhase::Down, start, phone_vp, t));
+        t += 16_000_000;
+        let _ = host.dispatch_pointer(ctk::PointerEvent::from_source(touch, ctk::PointerPhase::Move, [start[0], start[1] - 24.0], phone_vp, t));
+        let _ = host.build_scene(phone_vp, 2.0, Some(false), t);
+        t += 16_000_000;
+        let _ = host.dispatch_pointer(ctk::PointerEvent::from_source(touch, ctk::PointerPhase::Move, rect_center(back_rect), phone_vp, t));
+        let _ = host.build_scene(phone_vp, 2.0, Some(false), t);
+        t += 16_000_000;
+        let up = host.dispatch_pointer(ctk::PointerEvent::from_source(touch, ctk::PointerPhase::Up, rect_center(back_rect), phone_vp, t));
+        assert!(
+            gallery_actions(&up.ops).is_empty(),
+            "mixed folder+drawing drop on Back must not partially transfer the drawing: {:?}",
+            gallery_actions(&up.ops)
+        );
+
+        let desk_vp = [1200.0_f32, 800.0_f32];
+        let home_kind = GallerySidebarKind::Location { folder: None, removable: false };
+        let desk_view = GalleryView {
+            screen: ScreenMode::Gallery,
+            route: GalleryRoute::Stack { name: "Parent".into() },
+            select_mode: true,
+            selected: BTreeSet::from([sketch]),
+            selected_folders: BTreeSet::from(["Parent/Sub".into()]),
+            selected_count: 2,
+            items: vec![
+                sub_stack,
+                drawing_in(FolderId::primary(), "Parent/Sketch.capy", "Sketch", Some("Parent")),
+            ],
+            sidebar: vec![GallerySidebarEntry {
+                label: "Capy Canvas".into(),
+                subtitle: None,
+                count: Some(2),
+                active: false,
+                unavailable: false,
+                depth: 0,
+                kind: home_kind.clone(),
+            }],
+            ..GalleryView::default()
+        };
+        let mut desk_session = test_session_with_preset(Platform::Gtk, [1200, 800], WorkspacePreset::Illustrator);
+        let desk_base = apply_host_measurements(&mut desk_session, desk_vp, 1.0, 1);
+        let mut desk_host = WorkspaceHost::with_platform(Platform::Gtk);
+        desk_host.update_snapshot(gallery_snapshot(&desk_base, desk_view), 0);
+        let _ = desk_host.build_scene(desk_vp, 1.0, Some(false), 1_000_000_000);
+        let _ = desk_host.build_scene(desk_vp, 1.0, Some(false), 2_000_000_000);
+        let home_rect = gallery_part_rect(&desk_host, GalleryPart::SidebarEntry(layer_ui_kit::components::gallery::gallery_sidebar_id(&home_kind)));
+        let desk_start = rect_center(gallery_part_rect(&desk_host, item_part(&desk_host, 1)));
+        let mouse = ctk::PointerSource::Mouse { button: ctk::MouseButton::Primary };
+        let mut dt = 3_000_000_000u64;
+        let _ = desk_host.dispatch_pointer(ctk::PointerEvent::from_source(mouse, ctk::PointerPhase::Down, desk_start, desk_vp, dt));
+        dt += 16_000_000;
+        let _ = desk_host.dispatch_pointer(ctk::PointerEvent::from_source(mouse, ctk::PointerPhase::Move, [desk_start[0] + 16.0, desk_start[1]], desk_vp, dt));
+        let _ = desk_host.build_scene(desk_vp, 1.0, Some(false), dt);
+        dt += 16_000_000;
+        let _ = desk_host.dispatch_pointer(ctk::PointerEvent::from_source(mouse, ctk::PointerPhase::Move, rect_center(home_rect), desk_vp, dt));
+        let over_home = desk_host.build_scene(desk_vp, 1.0, Some(false), dt);
+        assert!(!has_border_on(&over_home, home_rect), "mixed selection must not light up sidebar targets");
+        dt += 16_000_000;
+        let desk_up = desk_host.dispatch_pointer(ctk::PointerEvent::from_source(mouse, ctk::PointerPhase::Up, rect_center(home_rect), desk_vp, dt));
+        assert!(gallery_actions(&desk_up.ops).is_empty(), "mixed selection drop on sidebar must emit no action");
+
+        let single_sketch = GalleryRef { folder: FolderId::primary(), entry: GalleryEntryId("Parent/Sketch.capy".into()) };
+        let drawing_only = GalleryView {
+            screen: ScreenMode::Gallery,
+            route: GalleryRoute::Stack { name: "Parent".into() },
+            select_mode: true,
+            selected: BTreeSet::from([single_sketch.clone()]),
+            selected_count: 1,
+            items: vec![drawing_in(FolderId::primary(), "Parent/Sketch.capy", "Sketch", Some("Parent"))],
+            ..GalleryView::default()
+        };
+        let mut single_host = WorkspaceHost::with_platform(Platform::Android);
+        single_host.update_snapshot(gallery_snapshot(&base, drawing_only), 0);
+        let _ = single_host.build_scene(phone_vp, 2.0, Some(false), 1_000_000_000);
+        let back_rect = gallery_part_rect(&single_host, GalleryPart::Back);
+        let draw_start = rect_center(gallery_part_rect(&single_host, item_part(&single_host, 0)));
+        let mut st = 2_000_000_000u64;
+        let _ = single_host.dispatch_pointer(ctk::PointerEvent::from_source(touch, ctk::PointerPhase::Down, draw_start, phone_vp, st));
+        st += 16_000_000;
+        let _ = single_host.dispatch_pointer(ctk::PointerEvent::from_source(touch, ctk::PointerPhase::Move, [draw_start[0], draw_start[1] - 24.0], phone_vp, st));
+        let _ = single_host.build_scene(phone_vp, 2.0, Some(false), st);
+        st += 16_000_000;
+        let _ = single_host.dispatch_pointer(ctk::PointerEvent::from_source(touch, ctk::PointerPhase::Move, rect_center(back_rect), phone_vp, st));
+        let _ = single_host.build_scene(phone_vp, 2.0, Some(false), st);
+        st += 16_000_000;
+        let up = single_host.dispatch_pointer(ctk::PointerEvent::from_source(touch, ctk::PointerPhase::Up, rect_center(back_rect), phone_vp, st));
+        assert_eq!(gallery_actions(&up.ops), vec![GalleryAction::Unstack { targets: vec![single_sketch] }]);
     }
 }

@@ -27343,4 +27343,99 @@ mod tests {
         drop(owner);
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn dropping_drawing_from_added_subfolder_onto_main_location_lands_at_top_of_main_gallery() {
+        use layer_ui::gallery::{GalleryDropTarget, GalleryItemKey};
+        use layer_ui::SavedAddedFolder;
+
+        let (dir, roots) = temp_roots("owner-drop-main-top");
+        let primary_dir = roots.fallback_gallery();
+        let added_dir = dir.join("External");
+        std::fs::create_dir_all(added_dir.join("Studies")).unwrap();
+        let seed_doc = layer_core::Document::new(
+            PortableId::random(),
+            160,
+            120,
+            layer_core::DocumentNames { paint: "Layer 1".into(), paper: "Paper".into() },
+        );
+        let capture = layer_core::Editor::new(seed_doc).capture(1, Default::default()).unwrap();
+        let prepared = PreparedPackage::prepare(&capture, None, &AtomicBool::new(false)).unwrap();
+        let mut raw = Vec::new();
+        prepared.write(&mut raw, &AtomicBool::new(false)).unwrap();
+        std::fs::write(added_dir.join("Studies").join("Sketch.capy"), &raw).unwrap();
+
+        let added_id = FolderId("added-external".into());
+        let mut settings = layer_ui::Settings::default();
+        settings.gallery_added_folders.push(SavedAddedFolder {
+            id: added_id.clone(),
+            label: "External".into(),
+            place: None,
+            token: added_dir.to_string_lossy().into_owned(),
+        });
+        let settings_file = roots.settings();
+        if let Some(parent) = settings_file.parent() {
+            std::fs::create_dir_all(parent).unwrap();
+        }
+        std::fs::write(&settings_file, serde_json::to_vec(&settings).unwrap()).unwrap();
+
+        let mut owner = OwnerFixture::with_storage([1200, 800], Some(roots));
+        assert!(settle_until(&mut owner, |o| {
+            o.runtime().gallery.state.listed
+                && o.runtime().gallery.state.drawings.iter().any(|d| {
+                    d.id.folder == added_id && d.name == "Sketch" && d.stack.as_deref() == Some("Studies")
+                })
+        }));
+
+        owner.dispatch(UiAction::Gallery { action: GalleryAction::SelectLocation { folder: Some(added_id.clone()) } });
+        owner.dispatch(UiAction::Gallery { action: GalleryAction::EnterStack { name: "Studies".into() } });
+        assert!(settle_until(&mut owner, |o| {
+            o.runtime().snapshot.gallery.active_location.as_ref() == Some(&added_id)
+                && o.runtime().snapshot.gallery.route == GalleryRoute::Stack { name: "Studies".into() }
+        }));
+
+        let sketch_ref = owner
+            .runtime()
+            .gallery
+            .state
+            .drawings
+            .iter()
+            .find(|d| d.id.folder == added_id && d.name == "Sketch")
+            .unwrap()
+            .id
+            .clone();
+        let sketch_item = GalleryItemKey::Drawing { target: sketch_ref };
+        owner.dispatch(UiAction::Gallery { action: GalleryAction::StartSelecting { item: sketch_item.clone() } });
+        assert!(settle_until(&mut owner, |o| o.runtime().snapshot.gallery.select_mode));
+        let gallery = owner.runtime().snapshot.gallery.clone();
+        let action = gallery
+            .drop_action(
+                &[sketch_item],
+                GalleryDropTarget::Location(None),
+            )
+            .expect("main location accepts drop from added subfolder");
+        owner.dispatch(UiAction::Gallery { action });
+        assert!(settle_until(&mut owner, |o| {
+            o.runtime().gallery.state.drawings.iter().any(|d| d.id.folder == FolderId::primary() && d.name == "Sketch")
+        }));
+
+        let moved = owner
+            .runtime()
+            .gallery
+            .state
+            .drawings
+            .iter()
+            .find(|d| d.id.folder == FolderId::primary() && d.name == "Sketch")
+            .unwrap();
+        assert_eq!(moved.stack, None, "drawing must land at top of main gallery, not in a subfolder");
+        assert!(primary_dir.join("Sketch.capy").is_file(), "Sketch.capy must be at the top of primary");
+        assert!(!primary_dir.join("Studies").exists(), "no Studies folder may be created in primary");
+        assert!(
+            !owner.runtime().gallery.state.subdirectories.iter().any(|(f, name)| *f == FolderId::primary() && name == "Studies"),
+            "no Studies subfolder may appear in primary"
+        );
+
+        drop(owner);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

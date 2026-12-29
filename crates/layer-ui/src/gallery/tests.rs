@@ -1838,3 +1838,134 @@ fn gallery_rename_and_prompt_ids_drop_stale_edits_and_cancels() {
     assert_eq!(state.take_copy_file_prompt(c2).as_deref(), Some("B.capy"));
     assert!(state.take_copy_file_prompt(c2).is_none());
 }
+
+#[test]
+fn drop_action_resolves_locations_folders_back_cards_and_rejects_mixed_or_invalid_targets() {
+    let added = FolderId("added".into());
+    let sketch = GalleryRef { folder: added.clone(), entry: GalleryEntryId::new("Studies/Sketch.capy").unwrap() };
+    let other = GalleryRef { folder: added.clone(), entry: GalleryEntryId::new("Studies/Other.capy").unwrap() };
+    let one_drawing = vec![GalleryItemKey::Drawing { target: sketch.clone() }];
+    let mixed = vec![
+        GalleryItemKey::Folder { name: "Studies/Sub".into() },
+        GalleryItemKey::Drawing { target: sketch.clone() },
+    ];
+    let folder_only = vec![GalleryItemKey::Folder { name: "Studies/Sub".into() }];
+    let other_card = GalleryItem::Drawing(drawing(added.clone(), "Studies/Other.capy", "Other", Some("Studies"), 10));
+    let self_card = GalleryItem::Drawing(drawing(added.clone(), "Studies/Sketch.capy", "Sketch", Some("Studies"), 10));
+    let stack_card = GalleryItem::Stack(GalleryStack {
+        name: "Sub".into(),
+        path: "Studies/Sub".into(),
+        count: 1,
+        cover: None,
+        cover_size: None,
+        behind: Vec::new(),
+        modified_ms: 10,
+        has_open_tab: false,
+        has_on_this_device: false,
+    });
+    let saving_card = GalleryItem::Saving(GallerySaving {
+        key: DrawingKey::new(1).unwrap(),
+        name: "Saving".into(),
+        stack: Some("Studies".into()),
+        folder: added.clone(),
+        canvas_size: None,
+        modified_ms: 10,
+        on_this_device: false,
+    });
+
+    let added_sub = GalleryView {
+        active_location: Some(added.clone()),
+        route: GalleryRoute::Stack { name: "Studies".into() },
+        ..GalleryView::default()
+    };
+    assert_eq!(
+        added_sub.drop_action(&one_drawing, GalleryDropTarget::Location(None)),
+        Some(GalleryAction::MoveToLocation { targets: vec![sketch.clone()], folder: FolderId::primary() })
+    );
+    assert_eq!(
+        added_sub.drop_action(&one_drawing, GalleryDropTarget::Location(Some(&added))),
+        Some(GalleryAction::MoveToLocation { targets: vec![sketch.clone()], folder: added.clone() })
+    );
+    assert_eq!(
+        added_sub.drop_action(&one_drawing, GalleryDropTarget::Folder { folder: None, name: "HomeSub" }),
+        None
+    );
+    assert_eq!(
+        added_sub.drop_action(&one_drawing, GalleryDropTarget::Folder { folder: Some(&added), name: "Studies" }),
+        None
+    );
+    assert_eq!(
+        added_sub.drop_action(&one_drawing, GalleryDropTarget::Folder { folder: Some(&added), name: "Other" }),
+        Some(GalleryAction::Stack { targets: vec![sketch.clone()], into_stack: Some("Other".into()) })
+    );
+    assert_eq!(
+        added_sub.drop_action(&one_drawing, GalleryDropTarget::Card(&other_card)),
+        Some(GalleryAction::Stack { targets: vec![other, sketch.clone()], into_stack: None })
+    );
+    assert_eq!(added_sub.drop_action(&one_drawing, GalleryDropTarget::Card(&self_card)), None);
+    assert_eq!(
+        added_sub.drop_action(&one_drawing, GalleryDropTarget::Card(&stack_card)),
+        Some(GalleryAction::Stack { targets: vec![sketch.clone()], into_stack: Some("Studies/Sub".into()) })
+    );
+    assert_eq!(added_sub.drop_action(&one_drawing, GalleryDropTarget::Card(&saving_card)), None);
+    assert_eq!(
+        added_sub.drop_action(&one_drawing, GalleryDropTarget::Back),
+        Some(GalleryAction::Unstack { targets: vec![sketch.clone()] })
+    );
+
+    let added_root = GalleryView {
+        active_location: Some(added.clone()),
+        route: GalleryRoute::Root,
+        ..GalleryView::default()
+    };
+    assert_eq!(
+        added_root.drop_action(&one_drawing, GalleryDropTarget::Location(None)),
+        Some(GalleryAction::MoveToLocation { targets: vec![sketch.clone()], folder: FolderId::primary() })
+    );
+    assert_eq!(added_root.drop_action(&one_drawing, GalleryDropTarget::Location(Some(&added))), None);
+    assert_eq!(added_root.drop_action(&one_drawing, GalleryDropTarget::Back), None);
+
+    let nested = GalleryView {
+        active_location: None,
+        route: GalleryRoute::Stack { name: "A/B".into() },
+        ..GalleryView::default()
+    };
+    assert_eq!(
+        nested.drop_action(&one_drawing, GalleryDropTarget::Location(None)),
+        Some(GalleryAction::Stack { targets: vec![sketch.clone()], into_stack: Some(String::new()) })
+    );
+
+    let primary_root = GalleryView { active_location: None, route: GalleryRoute::Root, ..GalleryView::default() };
+    assert_eq!(primary_root.drop_action(&one_drawing, GalleryDropTarget::Location(None)), None);
+    assert_eq!(
+        primary_root.drop_action(&one_drawing, GalleryDropTarget::Location(Some(&added))),
+        Some(GalleryAction::MoveToLocation { targets: vec![sketch.clone()], folder: added.clone() })
+    );
+
+    for items in [&mixed, &folder_only] {
+        for target in [
+            GalleryDropTarget::Location(None),
+            GalleryDropTarget::Location(Some(&added)),
+            GalleryDropTarget::Folder { folder: Some(&added), name: "Other" },
+            GalleryDropTarget::Back,
+            GalleryDropTarget::Card(&other_card),
+            GalleryDropTarget::Card(&stack_card),
+        ] {
+            assert_eq!(added_sub.drop_action(items, target), None);
+        }
+    }
+
+    let trash = GalleryView { route: GalleryRoute::Trash, ..GalleryView::default() };
+    assert_eq!(trash.drop_action(&one_drawing, GalleryDropTarget::Location(None)), None);
+
+    let unavailable = GallerySidebarEntry {
+        label: "Offline".into(),
+        subtitle: None,
+        count: None,
+        active: false,
+        unavailable: true,
+        depth: 0,
+        kind: GallerySidebarKind::Location { folder: Some(added), removable: true },
+    };
+    assert_eq!(GalleryDropTarget::from_sidebar(&unavailable), None);
+}
