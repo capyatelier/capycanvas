@@ -56,12 +56,13 @@ pub enum DeviceClass { #[default] Desktop, Phone, Tablet }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum FingerDrawing { #[default] Auto, On, Off, MoveCanvas }
+pub enum FingerDrawing { #[default] Auto, On, Object, Off, MoveCanvas }
 impl FingerDrawing {
-    pub const ALL: [Self; 4] = [Self::Auto, Self::On, Self::MoveCanvas, Self::Off];
+    pub const ALL: [Self; 5] = [Self::Auto, Self::On, Self::Object, Self::MoveCanvas, Self::Off];
     pub fn effective(self, device: DeviceClass, pen_seen: bool) -> Self {
         match self {
             Self::Auto if device != DeviceClass::Desktop && !pen_seen => Self::On,
+            Self::Auto => Self::Object,
             mode => mode,
         }
     }
@@ -69,6 +70,7 @@ impl FingerDrawing {
         localizer.text(match self {
             Self::Auto => MessageId::SETTINGS_AUTO,
             Self::On => MessageId::SETTINGS_FINGER_DRAW,
+            Self::Object => MessageId::TOOL_OPERATION_OBJECT,
             Self::MoveCanvas => MessageId::SETTINGS_FINGER_MOVE_CANVAS,
             Self::Off => MessageId::SETTINGS_OFF,
         })

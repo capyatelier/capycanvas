@@ -200,8 +200,8 @@ impl<R: CanvasRenderer> UiSession<R> {
     pub(in crate::session) fn finger_types(&self, position: [f32; 2]) -> bool {
         self.layer_interaction.tool == LayerCanvasTool::Text && match self.finger_mode() {
             FingerDrawing::On => true,
-            FingerDrawing::Auto | FingerDrawing::MoveCanvas => self.text_holds(position),
-            FingerDrawing::Off => false,
+            FingerDrawing::Object | FingerDrawing::MoveCanvas => self.text_holds(position),
+            FingerDrawing::Auto | FingerDrawing::Off => false,
         }
     }
     pub(in crate::session) fn tap_text(&mut self, position: [f32; 2], down_ns: u64, up_ns: u64) -> Result<bool, String> {
@@ -214,23 +214,15 @@ impl<R: CanvasRenderer> UiSession<R> {
             let reach = self.vector_pick_reach(ToolKind::Finger);
             self.press_text(point, reach, 1)?;
             self.release_text(point, reach)?;
-        } else if mode == FingerDrawing::Auto
+        } else if mode == FingerDrawing::Object
+            && (self.finger.object.is_some() || !Self::finger_object_direct_tool(self.layer_interaction.tool))
+        {
+            if !self.tap_finger_object(position, down_ns, up_ns)? { return Ok(false); }
+            if self.typing.open() { self.typing.touched = true; }
+        } else if mode == FingerDrawing::Object
             && matches!(self.layer_interaction.tool, LayerCanvasTool::Move | LayerCanvasTool::EditPoints)
         {
-            let p = self.state.camera.input_transform().map(Point { x: position[0], y: position[1] });
-            let view_revision = self.state.camera.revision;
-            let make = |phase, timestamp_ns| PenEvent {
-                device_id: 0, sequence: 0, timestamp_ns, view_revision,
-                surface_position: Point { x: position[0], y: position[1] },
-                pressure: if phase == PenPhase::Down { 1. } else { 0. },
-                tilt_radians: [0.; 2], twist_radians: 0., distance: 0., phase,
-                tool: ToolKind::Finger, flags: layer_engine::SampleFlags::PRIMARY,
-            };
-            if !(self.text_double_click(make(PenPhase::Down, down_ns), p)?
-                || self.text_double_click(make(PenPhase::Up, up_ns), p)?)
-            {
-                return Ok(false);
-            }
+            if !self.finger_tap_text_click(position, down_ns, up_ns)? { return Ok(false); }
             self.typing.touched = true;
             self.refresh_commands();
         } else {

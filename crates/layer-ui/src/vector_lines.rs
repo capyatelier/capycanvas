@@ -136,7 +136,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         Ok(true)
     }
     pub(super) fn path_brush_refusal(&self, action: &UiAction) -> Option<Arc<str>> {
-        self.editing_vector_layer()?;
+        self.painter_vector_layer()?;
         let any_draws_paths = |set| self.state.library_faces.resolved.brushes_of(set).iter().any(|&id| self.draws_paths(id));
         let usable = match *action {
             UiAction::SelectBrush { id } => self.draws_paths(id),
@@ -167,7 +167,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         view
     }
     pub(super) fn fold_path_brushes(&self, view: &mut ToolSetView) {
-        if self.editing_vector_layer().is_none() { return; }
+        if self.painter_vector_layer().is_none() { return; }
         let is_brush_choice = |action: &UiAction| matches!(
             action,
             UiAction::SelectBrush { .. }
@@ -218,7 +218,8 @@ impl<R: CanvasRenderer> UiSession<R> {
         view.subtools = usable;
     }
     pub(super) fn vector_eraser_modes(&self) -> Vec<ToolSetItem> {
-        if self.vector_erasing_layer(false).is_none() { return Vec::new(); }
+        let erasing = self.state.brush.tool == Tool::Eraser || self.state.colors.transparent();
+        if self.painter_vector_layer().is_none() || !erasing || self.layer_interaction.tool != LayerCanvasTool::Paint { return Vec::new(); }
         [CommandId::EraseTouchedPart, CommandId::EraseWholePaths, CommandId::EraseToIntersection].into_iter().map(|command| ToolSetItem {
             enabled: true, disabled_reason: None, tooltip: None, label: command.localized_label(self.localization()), icon: command.icon().unwrap_or("eraser"),
             action: UiAction::Invoke { command }, tap_action: None, selected: super::vector_eraser(command) == Some(self.state.settings.vector_eraser), preview: None, changed: false,
@@ -233,7 +234,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             }).collect()
     }
     pub(super) fn applies_to_paths(&self, setting: &str) -> bool {
-        if self.editing_vector_layer().is_none() || self.layer_interaction.tool != LayerCanvasTool::Paint { return true; }
+        if self.painter_vector_layer().is_none() || self.layer_interaction.tool != LayerCanvasTool::Paint { return true; }
         if tool_settings::needs_pixels(setting) { return false; }
         if self.state.brush.tool == Tool::Eraser || self.state.colors.transparent() {
             return setting == "size" && self.state.settings.vector_eraser != VectorEraser::ToIntersection;
@@ -247,6 +248,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         self.vector_lines.restore = None;
     }
     pub(super) fn follow_layer_brush(&mut self) -> bool {
+        if self.finger.object.is_some() || self.finger.object_applying { return false; }
         let vector = self.editing_vector_layer().is_some();
         if std::mem::replace(&mut self.vector_lines.on_vector, vector) == vector { return false; }
         self.vector_lines.other_brushes_expanded = false;

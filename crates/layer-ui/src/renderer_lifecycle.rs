@@ -242,6 +242,7 @@ impl<R: CanvasRenderer> UiSession<R> {
     }
     pub fn hold_document_switch(&mut self) -> Result<DocumentSwitch, String> {
         let _ = self.discard_trial_internal();
+        self.let_go_of_finger_object(true);
         self.release_switch_contacts();
         self.prepare_document_action()?;
         self.prepare_parking()?;

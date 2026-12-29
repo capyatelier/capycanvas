@@ -1617,6 +1617,11 @@ impl<R: CanvasRenderer> UiSession<R> {
     pub(super) fn finish_text(&mut self) -> Result<(), String> { self.close_text().map(|_| ()) }
     pub(super) fn leave_text(&mut self) -> Result<(), String> {
         let (place, balloon) = self.close_text()?;
+        if self.finger.object.is_some() {
+            let change = self.release_finger_object(true)?;
+            self.defer_publication(change);
+            return Ok(());
+        }
         self.object_tool(LayerCanvasTool::Move)?;
         if let Some(bv) = balloon
             && self.engine.document().scene().vector_layer(bv.layer)
@@ -1652,7 +1657,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             .or_else(|| document.scene().order().iter().copied().filter(|&layer| Some(layer) != active).find_map(|layer| self.vector_item_under(layer, point, reach)).filter(text))
     }
     pub(super) fn text_double_click(&mut self, event: PenEvent, p: Point) -> Result<bool, String> {
-        if !matches!(self.layer_interaction.tool, LayerCanvasTool::Move | LayerCanvasTool::EditPoints) { return Ok(false); }
+        if !matches!(self.finger_object_tool(), LayerCanvasTool::Move | LayerCanvasTool::EditPoints) { return Ok(false); }
         let point = [f64::from(p.x), f64::from(p.y)];
         let (device, position) = (Self::vector_tap_device(event.tool), self.vector_tap_pos(&event));
         let opened = match event.phase {
@@ -1677,7 +1682,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                 let pending = self.typing.taps.pending_key().copied().flatten();
                 let opened = pending.filter(|_| self.typing.taps.up(device, event.device_id, position, event.timestamp_ns, true).is_some());
                 let elsewhere = |text: &(OccurrenceHandle, ItemId)| self.typing.taps.seed_key() == Some(&Some(*text)) && self.engine.document().working.occurrence != Some(text.0);
-                if opened.is_none() && self.layer_interaction.tool == LayerCanvasTool::Move && !self.trying() && let Some(text) = pending.filter(elsewhere) {
+                if opened.is_none() && self.finger_object_tool() == LayerCanvasTool::Move && !self.trying() && let Some(text) = pending.filter(elsewhere) {
                     return self.pick_text(event, text).map(|()| true);
                 }
                 opened

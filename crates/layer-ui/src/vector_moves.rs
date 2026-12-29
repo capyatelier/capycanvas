@@ -90,7 +90,8 @@ impl<R: CanvasRenderer> UiSession<R> {
         self.editing_vector_layer().filter(|_| self.engine.document().layer_roots(self.selected_layers()).len() <= 1)
     }
     pub(super) fn vector_move_layer(&self) -> Option<OccurrenceHandle> {
-        self.single_vector_layer().filter(|_| self.layer_interaction.tool == LayerCanvasTool::Move)
+        self.single_vector_layer().filter(|_| self.finger_object_tool() == LayerCanvasTool::Move
+            && self.finger.object.as_ref().is_none_or(|h| h.kind == super::finger_input::FingerObjectKind::Vector))
     }
     pub(super) fn vector_hit_snapshot(&self) -> Option<super::canvas_hits::VectorHit> {
         let doc = self.engine.document();
@@ -111,9 +112,10 @@ impl<R: CanvasRenderer> UiSession<R> {
                 Vec::new(),
             )
         };
+        let selected = self.finger.object.is_some().then(|| self.selected_vector_items().map(|s| s.items.clone()).unwrap_or_default());
         Some(super::canvas_hits::VectorHit {
             object, offset, reach: self.vector_pick_reach(layer_engine::ToolKind::Finger),
-            frame, point_handles, edited_paths, picks_texts: move_layer.is_some(),
+            frame, point_handles, edited_paths, picks_texts: move_layer.is_some(), selected,
         })
     }
     pub(super) fn selected_vector_items(&self) -> Option<&VectorItemSelection> {
@@ -152,7 +154,7 @@ impl<R: CanvasRenderer> UiSession<R> {
     fn selected_only_groups(&self) -> bool {
         self.selected_vector_object().is_some_and(|(o, s)| s.items.iter().all(|id| o.is_group(*id)))
     }
-    fn pick_in_scope(
+    pub(super) fn pick_in_scope(
         &self,
         object: &VectorObject,
         local: [f64; 2],
@@ -431,7 +433,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                 let alt = self.interaction.modifiers.alt;
                 let spec = self.vector_tap_spec(event.tool);
                 let mut mouse_transform_tap = None;
-                if !adding && !alt && let Some(id) = hit {
+                if !adding && !alt && self.finger.object.is_none() && let Some(id) = hit {
                     let key = VectorTapKey::Path(layer, id);
                     if !is_balloon && self.vector_taps.sequence.down(key, dev, event.device_id, tap_pos, event.timestamp_ns, spec).is_some() {
                         self.enter_vector_edit_points(layer, id, Some((local, reach)))?;
@@ -612,7 +614,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                         return self.enter_vector_group(layer, group, None).map(|()| true);
                     }
                     ("enter", LayerCanvasTool::Move) => return self.object_tool(LayerCanvasTool::EditPoints).map(|()| true),
-                    ("escape", LayerCanvasTool::Move) => return self.deselect_vector_items().map(|()| true),
+                    ("escape", LayerCanvasTool::Move) if self.finger.object.is_none() => return self.deselect_vector_items().map(|()| true),
                     _ => {}
                 }
             }
@@ -850,8 +852,8 @@ impl<R: CanvasRenderer> UiSession<R> {
             CommandId::TextOnPath | CommandId::FlipTextSide => idle && self.text_path_refusal(id).is_ok(),
             CommandId::ConvertToPointText | CommandId::ConvertToTextBox | CommandId::ConvertToPaths => idle && self.text_convert_refusal(id).is_ok(),
             CommandId::EditPoints if self.selected_text_on_path() => idle && self.text_curve(layer).is_some(),
-            CommandId::EditPoints if self.layer_interaction.tool == LayerCanvasTool::Move && self.selected_single_group().is_some() => idle && self.vector_paths_editable(),
-            CommandId::EditPoints if self.layer_interaction.tool == LayerCanvasTool::Move && self.selected_only_groups() => false,
+            CommandId::EditPoints if self.finger_object_tool() == LayerCanvasTool::Move && self.selected_single_group().is_some() => idle && self.vector_paths_editable(),
+            CommandId::EditPoints if self.finger_object_tool() == LayerCanvasTool::Move && self.selected_only_groups() => false,
             CommandId::GroupObjects => idle && self.vector_paths_editable() && self.selected_vector_object().is_some_and(|(o, s)| if o.has_tree_or_text() { super::text_balloon::can_group_selection(o, &s.items) } else { s.items.len() >= 2 }),
             CommandId::UngroupObjects => idle && self.vector_paths_editable() && self.selected_vector_object().is_some_and(|(o, s)| o.has_groups() && o.topmost_items(&s.items).into_iter().any(|id| o.can_ungroup(id))),
             CommandId::DuplicateVectorPaths => idle && self.vector_paths_editable(),
@@ -998,7 +1000,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                 }
                 Ok(())
             })(),
-            (CommandId::EditPoints, _) if self.layer_interaction.tool == LayerCanvasTool::Move && let Some((group_layer, group_id)) = self.selected_single_group() => {
+            (CommandId::EditPoints, _) if self.finger_object_tool() == LayerCanvasTool::Move && let Some((group_layer, group_id)) = self.selected_single_group() => {
                 self.enter_vector_group(group_layer, group_id, None)
             }
             (CommandId::GroupObjects, _) => (|| {
@@ -1085,6 +1087,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         Ok(true)
     }
     pub(super) fn append_hovered_vector_path(&self, layer: OccurrenceHandle, segments: &mut Vec<CursorSegment>) {
+        if self.finger.object.is_some() { return; }
         let Some(event) = self.cursor.event.filter(|e| e.phase == PenPhase::Hover && e.tool != layer_engine::ToolKind::Finger) else { return };
         let doc = self.engine.document();
         let Some(object) = doc.scene().vector_layer(layer) else { return };

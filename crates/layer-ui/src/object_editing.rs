@@ -78,7 +78,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             .and_then(|object| self.engine.document().scene().object_owner(*object))
     }
     pub(super) fn object_target(&self) -> Option<OccurrenceHandle> {
-        self.object_target_for(self.layer_interaction.tool)
+        self.object_target_for(self.finger_object_tool())
     }
     pub(super) fn object_target_for(&self, tool: LayerCanvasTool) -> Option<OccurrenceHandle> {
         let doc = self.engine.document();
@@ -87,7 +87,9 @@ impl<R: CanvasRenderer> UiSession<R> {
     }
     fn object_selection_enabled(&self, tool: LayerCanvasTool) -> bool {
         let doc = self.engine.document();
-        doc.working.selection.is_none()
+        let finger_image = self.finger.object.as_ref().map(|h| h.kind == super::finger_input::FingerObjectKind::Image);
+        if finger_image == Some(false) { return false; }
+        (doc.working.selection.is_none() || finger_image == Some(true))
             && doc.working.layer_selection.iter().all(|h| doc.scene().object_layer(*h).is_some())
             && self.selection_masks.target().is_none()
             && !matches!(doc.working.target, Some(SourceTarget::Coverage(_)))
@@ -96,7 +98,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             && !matches!(tool, LayerCanvasTool::Crop | LayerCanvasTool::RefineEdge | LayerCanvasTool::Ruler { .. })
     }
     pub(super) fn object_picking_enabled(&self) -> bool {
-        let tool = self.layer_interaction.tool;
+        let tool = self.finger_object_tool();
         matches!(tool, LayerCanvasTool::Move | LayerCanvasTool::Transform)
             && self.object_selection_enabled(tool)
             && self.engine.document().working.occurrence.is_none_or(|layer| self.engine.document().scene().object_layer(layer).is_some())
@@ -109,6 +111,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         working.layer_anchor = working.occurrence;
         working.target = None;
         working.inspect_mask = None;
+        working.vector_items = None;
         Edit::Working(working)
     }
     pub(super) fn select_objects(&mut self, layer: OccurrenceHandle, objects: BTreeSet<ImageObjectHandle>) -> Result<(), String> {
@@ -164,7 +167,9 @@ impl<R: CanvasRenderer> UiSession<R> {
         if !self.object_picking_enabled() { return None; }
         let (doc, frame) = (self.engine.document(), self.session_frame());
         let mut handles: BTreeSet<_> = if frame.is_some() { self.selected_objects() } else { BTreeSet::new() };
-        handles.extend(doc.scene().order().iter().copied().filter(|&l| doc.layer_is_visible(l) && !doc.is_locked(l)).filter_map(|l| doc.scene().object_handle(l)));
+        if self.finger.object.is_none() {
+            handles.extend(doc.scene().order().iter().copied().filter(|&l| doc.layer_is_visible(l) && !doc.is_locked(l)).filter_map(|l| doc.scene().object_handle(l)));
+        }
         let boxes: Vec<_> = handles.into_iter().filter_map(|h| Some((doc.object_document_affine(h)?.inverse()?, doc.scene().object(h)?.image.extent.map(f64::from)))).collect();
         (frame.is_some() || !boxes.is_empty()).then_some((frame, f64::from(self.ruler_reach()), boxes))
     }
@@ -548,7 +553,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         Ok(())
     }
     pub(super) fn append_object_overlay(&self, segments: &mut Vec<CursorSegment>) {
-        if self.object_target().is_none() || !matches!(self.layer_interaction.tool, LayerCanvasTool::Move | LayerCanvasTool::Transform) { return; }
+        if self.object_target().is_none() || !matches!(self.finger_object_tool(), LayerCanvasTool::Move | LayerCanvasTool::Transform) { return; }
         let map = self.document_to_logical();
         let point = |p: [f64; 2]| map(Point { x: p[0] as f32, y: p[1] as f32 });
         if let Some((snapping, origin)) = self.objects.snapping() {
@@ -703,9 +708,13 @@ impl<R: CanvasRenderer> UiSession<R> {
         }).collect::<Result<Vec<_>, String>>()?;
         let (edit, handles, _) = self.insert_objects_edit(objects, destination, false)?;
         self.source_edit_candidates(&edit, Default::default())?;
-        if interactive { self.begin_reserved_object_placement(edit, handles, reservation) }
-        else {
+        if interactive {
+            self.begin_reserved_object_placement(edit, handles, reservation)?;
+            self.end_finger_object_hold();
+            Ok(())
+        } else {
             self.layer_edit_reserved(edit, Vec::new(), reservation)?;
+            self.finger.object = None;
             self.object_tool(LayerCanvasTool::Move)?;
             self.refresh_document();
             self.refresh_commands();

@@ -32,6 +32,7 @@ pub(super) fn selects_tool(action: &UiAction) -> bool {
 impl<R: CanvasRenderer> UiSession<R> {
     pub(super) fn temporary_tool(&self) -> bool {
         self.interaction.applying_hold || self.interaction.hold_base.is_some() || self.interaction.spring.is_some()
+            || self.finger.object_applying
             || self.interaction.restores.iter().any(|restore| matches!(restore, Restore::Tool(..)))
     }
     pub(super) fn settled_toggle(&self, command: CommandId, live: bool) -> bool {
@@ -442,7 +443,7 @@ impl<R: CanvasRenderer> UiSession<R> {
 
     pub(super) fn note_tool(&mut self) -> bool {
         let tool = Some(self.current_tool_choice());
-        if self.interaction.hold_base.is_none() && !self.operation.active() && self.interaction.tools[0] != tool {
+        if self.interaction.hold_base.is_none() && self.finger.object.is_none() && !self.finger.object_applying && !self.operation.active() && self.interaction.tools[0] != tool {
             if matches!(
                 (self.interaction.tools[0].map(|t| t.canvas), tool.map(|t| t.canvas)),
                 (Some(LayerCanvasTool::Ruler { .. }), Some(LayerCanvasTool::Ruler { .. }))

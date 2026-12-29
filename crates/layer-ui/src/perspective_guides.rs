@@ -157,6 +157,10 @@ pub(super) fn grab_perspective(perspective: Perspective, p: Point, reach: f32, h
         _ => None,
     }).chain(grid_corner).chain(fe_center).min_by(|(a, _), (b, _)| a.distance(p).total_cmp(&b.distance(p)));
     if point.is_some() || handles_only { return point; }
+    grab_perspective_line(perspective, p, reach)
+}
+
+pub(super) fn grab_perspective_line(perspective: Perspective, p: Point, reach: f32) -> Option<(Point, Grab)> {
     let line_reach = reach * (PERSPECTIVE_HORIZON_REACH / HIT_DISTANCE);
     let ray_hit = |pt: Point, dir: Point| -> Option<Point> {
         if let Some(curve) = perspective.curve_for_ray(pt, dir) {

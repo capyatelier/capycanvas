@@ -28269,7 +28269,7 @@ fn ignore_fingers_on_controls_full_switch_journey_preserves_canvas_and_restores_
     session.dispatch(UiAction::Preferences {
         action: layer_ui::PreferenceAction::Edit {
             id: layer_ui::PreferenceId::FingerDrawing,
-            value: layer_ui::PreferenceValue::Choice(2),
+            value: layer_ui::PreferenceValue::Choice(layer_ui::FingerDrawing::ALL.iter().position(|m| *m == layer_ui::FingerDrawing::MoveCanvas).unwrap() as u32),
         },
     }).unwrap();
     let mut host = WorkspaceHost::with_platform(Platform::Ios);

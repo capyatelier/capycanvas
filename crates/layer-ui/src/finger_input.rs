@@ -15,6 +15,21 @@ struct Contact {
     camera: Camera,
     draft: Option<Draft>,
 }
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(super) enum FingerObjectKind { Vector, Image, Ruler }
+
+#[derive(Clone, Debug)]
+pub(super) struct FingerObjectHold {
+    pub tool: crate::interaction::ToolChoice, pub working: layer_core::WorkingState,
+    pub selection_mask: Option<layer_core::SelectionTarget>, pub ruler: Option<layer_core::authored::PortableId>, pub kind: FingerObjectKind,
+}
+
+enum PickedFingerObject {
+    Vector(OccurrenceHandle, layer_core::authored::vector::ItemId, Option<(layer_core::authored::vector::ItemId, u64)>),
+    Image(OccurrenceHandle, layer_core::authored::ImageObjectHandle),
+    Ruler(layer_core::authored::PortableId),
+}
+
 #[derive(Default)]
 pub(super) struct FingerInput {
     pub(super) device: DeviceClass,
@@ -24,6 +39,8 @@ pub(super) struct FingerInput {
     pub raw: Option<u64>,
     pub withdrawn: bool,
     pub admitted_pen: bool,
+    pub(super) object: Option<FingerObjectHold>,
+    pub(super) object_applying: bool,
 }
 impl FingerInput {
     pub fn new(platform: Platform) -> Self {
@@ -202,7 +219,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                         }
                     } else if !self.trying()
                         && (self.finger_drawing()
-                            || (self.finger_mode() == FingerDrawing::Auto && self.object_touch_hit(position))
+                            || (self.finger_mode() == FingerDrawing::Object && self.object_touch_hit(position))
                             || self.finger_types(position))
                         && self.interaction.pointer.is_none()
                         && !self.uses_fill_gesture() && self.navigation_mode().is_none()
@@ -259,5 +276,224 @@ impl<R: CanvasRenderer> UiSession<R> {
         self.state.settings.pen_seen = true;
         self.request(HostRequestKind::SaveSettings { settings: Box::new(self.state.settings.clone()) })?;
         Ok(regions::SETTINGS | regions::CUSTOMIZATION)
+    }
+
+    pub fn finger_object_held(&self) -> bool { self.finger.object.is_some() }
+    pub(super) fn finger_object_tool(&self) -> LayerCanvasTool {
+        if self.finger.object.is_some() && !self.typing.open() { LayerCanvasTool::Move } else { self.layer_interaction.tool }
+    }
+    pub(super) fn finger_object_kind(&self, kind: FingerObjectKind) -> bool {
+        self.finger.object.as_ref().is_some_and(|h| h.kind == kind) && !self.typing.open()
+    }
+    fn restored_working(doc: &layer_core::Document, saved: &layer_core::WorkingState) -> layer_core::WorkingState {
+        let (scene, mut w) = (doc.scene(), doc.working.clone());
+        let live = |h| scene.occurrence(h).is_some();
+        if let Some(occ) = saved.occurrence.filter(|&h| live(h)) {
+            let valid_mask = matches!(saved.target, Some(layer_core::authored::SourceTarget::Coverage(src))
+                if scene.occurrence(occ).and_then(|l| l.mask.as_ref()).is_some_and(|m| m.source == src));
+            let sel: BTreeSet<_> = saved.layer_selection.iter().copied().filter(|&h| live(h)).collect();
+            (w.occurrence, w.target) = (Some(occ), if valid_mask { saved.target } else { scene.source_target(occ) });
+            w.layer_selection = if sel.is_empty() { BTreeSet::from([occ]) } else { sel };
+            w.layer_anchor = saved.layer_anchor.filter(|&h| live(h)).or(Some(occ));
+            w.inspect_mask = saved.inspect_mask.filter(|&h| live(h));
+        }
+        w.vector_items = saved.vector_items.clone().filter(|v| scene.vector_layer(v.layer).is_some_and(|o| v.items.iter().any(|id| o.contains(*id))));
+        w
+    }
+    pub(super) fn painter_vector_layer(&self) -> Option<OccurrenceHandle> {
+        let Some(hold) = self.finger.object.as_ref().filter(|_| !self.typing.open()) else { return self.editing_vector_layer(); };
+        if hold.selection_mask.is_some() { return None; }
+        let w = Self::restored_working(self.engine.document(), &hold.working);
+        w.occurrence.filter(|&l| !matches!(w.target, Some(layer_core::authored::SourceTarget::Coverage(_))) && self.engine.document().scene().vector_layer(l).is_some())
+    }
+    pub(super) fn painter_document_blocked(&self, event: &PenEvent, content_only: bool) -> Option<bool> {
+        let hold = self.finger.object.as_ref().filter(|_| !self.typing.open() && event.tool != layer_engine::ToolKind::Finger)?;
+        if hold.selection_mask.is_some() { return Some(self.mask_brush_reason().is_some()); }
+        let mut doc = self.engine.document().clone();
+        doc.working = Self::restored_working(&doc, &hold.working);
+        let erasing = self.state.brush.tool == Tool::Eraser || self.state.colors.transparent() || self.erasing_event(event);
+        let vector_ok = doc.working_vector_layer().is_some_and(|l| !doc.is_locked(l) && if content_only {
+            matches!(self.layer_interaction.tool, LayerCanvasTool::Figure { .. } | LayerCanvasTool::LassoFill)
+        } else { erasing || self.engine.configured_brush().draws_vector_lines() });
+        Some(if content_only { doc.drawing_content().is_none() } else { doc.drawing_target().is_none() } && !vector_ok)
+    }
+    pub(super) fn end_finger_object_hold(&mut self) {
+        if let Some(hold) = self.finger.object.take() {
+            if hold.kind == FingerObjectKind::Ruler { self.rulers.selected = None; }
+            self.refresh_document(); self.refresh_tools(); self.refresh_commands();
+            self.layer_interaction.changed = true;
+        }
+    }
+
+    pub(super) fn release_finger_object_for_pen(&mut self) -> Option<UiChange> {
+        (self.finger.object.is_some() && !self.typing.open()).then(|| self.release_finger_object(true).ok()).flatten()
+    }
+
+    pub(super) fn finger_tap_text_click(&mut self, position: [f32; 2], down_ns: u64, up_ns: u64) -> Result<bool, String> {
+        let (p, rev) = (self.state.camera.input_transform().map(layer_core::Point { x: position[0], y: position[1] }), self.state.camera.revision);
+        let make = |phase, timestamp_ns| PenEvent {
+            device_id: 0, sequence: 0, timestamp_ns, view_revision: rev, surface_position: layer_core::Point { x: position[0], y: position[1] },
+            pressure: if phase == PenPhase::Down { 1. } else { 0. }, tilt_radians: [0.; 2], twist_radians: 0., distance: 0.,
+            phase, tool: layer_engine::ToolKind::Finger, flags: layer_engine::SampleFlags::PRIMARY,
+        };
+        Ok(self.text_double_click(make(PenPhase::Down, down_ns), p)? || self.text_double_click(make(PenPhase::Up, up_ns), p)?)
+    }
+
+    pub(super) fn finger_object_direct_tool(tool: LayerCanvasTool) -> bool {
+        matches!(tool, LayerCanvasTool::Move | LayerCanvasTool::EditPoints | LayerCanvasTool::Ruler { .. }
+            | LayerCanvasTool::Transform | LayerCanvasTool::Crop | LayerCanvasTool::Text)
+    }
+
+    fn with_finger_object(&mut self, f: impl FnOnce(&mut Self) -> Result<(), String>) -> Result<(), String> {
+        self.finger.object_applying = true;
+        let out = f(self);
+        self.finger.object_applying = false;
+        out?;
+        self.refresh_document(); self.refresh_tools(); self.refresh_commands();
+        self.layer_interaction.changed = true;
+        Ok(())
+    }
+
+    fn pick_finger_object(&self, position: [f32; 2]) -> Option<PickedFingerObject> {
+        let (doc, point, reach) = (self.engine.document(), self.pointer64(position), self.vector_pick_reach(layer_engine::ToolKind::Finger));
+        let scene = doc.scene();
+        for &layer in scene.order() {
+            if !doc.layer_is_visible(layer) || doc.is_locked(layer) { continue; }
+            if let Some(object) = scene.vector_layer(layer) {
+                let offset = scene.occurrence_offset64(layer);
+                if let Some((item, body)) = self.pick_in_scope(object, [point[0] - offset[0], point[1] - offset[1]], reach, &[])
+                    .or_else(|| self.balloon_body_under(point).filter(|(l, _, _)| *l == layer).map(|(_, id, k)| (id, Some((id, k)))))
+                { return Some(PickedFingerObject::Vector(layer, item, body)); }
+            } else if let Some(image) = doc.pick_image_object_in(layer, point) { return Some(PickedFingerObject::Image(layer, image)); }
+        }
+        self.ruler_line_at(self.state.camera.input_transform().map(layer_core::Point { x: position[0], y: position[1] })).map(PickedFingerObject::Ruler)
+    }
+
+    pub(super) fn tap_finger_object(&mut self, position: [f32; 2], down_ns: u64, up_ns: u64) -> Result<bool, String> {
+        if self.finger_mode() != FingerDrawing::Object || self.trying() || self.operation.active()
+            || self.objects.placing() || self.typing.open()
+            || (self.finger.object.is_none() && Self::finger_object_direct_tool(self.layer_interaction.tool))
+        { return Ok(false); }
+        let Some(picked) = self.pick_finger_object(position) else {
+            if self.finger.object.is_none() { return Ok(false); }
+            let released = self.release_finger_object(true)?;
+            self.defer_publication(released);
+            return Ok(true);
+        };
+        let kind = match picked { PickedFingerObject::Vector(..) => FingerObjectKind::Vector, PickedFingerObject::Image(..) => FingerObjectKind::Image, PickedFingerObject::Ruler(_) => FingerObjectKind::Ruler };
+        if let Some(hold) = &mut self.finger.object { hold.kind = kind; } else {
+            self.finger.object = Some(FingerObjectHold {
+                tool: self.current_tool_choice(), working: self.engine.document().working.clone(),
+                selection_mask: self.selection_masks.target(), ruler: self.rulers.selected, kind,
+            });
+        }
+        self.with_finger_object(|s| {
+            if s.selection_masks.target().is_some() { s.return_to_artwork()?; }
+            match picked {
+                PickedFingerObject::Vector(layer, item, body) => {
+                    s.rulers.selected = None;
+                    s.layer_action(LayerAction::SelectContent { id: occurrence_token(layer) })?;
+                    s.select_vector_items(layer, BTreeSet::from([item]))?;
+                    if let Some((bid, bkey)) = body { s.set_active_balloon_body(layer, bid, bkey); }
+                    if body.is_some() || s.is_text(layer, item) { let _ = s.finger_tap_text_click(position, down_ns, up_ns)?; }
+                }
+                PickedFingerObject::Image(layer, image) => { s.rulers.selected = None; s.select_objects(layer, BTreeSet::from([image]))?; }
+                PickedFingerObject::Ruler(id) => {
+                    if s.engine.document().working.vector_items.is_some() {
+                        let mut w = s.engine.document().working.clone();
+                        w.vector_items = None;
+                        s.engine.apply_edit(layer_core::Edit::Working(w)).map_err(error)?;
+                    }
+                    (s.rulers.selected, s.rulers.edge_target, s.rulers.selected_line) = (Some(id), None, None);
+                }
+            }
+            Ok(())
+        })?;
+        Ok(true)
+    }
+
+    fn keeps_finger_object_command(command: CommandId) -> bool {
+        matches!(command, CommandId::Move | CommandId::ScaleRotate | CommandId::EditPoints
+            | CommandId::CorrectLine | CommandId::Text | CommandId::AdjustLetters)
+    }
+
+    fn keeps_finger_object_canvas(tool: LayerCanvasTool) -> bool {
+        matches!(tool, LayerCanvasTool::Move | LayerCanvasTool::Transform | LayerCanvasTool::EditPoints
+            | LayerCanvasTool::CorrectLine | LayerCanvasTool::Text)
+    }
+
+    fn keeps_finger_object(&self, action: &UiAction) -> bool {
+        match action.unscoped() {
+            UiAction::Invoke { command }
+            | UiAction::ChooseToolVariant { variant: ToolVariant::Command { command }, .. } => {
+                Self::keeps_finger_object_command(*command)
+            }
+            UiAction::Layer { action: LayerAction::Tool { tool } } => Self::keeps_finger_object_canvas(*tool),
+            UiAction::CycleTool { family } => Self::keeps_finger_object_command(self.next_cycle_tool_command(*family)),
+            UiAction::PreviousTool => self.interaction.tools[1].is_some_and(|t| Self::keeps_finger_object_canvas(t.canvas)),
+            _ => false,
+        }
+    }
+
+    pub(super) fn release_finger_object(&mut self, restore_layer: bool) -> Result<UiChange, String> {
+        let Some(hold) = self.finger.object.take() else { return Ok(UiChange::default()) };
+        self.release_finger_object_hold(hold, restore_layer, true)?;
+        Ok(self.changed(regions::DOCUMENT | regions::BRUSH | regions::COMMANDS | regions::CANVAS_BAR, true))
+    }
+
+    pub(super) fn let_go_of_finger_object(&mut self, restore_layer: bool) {
+        if let Ok(released) = self.release_finger_object(restore_layer) { self.defer_publication(released); }
+    }
+
+    fn release_finger_object_hold(&mut self, hold: FingerObjectHold, restore_layer: bool, restore_tool: bool) -> Result<(), String> {
+        self.with_finger_object(|s| {
+            if restore_layer && !restore_tool && s.typing.open() { s.finish_text()?; }
+            s.rulers.selected = restore_layer.then_some(hold.ruler).flatten().filter(|id| s.engine.document().rulers().any(|r| r.id == *id));
+            if restore_layer {
+                let doc = s.engine.document();
+                let w = Self::restored_working(doc, &hold.working);
+                if w != doc.working { let _ = s.engine.apply_edit(layer_core::Edit::Working(w)); }
+                if let Some(target) = hold.selection_mask { let _ = s.begin_selection_mask(target); }
+            }
+            if restore_tool && s.current_tool_choice() != hold.tool {
+                if s.state.brush.preset == hold.tool.preset && s.is_erasing() == hold.tool.erasing { s.object_tool(hold.tool.canvas)?; }
+                else {
+                    let restored = s.restore(crate::interaction::Restore::Tool(hold.tool))?;
+                    s.defer_publication(restored);
+                }
+            }
+            Ok(())
+        })
+    }
+
+    pub(super) fn drop_finger_object_for_action(&mut self, action: &UiAction) -> u32 {
+        if self.finger.object_applying || self.finger.object.is_none() { return 0; }
+        let a = action.unscoped();
+        if held_actions::selects_tool(action)
+            || matches!(a, UiAction::PreviousTool | UiAction::ChooseToolVariant { .. }
+                | UiAction::Invoke { command: CommandId::AdjustLetters }
+                | UiAction::Balloon { action: BalloonAction::SetShape { .. } })
+        {
+            if matches!(a, UiAction::PreviousTool) && self.previous_tool_restore().is_none() { return 0; }
+            if self.keeps_finger_object(action) {
+                self.finger.object = None;
+                self.refresh_document(); self.refresh_tools(); self.refresh_commands();
+                self.layer_interaction.changed = true;
+                return regions::DOCUMENT | regions::BRUSH | regions::COMMANDS | regions::CANVAS_BAR;
+            }
+            if let Some(hold) = self.finger.object.take() {
+                let _ = self.release_finger_object_hold(hold, true, false);
+                return regions::DOCUMENT | regions::BRUSH | regions::COMMANDS | regions::CANVAS_BAR;
+            }
+        } else if matches!(a, UiAction::SelectLayer { .. }
+            | UiAction::Layer { action: LayerAction::Select { .. } | LayerAction::SelectContent { .. } | LayerAction::SelectRow { .. }
+                | LayerAction::ToggleSelection { .. } | LayerAction::SelectAdjacent { .. } | LayerAction::SelectAllLayers { .. }
+                | LayerAction::New { .. } | LayerAction::NewVector | LayerAction::NewBelow | LayerAction::Duplicate { .. } }
+            | UiAction::Invoke { command: CommandId::AddLayer | CommandId::NewVectorLayer })
+        {
+            self.let_go_of_finger_object(false);
+            return regions::DOCUMENT | regions::BRUSH | regions::COMMANDS | regions::CANVAS_BAR;
+        }
+        0
     }
 }

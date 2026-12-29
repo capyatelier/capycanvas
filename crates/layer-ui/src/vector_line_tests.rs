@@ -5234,7 +5234,7 @@ fn finger_off_mode_vector_edits_commit_on_up_and_restore_on_cancel() {
     use layer_engine::ToolKind;
 
     let ms = 1_000_000u64;
-    for (mode, pen_seen, effective) in [(FingerDrawing::Auto, true, FingerDrawing::Auto), (FingerDrawing::Off, false, FingerDrawing::Off)] {
+    for (mode, pen_seen, effective) in [(FingerDrawing::Auto, true, FingerDrawing::Object), (FingerDrawing::Off, false, FingerDrawing::Off)] {
         let (mut s, layer) = scaled_vector_session(2, 1.0);
         s.set_device_class(DeviceClass::Tablet);
         s.state.settings.finger_drawing = mode;

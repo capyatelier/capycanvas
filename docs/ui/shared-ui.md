@@ -591,10 +591,13 @@ renderer-owned composite through the GPU viewport presenter. Only explicit
 exports and visual tests read pixels back. Camera movement uses the same
 forward/inverse transform for drawing and display. Shared `TouchGesture` navigates with two fingers (anchored pan/zoom/rotation),
 ignores late extra fingers and pans until the last lifts; three or more fingers
-never navigate. In Auto when it does not draw (after a pen has drawn, or on desktops), one
-finger never draws and never drags a new text box, but still taps and edits
-text, selects or double-taps text and balloons across layers, and drags
-objects, guides, handles, clone source and selected-layer paths or anchors.
+never navigate. In Object mode — and in Auto after a pen has drawn, or on desktops — one
+finger never draws, fills, starts a marquee or moves a whole paint layer or
+selected pixels; with a drawing, fill, selection or figure tool active it taps
+any visible unlocked text, balloon, path, shape, image or ruler line to select
+and drag it (double-tapping text or balloons to edit words) while the pen keeps
+its tool and layer, and with Move, Edit points, Ruler, Transform, Crop or Text
+active it works directly on objects, guides, handles and open text.
 Off prevents stray touches: one finger never claims objects, handles or open
 text and never changes the drawing or selection, while multi-finger gestures,
 color-picker holds, panel edges and navigation tools stay active. Draw admits

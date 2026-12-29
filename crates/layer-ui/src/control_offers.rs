@@ -661,7 +661,7 @@ impl<R: layer_render::CanvasRenderer> UiSession<R> {
     }
     pub(crate) fn phone_sliders_suppressed(&self) -> bool {
         let filter_trial = self.state.settings_bar.as_ref().is_some_and(CanvasBarView::is_trial);
-        self.state.phone.hidden || PhoneLayout::sliders_suppressed(self.state.canvas_bar.as_ref().map(|b| b.context.kind), filter_trial)
+        self.state.phone.hidden || PhoneLayout::sliders_suppressed((!self.finger_object_held()).then(|| self.state.canvas_bar.as_ref().map(|b| b.context.kind)).flatten(), filter_trial)
     }
     fn resolve_slider_pair(&self) -> [Option<ToolSetting>; 2] {
         [self.resolve_slider_field(ToolbarNumericBinding::BrushSize), self.resolve_slider_field(ToolbarNumericBinding::BrushStrength)]

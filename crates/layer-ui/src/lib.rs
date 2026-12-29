@@ -2119,6 +2119,7 @@ pub enum UiAction {
     Balloon { action: BalloonAction },
     CorrectLine { action: CorrectLineAction },
     ChooseSnappedShape { index: usize },
+    ReleaseFingerObject,
     Ruler { action: RulerAction },
     Tonal { action: TonalAction },
     TransformReference { reference: CanvasAnchor },
@@ -2522,7 +2523,7 @@ impl UiAction {
             | Self::ChooseToolVariant { .. } | Self::Histogram { .. } | Self::PrintProof { .. } | Self::CommandSearch { .. }
             | Self::Selection { .. } | Self::CanvasSize { .. } | Self::ImageSize { .. } | Self::OpenNewDrawing { .. } | Self::NewDrawing { .. }
             | Self::ColorEditor { .. } | Self::PalettePrompt { .. } | Self::PaperPicker { .. }
-            | Self::FrequencySeparation { .. } | Self::SimplifyPaths { .. } | Self::TextShape { .. } | Self::ChooseSnappedShape { .. } | Self::Ruler { .. }
+            | Self::FrequencySeparation { .. } | Self::SimplifyPaths { .. } | Self::TextShape { .. } | Self::ChooseSnappedShape { .. } | Self::ReleaseFingerObject | Self::Ruler { .. }
             | Self::Tonal { .. } | Self::TransformReference { .. } | Self::ActivateHeaderItem { .. }
             | Self::MeasureHeader { .. } | Self::WorkspaceManager { .. } | Self::WindowFullscreen { .. }
             | Self::ShowClippedColors { .. } | Self::Navigator { .. } | Self::FilterPicker { .. } | Self::Layer { .. }
@@ -2589,7 +2590,7 @@ impl UiAction {
             | Self::LayerGesture { .. } | Self::Selection { .. } | Self::BrushLibrary { .. } | Self::FilterPicker { .. } | Self::Histogram { .. } | Self::PrintProof { .. }
             | Self::CommandSearch { .. } | Self::PressureCalibration { .. } | Self::TiltCalibration { .. } | Self::CurveEditor { target: CurveEditorTarget::Pressure { .. } | CurveEditorTarget::Tilt { .. }, .. }
             | Self::CanvasSize { .. } | Self::ImageSize { .. } | Self::OpenNewDrawing { .. } | Self::NewDrawing { .. } | Self::NewDocumentPreferences { .. } | Self::ColorEditor { .. } | Self::PalettePrompt { .. }
-            | Self::PaperPicker { .. } | Self::FrequencySeparation { .. } | Self::SimplifyPaths { .. } | Self::TextShape { .. } | Self::OpenSettings { .. } | Self::Preferences { .. } | Self::CloseSettings
+            | Self::PaperPicker { .. } | Self::FrequencySeparation { .. } | Self::SimplifyPaths { .. } | Self::TextShape { .. } | Self::ReleaseFingerObject | Self::OpenSettings { .. } | Self::Preferences { .. } | Self::CloseSettings
             | Self::ExportDialog { .. } | Self::RespondExportDialog { .. } | Self::RespondDocumentProperties { .. } | Self::ImportReport { .. } | Self::ImportPrompt { .. }
             | Self::SourceDialog { .. } | Self::ColorChangeDialog { .. } | Self::SavedProfile { .. } | Self::QuickMenu { .. } => true,
             Self::LayerEdit { action, .. } => action.admitted_without_control_offer(),

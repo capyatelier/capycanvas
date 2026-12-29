@@ -2866,7 +2866,11 @@ impl WorkspaceHost {
     }
 
     fn canvas_bar_back_action(&self) -> Option<UiAction> {
-        let bar = self.state.snapshot.as_deref()?.canvas_bar.as_ref().as_ref()?;
+        let snap = self.state.snapshot.as_deref()?;
+        if snap.finger_object_held {
+            return Some(UiAction::ReleaseFingerObject);
+        }
+        let bar = snap.canvas_bar.as_ref().as_ref()?;
         if !matches!(bar.context.kind, layer_ui::CanvasBarKind::VectorPaths | layer_ui::CanvasBarKind::VectorPoints) {
             return None;
         }

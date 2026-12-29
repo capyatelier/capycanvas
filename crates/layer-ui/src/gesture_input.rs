@@ -109,9 +109,9 @@ impl<R: CanvasRenderer> UiSession<R> {
             }
             TouchGesture::Tap(1) => {
                 let at = self.interaction.gesture_camera.as_ref().and_then(|snapshot| snapshot.members.first()).map(|(_, at)| *at);
-                if let Some(at) = at && self.tap_text(at, self.touch.contacts.first_down_ns(), time_ns)? {
+                if self.finger.raw.is_none() && let Some(at) = at && self.tap_text(at, self.touch.contacts.first_down_ns(), time_ns)? {
                     reply.handled = true;
-                    reply.change = reply.change.merged(self.changed(regions::DOCUMENT | regions::COMMANDS | regions::BRUSH, true));
+                    reply.change = reply.change.merged(self.changed(regions::DOCUMENT | regions::COMMANDS | regions::BRUSH | regions::CANVAS_BAR, true));
                     return Ok(());
                 }
                 if self.finger_drawing() || !self.brush_settings.as_ref().is_some_and(|s| s.anchored && s.page == LibraryPage::Brush) {

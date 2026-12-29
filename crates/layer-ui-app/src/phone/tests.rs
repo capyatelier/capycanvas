@@ -10728,9 +10728,10 @@ fn only_two_quick_still_taps_on_the_same_brush_rail_reset_it() {
     assert_eq!(t.settled(), (t.default, false, false), "a second press inside the window may lift after it");
 }
 
-fn finger_drawing(mode: u32) -> UiAction {
+fn finger_drawing(mode: layer_ui::FingerDrawing) -> UiAction {
+    let idx = layer_ui::FingerDrawing::ALL.iter().position(|m| *m == mode).unwrap() as u32;
     UiAction::Preferences { action: layer_ui::PreferenceAction::Edit {
-        id: layer_ui::PreferenceId::FingerDrawing, value: layer_ui::PreferenceValue::Choice(mode) } }
+        id: layer_ui::PreferenceId::FingerDrawing, value: layer_ui::PreferenceValue::Choice(idx) } }
 }
 
 fn open_color_drawer(viewport: [f32; 2], swapped: bool) -> (PhoneHarness, ctk_scene::Rect) {
@@ -10738,7 +10739,7 @@ fn open_color_drawer(viewport: [f32; 2], swapped: bool) -> (PhoneHarness, ctk_sc
     if swapped {
         h.apply([UiAction::Phone { action: PhoneAction::SwapSides }]);
     }
-    h.apply([finger_drawing(2), UiAction::Phone { action: PhoneAction::Panel { panel: Panel::Color } }]);
+    h.apply([finger_drawing(layer_ui::FingerDrawing::MoveCanvas), UiAction::Phone { action: PhoneAction::Panel { panel: Panel::Color } }]);
     let _ = h.frame();
     let sheet = h.host.target_rect(crate::TargetQuery::Drawer).expect("Color drawer");
     (h, sheet)
@@ -10899,7 +10900,7 @@ fn pens_mice_and_drawing_fingers_get_no_band_outside_the_sheet() {
         let after = h.host.target_rect(crate::TargetQuery::Drawer).expect("Color drawer");
         assert!((after.height - sheet.height).abs() < 0.5, "{source:?} outside the sheet leaves it still");
     }
-    h.apply([finger_drawing(1)]);
+    h.apply([finger_drawing(layer_ui::FingerDrawing::On)]);
     let built = h.frame();
     assert!(h.snap.settings.settings.finger_drawing == layer_ui::FingerDrawing::On && h.host.target_rect(crate::TargetQuery::Drawer).is_some());
     assert!(h.host.content_gesture_region().and_then(|r| r.content_revision(above)).is_none());
@@ -10972,7 +10973,7 @@ fn top_hit(h: &PhoneHarness, point: [f32; 2]) -> Option<ctk::LocalHit> {
 
 #[test]
 fn a_drawing_finger_at_a_side_sheet_boundary_keeps_its_stroke() {
-    for (mode, closing_only) in [(1, true), (3, false)] {
+    for (mode, closing_only) in [(layer_ui::FingerDrawing::On, true), (layer_ui::FingerDrawing::Off, false)] {
         let (mut h, sheet) = open_color_drawer([844.0, 390.0], true);
         h.apply([finger_drawing(mode)]);
         let built = h.frame();
@@ -11181,7 +11182,7 @@ fn a_standalone_brush_settings_pill_tap_reaches_the_sheet_grip() {
 #[test]
 fn dismissing_the_color_drawer_closes_it_without_starting_color_picking() {
     let (mut h, sheet) = open_color_drawer([390.0, 844.0], false);
-    h.apply([finger_drawing(3)]);
+    h.apply([finger_drawing(layer_ui::FingerDrawing::Off)]);
     let built = h.frame();
     let candidate = built.scene.hit_regions.edge_candidate().expect("Color edge candidate").clone();
     let dismissal = built.scene.hit_regions.content_dismissal().expect("Color dismissal").clone();

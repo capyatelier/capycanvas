@@ -19,6 +19,7 @@ pub(super) struct VectorHit {
     pub(super) point_handles: Vec<[f64; 2]>,
     pub(super) edited_paths: Vec<PathItem>,
     pub(super) picks_texts: bool,
+    pub(super) selected: Option<Arc<std::collections::BTreeSet<layer_core::authored::vector::ItemId>>>,
 }
 
 pub(super) fn vector_candidate_paths(v: &VectorHit, local: [f64; 2]) -> impl Iterator<Item = &PathItem> {
@@ -101,6 +102,7 @@ impl CanvasObjectHitSnapshot {
                         let inverse = v.object.inverse_transform();
                         let unmapped = inverse.map(local);
                         let local_tol = (v.reach * 0.1 * inverse.max_scale()).max(1e-6);
+                        let allowed = |id| v.selected.as_ref().is_none_or(|ids| v.object.direct_child_in_scope(id, &[]).is_some_and(|top| ids.contains(&top)));
                         v.point_handles.iter().copied().any(near)
                             || v.edited_paths.iter().any(|path| {
                                 path.geometry.subpaths().iter().any(|s| s.anchors().any(|a| near(transform.map(a.point()))))
@@ -109,9 +111,9 @@ impl CanvasObjectHitSnapshot {
                                         near(transform.map(at))
                                     })
                             })
-                            || vector_candidate_paths(v, local).any(|path| path.hit_transformed(transform, inverse, local, v.reach))
+                            || vector_candidate_paths(v, local).any(|path| allowed(path.id) && path.hit_transformed(transform, inverse, local, v.reach))
                             || (v.picks_texts && v.object.has_tree_or_text() && v.object.texts().any(|text| {
-                                !text.hidden && !text.locked && v.object.item_bounds(text.id).is_some_and(|[x0, y0, x1, y1]| {
+                                !text.hidden && !text.locked && allowed(text.id) && v.object.item_bounds(text.id).is_some_and(|[x0, y0, x1, y1]| {
                                     local[0] >= x0 - v.reach && local[0] <= x1 + v.reach && local[1] >= y0 - v.reach && local[1] <= y1 + v.reach
                                 })
                             }))
@@ -155,6 +157,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         self.hash_object_hits(&mut h);
         if self.points_layer().is_some() { self.hash_vector_points_hits(&mut h); }
         self.letters.picked().map(|r| (r.start, r.len)).hash(&mut h);
+        self.finger.object.as_ref().map(|o| o.kind).hash(&mut h);
         h.finish()
     }
 

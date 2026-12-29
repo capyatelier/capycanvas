@@ -1327,6 +1327,7 @@ impl<R: CanvasRenderer> UiSession<R> {
     }
 
     pub(super) fn paint_cursor_blocked(&self, event: &PenEvent) -> bool {
+        if let Some(blocked) = self.painter_document_blocked(event, false) { return blocked; }
         let erasing = self.state.brush.tool == Tool::Eraser || self.state.colors.transparent() || self.erasing_event(event);
         if self.engine.configured_brush().execution == layer_core::BrushExecution::Liquify && !self.selection_stroke_active() {
             matches!(self.engine.stroke_refusal(event), Some(refusal) if refusal != layer_engine::StrokeRefusal::DryMask)
@@ -1345,7 +1346,8 @@ impl<R: CanvasRenderer> UiSession<R> {
             _ => false,
         };
         (needs_color && self.state.colors.transparent())
-            || (self.engine.document().drawing_content().is_none() && !self.vector_tool_accepts())
+            || self.painter_document_blocked(event, true)
+                .unwrap_or_else(|| self.engine.document().drawing_content().is_none() && !self.vector_tool_accepts())
     }
 
     /// Refill a host-owned cursor buffer without discarding its capacity.
@@ -1385,7 +1387,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             shape => shape,
         };
         let contact = self.interaction.pointer.is_some_and(|p| p.paint);
-        let trim_eraser = self.vector_erasing_layer(self.erasing_event(&event)).is_some()
+        let trim_eraser = self.painter_vector_layer().is_some() && erasing && self.layer_interaction.tool == LayerCanvasTool::Paint
             && self.state.settings.vector_eraser == VectorEraser::ToIntersection;
         let outline = painting && !trim_eraser && match self.state.settings.brush_outline {
             _ if resizing => true,
@@ -1402,7 +1404,8 @@ impl<R: CanvasRenderer> UiSession<R> {
         let snap_circle = !resizing && self.lasso_snap_distance().is_some() && self.state.settings.brush_outline != BrushOutline::Never;
         let dabs = if snap_circle { self.selection_brush_cursor(event) }
         else if !outline { Vec::new() }
-        else if selection_brush || self.selection_masks.target().is_some() { self.selection_brush_cursor(event) }
+        else if selection_brush || self.selection_masks.target().is_some()
+            || self.finger.object.as_ref().is_some_and(|h| h.selection_mask.is_some() && !self.typing.open()) { self.selection_brush_cursor(event) }
         else if self.layer_interaction.tool == LayerCanvasTool::Paint {
             self.engine
                 .cursor_contacts(event, &mut self.cursor.hover, self.cursor.origin_ns)
@@ -2282,6 +2285,9 @@ impl<R: CanvasRenderer> UiSession<R> {
                 if !silent_touch && phase == ContactPhase::Down {
                     self.dismiss_notice();
                 }
+                if kind != PointerKind::Touch && phase == ContactPhase::Down && button == PointerButton::Primary
+                    && !self.state.settings_open && self.navigation_mode().is_none()
+                    && let Some(change) = self.release_finger_object_for_pen() { reply.change = reply.change.merged(change); }
                 if phase == ContactPhase::Down
                     && let Some(spring) = &mut self.interaction.spring
                 {
@@ -3769,7 +3775,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             }
             CommandId::ShowRulers | CommandId::NewSymmetryRuler | CommandId::NewPerspectiveRuler => idle,
             CommandId::SnapRulers => idle && self.rulers.visible,
-            CommandId::DeleteRuler => idle && self.guide_bar_tool() && self.selected_ruler().is_some(),
+            CommandId::DeleteRuler => idle && (self.guide_bar_tool() || self.finger_object_kind(finger_input::FingerObjectKind::Ruler)) && self.selected_ruler().is_some(),
             CommandId::PauseRuler => idle && self.selected_ruler().is_some(),
             CommandId::CenterRuler => idle && self.selected_ruler().is_some_and(|r| r.geometry.center().is_some()),
             CommandId::CompleteSelection => self.layer_interaction.tool == (LayerCanvasTool::Selection { kind: SelectionTool::Polygon }) && self.layer_interaction.path.len() >= 3,
@@ -4471,6 +4477,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             });
         }
         self.end_holds_for_tool_choice(&action);
+        let released_finger_object = self.drop_finger_object_for_action(&action);
         if let UiAction::CommandSearch { action } = action {
             return Ok(self.command_search_action(action)?);
         }
@@ -4675,7 +4682,14 @@ impl<R: CanvasRenderer> UiSession<R> {
                 (HOST, false)
             }
             UiAction::Text { action } => return Ok(self.text_action(action)?),
-            UiAction::Balloon { action } => return Ok(self.balloon_action(action)?),
+            UiAction::Balloon { action } => {
+                let mut change = self.balloon_action(action)?;
+                if released_finger_object != 0 {
+                    change.regions |= released_finger_object;
+                    change.canvas_wake = true;
+                }
+                return Ok(change);
+            }
             UiAction::CorrectLine { action } => return Ok(self.correct_line_action(action)?),
             UiAction::DrawingTabOrder { .. } => return Err("The drawing tab order belongs to the document owner".into()),
             UiAction::Gallery { action } => {
@@ -5459,6 +5473,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                 self.choose_snapped_shape(index)?;
                 (DOCUMENT | BRUSH | COMMANDS | CANVAS_BAR, true)
             }
+            UiAction::ReleaseFingerObject => return Ok(self.release_finger_object(true)?),
             UiAction::Ruler { action } => {
                 self.ruler_action(action)?;
                 (DOCUMENT | BRUSH | COMMANDS, true)
@@ -5747,7 +5762,11 @@ impl<R: CanvasRenderer> UiSession<R> {
                 (changed | brush_reset.regions, brush_reset.canvas_wake)
             }
             UiAction::ChooseToolVariant { anchor, variant } => {
-                let change = self.choose_tool_variant(anchor, variant)?;
+                let mut change = self.choose_tool_variant(anchor, variant)?;
+                if released_finger_object != 0 {
+                    change.regions |= released_finger_object;
+                    change.canvas_wake = true;
+                }
                 let ToolVariant::Ruler { kind } = variant else { return Ok(change) };
                 self.choose_guide(kind)?;
                 return Ok(change.merged(self.changed(DOCUMENT | BRUSH | COMMANDS, true)));
@@ -5878,7 +5897,12 @@ impl<R: CanvasRenderer> UiSession<R> {
             UiAction::BrushLibrary { action } => return self.brush_library_action(action),
             UiAction::PreviousTool => {
                 let Some(restore) = self.previous_tool_restore() else { return Ok(UiChange::default()); };
-                return Ok(self.restore(restore)?);
+                let mut change = self.restore(restore)?;
+                if released_finger_object != 0 {
+                    change.regions |= released_finger_object;
+                    change.canvas_wake = true;
+                }
+                return Ok(change);
             }
             UiAction::CycleTool { family } => {
                 let command = self.next_cycle_tool_command(family);
@@ -6358,6 +6382,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                 if save_settings {
                     settings.validate_localized(self.localization())?;
                     self.apply_settings(settings)?;
+                    if self.finger.object.is_some() && self.finger_mode() != FingerDrawing::Object { self.let_go_of_finger_object(true); }
                 }
                 (regions, save_settings && !palette_only)
             }
@@ -6633,7 +6658,8 @@ impl<R: CanvasRenderer> UiSession<R> {
             changed |= COMMANDS;
         }
         if cropping && !self.cropping() { changed |= regions::CAMERA; }
-        let change = self.changed(changed, wake || transforming != (self.operation.active() || self.objects.placing()));
+        changed |= released_finger_object;
+        let change = self.changed(changed, wake || released_finger_object != 0 || transforming != (self.operation.active() || self.objects.placing()));
         // Preserve legacy region notifications, but let incremental consumers
         // distinguish ordinary motion from tear-off and every other UI change.
         // An unrelated action/measurement advances model_revision independently.
@@ -6682,6 +6708,8 @@ impl<R: CanvasRenderer> UiSession<R> {
         self.storage_activity.touch();
         self.release_switch_contacts();
         if self.hold_switch_pen(event) { return; }
+        if event.tool != layer_engine::ToolKind::Finger && event.phase == PenPhase::Down
+            && let Some(change) = self.release_finger_object_for_pen() { self.defer_publication(change); }
         if event.tool == layer_engine::ToolKind::Finger && self.finger.withdrawn { return; }
         let Some(event)=self.filter_pen(event) else {return;};
         if event.tool == layer_engine::ToolKind::Finger {
@@ -6763,9 +6791,11 @@ impl<R: CanvasRenderer> UiSession<R> {
         }
         let notice = self.notice_id();
         let checkpoint_before = self.engine.checkpoint();
+        let finger_object = event.tool == layer_engine::ToolKind::Finger && self.finger.object.is_some() && !self.typing.open();
         let end_doc = (event.phase == PenPhase::Up
             && !event.flags.contains(layer_engine::SampleFlags::PREDICTED)
             && !event.flags.contains(layer_engine::SampleFlags::CORRECTION)
+            && !finger_object
             && Self::draws_with_brush(self.layer_interaction.tool)
             && self.eyedropper.picking.previous.is_none())
         .then(|| self.state.camera.input_transform().map(event.surface_position))
@@ -6822,8 +6852,9 @@ impl<R: CanvasRenderer> UiSession<R> {
     }
 
     fn pen_inner(&mut self, event: PenEvent) -> Result<(), PenEvent> {
+        let finger_object = event.tool == layer_engine::ToolKind::Finger && self.finger.object.is_some() && !self.typing.open();
         if event.flags.contains(layer_engine::SampleFlags::PREDICTED)
-            && self.layer_interaction.tool != LayerCanvasTool::Paint
+            && (finger_object || self.layer_interaction.tool != LayerCanvasTool::Paint)
         {
             return Ok(());
         }
@@ -6850,31 +6881,31 @@ impl<R: CanvasRenderer> UiSession<R> {
         {
             self.notify(error);
         }
-        if self.paints_selection() {
+        if !finger_object && self.paints_selection() {
             self.retire_paint_contact_if_held(&event);
             if let Err(error) = self.selection_brush_pen(event) { self.notify(error); }
             return Ok(());
         }
-        if self.selection_masks.target().is_some() && !self.tonal_active()
+        if !finger_object && self.selection_masks.target().is_some() && !self.tonal_active()
             && !matches!(self.layer_interaction.tool, LayerCanvasTool::Hand | LayerCanvasTool::Zoom | LayerCanvasTool::RotateView | LayerCanvasTool::Region { fill: true, .. } | LayerCanvasTool::Gradient { .. }) {
             self.retire_paint_contact_if_held(&event);
             if event.phase == PenPhase::Down { self.raise_message_notice(MessageId::COMMANDS_SELECTION_MASK_TOOLS); }
             return Ok(());
         }
-        if self.layer_interaction.tool.region().is_some()
+        if !finger_object && self.layer_interaction.tool.region().is_some()
             && !matches!(self.layer_interaction.tool, LayerCanvasTool::EncloseFill { .. }) {
             self.retire_paint_contact_if_held(&event);
             if self.contact_waits_for_raster_backing(&event) { return Err(event); }
             self.region_pen(event);
             return Ok(());
         }
-        if self.layer_interaction.tool.navigation().is_some() {
+        if !finger_object && self.layer_interaction.tool.navigation().is_some() {
             self.retire_paint_contact_if_held(&event);
             return Ok(());
         }
         let kind = PointerKind::from(event.tool);
-        if self.eyedropper.picking.previous.is_some()
-            || self.eyedropper.picking.consumed.contains(&(kind, event.device_id)) {
+        if !finger_object && (self.eyedropper.picking.previous.is_some()
+            || self.eyedropper.picking.consumed.contains(&(kind, event.device_id))) {
             self.retire_paint_contact_if_held(&event);
             if event.phase == PenPhase::Hover {
                 self.cursor_input(Some(event));
@@ -6893,7 +6924,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             }
             return Ok(());
         }
-        let layer_tool = self.layer_interaction.tool != LayerCanvasTool::Paint;
+        let layer_tool = finger_object || self.layer_interaction.tool != LayerCanvasTool::Paint;
         if layer_tool {
             if event.phase == PenPhase::Down {
                 if !self.drop_held_controls() { return Err(event); }
@@ -9732,7 +9763,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         };
         self.liquify_controls();
         self.watercolor_drying_controls();
-        if self.engine.document().working_vector_layer().is_some() {
+        if self.painter_vector_layer().is_some() {
             for setting in &mut self.state.tool_settings { setting.numeric.on_screen = false; }
         }
         self.state.key_settings = self.brush_editable().then(|| {
@@ -10680,7 +10711,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         self.state.layer_tools.has_selection = self.current_selection().is_some();
         self.state.layer_tools.quick_mask = self.selection_masks.quick();
         self.state.layer_tools.working_generation = self.engine.document().working.generation;
-        self.state.layer_tools.vector_editing = self.editing_vector_layer().is_some();
+        self.state.layer_tools.vector_editing = self.painter_vector_layer().is_some();
         self.state.layer_tools.tool = self.layer_interaction.tool;
         self.state.layer_tools.balloon_shape = self.balloons.options.shape;
         let references = self.reference_selection();

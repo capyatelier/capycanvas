@@ -900,6 +900,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             let (edit, _) = self.engine.import_layers_edit(&layers.scene, &layers.roots, parent, index, delta).map_err(error)?;
             self.source_edit_candidates(&edit, Default::default())?;
             self.layer_edit(edit)?;
+            self.end_finger_object_hold();
             self.refresh_document(); self.refresh_commands();
             return Ok(());
         }
@@ -949,6 +950,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             None => ids,
         };
         self.select_vector_items(target, select)?;
+        self.end_finger_object_hold();
         self.refresh_commands();
         Ok(())
     }
@@ -1057,6 +1059,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             .map_err(error)?;
         self.source_edit_candidates(&edit, Default::default())?;
         self.layer_edit(edit)?;
+        self.end_finger_object_hold();
         self.refresh_document();
         self.refresh_commands();
         Ok(())
@@ -1139,6 +1142,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         }
         if let Some(reservation) = reservation { self.engine.insert_with_operations_reserved(Vec::new(), operations, None, reservation) }
         else { self.engine.insert_with_operations(Vec::new(), operations, None) }.map_err(error)?;
+        self.end_finger_object_hold();
         self.layer_interaction.changed = true;
         self.refresh_document(); self.refresh_commands();
         Ok(())
@@ -1192,6 +1196,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         let edit = Edit::Batch(edits);
         self.source_edit_candidates(&edit, Default::default())?;
         self.layer_edit(edit)?;
+        self.end_finger_object_hold();
         self.refresh_document();
         self.refresh_commands();
         self.layer_interaction.changed = true;
@@ -1208,6 +1213,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         let (edit, _, operations) = self.insert_objects_edit(objects, destination, masked)?;
         self.source_edit_candidates(&edit, Default::default())?;
         self.layer_edit_reserved(edit, operations, reservation)?;
+        self.finger.object = None;
         self.object_tool(LayerCanvasTool::Move)?;
         self.refresh_document();
         self.refresh_commands();

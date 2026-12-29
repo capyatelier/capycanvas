@@ -1184,13 +1184,15 @@ impl<R: CanvasRenderer> UiSession<R> {
     fn paint_pen_vector_row(&self) -> Option<ToolSetItem> {
         if self.layer_interaction.tool != LayerCanvasTool::Paint
             || self.state.brush.tool != Tool::Pen
-            || self.editing_vector_layer().is_some()
+            || self.painter_vector_layer().is_some()
             || self.selection_masks.target().is_some()
+            || self.finger.object.as_ref().is_some_and(|h| h.selection_mask.is_some())
         {
             return None;
         }
         let doc = self.engine.document();
-        let editing_paint = doc.working.occurrence.is_some_and(|h| doc.scene().paint_source(h).is_some());
+        let occ = self.finger.object.as_ref().and_then(|h| h.working.occurrence).or(doc.working.occurrence);
+        let editing_paint = occ.is_some_and(|h| doc.scene().paint_source(h).is_some());
         if !editing_paint { return None; }
         let state = self.command(CommandId::NewVectorLayer);
         Some(ToolSetItem {

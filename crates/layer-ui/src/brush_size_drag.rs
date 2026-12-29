@@ -18,7 +18,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             Some(chosen) => (chosen.canvas, chosen.erasing),
             None => (self.layer_interaction.tool, self.is_erasing()),
         };
-        let trims = tool == LayerCanvasTool::Paint && erasing && self.editing_vector_layer().is_some()
+        let trims = tool == LayerCanvasTool::Paint && erasing && self.painter_vector_layer().is_some()
             && self.state.settings.vector_eraser == VectorEraser::ToIntersection;
         Self::draws_with_brush(tool) && !trims && !self.cropping() && (!self.operation.active() || self.refining_edge())
     }

@@ -361,13 +361,14 @@ fingers tap.
 
 | Mode | One finger |
 | --- | --- |
-| **Auto** (default) | On phones and tablets, draws until a pen first draws on this installation. After a pen draws, and on desktops, never draws or drags new boxes, but still taps and edits text and drags objects, paths and handles. |
+| **Auto** (default) | On phones and tablets, draws until a pen first draws on this installation; after that, and on desktops, behaves as Object. |
 | **Draw** | Does what a pen does, with every tool. |
+| **Object** | With Move, Edit points, Ruler, Transform, Crop or Text active, works on objects, handles and open text without drawing. With any other tool active, taps any visible unlocked text, balloon, shape, path, image or ruler line to select and drag it (double-tapping text or balloons to edit words) while the pen keeps its own tool and layer. |
 | **Move canvas** | Always pans the canvas like the Hand tool, including over objects and handles and with Zoom or Rotate selected. Holding still picks a color. |
 | **Off** | Prevents stray touches: one finger never changes the drawing, selection, objects, handles or open text. Multi-finger gestures, color-picker holds, panel edges and navigation tools still work. |
 
 Every platform starts in Auto. The finger icon in the ☰ menu sheet opens a page
-of the four choices and More Touch Settings…; the One-finger drag tile opens
+of the five choices and More Touch Settings…; the One-finger drag tile opens
 the same choices as a menu. Settings → Touch offers them too. Linux counts as
 Desktop at every window size, so Auto does not draw; choose Draw to test finger
 painting.
@@ -395,7 +396,7 @@ painting.
 
 ### Pen detection and device class
 
-- Settings stores `finger_drawing` (`Auto`, `On`, `MoveCanvas`, `Off`),
+- Settings stores `finger_drawing` (`Auto`, `On`, `Object`, `MoveCanvas`, `Off`),
   internal `pen_seen`, and `phone_swap_sides`. All default so older preferences
   read unchanged.
 - A pen counts only when its drawing is admitted in shared input routing: not

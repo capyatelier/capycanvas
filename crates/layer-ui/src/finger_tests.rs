@@ -614,13 +614,15 @@ fn pen_detection_excludes_locked_vector_drawing_contacts() {
 
 #[test]
 fn one_finger_drag_resolves_auto_and_reads_saved_modes() {
-    for (device, seen, effective) in [(DeviceClass::Tablet, false, FingerDrawing::On), (DeviceClass::Tablet, true, FingerDrawing::Auto),
-        (DeviceClass::Phone, false, FingerDrawing::On), (DeviceClass::Desktop, false, FingerDrawing::Auto)] {
+    for (device, seen, effective) in [(DeviceClass::Tablet, false, FingerDrawing::On), (DeviceClass::Tablet, true, FingerDrawing::Object),
+        (DeviceClass::Phone, false, FingerDrawing::On), (DeviceClass::Desktop, false, FingerDrawing::Object)] {
         assert_eq!(FingerDrawing::Auto.effective(device, seen), effective);
-        for mode in [FingerDrawing::On, FingerDrawing::MoveCanvas, FingerDrawing::Off] { assert_eq!(mode.effective(device, seen), mode); }
+        for mode in [FingerDrawing::On, FingerDrawing::Object, FingerDrawing::MoveCanvas, FingerDrawing::Off] { assert_eq!(mode.effective(device, seen), mode); }
     }
-    for (saved, mode) in [("auto", FingerDrawing::Auto), ("on", FingerDrawing::On), ("off", FingerDrawing::Off), ("move_canvas", FingerDrawing::MoveCanvas)] {
-        assert_eq!(Settings::restore(&format!(r#"{{"finger_drawing":"{saved}","pan_speed":1.5}}"#)).finger_drawing, mode);
+    for (saved, mode) in [("auto", FingerDrawing::Auto), ("on", FingerDrawing::On), ("object", FingerDrawing::Object), ("off", FingerDrawing::Off), ("move_canvas", FingerDrawing::MoveCanvas)] {
+        let restored = Settings::restore(&format!(r#"{{"finger_drawing":"{saved}","pan_speed":1.5}}"#));
+        assert_eq!(restored.finger_drawing, mode);
+        assert_eq!(Settings::restore(&serde_json::to_string(&restored).unwrap()).finger_drawing, mode);
     }
     let unknown = Settings::restore(r#"{"finger_drawing":"sideways","pan_speed":1.5}"#);
     assert_eq!((unknown.finger_drawing, unknown.pan_speed), (FingerDrawing::Auto, 1.5));
@@ -670,11 +672,11 @@ fn one_finger_drag_tile_opens_its_choices_and_the_command_reveals_the_preference
     for (index, mode) in FingerDrawing::ALL.into_iter().enumerate() {
         let menu = s.context_menu(ContextTarget::ToolVariants { anchor }).unwrap();
         assert_eq!(menu.sections.iter().map(|section| section.iter().map(|item| item.label.as_str()).collect::<Vec<_>>()).collect::<Vec<_>>(),
-            [vec!["Auto", "Draw", "Move canvas", "Off"], vec!["More Touch Settings…"]]);
+            [vec!["Auto", "Draw", "Object", "Move canvas", "Off"], vec!["More Touch Settings…"]]);
         s.dispatch(menu.sections[0][index].action.clone().unwrap()).unwrap();
         assert_eq!(s.state.settings.finger_drawing, mode);
         let items = s.context_menu(ContextTarget::ToolVariants { anchor }).unwrap().sections.concat();
-        assert_eq!(items[..4].iter().map(|item| item.selected).collect::<Vec<_>>(), (0..4).map(|i| Some(i == index)).collect::<Vec<_>>());
+        assert_eq!(items[..5].iter().map(|item| item.selected).collect::<Vec<_>>(), (0..5).map(|i| Some(i == index)).collect::<Vec<_>>());
         assert!(items.iter().all(|item| !item.keep_open()));
         assert_eq!(s.header_view().items.into_iter().find(|item| item.id == entry.id).unwrap().icon, "finger-draw");
     }
@@ -912,7 +914,8 @@ fn a_pinch_keeps_the_stroke_that_is_still_being_stored() {
 
 fn pen_stroke_then_fingers(fingers: &[(u64, ContactPhase, [f32; 2], u64)]) -> UiSession<Recorder> {
     let mut s = session(Platform::Gtk);
-    edit_preference(&mut s, PreferenceId::FingerDrawing, PreferenceValue::Choice(2));
+    let move_canvas = FingerDrawing::ALL.iter().position(|m| *m == FingerDrawing::MoveCanvas).unwrap() as u32;
+    edit_preference(&mut s, PreferenceId::FingerDrawing, PreferenceValue::Choice(move_canvas));
     let (mut next, mut sequence) = (0, 0);
     for start in [0, 1000] {
         for (phase, x, ms) in [(ContactPhase::Down, 260., 0), (ContactPhase::Move, 340., 15), (ContactPhase::Up, 380., 30)] {
@@ -1209,7 +1212,7 @@ fn finger_mode_table_separates_draw_auto_and_off() {
 
     let modes = [
         ("Draw", FingerDrawing::On, false, FingerDrawing::On),
-        ("Auto", FingerDrawing::Auto, true, FingerDrawing::Auto),
+        ("Auto", FingerDrawing::Auto, true, FingerDrawing::Object),
         ("Off", FingerDrawing::Off, false, FingerDrawing::Off),
     ];
     let configure = |s: &mut UiSession<Recorder>, mode: FingerDrawing, seen: bool, eff: FingerDrawing| {
@@ -1264,7 +1267,7 @@ fn finger_mode_table_separates_draw_auto_and_off() {
         let outside = surface_at(&s, [TEXT_AT[0], TEXT_AT[1] + 180.]);
         let (cp0, cam0) = (s.engine.checkpoint(), s.state.camera.view());
         tap(&mut s, 3, [at.x, at.y], 10);
-        if eff == FingerDrawing::Auto { assert!(s.state.text_typing.is_some(), "{label}: Text tap opens synchronously"); }
+        if eff == FingerDrawing::Object { assert!(s.state.text_typing.is_some(), "{label}: Text tap opens synchronously"); }
         finger_frames(&mut s, 60);
         lay_out(&mut s);
         assert_eq!(s.state.text_typing.is_some(), touches_objects, "{label}: Text tap empty");
@@ -1328,7 +1331,7 @@ fn finger_mode_table_separates_draw_auto_and_off() {
         invoke(&mut s, CommandId::Text);
         let sp = surface_at(&s, text_mid);
         tap(&mut s, 9, [sp.x, sp.y], 10);
-        if eff == FingerDrawing::Auto { assert!(s.state.text_typing.is_some(), "{label}: Text tap on closed text opens synchronously"); }
+        if eff == FingerDrawing::Object { assert!(s.state.text_typing.is_some(), "{label}: Text tap on closed text opens synchronously"); }
         finger_frames(&mut s, 60);
         lay_out(&mut s);
         assert_eq!(s.state.text_typing.is_some(), touches_objects, "{label}: Text tap on closed text");
@@ -1380,7 +1383,7 @@ fn finger_mode_table_separates_draw_auto_and_off() {
                     finger_frames(&mut s, 550);
                     assert_eq!((s.engine.document().working.occurrence == Some(other_layer), s.selected_vector_items().is_some()), (touches_objects, touches_objects), "{label}: Move tap other text");
                     tap(&mut s, 14, [sp.x, sp.y], 620);
-                    if eff == FingerDrawing::Auto {
+                    if eff == FingerDrawing::Object {
                         s.sync_text_typing_view();
                         assert!(s.state.text_typing.is_some(), "{label}: Move second tap opens synchronously");
                     }
@@ -1458,4 +1461,598 @@ fn finger_mode_table_separates_draw_auto_and_off() {
             assert_eq!(s.clone_disc().unwrap(), disc, "Off: two-finger pinch on disc does not move disc");
         }
     }
+}
+
+fn finger_tap(s: &mut UiSession<Recorder>, id: u64, at: [f32; 2], ms: u64) {
+    finger_sample(s, id, ContactPhase::Down, at, ms);
+    finger_sample(s, id, ContactPhase::Up, at, ms + 40);
+}
+
+fn finger_drag(s: &mut UiSession<Recorder>, id: u64, from: [f32; 2], to: [f32; 2], ms: u64) {
+    finger_sample(s, id, ContactPhase::Down, from, ms);
+    finger_sample(s, id, ContactPhase::Move, [(from[0] + to[0]) * 0.5, (from[1] + to[1]) * 0.5], ms + 20);
+    finger_sample(s, id, ContactPhase::Move, to, ms + 40);
+    finger_sample(s, id, ContactPhase::Up, to, ms + 60);
+    finger_frames(s, ms + 62);
+}
+
+fn pointer_stroke(s: &mut UiSession<Recorder>, kind: PointerKind, id: u64, from: [f32; 2], to: [f32; 2], ms: u64) -> Vec<PenPhase> {
+    let tool = if kind == PointerKind::Pen { ToolKind::Pen } else { ToolKind::Mouse };
+    let mut painted = Vec::new();
+    for (seq, (phase, pos, dt)) in [(ContactPhase::Down, from, 0), (ContactPhase::Move, [(from[0] + to[0]) * 0.5, (from[1] + to[1]) * 0.5], 16), (ContactPhase::Up, to, 32)].into_iter().enumerate() {
+        let t = 1_000_000_000 + (ms + dt) * 1_000_000;
+        let reply = s.input(pointer_input(id, phase, kind, PointerButton::Primary, pos, t)).unwrap();
+        if reply.paint {
+            painted.push(pen_phase(phase));
+            let seq = (seq + 1) as u64;
+            s.pen(PenEvent { device_id: id, sequence: seq, timestamp_ns: t,
+                surface_position: Point { x: pos[0], y: pos[1] }, tool, phase: pen_phase(phase), ..event(s, seq, pen_phase(phase), 1.) });
+        }
+        s.frame(t, t).unwrap();
+    }
+    for dt in (40..=300).step_by(20) {
+        let t = 1_000_000_000 + (ms + dt) * 1_000_000;
+        s.frame(t, t).unwrap();
+        if !s.engine.has_active_stroke() && !s.engine.has_pending_input() { break; }
+    }
+    painted
+}
+
+struct ObjectScene {
+    s: UiSession<Recorder>,
+    paint_layer: OccurrenceHandle,
+    vector_layer: OccurrenceHandle,
+    text_at: [f64; 2],
+    balloon_at: [f64; 2],
+    path_at: [f64; 2],
+    image_at: [f64; 2],
+    ruler_line: [f64; 2],
+    ruler_hidden_handle: [f64; 2],
+    paint_at: [f64; 2],
+    empty_at: [f64; 2],
+}
+
+fn object_scene() -> ObjectScene {
+    let mut s = session_with(Recorder { tiled_sources: true, ..Default::default() }, Platform::Gtk);
+    s.install_text_layout(&(Arc::new(Typesetter::new(FONTS.clone())) as Arc<dyn TextLayout>));
+    let paint_layer = s.engine.document().working.occurrence.unwrap();
+    let paint_target = s.engine.document().working.target.unwrap();
+    let paint_stroke = surface_at(&s, [80., 760.]);
+    let paint_end = surface_at(&s, [180., 760.]);
+    let init_phases = pointer_stroke(&mut s, PointerKind::Pen, 50, [paint_stroke.x, paint_stroke.y], [paint_end.x, paint_end.y], 10);
+    assert_eq!(init_phases, [PenPhase::Down, PenPhase::Move, PenPhase::Up]);
+    assert_eq!(s.engine.metrics().committed_strokes, 1, "initial paint stroke commits on paint layer (dabs={})", s.renderer_mut().recorded_dabs.len());
+    assert!(!s.engine.document().target_raster(paint_target).unwrap().try_data().unwrap().unwrap().tiles.is_empty());
+
+    invoke(&mut s, CommandId::NewVectorLayer);
+    let vector_layer = s.engine.document().working.occurrence.unwrap();
+    put_paths(&mut s, vector_layer, vec![straight(90, &[[80., 120.], [240., 120.]], false)]);
+    start_text(&mut s);
+    write(&mut s, "hello");
+    let (tb, _) = saved_place(&s);
+    let text_at = [(tb[0] + tb[2]) * 0.5, (tb[1] + tb[3]) * 0.5];
+    text(&mut s, TextAction::Done);
+    invoke(&mut s, CommandId::Balloon);
+    drag_canvas(&mut s, 20, [680., 100.], [860., 220.]);
+    text(&mut s, TextAction::Done);
+    let balloon_at = [770., 160.];
+
+    let mut image = layer_core::ImageObject::new(layer_core::authored::Image::new(
+        rgba8_source([100, 100], |_, _| [200, 60, 40, 255]),
+    ));
+    image.affine = layer_core::authored::Affine64([1., 0., 0., 1., 700., 400.]);
+    let (_, edit) = s.engine.document().create_object_layer_edit("Sticker", image, None, 0).unwrap();
+    s.engine.apply_edit(edit).unwrap();
+    let image_at = [725., 425.];
+
+    pick_ruler(&mut s, RulerKind::Ellipse);
+    guide_drag(&mut s, &[[420., 540.], [600., 700.]]);
+    let r = s.selected_ruler().unwrap();
+    let (center, axis_a, axis_b) = match r.geometry {
+        layer_core::RulerGeometry::Ellipse { center, axis_a, axis_b, .. } => (center, axis_a, axis_b),
+        _ => unreachable!(),
+    };
+    let on_curve = layer_core::GuideCurve::Ellipse { center, axis_a, axis_b }.at(0.);
+    let ruler_line = [f64::from(on_curve.x), f64::from(on_curve.y)];
+    let ruler_hidden_handle = [f64::from(center.x), f64::from(center.y)];
+    s.rulers.selected = None;
+
+    s.dispatch(UiAction::SelectLayer { id: occurrence_token(paint_layer) }).unwrap();
+    s.set_device_class(DeviceClass::Tablet);
+    s.state.settings.finger_drawing = FingerDrawing::Object;
+    ObjectScene {
+        s, paint_layer, vector_layer, text_at, balloon_at, path_at: [160., 120.], image_at,
+        ruler_line, ruler_hidden_handle, paint_at: [130., 760.], empty_at: [880., 880.],
+    }
+}
+
+#[test]
+fn finger_object_table_handles_targets_and_tools() {
+    for tool in [CommandId::Brush, CommandId::Eraser, CommandId::Fill, CommandId::RectangleSelect] {
+        let mut sc = object_scene();
+        invoke(&mut sc.s, tool);
+        let base_tool = sc.s.layer_interaction.tool;
+        let targets = [
+            ("text", sc.text_at, true, true),
+            ("balloon", sc.balloon_at, true, true),
+            ("path", sc.path_at, true, false),
+            ("image", sc.image_at, true, false),
+            ("ruler", sc.ruler_line, true, false),
+            ("paint", sc.paint_at, false, false),
+            ("empty", sc.empty_at, false, false),
+        ];
+        for (idx, (name, pt, selectable, is_text)) in targets.into_iter().enumerate() {
+            let base_ms = 2000 + idx as u64 * 3000;
+            let sp = surface_at(&sc.s, pt);
+            let p = [sp.x, sp.y];
+            let (cp0, cam0, art0) = (sc.s.engine.checkpoint(), sc.s.state.camera.view(), sc.s.engine.document().artwork.clone());
+            finger_drag(&mut sc.s, 1, p, [p[0] + 60., p[1] + 20.], base_ms);
+            assert_eq!((sc.s.engine.checkpoint(), sc.s.state.camera.view(), &sc.s.engine.document().artwork), (cp0, cam0, &art0),
+                "{tool:?}/{name}: unselected drag does nothing");
+            assert!(!sc.s.finger_object_held() && !sc.s.has_selection() && sc.s.renderer_mut().region_requests.is_empty(),
+                "{tool:?}/{name}: unselected drag leaves no selection or fill");
+
+            if name == "ruler" {
+                let hp = surface_at(&sc.s, sc.ruler_hidden_handle);
+                finger_tap(&mut sc.s, 2, [hp.x, hp.y], base_ms + 200);
+                assert!(!sc.s.finger_object_held() && sc.s.selected_ruler().is_none(), "{tool:?}: hidden ruler handle does not catch finger");
+            }
+
+            finger_tap(&mut sc.s, 3, p, base_ms + 350);
+            finger_frames(&mut sc.s, base_ms + 400);
+            assert_eq!(sc.s.finger_object_held(), selectable, "{tool:?}/{name}: tap hold");
+            if selectable {
+                assert!(sc.s.state.canvas_bar.is_some(), "{tool:?}/{name}: canvas bar shown");
+                let before_move = sc.s.engine.document().artwork.clone();
+                let drag_from = if name == "ruler" {
+                    let h = sc.s.selected_ruler().unwrap().geometry.handles().0;
+                    let hp = on_surface(&sc.s, h);
+                    [hp.x, hp.y]
+                } else { p };
+                finger_drag(&mut sc.s, 4, drag_from, [drag_from[0] + 35., drag_from[1] + 15.], base_ms + 1000);
+                assert_ne!(sc.s.engine.document().artwork, before_move, "{tool:?}/{name}: tap then drag moves selected");
+                assert_eq!(sc.s.engine.document().working.occurrence != Some(sc.paint_layer), name != "ruler");
+
+                let emp = surface_at(&sc.s, sc.empty_at);
+                finger_tap(&mut sc.s, 5, [emp.x, emp.y], base_ms + 1300);
+                finger_frames(&mut sc.s, base_ms + 1350);
+                assert!(!sc.s.finger_object_held(), "{tool:?}/{name}: tap empty releases");
+                assert_eq!((sc.s.layer_interaction.tool, sc.s.engine.document().working.occurrence), (base_tool, Some(sc.paint_layer)));
+
+                if is_text {
+                    let sp2 = surface_at(&sc.s, [pt[0] + 35., pt[1] + 15.]);
+                    finger_tap(&mut sc.s, 6, [sp2.x, sp2.y], base_ms + 1800);
+                    finger_tap(&mut sc.s, 7, [sp2.x, sp2.y], base_ms + 1910);
+                    finger_frames(&mut sc.s, base_ms + 1960);
+                    lay_out(&mut sc.s);
+                    assert!(sc.s.state.text_typing.is_some(), "{tool:?}/{name}: double tap opens words");
+                    text(&mut sc.s, TextAction::Done);
+                    assert!(!sc.s.finger_object_held() && sc.s.layer_interaction.tool == base_tool && sc.s.engine.document().working.occurrence == Some(sc.paint_layer));
+                } else if name == "path" {
+                    let sp2 = surface_at(&sc.s, [pt[0] + 35., pt[1] + 15.]);
+                    finger_tap(&mut sc.s, 8, [sp2.x, sp2.y], base_ms + 2200);
+                    finger_tap(&mut sc.s, 9, [sp2.x, sp2.y], base_ms + 2310);
+                    assert_eq!(sc.s.layer_interaction.tool, base_tool, "{tool:?}: double tap on path does not enter EditPoints");
+                    finger_tap(&mut sc.s, 10, [emp.x, emp.y], base_ms + 2500);
+                }
+            } else {
+                assert_eq!((sc.s.engine.checkpoint(), sc.s.state.camera.view(), sc.s.layer_interaction.tool), (cp0, cam0, base_tool),
+                    "{tool:?}/{name}: tap paint/empty does nothing");
+                assert!(!sc.s.has_selection() && sc.s.renderer_mut().region_requests.is_empty(), "{tool:?}/{name}: no selection or fill");
+            }
+        }
+    }
+}
+
+#[test]
+fn finger_object_rules_three_through_six() {
+    let mut sc = object_scene();
+    invoke(&mut sc.s, CommandId::Brush);
+    let paint_target = sc.s.engine.document().working.target.unwrap();
+    let brush_preset = sc.s.state.brush.preset;
+    let path_sp = surface_at(&sc.s, sc.path_at);
+    let emp_sp = surface_at(&sc.s, sc.empty_at);
+    let draw_from = surface_at(&sc.s, [300., 760.]);
+    let draw_to = surface_at(&sc.s, [380., 760.]);
+
+    for (idx, kind) in [PointerKind::Pen, PointerKind::Mouse].into_iter().enumerate() {
+        finger_tap(&mut sc.s, 1 + idx as u64, [path_sp.x, path_sp.y], 2100 + idx as u64 * 400);
+        assert!(sc.s.finger_object_held() && sc.s.engine.document().working.occurrence == Some(sc.vector_layer));
+        let vec_before = sc.s.engine.document().scene().vector_layer(sc.vector_layer).unwrap().clone();
+        let undo_before = sc.s.engine.undo_len();
+        let dabs_before = sc.s.renderer_mut().recorded_dabs.len();
+        let strokes_before = sc.s.engine.metrics().committed_strokes;
+        let y = draw_from.y + idx as f32 * 80.;
+        let phases = pointer_stroke(&mut sc.s, kind, 60 + idx as u64, [draw_from.x, y], [draw_to.x, y], 2200 + idx as u64 * 400);
+        assert_eq!(phases, [PenPhase::Down, PenPhase::Move, PenPhase::Up], "{kind:?}: draws from first sample");
+        assert!(!sc.s.finger_object_held());
+        assert_eq!((sc.s.layer_interaction.tool, sc.s.state.brush.preset, sc.s.engine.document().working.occurrence, sc.s.engine.document().working.target),
+            (LayerCanvasTool::Paint, brush_preset, Some(sc.paint_layer), Some(paint_target)));
+        assert_eq!(sc.s.engine.document().scene().vector_layer(sc.vector_layer).unwrap(), &vec_before, "{kind:?}: no stroke on vector layer");
+        assert_eq!(sc.s.engine.metrics().committed_strokes, strokes_before + 1, "{kind:?}: stroke committed on paint layer");
+        let first_dab = sc.s.renderer_mut().recorded_dabs[dabs_before];
+        let expected_doc = sc.s.state.camera.input_transform().map(Point { x: draw_from.x, y });
+        assert!(first_dab.center.distance(expected_doc) < 1.0, "{kind:?}: first dab lands at first sample {:?} vs {:?}", first_dab.center, expected_doc);
+        assert_eq!(sc.s.engine.undo_len(), undo_before + 1, "{kind:?}: no extra undo step");
+    }
+
+    let txt_sp = surface_at(&sc.s, sc.text_at);
+    finger_tap(&mut sc.s, 10, [txt_sp.x, txt_sp.y], 3000);
+    finger_tap(&mut sc.s, 11, [txt_sp.x, txt_sp.y], 3100);
+    lay_out(&mut sc.s);
+    assert!(sc.s.state.text_typing.is_some() && sc.s.finger_object_held());
+    pointer_stroke(&mut sc.s, PointerKind::Pen, 70, [txt_sp.x, txt_sp.y], [txt_sp.x, txt_sp.y], 3250);
+    assert!(sc.s.state.text_typing.is_some(), "pen press inside keeps open text");
+    let cp_text = sc.s.engine.checkpoint();
+    pointer_stroke(&mut sc.s, PointerKind::Pen, 71, [emp_sp.x, emp_sp.y], [emp_sp.x, emp_sp.y], 3400);
+    assert!(sc.s.state.text_typing.is_none() && !sc.s.finger_object_held());
+    assert_eq!((sc.s.engine.checkpoint(), sc.s.layer_interaction.tool, sc.s.engine.document().working.occurrence), (cp_text, LayerCanvasTool::Paint, Some(sc.paint_layer)));
+
+    finger_tap(&mut sc.s, 12, [path_sp.x, path_sp.y], 3600);
+    assert!(sc.s.finger_object_held());
+    invoke(&mut sc.s, CommandId::Eraser);
+    assert!(!sc.s.finger_object_held() && sc.s.is_erasing() && sc.s.engine.document().working.occurrence == Some(sc.paint_layer));
+    pointer_stroke(&mut sc.s, PointerKind::Pen, 72, [emp_sp.x, emp_sp.y], [emp_sp.x + 20., emp_sp.y], 3700);
+    assert!(sc.s.is_erasing(), "chosen tool stays after pen press");
+
+    invoke(&mut sc.s, CommandId::Brush);
+    invoke(&mut sc.s, CommandId::AddLayer);
+    let paint_layer_2 = sc.s.engine.document().working.occurrence.unwrap();
+    sc.s.dispatch(UiAction::SelectLayer { id: occurrence_token(sc.paint_layer) }).unwrap();
+    finger_tap(&mut sc.s, 13, [path_sp.x, path_sp.y], 3900);
+    assert!(sc.s.finger_object_held());
+    sc.s.dispatch(UiAction::SelectLayer { id: occurrence_token(paint_layer_2) }).unwrap();
+    assert!(!sc.s.finger_object_held() && sc.s.engine.document().working.occurrence == Some(paint_layer_2) && sc.s.layer_interaction.tool == LayerCanvasTool::Paint);
+    pointer_stroke(&mut sc.s, PointerKind::Pen, 73, [draw_from.x, draw_from.y], [draw_to.x, draw_to.y], 4000);
+    assert_eq!(sc.s.engine.document().working.occurrence, Some(paint_layer_2), "chosen layer stays after pen press");
+
+    sc.s.dispatch(UiAction::SelectLayer { id: occurrence_token(sc.paint_layer) }).unwrap();
+    finger_tap(&mut sc.s, 14, [path_sp.x, path_sp.y], 4200);
+    assert!(sc.s.finger_object_held());
+    assert!(sc.s.input(UiInput::Key { key: "escape".into(), latin: None, pressed: true, repeat: false, modifiers: Modifiers::default(), editing: false, divider: None }).unwrap().handled);
+    assert!(!sc.s.finger_object_held() && sc.s.layer_interaction.tool == LayerCanvasTool::Paint && sc.s.engine.document().working.occurrence == Some(sc.paint_layer));
+
+    finger_tap(&mut sc.s, 15, [path_sp.x, path_sp.y], 4400);
+    assert!(sc.s.finger_object_held());
+    sc.s.dispatch(UiAction::ReleaseFingerObject).unwrap();
+    assert!(!sc.s.finger_object_held() && sc.s.layer_interaction.tool == LayerCanvasTool::Paint && sc.s.engine.document().working.occurrence == Some(sc.paint_layer));
+
+    finger_tap(&mut sc.s, 16, [path_sp.x, path_sp.y], 4600);
+    let vec_before_drag = sc.s.engine.document().scene().vector_layer(sc.vector_layer).unwrap().clone();
+    finger_drag(&mut sc.s, 17, [path_sp.x, path_sp.y], [path_sp.x + 50., path_sp.y], 4700);
+    let vec_after_drag = sc.s.engine.document().scene().vector_layer(sc.vector_layer).unwrap().clone();
+    assert_ne!(vec_after_drag, vec_before_drag);
+    sc.s.dispatch(UiAction::ReleaseFingerObject).unwrap();
+    assert_eq!(sc.s.engine.document().working.occurrence, Some(sc.paint_layer));
+    invoke(&mut sc.s, CommandId::Undo);
+    assert_eq!((sc.s.engine.document().scene().vector_layer(sc.vector_layer).unwrap(), sc.s.engine.document().working.occurrence), (&vec_before_drag, Some(sc.paint_layer)));
+    invoke(&mut sc.s, CommandId::Redo);
+    assert_eq!((sc.s.engine.document().scene().vector_layer(sc.vector_layer).unwrap(), sc.s.engine.document().working.occurrence), (&vec_after_drag, Some(sc.paint_layer)));
+
+    let moved_path_sp = surface_at(&sc.s, [sc.path_at[0] + 50., sc.path_at[1]]);
+    sc.s.dispatch(UiAction::SelectLayer { id: occurrence_token(paint_layer_2) }).unwrap();
+    finger_tap(&mut sc.s, 18, [moved_path_sp.x, moved_path_sp.y], 4900);
+    assert!(sc.s.finger_object_held());
+    sc.s.dispatch(UiAction::Layer { action: LayerAction::Delete { id: occurrence_token(paint_layer_2) } }).unwrap();
+    sc.s.dispatch(UiAction::ReleaseFingerObject).unwrap();
+    assert!(!sc.s.finger_object_held() && sc.s.layer_interaction.tool == LayerCanvasTool::Paint);
+
+    finger_tap(&mut sc.s, 19, [moved_path_sp.x, moved_path_sp.y], 5100);
+    assert!(sc.s.finger_object_held());
+    let _switched = sc.s.hold_document_switch().unwrap();
+    assert!(!sc.s.finger_object_held() && sc.s.layer_interaction.tool == LayerCanvasTool::Paint);
+    let mut close_sc = object_scene();
+    invoke(&mut close_sc.s, CommandId::Brush);
+    let close_path = surface_at(&close_sc.s, close_sc.path_at);
+    finger_tap(&mut close_sc.s, 20, [close_path.x, close_path.y], 5300);
+    assert!(close_sc.s.finger_object_held());
+    let _ = close_sc.s.discard_closed_document(Document::new(layer_core::authored::PortableId::random(), 200, 150, layer_core::DocumentNames { paint: "Ink".into(), paper: "Paper".into() }));
+    assert!(!close_sc.s.finger_object_held() && close_sc.s.layer_interaction.tool == LayerCanvasTool::Paint);
+
+    let mut top_sc = object_scene();
+    top_sc.s.dispatch(UiAction::SelectLayer { id: occurrence_token(top_sc.vector_layer) }).unwrap();
+    invoke(&mut top_sc.s, CommandId::NewVectorLayer);
+    let top_vec = top_sc.s.engine.document().working.occurrence.unwrap();
+    put_paths(&mut top_sc.s, top_vec, vec![straight(91, &[[80., 120.], [240., 120.]], false)]);
+    top_sc.s.dispatch(UiAction::SelectLayer { id: occurrence_token(top_sc.paint_layer) }).unwrap();
+    invoke(&mut top_sc.s, CommandId::Brush);
+    let overlap = surface_at(&top_sc.s, top_sc.path_at);
+    finger_tap(&mut top_sc.s, 30, [overlap.x, overlap.y], 5500);
+    assert_eq!(top_sc.s.engine.document().working.occurrence, Some(top_vec), "topmost layer wins");
+    top_sc.s.dispatch(UiAction::ReleaseFingerObject).unwrap();
+    top_sc.s.dispatch(UiAction::Layer { action: LayerAction::Visibility { id: occurrence_token(top_vec), value: false } }).unwrap();
+    finger_tap(&mut top_sc.s, 31, [overlap.x, overlap.y], 5700);
+    assert_eq!(top_sc.s.engine.document().working.occurrence, Some(top_sc.vector_layer), "hidden layer skipped");
+    top_sc.s.dispatch(UiAction::ReleaseFingerObject).unwrap();
+    top_sc.s.dispatch(UiAction::Layer { action: LayerAction::Lock { id: occurrence_token(top_sc.vector_layer), value: true } }).unwrap();
+    finger_tap(&mut top_sc.s, 32, [overlap.x, overlap.y], 5900);
+    assert!(!top_sc.s.finger_object_held(), "locked layer skipped");
+}
+
+#[test]
+fn finger_object_keeps_published_tool_sliders_and_hover_cursor_across_devices() {
+    let slider_size = |s: &UiSession<Recorder>| {
+        s.state.tool_settings.iter().find(|c| c.id == "size").map(|c| (c.value, c.numeric.on_screen))
+    };
+    let hover_at = |s: &mut UiSession<Recorder>, kind: PointerKind, pt: [f64; 2], ms: u64| {
+        let sp = surface_at(s, pt);
+        s.cursor_input(Some(PenEvent {
+            device_id: 90, sequence: ms, timestamp_ns: ms * 1_000_000, view_revision: s.state.camera.revision,
+            surface_position: sp, pressure: 0., tilt_radians: [0.; 2], twist_radians: 0., distance: 1.,
+            phase: PenPhase::Hover, tool: match kind { PointerKind::Pen => layer_engine::ToolKind::Pen, _ => layer_engine::ToolKind::Mouse },
+            flags: layer_engine::SampleFlags::NONE,
+        }));
+        s.canvas_cursor().expect("hover cursor")
+    };
+    let tool_title = |s: &UiSession<Recorder>| ToolVariant::active(&s.state).map(|v| v.label_in(&s.state));
+    for device in [DeviceClass::Desktop, DeviceClass::Tablet, DeviceClass::Phone] {
+        for tool_cmd in [CommandId::Brush, CommandId::Eraser] {
+            let mut sc = object_scene();
+            sc.s.set_device_class(device);
+            if device == DeviceClass::Phone {
+                let _ = sc.s.set_viewport([430., 932.], [430, 932]);
+                let _ = sc.s.layout([430., 932.]);
+            }
+            invoke(&mut sc.s, tool_cmd);
+            let before_tool = sc.s.state.layer_tools.tool;
+            let before_brush = sc.s.state.brush.clone();
+            let before_set = sc.s.state.tool_set.clone();
+            let before_title = tool_title(&sc.s);
+            let before_size = slider_size(&sc.s).expect("size slider before tap");
+            let before_phone_sliders = sc.s.bound_phone_sliders();
+            let before_pen = hover_at(&mut sc.s, PointerKind::Pen, sc.path_at, 100);
+            let before_mouse = hover_at(&mut sc.s, PointerKind::Mouse, sc.path_at, 120);
+            assert!(sc.s.command(tool_cmd).selected && !sc.s.command(CommandId::Move).selected);
+            assert!(!before_pen.segments.is_empty() && !before_mouse.segments.is_empty());
+
+            for (idx, (name, target)) in [("vector", sc.path_at), ("image", sc.image_at), ("ruler", sc.ruler_line)].into_iter().enumerate() {
+                let sp = surface_at(&sc.s, target);
+                finger_tap(&mut sc.s, 10 + idx as u64, [sp.x, sp.y], 1000 + idx as u64 * 800);
+                assert!(sc.s.finger_object_held(), "{device:?}/{tool_cmd:?}/{name}: hold active");
+                assert!(sc.s.state.canvas_bar.is_some(), "{device:?}/{tool_cmd:?}/{name}: object canvas bar shown");
+                assert_eq!(sc.s.state.layer_tools.tool, before_tool, "{device:?}/{tool_cmd:?}/{name}: published tool");
+                assert_eq!(sc.s.state.brush, before_brush, "{device:?}/{tool_cmd:?}/{name}: brush unchanged");
+                assert_eq!(sc.s.state.tool_set, before_set, "{device:?}/{tool_cmd:?}/{name}: tool set unchanged");
+                assert_eq!(tool_title(&sc.s), before_title, "{device:?}/{tool_cmd:?}/{name}: tool title unchanged");
+                assert_eq!(slider_size(&sc.s), Some(before_size), "{device:?}/{tool_cmd:?}/{name}: size slider unchanged");
+                assert_eq!(sc.s.bound_phone_sliders(), before_phone_sliders, "{device:?}/{tool_cmd:?}/{name}: phone sliders unchanged");
+                assert!(sc.s.command(tool_cmd).selected && !sc.s.command(CommandId::Move).selected, "{device:?}/{tool_cmd:?}/{name}: toolbar tile");
+
+                let held_pen = hover_at(&mut sc.s, PointerKind::Pen, sc.path_at, 1100 + idx as u64 * 800);
+                let held_mouse = hover_at(&mut sc.s, PointerKind::Mouse, sc.path_at, 1120 + idx as u64 * 800);
+                assert_eq!((held_pen.mode, &held_pen.segments), (before_pen.mode, &before_pen.segments),
+                    "{device:?}/{tool_cmd:?}/{name}: hovering pen cursor");
+                assert_eq!((held_mouse.mode, &held_mouse.segments), (before_mouse.mode, &before_mouse.segments),
+                    "{device:?}/{tool_cmd:?}/{name}: hovering mouse cursor");
+
+                if name == "vector" {
+                    let mut segs_hover = Vec::new();
+                    sc.s.append_layer_overlay(&mut segs_hover);
+                    sc.s.cursor_input(None);
+                    let mut segs_none = Vec::new();
+                    sc.s.append_layer_overlay(&mut segs_none);
+                    assert_eq!(segs_hover, segs_none, "{device:?}/{tool_cmd:?}: hovering pen highlights no vector path");
+                }
+
+                let next_size = before_size.0 + 4.0;
+                sc.s.dispatch(UiAction::SetToolSetting { id: "size".into(), value: next_size }).unwrap();
+                assert!(sc.s.finger_object_held(), "{device:?}/{tool_cmd:?}/{name}: slider change keeps hold");
+                assert!((sc.s.state.brush.diameter - next_size).abs() < 0.01);
+                sc.s.dispatch(UiAction::SetToolSetting { id: "size".into(), value: before_size.0 }).unwrap();
+                assert!(sc.s.finger_object_held());
+
+                let draw_a = surface_at(&sc.s, [300., 760.]);
+                let draw_b = surface_at(&sc.s, [360., 760.]);
+                pointer_stroke(&mut sc.s, PointerKind::Pen, 50 + idx as u64, [draw_a.x, draw_a.y], [draw_b.x, draw_b.y], 1300 + idx as u64 * 800);
+                assert!(!sc.s.finger_object_held());
+                assert_eq!((sc.s.state.layer_tools.tool, &sc.s.state.brush, slider_size(&sc.s), tool_title(&sc.s)),
+                    (before_tool, &before_brush, Some(before_size), before_title.clone()),
+                    "{device:?}/{tool_cmd:?}/{name}: after pen stroke");
+                let after_pen = hover_at(&mut sc.s, PointerKind::Pen, sc.path_at, 1500 + idx as u64 * 800);
+                assert_eq!((after_pen.mode, &after_pen.segments), (before_pen.mode, &before_pen.segments));
+            }
+        }
+    }
+}
+
+#[test]
+fn finger_object_preserves_pixel_selection_across_text_move_image_and_pen_stroke() {
+    let mut sc = object_scene();
+    invoke(&mut sc.s, CommandId::Brush);
+    let paint_target = sc.s.engine.document().working.target.unwrap();
+    let sel = rectangle([260., 700., 360., 800.]);
+    select(&mut sc.s, sel.clone());
+    assert_eq!(sc.s.engine.document().working.selection.as_ref(), Some(&sel));
+
+    let txt = surface_at(&sc.s, sc.text_at);
+    finger_tap(&mut sc.s, 1, [txt.x, txt.y], 1000);
+    assert!(sc.s.finger_object_held() && sc.s.engine.document().working.selection.as_ref() == Some(&sel));
+    finger_drag(&mut sc.s, 2, [txt.x, txt.y], [txt.x + 30., txt.y + 10.], 1600);
+    assert_eq!(sc.s.engine.document().working.selection.as_ref(), Some(&sel), "moving text keeps selection");
+
+    let img = surface_at(&sc.s, sc.image_at);
+    finger_tap(&mut sc.s, 3, [img.x, img.y], 2200);
+    assert!(sc.s.finger_object_held() && sc.s.engine.document().working.selection.as_ref() == Some(&sel), "tapping image keeps selection");
+
+    let from = surface_at(&sc.s, [300., 750.]);
+    let to = surface_at(&sc.s, [440., 750.]);
+    sc.s.renderer_mut().canvas_batches.clear();
+    pointer_stroke(&mut sc.s, PointerKind::Pen, 40, [from.x, from.y], [to.x, to.y], 2600);
+    assert!(!sc.s.finger_object_held());
+    assert_eq!(sc.s.engine.document().working.occurrence, Some(sc.paint_layer));
+    assert_eq!(sc.s.engine.document().working.selection.as_ref(), Some(&sel), "selection survives pen release");
+    let stroke_sel = sc.s.renderer_mut().canvas_batches.last().and_then(|(_, style, _)| style.selection.as_deref());
+    assert_eq!(stroke_sel, Some(&sel), "pen stroke is clipped by surviving selection");
+    assert_eq!(sc.s.engine.document().working.target, Some(paint_target));
+}
+
+#[test]
+fn finger_object_ends_without_reverting_on_paste_and_place_image() {
+    let mut sc = object_scene();
+    invoke(&mut sc.s, CommandId::Brush);
+    let path_sp = surface_at(&sc.s, sc.path_at);
+    finger_tap(&mut sc.s, 1, [path_sp.x, path_sp.y], 1000);
+    assert!(sc.s.finger_object_held() && sc.s.engine.document().working.occurrence == Some(sc.vector_layer));
+
+    let color = sc.s.engine.document().composition().color;
+    let source = Arc::unwrap_or_clone(rgba8_source([64, 64], |_, _| [40, 180, 90, 255]));
+    let clip = PixelClip {
+        nonce: "clip".into(), name: "Pasted".into(), source: Arc::new(source),
+        policy: layer_core::PaintBasePolicy::WorkingPixels, origin: [120, 120], color,
+        blend: layer_core::BlendSpace::Linear.for_depth(color.depth), png: Arc::from(&b"png"[..]), layers: None,
+    };
+    sc.s.paste_clip(&clip, PasteMode::InPlace).unwrap();
+    let pasted = sc.s.engine.document().working.occurrence.unwrap();
+    assert!(!sc.s.finger_object_held(), "paste ends hold");
+    assert!(pasted != sc.paint_layer && pasted != sc.vector_layer, "pasted layer stays selected");
+    let a = surface_at(&sc.s, [140., 140.]);
+    let b = surface_at(&sc.s, [170., 140.]);
+    pointer_stroke(&mut sc.s, PointerKind::Pen, 50, [a.x, a.y], [b.x, b.y], 1400);
+    assert_eq!(sc.s.engine.document().working.occurrence, Some(pasted), "pen stroke stays on pasted layer");
+
+    let mut sc2 = object_scene();
+    invoke(&mut sc2.s, CommandId::Brush);
+    let path_sp2 = surface_at(&sc2.s, sc2.path_at);
+    finger_tap(&mut sc2.s, 2, [path_sp2.x, path_sp2.y], 1000);
+    assert!(sc2.s.finger_object_held());
+    let placed_src = Arc::unwrap_or_clone(rgba8_source([80, 80], |_, _| [80, 90, 220, 255]));
+    sc2.s.place_layer_source("Dropped", placed_src, Some(Point { x: 300., y: 300. })).unwrap();
+    let placed_layer = sc2.s.engine.document().working.occurrence.unwrap();
+    assert!(!sc2.s.finger_object_held() && sc2.s.objects.placing(), "place image ends hold and selects new image");
+    assert!(placed_layer != sc2.paint_layer && placed_layer != sc2.vector_layer);
+    invoke(&mut sc2.s, CommandId::ApplyTransform);
+    assert_eq!(sc2.s.engine.document().working.occurrence, Some(placed_layer), "finishing placement stays on placed image");
+}
+
+#[test]
+fn finger_object_tool_choice_restores_layer_unless_tool_edits_object() {
+    let tools = [
+        ("Brush", CommandId::Brush, false, LayerCanvasTool::Paint),
+        ("Eraser", CommandId::Eraser, false, LayerCanvasTool::Paint),
+        ("Fill", CommandId::Fill, false, LayerCanvasTool::Region { fill: true, source: RegionSource::Auto }),
+        ("Lasso", CommandId::Lasso, false, LayerCanvasTool::Select),
+        ("Ruler", CommandId::Ruler, false, LayerCanvasTool::Ruler { kind: RulerKind::Ellipse }),
+        ("Object", CommandId::Move, true, LayerCanvasTool::Move),
+        ("Transform", CommandId::ScaleRotate, true, LayerCanvasTool::Transform),
+        ("EditPoints", CommandId::EditPoints, true, LayerCanvasTool::EditPoints),
+        ("Text", CommandId::Text, true, LayerCanvasTool::Text),
+    ];
+    for target in ["vector", "image", "ruler", "open_text"] {
+        for (name, cmd, keeps, expected_canvas) in tools {
+            let mut sc = object_scene();
+            invoke(&mut sc.s, CommandId::Lasso);
+            invoke(&mut sc.s, CommandId::Brush);
+            let mut baseline = object_scene();
+            invoke(&mut baseline.s, CommandId::Lasso);
+            invoke(&mut baseline.s, CommandId::Brush);
+            if !keeps { invoke(&mut baseline.s, cmd); }
+
+            let hold_pt = match target {
+                "vector" => sc.balloon_at,
+                "image" => sc.image_at,
+                "ruler" => sc.ruler_line,
+                _ => sc.text_at,
+            };
+            let sp = surface_at(&sc.s, hold_pt);
+            finger_tap(&mut sc.s, 1, [sp.x, sp.y], 1000);
+            if target == "open_text" {
+                finger_tap(&mut sc.s, 2, [sp.x, sp.y], 1100);
+                lay_out(&mut sc.s);
+                assert!(sc.s.state.text_typing.is_some());
+                text(&mut sc.s, TextAction::Write { write: TextWrite::text("!") });
+                lay_out(&mut sc.s);
+            }
+            assert!(sc.s.finger_object_held(), "{target}/{name}: hold active");
+            let held_layer = sc.s.engine.document().working.occurrence;
+            let held_vector_items = sc.s.engine.document().working.vector_items.clone();
+            let held_objects = sc.s.engine.document().selected_objects();
+            let held_ruler = sc.s.selected_ruler().map(|r| r.id);
+
+            let prev_before = sc.s.previous_tool_restore();
+            assert!(prev_before.is_some(), "{target}/{name}: previous tool stays available while holding");
+            let _ = sc.s.dispatch(UiAction::Invoke { command: cmd });
+            assert!(!sc.s.finger_object_held(), "{target}/{name}: hold ended");
+
+            if keeps {
+                assert_eq!(sc.s.engine.document().working.occurrence, held_layer, "{target}/{name}: keeps object layer");
+                match target {
+                    "vector" => assert_eq!(sc.s.engine.document().working.vector_items, held_vector_items, "{target}/{name}: keeps vector selection"),
+                    "image" => assert_eq!(sc.s.engine.document().selected_objects(), held_objects, "{target}/{name}: keeps image selection"),
+                    "ruler" => assert_eq!(sc.s.selected_ruler().map(|r| r.id), held_ruler, "{target}/{name}: keeps ruler selection"),
+                    _ => assert_eq!(sc.s.engine.document().working.occurrence, held_layer, "{target}/{name}: keeps text layer"),
+                }
+                if cmd == CommandId::ScaleRotate {
+                    match target {
+                        "vector" | "open_text" => assert!(sc.s.layer_interaction.tool == LayerCanvasTool::Move || sc.s.operation.transforming(), "{target}/{name}: enters transform"),
+                        "image" => assert_eq!(sc.s.layer_interaction.tool, LayerCanvasTool::Transform, "{target}/{name}: enters image transform"),
+                        _ => {}
+                    }
+                } else {
+                    assert_eq!(sc.s.layer_interaction.tool, expected_canvas, "{target}/{name}: tool matches");
+                }
+            } else {
+                assert_eq!(sc.s.engine.document().working.occurrence, Some(sc.paint_layer), "{target}/{name}: restores painter layer");
+                assert_eq!(sc.s.selected_ruler().is_some(), baseline.s.selected_ruler().is_some(), "{target}/{name}: ruler matches non-hold session");
+                assert!(sc.s.state.text_typing.is_none(), "{target}/{name}: closes open text");
+                assert_eq!(sc.s.layer_interaction.tool, expected_canvas, "{target}/{name}: activates chosen tool");
+                assert_eq!(sc.s.is_erasing(), cmd == CommandId::Eraser, "{target}/{name}: erasing matches");
+                assert_eq!(sc.s.interaction.tools, baseline.s.interaction.tools, "{target}/{name}: previous tool matches non-hold session");
+                if target == "open_text" {
+                    let vec_obj = sc.s.engine.document().scene().vector_layer(held_layer.unwrap()).unwrap();
+                    let has_bang = vec_obj.records().filter_map(|(_, r)| r.text()).any(|t| {
+                        matches!(t.state(), layer_core::authored::text::TextState::Editable { story, .. } if story.text.contains('!'))
+                    });
+                    assert!(has_bang, "{target}/{name}: edited words kept when closed");
+                }
+            }
+        }
+    }
+
+    let mut sc = object_scene();
+    invoke(&mut sc.s, CommandId::Lasso);
+    invoke(&mut sc.s, CommandId::Brush);
+    let bsp = surface_at(&sc.s, sc.balloon_at);
+    finger_tap(&mut sc.s, 1, [bsp.x, bsp.y], 1000);
+    let balloon_layer = sc.s.engine.document().working.occurrence.unwrap();
+    assert!(sc.s.finger_object_held() && balloon_layer != sc.paint_layer && sc.s.engine.document().scene().vector_layer(balloon_layer).is_some());
+    invoke(&mut sc.s, CommandId::Eraser);
+    assert_eq!(sc.s.engine.document().working.occurrence, Some(sc.paint_layer));
+    let vec_before = sc.s.engine.document().scene().vector_layer(balloon_layer).unwrap().clone();
+    let strokes_before = sc.s.engine.metrics().committed_strokes;
+    let p1 = surface_at(&sc.s, sc.balloon_at);
+    let p2 = surface_at(&sc.s, [sc.balloon_at[0] + 60., sc.balloon_at[1]]);
+    pointer_stroke(&mut sc.s, PointerKind::Pen, 80, [p1.x, p1.y], [p2.x, p2.y], 1300);
+    assert_eq!(sc.s.engine.document().scene().vector_layer(balloon_layer).unwrap(), &vec_before, "eraser pen stroke leaves balloon alone");
+    assert_eq!(sc.s.engine.metrics().committed_strokes, strokes_before + 1, "eraser pen stroke commits on paint layer");
+
+    let mut qm = object_scene();
+    invoke(&mut qm.s, CommandId::QuickMask);
+    assert!(qm.s.selection_masks.quick());
+    let sp = surface_at(&qm.s, qm.path_at);
+    finger_tap(&mut qm.s, 1, [sp.x, sp.y], 1000);
+    assert!(qm.s.finger_object_held() && !qm.s.selection_masks.quick());
+    invoke(&mut qm.s, CommandId::Eraser);
+    assert!(!qm.s.finger_object_held() && qm.s.selection_masks.quick() && qm.s.is_erasing(), "choosing eraser restores selection mask");
+    invoke(&mut qm.s, CommandId::ReturnToArtwork);
+    assert_eq!(qm.s.engine.document().working.occurrence, Some(qm.paint_layer), "leaving selection mask returns to painter layer");
+
+    let mut mask_sc = object_scene();
+    mask_sc.s.dispatch(UiAction::Layer { action: LayerAction::AddMask { id: occurrence_token(mask_sc.paint_layer), replace: false } }).unwrap();
+    let mask_target = mask_sc.s.engine.document().working.target;
+    assert!(matches!(mask_target, Some(layer_core::authored::SourceTarget::Coverage(_))));
+    let sp = surface_at(&mask_sc.s, mask_sc.path_at);
+    finger_tap(&mut mask_sc.s, 1, [sp.x, sp.y], 1000);
+    assert!(mask_sc.s.finger_object_held());
+    mask_sc.s.dispatch(UiAction::SelectBrushSet { group: ToolGroup::Eraser }).unwrap();
+    assert!(!mask_sc.s.finger_object_held() && mask_sc.s.engine.document().working.occurrence == Some(mask_sc.paint_layer)
+        && mask_sc.s.engine.document().working.target == mask_target && mask_sc.s.is_erasing(), "tool set restores layer mask");
+
+    let mut prev_sc = object_scene();
+    invoke(&mut prev_sc.s, CommandId::Lasso);
+    invoke(&mut prev_sc.s, CommandId::Brush);
+    let sp = surface_at(&prev_sc.s, prev_sc.path_at);
+    finger_tap(&mut prev_sc.s, 1, [sp.x, sp.y], 1000);
+    prev_sc.s.dispatch(UiAction::PreviousTool).unwrap();
+    assert!(!prev_sc.s.finger_object_held() && prev_sc.s.layer_interaction.tool == LayerCanvasTool::Select
+        && prev_sc.s.engine.document().working.occurrence == Some(prev_sc.paint_layer), "PreviousTool restores layer and activates previous tool");
 }

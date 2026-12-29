@@ -1128,6 +1128,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         let edit = Edit::Batch(edits);
         self.source_edit_candidates(&edit, limits)?;
         self.layer_edit(edit)?;
+        self.end_finger_object_hold();
         self.refresh_document();
         self.refresh_commands();
         self.layer_interaction.changed = true;
@@ -2303,6 +2304,10 @@ impl<R: CanvasRenderer> UiSession<R> {
         }
         if self.text_letters_pen(event, p)? { return Ok(()); }
         if self.text_double_click(event, p)? { return Ok(()); }
+        if event.tool == layer_engine::ToolKind::Finger && self.finger.object.is_some() && !self.typing.open() {
+            if !self.object_pen(event)? && !self.vector_move_pen(event, p)? { let _ = self.operation_ruler_pen(event, p)?; }
+            return Ok(());
+        }
         if let Some(moving) = &mut self.content_bounds.moving {
             match event.phase {
                 PenPhase::Move | PenPhase::Up => { moving.latest = Some((event, p)); return Ok(()); }

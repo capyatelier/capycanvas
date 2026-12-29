@@ -9944,7 +9944,7 @@ mod tests {
         use layer_ui_app::TargetQuery;
 
         let mut h = PhoneRouterHarness::new(false, [390, 844]);
-        h.set_finger_drawing(3);
+        h.set_finger_mode(layer_ui::FingerDrawing::Off);
 
         for end in [Up, Cancel] {
             let a = h.open_panel(Panel::Color);
@@ -9997,7 +9997,7 @@ mod tests {
         use layer_ui_app::TargetQuery;
 
         let mut h = PhoneRouterHarness::new(false, [390, 844]);
-        h.set_finger_drawing(3);
+        h.set_finger_mode(layer_ui::FingerDrawing::Off);
 
         let sheet = h.open_panel(Panel::Color);
         let above = [sheet.x + 40.0, sheet.y - 12.0];
@@ -10060,7 +10060,7 @@ mod tests {
 
         for pen_passes_mid_drag in [false, true] {
             let mut h = PhoneRouterHarness::new(false, [390, 844]);
-            h.set_finger_drawing(3);
+            h.set_finger_mode(layer_ui::FingerDrawing::Off);
             let sheet = h.open_panel(Panel::Color);
             let above = [sheet.x + 40.0, sheet.y - 12.0];
             h.owner.clock.advance_ms(1_000);
@@ -16768,7 +16768,7 @@ mod tests {
         owner.dispatch(UiAction::Preferences {
             action: layer_ui::PreferenceAction::Edit {
                 id: layer_ui::PreferenceId::FingerDrawing,
-                value: layer_ui::PreferenceValue::Choice(2),
+                value: layer_ui::PreferenceValue::Choice(layer_ui::FingerDrawing::ALL.iter().position(|m| *m == layer_ui::FingerDrawing::MoveCanvas).unwrap() as u32),
             },
         });
         owner.settle(64);
@@ -18519,6 +18519,9 @@ mod tests {
             });
             self.settle();
         }
+        fn set_finger_mode(&mut self, mode: layer_ui::FingerDrawing) {
+            self.set_finger_drawing(layer_ui::FingerDrawing::ALL.iter().position(|m| *m == mode).unwrap() as u32);
+        }
 
         fn set_touch_policy(&mut self, slop: f32, hold_ms: u32) {
             let policy = ctk::GesturePolicy { slop, hold_ms, ..ctk::GesturePolicy::logical(1.0) };
@@ -18820,7 +18823,7 @@ mod tests {
             assert!(h.owner.session().state().settings.pen_seen, "{label}: pen stroke admitted");
             assert!(q.document_revision > rev_pen, "{label}: pen stroke draws from its first sample");
 
-            h.set_finger_drawing(3);
+            h.set_finger_mode(layer_ui::FingerDrawing::Off);
             h.settle();
             assert!(!h.owner.session().finger_drawing(), "{label}: drawing Off active");
             let _ = h.open_panel(Panel::Color);
@@ -19010,7 +19013,7 @@ mod tests {
         use layer_ui_app::TargetQuery;
 
         let mut h = PhoneRouterHarness::new(false, [390, 844]);
-        h.set_finger_drawing(3);
+        h.set_finger_mode(layer_ui::FingerDrawing::Off);
         h.owner.dispatch(UiAction::Invoke { command: CommandId::Fill });
         h.settle();
         assert!(!h.owner.session().finger_drawing());

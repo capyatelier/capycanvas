@@ -1698,6 +1698,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         self.drawing_switch_pending = false;
         *self.asset_writer.lock().unwrap() = Default::default();
         let _ = self.close_quick_menu_internal(true);
+        self.let_go_of_finger_object(false);
         self.engine.replace_document_idle(document);
         self.rulers.choice = Default::default();
         self.rulers.selected = None;
@@ -1722,6 +1723,7 @@ impl<R: CanvasRenderer> UiSession<R> {
 
     fn request_close(&mut self, saved: bool) -> Result<UiChange, String> {
         let _ = self.discard_trial_internal();
+        self.let_go_of_finger_object(true);
         self.require_document_snapshot_idle()?;
         if self.opening_drawing() {
             return Err(FileFailure::Busy.message(self.localization()));

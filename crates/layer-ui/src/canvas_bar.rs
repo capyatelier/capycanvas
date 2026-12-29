@@ -949,7 +949,7 @@ impl<R: CanvasRenderer> UiSession<R> {
 
     /// A guide selected with the Ruler or Move tool.
     fn guide_plan(&self) -> Option<Plan> {
-        if !self.guide_bar_tool() { return None; }
+        if !self.guide_bar_tool() && !self.finger_object_kind(super::finger_input::FingerObjectKind::Ruler) { return None; }
         let ruler = self.selected_ruler()?;
         let mut items = vec![PlanItem::Command(CommandId::SnapRulers)];
         match ruler.geometry.kind() {
@@ -977,8 +977,10 @@ impl<R: CanvasRenderer> UiSession<R> {
 
     fn vector_plan(&self) -> Option<Plan> {
         let layer = self.editing_vector_layer()?;
+        if self.finger.object.is_some() && !self.finger_object_kind(super::finger_input::FingerObjectKind::Vector) { return None; }
+        let tool = self.finger_object_tool();
         let placement = self.phone_layout().is_some().then_some(CanvasBarPlacement::BottomEdge);
-        if self.layer_interaction.tool == LayerCanvasTool::Paint {
+        if tool == LayerCanvasTool::Paint {
             self.active_recent_snap()?;
             return Some(Plan {
                 kind: CanvasBarKind::VectorSnap,
@@ -990,10 +992,10 @@ impl<R: CanvasRenderer> UiSession<R> {
         }
         let in_group = !self.vector_group_scope(layer).is_empty();
         let selection = self.selected_vector_items();
-        if selection.is_none() && !(self.layer_interaction.tool == LayerCanvasTool::Move && in_group) {
+        if selection.is_none() && !(tool == LayerCanvasTool::Move && in_group) {
             return None;
         }
-        match self.layer_interaction.tool {
+        match tool {
             LayerCanvasTool::Move => {
                 let mut items = Vec::new();
                 if let Some(selection) = selection {
@@ -1057,7 +1059,7 @@ impl<R: CanvasRenderer> UiSession<R> {
 
     fn object_plan(&self, completion: [CommandId; 2]) -> Option<Plan> {
         let placing = self.objects.placing();
-        if self.object_target().is_none() || !matches!(self.layer_interaction.tool, LayerCanvasTool::Move | LayerCanvasTool::Transform)
+        if self.object_target().is_none() || !matches!(self.finger_object_tool(), LayerCanvasTool::Move | LayerCanvasTool::Transform)
             || (!placing && self.engine.document().selected_objects().is_empty()) { return None; }
         let transforms = [CommandId::TransformFlipHorizontal, CommandId::PlacementOriginalSize];
         Some(Plan {
@@ -1283,7 +1285,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                     ToolOption::Checklist { label, items, .. } => Some(ContextMenuItem::submenu(&label, vec![choice_items(&items, false, &Some)])),
                     _ => None,
                 };
-                if self.fixed_settings_presented() && self.layer_interaction.tool == LayerCanvasTool::Move {
+                if self.fixed_settings_presented() && self.finger_object_tool() == LayerCanvasTool::Move {
                     let snapping = ContextMenuItem { label: self.localization().text(MessageId::TOOLBAR_SNAP_OBJECTS).to_string(), ..item(&CommandId::TransformSnapping) };
                     sections.push(vec![item(&CommandId::MoveLeaveCopy), snapping]);
                 }
@@ -1511,6 +1513,9 @@ impl<R: CanvasRenderer> UiSession<R> {
         let trial = self.discard_item_trial();
         if trial != 0 {
             return Ok(Some(self.changed(trial, true)));
+        }
+        if self.finger.object.is_some() && !self.typing.open() {
+            return self.release_finger_object(true).map(Some);
         }
         if self.clear_object_selection()? {
             return Ok(Some(self.changed(regions::DOCUMENT | regions::COMMANDS, true)));

@@ -436,7 +436,10 @@ fn fingers_in_the_palm_zone_undo_and_move_the_canvas_as_soon_as_the_pen_is_away(
         route_two_tap(&mut router, &mut session, vp, palm, 310 * ms);
         assert_eq!(session.state().layers.len(), layers - 1, "hovers {hovers}: the tap undoes the new layer");
         session.dispatch(layer_ui::UiAction::Preferences {
-            action: layer_ui::PreferenceAction::Edit { id: layer_ui::PreferenceId::FingerDrawing, value: layer_ui::PreferenceValue::Choice(2) },
+            action: layer_ui::PreferenceAction::Edit {
+                id: layer_ui::PreferenceId::FingerDrawing,
+                value: layer_ui::PreferenceValue::Choice(layer_ui::FingerDrawing::ALL.iter().position(|m| *m == layer_ui::FingerDrawing::MoveCanvas).unwrap() as u32),
+            },
         }).unwrap();
         let view = session.state().camera.view();
         route_touches(&mut router, &mut session, vp, &[

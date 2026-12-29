@@ -364,7 +364,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         let tool = if self.layer_interaction.tool.picks_color() {
             self.interaction.hold_base.map(|choice| choice.canvas).unwrap_or(self.layer_interaction.tool)
         } else {
-            self.layer_interaction.tool
+            self.finger_object_tool()
         };
         if !matches!(tool, LayerCanvasTool::Move | LayerCanvasTool::EditPoints)
             || self.engine.document().is_locked(layer)
@@ -375,6 +375,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         Some((layer, selection.items.clone()))
     }
     pub(super) fn selected_vector_outline_width(&self) -> Option<f32> {
+        if self.finger.object.is_some() { return None; }
         self.restyling_vector_paths()?;
         if let Some(width) = self.vector_moves.width_scrub.as_ref().and_then(|s| s.width) {
             return Some(width);

@@ -245,21 +245,26 @@ impl GuideGrip {
             spots.filter(|(at, _)| at.distance(p) <= self.reach).min_by(|(a, _), (b, _)| a.distance(p).total_cmp(&b.distance(p)))
         };
         if let RulerGeometry::Ellipse { center, axis_a, axis_b, wall_center, .. } = geometry {
-            let unit = self.reach / HIT_DISTANCE;
-            let handles = ellipse_handles(center, axis_a, axis_b, wall_center, unit, None);
-            return nearest(&mut handles.into_iter().map(|(at, grab, _)| (at, grab))).or_else(|| {
-                if self.handles_only { return None; }
+            let handles = ellipse_handles(center, axis_a, axis_b, wall_center, self.reach / HIT_DISTANCE, None);
+            return nearest(&mut handles.into_iter().map(|(at, grab, _)| (at, grab))).or_else(|| (!self.handles_only).then(|| self.body(geometry, p)).flatten());
+        }
+        let (a, b) = geometry.handles();
+        nearest(&mut [b.map(|b| (b, Grab::End)), Some((a, Grab::Start))].into_iter().flatten())
+            .or_else(|| (!self.handles_only).then(|| self.body(geometry, p)).flatten())
+    }
+    fn body(&self, geometry: RulerGeometry, p: Point) -> Option<(Point, Grab)> {
+        match geometry {
+            RulerGeometry::Perspective(perspective) => super::perspective_guides::grab_perspective_line(perspective, p, self.reach),
+            RulerGeometry::Ellipse { center, axis_a, axis_b, .. } => {
                 let curve = layer_core::GuideCurve::Ellipse { center, axis_a, axis_b };
                 let on = curve.at(curve.follow(None, p));
                 (on.distance(p) <= self.reach).then_some((on, Grab::Body))
-            });
+            }
+            _ => guide_lines(geometry, self.bounds, self.reach / HIT_DISTANCE, true).into_iter()
+                .map(|line| (nearest_on(line, p), Grab::Body))
+                .filter(|(at, _)| at.distance(p) <= self.reach)
+                .min_by(|(a, _), (b, _)| a.distance(p).total_cmp(&b.distance(p))),
         }
-        let (a, b) = geometry.handles();
-        nearest(&mut [b.map(|b| (b, Grab::End)), Some((a, Grab::Start))].into_iter().flatten()).or_else(|| {
-            if self.handles_only { return None; }
-            let lines = guide_lines(geometry, self.bounds, self.reach / HIT_DISTANCE, true);
-            nearest(&mut lines.into_iter().map(|line| (nearest_on(line, p), Grab::Body)))
-        })
     }
 }
 
@@ -536,11 +541,13 @@ impl<B: CanvasRenderer> UiSession<B> {
                 self.add_perspective(copy)?;
             }
             CommandId::DeleteRuler => {
-                let selected = self.selected_ruler().filter(|_| self.guide_bar_tool()).ok_or("Select a guide first")?;
+                let held_ruler = self.finger_object_kind(super::finger_input::FingerObjectKind::Ruler);
+                let selected = self.selected_ruler().filter(|_| self.guide_bar_tool() || held_ruler).ok_or("Select a guide first")?;
                 self.edit_rulers(|rulers| rulers.retain(|r| r.id != selected.id))?;
                 self.rulers.selected = None;
                 self.rulers.edge_target = None;
                 self.rulers.selected_line = None;
+                if held_ruler { self.let_go_of_finger_object(true); }
             }
             _ => return Err("Unknown ruler action".into()),
         }
@@ -1284,30 +1291,34 @@ impl<B: CanvasRenderer> UiSession<B> {
         self.ruler_contact(event, p, false).map(|_| ())
     }
     pub(super) fn operation_ruler_pen(&mut self, event: PenEvent, p: Point) -> Result<bool, String> {
-        if event.phase != PenPhase::Down && self.rulers.drag.is_none() { return Ok(false); }
+        if (event.phase != PenPhase::Down && self.rulers.drag.is_none())
+            || self.finger.object.as_ref().is_some_and(|h| h.kind != super::finger_input::FingerObjectKind::Ruler)
+        { return Ok(false); }
         self.ruler_contact(event, p, true)
     }
+    pub(super) fn ruler_line_at(&self, p: Point) -> Option<PortableId> {
+        if !self.rulers.visible || self.rulers.prompt.is_some() { return None; }
+        let grip = self.guide_grip(false);
+        self.engine.document().rulers().rev().find(|r| grip.body(r.geometry, p).is_some()).map(|r| r.id)
+    }
     pub(super) fn guide_hits(&self) -> Option<GuideHits> {
-        (self.guide_bar_tool() && self.rulers.visible && self.rulers.prompt.is_none()).then(|| {
-            let mut points: Vec<_> = self.station_mark().map(|m| m.at).into_iter().collect();
-            points.extend(self.match_hit_points());
-            let guides = if self.rulers.matching.is_some() {
-                Vec::new()
-            } else {
-                self.engine.document().rulers().map(|r| r.geometry).collect()
-            };
-            GuideHits {
-                guides,
-                grip: self.guide_grip(self.layer_interaction.tool == LayerCanvasTool::Move),
-                points,
-            }
+        let held = self.finger.object.as_ref();
+        ((self.guide_bar_tool() || self.finger_object_kind(super::finger_input::FingerObjectKind::Ruler)) && self.rulers.visible && self.rulers.prompt.is_none()
+            && held.is_none_or(|h| h.kind == super::finger_input::FingerObjectKind::Ruler)).then(|| {
+            let mut points: Vec<_> = held.is_none().then(|| self.station_mark().map(|m| m.at)).flatten().into_iter().collect();
+            if held.is_none() { points.extend(self.match_hit_points()); }
+            let guides = if self.rulers.matching.is_some() { Vec::new() }
+                else if held.is_some() { self.selected_ruler().map(|r| r.geometry).into_iter().collect() }
+                else { self.engine.document().rulers().map(|r| r.geometry).collect() };
+            GuideHits { guides, grip: self.guide_grip(self.finger_object_tool() == LayerCanvasTool::Move), points }
         }).filter(|hits| !hits.guides.is_empty() || !hits.points.is_empty())
     }
     fn guide_grip(&self, handles_only: bool) -> GuideGrip { GuideGrip { reach: self.ruler_reach(), bounds: self.page_bounds(), handles_only } }
     pub(super) fn rulers_at(&self, p: Point, handles_only: bool) -> Vec<(Ruler, Grab)> {
         if !self.rulers.visible { return Vec::new(); }
         let grip = self.guide_grip(handles_only);
-        let mut found: Vec<_> = self.engine.document().rulers().rev().filter_map(|r| {
+        let held = self.finger.object.is_some();
+        let mut found: Vec<_> = self.engine.document().rulers().rev().filter(|r| !held || Some(r.id) == self.rulers.selected).filter_map(|r| {
             grip.grab(r.geometry, p).map(|(at, part)| (at, r, part))
         }).collect();
         found.sort_by(|a, b| a.2.is_body().cmp(&b.2.is_body()).then(a.0.distance(p).total_cmp(&b.0.distance(p))));
@@ -1605,7 +1616,7 @@ impl<B: CanvasRenderer> UiSession<B> {
         {
             self.append_striped_constraint(segments, snap, bounds);
         }
-        for ruler in rulers.iter().filter(|_| editing) {
+        for ruler in rulers.iter().filter(|r| editing || (self.finger_object_kind(super::finger_input::FingerObjectKind::Ruler) && self.rulers.selected == Some(r.id))) {
             let selected = self.rulers.selected == Some(ruler.id);
             if let RulerGeometry::Perspective(perspective) = ruler.geometry {
                 self.append_perspective_handles(segments, ruler, perspective, shade(ruler), view);

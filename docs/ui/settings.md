@@ -102,18 +102,20 @@ calibration utility so painters can test the curve on the canvas. Apply saves
 the preview; Cancel and Close discard it. **[Pen tilt](pen-tilt.md)** follows, with a per-pen response curve and direction correction in the same utility.
 
 **One-finger drag**, in the Touch page's Fingers group on touch platforms (all but macOS),
-offers Auto (default), Draw, Move canvas and Off. Auto draws on phones and
-tablets until a pen first draws; after that, and on desktops, one finger never
-draws but still works on text, objects, paths and handles. Off blocks
-single-finger changes to the drawing, selection, objects and open text while
-keeping gestures, color-picker holds and navigation tools. Move canvas pans
-with one finger the way the Hand tool does. Linux and
-Windows are desktops regardless of window size. The One-finger drag tile
-(first in Paint's top bar on every touch platform, or from Add Tools…) and the
-finger icon in the phone layout's ☰ menu sheet open the same four choices, then
-**More Touch Settings…**, which opens the Touch page. Pen detection persists
-across windows and restarts; hover, refused drawing and cancelled held contacts
-do not count. Swap Sides in the ☰ menu sheet's bottom icon strip saves
+offers Auto (default), Draw, Object, Move canvas and Off. Auto draws on phones and
+tablets until a pen first draws, and resolves to Object after that and on
+desktops. Object lets one finger tap and drag any visible unlocked text,
+balloon, shape, path, image or ruler line while the pen keeps its own tool and
+layer, and works on handles and open text without drawing or moving whole paint
+layers. Off blocks single-finger changes to the drawing, selection, objects and
+open text while keeping gestures, color-picker holds and navigation tools. Move
+canvas pans with one finger the way the Hand tool does. Linux and Windows are
+desktops regardless of window size. The One-finger drag tile (first in Paint's
+top bar on every touch platform, or from Add Tools…) and the finger icon in the
+phone layout's ☰ menu sheet open the same five choices, then **More Touch
+Settings…**, which opens the Touch page. Pen detection persists across windows
+and restarts; hover, refused drawing and cancelled held contacts do not count.
+Swap Sides in the ☰ menu sheet's bottom icon strip saves
 `phone_swap_sides` per installation. Existing preferences retain their values
 when these fields are absent.
 
