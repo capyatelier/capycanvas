@@ -2384,10 +2384,9 @@ impl BrushSnapshot {
             if let Some(contact) = &mut brush.contact {
                 contact.paper = 0.;
             }
-            let hard = is_hard_contact(brush.execution, brush.contact, brush.rendering);
             brush.rendering = BrushRendering {
                 anti_aliasing: brush.rendering.anti_aliasing,
-                accumulation: if hard { brush.rendering.accumulation } else { Default::default() },
+                accumulation: if brush.contact.is_some() { brush.rendering.accumulation } else { Default::default() },
                 ..Default::default()
             };
         }
@@ -5322,9 +5321,9 @@ mod tests {
     }
 
     #[test]
-    fn a_mask_copy_keeps_hard_edges_and_the_overlap_of_hard_ink() {
+    fn a_mask_copy_keeps_hard_edges_and_the_overlap_of_ink() {
         for (preset, anti_aliasing, accumulation) in [
-            (DefaultBrushPreset::GPen, true, BrushAccumulation::Flow),
+            (DefaultBrushPreset::GPen, true, BrushAccumulation::Uniform),
             (DefaultBrushPreset::GPen, false, BrushAccumulation::Uniform),
             (DefaultBrushPreset::Paintbrush, false, BrushAccumulation::Flow),
         ] {

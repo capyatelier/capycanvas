@@ -3456,7 +3456,7 @@ impl Scene {
                         drop(pass);
                     }
                     if let Some(source) = source {
-                        r.portable_blend.apply(&r.device,encoder,&source,target,PixelRect::full([target.texture().width(),target.texture().height()]),0);
+                        r.portable_blend.apply(&r.device,encoder,&source,target,PixelRect::full([target.texture().width(),target.texture().height()]));
                     }
                     encoded_through = end;
                 }

@@ -14123,7 +14123,7 @@ fn ordered_styles_never_require_general_resolve() {
                                             }
                                         }
                                         let mut needs = crate::compile::Needs::default();
-                                        needs.stroke(&r, &style, crate::dry_material::Reach::NONE, is_mask, true);
+                                        needs.stroke(&r, &style, crate::dry_material::Reach::of_dabs(&[]), is_mask, true);
                                         assert!(
                                             needs.compute.iter().all(|pipe| !general_ids.contains(&pipe.identity())),
                                             "startup stroke needs required general resolve for ordered style"
@@ -14160,7 +14160,7 @@ fn wet_strokes_prepare_only_the_wet_resolve() {
             style.rendering.wet_edge = wet_edge;
             assert!(style.stamp_wet_mix() && binning::style_storage(&style, false, RgbSpace::Srgb, depth) == mode);
             let mut needs = crate::compile::Needs::default();
-            needs.stroke(&r, &style, crate::dry_material::Reach::NONE, false, true);
+            needs.stroke(&r, &style, crate::dry_material::Reach::of_dabs(&[]), false, true);
             let has = |route, half| needs.compute.iter().any(|k| k.identity() == p.color_resolve(mode, half, route).identity());
             let want_edged = wet_edge > 0.0;
             for half in [false, true] {
@@ -14180,7 +14180,7 @@ fn wet_strokes_prepare_only_the_wet_resolve() {
     ] {
         plain.rendering.wet_edge = wet_edge;
         let mut needs = crate::compile::Needs::default();
-        needs.stroke(&r, &plain, crate::dry_material::Reach::NONE, false, true);
+        needs.stroke(&r, &plain, crate::dry_material::Reach::of_dabs(&[]), false, true);
         let has = |route, half| needs.compute.iter().any(|k| k.identity() == p.color_resolve(StorageMode::Scalar, half, route).identity());
         for half in [false, true] {
             assert!(has(want_route, half));

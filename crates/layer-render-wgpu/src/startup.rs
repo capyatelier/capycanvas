@@ -193,25 +193,20 @@ impl Needs {
     pub(super) fn brush(&mut self, r: &WgpuRasterizer, document: &Document, brush: &BrushSnapshot, selection: Option<Arc<layer_core::Selection>>) {
         let mask = document.drawing_target().or(document.working.target).is_some_and(SourceTarget::is_coverage);
         let selection = selection.or_else(|| document.working.selection.clone().map(Arc::new));
-        let mut reach = None;
+        let reach = dry_material::Reach::of(brush);
         for tool in [StrokeTool::Brush, StrokeTool::Eraser] {
             let style = layer_render::DabStyle {selection: selection.clone(), ..brush_style(document, brush, tool)};
-            let brush_reach = if mask {
-                dry_material::Reach::NONE
-            } else {
-                *reach.get_or_insert_with(|| dry_material::Reach::of(brush))
-            };
-            self.style(r, &style, brush_reach, mask, true);
+            self.style(r, &style, reach, mask, true);
         }
     }
     pub(super) fn sizes(&mut self, r: &WgpuRasterizer, document: &Document, brush: &BrushSnapshot, selection: Option<Arc<layer_core::Selection>>) {
-        if document.drawing_target().or(document.working.target).is_some_and(SourceTarget::is_coverage) || brush.is_stamp() { return; }
+        let mask = document.drawing_target().or(document.working.target).is_some_and(SourceTarget::is_coverage);
         let selection = selection.or_else(|| document.working.selection.clone().map(Arc::new));
         let reach = dry_material::Reach::of(brush);
         for tool in [StrokeTool::Brush, StrokeTool::Eraser] {
             let style = layer_render::DabStyle {selection: selection.clone(), ..brush_style(document, brush, tool)};
-            let plan = BrushPassPlan::for_style(&style);
-            if pointwise(&style) {
+            let plan = BrushPassPlan::for_target(&style, mask);
+            if pointwise(&style) && !style.is_stamp() {
                 for extra in reach.any_size().batch_variants(&style).filter(|&extra| !reach.required_variants(&style).any(|required| required == extra)) {
                     for coverage in [Some(plan.coverage), plan.coverage.then_some(false)].into_iter().flatten() {
                         self.compute.push(r.pipelines.dry_material.selected_kernel(&style, plan.material, coverage, extra).clone());
@@ -368,10 +363,6 @@ impl Needs {
             }
             return;
         }
-        if mask {
-            self.render.push(r.layer_masks.brush[layer_masks::MaskRenderer::brush_index(style)].clone());
-            return;
-        }
         if watercolor::simulates(style) {
             self.compute.extend(watercolor::pipelines(r).required_kernels().iter().cloned());
             self.compute.extend(crate::frame_timing::MarkerPipeline::of(&r.device).map(|marker| marker.pipeline.clone()));
@@ -382,7 +373,7 @@ impl Needs {
             self.compute.push(pipelines.update(style).clone());
             return;
         }
-        let plan = BrushPassPlan::for_style(style);
+        let plan = BrushPassPlan::for_target(style, mask);
         if pointwise(style) {
             let pipelines = &r.pipelines.dry_material;
             for extra in reach.required_variants(style) {
@@ -493,14 +484,14 @@ impl ShaderBrushKey {
             (0, 0)
         };
         let mut style = brush_style(document, brush, StrokeTool::Brush);
-        let paint = BrushPassPlan::for_style(&style);
+        let paint = BrushPassPlan::for_target(&style, mask);
         let paint_stamp = stamp_of(&style);
         let wet_f32 = crate::stamp::binning::style_storage(&style, mask, color.space, color.depth) == crate::stamp::pool::StorageMode::ColorF32;
         let wet = (style.stamp_wet_mix() && !mask)
             .then(|| (crate::stamp::wet_variant(wet_f32, &style) as u8, crate::stamp::load_spread(&style)));
         let paper_tooth = WgpuRasterizer::tooth_paper_binding(&style).as_ref().and_then(paper::PaperTile::id_for);
         style.mode = DabMode::Erase;
-        let erase = BrushPassPlan::for_style(&style);
+        let erase = BrushPassPlan::for_target(&style, mask);
         let erase_stamp = stamp_of(&style);
         Self {
             textures: WgpuRasterizer::texture_set_key(&style),
@@ -864,11 +855,7 @@ impl WgpuRasterizer {
             selection: document.working.selection.clone().map(Arc::new),
             ..brush_style(document, brush, tool)
         });
-        let reach = if mask {
-            dry_material::Reach::NONE
-        } else {
-            dry_material::Reach::of(brush)
-        };
+        let reach = dry_material::Reach::of(brush);
         let [painting, erasing] = &styles;
         let mut strokes = Needs::default();
         strokes.stroke(self, painting, reach, mask, true);
@@ -2694,21 +2681,23 @@ mod gpu_tests {
         document.artwork.coverage.insert(layer_core::authored::PortableId::random(), mask.source).unwrap();
         document.artwork.occurrences.get_mut(layer).unwrap().mask = Some(mask.use_);
         crate::artwork_sample_tests::refresh(&mut document);
+        let paint = document.clone();
         document.working.target = Some(SourceTarget::Coverage(coverage));
         let dab = crate::tests::test_dab([64.; 2], [1.; 4], 1.);
         for preset in [WatercolorWash, GPen, Pencil] {
-            let brush = layer_core::default_brush(preset);
+            let brush = BrushSnapshot { diameter: 60., ..layer_core::default_brush(preset) };
             let mut renderer = crate::test_support::staged_renderer(&reference, Default::default());
+            renderer.prepare_startup(&paint, &brush, false).unwrap();
+            assert!(renderer.startup_needs_update(&document, &brush, false), "{preset:?}: choosing the mask prepares its shaders");
             renderer.prepare_startup(&document, &brush, false).unwrap();
             crate::test_support::wait_startup(&mut renderer, std::time::Instant::now() + Duration::from_secs(30),
                 |progress| progress.brush_ready, format_args!("{preset:?} preparation timed out"));
-            let style = brush_style(&document, &brush, StrokeTool::Brush);
-            let mut batch = crate::test_support::dab_batch(SourceTarget::Coverage(coverage), style, layer_core::Rect::from_extent([128; 2]));
-            for kind in [DabBatchKind::Persistent, DabBatchKind::Preview] {
-                batch.kind = kind;
+            for (tool, kind) in [StrokeTool::Brush, StrokeTool::Eraser].into_iter().flat_map(|tool| [DabBatchKind::Persistent, DabBatchKind::Preview].map(|kind| (tool, kind))) {
+                let batch = DabBatch { kind, ..crate::test_support::dab_batch(SourceTarget::Coverage(coverage),
+                    brush_style(&document, &brush, tool), layer_core::Rect::from_extent([128; 2])) };
                 let packet = FramePacket { dabs: &[dab], dab_batches: std::slice::from_ref(&batch),
                     ..crate::test_support::packet(document.scene(), [128; 2]) };
-                assert!(renderer.brush_batches_wait(packet).is_none(), "{preset:?} {kind:?} waits for shaders at pen down");
+                assert!(renderer.brush_batches_wait(packet).is_none(), "{preset:?} {tool:?} {kind:?} waits for shaders at pen down");
             }
         }
     }

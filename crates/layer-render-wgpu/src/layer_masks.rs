@@ -126,23 +126,19 @@ pub(super) struct MaskRenderer {
     pub(super) previews: BTreeMap<(SourceTarget, [u32; 2]), MaskPreview>,
     command_definitions: BTreeMap<CommandCoverage, layer_core::CoverageSnapshot>,
     pub snapshots: BTreeMap<CommandCoverage, SnapshotMasks>,
+    originals: Vec<MaskPage>,
     pipelines: Arc<Pipelines>,
     tier: Arc<crate::residency::Tier>,
 }
 pub(super) struct Pipelines {
-    pub(super) brush: [Deferred<wgpu::RenderPipeline>; 6],
     pub(super) initialize: Deferred<wgpu::RenderPipeline>,
     init_layout: crate::bindings::Layout,
     empty_selection: wgpu::Buffer,
 }
 impl MaskRenderer {
-    pub(super) fn brush_index(style: &layer_render::DabStyle) -> usize {
-        let shape = if style.hard_contact() { 2 } else { usize::from(style.contact.is_some_and(|c| c.dry.is_some())) };
-        shape * 2 + usize::from(style.mode == DabMode::Erase)
-    }
     pub fn from_pipelines(pipelines: Arc<Pipelines>, tier: &Arc<crate::residency::Tier>) -> Self {
         Self { definitions: BTreeMap::new(), pages: BTreeMap::new(), command_pages: BTreeMap::new(),
-            previews: BTreeMap::new(), command_definitions: BTreeMap::new(), snapshots: BTreeMap::new(), pipelines, tier: tier.clone() }
+            previews: BTreeMap::new(), command_definitions: BTreeMap::new(), snapshots: BTreeMap::new(), originals: Vec::new(), pipelines, tier: tier.clone() }
     }
 }
 impl std::ops::Deref for MaskRenderer {
@@ -150,67 +146,7 @@ impl std::ops::Deref for MaskRenderer {
     fn deref(&self) -> &Self::Target { &self.pipelines }
 }
 impl Pipelines {
-    pub fn new(device: &PipelineDevice, style: &wgpu::BindGroupLayout, target: &wgpu::BindGroupLayout,
-        advanced_texture: &wgpu::BindGroupLayout) -> Self {
-        let shader = {
-            let device = device.for_recipe();
-            Deferred::new(move || {
-                device.create_shader_module(wgpu::ShaderModuleDescriptor {
-                    label: Some("mask coverage brush"),
-                    source: wgpu::ShaderSource::Wgsl(compose_wgsl(&[
-                        include_str!("round_fade.wgsl"),
-                        include_str!("analytic_coverage.wgsl"),
-                        include_str!("brush.wgsl"),
-                        include_str!("selection_clip.wgsl"),
-                        include_str!("symmetry.wgsl"),
-                    ])),
-                })
-            })
-        };
-        let analytic = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("mask analytic layout"),
-            bind_group_layouts: &[Some(style), Some(target)],
-            immediate_size: 0,
-        });
-        let relief_shader = advanced_brush_shader(device);
-        let hard_shader = Deferred::wgsl(device, "hard contact mask brush", dry_material::hard_mask_source());
-        let contact = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("mask relief contact layout"),
-            bind_group_layouts: &[Some(style), Some(target), Some(advanced_texture)],
-            immediate_size: 0,
-        });
-        let brush = std::array::from_fn(|i| {
-            let blend = wgpu::BlendComponent {
-                src_factor: if i % 2 == 0 {
-                    wgpu::BlendFactor::One
-                } else {
-                    wgpu::BlendFactor::Zero
-                },
-                dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha,
-                operation: wgpu::BlendOperation::Add,
-            };
-            let (device, analytic, contact, shader) = (
-                device.for_recipe(),
-                analytic.clone(),
-                contact.clone(),
-                [&shader, &relief_shader, &hard_shader][i / 2].clone(),
-            );
-            Deferred::pipeline(move |mode| {
-                brush_pipeline_format_recipe(
-                    mode,
-                    &device,
-                    if i < 2 { &analytic } else { &contact },
-                    &shader,
-                    ["analytic_fragment", "coverage_fragment", "contact_fragment"][i / 2],
-                    wgpu::BlendState {
-                        color: blend,
-                        alpha: blend,
-                    },
-                    if device.portable_blend() { wgpu::TextureFormat::Rgba32Float } else { device.scalar_format() },
-                    "mask coverage brush",
-                )
-            })
-        });
+    pub fn new(device: &PipelineDevice) -> Self {
         let init_layout = crate::bindings::layout(device, "selection coverage layout", &[
             crate::bindings::buffer(
                 0,
@@ -261,7 +197,6 @@ impl Pipelines {
             })
         };
         Self {
-            brush,
             initialize,
             init_layout,
             empty_selection: device.create_buffer(&wgpu::BufferDescriptor {
@@ -274,6 +209,14 @@ impl Pipelines {
     }
 }
 impl MaskRenderer {
+    fn original(&mut self, device: &PipelineDevice, encoder: &mut crate::submission::CommandEncoder, slot: usize, page: &wgpu::Texture, rect: PixelRect) -> wgpu::TextureView {
+        if slot == self.originals.len() { self.originals.push(MaskPage::new(device, &self.tier)); }
+        let original = &self.originals[slot].pixels;
+        let origin = wgpu::Origin3d { x: rect.min_x(), y: rect.min_y(), z: 0 };
+        encoder.copy_texture_to_texture(wgpu::TexelCopyTextureInfo { origin, ..page.as_image_copy() }, wgpu::TexelCopyTextureInfo { origin, ..original.value_texture().as_image_copy() },
+            wgpu::Extent3d { width: rect.width(), height: rect.height(), depth_or_array_layers: 1 });
+        original.value_view().clone()
+    }
     pub fn bind_snapshot(&mut self, command: CommandCoverage) -> Option<SnapshotMasks> {
         let snapshot = self.snapshots.get_mut(&command)?;
         Some(SnapshotMasks {
@@ -537,11 +480,16 @@ impl WgpuRasterizer {
         Ok(())
     }
 
+    fn mask_inputs(&self, original: &wgpu::TextureView) -> wgpu::BindGroup {
+        let key = self.material_key(std::array::from_fn(|slot| match slot { 4 => original, 9 => &self.empty_scalar_view, _ => &self.empty_view }));
+        create_material_inputs(&self.device, &self.material_layout, self.material_records.binding().size, &key)
+    }
+
     pub(super) fn encode_mask_dabs(
         &mut self,
         encoder: &mut crate::submission::CommandEncoder,
         packet: FramePacket<'_>,
-        batches: &[DabBatch],
+        (batches, batch_tiles): (&[DabBatch], &[Vec<BrushTile>]),
         committed: &[(SourceTarget, u32)],
         stamp_lead: Option<&[crate::stamp_lead::StampLead]>,
     ) -> Result<(), GpuRasterError> {
@@ -616,6 +564,11 @@ impl WgpuRasterizer {
             }
             self.prepare_target_selection(encoder, &batch.style, self.target_extent(batch.target))?;
             let damage = batch_pixel_rect(batch, self.target_extent(batch.target));
+            let tiles = &batch_tiles[index];
+            let record = self.prepare_records(tiles.iter().map(|tile| material_sources::dry_record(tile.local, tile.dabs.clone(), [0; 16])), encoder)?;
+            let in_place = self.in_place_dry_material(batch);
+            let mut stored = None;
+            let mut jobs = mem::take(&mut self.dry_jobs);
             for coordinate in page_coordinates(damage) {
                 let default=self.layer_masks.definitions.get(&batch.target).map_or(1.,|mask|mask.default_coverage);
                 self.accepted_raster_output(batch.target,RasterOutput::Mask(coordinate,default.to_bits()))?;
@@ -641,48 +594,28 @@ impl WgpuRasterizer {
                 let result=(|| {
                 let write=if predicted {page.revise(&version,&receipt)?}else {page.write(&intent,&receipt)?};
                 let pixels=write.value();
-                let brush = MaskRenderer::brush_index(&batch.style);
-                let pipeline = &self.layer_masks.brush[brush];
-                let source = self.device.portable_blend().then(|| self.portable_blend.source(&self.device,&pixels.view,wgpu::TextureFormat::Rgba32Float));
-                let count = if source.is_some() { batch.dab_count } else { 1 };
-                for dab in 0..count {
-                let mut pass = encoder.color_pass(
-                    "incremental visibility mask brush",
-                    source.as_ref().unwrap_or(&pixels.view),
-                    if source.is_some() { wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT) } else { wgpu::LoadOp::Load },
-                );
-                let local = damage
-                    .intersect(page_rect(coordinate))
-                    .page_local(coordinate);
-                pass.set_scissor_rect(local.min_x(), local.min_y(), local.width(), local.height());
-                pass.set_pipeline(pipeline);
-                pass.set_bind_group(
-                    0,
-                    &self.style_bind_group,
-                    &[index as u32 * self.style_stride as u32],
-                );
-                pass.set_bind_group(
-                    1,
-                    self.paint_target_binding(&batch.style),
-                    &[self.layer_target_offset(batch.target, coordinate)],
-                );
-                if brush >= 2 {
-                    let key = Self::texture_set_key(&batch.style);
-                    pass.set_bind_group(2, &self.texture_sets.iter().find(|s| s.key == key)
-                        .expect("mask contact textures are prepared before encoding").bind_group, &[]);
-                }
-                let start = batch.first_dab as u64 * mem::size_of::<DabGpu>() as u64;
-                pass.set_vertex_buffer(
-                    0,
-                    self.dab_buffer.slice(
-                        start..start + batch.dab_count as u64 * mem::size_of::<DabGpu>() as u64,
-                    ),
-                );
-                pass.draw(0..4, if source.is_some() { dab..dab+1 } else { 0..batch.dab_count });
-                drop(pass);
-                if let Some(source) = &source {
-                    self.portable_blend.apply(&self.device,encoder,source,&pixels.view,local,u32::from(batch.style.mode == DabMode::Erase));
-                }
+                if let Some(tile) = tiles.iter().position(|tile| tile.coordinate == coordinate) {
+                    let BrushTile { local, dabs, .. } = &tiles[tile];
+                    if !in_place && jobs.len() == dry_material::DISPLAY_INPUT_SETS {
+                        self.encode_dry_material_jobs(encoder, index, batch, &jobs);
+                        jobs.clear();
+                    }
+                    let source = if in_place {
+                        stored.get_or_insert_with(|| self.mask_inputs(&self.empty_view)).clone()
+                    } else {
+                        let original = self.layer_masks.original(&self.device, encoder, jobs.len(), &pixels.texture, *local);
+                        self.mask_inputs(&original)
+                    };
+                    jobs.push(dry_material::Job {
+                        output: self.pipelines.dry_material.mask_output(&self.device, &self.style_buffer, &pixels.view, &self.changed_cells.as_ref().unwrap().disabled),
+                        source,
+                        display: None,
+                        coordinate,
+                        coverage: false,
+                        record_offset: self.material_records.offset(record + tile),
+                        dabs: dabs.clone(),
+                        dirty: *local,
+                    });
                 }
                 version=if predicted {self.preview_expected(batch.target,layer_core::raster::RasterPlane::Mask,coordinate,scene::PreviewStage::AfterBatch(index))?}
                     else {layer_core::raster::ContentName::fresh().into()};
@@ -697,6 +630,9 @@ impl WgpuRasterizer {
                 }
                 result?;
             }
+            self.encode_dry_material_jobs(encoder, index, batch, &jobs);
+            jobs.clear();
+            self.dry_jobs = jobs;
         }
         Ok(())
     }

@@ -637,18 +637,54 @@ fn mask_strokes_match_on_devices_without_in_place_storage() {
     let render = |in_place: bool| {
         let mut r = WgpuRasterizer::new_native_headless(Default::default()).unwrap();
         if !in_place { crate::test_support::write_only_dry_material(&mut r); }
-        let mut document = paint_document([128; 2], "mask stroke");
-        set_mask(&mut document, reveal_all([128; 2], [0; 2]));
+        let extent = [768; 2];
+        let mut document = paint_document(extent, "mask stroke");
+        set_mask(&mut document, reveal_all(extent, [0; 2]));
         let mask = SourceTarget::Coverage(mask_snapshot(&document).target);
-        let (ink, mut stroke) = pencil_contact(mask, Point { x: 64., y: 64. }, 40.);
+        let pages = || (0..9u32).map(|page| [page % 3, page / 3]);
+        let mut frame = |dabs: &[Dab], stroke: &DabBatch| crate::test_support::submit_ready(&mut r,
+            FramePacket { dabs, dab_batches: std::slice::from_ref(stroke), ..packet(document.scene(), extent) }).unwrap();
+        for [x, y] in pages() {
+            let (mut ink, stroke) = pencil_contact(mask, Point { x: x as f32 * 256. + 128., y: y as f32 * 256. + 128. }, 80.);
+            ink.color_rgba_linear = [(y * 3 + x) as f32 * 0.1, 0., 0., 1.];
+            frame(&[ink], &stroke);
+        }
+        let (ink, mut stroke) = pencil_contact(mask, Point { x: 384., y: 384. }, 330.);
         stroke.style.mode = DabMode::Erase;
-        submit(&mut r, document.scene(), &[ink], &[stroke], false);
-        crate::test_support::mask_page_bytes(&r, mask, [0, 0])
+        frame(&[ink], &stroke);
+        pages().map(|page| crate::test_support::mask_page_bytes(&r, mask, page)).collect::<Vec<_>>()
     };
     let in_place = render(true);
-    let shown = |x: usize, y: usize| f32::from_le_bytes(in_place[(y * 256 + x) * 4..][..4].try_into().unwrap());
-    assert!(shown(64, 64) < 1. && shown(1, 1) == 1., "the stroke hides only what it touches");
+    let middles: std::collections::BTreeSet<_> = in_place.iter().map(|page| page[(128 * 256 + 128) * 4..][..4].to_vec()).collect();
+    assert_eq!(middles.len(), 9, "every page starts from its own value");
+    assert!(in_place[0][..4] == 1f32.to_le_bytes(), "the strokes leave the corner alone");
     assert!(in_place == render(false), "both kinds of device leave the same mask");
+}
+
+#[test]
+fn a_mask_stroke_takes_as_many_passes_for_many_contacts_as_for_one() {
+    use crate::test_support::PassCounts;
+    let extent = [768; 2];
+    let mut document = paint_document(extent, "mask contacts");
+    set_mask(&mut document, reveal_all(extent, [0; 2]));
+    let mask = SourceTarget::Coverage(mask_snapshot(&document).target);
+    for preset in [layer_core::DefaultBrushPreset::GPen, layer_core::DefaultBrushPreset::Pencil] {
+        for kind in [DabBatchKind::Persistent, DabBatchKind::Preview] {
+            let [one, many] = [1, 40].map(|contacts| {
+                let mut r = WgpuRasterizer::native_headless_without(Default::default(), wgpu::Features::FLOAT32_BLENDABLE).unwrap();
+                let (ink, mut stroke) = pencil_contact(mask, Point { x: 384., y: 384. }, 300.);
+                (stroke.style, stroke.kind, stroke.dab_count) = (preset_style(preset), kind, contacts);
+                let dabs = vec![ink; contacts as usize];
+                let mut frame = || crate::test_support::submit_ready(&mut r,
+                    FramePacket { dabs: &dabs, dab_batches: std::slice::from_ref(&stroke), ..packet(document.scene(), extent) }).unwrap();
+                frame();
+                let before = PassCounts::snapshot();
+                frame();
+                PassCounts::snapshot().delta(before).total
+            });
+            assert_eq!(one, many, "{preset:?} {kind:?}");
+        }
+    }
 }
 
 #[test]

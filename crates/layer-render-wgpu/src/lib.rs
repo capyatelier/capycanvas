@@ -647,6 +647,7 @@ enum MaterialOperation {
     Liquify = 2,
     Smudge = 3,
     Clone = 6,
+    Mask = 7,
 }
 
 /// Brushes whose output pixels read only the same pixel of their destination
@@ -754,6 +755,9 @@ struct BrushPassPlan {
 }
 
 impl BrushPassPlan {
+    fn for_target(style: &layer_render::DabStyle, mask: bool) -> Self {
+        if mask { Self { material: MaterialOperation::Mask, coverage: false } } else { Self::for_style(style) }
+    }
     fn for_style(style: &layer_render::DabStyle) -> Self {
         let grouped = pointwise(style) && style.opacity < 1.;
         let coverage = (style.rendering.accumulation == BrushAccumulation::Uniform
@@ -1548,9 +1552,7 @@ impl WgpuRasterizer {
         let dab_buffer = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("layer dab instances"),
             size: INITIAL_DAB_BYTES,
-            usage: wgpu::BufferUsages::VERTEX
-                | wgpu::BufferUsages::STORAGE
-                | wgpu::BufferUsages::COPY_DST,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
         let pipelines = recipes.pipelines.clone();
@@ -3176,7 +3178,7 @@ impl WgpuRasterizer {
         if capacity.dab_bytes!=self.dab_capacity_bytes {
             self.dab_buffer=self.device.create_buffer(&wgpu::BufferDescriptor {
                 label:Some("layer dab instances"),size:capacity.dab_bytes,
-                usage:wgpu::BufferUsages::VERTEX|wgpu::BufferUsages::STORAGE|wgpu::BufferUsages::COPY_DST,
+                usage:wgpu::BufferUsages::STORAGE|wgpu::BufferUsages::COPY_DST,
                 mapped_at_creation:false,
             });
             self.dab_capacity_bytes=capacity.dab_bytes;
@@ -5729,7 +5731,7 @@ impl WgpuRasterizer {
         self.encode_mask_dabs(
             &mut encoder,
             packet,
-            original_batches,
+            (original_batches, &batch_tiles),
             &committed_preview,
             None,
         )?;
@@ -6061,7 +6063,7 @@ impl WgpuRasterizer {
             }
         }
         if !nonstamp_live_preview_deferred {
-            self.encode_mask_dabs(&mut encoder,packet,original_batches,&committed_preview,Some(&stamp_lead))?;
+            self.encode_mask_dabs(&mut encoder,packet,(original_batches,&batch_tiles),&committed_preview,Some(&stamp_lead))?;
         }
         if !nonstamp_live_preview_deferred && !new_preview_ids.is_empty() && !reuse_preview && (fill_preview.is_none() || fill_changed) {
             for page in &mut self.preview_coverage_pages {
@@ -7037,21 +7039,6 @@ fn symmetry_words(guide: Option<layer_core::Symmetry>) -> [f32; 4] {
     })
 }
 
-fn advanced_brush_shader(device: &PipelineDevice) -> Deferred<wgpu::ShaderModule> {
-        let device = device.for_recipe();
-        Deferred::new(move || {
-            device.create_shader_module(wgpu::ShaderModuleDescriptor {
-                label: Some("layer relief mask brush shader"),
-                source: wgpu::ShaderSource::Wgsl(compose_wgsl(&[
-                    include_str!("brush_types.wgsl"), include_str!("mask_contact_input.wgsl"), include_str!("advanced_brush.wgsl"),
-                    include_str!("brush_math.wgsl"), include_str!("paper_sample.wgsl"),
-                    include_str!("contact_field.wgsl"), &dry_material::relief_source(u32::MAX),
-                    include_str!("selection_clip.wgsl"), include_str!("symmetry.wgsl"),
-                ])),
-            })
-        })
-}
-
 fn create_pipelines(device: &PipelineDevice, layouts: PipelineLayouts<'_>) -> Pipelines {
     let material_layouts = [layouts.target, layouts.material, layouts.advanced_texture];
     let outputs = dry_material::output_layouts(device, false);
@@ -7158,61 +7145,6 @@ fn create_pipelines(device: &PipelineDevice, layouts: PipelineLayouts<'_>) -> Pi
         watercolor_compute,
         export,
     }
-}
-
-#[expect(clippy::too_many_arguments, reason = "Brush pipeline recipes retain explicit shader entry, blend, format, and compilation mode")]
-fn brush_pipeline_format_recipe(
-    mode: CompileMode,
-    device: &PipelineDevice,
-    layout: &wgpu::PipelineLayout,
-    shader: &wgpu::ShaderModule,
-    fragment_entry: &'static str,
-    blend: wgpu::BlendState,
-    format: wgpu::TextureFormat,
-    label: &'static str,
-) -> Compilation<wgpu::RenderPipeline> {
-    const ATTRIBUTES: [wgpu::VertexAttribute; 13] = wgpu::vertex_attr_array![
-        0 => Float32x2, 1 => Float32x2, 2 => Float32x2, 3 => Float32x2,
-        4 => Float32x4, 5 => Float32x2, 6 => Float32x2, 7 => Float32x4,
-        8 => Float32x4, 9 => Float32x4, 10 => Float32x4,
-        11 => Float32x4, 12 => Float32x4
-    ];
-    mode.render(
-        device,
-        &wgpu::RenderPipelineDescriptor {
-            label: Some(label),
-            layout: Some(layout),
-            vertex: wgpu::VertexState {
-                module: shader,
-                entry_point: Some("vertex_main"),
-                compilation_options: Default::default(),
-                buffers: &[Some(wgpu::VertexBufferLayout {
-                    array_stride: mem::size_of::<DabGpu>() as u64,
-                    step_mode: wgpu::VertexStepMode::Instance,
-                    attributes: &ATTRIBUTES,
-                })],
-            },
-            primitive: wgpu::PrimitiveState {
-                topology: wgpu::PrimitiveTopology::TriangleStrip,
-                strip_index_format: None,
-                ..Default::default()
-            },
-            depth_stencil: None,
-            multisample: wgpu::MultisampleState::default(),
-            fragment: Some(wgpu::FragmentState {
-                module: shader,
-                entry_point: Some(fragment_entry),
-                compilation_options: Default::default(),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format,
-                    blend: device.attachment_blend(format, Some(blend)),
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-            }),
-            multiview_mask: None,
-            cache: None,
-        },
-    )
 }
 
 #[expect(clippy::too_many_arguments, reason = "Fullscreen pipeline recipes retain explicit shader entry, blend, format, and compilation mode")]
@@ -7580,7 +7512,8 @@ use layer_render::{DabBatchKind, DabStyle, FramePacket, ViewState};
         let brush = spans(include_str!("brush_types.wgsl"));
         assert_eq!(brush["Dab"], mem::size_of::<DabGpu>());
         assert_eq!(brush["Style"], mem::size_of::<StyleGpu>());
-        let mask = compose_wgsl(&[include_str!("round_fade.wgsl"), include_str!("analytic_coverage.wgsl"), include_str!("symmetry.wgsl"), include_str!("brush.wgsl"), include_str!("selection_clip.wgsl")]);
+        let mask = dry_material::material_source(Default::default(), pipeline_device::float_sampling_wgsl(true),
+            dry_material::Entries::Kernel(dry_material::Start::Stored, dry_material::Blend::Normal), u32::MAX, MaterialOperation::Mask);
         assert_eq!(spans(&mask)["Target"], mem::size_of::<TargetGpu>());
     }
 

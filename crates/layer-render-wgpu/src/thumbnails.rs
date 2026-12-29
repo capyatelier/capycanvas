@@ -803,7 +803,7 @@ impl PreviewPipeline {
                     let mut pass=encoder.color_pass("portable thumbnail",&temporary,wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT));
                     pass.set_pipeline(&self.draw);pass.set_bind_group(0,&prepared.read,&[]);
                     pass.set_bind_group(1,source,&[(prepared.draw+i) as u32*prepared.stride]);pass.draw(0..3,0..1);drop(pass);
-                    r.portable_blend.apply(&r.device,encoder,&temporary,&prepared.result.view,PixelRect::full([32,32]),0);
+                    r.portable_blend.apply(&r.device,encoder,&temporary,&prepared.result.view,PixelRect::full([32,32]));
                 }
             } else {
                 let mut pass = encoder.color_pass(

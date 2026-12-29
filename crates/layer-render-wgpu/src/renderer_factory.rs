@@ -292,7 +292,7 @@ impl Recipes {
                 watercolor: &watercolor_layout,
             },
         );
-        let masks = Arc::new(layer_masks::Pipelines::new(device, &style_layout, &target_layout, &advanced_texture_layout));
+        let masks = Arc::new(layer_masks::Pipelines::new(device));
         let selection = Arc::new(selection_clip::Pipelines::new(device));
         let selection_paint = Arc::new(selection_paint::Pipelines::new(device, &advanced_texture_layout));
         let paper = Arc::new(paper::Recipes::new(device));

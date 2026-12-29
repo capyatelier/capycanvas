@@ -73,31 +73,22 @@ the rule. Remaining work:
 blending, copies the target, then composites both in a compute pass. Its cost
 falls on Mali, which is most of the low and mid tiers:
 
-- mask painting repeats a render pass, a copy and a dispatch for every dab, into
-  a scratch that is four channels wide for a one-channel mask;
 - scene over-draws each take their own pass and blend the whole target, not
   their clip;
 - every merge allocates a uniform buffer and a bind group.
 
 **Fallback: accumulate in 16-bit float, merge once.** `R16Float` and
-`Rgba16Float` support hardware blending on every WebGPU device. A batch draws
-all its dabs, or consecutive over-draws to one target, into a cleared 16-bit
-scratch with hardware blending, then one compute pass merges the scratch into
-the Float32 target over the batch's damage. Over, erase and max are associative,
-so one merge equals blending each dab in turn:
-
-| Mode | Scratch blend | Merge |
-| --- | --- | --- |
-| Paint | Over | `scratch + target × (1 − scratch.a)` |
-| Erase | Over (alpha only) | `target × (1 − scratch.a)` |
-| Max | Max | `max(scratch, target)` |
+`Rgba16Float` support hardware blending on every WebGPU device. Consecutive
+over-draws to one target go into a cleared 16-bit scratch with hardware
+blending, then one compute pass merges the scratch into the Float32 target over
+their damage. Over is associative, so the one merge
+`scratch + target × (1 − scratch.a)` equals blending each draw in turn.
 
 - **Error bound:** the scratch rounds the batch's contribution to 11 significant
   bits (relative error at most 2⁻¹¹), below one 8-bit step. The target and
   stored artwork stay Float32. Only devices without Float32 blending use it.
-- **Cost:** one pass and one merge per batch instead of one per dab; masks keep
-  a one-channel scratch; merges cover the damage only and reuse one
-  dynamic-offset uniform buffer.
+- **Cost:** one pass and one merge per batch instead of one per draw; merges
+  cover the damage only and reuse one dynamic-offset uniform buffer.
 
 ## Android presentation
 
@@ -156,7 +147,7 @@ that produces them.
 ## Order of work
 
 1. **Diagnostics** from the previous section.
-2. **Float32 blending accumulation.** Measure mask painting and composition on
+2. **Float32 blending accumulation.** Measure composition on
    the low- and mid-tier tablets before and after.
 3. **Wayland, timestamps and memory.**
 4. **Numeric robustness** of working-page writes.

@@ -449,7 +449,7 @@ pub(super) fn plan(batch: &DabBatch, dabs: &[Dab], extent: [u32; 2]) -> Vec<Brus
         if bounds.is_empty() {
             continue;
         }
-        let laid = LaidByStartPose::new(*original, &batch.style).filter(|_| matches!(batch.target, SourceTarget::Paint(_)));
+        let laid = LaidByStartPose::new(*original, &batch.style);
         let index = batch.first_dab + index as u32;
         for coordinate in page_coordinates(bounds) {
             if lift && plain_preview_page(end, coordinate) {

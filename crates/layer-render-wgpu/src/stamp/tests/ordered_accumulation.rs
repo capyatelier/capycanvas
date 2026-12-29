@@ -192,7 +192,7 @@ fn choosing_a_brush_prepares_the_storage_its_strokes_draw_in() {
         let dabs = [make_dab([32.5; 2], 16.0, [1.0; 4], 1.0, 1.0)];
         let drawn = classify_storage(&style, &dabs, false, RgbSpace::Srgb, r.document_color.depth);
         let mut needs = crate::compile::Needs::default();
-        needs.style(&r, &style, crate::dry_material::Reach::NONE, false, true);
+        needs.style(&r, &style, crate::dry_material::Reach::of_dabs(&[]), false, true);
         let variants = r.dispatched_accum_variants(&style, false);
         for pipeline in r.pipelines.stamp.mode_pipelines(drawn, variants, true, false) {
             assert!(needs.compute.iter().any(|p| p.identity() == pipeline.identity()), "{name} draws in {drawn:?} but a kernel is missing");
@@ -216,7 +216,7 @@ fn readiness_compiles_only_the_kernel_the_grain_dispatches() {
         let mut r = WgpuRasterizer::new_native_headless(DocumentColor { space: RgbSpace::Srgb, depth: SampleDepth::F32 }).unwrap();
         r.prepare_asset(&id, HostImage { width: 256, height: 256, stride: 256, format: PixelFormat::R8Unorm, bytes: &bytes }).unwrap();
         let mut needs = crate::compile::Needs::default();
-        needs.style(&r, &style, crate::dry_material::Reach::NONE, false, true);
+        needs.style(&r, &style, crate::dry_material::Reach::of_dabs(&[]), false, true);
         let compiled: Vec<usize> = (0..ACCUM_ORDERED + ACCUM_SHARP + 1)
             .filter(|&v| needs.compute.iter().any(|p| p.identity() == r.pipelines.stamp.accum_pipeline(StorageMode::Scalar, v).identity()))
             .collect();

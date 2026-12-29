@@ -297,8 +297,9 @@ the plain variant otherwise. Frame admission uses the same variants.
 Exact variants warm at background priority during speculative idle after brush
 readiness; a ready exact variant wins at dispatch, and a cold exact variant never
 blocks painting.
-Destination, gather, direct drawing and dry mask recipes retain their
-own dependencies.
+Destination, gather and direct drawing recipes retain their own dependencies.
+Layer masks use the same page jobs and tip classes with their own one-channel
+kernel, `material_mask.wgsl`, at any Opacity and without a coverage page.
 `dry_brushes_require_one_kernel_per_tip_class` checks the required set;
 `dry_frame_admission_and_dispatch_use_the_ready_tip_class` checks cold dispatch.
 `selected_dry_variants_warm_after_brush_readiness` checks visible paper lighting
@@ -365,8 +366,10 @@ committed paint elsewhere on the same page.
 
 Artwork masks preserve dry-media paper and relief. Temporary mask contacts fork
 GPU pages from persistent coverage and retire on the next update; they cannot
-accumulate into the committed mask. Selection and mask painting accumulate
-contact coverage before applying the stroke's paint/erase Opacity ceiling.
+accumulate into the committed mask. Selection painting accumulates contact
+coverage before applying the stroke's Opacity ceiling. Layer masks scale each
+contact by Opacity, so a stroke that crosses itself builds up, and each mirrored
+copy adds its own share of a partly selected pixel.
 
 ## Other contact media
 
@@ -388,7 +391,8 @@ With `BrushRendering::anti_aliasing` off, ink uses the `CONTACT_HARD` kernels. T
 cover a pixel where the edge reaches half coverage, and the pixel under the
 centerline in each row or column, so lines thinner than a pixel stay connected.
 Strength and Opacity then scale whole pixels; Build-up keeps its dose per distance
-inside that outline. The renderer's `hard_ink_tests` cover pens, erasers and masks.
+inside that outline. The renderer's `hard_ink_tests` cover pens, erasers and masks,
+and compare soft ink on a mask with a paint layer.
 
 ## Verification
 

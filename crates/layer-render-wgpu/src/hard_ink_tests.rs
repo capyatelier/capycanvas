@@ -5,16 +5,20 @@ use crate::taper_tests::{draw, engine, settle, stroke, tiles};
 use layer_core::{BrushAccumulation, BrushSnapshot, BrushTaper, DefaultBrushPreset, Selection, SourceTarget, StrokeTool, default_brush};
 use layer_render::{SelectionPaint, SelectionPaintMode};
 use std::collections::BTreeMap;
-use DefaultBrushPreset::{BlockEraser, Eraser, GPen};
+use DefaultBrushPreset::{BlockEraser, CalligraphyPen, Eraser, GPen, WetInk};
 
 const EXTENT: [u32; 2] = [512, 512];
 const SAMPLES: usize = 60;
 
 type Path = fn(f32) -> [f32; 2];
+type Ink = fn(DefaultBrushPreset, f32) -> BrushSnapshot;
 
 fn tap(_: f32) -> [f32; 2] { [256.3, 255.6] }
 fn slant(t: f32) -> [f32; 2] { [171.3 + 170. * t, 240.6 + 31. * t] }
 fn level(t: f32) -> [f32; 2] { [200. + 120. * t, 256.] }
+
+fn slow(t: f32) -> [f32; 2] { [216.3 + 80. * t, 250.7 + 9. * (6. * t).sin()] }
+fn fast(t: f32) -> [f32; 2] { [22.3 + 460. * t, 471.6 - 440. * t] }
 
 fn tight_turn(t: f32) -> [f32; 2] {
     let (leg, radius, angle) = (60., 7., 2.6f32);
@@ -32,9 +36,14 @@ const JOURNEYS: [(&str, f32, Path); 7] = [
 const SHEETS: [(DefaultBrushPreset, bool); 4] = [(GPen, false), (BlockEraser, false), (GPen, true), (BlockEraser, true)];
 
 fn hard(preset: DefaultBrushPreset, diameter: f32) -> BrushSnapshot {
+    let mut brush = soft(preset, diameter);
+    brush.rendering.anti_aliasing = false;
+    brush
+}
+
+fn soft(preset: DefaultBrushPreset, diameter: f32) -> BrushSnapshot {
     let mut brush = default_brush(preset);
     brush.diameter = diameter;
-    brush.rendering.anti_aliasing = false;
     brush.stabilization.strength = 0.;
     brush.taper = BrushTaper::default();
     brush.mappings = std::sync::Arc::from([]);
@@ -45,7 +54,7 @@ struct Sheet { canvas: Canvas, tool: StrokeTool, mask: Option<SourceTarget>, nex
 
 impl Sheet {
     fn new(preset: DefaultBrushPreset, on_mask: bool, feedback: bool) -> Self {
-        let tool = if preset == BlockEraser { StrokeTool::Eraser } else { StrokeTool::Brush };
+        let tool = if matches!(preset, Eraser | BlockEraser) { StrokeTool::Eraser } else { StrokeTool::Brush };
         let mut document = paint_document(EXTENT, "hard ink");
         if tool == StrokeTool::Eraser {
             set_source(&mut document, layer_core::color::source::rgba8_source(EXTENT, |_, _| [40, 40, 40, 255]));
@@ -65,6 +74,12 @@ impl Sheet {
         canvas.1.set_tool(tool);
         settle(&mut canvas.1);
         Self { canvas, tool, mask, next: 1 }
+    }
+
+    fn select(&mut self, selection: Option<Selection>) {
+        let working = layer_core::WorkingState { selection, ..self.canvas.1.document().working.clone() };
+        self.canvas.1.apply_edit(layer_core::Edit::Working(working)).unwrap();
+        settle(&mut self.canvas.1);
     }
 
     fn events(&mut self, path: impl Fn(f32) -> ([f32; 2], f32)) -> Vec<layer_engine::PenEvent> {
@@ -166,6 +181,73 @@ fn pieces(alphas: &[u8]) -> usize {
     pieces
 }
 
+fn half_selected() -> Selection {
+    let bytes = layer_core::SelectionPixels::bytes(EXTENT, [0, 0, EXTENT[0], EXTENT[1]], vec![0x80808080; (EXTENT[0] * EXTENT[1] / 4) as usize]);
+    Selection::pixels(std::sync::Arc::new(bytes.unwrap()))
+}
+
+fn assert_masks_match_paint(selection: Option<Selection>, brushes: &[(DefaultBrushPreset, f32)], strokes: &[(&str, Path, f32, f32, BrushAccumulation)]) {
+    for &(preset, diameter) in brushes {
+        let mut sheets = [false, true].map(|on_mask| Sheet::new(preset, on_mask, false));
+        sheets.each_mut().map(|sheet| sheet.select(selection.clone()));
+        for &(name, path, opacity, flow, accumulation) in strokes {
+            let context = format!("{preset:?} {diameter} px {name} opacity={opacity} flow={flow} {accumulation:?}");
+            let mut brush = BrushSnapshot { opacity, flow, ..soft(preset, diameter) };
+            brush.rendering.accumulation = accumulation;
+            let [paint, mask] = sheets.each_mut().map(|sheet| {
+                let laid = sheet.drawn(brush.clone(), |t| (path(t), 0.8));
+                sheet.undo();
+                laid
+            });
+            assert_eq!(pieces(&mask), 1, "{context}");
+            let apart = paint.iter().zip(&mask).map(|(paint, mask)| paint.abs_diff(*mask)).max().unwrap();
+            assert!(apart <= 1, "{context}: {apart} levels apart");
+        }
+    }
+}
+
+#[test]
+fn soft_ink_covers_a_mask_like_a_paint_layer() {
+    use BrushAccumulation::{Flow, Uniform};
+    assert_masks_match_paint(None, &[(GPen, 1.), (GPen, 2.), (GPen, 6.), (CalligraphyPen, 14.), (Eraser, 12.), (BlockEraser, 24.)], &[
+        ("slow", slow, 1., 1., Uniform), ("slow", slow, 1., 0.6, Uniform), ("slow", slow, 1., 0.6, Flow),
+        ("fast", fast, 1., 1., Uniform), ("fast", fast, 1., 0.6, Uniform), ("fast", fast, 1., 0.6, Flow),
+    ]);
+}
+
+#[test]
+fn a_line_at_half_opacity_is_as_even_on_a_mask_as_on_a_paint_layer() {
+    assert_masks_match_paint(None, &[(GPen, 6.), (Eraser, 12.), (BlockEraser, 24.)], &[("fast", fast, 0.5, 1., BrushAccumulation::Uniform)]);
+}
+
+#[test]
+fn ink_in_a_half_selected_area_covers_a_mask_like_a_paint_layer() {
+    use BrushAccumulation::{Flow, Uniform};
+    assert_masks_match_paint(Some(half_selected()), &[(GPen, 6.), (Eraser, 12.)],
+        &[("slow", slow, 1., 1., Uniform), ("slow", slow, 1., 0.6, Uniform), ("slow", slow, 1., 0.6, Flow)]);
+}
+
+#[test]
+fn each_mirrored_copy_hides_its_own_share_of_a_half_selected_pixel() {
+    let mut sheet = Sheet::new(GPen, true, false);
+    crate::symmetry_tests::set_guide(&mut sheet.canvas, Some(crate::symmetry_tests::guide_at(256., layer_core::SymmetryMode::Mirror, 2)));
+    sheet.select(Some(half_selected()));
+    let drawn = sheet.drawn(hard(GPen, 12.), |t| ([256., 100. + 300. * t], 0.8));
+    assert_eq!(levels(&drawn).into_keys().collect::<Vec<_>>(), [0, 192], "two copies of one half");
+}
+
+#[test]
+fn turned_copies_of_a_rough_pen_leave_no_notches_in_a_mask() {
+    let [paint, mask] = [false, true].map(|on_mask| {
+        let mut sheet = Sheet::new(WetInk, on_mask, false);
+        crate::symmetry_tests::set_guide(&mut sheet.canvas, Some(crate::symmetry_tests::guide_at(256., layer_core::SymmetryMode::Rotate, 4)));
+        let brush = BrushSnapshot { mappings: default_brush(WetInk).mappings, ..soft(WetInk, 150.) };
+        sheet.drawn(brush.normalized_for_mask(), |t| (tap(t), 0.3 + 0.5 * t))
+    });
+    let missing = paint.iter().zip(&mask).map(|(paint, mask)| paint.saturating_sub(*mask)).max().unwrap();
+    assert!(missing <= 8, "the mask misses {missing} levels");
+}
+
 #[test]
 fn hard_ink_paints_whole_pixels_in_unbroken_lines_at_any_strength() {
     for (preset, on_mask) in SHEETS {
@@ -212,13 +294,16 @@ fn hard_ink_selects_whole_pixels() {
 }
 
 #[test]
-fn hard_ink_keeps_its_pixels_from_the_live_stroke_through_undo_and_redo() {
-    for (preset, on_mask) in SHEETS {
+fn ink_keeps_its_pixels_from_the_live_stroke_through_undo_and_redo() {
+    let hard_sheets = SHEETS.map(|sheet| (sheet, hard as Ink));
+    let soft_masks = [GPen, BlockEraser].map(|preset| ((preset, true), soft as Ink));
+    for ((preset, on_mask), ink) in hard_sheets.into_iter().chain(soft_masks) {
         let mut sheet = Sheet::new(preset, on_mask, true);
         for (name, diameter, path) in JOURNEYS {
             for flow in [1., 0.6] {
-                let context = format!("{preset:?} on_mask={on_mask} {name} flow={flow}");
-                sheet.canvas.1.set_brush(BrushSnapshot { flow, ..hard(preset, diameter) }).unwrap();
+                let brush = BrushSnapshot { flow, ..ink(preset, diameter) };
+                let context = format!("{preset:?} on_mask={on_mask} anti_aliasing={} {name} flow={flow}", brush.rendering.anti_aliasing);
+                sheet.canvas.1.set_brush(brush).unwrap();
                 settle(&mut sheet.canvas.1);
                 let events = sheet.events(|t| (path((1.25 * t).min(1.)), 0.8));
                 let (held, lift) = events.split_at(SAMPLES - 1);

@@ -265,6 +265,15 @@ measured on low and mid tiers:
   at Fit, old, new, new, old, updates/s: 512 px Spray 75.9 → 77.8, 1024 px Airbrush
   53.9 → 52.5. Counting runs with late input: 512 px Pastel Stipple 5.3–6.1 → 5.6–6.1,
   Charcoal Dust 9.1–9.3 → 7.9–8.9, Oil Paint 60.9–64.6 → 59.5–62.9.
+- Layer masks painted by the kernel that paints layers (2026-12-29, `488eefaa32` → this
+  change; TB336FU standing in for the TCL). On the mask of a 4 MP drawing at Fit, two
+  runs each, updates/s: G-Pen 32 px 117.3 → 117.9, 512 px 15.6 → 45.7, 1024 px at most
+  5.4 → 18.7; Pencil 64 px 102.6 → 118.4; Eraser 512 px 17.2 → 45.7; Block Eraser
+  512 px 1.4 → 46.5. Large sizes still miss 60, from further away before. Strokes on
+  the paint layer keep 88 canvas frames/s. Five fast strokes on the mask of a 12 MP
+  photo, three runs, peak memory: G-Pen 512 px 0.95–1.32 → 0.79–0.86 GB, 1024 px
+  1.72–1.99 → 0.89–0.92 GB; least memory left on the tablet at 1024 px 100–170 →
+  490–580 MB. Canvas frames/s there: 29–35 → 87–88 and below 1 → 36.
 - Fine dust under the crumbs of Charcoal Dust (2026-12-27, before → after on
   `9ca2d30bdc`; TB336FU standing in for the TCL, photo at Fit, updates/s, one run
   each): 512 px 78.4 → 25.2. The new version reaches 93.8 at 64 px but only 33.5 at

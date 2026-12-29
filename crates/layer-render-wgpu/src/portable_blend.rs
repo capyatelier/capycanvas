@@ -4,13 +4,16 @@ use super::*;
 use std::sync::Mutex;
 use wgpu::util::DeviceExt;
 
+const FORMATS: [(wgpu::TextureFormat, &str); 2] =
+    [(wgpu::TextureFormat::Rgba32Float, "rgba32float"), (wgpu::TextureFormat::R32Float, "r32float")];
+
 pub(crate) struct Pipelines {
-    layouts: [crate::bindings::Layout; 2],
-    pub pipelines: [Deferred<wgpu::ComputePipeline>; 2],
+    layouts: [crate::bindings::Layout; FORMATS.len()],
+    pub pipelines: [Deferred<wgpu::ComputePipeline>; FORMATS.len()],
 }
 impl Pipelines {
     pub fn new(device: &PipelineDevice) -> Self {
-        let layouts = std::array::from_fn(|i| {
+        let layouts = FORMATS.map(|(format, _)| {
             crate::bindings::layout(device, "portable Float32 blend", &[
                 crate::bindings::buffer(
                     0,
@@ -24,43 +27,20 @@ impl Pipelines {
                 crate::bindings::storage_texture(
                     3,
                     wgpu::ShaderStages::COMPUTE,
-                    if i == 0 { wgpu::TextureFormat::Rgba32Float } else { wgpu::TextureFormat::R32Float },
+                    format,
                     wgpu::StorageTextureAccess::WriteOnly,
                 ),
             ])
         });
         let pipelines = std::array::from_fn(|i| {
-            let device = device.for_recipe();
-            let bind = layouts[i].clone();
-            Deferred::pipeline(move |mode| {
-                let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-                    label: Some("portable Float32 blend"),
-                    source: wgpu::ShaderSource::Wgsl(
-                        include_str!("portable_blend.wgsl")
-                            .replace(
-                                "OUTPUT_FORMAT",
-                                if i == 0 { "rgba32float" } else { "r32float" },
-                            )
-                            .into(),
-                    ),
-                });
-                let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-                    label: Some("portable Float32 blend"),
-                    bind_group_layouts: &[Some(&bind)],
-                    immediate_size: 0,
-                });
-                mode.compute(
-                    &device,
-                    &wgpu::ComputePipelineDescriptor {
-                        label: Some("portable Float32 blend"),
-                        layout: Some(&layout),
-                        module: &shader,
-                        entry_point: Some("blend"),
-                        compilation_options: Default::default(),
-                        cache: None,
-                    },
-                )
-            })
+            let shader = Deferred::wgsl(device, "portable Float32 blend",
+                include_str!("portable_blend.wgsl").replace("OUTPUT_FORMAT", FORMATS[i].1));
+            let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("portable Float32 blend"),
+                bind_group_layouts: &[Some(&layouts[i])],
+                immediate_size: 0,
+            });
+            Deferred::compute(device, "portable Float32 blend", &layout, &shader, "blend")
         });
         Self { layouts, pipelines }
     }
@@ -149,7 +129,6 @@ impl Renderer {
         source: &wgpu::TextureView,
         target: &wgpu::TextureView,
         rect: PixelRect,
-        mode: u32,
     ) {
         let old = self.texture(device, 1, target, target.texture().format());
         let origin = wgpu::Origin3d {
@@ -177,14 +156,6 @@ impl Renderer {
             rect.min_y(),
             rect.width(),
             rect.height(),
-            mode,
-            0,
-            0,
-            0,
-            0,
-            0,
-            0,
-            0,
         ];
         let params = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("portable blend region"),
@@ -262,67 +233,65 @@ mod tests {
             let original: Vec<_> = (0..32)
                 .flat_map(|_| old[..channels].iter().copied())
                 .collect();
-            for mode in 0..2 {
-                let (target, view) = create_target(&device, size, format, "blend test destination");
-                upload(&target, &original);
-                let output = device.create_buffer(&wgpu::BufferDescriptor {
-                    label: Some("blend test readback"),
-                    size: 4 * 256,
-                    usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
-                    mapped_at_creation: false,
-                });
-                let mut encoder = submission::CommandEncoder::new(&device, &Default::default());
-                a.apply(&device, &mut encoder, &src_view, &view, rect, mode);
-                encoder.copy_texture_to_buffer(
-                    target.as_image_copy(),
-                    wgpu::TexelCopyBufferInfo {
-                        buffer: &output,
-                        layout: wgpu::TexelCopyBufferLayout {
-                            offset: 0,
-                            bytes_per_row: Some(256),
-                            rows_per_image: Some(4),
-                        },
+            let (target, view) = create_target(&device, size, format, "blend test destination");
+            upload(&target, &original);
+            let output = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("blend test readback"),
+                size: 4 * 256,
+                usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+                mapped_at_creation: false,
+            });
+            let mut encoder = submission::CommandEncoder::new(&device, &Default::default());
+            a.apply(&device, &mut encoder, &src_view, &view, rect);
+            encoder.copy_texture_to_buffer(
+                target.as_image_copy(),
+                wgpu::TexelCopyBufferInfo {
+                    buffer: &output,
+                    layout: wgpu::TexelCopyBufferLayout {
+                        offset: 0,
+                        bytes_per_row: Some(256),
+                        rows_per_image: Some(4),
                     },
-                    target.size(),
-                );
-                encoder.submit(&queue);
-                let (tx, rx) = std::sync::mpsc::channel();
-                output
-                    .slice(..)
-                    .map_async(wgpu::MapMode::Read, move |result| {
-                        let _ = tx.send(result.map_err(|e| e.to_string()));
-                    });
-                crate::raster::wait_mapping(&device, &rx).unwrap();
-                let bytes = output.slice(..).get_mapped_range().unwrap();
-                for y in 0..4 {
-                    for x in 0..8 {
-                        for c in 0..channels {
-                            let src = source[y * 8 + x];
-                            let expected = if !(1..7).contains(&x) || !(1..3).contains(&y) {
-                                old[c]
-                            } else {
-                                if mode == 0 { src[c] + old[c] * (1. - src[3]) } else { old[c] * (1. - src[3]) }
-                            };
-                            let offset = y * 256 + (x * channels + c) * 4;
-                            let actual =
-                                f32::from_le_bytes(bytes[offset..offset + 4].try_into().unwrap());
-                            assert!(
-                                (actual - expected).abs() <= 1e-6 * expected.abs().max(1.),
-                                "{format:?} mode={mode} ({x},{y},{c}) {actual} != {expected}"
-                            );
-                        }
+                },
+                target.size(),
+            );
+            encoder.submit(&queue);
+            let (tx, rx) = std::sync::mpsc::channel();
+            output
+                .slice(..)
+                .map_async(wgpu::MapMode::Read, move |result| {
+                    let _ = tx.send(result.map_err(|e| e.to_string()));
+                });
+            crate::raster::wait_mapping(&device, &rx).unwrap();
+            let bytes = output.slice(..).get_mapped_range().unwrap();
+            for y in 0..4 {
+                for x in 0..8 {
+                    for c in 0..channels {
+                        let src = source[y * 8 + x];
+                        let expected = if !(1..7).contains(&x) || !(1..3).contains(&y) {
+                            old[c]
+                        } else {
+                            src[c] + old[c] * (1. - src[3])
+                        };
+                        let offset = y * 256 + (x * channels + c) * 4;
+                        let actual =
+                            f32::from_le_bytes(bytes[offset..offset + 4].try_into().unwrap());
+                        assert!(
+                            (actual - expected).abs() <= 1e-6 * expected.abs().max(1.),
+                            "{format:?} ({x},{y},{c}) {actual} != {expected}"
+                        );
                     }
                 }
-                drop(bytes);
-                output.unmap();
-                let first = a.source(&device, &view, wgpu::TextureFormat::Rgba32Float);
-                let second = b.source(&device, &view, wgpu::TextureFormat::Rgba32Float);
-                assert_ne!(
-                    first.texture(),
-                    second.texture(),
-                    "capture scratch must be private"
-                );
             }
+            drop(bytes);
+            output.unmap();
+            let first = a.source(&device, &view, wgpu::TextureFormat::Rgba32Float);
+            let second = b.source(&device, &view, wgpu::TextureFormat::Rgba32Float);
+            assert_ne!(
+                first.texture(),
+                second.texture(),
+                "capture scratch must be private"
+            );
         }
     }
 }
