@@ -151,7 +151,7 @@ fn flat_areas_match_closed_components_exclude_exterior_and_thin_pockets() {
 }
 fn lower_limits(r:&WgpuRasterizer)->WgpuRasterizer {
     let adapter=r.renderer_factory().adapter().clone();let mut limits=rendering_limits(adapter.limits());limits.max_storage_buffer_binding_size=32*1024*1024;
-    let (device,queue)=pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {label:Some("flat areas smaller window"),required_limits:limits,required_features:rendering_features(&adapter),memory_hints:memory_hints(),..Default::default()})).unwrap();
+    let (device,queue)=pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {label:Some("flat areas smaller window"),required_limits:limits,required_features:rendering_features(&adapter),memory_hints:memory_hints(&adapter),..Default::default()})).unwrap();
     let mut renderer=*WgpuRasterizer::from_wgpu_inner(adapter,PipelineDevice::from(device),queue,Initialization::Headless).unwrap();renderer.initialize_native(Default::default()).unwrap();renderer
 }
 #[test]

@@ -47,12 +47,27 @@ fn vulkan_topology(device: &wgpu::Device) -> Option<(Option<u64>, bool)> {
     let instance = hal.shared_instance().raw_instance();
     let (properties, memory) = unsafe { (instance.get_physical_device_properties(hal.raw_physical_device()),
         instance.get_physical_device_memory_properties(hal.raw_physical_device())) };
-    let heap = memory.memory_heaps[..memory.memory_heap_count as usize].iter()
-        .filter(|heap| heap.flags.contains(vk::MemoryHeapFlags::DEVICE_LOCAL)).map(|heap| heap.size).max();
     let unified = properties.device_type == vk::PhysicalDeviceType::INTEGRATED_GPU
         && memory.memory_types[..memory.memory_type_count as usize].iter().any(|kind|
             kind.property_flags.contains(vk::MemoryPropertyFlags::DEVICE_LOCAL | vk::MemoryPropertyFlags::HOST_VISIBLE));
-    Some((heap, unified))
+    Some((largest_local_heap(&memory), unified))
+}
+
+#[cfg(any(target_os = "linux", target_os = "android", target_os = "windows"))]
+fn largest_local_heap(memory: &ash::vk::PhysicalDeviceMemoryProperties) -> Option<u64> {
+    memory.memory_heaps[..memory.memory_heap_count as usize].iter()
+        .filter(|heap| heap.flags.contains(ash::vk::MemoryHeapFlags::DEVICE_LOCAL)).map(|heap| heap.size).max()
+}
+
+#[cfg(any(target_os = "linux", target_os = "android", target_os = "windows"))]
+pub(super) fn card_bytes(adapter: &wgpu::Adapter) -> Option<u64> {
+    if adapter.get_info().device_type != wgpu::DeviceType::DiscreteGpu { return None; }
+    #[cfg(target_os = "windows")]
+    if let Some(hal) = unsafe { adapter.as_hal::<wgpu::hal::api::Dx12>() } {
+        return unsafe { hal.raw_adapter().GetDesc1() }.ok().map(|card| card.DedicatedVideoMemory as u64).filter(|bytes| *bytes != 0);
+    }
+    let hal = unsafe { adapter.as_hal::<wgpu::hal::api::Vulkan>() }?;
+    largest_local_heap(&unsafe { hal.shared_instance().raw_instance().get_physical_device_memory_properties(hal.raw_physical_device()) })
 }
 
 #[cfg(target_os = "windows")]

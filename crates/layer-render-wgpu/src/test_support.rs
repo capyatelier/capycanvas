@@ -1221,7 +1221,7 @@ pub(crate) fn texture_limited_renderer(color: layer_core::color::DocumentColor, 
     let required_limits = wgpu::Limits { max_texture_dimension_2d: reference.device().limits().max_texture_dimension_2d.min(texture), ..reference.device().limits() };
     let (device, queue) = pollster::block_on(reference.adapter.request_device(&wgpu::DeviceDescriptor {
         label: Some("texture limited device"), required_features: reference.device().features(), required_limits,
-        memory_hints: crate::memory_hints(), ..Default::default() })).unwrap();
+        memory_hints: crate::memory_hints(&reference.adapter), ..Default::default() })).unwrap();
     let mut r = *WgpuRasterizer::from_wgpu_inner(reference.adapter.clone(), device.into(), queue, Initialization::Headless).unwrap();
     r.initialize_native(color).unwrap();
     r

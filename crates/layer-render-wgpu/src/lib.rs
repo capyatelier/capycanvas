@@ -475,8 +475,19 @@ pub fn rendering_limits(supported: wgpu::Limits) -> wgpu::Limits {
     limits
 }
 
-pub fn memory_hints() -> wgpu::MemoryHints {
-    wgpu::MemoryHints::Manual { suballocated_device_memory_block_size: (16 << 20)..(16 << 20) }
+const SMALL_CARD_BYTES: u64 = 4 << 30;
+
+pub fn memory_hints(adapter: &wgpu::Adapter) -> wgpu::MemoryHints {
+    #[cfg(any(target_os = "linux", target_os = "android", target_os = "windows"))]
+    let card = display_memory::card_bytes(adapter);
+    #[cfg(not(any(target_os = "linux", target_os = "android", target_os = "windows")))]
+    let card = { let _ = adapter; None };
+    block_hints(card)
+}
+
+fn block_hints(card_bytes: Option<u64>) -> wgpu::MemoryHints {
+    let block = if card_bytes.is_some_and(|bytes| bytes <= SMALL_CARD_BYTES) { 4 << 20 } else { 16 << 20 };
+    wgpu::MemoryHints::Manual { suballocated_device_memory_block_size: block..block }
 }
 
 pub fn panic_message(payload: &(dyn std::any::Any + Send)) -> String {
@@ -1433,7 +1444,7 @@ impl WgpuRasterizer {
                 required_features: (rendering_features(&adapter)
                     | adapter.features() & (wgpu::Features::TIMESTAMP_QUERY | wgpu::Features::TIMESTAMP_QUERY_INSIDE_ENCODERS)) & !omitted,
                 required_limits: limits,
-                memory_hints: memory_hints(),
+                memory_hints: memory_hints(&adapter),
                 ..Default::default()
             })
             .await

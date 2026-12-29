@@ -1611,6 +1611,22 @@ fn a_raster_above_its_grant_sheds_by_the_next_frame_start() {
     drop(other);
 }
 
+#[test]
+fn a_small_card_gives_back_the_space_around_the_pages_that_stay() {
+    let reference=WgpuRasterizer::new_native_headless(Default::default()).unwrap();
+    let kept=|card_bytes:Option<u64>|{
+        let (device,_queue)=pollster::block_on(reference.adapter.request_device(&wgpu::DeviceDescriptor {memory_hints:crate::block_hints(card_bytes),..Default::default()})).unwrap();
+        let mut pages:Vec<_>=(0..64).map(|_|device.create_texture(&wgpu::TextureDescriptor {label:Some("scattered page"),size:wgpu::Extent3d {width:512,height:512,depth_or_array_layers:1},
+            mip_level_count:1,sample_count:1,dimension:wgpu::TextureDimension::D2,format:wgpu::TextureFormat::Rgba8Unorm,usage:wgpu::TextureUsages::TEXTURE_BINDING,view_formats:&[]})).collect();
+        let mut page=0;pages.retain(|_|{page+=1;page%8==1});
+        device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+        device.generate_allocator_report().map(|report|report.total_reserved_bytes)
+    };
+    let (Some(small),Some(large),Some(unknown))=(kept(Some(1<<30)),kept(Some(24<<30)),kept(None)) else {return;};
+    assert!(small<=large*5/8,"a small card kept {} MiB for 8 MiB of pages, a large one {} MiB",small>>20,large>>20);
+    assert_eq!(unknown,large);
+}
+
 fn consecutive_camera_frames_retire_durable_color_after_the_raster_grant_shrinks() {
     let (doc,mut r,data)=durable_color_renderer();
     let extent=[PAGE_SIZE*8;2];
