@@ -46,12 +46,13 @@ fn set(object: &VectorObject, item: ItemId, layout: &dyn TextLayout) -> Result<V
     let refused = || Tried::Refused(story.clone());
     let replaced = replaced_fonts(story, layout.fonts()).ok_or(Tried::LacksFonts)?;
     let area_sources = super::text_balloon::area_sources_for(object, item, frame, text.placement, &text.links, None);
-    let proposal = match super::text_balloon::compose_with_area(layout, &replaced, frame, area_sources.as_ref(), text.placement, 0, false) {
+    let mut frame = frame.clone();
+    let proposal = match super::text_balloon::compose_with_area(layout, &replaced, &mut frame, area_sources.as_ref(), text.placement, 0, false) {
         Outcome::Ready(proposal) => proposal,
         Outcome::NeedAssets(_) => return Err(Tried::LacksFonts),
         Outcome::NeedChoice(_) | Outcome::Cancelled | Outcome::Failed(_) => return Err(refused()),
     };
-    let (frame, placement) = proposal.auto_block.map_or_else(|| ((**frame).clone(), text.placement), |grown| (layer_core::authored::text::Frame { size: Some(grown.new_size), ..(**frame).clone() }, grown.new_placement));
+    let (frame, placement) = proposal.auto_block.map_or_else(|| ((*frame).clone(), text.placement), |grown| (layer_core::authored::text::Frame { size: Some(grown.new_size), ..(*frame).clone() }, grown.new_placement));
     let pictures = proposal.media.iter().map(ProposalMedia::to_image).collect::<Result<Vec<_>, _>>().map_err(|_| refused())?;
     if frame.fit.is_some_and(|f| f.mode == layer_core::authored::text::FitMode::Grow) && !text.links.is_empty() {
         object.grow_balloon_for_text(item, &replaced, &frame, &proposal.result, &pictures, placement, &[]).map_err(|_| refused())

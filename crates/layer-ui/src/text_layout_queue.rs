@@ -134,7 +134,7 @@ impl EditLayoutReply {
 }
 
 impl TextToLayOut {
-    fn run(self, revision: u64, layout: &dyn TextLayout) -> Result<ReadyText, EditLayoutOutcome> {
+    fn run(mut self, revision: u64, layout: &dyn TextLayout) -> Result<ReadyText, EditLayoutOutcome> {
         let unchanged = match self.unchanged.map(|words| words.run(revision, layout)) {
             Some(Err(EditLayoutOutcome::LacksFonts)) => return Err(EditLayoutOutcome::LacksFonts),
             words => words.and_then(Result::ok).map(Box::new),
@@ -143,7 +143,7 @@ impl TextToLayOut {
         let proposal = match super::text_balloon::compose_with_area(
             layout,
             &story,
-            &self.frame,
+            &mut self.frame,
             self.area_sources.as_ref(),
             self.placement,
             revision,

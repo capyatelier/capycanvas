@@ -1977,7 +1977,7 @@ fn balloon_result_matches_live_outline(s: &UiSession<Recorder>, layer: Occurrenc
     let TextState::Editable { story, frame, result: Some(shown_res) } = text.state() else { panic!("{tag}: missing editable balloon text") };
     let area = super::text_balloon::area_sources_for(obj, tid, frame, text.placement, &text.links, None);
     let layout = s.text_layout_ref().unwrap();
-    let layer_text::Outcome::Ready(expected) = super::text_balloon::compose_with_area(&**layout, story, frame, area.as_ref(), text.placement, 0, false) else {
+    let layer_text::Outcome::Ready(expected) = super::text_balloon::compose_with_area(&**layout, story, &mut frame.clone(), area.as_ref(), text.placement, 0, false) else {
         panic!("{tag}: expected layout ready");
     };
     assert_eq!(shown_res.clusters.len(), expected.result.clusters.len(), "{tag}: cluster count mismatch");
@@ -2987,5 +2987,101 @@ fn crop_at_panel_refuses_a_shape_that_misses_a_balloon_and_changes_nothing() {
             assert_eq!(s.state.notice.as_ref().map(|notice| notice.text.as_str()), Some("Move the balloon over this shape first, then crop it."), "{place} {tapped}");
             assert!(object(&s) == before && s.engine.undo_len() == steps, "{place} {tapped}");
         }
+    }
+}
+
+#[test]
+fn a_cropped_balloon_grows_only_while_that_makes_room_for_its_words() {
+    for (covered, words) in [([0.45, 0.45, 0.55, 0.55], "Text object test"), ([-1., -1., 0.25, 0.4], "Hi"), ([-1., -1., 0.85, 2.], "Text object test")] {
+        let mut s = typing_session_sized(2000, 1500);
+        let balloon = balloon_with_words(&mut s, 10, [900., 700.], words);
+        let (layer, item) = (balloon_paths(&s)[0].0, saved_texts(&s)[0].1);
+        invoke(&mut s, CommandId::Move);
+        let object = |s: &UiSession<Recorder>| s.engine.document().scene().vector_layer(layer).unwrap().clone();
+        let size = |s: &UiSession<Recorder>| object(s).path_item(balloon).unwrap().balloon.as_ref().unwrap().bodies[0].scale;
+        let all_fit = |s: &UiSession<Recorder>| { let (_, _, story, result) = &saved_texts(s)[0]; result.consumed.len == story.text.len() as u64 };
+        let [x0, y0, x1, y1] = object(&s).path_item(balloon).unwrap().balloon.as_ref().unwrap().bodies[0].outline().unwrap().0.hull();
+        let [left, top, right, bottom] = covered;
+        let panel = add_path_on_layer(&mut s, layer, closed_rect_subpath([x0 + left * (x1 - x0), y0 + top * (y1 - y0), (right - left) * (x1 - x0), (bottom - top) * (y1 - y0)]));
+        s.select_vector_items(layer, [balloon, panel].into()).unwrap();
+        let before = size(&s);
+        s.dispatch(UiAction::Balloon { action: BalloonAction::CropAtPanel }).unwrap();
+        lay_out(&mut s);
+        assert!(all_fit(&s) || size(&s) == before, "{words} {covered:?}: {before} became {}", size(&s));
+        assert_eq!(all_fit(&s), right - left > 0.2);
+        let cropped = size(&s);
+        for (moved, by) in [(balloon, [400., 30.]), (panel, [-700., 30.])] {
+            let was = object(&s);
+            let after = was.transform_items(&[moved].into(), Affine64([1., 0., 0., 1., by[0], by[1]]), true).unwrap();
+            s.show_moved_object(layer, was, after, super::text_layout_queue::TextEditMode::Commit).unwrap();
+            lay_out(&mut s);
+            assert_eq!(size(&s), cropped, "{words} {covered:?}");
+        }
+        for _ in 0..8 {
+            let before = size(&s);
+            type_more(&mut s, layer, item);
+            assert!(all_fit(&s) || size(&s) == before, "{words} {covered:?}: {before} became {}", size(&s));
+        }
+        assert_eq!(placed_texts(&reopened(&s)), placed_texts(&s));
+        s.edit_text(layer, item, None).unwrap();
+        text(&mut s, TextAction::SelectAll);
+        write(&mut s, words);
+        text(&mut s, TextAction::Done);
+        lay_out(&mut s);
+        assert!(!all_fit(&s) || size(&s) == cropped, "{words} {covered:?}: {cropped} became {}", size(&s));
+        type_more(&mut s, layer, item);
+        s.select_vector_items(layer, [balloon].into()).unwrap();
+        s.dispatch(UiAction::Balloon { action: BalloonAction::RemovePanelCrop }).unwrap();
+        lay_out(&mut s);
+        assert!(all_fit(&s) && size(&s) < 4., "without the crop all words show again: {}", size(&s));
+        type_more(&mut s, layer, item);
+        assert!(all_fit(&s));
+    }
+}
+
+fn type_more(s: &mut UiSession<Recorder>, layer: OccurrenceHandle, item: ItemId) {
+    s.edit_text(layer, item, None).unwrap();
+    write(s, " and more");
+    text(s, TextAction::Done);
+    lay_out(s);
+}
+
+#[test]
+fn a_saved_growth_range_is_kept_with_and_without_a_crop() {
+    let range = Some(layer_core::authored::text::FrameFit { mode: layer_core::authored::text::FitMode::Grow, min_ratio: 1., max_ratio: 3. });
+    for cropped in [false, true] {
+        let mut s = typing_session_sized(2000, 1500);
+        let balloon = balloon_with_words(&mut s, 10, [900., 700.], "Hi");
+        let (layer, item) = (balloon_paths(&s)[0].0, saved_texts(&s)[0].1);
+        invoke(&mut s, CommandId::Move);
+        let object = |s: &UiSession<Recorder>| s.engine.document().scene().vector_layer(layer).unwrap().clone();
+        let look = |s: &UiSession<Recorder>| {
+            let object = object(s);
+            let TextState::Editable { story, frame, result: Some(result) } = object.text_item(item).unwrap().state() else { panic!("editable") };
+            (frame.fit, object.path_item(balloon).unwrap().balloon.as_ref().unwrap().bodies[0].scale, result.consumed.len == story.text.len() as u64)
+        };
+        let saved = object(&s);
+        let TextState::Editable { story, frame, .. } = saved.text_item(item).unwrap().state() else { panic!("editable") };
+        let frame = Arc::new(layer_core::authored::text::Frame { fit: range, ..(**frame).clone() });
+        s.queue_text_edit((layer, item), (**story).clone(), frame, saved.text_item(item).unwrap().placement, super::text_layout_queue::TextEditMode::Commit, false).unwrap();
+        lay_out(&mut s);
+        if cropped {
+            let [x0, y0, x1, y1] = saved.path_item(balloon).unwrap().balloon.as_ref().unwrap().bodies[0].outline().unwrap().0.hull();
+            let panel = add_path_on_layer(&mut s, layer, closed_rect_subpath([x0 - 500., y0 - 500., 500. + 0.25 * (x1 - x0), 500. + 0.4 * (y1 - y0)]));
+            s.select_vector_items(layer, [balloon, panel].into()).unwrap();
+            s.dispatch(UiAction::Balloon { action: BalloonAction::CropAtPanel }).unwrap();
+            lay_out(&mut s);
+        }
+        let mut grown = 0;
+        while look(&s).2 {
+            assert_eq!(look(&s).0, range);
+            assert!(look(&s).1 <= 3.);
+            grown += 1;
+            assert!(grown < 40, "the words fill the balloon");
+            type_more(&mut s, layer, item);
+        }
+        assert!(grown > 1);
+        type_more(&mut s, layer, item);
+        assert_eq!(look(&s), (range, 3., false), "cropped {cropped}");
     }
 }

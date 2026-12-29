@@ -730,18 +730,29 @@ pub(super) fn area_sources_for(
 pub(super) fn compose_with_area(
     layout: &dyn TextLayout,
     story: &Arc<Story>,
-    frame: &Arc<Frame>,
+    frame: &mut Arc<Frame>,
     area_sources: Option<&Arc<AreaSources>>,
     placement: Affine64,
     revision: u64,
     at_once: bool,
 ) -> Outcome {
-    let mut input = ComposeInput::new(story.clone(), frame.clone()).with_placement(placement);
-    input.revision = revision;
-    if let Some(sources) = area_sources {
-        input = input.with_area_sources(sources.clone());
-    }
-    layout.compose(&input, &mut Work::default(), at_once)
+    let compose = |frame: &Arc<Frame>| {
+        let mut input = ComposeInput::new(story.clone(), frame.clone()).with_placement(placement);
+        input.revision = revision;
+        if let Some(sources) = area_sources {
+            input = input.with_area_sources(sources.clone());
+        }
+        layout.compose(&input, &mut Work::default(), at_once)
+    };
+    let with_fit = |frame: &Frame, fit| Arc::new(Frame { fit, ..frame.clone() });
+    let growing = BalloonFitChoice::Grow.frame_fit();
+    if frame.fit.is_some_and(|fit| fit.mode == FitMode::Grow && fit.min_ratio == fit.max_ratio) { *frame = with_fit(frame, growing); }
+    let outcome = compose(frame);
+    let overflows = frame.fit == growing && matches!(&outcome, Outcome::Ready(proposal) if proposal.edit_map.overset.len > 0);
+    let cropped = area_sources.filter(|_| overflows).into_iter().flat_map(|sources| sources.context.linked.values()).filter(|shape| !shape.own_cuts.is_empty());
+    let Some(size) = cropped.filter_map(|shape| Some(shape.body.as_ref()?.scale.max(1.))).reduce(f64::max) else { return outcome };
+    *frame = with_fit(frame, Some(FrameFit { mode: FitMode::Grow, min_ratio: size, max_ratio: size }));
+    compose(frame)
 }
 
 pub(super) fn balloon_handles(path: &PathItem, active_body_key: u64, to_canvas: Affine64) -> Vec<BalloonHandle> {

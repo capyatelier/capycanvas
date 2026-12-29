@@ -222,13 +222,13 @@ fn worker_auto_pair_kern_em(
     let cur_gap = prev_result
         .and_then(|r| worker_pair_cluster_gap(r, pk.left_start, pk.seam_abs, pk.is_rtl))
         .or_else(|| {
-            match super::text_balloon::compose_with_area(layout, &Arc::new(story.clone()), frame, area_sources, placement, 0, false) {
+            match super::text_balloon::compose_with_area(layout, &Arc::new(story.clone()), &mut frame.clone(), area_sources, placement, 0, false) {
                 Outcome::Ready(p) => worker_pair_cluster_gap(&p.result, pk.left_start, pk.seam_abs, pk.is_rtl),
                 _ => None,
             }
         })?;
     let zero_story = story.set_pair_kern(pk.left_start, pk.seam_abs, pk.right_end, Some(layer_core::authored::text::Length::em(0.0))).ok()?;
-    let Outcome::Ready(proposal) = super::text_balloon::compose_with_area(layout, &Arc::new(zero_story), frame, area_sources, placement, 0, false) else { return None };
+    let Outcome::Ready(proposal) = super::text_balloon::compose_with_area(layout, &Arc::new(zero_story), &mut frame.clone(), area_sources, placement, 0, false) else { return None };
     let zero_gap = worker_pair_cluster_gap(&proposal.result, pk.left_start, pk.seam_abs, pk.is_rtl)?;
     let em_size = super::text_letters::char_style_at(story, pk.left_start as usize).size.unwrap_or(16.0).max(1e-6);
     Some((cur_gap - zero_gap) / em_size)
@@ -285,7 +285,7 @@ impl TypedText {
                 self.words.story = Arc::new(kerned);
             }
         }
-        super::text_balloon::compose_with_area(layout, &self.words.story, &self.frame, self.area_sources.as_ref(), self.placement, self.revision, at_once)
+        super::text_balloon::compose_with_area(layout, &self.words.story, &mut self.frame, self.area_sources.as_ref(), self.placement, self.revision, at_once)
     }
     fn laid(self, outcome: Outcome) -> Laid {
         let writing = self.words.story.writing.unwrap_or(WritingMode::HorizontalTb);
