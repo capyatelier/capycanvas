@@ -17,6 +17,7 @@ pub struct StoryClip {
     pub story: Story,
     pub first_complete: bool,
     pub last_complete: bool,
+    pub clipped_treatments: Vec<(u64, bool, bool)>,
 }
 
 pub fn is_combining_mark(ch: char) -> bool {
@@ -646,7 +647,7 @@ impl Story {
         let at_end = end == self.text.len() || (!slice.ends_with('\n') && self.text.as_bytes()[end] == b'\n');
         let first_complete = !slice.is_empty() && at_start && (slice.contains('\n') || at_end);
         let last_complete = !slice.is_empty() && at_end && (slice.contains('\n') || at_start);
-        let (mut next_mark, mut spans) = (1u64, Vec::new());
+        let (mut next_mark, mut spans, mut clipped_treatments) = (1u64, Vec::new(), Vec::new());
         for sp in self.spans.iter() {
             let (s, e) = (sp.range.start as usize, (sp.range.start + sp.range.len) as usize);
             match &sp.body {
@@ -661,10 +662,14 @@ impl Story {
                 }
                 SpanBody::Treatment(t) if s.max(start) < e.min(end) => {
                     let (a, b) = (s.max(start), e.min(end));
+                    let (cut_start, cut_end) = (s < start, e > end);
                     let mut nt = (**t).clone();
-                    if s < start || e > end { nt.replacement = None; }
-                    if e > end { nt.advance = None; }
-                    spans.push(Span { mark: alloc_mark(&mut next_mark)?, range: TextRange::new((a - start) as u64, (b - a) as u64), body: SpanBody::Treatment(Box::new(nt)) });
+                    if cut_start || cut_end { nt.replacement = None; }
+                    if cut_end { nt.advance = None; }
+                    if (cut_start || cut_end) && !treatment_has_effect(&nt) { continue; }
+                    let mark = alloc_mark(&mut next_mark)?;
+                    if cut_start || cut_end { clipped_treatments.push((mark, cut_start, cut_end)); }
+                    spans.push(Span { mark, range: TextRange::new((a - start) as u64, (b - a) as u64), body: SpanBody::Treatment(Box::new(nt)) });
                 }
                 SpanBody::Reading(r) => {
                     let (mut cur, mut ks, mut kept) = (s, None, Vec::new());
@@ -685,7 +690,7 @@ impl Story {
         if slice.starts_with('\n') { para_rows[0].1 = self.typing_style(start, start); }
         if slice.ends_with('\n') && !self.is_empty_line(end) { para_rows[last_p - first_p].1 = self.typing_style(end - 1, end - 1); }
         let story = canonicalize_story(Arc::from(slice), (&self.fonts, &self.chars, &self.paragraphs), &slice_runs(&self.runs, start, end), &para_rows, spans, self.writing, Some(next_mark))?.0;
-        Ok(StoryClip { story, first_complete, last_complete })
+        Ok(StoryClip { story, first_complete, last_complete, clipped_treatments })
     }
 
     pub fn cut_range(&self, start: usize, end: usize) -> Result<(StoryClip, Story), &'static str> {
@@ -694,6 +699,9 @@ impl Story {
 
     pub fn paste_range(&self, start: usize, end: usize, clip: &StoryClip) -> Result<Story, &'static str> {
         check_range(&self.text, start, end)?;
+        if self.copy_range(start, end).ok().as_ref() == Some(clip) {
+            return Ok(self.clone());
+        }
         let new_len = self.text.len() - (end - start) + clip.story.text.len();
         if new_len > MAX_STORY_TEXT { return Err("Story text exceeds 4 MiB admission"); }
 
@@ -740,7 +748,78 @@ impl Story {
 
         let mut next_mark = self.next_mark_seed();
         let mut spans = update_spans_for_replace(&self.spans, &self.text, &new_text, start, end, &clip.story.text, &mut next_mark)?;
-        for sp in clip.story.spans.iter() {
+        let pasted_end = start + clip.story.text.len();
+        let clip_len = clip.story.text.len() as u64;
+        let mut keep_clip_span = vec![true; clip.story.spans.len()];
+        {
+            let mut enclosing_whole: Vec<(&TreatmentSpan, bool)> = Vec::new();
+            let mut enclosing_each: Vec<(&TreatmentSpan, bool)> = Vec::new();
+            for sp in &spans {
+                let (s, e) = (sp.range.start as usize, (sp.range.start + sp.range.len) as usize);
+                if let SpanBody::Treatment(t) = &sp.body && s <= start && e >= pasted_end {
+                    if t.unit == Some(TreatmentUnit::EachLetter) {
+                        enclosing_each.push((t.as_ref(), false));
+                    } else {
+                        enclosing_whole.push((t.as_ref(), false));
+                    }
+                }
+            }
+            let mut other_kept_treatments = 0usize;
+            for (i, sp) in clip.story.spans.iter().enumerate() {
+                let SpanBody::Treatment(ct) = &sp.body else { continue };
+                let clipped = (sp.range.start == 0 && sp.range.len == clip_len)
+                    .then(|| clip.clipped_treatments.iter().find(|&&(m, _, _)| m == sp.mark).copied())
+                    .flatten();
+                if ct.unit != Some(TreatmentUnit::EachLetter) {
+                    if let Some((_, cut_start, cut_end)) = clipped
+                        && let Some(slot) = enclosing_whole.iter_mut().find(|(ht, used)| !*used && treatment_matches_enclosing(ht, ct, cut_start, cut_end))
+                    {
+                        slot.1 = true;
+                        keep_clip_span[i] = false;
+                        continue;
+                    }
+                    other_kept_treatments += 1;
+                } else if clipped.is_none() {
+                    other_kept_treatments += 1;
+                }
+            }
+            if other_kept_treatments == 0 {
+                for (i, sp) in clip.story.spans.iter().enumerate() {
+                    let SpanBody::Treatment(ct) = &sp.body else { continue };
+                    if ct.unit == Some(TreatmentUnit::EachLetter)
+                        && sp.range.start == 0 && sp.range.len == clip_len
+                        && let Some(&(_, cut_start, cut_end)) = clip.clipped_treatments.iter().find(|&&(m, _, _)| m == sp.mark)
+                        && let Some(slot) = enclosing_each.iter_mut().find(|(ht, used)| !*used && treatment_matches_enclosing(ht, ct, cut_start, cut_end))
+                    {
+                        slot.1 = true;
+                        keep_clip_span[i] = false;
+                    }
+                }
+            }
+        }
+        let pasted_treatments: Vec<(usize, usize)> = clip.story.spans.iter().zip(&keep_clip_span).filter_map(|(sp, &keep)| {
+            (keep && matches!(sp.body, SpanBody::Treatment(_))).then_some((
+                start + sp.range.start as usize,
+                start + (sp.range.start + sp.range.len) as usize,
+            ))
+        }).collect();
+        if !pasted_treatments.is_empty() {
+            let mut split_spans = Vec::with_capacity(spans.len() + 2);
+            for sp in spans {
+                let (s, e) = (sp.range.start as usize, (sp.range.start + sp.range.len) as usize);
+                if let SpanBody::Treatment(t) = &sp.body
+                    && t.unit == Some(TreatmentUnit::EachLetter)
+                    && pasted_treatments.iter().any(|&(cs, ce)| cs < e && s < ce)
+                {
+                    push_trimmed_treatment(&mut split_spans, sp.mark, t, (s, e), (start, pasted_end), &mut next_mark)?;
+                } else {
+                    split_spans.push(sp);
+                }
+            }
+            spans = split_spans;
+        }
+        for (sp, &keep) in clip.story.spans.iter().zip(&keep_clip_span) {
+            if !keep { continue; }
             let mut body = sp.body.clone();
             match &mut body {
                 SpanBody::Treatment(t) => if let Some(TreatmentReplacement::Glyph { face, .. }) = &mut t.replacement { *face += fb; },
@@ -1122,6 +1201,13 @@ fn story_total_text_bytes(text: &str, spans: &[Span]) -> usize {
     })
 }
 
+fn treatment_matches_enclosing(host: &TreatmentSpan, clip: &TreatmentSpan, cut_start: bool, cut_end: bool) -> bool {
+    let (mut h, mut c) = (host.clone(), clip.clone());
+    if cut_start || cut_end { h.replacement = None; c.replacement = None; }
+    if cut_end { h.advance = None; c.advance = None; }
+    h == c
+}
+
 fn treatment_has_effect(t: &TreatmentSpan) -> bool {
     t.transform.is_some()
         || t.offset.is_some()
@@ -1356,5 +1442,149 @@ mod letter_span_tests {
         let whole_into_empty = empty_host.paste_range(0, 0, &whole_nl).unwrap();
         assert_eq!(whole_into_empty.paragraphs[whole_into_empty.para_rows[1].0 as usize].alignment, Some(TextAlign::Center));
         assert_eq!(whole_into_empty.chars[whole_into_empty.para_rows[1].1 as usize].size, Some(80.0));
+    }
+
+    #[test]
+    fn pasting_treated_words_into_each_letter_stretch_splits_host_and_keeps_both() {
+        let mut host = plain_story("abcd");
+        host.spans = Box::from([Span {
+            mark: 1,
+            range: TextRange::new(0, 4),
+            body: SpanBody::Treatment(Box::new(TreatmentSpan {
+                unit: Some(TreatmentUnit::EachLetter),
+                opacity: Some(0.5),
+                ..TreatmentSpan::default()
+            })),
+        }]);
+        host.next_mark = Some(2);
+
+        let src_whole = plain_story("XY")
+            .upsert_treatment(TextRange::new(0, 2), |t| t.offset = Some([Length::px(0.0), Length::px(-10.0)]))
+            .unwrap();
+        let clip_whole = src_whole.copy_range(0, 2).unwrap();
+        let pasted = host.paste_range(2, 2, &clip_whole).unwrap();
+        assert_eq!(&*pasted.text, "abXYcd");
+        assert_eq!(pasted.spans.len(), 3);
+        let summary: Vec<_> = pasted.spans.iter().map(|sp| {
+            let SpanBody::Treatment(t) = &sp.body else { panic!("treatment") };
+            (sp.range, t.unit, t.opacity, t.offset)
+        }).collect();
+        assert_eq!(summary, [
+            (TextRange::new(0, 2), Some(TreatmentUnit::EachLetter), Some(0.5), None),
+            (TextRange::new(2, 2), None, None, Some([Length::px(0.0), Length::px(-10.0)])),
+            (TextRange::new(4, 2), Some(TreatmentUnit::EachLetter), Some(0.5), None),
+        ]);
+        assert_eq!(pasted.spans[0].mark, 1);
+        assert!(pasted.canonical_encode().is_ok());
+
+        let mut src_each = plain_story("Z");
+        src_each.spans = Box::from([Span {
+            mark: 1,
+            range: TextRange::new(0, 1),
+            body: SpanBody::Treatment(Box::new(TreatmentSpan {
+                unit: Some(TreatmentUnit::EachLetter),
+                order: Some(3),
+                ..TreatmentSpan::default()
+            })),
+        }]);
+        src_each.next_mark = Some(2);
+        let clip_each = src_each.copy_range(0, 1).unwrap();
+        let pasted_each = host.paste_range(1, 3, &clip_each).unwrap();
+        assert_eq!(&*pasted_each.text, "aZd");
+        assert_eq!(pasted_each.spans.len(), 3);
+        assert_eq!(pasted_each.spans[1].range, TextRange::new(1, 1));
+        assert!(pasted_each.canonical_encode().is_ok());
+
+        let mut abc = plain_story("ABC")
+            .upsert_treatment(TextRange::new(0, 3), |t| t.offset = Some([Length::px(10.0), Length::px(0.0)]))
+            .unwrap();
+        for _ in 0..70 {
+            let clip = abc.copy_range(1, 2).unwrap();
+            let next = abc.paste_range(1, 2, &clip).unwrap();
+            assert_eq!(next, abc);
+            abc = next;
+        }
+        assert_eq!(abc.spans.len(), 1);
+
+        let ab_turn = plain_story("AB")
+            .upsert_treatment(TextRange::new(0, 2), |t| {
+                t.pivot = Some(TreatmentPivot { anchor: PivotAnchor::Center, inline: Length::px(0.0), descent: Length::px(0.0) });
+                t.transform = Some(TreatmentTransform { scale_inline: 1.0, scale_descent: 1.0, shear: 0.0, turn: std::f64::consts::PI });
+            })
+            .unwrap();
+        let b_edge = ab_turn.copy_range(1, 2).unwrap();
+        assert_eq!(ab_turn.paste_range(1, 2, &b_edge).unwrap(), ab_turn);
+
+        let with_inner = plain_story("ABC")
+            .upsert_treatment(TextRange::new(0, 3), |t| t.offset = Some([Length::px(10.0), Length::px(0.0)]))
+            .unwrap()
+            .upsert_treatment(TextRange::new(1, 1), |t| {
+                t.offset = Some([Length::px(10.0), Length::px(0.0)]);
+                t.advance = Some(Length::px(5.0));
+            })
+            .unwrap();
+        let b_clip = with_inner.copy_range(1, 2).unwrap();
+        assert_eq!(with_inner.paste_range(1, 2, &b_clip).unwrap(), with_inner);
+        let inserted = with_inner.paste_range(2, 2, &b_clip).unwrap();
+        assert_eq!(&*inserted.text, "ABBC");
+        assert_eq!(inserted.spans.len(), 3);
+        let SpanBody::Treatment(new_b) = &inserted.spans[2].body else { panic!("treatment") };
+        assert_eq!((inserted.spans[2].range, new_b.offset, new_b.advance), (TextRange::new(2, 1), Some([Length::px(10.0), Length::px(0.0)]), Some(Length::px(5.0))));
+
+        let mut nested_op = plain_story("ABC");
+        let half = TreatmentSpan { opacity: Some(0.5), ..TreatmentSpan::default() };
+        nested_op.spans = Box::from([
+            Span { mark: 1, range: TextRange::new(0, 3), body: SpanBody::Treatment(Box::new(half.clone())) },
+            Span { mark: 2, range: TextRange::new(1, 1), body: SpanBody::Treatment(Box::new(half.clone())) },
+        ]);
+        nested_op.next_mark = Some(3);
+        let op_clip = nested_op.copy_range(1, 2).unwrap();
+        assert_eq!(nested_op.paste_range(1, 2, &op_clip).unwrap(), nested_op);
+        let op_elsewhere = nested_op.paste_range(2, 2, &op_clip).unwrap();
+        assert_eq!(op_elsewhere.spans.len(), 3);
+
+        let mut dup_outer = plain_story("ABC");
+        dup_outer.spans = Box::from([
+            Span { mark: 1, range: TextRange::new(0, 3), body: SpanBody::Treatment(Box::new(half.clone())) },
+            Span { mark: 2, range: TextRange::new(0, 3), body: SpanBody::Treatment(Box::new(half.clone())) },
+        ]);
+        dup_outer.next_mark = Some(3);
+        let dup_clip = dup_outer.copy_range(1, 2).unwrap();
+        let single_outer = plain_story("XYZ")
+            .upsert_treatment(TextRange::new(0, 3), |t| t.opacity = Some(0.5))
+            .unwrap();
+        let into_single = single_outer.paste_range(1, 2, &dup_clip).unwrap();
+        assert_eq!(into_single.spans.len(), 2);
+        let into_dup = dup_outer.paste_range(2, 2, &dup_clip).unwrap();
+        assert_eq!(into_dup.spans.len(), 2);
+
+        let mut host_turn = plain_story("AB");
+        let each_turn = TreatmentSpan {
+            unit: Some(TreatmentUnit::EachLetter),
+            transform: Some(TreatmentTransform { scale_inline: 1.0, scale_descent: 1.0, shear: 0.0, turn: 30f64.to_radians() }),
+            ..TreatmentSpan::default()
+        };
+        host_turn.spans = Box::from([Span { mark: 1, range: TextRange::new(0, 2), body: SpanBody::Treatment(Box::new(each_turn.clone())) }]);
+        host_turn.next_mark = Some(2);
+        let mut src_both = plain_story("XY");
+        src_both.spans = Box::from([
+            Span { mark: 1, range: TextRange::new(0, 2), body: SpanBody::Treatment(Box::new(TreatmentSpan {
+                offset: Some([Length::px(10.0), Length::px(0.0)]),
+                ..TreatmentSpan::default()
+            })) },
+            Span { mark: 2, range: TextRange::new(0, 2), body: SpanBody::Treatment(Box::new(each_turn.clone())) },
+        ]);
+        src_both.next_mark = Some(3);
+        let clip_x = src_both.copy_range(0, 1).unwrap();
+        let pasted_x = host_turn.paste_range(1, 1, &clip_x).unwrap();
+        assert_eq!(&*pasted_x.text, "AXB");
+        assert_eq!(pasted_x.spans.len(), 4);
+        assert!(pasted_x.spans.iter().any(|sp| sp.range == TextRange::new(1, 1)
+            && matches!(&sp.body, SpanBody::Treatment(t) if t.unit == Some(TreatmentUnit::EachLetter) && t.transform == each_turn.transform)));
+        assert!(pasted_x.canonical_encode().is_ok());
+
+        let moved_b = plain_story("B").upsert_treatment(TextRange::new(0, 1), |t| t.offset = Some([Length::px(10.0), Length::px(0.0)])).unwrap();
+        let moved_group = plain_story("XZ").upsert_treatment(TextRange::new(0, 2), |t| t.offset = Some([Length::px(10.0), Length::px(0.0)])).unwrap();
+        assert_eq!(moved_group.paste_range(1, 1, &moved_b.copy_range(0, 1).unwrap()).unwrap().spans.len(), 2);
     }
 }

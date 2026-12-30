@@ -768,7 +768,8 @@ fn story_span_rows_s7_0_through_s7_4_and_mark_counter() {
         Some(2),
     );
     let pasted_conflict = s_each.paste_range(2, 2, &t_clip_head).unwrap();
-    assert_eq!(pasted_conflict.spans.len(), 1);
+    assert_eq!(pasted_conflict.spans.len(), 3);
+    assert_eq!(pasted_conflict.spans.iter().map(|sp| sp.range).collect::<Vec<_>>(), [TextRange::new(0, 2), TextRange::new(2, 2), TextRange::new(4, 2)]);
     roundtrip_story(&pasted_conflict);
 
     let s_pen = make_story(
