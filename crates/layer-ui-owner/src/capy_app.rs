@@ -5307,7 +5307,6 @@ mod tests {
             },
             target: layer_ui::gallery::GalleryFlightTarget::Card(key),
             phase: layer_ui::gallery::GalleryFlightPhase::Adopted,
-            presented: None,
             whole: None,
             capture_pending: false,
             canvas_size: Some([1920, 1080]),

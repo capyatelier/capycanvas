@@ -2125,7 +2125,6 @@ fn transition_hero_targets_full_visible_window_extent_without_exterior_strips() 
     assert!(backdrop.list.commands.iter().all(|cmd| !matches!(cmd, DrawCmd::Image { .. })), "backdrop draws surround only");
 
     let images = TransitionHeroImages {
-        presented: None,
         whole: Some(77),
         canvas_bounds: Some(bounds),
         progress: 0.0,
@@ -2150,8 +2149,7 @@ fn transition_hero_targets_full_visible_window_extent_without_exterior_strips() 
     assert_eq!(rot_bounds.paper_rect, None);
     assert_eq!(rot_bounds.clip_rect, vp_rect);
     let rot_images = TransitionHeroImages {
-        presented: Some((88, [0.0, 0.0, 1.0, 1.0])),
-        whole: None,
+        whole: Some(88),
         canvas_bounds: Some(rot_bounds),
         progress: 0.0,
         doc_aspect: None,

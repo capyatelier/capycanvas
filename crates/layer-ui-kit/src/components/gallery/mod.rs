@@ -1096,18 +1096,13 @@ pub struct CanvasHeroBounds {
     pub rotated_paper: Option<(Rect, f32)>,
 }
 impl CanvasHeroBounds {
-    pub fn hero_pose(self, has_presented: bool) -> ctk::HeroPose {
-        if has_presented {
-            ctk::HeroPose::from(self.clip_rect)
-        } else {
-            self.rotated_paper.map_or(ctk::HeroPose::from(self.clip_rect), |(r, d)| ctk::HeroPose::new(r, d))
-        }
+    pub fn hero_pose(self) -> ctk::HeroPose {
+        self.rotated_paper.map_or(ctk::HeroPose::from(self.clip_rect), |(r, d)| ctk::HeroPose::new(r, d))
     }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct TransitionHeroImages {
-    pub presented: Option<(u64, [f32; 4])>,
     pub whole: Option<u64>,
     pub canvas_bounds: Option<CanvasHeroBounds>,
     pub progress: f32,
@@ -1249,75 +1244,10 @@ fn aspect_cover_rect(bounds: Rect, aspect: Option<f32>) -> Rect {
     Rect::new(bounds.x + (bounds.width - w) * 0.5, bounds.y + (bounds.height - h) * 0.5, w, h)
 }
 
-#[derive(Clone, Copy)]
-struct TransitionImageDraw {
-    texture: u64,
-    rect: Rect,
-    uv: [f32; 4],
-    alpha: f32,
-}
-
-fn resolve_transition_draws(hero_rect: Rect, images: TransitionHeroImages) -> [Option<TransitionImageDraw>; 2] {
-    let progress = images.progress.clamp(0.0, 1.0);
-    if let Some(bounds) = images.canvas_bounds
-        && let Some(paper_start) = bounds.paper_rect
-    {
-        let whole_rect = zoom_out_whole_rect(paper_start, bounds.clip_rect, hero_rect, progress);
-        let draw = if let Some(whole_tex) = images.whole {
-            (!whole_rect.is_empty()).then_some(TransitionImageDraw {
-                texture: whole_tex,
-                rect: whole_rect,
-                uv: [0.0, 0.0, 1.0, 1.0],
-                alpha: 1.0,
-            })
-        } else if let Some((presented_tex, [x0, y0, x1, y1])) = images.presented {
-            let image_rect = Rect::new(
-                whole_rect.x + x0 * whole_rect.width,
-                whole_rect.y + y0 * whole_rect.height,
-                (x1 - x0).max(0.0) * whole_rect.width,
-                (y1 - y0).max(0.0) * whole_rect.height,
-            );
-            (!image_rect.is_empty()).then_some(TransitionImageDraw {
-                texture: presented_tex,
-                rect: image_rect,
-                uv: [0.0, 0.0, 1.0, 1.0],
-                alpha: 1.0,
-            })
-        } else {
-            None
-        };
-        return [draw, None];
-    }
-
-    let presented_alpha = presented_hero_alpha(images.whole.is_some(), progress);
-    let whole_draw = images.whole.map(|whole_tex| TransitionImageDraw {
-        texture: whole_tex,
-        rect: aspect_cover_rect(hero_rect, images.doc_aspect),
-        uv: [0.0, 0.0, 1.0, 1.0],
-        alpha: 1.0,
-    });
-    let presented_draw = images.presented.filter(|_| presented_alpha > 0.0).map(|(tex, _)| {
-        TransitionImageDraw {
-            texture: tex,
-            rect: hero_rect,
-            uv: [0.0, 0.0, 1.0, 1.0],
-            alpha: presented_alpha,
-        }
-    });
-    [whole_draw, presented_draw]
-}
-
-pub fn presented_hero_alpha(has_whole: bool, progress: f32) -> f32 {
-    if has_whole { (1.0 - progress / 0.65).clamp(0.0, 1.0) } else { 1.0 }
-}
-
-fn paint_transition_draws<T, O>(ctx: &mut PaintCtx<'_, T, O>, draws: &[Option<TransitionImageDraw>; 2]) {
-    for draw in draws.iter().flatten() {
-        if !draw.rect.is_empty() && draw.alpha > 0.0 {
-            ctx.declare(draw.rect)
-                .image(draw.texture, draw.uv, ctk_scene::Color::WHITE.with_alpha(draw.alpha))
-                .finish();
-        }
+fn transition_picture_rect(hero_rect: Rect, images: TransitionHeroImages) -> Rect {
+    match images.canvas_bounds.and_then(|bounds| Some((bounds.paper_rect?, bounds.clip_rect))) {
+        Some((paper, clip)) => zoom_out_whole_rect(paper, clip, hero_rect, images.progress.clamp(0.0, 1.0)),
+        None => aspect_cover_rect(hero_rect, images.doc_aspect),
     }
 }
 
@@ -1335,7 +1265,7 @@ pub fn paint_transition_hero<T, O>(
         return;
     }
     let radii = Radii::uniform(radius.max(0.0));
-    if images.presented.is_none() && pose.degrees.abs() > 1.0e-3 {
+    if pose.degrees.abs() > 1.0e-3 {
         for (tex, tint) in [backing.map(|c| (ctk_scene::WHITE_TEXTURE, c)), images.whole.map(|t| (t, ctk_scene::Color::WHITE))].into_iter().flatten() {
             ctx.declare(rect).radii(radii).atlas_rotation(pose.degrees).image(tex, [0.0, 0.0, 1.0, 1.0], tint).finish();
         }
@@ -1347,10 +1277,10 @@ pub fn paint_transition_hero<T, O>(
             .fill(backing)
             .finish();
     }
-    let draws = resolve_transition_draws(rect, images);
-    if draws[0].is_some() || draws[1].is_some() {
+    let picture = transition_picture_rect(rect, images);
+    if let Some(whole) = images.whole && !picture.is_empty() {
         ctx.with_clip(rect, radii, |ctx| {
-            paint_transition_draws(ctx, &draws);
+            ctx.declare(picture).image(whole, [0.0, 0.0, 1.0, 1.0], ctk_scene::Color::WHITE).finish();
         });
     }
 }

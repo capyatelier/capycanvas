@@ -133,183 +133,6 @@ struct RetainedImage {
     current: bool,
 }
 
-#[derive(Clone, Debug)]
-pub struct PresentedCanvasFrame {
-    pub document: layer_core::PortableId,
-    pub texture: wgpu::Texture,
-    pub view: ViewState,
-    pub document_extent: [u32; 2],
-    pub quarter_turns: u32,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct PaperCopyRegion {
-    pub origin: [u32; 2],
-    pub extent: [u32; 2],
-    pub placement: [f32; 4],
-    pub matches_document: bool,
-}
-
-#[derive(Clone, Debug)]
-pub struct PresentedPaperCopy {
-    pub texture: wgpu::Texture,
-    pub placement: [f32; 4],
-    pub matches_document: bool,
-}
-
-pub fn presented_paper_copy_region(
-    texture_extent: [u32; 2],
-    view: ViewState,
-    document_extent: [u32; 2],
-    quarter_turns: u32,
-) -> Option<PaperCopyRegion> {
-    let [tex_w, tex_h] = texture_extent;
-    let [doc_w, doc_h] = document_extent;
-    if quarter_turns != 0 || tex_w == 0 || tex_h == 0 || doc_w == 0 || doc_h == 0 {
-        return None;
-    }
-    let [a, b, c, d, tx, ty] = view.document_to_surface;
-    if ![a, b, c, d, tx, ty].into_iter().all(f32::is_finite) {
-        return None;
-    }
-    let det = a * d - b * c;
-    if !det.is_finite() || det.abs() < 1.0e-8 {
-        return None;
-    }
-    let upright_unflipped = a > 1.0e-4 && d > 1.0e-4 && b.abs() <= 1.0e-3 && c.abs() <= 1.0e-3;
-    if upright_unflipped {
-        let paper_x0 = tx;
-        let paper_y0 = ty;
-        let paper_x1 = tx + a * doc_w as f32;
-        let paper_y1 = ty + d * doc_h as f32;
-        let paper_w = paper_x1 - paper_x0;
-        let paper_h = paper_y1 - paper_y0;
-        if paper_w < 1.0 || paper_h < 1.0 {
-            return None;
-        }
-        let vis_x0 = (paper_x0.ceil() as i64).clamp(0, tex_w as i64) as u32;
-        let vis_y0 = (paper_y0.ceil() as i64).clamp(0, tex_h as i64) as u32;
-        let vis_x1 = (paper_x1.floor() as i64).clamp(0, tex_w as i64) as u32;
-        let vis_y1 = (paper_y1.floor() as i64).clamp(0, tex_h as i64) as u32;
-        if vis_x1 <= vis_x0 || vis_y1 <= vis_y0 {
-            return None;
-        }
-        let fully_visible = paper_x0 >= -0.5
-            && paper_y0 >= -0.5
-            && paper_x1 <= tex_w as f32 + 0.5
-            && paper_y1 <= tex_h as f32 + 0.5;
-        let placement = if fully_visible {
-            [0.0, 0.0, 1.0, 1.0]
-        } else {
-            let u0 = ((vis_x0 as f32 - paper_x0) / paper_w).clamp(0.0, 1.0);
-            let v0 = ((vis_y0 as f32 - paper_y0) / paper_h).clamp(0.0, 1.0);
-            let u1 = ((vis_x1 as f32 - paper_x0) / paper_w).clamp(0.0, 1.0);
-            let v1 = ((vis_y1 as f32 - paper_y0) / paper_h).clamp(0.0, 1.0);
-            if u1 <= u0 || v1 <= v0 {
-                return None;
-            }
-            [u0, v0, u1, v1]
-        };
-        return Some(PaperCopyRegion {
-            origin: [vis_x0, vis_y0],
-            extent: [vis_x1 - vis_x0, vis_y1 - vis_y0],
-            placement,
-            matches_document: fully_visible,
-        });
-    }
-
-    let w = doc_w as f32;
-    let h = doc_h as f32;
-    let corners = [
-        [tx, ty],
-        [tx + a * w, ty + b * w],
-        [tx + c * h, ty + d * h],
-        [tx + a * w + c * h, ty + b * w + d * h],
-    ];
-    let min_x = corners.iter().map(|p| p[0]).fold(f32::INFINITY, f32::min);
-    let min_y = corners.iter().map(|p| p[1]).fold(f32::INFINITY, f32::min);
-    let max_x = corners.iter().map(|p| p[0]).fold(f32::NEG_INFINITY, f32::max);
-    let max_y = corners.iter().map(|p| p[1]).fold(f32::NEG_INFINITY, f32::max);
-    if max_x - min_x < 1.0 || max_y - min_y < 1.0 {
-        return None;
-    }
-    let vis_x0 = (min_x.floor() as i64).clamp(0, tex_w as i64) as u32;
-    let vis_y0 = (min_y.floor() as i64).clamp(0, tex_h as i64) as u32;
-    let vis_x1 = (max_x.ceil() as i64).clamp(0, tex_w as i64) as u32;
-    let vis_y1 = (max_y.ceil() as i64).clamp(0, tex_h as i64) as u32;
-    if vis_x1 <= vis_x0 || vis_y1 <= vis_y0 {
-        return None;
-    }
-    Some(PaperCopyRegion {
-        origin: [vis_x0, vis_y0],
-        extent: [vis_x1 - vis_x0, vis_y1 - vis_y0],
-        placement: [0.0, 0.0, 1.0, 1.0],
-        matches_document: false,
-    })
-}
-
-pub fn copy_presented_paper(
-    device: &wgpu::Device,
-    queue: &wgpu::Queue,
-    frame: &PresentedCanvasFrame,
-) -> Option<PresentedPaperCopy> {
-    let size = frame.texture.size();
-    let region = presented_paper_copy_region(
-        [size.width, size.height],
-        frame.view,
-        frame.document_extent,
-        frame.quarter_turns,
-    )?;
-    let copy = device.create_texture(&wgpu::TextureDescriptor {
-        label: Some("presented paper hero copy"),
-        size: wgpu::Extent3d {
-            width: region.extent[0],
-            height: region.extent[1],
-            depth_or_array_layers: 1,
-        },
-        mip_level_count: 1,
-        sample_count: 1,
-        dimension: wgpu::TextureDimension::D2,
-        format: frame.texture.format(),
-        usage: wgpu::TextureUsages::COPY_DST
-            | wgpu::TextureUsages::COPY_SRC
-            | wgpu::TextureUsages::TEXTURE_BINDING,
-        view_formats: &[],
-    });
-    let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-        label: Some("presented paper hero copy"),
-    });
-    encoder.copy_texture_to_texture(
-        wgpu::TexelCopyTextureInfo {
-            texture: &frame.texture,
-            mip_level: 0,
-            origin: wgpu::Origin3d {
-                x: region.origin[0],
-                y: region.origin[1],
-                z: 0,
-            },
-            aspect: wgpu::TextureAspect::All,
-        },
-        wgpu::TexelCopyTextureInfo {
-            texture: &copy,
-            mip_level: 0,
-            origin: wgpu::Origin3d::ZERO,
-            aspect: wgpu::TextureAspect::All,
-        },
-        wgpu::Extent3d {
-            width: region.extent[0],
-            height: region.extent[1],
-            depth_or_array_layers: 1,
-        },
-    );
-    queue.submit([encoder.finish()]);
-    Some(PresentedPaperCopy {
-        texture: copy,
-        placement: region.placement,
-        matches_document: region.matches_document,
-    })
-}
-
 pub(super) struct Recipes {
     pipeline: crate::Deferred<wgpu::RenderPipeline>,
     surround: crate::Deferred<wgpu::RenderPipeline>,
@@ -392,7 +215,6 @@ struct PendingPresentCommit {
     fade: layer_render::CanvasFade,
     overview_buffer: Option<wgpu::Buffer>,
     drawing: crate::DrawingPresentation,
-    scene_preview: bool,
     selection_overlay: Option<layer_render::SelectionOverlay>,
     variant: (bool, bool),
     fill_reveal: Option<layer_render::FillReveal>,
@@ -472,7 +294,6 @@ pub struct ViewportPresenter {
     history: crate::present_damage::Retained,
     presented_view: Option<(ViewState, [f32; 4], u32, f32)>,
     presented_drawing: Option<crate::DrawingPresentation>,
-    presented_scene_preview: bool,
     last_artwork_pipeline: Option<wgpu::RenderPipeline>,
     committed_bind_group: Option<wgpu::BindGroup>,
     committed_camera_data: Option<[f32; CAMERA_FLOATS]>,
@@ -1555,7 +1376,6 @@ impl ViewportPresenter {
             retained_image: None,
             history: Default::default(),
             presented_drawing: None,
-            presented_scene_preview: false,
             last_artwork_pipeline: None,
             committed_bind_group: None,
             committed_camera_data: None,
@@ -1920,7 +1740,6 @@ impl ViewportPresenter {
         self.held_fade_started_ns = commit.started_ns;
         self.presented_overview_buffer = commit.overview_buffer;
         self.presented_drawing = Some(commit.drawing);
-        self.presented_scene_preview = commit.scene_preview;
         self.presented_selection_overlay = commit.selection_overlay;
         self.presented_variant = Some(commit.variant);
         if !commit.overview_only {
@@ -2473,27 +2292,6 @@ impl ViewportPresenter {
             ((width as f64 * scale).round() as u32).clamp(1, max_side),
             ((height as f64 * scale).round() as u32).clamp(1, max_side),
         ])
-    }
-
-    pub fn presented_canvas_frame(&self) -> Option<PresentedCanvasFrame> {
-        if self.presented_scene_preview
-            || !matches!(
-            self.format,
-            wgpu::TextureFormat::Rgba8Unorm | wgpu::TextureFormat::Bgra8Unorm
-        ) || !self.presented_drawing.is_some_and(|d| d.showing)
-        {
-            return None;
-        }
-        let retained = self.retained_image.as_ref().filter(|image| image.current)?;
-        let (view, _, quarter_turns, _) = self.presented_view?;
-        let (_, document) = self.presented_drawing?.document?;
-        Some(PresentedCanvasFrame {
-            document,
-            texture: retained.texture.clone(),
-            view,
-            document_extent: self.document_extent,
-            quarter_turns,
-        })
     }
 
     pub fn warm_document_capture(&mut self, renderer: &WgpuRasterizer) {
@@ -4035,7 +3833,6 @@ impl ViewportPresenter {
             fade,
             overview_buffer: self.overview_buffer.clone(),
             drawing: if overview_only { renderer.presentation } else { main_presentation },
-            scene_preview: renderer.artwork_frame.as_ref().is_some_and(|frame| frame.scene_preview),
             selection_overlay: renderer.selection_overlay,
             variant: (stand_in, lit),
             fill_reveal: renderer.fill_reveal,
@@ -5006,25 +4803,6 @@ mod tests {
         live.present(&renderer, &viewport_view, zoomed_out, [0.1, 0.1, 0.1, 1.0]).unwrap();
         live.present(&renderer, &viewport_view, zoomed_out, [0.1, 0.1, 0.1, 1.0]).unwrap();
 
-        let presented = live
-            .presented_canvas_frame()
-            .expect("retained frame available after partial present");
-        assert_eq!(presented.document, document.scene().artwork().id);
-        let copied = copy_presented_paper(renderer.device(), renderer.queue(), &presented)
-            .expect("presented paper copy");
-        assert!(copied.matches_document);
-        assert_eq!([copied.texture.width(), copied.texture.height()], [120, 80]);
-        assert_eq!(copied.placement, [0.0, 0.0, 1.0, 1.0]);
-        let copied_pixels = crate::layer_tests::page_bytes(&renderer, &copied.texture);
-        for [x, y] in [[0, 0], [119, 0], [0, 79], [119, 79], [60, 40]] {
-            let offset = ((y * 120 + x) * 4) as usize;
-            let px = &copied_pixels[offset..offset + 4];
-            assert!(
-                px[0] > 240 && px[1] > 240 && px[2] > 240 && px[3] == 255,
-                "copied paper corner/center pixel ({x},{y}) must be paper, not surround: {px:?}"
-            );
-        }
-
         let immediate = live
             .capture_document_immediate(&renderer, 90)
             .expect("immediate document capture texture");
@@ -5061,76 +4839,6 @@ mod tests {
                 "corner/center pixel ({x},{y}) must be paper, not surround: {px:?}"
             );
         }
-    }
-
-    #[test]
-    fn presented_paper_copy_region_clips_partly_off_screen_paper() {
-        let centered = presented_paper_copy_region(
-            [1440, 900],
-            ViewState {
-                width_px: 1440,
-                height_px: 900,
-                document_to_surface: [0.5, 0.0, 0.0, 0.5, 320.0, 150.0],
-            },
-            [1600, 1200],
-            0,
-        )
-        .expect("centered paper");
-        assert_eq!(centered.origin, [320, 150]);
-        assert_eq!(centered.extent, [800, 600]);
-        assert_eq!(centered.placement, [0.0, 0.0, 1.0, 1.0]);
-        assert!(centered.matches_document);
-
-        let panned = presented_paper_copy_region(
-            [1000, 800],
-            ViewState {
-                width_px: 1000,
-                height_px: 800,
-                document_to_surface: [1.0, 0.0, 0.0, 1.0, -250.0, 100.0],
-            },
-            [1000, 800],
-            0,
-        )
-        .expect("partly off-screen paper");
-        assert_eq!(panned.origin, [0, 100]);
-        assert_eq!(panned.extent, [750, 700]);
-        assert!(!panned.matches_document);
-        assert!((panned.placement[0] - 0.25).abs() < 1e-4);
-        assert!((panned.placement[1] - 0.0).abs() < 1e-4);
-        assert!((panned.placement[2] - 1.0).abs() < 1e-4);
-        assert!((panned.placement[3] - 0.875).abs() < 1e-4);
-
-        let rotated = presented_paper_copy_region(
-            [1000, 800],
-            ViewState {
-                width_px: 1000,
-                height_px: 800,
-                document_to_surface: [0.0, 1.0, -1.0, 0.0, 500.0, 100.0],
-            },
-            [400, 300],
-            0,
-        )
-        .expect("rotated paper copy");
-        assert_eq!(rotated.origin, [200, 100]);
-        assert_eq!(rotated.extent, [300, 400]);
-        assert_eq!(rotated.placement, [0.0, 0.0, 1.0, 1.0]);
-        assert!(!rotated.matches_document);
-
-        let flipped = presented_paper_copy_region(
-            [1000, 800],
-            ViewState {
-                width_px: 1000,
-                height_px: 800,
-                document_to_surface: [-1.0, 0.0, 0.0, 1.0, 700.0, 100.0],
-            },
-            [400, 300],
-            0,
-        )
-        .expect("flipped paper copy");
-        assert_eq!(flipped.origin, [300, 100]);
-        assert_eq!(flipped.extent, [400, 300]);
-        assert_eq!(flipped.placement, [0.0, 0.0, 1.0, 1.0]);
-        assert!(!flipped.matches_document);
     }
 
     #[test]
@@ -5183,16 +4891,6 @@ mod tests {
         );
         live.present(&renderer, &viewport_view, zoomed_view, [0.1, 0.1, 0.1, 1.0]).unwrap();
         live.present(&renderer, &viewport_view, zoomed_view, [0.1, 0.1, 0.1, 1.0]).unwrap();
-
-        let presented = live.presented_canvas_frame().expect("retained zoomed frame");
-        let copy = copy_presented_paper(renderer.device(), renderer.queue(), &presented)
-            .expect("presented zoomed copy");
-        assert!(!copy.matches_document);
-        assert_eq!([copy.texture.width(), copy.texture.height()], [320, 240]);
-        assert!((copy.placement[0] - 984.0 / 2048.0).abs() < 2e-3);
-        assert!((copy.placement[1] - 738.0 / 1536.0).abs() < 2e-3);
-        assert!((copy.placement[2] - 1064.0 / 2048.0).abs() < 2e-3);
-        assert!((copy.placement[3] - 798.0 / 1536.0).abs() < 2e-3);
 
         assert!(
             live.capture_document_immediate(&renderer, 512).is_none(),
@@ -5248,7 +4946,7 @@ mod tests {
         same_presenter.present(&r, &target, view, surround).unwrap();
         same_presenter.present(&r, &target, view, surround).unwrap();
         assert_eq!(&crate::layer_tests::page_bytes(&r, &tex)[..4], &[255, 0, 0, 255]);
-        assert_eq!(same_presenter.presented_canvas_frame().unwrap().document, doc_a.scene().artwork().id);
+        assert_eq!(same_presenter.committed_main_document().unwrap().1, doc_a.scene().artwork().id);
 
         let held_a = same_presenter.capture_held(r.device(), r.queue()).unwrap();
         assert_eq!(held_a.document, Some(doc_a.scene().artwork().id));
@@ -5258,7 +4956,7 @@ mod tests {
         same_presenter.present(&r, &target, view, surround).unwrap();
         assert_eq!(&crate::layer_tests::page_bytes(&r, &tex)[..4], &[255, 0, 0, 255]);
         assert!(same_presenter.held.is_some());
-        assert!(same_presenter.presented_canvas_frame().is_none());
+        assert!(same_presenter.committed_main_document().is_none());
 
         let mut switched_presenter = ViewportPresenter::for_renderer(&r, format);
         switched_presenter.set_target_retention(TargetRetention::Copied);
@@ -5276,13 +4974,13 @@ mod tests {
         same_presenter.present(&r, &target, view, surround).unwrap();
         assert_eq!(&crate::layer_tests::page_bytes(&r, &tex)[..4], &[0, 0, 255, 255]);
         assert!(same_presenter.held.is_none());
-        assert_eq!(same_presenter.presented_canvas_frame().unwrap().document, doc_b.scene().artwork().id);
+        assert_eq!(same_presenter.committed_main_document().unwrap().1, doc_b.scene().artwork().id);
 
         switched_presenter.present(&r, &target2, view, surround).unwrap();
         switched_presenter.present(&r, &target2, view, surround).unwrap();
         assert_eq!(&crate::layer_tests::page_bytes(&r, &tex2)[..4], &[0, 0, 255, 255]);
         assert!(switched_presenter.held.is_none());
-        assert_eq!(switched_presenter.presented_canvas_frame().unwrap().document, doc_b.scene().artwork().id);
+        assert_eq!(switched_presenter.committed_main_document().unwrap().1, doc_b.scene().artwork().id);
     }
 
     #[test]

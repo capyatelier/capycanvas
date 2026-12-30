@@ -289,7 +289,6 @@ pub(crate) fn hero_visible(ctx: &CapyCtx<'_>) -> bool {
 
 fn hero_images(flight: Option<ActiveGalleryFlight>, progress: f32, doc_aspect: Option<f32>) -> TransitionHeroImages {
     TransitionHeroImages {
-        presented: flight.and_then(|fl| fl.presented),
         whole: flight.and_then(|fl| fl.whole),
         canvas_bounds: flight.map(|fl| fl.canvas_bounds),
         progress,
@@ -315,13 +314,13 @@ pub(crate) fn glass_still(state: &mut HostState, theme: &layer_ui_kit::CapyTheme
     let key = hash_key((
         viewport.map(f32::to_bits), scale.to_bits(), theme.colors_fingerprint(), ctk::rect_bits(canvas.clip_rect), ctk::rect_bits(paper),
         canvas.rotated_paper.map(|(r, a)| (ctk::rect_bits(r), a.to_bits())),
-        images.whole, images.presented.map(|(texture, placed)| (texture, placed.map(f32::to_bits))),
+        images.whole,
         doc_aspect.map(f32::to_bits), backing.map(|color| color.0.map(f32::to_bits)),
     ));
     if state.glass_still.as_ref().is_none_or(|(drawn, _)| *drawn != key) {
         let scene = ctk::SceneAssembly::standalone(viewport, scale, state.popups.corner_curve(), |out| {
             layer_ui_kit::components::gallery::paint_transition_backdrop(out, theme, viewport);
-            paint_transition_hero(out, theme, canvas.hero_pose(flight.presented.is_some()), 0.0, images, backing);
+            paint_transition_hero(out, theme, canvas.hero_pose(), 0.0, images, backing);
         });
         state.glass_still = Some((key, Arc::new(ctk_scene::GlassStill { scene, paper })));
     }
@@ -361,7 +360,6 @@ pub(crate) struct ActiveGalleryFlight {
     pub(crate) serial: Option<u64>, pub(crate) dispatch_seq: Option<u64>,
     pub(crate) direction: layer_ui::gallery::GalleryFlightDirection, pub(crate) phase: layer_ui::gallery::GalleryFlightPhase,
     pub(crate) target: layer_ui::gallery::GalleryFlightTarget, pub(crate) settled: bool,
-    pub(crate) presented: Option<(u64, [f32; 4])>,
     pub(crate) whole: Option<u64>, pub(crate) capture_pending: bool, pub(crate) clean_fallback: bool, pub(crate) reduced: bool,
     pub(crate) canvas_size: Option<[u32; 2]>, pub(crate) paper_color: Option<[f32; 4]>,
     pub(crate) canvas_bounds: layer_ui_kit::components::gallery::CanvasHeroBounds,
@@ -376,7 +374,7 @@ impl ActiveGalleryFlight {
         canvas_bounds: layer_ui_kit::components::gallery::CanvasHeroBounds,
     ) -> Self {
         Self {
-            serial: None, dispatch_seq: None, direction, phase, target, settled: false, presented: None, whole: None,
+            serial: None, dispatch_seq: None, direction, phase, target, settled: false, whole: None,
             capture_pending: false, clean_fallback: false, reduced: false, canvas_size: None, paper_color: None, canvas_bounds, doc_aspect: None, retain_gen: 0,
         }
     }
@@ -386,8 +384,8 @@ impl ActiveGalleryFlight {
         crate::scene::FlightVisual { direction: self.direction, serial: self.serial, dispatch_seq: self.dispatch_seq, phase: self.phase, target: self.target, settled: self.settled }
     }
 
-    pub(crate) fn retain_gen_for(presented: bool, whole: bool, pinned: bool, texture_gen: u64) -> u64 {
-        if presented || (whole && !pinned) { texture_gen } else { 0 }
+    pub(crate) fn retain_gen_for(whole: bool, pinned: bool, texture_gen: u64) -> u64 {
+        if whole && !pinned { texture_gen } else { 0 }
     }
 }
 
@@ -424,17 +422,17 @@ pub(crate) fn begin_open(state: &mut HostState, target: &GalleryRef, dispatch_se
     let Some(key) = snap.gallery.key_for(target) else { return };
     let (pic_tex, canvas_size, pic_thumb) = item_picture(state, &snap.gallery, key, false);
     let reversing = state.screen_switch.has_layout_motion() && state.gallery_flight.is_some_and(|p| !p.settled && p.direction == layer_ui::gallery::GalleryFlightDirection::Close && p.key() == Some(key));
-    let (presented, whole, retain_gen, pinned_thumb) = if reversing && let Some(prev) = state.gallery_flight {
-        (prev.presented, prev.whole, prev.retain_gen, state.gallery_flight_thumb.clone())
+    let (whole, retain_gen, pinned_thumb) = if reversing && let Some(prev) = state.gallery_flight {
+        (prev.whole, prev.retain_gen, state.gallery_flight_thumb.clone())
     } else {
-        (None, pic_tex, ActiveGalleryFlight::retain_gen_for(false, pic_tex.is_some(), pic_thumb.is_some(), snap.gallery.texture_gen), pic_thumb)
+        (pic_tex, ActiveGalleryFlight::retain_gen_for(pic_tex.is_some(), pic_thumb.is_some(), snap.gallery.texture_gen), pic_thumb)
     };
     let doc_aspect = canvas_size.filter(|&[w, h]| w > 0 && h > 0).map(|[w, h]| w as f32 / h as f32);
     let placeholder = layer_ui_kit::components::gallery::CanvasHeroBounds { clip_rect: Rect::from_size(state.last_viewport), paper_rect: None, rotated_paper: None };
     state.retire_gallery_flight_serial();
     state.gallery_flight_thumb = pinned_thumb;
     state.gallery_flight = Some(ActiveGalleryFlight {
-        dispatch_seq: Some(dispatch_seq), presented, whole, canvas_size, doc_aspect, retain_gen,
+        dispatch_seq: Some(dispatch_seq), whole, canvas_size, doc_aspect, retain_gen,
         ..ActiveGalleryFlight::new(layer_ui::gallery::GalleryFlightDirection::Open, layer_ui::gallery::GalleryFlightPhase::Pending, layer_ui::gallery::GalleryFlightTarget::Card(key), placeholder)
     });
     let fallback = state.layout.resolved.is_none().then(|| snap.layout_input.resolve(state.last_viewport));
@@ -446,7 +444,7 @@ pub(crate) fn begin_open(state: &mut HostState, target: &GalleryRef, dispatch_se
         .map(|r| r.scale_about_center(press_scale));
     let reduced = state.reduced_motion_override.unwrap_or(snap.settings.reduced_motion);
     let chrome_ready = crate::host::HostState::glass_prepared(&snap);
-    state.screen_switch.begin_open(Some((key.get(), tile_rect)), bounds.hero_pose(presented.is_some()), reduced, chrome_ready, now_ns, CAPY_METRICS.motion.shared_element());
+    state.screen_switch.begin_open(Some((key.get(), tile_rect)), bounds.hero_pose(), reduced, chrome_ready, now_ns, CAPY_METRICS.motion.shared_element());
     state.screen_switch_turns = snap.applied_quarter_turns;
     state.pending_full_redraw = true;
 }
@@ -1747,7 +1745,6 @@ mod tests {
                     direction: GalleryFlightDirection::Open,
                     target,
                     phase: GalleryFlightPhase::Adopted,
-                    presented: None,
                     whole: None,
                     capture_pending: false,
                     canvas_size: gallery.active_canvas_size,
@@ -1762,7 +1759,6 @@ mod tests {
                     direction: GalleryFlightDirection::Open,
                     target,
                     phase: GalleryFlightPhase::Pending,
-                    presented: None,
                     whole: None,
                     capture_pending: false,
                     canvas_size: gallery.active_canvas_size,
@@ -1777,7 +1773,6 @@ mod tests {
                     direction: GalleryFlightDirection::Close,
                     target,
                     phase: GalleryFlightPhase::Adopted,
-                    presented: None,
                     whole: None,
                     capture_pending: false,
                     canvas_size: gallery.active_canvas_size,
@@ -2237,7 +2232,6 @@ mod tests {
             direction: GalleryFlightDirection::Close,
             target: GalleryFlightTarget::Card(test_drawing_key(&alpha)),
             phase: GalleryFlightPhase::Adopted,
-            presented: None,
             whole: None,
             capture_pending: true,
             canvas_size: view.active_canvas_size,
@@ -2731,10 +2725,6 @@ mod tests {
                 direction: GalleryFlightDirection::Close,
                 target: GalleryFlightTarget::Card(test_drawing_key(&sample_ref("Alpha"))),
                 phase: GalleryFlightPhase::Adopted,
-                presented: Some((
-                    crate::textures::TextureNamespace::TransitionHero.texture(0),
-                    [0.0, 0.0, 1.0, 1.0],
-                )),
                 whole: Some(crate::textures::TextureNamespace::TransitionHero.texture(1)),
                 capture_pending: false,
                 canvas_size: Some([1920, 1080]),
@@ -2758,7 +2748,6 @@ mod tests {
         view.flight = Some(GalleryFlight { paper_color: Some([0.96, 0.92, 0.84, 1.0]), ..first_slot_flight(test_drawing_key(&pending), [800, 1200]) });
         host.update_snapshot(gallery_snapshot(&base, view), create_start);
         assert_eq!(host.transition_hero_whole(), None, "create must not reuse a stale texture");
-        assert_eq!(host.transition_hero_presented(), None, "create must not reuse a stale presented texture");
 
         let _ = host.build_scene(viewport, 1.0, Some(true), create_start);
         let start = switch_sample(&host, create_start);
@@ -3517,68 +3506,7 @@ mod tests {
     }
 
     #[test]
-    fn transition_hero_placement_draws_partly_off_screen_canvas_at_clipped_sub_rect() {
-        layer_ui_kit::CapyTheme::install_ui_font();
-        let viewport = [1440.0_f32, 900.0_f32];
-        let mut session = test_session_with_preset(Platform::Gtk, [1440, 900], WorkspacePreset::Illustrator);
-        let mut base = apply_host_measurements(&mut session, viewport, 1.0, 1);
-        let mut cam = (*base.camera).clone();
-        cam.zoom = 0.35;
-        cam.center_on([960.0, 540.0]);
-        Arc::make_mut(&mut base).camera = Arc::new(cam);
-        let alpha = sample_ref("Alpha");
-        let mut view = GalleryView {
-            screen: ScreenMode::Canvas,
-            items: vec![sample_drawing("Alpha", true, false)],
-            active_drawing: Some(alpha.clone()),
-            active_canvas_size: Some([1920, 1080]),
-            can_return_to_canvas: true,
-            ..GalleryView::default()
-        };
-        let mut host = WorkspaceHost::with_platform(Platform::Gtk);
-        host.update_snapshot(gallery_snapshot(&base, view.clone()), 0);
-        let _ = host.build_scene(viewport, 1.0, Some(true), 1_000_000_000);
-
-        let hero_slot = crate::textures::TextureNamespace::TransitionHero.texture(1);
-        let close_start = 2_000_000_000u64;
-        view.screen = ScreenMode::Gallery;
-        view.flight = Some(GalleryFlight {
-            serial: next_test_serial(),
-            dispatch_seq: None,
-            direction: GalleryFlightDirection::Close,
-            target: GalleryFlightTarget::Card(test_drawing_key(&alpha)),
-            phase: GalleryFlightPhase::Adopted,
-            presented: Some((hero_slot, [0.25, 0.0, 1.0, 0.8])),
-            whole: None,
-            capture_pending: false,
-            canvas_size: view.active_canvas_size,
-            paper_color: None,
-            instance: None,
-            ready: false,
-            interrupted: false,
-        });
-        host.update_snapshot(gallery_snapshot(&base, view), close_start);
-        let built = host.build_scene(viewport, 1.0, Some(true), close_start + 10_000_000);
-        let hero_rect = switch_sample(&host, close_start + 10_000_000)
-            .hero_rect
-            .expect("hero rect during close");
-        let image_rect = built
-            .scene
-            .display_list
-            .commands
-            .iter()
-            .find_map(|cmd| match cmd {
-                ctk_scene::DrawCmd::Image { texture_id, rect, .. } if *texture_id == hero_slot => Some(*rect),
-                _ => None,
-            })
-            .expect("hero image command");
-        assert!((image_rect.x - (hero_rect.x + 0.25 * hero_rect.width)).abs() < 1.0);
-        assert!((image_rect.width - 0.75 * hero_rect.width).abs() < 1.0);
-        assert!((image_rect.height - 0.8 * hero_rect.height).abs() < 1.0);
-    }
-
-    #[test]
-    fn zoomed_400_percent_leave_matches_viewport_on_frame_zero_and_zooms_whole_drawing_into_tile() {
+    fn zoomed_400_percent_leave_waits_for_the_whole_drawing_and_zooms_it_from_the_viewport_into_its_tile() {
         layer_ui_kit::CapyTheme::install_ui_font();
         let viewport = [1440.0_f32, 900.0_f32];
         let mut session = test_session_with_preset(Platform::Gtk, [1440, 900], WorkspacePreset::Illustrator);
@@ -3610,14 +3538,12 @@ mod tests {
         host.update_snapshot(gallery_snapshot(&base, view.clone()), 0);
         let _ = host.build_scene(viewport, 1.0, Some(true), 1_000_000_000);
 
-        let presented_slot = crate::textures::TextureNamespace::TransitionHero.texture(0);
         let whole_slot = crate::textures::TextureNamespace::TransitionHero.texture(1);
         let live_tile_slot = crate::textures::TextureNamespace::GalleryLive.texture(1);
         let stale_thumb_slot = crate::textures::TextureNamespace::GalleryThumb.texture(7);
         host.set_gallery_thumb(alpha_key, 1, stale_thumb_slot, [1920, 1080]);
-        let placement = [780.0 / 1920.0, 427.5 / 1080.0, 1140.0 / 1920.0, 652.5 / 1080.0];
         let close_serial = next_test_serial();
-        let close_start = 2_000_000_000u64;
+        let asked = 2_000_000_000u64;
         view.screen = ScreenMode::Gallery;
         view.flight = Some(GalleryFlight {
             serial: close_serial,
@@ -3625,15 +3551,25 @@ mod tests {
             direction: GalleryFlightDirection::Close,
             target: GalleryFlightTarget::Card(test_drawing_key(&alpha)),
             phase: GalleryFlightPhase::Adopted,
-            presented: Some((presented_slot, placement)),
             whole: None,
-            capture_pending: false,
+            capture_pending: true,
             canvas_size: view.active_canvas_size,
             paper_color: None,
             instance: None,
             ready: false,
             interrupted: false,
         });
+        host.update_snapshot(gallery_snapshot(&base, view.clone()), asked);
+        let waiting = host.build_scene(viewport, 1.0, Some(true), asked + 30_000_000);
+        assert!(!waiting.hides_live_canvas && !host.is_gallery_settled(), "the canvas stays until the whole drawing arrives");
+        assert_eq!(switch_sample(&host, asked + 30_000_000).hero_rect, None, "nothing flies before the whole drawing arrives");
+        assert_eq!(host.transition_hero_whole(), None, "must not substitute stale thumb while whole capture is pending");
+
+        let close_start = asked + 40_000_000;
+        if let Some(flight) = view.flight.as_mut() {
+            flight.whole = Some(whole_slot);
+            flight.capture_pending = false;
+        }
         host.update_snapshot(gallery_snapshot(&base, view.clone()), close_start);
 
         let expected_extent = ctk_scene::Rect::from_size(viewport);
@@ -3655,10 +3591,10 @@ mod tests {
             .iter()
             .enumerate()
             .find_map(|(i, cmd)| match cmd {
-                ctk_scene::DrawCmd::Image { texture_id, rect, .. } if *texture_id == presented_slot => Some((i, *rect)),
+                ctk_scene::DrawCmd::Image { texture_id, rect, .. } if *texture_id == whole_slot => Some((i, *rect)),
                 _ => None,
             })
-            .expect("frame 0 must draw presented viewport frame");
+            .expect("frame 0 must draw the whole drawing");
         let first_glass_index = frame0
             .scene
             .display_list
@@ -3671,17 +3607,13 @@ mod tests {
             "transition hero ({hero_cmd_index}) must paint underneath workspace panels ({first_glass_index})"
         );
         assert!(
-            (frame0_img.x - 0.0).abs() < 1.0
-                && (frame0_img.y - 0.0).abs() < 1.0
-                && (frame0_img.width - viewport[0]).abs() < 1.0
-                && (frame0_img.height - viewport[1]).abs() < 1.0,
-            "frame 0 presented frame must stay aligned to surface pixels underneath the canvas clip: img={frame0_img:?}"
+            (frame0_img.x - (720.0 - 4.0 * 960.0)).abs() < 1.0
+                && (frame0_img.y - (450.0 - 4.0 * 540.0)).abs() < 1.0
+                && (frame0_img.width - 4.0 * 1920.0).abs() < 1.0
+                && (frame0_img.height - 4.0 * 1080.0).abs() < 1.0,
+            "frame 0 whole drawing must lie where the canvas shows it: img={frame0_img:?}"
         );
-        assert_eq!(host.transition_hero_whole(), None, "must not substitute stale thumb while whole capture is pending");
 
-        if let Some(flight) = view.flight.as_mut() {
-            flight.whole = Some(whole_slot);
-        }
         view.live_textures.insert(test_drawing_key(&alpha), live_tile_slot);
         let mid_ns = close_start + 180_000_000;
         host.update_snapshot(gallery_snapshot(&base, view), mid_ns);
@@ -3731,101 +3663,6 @@ mod tests {
             ((tile_rect.width / tile_rect.height) - doc_aspect).abs() < 0.02,
             "landed gallery tile must have drawing aspect ratio: {tile_rect:?}"
         );
-    }
-
-    #[test]
-    fn rotated_and_flipped_leave_cross_fade_from_presented_frame_to_whole_drawing() {
-        layer_ui_kit::CapyTheme::install_ui_font();
-        let viewport = [1440.0_f32, 900.0_f32];
-        let mut session = test_session_with_preset(Platform::Gtk, [1440, 900], WorkspacePreset::Illustrator);
-        for (rotation, flipped) in [(0.7_f32, [false, false]), (0.0_f32, [true, false])] {
-            let mut base = apply_host_measurements(&mut session, viewport, 1.0, 1);
-            let mut cam = (*base.camera).clone();
-            cam.viewport = [1440, 900];
-            cam.zoom = 1.5;
-            cam.rotation = rotation;
-            cam.flipped = flipped;
-            cam.center_on([960.0, 540.0]);
-            Arc::make_mut(&mut base).camera = Arc::new(cam);
-
-            let alpha = sample_ref("Alpha");
-            let mut drawing = sample_drawing("Alpha", true, false);
-            if let GalleryItem::Drawing(ref mut d) = drawing {
-                d.canvas_size = Some([1920, 1080]);
-            }
-            let mut view = GalleryView {
-                screen: ScreenMode::Canvas,
-                path: vec![layer_ui::gallery::GalleryPathSegment { label: "Drawings".into(), link: None }],
-                items: vec![drawing],
-                active_drawing: Some(alpha.clone()),
-                active_canvas_size: Some([1920, 1080]),
-                can_return_to_canvas: true,
-                ..GalleryView::default()
-            };
-            let mut host = WorkspaceHost::with_platform(Platform::Gtk);
-            host.update_snapshot(gallery_snapshot(&base, view.clone()), 0);
-            let _ = host.build_scene(viewport, 1.0, Some(true), 1_000_000_000);
-
-            let presented_slot = crate::textures::TextureNamespace::TransitionHero.texture(1);
-            let whole_slot = crate::textures::TextureNamespace::TransitionHero.texture(2);
-            let close_serial = next_test_serial();
-            let close_start = 2_000_000_000u64;
-            view.screen = ScreenMode::Gallery;
-            view.flight = Some(GalleryFlight {
-                serial: close_serial,
-                dispatch_seq: None,
-                direction: GalleryFlightDirection::Close,
-                target: GalleryFlightTarget::Card(test_drawing_key(&alpha)),
-                phase: GalleryFlightPhase::Adopted,
-                presented: Some((presented_slot, [0.0, 0.0, 1.0, 1.0])),
-                whole: None,
-                capture_pending: false,
-                canvas_size: view.active_canvas_size,
-                paper_color: None,
-                instance: None,
-                ready: false,
-                interrupted: false,
-            });
-            host.update_snapshot(gallery_snapshot(&base, view.clone()), close_start);
-
-            let frame0 = host.build_scene(viewport, 1.0, Some(true), close_start);
-            let pres0_tint = frame0.scene.display_list.commands.iter().find_map(|cmd| match cmd {
-                ctk_scene::DrawCmd::Image { texture_id, tint, .. } if *texture_id == presented_slot => Some(tint[3]),
-                _ => None,
-            });
-            assert_eq!(pres0_tint, Some(1.0), "frame 0 must show rotated/flipped presented frame at full opacity");
-
-            if let Some(flight) = view.flight.as_mut() {
-                flight.whole = Some(whole_slot);
-            }
-            host.update_snapshot(gallery_snapshot(&base, view), close_start + 50_000_000);
-            let mid = host.build_scene(viewport, 1.0, Some(true), close_start + 50_000_000);
-            let mid_whole = mid.scene.display_list.commands.iter().any(|cmd| matches!(
-                cmd,
-                ctk_scene::DrawCmd::Image { texture_id, .. } if *texture_id == whole_slot
-            ));
-            let mid_pres_alpha = mid.scene.display_list.commands.iter().find_map(|cmd| match cmd {
-                ctk_scene::DrawCmd::Image { texture_id, tint, .. } if *texture_id == presented_slot => Some(tint[3]),
-                _ => None,
-            });
-            assert!(mid_whole, "mid-flight cross-fade must draw whole drawing");
-            assert!(
-                mid_pres_alpha.is_some_and(|a| a > 0.0 && a < 1.0),
-                "mid-flight presented frame must fade out smoothly, got {mid_pres_alpha:?}"
-            );
-
-            let late = host.build_scene(viewport, 1.0, Some(true), close_start + 170_000_000);
-            let late_pres = late.scene.display_list.commands.iter().any(|cmd| matches!(
-                cmd,
-                ctk_scene::DrawCmd::Image { texture_id, .. } if *texture_id == presented_slot
-            ));
-            let late_whole = late.scene.display_list.commands.iter().any(|cmd| matches!(
-                cmd,
-                ctk_scene::DrawCmd::Image { texture_id, .. } if *texture_id == whole_slot
-            ));
-            assert!(!late_pres, "presented rotated/flipped frame must finish fading out before landing");
-            assert!(late_whole, "whole drawing must land cleanly into the tile");
-        }
     }
 
     #[test]
@@ -4140,7 +3977,6 @@ mod tests {
                 direction: GalleryFlightDirection::Open,
                 target: GalleryFlightTarget::Card(test_drawing_key(&sky)),
                 phase: GalleryFlightPhase::Adopted,
-                presented: None,
                 whole: None,
                 capture_pending: false,
                 canvas_size: Some([1600, 900]),
@@ -4225,7 +4061,6 @@ mod tests {
                 direction: GalleryFlightDirection::Close,
                 target: GalleryFlightTarget::Card(test_drawing_key(&alpha)),
                 phase: GalleryFlightPhase::Adopted,
-                presented: None,
                 whole: None,
                 capture_pending: false,
                 canvas_size: Some([1920, 1080]),
@@ -6571,7 +6406,6 @@ mod tests {
             direction: GalleryFlightDirection::Open,
             target: GalleryFlightTarget::FirstSlot(key),
             phase: GalleryFlightPhase::Adopted,
-            presented: None,
             whole: None,
             capture_pending: false,
             canvas_size: Some(size),
@@ -6958,66 +6792,6 @@ mod tests {
         }
         assert!(saw_reduced_low, "reduced motion sampled hero_opacity <= 0.05 during Revealing");
         assert_eq!(glass_rails(&reduced_settled.expect("reduced motion settles")), vec![1.0, 1.0]);
-
-        let (mut capture_host, tap_at) = {
-            let mut item = sample_drawing("Alpha", false, false);
-            if let GalleryItem::Drawing(d) = &mut item { d.open_tab = None; }
-            let alpha = sample_ref("Alpha");
-            let gallery = GalleryView { screen: ScreenMode::Gallery, route: GalleryRoute::Root, items: vec![item], ..GalleryView::default() };
-            let mut host = WorkspaceHost::with_platform(Platform::Gtk);
-            host.update_snapshot(gallery_snapshot(&base, gallery.clone()), 0);
-            let _ = host.build_scene(viewport, 2.0, Some(false), 1_000_000_000);
-            let tap_at = 2_000_000_000u64;
-            let open_flight = GalleryFlight {
-                serial: next_test_serial(),
-                dispatch_seq: None,
-                direction: GalleryFlightDirection::Open,
-                target: GalleryFlightTarget::Card(test_drawing_key(&alpha)),
-                phase: GalleryFlightPhase::Adopted,
-                presented: Some((999, [0.0, 0.0, 1.0, 1.0])),
-                whole: None,
-                capture_pending: false,
-                canvas_size: Some([1920, 1080]),
-                paper_color: Some([1.0, 1.0, 1.0, 1.0]),
-                instance: Some(1),
-                ready: false,
-                interrupted: false,
-            };
-            owner_answers(&mut host, &base, GalleryView {
-                screen: ScreenMode::Canvas,
-                active_drawing: Some(alpha),
-                active_canvas_size: Some([1920, 1080]),
-                active_paper_color: Some([1.0, 1.0, 1.0, 1.0]),
-                can_return_to_canvas: true,
-                flight: Some(open_flight),
-                ..gallery
-            }, tap_at);
-            (host, tap_at)
-        };
-        prepare_glass(&mut capture_host, true, tap_at + 700_000_000);
-        let _ = capture_host.build_scene(viewport, 2.0, Some(false), tap_at + 860_000_000);
-        assert!(ready_canvas(&mut capture_host, tap_at + 870_000_000));
-        let mut saw_capture_low = false;
-        let mut capture_settled = None;
-        for step in 1..200u64 {
-            let t = tap_at + 870_000_000 + step * 5_000_000;
-            let built = capture_host.build_scene(viewport, 2.0, Some(false), t);
-            let sw = switch_sample(&capture_host, t);
-            if sw.active {
-                if !sw.has_layout_motion() && sw.hero_opacity <= 0.05 {
-                    saw_capture_low = true;
-                }
-                assert!(glass_rails(&built).is_empty(), "retained capture must stay covered while Revealing at opacity {}", sw.hero_opacity);
-                assert_eq!(slider_hits(&capture_host), 0);
-            } else {
-                capture_settled = Some((t, built));
-                break;
-            }
-        }
-        assert!(saw_capture_low, "retained capture sampled hero_opacity <= 0.05 during Revealing");
-        let (cap_t, cap_first) = capture_settled.expect("retained capture settles");
-        assert_eq!(glass_rails(&cap_first), vec![0.0, 0.0]);
-        assert_eq!(glass_rails(&capture_host.build_scene(viewport, 2.0, Some(false), cap_t + fade_ns)), vec![1.0, 1.0]);
 
         let mut zen_snap = (*base).clone();
         Arc::make_mut(&mut zen_snap.layout).workspace.zen_mode = true;
@@ -7545,7 +7319,7 @@ mod tests {
     fn mid_reversal_whole_capture_never_replaces_reversing_preview() {
         layer_ui_kit::CapyTheme::install_ui_font();
         let (viewport, alpha) = (PHONE, sample_ref("Alpha"));
-        let open_presented = crate::textures::TextureNamespace::TransitionHero.texture(3);
+        let open_picture = crate::textures::TextureNamespace::TransitionHero.texture(3);
         let late_capture = crate::textures::TextureNamespace::TransitionHero.texture(4);
         let gallery = GalleryView { screen: ScreenMode::Gallery, items: vec![sample_drawing("Alpha", false, false)], ..GalleryView::default() };
         let mut session = test_session_with_preset(Platform::Android, [780, 1688], WorkspacePreset::Painter);
@@ -7556,7 +7330,7 @@ mod tests {
 
         let k = test_drawing_key(&alpha);
         let open_flight = GalleryFlight {
-            presented: Some((open_presented, [0.0, 0.0, 1.0, 1.0])),
+            whole: Some(open_picture),
             canvas_size: Some([1920, 1080]),
             instance: Some(1),
             ..GalleryFlight::new(next_test_serial(), None, GalleryFlightDirection::Open, GalleryFlightTarget::Card(k), GalleryFlightPhase::Adopted)
@@ -7576,7 +7350,7 @@ mod tests {
         owner_answers(&mut host, &base, GalleryView { screen: ScreenMode::Gallery, flight: Some(close_flight.clone()), ..gallery.clone() }, hold_t + 16_000_000);
         let rev0 = host.build_scene(viewport, 2.0, Some(true), hold_t + 32_000_000);
         assert!(!host.is_gallery_settled());
-        assert!(rev0.scene.display_list.commands.iter().any(|c| matches!(c, ctk_scene::DrawCmd::Image { texture_id, .. } if *texture_id == open_presented)));
+        assert!(rev0.scene.display_list.commands.iter().any(|c| matches!(c, ctk_scene::DrawCmd::Image { texture_id, .. } if *texture_id == open_picture)));
 
         close_flight.capture_pending = false;
         close_flight.whole = Some(late_capture);
@@ -7588,13 +7362,13 @@ mod tests {
             "late whole capture arriving during reversal must never replace reversing preview"
         );
         assert!(
-            rev_mid.scene.display_list.commands.iter().any(|c| matches!(c, ctk_scene::DrawCmd::Image { texture_id, .. } if *texture_id == open_presented)),
+            rev_mid.scene.display_list.commands.iter().any(|c| matches!(c, ctk_scene::DrawCmd::Image { texture_id, .. } if *texture_id == open_picture)),
             "reversing preview must remain on screen after mid-reversal capture"
         );
     }
 
     #[test]
-    fn a_continued_close_keeps_its_cropped_picture_until_the_whole_one_arrives() {
+    fn a_continued_close_keeps_its_picture_until_the_captured_one_arrives() {
         layer_ui_kit::CapyTheme::install_ui_font();
         let viewport = [1440.0_f32, 900.0_f32];
         let mut session = test_session_with_preset(Platform::Gtk, [1440, 900], WorkspacePreset::Illustrator);
@@ -7609,8 +7383,7 @@ mod tests {
 
         let alpha = sample_ref("Alpha");
         let k = test_drawing_key(&alpha);
-        let pres_tex = crate::textures::TextureNamespace::TransitionHero.texture(5);
-        let owner_pres_tex = crate::textures::TextureNamespace::TransitionHero.texture(6);
+        let opened_tex = crate::textures::TextureNamespace::TransitionHero.texture(5);
         let whole_tex = crate::textures::TextureNamespace::TransitionHero.texture(7);
         let mut drawing = sample_drawing("Alpha", true, false);
         if let GalleryItem::Drawing(ref mut d) = drawing { d.canvas_size = Some([1920, 1080]); }
@@ -7622,7 +7395,7 @@ mod tests {
             let _ = host.build_scene(viewport, 1.0, Some(true), 100_000_000);
 
             let open_flight = GalleryFlight {
-                presented: Some((pres_tex, [0.2, 0.2, 0.8, 0.8])),
+                whole: Some(opened_tex),
                 canvas_size: Some([1920, 1080]),
                 instance: Some(1),
                 ready: true,
@@ -7634,26 +7407,25 @@ mod tests {
             }, 200_000_000);
             let t_rev = 1_100_000_000u64;
             let revealing = host.build_scene(viewport, 1.0, Some(true), t_rev);
-            assert!(!revealing.hides_live_canvas && host.screen_switch().is_animating(), "must be in Revealing with presented-only flight");
+            assert!(!revealing.hides_live_canvas && host.screen_switch().is_animating(), "must be in Revealing");
 
             let seq = host.peek_action_seq();
             let back_t = t_rev + 16_000_000;
             assert!(host.handle_back_gesture(crate::BackGesture::Committed, back_t).consumed);
             let before = host.build_scene(viewport, 1.0, Some(true), back_t);
             let before_rect = switch_sample(&host, back_t).hero_rect.expect("pending close hero rect");
-            assert!(before.scene.display_list.commands.iter().any(|c| matches!(c, ctk_scene::DrawCmd::Image { texture_id, .. } if *texture_id == pres_tex)));
+            assert!(before.scene.display_list.commands.iter().any(|c| matches!(c, ctk_scene::DrawCmd::Image { texture_id, .. } if *texture_id == opened_tex)));
 
             let mut adopted_close = GalleryFlight {
-                presented: Some((owner_pres_tex, [0.0, 0.0, 1.0, 1.0])),
                 whole: arrives_with_the_close.then_some(whole_tex),
-                capture_pending: false,
+                capture_pending: !arrives_with_the_close,
                 canvas_size: Some([1920, 1080]),
                 ..GalleryFlight::new(next_test_serial(), Some(seq), GalleryFlightDirection::Close, GalleryFlightTarget::Card(k), GalleryFlightPhase::Adopted)
             };
             owner_answers(&mut host, &fit_base, GalleryView {
                 screen: ScreenMode::Gallery, flight: Some(adopted_close.clone()), ..gallery.clone()
             }, back_t);
-            let shown = if arrives_with_the_close { whole_tex } else { pres_tex };
+            let shown = if arrives_with_the_close { whole_tex } else { opened_tex };
             let after = host.build_scene(viewport, 1.0, Some(true), back_t);
             let after_rect = switch_sample(&host, back_t).hero_rect.expect("continued close hero rect");
             assert!(
@@ -7665,10 +7437,10 @@ mod tests {
                     && (after_rect.y - before_rect.y).abs() < 0.5
                     && (after_rect.width - before_rect.width).abs() < 0.5
                     && (after_rect.height - before_rect.height).abs() < 0.5,
-                "continued presented-only close changed hero rect from {before_rect:?} to {after_rect:?}"
+                "continued close changed hero rect from {before_rect:?} to {after_rect:?}"
             );
 
-            adopted_close.whole = Some(whole_tex);
+            (adopted_close.whole, adopted_close.capture_pending) = (Some(whole_tex), false);
             let mid_t = back_t + 32_000_000;
             owner_answers(&mut host, &fit_base, GalleryView {
                 screen: ScreenMode::Gallery, flight: Some(adopted_close), ..gallery.clone()
@@ -7934,7 +7706,6 @@ mod tests {
                 direction: GalleryFlightDirection::Open,
                 target: GalleryFlightTarget::Card(alpha_key),
                 phase: GalleryFlightPhase::Adopted,
-                presented: None,
                 whole: None,
                 capture_pending: false,
                 canvas_size: Some([1920, 1080]),
@@ -8101,7 +7872,6 @@ mod tests {
                 direction: GalleryFlightDirection::Open,
                 target: GalleryFlightTarget::Card(alpha_key),
                 phase: GalleryFlightPhase::Adopted,
-                presented: None,
                 whole: None,
                 capture_pending: false,
                 canvas_size: Some([1920, 1080]),
@@ -8542,7 +8312,6 @@ mod tests {
                         direction: GalleryFlightDirection::Close,
                         target: GalleryFlightTarget::Card(alpha_key),
                         phase: GalleryFlightPhase::Adopted,
-                        presented: None,
                         whole: None,
                         capture_pending,
                         canvas_size: Some([1920, 1080]),
@@ -9090,7 +8859,7 @@ mod tests {
     }
 
     #[test]
-    fn dirty_zoomed_close_drops_pre_turn_crop_for_hero_and_glass_and_accepts_late_whole() {
+    fn a_close_turned_while_it_waits_shows_the_picture_that_arrives_in_hero_and_glass() {
         use layer_ui::gallery::{GalleryFlight, GalleryFlightDirection as Dir, GalleryFlightPhase as Phase, GalleryFlightTarget as Target};
         let vp = [600.0, 600.0];
         let mut session = test_session_with_preset(Platform::Android, [600, 600], WorkspacePreset::Painter);
@@ -9130,31 +8899,21 @@ mod tests {
         let _ = host.build_scene(vp, 1.0, Some(true), t0 + 16_000_000);
 
         let serial = next_test_serial();
-        let crop_tex = 9001u64;
         let whole_tex = 9002u64;
         let mut close_f = GalleryFlight::new(serial, None, Dir::Close, Target::Card(k1), Phase::Adopted);
-        close_f.presented = Some((crop_tex, [0.0, 0.0, 600.0, 600.0]));
-        close_f.whole = None;
-        close_f.capture_pending = false;
+        close_f.capture_pending = true;
         host.update_snapshot(make_snap(ScreenMode::Gallery, Some(close_f.clone()), 1, 0), t0 + 32_000_000);
-        let pre_built = host.build_scene(vp, 1.0, Some(true), t0 + 48_000_000);
-        assert!(has_tex(&pre_built.scene.display_list, crop_tex), "pre-turn hero uses presented crop");
-
+        let _ = host.build_scene(vp, 1.0, Some(true), t0 + 48_000_000);
         host.update_snapshot(make_snap(ScreenMode::Gallery, Some(close_f.clone()), 2, 2), t0 + 64_000_000);
-        let flipped = host.build_scene(vp, 1.0, Some(true), t0 + 64_000_000);
-        assert!(!has_tex(&flipped.scene.display_list, crop_tex), "post-turn hero must drop pre-turn crop even without clean fallback");
-        if let Some(still) = flipped.glass_still.as_ref() {
-            assert!(!has_tex(&still.scene.display_list, crop_tex), "post-turn glass still must not paint pre-turn crop");
-        }
+        let turned = host.build_scene(vp, 1.0, Some(true), t0 + 64_000_000);
+        assert!(!turned.hides_live_canvas, "the turned canvas stays until its picture arrives");
 
-        let mut late_whole = close_f;
-        late_whole.whole = Some(whole_tex);
-        host.update_snapshot(make_snap(ScreenMode::Gallery, Some(late_whole), 2, 2), t0 + 80_000_000);
+        (close_f.whole, close_f.capture_pending) = (Some(whole_tex), false);
+        host.update_snapshot(make_snap(ScreenMode::Gallery, Some(close_f), 2, 2), t0 + 80_000_000);
         let after_whole = host.build_scene(vp, 1.0, Some(true), t0 + 80_000_000);
-        assert!(!has_tex(&after_whole.scene.display_list, crop_tex), "late whole must not resurrect pre-turn crop");
-        assert!(has_tex(&after_whole.scene.display_list, whole_tex), "late whole must paint in hero after pre-turn crop was dropped");
+        assert!(has_tex(&after_whole.scene.display_list, whole_tex), "the picture must paint in hero after the turn");
         if let Some(still) = after_whole.glass_still.as_ref() {
-            assert!(has_tex(&still.scene.display_list, whole_tex), "late whole must paint in glass still");
+            assert!(has_tex(&still.scene.display_list, whole_tex), "the picture must paint in glass still");
         }
     }
 
@@ -9173,7 +8932,6 @@ mod tests {
             deleted_ms: None, original_stack: None, has_import_report: false, has_import_notes: false, importing: false,
         });
         let whole_tex = 7001u64;
-        let presented_tex = 7002u64;
 
         let rect_corners = |rect: ctk_scene::Rect, rot: ctk_scene::Rotation| -> [[f32; 2]; 4] {
             let center = [rect.x + rect.width * 0.5, rect.y + rect.height * 0.5];
@@ -9273,94 +9031,56 @@ mod tests {
             for open in [true, false] {
                 for turns in [1u32, 2, 3] {
                     for view_deg in [0.0f32, 90.0, 180.0, 30.0] {
-                        for use_presented in [false, true] {
-                            for target_progress in [0.3f32, 0.9] {
-                                let next_vp = if turns % 2 == 1 { [portrait[1], portrait[0]] } else { portrait };
-                                let next_vp_u = [next_vp[0] as u32, next_vp[1] as u32];
-                                let mut host = WorkspaceHost::with_platform(Platform::Android);
-                                let mut now_ns = 1_000_000_000u64;
-                                let start_screen = if open { ScreenMode::Gallery } else { ScreenMode::Canvas };
-                                let has_tab = open && view_deg != 0.0;
-                                let start_snap = make_snap(start_screen, None, 1, [portrait[0] as u32, portrait[1] as u32], view_deg, 0, keep_upright, false, has_tab);
-                                host.update_snapshot(Arc::clone(&start_snap), now_ns);
-                                prepare_glass(&mut host, true, now_ns);
-                                now_ns += 16_000_000;
-                                let _ = host.build_scene(portrait, 1.0, Some(true), now_ns);
+                        for target_progress in [0.3f32, 0.9] {
+                            let next_vp = if turns % 2 == 1 { [portrait[1], portrait[0]] } else { portrait };
+                            let next_vp_u = [next_vp[0] as u32, next_vp[1] as u32];
+                            let mut host = WorkspaceHost::with_platform(Platform::Android);
+                            let mut now_ns = 1_000_000_000u64;
+                            let start_screen = if open { ScreenMode::Gallery } else { ScreenMode::Canvas };
+                            let has_tab = open && view_deg != 0.0;
+                            let start_snap = make_snap(start_screen, None, 1, [portrait[0] as u32, portrait[1] as u32], view_deg, 0, keep_upright, false, has_tab);
+                            host.update_snapshot(Arc::clone(&start_snap), now_ns);
+                            prepare_glass(&mut host, true, now_ns);
+                            now_ns += 16_000_000;
+                            let _ = host.build_scene(portrait, 1.0, Some(true), now_ns);
 
-                                let serial = next_test_serial();
-                                let mut flight = GalleryFlight::new(serial, None, if open { Dir::Open } else { Dir::Close }, Target::Card(k1), Phase::Adopted);
-                                flight.whole = Some(whole_tex);
-                                flight.presented = use_presented.then_some((presented_tex, [0.0, 0.0, 1.0, 1.0]));
-                                flight.capture_pending = false;
-                                let fly_screen = if open { ScreenMode::Canvas } else { ScreenMode::Gallery };
-                                let fly_snap = make_snap(fly_screen, Some(flight.clone()), 1, [portrait[0] as u32, portrait[1] as u32], view_deg, 0, keep_upright, false, has_tab);
-                                now_ns += 16_000_000;
-                                host.update_snapshot(Arc::clone(&fly_snap), now_ns);
-                                let mut pre_built = host.build_scene(portrait, 1.0, Some(true), now_ns);
-                                for _ in 0..80 {
-                                    let p = switch_sample(&host, now_ns).hero_progress;
-                                    let reached = if open { p <= target_progress } else { p >= target_progress };
-                                    if reached { break; }
-                                    now_ns += 8_000_000;
-                                    pre_built = host.build_scene(portrait, 1.0, Some(true), now_ns);
-                                }
-                                assert!(host.screen_switch().is_animating(), "case keep={keep_upright} open={open} turns={turns} deg={view_deg} pres={use_presented} prog={target_progress}: must still be animating");
-                                let pre_bounds = layer_ui_kit::components::gallery::canvas_hero_bounds(
-                                    ctk_scene::Rect::from_size(portrait),
-                                    portrait,
-                                    1.0,
-                                    Some([1200, 800]),
-                                    Some(&fly_snap.camera),
-                                );
-                                let hero_corners = |scene: &ctk_scene::SceneTransaction, bounds: &layer_ui_kit::components::gallery::CanvasHeroBounds, label: &str| {
-                                    if let Some((pr, prot)) = find_tex(scene, presented_tex) {
-                                        if let Some((rot_rect, rot_deg)) = bounds.rotated_paper {
-                                            let clip = bounds.clip_rect;
-                                            let sx = pr.width / clip.width;
-                                            let sy = pr.height / clip.height;
-                                            rect_corners(rot_rect, ctk_scene::Rotation::degrees(rot_deg)).map(|[x, y]| [pr.x + (x - clip.x) * sx, pr.y + (y - clip.y) * sy])
-                                        } else {
-                                            rect_corners(pr, prot)
-                                        }
-                                    } else {
-                                        let (wr, wrot) = find_tex(scene, whole_tex)
-                                            .unwrap_or_else(|| panic!("missing {label} hero keep={keep_upright} open={open} turns={turns} deg={view_deg} pres={use_presented} prog={target_progress}"));
-                                        rect_corners(wr, wrot)
-                                    }
-                                };
-                                let pre_corners = hero_corners(&pre_built.scene, &pre_bounds, "pre-turn");
-                                let view_turns = if keep_upright { 0 } else { turns };
-                                let expected = pre_corners.map(|pt| turn_pt(pt, portrait, next_vp, view_turns));
-
-                                let turned_snap = make_snap(fly_screen, Some(flight), 2, next_vp_u, view_deg, turns, keep_upright, false, has_tab);
-                                host.update_snapshot(Arc::clone(&turned_snap), now_ns);
-                                let post_built = host.build_scene(next_vp, 1.0, Some(true), now_ns);
-                                if view_turns != 0 || next_vp != portrait {
-                                    assert!(find_tex(&post_built.scene, presented_tex).is_none(), "post-turn hero must drop presented crop when view turns or viewport changes");
-                                }
-                                let post_bounds = layer_ui_kit::components::gallery::canvas_hero_bounds(
-                                    ctk_scene::Rect::from_size(next_vp),
-                                    next_vp,
-                                    1.0,
-                                    Some([1200, 800]),
-                                    Some(&turned_snap.camera),
-                                );
-                                let got = hero_corners(&post_built.scene, &post_bounds, "post-turn");
-                                let d1 = (expected[2][0] - expected[0][0]).hypot(expected[2][1] - expected[0][1]);
-                                let d2 = (expected[3][0] - expected[1][0]).hypot(expected[3][1] - expected[1][1]);
-                                let shear_floor = (d2 - d1).abs() * 0.25;
-                                let limit = 1.0 + shear_floor;
-                                if !(use_presented && view_deg == 30.0) {
-                                    assert!(shear_floor < 0.01, "expected rectangle for non-30-presented case");
-                                }
-                                let max_err = expected.iter().zip(got.iter())
-                                    .map(|(e, g)| (e[0] - g[0]).hypot(e[1] - g[1]))
-                                    .fold(0.0f32, f32::max);
-                                assert!(
-                                    max_err <= limit,
-                                    "keep={keep_upright} open={open} turns={turns} deg={view_deg} pres={use_presented} prog={target_progress}: corner jump {max_err:.2}px > {limit:.2}px (expected={expected:?}, got={got:?})",
-                                );
+                            let serial = next_test_serial();
+                            let mut flight = GalleryFlight::new(serial, None, if open { Dir::Open } else { Dir::Close }, Target::Card(k1), Phase::Adopted);
+                            flight.whole = Some(whole_tex);
+                            flight.capture_pending = false;
+                            let fly_screen = if open { ScreenMode::Canvas } else { ScreenMode::Gallery };
+                            let fly_snap = make_snap(fly_screen, Some(flight.clone()), 1, [portrait[0] as u32, portrait[1] as u32], view_deg, 0, keep_upright, false, has_tab);
+                            now_ns += 16_000_000;
+                            host.update_snapshot(Arc::clone(&fly_snap), now_ns);
+                            let mut pre_built = host.build_scene(portrait, 1.0, Some(true), now_ns);
+                            for _ in 0..80 {
+                                let p = switch_sample(&host, now_ns).hero_progress;
+                                let reached = if open { p <= target_progress } else { p >= target_progress };
+                                if reached { break; }
+                                now_ns += 8_000_000;
+                                pre_built = host.build_scene(portrait, 1.0, Some(true), now_ns);
                             }
+                            assert!(host.screen_switch().is_animating(), "case keep={keep_upright} open={open} turns={turns} deg={view_deg} prog={target_progress}: must still be animating");
+                            let hero_corners = |scene: &ctk_scene::SceneTransaction, label: &str| {
+                                let (rect, rotation) = find_tex(scene, whole_tex)
+                                    .unwrap_or_else(|| panic!("missing {label} hero keep={keep_upright} open={open} turns={turns} deg={view_deg} prog={target_progress}"));
+                                rect_corners(rect, rotation)
+                            };
+                            let pre_corners = hero_corners(&pre_built.scene, "pre-turn");
+                            let view_turns = if keep_upright { 0 } else { turns };
+                            let expected = pre_corners.map(|pt| turn_pt(pt, portrait, next_vp, view_turns));
+
+                            let turned_snap = make_snap(fly_screen, Some(flight), 2, next_vp_u, view_deg, turns, keep_upright, false, has_tab);
+                            host.update_snapshot(Arc::clone(&turned_snap), now_ns);
+                            let post_built = host.build_scene(next_vp, 1.0, Some(true), now_ns);
+                            let got = hero_corners(&post_built.scene, "post-turn");
+                            let max_err = expected.iter().zip(got.iter())
+                                .map(|(e, g)| (e[0] - g[0]).hypot(e[1] - g[1]))
+                                .fold(0.0f32, f32::max);
+                            assert!(
+                                max_err <= 1.0,
+                                "keep={keep_upright} open={open} turns={turns} deg={view_deg} prog={target_progress}: corner jump {max_err:.2}px > 1px (expected={expected:?}, got={got:?})",
+                            );
                         }
                     }
                 }
@@ -9921,7 +9641,6 @@ mod tests {
                     direction: GalleryFlightDirection::Open,
                     target: GalleryFlightTarget::Card(alpha_key),
                     phase: GalleryFlightPhase::Adopted,
-                    presented: None,
                     whole: None,
                     capture_pending: false,
                     canvas_size: Some([1920, 1080]),
@@ -9971,7 +9690,6 @@ mod tests {
                         direction: GalleryFlightDirection::Open,
                         target: GalleryFlightTarget::Card(beta_key),
                         phase: GalleryFlightPhase::Adopted,
-                        presented: None,
                         whole: None,
                         capture_pending: false,
                         canvas_size: Some([1920, 1080]),

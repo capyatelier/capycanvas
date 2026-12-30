@@ -627,7 +627,7 @@ impl HostState {
     pub(crate) fn retire_gallery_flight_serial(&mut self) { if let Some(s) = self.gallery_flight.and_then(|f| f.serial) { self.consumed_gallery_flight_serial = self.consumed_gallery_flight_serial.max(s); } }
     pub(crate) fn settle_gallery_flight(&mut self) {
         if let Some(f) = self.gallery_flight.as_mut() && f.serial.is_none() && f.dispatch_seq.is_some() && f.phase == layer_ui::gallery::GalleryFlightPhase::Pending {
-            (f.settled, f.presented, f.whole, f.capture_pending, f.retain_gen, self.gallery_flight_thumb) = (true, None, None, false, 0, None);
+            (f.settled, f.whole, f.capture_pending, f.retain_gen, self.gallery_flight_thumb) = (true, None, false, 0, None);
             return;
         }
         self.retire_gallery_flight_serial();
@@ -1895,7 +1895,7 @@ impl WorkspaceHost {
             if let Some(pinned) = self.state.gallery_flight_thumb.as_ref()
                 && crate::textures::gallery_thumb_key(&pinned.id) == key && ctk::hash_key((pinned.modified_ms, pinned.bytes)) == stamp
                 && let Some(flight) = self.state.gallery_flight.as_mut()
-                && flight.presented.is_none() && flight.whole.is_none()
+                && flight.whole.is_none()
             {
                 flight.whole = Some(tex);
                 if flight.doc_aspect.is_none() && size[0] > 0 && size[1] > 0 { flight.doc_aspect = Some(size[0] as f32 / size[1] as f32); }
@@ -2192,8 +2192,6 @@ impl WorkspaceHost {
             || self.has_mounted_transient();
         let hero_doc_aspect = crate::scene::active_document_size(&self.state, self.state.snapshot.as_deref())
             .map(|[w, h]| w as f32 / h as f32);
-        let has_presented = element.is_some()
-            && self.state.gallery_flight.as_ref().is_some_and(|f| !f.settled && f.key() == active_key && f.presented.is_some());
         let scrub_target = if outside_file { layer_ui::gallery::GalleryFlightTarget::LiveCanvas } else { active_key.map_or(layer_ui::gallery::GalleryFlightTarget::Missing, layer_ui::gallery::GalleryFlightTarget::Card) };
         let install_scrub_flight = |state: &mut HostState| -> Option<(u64, Option<Rect>)> {
             let Some(elem) = element else { state.retire_gallery_flight_serial(); state.clear_gallery_flight(); return None; };
@@ -2201,23 +2199,23 @@ impl WorkspaceHost {
                 !s.document.document_file.modified || active_key.and_then(|k| s.gallery.live_texture(k)).is_some()
             });
             let matching = keep.then(|| state.gallery_flight.as_ref().filter(|f| !f.settled && f.key() == active_key)).flatten();
-            let (presented, whole, pinned, retain_gen) = match matching {
-                Some(f) if f.presented.is_some() || f.whole.is_some() => (f.presented, f.whole, state.gallery_flight_thumb.clone(), f.retain_gen),
+            let (whole, pinned, retain_gen) = match matching {
+                Some(f) if f.whole.is_some() => (f.whole, state.gallery_flight_thumb.clone(), f.retain_gen),
                 _ => active_key.and_then(|k| {
                     let snap = state.snapshot.as_deref()?;
-                    snap.gallery.live_texture(k).map(|t| (None, Some(t), None, snap.gallery.texture_gen)).or_else(|| {
+                    snap.gallery.live_texture(k).map(|t| (Some(t), None, snap.gallery.texture_gen)).or_else(|| {
                         (!snap.document.document_file.modified).then(|| {
                             let (tex, _, thumb) = crate::gallery::item_picture(state, &snap.gallery, k, false);
-                            (None, tex, thumb.clone(), crate::gallery::ActiveGalleryFlight::retain_gen_for(false, tex.is_some(), thumb.is_some(), snap.gallery.texture_gen))
+                            (tex, thumb.clone(), crate::gallery::ActiveGalleryFlight::retain_gen_for(tex.is_some(), thumb.is_some(), snap.gallery.texture_gen))
                         })
                     })
-                }).unwrap_or((None, None, None, 0)),
+                }).unwrap_or((None, None, 0)),
             };
             state.retire_gallery_flight_serial();
-            if presented.is_none() && whole.is_none() { state.clear_gallery_flight(); return None; }
+            if whole.is_none() { state.clear_gallery_flight(); return None; }
             state.gallery_flight_thumb = pinned;
             state.gallery_flight = Some(crate::gallery::ActiveGalleryFlight {
-                presented, whole,
+                whole,
                 clean_fallback: state.snapshot.as_deref().is_some_and(|s| !s.document.document_file.modified),
                 paper_color: state.snapshot.as_deref().and_then(|s| s.gallery.active_paper_color), doc_aspect: hero_doc_aspect, retain_gen,
                 ..crate::gallery::ActiveGalleryFlight::new(layer_ui::gallery::GalleryFlightDirection::Close, layer_ui::gallery::GalleryFlightPhase::Adopted, scrub_target, bounds)
@@ -2235,7 +2233,7 @@ impl WorkspaceHost {
                     return UiEventOutcome::default();
                 }
                 let scrub_element = install_scrub_flight(&mut self.state);
-                self.state.screen_switch.scrub_close(scrub_element, bounds.hero_pose(has_presented), ctk::ScrubSample { progress, now_ns }, reduced, motion);
+                self.state.screen_switch.scrub_close(scrub_element, bounds.hero_pose(), ctk::ScrubSample { progress, now_ns }, reduced, motion);
                 if let Some(snap) = self.state.snapshot.as_deref() {
                     self.state.screen_switch_turns = snap.applied_quarter_turns;
                 }
@@ -2263,10 +2261,10 @@ impl WorkspaceHost {
                 if !immediate && self.state.screen_switch.is_scrubbing() {
                     self.state.screen_switch.commit_scrub(now_ns, motion);
                 } else if reversing_open && let Some(prev) = self.state.gallery_flight {
-                    self.state.screen_switch.begin_close(element, prev.canvas_bounds.hero_pose(prev.presented.is_some()), reduced || immediate, now_ns, motion);
+                    self.state.screen_switch.begin_close(element, prev.canvas_bounds.hero_pose(), reduced || immediate, now_ns, motion);
                 } else {
                     let close_element = install_scrub_flight(&mut self.state);
-                    self.state.screen_switch.begin_close(close_element, bounds.hero_pose(has_presented), reduced || immediate, now_ns, motion);
+                    self.state.screen_switch.begin_close(close_element, bounds.hero_pose(), reduced || immediate, now_ns, motion);
                     if let Some(snap) = self.state.snapshot.as_deref() {
                         self.state.screen_switch_turns = snap.applied_quarter_turns;
                     }
@@ -4097,10 +4095,6 @@ impl WorkspaceHost {
         }
     }
 
-    #[cfg(test)]
-    pub(crate) fn transition_hero_presented(&self) -> Option<(u64, [f32; 4])> {
-        self.state.gallery_flight.as_ref().and_then(|f| f.presented)
-    }
 }
 
 fn popup_item_reaches_preferences(item: &ctk::PopupItemSpec<UiAction>) -> bool {

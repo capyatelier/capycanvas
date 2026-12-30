@@ -202,8 +202,7 @@ mod thumbnails;
 pub use thumbnails::ThumbnailBatch;
 mod source_thumbnails;
 pub use present::{
-    OverviewPlacement, PaperCopyRegion, PresentedCanvasFrame, PresentedPaperCopy, TargetRetention,
-    ViewportPresenter, copy_presented_paper, presented_paper_copy_region,
+    OverviewPlacement, TargetRetention, ViewportPresenter,
     surface_supports_identity_transform,
 };
 pub use present_screen::ScreenCheck;

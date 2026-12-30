@@ -144,14 +144,14 @@ impl GalleryFlightTarget {
 pub struct GalleryFlight {
     pub serial: u64, pub dispatch_seq: Option<u64>, pub direction: GalleryFlightDirection,
     pub target: GalleryFlightTarget, pub phase: GalleryFlightPhase,
-    pub presented: Option<(u64, [f32; 4])>, pub whole: Option<u64>, pub capture_pending: bool,
+    pub whole: Option<u64>, pub capture_pending: bool,
     pub canvas_size: Option<[u32; 2]>, pub paper_color: Option<[f32; 4]>, pub instance: Option<u64>,
     pub ready: bool, pub interrupted: bool,
 }
 
 impl GalleryFlight {
     pub const fn new(serial: u64, dispatch_seq: Option<u64>, direction: GalleryFlightDirection, target: GalleryFlightTarget, phase: GalleryFlightPhase) -> Self {
-        Self { serial, dispatch_seq, direction, target, phase, presented: None, whole: None, capture_pending: false, canvas_size: None, paper_color: None, instance: None, ready: false, interrupted: false }
+        Self { serial, dispatch_seq, direction, target, phase, whole: None, capture_pending: false, canvas_size: None, paper_color: None, instance: None, ready: false, interrupted: false }
     }
     pub const fn is_adopted_open_for(&self, instance: u64) -> bool {
         matches!(self.direction, GalleryFlightDirection::Open) && matches!(self.phase, GalleryFlightPhase::Adopted) && matches!(self.instance, Some(id) if id == instance)

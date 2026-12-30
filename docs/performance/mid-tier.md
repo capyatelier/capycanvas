@@ -2803,6 +2803,22 @@ measured on the MovinkPad 11 (`082ab9aa5f` → `7f366509e0`) gave Gallery open
 Raw runs: `/mnt/localssd/titlebar-glass/ui17/sol/g-tcl/` and
 `/mnt/localssd/titlebar-glass/ui17/sol/g-movink11/`.
 
+Closing a drawing with a picture drawn from its artwork instead of a copy of
+the canvas window, measured 2026-12-30 on the MovinkPad 11: control
+`0df98582be` → candidate: this change on `ee1e438d59`, two commits before the
+control. Dev-perf APKs, blocks B A A B with ten closes each into Sketch after
+one warm-up close, thermal status 0, light theme, default settings. The small
+drawing is 1,200 × 900. The close now waits for its picture; tap to settled
+stays within the spread between blocks of one build, up to 27 ms.
+
+| Motion | Presents/s, median | Pooled p99 gap, ms | Worst gap, ms | Tap to settled, ms |
+| --- | --- | --- | --- | --- |
+| Gallery close, small drawing | 62.5 → 63.2 | 22.4 → 22.3 | 33.5 → 22.6 | 600 → 597 |
+| Gallery close, `Tier-24MP.capy` | 52.6 → 56.7 | 55.8 → 33.5 | 100.5 → 55.8 | 590 → 607 |
+| Gallery close, `Tier-24MP.capy`, zoomed | 55.3 → 56.2 | 33.5 → 33.5 | 33.5 → 33.5 | 626 → 611 |
+
+Raw runs: `artifacts/phone-ui/sketch-switcher/close-times/`.
+
 ## Drawer open and close
 
 The MovinkPad 11 was unavailable, so this ran on TCL 9491G, which has the same

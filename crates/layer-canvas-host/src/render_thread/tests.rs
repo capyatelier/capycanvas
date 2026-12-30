@@ -7378,7 +7378,7 @@ fn idle_sdr_worker_services_final_chrome_across_quiet_boundary_without_spinning_
         Arc::new(NoopWake),
         Arc::new(FrameClock::default()),
         Arc::new(ChromeStatus::new(0)),
-        WorkerSlots { presented: Arc::default(), navigator: Arc::default(), report: report.clone(), probe: Arc::default() },
+        WorkerSlots { navigator: Arc::default(), report: report.clone(), probe: Arc::default() },
         color,
         &localization,
     ))

@@ -1041,20 +1041,18 @@ impl OwnerGallery {
     }
     fn texture_in_use(&self, id: u64) -> bool {
         self.tabs.values().any(|t| t.live_texture.is_some_and(|(tex, _)| tex == id))
-            || self.flight.as_ref().is_some_and(|f| f.presented.is_some_and(|(p, _)| p == id) || f.whole == Some(id))
+            || self.flight.as_ref().is_some_and(|f| f.whole == Some(id))
     }
     fn retire_unused_texture(&mut self, id: u64) { if !self.texture_in_use(id) { self.slots.retire(id); } }
     fn set_flight(&mut self, next: Option<GalleryFlight>) {
         (self.close_borrow, self.private_open, self.opening_target, self.held_open) = (None, None, None, None);
-        self.release_flight_pictures();
+        self.release_flight_picture();
         self.flight = next;
     }
-    fn release_flight_pictures(&mut self) -> bool {
-        let Some(flight) = &mut self.flight else { return false };
-        let (p, w) = (flight.presented.take().map(|(id, _)| id), flight.whole.take());
-        if let Some(id) = p { self.retire_unused_texture(id); }
-        if let Some(id) = w && Some(id) != p { self.retire_unused_texture(id); }
-        p.is_some() || w.is_some()
+    fn release_flight_picture(&mut self) -> bool {
+        let Some(whole) = self.flight.as_mut().and_then(|flight| flight.whole.take()) else { return false };
+        self.retire_unused_texture(whole);
+        true
     }
     fn detached_borrow_matches(&self, key: DrawingKey) -> bool {
         self.tabs.values().any(|t| t.key == key) || self.in_flight_writes.values().any(|w| w.key == key)
@@ -2509,25 +2507,11 @@ impl OwnerRuntime {
     fn begin_gallery_close_flight(&mut self, tab_id: u64, target: GalleryFlightTarget, dispatch_seq: Option<u64>) -> u64 {
         let serial = self.gallery.next_flight_serial();
         let doc = self.session.engine().document();
-        let (document, canvas_size, paper_color) = (doc.scene().artwork().id, Some(doc.composition().size), active_document_paper_color(doc));
+        let (canvas_size, paper_color) = (Some(doc.composition().size), active_document_paper_color(doc));
         if let Some(key) = target.key() {
             self.gallery.set_paper_color(key, paper_color);
         }
-        let (mut presented, mut whole, mut capture_pending, mut changed) = (None, None, false, false);
-        if let GalleryFlightTarget::Card(key) = target {
-            let copy = self.session.engine().backend().copy_presented_paper(document);
-            capture_pending = copy.is_none();
-            if let Some(copy) = copy {
-                let tex_id = self.gallery.slots.alloc();
-                self.host_textures.set_extra(tex_id, copy.texture);
-                presented = Some((tex_id, copy.placement));
-                if copy.matches_document {
-                    whole = Some(tex_id);
-                    self.assign_tab_live_texture(tab_id, document, key, tex_id);
-                }
-                changed = true;
-            }
-        }
+        let capture_pending = matches!(target, GalleryFlightTarget::Card(_));
         let dirty = target.key().is_some_and(|k| self.gallery.in_flight_writes.values().any(|w| w.key == k))
             || self.drawing_tabs.session_for(&self.session, tab_id).is_some_and(|s| s.state().document_file.modified || self.gallery.tabs.get(&tab_id).is_some_and(|t| t.schedule.is_dirty(s.document_checkpoint())));
         let borrow = target.key().map(|key| (key, (!dirty).then(|| self.gallery.tabs.get(&tab_id).and_then(|t| {
@@ -2535,10 +2519,9 @@ impl OwnerRuntime {
         })).flatten()));
         self.gallery.set_flight(Some(GalleryFlight {
             serial, dispatch_seq, direction: GalleryFlightDirection::Close, target, phase: GalleryFlightPhase::Adopted,
-            presented, whole, capture_pending, canvas_size, paper_color, instance: None, ready: false, interrupted: false,
+            whole: None, capture_pending, canvas_size, paper_color, instance: None, ready: false, interrupted: false,
         }));
         self.gallery.close_borrow = borrow;
-        if changed { let _ = self.comp_tx.send(CompMsg::HostTexturesChanged); }
         serial
     }
 
@@ -2548,13 +2531,13 @@ impl OwnerRuntime {
         self.gallery.close_borrow = None;
         self.gallery.paper_colors.remove(&key);
         if let Some(flight) = &mut self.gallery.flight { flight.paper_color = None; }
-        if self.gallery.release_flight_pictures() { let _ = self.comp_tx.send(CompMsg::HostTexturesChanged); }
+        if self.gallery.release_flight_picture() { let _ = self.comp_tx.send(CompMsg::HostTexturesChanged); }
     }
 
     pub(super) fn release_canvas_gpu(&mut self) {
         self.gallery.snapshot_gpu = None;
         self.host_textures.clear_extras();
-        self.gallery.release_flight_pictures();
+        self.gallery.release_flight_picture();
         let live: Vec<u64> = self.gallery.tabs.values_mut().filter_map(|tab| tab.live_texture.take()).map(|(id, _)| id).collect();
         for id in live { self.gallery.retire_unused_texture(id); }
     }
@@ -12105,7 +12088,7 @@ mod tests {
                         && o.session().engine().document().scene().artwork().id != closed_doc
                 }));
                 let flight_key = |f: Option<&layer_ui::gallery::GalleryFlight>| {
-                    f.map(|f| (f.serial, f.direction, f.target, f.phase, f.presented, f.whole, f.capture_pending))
+                    f.map(|f| (f.serial, f.direction, f.target, f.phase, f.whole, f.capture_pending))
                 };
                 let flight_before = flight_key(owner.runtime().gallery.flight.as_ref());
                 owner.send(OwnerMsg::GalleryArtworkCaptured {
@@ -12429,7 +12412,6 @@ mod tests {
         }
         let first_gallery_snap = gallery_snap.expect("gallery snapshot after leaving");
         let flight = first_gallery_snap.gallery.flight.as_ref().expect("close flight");
-        assert!(flight.presented.is_none(), "leaving without retained presented copy must clear stale presented hero");
         assert!(flight.whole.is_none(), "leaving without whole capture must clear stale whole hero");
         assert!(first_gallery_snap.gallery.live_textures.is_empty(), "leaving while zoomed must never assign a cropped texture to live_textures");
 
@@ -12442,7 +12424,7 @@ mod tests {
                 ready_gallery_snap = snap;
             }
         }
-        assert!(ready_gallery_snap.gallery.flight.as_ref().is_some_and(|f| f.presented.is_none() && !f.capture_pending));
+        assert!(ready_gallery_snap.gallery.flight.as_ref().is_some_and(|f| !f.capture_pending));
         drop(owner);
         let _ = std::fs::remove_dir_all(&dir);
 
@@ -22050,7 +22032,6 @@ mod tests {
         }
         let gallery_snap = pump_host(&mut owner, &mut host, now_ns).expect("external leave gallery snapshot");
         let ext_flight = gallery_snap.gallery.flight.as_ref().expect("external leave flight");
-        assert!(ext_flight.presented.is_none(), "external leave must not capture presented copy");
         assert!(ext_flight.whole.is_none(), "external leave must not capture whole artwork");
         assert!(!ext_flight.capture_pending, "external leave must not wait on capture");
         assert!(gallery_snap.gallery.live_textures.is_empty(), "external leave must install zero live textures");
@@ -22074,7 +22055,6 @@ mod tests {
                 direction: layer_ui::gallery::GalleryFlightDirection::Open,
                 target: layer_ui::gallery::GalleryFlightTarget::Card(key),
                 phase: layer_ui::gallery::GalleryFlightPhase::Adopted,
-                presented: None,
                 whole: None,
                 capture_pending: false,
                 canvas_size: Some([800, 600]),
@@ -22699,7 +22679,7 @@ mod tests {
         owner.app_mut().rt.stop_canvas("simulated stop".into()).unwrap();
         assert!(owner.runtime().host_textures.latest().is_empty());
         let gallery = &owner.runtime().snapshot.gallery;
-        assert!(gallery.live_textures.is_empty() && gallery.flight.as_ref().is_none_or(|f| f.presented.is_none() && f.whole.is_none()));
+        assert!(gallery.live_textures.is_empty() && gallery.flight.as_ref().is_none_or(|f| f.whole.is_none()));
         drop(owner);
         let _ = std::fs::remove_dir_all(&dir);
     }

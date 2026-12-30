@@ -1461,17 +1461,8 @@ impl<T> WorkerJob<T> {
         let Self::Running(job) = self else { unreachable!() }; Ok(Some(job))
     }
 }
-struct PresentedCanvas {
-    device: wgpu::Device,
-    queue: wgpu::Queue,
-    frame: layer_render_wgpu::PresentedCanvasFrame,
-}
-
-type PresentedSlot = Arc<std::sync::Mutex<Option<PresentedCanvas>>>;
-
 #[derive(Default)]
 struct WorkerSlots {
-    presented: PresentedSlot,
     navigator: NavigatorSlot,
     report: Arc<FrameReport>,
     probe: Arc<std::sync::Mutex<Option<SurfaceProbeInfo>>>,
@@ -1483,7 +1474,6 @@ pub struct RenderWorker {
     platform: CanvasPlatform,
     parent: Option<Box<dyn std::any::Any>>,
     wake: Arc<dyn WakeHost>,
-    presented: PresentedSlot,
     navigator: NavigatorSlot,
     navigator_sent: Option<NavigatorTarget>,
     probe_info: Arc<std::sync::Mutex<Option<SurfaceProbeInfo>>>,
@@ -1599,16 +1589,6 @@ pub struct RenderWorker {
     pub stats: Arc<std::sync::Mutex<crate::timing::Stats>>,
 }
 impl RenderWorker {
-    pub fn copy_presented_paper(
-        &self,
-        expected_document: layer_core::PortableId,
-    ) -> Option<layer_render_wgpu::PresentedPaperCopy> {
-        let presented = self.presented.lock().ok()?.as_ref().and_then(|p| {
-            (p.frame.document == expected_document)
-                .then(|| (p.device.clone(), p.queue.clone(), p.frame.clone()))
-        })?;
-        layer_render_wgpu::copy_presented_paper(&presented.0, &presented.1, &presented.2)
-    }
     pub fn navigator_handle(&self) -> NavigatorSlot { self.navigator.clone() }
     pub fn navigator_target(&self) -> Option<NavigatorTarget> { self.navigator_sent }
     pub fn set_navigator(&mut self, target: Option<NavigatorTarget>) -> Result<(), BackendError> {
@@ -1788,7 +1768,6 @@ impl RenderWorker {
         let failure_wake = wake.clone();
         let worker_chrome = renderer.presented_chrome.clone();
         let finished_chrome = renderer.presented_chrome.clone();
-        let worker_presented = renderer.presented.clone();
         let worker_navigator = renderer.navigator.clone();
         let worker_probe_info = renderer.probe_info.clone();
         if let Some(transition) = &transition { transition.listen(renderer.commands.clone()); }
@@ -1815,7 +1794,6 @@ impl RenderWorker {
                     }
                 }
                 let slots = WorkerSlots {
-                    presented: worker_presented,
                     navigator: worker_navigator,
                     report: worker_report.clone(),
                     probe: worker_probe_info,
@@ -1898,7 +1876,6 @@ impl RenderWorker {
             platform,
             parent: None,
             wake,
-            presented: Arc::default(),
             navigator: Arc::default(),
             navigator_sent: None,
             probe_info: Arc::default(),
@@ -2290,8 +2267,7 @@ impl RenderWorker {
         self.commands = ChannelSender::new(mpsc::channel().0, self.commands.waker().clone());
         self.chrome_updates = mpsc::channel().0;
         let replies = std::mem::replace(&mut self.replies, mpsc::channel().1);
-        let presented = self.presented.lock().ok().and_then(|mut slot| slot.take());
-        let resources = (replies, presented, self.snapshot_gpu.take(), self.snapshot_job.take(), self.analysis_job.take(),
+        let resources = (replies, self.snapshot_gpu.take(), self.snapshot_job.take(), self.analysis_job.take(),
             self.analysis_candidate.take(), self.shader_activity.take(), std::mem::take(&mut self.brush_sources),
             std::mem::take(&mut self.thumbnails), std::mem::take(&mut self.brush_stamps),
             self.color_sample.take(), self.region.take(),
@@ -3281,7 +3257,6 @@ struct Worker {
     geometry: Option<Geometry>,
     geometry_changed: bool,
     wake: Arc<dyn WakeHost>,
-    presented: PresentedSlot,
     chrome_layer: Option<Arc<dyn ComposedLayer>>,
     chrome_overlay: Option<Box<dyn ComposedOverlay>>,
     shown_chrome: u64,
@@ -4071,7 +4046,7 @@ impl Worker {
         wake: Arc<dyn WakeHost>,
         clock: Arc<FrameClock>,
         presented_chrome: Arc<ChromeStatus>,
-        WorkerSlots { presented, navigator, report, probe }: WorkerSlots,
+        WorkerSlots { navigator, report, probe }: WorkerSlots,
         color: layer_core::color::DocumentColor,
         localization: &layer_ui::Localizer,
     ) -> Result<Self, String> {
@@ -4258,7 +4233,6 @@ impl Worker {
             shown_chrome: 0,
             elevated_idle_deadline_ns: None,
             wake,
-            presented,
             navigator: NavigatorSurface { target: None, presenter: None, texture: None, document_extent: [0, 0], slot: navigator, revision: 0 },
             probe_info: probe,
             drawn: 0,
@@ -5745,13 +5719,6 @@ impl Worker {
         self.presented_view = Some(camera);
         if self.presenter.tab_switch_fading() {
             self.last_fade_present_ns = Some(self.runtime.now_ns());
-        }
-        if let Ok(mut slot) = self.presented.lock() {
-            *slot = self.presenter.presented_canvas_frame().map(|frame| PresentedCanvas {
-                device: self.renderer.device().clone(),
-                queue: self.renderer.queue().clone(),
-                frame,
-            });
         }
         if let Some(frame) = &readiness {
             self.clock.frame_handed(frame, true);

@@ -3800,6 +3800,23 @@ drawer open 57.99 → 59.99, panel drag 57.66 → 57.85 and default pinch
 
 Raw runs: `/mnt/localssd/titlebar-glass/transition/perf/tcl/`.
 
+Closing a drawing with a picture drawn from its artwork instead of a copy of
+the canvas window, measured 2026-12-30 on the T8, because another session held
+the TCL 9465X: control `0df98582be` → candidate: this change on `ee1e438d59`,
+two commits before the control. Dev-perf APKs, blocks B A A B with ten closes
+each into Sketch after one warm-up close, thermal status 0, dark theme, default
+settings. The small drawing is 1,200 × 900. The close now waits for its
+picture; tap to settled stays within the spread between blocks of one build,
+up to 29 ms.
+
+| Motion | Presents/s, median | Pooled p99 gap, ms | Worst gap, ms | Tap to settled, ms |
+| --- | --- | --- | --- | --- |
+| Gallery close, small drawing | 55.2 → 56.5 | 50.3 → 50.3 | 67.0 → 67.2 | 639 → 634 |
+| Gallery close, `Tier-12MP.capy` | 51.9 → 52.5 | 83.9 → 50.3 | 217.9 → 200.8 | 620 → 631 |
+| Gallery close, `Tier-12MP.capy`, zoomed | 54.1 → 53.5 | 50.2 → 50.1 | 67.3 → 67.2 | 629 → 624 |
+
+Raw runs: `artifacts/phone-ui/sketch-switcher/close-times/`.
+
 ## Drawer open and close
 
 Measured 2026-12-21 on TCL TAB 11 Gen 2 at factory density: control
