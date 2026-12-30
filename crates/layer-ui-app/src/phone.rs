@@ -187,6 +187,7 @@ fn phone_menu_natural_extent(phone: &PhoneLayout, snap: &UiSnapshot, route: &Pho
 fn phone_settings_bar_natural_extent(
     phone: &PhoneLayout,
     snap: &UiSnapshot,
+    slot: CanvasBarSlot,
     cache: &Cell<Option<(u64, f32)>>,
 ) -> Option<(PhoneSheetKind, f32)> {
     if phone.landscape {
@@ -199,11 +200,12 @@ fn phone_settings_bar_natural_extent(
     let metrics = CAPY_METRICS.for_phone_sheet();
     let pad_t = base.content_padding[1].max(0.0);
     let pad_b = base.content_padding[3].max(0.0);
-    let footer_h = if filter_try_bar(snap).is_some() { EDGE_SHEET_FILTER_FOOTER_HEIGHT } else { 0.0 };
+    let footer_h = if slot == CanvasBarSlot::Settings && filter_try_bar(snap).is_some() { EDGE_SHEET_FILTER_FOOTER_HEIGHT } else { 0.0 };
     let corner_r = base.corner_radii[2].max(base.corner_radii[3]);
     let bottom_extra = crate::panels::tool_settings::settings_bar_phone_bottom_extra(&metrics, corner_r, pad_b + footer_h);
-    let (tool_key, count, options) = crate::panels::tool_settings::settings_bar_popover_spec(snap, false, bottom_extra)?;
+    let (tool_key, count, options) = crate::panels::tool_settings::settings_bar_popover_spec(snap, slot, false, bottom_extra)?;
     let key = hash_key((
+        slot,
         tool_key,
         count,
         options.has_position,
@@ -224,9 +226,9 @@ fn phone_settings_bar_natural_extent(
         ],
     ));
     if let Some((cached_key, cached_ext)) = cache.get() && cached_key == key {
-        return Some((PhoneSheetKind::SettingsBar, cached_ext));
+        return Some((PhoneSheetKind::Bar { slot }, cached_ext));
     }
-    let content_h = layer_ui_kit::components::number_row::SettingsBarPopover::natural_height(
+    let content_h = layer_ui_kit::components::settings_bar_popover::SettingsBarPopover::natural_height(
         &metrics,
         metrics.drawer.padding,
         count,
@@ -234,7 +236,7 @@ fn phone_settings_bar_natural_extent(
     );
     let extent = (pad_t + pad_b + footer_h + content_h).ceil();
     cache.set(Some((key, extent)));
-    Some((PhoneSheetKind::SettingsBar, extent))
+    Some((PhoneSheetKind::Bar { slot }, extent))
 }
 
 impl PhoneSheetHost {
@@ -472,7 +474,9 @@ impl PhoneSheetHost {
                 &snap.layout.phone.menu_navigation.current(),
                 &mut self.menu_pages.borrow_mut(),
             ),
-            PhoneSheetKind::SettingsBar => phone_settings_bar_natural_extent(phone, snap, &self.settings_bar_fit),
+            PhoneSheetKind::Bar { slot } => snap.bar_view(slot)
+                .filter(|bar| bar.mode.fits_phone_sheet())
+                .and_then(|_| phone_settings_bar_natural_extent(phone, snap, slot, &self.settings_bar_fit)),
             _ => None,
         }
     }
@@ -1470,7 +1474,7 @@ pub(crate) fn sliders_translation(ctx: &CapyCtx<'_>) -> [f32; 2] {
 fn sheet_a11y_node(kind: PhoneSheetKind) -> Option<accesskit::NodeId> {
     match kind {
         PhoneSheetKind::Menu => Some(layer_ui_kit::components::header::phone_menu::PHONE_MENU_NODE_ID),
-        PhoneSheetKind::SettingsBar => Some(crate::a11y::settings_bar_sheet_node_id()),
+        PhoneSheetKind::Bar { .. } => Some(crate::a11y::settings_bar_sheet_node_id()),
         PhoneSheetKind::Drawer(_) => Some(crate::a11y::TOOL_DRAWER_NODE_ID),
         PhoneSheetKind::BrushSettings => Some(layer_ui_kit::components::header::ids::FloatingPanelId::BrushSettings.node()),
         PhoneSheetKind::CommandSearch => Some(crate::a11y::COMMAND_BAR_NODE_ID),
@@ -1650,7 +1654,7 @@ pub(crate) fn sheet_retained_key(
 }
 
 pub(crate) fn filter_try_bar(snap: &UiSnapshot) -> Option<&CanvasBarView> {
-    snap.bar_view(CanvasBarSlot::Settings).filter(|bar| bar.is_trial())
+    snap.bar_view(CanvasBarSlot::Settings).filter(|bar| bar.mode.is_trial())
 }
 
 fn filter_try_bar_bounds(snap: &UiSnapshot, phone: &PhoneLayout) -> Option<Bounds> {
@@ -1711,7 +1715,7 @@ fn sheet_owns(kind: layer_ui::PhoneSheetKind, owner: ComponentKey) -> bool {
     use layer_ui::PhoneSheetKind as K;
     match kind {
         K::Menu => matches!(owner, ComponentKey::PhoneMenuShell | ComponentKey::PhoneMenu),
-        K::SettingsBar => owner == ComponentKey::Panel(PanelSlot::SettingsBarPopover, layer_ui::Panel::ToolSettings),
+        K::Bar { .. } => owner == ComponentKey::Panel(PanelSlot::SettingsBarPopover, layer_ui::Panel::ToolSettings),
         K::Drawer(_) => matches!(owner, ComponentKey::Workspace | ComponentKey::BrushSettings | ComponentKey::Drawer(DrawerId::Phone) | ComponentKey::Panel(PanelSlot::Drawer(DrawerId::Phone), _)),
         K::BrushSettings => owner == ComponentKey::BrushSettings,
         K::Calibration => owner == ComponentKey::Calibration,

@@ -20765,7 +20765,7 @@ mod tests {
                         }
                         h.owner.dispatch(UiAction::Phone { action: PhoneAction::SettingsBar { context: None, sheet: None } });
                         h.settle();
-                        assert_eq!(h.owner.session().state().active_phone_sheet(), Some(PhoneSheetKind::SettingsBar));
+                        assert_eq!(h.owner.session().state().active_phone_sheet(), Some(PhoneSheetKind::Bar { slot: layer_ui::CanvasBarSlot::Settings }));
                     }
                     Self::DrawerColor => {
                         h.owner.dispatch(UiAction::Phone { action: PhoneAction::Panel { panel: Panel::Color } });
@@ -20876,7 +20876,7 @@ mod tests {
                         h.owner.session().state().active_phone_sheet() == Some(PhoneSheetKind::Menu)
                             && h.owner.session().state().phone.menu_navigation.parent().is_some()
                     }
-                    Self::SettingsBar => h.owner.session().state().active_phone_sheet() == Some(PhoneSheetKind::SettingsBar),
+                    Self::SettingsBar => h.owner.session().state().active_phone_sheet() == Some(PhoneSheetKind::Bar { slot: layer_ui::CanvasBarSlot::Settings }),
                     Self::DrawerColor
                     | Self::DrawerFilters
                     | Self::DrawerBrushes

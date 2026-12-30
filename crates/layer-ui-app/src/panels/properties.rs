@@ -1,4 +1,3 @@
-use std::sync::Arc;
 use accesskit::{NodeId, Role};
 use ctk::a11y::focusable_node;
 use ctk::{
@@ -9,8 +8,8 @@ use ctk_scene::{CursorIcon, Rect, TextAlign};
 use layer_core::EffectValue;
 use layer_ui::{
     ContactPhase, ContextMenu, CurveEditorAction, CurveEditorTarget, EffectAction, FontRowView,
-    ImportReportAction, MessageId, NumericControl, Panel, PaperPickerAction, PropertyHeaderPart,
-    PropertyKind, PropertyColorTarget, UiAction,
+    ImportReportAction, MessageId, NumericControl, Panel, PropertyColorTarget, PropertyHeaderPart,
+    PropertyKind, UiAction,
 };
 use layer_ui_kit::components::curve::{CurveEditor, curve_contact, curve_key, curve_remove};
 use layer_ui_kit::components::charts::{
@@ -29,6 +28,15 @@ use crate::panels::{
     AppIntent, AppSliderGroup, NumericPanelControls, PanelEvent, PanelModule, PanelPart,
     menu_choice, paint_context_menu_button, bind_panel_button, PanelButtonOptions, PanelIcon, paint_panel_icon_button,
 };
+
+pub(super) fn paint_choice_button(
+    ctx: &mut PanelContentContext<'_>, rect: Rect, key: u64, (caption, label): (&str, &str),
+    action: UiAction, enabled: bool, author: Option<&str>,
+) {
+    let state = ctx.action_state(key, enabled);
+    ctx.with_inventory(|p, t, r| layer_ui_kit::components::controls::paint_panel_menu(p, t, layer_ui_kit::CapyMenuButton::ChoiceField, rect, None, caption, state, r));
+    bind_panel_button(ctx, rect, key, action, label, PanelButtonOptions { enabled, has_popup: true, author_id: author, ..Default::default() });
+}
 
 pub(super) struct PropertyBinding<'a> {
     pub layer: u64,
@@ -77,11 +85,29 @@ impl<'a> PropertyBinding<'a> {
         (on, action)
     }
 
-    pub fn picker(&self, options: &'a [Arc<str>]) -> (&'a str, UiAction) {
-        let idx = match self.control.value { EffectValue::Choice(i) => i as usize, _ => 0 };
-        let chosen = options.get(idx).or_else(|| options.first()).map_or("", |s| s.as_ref());
-        let open = if self.control.font.is_some() { FontRowView::choose(self.layer) } else { UiAction::PaperPicker { action: PaperPickerAction::Open { layer: self.layer } } };
-        (chosen, open)
+    pub fn button(&self) -> Option<(&'a str, UiAction, bool)> {
+        match &self.control.kind {
+            PropertyKind::Choice { options } => {
+                let idx = match self.control.value { EffectValue::Choice(i) => i as usize, _ => 0 };
+                let chosen = options.get(idx).or_else(|| options.first()).map_or("", |s| s.as_ref());
+                Some((chosen, self.control.picker_action(self.layer)?, true))
+            }
+            PropertyKind::Action { action } => Some((&self.control.label, (**action).clone(), false)),
+            _ => None,
+        }
+    }
+
+    pub fn paint_button(&self, ctx: &mut PanelContentContext<'_>, rect: Rect, key: u64, icon: Option<&'static str>, author: Option<&str>) {
+        let Some((caption, action, is_picker)) = self.button() else { return };
+        if is_picker {
+            paint_choice_button(ctx, rect, key, (caption, &self.control.label), action, self.enabled, author);
+        } else if let Some(icon) = icon {
+            paint_panel_icon_button(ctx, rect, key, action, &self.control.label, PanelButtonOptions { enabled: self.enabled, author_id: author, ..Default::default() }, PanelIcon::Standard(icon));
+        } else {
+            let state = ctx.action_state(key, self.enabled);
+            ctx.control_button(rect, caption, true, state);
+            bind_panel_button(ctx, rect, key, action, &self.control.label, PanelButtonOptions { author_id: author, enabled: self.enabled, ..Default::default() });
+        }
     }
 
     pub fn color(&self, ctx: &PanelContentContext<'_>) -> (Option<layer_core::color::RgbColor>, bool, UiAction) {
@@ -95,6 +121,12 @@ impl<'a> PropertyBinding<'a> {
             trial_serial: self.trial_serial,
         };
         (color, enabled, UiAction::PropertyColorMenu { target })
+    }
+
+    pub fn paint_color(&self, ctx: &mut PanelContentContext<'_>, rect: Rect, key: u64, author: Option<&str>) {
+        let (color, enabled, action) = self.color(ctx);
+        ctx.color_swatch(rect, color, key, enabled, &self.control.label);
+        bind_panel_button(ctx, rect, key, action, &self.control.label, PanelButtonOptions { enabled, author_id: author, ..Default::default() });
     }
 
     pub fn paint_curve(
@@ -394,14 +426,9 @@ impl PanelModule for PropertiesPanel {
                             author_id: author.as_deref(), role: Role::Switch, toggled: Some(on), enabled: row_enabled, ..Default::default()
                         });
                     }
-                    PropertyKind::Choice { options } if control.paper.is_some() || control.font.is_some() => {
-                        let (chosen, action) = prop.picker(options);
-                        let key = hash_key(("property-picker", layer_id, control.key.as_str()));
-                        let state = ctx.action_state(key, row_enabled);
-                        ctx.with_inventory(|paint, theme, record| layer_ui_kit::components::controls::paint_panel_menu(
-                            paint, theme, layer_ui_kit::CapyMenuButton::ChoiceField, rects.primary, None, chosen, state, record));
+                    PropertyKind::Choice { .. } if control.is_picker() => {
                         let author = ctx.declares_a11y().then(|| format!("property-{}", control.key));
-                        bind_panel_button(ctx, rects.primary, key, action, label, PanelButtonOptions { author_id: author.as_deref(), enabled: row_enabled, ..Default::default() });
+                        prop.paint_button(ctx, rects.primary, hash_key(("property-picker", layer_id, control.key.as_str())), None, author.as_deref());
                         visit_font_notes(control, row, &m, |text, button, rect| {
                             if !button { return ctx.text_lines(rect, text, TextRole::CaptionSecondary, TextAlign::Start, Some(FONT_NOTE_LINES as u32)); }
                             let key = hash_key(("property-original-font", layer_id));
@@ -421,11 +448,8 @@ impl PanelModule for PropertiesPanel {
                         paint_context_menu_button(ctx, rects.primary, layer_ui_kit::CapyMenuButton::ChoiceField, None, chosen, key, model);
                     }
                     PropertyKind::Color { .. } => {
-                        let (color, enabled, action) = prop.color(ctx);
                         let (swatch, bucket) = (rects.primary, rects.secondary);
-                        let swatch_key = hash_key(("property-color-edit", layer_id, control.key.as_str()));
-                        ctx.color_swatch(swatch, color, swatch_key, enabled, label);
-                        bind_panel_button(ctx, swatch, swatch_key, action, label, PanelButtonOptions { enabled, ..Default::default() });
+                        prop.paint_color(ctx, swatch, hash_key(("property-color-edit", layer_id, control.key.as_str())), None);
                         if let (Some(br), Some(action)) = (bucket, &control.color_action) {
                             let key = hash_key(("property-color-bucket", layer_id, control.key.as_str()));
                             let caption = snapshot.settings.localization.text(MessageId::NATIVE_COLOR_USE_SELECTED);
@@ -443,14 +467,9 @@ impl PanelModule for PropertiesPanel {
                     PropertyKind::Gradient => {
                         self.gradient.paint(ctx, row, control, &self.numbers, row_enabled);
                     }
-                    PropertyKind::Action { action } => {
-                        let key = hash_key(("property-action", layer_id, control.key.as_str()));
-                        let state = ctx.action_state(key, row_enabled);
-                        ctx.control_button(rects.primary, label, true, state);
+                    PropertyKind::Action { .. } => {
                         let author = ctx.declares_a11y().then(|| format!("property-{}", control.key));
-                        bind_panel_button(ctx, rects.primary, key, (**action).clone(), label, PanelButtonOptions {
-                            author_id: author.as_deref(), enabled: row_enabled, ..Default::default()
-                        });
+                        prop.paint_button(ctx, rects.primary, hash_key(("property-action", layer_id, control.key.as_str())), None, author.as_deref());
                     }
                 }
             });
@@ -498,9 +517,9 @@ mod tests {
         fn handle(&mut self, ctx: &mut Self::EventCtx<'_>, _: Option<&ctk::RoutedHit<u8, u8>>, _: Rect, input: ComponentInput<'_, u8, u8>) -> Update<AppIntent> {
             let ComponentInput::Pointer(ev, _) = input else { return Update::ignored() };
             let pctx = crate::panels::PanelEventCtx {
-                panel_mount: ctx.mount, is_primary: true, phone_active: false, snapshot: None, live_snapshot: None,
+                panel_mount: ctx.mount, is_primary: true, snapshot: None, live_snapshot: None,
                 hits: &ctx.hits, parts: &ctx.parts, scroll_offsets: &[], scroll_bindings: &ctx.nodes, outer_scroll: None, scale: 1.0,
-                next_action_seq: &mut ctx.seq, bubbles: &mut ctx.bubbles, control_surface: None,
+                next_action_seq: &mut ctx.seq, bubbles: &mut ctx.bubbles, control_surface: None, bar_slot: None,
             };
             PropertiesPanel::curve_pointer(&mut ctx.panel.curve_drag, &mut ctx.panel.curve_points, ev, Some(&self.part), self.rect, &pctx)
                 .unwrap_or_else(Update::ignored)

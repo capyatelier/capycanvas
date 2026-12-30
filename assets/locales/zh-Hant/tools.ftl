@@ -1113,7 +1113,6 @@ text-align-center = 置中
 text-align-end = 末端
 text-align-justify = 左右對齊
 text-justify-needs-box = 只有文字方塊中的文字才能左右對齊
-text-more-settings = 所有文字設定
 text-shown-only = 此文字是由較新版本的{ common-app-name }儲存的。請更新{ common-app-name }，以修改其內容。
 text-flow = 方向
 text-flow-horizontal = 橫排

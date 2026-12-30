@@ -461,6 +461,7 @@ fn command_bar_single_choice_group_keeps_its_submenu_in_more() {
     s.state.canvas_bar = Some(CanvasBarView {
         context,
         key: None,
+        mode: BarMode::Standard,
         resettable: false,
         label: None,
         entries: Vec::new(),
@@ -3868,7 +3869,7 @@ fn settings_bar_reset_engine_sync_for_rulers_clone_and_enclose_fill() {
         seq += 1;
     };
     let double_tap_reset = |s: &mut UiSession<Recorder>, id: &str| {
-        let binding = s.test_controls().resolve_settings_bar_reset(id)
+        let binding = s.test_controls().resolve_bar_reset(CanvasBarSlot::Settings, id)
             .unwrap_or_else(|| panic!("expected reset binding for {id}"));
         s.dispatch(ControlInput::tap(binding.control)).unwrap();
         s.dispatch(ControlInput::double_tap_reset(binding.control, None)).unwrap();
@@ -3916,7 +3917,7 @@ fn settings_bar_reset_engine_sync_for_rulers_clone_and_enclose_fill() {
     invoke(&mut s, CommandId::FillAreasAnyColour);
     pen_at(&mut s, PenPhase::Down, [400., 400.]);
     pen_at(&mut s, PenPhase::Move, [460., 420.]);
-    assert!(s.test_controls().resolve_settings_bar_reset("fill-areas").is_none(),
+    assert!(s.test_controls().resolve_bar_reset(CanvasBarSlot::Settings, "fill-areas").is_none(),
         "Finding 8: fill-areas offers no reset during active enclosure");
     assert!(s.dispatch(UiAction::ResetToolSetting { id: "fill-areas".into() }).is_err(),
         "Finding 8: direct ResetToolSetting rejects fill-areas during active enclosure");
@@ -3988,6 +3989,7 @@ fn settings_bar_restarts_from_natural_widths_after_dropping_a_slot() {
     let bar = CanvasBarView {
         context: CanvasBarContext { kind: CanvasBarKind::Settings, generation: 1 },
         key: Some("test".into()),
+        mode: BarMode::Standard,
         label: None,
         items: vec![mode, slider("first"), toggle, scope],
         entries: Vec::new(),
@@ -4009,4 +4011,88 @@ fn settings_bar_restarts_from_natural_widths_after_dropping_a_slot() {
     let fit = fit_settings_bar_in(&bar, &measure, 404., false);
     let widths: Vec<(&str, f32, bool)> = fit.items.iter().map(|r| (r.id.as_str(), r.bounds.width, r.compact)).collect();
     assert_eq!(widths, vec![("mode", 108., false), ("first", 150., false), ("filter-scope", 96., false)]);
+}
+
+#[test]
+fn command_bar_with_registered_key_and_rows_shares_offers_menus_resets_and_phone_sheet() {
+    let mut s = sketch_session();
+    s.dispatch(UiAction::Invoke { command: CommandId::RectangleSelect }).unwrap();
+    s.dispatch(UiAction::Invoke { command: CommandId::SelectAll }).unwrap();
+    let settings_bar = s.state.settings_bar.clone().expect("settings bar active alongside selection");
+    let mut sel = s.state.canvas_bar.clone().expect("selection command bar");
+    assert!(!sel.has_drawer() && sel.mode == BarMode::Standard);
+    let mut entries = Vec::new();
+    for (idx, mut item) in sel.items.iter().cloned().enumerate() {
+        let id = item.menu.map_or_else(|| format!("sel-{idx}"), |m| m.id().to_owned());
+        item.setting = Some(CanvasBarSetting { id: id.clone(), face: CanvasBarFace::Action, row: CanvasBarRow::Bottom, dot_roles: Vec::new() });
+        if idx == 0 {
+            item.reset_plan = Some(crate::control_offers::ResetPlan::Action(UiAction::Invoke { command: CommandId::InvertSelection }));
+        }
+        let visible = item.menu != Some(CanvasBarMenu::Refine);
+        entries.push(SettingsBarEntry { id, visible, item: Some(item), reset: None });
+    }
+    sel.key = Some("filter/selection".into());
+    sel.mode = BarMode::KeepClear;
+    sel.items = entries.iter().filter(|e| e.visible).filter_map(|e| e.item.clone()).collect();
+    sel.entries = entries;
+    sel.anchor = Some([100.0, 100.0, 400.0, 300.0]);
+    assert!(sel.has_drawer() && sel.stays_in_zen() && !sel.is_trial() && !sel.mode.blocks_canvas() && !sel.mode.fits_phone_sheet());
+    let sel_ctx = sel.context;
+    let item_count = sel.items.len();
+    let comp_count = sel.completion.len();
+    s.state.canvas_bar = Some(sel);
+    let measured = s.dispatch(UiAction::MeasureCanvasBar {
+        measure: CanvasBarMeasure { context: sel_ctx, label: 0.0, items: vec![44.0; item_count], completion: vec![44.0; comp_count], more: 36.0, height: 36.0, gap: 4.0, padding: 6.0 },
+    }).unwrap();
+    let all = UiChange { revision: s.state.revision + 1, regions: regions::ALL, ..measured };
+    let snap = UiSnapshot::from_state(&s.state, all, 0).publish_session(&mut s, all, 1);
+
+    assert!(snap.canvas_bar_menu(sel_ctx, CanvasBarMenuId::More).is_none(), "opted-in bar drops popup More menu");
+    assert!(snap.canvas_bar_menu(sel_ctx, CanvasBarMenuId::Named(CanvasBarMenu::Copy)).is_some());
+    assert!(snap.canvas_bar_menu(sel_ctx, CanvasBarMenuId::Named(CanvasBarMenu::Refine)).is_some(), "hidden row submenu published");
+    assert!(snap.controls.resolve_bar_reset(CanvasBarSlot::Command, "sel-0").is_some(), "command slot reset bound");
+    assert!(snap.controls.resolve_bar_reset(CanvasBarSlot::Settings, "sel-0").is_none(), "resets stay slot-scoped");
+    assert_ne!(settings_bar.context, sel_ctx);
+
+    s.dispatch(UiAction::Phone { action: PhoneAction::SettingsBar { context: Some(settings_bar.context), sheet: None } }).unwrap();
+    assert_eq!(s.state.active_phone_sheet(), Some(PhoneSheetKind::Bar { slot: CanvasBarSlot::Settings }));
+    let serial_settings = s.state.phone.sheet_serial;
+
+    s.dispatch(UiAction::Phone { action: PhoneAction::SettingsBar { context: Some(sel_ctx), sheet: Some(serial_settings) } }).unwrap();
+    assert_eq!(s.state.active_phone_sheet(), Some(PhoneSheetKind::Bar { slot: CanvasBarSlot::Command }));
+    let serial_command = s.state.phone.sheet_serial;
+    assert_ne!(serial_command, serial_settings, "switching phone bar sheet owner advances serial");
+
+    s.dispatch(UiAction::Phone { action: PhoneAction::DismissSheet { sheet: Some(serial_settings) } }).unwrap();
+    assert_eq!(s.state.active_phone_sheet(), Some(PhoneSheetKind::Bar { slot: CanvasBarSlot::Command }), "stale DismissSheet leaves new owner open");
+
+    let _ = s.retire_settings_bar();
+    assert_eq!(s.state.active_phone_sheet(), Some(PhoneSheetKind::Bar { slot: CanvasBarSlot::Command }), "retiring settings bar keeps command sheet");
+    s.dispatch(UiAction::Invoke { command: CommandId::Deselect }).unwrap();
+    assert_eq!(s.state.active_phone_sheet(), None, "deselecting closes command bar phone sheet");
+
+    let mut phone = UiSession::blank_on_screen(
+        Recorder::default(), [360, 740], Platform::Android, Localizer::shared(UiLanguage::English),
+        Some(crate::ScreenInfo { extent: [360, 740], ppi: Some(160) }), layer_core::MemoryBudget::process(),
+    ).unwrap();
+    let _ = phone.finish_workspace_startup();
+    phone.set_viewport([360., 740.], [360, 740]).unwrap();
+    phone.dispatch(UiAction::Invoke { command: CommandId::RectangleSelect }).unwrap();
+    phone.dispatch(UiAction::Invoke { command: CommandId::ShowToolSettingsBar }).unwrap();
+    phone.dispatch(UiAction::Invoke { command: CommandId::SelectAll }).unwrap();
+    let mut psel = phone.state.canvas_bar.clone().expect("phone selection bar");
+    psel.key = Some("filter/selection".into());
+    psel.mode = BarMode::KeepClear;
+    let psel_ctx = psel.context;
+    phone.state.canvas_bar = Some(psel);
+    phone.dispatch(UiAction::Phone { action: PhoneAction::SettingsBar { context: Some(psel_ctx), sheet: None } }).unwrap();
+    assert_eq!(phone.state.active_phone_sheet(), Some(PhoneSheetKind::Bar { slot: CanvasBarSlot::Command }));
+    phone.dispatch(UiAction::Invoke { command: CommandId::ShowToolSettingsBar }).unwrap();
+    assert_eq!(phone.state.active_phone_sheet(), Some(PhoneSheetKind::Bar { slot: CanvasBarSlot::Command }), "hiding tool settings bar keeps command bar sheet open");
+    phone.dispatch(UiAction::Invoke { command: CommandId::ShowToolSettingsBar }).unwrap();
+    let pset_ctx = phone.state.settings_bar.as_ref().expect("phone settings bar").context;
+    phone.dispatch(UiAction::Phone { action: PhoneAction::SettingsBar { context: Some(pset_ctx), sheet: None } }).unwrap();
+    assert_eq!(phone.state.active_phone_sheet(), Some(PhoneSheetKind::Bar { slot: CanvasBarSlot::Settings }));
+    phone.dispatch(UiAction::Invoke { command: CommandId::ShowToolSettingsBar }).unwrap();
+    assert_eq!(phone.state.active_phone_sheet(), None, "hiding tool settings bar closes settings owner sheet");
 }

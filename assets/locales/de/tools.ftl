@@ -1143,7 +1143,6 @@ text-align-center = Mitte
 text-align-end = Ende
 text-align-justify = Blocksatz
 text-justify-needs-box = Blocksatz braucht ein Textfeld
-text-more-settings = Alle Texteinstellungen
 text-shown-only = Dieser Text wurde mit einer neueren Version von { common-app-name } gespeichert. Aktualisiere { common-app-name }, um die Wörter zu ändern.
 text-flow = Richtung
 text-flow-horizontal = Horizontal

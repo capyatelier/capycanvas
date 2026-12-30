@@ -200,6 +200,7 @@ pub(crate) struct SessionReports {
     pub(crate) settings_bar_pending: Option<(SettingsBarPendingKey, (layer_ui::CanvasBarLayout, layer_ui::SettingsBarFit))>,
     popup_open: bool,
     quick_menu_geometry: Option<(u32, Panel, layer_ui::Bounds, Vec<layer_ui::Bounds>)>,
+    settings_bar_popover: Option<layer_ui::Bounds>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -250,6 +251,7 @@ pub(crate) struct LayoutTree {
     pub(crate) content_dismissal: Option<(u64, ContentDismissalTarget)>,
     pub(crate) sheet_extent: Option<crate::phone::BuiltSheetExtent>,
     pub(crate) gallery_texture_gen: u64,
+    pub(crate) settings_bar_popover: Option<Rect>,
 }
 impl LayoutTree {
     pub(crate) fn quick_menu_bounds(&self) -> Option<layer_ui::Bounds> {
@@ -302,6 +304,7 @@ impl Default for LayoutTree {
             content_dismissal: None,
             sheet_extent: None,
             gallery_texture_gen: 0,
+            settings_bar_popover: None,
         }
     }
 }
@@ -573,6 +576,7 @@ pub(crate) struct HostState {
     pub(crate) file_drop: ctk::DropHover<layer_ui::FileDropHint>,
     pub(crate) cached_theme: RefCell<Option<CachedTheme>>,
     pub(crate) strip_corner: Cell<layer_ui::ColorStripCorner>,
+    pub(crate) bar_more_rects: [Cell<Option<Rect>>; 2],
     pub(crate) window_active: bool,
     pub(crate) configuration_scroll: ScrollView,
     pub(crate) configuration_sliders: crate::panels::AppSliderGroup,
@@ -693,6 +697,7 @@ impl HostState {
             file_drop: ctk::DropHover::default(),
             cached_theme: RefCell::new(None),
             strip_corner: Cell::default(),
+            bar_more_rects: [Cell::new(None), Cell::new(None)],
             window_active: true,
             configuration_scroll: ScrollView::new(ScrollAreaKey(ctk::hash_key("panel-configuration"))),
             configuration_sliders: ctk::SliderGroup::with_filter(|id| matches!(id, crate::SliderId::Configuration(_))),
@@ -833,6 +838,12 @@ impl HostState {
     pub(crate) fn presented_snapshot<'a>(&'a self, layout: &'a LayoutTree) -> Option<&'a UiSnapshot> {
         presented_snapshot_in(self.has_presented_scene, self.snapshot.as_deref(), layout)
     }
+    pub(crate) fn bar_more_rect(&self, slot: layer_ui::CanvasBarSlot) -> Option<Rect> {
+        self.bar_more_rects[usize::from(slot.is_settings())].get()
+    }
+    pub(crate) fn set_bar_more_rect(&self, slot: layer_ui::CanvasBarSlot, rect: Option<Rect>) {
+        self.bar_more_rects[usize::from(slot.is_settings())].set(rect);
+    }
     pub(crate) fn with_panel<R>(
         &mut self, layout: &LayoutTree, mount: MountId, scroll_offsets: &[ScrollHitOffset],
         f: impl FnOnce(&mut dyn PanelModule, &mut PanelEventCtx<'_>) -> R,
@@ -844,9 +855,10 @@ impl HostState {
             let snap = presented_snapshot_in(self.has_presented_scene, self.snapshot.as_deref(), layout);
             let is_primary = self.panels.is_primary(mount);
             let control_surface = self.panels.control_surface_for(mount, snap);
+            let bar_slot = self.panels.bar_slot_for(mount, snap);
             let outer_scroll = (self.panels.slot_for(mount) == Some(crate::hit::PanelSlot::Drawer(DrawerId::Phone)))
                 .then_some(&mut self.phone.drawer_scroll);
-            let mut ctx = panel_event_ctx(is_primary, control_surface, snap, self.snapshot.as_deref(), layout, mount, scroll_offsets, outer_scroll, &mut self.shell.next_action_seq, &mut self.bubbles.interaction);
+            let mut ctx = panel_event_ctx(is_primary, control_surface, bar_slot, snap, self.snapshot.as_deref(), layout, mount, scroll_offsets, outer_scroll, &mut self.shell.next_action_seq, &mut self.bubbles.interaction);
             f(self.panels.get_mut_by_mount(mount)?, &mut ctx)
         };
         let has_rename = self.panels.mount_has_inline_rename(mount);
@@ -1123,7 +1135,7 @@ impl<'a> CapyEventCtx<'a> {
         let area = crate::bubbles::bubble_work_area(state.snapshot.as_deref(), hit_layout.resolved.as_deref(), hit_layout.viewport);
         state.bubbles.interaction.set_work_area(area);
         let snap = presented_snapshot_in(state.has_presented_scene, state.snapshot.as_deref(), hit_layout);
-        let mut ctx = panel_event_ctx(state.panels.is_primary(mount), Some(layer_ui::ControlSurface::Toolbar), snap, state.snapshot.as_deref(), hit_layout, mount, self.scroll_offsets, None, &mut state.shell.next_action_seq, &mut state.bubbles.interaction);
+        let mut ctx = panel_event_ctx(state.panels.is_primary(mount), Some(layer_ui::ControlSurface::Toolbar), None, snap, state.snapshot.as_deref(), hit_layout, mount, self.scroll_offsets, None, &mut state.shell.next_action_seq, &mut state.bubbles.interaction);
         f(&mut state.configuration_sliders, &mut ctx)
     }
     pub(crate) fn with_panel(
@@ -1139,12 +1151,12 @@ fn presented_snapshot_in<'a>(has_presented_scene: bool, live: Option<&'a UiSnaps
 }
 #[allow(clippy::too_many_arguments)]
 fn panel_event_ctx<'a>(
-    is_primary: bool, control_surface: Option<layer_ui::ControlSurface>, snapshot: Option<&'a UiSnapshot>, live_snapshot: Option<&'a UiSnapshot>, layout: &'a LayoutTree, mount: MountId, scroll_offsets: &'a [ScrollHitOffset],
+    is_primary: bool, control_surface: Option<layer_ui::ControlSurface>, bar_slot: Option<layer_ui::CanvasBarSlot>, snapshot: Option<&'a UiSnapshot>, live_snapshot: Option<&'a UiSnapshot>, layout: &'a LayoutTree, mount: MountId, scroll_offsets: &'a [ScrollHitOffset],
     outer_scroll: Option<&'a mut ScrollView>,
     next_action_seq: &'a mut u64, bubbles: &'a mut layer_ui_kit::components::bubble::BubbleInteraction,
 ) -> PanelEventCtx<'a> {
     PanelEventCtx {
-        panel_mount: mount, is_primary, control_surface, phone_active: layout.resolved.as_ref().is_some_and(|r| r.phone.is_some()),
+        panel_mount: mount, is_primary, control_surface, bar_slot,
         snapshot, live_snapshot, hits: &layout.hits, parts: &layout.parts, scroll_offsets,
         scroll_bindings: &layout.scroll_bindings, outer_scroll, scale: layout.scale, next_action_seq, bubbles,
     }
@@ -3309,32 +3321,27 @@ impl WorkspaceHost {
             slider_captured
             || (toolbar_context_changed && matches!(captured, Some(ComponentKey::BrushSettings)) && self.state.brush_settings.has_brush_contact())
         );
-        let active_bar_ctx = |snap: &UiSnapshot, command: bool| {
-            let slot = if command { layer_ui::CanvasBarSlot::Command } else { layer_ui::CanvasBarSlot::Settings };
+        let active_bar_ctx = |snap: &UiSnapshot, slot: layer_ui::CanvasBarSlot| {
             snap.bar_view(slot)
-                .filter(|_| !snap.bar_presentation(slot).is_some_and(|p| p.suppressed))
+                .filter(|b| b.mode.is_keep_clear() || !snap.bar_presentation(slot).is_some_and(|p| p.suppressed))
                 .map(|b| b.context)
         };
-        let command_editor = self.state.snapshot.as_deref().is_some_and(|snap| {
-            matches!(
-                self.state.panels.bar_editor_target(snap),
-                Some((_, crate::panels::tool_settings::BarPopoverTarget::CommandGroup { .. }))
-            )
-        });
+        let popover_slot = self.state.snapshot.as_deref()
+            .map_or(layer_ui::CanvasBarSlot::Settings, |snap| self.state.panels.active_bar_drawer_slot(snap));
         let bar_tap_changed = self.state.snapshot.as_deref().is_some_and(|s| {
             s.controls.settings_bar_tap_owner != next.controls.settings_bar_tap_owner
-                || active_bar_ctx(s, false).is_some() != active_bar_ctx(&next, false).is_some()
-                || active_bar_ctx(s, true) != active_bar_ctx(&next, true)
+                || active_bar_ctx(s, layer_ui::CanvasBarSlot::Settings).is_some() != active_bar_ctx(&next, layer_ui::CanvasBarSlot::Settings).is_some()
+                || active_bar_ctx(s, layer_ui::CanvasBarSlot::Command) != active_bar_ctx(&next, layer_ui::CanvasBarSlot::Command)
         });
         let brush_preset_changed = self.state.snapshot.as_deref().is_some_and(|s| {
             s.brush_settings.as_ref().map(|v| (v.page, v.available, v.preset)) != next.brush_settings.as_ref().map(|v| (v.page, v.available, v.preset))
         });
         let doc_changed = self.state.snapshot.as_deref().is_some_and(|s| s.document.document_file.epoch != next.document.document_file.epoch);
         let cancel_settings_bar = matches!(captured, Some(ComponentKey::Panel(slot, Panel::ToolSettings)) if slot.is_settings_bar())
-            && self.state.snapshot.as_deref().map(|s| active_bar_ctx(s, command_editor)) != Some(active_bar_ctx(&next, command_editor));
+            && self.state.snapshot.as_deref().map(|s| active_bar_ctx(s, popover_slot)) != Some(active_bar_ctx(&next, popover_slot));
         let carries_tile = self.state.bubbles.interaction.is_pulling() || self.state.workspace.dragged_tile().is_some();
         let cancel_revoked_surface = !carries_tile && matches!(captured, Some(ComponentKey::Panel(slot, panel))
-            if crate::panel_ctx::panel_control_surface(slot, panel, command_editor)
+            if crate::panel_ctx::panel_control_surface(slot, panel, popover_slot)
                 .is_some_and(|surface| self.state.snapshot.as_deref().is_some_and(|s| s.controls.surface_revocation(surface) != next.controls.surface_revocation(surface))));
         self.components.clear_double_click_if(|owner| workspace_changed
             || (bar_tap_changed && matches!(owner, ComponentKey::Panel(slot, Panel::ToolSettings) if slot.is_settings_bar()))
@@ -3612,7 +3619,7 @@ impl WorkspaceHost {
     }
     pub(crate) fn popup_open(&self) -> bool {
         self.state.popups.top_menu().is_some() || self.state.workspace.zoom.is_open()
-            || self.state.panels.transient_opener(self.state.snapshot.as_deref()).is_some()
+            || self.state.panels.has_blocking_popover(self.state.snapshot.as_deref())
     }
 
     fn is_outside_quick_menu_drag_source(&self, layout: &LayoutTree, position: [f32; 2]) -> bool {
@@ -3728,6 +3735,7 @@ impl WorkspaceHost {
             }
             None => (None, Vec::new()),
         };
+        let settings_bar_popover = layout.settings_bar_popover.map(layer_ui_kit::rect_to_bounds);
         let facts = layer_ui::ChromeFacts {
             popup_open: self.popup_open(),
             content_drawer: drawer.map(|(bounds, _)| bounds),
@@ -3737,6 +3745,7 @@ impl WorkspaceHost {
             keep_quick_menu,
             expanded_panel: layout.expansion.as_ref().map(|(expansion, _)| *expansion),
             contact_tab,
+            settings_bar_popover,
             ..Default::default()
         };
         Some((event, facts, viewport))
@@ -3753,12 +3762,17 @@ impl WorkspaceHost {
                 let tabs = self.state.layout.quick_menu_tabs(qm.menu);
                 Some((qm.menu, active, bounds, tabs))
             });
-        if self.state.reports.popup_open == popup_open && self.state.reports.quick_menu_geometry == quick_menu_geometry {
+        let settings_bar_popover = self.state.layout.settings_bar_popover.map(layer_ui_kit::rect_to_bounds);
+        if self.state.reports.popup_open == popup_open
+            && self.state.reports.quick_menu_geometry == quick_menu_geometry
+            && self.state.reports.settings_bar_popover == settings_bar_popover
+        {
             return None;
         }
         let change = self.chrome_change(&self.state.layout, layer_ui::ChromeEvent::Refresh, None, self.state.layout.viewport, false)?;
         self.state.reports.popup_open = popup_open;
         self.state.reports.quick_menu_geometry = quick_menu_geometry;
+        self.state.reports.settings_bar_popover = settings_bar_popover;
         Some(change)
     }
 
@@ -3860,6 +3874,24 @@ impl WorkspaceHost {
                         }
                         out.needs_rebuild = true;
                         out.ops.push(ui(UiAction::Gallery { action }));
+                    }
+                    AppIntent::ToggleBarDrawer { slot } => {
+                        if let Some(snap) = self.state.snapshot.clone()
+                            && let Some(bar) = snap.bar_view(slot).filter(|b| b.has_drawer())
+                        {
+                            if self.state.layout.resolved.as_ref().is_some_and(|r| r.phone.is_some()) {
+                                let _ = self.state.panels.dismiss_transient(None);
+                                out.ops.push(ui(UiAction::Phone {
+                                    action: layer_ui::PhoneAction::SettingsBar {
+                                        context: Some(bar.context),
+                                        sheet: Some(snap.layout.phone.sheet_serial),
+                                    },
+                                }));
+                                out.needs_rebuild = true;
+                            } else if self.state.panels.toggle_bar_drawer(slot, &snap) {
+                                out.needs_rebuild = true;
+                            }
+                        }
                     }
                     AppIntent::Session(crate::SessionCommand::Ui(UiAction::Control {
                         input: layer_ui::ControlInput::OpenEditor { source },

@@ -46,7 +46,6 @@ pub enum TextAction {
     Erase { forward: bool, span: TextSpan },
     Reach { point: [f64; 2], reach: TextReach },
     Look { look: TextLook },
-    Properties,
     Fonts {
         #[serde(default, skip_serializing_if = "Option::is_none")] beside: Option<[i32; 4]>,
         #[serde(default, skip_serializing_if = "Option::is_none")] layer: Option<u64>,
@@ -934,7 +933,6 @@ impl<R: CanvasRenderer> UiSession<R> {
                 self.refresh_commands();
                 return Ok(self.changed(regions::DOCUMENT | regions::COMMANDS, true));
             }
-            TextAction::Properties => return self.reveal_panel(crate::Panel::Properties),
             TextAction::Font { pick, group } if self.typing.fonts_for.is_some() => self.dress_selected_text(pick, group)?,
             action => {
                 self.remember_text(&action)?;
@@ -1108,7 +1106,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                     visit.pending_kern = None;
                 }
             }
-            TextAction::New | TextAction::Edit | TextAction::Letters { .. } | TextAction::SendLetterBack | TextAction::BringLetterForward | TextAction::ResetLetter | TextAction::Properties | TextAction::FinishMarked | TextAction::Done | TextAction::Fonts { .. } | TextAction::FavoriteFont { .. } | TextAction::AddFont | TextAction::OpenReading | TextAction::SetReadingInput { .. } | TextAction::ReadingUndo | TextAction::ReadingRedo | TextAction::ReadingNext | TextAction::ReadingPrevious | TextAction::AcceptReading | TextAction::CancelReading | TextAction::RemoveReading => (),
+            TextAction::New | TextAction::Edit | TextAction::Letters { .. } | TextAction::SendLetterBack | TextAction::BringLetterForward | TextAction::ResetLetter | TextAction::FinishMarked | TextAction::Done | TextAction::Fonts { .. } | TextAction::FavoriteFont { .. } | TextAction::AddFont | TextAction::OpenReading | TextAction::SetReadingInput { .. } | TextAction::ReadingUndo | TextAction::ReadingRedo | TextAction::ReadingNext | TextAction::ReadingPrevious | TextAction::AcceptReading | TextAction::CancelReading | TextAction::RemoveReading => (),
         }
         visit.note(&before, kind, self.typing.trial.is_some());
         Ok(())
@@ -1816,7 +1814,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         let (layer, item) = match (visit.place, visit.balloon) {
             (Some(place), _) => (place.layer, Some(place.item)),
             (None, Some(bv)) => (bv.layer, None),
-            (None, None) => return None,
+            (None, None) => (self.engine.document().working.occurrence?, None),
         };
         let range = if visit.words.selection.is_empty() {
             (0, visit.words.story.text.len())

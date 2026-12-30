@@ -244,7 +244,7 @@ pub use clipboard::{clipboard_document, clipboard_placed_document, clipboard_col
 pub use notices::{Notice, NoticeAction, NoticeActionId, refusal_message};
 pub use rulers::{GuideLook, RulerAction};
 pub(crate) use canvas_bar::brush_bar_key_id;
-pub use canvas_bar::{BRUSH_GUIDES_SETTING_ID, LOADING_MIN_SHOWN_NS, BRUSH_LOADING_SHOW_DELAY_NS, BrushLoadingView, CANVAS_BAR_REAPPEAR_MS, CanvasBarActionState, CanvasBarContext, CanvasBarDropdown, CanvasBarEditorGroup, CanvasBarFace, CanvasBarMenuId, CanvasBarItem, CanvasBarKind, CanvasBarMenu, CanvasBarLayout, CanvasBarPresentation, CanvasBarMeasure, CanvasBarPlacement, CanvasBarRow, CanvasBarSetting, CanvasBarSide, CanvasBarSlot, CanvasBarView, ColorDotRole, ColorTrackKind, FittedBarRect, LevelsBarModel, LevelsMarker, LevelsMarkerRole, SettingsBarEntry, SettingsBarFit, fit_settings_bar_in, format_bar_count, is_settings_bar_key, nearest_settings_bar_position, option_setting_id, place_canvas_bar, place_settings_bar, place_settings_bar_at, place_settings_bar_box, property_menu_id, resolve_bar_entries, setting_face, settings_bar_area, settings_bar_slot_area, tool_option_face, tool_option_icon};
+pub use canvas_bar::{BRUSH_GUIDES_SETTING_ID, BarMode, LOADING_MIN_SHOWN_NS, BRUSH_LOADING_SHOW_DELAY_NS, BrushLoadingView, CANVAS_BAR_REAPPEAR_MS, CanvasBarActionState, CanvasBarContext, CanvasBarDropdown, CanvasBarEditorGroup, CanvasBarFace, CanvasBarMenuId, CanvasBarItem, CanvasBarKind, CanvasBarMenu, CanvasBarLayout, CanvasBarPresentation, CanvasBarMeasure, CanvasBarPlacement, CanvasBarRow, CanvasBarSetting, CanvasBarSide, CanvasBarSlot, CanvasBarView, ColorDotRole, ColorTrackKind, FittedBarRect, LevelsBarModel, LevelsMarker, LevelsMarkerRole, SettingsBarEntry, SettingsBarFit, fit_settings_bar_in, format_bar_count, is_settings_bar_key, nearest_settings_bar_position, option_setting_id, place_canvas_bar, place_settings_bar, place_settings_bar_at, place_settings_bar_box, property_menu_id, resolve_bar_entries, setting_face, settings_bar_area, settings_bar_slot_area, tool_option_face, tool_option_icon};
 pub(crate) use canvas_bar::{CANVAS_BAR_MARGIN, TWO_ROW_OUTER_PADDING, max_two_row_settings_bar_height, short_label};
 pub use art_layers::{
     GradientToolSettings, ImageLayerDestination, ImagePlacementContext, LayerAction, LayerCanvasTool, LayerControls, LayerDropBand, LayerDropHint, LayerDropPosition, LayerDropProbe, LayerDropReceipt, LayerDropSurface, LayerEditTarget, LayerFooterButton, LayerFooterSlot, LayersView, RegionSource, image_drop_position, layer_footer_overflow, layer_footer_overflow_for,
@@ -1856,15 +1856,23 @@ impl<R: CanvasRenderer> UiSession<R> {
                 {
                     return Ok(InputReply::default());
                 }
+                let popover_opened = self.interaction.facts.settings_bar_popover.is_none()
+                    && facts.settings_bar_popover.is_some();
                 self.interaction.facts = facts.clone();
                 self.interaction.viewport = Some(viewport);
+                if popover_opened && self.typing.open() {
+                    let moved = self.show_words_for_popover();
+                    if moved != 0 {
+                        reply.change = reply.change.merged(self.changed(moved, true));
+                    }
+                }
                 if let ChromeEvent::Contact { position } = event
-                    && (self.state.phone.menu || self.state.phone.sheet == Some(PhoneSheetKind::SettingsBar))
+                    && (self.state.phone.menu || self.state.phone.sheet.is_some_and(|k| k.bar_slot().is_some()))
                     && !facts.content_drawer.is_some_and(|b| b.contains(position[0], position[1]))
                     && !facts.drawer_connection.is_some_and(|b| b.contains(position[0], position[1]))
                     && !self.phone_layout().is_some_and(|p| p.grid.contains(position[0], position[1])) {
                     self.state.phone.menu = false;
-                    if self.state.phone.sheet == Some(PhoneSheetKind::SettingsBar) {
+                    if self.state.phone.sheet.is_some_and(|k| k.bar_slot().is_some()) {
                         self.state.phone.sheet = None;
                     }
                     reply.change = self.changed(regions::LAYOUT | regions::CUSTOMIZATION, false);
@@ -3495,7 +3503,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         Ok(change)
     }
     pub(crate) fn close_phone_sheet_on_selection(&mut self) -> u32 {
-        let close = self.state.phone.sheet == Some(PhoneSheetKind::SettingsBar)
+        let close = self.state.phone.sheet.is_some_and(|k| k.bar_slot().is_some())
             || self.state.customization.drawer.as_ref().is_some_and(ContentDrawer::closes_on_selection);
         if !close {
             return 0;
@@ -4970,19 +4978,26 @@ impl<R: CanvasRenderer> UiSession<R> {
                         cancelled |= self.close_phone_sheets_except(Some(PhoneSheetKind::Menu));
                     }
                     PhoneAction::SettingsBar { context, sheet } => {
-                        if context.is_some_and(|c| self.state.settings_bar.as_ref().is_none_or(|b| b.context != c))
-                            || sheet.is_some_and(|s| s != self.state.phone.sheet_serial)
-                        {
+                        if sheet.is_some_and(|s| s != self.state.phone.sheet_serial) {
                             return Ok(UiChange::default());
                         }
-                        if self.state.phone.sheet == Some(PhoneSheetKind::SettingsBar) {
+                        let slot = match context {
+                            Some(c) => CanvasBarSlot::ALL.into_iter().find(|&slot| {
+                                self.bar_view(slot).is_some_and(|b| b.context == c && (slot == CanvasBarSlot::Settings || b.has_drawer()))
+                            }),
+                            None => self.state.settings_bar.as_ref().map(|_| CanvasBarSlot::Settings),
+                        };
+                        let Some(slot) = slot else { return Ok(UiChange::default()); };
+                        let wanted = PhoneSheetKind::Bar { slot };
+                        if self.state.phone.sheet == Some(wanted) {
                             self.state.phone.sheet = None;
-                        } else if self.state.settings_bar.is_some() {
-                            cancelled |= self.close_phone_sheets_except(Some(PhoneSheetKind::SettingsBar));
-                            self.state.phone.sheet = Some(PhoneSheetKind::SettingsBar);
-                            self.state.phone.hidden = false;
                         } else {
-                            return Ok(UiChange::default());
+                            cancelled |= self.close_phone_sheets_except(Some(wanted));
+                            self.state.phone.sheet = Some(wanted);
+                            self.state.phone.hidden = false;
+                            if self.typing.open() {
+                                cancelled |= self.show_words_for_popover();
+                            }
                         }
                     }
                     PhoneAction::SelectionToolBar => {
@@ -8635,7 +8650,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                     let preset = self.state.phone.preset;
                     self.try_mutate_session(|m| m.workspace.layout.toggle_phone_tool_settings_bar(preset))?;
                     if !self.state.workspace.layout.phone_tool_settings_bar(preset)
-                        && self.state.phone.sheet == Some(PhoneSheetKind::SettingsBar)
+                        && self.state.phone.sheet == Some(PhoneSheetKind::Bar { slot: CanvasBarSlot::Settings })
                     {
                         self.state.phone.sheet = None;
                     }
@@ -10010,7 +10025,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         let kind = self.state.active_phone_sheet()?;
         Some((
             kind.identity(self.state.customization.drawer.as_ref()),
-            matches!(kind, PhoneSheetKind::SettingsBar).then(|| self.state.settings_bar.as_ref().map(|b| b.context)).flatten(),
+            kind.bar_slot().and_then(|slot| self.bar_view(slot)).map(|b| b.context),
         ))
     }
     pub(crate) fn reset_phone_serial_signatures(&mut self) {

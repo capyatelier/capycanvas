@@ -10397,7 +10397,9 @@ fn readings_walk_all_seven_jobs_in_light_dark_vertical_and_phones() {
     assert_eq!(reading_view(&desktop).unwrap().base.as_ref(), "宇宙");
     type_reading(&desktop, "そら");
     app.dispatch(UiAction::Text { action: TextAction::AcceptReading }).unwrap();
-    app.dispatch(UiAction::Text { action: TextAction::Properties }).unwrap();
+    app.dispatch(UiAction::Customize {
+        action: layer_ui::CustomizationAction::SetPanelVisible { panel: Panel::Properties, visible: true },
+    }).unwrap();
     pump(&desktop, 16);
     if let Some(layer) = snapshot(&desktop).document.layer_properties.layer {
         dispatch_offered(app, UiAction::Effect {
@@ -10876,4 +10878,359 @@ fn correct_line_before_after_shaky_line() {
         save_shot(&h, "redraw-after");
         h.close();
     }
+}
+
+#[test]
+fn text_settings_drawer_in_sketch_stays_open_follows_selection_and_pins_to_bar() {
+    use ctk::{EdgeInsets, WindowInsets};
+    use ctk_runtime::platform::FormFactor;
+    use ctk_runtime::state::DisplayRotation;
+    use layer_core::EffectValue;
+    use layer_ui::{CanvasBarSlot, EffectAction, TextAction, TextLook, TextMove, TextSpan, ToolOption};
+
+    let shots = std::env::var_os("LAYER_TEST_ARTIFACTS").map(std::path::PathBuf::from);
+    if let Some(dir) = &shots {
+        std::fs::create_dir_all(dir).unwrap();
+    }
+
+    let headless = HeadlessApp::launch(
+        HeadlessAppConfig::default()
+            .with_initial_size([1280, 820])
+            .with_refresh_hz(60.0),
+    )
+    .unwrap();
+    let timeout = Duration::from_secs(30);
+    headless.wait_ready(timeout).unwrap();
+    let app = headless.app();
+    let pump = |frames: usize| {
+        for _ in 0..frames {
+            headless.advance_ms(16);
+            let _ = app.query_owner();
+            app.sync_ui();
+        }
+        headless.wait_settled(timeout).unwrap();
+    };
+    let find_author = |author: &str| -> Option<[f32; 4]> {
+        headless.accessibility().latest_tree().and_then(|tree| {
+            tree.nodes.iter().find_map(|(_, n)| {
+                (n.author_id() == Some(author))
+                    .then(|| n.bounds())
+                    .flatten()
+                    .map(|b| [b.x0 as f32, b.y0 as f32, (b.x1 - b.x0) as f32, (b.y1 - b.y0) as f32])
+            })
+        })
+    };
+    let wait_author = |author: &str| -> [f32; 4] {
+        let mut rect = None;
+        assert!(
+            headless.wait_until(timeout, || {
+                headless.advance_ms(16);
+                let _ = app.query_owner();
+                app.sync_ui();
+                rect = find_author(author);
+                rect.is_some()
+            }),
+            "expected a11y node {author}"
+        );
+        rect.unwrap()
+    };
+
+    let sketch = layer_ui::WorkspacePreset::Painter.layout(snapshot(&headless).settings.platform);
+    app.dispatch(UiAction::RestoreWorkspace {
+        workspace: Box::new(layer_ui::WorkspaceState { layout: sketch, ..Default::default() }),
+    })
+    .unwrap();
+    app.dispatch(UiAction::SetTheme { theme: Some(Theme::Light) }).unwrap();
+    pump(12);
+    let sketch_before = snapshot(&headless).layout.workspace.layout.clone();
+
+    let work = headless.wait_idle(timeout).unwrap().work_area_logical.map(|v| v as f32);
+    let start = [work[0] + work[2] * 0.28, work[1] + work[3] * 0.45];
+    app.dispatch(UiAction::Invoke { command: CommandId::Text }).unwrap();
+    pump(6);
+    headless.pointer_click(start);
+    pump(12);
+    app.dispatch(UiAction::Text { action: TextAction::Look { look: TextLook::Size(72.0) } }).unwrap();
+    app.dispatch(UiAction::Text { action: TextAction::Paste { text: "Hello world".into() } }).unwrap();
+    pump(20);
+
+    app.dispatch(UiAction::Text { action: TextAction::Step { to: TextMove::Start, span: TextSpan::All, extend: false } }).unwrap();
+    for _ in 0..5 {
+        app.dispatch(UiAction::Text { action: TextAction::Step { to: TextMove::Right, span: TextSpan::Letter, extend: true } }).unwrap();
+    }
+    pump(8);
+    let layer = snapshot(&headless).document.layer_properties.layer.expect("text layer");
+    dispatch_offered(app, UiAction::Effect {
+        action: EffectAction::Set { layer, key: "text_tracking".into(), value: EffectValue::Number(0.25) },
+    });
+    dispatch_offered(app, UiAction::Effect {
+        action: EffectAction::Set { layer, key: "text_underline".into(), value: EffectValue::Toggle(true) },
+    });
+    pump(16);
+
+    let bar = snapshot(&headless).bar_view(CanvasBarSlot::Settings).cloned().expect("typing bar");
+    assert!(!bar.completion.iter().any(|i| i.setting_id() == Some("text-properties")), "Aa must be gone");
+    assert!(bar.completion.iter().any(|i| i.setting_id() == Some("text-letters")), "Letters button stays");
+    assert!(bar.completion.iter().any(|i| i.setting_id() == Some("text-done")));
+
+    let more_rect = wait_author("settings-bar-more");
+    headless.pointer_click(rect_center(more_rect));
+    pump(20);
+    let _ = wait_author("settings-bar-reset");
+    let _ = wait_author("settings-bar-eye-text_color");
+    let _ = wait_author("settings-bar-eye-text_tracking");
+    assert!(snapshot(&headless).layout.workspace.layout.panel_group(Panel::Properties).is_none());
+
+    if let Some(dir) = &shots {
+        write_window_png(&headless, &dir.join("71-drawer-sketch-v2-light.png"));
+    }
+    app.dispatch(UiAction::SetTheme { theme: Some(Theme::Dark) }).unwrap();
+    pump(20);
+    if let Some(dir) = &shots {
+        write_window_png(&headless, &dir.join("71-drawer-sketch-v2-dark.png"));
+    }
+
+    let prop_value = |key: &str| -> Option<EffectValue> {
+        let s = snapshot(&headless);
+        let bar = s.bar_view(CanvasBarSlot::Settings)?;
+        bar.entries.iter().find(|e| e.id == key).and_then(|e| e.item.as_ref()).and_then(|i| match &i.option {
+            ToolOption::Property { control, .. } => Some(control.value.clone()),
+            _ => None,
+        })
+    };
+    assert_eq!(prop_value("text_underline"), Some(EffectValue::Toggle(true)));
+    assert_eq!(prop_value("text_tracking"), Some(EffectValue::Number(0.25)));
+
+    let world_spot = [start[0] + 200.0, start[1] + 24.0];
+    headless.pointer_click(world_spot);
+    pump(16);
+    assert!(find_author("settings-bar-reset").is_some(), "canvas press while typing must keep drawer open");
+    assert!(snapshot(&headless).text_typing.is_some(), "typing stays open after clicking inside text");
+
+    app.dispatch(UiAction::Text { action: TextAction::Step { to: TextMove::End, span: TextSpan::All, extend: false } }).unwrap();
+    for _ in 0..5 {
+        app.dispatch(UiAction::Text { action: TextAction::Step { to: TextMove::Left, span: TextSpan::Letter, extend: true } }).unwrap();
+    }
+    pump(12);
+    assert!(find_author("settings-bar-reset").is_some(), "drawer stays open while selecting");
+    assert_eq!(prop_value("text_underline"), Some(EffectValue::Toggle(false)));
+    assert_eq!(prop_value("text_tracking"), Some(EffectValue::Number(0.0)));
+
+    let color_eye = wait_author("settings-bar-eye-text_color");
+    headless.pointer_click(rect_center(color_eye));
+    pump(10);
+    let track_eye = wait_author("settings-bar-eye-text_tracking");
+    headless.pointer_click(rect_center(track_eye));
+    pump(10);
+    let scroll_spot = [color_eye[0] + 120.0, color_eye[1]];
+    for _ in 0..8 {
+        if find_author("settings-bar-eye-text_strike").is_some() {
+            break;
+        }
+        headless.inject(HeadlessEvent::Scroll { position_logical: scroll_spot, delta_logical: [0.0, 96.0] });
+        pump(6);
+    }
+    let outline_eye = wait_author("settings-bar-eye-text_outline");
+    if let Some(dir) = &shots {
+        write_window_png(&headless, &dir.join("71-drawer-sketch-v2-scrolled-dark.png"));
+    }
+    headless.pointer_click(rect_center(outline_eye));
+    pump(12);
+    let underline_eye = wait_author("settings-bar-eye-text_underline");
+    headless.pointer_click(rect_center(underline_eye));
+    pump(16);
+    assert!(find_author("settings-bar-text_color").is_some(), "eye on pins text_color onto bar");
+    assert!(find_author("settings-bar-text_underline").is_some(), "eye on pins text_underline onto bar");
+    if let Some(dir) = &shots {
+        write_window_png(&headless, &dir.join("71-drawer-sketch-v2-pinned-dark.png"));
+    }
+
+    let reset_btn = wait_author("settings-bar-reset");
+    headless.pointer_click(rect_center(reset_btn));
+    pump(12);
+    assert!(find_author("settings-bar-text_color").is_none(), "Reset removes pinned items from bar");
+
+    headless.key_press(KeyEvent { keysym: KEYSYM_ESCAPE, utf8: String::new(), modifiers: KeyModifiers::default() });
+    pump(16);
+    assert!(find_author("settings-bar-reset").is_none(), "Escape closes the drawer first");
+    assert!(snapshot(&headless).text_typing.is_some(), "Escape closing the drawer leaves typing open");
+
+    let more_rect = wait_author("settings-bar-more");
+    headless.pointer_click(rect_center(more_rect));
+    pump(16);
+    let _ = wait_author("settings-bar-reset");
+    let done_rect = wait_author("settings-bar-text-done");
+    headless.pointer_click(rect_center(done_rect));
+    pump(16);
+    assert!(snapshot(&headless).text_typing.is_none(), "Done ends typing");
+    assert!(find_author("settings-bar-reset").is_none(), "Done closes the drawer");
+
+    app.dispatch(UiAction::Invoke { command: CommandId::ActualPixels }).unwrap();
+    app.dispatch(UiAction::SetTheme { theme: Some(Theme::Light) }).unwrap();
+    pump(10);
+    let middle = [work[0] + work[2] * 0.50, work[1] + work[3] * 0.58];
+    app.dispatch(UiAction::Invoke { command: CommandId::Text }).unwrap();
+    pump(6);
+    headless.pointer_click(middle);
+    pump(12);
+    app.dispatch(UiAction::Text { action: TextAction::Look { look: TextLook::Size(64.0) } }).unwrap();
+    app.dispatch(UiAction::Text { action: TextAction::Paste { text: "Middle words".into() } }).unwrap();
+    pump(20);
+    app.dispatch(UiAction::Text { action: TextAction::Step { to: TextMove::Start, span: TextSpan::All, extend: false } }).unwrap();
+    for _ in 0..2 {
+        app.dispatch(UiAction::Text { action: TextAction::Step { to: TextMove::Right, span: TextSpan::Letter, extend: true } }).unwrap();
+    }
+    pump(10);
+    let cam_before_middle = snapshot(&headless).camera.translation;
+    let more_rect = wait_author("settings-bar-more");
+    headless.pointer_click(rect_center(more_rect));
+    pump(20);
+    let _ = wait_author("settings-bar-reset");
+    let cam_after_middle = snapshot(&headless).camera.translation;
+    assert_ne!(cam_after_middle, cam_before_middle, "opening drawer over middle words uncovers them");
+    if let Some(dir) = &shots {
+        write_window_png(&headless, &dir.join("71-drawer-sketch-letters-light.png"));
+    }
+    app.dispatch(UiAction::SetTheme { theme: Some(Theme::Dark) }).unwrap();
+    pump(20);
+    if let Some(dir) = &shots {
+        write_window_png(&headless, &dir.join("71-drawer-sketch-letters-dark.png"));
+    }
+    let mid_color = wait_author("settings-bar-eye-text_color");
+    let mid_scroll = [mid_color[0] + 120.0, mid_color[1]];
+    for _ in 0..16 {
+        if find_author("settings-bar-eye-text_letter_reset").is_some() {
+            break;
+        }
+        headless.inject(HeadlessEvent::Scroll { position_logical: mid_scroll, delta_logical: [0.0, 96.0] });
+        pump(6);
+    }
+    let _ = wait_author("settings-bar-eye-text_letter_offset_x");
+    let _ = wait_author("settings-bar-eye-text_letter_rotation");
+    let _ = wait_author("settings-bar-eye-text_letter_reset");
+    if let Some(dir) = &shots {
+        write_window_png(&headless, &dir.join("71-drawer-sketch-letters-rows-dark.png"));
+    }
+    app.dispatch(UiAction::SetTheme { theme: Some(Theme::Light) }).unwrap();
+    pump(20);
+    if let Some(dir) = &shots {
+        write_window_png(&headless, &dir.join("71-drawer-sketch-letters-rows-light.png"));
+    }
+    let mid_layer = snapshot(&headless).document.layer_properties.layer.expect("middle text layer");
+    dispatch_offered(app, UiAction::Effect {
+        action: EffectAction::Set { layer: mid_layer, key: "text_tracking".into(), value: EffectValue::Number(0.2) },
+    });
+    pump(16);
+    assert_eq!(snapshot(&headless).camera.translation, cam_after_middle, "restyling uncovered middle words does not pan again");
+    let done_rect = wait_author("settings-bar-text-done");
+    headless.pointer_click(rect_center(done_rect));
+    pump(16);
+    assert!(snapshot(&headless).text_typing.is_none());
+
+    app.dispatch(UiAction::Invoke { command: CommandId::ActualPixels }).unwrap();
+    pump(10);
+    let bottom = [work[0] + work[2] * 0.50, work[1] + work[3] * 0.80];
+    app.dispatch(UiAction::Invoke { command: CommandId::Text }).unwrap();
+    pump(6);
+    headless.pointer_click(bottom);
+    pump(12);
+    app.dispatch(UiAction::Text { action: TextAction::Look { look: TextLook::Size(64.0) } }).unwrap();
+    app.dispatch(UiAction::Text { action: TextAction::Paste { text: "Bottom words".into() } }).unwrap();
+    pump(20);
+    app.dispatch(UiAction::Text { action: TextAction::SelectAll }).unwrap();
+    pump(10);
+    let cam_before_bottom = snapshot(&headless).camera.translation;
+    let more_rect = wait_author("settings-bar-more");
+    headless.pointer_click(rect_center(more_rect));
+    pump(20);
+    let _ = wait_author("settings-bar-reset");
+    assert_ne!(snapshot(&headless).camera.translation, cam_before_bottom, "opening drawer over bottom words uncovers them");
+    let done_rect = wait_author("settings-bar-text-done");
+    headless.pointer_click(rect_center(done_rect));
+    pump(16);
+    assert!(snapshot(&headless).text_typing.is_none());
+
+    let after = &snapshot(&headless).layout.workspace.layout;
+    assert_eq!(after.bands, sketch_before.bands, "Sketch dock bands unchanged after typing");
+    assert_eq!(after.panels, sketch_before.panels, "Sketch panels unchanged after typing");
+    assert_eq!(after.floating, sketch_before.floating, "Sketch floating panels unchanged after typing");
+    assert_eq!(after.collapsed, sketch_before.collapsed, "Sketch collapsed columns unchanged after typing");
+    assert_eq!(after.bar_settings, sketch_before.bar_settings, "Sketch bar settings unchanged after reset");
+
+    headless.close();
+
+    let phone = HeadlessApp::launch(
+        HeadlessAppConfig::default()
+            .with_initial_size([360, 740])
+            .with_scale(2.0)
+            .with_form_factor(FormFactor::Phone),
+    )
+    .unwrap();
+    phone.wait_ready(timeout).unwrap();
+    let pwork = phone.wait_idle(timeout).unwrap().work_area_logical.map(|v| v as f32);
+    phone.inject(HeadlessEvent::Insets {
+        insets: WindowInsets { keyboard: EdgeInsets { bottom: 240.0, ..Default::default() }, ..Default::default() },
+        rotation: DisplayRotation::R0,
+    });
+    let papp = phone.app();
+    let ppump = |frames: usize| {
+        for _ in 0..frames {
+            phone.advance_ms(16);
+            let _ = papp.query_owner();
+            papp.sync_ui();
+        }
+        phone.wait_settled(timeout).unwrap();
+    };
+    let pwait = |author: &str| -> [f32; 4] {
+        let mut rect = None;
+        assert!(
+            phone.wait_until(timeout, || {
+                phone.advance_ms(16);
+                let _ = papp.query_owner();
+                papp.sync_ui();
+                rect = phone.accessibility().latest_tree().and_then(|tree| {
+                    tree.nodes.iter().find_map(|(_, n)| {
+                        (n.author_id() == Some(author))
+                            .then(|| n.bounds())
+                            .flatten()
+                            .map(|b| [b.x0 as f32, b.y0 as f32, (b.x1 - b.x0) as f32, (b.y1 - b.y0) as f32])
+                    })
+                });
+                rect.is_some()
+            }),
+            "phone expected a11y node {author}"
+        );
+        rect.unwrap()
+    };
+    papp.dispatch(UiAction::Invoke { command: CommandId::ActualPixels }).unwrap();
+    papp.dispatch(UiAction::SetTheme { theme: Some(Theme::Light) }).unwrap();
+    papp.dispatch(UiAction::Invoke { command: CommandId::Text }).unwrap();
+    ppump(8);
+    phone.pointer_click([pwork[0] + pwork[2] * 0.15, pwork[1] + pwork[3] * 0.45]);
+    ppump(12);
+    papp.dispatch(UiAction::Text { action: TextAction::Look { look: TextLook::Size(40.0) } }).unwrap();
+    papp.dispatch(UiAction::Text { action: TextAction::Paste { text: "Phone text".into() } }).unwrap();
+    ppump(20);
+    papp.dispatch(UiAction::Text { action: TextAction::Step { to: TextMove::Start, span: TextSpan::All, extend: false } }).unwrap();
+    for _ in 0..2 {
+        papp.dispatch(UiAction::Text { action: TextAction::Step { to: TextMove::Right, span: TextSpan::Letter, extend: true } }).unwrap();
+    }
+    ppump(8);
+    let pmore = pwait("settings-bar-more");
+    phone.pointer_click(rect_center(pmore));
+    phone.inject(HeadlessEvent::Insets {
+        insets: WindowInsets::default(),
+        rotation: DisplayRotation::R0,
+    });
+    ppump(20);
+    let _ = pwait("settings-bar-reset");
+    if let Some(dir) = &shots {
+        write_window_png(&phone, &dir.join("71-drawer-phone-letters-light.png"));
+    }
+    papp.dispatch(UiAction::SetTheme { theme: Some(Theme::Dark) }).unwrap();
+    ppump(20);
+    if let Some(dir) = &shots {
+        write_window_png(&phone, &dir.join("71-drawer-phone-letters-dark.png"));
+    }
+    phone.close();
 }

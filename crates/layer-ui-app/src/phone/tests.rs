@@ -8011,8 +8011,8 @@ fn phone_settings_bar_more_opens_shared_panel_with_visibility_toggles_matching_t
 
             assert_eq!(
                 h.snap.active_phone_sheet,
-                Some(layer_ui::PhoneSheetKind::SettingsBar),
-                "{name} dark={dark}: phone ... must open PhoneSheetKind::SettingsBar",
+                Some(layer_ui::PhoneSheetKind::Bar { slot: layer_ui::CanvasBarSlot::Settings }),
+                "{name} dark={dark}: phone ... must open PhoneSheetKind::Bar(Settings)",
             );
             assert!(
                 h.session.state().customization.drawer.is_none(),
@@ -8106,8 +8106,8 @@ fn phone_settings_bar_more_opens_shared_panel_with_visibility_toggles_matching_t
             let _ = h.frame();
             assert_eq!(
                 h.snap.active_phone_sheet,
-                Some(layer_ui::PhoneSheetKind::SettingsBar),
-                "{name} dark={dark}: phone filter ... must open PhoneSheetKind::SettingsBar",
+                Some(layer_ui::PhoneSheetKind::Bar { slot: layer_ui::CanvasBarSlot::Settings }),
+                "{name} dark={dark}: phone filter ... must open PhoneSheetKind::Bar(Settings)",
             );
             let frows: Vec<(String, String)> = a11y_eye_rows(&mut h.host)
                 .into_iter().map(|(_, id, l, _)| (id, l)).collect();
@@ -8416,7 +8416,7 @@ fn group4_stale_settings_bar_more_double_tap_and_tool_switch_drop_silently() {
     let _ = h.frame();
     assert_eq!(
         h.snap.active_phone_sheet,
-        Some(layer_ui::PhoneSheetKind::SettingsBar),
+        Some(layer_ui::PhoneSheetKind::Bar { slot: layer_ui::CanvasBarSlot::Settings }),
         "double-tapping ... before first frame presents must keep SettingsBar open",
     );
 
@@ -8438,7 +8438,7 @@ fn group4_stale_settings_bar_more_double_tap_and_tool_switch_drop_silently() {
     let open_filter = h2.tap(PhoneHarness::center(filter_more));
     h2.apply(open_filter);
     let _ = h2.frame();
-    assert_eq!(h2.snap.active_phone_sheet, Some(layer_ui::PhoneSheetKind::SettingsBar));
+    assert_eq!(h2.snap.active_phone_sheet, Some(layer_ui::PhoneSheetKind::Bar { slot: layer_ui::CanvasBarSlot::Settings }));
     let cur_ctx = h2.snap.bar_view(CanvasBarSlot::Settings).unwrap().context;
     let cur_sheet = h2.snap.layout.phone.sheet_serial;
     h2.apply([UiAction::Phone {
@@ -8449,7 +8449,7 @@ fn group4_stale_settings_bar_more_double_tap_and_tool_switch_drop_silently() {
     let reopen_filter = h2.tap(PhoneHarness::center(filter_more));
     h2.apply(reopen_filter);
     let _ = h2.frame();
-    assert_eq!(h2.snap.active_phone_sheet, Some(layer_ui::PhoneSheetKind::SettingsBar), "fresh ... tap reopens Filter SettingsBar");
+    assert_eq!(h2.snap.active_phone_sheet, Some(layer_ui::PhoneSheetKind::Bar { slot: layer_ui::CanvasBarSlot::Settings }), "fresh ... tap reopens Filter SettingsBar");
 }
 
 #[test]
@@ -11795,7 +11795,7 @@ fn phone_brush_settings_sheet_header_holds_reset_and_edit_brush_at_the_right_wit
     h.apply(acts);
     h.now += 1_000 * MS;
     let built = h.frame();
-    assert_eq!(h.snap.active_phone_sheet, Some(layer_ui::PhoneSheetKind::SettingsBar));
+    assert_eq!(h.snap.active_phone_sheet, Some(layer_ui::PhoneSheetKind::Bar { slot: layer_ui::CanvasBarSlot::Settings }));
     let sheet = layer_ui_kit::bounds_to_rect(h.layout().sheet_layout(false).open);
     let title_r = built.scene.display_list.commands.iter().find_map(|c| match c {
         DrawCmd::TextRun(run) if run.text.as_ref() == title => Some(run.rect),
@@ -14415,7 +14415,7 @@ fn phone_sheets_take_control_list_or_plain_metrics_from_their_content() {
         ("Histogram", drawer, panel(Panel::Histogram), PhoneSheetScale::Plain),
         ("Waveform", drawer, panel(Panel::Waveform), PhoneSheetScale::Plain),
         ("Stats", drawer, panel(Panel::Stats), PhoneSheetScale::Plain),
-        ("SettingsBar", PhoneSheetKind::SettingsBar, vec![
+        ("SettingsBar", PhoneSheetKind::Bar { slot: layer_ui::CanvasBarSlot::Settings }, vec![
             UiAction::Invoke { command: CommandId::ShowToolSettingsBar },
             UiAction::Phone { action: PhoneAction::SettingsBar { context: None, sheet: None } },
         ], PhoneSheetScale::Plain),
@@ -14452,7 +14452,7 @@ fn phone_sheets_take_control_list_or_plain_metrics_from_their_content() {
                 let _ = h.frame();
                 assert_eq!(h.snap.active_phone_sheet, Some(*kind), "{ctx}: sheet");
                 assert_eq!(crate::phone::sheet_scale(*kind, &h.snap), *expected, "{ctx}: sheet metrics");
-                if *kind == PhoneSheetKind::SettingsBar {
+                if matches!(*kind, PhoneSheetKind::Bar { slot: layer_ui::CanvasBarSlot::Settings }) {
                     let sheet = layer_ui_kit::bounds_to_rect(h.layout().sheet_layout(false).open);
                     for (rect, _, owner, _) in h.host.latest_layout().hits.iter_entries() {
                         if matches!(owner, ComponentKey::Panel(PanelSlot::SettingsBarPopover, _)) {
@@ -17277,7 +17277,7 @@ fn steer41_phone_settings_bar_sheet_fits_content_refits_on_change_and_holds_full
         h.apply(acts);
         h.now += 1_000 * MS;
         let _ = h.frame();
-        assert_eq!(h.snap.active_phone_sheet, Some(layer_ui::PhoneSheetKind::SettingsBar));
+        assert_eq!(h.snap.active_phone_sheet, Some(layer_ui::PhoneSheetKind::Bar { slot: layer_ui::CanvasBarSlot::Settings }));
     };
     let pick_brushes = |h: &mut PhoneHarness| -> (u32, u32) {
         let candidates = [
@@ -17319,7 +17319,7 @@ fn steer41_phone_settings_bar_sheet_fits_content_refits_on_change_and_holds_full
             h.apply([UiAction::Invoke { command: CommandId::ShowToolSettingsBar }]);
             let _ = h.frame();
         }
-        let base_policy = h.layout().sheet_policy(layer_ui::PhoneSheetKind::SettingsBar, None, false);
+        let base_policy = h.layout().sheet_policy(layer_ui::PhoneSheetKind::Bar { slot: layer_ui::CanvasBarSlot::Settings }, None, false);
         let default_open = base_policy.stops[1];
         let full_stop = *base_policy.stops.last().unwrap();
         let (short_brush, tall_brush) = pick_brushes(&mut h);
@@ -17535,7 +17535,7 @@ fn steer41_phone_settings_bar_sheet_fits_content_refits_on_change_and_holds_full
         land.apply([UiAction::Invoke { command: CommandId::ShowToolSettingsBar }]);
         let _ = land.frame();
     }
-    let land_base_w = land.layout().sheet_policy(layer_ui::PhoneSheetKind::SettingsBar, None, false).stops[1];
+    let land_base_w = land.layout().sheet_policy(layer_ui::PhoneSheetKind::Bar { slot: layer_ui::CanvasBarSlot::Settings }, None, false).stops[1];
     let (short_brush, tall_brush) = pick_brushes(&mut land);
     for brush in [short_brush, tall_brush] {
         land.apply([UiAction::SelectBrush { id: brush }]);

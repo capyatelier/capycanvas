@@ -1143,7 +1143,6 @@ text-align-center = Orta
 text-align-end = Son
 text-align-justify = İki yana yasla
 text-justify-needs-box = Yalnızca kutudaki metin iki yana yaslanabilir
-text-more-settings = Tüm metin ayarları
 text-shown-only = Bu metin { common-app-name } uygulamasının daha yeni bir sürümüyle kaydedilmiş. Sözcükleri değiştirmek için { common-app-name } uygulamasını güncelleyin.
 text-flow = Yön
 text-flow-horizontal = Yatay

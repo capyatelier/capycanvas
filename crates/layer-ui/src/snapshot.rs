@@ -1264,6 +1264,24 @@ impl UiSnapshot {
             next.layout_input = Arc::new(session.layout_resolve_input().into_owned());
         }
         let shown = |snap: &Self| snap.workspace_update.canvas_bar.and_then(|p| p.layout).map(|l| l.items);
+        fn drawer_choices(b: &crate::CanvasBarView) -> impl Iterator<Item = &crate::CanvasBarItem> {
+            b.items.iter()
+                .chain(b.entries.iter().filter(|e| !e.visible).filter_map(|e| e.item.as_ref()))
+                .chain(&b.completion)
+                .filter(|item| item.dropdown_in(true).is_some())
+        }
+        let collect_menus = |bar: &crate::CanvasBarView, items: Vec<&crate::CanvasBarItem>, include_seg: bool| {
+            let mut menus: Vec<(crate::CanvasBarMenuId, crate::ContextMenu)> = Vec::new();
+            for item in items {
+                if let Some(d) = item.dropdown_in(include_seg).filter(|d| d.enabled)
+                    && !menus.iter().any(|(id, _)| *id == d.menu)
+                    && let Some(menu) = session.canvas_bar_item_menu(bar.context, item)
+                {
+                    menus.push((d.menu, menu));
+                }
+            }
+            menus
+        };
         if !Arc::ptr_eq(&self.canvas_bar, &next.canvas_bar)
             || shown(self) != shown(&next)
             || (mask & (regions::CANVAS_BAR | regions::COMMANDS | regions::SETTINGS)) != 0
@@ -1271,13 +1289,12 @@ impl UiSnapshot {
             if let Some(bar) = next.canvas_bar.as_ref().as_ref()
                 && let Some((_, layout)) = next.presented_canvas_bar(bar.context)
             {
-                let shown = layout.items;
-                let mut menus: Vec<_> = bar.items.iter().take(shown).chain(&bar.completion)
-                    .filter_map(|item| {
-                        let dropdown = item.dropdown().filter(|d| d.enabled)?;
-                        Some((dropdown.menu, session.canvas_bar_item_menu(bar.context, item)?))
-                    }).collect();
-                menus.extend(session.canvas_bar_menu(bar.context, shown).map(|menu| (crate::CanvasBarMenuId::More, menu)));
+                let mut menus = if bar.has_drawer() {
+                    collect_menus(bar, drawer_choices(bar).collect(), true)
+                } else {
+                    collect_menus(bar, bar.items.iter().take(layout.items).chain(&bar.completion).collect(), false)
+                };
+                menus.extend(session.canvas_bar_menu(bar.context, layout.items).map(|menu| (crate::CanvasBarMenuId::More, menu)));
                 next.canvas_bar_menus = menus.into();
             } else if !next.canvas_bar_menus.is_empty() {
                 next.canvas_bar_menus = Arc::from([]);
@@ -1286,27 +1303,12 @@ impl UiSnapshot {
         if !Arc::ptr_eq(&self.settings_bar, &next.settings_bar)
             || (mask & (regions::DOCUMENT | regions::SETTINGS_BAR | regions::COMMANDS | regions::SETTINGS)) != 0
         {
-            fn choices(b: &crate::CanvasBarView) -> impl Iterator<Item = &crate::CanvasBarItem> {
-                b.items.iter()
-                    .chain(b.entries.iter().filter(|e| !e.visible).filter_map(|e| e.item.as_ref()))
-                    .chain(&b.completion)
-                    .filter(|item| item.dropdown_in(true).is_some())
-            }
             if let Some(bar) = next.settings_bar.as_ref().as_ref() {
                 let has_guides = bar.items.iter().any(|item| item.menu == Some(crate::CanvasBarMenu::Guides));
-                let unchanged = !has_guides
-                    && (mask & regions::SETTINGS) == 0
-                    && self.settings_bar.as_ref().as_ref().is_some_and(|prev| {
-                        prev.context == bar.context && choices(prev).eq(choices(bar))
-                    });
+                let unchanged = !has_guides && (mask & regions::SETTINGS) == 0
+                    && self.settings_bar.as_ref().as_ref().is_some_and(|prev| prev.context == bar.context && drawer_choices(prev).eq(drawer_choices(bar)));
                 if !unchanged {
-                    let menus: Vec<_> = choices(bar)
-                        .filter_map(|item| {
-                            let dropdown = item.dropdown_in(true).filter(|d| d.enabled)?;
-                            Some((dropdown.menu, session.canvas_bar_item_menu(bar.context, item)?))
-                        })
-                        .collect();
-                    next.settings_bar_menus = menus.into();
+                    next.settings_bar_menus = collect_menus(bar, drawer_choices(bar).collect(), true).into();
                 }
             } else if !next.settings_bar_menus.is_empty() {
                 next.settings_bar_menus = Arc::from([]);

@@ -1161,7 +1161,6 @@ text-align-center = По центру
 text-align-end = По концу
 text-align-justify = По ширине
 text-justify-needs-box = По ширине выравнивается только текст в рамке
-text-more-settings = Все настройки текста
 text-shown-only = Этот текст сохранён в более новой версии { common-app-name }. Обновите { common-app-name }, чтобы изменить слова.
 text-flow = Направление
 text-flow-horizontal = Горизонтально

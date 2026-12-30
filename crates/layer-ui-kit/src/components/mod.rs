@@ -22,6 +22,7 @@ pub mod phone_sheet;
 pub mod progress;
 mod quick_menu_picture;
 pub mod reading_popover;
+pub mod settings_bar_popover;
 pub mod surface;
 pub mod swipe;
 pub mod tooltip;

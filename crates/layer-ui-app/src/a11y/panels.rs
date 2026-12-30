@@ -121,7 +121,9 @@ pub(crate) fn action_panel(
                         crate::panels::PanelPart::BarReorderGrip { id, .. } => Some(*id),
                         _ => None,
                     }).flatten()?;
-                    let bar = ctx.snapshot()?.bar_view(layer_ui::CanvasBarSlot::Settings)?;
+                    let snap = ctx.snapshot()?;
+                    let slot = ctx.state().panels.active_bar_drawer_slot(snap);
+                    let bar = snap.bar_view(slot)?;
                     let action = crate::panels::tool_settings::step_bar_entry(bar, id, delta)?;
                     Some(action_update(action).with_focus(req.target_node))
                 }

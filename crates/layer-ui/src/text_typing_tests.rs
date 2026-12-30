@@ -995,37 +995,6 @@ fn a_look_chosen_before_typing_starts_the_next_texts() {
 }
 
 #[test]
-fn all_text_settings_open_beside_the_words_without_ending_them() {
-    let mut s = typing_session();
-    start_text(&mut s);
-    write(&mut s, "open");
-    let offered = |s: &UiSession<Recorder>| s.state.settings_bar.as_ref().unwrap().action(0, &UiAction::Text { action: TextAction::Properties }).unwrap().enabled;
-    let in_view = |s: &UiSession<Recorder>| (s.panel_is_presented(Panel::Properties), offered(s));
-    let group = |s: &UiSession<Recorder>| s.state.workspace.layout.panel_group(Panel::Properties).unwrap();
-    text(&mut s, TextAction::Properties);
-    let layout = &s.state.workspace.layout;
-    let beside = layout.panels.iter().map(|panel| panel.id).find(|panel| *panel != Panel::Properties && layout.panel_group(*panel) == Some(group(&s))).unwrap();
-    let customize = |action| UiAction::Customize { action };
-    type Close<'a> = &'a dyn Fn(&UiSession<Recorder>) -> UiAction;
-    let ways: [Close; 3] = [
-        &|s| UiAction::SelectPanelTab { group: group(s), panel: beside },
-        &|s| customize(CustomizationAction::SetColumnCollapsed { group: group(s), collapsed: true }),
-        &|_| customize(CustomizationAction::SetPanelVisible { panel: Panel::Properties, visible: false }),
-    ];
-    for close in ways {
-        text(&mut s, TextAction::Properties);
-        assert_eq!(in_view(&s), (true, false));
-        let close = close(&s);
-        s.dispatch(close.clone()).unwrap();
-        assert_eq!(in_view(&s), (false, true), "{close:?}");
-    }
-    text(&mut s, TextAction::Properties);
-    assert_eq!(in_view(&s), (true, false));
-    write(&mut s, "ed");
-    assert_eq!(typed(&s).0, "opened");
-}
-
-#[test]
 fn a_slow_layout_never_replaces_newer_words() {
     let mut s = typing_session();
     start_text(&mut s);
@@ -1275,24 +1244,6 @@ fn the_font_drawer_searches_and_marks_favorites() {
     toggle_fonts(&mut s);
     toggle_fonts(&mut s);
     assert_eq!(fonts_view(&s).search_query, "", "search is empty the next time");
-}
-
-#[test]
-fn the_phone_button_for_all_text_settings_dims_only_while_they_are_on_screen() {
-    let mut s = typing_session();
-    start_text(&mut s);
-    write(&mut s, "open");
-    let offered = |s: &UiSession<Recorder>| s.state.settings_bar.as_ref().unwrap().action(0, &UiAction::Text { action: TextAction::Properties }).unwrap().enabled;
-    text(&mut s, TextAction::Properties);
-    assert!(!offered(&s), "the docked panel shows them");
-    s.set_viewport([420., 900.], [420, 900]).unwrap();
-    s.update_settings_bar();
-    assert!(offered(&s), "a phone shows no docked panel");
-    text(&mut s, TextAction::Properties);
-    s.update_settings_bar();
-    assert_eq!((s.state.active_phone_sheet(), offered(&s)), (Some(PhoneSheetKind::Drawer(crate::PhoneDrawerAnchor::Sheet)), false));
-    s.dispatch(UiAction::Phone { action: crate::PhoneAction::DismissSheet { sheet: None } }).unwrap();
-    assert_eq!((s.state.active_phone_sheet(), offered(&s), typed(&s).0.as_str()), (None, true, "open"));
 }
 
 #[test]
@@ -2909,4 +2860,404 @@ fn steady_open_text_frame_caret_and_undo_across_every_drag_and_late_layout() {
     lay_out(&mut cancel_s);
     let final_b = overlay_frame_doc_bounds(&cancel_s).unwrap();
     assert!((final_b[0] - (c_left[0] + 60.0)).abs() <= 1.5 && (final_b[2] - before_cancel[2]).abs() <= 1.5, "settled frame matches both drags: {final_b:?}");
+}
+
+#[test]
+fn every_text_property_control_has_a_drawer_row_with_a_unique_existing_icon() {
+    use std::collections::HashMap;
+
+    let check_bar = |s: &UiSession<Recorder>, label: &str| {
+        let bar = s.state.settings_bar.as_ref().unwrap_or_else(|| panic!("{label}: missing settings bar"));
+        assert!(!bar.completion.iter().any(|i| i.setting_id() == Some("text-properties")), "{label}: Aa must be removed");
+        assert!(bar.completion.iter().any(|i| i.setting_id() == Some("text-letters")), "{label}: Letters stays");
+        assert!(bar.completion.iter().any(|i| i.setting_id() == Some("text-done")), "{label}: Done stays");
+        let phone = s.phone_layout().is_some();
+        let typed = s.typing_property_target().expect("typing target");
+        let tp = s.story_text_properties(typed.layer).expect("story text properties");
+        let controls = super::text_properties::controls(&tp, s.localization());
+        let icons_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/icons");
+        let mut seen_icons: HashMap<&str, String> = HashMap::new();
+        for control in &controls {
+            let expected_id = super::canvas_bar::text_property_bar_id(&control.key);
+            let entry = bar.entries.iter().find(|e| e.id == expected_id)
+                .unwrap_or_else(|| panic!("{label}: missing drawer row for controls() key '{}'", control.key));
+            if phone && control.disabled {
+                assert!(entry.item.is_none(), "{label}: phone must omit disabled row '{}'", entry.id);
+            } else {
+                assert!(entry.item.is_some(), "{label}: drawer row '{}' for '{}' has no bound item", entry.id, control.key);
+            }
+        }
+        for entry in &bar.entries {
+            let Some(item) = entry.item.as_ref() else { continue };
+            let icon = item.icon.unwrap_or_else(|| panic!("{label}: row '{}' has no icon", entry.id));
+            let svg = icons_dir.join(format!("layer-{icon}-symbolic.svg"));
+            assert!(svg.is_file(), "{label}: row '{}' icon '{icon}' missing file {}", entry.id, svg.display());
+            if entry.id != "text-font" {
+                assert_ne!(icon, "text", "{label}: row '{}' must not reuse the generic T icon", entry.id);
+            }
+            if let Some(prev) = seen_icons.insert(icon, entry.id.clone()) {
+                panic!("{label}: rows '{prev}' and '{}' share icon '{icon}'", entry.id);
+            }
+        }
+    };
+
+    let letter_keys = [
+        "text_letter_offset_x",
+        "text_letter_offset_y",
+        "text_letter_scale_x",
+        "text_letter_scale_y",
+        "text_letter_rotation",
+        "text_letter_send_back",
+        "text_letter_bring_forward",
+        "text_letter_reset",
+    ];
+
+    let mut s = typing_session();
+    start_text(&mut s);
+    write(&mut s, "Hello");
+    check_bar(&s, "point");
+
+    let layer = s.state.layer_properties.layer.expect("text layer");
+    s.dispatch(UiAction::Effect { action: EffectAction::Set { layer, key: "text_outline".into(), value: layer_core::EffectValue::Toggle(true) } }).unwrap();
+    s.dispatch(UiAction::Effect { action: EffectAction::Set { layer, key: "text_outline_corners".into(), value: layer_core::EffectValue::Choice(0) } }).unwrap();
+    text(&mut s, TextAction::Step { to: TextMove::Start, span: TextSpan::All, extend: false });
+    text(&mut s, TextAction::Step { to: TextMove::Right, span: TextSpan::Letter, extend: true });
+    text(&mut s, TextAction::Step { to: TextMove::Right, span: TextSpan::Letter, extend: true });
+    s.dispatch(UiAction::Effect { action: EffectAction::Set { layer, key: "text_letter_offset_x".into(), value: layer_core::EffectValue::Number(0.25) } }).unwrap();
+    lay_out(&mut s);
+    check_bar(&s, "point+outline+miter+letters");
+    let desk_letters_bar = s.state.settings_bar.as_ref().unwrap();
+    for key in letter_keys {
+        let entry = desk_letters_bar.entries.iter().find(|e| e.id == key).unwrap_or_else(|| panic!("desktop missing letter row '{key}'"));
+        let Some(ToolOption::Property { control, .. }) = entry.item.as_ref().map(|i| &i.option) else {
+            panic!("letter row '{key}' must bind a Property control");
+        };
+        assert!(!control.disabled, "letter row '{key}' must be enabled when two shifted letters are highlighted");
+    }
+
+    let mut boxed = open_box_for_steady_test("東京", TextFlow::Vertical, [180.0, 220.0], [400.0, 300.0], 48.0);
+    text(&mut boxed, TextAction::SelectAll);
+    text(&mut boxed, TextAction::OpenReading);
+    text(&mut boxed, TextAction::SetReadingInput { text: "とう きょう".into() });
+    text(&mut boxed, TextAction::AcceptReading);
+    text(&mut boxed, TextAction::Step { to: TextMove::End, span: TextSpan::All, extend: false });
+    write(&mut boxed, " 12");
+    lay_out(&mut boxed);
+    let layer = boxed.state.layer_properties.layer.expect("boxed layer");
+    boxed.dispatch(UiAction::Effect { action: EffectAction::Set { layer, key: "text_outline".into(), value: layer_core::EffectValue::Toggle(true) } }).unwrap();
+    boxed.dispatch(UiAction::Effect { action: EffectAction::Set { layer, key: "text_outline_corners".into(), value: layer_core::EffectValue::Choice(0) } }).unwrap();
+    check_bar(&boxed, "vertical-box-east-asian-reading-outline");
+
+    for (shape_label, shape, per_side) in [
+        ("balloon-rounded-per-side", super::text_balloon::BalloonShape::Rounded, true),
+        ("balloon-cloud", super::text_balloon::BalloonShape::Cloud, false),
+    ] {
+        let mut balloon = typing_session();
+        invoke(&mut balloon, CommandId::Balloon);
+        balloon.dispatch(UiAction::Balloon { action: super::text_balloon::BalloonAction::SetShape { shape } }).unwrap();
+        for (t, (phase, pos)) in [(PenPhase::Down, [180.0, 140.0]), (PenPhase::Move, [360.0, 260.0]), (PenPhase::Up, [360.0, 260.0])].into_iter().enumerate() {
+            let tick = 10 + t as u64;
+            let mut e = event(&balloon, tick, phase, 0.5);
+            e.surface_position = surface_at(&balloon, pos);
+            balloon.pen(e);
+            balloon.frame(tick * 10_000_000, tick * 10_000_000).unwrap();
+        }
+        write(&mut balloon, "Hi");
+        lay_out(&mut balloon);
+        if per_side {
+            let blayer = balloon.state.layer_properties.layer.expect("balloon layer");
+            balloon.dispatch(UiAction::Effect { action: EffectAction::Set { layer: blayer, key: "balloon_margin_mode".into(), value: layer_core::EffectValue::Choice(1) } }).unwrap();
+            lay_out(&mut balloon);
+        }
+        check_bar(&balloon, shape_label);
+    }
+
+    let mut phone = UiSession::blank_on_screen(
+        Recorder::default(),
+        [360, 740],
+        Platform::Android,
+        Localizer::shared(UiLanguage::English),
+        Some(crate::ScreenInfo { extent: [360, 740], ppi: Some(160) }),
+        layer_core::MemoryBudget::process(),
+    ).unwrap();
+    phone.set_viewport([360., 740.], [360, 740]).unwrap();
+    phone.install_text_layout(&(Arc::new(Typesetter::new(FONTS.clone())) as Arc<dyn TextLayout>));
+    start_text(&mut phone);
+    write(&mut phone, "Hi");
+    check_bar(&phone, "phone-point");
+    let phone_bar = phone.state.settings_bar.as_ref().unwrap();
+    for omitted in ["text_leading", "text_pair_kerning", "text_last_line", "text_line_breaks", "text_letter_offset_x", "text_letter_reset"] {
+        assert!(
+            phone_bar.entries.iter().find(|e| e.id == omitted).is_none_or(|e| e.item.is_none()),
+            "phone omits inapplicable row '{omitted}'"
+        );
+    }
+    text(&mut phone, TextAction::SelectAll);
+    let phone_layer = phone.state.layer_properties.layer.expect("phone text layer");
+    phone.dispatch(UiAction::Effect { action: EffectAction::Set { layer: phone_layer, key: "text_letter_rotation".into(), value: layer_core::EffectValue::Number(15.0) } }).unwrap();
+    lay_out(&mut phone);
+    check_bar(&phone, "phone-letters");
+    let phone_letters_bar = phone.state.settings_bar.as_ref().unwrap();
+    for key in letter_keys {
+        let entry = phone_letters_bar.entries.iter().find(|e| e.id == key).unwrap_or_else(|| panic!("phone missing letter row '{key}'"));
+        assert!(entry.item.is_some(), "phone shows enabled letter row '{key}' when letters are highlighted");
+    }
+    let desk_bar = s.state.settings_bar.as_ref().unwrap();
+    for dimmed in ["text_leading", "text_pair_kerning", "text_last_line", "text_line_breaks"] {
+        let entry = desk_bar.entries.iter().find(|e| e.id == dimmed).expect("desktop keeps inapplicable row");
+        assert!(
+            matches!(entry.item.as_ref().map(|i| &i.option), Some(ToolOption::Property { control, .. }) if control.disabled),
+            "desktop dims inapplicable row '{dimmed}'"
+        );
+    }
+}
+
+#[test]
+fn saved_text_bar_from_earlier_version_opens_with_new_rows_switched_off_and_eyes_pin_live() {
+    let mut s = typing_session();
+    let legacy = vec![
+        crate::BarEntry { id: "size".into(), visible: true },
+        crate::BarEntry { id: "text-font".into(), visible: true },
+        crate::BarEntry { id: "text-flow".into(), visible: true },
+        crate::BarEntry { id: "text-style".into(), visible: false },
+        crate::BarEntry { id: "text-align".into(), visible: true },
+    ];
+    s.dispatch(UiAction::Customize {
+        action: CustomizationAction::SetBarSettings { key: "text".into(), entries: legacy },
+    }).unwrap();
+    start_text(&mut s);
+    write(&mut s, "Hello");
+
+    let bar = s.state.settings_bar.as_ref().expect("typing bar");
+    assert!(bar.resettable);
+    let shown_ids: Vec<_> = bar.items.iter().filter_map(|i| i.setting_id()).collect();
+    assert_eq!(shown_ids, ["size", "text-font", "text-flow", "text-align"]);
+    assert!(bar.entries.iter().filter(|e| !["size", "text-font", "text-flow", "text-style", "text-align"].contains(&e.id.as_str())).all(|e| !e.visible), "all new rows join switched off");
+
+    let mut pinned: Vec<_> = bar.entries.iter().map(|e| crate::BarEntry { id: e.id.clone(), visible: e.visible }).collect();
+    for id in ["text_tracking", "text_underline"] {
+        pinned.iter_mut().find(|e| e.id == id).unwrap().visible = true;
+    }
+    s.dispatch(UiAction::Customize {
+        action: CustomizationAction::SetBarSettings { key: "text".into(), entries: pinned },
+    }).unwrap();
+    let bar = s.state.settings_bar.as_ref().unwrap();
+    assert!(bar.items.iter().any(|i| i.setting_id() == Some("text_tracking")));
+    assert!(bar.items.iter().any(|i| i.setting_id() == Some("text_underline")));
+
+    let layer = s.state.layer_properties.layer.unwrap();
+    s.dispatch(UiAction::Effect {
+        action: EffectAction::Set { layer, key: "text_tracking".into(), value: layer_core::EffectValue::Number(0.2) },
+    }).unwrap();
+    lay_out(&mut s);
+    let tracking = s.state.settings_bar.as_ref().unwrap().items.iter().find_map(|i| match &i.option {
+        ToolOption::Property { control, .. } if control.key == "text_tracking" => Some(control.value.clone()),
+        _ => None,
+    });
+    assert_eq!(tracking, Some(layer_core::EffectValue::Number(0.2)));
+
+    s.dispatch(UiAction::Customize { action: CustomizationAction::ResetBarSettings { key: "text".into() } }).unwrap();
+    let reset_ids: Vec<_> = s.state.settings_bar.as_ref().unwrap().items.iter().filter_map(|i| i.setting_id()).collect();
+    assert_eq!(reset_ids, ["text-font", "size", "text-style", "text-align"]);
+    assert!(!s.state.settings_bar.as_ref().unwrap().resettable);
+}
+
+#[test]
+fn pinned_text_favorites_survive_idle_edits_base_row_reset_and_reload() {
+    let mut s = typing_session();
+    s.adopt_workspace(
+        crate::PreparedWorkspace::new(
+            crate::WorkspaceCapture::from_template(&crate::WorkspacePreset::Painter.layout(Platform::Gtk)).unwrap(),
+        ).unwrap(),
+    ).unwrap();
+    start_text(&mut s);
+    write(&mut s, "Hello");
+
+    let bar = s.state.settings_bar.as_ref().expect("typing bar");
+    let mut pinned: Vec<_> = bar.entries.iter().map(|e| crate::BarEntry { id: e.id.clone(), visible: e.visible }).collect();
+    let keep = ["text_tracking", "text_letter_reset", "text_reading", "balloon_clear_flow"];
+    for id in keep {
+        pinned.iter_mut().find(|e| e.id == id).unwrap_or_else(|| panic!("missing '{id}' while typing")).visible = true;
+    }
+    s.dispatch(UiAction::Customize {
+        action: CustomizationAction::SetBarSettings { key: "text".into(), entries: pinned },
+    }).unwrap();
+
+    text(&mut s, TextAction::Done);
+    invoke(&mut s, CommandId::Text);
+    assert!(!s.typing.open(), "idle Text tool");
+
+    let idle_bar = s.state.settings_bar.as_ref().expect("idle fixed text bar");
+    let mut toggled_idle: Vec<_> = idle_bar.entries.iter().map(|e| crate::BarEntry { id: e.id.clone(), visible: e.visible }).collect();
+    toggled_idle.iter_mut().find(|e| e.id == "size").unwrap().visible = false;
+    s.dispatch(UiAction::Customize {
+        action: CustomizationAction::SetBarSettings { key: "text".into(), entries: toggled_idle },
+    }).unwrap();
+    let after_toggle = s.state.workspace.layout.bar_settings.get("text").expect("saved text bar after idle toggle");
+    for id in keep {
+        assert!(
+            after_toggle.iter().any(|e| e.id == id && e.visible),
+            "pinned '{id}' must survive toggling Size while idle: {after_toggle:?}"
+        );
+    }
+
+    let idle_bar = s.state.settings_bar.as_ref().expect("idle fixed text bar");
+    let mut base_restored: Vec<_> = idle_bar.entries.iter().map(|e| crate::BarEntry { id: e.id.clone(), visible: e.visible }).collect();
+    base_restored.iter_mut().find(|e| e.id == "size").unwrap().visible = true;
+    s.dispatch(UiAction::Customize {
+        action: CustomizationAction::SetBarSettings { key: "text".into(), entries: base_restored },
+    }).unwrap();
+    let after_base_restore = s.state.workspace.layout.bar_settings.get("text")
+        .expect("restoring the five base rows while extras are pinned must not reset bar_settings");
+    for id in keep {
+        assert!(
+            after_base_restore.iter().any(|e| e.id == id && e.visible),
+            "pinned '{id}' must survive returning the five base rows to defaults: {after_base_restore:?}"
+        );
+    }
+
+    let saved_json = serde_json::to_string(&s.durable_workspace()).unwrap();
+    let mut reloaded_ws: crate::WorkspaceState = serde_json::from_str(&saved_json).unwrap();
+    reloaded_ws.layout.retain_admitted();
+    let mut fresh = typing_session();
+    fresh.adopt_workspace(
+        crate::PreparedWorkspace::new(crate::WorkspaceCapture::from_template(&reloaded_ws.layout).unwrap()).unwrap(),
+    ).unwrap();
+    start_text(&mut fresh);
+    write(&mut fresh, "Again");
+    let reloaded_bar = fresh.state.settings_bar.as_ref().expect("reloaded typing bar");
+    assert!(reloaded_bar.resettable);
+    for id in keep {
+        assert!(
+            reloaded_bar.entries.iter().any(|e| e.id == id && e.visible),
+            "pinned '{id}' must survive workspace reload"
+        );
+    }
+
+    let mut phone = UiSession::blank_on_screen(
+        Recorder::default(),
+        [360, 740],
+        Platform::Android,
+        Localizer::shared(UiLanguage::English),
+        Some(crate::ScreenInfo { extent: [360, 740], ppi: Some(160) }),
+        layer_core::MemoryBudget::process(),
+    ).unwrap();
+    phone.set_viewport([360., 740.], [360, 740]).unwrap();
+    phone.install_text_layout(&(Arc::new(Typesetter::new(FONTS.clone())) as Arc<dyn TextLayout>));
+    phone.adopt_workspace(
+        crate::PreparedWorkspace::new(crate::WorkspaceCapture::from_template(&reloaded_ws.layout).unwrap()).unwrap(),
+    ).unwrap();
+    start_text(&mut phone);
+    write(&mut phone, "Hi");
+    let phone_bar = phone.state.settings_bar.as_ref().expect("phone typing bar");
+    let reset_entry = phone_bar.entries.iter().find(|e| e.id == "text_letter_reset").expect("letter reset kept on phone");
+    assert!(reset_entry.visible && reset_entry.item.is_none(), "phone hides disabled pinned row without dropping its pin");
+    assert!(!phone_bar.items.iter().any(|i| i.setting_id() == Some("text_letter_reset")));
+    text(&mut phone, TextAction::SelectAll);
+    let phone_layer = phone.state.layer_properties.layer.expect("phone text layer");
+    phone.dispatch(UiAction::Effect { action: EffectAction::Set { layer: phone_layer, key: "text_letter_rotation".into(), value: layer_core::EffectValue::Number(15.0) } }).unwrap();
+    lay_out(&mut phone);
+    let phone_bar = phone.state.settings_bar.as_ref().expect("phone typing bar after letter shift");
+    assert!(phone_bar.items.iter().any(|i| i.setting_id() == Some("text_letter_reset")), "pinned row reappears once enabled on phone");
+}
+
+#[test]
+fn canvas_bar_move_entry_inserts_at_full_index_across_unavailable_rows() {
+    let mut s = typing_session();
+    start_text(&mut s);
+    write(&mut s, "Hello");
+    let bar = s.state.settings_bar.as_ref().expect("typing bar").clone();
+    assert!(bar.move_entry(0, 0).is_none());
+    let applicable: Vec<_> = bar.entries.iter().filter(|e| e.item.is_some()).map(|e| e.id.as_str()).collect();
+    assert!(bar.move_entry(0, applicable.len()).is_none());
+    assert!(bar.move_entry(applicable.len(), 0).is_none());
+    let mut keyless = bar.clone();
+    keyless.key = None;
+    assert!(keyless.move_entry(0, 1).is_none());
+
+    let vis_outline = applicable.iter().position(|&id| id == "text_outline").expect("text_outline available");
+    let vis_kern = applicable.iter().position(|&id| id == "text_pair_kerning").expect("text_pair_kerning available");
+    assert_eq!(vis_kern, vis_outline + 1, "outline sub-rows are unavailable while outline is off");
+    assert!(bar.entries.iter().find(|e| e.id == "text_outline_width").unwrap().item.is_none());
+
+    let move_down = bar.move_entry(vis_outline, vis_kern).expect("move text_outline down past unavailable sub-rows");
+    s.dispatch(move_down).unwrap();
+    let layer = s.state.layer_properties.layer.unwrap();
+    s.dispatch(UiAction::Effect { action: EffectAction::Set { layer, key: "text_outline".into(), value: layer_core::EffectValue::Toggle(true) } }).unwrap();
+    lay_out(&mut s);
+
+    let ids: Vec<_> = s.state.settings_bar.as_ref().unwrap().entries.iter().map(|e| e.id.as_str()).collect();
+    let pos = |id: &str| ids.iter().position(|&x| x == id).unwrap();
+    assert!(
+        pos("text_outline_width") < pos("text_pair_kerning") && pos("text_pair_kerning") < pos("text_outline"),
+        "full-index insertion places [X, B, A] instead of swap [B, X, A]: {:?}",
+        &ids[pos("text_leading")..=pos("text_outline")]
+    );
+
+    s.dispatch(UiAction::Effect { action: EffectAction::Set { layer, key: "text_outline".into(), value: layer_core::EffectValue::Toggle(false) } }).unwrap();
+    lay_out(&mut s);
+    let bar_after = s.state.settings_bar.as_ref().unwrap().clone();
+    let app_after: Vec<_> = bar_after.entries.iter().filter(|e| e.item.is_some()).map(|e| e.id.as_str()).collect();
+    let vis_leading = app_after.iter().position(|&id| id == "text_leading").unwrap();
+    let vis_kern_after = app_after.iter().position(|&id| id == "text_pair_kerning").unwrap();
+    assert_eq!(vis_kern_after, vis_leading + 1);
+    let move_up = bar_after.move_entry(vis_kern_after, vis_leading).expect("move text_pair_kerning up past unavailable sub-rows");
+    s.dispatch(move_up).unwrap();
+    let ids_up: Vec<_> = s.state.settings_bar.as_ref().unwrap().entries.iter().map(|e| e.id.as_str()).collect();
+    let pos_up = |id: &str| ids_up.iter().position(|&x| x == id).unwrap();
+    assert!(
+        pos_up("text_pair_kerning") < pos_up("text_leading") && pos_up("text_leading") < pos_up("text_outline_width"),
+        "moving up inserts [B, A, X] before A: {:?}",
+        &ids_up[pos_up("text_pair_kerning")..=pos_up("text_outline_width")]
+    );
+}
+
+#[test]
+fn typing_drawer_uncovers_covered_words_once_on_desktop_and_tablet_with_keyboard() {
+    let run_case = |viewport: [f32; 2], keyboard: f32, click_at: [f64; 2], drawer: crate::Bounds, expect_move: bool| {
+        let mut s = typing_session();
+        s.set_viewport(viewport, viewport.map(|v| v as u32)).unwrap();
+        if keyboard > 0. {
+            s.state.phone.keyboard = keyboard;
+        }
+        invoke(&mut s, CommandId::Text);
+        click_text(&mut s, 10, click_at);
+        text(&mut s, TextAction::Look { look: TextLook::Size(48.0) });
+        write(&mut s, "Hello");
+        text(&mut s, TextAction::SelectAll);
+        lay_out(&mut s);
+        let cam_before = s.state.camera.translation;
+        let words_before = s.selected_words_bounds().expect("selection bounds");
+        let covered_before = crate::Bounds { x: words_before[0], y: words_before[1], width: words_before[2], height: words_before[3] }
+            .intersection(drawer)
+            .is_some();
+        assert_eq!(covered_before, expect_move, "setup at {viewport:?} kb={keyboard}");
+
+        let facts = crate::ChromeFacts { settings_bar_popover: Some(drawer), ..Default::default() };
+        s.input(crate::UiInput::Chrome { event: crate::ChromeEvent::Refresh, facts: facts.clone(), viewport }).unwrap();
+        let cam_after_open = s.state.camera.translation;
+        if expect_move {
+            assert_ne!(cam_after_open, cam_before, "opening drawer over covered words must pan once ({viewport:?}, kb={keyboard})");
+            let words_after = s.selected_words_bounds().expect("selection bounds after open");
+            let rect_after = crate::Bounds { x: words_after[0], y: words_after[1], width: words_after[2], height: words_after[3] };
+            assert!(rect_after.intersection(drawer).is_none(), "words {rect_after:?} must clear drawer {drawer:?} at {viewport:?} kb={keyboard}");
+        } else {
+            assert_eq!(cam_after_open, cam_before, "uncovered words must not move when drawer opens");
+        }
+
+        let layer = s.state.layer_properties.layer.unwrap();
+        s.dispatch(UiAction::Effect {
+            action: EffectAction::Set { layer, key: "text_tracking".into(), value: layer_core::EffectValue::Number(0.1) },
+        }).unwrap();
+        lay_out(&mut s);
+        assert_eq!(s.state.camera.translation, cam_after_open, "no further motion while open and uncovered");
+    };
+
+    let desktop_drawer = crate::Bounds { x: 560.0, y: 400.0, width: 455.0, height: 364.0 };
+    run_case([1280.0, 820.0], 0.0, [640.0, 440.0], desktop_drawer, true);
+    run_case([1280.0, 820.0], 0.0, [640.0, 650.0], desktop_drawer, true);
+    run_case([1280.0, 820.0], 0.0, [140.0, 440.0], desktop_drawer, false);
+
+    let tablet_drawer = crate::Bounds { x: 480.0, y: 72.0, width: 455.0, height: 296.0 };
+    run_case([1000.0, 700.0], 280.0, [560.0, 220.0], tablet_drawer, true);
 }

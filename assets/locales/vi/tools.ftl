@@ -1113,7 +1113,6 @@ text-align-center = Giữa
 text-align-end = Cuối
 text-align-justify = Căn đều
 text-justify-needs-box = Chỉ có thể căn đều văn bản trong khung
-text-more-settings = Mọi cài đặt văn bản
 text-shown-only = Văn bản này đã được lưu bằng phiên bản { common-app-name } mới hơn. Hãy cập nhật { common-app-name } để sửa chữ.
 text-flow = Hướng
 text-flow-horizontal = Ngang

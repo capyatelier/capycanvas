@@ -557,20 +557,17 @@ impl Component for CapyComponent {
             Self::Reading => chrome(crate::reading_popover::visible(ctx)),
             Self::Popups => live(popups_overlay_visible(ctx)),
             Self::Panel(PanelSlot::SettingsBar, Panel::ToolSettings) => {
-                let has_popover = ctx.frame().snapshot.is_some_and(|snap| ctx.state().panels.bar_editor_target(snap).is_some());
-                let has_bar = ctx.state().settings_bar_morph.is_visible();
-                let shown = (has_bar || has_popover) && !ctx.frame().settings_bar_zen_hidden && !editing_title_bar;
-                if !shown {
-                    ctk::Presence::Hidden
-                } else if (ctx.frame().phone_settings_bar_opacity <= f32::EPSILON || ctx.state().settings_bar_morph.shown().is_none()) && !has_popover {
-                    ctk::Presence::Inert
-                } else {
-                    ctx.frame().canvas_chrome
-                }
+                let popover = ctx.frame().snapshot.and_then(|snap| ctx.state().panels.bar_editor_target(snap));
+                let shown = ((ctx.state().settings_bar_morph.is_visible() && !ctx.frame().settings_bar_zen_hidden)
+                    || popover.is_some_and(|(_, t)| t.slot() == layer_ui::CanvasBarSlot::Command || !ctx.frame().settings_bar_zen_hidden))
+                    && !editing_title_bar;
+                if !shown { ctk::Presence::Hidden }
+                else if (ctx.frame().phone_settings_bar_opacity <= f32::EPSILON || ctx.state().settings_bar_morph.shown().is_none()) && popover.is_none() { ctk::Presence::Inert }
+                else { ctx.frame().canvas_chrome }
             }
             Self::Panel(PanelSlot::SettingsBarPopover, Panel::ToolSettings) => chrome(
                 ctx.frame().resolved.and_then(|r| r.phone.as_ref()).is_some()
-                    && ctx.state().phone.sheet.owns(|k| k == layer_ui::PhoneSheetKind::SettingsBar),
+                    && ctx.state().phone.sheet.owns(|k| k.bar_slot().is_some()),
             ),
             Self::Panel(_, _) => ctk::Presence::Hidden,
             Self::Gallery(_) => ctx.frame().gallery,
@@ -586,7 +583,7 @@ impl Component for CapyComponent {
             Self::Bubble(b) => bubbles::bubble_translation(b.id, ctx),
             Self::Panel(PanelSlot::SettingsBar, Panel::ToolSettings) => settings_bar_translation(ctx),
             Self::Panel(PanelSlot::SettingsBarPopover, Panel::ToolSettings) => {
-                crate::phone::sheet_translation(ctx, |k| k == layer_ui::PhoneSheetKind::SettingsBar)
+                crate::phone::sheet_translation(ctx, |k| k.bar_slot().is_some())
             }
             Self::Drawer(DrawerId::Phone, _) => crate::phone::sheet_translation(ctx, crate::phone::is_drawer_kind),
             Self::PhoneMenuShell(_) => crate::phone::sheet_translation(ctx, |k| k == layer_ui::PhoneSheetKind::Menu),
@@ -667,13 +664,15 @@ impl Component for CapyComponent {
                     };
                     let loading_lang = matches!(ctx.state().settings_bar_morph.shown(), Some(crate::host::SettingsBarFace::Loading { .. }))
                         .then(|| ctx.frame().snapshot.map(|s| s.settings.settings.language));
+                    let scrollbars = ctx.frame().scrollbars.clone();
+                    let open_menu = crate::overlays::open_canvas_menu(ctx.state());
+                    let popover_rev = ctx.state().panels.mount_for(PanelSlot::SettingsBarPopover, Panel::ToolSettings)
+                        .map(|m| ctx.state().panels.state_revision(m));
                     let settings_key = has_settings.then(|| {
                         let snap = ctx.frame().snapshot;
                         (
                             ctx.frame().settings_bar.map(|(r, fit)| (r.to_array().map(f32::to_bits), fit.clone())),
-                            ctx.frame().scrollbars.clone(),
                             ctx.frame().optimistic_sdr,
-                            crate::overlays::open_canvas_menu(ctx.state()),
                             snap.map(|s| (
                                 s.settings.settings.language,
                                 s.settings.platform,
@@ -686,16 +685,19 @@ impl Component for CapyComponent {
                                 s.preview_sdr,
                                 s.hdr_display_available,
                                 s.controls.surface_revision(layer_ui::ControlSurface::SettingsBar),
-                                (s.active_phone_sheet == Some(layer_ui::PhoneSheetKind::SettingsBar), ctx.state().panels.bar_editor_target(s).map(|(g, _)| (g, s.revision))),
+                                (s.active_phone_sheet.and_then(|k| k.bar_slot()), ctx.state().panels.bar_editor_target(s).map(|(g, _)| (g, s.revision))),
                             )),
                             ctx.state().panels.mount_for(PanelSlot::SettingsBar, Panel::ToolSettings)
                                 .map(|m| ctx.state().panels.state_revision(m)),
-                            ctx.state().panels.mount_for(PanelSlot::SettingsBarPopover, Panel::ToolSettings)
-                                .map(|m| ctx.state().panels.state_revision(m)),
                         )
                     });
-                    let popover_key = ctx.frame().snapshot.and_then(|s| ctx.state().panels.bar_editor_target(s).map(|(g, _)| (g, s.revision)));
-                    (face_key, loading_lang, ctx.frame().theme, settings_key, popover_key)
+                    let popover_key = ctx.frame().snapshot.and_then(|s| ctx.state().panels.bar_editor_target(s).map(|(g, target)| {
+                        let slot = target.slot();
+                        let opener = ctx.state().bar_more_rect(slot).map(|r| r.to_array().map(f32::to_bits));
+                        (g, target, s.revision, ctx.frame().usable_viewport.to_array().map(f32::to_bits),
+                            s.controls.surface_revision(slot.control_surface()), opener)
+                    }));
+                    (face_key, loading_lang, ctx.frame().theme, scrollbars, open_menu, popover_rev, settings_key, popover_key)
                 });
                 inputs.publish((out, effect, moving, tx), |ctx, (out, effect, moving, tx)| {
                     out.set_root_transform(tx);
@@ -1847,6 +1849,14 @@ pub(crate) fn build_scene_inner(
         .and_then(|b| s.bar_presentation(layer_ui::CanvasBarSlot::Command).filter(|p| !p.suppressed && p.context == b.context)?.layout)
         .map(|l| [l.bounds.x, l.bounds.y]));
     state.command_bar_settle.sync_drop(command_bar_origin, workspace_drag, now_ns, reduced);
+    if let Some((rect, fit)) = settings_bar {
+        state.set_bar_more_rect(layer_ui::CanvasBarSlot::Settings, Some(layer_ui_kit::bounds_to_rect(fit.more).translate(rect.x, rect.y)));
+    }
+    for slot in [layer_ui::CanvasBarSlot::Command, layer_ui::CanvasBarSlot::Settings] {
+        if snapshot.as_deref().and_then(|s| s.bar_view(slot)).is_none() {
+            state.set_bar_more_rect(slot, None);
+        }
+    }
 
     let expansion = if repaint.is_some() { state.layout.expansion.clone() } else {
         effective_layout.and_then(|layout| state.expansion.presented(layout, &theme, viewport, now_ns))
@@ -2136,10 +2146,12 @@ pub(crate) fn build_scene_inner(
     let sheet_outline = resolved_owned.as_deref().and_then(|r| r.phone.as_ref()).and_then(|phone| {
         let snap = snapshot.as_deref()?;
         let active = crate::phone::active_sheet_in(snap)?;
-        if !matches!(active, layer_ui::PhoneSheetKind::Drawer(_) | layer_ui::PhoneSheetKind::Menu | layer_ui::PhoneSheetKind::SettingsBar) { return None; }
+        if !matches!(active, layer_ui::PhoneSheetKind::Drawer(_) | layer_ui::PhoneSheetKind::Menu | layer_ui::PhoneSheetKind::Bar { .. }) { return None; }
         let bounds = state.phone.sheet.current_visible_bounds(phone, state.phone.keyboard_focused, &theme, now_ns).unwrap_or_else(|| phone.sheet_layout(false).open);
-        let connection = (active == layer_ui::PhoneSheetKind::SettingsBar)
-            .then(|| snap.bar_presentation(layer_ui::CanvasBarSlot::Settings).and_then(|p| p.layout).map(|l| l.bounds)).flatten();
+        let connection = active.bar_slot()
+            .and_then(|slot| snap.bar_presentation(slot))
+            .and_then(|p| p.layout)
+            .map(|l| l.bounds);
         Some((bounds, connection))
     });
     let canvas_interactive = snapshot.as_deref().is_some_and(|snap| {
@@ -2177,7 +2189,11 @@ pub(crate) fn build_scene_inner(
             let quick_menu = snap.customization.quick_menu.as_ref();
             crate::phone::active_sheet_in(snap).and_then(|active| {
                 let (cm, ct, cp, chord) = match active {
-                    layer_ui::PhoneSheetKind::Menu | layer_ui::PhoneSheetKind::SettingsBar => (true, true, true, true),
+                    layer_ui::PhoneSheetKind::Menu => (true, true, true, true),
+                    layer_ui::PhoneSheetKind::Bar { slot } => {
+                        let pass = snap.bar_view(slot).is_some_and(|b| !b.mode.blocks_canvas());
+                        (!pass, !pass, !pass, !pass)
+                    }
                     layer_ui::PhoneSheetKind::Drawer(_) => {
                         let d = snap.customization.drawer.as_ref().filter(|d| d.dismissal == layer_ui::DrawerDismissal::OutsideContact)?;
                         let pass = is_filters_trial(d);
@@ -2302,6 +2318,7 @@ pub(crate) fn build_scene_inner(
         maximized: chrome.maximized, copied: state.copied, zen_hidden, scale, viewport, insets: chrome.insets, usable_viewport,
         scroll_bindings: Arc::new(scroll_bindings), sampled_scroll_offsets: None, sampled_transform_offsets: None,
         semantics: None, menu_a11y: None, sheet_extent, sheet_outline, content_dismissal, gallery_texture_gen,
+        settings_bar_popover: output.settings_bar_popover,
     });
     components.reconcile_long_press_target(&state.layout.hits);
     if state.shell.reconcile_tooltip(components, &state.layout.hits) {
@@ -2605,54 +2622,62 @@ fn build_settings_bar(ctx: &CapyCtx<'_>, out: &mut crate::retained::CapyPaintCtx
     let Some(snap) = f.snapshot else { return };
     let key = ComponentKey::Panel(PanelSlot::SettingsBar, Panel::ToolSettings);
     let mut output = PanelRenderOutput::default();
-    if let Some(bounds) = s.settings_bar_morph.bounds() {
-        out.set_base_rect(bounds, false);
+    if !f.settings_bar_zen_hidden {
+        if let Some(bounds) = s.settings_bar_morph.bounds() {
+            out.set_base_rect(bounds, false);
+        }
+        let block = out.mount_id(&key).map(|mount| LocalHit::probe(mount, 0));
+        out.paint_surface_morph(
+            &s.settings_bar_morph,
+            block,
+            |out, rect, radius| layer_ui_kit::components::header::paint_canvas_bar_surface_with_radius(out, &f.theme, rect, radius),
+            |out, face| match face {
+                crate::host::SettingsBarFace::Loading { rect, loading } => {
+                    let label = snap.settings.localization.text(loading.label);
+                    layer_ui_kit::components::header::paint_brush_loading_content(out, &f.theme, *rect, &label, loading.progress);
+                    out.a11y_owned(Some(a11y::WORKSPACE_CONTAINER_NODE_ID), a11y::SETTINGS_BAR_NODE_ID, key, || {
+                        ctk::a11y::labeled_node(accesskit::Role::Status, "brush-loading-bar", label.as_ref(), Some(*rect))
+                    });
+                }
+                crate::host::SettingsBarFace::Settings { snapshot, rect, fit } => {
+                    let label = snapshot.settings.localization.text(layer_ui::MessageId::WORKSPACE_PANEL_TOOL_SETTINGS);
+                    out.a11y_owned(Some(a11y::WORKSPACE_CONTAINER_NODE_ID), a11y::SETTINGS_BAR_NODE_ID, key, || {
+                        ctk::a11y::labeled_node(accesskit::Role::Toolbar, "settings-bar", label.as_ref(), Some(*rect))
+                    });
+                    crate::panel_ctx::paint_mounted_panel(
+                        s, &BuildFrameCtx { settings_bar: Some((*rect, fit)), ..*f }, &f.theme, out, PanelSlot::SettingsBar, Panel::ToolSettings,
+                        (*rect, ctk_scene::Radii::ZERO), a11y::SETTINGS_BAR_NODE_ID, snapshot, None, None, &mut output,
+                    );
+                }
+                crate::host::SettingsBarFace::WorkspaceName { rect, names, active, landscape } => {
+                    crate::phone::paint_workspace_name_content(ctx, out, *rect, names, *active, *landscape);
+                }
+            },
+        );
     }
-    let block = out.mount_id(&key).map(|mount| LocalHit::probe(mount, 0));
-    out.paint_surface_morph(
-        &s.settings_bar_morph,
-        block,
-        |out, rect, radius| layer_ui_kit::components::header::paint_canvas_bar_surface_with_radius(out, &f.theme, rect, radius),
-        |out, face| match face {
-            crate::host::SettingsBarFace::Loading { rect, loading } => {
-                let label = snap.settings.localization.text(loading.label);
-                layer_ui_kit::components::header::paint_brush_loading_content(out, &f.theme, *rect, &label, loading.progress);
-                out.a11y_owned(Some(a11y::WORKSPACE_CONTAINER_NODE_ID), a11y::SETTINGS_BAR_NODE_ID, key, || {
-                    ctk::a11y::labeled_node(accesskit::Role::Status, "brush-loading-bar", label.as_ref(), Some(*rect))
-                });
-            }
-            crate::host::SettingsBarFace::Settings { snapshot, rect, fit } => {
-                let label = snapshot.settings.localization.text(layer_ui::MessageId::WORKSPACE_PANEL_TOOL_SETTINGS);
-                out.a11y_owned(Some(a11y::WORKSPACE_CONTAINER_NODE_ID), a11y::SETTINGS_BAR_NODE_ID, key, || {
-                    ctk::a11y::labeled_node(accesskit::Role::Toolbar, "settings-bar", label.as_ref(), Some(*rect))
-                });
-                crate::panel_ctx::paint_mounted_panel(
-                    s, &BuildFrameCtx { settings_bar: Some((*rect, fit)), ..*f }, &f.theme, out, PanelSlot::SettingsBar, Panel::ToolSettings,
-                    (*rect, ctk_scene::Radii::ZERO), a11y::SETTINGS_BAR_NODE_ID, snapshot, None, None, &mut output,
-                );
-            }
-            crate::host::SettingsBarFace::WorkspaceName { rect, names, active, landscape } => {
-                crate::phone::paint_workspace_name_content(ctx, out, *rect, names, *active, *landscape);
-            }
-        },
-    );
     if let Some((generation, target)) = s.panels.bar_editor_target(snap)
-        && !(f.resolved.is_some_and(|r| r.phone.is_some()) && matches!(target, crate::panels::tool_settings::BarPopoverTarget::Settings(_)))
+        && (target.slot() == layer_ui::CanvasBarSlot::Command || !f.settings_bar_zen_hidden)
+        && !(f.resolved.is_some_and(|r| r.phone.is_some()) && matches!(target, crate::panels::tool_settings::BarPopoverTarget::Drawer { .. }))
     {
-        let opener = match target {
-            crate::panels::tool_settings::BarPopoverTarget::Settings(_) => {
-                f.settings_bar.map(|(rect, fit)| layer_ui_kit::bounds_to_rect(fit.more).translate(rect.x, rect.y))
-            }
+        let (opener, a11y_parent) = match target {
+            crate::panels::tool_settings::BarPopoverTarget::Drawer { slot, .. } => (
+                s.bar_more_rect(slot),
+                match slot {
+                    layer_ui::CanvasBarSlot::Command
+                        if snap.bar_view(slot).and_then(|b| snap.presented_canvas_bar(b.context)).is_some() => a11y::CANVAS_ACTION_BAR_NODE_ID,
+                    layer_ui::CanvasBarSlot::Settings if f.settings_bar.is_some() => a11y::SETTINGS_BAR_NODE_ID,
+                    _ => a11y::WORKSPACE_CONTAINER_NODE_ID,
+                },
+            ),
             crate::panels::tool_settings::BarPopoverTarget::CommandGroup { context, .. } => {
                 let bar = snap.bar_presentation(layer_ui::CanvasBarSlot::Command)
                     .filter(|p| p.context == context)
                     .and_then(|p| p.layout)
                     .map(|layout| layer_ui_kit::bounds_to_rect(layout.bounds));
-                Some(layer_ui_kit::components::header::canvas_bar_editor_opener(bar, f.viewport))
+                (Some(layer_ui_kit::components::header::canvas_bar_editor_opener(bar, f.viewport)), a11y::CANVAS_ACTION_BAR_NODE_ID)
             }
         };
         if let Some(opener) = opener && !opener.is_empty() {
-            let a11y_parent = if f.settings_bar.is_some() { a11y::SETTINGS_BAR_NODE_ID } else { a11y::WORKSPACE_CONTAINER_NODE_ID };
             let scope = out.begin_overlay();
             let pivot = [
                 (opener.x + opener.width * 0.5).clamp(f.usable_viewport.x, f.usable_viewport.max_x()),
@@ -2670,31 +2695,35 @@ fn build_settings_bar(ctx: &CapyCtx<'_>, out: &mut crate::retained::CapyPaintCtx
             out.end_overlay(scope);
         }
     }
+    s.demand.borrow_mut().merge_from(&output, [0.0; 2], None);
 }
 
 fn build_phone_settings_bar_sheet(inputs: &mut BuildInputs<'_, '_>, out: &mut crate::retained::CapyPaintCtx<'_>) {
     let Some(phone) = inputs.read(|ctx| ctx.frame().resolved.and_then(|r| r.phone.clone())) else { return };
-    if !inputs.read(|ctx| ctx.state().phone.sheet.owns(|k| k == layer_ui::PhoneSheetKind::SettingsBar)) { return; }
-    fn sheet_snap<'a>(ctx: &'a CapyCtx<'_>) -> Option<&'a UiSnapshot> {
-        ctx.state().phone.sheet
-            .retiring_snapshot(|k| k == layer_ui::PhoneSheetKind::SettingsBar)
-            .or(ctx.frame().snapshot)
+    let Some(slot) = inputs.read(|ctx| {
+        let s = &ctx.state().phone.sheet;
+        s.active().and_then(|k| k.bar_slot()).or_else(|| s.retiring_kind().and_then(|k| k.bar_slot()))
+    }) else { return };
+    let kind = layer_ui::PhoneSheetKind::Bar { slot };
+    fn sheet_snap<'a>(ctx: &'a CapyCtx<'_>, kind: layer_ui::PhoneSheetKind) -> Option<&'a UiSnapshot> {
+        ctx.state().phone.sheet.retiring_snapshot(|k| k == kind).or(ctx.frame().snapshot)
     }
-    let _settings_bar_view = inputs.read(|ctx| sheet_snap(ctx).and_then(|s| (*s.settings_bar).clone()));
-    let _snap_key = inputs.read(|ctx| {
-        let s = sheet_snap(ctx)?;
+    let _settings_bar_view = inputs.read(move |ctx| sheet_snap(ctx, kind).and_then(|s| s.bar_view(slot).cloned()));
+    let _snap_key = inputs.read(move |ctx| {
+        let s = sheet_snap(ctx, kind)?;
         Some((
             s.revision,
+            slot,
             s.settings.settings.language,
             s.settings.platform,
             s.brush.colors.clone(),
-            s.controls.surface_revision(layer_ui::ControlSurface::SettingsBar),
+            s.controls.surface_revision(slot.control_surface()),
             s.layout.workspace.layout.phone_tool_settings_bar(s.layout.phone.preset),
             crate::phone::filter_try_bar(s).map(|b| (b.context, b.key.clone(), b.items.len(), b.completion.len())),
         ))
     });
     let _layout_ext = inputs.read(move |ctx| {
-        crate::phone::sheet_retained_key(ctx, &phone, layer_ui::PhoneSheetKind::SettingsBar, ctx.state().phone.keyboard_focused)
+        crate::phone::sheet_retained_key(ctx, &phone, kind, ctx.state().phone.keyboard_focused)
     });
     let _theme = inputs.read(|ctx| ctx.frame().theme);
     let _scrollbars = inputs.read(|ctx| ctx.frame().scrollbars.clone());
@@ -2704,16 +2733,17 @@ fn build_phone_settings_bar_sheet(inputs: &mut BuildInputs<'_, '_>, out: &mut cr
         ctx.state().panels.mount_for(PanelSlot::SettingsBarPopover, Panel::ToolSettings)
             .map(|m| ctx.state().panels.state_revision(m))
     });
-    inputs.publish(out, |ctx, out| {
+    inputs.publish((out, slot), |ctx, (out, slot)| {
         let (s, f) = (ctx.state(), ctx.frame());
         let Some(phone) = f.resolved.and_then(|r| r.phone.as_ref()) else { return };
-        let Some(snap) = sheet_snap(ctx) else { return };
-        let sheet_theme = crate::phone::sheet_theme(&f.theme, layer_ui::PhoneSheetKind::SettingsBar, snap);
+        let kind = layer_ui::PhoneSheetKind::Bar { slot };
+        let Some(snap) = sheet_snap(ctx, kind) else { return };
+        let sheet_theme = crate::phone::sheet_theme(&f.theme, kind, snap);
         let open_menu = crate::overlays::open_canvas_menu(s);
         let key = ComponentKey::Panel(PanelSlot::SettingsBarPopover, Panel::ToolSettings);
         let mut output = PanelRenderOutput::default();
         let (presented, ()) = crate::phone::paint_phone_sheet(
-            out, s, &sheet_theme, phone, layer_ui::PhoneSheetKind::SettingsBar, snap, f.now_ns, true,
+            out, s, &sheet_theme, phone, kind, snap, f.now_ns, true,
             |out, _, local, content, filter_footer| {
                 let sheet_ctx = crate::panel_ctx::PhoneSheetPanelContext {
                     sample: *local,
@@ -2729,7 +2759,7 @@ fn build_phone_settings_bar_sheet(inputs: &mut BuildInputs<'_, '_>, out: &mut cr
         );
         if out.declares_a11y() && !presented.retiring {
             let fallback = snap.settings.localization.text(layer_ui::MessageId::WORKSPACE_PANEL_TOOL_SETTINGS);
-            let label = snap.bar_view(layer_ui::CanvasBarSlot::Settings)
+            let label = snap.bar_view(slot)
                 .and_then(|b| b.label.as_deref())
                 .unwrap_or(fallback.as_ref());
             out.a11y_owned(Some(a11y::WORKSPACE_CONTAINER_NODE_ID), a11y::settings_bar_sheet_node_id(), key, || {
@@ -2763,7 +2793,7 @@ fn scene_component_keys(state: &HostState, snap: &UiSnapshot, res: &ResolvedLayo
         keys.push(ComponentKey::Panel(PanelSlot::SettingsBar, Panel::ToolSettings));
     }
     let phone_settings_sheet = res.phone.is_some()
-        && state.phone.sheet.owns(|k| k == layer_ui::PhoneSheetKind::SettingsBar);
+        && state.phone.sheet.owns(|k| k.bar_slot().is_some());
     if !phone_reading_docked && !phone_settings_sheet && state.panels.bar_editor_target(snap).is_some() {
         keys.push(ComponentKey::Panel(PanelSlot::SettingsBarPopover, Panel::ToolSettings));
     }

@@ -75,6 +75,7 @@ pub struct PanelRenderOutput {
     pub requested_font_pictures: crate::FontPictureDemand,
     pub waveform_request: Option<ctk::MotionContent<layer_ui::snapshot::WaveformRequest>>,
     pub navigator_overviews: Vec<ctk::MotionContent<NavigatorOverviewSpec>>,
+    pub settings_bar_popover: Option<Rect>,
     pub(crate) inventory: Vec<PanelInventory>,
 }
 impl PanelRenderOutput {
@@ -100,6 +101,7 @@ impl PanelRenderOutput {
         if !other.requested_font_pictures.rows.is_empty() { self.requested_font_pictures = other.requested_font_pictures.clone(); }
         if let Some(request) = &other.waveform_request { self.waveform_request = Some(request.clone()); }
         self.navigator_overviews.extend_from_slice(&other.navigator_overviews);
+        if let Some(rect) = other.settings_bar_popover { self.settings_bar_popover = Some(rect.translate(dx, dy)); }
     }
 }
 #[derive(Clone, Copy)]
@@ -158,11 +160,16 @@ pub(crate) fn paint_mounted_panel_with<'a>(
             navigator_generation: s.navigator_generation,
             navigator_handoff: (panel == Panel::Navigator).then_some(s.navigator_handoff).flatten(),
             settings_bar_fit: slot.is_settings_bar().then(|| f.settings_bar.map(|(_, fit)| fit)).flatten(),
+            settings_bar_area: slot.is_settings_bar().then(|| f.resolved.map(|r| layer_ui_kit::bounds_to_rect(layer_ui::settings_bar_area(r)))).flatten(),
             settings_bar_floating: slot.is_settings_bar() && f.resolved.is_some_and(|r| r.phone.is_none()),
             bar_editor_generation: bar_editor.map(|(generation, _)| generation),
+            bar_editor_slot: bar_editor
+                .map(|(_, target)| target.slot())
+                .or_else(|| phone_sheet.and_then(|_| snapshot.active_phone_sheet.and_then(|k| k.bar_slot())))
+                .unwrap_or(layer_ui::CanvasBarSlot::Settings),
             bar_editor_group: bar_editor.and_then(|(_, target)| match target {
                 crate::panels::tool_settings::BarPopoverTarget::CommandGroup { context, group } => Some((context, group)),
-                crate::panels::tool_settings::BarPopoverTarget::Settings(_) => None,
+                crate::panels::tool_settings::BarPopoverTarget::Drawer { .. } => None,
             }),
             phone_sheet,
             end_inset,
@@ -273,8 +280,10 @@ pub struct PanelContentContext<'a> {
     pub(crate) navigator_generation: u64,
     pub(crate) navigator_handoff: Option<layer_ui::NavigatorHandoff>,
     pub(crate) settings_bar_fit: Option<&'a layer_ui::SettingsBarFit>,
+    pub(crate) settings_bar_area: Option<Rect>,
     pub(crate) settings_bar_floating: bool,
     pub(crate) bar_editor_generation: Option<u64>,
+    pub(crate) bar_editor_slot: layer_ui::CanvasBarSlot,
     pub(crate) bar_editor_group: Option<(layer_ui::CanvasBarContext, layer_ui::CanvasBarEditorGroup)>,
     pub(crate) phone_sheet: Option<PhoneSheetPanelContext<'a>>,
     pub(crate) end_inset: f32,
@@ -298,10 +307,10 @@ pub(crate) fn scoped_panel_node(secondary: Option<MountId>, base: NodeId) -> Nod
     secondary.map_or(base, |mount| keyed_node(base.0, mount))
 }
 
-pub(crate) fn panel_control_surface(slot: PanelSlot, panel: Panel, is_command_group: bool) -> Option<layer_ui::ControlSurface> {
+pub(crate) fn panel_control_surface(slot: PanelSlot, panel: Panel, popover_slot: layer_ui::CanvasBarSlot) -> Option<layer_ui::ControlSurface> {
     match slot {
         PanelSlot::SettingsBar => Some(layer_ui::ControlSurface::SettingsBar),
-        PanelSlot::SettingsBarPopover => Some(if is_command_group { layer_ui::ControlSurface::CanvasBar } else { layer_ui::ControlSurface::SettingsBar }),
+        PanelSlot::SettingsBarPopover => Some(popover_slot.control_surface()),
         _ => match panel {
             Panel::ToolSettings => Some(layer_ui::ControlSurface::ToolPanel),
             Panel::Toolbar | Panel::Commands | Panel::CustomToolbar(_) | Panel::QuickMenuToolbar(_) => Some(layer_ui::ControlSurface::Toolbar),
@@ -338,7 +347,7 @@ pub(crate) fn scope_control_menu(
 
 impl<'a> PanelContentContext<'a> {
     pub(crate) fn control_surface(&self) -> Option<layer_ui::ControlSurface> {
-        panel_control_surface(self.slot, self.panel, self.bar_editor_group.is_some())
+        panel_control_surface(self.slot, self.panel, self.bar_editor_slot)
     }
 
     pub(crate) fn scope_action(&self, action: layer_ui::UiAction, enabled: bool) -> layer_ui::UiAction {
@@ -661,8 +670,11 @@ impl<'a> PanelContentContext<'a> {
         }
     }
     pub fn bind_popover(&mut self, outline: ctk_scene::PopupOutline, opener: Rect, generation: u64, key: u64, consume_outside: bool) {
-        self.paint.record_damage(outline.bounds());
         self.paint.nonmodal(ctk_scene::NonmodalTransient { generation, opener, bounds: outline, consume_outside });
+        self.bind_popover_surface(outline, key);
+    }
+    pub fn bind_popover_surface(&mut self, outline: ctk_scene::PopupOutline, key: u64) {
+        self.paint.record_damage(outline.bounds());
         let hit = self.register_part(PanelPart::Local { key });
         outline.input_rects(self.paint.corner_curve(), |rect| self.paint.hit_raw_cursor(rect, None, CursorIcon::Default, hit));
     }

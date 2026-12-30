@@ -648,7 +648,11 @@ impl crate::UiState {
         } else if self.brush_settings.as_ref().is_some_and(|v| v.phone && !v.anchored) {
             Some(PhoneSheetKind::BrushSettings)
         } else {
-            self.phone.sheet.filter(|k| *k != PhoneSheetKind::SettingsBar || self.settings_bar.is_some())
+            self.phone.sheet.filter(|k| match k {
+                PhoneSheetKind::Bar { slot: crate::CanvasBarSlot::Command } => self.canvas_bar.is_some(),
+                PhoneSheetKind::Bar { slot: crate::CanvasBarSlot::Settings } => self.settings_bar.is_some(),
+                _ => true,
+            })
         }
     }
 
@@ -675,7 +679,7 @@ pub enum PhoneCanvasPanel {
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum PhoneSheetKind {
     Menu,
-    SettingsBar,
+    Bar { slot: crate::CanvasBarSlot },
     Drawer(crate::PhoneDrawerAnchor),
     BrushSettings,
     CommandSearch,
@@ -702,8 +706,15 @@ impl SheetFit {
 pub type PhoneSheetIdentity = (PhoneSheetKind, Option<crate::Panel>, Option<crate::DrawerPicker>);
 
 impl PhoneSheetKind {
+    pub const fn bar_slot(self) -> Option<crate::CanvasBarSlot> {
+        match self {
+            Self::Bar { slot } => Some(slot),
+            _ => None,
+        }
+    }
+
     pub const fn fits_open_to_full(self) -> bool {
-        matches!(self, Self::Menu | Self::SettingsBar)
+        matches!(self, Self::Menu | Self::Bar { .. })
     }
 
     pub fn identity(self, drawer: Option<&crate::ContentDrawer>) -> PhoneSheetIdentity {

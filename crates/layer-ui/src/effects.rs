@@ -682,6 +682,13 @@ pub struct PropertyControl {
     pub disabled: bool,
 }
 impl PropertyControl {
+    pub fn is_picker(&self) -> bool { self.paper.is_some() || self.font.is_some() }
+    pub fn is_choice_menu(&self) -> bool { matches!(self.kind, PropertyKind::Choice { .. }) && !self.is_picker() }
+    pub fn picker_action(&self, layer: u64) -> Option<UiAction> {
+        self.font.as_ref().map(|_| FontRowView::choose(layer))
+            .or_else(|| self.paper.as_ref().map(|_| UiAction::PaperPicker { action: PaperPickerAction::Open { layer } }))
+    }
+
     pub(super) fn new(key: &str, label: &str, kind: PropertyKind, value: EffectValue, default: EffectValue) -> Self {
         Self {
             curve:None,gradient:None,paper:None,font:None,

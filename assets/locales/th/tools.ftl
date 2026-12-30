@@ -1112,7 +1112,6 @@ text-align-center = กลาง
 text-align-end = ท้าย
 text-align-justify = เต็มแนว
 text-justify-needs-box = จัดเต็มแนวได้เฉพาะข้อความในกล่อง
-text-more-settings = การตั้งค่าข้อความทั้งหมด
 text-shown-only = ข้อความนี้บันทึกด้วย { common-app-name } เวอร์ชันที่ใหม่กว่า โปรดอัปเดต { common-app-name } เพื่อแก้ไขคำ
 text-flow = ทิศทาง
 text-flow-horizontal = แนวนอน

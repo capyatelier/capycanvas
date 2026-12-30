@@ -65,6 +65,7 @@ pub(crate) enum AppIntent {
     RequestLayerContextMenu { request: u64, target: layer_ui::LayerContextTarget, anchor: Rect, mount: MountId, opener: Option<NodeId>, overflow: Vec<layer_ui::ContextMenuItem>, button: bool },
     ScheduleLibrarySpringLoad(Option<layer_ui::SetKey>),
     FireLibrarySpringLoad(layer_ui::SetKey),
+    ToggleBarDrawer { slot: layer_ui::CanvasBarSlot },
     MenuSwipeBack,
 }
 
@@ -240,7 +241,7 @@ pub(crate) fn measure_bubble_card(snapshot: &UiSnapshot, card: &layer_ui::Bubble
     (layers_height(snapshot, !card.full, metrics).1, properties_height(snapshot, width, metrics))
 }
 pub(crate) struct PanelEventCtx<'a> {
-    pub panel_mount: MountId, pub is_primary: bool, pub control_surface: Option<layer_ui::ControlSurface>, pub phone_active: bool,
+    pub panel_mount: MountId, pub is_primary: bool, pub control_surface: Option<layer_ui::ControlSurface>, pub bar_slot: Option<layer_ui::CanvasBarSlot>,
     pub snapshot: Option<&'a UiSnapshot>, pub live_snapshot: Option<&'a UiSnapshot>, pub hits: &'a SceneHits, pub parts: &'a ScenePartTables,
     pub scroll_offsets: &'a [ScrollHitOffset], pub scroll_bindings: &'a ScrollBindings,
     pub outer_scroll: Option<&'a mut ScrollView>,
@@ -752,8 +753,14 @@ impl PanelRegistry {
         })
     }
     pub(crate) fn transient_opener(&self, snapshot: Option<&UiSnapshot>) -> Option<NodeId> {
+        self.transient_opener_in(snapshot, false)
+    }
+    pub(crate) fn has_blocking_popover(&self, snapshot: Option<&UiSnapshot>) -> bool {
+        self.transient_opener_in(snapshot, true).is_some()
+    }
+    fn transient_opener_in(&self, snapshot: Option<&UiSnapshot>, blocking_only: bool) -> Option<NodeId> {
         self.instances.iter().find_map(|(&mount, i)| match &i.body {
-            PanelBody::ToolSettings(settings) => settings.popover_opener(mount, i.is_primary),
+            PanelBody::ToolSettings(settings) => settings.popover_opener(mount, i.is_primary, snapshot, blocking_only),
             PanelBody::Layers(_) => {
                 let doc = &snapshot?.document;
                 (doc.layer_tools.opacity_surface == ctk::hash_key(mount)).then_some(())?;
@@ -789,6 +796,25 @@ impl PanelRegistry {
             PanelBody::ToolSettings(settings) if i.slot == PanelSlot::SettingsBar => settings.bar_editor_target(mount, snap),
             _ => None,
         })
+    }
+    pub(crate) fn toggle_bar_drawer(&mut self, slot: layer_ui::CanvasBarSlot, snap: &layer_ui::UiSnapshot) -> bool {
+        self.instances.values_mut().find_map(|i| match &mut i.body {
+            PanelBody::ToolSettings(settings) if i.slot == PanelSlot::SettingsBar => Some(settings.toggle_bar_drawer(slot, snap)),
+            _ => None,
+        }).unwrap_or(false)
+    }
+    pub(crate) fn active_bar_drawer_slot(&self, snap: &UiSnapshot) -> layer_ui::CanvasBarSlot {
+        self.bar_editor_target(snap)
+            .map(|(_, target)| target.slot())
+            .or_else(|| snap.active_phone_sheet.and_then(|k| k.bar_slot()))
+            .unwrap_or(layer_ui::CanvasBarSlot::Settings)
+    }
+    pub(crate) fn bar_slot_for(&self, mount: MountId, snap: Option<&UiSnapshot>) -> Option<layer_ui::CanvasBarSlot> {
+        match self.instances.get(&mount)?.slot {
+            PanelSlot::SettingsBar => Some(layer_ui::CanvasBarSlot::Settings),
+            PanelSlot::SettingsBarPopover => snap.map(|s| self.active_bar_drawer_slot(s)),
+            _ => None,
+        }
     }
     pub(crate) fn open_command_bar_editor(&mut self, context: layer_ui::CanvasBarContext, group: layer_ui::CanvasBarEditorGroup) -> bool {
         self.instances.values_mut().find_map(|i| match &mut i.body {
@@ -982,8 +1008,8 @@ impl PanelRegistry {
     }
     pub(crate) fn control_surface_for(&self, mount: MountId, snap: Option<&UiSnapshot>) -> Option<layer_ui::ControlSurface> {
         let inst = self.instances.get(&mount)?;
-        let is_cmd = snap.and_then(|s| self.bar_editor_target(s)).is_some_and(|(_, t)| matches!(t, tool_settings::BarPopoverTarget::CommandGroup { .. }));
-        crate::panel_ctx::panel_control_surface(inst.slot, inst.panel, is_cmd)
+        let popover_slot = snap.map_or(layer_ui::CanvasBarSlot::Settings, |s| self.active_bar_drawer_slot(s));
+        crate::panel_ctx::panel_control_surface(inst.slot, inst.panel, popover_slot)
     }
     pub(crate) fn is_primary(&self, mount: MountId) -> bool {
         self.instances.get(&mount).is_none_or(|i| i.is_primary)

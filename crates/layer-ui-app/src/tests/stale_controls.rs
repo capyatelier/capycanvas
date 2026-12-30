@@ -1453,7 +1453,7 @@ fn exercise_all_filters(platform: Platform, viewport: [f32; 2], tag: &str) {
                             let v1 = numeric.resolve_position(numeric.soft_min, POLICY_SLIDER_HIGH) as f32;
                             sliders.push((r, *layer, control.key.clone(), v0, v1));
                         }
-                        layer_ui::PropertyKind::Choice { options } if control.paper.is_none() => {
+                        layer_ui::PropertyKind::Choice { options } if !control.is_picker() => {
                             let current = match control.value { layer_core::EffectValue::Choice(v) => v, _ => u32::MAX };
                             for idx in 0..options.len() {
                                 if idx as u32 != current {

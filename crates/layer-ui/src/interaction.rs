@@ -186,6 +186,8 @@ pub struct ChromeFacts {
     /// Native/DOM tab hit for the current contact; labels have host-measured widths.
     #[serde(default)]
     pub contact_tab: Option<crate::Panel>,
+    #[serde(default)]
+    pub settings_bar_popover: Option<crate::Bounds>,
 }
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize)]

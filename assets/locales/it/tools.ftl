@@ -1143,7 +1143,6 @@ text-align-center = Centro
 text-align-end = Fine
 text-align-justify = Giustifica
 text-justify-needs-box = Si può giustificare solo il testo in un riquadro
-text-more-settings = Tutte le impostazioni del testo
 text-shown-only = Questo testo è stato salvato con una versione più recente di { common-app-name }. Aggiorna { common-app-name } per cambiare le parole.
 text-flow = Direzione
 text-flow-horizontal = Orizzontale

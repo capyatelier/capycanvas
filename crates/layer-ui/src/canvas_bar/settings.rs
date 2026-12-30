@@ -265,8 +265,7 @@ pub fn fit_settings_bar_in(
     struct UpperSlot<'a> { id: &'a str, face: CanvasBarFace, natural: f32 }
     let gap = measure.gap.max(0.);
     let bottom_height = measure.height.max(0.);
-    let opens_all_settings = bar.completion.iter().any(|item| item.setting_id() == Some("text-properties"));
-    let more_width = if phone && opens_all_settings { 0. } else { measure.more.max(0.) };
+    let more_width = measure.more.max(0.);
     let (mut scope_natural, mut slots, mut upper_slots, mut sliders_kept) = (None, Vec::new(), Vec::new(), 0usize);
     for (index, item) in bar.items.iter().enumerate() {
         let Some(setting) = item.setting.as_ref() else { continue };
@@ -648,6 +647,106 @@ impl CanvasBarItem {
     }
 }
 
+struct TextBarRow {
+    id: &'static str,
+    aliases: &'static [&'static str],
+    icon: &'static str,
+    default_visible: bool,
+}
+
+const fn text_row(id: &'static str, icon: &'static str) -> TextBarRow {
+    TextBarRow { id, aliases: &[], icon, default_visible: false }
+}
+
+const TEXT_BAR_ROWS: &[TextBarRow] = &[
+    TextBarRow { id: "text-font", aliases: &["text_font"], icon: "text", default_visible: true },
+    TextBarRow { id: "size", aliases: &["text_size"], icon: "size", default_visible: true },
+    TextBarRow { id: "text-style", aliases: &["text_bold", "text_italic"], icon: "text-bold", default_visible: true },
+    TextBarRow { id: "text-align", aliases: &["text_align"], icon: "text-start", default_visible: true },
+    TextBarRow { id: "text-flow", aliases: &["text_flow"], icon: "text-horizontal", default_visible: false },
+    text_row("text_color", "text-color"),
+    text_row("text_tracking", "text-tracking"),
+    text_row("text_leading_auto", "text-leading-auto"),
+    text_row("text_leading", "text-leading"),
+    text_row("text_outline", "text-outline"),
+    text_row("text_outline_width", "edge-width"),
+    text_row("text_outline_color", "color-circle"),
+    text_row("text_outline_corners", "corner-points"),
+    text_row("text_outline_miter_limit", "angle"),
+    text_row("text_pair_kerning", "text-kerning"),
+    text_row("text_baseline", "text-baseline"),
+    text_row("text_scale_x", "text-scale-x"),
+    text_row("text_scale_y", "text-scale-y"),
+    text_row("text_case", "text-case"),
+    text_row("text_position", "text-position"),
+    text_row("text_underline", "text-underline"),
+    text_row("text_strike", "text-strike"),
+    text_row("text_letter_offset_x", "position-x"),
+    text_row("text_letter_offset_y", "position-y"),
+    text_row("text_letter_scale_x", "stretch"),
+    text_row("text_letter_scale_y", "scale"),
+    text_row("text_letter_rotation", "rotate-right"),
+    text_row("text_letter_send_back", "send-to-back"),
+    text_row("text_letter_bring_forward", "bring-to-front"),
+    text_row("text_letter_reset", "reset"),
+    text_row("text_last_line", "text-last-line"),
+    text_row("text_first_indent", "text-first-indent"),
+    text_row("text_start_indent", "text-start-indent"),
+    text_row("text_end_indent", "text-end-indent"),
+    text_row("text_space_before", "text-space-before"),
+    text_row("text_space_after", "text-space-after"),
+    text_row("text_line_breaks", "text-line-breaks"),
+    text_row("text_direction", "text-direction"),
+    text_row("text_upright_digits", "text-upright-digits"),
+    text_row("text_hanging_stops", "text-hanging-stops"),
+    text_row("text_punctuation_width", "text-punctuation-width"),
+    text_row("text_gap_beside_latin", "space-across"),
+    text_row("text_box_width", "width"),
+    text_row("text_box_sizing", "text-to-box"),
+    text_row("text_box_height", "height"),
+    text_row("text_box_align", "align-middle"),
+    text_row("text_language", "text-language"),
+    text_row("text_emphasis_dots", "text-emphasis-dots"),
+    text_row("text_reading", "text-reading"),
+    text_row("text_reading_side", "swap-sides"),
+    text_row("text_reading_size", "text-reading-size"),
+    text_row("balloon_margin_mode", "swap-orientation"),
+    text_row("balloon_margin_all", "selection-border"),
+    text_row("balloon_margin_top", "align-top"),
+    text_row("balloon_margin_right", "align-right"),
+    text_row("balloon_margin_bottom", "align-bottom"),
+    text_row("balloon_margin_left", "align-left"),
+    text_row("balloon_size", "fit"),
+    text_row("balloon_lines", "spread"),
+    text_row("balloon_words", "align-center"),
+    text_row("balloon_flow_distance", "flow"),
+    text_row("balloon_clear_flow", "clear"),
+    text_row("balloon_body_shape", "balloon"),
+    text_row("balloon_corner_radius", "balloon-rounded"),
+    text_row("balloon_pattern_count", "balloon-cloud"),
+    text_row("balloon_pattern_depth", "balloon-wavy"),
+    text_row("balloon_tail_kind", "balloon-burst"),
+];
+
+const TEXT_BAR_DEFAULTS: [(&str, bool); TEXT_BAR_ROWS.len()] = {
+    let mut out = [("", false); TEXT_BAR_ROWS.len()];
+    let mut i = 0;
+    while i < TEXT_BAR_ROWS.len() {
+        out[i] = (TEXT_BAR_ROWS[i].id, TEXT_BAR_ROWS[i].default_visible);
+        i += 1;
+    }
+    out
+};
+
+fn text_bar_row(key: &str) -> Option<&'static TextBarRow> {
+    TEXT_BAR_ROWS.iter().find(|row| row.id == key || row.aliases.contains(&key))
+}
+
+#[cfg(test)]
+pub(crate) fn text_property_bar_id(key: &str) -> &str {
+    text_bar_row(key).map_or(key, |row| row.id)
+}
+
 const TOOL_BAR_SCHEMAS: &[(&str, &[(&str, bool)])] = &[
     ("fill", &[
         ("selection-source", true), ("close-gaps", true), ("tolerance", true),
@@ -673,7 +772,7 @@ const TOOL_BAR_SCHEMAS: &[(&str, &[(&str, bool)])] = &[
         ("gradient-interpolation", false), ("gradient-remove-stop", false), ("gradient-reset", false),
         ("grain_depth", false),
     ]),
-    ("text", &[("text-font", true), ("size", true), ("text-style", true), ("text-align", true), ("text-flow", false)]),
+    ("text", &TEXT_BAR_DEFAULTS),
     ("balloon", &[("balloon-shape", true), ("balloon_margin", true), ("size", true), ("balloon-outline", true)]),
     ("figure/line", &[("size", true), ("opacity", true)]),
     ("figure/rectangle", &[
@@ -988,14 +1087,12 @@ fn bar_action_item(
     item
 }
 
-pub(super) fn text_completion(loc: &Localizer, properties_shown: bool, picks_letters: bool) -> Vec<CanvasBarItem> {
-    let item = |id, label, icon, action, enabled, accent| bar_action_item(id, loc.text(label), icon, UiAction::Text { action }, enabled, accent);
-    let more = item("text-properties", MessageId::TEXT_MORE_SETTINGS, "text-settings", TextAction::Properties, !properties_shown, false);
+pub(super) fn text_completion(loc: &Localizer, picks_letters: bool) -> Vec<CanvasBarItem> {
     let letters = bar_set_item(loc.text(MessageId::TEXT_LETTERS), "text-letters", UiAction::Text { action: TextAction::Letters { on: !picks_letters } }, picks_letters, true, None);
-    let letters = CanvasBarItem { icon: Some("text-letters"), icon_only: true, ..CanvasBarItem::plain(ToolOption::Checklist { id: "text-letters", label: letters.label.clone(), before: None, items: vec![letters] }, "".into()) }
+    let letters = CanvasBarItem { separated: true, icon: Some("text-letters"), icon_only: true, ..CanvasBarItem::plain(ToolOption::Checklist { id: "text-letters", label: letters.label.clone(), before: None, items: vec![letters] }, "".into()) }
         .with_setting("text-letters", CanvasBarFace::Toggle, CanvasBarRow::Bottom);
-    let done = item("text-done", MessageId::COMMON_DONE, "check", TextAction::Done, true, true);
-    vec![CanvasBarItem { separated: true, ..more }, letters, done]
+    let done = bar_action_item("text-done", loc.text(MessageId::COMMON_DONE), "check", UiAction::Text { action: TextAction::Done }, true, true);
+    vec![letters, done]
 }
 
 const BEND_STYLE_NAMES: [MessageId; layer_core::authored::vector::BEND_STYLES as usize] = [
@@ -1161,6 +1258,7 @@ impl UiState {
 
 pub(super) struct SettingsBarSource {
     pub key: Option<String>,
+    pub mode: BarMode,
     pub label: String,
     pub items: Vec<CanvasBarItem>,
     pub entries: Vec<SettingsBarEntry>,
@@ -1399,6 +1497,48 @@ fn panel_row_setting_ids(panel: &crate::ToolPanelView) -> Vec<&'static str> {
     ids
 }
 
+fn property_bar_face(control: &PropertyControl) -> CanvasBarFace {
+    match &control.kind {
+        PropertyKind::Number { .. } => CanvasBarFace::ScalarName,
+        PropertyKind::Toggle => CanvasBarFace::Toggle,
+        PropertyKind::Choice { .. } => CanvasBarFace::ChoiceWord,
+        PropertyKind::Color { .. } => CanvasBarFace::ColorSwatch,
+        PropertyKind::Gradient => CanvasBarFace::GradientStrip,
+        PropertyKind::Curve => CanvasBarFace::CurvePlot,
+        PropertyKind::Action { .. } => CanvasBarFace::Action,
+    }
+}
+
+fn property_bar_item(
+    (layer, epoch): (u64, u64),
+    trial: Option<(u64, Option<f32>)>,
+    control: PropertyControl,
+    face: CanvasBarFace,
+    row: CanvasBarRow,
+    icon: &'static str,
+    can_reset: bool,
+) -> CanvasBarItem {
+    let reset_plan = (!control.disabled && can_reset).then(|| {
+        if matches!(control.kind, PropertyKind::Gradient) {
+            control.gradient.as_ref().map(|g| control_offers::ResetPlan::Action(g.destination.edit_action(GradientEdit::Reset, None)))
+        } else {
+            Some(control_offers::ResetPlan::Action(UiAction::Effect { action: EffectAction::Reset { layer, key: control.key.clone() } }))
+        }
+    }).flatten();
+    let id = control.key.clone();
+    let label: std::sync::Arc<str> = control.label.as_str().into();
+    let icon_only = matches!(face, CanvasBarFace::Toggle | CanvasBarFace::ColorSwatch | CanvasBarFace::ChoiceIcon);
+    let option = if matches!(control.kind, PropertyKind::Gradient) {
+        ToolOption::Gradient(Box::new(control))
+    } else {
+        let (trial_serial, curve_white) = trial.map_or((None, None), |(s, w)| (Some(s), w));
+        ToolOption::Property { layer, epoch, trial_serial, curve_white, control: Box::new(control) }
+    };
+    CanvasBarItem { icon: Some(icon), icon_only, ..CanvasBarItem::plain(option, label) }
+        .with_setting(&id, face, row)
+        .with_reset_plan(reset_plan)
+}
+
 impl<R: CanvasRenderer> UiSession<R> {
     pub(crate) fn brush_settings_shown_elsewhere(&self) -> bool {
         if self.halo().is_some()
@@ -1475,7 +1615,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             items.push(self.brush_guides_bar_item());
         }
         let resettable = own.is_some() || self.command_flags(CommandId::ResetBrush).0;
-        Some(SettingsBarSource { key: Some(key), label, items, entries, completion: Vec::new(), resettable })
+        Some(SettingsBarSource { key: Some(key), mode: BarMode::Standard, label, items, entries, completion: Vec::new(), resettable })
     }
 
     fn brush_bar_entries(&self, saved: Option<&[BarEntry]>) -> (Vec<BarEntry>, Vec<ToolOption>, Vec<&'static str>) {
@@ -1508,6 +1648,38 @@ impl<R: CanvasRenderer> UiSession<R> {
             }
         }
         (resolve_bar_entries(saved, &defaults), options, ring_ids)
+    }
+
+    pub(super) fn bind_typing_properties(&self, entries: &mut [SettingsBarEntry], phone: bool) {
+        let Some(tp) = self.typing_property_target().and_then(|t| self.story_text_properties(t.layer)) else {
+            return;
+        };
+        let (layer, epoch, locked) = (
+            occurrence_token(tp.layer),
+            self.state.layer_properties.epoch,
+            self.engine.document().is_locked(tp.layer),
+        );
+        let mut controls = super::text_properties::controls(&tp, self.localization());
+        for entry in entries {
+            if entry.item.is_some() {
+                continue;
+            }
+            let Some(idx) = controls.iter().position(|c| c.key == entry.id) else {
+                continue;
+            };
+            let mut control = controls.swap_remove(idx);
+            if locked {
+                control.disabled = true;
+            }
+            if phone && control.disabled {
+                continue;
+            }
+            let (face, icon) = (property_bar_face(&control), text_bar_row(&control.key).map_or("settings", |row| row.icon));
+            let can_reset = !matches!(control.kind, PropertyKind::Action { .. } | PropertyKind::Color { .. });
+            let item = property_bar_item((layer, epoch), None, control, face, CanvasBarRow::Bottom, icon, can_reset);
+            entry.reset = self.state.option_reset(&item.option);
+            entry.item = Some(item);
+        }
     }
 
     pub(crate) fn bar_list_is_default(&self, key: &str, entries: &[BarEntry]) -> bool {
@@ -1764,23 +1936,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                         }
                         let mut control = control.clone();
                         control.disabled |= !enabled;
-                        let reset_plan = if control.disabled {
-                            None
-                        } else if matches!(control.kind, PropertyKind::Gradient) {
-                            control.gradient.as_ref().map(|g| control_offers::ResetPlan::Action(g.destination.edit_action(GradientEdit::Reset, None)))
-                        } else {
-                            Some(control_offers::ResetPlan::Action(UiAction::Effect { action: EffectAction::Reset { layer, key: control.key.clone() } }))
-                        };
-                        let label: std::sync::Arc<str> = control.label.as_str().into();
-                        let icon_only = matches!(face, CanvasBarFace::Toggle | CanvasBarFace::ColorSwatch | CanvasBarFace::ChoiceIcon);
-                        let option = if matches!(control.kind, PropertyKind::Gradient) {
-                            ToolOption::Gradient(Box::new(control))
-                        } else {
-                            ToolOption::Property { layer, epoch, trial_serial: Some(serial), curve_white: view.curve_white, control: Box::new(control) }
-                        };
-                        CanvasBarItem { icon: Some(icon), icon_only, ..CanvasBarItem::plain(option, label) }
-                            .with_setting(id, face, row)
-                            .with_reset_plan(reset_plan)
+                        property_bar_item((layer, epoch), Some((serial, view.curve_white)), control, face, row, icon, true)
                     })
                 },
             };
@@ -1837,7 +1993,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             [EffectAction::DiscardTrial { serial }, EffectAction::ApplyTrial { serial }].map(|action| UiAction::Effect { action }), true);
 
         let resettable = self.state.workspace.layout.bar_settings.contains_key(&key);
-        Some(SettingsBarSource { key: Some(key), label: title, items, entries, completion, resettable })
+        Some(SettingsBarSource { key: Some(key), mode: BarMode::Trial, label: title, items, entries, completion, resettable })
     }
 
     pub(super) fn simplify_settings_bar(&self) -> Option<SettingsBarSource> {
@@ -1858,6 +2014,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         let finish = |action| UiAction::SimplifyPaths { id: draft.id, action };
         Some(SettingsBarSource {
             key: None,
+            mode: BarMode::Trial,
             label: title.to_string(),
             items: vec![
                 CanvasBarItem::plain(amount, title).with_setting(id, CanvasBarFace::ScalarName, CanvasBarRow::Bottom).with_reset_plan(reset),
@@ -1918,6 +2075,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         }
         Some(SettingsBarSource {
             key: None,
+            mode: BarMode::Trial,
             label: label.to_string(),
             items,
             entries: Vec::new(),

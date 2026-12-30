@@ -34,10 +34,14 @@ pub(crate) fn canvas_overlay_visible(ctx: &CapyCtx<'_>) -> bool {
 }
 
 pub(crate) fn open_canvas_menu(state: &HostState) -> Option<CanvasBarMenuId> {
-    match state.popups.open_menu_key()? {
-        AppPopupKey::CanvasBarMenu { id, .. } => Some(*id),
-        _ => None,
+    if let Some(AppPopupKey::CanvasBarMenu { id, .. }) = state.popups.open_menu_key() {
+        return Some(*id);
     }
+    let snap = state.snapshot.as_deref()?;
+    let command_drawer = state.panels.bar_editor_target(snap)
+        .is_some_and(|(_, t)| matches!(t, crate::panels::tool_settings::BarPopoverTarget::Drawer { slot: layer_ui::CanvasBarSlot::Command, .. }))
+        || snap.active_phone_sheet == Some(layer_ui::PhoneSheetKind::Bar { slot: layer_ui::CanvasBarSlot::Command });
+    command_drawer.then_some(CanvasBarMenuId::More)
 }
 
 fn notice_avoid_rects(ctx: &CapyCtx<'_>) -> Vec<Bounds> {
@@ -145,7 +149,10 @@ pub(crate) fn build_canvas_overlay(inputs: &mut crate::scene::BuildInputs<'_, '_
         p
     });
     let context = bar.map(|b| b.context);
-    let has_more = inputs.read(move |ctx| context.is_some_and(|context| ctx.frame().snapshot.is_some_and(|s| s.canvas_bar_menu(context, CanvasBarMenuId::More).is_some())));
+    let has_more = inputs.read(move |ctx| context.is_some_and(|context| ctx.frame().snapshot.is_some_and(|s| {
+        s.bar_view(layer_ui::CanvasBarSlot::Command).is_some_and(|b| b.context == context && b.has_drawer())
+            || s.canvas_bar_menu(context, CanvasBarMenuId::More).is_some()
+    })));
     let open_menu = inputs.read(|ctx| open_canvas_menu(ctx.state()));
     let base_notice = inputs.read(resolved_notice_placement);
     let notice = inputs.read_ref(move |ctx| (!base_notice.window).then(|| ctx.frame().snapshot?.host.notice.as_ref()).flatten());
@@ -198,7 +205,7 @@ pub(crate) fn build_canvas_overlay(inputs: &mut crate::scene::BuildInputs<'_, '_
         import_compare: import_compare.as_ref(),
         gallery_import_progress: gallery_import_progress.as_ref(), };
     let bar_fade = bar.is_some() && sheet_progress > f32::EPSILON && notice.is_none() && error.is_none() && workspace.is_none() && file_drop.is_none();
-    let (parts, corner) = out.with_surface_motion(bar_offset != [0.0, 0.0], |out| {
+    let (parts, corner, bar_more) = out.with_surface_motion(bar_offset != [0.0, 0.0], |out| {
         if bar_fade {
             out.with_opacity((1.0 - sheet_progress).clamp(0.0, 1.0), |out| {
                 mount_canvas_overlay(out, ComponentKey::Canvas, mount, view, canvas_bar_part)
@@ -208,6 +215,9 @@ pub(crate) fn build_canvas_overlay(inputs: &mut crate::scene::BuildInputs<'_, '_
         }
     });
     if let Some(corner) = corner { inputs.publish(corner, |ctx, corner| ctx.state().strip_corner.set(corner)); }
+    if let Some(bar_more) = bar_more {
+        inputs.publish(bar_more, |ctx, rect| ctx.state().set_bar_more_rect(layer_ui::CanvasBarSlot::Command, Some(rect)));
+    }
     inputs.publish((mount, parts), |ctx, (mount, parts)| ctx.state().parts_builder.publish(mount, crate::targets::MountedParts::Overlay(parts)));
 }
 
@@ -265,6 +275,11 @@ pub(crate) fn canvas_part_intent(ctx: &CapyEventCtx<'_>, part: &OverlayPart, hit
             source.filter(|s| live_ok && ctx.ref_is_live(*s)).map(|s| AppIntent::from(layer_ui::ControlInput::activate(s, action.clone())))
         }
         OverlayPart::CanvasBarMenu { context, id, enabled: true, .. } => {
+            if *id == CanvasBarMenuId::More
+                && snap.bar_view(layer_ui::CanvasBarSlot::Command).is_some_and(|b| b.context == *context && b.has_drawer())
+            {
+                return Some(AppIntent::ToggleBarDrawer { slot: layer_ui::CanvasBarSlot::Command });
+            }
             let rect = ctx.rect_of(hit)?;
             Some(MenuSource::Published(AppPopupKey::CanvasBarMenu { context: *context, id: *id }).open(rect, Some((hit.mount, part.node()))))
         }

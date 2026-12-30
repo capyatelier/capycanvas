@@ -2,6 +2,8 @@
 #[path = "canvas_bar/settings.rs"]
 mod settings;
 pub(crate) use settings::brush_bar_key_id;
+#[cfg(test)]
+pub(crate) use settings::text_property_bar_id;
 pub use settings::{BRUSH_GUIDES_SETTING_ID, CanvasBarFace, CanvasBarRow, CanvasBarSetting, ColorDotRole, ColorTrackKind, FittedBarRect, LevelsBarModel, LevelsMarker, LevelsMarkerRole, SettingsBarEntry, SettingsBarFit, fit_settings_bar_in, format_bar_count, is_settings_bar_key, nearest_settings_bar_position, option_setting_id, place_settings_bar, place_settings_bar_at, place_settings_bar_box, property_menu_id, resolve_bar_entries, setting_face, settings_bar_area, settings_bar_slot_area, tool_option_face, tool_option_icon};
 pub(crate) use settings::{TWO_ROW_OUTER_PADDING, max_two_row_settings_bar_height};
 
@@ -65,6 +67,19 @@ pub enum CanvasBarSlot {
 impl CanvasBarSlot {
     pub const ALL: [Self; 2] = [Self::Command, Self::Settings];
     pub fn is_settings(self) -> bool { self == Self::Settings }
+    pub const fn control_surface(self) -> ControlSurface { if matches!(self, Self::Command) { ControlSurface::CanvasBar } else { ControlSurface::SettingsBar } }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BarMode { #[default] Standard, Trial, KeepClear }
+
+impl BarMode {
+    pub const fn is_trial(self) -> bool { matches!(self, Self::Trial) }
+    pub const fn is_keep_clear(self) -> bool { matches!(self, Self::KeepClear) }
+    pub const fn has_bar_toggle(self) -> bool { matches!(self, Self::Standard) }
+    pub const fn fits_phone_sheet(self) -> bool { !matches!(self, Self::KeepClear) }
+    pub const fn blocks_canvas(self) -> bool { !matches!(self, Self::KeepClear) }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -402,7 +417,7 @@ impl CanvasBarItem {
                 menu: CanvasBarMenuId::Choice(id), label, caption: label, tooltip: label,
                 icon: self.icon, enabled: items.iter().any(|item| item.enabled),
             }),
-            ToolOption::Property { layer, control, .. } if control.paper.is_none() => match &control.kind {
+            ToolOption::Property { layer, control, .. } if !control.is_picker() => match &control.kind {
                 PropertyKind::Choice { options } => {
                     let selected = match control.value { layer_core::EffectValue::Choice(i) => i as usize, _ => 0 };
                     let caption = options.get(selected).or_else(|| options.first()).map_or(control.label.as_str(), |s| s.as_ref());
@@ -427,6 +442,8 @@ pub struct CanvasBarView {
     pub context: CanvasBarContext,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub key: Option<std::sync::Arc<str>>,
+    #[serde(default)]
+    pub mode: BarMode,
     pub label: Option<String>,
     /// Priority order; trailing items overflow into More.
     pub items: Vec<CanvasBarItem>,
@@ -447,6 +464,17 @@ pub struct CanvasBarActionState<'a> {
 }
 
 impl CanvasBarItem {
+    pub fn is_enabled(&self) -> bool {
+        match &self.option {
+            ToolOption::Property { control, .. } | ToolOption::Gradient(control) => !control.disabled,
+            ToolOption::Action { state, .. } => state.enabled,
+            ToolOption::Button { item, .. } => item.enabled,
+            ToolOption::Choice { items, .. } | ToolOption::Checklist { items, .. } => items.is_empty() || items.iter().any(|c| c.enabled),
+            ToolOption::Levels(model) => model.enabled(),
+            ToolOption::Numeric(_) | ToolOption::Range { .. } => true,
+        }
+    }
+
     pub(crate) fn action_state(&self, action: &UiAction) -> Option<CanvasBarActionState<'_>> {
         match &self.option {
             ToolOption::Action { state, .. } if matches!(action, UiAction::Invoke { command } if *command == state.id) =>
@@ -461,11 +489,30 @@ impl CanvasBarItem {
 
 impl CanvasBarView {
     pub fn is_trial(&self) -> bool {
-        self.context.kind.is_settings() && !self.completion.is_empty()
+        self.mode.is_trial()
     }
 
     pub fn stays_in_zen(&self) -> bool {
-        self.is_trial() && self.key.as_deref().is_none_or(|key| key == "text")
+        self.mode.is_keep_clear() || (self.mode.is_trial() && self.key.is_none())
+    }
+
+    pub fn has_drawer(&self) -> bool {
+        self.key.as_deref().is_some_and(is_settings_bar_key)
+    }
+
+    pub fn move_entry(&self, from: usize, to: usize) -> Option<UiAction> {
+        let key = self.key.as_deref()?;
+        if from == to {
+            return None;
+        }
+        let full = |vis| self.entries.iter().enumerate().filter(|(_, e)| e.item.is_some()).nth(vis).map(|(i, _)| i);
+        let (from_full, to_full) = (full(from)?, full(to)?);
+        let mut entries: Vec<_> = self.entries.iter().map(|e| BarEntry { id: e.id.clone(), visible: e.visible }).collect();
+        let moved = entries.remove(from_full);
+        entries.insert(to_full, moved);
+        Some(UiAction::Customize {
+            action: CustomizationAction::SetBarSettings { key: key.to_owned(), entries },
+        })
     }
 
     pub(crate) fn action(&self, shown: usize, action: &UiAction) -> Option<CanvasBarActionState<'_>> {
@@ -706,7 +753,7 @@ fn settings_measure_hash<'a>(items: impl IntoIterator<Item = &'a CanvasBarItem>)
             ToolOption::Action { state, checkable, menu } => (state.id, &state.label, state.icon, checkable, menu.is_some()).hash(&mut hash),
             ToolOption::Gradient(control) => (&control.key, &control.label).hash(&mut hash),
             ToolOption::Property { control, .. } => {
-                (&control.key, &control.label, control.paper.is_some()).hash(&mut hash);
+                (&control.key, &control.label, control.is_picker()).hash(&mut hash);
                 match &control.kind {
                     PropertyKind::Number { numeric } => {
                         (numeric.min.to_bits(), numeric.max.to_bits(), numeric.digits, numeric.scale.to_bits(), &numeric.unit, &numeric.endpoint_labels).hash(&mut hash);
@@ -1528,6 +1575,13 @@ impl<R: CanvasRenderer> UiSession<R> {
         self.dispatch(UiAction::Invoke { command }).map(Some)
     }
 
+    fn clear_phone_bar_sheet(&mut self, slot: CanvasBarSlot) -> u32 {
+        if self.state.phone.sheet == Some(crate::PhoneSheetKind::Bar { slot }) {
+            self.state.phone.sheet = None;
+            regions::LAYOUT | regions::CUSTOMIZATION
+        } else { 0 }
+    }
+
     fn command_bar_owns_editor(&self, kind: CanvasBarKind) -> bool {
         self.fixed_settings_presented()
             && !CanvasBarEditorGroup::for_bar_kind(kind).is_empty()
@@ -1549,6 +1603,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             }
             let removed = self.state.canvas_bar.take().is_some();
             if removed {
+                let _ = self.clear_phone_bar_sheet(CanvasBarSlot::Command);
                 let _ = self.invalidate_controls(control_offers::SurfaceMask::CANVAS_BAR);
                 self.sync_phone_bound_sliders();
             }
@@ -1605,6 +1660,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         if previous.as_ref().is_none_or(|p| {
             p.kind != key.kind || p.toolbar != key.toolbar || p.transaction != key.transaction || p.guide != key.guide || p.narrow != key.narrow
         }) {
+            if previous.as_ref().is_some_and(|p| p.kind != key.kind) { let _ = self.clear_phone_bar_sheet(CanvasBarSlot::Command); }
             if previous.as_ref().is_some_and(|prev| self.command_bar_owns_editor(prev.kind)) {
                 let _ = self.cancel_held_tool_contacts();
             }
@@ -1670,6 +1726,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                 kind: plan.kind,
             },
             key: None,
+            mode: BarMode::Standard,
             label: plan.label.as_ref().map(|caption| caption.resolve(self.localization())),
             items,
             entries: Vec::new(),
@@ -1700,6 +1757,9 @@ impl<R: CanvasRenderer> UiSession<R> {
         if (typing || self.state.workspace.layout.fixed_settings() || phone)
             && let Some((key, mut entries)) = self.state.settings_bar_items()
         {
+            if typing && key == "text" {
+                self.bind_typing_properties(&mut entries, phone);
+            }
             for entry in &mut entries {
                 if let Some(item) = entry.item.as_mut() && item.reset_plan.is_none() {
                     item.reset_plan = self.option_reset_plan(&item.option);
@@ -1717,10 +1777,11 @@ impl<R: CanvasRenderer> UiSession<R> {
             }
             return Some(settings::SettingsBarSource {
                 key: Some(key.into()),
+                mode: if typing { BarMode::KeepClear } else { BarMode::Standard },
                 label,
                 items,
                 entries,
-                completion: if typing { settings::text_completion(self.localization(), self.panel_is_presented(crate::Panel::Properties), self.picks_letters()) } else { Vec::new() },
+                completion: if typing { settings::text_completion(self.localization(), self.picks_letters()) } else { Vec::new() },
                 resettable: self.state.workspace.layout.bar_settings.contains_key(key),
             });
         }
@@ -1729,20 +1790,16 @@ impl<R: CanvasRenderer> UiSession<R> {
 
     pub(super) fn settings_bar_misses_trial(&self) -> bool {
         let filter = self.canvas_bar.settings_key.as_ref().and_then(|shown| shown.trial.as_ref()).map(|trial| trial.serial);
-        let bar = self.state.settings_bar.as_ref().filter(|bar| filter.is_none() && bar.is_trial());
+        let bar = self.state.settings_bar.as_ref();
         filter != self.active_filter_trial_serial()
-            || bar.is_some_and(|bar| bar.key.is_none()) != self.trying_item()
-            || bar.is_some_and(|bar| bar.key.is_some()) != (self.typing.open() && !self.fonts_replace_keyboard())
+            || bar.is_some_and(|bar| filter.is_none() && bar.mode.is_trial()) != self.trying_item()
+            || bar.is_some_and(|bar| bar.mode.is_keep_clear()) != (self.typing.open() && !self.fonts_replace_keyboard())
     }
 
     pub(super) fn retire_settings_bar(&mut self) -> u32 {
         self.canvas_bar.settings_key = None;
         if self.state.settings_bar.take().is_none() { return 0; }
-        let mut retired = regions::SETTINGS_BAR;
-        if self.state.phone.sheet == Some(crate::PhoneSheetKind::SettingsBar) {
-            self.state.phone.sheet = None;
-            retired |= regions::LAYOUT | regions::CUSTOMIZATION;
-        }
+        let mut retired = regions::SETTINGS_BAR | self.clear_phone_bar_sheet(CanvasBarSlot::Settings);
         retired |= self.invalidate_controls(control_offers::SurfaceMask::SETTINGS_BAR);
         self.sync_phone_bound_sliders();
         retired
@@ -1815,11 +1872,8 @@ impl<R: CanvasRenderer> UiSession<R> {
         });
         let mut retired = 0;
         if !key_same {
-            if self.canvas_bar.settings_key.as_ref().is_some_and(|prev| prev.key != source.key)
-                && self.state.phone.sheet == Some(crate::PhoneSheetKind::SettingsBar)
-            {
-                self.state.phone.sheet = None;
-                retired |= regions::LAYOUT | regions::CUSTOMIZATION;
+            if self.canvas_bar.settings_key.as_ref().is_some_and(|prev| prev.key != source.key) {
+                retired |= self.clear_phone_bar_sheet(CanvasBarSlot::Settings);
             }
             if self.canvas_bar.settings_key.is_some() {
                 retired = self.cancel_held_tool_contacts();
@@ -1849,6 +1903,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         if self.state.settings_bar.as_ref().is_some_and(|bar| {
             bar.context == context
                 && bar.key.as_deref() == source.key.as_deref()
+                && bar.mode == source.mode
                 && bar.label.as_deref() == Some(source.label.as_str())
                 && bar.items == source.items
                 && bar.entries == source.entries
@@ -1863,6 +1918,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         self.state.settings_bar = Some(CanvasBarView {
             context,
             key: source.key.map(Into::into),
+            mode: source.mode,
             label: Some(source.label),
             items: source.items,
             entries: source.entries,
@@ -2666,7 +2722,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             ToolOption::Checklist { label, items, .. } => {
                 Some(ContextMenu { title: label.to_string(), sections: vec![choice_items(items, false, &wrap)] })
             }
-            ToolOption::Property { layer, control, .. } if control.paper.is_none() => match &control.kind {
+            ToolOption::Property { layer, control, .. } if !control.is_picker() => match &control.kind {
                 PropertyKind::Choice { options } => {
                     let selected = match control.value { layer_core::EffectValue::Choice(i) => i as usize, _ => 0 };
                     let items = options.iter().enumerate().map(|(i, opt)| {
@@ -2698,7 +2754,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         if context.kind.is_settings() || context.kind == CanvasBarKind::Picker {
             return None;
         }
-        let bar = self.state.canvas_bar.as_ref().filter(|bar| bar.context == context)?;
+        let bar = self.state.canvas_bar.as_ref().filter(|bar| bar.context == context && !bar.has_drawer())?;
         let wrap = |action: UiAction| self.wrap_bar_menu_action(ControlSurface::CanvasBar, action);
         let overflow = bar.items.iter().skip(shown).flat_map(|item| match (&item.option, item.menu) {
             (_, Some(menu)) => vec![ContextMenuItem::submenu(

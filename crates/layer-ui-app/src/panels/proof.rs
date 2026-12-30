@@ -307,9 +307,9 @@ mod tests {
         fn handle(&mut self, ctx: &mut Self::EventCtx<'_>, _: Option<&ctk::RoutedHit<u8, u8>>, _: Rect, input: ComponentInput<'_, u8, u8>) -> Update<AppIntent> {
             let ComponentInput::Pointer(event, _) = input else { return Update::ignored() };
             let mut pctx = crate::panels::PanelEventCtx {
-                panel_mount: ctx.mount, is_primary: true, phone_active: false, snapshot: None, live_snapshot: None,
+                panel_mount: ctx.mount, is_primary: true, snapshot: None, live_snapshot: None,
                 hits: &ctx.hits, parts: &ctx.parts, scroll_offsets: &[], scroll_bindings: &ctx.nodes, outer_scroll: None, scale: 1.0,
-                next_action_seq: &mut ctx.seq, bubbles: &mut ctx.bubbles, control_surface: None,
+                next_action_seq: &mut ctx.seq, bubbles: &mut ctx.bubbles, control_surface: None, bar_slot: None,
             };
             ctx.panel.event(PanelEvent::Pointer { event, part: Some(&self.part), hit_rect: self.rect, ctx: &mut pctx })
         }

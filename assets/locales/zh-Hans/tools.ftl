@@ -1113,7 +1113,6 @@ text-align-center = 居中
 text-align-end = 末端
 text-align-justify = 两端对齐
 text-justify-needs-box = 只有文本框中的文本才能两端对齐
-text-more-settings = 所有文本设置
 text-shown-only = 此文字由更新版本的{ common-app-name }保存。请更新{ common-app-name }，以修改其内容。
 text-flow = 方向
 text-flow-horizontal = 横排

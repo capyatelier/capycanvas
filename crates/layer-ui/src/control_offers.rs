@@ -206,6 +206,8 @@ impl Offers {
     }
 }
 
+pub type BarResetList = Box<[(Arc<str>, SettingResetBinding)]>;
+
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct ControlOffers {
     pub(crate) surfaces: [Option<Arc<Offers>>; ControlSurface::COUNT],
@@ -213,7 +215,7 @@ pub struct ControlOffers {
     pub phone_sliders: [Option<SliderBinding>; 2],
     pub toolbar_sliders: [Option<SliderBinding>; 2],
     pub toolbar_slider_fallbacks: [Option<SliderFallback>; 2],
-    pub settings_bar_resets: Box<[(Arc<str>, SettingResetBinding)]>,
+    pub bar_resets: [BarResetList; 2],
     pub toolbar_option_resets: Box<[Option<SettingResetBinding>]>,
     pub settings_bar_tap_owner: Option<u64>,
     pub toolbar_tap_owner: Option<u64>,
@@ -243,8 +245,8 @@ impl ControlOffers {
     pub fn resolve_phone_slider(&self, index: usize) -> Option<&SliderBinding> { self.phone_sliders.get(index)?.as_ref() }
     pub fn resolve_toolbar_slider(&self, binding: ToolbarNumericBinding) -> Option<&SliderBinding> { self.toolbar_sliders[usize::from(binding == ToolbarNumericBinding::BrushStrength)].as_ref() }
     pub fn resolve_toolbar_slider_fallback(&self, binding: ToolbarNumericBinding) -> Option<&SliderFallback> { self.toolbar_slider_fallbacks[usize::from(binding == ToolbarNumericBinding::BrushStrength)].as_ref() }
-    pub fn resolve_settings_bar_reset(&self, id: &str) -> Option<SettingResetBinding> {
-        self.settings_bar_resets.iter().find_map(|(k, b)| (k.as_ref() == id).then_some(*b))
+    pub fn resolve_bar_reset(&self, slot: CanvasBarSlot, id: &str) -> Option<SettingResetBinding> {
+        self.bar_resets[slot as usize].iter().find_map(|(k, b)| (k.as_ref() == id).then_some(*b))
     }
     pub fn resolve_toolbar_option_reset(&self, index: usize) -> Option<SettingResetBinding> {
         self.toolbar_option_resets.get(index).copied().flatten()
@@ -431,10 +433,9 @@ impl OfferBuilder {
         let key = &control.key;
         match &control.kind {
             PropertyKind::Number { .. } => { self.push_action(target, effect_number_template(layer, key)); self.push_action(target, UiAction::Effect { action: EffectAction::Reset { layer, key: key.clone() } }); }
-            PropertyKind::Choice { .. } if control.paper.is_some() => self.push_action(target, UiAction::PaperPicker { action: PaperPickerAction::Open { layer } }),
-            PropertyKind::Choice { .. } if let Some(font) = &control.font => {
-                self.push_action(target, FontRowView::choose(layer));
-                if font.original.is_some() { self.push_action(target, FontRowView::use_original(layer)); }
+            PropertyKind::Choice { .. } if let Some(action) = control.picker_action(layer) => {
+                self.push_action(target, action);
+                if control.font.as_ref().is_some_and(|f| f.original.is_some()) { self.push_action(target, FontRowView::use_original(layer)); }
             }
             PropertyKind::Choice { options } => for i in 0..options.len() { self.push_action(target, UiAction::Effect { action: EffectAction::Set { layer, key: key.clone(), value: layer_core::EffectValue::Choice(i as u32) } }); },
             PropertyKind::Toggle => for v in [false, true] { self.push_action(target, UiAction::Effect { action: EffectAction::Set { layer, key: key.clone(), value: layer_core::EffectValue::Toggle(v) } }); },
@@ -982,21 +983,37 @@ impl<R: layer_render::CanvasRenderer> UiSession<R> {
         }
     }
 
-    fn push_bar_items<'a>(&self, builder: &mut OfferBuilder, target: u32, items: impl IntoIterator<Item = &'a CanvasBarItem>) {
-        for item in items {
-            builder.push_option(target, &item.option);
+    fn push_bar_entries(&self, builder: &mut OfferBuilder, target: u32, bar: &CanvasBarView) -> Vec<BarResetSlot> {
+        let mut reset_slots: Vec<BarResetSlot> = Vec::new();
+        for (grouped, item) in bar.items.iter().chain(bar.entries.iter().filter_map(|e| e.item.as_ref())).map(|i| (true, i))
+            .chain(bar.completion.iter().map(|i| (false, i)))
+        {
+            if grouped {
+                let id = item.setting.as_ref().map(|s| s.id.as_str());
+                let group = id.map(hash_of);
+                if let Some(slot) = builder.push_option_grouped(target, group, &item.option, item.reset_plan.clone())
+                    && let (Some(id), Some(g)) = (id, group)
+                    && !reset_slots.iter().any(|(existing, ..)| existing.as_ref() == id)
+                {
+                    reset_slots.push((Arc::from(id), g, slot));
+                }
+            } else {
+                builder.push_option(target, &item.option);
+            }
             if let Some(menu) = item.menu { builder.push_menu_sections(target, &self.canvas_bar_menu_sections(menu)); }
             if matches!(&item.option, ToolOption::Choice { id: "text-align", .. }) && self.typing.reading_allowed() {
                 builder.push_action(target, UiAction::Text { action: TextAction::OpenReading });
             }
         }
+        for reset in bar.entries.iter().filter_map(|e| e.reset.as_ref()) { builder.push_action(target, reset.action.clone()); }
+        reset_slots
     }
 
-    fn build_canvas_bar_offers(&self) -> Option<OfferBuilder> {
-        let bar = self.state.canvas_bar.as_ref()?;
+    fn build_canvas_bar_offers(&self) -> (Option<OfferBuilder>, Vec<BarResetSlot>) {
+        let Some(bar) = self.state.canvas_bar.as_ref() else { return (None, Vec::new()) };
         let mut builder = OfferBuilder::new();
         let target = builder.target(self.canvas_bar_live_target(bar.context));
-        self.push_bar_items(&mut builder, target, bar.items.iter().chain(&bar.completion));
+        let reset_slots = self.push_bar_entries(&mut builder, target, bar);
         for section in self.canvas_bar_more_raw_sections(bar.context).into_iter().chain(self.canvas_bar_more_context_sections(bar.context.kind)) {
             builder.push_menu_sections(target, &[section]);
         }
@@ -1013,7 +1030,7 @@ impl<R: layer_render::CanvasRenderer> UiSession<R> {
                 }
             }
         }
-        Some(builder)
+        (Some(builder), reset_slots)
     }
 
     fn settings_bar_live_target(&self) -> Option<ControlTarget> {
@@ -1030,24 +1047,8 @@ impl<R: layer_render::CanvasRenderer> UiSession<R> {
         let (Some(bar), Some(live)) = (self.state.settings_bar.as_ref(), self.settings_bar_live_target()) else { return (None, Vec::new()) };
         let mut builder = OfferBuilder::new();
         let target = builder.target(live);
-        let mut reset_slots: Vec<BarResetSlot> = Vec::new();
-        for item in bar.items.iter().chain(bar.entries.iter().filter_map(|e| e.item.as_ref())) {
-            let id = item.setting.as_ref().map(|s| s.id.as_str());
-            let group = id.map(hash_of);
-            if let Some(slot) = builder.push_option_grouped(target, group, &item.option, item.reset_plan.clone())
-                && let (Some(id), Some(g)) = (id, group)
-                && !reset_slots.iter().any(|(existing, ..)| existing.as_ref() == id)
-            {
-                reset_slots.push((Arc::from(id), g, slot));
-            }
-            if let Some(menu) = item.menu { builder.push_menu_sections(target, &self.canvas_bar_menu_sections(menu)); }
-            if matches!(&item.option, ToolOption::Choice { id: "text-align", .. }) && self.typing.reading_allowed() {
-                builder.push_action(target, UiAction::Text { action: TextAction::OpenReading });
-            }
-        }
-        self.push_bar_items(&mut builder, target, &bar.completion);
-        for reset in bar.entries.iter().filter_map(|e| e.reset.as_ref()) { builder.push_action(target, reset.action.clone()); }
-        if !bar.is_trial() {
+        let reset_slots = self.push_bar_entries(&mut builder, target, bar);
+        if bar.mode.has_bar_toggle() {
             let _ = builder.push_kind(target, OfferKind::HideBar(super::notices::HiddenBar::ToolSettings, CommandId::ShowToolSettingsBar));
             if bar.key.as_deref().is_some_and(|k| k.starts_with("brush/")) && self.command(CommandId::EditBrush).enabled {
                 builder.push_action(target, UiAction::Invoke { command: CommandId::EditBrush });
@@ -1058,7 +1059,7 @@ impl<R: layer_render::CanvasRenderer> UiSession<R> {
 
     pub(crate) fn sync_bar_offers(&mut self, slot: CanvasBarSlot) {
         let (surface, builder) = match slot {
-            CanvasBarSlot::Command => (ControlSurface::CanvasBar, self.build_canvas_bar_offers()),
+            CanvasBarSlot::Command => (ControlSurface::CanvasBar, self.build_canvas_bar_offers().0),
             CanvasBarSlot::Settings => (ControlSurface::SettingsBar, self.build_settings_bar_offers().0),
         };
         self.controls.commit_surface(surface, builder);
@@ -1073,10 +1074,11 @@ impl<R: layer_render::CanvasRenderer> UiSession<R> {
         };
         let (pr, p_pair) = self.build_phone_rails_offers();
         let (tb, t_pair, tb_reset_slots) = self.build_toolbar_offers();
+        let (cb, cb_reset_slots) = self.build_canvas_bar_offers();
         let (sb, sb_reset_slots) = self.build_settings_bar_offers();
         let builders = [
             self.build_phone_grid_offers(next), pr, tb, self.build_tool_panel_offers(next),
-            self.build_brush_settings_offers(), self.build_canvas_bar_offers(), sb,
+            self.build_brush_settings_offers(), cb, sb,
             self.build_workspace_tiles_offers(next), self.build_layer_properties_offers(), self.build_phone_menu_offers(),
         ];
         let mut idx = 0;
@@ -1095,14 +1097,20 @@ impl<R: layer_render::CanvasRenderer> UiSession<R> {
         };
         let phone_sliders = bind(&surfaces[ControlSurface::PhoneRails.index()], p_pair, true);
         let toolbar_sliders = bind(&surfaces[ControlSurface::Toolbar.index()], t_pair, true);
-        let settings_bar_resets = surfaces[ControlSurface::SettingsBar.index()].as_deref().map_or_else(Box::default, |o| {
-            sb_reset_slots.into_iter().map(|(id, entry_id, slot)| (id, SettingResetBinding { entry_id, control: o.control_ref(slot) })).collect()
-        });
+        let bind_resets = |surface: ControlSurface, slots: Vec<BarResetSlot>| -> Box<[(Arc<str>, SettingResetBinding)]> {
+            surfaces[surface.index()].as_deref().map_or_else(Box::default, |o| {
+                slots.into_iter().map(|(id, entry_id, slot)| (id, SettingResetBinding { entry_id, control: o.control_ref(slot) })).collect()
+            })
+        };
+        let bar_resets = [
+            bind_resets(ControlSurface::CanvasBar, cb_reset_slots),
+            bind_resets(ControlSurface::SettingsBar, sb_reset_slots),
+        ];
         let toolbar_option_resets = surfaces[ControlSurface::Toolbar.index()].as_deref().map_or_else(Box::default, |o| {
             tb_reset_slots.into_iter().map(|slot| slot.map(|(entry_id, s)| SettingResetBinding { entry_id, control: o.control_ref(s) })).collect()
         });
         next.controls = ControlOffers {
-            surfaces, revocations: self.controls.revocations, phone_sliders, toolbar_sliders, toolbar_slider_fallbacks, settings_bar_resets, toolbar_option_resets,
+            surfaces, revocations: self.controls.revocations, phone_sliders, toolbar_sliders, toolbar_slider_fallbacks, bar_resets, toolbar_option_resets,
             settings_bar_tap_owner: self.bar_tap_owner(ControlSurface::SettingsBar),
             toolbar_tap_owner: self.bar_tap_owner(ControlSurface::Toolbar),
         };

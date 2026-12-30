@@ -1144,7 +1144,6 @@ text-align-center = Centro
 text-align-end = Fim
 text-align-justify = Justificar
 text-justify-needs-box = Só é possível justificar texto em uma caixa
-text-more-settings = Todos os ajustes de texto
 text-shown-only = Este texto foi salvo por uma versão mais recente do { common-app-name }. Atualize o { common-app-name } para alterar as palavras.
 text-flow = Direção
 text-flow-horizontal = Horizontal

@@ -1276,7 +1276,6 @@ text-align-center = Tengah
 text-align-end = Akhir
 text-align-justify = Rata kiri kanan
 text-justify-needs-box = Hanya teks dalam kotak yang bisa diratakan kiri kanan
-text-more-settings = Semua pengaturan teks
 text-shown-only = Teks ini disimpan oleh versi { common-app-name } yang lebih baru. Perbarui { common-app-name } untuk mengubah kata-katanya.
 text-flow = Arah
 text-flow-horizontal = Horizontal

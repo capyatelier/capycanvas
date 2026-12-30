@@ -11,6 +11,7 @@ const BAR_ROOM: f32 = TILE_SIZE + 24.;
 const LETTER_REACH_PT: f64 = 12.;
 const LETTER_TINT_OPACITY: f32 = 0.14;
 const LETTER_TINT_INSET: f64 = 0.06;
+const DRAWER_GAP: f32 = 12.;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Edge { Border, Side { end: bool } }
@@ -606,6 +607,15 @@ impl<R: CanvasRenderer> UiSession<R> {
         }
         Some(area)
     }
+    fn typing_popover(&self) -> Option<Bounds> {
+        if !self.typing.open() { return None; }
+        if self.state.phone.sheet == Some(PhoneSheetKind::Bar { slot: CanvasBarSlot::Settings })
+            && let Some(phone) = self.phone_layout()
+        {
+            return Some(phone.sheet_layout(false).open);
+        }
+        self.interaction.facts.settings_bar_popover.filter(|b| b.width > 0. && b.height > 0.)
+    }
     fn letter_handles_rect(&self) -> Option<[f32; 4]> {
         let around = self.letter_box()?;
         let [x0, y0, x1, y1] = self.logical_ends(around.frame().corners().into_iter().chain([around.turn_stem()[1]]), self.letter_box_size().reach as f32);
@@ -616,17 +626,42 @@ impl<R: CanvasRenderer> UiSession<R> {
         points.into_iter().map(|[x, y]| map(Point { x: x as f32, y: y as f32 })).fold([f32::INFINITY, f32::INFINITY, f32::NEG_INFINITY, f32::NEG_INFINITY],
             |[x0, y0, x1, y1], [x, y]| [x0.min(x - reach), y0.min(y - reach), x1.max(x + reach), y1.max(y + reach)])
     }
-    pub(super) fn show_caret(&mut self) -> u32 {
-        if self.typing.press.is_some() || self.quiet_preview_active() || !self.typing.visit.as_ref().is_some_and(Visit::settled) { return 0; }
-        let Some(view) = self.text_typing_view() else { return 0 };
-        self.bring_into_view(Some(view.reading.as_ref().map_or(view.caret_rect, |r| r.anchor_rect)))
+    pub(in crate::session) fn selected_words_bounds(&self) -> Option<[f32; 4]> {
+        let (from, to) = self.typing.visit.as_ref().map(|visit| visit.shown_selection().ordered()).filter(|(from, to)| from < to)?;
+        let (laid, plane) = (self.shown_laid()?, self.typing_plane()?);
+        self.range_screen_bounds(&laid.map, &plane, from, to)
     }
-    fn bring_into_view(&mut self, caret: Option<[f32; 4]>) -> u32 {
-        let Some(area) = self.typing_area() else { return 0 };
+    fn free_typing_area(&self, target: [f32; 4]) -> Option<Bounds> {
+        let area = self.typing_area()?;
+        let Some(d) = self.typing_popover() else { return Some(area); };
+        if target[0] + target[2] <= d.x && d.x > area.x {
+            return Some(Bounds { width: d.x - area.x, ..area });
+        }
+        if target[0] >= d.x + d.width && area.x + area.width > d.x + d.width {
+            return Some(Bounds { x: d.x + d.width, width: area.x + area.width - (d.x + d.width), ..area });
+        }
+        let above = (d.y - DRAWER_GAP - area.y).max(0.);
+        let below = (area.y + area.height - (d.y + d.height + DRAWER_GAP)).max(0.);
+        let vert = if above >= below {
+            Bounds { height: above, ..area }
+        } else {
+            Bounds { y: d.y + d.height + DRAWER_GAP, height: below, ..area }
+        };
+        if vert.height >= target[3] { return Some(vert); }
+        let left = (d.x - DRAWER_GAP - area.x).max(0.);
+        let right = (area.x + area.width - (d.x + d.width + DRAWER_GAP)).max(0.);
+        if left >= right && left >= target[2] { return Some(Bounds { width: left, ..area }); }
+        if right >= target[2] { return Some(Bounds { x: d.x + d.width + DRAWER_GAP, width: right, ..area }); }
+        Some(if vert.height > 0. { vert } else { area })
+    }
+    fn bring_into_view(&mut self, fallback: Option<[f32; 4]>) -> u32 {
+        if self.typing.press.is_some() || self.quiet_preview_active() || !self.typing.visit.as_ref().is_some_and(Visit::settled) { return 0; }
         let handles = self.letter_handles_rect();
+        let Some(probe) = handles.or(fallback) else { return 0 };
+        let Some(area) = self.free_typing_area(probe) else { return 0 };
         let shift = [(0, area.x, area.width), (1, area.y, area.height)].map(|(axis, start, extent)| {
             let handles = handles.filter(|rect| rect[axis + 2] <= extent);
-            let Some((rect, room)) = handles.map(|rect| (rect, 0.)).or(caret.map(|rect| (rect, CARET_ROOM))) else { return 0. };
+            let Some((rect, room)) = handles.map(|rect| (rect, 0.)).or(fallback.map(|rect| (rect, CARET_ROOM))) else { return 0. };
             let (at, size) = (rect[axis], rect[axis + 2]);
             let (low, high) = (start, start + extent - size);
             let room = room.min((high - low).max(0.) * 0.5);
@@ -645,12 +680,27 @@ impl<R: CanvasRenderer> UiSession<R> {
         if self.state.phone.keyboard > 0. { self.typing.lifted = Some(Lift { before: start, after: self.state.camera.revision }); }
         regions::CAMERA
     }
+    pub(super) fn show_caret(&mut self) -> u32 {
+        let Some(view) = self.text_typing_view() else { return 0 };
+        self.bring_into_view(Some(view.reading.as_ref().map_or(view.caret_rect, |r| r.anchor_rect)))
+    }
     pub(in crate::session) fn show_words(&mut self) -> u32 {
-        match self.typing.visit.as_ref().map(|visit| visit.follow) {
-            Some(TextFollow::Stay) | None => 0,
-            Some(TextFollow::OffScreen) => if self.words_in_view() { 0 } else { self.show_caret() },
-            Some(TextFollow::Words) => if self.selected_words_in_view() { 0 } else { self.show_caret() },
-        }
+        let follows = self.typing.visit.as_ref().is_some_and(|visit| match visit.follow {
+            TextFollow::Stay => false,
+            TextFollow::OffScreen => !self.words_in_view(),
+            TextFollow::Words => !self.selected_words_in_view(),
+        });
+        if !follows { return 0; }
+        let fallback = self.selected_words_bounds()
+            .or_else(|| self.text_typing_view().map(|v| v.reading.as_ref().map_or(v.caret_rect, |r| r.anchor_rect)));
+        self.bring_into_view(fallback)
+    }
+    pub(in crate::session) fn show_words_for_popover(&mut self) -> u32 {
+        let Some(drawer) = self.typing_popover() else { return 0 };
+        let fallback = self.selected_words_bounds().or_else(|| self.text_typing_view().map(|v| v.caret_rect));
+        let Some(target) = self.letter_handles_rect().or(fallback) else { return 0 };
+        if (Bounds { x: target[0], y: target[1], width: target[2], height: target[3] }).intersection(drawer).is_none() { return 0; }
+        self.bring_into_view(fallback)
     }
     fn quads_in_bounds(&self, plane: &TextPlane, quads: &[layer_text::SelectionQuad], area: Bounds) -> bool {
         quads.iter().any(|quad| {
@@ -663,19 +713,27 @@ impl<R: CanvasRenderer> UiSession<R> {
         let Some(viewport) = self.logical_viewport else { return true };
         let view = settings_bar_area(&self.layout(viewport));
         let (Some(laid), Some(plane)) = (self.shown_laid(), self.typing_plane()) else { return true };
+        let drawer = self.typing_popover();
+        let visible = |words: Bounds| words.intersection(view).is_some_and(|seen| {
+            !drawer.is_some_and(|d| d.contains(seen.x, seen.y) && d.contains(seen.x + seen.width, seen.y + seen.height))
+        });
         let quads = laid.map.selection_shapes(0, laid.words.text().len() as u64);
         if !quads.is_empty() {
-            return self.quads_in_bounds(&plane, &quads, view);
+            return quads.iter().any(|quad| {
+                self.screen_bounds(&plane, std::slice::from_ref(quad)).is_some_and(|[x, y, width, height]| visible(Bounds { x, y, width, height }))
+            });
         }
-        self.typed_view().is_none_or(|words| words.intersection(view).is_some())
+        self.typed_view().is_none_or(visible)
     }
     pub(in crate::session) fn selected_words_in_view(&self) -> bool {
         let Some((from, to)) = self.typing.visit.as_ref().map(|visit| visit.shown_selection().ordered()).filter(|(from, to)| from < to) else { return false };
         let (Some(laid), Some(plane), Some(area)) = (self.shown_laid(), self.typing_plane(), self.typing_area()) else { return false };
-        self.quads_in_bounds(&plane, &laid.map.selection_shapes(from, to), area)
+        let quads = laid.map.selection_shapes(from, to);
+        self.quads_in_bounds(&plane, &quads, area) && !self.typing_popover().is_some_and(|drawer| self.quads_in_bounds(&plane, &quads, drawer))
     }
     pub(in crate::session) fn keyboard_moved(&mut self) -> u32 {
         if self.state.phone.keyboard > 0. { return self.show_caret(); }
+        if self.typing_popover().is_some() { return self.show_words_for_popover(); }
         let Some(lift) = self.typing.lifted.take().filter(|lift| lift.after == self.state.camera.revision) else { return 0 };
         let mut camera = self.free_camera();
         camera.translation = lift.before;

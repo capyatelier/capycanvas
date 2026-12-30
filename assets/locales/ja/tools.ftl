@@ -1113,7 +1113,6 @@ text-align-center = 中央揃え
 text-align-end = 末尾揃え
 text-align-justify = 両端揃え
 text-justify-needs-box = 両端揃えはボックス内のテキストだけで使えます
-text-more-settings = テキストの全設定
 text-shown-only = このテキストは、新しいバージョンの{ common-app-name }で保存されています。文字を変更するには、{ common-app-name }を更新してください。
 text-flow = 文字の向き
 text-flow-horizontal = 横書き

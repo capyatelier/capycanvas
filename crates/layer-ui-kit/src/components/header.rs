@@ -3182,6 +3182,7 @@ mod tests {
                 let bar = CanvasBarView {
                     context: CanvasBarContext { generation: 1, kind: CanvasBarKind::Picker },
                     key: None,
+                    mode: layer_ui::BarMode::Standard,
                     label: Some(prompt.as_str().into()),
                     items: Vec::new(),
                     entries: Vec::new(),

@@ -2087,6 +2087,7 @@ mod tests {
         let bar = CanvasBarView {
             context: layer_ui::CanvasBarContext { generation: 1, kind: layer_ui::CanvasBarKind::Settings },
             key: Some(std::sync::Arc::from("filter/blur")),
+            mode: layer_ui::BarMode::Trial,
             label: Some("Gaussian Blur".to_owned()),
             items: vec![scope],
             resettable: false,

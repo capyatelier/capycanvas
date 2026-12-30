@@ -2088,6 +2088,46 @@ mod text_letters_tests {
     }
 
     #[test]
+    fn undo_and_redo_never_leave_the_words_behind_the_drawer() {
+        for (command, covered) in [(CommandId::Undo, true), (CommandId::Undo, false), (CommandId::Redo, true), (CommandId::Redo, false)] {
+            let (mut s, layer, item) = opened_word("Hi");
+            let viewport = [1000., 700.];
+            s.set_viewport(viewport, [1000, 700]).unwrap();
+            text(&mut s, TextAction::Letters { on: true });
+            text(&mut s, TextAction::SelectAll);
+            let words = |s: &UiSession<Recorder>| {
+                let [x, y, width, height] = s.selected_words_bounds().unwrap();
+                crate::Bounds { x, y, width, height }
+            };
+            let first = words(&s);
+            let from = unit_center_doc(&s, layer, item, 0);
+            let to = [from[0], from[1] + 160. / f64::from(s.state.camera.zoom)];
+            for (phase, t, at) in [(PenPhase::Down, 100, from), (PenPhase::Move, 101, to), (PenPhase::Up, 102, to)] { step_with(&mut s, ToolKind::Finger, phase, t, at); }
+            lay_out(&mut s);
+            let dragged = words(&s);
+            assert!(first.intersection(dragged).is_none(), "the drag clears the first place");
+            let target = if command == CommandId::Undo { first } else {
+                invoke(&mut s, CommandId::Undo);
+                lay_out(&mut s);
+                dragged
+            };
+            let margin = if covered { 12. } else { -target.width * 0.5 };
+            let drawer = crate::Bounds { x: target.x - 12., y: target.y - 12., width: target.width + 12. + margin, height: target.height + 24. };
+            let facts = crate::ChromeFacts { settings_bar_popover: Some(drawer), ..Default::default() };
+            let shown = words(&s);
+            s.input(crate::UiInput::Chrome { event: crate::ChromeEvent::Refresh, facts, viewport }).unwrap();
+            assert_eq!(words(&s), shown, "{command:?}: opening beside the words moves nothing");
+            invoke(&mut s, command);
+            lay_out(&mut s);
+            if covered {
+                assert!(words(&s).intersection(drawer).is_none(), "{command:?}: the words come out from behind the drawer");
+            } else {
+                assert_eq!(words(&s), target, "{command:?}: half a word beside the drawer keeps the page still");
+            }
+        }
+    }
+
+    #[test]
     fn hand_drags_on_open_text_leave_the_page_where_it_is() {
         let pan_to = |s: &mut UiSession<Recorder>, doc: [f64; 2], target: [f32; 2]| {
             let at = surface_at(s, doc);

@@ -139,6 +139,7 @@ impl UiState {
         match option {
             ToolOption::Numeric(setting) => ToolPanelReset::for_setting(setting),
             ToolOption::Choice { id, .. } | ToolOption::Checklist { id, .. } => self.choice_reset(id),
+            ToolOption::Property { control, .. } => control.reset.clone(),
             _ => None,
         }
     }

@@ -5172,6 +5172,7 @@ fn brush_guides_appear_last_before_more_never_save_into_bar_settings_and_keep_pr
     let fit_bar = CanvasBarView {
         context: bar.context,
         key: bar.key.clone(),
+        mode: bar.mode,
         label: None,
         items: fit_items,
         entries: Vec::new(),

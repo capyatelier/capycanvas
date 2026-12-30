@@ -165,6 +165,7 @@ pub(super) struct TextPropertiesSnapshot {
     pub(super) italic: Shown<bool>,
     pub(super) size: Shown<f64>,
     pub(super) color: Shown<RgbColor>,
+    pub(super) can_outline: bool,
     pub(super) outline_on: Shown<bool>,
     pub(super) outline: Option<Stroke>,
     pub(super) outline_mixed: [bool; 6],
@@ -306,6 +307,7 @@ struct TextPart<'a> {
     frame: &'a TextFrame,
     result: Option<&'a TextResult>,
     range: (usize, usize),
+    can_outline: bool,
     outline: Option<&'a Stroke>,
     reading_range: Option<(usize, usize)>,
 }
@@ -377,6 +379,7 @@ fn build_snapshot(
 
     let size = Shown::of_f64(&chars, 1e-6, Letters::size)?;
     let color = Shown::of(&chars, |c| letter_paint_color(c.style))?;
+    let can_outline = texts.iter().any(|text| text.can_outline);
     let outline_on = Shown::of(texts, |text| text.outline.is_some())?;
     let outline = texts.first().and_then(|text| text.outline).cloned();
     let front_outline = outline_values(outline.as_ref());
@@ -499,6 +502,7 @@ fn build_snapshot(
         italic,
         size,
         color,
+        can_outline,
         outline_on,
         outline,
         outline_mixed,
@@ -583,7 +587,11 @@ pub(super) fn controls(tp: &TextPropertiesSnapshot, l: &Localizer) -> Vec<Proper
     let size_control = NumericControl { min: 1.0, max: MAX_PIXEL_PROP, soft_min: 4.0, soft_max: 400.0, ..NumericControl::outline_width() };
     out.extend(make(&sec_char, TEXT_SIZE, MessageId::TEXT_SIZE, tp.size.mixed, PropertyKind::Number { numeric: size_control.clone() }, EffectValue::Number(tp.size.value as f32), EffectValue::Number(tp.size.value as f32), false));
     out.extend(make(&sec_char, TEXT_COLOR, MessageId::RESOURCES_TEXT_LETTER_COLOR, tp.color.mixed, PropertyKind::Color { opaque: false }, EffectValue::Color(tp.color.value), EffectValue::Color(tp.color.value), false));
-    push_outline_controls(&mut out, tp.outline.as_ref().filter(|_| tp.outline_on.switch_on()), tp.outline_mixed, tp.outline_on.switch_on(), TEXT_OUTLINE_SPEC, Some((&sec_char, layer_token)), l);
+    if tp.can_outline {
+        push_outline_controls(&mut out, tp.outline.as_ref().filter(|_| tp.outline_on.switch_on()), tp.outline_mixed, tp.outline_on.switch_on(), TEXT_OUTLINE_SPEC, Some((&sec_char, layer_token)), l);
+    } else {
+        out.extend(make(&sec_char, TEXT_OUTLINE, MessageId::RESOURCES_PATH_OUTLINE, false, PropertyKind::Toggle, EffectValue::Toggle(false), EffectValue::Toggle(false), true));
+    }
 
     let mut push = |section: &str, key: &str, label_id: MessageId, mixed: bool, kind: PropertyKind, value: EffectValue, default: EffectValue, disabled: bool| {
         out.extend(make(section, key, label_id, mixed, kind, value, default, disabled));
@@ -1011,13 +1019,13 @@ impl<R: CanvasRenderer> UiSession<R> {
         let object = self.engine.document().scene().vector_layer(active);
         let outline_of = |item| object.and_then(|obj| obj.text_item(item)).and_then(TextItem::outline_stroke);
         if let Some(typed) = self.typing_property_target().filter(|typed| typed.layer == active) {
-            let mut snap = build_snapshot(active, &[TextPart { story: &typed.story, frame: &typed.frame, result: typed.result.as_deref(), range: typed.range, outline: typed.item.and_then(outline_of), reading_range: typed.reading_range }], fonts, self.typing_pair_kern_snapshot(), desktop)?;
+            let mut snap = build_snapshot(active, &[TextPart { story: &typed.story, frame: &typed.frame, result: typed.result.as_deref(), range: typed.range, can_outline: typed.item.is_some(), outline: typed.item.and_then(outline_of), reading_range: typed.reading_range }], fonts, self.typing_pair_kern_snapshot(), desktop)?;
             snap.balloon = self.balloon_properties_for_text(active, typed.item, &typed.story, &typed.frame);
             snap.letters = self.highlighted_letters().and_then(|(letters, picked)| letter_adjustment(&typed.story, letters, picked));
             return Some(snap);
         }
         let texts = self.texts_for_properties(active);
-        let parts: Vec<_> = texts.iter().map(|(item, text)| TextPart { story: &text.story, frame: &text.frame, result: Some(&text.result), range: (0, text.story.text.len()), outline: outline_of(*item), reading_range: Some((0, text.story.text.len())) }).collect();
+        let parts: Vec<_> = texts.iter().map(|(item, text)| TextPart { story: &text.story, frame: &text.frame, result: Some(&text.result), range: (0, text.story.text.len()), can_outline: true, outline: outline_of(*item), reading_range: Some((0, text.story.text.len())) }).collect();
         let mut snap = build_snapshot(active, &parts, fonts, None, desktop)?;
         if texts.len() == 1 {
             snap.balloon = self.balloon_properties_for_text(active, Some(texts[0].0), &texts[0].1.story, &texts[0].1.frame);

@@ -2520,8 +2520,8 @@ fn phone_settings_bar_sheet_uses_single_sheet_state_and_skips_serde() {
     assert_eq!(s.state.active_phone_sheet(), None);
 
     s.dispatch(UiAction::Phone { action: PhoneAction::SettingsBar { context: None, sheet: None } }).unwrap();
-    assert_eq!(s.state.phone.sheet, Some(crate::PhoneSheetKind::SettingsBar));
-    assert_eq!(s.state.active_phone_sheet(), Some(crate::PhoneSheetKind::SettingsBar));
+    assert_eq!(s.state.phone.sheet, Some(crate::PhoneSheetKind::Bar { slot: crate::CanvasBarSlot::Settings }));
+    assert_eq!(s.state.active_phone_sheet(), Some(crate::PhoneSheetKind::Bar { slot: crate::CanvasBarSlot::Settings }));
     assert!(s.state.phone.sheet_serial > 0);
 
     let serialized = serde_json::to_value(&s.state.phone).unwrap();
@@ -2547,13 +2547,13 @@ fn phone_settings_bar_sheet_uses_single_sheet_state_and_skips_serde() {
 
     s.dispatch(UiAction::Phone { action: PhoneAction::SettingsBar { context: None, sheet: None } }).unwrap();
     assert!(!s.state.phone.menu);
-    assert_eq!(s.state.active_phone_sheet(), Some(crate::PhoneSheetKind::SettingsBar));
+    assert_eq!(s.state.active_phone_sheet(), Some(crate::PhoneSheetKind::Bar { slot: crate::CanvasBarSlot::Settings }));
 
     s.dispatch(UiAction::Phone { action: PhoneAction::SettingsBar { context: None, sheet: None } }).unwrap();
     assert_eq!(s.state.active_phone_sheet(), None);
 
     s.dispatch(UiAction::Phone { action: PhoneAction::SettingsBar { context: None, sheet: None } }).unwrap();
-    assert_eq!(s.state.active_phone_sheet(), Some(crate::PhoneSheetKind::SettingsBar));
+    assert_eq!(s.state.active_phone_sheet(), Some(crate::PhoneSheetKind::Bar { slot: crate::CanvasBarSlot::Settings }));
     s.dispatch(UiAction::Invoke { command: CommandId::ShowToolSettingsBar }).unwrap();
     assert_eq!(s.state.phone.sheet, None);
     assert_eq!(s.state.active_phone_sheet(), None);
@@ -2563,7 +2563,7 @@ fn phone_settings_bar_sheet_uses_single_sheet_state_and_skips_serde() {
 
     s.dispatch(UiAction::Effect { action: crate::EffectAction::TryFilter { effect: "gaussian_blur".into() } }).unwrap();
     s.dispatch(UiAction::Phone { action: PhoneAction::SettingsBar { context: None, sheet: None } }).unwrap();
-    assert_eq!(s.state.active_phone_sheet(), Some(crate::PhoneSheetKind::SettingsBar));
+    assert_eq!(s.state.active_phone_sheet(), Some(crate::PhoneSheetKind::Bar { slot: crate::CanvasBarSlot::Settings }));
     s.dispatch(UiAction::Phone { action: PhoneAction::DismissSheet { sheet: None } }).unwrap();
     assert_eq!(s.state.phone.sheet, None);
     assert_eq!(s.state.active_phone_sheet(), None);
@@ -2831,7 +2831,7 @@ fn phone_brush_eraser_blender_and_tool_pickers_stay_open_on_selection() {
 
     let mut bar_s = phone_session_for(Platform::Android, WorkspacePreset::Illustrator, [411, 891]);
     bar_s.dispatch(UiAction::Phone { action: PhoneAction::SettingsBar { context: None, sheet: None } }).unwrap();
-    assert_eq!(bar_s.state.active_phone_sheet(), Some(PhoneSheetKind::SettingsBar));
+    assert_eq!(bar_s.state.active_phone_sheet(), Some(PhoneSheetKind::Bar { slot: crate::CanvasBarSlot::Settings }));
     let other_brush = tools::brush_ids()
         .find(|&id| id != bar_s.state.brush.preset)
         .expect("another brush");
@@ -3120,7 +3120,7 @@ fn phone_filters_reopen_remembers_last_category_and_search_in_session_while_desk
 
 #[test]
 fn phone_sheet_policy_fits_portrait_menu_and_settings_bar_between_open_and_expanded_without_changing_landscape() {
-    for kind in [PhoneSheetKind::Menu, PhoneSheetKind::SettingsBar] {
+    for kind in [PhoneSheetKind::Menu, PhoneSheetKind::Bar { slot: crate::CanvasBarSlot::Settings }] {
         for viewport in [[411, 891], [360, 640]] {
             let mut s = phone_session_for(Platform::Android, WorkspacePreset::Painter, viewport);
             let layout = s.phone_layout().unwrap();

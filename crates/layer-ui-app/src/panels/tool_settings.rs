@@ -14,10 +14,7 @@ use layer_ui_kit::components::controls::{
     ToolNumberStyle, ToolSettingsList, labeled_control_rows, paint_canvas_bar_split_button,
     paint_panel_menu, paint_split_toggle_row, reset_dot_reserve,
 };
-use layer_ui_kit::components::form::{
-    OrderedListDrag, OrderedListGeometry, OrderedListStep, paint_eye_toggle,
-    paint_reorder_feedback, paint_reorder_grip,
-};
+use layer_ui_kit::components::form::{OrderedListDrag, OrderedListGeometry, OrderedListStep};
 use layer_ui_kit::components::header::{
     CanvasBarButtonDraw, canvas_bar_button_rect, canvas_bar_color_track_rects,
     canvas_bar_control_rect, canvas_bar_count_rects, canvas_bar_tile_rect, canvas_bar_tone_rects,
@@ -26,7 +23,10 @@ use layer_ui_kit::components::header::{
     paint_canvas_bar_separator, paint_canvas_bar_tone_swatch, paint_canvas_bar_track_pill,
 };
 use layer_ui_kit::components::number_row::{
-    NumberRow, NumberRowLayout, NumberRowMode, SettingsBarEditAction, SettingsBarPopover, SettingsBarPopoverOptions, paint_numeric_readout_aligned,
+    NumberRow, NumberRowLayout, NumberRowMode, paint_numeric_readout_aligned,
+};
+use layer_ui_kit::components::settings_bar_popover::{
+    SettingsBarEditAction, SettingsBarPopover, SettingsBarPopoverOptions, SettingsBarRowDecoration,
 };
 
 use crate::SliderId;
@@ -93,6 +93,7 @@ pub(crate) fn settings_bar_phone_bottom_extra(metrics: &layer_ui_kit::CapyMetric
 
 fn settings_bar_popover_options<'a>(
     snap: &layer_ui::UiSnapshot,
+    slot: CanvasBarSlot,
     bar: &CanvasBarView,
     has_position: bool,
     edit: Option<SettingsBarEditAction<'a>>,
@@ -101,21 +102,23 @@ fn settings_bar_popover_options<'a>(
     SettingsBarPopoverOptions {
         has_position,
         touch_targets: snap.settings.platform.touch_primary(),
-        has_toggle: !bar.is_trial(),
+        has_toggle: slot == CanvasBarSlot::Settings && bar.mode.has_bar_toggle(),
         edit,
         bottom_extra,
+        keep_clear: None,
     }
 }
 
 pub(crate) fn settings_bar_popover_spec(
     snap: &layer_ui::UiSnapshot,
+    slot: CanvasBarSlot,
     has_position: bool,
     bottom_extra: f32,
 ) -> Option<(&str, usize, SettingsBarPopoverOptions<'_>)> {
-    let bar = snap.bar_view(CanvasBarSlot::Settings)?;
+    let bar = snap.bar_view(slot)?;
     let tool_key = bar.key.as_deref()?;
     let count = applicable_bar_entries(bar).len();
-    Some((tool_key, count, settings_bar_popover_options(snap, bar, has_position, None, bottom_extra)))
+    Some((tool_key, count, settings_bar_popover_options(snap, slot, bar, has_position, None, bottom_extra)))
 }
 
 fn set_bar_entries(bar: &CanvasBarView, edit: impl FnOnce(&mut Vec<BarEntry>)) -> Option<UiAction> {
@@ -126,13 +129,9 @@ fn set_bar_entries(bar: &CanvasBarView, edit: impl FnOnce(&mut Vec<BarEntry>)) -
 }
 
 pub(crate) fn step_bar_entry(bar: &CanvasBarView, id: u64, delta: isize) -> Option<UiAction> {
-    let rows = applicable_bar_entries(bar);
-    let vis_index = rows.iter().position(|(_, e, _)| hash_key(e.id.as_str()) == id)?;
+    let vis_index = applicable_bar_entries(bar).iter().position(|(_, e, _)| hash_key(e.id.as_str()) == id)?;
     let next = usize::try_from(vis_index as isize + delta).ok()?;
-    if next >= rows.len() {
-        return None;
-    }
-    set_bar_entries(bar, |entries| entries.swap(rows[vis_index].0, rows[next].0))
+    bar.move_entry(vis_index, next)
 }
 
 fn single_bar_action(face: Option<CanvasBarFace>, option: &ToolOption) -> Option<(ToolChoiceItem<'_>, Option<&str>, bool)> {
@@ -158,7 +157,7 @@ fn bar_item_name(item: &CanvasBarItem) -> &str {
         ToolOption::Numeric(s) => &s.label,
         ToolOption::Range { label, .. } | ToolOption::Choice { label, .. } => label,
         ToolOption::Checklist { label, items, .. } => if label.is_empty() { items.first().map_or(label.as_ref(), |i| i.label.as_ref()) } else { label.as_ref() },
-        ToolOption::Button { item, .. } => &item.label,
+        ToolOption::Button { item, .. } => item.tooltip.as_deref().unwrap_or(&item.label),
         ToolOption::Gradient(c) => &c.label,
         ToolOption::Property { control, .. } => &control.label,
         ToolOption::Levels(_) => &item.label,
@@ -223,18 +222,32 @@ impl LevelsDrag {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) enum BarPopoverTarget {
-    Settings(u64),
+    Drawer { slot: CanvasBarSlot, key: u64, mode: layer_ui::BarMode },
     CommandGroup {
         context: layer_ui::CanvasBarContext,
         group: layer_ui::CanvasBarEditorGroup,
     },
 }
 
+impl BarPopoverTarget {
+    pub(crate) fn slot(self) -> CanvasBarSlot { match self { Self::Drawer { slot, .. } => slot, Self::CommandGroup { .. } => CanvasBarSlot::Command } }
+    pub(crate) fn blocks_canvas(self) -> bool { match self { Self::Drawer { mode, .. } => mode.blocks_canvas(), Self::CommandGroup { .. } => true } }
+}
+
 impl Default for BarPopoverTarget {
-    fn default() -> Self {
-        Self::Settings(0)
+    fn default() -> Self { Self::Drawer { slot: CanvasBarSlot::Settings, key: 0, mode: layer_ui::BarMode::Standard } }
+}
+
+fn bar_editor_target_live(target: BarPopoverTarget, snap: &layer_ui::UiSnapshot) -> bool {
+    match target {
+        BarPopoverTarget::Drawer { slot, key, mode } => snap.bar_view(slot)
+            .filter(|_| mode.is_keep_clear() || !snap.bar_presentation(slot).is_some_and(|p| p.suppressed))
+            .is_some_and(|b| b.has_drawer() && b.mode == mode && b.key.as_deref().map(hash_key) == Some(key)),
+        BarPopoverTarget::CommandGroup { context, group } => snap.bar_view(CanvasBarSlot::Command)
+            .filter(|_| !snap.bar_presentation(CanvasBarSlot::Command).is_some_and(|p| p.suppressed))
+            .is_some_and(|b| b.context == context && group.offered_in_panel(&snap.tool_panel)),
     }
 }
 
@@ -288,16 +301,16 @@ impl ToolSettingsPanel {
 
     pub(super) fn bar_editor_target(&self, mount: ctk::MountId, snap: &layer_ui::UiSnapshot) -> Option<(u64, BarPopoverTarget)> {
         let target = self.bar_editor.open_key()?;
-        let live = match target {
-            BarPopoverTarget::Settings(hash) => snap.bar_view(CanvasBarSlot::Settings)
-                .filter(|_| !snap.bar_presentation(CanvasBarSlot::Settings).is_some_and(|p| p.suppressed))
-                .and_then(|b| b.key.as_deref())
-                .is_some_and(|k| hash_key(k) == hash),
-            BarPopoverTarget::CommandGroup { context, group } => snap.bar_view(CanvasBarSlot::Command)
-                .filter(|_| !snap.bar_presentation(CanvasBarSlot::Command).is_some_and(|p| p.suppressed))
-                .is_some_and(|b| b.context == context && group.offered_in_panel(&snap.tool_panel)),
-        };
-        live.then(|| (self.bar_editor.generation(mount), target))
+        bar_editor_target_live(target, snap).then(|| (self.bar_editor.generation(mount), target))
+    }
+    pub(super) fn toggle_bar_drawer(&mut self, slot: CanvasBarSlot, snap: &layer_ui::UiSnapshot) -> bool {
+        let Some(bar) = snap.bar_view(slot).filter(|b| b.has_drawer()) else { return false };
+        let Some(tool_key) = bar.key.as_deref() else { return false };
+        let target = BarPopoverTarget::Drawer { slot, key: hash_key(tool_key), mode: bar.mode };
+        let same = self.bar_editor.open_key() == Some(target);
+        let _ = self.bar_editor.close();
+        if !same { self.bar_editor.open(target); }
+        true
     }
     pub(super) fn open_command_bar_editor(&mut self, context: layer_ui::CanvasBarContext, group: layer_ui::CanvasBarEditorGroup) -> bool {
         let target = BarPopoverTarget::CommandGroup { context, group };
@@ -345,7 +358,7 @@ impl ToolSettingsPanel {
                 || matches!(item.setting.as_ref().map(|s| s.face), None | Some(CanvasBarFace::Count | CanvasBarFace::ChoiceIcon | CanvasBarFace::ChoiceWord | CanvasBarFace::Checklist | CanvasBarFace::ColorSwatch | CanvasBarFace::GradientStrip | CanvasBarFace::CurvePlot | CanvasBarFace::Action))
                 || matches!(&item.option, ToolOption::Action { checkable: false, .. } | ToolOption::Gradient(_))
                 || matches!(&item.option, ToolOption::Property { control, .. } if matches!(control.kind, PropertyKind::Color { .. } | PropertyKind::Choice { .. } | PropertyKind::Curve | PropertyKind::Gradient));
-            let reset = (!excluded).then(|| item.setting_id().and_then(|id| ctx.snapshot.controls.resolve_settings_bar_reset(id))).flatten();
+            let reset = (!excluded).then(|| item.setting_id().and_then(|id| ctx.snapshot.controls.resolve_bar_reset(CanvasBarSlot::Settings, id))).flatten();
             ctx.with_bar_reset(reset, |ctx| self.paint_bar_entry(ctx, bar.context, slot, item));
         };
         for (idx, entry) in fit.items.iter().enumerate() {
@@ -359,9 +372,12 @@ impl ToolSettingsPanel {
             let state = ctx.interaction_for_part(&PanelPartKey::Local(SETTINGS_BAR_MORE_KEY), None);
             let mut draw = CanvasBarButtonDraw::bar("", Some("layer-more-symbolic"), true, hash_key((ctx.panel_mount, SETTINGS_BAR_MORE_KEY)));
             draw.selected = if !ctx.settings_bar_floating {
-                ctx.snapshot.active_phone_sheet == Some(layer_ui::PhoneSheetKind::SettingsBar)
+                ctx.snapshot.active_phone_sheet == Some(layer_ui::PhoneSheetKind::Bar { slot: CanvasBarSlot::Settings })
             } else {
-                bar.key.as_deref().is_some_and(|k| self.bar_editor.open_key() == Some(BarPopoverTarget::Settings(hash_key(k))))
+                bar.key.as_deref().is_some_and(|k| matches!(
+                    self.bar_editor.open_key(),
+                    Some(BarPopoverTarget::Drawer { slot: CanvasBarSlot::Settings, key, .. }) if key == hash_key(k)
+                ))
             };
             paint_canvas_bar_button(&mut ctx.paint, ctx.theme, more_r, draw, state);
             let label = ctx.snapshot.settings.localization.text(layer_ui::MessageId::TOOLBAR_MORE);
@@ -410,7 +426,8 @@ impl ToolSettingsPanel {
     }
 
     fn paint_settings_bar_popover(&self, ctx: &mut PanelContentContext<'_>, opener: Rect) {
-        let Some(bar) = ctx.snapshot.bar_view(CanvasBarSlot::Settings) else { return };
+        let slot = ctx.bar_editor_slot;
+        let Some(bar) = ctx.snapshot.bar_view(slot) else { return };
         let Some(tool_key) = bar.key.as_deref() else { return };
         let vp = ctx.usable_viewport;
         ctx.panel_clip = vp;
@@ -419,9 +436,9 @@ impl ToolSettingsPanel {
         let title = bar.label.as_deref().unwrap_or(fallback_title.as_ref());
         let reset_label = loc.text(layer_ui::MessageId::COMMON_RESET);
         let rows = applicable_bar_entries(bar);
-        let edit_brush = settings_bar_edit_brush(ctx.snapshot, tool_key);
+        let edit_brush = (slot == CanvasBarSlot::Settings).then(|| settings_bar_edit_brush(ctx.snapshot, tool_key)).flatten();
         let edit = edit_brush.map(|cmd| SettingsBarEditAction { icon: cmd.icon, label: &cmd.label, changed: cmd.changed });
-        let has_position = ctx.settings_bar_floating;
+        let has_position = slot == CanvasBarSlot::Settings && ctx.settings_bar_floating;
         let touch_targets = ctx.snapshot.settings.platform.touch_primary();
         let phone_sheet = ctx.phone_sheet;
         let mut sheet_prev_parent = None;
@@ -439,20 +456,26 @@ impl ToolSettingsPanel {
             let corner_r = sheet.sample.outer_radii.0[2].max(sheet.sample.outer_radii.0[3]);
             let margin = (sheet.sample.open_rect.max_y() - opener.max_y()).max(0.0);
             let bottom_extra = pad + settings_bar_phone_bottom_extra(&ctx.theme.metrics, corner_r, margin).max(sheet.sample.end_inset());
-            let options = settings_bar_popover_options(ctx.snapshot, bar, false, edit, bottom_extra);
+            let options = settings_bar_popover_options(ctx.snapshot, slot, bar, false, edit, bottom_extra);
             let popup = SettingsBarPopover::paint_in(
                 &mut ctx.paint, ctx.theme, opener, pad, pad, [pad, 0.0], title, &reset_label, rows.len(), options,
             );
             ctx.panel_clip = opener;
             popup
         } else {
-            let options = settings_bar_popover_options(ctx.snapshot, bar, has_position, edit, 0.0);
+            let mut options = settings_bar_popover_options(ctx.snapshot, slot, bar, has_position, edit, 0.0);
+            options.keep_clear = bar.mode.is_keep_clear().then(|| ctx.settings_bar_area.unwrap_or(vp));
             let popup = SettingsBarPopover::paint(
                 &mut ctx.paint, ctx.theme, opener, vp, title, &reset_label, rows.len(), options,
             );
             ctx.panel_clip = popup.outline.bounds();
+            ctx.output.settings_bar_popover = Some(popup.outline.bounds());
             if let Some(generation) = ctx.bar_editor_generation {
-                ctx.bind_popover(popup.outline, opener, generation, BAR_EDITOR_SURFACE_KEY, true);
+                if bar.mode.blocks_canvas() {
+                    ctx.bind_popover(popup.outline, opener, generation, BAR_EDITOR_SURFACE_KEY, true);
+                } else {
+                    ctx.bind_popover_surface(popup.outline, BAR_EDITOR_SURFACE_KEY);
+                }
             }
             popup
         };
@@ -484,23 +507,22 @@ impl ToolSettingsPanel {
                 let row_id = hash_key(entry.id.as_str());
                 let icon = item.icon;
                 let label = bar_item_name(item);
-                let mut row = popup.row(ctx.theme, vis_idx, icon.is_some());
-                let label_span = Rect { width: row.control.x - row.label.x, ..row.label };
-                if entry.reset.is_some() { row.label.width = (row.label.width - reset_dot_reserve(ctx.theme)).max(0.0); }
+                let row = popup.row(ctx.theme, vis_idx, icon.is_some(), entry.reset.is_some());
                 let eye_key = hash_key(("settings-bar-eye", entry.id.as_str()));
                 let eye_state = ctx.action_state(eye_key, true);
-                paint_eye_toggle(&mut ctx.paint, ctx.theme, row.eye, entry.visible, true, eye_state);
+                SettingsBarPopover::paint_row_decoration(&mut ctx.paint, ctx.theme, &row, SettingsBarRowDecoration {
+                    icon, label, visible: entry.visible, dragged: drag_id == Some(row_id), enabled: item.is_enabled(), eye_state,
+                });
                 let eye_author = format!("settings-bar-eye-{}", entry.id);
                 super::bind_panel_button(
                     ctx, row.eye, eye_key, None, label,
                     super::PanelButtonOptions { role: accesskit::Role::Switch, toggled: Some(entry.visible), icon_only: true, author_id: Some(&eye_author), ..Default::default() },
                 );
-                SettingsBarPopover::paint_row_meta(&mut ctx.paint, ctx.theme, &row, icon, label, entry.visible, drag_id == Some(row_id));
                 let reset_dot = entry.reset.as_ref().map(|reset| {
                     let after = label_end(ctx, row.label, label);
-                    paint_reset_dot(ctx, label_span, after, reset, hash_key(("settings-bar-setting-reset", entry.id.as_str())), true)
+                    paint_reset_dot(ctx, row.label_span, after, reset, hash_key(("settings-bar-setting-reset", entry.id.as_str())), true)
                 });
-                let row_reset = ctx.snapshot.controls.resolve_settings_bar_reset(&entry.id);
+                let row_reset = ctx.snapshot.controls.resolve_bar_reset(slot, &entry.id);
                 if let Some(binding) = row_reset {
                     let (left, right) = (if icon.is_some() { row.icon.x } else { row.label.x }, reset_dot.map_or(row.control.x, |d| d.x));
                     if right > left {
@@ -516,8 +538,23 @@ impl ToolSettingsPanel {
                         enabled, role: accesskit::Role::CheckBox, toggled: Some(on), author_id: Some(&author), ..Default::default()
                     });
                 };
+                let paint_dropdown = |ctx: &mut PanelContentContext<'_>, d: &layer_ui::CanvasBarDropdown<'_>| {
+                    let key = hash_key(("settings-bar-popover-menu", entry.id.as_str()));
+                    let (state, enabled) = Self::bind_published_bar_menu(ctx, row.control, key, bar.context, d, &author, false);
+                    let both = item.both_choices(loc);
+                    ctx.with_inventory(|p, t, rec| {
+                        paint_panel_menu(p, t, layer_ui_kit::CapyMenuButton::ChoiceField, row.control, None, both.as_deref().unwrap_or(d.caption), state.with(Interaction::DISABLED, !enabled), rec);
+                    });
+                };
                 let face = item.setting.as_ref().map(|s| s.face);
-                if let Some((choice, reason, checkable)) = single_bar_action(face, &item.option) {
+                if item.menu.is_some() && let Some(d) = item.dropdown_in(true) {
+                    paint_dropdown(ctx, &d);
+                } else if let ToolOption::Button { item: choice, .. } = &item.option
+                    && face == Some(CanvasBarFace::ChoiceWord)
+                {
+                    let key = hash_key(("settings-bar-popover-action", entry.id.as_str()));
+                    super::properties::paint_choice_button(ctx, row.control, key, (&choice.label, label), choice.action.clone(), choice.enabled, Some(&author));
+                } else if let Some((choice, reason, checkable)) = single_bar_action(face, &item.option) {
                     let tip = reason.unwrap_or(choice.label());
                     if checkable {
                         ctx.with_bar_reset(row_reset, |ctx| paint_check(ctx, hash_key(("settings-bar-popover-check", entry.id.as_str())), choice.selected(), choice.enabled(), choice_action(choice), tip));
@@ -536,9 +573,7 @@ impl ToolSettingsPanel {
                         ToolOption::Numeric(s) => { ctx.with_bar_reset(row_reset, |ctx| self.controls.paint_field(ctx, None, full_idx, row.control, ToolField::Number(s, ToolNumberStyle::Inline, None), None)); }
                         ToolOption::Range { label, bounds: [lo, hi], .. } => { ctx.with_bar_reset(row_reset, |ctx| self.controls.paint_field(ctx, None, full_idx, row.control, ToolField::Range(label, [lo, hi], false), None)); }
                         ToolOption::Gradient(c) => self.gradient.paint_strip(ctx, GradientBarGeometry::inset(row.control), c, !c.disabled),
-                        ToolOption::Property { layer, epoch, trial_serial, control, .. }
-                            if !(matches!(control.kind, PropertyKind::Choice { .. }) && control.paper.is_none()) =>
-                        {
+                        ToolOption::Property { layer, epoch, trial_serial, control, .. } if !control.is_choice_menu() => {
                             let prop = super::properties::PropertyBinding { layer: *layer, epoch: *epoch, trial_serial: *trial_serial, control, enabled: !control.disabled };
                             match &control.kind {
                                 PropertyKind::Number { numeric } => { ctx.with_bar_reset(row_reset, |ctx| self.controls.paint_number(ctx, row.control, prop.number(numeric, &control.label, ToolNumberStyle::Inline, false))); }
@@ -546,23 +581,11 @@ impl ToolSettingsPanel {
                                     let (on, action) = prop.toggle();
                                     ctx.with_bar_reset(row_reset, |ctx| paint_check(ctx, hash_key(("settings-bar-popover-prop-toggle", *layer, control.key.as_str())), on, prop.enabled, action, &control.label));
                                 }
-                                PropertyKind::Choice { options } => {
-                                    let (chosen, action) = prop.picker(options);
-                                    let key = hash_key(("settings-bar-popover-paper", *layer, control.key.as_str()));
-                                    let state = ctx.action_state(key, prop.enabled);
-                                    ctx.with_inventory(|p, t, rec| {
-                                        paint_panel_menu(p, t, layer_ui_kit::CapyMenuButton::ChoiceField, row.control, None, chosen, state.with(Interaction::DISABLED, !prop.enabled), rec);
-                                    });
-                                    super::bind_panel_button(ctx, row.control, key, action, &control.label,
-                                        super::PanelButtonOptions { enabled: prop.enabled, author_id: Some(&author), ..Default::default() });
+                                PropertyKind::Choice { .. } => {
+                                    prop.paint_button(ctx, row.control, hash_key(("settings-bar-popover-paper", *layer, control.key.as_str())), None, Some(&author));
                                 }
                                 PropertyKind::Color { .. } => {
-                                    let (color, enabled, action) = prop.color(ctx);
-                                    let key = hash_key(("settings-bar-popover-prop-color", *layer, control.key.as_str()));
-                                    let box_r = row.square_control();
-                                    ctx.color_swatch(box_r, color, key, enabled, &control.label);
-                                    super::bind_panel_button(ctx, box_r, key, action, &control.label,
-                                        super::PanelButtonOptions { enabled, author_id: Some(&author), ..Default::default() });
+                                    prop.paint_color(ctx, row.square_control(), hash_key(("settings-bar-popover-prop-color", *layer, control.key.as_str())), Some(&author));
                                 }
                                 PropertyKind::Curve => {
                                     let key = hash_key(("settings-bar-popover-curve-reset", *layer, control.key.as_str()));
@@ -575,24 +598,22 @@ impl ToolSettingsPanel {
                                         super::PanelIcon::Standard("layer-reset-symbolic"),
                                     );
                                 }
-                                PropertyKind::Gradient | PropertyKind::Action { .. } => {}
+                                PropertyKind::Action { .. } => {
+                                    let rect = if item.icon.is_some() { row.square_control() } else { row.control };
+                                    prop.paint_button(ctx, rect, hash_key(("settings-bar-popover-prop-action", *layer, control.key.as_str())), item.icon, Some(&author));
+                                }
+                                PropertyKind::Gradient => {}
                             }
                         }
                         ToolOption::Levels(model) => {
                             ctx.text(row.control, &model.summary(), TextRole::CaptionSecondary, TextAlign::End);
                         }
-                        ToolOption::Choice { .. } | ToolOption::Checklist { .. } | ToolOption::Property { .. } => if let Some(d) = item.dropdown_in(true) {
-                            let key = hash_key(("settings-bar-popover-menu", entry.id.as_str()));
-                            let (state, enabled) = Self::bind_published_bar_menu(ctx, row.control, key, bar.context, &d, &author, false);
-                            let both = item.both_choices(loc);
-                            ctx.with_inventory(|p, t, rec| {
-                                paint_panel_menu(p, t, layer_ui_kit::CapyMenuButton::ChoiceField, row.control, None, both.as_deref().unwrap_or(d.caption), state.with(Interaction::DISABLED, !enabled), rec);
-                            });
-                        },
+                        ToolOption::Choice { .. } | ToolOption::Checklist { .. } | ToolOption::Property { .. } => {
+                            if let Some(d) = item.dropdown_in(true) { paint_dropdown(ctx, &d); }
+                        }
                         ToolOption::Action { .. } | ToolOption::Button { .. } => unreachable!(),
                     }
                 }
-                paint_reorder_grip(&mut ctx.paint, ctx.theme, row.grip);
                 let grip_node = ctx.scoped_node(accesskit::NodeId(hash_key(("settings-bar-grip", entry.id.as_str()))));
                 let part = PanelPart::BarReorderGrip {
                     id: row_id,
@@ -688,11 +709,7 @@ impl ToolSettingsPanel {
             && let Some((vis_idx, &(_, _, item))) = rows.iter().enumerate().find(|(_, (_, e, _))| hash_key(e.id.as_str()) == *source_id)
         {
             let state = drag.state();
-            let label = bar_item_name(item);
-            let scroll_y = self.scroll.offset_y();
-            let insert_y = (popup.list.y + state.to as f32 * popup.pitch - scroll_y).clamp(popup.list.y, popup.list.max_y());
-            let ghost = popup.row(ctx.theme, vis_idx, false).row.translate(state.offset[0], state.offset[1] - scroll_y);
-            paint_reorder_feedback(&mut ctx.paint, ctx.theme, popup.list, insert_y, ghost, label);
+            popup.paint_drag_feedback(&mut ctx.paint, ctx.theme, vis_idx, state.to, state.offset, self.scroll.offset_y(), bar_item_name(item));
         }
         if let Some(sheet) = phone_sheet
             && let Some((bar, footer)) = sheet.filter_footer
@@ -746,6 +763,10 @@ impl ToolSettingsPanel {
                 let arrow_author = format!("settings-bar-{entry_id}-menu");
                 paint_split_button(ctx, (slot_rect, key), (choice_action(choice), checkable), (tip, Some(&author)),
                     SplitButtonLook::Bar(draw), SplitMenuSpec::Published { context, dropdown, author: &arrow_author });
+            } else if face == Some(CanvasBarFace::ChoiceWord) {
+                paint_bar_button(ctx, tile(draw.icon_only), key, draw, choice_action(choice), tip, super::PanelButtonOptions {
+                    has_popup: true, author_id: Some(&author), ..Default::default()
+                });
             } else {
                 paint_bar_slot_button(ctx, slot_rect, key, draw, checkable, choice_action(choice), tip, Some(&author));
             }
@@ -805,9 +826,7 @@ impl ToolSettingsPanel {
                     }
                 }
             }
-            (_, ToolOption::Property { layer, epoch, trial_serial, curve_white, control })
-                if !(matches!(control.kind, PropertyKind::Choice { .. }) && control.paper.is_none()) =>
-            {
+            (_, ToolOption::Property { layer, epoch, trial_serial, curve_white, control }) if !control.is_choice_menu() => {
                 let prop = super::properties::PropertyBinding { layer: *layer, epoch: *epoch, trial_serial: *trial_serial, control, enabled: !control.disabled };
                 match &control.kind {
                     PropertyKind::Number { numeric } => {
@@ -832,20 +851,21 @@ impl ToolSettingsPanel {
                         super::bind_panel_button(ctx, slot_rect, key, action, &control.label,
                             super::PanelButtonOptions { enabled, icon_only: true, author_id: Some(&author), ..Default::default() });
                     }
-                    PropertyKind::Choice { options } => {
-                        let (chosen, action) = prop.picker(options);
-                        let key = hash_key(("settings-bar-paper", *layer, control.key.as_str()));
-                        let author = format!("settings-bar-{entry_id}");
-                        let rect = tile(false);
-                        let draw = CanvasBarButtonDraw { enabled: prop.enabled, has_menu: true, ..CanvasBarButtonDraw::bar(chosen, None, false, hash_key((ctx.panel_mount, key))) };
-                        paint_bar_button(ctx, rect, key, draw, action, &control.label,
-                            super::PanelButtonOptions { has_popup: true, author_id: Some(&author), ..Default::default() });
+                    PropertyKind::Choice { .. } | PropertyKind::Action { .. } => {
+                        if let Some((caption, action, has_menu)) = prop.button() {
+                            let tag = if has_menu { "settings-bar-paper" } else { "settings-bar-prop-action" };
+                            let key = hash_key((tag, *layer, control.key.as_str()));
+                            let author = format!("settings-bar-{entry_id}");
+                            let draw = CanvasBarButtonDraw { enabled: prop.enabled, has_menu, ..CanvasBarButtonDraw::bar(caption, None, false, hash_key((ctx.panel_mount, key))) };
+                            paint_bar_button(ctx, tile(false), key, draw, action, &control.label,
+                                super::PanelButtonOptions { has_popup: has_menu, author_id: Some(&author), ..Default::default() });
+                        }
                     }
                     PropertyKind::Curve => {
                         let node = ctx.scoped_node(accesskit::NodeId(hash_key(("settings-bar-curve", *layer, control.key.as_str()))));
                         prop.paint_curve(ctx, slot_rect, *curve_white, node, format!("settings-bar-{entry_id}"));
                     }
-                    PropertyKind::Gradient | PropertyKind::Action { .. } => {}
+                    PropertyKind::Gradient => {}
                 }
             }
             (_, ToolOption::Levels(model)) => {
@@ -890,11 +910,12 @@ impl ToolSettingsPanel {
         }
     }
 
-    pub(super) fn popover_opener(&self, mount: ctk::MountId, primary: bool) -> Option<accesskit::NodeId> {
+    pub(super) fn popover_opener(&self, mount: ctk::MountId, primary: bool, snap: Option<&layer_ui::UiSnapshot>, blocking_only: bool) -> Option<accesskit::NodeId> {
         let key = match self.dynamics.open_key() {
             Some(id) => PanelPartKey::Local(hash_key(("tool-setting-inputs", SliderId::ToolSetting(id)))),
-            None => match self.bar_editor.open_key()? {
-                BarPopoverTarget::Settings(_) => PanelPartKey::Local(SETTINGS_BAR_MORE_KEY),
+            None => match self.bar_editor.open_key().filter(|t| !blocking_only || (t.blocks_canvas() && snap.is_none_or(|s| bar_editor_target_live(*t, s))))? {
+                BarPopoverTarget::Drawer { slot: CanvasBarSlot::Settings, .. } => PanelPartKey::Local(SETTINGS_BAR_MORE_KEY),
+                BarPopoverTarget::Drawer { slot: CanvasBarSlot::Command, .. } => return crate::overlays::canvas_bar_more_node(snap?.bar_view(CanvasBarSlot::Command)?.context),
                 BarPopoverTarget::CommandGroup { context, .. } => return crate::overlays::canvas_bar_more_node(context),
             },
         };
@@ -1019,12 +1040,14 @@ impl PanelModule for ToolSettingsPanel {
     fn event(&mut self, event: PanelEvent<'_, '_>) -> Update<AppIntent> {
         if let PanelEvent::Reconcile { snapshot, .. } = &event {
             if self.slot.is_settings_bar() {
-                let settings_bar = snapshot.bar_view(CanvasBarSlot::Settings)
-                    .filter(|_| !snapshot.bar_presentation(CanvasBarSlot::Settings).is_some_and(|p| p.suppressed));
-                let command_bar = snapshot.bar_view(CanvasBarSlot::Command)
-                    .filter(|_| !snapshot.bar_presentation(CanvasBarSlot::Command).is_some_and(|p| p.suppressed));
+                let live_bar = |slot: CanvasBarSlot| snapshot.bar_view(slot)
+                    .filter(|b| b.mode.is_keep_clear() || !snapshot.bar_presentation(slot).is_some_and(|p| p.suppressed));
+                let settings_bar = live_bar(CanvasBarSlot::Settings);
+                let command_bar = live_bar(CanvasBarSlot::Command);
                 let next = match self.bar_editor.open_key() {
-                    Some(BarPopoverTarget::CommandGroup { .. }) => command_bar.map(|b| b.context),
+                    Some(target) if target.slot() == CanvasBarSlot::Command => command_bar.map(|b| b.context),
+                    None if self.slot == crate::hit::PanelSlot::SettingsBarPopover
+                        && snapshot.active_phone_sheet == Some(layer_ui::PhoneSheetKind::Bar { slot: CanvasBarSlot::Command }) => command_bar.map(|b| b.context),
                     _ => settings_bar.map(|b| b.context).or_else(|| command_bar.map(|b| b.context)),
                 };
                 if self.bar_context != next {
@@ -1033,17 +1056,11 @@ impl PanelModule for ToolSettingsPanel {
                     }
                     self.bar_context = next;
                 }
-                if self.slot == crate::hit::PanelSlot::SettingsBar {
-                    let close = crate::overlays::modal_open(snapshot) || match self.bar_editor.open_key() {
-                        Some(BarPopoverTarget::Settings(hash)) => settings_bar.and_then(|b| b.key.as_deref()).map(hash_key) != Some(hash),
-                        Some(BarPopoverTarget::CommandGroup { context, group }) => {
-                            !command_bar.is_some_and(|b| b.context == context && group.offered_in_panel(&snapshot.tool_panel))
-                        }
-                        None => false,
-                    };
-                    if close {
-                        let _ = self.bar_editor.close();
-                    }
+                if self.slot == crate::hit::PanelSlot::SettingsBar
+                    && let Some(target) = self.bar_editor.open_key()
+                    && (crate::overlays::modal_open(snapshot) || !bar_editor_target_live(target, snapshot))
+                {
+                    let _ = self.bar_editor.close();
                 }
             }
             if self.dynamics.open_key().is_some_and(|id|
@@ -1062,19 +1079,12 @@ impl PanelModule for ToolSettingsPanel {
                     Some(OrderedListStep::Dropped { from, to }) => {
                         self.bar_drag = None;
                         self.controls.revision = self.controls.revision.wrapping_add(1);
-                        if to != from && to != from + 1
-                            && let Some(bar) = ctx.snapshot.and_then(|s| s.bar_view(CanvasBarSlot::Settings))
-                        {
+                        if let Some(bar) = ctx.bar_slot.and_then(|slot| ctx.snapshot?.bar_view(slot)) {
                             let rows = applicable_bar_entries(bar);
-                            if rows.get(from).is_some_and(|(_, e, _)| hash_key(e.id.as_str()) == source_id) {
-                                let dest_vis = ctk::reorder_index(from, to, rows.len());
-                                let (from_full, target_full) = (rows[from].0, rows[dest_vis].0);
-                                if let Some(action) = set_bar_entries(bar, |entries| {
-                                    let moved = entries.remove(from_full);
-                                    entries.insert(target_full, moved);
-                                }) {
-                                    update.push_intent(AppIntent::from(action));
-                                }
+                            if rows.get(from).is_some_and(|(_, e, _)| hash_key(e.id.as_str()) == source_id)
+                                && let Some(action) = bar.move_entry(from, ctk::reorder_index(from, to, rows.len()))
+                            {
+                                update.push_intent(AppIntent::from(action));
                             }
                         }
                     }
@@ -1116,25 +1126,10 @@ impl PanelModule for ToolSettingsPanel {
             let _ = self.bar_editor.close();
         }
         if let PanelEvent::Activate { part: PanelPart::LocalButton { key }, ctx, .. } = &event {
-            if *key == SETTINGS_BAR_MORE_KEY && let Some(snap) = ctx.snapshot
-                && let Some(bar) = snap.bar_view(CanvasBarSlot::Settings)
-                && let Some(tool_key) = bar.key.as_deref() {
-                if ctx.phone_active {
-                    let _ = self.bar_editor.close();
-                    return Update::intent(AppIntent::from(UiAction::Phone {
-                        action: layer_ui::PhoneAction::SettingsBar {
-                            context: Some(bar.context),
-                            sheet: Some(snap.layout.phone.sheet_serial),
-                        },
-                    })).with_rebuild();
-                }
-                let target = BarPopoverTarget::Settings(hash_key(tool_key));
-                let same = self.bar_editor.open_key() == Some(target);
-                let _ = self.bar_editor.close();
-                if !same { self.bar_editor.open(target); }
-                return Update::consumed().with_rebuild();
+            if *key == SETTINGS_BAR_MORE_KEY {
+                return Update::intent(AppIntent::ToggleBarDrawer { slot: CanvasBarSlot::Settings });
             }
-            if let Some(bar) = ctx.snapshot.and_then(|s| s.bar_view(CanvasBarSlot::Settings))
+            if let Some(bar) = ctx.bar_slot.and_then(|slot| ctx.snapshot?.bar_view(slot))
                 && let Some((full_idx, _, _)) = applicable_bar_entries(bar).into_iter()
                     .find(|(_, e, _)| hash_key(("settings-bar-eye", e.id.as_str())) == *key)
             {
@@ -1156,7 +1151,7 @@ impl PanelModule for ToolSettingsPanel {
             && !key.modifiers.primary()
             && matches!(key.keysym, ctk::text_edit::KEYSYM_UP | ctk::text_edit::KEYSYM_DOWN)
             && let Some(PanelPart::BarReorderGrip { id, .. }) = ctx.parts.panel_for_mount(ctx.panel_mount, *hit)
-            && let Some(bar) = ctx.snapshot.and_then(|s| s.bar_view(CanvasBarSlot::Settings))
+            && let Some(bar) = ctx.bar_slot.and_then(|slot| ctx.snapshot?.bar_view(slot))
         {
             let delta = if key.keysym == ctk::text_edit::KEYSYM_UP { -1 } else { 1 };
             return match step_bar_entry(bar, id, delta) {
@@ -2828,7 +2823,7 @@ mod tests {
             sync_sketch(&mut s, &mut host, &mut snap, &mut rev, viewport, actions);
             let bar = snap.bar_view(CanvasBarSlot::Settings).unwrap_or_else(|| panic!("{key}: no bar"));
             assert!(bar.key.as_deref().is_some_and(|shown| shown == key || key.ends_with('/') && shown.starts_with(key)), "{key}: {:?}", bar.key);
-            let hides = !bar.is_trial();
+            let hides = bar.mode.has_bar_toggle();
             let (_, more) = a11y_bounds(&mut host, "settings-bar-more").unwrap_or_else(|| panic!("{key}: no menu"));
             assert!(click_center(&mut host, more, 100).needs_rebuild, "{key}");
             let _ = host.build_scene(viewport, 1.0, Some(true), rev + 1);
@@ -3547,6 +3542,271 @@ mod tests {
         )), "Up moves a11y-focused Close gaps above Selection source: {gaps_actions:?}");
         sync_sketch(&mut s, &mut host, &mut snap, &mut rev, viewport, gaps_actions);
         assert_eq!(host.focused_a11y_node(), Some(gaps_node), "focus stays on Close gaps grip after Up");
+    }
+
+    #[test]
+    fn settings_bar_move_entry_agrees_across_drag_keys_and_screen_reader() {
+        let viewport = [1280.0, 800.0];
+        let extract_entries = |actions: Vec<UiAction>| -> Vec<BarEntry> {
+            actions.into_iter().find_map(|a| match a {
+                UiAction::Customize { action: CustomizationAction::SetBarSettings { key, entries } } if key == "fill" => Some(entries),
+                _ => None,
+            }).expect("SetBarSettings for fill")
+        };
+
+        let run_move = |mode: &str, down: bool| -> Vec<BarEntry> {
+            let (mut s, mut host, mut snap, mut rev) = sketch_host(viewport);
+            sync_sketch(&mut s, &mut host, &mut snap, &mut rev, viewport, [UiAction::Invoke { command: CommandId::Fill }]);
+            let bar = snap.bar_view(CanvasBarSlot::Settings).expect("fill bar");
+            assert!(bar.entries.iter().find(|e| e.id == "edge_offset").unwrap().item.is_none(), "edge_offset starts unavailable");
+            let (_, more_rect) = a11y_bounds(&mut host, "settings-bar-more").expect("more button");
+            let _ = click_center(&mut host, more_rect, 100);
+            rev += 1;
+            let _ = host.build_scene(viewport, 1.0, Some(true), rev);
+
+            let (src_id, dst_id) = if down {
+                ("settings-bar-grip-region-edges", "settings-bar-grip-smooth_region_edges")
+            } else {
+                ("settings-bar-grip-smooth_region_edges", "settings-bar-grip-region-edges")
+            };
+            let (src_node, src_rect) = a11y_bounds(&mut host, src_id).expect("source grip");
+            let (_, dst_rect) = a11y_bounds(&mut host, dst_id).expect("dest grip");
+            let actions: Vec<_> = match mode {
+                "drag" => {
+                    let target_y = if down { dst_rect.max_y() + 8.0 } else { dst_rect.y - 8.0 };
+                    let _ = host.dispatch_pointer(PointerEvent::mouse(MouseButton::Primary, PointerPhase::Down, [src_rect.x + 4.0, src_rect.y + 4.0], viewport, 200));
+                    let _ = host.dispatch_pointer(PointerEvent::mouse(MouseButton::Primary, PointerPhase::Move, [src_rect.x + 4.0, target_y], viewport, 220));
+                    host.dispatch_pointer(PointerEvent::mouse(MouseButton::Primary, PointerPhase::Up, [src_rect.x + 4.0, target_y], viewport, 240)).into_ui_actions().collect()
+                }
+                "key" => {
+                    let _ = click_center(&mut host, src_rect, 200);
+                    assert_eq!(host.focused_a11y_node(), Some(src_node));
+                    let sym = if down { ctk::text_edit::KEYSYM_DOWN } else { ctk::text_edit::KEYSYM_UP };
+                    host.key_event(&key_press(sym, ""), 220).into_ui_actions().collect()
+                }
+                "a11y" => {
+                    let act = if down { BAR_A11Y_MOVE_DOWN } else { BAR_A11Y_MOVE_UP };
+                    host.apply_accessibility_action(accesskit::ActionRequest {
+                        action: accesskit::Action::CustomAction,
+                        target_tree: accesskit::TreeId::ROOT,
+                        target_node: src_node,
+                        data: Some(accesskit::ActionData::CustomAction(act)),
+                    }, 220).into_ui_actions().collect()
+                }
+                _ => unreachable!(),
+            };
+            let saved = extract_entries(actions.clone());
+            sync_sketch(&mut s, &mut host, &mut snap, &mut rev, viewport, actions);
+            if mode != "drag" {
+                assert_eq!(host.focused_a11y_node(), Some(src_node), "{mode} keeps focus on moved grip");
+            }
+            if down {
+                sync_sketch(&mut s, &mut host, &mut snap, &mut rev, viewport, [UiAction::Invoke { command: CommandId::EdgesGrowShrink }]);
+                let ids: Vec<_> = snap.bar_view(CanvasBarSlot::Settings).unwrap().entries.iter().map(|e| e.id.as_str()).collect();
+                let pos = |id: &str| ids.iter().position(|&x| x == id).unwrap();
+                assert!(pos("edge_offset") < pos("smooth_region_edges") && pos("smooth_region_edges") < pos("region-edges"), "{mode}: {ids:?}");
+            }
+            saved
+        };
+
+        let (drag_down, key_down, a11y_down) = (run_move("drag", true), run_move("key", true), run_move("a11y", true));
+        assert_eq!(drag_down, key_down, "drag and keyboard down must save the same order");
+        assert_eq!(key_down, a11y_down, "keyboard and screen reader down must save the same order");
+
+        let (drag_up, key_up, a11y_up) = (run_move("drag", false), run_move("key", false), run_move("a11y", false));
+        assert_eq!(drag_up, key_up, "drag and keyboard up must save the same order");
+        assert_eq!(key_up, a11y_up, "keyboard and screen reader up must save the same order");
+        let pos_up = |id: &str| drag_up.iter().position(|e| e.id == id).unwrap();
+        assert!(pos_up("smooth_region_edges") < pos_up("region-edges") && pos_up("region-edges") < pos_up("edge_offset"));
+    }
+
+    #[test]
+    fn shared_property_controls_agree_across_panel_drawer_and_tile_and_show_action_names_once() {
+        let viewport = [1440.0, 2200.0];
+        let (mut s, mut host, mut snap, mut rev) = sketch_host(viewport);
+        const MENU_FONT: &[u8] = include_bytes!("../../../layer-ui-kit/fonts/noto-sans-cjk/NotoSansCJK-VF-Subset.otf");
+        let fonts = Arc::new(layer_ui::font_files::LibraryFonts::new(MENU_FONT));
+        let layout: Arc<dyn layer_ui::TextLayout> = Arc::new(layer_ui::Typesetter::new(fonts.clone()));
+        s.install_text_layout(&layout);
+        s.dispatch(UiAction::Customize { action: CustomizationAction::SetPanelVisible { panel: Panel::Properties, visible: true } }).unwrap();
+        if let Some(group) = s.state().workspace.layout.panel_group(Panel::Properties) {
+            s.dispatch(UiAction::SelectPanelTab { group, panel: Panel::Properties }).unwrap();
+        }
+        let drain_sync = |s: &mut UiSession<TestRenderer>, host: &mut WorkspaceHost, snap: &mut Arc<UiSnapshot>, rev: &mut u64, actions: Vec<UiAction>| {
+            for action in actions {
+                s.dispatch(action).unwrap();
+            }
+            while let Some(job) = s.take_text_layout() {
+                let _ = s.finish_text_layout(job.run());
+                let mut loaded = false;
+                while let Some(file) = fonts.next_file() {
+                    if let layer_ui::font_files::FontPlace::Packaged(name) = file.place.clone() {
+                        let path = format!("{}/../../assets/{}", env!("CARGO_MANIFEST_DIR"), name.replace("fonts/", "fonts/library/"));
+                        fonts.arrived(file, std::fs::read(path).ok().and_then(|b| layer_ui::font_files::unpack_font(b).ok()).map(Into::into));
+                        loaded = true;
+                    }
+                }
+                if loaded {
+                    s.fonts_arrived();
+                }
+            }
+            *rev += 1;
+            *snap = Arc::new(snapshot_of(s));
+            sync_sketch(s, host, snap, rev, viewport, []);
+        };
+        let click_at = |host: &mut WorkspaceHost, rect: Rect, t: u64| {
+            let pos = [rect.x + rect.width * 0.5, rect.y + rect.height * 0.5];
+            let _ = host.dispatch_pointer(PointerEvent::mouse(MouseButton::Primary, PointerPhase::Down, pos, viewport, t));
+            host.dispatch_pointer(PointerEvent::mouse(MouseButton::Primary, PointerPhase::Up, pos, viewport, t + 1))
+        };
+        let a11y_info = |host: &mut WorkspaceHost, author: &str| -> (Option<Rect>, String, bool, Option<accesskit::HasPopup>) {
+            let tree = host.build_accessibility_tree();
+            let (_, node) = tree.nodes.iter().find(|(_, n)| n.author_id() == Some(author))
+                .unwrap_or_else(|| panic!("missing a11y node '{author}'"));
+            let r = node.bounds().map(|b| Rect::new(b.x0 as f32, b.y0 as f32, (b.x1 - b.x0) as f32, (b.y1 - b.y0) as f32));
+            (r, node.label().unwrap_or("").to_owned(), !node.is_disabled(), node.has_popup())
+        };
+        let open_more = |host: &mut WorkspaceHost, rev: &mut u64, t: u64| {
+            let (_, more_r) = a11y_bounds(host, "settings-bar-more").expect("more button");
+            let _ = click_at(host, more_r, t);
+            *rev += 1;
+            host.build_scene(viewport, 1.0, Some(true), *rev)
+        };
+
+        drain_sync(&mut s, &mut host, &mut snap, &mut rev, vec![
+            UiAction::Text { action: layer_ui::TextAction::New },
+            UiAction::Text { action: layer_ui::TextAction::Paste { text: "東京".into() } },
+        ]);
+        let mut entries: Vec<_> = snap.bar_view(CanvasBarSlot::Settings).unwrap().entries.iter()
+            .map(|e| BarEntry { id: e.id.clone(), visible: e.visible }).collect();
+        let top_ids = ["text-font", "text_reading", "text_letter_send_back", "text_letter_bring_forward", "text_letter_reset"];
+        for (dest, id) in top_ids.iter().enumerate() {
+            let idx = entries.iter().position(|e| e.id == *id).unwrap_or_else(|| panic!("missing '{id}'"));
+            let mut moved = entries.remove(idx);
+            moved.visible = true;
+            entries.insert(dest, moved);
+        }
+        drain_sync(&mut s, &mut host, &mut snap, &mut rev, vec![
+            UiAction::Customize { action: CustomizationAction::SetBarSettings { key: "text".into(), entries } },
+        ]);
+        let _ = open_more(&mut host, &mut rev, 100);
+
+        fn unwrap_action(a: &UiAction) -> &UiAction {
+            match a {
+                UiAction::Control { input: layer_ui::ControlInput::Activate { action, .. } } => action.as_ref(),
+                other => other,
+            }
+        }
+        let close_more = |host: &mut WorkspaceHost, rev: &mut u64, t: u64| {
+            let _ = host.key_event(&key_press(KEYSYM_ESCAPE, ""), t);
+            *rev += 1;
+            host.build_scene(viewport, 1.0, Some(true), *rev);
+        };
+
+        for (panel_id, drawer_id, tile_id) in [
+            ("property-text_font", "settings-bar-popover-text-font", "settings-bar-text-font"),
+        ] {
+            let (pr, _, pe, pp) = a11y_info(&mut host, panel_id);
+            let (dr, _, de, dp) = a11y_info(&mut host, drawer_id);
+            let (tr, _, te, tp) = a11y_info(&mut host, tile_id);
+            assert!(pe && de && te);
+            assert_eq!((pp, dp, tp), (Some(accesskit::HasPopup::Menu), Some(accesskit::HasPopup::Menu), Some(accesskit::HasPopup::Menu)));
+            for (where_name, rect, tick) in [("panel", pr.unwrap(), 110), ("drawer", dr.unwrap(), 120), ("tile", tr.unwrap(), 130)] {
+                let acts: Vec<_> = click_at(&mut host, rect, tick).into_ui_actions().collect();
+                assert!(acts.iter().map(unwrap_action).any(|a| matches!(a, UiAction::Text { action: layer_ui::TextAction::Fonts { .. } })), "{where_name} font opens picker: {acts:?}");
+            }
+        }
+        for key in ["text_letter_send_back", "text_letter_bring_forward", "text_letter_reset"] {
+            let (_, _, pe, _) = a11y_info(&mut host, &format!("property-{key}"));
+            let (_, _, de, _) = a11y_info(&mut host, &format!("settings-bar-popover-{key}"));
+            let (_, _, te, _) = a11y_info(&mut host, &format!("settings-bar-{key}"));
+            assert!(!pe && !de && !te, "{key} disabled before letter shift across panel/drawer/tile");
+        }
+
+        let layer = s.state().layer_properties.layer.expect("text layer");
+        drain_sync(&mut s, &mut host, &mut snap, &mut rev, vec![
+            UiAction::Text { action: layer_ui::TextAction::SelectAll },
+            UiAction::Effect { action: EffectAction::Set { layer, key: "text_letter_rotation".into(), value: layer_core::EffectValue::Number(15.0) } },
+        ]);
+        rev += 1;
+        let built = host.build_scene(viewport, 1.0, Some(true), rev);
+        let popover_bounds = host.latest_layout().settings_bar_popover.expect("open text drawer bounds");
+        let drawer_texts: Vec<String> = built.scene.display_list.commands.iter().filter_map(|cmd| {
+            let ctk_scene::DrawCmd::TextRun(run) = cmd else { return None };
+            let wb = cmd.world_bounds(&built.scene.transforms);
+            let center = [wb.x + wb.width * 0.5, wb.y + wb.height * 0.5];
+            popover_bounds.contains(center).then(|| run.text.to_string())
+        }).collect();
+        for (key, expected_action) in [
+            ("text_reading", UiAction::Text { action: layer_ui::TextAction::OpenReading }),
+            ("text_letter_send_back", UiAction::Text { action: layer_ui::TextAction::SendLetterBack }),
+            ("text_letter_bring_forward", UiAction::Text { action: layer_ui::TextAction::BringLetterForward }),
+            ("text_letter_reset", UiAction::Text { action: layer_ui::TextAction::ResetLetter }),
+        ] {
+            let (pr, pl, pe, _) = a11y_info(&mut host, &format!("property-{key}"));
+            let (dr, dl, de, _) = a11y_info(&mut host, &format!("settings-bar-popover-{key}"));
+            let (tr, tl, te, _) = a11y_info(&mut host, &format!("settings-bar-{key}"));
+            assert!(pe && de && te, "{key} enabled across panel/drawer/tile");
+            assert_eq!((&pl, &dl, &tl), (&pl, &pl, &pl));
+            assert_eq!(
+                drawer_texts.iter().filter(|t| t.as_str() == pl.as_str()).count(),
+                1,
+                "action row '{pl}' must show its name once in the drawer, got {drawer_texts:?}"
+            );
+            for (where_name, rect, tick) in [("panel", pr.unwrap(), 200), ("drawer", dr.unwrap(), 210), ("tile", tr.unwrap(), 220)] {
+                let acts: Vec<_> = click_at(&mut host, rect, tick).into_ui_actions().collect();
+                assert!(acts.iter().map(unwrap_action).any(|a| *a == expected_action), "{where_name}/{key} action {acts:?}");
+            }
+        }
+        drain_sync(&mut s, &mut host, &mut snap, &mut rev, vec![UiAction::Text { action: layer_ui::TextAction::Done }]);
+
+        sync_sketch(&mut s, &mut host, &mut snap, &mut rev, viewport, [
+            UiAction::Effect { action: EffectAction::TryFilter { effect: "paper".into() } },
+        ]);
+        let _ = open_more(&mut host, &mut rev, 300);
+        let (dr, dl, de, dp) = a11y_info(&mut host, "settings-bar-popover-texture");
+        let (tr, tl, te, tp) = a11y_info(&mut host, "settings-bar-texture");
+        assert!(de && te && dl == tl && dp == Some(accesskit::HasPopup::Menu) && tp == Some(accesskit::HasPopup::Menu));
+        let drawer_paper: Vec<_> = click_at(&mut host, dr.unwrap(), 310).into_ui_actions().collect();
+        assert!(drawer_paper.iter().map(unwrap_action).any(|a| matches!(a, UiAction::PaperPicker { action: layer_ui::PaperPickerAction::Open { .. } })), "drawer paper: {drawer_paper:?}");
+        close_more(&mut host, &mut rev, 315);
+        let tile_paper: Vec<_> = click_at(&mut host, tr.unwrap(), 320).into_ui_actions().collect();
+        assert!(tile_paper.iter().map(unwrap_action).any(|a| matches!(a, UiAction::PaperPicker { action: layer_ui::PaperPickerAction::Open { .. } })), "tile paper: {tile_paper:?}");
+        let (_, cancel_r) = a11y_bounds(&mut host, "settings-bar-filter-cancel").expect("cancel paper");
+        let cancel_acts: Vec<_> = click_at(&mut host, cancel_r, 330).into_ui_actions().collect();
+        sync_sketch(&mut s, &mut host, &mut snap, &mut rev, viewport, cancel_acts.into_iter().chain([
+            UiAction::Effect { action: EffectAction::Insert { effect: "paper".into() } },
+        ]));
+        let (pr, pl, pe, pp) = a11y_info(&mut host, "property-texture");
+        assert!(pe && pl == dl && pp == Some(accesskit::HasPopup::Menu));
+        let panel_paper: Vec<_> = click_at(&mut host, pr.unwrap(), 340).into_ui_actions().collect();
+        assert!(panel_paper.iter().map(unwrap_action).any(|a| matches!(a, UiAction::PaperPicker { action: layer_ui::PaperPickerAction::Open { .. } })));
+
+        for (effect, bar_key, panel_key) in [("gaussian_blur", "sigma", "sigma"), ("curves", "rgb", "rgb")] {
+            sync_sketch(&mut s, &mut host, &mut snap, &mut rev, viewport, [
+                UiAction::Effect { action: EffectAction::TryFilter { effect: effect.into() } },
+            ]);
+            let bar_item = snap.bar_view(CanvasBarSlot::Settings).unwrap().entries.iter()
+                .find(|e| e.id == bar_key).and_then(|e| e.item.as_ref()).expect("filter bar item").clone();
+            assert!(bar_item.is_enabled());
+            assert!(snap.controls.resolve_bar_reset(CanvasBarSlot::Settings, bar_key).is_some(), "{effect}/{bar_key} exposes bar reset");
+            let _ = open_more(&mut host, &mut rev, 400);
+            if effect == "curves" {
+                let (dr, _, de, _) = a11y_info(&mut host, "settings-bar-popover-rgb");
+                assert!(de);
+                let reset_acts: Vec<_> = click_at(&mut host, dr.unwrap(), 410).into_ui_actions().collect();
+                assert!(reset_acts.iter().map(unwrap_action).any(|a| matches!(a, UiAction::Effect { action: EffectAction::Reset { key, .. } } if key == "rgb")), "curve drawer reset: {reset_acts:?}");
+            }
+            close_more(&mut host, &mut rev, 415);
+            let (_, cancel_r) = a11y_bounds(&mut host, "settings-bar-filter-cancel").expect("cancel filter");
+            let cancel_acts: Vec<_> = click_at(&mut host, cancel_r, 420).into_ui_actions().collect();
+            sync_sketch(&mut s, &mut host, &mut snap, &mut rev, viewport, cancel_acts.into_iter().chain([
+                UiAction::Effect { action: EffectAction::Insert { effect: effect.into() } },
+            ]));
+            let panel_ctrl = s.state().layer_properties.controls.iter().find(|c| c.key == panel_key).expect("panel control");
+            assert_eq!(!panel_ctrl.disabled, bar_item.is_enabled());
+            assert_eq!(panel_ctrl.label.as_str(), bar_item_name(&bar_item));
+        }
     }
 
     #[test]
@@ -6083,7 +6343,7 @@ mod tests {
         assert!(!popover_open(&phost), "phone drag off ... does not open menu");
         let ptap = click_center(&mut phost, pmore, 200_000_000);
         sync_sketch(&mut ps, &mut phost, &mut psnap, &mut prev, phone_vp, ptap.into_ui_actions());
-        assert_eq!(ps.state().active_phone_sheet(), Some(layer_ui::PhoneSheetKind::SettingsBar), "phone tap on ... opens SettingsBar sheet");
+        assert_eq!(ps.state().active_phone_sheet(), Some(layer_ui::PhoneSheetKind::Bar { slot: CanvasBarSlot::Settings }), "phone tap on ... opens SettingsBar sheet");
         assert!(ps.state().customization.drawer.is_none(), "phone tap on ... does not open ToolSettings drawer");
         assert!(a11y_bounds(&mut phost, "settings-bar-reset").is_some(), "phone SettingsBar sheet mounts shared panel");
         assert!(a11y_bounds(&mut phost, "settings-bar-position-bottom-center").is_none(), "phone SettingsBar sheet omits desktop bar position picker");
@@ -9073,7 +9333,7 @@ mod tests {
                 setup.insert(0, UiAction::Invoke { command: CommandId::ShowToolSettingsBar });
             }
             sync_host_at(&mut ws, &mut whost, &mut wsnap, &mut wt, host_vp, setup);
-            assert!(wsnap.controls.resolve_settings_bar_reset("watercolor_tip").is_some(), "Item 2 ({label}): watercolor_tip must publish a reset binding");
+            assert!(wsnap.controls.resolve_bar_reset(CanvasBarSlot::Settings, "watercolor_tip").is_some(), "Item 2 ({label}): watercolor_tip must publish a reset binding");
             open_settings_drawer(&mut ws, &mut whost, &mut wsnap, &mut wt, host_vp);
             let tip_label = drawer_row_label_pos(&mut whost, "watercolor_tip");
             double_tap_at(&mut ws, &mut whost, &mut wsnap, &mut wt, host_vp, ResetInputDevice::Touch, tip_label);
@@ -9180,7 +9440,7 @@ mod tests {
             UiAction::Invoke { command: CommandId::TonalSelect },
             UiAction::Tonal { action: layer_ui::TonalAction::Preset { index: 4 } },
         ]);
-        assert!(isnap.controls.resolve_settings_bar_reset("tonal").is_none(), "Item 6: non-Custom tonal publishes no tonal reset offer");
+        assert!(isnap.controls.resolve_bar_reset(CanvasBarSlot::Settings, "tonal").is_none(), "Item 6: non-Custom tonal publishes no tonal reset offer");
         if let Err(err) = is.dispatch(UiAction::Tonal { action: layer_ui::TonalAction::ResetCustom }) {
             assert!(!err.to_string().contains("Choose Custom tonal range first"), "Item 6: must not return new English error copy: {err}");
         }

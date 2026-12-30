@@ -1113,7 +1113,6 @@ text-align-center = 가운데
 text-align-end = 끝
 text-align-justify = 양쪽 맞춤
 text-justify-needs-box = 상자 안의 텍스트만 양쪽 맞춤할 수 있습니다
-text-more-settings = 모든 텍스트 설정
 text-shown-only = 이 텍스트는 더 새로운 버전의 { common-app-name }에서 저장되었습니다. 글자를 바꾸려면 { common-app-name }를 업데이트하세요.
 text-flow = 방향
 text-flow-horizontal = 가로

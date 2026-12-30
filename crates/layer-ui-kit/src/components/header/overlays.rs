@@ -313,11 +313,13 @@ fn paint_workspace_status<O: Copy + Eq + std::hash::Hash, A, I: Hash>(
 
 pub fn mount_canvas_overlay<O: Copy + Eq + std::hash::Hash, A, I: Hash>(
     out: &mut PaintCtx<'_, LocalHit, O>, owner: O, mount: MountId, view: CanvasOverlayView<'_>, bind: impl Fn(CanvasBarContext, CanvasBarTarget<'_>, bool) -> OverlayPart<A, I>,
-) -> (ctk::PartTable<OverlayPart<A, I>>, Option<layer_ui::ColorStripCorner>) {
+) -> (ctk::PartTable<OverlayPart<A, I>>, Option<layer_ui::ColorStripCorner>, Option<Rect>) {
     let (loc, theme) = (view.loc, view.theme);
     let mut controls = ChromeMount::new(owner, mount);
     let mut bounds = Rect::ZERO;
-    let bar_rect = view.bar.and_then(|bar| paint_canvas_bar(out, &mut controls, bar, &view, bind));
+    let (bar_rect, bar_more) = view.bar
+        .and_then(|bar| paint_canvas_bar(out, &mut controls, bar, &view, bind))
+        .map_or((None, None), |(r, more)| (Some(r), more));
     if let Some(r) = bar_rect {
         bounds = bounds.union(r);
         out.record_damage(r);
@@ -423,7 +425,7 @@ pub fn mount_canvas_overlay<O: Copy + Eq + std::hash::Hash, A, I: Hash>(
     }
 
     out.set_base_rect(bounds, false);
-    (controls.parts, corner)
+    (controls.parts, corner, bar_more)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -2200,7 +2202,7 @@ fn paint_alert<O: Copy + Eq + std::hash::Hash, A, I: Hash, K>(
 fn paint_canvas_bar<O: Copy + Eq + std::hash::Hash, A, I: Hash>(
     out: &mut PaintCtx<'_, LocalHit, O>, controls: &mut ChromeMount<O, OverlayPart<A, I>>,
     bar: &CanvasBarView, view: &CanvasOverlayView<'_>, bind: impl Fn(CanvasBarContext, CanvasBarTarget<'_>, bool) -> OverlayPart<A, I>,
-) -> Option<Rect> {
+) -> Option<(Rect, Option<Rect>)> {
     let (owner, loc, theme) = (controls.owner, view.loc, view.theme);
     let layout = view.presentation.filter(|p| p.context == bar.context)?.layout?;
     let bar_rect = bounds_to_rect(layout.bounds);
@@ -2215,8 +2217,12 @@ fn paint_canvas_bar<O: Copy + Eq + std::hash::Hash, A, I: Hash>(
     let declare = out.declares_a11y();
     let mut bar_children = if declare { Vec::with_capacity(specs.len()) } else { Vec::new() };
     let mut bar_a11y_bounds = Rect::ZERO;
+    let mut more_rect = None;
     paint_canvas_action_bar(out, theme, bar_rect, caption.as_deref(), &specs, |out, idx, r| {
         let entry = &specs[idx];
+        if matches!(entry.target, CanvasBarTarget::Menu(CanvasBarMenuId::More)) {
+            more_rect = Some(r);
+        }
         let expanded = match entry.target { CanvasBarTarget::Menu(id) => Some(view.open_menu == Some(id)), _ => None };
         let part = bind(bar.context, entry.target, entry.enabled);
         let key = part.part_key();
@@ -2248,7 +2254,7 @@ fn paint_canvas_bar<O: Copy + Eq + std::hash::Hash, A, I: Hash>(
             container_node(Role::Toolbar, "canvas-action-bar", bar_label.as_ref(), ak_rect(bar_a11y_bounds), bar_children)
         });
     }
-    Some(bar_rect)
+    Some((bar_rect, more_rect))
 }
 
 const PHONE_SEARCH_ROW_GAP: f32 = 2.0;
@@ -3071,6 +3077,7 @@ mod tests {
         let bar = CanvasBarView {
             context: CanvasBarContext { generation: 3, kind: CanvasBarKind::Settings },
             key: None,
+            mode: layer_ui::BarMode::Trial,
             resettable: false,
             label: Some("Blur".to_owned()),
             items: vec![CanvasBarItem::plain(
