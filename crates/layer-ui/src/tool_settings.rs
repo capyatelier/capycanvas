@@ -374,9 +374,11 @@ impl Definition {
         if let Some(entry) = dynamic(self.id) {
             return dynamic_numeric(brush, &entry);
         }
-        if self.id == "grain_depth" && brush.contact.is_some_and(|c| c.dry.is_some()) {
+        if self.id == "grain_depth" && brush.maximum_grain_depth() > 1. {
             numeric = texture_strength_control();
         }
+        let hatched = || brush.grain.as_ref().and_then(|grain| grain.texture.as_ref()).is_some_and(|texture| *texture.0 == *layer_core::tip_masks::FINE_DRAG_STROKE_TEXTURE);
+        if self.id == "grain_scale" && hatched() { numeric.soft_min = FINEST_HATCHING; }
         if self.id == "spread" && brush.execution == BrushExecution::Smudge && matches!(brush.blender.kind, BlenderKind::Dither | BlenderKind::Scatter) {
             numeric.mapping = crate::NumericMapping::LogMiddle { middle: 0.09 };
         }
@@ -394,6 +396,8 @@ pub(crate) fn chisel(brush: &BrushSnapshot) -> bool {
 pub(super) fn texture_strength_control() -> NumericControl {
     NumericControl { max: 2., soft_max: 2., ..NumericControl::percent() }
 }
+
+const FINEST_HATCHING: f64 = 0.12;
 
 fn relative_edge(brush: &mut BrushSnapshot) -> Option<&mut layer_core::BrushContact> {
     brush.contact.as_mut().filter(|c| c.edge_relative > 0.0)
@@ -1117,8 +1121,12 @@ pub(crate) fn settle_for(preset: u32, brush: &mut BrushSnapshot, stroke: StrokeU
         brush.second_color = None;
         return;
     }
-    let color_usable = !stroke.coverage && !stroke.erases && brush.mixes_stamp_paint() && paints_color_for(preset, brush);
-    if !color_usable {
+    let color_usable = !stroke.coverage && !stroke.erases && paints_color_for(preset, brush);
+    let two_colors = brush.second_color.as_ref().is_some_and(|second| second.strength > 0.0);
+    if color_usable && two_colors && !brush.wet_mix.is_active() {
+        brush.wet_mix.driven = crate::tools::preset(preset).is_ok_and(|preset| layer_core::default_brush(preset).second_color.is_some());
+    }
+    if !color_usable || !brush.mixes_stamp_paint() {
         brush.second_color = None;
     }
     if stroke.coverage && let Some(second) = brush.second_brush.as_mut() {
@@ -3458,6 +3466,32 @@ mod tests {
                 assert!(value(&brush, setting).is_some(), "{preset:?} section has no {setting} binding");
             }
         }
+    }
+
+    #[test]
+    fn texture_sliders_cover_the_range_that_shows() {
+        let numeric = |id: &str, brush: &BrushSnapshot| DEFINITIONS.iter().find(|d| d.id == id).unwrap().numeric(brush);
+        for preset in [DefaultBrushPreset::CharcoalPalmRub, DefaultBrushPreset::BlendingStump, DefaultBrushPreset::Tissue, DefaultBrushPreset::NaturalBlender, DefaultBrushPreset::LeanOilWash] {
+            let brush = default_brush(preset);
+            assert_eq!((numeric("grain_depth", &brush).soft_max, value(&brush, "grain_depth")), (2.0, Some(1.0)), "{preset:?}");
+            assert!(settled(preset as u32, edit_value(&brush, "grain_depth", 2.0).unwrap()).validate().is_ok(), "{preset:?}");
+        }
+        assert_eq!(numeric("grain_depth", &default_brush(DefaultBrushPreset::MistyGrain)).soft_max, 1.0);
+        assert_eq!(numeric("grain_scale", &default_brush(DefaultBrushPreset::Crosshatch)).soft_min, FINEST_HATCHING);
+        assert!(numeric("grain_scale", &default_brush(DefaultBrushPreset::Halftone)).soft_min < 0.07);
+    }
+
+    #[test]
+    fn a_two_color_brush_keeps_its_second_color_without_color_pickup() {
+        let (id, flat) = (DefaultBrushPreset::DoubleLoadedAcrylicFlat as u32, default_brush(DefaultBrushPreset::DoubleLoadedAcrylicFlat));
+        assert!(!flat.wet_mix.driven);
+        let dry = settled(id, edit_value(&flat, "pull", 0.0).unwrap());
+        assert!(dry.active_second_color().is_some() && dry.wet_mix.pull == 0.0);
+        let one_color = settled(id, edit_value(&edit_value(&flat, "second_strength", 0.0).unwrap(), "pull", 0.0).unwrap());
+        assert!(!one_color.mixes_stamp_paint());
+        let mut dry = default_brush(DefaultBrushPreset::Paintbrush);
+        dry.second_color = flat.second_color.clone();
+        assert!(settled(DefaultBrushPreset::Paintbrush as u32, dry).second_color.is_none(), "a dry brush paints one color");
     }
 
     #[test]

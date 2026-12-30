@@ -248,17 +248,31 @@ fn a_landing_follows_its_fade_length_as_the_beta_painted_it() {
     }
 }
 
+fn reopened(brush: &BrushSnapshot, base: DefaultBrushPreset) -> Result<BrushSnapshot, String> {
+    let text = write(&from_snapshot(brush, ID, "Own", recipe_tool(tool(base as u32)), &picture_name).recipe);
+    match layer_core::recipe::read(text.as_bytes()) {
+        Reading::Recipe(recipe) => compile(&recipe, &picture_asset).map(|compiled| compiled.brush).map_err(|why| format!("{why:?}")),
+        other => Err(format!("{other:?}")),
+    }
+}
+
+#[test]
+fn the_strongest_texture_opens_again_from_a_brush_file() {
+    let mut strong = 0;
+    for base in DefaultBrushPreset::ALL {
+        let brush = settled(base as u32, defaults(base));
+        if brush.grain.is_none() || brush.maximum_grain_depth() == 1.0 { continue; }
+        let brush = crate::tool_settings::edit_value(&brush, "grain_depth", 2.0).unwrap();
+        assert_eq!(reopened(&brush, base).unwrap().grain.unwrap().depth, 2.0, "{base:?}");
+        strong += 1;
+    }
+    assert!(strong > 5, "{strong}");
+}
+
 #[test]
 fn a_landing_of_any_length_opens_again_and_stamps_the_same() {
     let lands = |base: &DefaultBrushPreset| defaults(*base).mappings.iter().any(|rule| rule.when().iter().any(|when| when.sensor == BrushSensor::FadeSteps));
     let inks: Vec<_> = DefaultBrushPreset::ALL.into_iter().filter(lands).collect();
-    let reopened = |brush: &BrushSnapshot, base: DefaultBrushPreset| {
-        let text = write(&from_snapshot(brush, ID, "Own", recipe_tool(tool(base as u32)), &picture_name).recipe);
-        match layer_core::recipe::read(text.as_bytes()) {
-            Reading::Recipe(recipe) => compile(&recipe, &picture_asset).map(|compiled| compiled.brush).map_err(|why| format!("{why:?}")),
-            other => Err(format!("{other:?}")),
-        }
-    };
     let mut wrong = Vec::new();
     for base in &inks {
         let of_the_beta = settled(*base as u32, defaults(*base));

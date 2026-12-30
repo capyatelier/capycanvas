@@ -1470,3 +1470,20 @@ fn cropped_compute_color_matches_full_page_for_stored_start_brushes() {
         }
     }
 }
+
+#[test]
+fn the_strongest_texture_never_takes_more_than_all_of_the_ink() {
+    let r = WgpuRasterizer::new_native_headless(Default::default()).unwrap();
+    let mut inks = 0;
+    for preset in layer_core::DefaultBrushPreset::ALL {
+        let mut brush = layer_core::default_brush(preset);
+        let strongest = brush.maximum_grain_depth();
+        let (Some(contact), Some(grain)) = (brush.contact, brush.grain.as_mut()) else { continue };
+        grain.depth = strongest;
+        let style = layer_render::DabStyle::for_brush(&brush, layer_core::StrokeTool::Brush);
+        let paper = StyleGpu::for_brush([256; 2], &style, 0, 1, &r.device, (crate::paper::Grain::FLAT, 1.)).contact_a[1];
+        assert!(paper <= if contact.dry.is_some() { 2. } else { 1. }, "{preset:?}: {paper}");
+        inks += usize::from(contact.dry.is_none() && strongest > 1.);
+    }
+    assert!(inks > 0);
+}

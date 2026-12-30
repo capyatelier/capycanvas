@@ -330,8 +330,9 @@ Blenders that imitate a tool touching paper (Smudge, Natural Blender, Soft
 Blender, Bristle Blender, Blending Knife, Grainy Blender, Blending Stump, Tissue
 and Chamois) blend only the paper their tip reaches. A light touch keeps the tooth;
 pressure pushes pigment into it. Texture strength sets how much they feel the
-paper, and 0% makes them ignore it; Soft Blender starts at 0%. Each tip meets the
-paper in its own way, with constants in the preset rather than in Tool Options;
+paper: 0% makes them ignore it, and 200% keeps the tooth under a normal press.
+Soft Blender starts at 0%. Each tip meets the paper in its own way, with
+constants in the preset rather than in Tool Options;
 the [decision record](../history/brushes/paper-aware-blenders.md) gives them.
 The effect blenders and the wet blenders ignore the paper.
 

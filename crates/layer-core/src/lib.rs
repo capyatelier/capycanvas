@@ -2553,9 +2553,15 @@ impl BrushSnapshot {
             return Err(BrushError::InvalidAdvanced);
         }
         if let Some(grain) = &self.grain {
-            validate_grain(grain, if self.contact.is_some_and(|c| c.dry.is_some()) { 2. } else { 1. })?;
+            validate_grain(grain, self.maximum_grain_depth())?;
         }
         Ok(())
+    }
+
+    pub fn maximum_grain_depth(&self) -> f32 {
+        let presses_on_paper = self.execution == BrushExecution::Smudge
+            || self.contact.is_some_and(|contact| contact.dry.is_some() || self.execution == BrushExecution::Dry);
+        if presses_on_paper { 2. } else { 1. }
     }
 
     /// Conservative document-space radius for validation, culling, and damage

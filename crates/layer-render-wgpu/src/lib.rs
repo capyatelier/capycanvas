@@ -6717,7 +6717,8 @@ impl StyleGpu {
             result.transport_b = [blender.lift, 0., 0., 0.];
         }
         if let Some(contact) = style.contact {
-            let paper = contact.paper * grain.map_or(1., |grain| grain.depth) * relief;
+            let strongest = if contact.dry.is_some() { 2. } else { 1. };
+            let paper = (contact.paper * grain.map_or(1., |grain| grain.depth)).min(strongest) * relief;
             result.contact_a = [1.0, paper, f32::from(contact.dry.is_some()), contact.edge_roughness];
             let edge_scale = contact.resolved_edge_scale(style.diameter);
             result.contact_b = [

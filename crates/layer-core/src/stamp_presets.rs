@@ -1566,7 +1566,7 @@ pub(crate) fn stamp_brush(preset: DefaultBrushPreset) -> BrushSnapshot {
             opacity: 0.94,
             spacing: 0.145,
             seed: 0x4149_5242,
-            grain: surface("coarse_sanded", GrainBlendMode::Multiply, 0.14, 0.48, 0.08, 1.15),
+            grain: surface("coarse_sanded", GrainBlendMode::Multiply, 1., 0.48, 0.08, 1.15),
             shape: flipped(1., 0.),
             path: BrushPath { continuous_rate_hz: 18., ..Default::default() },
             mappings: Arc::from([pressure(BrushTarget::Diameter, 0.4, 1.04, 1.05), flow(0.24, 1., 1.22)]),

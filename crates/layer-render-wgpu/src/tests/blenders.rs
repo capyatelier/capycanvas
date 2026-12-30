@@ -541,6 +541,15 @@ fn a_light_touch_blends_only_the_paper_it_reaches() {
 }
 
 #[test]
+fn doubled_texture_strength_keeps_paper_that_a_normal_press_fills() {
+    for preset in [P::SoftBlender, P::BlendingStump, P::Tissue] {
+        let reached = |depth| { let (before, after) = blend_on_paper(preset, depth, 0.6, 1); changed(&before, &after) };
+        let [full, doubled] = [reached(1.), reached(2.)];
+        assert!(doubled < full - 0.02, "{preset:?} leaves more of the paper alone: {doubled} vs {full}");
+    }
+}
+
+#[test]
 fn light_passes_never_reach_what_pressure_reaches() {
     let (before, light) = blend_on_paper(P::SoftBlender, 1., 0.15, 10);
     let (_, firm) = blend_on_paper(P::SoftBlender, 1., 1., 1);

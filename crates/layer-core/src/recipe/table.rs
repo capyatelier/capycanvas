@@ -435,7 +435,7 @@ pub const SETTINGS: &[(&str, &[Setting])] = &[
     ("Texture", &[
         share("grain_depth", S | I | D | M | P, 1.0, Number(|b| &mut grain(b).depth), "How strongly the paper or texture shows in the stroke.")
             .per_print(Target::GrainDepth).needs(&[TEXTURED, One(Not("grain_mode", &["contact"])), Any(&[&[OnEngine(S | M)], &[On(&["paper_grip"])]])])
-            .rule_needs(&[One(Not("grain_placement", &["whole_stroke"]))]).varies(D, |s| Setting { max: 2.0, ..s }),
+            .rule_needs(&[One(Not("grain_placement", &["whole_stroke"]))]).varies(I | D | M, |s| Setting { max: 2.0, ..s }),
         choice("grain_placement", S | P, "each_stamp", words!(b => grain(b).placement, GrainPlacement { "whole_stroke" PerStroke, "each_stamp" CanvasFixed, "moving" Moving, "follows_stroke" FollowsStroke }),
             "What the texture sticks to: `whole_stroke` and `each_stamp` leave it still on the canvas, `moving` carries it with the brush, `follows_stroke` runs it along the stroke.")
             .needs(&[TEXTURED]).word_needs(&[("whole_stroke", &[One(Not("grain_mode", &["contact"]))])])
