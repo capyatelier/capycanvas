@@ -672,7 +672,7 @@ mod tests {
         let send = |comps: &mut crate::Components<TitleRig>, shell: &mut crate::WindowShell<(), (), u8, u8>, source, phase, pos, device_ms: u64| {
             let ev = PointerEvent::from_source(source, phase, pos, [800.0, 600.0], 0).with_device_ns(device_ms * 1_000_000);
             let press = hits.resolve_press(ev.pos, &[], Some(ev.source));
-            crate::dispatch_pointer_event(comps, press, shell, ev, |_, _, _, _, _| false, |_, _| ())
+            crate::dispatch_pointer_event(comps, press, shell, ev, |_, _| ())
         };
         let tap = |comps: &mut crate::Components<TitleRig>, shell: &mut crate::WindowShell<(), (), u8, u8>, source, pos, down_ms: u64, up_ms: u64| {
             let down = send(comps, shell, source, PointerPhase::Down, pos, down_ms);

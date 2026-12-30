@@ -1064,7 +1064,7 @@ mod tests {
             )
             .with_device_ns(s.event_ns);
             let press = hits.resolve_press(ev.pos, &[], Some(ev.source));
-            let _ = dispatch_pointer_event(&mut comps, press, &mut shell, ev, |_, _, _, _, _| false, |_, _| ());
+            let _ = dispatch_pointer_event(&mut comps, press, &mut shell, ev, |_, _| ());
         }
         let deadline = shell.next_timer_ns(&comps).expect("hold deadline must survive skewed move timestamps");
         assert_eq!(deadline, receipt_down + ctk::LONG_PRESS_NS);
@@ -1163,7 +1163,7 @@ mod tests {
                 )
                 .with_device_ns(s.event_ns);
                 let press = hits.resolve_press(ev.pos, &[], Some(ev.source));
-            let _ = dispatch_pointer_event(&mut comps, press, &mut shell, ev, |_, _, _, _, _| false, |_, _| ());
+            let _ = dispatch_pointer_event(&mut comps, press, &mut shell, ev, |_, _| ());
             }
             let tile = comps.iter().next().unwrap();
             (tile.long_presses, tile.taps)

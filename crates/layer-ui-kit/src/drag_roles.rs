@@ -209,7 +209,6 @@ mod tests {
                     press,
                     &mut state,
                     ev,
-                    |_, _, _, _, _| false,
                     |s, _| s.binding,
                 );
                 for op in out.ops {

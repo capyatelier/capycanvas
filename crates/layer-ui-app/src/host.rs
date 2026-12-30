@@ -3801,7 +3801,6 @@ impl WorkspaceHost {
             press.with_surfaces(&layout.surfaces, allow_dismiss).with_popup_state(popup_state),
             &mut self.state,
             event,
-            |_, _, _, _, _| false,
             |s, sc| CapyEventCtx::with_contact(s, ctx_layout.clone(), origin.clone(), sc, focused, now_ns),
         );
         if win.suppressed {

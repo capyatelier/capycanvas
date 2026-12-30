@@ -92,7 +92,7 @@ where
                     .with_palm(palm)
                     .with_press_grant(press_grant);
                 let press = self.hits.resolve_press(event.pos, &[], Some(event.source));
-                dispatch_pointer_event(&mut self.components, press, &mut self.shell, event, |_, _, _, _, _| false, |_, _| ())
+                dispatch_pointer_event(&mut self.components, press, &mut self.shell, event, |_, _| ())
             }
             AppInput::PointerHover { pos, source, modifiers, now_ns, .. } => {
                 let style = DefaultTheme::default().tooltip_style(DefaultClass, SurfaceTone::Opaque);

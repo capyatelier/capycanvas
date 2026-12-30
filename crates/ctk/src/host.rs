@@ -1016,13 +1016,6 @@ pub fn dispatch_pointer_event<C, S, PK, PM>(
     press: crate::hit::ResolvedPress<'_, C::Target, C::Key>,
     state: &mut S,
     event: PointerEvent,
-    on_down: impl FnOnce(
-        &mut Components<C>,
-        &mut S,
-        &PointerEvent,
-        &Option<ComponentHit<C>>,
-        &mut WindowOutcome<C::Msg>,
-    ) -> bool,
     mut make_ctx: impl for<'a> FnMut(&'a mut S, &'a [ScrollHitOffset]) -> C::EventCtx<'a>,
 ) -> WindowOutcome<C::Msg>
 where
@@ -1085,9 +1078,7 @@ where
             out.popup_changed = true;
             out.a11y_changed = true;
         }
-        if press_menu_trigger_while_open(components, state, &press, event.source, event.now_ns, &mut out, |s| make_ctx(s, &[]))
-            || on_down(components, state, &event, &hit, &mut out)
-        {
+        if press_menu_trigger_while_open(components, state, &press, event.source, event.now_ns, &mut out, |s| make_ctx(s, &[])) {
             components.clear_double_click();
             out.cursor_changed |= state.as_mut().cursor_decision() != prev_cursor;
             return out;

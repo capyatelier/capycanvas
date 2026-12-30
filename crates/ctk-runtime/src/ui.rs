@@ -3545,7 +3545,7 @@ pub(crate) mod tests {
                 if let AppInput::Pointer { phase, source, pos, viewport, now_ns, .. } = input {
                     let ev = PointerEvent::from_source(source, phase, pos, viewport, now_ns);
                     let press = self.hits.resolve_press(ev.pos, &[], Some(ev.source));
-                    let outcome = dispatch_pointer_event(&mut self.components, press, &mut self.shell, ev, |_, _, _, _, _| false, |_, _| ());
+                    let outcome = dispatch_pointer_event(&mut self.components, press, &mut self.shell, ev, |_, _| ());
                     for op in outcome.ops {
                         if let UpdateOp::Intent(target) = op {
                             self.pressed.push(target);

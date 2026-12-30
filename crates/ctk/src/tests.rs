@@ -2958,7 +2958,7 @@ fn strip_layout_bars_and_click_button_emit_expected_geometry_and_hits() {
     );
     assert!(timer_out.general.popup_changed);
     assert!(shell.popups.tooltip().is_some());
-    let down = { let __ev = PointerEvent::mouse(crate::MouseButton::Primary, PointerPhase::Down, [20.0, 20.0], [400.0, 300.0], 20); let __press = hits.resolve_press(__ev.pos, &[], Some(__ev.source)); crate::dispatch_pointer_event(&mut comps, __press, &mut shell, __ev, |_, _, _, _, _| false, |_, _| ToyCtx { button_radius: 1, slider_radius: 1, slider: crate::Presence::Hidden, label: "Go", button_offset: [0.0; 2], root_a11y: accesskit::NodeId(1), routed_events: 0 }) };
+    let down = { let __ev = PointerEvent::mouse(crate::MouseButton::Primary, PointerPhase::Down, [20.0, 20.0], [400.0, 300.0], 20); let __press = hits.resolve_press(__ev.pos, &[], Some(__ev.source)); crate::dispatch_pointer_event(&mut comps, __press, &mut shell, __ev, |_, _| ToyCtx { button_radius: 1, slider_radius: 1, slider: crate::Presence::Hidden, label: "Go", button_offset: [0.0; 2], root_a11y: accesskit::NodeId(1), routed_events: 0 }) };
     assert_eq!(down.intents_vec(), vec![ToyMsg::Pressed(7)]);
     assert!(shell.popups.tooltip().is_none());
 }
@@ -3197,7 +3197,7 @@ fn a_captured_pointer_resting_where_its_owner_asks_for_a_tick_is_redelivered_unt
     let hits = assembly.hits;
     let mut send = |comps: &mut crate::Components<Edge>, phase, pos, now| {
         let event = PointerEvent::mouse(crate::MouseButton::Primary, phase, pos, [200.0, 100.0], now);
-        let _ = crate::dispatch_pointer_event(comps, hits.resolve_press(event.pos, &[], Some(event.source)), &mut shell, event, |_, _, _, _, _| false, |_, _| ());
+        let _ = crate::dispatch_pointer_event(comps, hits.resolve_press(event.pos, &[], Some(event.source)), &mut shell, event, |_, _| ());
     };
     send(&mut comps, PointerPhase::Down, [20.0, 20.0], 1);
     send(&mut comps, PointerPhase::Move, [20.0, 90.0], 2);
@@ -3268,20 +3268,20 @@ fn pointer_press_rebuilds_only_interactive_component() {
     comps.build_scene(&(), [200.0, 100.0], 1.0, &mut splice);
     let hits = assembly.hits;
 
-    let down_static = { let __ev = PointerEvent::mouse(crate::MouseButton::Primary, PointerPhase::Down, [80.0, 20.0], [200.0, 100.0], 1); let __press = hits.resolve_press(__ev.pos, &[], Some(__ev.source)); crate::dispatch_pointer_event(&mut comps, __press, &mut shell, __ev, |_, _, _, _, _| false, |_, _| ()) };
+    let down_static = { let __ev = PointerEvent::mouse(crate::MouseButton::Primary, PointerPhase::Down, [80.0, 20.0], [200.0, 100.0], 1); let __press = hits.resolve_press(__ev.pos, &[], Some(__ev.source)); crate::dispatch_pointer_event(&mut comps, __press, &mut shell, __ev, |_, _| ()) };
     assert!(!down_static.needs_rebuild);
-    let up_static = { let __ev = PointerEvent::mouse(crate::MouseButton::Primary, PointerPhase::Up, [80.0, 20.0], [200.0, 100.0], 2); let __press = hits.resolve_press(__ev.pos, &[], Some(__ev.source)); crate::dispatch_pointer_event(&mut comps, __press, &mut shell, __ev, |_, _, _, _, _| false, |_, _| ()) };
+    let up_static = { let __ev = PointerEvent::mouse(crate::MouseButton::Primary, PointerPhase::Up, [80.0, 20.0], [200.0, 100.0], 2); let __press = hits.resolve_press(__ev.pos, &[], Some(__ev.source)); crate::dispatch_pointer_event(&mut comps, __press, &mut shell, __ev, |_, _| ()) };
     assert!(!up_static.needs_rebuild);
 
-    let down_interactive = { let __ev = PointerEvent::mouse(crate::MouseButton::Primary, PointerPhase::Down, [20.0, 20.0], [200.0, 100.0], 3); let __press = hits.resolve_press(__ev.pos, &[], Some(__ev.source)); crate::dispatch_pointer_event(&mut comps, __press, &mut shell, __ev, |_, _, _, _, _| false, |_, _| ()) };
+    let down_interactive = { let __ev = PointerEvent::mouse(crate::MouseButton::Primary, PointerPhase::Down, [20.0, 20.0], [200.0, 100.0], 3); let __press = hits.resolve_press(__ev.pos, &[], Some(__ev.source)); crate::dispatch_pointer_event(&mut comps, __press, &mut shell, __ev, |_, _| ()) };
     assert!(down_interactive.needs_rebuild);
-    let up_interactive = { let __ev = PointerEvent::mouse(crate::MouseButton::Primary, PointerPhase::Up, [20.0, 20.0], [200.0, 100.0], 4); let __press = hits.resolve_press(__ev.pos, &[], Some(__ev.source)); crate::dispatch_pointer_event(&mut comps, __press, &mut shell, __ev, |_, _, _, _, _| false, |_, _| ()) };
+    let up_interactive = { let __ev = PointerEvent::mouse(crate::MouseButton::Primary, PointerPhase::Up, [20.0, 20.0], [200.0, 100.0], 4); let __press = hits.resolve_press(__ev.pos, &[], Some(__ev.source)); crate::dispatch_pointer_event(&mut comps, __press, &mut shell, __ev, |_, _| ()) };
     assert!(up_interactive.needs_rebuild);
     let leave = crate::dispatch_leave(&mut comps, &mut shell, [200.0, 100.0], 5, |_| ());
     assert!(leave.needs_rebuild);
     let touch = PointerEvent::touch(1, PointerPhase::Down, [20.0, 20.0], [200.0, 100.0], 6);
     let touch_cancel = touch.with_phase(PointerPhase::Cancel);
-    let touch_down = crate::dispatch_pointer_event(&mut comps, hits.resolve_press(touch.pos, &[], Some(touch.source)), &mut shell, touch, |_, _, _, _, _| false, |_, _| ());
+    let touch_down = crate::dispatch_pointer_event(&mut comps, hits.resolve_press(touch.pos, &[], Some(touch.source)), &mut shell, touch, |_, _| ());
     assert!(touch_down.needs_rebuild);
     let build_fill = |comps: &mut crate::Components<PressComp>| {
         let mut scene = crate::SceneAssembly::new(TransformTree::new(), [200.0, 100.0], 1.0, 0.0, ctk_scene::CornerCurve::SQUIRCLE);
@@ -3292,11 +3292,11 @@ fn pointer_press_rebuilds_only_interactive_component() {
         }).expect("interactive button fill")
     };
     assert_eq!(build_fill(&mut comps), ctk_scene::Color::WHITE.0);
-    let cancel = crate::dispatch_pointer_event(&mut comps, hits.resolve_press(touch_cancel.pos, &[], Some(touch_cancel.source)), &mut shell, touch_cancel, |_, _, _, _, _| false, |_, _| ());
+    let cancel = crate::dispatch_pointer_event(&mut comps, hits.resolve_press(touch_cancel.pos, &[], Some(touch_cancel.source)), &mut shell, touch_cancel, |_, _| ());
     assert!(cancel.needs_rebuild);
     assert_eq!(build_fill(&mut comps), [0.3; 4]);
     let down = PointerEvent::touch(2, PointerPhase::Down, [20.0, 20.0], [200.0, 100.0], 8);
-    let _ = crate::dispatch_pointer_event(&mut comps, hits.resolve_press(down.pos, &[], Some(down.source)), &mut shell, down, |_, _, _, _, _| false, |_, _| ());
+    let _ = crate::dispatch_pointer_event(&mut comps, hits.resolve_press(down.pos, &[], Some(down.source)), &mut shell, down, |_, _| ());
     assert_eq!(build_fill(&mut comps), ctk_scene::Color::WHITE.0);
     let mut cancelled = crate::WindowOutcome::default();
     crate::cancel_active_capture(&mut comps, &mut shell, 9, &mut cancelled, |_| ());
@@ -3824,11 +3824,11 @@ fn dispatcher_long_press_unmount_cancel_and_modal_takeover_drain_effects() {
 
     let vp = [400.0, 300.0];
     let pen = PointerSource::Pen { tool_id: 7 };
-    let _ = { let __ev = PointerEvent::pen(7, PointerPhase::Down, [20.0, 20.0], vp, 100_000_100).with_device_ns(100); let __press = hits.resolve_press(__ev.pos, &[], Some(__ev.source)); crate::dispatch_pointer_event(&mut comps, __press, &mut shell, __ev, |_, _, _, _, _| false, |_, _| ()) };
+    let _ = { let __ev = PointerEvent::pen(7, PointerPhase::Down, [20.0, 20.0], vp, 100_000_100).with_device_ns(100); let __press = hits.resolve_press(__ev.pos, &[], Some(__ev.source)); crate::dispatch_pointer_event(&mut comps, __press, &mut shell, __ev, |_, _| ()) };
     assert_eq!(shell.desired_cursor(), CursorIcon::Grab);
     assert_eq!(shell.next_timer_ns(&comps), Some(100 + LONG_PRESS_NS));
 
-    let second_finger_up = { let __ev = PointerEvent::touch(99, PointerPhase::Up, [20.0, 20.0], vp, 200); let __press = hits.resolve_press(__ev.pos, &[], Some(__ev.source)); crate::dispatch_pointer_event(&mut comps, __press, &mut shell, __ev, |_, _, _, _, _| false, |_, _| ()) };
+    let second_finger_up = { let __ev = PointerEvent::touch(99, PointerPhase::Up, [20.0, 20.0], vp, 200); let __press = hits.resolve_press(__ev.pos, &[], Some(__ev.source)); crate::dispatch_pointer_event(&mut comps, __press, &mut shell, __ev, |_, _| ()) };
     assert!(!second_finger_up.consumed);
     assert_eq!(shell.desired_cursor(), CursorIcon::Grab);
     assert!(comps.has_capture());
@@ -3841,21 +3841,21 @@ fn dispatcher_long_press_unmount_cancel_and_modal_takeover_drain_effects() {
     assert!(!comps.has_capture());
     assert_ne!(shell.desired_cursor(), CursorIcon::Grab);
 
-    let trailing_up = { let __ev = PointerEvent::pen(7, PointerPhase::Up, [20.0, 20.0], vp, 100 + LONG_PRESS_NS + 50); let __press = hits.resolve_press(__ev.pos, &[], Some(__ev.source)); crate::dispatch_pointer_event(&mut comps, __press, &mut shell, __ev, |_, _, _, _, _| false, |_, _| ()) };
+    let trailing_up = { let __ev = PointerEvent::pen(7, PointerPhase::Up, [20.0, 20.0], vp, 100 + LONG_PRESS_NS + 50); let __press = hits.resolve_press(__ev.pos, &[], Some(__ev.source)); crate::dispatch_pointer_event(&mut comps, __press, &mut shell, __ev, |_, _| ()) };
     assert!(trailing_up.consumed);
     assert!(trailing_up.intents_vec().is_empty());
 
-    let _ = { let __ev = PointerEvent::mouse(MouseButton::Primary, PointerPhase::Down, [20.0, 20.0], vp, 1_000); let __press = hits.resolve_press(__ev.pos, &[], Some(__ev.source)); crate::dispatch_pointer_event(&mut comps, __press, &mut shell, __ev, |_, _, _, _, _| false, |_, _| ()) };
+    let _ = { let __ev = PointerEvent::mouse(MouseButton::Primary, PointerPhase::Down, [20.0, 20.0], vp, 1_000); let __press = hits.resolve_press(__ev.pos, &[], Some(__ev.source)); crate::dispatch_pointer_event(&mut comps, __press, &mut shell, __ev, |_, _| ()) };
     assert_eq!(shell.next_timer_ns(&comps), None);
-    let _ = { let __ev = PointerEvent::mouse(MouseButton::Primary, PointerPhase::Up, [20.0, 20.0], vp, 1_000 + LONG_PRESS_NS); let __press = hits.resolve_press(__ev.pos, &[], Some(__ev.source)); crate::dispatch_pointer_event(&mut comps, __press, &mut shell, __ev, |_, _, _, _, _| false, |_, _| ()) };
+    let _ = { let __ev = PointerEvent::mouse(MouseButton::Primary, PointerPhase::Up, [20.0, 20.0], vp, 1_000 + LONG_PRESS_NS); let __press = hits.resolve_press(__ev.pos, &[], Some(__ev.source)); crate::dispatch_pointer_event(&mut comps, __press, &mut shell, __ev, |_, _| ()) };
 
     let ctk_slop = comps.gesture_policy().slop;
     let touch_base = 100 + LONG_PRESS_NS + 50;
-    let _ = { let __ev = PointerEvent::touch(5, PointerPhase::Down, [20.0, 20.0], vp, touch_base); let __press = hits.resolve_press(__ev.pos, &[], Some(__ev.source)); crate::dispatch_pointer_event(&mut comps, __press, &mut shell, __ev, |_, _, _, _, _| false, |_, _| ()) };
+    let _ = { let __ev = PointerEvent::touch(5, PointerPhase::Down, [20.0, 20.0], vp, touch_base); let __press = hits.resolve_press(__ev.pos, &[], Some(__ev.source)); crate::dispatch_pointer_event(&mut comps, __press, &mut shell, __ev, |_, _| ()) };
     assert!(shell.next_timer_ns(&comps).is_some());
-    let _ = { let __ev = PointerEvent::touch(5, PointerPhase::Move, [21.0 + ctk_slop, 20.0], vp, touch_base + 100); let __press = hits.resolve_press(__ev.pos, &[], Some(__ev.source)); crate::dispatch_pointer_event(&mut comps, __press, &mut shell, __ev, |_, _, _, _, _| false, |_, _| ()) };
+    let _ = { let __ev = PointerEvent::touch(5, PointerPhase::Move, [21.0 + ctk_slop, 20.0], vp, touch_base + 100); let __press = hits.resolve_press(__ev.pos, &[], Some(__ev.source)); crate::dispatch_pointer_event(&mut comps, __press, &mut shell, __ev, |_, _| ()) };
     assert!(shell.next_timer_ns(&comps).is_some());
-    let _ = { let __ev = PointerEvent::touch(5, PointerPhase::Move, [rect_a.max_x() + ctk_slop + 1.0, 20.0], vp, touch_base + 150); let __press = hits.resolve_press(__ev.pos, &[], Some(__ev.source)); crate::dispatch_pointer_event(&mut comps, __press, &mut shell, __ev, |_, _, _, _, _| false, |_, _| ()) };
+    let _ = { let __ev = PointerEvent::touch(5, PointerPhase::Move, [rect_a.max_x() + ctk_slop + 1.0, 20.0], vp, touch_base + 150); let __press = hits.resolve_press(__ev.pos, &[], Some(__ev.source)); crate::dispatch_pointer_event(&mut comps, __press, &mut shell, __ev, |_, _| ()) };
     assert_eq!(shell.next_timer_ns(&comps), None);
     let mut modal_out = WindowOutcome::default();
     crate::open_menu_popup(
@@ -3876,7 +3876,7 @@ fn dispatcher_long_press_unmount_cancel_and_modal_takeover_drain_effects() {
     assert!(!comps.has_capture());
     assert!(crate::close_menu_popup(&mut comps, &mut shell, touch_base + 900, &mut WindowOutcome::default(), |_| ()));
 
-    let _ = { let __ev = PointerEvent::touch(6, PointerPhase::Down, [20.0, 20.0], vp, touch_base + 1_000); let __press = hits.resolve_press(__ev.pos, &[], Some(__ev.source)); crate::dispatch_pointer_event(&mut comps, __press, &mut shell, __ev, |_, _, _, _, _| false, |_, _| ()) };
+    let _ = { let __ev = PointerEvent::touch(6, PointerPhase::Down, [20.0, 20.0], vp, touch_base + 1_000); let __press = hits.resolve_press(__ev.pos, &[], Some(__ev.source)); crate::dispatch_pointer_event(&mut comps, __press, &mut shell, __ev, |_, _| ()) };
     assert!(shell.next_timer_ns(&comps).is_some());
     let mut replaced_hits = OwnedHits::new(ctk_scene::CornerCurve::SQUIRCLE);
     replaced_hits.push(rect_a, true, None, Key::A, Part(2));
@@ -3905,8 +3905,8 @@ fn dispatcher_long_press_unmount_cancel_and_modal_takeover_drain_effects() {
     shell.dispatch_hover::<CaptureComp, Msg>(&mut comps, &hits, false, Some([20.0, 20.0]),
         Some(pen), KeyModifiers::default(), &[], 1, 4_100, &tip_style, |_| None);
     assert_eq!(shell.desired_cursor(), CursorIcon::Grab);
-    let _ = { let __ev = PointerEvent::pen(7, PointerPhase::Down, [20.0, 20.0], vp, 4_200); let __press = hits.resolve_press(__ev.pos, &[], Some(__ev.source)); crate::dispatch_pointer_event(&mut comps, __press, &mut shell, __ev, |_, _, _, _, _| false, |_, _| ()) };
-    let cancel = { let __ev = PointerEvent::pen(7, PointerPhase::Cancel, [20.0, 20.0], vp, 4_300); let __press = hits.resolve_press(__ev.pos, &[], Some(__ev.source)); crate::dispatch_pointer_event(&mut comps, __press, &mut shell, __ev, |_, _, _, _, _| false, |_, _| ()) };
+    let _ = { let __ev = PointerEvent::pen(7, PointerPhase::Down, [20.0, 20.0], vp, 4_200); let __press = hits.resolve_press(__ev.pos, &[], Some(__ev.source)); crate::dispatch_pointer_event(&mut comps, __press, &mut shell, __ev, |_, _| ()) };
+    let cancel = { let __ev = PointerEvent::pen(7, PointerPhase::Cancel, [20.0, 20.0], vp, 4_300); let __press = hits.resolve_press(__ev.pos, &[], Some(__ev.source)); crate::dispatch_pointer_event(&mut comps, __press, &mut shell, __ev, |_, _| ()) };
     assert!(cancel.cursor_changed);
     assert_eq!(shell.desired_cursor(), CursorIcon::Default);
     assert!(shell.retained_hover().is_none());
@@ -3994,7 +3994,7 @@ fn ignored_long_press_preserves_original_capture_through_physical_up() {
         let mut comps = Components::new(ctk_scene::CornerCurve::SQUIRCLE);
         comps.push(DecliningComp { enroll });
 
-        let _ = { let __ev = PointerEvent::pen(5, PointerPhase::Down, [20.0, 20.0], vp, 100); let __press = hits.resolve_press(__ev.pos, &[], Some(__ev.source)); crate::dispatch_pointer_event(&mut comps, __press, &mut shell, __ev, |_, _, _, _, _| false, |_, _| ()) };
+        let _ = { let __ev = PointerEvent::pen(5, PointerPhase::Down, [20.0, 20.0], vp, 100); let __press = hits.resolve_press(__ev.pos, &[], Some(__ev.source)); crate::dispatch_pointer_event(&mut comps, __press, &mut shell, __ev, |_, _| ()) };
         assert!(comps.has_capture());
         assert_eq!(shell.next_timer_ns(&comps), enroll.then_some(100 + LONG_PRESS_NS));
 
@@ -4003,7 +4003,7 @@ fn ignored_long_press_preserves_original_capture_through_physical_up() {
         assert!(comps.has_capture(), "declining LongPress (enroll={enroll}) must keep capture");
         assert_eq!(shell.next_timer_ns(&comps), None);
 
-        let up = { let __ev = PointerEvent::pen(5, PointerPhase::Up, [20.0, 20.0], vp, 100 + LONG_PRESS_NS + 50); let __press = hits.resolve_press(__ev.pos, &[], Some(__ev.source)); crate::dispatch_pointer_event(&mut comps, __press, &mut shell, __ev, |_, _, _, _, _| false, |_, _| ()) };
+        let up = { let __ev = PointerEvent::pen(5, PointerPhase::Up, [20.0, 20.0], vp, 100 + LONG_PRESS_NS + 50); let __press = hits.resolve_press(__ev.pos, &[], Some(__ev.source)); crate::dispatch_pointer_event(&mut comps, __press, &mut shell, __ev, |_, _| ()) };
         assert_eq!(up.intents_vec(), vec![Msg::Released]);
         assert!(!comps.has_capture());
     }
@@ -4120,7 +4120,7 @@ fn a_claimed_capture_shows_the_claimed_targets_cursor_for_mouse_and_pen() {
         let mut components = Components::new(ctk_scene::CornerCurve::SQUIRCLE);
         components.push(Panel);
         for (phase, x, ns) in [(PointerPhase::Down, 20., 1_000_000), (PointerPhase::Move, 60., 20_000_000)] {
-            let _ = { let __ev = PointerEvent::from_source(source, phase, [x, 50.], [400., 100.], ns); let __press = hits.resolve_press(__ev.pos, &[], Some(__ev.source)); crate::dispatch_pointer_event(&mut components, __press, &mut shell, __ev, |_, _, _, _, _| false, |_, _| ()) };
+            let _ = { let __ev = PointerEvent::from_source(source, phase, [x, 50.], [400., 100.], ns); let __press = hits.resolve_press(__ev.pos, &[], Some(__ev.source)); crate::dispatch_pointer_event(&mut components, __press, &mut shell, __ev, |_, _| ()) };
         }
         assert!(components.has_capture(), "{source:?}");
         assert_eq!(shell.desired_cursor(), CursorIcon::ColResize, "{source:?}");
@@ -4398,7 +4398,7 @@ fn a_direct_control_owns_every_single_contact_until_a_second_finger_makes_it_a_c
     for (source, phase, pos, ms) in [(PointerSource::Touch { id: 1 }, Down, margin, 0), (PointerSource::Pen { tool_id: 0 }, Down, dial, 20),
         (PointerSource::Pen { tool_id: 0 }, Up, dial, 40), (PointerSource::Touch { id: 1 }, Up, margin, 60),
         (PointerSource::Touch { id: 2 }, Down, dial, 1_100), (PointerSource::Touch { id: 2 }, Up, dial, 1_120)] {
-        let _ = { let __ev = PointerEvent::from_source(source, phase, pos, [400., 400.], at(ms)); let __press = assembly.hits.resolve_press(__ev.pos, &[], Some(__ev.source)); crate::dispatch_pointer_event(&mut components, __press, &mut shell, __ev, |_, _, _, _, _| false, |_, _| ()) };
+        let _ = { let __ev = PointerEvent::from_source(source, phase, pos, [400., 400.], at(ms)); let __press = assembly.hits.resolve_press(__ev.pos, &[], Some(__ev.source)); crate::dispatch_pointer_event(&mut components, __press, &mut shell, __ev, |_, _| ()) };
     }
     let mounted = (components, assembly);
     assert_eq!(seen(&mounted), ["Down", "Down", "Up", "Down", "Up"], "a pen retires a finger's uncaptured press so the next finger presses at once");
@@ -4580,7 +4580,7 @@ fn a_part_activates_on_release_unless_it_declares_press_and_only_declared_handle
         let seen = Seen::default();
         components.push(Probe(seen.clone()));
         for (step, (phase, x)) in path.iter().enumerate() {
-            let _ = { let __ev = PointerEvent::mouse(MouseButton::Primary, *phase, [*x, 50.], [400., 100.], step as u64 * 10_000_000); let __press = hits.resolve_press(__ev.pos, &[], Some(__ev.source)); crate::dispatch_pointer_event(&mut components, __press, &mut shell, __ev, |_, _, _, _, _| false, |_, _| ()) };
+            let _ = { let __ev = PointerEvent::mouse(MouseButton::Primary, *phase, [*x, 50.], [400., 100.], step as u64 * 10_000_000); let __press = hits.resolve_press(__ev.pos, &[], Some(__ev.source)); crate::dispatch_pointer_event(&mut components, __press, &mut shell, __ev, |_, _| ()) };
         }
         seen.take()
     };
@@ -4626,7 +4626,7 @@ fn a_mouse_press_holds_only_on_parts_that_declare_a_mouse_hold() {
         let mut shell: WindowShell<u8, (), u8, u8> = WindowShell::new(0, 0, [90, 91, 92], ctk_scene::CornerCurve::SQUIRCLE);
         let mut components = Components::new(ctk_scene::CornerCurve::SQUIRCLE);
         components.push(Rows(held.clone()));
-        let _ = { let __ev = PointerEvent::mouse(MouseButton::Primary, PointerPhase::Down, [x, 50.], [400., 100.], 10_000_000); let __press = hits.resolve_press(__ev.pos, &[], Some(__ev.source)); crate::dispatch_pointer_event(&mut components, __press, &mut shell, __ev, |_, _, _, _, _| false, |_, _| ()) };
+        let _ = { let __ev = PointerEvent::mouse(MouseButton::Primary, PointerPhase::Down, [x, 50.], [400., 100.], 10_000_000); let __press = hits.resolve_press(__ev.pos, &[], Some(__ev.source)); crate::dispatch_pointer_event(&mut components, __press, &mut shell, __ev, |_, _| ()) };
         let _ = components.tick_gesture(&mut (), 10_000_000 + crate::LONG_PRESS_NS);
         assert_eq!(held.take(), expected, "mouse hold at x {x}");
     }
@@ -5185,7 +5185,7 @@ fn contact_signal_and_press_surface_follow_tactile_press_rules() {
 
     let touch = |id, phase, pos, t| PointerEvent::touch(id, phase, pos, vp, t).with_device_ns(t);
     let down = touch(1, PointerPhase::Down, [70.0, 70.0], 10 * MS);
-    let out = crate::dispatch_pointer_event(&mut comps, hits.resolve_press(down.pos, &[], Some(down.source)), &mut shell, down, |_, _, _, _, _| false, |_, _| env);
+    let out = crate::dispatch_pointer_event(&mut comps, hits.resolve_press(down.pos, &[], Some(down.source)), &mut shell, down, |_, _| env);
     assert!(out.needs_rebuild);
     assert_eq!(comps.contact(), Some(&(1, Part::Item(0))));
     assert_eq!(comps.pressed(), None, "touch in scroll path keeps PRESSED withheld");
@@ -5204,7 +5204,7 @@ fn contact_signal_and_press_surface_follow_tactile_press_rules() {
     assert!((comp_scale - ui_scale).abs() < 1e-5, "press_scale_at {ui_scale} must match compositor {comp_scale}");
 
     let up = touch(1, PointerPhase::Up, [70.0, 70.0], 60 * MS);
-    let out = crate::dispatch_pointer_event(&mut comps, hits.resolve_press(up.pos, &[], Some(up.source)), &mut shell, up, |_, _, _, _, _| false, |_, _| env);
+    let out = crate::dispatch_pointer_event(&mut comps, hits.resolve_press(up.pos, &[], Some(up.source)), &mut shell, up, |_, _| env);
     assert!(out.needs_rebuild);
     assert_eq!(comps.contact(), None);
 
@@ -5224,50 +5224,50 @@ fn contact_signal_and_press_surface_follow_tactile_press_rules() {
     assert!(!comp_motion.is_active());
 
     let sec = PointerEvent::mouse(MouseButton::Secondary, PointerPhase::Down, [70.0, 70.0], vp, 900 * MS);
-    let _ = crate::dispatch_pointer_event(&mut comps, hits.resolve_press(sec.pos, &[], Some(sec.source)), &mut shell, sec, |_, _, _, _, _| false, |_, _| env);
+    let _ = crate::dispatch_pointer_event(&mut comps, hits.resolve_press(sec.pos, &[], Some(sec.source)), &mut shell, sec, |_, _| env);
     assert_eq!(comps.contact(), None, "secondary mouse must not set CONTACT");
     let mid = PointerEvent::mouse(MouseButton::Middle, PointerPhase::Down, [70.0, 70.0], vp, 910 * MS);
-    let _ = crate::dispatch_pointer_event(&mut comps, hits.resolve_press(mid.pos, &[], Some(mid.source)), &mut shell, mid, |_, _, _, _, _| false, |_, _| env);
+    let _ = crate::dispatch_pointer_event(&mut comps, hits.resolve_press(mid.pos, &[], Some(mid.source)), &mut shell, mid, |_, _| env);
     assert_eq!(comps.contact(), None, "middle mouse must not set CONTACT");
 
-    let _ = { let __ev = touch(2, PointerPhase::Down, [60.0, 170.0], 1000 * MS); let __press = hits.resolve_press(__ev.pos, &[], Some(__ev.source)); crate::dispatch_pointer_event(&mut comps, __press, &mut shell, __ev, |_, _, _, _, _| false, |_, _| env) };
+    let _ = { let __ev = touch(2, PointerPhase::Down, [60.0, 170.0], 1000 * MS); let __press = hits.resolve_press(__ev.pos, &[], Some(__ev.source)); crate::dispatch_pointer_event(&mut comps, __press, &mut shell, __ev, |_, _| env) };
     assert_eq!(comps.contact(), Some(&(1, Part::PlainTap)));
-    let _ = { let __ev = touch(2, PointerPhase::Move, [60.0, 210.0], 1010 * MS); let __press = hits.resolve_press(__ev.pos, &[], Some(__ev.source)); crate::dispatch_pointer_event(&mut comps, __press, &mut shell, __ev, |_, _, _, _, _| false, |_, _| env) };
+    let _ = { let __ev = touch(2, PointerPhase::Move, [60.0, 210.0], 1010 * MS); let __press = hits.resolve_press(__ev.pos, &[], Some(__ev.source)); crate::dispatch_pointer_event(&mut comps, __press, &mut shell, __ev, |_, _| env) };
     assert_eq!(comps.contact(), None, "slop past tap clears CONTACT even without drag competitor");
-    let _ = { let __ev = touch(2, PointerPhase::Up, [60.0, 210.0], 1020 * MS); let __press = hits.resolve_press(__ev.pos, &[], Some(__ev.source)); crate::dispatch_pointer_event(&mut comps, __press, &mut shell, __ev, |_, _, _, _, _| false, |_, _| env) };
+    let _ = { let __ev = touch(2, PointerPhase::Up, [60.0, 210.0], 1020 * MS); let __press = hits.resolve_press(__ev.pos, &[], Some(__ev.source)); crate::dispatch_pointer_event(&mut comps, __press, &mut shell, __ev, |_, _| env) };
 
-    let _ = { let __ev = touch(3, PointerPhase::Down, [190.0, 70.0], 1100 * MS); let __press = hits.resolve_press(__ev.pos, &[], Some(__ev.source)); crate::dispatch_pointer_event(&mut comps, __press, &mut shell, __ev, |_, _, _, _, _| false, |_, _| env) };
+    let _ = { let __ev = touch(3, PointerPhase::Down, [190.0, 70.0], 1100 * MS); let __press = hits.resolve_press(__ev.pos, &[], Some(__ev.source)); crate::dispatch_pointer_event(&mut comps, __press, &mut shell, __ev, |_, _| env) };
     assert_eq!(comps.contact(), Some(&(1, Part::Item(1))));
-    let _ = { let __ev = touch(3, PointerPhase::Move, [230.0, 70.0], 1110 * MS); let __press = hits.resolve_press(__ev.pos, &[], Some(__ev.source)); crate::dispatch_pointer_event(&mut comps, __press, &mut shell, __ev, |_, _, _, _, _| false, |_, _| env) };
+    let _ = { let __ev = touch(3, PointerPhase::Move, [230.0, 70.0], 1110 * MS); let __press = hits.resolve_press(__ev.pos, &[], Some(__ev.source)); crate::dispatch_pointer_event(&mut comps, __press, &mut shell, __ev, |_, _| env) };
     assert_eq!(comps.contact(), None, "drag winner replay must never re-arm CONTACT");
-    let _ = { let __ev = touch(3, PointerPhase::Up, [230.0, 70.0], 1120 * MS); let __press = hits.resolve_press(__ev.pos, &[], Some(__ev.source)); crate::dispatch_pointer_event(&mut comps, __press, &mut shell, __ev, |_, _, _, _, _| false, |_, _| env) };
+    let _ = { let __ev = touch(3, PointerPhase::Up, [230.0, 70.0], 1120 * MS); let __press = hits.resolve_press(__ev.pos, &[], Some(__ev.source)); crate::dispatch_pointer_event(&mut comps, __press, &mut shell, __ev, |_, _| env) };
 
-    let _ = { let __ev = touch(4, PointerPhase::Down, [70.0, 70.0], 1200 * MS); let __press = hits.resolve_press(__ev.pos, &[], Some(__ev.source)); crate::dispatch_pointer_event(&mut comps, __press, &mut shell, __ev, |_, _, _, _, _| false, |_, _| env) };
+    let _ = { let __ev = touch(4, PointerPhase::Down, [70.0, 70.0], 1200 * MS); let __press = hits.resolve_press(__ev.pos, &[], Some(__ev.source)); crate::dispatch_pointer_event(&mut comps, __press, &mut shell, __ev, |_, _| env) };
     assert_eq!(comps.contact(), Some(&(1, Part::Item(0))));
-    let _ = { let __ev = touch(5, PointerPhase::Down, [180.0, 70.0], 1210 * MS); let __press = hits.resolve_press(__ev.pos, &[], Some(__ev.source)); crate::dispatch_pointer_event(&mut comps, __press, &mut shell, __ev, |_, _, _, _, _| false, |_, _| env) };
+    let _ = { let __ev = touch(5, PointerPhase::Down, [180.0, 70.0], 1210 * MS); let __press = hits.resolve_press(__ev.pos, &[], Some(__ev.source)); crate::dispatch_pointer_event(&mut comps, __press, &mut shell, __ev, |_, _| env) };
     assert_eq!(comps.contact(), None, "second finger clears CONTACT");
-    let _ = { let __ev = touch(4, PointerPhase::Cancel, [70.0, 70.0], 1220 * MS); let __press = hits.resolve_press(__ev.pos, &[], Some(__ev.source)); crate::dispatch_pointer_event(&mut comps, __press, &mut shell, __ev, |_, _, _, _, _| false, |_, _| env) };
-    let _ = { let __ev = touch(5, PointerPhase::Cancel, [180.0, 70.0], 1220 * MS); let __press = hits.resolve_press(__ev.pos, &[], Some(__ev.source)); crate::dispatch_pointer_event(&mut comps, __press, &mut shell, __ev, |_, _, _, _, _| false, |_, _| env) };
+    let _ = { let __ev = touch(4, PointerPhase::Cancel, [70.0, 70.0], 1220 * MS); let __press = hits.resolve_press(__ev.pos, &[], Some(__ev.source)); crate::dispatch_pointer_event(&mut comps, __press, &mut shell, __ev, |_, _| env) };
+    let _ = { let __ev = touch(5, PointerPhase::Cancel, [180.0, 70.0], 1220 * MS); let __press = hits.resolve_press(__ev.pos, &[], Some(__ev.source)); crate::dispatch_pointer_event(&mut comps, __press, &mut shell, __ev, |_, _| env) };
 
-    let _ = { let __ev = touch(6, PointerPhase::Down, [70.0, 70.0], 1300 * MS); let __press = hits.resolve_press(__ev.pos, &[], Some(__ev.source)); crate::dispatch_pointer_event(&mut comps, __press, &mut shell, __ev, |_, _, _, _, _| false, |_, _| env) };
+    let _ = { let __ev = touch(6, PointerPhase::Down, [70.0, 70.0], 1300 * MS); let __press = hits.resolve_press(__ev.pos, &[], Some(__ev.source)); crate::dispatch_pointer_event(&mut comps, __press, &mut shell, __ev, |_, _| env) };
     let tip = crate::DefaultTheme::dark().tooltip_style(crate::DefaultClass, crate::SurfaceTone::Opaque);
     let _ = crate::dispatch_timers(&mut comps, &mut shell, 1300 * MS + crate::LONG_PRESS_NS + MS, &tip, |_| env);
     assert_eq!(comps.contact(), Some(&(1, Part::Item(0))), "declined hold keeps CONTACT");
-    let _ = { let __ev = touch(6, PointerPhase::Cancel, [70.0, 70.0], 2000 * MS); let __press = hits.resolve_press(__ev.pos, &[], Some(__ev.source)); crate::dispatch_pointer_event(&mut comps, __press, &mut shell, __ev, |_, _, _, _, _| false, |_, _| env) };
+    let _ = { let __ev = touch(6, PointerPhase::Cancel, [70.0, 70.0], 2000 * MS); let __press = hits.resolve_press(__ev.pos, &[], Some(__ev.source)); crate::dispatch_pointer_event(&mut comps, __press, &mut shell, __ev, |_, _| env) };
     assert_eq!(comps.contact(), None);
 
     env.accept_hold = true;
-    let _ = { let __ev = touch(7, PointerPhase::Down, [70.0, 70.0], 2100 * MS); let __press = hits.resolve_press(__ev.pos, &[], Some(__ev.source)); crate::dispatch_pointer_event(&mut comps, __press, &mut shell, __ev, |_, _, _, _, _| false, |_, _| env) };
+    let _ = { let __ev = touch(7, PointerPhase::Down, [70.0, 70.0], 2100 * MS); let __press = hits.resolve_press(__ev.pos, &[], Some(__ev.source)); crate::dispatch_pointer_event(&mut comps, __press, &mut shell, __ev, |_, _| env) };
     let _ = crate::dispatch_timers(&mut comps, &mut shell, 2100 * MS + crate::LONG_PRESS_NS + MS, &tip, |_| env);
     assert_eq!(comps.contact(), None, "accepted hold clears CONTACT");
-    let _ = { let __ev = touch(7, PointerPhase::Cancel, [70.0, 70.0], 2700 * MS); let __press = hits.resolve_press(__ev.pos, &[], Some(__ev.source)); crate::dispatch_pointer_event(&mut comps, __press, &mut shell, __ev, |_, _, _, _, _| false, |_, _| env) };
+    let _ = { let __ev = touch(7, PointerPhase::Cancel, [70.0, 70.0], 2700 * MS); let __press = hits.resolve_press(__ev.pos, &[], Some(__ev.source)); crate::dispatch_pointer_event(&mut comps, __press, &mut shell, __ev, |_, _| env) };
 
-    let _ = { let __ev = touch(8, PointerPhase::Down, [180.0, 170.0], 2800 * MS); let __press = hits.resolve_press(__ev.pos, &[], Some(__ev.source)); crate::dispatch_pointer_event(&mut comps, __press, &mut shell, __ev, |_, _, _, _, _| false, |_, _| env) };
+    let _ = { let __ev = touch(8, PointerPhase::Down, [180.0, 170.0], 2800 * MS); let __press = hits.resolve_press(__ev.pos, &[], Some(__ev.source)); crate::dispatch_pointer_event(&mut comps, __press, &mut shell, __ev, |_, _| env) };
     let (_, _) = build(&mut comps, &env, &mut damage, &mut ui_motion, 2800 * MS, false);
     assert!(ui_motion.declared_scales().is_empty(), "disabled item never shrinks");
-    let _ = { let __ev = touch(8, PointerPhase::Up, [180.0, 170.0], 2810 * MS); let __press = hits.resolve_press(__ev.pos, &[], Some(__ev.source)); crate::dispatch_pointer_event(&mut comps, __press, &mut shell, __ev, |_, _, _, _, _| false, |_, _| env) };
+    let _ = { let __ev = touch(8, PointerPhase::Up, [180.0, 170.0], 2810 * MS); let __press = hits.resolve_press(__ev.pos, &[], Some(__ev.source)); crate::dispatch_pointer_event(&mut comps, __press, &mut shell, __ev, |_, _| env) };
 
-    let _ = { let __ev = touch(9, PointerPhase::Down, [70.0, 70.0], 2900 * MS); let __press = hits.resolve_press(__ev.pos, &[], Some(__ev.source)); crate::dispatch_pointer_event(&mut comps, __press, &mut shell, __ev, |_, _, _, _, _| false, |_, _| env) };
+    let _ = { let __ev = touch(9, PointerPhase::Down, [70.0, 70.0], 2900 * MS); let __press = hits.resolve_press(__ev.pos, &[], Some(__ev.source)); crate::dispatch_pointer_event(&mut comps, __press, &mut shell, __ev, |_, _| env) };
     let (_, _) = build(&mut comps, &env, &mut damage, &mut ui_motion, 2900 * MS, false);
     assert_eq!(ui_motion.declared_scales().len(), 1, "normal motion emits scale transform before toggle");
     comps.set_reduced_motion(true);
@@ -5380,7 +5380,7 @@ fn fixed_press_slots_isolate_new_stable_transforms_preserve_nested_children_and_
 
     let (_, hits) = build(&mut comps, &env, &mut damage, &mut ui_motion, 0);
     let down = PointerEvent::mouse(MouseButton::Primary, PointerPhase::Down, [150.0, 50.0], vp, 10 * MS);
-    let _ = crate::dispatch_pointer_event(&mut comps, hits.resolve_press(down.pos, &[], Some(down.source)), &mut shell, down, |_, _, _, _, _| false, |_, _| ());
+    let _ = crate::dispatch_pointer_event(&mut comps, hits.resolve_press(down.pos, &[], Some(down.source)), &mut shell, down, |_, _| ());
     let (pressed, hits) = build(&mut comps, &env, &mut damage, &mut ui_motion, 10 * MS);
 
     let icon_bounds = pressed.display_list.commands[1].world_bounds(&pressed.transforms);
@@ -5389,7 +5389,7 @@ fn fixed_press_slots_isolate_new_stable_transforms_preserve_nested_children_and_
     assert!((icon_bounds.width - 20.0 * 0.97).abs() < 1e-3);
 
     let up = PointerEvent::mouse(MouseButton::Primary, PointerPhase::Up, [150.0, 50.0], vp, 30 * MS);
-    let _ = crate::dispatch_pointer_event(&mut comps, hits.resolve_press(up.pos, &[], Some(up.source)), &mut shell, up, |_, _, _, _, _| false, |_, _| ());
+    let _ = crate::dispatch_pointer_event(&mut comps, hits.resolve_press(up.pos, &[], Some(up.source)), &mut shell, up, |_, _| ());
     env.open_drawer = true;
     let (with_drawer, _) = build(&mut comps, &env, &mut damage, &mut ui_motion, 30 * MS);
 
@@ -5502,7 +5502,7 @@ fn press_keys_are_scoped_per_owner_and_reconcile_end_schedules_return_repaint() 
 
     let (_, hits) = build(&mut comps, &env, &mut damage, &mut ui_motion, 0, false);
     let down = PointerEvent::mouse(MouseButton::Primary, PointerPhase::Down, [50.0, 50.0], vp, 10 * MS);
-    let _ = crate::dispatch_pointer_event(&mut comps, hits.resolve_press(down.pos, &[], Some(down.source)), &mut shell, down, |_, _, _, _, _| false, |_, _| ());
+    let _ = crate::dispatch_pointer_event(&mut comps, hits.resolve_press(down.pos, &[], Some(down.source)), &mut shell, down, |_, _| ());
     let (s1, hits) = build(&mut comps, &env, &mut damage, &mut ui_motion, 10 * MS, true);
     let (s2, _) = build(&mut comps, &env, &mut damage, &mut ui_motion, 50 * MS, true);
     assert_eq!(ui_motion.declared_scales().len(), 1);
@@ -5511,13 +5511,13 @@ fn press_keys_are_scoped_per_owner_and_reconcile_end_schedules_return_repaint() 
     assert!(comps.press_scale_at(&1, ("brush", 7u8), 50 * MS) < 0.99);
     assert_eq!(comps.press_scale_at(&2, ("brush", 7u8), 50 * MS), 1.0);
     let up = PointerEvent::mouse(MouseButton::Primary, PointerPhase::Up, [50.0, 50.0], vp, 60 * MS);
-    let _ = crate::dispatch_pointer_event(&mut comps, hits.resolve_press(up.pos, &[], Some(up.source)), &mut shell, up, |_, _, _, _, _| false, |_, _| ());
+    let _ = crate::dispatch_pointer_event(&mut comps, hits.resolve_press(up.pos, &[], Some(up.source)), &mut shell, up, |_, _| ());
     let (_, _) = build(&mut comps, &env, &mut damage, &mut ui_motion, 900 * MS, false);
 
     env.has_scroll = true;
     let (_, hits) = build(&mut comps, &env, &mut damage, &mut ui_motion, 910 * MS, true);
     let tdown = PointerEvent::touch(1, PointerPhase::Down, [50.0, 50.0], vp, 920 * MS).with_device_ns(920 * MS);
-    let _ = crate::dispatch_pointer_event(&mut comps, hits.resolve_press(tdown.pos, &[], Some(tdown.source)), &mut shell, tdown, |_, _, _, _, _| false, |_, _| ());
+    let _ = crate::dispatch_pointer_event(&mut comps, hits.resolve_press(tdown.pos, &[], Some(tdown.source)), &mut shell, tdown, |_, _| ());
     let (_, _) = build(&mut comps, &env, &mut damage, &mut ui_motion, 920 * MS, false);
     assert!((ui_motion.declared_scales()[0].target - 0.97).abs() < 1e-5);
 
@@ -5535,16 +5535,16 @@ fn press_keys_are_scoped_per_owner_and_reconcile_end_schedules_return_repaint() 
     let (_, hits) = build(&mut comps, &env, &mut damage, &mut ui_motion, 2000 * MS, false);
     assert!(ui_motion.declared_scales().is_empty());
     let left_down = PointerEvent::mouse(MouseButton::Primary, PointerPhase::Down, [50.0, 50.0], vp, 2010 * MS);
-    let _ = crate::dispatch_pointer_event(&mut comps, hits.resolve_press(left_down.pos, &[], Some(left_down.source)), &mut shell, left_down, |_, _, _, _, _| false, |_, _| ());
+    let _ = crate::dispatch_pointer_event(&mut comps, hits.resolve_press(left_down.pos, &[], Some(left_down.source)), &mut shell, left_down, |_, _| ());
     let (_, hits) = build(&mut comps, &env, &mut damage, &mut ui_motion, 2010 * MS, false);
     let left_up = PointerEvent::mouse(MouseButton::Primary, PointerPhase::Up, [50.0, 50.0], vp, 2030 * MS);
-    let _ = crate::dispatch_pointer_event(&mut comps, hits.resolve_press(left_up.pos, &[], Some(left_up.source)), &mut shell, left_up, |_, _, _, _, _| false, |_, _| ());
+    let _ = crate::dispatch_pointer_event(&mut comps, hits.resolve_press(left_up.pos, &[], Some(left_up.source)), &mut shell, left_up, |_, _| ());
     let (_, hits) = build(&mut comps, &env, &mut damage, &mut ui_motion, 2030 * MS, false);
     let left_slot = ui_motion.declared_scales()[0].transform;
 
     comps.sync_transition_theme(1);
     let right_down = PointerEvent::mouse(MouseButton::Primary, PointerPhase::Down, [180.0, 50.0], vp, 2040 * MS);
-    let _ = crate::dispatch_pointer_event(&mut comps, hits.resolve_press(right_down.pos, &[], Some(right_down.source)), &mut shell, right_down, |_, _, _, _, _| false, |_, _| ());
+    let _ = crate::dispatch_pointer_event(&mut comps, hits.resolve_press(right_down.pos, &[], Some(right_down.source)), &mut shell, right_down, |_, _| ());
     let (_, _) = build(&mut comps, &env, &mut damage, &mut ui_motion, 2040 * MS, false);
     assert_eq!(ui_motion.declared_scales().len(), 2, "theme change must preserve returning slot");
     assert_ne!(ui_motion.declared_scales()[0].transform, ui_motion.declared_scales()[1].transform);
@@ -6444,7 +6444,7 @@ fn hold_drag_and_hold_targets_dispatch_long_press_when_move_or_up_beats_timer_ti
     let mut shell: WindowShell<(), (), u8, u8> = WindowShell::new(0, 0, [0; 3], ctk_scene::CornerCurve::SQUIRCLE);
     let send = |comps: &mut Components<GalleryMock>, shell: &mut WindowShell<(), (), u8, u8>, phase, pos, at| {
         let ev = PointerEvent::touch(1, phase, pos, vp, at).with_device_ns(at);
-        dispatch_pointer_event(comps, hits.resolve_press(ev.pos, &[], Some(ev.source)), shell, ev, |_, _, _, _, _| false, |_, _| ())
+        dispatch_pointer_event(comps, hits.resolve_press(ev.pos, &[], Some(ev.source)), shell, ev, |_, _| ())
     };
 
     let _ = send(&mut comps, &mut shell, PointerPhase::Down, [90.0, 90.0], t0);
@@ -6549,7 +6549,7 @@ fn control_double_tap_policy_windows_timings_devices_and_widgets() {
         let mut send = |src, phase, pos, dev_ns| {
             let now = ui_now.unwrap_or(dev_ns);
             let ev = PointerEvent::from_source(src, phase, pos, vp, now).with_device_ns(dev_ns);
-            dispatch_pointer_event(&mut comps, hits.resolve_press(ev.pos, &[], Some(ev.source)), &mut shell, ev, |_, _, _, _, _| false, |_, _| ()).intents_vec()
+            dispatch_pointer_event(&mut comps, hits.resolve_press(ev.pos, &[], Some(ev.source)), &mut shell, ev, |_, _| ()).intents_vec()
         };
         let mut acts = Vec::new();
         acts.extend(send(s1, PointerPhase::Down, p1, d1));
@@ -6649,7 +6649,7 @@ fn control_double_tap_policy_windows_timings_devices_and_widgets() {
         let vp = [400.0, 800.0];
         let send = |comps: &mut Components<TapMock>, shell: &mut WindowShell<(), (), u8, u8>, src, phase, pos, t| {
             let ev = PointerEvent::from_source(src, phase, pos, vp, t).with_device_ns(t);
-            dispatch_pointer_event(comps, hits.resolve_press(ev.pos, &[], Some(ev.source)), shell, ev, |_, _, _, _, _| false, |_, _| ()).intents_vec()
+            dispatch_pointer_event(comps, hits.resolve_press(ev.pos, &[], Some(ev.source)), shell, ev, |_, _| ()).intents_vec()
         };
         assert_eq!(send(&mut comps, &mut shell, mouse, PointerPhase::Down, [20.0, 20.0], 10 * ms), vec![]);
         assert_eq!(send(&mut comps, &mut shell, mouse, PointerPhase::Up, [20.0, 20.0], 20 * ms), vec![ClickAct::Click(1, 1)]);
@@ -6945,7 +6945,7 @@ fn touch_double_tap_fires_on_second_down_before_release() {
     let mut shell: WindowShell<(), (), u8, u8> = WindowShell::new(0, 0, [0; 3], ctk_scene::CornerCurve::SQUIRCLE);
     let send = |comps: &mut Components<DoubleTapProbe>, shell: &mut WindowShell<(), (), u8, u8>, src, phase, pos, t| {
         let ev = PointerEvent::from_source(src, phase, pos, vp, t).with_device_ns(t);
-        dispatch_pointer_event(comps, hits.resolve_press(ev.pos, &[], Some(ev.source)), shell, ev, |_, _, _, _, _| false, |_, _| ()).intents_vec()
+        dispatch_pointer_event(comps, hits.resolve_press(ev.pos, &[], Some(ev.source)), shell, ev, |_, _| ()).intents_vec()
     };
     let f1 = PointerSource::Touch { id: 1 };
     let f2 = PointerSource::Touch { id: 2 };
@@ -7133,7 +7133,7 @@ fn mouse_text_and_title_use_down_to_down_and_ordinary_control_keeps_in_bounds_dr
         let mut shell: WindowShell<(), (), u8, u8> = WindowShell::new(0, 0, [0; 3], ctk_scene::CornerCurve::SQUIRCLE);
         let send = |comps: &mut Components<BtnRig>, shell: &mut WindowShell<(), (), u8, u8>, phase, pos, t| {
             let ev = PointerEvent::from_source(mouse, phase, pos, vp, t).with_device_ns(t);
-            dispatch_pointer_event(comps, hits.resolve_press(ev.pos, &[], Some(ev.source)), shell, ev, |_, _, _, _, _| false, |_, _| ()).intents_vec()
+            dispatch_pointer_event(comps, hits.resolve_press(ev.pos, &[], Some(ev.source)), shell, ev, |_, _| ()).intents_vec()
         };
         assert_eq!(send(&mut comps, &mut shell, PointerPhase::Down, [10.0, 20.0], 10 * ms), vec![]);
         assert_eq!(send(&mut comps, &mut shell, PointerPhase::Move, [19.0, 20.0], 20 * ms), vec![]);
@@ -7185,7 +7185,7 @@ fn mouse_press_activated_control_does_not_emit_release_double_click() {
     let mut shell: WindowShell<(), (), u8, u8> = WindowShell::new(0, 0, [0; 3], ctk_scene::CornerCurve::SQUIRCLE);
     let mut send = |phase, t| {
         let ev = PointerEvent::from_source(mouse, phase, [20.0, 20.0], vp, t).with_device_ns(t);
-        dispatch_pointer_event(&mut comps, hits.resolve_press(ev.pos, &[], Some(ev.source)), &mut shell, ev, |_, _, _, _, _| false, |_, _| ()).intents_vec()
+        dispatch_pointer_event(&mut comps, hits.resolve_press(ev.pos, &[], Some(ev.source)), &mut shell, ev, |_, _| ()).intents_vec()
     };
     let _ = send(PointerPhase::Down, 10 * ms);
     let _ = send(PointerPhase::Up, 20 * ms);
@@ -7293,7 +7293,7 @@ fn dial_copy_and_idle_blur_clear_double_click_seed() {
         let mut shell: WindowShell<(), (), u8, u8> = WindowShell::new(0, 0, [0; 3], ctk_scene::CornerCurve::SQUIRCLE);
         let send = |comps: &mut Components<DialComp>, shell: &mut WindowShell<(), (), u8, u8>, phase, t| {
             let ev = PointerEvent::from_source(mouse, phase, [14.0, 26.0], vp, t).with_device_ns(t);
-            dispatch_pointer_event(comps, hits.resolve_press(ev.pos, &[], Some(ev.source)), shell, ev, |_, _, _, _, _| false, |_, _| ()).intents_vec()
+            dispatch_pointer_event(comps, hits.resolve_press(ev.pos, &[], Some(ev.source)), shell, ev, |_, _| ()).intents_vec()
         };
         let _ = send(&mut comps, &mut shell, PointerPhase::Down, 10 * ms);
         let _ = send(&mut comps, &mut shell, PointerPhase::Up, 20 * ms);
@@ -7357,7 +7357,7 @@ fn outside_numeric_label_release_does_not_seed_double_click() {
     let mut shell: WindowShell<(), (), u8, u8> = WindowShell::new(0, 0, [0; 3], ctk_scene::CornerCurve::SQUIRCLE);
     let mut send = |phase, pos, t| {
         let ev = PointerEvent::from_source(mouse, phase, pos, vp, t).with_device_ns(t);
-        dispatch_pointer_event(&mut comps, hits.resolve_press(ev.pos, &[], Some(ev.source)), &mut shell, ev, |_, _, _, _, _| false, |_, _| ()).intents_vec()
+        dispatch_pointer_event(&mut comps, hits.resolve_press(ev.pos, &[], Some(ev.source)), &mut shell, ev, |_, _| ()).intents_vec()
     };
     let inside = [60.0, 42.0];
     let outside = [60.0, 46.0];
@@ -7419,17 +7419,17 @@ fn keyed_tap_seed_clears_when_target_disappears_in_live_mount() {
     let hits1 = build(&mut comps, true);
     let dummy = (MountId::new(WidgetId::next(), MountGeneration::INITIAL), 99);
     let mut shell: WindowShell<(), (), (MountId, u8), u8> = WindowShell::new(0, 0, [dummy; 3], ctk_scene::CornerCurve::SQUIRCLE);
-    let _ = { let __ev = PointerEvent::from_source(f1, PointerPhase::Down, [40.0, 35.0], vp, 10 * ms).with_device_ns(10 * ms); let __press = hits1.resolve_press(__ev.pos, &[], Some(__ev.source)); dispatch_pointer_event(&mut comps, __press, &mut shell, __ev, |_, _, _, _, _| false, |_, _| ()) };
-    let _ = { let __ev = PointerEvent::from_source(f1, PointerPhase::Up, [40.0, 35.0], vp, 20 * ms).with_device_ns(20 * ms); let __press = hits1.resolve_press(__ev.pos, &[], Some(__ev.source)); dispatch_pointer_event(&mut comps, __press, &mut shell, __ev, |_, _, _, _, _| false, |_, _| ()) };
-    let baseline = { let __ev = PointerEvent::from_source(f2, PointerPhase::Down, [40.0, 35.0], vp, 80 * ms).with_device_ns(80 * ms); let __press = hits1.resolve_press(__ev.pos, &[], Some(__ev.source)); dispatch_pointer_event(&mut comps, __press, &mut shell, __ev, |_, _, _, _, _| false, |_, _| ()) }.intents_vec();
-    let _ = { let __ev = PointerEvent::from_source(f2, PointerPhase::Up, [40.0, 35.0], vp, 90 * ms).with_device_ns(90 * ms); let __press = hits1.resolve_press(__ev.pos, &[], Some(__ev.source)); dispatch_pointer_event(&mut comps, __press, &mut shell, __ev, |_, _, _, _, _| false, |_, _| ()) };
+    let _ = { let __ev = PointerEvent::from_source(f1, PointerPhase::Down, [40.0, 35.0], vp, 10 * ms).with_device_ns(10 * ms); let __press = hits1.resolve_press(__ev.pos, &[], Some(__ev.source)); dispatch_pointer_event(&mut comps, __press, &mut shell, __ev, |_, _| ()) };
+    let _ = { let __ev = PointerEvent::from_source(f1, PointerPhase::Up, [40.0, 35.0], vp, 20 * ms).with_device_ns(20 * ms); let __press = hits1.resolve_press(__ev.pos, &[], Some(__ev.source)); dispatch_pointer_event(&mut comps, __press, &mut shell, __ev, |_, _| ()) };
+    let baseline = { let __ev = PointerEvent::from_source(f2, PointerPhase::Down, [40.0, 35.0], vp, 80 * ms).with_device_ns(80 * ms); let __press = hits1.resolve_press(__ev.pos, &[], Some(__ev.source)); dispatch_pointer_event(&mut comps, __press, &mut shell, __ev, |_, _| ()) }.intents_vec();
+    let _ = { let __ev = PointerEvent::from_source(f2, PointerPhase::Up, [40.0, 35.0], vp, 90 * ms).with_device_ns(90 * ms); let __press = hits1.resolve_press(__ev.pos, &[], Some(__ev.source)); dispatch_pointer_event(&mut comps, __press, &mut shell, __ev, |_, _| ()) };
     assert_eq!(baseline, vec![2], "keyed target must pair when target stays live");
 
-    let _ = { let __ev = PointerEvent::from_source(f1, PointerPhase::Down, [40.0, 35.0], vp, 500 * ms).with_device_ns(500 * ms); let __press = hits1.resolve_press(__ev.pos, &[], Some(__ev.source)); dispatch_pointer_event(&mut comps, __press, &mut shell, __ev, |_, _, _, _, _| false, |_, _| ()) };
-    let _ = { let __ev = PointerEvent::from_source(f1, PointerPhase::Up, [40.0, 35.0], vp, 510 * ms).with_device_ns(510 * ms); let __press = hits1.resolve_press(__ev.pos, &[], Some(__ev.source)); dispatch_pointer_event(&mut comps, __press, &mut shell, __ev, |_, _, _, _, _| false, |_, _| ()) };
+    let _ = { let __ev = PointerEvent::from_source(f1, PointerPhase::Down, [40.0, 35.0], vp, 500 * ms).with_device_ns(500 * ms); let __press = hits1.resolve_press(__ev.pos, &[], Some(__ev.source)); dispatch_pointer_event(&mut comps, __press, &mut shell, __ev, |_, _| ()) };
+    let _ = { let __ev = PointerEvent::from_source(f1, PointerPhase::Up, [40.0, 35.0], vp, 510 * ms).with_device_ns(510 * ms); let __press = hits1.resolve_press(__ev.pos, &[], Some(__ev.source)); dispatch_pointer_event(&mut comps, __press, &mut shell, __ev, |_, _| ()) };
     let _ = build(&mut comps, false);
     let hits3 = build(&mut comps, true);
-    let d2 = { let __ev = PointerEvent::from_source(f2, PointerPhase::Down, [40.0, 35.0], vp, 570 * ms).with_device_ns(570 * ms); let __press = hits3.resolve_press(__ev.pos, &[], Some(__ev.source)); dispatch_pointer_event(&mut comps, __press, &mut shell, __ev, |_, _, _, _, _| false, |_, _| ()) }.intents_vec();
+    let d2 = { let __ev = PointerEvent::from_source(f2, PointerPhase::Down, [40.0, 35.0], vp, 570 * ms).with_device_ns(570 * ms); let __press = hits3.resolve_press(__ev.pos, &[], Some(__ev.source)); dispatch_pointer_event(&mut comps, __press, &mut shell, __ev, |_, _| ()) }.intents_vec();
     assert!(d2.is_empty(), "keyed tap seed must clear when its hit target disappears even if mount stays live: {d2:?}");
 }
 
@@ -7469,7 +7469,7 @@ fn gesture_group_transform_accumulates_reduced_motion_before_claiming() {
     let mut shell: WindowShell<(), (), u8, u8> = WindowShell::new(0, 0, [0; 3], ctk_scene::CornerCurve::SQUIRCLE);
     let mut send = |id, phase, pos, t| {
         let ev = PointerEvent::touch(id, phase, pos, vp, t).with_device_ns(t);
-        dispatch_pointer_event(&mut comps, hits.resolve_press(ev.pos, &[], Some(ev.source)), &mut shell, ev, |_, _, _, _, _| false, |_, _| ()).intents_vec()
+        dispatch_pointer_event(&mut comps, hits.resolve_press(ev.pos, &[], Some(ev.source)), &mut shell, ev, |_, _| ()).intents_vec()
     };
     assert!(send(1, PointerPhase::Down, [100.0, 100.0], 10 * ms).is_empty());
     assert!(send(2, PointerPhase::Down, [300.0, 100.0], 11 * ms).is_empty());
@@ -7558,40 +7558,47 @@ fn exclusive_touch_ignores_second_finger_while_ordinary_controls_and_chords_keep
     let hits = assembly.hits;
     comps.set_focus_with_modality(Some(FOCUS_NODE), true);
     let mut shell: WindowShell<(), (), u8, u8> = WindowShell::new(0, 0, [0; 3], ctk_scene::CornerCurve::SQUIRCLE);
-    let mut on_down_calls = 0usize;
-    let send = |comps: &mut Components<Rig>, shell: &mut WindowShell<(), (), u8, u8>, on_down_calls: &mut usize, id, phase, pos, t| {
+    let style = DefaultTheme::dark().tooltip_style(DefaultClass, SurfaceTone::Opaque);
+    let show_tooltip = |shell: &mut WindowShell<(), (), u8, u8>, t| {
+        assert!(shell.open_tooltip(RAIL, "rail".into(), Rect::new(0.0, 0.0, 20.0, 20.0), &style, t));
+    };
+    let send = |comps: &mut Components<Rig>, shell: &mut WindowShell<(), (), u8, u8>, id, phase, pos, t| {
         let ev = PointerEvent::touch(id, phase, pos, vp, t).with_device_ns(t);
-        dispatch_pointer_event(comps, hits.resolve_press(ev.pos, &[], Some(ev.source)), shell, ev, |_, _, _, _, _| { *on_down_calls += 1; false }, |_, _| ()).intents_vec()
+        dispatch_pointer_event(comps, hits.resolve_press(ev.pos, &[], Some(ev.source)), shell, ev, |_, _| ()).intents_vec()
     };
 
-    assert!(send(&mut comps, &mut shell, &mut on_down_calls, 1, PointerPhase::Down, [30.0, 50.0], 10 * ms).is_empty());
-    assert_eq!(on_down_calls, 1);
+    show_tooltip(&mut shell, 5 * ms);
+    assert!(send(&mut comps, &mut shell, 1, PointerPhase::Down, [30.0, 50.0], 10 * ms).is_empty());
+    assert!(!shell.popups.has_active_tooltip(), "primary touch Down on exclusive rail closes tooltip");
     comps.set_focus_with_modality(Some(FOCUS_NODE), true);
-    assert!(send(&mut comps, &mut shell, &mut on_down_calls, 2, PointerPhase::Down, [110.0, 30.0], 20 * ms).is_empty());
-    assert!(send(&mut comps, &mut shell, &mut on_down_calls, 2, PointerPhase::Down, [380.0, 280.0], 25 * ms).is_empty());
-    assert_eq!(on_down_calls, 1, "extra touch while exclusive rail holds capture must not run on_down");
+    show_tooltip(&mut shell, 15 * ms);
+    assert!(send(&mut comps, &mut shell, 2, PointerPhase::Down, [110.0, 30.0], 20 * ms).is_empty());
+    assert!(send(&mut comps, &mut shell, 2, PointerPhase::Down, [380.0, 280.0], 25 * ms).is_empty());
+    assert!(shell.popups.has_active_tooltip(), "extra touch while exclusive rail holds capture must preserve pointer chrome");
     assert_eq!(comps.focused_node(), Some(FOCUS_NODE), "extra touch must not move focus to fallback");
     assert!(comps.focus_visible(), "extra touch must not clear focus_visible");
-    assert!(send(&mut comps, &mut shell, &mut on_down_calls, 1, PointerPhase::Move, [30.0, 90.0], 30 * ms).is_empty());
-    assert!(send(&mut comps, &mut shell, &mut on_down_calls, 2, PointerPhase::Up, [110.0, 30.0], 35 * ms).is_empty());
-    assert!(send(&mut comps, &mut shell, &mut on_down_calls, 1, PointerPhase::Up, [30.0, 90.0], 40 * ms).is_empty());
+    assert!(send(&mut comps, &mut shell, 1, PointerPhase::Move, [30.0, 90.0], 30 * ms).is_empty());
+    assert!(send(&mut comps, &mut shell, 2, PointerPhase::Up, [110.0, 30.0], 35 * ms).is_empty());
+    assert!(send(&mut comps, &mut shell, 1, PointerPhase::Up, [30.0, 90.0], 40 * ms).is_empty());
     assert_eq!(
         comps.get(&1).unwrap().events,
         vec![(RAIL, "down"), (RAIL, "move"), (RAIL, "up")],
         "sibling must receive no events while exclusive rail holds touch capture",
     );
 
-    assert!(send(&mut comps, &mut shell, &mut on_down_calls, 10, PointerPhase::Down, [110.0, 30.0], 60 * ms).is_empty());
-    assert_eq!(on_down_calls, 2);
-    assert!(send(&mut comps, &mut shell, &mut on_down_calls, 11, PointerPhase::Down, [380.0, 280.0], 70 * ms).is_empty());
-    assert_eq!(on_down_calls, 3, "ordinary non-exclusive control keeps existing routing for extra touches");
-    assert!(send(&mut comps, &mut shell, &mut on_down_calls, 11, PointerPhase::Up, [380.0, 280.0], 75 * ms).is_empty());
-    assert!(send(&mut comps, &mut shell, &mut on_down_calls, 10, PointerPhase::Up, [110.0, 30.0], 80 * ms).is_empty());
+    assert!(shell.popups.has_active_tooltip(), "tooltip remains open until next non-exclusive press");
+    assert!(send(&mut comps, &mut shell, 10, PointerPhase::Down, [110.0, 30.0], 60 * ms).is_empty());
+    assert!(!shell.popups.has_active_tooltip());
+    show_tooltip(&mut shell, 65 * ms);
+    assert!(send(&mut comps, &mut shell, 11, PointerPhase::Down, [380.0, 280.0], 70 * ms).is_empty());
+    assert!(!shell.popups.has_active_tooltip(), "ordinary non-exclusive control keeps existing routing for extra touches");
+    assert!(send(&mut comps, &mut shell, 11, PointerPhase::Up, [380.0, 280.0], 75 * ms).is_empty());
+    assert!(send(&mut comps, &mut shell, 10, PointerPhase::Up, [110.0, 30.0], 80 * ms).is_empty());
 
-    assert!(send(&mut comps, &mut shell, &mut on_down_calls, 3, PointerPhase::Down, [180.0, 50.0], 100 * ms).is_empty());
-    assert!(send(&mut comps, &mut shell, &mut on_down_calls, 4, PointerPhase::Down, [240.0, 50.0], 110 * ms).is_empty());
-    assert!(send(&mut comps, &mut shell, &mut on_down_calls, 3, PointerPhase::Up, [180.0, 50.0], 140 * ms).is_empty());
-    assert_eq!(send(&mut comps, &mut shell, &mut on_down_calls, 4, PointerPhase::Up, [240.0, 50.0], 150 * ms), vec![Intent::Tap(2)]);
+    assert!(send(&mut comps, &mut shell, 3, PointerPhase::Down, [180.0, 50.0], 100 * ms).is_empty());
+    assert!(send(&mut comps, &mut shell, 4, PointerPhase::Down, [240.0, 50.0], 110 * ms).is_empty());
+    assert!(send(&mut comps, &mut shell, 3, PointerPhase::Up, [180.0, 50.0], 140 * ms).is_empty());
+    assert_eq!(send(&mut comps, &mut shell, 4, PointerPhase::Up, [240.0, 50.0], 150 * ms), vec![Intent::Tap(2)]);
 
     for (start, drift, expected) in [(1_000, 12.0, vec![Intent::Tap(2)]), (2_000, 20.0, vec![])] {
         let (a, b) = ([180.0, 50.0], [240.0, 50.0]);
@@ -7599,8 +7606,8 @@ fn exclusive_touch_ignores_second_finger_while_ordinary_controls_and_chords_keep
             (5, PointerPhase::Down, a, 0), (6, PointerPhase::Down, b, 10),
             (5, PointerPhase::Move, [a[0], a[1] + drift], 30), (6, PointerPhase::Move, [b[0], b[1] + drift], 32),
             (5, PointerPhase::Up, [a[0], a[1] + drift], 60),
-        ] { assert!(send(&mut comps, &mut shell, &mut on_down_calls, id, phase, pos, (start + at) * ms).is_empty()); }
-        assert_eq!(send(&mut comps, &mut shell, &mut on_down_calls, 6, PointerPhase::Up, [b[0], b[1] + drift], (start + 70) * ms), expected, "{drift} pt drift with no pinch on offer");
+        ] { assert!(send(&mut comps, &mut shell, id, phase, pos, (start + at) * ms).is_empty()); }
+        assert_eq!(send(&mut comps, &mut shell, 6, PointerPhase::Up, [b[0], b[1] + drift], (start + 70) * ms), expected, "{drift} pt drift with no pinch on offer");
     }
 }
 
@@ -7648,7 +7655,7 @@ fn a_lift_says_where_its_second_tap_counts_and_an_axis_control_pairs_along_that_
                 for (phase, at, after) in [(PointerPhase::Down, pos, 80), (PointerPhase::Move, end, 8), (PointerPhase::Up, end, held)] {
                     now += after * ms;
                     let ev = PointerEvent::from_source(source, phase, at, vp, now).with_device_ns(now);
-                    out.extend(dispatch_pointer_event(&mut comps, hits.resolve_press(ev.pos, &[], Some(ev.source)), &mut shell, ev, |_, _, _, _, _| false, |_, _| ()).intents_vec());
+                    out.extend(dispatch_pointer_event(&mut comps, hits.resolve_press(ev.pos, &[], Some(ev.source)), &mut shell, ev, |_, _| ()).intents_vec());
                 }
             }
             out
@@ -7711,7 +7718,7 @@ fn held_press_past_policy_hold_ns_does_not_seed_double_tap() {
         let mut shell: WindowShell<(), (), u8, u8> = WindowShell::new(0, 0, [0; 3], ctk_scene::CornerCurve::SQUIRCLE);
         let mut send = |source, phase, t| {
             let ev = PointerEvent::from_source(source, phase, [50.0, 50.0], vp, t).with_device_ns(t);
-            dispatch_pointer_event(&mut comps, hits.resolve_press(ev.pos, &[], Some(ev.source)), &mut shell, ev, |_, _, _, _, _| false, |_, _| ()).intents_vec()
+            dispatch_pointer_event(&mut comps, hits.resolve_press(ev.pos, &[], Some(ev.source)), &mut shell, ev, |_, _| ()).intents_vec()
         };
 
         assert!(send(s1, PointerPhase::Down, 100 * ms).is_empty());
@@ -7862,7 +7869,7 @@ fn control_tap_with_drag_or_scroll_offers_defers_touch_double_tap_to_release() {
     let mut shell: WindowShell<(), (), u8, u8> = WindowShell::new(0, 0, [0; 3], ctk_scene::CornerCurve::SQUIRCLE);
     let mut send = |source, phase, pos, t| {
         let ev = PointerEvent::from_source(source, phase, pos, vp, t).with_device_ns(t);
-        dispatch_pointer_event(&mut comps, hits.resolve_press(ev.pos, &[], Some(ev.source)), &mut shell, ev, |_, _, _, _, _| false, |_, _| ()).intents_vec()
+        dispatch_pointer_event(&mut comps, hits.resolve_press(ev.pos, &[], Some(ev.source)), &mut shell, ev, |_, _| ()).intents_vec()
     };
     let t1 = PointerSource::Touch { id: 1 };
     let t2 = PointerSource::Touch { id: 2 };
@@ -7970,7 +7977,7 @@ fn yielding_or_scrollable_child_defers_touch_double_tap_to_release_even_with_too
         WindowShell::new(0, 0, [0; 3], ctk_scene::CornerCurve::SQUIRCLE);
     let mut send = |source, phase, pos, t| {
         let ev = PointerEvent::from_source(source, phase, pos, vp, t).with_device_ns(t);
-        dispatch_pointer_event(&mut comps, hits.resolve_press(ev.pos, &[], Some(ev.source)), &mut shell, ev, |_, _, _, _, _| false, |_, _| binding).intents_vec()
+        dispatch_pointer_event(&mut comps, hits.resolve_press(ev.pos, &[], Some(ev.source)), &mut shell, ev, |_, _| binding).intents_vec()
     };
     let t1 = PointerSource::Touch { id: 1 };
     let t2 = PointerSource::Touch { id: 2 };
@@ -8082,7 +8089,7 @@ fn plain_tap_child_under_multi_tap_only_parent_in_fitting_viewport_keeps_up_to_d
         WindowShell::new(0, 0, [0; 3], ctk_scene::CornerCurve::SQUIRCLE);
     let mut send = |source, phase, pos, t| {
         let ev = PointerEvent::from_source(source, phase, pos, vp, t).with_device_ns(t);
-        dispatch_pointer_event(&mut comps, hits.resolve_press(ev.pos, &[], Some(ev.source)), &mut shell, ev, |_, _, _, _, _| false, |_, _| binding).intents_vec()
+        dispatch_pointer_event(&mut comps, hits.resolve_press(ev.pos, &[], Some(ev.source)), &mut shell, ev, |_, _| binding).intents_vec()
     };
     let t1 = PointerSource::Touch { id: 1 };
     let t2 = PointerSource::Touch { id: 2 };
@@ -8134,7 +8141,7 @@ fn gesture_group_rule_three_withdraws_transform_for_third_finger_and_keeps_oppos
     };
     let step = |comps: &mut Components<GroupRig>, hits: &OwnedHits<u8, u8>, shell: &mut WindowShell<(), (), u8, u8>, id, phase, pos, t| {
         let ev = PointerEvent::touch(id, phase, pos, vp, t).with_device_ns(t);
-        dispatch_pointer_event(comps, hits.resolve_press(ev.pos, &[], Some(ev.source)), shell, ev, |_, _, _, _, _| false, |_, _| ()).intents_vec()
+        dispatch_pointer_event(comps, hits.resolve_press(ev.pos, &[], Some(ev.source)), shell, ev, |_, _| ()).intents_vec()
     };
 
     let (mut comps, hits, mut shell) = run();
@@ -8230,7 +8237,7 @@ fn list_row_and_tile_holds_keep_400ms_and_cancel_at_8pt() {
     ] {
         let (mut comps, hits, mut shell) = setup();
         let down = PointerEvent::touch(1, PointerPhase::Down, start, vp, 1_000 * ms).with_device_ns(1_000 * ms);
-        assert!(dispatch_pointer_event(&mut comps, hits.resolve_press(down.pos, &[], Some(down.source)), &mut shell, down, |_, _, _, _, _| false, |_, _| ()).intents_vec().is_empty());
+        assert!(dispatch_pointer_event(&mut comps, hits.resolve_press(down.pos, &[], Some(down.source)), &mut shell, down, |_, _| ()).intents_vec().is_empty());
         assert!(comps.tick_gesture(&mut (), 1_399 * ms).is_empty(), "{label}: no hold at 399 ms");
         let fired = comps.tick_gesture(&mut (), 1_400 * ms);
         assert_eq!(fired.len(), 1, "{label}: single hold fires at 400 ms");
@@ -8243,9 +8250,9 @@ fn list_row_and_tile_holds_keep_400ms_and_cancel_at_8pt() {
 
         let (mut comps, hits, mut shell) = setup();
         let down = PointerEvent::touch(2, PointerPhase::Down, start, vp, 1_000 * ms).with_device_ns(1_000 * ms);
-        dispatch_pointer_event(&mut comps, hits.resolve_press(down.pos, &[], Some(down.source)), &mut shell, down, |_, _, _, _, _| false, |_, _| ());
+        dispatch_pointer_event(&mut comps, hits.resolve_press(down.pos, &[], Some(down.source)), &mut shell, down, |_, _| ());
         let moved = PointerEvent::touch(2, PointerPhase::Move, [start[0] + shift[0], start[1] + shift[1]], vp, 1_050 * ms).with_device_ns(1_050 * ms);
-        dispatch_pointer_event(&mut comps, hits.resolve_press(moved.pos, &[], Some(moved.source)), &mut shell, moved, |_, _, _, _, _| false, |_, _| ());
+        dispatch_pointer_event(&mut comps, hits.resolve_press(moved.pos, &[], Some(moved.source)), &mut shell, moved, |_, _| ());
         assert!(comps.tick_gesture(&mut (), 1_400 * ms).is_empty(), "{label}: 8 pt move cancels hold at 400 ms");
         assert!(comps.tick_gesture(&mut (), 1_900 * ms).is_empty(), "{label}: 8 pt move never restarts hold");
     }
@@ -8495,10 +8502,10 @@ fn secondary_press_capture_tracks_until_up_or_cancel_without_setting_contact() {
     comps.build_scene(&(), vp, 1.0, &mut assembly.splice_target());
     let mut shell: WindowShell<(), (), u8, u8> = WindowShell::new(1, 1, [1; 3], ctk_scene::CornerCurve::SQUIRCLE);
 
-    let down = { let __ev = PointerEvent::mouse(MouseButton::Secondary, PointerPhase::Down, [50.0, 50.0], vp, 10); let __press = assembly.hits.resolve_press(__ev.pos, &[], Some(__ev.source)); crate::dispatch_pointer_event(&mut comps, __press, &mut shell, __ev, |_, _, _, _, _| false, |_, _| false) };
+    let down = { let __ev = PointerEvent::mouse(MouseButton::Secondary, PointerPhase::Down, [50.0, 50.0], vp, 10); let __press = assembly.hits.resolve_press(__ev.pos, &[], Some(__ev.source)); crate::dispatch_pointer_event(&mut comps, __press, &mut shell, __ev, |_, _| false) };
     assert!(down.intents_vec().is_empty() && !comps.has_capture());
 
-    let down = { let __ev = PointerEvent::mouse(MouseButton::Secondary, PointerPhase::Down, [50.0, 50.0], vp, 20); let __press = assembly.hits.resolve_press(__ev.pos, &[], Some(__ev.source)); crate::dispatch_pointer_event(&mut comps, __press, &mut shell, __ev, |_, _, _, _, _| false, |_, _| true) };
+    let down = { let __ev = PointerEvent::mouse(MouseButton::Secondary, PointerPhase::Down, [50.0, 50.0], vp, 20); let __press = assembly.hits.resolve_press(__ev.pos, &[], Some(__ev.source)); crate::dispatch_pointer_event(&mut comps, __press, &mut shell, __ev, |_, _| true) };
     assert_eq!(down.intents_vec(), [Ev::Down(MouseButton::Secondary)]);
     assert!(comps.has_capture());
     assert_eq!(comps.captured_owner(), Some(1));
@@ -8509,20 +8516,20 @@ fn secondary_press_capture_tracks_until_up_or_cancel_without_setting_contact() {
     let dup_sec = { let __ev = crate::SecondaryClickEvent { source: PointerSource::Mouse { button: MouseButton::Secondary }, pos: [50.0, 50.0], modifiers: KeyModifiers::default(), now_ns: 21 }; let __press = assembly.hits.resolve_press(__ev.pos, &[], Some(__ev.source)); crate::dispatch_secondary_click(&mut comps, __press, &mut shell, __ev, |_| false, |_, _| true) };
     assert!(dup_sec.consumed && dup_sec.intents_vec().is_empty());
 
-    let mv = { let __ev = PointerEvent::mouse(MouseButton::Secondary, PointerPhase::Move, [60.0, 60.0], vp, 30); let __press = assembly.hits.resolve_press(__ev.pos, &[], Some(__ev.source)); crate::dispatch_pointer_event(&mut comps, __press, &mut shell, __ev, |_, _, _, _, _| false, |_, _| false) };
+    let mv = { let __ev = PointerEvent::mouse(MouseButton::Secondary, PointerPhase::Move, [60.0, 60.0], vp, 30); let __press = assembly.hits.resolve_press(__ev.pos, &[], Some(__ev.source)); crate::dispatch_pointer_event(&mut comps, __press, &mut shell, __ev, |_, _| false) };
     assert_eq!(mv.intents_vec(), [Ev::Move(MouseButton::Secondary)]);
 
-    let up = { let __ev = PointerEvent::mouse(MouseButton::Secondary, PointerPhase::Up, [60.0, 60.0], vp, 40); let __press = assembly.hits.resolve_press(__ev.pos, &[], Some(__ev.source)); crate::dispatch_pointer_event(&mut comps, __press, &mut shell, __ev, |_, _, _, _, _| false, |_, _| false) };
+    let up = { let __ev = PointerEvent::mouse(MouseButton::Secondary, PointerPhase::Up, [60.0, 60.0], vp, 40); let __press = assembly.hits.resolve_press(__ev.pos, &[], Some(__ev.source)); crate::dispatch_pointer_event(&mut comps, __press, &mut shell, __ev, |_, _| false) };
     assert_eq!(up.intents_vec(), [Ev::Up(MouseButton::Secondary)]);
     assert!(!comps.has_capture());
     assert!(!comps.takes_secondary_click(&false, PointerSource::Mouse { button: MouseButton::Secondary }, &1));
     assert!(comps.takes_secondary_click(&true, PointerSource::Mouse { button: MouseButton::Secondary }, &1));
 
-    let _ = { let __ev = PointerEvent::mouse(MouseButton::Primary, PointerPhase::Down, [50.0, 50.0], vp, 50); let __press = assembly.hits.resolve_press(__ev.pos, &[], Some(__ev.source)); crate::dispatch_pointer_event(&mut comps, __press, &mut shell, __ev, |_, _, _, _, _| false, |_, _| true) };
+    let _ = { let __ev = PointerEvent::mouse(MouseButton::Primary, PointerPhase::Down, [50.0, 50.0], vp, 50); let __press = assembly.hits.resolve_press(__ev.pos, &[], Some(__ev.source)); crate::dispatch_pointer_event(&mut comps, __press, &mut shell, __ev, |_, _| true) };
     assert_eq!(comps.captured_primary_owner(), Some(1));
-    let sec_during_primary = { let __ev = PointerEvent::mouse(MouseButton::Secondary, PointerPhase::Down, [50.0, 50.0], vp, 60); let __press = assembly.hits.resolve_press(__ev.pos, &[], Some(__ev.source)); crate::dispatch_pointer_event(&mut comps, __press, &mut shell, __ev, |_, _, _, _, _| false, |_, _| true) };
+    let sec_during_primary = { let __ev = PointerEvent::mouse(MouseButton::Secondary, PointerPhase::Down, [50.0, 50.0], vp, 60); let __press = assembly.hits.resolve_press(__ev.pos, &[], Some(__ev.source)); crate::dispatch_pointer_event(&mut comps, __press, &mut shell, __ev, |_, _| true) };
     assert!(sec_during_primary.intents_vec().is_empty());
-    let primary_up = { let __ev = PointerEvent::mouse(MouseButton::Primary, PointerPhase::Up, [50.0, 50.0], vp, 70); let __press = assembly.hits.resolve_press(__ev.pos, &[], Some(__ev.source)); crate::dispatch_pointer_event(&mut comps, __press, &mut shell, __ev, |_, _, _, _, _| false, |_, _| true) };
+    let primary_up = { let __ev = PointerEvent::mouse(MouseButton::Primary, PointerPhase::Up, [50.0, 50.0], vp, 70); let __press = assembly.hits.resolve_press(__ev.pos, &[], Some(__ev.source)); crate::dispatch_pointer_event(&mut comps, __press, &mut shell, __ev, |_, _| true) };
     assert_eq!(primary_up.intents_vec(), [Ev::Up(MouseButton::Primary)]);
 }
 
@@ -8569,14 +8576,14 @@ fn hold_pickup_lifts_drag_without_delivering_long_press() {
     let tip = crate::DefaultTheme::dark().tooltip_style(crate::DefaultClass, crate::SurfaceTone::Opaque);
 
     let touch = |phase, pos, t| PointerEvent::touch(1, phase, pos, vp, t).with_device_ns(t);
-    let _ = { let __ev = touch(PointerPhase::Down, [40.0, 40.0], 10_000_000); let __press = assembly.hits.resolve_press(__ev.pos, &[], Some(__ev.source)); crate::dispatch_pointer_event(&mut comps, __press, &mut shell, __ev, |_, _, _, _, _| false, |_, _| ()) };
+    let _ = { let __ev = touch(PointerPhase::Down, [40.0, 40.0], 10_000_000); let __press = assembly.hits.resolve_press(__ev.pos, &[], Some(__ev.source)); crate::dispatch_pointer_event(&mut comps, __press, &mut shell, __ev, |_, _| ()) };
     let tick = crate::dispatch_timers(&mut comps, &mut shell, 10_000_000 + crate::LONG_PRESS_NS + 10_000_000, &tip, |_| ());
     assert!(tick.general.intents_vec().is_empty() && tick.gestures.iter().all(|(_, o)| o.intents_vec().is_empty()), "pickup hold must not emit LongPress");
 
-    let mv = { let __ev = touch(PointerPhase::Move, [64.0, 40.0], 10_000_000 + crate::LONG_PRESS_NS + 30_000_000); let __press = assembly.hits.resolve_press(__ev.pos, &[], Some(__ev.source)); crate::dispatch_pointer_event(&mut comps, __press, &mut shell, __ev, |_, _, _, _, _| false, |_, _| ()) };
+    let mv = { let __ev = touch(PointerPhase::Move, [64.0, 40.0], 10_000_000 + crate::LONG_PRESS_NS + 30_000_000); let __press = assembly.hits.resolve_press(__ev.pos, &[], Some(__ev.source)); crate::dispatch_pointer_event(&mut comps, __press, &mut shell, __ev, |_, _| ()) };
     assert_eq!(mv.intents_vec(), [Ev::Lifted, Ev::Moved]);
 
-    let up = { let __ev = touch(PointerPhase::Up, [64.0, 40.0], 10_000_000 + crate::LONG_PRESS_NS + 50_000_000); let __press = assembly.hits.resolve_press(__ev.pos, &[], Some(__ev.source)); crate::dispatch_pointer_event(&mut comps, __press, &mut shell, __ev, |_, _, _, _, _| false, |_, _| ()) };
+    let up = { let __ev = touch(PointerPhase::Up, [64.0, 40.0], 10_000_000 + crate::LONG_PRESS_NS + 50_000_000); let __press = assembly.hits.resolve_press(__ev.pos, &[], Some(__ev.source)); crate::dispatch_pointer_event(&mut comps, __press, &mut shell, __ev, |_, _| ()) };
     assert_eq!(up.intents_vec(), [Ev::Up]);
 }
 
@@ -9127,42 +9134,42 @@ fn click_dismiss_surface_propagates_on_tap_and_drops_on_drag_or_cancel() {
     let down1 = crate::PointerEvent::from_source(mouse, crate::PointerPhase::Down, [40.0, 20.0], vp, 10);
     let o_down1 = crate::dispatch_pointer_event(
         &mut comps, hits.resolve_press(down1.pos, &[], Some(down1.source)).with_surfaces(&surfaces, true),
-        &mut shell, down1, |_, _, _, _, _| false, |_, _| (),
+        &mut shell, down1, |_, _| (),
     );
     assert!(o_down1.surfaces_dismissed.is_empty());
     let up1 = crate::PointerEvent::from_source(mouse, crate::PointerPhase::Up, [40.0, 20.0], vp, 20);
     let o_up1 = crate::dispatch_pointer_event(
         &mut comps, hits.resolve_press(up1.pos, &[], Some(up1.source)).with_surfaces(&surfaces, true),
-        &mut shell, up1, |_, _, _, _, _| false, |_, _| (),
+        &mut shell, up1, |_, _| (),
     );
     assert_eq!(o_up1.surfaces_dismissed, vec![qm_id]);
 
     let down2 = crate::PointerEvent::from_source(touch, crate::PointerPhase::Down, [40.0, 80.0], vp, 100);
     let _ = crate::dispatch_pointer_event(
         &mut comps, hits.resolve_press(down2.pos, &[], Some(down2.source)).with_surfaces(&surfaces, true),
-        &mut shell, down2, |_, _, _, _, _| false, |_, _| (),
+        &mut shell, down2, |_, _| (),
     );
     let up2 = crate::PointerEvent::from_source(touch, crate::PointerPhase::Up, [40.0, 80.0], vp, 120);
     let o_up2 = crate::dispatch_pointer_event(
         &mut comps, hits.resolve_press(up2.pos, &[], Some(up2.source)).with_surfaces(&surfaces, true),
-        &mut shell, up2, |_, _, _, _, _| false, |_, _| (),
+        &mut shell, up2, |_, _| (),
     );
     assert_eq!(o_up2.surfaces_dismissed, vec![qm_id]);
 
     let down3 = crate::PointerEvent::from_source(touch, crate::PointerPhase::Down, [40.0, 80.0], vp, 200);
     let _ = crate::dispatch_pointer_event(
         &mut comps, hits.resolve_press(down3.pos, &[], Some(down3.source)).with_surfaces(&surfaces, true),
-        &mut shell, down3, |_, _, _, _, _| false, |_, _| (),
+        &mut shell, down3, |_, _| (),
     );
     let mv3 = crate::PointerEvent::from_source(touch, crate::PointerPhase::Move, [95.0, 80.0], vp, 220);
     let _ = crate::dispatch_pointer_event(
         &mut comps, hits.resolve_press(mv3.pos, &[], Some(mv3.source)).with_surfaces(&surfaces, true),
-        &mut shell, mv3, |_, _, _, _, _| false, |_, _| (),
+        &mut shell, mv3, |_, _| (),
     );
     let up3 = crate::PointerEvent::from_source(touch, crate::PointerPhase::Up, [95.0, 80.0], vp, 240);
     let o_up3 = crate::dispatch_pointer_event(
         &mut comps, hits.resolve_press(up3.pos, &[], Some(up3.source)).with_surfaces(&surfaces, true),
-        &mut shell, up3, |_, _, _, _, _| false, |_, _| (),
+        &mut shell, up3, |_, _| (),
     );
     assert!(o_up3.surfaces_dismissed.is_empty());
 }
@@ -9265,7 +9272,6 @@ fn ctk_invented_surface_steering_popup_shielding_and_opener_rebind() {
             hits.resolve_press(pos, &[], Some(mouse)).with_surfaces(entries, true),
             &mut shell,
             ev,
-            |_, _, _, _, _| false,
             |_, _| false,
         )
     };
@@ -9313,7 +9319,6 @@ fn ctk_invented_surface_steering_popup_shielding_and_opener_rebind() {
             .with_popup_state(outside_popup.state),
         &mut shell,
         ev_shielded,
-        |_, _, _, _, _| false,
         |_, _| false,
     );
     assert!(dispatched.surfaces_dismissed.is_empty(), "dispatch uses carried shielding and leaves drawer open");
@@ -9338,7 +9343,6 @@ fn ctk_invented_surface_steering_popup_shielding_and_opener_rebind() {
         hits_n.resolve_press([20.0, 20.0], &[], Some(mouse)).with_surfaces(&entries_n, true),
         &mut opened_state,
         ev,
-        |_, _, _, _, _| false,
         |s, _| {
             s.opened = true;
             s.opened

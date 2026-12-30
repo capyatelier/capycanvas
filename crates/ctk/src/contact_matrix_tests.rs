@@ -373,7 +373,7 @@ impl MatrixRig {
             }
         }
         let press = self.hits.resolve_press(ev.pos, &[], Some(ev.source)).with_popup_state(popup_state);
-        let out = dispatch_pointer_event(&mut self.components, press, &mut self.shell, ev, |_, _, _, _, _| false, |_, _| MatrixCtx::default());
+        let out = dispatch_pointer_event(&mut self.components, press, &mut self.shell, ev, |_, _| MatrixCtx::default());
         for op in &out.ops {
             if let UpdateOp::Intent(msg) = op {
                 self.events.push(*msg);
@@ -2572,7 +2572,7 @@ fn scroll_chain_respects_palm_suppression_hover_and_edge_back_preemption() {
         let btn = [60.0, 40.0];
         let send = |c: &mut Components<ChainComponent>, shell: &mut WindowShell<u8, u8, ChainTarget, u8>, src, phase, pos, t| {
             let ev = PointerEvent::from_source(src, phase, pos, viewport, t).with_device_ns(t);
-            dispatch_pointer_event(c, hits.resolve_press(ev.pos, &[], Some(ev.source)), shell, ev, |_, _, _, _, _| false, |_, _| ctx.clone())
+            dispatch_pointer_event(c, hits.resolve_press(ev.pos, &[], Some(ev.source)), shell, ev, |_, _| ctx.clone())
         };
 
         let _ = send(&mut c, &mut shell, pen, Down, btn, ms(0));
@@ -2599,7 +2599,7 @@ fn scroll_chain_respects_palm_suppression_hover_and_edge_back_preemption() {
         let btn = [60.0, 40.0];
         let send = |c: &mut Components<ChainComponent>, shell: &mut WindowShell<u8, u8, ChainTarget, u8>, src, phase, pos, t| {
             let ev = PointerEvent::from_source(src, phase, pos, viewport, t).with_device_ns(t);
-            dispatch_pointer_event(c, hits.resolve_press(ev.pos, &[], Some(ev.source)), shell, ev, |_, _, _, _, _| false, |_, _| ctx.clone())
+            dispatch_pointer_event(c, hits.resolve_press(ev.pos, &[], Some(ev.source)), shell, ev, |_, _| ctx.clone())
         };
 
         let _ = send(&mut c, &mut shell, touch, Down, btn, ms(0));
@@ -2633,7 +2633,7 @@ fn scroll_chain_respects_palm_suppression_hover_and_edge_back_preemption() {
                     crate::cancel_active_capture(c, shell, t, &mut win, |_| ctx.clone());
                 }
                 crate::EdgeBackStep::Tracking | crate::EdgeBackStep::Ignored => {
-                    let _ = dispatch_pointer_event(c, hits.resolve_press(ev.pos, &[], Some(ev.source)), shell, ev, |_, _, _, _, _| false, |_, _| ctx.clone());
+                    let _ = dispatch_pointer_event(c, hits.resolve_press(ev.pos, &[], Some(ev.source)), shell, ev, |_, _| ctx.clone());
                 }
                 crate::EdgeBackStep::Dragging | crate::EdgeBackStep::Cancelled | crate::EdgeBackStep::Committed => {}
             }
@@ -2651,8 +2651,8 @@ fn scroll_chain_respects_palm_suppression_hover_and_edge_back_preemption() {
 
         let ev_down = PointerEvent::from_source(touch, Down, [40.0, 40.0], viewport, ms(100)).with_device_ns(ms(100));
         let ev_move = PointerEvent::from_source(touch, Move, [80.0, 40.0], viewport, ms(116)).with_device_ns(ms(116));
-        let _ = dispatch_pointer_event(&mut c, hits.resolve_press(ev_down.pos, &[], Some(ev_down.source)), &mut shell, ev_down, |_, _, _, _, _| false, |_, _| ctx.clone());
-        let _ = dispatch_pointer_event(&mut c, hits.resolve_press(ev_move.pos, &[], Some(ev_move.source)), &mut shell, ev_move, |_, _, _, _, _| false, |_, _| ctx.clone());
+        let _ = dispatch_pointer_event(&mut c, hits.resolve_press(ev_down.pos, &[], Some(ev_down.source)), &mut shell, ev_down, |_, _| ctx.clone());
+        let _ = dispatch_pointer_event(&mut c, hits.resolve_press(ev_move.pos, &[], Some(ev_move.source)), &mut shell, ev_move, |_, _| ctx.clone());
         assert!((c.get(&0).unwrap().track.sample(ms(116)) - 240.0).abs() < 1e-3);
         let mut win = WindowOutcome::default();
         crate::cancel_active_capture(&mut c, &mut shell, ms(124), &mut win, |_| ctx.clone());
@@ -2700,15 +2700,15 @@ fn sheet_track_enforces_single_owning_source_across_grip_and_scroll_chain() {
         c.push(ChainComponent::new(200.0, 1));
         let mut shell = WindowShell::<u8, u8, ChainTarget, u8>::new(250, 251, [ChainTarget::Undeclared; 3], ctk_scene::CornerCurve::SQUIRCLE);
         let btn = [60.0, 40.0];
-        let _ = { let __ev = PointerEvent::from_source(src_b, Down, btn, viewport, ms(0)).with_device_ns(ms(0)); let __press = hits.resolve_press(__ev.pos, &[], Some(__ev.source)); dispatch_pointer_event(&mut c, __press, &mut shell, __ev, |_, _, _, _, _| false, |_, _| ctx.clone()) };
-        let _ = { let __ev = PointerEvent::from_source(src_b, Move, [btn[0], btn[1] - 40.0], viewport, ms(16)).with_device_ns(ms(16)); let __press = hits.resolve_press(__ev.pos, &[], Some(__ev.source)); dispatch_pointer_event(&mut c, __press, &mut shell, __ev, |_, _, _, _, _| false, |_, _| ctx.clone()) };
+        let _ = { let __ev = PointerEvent::from_source(src_b, Down, btn, viewport, ms(0)).with_device_ns(ms(0)); let __press = hits.resolve_press(__ev.pos, &[], Some(__ev.source)); dispatch_pointer_event(&mut c, __press, &mut shell, __ev, |_, _| ctx.clone()) };
+        let _ = { let __ev = PointerEvent::from_source(src_b, Move, [btn[0], btn[1] - 40.0], viewport, ms(16)).with_device_ns(ms(16)); let __press = hits.resolve_press(__ev.pos, &[], Some(__ev.source)); dispatch_pointer_event(&mut c, __press, &mut shell, __ev, |_, _| ctx.clone()) };
         assert!((c.get(&0).unwrap().track.sample(ms(16)) - 240.0).abs() < 1e-3);
         assert!(c.get(&0).unwrap().track.is_owned_by(src_b));
         let mut a_track = c.get(&0).unwrap().track;
         assert!(!a_track.begin_grip(1, &PointerEvent::from_source(src_a, Down, [60.0, 200.0], viewport, ms(20)).with_device_ns(ms(20)), 1, -1.0));
         assert_eq!(a_track.grip_pointer(&ctx.spec, &PointerEvent::from_source(src_a, Up, [60.0, 200.0], viewport, ms(24)).with_device_ns(ms(24)), false), crate::SheetTrackStep::Ignored);
         assert!(a_track.is_owned_by(src_b), "A grip Up cannot cancel B chain as a tap");
-        let _ = { let __ev = PointerEvent::from_source(src_b, Up, [btn[0], btn[1] - 40.0], viewport, ms(32)).with_device_ns(ms(32)); let __press = hits.resolve_press(__ev.pos, &[], Some(__ev.source)); dispatch_pointer_event(&mut c, __press, &mut shell, __ev, |_, _, _, _, _| false, |_, _| ctx.clone()) };
+        let _ = { let __ev = PointerEvent::from_source(src_b, Up, [btn[0], btn[1] - 40.0], viewport, ms(32)).with_device_ns(ms(32)); let __press = hits.resolve_press(__ev.pos, &[], Some(__ev.source)); dispatch_pointer_event(&mut c, __press, &mut shell, __ev, |_, _| ctx.clone()) };
         assert!(!c.get(&0).unwrap().track.is_held());
     }
 }
@@ -2733,8 +2733,8 @@ fn scroll_chain_samples_live_opening_extent_when_drag_wins() {
     let mut shell = WindowShell::<u8, u8, ChainTarget, u8>::new(252, 253, [ChainTarget::Undeclared; 3], ctk_scene::CornerCurve::SQUIRCLE);
     let touch = PointerSource::Touch { id: 1 };
     let start = [60.0, 120.0];
-    let _ = { let __ev = PointerEvent::from_source(touch, Down, start, viewport, ms(t_down)).with_device_ns(ms(t_down)); let __press = hits.resolve_press(__ev.pos, &[], Some(__ev.source)); dispatch_pointer_event(&mut c, __press, &mut shell, __ev, |_, _, _, _, _| false, |_, _| ctx.clone()) };
-    let _ = { let __ev = PointerEvent::from_source(touch, Move, [start[0], start[1] - 20.0], viewport, ms(t_win)).with_device_ns(ms(t_win)); let __press = hits.resolve_press(__ev.pos, &[], Some(__ev.source)); dispatch_pointer_event(&mut c, __press, &mut shell, __ev, |_, _, _, _, _| false, |_, _| ctx.clone()) };
+    let _ = { let __ev = PointerEvent::from_source(touch, Down, start, viewport, ms(t_down)).with_device_ns(ms(t_down)); let __press = hits.resolve_press(__ev.pos, &[], Some(__ev.source)); dispatch_pointer_event(&mut c, __press, &mut shell, __ev, |_, _| ctx.clone()) };
+    let _ = { let __ev = PointerEvent::from_source(touch, Move, [start[0], start[1] - 20.0], viewport, ms(t_win)).with_device_ns(ms(t_win)); let __press = hits.resolve_press(__ev.pos, &[], Some(__ev.source)); dispatch_pointer_event(&mut c, __press, &mut shell, __ev, |_, _| ctx.clone()) };
     let after = c.get(&0).unwrap().track.sample(ms(t_win));
     assert!(
         (after - (live_at_win + 20.0)).abs() < 2.0,
@@ -2761,9 +2761,9 @@ fn scroll_chain_clears_viewport_active_drag_when_parent_absorbs_whole_pull() {
         let mut c = Components::new(ctk_scene::CornerCurve::SQUIRCLE);
         c.push(ChainComponent::new(initial_ext, initial_stop));
         let mut shell = WindowShell::<u8, u8, ChainTarget, u8>::new(254, 255, [ChainTarget::Undeclared; 3], ctk_scene::CornerCurve::SQUIRCLE);
-        let _ = { let __ev = PointerEvent::from_source(touch, Down, start, viewport, ms(0)).with_device_ns(ms(0)); let __press = hits.resolve_press(__ev.pos, &[], Some(__ev.source)); dispatch_pointer_event(&mut c, __press, &mut shell, __ev, |_, _, _, _, _| false, |_, _| ctx.clone()) };
-        let _ = { let __ev = PointerEvent::from_source(touch, Move, [start[0], start[1] + dy], viewport, ms(16)).with_device_ns(ms(16)); let __press = hits.resolve_press(__ev.pos, &[], Some(__ev.source)); dispatch_pointer_event(&mut c, __press, &mut shell, __ev, |_, _, _, _, _| false, |_, _| ctx.clone()) };
-        let _ = { let __ev = PointerEvent::from_source(touch, Up, [start[0], start[1] + dy], viewport, ms(32)).with_device_ns(ms(32)); let __press = hits.resolve_press(__ev.pos, &[], Some(__ev.source)); dispatch_pointer_event(&mut c, __press, &mut shell, __ev, |_, _, _, _, _| false, |_, _| ctx.clone()) };
+        let _ = { let __ev = PointerEvent::from_source(touch, Down, start, viewport, ms(0)).with_device_ns(ms(0)); let __press = hits.resolve_press(__ev.pos, &[], Some(__ev.source)); dispatch_pointer_event(&mut c, __press, &mut shell, __ev, |_, _| ctx.clone()) };
+        let _ = { let __ev = PointerEvent::from_source(touch, Move, [start[0], start[1] + dy], viewport, ms(16)).with_device_ns(ms(16)); let __press = hits.resolve_press(__ev.pos, &[], Some(__ev.source)); dispatch_pointer_event(&mut c, __press, &mut shell, __ev, |_, _| ctx.clone()) };
+        let _ = { let __ev = PointerEvent::from_source(touch, Up, [start[0], start[1] + dy], viewport, ms(32)).with_device_ns(ms(32)); let __press = hits.resolve_press(__ev.pos, &[], Some(__ev.source)); dispatch_pointer_event(&mut c, __press, &mut shell, __ev, |_, _| ctx.clone()) };
         assert!(
             !c.get(&0).unwrap().scroll.has_active_drag(),
             "{case}: released list must not remain active after lift",
@@ -2800,7 +2800,7 @@ fn coasting_scroll_inside_scroll_parent_keeps_parent_on_catch_and_retract() {
                 coasting: comp.is_scroll_coasting(ScrollAreaKey(101)),
             }];
             let ev = PointerEvent::from_source(src, phase, pos, viewport, t).with_device_ns(t);
-            let out = dispatch_pointer_event(c, hits.resolve_press(ev.pos, &scrolls, Some(ev.source)), shell, ev, |_, _, _, _, _| false, |_, _| ctx.clone());
+            let out = dispatch_pointer_event(c, hits.resolve_press(ev.pos, &scrolls, Some(ev.source)), shell, ev, |_, _| ctx.clone());
             let effects: Vec<_> = out.effects_iter().cloned().collect();
             comp.apply_effects(&effects);
             out
@@ -2867,7 +2867,7 @@ fn coasting_scroll_inside_scroll_parent_keeps_parent_on_catch_and_retract() {
         coasting: true,
     }];
     let mouse_down = PointerEvent::from_source(PointerSource::Mouse { button: crate::MouseButton::Primary }, Down, start, viewport, ms(10)).with_device_ns(ms(10));
-    let mouse_out = dispatch_pointer_event(&mut ov_c, hits.resolve_press(mouse_down.pos, &ov_scrolls, Some(mouse_down.source)), &mut ov_shell, mouse_down, |_, _, _, _, _| false, |_, _| ctx.clone());
+    let mouse_out = dispatch_pointer_event(&mut ov_c, hits.resolve_press(mouse_down.pos, &ov_scrolls, Some(mouse_down.source)), &mut ov_shell, mouse_down, |_, _| ctx.clone());
     assert!(mouse_out.effects_iter().any(|e| *e == Effect::ScrollTo(ScrollAreaKey(101), presented_overshoot)), "mouse catch freezes presented overshoot");
     let settle_from = mouse_out.effects_iter().find_map(|e| match e {
         Effect::StartFling(f) if f.key == ScrollAreaKey(101) => Some(f.settle.sample(ms(10))),
@@ -2889,11 +2889,11 @@ fn coasting_scroll_inside_scroll_parent_keeps_parent_on_catch_and_retract() {
     }];
     let touch_src = PointerSource::Touch { id: 9 };
     let t_down = PointerEvent::from_source(touch_src, Down, start, viewport, ms(10)).with_device_ns(ms(10));
-    let t_out = dispatch_pointer_event(&mut touch_c, hits.resolve_press(t_down.pos, &touch_scrolls, Some(t_down.source)), &mut touch_shell, t_down, |_, _, _, _, _| false, |_, _| ctx.clone());
+    let t_out = dispatch_pointer_event(&mut touch_c, hits.resolve_press(t_down.pos, &touch_scrolls, Some(t_down.source)), &mut touch_shell, t_down, |_, _| ctx.clone());
     assert!(t_out.effects_iter().any(|e| *e == Effect::ScrollTo(ScrollAreaKey(101), 50.0)), "touch catch freezes presented 50.0");
     let _ = touch_c.get_mut(&0).unwrap().scroll.sync_offset(95.0, Some(ctx.viewport.max_scroll_y));
     let t_move = PointerEvent::from_source(touch_src, Move, [start[0], start[1] + 50.0], viewport, ms(26)).with_device_ns(ms(26));
-    let _ = dispatch_pointer_event(&mut touch_c, hits.resolve_press(t_move.pos, &touch_scrolls, Some(t_move.source)), &mut touch_shell, t_move, |_, _, _, _, _| false, |_, _| ctx.clone());
+    let _ = dispatch_pointer_event(&mut touch_c, hits.resolve_press(t_move.pos, &touch_scrolls, Some(t_move.source)), &mut touch_shell, t_move, |_, _| ctx.clone());
     assert!(touch_c.get(&0).unwrap().scroll.offset_y().abs() < 0.5, "chain starts from caught presented 50.0 even after unseen sync 95.0");
 }
 
@@ -2921,7 +2921,7 @@ fn a_parent_drag_keeps_the_list_request_presents_it_in_each_range_and_commits_on
         let mut shell = WindowShell::<u8, u8, ChainTarget, u8>::new(201, 202, [ChainTarget::Undeclared; 3], ctk_scene::CornerCurve::SQUIRCLE);
         let mut send = |c: &mut Components<ChainComponent>, ctx: &ChainCtx, phase: PointerPhase, dy: f32, t: u64| {
             let ev = PointerEvent::from_source(PointerSource::Touch { id: 1 }, phase, [start[0], start[1] + dy], viewport, t).with_device_ns(t);
-            let _ = dispatch_pointer_event(c, hits.resolve_press(ev.pos, &[], Some(ev.source)), &mut shell, ev, |_, _, _, _, _| false, |_, _| ctx.clone());
+            let _ = dispatch_pointer_event(c, hits.resolve_press(ev.pos, &[], Some(ev.source)), &mut shell, ev, |_, _| ctx.clone());
         };
 
         send(&mut c, &ctx, Down, 0.0, ms(0));
@@ -2982,7 +2982,7 @@ fn below_full_a_collapsing_drag_scrolls_the_list_first_and_a_list_last_release_f
             }).flatten().collect();
             let src = PointerSource::Touch { id: 31 };
             let mut send = |c: &mut Components<ChainComponent>, phase, pos, t| {
-                { let __ev = PointerEvent::from_source(src, phase, pos, viewport, t).with_device_ns(t); let __press = hits.resolve_press(__ev.pos, &[], Some(__ev.source)); dispatch_pointer_event(c, __press, &mut shell, __ev, |_, _, _, _, _| false, |_, _| ctx.clone()) }
+                { let __ev = PointerEvent::from_source(src, phase, pos, viewport, t).with_device_ns(t); let __press = hits.resolve_press(__ev.pos, &[], Some(__ev.source)); dispatch_pointer_event(c, __press, &mut shell, __ev, |_, _| ctx.clone()) }
             };
             let _ = send(&mut c, Down, at(0.0), t0 + ms(1));
             for (i, &along) in (1..).zip(&path) { let _ = send(&mut c, Move, at(along), t0 + ms(1 + step_ms * i)); }
@@ -3052,7 +3052,7 @@ fn catching_coasting_bounce_past_end_starts_from_presented_overshoot() {
         let mut shell = WindowShell::<u8, u8, ChainTarget, u8>::new(211, 212, [ChainTarget::Undeclared; 3], ctk_scene::CornerCurve::SQUIRCLE);
         let _ = c.get_mut(&0).unwrap().scroll.sync_offset(unseen_before, Some(max));
         let src = PointerSource::Touch { id: 21 };
-        let down = { let __ev = PointerEvent::from_source(src, Down, start, viewport, ms(10)).with_device_ns(ms(10)); let __press = hits.resolve_press(__ev.pos, &scrolls, Some(__ev.source)); dispatch_pointer_event(&mut c, __press, &mut shell, __ev, |_, _, _, _, _| false, |_, _| ctx.clone()) };
+        let down = { let __ev = PointerEvent::from_source(src, Down, start, viewport, ms(10)).with_device_ns(ms(10)); let __press = hits.resolve_press(__ev.pos, &scrolls, Some(__ev.source)); dispatch_pointer_event(&mut c, __press, &mut shell, __ev, |_, _| ctx.clone()) };
         assert!(down.effects_iter().any(|e| *e == Effect::CancelFling(ScrollAreaKey(101))));
         assert!(down.effects_iter().any(|e| *e == Effect::ScrollTo(ScrollAreaKey(101), presented)));
         let sv = &c.get(&0).unwrap().scroll;
@@ -3060,7 +3060,7 @@ fn catching_coasting_bounce_past_end_starts_from_presented_overshoot() {
         assert!((sv.overshoot() - (presented - max)).abs() < 1e-4, "overshoot must equal presented - max ({}), got {}", presented - max, sv.overshoot());
 
         let _ = c.get_mut(&0).unwrap().scroll.sync_offset(unseen_after, Some(max));
-        let up = { let __ev = PointerEvent::from_source(src, Up, start, viewport, ms(26)).with_device_ns(ms(26)); let __press = hits.resolve_press(__ev.pos, &scrolls, Some(__ev.source)); dispatch_pointer_event(&mut c, __press, &mut shell, __ev, |_, _, _, _, _| false, |_, _| ctx.clone()) };
+        let up = { let __ev = PointerEvent::from_source(src, Up, start, viewport, ms(26)).with_device_ns(ms(26)); let __press = hits.resolve_press(__ev.pos, &scrolls, Some(__ev.source)); dispatch_pointer_event(&mut c, __press, &mut shell, __ev, |_, _| ctx.clone()) };
         let (from, target) = up.effects_iter().find_map(|e| match e {
             Effect::StartFling(f) if f.key == ScrollAreaKey(101) => Some((f.settle.sample(ms(26)), f.settle.target())),
             _ => None,
@@ -3075,12 +3075,12 @@ fn catching_coasting_bounce_past_end_starts_from_presented_overshoot() {
         let mut shell = WindowShell::<u8, u8, ChainTarget, u8>::new(213, 214, [ChainTarget::Undeclared; 3], ctk_scene::CornerCurve::SQUIRCLE);
         let _ = c.get_mut(&0).unwrap().scroll.sync_offset(unseen_before, Some(max));
         let src = PointerSource::Touch { id: 22 };
-        let down = { let __ev = PointerEvent::from_source(src, Down, start, viewport, ms(10)).with_device_ns(ms(10)); let __press = hits.resolve_press(__ev.pos, &scrolls, Some(__ev.source)); dispatch_pointer_event(&mut c, __press, &mut shell, __ev, |_, _, _, _, _| false, |_, _| ctx.clone()) };
+        let down = { let __ev = PointerEvent::from_source(src, Down, start, viewport, ms(10)).with_device_ns(ms(10)); let __press = hits.resolve_press(__ev.pos, &scrolls, Some(__ev.source)); dispatch_pointer_event(&mut c, __press, &mut shell, __ev, |_, _| ctx.clone()) };
         assert!(down.effects_iter().any(|e| *e == Effect::ScrollTo(ScrollAreaKey(101), presented)));
         assert!((c.get(&0).unwrap().scroll.overshoot() - (presented - max)).abs() < 1e-4);
 
         let _ = c.get_mut(&0).unwrap().scroll.sync_offset(unseen_after, Some(max));
-        let mv = { let __ev = PointerEvent::from_source(src, Move, [start[0], start[1] + 20.0], viewport, ms(26)).with_device_ns(ms(26)); let __press = hits.resolve_press(__ev.pos, &scrolls, Some(__ev.source)); dispatch_pointer_event(&mut c, __press, &mut shell, __ev, |_, _, _, _, _| false, |_, _| ctx.clone()) };
+        let mv = { let __ev = PointerEvent::from_source(src, Move, [start[0], start[1] + 20.0], viewport, ms(26)).with_device_ns(ms(26)); let __press = hits.resolve_press(__ev.pos, &scrolls, Some(__ev.source)); dispatch_pointer_event(&mut c, __press, &mut shell, __ev, |_, _| ctx.clone()) };
         let edge = crate::settle::Zone::Resist { max_travel: ctx.viewport.length().max(1.0), stiffness: crate::settle::RUBBER_BAND };
         let spec = crate::component::scroll_settle_spec(max, edge);
         let expected_after_pull = spec.present(spec.raw(presented) - 20.0);
@@ -3099,7 +3099,7 @@ fn catching_coasting_bounce_past_end_starts_from_presented_overshoot() {
         c.push(ChainComponent::new(700.0, 2));
         let mut shell = WindowShell::<u8, u8, ChainTarget, u8>::new(215, 216, [ChainTarget::Undeclared; 3], ctk_scene::CornerCurve::SQUIRCLE);
         let _ = c.get_mut(&0).unwrap().scroll.sync_offset(unseen_before, Some(max));
-        let down = { let __ev = PointerEvent::from_source(PointerSource::Mouse { button: crate::MouseButton::Primary }, Down, start, viewport, ms(10)).with_device_ns(ms(10)); let __press = hits.resolve_press(__ev.pos, &scrolls, Some(__ev.source)); dispatch_pointer_event(&mut c, __press, &mut shell, __ev, |_, _, _, _, _| false, |_, _| ctx.clone()) };
+        let down = { let __ev = PointerEvent::from_source(PointerSource::Mouse { button: crate::MouseButton::Primary }, Down, start, viewport, ms(10)).with_device_ns(ms(10)); let __press = hits.resolve_press(__ev.pos, &scrolls, Some(__ev.source)); dispatch_pointer_event(&mut c, __press, &mut shell, __ev, |_, _| ctx.clone()) };
         assert!(down.effects_iter().any(|e| *e == Effect::CancelFling(ScrollAreaKey(101))));
         assert!(down.effects_iter().any(|e| *e == Effect::ScrollTo(ScrollAreaKey(101), presented)));
         let (from, target) = down.effects_iter().find_map(|e| match e {
@@ -3471,7 +3471,7 @@ fn pen_double_tap_survives_drifting_touch_palm_between_taps() {
         let mut msgs = Vec::new();
         let mut send = |src, phase, pos, t, palm_flags| {
             let ev = PointerEvent::from_source(src, phase, pos, vp, t).with_device_ns(t).with_palm(palm_flags);
-            let out = dispatch_pointer_event(&mut c, hits.resolve_press(ev.pos, &[], Some(ev.source)), &mut shell, ev, |_, _, _, _, _| false, |_, _| ());
+            let out = dispatch_pointer_event(&mut c, hits.resolve_press(ev.pos, &[], Some(ev.source)), &mut shell, ev, |_, _| ());
             msgs.extend(out.intents_vec());
             out.suppressed
         };
@@ -3652,7 +3652,7 @@ fn a_mouse_press_on_another_control_clears_the_pens_double_tap_and_a_finger_neve
         let mut msgs = Vec::new();
         let mut send = |src, phase, p, t, flags| {
             let ev = PointerEvent::from_source(src, phase, p, vp, t).with_device_ns(t).with_palm(flags);
-            let out = dispatch_pointer_event(&mut c, hits.resolve_press(ev.pos, &[], Some(ev.source)), &mut shell, ev, |_, _, _, _, _| false, |_, _| ());
+            let out = dispatch_pointer_event(&mut c, hits.resolve_press(ev.pos, &[], Some(ev.source)), &mut shell, ev, |_, _| ());
             msgs.extend(out.intents_vec());
             out.suppressed
         };
@@ -3680,7 +3680,7 @@ fn a_mouse_press_on_another_control_clears_the_pens_double_tap_and_a_finger_neve
     let mut shell = WindowShell::<u8, u8, Target, u8>::new(0, 0, [Target::PlainButton; 3], ctk_scene::CornerCurve::SQUIRCLE);
     let send = |c: &mut Components<CrossLaneComp>, shell: &mut WindowShell<u8, u8, Target, u8>, src, phase, p, t, flags| {
         let ev = PointerEvent::from_source(src, phase, p, vp, t).with_device_ns(t).with_palm(flags);
-        dispatch_pointer_event(c, hits.resolve_press(ev.pos, &[], Some(ev.source)), shell, ev, |_, _, _, _, _| false, |_, _| ())
+        dispatch_pointer_event(c, hits.resolve_press(ev.pos, &[], Some(ev.source)), shell, ev, |_, _| ())
     };
     let reused = PointerSource::Touch { id: 42 };
     let ignored = PalmTouch { controls_ignored: true };
@@ -3894,7 +3894,7 @@ fn dismiss_contact_on_click_handles_mouse_pen_and_finger_across_gestures() {
         let ev = PointerEvent::from_source(src, phase, pos, vp, t).with_device_ns(t);
         let active: &[ctk_scene::SurfaceEntry] = if arm { &surfaces } else { &[] };
         let press = hits.resolve_press(ev.pos, &[], Some(ev.source)).with_surfaces(active, true);
-        dispatch_pointer_event(c, press, state, ev, |_, _, _, _, _| false, |s, _| s.binding)
+        dispatch_pointer_event(c, press, state, ev, |s, _| s.binding)
     };
     let devices = [
         ("mouse", PointerSource::Mouse { button: MouseButton::Primary }),
@@ -3996,7 +3996,6 @@ fn dismiss_contact_on_click_handles_mouse_pen_and_finger_across_gestures() {
             hits.resolve_press(ev.pos, &scrolls, Some(ev.source)),
             &mut shell,
             ev,
-            |_, _, _, _, _| false,
             |s, _| s.binding,
         );
         assert!(u.surfaces_dismissed.is_empty(), "scrolled-away item is no longer an activating click");
