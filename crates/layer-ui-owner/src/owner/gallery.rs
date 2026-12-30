@@ -5006,11 +5006,11 @@ impl OwnerRuntime {
                 let in_flight = self.gallery.in_flight_writes.remove(&write_id).unwrap();
                 let (original_name, write_target, leaving_tile, held_recovery, mut pending_closing) =
                     (in_flight.original_name, in_flight.target, in_flight.leaving_tile, in_flight.held_recovery, in_flight.pending_closing);
-                let (outcome, attempted_fp) = match &result {
-                    Ok(_) => (GalleryWriteOutcome::Saved, None),
-                    Err(GalleryBackendError::Unverified { attempted, .. }) => (GalleryWriteOutcome::Waits, Some(attempted.clone())),
-                    Err(GalleryBackendError::NotFound(_)) => (GalleryWriteOutcome::Waits, None),
-                    Err(_) => (GalleryWriteOutcome::Failed, None),
+                let (outcome, unverified) = match &result {
+                    Ok(_) => (GalleryWriteOutcome::Saved, Vec::new()),
+                    Err(GalleryBackendError::Unverified { written, .. }) => (GalleryWriteOutcome::Waits, written.clone()),
+                    Err(GalleryBackendError::NotFound(_)) => (GalleryWriteOutcome::Waits, Vec::new()),
+                    Err(_) => (GalleryWriteOutcome::Failed, Vec::new()),
                 };
                 let succeeded = outcome == GalleryWriteOutcome::Saved;
                 let matches_live_tab = self.drawing_tabs.order().contains(&tab_id)
@@ -5177,14 +5177,14 @@ impl OwnerRuntime {
                         }
                         if matches_live_tab {
                             self.gallery.tabs.get_mut(&tab_id).unwrap().pending_psd_first_save_notice = false;
-                            if let GalleryBackendError::Unverified { attempted, .. } = &error {
+                            if let GalleryBackendError::Unverified { written, .. } = &error {
                                 if tab_id == self.drawing_tabs.selected() {
-                                    if let Ok(change) = self.session.record_unverified_destination_write(attempted.clone()) {
+                                    if let Ok(change) = self.session.record_unverified_destination_write(written.clone()) {
                                         self.batch_regions |= change.regions;
                                     }
                                 } else if let Some(entry) = self.drawing_tabs.entries.get_mut(&tab_id)
                                     && let Some(parked) = entry.parked.as_deref_mut()
-                                    && let Ok(change) = parked.record_unverified_destination_write(attempted.clone())
+                                    && let Ok(change) = parked.record_unverified_destination_write(written.clone())
                                 {
                                     parked.defer_publication(change);
                                 }
@@ -5230,10 +5230,8 @@ impl OwnerRuntime {
                                 saved_cp,
                             );
                         }
-                    } else if let Some(attempted) = attempted_fp
-                        && !follow_up.known_fps.contains(&attempted)
-                    {
-                        follow_up.known_fps.push(attempted);
+                    } else {
+                        follow_up.known_fps.extend(unverified);
                     }
                     let follow_up_leaving = leaving_tile.map(|lt| LeavingTile {
                         modified_ms: lt.modified_ms,

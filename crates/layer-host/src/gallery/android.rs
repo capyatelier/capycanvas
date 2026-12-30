@@ -805,7 +805,7 @@ pub(super) mod tests {
     use crate::gallery::{GalleryBackend, ImageThumbSource};
     use crate::storage::StorageRoots;
     use layer_core::PortableId;
-    use layer_ui::gallery::GALLERY_TRASH_RETENTION_MS;
+    use layer_ui::{Expected, gallery::GALLERY_TRASH_RETENTION_MS};
     use std::sync::atomic::AtomicBool;
 
     pub(in crate::gallery) struct MockAndroidBridge {
@@ -813,6 +813,7 @@ pub(super) mod tests {
         pub(in crate::gallery) saf_dir: PathBuf,
         pub(in crate::gallery) saf_granted: AtomicBool,
         opens: std::sync::atomic::AtomicUsize,
+        break_next_write: Mutex<Option<(usize, GalleryBackendError)>>,
     }
 
     impl MockAndroidBridge {
@@ -820,7 +821,7 @@ pub(super) mod tests {
             let (mediastore_dir, saf_dir) = (root.join("mediastore"), root.join("saf"));
             fs::create_dir_all(&mediastore_dir).unwrap();
             fs::create_dir_all(&saf_dir).unwrap();
-            Self { mediastore_dir, saf_dir, saf_granted: AtomicBool::new(false), opens: Default::default() }
+            Self { mediastore_dir, saf_dir, saf_granted: AtomicBool::new(false), opens: Default::default(), break_next_write: Mutex::new(None) }
         }
         fn dir(&self, tree: Option<&str>) -> &Path { if tree.is_some() { &self.saf_dir } else { &self.mediastore_dir } }
         fn collect(base: &Path, prefix: &str, out: &mut Vec<AndroidRawEntry>) {
@@ -859,6 +860,10 @@ pub(super) mod tests {
             let dst = self.dir(tree).join(rel);
             if no_replace && dst.exists() { return Err(GalleryBackendError::AlreadyExists(rel.to_owned())); }
             if let Some(p) = dst.parent() { fs::create_dir_all(p).map_err(|e| GalleryBackendError::Io(e.to_string()))?; }
+            if let Some((kept, error)) = self.break_next_write.lock().unwrap().take() {
+                if kept > 0 { fs::write(&dst, &fs::read(temp).unwrap()[..kept]).unwrap(); }
+                return Err(error);
+            }
             fs::copy(temp, &dst).map_err(|e| GalleryBackendError::Io(e.to_string()))?;
             let m = fs::metadata(&dst).map_err(|e| GalleryBackendError::Io(e.to_string()))?;
             Ok(AndroidWriteReply { size: m.len(), modified_ms: 1_000, uri: format!("mock://{}", dst.display()), actual_name: None })
@@ -882,6 +887,36 @@ pub(super) mod tests {
         fn mkdir(&self, _: &str, tree: Option<&str>, rel: &str) -> Result<(), GalleryBackendError> {
             fs::create_dir_all(self.dir(tree).join(rel)).map_err(|e| GalleryBackendError::Io(e.to_string()))
         }
+    }
+
+    #[test]
+    fn a_replacement_that_breaks_off_is_unconfirmed_and_the_next_save_repairs_the_same_file() {
+        let root = std::env::temp_dir().join(format!("capy-android-broken-write-{}", PortableId::random()));
+        let bridge = Arc::new(MockAndroidBridge::new(&root));
+        let store = SafStore::new(Arc::clone(&bridge), "Capy Canvas Test".into(), &StorageRoots::within(&root.join("app")));
+        let (file, folder) = (bridge.mediastore_dir.join("Harbour.capy"), FolderId::primary());
+        let print = |bytes: &[u8]| DestinationFingerprint::read(bytes).unwrap();
+        let save = |known: &[DestinationFingerprint], bytes: &'static [u8]| {
+            let staged = store.stage_temp(&mut |out| out.write_all(bytes).map_err(|e| e.to_string()));
+            pollster::block_on(super::super::save_staged(&store, &folder, "Harbour.capy", &Expected::Known(known.to_vec()), "Tablet", staged))
+        };
+        let full = GalleryBackendError::DiskFull { name: "Harbour.capy".into(), detail: "No space left".into() };
+
+        fs::write(&file, b"the first version").unwrap();
+        *bridge.break_next_write.lock().unwrap() = Some((7, full.clone()));
+        let broken = save(&[print(b"the first version")], b"the second version").unwrap_err();
+        assert_eq!(broken, GalleryBackendError::Unverified { written: vec![print(b"the second version"), print(b"the sec")], cause: Box::new(full.clone()) });
+        assert_eq!((broken.access_state(), broken.to_string()), (full.access_state(), full.to_string()));
+        let GalleryBackendError::Unverified { written, .. } = broken else { unreachable!() };
+        assert_eq!(save(&written, b"the third version").unwrap().0, "Harbour.capy");
+        assert_eq!(fs::read(&file).unwrap(), b"the third version");
+        assert_eq!(fs::read_dir(&bridge.mediastore_dir).unwrap().count(), 1);
+
+        for (error, reported) in [(full.clone(), full), (GalleryBackendError::NotFound("offline".into()), GalleryBackendError::Unreachable("offline".into()))] {
+            *bridge.break_next_write.lock().unwrap() = Some((0, error));
+            assert_eq!(save(&[print(b"the third version")], b"the fourth version").unwrap_err(), reported, "the file still holds its last saved bytes");
+        }
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]

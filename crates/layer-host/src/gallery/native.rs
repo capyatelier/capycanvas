@@ -245,7 +245,7 @@ impl FsStore {
             produced = Some(w.finish());
             Ok(())
         })
-        .map_err(|err| map_publish_error(err, name, None))?;
+        .map_err(|err| map_publish_error(err, name))?;
         let fingerprint = produced.ok_or_else(|| GalleryBackendError::Io("Package writer produced no output".into()))?;
         Ok(StagedStoreWrite::File(staged, fingerprint))
     }
@@ -272,7 +272,7 @@ impl FsStore {
         let StagedStoreWrite::File(file, fp) = staged else {
             return Err(GalleryBackendError::Io("Staged file unavailable".into()));
         };
-        file.publish(path, no_replace).map_err(|e| map_publish_error(e, rel_path, Some(fp)))?;
+        file.publish(path, no_replace).map_err(|e| map_publish_error(e, rel_path))?;
         Self::write_meta_for(path, rel_path, fp.clone())
     }
 
@@ -306,7 +306,7 @@ impl FsStore {
             AtomicPublishError::Other(ref msg) if msg == "ALREADY_EXISTS" => {
                 GalleryBackendError::AlreadyExists(name.to_owned())
             }
-            other => map_publish_error(other, name, None),
+            other => map_publish_error(other, name),
         })
     }
 }
@@ -602,19 +602,11 @@ fn metadata_modified_ns(meta: &fs::Metadata) -> u64 {
         .map_or(0, |d| d.as_nanos() as u64)
 }
 
-fn map_publish_error(
-    error: AtomicPublishError,
-    name: &str,
-    attempted: Option<&DestinationFingerprint>,
-) -> GalleryBackendError {
+fn map_publish_error(error: AtomicPublishError, name: &str) -> GalleryBackendError {
     match error {
         AtomicPublishError::AlreadyExists => GalleryBackendError::AlreadyExists(name.to_owned()),
         AtomicPublishError::Io(err) => map_io_error(err, name),
-        AtomicPublishError::SyncDir(detail) => match attempted {
-            Some(fp) => GalleryBackendError::Unverified { attempted: fp.clone(), detail },
-            None => map_string_error(detail, name),
-        },
-        AtomicPublishError::Other(msg) => map_string_error(msg, name),
+        AtomicPublishError::SyncDir(detail) | AtomicPublishError::Other(detail) => map_string_error(detail, name),
     }
 }
 

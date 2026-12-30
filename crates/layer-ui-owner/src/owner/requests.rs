@@ -212,7 +212,7 @@ pub(super) struct SavedTarget {
 #[derive(Debug)]
 pub(super) enum SaveFailure {
     AskDialog { chooser: Chooser, drop_kept: bool },
-    Unverified { attempted: DestinationFingerprint, detail: String },
+    Unverified { written: Vec<DestinationFingerprint>, detail: String },
     Error(String),
 }
 
@@ -1417,7 +1417,7 @@ impl HostRequests {
                         if file.entry().is_some() {
                             let readback = observe_handle(&file, Some(fingerprint.bytes.saturating_add(1)), worker.as_ref()).await;
                             if !verified_write(&fingerprint, &readback) {
-                                return Err(SaveFailure::Unverified { attempted: fingerprint, detail: failed });
+                                return Err(SaveFailure::Unverified { written: vec![fingerprint], detail: failed });
                             }
                         }
                         Ok(SavedTarget { location: destination.location, fingerprint, conflict_copy: None })
@@ -2583,7 +2583,7 @@ fn map_outside_error(error: layer_host::gallery::GalleryBackendError, chooser: O
         (E::NotFound(_) | E::CannotCreateBeside(_), Some(chooser)) => SaveFailure::AskDialog { chooser, drop_kept: false },
         (E::ReadOnly(_), Some(chooser)) => SaveFailure::AskDialog { chooser, drop_kept: true },
         (E::CannotCreateBeside(_), None) => SaveFailure::Error(layer_ui::DocumentDeliveryMessage::DestinationChanged.message(localization).to_string()),
-        (E::Unverified { attempted, detail }, _) => SaveFailure::Unverified { attempted, detail },
+        (E::Unverified { written, cause }, _) => SaveFailure::Unverified { written, detail: cause.to_string() },
         (E::Unreachable(_), _) => SaveFailure::Error(localization.text(layer_ui::MessageId::COMMON_ACTION_FAILED).to_string()),
         (other, _) => SaveFailure::Error(other.to_string()),
     }
@@ -2606,7 +2606,7 @@ pub(super) fn finish_save<R: CanvasRenderer>(session: &mut UiSession<R>, id: u32
             }
             Ok(change)
         }
-        Err(SaveFailure::Unverified { attempted, detail }) => Ok(session.complete_document_request(id, Err(detail))?.merged(session.record_unverified_destination_write(attempted)?)),
+        Err(SaveFailure::Unverified { written, detail }) => Ok(session.complete_document_request(id, Err(detail))?.merged(session.record_unverified_destination_write(written)?)),
         Err(_) if cancelled.load(Ordering::Relaxed) => session.complete_document_request(id, Ok(false)),
         Err(SaveFailure::Error(error)) => session.complete_document_request(id, Err(error)),
         Err(SaveFailure::AskDialog { .. }) => session.complete_document_request(id, Ok(false)),
@@ -3637,6 +3637,32 @@ mod tests {
         owner.dispatch(UiAction::Invoke { command: CommandId::Undo });
         settle(&mut owner, "undo settles", |owner| !owner.session().engine().can_undo());
         assert!(owner.state().document_file.modified, "undo never vouches for a file that holds other bytes");
+    }
+
+    #[test]
+    fn a_save_that_breaks_off_stays_unsaved_through_undo_and_an_emptied_file_is_repaired() {
+        let held = Arc::new(Mutex::new(Vec::<Completion<()>>::new()));
+        let file = PickedFile { held: Some(held.clone()), ..PickedFile::new("content://documents/1/Orca.capy", ORCA) };
+        let (mut owner, chooser) = opened(&file);
+        let layers = edit(&mut owner);
+        owner.dispatch(UiAction::Invoke { command: CommandId::SaveDocument });
+        turn_until(&mut owner, "the save reaches the file", |_| !held.lock().unwrap().is_empty());
+        file.bytes.lock().unwrap().clear();
+        let commit = held.lock().unwrap().remove(0);
+        commit(Err(ServiceError::Failed("No space left".into())));
+        settle(&mut owner, "the broken save settles", |owner| !owner.state().document_file.busy);
+        assert!(owner.host_error().is_some_and(|error| error.contains("No space left")));
+        owner.dispatch(UiAction::Invoke { command: CommandId::Undo });
+        settle(&mut owner, "undo settles", |owner| !owner.session().engine().can_undo());
+        assert!(owner.state().document_file.modified, "undo never vouches for a file the save has emptied");
+        owner.dispatch(UiAction::Invoke { command: CommandId::Redo });
+        settle(&mut owner, "redo settles", |owner| !owner.session().engine().can_redo());
+        owner.dispatch(UiAction::Invoke { command: CommandId::SaveDocument });
+        turn_until(&mut owner, "the next save reaches the same file", |_| !held.lock().unwrap().is_empty());
+        let commit = held.lock().unwrap().remove(0);
+        commit(Ok(()));
+        settle(&mut owner, "the repair settles", |owner| !owner.state().document_file.busy);
+        assert_eq!((file.layers(), chooser.chooser_requests().len(), owner.state().document_file.modified), (layers, 1, false));
     }
 
     #[test]

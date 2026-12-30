@@ -66,10 +66,11 @@ pub async fn save_staged<S: SaveStore + ?Sized>(
     };
     let (parent_dir, file_name) = split_rel(rel_path);
     let stem = Some(layer_ui::gallery::capy_file_stem(file_name)).filter(|s| !s.is_empty()).unwrap_or("Drawing");
+    let known: &[DestinationFingerprint] = if let Expected::Known(known) = expected { known } else { &[] };
     let observed;
     let over = match expected {
         Expected::New => Some(Over::Nothing),
-        Expected::Known(known) => {
+        Expected::Known(_) => {
             observed = store.observe_file(folder, rel_path, Some(observe_limit(known))).await;
             match before_write(known, &observed) {
                 SaveTargetDecision::Replace(seen) => Some(Over::Exactly(seen)),
@@ -87,7 +88,8 @@ pub async fn save_staged<S: SaveStore + ?Sized>(
     let committed = match over {
         Some(over) => match store.commit_staged(folder, rel_path, over, &mut staged).await {
             Err(GalleryBackendError::AlreadyExists(_)) => None,
-            committed => Some(committed?),
+            Err(error) => return Err(failed_commit(store, folder, rel_path, known, &staged, error).await),
+            Ok(meta) => Some(meta),
         },
         None => None,
     };
@@ -97,10 +99,28 @@ pub async fn save_staged<S: SaveStore + ?Sized>(
     };
     drop(staged);
     if !verified_write(&intended, &store.observe_file(folder, &final_rel, Some(intended.bytes.saturating_add(1))).await) {
-        return Err(GalleryBackendError::Unverified { attempted: intended, detail: "Saved drawing could not be verified".into() });
+        return Err(GalleryBackendError::Unverified { written: vec![intended], cause: Box::new(GalleryBackendError::Io("Saved drawing could not be verified".into())) });
     }
     meta.fingerprint = intended;
     Ok((final_rel, meta, conflict_copy))
+}
+
+async fn failed_commit<S: SaveStore + ?Sized>(
+    store: &S, folder: &FolderId, rel_path: &str, known: &[DestinationFingerprint], staged: &StagedStoreWrite, error: GalleryBackendError,
+) -> GalleryBackendError {
+    let intended = staged.fingerprint();
+    let left = store.observe_file(folder, rel_path, Some(observe_limit(known).max(intended.bytes.saturating_add(1)))).await;
+    match (before_write(known, &left), error) {
+        (SaveTargetDecision::Replace(_), GalleryBackendError::NotFound(detail)) => GalleryBackendError::Unreachable(detail),
+        (SaveTargetDecision::Replace(_), error) => error,
+        (SaveTargetDecision::Gone | SaveTargetDecision::Keep, error) if known.is_empty() => error,
+        (SaveTargetDecision::Gone, _) => GalleryBackendError::NotFound(rel_path.to_owned()),
+        (SaveTargetDecision::Beside | SaveTargetDecision::Keep, error) => {
+            let mut written = vec![intended.clone()];
+            if let FileObservation::Present(start) = left && staged.begins_with(&start) { written.push(start); }
+            GalleryBackendError::Unverified { written, cause: Box::new(error) }
+        }
+    }
 }
 
 async fn commit_staged_beside<S: SaveStore + ?Sized>(

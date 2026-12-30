@@ -99,17 +99,14 @@ impl DestinationFingerprint {
 }
 impl<R: CanvasRenderer> UiSession<R> {
     pub fn known_destination_fingerprints(&self) -> Vec<DestinationFingerprint> {
-        let mut known = Vec::new();
-        if let Some(fp) = &self.files.destination { known.push(fp.clone()); }
-        if let Some(fp) = &self.files.attempted_destination && !known.contains(fp) { known.push(fp.clone()); }
-        known
+        self.files.destination.iter().chain(&self.files.unverified_writes).cloned().collect()
     }
     pub fn save_expected(&self) -> Option<(DocumentLocation, Expected)> {
         self.state.document_file.location.as_ref().map(|loc| (loc.clone(), Expected::Known(self.known_destination_fingerprints())))
     }
-    pub fn record_unverified_destination_write(&mut self, attempted: DestinationFingerprint) -> Result<UiChange, String> {
-        attempted.validate()?;
-        self.files.attempted_destination = Some(attempted);
+    pub fn record_unverified_destination_write(&mut self, written: Vec<DestinationFingerprint>) -> Result<UiChange, String> {
+        for fingerprint in &written { fingerprint.validate()?; }
+        self.files.unverified_writes = written;
         self.refresh_file_state();
         self.refresh_document();
         self.refresh_commands();

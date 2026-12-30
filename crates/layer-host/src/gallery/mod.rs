@@ -107,7 +107,7 @@ pub enum GalleryBackendError {
     NotFound(String),
     AlreadyExists(String),
     CannotCreateBeside(String),
-    Unverified { attempted: DestinationFingerprint, detail: String },
+    Unverified { written: Vec<DestinationFingerprint>, cause: Box<GalleryBackendError> },
     Invalid(String),
     Io(String),
 }
@@ -118,6 +118,7 @@ impl GalleryBackendError {
             Self::Unreachable(_) => Some(GalleryAccessState::Unreachable),
             Self::ReadOnly(_) => Some(GalleryAccessState::ReadOnly),
             Self::DiskFull { name, .. } => Some(GalleryAccessState::DiskFull { name: name.clone() }),
+            Self::Unverified { cause, .. } => cause.access_state(),
             _ => None,
         }
     }
@@ -129,7 +130,8 @@ impl std::fmt::Display for GalleryBackendError {
             Self::Unreachable(m) | Self::ReadOnly(m) | Self::NotFound(m)
             | Self::AlreadyExists(m) | Self::CannotCreateBeside(m)
             | Self::Invalid(m) | Self::Io(m) => f.write_str(m),
-            Self::DiskFull { detail, .. } | Self::Unverified { detail, .. } => f.write_str(detail),
+            Self::DiskFull { detail, .. } => f.write_str(detail),
+            Self::Unverified { cause, .. } => cause.fmt(f),
         }
     }
 }
@@ -616,6 +618,15 @@ impl StagedStoreWrite {
             #[cfg(not(target_arch = "wasm32"))]
             Self::File(_, fp) => fp,
             Self::Bytes(_, fp) => fp,
+        }
+    }
+
+    fn begins_with(&self, start: &DestinationFingerprint) -> bool {
+        start.bytes == 0 || match self {
+            #[cfg(not(target_arch = "wasm32"))]
+            Self::File(file, _) => std::fs::File::open(file.path())
+                .is_ok_and(|file| layer_ui::verified_write(start, &DestinationFingerprint::observe_reader(file, Some(start.bytes)))),
+            Self::Bytes(..) => false,
         }
     }
 

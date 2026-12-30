@@ -298,7 +298,7 @@ impl<R:CanvasRenderer> UiSession<R> {
         self.files.unpublished=restore.state.unpublished || (!gallery_saved && restore.state.location.is_some()
             && !restore.state.destination.as_ref().zip(observed.as_ref()).is_some_and(|(expected,actual)|expected==actual));
         self.files.destination=restore.state.destination;
-        self.files.attempted_destination=None;
+        self.files.unverified_writes.clear();
         self.state.document_file.export_uri=restore.state.last_export.as_ref().map(|last|last.location.uri.clone());
         self.files.last_export=restore.last_export;
         self.state.document_file.location=restore.state.location;
@@ -337,7 +337,7 @@ impl<R:CanvasRenderer> UiSession<R> {
     pub fn record_destination_fingerprint(&mut self,location:&DocumentLocation,fingerprint:DestinationFingerprint)->Result<(),String> {
         fingerprint.validate()?;
         if self.state.document_file.location.as_ref()!=Some(location) {return Err("The save destination changed".into());}
-        self.files.destination=Some(fingerprint);self.files.attempted_destination=None;
+        self.files.destination=Some(fingerprint);self.files.unverified_writes.clear();
         Ok(())
     }
 }
