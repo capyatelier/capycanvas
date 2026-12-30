@@ -14851,6 +14851,60 @@ mod tests {
         assert_eq!(shown(&owner), (true, true, true), "unsaved, New in File, New drawing in the list of drawings");
     }
 
+    fn unsaved(owner: &super::fixture::OwnerFixture) -> (bool, bool, bool) {
+        let shown = layer_ui::DocumentTab::active_or_first(&owner.runtime().snapshot.document.tabs).unwrap();
+        (owner.session().state().document_file.modified, shown.modified, owner.runtime().last_unsaved_work)
+    }
+
+    #[test]
+    fn the_first_stroke_keeps_its_drawing_unsaved_in_every_turn_until_undo() {
+        for held in [false, true] {
+            let mut owner = ready_to_paint(super::fixture::OwnerFixture::with_storage_detached([1200, 800], None), layer_core::DefaultBrushPreset::Paintbrush);
+            assert_eq!(unsaved(&owner), (false, false, false));
+            owner.hold_backing(held);
+            watched_pen_stroke(&mut owner, [200.0, 40.0, 800.0], |owner, phase| assert_eq!(unsaved(owner), (true, true, true), "held {held}, {phase:?}"));
+            for turn in 0..64 {
+                if turn == 32 {
+                    assert_eq!(owner.session().finishing_paint(), held);
+                    owner.hold_backing(false);
+                }
+                owner.turn();
+                assert_eq!(unsaved(&owner), (true, true, true), "held {held}, turn {turn} after the pen lifts");
+            }
+            assert!(owner.session().engine().can_undo() && !owner.session().finishing_paint());
+            owner.dispatch(UiAction::Invoke { command: layer_ui::CommandId::Undo });
+            owner.settle(64);
+            assert_eq!(unsaved(&owner), (false, false, false), "held {held}: Undo returns to the saved drawing");
+        }
+    }
+
+    #[test]
+    fn a_stroke_without_a_copy_asks_before_the_page_is_left_although_the_drawing_has_a_copy() {
+        let directory = std::env::temp_dir().join(format!("capy-leave-stroke-{}", layer_core::PortableId::random()));
+        std::fs::create_dir_all(&directory).unwrap();
+        let mut owner = super::fixture::OwnerFixture::with_storage_detached([1200, 800], Some(layer_host::StorageRoots::within(&directory)));
+        wait_recovery_ready(&mut owner);
+        let mut owner = ready_to_paint(owner, layer_core::DefaultBrushPreset::Paintbrush);
+        let copied = |owner: &super::fixture::OwnerFixture| {
+            let copy = owner.runtime().recovery.as_ref().unwrap();
+            copy.is_current(owner.runtime().drawing_tabs.selected(), &owner.session().session_stamp())
+                && owner.session().engine().can_undo() && !owner.session().finishing_paint() && !owner.runtime().last_unsaved_work
+        };
+        owner.dispatch(UiAction::Invoke { command: layer_ui::CommandId::AddLayer });
+        assert!(settle_until(&mut owner, copied), "the new layer gets a recovery copy");
+        owner.hold_backing(true);
+        watched_pen_stroke(&mut owner, [200.0, 40.0, 800.0], |owner, phase| assert_eq!(unsaved(owner), (true, true, true), "{phase:?}"));
+        for turn in 0..16 {
+            owner.turn();
+            assert_eq!(unsaved(&owner), (true, true, true), "turn {turn} after the pen lifts");
+        }
+        owner.hold_backing(false);
+        assert!(settle_until(&mut owner, copied), "the stroke gets its copy");
+        assert_eq!(owner.session().engine().undo_len(), 2);
+        drop(owner);
+        let _ = std::fs::remove_dir_all(&directory);
+    }
+
     #[test]
     fn a_finishing_stroke_survives_opening_and_switching_drawings() {
         let mut owner = owner_finishing_a_stroke(None);
@@ -15052,7 +15106,11 @@ mod tests {
         owner
     }
 
-    fn pen_stroke(owner: &mut super::fixture::OwnerFixture, [down, step, up]: [f32; 3]) {
+    fn pen_stroke(owner: &mut super::fixture::OwnerFixture, xs: [f32; 3]) {
+        watched_pen_stroke(owner, xs, |_, _| {});
+    }
+
+    fn watched_pen_stroke(owner: &mut super::fixture::OwnerFixture, [down, step, up]: [f32; 3], watch: impl Fn(&super::fixture::OwnerFixture, content_input::PenPhase)) {
         use content_input::{Axes, BatchMeta, ContactNormalizer, DeviceFeatures, InputDevice, PenPhase, Sample, SampleFlags, ToolKind};
         let device = Arc::new(InputDevice::pen(1, Axes(Axes::PRESSURE.0), DeviceFeatures::default(), 0));
         let pen_info = crate::capy_app::headless_pen_device_info(&device);
@@ -15066,6 +15124,7 @@ mod tests {
             );
             for batch in batches { owner.send(OwnerMsg::Contact { batch, info: Arc::clone(&pen_info), dismiss_surfaces: Arc::from([]) }); }
             owner.turn();
+            watch(owner, phase);
         }
     }
 

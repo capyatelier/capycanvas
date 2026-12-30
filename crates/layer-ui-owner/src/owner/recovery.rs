@@ -595,7 +595,8 @@ impl OwnerRuntime {
         let stores = self.recovery.as_ref().and_then(|recovery| recovery.stores.as_ref());
         self.drawing_tabs.order().iter().filter(|&&id| !closed(id)).any(|&id| {
             self.drawing_tabs.session_for(&self.session, id).is_some_and(|session| {
-                session.state().document_file.modified && stores.is_none_or(|stores| !stores.is_current(id, &session.session_stamp()))
+                session.state().document_file.modified && (session.engine().has_stroke_outside_history()
+                    || stores.is_none_or(|stores| !stores.is_current(id, &session.session_stamp())))
             })
         }) || self.recovery.as_ref().is_some_and(|recovery| {
             recovery.held.values().any(|held| {

@@ -680,7 +680,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         self.files.unpublished
             || !self.files.unverified_writes.is_empty()
             || self.input_pending
-            || self.engine.has_active_stroke()
+            || self.engine.has_stroke_outside_history()
             || self.engine.checkpoint() != self.files.saved_checkpoint
             || self.files.saved_rasters.changed(self.engine.document())
     }

@@ -74,6 +74,30 @@ fn rect_selection(bounds: [f32; 4], inverted: bool) -> Selection {
     selection
 }
 
+#[test]
+fn a_saved_drawing_stays_saved_while_its_picture_settles_the_view_moves_or_a_filter_is_cancelled() {
+    let mut s = sketch_session();
+    s.initialize_document_location(Some(DocumentLocation { uri: "file:///saved.capy".into(), name: "saved.capy".into() })).unwrap();
+    let stays_saved = |s: &mut UiSession<Recorder>, step: &str| {
+        s.renderer_mut().settling = true;
+        s.refresh_file_state();
+        assert!(s.engine.raster_backing_pending() && !s.state.document_file.modified, "{step}");
+        s.renderer_mut().settling = false;
+        s.frame(2, 2).unwrap();
+    };
+    stays_saved(&mut s, "opened");
+    for command in [CommandId::ZoomIn, CommandId::RotateRight, CommandId::FlipHorizontal, CommandId::FitCanvas] {
+        s.dispatch(UiAction::Invoke { command }).unwrap();
+        stays_saved(&mut s, &format!("{command:?}"));
+    }
+    try_filter(&mut s, "gaussian_blur");
+    assert!(s.has_filter_trial());
+    stays_saved(&mut s, "a filter is tried");
+    s.discard_trial();
+    assert!(!s.has_filter_trial());
+    stays_saved(&mut s, "the filter is cancelled");
+}
+
 fn install_selection(s: &mut UiSession<Recorder>, selection: Selection) {
     let mut working = s.engine.document().working.clone();
     working.selection = Some(selection);

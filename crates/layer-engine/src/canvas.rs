@@ -1289,6 +1289,9 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
     pub fn has_active_stroke(&self) -> bool {
         self.active_stroke.is_some()
     }
+    pub fn has_stroke_outside_history(&self) -> bool {
+        self.active_stroke.is_some() || self.stamp_journal.has_unpublished()
+    }
     pub fn take_admitted_pen(&mut self) -> bool { std::mem::take(&mut self.admitted_pen) }
 
     pub fn brush(&self) -> &BrushSnapshot {
