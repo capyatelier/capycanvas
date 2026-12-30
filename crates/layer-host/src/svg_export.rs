@@ -1409,6 +1409,34 @@ mod tests {
     }
 
     #[test]
+    fn long_exports_offer_the_thread_after_every_small_step() {
+        let turns = std::cell::Cell::new(0usize);
+        let yield_turn = || {
+            turns.set(turns.get() + 1);
+            std::future::ready(())
+        };
+        let mut step = StepBudget { yield_turn, slice: Some(Duration::ZERO), slice_start: Instant::now() };
+        let control = CaptureControl::default();
+        let points: Vec<[f64; 2]> = (0..100_000).map(|i| [f64::from(i % 1000), f64::from(i / 1000)]).collect();
+        let anchors: Vec<Anchor> = points.iter().copied().map(Anchor::corner).collect();
+        let geometry = PathGeometry::new(vec![Subpath::new(&anchors, false)]).unwrap();
+
+        pollster::block_on(geometry_path_d(&geometry, None, &control, &mut step)).unwrap();
+        assert!(turns.take() >= 100, "a path writes at most 1,000 points per step");
+
+        pollster::block_on(rings_path_d(&[points], None, &control, &mut step)).unwrap();
+        assert!(turns.take() >= 100, "an outline writes at most 1,000 points per step");
+
+        let mut pictures = SvgBuffer::new(None);
+        for _ in 0..10 {
+            pictures.push_owned(vec![b'A'; 4 << 20]).unwrap();
+        }
+        let (bytes, _) = pollster::block_on(pictures.finish(&control, &mut step)).unwrap();
+        assert_eq!(bytes.len(), 40 << 20);
+        assert!(turns.take() >= 40, "pictures are copied at most 1 MiB per step");
+    }
+
+    #[test]
     fn svg_export_preserves_small_non_zero_matrix_coefficients() {
         let mut doc = Document::new(
             layer_core::authored::PortableId::random(),
