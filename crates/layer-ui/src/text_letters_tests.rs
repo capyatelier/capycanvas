@@ -1032,6 +1032,25 @@ mod text_letters_tests {
         let turn_deg = current_text(&s, layer, item).0.treatment_at(TextRange::new(0, 1)).unwrap().transform.unwrap().turn.to_degrees();
         assert!((turn_deg - 30.0).abs() < 1e-4);
 
+        let off_val = 0.14583302f32;
+        run_action(&mut s, UiAction::Effect {
+            action: EffectAction::Set { layer: tok, key: "text_letter_offset_x".into(), value: EffectValue::Number(off_val) },
+        });
+        lay_out(&mut s);
+        let steps_same = s.engine.undo_len();
+        let before_off = current_text(&s, layer, item).0.treatment_at(TextRange::new(0, 1)).unwrap().offset.unwrap()[0];
+        let shown_edit = match &s.state.layer_properties.controls.iter().find(|c| c.key == "text_letter_offset_x").unwrap().kind {
+            crate::session::effects::PropertyKind::Number { numeric } => numeric.resolve(f64::from(off_val), NumericOperation::Format).unwrap().edit,
+            _ => panic!("number control"),
+        };
+        assert_eq!(shown_edit, "14.6");
+        run_action(&mut s, UiAction::Effect {
+            action: EffectAction::Number { layer: tok, key: "text_letter_offset_x".into(), operation: NumericOperation::Expression { text: shown_edit } },
+        });
+        lay_out(&mut s);
+        assert_eq!(s.engine.undo_len(), steps_same, "submitting shown number adds no undo step");
+        assert_eq!(current_text(&s, layer, item).0.treatment_at(TextRange::new(0, 1)).unwrap().offset.unwrap()[0], before_off);
+
         highlight_letter(&mut s, layer, item, 200, 2);
         let size_setting = s.state.tool_settings.iter().find(|st| st.id == "size").unwrap().value;
         assert!((size_setting - 60.0).abs() < 1e-4, "size slider follows clicked letter size");

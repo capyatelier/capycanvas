@@ -456,6 +456,10 @@ impl NumericControl {
         self.check().is_ok() && left.is_finite() && right.is_finite()
             && self.quantized(left, self.fine_resolution()) == self.quantized(right, self.fine_resolution())
     }
+    fn edit_text(&self, value: f64) -> String {
+        let shown = if value == 0.0 { 0.0 } else { value * self.scale };
+        trim_fractional_zeros(&format!("{:.*}", self.display_digits() as usize, shown))
+    }
     pub fn resolve(&self, value: f64, operation: NumericOperation) -> Result<NumericValue, NumericError> {
         self.check()?;
         if !value.is_finite() {
@@ -471,6 +475,13 @@ impl NumericControl {
         let same_position = !self.unset
             && (self.min..=self.max).contains(&value)
             && matches!(&operation, NumericOperation::Position { position } if self.position_matches_value(*position, value));
+        let same_expression = !self.unset
+            && matches!(&operation, NumericOperation::Expression { text } if {
+                let edit = self.edit_text(value);
+                let trimmed = text.trim();
+                let unit = if self.unit.is_empty() && self.scale == 100.0 { "%" } else { self.unit.as_str() };
+                trimmed == edit || (!unit.is_empty() && trimmed.strip_suffix(unit).map(str::trim_end) == Some(edit.as_str()))
+            });
         let unmoved_scrub = matches!(&operation, NumericOperation::Scrub { pixels, .. } if *pixels == 0.);
         let mut resolved = match operation {
             NumericOperation::Format => value,
@@ -491,6 +502,7 @@ impl NumericControl {
                 }
                 self.value_at_position(position)
             }
+            NumericOperation::Expression { .. } if same_expression => value,
             NumericOperation::Expression { text } => self.expression(&text)?,
             NumericOperation::Dial { x, y, radius } => self.dial_value(value, x, y, radius)?,
         };
@@ -498,20 +510,14 @@ impl NumericControl {
             return Err(NumericError::FiniteNumber);
         }
         // Formatting an externally supplied value must never change it.
-        if same_position { resolved = value; }
+        if same_position || same_expression { resolved = value; }
         else if !formatting && !unmoved_scrub {
             let resolution = if coarse_scrub && let Some(snap) = self.scrub_snap { snap.max(self.fine_resolution()) }
                 else if slider || coarse_scrub { self.slider_resolution(resolved) }
                 else if fine_scrub { self.scrub_resolution(resolved) } else { self.fine_resolution() };
             resolved = self.quantized(resolved, resolution);
         }
-        let shown = if resolved == 0.0 {
-            0.0
-        } else {
-            resolved * self.scale
-        };
-        let fixed = format!("{:.*}", self.display_digits() as usize, shown);
-        let edit = trim_fractional_zeros(&fixed);
+        let edit = self.edit_text(resolved);
         let text = if let Some(labels) = &self.endpoint_labels
             && (resolved == self.min || resolved == self.max)
         {
@@ -823,6 +829,27 @@ mod tests {
         assert_eq!(percent.value, 0.5);
         assert_eq!(percent.text, "50 %");
         assert_eq!(expr(&NumericControl::layer_opacity(), "37%").unwrap().value, 0.37);
+    }
+    #[test]
+    fn submitting_shown_edit_text_keeps_value_untouched_before_rounding_or_limits() {
+        let scale = NumericControl {
+            min: 0.05, max: 20.0, soft_min: 0.25, soft_max: 3.0, step: 0.05, resolution: 0.001, digits: 0, scale: 100.0, unit: "%".into(),
+            ..NumericControl::percent()
+        };
+        let over = scale.resolve(40.0, NumericOperation::Format).unwrap();
+        assert_eq!(over.edit, "4000");
+        assert_eq!(scale.resolve(40.0, NumericOperation::Expression { text: "4000".into() }).unwrap().value, 40.0);
+        assert_eq!(scale.resolve(40.0, NumericOperation::Expression { text: "4000%".into() }).unwrap().value, 40.0);
+        assert_eq!(scale.resolve(40.0, NumericOperation::Expression { text: "4001".into() }).unwrap().value, 20.0);
+
+        let pct = NumericControl { resolution: 0.001, digits: 0, ..NumericControl::percent() };
+        let exact = 0.14583302;
+        assert_eq!(pct.resolve(exact, NumericOperation::Format).unwrap().edit, "14.6");
+        assert_eq!(pct.resolve(exact, NumericOperation::Expression { text: "14.6".into() }).unwrap().value, exact);
+        assert_eq!(pct.resolve(exact, NumericOperation::Expression { text: "14.7".into() }).unwrap().value, 0.147);
+
+        let unset = NumericControl { unset: true, ..pct };
+        assert_eq!(unset.resolve(exact, NumericOperation::Expression { text: "14.6".into() }).unwrap().value, 0.146);
     }
     #[test]
     fn slider_and_typed_limits_and_steps() {
