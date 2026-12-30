@@ -297,6 +297,7 @@ fn resized_style(style: &Style, width: f64) -> Option<Style> {
 
 #[derive(Clone, Copy)]
 pub(super) struct VectorColorSnapshot {
+    pub(super) picked: Option<ColorSlot>,
     fg: layer_core::color::RgbColor,
     bg: layer_core::color::RgbColor,
     space: layer_core::color::RgbSpace,
@@ -348,8 +349,17 @@ impl VectorRestyleScrub {
 }
 
 impl<R: CanvasRenderer> UiSession<R> {
-    pub(super) fn vector_color_snapshot(&self) -> VectorColorSnapshot {
+    pub(super) fn picked_slot(&self, action: &UiAction) -> Option<ColorSlot> {
+        match action {
+            _ if self.selection_masks.target().is_some() => None,
+            UiAction::Color { action: ColorAction::SetSlot { slot, .. } | ColorAction::SetSlotIntensity { slot, .. } } => Some(*slot),
+            UiAction::Color { action: ColorAction::Definition { .. } | ColorAction::QuickColor { .. } | ColorAction::PickWheel { .. } | ColorAction::Library { action: ColorLibraryAction::Use { .. } } } => Some(self.state.colors.slot),
+            _ => None,
+        }
+    }
+    pub(super) fn vector_color_snapshot(&self, picked: Option<ColorSlot>) -> VectorColorSnapshot {
         VectorColorSnapshot {
+            picked,
             fg: self.state.colors.foreground,
             bg: self.state.colors.background,
             space: self.state.colors.rgb_space(),
@@ -456,8 +466,8 @@ impl<R: CanvasRenderer> UiSession<R> {
         Ok(true)
     }
     pub(super) fn recolor_selected_vector_paths(&mut self, before: VectorColorSnapshot) -> Result<(u32, bool), String> {
-        let fg_changed = self.state.colors.foreground != before.fg;
-        let bg_changed = self.state.colors.background != before.bg;
+        let fg_changed = self.state.colors.foreground != before.fg || before.picked == Some(ColorSlot::Foreground);
+        let bg_changed = self.state.colors.background != before.bg || before.picked == Some(ColorSlot::Background);
         if (!fg_changed && !bg_changed)
             || self.state.document_file.epoch != before.epoch
             || self.engine.document().revision != before.revision

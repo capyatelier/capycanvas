@@ -4007,7 +4007,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         }
         if !action.is_host_report() {self.storage_activity.touch();}
         self.sync_workspace_view();
-        let before_colors = self.vector_color_snapshot();
+        let before_colors = self.vector_color_snapshot(self.picked_slot(&action));
         let mut result = self.run_gated_dispatch(action, Self::dispatch_inner);
         if let Ok(change) = &mut result {
             match self.recolor_selected_vector_paths(before_colors) {
@@ -7470,7 +7470,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         changed |= self.poll_calibration();
         changed |= self.poll_auto_levels();
         changed |= self.poll_targeted_curve();
-        let before_colors = self.vector_color_snapshot();
+        let mut before_colors = self.vector_color_snapshot(None);
         if !self.engine.has_pending_document_edits()
             && let Some(outcome) = self.eyedropper.poll(self.engine.backend_mut(), sample_space)?
         {
@@ -7482,6 +7482,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                     } else if !self.eyedropper.preview_only {
                         let before = self.paint_before();
                         self.state.colors.set_color(color)?;
+                        before_colors.picked = Some(self.state.colors.slot);
                         self.record_paint(before, false);
                         self.state.brush.color = self.state.colors.preview(self.state.colors.definition());
                         self.apply_brush()?;
@@ -7524,6 +7525,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                     self.mask_color_action(ColorAction::Definition { color })?;
                 } else {
                     self.state.colors.set_color(color)?;
+                    before_colors.picked = Some(self.state.colors.slot);
                     self.state.brush.color = self.state.colors.preview(self.state.colors.definition());
                     self.apply_brush()?;
                 }

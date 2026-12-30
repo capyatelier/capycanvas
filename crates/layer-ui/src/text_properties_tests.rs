@@ -893,12 +893,14 @@ mod text_properties_tests {
         let [teal, rose] = [[0.1, 0.6, 0.6, 1.0], [0.95, 0.3, 0.5, 1.0]].map(|rgba| RgbColor::new(RgbSpace::Srgb, rgba).unwrap());
         let mut s = props_session();
         let (layer, items) = texts_beside_a_shape(&mut s);
-        for (picked, color) in [(vec![1], teal), (vec![2], rose), (vec![0, 1], teal)] {
+        for (picked, color, steps) in [(vec![1], teal, 1), (vec![2], rose, 1), (vec![0, 1], teal, 1), (vec![0, 1], teal, 0), (vec![3], teal, 1)] {
             s.select_vector_items(layer, picked.iter().map(|at| items[*at]).collect()).unwrap();
+            let before = s.engine.undo_len();
             s.dispatch(pick_color(color)).unwrap();
             lay_out(&mut s);
+            assert_eq!(s.engine.undo_len(), before + steps, "{picked:?}");
         }
-        assert_eq!(colors_of(&s, layer)[..3], [Some(teal), Some(teal), Some(rose)]);
+        assert_eq!(colors_of(&s, layer), [Some(teal), Some(teal), Some(rose), Some(teal)]);
     }
 
     #[test]

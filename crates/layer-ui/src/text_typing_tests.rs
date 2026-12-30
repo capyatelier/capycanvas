@@ -1186,6 +1186,21 @@ fn a_look_goes_to_the_letters_selected_before_it() {
 }
 
 #[test]
+fn a_color_picked_again_colors_the_letters_selected_since() {
+    let mut s = text_with_red("one two", 4..7);
+    select_letters(&mut s, 0, 3);
+    pick_red(&mut s);
+    assert_eq!(with_red_in_brackets(&s), "[one] [two]");
+    let steps = s.engine.undo_len();
+    pick_red(&mut s);
+    assert_eq!(s.engine.undo_len(), steps, "red letters stay as they are");
+    s.dispatch(UiAction::Color { action: ColorAction::Select { slot: ColorSlot::Background } }).unwrap();
+    select_letters(&mut s, 3, 4);
+    pick_red(&mut s);
+    assert_eq!(with_red_in_brackets(&s), "[one] [two]", "the background color leaves letters alone");
+}
+
+#[test]
 fn the_next_letter_looks_as_shown_after_any_edits() {
     use super::text_words::Words;
     let mut seed = 0x2545_F491_4F6C_DD1D_u64;
