@@ -336,12 +336,11 @@ fn cold_native_paint_rehydrates_only_damage_and_keeps_other_tiles_in_saved_revis
         dabs[0].bounds(),
     )];
     paint_mut(&mut p).raster = RasterRevision::pending();
-    crate::test_support::submit_ready(&mut r, FramePacket {
+    settle(&mut r, FramePacket {
         dabs: &dabs,
         dab_batches: &batches,
         ..packet(&p, false)
-    })
-    .unwrap();
+    });
     let edited = paint(&p).raster.clone();
     let edited_bytes = backing(&edited);
     assert_eq!(
@@ -526,12 +525,16 @@ fn cold_native_neighborhood_brushes_keep_prediction_and_terminal_backing() {
                 paint_mut(&mut b).raster = RasterRevision::pending();
             }
             for (r, p) in [(&mut resident, &a), (&mut cold, &b)] {
-                r.submit(FramePacket {
+                let frame = FramePacket {
                     dabs: &[dab],
                     dab_batches: std::slice::from_ref(&batch),
                     ..packet(p, false)
-                })
-                .unwrap();
+                };
+                if phase == 3 {
+                    settle(r, frame);
+                } else {
+                    r.submit(frame).unwrap();
+                }
             }
             close(&image(&cold), &image(&resident));
         }
@@ -576,7 +579,7 @@ fn native_cache_keeps_prepared_brush_pages() {
         assert_eq!(bounded.staged_restore_bytes(), prepared, "{execution:?}: pressure keeps the pages prepared for the pending frame");
         drop(import);
         crate::test_support::submit_settled(&mut bounded, frame);
-        crate::test_support::submit_published(&mut resident, FramePacket {scene: a.scene(), ..frame});
+        crate::test_support::submit_settled(&mut resident, FramePacket {scene: a.scene(), ..frame});
         complete(&bounded);
         complete(&resident);
         close(&image(&bounded), &image(&resident));
@@ -609,7 +612,7 @@ fn a_finished_strokes_coverage_yields_to_raster_eviction_without_changing_pixels
             ..crate::test_support::dab_batch(id, style.clone(), dab.bounds()) };
         for (r, p) in [(&mut resident, &mut a), (&mut evicting, &mut b)] {
             paint_mut(p).raster = RasterRevision::pending();
-            r.submit(FramePacket { dabs: &[dab], dab_batches: std::slice::from_ref(&batch), ..packet(p, false) }).unwrap();
+            settle(r, FramePacket { dabs: &[dab], dab_batches: std::slice::from_ref(&batch), ..packet(p, false) });
             complete(r);
             paint(p).raster.wait_data().unwrap();
         }
@@ -703,7 +706,7 @@ fn a_stroke_frame_refused_raster_room_waits_for_a_release() {
     };
     let (dab, batch) = stroke(1, 300.);
     paint_mut(&mut document).raster = RasterRevision::pending();
-    r.submit(FramePacket { dabs: &[dab], dab_batches: std::slice::from_ref(&batch), ..packet(&document, false) }).unwrap();
+    settle(&mut r, FramePacket { dabs: &[dab], dab_batches: std::slice::from_ref(&batch), ..packet(&document, false) });
     complete(&r);
     paint(&document).raster.wait_data().unwrap();
     settle(&mut r, packet(&document, false));

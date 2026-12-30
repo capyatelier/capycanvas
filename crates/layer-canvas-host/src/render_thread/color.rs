@@ -281,6 +281,9 @@ impl Worker {
         let evaporation = self.renderer.watercolor_evaporation();
         self.renderer = *candidate.renderer;
         self.renderer.set_watercolor_evaporation(evaporation);
+        if self.display_rate_hz > 0 {
+            self.renderer.set_display_rate(self.display_rate_hz);
+        }
         self.overlays = None;
         candidate.presenter.inherit_target(&self.presenter);
         self.presenter = candidate.presenter;

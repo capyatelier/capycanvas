@@ -1365,8 +1365,8 @@ mod tests {
         let target=document.drawing_content().unwrap();
         let stroke=crate::test_support::dab_batch(target,crate::layer_tests::preset_style(layer_core::DefaultBrushPreset::GPen),layer_core::Rect::from_extent([64;2]));
         *document.target_raster_mut(target).unwrap()=layer_core::raster::RasterRevision::pending();
-        crate::test_support::submit_ready(&mut reference,FramePacket {dabs:&[crate::layer_tests::dab([0.1,0.1,0.1,1.])],dab_batches:&[stroke],
-            ..crate::test_support::packet(document.scene(),[64;2])}).unwrap();
+        crate::test_support::submit_settled(&mut reference,FramePacket {dabs:&[crate::layer_tests::dab([0.1,0.1,0.1,1.])],dab_batches:&[stroke],
+            ..crate::test_support::packet(document.scene(),[64;2])});
         document.target_raster(target).unwrap().wait_data().unwrap();
         crate::test_support::submit_ready(&mut reference,crate::test_support::packet(document.scene(),[64;2])).unwrap();
         let mut renderer=crate::test_support::staged_renderer(&reference,Default::default());

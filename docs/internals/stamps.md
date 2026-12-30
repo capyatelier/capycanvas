@@ -138,11 +138,15 @@ mode are each applied once per pixel here, however many stamps overlap. A page's
 resolve sees 6 × 6 slots, its own 16 and a one-slot border, because interpolation
 reaches across page boundaries.
 
-At pen-up the same shader writes the touched pages into spare surfaces: 16 pages
-in the first submission, then up to 64 in each one after it. The layer switches to
-the new pages in one step after the last batch, so it never shows a half-merged
-stroke. A pen-down that is waiting for the merge makes it finish in one
-submission.
+At pen-up the finished stroke stays on screen through that resolve. Meanwhile the
+same shader writes the touched pages into a small window of spare surfaces, hands
+them to the saver and uses the window again. Its first pages are reserved at
+pen-down, and it may grow to half of the free room. Each step holds as many pages
+as take half a display frame on this card. A card that hasn't been timed yet
+starts with one page and doubles from there, and at most two steps are on the GPU
+at once. A stroke that fits into the pen-up frame finishes there. The layer
+switches to the new pages in one step after the last one, so it never shows a
+half-merged stroke.
 
 Mixing stamps, which pick up paint from the canvas, use the same slots, tips and
 resolve. In Normal blending their slots begin as a copy of the layer, and a

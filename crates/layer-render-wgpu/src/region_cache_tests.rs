@@ -482,7 +482,7 @@ fn region_cache_stop_target_dab_and_restore_keep_reference_geometry_ready() {
             ink.center = Point { x: 96., y: 80. }; ink.radii = [400.; 2];
             let mut stroke = batch(stop);
             stroke.damage = ink.bounds(); stroke.style.selection = Some(Arc::new(rectangle([90, 0, 110, 160])));
-            submit_ready(&mut r, FramePacket { dabs: &[ink], dab_batches: &[stroke], ..packet(document.scene(), extent) }).unwrap();
+            crate::test_support::submit_committed(&mut r, FramePacket { dabs: &[ink], dab_batches: &[stroke], ..packet(document.scene(), extent) }).unwrap();
             assert!(!r.regions.as_ref().unwrap().background_pending(), "painting only Stop must preserve the reference cache");
         } else if stage == 2 {
             document.artwork.paint.get_mut(handle).unwrap().raster = original.clone();
@@ -1287,7 +1287,22 @@ impl RawRegionFixture {
         assert!(!self.r.regions.as_ref().unwrap().background_pending());
     }
 
-    fn verify_after_commit(&mut self, pub_rev: Option<layer_core::raster::RasterRevision>, label: &str) {
+    fn drain_prewarm_via_frame_demand(&mut self, label: &str) {
+        let deadline = std::time::Instant::now() + READBACK_TIMEOUT;
+        while self.r.regions.as_ref().unwrap().background_pending() {
+            assert_eq!(self.r.frame_demand(), layer_render::FrameDemand::Work, "{label}: frame_demand must wake prewarm");
+            submit_ready(&mut self.r, packet(self.document.scene(), self.extent)).unwrap();
+            self.r.wait_idle().unwrap();
+            assert!(std::time::Instant::now() < deadline, "{label}: prewarm must finish after commit");
+        }
+    }
+
+    fn verify_after_commit(
+        &mut self,
+        pub_rev: Option<layer_core::raster::RasterRevision>,
+        prewarm_first: bool,
+        label: &str,
+    ) {
         if let Some(rev) = pub_rev {
             self.document.apply(layer_core::Edit::SetRaster { target: self.target, revision: rev }).unwrap();
         }
@@ -1295,27 +1310,30 @@ impl RawRegionFixture {
         self.r.prepare_regions(Some(&prep));
         submit_ready(&mut self.r, packet(self.document.scene(), self.extent)).unwrap();
         self.r.wait_idle().unwrap();
+        if prewarm_first {
+            assert!(self.r.regions.as_ref().unwrap().background_pending(), "{label}: SetRaster still needs prewarm frames");
+            self.drain_prewarm_via_frame_demand(label);
+        }
         let prepared = Self::query_on(&mut self.r, updated);
         let reference = Self::fresh_selection(&self.document, self.target, self.extent);
         assert!(reference != self.before, "{label}: stroke must change the selection (right before={}, after={})", value(&self.before, 200, 128), value(&reference, 200, 128));
         assert!(prepared == reference, "{label}: prepared region cache must match a fresh renderer (right prepared={}, reference={})", value(&prepared, 200, 128), value(&reference, 200, 128));
-        let deadline = std::time::Instant::now() + READBACK_TIMEOUT;
-        while self.r.regions.as_ref().unwrap().background_pending() {
-            assert_eq!(self.r.frame_demand(), layer_render::FrameDemand::Work, "{label}: frame_demand must finish prewarm");
-            submit_ready(&mut self.r, packet(self.document.scene(), self.extent)).unwrap();
-            self.r.wait_idle().unwrap();
-            assert!(std::time::Instant::now() < deadline, "{label}: prewarm must finish after commit");
+        if !prewarm_first {
+            self.drain_prewarm_via_frame_demand(label);
         }
         self.r.prepare_regions(None);
     }
 }
 
-#[test]
-fn region_cache_multi_frame_stamp_wall_stops_selection_inline_finish() {
+fn assert_multi_frame_stamp_wall_stops_selection_after_set_raster(inline: bool) {
     let extent = [256, 512];
     let mut f = RawRegionFixture::new(paint_document(extent, "wall"), extent, crate::test_support::view(extent));
     let paint_target = f.target;
 
+    f.r.frame_pace.pin_finish_cost(
+        crate::frame_pace::FinishKind::StampMerge,
+        if inline { 0.001 } else { 1000.0 },
+    );
     let wall_dab = |y: f32| Dab {
         center: Point { x: 128., y },
         radii: [12., 12.],
@@ -1351,8 +1369,25 @@ fn region_cache_multi_frame_stamp_wall_stops_selection_inline_finish() {
         ..packet(f.document.scene(), extent)
     }).unwrap();
     f.r.wait_idle().unwrap();
+    if inline {
+        assert!(!f.r.stamp.merge_pending(), "inline case must finish in the pen-up frame");
+    } else {
+        assert!(f.r.stamp.merge_pending(), "stepped case must defer finish out of the pen-up frame");
+        let view = packet(f.document.scene(), extent).view;
+        crate::test_support::finish_pending(&mut f.r, view).unwrap();
+    }
     pub_rev.wait_data().unwrap();
-    f.verify_after_commit(Some(pub_rev), "stamp inline");
+    f.verify_after_commit(Some(pub_rev), !inline, if inline { "stamp inline" } else { "stamp stepped" });
+}
+
+#[test]
+fn region_cache_multi_frame_stamp_wall_stops_selection_inline_finish() {
+    assert_multi_frame_stamp_wall_stops_selection_after_set_raster(true);
+}
+
+#[test]
+fn region_cache_multi_frame_stamp_wall_stops_selection_stepped_finish() {
+    assert_multi_frame_stamp_wall_stops_selection_after_set_raster(false);
 }
 
 #[test]
@@ -1418,9 +1453,9 @@ fn region_cache_zoomed_out_liquify_wall_stops_selection_after_commit() {
         dab_batches: &[tail],
         ..packet(f.document.scene(), extent)
     }).unwrap();
-    f.r.wait_idle().unwrap();
+    crate::test_support::finish_pending(&mut f.r, fit).unwrap();
     pub_rev.wait_data().unwrap();
-    f.verify_after_commit(None, "liquify zoomed out");
+    f.verify_after_commit(None, false, "liquify zoomed out");
 }
 
 #[test]
@@ -1485,7 +1520,7 @@ fn region_cache_multi_frame_heal_closes_wall_for_selection_after_commit() {
         assert!(std::time::Instant::now() < deadline, "cooperative heal must settle");
     }
     pub_rev.wait_data().unwrap();
-    f.verify_after_commit(None, "multi-frame heal");
+    f.verify_after_commit(None, false, "multi-frame heal");
 }
 
 #[test]
@@ -1676,12 +1711,11 @@ fn region_cache_transform_preview_moved_apply_clears_previous_position() {
     op_batch.kind = DabBatchKind::RasterOperation(op_index);
     op_batch.dab_count = 0;
     op_batch.damage = op.bounds(extent);
-    submit_ready(&mut r, FramePacket {
+    crate::test_support::submit_committed(&mut r, FramePacket {
         view,
         dab_batches: &[op_batch],
         ..packet(doc.scene(), extent)
     }).unwrap();
-    r.wait_idle().unwrap();
     pub_rev.wait_data().unwrap();
 
     let (updated_source, updated_prep) = reference_preparation(&doc, leaf);

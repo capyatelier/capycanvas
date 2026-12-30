@@ -38,7 +38,7 @@ fn crystals_third_published_shift_copies_black_across_integer_map_slope() {
         let mut contact=dab([0.;4]); contact.material[3]=1.; contact.contact[3]=seed as f32;
         let mut batch=crate::test_support::dab_batch(placement::target(doc),style,layer_core::Rect::from_extent([128;2]));
         batch.stroke_id=StrokeId(id);
-        crate::test_support::submit_ready(r, FramePacket{dabs:&[contact],dab_batches:&[batch],..crate::test_support::packet(doc.scene(),[128;2])}).unwrap();
+        crate::test_support::submit_settled(r, FramePacket{dabs:&[contact],dab_batches:&[batch],..crate::test_support::packet(doc.scene(),[128;2])});
         assert!(placement::paint(doc).raster.liquify().is_some());
     }
     let mut r=WgpuRasterizer::new_native_headless(Default::default()).unwrap();
@@ -90,7 +90,7 @@ fn render_seeded(r:&mut WgpuRasterizer,doc:&mut Document,context:layer_core::liq
     let mut contact=dab([0.;4]);contact.material[3]=0.;
     let mut batch=crate::test_support::dab_batch(placement::target(doc),style,layer_core::Rect::from_extent([256;2]));
     batch.stroke_id=StrokeId(id); if amount.is_some(){batch.dab_count=0;}
-    crate::test_support::submit_ready(r, FramePacket{dabs:&[contact],dab_batches:&[batch],..crate::test_support::packet(doc.scene(),extent)}).unwrap();
+    crate::test_support::submit_settled(r, FramePacket{dabs:&[contact],dab_batches:&[batch],..crate::test_support::packet(doc.scene(),extent)});
     r.readback_srgb_rgba8().unwrap()
 }
 
@@ -141,8 +141,8 @@ fn liquify_sparse_original_atlas_chunks_match_unfragmented_source() {
         let mut batch = crate::test_support::dab_batch(placement::target(&doc), style,
             layer_core::Rect::from_extent([256; 2]));
         batch.stroke_id = StrokeId(290);
-        crate::test_support::submit_ready(&mut r, FramePacket { dabs: &[contact], dab_batches: &[batch],
-            ..crate::test_support::packet(doc.scene(), extent) }).unwrap();
+        crate::test_support::submit_settled(&mut r, FramePacket { dabs: &[contact], dab_batches: &[batch],
+            ..crate::test_support::packet(doc.scene(), extent) });
         let state = placement::paint(&doc).raster.liquify().unwrap();
         let field = state.field.as_any().downcast_ref::<Field>().unwrap();
         assert!(page_coordinates(field.tiles[&[0, 0]].source_bounds(extent, false))
@@ -198,8 +198,8 @@ fn liquify_sparse_original_atlas_chunks_match_unfragmented_source() {
         contact.motion = [1., 0.];
         let mut batch = crate::test_support::dab_batch(placement::target(&doc), style, contact.bounds());
         batch.stroke_id = StrokeId(291);
-        crate::test_support::submit_ready(&mut r, FramePacket { dabs: &[contact], dab_batches: &[batch],
-            ..crate::test_support::packet(doc.scene(), extent) }).unwrap();
+        crate::test_support::submit_settled(&mut r, FramePacket { dabs: &[contact], dab_batches: &[batch],
+            ..crate::test_support::packet(doc.scene(), extent) });
         let image = r.readback_srgb_rgba8().unwrap();
         let at = (128 * extent[0] as usize + 64) * 4;
         assert!(image[at] > 100 && image[at + 2] > 100 && image[at + 3] == 255,
@@ -313,7 +313,7 @@ fn local_liquify_keeps_previously_deformed_untouched_pixels_in_preview_and_commi
     placement::paint_mut(&mut doc).raster=RasterRevision::pending();
     let mut commit=crate::test_support::dab_batch(placement::target(&doc),style,contact.bounds());
     commit.stroke_id=StrokeId(92);
-    crate::test_support::submit_ready(&mut r, FramePacket{dabs:&[contact],dab_batches:&[commit],..crate::test_support::packet(doc.scene(),extent)}).unwrap();
+    crate::test_support::submit_settled(&mut r, FramePacket{dabs:&[contact],dab_batches:&[commit],..crate::test_support::packet(doc.scene(),extent)});
     let committed=r.readback_srgb_rgba8().unwrap();
     let current=placement::paint(&doc).raster.liquify().unwrap();
     let current_field=current.field.as_any().downcast_ref::<Field>().unwrap();
@@ -463,8 +463,8 @@ fn tiny_footprint_is_bit_exact_where_local_dab_has_no_influence() {
     let mut batch=crate::test_support::dab_batch(placement::target(&doc),style,contact.bounds());
     batch.stroke_id=StrokeId(221);
     placement::paint_mut(&mut doc).raster=RasterRevision::pending();
-    crate::test_support::submit_ready(&mut r, FramePacket{dabs:&[contact],dab_batches:&[batch],
-        ..crate::test_support::packet(doc.scene(),extent)}).unwrap();
+    crate::test_support::submit_settled(&mut r, FramePacket{dabs:&[contact],dab_batches:&[batch],
+        ..crate::test_support::packet(doc.scene(),extent)});
     let after=r.readback_srgb_rgba8().unwrap();
     let current=placement::paint(&doc).raster.liquify().unwrap();
     let field=current.field.as_any().downcast_ref::<Field>().unwrap();
@@ -1145,7 +1145,7 @@ fn liquify_selection_stops_deformation_at_a_sparse_tile_boundary() {
     contact.motion=[3.,0.];
     let mut batch=crate::test_support::dab_batch(placement::target(&doc),style,contact.bounds());
     batch.stroke_id=StrokeId(93);
-    crate::test_support::submit_ready(&mut r, FramePacket{dabs:&[contact],dab_batches:&[batch],..crate::test_support::packet(doc.scene(),extent)}).unwrap();
+    crate::test_support::submit_settled(&mut r, FramePacket{dabs:&[contact],dab_batches:&[batch],..crate::test_support::packet(doc.scene(),extent)});
     let after=r.readback_srgb_rgba8().unwrap();
     let mut selected_changes=0;
     for y in 108..148 {for x in 232..280 {
@@ -1269,7 +1269,7 @@ fn liquify_edge_and_reconstruct_transport_the_seeded_map_and_footprint() {
         placement::paint_mut(&mut doc).raster=RasterRevision::pending();
         let mut contact=dab([0.;4]);contact.material[3]=1.;contact.motion=[1.,0.];contact.previous_contact=[1.,0.,0.,1.];
         let mut batch=crate::test_support::dab_batch(placement::target(&doc),style,layer_core::Rect::from_extent([128;2]));batch.stroke_id=StrokeId(80+i as u64);
-        crate::test_support::submit_ready(&mut r, FramePacket{dabs:&[contact],dab_batches:&[batch],..crate::test_support::packet(doc.scene(),extent)}).unwrap();
+        crate::test_support::submit_settled(&mut r, FramePacket{dabs:&[contact],dab_batches:&[batch],..crate::test_support::packet(doc.scene(),extent)});
         let state=placement::paint(&doc).raster.liquify().unwrap();let field=state.field.as_any().downcast_ref::<Field>().unwrap();
         let bytes=crate::layer_tests::page_bytes(&r,map_texture(&field.tiles[&[0,0]]));
         let at=(72*256+64)*16;
@@ -1373,8 +1373,8 @@ fn smooth_liquify_gpu_map_and_footprint_match_numerical_reference() {
         contact.previous_contact = [1., 0., 0.6, 0.8];
         let mut batch = crate::test_support::dab_batch(placement::target(&doc), style, contact.bounds());
         batch.stroke_id = StrokeId(300 + index as u64);
-        crate::test_support::submit_ready(&mut renderer, FramePacket { dabs: &[contact], dab_batches: &[batch],
-            ..crate::test_support::packet(doc.scene(), [128; 2]) }).unwrap();
+        crate::test_support::submit_settled(&mut renderer, FramePacket { dabs: &[contact], dab_batches: &[batch],
+            ..crate::test_support::packet(doc.scene(), [128; 2]) });
         let state = placement::paint(&doc).raster.liquify().unwrap();
         let field = state.field.as_any().downcast_ref::<Field>().unwrap();
         let bytes = crate::layer_tests::page_bytes(&renderer, map_texture(&field.tiles[&[0, 0]]));
@@ -1417,8 +1417,8 @@ fn smooth_liquify_gpu_map_and_footprint_match_numerical_reference() {
     contact.previous_contact[0] = 1.;
     let mut batch = crate::test_support::dab_batch(placement::target(&doc), style, contact.bounds());
     batch.stroke_id = StrokeId(308);
-    crate::test_support::submit_ready(&mut renderer, FramePacket { dabs: &[contact], dab_batches: &[batch],
-        ..crate::test_support::packet(doc.scene(), [128; 2]) }).unwrap();
+    crate::test_support::submit_settled(&mut renderer, FramePacket { dabs: &[contact], dab_batches: &[batch],
+        ..crate::test_support::packet(doc.scene(), [128; 2]) });
     let state = placement::paint(&doc).raster.liquify().unwrap();
     let field = state.field.as_any().downcast_ref::<Field>().unwrap();
     let composed = crate::layer_tests::page_bytes(&renderer, map_texture(&field.tiles[&[0, 0]]));
@@ -1628,8 +1628,8 @@ fn push_across_row_11(extent:[u32;2],locked:bool,adjust:Option<f32>)->(bool,Page
     let mut stroke=crate::test_support::dab_batch(target,style,dabs.iter().fold(layer_core::Rect::EMPTY,|bounds,push|bounds.union(push.bounds())));
     stroke.stroke_id=StrokeId(330);stroke.dab_count=dabs.len() as u32;
     placement::paint_mut(&mut doc).raster=RasterRevision::pending();
-    let (_,writes)=crate::test_support::liquify_writes(||crate::test_support::submit_ready(&mut r,FramePacket{dabs:&dabs,dab_batches:&[stroke],
-        ..crate::test_support::packet(doc.scene(),extent)}).unwrap());
+    let (_,writes)=crate::test_support::liquify_writes(||crate::test_support::submit_settled(&mut r,FramePacket{dabs:&dabs,dab_batches:&[stroke],
+        ..crate::test_support::packet(doc.scene(),extent)}));
     let partial=writes.iter().any(|(pass,_,previous)|writes.iter().any(|(other,written,_)|other[0]==pass[0] && written==previous));
     if let Some(amount)=adjust {
         let mut context=layer_core::liquify::Context::for_source(placement::paint(&doc),locked);
@@ -1640,7 +1640,7 @@ fn push_across_row_11(extent:[u32;2],locked:bool,adjust:Option<f32>)->(bool,Page
         let mut edit=crate::test_support::dab_batch(target,style,tiles.into_iter().fold(layer_core::Rect::EMPTY,|bounds,tile|bounds.union(page_rect(tile).to_rect())));
         edit.stroke_id=StrokeId(331);edit.dab_count=0;
         placement::paint_mut(&mut doc).raster=RasterRevision::pending();
-        crate::test_support::submit_ready(&mut r,FramePacket{dabs:&[],dab_batches:&[edit],..crate::test_support::packet(doc.scene(),extent)}).unwrap();
+        crate::test_support::submit_settled(&mut r,FramePacket{dabs:&[],dab_batches:&[edit],..crate::test_support::packet(doc.scene(),extent)});
     }
     let pages=r.paint_layers.iter().find(|layer|layer.id==target).unwrap().pages.iter()
         .filter(|page|(4..7).contains(&page.coordinate[0]) && (9..13).contains(&page.coordinate[1]))

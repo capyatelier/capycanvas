@@ -660,6 +660,11 @@ fn a_stroke_that_fits_keeps_its_passes_and_dispatches() {
     let frames = |scale: f32| {
         let mut step=0u32;
         drag([1024, 768], scale, [200., 300.], |r, submit| {
+            if step == 6 {
+                r.wait_idle().unwrap();
+                r.frame_pace.pin_finish_cost(crate::frame_pace::FinishKind::StampMerge, 0.05);
+                r.frame_pace.pin_finish_cost(crate::frame_pace::FinishKind::NativeCapture, 0.05);
+            }
             let before = (r.metrics().command_passes, crate::test_support::PassCounts::snapshot());
             submit(r);
             let counts=crate::test_support::PassCounts::snapshot().delta(before.1);

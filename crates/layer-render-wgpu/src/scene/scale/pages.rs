@@ -2523,6 +2523,12 @@ impl Cache {
         let Some((_store,mut cells,_))=self.cells() else {return;};
         for index in Cells::reached(self.plan,area) {cells.cells[index].shown=None;cells.cells[index].invalidate();}
     }
+    #[cfg(test)]
+    pub(crate) fn evict(&self) {
+        self.evict_window(self.plan.bounds);
+        let mut store=self.pages.lock().unwrap();
+        for key in store.pages.keys().cloned().collect::<Vec<_>>() {store.remove(&key);}
+    }
     pub(super) fn refuse(&self,region:PixelRect,refusal:&crate::residency::Blocked,allowance:crate::frame_demand::Allowance) {
         if let Some((_store,mut cells,_))=self.cells() {
             for index in Cells::reached(self.plan,region) {

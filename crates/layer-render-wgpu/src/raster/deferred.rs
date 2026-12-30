@@ -88,6 +88,7 @@ pub(crate) struct NativeCapture {
     pub(super) allocation:crate::residency::Reservation,
     pub(super) returning:Option<std::sync::Weak<Mutex<crate::residency::Reservation>>>,
     pub(super) owner:layer_core::MemoryOwner,
+    pub(super) pace:crate::frame_pace::FinishLedger,
 }
 fn return_storage(pool:&BufferPool,returned:Option<&Mutex<crate::residency::Reservation>>,resource:pool::Resource,charge:crate::residency::Charge) {
     match returned {
@@ -123,7 +124,7 @@ impl NativeCapture {
     }
     pub(super) fn take_window(&mut self,returning:std::sync::Weak<Mutex<crate::residency::Reservation>>)->Self {
         Self {outputs:std::mem::take(&mut self.outputs),pool:self.pool.clone(),device:self.device.clone(),queue:self.queue.clone(),
-            readback:self.readback.take(),comparisons:self.comparisons.take(),allocation:self.allocation.split(0).unwrap(),returning:Some(returning),owner:self.owner.clone()}
+            readback:self.readback.take(),comparisons:self.comparisons.take(),allocation:self.allocation.split(0).unwrap(),returning:Some(returning),owner:self.owner.clone(),pace:self.pace.clone()}
     }
     pub(crate) fn output_count(&self) -> usize {
         self.outputs.len()
@@ -182,11 +183,14 @@ impl NativeCapture {
     pub fn storage_bytes(&self) -> u64 {
         self.outputs.iter().map(NativeOutput::bytes).sum::<u64>()
     }
-    fn next_transfer(&mut self, label: &str) -> Result<(usize, PreparedCapture, wgpu::CommandEncoder), String> {
+    fn next_transfer(&mut self, label: &str, max_tiles: usize) -> Result<(usize, PreparedCapture, wgpu::CommandEncoder), String> {
         let readback=&self.readback.as_ref().ok_or("Native readback was not admitted")?.buffer;
         let mut count = 0;
         let mut size = 0;
         for output in &self.outputs {
+            if count >= max_tiles {
+                break;
+            }
             let bytes=output.bytes()+crate::native_tiles::comparison::RESULT_BYTES*u64::from(output.comparison.is_some());
             if size + bytes > CAPTURE_CHUNK.min(readback.size()) {
                 break;
@@ -214,13 +218,25 @@ impl NativeCapture {
         if let Err(failure) = &result { self.fail(failure); }
         result
     }
+    fn prepare_transfer(&mut self, label: &str) -> Result<(usize, PreparedCapture, wgpu::CommandEncoder, Option<crate::frame_pace::FinishGuard>), String> {
+        let mut guard = self.pace.reserve_worker(crate::frame_pace::FinishKind::Readback, self.outputs.len());
+        let (count, capture, encoder) = self.next_transfer(label, guard.as_ref().map_or(self.outputs.len(), crate::frame_pace::FinishGuard::units))?;
+        if let Some(guard) = guard.as_mut() { guard.adjust(count, true); }
+        Ok((count, capture, encoder, guard))
+    }
+    fn submit_transfer(&self, encoder: wgpu::CommandEncoder, guard: Option<crate::frame_pace::FinishGuard>) {
+        let (earlier, submitted) = (self.device.latest_completion(&self.queue), web_time::Instant::now());
+        self.device.submit_encoder(&self.queue, encoder, move |done| {
+            if let Some(guard) = guard { guard.complete(crate::frame_pace::busy_ms(earlier.get().copied(), submitted, done)); }
+        });
+    }
     #[cfg(not(target_arch = "wasm32"))]
     fn transfer(&mut self) -> Result<(), RasterFailure> {
         while !self.outputs.is_empty() {
             self.pool.priority.wait()?;
-            let (count, capture, encoder) = self.next_transfer("background native raster readback")?;
+            let (count, capture, encoder, guard) = self.prepare_transfer("background native raster readback")?;
             self.pool.priority.wait()?;
-            self.device.submit_encoder(&self.queue, encoder, |_| {});
+            self.submit_transfer(encoder, guard);
             capture
                 .submitted_device(&self.device)
                 .finish_recycling(drop)?;
@@ -277,9 +293,9 @@ impl NativeCapture {
     async fn transfer_browser(&mut self, worker: &browser::BrowserRasterEncoder) -> Result<(), RasterFailure> {
         while !self.outputs.is_empty() {
             self.pool.priority.wait_browser().await;
-            let (count, capture, encoder) = self.next_transfer("browser native raster readback")?;
+            let (count, capture, encoder, guard) = self.prepare_transfer("browser native raster readback")?;
             self.pool.priority.wait_browser().await;
-            self.device.submit_encoder(&self.queue, encoder, |_| {});
+            self.submit_transfer(encoder, guard);
             capture.submitted_device(&self.device).finish_browser_recycling(worker,drop).await?;
             self.recycle(count);
         }
@@ -363,7 +379,7 @@ mod tests {
         let transfer=2*256*1024;
         first.recycle_readback();first.prepare_readback(transfer);
         let mut second=NativeCapture {outputs:first.outputs.split_off(6),pool:first.pool.clone(),device:first.device.clone(),queue:first.queue.clone(),
-            readback:None,comparisons:None,allocation:first.allocation.split(0).unwrap(),returning:None,owner:first.owner.clone()};
+            readback:None,comparisons:None,allocation:first.allocation.split(0).unwrap(),returning:None,owner:first.owner.clone(),pace:first.pace.clone()};
         second.prepare_readback(transfer);
         let tiles:Vec<_>=first.outputs.iter().chain(&second.outputs).map(|output|output.tile.clone()).collect();
         r.prepare_source_backing().unwrap();
@@ -391,7 +407,7 @@ mod tests {
         for wrong in [RasterTile::pending(original.descriptor()),equivalent] {
             assert!(!wrong.same_capture(&original));
             capture.outputs[0].tile=wrong;
-            let transfer=capture.next_transfer("mismatched native capture");
+            let transfer=capture.next_transfer("mismatched native capture", usize::MAX);
             capture.outputs[0].tile=original.clone();
             assert!(transfer.is_err(),"pixel equivalence never authorizes another byte capture's name");
         }
@@ -500,7 +516,7 @@ mod tests {
                 }
             };
             observe("native outputs accepted",&r,&capture,0,&mut failures);
-            let (count,readback,commands)=capture.next_transfer("native ownership readback").unwrap();
+            let (count,readback,commands)=capture.next_transfer("native ownership readback", usize::MAX).unwrap();
             assert_eq!(count,pages as usize);
             let readback_bytes=readback.chunks.iter().map(|(buffer,_)|buffer.size()).sum::<u64>();
             assert_eq!(readback_bytes,output_bytes.next_power_of_two());

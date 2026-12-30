@@ -166,7 +166,7 @@ fn native_live_window_halos_follow_paint_undo_redo_and_recreated_renderer() {
         test_style(BrushExecution::Dry),
         Rect { min: Point { x: 235., y: 236. }, max: Point { x: 275., y: 276. } },
     )];
-    crate::test_support::submit_published(&mut r, FramePacket {
+    crate::test_support::submit_settled(&mut r, FramePacket {
         dabs: &dabs,
         dab_batches: &batches,
         composite_all: false,

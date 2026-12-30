@@ -86,7 +86,7 @@ fn reduced_selection_standby_prepares_its_pipelines_without_encoding_on_the_fram
     let deadline = std::time::Instant::now() + Duration::from_secs(30);
     crate::test_support::wait_startup(&mut r, deadline, |p| p.complete, format_args!("Selection startup timed out"));
     r.submit(packet(document.scene(), extent)).unwrap();
-    crate::test_support::submit_ready(&mut r, FramePacket { dabs: &[dab([1., 0., 0., 1.])], dab_batches: &[batch(target(&document))],
+    crate::test_support::submit_committed(&mut r, FramePacket { dabs: &[dab([1., 0., 0., 1.])], dab_batches: &[batch(target(&document))],
         ..packet(document.scene(), extent) }).unwrap();
     r.shader_idle(false, false);
     let mut transforms = r.transforms.take().unwrap();
@@ -522,7 +522,8 @@ fn transform_selection_moves_to_new_tiles_preserves_unselected_and_layer_offset(
         "placement crosses tiles"
     );
     let reach = page_coordinates(crate::batch_pixel_rect(&op_batch, extent)).count();
-    submit(&mut r, &layer, &[d], &[b, op_batch], true);
+    submit(&mut r, &layer, &[d], &[b], true);
+    submit(&mut r, &layer, &[], &[op_batch], false);
     assert_eq!(
         r.readback_srgb_rgba8().unwrap(),
         incremental,

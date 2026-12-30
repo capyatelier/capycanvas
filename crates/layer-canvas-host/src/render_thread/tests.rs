@@ -2764,7 +2764,6 @@ fn a_pan_and_undo_while_context_capture_waits_for_a_settling_stroke_show_before_
         "undo StampDisplay must present before the settling stroke and barrier finish (undo={undo:?} barrier_pending={barrier_pending_after_undo})"
     );
 
-    fixture.worker.expedite_pending_merge();
     fixture.gate.release();
     pollster::block_on(barrier.resolve()).unwrap();
     assert!(!fixture.worker.has_pending_submission());

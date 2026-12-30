@@ -47,8 +47,8 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::Arc;
 use wgpu::util::DeviceExt;
 
-pub(crate) const MERGE_CHUNK_PAGES: usize = crate::native_tiles::MAX_BATCH_TILES;
-pub(crate) const IDLE_MERGE_CHUNK_PAGES: usize = crate::native_tiles::MAX_BATCH_TILES * 4;
+#[derive(Debug)]
+pub(crate) struct MergeStep { pub stepped: bool, pub pages: usize }
 const MAX_DRY_STAMP_SUBTILES_PER_DISPATCH: usize = 524_288;
 const PREVIEW_SLOT_BIT: u32 = 0x4000_0000;
 const EDGE_IMAGE_SIDE: u32 = 8;
@@ -2214,7 +2214,6 @@ pub(crate) struct StampEngine {
     active: Option<StrokeResources>,
     opening: Option<(SourceTarget, StrokeId)>,
     merging: Option<MergingStampStroke>,
-    merge_urgent: bool,
     predecessor: Option<PredecessorPages>,
     display: StampDisplay,
     display_dirty: bool,
@@ -2325,7 +2324,6 @@ impl StampEngine {
             active: None,
             opening: None,
             merging: None,
-            merge_urgent: false,
             predecessor: None,
             display: StampDisplay::default(),
             display_dirty: false,
@@ -2768,6 +2766,10 @@ impl StampEngine {
     pub fn merging_target(&self) -> Option<SourceTarget> {
         self.merging.as_ref().map(|m| m.stroke.target)
     }
+    pub fn merging_remaining_pages(&self) -> usize {
+        self.merging.as_ref().map_or(0, |m| m.pages.len().saturating_sub(m.next_page))
+    }
+    #[cfg(test)]
     pub fn merging_window_cap(&self) -> usize {
         self.merging.as_ref().map_or(0, |m| m.max_destinations)
     }
@@ -3448,20 +3450,6 @@ impl StampEngine {
         }
     }
 
-    pub fn merge_urgent(&self) -> bool {
-        self.merge_urgent
-    }
-
-    pub fn set_merge_urgent(&mut self) {
-        if self.merge_pending() {
-            self.merge_urgent = true;
-        }
-    }
-
-    pub fn take_merge_urgent(&mut self) -> bool {
-        std::mem::take(&mut self.merge_urgent)
-    }
-
     pub fn fail_merge(&mut self, reason: &str) {
         if let Some((pub_rev, _)) = self.merging.as_ref().and_then(|m| m.publication.as_ref())
             && pub_rev.try_data().is_none()
@@ -3474,7 +3462,6 @@ impl StampEngine {
 
     pub fn cancel_merge(&mut self) {
         self.merge_checkpoint = None;
-        self.merge_urgent = false;
         if let Some(merging) = self.merging.take() {
             self.retire_stroke(merging.stroke, None);
         }
@@ -3498,7 +3485,6 @@ impl StampEngine {
             self.retire_stroke(active, None);
         }
         if self.merging.as_ref().is_some_and(|m| m.stroke.target == target) {
-            self.merge_urgent = false;
             let merging = self.merging.take().unwrap();
             self.retire_stroke(merging.stroke, None);
         }
@@ -7069,9 +7055,10 @@ impl WgpuRasterizer {
         })
     }
     fn prepare_stamp_destinations(&mut self) {
+        let target = self.frame_pace.step_hint(crate::frame_pace::FinishKind::StampMerge);
         while let Some(&coordinate) = self.stamp.merging.as_ref().and_then(|m| {
             let spares = m.spare_destinations.len();
-            (spares < IDLE_MERGE_CHUNK_PAGES && m.destinations.len() + spares < m.max_destinations)
+            (spares < target && m.destinations.len() + spares < m.max_destinations)
                 .then(|| m.pages.get(m.next_page + spares))
                 .flatten()
         }) {
@@ -7088,6 +7075,11 @@ impl WgpuRasterizer {
         stamp_publication: Option<(SourceTarget, &RasterRevision)>
     ) -> Result<PixelRect, GpuRasterError> {
         self.reconcile_stamp_frame();
+        if self.stamp.merge_pending() {
+            return Err(GpuRasterError::Invariant(
+                "stamp stroke cannot finish while another stamp merge is pending",
+            ));
+        }
         self.stamp.clear_preview();
         if self.stamp.active.as_ref().is_some_and(|s| {
             s.target != target
@@ -7182,7 +7174,7 @@ impl WgpuRasterizer {
             self.commit_raster_working(capture_alloc);
             (None, None)
         };
-        self.stamp.merge_urgent = false;
+        let page_count = pages.len();
         let merging = MergingStampStroke {
             stroke,
             pages,
@@ -7209,8 +7201,21 @@ impl WgpuRasterizer {
             prev_last_submission
         ));
         self.stamp.merging = Some(merging);
-        match self.step_stamp_merge_pages(encoder, MERGE_CHUNK_PAGES) {
-            Ok(_) => Ok(if self.stamp.merge_pending() { PixelRect::EMPTY } else { bounds }),
+        let Some(mut guard) = (page_count <= plan.max_destinations)
+            .then(|| self.frame_pace.reserve_inline(crate::frame_pace::FinishKind::StampMerge, page_count))
+            .flatten()
+        else {
+            return Ok(PixelRect::EMPTY);
+        };
+        let earlier = self.device.latest_completion(&self.queue);
+        match self.step_stamp_merge_pages(encoder, page_count) {
+            Ok(step) => {
+                if step.pages > 0 {
+                    guard.adjust(step.pages, false);
+                    crate::frame_pace::FramePace::attach_finish(guard, encoder, earlier, web_time::Instant::now());
+                }
+                Ok(if self.stamp.merge_pending() { PixelRect::EMPTY } else { bounds })
+            }
             Err(err) if err.is_preparation_pending() => Ok(PixelRect::EMPTY),
             Err(GpuRasterError::Color(reason)) if self.stamp_merge_source_failure().is_some() => {
                 self.fail_stamp_merge(&reason, stamp_publication.map(|(_, r)| r));
@@ -7227,7 +7232,8 @@ impl WgpuRasterizer {
         &mut self,
         encoder: &mut submission::CommandEncoder
     ) -> Result<bool, GpuRasterError> {
-        self.step_stamp_merge_pages(encoder, MERGE_CHUNK_PAGES)
+        let cap = self.frame_pace.step_hint(crate::frame_pace::FinishKind::StampMerge);
+        self.step_stamp_merge_pages(encoder, cap).map(|step| step.stepped)
     }
     fn flush_stamp_window_now(&mut self, defer: bool) -> Result<bool, GpuRasterError> {
         let ready = self
@@ -7271,9 +7277,10 @@ impl WgpuRasterizer {
     }
     fn widen_stamp_window(&mut self, remaining: usize, is_mask: bool) {
         let tile = self.stamp_tile_bytes(is_mask);
+        let target = self.frame_pace.step_hint(crate::frame_pace::FinishKind::StampMerge);
         let m = self.stamp.merging.as_ref().unwrap();
         let open = m.max_destinations;
-        if open >= remaining.min(IDLE_MERGE_CHUNK_PAGES)
+        if open >= remaining.min(target)
             || m.capture.as_ref().is_none_or(|c| c.output_count() > 0 || c.window_capacity(tile) > 0)
         {
             return;
@@ -7308,9 +7315,9 @@ impl WgpuRasterizer {
         &mut self,
         encoder: &mut submission::CommandEncoder,
         max_pages: usize
-    ) -> Result<bool, GpuRasterError> {
+    ) -> Result<MergeStep, GpuRasterError> {
         let Some(merging) = self.stamp.merging.as_ref() else {
-            return Ok(false);
+            return Ok(MergeStep { stepped: false, pages: 0 });
         };
         let (target, is_mask, has_capture, plane) = (
             merging.stroke.target,
@@ -7357,7 +7364,7 @@ impl WgpuRasterizer {
                 return Err(GpuRasterError::NotReady);
             }
             let done = self.stamp.merging.take().unwrap();
-            return self.commit_stamp_merge(done, encoder.submission()).map(|()| true);
+            return self.commit_stamp_merge(done, encoder.submission()).map(|()| MergeStep { stepped: true, pages: 0 });
         }
         if has_capture
             && !self.reopen_merge_capture(total_pages - next_page, is_mask)?
@@ -7498,7 +7505,7 @@ impl WgpuRasterizer {
         };
         if let Some(wait) = wait {
             self.stamp.merging.as_mut().unwrap().wait = wait;
-            return if encoder.has_work() { Ok(true) } else { Err(GpuRasterError::NotReady) };
+            return if encoder.has_work() { Ok(MergeStep { stepped: true, pages: 0 }) } else { Err(GpuRasterError::NotReady) };
         }
         let mut accepted = self.stamp.merging.as_mut().unwrap().piece_inputs.take().unwrap().2;
         let chunk: Vec<([u32; 2], ContentName)> = {
@@ -7674,10 +7681,10 @@ impl WgpuRasterizer {
         };
         if done_pages {
             if tail_bytes.is_some_and(|bytes| !self.raster_can_accept(bytes)) {
-                return Ok(true);
+                return Ok(MergeStep { stepped: true, pages: take });
             }
             let done = self.stamp.merging.take().unwrap();
-            return self.commit_stamp_merge(done, encoder.submission()).map(|()| true);
+            return self.commit_stamp_merge(done, encoder.submission()).map(|()| MergeStep { stepped: true, pages: take });
         }
         let m = self.stamp.merging.as_ref().unwrap();
         if m.capture.as_ref().is_some_and(|c| {
@@ -7688,7 +7695,7 @@ impl WgpuRasterizer {
         }) {
             self.flush_stamp_window_now(true)?;
         }
-        Ok(true)
+        Ok(MergeStep { stepped: true, pages: take })
     }
     fn commit_stamp_merge(
         &mut self,

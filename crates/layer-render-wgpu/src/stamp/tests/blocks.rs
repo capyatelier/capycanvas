@@ -1430,19 +1430,23 @@ fn stroke_a_ends_and_stroke_b_refused_in_same_frame_preserves_stroke_a() {
             },
         )
         .unwrap();
-        let combined = [
-            stroke_a[2],
+        let stroke_b_dabs = [
             make_dab([224.0, 32.0], 10.0, [0.1, 0.8, 0.2, 1.0], 1.0, 1.0),
             make_dab([320.0, 32.0], 10.0, [0.1, 0.8, 0.2, 1.0], 1.0, 1.0),
         ];
+        submit_settled(
+            &mut r_ref,
+            FramePacket {
+                dabs: &stroke_a[2..3],
+                dab_batches: &[make_batch(tid_ref, 1, DabBatchKind::Persistent, false, true, 0, 1, style.clone(), extent)],
+                ..packet(doc_ref.scene(), extent)
+            },
+        );
         submit_ready(
             &mut r_ref,
             FramePacket {
-                dabs: &combined,
-                dab_batches: &[
-                    make_batch(tid_ref, 1, DabBatchKind::Persistent, false, true, 0, 1, style.clone(), extent),
-                    make_batch(tid_ref, 2, DabBatchKind::Persistent, true, false, 1, 2, style.clone(), extent),
-                ],
+                dabs: &stroke_b_dabs,
+                dab_batches: &[make_batch(tid_ref, 2, DabBatchKind::Persistent, true, false, 0, 2, style.clone(), extent)],
                 ..packet(doc_ref.scene(), extent)
             },
         )
@@ -1477,28 +1481,34 @@ fn stroke_a_ends_and_stroke_b_refused_in_same_frame_preserves_stroke_a() {
     .unwrap();
     complete(&r);
 
-    let prev_before = r.stamp.active.as_ref().unwrap().preview_slots.clone();
-    assert!(!prev_before.is_empty());
-    let owners_before = r.stamp.active.as_ref().unwrap().page_blocks.clone();
+    assert!(!r.stamp.active.as_ref().unwrap().preview_slots.is_empty());
     let before_px = canonical_pixels(&mut r);
+
+    submit_settled(
+        &mut r,
+        FramePacket {
+            dabs: &stroke_a[2..3],
+            dab_batches: &[make_batch(tid, 1, DabBatchKind::Persistent, false, true, 0, 1, style.clone(), extent)],
+            ..packet(doc.scene(), extent)
+        },
+    );
+    complete(&r);
+    let after_a_px = canonical_pixels(&mut r);
+    assert!(after_a_px != before_px, "finished stroke A must update canvas");
 
     let saved_limit = r.raster_tiers.raster.limit();
     let used = r.raster_tiers.raster.used();
     r.raster_tiers.raster.set_limit(used, 0);
 
-    let frame2_dabs = [
-        stroke_a[2],
+    let stroke_b_dabs = [
         make_dab([224.0, 32.0], 10.0, [0.1, 0.8, 0.2, 1.0], 1.0, 1.0),
         make_dab([320.0, 32.0], 10.0, [0.1, 0.8, 0.2, 1.0], 1.0, 1.0),
     ];
     let err = submit_ready(
         &mut r,
         FramePacket {
-            dabs: &frame2_dabs,
-            dab_batches: &[
-                make_batch(tid, 1, DabBatchKind::Persistent, false, true, 0, 1, style.clone(), extent),
-                make_batch(tid, 2, DabBatchKind::Persistent, true, false, 1, 2, style.clone(), extent),
-            ],
+            dabs: &stroke_b_dabs,
+            dab_batches: &[make_batch(tid, 2, DabBatchKind::Persistent, true, false, 0, 2, style.clone(), extent)],
             ..packet(doc.scene(), extent)
         },
     );
@@ -1509,24 +1519,16 @@ fn stroke_a_ends_and_stroke_b_refused_in_same_frame_preserves_stroke_a() {
     let _ = r.take_refused_stroke();
     r.stamp.reclaim_completed();
 
-    let active = r.stamp.active.as_ref().expect("stroke A must not be lost when stroke B refuses");
-    assert_eq!(active.stroke_id, StrokeId(1));
-    assert_eq!(active.committed_slots.len(), 1);
-    assert_eq!(active.preview_slots, prev_before);
-    assert_eq!(active.page_blocks, owners_before);
-    let pool = r.stamp.pools[StorageMode::Scalar.index()].as_ref().unwrap();
-    assert_eq!((pool.block_count(), pool.active_slots(), pool.reserved_slots()), (1, 1, 16));
-    assert_pixels_exact(&canonical_pixels(&mut r), &before_px, "stroke A pixels preserved after B refusal");
+    assert!(r.stamp.active.is_none(), "refused stroke B must not leave a half-built active stroke");
+    assert_pixels_exact(&canonical_pixels(&mut r), &after_a_px, "stroke A pixels preserved after B refusal");
+    assert_all_pools_idle_and_unique(&mut r, "after stroke B refusal");
 
     r.raster_tiers.raster.set_limit(saved_limit, 0);
     submit_ready(
         &mut r,
         FramePacket {
-            dabs: &frame2_dabs,
-            dab_batches: &[
-                make_batch(tid, 1, DabBatchKind::Persistent, false, true, 0, 1, style.clone(), extent),
-                make_batch(tid, 2, DabBatchKind::Persistent, true, false, 1, 2, style.clone(), extent),
-            ],
+            dabs: &stroke_b_dabs,
+            dab_batches: &[make_batch(tid, 2, DabBatchKind::Persistent, true, false, 0, 2, style.clone(), extent)],
             ..packet(doc.scene(), extent)
         },
     )
@@ -1592,15 +1594,19 @@ fn stroke_a_ends_and_stroke_b_refused_in_same_frame_preserves_stroke_a() {
         "rolled-back merge must return the borrowed secondary surface to the old page"
     );
 
-    let with_smudge = [stroke_a[2], smudge_dab];
     submit_settled(
         &mut r,
         FramePacket {
-            dabs: &with_smudge,
-            dab_batches: &[
-                make_batch(tid, 4, DabBatchKind::Persistent, false, true, 0, 1, style, extent),
-                make_batch(tid, 5, DabBatchKind::Persistent, true, true, 1, 1, smudge_style, smudge_tile),
-            ],
+            dabs: &stroke_a[2..3],
+            dab_batches: &[make_batch(tid, 4, DabBatchKind::Persistent, false, true, 0, 1, style, extent)],
+            ..packet(doc.scene(), extent)
+        },
+    );
+    submit_settled(
+        &mut r,
+        FramePacket {
+            dabs: &[smudge_dab],
+            dab_batches: &[make_batch(tid, 5, DabBatchKind::Persistent, true, true, 0, 1, smudge_style, smudge_tile)],
             ..packet(doc.scene(), extent)
         },
     );

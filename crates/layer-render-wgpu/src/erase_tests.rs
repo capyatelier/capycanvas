@@ -7,7 +7,7 @@ use std::collections::BTreeMap;
 const EXTENT: [u32; 2] = [600, 300];
 
 fn frame(r: &mut WgpuRasterizer, scene: SceneView<'_>, dabs: &[Dab], batches: &[DabBatch], restore: &[(SourceTarget, RasterRevision)]) {
-    crate::test_support::submit_ready(r, FramePacket {
+    crate::test_support::submit_committed(r, FramePacket {
         dabs,
         dab_batches: batches,
         restore_rasters: restore,
@@ -514,9 +514,10 @@ fn bakes_freeze_mask_versions_and_keep_live_mask_pages_unchanged() {
         batches.push(DabBatch { kind: DabBatchKind::RasterOperation(0), dab_count: 0, damage, ..batch(target) });
     }
     crate::test_support::wait_until("captured mask bakes did not settle", || {
-        if outputs.iter().all(|(_, target)| document.target_raster(*target).unwrap().try_data().is_some()) { return Ok(()); }
         let packet = FramePacket { dab_batches: &batches, ..packet(document.scene(), EXTENT) };
-        if r.raster_dependencies_ready(packet, None) { r.submit(packet).unwrap(); }
+        r.poll_pending(packet.view).unwrap();
+        if outputs.iter().all(|(_, target)| document.target_raster(*target).unwrap().try_data().is_some()) { return Ok(()); }
+        if r.can_submit() && r.raster_dependencies_ready(packet, None) { r.submit(packet).unwrap(); }
         Err(())
     });
     for (_, target) in &outputs {
@@ -557,7 +558,7 @@ fn queue(layer: &mut Document, extent: [u32; 2], op: RasterOperation) -> DabBatc
 
 fn settle(r: &mut WgpuRasterizer, layer: &mut Document, extent: [u32; 2], op: RasterOperation) -> BTreeMap<TileKey, Vec<u8>> {
     let command = queue(layer, extent, op);
-    crate::test_support::submit_ready(r, FramePacket { dab_batches: &[command], ..packet(layer.scene(), extent) }).unwrap();
+    crate::test_support::submit_committed(r, FramePacket { dab_batches: &[command], ..packet(layer.scene(), extent) }).unwrap();
     let tiles = backing(layer);
     assert!(r.paint_layers[0].watercolor.is_none());
     assert!(paint(layer).raster.wait_data().unwrap().watercolor.is_none());
@@ -667,8 +668,9 @@ fn a_watercolor_erase_waits_for_its_scratch_and_then_settles_the_same() {
     assert!(r.paint_layers[0].watercolor.is_some() && paint(&layer).raster.try_data().is_none(), "a waiting erase settled or published");
     r.scene_tiers.gpu.update_limit(u64::MAX);
     crate::test_support::submit_ready(&mut r, frame).unwrap();
-    assert!(backing(&layer) == expected, "the erase settled differently after waiting for its scratch");
     assert_eq!(r.scene.as_ref().unwrap().pool_bytes(), 4 * page, "the erase used other scratch than its preflight reserved");
+    crate::test_support::finish_pending(&mut r, frame.view).unwrap();
+    assert!(backing(&layer) == expected, "the erase settled differently after waiting for its scratch");
     drop(r.scene.as_mut().unwrap().trim_scratch(0));
     assert_eq!(r.scene.as_ref().unwrap().pool_bytes(), 0, "the erase kept scratch after it finished");
 }

@@ -550,8 +550,8 @@ pub(crate) fn materialize_mask(source: &mut layer_core::authored::CoverageSource
     let mut r = WgpuRasterizer::new_native_headless(color).unwrap();
     let batch = DabBatch { kind: DabBatchKind::RasterOperation(0), dab_count: 0,
         ..dab_batch(SourceTarget::Coverage(handle), crate::tests::test_style(BrushExecution::Dry), damage) };
-    submit_ready(&mut r, FramePacket { dab_batches: std::slice::from_ref(&batch), reset_layers: true, view: view([64; 2]),
-        ..packet(document.scene(), source.domain) }).unwrap();
+    submit_settled(&mut r, FramePacket { dab_batches: std::slice::from_ref(&batch), reset_layers: true, view: view([64; 2]),
+        ..packet(document.scene(), source.domain) });
     let mut tiles = raster.wait_data().unwrap().tiles.clone();
     if let Some(Ok(stored)) = source.raster.try_data() { tiles.extend(stored.tiles.iter().map(|(key, tile)| (*key, tile.clone()))); }
     source.raster = RasterRevision::backed(RasterData { tiles, watercolor: None });
@@ -737,6 +737,21 @@ pub(crate) fn flush_engine(engine: &mut layer_engine::CanvasEngine<WgpuRasterize
 }
 pub(crate) fn submit_ready(r: &mut WgpuRasterizer, frame: FramePacket<'_>) -> Result<(), GpuRasterError> {
     submit_ready_before(r, frame, |_| {})
+}
+pub(crate) fn finish_pending(r: &mut WgpuRasterizer, view: ViewState) -> Result<(), GpuRasterError> {
+    let deadline = std::time::Instant::now() + READBACK_TIMEOUT;
+    while r.has_pending_submission() {
+        pace(r);
+        r.poll_pending(view)?;
+        r.wait_idle()?;
+        assert!(std::time::Instant::now() < deadline, "pending submission must settle: {:?}", r.outstanding_terms());
+        if r.has_pending_submission() { std::thread::sleep(std::time::Duration::from_millis(1)); }
+    }
+    Ok(())
+}
+pub(crate) fn submit_committed(r: &mut WgpuRasterizer, frame: FramePacket<'_>) -> Result<(), GpuRasterError> {
+    submit_ready(r, frame)?;
+    finish_pending(r, frame.view)
 }
 pub(crate) fn submit_ready_before(
     r: &mut WgpuRasterizer, frame: FramePacket<'_>, mut before: impl FnMut(&mut WgpuRasterizer),

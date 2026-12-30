@@ -322,6 +322,10 @@ fn lowered_budget_mid_stroke_keeps_authored_tiles_and_every_presentable_frame() 
             doc.artwork.paint.get_mut(paint).unwrap().raster = layer_core::raster::RasterRevision::pending();
             submit_published(r, FramePacket { dabs: &[dab], dab_batches: std::slice::from_ref(&batch),
                 ..packet(doc.scene(), [512; 2]) });
+            while r.has_pending_submission() {
+                complete(r);
+                r.poll_pending(packet(doc.scene(), [512; 2]).view).unwrap();
+            }
             complete(r);
             doc.artwork.paint.get(paint).unwrap().raster.wait_data().unwrap();
             r.after_present();

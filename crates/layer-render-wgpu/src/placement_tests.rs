@@ -78,7 +78,7 @@ fn raster_gradients_preserve_authored_stops_and_opacity() {
     for blend in layer_core::BlendSpace::ALL {
         paint_mut(&mut doc).raster=layer_core::raster::RasterRevision::pending();
         let mut r=WgpuRasterizer::new_native_headless(Default::default()).unwrap();
-        crate::test_support::submit_ready(&mut r, FramePacket {dab_batches:std::slice::from_ref(&command),reset_layers:true,blend_space:blend,..packet(doc.scene(),extent)}).unwrap();
+        crate::test_support::submit_committed(&mut r, FramePacket {dab_batches:std::slice::from_ref(&command),reset_layers:true,blend_space:blend,..packet(doc.scene(),extent)}).unwrap();
         paint(&doc).raster.wait_data().unwrap();
         let pixels=r.readback_srgb_rgba8().unwrap();
         for x in [4usize,32,64,96,124] {
@@ -263,7 +263,7 @@ fn offset_photo_mask_linking_preserves_position_and_apply_preserves_pixels() {
     };
     Arc::make_mut(&mut paint_mut(&mut layer).operations).push(op);
     paint_mut(&mut layer).raster = layer_core::raster::RasterRevision::pending();
-    crate::test_support::submit_ready(&mut r, FramePacket { dab_batches: &[command], ..packet(layer.scene(), [128; 2]) }).unwrap();
+    crate::test_support::submit_committed(&mut r, FramePacket { dab_batches: &[command], ..packet(layer.scene(), [128; 2]) }).unwrap();
     paint(&layer).raster.wait_data().unwrap();
     Arc::make_mut(&mut paint_mut(&mut layer).operations).clear();
     crate::test_support::submit_ready(&mut r, packet(layer.scene(), [128; 2])).unwrap();
@@ -301,7 +301,7 @@ fn offset_photo_edits_and_restores_tiles_outside_canvas_bounds() {
         ])
         .unwrap(),
     ));
-    crate::test_support::submit_ready(&mut r, FramePacket { dabs: &[ink], dab_batches: &[stroke], ..packet(layer.scene(), [128; 2]) }).unwrap();
+    crate::test_support::submit_committed(&mut r, FramePacket { dabs: &[ink], dab_batches: &[stroke], ..packet(layer.scene(), [128; 2]) }).unwrap();
     let data = paint(&layer).raster.wait_data().unwrap();
     assert!(data.tiles.keys().any(|key| key.coordinate == [2, 1]));
     assert_eq!(pixel(&mut r, 64, 64), [255, 0, 0, 255]);
@@ -513,7 +513,7 @@ fn a_direct_prediction_beside_saved_pigment_shows_the_pigment_and_edge_the_commi
     crate::test_support::submit_ready(&mut r, FramePacket { dabs: &[ink], dab_batches: &[preview], ..packet(layer.scene(), extent) }).unwrap();
     let predicted = r.readback_srgb_rgba8().unwrap();
     paint_mut(&mut layer).raster = layer_core::raster::RasterRevision::pending();
-    crate::test_support::submit_ready(&mut r, FramePacket { dabs: &[ink], dab_batches: &[stroke], ..packet(layer.scene(), extent) }).unwrap();
+    crate::test_support::submit_committed(&mut r, FramePacket { dabs: &[ink], dab_batches: &[stroke], ..packet(layer.scene(), extent) }).unwrap();
     let committed = r.readback_srgb_rgba8().unwrap();
     let premultiplied = |pixels: &[u8]| pixels.as_chunks::<4>().0.iter().flat_map(|p| p.iter().map(move |c| u32::from(*c) * u32::from(p[3]) / 255)).collect::<Vec<_>>();
     let maximum = premultiplied(&predicted).iter().zip(premultiplied(&committed)).map(|(a, b)| a.abs_diff(b)).max().unwrap();
@@ -537,6 +537,7 @@ fn prediction_and_commit_with_renderer(mut r: WgpuRasterizer, canvas: u32, reduc
             crate::test_support::submit_settled(r, frame);
         } else {
             crate::test_support::submit_published(r, frame);
+            crate::test_support::finish_pending(r, frame.view).unwrap();
         }
     };
     let read = |r: &mut WgpuRasterizer| {
@@ -616,7 +617,7 @@ fn a_four_page_prediction_moves_cancels_commits_and_restores_with_and_without_re
         let mut layer = paint_document([512; 2], "four page prediction");
         let mut r = WgpuRasterizer::new_native_headless(Default::default()).unwrap();
         let send = |r: &mut WgpuRasterizer, layer: &Document, dabs: &[Dab], batches: &[DabBatch], reset| {
-            crate::test_support::submit_ready(r, FramePacket { dabs, dab_batches: batches, reset_layers: reset,
+            crate::test_support::submit_committed(r, FramePacket { dabs, dab_batches: batches, reset_layers: reset,
                 ..crate::test_support::packet(layer.scene(), [512; 2]) }).unwrap();
             r.readback_srgb_rgba8().unwrap()
         };

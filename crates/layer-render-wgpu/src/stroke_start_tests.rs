@@ -1,5 +1,5 @@
 use super::*;
-use crate::test_support::{complete, dab_batch, packet, submit_published, submit_settled};
+use crate::test_support::{complete, dab_batch, packet, submit_settled};
 use layer_core::{DefaultBrushPreset, Point};
 use layer_core::raster::{RasterData, RasterRevision, RasterTile, TileBlob, TileKey};
 use layer_render::DabStyle;
@@ -40,7 +40,7 @@ impl Canvas {
         let batch = DabBatch { stroke_id: StrokeId(stroke), stroke_start: start, stroke_end: end, dab_count: dabs.len() as u32,
             ..dab_batch(self.target, style.clone(), damage) };
         Self::paint(&mut self.document, self.target).raster = RasterRevision::pending();
-        submit_published(&mut self.r, FramePacket { dabs, dab_batches: std::slice::from_ref(&batch), ..packet(self.document.scene(), [SIDE; 2]) });
+        submit_settled(&mut self.r, FramePacket { dabs, dab_batches: std::slice::from_ref(&batch), ..packet(self.document.scene(), [SIDE; 2]) });
         complete(&self.r);
     }
 

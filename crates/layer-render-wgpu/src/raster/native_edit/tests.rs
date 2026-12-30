@@ -660,7 +660,10 @@ fn restored_fixture(r: &mut WgpuRasterizer) -> Document {
     set_mask(&mut layers,mask);
     paint_mut(&mut layers).raster = RasterRevision::backed(data);
     crate::test_support::submit_ready(r, packet(&layers, true)).unwrap();
+    r.wait_idle().unwrap();
     restore_working_pages(r, &layers);
+    r.frame_pace.pin_finish_cost(crate::frame_pace::FinishKind::StampMerge, 0.01);
+    r.frame_pace.pin_finish_cost(crate::frame_pace::FinishKind::NativeCapture, 0.01);
     layers
 }
 fn rewrite_native_inputs(r:&mut WgpuRasterizer,id:SourceTarget) {
@@ -911,7 +914,7 @@ fn mixed_tracking_marks_only_actual_canonical_changes() {
             let mut job=r.native_capture_job(NativeFrame {capture:None,publications:Vec::new(),canonical_pages:Vec::new()},pending,None).unwrap();
             submit_encoded(&mut r,|r,commands| {
                 commands.clear_buffer(&flags,16,None);
-                while r.step_native_rasters(&mut job,commands).unwrap() {}
+                while r.step_native_rasters(&mut job,commands,MAX_BATCH_TILES).unwrap().is_some() {}
             });
             job.frame.capture.take().unwrap().finish().unwrap();
             let bytes=pollster::block_on(crate::local_tone::read_buffer_async(&r.device,&r.queue,&flags)).unwrap();
@@ -992,7 +995,7 @@ fn native_capture_pass_budget_keeps_mixed_plane_jobs_in_one_encoder() {
         for timer in &timers {pollster::block_on(timer.prepare()).unwrap();}
         assert!(timers[0].begin_encoded(&mut encoder, 42));
         assert!(timers[1].begin_encoded(&mut encoder, 42));
-        while r.step_native_rasters(&mut job, &mut encoder).unwrap() {}
+        while r.step_native_rasters(&mut job, &mut encoder, MAX_BATCH_TILES).unwrap().is_some() {}
         timers[1].end_encoded(&mut encoder);
         timers[0].end_encoded(&mut encoder);
         assert_eq!(encoder.pass_count() - before, (passes + markers) as u64);
@@ -1892,7 +1895,7 @@ fn native_mask_capture_consumes_preflight_and_preserves_unchanged_working_names(
             let mut job=r.prepare_native_rasters(document.scene(),None,Some(&receipt)).unwrap().unwrap();
             assert_eq!(job.frame.capture.as_ref().unwrap().comparisons.as_ref().unwrap().buffer(),&reserved,"capture must consume the pre-authored admission");
             let tile=job.pending[0].tile().clone();assert_eq!(tile.content_version().resolved(),None);
-            while r.step_native_rasters(&mut job,&mut commands).unwrap() {}
+            while r.step_native_rasters(&mut job,&mut commands,MAX_BATCH_TILES).unwrap().is_some() {}
             assert_eq!(tile.content_version().resolved(),None);
             assert!(job.frame.capture.as_ref().unwrap().outputs[0].comparison.is_some());
             commands.submit(&r.queue);
@@ -1991,7 +1994,7 @@ fn evicting_all_color_between_capture_windows_preserves_active_secondary_and_res
         alloc.split(extra).unwrap()
     };
     let mut enc0 = submission::CommandEncoder::new(&r.device, &Default::default());
-    assert!(r.step_native_rasters(&mut job, &mut enc0).unwrap());
+    assert!(r.step_native_rasters(&mut job, &mut enc0, MAX_BATCH_TILES).unwrap().is_some());
     enc0.submit(&r.queue);
     assert_eq!(job.pending.len(), 2);
 
@@ -2007,7 +2010,7 @@ fn evicting_all_color_between_capture_windows_preserves_active_secondary_and_res
 
     job.frame.capture.as_mut().unwrap().allocation.merge(held_room);
     let mut enc1 = submission::CommandEncoder::new(&r.device, &Default::default());
-    while r.step_native_rasters(&mut job, &mut enc1).unwrap() {}
+    while r.step_native_rasters(&mut job, &mut enc1, MAX_BATCH_TILES).unwrap().is_some() {}
     enc1.submit(&r.queue);
     job.frame.capture.take().unwrap().finish().unwrap();
     r.finish_native_rasters(job.frame, true).unwrap();
@@ -2300,6 +2303,9 @@ fn short_tablet_strokes_stay_single_part_and_long_canvas_strokes_stream_cleanly(
                 layer_core::DeviceMemoryFacts { unified: true, budget_bytes: Some(2 << 30), ..Default::default() },
             ).unwrap();
             crate::test_support::submit_ready(&mut r, FramePacket { view: v, reset_layers: true, ..crate::test_support::packet(doc.scene(), extent) }).unwrap();
+            r.wait_idle().unwrap();
+            r.frame_pace.pin_finish_cost(crate::frame_pace::FinishKind::StampMerge, 0.05);
+            r.frame_pace.pin_finish_cost(crate::frame_pace::FinishKind::NativeCapture, 0.05);
             let mut stroke = doc.clone();
             paint_mut(&mut stroke).raster = RasterRevision::pending();
             let revision = paint(&stroke).raster.clone();
@@ -2454,4 +2460,50 @@ fn a_mid_stream_worker_failure_fails_the_whole_stroke_with_no_half_saved_revisio
     assert!(matches!(revision.try_data(), Some(Err(_))), "failed mid-stream stroke must not publish a half-saved revision");
     assert!(r.raster.as_ref().unwrap().targets[&id].revision.failed(), "failed mid-stream stroke must mark target revision failed");
     assert!(Arc::ptr_eq(&r.native_edit.as_ref().unwrap().backing[&id], &pre_data), "backing must stay on pre-stroke revision with no half-saved tiles");
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn an_unsubmitted_frame_with_parked_capture_stops_its_pending_revision() {
+    let extent = [256, 256];
+    let mut doc = paint_document(extent, "Abandoned parked capture");
+    let id = target(&doc);
+    let style = layer_render::DabStyle { contact: Some(Default::default()), ..crate::tests::test_style(BrushExecution::Dry) };
+    let v = view(extent);
+    let mut r = WgpuRasterizer::new_native_headless(doc.composition().color).unwrap();
+    crate::test_support::submit_settled(&mut r, FramePacket { view: v, reset_layers: true, ..crate::test_support::packet(doc.scene(), extent) });
+
+    let dab = crate::tests::test_dab([128., 128.], [0.8, 0.2, 0.1, 1.], 32.);
+    let batch = crate::test_support::dab_batch(id, style.clone(), dab.bounds());
+    let discarded = RasterRevision::pending();
+    paint_mut(&mut doc).raster = discarded.clone();
+    r.test.discard_frame = true;
+    crate::test_support::submit_ready(
+        &mut r,
+        FramePacket { dabs: &[dab], dab_batches: std::slice::from_ref(&batch), view: v, ..crate::test_support::packet(doc.scene(), extent) },
+    ).unwrap();
+    assert!(!r.test.discard_frame);
+    assert!(r.settling.is_none());
+
+    let retired = RasterRevision::pending();
+    paint_mut(&mut doc).raster = retired.clone();
+    let batch = layer_render::DabBatch { stroke_id: layer_core::StrokeId(2), ..crate::test_support::dab_batch(id, style, dab.bounds()) };
+    let frame = FramePacket { dabs: &[dab], dab_batches: std::slice::from_ref(&batch), view: v, ..crate::test_support::packet(doc.scene(), extent) };
+    let ready = wait_until("frame becomes ready before queue retirement", || {
+        r.poll_pending(v).unwrap();
+        crate::test_support::pace(&mut r);
+        match r.submission_turn(frame, None) {
+            layer_render::SubmissionTurn::Ready(ready) => Ok(ready),
+            layer_render::SubmissionTurn::Held => Err(()),
+            layer_render::SubmissionTurn::Refused(_, error) => panic!("unexpected refusal: {error}"),
+        }
+    });
+    r.device.poll_binding().retire_lost(|| {});
+    let err = r.submit_ready(ready, frame).expect_err("retired queue submission must fail");
+    assert!(matches!(err, GpuRasterError::WaitFailed(_)), "unexpected error: {err:?}");
+    assert!(r.settling.is_none());
+    assert!(matches!(retired.failures().as_slice(), [layer_core::raster::RasterFailure::Stopped(_)]),
+        "failed frame with parked capture must stop its pending revision: {:?}", retired.try_data());
+    assert!(matches!(discarded.failures().as_slice(), [layer_core::raster::RasterFailure::Stopped(_)]),
+        "discarded frame with parked capture must stop its pending revision: {:?}", discarded.try_data());
 }

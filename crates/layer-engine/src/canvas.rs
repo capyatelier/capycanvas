@@ -3563,9 +3563,6 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
         self.frame_clock_ns = timestamp_ns;
         if let Some(presentation_ns) = presentation_timestamp_ns { self.presented(presentation_ns); }
         let view = self.view();
-        if self.stamp_journal.has_unpublished() && self.awaits_contact() {
-            self.backend.expedite_pending_merge();
-        }
         match self.backend.poll_pending(view) {
             Err(error) if B::is_memory_refusal(&error) => if !self.refuse_reported_edits()? {
                 self.metrics.stroke_memory_refusals = self.metrics.stroke_memory_refusals.saturating_add(1);

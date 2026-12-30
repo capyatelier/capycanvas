@@ -12,6 +12,7 @@ fn taken_back(brush: &BrushSnapshot, mirrored: bool, held: impl Fn(u64) -> bool)
     set_guide(&mut canvas, mirrored.then(|| guide_at(128., SymmetryMode::Mirror, 2)));
     let (mut input, mut engine) = canvas;
     engine.set_brush(brush.clone()).unwrap();
+    crate::taper_tests::ready_brush(&mut engine, brush);
     crate::taper_tests::settle(&mut engine);
     let (mut before, mut added, mut lost) = (Vec::new(), 0u64, 0u64);
     for frame in 0..FRAMES {

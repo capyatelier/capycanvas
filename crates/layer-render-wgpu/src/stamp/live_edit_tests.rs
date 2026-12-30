@@ -1635,6 +1635,112 @@ fn live_edit_keeps_the_preview_on_screen_until_its_replacement_is_drawn() {
     }
 }
 
+#[test]
+fn mask_stamp_stroke_finishes_in_steps_and_matches_inline_through_undo_and_second_stroke() {
+    let first_points = [[180.0, 200.0], [270.0, 215.0], [320.0, 220.0]];
+    let second_points = [[320.0, 220.0], [370.0, 240.0], [420.0, 260.0]];
+    let (mut base_doc, _) = base_document_with_underpaint(SampleDepth::U8);
+    let mut mask = layer_core::CoverageSnapshot::reveal_all(
+        base_doc.artwork.coverage.next_handle(),
+        EXTENT,
+        [0; 2],
+    );
+    mask.source.default_coverage = 0.0;
+    crate::layer_tests::placement::set_mask(&mut base_doc, mask);
+    let mask_target = SourceTarget::Coverage(crate::layer_tests::placement::mask_snapshot(&base_doc).target);
+    base_doc.working.target = Some(mask_target);
+
+    let mut brush = default_brush(DefaultBrushPreset::Paintbrush);
+    (brush.diameter, brush.stabilization.strength, brush.taper.mode) = (48.0, 0.0, layer_core::TaperMode::Off);
+    let (mut producer, mut engine) = make_engine(base_doc);
+    let mut now = drive_until_settled(&mut engine, 100_000_000);
+    engine.set_brush(brush).unwrap();
+    let before = crate::test_support::canonical_pixels(engine.backend_mut());
+
+    let finish = |engine: &mut CanvasEngine<WgpuRasterizer>, mut frames: Option<&mut Vec<Vec<[f32; 4]>>>| {
+        let deadline = std::time::Instant::now() + Duration::from_secs(15);
+        while engine.backend().settling.is_some() || engine.raster_backing_pending() {
+            assert!(std::time::Instant::now() < deadline, "mask stamp stroke did not settle");
+            engine.backend_mut().poll_pending(view(EXTENT)).unwrap();
+            engine.backend_mut().wait_idle().unwrap();
+            let _ = engine.poll_stamp_publication().unwrap();
+            engine.poll_completed_stroke();
+            if let Some(out) = frames.as_deref_mut() {
+                out.push(crate::test_support::canonical_pixels(engine.backend_mut()));
+            }
+        }
+    };
+
+    let paint = |producer: &mut InputProducer<PenEvent>, engine: &mut CanvasEngine<WgpuRasterizer>, now: &mut u64, seq: u64, points: &[[f32; 2]], expect_steps: bool| {
+        if !expect_steps {
+            engine.backend_mut().frame_pace.pin_finish_cost(crate::frame_pace::FinishKind::StampMerge, 0.001);
+            engine.backend_mut().frame_pace.pin_finish_cost(crate::frame_pace::FinishKind::NativeCapture, 0.001);
+        }
+        push_stroke(producer, seq, points);
+        *now = (*now).max((seq + points.len() as u64) * 10_000_000 + 16_000_000);
+        let before_sub = engine.backend().metrics().submissions;
+        let deadline = std::time::Instant::now() + Duration::from_secs(15);
+        while engine.backend().metrics().submissions == before_sub || engine.has_active_stroke() {
+            assert!(std::time::Instant::now() < deadline, "mask stamp stroke did not submit");
+            if !expect_steps {
+                engine.backend_mut().wait_idle().unwrap();
+            }
+            engine.render_frame_at(*now).unwrap();
+            *now += 16_000_000;
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(engine.backend().settling.is_some(), expect_steps, "mask settling={expect_steps}");
+        let mut frames = vec![crate::test_support::canonical_pixels(engine.backend_mut())];
+        finish(engine, Some(&mut frames));
+        (frames, settled_tiles(engine, mask_target))
+    };
+
+    let (stepped_frames, stepped_tiles) = paint(&mut producer, &mut engine, &mut now, 100, &first_points, true);
+    let stepped_pixels = stepped_frames.last().unwrap().clone();
+    assert!(stepped_pixels != before, "first stepped mask stroke must change picture");
+    assert!(!stepped_tiles.is_empty(), "first stepped mask stroke must write mask tiles");
+    assert!(stepped_frames.len() >= 2, "unknown-cost mask stamp stroke must settle in steps");
+    for (idx, frame) in stepped_frames.iter().enumerate() {
+        let err = crate::test_support::max_error(frame, &stepped_pixels);
+        assert!(err <= 0.004, "mask step {idx} max linear diff {err:.6} > 0.004");
+    }
+
+    assert!(engine.undo().unwrap());
+    now = drive_until_settled(&mut engine, now);
+    assert!(crate::test_support::canonical_pixels(engine.backend_mut()) == before, "undo must restore picture");
+    assert!(settled_tiles(&engine, mask_target).is_empty(), "undo must clear mask tiles");
+
+    let (inline_frames, inline_tiles) = paint(&mut producer, &mut engine, &mut now, 200, &first_points, false);
+    let inline_pixels = inline_frames.last().unwrap().clone();
+    assert_tiles_eq(&stepped_tiles, &inline_tiles, "mask stepped vs inline tiles");
+    assert!(stepped_pixels == inline_pixels, "mask stepped vs inline pixels");
+
+    let (second_frames, second_tiles) = paint(&mut producer, &mut engine, &mut now, 300, &second_points, false);
+    let second_pixels = second_frames.last().unwrap().clone();
+    assert!(second_pixels != inline_pixels, "second mask stroke must change picture");
+    assert!(second_tiles != inline_tiles, "second mask stroke must update mask tiles");
+
+    let mut fresh = WgpuRasterizer::new_native_headless(engine.document().composition().color).unwrap();
+    crate::test_support::submit_settled(
+        &mut fresh,
+        layer_render::FramePacket {
+            composite_all: true,
+            view: view(EXTENT),
+            blend_space: engine.document().composition().blend,
+            ..crate::test_support::packet(engine.document().scene(), EXTENT)
+        },
+    );
+    assert!(
+        crate::test_support::canonical_pixels(&mut fresh) == second_pixels,
+        "second mask stroke must match a fresh renderer"
+    );
+
+    assert!(engine.undo().unwrap());
+    drive_until_settled(&mut engine, now);
+    assert!(crate::test_support::canonical_pixels(engine.backend_mut()) == inline_pixels, "undo second mask stroke must restore first");
+    assert_tiles_eq(&settled_tiles(&engine, mask_target), &inline_tiles, "undo second mask stroke tiles");
+}
+
 fn display_bytes(
     engine: &CanvasEngine<WgpuRasterizer>,
     presenter: &mut crate::ViewportPresenter,
@@ -4136,4 +4242,86 @@ fn live_edit_mix_as_one_pairs_match_frame_cuts_and_committed_at_512_px() {
     assert!(max_tile_diff(&live_a, &committed_a) <= 1, "512px K01 live vs committed");
     assert!(max_tile_diff(&live_a, &live_b) <= 1, "512px K01 uneven frame cuts");
     assert!(max_tile_diff(&live_a, &live_whole) <= 1, "512px K01 frame-by-frame vs whole");
+}
+
+#[test]
+fn pen_wet_and_stamp_strokes_match_inline_and_in_steps() {
+    let points = [[180.0, 220.0], [270.0, 250.0], [350.0, 230.0]];
+    let (base_doc, target) = base_document_with_underpaint(SampleDepth::U8);
+    for (name, preset) in [("pen", DefaultBrushPreset::GPen), ("wet", DefaultBrushPreset::WatercolorWash), ("stamp", DefaultBrushPreset::Paintbrush), ("mix_as_one", DefaultBrushPreset::Paintbrush)] {
+        let mut brush = default_brush(preset);
+        (brush.diameter, brush.color_rgba_linear) = (40.0, [0.05, 0.85, 0.15, 1.0]);
+        (brush.stabilization.strength, brush.taper.mode) = (0.0, layer_core::TaperMode::Off);
+        if name == "mix_as_one" {
+            (brush.diameter, brush.spacing, brush.grain, brush.rendering.accumulation) = (280.0, 0.01, None, BrushAccumulation::Flow);
+            brush.wet_mix = layer_core::BrushWetMix { charge: 0.4, dilution: 0.4, pull: 0.75, mix_as_one: true, ..Default::default() };
+        }
+        let (mut producer, mut engine) = make_engine(base_doc.clone());
+        let mut now = drive_until_settled(&mut engine, 100_000_000);
+        engine.set_brush(brush).unwrap();
+        let before = crate::test_support::canonical_pixels(engine.backend_mut());
+
+        let finish = |engine: &mut CanvasEngine<WgpuRasterizer>, mut frames: Option<&mut Vec<Vec<[f32; 4]>>>| {
+            let deadline = std::time::Instant::now() + Duration::from_secs(15);
+            while engine.backend().settling.is_some() || engine.raster_backing_pending() {
+                assert!(std::time::Instant::now() < deadline, "{name}: stroke did not settle");
+                engine.backend_mut().poll_pending(view(EXTENT)).unwrap();
+                engine.backend_mut().wait_idle().unwrap();
+                let _ = engine.poll_stamp_publication().unwrap();
+                engine.poll_completed_stroke();
+                if let Some(out) = frames.as_deref_mut() { out.push(crate::test_support::canonical_pixels(engine.backend_mut())); }
+            }
+        };
+
+        let paint = |producer: &mut InputProducer<PenEvent>, engine: &mut CanvasEngine<WgpuRasterizer>, now: &mut u64, seq: u64, expect_steps: bool| {
+            if !expect_steps {
+                engine.backend_mut().frame_pace.pin_finish_cost(crate::frame_pace::FinishKind::StampMerge, 0.001);
+                engine.backend_mut().frame_pace.pin_finish_cost(crate::frame_pace::FinishKind::NativeCapture, 0.001);
+            }
+            push_captured_stroke(producer, engine, seq, &points);
+            *now = (*now).max((seq + points.len() as u64) * 10_000_000 + 16_000_000);
+            let before_sub = engine.backend().metrics().submissions;
+            let deadline = std::time::Instant::now() + Duration::from_secs(15);
+            while engine.backend().metrics().submissions == before_sub || engine.has_active_stroke() {
+                assert!(std::time::Instant::now() < deadline, "{name}: stroke did not submit");
+                if !expect_steps {
+                    engine.backend_mut().wait_idle().unwrap();
+                }
+                engine.render_frame_at(*now).unwrap();
+                *now += 16_000_000;
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            assert_eq!(engine.backend().settling.is_some(), expect_steps, "{name}: settling={expect_steps}");
+            let mut frames = vec![crate::test_support::canonical_pixels(engine.backend_mut())];
+            finish(engine, Some(&mut frames));
+            (frames, settled_tiles(engine, target))
+        };
+
+        let (stepped_frames, stepped_tiles) = paint(&mut producer, &mut engine, &mut now, 100, true);
+        loop {
+            match engine.undo() {
+                Ok(true) => break,
+                Err(layer_core::DocumentError::InvalidLayerOperation(_)) => {
+                    engine.render_frame_at(now).unwrap();
+                    now += 16_000_000;
+                    finish(&mut engine, None);
+                    engine.settle_wet().unwrap();
+                }
+                other => panic!("{name}: undo failed: {other:?}"),
+            }
+        }
+        now = drive_until_settled(&mut engine, now);
+        assert!(crate::test_support::canonical_pixels(engine.backend_mut()) == before, "{name}: undo restores picture");
+
+        let (inline_frames, inline_tiles) = paint(&mut producer, &mut engine, &mut now, 200, false);
+        let final_picture = inline_frames.last().unwrap();
+        assert!(final_picture != &before, "{name}: stroke painted");
+        assert_tiles_eq(&stepped_tiles, &inline_tiles, name);
+        assert!(stepped_frames.last().unwrap() == final_picture, "{name}: final picture differs");
+        assert!(stepped_frames.len() >= 2, "{name}: stepped run needs intermediate pictures");
+        for (idx, frame) in stepped_frames.iter().enumerate() {
+            let err = crate::test_support::max_error(frame, final_picture);
+            assert!(err <= 0.004, "{name}: step {idx} max linear diff {err:.6} > 0.004");
+        }
+    }
 }

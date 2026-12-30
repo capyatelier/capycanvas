@@ -145,6 +145,7 @@ fn a_wet_merge_restarted_after_a_dropped_commit_rewrites_the_pages_it_already_pa
     submit_ready(&mut r, FramePacket { dabs: &dabs, dab_batches: &[batch(true, false, 36)], ..packet(doc.scene(), extent) }).unwrap();
     complete(&r);
     let live = canonical_pixels(&mut r);
+    super::pin_stamp_half_step(&mut r, 16);
     submit_ready(&mut r, FramePacket { dab_batches: &[batch(false, true, 0)], ..packet(doc.scene(), extent) }).unwrap();
     complete(&r);
     let encoder = |r: &WgpuRasterizer| crate::submission::CommandEncoder::new(&r.device, &Default::default());

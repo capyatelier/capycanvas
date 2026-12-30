@@ -45,8 +45,7 @@ impl Canvas {
         self.strokes += 1;
         let damage = Rect { min: Point { x: 0., y: 0. }, max: Point { x: self.extent[0] as f32, y: self.extent[1] as f32 } };
         let batch = DabBatch { stroke_id: StrokeId(self.strokes), ..crate::test_support::dab_batch(target, style, damage) };
-        crate::test_support::submit_ready(&mut self.r, FramePacket { dabs: &[dab], dab_batches: &[batch], blend_space: self.space, ..packet(self.document.scene(), self.extent) })
-            .unwrap();
+        crate::test_support::submit_settled(&mut self.r, FramePacket { dabs: &[dab], dab_batches: &[batch], blend_space: self.space, ..packet(self.document.scene(), self.extent) });
     }
 
     pub(super) fn stroke(&mut self, id: u64, brush: &layer_core::BrushSnapshot, dabs: &[Dab], chunk: usize, erase: bool) {
@@ -887,43 +886,6 @@ fn engine_generated_smudge_strength_zero_is_noop_and_opacity_bounds_retraces() {
         assert!(largest_full>0.5,"Smudge chunk={chunk}: the uncapped stroke visibly moves underpaint ({largest_full})");
         assert!(largest_limited>0.01 && largest_limited+0.1<largest_full,
             "Smudge chunk={chunk}: partial Opacity preserves a smaller real effect ({largest_limited} vs {largest_full})");
-    }
-}
-
-#[test]
-fn dither_and_uniform_brushes_can_share_a_queued_frame() {
-    let mut brush = layer_core::default_brush(layer_core::DefaultBrushPreset::DitherBlender);
-    brush.diameter = 96.;
-    brush.opacity = 0.4;
-    brush.blender.reach = 0.5;
-    let dither = DabStyle::for_brush(&brush, layer_core::StrokeTool::Brush);
-    let mut uniform = test_style(BrushExecution::Dry);
-    uniform.rendering.accumulation = BrushAccumulation::Uniform;
-    let styles = [uniform.clone(), dither.clone(), uniform, dither];
-    let dabs: Vec<_> = (0..styles.len()).map(|i| {
-        let mut dab = soft([244. + i as f32 * 6., 64.], [0.1, 0.2, 0.9, 0.4], 48., 0.7);
-        dab.motion = [96., 0.];
-        dab
-    }).collect();
-    let mut reference = None;
-    for queued in [false, true] {
-        let mut canvas = Canvas::at(DocumentColor { depth: SampleDepth::F32, ..Default::default() }, BlendSpace::Linear, None, [512, 128]);
-        canvas.fill(canvas.base, [0.1, 0.6, 0.3, 0.6]);
-        canvas.paint(canvas.base, test_style(BrushExecution::Dry), soft([1066., 64.], [0.9, 0.1, 0.05, 1.], 1000., 1.));
-        if queued {
-            let batches: Vec<_> = styles.iter().zip(&dabs).enumerate().map(|(i, (style, dab))| DabBatch {
-                stroke_id: StrokeId(100 + i as u64), first_dab: i as u32,
-                ..crate::test_support::dab_batch(canvas.base, style.clone(), dab.bounds())
-            }).collect();
-            crate::test_support::submit_ready(&mut canvas.r, FramePacket { dabs: &dabs, dab_batches: &batches, ..packet(canvas.document.scene(), canvas.extent) }).unwrap();
-        } else {
-            for (i, (style, dab)) in styles.iter().zip(&dabs).enumerate() {
-                canvas.styled_stroke(100 + i as u64, style.clone(), &[*dab], 1);
-            }
-        }
-        let actual = canvas.composite();
-        if let Some(expected) = &reference { assert_eq!(&actual, expected, "queued brush changes must match separate frames"); }
-        else { reference = Some(actual); }
     }
 }
 

@@ -1188,7 +1188,6 @@ enum Command {
     LoadObjectWeights(Arc<[u8]>),
     WarmLooks,
     StampDisplay(layer_render::StampDisplay),
-    ExpeditePendingMerge,
     RetireStrokeSources,
     Startup(
         u64,
@@ -1240,7 +1239,7 @@ impl Command {
     }
     fn changes_the_picture(&self) -> bool { matches!(self, Self::Present(_) | Self::StampDisplay(_)) }
     fn waits_behind_a_held_frame(&self) -> bool {
-        !matches!(self, Self::Stop | Self::Park(_) | Self::CanvasTransition(_) | Self::ReducedMotion(_) | Self::Hidden(_) | Self::Wake | Self::PreparationReady | Self::StampDisplay(_) | Self::ExpeditePendingMerge)
+        !matches!(self, Self::Stop | Self::Park(_) | Self::CanvasTransition(_) | Self::ReducedMotion(_) | Self::Hidden(_) | Self::Wake | Self::PreparationReady | Self::StampDisplay(_))
     }
     fn presentation(&self) -> Option<&Presentation> {
         match self {
@@ -2408,11 +2407,6 @@ impl CanvasRenderer for RenderWorker {
     fn set_stamp_display(&mut self, display: layer_render::StampDisplay) {
         if self.last_stamp_display != display && self.send(Command::StampDisplay(display)).is_ok() {
             self.last_stamp_display = display;
-        }
-    }
-    fn expedite_pending_merge(&mut self) {
-        if self.has_pending_submission() {
-            let _ = self.send(Command::ExpeditePendingMerge);
         }
     }
     fn cancel_active_stamp(&mut self, target: SourceTarget, stroke_id: layer_core::StrokeId) {
@@ -3725,17 +3719,6 @@ impl Worker {
                         let _ = self.renderer.poll_pending(view);
                         self.note_polled_present(view);
                         self.flush_owed_present(!pending_frames.is_empty(), report, #[cfg(any(test, feature = "test-support"))] count)?;
-                    }
-                    self.report_frame(report);
-                }
-                Command::ExpeditePendingMerge => {
-                    self.renderer.expedite_pending_merge();
-                    if self.initial_completion.is_none()
-                        && self.renderer.has_pending_submission()
-                        && let Some(view) = self.last_view
-                    {
-                        let _ = self.renderer.poll_pending(view);
-                        self.note_polled_present(view);
                     }
                     self.report_frame(report);
                 }

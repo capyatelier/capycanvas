@@ -310,6 +310,7 @@ pub(crate) struct NativeJob {
 impl NativeJob {
     const TIMING_PASSES: usize = 4;
     pub fn complete(&self) -> bool { self.started && self.pending.is_empty() }
+    pub(crate) fn remaining_tiles(&self) -> usize { self.pending.len() }
     pub(crate) fn outputs_empty(&self) -> bool {
         self.frame.capture.as_ref().is_none_or(|capture| capture.outputs.is_empty())
     }
@@ -495,9 +496,16 @@ impl WgpuRasterizer {
         private_publication: Option<(SourceTarget, &RasterRevision)>,
         encoder: &mut submission::CommandEncoder,
     ) -> Result<Option<NativeFrame>, GpuRasterError> {
-        if self.restore_preflight.as_ref().and_then(|restore|restore.native.as_ref()).is_some_and(|admission|!admission.whole()) {return Err(GpuRasterError::NotReady);}
+        if let Some(admission) = self.restore_preflight.as_ref().and_then(|restore| restore.native.as_ref())
+            && (!admission.whole()
+                || admission.capacity > 0
+                    && !self.frame_pace.inline_fits(crate::frame_pace::FinishKind::NativeCapture, admission.capacity))
+        {
+            return Err(GpuRasterError::NotReady);
+        }
         let submission=encoder.submission();
         let Some(mut job) = self.prepare_native_rasters(scene, private_publication, Some(&submission))? else { return Ok(None); };
+        let inline_guard = self.frame_pace.reserve_inline(crate::frame_pace::FinishKind::NativeCapture, job.pending.len());
         let timed = if crate::performance_trace::enabled() {
             let passes = job.pass_count(self.native_edit.as_ref().unwrap());
             let timed = encoder.can_fit_passes(passes + NativeJob::TIMING_PASSES)
@@ -512,12 +520,15 @@ impl WgpuRasterizer {
         if encoding { encoder.reserve_passes(2); }
         else if timed { crate::performance_trace::counter(c"Capy GPU native encoding omitted", self.metrics.submissions); }
         let result = (|| -> Result<(), GpuRasterError> {
-            while self.step_native_rasters(&mut job, encoder)? {}
+            while self.step_native_rasters(&mut job, encoder, MAX_BATCH_TILES)?.is_some() {}
             Ok(())
         })();
         if encoding { self.telemetry.phase_end(15, encoder); }
         if timed { self.telemetry.phase_end(14, encoder); }
         result?;
+        if let Some(guard) = inline_guard {
+            crate::frame_pace::FramePace::attach_finish(guard, encoder, self.device.latest_completion(&self.queue), web_time::Instant::now());
+        }
         Ok(Some(job.frame))
     }
 
@@ -776,6 +787,7 @@ impl WgpuRasterizer {
             allocation,
             returning:None,
             owner:self.memory.raster_owner(),
+            pace:self.frame_pace.ledger(),
         });
         let capture=frame.capture.as_mut().unwrap();
         let paid=capture.allocation.split(readback).ok_or(GpuRasterError::Invariant("native readback exceeds its working reservation"))?;
@@ -800,7 +812,7 @@ impl WgpuRasterizer {
             })
             .collect();
         let mut job = self.native_capture_job(frame, pending, None)?;
-        while self.step_native_rasters(&mut job, encoder)? {}
+        while self.step_native_rasters(&mut job, encoder, MAX_BATCH_TILES)?.is_some() {}
         Ok(job.frame.capture.take().unwrap())
     }
 
@@ -947,7 +959,8 @@ impl WgpuRasterizer {
             comparisons: None,
             allocation,
             returning: None,
-            owner: self.memory.raster_owner()
+            owner: self.memory.raster_owner(),
+            pace: self.frame_pace.ledger(),
         };
         let _ = self.reopen_stamp_capture(&mut capture, &returned, pages, part_tiles, is_mask)?;
         self.reserve_stamp_scratch(is_mask, slots);
@@ -1004,34 +1017,36 @@ impl WgpuRasterizer {
             })
             .collect();
         while !pending.is_empty() {
-            self.encode_native_batch(capture, &mut pending, encoder)?;
+            self.encode_native_batch(capture, &mut pending, encoder, MAX_BATCH_TILES)?;
         }
         Ok(())
     }
     pub(crate) fn step_native_rasters(
         &mut self,
         job: &mut NativeJob,
-        encoder: &mut submission::CommandEncoder
-    ) -> Result<bool, GpuRasterError> {
+        encoder: &mut submission::CommandEncoder,
+        max_tiles: usize,
+    ) -> Result<Option<usize>, GpuRasterError> {
         if !job.started {
             job.started = true;
         } else if job.pending.is_empty() {
-            return Ok(false);
+            return Ok(None);
         }
-        self.encode_native_batch(job.frame.capture.as_mut().unwrap(), &mut job.pending, encoder).map(|()| true)
+        self.encode_native_batch(job.frame.capture.as_mut().unwrap(), &mut job.pending, encoder, max_tiles).map(Some)
     }
 
     fn encode_native_batch(
         &mut self,
         capture: &mut NativeCapture,
         pending: &mut std::collections::VecDeque<NativeInput>,
-        encoder: &mut submission::CommandEncoder
-    ) -> Result<(), GpuRasterError> {
+        encoder: &mut submission::CommandEncoder,
+        max_tiles: usize,
+    ) -> Result<usize, GpuRasterError> {
         let native = self.native_edit.as_ref().unwrap();
         let mut views = crate::native_tiles::PublicationViews::default();
         let max_by_cmp = capture.comparisons.as_ref().map_or(usize::MAX, |c| c.len().saturating_sub(capture.outputs.len()));
         let mut room = capture.allocation.bytes();
-        let count = pending.iter().take(MAX_BATCH_TILES.min(max_by_cmp))
+        let count = pending.iter().take(MAX_BATCH_TILES.min(max_tiles).min(max_by_cmp))
             .take_while(|input| room.checked_sub(tile_output_bytes(input.tile())).inspect(|left| room = *left).is_some()).count();
         if count == 0 && !pending.is_empty() {
             return Err(GpuRasterError::Invariant(
@@ -1171,7 +1186,7 @@ impl WgpuRasterizer {
             pending.drain(..count);
         }
         drop(paid);
-        Ok(())
+        Ok(count)
     }
 
     pub(crate) fn finish_native_rasters(

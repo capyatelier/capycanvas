@@ -3949,6 +3949,15 @@ impl WgpuRasterizer {
         self.device.post_completion();
     }
     fn gpu_results_pending(&self) -> bool { self.frame_results_pending() || self.thumbnails_pending() }
+    fn settling_finish_kind(&self) -> Option<frame_pace::FinishKind> {
+        if self.retouch.as_ref().is_some_and(|s| s.heal_pending()) { Some(frame_pace::FinishKind::Heal) }
+        else if self.stamp.merge_pending() { (self.stamp.merging_remaining_pages() > 0).then_some(frame_pace::FinishKind::StampMerge) }
+        else if self.native_edit.is_some() && self.settling.as_ref().is_some_and(|p| {
+            p.capture.as_ref().is_some_and(|c| !c.complete())
+                || p.capture.is_none() && (p.native_admission.is_some() || p.frame.stamp_publication.is_none())
+        }) { Some(frame_pace::FinishKind::NativeCapture) }
+        else { None }
+    }
     fn settling_ready(&self) -> bool {
         let needs_worker = !self.stamp.merge_pending()
             && self.settling.as_ref().is_some_and(|p| {
@@ -3956,13 +3965,14 @@ impl WgpuRasterizer {
                     || p.frame.stamp_publication.as_ref().is_none_or(|(_, r)| r.try_data().is_none())
             });
         !self.stamp_display_owns_turn()
-            && self.background_ready.load(std::sync::atomic::Ordering::Acquire)
+            && self.settling_finish_kind().is_none_or(|kind| self.frame_pace.finish_ready(kind))
             && (!needs_worker || self.raster_ready())
             && self.settling.as_ref().and_then(|pending| pending.capture.as_ref()).is_none_or(|job| self.native_window_ready(job))
             && self.stamp_merge_ready()
     }
     fn frame_results_pending(&self) -> bool {
-        self.wash_work.is_some() || self.settling.is_some() || !self.background_ready.load(std::sync::atomic::Ordering::Acquire)
+        self.wash_work.is_some() || self.settling.is_some() || self.frame_pace.finish_in_flight()
+            || !self.background_ready.load(std::sync::atomic::Ordering::Acquire)
             || self.color_sample_pending() || self.selection_paint_pending() || self.region_pending()
             || self.network_work_in_flight()
             || self.filter_previews_pending() || self.effect_validation_pending() || self.brush_stamp_pending() || self.fill_preview_in_flight()
@@ -4231,7 +4241,10 @@ impl CanvasRenderer for WgpuRasterizer {
         if self.wet_reports() { let now = self.now_ns(); self.wet.status(now) } else { self.wet.pending_status() }
     }
     fn end_wash(&mut self, target: SourceTarget, pending: layer_core::raster::RasterIdentity) { self.finish_wash_at(target, Some(pending)); }
-    fn set_display_rate(&mut self, hertz: u32) { self.wet.set_display_rate(hertz); }
+    fn set_display_rate(&mut self, hertz: u32) {
+        self.wet.set_display_rate(hertz);
+        self.frame_pace.set_display_rate(hertz);
+    }
     fn set_watercolor_evaporation(&mut self, evaporation: f32) { self.wet.set_evaporation(evaporation); }
     fn is_preparation_pending(error: &Self::Error) -> bool { error.is_preparation_pending() }
     fn is_memory_refusal(error: &Self::Error) -> bool { matches!(error, GpuRasterError::StrokeMemory | GpuRasterError::WholeDrawingFilter { .. }) }
@@ -4247,6 +4260,7 @@ impl CanvasRenderer for WgpuRasterizer {
         if current_device!=previous_device || previous.device_lost {return;}
         self.wash_flights.adopt(&mut previous.wash_flights);
         self.wash_budget.adopt(&previous.wash_budget);
+        self.frame_pace.adopt(&previous.frame_pace);
         if !previous.background_refinement && !previous.background_ready.load(std::sync::atomic::Ordering::Acquire) {
             self.background_ready = previous.background_ready.clone();
             self.background_refinement = false;
@@ -4419,9 +4433,6 @@ impl CanvasRenderer for WgpuRasterizer {
         } else if !self.document_extent.contains(&0) {
             self.document_damage.push(PixelRect::full(self.document_extent));
         }
-    }
-    fn expedite_pending_merge(&mut self) {
-        self.stamp.set_merge_urgent();
     }
     fn cancel_active_stamp(&mut self, target: SourceTarget, stroke_id: StrokeId) {
         self.stamp.cancel_active_target(target, stroke_id);
@@ -4875,22 +4886,22 @@ impl WgpuRasterizer {
         capture: &mut raster::native_edit::NativeJob,
         encoder: &mut submission::CommandEncoder,
         allow_first_when_tight: bool,
-        max_batches: usize,
-    ) -> Result<bool, GpuRasterError> {
+        max_tiles: usize,
+    ) -> Result<(bool, usize), GpuRasterError> {
         let mut any = false;
-        let mut batches = 0usize;
-        while batches < max_batches
+        let mut encoded = 0usize;
+        while encoded < max_tiles
             && capture.window_open()
             && !capture.complete()
-            && ((allow_first_when_tight && batches == 0) || encoder.can_fit_passes(4))
+            && ((allow_first_when_tight && !any) || encoder.can_fit_passes(4))
         {
-            if !self.step_native_rasters(capture, encoder)? {
+            let Some(step) = self.step_native_rasters(capture, encoder, max_tiles - encoded)? else {
                 break;
-            }
+            };
             any = true;
-            batches += 1;
+            encoded += step;
         }
-        Ok(any)
+        Ok((any, encoded))
     }
 
     pub(crate) fn stamp_display_demand(&self) -> Option<frame_demand::Outstanding> {
@@ -4914,7 +4925,7 @@ impl WgpuRasterizer {
         let pending = self.settling.as_ref().filter(|pending| {
             pending.frame.stamp_publication.is_some() && pending.frame.previews.is_empty()
         })?;
-        if self.retouch.as_ref().is_some_and(|s| s.heal_pending()) || self.stamp.merge_urgent() {
+        if self.retouch.as_ref().is_some_and(|s| s.heal_pending()) {
             return None;
         }
         if let Some(blocked) = blocked_preparation() {
@@ -4925,10 +4936,7 @@ impl WgpuRasterizer {
         } else {
             self.scale_display.as_ref().and_then(|cache| cache.queued_view_demand(self, pending.view))?
         };
-        if demand == Runnable
-            && (!self.frame_pace.idle_budget_ready()
-                || !self.background_ready.load(std::sync::atomic::Ordering::Acquire))
-        {
+        if demand == Runnable && !self.frame_pace.idle_budget_ready() {
             if let Some(wake) = &self.preparation_wake {
                 self.device.on_next_completion(wake);
             }
@@ -4942,9 +4950,7 @@ impl WgpuRasterizer {
             Input,
             Outstanding::{Blocked, Runnable},
         };
-        if self.settling.is_none() || self.stamp.merge_urgent() {
-            return None;
-        }
+        self.settling.as_ref()?;
         self.stamp_display_demand()
             .filter(|demand| matches!(demand, Runnable | Blocked(Input::Gpu | Input::Decode | Input::Compile)))
     }
@@ -5081,31 +5087,33 @@ impl WgpuRasterizer {
                 result => result?,
             }
         }
-        let urgent = !healing && self.stamp.take_merge_urgent();
-        let capture_batches = if urgent { usize::MAX } else { 4 };
         if work {
+            let earlier = self.device.latest_completion(&self.queue);
+            let reserve = if healing { Some((frame_pace::FinishKind::Heal, 1)) }
+                else if stamp_merging { let n = self.stamp.merging_remaining_pages(); (n > 0).then_some((frame_pace::FinishKind::StampMerge, n)) }
+                else { pending.capture.as_ref().map(raster::native_edit::NativeJob::remaining_tiles).filter(|&n| n > 0).map(|n| (frame_pace::FinishKind::NativeCapture, n)) };
+            let guard = match reserve {
+                Some((kind, n)) => match self.frame_pace.reserve_finish(kind, n, n) {
+                    Some(guard) => Some(guard),
+                    None => { self.settling = Some(pending); return self.redraw_dirty_stamp_display(view); }
+                },
+                None => None,
+            };
+            let max_units = guard.as_ref().map_or(1, frame_pace::FinishGuard::units);
             let mut encoder = submission::CommandEncoder::new(&self.device, &wgpu::CommandEncoderDescriptor { label: Some("healing settle") });
             self.telemetry.begin(&self.device, &self.queue, encoder.diagnostics(), self.metrics.submissions);
-            let stepped = if healing {
+            let (stepped, actual_units) = if healing {
                 let mut sources = self.retouch_sources();
                 let result = sources.step_heal(self, &mut encoder);
                 self.retouch = Some(sources);
                 match result {
                     Err(error) if error.is_preparation_pending()=>{self.settling=Some(pending);return Ok(());},
-                    result=>result?,
+                    result=>{ let s = result?; (s, usize::from(s)) }
                 }
             } else if stamp_merging {
-                let chunk_limit = if urgent {
-                    self.stamp.merging_window_cap().max(stamp::IDLE_MERGE_CHUNK_PAGES)
-                } else {
-                    stamp::IDLE_MERGE_CHUNK_PAGES
-                };
-                match self.step_stamp_merge_pages(&mut encoder, chunk_limit) {
-                    Ok(stepped) => stepped,
+                match self.step_stamp_merge_pages(&mut encoder, max_units) {
+                    Ok(step) => (step.stepped, step.pages),
                     Err(error) if error.is_preparation_pending() => {
-                        if urgent {
-                            self.stamp.set_merge_urgent();
-                        }
                         self.settling = Some(pending);
                         return self.redraw_dirty_stamp_display(view);
                     }
@@ -5118,8 +5126,8 @@ impl WgpuRasterizer {
                     }
                 }
             } else if let Some(capture) = &mut pending.capture {
-                self.step_native_capture_window(capture, &mut encoder, true, capture_batches)?
-            } else { false };
+                self.step_native_capture_window(capture, &mut encoder, true, max_units)?
+            } else { (false, 0) };
             self.telemetry.end(encoder.diagnostics());
             if !stepped {
                 self.settling = Some(pending);
@@ -5132,9 +5140,9 @@ impl WgpuRasterizer {
                 && !self.stamp.merge_pending()
                 && pending.capture.as_ref().is_none_or(|capture| capture.complete())
                 && pending.frame.stamp_publication.is_some();
-            let urgent_finish = !healing && urgent && self.can_finish_stamp_settlement(&pending, None);
-            if !urgent_finish {
-                self.hold_background(false, &encoder);
+            if let Some(mut guard) = guard && (actual_units > 0 || encoder.has_work()) {
+                guard.adjust(actual_units.max(1), actual_units > 0);
+                frame_pace::FramePace::attach_finish(guard, &encoder, earlier, web_time::Instant::now());
             }
             self.last_submission = Some(encoder.submit(&self.queue).ok_or_else(|| GpuRasterError::WaitFailed("GPU device service retired".into()))?);
             self.telemetry.submitted(&self.queue);
@@ -5142,9 +5150,8 @@ impl WgpuRasterizer {
                 self.flush_native_window(capture)?;
             }
             let ready_commit = ready_commit && pending.capture.as_ref().is_none_or(|capture| capture.outputs_empty());
-            let urgent_finish = urgent_finish && pending.capture.as_ref().is_none_or(|capture| capture.outputs_empty());
             self.reconcile_stamp_frame();
-            if urgent_finish || (!healing && self.can_finish_stamp_settlement(&pending, Some(view))) {
+            if !healing && self.can_finish_stamp_settlement(&pending, Some(view)) {
                 return self.finish_urgent_stamp_settlement(pending);
             }
             self.settling = Some(pending);
@@ -5162,10 +5169,7 @@ impl WgpuRasterizer {
                 self.redraw_dirty_stamp_display(view)?;
             }
         } else {
-            if !healing
-                && (urgent && self.can_finish_stamp_settlement(&pending, None)
-                    || self.can_finish_stamp_settlement(&pending, Some(view)))
-            {
+            if !healing && self.can_finish_stamp_settlement(&pending, Some(view)) {
                 return self.finish_urgent_stamp_settlement(pending);
             }
             self.settling = Some(pending);
@@ -5302,9 +5306,17 @@ impl WgpuRasterizer {
         if let Some(reservation) = self.wet_reservation.take() { self.commit_raster_working(reservation); }
         self.release_stamp_reservation();
         if (result.is_err() || self.metrics.submissions == submitted) && !had_settling && self.wash_work.is_none()
-            && let Some(pending) = self.settling.take() {
-                pending.disarm();
+            && let Some(pending) = self.settling.take()
+        {
+            if !result.as_ref().is_err_and(GpuRasterError::is_preparation_pending) {
+                let message = result.as_ref().err().map_or_else(
+                    || "Native raster frame was abandoned".into(),
+                    ToString::to_string,
+                );
+                pending.stop(&message);
             }
+            pending.disarm();
+        }
         self.release_original_room();
         self.end_frame_memory();
         self.fit_grants();
@@ -5382,6 +5394,10 @@ impl WgpuRasterizer {
         Ok(submission)
     }
     fn submit_frame_inner(&mut self, packet: FramePacket<'_>, settled_commit: Option<raster::native_edit::NativeFrame>, bypassed: bool, settling: bool, begun: web_time::Instant, frame_start: web_time::Instant) -> Result<(), GpuRasterError> {
+        let ends = |batch: &DabBatch| batch.kind == DabBatchKind::Persistent && is_stamp_batch(batch) && batch.stroke_end;
+        if packet.dab_batches.iter().position(ends).is_some_and(|end| packet.dab_batches[end + 1..].iter().any(|batch| batch.kind != DabBatchKind::Preview)) {
+            return Err(GpuRasterError::Invariant("a packet ends at its finished stamp stroke"));
+        }
         self.live_preserved_target = None;
         self.begin_wet(packet, settling);
         self.background_frame = false;
@@ -5995,11 +6011,13 @@ impl WgpuRasterizer {
                 self.run_wet(index, painting, frame_start, &mut encoder)?;
                 self.keep_stroke_start_pages(FramePacket { dab_batches: std::slice::from_ref(batch), ..packet }, &batch_tiles[index..=index], &mut encoder)?;
             }
-            if batch.kind == DabBatchKind::Preview || watercolor::simulated(batch) { continue; }
+            if batch.kind == DabBatchKind::Preview
+                || watercolor::simulated(batch)
+                || layer_masks::MaskRenderer::is_mask(packet.scene, batch.target)
+            {
+                continue;
+            }
             if let DabBatchKind::RasterOperation(op) = batch.kind {
-                if layer_masks::MaskRenderer::is_mask(packet.scene, batch.target) {
-                    continue;
-                }
                 let operation = &packet.scene.operations(batch.target).ok_or(GpuRasterError::MissingPaintLayer(batch.target))?[op as usize];
                 if committed_preview.contains(&(batch.target, op)) {
                     // Already present in the layer pages: no recapture/resample.
@@ -6249,7 +6267,9 @@ impl WgpuRasterizer {
             self.metrics.command_passes += encoder.pass_count();
             let publication=encoder.submission();
             self.hold_background(false,&encoder);
-            if self.live_edit_frame.is_some_and(|l| matches!(l.mode, layer_render::LiveEditFrameMode::Preview | layer_render::LiveEditFrameMode::Settle)) {
+            if self.settling.is_some()
+                || self.live_edit_frame.is_some_and(|l| matches!(l.mode, layer_render::LiveEditFrameMode::Preview | layer_render::LiveEditFrameMode::Settle))
+            {
                 self.frame_pace.submitted(&encoder, web_time::Instant::now(), paint_cells, paint_is_live);
             }
             self.last_submission = Some(self.submit_observed(encoder, begun, timed)?);
@@ -7661,13 +7681,12 @@ use layer_render::{DabBatchKind, DabStyle, FramePacket, ViewState};
         );
         let frame =
             |r: &mut WgpuRasterizer, document: &layer_core::Document, dabs: &[Dab], batches: &[DabBatch]| {
-                crate::test_support::submit_ready(r, FramePacket {
+                crate::test_support::submit_settled(r, FramePacket {
                     view: test_view(),
                     dabs,
                     dab_batches: batches,
                     ..packet(document.scene(), [128, 128])
-                })
-                .unwrap();
+                });
             };
         let preview = |r: &mut WgpuRasterizer, target| crate::source_thumbnails::tests::thumbnail(r, target);
         frame(&mut r, &document, &[dab], std::slice::from_ref(&batch));

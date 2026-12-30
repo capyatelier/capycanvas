@@ -46,10 +46,24 @@ fn stroke_of(layer: &Document, mut style: DabStyle, id: u64, dab: &layer_render:
     DabBatch { stroke_id: StrokeId(id), style, damage: dab.bounds(), ..batch(target(layer)) }
 }
 
+fn settle_pending(r: &mut WgpuRasterizer, view: layer_render::ViewState) {
+    let deadline = Instant::now() + DEADLINE;
+    while r.wash_work.is_none() && r.settling.is_some() {
+        assert!(Instant::now() < deadline, "pending frame must settle: {:?}", r.outstanding_terms());
+        r.poll_pending(view).unwrap();
+        crate::test_support::complete(r);
+    }
+}
+
+fn submit_pending(r: &mut WgpuRasterizer, frame: FramePacket<'_>) {
+    submit_ready(r, frame).unwrap();
+    settle_pending(r, frame.view);
+}
+
 fn draw_in(r: &mut WgpuRasterizer, layer: &mut Document, extent: [u32; 2], style: DabStyle, id: u64, dab: layer_render::Dab, pen_up: bool) {
     let stroke = stroke_of(layer, style, id, &dab);
     if pen_up { paint_mut(layer).raster = RasterRevision::pending(); }
-    submit_ready(r, FramePacket { dabs: &[dab], dab_batches: &[stroke], ..packet(layer.scene(), extent) }).unwrap();
+    submit_pending(r, FramePacket { dabs: &[dab], dab_batches: &[stroke], ..packet(layer.scene(), extent) });
 }
 
 fn draw(r: &mut WgpuRasterizer, layer: &mut Document, style: DabStyle, id: u64, dab: layer_render::Dab, pen_up: bool) {
@@ -61,11 +75,11 @@ fn held_mark(r: &mut WgpuRasterizer, layer: &Document, extent: [u32; 2], dab: la
     dabs[0].previous_contact[0] = 0.;
     for contact in &mut dabs[1..] { contact.previous_contact[1] = dab.contact[0]; }
     stroke.dab_count = dabs.len() as u32;
-    submit_ready(r, FramePacket { dabs: &dabs, dab_batches: &[stroke], commit_rasters, ..packet(layer.scene(), extent) }).unwrap();
+    submit_pending(r, FramePacket { dabs: &dabs, dab_batches: &[stroke], commit_rasters, ..packet(layer.scene(), extent) });
 }
 
 fn idle_in(r: &mut WgpuRasterizer, layer: &Document, extent: [u32; 2]) {
-    submit_ready(r, FramePacket { composite_all: false, ..packet(layer.scene(), extent) }).unwrap();
+    submit_pending(r, FramePacket { composite_all: false, ..packet(layer.scene(), extent) });
 }
 
 fn idle(r: &mut WgpuRasterizer, layer: &Document) { idle_in(r, layer, EXTENT); }
@@ -1052,7 +1066,7 @@ fn a_frozen_wash_reports_quiet_and_drops_after_its_capture_and_a_thawed_one_is_k
     let thaw = ink([300., 200.], 30., [0.2, 0.8, 0.3, 1.]);
     let stroke = stroke_of(&layer, drying(), 3, &thaw);
     paint_mut(&mut layer).raster = RasterRevision::pending();
-    submit_ready(&mut r, FramePacket { dabs: &[thaw], dab_batches: &[stroke], ..packet(layer.scene(), EXTENT) }).unwrap();
+    submit_pending(&mut r, FramePacket { dabs: &[thaw], dab_batches: &[stroke], ..packet(layer.scene(), EXTENT) });
     backed(&layer);
     std::thread::sleep(Duration::from_millis(20));
     idle(&mut r, &layer);
@@ -1086,8 +1100,8 @@ fn a_dry_stroke_is_the_base_of_a_wash_painted_after_it_in_the_same_packet() {
     let mut r = pinned_renderer(Default::default()).unwrap();
     let layer = paint_document(EXTENT, "dry then wash");
     let (wet, red) = (blue([200., 200.], 60.), ink([230., 200.], 12., [1., 0., 0., 1.]));
-    let batches = [stroke_of(&layer, dry(), 1, &red), DabBatch { first_dab: 1, ..stroke_of(&layer, wash(), 2, &wet) }];
-    submit_ready(&mut r, FramePacket { dabs: &[red, wet], dab_batches: &batches, ..packet(layer.scene(), EXTENT) }).unwrap();
+    submit_pending(&mut r, FramePacket { dabs: &[red], dab_batches: &[stroke_of(&layer, dry(), 1, &red)], ..packet(layer.scene(), EXTENT) });
+    submit_ready(&mut r, FramePacket { dabs: &[wet], dab_batches: &[stroke_of(&layer, wash(), 2, &wet)], ..packet(layer.scene(), EXTENT) }).unwrap();
     let pixel = at(&live_pixels(&r, target(&layer), [0, 0]), [230, 200]);
     assert!(pixel[3] > 0.99 && pixel[0] > 0.05, "the wash takes the Dry stroke as its base: {pixel:?}");
 }
@@ -4420,7 +4434,7 @@ fn native_wet_history_restore_with_a_first_dab_matches_a_separate_restore_and_da
     let steps = r.wet.target(target).unwrap().layer.steps();
     paint_mut(&mut doc).raster = RasterRevision::pending();
     r.wet.timeline_mut().stop();
-    submit_ready(&mut r, FramePacket { dabs: &[contact], dab_batches: std::slice::from_ref(&new_stroke), ..packet(doc.scene(), extent) }).unwrap();
+    submit_pending(&mut r, FramePacket { dabs: &[contact], dab_batches: std::slice::from_ref(&new_stroke), ..packet(doc.scene(), extent) });
     assert_eq!(r.wet.target(target).unwrap().layer.steps(), steps);
     backed(&doc);
     let separate = history_fields(&r, target);
@@ -4430,7 +4444,7 @@ fn native_wet_history_restore_with_a_first_dab_matches_a_separate_restore_and_da
     let combined = RasterRevision::pending();
     paint_mut(&mut doc).raster = combined.clone();
     r.wet.timeline_mut().stop();
-    submit_ready(&mut r, FramePacket { dabs: &[contact], dab_batches: &[new_stroke], restore_rasters: &restored, ..packet(doc.scene(), extent) }).unwrap();
+    submit_pending(&mut r, FramePacket { dabs: &[contact], dab_batches: &[new_stroke], restore_rasters: &restored, ..packet(doc.scene(), extent) });
     assert_eq!(r.wet.target(target).unwrap().layer.steps(), steps);
     let receipts = r.wet_status().restores.unwrap();
     assert_eq!(receipts.len(), 1);
@@ -4571,14 +4585,20 @@ fn a_settlement_after_the_paint_is_shown_keeps_the_shown_image() {
 
 #[test]
 fn a_held_step_publishes_its_paint_on_the_composite_that_shows_it() {
-    let (mut r, layer) = shown_stroke();
-    let contact = blue([200., 128.], 24.);
-    r.set_ink(ink_at(200, true, None));
-    held_mark(&mut r, &layer, EXTENT, contact, DabBatch { stroke_start: false, ..stroke_of(&layer, dry(), 1, &contact) }, false);
-    assert_eq!(r.take_composed_ink(), ink_at(100, false, None), "a step that is not composited shows nothing yet");
-    r.set_ink(ink_at(200, false, Some(StrokeId(1))));
-    held_mark(&mut r, &layer, EXTENT, contact, DabBatch { stroke_start: false, ..stroke_of(&layer, dry(), 1, &contact) }, true);
-    assert_eq!(r.take_composed_ink(), ink_at(200, true, Some(StrokeId(1))));
+    use crate::frame_pace::FinishKind;
+    for inline in [true, false] {
+        let (mut r, layer) = shown_stroke();
+        for kind in [FinishKind::StampMerge, FinishKind::NativeCapture] { r.frame_pace.pin_finish_cost(kind, if inline { 0.001 } else { 1000. }); }
+        let contact = blue([200., 128.], 24.);
+        r.set_ink(ink_at(200, true, None));
+        held_mark(&mut r, &layer, EXTENT, contact, DabBatch { stroke_start: false, ..stroke_of(&layer, dry(), 1, &contact) }, false);
+        assert_eq!(r.take_composed_ink(), ink_at(100, false, None), "a step that is not composited shows nothing yet");
+        r.set_ink(ink_at(200, false, Some(StrokeId(1))));
+        held_mark(&mut r, &layer, EXTENT, contact, DabBatch { stroke_start: false, ..stroke_of(&layer, dry(), 1, &contact) }, true);
+        assert_eq!(r.take_composed_ink(), ink_at(200, true, inline.then_some(StrokeId(1))));
+        crate::test_support::finish_pending(&mut r, packet(layer.scene(), EXTENT).view).unwrap();
+        assert_eq!(r.take_settled_final(), (!inline).then_some(StrokeId(1)), "a stroke that finishes in steps settles after its last one");
+    }
 }
 
 #[test]
@@ -5074,7 +5094,7 @@ fn coarse_packed_batch_slot_reuse_full_first_bake_preserves_underpaint_outside_w
         damage: bg_dabs[0].bounds().union(bg_dabs[1].bounds()),
         ..stroke_of(&doc, dry(), 1, &bg_dabs[0])
     };
-    submit_ready(&mut r, FramePacket { dabs: &bg_dabs, dab_batches: &[bg_batch], ..packet(doc.scene(), extent) }).unwrap();
+    submit_pending(&mut r, FramePacket { dabs: &bg_dabs, dab_batches: &[bg_batch], ..packet(doc.scene(), extent) });
     let baseline = live_pixels(&r, tgt, [0, 0]);
     let expected_cyan = at(&baseline, [250, 48]);
     assert!(expected_cyan[2] > 0.7 && expected_cyan[0] < 0.25, "underpaint is cyan: {expected_cyan:?}");
@@ -5308,7 +5328,7 @@ fn close_a_refused_wash(lift_in_its_own_frame: bool) {
     let refused = submit_ready(&mut r, FramePacket { dabs: &dabs, dab_batches: &batches[..shown], ..packet(layer.scene(), extent) });
     if lift_in_its_own_frame { batches.remove(0); }
     assert!(matches!(refused, Err(crate::GpuRasterError::StrokeMemory)), "the unsubmitted lift needs room for new wash tiles: {refused:?}");
-    let refusal = r.drawn.refusal(stroke);
+    let refusal = r.take_refused_stroke().unwrap();
     assert_eq!(refusal, layer_render::Refusal { stroke, drawn: 1, hits: 0 });
     assert!(layer_render::withdraw_stroke(&mut batches, &mut dabs, refusal.stroke, refusal.drawn != 0));
     assert!(dabs.is_empty() && batches.len() == 1 && batches[0].stroke_end && batches[0].dab_count == 0);

@@ -77,7 +77,7 @@ fn submit(
     batches: &[DabBatch],
     reset: bool,
 ) {
-    crate::test_support::submit_ready(r, FramePacket { dabs, dab_batches: batches, reset_layers: reset, ..packet(scene, [128, 128]) })
+    crate::test_support::submit_committed(r, FramePacket { dabs, dab_batches: batches, reset_layers: reset, ..packet(scene, [128, 128]) })
     .unwrap();
 }
 fn pixel(r: &mut WgpuRasterizer, x: usize, y: usize) -> [u8; 4] {
@@ -513,16 +513,21 @@ fn clipping_stack_keeps_soft_base_alpha_and_group_opacity_once() {
     let root = document.composition().result;
     let stack = RecordChange::replace(&document.artwork.stacks, root, Some(Stack { entries: vec![b, a, base] })).unwrap();
     document.apply(layer_core::Edit::Stack(stack)).unwrap();
-    let mut batches = vec![batch(base_target), batch(a_target), batch(b_target)];
-    for (i, b) in batches.iter_mut().enumerate() {
-        b.first_dab = i as u32;
-    }
+    let batches = [batch(base_target), batch(a_target), batch(b_target)];
     let dabs = [
         dab([1., 0., 0., 0.4]),
         dab([0., 1., 0., 1.]),
         dab([0., 0., 1., 1.]),
     ];
-    submit(&mut r, document.scene(), &dabs, &batches, true);
+    for (i, (dab, batch)) in dabs.iter().zip(&batches).enumerate() {
+        submit(
+            &mut r,
+            document.scene(),
+            std::slice::from_ref(dab),
+            std::slice::from_ref(batch),
+            i == 0,
+        );
+    }
     assert_eq!(pixel(&mut r, 64, 64), [0, 0, 255, 102]); // export is straight-alpha sRGB
     let children = RecordChange::insert(&document.artwork.stacks, Stack { entries: vec![b, a, base] });
     let mut group = Occurrence::new(OccurrenceContent::Stack(children.handle), "group");

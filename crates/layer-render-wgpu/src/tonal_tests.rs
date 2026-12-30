@@ -606,7 +606,7 @@ fn tonal_sdr_native_painted_source_and_composite() {
         min: Point::default(),
         max: Point { x: 512., y: 512. },
     };
-    crate::test_support::submit_ready(&mut r, FramePacket {
+    crate::test_support::submit_committed(&mut r, FramePacket {
         view: view(),
         dabs: &[ink],
         dab_batches: &[stroke],

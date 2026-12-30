@@ -1213,15 +1213,12 @@ fn deferred_window_color_preparation_preserves_the_submitted_dab() {
     assert!(r.source_tiles.borrow().prepared_view(&photo.source, [0; 2]).is_some());
     assert_eq!(r.source_tiles.borrow().non_slot_bytes(), crate::native_tiles::transfer::TABLE_BYTES,
         "only the working-space sRGB table is allocated");
-    crate::test_support::submit_ready(&mut r, frame).unwrap();
-    complete(&r);
+    crate::test_support::submit_settled(&mut r, frame);
     let page = r.paint_layers.iter().find(|layer| layer.id == SourceTarget::Paint(paint)).unwrap()
         .pages.iter().find(|page| page.coordinate == [0; 2]).unwrap();
     let expected = r.raster_version_for(doc.scene(), SourceTarget::Paint(paint), layer_core::raster::RasterPlane::Color, page.coordinate).unwrap();
     let ink = crate::test_support::float_pixels(&r, &page.active().read(expected, None).unwrap().value().texture);
     assert_eq!(ink[128 * 256 + 128], [1., 0., 0., 1.]);
-    let idle = FramePacket { dabs: &[], dab_batches: &[], composite_all: false, ..frame };
-    crate::test_support::submit_settled(&mut r, idle);
     let output = r.readback_srgb_rgba8().unwrap();
     assert_eq!(&output[(128 * 256 + 128) * 4..(128 * 256 + 128) * 4 + 4], &[255, 0, 0, 255]);
 }

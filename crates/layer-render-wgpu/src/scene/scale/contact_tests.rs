@@ -132,12 +132,13 @@ fn a_wet_stroke_ending_in_a_batch_off_its_layer_keeps_its_pages_when_the_next_pr
     for r in [&mut r,&mut twin] {crate::test_support::submit_settled(r,frame);}
     let wash=|x:f32,y:f32|layer_render::Dab {radii:[60.;2],material:[0.5,0.8,1.,0.8],..stroke_dab(x,y)};
     let dabs=[wash(128.,128.),wash(-4000.,-4000.),wash(900.,900.)];
-    let batch=|kind,index:usize|layer_render::DabBatch {kind,first_dab:index as u32,stroke_start:index==0,
+    let batch=|kind,index:usize,stroke_end|layer_render::DabBatch {kind,first_dab:index as u32,stroke_start:index==0,stroke_end,
         ..crate::test_support::dab_batch(target,style.clone(),dabs[index].bounds())};
-    let persistent=[batch(layer_render::DabBatchKind::Persistent,0),batch(layer_render::DabBatchKind::Persistent,1)];
+    let persistent=[batch(layer_render::DabBatchKind::Persistent,0,false),batch(layer_render::DabBatchKind::Persistent,1,true)];
     crate::test_support::submit_ready(&mut r,FramePacket {dabs:&dabs,dab_batches:&persistent,time_seconds:0.01,..frame}).unwrap();
-    crate::test_support::submit_ready(&mut twin,FramePacket {dabs:&dabs,dab_batches:&persistent[..1],time_seconds:0.01,..frame}).unwrap();
-    let preview=[batch(layer_render::DabBatchKind::Preview,2)];
+    let single=[batch(layer_render::DabBatchKind::Persistent,0,true)];
+    crate::test_support::submit_ready(&mut twin,FramePacket {dabs:&dabs,dab_batches:&single,time_seconds:0.01,..frame}).unwrap();
+    let preview=[batch(layer_render::DabBatchKind::Preview,2,true)];
     for r in [&mut r,&mut twin] {
         crate::test_support::submit_ready(r,FramePacket {dabs:&dabs,dab_batches:&preview,time_seconds:0.02,..frame}).expect("the next preview keeps the committed pages");
         crate::test_support::submit_settled(r,FramePacket {time_seconds:0.03,..frame});

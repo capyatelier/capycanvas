@@ -2971,7 +2971,6 @@ pub trait CanvasRenderer {
     fn set_ink(&mut self, _ink: InkFrame) {}
     fn take_live_edit_outcome(&mut self) -> Option<LiveEditOutcome> { None }
     fn has_live_edit_outcomes(&self) -> bool { false }
-    fn expedite_pending_merge(&mut self) {}
     fn cancel_active_stamp(&mut self, _target: SourceTarget, _stroke_id: StrokeId) {}
     fn next_frame(&self) -> FrameDemand { FrameDemand::Wait }
     fn waits_for_frame_slot(&self) -> bool { false }

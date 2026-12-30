@@ -120,11 +120,6 @@ impl CanvasRenderer for AttachedRenderer {
     fn has_live_edit_outcomes(&self) -> bool {
         self.0.as_ref().is_some_and(|gpu| gpu.has_live_edit_outcomes())
     }
-    fn expedite_pending_merge(&mut self) {
-        if let Some(gpu) = self.0.as_mut() {
-            gpu.expedite_pending_merge();
-        }
-    }
     fn cancel_active_stamp(&mut self, target: layer_core::authored::SourceTarget, stroke_id: layer_core::StrokeId) {
         if let Some(gpu) = self.0.as_mut() {
             gpu.cancel_active_stamp(target, stroke_id);

@@ -1986,7 +1986,7 @@ mod tests {
         let style=crate::tests::test_style(BrushExecution::Dry);
         let seed_batch=crate::test_support::dab_batch(target,style.clone(),seed.bounds());
         let frame=crate::test_support::packet(document.scene(),extent);
-        crate::test_support::submit_ready(&mut r,FramePacket {dabs:&[seed],dab_batches:&[seed_batch],..frame}).unwrap();
+        crate::test_support::submit_settled(&mut r,FramePacket {dabs:&[seed],dab_batches:&[seed_batch],..frame});
         assert!(r.paint_layers.iter().find(|layer|layer.id==target).unwrap().pages.iter().any(|page|page.coordinate==[1,0]));
         let dab=crate::tests::test_dab([64.,64.],[1.,0.,0.,1.],1.);
         let batch=crate::test_support::dab_batch(target,style,dab.bounds());

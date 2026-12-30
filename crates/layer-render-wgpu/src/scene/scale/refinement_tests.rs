@@ -111,10 +111,16 @@ fn strokes_and_replays_repair_only_touched_pages() {
                 drain(&mut engine, false);
             }
             assert_eq!(engine.metrics().committed_strokes, stroke as u64 + 1);
+            let work = engine.backend().metrics.composited_pixels;
+            let deadline = std::time::Instant::now() + READBACK_TIMEOUT;
+            while engine.backend().has_pending_submission() {
+                engine.render_frame().unwrap();
+                engine.backend_mut().wait_idle().unwrap();
+                assert!(std::time::Instant::now() < deadline);
+            }
             let backing = paint_at(engine.document(),0).raster.wait_data().unwrap();
             let pages = backing.tiles.len() as u64;
             assert!(pages > 0 && pages < 10, "sparse stroke: {pages} pages");
-            let work = engine.backend().metrics.composited_pixels;
             drain(&mut engine, true);
             assert!(engine.backend().metrics.composited_pixels - work <= pages * u64::from(PAGE_SIZE).pow(2),
                 "native publication must not expand exact repair beyond {pages} touched pages: {} pixels",
@@ -609,6 +615,7 @@ fn settled_composition_reuses_every_zoom_and_refines_only_changed_pages() {
     let work = r.metrics.composited_pixels;
     crate::test_support::submit_ready(&mut r, FramePacket { dabs: std::slice::from_ref(&dab), dab_batches: std::slice::from_ref(&batch), ..frame }).unwrap();
     let drawn=r.metrics.composited_pixels-work;
+    crate::test_support::finish_pending(&mut r, frame.view).unwrap();
     exact = WgpuRasterizer::new_native_headless(doc.composition().color).unwrap();
     exact.test.reference = true;
     submit_published(&mut exact, frame);
@@ -646,7 +653,7 @@ fn settled_composition_reuses_every_zoom_and_refines_only_changed_pages() {
     let view = frame.view;
     doc.apply(layer_core::Edit::SetRaster { target, revision: layer_core::raster::RasterRevision::pending() }).unwrap();
     frame = FramePacket { view, composite_all: false, ..packet(doc.scene(), extent) };
-    crate::test_support::submit_ready(&mut r, FramePacket { dabs: std::slice::from_ref(&dab), dab_batches: std::slice::from_ref(&batch), ..frame }).unwrap();
+    crate::test_support::submit_committed(&mut r, FramePacket { dabs: std::slice::from_ref(&dab), dab_batches: std::slice::from_ref(&batch), ..frame }).unwrap();
     exact = WgpuRasterizer::new_native_headless(doc.composition().color).unwrap();
     exact.test.reference = true;
     submit_published(&mut exact, frame);
@@ -973,7 +980,7 @@ fn a_contact_on_published_clipped_paint_composes_only_the_cell_under_it() {
         let mut batch = dab_batch(target, crate::layer_tests::preset_style(DefaultBrushPreset::GPen), dab.bounds());
         batch.stroke_id = layer_core::StrokeId(contact as u64 + 1);
         r.metrics.frame_composited_pages.clear();
-        crate::test_support::submit_ready(&mut r, FramePacket { dabs: std::slice::from_ref(&dab), dab_batches: std::slice::from_ref(&batch), ..frame(&doc) }).unwrap();
+        crate::test_support::submit_committed(&mut r, FramePacket { dabs: std::slice::from_ref(&dab), dab_batches: std::slice::from_ref(&batch), ..frame(&doc) }).unwrap();
         let cell = pages::bounds([contact as u32; 2], 2, [2048; 2]);
         let composed = &r.metrics.frame_composited_pages;
         assert!(contact == 0 || !composed.is_empty() && composed.iter().all(|(level, page)| *level == 2 && page_rect(*page).intersect(cell) == page_rect(*page)),

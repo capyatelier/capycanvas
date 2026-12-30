@@ -25,11 +25,19 @@ pub(crate) fn settle(engine: &mut CanvasEngine<WgpuRasterizer>) {
 
 pub(crate) fn ready_brush(engine: &mut CanvasEngine<WgpuRasterizer>, brush: &BrushSnapshot) {
     let document = engine.document().clone();
+    let had_startup = engine.backend().startup.is_some();
+    if !had_startup {
+        let compilation = engine.backend().compilation.clone();
+        engine.backend_mut().startup = Some(crate::startup::Startup::new(compilation).unwrap());
+    }
     engine.backend_mut().prepare_startup(&document, brush, false).unwrap();
     wait_until("the brush must be ready before pen-down", || {
         engine.backend().drive_shader_compilation();
         if engine.backend_mut().poll_startup().unwrap().brush_ready { Ok(()) } else { Err("compiling") }
     });
+    if !had_startup {
+        engine.backend_mut().startup = None;
+    }
 }
 
 pub(crate) fn tiles(engine: &CanvasEngine<WgpuRasterizer>) -> BTreeMap<TileKey, Vec<u8>> {
@@ -967,7 +975,6 @@ fn waiting_pen_up_paintbrush_keeps_end_dab_visible_with_frame_in_flight() {
         fn set_scene_preview_active(&mut self, active: bool) { self.inner.set_scene_preview_active(active); }
         fn set_shared_dabs(&mut self, dabs: Option<Arc<[layer_render::Dab]>>) { self.inner.set_shared_dabs(dabs); }
         fn set_ink(&mut self, ink: layer_render::InkFrame) { self.inner.set_ink(ink); }
-        fn expedite_pending_merge(&mut self) { self.inner.expedite_pending_merge(); }
         fn cancel_active_stamp(&mut self, target: layer_core::SourceTarget, stroke_id: layer_core::StrokeId) { self.inner.cancel_active_stamp(target, stroke_id); }
         fn next_frame(&self) -> FrameDemand { self.inner.next_frame() }
         fn waits_for_frame_slot(&self) -> bool { self.inner.waits_for_frame_slot() }

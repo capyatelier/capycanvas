@@ -26,7 +26,7 @@ fn displacement(preset: DefaultBrushPreset) -> [f32; 2] {
     let mut marker = dab([1., 0., 0., 1.]);
     marker.center = Point { x: MARKER[0], y: MARKER[1] };
     marker.radii = [5.; 2];
-    submit(&mut r, document.scene(), &[marker], &[batch(target(&document))], true);
+    crate::test_support::submit_settled(&mut r, FramePacket { dabs: &[marker], dab_batches: &[batch(target(&document))], reset_layers: true, ..packet(document.scene(), [128, 128]) });
     let before = marker_centroid(&mut r);
     let style = preset_style(preset);
     assert_eq!(style.execution, BrushExecution::Liquify);
@@ -82,7 +82,7 @@ fn committed_frame(style: &DabStyle, radius: f32, batches: usize) -> (crate::tes
     let full = layer_core::Rect::from_extent(packet.document_extent);
     let frame = |dabs, batches| FramePacket { dabs, dab_batches: batches, commit_rasters: false, ..packet };
     let paint = crate::test_support::dab_batch(layer, crate::tests::test_style(BrushExecution::Dry), full);
-    crate::test_support::submit_ready(r, FramePacket { reset_layers: true, ..frame(std::slice::from_ref(&base), std::slice::from_ref(&paint)) }).unwrap();
+    crate::test_support::submit_settled(r, FramePacket { reset_layers: true, dabs: std::slice::from_ref(&base), dab_batches: std::slice::from_ref(&paint), ..packet });
     let contacts: Vec<_> = (0..batches).map(|i| {
         let mut contact = dab([0.9, 0.2, 0.1, 1.]);
         contact.center = Point { x: 400. + 6. * i as f32, y: 400. };
@@ -141,7 +141,7 @@ fn liquify_crystals_matches_integer_hash_and_zero_influence_preserves_pixels() {
     let mut marker = dab([0.7, 0.2, 0.9, 1.]);
     marker.center = Point { x: 80., y: 64. };
     marker.radii = [8.; 2];
-    submit(&mut r, document.scene(), &[marker], &[batch(target(&document))], true);
+    crate::test_support::submit_settled(&mut r, FramePacket { dabs: &[marker], dab_batches: &[batch(target(&document))], reset_layers: true, ..packet(document.scene(), [128, 128]) });
     let before = r.readback_srgb_rgba8().unwrap();
     let style = preset_style(DefaultBrushPreset::LiquifyCrystals);
     let distortion = style.deform.distortion;
@@ -219,7 +219,7 @@ fn liquify_composes_fractional_pushes_before_reconstructing_color() {
         let mut marker = dab([0.7, 0.2, 0.9, 1.]);
         marker.center = Point { x: 80., y: 64. };
         marker.radii = [5.; 2];
-        submit(&mut r, document.scene(), &[marker], &[batch(target(&document))], true);
+        crate::test_support::submit_settled(&mut r, FramePacket { dabs: &[marker], dab_batches: &[batch(target(&document))], reset_layers: true, ..packet(document.scene(), [128, 128]) });
         let mut deform = dab([0.; 4]);
         deform.material[3] = 1.;
         deform.motion = [1. / steps as f32, 0.];
@@ -250,7 +250,7 @@ fn published_liquify(r: &mut WgpuRasterizer, document: &mut Document, mut style:
     let mut contact = crate::test_support::dab_batch(target(document), style, batch(target(document)).damage);
     contact.stroke_id = StrokeId(id);
     contact.dab_count = dabs.len() as u32;
-    submit(r, document.scene(), dabs, &[contact], false);
+    crate::test_support::submit_settled(r, FramePacket { dabs, dab_batches: &[contact], ..packet(document.scene(), [128, 128]) });
     assert!(paint(document).raster.liquify().is_some(), "completed stroke publishes its field");
 }
 
@@ -304,8 +304,8 @@ fn liquify_undo_then_new_stroke_uses_the_restored_field_and_pixels() {
             published_liquify(&mut r,&mut document,style.clone(),&[contact],41);
             assert_ne!(r.readback_srgb_rgba8().unwrap(),restored_pixels,"the undone stroke must change pixels");
             paint_mut(&mut document).raster=restored_revision.clone();
-            crate::test_support::submit_ready(&mut r, FramePacket{restore_rasters:&[(target(&document),restored_revision)],
-                ..packet(document.scene(),[128;2])}).unwrap();
+            crate::test_support::submit_settled(&mut r, FramePacket{restore_rasters:&[(target(&document),restored_revision)],
+                ..packet(document.scene(),[128;2])});
             assert_eq!(r.readback_srgb_rgba8().unwrap(),restored_pixels,"Undo restores the prior pixels");
         }
         contact.motion=[-0.4,0.];
