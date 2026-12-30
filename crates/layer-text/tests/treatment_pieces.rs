@@ -2529,3 +2529,401 @@ fn fault4_own_piece_gradient_follows_piece_transform() {
     let bad_out = composer.compose(&ComposeInput::new(Arc::new(bad_story), Arc::new(Frame::point())), &fonts, &mut Work::default());
     assert!(matches!(bad_out, Outcome::Failed(ComposeError::AdmissionExceeded(_))), "unrepresentable V27 bake must fail atomically: {bad_out:?}");
 }
+
+fn semicircle_frame(flags: u8) -> Frame {
+    let anchors: Vec<Anchor> = (0..=48)
+        .map(|i| {
+            let t = std::f64::consts::PI * (1.0 - i as f64 / 48.0);
+            Anchor::corner([200.0 + 200.0 * t.cos(), 200.0 - 200.0 * t.sin()])
+        })
+        .collect();
+    let mut f = Frame::path(Arc::new(PathGeometry::new(vec![Subpath::new(&anchors, false)]).unwrap()));
+    if flags != 0 {
+        f.path_flags = Some(flags);
+    }
+    f
+}
+
+fn straight_path_frame(from: [f64; 2], to: [f64; 2], flags: u8) -> Frame {
+    let mut f = Frame::path(Arc::new(
+        PathGeometry::new(vec![Subpath::new(&[Anchor::corner(from), Anchor::corner(to)], false)]).unwrap(),
+    ));
+    if flags != 0 {
+        f.path_flags = Some(flags);
+    }
+    f
+}
+
+fn angle_diff_deg(a: f64, b: f64) -> f64 {
+    let mut d = (a - b) % 360.0;
+    if d > 180.0 { d -= 360.0; }
+    if d < -180.0 { d += 360.0; }
+    d.abs()
+}
+
+#[test]
+fn a_line_on_a_path_points_along_its_first_letter() {
+    let corner = [[0.0, 0.0], [10.0, 0.0], [10.0, 300.0]].map(Anchor::corner);
+    let bent = Frame::path(Arc::new(PathGeometry::new(vec![Subpath::new(&corner, false)]).unwrap()));
+    let mut digits = plain("12", "Noto Sans CJK JP", "ja", |_| {}, WritingMode::VerticalRl);
+    digits.spans = [Span { mark: 1, range: TextRange::new(0, 2), body: SpanBody::Upright(UprightSpan { mode: UprightMode::Combine }) }].into();
+    digits.next_mark = Some(2);
+    let round = plain("AB", "Adwaita Sans", "en", |_| {}, WritingMode::HorizontalTb);
+    for (story, frame) in [(digits, bent), (round, semicircle_frame(0))] {
+        let made = compose_with(&mut Composer::new(), &story, &frame, &shipped_fonts());
+        let first = &made.result.clusters[0];
+        let length = first.advance[0].hypot(first.advance[1]);
+        let tangent = made.result.fragments[0].tangent;
+        assert!((0..2).all(|axis| (tangent[axis] - first.advance[axis] / length).abs() < 1e-9), "{}: {tangent:?}", story.text);
+        assert_eq!(made.edit_map.lines[0].tangent, tangent);
+        VectorObject::default().with_text(&story, &frame, &made.result, &[], Affine64::default()).unwrap();
+    }
+}
+
+#[test]
+fn the_caret_between_combined_digits_stays_between_them_when_letters_are_spaced() {
+    for tracking in [0.0, 1.0] {
+        let mut digits = plain("12A", "Noto Sans CJK JP", "ja", |c| c.tracking = Some(Length::em(tracking)), WritingMode::VerticalRl);
+        digits.paragraphs[0].upright_numbers = Some((2, false));
+        let readings = ["一一一", "二二二", "三"].map(|text| ReadingPair { base_len: 1, text: Arc::from(text) });
+        for layout in [ReadingLayout::Apart, ReadingLayout::Together] {
+            let story = digits.set_reading_range(0, 3, &readings, layout).unwrap();
+            for (place, frame) in [
+                ("straight", Frame::point()),
+                ("on a path", straight_path_frame([0.0, 0.0], [0.0, 500.0], 0)),
+                ("on a curve", semicircle_frame(0)),
+                ("on a curve, reversed", semicircle_frame(1)),
+            ] {
+                let made = compose_with(&mut Composer::new(), &story, &frame, &shipped_fonts());
+                let cell = &made.result.clusters[0];
+                let inner = cell.stops[1].caret;
+                let along = (0..2).map(|axis| (inner[axis] - cell.origin[axis]) * cell.advance[axis]).sum::<f64>() / cell.advance[0].hypot(cell.advance[1]);
+                assert!((along - 60.0).abs() < 1e-6, "{layout:?} {place}, {tracking} em: inner stop at {along}");
+            }
+        }
+    }
+}
+
+#[test]
+fn stage5_curved_readings_combined_digits_and_color_glyphs() {
+    let fonts = shipped_fonts();
+    let mut composer = Composer::new();
+
+    let h_reading = plain("東京新聞", "Noto Sans CJK JP", "ja", |c| c.size = Some(40.0), WritingMode::HorizontalTb)
+        .set_reading_range(
+            0,
+            12,
+            &[
+                ReadingPair { base_len: 3, text: Arc::from("とう") },
+                ReadingPair { base_len: 3, text: Arc::from("きょう") },
+                ReadingPair { base_len: 3, text: Arc::from("しん") },
+                ReadingPair { base_len: 3, text: Arc::from("ぶん") },
+            ],
+            ReadingLayout::Apart,
+        )
+        .unwrap();
+    let p_point = compose_with(&mut composer, &h_reading, &Frame::point(), &fonts);
+    let p_straight = compose_with(&mut composer, &h_reading, &straight_path_frame([0.0, 0.0], [500.0, 0.0], 0), &fonts);
+    let dy_pt = p_straight.result.fragments[0].origin[1] - p_point.result.fragments[0].origin[1];
+    assert_eq!(p_point.result.playback.instances.len(), p_straight.result.playback.instances.len());
+    for (a, b) in p_point.result.playback.instances.iter().zip(&p_straight.result.playback.instances) {
+        assert_eq!(a.glyph, b.glyph);
+        for k in 0..4 {
+            assert!((a.transform.0[k] - b.transform.0[k]).abs() < 1e-4, "straight path linear mismatch at {k}");
+        }
+        assert!((a.transform.0[4] - b.transform.0[4]).abs() < 1e-3);
+        assert!(((a.transform.0[5] + dy_pt) - b.transform.0[5]).abs() < 1e-3);
+    }
+
+    let p_rev_straight = compose_with(&mut composer, &h_reading, &straight_path_frame([0.0, 0.0], [500.0, 0.0], 1), &fonts);
+    for (_, _, inst) in aux_instances(&p_rev_straight) {
+        let ang = inst.transform.0[1].atan2(inst.transform.0[0]).to_degrees();
+        assert!(angle_diff_deg(ang, 180.0) < 0.5, "reversed straight path reading must turn 180 deg, got {ang}");
+    }
+
+    let h_group = plain("東京新聞", "Noto Sans CJK JP", "ja", |c| c.size = Some(40.0), WritingMode::HorizontalTb)
+        .set_reading_range(0, 12, &[ReadingPair { base_len: 12, text: Arc::from("とうきょうしんぶん") }], ReadingLayout::Apart)
+        .unwrap();
+    let h_together = plain("東京新聞", "Noto Sans CJK JP", "ja", |c| c.size = Some(40.0), WritingMode::HorizontalTb)
+        .set_reading_range(
+            0,
+            12,
+            &[
+                ReadingPair { base_len: 3, text: Arc::from("とう") },
+                ReadingPair { base_len: 3, text: Arc::from("きょう") },
+                ReadingPair { base_len: 3, text: Arc::from("しん") },
+                ReadingPair { base_len: 3, text: Arc::from("ぶん") },
+            ],
+            ReadingLayout::Together,
+        )
+        .unwrap();
+    for flags in [0u8, 1u8] {
+        let mut frame = semicircle_frame(flags);
+        let curve = layer_text::curve::frame_curve(&frame).unwrap();
+        for story in [&h_reading, &h_group, &h_together] {
+            let p = compose_with(&mut composer, story, &frame, &fonts);
+            let aux = aux_instances(&p);
+            assert_eq!(aux.len(), 9);
+            let mut seen_angles = Vec::new();
+            for (_, cl, inst) in &aux {
+                let g_ang = inst.transform.0[1].atan2(inst.transform.0[0]).to_degrees();
+                let c_ang = cl.advance[1].atan2(cl.advance[0]).to_degrees();
+                assert!(
+                    angle_diff_deg(g_ang, c_ang) < 0.5,
+                    "flags={flags}: reading glyph angle {g_ang} must match its own cell tangent {c_ang}"
+                );
+                let s0 = cl.stops.first().unwrap().caret;
+                let s1 = cl.stops.last().unwrap().caret;
+                let stop_ang = (s1[1] - s0[1]).atan2(s1[0] - s0[0]).to_degrees();
+                assert!(angle_diff_deg(stop_ang, c_ang) < 0.5, "reading stops must align with cell tangent");
+                seen_angles.push(g_ang);
+            }
+            let spread = angle_diff_deg(*seen_angles.first().unwrap(), *seen_angles.last().unwrap());
+            assert!(spread > 30.0, "flags={flags}: reading glyphs must turn along semicircle, got {seen_angles:?}");
+
+            if std::ptr::eq(story, &h_group) {
+                let mut cur = 0.0f64;
+                for (_, cl, inst) in &aux {
+                    let adv = cl.advance[0].hypot(cl.advance[1]);
+                    let s = cur + adv * 0.5;
+                    cur += adv;
+                    let sample = curve.sample(s);
+                    let expected = sample.tangent[1].atan2(sample.tangent[0]).to_degrees();
+                    let got = inst.transform.0[1].atan2(inst.transform.0[0]).to_degrees();
+                    assert!(
+                        angle_diff_deg(got, expected) < 1.5,
+                        "flags={flags} station={s:.1}: reading glyph angle {got:.2} vs path tangent {expected:.2}"
+                    );
+                }
+            }
+        }
+        frame.start = Some(Length::px(80.0));
+        let p_off = compose_with(&mut composer, &h_group, &frame, &fonts);
+        let aux_off = aux_instances(&p_off);
+        let mut cur = 0.0f64;
+        for (_, cl, inst) in &aux_off {
+            let adv = cl.advance[0].hypot(cl.advance[1]);
+            let sample = curve.sample(80.0 + cur + adv * 0.5);
+            cur += adv;
+            let expected = sample.tangent[1].atan2(sample.tangent[0]).to_degrees();
+            let got = inst.transform.0[1].atan2(inst.transform.0[0]).to_degrees();
+            assert!(angle_diff_deg(got, expected) < 1.5, "flags={flags} with F4=80: got {got:.2} vs {expected:.2}");
+        }
+    }
+
+    let mut v_comb = plain("東12京", "Noto Sans CJK JP", "ja", |c| c.size = Some(40.0), WritingMode::VerticalRl);
+    v_comb.paragraphs[0].upright_numbers = Some((2, true));
+    let p_v_pt = compose_with(&mut composer, &v_comb, &Frame::point(), &fonts);
+    let p_v_str = compose_with(&mut composer, &v_comb, &straight_path_frame([0.0, 0.0], [0.0, 500.0], 0), &fonts);
+    let dx_v = p_v_str.result.fragments[0].origin[0] - p_v_pt.result.fragments[0].origin[0];
+    for (a, b) in p_v_pt.result.playback.instances.iter().zip(&p_v_str.result.playback.instances) {
+        for k in 0..4 {
+            assert!((a.transform.0[k] - b.transform.0[k]).abs() < 1e-4);
+        }
+        assert!(((a.transform.0[4] + dx_v) - b.transform.0[4]).abs() < 1e-3);
+        assert!((a.transform.0[5] - b.transform.0[5]).abs() < 1e-3);
+    }
+
+    for flags in [0u8, 1u8] {
+        let frame = semicircle_frame(flags);
+        let p = compose_with(&mut composer, &v_comb, &frame, &fonts);
+        let comb_ci = p.result.clusters.iter().position(|c| c.source.base == TextRange::new(3, 2)).unwrap() as u64;
+        let comb_cl = &p.result.clusters[comb_ci as usize];
+        let tan_len = comb_cl.advance[0].hypot(comb_cl.advance[1]);
+        let [tx, ty] = [comb_cl.advance[0] / tan_len, comb_cl.advance[1] / tan_len];
+        let expected_ang = (-tx).atan2(ty).to_degrees();
+        let comb_insts: Vec<&ResultInstance> = p.result.playback.instances.iter().filter(|i| i.cluster == Some(comb_ci)).collect();
+        assert_eq!(comb_insts.len(), 2);
+        for inst in &comb_insts {
+            let got = inst.transform.0[1].atan2(inst.transform.0[0]).to_degrees();
+            assert!(
+                angle_diff_deg(got, expected_ang) < 1.0,
+                "flags={flags}: combined 12 glyph must rotate rigidly to {expected_ang:.2}, got {got:.2}"
+            );
+        }
+        assert_eq!(comb_cl.stops.len(), 3, "combined 12 must have start, internal and end stops");
+        let cell_mid = [
+            comb_cl.origin[0] + comb_cl.advance[0] * 0.5,
+            comb_cl.origin[1] + comb_cl.advance[1] * 0.5,
+        ];
+        let mid_stop = comb_cl.stops[1].caret;
+        let offset = [mid_stop[0] - cell_mid[0], mid_stop[1] - cell_mid[1]];
+        let along_tan = offset[0] * tx + offset[1] * ty;
+        assert!(along_tan.abs() < 1e-2, "flags={flags}: internal stop of curved combined 12 must rotate rigidly around midpoint, along_tan={along_tan}");
+    }
+
+    let colr_reading = plain("東", "Noto Sans CJK JP", "ja", |c| c.size = Some(40.0), WritingMode::HorizontalTb)
+        .set_reading_range(0, 3, &[ReadingPair { base_len: 3, text: Arc::from("😀") }], ReadingLayout::Apart)
+        .unwrap();
+    let p_colr = compose_with(&mut composer, &colr_reading, &Frame::point(), &fonts);
+    assert!(!aux_instances(&p_colr).is_empty(), "COLR emoji reading 😀 must emit color vector instances");
+    let p_colr_curved = compose_with(&mut composer, &colr_reading, &semicircle_frame(0), &fonts);
+    let colr_aux = aux_instances(&p_colr_curved);
+    assert!(!colr_aux.is_empty());
+    let colr_cl_ang = colr_aux[0].1.advance[1].atan2(colr_aux[0].1.advance[0]).to_degrees();
+    let colr_g_ang = colr_aux[0].2.transform.0[1].atan2(colr_aux[0].2.transform.0[0]).to_degrees();
+    assert!(angle_diff_deg(colr_g_ang, colr_cl_ang) < 1.0, "curved COLR emoji reading must turn with station tangent");
+
+    let mut bmp_story = Story::plain(
+        "東",
+        FontDescriptor::new(vec!["Noto Sans CJK JP".into()]),
+        CharStyle { face: 0, size: Some(40.0), language: Some("ja".into()), ..CharStyle::default() },
+        ParagraphStyle::default(),
+        WritingMode::HorizontalTb,
+    )
+    .unwrap();
+    bmp_story.fonts = vec![
+        FontDescriptor::new(vec!["Noto Sans CJK JP".into()]),
+        FontDescriptor::new(vec!["BitmapEmoji".into()]),
+    ]
+    .into();
+    bmp_story.chars = vec![
+        bmp_story.chars[0].clone(),
+        CharStyle { face: 1, size: Some(20.0), ..CharStyle::default() },
+    ]
+    .into();
+    bmp_story.spans = vec![Span {
+        mark: 1,
+        range: TextRange::new(0, 3),
+        body: SpanBody::Reading(ReadingSpan {
+            pairs: vec![ReadingPair { base_len: 3, text: Arc::from("😀") }].into(),
+            layout: Some(ReadingLayout::Apart),
+            style: Some(1),
+            side: None,
+            overhang: None,
+        }),
+    }]
+    .into();
+    bmp_story.next_mark = Some(2);
+    let p_bmp = compose_with(&mut composer, &bmp_story, &Frame::point(), &fonts);
+    let has_aux_image = p_bmp.result.playback.ink.iter().any(|d| matches!(
+        d,
+        ResultDraw::Image { cluster: Some(ci), .. } if p_bmp.result.clusters[*ci as usize].source.aux.is_some()
+    ));
+    assert!(has_aux_image, "bitmap emoji reading 😀 must emit R8 Image draw");
+    assert!(
+        p_bmp.result.playback.silhouette.iter().any(|c| matches!(c, CoverageRef::Image(_))),
+        "bitmap emoji reading 😀 must contribute image coverage to R9 silhouette"
+    );
+
+    let mut comb_emoji = plain("東😀1京", "Noto Sans CJK JP", "ja", |c| c.size = Some(40.0), WritingMode::VerticalRl);
+    comb_emoji.spans = vec![Span {
+        mark: 1,
+        range: TextRange::new(3, 5),
+        body: SpanBody::Upright(UprightSpan { mode: UprightMode::Combine }),
+    }]
+    .into();
+    comb_emoji.next_mark = Some(2);
+    let p_ce = compose_with(&mut composer, &comb_emoji, &Frame::point(), &fonts);
+    let ce_ci = p_ce.result.clusters.iter().position(|c| c.source.base == TextRange::new(3, 5)).unwrap() as u64;
+    let ce_inst_count = p_ce.result.playback.instances.iter().filter(|i| i.cluster == Some(ce_ci)).count();
+    assert!(ce_inst_count > 2, "COLR emoji 😀 inside combined cell must emit its color layers, got {ce_inst_count}");
+
+    let mut h_sym = plain("東京", "Noto Sans CJK JP", "ja", |c| c.size = Some(40.0), WritingMode::HorizontalTb)
+        .set_reading_range(0, 6, &[ReadingPair { base_len: 6, text: Arc::from("とうとう") }], ReadingLayout::Apart)
+        .unwrap();
+    h_sym.paragraphs[0].alignment = Some(TextAlign::Center);
+    let p_fwd = compose_with(&mut composer, &h_sym, &semicircle_frame(0), &fonts);
+    let p_rev = compose_with(&mut composer, &h_sym, &semicircle_frame(1), &fonts);
+    let aux_fwd = aux_instances(&p_fwd);
+    let aux_rev = aux_instances(&p_rev);
+    assert_eq!(aux_fwd.len(), aux_rev.len());
+    for (i, (_, _, a)) in aux_fwd.iter().enumerate() {
+        let (_, _, b) = aux_rev[aux_rev.len() - 1 - i];
+        let ang_a = a.transform.0[1].atan2(a.transform.0[0]).to_degrees();
+        let ang_b = b.transform.0[1].atan2(b.transform.0[0]).to_degrees();
+        assert!(
+            angle_diff_deg(ang_a + 180.0, ang_b) < 1.5,
+            "reversed semicircle must add 180 deg at same point {i}: fwd={ang_a:.2}, rev={ang_b:.2}"
+        );
+    }
+
+    let v_reading = plain("東京", "Noto Sans CJK JP", "ja", |c| c.size = Some(40.0), WritingMode::VerticalRl)
+        .set_reading_range(
+            0,
+            6,
+            &[
+                ReadingPair { base_len: 3, text: Arc::from("とう") },
+                ReadingPair { base_len: 3, text: Arc::from("きょう") },
+            ],
+            ReadingLayout::Apart,
+        )
+        .unwrap();
+    let p_vr_pt = compose_with(&mut composer, &v_reading, &Frame::point(), &fonts);
+    let p_vr_str = compose_with(&mut composer, &v_reading, &straight_path_frame([0.0, 0.0], [0.0, 500.0], 0), &fonts);
+    let dx_vr = p_vr_str.result.fragments[0].origin[0] - p_vr_pt.result.fragments[0].origin[0];
+    assert_eq!(p_vr_pt.result.playback.instances.len(), p_vr_str.result.playback.instances.len());
+    for (a, b) in p_vr_pt.result.playback.instances.iter().zip(&p_vr_str.result.playback.instances) {
+        for k in 0..4 { assert!((a.transform.0[k] - b.transform.0[k]).abs() < 1e-4); }
+        assert!(((a.transform.0[4] + dx_vr) - b.transform.0[4]).abs() < 1e-3);
+        assert!((a.transform.0[5] - b.transform.0[5]).abs() < 1e-3);
+    }
+    let p_vr_cur = compose_with(&mut composer, &v_reading, &semicircle_frame(0), &fonts);
+    for (_, cl, inst) in aux_instances(&p_vr_cur) {
+        let [tx, ty] = [cl.advance[0], cl.advance[1]];
+        let expected = (-tx).atan2(ty).to_degrees();
+        let got = inst.transform.0[1].atan2(inst.transform.0[0]).to_degrees();
+        assert!(angle_diff_deg(got, expected) < 1.0, "vertical curved reading glyph {got:.2} vs {expected:.2}");
+    }
+
+    for wm in [WritingMode::HorizontalTb, WritingMode::VerticalRl] {
+        let zh = plain("臺", "Noto Sans CJK JP", "zh-hant", |c| c.size = Some(40.0), wm)
+            .set_reading_range(0, 3, &[ReadingPair { base_len: 3, text: Arc::from("ㄊㄞˊ") }], ReadingLayout::Zhuyin)
+            .unwrap();
+        let end = if wm == WritingMode::HorizontalTb { [500.0, 0.0] } else { [0.0, 500.0] };
+        let p_z_pt = compose_with(&mut composer, &zh, &Frame::point(), &fonts);
+        let p_z_str = compose_with(&mut composer, &zh, &straight_path_frame([0.0, 0.0], end, 0), &fonts);
+        assert_eq!(p_z_pt.result.playback.instances.len(), p_z_str.result.playback.instances.len());
+        let d_off = [
+            p_z_str.result.fragments[0].origin[0] - p_z_pt.result.fragments[0].origin[0],
+            p_z_str.result.fragments[0].origin[1] - p_z_pt.result.fragments[0].origin[1],
+        ];
+        for (a, b) in p_z_pt.result.playback.instances.iter().zip(&p_z_str.result.playback.instances) {
+            for k in 0..4 { assert!((a.transform.0[k] - b.transform.0[k]).abs() < 1e-4); }
+            assert!(((a.transform.0[4] + d_off[0]) - b.transform.0[4]).abs() < 1e-3);
+            assert!(((a.transform.0[5] + d_off[1]) - b.transform.0[5]).abs() < 1e-3);
+        }
+    }
+
+    let colr_empty_c3 = plain("東", "Noto Sans CJK JP", "ja", |c| {
+        c.size = Some(40.0);
+        c.paint = Some(Arc::new(Style::new(vec![])));
+    }, WritingMode::HorizontalTb)
+        .set_reading_range(0, 3, &[ReadingPair { base_len: 3, text: Arc::from("😀") }], ReadingLayout::Apart)
+        .unwrap();
+    let p_colr_empty = compose_with(&mut composer, &colr_empty_c3, &Frame::point(), &fonts);
+    assert!(!aux_instances(&p_colr_empty).is_empty(), "COLR emoji reading must keep font colors with empty C3");
+
+    let mut comb_bmp = Story::plain(
+        "東😀1京",
+        FontDescriptor::new(vec!["Noto Sans CJK JP".into()]),
+        CharStyle { face: 0, size: Some(40.0), language: Some("ja".into()), ..CharStyle::default() },
+        ParagraphStyle::default(),
+        WritingMode::VerticalRl,
+    )
+    .unwrap();
+    comb_bmp.fonts = vec![
+        FontDescriptor::new(vec!["Noto Sans CJK JP".into()]),
+        FontDescriptor::new(vec!["BitmapEmoji".into()]),
+    ]
+    .into();
+    comb_bmp.chars = vec![
+        comb_bmp.chars[0].clone(),
+        CharStyle { face: 1, size: Some(40.0), ..CharStyle::default() },
+    ]
+    .into();
+    comb_bmp.runs = vec![(3, 0), (4, 1), (4, 0)].into();
+    comb_bmp.spans = vec![Span {
+        mark: 1,
+        range: TextRange::new(3, 5),
+        body: SpanBody::Upright(UprightSpan { mode: UprightMode::Combine }),
+    }]
+    .into();
+    comb_bmp.next_mark = Some(2);
+    let p_cb = compose_with(&mut composer, &comb_bmp, &Frame::point(), &fonts);
+    let cb_ci = p_cb.result.clusters.iter().position(|c| c.source.base == TextRange::new(3, 5)).unwrap() as u64;
+    assert!(
+        p_cb.result.playback.ink.iter().any(|d| matches!(d, ResultDraw::Image { cluster: Some(c), .. } if *c == cb_ci)),
+        "bitmap emoji 😀 inside combined cell must emit R8 Image draw"
+    );
+}

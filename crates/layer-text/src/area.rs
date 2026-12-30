@@ -1946,5 +1946,5 @@ pub(crate) fn flow_area_or_excluded_box_opts(
     };
 
     let has_single_letter_line = !is_box && lines_have_single_letter(&all_lines, &ctx);
-    Ok(FlowLayout { lines: all_lines, consumed_end, auto_block, has_single_letter_line })
+    Ok(FlowLayout { lines: all_lines, consumed_end, auto_block, has_single_letter_line, path_curve: None })
 }

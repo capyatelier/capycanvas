@@ -13,7 +13,7 @@ use crate::color::{
     GlyphColorVisual, bake_em_style_to_frame, extract_color_visual, foreground_from_style,
 };
 use crate::compose::{FastHash, LayoutCache};
-use crate::curve::curve_cell_transform;
+use crate::curve::{CurveSample, MeasuredCurve, curve_cell_transform};
 use crate::display::ResolvedOrientation;
 use crate::east_asian::punct_placement_offset_em;
 use crate::fonts::InstantiatedFace;
@@ -269,6 +269,157 @@ pub(crate) struct AsmSink {
     next_unit_group: usize,
     next_leaf_seq: u32,
     had_uncacheable_glyph: bool,
+}
+
+#[derive(Clone, Copy)]
+struct GlyphSlot {
+    cluster: Option<u64>,
+    in_silhouette: bool,
+    line_idx: usize,
+    source_start: usize,
+    is_aux: bool,
+    stacked: bool,
+    unit_group_id: usize,
+    piece_start: u32,
+    piece_len: u16,
+}
+
+impl AsmSink {
+    #[allow(clippy::too_many_arguments)]
+    fn push_instance(
+        &mut self,
+        outline: Arc<TextOutline>,
+        outline_key: Arc<[u8]>,
+        glyph_face: Option<Arc<InstantiatedFace>>,
+        gid: Option<u32>,
+        transform: Affine64,
+        paint: Option<Arc<Style>>,
+        paint_key: Arc<[u8]>,
+        slot: GlyphSlot,
+    ) {
+        let pid = self.pending_instances.len();
+        self.pending_instances.push(PendingInstance {
+            outline,
+            outline_key,
+            glyph_face,
+            gid,
+            cluster: slot.cluster,
+            transform,
+            in_silhouette: slot.in_silhouette,
+            line_idx: slot.line_idx,
+        });
+        if slot.in_silhouette {
+            self.silhouette_entries.push(CoverageRef::Instance(pid as u64));
+        }
+        let seq = self.next_leaf_seq;
+        self.next_leaf_seq += 1;
+        self.paint_leaves.push(LeafPaintItem {
+            kind: LeafKind::Instance(pid),
+            cov_ref: CoverageRef::Instance(pid as u64),
+            letter_coverage: slot.in_silhouette,
+            source_start: slot.source_start,
+            is_aux: slot.is_aux,
+            seq,
+            stacked: slot.stacked,
+            unit_group_id: slot.unit_group_id,
+            paint,
+            paint_key,
+            piece_start: slot.piece_start,
+            piece_len: slot.piece_len,
+        });
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn try_emit_color_glyph(
+        &mut self,
+        face: &Arc<InstantiatedFace>,
+        gid: u32,
+        face_size: f64,
+        paint: Option<&Style>,
+        base_m: Affine64,
+        treat_m: Affine64,
+        slot: GlyphSlot,
+        empty_key: &Arc<[u8]>,
+        outline_cache: &mut OutlineCache,
+    ) -> Result<bool, ComposeError> {
+        let Some(color_vis) = face.loaded.has_color_or_bitmap.then(|| {
+            extract_color_visual(face, GlyphId::new(gid), face_size, foreground_from_style(paint), outline_cache)
+        }).flatten() else {
+            return Ok(false);
+        };
+        let glyph_m = treat_m.compose(base_m);
+        match color_vis {
+            GlyphColorVisual::VectorLayers(layers) => {
+                let layer_slot = GlyphSlot { stacked: true, ..slot };
+                for layer in layers {
+                    if layer.has_gradient_in_em {
+                        self.had_uncacheable_glyph = true;
+                    }
+                    let m = glyph_m.compose(layer.local_transform_em).canonical();
+                    let lp = if layer.has_gradient_in_em {
+                        bake_em_style_to_frame(&layer.paint, glyph_m, base_m)
+                            .map_err(ComposeError::AdmissionExceeded)?
+                    } else {
+                        layer.paint
+                    };
+                    let lkey = style_key(&lp);
+                    let okey = outline_key(&layer.outline);
+                    self.push_instance(
+                        Arc::new(layer.outline),
+                        okey,
+                        Some(Arc::clone(face)),
+                        Some(gid),
+                        m,
+                        Some(lp),
+                        lkey,
+                        layer_slot,
+                    );
+                }
+            }
+            GlyphColorVisual::Bitmap { media, pixel_to_em, has_coverage } => {
+                self.had_uncacheable_glyph = true;
+                let media_key = if let Some(pos) = self.pending_media.iter().position(|m| m == &media) {
+                    pos as u64
+                } else {
+                    let k = self.pending_media.len() as u64;
+                    self.pending_media.push(media);
+                    k
+                };
+                let r3_idx = self.faces_tbl.intern(face)?;
+                let img_m = glyph_m.compose(pixel_to_em).canonical();
+                let leaf_id = self.next_image_leaf_id;
+                self.next_image_leaf_id += 1;
+                let cov = has_coverage && slot.in_silhouette;
+                if cov {
+                    self.silhouette_entries.push(CoverageRef::Image(leaf_id));
+                }
+                let seq = self.next_leaf_seq;
+                self.next_leaf_seq += 1;
+                self.paint_leaves.push(LeafPaintItem {
+                    kind: LeafKind::Image {
+                        image_leaf_id: leaf_id,
+                        media_key,
+                        transform: img_m,
+                        sampling: ImageSampling::Linear,
+                        cluster: slot.cluster,
+                        glyph: Some(GlyphProv { face: r3_idx, gid }),
+                    },
+                    cov_ref: CoverageRef::Image(leaf_id),
+                    letter_coverage: cov,
+                    source_start: slot.source_start,
+                    is_aux: slot.is_aux,
+                    seq,
+                    stacked: true,
+                    unit_group_id: slot.unit_group_id,
+                    paint: None,
+                    paint_key: Arc::clone(empty_key),
+                    piece_start: slot.piece_start,
+                    piece_len: slot.piece_len,
+                });
+            }
+        }
+        Ok(true)
+    }
 }
 
 fn emit_cached_para(cached: &AsmSink, lines_p: &[PlacedLine], p_start: usize, p_idx: usize, sink: &mut AsmSink) -> Result<(), ComposeError> {
@@ -759,6 +910,7 @@ fn assemble_lines_into(
     paragraphs: &[Paragraph],
     shaped: &[ShapedParagraph],
     lines_slice: &[PlacedLine],
+    path_curve: Option<&(Arc<MeasuredCurve>, f64, f64)>,
     plan: &TreatmentPlan,
     mut cell_cursor: usize,
     whole_bounds: Option<[f64; 4]>,
@@ -773,11 +925,6 @@ fn assemble_lines_into(
     sink: &mut AsmSink,
 ) -> Result<(), ComposeError> {
     let empty_key: Arc<[u8]> = Arc::from([]);
-    let AsmSink {
-        faces_tbl, fragments, frag_line_idx, clusters, cluster_line_idx, total_stops, edit_lines,
-        pending_instances, paint_leaves, pending_media, silhouette_entries,
-        next_image_leaf_id, next_unit_group, next_leaf_seq, had_uncacheable_glyph,
-    } = sink;
 
     for (local_li, line) in lines_slice.iter().enumerate() {
         let para = &paragraphs[line.para_index];
@@ -787,12 +934,12 @@ fn assemble_lines_into(
         let base_origin = if relative_to_line { [0.0, 0.0] } else { line.baseline_origin };
         let line_cells = build_line_cells(line, sp, base_origin);
 
-        let frag_idx = fragments.len() as u64;
+        let frag_idx = sink.fragments.len() as u64;
         let frag_range = TextRange::new(
             (line.story_start - byte_shift) as u64,
             line.story_end.saturating_sub(line.story_start) as u64,
         );
-        fragments.push(ResultFragment {
+        sink.fragments.push(ResultFragment {
             source: ResultRef {
                 base: frag_range,
                 aux: None,
@@ -804,7 +951,7 @@ fn assemble_lines_into(
             row: line.row,
             region: line.region,
         });
-        frag_line_idx.push(local_li);
+        sink.frag_line_idx.push(local_li);
 
         let av = [
             canon_f64(line.tangent[1] * line.band.ascent),
@@ -820,7 +967,7 @@ fn assemble_lines_into(
 
         if line.visual_units.is_empty() {
             let primary_face = match &sp.insertion_face {
-                Some(inst) => Some(faces_tbl.intern(inst)?),
+                Some(inst) => Some(sink.faces_tbl.intern(inst)?),
                 None => None,
             };
             let orig = [
@@ -832,8 +979,8 @@ fn assemble_lines_into(
                 caret: orig,
                 affinity: CaretAffinity::Downstream,
             };
-            *total_stops = total_stops.saturating_add(1);
-            clusters.push(ResultCluster {
+            sink.total_stops = sink.total_stops.saturating_add(1);
+            sink.clusters.push(ResultCluster {
                 fragment: frag_idx,
                 source: ResultRef {
                     base: TextRange::new((line.story_start - byte_shift) as u64, 0),
@@ -845,7 +992,7 @@ fn assemble_lines_into(
                 advance: [0.0, 0.0],
                 stops: vec![stop].into(),
             });
-            cluster_line_idx.push(local_li);
+            sink.cluster_line_idx.push(local_li);
             line_visual_stops.push(CaretGeometry {
                 origin: orig,
                 ascent_vec: av,
@@ -869,7 +1016,7 @@ fn assemble_lines_into(
                 ];
 
                 let primary_face = match &unit.face {
-                    Some(inst) => Some(faces_tbl.intern(inst)?),
+                    Some(inst) => Some(sink.faces_tbl.intern(inst)?),
                     None => None,
                 };
 
@@ -889,6 +1036,7 @@ fn assemble_lines_into(
                         let q = treat_m.map(p);
                         [canon_f64(q[0]), canon_f64(q[1])]
                     };
+                    let comb_to_frame = Affine64([tan[1], -tan[0], tan[0], tan[1], orig[0], orig[1]]);
                     let mut st = Vec::with_capacity(2 + comb.stop_x_offsets.len());
                     st.push(CaretStop {
                         offset: u_start as u64,
@@ -896,11 +1044,10 @@ fn assemble_lines_into(
                         affinity: CaretAffinity::Downstream,
                     });
                     let x_start = -0.5 * comb.total_h_advance * comb.compress_x;
-                    let y_mid = orig[1] + cell.inline_len * 0.5;
                     for &(byte_off, cx) in &comb.stop_x_offsets {
                         st.push(CaretStop {
                             offset: (byte_off - byte_shift) as u64,
-                            caret: map_pt([orig[0] + x_start + cx, y_mid]),
+                            caret: map_pt(comb_to_frame.map([x_start + cx, pu.metrics.reading_pad_before + 0.5 * comb.em_size])),
                             affinity: CaretAffinity::Downstream,
                         });
                     }
@@ -946,13 +1093,13 @@ fn assemble_lines_into(
                 }
 
                 let drawn = caret_correction(treat_m, orig, adv_vec, &stops).compose(treat_m).canonical();
-                let cluster_idx = clusters.len() as u64;
+                let cluster_idx = sink.clusters.len() as u64;
                 let cluster_range = TextRange::new(
                     u_start as u64,
                     unit.story_end.saturating_sub(unit.story_start) as u64,
                 );
-                *total_stops = total_stops.saturating_add(stops.len());
-                clusters.push(ResultCluster {
+                sink.total_stops = sink.total_stops.saturating_add(stops.len());
+                sink.clusters.push(ResultCluster {
                     fragment: frag_idx,
                     source: ResultRef {
                         base: cluster_range,
@@ -964,7 +1111,7 @@ fn assemble_lines_into(
                     advance: adv_vec,
                     stops,
                 });
-                cluster_line_idx.push(local_li);
+                sink.cluster_line_idx.push(local_li);
 
                 line_edit_clusters.push(ClusterEditInfo {
                     source: cluster_range,
@@ -1028,8 +1175,8 @@ fn assemble_lines_into(
                 };
                 let (resolved_paint, paint_key) = resolve_paint(unit.first_char_style, style)?;
                 let stacked = style.overlap == Some(OverlapMode::Stacked);
-                let unit_group_id = *next_unit_group;
-                *next_unit_group += 1;
+                let unit_group_id = sink.next_unit_group;
+                sink.next_unit_group += 1;
                 let logical_index = u_start;
 
                 let shift_toward_ascent = mixed_size_baseline_offset(
@@ -1039,47 +1186,27 @@ fn assemble_lines_into(
                     writing,
                     unit.orientation == ResolvedOrientation::VerticalSideways,
                 );
-
-                let push_inst = |pending: &mut Vec<PendingInstance>,
-                                 leaves: &mut Vec<LeafPaintItem>,
-                                 sil: &mut Vec<CoverageRef>,
-                                 leaf_seq: &mut u32,
-                                 inst: PendingInstance,
-                                 paint_opt: Option<Arc<Style>>,
-                                 pkey: Arc<[u8]>,
-                                 is_stacked: bool,
-                                 u_group: usize| {
-                    let pid = pending.len();
-                    let in_sil = inst.in_silhouette;
-                    pending.push(inst);
-                    if in_sil {
-                        sil.push(CoverageRef::Instance(pid as u64));
-                    }
-                    let seq = *leaf_seq;
-                    *leaf_seq += 1;
-                    leaves.push(LeafPaintItem {
-                        kind: LeafKind::Instance(pid),
-                        cov_ref: CoverageRef::Instance(pid as u64),
-                        letter_coverage: in_sil,
-                        source_start: logical_index,
-                        is_aux: false,
-                        seq,
-                        stacked: is_stacked,
-                        unit_group_id: u_group,
-                        paint: paint_opt,
-                        paint_key: pkey,
-                        piece_start,
-                        piece_len,
-                    });
+                let slot = GlyphSlot {
+                    cluster: Some(cluster_idx),
+                    in_silhouette: !unit.is_whitespace,
+                    line_idx: local_li,
+                    source_start: logical_index,
+                    is_aux: false,
+                    stacked,
+                    unit_group_id,
+                    piece_start,
+                    piece_len,
                 };
 
                 match &unit.kind {
                     UnitKind::Tab | UnitKind::HardBreak => {}
                     UnitKind::Combined(comb) => {
+                        let comb_slot = GlyphSlot { in_silhouette: true, ..slot };
                         let bx = orig[0] + tan[1] * shift_toward_ascent;
                         let by = orig[1] - tan[0] * shift_toward_ascent;
+                        let comb_ink_to_frame = Affine64([tan[1], -tan[0], tan[0], tan[1], bx, by]);
                         let x_start = -0.5 * comb.total_h_advance * comb.compress_x;
-                        let y_base = by + comb.em_size * comb.baseline_y_frac;
+                        let y_base = comb.em_size * comb.baseline_y_frac;
                         let mut sub_x = 0.0f64;
                         for su in &comb.sub_units {
                             let su_style = &story.chars[su.first_char_style];
@@ -1087,34 +1214,18 @@ fn assemble_lines_into(
                             if su.is_missing {
                                 let sx = su.base_size * su.scale_x * comb.compress_x;
                                 let sy = su.base_size * su.scale_y;
-                                let base_m = Affine64([
-                                    sx,
-                                    0.0,
-                                    0.0,
-                                    sy,
-                                    bx + x_start + sub_x * comb.compress_x,
-                                    y_base,
-                                ]);
-                                let m = treat_m.compose(base_m).canonical();
-                                push_inst(
-                                    pending_instances,
-                                    paint_leaves,
-                                    silhouette_entries,
-                                    next_leaf_seq,
-                                    PendingInstance {
-                                        outline: Arc::clone(&missing_outline.0),
-                                        outline_key: Arc::clone(&missing_outline.1),
-                                                            glyph_face: None,
-                                        gid: None,
-                                        cluster: Some(cluster_idx),
-                                        transform: m,
-                                        in_silhouette: true,
-                                        line_idx: local_li,
-                                    },
+                                let base_m = comb_ink_to_frame.compose(Affine64([
+                                    sx, 0.0, 0.0, sy, x_start + sub_x * comb.compress_x, y_base,
+                                ]));
+                                sink.push_instance(
+                                    Arc::clone(&missing_outline.0),
+                                    Arc::clone(&missing_outline.1),
+                                    None,
+                                    None,
+                                    treat_m.compose(base_m).canonical(),
                                     su_paint,
                                     su_pkey,
-                                    stacked,
-                                    unit_group_id,
+                                    comb_slot,
                                 );
                                 sub_x += su.h_advance_px;
                                 continue;
@@ -1138,36 +1249,34 @@ fn assemble_lines_into(
                                     let gy_off = f64::from(g.y_offset) / upem;
                                     let gx_adv = f64::from(g.x_advance) / upem;
                                     let gy_adv = f64::from(g.y_advance) / upem;
-                                    if let Some((outline, okey)) = outline_cache.get_or_extract_with_key(
+                                    let local_m = Affine64([
+                                        sx,
+                                        0.0,
+                                        0.0,
+                                        sy,
+                                        x_start + sub_x * comb.compress_x + (pen_x + gx_off) * sx,
+                                        y_base - (pen_y + gy_off) * sy,
+                                    ]);
+                                    let base_glyph_m = comb_ink_to_frame.compose(local_m).compose(shear_m);
+                                    if !sink.try_emit_color_glyph(
+                                        f_inst, g.gid, su.face_size, su_paint.as_deref(),
+                                        base_glyph_m, treat_m, comb_slot, &empty_key, outline_cache,
+                                    )? && let Some((outline, okey)) = outline_cache.get_or_extract_with_key(
                                         f_inst.loaded.key.0,
                                         f_inst.loaded.face_index,
                                         &f_inst.instance,
                                         synth_bold,
                                         GlyphId::new(g.gid),
                                     ) {
-                                        let tx = bx + x_start + sub_x * comb.compress_x + (pen_x + gx_off) * sx;
-                                        let ty = y_base - (pen_y + gy_off) * sy;
-                                        let base_m = Affine64([sx, 0.0, 0.0, sy, tx, ty]);
-                                        let m = treat_m.compose(base_m).compose(shear_m).canonical();
-                                        push_inst(
-                                            pending_instances,
-                                            paint_leaves,
-                                            silhouette_entries,
-                                            next_leaf_seq,
-                                            PendingInstance {
-                                                outline,
-                                                outline_key: okey,
-                                                                            glyph_face: Some(Arc::clone(f_inst)),
-                                                gid: Some(g.gid),
-                                                cluster: Some(cluster_idx),
-                                                transform: m,
-                                                in_silhouette: true,
-                                                line_idx: local_li,
-                                            },
+                                        sink.push_instance(
+                                            outline,
+                                            okey,
+                                            Some(Arc::clone(f_inst)),
+                                            Some(g.gid),
+                                            treat_m.compose(base_glyph_m).canonical(),
                                             su_paint.clone(),
                                             Arc::clone(&su_pkey),
-                                            stacked,
-                                            unit_group_id,
+                                            comb_slot,
                                         );
                                     }
                                     pen_x += gx_adv;
@@ -1181,7 +1290,7 @@ fn assemble_lines_into(
                         let sx = unit.base_size * unit.scale_x;
                         let sy = unit.base_size * unit.scale_y;
                         let base_m = if let Some(sample) = pu.path_sample {
-                            let arr = curve_cell_transform(
+                            Affine64(curve_cell_transform(
                                 sample,
                                 writing,
                                 unit.orientation == ResolvedOrientation::VerticalSideways,
@@ -1190,8 +1299,7 @@ fn assemble_lines_into(
                                 0.0,
                                 sx,
                                 sy,
-                            );
-                            Affine64(arr)
+                            ))
                         } else {
                             let bx = orig[0] + tan[1] * shift_toward_ascent;
                             let by = orig[1] - tan[0] * shift_toward_ascent;
@@ -1201,27 +1309,16 @@ fn assemble_lines_into(
                                 Affine64([sx, 0.0, 0.0, sy, bx, by])
                             }
                         };
-                        let m = treat_m.compose(base_m).canonical();
                         let okey = outline_key(outline);
-                        push_inst(
-                            pending_instances,
-                            paint_leaves,
-                            silhouette_entries,
-                            next_leaf_seq,
-                            PendingInstance {
-                                outline: Arc::new((**outline).clone()),
-                                outline_key: okey,
-                                            glyph_face: None,
-                                gid: None,
-                                cluster: Some(cluster_idx),
-                                transform: m,
-                                in_silhouette: true,
-                                line_idx: local_li,
-                            },
+                        sink.push_instance(
+                            Arc::new((**outline).clone()),
+                            okey,
+                            None,
+                            None,
+                            treat_m.compose(base_m).canonical(),
                             resolved_paint.clone(),
                             Arc::clone(&paint_key),
-                            stacked,
-                            unit_group_id,
+                            GlyphSlot { in_silhouette: true, ..slot },
                         );
                     }
                     UnitKind::MissingBox => {
@@ -1229,7 +1326,7 @@ fn assemble_lines_into(
                         let sx = unit.base_size * unit.scale_x * sc;
                         let sy = unit.base_size * unit.scale_y * sc;
                         let base_m = if let Some(sample) = pu.path_sample {
-                            let arr = curve_cell_transform(
+                            Affine64(curve_cell_transform(
                                 sample,
                                 writing,
                                 unit.orientation == ResolvedOrientation::VerticalSideways,
@@ -1238,8 +1335,7 @@ fn assemble_lines_into(
                                 0.0,
                                 sx,
                                 sy,
-                            );
-                            Affine64(arr)
+                            ))
                         } else {
                             let bx = orig[0] + tan[1] * shift_toward_ascent;
                             let by = orig[1] - tan[0] * shift_toward_ascent;
@@ -1249,26 +1345,15 @@ fn assemble_lines_into(
                                 Affine64([sx, 0.0, 0.0, sy, bx, by])
                             }
                         };
-                        let m = treat_m.compose(base_m).canonical();
-                        push_inst(
-                            pending_instances,
-                            paint_leaves,
-                            silhouette_entries,
-                            next_leaf_seq,
-                            PendingInstance {
-                                outline: Arc::clone(&missing_outline.0),
-                                outline_key: Arc::clone(&missing_outline.1),
-                                            glyph_face: None,
-                                gid: None,
-                                cluster: Some(cluster_idx),
-                                transform: m,
-                                in_silhouette: !unit.is_whitespace,
-                                line_idx: local_li,
-                            },
+                        sink.push_instance(
+                            Arc::clone(&missing_outline.0),
+                            Arc::clone(&missing_outline.1),
+                            None,
+                            None,
+                            treat_m.compose(base_m).canonical(),
                             resolved_paint.clone(),
                             Arc::clone(&paint_key),
-                            stacked,
-                            unit_group_id,
+                            slot,
                         );
                     }
                     UnitKind::Glyphs => {
@@ -1303,21 +1388,22 @@ fn assemble_lines_into(
                             let gy_adv = f64::from(g.y_advance) / upem;
 
                             let build_base_m = |adj_dx: f64, adj_dy: f64| -> Affine64 {
+                                let pad_b = pu.metrics.reading_pad_before;
                                 if let Some(sample) = pu.path_sample {
                                     let is_sideways =
                                         unit.orientation == ResolvedOrientation::VerticalSideways;
                                     let (ldx, ldy) = if writing == WritingMode::HorizontalTb || is_sideways {
                                         (
-                                            -cell.inline_len * 0.5 + (pen_x + gx_off + adj_dx) * sx,
+                                            -cell.inline_len * 0.5 + pad_b + (pen_x + gx_off + adj_dx) * sx,
                                             (-(pen_y + gy_off) + adj_dy) * sy,
                                         )
                                     } else {
                                         (
                                             (pen_x + gx_off + adj_dx) * sx,
-                                            -cell.inline_len * 0.5 + (-(pen_y + gy_off) + adj_dy) * sy,
+                                            -cell.inline_len * 0.5 + pad_b + (-(pen_y + gy_off) + adj_dy) * sy,
                                         )
                                     };
-                                    let arr = curve_cell_transform(
+                                    Affine64(curve_cell_transform(
                                         sample,
                                         writing,
                                         is_sideways,
@@ -1326,131 +1412,33 @@ fn assemble_lines_into(
                                         ldy,
                                         sx,
                                         sy,
-                                    );
-                                    Affine64(arr)
+                                    ))
                                 } else {
-                                    let pad_b = pu.metrics.reading_pad_before;
                                     let bx = orig[0] + tan[0] * pad_b + tan[1] * shift_toward_ascent;
                                     let by = orig[1] + tan[1] * pad_b - tan[0] * shift_toward_ascent;
                                     match unit.orientation {
                                         ResolvedOrientation::Horizontal
-                                        | ResolvedOrientation::VerticalUpright => {
-                                            let tx = bx + (pen_x + gx_off + adj_dx) * sx;
-                                            let ty = by + (-(pen_y + gy_off) + adj_dy) * sy;
-                                            Affine64([sx, 0.0, 0.0, sy, tx, ty])
-                                        }
+                                        | ResolvedOrientation::VerticalUpright => Affine64([
+                                            sx,
+                                            0.0,
+                                            0.0,
+                                            sy,
+                                            bx + (pen_x + gx_off + adj_dx) * sx,
+                                            by + (-(pen_y + gy_off) + adj_dy) * sy,
+                                        ]),
                                         ResolvedOrientation::VerticalSideways => {
                                             let lx = (pen_x + gx_off + adj_dx) * sx;
                                             let ly = (-(pen_y + gy_off) + adj_dy) * sy;
-                                            let tx = bx - ly;
-                                            let ty = by + lx;
-                                            Affine64([0.0, sx, -sy, 0.0, tx, ty])
+                                            Affine64([0.0, sx, -sy, 0.0, bx - ly, by + lx])
                                         }
                                     }
                                 }
                             };
 
-                            if let Some(color_vis) = face_inst.loaded.has_color_or_bitmap.then(|| {
-                                extract_color_visual(
-                                    face_inst,
-                                    GlyphId::new(g.gid),
-                                    unit.face_size,
-                                    foreground_from_style(resolved_paint.as_deref()),
-                                    outline_cache,
-                                )
-                            }).flatten() {
-                                let base_glyph_m = build_base_m(0.0, 0.0).compose(shear_m);
-                                let glyph_m = treat_m.compose(base_glyph_m);
-                                match color_vis {
-                                    GlyphColorVisual::VectorLayers(layers) => {
-                                        for layer in layers {
-                                            if layer.has_gradient_in_em {
-                                                *had_uncacheable_glyph = true;
-                                            }
-                                            let m = glyph_m
-                                                .compose(layer.local_transform_em)
-                                                .canonical();
-                                            let lp = if layer.has_gradient_in_em {
-                                                bake_em_style_to_frame(&layer.paint, glyph_m, base_glyph_m)
-                                                    .map_err(ComposeError::AdmissionExceeded)?
-                                            } else {
-                                                layer.paint
-                                            };
-                                            let lkey = style_key(&lp);
-                                            let okey = outline_key(&layer.outline);
-                                            push_inst(
-                                                pending_instances,
-                                                paint_leaves,
-                                                silhouette_entries,
-                                                next_leaf_seq,
-                                                PendingInstance {
-                                                    outline: Arc::new(layer.outline),
-                                                    outline_key: okey,
-                                                                                    glyph_face: Some(Arc::clone(face_inst)),
-                                                    gid: Some(g.gid),
-                                                    cluster: Some(cluster_idx),
-                                                    transform: m,
-                                                    in_silhouette: !unit.is_whitespace,
-                                                    line_idx: local_li,
-                                                },
-                                                Some(lp),
-                                                lkey,
-                                                true,
-                                                unit_group_id,
-                                            );
-                                        }
-                                    }
-                                    GlyphColorVisual::Bitmap {
-                                        media,
-                                        pixel_to_em,
-                                        has_coverage,
-                                    } => {
-                                        *had_uncacheable_glyph = true;
-                                        let media_key = if let Some(pos) =
-                                            pending_media.iter().position(|m| m == &media)
-                                        {
-                                            pos as u64
-                                        } else {
-                                            let k = pending_media.len() as u64;
-                                            pending_media.push(media);
-                                            k
-                                        };
-                                        let r3_idx = faces_tbl.intern(face_inst)?;
-                                        let img_m = glyph_m.compose(pixel_to_em).canonical();
-                                        let leaf_id = *next_image_leaf_id;
-                                        *next_image_leaf_id += 1;
-                                        if has_coverage && !unit.is_whitespace {
-                                            silhouette_entries.push(CoverageRef::Image(leaf_id));
-                                        }
-                                        let seq = *next_leaf_seq;
-                                        *next_leaf_seq += 1;
-                                        paint_leaves.push(LeafPaintItem {
-                                            kind: LeafKind::Image {
-                                                image_leaf_id: leaf_id,
-                                                media_key,
-                                                transform: img_m,
-                                                sampling: ImageSampling::Linear,
-                                                cluster: Some(cluster_idx),
-                                                glyph: Some(GlyphProv {
-                                                    face: r3_idx,
-                                                    gid: g.gid,
-                                                }),
-                                            },
-                                            cov_ref: CoverageRef::Image(leaf_id),
-                                            letter_coverage: has_coverage && !unit.is_whitespace,
-                                            source_start: logical_index,
-                                            is_aux: false,
-                                            seq,
-                                            stacked: true,
-                                            unit_group_id,
-                                            paint: None,
-                                            paint_key: Arc::clone(&empty_key),
-                                            piece_start,
-                                            piece_len,
-                                        });
-                                    }
-                                }
-                            } else if let Some((outline, okey)) = outline_cache.get_or_extract_with_key(
+                            if !sink.try_emit_color_glyph(
+                                face_inst, g.gid, unit.face_size, resolved_paint.as_deref(),
+                                build_base_m(0.0, 0.0).compose(shear_m), treat_m, slot, &empty_key, outline_cache,
+                            )? && let Some((outline, okey)) = outline_cache.get_or_extract_with_key(
                                 face_inst.loaded.key.0,
                                 face_inst.loaded.face_index,
                                 &face_inst.instance,
@@ -1465,27 +1453,16 @@ fn assemble_lines_into(
                                     writing,
                                     &outline,
                                 );
-                                let base_m = build_base_m(adj_dx, adj_dy);
-                                let m = treat_m.compose(base_m).compose(shear_m).canonical();
-                                push_inst(
-                                    pending_instances,
-                                    paint_leaves,
-                                    silhouette_entries,
-                                    next_leaf_seq,
-                                    PendingInstance {
-                                        outline,
-                                        outline_key: okey,
-                                                            glyph_face: Some(Arc::clone(face_inst)),
-                                        gid: Some(g.gid),
-                                        cluster: Some(cluster_idx),
-                                        transform: m,
-                                        in_silhouette: !unit.is_whitespace,
-                                        line_idx: local_li,
-                                    },
+                                let m = treat_m.compose(build_base_m(adj_dx, adj_dy)).compose(shear_m).canonical();
+                                sink.push_instance(
+                                    outline,
+                                    okey,
+                                    Some(Arc::clone(face_inst)),
+                                    Some(g.gid),
+                                    m,
                                     resolved_paint.clone(),
                                     Arc::clone(&paint_key),
-                                    stacked,
-                                    unit_group_id,
+                                    slot,
                                 );
                             }
 
@@ -1510,9 +1487,9 @@ fn assemble_lines_into(
                         line.band.descent + line.band.under_underline + lane_h * 0.5
                     };
                     let center_inline = (cell.inline_len - pu.metrics.zhuyin_extra) * 0.5;
-                    let local_to_frame = cell.basis.matrix_local_to_frame();
-                    let anchor_pt = local_to_frame.map([center_inline, cross]);
+                    let anchor_pt = cell.basis.matrix_local_to_frame().map([center_inline, cross]);
                     let synth_bold = (em_face.synthesis & 1) != 0;
+                    let emph_slot = GlyphSlot { cluster: None, in_silhouette: false, stacked: false, ..slot };
                     let mut pen_x = 0.0f64;
                     for g in &emph.unit.glyphs {
                         if let Some((outline, okey)) = outline_cache.get_or_extract_with_key(
@@ -1524,29 +1501,23 @@ fn assemble_lines_into(
                         ) {
                             let gx = f64::from(g.x_offset) / upem;
                             let gy = f64::from(g.y_offset) / upem;
-                            let tx = anchor_pt[0] - em_adv * 0.5 + (pen_x + gx) * em_sx;
-                            let ty = anchor_pt[1] + emph.mark_size * 0.3 - gy * em_sy;
-                            let base_m = Affine64([em_sx, 0.0, 0.0, em_sy, tx, ty]);
-                            let m = treat_m.compose(base_m).canonical();
-                            push_inst(
-                                pending_instances,
-                                paint_leaves,
-                                silhouette_entries,
-                                next_leaf_seq,
-                                PendingInstance {
-                                    outline,
-                                    outline_key: okey,
-                                                    glyph_face: Some(Arc::clone(em_face)),
-                                    gid: Some(g.gid),
-                                    cluster: None,
-                                    transform: m,
-                                    in_silhouette: false,
-                                    line_idx: local_li,
-                                },
+                            let base_m = Affine64([
+                                em_sx,
+                                0.0,
+                                0.0,
+                                em_sy,
+                                anchor_pt[0] - em_adv * 0.5 + (pen_x + gx) * em_sx,
+                                anchor_pt[1] + emph.mark_size * 0.3 - gy * em_sy,
+                            ]);
+                            sink.push_instance(
+                                outline,
+                                okey,
+                                Some(Arc::clone(em_face)),
+                                Some(g.gid),
+                                treat_m.compose(base_m).canonical(),
                                 resolved_paint.clone(),
                                 Arc::clone(&paint_key),
-                                false,
-                                unit_group_id,
+                                emph_slot,
                             );
                         }
                         pen_x += f64::from(g.x_advance) / upem;
@@ -1603,10 +1574,10 @@ fn assemble_lines_into(
                 writing,
                 local_li,
                 bar_outline,
-                pending_instances,
-                paint_leaves,
-                next_unit_group,
-                next_leaf_seq,
+                &mut sink.pending_instances,
+                &mut sink.paint_leaves,
+                &mut sink.next_unit_group,
+                &mut sink.next_leaf_seq,
             );
 
             if !sp.annotations.reading_pairs.is_empty() {
@@ -1622,14 +1593,16 @@ fn assemble_lines_into(
                     high: f64,
                     zhuyin_extra: f64,
                     first_orig: [f64; 2],
+                    first_tan: [f64; 2],
                     min_story: usize,
                     single_comb: Option<(usize, usize)>,
                 }
                 enum ReadingGlyphPlace {
                     Ordinary,
-                    ZhuyinBody { room_x0: f64, r_em: f64 },
-                    ZhuyinNeutral { col_x: f64, neutral_h: f64 },
-                    ZhuyinSide { tone_x0: f64, tone_x1: f64, tone_y: f64 },
+                    OrdinaryCurved { sample: CurveSample, total_asc: f64, u_adv: f64 },
+                    ZhuyinBody { rig: Affine64, room_x0: f64, local_y: f64, r_em: f64 },
+                    ZhuyinNeutral { rig: Affine64, col_x: f64, local_mid_y: f64 },
+                    ZhuyinSide { rig: Affine64, tone_x0: f64, tone_x1: f64, tone_y: f64 },
                 }
                 struct ReadingCell<'a> {
                     pair_idx: usize,
@@ -1663,18 +1636,18 @@ fn assemble_lines_into(
                 }
 
                 let base_span_of = |b_start: usize, b_end: usize| -> Option<BaseSpan> {
-                    let (mut low, mut high, mut zhuyin_extra, mut first_orig) =
-                        (f64::INFINITY, f64::NEG_INFINITY, 0.0f64, base_origin);
+                    let (mut low, mut high, mut zhuyin_extra, mut first_orig, mut first_tan) =
+                        (f64::INFINITY, f64::NEG_INFINITY, 0.0f64, base_origin, line.tangent);
                     let (mut min_story, mut single_comb, mut hits) = (usize::MAX, None, 0usize);
                     for (vi, pu) in line.visual_units.iter().enumerate() {
                         let u = &sp.units[pu.unit_index];
                         if u.story_start < b_end && u.story_end > b_start {
                             let c = &line_cells[vi];
-                            let p0 = (c.basis.origin[0] - base_origin[0]) * line.tangent[0]
-                                + (c.basis.origin[1] - base_origin[1]) * line.tangent[1];
+                            let p0 = pu.inline_offset;
                             let p1 = p0 + pu.inline_advance + pu.extra_justify;
                             if hits == 0 {
                                 first_orig = c.basis.origin;
+                                first_tan = c.basis.inline_dir;
                                 if matches!(u.kind, UnitKind::Combined(_))
                                     && b_start >= u.story_start
                                     && b_end <= u.story_end
@@ -1692,7 +1665,7 @@ fn assemble_lines_into(
                         }
                     }
                     (hits > 0 && high >= low).then_some(BaseSpan {
-                        low, high, zhuyin_extra, first_orig, min_story, single_comb,
+                        low, high, zhuyin_extra, first_orig, first_tan, min_story, single_comb,
                     })
                 };
 
@@ -1718,9 +1691,11 @@ fn assemble_lines_into(
                 };
 
                 let is_vert = writing != WritingMode::HorizontalTb;
+                #[allow(clippy::too_many_arguments)]
                 fn build_ordinary_plan<'a>(
                     base_origin: [f64; 2],
                     tangent: [f64; 2],
+                    path_curve: Option<&(Arc<MeasuredCurve>, f64, f64)>,
                     group: Vec<&'a ShapedReadingPair>,
                     r_start: f64,
                     r_gap: f64,
@@ -1729,37 +1704,68 @@ fn assemble_lines_into(
                     cross_dist: f64,
                 ) -> ReadingFragPlan<'a> {
                     let (nx, ny) = (-tangent[1], tangent[0]);
-                    let origin = [
-                        canon_f64(base_origin[0] + tangent[0] * r_start + nx * cross_dist),
-                        canon_f64(base_origin[1] + tangent[1] * r_start + ny * cross_dist),
-                    ];
+                    let (mut origin, mut frag_tangent) = if let Some((curve, win_start, path_normal_shift)) = path_curve {
+                        let s = curve.sample(win_start + r_start);
+                        let total_asc = path_normal_shift - cross_dist;
+                        (
+                            [canon_f64(s.pos[0] + s.tangent[1] * total_asc), canon_f64(s.pos[1] - s.tangent[0] * total_asc)],
+                            s.tangent,
+                        )
+                    } else {
+                        (
+                            [
+                                canon_f64(base_origin[0] + tangent[0] * r_start + nx * cross_dist),
+                                canon_f64(base_origin[1] + tangent[1] * r_start + ny * cross_dist),
+                            ],
+                            tangent,
+                        )
+                    };
                     let total_u: usize = group.iter().map(|rp| rp.units.len()).sum();
                     let mut cells = Vec::with_capacity(total_u);
                     let (mut cur, mut u_idx) = (r_start, 0usize);
                     for (gi, &rp) in group.iter().enumerate() {
                         for ru in &rp.units {
                             let u_adv = ru.natural_inline_px();
-                            let orig = [
-                                canon_f64(base_origin[0] + tangent[0] * cur + nx * cross_dist),
-                                canon_f64(base_origin[1] + tangent[1] * cur + ny * cross_dist),
-                            ];
-                            let adv = [canon_f64(tangent[0] * u_adv), canon_f64(tangent[1] * u_adv)];
+                            let (orig, cell_tan, glyph_place) = if let Some((curve, win_start, path_normal_shift)) = path_curve {
+                                let sample = curve.sample(win_start + cur + u_adv * 0.5);
+                                let total_asc = path_normal_shift - cross_dist;
+                                let mid = [
+                                    sample.pos[0] + sample.tangent[1] * total_asc,
+                                    sample.pos[1] - sample.tangent[0] * total_asc,
+                                ];
+                                let o = [
+                                    canon_f64(mid[0] - sample.tangent[0] * (u_adv * 0.5)),
+                                    canon_f64(mid[1] - sample.tangent[1] * (u_adv * 0.5)),
+                                ];
+                                (o, sample.tangent, ReadingGlyphPlace::OrdinaryCurved { sample, total_asc, u_adv })
+                            } else {
+                                let o = [
+                                    canon_f64(base_origin[0] + tangent[0] * cur + nx * cross_dist),
+                                    canon_f64(base_origin[1] + tangent[1] * cur + ny * cross_dist),
+                                ];
+                                (o, tangent, ReadingGlyphPlace::Ordinary)
+                            };
+                            if u_idx == 0 {
+                                origin = orig;
+                                frag_tangent = cell_tan;
+                            }
+                            let adv = [canon_f64(cell_tan[0] * u_adv), canon_f64(cell_tan[1] * u_adv)];
                             let cell_box = CellBox {
                                 story_start: 0, story_end: 0, base_size: rp.reading_em,
-                                basis: LocalBasis::from_tangent(orig, tangent),
+                                basis: LocalBasis::from_tangent(orig, cell_tan),
                                 inline_len: u_adv, ascent: r_ascent, descent: r_descent,
                             };
                             cells.push(ReadingCell {
                                 pair_idx: gi, rp, unit: ru, orig, adv, bidi_level: ru.bidi_level,
                                 own_bounds: union_frame_bounds(std::iter::once(&cell_box)),
-                                glyph_place: ReadingGlyphPlace::Ordinary,
+                                glyph_place,
                             });
                             cur += u_adv;
                             u_idx += 1;
                             if u_idx < total_u { cur += r_gap; }
                         }
                     }
-                    ReadingFragPlan { group, origin, tangent, ascent: r_ascent, descent: r_descent, cells }
+                    ReadingFragPlan { group, origin, tangent: frag_tangent, ascent: r_ascent, descent: r_descent, cells }
                 }
 
                 let reading_cross = |is_over: bool, r_asc: f64, r_desc: f64| {
@@ -1802,7 +1808,7 @@ fn assemble_lines_into(
                         let cross_dist = reading_cross(first_rp.is_over, r_ascent, r_descent);
                         let mut cur = base_low + ((base_high - base_low) - total_len) * 0.5;
                         for rp in row_pairs {
-                            frag_plans.push(build_ordinary_plan(base_origin, line.tangent, vec![rp], cur, 0.0, r_ascent, r_descent, cross_dist));
+                            frag_plans.push(build_ordinary_plan(base_origin, line.tangent, path_curve, vec![rp], cur, 0.0, r_ascent, r_descent, cross_dist));
                             cur += rp.natural_inline_len;
                         }
                         pi += 1;
@@ -1826,56 +1832,97 @@ fn assemble_lines_into(
                         if first_rp.layout == ReadingLayout::Zhuyin {
                             let r_em = first_rp.reading_em;
                             let room_w = zhuyin_room_px(r_em);
-                            let (room_x0, col_top, base_span) = if is_vert {
-                                (
-                                    base_origin[0] + line.band.ascent + line.band.over_underline + line.band.over_emphasis,
-                                    base_origin[1] + span.low,
-                                    span.high - span.low,
-                                )
+                            let neutral_h = r_em * ZHUYIN_NEUTRAL_HEIGHT_OVER_EM;
+                            let (body_h, _) = zhuyin_stack_metrics(&first_rp.units, &first_rp.display, r_em);
+                            let vert_curved = is_vert.then_some(path_curve).flatten();
+                            let (const_rig, room_x0, col_top, base_span, const_tan) = if is_vert {
+                                let lane_off = line.band.ascent + line.band.over_underline + line.band.over_emphasis;
+                                if vert_curved.is_some() {
+                                    (Affine64::default(), lane_off, span.low, span.high - span.low, [0.0, 1.0])
+                                } else {
+                                    (Affine64::default(), base_origin[0] + lane_off, base_origin[1] + span.low, span.high - span.low, [0.0, 1.0])
+                                }
                             } else {
                                 let z_w = if span.zhuyin_extra > 0.0 { span.zhuyin_extra } else { room_w };
                                 let body_w = (span.high - span.low - z_w).max(0.0);
-                                (span.first_orig[0] + body_w, span.first_orig[1] - line.band.ascent, line.band.ascent + line.band.descent)
+                                let [tx, ty] = span.first_tan;
+                                (
+                                    Affine64([tx, ty, -ty, tx, span.first_orig[0], span.first_orig[1]]),
+                                    body_w,
+                                    -line.band.ascent,
+                                    line.band.ascent + line.band.descent,
+                                    [canon_f64(-ty), canon_f64(tx)],
+                                )
                             };
-                            let (col_x, tone_x0, tone_x1, neutral_h) = (
-                                room_x0 + r_em * 0.5, room_x0 + r_em, room_x0 + room_w, r_em * ZHUYIN_NEUTRAL_HEIGHT_OVER_EM,
-                            );
-                            let (body_h, _) = zhuyin_stack_metrics(&first_rp.units, &first_rp.display, r_em);
+                            let (col_x, tone_x0, tone_x1) = (room_x0 + r_em * 0.5, room_x0 + r_em, room_x0 + room_w);
                             let mut cur_y = col_top + (base_span - body_h) * 0.5;
                             let mut last_letter_y = cur_y;
                             let mut cells = Vec::with_capacity(first_rp.units.len());
+                            let (mut frag_orig, mut frag_tan) = if let Some((curve, win_start, path_normal_shift)) = vert_curved {
+                                let s = curve.sample(win_start + cur_y);
+                                (
+                                    [
+                                        canon_f64(s.pos[0] + s.tangent[1] * (path_normal_shift + col_x)),
+                                        canon_f64(s.pos[1] - s.tangent[0] * (path_normal_shift + col_x)),
+                                    ],
+                                    s.tangent,
+                                )
+                            } else {
+                                let fo = const_rig.map([col_x, col_top]);
+                                ([canon_f64(fo[0]), canon_f64(fo[1])], const_tan)
+                            };
                             for ru in &first_rp.units {
                                 let ch = first_rp.display[ru.display_range.0].original_ch;
                                 let (is_side, is_neutral) = (is_zhuyin_side_tone(ch), is_zhuyin_neutral_tone(ch));
                                 let step_h = if is_side { 0.0 } else if is_neutral { neutral_h } else { r_em };
-                                let (cl_x, cl_y, glyph_place) = if is_side {
-                                    ((tone_x0 + tone_x1) * 0.5, last_letter_y, ReadingGlyphPlace::ZhuyinSide { tone_x0, tone_x1, tone_y: last_letter_y })
+                                let (y_pos, cl_x) = if is_side {
+                                    (last_letter_y, (tone_x0 + tone_x1) * 0.5)
                                 } else {
                                     let y = cur_y;
                                     if !is_neutral { last_letter_y = y; }
                                     cur_y += step_h;
-                                    let gp = if is_neutral {
-                                        ReadingGlyphPlace::ZhuyinNeutral { col_x, neutral_h }
-                                    } else {
-                                        ReadingGlyphPlace::ZhuyinBody { room_x0, r_em }
-                                    };
-                                    (col_x, y, gp)
+                                    (y, col_x)
                                 };
-                                let orig = [canon_f64(cl_x), canon_f64(cl_y)];
+                                let (rig, local_y, cell_tan) = if let Some((curve, win_start, path_normal_shift)) = vert_curved {
+                                    let half = if is_side { r_em * 0.5 } else { step_h * 0.5 };
+                                    let s = curve.sample(win_start + y_pos + half);
+                                    let [tx, ty] = s.tangent;
+                                    (
+                                        Affine64([ty, -tx, tx, ty, s.pos[0] + ty * path_normal_shift, s.pos[1] - tx * path_normal_shift]),
+                                        -half,
+                                        s.tangent,
+                                    )
+                                } else {
+                                    (const_rig, y_pos, const_tan)
+                                };
+                                let o = rig.map([cl_x, local_y]);
+                                let orig = [canon_f64(o[0]), canon_f64(o[1])];
+                                if vert_curved.is_some() && cells.is_empty() {
+                                    frag_orig = orig;
+                                    frag_tan = cell_tan;
+                                }
+                                let glyph_place = if is_side {
+                                    ReadingGlyphPlace::ZhuyinSide { rig, tone_x0, tone_x1, tone_y: local_y }
+                                } else if is_neutral {
+                                    ReadingGlyphPlace::ZhuyinNeutral { rig, col_x, local_mid_y: local_y + neutral_h * 0.5 }
+                                } else {
+                                    ReadingGlyphPlace::ZhuyinBody { rig, room_x0, local_y, r_em }
+                                };
+                                let adv = [canon_f64(cell_tan[0] * step_h), canon_f64(cell_tan[1] * step_h)];
                                 let cell_box = CellBox {
                                     story_start: 0, story_end: 0, base_size: r_em,
-                                    basis: LocalBasis::from_tangent(orig, [0.0, 1.0]),
+                                    basis: LocalBasis::from_tangent(orig, cell_tan),
                                     inline_len: step_h, ascent: r_em * 0.5, descent: r_em * 0.5,
                                 };
                                 cells.push(ReadingCell {
-                                    pair_idx: 0, rp: first_rp, unit: ru, orig, adv: [0.0, canon_f64(step_h)],
+                                    pair_idx: 0, rp: first_rp, unit: ru, orig, adv,
                                     bidi_level: 0, own_bounds: union_frame_bounds(std::iter::once(&cell_box)), glyph_place,
                                 });
                             }
                             frag_plans.push(ReadingFragPlan {
                                 group: vec![first_rp],
-                                origin: [canon_f64(col_x), canon_f64(col_top)],
-                                tangent: [0.0, 1.0],
+                                origin: frag_orig,
+                                tangent: frag_tan,
                                 ascent: r_em * 0.5,
                                 descent: r_em * 0.5,
                                 cells,
@@ -1893,7 +1940,7 @@ fn assemble_lines_into(
                                 let step = (base_span - r_total) / unit_count as f64;
                                 (span.low + step * 0.5, step)
                             };
-                            frag_plans.push(build_ordinary_plan(base_origin, line.tangent, group.to_vec(), r_start, r_gap, r_ascent, r_descent, cross_dist));
+                            frag_plans.push(build_ordinary_plan(base_origin, line.tangent, path_curve, group.to_vec(), r_start, r_gap, r_ascent, r_descent, cross_dist));
                         }
                     }
                     pi = pj;
@@ -1904,8 +1951,8 @@ fn assemble_lines_into(
                     let g_base_end = fp.group[fp.group.len() - 1].base_end;
                     let g_aux_start = fp.group[0].aux_start;
                     let g_aux_end = fp.group[fp.group.len() - 1].aux_end;
-                    let aux_frag_idx = fragments.len() as u64;
-                    fragments.push(ResultFragment {
+                    let aux_frag_idx = sink.fragments.len() as u64;
+                    sink.fragments.push(ResultFragment {
                         source: ResultRef {
                             base: TextRange::new((g_base_start - byte_shift) as u64, (g_base_end - g_base_start) as u64),
                             aux: Some((fp.group[0].mark, TextRange::new(g_aux_start as u64, (g_aux_end - g_aux_start) as u64))),
@@ -1917,7 +1964,7 @@ fn assemble_lines_into(
                         row: line.row,
                         region: line.region,
                     });
-                    frag_line_idx.push(local_li);
+                    sink.frag_line_idx.push(local_li);
 
                     let mut pair_run_bounds: Vec<Option<[f64; 4]>> = vec![None; fp.group.len()];
                     for cell in &fp.cells {
@@ -1959,16 +2006,16 @@ fn assemble_lines_into(
                         let u_aux_s = cell.rp.aux_start + ru.story_start;
                         let u_aux_e = cell.rp.aux_start + ru.story_end;
                         let pface = match &ru.face {
-                            Some(inst) => Some(faces_tbl.intern(inst)?),
+                            Some(inst) => Some(sink.faces_tbl.intern(inst)?),
                             None => None,
                         };
                         let inner_stops: Vec<usize> = ru.internal_stops.iter().map(|&at| cell.rp.aux_start + at).collect();
                         let cl_stops = build_unit_stops(
                             u_aux_s as u64, u_aux_e as u64, &inner_stops, cell.bidi_level, cell.orig, cell.adv, false, rt.transform,
                         );
-                        let aux_cl_idx = clusters.len() as u64;
-                        *total_stops = total_stops.saturating_add(cl_stops.len());
-                        clusters.push(ResultCluster {
+                        let aux_cl_idx = sink.clusters.len() as u64;
+                        sink.total_stops = sink.total_stops.saturating_add(cl_stops.len());
+                        sink.clusters.push(ResultCluster {
                             fragment: aux_frag_idx,
                             source: ResultRef {
                                 base: TextRange::new((cell.rp.base_start - byte_shift) as u64, (cell.rp.base_end - cell.rp.base_start) as u64),
@@ -1980,7 +2027,7 @@ fn assemble_lines_into(
                             advance: cell.adv,
                             stops: cl_stops.into(),
                         });
-                        cluster_line_idx.push(local_li);
+                        sink.cluster_line_idx.push(local_li);
 
                         if rt.hidden { continue; }
                         let Some(ref f_inst) = ru.face else { continue };
@@ -1991,53 +2038,87 @@ fn assemble_lines_into(
                         let upem = ru.units_per_em();
                         let (sx, sy) = (ru.face_size * ru.width_ratio * ru.scale_x, ru.face_size * ru.scale_y);
                         let synth_bold = (f_inst.synthesis & 1) != 0;
-                        let ug = *next_unit_group;
-                        *next_unit_group += 1;
+                        let ug = sink.next_unit_group;
+                        sink.next_unit_group += 1;
+                        let slot = GlyphSlot {
+                            cluster: Some(aux_cl_idx),
+                            in_silhouette: !ru.is_whitespace,
+                            line_idx: local_li,
+                            source_start: pair_first_base,
+                            is_aux: true,
+                            stacked: r_stacked,
+                            unit_group_id: ug,
+                            piece_start: rt.piece_start,
+                            piece_len: rt.piece_len,
+                        };
                         let (mut pen_x, mut pen_y) = (0.0f64, 0.0f64);
                         for g in &ru.glyphs {
-                            if let Some((outline, okey)) = outline_cache.get_or_extract_with_key(
+                            let (gx, gy) = (f64::from(g.x_offset) / upem, f64::from(g.y_offset) / upem);
+                            let direct_base_m = match cell.glyph_place {
+                                ReadingGlyphPlace::Ordinary => Some(match ru.orientation {
+                                    ResolvedOrientation::Horizontal | ResolvedOrientation::VerticalUpright => Affine64([
+                                        sx, 0.0, 0.0, sy, cell.orig[0] + (pen_x + gx) * sx, cell.orig[1] - (pen_y + gy) * sy,
+                                    ]),
+                                    ResolvedOrientation::VerticalSideways => {
+                                        let cs = face_line_metrics(Some(f_inst), ru.face_size, ru.scale_x, ru.scale_y, writing, ru.orientation).sideways_center_shift;
+                                        let (lx, ly) = ((pen_x + gx) * sx, -(pen_y + gy) * sy);
+                                        Affine64([0.0, sx, -sy, 0.0, cell.orig[0] + cs - ly, cell.orig[1] + lx])
+                                    }
+                                }),
+                                ReadingGlyphPlace::OrdinaryCurved { sample, total_asc, u_adv } => {
+                                    let is_sideways = ru.orientation == ResolvedOrientation::VerticalSideways;
+                                    let cs = if is_sideways {
+                                        face_line_metrics(Some(f_inst), ru.face_size, ru.scale_x, ru.scale_y, writing, ru.orientation).sideways_center_shift
+                                    } else {
+                                        0.0
+                                    };
+                                    let (ldx, ldy) = if writing == WritingMode::HorizontalTb || is_sideways {
+                                        (-u_adv * 0.5 + (pen_x + gx) * sx, -(pen_y + gy) * sy)
+                                    } else {
+                                        ((pen_x + gx) * sx, -u_adv * 0.5 - (pen_y + gy) * sy)
+                                    };
+                                    Some(Affine64(curve_cell_transform(sample, writing, is_sideways, total_asc + cs, ldx, ldy, sx, sy)))
+                                }
+                                ReadingGlyphPlace::ZhuyinBody { rig, room_x0, local_y, r_em } => Some(rig.compose(Affine64([
+                                    sx, 0.0, 0.0, sy, room_x0 + (pen_x + gx) * sx, local_y + r_em * 0.85 - gy * sy,
+                                ]))),
+                                ReadingGlyphPlace::ZhuyinNeutral { .. } | ReadingGlyphPlace::ZhuyinSide { .. } => None,
+                            };
+                            let color_done = if let Some(base_m) = direct_base_m {
+                                sink.try_emit_color_glyph(
+                                    f_inst, g.gid, ru.face_size, r_paint.as_deref(),
+                                    base_m, rt.transform, slot, &empty_key, outline_cache,
+                                )?
+                            } else {
+                                false
+                            };
+                            if !color_done && let Some((outline, okey)) = outline_cache.get_or_extract_with_key(
                                 f_inst.loaded.key.0, f_inst.loaded.face_index, &f_inst.instance, synth_bold, GlyphId::new(g.gid),
                             ) {
-                                let (gx, gy) = (f64::from(g.x_offset) / upem, f64::from(g.y_offset) / upem);
-                                let base_m = match cell.glyph_place {
-                                    ReadingGlyphPlace::Ordinary => match ru.orientation {
-                                        ResolvedOrientation::Horizontal | ResolvedOrientation::VerticalUpright => Affine64([
-                                            sx, 0.0, 0.0, sy, cell.orig[0] + (pen_x + gx) * sx, cell.orig[1] - (pen_y + gy) * sy,
-                                        ]),
-                                        ResolvedOrientation::VerticalSideways => {
-                                            let cs = face_line_metrics(Some(f_inst), ru.face_size, ru.scale_x, ru.scale_y, writing, ru.orientation).sideways_center_shift;
-                                            let (lx, ly) = ((pen_x + gx) * sx, -(pen_y + gy) * sy);
-                                            Affine64([0.0, sx, -sy, 0.0, cell.orig[0] + cs - ly, cell.orig[1] + lx])
+                                let base_m = match direct_base_m {
+                                    Some(m) => m,
+                                    None => match cell.glyph_place {
+                                        ReadingGlyphPlace::ZhuyinNeutral { rig, col_x, local_mid_y } => {
+                                            let [ox0, oy0, ox1, oy1] = outline_ink_bounds(&outline, sx, sy);
+                                            rig.compose(Affine64([sx, 0.0, 0.0, sy, col_x - (ox0 + ox1) * 0.5, local_mid_y - (oy0 + oy1) * 0.5]))
                                         }
+                                        ReadingGlyphPlace::ZhuyinSide { rig, tone_x0, tone_x1, tone_y } => {
+                                            let [ox0, oy0, ox1, oy1] = outline_ink_bounds(&outline, sx, sy);
+                                            rig.compose(Affine64([sx, 0.0, 0.0, sy, ((tone_x0 + tone_x1) * 0.5 - (ox0 + ox1) * 0.5).max(tone_x0 - ox0), tone_y - (oy0 + oy1) * 0.5]))
+                                        }
+                                        _ => unreachable!(),
                                     },
-                                    ReadingGlyphPlace::ZhuyinBody { room_x0, r_em } => Affine64([
-                                        sx, 0.0, 0.0, sy, room_x0 + (pen_x + gx) * sx, cell.orig[1] + r_em * 0.85 - gy * sy,
-                                    ]),
-                                    ReadingGlyphPlace::ZhuyinNeutral { col_x, neutral_h } => {
-                                        let [ox0, oy0, ox1, oy1] = outline_ink_bounds(&outline, sx, sy);
-                                        Affine64([sx, 0.0, 0.0, sy, col_x - (ox0 + ox1) * 0.5, (cell.orig[1] + neutral_h * 0.5) - (oy0 + oy1) * 0.5])
-                                    }
-                                    ReadingGlyphPlace::ZhuyinSide { tone_x0, tone_x1, tone_y } => {
-                                        let [ox0, oy0, ox1, oy1] = outline_ink_bounds(&outline, sx, sy);
-                                        Affine64([sx, 0.0, 0.0, sy, ((tone_x0 + tone_x1) * 0.5 - (ox0 + ox1) * 0.5).max(tone_x0 - ox0), tone_y - (oy0 + oy1) * 0.5])
-                                    }
                                 };
-                                let m = rt.transform.compose(base_m).canonical();
-                                let pid = pending_instances.len();
-                                let in_sil = !ru.is_whitespace;
-                                pending_instances.push(PendingInstance {
-                                    outline, outline_key: okey, glyph_face: Some(Arc::clone(f_inst)), gid: Some(g.gid),
-                                    cluster: Some(aux_cl_idx), transform: m, in_silhouette: in_sil, line_idx: local_li,
-                                });
-                                if in_sil { silhouette_entries.push(CoverageRef::Instance(pid as u64)); }
-                                let seq = *next_leaf_seq;
-                                *next_leaf_seq += 1;
-                                paint_leaves.push(LeafPaintItem {
-                                    kind: LeafKind::Instance(pid), cov_ref: CoverageRef::Instance(pid as u64),
-                                    letter_coverage: in_sil, source_start: pair_first_base, is_aux: true, seq,
-                                    stacked: r_stacked, unit_group_id: ug, paint: r_paint.clone(), paint_key: Arc::clone(&r_pkey),
-                                    piece_start: rt.piece_start, piece_len: rt.piece_len,
-                                });
+                                sink.push_instance(
+                                    outline,
+                                    okey,
+                                    Some(Arc::clone(f_inst)),
+                                    Some(g.gid),
+                                    rt.transform.compose(base_m).canonical(),
+                                    r_paint.clone(),
+                                    Arc::clone(&r_pkey),
+                                    slot,
+                                );
                             }
                             pen_x += f64::from(g.x_advance) / upem;
                             pen_y += f64::from(g.y_advance) / upem;
@@ -2052,7 +2133,7 @@ fn assemble_lines_into(
             (line.story_start - byte_shift) as u64,
             line.content_end.saturating_sub(line.story_start) as u64,
         );
-        edit_lines.push(LineEditInfo {
+        sink.edit_lines.push(LineEditInfo {
             row: line.row,
             region: line.region,
             paragraph_index: line.para_index,
@@ -2131,7 +2212,7 @@ pub(crate) fn assemble_proposal(
                 Some(Arc::clone(hit))
             } else {
                 let mut local = AsmSink::default();
-                assemble_lines_into(story, writing, paragraphs, shaped, lines_p, &empty_plan, 0, None, &run_bounds, &default_paint, &char_paints, &bar_outline, &missing_outline, true, para.story_start, outline_cache, &mut local)?;
+                assemble_lines_into(story, writing, paragraphs, shaped, lines_p, None, &empty_plan, 0, None, &run_bounds, &default_paint, &char_paints, &bar_outline, &missing_outline, true, para.story_start, outline_cache, &mut local)?;
                 if local.had_uncacheable_glyph { None } else {
                     let built = Arc::new(local);
                     asm_cache.insert(akey, Arc::clone(&built));
@@ -2145,7 +2226,7 @@ pub(crate) fn assemble_proposal(
                 continue;
             }
         }
-        assemble_lines_into(story, writing, paragraphs, shaped, lines_p, &plan, global_cell_cursor, whole_bounds, &run_bounds, &default_paint, &char_paints, &bar_outline, &missing_outline, false, 0, outline_cache, &mut sink)?;
+        assemble_lines_into(story, writing, paragraphs, shaped, lines_p, flow.path_curve.as_ref(), &plan, global_cell_cursor, whole_bounds, &run_bounds, &default_paint, &char_paints, &bar_outline, &missing_outline, false, 0, outline_cache, &mut sink)?;
         global_cell_cursor += para_cell_count;
         ls = le;
     }

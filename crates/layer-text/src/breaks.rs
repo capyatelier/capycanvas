@@ -1,6 +1,6 @@
 use crate::analyze::{BreakKind, Paragraph};
 use crate::api::{AutoBlockAdjustment, ComposeError, Work};
-use crate::curve::{CurveSample, frame_curve, path_alignment_shift, path_anchor_offset};
+use crate::curve::{CurveSample, MeasuredCurve, frame_curve, path_alignment_shift, path_anchor_offset};
 use crate::east_asian::{unit_is_hanging_stop, unit_placed_ink_inline_end};
 use crate::metrics::{
     LineBandMetrics, UnitMetrics, apply_annotation_unit_widths, compute_band_metrics,
@@ -17,6 +17,8 @@ use layer_core::authored::{
         ParagraphStyle, PathAlign, Story, TextAlign, WritingMode, canon_f64,
     },
 };
+
+use std::sync::Arc;
 
 #[derive(Clone, Debug)]
 pub struct PlacedUnit {
@@ -59,6 +61,7 @@ pub struct FlowLayout {
     pub consumed_end: usize,
     pub auto_block: Option<AutoBlockAdjustment>,
     pub has_single_letter_line: bool,
+    pub path_curve: Option<(Arc<MeasuredCurve>, f64, f64)>,
 }
 
 pub(crate) struct LineStack {
@@ -1101,6 +1104,7 @@ fn flow_path(
             consumed_end: 0,
             auto_block: None,
             has_single_letter_line: false,
+            path_curve: None,
         });
     };
     let sp = &shaped[0];
@@ -1151,6 +1155,7 @@ fn flow_path(
                 consumed_end: 0,
                 auto_block: None,
                 has_single_letter_line: false,
+                path_curve: None,
             });
         }
         return Ok(FlowLayout {
@@ -1158,6 +1163,7 @@ fn flow_path(
             consumed_end: 0,
             auto_block: None,
             has_single_letter_line: false,
+            path_curve: None,
         });
     }
 
@@ -1208,6 +1214,7 @@ fn flow_path(
             consumed_end: 0,
             auto_block: None,
             has_single_letter_line: false,
+            path_curve: None,
         });
     }
 
@@ -1301,7 +1308,7 @@ fn flow_path(
             content_end,
             unit_range: (0, end),
             baseline_origin: frag_origin,
-            tangent: first_sample.tangent,
+            tangent: visual_units[0].path_sample.unwrap_or(first_sample).tangent,
             band,
             paragraph_level: para.paragraph_level,
             inline_start: 0.0,
@@ -1312,6 +1319,7 @@ fn flow_path(
         consumed_end: line_story_end,
         auto_block: None,
         has_single_letter_line: false,
+        path_curve: Some((Arc::new(curve), win_start, normal_shift)),
     })
 }
 
@@ -1422,6 +1430,7 @@ pub(crate) fn flow_story_opts(
                 consumed_end: 0,
                 auto_block: None,
                 has_single_letter_line: false,
+                path_curve: None,
             });
         }
         if overset {
@@ -1708,5 +1717,6 @@ pub(crate) fn flow_story_opts(
         consumed_end,
         auto_block,
         has_single_letter_line: false,
+        path_curve: None,
     })
 }

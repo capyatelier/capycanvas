@@ -704,7 +704,8 @@ when a mixed-unit comparison or open Auto put it earlier. Never wrap a negative 
 At F4 = 120% on an open path, Auto leaves zero capacity. On a 100 px loop,
 80 to 120 traverses 40 px across the seam. Flip changes the side for alignment without mirroring
 glyphs. Place rigid cells tangent at advance midpoints, rotating local inline onto the directed
-tangent. Vertical down on a downward line is unchanged. P1 anchors a point line, aligns within
+tangent. Turn a combined upright cell as one, including its internal stops. Each reading letter
+has its own station (§8). Vertical down on a downward line is unchanged. P1 anchors a point line, aligns within
 the path window or operates on each available line piece. On a directed path the low station
 is F4 and the high station is the resolved F5, after limits. P1 start binds to low for LTR
 and high for RTL. End binds to the other station. Center binds to the midpoint. Lay out the
@@ -951,7 +952,7 @@ Use U+2022 for dot and U+FE45 for sesame. When an underline, emphasis and a read
 side, reserve them in that order outward from the base without overlap. The reading can span
 several base cells. Center
 apart readings per pair and together readings across the surviving line portion, retaining
-all pair boundaries. In Apart and Together, where several pairs lie wholly in one combined cell, set their readings consecutively in base source order as a separate row centered on the cell. Use their summed advance for overhang and widening. Keep each pair’s fragment, style, addresses and Run box. Stack Zhuyin beside the base with its tones. For automatic overhang allow
+all pair boundaries. On the unrolled path measure each reading letter’s advance midpoint from the center of the base span. Add that signed distance to the center station. Use the directed tangent there for the cell, glyphs and caret stops, offset along the normal into the reading lane. In Apart and Together, where several pairs lie wholly in one combined cell, set their readings consecutively in base source order as a separate row centered on the cell. Use their summed advance for overhang and widening. Keep each pair’s fragment, style, addresses and Run box. Stack Zhuyin beside the base with its tones. For automatic overhang allow
 up to half a reading em into a clear adjacent cell, never through an edge or another annotation.
 Widen the occupied advance for the remainder. A 40 px pair with a 50 px reading and no overhang
 cannot fit a 45 px column. Check again after centering and at the F12 limit. Stop before that pair.
