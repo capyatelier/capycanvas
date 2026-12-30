@@ -643,9 +643,9 @@ impl Story {
         let slice = &self.text[start..end];
         let (first_p, last_p) = (para_of(&self.text, start), para_of(&self.text, end));
         let at_start = start == 0 || self.text.as_bytes()[start - 1] == b'\n';
-        let at_end = end == self.text.len() || self.text.as_bytes()[end] == b'\n';
+        let at_end = end == self.text.len() || (!slice.ends_with('\n') && self.text.as_bytes()[end] == b'\n');
         let first_complete = !slice.is_empty() && at_start && (slice.contains('\n') || at_end);
-        let last_complete = !slice.is_empty() && !slice.ends_with('\n') && at_end && (slice.contains('\n') || at_start);
+        let last_complete = !slice.is_empty() && at_end && (slice.contains('\n') || at_start);
         let (mut next_mark, mut spans) = (1u64, Vec::new());
         for sp in self.spans.iter() {
             let (s, e) = (sp.range.start as usize, (sp.range.start + sp.range.len) as usize);
@@ -717,12 +717,23 @@ impl Story {
         para_rows.extend_from_slice(&self.para_rows[..first_p]);
         let hf = self.para_rows[first_p];
         if clip_rows.len() == 1 {
-            para_rows.push((if clip.first_complete && host_pre_empty && host_suf_empty { clip_rows[0].0 + pb } else { hf.0 }, hf.1));
+            para_rows.push(if clip.first_complete && host_pre_empty && host_suf_empty {
+                (clip_rows[0].0 + pb, clip_rows[0].1 + cb)
+            } else {
+                hf
+            });
         } else {
-            para_rows.push((if clip.first_complete && host_pre_empty { clip_rows[0].0 + pb } else { hf.0 }, hf.1));
+            para_rows.push(if clip.first_complete && host_pre_empty {
+                (clip_rows[0].0 + pb, clip_rows[0].1 + cb)
+            } else {
+                hf
+            });
             for &(p, c) in &clip_rows[1..clip_rows.len() - 1] { para_rows.push((p + pb, c + cb)); }
             let &(lp, lc) = clip_rows.last().unwrap();
-            para_rows.push((if clip.last_complete && host_suf_empty { lp + pb } else { self.para_rows[last_p].0 }, lc + cb));
+            let last_has_bytes = !clip.story.text.ends_with('\n');
+            let last_p_style = if clip.last_complete && host_suf_empty { lp + pb } else { self.para_rows[last_p].0 };
+            let last_c_style = if last_has_bytes || host_suf_empty { lc + cb } else { self.para_rows[last_p].1 };
+            para_rows.push((last_p_style, last_c_style));
         }
         para_rows.extend_from_slice(&self.para_rows[last_p + 1..]);
         if is_empty_line(&new_text, start) { para_rows[first_p].1 = clip_rows[0].1 + cb; }
@@ -1291,5 +1302,59 @@ mod letter_span_tests {
         let SpanBody::Treatment(inner) = &with_outer.spans[1].body else { panic!("inner") };
         assert_eq!((outer.unit, outer.order, inner.unit), (None, Some(5), Some(TreatmentUnit::EachLetter)));
         assert!(with_outer.canonical_encode().is_ok());
+    }
+
+    #[test]
+    fn pasting_complete_paragraph_keeps_its_insertion_style() {
+        let sized = |words: &str, px: f64, align: TextAlign| {
+            let cs = CharStyle { size: Some(px), ..CharStyle::new(0) };
+            let ps = ParagraphStyle { alignment: Some(align), ..ParagraphStyle::default() };
+            Story::plain(words, FontDescriptor::new(vec![Arc::from("Sans")]), cs, ps, WritingMode::HorizontalTb).unwrap()
+        };
+        let src = sized("Big", 40.0, TextAlign::Center);
+        let whole_clip = src.copy_range(0, 3).unwrap();
+        let part_clip = src.copy_range(0, 2).unwrap();
+
+        let empty_host = sized("", 12.0, TextAlign::Start);
+        let into_empty = empty_host.paste_range(0, 0, &whole_clip).unwrap();
+        let row = into_empty.para_rows[0];
+        assert_eq!(into_empty.paragraphs[row.0 as usize].alignment, Some(TextAlign::Center));
+        assert_eq!(into_empty.chars[row.1 as usize].size, Some(40.0));
+
+        let full_host = sized("Small", 12.0, TextAlign::Start);
+        let replaced = full_host.paste_range(0, 5, &whole_clip).unwrap();
+        let row = replaced.para_rows[0];
+        assert_eq!(replaced.chars[row.1 as usize].size, Some(40.0));
+
+        let fragment = empty_host.paste_range(0, 0, &part_clip).unwrap();
+        assert_eq!(fragment.chars[fragment.para_rows[0].1 as usize].size, Some(12.0));
+
+        let multi = sized("One\nTwo", 40.0, TextAlign::Center);
+        let multi_clip = multi.copy_range(0, 7).unwrap();
+        let multi_pasted = empty_host.paste_range(0, 0, &multi_clip).unwrap();
+        assert_eq!(multi_pasted.chars[multi_pasted.para_rows[0].1 as usize].size, Some(40.0));
+        assert_eq!(multi_pasted.chars[multi_pasted.para_rows[1].1 as usize].size, Some(40.0));
+
+        let host_ab = sized("AB", 40.0, TextAlign::Start)
+            .restyle_paragraphs(0, 2, |p| p.first_indent = Some(Length::em(1.0)))
+            .unwrap();
+        let rich = sized("X\nY", 80.0, TextAlign::Center);
+        let trailing_nl = rich.copy_range(0, 2).unwrap();
+        assert!(!trailing_nl.last_complete);
+        let before_ab = host_ab.paste_range(0, 0, &trailing_nl).unwrap();
+        assert_eq!(before_ab.chars[before_ab.para_rows[1].1 as usize].size, Some(40.0));
+        assert_eq!(before_ab.paragraphs[before_ab.para_rows[1].0 as usize].first_indent, Some(Length::em(1.0)));
+
+        let rich_space = sized("X\n Y", 80.0, TextAlign::Center);
+        let with_space = rich_space.copy_range(0, 3).unwrap();
+        let space_before_ab = host_ab.paste_range(0, 0, &with_space).unwrap();
+        assert_eq!(space_before_ab.chars[space_before_ab.para_rows[1].1 as usize].size, Some(80.0));
+
+        let whole_nl_src = sized("X\n", 80.0, TextAlign::Center);
+        let whole_nl = whole_nl_src.copy_range(0, 2).unwrap();
+        assert!(whole_nl.last_complete);
+        let whole_into_empty = empty_host.paste_range(0, 0, &whole_nl).unwrap();
+        assert_eq!(whole_into_empty.paragraphs[whole_into_empty.para_rows[1].0 as usize].alignment, Some(TextAlign::Center));
+        assert_eq!(whole_into_empty.chars[whole_into_empty.para_rows[1].1 as usize].size, Some(80.0));
     }
 }

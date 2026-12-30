@@ -332,13 +332,14 @@ fn story_random_edit_sequence_matches_simple_model_and_roundtrips() {
                 let first_p = model_text[..start].bytes().filter(|&x| x == b'\n').count();
                 let last_p = model_text[..end].bytes().filter(|&x| x == b'\n').count();
                 let at_s = start == 0 || model_text.as_bytes()[start - 1] == b'\n';
-                let at_e = end == model_text.len() || model_text.as_bytes()[end] == b'\n';
+                let at_line_end = end == model_text.len() || model_text.as_bytes()[end] == b'\n';
+                let at_e = end == model_text.len() || (!sl.ends_with('\n') && model_text.as_bytes()[end] == b'\n');
                 let fc = !sl.is_empty() && at_s && (sl.contains('\n') || at_e);
-                let lc = !sl.is_empty() && !sl.ends_with('\n') && at_e && (sl.contains('\n') || at_s);
+                let lc = !sl.is_empty() && at_e && (sl.contains('\n') || at_s);
                 assert_eq!((c.first_complete, c.last_complete), (fc, lc));
                 let mut ins = model_ins[first_p..=last_p].to_vec();
                 if sl.starts_with('\n') { ins[0] = typing(&model_text, &model_bytes, &model_ins, start, start); }
-                if sl.ends_with('\n') && !at_e { ins[last_p - first_p] = typing(&model_text, &model_bytes, &model_ins, end - 1, end - 1); }
+                if sl.ends_with('\n') && !at_line_end { ins[last_p - first_p] = typing(&model_text, &model_bytes, &model_ins, end - 1, end - 1); }
                 clip = Some(ModelClip { clip: c, text: sl.to_string(), bytes: model_bytes[start..end].to_vec(), paras: model_paras[first_p..=last_p].to_vec(), ins, fc, lc });
             }
             _ => {
@@ -354,15 +355,25 @@ fn story_random_edit_sequence_matches_simple_model_and_roundtrips() {
                 let mut next_p = Vec::new();
                 let mut next_i = Vec::new();
                 if cp.len() == 1 {
-                    next_p.push(if fc && pre_empty && suf_empty { cp[0].clone() } else { model_paras[first_p].clone() });
-                    next_i.push(model_ins[first_p].clone());
+                    if fc && pre_empty && suf_empty {
+                        next_p.push(cp[0].clone());
+                        next_i.push(ins[0].clone());
+                    } else {
+                        next_p.push(model_paras[first_p].clone());
+                        next_i.push(model_ins[first_p].clone());
+                    }
                 } else {
-                    next_p.push(if fc && pre_empty { cp[0].clone() } else { model_paras[first_p].clone() });
-                    next_i.push(model_ins[first_p].clone());
+                    if fc && pre_empty {
+                        next_p.push(cp[0].clone());
+                        next_i.push(ins[0].clone());
+                    } else {
+                        next_p.push(model_paras[first_p].clone());
+                        next_i.push(model_ins[first_p].clone());
+                    }
                     next_p.extend_from_slice(&cp[1..cp.len() - 1]);
                     next_i.extend_from_slice(&ins[1..ins.len() - 1]);
                     next_p.push(if lc && suf_empty { cp.last().unwrap().clone() } else { model_paras[last_p].clone() });
-                    next_i.push(ins.last().unwrap().clone());
+                    next_i.push(if !ct.ends_with('\n') || suf_empty { ins.last().unwrap().clone() } else { model_ins[last_p].clone() });
                 }
                 if blank(&model_text, first_p) { next_i[0] = ins[0].clone(); }
                 model_paras.splice(first_p..=last_p, next_p);
