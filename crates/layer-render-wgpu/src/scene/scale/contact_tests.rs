@@ -674,12 +674,18 @@ fn predicted_batches(target:SourceTarget,style:&layer_render::DabStyle,stroke:u6
     [batch(layer_render::DabBatchKind::Persistent,0),batch(layer_render::DabBatchKind::Preview,1)]
 }
 #[allow(clippy::too_many_arguments)]
-fn predicted_frame(r:&mut WgpuRasterizer,frame:FramePacket<'_>,target:SourceTarget,style:&layer_render::DabStyle,stroke:u64,dabs:&[layer_render::Dab;2],start:bool,time:f32)
-    ->crate::test_support::PassCounts {
+fn predicted_frame_with(r:&mut WgpuRasterizer,frame:FramePacket<'_>,target:SourceTarget,style:&layer_render::DabStyle,stroke:u64,dabs:&[layer_render::Dab;2],start:bool,time:f32,
+    submit:impl FnOnce(&mut WgpuRasterizer,FramePacket<'_>),
+)->crate::test_support::PassCounts {
     let batches=predicted_batches(target,style,stroke,dabs,start);
     let counts=crate::test_support::PassCounts::snapshot();
-    crate::test_support::submit_ready(r,FramePacket {dabs,dab_batches:&batches,time_seconds:time,..frame}).unwrap();
+    submit(r,FramePacket {dabs,dab_batches:&batches,time_seconds:time,..frame});
     crate::test_support::PassCounts::snapshot().delta(counts)
+}
+#[allow(clippy::too_many_arguments)]
+fn predicted_frame(r:&mut WgpuRasterizer,frame:FramePacket<'_>,target:SourceTarget,style:&layer_render::DabStyle,stroke:u64,dabs:&[layer_render::Dab;2],start:bool,time:f32)
+    ->crate::test_support::PassCounts {
+    predicted_frame_with(r,frame,target,style,stroke,dabs,start,time,|r,frame|crate::test_support::submit_ready(r,frame).unwrap())
 }
 fn in_contact(counts:&crate::test_support::PassCounts)->bool {counts.unit_acceptances==0}
 fn predicted_stroke(preset:DefaultBrushPreset,xs:&[f32])->Vec<crate::test_support::PassCounts> {
@@ -813,7 +819,8 @@ fn a_contact_frame_after_the_first_refreshes_the_navigator_from_the_view_window_
     let xs=[300.,304.,308.,312.,316.,320.,324.,328.,332.,336.,340.,344.];
     let frames:Vec<_>=xs.windows(2).enumerate().map(|(step,pair)| {
         let revision=r.navigator.revision;let time=0.01*(step+1) as f32;
-        let counts=predicted_frame(&mut r,frame,target,&style,1,&[material_dab(pair[0],300.,&style),material_dab(pair[1],300.,&style)],step==0,time);
+        let counts=predicted_frame_with(&mut r,frame,target,&style,1,&[material_dab(pair[0],300.,&style),material_dab(pair[1],300.,&style)],step==0,time,
+            |r,frame|if step==0 {submit_decoded(r,frame);}else {crate::test_support::submit_ready(r,frame).unwrap()});
         (counts,r.navigator.revision-revision,r.navigator.pending(),time)
     }).collect();
     let contact:Vec<_>=frames.iter().enumerate().filter(|(_,(counts,..))|in_contact(counts)).map(|(step,_)|step).collect();
