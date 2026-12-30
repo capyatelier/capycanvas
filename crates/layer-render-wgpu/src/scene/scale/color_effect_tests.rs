@@ -278,11 +278,11 @@ fn native_pointwise_batches(preload: bool, admitted: bool) {
         assert!(cached.scale_display.as_ref().unwrap().retained_ready(),"the loaded source must settle its display");
     }
     insert_occurrence(&mut doc, effect, 0);
-    let mut source_bytes = None;
+    let mut source_decodes = None;
     for (state, threshold) in [0.31, 0.47, 0.63, 0.38].into_iter().enumerate().take(if admitted { 4 } else { 3 }) {
         set_effect_value(&mut doc, effect, "threshold", EffectValue::Number(threshold));
         if state == 2 {
-            source_bytes = None;
+            source_decodes = None;
             coverage_mask(&mut doc, effect, [11, -7], Some(layer_core::Selection::polygon(vec![
                 layer_core::Point { x: 109., y: 37. }, layer_core::Point { x: (extent[0]-14) as f32, y: 91. },
                 layer_core::Point { x: (extent[0]-206) as f32, y: 767. }, layer_core::Point { x: 7., y: 599. },
@@ -331,8 +331,10 @@ fn native_pointwise_batches(preload: bool, admitted: bool) {
             let passes = cached.scene.as_ref().unwrap().effect_passes;
             assert!(passes <= u64::from(pages), "each native page runs the effect at most once: {passes} for {pages} pages");
         }
-        let bytes = cached.source_tiles.borrow().gpu_bytes();
-        if let Some(expected) = source_bytes { assert!(bytes <= expected, "a settings change decodes no further sources: {bytes} of {expected}"); } else { source_bytes = Some(bytes); }
+        if admitted {
+            let decodes = cached.source_cache_work()[1];
+            if let Some(expected) = source_decodes { assert_eq!(decodes, expected, "a settings change decodes no further sources: {decodes} of {expected}"); } else { source_decodes = Some(decodes); }
+        }
         if let Some(independent)=independent_expected {
             let mut capture=cached.snapshot_gpu().capture_scene(doc.snapshot(),layer_core::SceneScope::All,Default::default()).unwrap();
             assert_eq!(capture.read_region([0,0,extent[0],extent[1]]).unwrap(),independent,

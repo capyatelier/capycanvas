@@ -2058,3 +2058,229 @@ fn unused_next_mip_is_skipped_and_reduces_on_blend_band_zoom_and_abandonment() {
     let max_diff = actual.iter().zip(&expected).map(|(&a, &b)| a.abs_diff(b)).max().unwrap();
     assert!(max_diff <= 1, "re-presenting previous blend view after abandoned mip retirement must match pre-abandonment pixels: max_diff={max_diff}");
 }
+
+#[test]
+fn orphaned_parent_stream_does_not_keep_pivot_refinement_spinning() {
+    let extent = [1024, 512];
+    let mut doc = document_at(extent);
+    let below = paint_occurrence(&mut doc, "Below", Some(rgba8_source(extent, |x, y| [(x % 241) as u8, (y % 233) as u8, 120, 255])));
+    let top = paint_occurrence(&mut doc, "Top", Some(rgba8_source(extent, |x, y| [(y % 251) as u8, 90, (x % 239) as u8, 160])));
+    set_root_entries(&mut doc, vec![top, below]);
+    let mut r = WgpuRasterizer::new_native_headless(doc.composition().color).unwrap();
+    layer_render::CanvasRenderer::set_working_layer(&mut r, Some(top));
+    let mut frame = FramePacket { composite_all: false, ..packet(doc.scene(), extent) };
+    frame.view.width_px = extent[0] / 2;
+    frame.view.height_px = extent[1] / 2;
+    frame.view.document_to_surface = [0.5, 0., 0., 0.5, 0., 0.];
+    crate::test_support::submit_settled(&mut r, frame);
+    let top_index = doc.scene().order().iter().position(|&handle| handle == top).unwrap();
+    paint_mut(&mut doc, top_index).base = Some(layer_core::authored::PaintBase::new(
+        rgba8_source(extent, |x, y| [(x % 233) as u8, (y % 229) as u8, 40, 200]).into(),
+    ));
+    let mut frame = FramePacket { composite_all: false, ..packet(doc.scene(), extent) };
+    frame.view.width_px = extent[0] / 2;
+    frame.view.height_px = extent[1] / 2;
+    frame.view.document_to_surface = [0.5, 0., 0., 0.5, 0., 0.];
+    crate::test_support::submit_settled(&mut r, frame);
+
+    let region = pages::bounds([0, 0], 1, extent);
+    let below_target = doc.scene().source_target(below).unwrap();
+    {
+        let mut scene = r.scene.take().unwrap();
+        let mut cache = r.scale_display.take().unwrap();
+        assert_eq!(cache.plan.level, 1);
+        assert!(cache.pivot_edited());
+        assert!(!cache.pivot_missing(region));
+        evict_composite_pages(&cache, &[region]);
+        cache.pages.lock().unwrap().remove_source_level(below_target, 1);
+        let root = cache.graph.root.clone().unwrap();
+        let tiled = use_tiles(&r, cache.plan, frame, Some(&scene));
+        let requests = cache.region_sources(&scene, &r, frame, region, tiled);
+        let mut encoder = submission::CommandEncoder::new(&r.device, &Default::default());
+        let accepted = cache
+            .accept_parent(
+                &mut scene,
+                &mut r,
+                frame,
+                region,
+                &requests,
+                0,
+                tiled,
+                std::slice::from_ref(&root),
+                Root::Window,
+                false,
+                Class::Visible,
+                Class::Visible,
+                crate::frame_demand::Allowance::Fresh,
+                None,
+                &mut encoder,
+            )
+            .unwrap();
+        assert!(accepted.is_ok(), "orphan stream fixture must be accepted");
+        assert!(cache.streaming(region).unwrap(), "orphan stream must have pending steps");
+        assert!(cache.pivot_missing(region), "pivot half must be missing");
+        assert!(cache.cells_demand(&r, true).is_none(), "no display cell demands this region");
+        r.scale_display = Some(cache);
+        r.scene = Some(scene);
+        drop(encoder);
+    }
+    assert_eq!(r.next_frame(), layer_render::FrameDemand::Work);
+
+    for _ in 0..8 {
+        if r.next_frame() != layer_render::FrameDemand::Work {
+            break;
+        }
+        crate::test_support::submit_ready(&mut r, frame).unwrap();
+        crate::test_support::settle_decodes(&mut r);
+        r.wait_idle().unwrap();
+    }
+    let cache = r.scale_display.as_ref().unwrap();
+    assert!(!cache.streaming(region).unwrap(), "orphaned parent stream was never pruned");
+    assert!(!cache.pivot_missing(region), "missing pivot half was never rebuilt");
+    assert_ne!(r.next_frame(), layer_render::FrameDemand::Work, "renderer kept demanding work after rest");
+}
+
+#[test]
+fn orphaned_parent_stream_in_prefetch_margin_does_not_keep_display_spinning() {
+    let extent = [2048, 512];
+    let doc = document_at(extent);
+    let target = source_at(&doc, 0);
+    let mut r = WgpuRasterizer::new_native_headless(doc.composition().color).unwrap();
+    let mut frame = FramePacket { composite_all: false, ..packet(doc.scene(), extent) };
+    frame.view.width_px = 256;
+    frame.view.height_px = 256;
+    frame.view.document_to_surface = [0.5, 0., 0., 0.5, 0., 0.];
+    crate::test_support::submit_settled(&mut r, frame);
+
+    let offscreen = pages::bounds([1, 0], 1, extent);
+    let visible = display_mips::view_bounds(frame.view, extent, 0).unwrap();
+    assert!(offscreen.intersect(visible).is_empty(), "target cell must lie in the offscreen prefetch margin");
+    {
+        let mut scene = r.scene.take().unwrap();
+        let mut cache = r.scale_display.take().unwrap();
+        assert_eq!(cache.plan.level, 1);
+        assert_eq!(cache.plan.bounds.intersect(offscreen), offscreen, "offscreen cell must lie inside plan.bounds");
+        evict_composite_pages(&cache, &[offscreen]);
+        cache.evict_window(offscreen);
+        cache.pages.lock().unwrap().remove_source_level(target, 1);
+        let root = cache.graph.root.clone().unwrap();
+        let tiled = use_tiles(&r, cache.plan, frame, Some(&scene));
+        let requests = cache.region_sources(&scene, &r, frame, offscreen, tiled);
+        let mut encoder = submission::CommandEncoder::new(&r.device, &Default::default());
+        let accepted = cache
+            .accept_parent(
+                &mut scene,
+                &mut r,
+                frame,
+                offscreen,
+                &requests,
+                0,
+                tiled,
+                std::slice::from_ref(&root),
+                Root::Store,
+                false,
+                Class::Visible,
+                Class::Visible,
+                crate::frame_demand::Allowance::Fresh,
+                None,
+                &mut encoder,
+            )
+            .unwrap();
+        assert!(accepted.is_ok(), "orphan prefetch stream fixture must be accepted");
+        assert!(cache.streaming(offscreen).unwrap(), "orphan prefetch stream must have pending steps");
+        r.scale_display = Some(cache);
+        r.scene = Some(scene);
+        drop(encoder);
+    }
+    assert_eq!(r.next_frame(), layer_render::FrameDemand::Work);
+
+    for _ in 0..8 {
+        if r.next_frame() != layer_render::FrameDemand::Work {
+            break;
+        }
+        crate::test_support::submit_ready(&mut r, frame).unwrap();
+        crate::test_support::settle_decodes(&mut r);
+        r.wait_idle().unwrap();
+    }
+    let cache = r.scale_display.as_ref().unwrap();
+    assert!(!cache.streaming(offscreen).unwrap(), "orphaned prefetch-margin stream was never pruned");
+    assert!(cache.displays(offscreen), "offscreen prefetch cell was never recomposed");
+    assert_ne!(r.next_frame(), layer_render::FrameDemand::Work, "renderer kept demanding work after prefetch margin settled");
+}
+
+#[test]
+fn sleeping_cell_keeps_its_stream_and_held_sources_across_a_frame() {
+    let extent = [1024, 512];
+    let doc = document_at(extent);
+    let target = source_at(&doc, 0);
+    let mut r = WgpuRasterizer::new_native_headless(doc.composition().color).unwrap();
+    let mut frame = FramePacket { composite_all: false, ..packet(doc.scene(), extent) };
+    frame.view.width_px = extent[0] / 2;
+    frame.view.height_px = extent[1] / 2;
+    frame.view.document_to_surface = [0.5, 0., 0., 0.5, 0., 0.];
+    crate::test_support::submit_settled(&mut r, frame);
+
+    let region = pages::bounds([0, 0], 1, extent);
+    let schedule = crate::schedule::Schedule::default();
+    let group = schedule.want(1, 1, Class::Visible, true, crate::schedule::Closure { bytes: 0, seats: 0, seat: 0 }, 0);
+    let lease = r.scene_tiers.display.heap().lease(&Arc::new(std::sync::atomic::AtomicBool::new(false)));
+    let handle = {
+        let mut scene = r.scene.take().unwrap();
+        let mut cache = r.scale_display.take().unwrap();
+        assert_eq!(cache.plan.level, 1);
+        evict_composite_pages(&cache, &[region]);
+        cache.evict_window(region);
+        cache.pages.lock().unwrap().remove_source_level(target, 1);
+        let root = cache.graph.root.clone().unwrap();
+        let tiled = use_tiles(&r, cache.plan, frame, Some(&scene));
+        let requests = cache.region_sources(&scene, &r, frame, region, tiled);
+        let mut encoder = submission::CommandEncoder::new(&r.device, &Default::default());
+        let accepted = cache
+            .accept_parent(
+                &mut scene,
+                &mut r,
+                frame,
+                region,
+                &requests,
+                0,
+                tiled,
+                std::slice::from_ref(&root),
+                Root::Store,
+                false,
+                Class::Visible,
+                Class::Visible,
+                crate::frame_demand::Allowance::Fresh,
+                None,
+                &mut encoder,
+            )
+            .unwrap()
+            .expect("sleeping cell stream fixture must be accepted");
+        assert!(cache.streaming(region).unwrap(), "sleeping cell stream must have pending steps");
+        cache.sleep(region, vec![(lease, schedule.waiter(&group))]);
+        assert!(cache.cells_demand(&r, true).is_none(), "sleeping cell must not be runnable");
+        r.scale_display = Some(cache);
+        r.scene = Some(scene);
+        drop(encoder);
+        accepted
+    };
+
+    crate::test_support::submit_ready(&mut r, frame).unwrap();
+    r.wait_idle().unwrap();
+    {
+        let cache = r.scale_display.as_ref().unwrap();
+        assert!(cache.streaming(region).unwrap(), "sleeping cell must keep its stream across a frame");
+        let held = cache
+            .pages
+            .lock()
+            .unwrap()
+            .take_inputs(&handle)
+            .expect("sleeping cell must keep its held sources across a frame");
+        cache.pages.lock().unwrap().hold_inputs(&handle, held).unwrap();
+    }
+
+    drop(group);
+    crate::test_support::submit_settled(&mut r, frame);
+    let cache = r.scale_display.as_ref().unwrap();
+    assert!(!cache.streaming(region).unwrap(), "woken cell must finish its stream");
+    assert!(cache.displays(region), "woken cell must compose after waking");
+}

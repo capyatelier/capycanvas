@@ -107,9 +107,11 @@ impl Navigator {
     }
     pub(crate) fn cache(&self)->Option<&Cache> {self.cache.as_deref()}
     pub(in crate::scene) fn follows(&self,display:&Cache)->bool {self.contact.is_some() && self.contact==display.contact_id()}
-    pub(super) fn append_wanted_work(&self,r:&WgpuRasterizer,packet:FramePacket<'_>,scene:&Scene,windows:&mut Vec<pages::Interest>) {
-        if !self.visible { return; }
-        if let Some(cache)=&self.cache {cache.append_wanted_work(r,packet,scene,windows);}
+    pub(super) fn append_wanted_work(&self,display:&Cache,r:&WgpuRasterizer,packet:FramePacket<'_>,scene:&Scene,windows:&mut Vec<pages::Interest>) {
+        if !self.visible || self.held(r) || !self.pending() || self.behind_contact(display) { return; }
+        let Some(cache)=&self.cache else { return; };
+        if std::iter::once(display).chain(display.overview.as_deref()).any(|window|window.produces_for(cache)) { return; }
+        cache.append_wanted_work(r,packet,scene,false,windows);
     }
 
     pub fn refresh(&mut self, r: &mut WgpuRasterizer, packet: FramePacket<'_>, changed: bool,

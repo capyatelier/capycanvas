@@ -903,8 +903,8 @@ impl Cache {
 
     pub(super) fn retain_shared_work(&self,r:&WgpuRasterizer,packet:FramePacket<'_>,scene:&Scene,navigator:&Navigator) {
         let mut windows=Vec::new();
-        self.append_wanted_work(r,packet,scene,&mut windows);
-        navigator.append_wanted_work(r,packet,scene,&mut windows);
+        self.append_wanted_work(r,packet,scene,true,&mut windows);
+        navigator.append_wanted_work(self,r,packet,scene,&mut windows);
         self.pages.lock().unwrap().retain_work(&windows);
     }
 
@@ -919,10 +919,12 @@ impl Cache {
         pages::Interest::new(self.page_key(self.graph.root.clone().unwrap(),region),self.evaluation,region,self.required_input_level())
     }
 
-    fn append_wanted_work(&self,r:&WgpuRasterizer,packet:FramePacket<'_>,scene:&Scene,windows:&mut Vec<pages::Interest>) {
+    fn append_wanted_work(&self,r:&WgpuRasterizer,packet:FramePacket<'_>,scene:&Scene,view:bool,windows:&mut Vec<pages::Interest>) {
         let sources=&scene.scale_sources;
-        windows.extend(std::iter::once(self).chain(self.overview.as_deref())
-            .map(|cache|cache.parent_interest(cache.plan.bounds)));
+        self.append_demanded_parents(r,packet,view,windows);
+        if let Some(overview)=self.overview.as_deref().filter(|overview|!overview.held(r)) {
+            overview.append_demanded_parents(r,packet,false,windows);
+        }
         windows.extend(self.streamed_interests(packet.view));
         for cache in std::iter::once(self).chain(self.overview.as_deref()) {
             let [reduced,_]=cache.domains(packet,cache.detail(r,packet));
@@ -931,6 +933,48 @@ impl Cache {
                 && !fine_source(cache.evaluation,r.transform_preview.as_ref(),*id) && !r.transforms.as_ref().is_some_and(|t|t.display_source(*id))) {
                 let plan=source_plan(input,source_frame(Some(sources),packet.scene,id),packet.scene.target_extent(id),r.moving_layer==packet.scene.source_owner(id),0);
                 if !plan.bounds.is_empty() {windows.push(sources.entries[&id].interest(r,id,plan,plan.bounds,cache.evaluation));}
+            }
+        }
+    }
+
+    fn append_demanded_parents(&self,r:&WgpuRasterizer,packet:FramePacket<'_>,view:bool,windows:&mut Vec<pages::Interest>) {
+        let mut added=BTreeSet::new();
+        let whole=self.plan.level==0 && packet.dab_batches.is_empty() && refinement::refining(r) && stack::support(packet.scene,0).is_none();
+        if !whole && let Some((_store,cells,_))=self.cells() {
+            let preview=view && r.moving_layer.is_none() && self.overview.is_none() && self.gesture.is_none()
+                && packet.dab_batches.is_empty() && !cells.all_written();
+            let detail=self.detail_or(if packet.dab_batches.is_empty() && refinement::refining(r) {cell_plan::Detail::Rest} else {cell_plan::Detail::Gesture});
+            let approximate=self.graph.root.as_ref().is_some_and(|root|cell_plan::Footprint::approximate(root,packet.scene,self.plan.level,detail));
+            let exact=refinement::presented_accuracy(r,packet.scene,self.plan.level,preview,approximate)==pages::Accuracy::Exact;
+            let served=if view && !preview {display_mips::view_bounds(packet.view,self.plan.extent,0).unwrap_or(PixelRect::EMPTY)} else {self.plan.bounds};
+            let refusals_hold=self.refusals_hold(r);
+            for (index,coordinate) in pages::coordinates(self.plan.bounds,self.plan.level).enumerate() {
+                let region=pages::bounds(coordinate,self.plan.level,self.plan.extent);
+                if region.intersect(served).is_empty() {continue;}
+                if cells.is_demanded(index,r,exact,refusals_hold) && added.insert(coordinate) {
+                    windows.push(self.parent_interest(region));
+                }
+            }
+        }
+        if !view {return;}
+        let span=display_mips::cell_span(self.plan.level);
+        if !packet.dab_batches.is_empty() {
+            for region in self.lane_cells(r,packet) {
+                if added.insert([region.min_x()/span,region.min_y()/span]) {
+                    windows.push(self.parent_interest(region));
+                }
+            }
+        }
+        if let Some(above)=self.graph.motion.as_ref().map(|[above,_]|above).filter(|above|!graph::Expression::is_clear(above))
+            && let Some(region)=r.vector_motion_region(packet.document_extent)
+                .map(|region|paint_transform::aligned(region,display_mips::doc_align(self.plan.level),self.plan.extent).intersect(self.plan.bounds))
+                .filter(|region|!region.is_empty())
+        {
+            for coordinate in pages::coordinates(region,self.plan.level) {
+                let bounds=pages::bounds(coordinate,self.plan.level,self.plan.extent);
+                if !self.branch_ready(above,bounds,Class::Visible) && added.insert(coordinate) {
+                    windows.push(self.parent_interest(bounds));
+                }
             }
         }
     }

@@ -1926,6 +1926,10 @@ impl Paired {
 pub(super) struct Cells {cells:Vec<Cell>,template:Option<Key>,input_level:u32,position:u64,frames:u64,unconfirmed:Vec<(submission::Submission,usize,Option<Shown>)>,unconfirmed_reductions:Vec<(submission::Submission,usize)>}
 impl Cells {
     pub(super) fn is_refused(&self,index:usize,r:&WgpuRasterizer)->bool {self.cells.get(index).is_some_and(|cell|cell.refused(r))}
+    pub(super) fn all_written(&self)->bool {self.cells.iter().all(Cell::written)}
+    pub(super) fn is_demanded(&self,index:usize,r:&WgpuRasterizer,exact:bool,refusals_hold:bool)->bool {
+        self.cells.get(index).is_some_and(|cell|cell.due(exact) && !(refusals_hold && cell.refused_for(r,exact)))
+    }
     fn index(plan:display_mips::Plan,coordinate:[u32;2])->usize {
         let span=display_mips::cell_span(plan.level);
         let [x,y]=[plan.bounds.min_x()/span,plan.bounds.min_y()/span];
@@ -2325,7 +2329,7 @@ fn lock_cells<'a>(cells:&'a std::sync::Mutex<Cells>,pages:&'a Pages)->(Locked<'a
     (pages.lock().unwrap(),cells)
 }
 impl Cache {
-    fn cells(&self)->Option<(Locked<'_>,std::sync::MutexGuard<'_,Cells>,Key)> {
+    pub(super) fn cells(&self)->Option<(Locked<'_>,std::sync::MutexGuard<'_,Cells>,Key)> {
         let template=self.page_key(self.graph.root.clone()?,self.plan.bounds);
         let (mut store,mut cells)=lock_cells(&self.cells,&self.pages);
         cells.sync(&mut store,&template,self.plan,self.required_input_level());
