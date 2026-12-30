@@ -285,7 +285,7 @@ copy_struct! { ShortcutCopy {
     modified: NATIVE_SHORTCUTS_MODIFIED,
     replace: NATIVE_SHORTCUTS_REPLACE,
 
-    title: SETTINGS_PAGE_SHORTCUTS,
+    title: COMMAND_KEYBOARD_SHORTCUTS,
     search_settings: NATIVE_SHORTCUTS_SEARCH_SETTINGS,
     search_preferences: SETTINGS_SEARCH,
     search_shortcuts: NATIVE_SHORTCUTS_SEARCH_SHORTCUTS,

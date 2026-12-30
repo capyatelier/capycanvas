@@ -911,7 +911,7 @@ Hosts render this small settings-specific model,
 not an arbitrary widget tree or a second business-logic layer.
 
 Seven pages cover Appearance/Zen, Color, Touch, Pen & Mouse, Quick Menus,
-Keyboard Shortcuts and About. `Platform` selects native-window commands, predicted-sample
+Keyboard and About. `Platform` selects native-window commands, predicted-sample
 controls and renderer information. Core validation checks field availability,
 dependencies, value ranges, shortcut collisions and persisted versions.
 Preferences open as an in-window page in the shared phone layout and as a

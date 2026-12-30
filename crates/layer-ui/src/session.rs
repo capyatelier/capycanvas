@@ -22470,6 +22470,25 @@ mod tests {
         }
     }
     #[test]
+    fn keyboard_page_is_found_by_the_name_of_its_shortcuts_command_in_every_language() {
+        let mut s = session(Platform::Gtk);
+        invoke(&mut s, CommandId::KeyboardShortcuts);
+        for language in UiLanguage::ALL {
+            let localizer = Localizer::shared(language);
+            s.set_localization(localizer.clone());
+            let view = s.preferences().unwrap();
+            let page = view.pages.iter().find(|page| page.id == SettingsPage::Shortcuts).unwrap();
+            let name = localizer.text(crate::localization::MessageId::COMMAND_KEYBOARD_SHORTCUTS);
+            assert_ne!(page.title.as_str(), &*name, "{language:?}");
+            assert_eq!(view.shortcut_copy.title, name, "{language:?}");
+            preference(&mut s, PreferenceAction::Search { query: name.to_string() });
+            assert!(s.preferences().unwrap().search_results.iter().any(|result| matches!(&result.action,
+                PreferenceAction::OpenResult { action, .. } if matches!(**action, PreferenceAction::EditShortcut { .. }))), "{language:?}");
+            preference(&mut s, PreferenceAction::Page { page: SettingsPage::Shortcuts });
+        }
+    }
+
+    #[test]
     fn preferences_metadata_search_dependencies_and_deep_links() {
         let mut s = session(Platform::Gtk);
         invoke(&mut s, CommandId::Settings);

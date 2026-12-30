@@ -162,7 +162,7 @@ settings-page-color = Warna
 settings-page-input = Pena & Mouse
 settings-page-quick-menus = Menu Cepat
 
-settings-page-shortcuts = Pintasan Papan Ketik
+settings-page-shortcuts = Papan Ketik
 
 settings-page-about = Tentang
 

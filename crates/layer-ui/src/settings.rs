@@ -563,7 +563,7 @@ impl SettingsPage {
             Self::Color => "Color",
             Self::Input => "Pen & Mouse",
             Self::QuickMenus => "Quick Menus",
-            Self::Shortcuts => "Keyboard Shortcuts",
+            Self::Shortcuts => "Keyboard",
             Self::About => "About",
         }
     }
@@ -2252,10 +2252,11 @@ impl PreferencesState {
             self.pencil_settings,
             localizer,
         );
+        let shortcuts_name = format!("{} {} keyboard shortcuts", SettingsPage::Shortcuts.localized_title(localizer), localizer.text(MessageId::COMMAND_KEYBOARD_SHORTCUTS));
         for trigger in &shortcut_page.triggers {
             let canonical = canonical_triggers.iter().find(|row| row.id == trigger.id).unwrap_or(trigger);
-            if !query.is_empty() && crate::search::normalize(&format!("{} {} {} {} {} {} {} {} {} {}", SettingsPage::Shortcuts.localized_title(localizer), trigger.section, trigger.label, trigger.action, trigger.detail,
-                SettingsPage::Shortcuts.title(), canonical.section, canonical.label, canonical.action, canonical.detail)).contains(&query) {
+            if !query.is_empty() && crate::search::normalize(&format!("{shortcuts_name} {} {} {} {} {} {} {} {}", trigger.section, trigger.label, trigger.action, trigger.detail,
+                canonical.section, canonical.label, canonical.action, canonical.detail)).contains(&query) {
                 search_results.push(PreferenceSearchResult {
                     title: trigger.label.clone(),
                     description: trigger.page.localized_title(localizer),
@@ -2267,8 +2268,8 @@ impl PreferencesState {
             let canonical = canonical_by_id.get(row.id.as_str()).copied().unwrap_or(row);
             if !query.is_empty()
                 && crate::search::normalize(&format!(
-                    "keyboard shortcuts {} {} {} {} {} {} {} {} {} {}",
-                    SettingsPage::Shortcuts.localized_title(localizer), row.group, row.label, row.shortcut, row.detail,
+                    "{shortcuts_name} {} {} {} {} {} {} {} {} {}",
+                    row.group, row.label, row.shortcut, row.detail,
                     canonical.group, canonical.label, canonical.shortcut, canonical.subgroup, canonical.detail
                 ))
                 .contains(&query)
