@@ -200,7 +200,8 @@ impl<S: RawStoreInspect> ControllerWindow<S> {
     }
 
     fn pump(&mut self) {
-        for _ in 0..300 {
+        let give_up = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while std::time::Instant::now() < give_up {
             self.controller.tick(&mut self.host.session, self.now);
             let pending_ws_req = self
                 .host
