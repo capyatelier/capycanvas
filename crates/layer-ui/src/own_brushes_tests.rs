@@ -290,9 +290,9 @@ fn own_brushes_take_their_tool_set_controls_and_ring_from_their_base() {
     brush_settings(&mut s, BrushSettingsAction::SetType { brush_type: crate::BrushType::DryMedia }).unwrap();
     assert_eq!(
         tool_settings::ring_defaults(s.tools.base_id(copy), s.engine.configured_brush(), &s.state.tool_settings),
-        ["grain_depth"],
+        ["grain_depth", "material_hardness"],
     );
-    assert!(s.state.key_settings.as_ref().unwrap().contains(&"opacity"));
+    assert!(s.state.key_settings.as_ref().unwrap().contains(&"material_hardness"));
 }
 
 #[test]

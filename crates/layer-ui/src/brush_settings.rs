@@ -769,7 +769,7 @@ pub(crate) fn dropped_settings_for_type(
             && (!tool_settings::is_color_setting(control.id)
                 || tool_settings::paints_color_for(base_preset, after));
         if !kept && tool_settings::is_in_use(control.id, before) {
-            push(control.label);
+            push(tool_settings::named(control.id, control.label_id, localizer));
         }
     }
     for choice in tool_settings::CHOICES.iter() {
@@ -3674,7 +3674,7 @@ pub(crate) fn view(
     if hidden_color > 0 {
         group(&mut sections, SettingHome::Color, localizer).changed = true;
     }
-    let changes = hidden.len() + hidden_color + sections.iter().map(|group| group.rows.iter().filter(|row| row.changed && counts(row.setting.id)).count()
+    let changes = hidden.len() + hidden_color + sections.iter().map(|group| group.rows.iter().filter(|row| row.changed && counts(row.setting.id) && row.setting.id != tool_settings::THINNEST_LINE).count()
         + group.choices.iter().filter(|choice| choice.changed).count()
         + group.colors.iter().filter(|color| color.changed).count()).sum::<usize>()
         + curve_changes
@@ -3936,14 +3936,14 @@ fn aliases(id: &str) -> &'static [&'static str] {
         "point_softness" => &["softness", "point", "edge", "pencil"],
         "flip_x" => &["mirror", "horizontal", "random flip"],
         "flip_y" => &["mirror", "vertical", "random flip"],
-        "count" => &["density", "particles", "dabs", "spray", "scatter count"],
+        "count" => &["count", "particles", "dabs", "spray", "scatter count"],
         "count_jitter" => &["jitter", "density", "particles", "random count"],
         "scatter_along" => &["scatter", "jitter", "spray", "spread", "deviation", "spatter"],
         "scatter_across" => &["scatter", "jitter", "spray", "lateral", "spread", "spatter"],
         "scatter_radial" => &["scatter", "spray", "circle", "round"],
         "scatter_bias" => &["scatter", "spray", "distribution", "center", "edge", "particle bias"],
         "timed_emission" => &["airbrush", "build up", "build-up", "buildup", "timed emission", "continuous", "spray", "rate", "flow"],
-        "fade_steps" => &["fade", "fall off", "falloff", "dabs"],
+        "fade_steps" => &["fade", "fall off", "falloff", "dabs", "steps"],
         "falloff_distance" => &["fall off", "falloff", "fade out", "run out", "distance"],
         "flow@random" => &["jitter", "flow jitter", "strength jitter", "random flow", "transfer"],
         "opacity@random" => &["jitter", "opacity jitter", "random opacity", "transfer"],

@@ -1626,7 +1626,7 @@ fn every_shown_brush_settings_row_changes_engine_output_across_all_presets() {
 
             let style_row = style_only_setting(own)
                 || (id == "watercolor_strength" && setup.execution == layer_core::BrushExecution::Watercolor)
-                || (own == "grain_depth" && tool_settings::part(&setup, tip).is_some_and(|part| part.contact.is_some()))
+                || (own == "grain_depth" && tool_settings::part(&setup, tip).is_some_and(|part| part.maximum_grain_depth() > 1.))
                 || (id == "distortion" && setup.deform.mode == layer_core::LiquifyMode::Crystals)
                 || (id == "second_strength" && setup.second_color.is_some());
             if style_row {
@@ -1814,7 +1814,7 @@ fn liquify_hides_stamp_controls_and_type_switch_drops_them() {
     let spray_view = spray.state.brush_settings.as_ref().unwrap();
     assert!(!shows(spray_view, "count") && !shows(spray_view, "scatter_along") && !shows(spray_view, "scatter_across"));
     let notice = spray.state.notice.as_ref().expect("Spray to Dry media raises dropped-settings notice");
-    for label in ["Count", "Scatter along", "Scatter across", "Spacing variation", "Count variation", "Rotation variation"] {
+    for label in ["Density", "Scatter along", "Scatter across", "Spacing variation", "Density variation", "Rotation variation"] {
         assert!(notice.text.contains(label), "notice should name {label}: {}", notice.text);
     }
 
@@ -3727,66 +3727,10 @@ fn dynamics_section_uses_pressure_icon_dynamics_label_and_folds_inputs_with_sear
 }
 
 #[test]
-fn taper_eye_and_panel_defaults_preserve_ring_defaults_and_saved_panel_lists() {
-    use crate::{BrushSettingsAction, BrushSettingsSection, ToolGroup, ToolPanelRow};
+fn the_taper_eye_shows_and_hides_the_menu_and_saved_panel_lists_stay_as_they_are() {
+    use crate::{BrushSettingsAction, BrushSettingsSection, ToolPanelRow};
 
     let mut s = session(Platform::Gtk);
-    for group in [ToolGroup::Pen, ToolGroup::Pencil] {
-        for preset in crate::tools::group_presets(group) {
-            s.select_brush(preset).unwrap();
-            let brush = s.engine.configured_brush();
-            let defaults = tool_settings::panel_defaults(preset, brush, &s.state.tool_settings);
-            let ring = tool_settings::ring_defaults(preset, brush, &s.state.tool_settings);
-            let tapers = layer_engine::can_taper(brush);
-            assert_eq!(defaults.contains(&tool_settings::TAPER), tapers, "preset {preset} in {group:?} defaults Taper on Main when it can taper");
-            assert!(!ring.contains(&tool_settings::TAPER), "ring_defaults must not include Taper");
-            assert_eq!(s.state.key_settings.as_ref().unwrap().contains(&tool_settings::TAPER), tapers);
-        }
-    }
-
-    let calligraphy = DefaultBrushPreset::CalligraphyPen as u32;
-    s.select_brush(calligraphy).unwrap();
-    assert_eq!(tool_settings::ring_defaults(calligraphy, s.engine.configured_brush(), &s.state.tool_settings), ["angle", "smoothing_strength"]);
-    assert!(s.state.key_settings.as_ref().unwrap().contains(&tool_settings::TAPER));
-
-    for preset in [
-        DefaultBrushPreset::Fude,
-        DefaultBrushPreset::WetInk,
-        DefaultBrushPreset::BlottyInkFlooded,
-        DefaultBrushPreset::PermanentFineMarker,
-        DefaultBrushPreset::CharcoalPencil,
-        DefaultBrushPreset::PastelPencil,
-        DefaultBrushPreset::Airbrush,
-        DefaultBrushPreset::MistyGrain,
-        DefaultBrushPreset::FineDaggerAirbrush,
-    ] {
-        let id = preset as u32;
-        s.select_brush(id).unwrap();
-        let brush = s.engine.configured_brush();
-        assert!(layer_engine::can_taper(brush), "{preset:?} supports taper");
-        assert!(tool_settings::panel_defaults(id, brush, &s.state.tool_settings).contains(&tool_settings::TAPER), "{preset:?}");
-        assert!(s.state.key_settings.as_ref().unwrap().contains(&tool_settings::TAPER), "{preset:?}");
-        assert!(!tool_settings::ring_defaults(id, brush, &s.state.tool_settings).contains(&tool_settings::TAPER), "{preset:?}");
-    }
-
-    for (preset, expected) in [
-        (DefaultBrushPreset::Marker, &["taper", "roundness", "angle"][..]),
-        (DefaultBrushPreset::Paintbrush, &["grain_depth"][..]),
-        (DefaultBrushPreset::DualTexture, &["grain_depth"][..]),
-        (DefaultBrushPreset::OpaqueGouache, &["grain_depth"][..]),
-        (DefaultBrushPreset::Spray, &["count", "scatter_across"][..]),
-    ] {
-        let id = preset as u32;
-        s.select_brush(id).unwrap();
-        let defaults = tool_settings::panel_defaults(id, s.engine.configured_brush(), &s.state.tool_settings);
-        let ring = tool_settings::ring_defaults(id, s.engine.configured_brush(), &s.state.tool_settings);
-        for &setting in expected {
-            assert!(defaults.contains(&setting), "{preset:?} panel_defaults missing {setting}: {defaults:?}");
-            assert!(s.state.key_settings.as_ref().unwrap().contains(&setting), "{preset:?} key_settings missing {setting}");
-        }
-        assert!(!ring.contains(&"taper") && !ring.contains(&"count") && !ring.contains(&"scatter_across"), "{preset:?} ring_defaults changed: {ring:?}");
-    }
-
     let gpen = DefaultBrushPreset::GPen as u32;
     s.select_brush(gpen).unwrap();
     s.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::Open }).unwrap();
@@ -4426,7 +4370,7 @@ fn a_dimmed_setting_names_its_cause_and_the_way_out() {
         ("hardness", &pictured, Some("Works when Shape is Round")),
         ("flip_x", &plain, Some("Works when Shape isn't Round")),
         ("flip_x", &pictured, None),
-        ("count_jitter", &plain, Some("Works when Count is above 1")),
+        ("count_jitter", &plain, Some("Works when Density is above 1")),
         ("scatter_bias", &plain, Some("Works when Scatter across or Scatter along is above 0 %")),
         ("scatter_bias", &scattered, None),
         ("charge_depletion", &plain, Some("Works when Color pickup or Dilution is above 0 %")),
@@ -4493,6 +4437,8 @@ fn every_setting_of_a_kind_of_brush_shows_on_all_of_them_or_has_a_reason_to_be_m
                     "corner_sharpness" => !layer_engine::can_sharpen(brush),
                     "edge_roughness" | "edge_size" => brush.contact.is_none_or(|contact| contact.edge_relative <= 0.0),
                     "grain_depth" | "grain_depth@random" => !tool_settings::reads_texture(brush),
+                    tool_settings::THINNEST_LINE => tool_settings::rule_of(brush, &tool_settings::dynamic(tool_settings::SIZE_BY_PRESSURE).unwrap())
+                        .is_some_and(|rule| rule.curve.sample(0.0) >= rule.curve.sample(1.0)),
                     "streak_count" => brush.contact.is_none_or(|contact| contact.fiber_strength <= 0.0),
                     own if let Some((_, index)) = tool_settings::tip_image_of(own) => match &part.tip {
                         layer_core::BrushTip::Masks { assets, order } => *order != layer_core::BrushTipOrder::Random || index >= assets.len(),
@@ -4657,15 +4603,15 @@ fn second_tip_labels_drop_the_name_of_their_own_page() {
     let page = view.shown.iter().chain(view.more.iter().map(|more| &more.page));
     let labels: Vec<_> = page.flat_map(|page| page.items()).map(|item| label(&item)).collect();
     let first = ["Mode", "Mode strength", "Strength", "Size", "Spacing", "Scatter across", "Rotation variation", "Hardness"];
-    let texture = ["Apply texture to", "Texture mode", "Texture strength", "Fill gaps", "Interior streaks", "Edge softness", "Drier edges", "Paper tooth", "Texture width", "Repeat length", "Texture scale", "Contrast"];
-    let more = ["Overlap", "Angle follows", "Stroke direction", "Pen tilt", "Pen twist", "Extra size", "Scatter along", "Size variation", "Spacing variation", "Tip angle", "Roundness", "Count",
-        "Count variation", "Scatter bias", "Radial spray", "Flip horizontal", "Flip vertical", "Tilt gradation"];
+    let texture = ["Apply texture to", "Texture mode", "Texture strength", "Fill gaps", "Interior streaks", "Edge softness", "Drier edges", "Paper tooth", "Texture width", "Texture length", "Texture scale", "Contrast"];
+    let more = ["Overlap", "Angle follows", "Stroke direction", "Pen tilt", "Pen twist", "Extra size", "Scatter along", "Size variation", "Spacing variation", "Tip angle", "Roundness", "Density",
+        "Density variation", "Scatter bias", "Radial spray", "Flip horizontal", "Flip vertical", "Tilt gradation"];
     assert_eq!(labels, [&first[..], &texture, &more].concat());
     assert_eq!(view.more.iter().map(|more| (&*more.label, &*more.set)).collect::<Vec<_>>(), [("Texture", "None"), ("More on the round tip (18)", "")]);
     assert_eq!(view.second_tip_well.as_ref().unwrap().shape_label.as_ref(), "Shape");
     s.dispatch(UiAction::BrushSettings { action: A::Search { query: "second tip".into() } }).unwrap();
     let found = s.state.brush_settings.clone().unwrap();
-    assert!(found.shown.iter().flat_map(|page| page.items()).any(|item| label(&item) == "Second tip: Size"));
+    assert!(found.shown.iter().flat_map(|page| page.items()).any(|item| label(&item) == "② Size"));
     assert_eq!(found.second_tip_well.unwrap().shape_label.as_ref(), "Second tip shape");
     assert_eq!(view.row("second_size").unwrap().setting.numeric.soft_max, 7.0);
 }

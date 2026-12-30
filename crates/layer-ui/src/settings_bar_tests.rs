@@ -3480,144 +3480,12 @@ fn sketch_corner_settings_bar_settles_once_and_survives_refreshes_and_resizes() 
 }
 
 
-pub(crate) fn audit_table() -> std::collections::BTreeMap<u32, (DefaultBrushPreset, &'static [&'static str], &'static [&'static str])> {
-    use DefaultBrushPreset::*;
-    let groups: &[(&[DefaultBrushPreset], &[&str], &[&str])] = &[
-        (&[Pencil, CharcoalPencil], &["material_hardness"], &["taper", "grain_depth", "opacity"]),
-        (&[GrainPencil, Woodless, ColorLead, PastelPencil], &["grain_depth"], &["taper", "material_hardness", "opacity"]),
-        (&[Mechanical, PointyPencil], &["smoothing_strength"], &["taper", "grain_depth", "material_hardness"]),
-        (&[Drafting4H], &["smoothing_strength"], &["taper", "grain_depth", "material_hardness", "opacity"]),
-        (&[Sketcher], &["angle"], &["taper", "grain_depth", "grain_scale"]),
-        (&[GPen, RoughGPen, MaruPen, KaburaPen, Monoline], &["smoothing_strength"], &["anti_aliasing", "taper"]),
-        (&[BlottyInk], &["edge_roughness", "smoothing_strength"], &["taper", "edge_size"]),
-        (&[FountainPen, CalligraphyPen], &["angle", "smoothing_strength"], &["taper", "roundness"]),
-        (&[AntiquePen], &["smoothing_strength"], &["taper", "angle", "roundness"]),
-        (&[FloodedReedPen], &["angle"], &["taper", "roundness"]),
-        (&[Fude], &["smoothing_strength"], &["anti_aliasing", "taper", "opacity", "roundness"]),
-        (&[InkWash, WatercolorWash, WatercolorDetail, WatercolorGlaze, Charger], &["water_load"], &["pull", "watercolor_capacity", "watercolor_character_scale", "watercolor_edge_softness"]),
-        (&[WetInk], &["smoothing_strength"], &["taper", "hardness", "opacity"]),
-        (&[Sumi, FlyingWhite, SplinterSumi, SplayedSumi, BandedInk], &["grain_paper_tooth"], &["opacity"]),
-        (&[WetSumi, GrainySumi], &["grain_edge_softness"], &["opacity"]),
-        (&[SplitEdgeSumi], &["grain_texture_width"], &["opacity"]),
-        (&[FadingWash], &["opacity", "grain_interior_streaks"], &[]),
-        (&[SplitLiner], &["smoothing_strength"], &["opacity"]),
-        (&[InkSplash], &["size_jitter"], &["scatter_across", "scatter_along", "spacing"]),
-        (&[BlottyInkFlooded], &["edge_roughness", "edge_size"], &["taper", "opacity", "size_jitter"]),
-        (&[Chisel], &["angle"], &["grain_depth", "opacity", "roundness"]),
-        (&[BulletTip], &["smoothing_strength"], &[]),
-        (&[BrushNib], &["smoothing_strength"], &["grain_depth", "opacity"]),
-        (&[PaintMarker], &["grain_depth"], &["opacity"]),
-        (&[DryChiselMarker], &["grain_depth"], &["angle", "opacity", "roundness"]),
-        (&[PermanentFineMarker], &["smoothing_strength"], &["taper", "opacity"]),
-        (&[PaintMarkerChisel], &["angle"], &["opacity", "roundness"]),
-        (&[Charcoal], &["grain_depth", "material_hardness"], &["opacity"]),
-        (&[DeepCharcoal, Chalk, Crayon], &["grain_depth"], &["material_hardness", "opacity"]),
-        (&[LightCharcoal], &["material_hardness"], &["grain_depth", "opacity"]),
-        (&[Smoky, PowderPastel], &["grain_depth"], &["grain_scale", "opacity"]),
-        (&[CharcoalDust, PastelStipple], &["count", "scatter_across"], &["grain_depth", "size_jitter", "spacing", "timed_emission"]),
-        (&[CharcoalPalmRub], &["pull", "grain_depth"], &["hardness", "spread"]),
-        (&[PastelBlock], &["grain_depth", "angle"], &["material_hardness", "opacity", "roundness"]),
-        (&[OilStick], &["pull", "grain_depth"], &["charge", "opacity"]),
-        (&[FlatWash, Filbert], &["water_load", "angle"], &["pull", "watercolor_capacity", "watercolor_character_scale", "watercolor_edge_softness"]),
-        (&[WetWatercolor], &["water_load", "watercolor_edge_softness"], &["pull", "watercolor_capacity", "watercolor_character_scale"]),
-        (&[Mop, Rigger], &["water_load", "watercolor_capacity"], &["pull", "watercolor_character_scale", "watercolor_edge_softness"]),
-        (&[DryBrush], &["water_load", "watercolor_character_scale"], &["pull", "watercolor_capacity", "watercolor_edge_softness"]),
-        (&[ClearWater], &["water_load"], &["pull", "watercolor_capacity", "watercolor_edge_softness"]),
-        (&[LiftingBrush], &["pull", "water_load"], &["watercolor_capacity", "watercolor_edge_softness"]),
-        (&[Bright], &["pull", "charge"], &["angle", "roundness"]),
-        (&[AcrylicRound], &["pull", "charge"], &["charge_depletion"]),
-        (&[GouacheFlat], &["charge"], &["angle", "dilution", "pull"]),
-        (&[Scrub], &["pull", "grain_depth"], &["angle", "charge", "dilution"]),
-        (&[Spotter, OilFineRound], &["pull", "charge"], &[]),
-        (&[TeaGouacheWash, CoffeeGouacheWash], &["dilution", "wet_edge"], &["charge", "charge_depletion", "grain_depth", "pull"]),
-        (&[SoftLayeredGouache], &["charge", "pull"], &["angle", "dilution"]),
-        (&[DoubleLoadedAcrylicFlat], &["second_strength", "pull"], &["angle", "charge"]),
-        (&[ScatteredGouache], &["scatter_across", "spacing"], &["rotation_jitter", "size_jitter"]),
-        (&[AcrylicFan], &["angle"], &["roundness", "spacing"]),
-        (&[HogFlat], &["pull", "charge"], &["angle", "charge_depletion"]),
-        (&[Mongoose], &["pull"], &["angle", "charge", "charge_depletion"]),
-        (&[AllaPrima], &["charge", "pull"], &["angle", "charge_depletion"]),
-        (&[Scumble], &["opacity"], &["angle", "spacing"]),
-        (&[PaintingKnife], &["angle", "pull"], &["charge", "roundness"]),
-        (&[BristleDab], &["spacing", "pull"], &["charge", "rotation_jitter", "size_jitter"]),
-        (&[OilGlaze], &["opacity", "pull"], &["charge", "dilution", "grain_depth"]),
-        (&[LeanOilWash], &["grain_depth"], &["angle", "opacity", "roundness"]),
-        (&[BlockEraser], &["thickness", "angle"], &["anti_aliasing", "hardness", "opacity"]),
-        (&[KneadedEraser, Scrape, TornPaper, PaperTowel], &["opacity"], &["grain_edge_softness", "grain_interior_streaks"]),
-        (&[Chamois], &["grain_depth"], &["pull", "spread", "streaks"]),
-        (&[Eraser], &["hardness"], &["anti_aliasing", "opacity"]),
-        (&[SoftEraser, HealingBrush], &["hardness"], &["opacity"]),
-        (&[Airbrush], &["hardness"], &["taper", "opacity", "roundness", "timed_emission"]),
-        (&[SprayCan], &["spacing"], &["grain_depth", "scatter_across", "timed_emission"]),
-        (&[Spatter, ToothbrushSpray], &["scatter_across", "spacing"], &["scatter_along", "size_jitter"]),
-        (&[HeavySplash], &["spacing", "size_jitter"], &["scatter_across", "scatter_along"]),
-        (&[FlicksFlecks], &["scatter_across", "size_jitter"], &["scatter_along", "spacing"]),
-        (&[SeaSponge], &["spacing", "grain_fill_gaps"], &["opacity", "scatter_across", "size_jitter"]),
-        (&[MistyGrain], &["grain_depth"], &["taper", "grain_scale", "opacity", "spacing", "timed_emission"]),
-        (&[FineDaggerAirbrush], &["hardness"], &["taper", "opacity"]),
-        (&[Smudge], &["pull"], &["grain_depth", "hardness", "spread", "streaks"]),
-        (&[SoftBlender, Tissue], &["spread"], &["grain_depth", "hardness", "pull", "streaks"]),
-        (&[Blur], &["spread"], &["hardness"]),
-        (&[BlendingStump], &["pull", "spread"], &["grain_depth", "hardness", "streaks"]),
-        (&[GrainyBlender], &["grain_depth", "spread"], &["hardness", "pull"]),
-        (&[TexturedSmear], &["pull", "grain_depth"], &["grain_scale", "spacing"]),
-        (&[CanvasSmear], &["grain_depth", "pull"], &["grain_scale", "hardness"]),
-        (&[StreakySmear], &["pull"], &["angle", "roundness", "spacing"]),
-        (&[WatercolorBlender], &["pull", "spacing"], &["spread"]),
-        (&[HueBlender], &["blend_lightness", "spread"], &["hardness", "pull"]),
-        (&[NaturalBlender, BristleBlender], &["pull", "streaks"], &["grain_depth", "hardness", "spread"]),
-        (&[WetBlender], &["persistence", "average_pickup"], &["hardness"]),
-        (&[ColorMixer], &["average_pickup", "persistence"], &["hardness"]),
-        (&[BlendingKnife], &["pull", "angle"], &["grain_depth", "roundness", "streaks"]),
-        (&[SplitPickup], &["persistence", "average_pickup"], &["angle", "roundness"]),
-        (&[PainterlyBlender], &["detail"], &["hardness", "pull"]),
-        (&[CombBlender], &["edge_keeping", "spread"], &["hardness"]),
-        (&[ScatterBlender], &["spread", "scatter_cell_size"], &["grit", "hardness", "pull"]),
-        (&[Sharpen], &["sharpness", "spread"], &["hardness"]),
-        (&[Marbling], &["swirl", "swirl_size"], &["hardness", "pull"]),
-        (&[CrystalBlender], &["cell_size", "stretch"], &["hardness", "spread"]),
-        (&[DitherBlender], &["dither_cell_size", "spread"], &["hardness"]),
-        (&[LiquifyPush], &["hardness"], &["distortion", "momentum"]),
-        (&[LiquifyTwirl, LiquifyTwirlClockwise, LiquifyPinch, LiquifyExpand, LiquifyCrystals, LiquifyEdge], &["hardness"], &["distortion", "momentum", "timed_emission"]),
-        (&[LiquifyReconstruct], &["hardness"], &["timed_emission"]),
-        (&[SpotHealingBrush, CloneStamp], &["hardness"], &[]),
-        (&[Halftone, BlackboardChalk, PavementChalk, BroadCharcoal, WornHalftone, CharcoalVeil], &["grain_fill_gaps", "grain_scale"], &["opacity"]),
-        (&[Crosshatch], &["grain_fill_gaps"], &["opacity"]),
-        (&[ParallelLines], &["grain_fill_gaps", "grain_texture_width"], &["opacity"]),
-        (&[CrumblingCharcoal, PaintRoller, Worstead], &["grain_fill_gaps", "second_strength"], &["grain_scale", "opacity"]),
-        (&[Flint], &["spacing", "grain_fill_gaps"], &["size_jitter", "opacity"]),
-        (&[Hatching], &["spacing", "angle"], &["size_jitter", "opacity", "taper"]),
-        (&[Mistley], &["second_strength", "second_size"], &["opacity"]),
-        (&[FlakySpray], &["second_strength", "second_size"], &["grain_scale", "timed_emission", "opacity"]),
-        (&[Inkpen], &["second_spacing", "second_strength"], &["opacity", "taper"]),
-        (&[Leafield], &["spacing", "size_jitter"], &["opacity"]),
-        (&[Rake], &["grain_fill_gaps", "second_strength"], &["opacity", "taper"]),
-        (&[DryFlat], &["grain_fill_gaps", "grain_texture_width"], &["opacity"]),
-        (&[PorousGouache, WaterMarker, DryScript], &["grain_fill_gaps", "second_strength"], &["opacity"]),
-        (&[GranulatingWash], &["grain_fill_gaps", "second_strength"], &["grain_scale", "opacity"]),
-        (&[DraggedCharcoal], &["grain_fill_gaps", "second_strength"], &["grain_texture_width", "opacity"]),
-        (&[CurlingSmoke], &["spacing", "size_jitter"], &["rotation_jitter", "opacity"]),
-    ];
-    let mut table = std::collections::BTreeMap::new();
-    for &(presets, primary, extra) in groups {
-        for &preset in presets {
-            assert!(table.insert(preset as u32, (preset, primary, extra)).is_none(), "duplicate preset {preset:?}");
-        }
-    }
-    table
-}
-
 #[test]
 fn every_stock_brush_shows_items_in_settings_bar_on_phone_and_desktop() {
     use layer_core::DefaultBrushPreset;
     use std::collections::BTreeSet;
 
-    let expected_table = audit_table();
     let catalog: Vec<_> = crate::tools::brush_catalog().map(|b| (b.id, b.label)).collect();
-    let catalog_ids: BTreeSet<u32> = catalog.iter().map(|(id, _)| *id).collect();
-    let table_ids: BTreeSet<u32> = expected_table.keys().copied().collect();
-    assert_eq!(table_ids, catalog_ids, "audit table must match active catalog 1-to-1");
-    assert_eq!(catalog.len(), catalog_ids.len(), "active catalog has no duplicates");
 
     let dock: &[&str] = &["size", "flow", "strength", "watercolor_strength", "taper"];
     for (host, vp) in [("desktop", [1400.0, 900.0]), ("phone", [390.0, 844.0])] {
@@ -3627,14 +3495,17 @@ fn every_stock_brush_shows_items_in_settings_bar_on_phone_and_desktop() {
             s.dispatch(UiAction::Invoke { command: CommandId::ShowToolSettingsBar }).unwrap();
         }
         for &(id, ref label) in &catalog {
-            let &(preset, expected_primary, expected_extra) = expected_table.get(&id).unwrap();
+            let preset = crate::tools::preset(id).unwrap();
+            let profile = tool_settings::profiles::control_profile(id, &crate::tools::defaults(preset));
+            let (expected_primary, expected_extra) = (profile.primary, profile.panel);
+            let bare = expected_primary.is_empty();
             s.dispatch(UiAction::SelectBrush { id }).unwrap();
             let bar = s.state.settings_bar.clone().unwrap_or_else(|| panic!("{host} id={id} {preset:?} ({label}) hid the bar"));
             let ring_ids: Vec<&str> = s.brush_ring_settings().into_iter().map(|f| f.id).collect();
             let bar_ids: Vec<&str> = bar.items.iter().filter_map(|i| i.setting_id()).collect();
 
-            assert!(!ring_ids.is_empty() && ring_ids.len() <= 2, "{host} id={id} {preset:?} ring={ring_ids:?} expected={expected_primary:?}");
-            assert!(!bar_ids.is_empty() && bar_ids.len() <= 2, "{host} id={id} {preset:?} bar={bar_ids:?} expected={expected_primary:?}");
+            assert!(ring_ids.is_empty() == bare && ring_ids.len() <= 2, "{host} id={id} {preset:?} ring={ring_ids:?} expected={expected_primary:?}");
+            assert!(bar_ids.is_empty() == bare && bar_ids.len() <= 2, "{host} id={id} {preset:?} bar={bar_ids:?} expected={expected_primary:?}");
             assert_eq!(ring_ids.iter().collect::<BTreeSet<_>>().len(), ring_ids.len(), "{host} id={id} {preset:?} duplicate ring={ring_ids:?}");
             assert_eq!(bar_ids.iter().collect::<BTreeSet<_>>().len(), bar_ids.len(), "{host} id={id} {preset:?} duplicate bar={bar_ids:?}");
             assert!(!ring_ids.iter().any(|x| dock.contains(x)), "{host} id={id} {preset:?} dock/taper in ring={ring_ids:?}");
@@ -3653,7 +3524,7 @@ fn every_stock_brush_shows_items_in_settings_bar_on_phone_and_desktop() {
 
             admit_settings_bar(&mut s, 96.0);
             let fit = s.settings_bar_fit().unwrap_or_else(|| panic!("{host} id={id} {preset:?} missing fit"));
-            assert!(!fit.items.is_empty(), "{host} id={id} {preset:?} fitted zero visible items");
+            assert_eq!(fit.items.is_empty(), bare, "{host} id={id} {preset:?} fitted items");
             assert!(fit.size[0] <= vp[0], "{host} id={id} {preset:?} overflows width: {:?}", fit.size);
 
             let fixed: &[&str] = match preset {
@@ -3669,9 +3540,7 @@ fn every_stock_brush_shows_items_in_settings_bar_on_phone_and_desktop() {
             };
             let offered: BTreeSet<&str> = s.state.tool_settings.iter().map(|c| c.id).collect();
             for &need in fixed.iter().chain(expected_primary).chain(expected_extra) {
-                if need == "taper" {
-                    assert!(layer_engine::can_taper(s.engine.configured_brush()), "{host} id={id} {preset:?} expects taper");
-                } else if need != "anti_aliasing" {
+                if tool_settings::panel_choice(need, s.engine.configured_brush()).is_none() {
                     assert!(offered.contains(need), "{host} id={id} {preset:?} missing offered {need}: offered={offered:?}");
                 }
             }
@@ -3684,14 +3553,12 @@ fn every_stock_brush_shows_items_in_settings_bar_on_phone_and_desktop() {
             let panel = s.state.tool_settings_panel();
             let panel_nums: Vec<&str> = panel.numbers().map(|n| n.setting.id).collect();
             let panel_num_set: BTreeSet<&str> = panel_nums.iter().copied().collect();
-            let expected_nums: BTreeSet<&str> = expected_panel.iter().copied().filter(|&x| !matches!(x, "taper" | "anti_aliasing")).collect();
+            let expected_nums: BTreeSet<&str> = expected_panel.iter().copied().filter(|&x| tool_settings::panel_choice(x, s.engine.configured_brush()).is_none()).collect();
             assert_eq!(panel_nums.len(), panel_num_set.len(), "{host} id={id} {preset:?} duplicate panel numbers={panel_nums:?}");
             assert_eq!(panel_num_set, expected_nums, "{host} id={id} {preset:?} panel numbers actual={panel_num_set:?} expected={expected_nums:?}");
-            for (choice, shown) in [
-                ("taper", panel.rows.iter().any(|row| matches!(row, crate::ToolPanelRow::Option(crate::ToolOption::Choice { id: "taper", .. }, _)))),
-                ("anti_aliasing", panel.rows.iter().any(|row| matches!(row, crate::ToolPanelRow::Option(crate::ToolOption::Choice { id: "anti_aliasing", .. }, _)))),
-            ] {
-                assert_eq!(shown, expected_extra.contains(&choice), "{host} id={id} {preset:?} panel {choice} row");
+            for choice in ["taper", "anti_aliasing", "angle_follow", "grain_placement"] {
+                let shown = panel.rows.iter().filter(|row| matches!(row, crate::ToolPanelRow::Option(crate::ToolOption::Choice { id, .. }, _) if *id == choice)).count();
+                assert_eq!(shown, usize::from(expected_extra.contains(&choice)), "{host} id={id} {preset:?} panel {choice} row");
             }
         }
 

@@ -73,7 +73,7 @@ fn the_tool_panel_gains_a_switch_only_through_the_eye() {
     assert_eq!(rows(&open_brush_settings(Eraser))[..4], ["size", "flow", "anti_aliasing", "hardness"]);
     let mut s = open_brush_settings(GPen);
     edit_brush(&mut s, ShowInToolPanel { setting: "screen_size".into() });
-    assert_eq!(rows(&s), ["size", "screen_size", "flow", "smoothing_strength", "anti_aliasing", "taper"]);
+    assert_eq!(rows(&s), ["size", "screen_size", "flow", "smoothing_strength", "anti_aliasing", "taper", "thinnest_line"]);
     edit_brush(&mut s, ShowInToolPanel { setting: "anti_aliasing".into() });
     assert_eq!(panel_switches(&s), ["screen_size"]);
 

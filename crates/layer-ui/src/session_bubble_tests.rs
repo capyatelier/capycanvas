@@ -2924,7 +2924,6 @@ fn dither_and_scatter_bubbles_expose_cell_size_and_preserve_edits_on_every_platf
 
 fn blender_profiles() -> Vec<(DefaultBrushPreset, &'static [&'static str])> {
     use DefaultBrushPreset::*;
-    let table = crate::session::tests::audit_table();
     [
         Smudge, NaturalBlender, SoftBlender, BlendingStump, Tissue, CharcoalPalmRub,
         Blur, GrainyBlender, BristleBlender, BlendingKnife,
@@ -2934,7 +2933,7 @@ fn blender_profiles() -> Vec<(DefaultBrushPreset, &'static [&'static str])> {
         Marbling, CrystalBlender, DitherBlender,
     ]
     .into_iter()
-    .map(|preset| (preset, table[&(preset as u32)].1))
+    .map(|preset| (preset, tool_settings::profiles::control_profile(preset as u32, &crate::tools::defaults(preset)).primary))
     .collect()
 }
 

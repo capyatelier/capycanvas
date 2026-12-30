@@ -229,29 +229,13 @@ impl<R: CanvasRenderer> UiSession<R> {
                         self.finish_brush_definition_edit(preset)?;
                     }
                 } else {
-                    let defaults = self.tools.setting_defaults_in(preset, layer_core::color::RgbSpace::Srgb)?;
-                    let brush = self.engine.configured_brush();
-                    let raw_base = tool_settings::base_setting(&id);
-                    let base = tool_settings::stored(raw_base, brush);
-                    if !self.tool_setting_offered(base) && self.bound_setting(base).is_none() { return Err("This setting is not used by the selected tool".into()); }
-                    let edits: Vec<_> = if raw_base != id {
-                        let dynamic = tool_settings::dynamics_of(base).map(|entry| entry.id)
-                            .find(|&dynamic| dynamic == id)
-                            .ok_or("This setting is not used by the selected tool")?;
-                        tool_settings::value(&defaults, dynamic)
-                            .filter(|&default| tool_settings::value(brush, dynamic).is_some_and(|current| current != default))
-                            .map(|default| (dynamic, default))
-                            .into_iter().collect()
-                    } else {
-                        let own = tool_settings::angle_follow(base).map_or(std::slice::from_ref(&base), |follow| &follow.amounts[..]);
-                        own.iter().copied().chain(tool_settings::dynamics_of(base).map(|entry| entry.id))
-                            .filter_map(|id| Some((id, tool_settings::value(&defaults, id)?)))
-                            .filter(|&(id, default)| tool_settings::value(brush, id).is_some_and(|current| current != default)).collect()
-                    };
-                    let curve_keys: Vec<_> = tool_settings::dynamics_of(base)
-                        .filter(|entry| raw_base == id || entry.id == id)
-                        .map(|entry| crate::BrushCurveKey::Setting(entry.id))
-                        .collect();
+                    let id = if id == tool_settings::THINNEST_LINE { tool_settings::SIZE_BY_PRESSURE } else { id.as_str() };
+                    let (mut edits, mut curve_keys) = self.setting_reset(preset, id)?;
+                    if let Some(other) = self.linked_tip(id) {
+                        let (more, keys) = self.setting_reset(preset, other)?;
+                        edits.extend(more);
+                        curve_keys.extend(keys);
+                    }
                     let curves_reset = self.mutate_session(|m| curve_keys.iter().fold(false, |reset, &key| m.tools.reset_curve(preset, key) | reset))?;
                     if let Some(session) = self.brush_settings.as_mut()
                         && session.curve_drag.as_ref().is_some_and(|drag| drag.preset == preset && curve_keys.contains(&drag.key))
@@ -264,7 +248,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                         if edits.is_empty() { self.select_brush_preserving_use(preset)?; }
                     }
                     self.edit_brush_with_curve_reset(
-                        edits,
+                        edits.iter().map(|(id, value)| (id.as_str(), *value)),
                         if curves_reset { curve_keys } else { Vec::new() },
                     )?;
                 }
@@ -1706,8 +1690,29 @@ impl<R: CanvasRenderer> UiSession<R> {
             true, &self.state.tool_settings, items, &self.state.localization)
     }
 
+    fn setting_reset(&self, preset: u32, id: &str) -> Result<(tool_settings::SettingEdits, Vec<crate::BrushCurveKey>), String> {
+        let defaults = self.tools.setting_defaults_in(preset, layer_core::color::RgbSpace::Srgb)?;
+        let brush = self.engine.configured_brush();
+        let raw_base = tool_settings::base_setting(id);
+        let base = tool_settings::stored(raw_base, brush);
+        if !self.tool_setting_offered(base) && self.bound_setting(base).is_none() { return Err("This setting is not used by the selected tool".into()); }
+        let responses: Vec<_> = tool_settings::dynamics_of(base).map(|entry| entry.id).filter(|&entry| raw_base == id || entry == id).collect();
+        if raw_base != id && responses.is_empty() { return Err("This setting is not used by the selected tool".into()); }
+        let own = match tool_settings::angle_follow(base) {
+            _ if raw_base != id => &[][..],
+            Some(follow) => &follow.amounts[..],
+            None => std::slice::from_ref(&base),
+        };
+        let edits = own.iter().chain(&responses)
+            .filter_map(|&id| Some((id, tool_settings::value(&defaults, id)?)))
+            .filter(|&(id, default)| tool_settings::value(brush, id).is_some_and(|current| current != default))
+            .map(|(id, default)| (id.to_owned(), default)).collect();
+        Ok((edits, responses.into_iter().map(crate::BrushCurveKey::Setting).collect()))
+    }
+
     pub(super) fn main_option(&self, choice: &tool_settings::ChoiceSetting, brush: &layer_core::BrushSnapshot) -> ToolOption {
         if choice.toggle { return self.switch_option(choice, brush); }
+        if choice.id != tool_settings::ANTI_ALIASING { return self.menu_option(choice, brush); }
         let localization = &self.state.localization;
         let soft = tool_settings::takes_soft_edges(brush);
         let current = choice.value(brush).min(if soft { u8::MAX } else { 1 });
@@ -1722,6 +1727,25 @@ impl<R: CanvasRenderer> UiSession<R> {
                     tap_action: None, selected: value == current, preview: None, changed: false,
                 }
             }).collect(),
+        }
+    }
+
+    fn menu_option(&self, choice: &tool_settings::ChoiceSetting, brush: &layer_core::BrushSnapshot) -> ToolOption {
+        let localization = &self.state.localization;
+        let current = choice.value(brush);
+        let item = |value: u8, label| crate::ToolSetItem {
+            enabled: true, disabled_reason: None, tooltip: None, label, icon: "",
+            action: UiAction::SetToolSetting { id: choice.id.into(), value: f32::from(value) },
+            tap_action: None, selected: value == current, preview: None, changed: false,
+        };
+        let items = if tool_settings::angle_follow(choice.id).is_some() {
+            tool_settings::follow_items(choice, brush, localization, item)
+        } else {
+            choice.options_for(brush).into_iter().map(|(value, label)| item(value, localization.text(label))).collect()
+        };
+        ToolOption::Choice {
+            id: choice.id, label: tool_settings::short_name(choice.id, choice.label, localization), segmented: choice.id == tool_settings::SECOND_COLOR_SOURCE,
+            labeled: true, columns: None, beside: None, before: None, heading: None, reset: None, items,
         }
     }
 
@@ -1903,24 +1927,18 @@ impl<R: CanvasRenderer> UiSession<R> {
                 && self.second_tip_setting_applies(choice.id)
                 && (choice.id != "squash_direction" || ["roundness", "thickness"].iter().any(|id| tool_settings::supports(brush, id)))
         }).map(|choice| {
-            let second_mode = choice.id == "second_mode";
-            let segmented = choice.id == tool_settings::SECOND_COLOR_SOURCE;
-            let current = if second_mode { tool_settings::shown_second_mode(self.state.brush.base, brush, stroke) } else { choice.value(brush) };
-            (choice.home, if choice.toggle || choice.id == tool_settings::ANTI_ALIASING {
-                self.main_option(choice, brush)
-            } else {
-                let items = tool_settings::angle_follow(choice.id).map(|_| tool_settings::follow_items(choice, brush, localization, |value, label|
-                    crate::ToolSetItem { label, ..item(choice.id, choice.label, value, value == current) }));
-                dropdown(choice.id, tool_settings::named(choice.id, choice.label, localization), segmented, items.unwrap_or_else(|| choice.options_for(brush).into_iter()
-                    .map(|(value, label)| {
-                        let usable = !second_mode || tool_settings::usable_second_modes(self.state.brush.base, brush, stroke).contains(&value);
-                        crate::ToolSetItem {
-                            enabled: usable && !(second_mode && value == current && f32::from(value) != authored_mode),
-                            disabled_reason: (!usable).then(|| localization.text(MessageId::BRUSH_SETTINGS_SECOND_TIP_MODE_UNUSABLE)),
-                            ..item(choice.id, label, value, value == current)
-                        }
-                    }).collect()))
-            })
+            if choice.id != "second_mode" { return (choice.home, self.main_option(choice, brush)); }
+            let current = tool_settings::shown_second_mode(self.state.brush.base, brush, stroke);
+            let usable = tool_settings::usable_second_modes(self.state.brush.base, brush, stroke);
+            (choice.home, dropdown(choice.id, tool_settings::short_name(choice.id, choice.label, localization), false, choice.options_for(brush).into_iter()
+                .map(|(value, label)| {
+                    let usable = usable.contains(&value);
+                    crate::ToolSetItem {
+                        enabled: usable && !(value == current && f32::from(value) != authored_mode),
+                        disabled_reason: (!usable).then(|| localization.text(MessageId::BRUSH_SETTINGS_SECOND_TIP_MODE_UNUSABLE)),
+                        ..item(choice.id, label, value, value == current)
+                    }
+                }).collect()))
         }).collect::<Vec<_>>();
         choices.extend(tool_settings::taper_blocked(brush).and_then(|_| self.taper_choice()).map(|taper| (SettingHome::Smoothing, taper)));
         choices.extend(choices_for(brush));

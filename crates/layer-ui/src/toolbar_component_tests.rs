@@ -234,8 +234,8 @@ fn toolbar_options_follow_tools_and_preserve_completion_actions() {
         (P::HogFlat, vec!["size", "flow", "pull", "charge"]),
         (P::WetRound, vec!["size", "flow", "charge", "pull"]),
         (P::WatercolorWash, vec!["size", "watercolor_strength", "water_load"]),
-        (P::FlatWash, vec!["size", "watercolor_strength", "water_load", "angle"]),
-        (P::Smudge, vec!["size", "flow", "pull"]),
+        (P::FlatWash, vec!["size", "watercolor_strength", "angle", "water_load"]),
+        (P::Smudge, vec!["size", "flow", "spread"]),
         (P::LiquifyPush, vec!["size", "strength"]),
     ] {
         s.dispatch(UiAction::SelectBrush {id:preset as u32}).unwrap();
@@ -374,11 +374,11 @@ fn toolbar_dry_settings_preserve_writing_size_and_default_pose_footprints() {
         let fields=&s.state().tool_settings;
         let ids=fields.iter().map(|f|f.id).filter(|id| !crate::tool_settings::editor_only(id)).collect::<Vec<_>>();
         let (expected_ids, ungrouped, angle_group) = match preset {
-            P::Pencil => (["size","flow","material_hardness","smoothing_strength","angle","grain_depth","opacity"], 4, MessageId::TOOL_SETTING_GROUP_TIP.key()),
-            P::PointyPencil => (["size","flow","smoothing_strength","angle","material_hardness","grain_depth","opacity"], 3, MessageId::TOOL_SETTING_GROUP_TIP.key()),
-            P::Chalk | P::Crayon => (["size","flow","grain_depth","smoothing_strength","angle","material_hardness","opacity"], 4, MessageId::TOOL_SETTING_GROUP_TIP.key()),
-            P::PastelBlock => (["size","flow","grain_depth","angle","smoothing_strength","material_hardness","opacity"], 5, ""),
-            _ => (["size","flow","grain_depth","material_hardness","smoothing_strength","angle","opacity"], 5, MessageId::TOOL_SETTING_GROUP_TIP.key()),
+            P::Pencil => (["size","flow","material_hardness","smoothing_strength","thinnest_line","angle","grain_depth","opacity"], 4, MessageId::TOOL_SETTING_GROUP_TIP.key()),
+            P::PointyPencil => (["size","flow","smoothing_strength","thinnest_line","angle","material_hardness","grain_depth","opacity"], 3, MessageId::TOOL_SETTING_GROUP_TIP.key()),
+            P::Chalk | P::Crayon => (["size","flow","grain_depth","smoothing_strength","thinnest_line","angle","material_hardness","opacity"], 4, MessageId::TOOL_SETTING_GROUP_TIP.key()),
+            P::PastelBlock => (["size","flow","angle","grain_depth","smoothing_strength","thinnest_line","material_hardness","opacity"], 5, ""),
+            _ => (["size","flow","grain_depth","material_hardness","smoothing_strength","thinnest_line","angle","opacity"], 5, MessageId::TOOL_SETTING_GROUP_TIP.key()),
         };
         assert_eq!(ids,expected_ids,"{preset:?}");
         assert!(fields[..ungrouped].iter().all(|f|f.group_id.is_empty() && f.group.is_empty()),"{preset:?}");
@@ -1674,14 +1674,19 @@ fn toolbar_brush_metadata_updates_while_raster_backing_is_pending() {
 
 #[test]
 fn dab_settings_change_the_brush_stamp_wherever_a_brush_has_them() {
+    let any_spacing = |mut style: layer_render::DabStyle| {
+        style.spacing = 0.0;
+        if let Some(second) = style.second_brush.as_mut() { second.style.spacing = 0.0; }
+        style
+    };
     let same = |a: &layer_render::BrushStampRequest, b: &layer_render::BrushStampRequest|
-        layer_render::DabStyle { spacing: b.style.spacing, ..a.style.clone() } == b.style && a.dabs == b.dabs && a.shape_strength == b.shape_strength;
+        any_spacing(a.style.clone()) == any_spacing(b.style.clone()) && a.dabs == b.dabs && a.shape_strength == b.shape_strength;
     let mut s = session(Platform::Gtk);
     let mut seen = std::collections::BTreeSet::new();
     for id in DefaultBrushPreset::ALL.map(|preset| preset as u32) {
         s.dispatch(UiAction::SelectBrush { id }).unwrap();
-        let (before, _) = s.stamp_request().unwrap();
         for control in s.state().tool_settings.clone() {
+            let (before, _) = s.stamp_request().unwrap();
             let n = &control.numeric;
             let other = if (control.value as f64) < (n.min + n.max) * 0.5 { n.max } else { n.min } as f32;
             s.dispatch(UiAction::SetToolSetting { id: control.id.into(), value: other }).unwrap();
@@ -1695,7 +1700,7 @@ fn dab_settings_change_the_brush_stamp_wherever_a_brush_has_them() {
                 seen.insert(control.id);
             }
             if matches!(control.id, "spacing" | "smoothing_strength") {
-                assert!(!changed, "{} leaves a single dab alone", control.id);
+                assert!(!changed, "{} leaves a single dab of brush {} alone", control.id, id);
             }
         }
     }

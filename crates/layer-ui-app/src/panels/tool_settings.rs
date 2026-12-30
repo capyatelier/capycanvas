@@ -6074,9 +6074,9 @@ mod tests {
 
         for (label, vp, preset, expected_before) in [
             ("phone pen", [390.0f32, 844.0], DefaultBrushPreset::GPen, "smoothing_strength"),
-            ("phone blender", [390.0, 844.0], DefaultBrushPreset::Smudge, "pull"),
+            ("phone blender", [390.0, 844.0], DefaultBrushPreset::Smudge, "spread"),
             ("desktop pen", [1400.0, 900.0], DefaultBrushPreset::GPen, "smoothing_strength"),
-            ("desktop blender", [1400.0, 900.0], DefaultBrushPreset::Smudge, "pull"),
+            ("desktop blender", [1400.0, 900.0], DefaultBrushPreset::Smudge, "spread"),
         ] {
             let phys = vp.map(|v| v as u32);
             let mut seed = UiSession::blank_localized(TestRenderer, phys, Platform::Web, loc.clone()).unwrap();
@@ -8821,18 +8821,18 @@ mod tests {
             UiAction::Invoke { command: CommandId::DrawingBrush },
         ]);
         let default_size = setting_value(&s, "size");
-        let default_opacity = setting_value(&s, "opacity");
+        let default_grain = setting_value(&s, "grain_depth");
         sync_host_at(&mut s, &mut host, &mut snap, &mut t_ns, vp, vec![
             UiAction::SetToolSetting { id: "size".into(), value: (default_size * 2.5).min(200.0) },
-            UiAction::SetToolSetting { id: "opacity".into(), value: 0.25 },
+            UiAction::SetToolSetting { id: "grain_depth".into(), value: 0.25 },
         ]);
         open_settings_drawer(&mut s, &mut host, &mut snap, &mut t_ns, vp);
         let size_pos = drawer_row_label_pos(&mut host, "size");
         double_tap_at(&mut s, &mut host, &mut snap, &mut t_ns, vp, ResetInputDevice::Touch, size_pos);
         assert!((setting_value(&s, "size") - default_size).abs() < 1e-2, "brush drawer label double tap resets size");
-        let op_slider = find_slider_rect(&host, true, &SliderId::ToolSetting("opacity")).expect("drawer opacity slider");
-        double_tap_at(&mut s, &mut host, &mut snap, &mut t_ns, vp, ResetInputDevice::Mouse, [op_slider.x + op_slider.width * 0.7, op_slider.y + op_slider.height * 0.5]);
-        assert!((setting_value(&s, "opacity") - default_opacity).abs() < 1e-2, "brush drawer slider double click resets opacity");
+        let grain_slider = find_slider_rect(&host, true, &SliderId::ToolSetting("grain_depth")).expect("drawer Texture strength slider");
+        double_tap_at(&mut s, &mut host, &mut snap, &mut t_ns, vp, ResetInputDevice::Mouse, [grain_slider.x + grain_slider.width * 0.7, grain_slider.y + grain_slider.height * 0.5]);
+        assert!((setting_value(&s, "grain_depth") - default_grain).abs() < 1e-2, "brush drawer slider double click resets Texture strength");
 
         sync_host_at(&mut s, &mut host, &mut snap, &mut t_ns, vp, vec![
             UiAction::Layer { action: layer_ui::LayerAction::Tool {
@@ -9000,14 +9000,14 @@ mod tests {
         sync_host_at(&mut s, &mut host, &mut snap, &mut t_ns, vp, vec![
             UiAction::Invoke { command: CommandId::DrawingBrush },
             UiAction::BrushSettings { action: layer_ui::BrushSettingsAction::Duplicate },
-            UiAction::SetToolSetting { id: "opacity".into(), value: 0.65 },
+            UiAction::SetToolSetting { id: "grain_depth".into(), value: 0.65 },
             UiAction::BrushSettings { action: layer_ui::BrushSettingsAction::UpdateDefault },
-            UiAction::SetToolSetting { id: "opacity".into(), value: 0.2 },
+            UiAction::SetToolSetting { id: "grain_depth".into(), value: 0.2 },
         ]);
         open_settings_drawer(&mut s, &mut host, &mut snap, &mut t_ns, vp);
-        let op_label = drawer_row_label_pos(&mut host, "opacity");
-        double_tap_at(&mut s, &mut host, &mut snap, &mut t_ns, vp, ResetInputDevice::Touch, op_label);
-        assert!((setting_value(&s, "opacity") - 0.65).abs() < 1e-2,
+        let grain_label = drawer_row_label_pos(&mut host, "grain_depth");
+        double_tap_at(&mut s, &mut host, &mut snap, &mut t_ns, vp, ResetInputDevice::Touch, grain_label);
+        assert!((setting_value(&s, "grain_depth") - 0.65).abs() < 1e-2,
             "brush setting double tap restores saved UpdateDefault value via BrushSettingsAction::ResetSetting");
     }
 
@@ -9830,7 +9830,7 @@ mod tests {
             assert!(ptoggle.x > 225.0, "magnet sits past former Smoothing track at x=222: {ptoggle:?}");
             let _ = find_guides_arrow(&phost);
 
-            let tall = [1440.0, 1000.0];
+            let tall = [1440.0, 1200.0];
             let (mut is, mut ihost, mut isnap, mut it) = preset_host(Platform::Gtk, layer_ui::WorkspacePreset::Illustrator, tall);
             sync_settled(&mut is, &mut ihost, &mut isnap, &mut it, tall, vec![
                 UiAction::SetTheme { theme },

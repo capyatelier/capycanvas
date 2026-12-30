@@ -170,7 +170,7 @@ discrete edits through `SetToolSetting` and `ResetToolSetting`.
   uses several reads "Direction, Tilt". The menu's older key `angle_follow` is
   still read, and the first new amount replaces it with the four it stood for
   (`spread_angle_follow`).
-- **Rows that come and go.** Fade steps shows once a setting follows Fade. Grows
+- **Rows that come and go.** Fade length shows once a setting follows Fade. Grows
   with brush size and Keep texture size when tilted show only on a brush that
   sets them (`tool_settings::offered`); the saved value works either way.
 - **Variations.** Strength variation, Opacity variation and Texture strength
@@ -256,13 +256,15 @@ discrete edits through `SetToolSetting` and `ResetToolSetting`.
   (`tool_action_label`; command search keeps Reset Brush), which works with the
   editor closed (`ToolActionRow::Brush` hides its disabled
   commands). The eye on each other row and on Taper shows that control in Main
-  and the Tool panel too, per brush, saved as `ToolMemory::panel` (with
-  `panel_defaults` adding Taper for Pen and Pencil brushes, Roundness and Tip
-  angle for Calligraphy Pen and Marker, Anti-aliasing for the line-art pens,
-  Eraser and Block Eraser, Texture strength for Paintbrush, Dual
-  Texture and Opaque Gouache, and Count and Scatter across for Spray); rows
+  and the Tool panel too, per brush, saved as `ToolMemory::panel`; rows
   always in the Tool panel show a dimmed eye. The bubble's ring keeps its own
-  `ring_defaults` list, edited from the bubble.
+  `ring_defaults` list, edited from the bubble. Both start from the brush's entry
+  in `tool_settings/profiles.rs`, which every new preset needs, and
+  `every_brush_follows_the_rules_for_the_settings_bar_and_the_tool_panel` checks.
+- **Two tips.** On the settings bar and in the Tool panel a slider moves both tips
+  and keeps the difference between them; in Brush Settings it moves the first tip
+  only (`UiSession::setting_edits`). Second tip settings start with ② in rows and
+  are spelled out in tooltips and commands.
 - **Size on screen.** While it is on, the brush keeps the size it has at 100%
   zoom, so Size counts screen pixels. The engine sizes the brush once, at
   pen-down (`BrushSnapshot::resized`), and a screen icon replaces `px` beside the

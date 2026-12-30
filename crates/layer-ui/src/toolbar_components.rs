@@ -831,6 +831,7 @@ pub fn tool_setting_icon(id: &str) -> &'static str {
     match id {
         "size" | "selection_brush_size" | "refine_edge_size" => "brush-size",
         "refine_edge_width" => "edge-width",
+        "thinnest_line" => "correct-thin",
         "unfilled_size" => "size",
         "figure_corner_radius" | "corner_sharpness" => "corner-points",
         "figure_corners" => "polygon",

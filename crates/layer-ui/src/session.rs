@@ -372,6 +372,13 @@ pub enum StrokeLifecycle {
 
 type PhoneSheetSig = Option<(PhoneSheetIdentity, Option<CanvasBarContext>)>;
 
+struct TipLink {
+    preset: u32,
+    other: &'static str,
+    from: [f32; 2],
+    wrote: [f32; 2],
+}
+
 pub struct UiSession<R: CanvasRenderer> {
     asset_writer:std::sync::Mutex<crate::asset_store::DrawingAssets>,
     pressure_calibration: pressure_calibration::Calibration,
@@ -473,6 +480,7 @@ pub struct UiSession<R: CanvasRenderer> {
     last_phone_sheet_sig: PhoneSheetSig,
     last_phone_menu_sig: (bool, PhoneMenuRoute),
     edit_last_stroke: session_edit_last_stroke::EditLastStrokeSession,
+    tip_link: Option<TipLink>,
     pending_brush_export: Option<crate::brush_pack::BrushExportTarget>,
     brush_pad: Option<crate::toolbar_preview::PadGeometry>,
     deferred_edits: std::collections::VecDeque<deferred_edits::DeferredEdit>,
@@ -827,6 +835,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             last_phone_sheet_sig: None,
             last_phone_menu_sig: (false, PhoneMenuRoute::default()),
             edit_last_stroke: Default::default(),
+            tip_link: None,
             pending_brush_export: None,
             brush_pad: None,
             deferred_edits: Default::default(),
@@ -6127,6 +6136,9 @@ impl<R: CanvasRenderer> UiSession<R> {
                     self.edit_brush([(stored.as_str(), value)])?;
                     return Ok(self.changed(BRUSH, false));
                 }
+                if stored == tool_settings::THINNEST_LINE || self.linked_tip(&stored).is_some() {
+                    return self.brush_settings_action(BrushSettingsAction::ResetSetting { id: stored });
+                }
                 return Ok(self.dispatch(UiAction::SetToolSetting { id: stored, value })?);
             }
             UiAction::TransformReference { reference } => { self.set_transform_reference(reference)?; (BRUSH, false) }
@@ -9297,8 +9309,39 @@ impl<R: CanvasRenderer> UiSession<R> {
         if let Some(entry) = tool_settings::dynamic(&id).filter(|_| value == 0.0) && let Some(session) = self.brush_settings.as_mut() {
             session.held_responses.insert(entry.id);
         }
-        self.edit_brush_inner([(id.as_str(), value)], Vec::new(), record_history)?;
+        let edits = self.setting_edits(&id, value);
+        self.edit_brush_inner(edits.iter().map(|(id, value)| (id.as_str(), *value)), Vec::new(), record_history)?;
         Ok((BRUSH, self.edit_last_stroke.enabled, false))
+    }
+
+    pub(super) fn setting_edits(&mut self, id: &str, value: f32) -> tool_settings::SettingEdits {
+        let brush = self.engine.configured_brush();
+        let mut edits = tool_settings::written(id, value, brush);
+        let is_choice = tool_settings::choice(id).is_some();
+        let (own, value) = if is_choice { (id.to_owned(), value) } else { edits[0].clone() };
+        let Some(other) = self.linked_tip(&own) else { return edits };
+        let Some(now) = tool_settings::value(brush, &own).zip(tool_settings::value(brush, other)).map(|(own, other)| [own, other]) else { return edits };
+        if is_choice {
+            if now[0] == now[1] { edits.extend(tool_settings::written(other, value, brush)); }
+            return edits;
+        }
+        let preset = self.state.brush.preset;
+        let from = self.tip_link.as_ref().filter(|link| (link.preset, link.other, link.wrote) == (preset, other, now)).map_or(now, |link| link.from);
+        let moved = tool_settings::beside(brush, other, from, value);
+        self.tip_link = Some(TipLink { preset, other, from, wrote: [value, moved] });
+        edits.push((other.to_owned(), moved));
+        edits
+    }
+
+    pub(super) fn linked_tip(&self, id: &str) -> Option<&'static str> {
+        if self.controls.acting == Some(crate::ControlSurface::BrushSettings) { return None; }
+        tool_settings::other_tip(id, self.engine.configured_brush())
+    }
+
+    pub(super) fn settings_before(&mut self, id: &str, value: f32) -> tool_settings::SettingEdits {
+        let edits = self.setting_edits(id, value);
+        let brush = self.engine.configured_brush();
+        edits.into_iter().filter_map(|(id, _)| tool_settings::value(brush, &id).map(|value| (id, value))).collect()
     }
 
     fn edit_brush<'a>(&mut self, edits: impl IntoIterator<Item = (&'a str, f32)>) -> GateResult<()> {

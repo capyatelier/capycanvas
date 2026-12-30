@@ -224,6 +224,7 @@ impl ToolSetting {
         match self.id {
             "tonal_lower" => localizer.text(MessageId::TOOL_SETTING_TONAL_LOWER_TOOLTIP),
             "tonal_upper" => localizer.text(MessageId::TOOL_SETTING_TONAL_UPPER_TOOLTIP),
+            _ if is_second_tip_setting(self.id) => named(self.id, self.label_id, localizer),
             _ => self.label.clone(),
         }
     }
@@ -379,6 +380,12 @@ impl Definition {
         }
         let hatched = || brush.grain.as_ref().and_then(|grain| grain.texture.as_ref()).is_some_and(|texture| *texture.0 == *layer_core::tip_masks::FINE_DRAG_STROKE_TEXTURE);
         if self.id == "grain_scale" && hatched() { numeric.soft_min = FINEST_HATCHING; }
+        if self.id == THINNEST_LINE {
+            let widest = f64::from(thinnest_possible(brush));
+            let narrowest = widest * f64::from(size_curve_start(brush));
+            let middle = narrowest + 0.2 * (widest - narrowest);
+            numeric = NumericControl { min: narrowest, soft_min: narrowest, max: widest, soft_max: widest, mapping: crate::NumericMapping::LogMiddle { middle }, ..numeric };
+        }
         if self.id == "spread" && brush.execution == BrushExecution::Smudge && matches!(brush.blender.kind, BlenderKind::Dither | BlenderKind::Scatter) {
             numeric.mapping = crate::NumericMapping::LogMiddle { middle: 0.09 };
         }
@@ -398,6 +405,37 @@ pub(super) fn texture_strength_control() -> NumericControl {
 }
 
 const FINEST_HATCHING: f64 = 0.12;
+pub(crate) const THINNEST_LINE: &str = "thinnest_line";
+pub(crate) const SIZE_BY_PRESSURE: &str = "size@pressure";
+const LEAST_SIZE_RESPONSE: f32 = 0.001;
+const FLAT_SIZE_CURVE: f32 = 0.99;
+
+fn thinnest_possible(brush: &BrushSnapshot) -> f32 {
+    if brush.execution == BrushExecution::Watercolor { brush.shape.watercolor_tip.light_touch_share() } else { 1.0 }
+}
+
+fn size_curve_start(brush: &BrushSnapshot) -> f32 {
+    dynamic(SIZE_BY_PRESSURE).and_then(|entry| rule_of(brush, &entry)).map_or(0.0, |rule| rule.curve.sample(0.0).max(0.0))
+}
+
+fn thinnest_line(brush: &BrushSnapshot) -> Option<f32> {
+    let start = size_curve_start(brush);
+    if matches!(brush.execution, BrushExecution::Smudge | BrushExecution::Liquify) || start > FLAT_SIZE_CURVE { return None; }
+    let response = dynamic_amount(brush, &dynamic(SIZE_BY_PRESSURE)?)?.max(0.0);
+    let thinnest = thinnest_possible(brush) * (1.0 - response * (1.0 - start));
+    Some(((thinnest * 1e6).round() / 1e6).min(thinnest_possible(brush)))
+}
+
+fn size_response(brush: &BrushSnapshot, thinnest: f32) -> f32 {
+    let response = (1.0 - thinnest / thinnest_possible(brush)) / (1.0 - size_curve_start(brush));
+    response.clamp(if can_taper(brush) { LEAST_SIZE_RESPONSE } else { 0.0 }, 1.0)
+}
+
+fn set_thinnest_line(brush: &mut BrushSnapshot, value: f32) -> bool {
+    if thinnest_line(brush) == Some(value) { return true; }
+    let response = size_response(brush, value);
+    dynamic(SIZE_BY_PRESSURE).is_some_and(|entry| set_dynamic(brush, &entry, response))
+}
 
 fn relative_edge(brush: &mut BrushSnapshot) -> Option<&mut layer_core::BrushContact> {
     brush.contact.as_mut().filter(|c| c.edge_relative > 0.0)
@@ -695,20 +733,23 @@ pub(crate) const ALWAYS_ON_MAIN: [&str; 2] = [SCREEN_SIZE, ANTI_ALIASING];
 
 pub(crate) fn needs_pixels(id: &str) -> bool { matches!(id, SCREEN_SIZE | ANTI_ALIASING) }
 
-pub(crate) fn panel_anchor<'a>(id: &str, settings: impl Iterator<Item = &'a ToolSetting>) -> Option<&'static str> {
-    let before: &[&str] = match id {
-        SCREEN_SIZE => &["size"],
-        ANTI_ALIASING => &["size", "flow", "strength", "smoothing_strength"],
-        _ => return None,
+pub(crate) fn panel_anchor(id: &str, settings: &[&ToolSetting]) -> Option<&'static str> {
+    let leading = |belongs: &dyn Fn(&ToolSetting) -> bool| settings.iter().take_while(|setting| belongs(setting)).last();
+    let anchor = match id {
+        SCREEN_SIZE => leading(&|setting| setting.id == "size"),
+        ANTI_ALIASING => leading(&|setting| matches!(setting.id, "size" | "flow" | "strength" | "smoothing_strength")),
+        ANGLE_FOLLOW => settings.iter().find(|setting| setting.id == "angle").or_else(|| leading(&|setting| setting.group_id.is_empty())),
+        GRAIN_PLACEMENT => settings.iter().rfind(|setting| setting.id.starts_with("grain_")).or_else(|| leading(&|setting| setting.group_id.is_empty())),
+        _ => None,
     };
-    settings.map(|setting| setting.id).take_while(|id| before.contains(id)).last()
+    anchor.map(|setting| setting.id)
 }
 
 pub(crate) fn panel_choice(id: &str, brush: &BrushSnapshot) -> Option<&'static str> {
     PANEL_CHOICES.into_iter().find(|&choice| choice == id && supports(brush, choice))
 }
 
-const PANEL_CHOICES: [&str; 3] = [TAPER, SCREEN_SIZE, ANTI_ALIASING];
+const PANEL_CHOICES: [&str; 5] = [TAPER, SCREEN_SIZE, ANTI_ALIASING, ANGLE_FOLLOW, GRAIN_PLACEMENT];
 
 pub(crate) fn reads_texture(brush: &BrushSnapshot) -> bool {
     brush.grain.is_some() && takes_texture(brush)
@@ -812,6 +853,28 @@ pub(crate) fn ignores_second_brush_setting(brush: &BrushSnapshot, id: &str) -> b
         && brush.second_color.is_some()
         && is_second_tip_setting(id)
         && !matches!(id, "second_mode" | "second_strength")
+}
+
+pub(crate) fn other_tip(id: &str, brush: &BrushSnapshot) -> Option<&'static str> {
+    if matches!(base_setting(id), "size" | "flow") && !id.contains('@') || !is_second_brush_mode(second_mode_code(brush)) { return None; }
+    let other = match dynamic(id) {
+        Some(entry) => dynamic_for(crate::TipTarget::Second, entry.target, entry.sensor, entry.place).filter(|_| entry.tip == crate::TipTarget::Primary),
+        None => DEFINITIONS.iter().map(|d| d.id).chain(CHOICES.iter().map(|c| c.id)).find(|other| other.strip_prefix("second_") == Some(id)),
+    };
+    other.filter(|other| supports(brush, other))
+}
+
+pub(crate) fn beside(brush: &BrushSnapshot, other: &str, [first, second]: [f32; 2], value: f32) -> f32 {
+    let turns = matches!(other, "second_angle" | "second_grain_rotation");
+    let Some(numeric) = DEFINITIONS.iter().find(|d| d.id == base_setting(other)).map(|d| match dynamic(other) {
+        Some(entry) => dynamic_numeric(brush, &entry),
+        None => d.numeric(brush),
+    }) else { return second };
+    let scales = !turns && first > 0.0 && (numeric.min > 0.0 || numeric.mapping != crate::NumericMapping::Linear);
+    let moved = if scales { second * (value / first) } else { second + (value - first) };
+    let moved = if turns { (moved + std::f32::consts::PI).rem_euclid(std::f32::consts::TAU) - std::f32::consts::PI } else { moved };
+    let moved = if numeric.resolution >= 1.0 { moved.round() } else { moved };
+    moved.clamp(numeric.min as f32, numeric.max as f32)
 }
 
 fn plain_tip_image() -> layer_core::BrushTipImage { layer_core::BrushTipImage { when: Vec::new(), weight: 1.0, rules: Arc::from([]) } }
@@ -1386,8 +1449,11 @@ pub(crate) fn follow_items(menu: &ChoiceSetting, brush: &BrushSnapshot, localize
     several.into_iter().chain(choices.map(|(value, label)| item(value, localizer.text(label)))).collect()
 }
 
-pub(crate) fn written(id: &str, value: f32, brush: &BrushSnapshot) -> Vec<(String, f32)> {
-    let Some(follow) = angle_follow(id) else { return vec![(id.to_owned(), value)] };
+pub(crate) type SettingEdits = Vec<(String, f32)>;
+
+pub(crate) fn written(id: &str, value: f32, brush: &BrushSnapshot) -> SettingEdits {
+    if id == THINNEST_LINE { return vec![(SIZE_BY_PRESSURE.to_owned(), size_response(brush, value))]; }
+    let Some(follow) = angle_follow(id) else { return vec![(stored(id, brush).to_owned(), value)] };
     let start = f32::from(STROKE_START);
     let amounts = [value == 1.0 || value == start, value == 2.0, value == 3.0, value == start];
     follow.amounts.into_iter().zip(amounts).filter(|(id, _)| value != f32::from(FOLLOWS_SEVERAL) && self::value(brush, id).is_some())
@@ -1574,6 +1640,7 @@ const SQUASH_DIRECTIONS: [(u8, MessageId); 2] = [
 ];
 
 pub(crate) const ANGLE_FOLLOW: &str = "angle_follow";
+pub(crate) const GRAIN_PLACEMENT: &str = "grain_placement";
 pub(crate) const FOLLOW_START: &str = "follow_stroke_start";
 pub(crate) struct AngleFollow { pub menu: &'static str, pub stored: &'static str, pub amounts: [&'static str; 4] }
 const ANGLE_FOLLOW_MENUS: [AngleFollow; 2] = [
@@ -1825,7 +1892,7 @@ const OWN_CHOICES: &[ChoiceSetting] = &[
 const LAYOUT: &[(&str, bool)] = &[
     ("flow", true), ("strength", true), ("watercolor_strength", true), ("spacing", true), ("spacing_jitter", true), ("scatter_across", true), ("scatter_along", true), ("count", false), ("count_jitter", false),
     ("scatter_bias", false), ("timed_emission", false), ("falloff_distance", false), ("scatter_radial", false),
-    ("tip_picture_colors", true), ("watercolor_tip", true), ("size", true), (SCREEN_SIZE, true), ("angle_follow", true), ("follow_direction", false), ("follow_tilt", false), ("follow_twist", false),
+    ("tip_picture_colors", true), ("watercolor_tip", true), ("size", true), (SCREEN_SIZE, true), (THINNEST_LINE, false), ("angle_follow", true), ("follow_direction", false), ("follow_tilt", false), ("follow_twist", false),
     ("hardness", true), (ANTI_ALIASING, true), ("roundness", true), ("squash_direction", false), ("angle", true),
     ("size_jitter", true), ("rotation_jitter", true), ("flip_x", false), ("flip_y", false), ("tilt_gradation", false),
     ("streak_count", false), ("tip_image_1", false), ("watercolor_ridge", false), ("point_softness", false),
@@ -1903,7 +1970,7 @@ pub(crate) fn is_basic(id: &str, preset: u32, brush: &BrushSnapshot) -> bool {
             | "blend_rate" | "water_load" | "watercolor_character_scale" | "watercolor_edge_softness" | "watercolor_capacity"
             | "drying_time" | "distortion" | "momentum" | "liquify_amount"
     ), |&(_, first)| first && !(id == "grain_contrast" && brush.grain.as_ref().is_some_and(layer_core::BrushGrain::is_contact)));
-    first || crate::tools::control_profile_for(preset, brush).primary_rank(id).is_some()
+    first || profiles::control_profile(preset, brush).primary_rank(id).is_some()
 }
 
 pub(crate) fn stays_folded(id: &str) -> bool {
@@ -1980,12 +2047,20 @@ pub(crate) fn own_label(id: &str, label: MessageId, localizer: &Localizer) -> Ar
     localizer.format(label, &args).into()
 }
 
-pub(crate) fn named(id: &str, label: MessageId, localizer: &Localizer) -> Arc<str> {
+fn with_tip(id: &str, label: MessageId, second: MessageId, localizer: &Localizer) -> Arc<str> {
     let own = own_label(id, label, localizer);
     if !is_second_tip_setting(id) { return own; }
     let mut args = crate::localization::FluentArgs::new();
     args.set("name", own.to_string());
-    localizer.format(MessageId::BRUSH_SETTINGS_SECOND_TIP_SETTING, &args).into()
+    localizer.format(second, &args).into()
+}
+
+pub(crate) fn named(id: &str, label: MessageId, localizer: &Localizer) -> Arc<str> {
+    with_tip(id, label, MessageId::BRUSH_SETTINGS_SECOND_TIP_SETTING, localizer)
+}
+
+pub(crate) fn short_name(id: &str, label: MessageId, localizer: &Localizer) -> Arc<str> {
+    with_tip(id, label, MessageId::BRUSH_SETTINGS_SECOND_TIP_SETTING_SHORT, localizer)
 }
 
 #[derive(Clone, Copy)]
@@ -2139,6 +2214,7 @@ pub(crate) fn choice(id: &str) -> Option<&'static ChoiceSetting> {
 pub(crate) fn about(id: &str) -> Option<MessageId> {
     Some(match row(id) {
         "size" => MessageId::TOOL_SETTING_ABOUT_SIZE,
+        THINNEST_LINE => MessageId::TOOL_SETTING_ABOUT_THINNEST_LINE,
         "flow" => MessageId::TOOL_SETTING_ABOUT_FLOW,
         "strength" => MessageId::TOOL_SETTING_ABOUT_STRENGTH,
         "opacity" => MessageId::TOOL_SETTING_ABOUT_OPACITY,
@@ -2377,13 +2453,11 @@ pub(crate) fn readable(id: &str) -> bool {
 }
 
 pub(crate) fn ring_defaults(preset: u32, brush: &BrushSnapshot, controls: &[ToolSetting]) -> Vec<&'static str> {
-    let profile = crate::tools::control_profile_for(preset, brush);
+    let profile = profiles::control_profile(preset, brush);
     let offered = |id: &str| shown(controls, id).map(|setting| setting.id);
     let mut ids: Vec<&'static str> = profile.primary.iter().filter_map(|&id| offered(id)).collect();
-    if ids.is_empty()
-        && let Some(id) = profile.panel.iter().copied().filter(|&id| id != TAPER)
-            .chain(["opacity"])
-            .find_map(offered)
+    if ids.is_empty() && !profile.primary.is_empty()
+        && let Some(id) = profile.panel.iter().copied().find_map(offered)
     {
         ids.push(id);
     }
@@ -2538,7 +2612,7 @@ pub(crate) fn always_in_panel(id: &str) -> bool {
 }
 
 pub(crate) fn panel_defaults(preset: u32, brush: &BrushSnapshot, controls: &[ToolSetting]) -> Vec<&'static str> {
-    let profile = crate::tools::control_profile_for(preset, brush);
+    let profile = profiles::control_profile(preset, brush);
     let mut ids = ring_defaults(preset, brush, controls);
     for &id in profile.panel {
         if let Some(id) = in_panel(id, brush, controls) && !ids.contains(&id) {
@@ -2639,6 +2713,7 @@ static DEFINITIONS: std::sync::LazyLock<Vec<Definition>> = std::sync::LazyLock::
 
 const OWN_DEFINITIONS: &[Definition] = &[
     Definition::field("size", MessageId::TOOL_SETTING_SIZE, SettingHome::Tip, NumericControl::brush_size, |b| Some(&mut b.diameter)),
+    Definition::custom(THINNEST_LINE, MessageId::TOOL_SETTING_THINNEST_LINE, SettingHome::Tip, NumericControl::percent, thinnest_line, set_thinnest_line).neutral(1.0),
     Definition::field("flow", MessageId::TOOL_SETTING_STRENGTH, SettingHome::Stroke, NumericControl::percent, |b| (b.execution != BrushExecution::Liquify).then_some(&mut b.flow)),
     Definition::field("strength", MessageId::TOOL_SETTING_STRENGTH, SettingHome::Stroke, NumericControl::percent, |b| (b.execution == BrushExecution::Liquify).then_some(&mut b.deform.strength)),
     Definition::custom("watercolor_strength", MessageId::TOOL_SETTING_STRENGTH, SettingHome::Stroke, NumericControl::percent, watercolor_strength, set_watercolor_strength),
@@ -3023,13 +3098,13 @@ pub(crate) fn applicable(preset: u32, brush: &BrushSnapshot, localizer: &Localiz
 }
 
 fn settings(preset: u32, brush: &BrushSnapshot, localizer: &Localizer, panel: bool, keep: impl Fn(&str, SettingHome) -> bool) -> Vec<ToolSetting> {
-    let profile = crate::tools::control_profile_for(preset, brush);
+    let profile = profiles::control_profile(preset, brush);
     let replaced = if carries_by_persistence(preset, brush) { "pull" } else { "persistence" };
     let mut controls = DEFINITIONS
         .iter()
         .enumerate()
         .filter_map(|(index, d)| {
-            let section = profile.section(d.id);
+            let section = profile.section(d.id, brush);
             let home = section.map_or(d.home, |(_, home)| home);
             if !keep(d.id, home) || !d.applicable(brush) || panel && d.panel_hidden(brush) || !second_tip_shows(preset, d.id, brush) { return None; }
             if is_color_setting(d.id) && !paints_color_for(preset, brush) { return None; }
@@ -3050,7 +3125,7 @@ fn settings(preset: u32, brush: &BrushSnapshot, localizer: &Localizer, panel: bo
             numeric.on_screen = d.id == "size" && brush.sizes_on_screen();
             Some((order, ToolSetting { preview: false,
                 id,
-                label: named(d.id, d.label, localizer),
+                label: short_name(d.id, d.label, localizer),
                 label_id: d.label,
                 group_id: group.map_or("", MessageId::key),
                 group: group.map(|id| localizer.text(id)).unwrap_or_else(|| Arc::from("")),
@@ -3431,40 +3506,76 @@ mod tests {
     }
 
     #[test]
-    fn blender_profiles_reference_unique_bound_settings() {
+    fn every_brush_follows_the_rules_for_the_settings_bar_and_the_tool_panel() {
+        use DefaultBrushPreset::*;
         let english = Localizer::shared(UiLanguage::English);
-        for preset in DefaultBrushPreset::ALL {
+        let repeats_strength = ["size", "flow", "strength", "watercolor_strength", "opacity", "grain_fill_gaps", "blend_rate", "attack"];
+        let mut missing = Vec::new();
+        let pickup_is_the_brush = [Smudge, StreakySmear, BlendingKnife, BristleBlender, WatercolorBlender, CanvasSmear, TexturedSmear];
+        for preset in DefaultBrushPreset::ALL.into_iter().filter(|&preset| !crate::tools::is_retired(preset as u32)) {
             let id = preset as u32;
             let brush = default_brush(preset);
-            let profile = crate::tools::control_profile_for(id, &brush);
-            let offered: std::collections::HashSet<&str> = controls(id, &brush, &english).into_iter().map(|c| c.id).collect();
-            assert!(!profile.primary.is_empty(), "{preset:?} has no primaries");
-            assert!(profile.primary.len() <= crate::MAX_RING_SETTINGS, "{preset:?}");
-            if !crate::tools::is_retired(id) {
-                assert!(profile.primary.len() <= 2, "{preset:?} has >2 primaries: {:?}", profile.primary);
-            }
-            let mut ids = std::collections::HashSet::new();
-            for &setting in profile.primary {
-                assert!(setting != TAPER, "{preset:?} primary cannot contain taper");
-                assert!(ids.insert(setting), "{preset:?} repeats primary {setting}");
-                assert!(offered.contains(setting), "{preset:?} primary {setting} is not offered");
-                assert!(value(&brush, setting).is_some(), "{preset:?} has no {setting} binding");
-            }
-            for &setting in profile.panel {
-                assert!(ids.insert(setting), "{preset:?} repeats {setting}");
-                if PANEL_CHOICES.contains(&setting) {
-                    assert!(supports(&brush, setting), "{preset:?} panel lists {setting} without support");
-                } else {
-                    assert!(offered.contains(setting), "{preset:?} panel {setting} is not offered");
-                    assert!(value(&brush, setting).is_some(), "{preset:?} has no {setting} binding");
-                }
-            }
-            let mut section_ids = std::collections::HashSet::new();
-            for &(setting, _) in profile.sections {
-                assert!(section_ids.insert(setting), "{preset:?} repeats section {setting}");
-                assert!(!profile.primary.contains(&setting), "{preset:?} places primary {setting} in section");
-                assert!(value(&brush, setting).is_some(), "{preset:?} section has no {setting} binding");
-            }
+            let profile = profiles::control_profile(id, &brush);
+            let controls = controls(id, &brush, &english);
+            let (bar, panel) = (ring_defaults(id, &brush, &controls), panel_defaults(id, &brush, &controls));
+            let whole = [profile.primary, profile.panel].concat();
+            if bar != profile.primary || panel != whole { missing.push((preset, whole.into_iter().filter(|id| !panel.contains(id)).collect::<Vec<_>>())); }
+            assert!(bar.len() <= 2 && panel.len() - bar.len() <= 3, "{preset:?} shows too much: {bar:?} {panel:?}");
+            assert_eq!(panel.iter().collect::<std::collections::HashSet<_>>().len(), panel.len(), "{preset:?} repeats a setting: {panel:?}");
+            assert!(!panel.iter().any(|id| repeats_strength.contains(id)), "{preset:?} repeats Size or Strength: {panel:?}");
+            assert!(!bar.contains(&THINNEST_LINE) && bar.iter().all(|id| choice(id).is_none() && *id != TAPER), "{preset:?} bar: {bar:?}");
+            assert!(!(panel.contains(&"charge") && panel.contains(&"dilution")), "{preset:?} shows one setting twice: {panel:?}");
+            let pen = crate::tools::tool(id) == crate::Tool::Pen;
+            assert!(!pen || !panel.contains(&"hardness"), "{preset:?} is a pen: {panel:?}");
+            assert!(!pickup_is_the_brush.contains(&preset) || !panel.contains(&"pull"), "{preset:?} turns itself off without pickup: {panel:?}");
+            assert!(brush.shape.rotation_jitter < 1.0 || !panel.contains(&"angle") && !panel.contains(&ANGLE_FOLLOW), "{preset:?} turns every dab at random: {panel:?}");
+        }
+        assert!(missing.is_empty(), "these brushes don't use every setting they list: {missing:?}");
+    }
+
+    #[test]
+    fn only_liquify_edge_leaves_the_settings_bar_empty() {
+        let bare: Vec<_> = DefaultBrushPreset::ALL.into_iter().filter(|&preset| profiles::control_profile(preset as u32, &default_brush(preset)).primary.is_empty()).collect();
+        assert_eq!(bare, [DefaultBrushPreset::LiquifyEdge]);
+        let brush = default_brush(DefaultBrushPreset::LiquifyEdge);
+        let controls = controls(DefaultBrushPreset::LiquifyEdge as u32, &brush, &Localizer::shared(UiLanguage::English));
+        assert!(panel_defaults(DefaultBrushPreset::LiquifyEdge as u32, &brush, &controls).is_empty());
+    }
+
+    #[test]
+    fn a_brush_of_another_kind_takes_the_controls_of_that_kind() {
+        let profile = |brush: &BrushSnapshot| { let p = profiles::control_profile(DefaultBrushPreset::Smudge as u32, brush); (p.primary, p.panel) };
+        let mut brush = default_brush(DefaultBrushPreset::Smudge);
+        brush.blender.kind = layer_core::BlenderKind::Marbling;
+        assert_eq!(profile(&brush), (&["swirl", "swirl_size"][..], &["pull"][..]));
+        for preset in DefaultBrushPreset::ALL {
+            let (primary, _) = profile(&default_brush(preset));
+            assert!(primary.iter().all(|id| choice(id).is_none()), "{preset:?}: {primary:?}");
+        }
+    }
+
+    #[test]
+    fn thinnest_line_is_the_light_touch_end_of_size_by_pressure() {
+        let l = Localizer::shared(UiLanguage::English);
+        let pen = default_brush(DefaultBrushPreset::GPen);
+        assert!((value(&pen, THINNEST_LINE).unwrap() - 0.01).abs() < 0.002);
+        for share in [0.1, 0.35, 0.8, 1.0] {
+            let edited = edit(&pen, THINNEST_LINE, share, &l).unwrap();
+            assert!((value(&edited, THINNEST_LINE).unwrap() - share).abs() < 0.002, "{share}");
+            assert!(can_taper(&edited), "{share} keeps the tapered ends");
+            let rule = rule_of(&edited, &dynamic(SIZE_BY_PRESSURE).unwrap()).unwrap();
+            assert!((rule.curve.sample(0.0) * rule.output_scale + rule.output_bias - share).abs() < 0.002, "{share}");
+            assert!((rule.curve.sample(1.0) * rule.output_scale + rule.output_bias - 1.0).abs() < 0.002, "a full press stays the brush size");
+        }
+        for preset in [DefaultBrushPreset::WatercolorWash, DefaultBrushPreset::Rigger, DefaultBrushPreset::Filbert, DefaultBrushPreset::Mop] {
+            let brush = default_brush(preset);
+            let numeric = DEFINITIONS.iter().find(|d| d.id == THINNEST_LINE).unwrap().numeric(&brush);
+            assert!((numeric.max as f32 - brush.shape.watercolor_tip.light_touch_share()).abs() < 1e-6, "{preset:?}");
+            let thin = edit(&brush, THINNEST_LINE, 0.05, &l).unwrap();
+            assert!((value(&thin, THINNEST_LINE).unwrap() - 0.05).abs() < 0.002, "{preset:?}");
+        }
+        for unvarying in [DefaultBrushPreset::Smudge, DefaultBrushPreset::Monoline] {
+            assert_eq!(value(&default_brush(unvarying), THINNEST_LINE), None, "{unvarying:?} keeps one width");
         }
     }
 
@@ -3497,19 +3608,12 @@ mod tests {
     #[test]
     fn ring_defaults_fall_back_when_primaries_are_unavailable() {
         let english = Localizer::shared(UiLanguage::English);
-        let airbrush = DefaultBrushPreset::Airbrush as u32;
-        let mut mask_airbrush = default_brush(DefaultBrushPreset::Airbrush);
-        mask_airbrush.tip = BrushTip::Mask(layer_core::AssetId::from(layer_core::ROUGH_BLOB_TIP_ASSET));
-        let ctrl = controls(airbrush, &mask_airbrush, &english);
-        assert_eq!(ring_defaults(airbrush, &mask_airbrush, &ctrl), ["timed_emission"]);
-        let smoothing_and_opacity: Vec<_> = ctrl.iter().filter(|c| matches!(c.id, "smoothing_strength" | "opacity")).cloned().collect();
-        let gpen = DefaultBrushPreset::GPen as u32;
-        let gpen_brush = default_brush(DefaultBrushPreset::GPen);
-        assert_eq!(ring_defaults(gpen, &gpen_brush, &smoothing_and_opacity), ["smoothing_strength"]);
-        let spott = DefaultBrushPreset::Spotter as u32;
-        assert_eq!(ring_defaults(spott, &default_brush(DefaultBrushPreset::Spotter), &smoothing_and_opacity), ["opacity"]);
-        let only_opacity: Vec<_> = ctrl.iter().filter(|c| c.id == "opacity").cloned().collect();
-        assert_eq!(ring_defaults(gpen, &gpen_brush, &only_opacity), ["opacity"]);
+        let (id, brush) = (DefaultBrushPreset::Pencil as u32, default_brush(DefaultBrushPreset::Pencil));
+        let mut offered = controls(id, &brush, &english);
+        offered.retain(|control| control.id != "material_hardness");
+        assert_eq!(ring_defaults(id, &brush, &offered), ["grain_depth"]);
+        offered.retain(|control| control.id != "grain_depth");
+        assert!(ring_defaults(id, &brush, &offered).is_empty());
     }
 
     #[test]
@@ -3517,17 +3621,17 @@ mod tests {
         let english = Localizer::shared(UiLanguage::English);
         let dead = ["wet_edge", "edge_width", "wet_flow", "dry_flow", "distance"];
         for (preset, expected_ring) in [
-            (DefaultBrushPreset::WatercolorWash, &["water_load"][..]),
+            (DefaultBrushPreset::WatercolorWash, &["water_load", "watercolor_capacity"][..]),
             (DefaultBrushPreset::Mop, &["water_load", "watercolor_capacity"][..]),
             (DefaultBrushPreset::WatercolorDetail, &["water_load"][..]),
-            (DefaultBrushPreset::WetWatercolor, &["water_load", "watercolor_edge_softness"][..]),
-            (DefaultBrushPreset::FlatWash, &["water_load", "angle"][..]),
-            (DefaultBrushPreset::WatercolorGlaze, &["water_load"][..]),
-            (DefaultBrushPreset::DryBrush, &["water_load", "watercolor_character_scale"][..]),
-            (DefaultBrushPreset::Rigger, &["water_load", "watercolor_capacity"][..]),
-            (DefaultBrushPreset::ClearWater, &["water_load"][..]),
-            (DefaultBrushPreset::LiftingBrush, &["pull", "water_load"][..]),
-            (DefaultBrushPreset::Filbert, &["water_load", "angle"][..]),
+            (DefaultBrushPreset::WetWatercolor, &["water_load", "watercolor_capacity"][..]),
+            (DefaultBrushPreset::FlatWash, &["angle", "water_load"][..]),
+            (DefaultBrushPreset::WatercolorGlaze, &["water_load", "watercolor_capacity"][..]),
+            (DefaultBrushPreset::DryBrush, &["water_load", "watercolor_capacity"][..]),
+            (DefaultBrushPreset::Rigger, &["water_load"][..]),
+            (DefaultBrushPreset::ClearWater, &["water_load", "watercolor_capacity"][..]),
+            (DefaultBrushPreset::LiftingBrush, &["water_load", "watercolor_capacity"][..]),
+            (DefaultBrushPreset::Filbert, &["angle", "water_load"][..]),
             (DefaultBrushPreset::Charger, &["water_load"][..]),
         ] {
             let brush = default_brush(preset);
@@ -3575,11 +3679,11 @@ mod tests {
         let as_rigger = edit(&flat, "watercolor_tip", f32::from(WatercolorTip::Rigger as u8), &english).unwrap();
         let rigger_ctrl = controls(flat_id, &as_rigger, &english);
         assert!(!rigger_ctrl.iter().any(|c| c.id == "angle"));
-        assert_eq!(ring_defaults(flat_id, &as_rigger, &rigger_ctrl), ["water_load"]);
+        assert_eq!(ring_defaults(flat_id, &as_rigger, &rigger_ctrl), ["water_load", "watercolor_capacity"]);
         assert!(!panel_defaults(flat_id, &as_rigger, &rigger_ctrl).contains(&"roundness"));
         let back_flat = edit(&as_rigger, "watercolor_tip", f32::from(WatercolorTip::Flat as u8), &english).unwrap();
         let flat_ctrl = controls(flat_id, &back_flat, &english);
-        assert_eq!(ring_defaults(flat_id, &back_flat, &flat_ctrl), ["water_load", "angle"]);
+        assert_eq!(ring_defaults(flat_id, &back_flat, &flat_ctrl), ["angle", "water_load"]);
         for preset in [DefaultBrushPreset::WetRound, DefaultBrushPreset::Smudge] {
             assert!(color_mixing_visible(&default_brush(preset)), "{preset:?} keeps Color mixing");
             assert!(!choice("watercolor_tip").unwrap().applies(&default_brush(preset)));

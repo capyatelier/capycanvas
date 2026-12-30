@@ -149,7 +149,7 @@ category boundaries and schema identity, with localized `group` text only for
 headings. They rebuild Tool Settings only when a row's ID, group or numeric kind
 changes; a new range, unit, step or precision updates the existing row. Dry media
 therefore show Size, Strength, Texture strength, Material hardness, then
-Smoothing, Taper, Tip angle under Tip and Opacity under Blending. Contact softness is hidden and fixed in the
+Smoothing, Taper, Thinnest line and Tip angle under Tip and Opacity under Blending. Contact softness is hidden and fixed in the
 engine. Material hardness controls the pressure response of pigment loading.
 Stable numeric rules retain editors across language changes; localized endpoint
 labels do not form part of schema identity. Tool Settings and Tool Options

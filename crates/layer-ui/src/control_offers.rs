@@ -501,6 +501,7 @@ pub(crate) struct ControlOfferStore {
     pub active_setting: Option<ActiveSettingEdit>,
     pub active_effect: Option<ActiveEffectEdit>,
     pub active_brush_curve: Option<ActiveBrushCurveEdit>,
+    pub acting: Option<ControlSurface>,
 }
 
 impl Default for ControlOfferStore {
@@ -509,6 +510,7 @@ impl Default for ControlOfferStore {
             adoption_serial: 1, brush_settings_serial: 0, crop_serial: 0, surfaces: Default::default(), pressed: Vec::new(),
             revocations: [0; ControlSurface::COUNT],
             revoked_mask: u32::MAX, last_serial_by_stream: Vec::new(), last_tap: None, active_setting: None, active_effect: None, active_brush_curve: None,
+            acting: None,
         }
     }
 }
@@ -1264,6 +1266,13 @@ impl<R: layer_render::CanvasRenderer> UiSession<R> {
     }
     fn mark_admitted(mut res: GateResult<UiChange>) -> GateResult<UiChange> { if let Ok(c) = &mut res { c.control_admitted = true; } res }
 
+    pub(crate) fn acting_on<T>(&mut self, surface: ControlSurface, run: impl FnOnce(&mut Self) -> T) -> T {
+        let outer = self.controls.acting.replace(surface);
+        let result = run(self);
+        self.controls.acting = outer;
+        result
+    }
+
     fn dispatch_admitted_control(&mut self, kind: OfferKind, action: UiAction, cancel_contact: Option<ContactId>) -> GateResult<UiChange> {
         if matches!(kind, OfferKind::HideBar(_, _)) {
             let OfferKind::HideBar(bar, _) = kind else { unreachable!() };
@@ -1351,7 +1360,7 @@ impl<R: layer_render::CanvasRenderer> UiSession<R> {
                     return Self::mark_admitted(Ok(deferred));
                 }
                 self.controls.last_tap = next_last_tap;
-                let change = self.dispatch_admitted_control(kind, *action, None);
+                let change = self.acting_on(surface, |s| s.dispatch_admitted_control(kind, *action, None));
                 self.controls.last_tap = self.controls.last_tap.and_then(|tap| {
                     let left = self.live_instance(source).or_else(|| self.carry_tap_left(surface, carry))?;
                     Some(LastTap { left, ..tap })
@@ -1368,21 +1377,22 @@ impl<R: layer_render::CanvasRenderer> UiSession<R> {
             }
             ControlInput::DoubleTap { source, action, fallback } => {
                 if action.is_contact_action() { self.controls.last_tap = None; return Ok(UiChange::default()); }
-                let Some((_, kind, _, presented)) = self.resolve_offer_in(source, false).filter(|(_, k, _, _)| k.accepts(&action)) else {
+                let Some((surface, kind, _, presented)) = self.resolve_offer_in(source, false).filter(|(_, k, _, _)| k.accepts(&action)) else {
                     self.controls.last_tap = None;
                     return Ok(UiChange::default());
                 };
                 if matches!(kind, OfferKind::OpenBarEditor(_, _)) { return Ok(UiChange::default()); }
                 let preview = action.as_ref().clone();
-                self.dispatch_double_tap(original, source, presented, fallback, Some(&preview), |s, c| s.dispatch_admitted_control(kind, *action, c))
+                self.dispatch_double_tap(original, source, presented, fallback, Some(&preview),
+                    |s, c| s.acting_on(surface, |s| s.dispatch_admitted_control(kind, *action, c)))
             }
             ControlInput::DoubleTapReset { source, fallback } => {
-                let Some((_, OfferKind::Reset(plan), _, presented)) = self.resolve_offer_in(source, false) else {
+                let Some((surface, OfferKind::Reset(plan), _, presented)) = self.resolve_offer_in(source, false) else {
                     self.controls.last_tap = None;
                     return Ok(UiChange::default());
                 };
                 let preview = plan.preview_action().cloned();
-                self.dispatch_double_tap(original, source, presented, fallback, preview.as_ref(), |s, c| s.execute_reset_plan(plan, c))
+                self.dispatch_double_tap(original, source, presented, fallback, preview.as_ref(), |s, c| s.acting_on(surface, |s| s.execute_reset_plan(plan, c)))
             }
             ControlInput::OpenEditor { .. } => Ok(UiChange::default()),
             ControlInput::Down { source, id, turn, action } => {
@@ -1428,7 +1438,7 @@ impl<R: layer_render::CanvasRenderer> UiSession<R> {
 
     fn begin_control_edit(&mut self, down: ResolvedDown, id: ContactId, action: UiAction) -> GateResult<UiChange> {
         if let Some((setting_id, value)) = setting_parts(&action) {
-            return self.begin_setting_edit(down.surface, setting_id.to_owned(), id, value, false, down.tap);
+            return self.acting_on(down.surface, |s| s.begin_setting_edit(down.surface, setting_id.to_owned(), id, value, false, down.tap));
         }
         if let UiAction::CurveEditor { target: target @ CurveEditorTarget::BrushInput { .. }, .. } = &action {
             let target = target.clone();

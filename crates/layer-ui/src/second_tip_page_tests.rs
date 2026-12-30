@@ -223,7 +223,7 @@ fn a_second_tip_response_draws_its_own_curve_and_never_the_shared_one() {
     assert_ne!(curves(&s).1, second);
     let view = open_page(&mut s, S::Pen);
     let input = view.pen.active.iter().find(|input| input.input == PenInput::Pressure).unwrap();
-    assert!(input.bindings.iter().any(|binding| &*binding.name == "Second tip: Size" && binding.label == binding.name));
+    assert!(input.bindings.iter().any(|binding| &*binding.name == "② Size" && binding.label == binding.name));
     let edited = s.tools.brush(id).unwrap();
     let mut restored = crate::EditingState::restore(&serde_json::to_string(&crate::EditingState { tools: s.tools.clone(), ..Default::default() }).unwrap(), &english()).tools;
     assert_eq!(restored.brush(id).unwrap(), edited);
@@ -346,4 +346,126 @@ fn the_other_engines_fold_their_authors_settings_away() {
     }
     let view = open_page(&mut open_brush_settings(DefaultBrushPreset::Paintbrush), S::Tip);
     assert!(!["streak_count", "watercolor_ridge", "point_softness"].iter().any(|id| view.sections.iter().any(|group| shown_ids(group).contains(id))));
+}
+
+fn pair_of(s: &UiSession<Recorder>, id: &str) -> [f32; 2] {
+    let brush = s.engine.configured_brush();
+    [id.to_owned(), format!("second_{id}")].map(|id| tool_settings::value(brush, &id).unwrap())
+}
+
+fn open_with_settings_bar(preset: DefaultBrushPreset) -> UiSession<Recorder> {
+    let mut s = sketch_session();
+    s.dispatch(UiAction::SelectBrush { id: preset as u32 }).unwrap();
+    admit_settings_bar(&mut s, 96.0);
+    s
+}
+
+fn from_surface(s: &mut UiSession<Recorder>, surface: ControlSurface, action: UiAction) {
+    let action = s.test_controls().wrap_action(surface, action.clone()).unwrap_or_else(|| panic!("{surface:?} offers {action:?}"));
+    s.dispatch(action).unwrap();
+}
+
+fn drag_setting(s: &mut UiSession<Recorder>, surface: ControlSurface, contact: u64, id: &str, values: &[f32], end: ContactPhase) {
+    let contact = UiSession::<Recorder>::test_contact_id(contact);
+    let act = |phase, value| UiAction::ToolSettingContact { id: id.into(), phase, value, gesture_id: 0 };
+    let source = s.test_controls().find_action(surface, &UiAction::SetToolSetting { id: id.into(), value: 0.0 }).unwrap();
+    let turn = s.state.phone.turn_generation;
+    s.dispatch(ControlInput::down(source, contact, turn, act(ContactPhase::Down, None))).unwrap();
+    for &value in values { s.dispatch(ControlInput::moved(contact, act(ContactPhase::Move, Some(value)))).unwrap(); }
+    s.dispatch(if end == ContactPhase::Cancel { ControlInput::cancel(contact) } else { ControlInput::up(contact, act(end, None)) }).unwrap();
+}
+
+#[test]
+fn the_bar_and_panel_move_both_tips_and_brush_settings_moves_one() {
+    let brush = DefaultBrushPreset::Crosshatch;
+    let mut s = open_with_settings_bar(brush);
+    let near = |a: [f32; 2], b: [f32; 2]| a.iter().zip(b).all(|(a, b)| (a - b).abs() < 1e-4);
+    let stock = pair_of(&s, "grain_scale");
+    let ratio = stock[1] / stock[0];
+    from_surface(&mut s, ControlSurface::SettingsBar, UiAction::SetToolSetting { id: "grain_scale".into(), value: stock[0] * 1.5 });
+    assert!(near(pair_of(&s, "grain_scale"), [stock[0] * 1.5, stock[1] * 1.5]), "{:?}", pair_of(&s, "grain_scale"));
+
+    let limit = s.state.tool_settings.iter().find(|setting| setting.id == "grain_scale").unwrap().numeric.clone();
+    for surface in [ControlSurface::SettingsBar, ControlSurface::ToolPanel] {
+        let before = pair_of(&s, "grain_scale");
+        drag_setting(&mut s, surface, 40, "grain_scale", &[limit.max as f32, limit.min as f32, stock[0]], ContactPhase::Up);
+        assert!(near(pair_of(&s, "grain_scale"), stock), "{surface:?} keeps the difference after both ends of the slider: {before:?} {:?}", pair_of(&s, "grain_scale"));
+        drag_setting(&mut s, surface, 41, "grain_scale", &[stock[0] * 2.0], ContactPhase::Cancel);
+        assert!(near(pair_of(&s, "grain_scale"), stock), "{surface:?} puts both tips back when a drag is cancelled");
+    }
+
+    let angles = pair_of(&s, "grain_rotation");
+    from_surface(&mut s, ControlSurface::SettingsBar, UiAction::SetToolSetting { id: "grain_rotation".into(), value: angles[0] + 0.5 });
+    let turned = pair_of(&s, "grain_rotation");
+    let apart = |[a, b]: [f32; 2]| (b - a).rem_euclid(std::f32::consts::TAU);
+    assert!((apart(turned) - apart(angles)).abs() < 1e-4, "{angles:?} {turned:?}");
+
+    act(&mut s, crate::BrushSettingsAction::Open);
+    open_page(&mut s, crate::BrushSettingsSection::Texture);
+    from_surface(&mut s, ControlSurface::BrushSettings, UiAction::SetToolSetting { id: "grain_scale".into(), value: stock[0] * 2.0 });
+    assert!(near(pair_of(&s, "grain_scale"), [stock[0] * 2.0, stock[1]]), "Brush Settings moves the first tip alone");
+    act(&mut s, crate::BrushSettingsAction::Close);
+    admit_settings_bar(&mut s, 96.0);
+    from_surface(&mut s, ControlSurface::SettingsBar, UiAction::SetToolSetting { id: "grain_scale".into(), value: stock[0] });
+    assert!(near(pair_of(&s, "grain_scale"), [stock[0], stock[1] * 0.5]), "the bar keeps the new difference");
+    assert!(ratio > 0.0);
+
+    act(&mut s, crate::BrushSettingsAction::Open);
+    act(&mut s, crate::BrushSettingsAction::ResetSetting { id: "grain_scale".into() });
+    s.dispatch(UiAction::ResetToolSetting { id: "grain_rotation".into() }).unwrap();
+    assert_eq!((pair_of(&s, "grain_scale"), pair_of(&s, "grain_rotation")), (stock, angles));
+    assert!(!s.tools.has_changes(brush as u32), "a reset leaves nothing changed on either tip");
+    set_second(&mut s, "second_grain_scale", stock[1] * 1.2);
+    assert!(near(pair_of(&s, "grain_scale"), [stock[0], stock[1] * 1.2]), "a second tip setting changes only the second tip");
+}
+
+#[test]
+fn the_live_last_stroke_edit_moves_both_tips_and_undoes_both() {
+    let mut s = open_brush_settings(DefaultBrushPreset::Crosshatch);
+    let stock = pair_of(&s, "grain_scale");
+    s.edit_last_stroke.enabled = true;
+    drag_setting(&mut s, ControlSurface::ToolPanel, 50, "grain_scale", &[stock[0] * 1.25, stock[0] * 1.5], ContactPhase::Up);
+    let moved = pair_of(&s, "grain_scale");
+    assert!((moved[0] / stock[0] - 1.5).abs() < 1e-4 && (moved[1] / stock[1] - 1.5).abs() < 1e-4, "{stock:?} {moved:?}");
+    drag_setting(&mut s, ControlSurface::ToolPanel, 51, "grain_scale", &[stock[0] * 2.0], ContactPhase::Cancel);
+    assert_eq!(pair_of(&s, "grain_scale"), moved);
+    act(&mut s, crate::BrushSettingsAction::Undo);
+    assert_eq!(pair_of(&s, "grain_scale"), stock);
+}
+
+#[test]
+fn the_two_tip_menus_stand_beside_their_sliders_in_the_tool_panel() {
+    use crate::{BrushSettingsAction, ToolPanelRow};
+    let rows = |s: &UiSession<Recorder>| s.state.tool_settings_panel().rows.iter().filter_map(|row| match row {
+        ToolPanelRow::Option(ToolOption::Choice { id, .. }, _) => Some(*id),
+        ToolPanelRow::Number(number) => Some(number.setting.id),
+        _ => None,
+    }).collect::<Vec<_>>();
+    let follows = |rows: &[&str], id: &str, before: &str| rows.iter().position(|row| *row == id).is_some_and(|at| at > 0 && rows[at - 1] == before);
+    let mut s = open_brush_settings(DefaultBrushPreset::CalligraphyPen);
+    assert!(follows(&rows(&s), "angle_follow", "angle"), "{:?}", rows(&s));
+    from_surface(&mut s, ControlSurface::ToolPanel, UiAction::SetToolSetting { id: "angle_follow".into(), value: 2.0 });
+    assert_eq!(tool_settings::value(s.engine.configured_brush(), "follow_tilt"), Some(1.0));
+    act(&mut s, BrushSettingsAction::ResetSetting { id: "angle_follow".into() });
+    assert!(!s.tools.has_changes(DefaultBrushPreset::CalligraphyPen as u32));
+    act(&mut s, BrushSettingsAction::ShowInToolPanel { setting: "angle_follow".into() });
+    assert!(!rows(&s).contains(&"angle_follow"), "the eye takes the menu out of the panel");
+
+    let s = open_brush_settings(DefaultBrushPreset::Spotter);
+    assert!(follows(&rows(&s), "grain_placement", "grain_repeat_length"), "{:?}", rows(&s));
+}
+
+#[test]
+fn thinnest_line_saves_as_size_by_pressure_and_resets_with_it() {
+    let brush = DefaultBrushPreset::GPen;
+    let mut s = open_brush_settings(brush);
+    let stock = s.engine.configured_brush().clone();
+    from_surface(&mut s, ControlSurface::ToolPanel, UiAction::SetToolSetting { id: "thinnest_line".into(), value: 0.4 });
+    let saved: Vec<_> = s.tools.overrides[&(brush as u32)].keys().map(String::as_str).collect();
+    assert_eq!(saved, ["size@pressure"]);
+    drag_setting(&mut s, ControlSurface::ToolPanel, 60, "thinnest_line", &[0.6, 0.9], ContactPhase::Cancel);
+    assert!((tool_settings::value(s.engine.configured_brush(), "thinnest_line").unwrap() - 0.4).abs() < 1e-3);
+    s.dispatch(UiAction::ResetToolSetting { id: "thinnest_line".into() }).unwrap();
+    assert_eq!(*s.engine.configured_brush(), stock);
+    assert!(!s.tools.has_changes(brush as u32));
 }

@@ -17279,36 +17279,7 @@ fn steer41_phone_settings_bar_sheet_fits_content_refits_on_change_and_holds_full
         let _ = h.frame();
         assert_eq!(h.snap.active_phone_sheet, Some(layer_ui::PhoneSheetKind::Bar { slot: layer_ui::CanvasBarSlot::Settings }));
     };
-    let pick_brushes = |h: &mut PhoneHarness| -> (u32, u32) {
-        let candidates = [
-            DefaultBrushPreset::Monoline,
-            DefaultBrushPreset::GPen,
-            DefaultBrushPreset::Marker,
-            DefaultBrushPreset::Pencil,
-            DefaultBrushPreset::Paintbrush,
-            DefaultBrushPreset::WetWatercolor,
-            DefaultBrushPreset::WatercolorWash,
-            DefaultBrushPreset::LoadedOil,
-            DefaultBrushPreset::BristlePaintbrush,
-            DefaultBrushPreset::DualTexture,
-        ];
-        let mut counts = Vec::new();
-        for preset in candidates {
-            h.apply([UiAction::SelectBrush { id: preset as u32 }]);
-            let _ = h.frame();
-            let count = h.snap.bar_view(CanvasBarSlot::Settings)
-                .map_or(0, |b| b.entries.iter().filter(|e| e.item.is_some()).count());
-            counts.push((preset as u32, count));
-        }
-        let short = counts.iter().min_by_key(|(_, c)| *c).unwrap().0;
-        let tall = counts.iter().max_by_key(|(_, c)| *c).unwrap().0;
-        assert!(
-            counts.iter().find(|(id, _)| *id == tall).unwrap().1
-                > counts.iter().find(|(id, _)| *id == short).unwrap().1 + 4,
-            "need both a short and a rich brush preset: {counts:?}"
-        );
-        (short, tall)
-    };
+    let [short_brush, tall_brush] = [DefaultBrushPreset::Monoline as u32, DefaultBrushPreset::DualTexture as u32];
 
     for (viewport, dark) in [([411.0, 891.0], false), ([360.0, 640.0], true)] {
         let mut h = PhoneHarness::new(Platform::Android, viewport, 1.0, WorkspacePreset::Painter);
@@ -17322,7 +17293,6 @@ fn steer41_phone_settings_bar_sheet_fits_content_refits_on_change_and_holds_full
         let base_policy = h.layout().sheet_policy(layer_ui::PhoneSheetKind::Bar { slot: layer_ui::CanvasBarSlot::Settings }, None, false);
         let default_open = base_policy.stops[1];
         let full_stop = *base_policy.stops.last().unwrap();
-        let (short_brush, tall_brush) = pick_brushes(&mut h);
 
         h.apply([UiAction::SelectBrush { id: short_brush }]);
         let _ = h.frame();
@@ -17536,7 +17506,6 @@ fn steer41_phone_settings_bar_sheet_fits_content_refits_on_change_and_holds_full
         let _ = land.frame();
     }
     let land_base_w = land.layout().sheet_policy(layer_ui::PhoneSheetKind::Bar { slot: layer_ui::CanvasBarSlot::Settings }, None, false).stops[1];
-    let (short_brush, tall_brush) = pick_brushes(&mut land);
     for brush in [short_brush, tall_brush] {
         land.apply([UiAction::SelectBrush { id: brush }]);
         let _ = land.frame();

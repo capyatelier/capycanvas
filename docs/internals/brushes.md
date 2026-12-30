@@ -343,29 +343,12 @@ uses the same ordered controls for its default bubble. Smoothing follows these
 controls, then the secondary Blender section, then Tip and other sections.
 Color pickup controls the pulling of paint along the stroke.
 
-| Preset | Primary controls | Secondary Blender controls |
-| --- | --- | --- |
-| Smudge, Soft Blender, Natural Blender, Blending Stump, Tissue | Color pickup, Spread | Streaks, Texture strength |
-| Blur | Spread | — |
-| Grainy Blender | Spread, Texture strength | Color pickup, Streaks |
-| Bristle Blender | Color pickup, Streaks, Spread | Texture strength |
-| Blending Knife | Color pickup, Streaks | Texture strength |
-| Textured Blender, Slaidburn | Color pickup | — |
-| Watercolor Blender | Color pickup, Spacing | Spread |
-| Hessle | Color pickup, Texture strength | — |
-| Hue Blender | Blend lightness, Spread | Color pickup |
-| Wet Blender, Split Pickup | Persistence, Average pickup | — |
-| Color Mixer | Average pickup, Persistence | — |
-| Painterly Blender | Detail | Color pickup |
-| Comb | Edge keeping, Spread | — |
-| Scatter | Spread, Cell size, Grit | Color pickup |
-| Sharpen | Sharpness, Spread | — |
-| Marbling | Swirl, Swirl size | Color pickup |
-| Crystal | Cell size, Stretch, Spread | — |
-| Dither | Spread, Cell size | — |
+The [control table](../../crates/layer-ui/src/tool_settings/profiles.rs) lists what
+each preset shows on the settings bar and what the Tool panel adds.
 
-These three replace the released Wet Paint engine: their saved Color pickup and
-Dilution are read but ignored, and a saved Paint load makes them lay color.
+Wet Blender, Split Pickup and Color Mixer replace the released Wet Paint engine:
+their saved Color pickup and Dilution are read but ignored, and a saved Paint
+load makes them lay color.
 Smudge-based blenders hide Paint load and Dilution, which their algorithms do not use. Blur, Sharpen,
 Crystal, Comb and Dither also hide Color pickup. Hidden settings retain their
 saved values and customized bubble selections. Dither hides Color mixing because

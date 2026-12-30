@@ -349,9 +349,10 @@ fn generated_saved_documents_set_every_field() {
     for id in brush_ids() {
         let brush=layer_core::default_brush(preset(id).unwrap());
         for control in crate::tool_settings::controls(id,&brush,&english) {
-            let key=crate::tool_settings::stored(control.id,&brush);
-            let saved=if crate::tool_settings::tip_image_of(key).is_some() {editing["tools"]["tips"][id.to_string()].get("weights")} else {editing["tools"]["overrides"][id.to_string()].get(key)};
-            assert!(saved.is_some(),"brush {id} missing {key}");
+            for (key,_) in crate::tool_settings::written(control.id,control.value,&brush) {
+                let saved=if crate::tool_settings::tip_image_of(&key).is_some() {editing["tools"]["tips"][id.to_string()].get("weights")} else {editing["tools"]["overrides"][id.to_string()].get(&key)};
+                assert!(saved.is_some(),"brush {id} missing {key}");
+            }
         }
     }
     std::fs::remove_dir_all(directory).unwrap();
@@ -389,7 +390,7 @@ fn complete_editing(english:&Localizer)->EditingState {
         let controls=crate::tool_settings::controls(id,&defaults,english);
         for control in &controls {
             let value=if control.numeric.min as f32==control.value {control.numeric.max}else{control.numeric.min} as f32;
-            editing.tools.set_override(id,control.id,value,english).unwrap();
+            for (key,value) in crate::tool_settings::written(control.id,value,&defaults) {editing.tools.set_override(id,&key,value,english).unwrap();}
         }
         if crate::tool_settings::paints_color_for(id, &defaults) {
             editing.tools.set_color(id,"secondary_color",color).unwrap();
