@@ -3076,7 +3076,8 @@ fn fuzz_smoke_mutated_and_truncated_brush_files_never_panic() {
 fn parser_bounds_patterns_sqlite_sut_keys_folders_and_negative_cache() {
     use super::abr::{pattern_to_gray, sample_to_u8};
     use super::classify::looks_like_abr;
-    use super::sut::{collect_ordered_nodes, lookup_cached, pattern_keys};
+    use super::sut::collect_ordered_nodes;
+    use super::sut::materials::{lookup_cached, pattern_keys};
     use layer_core::{MAX_BRUSH_TIP_IMAGES, MAX_PAPER_IMAGE_EXTENT};
     use layer_ui::brush_library::SET_NAME_LIMIT;
 
@@ -3277,8 +3278,8 @@ fn abr_mixer_and_sut_watercolor_map_onto_stamp_wet_mix() {
 #[test]
 fn clip_studio_mixing_keeps_the_density_and_the_amount_of_paint_apart() {
     let mixing = |amount, density, stretch, spacing| {
-        let bare = sut::TipPrint::round(1.0).bare_canvas(spacing, 0.0);
-        let values = sut::paint_mixing(amount, density, stretch, spacing, bare).map(|(_, value)| value);
+        let bare = sut::mixing::TipPrint::round(1.0).bare_canvas(spacing, 0.0);
+        let values = sut::mixing::paint_mixing(amount, density, stretch, spacing, bare).map(|(_, value)| value);
         assert!(values.iter().all(|value| (-1.0..=1.0).contains(value)), "{values:?}");
         values
     };
@@ -3301,9 +3302,9 @@ fn clip_studio_mixing_keeps_the_density_and_the_amount_of_paint_apart() {
 
 #[test]
 fn clip_studio_mixing_settles_as_opaque_as_in_clip_studio() {
-    let settled = |tip: &sut::TipPrint, density: f32, stretch: f32, spacing: f32| {
+    let settled = |tip: &sut::mixing::TipPrint, density: f32, stretch: f32, spacing: f32| {
         let bare = tip.bare_canvas(spacing, 0.0);
-        let [charge, dilution, pull, ..] = sut::paint_mixing(0.5, density, stretch, spacing, bare).map(|(_, value)| value);
+        let [charge, dilution, pull, ..] = sut::mixing::paint_mixing(0.5, density, stretch, spacing, bare).map(|(_, value)| value);
         let fresh = charge * (1.0 - dilution) * (1.0 - 0.8 * pull);
         let picked_up = (1.0 - fresh) * (1.0 - pull) * bare.weighted;
         fresh / (fresh + picked_up)
@@ -3313,10 +3314,10 @@ fn clip_studio_mixing_settles_as_opaque_as_in_clip_studio() {
         (1.0, 0.75, 0.1, 0.949), (1.0, 0.5, 0.1, 0.863), (1.0, 0.25, 0.1, 0.675), (0.3, 0.5, 0.1, 0.694),
         (1.0, 0.5, 0.02, 0.941), (1.0, 0.5, 0.05, 0.910), (1.0, 0.5, 0.2, 0.780), (1.0, 0.5, 0.4, 0.659),
     ] {
-        for stretch in [0.0, 0.25] { close(settled(&sut::TipPrint::round(hardness), density, stretch, spacing), measured); }
+        for stretch in [0.0, 0.25] { close(settled(&sut::mixing::TipPrint::round(hardness), density, stretch, spacing), measured); }
     }
     let hairs: Vec<u8> = (0..48 * 16).map(|at| if at / 16 % 4 == 0 { 230 } else { 20 }).collect();
-    let hairs = sut::TipPrint::of_image(16, 48, &hairs);
+    let hairs = sut::mixing::TipPrint::of_image(16, 48, &hairs);
     for spacing in [0.02, 0.03, 0.1] {
         let bare = hairs.bare_canvas(spacing, 0.0).whole_footprint;
         close(settled(&hairs, 0.33, 0.25, spacing), 0.33 / (0.33 + 0.67 * bare));
