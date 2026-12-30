@@ -3452,6 +3452,17 @@ fn snapshot(headless: &HeadlessApp) -> std::sync::Arc<layer_ui::UiSnapshot> {
     headless.app().shared.model.snapshot.load_full().as_ref().clone().expect("workspace snapshot")
 }
 
+fn scroll_until_shown(headless: &HeadlessApp, step_vblank: impl Fn(), position: [f32; 2], delta: [f32; 2]) {
+    let before = snapshot(headless).camera.revision;
+    headless.scroll(position, delta);
+    let shown = headless.wait_until(Duration::from_secs(30), || {
+        step_vblank();
+        let camera = &snapshot(headless).camera;
+        camera.revision > before && headless.canvas().last_camera() == Some(camera.document_to_surface())
+    });
+    assert!(shown, "the canvas never showed the view scrolled by {delta:?}");
+}
+
 fn contact(headless: &HeadlessApp, mouse: bool, phase: ctk_headless::InputPhase, at: [f32; 2]) {
     use ctk_headless::InputPhase;
     if !mouse { return touch(headless, 0, phase, at); }
@@ -8055,28 +8066,7 @@ fn sketch_grow_and_close_preserve_picture_outside_work_area_and_ease_glass_in_li
             pan_sw.push(sample_rect(&bgra, ext, switcher_strip));
         }
         for _ in 1..=35 {
-            let prev_rev = app.query_owner().unwrap().camera_revision;
-            let prev_presents = headless.canvas().presents();
-            headless.scroll([drag_x, drag_y0], [0.0, 4.0]);
-            headless.sync_shell();
-            app.sync_ui();
-            let _ = layer_ui_driver::wait::wait_until(
-                Duration::from_millis(200),
-                &|| {
-                    headless.sync_shell();
-                    app.sync_ui();
-                },
-                || app.query_owner().unwrap().camera_revision > prev_rev,
-            );
-            step_vblank();
-            let _ = layer_ui_driver::wait::wait_until(
-                Duration::from_millis(200),
-                &|| {
-                    headless.sync_shell();
-                    app.sync_ui();
-                },
-                || app.query_owner().unwrap().frames_drawn && headless.canvas().presents() > prev_presents,
-            );
+            scroll_until_shown(&headless, step_vblank, [drag_x, drag_y0], [0.0, 4.0]);
             if let Some((ext, bgra)) = headless.readback_composed_bgra8() {
                 pan_sw.push(sample_rect(&bgra, ext, switcher_strip));
             }
@@ -8452,30 +8442,7 @@ fn glass_stays_continuous_when_panning_paper_across_window_edges_1px() {
             app.sync_ui();
         };
         let drag_pos = [work.x + work.width * 0.5, work.y + work.height * 0.5];
-        let scroll_and_present = |delta: [f32; 2]| {
-            let prev_rev = app.query_owner().unwrap().camera_revision;
-            let prev_presents = headless.canvas().presents();
-            headless.scroll(drag_pos, delta);
-            headless.sync_shell();
-            app.sync_ui();
-            let _ = layer_ui_driver::wait::wait_until(
-                Duration::from_millis(200),
-                &|| {
-                    headless.sync_shell();
-                    app.sync_ui();
-                },
-                || app.query_owner().unwrap().camera_revision > prev_rev,
-            );
-            step_vblank();
-            let _ = layer_ui_driver::wait::wait_until(
-                Duration::from_millis(200),
-                &|| {
-                    headless.sync_shell();
-                    app.sync_ui();
-                },
-                || app.query_owner().unwrap().frames_drawn && headless.canvas().presents() > prev_presents,
-            );
-        };
+        let scroll_and_present = |delta: [f32; 2]| scroll_until_shown(&headless, step_vblank, drag_pos, delta);
 
         let before = snapshot(&headless).camera.document_to_surface();
         scroll_and_present([1.0, 1.0]);
@@ -8954,24 +8921,7 @@ fn switcher_keeps_surround_step_and_drops_step_over_paper_in_1px_steps() {
             app.sync_ui();
         };
         let drag_pos = [work.x + work.width * 0.5, work.y + work.height * 0.5];
-        let scroll_and_present = |delta: [f32; 2]| {
-            let prev_rev = app.query_owner().unwrap().camera_revision;
-            let prev_p = headless.canvas().presents();
-            headless.scroll(drag_pos, delta);
-            headless.sync_shell();
-            app.sync_ui();
-            let _ = layer_ui_driver::wait::wait_until(
-                Duration::from_millis(200),
-                &|| { headless.sync_shell(); app.sync_ui(); },
-                || app.query_owner().unwrap().camera_revision > prev_rev,
-            );
-            step_vblank();
-            let _ = layer_ui_driver::wait::wait_until(
-                Duration::from_millis(200),
-                &|| { headless.sync_shell(); app.sync_ui(); },
-                || app.query_owner().unwrap().frames_drawn && headless.canvas().presents() > prev_p,
-            );
-        };
+        let scroll_and_present = |delta: [f32; 2]| scroll_until_shown(&headless, step_vblank, drag_pos, delta);
 
         let before = snapshot(&headless).camera.document_to_surface();
         scroll_and_present([1.0, 1.0]);

@@ -128,6 +128,7 @@ struct HeadlessCanvasShared {
     presents: AtomicU64,
     last_extent: Mutex<[u32; 2]>,
     last_frame: Mutex<Option<ctk_headless::OffscreenFrameSnapshot>>,
+    last_camera: Mutex<Option<[f32; 6]>>,
     recording: std::sync::atomic::AtomicBool,
     recorded: Mutex<Vec<RecordedCanvasFrame>>,
     drawable: Mutex<Option<DrawableTarget>>,
@@ -156,6 +157,10 @@ impl HeadlessCanvasHandle {
 
     pub fn last_frame(&self) -> Option<ctk_headless::OffscreenFrameSnapshot> {
         self.shared.last_frame.lock().unwrap().clone()
+    }
+
+    pub fn last_camera(&self) -> Option<[f32; 6]> {
+        *self.shared.last_camera.lock().unwrap()
     }
 
     pub fn take_last_frame(&self) -> Option<ctk_headless::OffscreenFrameSnapshot> {
@@ -188,6 +193,7 @@ impl HeadlessCanvasParent {
             presents: AtomicU64::new(0),
             last_extent: Mutex::new([0, 0]),
             last_frame: Mutex::new(None),
+            last_camera: Mutex::new(None),
             recording: std::sync::atomic::AtomicBool::new(false),
             recorded: Mutex::new(Vec::new()),
             drawable: Mutex::new(Some(DrawableTarget::default())),
@@ -286,6 +292,9 @@ impl CanvasSurface for HeadlessCanvasSurface {
         }
         *self.shared.last_extent.lock().unwrap() = extent;
         *self.shared.last_frame.lock().unwrap() = Some(snapshot);
+        if let Some((matrix, ..)) = self.pending_feedback.back().and_then(|feedback| feedback.camera) {
+            *self.shared.last_camera.lock().unwrap() = Some(matrix);
+        }
     }
 
     fn on_offscreen_present(&mut self, extent: [u32; 2]) {
