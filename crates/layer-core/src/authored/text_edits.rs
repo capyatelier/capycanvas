@@ -298,6 +298,12 @@ fn canonicalize_story(
     Ok((decoded.unwrap(), max_media, st, bytes))
 }
 
+pub fn is_line_break(letter: char) -> bool { matches!(letter, '\n' | '\u{2028}') }
+
+fn is_empty_line(text: &str, at: usize) -> bool {
+    (at == 0 || text.as_bytes()[at - 1] == b'\n') && (at == text.len() || text.as_bytes()[at] == b'\n')
+}
+
 fn para_of(text: &str, at: usize) -> usize { text[..at].bytes().filter(|&b| b == b'\n').count() }
 
 fn check_range(text: &str, start: usize, end: usize) -> Result<(), &'static str> {
@@ -329,20 +335,6 @@ fn slice_runs(runs: &[(u64, u64)], start: usize, end: usize) -> Vec<(u64, u64)> 
         pos = next;
     }
     out
-}
-
-fn typing_style_for(story: &Story, start: usize, end: usize) -> u64 {
-    let para_idx = para_of(&story.text, start);
-    let para_start = story.text[..start].rfind('\n').map_or(0, |i| i + 1);
-    let para_end = story.text[end..].find('\n').map_or(story.text.len(), |i| end + i);
-    let (mut pos, mut prev, mut next_c) = (0usize, None, None);
-    for &(len, c) in story.runs.iter() {
-        let next = pos + len as usize;
-        if start > para_start && pos < start && start <= next { prev = Some(c); }
-        if next_c.is_none() && end < para_end && pos <= end && end < next { next_c = Some(c); }
-        pos = next;
-    }
-    prev.or(next_c).unwrap_or(story.para_rows[para_idx].1)
 }
 
 fn split_nonempty_around_breaks(s: &str, base: usize) -> Vec<(usize, usize)> {
@@ -561,6 +553,21 @@ impl Story {
         crate::package::text_story::encode_span_body(body)
     }
 
+    pub fn is_empty_line(&self, at: usize) -> bool { is_empty_line(&self.text, at) }
+
+    pub fn typing_style(&self, start: usize, end: usize) -> u64 {
+        let on_line = |ch: Option<char>| ch.is_some_and(|ch| ch != '\n');
+        let letter = if let Some(first) = self.text[start..end].find(|ch| !is_line_break(ch)) { Some(start + first) }
+            else if on_line(self.text[..start].chars().next_back()) { Some(start - 1) }
+            else { Some(end).filter(|&end| !self.is_empty_line(start) && on_line(self.text[end..].chars().next())) };
+        letter.and_then(|at| self.run_style(at)).unwrap_or_else(|| self.para_rows[para_of(&self.text, start)].1)
+    }
+
+    fn run_style(&self, at: usize) -> Option<u64> {
+        let mut next = 0;
+        self.runs.iter().find(|&&(len, _)| { next += len as usize; at < next }).map(|&(_, style)| style)
+    }
+
     pub fn replace_range(&self, start: usize, end: usize, inserted: &str, style: Option<&CharStyle>, style_fonts: &[FontDescriptor]) -> Result<Story, &'static str> {
         check_range(&self.text, start, end)?;
         let norm = normalize_story_input(inserted);
@@ -578,7 +585,7 @@ impl Story {
                 if let Some(e) = err { return Err(e); }
                 let idx = chars.len() as u64; chars.push(c); idx
             }
-            None => typing_style_for(self, start, end),
+            None => self.typing_style(start, end),
         };
         let mut new_text = String::with_capacity(new_len);
         new_text.push_str(&self.text[..start]); new_text.push_str(&norm); new_text.push_str(&self.text[end..]);
@@ -592,6 +599,7 @@ impl Story {
         para_rows.extend_from_slice(&self.para_rows[..=first_p]);
         for _ in 0..added_lfs { para_rows.push((self.para_rows[first_p].0, typing_c)); }
         para_rows.extend_from_slice(&self.para_rows[last_p + 1..]);
+        if is_empty_line(&new_text, start) { para_rows[first_p].1 = typing_c; }
 
         let mut next_mark = self.next_mark_seed();
         let spans = update_spans_for_replace(&self.spans, &self.text, &new_text, start, end, &norm, &mut next_mark)?;
@@ -601,20 +609,20 @@ impl Story {
     pub fn restyle_chars(&self, start: usize, end: usize, mut update: impl FnMut(&mut CharStyle, &mut Vec<FontDescriptor>)) -> Result<Story, &'static str> {
         check_range(&self.text, start, end)?;
         let (mut fonts, mut chars, mut para_rows) = (self.fonts.to_vec(), self.chars.to_vec(), self.para_rows.to_vec());
-        if start == end {
-            let p_idx = para_of(&self.text, start);
-            let mut c = chars[para_rows[p_idx].1 as usize].clone();
+        let mut restyled = |style: u64| {
+            let mut c = chars[style as usize].clone();
             update(&mut c, &mut fonts);
-            para_rows[p_idx].1 = chars.len() as u64; chars.push(c);
-            return Ok(canonicalize_story(self.text.clone(), (&fonts, &chars, &self.paragraphs), &self.runs, &para_rows, self.spans.to_vec(), self.writing, self.next_mark)?.0);
-        }
+            chars.push(c);
+            chars.len() as u64 - 1
+        };
         let mut runs = slice_runs(&self.runs, 0, start);
-        for (len, ci) in slice_runs(&self.runs, start, end) {
-            let mut c = chars[ci as usize].clone();
-            update(&mut c, &mut fonts);
-            let idx = chars.len() as u64; chars.push(c); runs.push((len, idx));
-        }
+        runs.extend(slice_runs(&self.runs, start, end).into_iter().map(|(len, style)| (len, restyled(style))));
         runs.extend(slice_runs(&self.runs, end, self.text.len()));
+        let caret_line = (start == end).then(|| para_of(&self.text, start));
+        for (line, (row, (from, _))) in para_rows.iter_mut().zip(paragraph_bounds(&self.text)).enumerate() {
+            let blank = || from >= start && (from < end || end == self.text.len()) && is_empty_line(&self.text, from);
+            if caret_line.map_or_else(blank, |caret| caret == line) { row.1 = restyled(row.1); }
+        }
         Ok(canonicalize_story(self.text.clone(), (&fonts, &chars, &self.paragraphs), &runs, &para_rows, self.spans.to_vec(), self.writing, self.next_mark)?.0)
     }
 
@@ -673,7 +681,10 @@ impl Story {
                 _ => {}
             }
         }
-        let story = canonicalize_story(Arc::from(slice), (&self.fonts, &self.chars, &self.paragraphs), &slice_runs(&self.runs, start, end), &self.para_rows[first_p..=last_p], spans, self.writing, Some(next_mark))?.0;
+        let mut para_rows = self.para_rows[first_p..=last_p].to_vec();
+        if slice.starts_with('\n') { para_rows[0].1 = self.typing_style(start, start); }
+        if slice.ends_with('\n') && !self.is_empty_line(end) { para_rows[last_p - first_p].1 = self.typing_style(end - 1, end - 1); }
+        let story = canonicalize_story(Arc::from(slice), (&self.fonts, &self.chars, &self.paragraphs), &slice_runs(&self.runs, start, end), &para_rows, spans, self.writing, Some(next_mark))?.0;
         Ok(StoryClip { story, first_complete, last_complete })
     }
 
@@ -714,6 +725,7 @@ impl Story {
             para_rows.push((if clip.last_complete && host_suf_empty { lp + pb } else { self.para_rows[last_p].0 }, lc + cb));
         }
         para_rows.extend_from_slice(&self.para_rows[last_p + 1..]);
+        if is_empty_line(&new_text, start) { para_rows[first_p].1 = clip_rows[0].1 + cb; }
 
         let mut next_mark = self.next_mark_seed();
         let mut spans = update_spans_for_replace(&self.spans, &self.text, &new_text, start, end, &clip.story.text, &mut next_mark)?;
@@ -755,14 +767,7 @@ impl Story {
 
     pub fn base_char_style_at(&self, byte_offset: usize) -> &CharStyle {
         let at = byte_offset.min(self.text.len());
-        let mut pos = 0usize;
-        for &(len, ci) in self.runs.iter() {
-            let next = pos + len as usize;
-            if at < next { return &self.chars[ci as usize]; }
-            pos = next;
-        }
-        let p = para_of(&self.text, at).min(self.para_rows.len().saturating_sub(1));
-        &self.chars[self.para_rows[p].1 as usize]
+        &self.chars[self.run_style(at).unwrap_or_else(|| self.para_rows[para_of(&self.text, at)].1) as usize]
     }
 
     pub fn reading_pair_size_px(&self, span_style: Option<u64>, layout: ReadingLayout, base_start: usize) -> f64 {

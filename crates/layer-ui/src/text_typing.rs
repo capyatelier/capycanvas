@@ -1,5 +1,5 @@
 use super::*;
-use super::{filter_trial::ScenePreviewOwner, text_convert::{PathsJob, PathsReply, TextToPaths}, text_layout_queue::{EditLayoutJob, EditLayoutReply, TextChange, TextEditMode}, text_letter_properties::TextPropertySnapshot, text_letters::{EditableTextItem, LetterBox, LetterGeometry}, text_look::{self, TextLook, TextNow}, text_path::cut_off, text_waiting::{SetTexts, UnsetLayer, WaitingTexts, set_texts}, text_words::{TextMove, TextSpan, Words, text_name}, transform_frame::translation};
+use super::{filter_trial::ScenePreviewOwner, text_convert::{PathsJob, PathsReply, TextToPaths}, text_layout_queue::{EditLayoutJob, EditLayoutReply, TextChange, TextEditMode}, text_letter_properties::TextPropertySnapshot, text_letters::{EditableTextItem, LetterBox, LetterGeometry}, text_look::{self, TextLook, TextNow}, text_path::cut_off, text_waiting::{SetTexts, UnsetLayer, WaitingTexts, set_texts}, text_words::{Caret, TextMove, TextSpan, Words, text_name}, transform_frame::translation};
 use layer_core::{Edit, Point, Revision, authored::{Affine64, Image, text::{CharStyle, Frame, FrameKind, BoxSizing, ParagraphStyle, ResultMode, Story, TextRange, TextResult, TextState, WritingMode}, text_edits::StoryClip, vector::{Cap, ItemId, Join, Record, TextPlane, VectorObject, origin_shift}}};
 use layer_render::CursorSegment;
 use crate::{font_files::LibraryFonts, font_replacements::replaced_fonts, fonts::{FontGroup, FontPick, FontShelf, FontWords}};
@@ -308,7 +308,7 @@ impl TypedText {
 struct Place { layer: OccurrenceHandle, item: ItemId }
 
 #[derive(Clone)]
-struct Shown { place: Option<Place>, laid: Arc<Laid>, selection: SelectionRange, revision: u64, foreign: bool }
+struct Shown { place: Option<Place>, laid: Arc<Laid>, caret: Caret, revision: u64, foreign: bool }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum TextFollow { Stay, OffScreen, Words }
@@ -377,7 +377,7 @@ impl Visit {
         self.follow = TextFollow::Words;
         if self.words.story == before.story {
             let settled = self.settled();
-            if let Some(shown) = self.shown.as_mut().filter(|_| settled) { shown.selection = self.words.selection; }
+            if let Some(shown) = self.shown.as_mut().filter(|_| settled) { shown.caret = self.words.caret(); }
             if kind == EditKind::Type
                 && let Some(burst) = self.burst.as_mut().filter(|burst| burst.kind == EditKind::Type && burst.caret == before.selection)
             {
@@ -419,7 +419,7 @@ impl Visit {
             self.burst = None;
             self.ime_reset += 1;
             if let Some(shown) = self.shown.as_mut().filter(|shown| shown.revision == self.revision) {
-                shown.selection = self.words.selection;
+                shown.caret = self.words.caret();
             }
             return true;
         }
@@ -433,7 +433,7 @@ impl Visit {
             self.revision += 1;
             if let Some(shown) = self.shown.as_mut().filter(|shown| shown.laid.words.story == self.words.story && !shown.laid.waits()) {
                 shown.revision = self.revision;
-                shown.selection = self.words.selection;
+                shown.caret = self.words.caret();
                 self.asked = self.revision;
             }
             return true;
@@ -461,7 +461,7 @@ impl Visit {
         self.pending_kern = None;
         (self.burst, self.committed, self.first_baseline) = (None, None, None);
         self.place = shown.place;
-        self.words = Words { selection: shown.selection, marked: None, goal: None, ..shown.laid.words.clone() };
+        self.words = Words { selection: shown.caret.selection, style: shown.caret.style.clone(), marked: None, goal: None, ..shown.laid.words.clone() };
         (self.frame, self.links, self.placement, self.slip, self.pulled_sides) = (shown.laid.frame.clone(), shown.laid.links.clone(), shown.laid.placement, shown.laid.slip, [false; 2]);
         self.shown = Some(Shown { revision: if laid_out { self.revision } else { 0 }, ..shown });
     }
@@ -471,7 +471,7 @@ impl Visit {
                 && shown.laid.words.story.spans == self.words.story.spans
                 && !shown.laid.waits()
         }) else { return false };
-        self.words = Words { selection: self.words.selection, marked: self.words.marked, ..shown.laid.words.clone() };
+        self.words = Words { story: shown.laid.words.story.clone(), ..self.words.clone() };
         (self.frame, self.links, self.placement, self.slip, self.first_baseline, self.pulled_sides) = (shown.laid.frame.clone(), shown.laid.links.clone(), shown.laid.placement, shown.laid.slip, None, [false; 2]);
         shown.revision = self.revision;
         true
@@ -671,7 +671,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         let (map, laid_out) = result.as_ref().map_or_else(|| (EditMap::empty(words.story.writing.unwrap_or(WritingMode::HorizontalTb)), 0),
             |result| (EditMap::from_result_for_frame(&words.story, &frame, result), revision));
         let laid = Laid { token: token.clone(), words: words.clone(), frame: frame.clone(), links: None, placement, slip: [0.; 2], result, pictures: Pictures::default(), map: Arc::new(map), letters: Arc::default(), revision: laid_out, step: 0 };
-        let shown = Some(Shown { place, selection: words.selection, laid: Arc::new(laid), revision: laid_out, foreign: false });
+        let shown = Some(Shown { place, caret: words.caret(), laid: Arc::new(laid), revision: laid_out, foreign: false });
         self.typing.visit = Some(Visit {
             place, path: None, balloon, outer, words, frame, links: None, placement, first_baseline: None, slip: [0.; 2], pulled_sides: [false; 2], token, revision, step: 0, burst: None, shown,
             undo: Vec::new(), redo: Vec::new(), waiting: VecDeque::new(), history: self.engine.undo_len(), committed: None, asked: 0,
@@ -1110,9 +1110,15 @@ impl<R: CanvasRenderer> UiSession<R> {
         Ok(())
     }
     pub(super) fn set_text_size(&mut self, size: f32) -> Result<UiChange, String> { self.text_action(TextAction::Look { look: TextLook::Size(size) }) }
+    pub(super) fn settle_queued_text(&mut self) -> Result<(), String> {
+        if self.typing.visit.as_ref().is_some_and(|visit| !visit.waiting.is_empty()) { self.settle_text()?; }
+        Ok(())
+    }
     pub(super) fn recolor_text(&mut self) -> Result<(), String> {
+        self.settle_queued_text()?;
         let paint = Arc::new(self.vector_figure_style(FigurePaint::Fill, Cap::Butt, Join::Miter)?);
         let Some(visit) = &mut self.typing.visit else { return Ok(()) };
+        visit.finish_open_word(false);
         let before = visit.words.clone();
         visit.words.restyle(|chars, _| chars.paint = Some(paint.clone()))?;
         visit.note(&before, EditKind::Style, false);
@@ -1408,11 +1414,11 @@ impl<R: CanvasRenderer> UiSession<R> {
             (visit.words.story, visit.frame, visit.placement, visit.slip) = (laid.words.story.clone(), laid.frame.clone(), laid.placement, laid.slip);
             (visit.pending_kern, visit.first_baseline, visit.pulled_sides) = (None, None, [false; 2]);
         }
-        let selection = if visit.revision == revision { visit.words.selection } else { laid.words.selection };
+        let caret = if visit.revision == revision { visit.words.caret() } else { laid.words.caret() };
         let unwritten = visit.place.is_none() && laid.words.text().is_empty();
         let unchanged = |shown: &Shown| shown.revision == revision || shown.laid.same_text(&laid) || shown.laid.revision == 0 && laid.step == 0;
         let Some(previous) = visit.shown.as_ref().filter(|shown| !unwritten && !unchanged(shown)).map(|shown| shown.laid.clone()) else {
-            visit.shown = Some(Shown { place: visit.place, laid: Arc::new(laid), selection, revision, foreign: false });
+            visit.shown = Some(Shown { place: visit.place, laid: Arc::new(laid), caret, revision, foreign: false });
             return Ok(());
         };
         let undo_len = self.engine.undo_len();
@@ -1435,7 +1441,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         visit.history = self.engine.undo_len();
         visit.undo.drain(..visit.undo.len().saturating_sub(visit.history));
         visit.committed = Some(laid.step);
-        visit.shown = Some(Shown { place: visit.place, laid: Arc::new(laid), selection, revision, foreign: false });
+        visit.shown = Some(Shown { place: visit.place, laid: Arc::new(laid), caret, revision, foreign: false });
         Ok(())
     }
     fn text_layer_name(&self, words: &str) -> String {
@@ -1564,7 +1570,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                 visit.follow = TextFollow::OffScreen;
                 if let Some(shown) = visit.shown.as_mut().filter(|shown| shown.laid.words.story == visit.words.story && !shown.laid.waits()) {
                     shown.revision = visit.revision;
-                    shown.selection = visit.words.selection;
+                    shown.caret = visit.words.caret();
                     visit.asked = visit.revision;
                 }
             }
@@ -1831,13 +1837,16 @@ impl<R: CanvasRenderer> UiSession<R> {
         let Some(story) = self.typing.visit.as_mut().map(|v| { v.links = Some(links); (*v.words.story).clone() }) else { return };
         self.apply_typing_property_edit(story, next_frame, false);
     }
+    pub(super) fn next_typed_letter(&self) -> Option<Story> { self.typing.visit.as_ref()?.words.next_letter() }
+    pub(super) fn dress_next_typed_letter(&mut self, letter: &Story) {
+        if let Some(visit) = &mut self.typing.visit { visit.words.dress_next_letter(letter); }
+    }
     pub(super) fn apply_typing_property_edit(&mut self, next_story: Story, next_frame: Frame, preview: bool) {
         let Some(visit) = self.typing.visit.as_mut() else { return };
         visit.finish_open_word(false);
         let before = visit.words.clone();
         let frame_changed = *visit.frame != next_frame;
         visit.words.story = Arc::new(next_story);
-        visit.words.style = None;
         visit.frame = Arc::new(next_frame);
         if frame_changed || visit.words.story.writing != before.story.writing { visit.pulled_sides = [false; 2]; }
         if visit.words.story != before.story {

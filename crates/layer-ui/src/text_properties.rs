@@ -1097,9 +1097,12 @@ impl<R: CanvasRenderer> UiSession<R> {
         mode: TextEditMode,
         change: impl Fn(&Self, &Story, &TextFrame, (usize, usize), Option<(usize, usize)>) -> Option<(Story, TextFrame)>,
     ) -> Result<bool, String> {
+        self.settle_queued_text()?;
         if let Some(typed) = self.typing_property_target().filter(|typed| typed.layer == layer) {
             let Some((story, frame)) = change(self, &typed.story, &typed.frame, typed.range, typed.reading_range) else { return Ok(false) };
+            let letter = self.next_typed_letter().and_then(|letter| change(self, &letter, &typed.frame, (0, letter.text.len()), None));
             self.apply_typing_property_edit(story, frame, mode == TextEditMode::Preview);
+            if let Some((letter, _)) = letter { self.dress_next_typed_letter(&letter); }
             return Ok(true);
         }
         let Some(changes) = self.whole_text_changes(self.texts_for_properties(layer), change) else { return Ok(false) };

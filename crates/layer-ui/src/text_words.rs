@@ -1,7 +1,7 @@
-use layer_core::authored::{text::{CaretAffinity, CharStyle, FontDescriptor, ParagraphStyle, Story, WritingMode}, text_edits::{normalize_story_input, StoryClip}};
+use layer_core::authored::{text::{CaretAffinity, CharStyle, FontDescriptor, ParagraphStyle, Story, WritingMode}, text_edits::{is_line_break, normalize_story_input, StoryClip}};
 use layer_text::{CaretPos, EditMap, MoveDirection, MoveResult, MoveUnit, SelectionRange};
 use serde::{Deserialize, Serialize};
-use std::sync::Arc;
+use std::{ops::Range, sync::Arc};
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -31,7 +31,15 @@ pub enum TextMove { Left, Right, Up, Down, Start, End }
 pub enum TextSpan { Letter, Word, Line, All }
 
 #[derive(Clone, Debug, PartialEq)]
-pub(super) struct TypingStyle { pub chars: CharStyle, pub fonts: Vec<FontDescriptor> }
+pub(super) struct TypingStyle { pub chars: CharStyle, pub fonts: Vec<FontDescriptor>, pub picked: bool }
+impl TypingStyle {
+    fn of(story: &Story, start: usize, end: usize) -> Self {
+        Self { chars: story.chars[story.typing_style(start, end) as usize].clone(), fonts: story.fonts.to_vec(), picked: false }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub(super) struct Caret { pub selection: SelectionRange, pub style: Option<Arc<TypingStyle>> }
 
 #[derive(Clone, Debug, PartialEq)]
 pub(super) struct Words {
@@ -51,6 +59,7 @@ impl Words {
         Self { story, selection: SelectionRange::caret(CaretPos::downstream(caret)), marked: None, style: None, goal: None }
     }
     pub fn text(&self) -> &Arc<str> { &self.story.text }
+    pub fn caret(&self) -> Caret { Caret { selection: self.selection, style: self.style.clone() } }
     pub fn blank(&self) -> bool { self.story.text.trim().is_empty() }
 
     pub fn select(&mut self, anchor: u64, focus: CaretPos) {
@@ -66,43 +75,40 @@ impl Words {
         self.goal = None;
     }
 
-    fn replace(&mut self, start: usize, end: usize, text: &str, app_lang: &str) -> Result<usize, String> {
-        if start == end && text.is_empty() { return Ok(start); }
-        let before_story = self.story.clone();
-        let caret_lang = self.style.as_ref().map(|s| s.chars.language.clone()).unwrap_or_else(|| {
-            if start < end {
-                layer_text::analyze::run_language_at(&before_story, start).map(Arc::from)
-            } else {
-                self.style().language.clone()
-            }
-        });
-        let style = self.style.as_deref();
-        let story = self.story.replace_range(start, end, text, style.map(|s| &s.chars), style.map_or(&[], |s| &s.fonts))?;
+    fn replace(&mut self, start: usize, end: usize, text: &str, style: &TypingStyle, app_lang: &str) -> Result<usize, String> {
+        let story = self.story.replace_range(start, end, text, Some(&style.chars), &style.fonts)?;
         let written = story.text.len() - (self.story.text.len() - (end - start));
-        let story = layer_text::analyze::apply_typed_languages(
-            &before_story,
-            start,
-            end,
-            story,
-            written,
-            caret_lang.as_deref(),
-            app_lang,
-        )?;
-        self.story = Arc::new(story);
+        self.story = Arc::new(layer_text::analyze::apply_typed_languages(&self.story, start, end, story, written, style.chars.language.as_deref(), app_lang)?);
         Ok(start + written)
     }
 
-    fn swap(&mut self, start: usize, end: usize, text: &str, app_lang: &str) -> Result<usize, String> {
-        let old = &self.story.text[start..end];
+    fn remove(&mut self, start: usize, end: usize, forward: bool) -> Result<(), String> {
+        if start == end { return Ok(()); }
+        let style = self.style.take().filter(|style| forward || style.picked)
+            .unwrap_or_else(|| Arc::new(TypingStyle::of(&self.story, start, if forward { start } else { end })));
+        self.replace(start, end, "", &style, "")?;
+        self.style = Some(style);
+        Ok(())
+    }
+
+    fn swap(&mut self, start: usize, end: usize, text: &str, picked: Range<usize>, app_lang: &str) -> Result<(usize, bool), String> {
+        let old = if picked.is_empty() { &self.story.text[start..end] } else { "" };
         let same = |(a, b): &(char, char)| a == b;
         let width = |ends: (char, char)| ends.0.len_utf8();
         let front: usize = old.chars().zip(text.chars()).take_while(same).map(width).sum();
         let back: usize = old[front..].chars().rev().zip(text[front..].chars().rev()).take_while(same).map(width).sum();
-        Ok(self.replace(start + front, end - back, &text[front..text.len() - back], app_lang)? + back)
+        let (from, to) = (start + front, end - back);
+        let at_caret = picked == (from..to);
+        let style = self.style.clone().filter(|_| at_caret)
+            .unwrap_or_else(|| Arc::new(TypingStyle::of(&self.story, from, if front == 0 && from == to { end } else { to })));
+        let end = self.replace(from, to, &text[front..text.len() - back], &style, app_lang)? + back;
+        if at_caret { self.style = Some(style); }
+        Ok((end, at_caret))
     }
 
     pub(super) fn finish_marked(&mut self) -> bool {
         let Some((_, end)) = self.marked.take() else { return false };
+        self.style = None;
         self.put_caret(end as usize);
         true
     }
@@ -113,15 +119,15 @@ impl Words {
 
     pub(super) fn drop_marked(&mut self) -> Result<(), String> {
         let Some((start, end)) = self.marked.take() else { return Ok(()) };
-        let caret = self.replace(start as usize, end as usize, "", "")?;
-        self.put_caret(caret);
+        self.remove(start as usize, end as usize, false)?;
+        self.put_caret(start as usize);
         Ok(())
     }
 
     pub fn write(&mut self, write: &TextWrite, app_lang: &str) -> Result<(), String> {
         let mut next = self.clone();
         if let Some([anchor, focus]) = write.selection {
-            next.marked = None;
+            next.finish_marked();
             let anchor = floor(&next.story.text, anchor as usize) as u64;
             let focus = floor(&next.story.text, focus as usize) as u64;
             next.select(anchor, CaretPos::upstream(focus));
@@ -135,15 +141,25 @@ impl Words {
         let after = floor(&next.story.text, end.saturating_add(write.delete_after as usize)).max(end);
         let [commit, preedit] = [&write.commit, &write.preedit].map(|text| normalize_story_input(text.as_deref().unwrap_or("")));
         if marked.is_none() && write.commit.is_none() && preedit.is_empty() {
-            next.replace(end, after, "", app_lang)?;
-            next.replace(before, start, "", app_lang)?;
+            next.remove(end, after, true)?;
+            next.remove(before, start, false)?;
+            if start < end { next.style = None; }
             if before < start || end < after {
                 next.selection = SelectionRange { anchor: before as u64, focus: (before + end - start) as u64, focus_affinity: CaretAffinity::Upstream };
             }
             *self = next;
             return Ok(());
         }
-        let end = next.swap(before, after, &[&*commit, &*preedit].concat(), app_lang)?;
+        let typed = [&*commit, &*preedit].concat();
+        if typed.is_empty() {
+            next.remove(before, after, marked.is_none() && before == end)?;
+            next.put_caret(before);
+            *self = next;
+            return Ok(());
+        }
+        let caret = if marked.is_some() { end } else { start };
+        let (end, at_caret) = next.swap(before, after, &typed, caret..end, app_lang)?;
+        if (at_caret || marked.is_some()) && preedit.is_empty() && !typed.ends_with('\n') { next.style = None; }
         next.put_caret(end);
         if !preedit.is_empty() {
             let start = end - preedit.len();
@@ -160,6 +176,7 @@ impl Words {
         let mut next = self.clone();
         next.drop_marked()?;
         let (mut start, mut end) = next.selection.ordered();
+        let forward = forward && start == end;
         if start == end {
             let at = next.selection.focus_pos();
             (start, end) = match (span, forward) {
@@ -170,8 +187,8 @@ impl Words {
                 (TextSpan::All, true) => (start, next.story.text.len() as u64),
             };
         }
-        let caret = next.replace(start as usize, end as usize, "", "")?;
-        next.put_caret(caret);
+        next.remove(start as usize, end as usize, forward)?;
+        next.put_caret(start as usize);
         *self = next;
         Ok(())
     }
@@ -204,14 +221,8 @@ impl Words {
     }
 
     pub fn style(&self) -> &CharStyle {
-        if let Some(style) = &self.style { return &style.chars; }
-        let (story, (start, end)) = (&*self.story, self.selection.ordered());
-        let paragraph = story.text[..start as usize].bytes().filter(|b| *b == b'\n').count();
-        let at = if start == end && !story.text[..start as usize].ends_with('\n') { start.saturating_sub(1) } else { start };
-        let run = story.runs.iter().scan(0, |past, &(len, style)| { *past += len; Some((*past, style)) }).find(|(past, _)| *past > at);
-        let row = story.para_rows[paragraph.min(story.para_rows.len() - 1)].1;
-        let on_line = start != end || !matches!(story.text.as_bytes().get(at as usize), None | Some(b'\n'));
-        &story.chars[run.filter(|_| on_line).map_or(row, |(_, style)| style) as usize]
+        let (start, end) = self.selection.ordered();
+        self.style.as_ref().map_or_else(|| &self.story.chars[self.story.typing_style(start as usize, end as usize) as usize], |style| &style.chars)
     }
     pub fn fonts(&self) -> &[FontDescriptor] { self.style.as_ref().map_or(&*self.story.fonts, |style| &style.fonts) }
     pub fn font(&self) -> Option<&FontDescriptor> {
@@ -224,13 +235,14 @@ impl Words {
     }
     pub fn restyle(&mut self, update: impl Fn(&mut CharStyle, &mut Vec<FontDescriptor>)) -> Result<(), String> {
         let (start, end) = self.selection.ordered();
-        if start == end && !self.story.text.is_empty() {
-            let (mut chars, mut fonts) = (self.style().clone(), self.style.as_ref().map_or_else(|| self.story.fonts.to_vec(), |style| style.fonts.clone()));
+        let (start, end) = (start as usize, end as usize);
+        let next = (!self.text()[start..end].contains(|letter| !is_line_break(letter))).then(|| {
+            let (mut chars, mut fonts) = (self.style().clone(), self.fonts().to_vec());
             update(&mut chars, &mut fonts);
-            self.style = Some(Arc::new(TypingStyle { chars, fonts }));
-        } else {
-            self.story = Arc::new(self.story.restyle_chars(start as usize, end as usize, update)?);
-        }
+            Arc::new(TypingStyle { chars, fonts, picked: true })
+        });
+        if start < end || self.story.is_empty_line(start) { self.story = Arc::new(self.story.restyle_chars(start, end, update)?); }
+        self.style = next;
         Ok(())
     }
     pub fn restyle_words(&mut self, update: impl Fn(&mut CharStyle, &mut Vec<FontDescriptor>)) -> Result<(), String> {
@@ -242,6 +254,15 @@ impl Words {
         }
         self.story = Arc::new(self.story.restyle_chars(0, self.story.text.len(), update)?);
         Ok(())
+    }
+    pub fn next_letter(&self) -> Option<Story> {
+        let style = self.style.as_ref()?;
+        self.story.replace_range(0, self.story.text.len(), "x", Some(&style.chars), &style.fonts).ok()
+    }
+    pub fn dress_next_letter(&mut self, letter: &Story) {
+        if let Some(style) = &self.style {
+            self.style = Some(Arc::new(TypingStyle { picked: style.picked, ..TypingStyle::of(letter, 0, letter.text.len()) }));
+        }
     }
     pub fn restyle_paragraphs(&mut self, update: impl Fn(&mut ParagraphStyle)) -> Result<(), String> {
         let (start, end) = self.selection.ordered();
@@ -265,6 +286,7 @@ impl Words {
         let tail = next.story.text.len() - end as usize;
         next.story = Arc::new(next.story.paste_range(start as usize, end as usize, clip)?);
         next.put_caret(next.story.text.len() - tail);
+        next.style = None;
         *self = next;
         Ok(())
     }

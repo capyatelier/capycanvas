@@ -969,6 +969,254 @@ fn size_font_and_color_change_the_selected_letters_or_the_next_ones() {
     assert_eq!((drawn_font(&s, 0).as_deref(), drawn_font(&s, 9).as_deref()), (Some("bangers"), Some("bangers")), "a font chosen with nothing selected goes to all the words and the next letters");
 }
 
+fn pick_red(s: &mut UiSession<Recorder>) {
+    let color = layer_core::color::RgbColor::new(layer_core::color::RgbSpace::Srgb, [1., 0., 0., 1.]).unwrap();
+    s.dispatch(UiAction::Color { action: ColorAction::Definition { color } }).unwrap();
+    lay_out(s);
+}
+fn select_letters(s: &mut UiSession<Recorder>, anchor: u32, focus: u32) {
+    text(s, TextAction::Write { write: TextWrite { selection: Some([anchor, focus]), ..TextWrite::default() } });
+}
+fn erase_letter(s: &mut UiSession<Recorder>, forward: bool) { text(s, TextAction::Erase { forward, span: TextSpan::Letter }); }
+fn with_red_in_brackets(s: &UiSession<Recorder>) -> String {
+    let story = saved_texts(s)[0].2.clone();
+    let red = |at: usize| letter_style(&story, at as u64).paint.as_ref().is_some_and(|paint| matches!(&*paint.entries, [layer_core::authored::vector::PaintEntry::Fill(fill)]
+        if fill.paint == layer_core::authored::vector::Paint::color(s.state.colors.foreground)));
+    let (mut shown, mut inside) = (String::new(), false);
+    for (at, letter) in story.text.char_indices() {
+        let in_red = letter != '\n' && red(at);
+        if in_red != inside { shown.push(if inside { ']' } else { '[' }); inside = in_red; }
+        shown.push(letter);
+    }
+    if inside { shown.push(']'); }
+    shown
+}
+fn text_with_red(words: &str, red: std::ops::Range<u32>) -> UiSession<Recorder> {
+    let mut s = typing_session();
+    start_text(&mut s);
+    write(&mut s, words);
+    select_letters(&mut s, red.start, red.end);
+    pick_red(&mut s);
+    s
+}
+
+#[test]
+fn letters_typed_after_a_deletion_look_like_the_deleted_ones() {
+    type Way = (&'static str, fn(&mut UiSession<Recorder>, u32, u32));
+    let write_with = |s: &mut UiSession<Recorder>, write| text(s, TextAction::Write { write });
+    let ways: [Way; 10] = [
+        ("Backspace on a selection", |s, from, to| { select_letters(s, from, to); erase_letter(s, false); }),
+        ("Delete on a selection made backwards", |s, from, to| { select_letters(s, to, from); erase_letter(s, true); }),
+        ("Cut", |s, from, to| { select_letters(s, to, from); text(s, TextAction::Cut); }),
+        ("typing over a selection", |s, from, to| select_letters(s, from, to)),
+        ("Backspace letter by letter", |s, from, to| { select_letters(s, to, to); for _ in from..to { erase_letter(s, false); } }),
+        ("Backspace by a screen keyboard", |s, from, to| { select_letters(s, to, to); for _ in from..to { text(s, TextAction::Write { write: TextWrite { delete_before: 1, ..TextWrite::default() } }); } }),
+        ("a word given up in an input method", |s, from, to| {
+            select_letters(s, from, to);
+            text(s, TextAction::Write { write: TextWrite { preedit: Some("k".into()), ..TextWrite::default() } });
+            text(s, TextAction::Write { write: TextWrite::default() });
+        }),
+        ("undo of letters typed after it", |s, from, to| { select_letters(s, from, to); erase_letter(s, false); write(s, "x"); invoke(s, CommandId::Undo); lay_out(s); }),
+        ("undo and redo of it", |s, from, to| { select_letters(s, from, to); erase_letter(s, false); for command in [CommandId::Undo, CommandId::Redo] { invoke(s, command); lay_out(s); } }),
+        ("a new size after it", |s, from, to| { select_letters(s, from, to); erase_letter(s, false); s.dispatch(UiAction::SetToolSetting { id: "size".into(), value: 20. }).unwrap(); lay_out(s); }),
+    ];
+    let places = [("old", 0, "[new]"), ("a old", 2, "a [new]"), ("old b", 0, "[new] b"), ("a old b", 2, "a [new] b"), ("a\nold", 2, "a\n[new]"), ("old\nb", 0, "[new]\nb"), ("a\nold\nb", 2, "a\n[new]\nb")];
+    for (words, from, expected) in places {
+        for (way, delete) in ways {
+            let mut s = text_with_red(words, from..from + 3);
+            delete(&mut s, from, from + 3);
+            write(&mut s, "n");
+            for (preedit, commit) in [(Some("e"), None), (None, Some("ew"))] { write_with(&mut s, TextWrite { preedit: preedit.map(Into::into), commit: commit.map(Into::into), ..TextWrite::default() }); }
+            assert_eq!(with_red_in_brackets(&s), expected, "{words:?}, {way}");
+        }
+        let mut s = text_with_red(words, from..from + 3);
+        select_letters(&mut s, from, from);
+        for _ in 0..3 { erase_letter(&mut s, true); }
+        write(&mut s, "new");
+        let starts_line = from == 0 || words.as_bytes()[from as usize - 1] == b'\n';
+        assert_eq!(with_red_in_brackets(&s), if starts_line { expected.to_owned() } else { expected.replace(['[', ']'], "") }, "{words:?}, Delete letter by letter keeps the look at the caret");
+    }
+    let mut s = text_with_red("a old", 2..5);
+    select_letters(&mut s, 2, 5);
+    erase_letter(&mut s, false);
+    step(&mut s, TextMove::Start, TextSpan::All, false);
+    step(&mut s, TextMove::End, TextSpan::All, false);
+    write(&mut s, "b");
+    assert_eq!(with_red_in_brackets(&s), "a b", "the look leaves with the caret");
+}
+
+#[test]
+fn a_blank_line_keeps_the_look_of_its_letters() {
+    let there_and_back = |s: &mut UiSession<Recorder>| for to in [TextMove::Up, TextMove::Down] { step(s, to, TextSpan::Letter, false); };
+    let mut s = text_with_red("one\ntwo", 4..7);
+    erase_letter(&mut s, false);
+    there_and_back(&mut s);
+    write(&mut s, "x");
+    assert_eq!(with_red_in_brackets(&s), "one\n[x]", "its letters were deleted");
+
+    let mut s = text_with_red("one\n\n", 0..5);
+    select_letters(&mut s, 5, 5);
+    write(&mut s, "x");
+    select_letters(&mut s, 4, 4);
+    write(&mut s, "y");
+    assert_eq!(with_red_in_brackets(&s), "[one]\n[y]\n[x]", "it was selected with the others");
+
+    let mut s = text_with_red("one", 0..3);
+    select_letters(&mut s, 0, 0);
+    write(&mut s, "\n");
+    select_letters(&mut s, 0, 0);
+    write(&mut s, "x");
+    assert_eq!(with_red_in_brackets(&s), "[x]\n[one]", "it was made in front of a line");
+
+    let mut s = text_with_red("one", 0..3);
+    write(&mut s, "a\nb");
+    select_letters(&mut s, 0, 2);
+    text(&mut s, TextAction::Copy);
+    select_letters(&mut s, 3, 3);
+    write(&mut s, "\n");
+    let clip = s.take_copied_text().unwrap();
+    text(&mut s, TextAction::Paste { text: clip.to_string() });
+    write(&mut s, "x");
+    assert_eq!(with_red_in_brackets(&s), "[a]\n[b]\n[a]\n[x]", "it was pasted");
+
+    let mut s = text_with_red("one\n", 4..4);
+    text(&mut s, TextAction::SelectAll);
+    text(&mut s, TextAction::Copy);
+    let clip = s.take_copied_text().unwrap();
+    text(&mut s, TextAction::Paste { text: clip.to_string() });
+    write(&mut s, "x");
+    assert_eq!(with_red_in_brackets(&s), "one\n[x]", "it was copied with its own look");
+
+    for reopen in [false, true] {
+        let mut s = typing_session();
+        start_text(&mut s);
+        write(&mut s, "one\n");
+        pick_red(&mut s);
+        if reopen { text(&mut s, TextAction::Done); text(&mut s, TextAction::Edit); step(&mut s, TextMove::End, TextSpan::All, false); } else { there_and_back(&mut s); }
+        write(&mut s, "x");
+        assert_eq!(with_red_in_brackets(&s), "one\n[x]", "a color picked on it, opened again: {reopen}");
+    }
+}
+
+#[test]
+fn a_look_picked_at_the_caret_waits_for_the_next_letters() {
+    let picked = || text_with_red("one", 3..3);
+    let mut s = picked();
+    erase_letter(&mut s, false);
+    write(&mut s, "x");
+    assert_eq!(with_red_in_brackets(&s), "on[x]", "a letter deleted first");
+
+    let mut s = text_with_red("one\n", 4..4);
+    erase_letter(&mut s, false);
+    write(&mut s, "x");
+    assert_eq!(with_red_in_brackets(&s), "one[x]", "a line break deleted first");
+
+    let mut s = text_with_red("one\n\ntwo", 4..5);
+    write(&mut s, "x");
+    assert_eq!(with_red_in_brackets(&s), "one\n[x]two", "a line break typed over");
+
+    let compose = |s: &mut UiSession<Recorder>, delete_before, word: &str| s.dispatch(UiAction::Text { action: TextAction::Write { write: TextWrite { delete_before, preedit: Some(word.into()), ..TextWrite::default() } } }).unwrap();
+    for laid_out in [false, true] {
+        let mut s = picked();
+        compose(&mut s, 0, "k");
+        if laid_out { lay_out(&mut s); }
+        invoke(&mut s, CommandId::Undo);
+        erase_letter(&mut s, false);
+        write(&mut s, "x");
+        assert_eq!(with_red_in_brackets(&s), "on[x]", "a composed word undone first, laid out: {laid_out}");
+    }
+
+    let mut s = picked();
+    compose(&mut s, 3, "onex");
+    text(&mut s, TextAction::Write { write: TextWrite::text("onex") });
+    write(&mut s, "y");
+    assert_eq!(with_red_in_brackets(&s), "one[xy]", "the keyboard takes the word up again");
+
+    let mut s = text_with_red("one", 0..0);
+    step(&mut s, TextMove::End, TextSpan::All, false);
+    compose(&mut s, 0, "k");
+    pick_red(&mut s);
+    write(&mut s, "x");
+    assert_eq!(with_red_in_brackets(&s), "onek[x]", "picked while a word is composed");
+
+    let mut s = picked();
+    text(&mut s, TextAction::Write { write: TextWrite { delete_before: 3, commit: Some("two ".into()), ..TextWrite::default() } });
+    write(&mut s, "x");
+    assert_eq!(with_red_in_brackets(&s), "two [x]", "a word corrected first");
+
+    let mut s = picked();
+    let layer = occurrence_token(saved_texts(&s)[0].0);
+    s.dispatch(UiAction::Effect { action: EffectAction::Set { layer, key: "text_size".into(), value: layer_core::EffectValue::Number(50.) } }).unwrap();
+    lay_out(&mut s);
+    write(&mut s, "x");
+    assert_eq!(with_red_in_brackets(&s), "one[x]", "the size of the text changed first");
+    assert_eq!([0, 3].map(|at| letter_style(&saved_texts(&s)[0].2, at).size), [Some(50.); 2]);
+
+    let mut s = picked();
+    write(&mut s, "x");
+    select_letters(&mut s, 0, 0);
+    write(&mut s, "y");
+    invoke(&mut s, CommandId::Undo);
+    write(&mut s, "z");
+    assert_eq!(with_red_in_brackets(&s), "zone[x]", "Undo brings no look from another place");
+}
+
+#[test]
+fn a_look_goes_to_the_letters_selected_before_it() {
+    for color in [true, false] {
+        let mut s = typing_session();
+        start_text(&mut s);
+        write(&mut s, "a");
+        for action in [TextAction::Write { write: TextWrite::text("b") }, TextAction::Step { to: TextMove::Left, span: TextSpan::Letter, extend: true }] {
+            s.dispatch(UiAction::Text { action }).unwrap();
+        }
+        if color {
+            pick_red(&mut s);
+            write(&mut s, "x");
+            assert_eq!(with_red_in_brackets(&s), "a[x]");
+        } else {
+            let layer = occurrence_token(saved_texts(&s)[0].0);
+            s.dispatch(UiAction::Effect { action: EffectAction::Set { layer, key: "text_size".into(), value: layer_core::EffectValue::Number(50.) } }).unwrap();
+            lay_out(&mut s);
+            let story = saved_texts(&s)[0].2.clone();
+            assert_ne!(letter_style(&story, 0).size, Some(50.));
+            assert_eq!(letter_style(&story, 1).size, Some(50.));
+        }
+    }
+}
+
+#[test]
+fn the_next_letter_looks_as_shown_after_any_edits() {
+    use super::text_words::Words;
+    let mut seed = 0x2545_F491_4F6C_DD1D_u64;
+    let mut roll = |sides: usize| { seed ^= seed << 13; seed ^= seed >> 7; seed ^= seed << 17; (seed % sides as u64) as usize };
+    let story = Story::plain("one two\nthree", layer_core::authored::text::FontDescriptor { families: ["Sans".into()].into(), ..Default::default() }, CharStyle { size: Some(10.), ..CharStyle::new(0) }, Default::default(), layer_core::authored::text::WritingMode::HorizontalTb).unwrap();
+    let mut words = Words::new(Arc::new(story), 0);
+    let size_before = |words: &Words| letter_style(&words.story, words.selection.ordered().0 - 1).size;
+    let mut clip = None;
+    for turn in 0..3000 {
+        let shown = words.style().size;
+        let (from, to) = words.selection.ordered();
+        let write = |words: &mut Words, write: TextWrite| words.write(&write, "en").unwrap();
+        match roll(9) {
+            0 | 1 => { let ends = [roll(words.text().len() + 1), roll(words.text().len() + 1)].map(|at| at as u32); write(&mut words, TextWrite { selection: Some(if roll(2) == 0 { ends } else { [ends[0]; 2] }), ..TextWrite::default() }); }
+            2 => { let size = 20. + roll(5) as f64; words.restyle(|chars, _| chars.size = Some(size)).unwrap(); assert_eq!(words.style().size, Some(size), "turn {turn}: a size"); }
+            3 => { write(&mut words, TextWrite::text("n")); assert_eq!(size_before(&words), shown, "turn {turn}: a letter"); }
+            4 => {
+                for preedit in ["k", "ka"] { write(&mut words, TextWrite { preedit: Some(preedit.into()), ..TextWrite::default() }); }
+                if roll(2) == 0 { write(&mut words, TextWrite::text("ka")); assert_eq!(size_before(&words), shown, "turn {turn}: a composed word"); }
+                else { write(&mut words, TextWrite::default()); assert_eq!(words.style().size, shown, "turn {turn}: a composed word given up"); }
+            }
+            5 => { write(&mut words, TextWrite::text("\n")); assert_eq!(words.style().size, shown, "turn {turn}: a new line"); }
+            6 if from < to => { write(&mut words, TextWrite::text("")); assert_eq!(words.style().size, shown, "turn {turn}: a selection deleted"); }
+            6 => write(&mut words, TextWrite { delete_before: 1, ..TextWrite::default() }),
+            7 => { if from < to { clip = words.copy().unwrap(); } else { write(&mut words, TextWrite { delete_after: 1, ..TextWrite::default() }); assert_eq!(words.style().size, shown, "turn {turn}: Delete"); } }
+            _ => if let Some(clip) = clip.as_ref().filter(|_| words.text().len() < 80) { words.paste(clip).unwrap(); },
+        }
+        if words.text().len() > 120 { words.select_all(); }
+    }
+}
+
 #[test]
 fn bold_and_italic_take_the_selected_letters_and_leave_no_trace_when_turned_off() {
     let mut s = typing_session();

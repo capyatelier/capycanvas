@@ -257,7 +257,17 @@ fn story_random_edit_sequence_matches_simple_model_and_roundtrips() {
     let mut model_bytes: Vec<ResolvedChar> = vec![palette_styles[0].1.clone(); model_text.len()];
     let mut model_paras: Vec<ParagraphStyle> = vec![palette_paras[0].clone(); 2];
     let mut model_ins: Vec<ResolvedChar> = vec![palette_styles[0].1.clone(); 2];
-    struct ModelClip { clip: StoryClip, text: String, bytes: Vec<ResolvedChar>, paras: Vec<ParagraphStyle>, fc: bool, lc: bool }
+    struct ModelClip { clip: StoryClip, text: String, bytes: Vec<ResolvedChar>, paras: Vec<ParagraphStyle>, ins: Vec<ResolvedChar>, fc: bool, lc: bool }
+    let typing = |text: &str, bytes: &[ResolvedChar], ins: &[ResolvedChar], start: usize, end: usize| {
+        let line = text[..start].matches('\n').count();
+        let p_start = text[..start].rfind('\n').map_or(0, |i| i + 1);
+        let p_end = text[end..].find('\n').map_or(text.len(), |i| end + i);
+        if let Some(first) = text[start..end].find(|c| c != '\n') { bytes[start + first].clone() }
+        else if start > p_start { bytes[start - 1].clone() }
+        else if end < p_end && !(start == p_start && text[start..].starts_with('\n')) { bytes[end].clone() }
+        else { ins[line].clone() }
+    };
+    let blank = |text: &str, line: usize| text.split('\n').nth(line) == Some("");
     let mut clip: Option<ModelClip> = None;
 
     for _ in 0..240 {
@@ -280,11 +290,7 @@ fn story_random_edit_sequence_matches_simple_model_and_roundtrips() {
                 let typing_rc = if explicit {
                     palette_styles[si].1.clone()
                 } else {
-                    let p_start = model_text[..start].rfind('\n').map_or(0, |i| i + 1);
-                    let p_end = model_text[end..].find('\n').map_or(model_text.len(), |i| end + i);
-                    if start > p_start { model_bytes[start - 1].clone() }
-                    else if end < p_end { model_bytes[end].clone() }
-                    else { model_ins[first_p].clone() }
+                    typing(&model_text, &model_bytes, &model_ins, start, end)
                 };
                 story = story.replace_range(start, end, raw, explicit.then_some(&palette_styles[si].0), &palette_fonts).unwrap();
                 model_text.replace_range(start..end, &norm);
@@ -293,7 +299,7 @@ fn story_random_edit_sequence_matches_simple_model_and_roundtrips() {
                 let p0 = model_paras[first_p].clone();
                 let ins0 = model_ins[first_p].clone();
                 model_paras.splice(first_p..=last_p, std::iter::repeat_n(p0, 1 + added_lfs));
-                let mut new_ins = vec![ins0];
+                let mut new_ins = vec![if blank(&model_text, first_p) { typing_rc.clone() } else { ins0 }];
                 new_ins.extend(std::iter::repeat_n(typing_rc, added_lfs));
                 model_ins.splice(first_p..=last_p, new_ins);
             }
@@ -305,6 +311,11 @@ fn story_random_edit_sequence_matches_simple_model_and_roundtrips() {
                     model_ins[p].size = sz;
                 } else {
                     for rc in &mut model_bytes[start..end] { rc.size = sz; }
+                    let mut from = 0;
+                    for (line, words) in model_text.split('\n').enumerate() {
+                        if words.is_empty() && from >= start && (from < end || end == model_text.len()) { model_ins[line].size = sz; }
+                        from += words.len() + 1;
+                    }
                 }
             }
             3 => {
@@ -325,10 +336,13 @@ fn story_random_edit_sequence_matches_simple_model_and_roundtrips() {
                 let fc = !sl.is_empty() && at_s && (sl.contains('\n') || at_e);
                 let lc = !sl.is_empty() && !sl.ends_with('\n') && at_e && (sl.contains('\n') || at_s);
                 assert_eq!((c.first_complete, c.last_complete), (fc, lc));
-                clip = Some(ModelClip { clip: c, text: sl.to_string(), bytes: model_bytes[start..end].to_vec(), paras: model_paras[first_p..=last_p].to_vec(), fc, lc });
+                let mut ins = model_ins[first_p..=last_p].to_vec();
+                if sl.starts_with('\n') { ins[0] = typing(&model_text, &model_bytes, &model_ins, start, start); }
+                if sl.ends_with('\n') && !at_e { ins[last_p - first_p] = typing(&model_text, &model_bytes, &model_ins, end - 1, end - 1); }
+                clip = Some(ModelClip { clip: c, text: sl.to_string(), bytes: model_bytes[start..end].to_vec(), paras: model_paras[first_p..=last_p].to_vec(), ins, fc, lc });
             }
             _ => {
-                let Some(ModelClip { clip: ref c, text: ref ct, bytes: ref cb, paras: ref cp, fc, lc }) = clip else { continue };
+                let Some(ModelClip { clip: ref c, text: ref ct, bytes: ref cb, paras: ref cp, ref ins, fc, lc }) = clip else { continue };
                 if model_text.len() - (end - start) + ct.len() > 200 { continue; }
                 let first_p = model_text[..start].bytes().filter(|&x| x == b'\n').count();
                 let last_p = model_text[..end].bytes().filter(|&x| x == b'\n').count();
@@ -345,13 +359,12 @@ fn story_random_edit_sequence_matches_simple_model_and_roundtrips() {
                 } else {
                     next_p.push(if fc && pre_empty { cp[0].clone() } else { model_paras[first_p].clone() });
                     next_i.push(model_ins[first_p].clone());
-                    for k in 1..cp.len() - 1 {
-                        next_p.push(cp[k].clone());
-                        next_i.push(resolve_char(&c.story, c.story.para_rows[k].1));
-                    }
+                    next_p.extend_from_slice(&cp[1..cp.len() - 1]);
+                    next_i.extend_from_slice(&ins[1..ins.len() - 1]);
                     next_p.push(if lc && suf_empty { cp.last().unwrap().clone() } else { model_paras[last_p].clone() });
-                    next_i.push(resolve_char(&c.story, c.story.para_rows.last().unwrap().1));
+                    next_i.push(ins.last().unwrap().clone());
                 }
+                if blank(&model_text, first_p) { next_i[0] = ins[0].clone(); }
                 model_paras.splice(first_p..=last_p, next_p);
                 model_ins.splice(first_p..=last_p, next_i);
             }
@@ -360,6 +373,7 @@ fn story_random_edit_sequence_matches_simple_model_and_roundtrips() {
         assert_eq!(story.text.as_ref(), model_text.as_str());
         assert_eq!(effective_byte_styles(&story), model_bytes);
         assert_eq!(effective_para_styles(&story), model_paras);
+        assert_eq!(story.para_rows.iter().map(|&(_, style)| resolve_char(&story, style)).collect::<Vec<_>>(), model_ins);
         roundtrip_story(&story);
     }
 }

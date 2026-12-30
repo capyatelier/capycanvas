@@ -94,7 +94,7 @@ fn far(from: [f64; 2], to: [f64; 2]) -> f64 { (to[0] - from[0]).hypot(to[1] - fr
 
 impl Visit {
     pub(super) fn shown_selection(&self) -> SelectionRange {
-        if self.settled() { self.words.selection } else { self.shown.as_ref().map_or(self.words.selection, |shown| shown.selection) }
+        if self.settled() { self.words.selection } else { self.shown.as_ref().map_or(self.words.selection, |shown| shown.caret.selection) }
     }
     pub(super) fn shown_marked(&self) -> Option<(u64, u64)> {
         if self.settled() { self.words.marked } else { self.shown.as_ref().and_then(|shown| shown.laid.words.marked) }
