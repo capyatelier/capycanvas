@@ -294,6 +294,10 @@ impl Affine64 {
         let result=Self([inverse[0],inverse[1],inverse[2],inverse[3],-inverse[0].mul_add(x,inverse[2]*y),-inverse[1].mul_add(x,inverse[3]*y)]);
         result.0.iter().all(|v|v.is_finite()).then_some(result)
     }
+    pub fn has_area(self) -> bool {
+        let [a, b, c, d, ..] = self.0;
+        self.0.iter().all(|v| v.is_finite()) && exact_product(a, d) != exact_product(b, c)
+    }
     pub fn validate(self)->Result<(),Affine64Error> {
         self.normalized()?;
         self.inverse().map(|_|()).ok_or(Affine64Error::Unsupported("Image affine inverse exceeds numerical support"))

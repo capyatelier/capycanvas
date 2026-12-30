@@ -468,9 +468,7 @@ pub fn image_coverage_rings(
     tolerance: f64,
     next_edge: &mut u32,
 ) -> Vec<Ring> {
-    let [a, b, c, d, _, _] = transform.0;
-    let det = a * d - b * c;
-    if !det.is_finite() || det.abs() <= 1e-18 {
+    if !transform.has_area() {
         return Vec::new();
     }
     let Ok(grid) = AlphaGrid::from_source(image.storage()) else {

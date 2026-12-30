@@ -999,9 +999,7 @@ pub fn map_rings_through_chain(
 fn place_instance(playback: &PlaybackRef, index: u32, tolerance: f64, next_edge: &mut u32) -> Option<region::PlacedRings> {
     let pb = playback.get();
     let inst = pb.instances.get(index as usize)?;
-    let [a, b, c, d, _, _] = inst.transform.0;
-    let det = a * d - b * c;
-    if det.abs() <= 1e-18 || !det.is_finite() {
+    if !inst.transform.has_area() {
         return None;
     }
     let outline = pb.outlines.get(usize::try_from(inst.outline).ok()?)?;
@@ -1392,5 +1390,78 @@ mod tests {
         assert_eq!(*bid_ref, bid_draw);
         let PlanOp::End { opacity, .. } = t1_ops[3] else { panic!("expected group end") };
         assert_eq!(opacity, 0.5);
+    }
+
+    #[test]
+    fn tiny_non_collapsed_placements_keep_coverage_while_collapsed_and_nonfinite_drop() {
+        let square_plan = |side: f32, transform: Affine64| {
+            let outline = TextOutline {
+                rule: FillRule::NonZero,
+                contours: Arc::from([OutlineContour {
+                    start: [0.0, 0.0],
+                    segments: Box::from([
+                        OutlineSegment::Line([side, 0.0]),
+                        OutlineSegment::Line([side, side]),
+                        OutlineSegment::Line([0.0, side]),
+                    ]),
+                }]),
+            };
+            let result = TextResult {
+                consumed: TextRange::new(0, 1),
+                faces: Box::default(),
+                fragments: Box::default(),
+                clusters: Box::default(),
+                playback: TextPlayback {
+                    stamp: ResultStamp {
+                        mode: ResultMode::SourceOutlines,
+                        composer: Arc::from("test/1"),
+                        shaper: Arc::from(""),
+                        unicode: Arc::from(""),
+                        data_hash: None,
+                    },
+                    outlines: Box::from([outline]),
+                    instances: Box::from([ResultInstance { outline: 0, glyph: None, cluster: None, transform }]),
+                    ink: Box::from([ResultDraw::Shape {
+                        coverage: Box::from([CoverageRef::Instance(0)]),
+                        paints: Arc::new(Style::new(vec![PaintEntry::Fill(Fill { paint: Paint::color(RgbColor::BLACK), unknown: None })])),
+                    }]),
+                    silhouette: Box::from([CoverageRef::Instance(0)]),
+                },
+                fit: 1.0,
+                hints: Box::default(),
+                unknown_ignorable: Box::default(),
+            };
+            let sb = plain_story_bytes();
+            let fb = Frame::box_frame(64., 64.).canonical_encode().unwrap();
+            let rb = crate::package::text_result::encode_result(&result);
+            let t = TextItem::new(ItemId(1), 0, 1, fb.into());
+            let vo = VectorObject::with_slots(
+                VectorObject::from_records(vec![Record::Text(Box::new(t))]).chunks().to_vec(),
+                Arc::from([Slot::TextStory(Resource::from(sb)), Slot::TextResult(Resource::from(rb))]),
+            ).resolve_texts().unwrap();
+            let plan = vo.draw_plan();
+            let PlanOp::Paint { mask, .. } = plan.ops[0] else { panic!("expected paint") };
+            let (mut next_edge, mut cache, mut budget) = (1u32, MaskCache::default(), OutlineBudget::default());
+            resolve_mask_rings(&plan, mask, 0.25, &mut next_edge, &mut cache, &mut budget)
+        };
+
+        for (side, scale) in [(32.0f32, 1.0f64), (2.0f32.powi(35), 2.0f64.powi(-30)), (2.0f32.powi(40), 2.0f64.powi(-35))] {
+            let rings = square_plan(side, Affine64([scale, 0.0, 0.0, scale, 0.0, 0.0]));
+            assert_eq!(rings.len(), 1, "side={side} scale={scale}");
+            let b = rings_bounds_opt(&rings).expect("non-empty bounds");
+            assert!((b[0] - 0.0).abs() < 1e-6 && (b[1] - 0.0).abs() < 1e-6 && (b[2] - 32.0).abs() < 1e-6 && (b[3] - 32.0).abs() < 1e-6, "bounds {b:?}");
+        }
+        let mirrored = square_plan(2.0f32.powi(35), Affine64([-2.0f64.powi(-30), 0.0, 0.0, 2.0f64.powi(-30), 32.0, 0.0]));
+        assert_eq!(mirrored.len(), 1, "mirrored tiny placement keeps coverage");
+        assert!(square_plan(32.0, Affine64([1.0, 2.0, 2.0, 4.0, 0.0, 0.0])).is_empty(), "exactly collapsed");
+        assert!(square_plan(32.0, Affine64([0.0, 0.0, 0.0, 0.0, 0.0, 0.0])).is_empty(), "zero matrix");
+        assert!(Affine64([2.0f64.powi(600), 0.0, 0.0, 2.0f64.powi(600), 0.0, 0.0]).has_area(), "finite non-collapsed placement whose product overflows f64 still has area");
+
+        let img = test_img(10);
+        let mut next = 1u32;
+        let tiny_img = super::image_mask::image_coverage_rings(&img, ImageSampling::Nearest, Affine64([2.0f64.powi(-30), 0.0, 0.0, 2.0f64.powi(-30), 0.0, 0.0]), 0.25, &mut next);
+        assert_eq!(tiny_img.len(), 1, "tiny image placement keeps coverage");
+        assert!(super::image_mask::image_coverage_rings(&img, ImageSampling::Nearest, Affine64([1.0, 2.0, 2.0, 4.0, 0.0, 0.0]), 0.25, &mut next).is_empty(), "collapsed image drops");
+        assert!(super::image_mask::image_coverage_rings(&img, ImageSampling::Nearest, Affine64([f64::NAN, 0.0, 0.0, 1.0, 0.0, 0.0]), 0.25, &mut next).is_empty(), "nonfinite image drops");
     }
 }
