@@ -525,24 +525,32 @@ impl RegionRequests {
     }
     fn slot_free(&self)->bool {self.pace.lock().unwrap().in_flight<selection_refine::CHUNKS_IN_FLIGHT}
     pub fn changed(&mut self,packet:FramePacket<'_>,restored:&[(SourceTarget,PixelRect)]) {
-        if self.cache.is_some() && packet.reset_layers {self.cache=None;self.raw.cancel();self.flood.cancel_lines();return;}
-        let mut damage=restored.to_vec();
-        damage.extend(packet.dab_batches.iter().filter(|batch|batch.kind!=DabBatchKind::Preview)
-            .map(|batch|(batch.target,batch_pixel_rect(batch,packet.scene.target_extent(batch.target)))));
-        self.damaged(packet.scene,packet.document_extent,damage);
+        let Some(cache)=&self.cache else {return;};
+        if packet.reset_layers {self.cache=None;self.raw.cancel();self.flood.cancel_lines();return;}
+        let damage:Vec<_>=restored.iter().copied().chain(packet.dab_batches.iter().filter(|batch|batch.kind!=DabBatchKind::Preview)
+            .map(|batch|(batch.target,batch_pixel_rect(batch,packet.scene.target_extent(batch.target)))))
+            .filter(|(target,rect)|cache.reads(*target) && !rect.is_empty())
+            .map(|(target,rect)|(target,rect,packet.scene.target_offset(target))).collect();
+        if !damage.is_empty() {self.mark_dirty(packet.document_extent,&damage);}
     }
-    pub fn damaged(&mut self,scene:SceneView<'_>,extent:[u32;2],mut damage:Vec<(SourceTarget,PixelRect)>) {
+    pub fn page_written(&mut self,target:SourceTarget,coordinate:[u32;2],extent:[u32;2]) {
+        let Some(cache)=&self.cache else {return;};
+        match cache.target_offset(target) {
+            None=>{}
+            Some(cache::TargetOffset::Unknown)=>{self.cache=None;self.raw.cancel();self.flood.cancel_lines();self.scope=None;}
+            Some(cache::TargetOffset::Known(offset))=>self.mark_dirty(extent,&[(target,page_rect(coordinate),offset)]),
+        }
+    }
+    fn mark_dirty(&mut self,extent:[u32;2],damage:&[(SourceTarget,PixelRect,[i64;2])]) {
         let Some(cache)=&mut self.cache else {return;};
-        damage.retain(|(target,rect)|cache.reads(*target) && !rect.is_empty());
-        if damage.is_empty() {return;}
         self.scope=None;
         if (!cache.ready && !cache.classified && cache.lastwrite.is_none())
             || cache.lastwrite.as_ref().is_some_and(|owner|owner.discarded()) || self.flood.lines_discarded()
             || !cache.local() {
             self.cache=None;self.raw.cancel();self.flood.cancel_lines();return;
         }
-        for (target,rect) in damage {
-            let rect=DocRect::from(rect).translated(scene.target_offset(target)).in_frame(extent);
+        for &(target,rect,offset) in damage {
+            let rect=DocRect::from(rect).translated(offset).in_frame(extent);
             cache.dirty.entry(target).or_default().extend(page_coordinates(rect));
         }
         if !cache.ready && cache.classified && self.flood.lines_building() {cache.reclassify=true;return;}

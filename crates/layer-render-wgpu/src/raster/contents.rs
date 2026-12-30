@@ -306,8 +306,11 @@ impl WgpuRasterizer {
             .is_some_and(|target| target.contents.can_write(written))
     }
     pub(crate) fn record_raster_write(&mut self,target:SourceTarget,written:crate::resident::Written)->Result<(),GpuRasterError> {
-        if self.raster.as_mut().and_then(|runtime|runtime.targets.get_mut(&target)).is_some_and(|target|target.contents.written(written)) {Ok(())}
-        else {Err(GpuRasterError::Invariant("authored publication does not match its target"))}
+        let page=written.intent().filter(|intent|intent.key.plane!=RasterPlane::WatercolorWetness).map(|intent|intent.key.coordinate);
+        if self.raster.as_mut().and_then(|runtime|runtime.targets.get_mut(&target)).is_some_and(|target|target.contents.written(written)) {
+            if let Some(coordinate)=page && let Some(regions)=&mut self.regions {regions.page_written(target,coordinate,self.document_extent);}
+            Ok(())
+        } else {Err(GpuRasterError::Invariant("authored publication does not match its target"))}
     }
 }
 

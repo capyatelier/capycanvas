@@ -1231,3 +1231,260 @@ fn a_mirrored_fill_looks_like_tapping_each_place_in_turn() {
         }
     }
 }
+
+struct RawRegionFixture {
+    r: WgpuRasterizer,
+    document: Document,
+    target: SourceTarget,
+    extent: [u32; 2],
+    before: Arc<SelectionPixels>,
+}
+
+impl RawRegionFixture {
+    fn new(document: Document, extent: [u32; 2], view: layer_render::ViewState) -> Self {
+        let target = target(&document);
+        let r = WgpuRasterizer::new_native_headless(Default::default()).unwrap();
+        let before = Self::fresh_selection(&document, target, extent);
+        let mut fixture = Self { r, document, target, extent, before };
+        fixture.prepare(view);
+        fixture
+    }
+
+    fn source_for(document: &Document, target: SourceTarget) -> (RegionSource, RegionPreparation) {
+        let source = RegionSource::Scene {
+            snapshot: document.snapshot(),
+            scope: layer_core::SceneScope::Raw(target),
+        };
+        let prep = RegionPreparation {
+            source: source.clone(),
+            reference_count: None,
+            paper: None,
+            tolerance: 0.,
+            refinement: Default::default(),
+            enclosed: false,
+        };
+        (source, prep)
+    }
+
+    fn query_on(r: &mut WgpuRasterizer, source: RegionSource) -> Arc<SelectionPixels> {
+        let mut query = request(source, rectangle([0, 0, 1, 1]), exact(), 0.);
+        query.enclosure = None;
+        query.position = [40, 128];
+        receive_request(r, query).pixels
+    }
+
+    fn fresh_selection(document: &Document, target: SourceTarget, extent: [u32; 2]) -> Arc<SelectionPixels> {
+        let mut fresh = WgpuRasterizer::new_native_headless(Default::default()).unwrap();
+        submit_settled(&mut fresh, FramePacket { reset_layers: true, ..packet(document.scene(), extent) });
+        let (source, _) = Self::source_for(document, target);
+        Self::query_on(&mut fresh, source)
+    }
+
+    fn prepare(&mut self, view: layer_render::ViewState) {
+        submit_settled(&mut self.r, FramePacket { view, reset_layers: true, ..packet(self.document.scene(), self.extent) });
+        let (_, prep) = Self::source_for(&self.document, self.target);
+        self.r.prepare_regions(Some(&prep));
+        submit_settled(&mut self.r, FramePacket { view, ..packet(self.document.scene(), self.extent) });
+        assert!(!self.r.regions.as_ref().unwrap().background_pending());
+    }
+
+    fn verify_after_commit(&mut self, pub_rev: Option<layer_core::raster::RasterRevision>, label: &str) {
+        if let Some(rev) = pub_rev {
+            self.document.apply(layer_core::Edit::SetRaster { target: self.target, revision: rev }).unwrap();
+        }
+        let (updated, prep) = Self::source_for(&self.document, self.target);
+        self.r.prepare_regions(Some(&prep));
+        submit_ready(&mut self.r, packet(self.document.scene(), self.extent)).unwrap();
+        self.r.wait_idle().unwrap();
+        let prepared = Self::query_on(&mut self.r, updated);
+        let reference = Self::fresh_selection(&self.document, self.target, self.extent);
+        assert!(reference != self.before, "{label}: stroke must change the selection (right before={}, after={})", value(&self.before, 200, 128), value(&reference, 200, 128));
+        assert!(prepared == reference, "{label}: prepared region cache must match a fresh renderer (right prepared={}, reference={})", value(&prepared, 200, 128), value(&reference, 200, 128));
+        let deadline = std::time::Instant::now() + READBACK_TIMEOUT;
+        while self.r.regions.as_ref().unwrap().background_pending() {
+            assert_eq!(self.r.frame_demand(), layer_render::FrameDemand::Work, "{label}: frame_demand must finish prewarm");
+            submit_ready(&mut self.r, packet(self.document.scene(), self.extent)).unwrap();
+            self.r.wait_idle().unwrap();
+            assert!(std::time::Instant::now() < deadline, "{label}: prewarm must finish after commit");
+        }
+        self.r.prepare_regions(None);
+    }
+}
+
+#[test]
+fn region_cache_multi_frame_stamp_wall_stops_selection_inline_finish() {
+    let extent = [256, 512];
+    let mut f = RawRegionFixture::new(paint_document(extent, "wall"), extent, crate::test_support::view(extent));
+    let paint_target = f.target;
+
+    let wall_dab = |y: f32| Dab {
+        center: Point { x: 128., y },
+        radii: [12., 12.],
+        ..dab([0., 0., 0., 1.])
+    };
+    let wall_batch = |dabs: &[Dab], start: bool, end: bool| {
+        let mut b = batch(paint_target);
+        b.stroke_id = layer_core::StrokeId(9);
+        b.stroke_start = start;
+        b.stroke_end = end;
+        b.dab_count = dabs.len() as u32;
+        b.damage = b.style.damage(dabs);
+        b
+    };
+
+    let first: Vec<_> = (0..=33).map(|i| wall_dab(i as f32 * 8.)).collect();
+    let first_batch = wall_batch(&first, true, false);
+    submit_ready(&mut f.r, FramePacket {
+        dabs: &first,
+        dab_batches: &[first_batch],
+        ..packet(f.document.scene(), extent)
+    }).unwrap();
+    submit_settled(&mut f.r, packet(f.document.scene(), extent));
+
+    let tail: Vec<_> = (34..=64).map(|i| wall_dab(i as f32 * 8.)).collect();
+    let tail_batch = wall_batch(&tail, false, true);
+    assert!(tail_batch.damage.min.y >= PAGE_SIZE as f32);
+    let pub_rev = layer_core::raster::RasterRevision::pending();
+    submit_ready(&mut f.r, FramePacket {
+        dabs: &tail,
+        dab_batches: &[tail_batch],
+        stamp_publication: Some((paint_target, &pub_rev)),
+        ..packet(f.document.scene(), extent)
+    }).unwrap();
+    f.r.wait_idle().unwrap();
+    pub_rev.wait_data().unwrap();
+    f.verify_after_commit(Some(pub_rev), "stamp inline");
+}
+
+#[test]
+fn region_cache_zoomed_out_liquify_wall_stops_selection_after_commit() {
+    let extent = [256, 512];
+    let mut document = paint_document(extent, "liquify wall");
+    placement::set_source(&mut document, layer_core::color::source::rgba8_source(extent, |x, y| {
+        if (112..144).contains(&x) && !(118..138).contains(&y) { [0, 0, 0, 255] } else { [0; 4] }
+    }));
+    let fit = layer_render::ViewState {
+        width_px: 32,
+        height_px: 64,
+        document_to_surface: [0.125, 0., 0., 0.125, 0., 0.],
+    };
+    let mut f = RawRegionFixture::new(document, extent, fit);
+
+    let mut style = preset_style(layer_core::DefaultBrushPreset::LiquifyPush);
+    style.liquify = Some(Arc::new(layer_core::liquify::Context::for_source(placement::paint(&f.document), false)));
+    let push_dab = |y: f32, dy: f32| {
+        let mut d = dab([0.; 4]);
+        d.center = Point { x: 128., y };
+        d.radii = [36., 36.];
+        d.material[3] = 1.;
+        d.motion = [0., dy];
+        d
+    };
+    let real = [push_dab(96., 28.), push_dab(110., 28.), push_dab(124., 28.), push_dab(138., 28.)];
+    let pred = push_dab(146., 8.);
+    let dabs = [real[0], real[1], real[2], real[3], pred];
+    let real_damage = real.iter().fold(Rect::EMPTY, |acc, d| acc.union(d.bounds()));
+    let mut persistent = crate::test_support::dab_batch(f.target, style.clone(), real_damage);
+    persistent.stroke_id = StrokeId(11);
+    persistent.dab_count = 4;
+    persistent.stroke_end = false;
+    let mut preview = crate::test_support::dab_batch(f.target, style.clone(), pred.bounds());
+    preview.stroke_id = StrokeId(11);
+    preview.kind = DabBatchKind::Preview;
+    preview.first_dab = 4;
+    preview.dab_count = 1;
+    preview.stroke_start = false;
+    preview.stroke_end = false;
+    submit_ready(&mut f.r, FramePacket {
+        view: fit,
+        dabs: &dabs,
+        dab_batches: &[persistent, preview],
+        ..packet(f.document.scene(), extent)
+    }).unwrap();
+    assert!(f.r.preview_level > 0, "zoomed-out liquify must defer full-resolution reconstruction");
+    submit_settled(&mut f.r, FramePacket { view: fit, ..packet(f.document.scene(), extent) });
+
+    let tail_dab = push_dab(384., 1.);
+    let mut tail = crate::test_support::dab_batch(f.target, style, tail_dab.bounds());
+    tail.stroke_id = StrokeId(11);
+    tail.stroke_start = false;
+    tail.stroke_end = true;
+    assert!(tail.damage.min.y >= PAGE_SIZE as f32);
+    let pub_rev = layer_core::raster::RasterRevision::pending();
+    *f.document.target_raster_mut(f.target).unwrap() = pub_rev.clone();
+    f.document.revision += 1;
+    submit_ready(&mut f.r, FramePacket {
+        view: fit,
+        dabs: &[tail_dab],
+        dab_batches: &[tail],
+        ..packet(f.document.scene(), extent)
+    }).unwrap();
+    f.r.wait_idle().unwrap();
+    pub_rev.wait_data().unwrap();
+    f.verify_after_commit(None, "liquify zoomed out");
+}
+
+#[test]
+fn region_cache_multi_frame_heal_closes_wall_for_selection_after_commit() {
+    let extent = [256, 512];
+    let mut document = paint_document(extent, "heal wall");
+    placement::set_source(&mut document, layer_core::color::source::rgba8_source(extent, |x, y| {
+        if (120..136).contains(&x) && !(118..138).contains(&y) { [0, 0, 0, 255] } else { [0; 4] }
+    }));
+    let paint_target = target(&document);
+    let retouch = layer_core::Retouch { source: layer_core::RetouchSource::Editing, offset: [-80., 0.], ..Default::default() };
+    let mut f = RawRegionFixture::new(document, extent, crate::test_support::view(extent));
+    f.r.prepare_retouch(Some(&layer_render::RetouchPreparation {
+        execution: layer_core::BrushExecution::Heal,
+        target: paint_target,
+        retouch: retouch.clone(),
+        points: Vec::new(),
+    }));
+    submit_settled(&mut f.r, packet(f.document.scene(), extent));
+
+    let mut style = preset_style(layer_core::DefaultBrushPreset::HealingBrush);
+    style.retouch = Some(retouch);
+    let heal_dab = |x: f32, y: f32| {
+        let mut d = dab([1.; 4]);
+        d.center = Point { x, y };
+        d.radii = [16., 16.];
+        d.previous = [16., 16., 1., 0.];
+        d.contact = [1., 0., 0., 0.];
+        d.previous_contact = [1., 0., 0., 0.];
+        d
+    };
+    let first_dab = heal_dab(128., 128.);
+    let mut first = crate::test_support::dab_batch(paint_target, style.clone(), first_dab.bounds());
+    first.stroke_id = StrokeId(12);
+    first.stroke_end = false;
+    submit_ready(&mut f.r, FramePacket {
+        dabs: &[first_dab],
+        dab_batches: &[first],
+        ..packet(f.document.scene(), extent)
+    }).unwrap();
+    submit_settled(&mut f.r, packet(f.document.scene(), extent));
+
+    let tail_dab = heal_dab(200., 384.);
+    let mut tail = crate::test_support::dab_batch(paint_target, style, tail_dab.bounds());
+    tail.stroke_id = StrokeId(12);
+    tail.stroke_start = false;
+    tail.stroke_end = true;
+    assert!(tail.damage.min.y >= PAGE_SIZE as f32);
+    let pub_rev = layer_core::raster::RasterRevision::pending();
+    *f.document.target_raster_mut(paint_target).unwrap() = pub_rev.clone();
+    f.document.revision += 1;
+    submit_ready(&mut f.r, FramePacket {
+        dabs: &[tail_dab],
+        dab_batches: &[tail],
+        ..packet(f.document.scene(), extent)
+    }).unwrap();
+    let view = packet(f.document.scene(), extent).view;
+    let deadline = std::time::Instant::now() + READBACK_TIMEOUT;
+    while f.r.has_pending_submission() {
+        f.r.poll_pending(view).unwrap();
+        f.r.wait_idle().unwrap();
+        assert!(std::time::Instant::now() < deadline, "cooperative heal must settle");
+    }
+    pub_rev.wait_data().unwrap();
+    f.verify_after_commit(None, "multi-frame heal");
+}

@@ -529,7 +529,7 @@ impl WgpuRasterizer {
                 }
                 Op::Backstop(target) => {
                     if self.wet.target(target).is_none() { continue; }
-                    self.flush_wash(target, packet.scene, encoder)?;
+                    self.flush_wash(target, encoder)?;
                     self.wet.disown(target);
                     self.wet.clear_frame_decision(target);
                     debug_assert!(false, "a foreign write reached {target:?} before its wash was handed off");
@@ -717,7 +717,7 @@ impl WgpuRasterizer {
             let tiles: Vec<_> = if flush { wet.layer.tiles().collect() } else {
                 planned.tiles.iter().copied().filter(|_| !leased).chain(wet.fresh.iter().copied()).collect()
             };
-            self.write_wash(target, tiles, flush, packet.scene, encoder)?;
+            self.write_wash(target, tiles, flush, encoder)?;
             self.wet.note_due(target);
             if let Some(root) = &planned.capture {
                 let ending = self.wet.target(target).is_some_and(|wet| wet.ending == Some(root.identity()));
@@ -735,13 +735,13 @@ impl WgpuRasterizer {
         Ok(())
     }
 
-    fn flush_wash(&mut self, target: SourceTarget, scene: SceneView<'_>, encoder: &mut CommandEncoder) -> Result<(), GpuRasterError> {
+    fn flush_wash(&mut self, target: SourceTarget, encoder: &mut CommandEncoder) -> Result<(), GpuRasterError> {
         self.wet.invalidate(target);
         let stale: Vec<_> = self.wet.target(target).map_or_else(Vec::new, |wet| wet.stale().collect());
-        self.write_wash(target, stale, true, scene, encoder)
+        self.write_wash(target, stale, true, encoder)
     }
 
-    fn write_wash(&mut self, target: SourceTarget, tiles: Vec<[u32; 2]>, flush: bool, scene: SceneView<'_>, encoder: &mut CommandEncoder) -> Result<(), GpuRasterError> {
+    fn write_wash(&mut self, target: SourceTarget, tiles: Vec<[u32; 2]>, flush: bool, encoder: &mut CommandEncoder) -> Result<(), GpuRasterError> {
         let Some(alpha_locked) = self.wet.target(target).filter(|_| !tiles.is_empty()).map(|wet| wet.state.context.alpha_locked) else { return Ok(()) };
         let frame = self.wet.frames();
         let mut seen = BTreeSet::new();
@@ -794,7 +794,6 @@ impl WgpuRasterizer {
                 self.wet.wrote(target, tile);
                 let damage = bounds.translated(tile.map(|i| i * PAGE_SIZE));
                 self.transform_damage.push((target, damage));
-                if let Some(regions) = &mut self.regions { regions.damaged(scene, self.document_extent, vec![(target, damage)]); }
             }
         }
         Ok(())
