@@ -192,6 +192,10 @@ both conditions follow Dawn ([1237175](https://crbug.com/1237175),
 [484](https://crbug.com/dawn/484)). On such a chip the renderer test
 `washes_over_a_photo_change_only_the_pixels_they_reach` fails without the patch.
 
+`wgpu-dx12-tearing-support.patch` offers `Immediate` presentation only when DXGI
+answers that it supports tearing. Upstream takes an answered query for a yes, so a
+system that answers no still gets a tearing swap chain.
+
 The Wayland patch exposes `SurfaceColorSpace::PassThrough` and its capability bit,
 maps them to `VK_COLOR_SPACE_PASS_THROUGH_EXT`, and rejects the new choice on
 backends that cannot provide it. `Auto` behavior is unchanged. The Vulkan mapping
@@ -404,8 +408,7 @@ cargo test --manifest-path vendor/wgpu-hal/Cargo.toml --features vulkan --lib \
   vulkan::temp_tests --config 'patch.crates-io.wgpu-types.path="vendor/wgpu-types"'
 ```
 
-On Windows, run the `dx12::pipeline_desc::tests`,
-`dx12::command_signature::tests` and `auxil::dxgi::exception::tests` HAL tests
+On Windows, run the `dx12::` and `auxil::dxgi::exception::tests` HAL tests
 with the `dx12` feature. Metal delegate
 journeys need macOS; cross-target checks validate compilation only.
 

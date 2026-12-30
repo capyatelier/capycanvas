@@ -11,6 +11,19 @@ use crate::{
     },
 };
 
+fn tearing_support(
+    check: impl FnOnce(&mut windows_core::BOOL) -> windows_core::Result<()>,
+) -> bool {
+    let mut allow_tearing = Foundation::FALSE;
+    match check(&mut allow_tearing) {
+        Ok(()) => allow_tearing.as_bool(),
+        Err(err) => {
+            log::warn!("Unable to check for tearing support: {err}");
+            false
+        }
+    }
+}
+
 impl crate::Instance for super::Instance {
     type A = super::Api;
 
@@ -31,22 +44,15 @@ impl crate::Instance for super::Instance {
         // Create IDXGIFactoryMedia
         let factory_media = lib_dxgi.create_factory_media().ok();
 
-        let mut supports_allow_tearing = false;
-        if let Some(factory5) = factory.as_factory5() {
-            let mut allow_tearing = Foundation::FALSE;
-            let hr = unsafe {
+        let supports_allow_tearing = factory.as_factory5().is_some_and(|factory5| {
+            tearing_support(|allow_tearing| unsafe {
                 factory5.CheckFeatureSupport(
                     Dxgi::DXGI_FEATURE_PRESENT_ALLOW_TEARING,
-                    <*mut _>::cast(&mut allow_tearing),
-                    size_of_val(&allow_tearing) as u32,
+                    <*mut _>::cast(allow_tearing),
+                    size_of_val(allow_tearing) as u32,
                 )
-            };
-
-            match hr {
-                Err(err) => log::warn!("Unable to check for tearing support: {err}"),
-                Ok(()) => supports_allow_tearing = true,
-            }
-        }
+            })
+        });
 
         // Initialize the shader compiler
         let compiler_container = match desc.backend_options.dx12.shader_compiler.clone() {
@@ -185,5 +191,23 @@ impl crate::Instance for super::Instance {
                 )
             })
             .collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tearing_needs_a_yes_from_dxgi() {
+        let answer = |allowed: windows_core::BOOL| {
+            tearing_support(|allow_tearing| {
+                *allow_tearing = allowed;
+                Ok(())
+            })
+        };
+        assert!(answer(Foundation::TRUE));
+        assert!(!answer(Foundation::FALSE));
+        assert!(!tearing_support(|_| Err(Dxgi::DXGI_ERROR_INVALID_CALL.into())));
     }
 }
