@@ -444,6 +444,20 @@ impl<M, A> PopupModel<M, A> {
         self.scroll_to(self.scroll_y.max(bottom).min(top))
     }
 
+    fn initial_reveal(&self) -> Option<usize> {
+        let first_section = self.items.iter().find(|i| i.is_interactive())?.section;
+        let leads_with_choices = self
+            .items
+            .iter()
+            .any(|i| i.section == first_section && matches!(i.selected, Some(ChoiceIndicator::Radio(_))));
+        leads_with_choices.then(|| {
+            self.items
+                .iter()
+                .find(|i| i.is_interactive() && i.selected == Some(ChoiceIndicator::Radio(true)))
+                .map(|i| i.index)
+        })?
+    }
+
     pub(crate) fn placement(&self, viewport: Rect) -> Placement {
         let size = Size::new(self.logical_size[0].max(1) as f32, self.logical_size[1].max(1) as f32);
         place_anchored(
@@ -839,7 +853,7 @@ impl<M, A> PopupStack<M, A> {
             .find(|i| i.is_interactive() && i.selected.is_some_and(crate::ChoiceIndicator::active))
             .map(|i| i.index);
         model.highlight = initial.map_or(MenuHighlight::None, MenuHighlight::Anchor);
-        if let Some(index) = initial { model.reveal(index); }
+        if let Some(index) = model.initial_reveal() { model.reveal(index); }
         self.touch = None;
         self.menus.clear();
         self.menus.push(model);
@@ -3053,5 +3067,62 @@ mod tests {
         stack.fill_pictures(|_| None);
         let textures: Vec<_> = stack.root_menu().unwrap().items.iter().map(|item| item.picture.unwrap().texture).collect();
         assert_eq!(textures, [None, None, Some(77), None, None]);
+    }
+
+    #[test]
+    fn tall_command_menus_open_at_top_while_choice_lists_reveal_their_choice() {
+        let style = DefaultTheme::dark().menu_style(DefaultClass, SurfaceTone::Opaque, Interaction::NONE);
+        let viewport = Rect::new(0., 0., 360., 220.);
+        let anchor = Rect::new(20., 10., 40., 24.);
+        let open = |sections: Vec<Vec<PopupItemSpec<usize>>>| {
+            let mut stack = PopupStack::new(ctk_scene::CornerCurve::SQUIRCLE);
+            stack.set_viewport(viewport);
+            stack.open_menu((), "Menu".into(), sections, anchor, &style, 1);
+            stack
+        };
+        let row_visible = |pane: &PopupModel<(), usize>, index: usize| {
+            let view = pane.row_viewport();
+            let row = pane.items[index].rect.translate(0., -pane.scroll_y);
+            row.y >= view.y - 0.5 && row.max_y() <= view.max_y() + 0.5
+        };
+
+        let commands: Vec<_> = (0..18).map(|i| PopupItemSpec::command(format!("Command {i}"), Some(i))).collect();
+        let mut toggle = PopupItemSpec::command("Show canvas action bar", Some(18));
+        toggle.selected = Some(ChoiceIndicator::Check(true));
+        let cmd_stack = open(vec![commands.clone(), vec![toggle]]);
+        let cmd_pane = cmd_stack.root_menu().unwrap();
+        assert!(cmd_pane.logical_size[1] < cmd_pane.natural_size[1]);
+        assert_eq!(cmd_pane.scroll_y, 0.0);
+        assert!(row_visible(cmd_pane, 0));
+        assert_eq!(cmd_stack.highlighted_item(), Some(18));
+
+        let trailing_radio: Vec<_> = (0..3).map(|i| PopupItemSpec {
+            selected: Some(ChoiceIndicator::Radio(i == 2)),
+            ..PopupItemSpec::command(format!("Size {i}"), Some(18 + i))
+        }).collect();
+        let mixed_stack = open(vec![commands, trailing_radio]);
+        let mixed_pane = mixed_stack.root_menu().unwrap();
+        assert_eq!(mixed_pane.scroll_y, 0.0);
+        assert!(row_visible(mixed_pane, 0));
+
+        let choices: Vec<_> = (0..18).map(|i| PopupItemSpec {
+            selected: Some(ChoiceIndicator::Radio(i == 16)),
+            ..PopupItemSpec::command(format!("Choice {i}"), Some(i))
+        }).collect();
+        let choice_stack = open(vec![choices, vec![PopupItemSpec::command("More settings", Some(18))]]);
+        let choice_pane = choice_stack.root_menu().unwrap();
+        assert!(choice_pane.logical_size[1] < choice_pane.natural_size[1]);
+        assert!(choice_pane.scroll_y > 0.0);
+        assert!(row_visible(choice_pane, 16));
+        assert_eq!(choice_stack.highlighted_item(), Some(16));
+
+        let grouped = vec![
+            (0..6).map(|i| PopupItemSpec { selected: Some(ChoiceIndicator::Radio(false)), ..PopupItemSpec::command(format!("Mode {i}"), Some(i)) }).collect(),
+            (6..18).map(|i| PopupItemSpec { selected: Some(ChoiceIndicator::Radio(i == 17)), ..PopupItemSpec::command(format!("Mode {i}"), Some(i)) }).collect(),
+        ];
+        let grouped_stack = open(grouped);
+        let grouped_pane = grouped_stack.root_menu().unwrap();
+        assert!(grouped_pane.scroll_y > 0.0);
+        assert!(row_visible(grouped_pane, 17));
     }
 }
