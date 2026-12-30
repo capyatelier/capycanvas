@@ -2915,7 +2915,7 @@ impl InputRouter {
         let logical = |sample: &ValidatedSample| [sample.position[0] / scale, sample.position[1] / scale];
         let (first, last) = (*batch.first(), *batch.last());
         let hover = first.phase == PenPhase::Hover && last.phase == PenPhase::Hover;
-        let was_ignored = !hover && self.pen_captures.get(&tool_id).is_some_and(|c| c.target.is_ignored());
+        let mut was_ignored = !hover && first.phase != PenPhase::Down && self.pen_captures.get(&tool_id).is_some_and(|c| c.target.is_ignored());
         let (route, dismiss_surfaces) = match batch.kind() {
             BatchKind::Real => {
                 if first.phase == PenPhase::Down && self.hits_ready(pinned) { self.stop_canvas_scroll(&mut *emit); }
@@ -2926,6 +2926,7 @@ impl InputRouter {
                     let (r, d) = self.route_pen_down(tool_id, logical(&first), first.tilt, scale, modifiers, press_grant, pinned, first.time_ns, &mut *emit);
                     route = r;
                     dismiss = d;
+                    was_ignored = self.pen_captures.get(&tool_id).is_some_and(|c| c.target.is_ignored());
                 }
                 if first.phase != PenPhase::Down || (batch.samples().len() > 1 && last.phase != PenPhase::Down) {
                     let next = self.route_pen(tool_id, last.phase, logical(&last), last.tilt, scale, modifiers, last.time_ns, &mut *emit);
@@ -3017,6 +3018,13 @@ impl InputRouter {
         press_grant: Option<PressGrant>, pinned: Option<&Arc<PresentedHitSnapshot>>, input_ns: u64, mut emit: impl FnMut(RouterAction),
     ) -> (PenRoute, Arc<[ctk_scene::SurfaceId]>) {
         self.sync_palm();
+        if let Some(old_pos) = self.pen_captures.get(&tool_id).map(|c| c.pos) {
+            if self.route_pen(tool_id, PenPhase::Cancel, position_logical, tilt, scale, modifiers, input_ns, &mut emit) == PenRoute::Content {
+                emit(RouterAction::ContentEndHeldPens);
+            } else {
+                self.cancel_pen_side_button(old_pos, input_ns);
+            }
+        }
         if !self.hits_ready(pinned) {
             self.pen_captures.insert(tool_id, ContactCapture::new(position_logical, CaptureTarget::Suppressed));
             return (PenRoute::Consumed, Arc::default());
@@ -10576,5 +10584,129 @@ mod tests {
             _ => None,
         }).expect("second finger lift asks for the same close once UI handled first while surface still live");
         assert!(second_seq > first_seq);
+    }
+
+    fn send_fresh_pen(
+        f: &mut RouterFixture,
+        tool: u64,
+        button: content_input::PressButton,
+        samples: &[Sample],
+    ) -> Vec<RouterAction> {
+        let mut norm = ContactNormalizer::new();
+        let batch = test_batch_with(&mut norm, tool, button, BatchKind::Real, samples);
+        f.send(RouterInput::Contact(ContactInput {
+            batch,
+            scale: 1.0,
+            modifiers: KeyModifiers::default(),
+            press_grant: None,
+        }))
+    }
+
+    #[test]
+    fn repeated_pen_down_retires_ui_menu_and_canvas_contacts() {
+        use content_input::PressButton;
+
+        let mut f = RouterFixture::new();
+        let mut norm_ui = ContactNormalizer::new();
+        let ui_down = test_batch_with(&mut norm_ui, 7, PressButton::Secondary, BatchKind::Real, &[test_sample(PenPhase::Down, [40.0, 32.0], 10_000_000)]);
+        assert!(f.send(RouterInput::Contact(ContactInput { batch: ui_down, scale: 1.0, modifiers: KeyModifiers::default(), press_grant: None })).is_empty());
+        let ui_move = test_batch_with(&mut norm_ui, 7, PressButton::Secondary, BatchKind::Real, &[test_sample(PenPhase::Move, [100.0, 32.0], 15_000_000)]);
+        assert!(f.send(RouterInput::Contact(ContactInput { batch: ui_move, scale: 1.0, modifiers: KeyModifiers::default(), press_grant: None })).is_empty());
+        let _ = f.ui_rx.try_iter().count();
+
+        let to_canvas = send_fresh_pen(&mut f, 7, PressButton::Primary, &[test_sample(PenPhase::Down, [500.0, 300.0], 20_000_000)]);
+        assert!(to_canvas.iter().any(|a| matches!(a, RouterAction::ContentContact { .. })));
+        let ui_msgs: Vec<_> = f.ui_rx.try_iter().collect();
+        assert!(
+            ui_msgs.iter().any(|m| matches!(m, ShellUiMsg::Pointer { phase: PointerPhase::Cancel, source: PointerSource::Pen { tool_id: 7 }, position_logical, .. } if *position_logical == [100.0, 32.0])),
+            "second pen Down on canvas must cancel the prior UI drag at its last position",
+        );
+        assert!(
+            ui_msgs.iter().any(|m| matches!(m, ShellUiMsg::PenButton { button: PressButton::Primary, canceled: true, .. })),
+            "second pen Down on canvas with Primary must cancel the prior UI Secondary side button",
+        );
+
+        let a2 = send_fresh_pen(&mut f, 7, PressButton::Primary, &[test_sample(PenPhase::Down, [540.0, 300.0], 30_000_000)]);
+        let end_positions: Vec<_> = a2.iter().enumerate().filter_map(|(i, a)| matches!(a, RouterAction::ContentEndHeldPens).then_some(i)).collect();
+        let contact_pos = a2.iter().position(|a| matches!(a, RouterAction::ContentContact { .. })).expect("replacement Down reaches canvas");
+        assert_eq!(end_positions.len(), 1, "second pen Down while drawing must end the running stroke once: {a2:?}");
+        assert!(end_positions[0] < contact_pos, "ContentEndHeldPens must precede replacement ContentContact");
+
+        let a3 = send_fresh_pen(&mut f, 7, PressButton::Primary, &[test_sample(PenPhase::Down, [50.0, 50.0], 40_000_000)]);
+        assert_eq!(a3.iter().filter(|a| matches!(a, RouterAction::ContentEndHeldPens)).count(), 1, "second pen Down onto UI must end running canvas stroke once: {a3:?}");
+        assert!(!a3.iter().any(|a| matches!(a, RouterAction::ContentContact { .. })));
+
+        let a4 = send_fresh_pen(&mut f, 7, PressButton::Primary, &[test_sample(PenPhase::Down, [560.0, 300.0], 50_000_000)]);
+        assert!(a4.iter().any(|a| matches!(a, RouterAction::ContentContact { .. })));
+        f.publish_menu(5, Rect::new(100.0, 40.0, 120.0, 100.0), 11);
+        let a5 = send_fresh_pen(&mut f, 7, PressButton::Primary, &[test_sample(PenPhase::Down, [140.0, 80.0], 60_000_000)]);
+        assert_eq!(a5.iter().filter(|a| matches!(a, RouterAction::ContentEndHeldPens)).count(), 1, "second pen Down onto Menu must end running canvas stroke once");
+        let _ = f.ui_rx.try_iter().count();
+        let a6 = send_fresh_pen(&mut f, 7, PressButton::Primary, &[test_sample(PenPhase::Down, [400.0, 400.0], 70_000_000)]);
+        assert!(a6.is_empty(), "outside menu Down dismisses instead of reaching canvas");
+        assert!(
+            f.ui_rx.try_iter().any(|m| matches!(m, ShellUiMsg::MenuGesture { generation: 5, gesture: PopupGesture::Touch { phase: PointerPhase::Cancel, source: PointerSource::Pen { tool_id: 7 }, .. }, .. })),
+            "second pen Down while menu captured must cancel the menu contact",
+        );
+    }
+
+    #[test]
+    fn repeated_pen_down_while_hits_not_ready_retires_ui_and_canvas_contacts() {
+        use content_input::PressButton;
+        use crate::state::{DisplayRotation, PresentedHitSnapshot, SampledPresentation, ShellLayout, SurfaceSize};
+
+        let mut f = RouterFixture::new();
+        let ui_regions = f.shared.ui.presented_hits().regions.as_ref().clone();
+        let set_hits = |shared: &RuntimeCore, scene_seq: u64, generation: u64| {
+            let _ = shared.ui.install_presented(SampledPresentation {
+                snapshot: PresentedHitSnapshot {
+                    scene_seq,
+                    regions: Arc::new(ui_regions.clone()),
+                    geometry_generation: generation,
+                    ..PresentedHitSnapshot::default()
+                },
+                direct_scroll_targets: Vec::new(),
+            });
+        };
+        let layout_with = |epoch: u64, rot: Option<DisplayRotation>| ShellLayout {
+            geometry_epoch: epoch,
+            display_id: 1,
+            rotation: rot,
+            size: SurfaceSize::Logical([800, 600]),
+            scale: 1.0,
+            configured: true,
+            ..ShellLayout::default()
+        };
+
+        f.router.store_layout(layout_with(1, Some(DisplayRotation::R0)), 5, |_| {});
+        set_hits(&f.shared, 1, 1);
+
+        assert!(send_fresh_pen(&mut f, 7, PressButton::Primary, &[test_sample(PenPhase::Down, [50.0, 50.0], 10_000_000)]).is_empty());
+        let _ = f.ui_rx.try_iter().count();
+        f.shared.shell.layout.store(Arc::new(ShellLayout { turned_at: 2, ..layout_with(2, Some(DisplayRotation::R90)) }));
+        let stale_ui = send_fresh_pen(&mut f, 7, PressButton::Primary, &[test_sample(PenPhase::Down, [500.0, 300.0], 20_000_000)]);
+        assert!(stale_ui.is_empty());
+        assert!(
+            f.ui_rx.try_iter().any(|m| matches!(m, ShellUiMsg::Pointer { phase: PointerPhase::Cancel, source: PointerSource::Pen { tool_id: 7 }, .. })),
+            "second pen Down while hits are not ready must cancel prior UI capture",
+        );
+
+        set_hits(&f.shared, 2, 2);
+        let canvas_down = send_fresh_pen(&mut f, 7, PressButton::Primary, &[test_sample(PenPhase::Down, [500.0, 300.0], 30_000_000)]);
+        assert!(canvas_down.iter().any(|a| matches!(a, RouterAction::ContentContact { .. })));
+        f.shared.shell.layout.store(Arc::new(ShellLayout { turned_at: 3, ..layout_with(3, Some(DisplayRotation::R180)) }));
+        let stale_canvas = send_fresh_pen(&mut f, 7, PressButton::Primary, &[test_sample(PenPhase::Down, [520.0, 300.0], 40_000_000)]);
+        assert_eq!(stale_canvas.iter().filter(|a| matches!(a, RouterAction::ContentEndHeldPens)).count(), 1, "second pen Down while hits not ready must end running canvas stroke once");
+        assert!(!stale_canvas.iter().any(|a| matches!(a, RouterAction::ContentContact { .. })));
+
+        set_hits(&f.shared, 3, 3);
+        assert!(send_fresh_pen(&mut f, 7, PressButton::Primary, &[test_sample(PenPhase::Down, [50.0, 50.0], 50_000_000)]).is_empty());
+        let _ = f.ui_rx.try_iter().count();
+        assert!(send_fresh_pen(&mut f, 7, PressButton::Primary, &[test_sample(PenPhase::Down, [60.0, 60.0], 60_000_000)]).is_empty());
+        let ui_phases: Vec<_> = f.ui_rx.try_iter().filter_map(|m| match m {
+            ShellUiMsg::Pointer { phase, source: PointerSource::Pen { tool_id: 7 }, position_logical, .. } => Some((phase, position_logical)),
+            _ => None,
+        }).collect();
+        assert_eq!(ui_phases, vec![(PointerPhase::Cancel, [50.0, 50.0]), (PointerPhase::Down, [60.0, 60.0])], "UI-to-UI repeated pen Down must cancel old press before delivering new Down");
     }
 }
