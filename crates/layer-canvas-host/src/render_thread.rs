@@ -2077,6 +2077,18 @@ impl RenderWorker {
         self.has_pending_submission() && self.geometry.is_some_and(|geometry|
             self.settling_view.as_ref().is_none_or(|old| !old.matches(view, geometry, &self.cursor, self.picker)))
     }
+    fn send_view(&mut self, view: ViewState, geometry: Geometry) -> Result<(), BackendError> {
+        let next = Presentation { view, geometry, cursor: self.cursor.clone(), picker: self.picker };
+        self.send(Command::Present(Some(next.clone())))?;
+        self.geometry = Some(geometry);
+        self.settling_view = Some(next);
+        note_view(&view);
+        Ok(())
+    }
+    pub fn send_geometry_past_full_slots(&mut self, view: ViewState, geometry: Geometry) -> Result<(), BackendError> {
+        if self.geometry.is_none() || self.slot_free() { return Ok(()); }
+        self.send_view(view, geometry)
+    }
     pub fn take_view_sent(&mut self) -> bool { std::mem::take(&mut self.view_sent) }
     pub fn take_refused(&self) -> bool {
         self.submit_refused.swap(false, Ordering::Relaxed)
@@ -2413,11 +2425,8 @@ impl CanvasRenderer for RenderWorker {
     fn poll_pending(&mut self, view: ViewState) -> Result<(), Self::Error> {
         if self.report.memory_refusals.load(Ordering::Acquire) != self.memory_refusals { return Err(MEMORY_REFUSED); }
         if self.owes_view(view) && let Some(geometry) = self.geometry {
-            let next = Presentation { view, geometry, cursor: self.cursor.clone(), picker: self.picker };
-            self.send(Command::Present(Some(next.clone())))?;
-            self.settling_view = Some(next);
+            self.send_view(view, geometry)?;
             self.view_sent = true;
-            note_view(&view);
         }
         Ok(())
     }

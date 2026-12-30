@@ -628,6 +628,48 @@ fn hidden_window_presents_no_chrome_frames_until_it_returns() {
 }
 
 #[test]
+fn a_window_whose_surface_goes_away_before_the_first_picture_draws_once_it_returns() {
+    use ctk_runtime::lifecycle::{Lifecycle, PlatformEvent};
+    use ctk_runtime::state::DisplayRotation;
+    use layer_canvas_host::surface::DrawableTarget;
+
+    let mut blank = Vec::new();
+    for (gallery, rotation) in [(false, DisplayRotation::R0), (false, DisplayRotation::R90), (true, DisplayRotation::R0), (true, DisplayRotation::R90)] {
+        let mut config = HeadlessAppConfig::default().with_initial_size([1100, 760]);
+        if gallery {
+            config = config.with_storage_roots(layer_ui_owner::StorageRoots::within(&unique_workspaces_dir("surface-away").join("storage")));
+        }
+        let headless = HeadlessApp::launch(config).unwrap();
+        let app = headless.app();
+        let lifecycle = |state| {
+            headless.inject(HeadlessEvent::Platform(PlatformEvent::Lifecycle(state)));
+            headless.sync_shell();
+        };
+        headless.canvas().set_drawable(None);
+        lifecycle(Lifecycle::Hidden);
+        assert!(headless.wait_until(Duration::from_secs(30), || app.shared.telemetry.ui_parked.load(std::sync::atomic::Ordering::Acquire)
+            && app.query_owner().is_ok_and(|query| query.startup_complete && (gallery || query.frames_rendered > 2 && !query.frames_drawn))),
+            "the start never got as far as it can without a surface");
+        assert_eq!(headless.canvas().presents(), 0);
+
+        lifecycle(Lifecycle::Inactive);
+        headless.inject(HeadlessEvent::Insets { insets: Default::default(), rotation });
+        lifecycle(Lifecycle::Active);
+        let returned = app.layout().geometry_epoch;
+        assert!(headless.wait_until(Duration::from_secs(20), || app.shared.composed_chrome.latest().is_some_and(|frame| frame.geometry == returned)),
+            "the interface never drew for the returned window");
+        headless.canvas().set_drawable(Some(DrawableTarget { generation: returned, quarter_turns: rotation.quarter_turns() }));
+        if !headless.wait_until(Duration::from_secs(10), || headless.canvas().presents() > 0
+            && app.target_rect(TargetQuery::LaunchCover).is_none()
+            && app.target_rect(if gallery { TargetQuery::GalleryNew } else { TargetQuery::MainMenu }).is_some()) {
+            blank.push((gallery, rotation));
+        }
+        headless.close();
+    }
+    assert!(blank.is_empty(), "nothing was drawn after the window returned (gallery, rotation): {blank:?}");
+}
+
+#[test]
 fn maximize_without_input_reaches_quiet() {
     let app = HeadlessApp::launch(HeadlessAppConfig::default()
         .with_initial_size([1100, 760])

@@ -4516,6 +4516,8 @@ impl OwnerLoopState {
                         regions |= layer_ui::regions::LAYOUT | layer_ui::regions::CAMERA;
                     }
                 }
+                let (view, geometry) = (self.rt.session.engine().view(), self.rt.geometry());
+                let _ = self.rt.session.renderer_mut().send_geometry_past_full_slots(view, geometry);
                 self.rt.needs_present = true;
                 *immediate_expedite = true;
                 self.rt.publish_geometry_change(regions, size_or_scale_changed || rotation_changed, view_turns);
@@ -9358,6 +9360,32 @@ mod tests {
         owner.render_now();
         assert!(owner.runtime().waiting_for_worker, "after that one attempt the owner waits for the merge");
         assert_eq!(owner.take_frames(), 0);
+    }
+
+    #[test]
+    fn a_new_window_size_reaches_the_canvas_while_every_frame_slot_is_taken() {
+        let mut owner = super::fixture::OwnerFixture::new([1200, 800]);
+        owner.turn();
+        owner.worker.report_startup(layer_render_wgpu::StartupProgress::COMPLETE);
+        owner.worker.show_drawing();
+        owner.settle(64);
+        owner.worker.handle_commands();
+        owner.take_frames();
+        owner.worker.take_views();
+        let resize = |geometry_epoch, size| OwnerMsg::CanvasGeometry { layout: Arc::new(ctk_runtime::state::ShellLayout {
+            geometry_epoch, size: SurfaceSize::Logical(size), scale: 1.0, configured: true, ..Default::default() }) };
+        let slots = owner.worker.frames_in_flight();
+        let taken = slots.swap(usize::MAX / 2, Ordering::AcqRel);
+        owner.send(resize(2, [900, 700]));
+        owner.settle(64);
+        owner.worker.handle_commands();
+        let sizes: Vec<_> = owner.worker.take_views().iter().map(|view| [view.width_px, view.height_px]).collect();
+        assert_eq!((owner.take_frames(), sizes), (0, vec![[900, 700]]), "the canvas learns the size without a frame slot");
+        slots.store(taken, Ordering::Release);
+        owner.send(resize(3, [1000, 600]));
+        owner.settle(64);
+        owner.worker.handle_commands();
+        assert!(owner.worker.take_views().is_empty(), "with a free slot the next frame carries the size");
     }
 
     #[test]

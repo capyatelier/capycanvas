@@ -12,7 +12,7 @@ pub use ctk_runtime::services::FileChoice;
 use layer_canvas_host::display_color::ViewColor;
 use layer_canvas_host::frame_clock::FrameClock;
 use layer_canvas_host::pacing::FrameFeedback;
-use layer_canvas_host::surface::{CameraFeedbackSample, CanvasParent, CanvasSurface, Geometry, HdrOutput, LaunchCompletion, OutputScale};
+use layer_canvas_host::surface::{CameraFeedbackSample, CanvasParent, CanvasSurface, DrawableTarget, Geometry, HdrOutput, LaunchCompletion, OutputScale};
 use layer_color::screen::ScreenColor;
 use layer_render_wgpu::SdrSurfaceColor;
 use layer_ui::{ContactPhase, ScreenInfo};
@@ -130,6 +130,8 @@ struct HeadlessCanvasShared {
     last_frame: Mutex<Option<ctk_headless::OffscreenFrameSnapshot>>,
     recording: std::sync::atomic::AtomicBool,
     recorded: Mutex<Vec<RecordedCanvasFrame>>,
+    drawable: Mutex<Option<DrawableTarget>>,
+    wake: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
 }
 
 #[derive(Clone)]
@@ -140,6 +142,12 @@ pub struct HeadlessCanvasHandle {
 impl HeadlessCanvasHandle {
     pub fn presents(&self) -> u64 {
         self.shared.presents.load(Ordering::Acquire)
+    }
+
+    pub fn set_drawable(&self, target: Option<DrawableTarget>) {
+        *self.shared.drawable.lock().unwrap() = target;
+        let wake = self.shared.wake.lock().unwrap().clone().filter(|_| target.is_some());
+        if let Some(wake) = wake { wake(); }
     }
 
     pub fn last_extent(&self) -> [u32; 2] {
@@ -182,6 +190,8 @@ impl HeadlessCanvasParent {
             last_frame: Mutex::new(None),
             recording: std::sync::atomic::AtomicBool::new(false),
             recorded: Mutex::new(Vec::new()),
+            drawable: Mutex::new(Some(DrawableTarget::default())),
+            wake: Mutex::new(None),
         });
         (
             Arc::new(Self {
@@ -291,6 +301,14 @@ impl CanvasSurface for HeadlessCanvasSurface {
                 self.presenting.insert(self.shared.driver.request_canvas_feedback(), entry);
             }
         }
+    }
+
+    fn drawable_target(&self) -> Option<DrawableTarget> {
+        *self.shared.drawable.lock().unwrap()
+    }
+
+    fn set_wake(&mut self, wake: Arc<dyn Fn() + Send + Sync>) {
+        *self.shared.wake.lock().unwrap() = Some(wake);
     }
 
     fn compositor_gpu(&mut self) -> Result<Option<String>, String> {
