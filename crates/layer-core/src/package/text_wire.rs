@@ -345,6 +345,9 @@ pub fn decode_step_op(data: &[u8]) -> CheckResult<StepOp> {
         }
         _ => return Err(CheckError::picture(11, "unsupported step opcode")),
     };
+    if crate::authored::vector::map::PlaneMap::new(&op).is_none() {
+        return Err(CheckError::picture(27, "step map exceeds numerical support"));
+    }
     Ok(op)
 }
 

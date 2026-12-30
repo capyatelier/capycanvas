@@ -1288,3 +1288,58 @@ fn waiting_result_matches_only_the_exact_pending_form() {
         assert!(!decode(&encode_result(&res)).waits(), "{name} disqualifies waiting");
     }
 }
+
+#[test]
+fn unbuildable_steps_lock_on_read_and_refuse_on_edit_while_folds_and_horizon_stay_valid() {
+    let story = Story::plain("A", FontDescriptor::new(vec![Arc::from("Sans")]), CharStyle::new(0), ParagraphStyle::default(), WritingMode::HorizontalTb).unwrap();
+    let frame = Frame::point();
+    let result = TextResult::waiting(TextRange::new(0, 1));
+    let (vo, tid) = VectorObject::default().with_text(&story, &frame, &result, &[], Affine64::default()).unwrap();
+    let quad = [[0., 0.], [100., 0.], [100., 100.], [0., 100.]];
+    let unit_grid_controls: Box<[[f64; 2]]> = (0..4).flat_map(|j| (0..4).map(move |i| [i as f64 * 10., j as f64 * 10.])).collect();
+    let split_grid_controls: Box<[[f64; 2]]> = (0..4).flat_map(|j| (0..7).map(move |i| [i as f64 * 10., j as f64 * 10.])).collect();
+
+    let unbuildable = [
+        ("thin-bend", StepOp::Bend { style: 1, vertical: false, bend: 0.5, hd: 0., vd: 0., rect: [0., 0., 1e-308, 100.] }),
+        ("overflow-bend", StepOp::Bend { style: 1, vertical: false, bend: 0.5, hd: 0., vd: 0., rect: [f64::MAX, 0., f64::MAX, 100.] }),
+        ("thin-perspective", StepOp::Perspective { rect: [0., 0., 1e-308, 100.], corners: quad }),
+        ("overflow-perspective", StepOp::Perspective { rect: [f64::MAX, 0., f64::MAX, 100.], corners: quad }),
+        ("overflow-grid", StepOp::Grid { rect: [f64::MAX, 0., f64::MAX, 100.], u: Box::from([0., 1.]), v: Box::from([0., 1.]), controls: unit_grid_controls.clone() }),
+        ("thin-split-grid", StepOp::Grid { rect: [0., 0., 1e-308, 100.], u: Box::from([0., 0.5, 1.]), v: Box::from([0., 1.]), controls: split_grid_controls }),
+    ];
+    for (name, op) in unbuildable {
+        let err = decode_step_op(&encode_step_op(&op)).unwrap_err();
+        assert_eq!((err.outcome, err.rule), (CheckOutcome::Picture, 27), "{name} decode outcome");
+        let steps = Arc::new(StepList::new(vec![
+            StepEntry::Map { op: Arc::new(op.clone()), unknown: None },
+            StepEntry::Contents { unknown: None },
+        ]));
+        assert!(vo.set_item_steps(tid, Some(steps.clone())).is_err(), "{name} edit must be refused");
+        let mut item = vo.text_item(tid).unwrap().clone();
+        item.steps = Some(steps);
+        let chunk_bytes = vector_records::encode_chunk(&VectorObject::from_records(vec![Record::Text(Box::new(item))]).chunks()[0]);
+        assert!(
+            matches!(vector_records::decode_chunk(&chunk_bytes, 3, &mut Reading::slots(2)), Err(super::values::DecodeError::Unsupported(_))),
+            "{name} chunk read must lock layer as Picture/Unsupported",
+        );
+    }
+
+    let fold_controls: Box<[[f64; 2]]> = (0..4).flat_map(|j| {
+        [0., 100. / 3., 200. / 3., 100., 200. / 3., 100. / 3., 0.].into_iter().map(move |x| [x, 100. * j as f64 / 3.])
+    }).collect();
+    let zero_deriv_controls: Box<[[f64; 2]]> = vec![[50., 50.]; 16].into();
+    let legal = [
+        ("normal-bend", StepOp::Bend { style: 1, vertical: false, bend: 0.5, hd: 0., vd: 0., rect: [0., 0., 100., 20.] }),
+        ("folded-grid", StepOp::Grid { rect: [0., 0., 100., 100.], u: Box::from([0., 0.5, 1.]), v: Box::from([0., 1.]), controls: fold_controls }),
+        ("zero-deriv-grid", StepOp::Grid { rect: [0., 0., 100., 100.], u: Box::from([0., 1.]), v: Box::from([0., 1.]), controls: zero_deriv_controls }),
+        ("horizon-perspective", StepOp::Perspective { rect: [0., 0., 50., 100.], corners: [[0., 0.], [100., 0.], [100., 200.], [0., 100.]] }),
+    ];
+    for (name, op) in legal {
+        assert_eq!(decode_step_op(&encode_step_op(&op)).unwrap_or_else(|e| panic!("{name} decodes: {e:?}")), op);
+        let steps = Arc::new(StepList::new(vec![
+            StepEntry::Map { op: Arc::new(op), unknown: None },
+            StepEntry::Contents { unknown: None },
+        ]));
+        assert!(vo.set_item_steps(tid, Some(steps)).is_ok(), "{name} edit stays legal");
+    }
+}

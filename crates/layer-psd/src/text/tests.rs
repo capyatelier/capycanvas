@@ -485,6 +485,23 @@ fn a_bend_keeps_the_area_photoshop_measured() {
 }
 
 #[test]
+fn a_warp_beyond_numerical_support_is_dropped_and_the_psd_still_opens() {
+    let text = TypeText {
+        shape: TypeShape::Point,
+        bounds: [0.0, -90.52734375, 1e-308, 21.19140625],
+        warp: Some(TypeWarp { style: 0, vertical: false, bend: -1.0, horizontal: 0.0, perspective: 0.0 }),
+        ..words("H")
+    };
+    let outcome = opened(&text);
+    let item = text_item(&outcome.document.artwork);
+    assert!(item.steps.is_none(), "unsupported warp step must be dropped");
+    assert!(!item.media.is_empty(), "Photoshop pixel image must be kept");
+    let (story, _, result) = editable(item);
+    assert_eq!(&*story.text, "H");
+    assert_eq!(result.playback.mode(), ResultMode::SourcePixels);
+}
+
+#[test]
 fn every_preset_bend_survives_both_ways() {
     for style in 0..WARP_STYLES.len() {
         let mut text = words("Bend");

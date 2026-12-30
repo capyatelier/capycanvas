@@ -161,7 +161,20 @@ pub struct MapMesh { pub columns: Vec<f64>, pub rows: Vec<f64>, pub positions: V
 
 struct Span { patch: usize, range: [f64; 2], source: [f64; 2] }
 
+fn rect_ok([x, y, w, h]: [f64; 4]) -> bool {
+    x.is_finite() && y.is_finite() && w > 0. && h > 0. && (x + w).is_finite() && (y + h).is_finite()
+}
+
 impl Patches {
+    fn new(rect: [f64; 4], breaks: [Box<[f64]>; 2], controls: Box<[Point]>) -> Option<Self> {
+        if !rect_ok(rect) { return None; }
+        if breaks[0].len() < 2 || breaks[1].len() < 2 || controls.len() != (3 * breaks[0].len() - 2) * (3 * breaks[1].len() - 2) { return None; }
+        if controls.iter().flatten().any(|v| !v.is_finite()) { return None; }
+        for axis in 0..2 {
+            if breaks[axis].windows(2).any(|b| !((b[1] - b[0]) * rect[axis + 2]).recip().is_finite()) { return None; }
+        }
+        Some(Self { rect, breaks, controls })
+    }
     fn cells(&self, axis: usize) -> usize { self.breaks[axis].len() - 1 }
     fn net(&self, [i, j]: [usize; 2]) -> Net {
         let stride = 3 * self.cells(0) + 1;
@@ -288,7 +301,7 @@ fn is_simple(outline: &[Point]) -> bool {
 pub struct Homography { pub matrix: [f64; 9], pub least: f64 }
 impl Homography {
     pub fn new([x, y, w, h]: [f64; 4], corners: [Point; 4]) -> Option<Self> {
-        if !(w > 0. && h > 0.) || (0..4).any(|i| cross(sub(corners[(i + 1) % 4], corners[i]), sub(corners[(i + 2) % 4], corners[(i + 1) % 4])) <= 0.) { return None; }
+        if !rect_ok([x, y, w, h]) || (0..4).any(|i| cross(sub(corners[(i + 1) % 4], corners[i]), sub(corners[(i + 2) % 4], corners[(i + 1) % 4])) <= 0.) { return None; }
         let [p0, p1, p2, p3] = corners;
         let (d1, d2, d3) = (sub(p1, p2), sub(p3, p2), sub(add(p0, p2), add(p1, p3)));
         let whole = cross(d1, d2);
@@ -302,8 +315,10 @@ impl Homography {
         };
         let ([a, b, c], [d, e, f]) = (across(0), across(1));
         let map = Self { matrix: [a, b, c, d, e, f, g, k, start], least: 0. };
-        let least = [[x, y], [x + w, y], [x + w, y + h], [x, y + h]].iter().map(|p| map.weight(*p)).fold(f64::INFINITY, f64::min);
-        (map.matrix.iter().all(|v| v.is_finite()) && least > 0.).then_some(Self { least: least / HORIZON, ..map })
+        let weights = [[x, y], [x + w, y], [x + w, y + h], [x, y + h]].map(|p| map.weight(p));
+        let least = weights.into_iter().fold(f64::INFINITY, f64::min);
+        (map.matrix.iter().all(|v| v.is_finite()) && weights.iter().all(|wt| wt.is_finite() && *wt > 0.) && least / HORIZON > 0.)
+            .then_some(Self { least: least / HORIZON, ..map })
     }
     pub fn weight(&self, [x, y]: Point) -> f64 { let [.., g, h, i] = self.matrix; g * x + h * y + i }
     fn project(&self, [x, y]: Point) -> Point {
@@ -346,14 +361,10 @@ impl PlaneMap {
                 let [x, y, w, h] = *rect;
                 let net = bend_net(*style, *vertical, *bend, [*hd, *vd], h / w)?;
                 let controls: Box<[Point]> = net.iter().flatten().map(|[u, v]| [x + u * w, y + v * h]).collect();
-                if controls.iter().flatten().any(|v| !v.is_finite()) { return None; }
-                Self::Patches(Patches { rect: *rect, breaks: [[0., 1.].into(), [0., 1.].into()], controls })
+                Self::Patches(Patches::new(*rect, [[0., 1.].into(), [0., 1.].into()], controls)?)
             }
             StepOp::Perspective { rect, corners } => Self::Perspective(Homography::new(*rect, *corners)?),
-            StepOp::Grid { rect, u, v, controls } => {
-                if u.len() < 2 || v.len() < 2 || controls.len() != (3 * u.len() - 2) * (3 * v.len() - 2) { return None; }
-                Self::Patches(Patches { rect: *rect, breaks: [u.clone(), v.clone()], controls: controls.clone() })
-            }
+            StepOp::Grid { rect, u, v, controls } => Self::Patches(Patches::new(*rect, [u.clone(), v.clone()], controls.clone())?),
         })
     }
 

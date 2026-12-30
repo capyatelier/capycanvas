@@ -16,7 +16,7 @@ use layer_core::{
         text_edits::is_combining_mark,
         vector::{
             Anchor, AnchorKind, Cap, Fill, FillRule, ItemId, Join, Paint, PaintEntry, PathGeometry,
-            Record, Slot, Stroke, Style, Subpath, VectorObject,
+            Record, Slot, Stroke, Style, Subpath, VectorObject, map::PlaneMap,
         },
     },
     color::RgbColor,
@@ -410,6 +410,7 @@ fn bend(text: &TypeText, origin: [f64; 2]) -> Option<Arc<StepList>> {
         vd: warp.perspective,
         rect: [left - origin[0], top - origin[1], extent(left, right), extent(top, bottom)],
     };
+    PlaneMap::new(&op)?;
     Some(Arc::new(StepList::new(vec![
         StepEntry::Map { op: Arc::new(op), unknown: None },
         StepEntry::Contents { unknown: None },
