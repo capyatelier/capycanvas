@@ -1061,16 +1061,16 @@ impl<R: CanvasRenderer> UiSession<R> {
                         }
                         items.extend([
                             PlanItem::Divider,
-                            PlanItem::Command(CommandId::DuplicateVectorPaths),
                             PlanItem::Command(CommandId::ClearSelected),
+                            PlanItem::Command(CommandId::DuplicateVectorPaths),
                         ]);
                     } else {
                         items.extend([
                             PlanItem::Command(CommandId::EditPoints),
                             PlanItem::Divider,
                             PlanItem::Command(CommandId::TransformFlipHorizontal),
-                            PlanItem::Command(CommandId::DuplicateVectorPaths),
                             PlanItem::Command(CommandId::ClearSelected),
+                            PlanItem::Command(CommandId::DuplicateVectorPaths),
                         ]);
                     }
                 }
@@ -1399,7 +1399,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                     sections.insert(0, balloon_items);
                 }
                 if self.selected_single_balloon().is_some() {
-                    sections.insert(1, [CommandId::DuplicateVectorPaths, CommandId::ClearSelected].iter().map(item).collect());
+                    sections.insert(1, [CommandId::ClearSelected, CommandId::DuplicateVectorPaths].iter().map(item).collect());
                 }
                 if self.selected_text().is_some() {
                     sections.insert(0, [CommandId::TextOnPath].iter().map(item).collect());

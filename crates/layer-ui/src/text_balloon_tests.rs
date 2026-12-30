@@ -407,6 +407,7 @@ fn balloon_selected_bar_shows_approved_controls_and_runs_edit_tail_fit_margin_an
 
     let more = s.canvas_bar_menu(bar.context, bar.items.len()).expect("more menu");
     let more_labels: Vec<String> = more.sections.iter().flatten().map(|i| i.label.clone()).collect();
+    assert!(more_labels.windows(2).any(|pair| pair == ["Delete", "Duplicate paths"]), "{more_labels:?}");
     assert!(more_labels.contains(&"Flow Around".to_owned()));
     assert!(more_labels.contains(&"Link Balloons".to_owned()));
     assert!(more_labels.contains(&"Crop at Panel".to_owned()));

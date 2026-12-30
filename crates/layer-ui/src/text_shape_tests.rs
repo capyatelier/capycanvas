@@ -630,6 +630,8 @@ fn a_picked_text_is_not_called_a_path() {
     assert!(text_words.iter().any(|word| word == "Duplicate"), "{text_words:?}");
     assert_eq!(about_paths(&text_words), Vec::<String>::new());
     assert_eq!(s.command(CommandId::DuplicateVectorPaths).label.as_ref(), "Duplicate");
+    let commands: Vec<_> = s.state.canvas_bar.iter().flat_map(|bar| &bar.items).filter_map(|item| match &item.option { ToolOption::Action { state, .. } => Some(state.id), _ => None }).collect();
+    assert!(commands.ends_with(&[CommandId::ClearSelected, CommandId::DuplicateVectorPaths]), "{commands:?}");
     assert_eq!(ToolVariant::Command { command: CommandId::Move }.label_in(&s.state), "Object");
 
     let (mut s, _) = shaky_line_session();

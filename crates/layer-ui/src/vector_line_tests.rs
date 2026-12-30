@@ -3857,7 +3857,7 @@ fn vector_canvas_bars_cover_selected_paths_and_points() {
         ToolOption::Action { state, .. } => Some(state.id),
         _ => None,
     }).collect();
-    assert_eq!(cmds, [CommandId::EditPoints, CommandId::TransformFlipHorizontal, CommandId::DuplicateVectorPaths, CommandId::ClearSelected]);
+    assert_eq!(cmds, [CommandId::EditPoints, CommandId::TransformFlipHorizontal, CommandId::ClearSelected, CommandId::DuplicateVectorPaths]);
 
     let more = s.canvas_bar_menu(bar.context, bar.items.len()).unwrap();
     let flat_items: Vec<_> = more.sections.iter().flatten().flat_map(|item| {
