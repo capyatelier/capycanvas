@@ -437,8 +437,8 @@ fn shapes_of(part: &Part, on_main: bool) -> Vec<RuleShape> {
     shapes.into_iter().map(|(_, shape)| shape).collect()
 }
 
-pub fn pressure_curves(recipe: &Recipe) -> impl Iterator<Item = (ResponseChannel, Vec<[f32; 2]>)> {
-    recipe.main.curves.iter().filter_map(|(id, points)| {
+pub fn pressure_curves(part: &Part) -> impl Iterator<Item = (ResponseChannel, Vec<[f32; 2]>)> {
+    part.curves.iter().filter_map(|(id, points)| {
         let curve = CURVES.iter().find(|curve| curve.id == *id)?;
         Some((curve.channel, in_32_bits(points)))
     })

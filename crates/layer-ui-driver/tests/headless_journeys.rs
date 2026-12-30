@@ -5074,7 +5074,9 @@ fn second_tip_block_offers_its_modes_and_paints_in_light_and_dark() {
         let folds = view.more.iter().map(|more| (&*more.label, &*more.tooltip)).collect::<Vec<_>>();
         assert_eq!(folds, [
             ("Texture", "Apply texture to, Texture mode, Texture strength, Fill gaps, Interior streaks, Edge softness, Drier edges, Paper tooth, Texture width, Texture length, Texture scale, Contrast"),
-            ("More on the round tip (18)", "Overlap, Angle follows, Stroke direction, Pen tilt, Pen twist, Extra size, Scatter along, Size variation, Spacing variation, Tip angle, Roundness, Density, Tilt gradation, Density variation, Scatter bias, Radial spray, Flip horizontal, Flip vertical"),
+            ("More on Blending (4)", "Overlap, Opacity, Opacity variation, Threshold"),
+            ("More on Taper (1)", "Taper type"),
+            ("More on the round tip (21)", "Angle follows, Stroke direction, Pen tilt, Pen twist, Extra size, Scatter along, Size variation, Spacing variation, Tip angle, Roundness, Density, Tilt gradation, Spray while still, Fall off, Anti-aliasing, Squash direction, Density variation, Scatter bias, Radial spray, Flip horizontal, Flip vertical"),
         ]);
         assert!(view.well(TipTarget::Second).is_some_and(|well| well.shape == layer_ui::BrushTipShape::Round), "{theme:?}: Mask starts with a round second tip");
         let body = [view.bounds.x + view.bounds.width * 0.75, view.bounds.y + view.bounds.height * 0.75];

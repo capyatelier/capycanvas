@@ -1,23 +1,33 @@
 use crate::tool_settings::{self, words};
-use crate::{BrushCurveKey, Localizer, PenInput, UiLanguage};
-use layer_core::recipe::{self, Effect, Engine, How, Input, Part, Picture, Recipe, Response, Rule, Shape, Texture, Tip, TipImage, Tool, table::{self, Kind, Setting, Value}};
+use crate::{BrushCurveKey, Localizer, PenInput, TipTarget, UiLanguage};
+use layer_core::recipe::{self, Effect, Engine, How, Input, Join, Part, Picture, Recipe, Response, Rule, Second, Shape, Texture, Tip, TipImage, Tool, table::{self, Kind, Setting, Value}};
 use layer_core::{AssetId, BrushSnapshot, DefaultBrushPreset as Preset};
 use std::collections::{BTreeMap, BTreeSet};
 
 const PICTURE: &str = "a picture";
 const RAMP: [[f64; 2]; 3] = [[0.0, 0.1], [0.4, 0.7], [1.0, 0.9]];
 const SIZES: [f64; 2] = [0.5, 10_000.0];
+type Amount = fn(&mut Second) -> &mut f64;
 
-fn plain(engine: Engine, shape: Shape) -> Recipe {
+fn plain(engine: Engine, shape: Shape, tip: TipTarget) -> Recipe {
+    let tool = match engine { Engine::Blend | Engine::Filter => Tool::Blend, Engine::Liquify => Tool::Liquify, Engine::Retouch => Tool::Clone, _ => Tool::Brush };
+    let second = (tip == TipTarget::Second).then(|| Second { part: Part { id: "second".into(), ..plain_part(engine, shape) }, combine: Join::Multiply, strength: 0.5, size_ratio: 2.0, size_offset_px: 3.0 });
+    let main = plain_part(engine, if second.is_some() { Shape::Round } else { shape });
+    Recipe { id: "plain".into(), name: "Plain".into(), tool, main, second, second_color: None, controls: Vec::new(), info: Default::default(), extra: Default::default(), source: None }
+}
+
+fn part(recipe: &mut Recipe, tip: TipTarget) -> &mut Part {
+    match tip { TipTarget::Primary => &mut recipe.main, TipTarget::Second => &mut recipe.second.as_mut().unwrap().part }
+}
+
+fn plain_part(engine: Engine, shape: Shape) -> Part {
     let size = |by| Rule { id: "size".into(), target: "size", how: How::Multiply, when: BTreeMap::new(), scale: None,
         effect: Effect::Driven(Response { by, range: Response::FULL, curve: None }, [0.5, 1.0]) };
     let rules = matches!(engine, Engine::Stamp | Engine::Ink | Engine::DryMedia).then(|| size(Input::Pressure)).into_iter().collect();
     let image = || TipImage { id: "image".into(), image: PICTURE.into(), color: None, when: BTreeMap::new(), weight: None, rules: Vec::new() };
     let tip = Tip { shape, order: None, images: (shape == Shape::Images).then(image).into_iter().collect(), second_color: None };
     let texture = engine.textured().then(|| Texture { id: "texture".into(), picture: Picture::Image(PICTURE.into()), color: None });
-    let main = Part { id: "main".into(), engine, settings: BTreeMap::new(), procreate: BTreeMap::new(), curves: BTreeMap::new(), tip, texture, rules };
-    let tool = match engine { Engine::Blend | Engine::Filter => Tool::Blend, Engine::Liquify => Tool::Liquify, Engine::Retouch => Tool::Clone, _ => Tool::Brush };
-    Recipe { id: "plain".into(), name: "Plain".into(), tool, main, second: None, second_color: None, controls: Vec::new(), info: Default::default(), extra: Default::default(), source: None }
+    Part { id: "main".into(), engine, settings: BTreeMap::new(), procreate: BTreeMap::new(), curves: BTreeMap::new(), tip, texture, rules }
 }
 
 fn preset(engine: Engine) -> u32 {
@@ -45,8 +55,8 @@ fn controls(preset: u32, brush: &BrushSnapshot) -> BTreeSet<&'static str> {
     let part = |id: &&'static str| numbers.contains(id) || tool_settings::choice(id).is_some_and(|choice| choice.applies(brush));
     numbers.iter().copied().filter(offered)
         .flat_map(|id| PenInput::ALL.into_iter().filter_map(move |input| tool_settings::response(brush, id, input))
-            .chain(words::pen_parts(brush, id).flat_map(words::PenWords::parts).filter(part)).chain([id]))
-        .chain(choices.filter(|id| offered(id) || words::is_style(id))).chain([tool_settings::TAPER, tool_settings::COLOR_MIXING]).collect()
+            .chain(words::pen_parts(brush, id).flat_map(words::PenPart::parts).filter(part)).chain([id]))
+        .chain(choices.filter(|id| offered(id) || words::is_style(id))).chain([tool_settings::COLOR_MIXING]).collect()
 }
 
 fn rebuilt(preset: u32, target: &BrushSnapshot, curves: &Recipe, mut brush: BrushSnapshot) -> BrushSnapshot {
@@ -60,10 +70,14 @@ fn rebuilt(preset: u32, target: &BrushSnapshot, curves: &Recipe, mut brush: Brus
         }
         if edits.is_empty() { break; }
     }
-    let shown: BTreeSet<_> = controls(preset, &brush).into_iter().flat_map(|id| words::pen_parts(&brush, id).filter_map(|words| words.curve))
-        .chain([layer_core::ResponseChannel::PressureOverall]).collect();
-    for (channel, points) in recipe::pressure_curves(curves).filter(|(channel, _)| shown.contains(channel)) {
-        crate::tools::preview_curve_edit(&mut brush, BrushCurveKey::from_response_channel(channel), &points);
+    let tips = [(TipTarget::Primary, Some(&curves.main)), (TipTarget::Second, curves.second.as_ref().map(|second| &second.part))];
+    let shown: BTreeSet<_> = controls(preset, &brush).into_iter().flat_map(|id| words::pen_parts(&brush, id).filter_map(words::PenPart::curve))
+        .chain(tips.iter().filter_map(|(tip, _)| BrushCurveKey::of_channel(*tip, layer_core::ResponseChannel::PressureOverall))).collect();
+    for (tip, part) in tips {
+        for (channel, points) in part.into_iter().flat_map(recipe::pressure_curves) {
+            let Some(key) = BrushCurveKey::of_channel(tip, channel).filter(|key| shown.contains(key)) else { continue };
+            crate::tools::preview_curve_edit(&mut brush, key, &points);
+        }
     }
     brush
 }
@@ -84,19 +98,23 @@ fn values(engine: Engine, setting: &Setting) -> Vec<Value> {
     }
 }
 
-fn differences(engine: Engine, say: impl Fn(&mut Part)) -> Option<String> {
+fn differences(engine: Engine, tip: TipTarget, say: impl Fn(&mut Recipe)) -> Option<String> {
     let mut first = None;
     for &shape in engine.shapes() {
-        let plain = plain(engine, shape);
+        let plain = plain(engine, shape, tip);
         let mut recipe = plain.clone();
-        say(&mut recipe.main);
+        say(&mut recipe);
         let target = compiled(&recipe);
         let built = rebuilt(preset(engine), &target, &recipe, compiled(&plain));
-        let words = |brush| recipe::from_snapshot(brush, "", "", recipe.tool, &|asset| asset.0.to_string()).recipe.main;
-        let (wanted, built) = (words(&target), words(&built));
-        let told = |part: &Part| format!("{:?} {:?} {:?} {:?}", part.settings, part.procreate, part.curves, part.rules);
-        if wanted == built { return None; }
-        first.get_or_insert_with(|| format!("wants {}, gets {}", told(&wanted), told(&built)));
+        let words = |brush| recipe::from_snapshot(brush, "", "", recipe.tool, &|asset| asset.0.to_string()).recipe;
+        let (mut wanted, mut built) = (words(&target), words(&built));
+        if (&wanted.main, &wanted.second) == (&built.main, &built.second) { return None; }
+        let told = |recipe: &mut Recipe| {
+            let joined = recipe.second.as_ref().map(|second| (second.combine, second.strength, second.size_ratio, second.size_offset_px));
+            let part = part(recipe, tip);
+            format!("{:?} {:?} {:?} {:?} {joined:?}", part.settings, part.procreate, part.curves, part.rules)
+        };
+        first.get_or_insert_with(|| format!("wants {}, gets {}", told(&mut wanted), told(&mut built)));
     }
     first
 }
@@ -104,23 +122,37 @@ fn differences(engine: Engine, say: impl Fn(&mut Part)) -> Option<String> {
 #[test]
 fn every_word_of_a_brush_file_can_be_set_in_the_editor() {
     let mut wrong = Vec::new();
-    for &engine in Engine::ALL {
+    let mut check = |name: String, reason: Option<&str>, missing: Option<String>| match (missing, reason) {
+        (Some(difference), None) => wrong.push(format!("{name}: {difference}")),
+        (None, Some(reason)) => wrong.push(format!("{name}: has a control, but the table says \"{reason}\"")),
+        _ => {}
+    };
+    let engines = Engine::ALL.iter().map(|&engine| (engine, TipTarget::Primary)).chain([(Engine::Stamp, TipTarget::Second), (Engine::Procreate, TipTarget::Second)]);
+    for (engine, tip) in engines {
+        let on_tip = |main_only: Option<table::MainOnly>| tip == TipTarget::Primary || main_only.is_none();
         let shared = table::settings().filter_map(|setting| setting.on(engine)).map(|setting| (false, setting));
         let own = table::procreate_settings().filter(|_| engine == Engine::Procreate).map(|setting| (true, *setting));
-        for (own, setting) in shared.chain(own) {
-            let missing = values(engine, &setting).into_iter().find_map(|value| differences(engine, |part| {
+        for (own, setting) in shared.chain(own).filter(|(_, setting)| on_tip(setting.main_only)) {
+            let missing = values(engine, &setting).into_iter().find_map(|value| differences(engine, tip, |recipe| {
+                let part = part(recipe, tip);
                 if own { &mut part.procreate } else { &mut part.settings }.insert(setting.id, value);
             }));
-            match (missing, setting.no_control_on(engine)) {
-                (Some(difference), None) => wrong.push(format!("{} {}: {difference}", engine.id(), setting.id)),
-                (None, Some(reason)) => wrong.push(format!("{} {}: has a control, but the table says \"{reason}\"", engine.id(), setting.id)),
-                _ => {}
-            }
+            check(format!("{tip:?} {} {}", engine.id(), setting.id), setting.no_control_on(engine), missing);
         }
-    }
-    for curve in table::CURVES {
-        let missing = differences(Engine::Procreate, |part| { part.curves.insert(curve.id, RAMP.into()); });
-        wrong.extend(missing.map(|difference| format!("curve {}: {difference}", curve.id)));
+        for curve in table::CURVES.iter().filter(|curve| engine == Engine::Procreate && on_tip(curve.main_only)) {
+            check(format!("{tip:?} curve {}", curve.id), None, differences(engine, tip, |recipe| { part(recipe, tip).curves.insert(curve.id, RAMP.into()); }));
+        }
+        if tip == TipTarget::Primary { continue; }
+        for join in Join::ALL {
+            check(format!("{} join {join:?}", engine.id()), None, differences(engine, tip, |recipe| recipe.second.as_mut().unwrap().combine = *join));
+        }
+        let amounts: [(_, Amount); 3] = [(&table::JOIN_STRENGTH, |second| &mut second.strength), (&table::SIZE_RATIO, |second| &mut second.size_ratio),
+            (&table::SIZE_OFFSET, |second| &mut second.size_offset_px)];
+        for (setting, amount) in amounts {
+            let missing = [setting.min, (setting.min + setting.max) * 0.5, setting.max].into_iter()
+                .find_map(|value| differences(engine, tip, |recipe| *amount(recipe.second.as_mut().unwrap()) = value));
+            check(format!("{} {}", engine.id(), setting.id), None, missing);
+        }
     }
     assert!(wrong.is_empty(), "{} words:\n{}", wrong.len(), wrong.join("\n"));
 }

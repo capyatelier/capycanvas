@@ -258,7 +258,9 @@ pub(crate) fn in_style(base: u32, brush: BrushSnapshot, procreate: bool) -> Brus
 }
 
 pub(crate) fn saved_curves(recipe: &Recipe) -> CurveOverrides {
-    let mut curves: CurveOverrides = pressure_curves(recipe).map(|(channel, points)| (BrushCurveKey::from_response_channel(channel), CurveChoice::Points(points))).collect();
+    let parts = [(TipTarget::Primary, Some(&recipe.main)), (TipTarget::Second, recipe.second.as_ref().map(|second| &second.part))];
+    let mut curves: CurveOverrides = parts.into_iter().filter_map(|(tip, part)| Some((tip, part?)))
+        .flat_map(|(tip, part)| pressure_curves(part).filter_map(move |(channel, points)| Some((BrushCurveKey::of_channel(tip, channel)?, CurveChoice::Points(points))))).collect();
     let (rules, second): (Vec<_>, Vec<_>) = rule_shapes(recipe).into_iter().partition(|rule| rule.on_main);
     curves.extend(second.into_iter().filter(|rule| rule.drawn).filter_map(|rule| {
         let key = dynamic_for(TipTarget::Second, rule.target, rule.sensor, rule.place)?;
@@ -381,7 +383,7 @@ impl OwnBrush {
         let first = start(&[&own]);
         own.brush_type = own.brush_type.filter(|_| BrushType::of(&first).is_some());
         ToolMemory::retain_settings(base, typed(first, own.brush_type), own.brush_type.is_some(), own.texture.as_ref(), None, &mut own.settings);
-        let natural = own.settings.get("curve_evaluator") == Some(&1.0);
+        let natural = words::natural_in(&own.settings, [false; 2]);
         own.curves.retain(|key, choice| valid_curve_choice(*key, choice, false, natural));
         let options = self.options.as_ref().filter(|options| options.validate().is_ok());
 

@@ -258,7 +258,7 @@ pub struct PressureCurve {
     pub id: &'static str,
     pub main_only: Option<MainOnly>,
     pub shapes: &'static str,
-    pub(super) channel: Channel,
+    pub channel: Channel,
 }
 
 const fn curve(id: &'static str, channel: Channel, main_only: Option<MainOnly>, shapes: &'static str) -> PressureCurve {

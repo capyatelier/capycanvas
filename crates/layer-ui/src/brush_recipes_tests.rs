@@ -195,9 +195,10 @@ fn a_second_brush_holds_every_value_a_second_tip_could_have() {
         let controls = crate::tool_settings::controls(DefaultBrushPreset::Paintbrush as u32, &brush, &Localizer::shared(UiLanguage::English));
         let controls: Vec<_> = controls.into_iter().filter(|control| control.id.starts_with("second_") && control.id != "second_mode").collect();
         assert!(controls.len() > 8);
-        for end in [|control: &crate::ToolSetting| control.numeric.min, |control: &crate::ToolSetting| control.numeric.max] {
+        let ends = |control: &crate::ToolSetting| if control.id == "second_angle" { [control.numeric.soft_min, control.numeric.soft_max] } else { [control.numeric.min, control.numeric.max] };
+        for end in [0, 1] {
             let settings = &mut tools.brushes.get_mut(&OWN).unwrap().settings;
-            settings.extend(controls.iter().map(|control| (control.id.to_owned(), end(control) as f32)));
+            settings.extend(controls.iter().map(|control| (control.id.to_owned(), ends(control)[end] as f32)));
             settings.insert("second_strength".into(), 0.5);
             let brush = beta(&tools).unwrap().second_brush.unwrap();
             let recipe = converted(&tools).unwrap().recipe;

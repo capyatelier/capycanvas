@@ -135,6 +135,10 @@ pub(crate) fn style_chosen(values: &BTreeMap<String, f32>, brush: &BrushSnapshot
     (all && brush.is_stamp() && recipe::is_procreate(brush) != chosen).then_some(chosen)
 }
 
+pub(crate) fn natural_in(values: &BTreeMap<String, f32>, saved: [bool; 2]) -> [bool; 2] {
+    values.get("curve_evaluator").map_or(saved, |value| [*value == 1.0; 2])
+}
+
 const RULED_IN_BOTH: [BrushTarget; 3] = [BrushTarget::Pull, BrushTarget::Hardness, BrushTarget::Deposit];
 
 fn same_amount(target: BrushTarget, sensor: BrushSensor) -> bool {
@@ -160,28 +164,57 @@ pub(crate) fn offered_in(procreate: bool, id: &str, value: u8) -> bool {
 
 pub(crate) fn stays_in(procreate: bool, id: &str) -> bool {
     if let Some(entry) = dynamic(id) { return RULED_IN_BOTH.contains(&entry.target) || entry.place == 0 && same_amount(entry.target, entry.sensor); }
-    let own = SECOND_TIP_SETTINGS.iter().find(|(second, _)| *second == id).map_or(id, |(_, own)| own);
-    !is_style(id) && FACTS.get(own).is_none_or(|fact| if procreate { !fact.idle_on_procreate } else { !fact.word })
+    !is_style(id) && fact(id).is_none_or(|fact| if procreate { !fact.idle_on_procreate } else { !fact.word })
 }
 
 pub(super) fn choices() -> impl Iterator<Item = &'static (ChoiceSetting, MessageId)> { SWITCHES.iter().chain(MENUS).chain(PROCREATE_STYLE) }
 
-pub(crate) struct PenWords {
+struct PenWords {
     setting: &'static str,
-    pub group: Option<MessageId>,
-    pub input: PenInput,
-    pub amount: Option<&'static str>,
-    pub curve: Option<Curve>,
-    pub more: &'static [&'static str],
+    group: Option<MessageId>,
+    input: PenInput,
+    amount: Option<&'static str>,
+    curve: Option<Curve>,
+    more: &'static [&'static str],
 }
 
 impl PenWords {
-    pub fn heading(&self, localizer: &Localizer) -> Arc<str> {
-        let name = localizer.text(self.input.label());
-        self.group.map_or_else(|| name.clone(), |group| grouped(&localizer.text(group), &name, localizer))
-    }
-    pub fn parts(&self) -> impl Iterator<Item = &'static str> + use<> { self.amount.into_iter().chain(self.more.iter().copied()) }
+    fn parts(&self) -> impl Iterator<Item = &'static str> + use<> { self.amount.into_iter().chain(self.more.iter().copied()) }
     fn paints(&self, brush: &BrushSnapshot) -> bool { recipe::is_procreate(brush) || brush.options.is_some() && self.parts().any(|part| in_effect(part, brush)) }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct PenPart {
+    tip: crate::TipTarget,
+    words: &'static PenWords,
+}
+
+impl PenPart {
+    pub fn input(self) -> PenInput { self.words.input }
+    pub fn heading(self, localizer: &Localizer) -> Arc<str> {
+        let name = localizer.text(self.words.input.label());
+        self.words.group.map_or_else(|| name.clone(), |group| grouped(&localizer.text(group), &name, localizer))
+    }
+    pub fn curve(self) -> Option<crate::BrushCurveKey> { crate::BrushCurveKey::of_channel(self.tip, self.words.curve?) }
+    pub fn more(self) -> impl Iterator<Item = &'static str> { self.words.more.iter().filter_map(move |id| on_tip(self.tip, id)) }
+    pub fn parts(self) -> impl Iterator<Item = &'static str> { self.words.amount.and_then(|id| on_tip(self.tip, id)).into_iter().chain(self.more()) }
+    pub fn curve_blocked(self, brush: &BrushSnapshot) -> Option<Blocked> {
+        let (words, brush) = (self.words, part(brush, self.tip)?);
+        let through = words.curve.is_some_and(Curve::is_through) || words.group == Some(MessageId::BRUSH_SETTINGS_SECTION_COLOR);
+        if through { return (!answers_to(words, brush)).then(|| self.by_pen()).flatten(); }
+        (!varies(words.setting, brush)).then(|| above_least(words.setting)).flatten()
+    }
+    pub fn blocked(self, id: &str, brush: &BrushSnapshot) -> Option<Blocked> {
+        let (words, brush) = (self.words, part(brush, self.tip)?);
+        match tip_of(id).1 {
+            "roundness_upright" => None,
+            "twist_from_start" => (brush.shape.follow_twist <= 0.5).then_some(Blocked::Above(label("follow_twist")?, "50 %")),
+            id if id.ends_with(WITH_TILT) => (!varies(words.setting, brush)).then(|| above_least(words.setting)).flatten(),
+            id if words.amount == Some(id) => None,
+            _ => (!answers_to(words, brush)).then(|| self.by_pen()).flatten(),
+        }
+    }
+    fn by_pen(self) -> Option<Blocked> { Some(Blocked::ByPen(self.words.input, label(on_tip(self.tip, self.words.setting)?)?)) }
 }
 
 macro_rules! maybe {
@@ -271,7 +304,7 @@ pub(crate) fn grouped(group: &str, name: &str, localizer: &Localizer) -> Arc<str
 }
 
 pub(super) fn own_label(id: &str, name: &str, localizer: &Localizer) -> Option<Arc<str>> {
-    let groups = [("pen_taper_", MessageId::BRUSH_SETTINGS_TAPER_PEN), ("touch_taper_", MessageId::BRUSH_SETTINGS_TAPER_TOUCH)];
+    let (id, groups) = (tip_of(id).1, [("pen_taper_", MessageId::BRUSH_SETTINGS_TAPER_PEN), ("touch_taper_", MessageId::BRUSH_SETTINGS_TAPER_TOUCH)]);
     groups.into_iter().find(|(ends, _)| id.starts_with(ends)).map(|(_, group)| grouped(&localizer.text(group), name, localizer))
 }
 
@@ -292,27 +325,9 @@ fn varies(setting: &str, brush: &BrushSnapshot) -> bool {
     super::value(brush, setting).is_some_and(|value| value > least)
 }
 
-pub(crate) fn curve_blocked(words: &PenWords, brush: &BrushSnapshot) -> Option<Blocked> {
-    let through = words.curve.is_some_and(Curve::is_through) || words.group == Some(MessageId::BRUSH_SETTINGS_SECTION_COLOR);
-    if through { return (!answers_to(words, brush)).then(|| by_pen(words)).flatten(); }
-    (!varies(words.setting, brush)).then(|| above_least(words.setting)).flatten()
-}
-
 fn label(setting: &str) -> Option<MessageId> { super::definition(setting).map(|d| d.label) }
 
-fn by_pen(words: &PenWords) -> Option<Blocked> { Some(Blocked::ByPen(words.input, label(words.setting)?)) }
-
 fn above_least(setting: &str) -> Option<Blocked> { Some(Blocked::Above(label(setting)?, if setting == "count" { "1" } else { "0 %" })) }
-
-fn part_blocked(id: &str, words: &PenWords, brush: &BrushSnapshot) -> Option<Blocked> {
-    match id {
-        "roundness_upright" => None,
-        "twist_from_start" => (brush.shape.follow_twist <= 0.5).then_some(Blocked::Above(label("follow_twist")?, "50 %")),
-        id if id.ends_with(WITH_TILT) => (!varies(words.setting, brush)).then(|| above_least(words.setting)).flatten(),
-        id if words.amount == Some(id) => None,
-        _ => (!answers_to(words, brush)).then(|| by_pen(words)).flatten(),
-    }
-}
 
 const TILT_START: &str = "_tilt_start";
 const WITH_TILT: &str = "_with_tilt";
@@ -414,43 +429,49 @@ static FACTS: LazyLock<HashMap<&'static str, Fact>> = LazyLock::new(|| {
             },
         }
     };
-    every_id().map(|id| (id, fact(id))).collect()
+    every_id().filter(|id| own_setting(id).is_none()).map(|id| (id, fact(id))).collect()
 });
 
-pub(crate) fn part_of(id: &str) -> Option<&'static PenWords> { FACTS.get(id)?.part }
+fn fact(id: &str) -> Option<&'static Fact> { FACTS.get(tip_of(id).1) }
 
-pub(crate) fn is_style(id: &str) -> bool { FACTS.get(id).is_some_and(|fact| fact.style) }
+pub(crate) fn part_of(id: &str) -> Option<PenPart> { Some(PenPart { tip: tip_of(id).0, words: fact(id)?.part? }) }
 
-pub(crate) fn is_row(id: &str) -> bool { FACTS.get(id).is_none_or(|fact| fact.part.is_none() && !fact.style) }
+pub(crate) fn is_style(id: &str) -> bool { fact(id).is_some_and(|fact| fact.style) }
 
-pub(super) fn part_base(id: &str) -> Option<&'static str> { part_of(id).map(|words| words.setting) }
+pub(crate) fn is_row(id: &str) -> bool { fact(id).is_none_or(|fact| fact.part.is_none() && !fact.style) }
 
-pub(crate) fn parts_of(setting: &str) -> impl Iterator<Item = &'static PenWords> { FACTS.get(setting).into_iter().flat_map(|fact| fact.parts.iter().copied()) }
+pub(super) fn part_base(id: &str) -> Option<&'static str> { part_of(id).and_then(|part| on_tip(part.tip, part.words.setting)) }
 
-pub(crate) fn pen_parts(brush: &BrushSnapshot, setting: &str) -> impl Iterator<Item = &'static PenWords> {
-    parts_of(setting).filter(|words| words.paints(brush))
+pub(crate) fn parts_of(setting: &str) -> impl Iterator<Item = PenPart> + use<> {
+    let tip = tip_of(setting).0;
+    fact(setting).into_iter().flat_map(|fact| &fact.parts).map(move |&words| PenPart { tip, words })
+}
+
+pub(crate) fn pen_parts(brush: &BrushSnapshot, setting: &str) -> impl Iterator<Item = PenPart> {
+    parts_of(setting).filter(|part| super::part(brush, part.tip).is_some_and(|brush| part.words.paints(brush)))
 }
 
 pub(crate) fn amount_by(brush: &BrushSnapshot, setting: &str, input: PenInput) -> Option<&'static str> {
     static AMOUNTS: LazyLock<Vec<&PenWords>> = LazyLock::new(|| pen_words().filter(|words| words.amount.is_some()).collect());
-    AMOUNTS.iter().find(|words| words.input == input && (words.amount == Some(setting) || words.setting == setting && words.paints(brush)))?.amount
+    let ((tip, setting), brush) = (tip_of(setting), part(brush, tip_of(setting).0)?);
+    let words = AMOUNTS.iter().find(|words| words.input == input && (words.amount == Some(setting) || words.setting == setting && words.paints(brush)))?;
+    on_tip(tip, words.amount?)
 }
 
 pub(crate) fn curve_of(id: &'static str) -> Option<crate::BrushCurveKey> {
-    let Some(words) = part_of(id) else { return Some(crate::BrushCurveKey::Setting(id)) };
-    words.curve.map(crate::BrushCurveKey::from_response_channel)
+    part_of(id).map_or(Some(crate::BrushCurveKey::Setting(id)), PenPart::curve)
 }
 
 pub(crate) fn curve_by(id: &str) -> Option<(PenInput, crate::BrushCurveKey)> {
-    let own = part_of(id).and_then(|words| Some((words.input, curve_of(words.amount?)?)));
+    let own = part_of(id).and_then(|part| Some((part.input(), part.curve().filter(|_| part.words.amount.is_some())?)));
     own.or_else(|| dynamic(id).map(|entry| (PenInput::of(entry.sensor), crate::BrushCurveKey::Setting(entry.id))))
 }
 
 pub(crate) fn answers(brush: &BrushSnapshot, entry: &Dynamic) -> bool {
-    !recipe::is_procreate(brush) || FACTS.get(entry.id).is_none_or(|fact| !fact.idle_on_procreate)
+    !part(brush, entry.tip).is_some_and(recipe::is_procreate) || FACTS.get(entry.id).is_none_or(|fact| !fact.idle_on_procreate)
 }
 
-pub(crate) fn is_word(id: &str) -> bool { FACTS.get(id).is_some_and(|fact| fact.word) }
+pub(crate) fn is_word(id: &str) -> bool { fact(id).is_some_and(|fact| fact.word) }
 
 pub(super) fn plain(id: &str) -> Option<f32> { FACTS.get(id)?.plain }
 
@@ -510,7 +531,6 @@ fn set_on(brush: &BrushSnapshot) -> Vec<&'static str> {
 
 pub(super) fn blocked(id: &str, brush: &BrushSnapshot) -> Option<Blocked> {
     use Blocked::*;
-    if let Some(words) = part_of(id) { return part_blocked(id, words, brush); }
     let zero = |id: &str| value(brush, id) <= 0.0;
     let placement = |allowed: &[GrainPlacement], shown| brush.grain.as_ref().is_some_and(|grain| !allowed.contains(&grain.placement)).then_some(shown);
     let moving = || placement(&[GrainPlacement::Moving], Is(MessageId::BRUSH_SETTINGS_TEXTURE_APPLY, MessageId::BRUSH_SETTINGS_TEXTURE_MOVING));

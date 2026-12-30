@@ -316,8 +316,7 @@ fn validate_authored(
     options: Option<&layer_core::BrushOptions>,
 ) -> Result<layer_core::BrushSnapshot, String> {
     for (k, c) in colors { if k != "secondary_color" { return Err("Unknown brush color setting".into()); } c.validate_working_spaces()?; }
-    let natural = settings.get("curve_evaluator")
-        .map_or(baseline.curve_evaluator == layer_core::CurveEvaluator::NaturalTable, |&v| v == 1.0);
+    let natural = crate::tool_settings::words::natural_in(settings, crate::brush_settings::natural_parts(&baseline));
     if !curves.iter().all(|(&key, choice)| crate::brush_settings::valid_curve_choice(key, choice, saved_curves.is_some(), natural)) {
         return Err("Invalid brush curve points".into());
     }

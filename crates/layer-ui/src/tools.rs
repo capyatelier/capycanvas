@@ -1118,41 +1118,30 @@ pub(crate) fn merged_curves(saved: &crate::CurveOverrides, live: &crate::CurveOv
 }
 
 fn effective_curve_entries<'a>(
-    live: Option<&'a crate::CurveOverrides>, saved: Option<&'a crate::CurveOverrides>,
+    tip: crate::TipTarget, live: Option<&'a crate::CurveOverrides>, saved: Option<&'a crate::CurveOverrides>,
 ) -> impl Iterator<Item = (layer_core::ResponseChannel, &'a [[f32; 2]])> {
-    let from_live = live.into_iter().flat_map(BTreeMap::iter)
-        .filter_map(|(&k, c)| Some((k.response_channel()?, c.points()?)));
-    let from_saved = saved.into_iter().flat_map(BTreeMap::iter)
-        .filter(move |&(k, _)| !live.is_some_and(|l| l.contains_key(k)))
-        .filter_map(|(&k, c)| Some((k.response_channel()?, c.points()?)));
-    from_live.chain(from_saved)
+    let from_live = live.into_iter().flat_map(BTreeMap::iter);
+    let from_saved = saved.into_iter().flat_map(BTreeMap::iter).filter(move |&(k, _)| !live.is_some_and(|l| l.contains_key(k)));
+    from_live.chain(from_saved).filter_map(move |(&k, c)| Some((k.response_channel_on(tip)?, c.points()?)))
 }
 
-fn eval_brush_curve(
-    evaluator: layer_core::CurveEvaluator, table: Option<&layer_core::NaturalCurveTable>, points: &[[f32; 2]],
-) -> layer_core::BrushCurve {
-    match evaluator {
-        layer_core::CurveEvaluator::CapyResponse => crate::brush_settings::compile_brush_curve(points),
-        layer_core::CurveEvaluator::NaturalTable => {
-            let built = table.is_none().then(|| layer_core::NaturalCurveTable::from_knots(points));
-            let t = table.or(built.as_ref()).unwrap();
-            crate::brush_settings::sample_brush_curve(|x| t.sample(x))
-        }
-    }
+fn eval_brush_curve(natural: bool, table: Option<&layer_core::NaturalCurveTable>, points: &[[f32; 2]]) -> layer_core::BrushCurve {
+    if !natural { return crate::brush_settings::compile_brush_curve(points); }
+    let built = table.is_none().then(|| layer_core::NaturalCurveTable::from_knots(points));
+    let t = table.or(built.as_ref()).unwrap();
+    crate::brush_settings::sample_brush_curve(|x| t.sample(x))
 }
 
 pub(crate) fn preview_curve_edit(
     brush: &mut BrushSnapshot, key: crate::BrushCurveKey, points: &[[f32; 2]],
 ) -> layer_core::BrushCurve {
-    let table = if brush.curve_evaluator == layer_core::CurveEvaluator::NaturalTable
-        && let Some(ch) = key.response_channel()
-    {
-        brush.natural_curves = Some(layer_core::CompiledCurveSet::with_channel(
-            brush.natural_curves.as_ref(), ch, Some(points),
-        ));
-        brush.natural_curves.as_ref().and_then(|s| s.table(ch))
-    } else { None };
-    eval_brush_curve(brush.curve_evaluator, table, points)
+    let (tip, natural) = (key.tip(), crate::brush_settings::natural_parts(brush));
+    let table = key.response_channel_on(tip).filter(|_| natural[tip as usize]).and_then(|channel| {
+        let part = crate::tool_settings::part_mut(brush, tip)?;
+        part.natural_curves = Some(layer_core::CompiledCurveSet::with_channel(part.natural_curves.as_ref(), channel, Some(points)));
+        part.natural_curves.as_ref()?.table(channel).cloned()
+    });
+    eval_brush_curve(natural[tip as usize], table.as_ref(), points)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1178,19 +1167,24 @@ fn resolve_curves(
     base_id: u32, brush: &mut BrushSnapshot, curves: Option<&crate::CurveOverrides>,
     saved: Option<&crate::CurveOverrides>, cached: Option<&Arc<layer_core::CompiledCurveSet>>,
 ) {
-    let entries = || effective_curve_entries(curves, saved);
-    brush.natural_curves = (brush.curve_evaluator == layer_core::CurveEvaluator::NaturalTable).then(|| {
-        let known = cached.or(brush.natural_curves.as_ref());
-        known.filter(|c| c.matches_entries(entries())).cloned()
-            .unwrap_or_else(|| layer_core::CompiledCurveSet::compile_updating(known, entries()))
-    });
+    let natural = crate::brush_settings::natural_parts(brush);
+    let resolve = |part: &mut BrushSnapshot, tip: crate::TipTarget, cached: Option<&Arc<layer_core::CompiledCurveSet>>| {
+        let entries = || effective_curve_entries(tip, curves, saved);
+        part.natural_curves = natural[tip as usize].then(|| {
+            let known = cached.or(part.natural_curves.as_ref());
+            known.filter(|c| c.matches_entries(entries())).cloned()
+                .unwrap_or_else(|| layer_core::CompiledCurveSet::compile_updating(known, entries()))
+        });
+    };
+    resolve(brush, crate::TipTarget::Primary, cached);
+    if let Some(second) = brush.second_brush.as_mut() { resolve(&mut second.brush, crate::TipTarget::Second, None); }
     if curves.is_none_or(BTreeMap::is_empty) { return; }
     if let Some(second) = brush.second_brush.as_mut().filter(|second| !second.brush.mappings.is_empty()) {
         let mut mappings = second.brush.mappings.to_vec();
         for (index, mapping) in mappings.iter_mut().enumerate() {
             let own = crate::BrushCurveKey::of_rule(crate::TipTarget::Second, &second.brush.mappings, index);
             let Some(points) = own.and_then(|key| crate::brush_settings::curve_points_in(curves?, key)) else { continue };
-            mapping.curve = eval_brush_curve(brush.curve_evaluator, None, points);
+            mapping.curve = eval_brush_curve(natural[1], None, points);
             if let Some(rule) = &mut mapping.rule { Arc::make_mut(rule).curve = None; }
         }
         second.brush.mappings = mappings.into();
@@ -1217,8 +1211,8 @@ fn resolve_curves(
             None => live_shared().map(|p| (shared, p)),
         };
         if let Some((source_key, chosen_pts)) = chosen {
-            let table = brush.natural_curves.as_deref().and_then(|s| s.table(source_key.response_channel()?));
-            mapping.curve = eval_brush_curve(brush.curve_evaluator, table, chosen_pts);
+            let table = brush.natural_curves.as_deref().and_then(|s| s.table(source_key.response_channel_on(crate::TipTarget::Primary)?));
+            mapping.curve = eval_brush_curve(natural[0], table, chosen_pts);
             if let Some(rule) = &mut mapping.rule { Arc::make_mut(rule).curve = None; }
         }
     }
@@ -1760,9 +1754,9 @@ impl ToolMemory {
         (0..rules.len()).filter_map(|index| crate::BrushCurveKey::of_rule(crate::TipTarget::Primary, rules, index)).filter(|&key| !self.follows_shared_curve(id, key)).collect()
     }
     pub(crate) fn refresh_compiled_curves(&mut self, id: u32) {
-        let compiled = self.curves.get(&id).filter(|_| self.uses_natural_curves(id)).map(|live| {
+        let compiled = self.curves.get(&id).filter(|_| self.uses_natural_curves(id)[0]).map(|live| {
             let known = self.compiled_curves.0.get(&id).or_else(|| self.look(id)?.brush.natural_curves.as_ref());
-            layer_core::CompiledCurveSet::compile_updating(known, effective_curve_entries(Some(live), self.saved_curves(id)))
+            layer_core::CompiledCurveSet::compile_updating(known, effective_curve_entries(crate::TipTarget::Primary, Some(live), self.saved_curves(id)))
         });
         match compiled {
             Some(compiled) => { self.compiled_curves.0.insert(id, compiled); }
@@ -1823,13 +1817,13 @@ impl ToolMemory {
         self.update_curve_choice(id, key, (!same).then_some(choice));
         Ok(())
     }
-    fn uses_natural_curves(&self, id: u32) -> bool {
-        let saved = || !self.brush_types.contains_key(&id)
-            && self.look(id).is_some_and(|look| look.brush.curve_evaluator == layer_core::CurveEvaluator::NaturalTable);
-        self.overrides.get(&id).and_then(|values| values.get("curve_evaluator")).map_or_else(saved, |&value| value == 1.0)
+    fn uses_natural_curves(&self, id: u32) -> [bool; 2] {
+        let look = self.look(id).filter(|_| !self.brush_types.contains_key(&id));
+        let saved = look.map_or([false; 2], |look| crate::brush_settings::natural_parts(&look.brush));
+        self.overrides.get(&id).map_or(saved, |values| words::natural_in(values, saved))
     }
     pub(crate) fn use_shared_curve(&mut self, id: u32, key: crate::BrushCurveKey) -> Result<bool, String> {
-        if !(key.is_setting() || (self.uses_natural_curves(id) && key.is_channel())) {
+        if !(key.is_setting() || key.is_channel() && self.uses_natural_curves(id)[key.tip() as usize]) {
             return Err("Only a setting can follow the shared curve".into());
         }
         Ok(self.update_curve_choice(id, key, self.saved_curve(id, key).map(|_| crate::CurveChoice::Shared)))
@@ -2113,9 +2107,9 @@ impl ToolMemory {
             colors.retain(|key, color| key == "secondary_color" && color.validate_working_spaces().is_ok());
         }
         self.colors.retain(|id, colors| known(id) && !colors.is_empty());
-        let natural_ids: BTreeMap<u32, bool> = self.curves.keys().map(|&id| (id, self.uses_natural_curves(id))).collect();
+        let natural_ids: BTreeMap<u32, [bool; 2]> = self.curves.keys().map(|&id| (id, self.uses_natural_curves(id))).collect();
         for (&id, curves) in &mut self.curves {
-            let natural = natural_ids.get(&id).copied().unwrap_or(false);
+            let natural = natural_ids.get(&id).copied().unwrap_or_default();
             curves.retain(|&key, choice| crate::brush_settings::valid_curve_choice(key, choice, true, natural));
         }
         self.curves.retain(|id, curves| known(id) && !curves.is_empty());

@@ -478,7 +478,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         }
         let own_overrides = match key {
             crate::BrushCurveKey::Input(_) => self.tools.own_curve_keys(preset, &self.engine.configured_brush().mappings),
-            crate::BrushCurveKey::Setting(_) | crate::BrushCurveKey::Channel(_) => std::collections::BTreeSet::new(),
+            crate::BrushCurveKey::Setting(_) | crate::BrushCurveKey::Channel(..) => std::collections::BTreeSet::new(),
         };
         let edit = LiveBrushEdit::Apply(Box::new(move |accepted| {
             let mut next = accepted.clone();

@@ -1211,7 +1211,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         let (base, brush, stroke) = (self.state.brush.base, self.engine.configured_brush(), self.stroke_use(self.state.brush.tool, &self.state.colors));
         let off = target == brush_settings::TipTarget::Second && tool_settings::shown_second_mode(base, brush, stroke) == tool_settings::SECOND_MODE_OFF;
         off.then(|| tool_settings::waking_second_mode(base, brush, stroke)).flatten()
-            .map(|mode| ("second_mode".to_owned(), f32::from(mode))).into_iter().collect()
+            .map(|mode| tool_settings::written("second_mode", f32::from(mode), self.engine.configured_brush())).unwrap_or_default()
     }
 
     fn settle_pictures(&mut self, preset: u32) {
@@ -1552,14 +1552,13 @@ impl<R: CanvasRenderer> UiSession<R> {
         tool_settings::shown(&self.state.tool_settings, tool_settings::base_setting(id)).is_some()
             || self.layer_interaction.tool == LayerCanvasTool::Paint
                 && (tool_settings::choice(id).is_some_and(|choice| {
-                    choice.applies(self.engine.configured_brush())
+                    tool_settings::supports(self.engine.configured_brush(), choice.id)
                         && (!tool_settings::needs_pixels(id) || self.keeps_offering(id, &self.offers()))
                         && (!tool_settings::is_color_setting(choice.id)
                             || (!self.is_erasing()
                                 && tool_settings::paints_color_for(self.state.brush.base, self.engine.configured_brush())))
                 })
-                    || id == tool_settings::COLOR_MIXING && tool_settings::color_mixing_in_settings_for(self.state.brush.base, self.engine.configured_brush())
-                    || id == tool_settings::TAPER && layer_engine::can_taper(self.engine.configured_brush()))
+                    || id == tool_settings::COLOR_MIXING && tool_settings::color_mixing_in_settings_for(self.state.brush.base, self.engine.configured_brush()))
     }
 
     pub(crate) fn brush_pad(&self) -> Option<crate::toolbar_preview::PadGeometry> {
@@ -1689,7 +1688,7 @@ impl<R: CanvasRenderer> UiSession<R> {
 
     pub(super) fn taper_choice(&self) -> Option<ToolOption> {
         tool_settings::section_choice(tool_settings::TAPER, MessageId::TOOL_SETTING_TAPER_TYPE, MessageId::TOOL_SETTING_GROUP_TAPER,
-            true, &self.state.tool_settings, self.command_items(tool_settings::TAPER_COMMANDS), &self.state.localization)
+            true, &self.state.tool_settings, self.command_items(tool_settings::TAPERS.map(|(_, command, _)| command)), &self.state.localization)
     }
 
     fn setting_reset(&self, preset: u32, id: &str) -> Result<(tool_settings::SettingEdits, Vec<crate::BrushCurveKey>), String> {
@@ -1698,7 +1697,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         let raw_base = tool_settings::base_setting(id);
         let base = tool_settings::stored(raw_base, brush);
         if !self.tool_setting_offered(base) && self.bound_setting(base).is_none() { return Err("This setting is not used by the selected tool".into()); }
-        let responses: Vec<_> = tool_settings::dynamics_of(base).map(|entry| entry.id).chain(words::parts_of(base).flat_map(words::PenWords::parts))
+        let responses: Vec<_> = tool_settings::dynamics_of(base).map(|entry| entry.id).chain(words::parts_of(base).flat_map(words::PenPart::parts))
             .filter(|&entry| raw_base == id || entry == id).collect();
         if raw_base != id && responses.is_empty() { return Err("This setting is not used by the selected tool".into()); }
         let own = match tool_settings::angle_follow(base) {
@@ -1711,15 +1710,17 @@ impl<R: CanvasRenderer> UiSession<R> {
             .filter(|&(id, default)| tool_settings::value(brush, id).is_some_and(|current| current != default))
             .map(|(id, default)| (id.to_owned(), default)).collect();
         let curves = tool_settings::dynamics_of(base).filter(|entry| raw_base == id || entry.id == id).map(|entry| crate::BrushCurveKey::Setting(entry.id))
-            .chain(words::parts_of(base).filter(|_| raw_base == id).filter_map(|words| words.curve).map(crate::BrushCurveKey::from_response_channel).filter(|key| key.is_channel()));
+            .chain(words::parts_of(base).filter(|_| raw_base == id).filter_map(words::PenPart::curve).filter(|key| key.is_channel()));
         Ok((edits, curves.collect()))
     }
 
     pub(super) fn main_option(&self, choice: &tool_settings::ChoiceSetting, brush: &layer_core::BrushSnapshot) -> ToolOption {
         if choice.toggle { return choice.switch(brush, &self.state.localization); }
-        if choice.id != tool_settings::ANTI_ALIASING { return self.menu_option(choice, brush, false); }
+        let (tip, own) = tool_settings::tip_of(choice.id);
+        if !matches!(own, tool_settings::ANTI_ALIASING | tool_settings::TAPER) { return self.menu_option(choice, brush, false); }
         let localization = &self.state.localization;
-        let soft = tool_settings::takes_soft_edges(brush);
+        let taper = own == tool_settings::TAPER;
+        let soft = taper || tool_settings::part(brush, tip).is_some_and(tool_settings::takes_soft_edges);
         let current = choice.value(brush).min(if soft { u8::MAX } else { 1 });
         ToolOption::Choice {
             id: choice.id, label: localization.text(choice.label), segmented: true, labeled: true, columns: None, beside: None, before: None, heading: None, reset: None,
@@ -1727,7 +1728,8 @@ impl<R: CanvasRenderer> UiSession<R> {
                 let enabled = soft || value < 2;
                 crate::ToolSetItem {
                     enabled, disabled_reason: (!enabled).then(|| localization.text(MessageId::BRUSH_SETTINGS_ANTI_ALIASING_UNUSABLE)),
-                    tooltip: None, label: localization.text(label), icon: tool_settings::ANTI_ALIASING_ICONS[usize::from(value)],
+                    tooltip: None, label: localization.text(label), icon: tool_settings::TAPERS.iter().find(|(mode, ..)| taper && *mode as u8 == value)
+                        .map_or_else(|| tool_settings::ANTI_ALIASING_ICONS[usize::from(value)], |(_, command, _)| command.icon().unwrap_or("select")),
                     action: UiAction::SetToolSetting { id: choice.id.into(), value: f32::from(value) },
                     tap_action: None, selected: value == current, preview: None, changed: false,
                 }
@@ -1912,7 +1914,8 @@ impl<R: CanvasRenderer> UiSession<R> {
         let authored_mode = self.tools.overrides.get(&preset).and_then(|values| values.get("second_mode")).copied()
             .unwrap_or_else(|| f32::from(tool_settings::second_mode_code(&defaults)));
         let choices_for = |brush: &layer_core::BrushSnapshot, offers: &tool_settings::Offers| tool_settings::CHOICES.iter().filter(|choice| {
-            choice.id != "second_follow" && choice.applies(brush)
+            !matches!(choice.id, "second_follow" | tool_settings::TAPER)
+                && choice.applies(brush)
                 && self.keeps_offering(choice.id, offers)
                 && (!tool_settings::is_color_setting(choice.id)
                     || (!self.is_erasing() && tool_settings::paints_color_for(self.state.brush.base, brush)))

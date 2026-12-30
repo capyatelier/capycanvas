@@ -115,7 +115,7 @@ fn the_tool_panel_shows_the_taper_lengths_for_every_type_that_has_them() {
 
 #[test]
 fn brush_settings_mark_the_taper_type_and_color_mixing_just_chosen() {
-    for (preset, commands) in [(DefaultBrushPreset::GPen, tool_settings::TAPER_COMMANDS), (DefaultBrushPreset::MixingBrush, tool_settings::COLOR_MIXING_COMMANDS)] {
+    for (preset, commands) in [(DefaultBrushPreset::GPen, tool_settings::TAPERS.map(|(_, command, _)| command)), (DefaultBrushPreset::MixingBrush, tool_settings::COLOR_MIXING_COMMANDS)] {
         let mut s = open_brush_settings(preset);
         for command in commands {
             invoke(&mut s, command);

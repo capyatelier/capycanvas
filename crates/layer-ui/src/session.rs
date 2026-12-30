@@ -9769,7 +9769,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         let shown = self.state.key_settings.as_deref().unwrap_or_default();
         let offers = self.offers();
         let main_options = tool_settings::CHOICES.iter()
-            .filter(|choice| shown.contains(&choice.id) && self.keeps_offering(choice.id, &offers))
+            .filter(|choice| choice.id != tool_settings::TAPER && shown.contains(&choice.id) && self.keeps_offering(choice.id, &offers))
             .map(|choice| self.main_option(choice, self.engine.configured_brush())).collect::<Vec<_>>();
         self.state.tool_extra.extend(main_options);
         if self.brush_editable()

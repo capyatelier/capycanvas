@@ -49,9 +49,9 @@ fn unreadable_second_tip_values_fall_back_one_field_at_a_time() {
     let other = second_tip_preset(|other, brush| other != id && brush.is_stamp());
     let own = crate::tools::OWN_BRUSH_FIRST;
     let saved = serde_json::json!({"tools": {
-        "overrides": {id.to_string(): {"second_mode": 99, "second_size": 99, "second_count": 2.5, "second_spacing": 0.5}},
+        "overrides": {id.to_string(): {"second_mode": 99, "second_size": 101, "second_count": 2.5, "second_spacing": 0.5}},
         "second_tips": {id.to_string(): {"kind": "image", "asset": 5}, other.to_string(): {"kind": "image", "asset": layer_core::LEAF_TIP_ASSET}},
-        "brushes": {own.to_string(): {"base": id, "name": "Mine", "second_tip": {"kind": "images", "assets": []}, "settings": {"second_mode": 1, "second_strength": 0.5, "second_angle": 7}}},
+        "brushes": {own.to_string(): {"base": id, "name": "Mine", "second_tip": {"kind": "images", "assets": []}, "settings": {"second_mode": 1, "second_strength": 0.5, "second_angle": 20000}}},
     }});
     let restored = crate::EditingState::restore(&saved.to_string(), &l);
     assert_eq!(restored.tools.overrides[&id], std::collections::BTreeMap::from([("second_spacing".to_string(), 0.5)]));

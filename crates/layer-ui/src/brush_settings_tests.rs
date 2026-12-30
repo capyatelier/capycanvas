@@ -1582,7 +1582,7 @@ fn every_shown_brush_settings_row_changes_engine_output_across_all_presets() {
                     (path.jitter_along, path.jitter_across) = (2.0, 2.0);
                 }
                 "timed_emission" => {
-                    setup.taper.mode = layer_core::TaperMode::Off;
+                    part(&mut setup).taper.mode = layer_core::TaperMode::Off;
                     with_rest = true;
                 }
                 "fade_steps" => {
@@ -1615,7 +1615,7 @@ fn every_shown_brush_settings_row_changes_engine_output_across_all_presets() {
                 _ => {}
             }
             let current = tool_settings::value(&setup, id).unwrap_or(row.setting.value);
-            let target = match id {
+            let target = match own {
                 "fade_steps" => 80.0,
                 "timed_emission" => if current > 0.0 { 0.0 } else { 60.0 },
                 "distortion" if preset == DefaultBrushPreset::LiquifyCrystals => 0.95,
@@ -1657,8 +1657,8 @@ fn every_shown_brush_settings_row_changes_engine_output_across_all_presets() {
                     (path.jitter_along, path.jitter_across) = (2.0, 2.0);
                 }
                 tool_settings::TAPER => {
-                    setup.taper.fixed_widths = [8.0, 8.0];
-                    setup.taper.proportional_shares = [0.25, 0.25];
+                    let taper = &mut part(&mut setup).taper;
+                    (taper.fixed_widths, taper.proportional_shares) = ([8.0, 8.0], [0.25, 0.25]);
                 }
                 tool_settings::SECOND_COLOR_SOURCE => {
                     setup.color_rgba_linear = [0.8, 0.1, 0.1, 1.0];
@@ -1699,9 +1699,11 @@ fn every_shown_brush_settings_row_changes_engine_output_across_all_presets() {
             let mut edited = tool_settings::edit(&setup, id, target, &english)
                 .unwrap_or_else(|e| panic!("{preset:?} choice {id} edit to {target} failed: {e}"));
             tool_settings::borrow_second_tip_image(&mut edited);
-            if id == tool_settings::TAPER {
-                setup.taper = setup.taper_for_input(false);
-                edited.taper = edited.taper_for_input(false);
+            if own == tool_settings::TAPER {
+                for brush in [&mut setup, &mut edited] {
+                    let part = tool_settings::part_mut(brush, tip).unwrap();
+                    part.taper = part.taper_for_input(false);
+                }
             }
             if id == tool_settings::SECOND_COLOR_SOURCE {
                 let mut panel = crate::ColorState::default();
@@ -4619,10 +4621,11 @@ fn second_tip_labels_drop_the_name_of_their_own_page() {
     let labels: Vec<_> = page.flat_map(|page| page.items()).map(|item| label(&item)).collect();
     let first = ["Mode", "Mode strength", "Strength", "Size", "Spacing", "Scatter across", "Rotation variation", "Hardness"];
     let texture = ["Apply texture to", "Texture mode", "Texture strength", "Fill gaps", "Interior streaks", "Edge softness", "Drier edges", "Paper tooth", "Texture width", "Texture length", "Texture scale", "Contrast"];
-    let more = ["Overlap", "Angle follows", "Stroke direction", "Pen tilt", "Pen twist", "Extra size", "Scatter along", "Size variation", "Spacing variation", "Tip angle", "Roundness", "Density",
-        "Density variation", "Scatter bias", "Radial spray", "Flip horizontal", "Flip vertical", "Tilt gradation"];
-    assert_eq!(labels, [&first[..], &texture, &more].concat());
-    assert_eq!(view.more.iter().map(|more| (&*more.label, &*more.set)).collect::<Vec<_>>(), [("Texture", "None"), ("More on the round tip (18)", "")]);
+    let blending = ["Overlap", "Opacity", "Opacity variation", "Threshold"];
+    let more = ["Angle follows", "Stroke direction", "Pen tilt", "Pen twist", "Extra size", "Scatter along", "Size variation", "Spacing variation", "Tip angle", "Roundness", "Squash direction", "Density",
+        "Density variation", "Scatter bias", "Radial spray", "Flip horizontal", "Flip vertical", "Tilt gradation", "Spray while still", "Fall off", "Anti-aliasing"];
+    assert_eq!(labels, [&first[..], &texture, &blending, &["Taper type"], &more].concat());
+    assert_eq!(view.more.iter().map(|more| (&*more.label, &*more.set)).collect::<Vec<_>>(), [("Texture", "None"), ("More on Blending (4)", ""), ("More on Taper (1)", ""), ("More on the round tip (21)", "")]);
     assert_eq!(view.second_tip_well.as_ref().unwrap().shape_label.as_ref(), "Shape");
     s.dispatch(UiAction::BrushSettings { action: A::Search { query: "second tip".into() } }).unwrap();
     let found = s.state.brush_settings.clone().unwrap();

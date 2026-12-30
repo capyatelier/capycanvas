@@ -124,15 +124,21 @@ impl SettingHome {
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum BrushSettingsFold { #[default] More, Paint, Picture, Texture }
+pub enum BrushSettingsFold { #[default] More, Paint, Picture, Texture, Blending, Taper }
 
 impl BrushSettingsFold {
-    pub const ALL: [Self; 4] = [Self::Texture, Self::Paint, Self::Picture, Self::More];
+    pub const ALL: [Self; 6] = [Self::Texture, Self::Paint, Self::Picture, Self::Blending, Self::Taper, Self::More];
 
     fn of_setting(section: BrushSettingsSection, id: &str) -> Self {
         let own = tool_settings::own_texture_setting(id);
         if section == BrushSettingsSection::SecondTip && own.is_some_and(tool_settings::choice_basic) { return Self::Texture; }
-        if section != BrushSettingsSection::Texture && own.is_none() { return Self::More; }
+        if section != BrushSettingsSection::Texture && own.is_none() {
+            return match tool_settings::own_setting(id).and_then(tool_settings::home) {
+                Some(SettingHome::Blending) => Self::Blending,
+                Some(SettingHome::Smoothing) => Self::Taper,
+                _ => Self::More,
+            };
+        }
         let id = own.unwrap_or(id);
         match id {
             "grain_depth" | "grain_depth@random" | "grain_fill_gaps" | "grain_interior_streaks" | "grain_edge_softness" | "grain_paper_tooth"
@@ -304,14 +310,20 @@ pub type CurveOverrides = std::collections::BTreeMap<BrushCurveKey, CurveChoice>
 pub enum BrushCurveKey {
     Input(PenInput),
     Setting(&'static str),
-    Channel(layer_core::ResponseChannel),
+    Channel(TipTarget, layer_core::ResponseChannel),
 }
+
+static SECOND_CHANNELS: std::sync::LazyLock<Vec<(layer_core::ResponseChannel, String)>> = std::sync::LazyLock::new(|| {
+    let curves = layer_core::recipe::table::CURVES.iter().filter(|curve| curve.main_only.is_none());
+    curves.map(|curve| (curve.channel, format!("second_{}", curve.channel.saved_key()))).collect()
+});
 
 impl BrushCurveKey {
     pub fn parse(key: &str) -> Option<Self> {
         PenInput::ALL.into_iter().find(|input| input.key() == key).map(Self::Input)
             .or_else(|| tool_settings::dynamic(key).map(|entry| Self::Setting(entry.id)))
-            .or_else(|| layer_core::ResponseChannel::from_saved_key(key).map(Self::Channel))
+            .or_else(|| layer_core::ResponseChannel::from_saved_key(key).map(|channel| Self::Channel(TipTarget::Primary, channel)))
+            .or_else(|| SECOND_CHANNELS.iter().find(|(_, second)| second == key).map(|&(channel, _)| Self::Channel(TipTarget::Second, channel)))
     }
 
     pub fn of_rule(tip: TipTarget, rules: &[layer_core::BrushMapping], index: usize) -> Option<Self> {
@@ -321,13 +333,18 @@ impl BrushCurveKey {
         let own = Self::of_rule(tip, rules, index);
         match self {
             Self::Setting(_) => own == Some(self),
-            Self::Channel(_) => false,
+            Self::Channel(..) => false,
             Self::Input(input) => tip == TipTarget::Primary && PenInput::of(rules[index].sensor) == input && own.is_none_or(|key| !has_own_curve(key)),
         }
     }
-    pub(crate) fn shares_curves(self) -> bool {
-        !matches!(self, Self::Setting(id) if tool_settings::dynamic(id).is_some_and(|entry| entry.tip == TipTarget::Second))
+    pub(crate) fn tip(self) -> TipTarget {
+        match self {
+            Self::Input(_) => TipTarget::Primary,
+            Self::Setting(id) => tool_settings::dynamic(id).map_or(TipTarget::Primary, |entry| entry.tip),
+            Self::Channel(tip, _) => tip,
+        }
     }
+    pub(crate) fn shares_curves(self) -> bool { self.tip() == TipTarget::Primary }
 
     pub(crate) fn first(self) -> Self {
         match self {
@@ -337,18 +354,30 @@ impl BrushCurveKey {
     }
 
     pub fn from_response_channel(channel: layer_core::ResponseChannel) -> Self {
-        Self::parse(channel.saved_key()).unwrap_or(Self::Channel(channel))
+        Self::parse(channel.saved_key()).unwrap_or(Self::Channel(TipTarget::Primary, channel))
     }
 
-    pub fn response_channel(self) -> Option<layer_core::ResponseChannel> {
-        layer_core::ResponseChannel::from_saved_key(self.as_str())
+    pub fn of_channel(tip: TipTarget, channel: layer_core::ResponseChannel) -> Option<Self> {
+        match tip {
+            TipTarget::Primary => Some(Self::from_response_channel(channel)),
+            TipTarget::Second => SECOND_CHANNELS.iter().find(|second| second.0 == channel).and_then(|(_, key)| Self::parse(key)),
+        }
+    }
+
+    pub(crate) fn response_channel_on(self, tip: TipTarget) -> Option<layer_core::ResponseChannel> {
+        match tip {
+            _ if self.tip() != tip => None,
+            TipTarget::Primary => layer_core::ResponseChannel::from_saved_key(self.as_str()),
+            TipTarget::Second => SECOND_CHANNELS.iter().find(|(_, second)| *second == self.as_str()).map(|&(channel, _)| channel),
+        }
     }
 
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Input(input) => input.key(),
             Self::Setting(key) => key,
-            Self::Channel(channel) => channel.saved_key(),
+            Self::Channel(TipTarget::Primary, channel) => channel.saved_key(),
+            Self::Channel(TipTarget::Second, channel) => SECOND_CHANNELS.iter().find(|second| second.0 == channel).map_or("", |(_, key)| key),
         }
     }
 
@@ -356,7 +385,7 @@ impl BrushCurveKey {
         match self {
             Self::Input(input) => input,
             Self::Setting(key) => tool_settings::dynamic(key).map_or(PenInput::Pressure, |entry| PenInput::of(entry.sensor)),
-            Self::Channel(_) => PenInput::Pressure,
+            Self::Channel(..) => PenInput::Pressure,
         }
     }
 
@@ -365,7 +394,7 @@ impl BrushCurveKey {
     }
 
     pub fn is_channel(self) -> bool {
-        matches!(self, Self::Channel(_))
+        matches!(self, Self::Channel(..))
     }
 }
 
@@ -430,7 +459,14 @@ impl<'de> Deserialize<'de> for CurveChoice {
     }
 }
 
-pub(crate) fn valid_curve_choice(key: BrushCurveKey, choice: &CurveChoice, live: bool, natural: bool) -> bool {
+pub(crate) fn natural_parts(brush: &BrushSnapshot) -> [bool; 2] {
+    let natural = |tip| tool_settings::part(brush, tip).is_some_and(|part| part.curve_evaluator == layer_core::CurveEvaluator::NaturalTable);
+    let main = natural(TipTarget::Primary);
+    [main, main || natural(TipTarget::Second)]
+}
+
+pub(crate) fn valid_curve_choice(key: BrushCurveKey, choice: &CurveChoice, live: bool, natural: [bool; 2]) -> bool {
+    let natural = natural[key.tip() as usize];
     match choice {
         CurveChoice::Points(points) => {
             if natural {
@@ -554,6 +590,7 @@ pub enum BrushPenPart {
 }
 
 impl BrushSettingRow {
+    fn shorten(&mut self, localizer: &Localizer) { self.setting.label = tool_settings::own_label(self.setting.id, self.setting.label_id, localizer); }
     pub fn has_pen_settings(&self) -> bool { !self.setting.details.dynamics.is_empty() || !self.pen.is_empty() }
     pub fn pen_rows(&self) -> impl Iterator<Item = &Self> { self.pen.iter().filter_map(|part| if let BrushPenPart::Number { row, .. } = part { Some(row) } else { None }) }
 }
@@ -819,10 +856,11 @@ pub(crate) fn dropped_settings_for_type(
         }
     }
     for choice in tool_settings::CHOICES.iter() {
-        if choice.applies(before) && tool_settings::choice_in_use(choice.id, before)
-            && !(choice.applies(after) && tool_settings::choice_in_use(choice.id, after))
+        if tool_settings::supports(before, choice.id) && tool_settings::choice_in_use(choice.id, before)
+            && !(tool_settings::supports(after, choice.id) && tool_settings::choice_in_use(choice.id, after))
         {
-            push(tool_settings::named(choice.id, choice.label, localizer));
+            let label = if tool_settings::tip_of(choice.id).1 == tool_settings::TAPER { MessageId::TOOL_SETTING_GROUP_TAPER } else { choice.label };
+            push(tool_settings::named(choice.id, label, localizer));
         }
     }
     if tool_settings::color_mixing_visible(before)
@@ -830,12 +868,6 @@ pub(crate) fn dropped_settings_for_type(
         && tool_settings::choice_in_use(tool_settings::COLOR_MIXING, before)
     {
         push(localizer.text(MessageId::TOOL_ACTION_GROUP_COLOR_MIXING));
-    }
-    if layer_engine::can_taper(before)
-        && !layer_engine::can_taper(after)
-        && tool_settings::choice_in_use(tool_settings::TAPER, before)
-    {
-        push(localizer.text(MessageId::TOOL_SETTING_GROUP_TAPER));
     }
     if tool_settings::paints_color_for(base_preset, before)
         && !tool_settings::paints_color_for(base_preset, after)
@@ -2555,6 +2587,14 @@ impl BrushSettingsChoice {
             _ => None,
         }
     }
+    fn shorten(&mut self, localizer: &Localizer) {
+        let Some(short) = self.id().and_then(tool_settings::choice).map(|choice| localizer.text(choice.label)) else { return };
+        match &mut self.option {
+            ToolOption::Choice { label, .. } => *label = short,
+            ToolOption::Checklist { items, .. } => if let Some(item) = items.first_mut() { item.label = short; },
+            _ => {}
+        }
+    }
 }
 
 impl crate::ToolSetView {
@@ -2641,12 +2681,12 @@ pub(crate) struct CurveSources<'a> {
     pub live: &'a CurveOverrides,
     pub saved: &'a CurveOverrides,
     pub defaults: &'a BrushSnapshot,
-    pub natural: bool,
+    pub natural: [bool; 2],
 }
 
 impl CurveSources<'_> {
     fn untouched_channel(&self, key: BrushCurveKey) -> Option<Vec<[f32; 2]>> {
-        let channel = key.response_channel().filter(|_| self.natural && !matches!(key, BrushCurveKey::Input(_)))?;
+        let channel = key.response_channel_on(key.tip()).filter(|_| self.natural[key.tip() as usize] && !matches!(key, BrushCurveKey::Input(_)))?;
         Some(vec![[0.0, if channel.is_through() { 0.0 } else { 1.0 }], [1.0, 1.0]])
     }
 
@@ -2701,7 +2741,7 @@ pub(crate) fn shared_curve_changed(
     defaults: &BrushSnapshot,
     input: PenInput,
 ) -> bool {
-    let sources = CurveSources { base, live, saved, defaults, natural: false };
+    let sources = CurveSources { base, live, saved, defaults, natural: [false; 2] };
     let key = BrushCurveKey::Input(input);
     !same_curve_points(&sources.points(key), &sources.default_points(key))
 }
@@ -3345,33 +3385,37 @@ pub(crate) fn view(
         }
     };
     let sources = CurveSources { base: input.base_preset, live: input.curves, saved: input.default_curves, defaults: input.defaults,
-        natural: input.brush.curve_evaluator == layer_core::CurveEvaluator::NaturalTable };
+        natural: natural_parts(input.brush) };
     let part_numbers = [input.brush, dormant.brush].map(|brush| std::cell::LazyCell::new(move ||
         tool_settings::controls_that(input.base_preset, brush, localizer, |id, _| words::part_of(id).is_some())));
     let pen_view = |home, setting: &str, enabled, brush: &BrushSnapshot, defaults: &BrushSnapshot| -> Vec<BrushPenPart> {
-        let shown: Vec<_> = words::pen_parts(brush, setting).filter(|words| words.curve.is_some() || !words.more.is_empty()).collect();
+        let shown: Vec<_> = words::pen_parts(brush, setting).filter(|part| part.curve().is_some() || part.more().next().is_some()).collect();
         if shown.is_empty() { return Vec::new(); }
         let numbers = &part_numbers[usize::from(!enabled)];
-        shown.into_iter().flat_map(|words| {
-            let curve = words.curve.map(BrushCurveKey::from_response_channel).map(|key| BrushPenPart::Curve {
+        shown.into_iter().flat_map(|part| {
+            let curve = part.curve().map(|key| BrushPenPart::Curve {
                 key, target: crate::CurveEditorTarget::BrushInput { key },
                 curve: brush_curve_view(sources.points(key), sources.edited(key), session.curve_selected.get(&key).copied(), session.curve_epoch,
-                    curve_range(brush, words.input, key, &[], localizer), localizer),
-                blocked: words::curve_blocked(words, brush).map_or_else(|| "".into(), |reason| reason.text(localizer)),
+                    curve_range(brush, part.input(), key, &[], localizer), localizer),
+                blocked: part.curve_blocked(brush).map_or_else(|| "".into(), |reason| reason.text(localizer)),
             });
-            let parts = words.more.iter().filter_map(|&id| match (numbers.iter().find(|number| number.id == id), tool_settings::choice(id)) {
+            let parts = part.more().filter_map(|id| match (numbers.iter().find(|number| number.id == id), tool_settings::choice(id)) {
                 (Some(number), _) => {
                     let mut row = row_view(home, number, Vec::new(), enabled, brush, defaults);
+                    row.shorten(localizer);
                     let use_shared = localizer.text(MessageId::BRUSH_SETTINGS_PEN_USE_SHARED_VALUE);
                     if words::follows_shared(id, row.default) { row.default_tooltip = use_shared.clone(); }
                     let shared = words::follows_shared(id, number.value);
                     if shared { row.setting.value = tool_settings::value(brush, words::SHARED_TILT_START).unwrap_or(number.value); }
                     Some(BrushPenPart::Number { row, use_shared: (!shared && words::can_follow_shared(id)).then_some(use_shared) })
                 }
-                (None, Some(choice)) => choice_view(home, &choice.switch(brush, localizer), enabled, brush, defaults).map(|choice| BrushPenPart::Choice { choice }),
+                (None, Some(choice)) => choice_view(home, &choice.switch(brush, localizer), enabled, brush, defaults).map(|mut choice| {
+                    choice.shorten(localizer);
+                    BrushPenPart::Choice { choice }
+                }),
                 _ => None,
             }).collect::<Vec<_>>();
-            std::iter::once(BrushPenPart::Heading { label: words.heading(localizer) }).chain(curve).chain(parts)
+            std::iter::once(BrushPenPart::Heading { label: part.heading(localizer) }).chain(curve).chain(parts)
         }).collect()
     };
     let control_sources = input.controls.iter().map(|setting| (setting, true, input.brush, input.defaults))
@@ -3423,11 +3467,15 @@ pub(crate) fn view(
     let pen_rows: Vec<_> = sections.iter().filter(|group| group.section == BrushSettingsSection::Pen).flat_map(|group| group.rows.clone()).collect();
     let responding: Vec<_> = input.controls.iter().filter(|setting| tool_settings::supports_dynamic(input.brush, setting.id)).collect();
     let rows_of = |input| pen_rows.iter().filter(move |row| pen_input_of(row.setting.id) == input);
+    let second_shared = BrushCurveKey::of_channel(TipTarget::Second, layer_core::ResponseChannel::PressureOverall)
+        .filter(|_| sources.natural[1] && tool_settings::is_second_brush_mode(tool_settings::shown_second_mode(input.base_preset, input.brush, input.stroke)));
     for pen_input in PenInput::ALL {
         if pen_input == PenInput::Fade && !tool_settings::offers_fade(input.brush) { continue; }
         let shared_key = BrushCurveKey::Input(pen_input);
         let shared_changed = !same_curve_points(&sources.points(shared_key), &sources.default_points(shared_key));
-        let setting_edits = input.curves.keys().filter(|key| key.is_setting() && key.input() == pen_input && sources.edited(**key)).count();
+        let second_shared = second_shared.filter(|key| key.input() == pen_input);
+        let own_edit = |key: &BrushCurveKey| (key.is_setting() || Some(*key) == second_shared) && key.input() == pen_input && sources.edited(*key);
+        let setting_edits = input.curves.keys().filter(|key| own_edit(key)).count();
         curve_changes += usize::from(shared_changed) + setting_edits;
         let mut bindings = Vec::new();
         let mut addable = Vec::new();
@@ -3501,18 +3549,19 @@ pub(crate) fn view(
             let own_keys: Vec<_> = own_curves.iter().map(|(_, key)| *key).collect();
             let all_own = !own_keys.is_empty() && own_keys.iter().all(|&key| !sources.follows_shared(key));
             let selected = session.curve_choice.get(&pen_input).copied()
-                .filter(|key| *key == shared_key || own_keys.contains(key))
+                .filter(|key| *key == shared_key || own_keys.contains(key) || Some(*key) == second_shared)
                 .unwrap_or(if all_own { own_keys[0] } else { shared_key });
             let current_pts = sources.points(selected);
-            let curve_changed = if selected.is_setting() { sources.edited(selected) } else { shared_changed };
+            let curve_changed = if selected == shared_key { shared_changed } else { sources.edited(selected) };
             let choose = |key, label: Arc<str>| BrushPenCurveChoice {
                 label,
                 selected: key == selected,
                 action: crate::UiAction::BrushSettings { action: BrushSettingsAction::ChooseCurve { input: pen_input, key } },
             };
-            let curve_menu = (!own_keys.is_empty()).then(|| {
-                let shared = own_keys.iter().any(|key| key.shares_curves()).then(|| choose(shared_key, localizer.text(MessageId::BRUSH_SETTINGS_PEN_SHARED_CURVE)));
+            let curve_menu = (!own_keys.is_empty() || second_shared.is_some()).then(|| {
+                let shared = (second_shared.is_some() || own_keys.iter().any(|key| key.shares_curves())).then(|| choose(shared_key, localizer.text(MessageId::BRUSH_SETTINGS_PEN_SHARED_CURVE)));
                 let choices: Vec<_> = shared.into_iter()
+                    .chain(second_shared.map(|key| choose(key, localizer.text(MessageId::BRUSH_SETTINGS_SECOND_TIP))))
                     .chain(own_curves.iter().map(|&(binding, key)| choose(key, binding.name.clone())))
                     .collect();
                 BrushPenCurveMenu {
@@ -4235,20 +4284,25 @@ impl BrushSettingsGroup {
                 localizer.format(message, &args).into()
             };
             let set = works.iter().filter(|item| item.in_use()).count();
+            let more_on = |name: String| -> Arc<str> {
+                let mut args = FluentArgs::new();
+                args.set("count", count);
+                args.set("name", name);
+                localizer.format(MessageId::BRUSH_SETTINGS_MORE_TIP, &args).into()
+            };
             let label = match (fold, second_tip.filter(|_| self.section == BrushSettingsSection::SecondTip)) {
                 (BrushSettingsFold::Texture, _) => localizer.text(BrushSettingsSection::Texture.label()),
                 (BrushSettingsFold::Paint, _) => numbered(MessageId::BRUSH_SETTINGS_MORE_PAINT, count),
                 (BrushSettingsFold::Picture, _) => numbered(MessageId::BRUSH_SETTINGS_MORE_PICTURE, count),
+                (BrushSettingsFold::Blending, _) => more_on(localizer.text(BrushSettingsSection::Blending.label()).to_string()),
+                (BrushSettingsFold::Taper, _) => more_on(localizer.text(MessageId::TOOL_SETTING_GROUP_TAPER).to_string()),
                 (BrushSettingsFold::More, Some(tip)) => {
-                    let mut args = FluentArgs::new();
-                    args.set("count", count);
                     let name = tip.pictures.iter().flat_map(|pictures| &pictures.tiles).find(|tile| tile.selected).map(|tile| tile.label.to_string());
-                    let message = match (tip.shape, name) {
-                        (BrushTipShape::Image, Some(name)) => { args.set("name", name); MessageId::BRUSH_SETTINGS_MORE_TIP }
-                        (BrushTipShape::Round, _) => MessageId::BRUSH_SETTINGS_MORE_ROUND_TIP,
-                        _ => MessageId::BRUSH_SETTINGS_MORE_TIPS,
-                    };
-                    localizer.format(message, &args).into()
+                    match (tip.shape, name) {
+                        (BrushTipShape::Image, Some(name)) => more_on(name),
+                        (BrushTipShape::Round, _) => numbered(MessageId::BRUSH_SETTINGS_MORE_ROUND_TIP, count),
+                        _ => numbered(MessageId::BRUSH_SETTINGS_MORE_TIPS, count),
+                    }
                 }
                 (BrushSettingsFold::More, None) if open => localizer.text(MessageId::BRUSH_SETTINGS_FEWER),
                 (BrushSettingsFold::More, None) => numbered(MessageId::BRUSH_SETTINGS_MORE, count),
@@ -4272,15 +4326,8 @@ impl BrushSettingsGroup {
 
     fn with_page_labels(mut self, localizer: &Localizer) -> Self {
         if self.section != BrushSettingsSection::SecondTip { return self; }
-        self.rows.iter_mut().for_each(|row| row.setting.label = tool_settings::own_label(row.setting.id, row.setting.label_id, localizer));
-        self.choices.iter_mut().for_each(|choice| {
-            let Some(short) = choice.id().and_then(tool_settings::choice).map(|choice| localizer.text(choice.label)) else { return };
-            match &mut choice.option {
-                ToolOption::Choice { label, .. } => *label = short,
-                ToolOption::Checklist { items, .. } => if let Some(item) = items.first_mut() { item.label = short; },
-                _ => {}
-            }
-        });
+        self.rows.iter_mut().for_each(|row| row.shorten(localizer));
+        self.choices.iter_mut().for_each(|choice| choice.shorten(localizer));
         self
     }
 

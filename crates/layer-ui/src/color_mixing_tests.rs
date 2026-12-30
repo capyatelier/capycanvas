@@ -254,7 +254,7 @@ fn taper_section_follows_smoothing_with_its_choice_then_the_current_mode_sliders
     s.select_brush(DefaultBrushPreset::MultiplyGlaze as u32).unwrap();
     assert!(!layer_engine::can_taper(s.engine.configured_brush()));
     assert!(section(&s).is_none() && !s.state.tool_settings.iter().any(|f| f.group_id == MessageId::TOOL_SETTING_GROUP_TAPER.key()));
-    for command in crate::tool_settings::TAPER_COMMANDS {
+    for (_, command, _) in crate::tool_settings::TAPERS {
         assert!(!s.command(command).enabled);
         assert_eq!(s.dispatch(UiAction::Invoke { command }).unwrap_err(), "Choose a brush that tapers first");
     }

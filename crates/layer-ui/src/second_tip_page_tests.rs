@@ -247,7 +247,7 @@ fn two_colors_offers_neither_a_texture_nor_pen_responses_for_the_second_tip() {
     assert_eq!(works, ["second_strength", "second_mode"]);
     let texture = view.second_texture_well.as_ref().unwrap();
     assert!(texture.pictures.tiles.iter().all(|tile| !tile.enabled && &*tile.tooltip == "Works when Mode isn't Two colors"));
-    assert_eq!(view.more.iter().map(|more| &*more.set).collect::<Vec<_>>(), ["", ""], "a texture that isn't painted is not named");
+    assert!(view.more.iter().all(|more| more.set.is_empty()), "a texture that isn't painted is not named");
     assert!(s.tools.second_textures.contains_key(&id), "the texture waits for the next mode");
 }
 
@@ -420,6 +420,23 @@ fn the_bar_and_panel_move_both_tips_and_brush_settings_moves_one() {
 }
 
 #[test]
+fn the_panel_leaves_the_second_tips_strength_edges_and_taper_alone() {
+    use tool_settings::{ANTI_ALIASING, TAPER, beside, other_tip, supports, value};
+    let brush = crate::tools::defaults(DefaultBrushPreset::PowderPastel);
+    for id in ["rotation_jitter", "hardness", "grain_depth", "grain_depth@random", "tip_image_1", "tip_image_2", "scatter_across@pressure"] {
+        assert!(!supports(&brush, id) || other_tip(id, &brush).is_some(), "{id} moves both tips");
+    }
+    for id in ["size", "flow", "opacity", "opacity@pressure", "alpha_threshold", ANTI_ALIASING, TAPER] {
+        assert_eq!(other_tip(id, &brush), None, "{id} moves the first tip only");
+    }
+    let turning = value(&brush, "second_rotation_jitter").unwrap();
+    assert!(turning > 1.0, "{turning}");
+    for (from, value, moved) in [([1.0, turning], 0.0, 0.0), ([1.0, turning], 1.0, turning), ([0.0, 1.0], 1.0, 1.0)] {
+        assert_eq!(beside(&brush, "second_rotation_jitter", from, value), moved, "{from:?} {value}");
+    }
+}
+
+#[test]
 fn the_live_last_stroke_edit_moves_both_tips_and_undoes_both() {
     let mut s = open_brush_settings(DefaultBrushPreset::Crosshatch);
     let stock = pair_of(&s, "grain_scale");
@@ -468,4 +485,78 @@ fn thinnest_line_saves_as_size_by_pressure_and_resets_with_it() {
     s.dispatch(UiAction::ResetToolSetting { id: "thinnest_line".into() }).unwrap();
     assert_eq!(*s.engine.configured_brush(), stock);
     assert!(!s.tools.has_changes(brush as u32));
+}
+
+#[test]
+fn a_second_tip_works_in_the_style_of_its_brush() {
+    use crate::{BrushSettingsAction as A, BrushSettingsSection as S, TipTarget};
+    let mut s = open_second_tip_editor(dry_paint, |_, _| {});
+    let styles = |s: &UiSession<Recorder>| [TipTarget::Primary, TipTarget::Second].map(|tip| tool_settings::words::is_procreate_style(tool_settings::part(s.engine.configured_brush(), tip).unwrap()));
+    act(&mut s, A::SetStampStyle { procreate: true });
+    let id = joined(&mut s);
+    assert_eq!(styles(&s), [true, true], "a new second tip takes the style of the brush");
+    assert!(rows_of(&open_page(&mut s, S::SecondTip), S::SecondTip).contains(&"second_run_out"));
+    set_second(&mut s, "second_mode", f32::from(tool_settings::SECOND_MODE_OFF));
+    assert!(s.tools.overrides[&id].keys().all(|setting| !setting.starts_with("second_")), "turning the second tip off leaves nothing behind");
+    joined(&mut s);
+    act(&mut s, A::SelectTextureImage { target: TipTarget::Second, asset: Some(paper()) });
+    for (setting, value) in [("second_grain_mode", f32::from(layer_core::GrainBlendMode::LinearBurn as u8)), ("second_wet_edge", 0.4)] {
+        set_second(&mut s, setting, value);
+        assert_eq!(tool_settings::value(&s.tools.brush(id).unwrap(), setting), Some(value));
+    }
+    act(&mut s, A::SetStampStyle { procreate: false });
+    assert_eq!(styles(&s), [false, false]);
+    act(&mut s, A::SetStampStyle { procreate: true });
+    act(&mut s, A::ResetSetting { id: "brush_type".into() });
+    assert!(s.tools.overrides[&id].keys().all(|setting| !tool_settings::words::is_style(setting)));
+}
+
+#[test]
+fn a_second_tips_pressure_curves_are_its_own_and_open_again() {
+    use crate::{BrushCurveKey as K, BrushSettingsAction as A, BrushSettingsSection as S, PenInput, TipTarget};
+    use layer_core::ResponseChannel as C;
+    let mut s = open_second_tip_editor(dry_paint, |_, _| {});
+    act(&mut s, A::SetStampStyle { procreate: true });
+    let id = joined(&mut s);
+    let points = vec![[0.0, 1.0], [1.0, 0.25]];
+    let keys = [C::PressureOverall, C::SizeJitter, C::PressureOpacity].map(|channel| K::of_channel(TipTarget::Second, channel).unwrap());
+    assert_eq!(keys.map(K::as_str), ["second_pressure", "second_size_jitter@pressure", "second_opacity@pressure"]);
+    for key in keys { act(&mut s, A::SetPenCurve { key, points: points.clone() }); }
+    let drawn = |brush: &layer_core::BrushSnapshot| [TipTarget::Primary, TipTarget::Second].map(|tip| {
+        let curves = tool_settings::part(brush, tip).unwrap().natural_curves.clone().unwrap();
+        [C::PressureOverall, C::SizeJitter, C::PressureOpacity].map(|channel| curves.table(channel).is_some())
+    });
+    assert_eq!(drawn(s.engine.configured_brush()), [[false; 3], [true; 3]]);
+    let view = open_page(&mut s, S::Pen);
+    let menu = view.pen.active.iter().find(|input| input.input == PenInput::Pressure).unwrap().curve_menu.clone().unwrap();
+    assert_eq!(menu.choices.iter().map(|choice| &*choice.label).take(2).collect::<Vec<_>>(), ["Shared curve", "Second tip"]);
+    let edited = s.tools.brush(id).unwrap();
+    let restored = crate::EditingState::restore(&serde_json::to_string(&crate::EditingState { tools: s.tools.clone(), ..Default::default() }).unwrap(), &english()).tools;
+    assert_eq!(restored.brush(id).unwrap(), edited);
+    act(&mut s, A::SaveAsNew);
+    assert_ne!(s.state.brush.preset, id);
+    let saved = s.tools.brush(s.state.brush.preset).unwrap();
+    assert_eq!((drawn(&saved), s.tools.curves.get(&s.state.brush.preset)), (drawn(&edited), None));
+    act(&mut s, A::ResetSetting { id: "second_size_jitter".into() });
+    assert_eq!(drawn(s.engine.configured_brush())[1], [true; 3], "the saved brush keeps its own curve");
+    act(&mut s, A::SetPenCurve { key: keys[1], points: vec![[0.0, 0.5], [1.0, 1.0]] });
+    act(&mut s, A::ResetSetting { id: "second_size_jitter".into() });
+    assert_eq!(s.tools.brush(s.state.brush.preset).unwrap(), saved);
+}
+
+#[test]
+fn a_second_tip_tapers_by_its_own_choice_once_pressure_changes_its_size() {
+    use crate::BrushSettingsAction as A;
+    use layer_core::TaperMode;
+    let mut s = open_brush_settings(DefaultBrushPreset::Paintbrush);
+    joined(&mut s);
+    let tapers = |s: &UiSession<Recorder>| { let brush = s.engine.configured_brush(); [brush.taper, brush.second_brush.as_ref().unwrap().brush.taper] };
+    let (stock, before) = (tapers(&s), s.tools.overrides.clone());
+    let ids = ["second_size@pressure", "second_taper", "second_taper_start_widths", "second_taper_pointiness"];
+    assert!(!tool_settings::supports(s.engine.configured_brush(), ids[1]));
+    for (id, value) in ids.into_iter().zip([0.5, f32::from(TaperMode::Fixed as u8), 3.0, 0.75]) { set_second(&mut s, id, value); }
+    let [first, second] = tapers(&s);
+    assert_eq!((first, second.mode, second.fixed_widths[0], second.pointiness), (stock[0], TaperMode::Fixed, 3.0, 0.75));
+    for id in [ids[2], ids[3], ids[1], ids[0]] { act(&mut s, A::ResetSetting { id: id.into() }); }
+    assert_eq!((tapers(&s), &s.tools.overrides), (stock, &before));
 }

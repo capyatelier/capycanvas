@@ -715,7 +715,6 @@ impl SecondBrushJoin {
     }
 }
 
-pub const MAX_SECOND_TIP_COUNT: u8 = 16;
 pub const MAX_SECOND_SIZE_RATIO: f64 = 100.0;
 pub const MAX_SECOND_SIZE_OFFSET: f64 = 32_768.0;
 

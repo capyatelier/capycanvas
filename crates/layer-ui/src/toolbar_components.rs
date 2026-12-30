@@ -924,7 +924,7 @@ pub fn tool_setting_icon(id: &str) -> &'static str {
         "stamp_darkness_jitter" | "stroke_darkness_jitter" => "blend-lightness",
         "pressure_lag" | "finger_pressure" | "finger_pressure_erasing" | "bleed_by_pressure" => "pen-pressure",
         "tilt_start" => "pen-tilt",
-        id => match crate::tool_settings::words::part_of(id).map(|words| words.input) {
+        id => match crate::tool_settings::words::part_of(id).map(|part| part.input()) {
             Some(crate::PenInput::Tilt) => "pen-tilt",
             Some(crate::PenInput::Twist) => "pen-twist",
             Some(crate::PenInput::Speed) => "pen-speed",

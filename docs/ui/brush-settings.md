@@ -195,8 +195,9 @@ discrete edits through `SetToolSetting` and `ResetToolSetting`.
   until the editor closes, and then reads "Fewer settings"
   (`BrushSettingsView::more`, toggled by `BrushSettingsAction::More`). Texture
   has two, More on paint and edges and More on picture and position. Second tip
-  has its Texture, with the same two inside, and a More that names its tip. A
-  closed one says how many of its settings are in use, and its tooltip names them.
+  has its Texture, with the same two inside, More on Blending, More on Taper and
+  a More that names its tip. A closed one says how many of its settings are in
+  use, and its tooltip names them.
   A row changes place only when its page opens again.
 - **Form grid.** Each row starts with the eye column aligned with the label
   line (vertically centred on Taper's segmented control), then labels and
@@ -223,11 +224,14 @@ discrete edits through `SetToolSetting` and `ResetToolSetting`.
   twelve ways to join a second brush. Two colors is for wet stamps that paint
   color and don't have a second brush as well. On a layer or selection mask the
   brush paints with its first tip alone and only Off is usable. Off dims the
-  well and rows and keeps every value. The second tip has its own strength,
-  spacing, scatter, texture and pen responses. Each is an ordinary setting read
-  from and written to the second tip (`tool_settings::SECOND_TIP_SETTINGS` pairs
-  the `second_` id with the setting's own), and its responses keep their own
-  curves and never follow the shared one. Two colors uses only the image and
+  well and rows and keeps every value. The second tip has the same settings
+  as the first, except those the recipe table marks `main_only`. Each is read from
+  and written to the second tip through the first tip's definition
+  (`tool_settings::SECOND_TIP_SETTINGS` is derived from the table and pairs the
+  `second_` id with the setting's own). A second tip works in the style of its
+  brush. Its responses keep their own curves and never follow the shared one; on
+  a Procreate brush its own pressure curve is Second tip in Pressure's Curve
+  menu. Two colors uses only the image and
   Mode strength. A stored mode the brush can't use shows
   as Off, with the stored value unchanged.
 - **Edges and pressure.** Every stamp brush has Wet edge (Blending); it is a main
@@ -279,7 +283,8 @@ discrete edits through `SetToolSetting` and `ResetToolSetting`.
   `every_brush_follows_the_rules_for_the_settings_bar_and_the_tool_panel` checks.
 - **Two tips.** On the settings bar and in the Tool panel a slider moves both tips
   and keeps the difference between them; in Brush Settings it moves the first tip
-  only (`UiSession::setting_edits`). Second tip settings start with ② in rows and
+  only (`UiSession::setting_edits`). Second tip settings without a place in
+  `LAYOUT`, such as Opacity and Anti-aliasing, stay as they are. Second tip settings start with ② in rows and
   are spelled out in tooltips and commands.
 - **Size on screen.** While it is on, the brush keeps the size it has at 100%
   zoom, so Size counts screen pixels. The engine sizes the brush once, at
@@ -310,7 +315,7 @@ discrete edits through `SetToolSetting` and `ResetToolSetting`.
   page, and its × returns to that one (`BrushSettingsView::use_shared`).
 - **Every word has a control.** `every_word_of_a_brush_file_can_be_set_in_the_editor`
   rebuilds a brush from a plain one for each engine and word of the recipe table,
-  using only the editor's settings. A word without a control fails unless the
+  on the first and the second tip, using only the editor's settings. A word without a control fails unless the
   table says why (`no_control`), and so does a reason that no longer holds.
 - **Own brushes.** The header's ⋮ menu holds Duplicate and Save Changes as New
   Brush; Rename Brush…, Update Default (once changed) and Delete for own

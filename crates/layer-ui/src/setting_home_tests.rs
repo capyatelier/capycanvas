@@ -34,7 +34,7 @@ fn every_setting_on_main_or_in_the_tool_panel_lives_on_one_other_page() {
     for preset in DefaultBrushPreset::ALL {
         let mut s = open_brush_settings(preset);
         assert_every_setting_has_one_home(&s, &format!("{preset:?}"));
-        let every = s.state.tool_settings.iter().map(|setting| setting.id).chain(tool_settings::CHOICES.iter().map(|choice| choice.id)).chain([tool_settings::TAPER]);
+        let every = s.state.tool_settings.iter().map(|setting| setting.id).chain(tool_settings::CHOICES.iter().map(|choice| choice.id));
         let every = every.map(str::to_owned).collect();
         s.mutate_session(|m| m.tools.panel.insert(preset as u32, every)).unwrap();
         s.refresh_tools();
