@@ -62,9 +62,9 @@ fn prepare_for_weights(r: &WgpuRasterizer, weights: &Weights) {
     let side = layer_render::OUTLINE_MAP_SIDE;
     let eb = pipelines(&r.device).elem_bytes();
     let mut steps = VecDeque::new();
-    push_neural_steps(&mut Builder::new(&mut steps, &weights.tensors, eb), side, false, [side, side]).unwrap();
-    steps.extend(build_answer_steps(&weights.tensors, side, 1, eb, true, 0, true).unwrap());
-    steps.extend(build_answer_steps(&weights.tensors, side, 1, eb, false, 0, false).unwrap());
+    push_neural_steps(&mut Builder::new(&mut steps, &weights.tensors, eb), side, [side; 2], false, [side, side]).unwrap();
+    steps.extend(build_answer_steps(&weights.tensors, side, [side; 2], 1, eb, Some(0), true).unwrap());
+    steps.extend(build_answer_steps(&weights.tensors, side, [side; 2], 1, eb, None, false).unwrap());
     let mut keys = vec![PipeKey::PreprocessTile, PipeKey::FinalizeImage];
     for step in &steps {
         step.push_keys(&mut keys);
@@ -676,7 +676,7 @@ fn answer_interleaves_with_other_submissions() {
     let _ = r.device.wait_queue();
 
     assert!(steps >= 2, "expected multiple answer steps, got {steps}");
-    assert_eq!(masks.size, layer_render::OUTLINE_MAP_SIDE / 4);
+    assert_eq!(masks.size, layer_render::look_cells(extent[0], extent[1], layer_render::OUTLINE_MAP_SIDE));
     assert_eq!(*order.lock().unwrap(), vec!["second", "answer_done"]);
 }
 
@@ -948,7 +948,8 @@ fn outline_map_matches_pytorch_reference() {
     let side = layer_render::OUTLINE_MAP_SIDE;
     let eb = pipelines(&r.device).elem_bytes();
     let mut steps = VecDeque::new();
-    push_neural_steps(&mut Builder::new(&mut steps, &weights.tensors, eb), side, true, [fixture.ww, fixture.hh]).unwrap();
+    let dims = [fixture.ww.next_multiple_of(16), fixture.hh.next_multiple_of(16)];
+    push_neural_steps(&mut Builder::new(&mut steps, &weights.tensors, eb), side, dims, true, [fixture.ww, fixture.hh]).unwrap();
     let mut keys = vec![PipeKey::MaskInPack];
     steps.iter().for_each(|step| step.push_keys(&mut keys));
     prepare_keys(&r, &keys);
@@ -1348,7 +1349,8 @@ fn outline_map_admission_counts_capture_page_and_holds_reservation() {
     crate::test_support::submit_settled(&mut r, FramePacket { reset_layers: true, ..packet(doc.scene(), extent) });
     let source = layer_render::RegionSource::Scene { snapshot: doc.snapshot(), scope: SceneScope::All };
 
-    let sizes = super::reading::ReadingSizes::for_elem(pipelines(&r.device).elem_bytes(), layer_render::OUTLINE_MAP_SIDE);
+    let dims = scaled_valid_extent(extent[0], extent[1], layer_render::OUTLINE_MAP_SIDE).map(|n| n.next_multiple_of(16));
+    let sizes = super::reading::ReadingSizes::for_elem(pipelines(&r.device).elem_bytes(), dims);
     let capture_page = crate::texture_bytes_for(
         wgpu::Extent3d { width: PAGE_SIZE, height: PAGE_SIZE, depth_or_array_layers: 1 },
         1,
@@ -1503,7 +1505,8 @@ fn outline_map_pan_with_tight_budget_waits_for_cancelled_reservation_and_finishe
     r.load_object_weights(Arc::from(shipped_selection_weights())).unwrap();
     crate::test_support::submit_settled(&mut r, FramePacket { reset_layers: true, ..packet(doc.scene(), extent) });
     let source = layer_render::RegionSource::Scene { snapshot: doc.snapshot(), scope: SceneScope::All };
-    let sizes = super::reading::ReadingSizes::for_elem(pipelines(&r.device).elem_bytes(), layer_render::OUTLINE_MAP_SIDE);
+    let dims = scaled_valid_extent(extent[0], extent[1], layer_render::OUTLINE_MAP_SIDE).map(|n| n.next_multiple_of(16));
+    let sizes = super::reading::ReadingSizes::for_elem(pipelines(&r.device).elem_bytes(), dims);
     let capture_page = crate::texture_bytes_for(
         wgpu::Extent3d { width: PAGE_SIZE, height: PAGE_SIZE, depth_or_array_layers: 1 },
         1,
@@ -2241,15 +2244,15 @@ fn look_matches_pytorch_reference_across_sides_shapes_and_offsets() {
             let adding = take_u32(&mut off) != 0;
             points.push(layer_render::SnapPoint { x, y, adding });
         }
-        let s4 = (side / 4) as usize;
-        let mut marks = vec![[0.0f32; 2]; s4 * s4];
+        let [w4, h4] = layer_render::look_cells(region[2], region[3], side).map(|n| n as usize);
+        let mut marks = vec![[0.0f32; 2]; w4 * h4];
         for _ in 0..n_discs {
             let (cx, cy, rad, ch) = (take_u32(&mut off) as i64, take_u32(&mut off) as i64, take_u32(&mut off) as i64, take_u32(&mut off) as usize);
             for y in 0..valid[1] as i64 {
                 for x in 0..valid[0] as i64 {
                     if (x - cx).pow(2) + (y - cy).pow(2) <= rad.pow(2) {
-                        marks[y as usize * s4 + x as usize][ch] = 1.0;
-                        marks[y as usize * s4 + x as usize][1 - ch] = 0.0;
+                        marks[y as usize * w4 + x as usize][ch] = 1.0;
+                        marks[y as usize * w4 + x as usize][1 - ch] = 0.0;
                     }
                 }
             }
@@ -2270,6 +2273,11 @@ fn look_matches_pytorch_reference_across_sides_shapes_and_offsets() {
             previous: has_prev.then(|| prev_sel.clone()),
         };
         let look = drive_look(&mut r, &req);
+        let reading = &r.network_work.look_readings.last().unwrap().reading;
+        assert_eq!(reading.dims, [w4 as u32 * 4, h4 as u32 * 4]);
+        if region[2] != region[3] {
+            assert!(reading.retained_bytes() < super::reading::ReadingSizes::for_elem(pipelines(&r.device).elem_bytes(), [side, side]).retained());
+        }
         assert_eq!(look.id, req.id);
         assert_eq!(look.region, region);
         assert_eq!(look.side, side);
@@ -2751,9 +2759,11 @@ fn look_768_preserves_smaller_kept_readings_under_memory_pressure_and_reuses_war
         previous: None,
     };
 
+    let page = [0, 0, extent[0], extent[1]];
+    let last_crop = [20, 10, extent[0] - 40, extent[1] - 20];
     let l1 = drive_look(&mut r, &make_req(1, [40, 20, 240, 240], 256));
     assert!(l1.guesses.is_some());
-    let l2 = drive_look(&mut r, &make_req(2, [0, 0, extent[0], extent[1]], 384));
+    let l2 = drive_look(&mut r, &make_req(2, page, 640));
     assert!(l2.guesses.is_some());
     assert_eq!(r.network_work.look_readings.len(), 2);
 
@@ -2765,7 +2775,7 @@ fn look_768_preserves_smaller_kept_readings_under_memory_pressure_and_reuses_war
         std::thread::sleep(std::time::Duration::from_millis(1));
     }
 
-    let req_768 = make_req(3, [0, 0, extent[0], extent[1]], 768);
+    let req_768 = make_req(3, last_crop, 768);
     let eb = pipelines(&r.device).elem_bytes();
     let capture_page = crate::texture_bytes_for(
         wgpu::Extent3d { width: crate::PAGE_SIZE, height: crate::PAGE_SIZE, depth_or_array_layers: 1 },
@@ -2779,12 +2789,12 @@ fn look_768_preserves_smaller_kept_readings_under_memory_pressure_and_reuses_war
     let drain = budget.admit_import(headroom - (peak_768 - 4096)).unwrap();
     let refused = drive_look(&mut r, &req_768);
     assert!(refused.guesses.is_none(), "768 look over budget must refuse cleanly");
-    assert_eq!(r.network_work.look_readings.len(), 2, "768 refusal must keep the two smaller readings");
-    assert!(r.network_work.look_readings.iter().all(|k| k.reading.side <= 384));
-    assert!(r.snap_selection_available(extent), "384 tool remains available");
+    assert_eq!(r.network_work.look_readings.len(), 2, "768 refusal must keep the two finding readings");
+    assert!(r.network_work.look_readings.iter().all(|k| k.reading.side <= 384 || k.reading.region == page));
+    assert!(r.snap_selection_available(extent), "640 tool remains available");
     drop(drain);
 
-    let req_768_ok = make_req(4, [0, 0, extent[0], extent[1]], 768);
+    let req_768_ok = make_req(4, last_crop, 768);
     r.prepare_look(Some(&req_768_ok));
     r.step_object_prefetch().unwrap();
     assert_eq!(r.snap_loading_progress(), None, "768 shaders must already be ready after first look");
@@ -2804,8 +2814,8 @@ fn look_768_preserves_smaller_kept_readings_under_memory_pressure_and_reuses_war
     }
     assert_eq!(r.network_work.look_readings.len(), 8);
     assert!(
-        r.network_work.look_readings.iter().all(|k| k.reading.side <= 384),
-        "kept 768 reading must be evicted first rather than pushing out smaller readings"
+        r.network_work.look_readings.iter().all(|k| k.reading.side <= 384 || k.reading.region == page),
+        "kept 768 reading must be evicted first rather than pushing out finding or page readings"
     );
 }
 
@@ -4196,4 +4206,492 @@ fn warm_half_page_covering_next_look_is_kept_below_capture_limit() {
     assert!(look_b.guesses.is_some(), "covered smaller look must succeed below the capture limit");
     assert_eq!(captured_tiles, 0, "covered half-page copy must answer with zero new tile captures");
     assert!(r.network_work.half_page.is_some(), "warm half-page copy covering all tiles must not be discarded");
+}
+
+#[test]
+fn pre_read_whole_page_without_gesture_reuses_reading_and_half_page_on_next_stroke_and_idles_when_done() {
+    use layer_render::CanvasRenderer;
+    let extent = [1600u32, 1600u32];
+    let mut doc = paint_document(extent, "pre-read-whole-page");
+    placement::set_source(
+        &mut doc,
+        layer_core::color::source::rgba8_source(extent, |x, y| {
+            if x > 400 && x < 1200 && y > 400 && y < 1200 { [210, 80, 50, 255] } else { [240, 240, 240, 255] }
+        }),
+    );
+    let mut r = WgpuRasterizer::new_native_headless(DocumentColor {
+        space: RgbSpace::Srgb,
+        depth: SampleDepth::F32,
+    })
+    .unwrap();
+    r.load_object_weights(Arc::from(shipped_selection_weights())).unwrap();
+    crate::test_support::submit_settled(&mut r, FramePacket { reset_layers: true, ..packet(doc.scene(), extent) });
+    assert_eq!(r.frame_demand(), layer_render::FrameDemand::Wait);
+
+    let source = layer_render::RegionSource::Scene { snapshot: doc.snapshot(), scope: SceneScope::All };
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(180);
+    let drive = |r: &mut WgpuRasterizer, req: &layer_render::LookRequest| -> layer_render::Look {
+        loop {
+            assert!(std::time::Instant::now() < deadline, "look {} timed out", req.id);
+            r.step_object_prefetch().unwrap();
+            r.compilation.drive();
+            let _ = r.device.poll(wgpu::PollType::Poll);
+            if let Some(look) = r.take_look() {
+                return look;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+    };
+
+    let pre = layer_render::LookRequest {
+        id: 830,
+        stroke: 0,
+        source: source.clone(),
+        region: [0, 0, extent[0], extent[1]],
+        side: 384,
+        points: Arc::from([]),
+        marks: Arc::from([]),
+        previous: None,
+    };
+    r.prepare_look(Some(&pre));
+    assert_eq!(r.frame_demand(), layer_render::FrameDemand::Work, "pre-read must ask for frames without a gesture");
+    loop {
+        assert!(std::time::Instant::now() < deadline, "pre-read timed out");
+        r.step_object_prefetch().unwrap();
+        r.compilation.drive();
+        let _ = r.device.poll(wgpu::PollType::Poll);
+        assert!(r.take_look().is_none(), "pre-read must not emit an unused answer");
+        if r.look_outstanding().is_none() && r.network_work.active.is_none() {
+            crate::test_support::complete(&r);
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    assert_eq!(r.network_work.look_readings.len(), 1);
+    assert!(r.network_work.half_page.is_some(), "pre-read must populate half-page copy");
+    assert_eq!(r.look_outstanding(), None, "no look work remains after pre-read completes");
+    assert_eq!(r.frame_demand(), layer_render::FrameDemand::Wait, "nothing asks for frames after pre-read is done");
+
+    let [w4, h4] = layer_render::look_cells(extent[0], extent[1], 384);
+    let mut marks = vec![[0.0f32; 2]; (w4 * h4) as usize];
+    marks[(h4 / 2 * w4 + w4 / 2) as usize] = [1.0, 0.0];
+    let stroke1 = layer_render::LookRequest {
+        id: 831,
+        stroke: 1,
+        source: source.clone(),
+        region: [0, 0, extent[0], extent[1]],
+        side: 384,
+        points: Arc::from([layer_render::SnapPoint { x: 800.0, y: 800.0, adding: true }]),
+        marks: marks.into(),
+        previous: None,
+    };
+    let before = crate::test_support::PassCounts::snapshot();
+    r.prepare_look(Some(&stroke1));
+    r.try_start_look();
+    assert!(
+        matches!(&r.network_work.active, Some(super::reading::ActiveJob::Look(job)) if matches!(job.state, super::reading::LookState::Answer { .. })),
+        "first stroke after pre-read must start directly from the kept reading"
+    );
+    let look1 = drive(&mut r, &stroke1);
+    let captures_page = crate::test_support::PassCounts::snapshot().delta(before).capture_regions;
+    assert!(look1.guesses.is_some());
+    assert_eq!(captures_page, 0, "reused reading must capture zero tiles");
+    assert_eq!(r.network_work.look_readings.len(), 1);
+    assert!(r.network_work.half_page.is_some(), "half-page copy must survive into stroke 1");
+
+    let sub = layer_render::LookRequest {
+        id: 832,
+        stroke: 1,
+        source,
+        region: [0, 0, 1536, 1536],
+        side: 384,
+        points: Arc::from([layer_render::SnapPoint { x: 800.0, y: 800.0, adding: true }]),
+        marks: Arc::from([]),
+        previous: None,
+    };
+    let before_sub = crate::test_support::PassCounts::snapshot();
+    r.prepare_look(Some(&sub));
+    let look2 = drive(&mut r, &sub);
+    let captures_sub = crate::test_support::PassCounts::snapshot().delta(before_sub).capture_regions;
+    assert!(look2.guesses.is_some());
+    assert_eq!(captures_sub, 0, "sub-view on stroke 1 must reuse half-page copy from stroke-0 pre-read");
+    assert_eq!(r.frame_demand(), layer_render::FrameDemand::Wait);
+}
+
+#[test]
+fn last_look_is_evicted_before_640_page_reading_under_memory_pressure() {
+    use layer_render::CanvasRenderer;
+    let (doc, extent) = make_look_scene_doc();
+    let mut r = WgpuRasterizer::new_native_headless(DocumentColor {
+        space: RgbSpace::Srgb,
+        depth: SampleDepth::F32,
+    })
+    .unwrap();
+    r.load_object_weights(Arc::from(shipped_selection_weights())).unwrap();
+    crate::test_support::submit_settled(&mut r, FramePacket { reset_layers: true, ..packet(doc.scene(), extent) });
+    let source = layer_render::RegionSource::Scene { snapshot: doc.snapshot(), scope: SceneScope::All };
+    let make_req = |id: u64, region: [u32; 4], side: u32| layer_render::LookRequest {
+        id,
+        stroke: 1,
+        source: source.clone(),
+        region,
+        side,
+        points: Arc::from([layer_render::SnapPoint { x: 160.0, y: 120.0, adding: true }]),
+        marks: Arc::from([]),
+        previous: None,
+    };
+    let page = [0, 0, extent[0], extent[1]];
+    let closer = [40, 20, 240, 200];
+    let last_crop = [20, 10, extent[0] - 40, extent[1] - 20];
+    let next_crop = [60, 30, 200, 180];
+
+    assert!(drive_look(&mut r, &make_req(840, page, 640)).guesses.is_some());
+    assert!(drive_look(&mut r, &make_req(841, closer, 384)).guesses.is_some());
+    assert_eq!(r.network_work.look_readings.len(), 2);
+
+    let eb = pipelines(&r.device).elem_bytes();
+    let capture_page = crate::texture_bytes_for(
+        wgpu::Extent3d { width: PAGE_SIZE, height: PAGE_SIZE, depth_or_array_layers: 1 },
+        1,
+        wgpu::TextureDimension::D2,
+        r.device.working_format(),
+    );
+    let budget = r.factory.memory_budget().clone();
+    let req_last = make_req(842, last_crop, 768);
+    let peak_last = super::reading::look_peak_bytes(eb, &req_last, true, capture_page);
+    let squeeze_last = budget.admit_import(budget.import_headroom_bytes() - (peak_last - 4096)).unwrap();
+    let refused_last = drive_look(&mut r, &req_last);
+    drop(squeeze_last);
+    assert!(refused_last.guesses.is_none(), "short-lived 768 last look over budget must refuse");
+    assert_eq!(r.network_work.look_readings.len(), 2, "768 last look refusal must keep both 640 page and 384 finding readings");
+    assert!(r.network_work.look_readings.iter().any(|k| k.reading.region == page && k.reading.side == 640));
+
+    assert!(drive_look(&mut r, &make_req(843, last_crop, 768)).guesses.is_some());
+    assert_eq!(r.network_work.look_readings.len(), 3);
+    let last_kept_bytes = r.network_work.look_readings[2].reading.retained_bytes();
+    let req_next = make_req(844, next_crop, 384);
+    let peak_next = super::reading::look_peak_bytes(eb, &req_next, true, capture_page);
+    let squeeze_next = budget.admit_import(budget.import_headroom_bytes() - (peak_next - last_kept_bytes / 2)).unwrap();
+    let next_look = drive_look(&mut r, &req_next);
+    drop(squeeze_next);
+    assert!(next_look.guesses.is_some(), "evicting the short-lived 768 last look must let the next finding look succeed");
+    assert!(
+        r.network_work.look_readings.iter().any(|k| k.reading.region == page && k.reading.side == 640),
+        "640 whole-page reading must survive when a short-lived 768 last look can be evicted"
+    );
+    assert!(
+        r.network_work.look_readings.iter().all(|k| k.reading.side != 768),
+        "short-lived 768 last look must be evicted before the older 640 whole-page reading"
+    );
+}
+
+#[test]
+fn in_progress_page_read_ahead_survives_first_stroke_without_restarting_encoder() {
+    use layer_render::CanvasRenderer;
+    let (doc, extent) = make_look_scene_doc();
+    let mut r = WgpuRasterizer::new_native_headless(DocumentColor {
+        space: RgbSpace::Srgb,
+        depth: SampleDepth::F32,
+    })
+    .unwrap();
+    r.load_object_weights(Arc::from(shipped_selection_weights())).unwrap();
+    crate::test_support::submit_settled(&mut r, FramePacket { reset_layers: true, ..packet(doc.scene(), extent) });
+    let source = layer_render::RegionSource::Scene { snapshot: doc.snapshot(), scope: SceneScope::All };
+    let page = [0, 0, extent[0], extent[1]];
+    let pre = layer_render::LookRequest {
+        id: 850,
+        stroke: 0,
+        source: source.clone(),
+        region: page,
+        side: 640,
+        points: Arc::from([]),
+        marks: Arc::from([]),
+        previous: None,
+    };
+    let start_passes = r.metrics.command_passes;
+    r.prepare_look(Some(&pre));
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(180);
+    let mid_passes = loop {
+        assert!(std::time::Instant::now() < deadline, "pre-read never reached mid-reading");
+        r.step_object_prefetch().unwrap();
+        r.compilation.drive();
+        let _ = r.device.poll(wgpu::PollType::Poll);
+        if let Some(super::reading::ActiveJob::Look(job)) = &r.network_work.active
+            && let super::reading::LookState::Reading(rjob) = &job.state
+            && rjob.completed_passes >= rjob.total_passes / 4
+            && !rjob.run.steps.is_empty()
+        {
+            break rjob.completed_passes;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    };
+
+    let [w4, h4] = layer_render::look_cells(extent[0], extent[1], 640);
+    let mut marks = vec![[0.0f32; 2]; (w4 * h4) as usize];
+    marks[(h4 / 2 * w4 + w4 / 2) as usize] = [1.0, 0.0];
+    let stroke1 = layer_render::LookRequest {
+        id: 851,
+        stroke: 1,
+        source,
+        region: page,
+        side: 640,
+        points: Arc::from([layer_render::SnapPoint { x: 160.0, y: 120.0, adding: true }]),
+        marks: marks.into(),
+        previous: None,
+    };
+    let before_stroke = crate::test_support::PassCounts::snapshot();
+    r.prepare_look(Some(&stroke1));
+    assert!(
+        matches!(
+            &r.network_work.active,
+            Some(super::reading::ActiveJob::Look(job))
+                if matches!(&job.state, super::reading::LookState::Reading(rjob) if rjob.completed_passes == mid_passes)
+        ),
+        "first stroke asking for the same page and side must continue the running read-ahead instead of cancelling it"
+    );
+
+    let mut restarted_reading = false;
+    let look = loop {
+        assert!(std::time::Instant::now() < deadline, "first stroke look after mid-read-ahead timed out");
+        r.step_object_prefetch().unwrap();
+        if let Some(super::reading::ActiveJob::Look(job)) = &r.network_work.active
+            && let super::reading::LookState::Reading(rjob) = &job.state
+            && rjob.completed_passes < mid_passes
+        {
+            restarted_reading = true;
+        }
+        r.compilation.drive();
+        let _ = r.device.poll(wgpu::PollType::Poll);
+        if let Some(look) = r.take_look() && look.id == stroke1.id {
+            break look;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    };
+    let continued_passes = r.metrics.command_passes - start_passes;
+    let captures_after_stroke = crate::test_support::PassCounts::snapshot().delta(before_stroke).capture_regions;
+    assert!(!restarted_reading, "encoder reading must not restart after first stroke arrives");
+    assert_eq!(captures_after_stroke, 0, "continuing read-ahead must not recapture tiles");
+    assert_eq!(look.id, stroke1.id);
+    assert!(look.guesses.is_some());
+    assert_eq!(r.network_work.look_readings.len(), 1);
+    assert_eq!(r.network_work.look_readings[0].reading.side, 640);
+
+    r.prepare_look(None);
+    let _ = r.device.wait_queue();
+    let solo_start = r.metrics.command_passes;
+    let solo_look = drive_look(&mut r, &layer_render::LookRequest { id: 852, stroke: 2, ..stroke1 });
+    let solo_passes = r.metrics.command_passes - solo_start;
+    assert!(solo_look.guesses.is_some());
+    assert!(
+        continued_passes < solo_passes + (mid_passes as u64 / 2),
+        "continued read-ahead ran too many encoder passes ({continued_passes} vs solo {solo_passes}, mid={mid_passes})"
+    );
+}
+
+#[test]
+fn look_reuses_previous_hint_per_reading_and_idle_prepares_it_without_answer() {
+    use layer_render::CanvasRenderer;
+    let (doc, extent) = make_look_scene_doc();
+    let mut r = WgpuRasterizer::new_native_headless(DocumentColor {
+        space: RgbSpace::Srgb,
+        depth: SampleDepth::F32,
+    })
+    .unwrap();
+    r.load_object_weights(Arc::from(shipped_selection_weights())).unwrap();
+    crate::test_support::submit_settled(&mut r, FramePacket { reset_layers: true, ..packet(doc.scene(), extent) });
+    let source = layer_render::RegionSource::Scene { snapshot: doc.snapshot(), scope: SceneScope::All };
+    let budget = r.factory.memory_budget().clone();
+    let make_sel = |rect: [u32; 4]| -> Arc<layer_core::Selection> {
+        let stride = extent[0].div_ceil(4);
+        let mut words = vec![0u32; (stride * extent[1]) as usize];
+        for y in rect[1]..rect[3] {
+            for x in rect[0]..rect[2] {
+                words[(y * stride + x / 4) as usize] |= 255u32 << ((x % 4) * 8);
+            }
+        }
+        Arc::new(layer_core::Selection::pixels(Arc::new(
+            layer_core::SelectionPixels::bytes(extent, rect, words).unwrap(),
+        )))
+    };
+    let sel_a = make_sel([48, 32, 180, 176]);
+    let sel_b = make_sel([120, 64, 272, 208]);
+    let page = [0, 0, extent[0], extent[1]];
+    let closer = [40, 20, 240, 200];
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(180);
+
+    let drive_idle = |r: &mut WgpuRasterizer, req: &layer_render::LookRequest| -> (bool, bool) {
+        r.prepare_look(Some(req));
+        let (mut saw_reading, mut saw_answer) = (false, false);
+        loop {
+            assert!(std::time::Instant::now() < deadline, "idle look {} timed out", req.id);
+            r.step_object_prefetch().unwrap();
+            if let Some(super::reading::ActiveJob::Look(job)) = &r.network_work.active {
+                match job.state {
+                    super::reading::LookState::Reading(_) => saw_reading = true,
+                    super::reading::LookState::Answer { .. } | super::reading::LookState::Readback(_) => saw_answer = true,
+                    super::reading::LookState::PreparePrevious => {}
+                }
+            }
+            r.compilation.drive();
+            let _ = r.device.poll(wgpu::PollType::Poll);
+            if r.take_look().is_some() {
+                saw_answer = true;
+            }
+            if r.look_outstanding().is_none() && r.network_work.active.is_none() {
+                crate::test_support::complete(r);
+                return (saw_reading, saw_answer);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+    };
+    let drive_tracked = |r: &mut WgpuRasterizer, req: &layer_render::LookRequest| -> (layer_render::Look, bool) {
+        r.prepare_look(Some(req));
+        let mut saw_prepare = false;
+        let look = loop {
+            assert!(std::time::Instant::now() < deadline, "look {} timed out", req.id);
+            r.step_object_prefetch().unwrap();
+            if matches!(
+                &r.network_work.active,
+                Some(super::reading::ActiveJob::Look(job)) if matches!(job.state, super::reading::LookState::PreparePrevious)
+            ) {
+                saw_prepare = true;
+            }
+            r.compilation.drive();
+            let _ = r.device.poll(wgpu::PollType::Poll);
+            if let Some(look) = r.take_look() {
+                crate::test_support::complete(r);
+                break look;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        };
+        (look, saw_prepare)
+    };
+    let kept_hint = |r: &WgpuRasterizer, region: [u32; 4], side: u32| -> wgpu::Buffer {
+        r.network_work
+            .look_readings
+            .iter()
+            .find(|k| k.reading.region == region && k.reading.side == side)
+            .and_then(|k| k.previous.as_ref())
+            .expect("kept reading must cache previous hint")
+            .1
+            .clone()
+    };
+
+    let pre_a = layer_render::LookRequest {
+        id: 860,
+        stroke: 0,
+        source: source.clone(),
+        region: page,
+        side: 640,
+        points: Arc::from([]),
+        marks: Arc::from([]),
+        previous: Some(sel_a.clone()),
+    };
+    let (saw_reading_0, saw_answer_0) = drive_idle(&mut r, &pre_a);
+    assert!(saw_reading_0, "cold idle read-ahead must read the whole page");
+    assert!(!saw_answer_0, "idle read-ahead must not run an unused answer pass");
+    assert!(r.take_look().is_none());
+    assert_eq!(r.frame_demand(), layer_render::FrameDemand::Wait);
+    assert_eq!(r.network_work.look_readings.len(), 1);
+    let page_hint_a = kept_hint(&r, page, 640);
+    let [pw4, ph4] = layer_render::look_cells(extent[0], extent[1], 640);
+    let page_hint_bytes = u64::from(pw4) * u64::from(ph4) * 4;
+    let expected_kept = r.network_work.look_readings[0].reading.retained_bytes() + page_hint_bytes;
+    assert_eq!(r.look_storage_bytes(), expected_kept, "cached previous hint bytes must be counted with its reading");
+    assert_eq!(budget.snapshot().reserved_bytes, expected_kept);
+
+    let req_page_1 = layer_render::LookRequest {
+        id: 861,
+        stroke: 1,
+        source: source.clone(),
+        region: page,
+        side: 640,
+        points: Arc::from([layer_render::SnapPoint { x: 160.0, y: 120.0, adding: true }]),
+        marks: Arc::from([]),
+        previous: Some(Arc::new((*sel_a).clone())),
+    };
+    let req_page_2 = layer_render::LookRequest {
+        id: 862,
+        points: Arc::from([layer_render::SnapPoint { x: 170.0, y: 125.0, adding: true }]),
+        previous: Some(Arc::new((*sel_a).clone())),
+        ..req_page_1.clone()
+    };
+    let (page_1, prep_p1) = drive_tracked(&mut r, &req_page_1);
+    assert_eq!(kept_hint(&r, page, 640), page_hint_a, "first question after idle read-ahead must keep the same hint buffer");
+    let (page_2, prep_p2) = drive_tracked(&mut r, &req_page_2);
+    assert_eq!(kept_hint(&r, page, 640), page_hint_a, "second question with same selection stamp must keep the same hint buffer");
+    assert!(!prep_p1 && !prep_p2);
+    assert!(page_1.guesses.is_some() && page_2.guesses.is_some());
+
+    let req_closer_1 = layer_render::LookRequest {
+        id: 863,
+        stroke: 1,
+        source: source.clone(),
+        region: closer,
+        side: 384,
+        points: Arc::from([layer_render::SnapPoint { x: 160.0, y: 120.0, adding: true }]),
+        marks: Arc::from([]),
+        previous: Some(Arc::new((*sel_a).clone())),
+    };
+    let (closer_1, _) = drive_tracked(&mut r, &req_closer_1);
+    assert!(closer_1.guesses.is_some());
+    let closer_hint_a = kept_hint(&r, closer, 384);
+    assert_ne!(closer_hint_a, page_hint_a, "different region and side must build its own hint buffer");
+
+    let req_closer_2 = layer_render::LookRequest {
+        id: 864,
+        points: Arc::from([layer_render::SnapPoint { x: 170.0, y: 125.0, adding: true }]),
+        previous: Some(Arc::new((*sel_a).clone())),
+        ..req_closer_1.clone()
+    };
+    let (closer_2, prep_c2) = drive_tracked(&mut r, &req_closer_2);
+    assert!(!prep_c2);
+    assert_eq!(kept_hint(&r, closer, 384), closer_hint_a, "second question on closer view must reuse the same hint buffer");
+
+    let req_closer_b = layer_render::LookRequest {
+        id: 865,
+        stroke: 2,
+        previous: Some(sel_b.clone()),
+        ..req_closer_2.clone()
+    };
+    let (closer_b, _) = drive_tracked(&mut r, &req_closer_b);
+    assert!(closer_b.guesses.is_some());
+    let closer_hint_b = kept_hint(&r, closer, 384);
+    assert_ne!(closer_hint_b, closer_hint_a, "changed selection on same reading must build a new hint buffer");
+    assert_ne!(closer_b.previous, closer_2.previous);
+
+    let pre_b = layer_render::LookRequest { id: 866, previous: Some(sel_b.clone()), ..pre_a };
+    let (saw_reading_b, saw_answer_b) = drive_idle(&mut r, &pre_b);
+    assert!(!saw_reading_b, "idle hint refresh for new selection must not re-read the picture");
+    assert!(!saw_answer_b, "idle hint refresh must not run an unused answer pass");
+    assert_eq!(r.frame_demand(), layer_render::FrameDemand::Wait);
+    let page_hint_b = kept_hint(&r, page, 640);
+    assert_ne!(page_hint_b, page_hint_a, "idle hint refresh must replace the page hint buffer");
+
+    let req_page_b = layer_render::LookRequest {
+        id: 867,
+        stroke: 3,
+        previous: Some(Arc::new((*sel_b).clone())),
+        ..req_page_1.clone()
+    };
+    let (page_b, prep_pb) = drive_tracked(&mut r, &req_page_b);
+    assert!(!prep_pb);
+    assert_eq!(kept_hint(&r, page, 640), page_hint_b, "stroke after idle hint refresh must reuse the refreshed page hint buffer");
+
+    r.prepare_look(None);
+    let _ = r.device.wait_queue();
+    assert_eq!(r.look_storage_bytes(), 0, "clearing readings must release cached previous hints");
+    assert_eq!(budget.snapshot().reserved_bytes, 0);
+
+    let fresh_page_2 = drive_look(&mut r, &layer_render::LookRequest { id: 870, stroke: 4, ..req_page_2 });
+    assert_eq!(page_2.guesses, fresh_page_2.guesses);
+    assert_eq!(page_2.ratings, fresh_page_2.ratings);
+    assert_eq!(page_2.previous, fresh_page_2.previous);
+
+    r.prepare_look(None);
+    let _ = r.device.wait_queue();
+    let fresh_page_b = drive_look(&mut r, &layer_render::LookRequest { id: 871, stroke: 5, ..req_page_b });
+    assert_eq!(page_b.guesses, fresh_page_b.guesses);
+    assert_eq!(page_b.ratings, fresh_page_b.ratings);
+    assert_eq!(page_b.previous, fresh_page_b.previous);
 }

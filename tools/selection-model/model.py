@@ -8,6 +8,7 @@ from safetensors.torch import load_file
 from torch import nn
 
 WIDTH = 256
+CELL = 16
 GUESSES = 4
 NOT_A_POINT = -1
 
@@ -203,7 +204,7 @@ class StrokeEncoder(nn.Module):
         y, x = torch.meshgrid(steps, steps, indexing="ij")
         return self.place(torch.stack([x, y], -1)).permute(2, 0, 1)[None]
 
-    def forward(self, points, kinds, previous, painted, size, side):
+    def forward(self, points, kinds, previous, painted, size):
         kinds = kinds[..., None]
         tokens = torch.where(kinds == NOT_A_POINT, self.not_a_point_embed.weight, self.place((points + 0.5) / size))
         tokens = tokens + (kinds == 0) * self.point_embeddings[0].weight + (kinds == 1) * self.point_embeddings[1].weight
@@ -284,7 +285,7 @@ class SelectionModel(nn.Module):
             self.outline_decoder = None
 
     def decode(self, reading, points, kinds, previous, size, painted, padding=None):
-        side = reading[0].shape[-1]
-        tokens, hint = self.prompt_encoder(points, kinds, previous, painted, size, side)
+        rows, columns = reading[0].shape[-2:]
+        tokens, hint = self.prompt_encoder(points, kinds, previous, painted, size)
         real = None if padding is None else F.pad(~padding, (1 + GUESSES, 0), value=True)[:, None, None]
-        return self.mask_decoder(reading, self.prompt_encoder.grid(side), tokens, hint, real)
+        return self.mask_decoder(reading, self.prompt_encoder.grid(size // CELL)[..., :rows, :columns], tokens, hint, real)

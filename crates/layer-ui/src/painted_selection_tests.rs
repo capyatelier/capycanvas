@@ -787,7 +787,7 @@ mod painted_selection_checks {
         invoke(&mut s, CommandId::SelectionSnap);
         s.frame(2, 2).unwrap();
         assert!(s.selection_tools.options.brush.snap);
-        assert!(s.engine.backend().look_wish.is_none(), "no look until a stroke starts");
+        assert!(s.engine.backend().look_wish.as_ref().is_some_and(|w| w.stroke == 0 && w.points.is_empty() && w.marks.is_empty()), "turning Snap on pre-reads whole page");
 
         s.dispatch(UiAction::SetToolSetting { id: "selection_brush_size".into(), value: 40. }).unwrap();
         let before_undo = s.engine.undo_len();
@@ -811,7 +811,7 @@ mod painted_selection_checks {
         assert!((first_paint.dabs[0].radii[0] - 16.0).abs() < 0.25);
 
         let req = s.engine.backend().look_wish.clone().expect("look asked while pen is down");
-        assert_eq!(req.side, 256);
+        assert_eq!(req.side, 640);
         assert!(req.previous.is_none());
         assert!(!req.points.is_empty());
 
@@ -856,16 +856,17 @@ mod painted_selection_checks {
         let subject = disc_at(120., 300., 50.);
         let mut tick = 2;
 
+        let pre_reads = s.engine.backend().look_requests.len();
         lift_snap_stroke(&mut s, 100., tick);
-        assert_eq!(s.engine.backend().look_requests.len(), 1);
+        assert_eq!(s.engine.backend().look_requests.len(), pre_reads + 1);
 
         tick += 1;
         lift_snap_stroke(&mut s, 140., tick);
-        assert_eq!(s.engine.backend().look_requests.len(), 1, "second stroke waits for first");
+        assert_eq!(s.engine.backend().look_requests.len(), pre_reads + 1, "second stroke waits for first");
 
         settle_snap_stroke(&mut s, &subject, 255, &mut tick);
         let after_first = s.engine.document().working.selection.clone().expect("first selection");
-        assert!(s.engine.backend().look_requests.len() >= 2, "second stroke starts after first commits");
+        assert!(s.engine.backend().look_requests.len() >= pre_reads + 2, "second stroke starts after first commits");
         let second_req = s.engine.backend().look_requests.last().unwrap();
         assert!(second_req.previous.is_some());
         assert!(second_req.points.len() >= 2, "second stroke sees earlier stroke points");
@@ -890,7 +891,7 @@ mod painted_selection_checks {
 
         tick += 1;
         lift_snap_stroke(&mut s, 100., tick);
-        assert_eq!(s.engine.backend().look_requests.len(), 1);
+        assert_eq!(s.engine.backend().look_requests.iter().filter(|r| r.stroke > 0).count(), 1);
         let new_doc = Document::new(
             layer_core::PortableId::random(),
             128,
@@ -1054,9 +1055,11 @@ mod painted_selection_checks {
         assert!(s.painted_selections.has_contact());
         assert!(s.engine.backend().look_wish.is_some());
         let cancels_before = s.engine.backend().selection_cancels;
+        let clears_before = s.engine.backend().look_cleared;
         escape(&mut s);
         assert!(!s.painted_selections.busy());
-        assert!(s.engine.backend().look_wish.is_none());
+        assert!(s.engine.backend().look_cleared > clears_before);
+        assert!(s.engine.backend().look_wish.as_ref().is_none_or(|w| w.stroke == 0));
         assert_eq!(s.engine.backend().selection_cancels, cancels_before + 1);
         send(&mut s, PenPhase::Up, 120.);
         tick += 1;
@@ -1074,12 +1077,14 @@ mod painted_selection_checks {
         assert!(!s.painting_selection());
 
         let look_count = s.engine.backend().look_requests.len();
+        let clears_before = s.engine.backend().look_cleared;
         tick += 1;
         lift_snap_stroke(&mut s, 180., tick);
         escape(&mut s);
         assert!(!s.painting_selection());
-        assert!(s.engine.backend().look_wish.is_none());
-        assert_eq!(s.engine.backend().look_requests.len(), look_count + 1);
+        assert!(s.engine.backend().look_cleared > clears_before);
+        assert!(s.engine.backend().look_wish.as_ref().is_none_or(|w| w.stroke == 0));
+        assert_eq!(s.engine.backend().look_requests.iter().skip(look_count).filter(|r| r.stroke > 0).count(), 1);
     }
 
     #[test]
@@ -1834,8 +1839,8 @@ mod painted_selection_checks {
             tick += 1;
             s.frame(tick, tick).unwrap();
         }
-        assert!(down_sides.iter().any(|&(_, side)| side == 384));
-        assert!(s.engine.backend().selection_updates.last().and_then(|u| u.area.as_ref()).is_some_and(|a| a.side == 384 && a.settle.is_none()));
+        assert!(down_sides.iter().any(|&(_, side)| side == 640));
+        assert!(s.engine.backend().selection_updates.last().and_then(|u| u.area.as_ref()).is_some_and(|a| a.side == 640 && a.settle.is_none()));
         assert_eq!(s.engine.undo_len(), undo_before);
 
         let updates_before_lift = s.engine.backend().selection_updates.len();
@@ -1845,28 +1850,29 @@ mod painted_selection_checks {
 
         let last_req = loop {
             let req = s.engine.backend().look_wish.clone().expect("look asked after lift");
-            if req.side == 768 { break req; }
+            if req.side > 640 { break req; }
             assert!(!s.engine.backend().selection_updates.last().unwrap().finish);
             s.engine.backend_mut().look_replies.push_back(look_for(&req, &large));
             tick += 1;
             s.frame(tick, tick).unwrap();
         };
-        assert_eq!(last_req.side, 768);
-        assert_eq!(last_req.marks.len(), 192 * 192);
+        assert!(last_req.side > 640 && last_req.side <= 768 && last_req.side.is_multiple_of(16));
+        let [lw4, lh4] = layer_render::look_cells(last_req.region[2], last_req.region[3], last_req.side);
+        assert_eq!(last_req.marks.len(), (lw4 * lh4) as usize);
         assert!(s.painted_selections.snap_lifted());
         assert!(
             s.engine.backend().selection_updates[updates_before_lift..].iter().all(|u| !u.finish && u.area.is_some()),
-            "live area stays visible without finishing or flickering during 768 look"
+            "live area stays visible without finishing or flickering during last look"
         );
 
         s.engine.backend_mut().look_replies.push_back(look_for(&last_req, &large));
         tick += 1;
         s.frame(tick, tick).unwrap();
-        assert_eq!(s.engine.backend().look_wish.as_ref().map(|r| r.id), Some(last_req.id), "no second 768 look asked");
+        assert_eq!(s.engine.backend().look_wish.as_ref().map(|r| r.id), Some(last_req.id), "no second last look asked");
         let final_update = s.engine.backend().selection_updates.last().unwrap().clone();
         assert!(final_update.finish);
         let final_area = final_update.area.as_ref().expect("final settle area");
-        assert_eq!(final_area.side, 768);
+        assert_eq!((final_area.region, final_area.side), (last_req.region, last_req.side));
         assert_eq!(final_area.cells.len(), final_area.grid()[0] as usize * final_area.grid()[1] as usize);
         assert_eq!(final_area.settle.as_ref().unwrap().marks.len(), final_area.cells.len());
 
@@ -1889,9 +1895,9 @@ mod painted_selection_checks {
         pen_doc(&mut s, PenPhase::Up, 840., 600.);
         tick += 1;
         s.frame(tick, tick).unwrap();
-        let req_768 = loop {
+        let req_last = loop {
             let req = s.engine.backend().look_wish.clone().expect("look asked");
-            if req.side == 768 { break req; }
+            if req.side > 640 { break req; }
             s.engine.backend_mut().look_replies.push_back(look_for(&req, &large));
             tick += 1;
             s.frame(tick, tick).unwrap();
@@ -1906,18 +1912,18 @@ mod painted_selection_checks {
         s.frame(tick, tick).unwrap();
         let first_finish = s.engine.backend().selection_updates.last().unwrap().clone();
         assert!(first_finish.finish, "first stroke settles immediately when second stroke queues");
-        assert_eq!(first_finish.area.as_ref().unwrap().side, 384, "commits with shown 384 answer");
+        assert_eq!(first_finish.area.as_ref().unwrap().side, 640, "commits with shown 640 answer");
         snap_paint_reply(&mut s, 255, 600, 500);
         tick += 1;
         s.frame(tick, tick).unwrap();
         assert_eq!(s.engine.undo_len(), 1);
 
         let second_req = s.engine.backend().look_wish.clone().expect("second stroke asks its own look");
-        assert_ne!(second_req.id, req_768.id);
-        s.engine.backend_mut().look_replies.push_back(look_for(&req_768, &large));
+        assert_ne!(second_req.id, req_last.id);
+        s.engine.backend_mut().look_replies.push_back(look_for(&req_last, &large));
         tick += 1;
         s.frame(tick, tick).unwrap();
-        assert_eq!(s.engine.backend().look_wish.as_ref().map(|r| r.id), Some(second_req.id), "stale skipped 768 reply must not reach second stroke");
+        assert_eq!(s.engine.backend().look_wish.as_ref().map(|r| r.id), Some(second_req.id), "stale skipped last reply must not reach second stroke");
 
         settle_snap_stroke(&mut s, disc_at(310., 300., 40.), 255, &mut tick);
         assert_eq!(s.engine.undo_len(), 2);
@@ -1928,17 +1934,19 @@ mod painted_selection_checks {
         s.frame(tick, tick).unwrap();
         loop {
             let req = s.engine.backend().look_wish.clone().expect("look asked");
-            if req.side == 768 { break; }
+            if req.side > 640 { break; }
             s.engine.backend_mut().look_replies.push_back(look_for(&req, &large));
             tick += 1;
             s.frame(tick, tick).unwrap();
         }
+        let shown_side = s.engine.backend().selection_updates.last().unwrap().area.as_ref().unwrap().side;
+        assert_eq!(shown_side, 384);
         invoke(&mut s, CommandId::Lasso);
         assert_eq!(s.frame_demand(), layer_render::FrameDemand::Work);
         tick += 1;
         s.frame(tick, tick).unwrap();
         let cmd_finish = s.engine.backend().selection_updates.last().unwrap().clone();
-        assert!(cmd_finish.finish && cmd_finish.area.as_ref().unwrap().side == 384, "waiting tool change skips 768 look");
+        assert!(cmd_finish.finish && cmd_finish.area.as_ref().unwrap().side == shown_side, "waiting tool change skips last look");
         snap_paint_reply(&mut s, 255, 600, 500);
         for _ in 0..4 {
             tick += 1;
@@ -1946,6 +1954,220 @@ mod painted_selection_checks {
         }
         assert_eq!(s.engine.undo_len(), 3);
         assert_eq!(s.layer_interaction.tool.selection_tool(), Some(SelectionTool::Lasso));
+    }
+
+    #[test]
+    fn snap_waiting_second_stroke_drops_last_look_in_either_delivery_order() {
+        let sample_area = |area: &layer_render::PaintArea, x: f32, y: f32| -> f32 {
+            let [gw, gh] = area.grid();
+            let cw = area.region[2] as f32 / gw as f32;
+            let ch = area.region[3] as f32 / gh as f32;
+            let cx = ((x - area.region[0] as f32) / cw).floor() as usize;
+            let cy = ((y - area.region[1] as f32) / ch).floor() as usize;
+            area.cells[cy * gw as usize + cx]
+        };
+        let capture_area = |s: &mut UiSession<Recorder>, area: &layer_render::PaintArea| {
+            let update = s.engine.backend().selection_updates.last().unwrap().clone();
+            let extent = s.engine.document().composition().size;
+            let stride = extent[0].div_ceil(4);
+            let mut words = vec![0u32; (stride * extent[1]) as usize];
+            let [gw, gh] = area.grid();
+            let cw = area.region[2] as f32 / gw as f32;
+            let ch = area.region[3] as f32 / gh as f32;
+            for py in area.region[1]..(area.region[1] + area.region[3]).min(extent[1]) {
+                let cy = (((py as f32 + 0.5 - area.region[1] as f32) / ch).floor() as usize).min(gh as usize - 1);
+                for px in area.region[0]..(area.region[0] + area.region[2]).min(extent[0]) {
+                    let cx = (((px as f32 + 0.5 - area.region[0] as f32) / cw).floor() as usize).min(gw as usize - 1);
+                    if area.cells[cy * gw as usize + cx] > 0.0 {
+                        words[(py * stride + px / 4) as usize] |= 255u32 << ((px % 4) * 8);
+                    }
+                }
+            }
+            s.engine.backend_mut().selection_reply = Some(layer_render::SelectionPaintResult {
+                changed: true,
+                request_id: update.id,
+                pixels: std::sync::Arc::new(layer_core::SelectionPixels::bytes(extent, [0, 0, extent[0], extent[1]], words).unwrap()),
+            });
+        };
+        let run = |reply_before_poll: bool| {
+            let mut s = large_snapping_session();
+            let large = disc_at(800., 600., 360.);
+            let smaller = disc_at(800., 600., 280.);
+            let mut tick = 2;
+
+            pen_doc(&mut s, PenPhase::Down, 760., 600.);
+            pen_doc(&mut s, PenPhase::Up, 840., 600.);
+            tick += 1;
+            s.frame(tick, tick).unwrap();
+            let req_last = loop {
+                let req = s.engine.backend().look_wish.clone().expect("look asked");
+                if req.side > 640 { break req; }
+                s.engine.backend_mut().look_replies.push_back(look_for(&req, &large));
+                tick += 1;
+                s.frame(tick, tick).unwrap();
+            };
+
+            pen_doc(&mut s, PenPhase::Down, 300., 300.);
+            pen_doc(&mut s, PenPhase::Up, 320., 300.);
+            if reply_before_poll {
+                s.engine.backend_mut().look_replies.push_back(look_for(&req_last, &smaller));
+            }
+            tick += 1;
+            s.frame(tick, tick).unwrap();
+            let first_finish = s.engine.backend().selection_updates.last().unwrap().clone();
+            assert!(first_finish.finish, "reply_before_poll={reply_before_poll}");
+            let area = first_finish.area.as_ref().unwrap().clone();
+            assert!(sample_area(&area, 1120., 600.) > 0.0, "reply_before_poll={reply_before_poll}: detail reply must not shrink A from r=360 to r=280");
+            capture_area(&mut s, &area);
+            if !reply_before_poll {
+                s.engine.backend_mut().look_replies.push_back(look_for(&req_last, &smaller));
+            }
+            tick += 1;
+            s.frame(tick, tick).unwrap();
+
+            settle_snap_stroke(&mut s, disc_at(310., 300., 40.), 255, &mut tick);
+            assert_eq!(s.engine.undo_len(), 2);
+            invoke(&mut s, CommandId::Undo);
+            let restored = s.engine.document().working.selection.as_ref().unwrap();
+            assert!(restored.coverage_at(Point { x: 1120., y: 600. }) > 0.5, "reply_before_poll={reply_before_poll}");
+            (area.region, area.side, area.cells.clone(), area.settle.as_ref().map(|s| (s.marks.clone(), s.antialias)))
+        };
+        assert_eq!(run(true), run(false));
+    }
+
+    #[test]
+    fn snap_first_refusal_with_queued_move_and_lift_asks_again_instead_of_abandoning() {
+        let mut s = large_snapping_session();
+        let mut tick = 2;
+        pen_doc(&mut s, PenPhase::Down, 500., 500.);
+        s.frame(tick, tick).unwrap();
+        let first = s.engine.backend().look_wish.clone().expect("first page look");
+
+        pen_doc(&mut s, PenPhase::Move, 900., 500.);
+        pen_doc(&mut s, PenPhase::Up, 900., 500.);
+        s.engine.backend_mut().look_replies.push_back(layer_render::Look::refused(&first));
+        tick += 1;
+        s.frame(tick, tick).unwrap();
+        assert!(s.state.notice.is_none(), "queued Move+Up with first refusal must not abandon with notice");
+        assert!(s.painted_selections.busy(), "stroke must stay active to re-ask");
+        let second = s.engine.backend().look_wish.clone().expect("fresh look must be asked");
+        assert_ne!(second.id, first.id, "must request a new look after queued Move+Up");
+
+        settle_snap_stroke(&mut s, disc_at(700., 500., 240.), 255, &mut tick);
+        assert!(!s.painted_selections.busy());
+        assert!(s.state.notice.is_none());
+        assert_eq!(s.engine.undo_len(), 1);
+    }
+
+    #[test]
+    fn snap_pre_reads_whole_page_once_when_ready_refreshes_on_picture_change_and_skips_while_stroke_is_down() {
+        let mut s = session(Platform::Gtk);
+        s.engine.backend_mut().object_weights_loaded = Some(false);
+        invoke(&mut s, CommandId::SelectionBrush);
+        invoke(&mut s, CommandId::SelectionSnap);
+        s.frame(1, 1).unwrap();
+        assert!(s.engine.backend().look_requests.is_empty(), "must not pre-read before weights are loaded");
+
+        let load_id = s.state.requests.iter().find_map(|r| matches!(r.kind, HostRequestKind::LoadSelectionModel).then_some(r.id)).expect("model load requested");
+        s.complete_selection_model_load(load_id, Some(std::sync::Arc::from(&b"weights"[..]))).unwrap();
+        assert_eq!(s.engine.backend().look_requests.len(), 1, "turning Snap on with loaded network sends one pre-read");
+        let first = s.engine.backend().look_requests[0].clone();
+        assert_eq!((first.stroke, first.region, first.side), (0, [0, 0, 1000, 1000], 640));
+        assert!(first.points.is_empty() && first.marks.is_empty() && first.previous.is_none());
+
+        s.engine.backend_mut().look_replies.push_back(look_for(&first, disc_at(500., 500., 100.)));
+        for tick in 2..=4 {
+            s.frame(tick, tick).unwrap();
+        }
+        assert!(s.engine.backend().look_replies.is_empty(), "pre-read reply with no gesture is drained and ignored");
+        assert!(s.engine.document().working.selection.is_none());
+        assert_eq!(s.engine.backend().look_requests.len(), 1, "following frames must not resend pre-read");
+
+        let owner = s.engine.document().working.occurrence.unwrap();
+        let move_edit = s.engine.document().move_layers_edit(&[(owner, [16, 0])]).unwrap();
+        s.engine.apply_edit(move_edit).unwrap();
+        s.prepare_region_tools();
+        assert_eq!(s.engine.backend().look_requests.len(), 2, "picture change must trigger one new pre-read");
+        let second = s.engine.backend().look_requests[1].clone();
+        assert_eq!((second.stroke, second.region, second.side), (0, [0, 0, 1000, 1000], 640));
+        assert!(second.points.is_empty() && second.marks.is_empty() && second.id != first.id);
+        s.frame(5, 5).unwrap();
+        assert_eq!(s.engine.backend().look_requests.len(), 2);
+
+        send(&mut s, PenPhase::Down, 100.);
+        send(&mut s, PenPhase::Move, 120.);
+        s.frame(6, 6).unwrap();
+        let while_down = s.engine.backend().look_requests.len();
+        let stroke_first = s.engine.backend().look_requests.last().expect("first stroke look");
+        assert!(stroke_first.stroke > 0 && !stroke_first.points.is_empty());
+        assert_eq!((stroke_first.region, stroke_first.side), (second.region, second.side));
+        s.prepare_region_tools();
+        s.frame(7, 7).unwrap();
+        assert_eq!(s.engine.backend().look_requests.len(), while_down, "must not send pre-read while a stroke is down");
+
+        let mut moving = session(Platform::Gtk);
+        moving.state.camera.zoom_to(2.0).unwrap();
+        let _ = moving.quick_pinch_from(moving.state.camera.clone(), false, 10);
+        assert!(moving.animating_view());
+        invoke(&mut moving, CommandId::SelectionBrush);
+        invoke(&mut moving, CommandId::SelectionSnap);
+        moving.frame(1, 1).unwrap();
+        assert!(moving.engine.backend().look_requests.is_empty(), "must not pre-read while view is moving");
+    }
+
+    #[test]
+    fn snap_idle_read_ahead_prepares_committed_selection_once_and_skips_while_down() {
+        let mut s = snapping_session();
+        let mut tick = 2;
+        let cleared_before = s.engine.backend().look_cleared;
+
+        lift_snap_stroke(&mut s, 100., tick);
+        settle_snap_stroke(&mut s, disc_at(110., 300., 50.), 255, &mut tick);
+        assert_eq!(s.engine.backend().look_cleared, cleared_before, "committing a selection must keep the picture reading");
+        let after_commit = s.engine.backend().look_requests.len();
+        let idle_first = s.engine.backend().look_requests.last().expect("idle selection read-ahead").clone();
+        assert_eq!((idle_first.stroke, idle_first.region, idle_first.side), (0, [0, 0, 1000, 1000], 640));
+        assert!(idle_first.points.is_empty() && idle_first.marks.is_empty());
+        let idle_stamp = idle_first.previous.as_ref().expect("idle read-ahead must carry committed selection").content_version().identity();
+
+        for _ in 0..4 {
+            tick += 1;
+            s.prepare_region_tools();
+            s.frame(tick, tick).unwrap();
+        }
+        assert_eq!(s.engine.backend().look_requests.len(), after_commit, "idle moment must not re-ask for the same selection");
+
+        send(&mut s, PenPhase::Down, 140.);
+        send(&mut s, PenPhase::Move, 160.);
+        tick += 1;
+        s.frame(tick, tick).unwrap();
+        let while_down = s.engine.backend().look_requests.len();
+        let q1 = s.engine.backend().look_requests.last().expect("first correction look").clone();
+        assert!(q1.stroke > 0 && !q1.points.is_empty());
+        let q1_stamp = q1.previous.as_ref().expect("correction look carries previous selection").content_version().identity();
+        assert_eq!(idle_stamp, q1_stamp, "first correction question must carry the same selection version prepared while idle");
+        s.prepare_region_tools();
+        tick += 1;
+        s.frame(tick, tick).unwrap();
+        assert_eq!(s.engine.backend().look_requests.len(), while_down, "must not send idle read-ahead while a stroke is down");
+
+        send(&mut s, PenPhase::Up, 160.);
+        tick += 1;
+        s.frame(tick, tick).unwrap();
+        settle_snap_stroke(&mut s, disc_at(150., 300., 50.), 200, &mut tick);
+        assert_eq!(s.engine.backend().look_cleared, cleared_before, "second committed selection must keep the picture reading");
+        let after_second = s.engine.backend().look_requests.len();
+        let idle_second = s.engine.backend().look_requests.last().expect("idle read-ahead for second selection").clone();
+        assert_eq!((idle_second.stroke, idle_second.region, idle_second.side), (0, [0, 0, 1000, 1000], 640));
+        assert!(idle_second.points.is_empty() && idle_second.marks.is_empty());
+        let idle_stamp2 = idle_second.previous.as_ref().expect("second idle read-ahead must carry new selection").content_version().identity();
+        assert_ne!(idle_stamp, idle_stamp2, "new selection must have a new content version");
+        for _ in 0..4 {
+            tick += 1;
+            s.prepare_region_tools();
+            s.frame(tick, tick).unwrap();
+        }
+        assert_eq!(s.engine.backend().look_requests.len(), after_second, "must not ask again for the second selection");
     }
 
     #[test]
@@ -1958,22 +2180,22 @@ mod painted_selection_checks {
         pen_doc(&mut s, PenPhase::Up, 840., 600.);
         tick += 1;
         s.frame(tick, tick).unwrap();
-        let req_768 = loop {
+        let req_last = loop {
             let req = s.engine.backend().look_wish.clone().expect("look asked");
-            if req.side == 768 { break req; }
+            if req.side > 640 { break req; }
             s.engine.backend_mut().look_replies.push_back(look_for(&req, &large));
             tick += 1;
             s.frame(tick, tick).unwrap();
         };
 
-        s.engine.backend_mut().look_replies.push_back(layer_render::Look::refused(&req_768));
+        s.engine.backend_mut().look_replies.push_back(layer_render::Look::refused(&req_last));
         tick += 1;
         s.frame(tick, tick).unwrap();
-        assert!(s.state.notice.is_none(), "refusal on 768 last look must raise no notice");
-        assert_eq!(s.engine.backend().look_wish.as_ref().map(|r| r.id), Some(req_768.id), "must not ask a second time");
+        assert!(s.state.notice.is_none(), "refusal on last look must raise no notice");
+        assert_eq!(s.engine.backend().look_wish.as_ref().map(|r| r.id), Some(req_last.id), "must not ask a second time");
         let final_update = s.engine.backend().selection_updates.last().unwrap().clone();
         assert!(final_update.finish);
-        assert_eq!(final_update.area.as_ref().unwrap().side, 384);
+        assert_eq!(final_update.area.as_ref().unwrap().side, 640);
 
         snap_paint_reply(&mut s, 255, 600, 500);
         for _ in 0..4 {
@@ -2030,11 +2252,11 @@ mod painted_selection_checks {
         let req = s.engine.backend().look_wish.clone().expect("exiting/reentering stroke asks look");
         let [rx, ry, rw, rh] = req.region;
         let [gw, gh] = layer_render::small_shape(rw, rh, req.side / 4);
-        let s4 = (req.side / 4) as usize;
+        let [w4, _] = layer_render::look_cells(rw, rh, req.side).map(|n| n as usize);
         let mark_at = |x: f32, y: f32| {
             let cx = (((x - rx as f32) / (rw as f32 / gw as f32)).floor() as usize).min(gw as usize - 1);
             let cy = (((y - ry as f32) / (rh as f32 / gh as f32)).floor() as usize).min(gh as usize - 1);
-            req.marks[cy * s4 + cx][0]
+            req.marks[cy * w4 + cx][0]
         };
         assert!(mark_at(20., 200.) > 0.5, "first on-page crossing must be marked");
         assert!(mark_at(20., 320.) > 0.5, "second on-page crossing must be marked");
@@ -2146,7 +2368,7 @@ mod painted_selection_checks {
             }
             assert!(!s.holding_input(), "lifted={lifted}: Escape must clear the waiting Snap contact");
             assert!(!s.painted_selections.busy(), "lifted={lifted}: cancelled held Snap contact must not enter painted_selections");
-            assert!(s.engine.backend().look_requests.is_empty(), "lifted={lifted}: cancelled held Snap contact must not ask for a Look");
+            assert!(s.engine.backend().look_requests.iter().all(|r| r.stroke == 0), "lifted={lifted}: cancelled held Snap contact must not ask for a Look");
             assert!(s.engine.backend().selection_updates.is_empty(), "lifted={lifted}: cancelled held Snap contact must not paint");
         }
     }
@@ -2328,12 +2550,14 @@ mod painted_selection_checks {
         let mut s = snapping_session();
         let mut tick = 2;
         lift_snap_stroke(&mut s, 100., tick);
-        let req = s.engine.backend().look_wish.clone().expect("look request");
-        s.engine.backend_mut().look_replies.push_back(look_for(&req, disc_at(110., 300., 50.)));
         s.engine.backend_mut().selection_paint_error = Some("Selection worker unavailable");
-        tick += 1;
-        let err = s.frame(tick, tick);
-        assert!(err.is_err(), "worker-unavailable error must propagate instead of silently retiring the stroke");
+        let err = (0..8).find_map(|_| {
+            let req = s.engine.backend().look_wish.clone()?;
+            s.engine.backend_mut().look_replies.push_back(look_for(&req, disc_at(110., 300., 50.)));
+            tick += 1;
+            s.frame(tick, tick).err()
+        });
+        assert!(err.is_some(), "worker-unavailable error must propagate instead of silently retiring the stroke");
         assert!(s.painted_selections.busy(), "worker-unavailable error must keep stroke A for replay after recovery");
     }
 

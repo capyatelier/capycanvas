@@ -1467,7 +1467,7 @@ mod snapped_line_checks {
         invoke(&mut big, CommandId::SelectionSnap);
         frame(&mut big);
         assert!(big.engine.backend().outline_map_wish.is_none());
-        assert!(big.engine.backend().look_wish.is_none(), "Paint selection does not read until a stroke starts");
+        assert!(big.engine.backend().look_wish.as_ref().is_some_and(|w| w.stroke == 0 && w.points.is_empty()), "Paint selection pre-reads the whole page when Snap turns on");
     }
 
     #[test]

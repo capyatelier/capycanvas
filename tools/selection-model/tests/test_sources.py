@@ -1,9 +1,13 @@
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 
+import cv2
+
 sys.path.insert(0, str(Path(__file__).parents[1]))
-from sources import ARTWORKS, CUTOUTS, LISTS, PHOTOS, PRODUCTS, held_out, outlines, picture, records, training_pictures
+from kept_out import PAINTINGS, shows_default_painting
+from sources import ARTWORKS, CUTOUTS, IN_A_GLASS, LISTS, PHOTOS, PIECES, PRODUCTS, WORN, held_out, may_be_a_part, outlines, picture, records, training_pictures
 
 CLEARED = {PHOTOS: {"CC BY 2.0"}, ARTWORKS: {"CC0", "Public Domain Mark"}, PRODUCTS: {"CC BY 4.0"}}
 MOST_LOOKED_AT_THREE_TIMES = 1500
@@ -43,6 +47,13 @@ class Sources(unittest.TestCase):
             sources = [chosen["boxes"] is not None, bool(chosen["outlines"]), chosen["look"] == "art" and chosen["boxes"] is None]
             self.assertEqual(sum(sources), 1, chosen["file"])
 
+    def test_only_checked_subjects_count_as_whole(self):
+        for chosen in training_pictures():
+            if chosen["boxes"] is None and not chosen["outlines"]:
+                self.assertTrue(may_be_a_part(chosen, 0), chosen["file"])
+            for number, kind in enumerate(chosen["kinds"]):
+                self.assertEqual(may_be_a_part(chosen, number), kind in WORN + PIECES + IN_A_GLASS, kind)
+
     def test_every_scored_outline_belongs_to_its_picture_and_is_kept(self):
         listed = {picture(PHOTOS, record): {outline["file"] for outline in outlines(record)} for record in records(PHOTOS)}
         for test in records("test"):
@@ -53,6 +64,19 @@ class Sources(unittest.TestCase):
     def test_final_pictures_are_not_used_for_tuning(self):
         sets = {name: {test["picture"] for test in records("test") if test["set"] == name} for name in ("tuning", "final")}
         self.assertFalse(sets["tuning"] & sets["final"])
+
+    def test_default_paintings_are_recognized_and_kept_out_of_training(self):
+        with tempfile.TemporaryDirectory() as folder:
+            for painting in PAINTINGS.glob("*.webp"):
+                image = cv2.imread(str(painting))
+                height, width = image.shape[:2]
+                cv2.imwrite(f"{folder}/{painting.stem}.jpg", cv2.resize(image, None, fx=0.3, fy=0.33))
+                self.assertTrue(shows_default_painting(f"{folder}/{painting.stem}.jpg"), painting.stem)
+                if painting.stem != "architectonic":
+                    cv2.imwrite(f"{folder}/part.jpg", image[height // 4 :, : width // 2])
+                    self.assertTrue(shows_default_painting(f"{folder}/part.jpg"), painting.stem)
+        for other in (PAINTINGS.parent / "filter-previews").glob("c*.webp"):
+            self.assertFalse(shows_default_painting(other), other.stem)
 
 
 if __name__ == "__main__":

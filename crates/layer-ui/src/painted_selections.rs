@@ -156,6 +156,14 @@ impl Gesture {
             snap.pending_path.is_empty() && snap.pending_discs.is_empty() && snap.looks.as_ref().is_some_and(|looks|
                 !looks.has_unseen_area(snap.last_area_revision) && (snap.asking_id.is_some() || !self.ended && looks.has_answer())))
     }
+    fn sync_snap_input(&mut self) {
+        if let Some(snap) = self.snap.as_mut() && let Some(looks) = snap.looks.as_mut() {
+            if !snap.pending_path.is_empty() || !snap.pending_discs.is_empty() {
+                looks.paint(&std::mem::take(&mut snap.pending_path), &std::mem::take(&mut snap.pending_discs));
+            }
+            if self.ended && !looks.is_lifted() { looks.lift(); }
+        }
+    }
 }
 struct RegionJob {
     request: layer_render::RegionRequest,
@@ -168,11 +176,12 @@ pub(super) struct PaintedSelections {
     next_id: u64,
     next_look_id: u64,
     last_look_source: Option<layer_render::RegionSource>,
+    last_look_previous: Option<layer_core::raster::ContentStamp>,
     gestures: VecDeque<Gesture>,
     marks: VecDeque<(layer_core::raster::ContentStamp, Vec<Arc<painted_looks::PaintedStroke>>)>,
 }
 impl PaintedSelections {
-    pub fn renderer_replaced(&mut self) { self.gestures.clear(); self.last_look_source = None; }
+    pub fn renderer_replaced(&mut self) { self.gestures.clear(); self.last_look_source = None; self.last_look_previous = None; }
     pub fn clear_marks(&mut self) { self.marks.clear(); }
     pub fn busy(&self) -> bool { !self.gestures.is_empty() }
     pub fn has_contact(&self) -> bool { self.gestures.back().is_some_and(|g| !g.ended) }
@@ -420,13 +429,32 @@ impl<R: CanvasRenderer> UiSession<R> {
         self.spend_stroke_undo(self.painted_selections.gestures.len() + self.region_tools.lines.closed());
     }
     pub(super) fn clear_look(&mut self) {
+        self.painted_selections.last_look_previous = None;
         if self.painted_selections.last_look_source.take().is_some() { self.engine.backend_mut().prepare_look(None); }
     }
     pub(super) fn sync_look_retention(&mut self) {
         if self.painted_selections.has_snap() { return; }
-        let Some(last) = &self.painted_selections.last_look_source else { return; };
-        let keep = self.snap_selection_active() && self.snap_reading_source().is_some_and(|cur| last.same_content(&cur));
-        if !keep { self.clear_look(); }
+        let source = self.snap_selection_active().then(|| self.snap_reading_source()).flatten();
+        let same_source = source.as_ref().zip(self.painted_selections.last_look_source.as_ref()).is_some_and(|(cur, last)| last.same_content(cur));
+        let sel_stamp = self.engine.document().working.selection.as_ref().map(|s| s.content_version().identity());
+        if same_source && (sel_stamp == self.painted_selections.last_look_previous || sel_stamp.is_none()) {
+            if sel_stamp.is_none() { self.painted_selections.last_look_previous = None; }
+            return;
+        }
+        if !same_source { self.clear_look(); }
+        let extent = self.engine.document().composition().size;
+        let moving = self.animating_view() || self.interaction.axes.active() || self.interaction.pointer.is_some_and(|p| p.navigation.is_some())
+            || self.touch.is_active() || self.navigator_drag.is_some() || self.workspace_interaction_active() || self.workspace_transition;
+        if let Some(source) = source && !self.painted_selections.busy() && !self.paint_contact_busy() && !self.region_tools.busy()
+            && !moving && self.engine.backend().object_weights_loaded() && self.engine.backend().snap_selection_available(extent)
+        {
+            self.painted_selections.next_look_id = self.painted_selections.next_look_id.wrapping_add(1);
+            let previous = self.engine.document().working.selection.clone().map(Arc::new);
+            let req = layer_render::LookRequest { id: self.painted_selections.next_look_id, stroke: 0, source: source.clone(), region: [0, 0, extent[0], extent[1]], side: painted_looks::PAGE_INPUT, points: [].into(), marks: [].into(), previous };
+            self.painted_selections.last_look_source = Some(source);
+            self.painted_selections.last_look_previous = sel_stamp;
+            self.engine.backend_mut().prepare_look(Some(&req));
+        }
     }
     pub(super) fn fail_snap_strokes(&mut self, notice: Option<MessageId>) -> u32 {
         if self.painted_selections.gestures.front().is_some_and(|g| g.snap.is_some()) {
@@ -441,9 +469,9 @@ impl<R: CanvasRenderer> UiSession<R> {
         if let Some(reason) = notice { self.raise_message_notice(reason); regions::COMMANDS } else { 0 }
     }
     fn abandon_front_snap_stroke(&mut self, notice: Option<MessageId>) {
-        if self.painted_selections.gestures.pop_front().is_some() {
+        if let Some(dropped) = self.painted_selections.gestures.pop_front() {
             self.engine.backend_mut().cancel_selection_paint();
-            self.clear_look();
+            if dropped.before.is_some() { self.clear_look(); }
             self.selection_stroke_left_nothing();
             if let Some(reason) = notice { self.raise_message_notice(reason); }
         }
@@ -639,14 +667,20 @@ impl<R: CanvasRenderer> UiSession<R> {
             return Ok(0);
         }
         if self.engine.backend_mut().take_object_weights_failure() { changed |= self.fail_selection_model_load(); }
+        let waited = self.snap_waited_on();
+        if let Some(front) = self.painted_selections.gestures.front_mut().filter(|g| !g.capturing) {
+            front.sync_snap_input();
+            if waited && let Some(snap) = front.snap.as_mut() && let Some(looks) = snap.looks.as_mut().filter(|l| l.asks_last_look()) {
+                looks.skip_last_look();
+                snap.asking_id = None;
+            }
+        }
         while let Some(look) = self.engine.backend_mut().take_look() {
             let Some(snap) = self.painted_selections.gestures.front_mut().and_then(|g| g.snap.as_mut().filter(|s| s.asking_id == Some(look.id))) else { continue; };
             snap.asking_id = None;
             if let Some(answer) = painted_looks::Answer::from_look(&look) {
                 if let Some(looks) = snap.looks.as_mut() { looks.answer(answer); }
-            } else if snap.looks.as_ref().is_some_and(painted_looks::PaintedLooks::has_answer) {
-                if let Some(looks) = snap.looks.as_mut() { looks.refuse_asking(); }
-            } else {
+            } else if !snap.looks.as_mut().is_some_and(painted_looks::PaintedLooks::refuse_asking) {
                 let reason = if !self.engine.backend().snap_selection_available(self.engine.document().composition().size) {
                     MessageId::COMMANDS_SELECTION_SNAP_UNAVAILABLE
                 } else {
@@ -825,12 +859,9 @@ impl<R: CanvasRenderer> UiSession<R> {
             let weights_loaded = self.engine.backend().object_weights_loaded();
             let waited = self.snap_waited_on();
             let front = self.painted_selections.gestures.front_mut().unwrap();
+            front.sync_snap_input();
             let snap = front.snap.as_mut().unwrap();
             let looks = snap.looks.as_mut().unwrap();
-            if !snap.pending_path.is_empty() || !snap.pending_discs.is_empty() {
-                looks.paint(&std::mem::take(&mut snap.pending_path), &std::mem::take(&mut snap.pending_discs));
-            }
-            if front.ended && !looks.is_lifted() { looks.lift(); }
             if waited { looks.skip_last_look(); }
             if looks.settled() {
                 snap.asking_id = None;
@@ -842,21 +873,18 @@ impl<R: CanvasRenderer> UiSession<R> {
                 let previous_sel = self.engine.document().working.selection.clone().map(Arc::new);
                 let req = question.into_request(id, stroke, snap.source.clone().unwrap(), previous_sel);
                 self.painted_selections.last_look_source = Some(req.source.clone());
+                self.painted_selections.last_look_previous = req.previous.as_ref().map(|s| s.content_version().identity());
                 self.engine.backend_mut().prepare_look(Some(&req));
             }
         }
         if let Some(gesture) = self.painted_selections.gestures.front_mut().filter(|g| !g.capturing && g.before.is_some()) {
             if gesture.update.is_none() {
-                let (ready_end, need_push) = if let Some(snap) = gesture.snap.as_mut() {
-                    let looks = snap.looks.as_mut().unwrap();
-                    let area_changed = looks.live_area_if_changed(&mut snap.last_area_revision).map(|live| { snap.last_area = Some(live); }).is_some();
-                    let settled = looks.settled();
-                    (settled, settled || area_changed)
-                } else {
-                    (gesture.ended, gesture.ended)
-                };
-                if need_push && gesture.chunks.is_empty() { gesture.chunks.push_back((Vec::new(), None)); }
-                let finish = ready_end && gesture.chunks.len() == 1;
+                let ready_end = gesture.snap.as_ref().map_or(gesture.ended, |snap| snap.looks.as_ref().unwrap().settled());
+                let finish = ready_end && gesture.chunks.len() <= 1;
+                let area_changed = !finish && gesture.snap.as_mut().is_some_and(|snap| {
+                    snap.looks.as_mut().unwrap().live_area_if_changed(&mut snap.last_area_revision).map(|live| { snap.last_area = Some(live); }).is_some()
+                });
+                if (ready_end || area_changed) && gesture.chunks.is_empty() { gesture.chunks.push_back((Vec::new(), None)); }
                 if let Some((dabs, enclosed)) = gesture.chunks.pop_front() {
                     let area = gesture.snap.as_mut().and_then(|snap| {
                         if finish { snap.looks.as_mut().unwrap().settle_area(snap.source.clone().unwrap(), snap.antialias) } else { snap.last_area.clone() }

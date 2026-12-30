@@ -495,8 +495,8 @@ impl LnOp {
 
 #[derive(Clone, Copy)]
 pub(super) struct WindowAttnOp {
-    pub(super) side: u32,
-    pub(super) padded: u32,
+    pub(super) dims: [u32; 2],
+    pub(super) padded: [u32; 2],
     pub(super) win: u32,
     pub(super) heads: u32,
     pub(super) hd4: u32,
@@ -541,8 +541,8 @@ pub(super) enum WorkKind {
     LayerNorm(LnOp),
     WindowAttn(WindowAttnOp),
     DecAttn(DecAttnOp),
-    PreprocessHalf { side: u32, ww: u32, hh: u32, region: [u32; 4], half_extent: [u32; 2], out: Slot },
-    FinalizeImage { side: u32, ww: u32, hh: u32, in0: Slot, out: Slot },
+    PreprocessHalf { w: u32, ww: u32, hh: u32, region: [u32; 4], half_extent: [u32; 2], out: Slot },
+    FinalizeImage { w: u32, ww: u32, hh: u32, in0: Slot, out: Slot },
     Simple(SimpleOp),
 }
 
@@ -748,7 +748,7 @@ impl<'a> Builder<'a> {
     }
 
     pub(super) fn window_attn(&mut self, op: WindowAttnOp, a_bytes: u64) {
-        let wh_total = (op.padded / op.win).pow(2) * op.heads;
+        let wh_total = (op.padded[0] / op.win) * (op.padded[1] / op.win) * op.heads;
         let n_tok = op.win * op.win;
         let bytes_per_wh = u64::from(n_tok) * u64::from(n_tok.div_ceil(4)) * 16;
         let max_wh = ((a_bytes / bytes_per_wh) as u32).clamp(1, wh_total);
@@ -920,22 +920,22 @@ fn encode_work_slice(
             let wh_cnt = end - start;
             let n_tok = op.win * op.win;
             let q_blks = n_tok.div_ceil(4);
-            let size = [op.side | (op.padded << 16), op.win | (op.heads << 16), op.hd4 | (q_blks << 16), start | (wh_cnt << 16)];
+            let size = [op.dims[0] | (op.dims[1] << 16), op.win | (op.heads << 16), op.hd4 | (q_blks << 16), start | (wh_cnt << 16)];
             ctx.dispatch(
                 encoder, PipeKey::WinAttnQk,
-                Params { size, aux: [op.bias_v2, 0, 0, 0], ..Default::default() },
+                Params { size, aux: [op.bias_v2, op.padded[0], 0, 0], ..Default::default() },
                 [Some(b[op.qkv]), Some(w), None], b[op.scores],
                 [q_blks.div_ceil(8), (wh_cnt * q_blks).div_ceil(8)],
             );
             ctx.dispatch(
                 encoder, PipeKey::AttnSoftmax,
-                Params { size: [wh_cnt, n_tok, n_tok, q_blks * 4], aux: [size[0], size[1], start, 0], ..Default::default() },
+                Params { size: [wh_cnt, n_tok, n_tok, q_blks * 4], aux: [size[0], size[1], start, op.padded[0]], ..Default::default() },
                 [None, None, None], b[op.scores],
                 [n_tok.div_ceil(64), wh_cnt],
             );
             ctx.dispatch(
                 encoder, PipeKey::WinAttnPv,
-                Params { size, ..Default::default() },
+                Params { size, aux: [0, op.padded[0], 0, 0], ..Default::default() },
                 [Some(b[op.qkv]), Some(b[op.scores]), None], b[op.out],
                 [op.hd4.div_ceil(8), (wh_cnt * q_blks).div_ceil(8)],
             );
@@ -964,14 +964,14 @@ fn encode_work_slice(
             );
             3
         }
-        WorkKind::PreprocessHalf { side, ww, hh, region: [rx, ry, rw, rh], half_extent: [half_w, half_h], out } => {
+        WorkKind::PreprocessHalf { w, ww, hh, region: [rx, ry, rw, rh], half_extent: [half_w, half_h], out } => {
             ctx.pipelines.encode(
                 ctx.device,
                 encoder,
                 Dispatch {
                     key: PipeKey::PreprocessHalf,
                     params: Params {
-                        size: [side, ww, hh, start | (end << 16)],
+                        size: [w, ww, hh, start | (end << 16)],
                         aux: [rx | (ry << 16), rw | (rh << 16), half_w | (half_h << 16), 0],
                         ..Default::default()
                     },
@@ -983,12 +983,12 @@ fn encode_work_slice(
             );
             1
         }
-        WorkKind::FinalizeImage { side, ww, hh, in0, out } => {
+        WorkKind::FinalizeImage { w, ww, hh, in0, out } => {
             ctx.dispatch(
                 encoder, PipeKey::FinalizeImage,
-                Params { size: [side, ww, hh, start | (end << 16)], ..Default::default() },
+                Params { size: [w, ww, hh, start | (end << 16)], ..Default::default() },
                 [Some(b[in0]), None, None], b[out],
-                [side.div_ceil(8), (end - start).div_ceil(8)],
+                [w.div_ceil(8), (end - start).div_ceil(8)],
             );
             1
         }

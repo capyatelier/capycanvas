@@ -7,7 +7,7 @@ import torch
 import torch.nn.functional as F
 
 from edge import SURE_WEIGHT, settle_outline
-from examples import LARGEST_SHARE, LATER_ODDS, LOOKS, MOST_TRIES, NO_SUBJECT, OF_A_PART, PADDING, SMALLEST_SHARE, SOLID, Library, composite, finish, outlined_picture, to_pixels
+from examples import LATER_ODDS, LOOKS, MOST_TRIES, NO_SUBJECT, OF_A_PART, PADDING, SOLID, Library, composite, finish, outlined_picture, to_pixels
 from model import OutlineDecoder, SelectionModel
 from selecting import MEAN, STD
 from train import read_recipe, save
@@ -17,6 +17,7 @@ ON_LINE, BESIDE_LINE = 1.5, 14
 INSIDE_WEIGHT, OUTSIDE_WEIGHT = 0.5, 0.2
 MARGIN = 3
 NOWHERE = 999
+SMALLEST_SHARE, LARGEST_SHARE = 0.004, 0.96
 
 
 def distance_inside(area):
@@ -45,7 +46,7 @@ def outline_example(library, recipe, rng):
         composed, example = choose_picture(library, recipe, rng)
         if not example or not SMALLEST_SHARE < (example[1] > SOLID).mean() < LARGEST_SHARE:
             continue
-        image, target, trusted, earlier = example
+        image, target, trusted, earlier, *_ = example
         height, width = image.shape[:2]
         areas = [area[:height, :width] > SOLID for area in (target, earlier) if (area > SOLID).any()]
         depths = [distance_inside(on_color_step(area, to_pixels(image), moves) if moves and not composed else area) for area in areas]

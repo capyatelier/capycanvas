@@ -9,6 +9,7 @@ import cv2
 import numpy as np
 
 from edge import disc
+from kept_out import shows_default_painting
 from regions import closed, closed_pockets, grown, large_pieces, opened
 from sources import ARTWORKS, CUTOUTS, MAKERS, PRODUCTS, held_out, picture, records
 
@@ -117,6 +118,9 @@ def main():
     folder = Path(sys.argv[1])
     with ProcessPoolExecutor(int(sys.argv[2])) as pool:
         index = dict(cutouts=cutouts(folder, pool), backdrops=backdrops(folder), products=products(folder, pool), pictures=outlined(folder))
+        used = sorted({folder / file for file in [*index["backdrops"], *(entry["file"] for entry in index["pictures"])]})
+        if copies := [str(file) for file, shown in zip(used, pool.map(shows_default_painting, used, chunksize=64)) if shown]:
+            sys.exit(f"These pictures show a default painting of the app, which is kept for checking: {', '.join(copies)}")
     (folder / "index.json").write_text(json.dumps(index))
     print({name: len(entries["whole"] if name == "products" else entries) for name, entries in index.items()})
 

@@ -65,7 +65,7 @@ pub struct DecodeRequest<'a> {
 pub struct DecodedMasks {
     pub masks: wgpu::Buffer,
     pub scores: wgpu::Buffer,
-    pub size: u32,
+    pub size: [u32; 2],
     pub valid: [u32; 2],
     pub revision: u64,
     pub passes: usize,
@@ -74,7 +74,7 @@ pub struct DecodedMasks {
 pub struct AnswerJob {
     run: StepRunner,
     bufs: [wgpu::Buffer; D_SLOTS],
-    side: u32,
+    dims: [u32; 2],
     revision: u64,
     valid: [u32; 2],
     passes: usize,
@@ -104,11 +104,10 @@ impl AnswerJob {
     }
 
     fn finish(self) -> DecodedMasks {
-        let side = self.side / 4;
         let mut iter = self.bufs.into_iter();
         let masks = iter.nth(D_MASKS_OUT).unwrap();
         let scores = iter.next().unwrap();
-        DecodedMasks { masks, scores, size: side, valid: self.valid, revision: self.revision, passes: self.passes }
+        DecodedMasks { masks, scores, size: self.dims.map(|d| d / 4), valid: self.valid, revision: self.revision, passes: self.passes }
     }
 }
 
@@ -137,28 +136,28 @@ fn prepare_prompt_points(points: &[PromptPoint], region: [u32; 4], side: u32) ->
 pub(super) fn build_answer_steps(
     w: &TensorMap,
     side: u32,
+    dims: [u32; 2],
     n_pts: u32,
     eb: u64,
-    has_prev: bool,
-    prev_off: u64,
+    prev_off: Option<u64>,
     has_marks: bool,
 ) -> Result<VecDeque<Step>, GpuRasterError> {
-    let (s4, s8, s16) = (side / 4, side / 8, side / 16);
-    let n_cells = s16 * s16;
+    let ([w4, h4], [w8, h8], [w16, h16]) = (dims.map(|d| d / 4), dims.map(|d| d / 8), dims.map(|d| d / 16));
+    let (n4, n_cells) = (w4 * h4, w16 * h16);
     let total_tok = 1 + GUESSES + n_pts;
     let d4 = EMB_DIM / 4;
-    let mask_plane_f32_bytes = u64::from(s4) * u64::from(s4) * 4;
-    let mask_plane_vec4_bytes = u64::from(s4) * u64::from(s4) * 4 * eb;
+    let mask_plane_f32_bytes = u64::from(n4) * 4;
+    let mask_plane_vec4_bytes = u64::from(n4) * 4 * eb;
 
     let mut steps = VecDeque::new();
     let mut b = Builder::new(&mut steps, w, eb);
     let (mut q_cur, mut q_nxt) = (D_Q0, D_Q1);
     let (mut k_cur, mut k_pe) = (D_K0, D_K_PE);
 
-    if has_prev {
+    if let Some(src_off) = prev_off {
         b.steps.push_back(Step::Copy {
             src: D_PREV,
-            src_off: prev_off,
+            src_off,
             dst: D_SCORES,
             size: mask_plane_f32_bytes,
         });
@@ -185,11 +184,11 @@ pub(super) fn build_answer_steps(
     );
 
     let no_mask_v2 = b.get("prompt.no_mask")?.data_v2();
-    if has_prev {
+    if prev_off.is_some() {
         b.simple(
             SimpleOp {
                 key: PipeKey::AnyPositive,
-                size: [s4 * s4, 0, 0, 0],
+                size: [n4, 0, 0, 0],
                 aux: [0; 4],
                 values: [0.0; 4],
                 in0: Some(D_SCORES),
@@ -203,29 +202,29 @@ pub(super) fn build_answer_steps(
         b.simple(
             SimpleOp {
                 key: PipeKey::MaskInPack,
-                size: [0, s4 * s4, 0, 0],
+                size: [0, n4, 0, 0],
                 aux: [0; 4],
                 values: [0.0; 4],
                 in0: Some(D_SCORES),
                 use_weights: false,
                 in2: None,
                 out: D_ATTN_Q,
-                groups: [(s4 * s4).div_ceil(64), 1],
+                groups: [n4.div_ceil(64), 1],
             },
             0.002,
         );
         b.conv(ConvOp {
-            pair: b.pair("prompt_encoder.mask_downscaling.0")?, h_in: s4, w_in: s4,
-            h_out: s8, w_out: s8, c_in: 1, c_out: MD0_C, ksz: 2, stride: 2,
+            pair: b.pair("prompt_encoder.mask_downscaling.0")?, h_in: h4, w_in: w4,
+            h_out: h8, w_out: w8, c_in: 1, c_out: MD0_C, ksz: 2, stride: 2,
             act: ACT_NONE, in0: D_ATTN_Q, out: D_ATTN_K,
         });
-        b.norm_same("prompt_encoder.mask_downscaling.1", [s8, s8, MD0_C], ACT_GELU, LN2D_EPS, (D_ATTN_K, None, D_ATTN_V))?;
+        b.norm_same("prompt_encoder.mask_downscaling.1", [h8, w8, MD0_C], ACT_GELU, LN2D_EPS, (D_ATTN_K, None, D_ATTN_V))?;
         b.conv(ConvOp {
-            pair: b.pair("prompt_encoder.mask_downscaling.3")?, h_in: s8, w_in: s8,
-            h_out: s16, w_out: s16, c_in: MD0_C, c_out: MD3_C, ksz: 2, stride: 2,
+            pair: b.pair("prompt_encoder.mask_downscaling.3")?, h_in: h8, w_in: w8,
+            h_out: h16, w_out: w16, c_in: MD0_C, c_out: MD3_C, ksz: 2, stride: 2,
             act: ACT_NONE, in0: D_ATTN_V, out: D_ATTN_K,
         });
-        b.norm_same("prompt_encoder.mask_downscaling.4", [s16, s16, MD3_C], ACT_GELU, LN2D_EPS, (D_ATTN_K, None, D_ATTN_V))?;
+        b.norm_same("prompt_encoder.mask_downscaling.4", [h16, w16, MD3_C], ACT_GELU, LN2D_EPS, (D_ATTN_K, None, D_ATTN_V))?;
         b.linear("prompt_encoder.mask_downscaling.6", [n_cells, EMB_DIM, MD3_C], ACT_NONE, D_ATTN_V, k_pe)?;
         b.simple(
             SimpleOp {
@@ -263,14 +262,14 @@ pub(super) fn build_answer_steps(
         b.simple(
             SimpleOp {
                 key: PipeKey::MaskInPack,
-                size: [1, s4 * s4, 0, 0],
+                size: [1, n4, 0, 0],
                 aux: [0; 4],
                 values: [0.0; 4],
                 in0: Some(D_MARKS),
                 use_weights: false,
                 in2: None,
                 out: D_ATTN_Q,
-                groups: [(s4 * s4).div_ceil(64), 1],
+                groups: [n4.div_ceil(64), 1],
             },
             0.002,
         );
@@ -278,14 +277,14 @@ pub(super) fn build_answer_steps(
         b.steps.push_back(Step::Clear { dst: D_ATTN_Q, size: mask_plane_vec4_bytes });
     }
     b.conv(ConvOp {
-        pair: b.pair("prompt_encoder.marks.0")?, h_in: s4, w_in: s4,
-        h_out: s8, w_out: s8, c_in: 2, c_out: MK0_C, ksz: 2, stride: 2,
+        pair: b.pair("prompt_encoder.marks.0")?, h_in: h4, w_in: w4,
+        h_out: h8, w_out: w8, c_in: 2, c_out: MK0_C, ksz: 2, stride: 2,
         act: ACT_NONE, in0: D_ATTN_Q, out: D_ATTN_K,
     });
-    b.norm_same("prompt_encoder.marks.1", [s8, s8, MK0_C], ACT_GELU, LN2D_EPS, (D_ATTN_K, None, D_ATTN_V))?;
+    b.norm_same("prompt_encoder.marks.1", [h8, w8, MK0_C], ACT_GELU, LN2D_EPS, (D_ATTN_K, None, D_ATTN_V))?;
     b.conv(ConvOp {
-        pair: b.pair("prompt_encoder.marks.3")?, h_in: s8, w_in: s8,
-        h_out: s16, w_out: s16, c_in: MK0_C, c_out: MK3_C, ksz: 2, stride: 2,
+        pair: b.pair("prompt_encoder.marks.3")?, h_in: h8, w_in: w8,
+        h_out: h16, w_out: w16, c_in: MK0_C, c_out: MK3_C, ksz: 2, stride: 2,
         act: ACT_GELU, in0: D_ATTN_V, out: D_ATTN_K,
     });
     b.dense(
@@ -318,7 +317,7 @@ pub(super) fn build_answer_steps(
         std::mem::swap(&mut q_cur, &mut q_nxt);
         b.add(total_tok * d4, q_cur, D_T, D_Q_PE);
         b.dec_attn(&format!("{p}.cross_attn_image_to_token"), CROSS_INNER, [n_cells, total_tok], [k_pe, D_Q_PE, q_cur, D_K_TMP], ATTN_SCRATCH)?;
-        b.norm_same(&format!("{p}.norm4"), [s16, s16, EMB_DIM], ACT_NONE, LN_EPS, (D_K_TMP, Some(k_cur), k_pe))?;
+        b.norm_same(&format!("{p}.norm4"), [h16, w16, EMB_DIM], ACT_NONE, LN_EPS, (D_K_TMP, Some(k_cur), k_pe))?;
         std::mem::swap(&mut k_cur, &mut k_pe);
     }
 
@@ -328,12 +327,12 @@ pub(super) fn build_answer_steps(
     std::mem::swap(&mut q_cur, &mut q_nxt);
 
     b.conv_t(ConvTOp {
-        pair: b.pair("mask_decoder.output_upscaling.0")?, h_in: s16, w_in: s16,
+        pair: b.pair("mask_decoder.output_upscaling.0")?, h_in: h16, w_in: w16,
         c_in: EMB_DIM, c_out: UP0_C, act: ACT_NONE, in0: k_cur, skip: D_SKIP8, out: k_pe,
     });
-    b.norm_same("mask_decoder.output_upscaling.1", [s8, s8, UP0_C], ACT_GELU, LN2D_EPS, (k_pe, None, k_cur))?;
+    b.norm_same("mask_decoder.output_upscaling.1", [h8, w8, UP0_C], ACT_GELU, LN2D_EPS, (k_pe, None, k_cur))?;
     b.conv_t(ConvTOp {
-        pair: b.pair("mask_decoder.output_upscaling.3")?, h_in: s8, w_in: s8,
+        pair: b.pair("mask_decoder.output_upscaling.3")?, h_in: h8, w_in: w8,
         c_in: UP0_C, c_out: UP3_C, act: ACT_GELU, in0: k_cur, skip: D_SKIP4, out: D_U0,
     });
 
@@ -361,14 +360,14 @@ pub(super) fn build_answer_steps(
     b.simple(
         SimpleOp {
             key: PipeKey::MaskLogits,
-            size: [s4, s4, UP3_C / 4, GUESSES],
+            size: [h4, w4, UP3_C / 4, GUESSES],
             aux: [0; 4],
             values: [0.0; 4],
             in0: Some(D_U0),
             use_weights: false,
             in2: Some(D_WM),
             out: D_MASKS_OUT,
-            groups: [s4.div_ceil(8), s4.div_ceil(8)],
+            groups: [w4.div_ceil(8), h4.div_ceil(8)],
         },
         0.015,
     );
@@ -409,10 +408,10 @@ struct AnswerSizes {
 }
 
 impl AnswerSizes {
-    fn for_side(eb: u64, side: u32, n_pts: u32) -> Self {
-        let (s4, s16) = (side / 4, side / 16);
-        let (n_cells, total_tok) = (s16 * s16, 1 + GUESSES + n_pts);
-        let plane = u64::from(s4) * u64::from(s4) * 4;
+    fn for_dims(eb: u64, dims: [u32; 2], n_pts: u32) -> Self {
+        let ([w4, h4], [w16, h16]) = (dims.map(|d| d / 4), dims.map(|d| d / 16));
+        let (n4, n_cells, total_tok) = (u64::from(w4) * u64::from(h4), w16 * h16, 1 + GUESSES + n_pts);
+        let plane = n4 * 4;
         Self {
             pts: (u64::from(n_pts) * 12).max(16),
             tok: (u64::from(total_tok) * u64::from(EMB_DIM) * eb).max(16),
@@ -423,7 +422,7 @@ impl AnswerSizes {
                 .max(u64::from(DECODER_HEADS) * u64::from(total_tok) * u64::from(n_cells.div_ceil(4)) * 16)
                 .max(u64::from(DECODER_HEADS) * u64::from(n_cells) * u64::from(total_tok.div_ceil(4)) * 16)
                 .max(u64::from(DECODER_HEADS) * u64::from(total_tok) * u64::from(total_tok.div_ceil(4)) * 16),
-            u0: u64::from(s4) * u64::from(s4) * u64::from(UP3_C) * eb,
+            u0: n4 * u64::from(UP3_C) * eb,
             h: u64::from(EMB_DIM) * eb,
             wm: u64::from(GUESSES) * u64::from(UP3_C) * eb,
             masks: u64::from(GUESSES) * plane,
@@ -436,8 +435,8 @@ impl AnswerSizes {
     }
 }
 
-pub(super) fn answer_working_bytes(eb: u64, side: u32, n_pts: u32) -> u64 {
-    AnswerSizes::for_side(eb, side, n_pts).total()
+pub(super) fn answer_working_bytes(eb: u64, dims: [u32; 2], n_pts: u32) -> u64 {
+    AnswerSizes::for_dims(eb, dims, n_pts).total()
 }
 
 impl WgpuRasterizer {
@@ -447,22 +446,22 @@ impl WgpuRasterizer {
         request: &DecodeRequest<'_>,
         reservation: Option<ReservationHold>,
     ) -> Result<Box<AnswerJob>, GpuRasterError> {
-        let side = reading.side;
-        let plane = u64::from(side / 4) * u64::from(side / 4) * 4;
+        let (side, dims) = (reading.side, reading.dims);
+        let plane = u64::from(dims[0] / 4) * u64::from(dims[1] / 4) * 4;
         let prev_off = match request.previous_mask {
             Some(prev) => {
                 let off = u64::from(prev.index) * plane;
                 if off + plane > prev.buffer.size() { return Err(GpuRasterError::InvalidExtent); }
-                off
+                Some(off)
             }
-            None => 0,
+            None => None,
         };
         if request.marks.is_some_and(|m| m.size() < plane * 2) { return Err(GpuRasterError::InvalidExtent); }
         let eb = reading.pipelines.elem_bytes();
         let pts_data = prepare_prompt_points(request.points, reading.region, side);
         let n_pts = (pts_data.len() / 3) as u32;
-        let steps = build_answer_steps(&reading.weights.tensors, side, n_pts, eb, request.previous_mask.is_some(), prev_off, request.marks.is_some())?;
-        let sz = AnswerSizes::for_side(eb, side, n_pts);
+        let steps = build_answer_steps(&reading.weights.tensors, side, dims, n_pts, eb, prev_off, request.marks.is_some())?;
+        let sz = AnswerSizes::for_dims(eb, dims, n_pts);
         let limits = self.device.limits();
         if sz.scores > limits.max_storage_buffer_binding_size || sz.scores > limits.max_buffer_size {
             return Err(GpuRasterError::ExtentUnsupported);
@@ -504,7 +503,7 @@ impl WgpuRasterizer {
         let storage_bytes = bufs[D_PTS].size() + bufs[D_T..].iter().map(wgpu::Buffer::size).sum::<u64>()
             - if request.previous_mask.is_some() { 0 } else { dummy.size() };
         let run = StepRunner::new(&self.device, reading.weights.clone(), reading.pipelines.clone(), steps);
-        Ok(Box::new(AnswerJob { run, bufs, side, revision: reading.revision, valid: reading.valid, passes: 0, storage_bytes, reservation }))
+        Ok(Box::new(AnswerJob { run, bufs, dims, revision: reading.revision, valid: reading.valid, passes: 0, storage_bytes, reservation }))
     }
 
     pub fn step_object_answer(&mut self, mut job: Box<AnswerJob>) -> Result<AnswerStep, GpuRasterError> {

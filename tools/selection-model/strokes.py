@@ -9,6 +9,11 @@ SMALLEST_MISTAKE = 12
 THINNEST, WIDEST = 3, 45
 REFERENCE_SIZE = 800
 NEIGHBORS = np.array([(1, 0), (-1, 0), (0, 1), (0, -1), (1, 1), (1, -1), (-1, 1), (-1, -1)])
+SPECK = 2
+LONG, SHORT = 0.35, 0.35
+LEAST_BRUSH, MOST_BRUSH = 0.004, 0.15
+LOOSE, LOOSEST = 0.25, 1.6
+LONG_BRUSH = 0.1, 0.75
 
 
 @dataclass(frozen=True)
@@ -82,6 +87,30 @@ def next_stroke(selected, wanted, ignored, rng, brush, sloppiness=0.15):
         path = np.vstack([path[:: max(1, int(radius / 3))], path[-1:]])
         path = path + cv2.blur(rng.normal(0, 1, path.shape).astype(np.float32), (1, 5)) * radius * sloppiness
     return Stroke(path.clip(0, np.array(wanted.shape[::-1]) - 1).astype(np.float32), radius, adding)
+
+
+def loose_stroke(selected, wanted, ignored, rng):
+    kind = rng.random()
+    if kind < LONG:
+        return next_stroke(selected, wanted, ignored, rng, float(rng.uniform(*LONG_BRUSH)))
+    mistake = largest_mistake(selected, wanted, ignored)
+    if mistake is None or mistake[0] < SPECK:
+        return None
+    _, adding, wrong, piece = mistake
+    depth = np.where(piece, cv2.distanceTransform(np.pad(wrong.astype(np.uint8), 1), cv2.DIST_L2, 5)[1:-1, 1:-1], 0)
+    radius = min(max(wanted.shape) * math.exp(rng.uniform(math.log(LEAST_BRUSH), math.log(MOST_BRUSH))), float(depth.max()) * (LOOSEST if rng.random() < LOOSE else 1))
+    ys, xs = np.nonzero(depth >= min(radius, depth.max() * 0.6))
+    at = rng.integers(len(ys))
+    path = [(xs[at], ys[at])]
+    if kind < LONG + SHORT:
+        turn, bend, step = rng.uniform(0, 2 * math.pi), rng.normal(0, 0.12), max(1.0, radius / 3)
+        for _ in range(int(rng.uniform(1, 12) * radius / step)):
+            x, y = path[-1][0] + math.cos(turn) * step, path[-1][1] + math.sin(turn) * step
+            if not (0 <= round(y) < depth.shape[0] and 0 <= round(x) < depth.shape[1] and depth[round(y), round(x)] >= min(radius, depth.max()) * 0.5):
+                break
+            path.append((x, y))
+            turn += bend
+    return Stroke(np.array(path, np.float32), radius, adding)
 
 
 def painted_area(stroke, shape, share=1.0):

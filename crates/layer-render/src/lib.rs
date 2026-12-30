@@ -2578,6 +2578,7 @@ pub fn small_shape(w: u32, h: u32, target: u32) -> [u32; 2] {
     let hh = (f64::from(h) * k).round_ties_even().max(1.0) as u32;
     [ww.min(target), hh.min(target)]
 }
+pub fn look_cells(w: u32, h: u32, side: u32) -> [u32; 2] { small_shape(w, h, side).map(|n| n.div_ceil(16) * 4) }
 #[derive(Clone, Debug, PartialEq)]
 pub struct EdgeMap {
     cells: std::sync::Arc<[u8]>,

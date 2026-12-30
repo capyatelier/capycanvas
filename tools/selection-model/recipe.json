@@ -3,12 +3,12 @@
   "start": "weights/start.safetensors",
   "result": "weights/trained.safetensors",
   "views": [
-    { "input": 256, "scored": 256, "odds": 0.3 },
-    { "input": 384, "scored": 384, "odds": 0.2 },
-    { "input": 384, "scored": 640, "odds": 0.15 },
-    { "input": 384, "scored": 768, "odds": 0.1 },
-    { "input": 768, "scored": 768, "odds": 0.15 },
-    { "input": 768, "scored": 1024, "odds": 0.1 }
+    { "input": 384, "scored": 384, "odds": 0.25 },
+    { "input": 384, "scored": 640, "odds": 0.12 },
+    { "input": 384, "scored": 768, "odds": 0.08 },
+    { "input": 640, "scored": 640, "odds": 0.37, "page": true },
+    { "input": 768, "scored": 768, "odds": 0.09 },
+    { "input": 768, "scored": 1024, "odds": 0.09 }
   ],
   "batch": 24,
   "workers": 6,

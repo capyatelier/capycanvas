@@ -557,7 +557,7 @@ fn layer_norm(@builtin(global_invocation_id) gid: vec3<u32>) {
 
 @compute @workgroup_size(8, 8, 1)
 fn win_attn_pv(@builtin(global_invocation_id) gid: vec3<u32>) {
-    let w_pad = (p.size.x >> 16u) & 65535u;
+    let w_pad = p.aux.y;
     let win = p.size.y & 65535u;
     let heads = (p.size.y >> 16u) & 65535u;
     let hd4 = p.size.z & 65535u;
@@ -574,7 +574,7 @@ fn win_attn_pv(@builtin(global_invocation_id) gid: vec3<u32>) {
     let loc = gy / q_blks;
     let qb = gy - (loc * q_blks);
     let wh = wh_start + loc;
-    if queries_unused(qb * 4u, wh, p.size.x, p.size.y) {
+    if queries_unused(qb * 4u, wh, p.size.x, p.size.y, w_pad) {
         return;
     }
     let win_idx = wh / heads;
@@ -706,17 +706,19 @@ fn select_mask_hint(@builtin(global_invocation_id) gid: vec3<u32>) {
 @compute @workgroup_size(32, 2, 1)
 fn prompt_pe_grid(@builtin(global_invocation_id) gid: vec3<u32>) {
     let d4 = p.size.x;
-    let n = p.size.y;
+    let w = p.size.y;
+    let h = p.size.z;
+    let n = p.size.w;
     let g_v2 = p.aux.x;
     let half_d4 = d4 / 2u;
     let c4 = gid.x;
     let idx = gid.y;
-    if c4 >= half_d4 || idx >= (n * n) {
+    if c4 >= half_d4 || idx >= (w * h) {
         return;
     }
     let tau = 6.283185307179586;
-    let y = idx / n;
-    let x = idx - (y * n);
+    let y = idx / w;
+    let x = idx - (y * w);
     let cx = ((2.0 * ((f32(x) + 0.5) / f32(n))) - 1.0) * tau;
     let cy = ((2.0 * ((f32(y) + 0.5) / f32(n))) - 1.0) * tau;
     let gx = w_vec4_f32(g_v2, c4);

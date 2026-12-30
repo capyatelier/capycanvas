@@ -172,15 +172,15 @@ impl TensorMap {
     pub(super) fn verify_all_steps(&self) -> Result<(), GpuRasterError> {
         let side = layer_render::OUTLINE_MAP_SIDE;
         let mut reading = VecDeque::new();
-        super::reading::push_neural_steps(&mut super::steps::Builder::new(&mut reading, self, 2), side, false, [side, side])?;
-        let answer = super::answer::build_answer_steps(self, side, 1, 2, true, 0, true)?;
+        super::reading::push_neural_steps(&mut super::steps::Builder::new(&mut reading, self, 2), side, [side; 2], false, [side, side])?;
+        let answer = super::answer::build_answer_steps(self, side, [side; 2], 1, 2, Some(0), true)?;
         Self::verify_quant_kinds(reading.iter().chain(&answer))
     }
 
     pub(super) fn verify_outline_steps(&self) -> Result<(), GpuRasterError> {
         let side = layer_render::OUTLINE_MAP_SIDE;
         let mut reading = VecDeque::new();
-        super::reading::push_neural_steps(&mut super::steps::Builder::new(&mut reading, self, 2), side, true, [side, side])?;
+        super::reading::push_neural_steps(&mut super::steps::Builder::new(&mut reading, self, 2), side, [side; 2], true, [side, side])?;
         Self::verify_quant_kinds(reading.iter())
     }
 

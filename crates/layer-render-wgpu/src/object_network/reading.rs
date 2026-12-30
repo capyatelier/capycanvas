@@ -50,30 +50,31 @@ const TILE_NOMINAL_MS: f64 = 1.3;
 fn mbconv_strip_h(s4: u32) -> u32 { (s4 / 3).clamp(1, 64) }
 
 impl ReadingSizes {
-    pub(super) fn for_elem(eb: u64, side: u32) -> Self {
-        let (s2, s4, s8, s16) = (side / 2, side / 4, side / 8, side / 16);
-        let strip_h = mbconv_strip_h(s4);
-        let mut a = (u64::from(side) * u64::from(side) * 16)
-            .max(u64::from(s2) * u64::from(s2) * u64::from(PATCH0_C) * eb)
-            .max(u64::from((strip_h + 2).min(s4)) * u64::from(s4) * u64::from(WIDTHS[0] * 4) * eb)
-            .max(u64::from(s4) * u64::from(s4) * u64::from(WIDTHS[1]) * eb);
-        let mut b = (u64::from(side) * u64::from(side) * 4 * eb)
-            .max(u64::from(strip_h) * u64::from(s4) * u64::from(WIDTHS[0] * 4) * eb)
-            .max(u64::from(s8) * u64::from(s8) * u64::from(WIDTHS[1] * 4) * eb);
-        let mut x = u64::from(s4) * u64::from(s4) * u64::from(WIDTHS[0]) * eb;
-        for (stage, st) in [s8, s16, s16].into_iter().enumerate() {
+    pub(super) fn for_elem(eb: u64, dims: [u32; 2]) -> Self {
+        let (d2, d4, d8, d16) = (dims.map(|d| d / 2), dims.map(|d| d / 4), dims.map(|d| d / 8), dims.map(|d| d / 16));
+        let area = |[w, h]: [u32; 2]| u64::from(w) * u64::from(h);
+        let strip_h = mbconv_strip_h(d4[1]);
+        let mut a = (area(dims) * 16)
+            .max(u64::from((PAGE_SIZE.div_ceil(2) * 4).next_multiple_of(256)) * u64::from(PAGE_SIZE.div_ceil(2)))
+            .max(area(d2) * u64::from(PATCH0_C) * eb)
+            .max(u64::from((strip_h + 2).min(d4[1])) * u64::from(d4[0]) * u64::from(WIDTHS[0] * 4) * eb)
+            .max(area(d4) * u64::from(WIDTHS[1]) * eb);
+        let mut b = (area(dims) * 4 * eb)
+            .max(u64::from(strip_h) * u64::from(d4[0]) * u64::from(WIDTHS[0] * 4) * eb)
+            .max(area(d8) * u64::from(WIDTHS[1] * 4) * eb);
+        let mut x = area(d4) * u64::from(WIDTHS[0]) * eb;
+        for (stage, st) in [d8, d16, d16].into_iter().enumerate() {
             let (win, c) = (STAGE_WINS[stage], WIDTHS[stage + 1]);
-            let (hp, n_tok) = (pad_to_window(st, win), win * win);
-            let hp2 = u64::from(hp) * u64::from(hp);
-            a = a.max(hp2 * u64::from(c) * eb).max(u64::from(n_tok) * u64::from(n_tok.div_ceil(4)) * 16);
-            b = b.max(hp2 * u64::from(3 * c) * eb).max(u64::from(st) * u64::from(st) * u64::from(4 * c) * eb);
-            x = x.max(hp2 * u64::from(c) * eb);
+            let (padded, n_tok) = (area(st.map(|s| pad_to_window(s, win))), win * win);
+            a = a.max(padded * u64::from(c) * eb).max(u64::from(n_tok) * u64::from(n_tok.div_ceil(4)) * 16);
+            b = b.max(padded * u64::from(3 * c) * eb).max(area(st) * u64::from(4 * c) * eb);
+            x = x.max(padded * u64::from(c) * eb);
         }
-        let emb = u64::from(s16) * u64::from(s16) * u64::from(EMB_DIM) * eb;
-        let skip4 = u64::from(s4) * u64::from(s4) * u64::from(UP3_C) * eb;
-        let skip8 = u64::from(s8) * u64::from(s8) * u64::from(UP0_C) * eb;
-        let fine = u64::from(s4) * u64::from(s4) * u64::from(OUTLINE_FINE_C) * eb;
-        let medium = u64::from(s8) * u64::from(s8) * u64::from(OUTLINE_MEDIUM_C) * eb;
+        let emb = area(d16) * u64::from(EMB_DIM) * eb;
+        let skip4 = area(d4) * u64::from(UP3_C) * eb;
+        let skip8 = area(d8) * u64::from(UP0_C) * eb;
+        let fine = area(d4) * u64::from(OUTLINE_FINE_C) * eb;
+        let medium = area(d8) * u64::from(OUTLINE_MEDIUM_C) * eb;
         Self { a: a.max(emb).max(fine), b: b.max(emb).max(fine), x, emb, skip4, skip8, fine, medium }
     }
 
@@ -93,7 +94,7 @@ impl ReadingSizes {
 fn push_mbconv_strips(
     b: &mut Builder<'_>,
     prefix: &str,
-    side: u32,
+    [w, h]: [u32; 2],
     c: u32,
     slots: [Slot; 2],
 ) -> Result<(), GpuRasterError> {
@@ -102,31 +103,31 @@ fn push_mbconv_strips(
     let conv2 = b.pair(&format!("{prefix}.conv2"))?;
     let conv3 = b.pair(&format!("{prefix}.conv3"))?;
     let hidden = c * 4;
-    let strip_h = mbconv_strip_h(side);
+    let strip_h = mbconv_strip_h(h);
     let mut y0 = 0u32;
-    while y0 < side {
-        let cur_h = (side - y0).min(strip_h);
+    while y0 < h {
+        let cur_h = (h - y0).min(strip_h);
         let top_halo = u32::from(y0 > 0);
-        let bot_halo = u32::from(y0 + cur_h < side);
+        let bot_halo = u32::from(y0 + cur_h < h);
         let y_in0 = y0 - top_halo;
         let h_in = cur_h + top_halo + bot_halo;
         b.dense(
-            h_in * side,
+            h_in * w,
             DenseOp {
                 pair: conv1, n: hidden, k: c, act: ACT_GELU, res: RES_NONE,
-                crop_in: false, in_off: y_in0 * side, out_off: 0, out_w: 0, in_w: 0,
+                crop_in: false, in_off: y_in0 * w, out_off: 0, out_w: 0, in_w: 0,
                 in0: src, in2: None, out: R_A,
             },
         );
         b.dw(DwOp {
-            pair: conv2, h_in, w_in: side, h_out: cur_h, w_out: side,
+            pair: conv2, h_in, w_in: w, h_out: cur_h, w_out: w,
             ch: hidden, stride: 1, act: ACT_GELU, top_halo, in0: R_A, out: R_B,
         });
         b.dense(
-            cur_h * side,
+            cur_h * w,
             DenseOp {
                 pair: conv3, n: c, k: hidden, act: ACT_GELU, res: RES_PRE_ACT,
-                crop_in: false, in_off: 0, out_off: y0 * side, out_w: 0, in_w: 0,
+                crop_in: false, in_off: 0, out_off: y0 * w, out_w: 0, in_w: 0,
                 in0: R_B, in2: Some(src), out: dst,
             },
         );
@@ -138,65 +139,62 @@ fn push_mbconv_strips(
 fn push_merge(
     b: &mut Builder<'_>,
     prefix: &str,
-    dims: [u32; 4],
+    [w, h]: [u32; 2],
+    [c_in, c_out, stride]: [u32; 3],
     slots: [Slot; 2],
 ) -> Result<(), GpuRasterError> {
-    let [side, c_in, c_out, stride] = dims;
-    let [src, dst] = slots;
-    let out_side = side / stride;
-    b.linear(&format!("{prefix}.conv1"), [side * side, c_out, c_in], ACT_GELU, src, R_A)?;
+    let ([src, dst], [ow, oh]) = (slots, [w / stride, h / stride]);
+    b.linear(&format!("{prefix}.conv1"), [w * h, c_out, c_in], ACT_GELU, src, R_A)?;
     b.dw(DwOp {
-        pair: b.pair(&format!("{prefix}.conv2"))?, h_in: side, w_in: side,
-        h_out: out_side, w_out: out_side, ch: c_out, stride, act: ACT_GELU,
+        pair: b.pair(&format!("{prefix}.conv2"))?, h_in: h, w_in: w,
+        h_out: oh, w_out: ow, ch: c_out, stride, act: ACT_GELU,
         top_halo: 0, in0: R_A, out: R_B,
     });
-    b.linear(&format!("{prefix}.conv3"), [out_side * out_side, c_out, c_out], ACT_NONE, R_B, dst)?;
+    b.linear(&format!("{prefix}.conv3"), [ow * oh, c_out, c_out], ACT_NONE, R_B, dst)?;
     Ok(())
 }
 
 fn push_block(
     b: &mut Builder<'_>,
     prefix: &str,
-    dims: [u32; 4],
+    [w, h]: [u32; 2],
+    [c, heads, win]: [u32; 3],
     slots: [Slot; 2],
     a_bytes: u64,
 ) -> Result<(), GpuRasterError> {
-    let [side, c, heads, win] = dims;
-    let [src, mid] = slots;
-    let hp = pad_to_window(side, win);
-    let mlp_hidden = c * 4;
+    let ([src, mid], [wp, hp], mlp_hidden) = (slots, [pad_to_window(w, win), pad_to_window(h, win)], c * 4);
 
     b.norm(LnOp {
-        norm: b.norm_pair(&format!("{prefix}.attn.norm"))?, h_in: side, w_in: side,
-        h_out: hp, w_out: hp, ch: c, act: ACT_NONE, eps: LN_EPS,
+        norm: b.norm_pair(&format!("{prefix}.attn.norm"))?, h_in: h, w_in: w,
+        h_out: hp, w_out: wp, ch: c, act: ACT_NONE, eps: LN_EPS,
         in0: src, in2: None, out: R_A,
     });
-    b.linear(&format!("{prefix}.attn.qkv"), [hp * hp, 3 * c, c], ACT_NONE, R_A, R_B)?;
+    b.linear(&format!("{prefix}.attn.qkv"), [wp * hp, 3 * c, c], ACT_NONE, R_A, R_B)?;
     b.window_attn(
         WindowAttnOp {
-            side, padded: hp, win, heads, hd4: (c / heads) / 4,
+            dims: [w, h], padded: [wp, hp], win, heads, hd4: (c / heads) / 4,
             bias_v2: b.get(&format!("{prefix}.attn.bias"))?.data_v2(),
             qkv: R_B, scores: R_A, out: mid,
         },
         a_bytes,
     );
     b.dense(
-        side * side,
+        w * h,
         DenseOp {
             pair: b.pair(&format!("{prefix}.attn.proj"))?, n: c, k: c, act: ACT_NONE,
             res: RES_POST_ACT, crop_in: true, in_off: 0, out_off: 0,
-            out_w: side, in_w: hp, in0: mid, in2: Some(src), out: R_A,
+            out_w: w, in_w: wp, in0: mid, in2: Some(src), out: R_A,
         },
     );
     b.dw(DwOp {
-        pair: b.pair(&format!("{prefix}.local_conv"))?, h_in: side, w_in: side,
-        h_out: side, w_out: side, ch: c, stride: 1, act: ACT_NONE,
+        pair: b.pair(&format!("{prefix}.local_conv"))?, h_in: h, w_in: w,
+        h_out: h, w_out: w, ch: c, stride: 1, act: ACT_NONE,
         top_halo: 0, in0: R_A, out: mid,
     });
-    b.norm_same(&format!("{prefix}.mlp.norm"), [side, side, c], ACT_NONE, LN_EPS, (mid, None, R_A))?;
-    b.linear(&format!("{prefix}.mlp.fc1"), [side * side, mlp_hidden, c], ACT_GELU, R_A, R_B)?;
+    b.norm_same(&format!("{prefix}.mlp.norm"), [h, w, c], ACT_NONE, LN_EPS, (mid, None, R_A))?;
+    b.linear(&format!("{prefix}.mlp.fc1"), [w * h, mlp_hidden, c], ACT_GELU, R_A, R_B)?;
     b.dense(
-        side * side,
+        w * h,
         DenseOp {
             pair: b.pair(&format!("{prefix}.mlp.fc2"))?, n: c, k: mlp_hidden, act: ACT_NONE,
             res: RES_POST_ACT, crop_in: false, in_off: 0, out_off: 0, out_w: 0, in_w: 0,
@@ -206,118 +204,118 @@ fn push_block(
     Ok(())
 }
 
-pub(super) fn push_neural_steps(b: &mut Builder<'_>, side: u32, outline: bool, valid: [u32; 2]) -> Result<(), GpuRasterError> {
-    let (s2, s4, s8, s16) = (side / 2, side / 4, side / 8, side / 16);
-    let a_bytes = ReadingSizes::for_elem(b.elem_bytes, side).a;
+pub(super) fn push_neural_steps(b: &mut Builder<'_>, side: u32, dims: [u32; 2], outline: bool, valid: [u32; 2]) -> Result<(), GpuRasterError> {
+    let ([w, h], [w2, h2], [w4, h4], [w8, h8], [w16, h16]) = (dims, dims.map(|d| d / 2), dims.map(|d| d / 4), dims.map(|d| d / 8), dims.map(|d| d / 16));
+    let a_bytes = ReadingSizes::for_elem(b.elem_bytes, dims).a;
     if !outline {
         b.simple(
             SimpleOp {
                 key: PipeKey::PromptPeGrid,
-                size: [EMB_DIM / 4, s16, 0, 0],
+                size: [EMB_DIM / 4, w16, h16, side / 16],
                 aux: [b.get("prompt.pe_gaussian")?.data_v2(), 0, 0, 0],
                 values: [0.0; 4],
                 in0: None,
                 use_weights: true,
                 in2: None,
                 out: R_PE,
-                groups: [(EMB_DIM / 8).div_ceil(32), (s16 * s16).div_ceil(2)],
+                groups: [(EMB_DIM / 8).div_ceil(32), (w16 * h16).div_ceil(2)],
             },
             0.002,
         );
     }
     b.conv(ConvOp {
-        pair: b.pair("image_encoder.patch_embed.seq.0")?, h_in: side, w_in: side,
-        h_out: s2, w_out: s2, c_in: 3, c_out: PATCH0_C, ksz: 3, stride: 2,
+        pair: b.pair("image_encoder.patch_embed.seq.0")?, h_in: h, w_in: w,
+        h_out: h2, w_out: w2, c_in: 3, c_out: PATCH0_C, ksz: 3, stride: 2,
         act: ACT_GELU, in0: R_B, out: R_A,
     });
     b.conv(ConvOp {
-        pair: b.pair("image_encoder.patch_embed.seq.2")?, h_in: s2, w_in: s2,
-        h_out: s4, w_out: s4, c_in: PATCH0_C, c_out: WIDTHS[0], ksz: 3, stride: 2,
+        pair: b.pair("image_encoder.patch_embed.seq.2")?, h_in: h2, w_in: w2,
+        h_out: h4, w_out: w4, c_in: PATCH0_C, c_out: WIDTHS[0], ksz: 3, stride: 2,
         act: ACT_NONE, in0: R_A, out: R_X,
     });
 
     let (mut cur, mut other) = (R_X, R_ALT);
     for i in 0..STAGE_DEPTHS[0] {
-        push_mbconv_strips(b, &format!("image_encoder.layers.0.blocks.{i}"), s4, WIDTHS[0], [cur, other])?;
+        push_mbconv_strips(b, &format!("image_encoder.layers.0.blocks.{i}"), [w4, h4], WIDTHS[0], [cur, other])?;
         std::mem::swap(&mut cur, &mut other);
     }
     if outline {
-        b.linear("outline_decoder.fine", [s4 * s4, OUTLINE_FINE_C, WIDTHS[0]], ACT_NONE, cur, R_FINE)?;
+        b.linear("outline_decoder.fine", [w4 * h4, OUTLINE_FINE_C, WIDTHS[0]], ACT_NONE, cur, R_FINE)?;
     } else {
-        b.linear("mask_decoder.skip4", [s4 * s4, UP3_C, WIDTHS[0]], ACT_NONE, cur, R_SKIP4)?;
+        b.linear("mask_decoder.skip4", [w4 * h4, UP3_C, WIDTHS[0]], ACT_NONE, cur, R_SKIP4)?;
     }
 
-    push_merge(b, "image_encoder.layers.0.downsample", [s4, WIDTHS[0], WIDTHS[1], 2], [cur, other])?;
+    push_merge(b, "image_encoder.layers.0.downsample", [w4, h4], [WIDTHS[0], WIDTHS[1], 2], [cur, other])?;
     std::mem::swap(&mut cur, &mut other);
 
     let stages = [
-        (1usize, s8, 2u32, true),
-        (2usize, s16, 1u32, false),
-        (3usize, s16, 0u32, false),
+        (1usize, [w8, h8], 2u32, true),
+        (2usize, [w16, h16], 1u32, false),
+        (3usize, [w16, h16], 0u32, false),
     ];
-    for (stage, st_side, down_stride, emit_skip8) in stages {
+    for (stage, st_dims, down_stride, emit_skip8) in stages {
         let c = WIDTHS[stage];
         let heads = STAGE_HEADS[stage - 1];
         let win = STAGE_WINS[stage - 1];
         for i in 0..STAGE_DEPTHS[stage] {
-            push_block(b, &format!("image_encoder.layers.{stage}.blocks.{i}"), [st_side, c, heads, win], [cur, other], a_bytes)?;
+            push_block(b, &format!("image_encoder.layers.{stage}.blocks.{i}"), st_dims, [c, heads, win], [cur, other], a_bytes)?;
         }
         if emit_skip8 {
             if outline {
-                b.linear("outline_decoder.medium", [s8 * s8, OUTLINE_MEDIUM_C, WIDTHS[1]], ACT_NONE, cur, R_MEDIUM)?;
+                b.linear("outline_decoder.medium", [w8 * h8, OUTLINE_MEDIUM_C, WIDTHS[1]], ACT_NONE, cur, R_MEDIUM)?;
             } else {
-                b.linear("mask_decoder.skip8", [s8 * s8, UP0_C, WIDTHS[1]], ACT_NONE, cur, R_SKIP8)?;
+                b.linear("mask_decoder.skip8", [w8 * h8, UP0_C, WIDTHS[1]], ACT_NONE, cur, R_SKIP8)?;
             }
         }
         if down_stride > 0 {
             let dst = if down_stride == 2 { other } else { cur };
-            push_merge(b, &format!("image_encoder.layers.{stage}.downsample"), [st_side, c, WIDTHS[stage + 1], down_stride], [cur, dst])?;
+            push_merge(b, &format!("image_encoder.layers.{stage}.downsample"), st_dims, [c, WIDTHS[stage + 1], down_stride], [cur, dst])?;
             if down_stride == 2 {
                 std::mem::swap(&mut cur, &mut other);
             }
         }
     }
 
-    b.linear("image_encoder.neck.0", [s16 * s16, EMB_DIM, WIDTHS[3]], ACT_NONE, cur, R_A)?;
-    b.norm_same("image_encoder.neck.1", [s16, s16, EMB_DIM], ACT_NONE, LN2D_EPS, (R_A, None, R_B))?;
+    b.linear("image_encoder.neck.0", [w16 * h16, EMB_DIM, WIDTHS[3]], ACT_NONE, cur, R_A)?;
+    b.norm_same("image_encoder.neck.1", [h16, w16, EMB_DIM], ACT_NONE, LN2D_EPS, (R_A, None, R_B))?;
     b.conv(ConvOp {
-        pair: b.pair("image_encoder.neck.2")?, h_in: s16, w_in: s16,
-        h_out: s16, w_out: s16, c_in: EMB_DIM, c_out: EMB_DIM, ksz: 3, stride: 1,
+        pair: b.pair("image_encoder.neck.2")?, h_in: h16, w_in: w16,
+        h_out: h16, w_out: w16, c_in: EMB_DIM, c_out: EMB_DIM, ksz: 3, stride: 1,
         act: ACT_NONE, in0: R_B, out: R_A,
     });
-    b.norm_same("image_encoder.neck.3", [s16, s16, EMB_DIM], ACT_NONE, LN2D_EPS, (R_A, None, R_EMB))?;
+    b.norm_same("image_encoder.neck.3", [h16, w16, EMB_DIM], ACT_NONE, LN2D_EPS, (R_A, None, R_EMB))?;
     if outline {
         b.conv_t(ConvTOp {
-            pair: b.pair("outline_decoder.widen")?, h_in: s16, w_in: s16,
+            pair: b.pair("outline_decoder.widen")?, h_in: h16, w_in: w16,
             c_in: EMB_DIM, c_out: OUTLINE_MEDIUM_C, act: ACT_GELU,
             in0: R_EMB, skip: R_MEDIUM, out: R_A,
         });
         b.conv_t(ConvTOp {
-            pair: b.pair("outline_decoder.widen_again")?, h_in: s8, w_in: s8,
+            pair: b.pair("outline_decoder.widen_again")?, h_in: h8, w_in: w8,
             c_in: OUTLINE_MEDIUM_C, c_out: OUTLINE_FINE_C, act: ACT_GELU,
             in0: R_A, skip: R_FINE, out: R_B,
         });
         b.conv(ConvOp {
-            pair: b.pair("outline_decoder.smooth.0")?, h_in: s4, w_in: s4, h_out: s4, w_out: s4,
+            pair: b.pair("outline_decoder.smooth.0")?, h_in: h4, w_in: w4, h_out: h4, w_out: w4,
             c_in: OUTLINE_FINE_C, c_out: OUTLINE_FINE_C, ksz: 3, stride: 1,
             act: ACT_GELU, in0: R_B, out: R_A,
         });
         b.conv(ConvOp {
-            pair: b.pair("outline_decoder.smooth.1")?, h_in: s4, w_in: s4, h_out: s4, w_out: s4,
+            pair: b.pair("outline_decoder.smooth.1")?, h_in: h4, w_in: w4, h_out: h4, w_out: w4,
             c_in: OUTLINE_FINE_C, c_out: OUTLINE_FINE_C, ksz: 3, stride: 1,
             act: ACT_GELU, in0: R_A, out: R_B,
         });
         b.conv(ConvOp {
-            pair: b.pair("outline_decoder.smooth.2")?, h_in: s4, w_in: s4, h_out: s4, w_out: s4,
+            pair: b.pair("outline_decoder.smooth.2")?, h_in: h4, w_in: w4, h_out: h4, w_out: w4,
             c_in: OUTLINE_FINE_C, c_out: OUTLINE_FINE_C, ksz: 3, stride: 1,
             act: ACT_GELU, in0: R_B, out: R_A,
         });
-        b.linear("outline_decoder.cells", [s4 * s4, OUTLINE_CELLS_C, OUTLINE_FINE_C], ACT_NONE, R_A, R_B)?;
+        b.linear("outline_decoder.cells", [w4 * h4, OUTLINE_CELLS_C, OUTLINE_FINE_C], ACT_NONE, R_A, R_B)?;
         let n_words = (valid[0] * valid[1]).div_ceil(4);
         b.simple(
             SimpleOp {
                 key: PipeKey::OutlinePack,
-                size: [valid[0], valid[1], s4, 0],
+                size: [valid[0], valid[1], w4, 0],
                 aux: [0; 4],
                 values: [0.0; 4],
                 in0: Some(R_B),
@@ -335,7 +333,7 @@ pub(super) fn push_neural_steps(b: &mut Builder<'_>, side: u32, outline: bool, v
 fn reading_steps(
     weights: &TensorMap,
     eb: u64,
-    side: u32,
+    (side, dims): (u32, [u32; 2]),
     captured: Option<[u32; 4]>,
     half: Option<([u32; 2], Vec<[u32; 2]>)>,
     outline: bool,
@@ -350,23 +348,23 @@ fn reading_steps(
             }
             let half_work = (f64::from(width.div_ceil(2)) * f64::from(height.div_ceil(2)) / 2e8).max(0.01);
             b.work(
-                WorkKind::PreprocessHalf { side, ww: valid[0], hh: valid[1], region, half_extent, out: R_A },
+                WorkKind::PreprocessHalf { w: dims[0], ww: valid[0], hh: valid[1], region, half_extent, out: R_A },
                 valid[1],
                 8,
                 valid[1],
                 half_work,
             );
         } else {
-            b.steps.push_back(Step::Clear { dst: R_A, size: u64::from(side) * u64::from(side) * 16 });
+            b.steps.push_back(Step::Clear { dst: R_A, size: u64::from(dims[0]) * u64::from(dims[1]) * 16 });
             for ty0 in (0..height).step_by(PAGE_SIZE as usize) {
                 for tx0 in (0..width).step_by(PAGE_SIZE as usize) {
                     b.steps.push_back(Step::PreprocessTile { tx0, ty0, tw: (width - tx0).min(PAGE_SIZE), th: (height - ty0).min(PAGE_SIZE) });
                 }
             }
         }
-        b.work(WorkKind::FinalizeImage { side, ww: valid[0], hh: valid[1], in0: R_A, out: R_B }, side, 8, side, 0.14);
+        b.work(WorkKind::FinalizeImage { w: dims[0], ww: valid[0], hh: valid[1], in0: R_A, out: R_B }, dims[1], 8, dims[1], 0.14);
     }
-    push_neural_steps(&mut b, side, outline, valid)?;
+    push_neural_steps(&mut b, side, dims, outline, valid)?;
     Ok(steps)
 }
 
@@ -414,6 +412,7 @@ pub(super) struct ReadingJob {
     pub(super) run: StepRunner,
     outline: bool,
     side: u32,
+    dims: [u32; 2],
     revision: u64,
     region: [u32; 4],
     scope: Option<SceneScope>,
@@ -489,14 +488,15 @@ impl ReadingJob {
         }
         let pipes = pipelines(device).clone();
         let eb = pipes.elem_bytes();
-        let sizes = ReadingSizes::for_elem(eb, side);
+        let valid = scaled_valid_extent(src_w, src_h, side);
+        let dims = valid.map(|n| n.next_multiple_of(16));
+        let sizes = ReadingSizes::for_elem(eb, dims);
         let limits = device.limits();
         let max_buf = sizes.max_buffer();
         if max_buf > limits.max_storage_buffer_binding_size || max_buf > limits.max_buffer_size {
             return Err(GpuRasterError::ExtentUnsupported);
         }
-        let valid = scaled_valid_extent(src_w, src_h, side);
-        let steps = reading_steps(&weights.tensors, eb, side, frame.is_some().then_some(region), half, outline, valid)?;
+        let steps = reading_steps(&weights.tensors, eb, (side, dims), frame.is_some().then_some(region), half, outline, valid)?;
         #[cfg(test)]
         let total_passes = steps.iter().filter(|s| !matches!(s, Step::Clear { .. })).count();
         let run = StepRunner::new(device, weights, pipes, steps);
@@ -511,6 +511,7 @@ impl ReadingJob {
             run,
             outline,
             side,
+            dims,
             revision,
             region,
             scope,
@@ -598,6 +599,7 @@ impl ReadingJob {
             weights: self.run.weights,
             pipelines: self.run.pipelines,
             side: self.side,
+            dims: self.dims,
             revision: self.revision,
             region: self.region,
             source: self.source,
@@ -756,12 +758,21 @@ impl HalfPage {
 pub(super) struct KeptReading {
     pub(super) reading: Box<Reading>,
     picture: LookPicture,
-    _reservation: layer_core::MemoryReservation,
+    pub(super) previous: Option<(layer_core::raster::ContentStamp, wgpu::Buffer)>,
+    reservation: layer_core::MemoryReservation,
 }
 
 impl KeptReading {
     fn matches_look(&self, r: &WgpuRasterizer, target: &layer_render::RegionSource, region: [u32; 4], side: u32, stroke: u64) -> bool {
         self.reading.side == side && self.reading.region == region && self.picture.matches_target(r, target, stroke)
+    }
+    fn cached_previous(&self, prev: &layer_core::Selection) -> Option<wgpu::Buffer> {
+        let stamp = prev.content_version().identity();
+        self.previous.as_ref().and_then(|(s, b)| (*s == stamp).then(|| b.clone()))
+    }
+    #[cfg(test)]
+    fn storage_bytes(&self) -> u64 {
+        self.reading.retained_bytes() + self.previous.as_ref().map_or(0, |(_, b)| b.size())
     }
 }
 
@@ -807,27 +818,28 @@ impl LookJob {
     }
 }
 
-fn unpack_look(bytes: &[u8], s4: usize, [vw, vh]: [usize; 2], has_prev: bool) -> LookOutput {
+fn unpack_look(bytes: &[u8], [w4, h4]: [usize; 2], [vw, vh]: [usize; 2], has_prev: bool) -> LookOutput {
     let words = bytes.as_chunks::<4>().0;
     let f = |i: usize| f32::from_le_bytes(words[i]);
-    let plane = s4 * s4;
+    let plane = w4 * h4;
     let mut guesses = Vec::with_capacity(4 * vw * vh);
     for g in 0..4 {
-        for y in 0..vh { for x in 0..vw { guesses.push(f(g * plane + y * s4 + x)); } }
+        for y in 0..vh { for x in 0..vw { guesses.push(f(g * plane + y * w4 + x)); } }
     }
     let scores_off = 4 * plane;
     let ratings = std::array::from_fn(|i| f(scores_off + i));
     let previous = has_prev.then(|| {
         let mut out = Vec::with_capacity(vw * vh);
-        for y in 0..vh { for x in 0..vw { out.push(((f(scores_off + 4 + y * s4 + x) / 8.0) + 1.0) * 0.5); } }
+        for y in 0..vh { for x in 0..vw { out.push(((f(scores_off + 4 + y * w4 + x) / 8.0) + 1.0) * 0.5); } }
         Arc::from(out)
     });
     (Arc::from(guesses), ratings, previous)
 }
 
 pub(super) fn look_peak_bytes(eb: u64, req: &layer_render::LookRequest, needs_reading: bool, capture_page: u64) -> u64 {
-    let ([_, _, rw, rh], side) = (req.region, req.side);
-    let (sizes, plane) = (ReadingSizes::for_elem(eb, side), u64::from(side / 4) * u64::from(side / 4) * 4);
+    let ([_, _, rw, rh], [w4, h4]) = (req.region, layer_render::look_cells(req.region[2], req.region[3], req.side));
+    let (dims, plane) = ([w4 * 4, h4 * 4], u64::from(w4) * u64::from(h4) * 4);
+    let sizes = ReadingSizes::for_elem(eb, dims);
     let marks = if !req.marks.is_empty() { plane * 2 } else { 0 };
     let prev_hint = if req.previous.is_some() { plane } else { 0 };
     let prev_clip = match req.previous.as_deref() {
@@ -835,7 +847,7 @@ pub(super) fn look_peak_bytes(eb: u64, req: &layer_render::LookRequest, needs_re
         Some(_) => (32 + u64::from(rw.div_ceil(4)) * u64::from(rh) * 8).next_multiple_of(16),
         None => 0,
     };
-    let answer_peak = answer_working_bytes(eb, side, (req.points.len() as u32).saturating_add(1)) + marks + prev_hint;
+    let answer_peak = if req.stroke == 0 { 0 } else { answer_working_bytes(eb, dims, (req.points.len() as u32).saturating_add(1)) + marks + prev_hint };
     let reading_peak = if needs_reading { sizes.a + sizes.b + sizes.x * 2 + sizes.retained() + capture_page } else { 0 };
     let kept = if needs_reading { sizes.retained() } else { 0 };
     reading_peak.max(kept + prev_hint + prev_clip).max(kept + answer_peak)
@@ -845,6 +857,7 @@ pub(super) struct Reading {
     pub(super) weights: Arc<Weights>,
     pub(super) pipelines: Arc<Pipelines>,
     pub(super) side: u32,
+    pub(super) dims: [u32; 2],
     pub(super) revision: u64,
     pub(super) region: [u32; 4],
     pub(super) source: Option<layer_render::RegionSource>,
@@ -881,14 +894,18 @@ impl WgpuRasterizer {
             Some(ActiveJob::Look(job)) => match &job.state {
                 LookState::Reading(r) => r.storage_bytes(),
                 LookState::PreparePrevious => 0,
-                LookState::Answer { job: a, _marks, previous } => a.storage_bytes() + _marks.as_ref().map_or(0, wgpu::Buffer::size) + previous.as_ref().map_or(0, wgpu::Buffer::size),
+                LookState::Answer { job: a, _marks, previous } => {
+                    let cached = self.network_work.look_readings.last().and_then(|k| k.previous.as_ref()).map(|(_, b)| b);
+                    let extra_prev = previous.as_ref().filter(|b| cached != Some(*b)).map_or(0, wgpu::Buffer::size);
+                    a.storage_bytes() + _marks.as_ref().map_or(0, wgpu::Buffer::size) + extra_prev
+                }
                 LookState::Readback(rb) => rb.storage_bytes(),
             },
             _ => 0,
         };
         active
             + self.network_work.half_page.as_ref().map_or(0, HalfPage::storage_bytes)
-            + self.network_work.look_readings.iter().map(|k| k.reading.retained_bytes()).sum::<u64>()
+            + self.network_work.look_readings.iter().map(KeptReading::storage_bytes).sum::<u64>()
     }
     pub(crate) fn network_work_in_flight(&self) -> bool {
         match &self.network_work.active {
@@ -1080,7 +1097,7 @@ impl WgpuRasterizer {
                     let (dy0, dy1) = preprocess_dst_range(ty0, th, src_h, hh, bilinear);
                     if dx1 > dx0 && dy1 > dy0 {
                         let params = Params {
-                            size: [job.side, ww, hh, src_w | (src_h << 16)],
+                            size: [job.dims[0], ww, hh, src_w | (src_h << 16)],
                             aux: [tx0 | (ty0 << 16), tw | (th << 16), dx0 | (dy0 << 16), u32::from(bilinear)],
                             ..Default::default()
                         };
@@ -1270,9 +1287,12 @@ impl WgpuRasterizer {
     pub(crate) fn look_retiring(&self) -> bool {
         self.network_work.active.is_none() && !self.device_lost && self.network_work.retiring.strong_count() > 0
     }
+    fn is_short_lived_look(&self, region: [u32; 4], side: u32) -> bool {
+        side > LARGE_LOOK_SIDE && region != [0, 0, self.document_extent[0], self.document_extent[1]]
+    }
     fn evict_kept_reading(&mut self) -> bool {
         if self.network_work.look_readings.is_empty() { return false; }
-        let at = self.network_work.look_readings.iter().position(|k| k.reading.side > LARGE_LOOK_SIDE).unwrap_or(0);
+        let at = self.network_work.look_readings.iter().position(|k| self.is_short_lived_look(k.reading.region, k.reading.side)).unwrap_or(0);
         self.network_work.look_readings.remove(at);
         true
     }
@@ -1297,9 +1317,9 @@ impl WgpuRasterizer {
     pub(crate) fn warm_look_pipelines(&self) {
         let Some(weights) = self.factory.object_weights() else { return; };
         let (pipes, generation) = (pipelines(&self.device), self.compilation.generation());
-        let (side, eb) = (256, pipes.elem_bytes());
-        let reading = reading_steps(&weights.tensors, eb, side, Some([0, 0, side, side]), None, false, [side; 2]);
-        for steps in [reading, super::answer::build_answer_steps(&weights.tensors, side, 2, eb, true, 0, true)].into_iter().flatten() {
+        let (side, eb) = (384, pipes.elem_bytes());
+        let reading = reading_steps(&weights.tensors, eb, (side, [side; 2]), Some([0, 0, side, side]), None, false, [side; 2]);
+        for steps in [reading, super::answer::build_answer_steps(&weights.tensors, side, [side; 2], 2, eb, Some(0), true)].into_iter().flatten() {
             for p in super::steps::collect_pipelines(&self.device, pipes, &steps) {
                 self.compilation.warm(&p, startup::OTHER, generation);
             }
@@ -1364,12 +1384,22 @@ impl WgpuRasterizer {
         if self.network_work.look_readings.len() != prev_len { self.network_work.look_ready = None; }
         if let Some(ActiveJob::Look(job)) = &self.network_work.active {
             if job.request.id == req.id { return; }
-            if job.request.stroke != req.stroke || !job.request.source.same_content(&req.source) || job.request.side > LARGE_LOOK_SIDE {
+            let continues_preread = job.request.stroke == 0
+                && matches!(job.state, LookState::Reading(_))
+                && job.request.region == req.region
+                && job.request.side == req.side
+                && job.request.source.same_content(&req.source)
+                && !job.frame_eval.as_ref().is_some_and(|f| crate::animates(f.scene.view()));
+            if !continues_preread
+                && (job.request.stroke != req.stroke
+                    || !job.request.source.same_content(&req.source)
+                    || self.is_short_lived_look(job.request.region, job.request.side))
+            {
                 self.network_work.active = None;
                 self.network_work.look_ready = None;
             }
         }
-        if self.network_work.look_ready.as_ref().is_some_and(|ready| ready.id != req.id && ready.side > LARGE_LOOK_SIDE) {
+        if self.network_work.look_ready.as_ref().is_some_and(|ready| ready.id != req.id && self.is_short_lived_look(ready.region, ready.side)) {
             self.network_work.look_ready = None;
         }
         self.network_work.look_wish = Some(req.clone());
@@ -1501,18 +1531,18 @@ impl WgpuRasterizer {
         let (retained, prev) = (reading.retained_bytes(), hold.0.reserved_bytes());
         hold.0.resize(prev.saturating_sub(retained));
         match self.retry_evicting_look(None, |r| r.factory.memory_budget().admit_covered_import(retained)) {
-            Some(res) => { self.network_work.look_readings.push(KeptReading { reading, picture, _reservation: res }); true }
+            Some(reservation) => { self.network_work.look_readings.push(KeptReading { reading, picture, previous: None, reservation }); true }
             None => { let _ = hold.0.resize(prev); false }
         }
     }
 
     fn evictable_look_reading(&self, resolved: &layer_render::RegionSource, region: [u32; 4], side: u32, stroke: u64) -> Option<usize> {
         let non_matching = |k: &KeptReading| !k.matches_look(self, resolved, region, side, stroke);
-        if let Some(at) = self.network_work.look_readings.iter().position(|k| k.reading.side > LARGE_LOOK_SIDE && non_matching(k)) {
+        if let Some(at) = self.network_work.look_readings.iter().position(|k| self.is_short_lived_look(k.reading.region, k.reading.side) && non_matching(k)) {
             return Some(at);
         }
-        if side > LARGE_LOOK_SIDE {
-            let small_count = self.network_work.look_readings.iter().filter(|k| k.reading.side <= LARGE_LOOK_SIDE).count();
+        if self.is_short_lived_look(region, side) {
+            let small_count = self.network_work.look_readings.iter().filter(|k| !self.is_short_lived_look(k.reading.region, k.reading.side)).count();
             if small_count <= 2 { return None; }
         }
         self.network_work.look_readings.iter().position(non_matching)
@@ -1530,13 +1560,20 @@ impl WgpuRasterizer {
         Ok(LookState::Answer { job, _marks: marks, previous })
     }
 
-    fn after_look_reading(&self, req: &layer_render::LookRequest, hold: Option<ReservationHold>) -> Result<LookState, GpuRasterError> {
-        if req.previous.is_some() { Ok(LookState::PreparePrevious) } else { self.begin_look_answer(req, None, hold) }
+    fn after_look_reading(&self, req: &layer_render::LookRequest, hold: Option<ReservationHold>) -> Result<Option<LookState>, GpuRasterError> {
+        let cached = req.previous.as_ref().and_then(|prev| {
+            self.network_work.look_readings.last()
+                .filter(|k| k.reading.region == req.region && k.reading.side == req.side)
+                .and_then(|k| k.cached_previous(prev))
+        });
+        if req.previous.is_some() && cached.is_none() { Ok(Some(LookState::PreparePrevious)) }
+        else if req.stroke == 0 { Ok(None) }
+        else { self.begin_look_answer(req, cached, hold).map(Some) }
     }
 
     fn prepare_look_previous(&mut self, req: &layer_render::LookRequest, valid: [u32; 2], hold: Option<&ReservationHold>) -> Result<wgpu::Buffer, GpuRasterError> {
         let prev = req.previous.as_ref().ok_or(GpuRasterError::InvalidExtent)?;
-        let ([rx, ry, rw, rh], s4, [vw, vh]) = (req.region, req.side / 4, valid);
+        let ([rx, ry, rw, rh], [w4, h4], [vw, vh]) = (req.region, layer_render::look_cells(req.region[2], req.region[3], req.side), valid);
         let max_buf = self.device.limits().max_storage_buffer_binding_size.min(self.device.limits().max_buffer_size);
         let mut encoder = CommandEncoder::new(&self.device, &wgpu::CommandEncoderDescriptor { label: Some("object network look previous") });
         if let Some(hold) = hold { encoder.hold(hold.clone()); }
@@ -1553,14 +1590,23 @@ impl WgpuRasterizer {
             self.selection_clip.prepare_region(&self.device, &mut encoder, self.document_extent, prev, Some(PixelRect::new(rx, ry, rx + rw, ry + rh)))?;
             (self.selection_clip.take_buffer().ok_or(GpuRasterError::InvalidExtent)?, 0, [0.0; 4])
         };
-        let hint = buffer(&self.device, u64::from(s4) * u64::from(s4) * 4, "object network look previous hint");
+        let hint = buffer(&self.device, u64::from(w4) * u64::from(h4) * 4, "object network look previous hint");
         pipelines(&self.device).snap(&self.device).buf(
             &self.device, &mut encoder, "shrink_previous",
-            Params { size: [rw, rh, rx, ry], aux: [vw, vh, s4, flags], values, ..Default::default() },
+            Params { size: [rw, rh, rx, ry], aux: [vw, vh, w4 | (h4 << 16), flags], values, ..Default::default() },
             [Some(&clip_buf), None, Some(&hint), None],
-            [s4.div_ceil(8), s4.div_ceil(8)],
+            [w4.div_ceil(8), h4.div_ceil(8)],
         );
         encoder.submit(&self.queue);
+        if let Some(kept) = self.network_work.look_readings.last_mut().filter(|k| k.reading.region == req.region && k.reading.side == req.side) {
+            let (target, cur) = (kept.reading.retained_bytes() + hint.size(), kept.reservation.reserved_bytes());
+            let resized = if target <= cur { kept.reservation.resize(target) } else if let Some(h) = hold {
+                let prev_hold = h.0.reserved_bytes();
+                h.0.resize(prev_hold.saturating_sub(target - cur));
+                kept.reservation.resize(target) || { let _ = h.0.resize(prev_hold); false }
+            } else { kept.reservation.resize(target) };
+            if resized { kept.previous = Some((prev.content_version().identity(), hint.clone())); }
+        }
         Ok(hint)
     }
 
@@ -1571,10 +1617,10 @@ impl WgpuRasterizer {
         if matches!(&self.network_work.active, Some(ActiveJob::Outline { .. })) { self.network_work.active = None; }
         if self.network_work.retiring.strong_count() > 0 { return; }
         let req = self.network_work.look_wish.take().unwrap();
-        let ([_, _, rw, rh], s4) = (req.region, req.side / 4);
+        let ([_, _, rw, rh], [w4, h4]) = (req.region, layer_render::look_cells(req.region[2], req.region[3], req.side));
         let ok = req.side >= 16 && req.side.is_multiple_of(16) && rw <= 65535 && rh <= 65535 && self.region_in_bounds(req.region)
             && self.source_extent_ready(&req.source)
-            && (req.marks.is_empty() || req.marks.len() == (s4 * s4) as usize)
+            && (req.marks.is_empty() || req.marks.len() == (w4 * h4) as usize)
             && !pipelines(&self.device).paint_failed() && self.factory.snap_selection_available(self.document_extent);
         let Some((weights, (resolved, frame, scope))) = ok.then(|| self.factory.object_weights().zip(self.resolve_pinned_snap_frame(&req.source, req.stroke))).flatten() else {
             self.finish_look(layer_render::Look::refused(&req));
@@ -1589,12 +1635,13 @@ impl WgpuRasterizer {
             Some((&resolved, req.region, req.side, req.stroke)),
             |r| r.admit_network_work(peak),
         ) else { self.finish_look(layer_render::Look::refused(&req)); return; };
-        let valid = small_shape(rw, rh, s4);
+        let valid = small_shape(rw, rh, req.side / 4);
         let started = if reuse {
             let at = self.network_work.look_readings.iter().position(|k| k.matches_look(self, &resolved, req.region, req.side, req.stroke)).unwrap();
-            let kept = self.network_work.look_readings.remove(at);
+            let mut kept = self.network_work.look_readings.remove(at);
+            if req.previous.is_none() && kept.previous.take().is_some() { kept.reservation.resize(kept.reading.retained_bytes()); }
             self.network_work.look_readings.push(kept);
-            self.after_look_reading(&req, Some(hold.clone())).map(|state| LookJob { request: req.clone(), resolved_source: resolved, frame_eval: Some(frame), valid, reservation: Some(hold), state })
+            self.after_look_reading(&req, Some(hold.clone())).map(|s| s.map(|state| LookJob { request: req.clone(), resolved_source: resolved, frame_eval: Some(frame), valid, reservation: Some(hold), state }))
         } else {
             let halved = rw.max(rh) >= 4 * req.side;
             let covered = halved && self.network_work.half_page.as_ref().is_some_and(|page| page.missing_tiles(req.region).is_empty());
@@ -1604,14 +1651,15 @@ impl WgpuRasterizer {
             let half = halved.then(|| self.ensure_half_page(&req, &resolved, &frame)).flatten();
             self.start_network_reading(weights.clone(), (req.side, req.region), (resolved.clone(), frame, scope), half, false, hold).map(|rjob| {
                 let _ = rjob.run.pipelines_ready(&self.compilation, startup::ORDERED);
-                LookJob { request: req.clone(), resolved_source: resolved, frame_eval: rjob.frame_eval.clone(), valid, reservation: None, state: LookState::Reading(rjob) }
+                Some(LookJob { request: req.clone(), resolved_source: resolved, frame_eval: rjob.frame_eval.clone(), valid, reservation: None, state: LookState::Reading(rjob) })
             })
         };
         match started {
-            Ok(job) => {
+            Ok(Some(job)) => {
                 self.warm_look_pipelines();
                 self.network_work.active = Some(ActiveJob::Look(Box::new(job)));
             }
+            Ok(None) => self.network_work.look_answered_id = Some(req.id),
             Err(_) => self.finish_look(layer_render::Look::refused(&req)),
         }
     }
@@ -1686,8 +1734,17 @@ impl WgpuRasterizer {
                     Ok(Some(sub)) => {
                         job.reservation = rjob.reservation.take();
                         let kept = job.reservation.as_ref().is_some_and(|h| self.keep_look_reading(rjob.finish(sub), job.request.source.clone(), job.request.stroke, h));
-                        if kept { self.after_look_reading(&job.request, job.reservation.clone()).map_err(|_| self.refuse_look(&job.request)).ok() }
-                        else { self.refuse_look(&job.request); None }
+                        if kept {
+                            if job.request.stroke == 0 && self.network_work.look_wish.is_some() {
+                                None
+                            } else {
+                                match self.after_look_reading(&job.request, job.reservation.clone()) {
+                                    Ok(Some(state)) => Some(state),
+                                    Ok(None) => { self.network_work.look_answered_id = Some(job.request.id); None }
+                                    Err(_) => { self.refuse_look(&job.request); None }
+                                }
+                            }
+                        } else { self.refuse_look(&job.request); None }
                     }
                     Ok(None) if matches!(rjob.wait, frame_demand::UnitWait::Parked(_)) => { self.finish_look(layer_render::Look::refused(&job.request)); None }
                     Ok(None) | Err(GpuRasterError::NotReady | GpuRasterError::Waiting(_) | GpuRasterError::NotPublished) => Some(LookState::Reading(rjob)),
@@ -1696,23 +1753,25 @@ impl WgpuRasterizer {
             }
             LookState::PreparePrevious => match self.look_previous_ready() {
                 Ok(false) => Some(LookState::PreparePrevious),
-                Ok(true) => self.prepare_look_previous(&job.request, job.valid, job.reservation.as_ref())
-                    .and_then(|hint| self.begin_look_answer(&job.request, Some(hint), job.reservation.clone()))
-                    .map_err(|_| self.refuse_look(&job.request)).ok(),
+                Ok(true) => match self.prepare_look_previous(&job.request, job.valid, job.reservation.as_ref()) {
+                    Ok(_) if job.request.stroke == 0 => { self.network_work.look_answered_id = Some(job.request.id); None }
+                    Ok(hint) => self.begin_look_answer(&job.request, Some(hint), job.reservation.clone()).map_err(|_| self.refuse_look(&job.request)).ok(),
+                    Err(_) => { self.refuse_look(&job.request); None }
+                },
                 Err(_) => { self.refuse_look(&job.request); None }
             },
             LookState::Answer { job: ajob, _marks, previous } => match self.step_object_answer(ajob) {
                 Ok(AnswerStep::Running(ajob)) => Some(LookState::Answer { job: ajob, _marks, previous }),
                 Ok(AnswerStep::Ready(decoded)) => {
-                    let (s4, [vw, vh], has_prev) = (job.request.side / 4, job.valid, previous.is_some());
-                    let plane = u64::from(s4) * u64::from(s4) * 4;
+                    let ([w4, h4], [vw, vh], has_prev) = (decoded.size, job.valid, previous.is_some());
+                    let plane = u64::from(w4) * u64::from(h4) * 4;
                     let (masks_bytes, scores_bytes) = (u64::from(GUESSES) * plane, u64::from(GUESSES) * 4);
                     let copy_size = masks_bytes + scores_bytes + if has_prev { plane } else { 0 };
                     Some(LookState::Readback(Readback::submit(&self.device, &self.queue, copy_size, "object network look readback", job.reservation.take(), |enc, dst| {
                         enc.copy_buffer_to_buffer(&decoded.masks, 0, dst, 0, masks_bytes);
                         enc.copy_buffer_to_buffer(&decoded.scores, 0, dst, masks_bytes, scores_bytes);
                         if let Some(prev) = &previous { enc.copy_buffer_to_buffer(prev, 0, dst, masks_bytes + scores_bytes, plane); }
-                    }, move |bytes| unpack_look(bytes, s4 as usize, [vw as usize, vh as usize], has_prev))))
+                    }, move |bytes| unpack_look(bytes, [w4 as usize, h4 as usize], [vw as usize, vh as usize], has_prev))))
                 }
                 Err(_) => { self.refuse_look(&job.request); None }
             },
@@ -1784,7 +1843,8 @@ impl WgpuRasterizer {
             None => {
                 if self.network_work.retiring.strong_count() > 0 { return Ok(()); }
                 let side = layer_render::OUTLINE_MAP_SIDE;
-                let peak = ReadingSizes::for_elem(pipelines(&self.device).elem_bytes(), side).outline_peak() + self.network_capture_page_bytes();
+                let dims = scaled_valid_extent(wish.region[2], wish.region[3], side).map(|n| n.next_multiple_of(16));
+                let peak = ReadingSizes::for_elem(pipelines(&self.device).elem_bytes(), dims).outline_peak() + self.network_capture_page_bytes();
                 let hold = self.region_in_bounds(wish.region).then(|| self.admit_network_work(peak)).flatten();
                 let Some(hold) = hold else { self.network_work.outline_done = Some(self.artwork_frame.clone()); return Ok(()); };
                 let Some(target) = self.resolve_snap_frame(&wish.source) else { return Ok(()); };
@@ -1842,7 +1902,7 @@ impl WgpuRasterizer {
         let hint = buffer(&self.device, u64::from(s4 * s4) * 4, "snap previous test hint");
         pipes.buf(
             &self.device, &mut encoder, "shrink_previous",
-            Params { size: [extent[0], extent[1], 0, 0], aux: [s4, s4, s4, 0], ..Default::default() },
+            Params { size: [extent[0], extent[1], 0, 0], aux: [s4, s4, s4 | (s4 << 16), 0], ..Default::default() },
             [Some(clip_buf), None, Some(&hint), None],
             [s4.div_ceil(8), s4.div_ceil(8)],
         );

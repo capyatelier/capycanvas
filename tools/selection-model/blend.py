@@ -6,11 +6,14 @@ from safetensors import safe_open
 from safetensors.torch import load_file, save_file
 
 
-def blended(first, second, share):
-    outline = {name for name in first if name.startswith("outline_decoder.")}
-    if not outline or first.keys() != second.keys() or any(not torch.equal(first[name], second[name]) for name in first.keys() - outline):
-        raise ValueError("the two trainings must differ in the outline part only")
-    return first | {name: (first[name].float() * (1 - share) + second[name].float() * share).to(first[name].dtype) for name in outline}
+def blended(parts, shares):
+    first, *others = parts
+    if any(first.keys() != other.keys() for other in others):
+        raise ValueError("the trainings must have the same parts")
+    if sum(shares) <= 0:
+        raise ValueError("the shares must add up to more than nothing")
+    moved = {name for name in first if any(not torch.equal(first[name], other[name]) for other in others)}
+    return first | {name: (sum(part[name].float() * share for part, share in zip(parts, shares)) / sum(shares)).to(first[name].dtype) for name in moved}
 
 
 def origin(path):
@@ -20,11 +23,9 @@ def origin(path):
 
 if __name__ == "__main__":
     arguments = argparse.ArgumentParser()
-    arguments.add_argument("first")
-    arguments.add_argument("second")
-    arguments.add_argument("share", type=float, help="how much of the second, from 0 to 1")
     arguments.add_argument("result")
+    arguments.add_argument("trainings", nargs="+", help="weights and their share, such as weights/trained.safetensors:0.75")
     arguments = arguments.parse_args()
-    runs = [origin(path) for path in (arguments.first, arguments.second)]
-    mixed = blended(load_file(arguments.first), load_file(arguments.second), arguments.share)
-    save_file(mixed, arguments.result, metadata={"license": runs[0]["license"], "share": str(arguments.share), "first": json.dumps(runs[0]), "second": json.dumps(runs[1])})
+    paths, shares = zip(*((path, float(share)) for path, share in (training.rsplit(":", 1) for training in arguments.trainings)))
+    origins = [origin(path) for path in paths]
+    save_file(blended([load_file(path) for path in paths], shares), arguments.result, metadata={"license": origins[0]["license"], "trainings": json.dumps([{"share": share} | made for share, made in zip(shares, origins)])})

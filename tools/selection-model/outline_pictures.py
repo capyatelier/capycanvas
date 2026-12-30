@@ -12,7 +12,7 @@ import torch.nn.functional as F
 from examples import LEAST_SHOWN
 from labels import FIRST_GAP, FIRST_SIDE, as_bytes, first_label, shown_parts
 from regions import closed, grown, large_pieces
-from sources import training_pictures
+from sources import may_be_a_part, training_pictures
 from teacher import ANSWER, INPUT, ON, Teacher, on_gpu, overlap
 
 VIEWS = (0.12, 0.0), (0.25, 0.05), (0.4, -0.05)
@@ -21,6 +21,7 @@ FITS_BOX, VIEWS_AGREE, LEAST_RATING, SAME_AS_PERSON = 0.6, 0.8, 0.7495, 0.5
 POINTS_PER_SIDE, LEAST_SCORE, LEAST_STEADY, SMALLEST, LARGEST, MOST_AT_BORDER, SAME = 8, 0.8, 0.85, 0.006, 0.75, 0.3, 0.7
 LARGEST_REGIONS, MOST_REGIONS = 12, 6
 PAGE, INSIDE, PART, APART = 128, 0.9, 0.7, 0.02
+MIDDLES, HOLDS, LARGER, MOST_OF_PAGE, ALONG_SIDE, NO_PARENT = 3, 0.88, 1.4, 0.6, 0.25, 0.01
 
 
 def around(mask):
@@ -139,6 +140,30 @@ def relate(outlines, areas):
         outline["beside"] = [other["name"] for number, other in enumerate(outlines) if other is not outline and shared[number] < APART * max(1, min(sizes[number], area.sum()))]
 
 
+def middles(area):
+    depth, y, x = cv2.distanceTransform(np.pad(area, 1).astype(np.uint8), cv2.DIST_L2, 5)[1:-1, 1:-1], *np.ogrid[: area.shape[0], : area.shape[1]]
+    places = []
+    for _ in range(MIDDLES):
+        at = np.unravel_index(depth.argmax(), depth.shape)
+        places.append(((at[1] + 0.5) / area.shape[1], (at[0] + 0.5) / area.shape[0]))
+        left = np.where(np.hypot(y - at[0], x - at[1]) < max(2, 0.45 * math.sqrt(area.sum())), 0, depth)
+        depth = left if left.any() else depth
+    return places
+
+
+def stand_alone(teacher, reading, areas):
+    areas = [cv2.resize(area.astype(np.uint8), (ANSWER, ANSWER), interpolation=cv2.INTER_NEAREST) > 0 for area in areas]
+    points = torch.tensor([place for area in areas for place in middles(area)], dtype=torch.float32).cuda()[None, :, None] * INPUT
+    answers, ratings = teacher.answer(reading, input_points=points, input_labels=torch.full(points.shape[:3], ON).cuda())
+    answers, ratings = answers[0].view(len(areas), -1, ANSWER, ANSWER), ratings[0].view(len(areas), -1)
+    own, found = torch.from_numpy(np.stack(areas)).cuda()[:, None], answers > 0
+    size, own_size = found.sum((-1, -2)), own.sum((-1, -2))
+    sides = torch.stack([found[..., 0, :], found[..., -1, :], found[..., 0], found[..., -1]]).float().mean(-1) > ALONG_SIDE
+    parent = ((found & own).sum((-1, -2)) > HOLDS * own_size) & (size > LARGER * own_size) & (size < MOST_OF_PAGE * ANSWER**2) & (sides.sum(0) < 2)
+    steady = (answers > 1).sum((-1, -2)) / (answers > -1).sum((-1, -2)).clamp(min=1)
+    return ((ratings * steady * parent).amax(1) < NO_PARENT).tolist()
+
+
 def outline_picture(teacher, folder, chosen, persons_boxes):
     image = cv2.imread(str(folder / chosen["file"]))[..., ::-1]
     page, picture = image.shape[1::-1], on_gpu(image)
@@ -149,10 +174,14 @@ def outline_picture(teacher, folder, chosen, persons_boxes):
         if (seen := shown(looks, frame, person)) is None:
             continue
         subject, shows = seen
-        outlines.append(dict(name=f"{chosen['id']}-{number}", frame=frame, shows=shows))
+        outlines.append(dict(name=f"{chosen['id']}-{number}", frame=frame, shows=shows, unsure=may_be_a_part(chosen, number)))
         areas.append(on_page(subject, frame, page))
         cv2.imwrite(str(folder / "first-outlines" / f"{outlines[-1]['name']}.png"), looks)
     relate(outlines, areas)
+    if outlines and chosen["boxes"] is None and not chosen["outlines"]:
+        whole_page = teacher.read(teacher.views(picture, [(0, 0, *page)]))
+        for outline, alone in zip(outlines, stand_alone(teacher, whole_page, areas)):
+            outline["unsure"] = not alone
     return dict(file=chosen["file"], look=chosen["look"], outlines=outlines)
 
 

@@ -12,7 +12,7 @@ use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 use wgpu::util::DeviceExt;
 
-const LOOK_SIDE: u32 = 384;
+const LOOK_SIDE: u32 = 640;
 const WORKING_SIDE: u32 = 1024;
 const EDGE_PASSES: u32 = 80;
 const EDGE_PASSES_PER_CHUNK: u32 = 10;
@@ -62,11 +62,11 @@ fn edge_solve_halo_bytes(ew: u32, eh: u32) -> u64 {
 }
 
 pub(crate) fn snap_working_bytes(eb: u64, weights_bytes: Option<u64>) -> u64 {
-    let reading_sizes = ReadingSizes::for_elem(eb, LOOK_SIDE);
+    let reading_sizes = ReadingSizes::for_elem(eb, [LOOK_SIDE; 2]);
     let capture_page = u64::from(PAGE_SIZE) * u64::from(PAGE_SIZE) * 8;
     let reading_peak = reading_sizes.a + reading_sizes.b + reading_sizes.x * 2 + reading_sizes.retained() + capture_page;
     let s4 = u64::from(LOOK_SIDE / 4);
-    let answer_peak = reading_sizes.retained() + answer_working_bytes(eb, LOOK_SIDE, 25) + s4 * s4 * 12;
+    let answer_peak = reading_sizes.retained() + answer_working_bytes(eb, [LOOK_SIDE; 2], 25) + s4 * s4 * 12;
     let edge_peak = edge_settle_peak_bytes([WORKING_SIDE, WORKING_SIDE], capture_page);
     weights_bytes.unwrap_or(WEIGHTS_DEFAULT_BYTES) + reading_peak.max(answer_peak).max(edge_peak)
 }

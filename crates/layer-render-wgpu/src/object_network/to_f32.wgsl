@@ -177,7 +177,7 @@ fn attn_bias_at(ab_v2: u32, head: u32, n_tok: u32, win: u32, qy: u32, qx: u32, k
 
 @compute @workgroup_size(8, 8, 1)
 fn win_attn_qk(@builtin(global_invocation_id) gid: vec3<u32>) {
-    let w_pad = (p.size.x >> 16u) & 65535u;
+    let w_pad = p.aux.y;
     let win = p.size.y & 65535u;
     let heads = (p.size.y >> 16u) & 65535u;
     let hd4 = p.size.z & 65535u;
@@ -196,7 +196,7 @@ fn win_attn_qk(@builtin(global_invocation_id) gid: vec3<u32>) {
     let loc = gy / n_tok4;
     let k4 = gy - (loc * n_tok4);
     let wh = wh_start + loc;
-    if queries_unused(qb * 4u, wh, p.size.x, p.size.y) {
+    if queries_unused(qb * 4u, wh, p.size.x, p.size.y, w_pad) {
         return;
     }
     let win_idx = wh / heads;
@@ -394,7 +394,7 @@ fn attn_softmax(@builtin(global_invocation_id) gid: vec3<u32>) {
     if q >= n_q || loc >= n_batch {
         return;
     }
-    if p.aux.y > 0u && queries_unused(q & 0xfffffffcu, p.aux.z + loc, p.aux.x, p.aux.y) {
+    if p.aux.y > 0u && queries_unused(q & 0xfffffffcu, p.aux.z + loc, p.aux.x, p.aux.y, p.aux.w) {
         return;
     }
     let base = (loc * n_k * q_pad) + q;

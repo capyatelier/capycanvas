@@ -230,15 +230,16 @@ fn finalize_small_rgb(@builtin(global_invocation_id) gid: vec3<u32>) {
 fn shrink_previous(@builtin(global_invocation_id) gid: vec3<u32>) {
     let dx = gid.x;
     let dy = gid.y;
-    let side = p.aux.z;
-    if dx >= side || dy >= side {
+    let w = p.aux.z & 65535u;
+    let h = p.aux.z >> 16u;
+    if dx >= w || dy >= h {
         return;
     }
     var cov = 0.0;
     if dx < p.aux.x && dy < p.aux.y {
         cov = area_average_sel(dx, dy, p.size.x, p.size.y, p.aux.x, p.aux.y, p.size.z, p.size.w);
     }
-    out0[(dy * side) + dx] = bitcast<u32>(((cov * 2.0) - 1.0) * 8.0);
+    out0[(dy * w) + dx] = bitcast<u32>(((cov * 2.0) - 1.0) * 8.0);
 }
 
 @compute @workgroup_size(8, 8, 1)

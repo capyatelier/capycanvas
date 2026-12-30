@@ -3,6 +3,7 @@ from torch import nn
 from torch.nn.utils import parametrize
 
 FEW, SMALL = 2000, 20000
+EMPTY, FIRST_REACH = 1e-6, 0.01
 SEARCH = torch.linspace(0.45, 1, 23)
 
 
@@ -14,7 +15,8 @@ def bits_for(weight, bits):
 
 def best_scale(weight, bits):
     rows, largest = weight.flatten(1), 2 ** (bits - 1) - 1
-    reach = rows.abs().amax(1, keepdim=True).clamp(min=1e-9)
+    reach = rows.abs().amax(1, keepdim=True)
+    reach = torch.where(reach < EMPTY, FIRST_REACH, reach)
     scales = [reach * share / largest for share in SEARCH.tolist()] if bits < 8 else [reach / largest]
     errors = torch.stack([((torch.round(rows / scale).clamp(-largest - 1, largest) * scale - rows) ** 2).sum(1) for scale in scales])
     return torch.stack(scales)[errors.argmin(0), torch.arange(len(rows), device=rows.device)].view(-1, *[1] * (weight.ndim - 1))

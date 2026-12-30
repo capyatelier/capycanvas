@@ -83,9 +83,9 @@ def main():
     with torch.inference_mode():
         for side, (rx, ry, rw, rh), has_prev, points, discs in cases:
             crop = scene[ry : ry + rh, rx : rx + rw]
-            s4 = side // 4
-            vw, vh = small_shape(crop, s4)
+            vw, vh = small_shape(crop, side // 4)
             reading = read_picture(model, crop, side)
+            cells = reading[1].shape[-2:]
             scale = side / max(rw, rh)
 
             pts_xy = np.array([[(px - rx), (py - ry)] for px, py, _ in points], dtype=np.float32)
@@ -94,7 +94,7 @@ def main():
             pts_t = torch.from_numpy(pts_in[None])
             kinds_t = torch.tensor([kinds], dtype=torch.long)
 
-            marks = np.zeros((1, 2, s4, s4), dtype=np.float32)
+            marks = np.zeros((1, 2, *cells), dtype=np.float32)
             for cx, cy, rad, ch in discs:
                 yy, xx = np.mgrid[:vh, :vw]
                 hit = (xx - cx) ** 2 + (yy - cy) ** 2 <= rad ** 2
@@ -105,12 +105,12 @@ def main():
             if has_prev:
                 prev_crop = prev_full[ry : ry + rh, rx : rx + rw]
                 prev_small = cv2.resize(prev_crop, (vw, vh), interpolation=cv2.INTER_AREA).astype(np.float32)
-                prev_pad = np.full((1, 1, s4, s4), -CERTAIN, dtype=np.float32)
+                prev_pad = np.full((1, 1, *cells), -CERTAIN, dtype=np.float32)
                 prev_pad[0, 0, :vh, :vw] = (prev_small * 2.0 - 1.0) * CERTAIN
                 prev_t = torch.from_numpy(prev_pad)
             else:
                 prev_small = None
-                prev_t = torch.full((1, 1, s4, s4), -CERTAIN, dtype=torch.float32)
+                prev_t = torch.full((1, 1, *cells), -CERTAIN, dtype=torch.float32)
 
             guesses, ratings = model.decode(reading, pts_t, kinds_t, prev_t, side, marks_t)
             g_np = guesses[0, :, :vh, :vw].float().cpu().numpy().astype("<f2")

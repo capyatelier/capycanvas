@@ -19,14 +19,15 @@ from checker import EdgeChecker
 from examples import Library, make_example
 from model import NOT_A_POINT, SelectionModel
 from regions import narrow_parts
-from selecting import MEAN, MOST_POINTS, PAINTED_SHARE, STD, as_hint, best_guess, in_picture, keep_points, stroke_change
+from selecting import MEAN, MOST_POINTS, PAINTED_SHARE, STD, as_hint, in_picture, keep_points, scored, stroke_change
 from shrink import round_weights, settled
-from strokes import Stroke, next_stroke, painted_area
+from strokes import LONG_BRUSH, Stroke, loose_stroke, next_stroke, painted_area
 
 OUTLINE_POINTS, SCATTERED_POINTS, NARROW_POINTS = 6000, 2000, 1000
 NARROW, FEWEST_NARROW = 0.04, 0.0002
 STARTS_SELECTED = 0.15
 LATER_STROKES = 0.5
+SPELLED_OUT = 0.42
 UNFINISHED = 0.6, 0.25
 CHECKED_REACH, SAME_THING, CHECKED_FROM = 0.012, 0.6, 384
 AT_EDGE, WRONG, FILLED_IN, WORN_AWAY = 4, 4, 4, 6
@@ -64,15 +65,15 @@ class Examples(torch.utils.data.IterableDataset):
         while True:
             view = views[rng.choice(len(views), p=[view["odds"] for view in views])]
             for _ in range(self.recipe["batch"]):
-                layers = make_example(library, view["scored"], view["input"], rng)
-                yield *(torch.from_numpy(layer.copy()) for layer in (*layers, points_to_check(*layers[1:3], rng))), view["input"]
+                *layers, beyond, needs_a_long_stroke = make_example(library, view["scored"], view["input"], rng, view.get("page", False))
+                yield *(torch.from_numpy(layer.copy()) for layer in (*layers, points_to_check(*layers[1:3], rng))), beyond, needs_a_long_stroke, view["input"]
 
 
 def look_up(maps, points):
     return F.grid_sample(maps, points[:, None], align_corners=False)[:, :, 0]
 
 
-def score_guesses(guesses, ratings, target, trusted, points):
+def score_guesses(guesses, ratings, target, trusted, points, beyond):
     weight = look_up(trusted[:, None], points)
     truth = look_up((target * trusted)[:, None], points) / weight.clamp(min=1e-3)
     weight = torch.cat([weight[..., :OUTLINE_POINTS], weight[..., OUTLINE_POINTS:] * 0.4], -1)
@@ -85,8 +86,8 @@ def score_guesses(guesses, ratings, target, trusted, points):
     miss = F.binary_cross_entropy_with_logits(guesses, truth.expand_as(guesses), reduction="none") * (likely - truth).abs() ** 2
     focal = (miss * trust).sum((2, 3)) / trust.sum((2, 3)).clamp(min=1)
     dice = 1 - (2 * (likely * truth * trust).sum((2, 3)) + 1) / ((likely * trust).sum((2, 3)) + (truth * trust).sum((2, 3)) + 1)
-    chosen, wanted = (guesses > 0) & (trust > 0.5), (truth > 0.5) & (trust > 0.5)
-    quality = (chosen & wanted).sum((2, 3)) / (chosen | wanted).sum((2, 3)).clamp(min=1)
+    chosen = (guesses > 0).float()
+    quality = (torch.minimum(chosen, truth) * trust).sum((2, 3)) / ((torch.maximum(chosen, truth) * trust).sum((2, 3)) + beyond[:, None] * side**2).clamp(min=1)
     return 20 * focal + dice + near, (ratings - quality) ** 2, quality
 
 
@@ -107,7 +108,7 @@ def score_check(checked, guess, target, trusted):
 
 
 class Painter:
-    def __init__(self, target, trusted, earlier, size, rng):
+    def __init__(self, target, trusted, earlier, needs_a_long_stroke, size, rng):
         self.side, self.rng = size // 4, rng
         counted, trust, earlier = (F.adaptive_avg_pool2d(layer[:, None], self.side)[:, 0] for layer in (target * trusted, trusted, earlier))
         self.wanted = (counted / trust.clamp(min=1e-3)).cpu().numpy() > 0.5
@@ -116,6 +117,7 @@ class Painter:
         self.selected = np.stack([given if given.any() else self.earlier_selection(wanted) for given, wanted in zip(earlier, self.wanted)])
         self.painted = np.zeros((len(target), 2, self.side, self.side), np.float32)
         self.points, self.strokes = [[] for _ in target], [None for _ in target]
+        self.needs_a_long_stroke = needs_a_long_stroke.cpu().numpy()
 
     def earlier_selection(self, wanted):
         if self.rng.random() > STARTS_SELECTED:
@@ -126,10 +128,12 @@ class Painter:
     def paint(self):
         active = []
         for number, points in enumerate(self.points):
-            stroke = next_stroke(self.selected[number], self.wanted[number], self.ignored[number], self.rng, float(self.rng.uniform(0.3, 0.75)))
+            layers = self.selected[number], self.wanted[number], self.ignored[number]
+            long = not self.selected[number].any() and (self.needs_a_long_stroke[number] or self.rng.random() < SPELLED_OUT)
+            stroke = next_stroke(*layers, self.rng, float(self.rng.uniform(*LONG_BRUSH))) if long else loose_stroke(*layers, self.rng)
             if stroke is None:
                 continue
-            if self.rng.random() < UNFINISHED[bool(points)] and len(stroke.path) > 2:
+            if not long and self.rng.random() < UNFINISHED[bool(points)] and len(stroke.path) > 2:
                 stroke = Stroke(stroke.path[: max(1, round(len(stroke.path) * self.rng.uniform(0.05, 1)))], stroke.radius, stroke.adding)
             active.append(number)
             area = painted_area(stroke, (self.side, self.side), PAINTED_SHARE)
@@ -160,9 +164,9 @@ class Painter:
 
 
 def paint_and_score(model, checker, batch, recipe, rng):
-    image, target, trusted, earlier, points, sizes = (part.cuda(non_blocking=True) for part in batch)
+    image, target, trusted, earlier, points, beyond, needs_a_long_stroke, sizes = (part.cuda(non_blocking=True) for part in batch)
     size = int(sizes[0])
-    painter = Painter(target, trusted, earlier, size, rng)
+    painter = Painter(target, trusted, earlier, needs_a_long_stroke, size, rng)
     pixels = ((image.permute(0, 3, 1, 2).float() - MEAN.cuda()) / STD.cuda()).to(memory_format=torch.channels_last)
     reading = model.image_encoder(pixels if size == pixels.shape[-1] else F.interpolate(pixels, (size, size), mode="bilinear", antialias=True))
     weights = [1.0] + [LATER_STROKES] * int(rng.integers(0, recipe["strokes"]))
@@ -176,9 +180,9 @@ def paint_and_score(model, checker, batch, recipe, rng):
         prompt = painter.prompt(active)
         guesses, ratings = model.decode([part[rows] for part in reading], size=size, **prompt)
         guesses, ratings = guesses.float(), ratings.float()
-        costs, rating_costs, quality = score_guesses(guesses, ratings, target[rows], trusted[rows], points[rows])
+        costs, rating_costs, quality = score_guesses(guesses, ratings, target[rows], trusted[rows], points[rows], beyond[rows] * (number == 0))
         loss = loss + weight * (costs[:, 0] * 0.5 + costs[:, 1:].amin(1) + rating_costs.mean(1)).sum() / sum(weights) / len(target)
-        every, best = torch.arange(len(rows), device="cuda"), best_guess(guesses.detach(), ratings.detach(), prompt["painted"])
+        every, best = torch.arange(len(rows), device="cuda"), scored(guesses.detach(), ratings.detach(), prompt["painted"]).argmax(1)
         painter.settle(active, (guesses[every, best] > 0).cpu().numpy())
         qualities.append((number, quality[every, best].mean()))
         if number == checked:

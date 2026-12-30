@@ -194,12 +194,16 @@ network's weights, the scripts that train it and its scores.
 - `region_tools.rs` asks for `assets/models/selection.bin` when Snap is in hand
   (`HostRequestKind::LoadSelectionModel`); hosts read it as a
   [packaged file](../development/linux.md) off the UI thread.
-- `painted_looks.rs` chooses local squares on the page around the pen (sampled
-  at 256 px network input, stepping to 384 px when the square grows, and taking
-  one finer 768 px network look after the pen lifts on a large subject unless
-  another stroke or waiting command, tool change or save skips it), votes
-  between the four guesses as the pen moves, and computes the changed area on
-  the CPU.
+- `painted_looks.rs` shows the network the whole page first, at 640 px network input,
+  then squares half as wide around the stroke, down to 160 pixels, at 384 px. It
+  keeps the best rated answer that changes something and doesn't run out of its
+  square, moves a square after a better answer that does, and stops at one that is
+  sure. While the pen is down the shown outline stays still until it moves by
+  three cells. After the lift it looks once more from up close, at up to 768 px,
+  unless another stroke or waiting command, tool change or save skips it. `tools/selection-model/selecting.py` is the reference
+  for these rules.
+- When Snap is on and the canvas rests, `sync_look_retention` has the whole page
+  read ahead, so the first stroke doesn't wait for it.
 - `object_network/reading.rs` and `answer.rs` answer `LookRequest` queries in
   WGSL in small steps during the stroke, keeping up to eight readings for the
   current source so moves and corrections reuse them.

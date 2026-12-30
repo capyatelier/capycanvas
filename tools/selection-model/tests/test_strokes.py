@@ -9,22 +9,22 @@ import torch
 
 sys.path.insert(0, str(Path(__file__).parents[1]))
 import edge
-from selecting import FIRST_INPUT, LAST_INPUT, LATER_INPUT, PaintedSelection, Square, first_square
+from selecting import FINDING_INPUT, LAST_INPUT, PAGE_INPUT, PaintedSelection, Square, last_square, views
 from strokes import Stroke
 
 class KnowsColors(torch.nn.Module):
     def __init__(self):
         super().__init__()
-        self.nothing, self.sizes, self.hints = False, [], []
+        self.nothing, self.sizes, self.hints, self.rated = False, [], [], lambda guess: 0.0
 
     def image_encoder(self, pixels):
-        self.sizes.append(pixels.shape[-1])
-        return torch.nn.functional.avg_pool2d(pixels[:, :1] - pixels[:, 2:], 4)
+        self.sizes.append(max(pixels.shape[-2:]))
+        return None, torch.nn.functional.avg_pool2d(pixels[:, :1] - pixels[:, 2:], 4)
 
-    def decode(self, warmth, where, kind, previous, size, painted):
+    def decode(self, reading, where, kind, previous, size, painted):
         self.hints.append(SimpleNamespace(points=where[0].numpy(), kinds=kind[0].tolist(), previous=previous[0, 0].numpy(), painted=painted[0].numpy()))
-        guess = warmth.clamp(-1, 1) * 6
-        return (-guess.abs() - 1 if self.nothing else guess).expand(1, 4, -1, -1), torch.zeros(1, 4)
+        guess = reading[1].clamp(-1, 1) * 6
+        return (-guess.abs() - 1 if self.nothing else guess).expand(1, 4, -1, -1), torch.full((1, 4), self.rated(guess))
 
 
 def picture(height=1000, width=4096):
@@ -92,37 +92,126 @@ class Strokes(unittest.TestCase):
         stroke = Stroke(np.array([[1100, 500]], np.float32), 40, True)
         asked = len(self.model.hints)
         selection.paint(stroke)
-        square = first_square(stroke, selection.page)
+        square = views(stroke, selection.page)[0]
         shown = self.model.hints[asked].previous[: square.grid[1], : square.grid[0]]
         np.testing.assert_allclose(shown, square.shrink(finished) * 16 - 8, atol=1e-4)
 
-    def test_small_subject_is_read_up_close_and_only_there(self):
-        image = np.full((3000, 4000, 3), (70, 110, 160), np.uint8)
+    def small_subject(self):
+        image = np.full((3000, 4248, 3), (70, 110, 160), np.uint8)
         subject = np.zeros(image.shape[:2], bool)
         subject[1400:1480, 2000:2060] = True
         image[subject], image[:, :1500] = (190, 120, 70), (190, 120, 70)
-        self.model = KnowsColors()
-        selection = PaintedSelection(self.model, image)
-        selection.paint(Stroke(np.array([[2020, 1430], [2040, 1450]], np.float32), 8, True))
-        self.assertEqual(self.model.sizes[0], FIRST_INPUT)
-        self.assertGreater((selection.selected & subject).sum() / (selection.selected | subject).sum(), 0.95)
-        self.assertLess(max(max(square.lengths) for square in selection.readings), 400)
+        return PaintedSelection(KnowsColors(), image), subject
 
-    def test_large_subject_is_followed_to_its_end(self):
+    def test_small_subject_on_a_large_page_gets_its_line_at_full_size(self):
+        selection, subject = self.small_subject()
+        selection.paint(Stroke(np.array([[2020, 1430], [2040, 1450]], np.float32), 8, True))
+        self.assertGreater((selection.selected & subject).sum() / (selection.selected | subject).sum(), 0.95)
+
+    def test_first_view_is_the_whole_page_and_the_next_ones_halve(self):
+        for page in ((4248, 2832), (2732, 1808), (1000, 8000), (300, 200)):
+            found = views(Stroke(np.array([[150, 100]], np.float32), 8, True), page)
+            self.assertEqual((found[0].corner, found[0].lengths), ((0, 0), page))
+            self.assertEqual([max(square.lengths) for square in found], [round(max(page) / 2**step) for step in range(len(found))])
+            self.assertTrue(len(found) == 1 or max(found[-1].lengths) > 160)
+
+    def test_answer_that_runs_out_of_its_view_loses_to_a_whole_one(self):
         selection = self.selection()
+        selection.model.rated = lambda guess: float((guess > 0).float().mean())
         selection.paint(Stroke(np.array([[1000, 450], [1040, 460]], np.float32), 10, True))
-        self.assertEqual(self.model.sizes, [FIRST_INPUT] + [LATER_INPUT] * (len(self.model.sizes) - 2) + [LAST_INPUT])
         self.assertGreater((selection.selected & self.subject).sum() / (selection.selected | self.subject).sum(), 0.98)
 
-    def test_wider_look_keeps_what_the_closer_one_saw(self):
-        page, wide = (4000, 3000), np.zeros((96, 96), np.float32)
-        close = Square.around((2000, 1500), 320, page, FIRST_INPUT)
-        wider = Square.around((2000, 1500), 640, page, LATER_INPUT)
-        guess = np.full(close.grid[::-1], 5, np.float32)
-        seen = close.seen_from(wider, guess)
-        self.assertEqual(seen.shape, wide.shape)
-        self.assertEqual((np.nanmin(seen), np.nanmax(seen)), (5, 5))
-        self.assertAlmostEqual(float((~np.isnan(seen)).mean()), 0.25, delta=0.02)
+    def test_looking_stops_at_a_whole_answer_that_is_sure(self):
+        stroke = Stroke(np.array([[1000, 450], [1040, 460]], np.float32), 10, True)
+        for rating, looks in ((0.95, 1), (0.5, len(views(stroke, self.image.shape[1::-1])))):
+            selection = self.selection()
+            selection.model.rated = lambda guess: rating
+            selection.paint(stroke)
+            self.assertEqual(selection.model.sizes[:-1], [PAGE_INPUT, *[FINDING_INPUT] * (looks - 1)])
+
+    def test_taking_away_reaches_the_ends_of_a_strip_too_thin_for_the_whole_page(self):
+        selection = PaintedSelection(KnowsColors(), np.zeros((2880, 3840, 3), np.uint8))
+        selection.model.nothing, selection.model.rated = True, lambda guess: 0.9
+        selection.coverage[1432:1448, 1520:2320] = 1
+        selection.paint(Stroke(np.array([[1920, 1440]], np.float32), 8, False))
+        self.assertFalse(selection.selected.any())
+
+    def test_closer_look_that_cuts_the_found_thing_off_is_not_taken(self):
+        selection = PaintedSelection(KnowsColors(), np.zeros((2880, 3840, 3), np.uint8))
+
+        def look(square):
+            closer, (width, height) = square.input > FINDING_INPUT and square.lengths != selection.page, square.grid
+            y, x = (np.mgrid[:height, :width] + 0.5) * max(square.lengths) / max(square.grid)
+            inside = (abs(x + square.corner[0] - 1920) < 400) & ((abs(y + square.corner[1] - 1440) < 400) | closer)
+            return [(1.95 if closer else 1.9, np.where(inside, 6, -6).astype(np.float32), inside)]
+
+        selection.look = look
+        selection.paint(Stroke(np.array([[1920, 1440]], np.float32), 8, True))
+        rows = np.flatnonzero(selection.selected.any(1))
+        self.assertLess(max(abs(rows[0] - 1040), abs(rows[-1] - 1840)), 16)
+
+    def test_closer_look_that_runs_out_never_replaces_the_found_thing(self):
+        selection = PaintedSelection(KnowsColors(), np.zeros((2880, 3840, 3), np.uint8))
+
+        def look(square):
+            closer, (width, height) = square.input > FINDING_INPUT and square.lengths != selection.page, square.grid
+            y, x = (np.mgrid[:height, :width] + 0.5) * max(square.lengths) / max(square.grid)
+            found = (max(square.lengths) == 960) & (abs(y + square.corner[1] - 1440) < 200)
+            inside = closer | found & (x + square.corner[0] > 1700)
+            return [(1.95 if closer else 1.7, np.where(inside, 6, -6).astype(np.float32), inside)]
+
+        selection.look = look
+        selection.paint(Stroke(np.array([[1920, 1440]], np.float32), 8, True))
+        rows = np.flatnonzero(selection.selected.any(1))
+        self.assertLess(max(abs(rows[0] - 1240), abs(rows[-1] - 1640)), 16)
+
+    def test_view_moves_after_a_thing_that_lies_to_one_side_of_the_pen(self):
+        selection, looked = PaintedSelection(KnowsColors(), np.zeros((2880, 3840, 3), np.uint8)), []
+
+        def look(square):
+            looked.append(square)
+            (width, height), whole = square.grid, max(square.lengths) == 3840
+            y, x = (np.mgrid[:height, :width] + 0.5) * max(square.lengths) / max(square.grid)
+            thing = (abs(x + square.corner[0] - 1220) < 760) & (abs(y + square.corner[1] - 1440) < 300)
+            inside = (abs(x + square.corner[0] - 1920) < 100) & (abs(y + square.corner[1] - 1440) < 100) if whole else thing
+            return [(1.2 if whole else 1.9, np.where(inside, 6, -6).astype(np.float32), inside)]
+
+        selection.look = look
+        selection.paint(Stroke(np.array([[1920, 1440]], np.float32), 8, True))
+        columns = np.flatnonzero(selection.selected.any(0))
+        self.assertLess(max(abs(columns[0] - 460), abs(columns[-1] - 1980)), 16)
+        self.assertLess(looked[2].corner[0], looked[1].corner[0])
+        self.assertEqual(looked[2].lengths, looked[1].lengths)
+        self.assertLess(len(looked), 5)
+
+    def test_moved_view_keeps_the_stroke_and_stays_when_both_sides_are_open(self):
+        page, stroke = (4096, 4096), Stroke(np.array([[2048, 2048]], np.float32), 8, True)
+        square = views(stroke, page)[1]
+        change = np.zeros(square.grid[::-1], bool)
+        change[40:56, :50] = True
+        moved = square.moved_after(change, stroke, page)
+        self.assertLess(moved.corner[0], square.corner[0])
+        self.assertEqual(moved.corner[1], square.corner[1])
+        self.assertGreater(moved.corner[0] + moved.lengths[0], 2056)
+        change[40:56] = True
+        self.assertEqual(square.moved_after(change, stroke, page), square)
+
+    def test_page_edge_does_not_count_as_running_out(self):
+        page, change = (4096, 1000), np.zeros((96, 96), bool)
+        change[:, :30] = True
+        self.assertFalse(Square((0, 0), (1000, 1000), FINDING_INPUT).runs_out(change, page))
+        self.assertTrue(Square((500, 0), (1000, 1000), FINDING_INPUT).runs_out(change, page))
+
+    def test_last_look_reads_the_pixels_of_the_page_and_only_when_that_is_closer(self):
+        page, stroke = (4248, 2832), Stroke(np.array([[2000, 1400]], np.float32), 8, True)
+        whole = views(stroke, page)[0]
+        change = np.zeros(whole.grid[::-1], bool)
+        for reach, side in ((3, FINDING_INPUT), (18, 672), (80, LAST_INPUT)):
+            change[:] = False
+            change[int(1400 / whole.cell[1]) :][:reach, int(2000 / whole.cell[0]) - reach // 2 :][:, :reach] = True
+            self.assertEqual(last_square(whole, change, stroke, page).input, side)
+        close = Square.around((2000, 1400), 400, page)
+        self.assertIsNone(last_square(close, np.ones(close.grid[::-1], bool), stroke, page))
 
     def test_thin_picture(self):
         line = edge.exact_line(np.zeros((1, 4096, 3), np.uint8), np.ones((1, 4096), np.float32), np.zeros((2, 1, 4096), bool))
