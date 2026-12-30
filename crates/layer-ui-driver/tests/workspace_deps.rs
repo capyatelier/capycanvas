@@ -178,17 +178,11 @@ fn portable_ui_crates_do_not_depend_on_os_crates() {
 fn scene_and_render_dependency_boundaries() {
     let packages = load_workspace_deps();
 
-    assert!(
-        packages["display-geometry"].normal.is_empty(),
-        "display-geometry must have zero normal dependencies, found {:?}",
-        packages["display-geometry"].normal
-    );
-    assert_eq!(
-        packages["ctk-scene"].normal,
-        vec!["display-geometry".to_owned()],
-        "ctk-scene may depend only on display-geometry, found {:?}",
-        packages["ctk-scene"].normal
-    );
+    let leaves = ["contact-gestures", "display-geometry"];
+    for leaf in leaves {
+        assert!(packages[leaf].normal.is_empty(), "{leaf} must have zero normal dependencies, found {:?}", packages[leaf].normal);
+    }
+    assert_eq!(packages["ctk-scene"].normal, leaves, "ctk-scene may depend only on {leaves:?}");
 
     let render_deps = transitive_deps(&packages, "ctk-render", false);
     for forbidden in ["layer-core", "layer-color", "layer-ui", "layer-render-wgpu"] {
