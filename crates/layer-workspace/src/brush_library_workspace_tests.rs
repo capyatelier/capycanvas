@@ -1696,7 +1696,8 @@ fn exported_toolbar_uids_survive_undo_and_redo_for_brush_and_set() {
         .unwrap();
     let patch_json = serde_json::to_value(&receipt.patch).unwrap();
     assert!(patch_json["brushes"][copy.to_string()][0].get("uid").is_none(), "{patch_json}");
-    let set_receipt = BrushLibraryOp::DeleteSet { set: own_set }
+    let brushes = ResolvedLibrary::of(&check_editing.tools).brushes_of(own_set).to_vec();
+    let set_receipt = BrushLibraryOp::DeleteSet { set: own_set, brushes }
         .apply_editing(&mut check_editing, &Localizer::shared(UiLanguage::English))
         .unwrap();
     let set_patch_json = serde_json::to_value(&set_receipt.patch).unwrap();
@@ -2366,4 +2367,40 @@ fn run_mix_as_one_store<S: RawStoreInspect>(store: S, platform: Platform) {
 fn mix_as_one_brush_survives_sqlite_and_browser_stores() {
     run_mix_as_one_store(SqliteTestStore::new("mix-as-one-store"), Platform::Gtk);
     run_mix_as_one_store(BrowserTestStore::new(), Platform::Web);
+}
+
+fn run_delete_of_a_set_another_window_filled<S: RawStoreInspect>(store: S, platform: Platform) {
+    let mut a = ControllerWindow::open(store.clone(), platform, 1_000);
+    a.dispatch(UiAction::BrushLibrary { action: BrushLibraryAction::OpenLibrary });
+    a.dispatch(UiAction::BrushLibrary { action: BrushLibraryAction::NewSet { tool: Tool::Pen } });
+    let set = *ResolvedLibrary::of(&a.editing().tools).all_sets().iter().find(|set| set.is_own()).unwrap();
+    let mut b = ControllerWindow::open(store.clone(), platform, 2_000);
+    b.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::Open });
+    b.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::Duplicate });
+    let copy = b.editing().preset;
+    b.dispatch(UiAction::BrushLibrary { action: BrushLibraryAction::MoveBrushes { ids: [copy].into(), destination: set, index: None } });
+
+    let delete = |win: &ControllerWindow<S>| {
+        let menu = win.host.session.brush_library_set_menu(set).unwrap();
+        menu.sections.last().unwrap()[0].action.clone().unwrap()
+    };
+    let unseen = delete(&a);
+    a.dispatch(unseen);
+    assert!(a.host.session.state().notice.is_some());
+    for win in [&a, &b] {
+        assert!(win.editing().tools.has_own_brush(copy));
+        assert_eq!(ResolvedLibrary::of(&win.editing().tools).brushes_of(set), [copy], "both windows show the brush in its set");
+    }
+
+    let seen = delete(&a);
+    a.dispatch(seen);
+    assert!(!a.editing().tools.has_own_brush(copy));
+    a.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::Undo });
+    assert_eq!(ResolvedLibrary::of(&a.editing().tools).brushes_of(set), [copy]);
+}
+
+#[test]
+fn a_set_another_window_filled_is_not_deleted_unseen_on_sqlite_and_browser() {
+    run_delete_of_a_set_another_window_filled(SqliteTestStore::new("delete-unseen-brushes"), Platform::Gtk);
+    run_delete_of_a_set_another_window_filled(BrowserTestStore::new(), Platform::Web);
 }

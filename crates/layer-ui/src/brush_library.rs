@@ -276,13 +276,13 @@ impl BrushSwipePolicy {
         let show = in_set.then(|| swipe_action("show", l.text(MessageId::BRUSH_LIBRARY_SHOW_SHORT), BrushSwipeTone::Standard, lib(BrushLibraryAction::ShowInLibrary { id })));
         std::iter::once(pin).chain(show).collect()
     }
-    pub fn set_actions(set: SetKey, l: &Localizer) -> Vec<BrushSwipeAction> {
+    pub fn set_actions(set: SetKey, brushes: &[u32], l: &Localizer) -> Vec<BrushSwipeAction> {
         let lib = |action| UiAction::BrushLibrary { action };
         let mut actions = vec![
             swipe_action("duplicate", l.text(MessageId::BRUSH_MENU_DUPLICATE), BrushSwipeTone::Standard, lib(BrushLibraryAction::DuplicateSet { set })),
         ];
         if set.is_own() {
-            actions.push(swipe_action("delete", l.text(MessageId::BRUSH_MENU_DELETE), BrushSwipeTone::Destructive, lib(BrushLibraryAction::DeleteSet { set })));
+            actions.push(swipe_action("delete", l.text(MessageId::BRUSH_MENU_DELETE), BrushSwipeTone::Destructive, lib(BrushLibraryAction::DeleteSet { set, brushes: brushes.into() })));
         }
         actions
     }
@@ -305,7 +305,7 @@ pub enum BrushLibraryAction {
     NewSet { tool: Tool },
     RenameSet { set: SetKey, name: String },
     DuplicateSet { set: SetKey },
-    DeleteSet { set: SetKey },
+    DeleteSet { set: SetKey, brushes: Arc<[u32]> },
     ShowSetUnder { set: SetKey, tool: Option<Tool> },
     ReorderSet { set: SetKey, to_index: usize },
     StepSet { set: SetKey, delta: i32 },
@@ -342,7 +342,7 @@ impl BrushLibraryAction {
             Self::NewSet { tool } => BrushLibraryOp::NewSet { tool },
             Self::RenameSet { set, name } => BrushLibraryOp::RenameSet { set, name },
             Self::DuplicateSet { set } => BrushLibraryOp::DuplicateSet { set },
-            Self::DeleteSet { set } => BrushLibraryOp::DeleteSet { set },
+            Self::DeleteSet { set, brushes } => BrushLibraryOp::DeleteSet { set, brushes: brushes.to_vec() },
             Self::ShowSetUnder { set, tool } => BrushLibraryOp::ShowSetUnder { set, tool },
             Self::ReorderSet { set, to_index } => BrushLibraryOp::ReorderSet { set, to_index, family: None, tool: None },
             Self::StepSet { set, delta } => BrushLibraryOp::StepSet { set, delta, family: None, tool: None },
@@ -1747,7 +1747,7 @@ pub enum BrushLibraryOp {
     NewSet { tool: Tool },
     RenameSet { set: SetKey, name: String },
     DuplicateSet { set: SetKey },
-    DeleteSet { set: SetKey },
+    DeleteSet { set: SetKey, #[serde(default)] brushes: Vec<u32> },
     ShowSetUnder { set: SetKey, tool: Option<Tool> },
     ReorderSet {
         set: SetKey,
@@ -1949,12 +1949,13 @@ impl BrushLibraryOp {
                 touched.brushes = tools.members.get(&key).cloned().unwrap_or_default();
                 (r.changed, r.label, r.target_set, r.effect) = (true, format_name_msg(l, MessageId::BRUSH_LIBRARY_STEP_DUPLICATE, &name), Some(key), BrushOpEffect::CreatedSet(tool, key));
             }
-            Self::DeleteSet { set } => {
+            Self::DeleteSet { set, brushes } => {
                 let resolved_before = ResolvedLibrary::of(tools);
                 let name = resolved_before.set_label(tools, *set, l);
                 let source_tool = resolved_before.primary_tool_of_set(*set).ok_or("Unknown brush set")?;
                 touched.sets.push(*set);
                 touched.brushes = resolved_before.brushes_of(*set).to_vec();
+                if touched.brushes.iter().any(|id| !brushes.contains(id)) { return Err(l.text(MessageId::BRUSH_LIBRARY_CHANGED_IN_OTHER_WINDOW).to_string()); }
                 deleted = tools.delete_set(*set)?.into_iter().map(|id| (id, before.base_id(id))).collect();
                 touched.pins = deleted.iter().map(|&(id, _)| id).collect();
                 (r.changed, r.label, r.target_set) = (true, format_name_msg(l, MessageId::BRUSH_LIBRARY_STEP_DELETE, &name), Some(*set));
@@ -2435,7 +2436,7 @@ pub struct LibrarySetDestination {
     pub key: SetKey,
     pub label: Arc<str>,
     pub own: bool,
-    pub count: usize,
+    pub brushes: Arc<[u32]>,
     pub show_under: Option<Tool>,
     pub can_show_under: bool,
 }
@@ -2508,7 +2509,7 @@ pub(crate) fn build_destinations(tools: &ToolMemory, resolved: &ResolvedLibrary,
         key,
         label: resolved.set_label(tools, key, l),
         own: key.is_own(),
-        count: resolved.brushes_of(key).len(),
+        brushes: resolved.brushes_of(key).into(),
         show_under: match key { SetKey::Own(id) => tools.sets.get(&id).and_then(|set| set.show_under), SetKey::Builtin(_) => None },
         can_show_under: resolved.can_show_under(key),
     }).collect()
@@ -2678,13 +2679,13 @@ pub(crate) fn build_set_context_menu(
     let export_target = crate::brush_pack::BrushExportTarget::Set { set };
     sections.push(vec![
         crate::ContextMenuItem::command(loc.text(export_msg).to_string(), lib_action(BrushLibraryAction::RequestExport { target: export_target.clone() })),
-        export_other_apps_menu(export_target, row.count > 0, loc, std::convert::identity),
+        export_other_apps_menu(export_target, !row.brushes.is_empty(), loc, std::convert::identity),
     ]);
 
     if row.own {
         sections.push(vec![crate::ContextMenuItem::command(
             loc.text(MessageId::BRUSH_LIBRARY_DELETE_SET).to_string(),
-            lib_action(BrushLibraryAction::DeleteSet { set }),
+            lib_action(BrushLibraryAction::DeleteSet { set, brushes: Arc::clone(&row.brushes) }),
         )]);
     }
     crate::ContextMenu { title: row.label.to_string(), sections }

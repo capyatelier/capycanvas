@@ -148,9 +148,9 @@ fn delete_set_and_batch_ops_undo_in_exact_order() {
     }).unwrap();
     let before_delete = s.tools.clone();
 
-    assert!(brush_library(&mut s, BrushLibraryAction::DeleteSet { set: SetKey::Builtin(ToolGroup::Pen) }).is_err());
+    assert!(delete_set(&mut s, SetKey::Builtin(ToolGroup::Pen)).is_err());
 
-    brush_library(&mut s, BrushLibraryAction::DeleteSet { set: set_one }).unwrap();
+    delete_set(&mut s, set_one).unwrap();
     assert!(!s.tools.brushes.contains_key(&own_a));
     assert_eq!(ResolvedLibrary::of(&s.tools).set_of(gpen), Some(SetKey::Builtin(ToolGroup::Pen)));
     assert!(!ResolvedLibrary::of(&s.tools).all_sets().contains(&set_one));
@@ -2259,7 +2259,7 @@ fn deleting_own_set_can_be_undone_and_builtin_sets_cannot_be_deleted() {
     let mut s = open_brush_library(DefaultBrushPreset::GPen);
     for group in ToolGroup::ALL {
         assert!(
-            brush_library(&mut s, BrushLibraryAction::DeleteSet { set: SetKey::Builtin(group) }).is_err(),
+            delete_set(&mut s, SetKey::Builtin(group)).is_err(),
             "built-in set {group:?} must refuse deletion"
         );
     }
@@ -2273,7 +2273,7 @@ fn deleting_own_set_can_be_undone_and_builtin_sets_cannot_be_deleted() {
         index: None,
     }).unwrap();
 
-    brush_library(&mut s, BrushLibraryAction::DeleteSet { set: own_set }).unwrap();
+    delete_set(&mut s, own_set).unwrap();
     assert!(!ResolvedLibrary::of(&s.tools).all_sets().contains(&own_set));
     assert!(!s.tools.exists(own_brush));
 
@@ -2700,7 +2700,7 @@ fn backup_always_carries_default_order_across_delete_and_replace() {
     let backup = s.tools.capture_brush_pack(&BrushExportTarget::LibraryBackup, &loc).unwrap();
     assert!(!backup.library.as_ref().unwrap().set_order.is_empty());
 
-    brush_library(&mut s, BrushLibraryAction::DeleteSet { set: set_a }).unwrap();
+    delete_set(&mut s, set_a).unwrap();
     brush_library(&mut s, BrushLibraryAction::CommitRestoreBackup {
         pack: Box::new(backup),
         mode: RestoreBackupMode::Replace,
@@ -3344,4 +3344,36 @@ fn an_empty_set_goes_back_to_its_own_tool_after_a_restore() {
     assert_eq!(s.tools.sets[&id].tool, Tool::Airbrush);
     brush_settings(&mut s, BrushSettingsAction::Undo).unwrap();
     assert_eq!(s.tools.sets, before);
+}
+
+fn delete_set(s: &mut UiSession<Recorder>, set: crate::SetKey) -> Result<UiChange, String> {
+    let brushes = crate::ResolvedLibrary::of(&s.tools).brushes_of(set).into();
+    brush_library(s, crate::BrushLibraryAction::DeleteSet { set, brushes })
+}
+
+#[test]
+fn delete_takes_only_the_brushes_the_menu_was_opened_on() {
+    use crate::{BrushLibraryAction, BrushSettingsAction, SetKey};
+
+    let loc = Localizer::shared(UiLanguage::English);
+    let mut s = open_brush_library(DefaultBrushPreset::GPen);
+    brush_settings(&mut s, BrushSettingsAction::Duplicate).unwrap();
+    let copy = s.state.brush.preset;
+    brush_library(&mut s, BrushLibraryAction::NewSet { tool: Tool::Pen }).unwrap();
+    let set = SetKey::Own(*s.tools.sets.keys().next().unwrap());
+    let delete = |s: &UiSession<Recorder>| {
+        let menu = s.brush_library_set_menu(set).unwrap();
+        menu.sections.last().unwrap()[0].action.clone().unwrap()
+    };
+    let opened_empty = delete(&s);
+    brush_library(&mut s, BrushLibraryAction::MoveBrushes { ids: [copy].into(), destination: set, index: None }).unwrap();
+    let filled = s.tools.clone();
+    assert_eq!(s.dispatch(opened_empty).err(), Some(loc.text(MessageId::BRUSH_LIBRARY_CHANGED_IN_OTHER_WINDOW).to_string()));
+    assert_eq!(*s.tools, filled);
+
+    let opened_filled = delete(&s);
+    s.dispatch(opened_filled).unwrap();
+    assert!(!s.tools.exists(copy) && s.tools.sets.is_empty());
+    brush_settings(&mut s, BrushSettingsAction::Undo).unwrap();
+    assert_eq!(crate::ResolvedLibrary::of(&s.tools).brushes_of(set), [copy]);
 }

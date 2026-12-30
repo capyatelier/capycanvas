@@ -2899,7 +2899,7 @@ mod tests {
         let _ = host.ime_event(&ctk::ImeEvent { commit: Some("X".into()), ..Default::default() }, 400_000_000);
         assert!(host.ime_state().surrounding_text.ends_with('X'));
 
-        session.dispatch(UiAction::BrushLibrary { action: BrushLibraryAction::DeleteSet { set: target_set } }).unwrap();
+        session.dispatch(UiAction::BrushLibrary { action: BrushLibraryAction::DeleteSet { set: target_set, brushes: Default::default() } }).unwrap();
         snap = apply_host_measurements(&mut session, vp, 1.0, 3);
         host.update_snapshot(snap, 500_000_000);
         let _ = host.build_scene(vp, 1.0, Some(true), 600_000_000);

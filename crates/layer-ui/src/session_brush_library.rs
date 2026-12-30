@@ -1058,7 +1058,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                 movable: index >= fixed,
                 steps: index.checked_sub(fixed).map_or_else(RowSteps::default, |index| RowSteps::at(index, set_keys.len() - fixed)),
                 accessible_name,
-                swipe_actions: BrushSwipePolicy::set_actions(key, l),
+                swipe_actions: BrushSwipePolicy::set_actions(key, resolved.brushes_of(key), l),
             }
         }).collect();
         let mut rows: Vec<LibrarySideRow> = (0..sets.len()).map(LibrarySideRow::Set).collect();

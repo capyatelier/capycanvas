@@ -648,7 +648,7 @@ fn browser_transactions_match_sqlite_contract() {
             operation_id: "contract-del-set".into(),
             owner: other.clone(),
             op: StructuralOp::Brush {
-                op: Box::new(layer_ui::BrushLibraryOp::DeleteSet { set: own_set }),
+                op: Box::new(layer_ui::BrushLibraryOp::DeleteSet { set: own_set, brushes: vec![own_id] }),
                 language: layer_ui::UiLanguage::English,
             },
             now: 32026,
