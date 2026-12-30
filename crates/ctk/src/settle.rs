@@ -768,6 +768,17 @@ pub enum SwipeStep {
     Cancelled,
 }
 
+impl SwipeStep {
+    pub fn update<M>(self) -> crate::Update<M> {
+        match self {
+            Self::Ignored => crate::Update::ignored(),
+            Self::Held => crate::Update::consumed().with_capture(),
+            Self::Moved => crate::Update::consumed().with_rebuild(),
+            Self::Released { .. } | Self::Cancelled => crate::Update::consumed().with_release().with_rebuild(),
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct EdgeReveal {
     settle: DragSettle,

@@ -10,7 +10,7 @@ use layer_ui::{
 use layer_ui_kit::components::brush_slider::{
     BrushSliderContactSpec, BrushSliderEvent, BrushSliderGeometry, BrushSliderMount,
     BrushSliderPreviewMountSpec, BrushSliderPreviewSpec, BrushSliderState, BrushSliderTile,
-    BrushWedgeSlider, bookmark_values_for, mount_brush_slider_preview, slider_bookmarks_for,
+    BrushWedgeSlider, PreviewSwipe, bookmark_values_for, mount_brush_slider_preview, slider_bookmarks_for,
 };
 use layer_ui_kit::components::controls::{
     CanvasBarButtonDraw, ToolOptionsSlot, ToolbarButton, paint_canvas_bar_button,
@@ -19,6 +19,8 @@ use layer_ui_kit::components::controls::{
 use layer_ui_kit::components::surface::panel_grip;
 
 use crate::SliderId;
+use crate::hit::ComponentKey;
+use crate::host::CapyEventCtx;
 use crate::a11y::{slider_node_id, toolbar_tile_node_id};
 use crate::inventory::ElementKind;
 use crate::panel_ctx::{PanelContentContext, resolve_slider_fill_and_text};
@@ -205,7 +207,7 @@ impl PanelModule for ToolbarPanel {
             if let Some(binding) = tile.control.slider() {
                 if let Some((value, handle_rect, show_bookmark, bookmarked)) = paint_brush_wedge_tile(
                     ctx, tile.id, binding, axis, tile_style, tile.slider_style, r,
-                ) && self.tiles.brush_slider.preview_tile() == Some(tile.id)
+                ) && self.tiles.brush_slider.painted_preview(ctx.paint.now_ns()) == Some(tile.id)
                 {
                     preview_target = Some((tile.id, tile.control, value, handle_rect, show_bookmark, bookmarked));
                 }
@@ -238,7 +240,7 @@ impl PanelModule for ToolbarPanel {
         }
         if let Some((tile_id, control, value, handle_rect, show_bookmark, bookmarked)) = preview_target {
             let generation = self.preview_generation();
-            paint_preview_overlay(ctx, tile_id, control, show_bookmark, bookmarked, tile_style, axis, value, handle_rect, body, generation);
+            paint_preview_overlay(ctx, tile_id, control, show_bookmark, bookmarked, tile_style, axis, value, handle_rect, body, generation, self.tiles.brush_slider.preview_swipe());
         }
     }
 
@@ -308,6 +310,11 @@ impl ToolbarInteraction {
     fn handle_brush_slider_pointer(
         &mut self, sliders: &mut AppSliderGroup, event: &PointerEvent, part: Option<&PanelPart>, hit_rect: Rect, ctx: &mut PanelEventCtx<'_>,
     ) -> Option<Update<AppIntent>> {
+        let swipe = self.brush_slider.preview_swipe_pointer(event);
+        if swipe != ctk::SwipeStep::Ignored {
+            self.bump_rev();
+            return Some(swipe.update());
+        }
         let lane = ContactLane::of(event.source);
         if self.brush_slider.is_dragging()
             && self.active_contact.is_some_and(|(_, active_lane)| active_lane != lane)
@@ -512,6 +519,25 @@ fn paint_brush_wedge_tile(
 pub(crate) const BRUSH_PREVIEW_KEY: u64 = 0xa97b_4b21;
 const DISABLED_SLIDER_KEY: u64 = 0xa97b_4b22;
 
+fn preview_bookmark_key(tile_id: u32) -> u64 { hash_key((9u8, tile_id)) }
+
+pub(crate) fn slider_preview_claim(ctx: &CapyEventCtx<'_>, leaf: &ctk::RoutedHit<ctk::LocalHit, ComponentKey>, rect: Rect, ev: &PointerEvent)
+    -> Option<ctk::DirectionalClaim<crate::scene::CapyComponent>> {
+    let mount = leaf.target.mount;
+    let slider = &ctx.state().panels.toolbar(mount)?.tiles.brush_slider;
+    let tile = slider.preview_tile()?;
+    let part = ctx.parts().with_panel(leaf.target, |_, part| part.key())?;
+    if part != PanelPartKey::Local(BRUSH_PREVIEW_KEY) && part != PanelPartKey::Action(preview_bookmark_key(tile)) { return None; }
+    slider.preview_swipe().claim(leaf, rect, ev, move |ctx: &mut CapyEventCtx<'_>, start, ev| {
+        let state = ctx.state_mut();
+        let reduced = state.motion.reduced_motion();
+        state.panels.toolbar_mut(mount).is_some_and(|toolbar| {
+            toolbar.tiles.bump_rev();
+            toolbar.tiles.brush_slider.begin_preview_swipe(start, ev, reduced)
+        })
+    })
+}
+
 fn toolbar_slider_steer(mount: ctk::MountId, tile_id: u32) -> ctk_scene::SteerKey {
     ctk_scene::SteerKey::hashed(0x42, &ctk::hash_key((mount, tile_id)).to_le_bytes())
 }
@@ -520,7 +546,7 @@ fn toolbar_slider_steer(mount: ctk::MountId, tile_id: u32) -> ctk_scene::SteerKe
 fn paint_preview_overlay(
     ctx: &mut PanelContentContext<'_>, tile_id: u32, control: ToolbarControl,
     show_bookmark: bool, bookmarked: bool, tile_style: layer_ui::TileStyle, axis: Axis,
-    value: f32, handle_rect: Rect, strip_rect: Rect, generation: u64,
+    value: f32, handle_rect: Rect, strip_rect: Rect, generation: u64, swipe: &PreviewSwipe,
 ) {
     let bound = control.slider().and_then(|binding| ctx.snapshot.controls.resolve_toolbar_slider(binding));
     let on_screen = bound.is_some_and(|bound| bound.field.numeric.on_screen);
@@ -530,7 +556,7 @@ fn paint_preview_overlay(
         (id, w, h, extent, bound.map_or(camera.zoom / scale, |bound| bound.field.preview_scale(camera.zoom, scale)), untinted)
     });
     ctx.output.requested_toolbar_stamp = true;
-    let bm_key = hash_key((9u8, tile_id));
+    let bm_key = preview_bookmark_key(tile_id);
     let vp = Rect::from_size(ctx.viewport);
     let bm_state = ctx.interaction_for_action(bm_key, None);
     let card_hit = ctx.register_part(PanelPart::Local { key: BRUSH_PREVIEW_KEY });
@@ -547,6 +573,7 @@ fn paint_preview_overlay(
             },
             generation,
             steer,
+            swipe,
         },
         card_hit,
         |_, painted, label| { painted_bm = Some((painted, label.to_owned())); },
@@ -1154,6 +1181,47 @@ mod tests {
             }
         }
 
+    }
+
+    #[test]
+    fn a_finger_swipe_from_the_preview_card_to_its_toolbar_closes_the_card() {
+        let vp = [1440.0, 900.0];
+        let (finger, pen) = (ctk::PointerSource::Touch { id: 11 }, ctk::PointerSource::Pen { tool_id: 7 });
+        for control in [ToolbarControl::BrushSizeSlider, ToolbarControl::BrushStrengthSlider] {
+            let mut session = crate::tests::test_session_with_preset(Platform::Ios, [1440, 900], layer_ui::WorkspacePreset::Painter);
+            let mut host = WorkspaceHost::with_platform(Platform::Ios);
+            host.update_snapshot(Arc::new(crate::tests::snapshot_of(&mut session)), 1);
+            let mut now = 1_000_000_000;
+            host.build_scene(vp, 1.0, Some(false), now);
+            let center = |r: Rect| [r.x + r.width * 0.5, r.y + r.height * 0.5];
+            let find = |host: &WorkspaceHost, wanted: &dyn Fn(&PanelPart) -> bool| host.latest_layout().hits.iter()
+                .find_map(|(r, h)| host.latest_layout().parts.with_panel(*h, |_, part| wanted(part)).unwrap_or(false).then_some(*r)).map(center);
+            let cap = find(&host, &|part| matches!(part, PanelPart::ToolbarTile { control: c, .. } if *c == control)).expect("slider cap");
+            let mut path = |host: &mut WorkspaceHost, source, from: [f32; 2], by: [f32; 2]| {
+                let mut actions = 0;
+                for (phase, part) in [(PointerPhase::Down, 0.0), (PointerPhase::Move, 0.3), (PointerPhase::Move, 0.7), (PointerPhase::Move, 1.0), (PointerPhase::Up, 1.0)] {
+                    now += 16_000_000;
+                    let pos = [from[0] + by[0] * part, from[1] + by[1] * part];
+                    actions += host.dispatch_pointer(PointerEvent::from_source(source, phase, pos, vp, now)).into_ui_actions().count();
+                    host.build_scene(vp, 1.0, Some(false), now);
+                }
+                assert!(!host.has_pointer_capture());
+                now += 1_000_000_000;
+                host.build_scene(vp, 1.0, Some(false), now);
+                now += 16_000_000;
+                (host.build_scene(vp, 1.0, Some(false), now).panels.requested_toolbar_stamp, actions)
+            };
+            for from_bookmark in [false, true] {
+                assert_eq!(path(&mut host, finger, cap, [0.0; 2]), (true, 0), "{control:?}: a tap on the cap opens the card");
+                let from = find(&host, &|part| if from_bookmark { matches!(part, PanelPart::Action { key, .. } if (0..64).any(|tile| *key == preview_bookmark_key(tile))) }
+                    else { matches!(part, PanelPart::Local { key: BRUSH_PREVIEW_KEY }) }).expect("card part");
+                for by in [[60.0, 0.0], [0.0, 60.0], [0.0, -60.0]] {
+                    assert_eq!(path(&mut host, finger, from, by), (true, 0), "{control:?} from bookmark {from_bookmark}: moving {by:?} keeps the card");
+                }
+                assert_eq!(path(&mut host, pen, from, [-60.0, 0.0]), (true, 0), "{control:?} from bookmark {from_bookmark}: a pen does not swipe");
+                assert_eq!(path(&mut host, finger, from, [-60.0, 0.0]), (false, 0), "{control:?} from bookmark {from_bookmark}: the card closes");
+            }
+        }
     }
 
     #[test]

@@ -1,3 +1,5 @@
+use std::cell::Cell;
+
 use ctk::{
     Border, Button, FocusRing, GlassRailSpec, Interaction, PaintCtx, PaintedButton, Shadow,
     TypeStyle,
@@ -34,6 +36,8 @@ const MIN_READOUT_FONT_PX: f32 = 8.0;
 const REFERENCE_READOUT: &str = "00.0";
 pub const BRUSH_SLIDER_GRAB_ZONE_HALF_MM: f32 = 5.0;
 const BRUSH_SLIDER_PRECISE_DOUBLE_TAP_REACH: f32 = 24.0;
+const PREVIEW_SWIPE_TRAVEL: f32 = 64.0;
+const PREVIEW_SWIPE_GIVE: f32 = 16.0;
 
 struct KnobDepth {
     edge_alpha: [f32; 2],
@@ -229,10 +233,83 @@ struct BrushSliderContact<K> {
     geometry: BrushSliderGeometry,
 }
 
+struct PreviewTrack { tile: u32, side: Edge, lane: ctk::ContactLane, reduced: bool, swipe: ctk::DirectSwipe<()> }
+
+#[derive(Default)]
+pub struct PreviewSwipe {
+    painted_side: Cell<Option<Edge>>,
+    track: Option<PreviewTrack>,
+}
+
+impl PreviewSwipe {
+    pub const fn new() -> Self { Self { painted_side: Cell::new(None), track: None } }
+
+    fn spec() -> ctk::SettleSpec {
+        let motion = &CAPY_METRICS.phone_motion;
+        ctk::SettleSpec::stops(vec![0.0, PREVIEW_SWIPE_TRAVEL], motion.edge_slider_out, motion.workspace_pager_fling)
+            .overshooting_below(PREVIEW_SWIPE_GIVE)
+    }
+
+    fn component(side: Edge) -> usize { usize::from(side.axis() == Axis::Vertical) }
+
+    fn toward_slider(side: Edge) -> ctk::SwipeDirection {
+        match side {
+            Edge::Left | Edge::Top => ctk::SwipeDirection::Positive,
+            Edge::Right | Edge::Bottom => ctk::SwipeDirection::Negative,
+        }
+    }
+
+    pub fn claim<C: ctk::Component>(
+        &self,
+        leaf: &ctk::RoutedHit<C::Target, C::Key>,
+        rect: Rect,
+        down: &ctk::PointerEvent,
+        begin: impl for<'a> FnMut(&mut C::EventCtx<'a>, ctk::SwipeClaimStart, &ctk::PointerEvent) -> bool + Send + 'static,
+    ) -> Option<ctk::DirectionalClaim<C>>
+    where
+        C::Target: Clone + Send + 'static,
+        C::Key: Clone + Send + 'static,
+    {
+        let side = self.painted_side.get()?;
+        ctk::directional_swipe_claim(leaf, rect, down, side.axis().into(), Self::toward_slider(side), begin)
+    }
+
+    fn begin(&mut self, tile: u32, start: ctk::SwipeClaimStart, reduced: bool) -> bool {
+        self.track = self.painted_side.get().map(|side| PreviewTrack {
+            tile, side, lane: start.lane, reduced,
+            swipe: ctk::DirectSwipe::press(
+                (), start.origin[Self::component(side)], Self::toward_slider(side).sign(), 0.0, start.device_ns, start.now_ns,
+            ),
+        });
+        self.track.is_some()
+    }
+
+    fn pointer(&mut self, event: &ctk::PointerEvent) -> ctk::SwipeStep {
+        self.track.as_mut().filter(|track| track.lane == ctk::ContactLane::of(event.source)).map_or(ctk::SwipeStep::Ignored, |track| {
+            track.swipe.pointer(&Self::spec(), event, event.pos[Self::component(track.side)], track.reduced)
+        })
+    }
+
+    pub fn offset(&self, now_ns: u64) -> f32 { self.track.as_ref().map_or(0.0, |track| track.swipe.position(now_ns)) }
+
+    fn leaving(&self, now_ns: u64) -> Option<u32> {
+        self.track.as_ref().filter(|track| track.swipe.target() > 0.0 && track.swipe.settling(now_ns)).map(|track| track.tile)
+    }
+
+    fn present<T, O>(&self, ctx: &mut PaintCtx<'_, T, O>, generation: u64) -> ([f32; 2], f32) {
+        let Some(track) = &self.track else { return ([0.0; 2], 1.0) };
+        let offset = ctx.present_settle(("slider-preview-swipe", generation), track.swipe.settle());
+        let mut shift = [0.0; 2];
+        shift[Self::component(track.side)] = offset * Self::toward_slider(track.side).sign();
+        (shift, 1.0 - (offset / PREVIEW_SWIPE_TRAVEL).clamp(0.0, 1.0))
+    }
+}
+
 #[derive(Default)]
 pub struct BrushSliderState<K> {
     contact: Option<BrushSliderContact<K>>,
     preview_tile: Option<u32>,
+    preview_swipe: PreviewSwipe,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -252,19 +329,40 @@ pub fn brush_slider_tap(rail: impl std::hash::Hash, vertical: bool, density: ctk
 }
 
 impl<K: Copy> BrushSliderState<K> {
-    pub const fn new() -> Self { Self { contact: None, preview_tile: None } }
+    pub const fn new() -> Self { Self { contact: None, preview_tile: None, preview_swipe: PreviewSwipe::new() } }
     pub fn target(&self) -> Option<(BrushSliderTile, K)> { self.contact.as_ref().map(|c| (c.tile, c.target)) }
     pub fn preview_tile(&self) -> Option<u32> { self.preview_tile }
     pub fn is_dragging(&self) -> bool { self.contact.is_some() }
     pub fn is_relative(&self) -> bool { self.contact.as_ref().is_some_and(|c| c.relative) }
     pub fn is_picking(&self) -> bool { self.contact.as_ref().is_some_and(|c| c.pick.is_some()) }
     pub fn shows_preview(&self) -> bool { self.preview_tile.is_some() }
-    pub fn open_preview(&mut self, tile_id: u32) { self.preview_tile = Some(tile_id); }
+    pub fn painted_preview(&self, now_ns: u64) -> Option<u32> { self.preview_tile.or_else(|| self.preview_swipe.leaving(now_ns)) }
+    pub fn preview_swipe(&self) -> &PreviewSwipe { &self.preview_swipe }
+    pub fn open_preview(&mut self, tile_id: u32) {
+        self.preview_swipe.track = None;
+        self.preview_tile = Some(tile_id);
+    }
+
+    pub fn begin_preview_swipe(&mut self, start: ctk::SwipeClaimStart, event: &ctk::PointerEvent, reduced: bool) -> bool {
+        self.contact.is_none()
+            && self.preview_tile.is_some_and(|tile| self.preview_swipe.begin(tile, start, reduced))
+            && self.preview_swipe_pointer(event) != ctk::SwipeStep::Ignored
+    }
+
+    pub fn preview_swipe_pointer(&mut self, event: &ctk::PointerEvent) -> ctk::SwipeStep {
+        let step = self.preview_swipe.pointer(event);
+        if matches!(step, ctk::SwipeStep::Released { index: 1.., .. }) { self.preview_tile = None; }
+        step
+    }
+
     pub fn dismiss_preview(&mut self) -> bool {
         self.contact.is_none() && self.hide_preview()
     }
 
-    pub fn hide_preview(&mut self) -> bool { self.preview_tile.take().is_some() }
+    pub fn hide_preview(&mut self) -> bool {
+        self.preview_swipe.track = None;
+        self.preview_tile.take().is_some()
+    }
 
     #[allow(clippy::too_many_arguments)]
     pub fn begin_contact(
@@ -277,6 +375,7 @@ impl<K: Copy> BrushSliderState<K> {
         bookmarks: &[f32],
         loc: &Localizer,
     ) -> BrushSliderEvent {
+        self.preview_swipe.track = None;
         self.preview_tile = self.preview_tile.filter(|&shown| shown == spec.tile.id);
         let slop = brush_slider_drag_slop(source, policy);
         let resolved = |value: f32| spec.numeric.resolve(f64::from(value), NumericOperation::Format).ok().map(|r| (r.value as f32, r.fill as f32));
@@ -866,6 +965,12 @@ impl<K: Copy> PhoneEdgeSliderController<K> {
         held || hid
     }
 
+    pub fn preview_swipe_pointer(&mut self, event: &ctk::PointerEvent, reduced: bool) -> ctk::SwipeStep {
+        let step = self.slider.preview_swipe_pointer(event);
+        if step != ctk::SwipeStep::Ignored { self.sync_reveals(event.now_ns, reduced); }
+        step
+    }
+
     pub fn set_keyboard_focus(&mut self, index: usize, focused: bool, now_ns: u64, reduced: bool) {
         if index >= 2 || self.keyboard_focus[index] == focused {
             return;
@@ -982,11 +1087,12 @@ impl<K: Copy> PhoneEdgeSliderController<K> {
         index: usize,
         sliders_visible: bool,
         sheet_progress: f32,
+        now_ns: u64,
     ) -> bool {
         if !sliders_visible || sheet_progress >= PHONE_SLIDER_SHEET_HIDE_PROGRESS || index >= 2 {
             return false;
         }
-        self.slider.preview_tile() == Some(index as u32)
+        self.slider.painted_preview(now_ns) == Some(index as u32)
     }
 }
 
@@ -1173,10 +1279,12 @@ pub struct BrushSliderPreviewMountSpec<'a> {
     pub preview: BrushSliderPreviewSpec<'a>,
     pub generation: u64,
     pub steer: ctk_scene::SteerKey,
+    pub swipe: &'a PreviewSwipe,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct BrushSliderPreviewLayout {
+    pub side: Edge,
     pub outline: ctk_scene::PopupOutline,
     pub bookmark: Option<PaintedButton>,
 }
@@ -1243,6 +1351,7 @@ pub fn paint_brush_slider_preview<T, O>(
     ctx: &mut PaintCtx<'_, T, O>,
     theme: &CapyTheme,
     spec: &BrushSliderPreviewSpec<'_>,
+    shift: [f32; 2],
 ) -> Option<BrushSliderPreviewLayout> {
     let slider_len = if spec.axis == Axis::Vertical {
         spec.strip_rect.height
@@ -1321,7 +1430,7 @@ pub fn paint_brush_slider_preview<T, O>(
             (spec.viewport.max_y() - card_h - 8.0).max(spec.viewport.y + 8.0),
         )
     };
-    let card = Rect::new(x.clamp(x_min, x_max), popup_bounds.y.clamp(y_min, y_max), card_w, card_h);
+    let card = Rect::new(x.clamp(x_min, x_max), popup_bounds.y.clamp(y_min, y_max), card_w, card_h).translate(shift[0], shift[1]);
     let card_shape = ShapeKind::Superellipse;
     crate::components::surface::header_pill_shaped(
         ctx,
@@ -1409,6 +1518,7 @@ pub fn paint_brush_slider_preview<T, O>(
     });
 
     Some(BrushSliderPreviewLayout {
+        side: direction,
         outline: ctk_scene::PopupOutline { rect: card, radius: preview.radius, shape: card_shape, pointer: None },
         bookmark,
     })
@@ -1437,9 +1547,13 @@ pub fn mount_brush_slider_preview<T, O>(
 ) -> Option<BrushSliderPreviewLayout> {
     let scope = ctx.begin_overlay();
     let entry = brush_slider_preview_entry(spec.generation, spec.steer, None);
-    let layout = paint_brush_slider_preview(ctx, theme, &spec.preview).inspect(|pl| {
+    let leaving = spec.swipe.leaving(ctx.now_ns()).is_some();
+    let (shift, opacity) = spec.swipe.present(ctx, spec.generation);
+    let layout = ctx.with_opacity(opacity, |ctx| paint_brush_slider_preview(ctx, theme, &spec.preview, shift)).inspect(|pl| {
+        spec.swipe.painted_side.set(Some(pl.side));
         ctx.record_damage(spec.preview.strip_rect);
         ctx.record_damage(pl.outline.bounds());
+        if leaving { return; }
         ctx.in_popup(entry, |ctx| {
             ctx.shaped_hit(
                 pl.outline.rect,
@@ -1725,7 +1839,7 @@ mod tests {
                     bookmark_state: Interaction::default(),
                     on_screen: false,
                     localizer: &loc,
-                },
+                }, [0.0; 2],
             )
             .expect("preview layout")
         });
@@ -2295,7 +2409,7 @@ mod tests {
         };
         let mut ctrl = PhoneEdgeSliderController::<()>::new();
         assert_eq!(ctrl.reveal_progress(0, 0), 0.0);
-        assert!(!ctrl.shows_preview(0, true, 0.0));
+        assert!(!ctrl.shows_preview(0, true, 0.0, 0));
         assert!(!ctrl.has_open_preview());
         assert_eq!(ctrl.rect(0, Edge::Left, rest_rect, active_rect, 0.0, 0), rest_rect);
 
@@ -2303,25 +2417,25 @@ mod tests {
             ctrl.begin_press(0, true, BrushSliderContactSpec { pos: thumb_origin, ..contact() }, touch, density, policy, &[], &loc, 100 * MS, false),
             BrushSliderEvent::None,
         );
-        assert!(ctrl.shows_preview(0, true, 0.0));
-        assert!(!ctrl.shows_preview(0, false, 0.0));
+        assert!(ctrl.shows_preview(0, true, 0.0, 0));
+        assert!(!ctrl.shows_preview(0, false, 0.0, 0));
         assert_eq!(ctrl.release(thumb_origin, false, None, 150 * MS, false), BrushSliderEvent::None);
         assert!(ctrl.has_open_preview());
-        assert!(ctrl.shows_preview(0, true, 0.0));
+        assert!(ctrl.shows_preview(0, true, 0.0, 0));
         assert!(ctrl.reveal_progress(0, 750 * MS) > 0.99);
         assert!(ctrl.dismiss_preview(800 * MS, false));
         assert!(!ctrl.has_open_preview());
-        assert!(!ctrl.shows_preview(0, true, 0.0));
+        assert!(!ctrl.shows_preview(0, true, 0.0, 0));
         assert!(ctrl.reveal_progress(0, 1_400 * MS) < 0.01);
 
         assert_eq!(ctrl.begin_press(0, true, BrushSliderContactSpec { pos: thumb_origin, ..contact() }, touch, density, policy, &[], &loc, 1_500 * MS, false), BrushSliderEvent::None);
         assert_eq!(ctrl.release(thumb_origin, false, None, 1_520 * MS, false), BrushSliderEvent::None);
         assert!(ctrl.has_open_preview());
-        assert!(ctrl.shows_preview(0, true, 0.0));
+        assert!(ctrl.shows_preview(0, true, 0.0, 0));
         let _ = ctrl.step(10_000 * MS);
-        assert!(ctrl.shows_preview(0, true, 0.0));
+        assert!(ctrl.shows_preview(0, true, 0.0, 0));
         assert!(ctrl.dismiss_preview(10_100 * MS, true));
-        assert!(!ctrl.shows_preview(0, true, 0.0));
+        assert!(!ctrl.shows_preview(0, true, 0.0, 0));
 
         let t_drag = 11_000 * MS;
         let rail_away = [10.0, 240.0];
@@ -2332,24 +2446,24 @@ mod tests {
         let rail_done = ctrl.release([rail_away[0], rail_away[1] - 12.0], false, None, t_drag + 40 * MS, false);
         assert!(matches!(rail_done, BrushSliderEvent::Updated { value, commit: true, .. } if value > 24.0));
         assert!(!ctrl.has_open_preview());
-        assert!(!ctrl.shows_preview(0, true, 0.0));
+        assert!(!ctrl.shows_preview(0, true, 0.0, 0));
 
         let t_peek = t_drag + 700 * MS;
         assert_eq!(ctrl.begin_press(0, true, BrushSliderContactSpec { pos: thumb_origin, ..contact() }, touch, density, policy, &[], &loc, t_peek, true), BrushSliderEvent::None);
         assert_eq!(ctrl.release(thumb_origin, false, None, t_peek + 20 * MS, true), BrushSliderEvent::None);
-        assert!(ctrl.shows_preview(0, true, 0.0));
+        assert!(ctrl.shows_preview(0, true, 0.0, 0));
         assert_eq!(ctrl.reveal_progress(0, t_peek + 20 * MS), 1.0);
         assert_eq!(ctrl.rect(0, Edge::Left, rest_rect, active_rect, 0.0, t_peek + 20 * MS), active_rect);
 
         ctrl.sync(true, 0.5, t_peek + 50 * MS, true);
         assert!(!ctrl.has_open_preview());
-        assert!(!ctrl.shows_preview(0, true, 0.5));
+        assert!(!ctrl.shows_preview(0, true, 0.5, 0));
         assert_eq!(ctrl.reveal_progress(0, t_peek + 50 * MS), 0.0);
         let pushed_left = ctrl.rect(0, Edge::Left, rest_rect, active_rect, 1.0, t_peek + 50 * MS);
         assert!(pushed_left.max_x() < 0.0);
 
         ctrl.sync(true, 0.0, t_peek + 100 * MS, true);
-        assert!(!ctrl.shows_preview(0, true, 0.0));
+        assert!(!ctrl.shows_preview(0, true, 0.0, 0));
         assert_eq!(ctrl.reveal_progress(0, t_peek + 100 * MS), 0.0);
         assert_eq!(ctrl.rect(0, Edge::Left, rest_rect, active_rect, 0.0, t_peek + 100 * MS), rest_rect);
 
@@ -2531,8 +2645,53 @@ mod tests {
         let cancelled = ctrl.cancel(120_000_000, false);
         assert_eq!(cancelled, BrushSliderEvent::Cancelled { origin_value: initial });
         assert!(!ctrl.is_dragging());
-        assert!(!ctrl.shows_preview(0, true, 0.0));
+        assert!(!ctrl.shows_preview(0, true, 0.0, 0));
         assert_eq!(ctrl.cancel(130_000_000, false), BrushSliderEvent::None);
+    }
+
+    #[test]
+    fn a_preview_swiped_toward_its_slider_follows_the_finger_then_leaves_or_springs_back() {
+        use ctk::{PointerEvent, PointerPhase, PointerSource, SwipeStep};
+        const MS: u64 = 1_000_000;
+        let finger = PointerSource::Touch { id: 3 };
+        let origin = [300.0, 300.0];
+        for side in Edge::ALL {
+            let toward = PreviewSwipe::toward_slider(side).sign();
+            assert_eq!(toward < 0.0, matches!(side, Edge::Right | Edge::Bottom), "{side:?}: the slider is on the far side of its card");
+            let at = |by: f32| std::array::from_fn(|i| origin[i] + if i == PreviewSwipe::component(side) { toward * by } else { 0.0 });
+            let event = |phase, by: f32, ms: u64| PointerEvent::from_source(finger, phase, at(by), [800.0, 600.0], ms * MS).with_device_ns(ms * MS);
+            for (name, path, end, reduced, closes) in [
+                ("slow past half", &[(20.0, 200), (40.0, 600), (40.0, 900)][..], PointerPhase::Up, false, true),
+                ("slow short", &[(10.0, 200), (24.0, 600), (24.0, 900)][..], PointerPhase::Up, false, false),
+                ("short flick", &[(8.0, 16), (24.0, 32)][..], PointerPhase::Up, false, true),
+                ("far and back", &[(60.0, 200), (20.0, 230), (4.0, 260)][..], PointerPhase::Up, false, false),
+                ("taken over", &[(20.0, 200), (60.0, 600)][..], PointerPhase::Cancel, false, false),
+                ("reduced motion", &[(20.0, 200), (40.0, 600), (40.0, 900)][..], PointerPhase::Up, true, true),
+            ] {
+                let case = format!("{side:?} {name}");
+                let mut state = BrushSliderState::<()>::new();
+                state.open_preview(7);
+                state.preview_swipe.painted_side.set(Some(side));
+                let start = ctk::SwipeClaimStart { origin, lane: ctk::ContactLane::of(finger), device_ns: 0, now_ns: 0 };
+                let (first, rest) = path.split_first().expect("path");
+                assert!(state.begin_preview_swipe(start, &event(PointerPhase::Move, first.0, first.1), reduced), "{case}");
+                assert_eq!(state.preview_swipe.offset(first.1 * MS), first.0, "{case}: the card stays under the finger");
+                let pen = PointerEvent::from_source(PointerSource::Pen { tool_id: 7 }, PointerPhase::Up, at(64.0), [800.0, 600.0], first.1 * MS);
+                assert_eq!(state.preview_swipe_pointer(&pen), SwipeStep::Ignored, "{case}: a pen does not move the card a finger holds");
+                for &(by, ms) in rest {
+                    assert_eq!(state.preview_swipe_pointer(&event(PointerPhase::Move, by, ms)), SwipeStep::Moved, "{case}");
+                    assert_eq!(state.preview_swipe.offset(ms * MS), by, "{case}: the card stays under the finger");
+                }
+                let &(by, ms) = path.last().expect("path");
+                state.preview_swipe_pointer(&event(end, by, ms));
+                assert_eq!(state.preview_tile(), (!closes).then_some(7), "{case}");
+                assert_eq!(state.painted_preview(ms * MS), (!closes || !reduced).then_some(7), "{case}: a closed card slides out unless motion is reduced");
+                assert_eq!(state.painted_preview((ms + 1_000) * MS), (!closes).then_some(7), "{case}");
+                assert_eq!(state.preview_swipe.offset((ms + 1_000) * MS), if closes { PREVIEW_SWIPE_TRAVEL } else { 0.0 }, "{case}");
+                state.open_preview(7);
+                assert_eq!(state.preview_swipe.offset(ms * MS), 0.0, "{case}: a reopened card starts in place");
+            }
+        }
     }
 
     #[test]
@@ -2947,7 +3106,7 @@ mod tests {
                     bookmark_state: Interaction::default(),
                     on_screen: false,
                     localizer: &loc,
-                },
+                }, [0.0; 2],
             )
             .expect("preview layout")
         });
@@ -3032,8 +3191,8 @@ mod tests {
                             bookmark_state: Interaction::default(),
                             on_screen: false,
                             localizer: &loc,
-                        },
-                    );
+                        }, [0.0; 2],
+            );
                 });
                 let pl = layout_out.expect("preview layout");
                 let pl_bookmark = pl.bookmark.expect("preview bookmark");
@@ -3209,7 +3368,7 @@ mod tests {
                     bookmark_state: Interaction::default(),
                     on_screen: false,
                     localizer: &loc,
-                },
+                }, [0.0; 2],
             )
             .expect("landscape strength preview")
         });
@@ -3268,7 +3427,7 @@ mod tests {
                     bookmark_state: Interaction::default(),
                     on_screen: false,
                     localizer: &loc,
-                },
+                }, [0.0; 2],
             )
             .expect("landscape size preview")
         });
@@ -3314,7 +3473,7 @@ mod tests {
                     bookmark_state: state,
                     on_screen: false,
                     localizer: self.loc,
-                });
+                }, [0.0; 2]);
             }
         }
         let run = |theme: &CapyTheme, bookmarked: bool, state: Interaction, reduced: bool| {
@@ -3586,8 +3745,8 @@ mod tests {
                             bookmark_state: Interaction::default(),
                             on_screen: false,
                             localizer: &loc,
-                        },
-                    )
+                        }, [0.0; 2],
+            )
                     .expect("preview layout")
                 });
                 let tint = cmds.iter().find_map(|c| match *c {

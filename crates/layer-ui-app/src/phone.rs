@@ -816,9 +816,6 @@ impl PhonePagerHost {
             self.track.payload().copied().or_else(|| snap.phone_workspace_index()).unwrap_or(0),
         );
         match self.track.pointer(&phone_pager_settle_spec(count, active, self.stride), ev, phone_pager_along(self.landscape, ev.pos), reduced) {
-            SwipeStep::Ignored => Update::ignored(),
-            SwipeStep::Held => Update::consumed().with_capture(),
-            SwipeStep::Moved => Update::consumed().with_rebuild(),
             SwipeStep::Released { target, .. } => {
                 self.held_lane = None;
                 let adoption_serial = self.adoption_serial.take();
@@ -839,8 +836,9 @@ impl PhonePagerHost {
             }
             SwipeStep::Cancelled => {
                 (self.held_lane, self.adoption_serial) = (None, None);
-                Update::consumed().with_release().with_rebuild()
+                SwipeStep::Cancelled.update()
             }
+            step => step.update(),
         }
     }
 
@@ -2029,6 +2027,16 @@ pub(crate) fn phone_pager_claim(ctx: &CapyEventCtx<'_>, leaf: &RoutedHit<LocalHi
     })
 }
 
+pub(crate) fn phone_slider_preview_claim(ctx: &CapyEventCtx<'_>, leaf: &RoutedHit<LocalHit, ComponentKey>, rect: Rect, ev: &PointerEvent) -> Option<DirectionalClaim<CapyComponent>> {
+    if leaf.owner != ComponentKey::PhoneSliders { return None; }
+    if !matches!(ctx.parts().phone(leaf.target)?, PhonePart::SliderPreview | PhonePart::SliderBookmark(_)) { return None; }
+    ctx.state().phone.sliders.slider().preview_swipe().claim(leaf, rect, ev, |ctx: &mut CapyEventCtx<'_>, start, ev| {
+        let state = ctx.state_mut();
+        let reduced = state.motion.reduced_motion();
+        state.phone.sliders.slider_mut().begin_preview_swipe(start, ev, reduced)
+    })
+}
+
 pub(crate) fn phone_menu_swipe_claim(ctx: &CapyEventCtx<'_>, leaf: &RoutedHit<LocalHit, ComponentKey>, rect: Rect, ev: &PointerEvent) -> Option<DirectionalClaim<CapyComponent>> {
     if !matches!(leaf.owner, ComponentKey::PhoneMenu | ComponentKey::PhoneMenuShell) { return None; }
     if matches!(ctx.parts().phone_menu(leaf.target)?, PhoneMenuPart::Grip | PhoneMenuPart::Strip(_) | PhoneMenuPart::FooterAction(_)) { return None; }
@@ -2440,7 +2448,10 @@ impl PhoneSlidersComponent {
         if !visible { return; }
         let theme = inputs.read(|ctx| ctx.frame().theme);
         let Some(loc) = inputs.read_shared(|ctx| ctx.frame().snapshot.map(|s| s.settings.localization.clone())) else { return };
-        let _reveals = inputs.read(|ctx| [0, 1].map(|i| ctx.state().phone.sliders.reveal_progress(i, ctx.frame().now_ns).to_bits()));
+        let _motion = inputs.read(|ctx| {
+            let (sliders, now_ns) = (&ctx.state().phone.sliders, ctx.frame().now_ns);
+            [sliders.reveal_progress(0, now_ns), sliders.reveal_progress(1, now_ns), sliders.slider().preview_swipe().offset(now_ns)].map(f32::to_bits)
+        });
         let values = inputs.read(|ctx| {
             let snap = ctx.frame().snapshot?;
             Some([0, 1].map(|i| {
@@ -2462,9 +2473,10 @@ impl PhoneSlidersComponent {
             values[1].as_ref().is_some_and(|v| v.5),
         ];
         let preview = inputs.read(move |ctx| {
-            let idx = ctx.state().phone.sliders.slider().preview_tile()? as usize;
+            let now_ns = ctx.frame().now_ns;
+            let idx = ctx.state().phone.sliders.slider().painted_preview(now_ns)? as usize;
             if idx >= 2 || !bound_flags[idx] { return None; }
-            if !ctx.state().phone.sliders.shows_preview(idx, visible, ctx.frame().phone_sheet_progress) { return None; }
+            if !ctx.state().phone.sliders.shows_preview(idx, visible, ctx.frame().phone_sheet_progress, now_ns) { return None; }
             let snap = ctx.frame().snapshot?;
             let generation = ctx.state().phone.slider_preview_generation();
             let stamp = ctx.state().panels.shared.toolbar_stamp.get().map(|&(id, w, h, extent, _, untinted)| {
@@ -2521,6 +2533,7 @@ impl PhoneSlidersComponent {
                     show_bookmark,
                     stamp_texture: stamp.map(|(id, w, h, e, z, untinted)| (id, w, h, f32::from_bits(e), f32::from_bits(z), untinted)),
                     on_screen: values.get(index).and_then(Option::as_ref).is_some_and(|value| value.6),
+                    swipe: ctx.state().phone.sliders.slider().preview_swipe(),
                     localizer: loc.as_ref(),
                 });
                 let (parts, _) = mount_phone_sliders(out, ComponentKey::PhoneSliders, mount, &theme, &PhoneSlidersContent {
@@ -2577,6 +2590,9 @@ impl PhoneSlidersComponent {
         let reduced = ctx.state().motion.reduced_motion();
         let phone_contact = |id: &str, phase, value| UiAction::ToolSettingContact { id: id.into(), phase, value, gesture_id: 0 };
         ctx.state_mut().phone.last_now_ns = ctx.state().phone.last_now_ns.max(event.now_ns);
+
+        let swipe = ctx.state_mut().phone.sliders.preview_swipe_pointer(event, reduced);
+        if swipe != SwipeStep::Ignored { return swipe.update(); }
 
         if ctx.state().phone.sliders.target().is_some() || self.active_contact.is_some() {
             let lane = ContactLane::of(event.source);
@@ -3021,9 +3037,6 @@ pub(crate) fn handle_phone_menu_pointer(ctx: &mut CapyEventCtx<'_>, hit: Option<
         };
         ctx.state_mut().phone.sync_menu_swipe_height(event.now_ns);
         return match step {
-            SwipeStep::Ignored => Update::ignored(),
-            SwipeStep::Held => Update::consumed().with_capture(),
-            SwipeStep::Moved => Update::consumed().with_rebuild(),
             SwipeStep::Released { .. } if back => {
                 ctx.state_mut().phone.menu_swipe.held_lane = None;
                 Update::intent(AppIntent::MenuSwipeBack).with_release().with_rebuild()
@@ -3031,8 +3044,9 @@ pub(crate) fn handle_phone_menu_pointer(ctx: &mut CapyEventCtx<'_>, hit: Option<
             SwipeStep::Released { .. } | SwipeStep::Cancelled => {
                 let ms = &mut ctx.state_mut().phone.menu_swipe;
                 (ms.held_lane, ms.back) = (None, None);
-                Update::consumed().with_release().with_rebuild()
+                step.update()
             }
+            step => step.update(),
         };
     }
     if ctx.state().phone.sheet.is_held() || ctx.state().phone.menu_swipe.track.is_held() {

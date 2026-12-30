@@ -687,15 +687,12 @@ pub(crate) fn dialog_swipe_claim(ctx: &CapyEventCtx<'_>, leaf: &ctk::RoutedHit<L
 fn swipe_pointer(ctx: &mut CapyEventCtx<'_>, ev: &PointerEvent) -> Update<AppIntent> {
     let reduced = ctx.state().motion.reduced_motion();
     match ctx.state_mut().dialogs.swipe_pointer(ev, reduced) {
-        ctk::SwipeStep::Ignored => Update::ignored(),
-        ctk::SwipeStep::Held => Update::consumed().with_capture(),
-        ctk::SwipeStep::Moved => Update::consumed().with_rebuild(),
         ctk::SwipeStep::Released { index, .. } => {
             let far = index > 0;
             let action = far.then(|| ctx.snapshot().and_then(OpenDialog::of).and_then(|dialog| dialog.swipe(single_pane_in(ctx)))).flatten();
             action.map_or_else(Update::consumed, |(_, action)| Update::intent(AppIntent::from(action))).with_release().with_rebuild()
         }
-        ctk::SwipeStep::Cancelled => Update::consumed().with_release().with_rebuild(),
+        step => step.update(),
     }
 }
 

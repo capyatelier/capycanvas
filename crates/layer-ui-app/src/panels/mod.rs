@@ -733,7 +733,13 @@ impl PanelRegistry {
         self.instances.values().find_map(|i| match &i.body { PanelBody::ToolSet(panel) => panel.show_under_rect(), _ => None })
     }
     pub(crate) fn has_toolbar_contact(&self, mount: MountId) -> bool {
-        self.instances.get(&mount).is_some_and(|i| matches!(&i.body, PanelBody::Toolbar(t) if t.has_toolbar_contact()))
+        self.toolbar(mount).is_some_and(toolbar::ToolbarPanel::has_toolbar_contact)
+    }
+    pub(crate) fn toolbar(&self, mount: MountId) -> Option<&toolbar::ToolbarPanel> {
+        match &self.instances.get(&mount)?.body { PanelBody::Toolbar(t) => Some(t), _ => None }
+    }
+    pub(crate) fn toolbar_mut(&mut self, mount: MountId) -> Option<&mut toolbar::ToolbarPanel> {
+        match &mut self.instances.get_mut(&mount)?.body { PanelBody::Toolbar(t) => Some(t), _ => None }
     }
     pub(crate) fn has_toolbar_preview(&self) -> bool {
         self.instances.values().any(|i| matches!(&i.body, PanelBody::Toolbar(t) if t.has_preview()))

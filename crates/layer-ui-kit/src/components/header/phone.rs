@@ -12,7 +12,7 @@ use layer_ui::{
 };
 use crate::components::brush_slider::{
     BrushSliderGeometry, BrushSliderPreviewMountSpec, BrushSliderPreviewSpec,
-    PhoneEdgeSliderLayout, mount_brush_slider_preview, paint_phone_edge_slider_layout,
+    PhoneEdgeSliderLayout, PreviewSwipe, mount_brush_slider_preview, paint_phone_edge_slider_layout,
 };
 use crate::components::phone_sheet::paint_phone_grid_content;
 use crate::bounds_to_rect;
@@ -221,6 +221,7 @@ pub struct PhoneSliderPreviewMount<'a> {
     pub show_bookmark: bool,
     pub stamp_texture: Option<(u64, u32, u32, f32, f32, bool)>,
     pub on_screen: bool,
+    pub swipe: &'a PreviewSwipe,
     pub localizer: &'a Localizer,
 }
 
@@ -530,6 +531,7 @@ pub fn mount_phone_sliders<O: Copy + Eq + std::hash::Hash>(
                     },
                     generation: preview.generation,
                     steer: phone_slider_steer(preview.index),
+                    swipe: preview.swipe,
                 },
                 card_hit,
                 |out, painted, label| {
@@ -938,6 +940,7 @@ mod tests {
                 show_bookmark: true,
                 stamp_texture: None,
                 on_screen: false,
+                swipe: &PreviewSwipe::new(),
                 localizer: &loc,
             }),
         };
@@ -1759,6 +1762,7 @@ mod tests {
                     show_bookmark: true,
                     stamp_texture: None,
                     on_screen: false,
+                    swipe: &PreviewSwipe::new(),
                     localizer: &loc,
                 }),
             };

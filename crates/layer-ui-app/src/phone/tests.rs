@@ -10563,6 +10563,13 @@ impl RailTaps {
         consumed
     }
 
+    fn swipe(&mut self, source: PointerSource, from: [f32; 2], by: [f32; 2]) {
+        let at = |part: f32| [from[0] + by[0] * part, from[1] + by[1] * part];
+        self.send(source, PointerPhase::Down, from, 16);
+        for step in 1..=4 { self.send(source, PointerPhase::Move, at(step as f32 / 4.0), 16); }
+        self.send(source, PointerPhase::Up, at(1.0), 16);
+    }
+
     fn settled(&mut self) -> (f32, bool, bool) {
         self.present();
         self.h.now += 1_000 * MS;
@@ -10577,6 +10584,38 @@ impl RailTaps {
             _ => None,
         }).expect("rail");
         (rect.x - self.h.layout().slider_rect(index).x).abs() > 0.5
+    }
+}
+
+#[test]
+fn a_finger_swipe_from_the_preview_card_to_its_slider_closes_both() {
+    let finger = PointerSource::Touch { id: 71 };
+    for (viewport, swapped) in [([411.0, 869.0], false), ([411.0, 869.0], true), ([869.0, 411.0], false), ([869.0, 411.0], true)] {
+        for index in 0..2 {
+            let mut t = RailTaps::new(viewport, index);
+            if swapped { t.h.apply([UiAction::Phone { action: PhoneAction::SwapSides }]); }
+            let closed = t.settled();
+            for part in [PhonePart::SliderPreview, PhonePart::SliderBookmark(index)] {
+                t.tap(finger, t.spot(RailTaps::START), 16);
+                let opened = t.settled();
+                assert!(opened.2, "{viewport:?} {swapped} {index}: a tap on the knob opens the card");
+                let center = |rect: ctk_scene::Rect| [rect.x + rect.width * 0.5, rect.y + rect.height * 0.5];
+                let from = center(t.h.part_rect(part).expect("card part"));
+                let slider = center(t.h.part_rect(PhonePart::SliderTrack(index)).expect("slider"));
+                let toward = (slider[0] - from[0]).signum();
+                let case = format!("{viewport:?} swapped {swapped} slider {index} from {part:?}");
+                let marks = t.h.snap.settings.settings.slider_bookmarks.clone();
+                for by in [[-toward * 60.0, 0.0], [0.0, 60.0], [0.0, -60.0]] {
+                    t.swipe(finger, from, by);
+                    assert_eq!(t.settled(), opened, "{case}: moving {by:?} keeps the card");
+                }
+                t.swipe(PointerSource::Pen { tool_id: 7 }, from, [toward * 60.0, 0.0]);
+                assert_eq!(t.settled(), opened, "{case}: a pen does not swipe");
+                t.swipe(finger, from, [toward * 60.0, 0.0]);
+                assert_eq!(t.settled(), closed, "{case}: the card closes and the slider goes back");
+                assert_eq!(t.h.snap.settings.settings.slider_bookmarks, marks, "{case}: a swipe never presses the bookmark button");
+            }
+        }
     }
 }
 

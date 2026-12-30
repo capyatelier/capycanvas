@@ -121,6 +121,8 @@ impl Component for CapyComponent {
         workspace::WorkspaceController::directional_claim(ctx, leaf, rect, ev)
             .or_else(|| crate::overlays::dialog_swipe_claim(ctx, leaf, rect, ev))
             .or_else(|| crate::phone::phone_pager_claim(ctx, leaf, rect, ev))
+            .or_else(|| crate::phone::phone_slider_preview_claim(ctx, leaf, rect, ev))
+            .or_else(|| crate::panels::toolbar::slider_preview_claim(ctx, leaf, rect, ev))
             .or_else(|| crate::phone::phone_menu_swipe_claim(ctx, leaf, rect, ev))
     }
     fn holds_for_context(ctx: &CapyEventCtx<'_>, hit: &LocalHit) -> bool {

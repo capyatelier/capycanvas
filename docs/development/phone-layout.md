@@ -140,7 +140,9 @@ layout. Content and toolbar panels use the same phone sheet path.
   back to the edge (`edge_slider_out` ~0.28 s). A stationary tap on a parked
   slider's saved-value mark, within the mark snapping distance, switches to
   that value and leaves the slider parked with no preview card; a tap on the
-  mark of the current value springs it out as usual.
+  mark of the current value springs it out as usual. A finger swipe from the
+  preview card toward its slider, in either orientation, closes the card and
+  sends the slider back (`PreviewSwipe`).
 - **Landscape.** The top edge stays clear for the system notification swipe.
   Sliders stand on the short edge across from the grid (right edge, or left
   edge after Swap Sides), 8 px from the edge (`SLIDER_EDGE_GAP`), fully on

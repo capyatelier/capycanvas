@@ -301,6 +301,8 @@ camera against the device (`Camera::resize_rotated`, unaffected by canvas
 rotation lock); on keeps its angle to the controls and refits a drawing that
 was fitted (plain window resizes keep `Camera::resize`).
 Edge slider previews anchor beside the thumb toward the center of the screen.
+On a toolbar and on phones, a finger swipe from the card toward its slider
+closes it (`PreviewSwipe` in `layer-ui-kit`).
 
 Dialog bodies choose their pane layout before measuring height at the
 available width. Changes to text or controls also re-evaluate that layout when
