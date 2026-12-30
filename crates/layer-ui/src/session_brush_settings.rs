@@ -2017,12 +2017,11 @@ impl<R: CanvasRenderer> UiSession<R> {
             ToolOption::Choice { id, .. } | ToolOption::Checklist { id, .. } => Some(*id),
             _ => None,
         };
-        let (dormant_controls, dormant_choices) = probes.as_ref().map_or_else(Default::default, |(probe, probe_defaults)| {
+        let (dormant_controls, dormant_choices) = probes.as_ref().map_or_else(Default::default, |(probe, _)| {
             let dormant_offers = tool_settings::Offers::of(self.state.brush.base, probe);
             let kept = |id: &str, home| dormant_page(id, home) && self.paint_setting_applies(id, &offers) && self.keeps_offering(id, &dormant_offers);
             (tool_settings::controls_that(self.state.brush.base, probe, localization, kept).into_iter()
                 .filter(|control| !self.state.tool_settings.iter().any(|live| live.id == control.id))
-                .map(|control| control.with_details(probe, Some(probe_defaults), localization))
                 .collect::<Vec<_>>(),
             choices_for(probe, &dormant_offers).into_iter()
                 .filter(|(home, option)| option_id(option).is_some_and(|id| dormant_page(id, *home) && !choices.iter().any(|(_, live)| option_id(live) == Some(id))))

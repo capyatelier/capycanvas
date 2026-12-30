@@ -350,10 +350,11 @@ impl UiSnapshot {
     }
 
     pub fn tool_setting(&self, id: &str) -> Option<&ToolSetting> {
-        self.brush.setting(id).or_else(|| self.bar_view(crate::CanvasBarSlot::Settings)?.items.iter().find_map(|item| match &item.option {
-            ToolOption::Numeric(setting) if setting.id == id => Some(setting),
-            _ => None,
-        }))
+        self.brush.setting(id).or_else(|| self.brush_settings.as_ref()?.setting(id))
+            .or_else(|| self.bar_view(crate::CanvasBarSlot::Settings)?.items.iter().find_map(|item| match &item.option {
+                ToolOption::Numeric(setting) if setting.id == id => Some(setting),
+                _ => None,
+            }))
     }
 
     pub fn bar_presentation(&self, slot: crate::CanvasBarSlot) -> Option<crate::CanvasBarPresentation> {

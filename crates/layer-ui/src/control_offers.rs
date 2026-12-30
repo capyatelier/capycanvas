@@ -332,6 +332,13 @@ fn hash_of(v: impl std::hash::Hash) -> u64 {
     h.finish()
 }
 
+impl Offer {
+    fn lookup_key(&self) -> u64 {
+        let action = self.kind.template_action().map(|action| (std::mem::discriminant(action), action_control_key(action)));
+        hash_of((self.target, self.group, std::mem::discriminant(&self.kind), action))
+    }
+}
+
 fn control_instance_key(surface: ControlSurface, target: &ControlTarget, offer: &Offer) -> u64 {
     if let Some(group) = offer.group { return hash_of((surface, target, 6u8, group)); }
     use std::hash::{Hash, Hasher};
@@ -354,21 +361,22 @@ fn effect_number_template(layer: u64, key: &str) -> UiAction {
     UiAction::Effect { action: EffectAction::Number { layer, key: key.into(), operation: NumericOperation::Value { value: 0.0 } } }
 }
 
-struct OfferBuilder { entries: Vec<Offer>, targets: Vec<ControlTarget>, current_group: Option<u64> }
+struct OfferBuilder { entries: Vec<Offer>, targets: Vec<ControlTarget>, current_group: Option<u64>, slots: std::collections::HashMap<u64, Vec<usize>> }
 
 impl OfferBuilder {
-    fn new() -> Self { Self { entries: Vec::new(), targets: Vec::new(), current_group: None } }
+    fn new() -> Self { Self { entries: Vec::new(), targets: Vec::new(), current_group: None, slots: Default::default() } }
     fn target(&mut self, target: ControlTarget) -> u32 {
         if let Some(i) = self.targets.iter().position(|t| t == &target) { return i as u32; }
         self.targets.push(target);
         (self.targets.len() - 1) as u32
     }
     fn push_kind(&mut self, target: u32, kind: OfferKind) -> usize {
-        if let Some(slot) = self.entries.iter().position(|e| e.target == target && e.group == self.current_group && e.kind == kind) {
-            return slot;
-        }
+        let offer = Offer { target, group: self.current_group, kind };
+        let alike = self.slots.entry(offer.lookup_key()).or_default();
+        if let Some(&slot) = alike.iter().find(|&&slot| self.entries[slot] == offer) { return slot; }
         let slot = self.entries.len();
-        self.entries.push(Offer { target, group: self.current_group, kind });
+        alike.push(slot);
+        self.entries.push(offer);
         slot
     }
     fn push_option_grouped(&mut self, target: u32, group: Option<u64>, option: &ToolOption, reset: Option<ResetPlan>) -> Option<usize> {

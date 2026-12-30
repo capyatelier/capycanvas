@@ -5003,13 +5003,19 @@ mod tests {
 
     #[test]
     fn brush_more_menu_dots_a_changed_setting_the_panel_does_not_show() {
+        brush_more_menu_dots_spacing(layer_core::DefaultBrushPreset::WatercolorWash, false);
+        brush_more_menu_dots_spacing(layer_core::DefaultBrushPreset::Paintbrush, true);
+    }
+
+    fn brush_more_menu_dots_spacing(preset: layer_core::DefaultBrushPreset, listed: bool) {
         let vp = [1366.0, 1024.0];
         let (mut s, mut host, mut snap, mut rev) = sketch_host(vp);
         s.set_viewport(vp, [1366, 1024]).unwrap();
-        sync_sketch(&mut s, &mut host, &mut snap, &mut rev, vp, [UiAction::SelectBrush { id: layer_core::DefaultBrushPreset::WatercolorWash as u32 }]);
+        sync_sketch(&mut s, &mut host, &mut snap, &mut rev, vp, [UiAction::SelectBrush { id: preset as u32 }]);
         let bar = snap.bar_view(layer_ui::CanvasBarSlot::Settings).unwrap();
         let id = "spacing";
-        assert!(!s.state().tool_settings.iter().any(|t| t.id == id), "{id} reaches the bar only as a bound brush setting");
+        assert_eq!(s.state().tool_settings.iter().any(|t| t.id == id), listed);
+        assert!(!s.state().tool_panel_settings().any(|t| t.id == id));
         let mut entries: Vec<_> = bar.entries.iter().map(|e| layer_ui::BarEntry { id: e.id.clone(), visible: e.visible }).collect();
         entries.push(layer_ui::BarEntry { id: id.into(), visible: true });
         let key = bar.key.as_deref().unwrap().to_owned();

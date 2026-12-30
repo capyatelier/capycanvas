@@ -208,12 +208,6 @@ impl ToolSetting {
         self.group = "".into();
         self
     }
-    pub(crate) fn with_details(mut self, brush: &BrushSnapshot, defaults: Option<&BrushSnapshot>, localizer: &Localizer) -> Self {
-        if let Some(defaults) = defaults {
-            self.details = crate::brush_settings::setting_details(brush, defaults, &self, localizer);
-        }
-        self
-    }
     pub fn preview_scale(&self, zoom: f32, surface_scale: f32) -> f32 {
         match self.id {
             "selection_snap_distance" => 2.,

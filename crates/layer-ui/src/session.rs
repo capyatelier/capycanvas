@@ -9416,14 +9416,26 @@ impl<R: CanvasRenderer> UiSession<R> {
             .collect()
     }
 
-    pub(crate) fn paint_tool_settings(&self, with_details: bool) -> Vec<ToolSetting> {
-        let defaults = with_details.then(|| self.paint_setting_defaults()).flatten();
+    pub(crate) fn paint_tool_settings(&self, for_panel: bool) -> Vec<ToolSetting> {
+        let defaults = for_panel.then(|| self.paint_setting_defaults()).flatten();
         let (brush, offers) = (self.engine.configured_brush(), self.offers());
-        tool_settings::controls_that(self.state.brush.base, brush, &self.state.localization,
-            |id, _| (defaults.is_some() || !tool_settings::editor_only(id)) && self.paint_setting_applies(id, &offers))
-            .into_iter()
-            .map(|control| control.with_details(brush, defaults.as_ref(), &self.state.localization))
-            .collect()
+        let mut controls = tool_settings::controls_that(self.state.brush.base, brush, &self.state.localization,
+            |id, _| (defaults.is_some() || !tool_settings::editor_only(id)) && self.paint_setting_applies(id, &offers));
+        if let Some(defaults) = &defaults {
+            let shown = self.panel_settings(&controls);
+            self.add_details(defaults, controls.iter_mut().filter(|control| shown.as_ref().is_none_or(|shown| shown.contains(&control.id))));
+        }
+        controls
+    }
+
+    fn add_details<'a>(&self, defaults: &layer_core::BrushSnapshot, shown: impl Iterator<Item = &'a mut ToolSetting>) {
+        for setting in shown {
+            setting.details = crate::brush_settings::setting_details(self.engine.configured_brush(), defaults, setting, &self.state.localization);
+        }
+    }
+
+    fn panel_settings(&self, controls: &[ToolSetting]) -> Option<Vec<&'static str>> {
+        self.brush_editable().then(|| tool_settings::panel_ids(self.tools.panel.get(&self.state.brush.preset).map(Vec::as_slice), self.state.brush.base, self.engine.configured_brush(), controls))
     }
 
     fn paint_setting_defaults(&self) -> Option<layer_core::BrushSnapshot> {
@@ -9721,9 +9733,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         if self.painter_vector_layer().is_some() {
             for setting in &mut self.state.tool_settings { setting.numeric.on_screen = false; }
         }
-        self.state.key_settings = self.brush_editable().then(|| {
-            tool_settings::panel_ids(self.tools.panel.get(&self.state.brush.preset).map(Vec::as_slice), self.state.brush.base, self.engine.configured_brush(), &self.state.tool_settings)
-        });
+        self.state.key_settings = self.panel_settings(&self.state.tool_settings);
         if self.state.key_settings.is_some() {
             if self.state.command_available(CommandId::EditLastStroke) {
                 self.state.tool_actions.push(ToolSettingAction::new(CommandId::EditLastStroke, true));

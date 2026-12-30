@@ -1625,10 +1625,9 @@ impl<R: CanvasRenderer> UiSession<R> {
             .filter(|&id| id != "snap_rulers")
             .collect();
         let mut options = self.state.tool_setting_options();
-        let (brush, brush_defaults) = (self.engine.configured_brush(), self.paint_setting_defaults());
         for setting in self.bound_brush_settings() {
             if !options.iter().any(|o| matches!(o, ToolOption::Numeric(f) if f.id == setting.id)) {
-                options.push(ToolOption::Numeric(setting.with_details(brush, brush_defaults.as_ref(), self.localization())));
+                options.push(ToolOption::Numeric(setting));
             }
         }
         let mut defaults: Vec<(&str, bool)> = panel_ids.iter().map(|&id| (id, saved.is_none() && ring_ids.contains(&id))).collect();
@@ -1647,7 +1646,14 @@ impl<R: CanvasRenderer> UiSession<R> {
                 defaults.push((id, false));
             }
         }
-        (resolve_bar_entries(saved, &defaults), options, ring_ids)
+        let entries = resolve_bar_entries(saved, &defaults);
+        if let Some(defaults) = self.paint_setting_defaults() {
+            self.add_details(&defaults, options.iter_mut().filter_map(|option| match option {
+                ToolOption::Numeric(setting) if !panel_ids.contains(&setting.id) && entries.iter().any(|entry| entry.id == setting.id) => Some(setting),
+                _ => None,
+            }));
+        }
+        (entries, options, ring_ids)
     }
 
     pub(super) fn bind_typing_properties(&self, entries: &mut [SettingsBarEntry], phone: bool) {

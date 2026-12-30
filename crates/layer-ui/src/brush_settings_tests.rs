@@ -4204,11 +4204,18 @@ fn contact_restore_on_grainless_preset_preserves_values_and_defaults_corrupt_fie
 fn wet_edge_dims_while_a_brush_lays_no_paint_and_keeps_its_value() {
     let edge = |s: &UiSession<Recorder>| {
         let row = s.state.brush_settings.as_ref().unwrap().row("wet_edge").unwrap();
-        let in_panel = s.state.tool_settings.iter().find(|setting| setting.id == "wet_edge").unwrap();
+        let in_panel = s.state.tool_panel_settings().find(|setting| setting.id == "wet_edge").unwrap();
         assert_eq!(row.enabled, !in_panel.details.disabled);
         (row.enabled, row.setting.value)
     };
-    let mut tea = open_brush_settings(DefaultBrushPreset::TeaGouacheWash);
+    let shown_in_panel = |preset| {
+        let mut s = open_brush_settings(preset);
+        if !s.state.tool_panel_settings().any(|setting| setting.id == "wet_edge") {
+            s.dispatch(UiAction::BrushSettings { action: crate::BrushSettingsAction::ShowInToolPanel { setting: "wet_edge".into() } }).unwrap();
+        }
+        s
+    };
+    let mut tea = shown_in_panel(DefaultBrushPreset::TeaGouacheWash);
     assert_eq!(edge(&tea), (true, 0.4));
     for (transparency, enabled) in [(layer_core::WetTransparency::Smear, false), (layer_core::WetTransparency::Fill, true)] {
         tea.dispatch(UiAction::SetToolSetting { id: "wet_transparency".into(), value: f32::from(transparency as u8) }).unwrap();
@@ -4218,8 +4225,8 @@ fn wet_edge_dims_while_a_brush_lays_no_paint_and_keeps_its_value() {
         tea.dispatch(UiAction::SetToolSetting { id: "dilution".into(), value: dilution }).unwrap();
         assert_eq!(edge(&tea), (enabled, 0.4), "Dilution {dilution}");
     }
-    assert_eq!(edge(&open_brush_settings(DefaultBrushPreset::Paintbrush)), (true, 0.0));
-    assert!(!edge(&open_brush_settings(DefaultBrushPreset::TexturedSmear)).0);
+    assert_eq!(edge(&shown_in_panel(DefaultBrushPreset::Paintbrush)), (true, 0.0));
+    assert!(!edge(&shown_in_panel(DefaultBrushPreset::TexturedSmear)).0);
 }
 
 #[test]
@@ -6090,4 +6097,19 @@ fn a_type_change_keeps_unsaved_values_within_the_range_of_the_new_type() {
         }
     }
     assert!(limited.contains("grain_depth"), "{limited:?}");
+}
+
+#[test]
+fn a_pen_slider_only_the_editor_shows_keeps_its_name_and_value() {
+    let mut s = open_brush_settings(DefaultBrushPreset::GPen);
+    let all = UiChange { regions: crate::regions::ALL, ..Default::default() };
+    let shown = UiSnapshot::from_state(&s.state, all, 0).publish_session(&mut s, all, 0);
+    let view = shown.brush_settings.as_ref().unwrap();
+    let hidden = view.sections.iter().flat_map(|group| &group.rows).filter(|row| row.in_tool_panel == Some(false))
+        .flat_map(|row| &row.setting.details.dynamics).map(|dynamic| &dynamic.setting).collect::<Vec<_>>();
+    assert!(hidden.len() > 10);
+    for slider in hidden {
+        let found = shown.tool_setting(slider.id).unwrap_or_else(|| panic!("{}", slider.id));
+        assert_eq!((&found.label, found.value), (&slider.label, slider.value), "{}", slider.id);
+    }
 }

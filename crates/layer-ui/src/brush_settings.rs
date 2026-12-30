@@ -2489,6 +2489,10 @@ impl BrushSettingsView {
             _ => None,
         }))
     }
+    pub fn setting(&self, id: &str) -> Option<&ToolSetting> {
+        self.row(id).map(|row| &row.setting)
+            .or_else(|| self.rows().flat_map(|row| &row.setting.details.dynamics).map(|dynamic| &dynamic.setting).find(|setting| setting.id == id))
+    }
     fn rows(&self) -> impl Iterator<Item = &BrushSettingRow> { self.sections.iter().flat_map(|group| &group.rows) }
     pub fn choice(&self, id: &str) -> Option<&BrushSettingsChoice> {
         self.sections.iter().flat_map(|group| &group.choices).chain(self.rows().flat_map(|row| &row.pen).filter_map(|part| match part {

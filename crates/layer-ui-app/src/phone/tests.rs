@@ -14381,7 +14381,7 @@ fn a_long_pen_popover_scrolls_between_its_title_and_link_on_a_phone_held_sideway
 fn the_rows_of_a_long_pen_popover_follow_a_finger_and_the_keyboard() {
     for in_editor in [true, false] {
         let mut popover = LongPenPopover::open(in_editor);
-        let value = |h: &PhoneHarness, id| h.snap.brush.tool_settings.iter().flat_map(|setting| &setting.details.dynamics).find(|dynamic| dynamic.setting.id == id).unwrap().setting.value;
+        let value = |h: &PhoneHarness, id| h.snap.tool_setting(id).unwrap().value;
         let first = popover.amounts[0];
         let before = value(&popover.h, first);
 
@@ -14402,16 +14402,16 @@ fn the_rows_of_a_long_pen_popover_follow_a_finger_and_the_keyboard() {
 
         popover.h.wheel(PhoneHarness::center(dragged.popup), -900.0);
         let tab = ctk::KeyPress { keysym: ctk::text_edit::KEYSYM_TAB, utf8: String::new(), modifiers: ctk::KeyModifiers::default() };
-        let responses = popover.h.snap.brush.tool_settings.iter().find(|setting| setting.id == popover.setting).unwrap().details.dynamics.clone();
+        let responses = popover.amounts.iter().map(|id| popover.h.snap.tool_setting(id).unwrap().clone()).collect::<Vec<_>>();
         let slider_of = |tree: &accesskit::TreeUpdate, label: &str| tree.nodes.iter().find(|(_, node)| node.role() == accesskit::Role::Slider && node.label() == Some(label)).map(|(id, _)| *id);
-        let start = slider_of(&popover.h.host.build_accessibility_tree(), &responses[0].setting.label);
+        let start = slider_of(&popover.h.host.build_accessibility_tree(), &responses[0].label);
         popover.h.host.set_focused_a11y_node_keyboard(start);
         let mut focused = Vec::new();
         for _ in 0..2 * responses.len() {
             let tree = popover.h.host.build_accessibility_tree();
-            if let Some(row) = responses.iter().find(|row| popover.h.host.focused_a11y_node().is_some_and(|node| slider_of(&tree, &row.setting.label) == Some(node))) {
-                assert!(popover.parts().in_view(row.setting.id), "{} has the focus and is out of view", row.setting.id);
-                focused.push(row.setting.id);
+            if let Some(row) = responses.iter().find(|row| popover.h.host.focused_a11y_node().is_some_and(|node| slider_of(&tree, &row.label) == Some(node))) {
+                assert!(popover.parts().in_view(row.id), "{} has the focus and is out of view", row.id);
+                focused.push(row.id);
             }
             popover.h.now += 16 * MS;
             let out = popover.h.host.key_event(&tab, popover.h.now);
