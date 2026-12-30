@@ -923,6 +923,10 @@ struct DrawingTabStore<R: CanvasRenderer> {
     startup_replaceable: bool,
 }
 
+fn new_drawing_command(commands: &[layer_ui::CommandState]) -> Option<&layer_ui::CommandState> {
+    commands.iter().find(|command| command.id == layer_ui::CommandId::NewDocument)
+}
+
 impl<R: CanvasRenderer> DrawingTabStore<R> {
     fn new(session: &UiSession<R>) -> Self {
         let tabs = layer_ui::DocumentTabs::default();
@@ -968,11 +972,7 @@ impl<R: CanvasRenderer> DrawingTabStore<R> {
                 && old.location == file.location && old.unsaved_name == file.unsaved_name
                 && Arc::ptr_eq(&previous.settings.localization, &snap.settings.localization)
         });
-        let same_new_command = previous.is_some_and(|previous| {
-            let command = |snapshot: &UiSnapshot| snapshot.commands.iter().position(|c| c.id == layer_ui::CommandId::NewDocument);
-            command(previous).and_then(|index| previous.commands.get(index))
-                == command(snap).and_then(|index| snap.commands.get(index))
-        });
+        let same_new_command = previous.is_some_and(|previous| new_drawing_command(&previous.commands) == new_drawing_command(&snap.commands));
         if same_tabs && same_labels && same_new_command && snap.drawing_selector_menu.is_some() {
             let previous = previous.unwrap();
             if snap.document.tabs != previous.document.tabs {
@@ -984,9 +984,9 @@ impl<R: CanvasRenderer> DrawingTabStore<R> {
         if snap.document.tabs != tabs {
             Arc::make_mut(&mut snap.document).tabs = tabs;
         }
-        let menu = self.selector(session, &labels).context_menu();
-        if snap.drawing_selector_menu.as_deref() != Some(&menu) {
-            snap.drawing_selector_menu = Some(Arc::new(menu));
+        let menu = self.selector(session, &snap.commands, &labels).map(|selector| Arc::new(selector.context_menu()));
+        if snap.drawing_selector_menu != menu {
+            snap.drawing_selector_menu = menu;
         }
     }
 
@@ -1005,15 +1005,15 @@ impl<R: CanvasRenderer> DrawingTabStore<R> {
         }).collect()
     }
 
-    fn selector(&self, session: &UiSession<R>, labels: &[layer_ui::DocumentTabLabel]) -> layer_ui::DrawingSelector {
-        layer_ui::DrawingSelector::new(labels, self.selected(), &session.command(layer_ui::CommandId::NewDocument), session.localization())
-            .with_order_history(self.tabs.can_undo(), self.tabs.can_redo(), session.localization())
+    fn selector(&self, session: &UiSession<R>, commands: &[layer_ui::CommandState], labels: &[layer_ui::DocumentTabLabel]) -> Option<layer_ui::DrawingSelector> {
+        Some(layer_ui::DrawingSelector::new(labels, self.selected(), new_drawing_command(commands)?, session.localization())
+            .with_order_history(self.tabs.can_undo(), self.tabs.can_redo(), session.localization()))
     }
 
-    fn phone_menu(&self, session: &UiSession<R>) -> Option<layer_ui::PhoneMenuView> {
+    fn phone_menu(&self, session: &UiSession<R>, commands: &[layer_ui::CommandState]) -> Option<layer_ui::PhoneMenuView> {
         let menu = session.phone_menu().filter(|_| session.state().phone.menu)?;
         let labels: Vec<_> = self.drawings(session).into_iter().map(|(_, label)| label).collect();
-        Some(menu.view(&self.selector(session, &labels), session.state().platform, session.localization()))
+        Some(menu.view(&self.selector(session, commands, &labels)?, session.state().platform, session.localization()))
     }
 
     fn adopt_session(
@@ -1788,7 +1788,7 @@ impl OwnerRuntime {
         if snap.document.opening_tab.as_ref() != self.opening_tab() {
             Arc::make_mut(&mut snap.document).opening_tab = self.opening_tab().cloned();
         }
-        snap.phone_menu = self.drawing_tabs.phone_menu(&self.session).map(Arc::new);
+        snap.phone_menu = self.drawing_tabs.phone_menu(&self.session, &snap.commands).map(Arc::new);
         let menu = self.workspaces.as_ref().map(|workspace| &workspace.view.switcher_menu);
         if snap.workspace_switcher_menu.as_deref() != menu {
             snap.workspace_switcher_menu = menu.cloned().map(Arc::new);
@@ -14842,6 +14842,20 @@ mod tests {
         let blank = layer_ui::startup_drawing(None, &owner.runtime().localization, crate::test_memory_budget());
         owner.send(OwnerMsg::OpenProject(Box::new(blank), mpsc::channel().0));
         for _ in 0..8 { owner.turn(); }
+    }
+
+    #[test]
+    fn new_drawing_in_the_list_of_drawings_works_whenever_new_in_the_file_menu_does() {
+        let mut owner = ready_to_paint(super::fixture::OwnerFixture::with_storage_detached([1200, 800], None), layer_core::DefaultBrushPreset::Paintbrush);
+        let new = UiAction::Invoke { command: layer_ui::CommandId::NewDocument };
+        let works = |menu: Option<&layer_ui::ContextMenu>| menu.unwrap().sections.iter().flatten().find(|row| row.action.as_ref() == Some(&new)).unwrap().enabled;
+        let shown = |owner: &super::fixture::OwnerFixture| {
+            let snapshot = &owner.runtime().snapshot;
+            (snapshot.document.tabs[0].modified, works(snapshot.application_menu(layer_ui::ApplicationMenu::File)), works(snapshot.drawing_selector_menu.as_deref()))
+        };
+        assert_eq!(shown(&owner), (false, true, true));
+        pen_stroke(&mut owner, [200.0, 40.0, 800.0]);
+        assert_eq!(shown(&owner), (true, true, true), "unsaved, New in File, New drawing in the list of drawings");
     }
 
     #[test]
