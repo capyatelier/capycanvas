@@ -339,6 +339,32 @@ impl Cache {
         }
         drop(contact.exit.set(frame));
     }
+    pub(crate) fn release_ending_stamp_contact_inputs(
+        &mut self,
+        packet: FramePacket<'_>,
+        sources: &crate::scene::sources::DecodedTiles,
+        device: &crate::PipelineDevice,
+        queue: &wgpu::Queue,
+    ) {
+        let matches = self.gesture.as_ref().is_some_and(|contact| {
+            contact.stamp_stroke.is_some()
+                && !contact.submissions.iter().any(|submission| submission.pending() && !submission.submitted())
+                && packet.dab_batches.iter().any(|batch| {
+                    batch.kind == DabBatchKind::Persistent
+                        && batch.style.is_stamp()
+                        && batch.stroke_end
+                        && batch.stroke_id == contact.stroke
+                        && batch.target == contact.target
+                })
+        });
+        if !matches {
+            return;
+        }
+        self.exit_contact();
+        let contact = self.gesture.as_mut().unwrap();
+        let in_flight = contact.submissions.iter().any(|submission| submission.submitted() && submission.pending());
+        std::mem::take(&mut contact.inputs).release(sources, device, queue, in_flight);
+    }
     pub(crate) fn contact_stamps(&self,packet:FramePacket<'_>)->Option<Arc<PreviewStamps>> {
         let contact=self.gesture.as_ref()?;
         holdable(packet,contact.stroke,contact.target).then(||contact.stamps.clone())

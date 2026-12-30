@@ -227,6 +227,7 @@ impl PlacementSet {
     fn get(&self,id:&SourceTarget)->Option<&Arc<super::placement::Placement>> {self.overrides.get(id).or_else(||self.frame.get(id))}
     fn iter(&self)->impl Iterator<Item=(&SourceTarget,&Arc<super::placement::Placement>)> {self.overrides.iter().chain(self.frame.iter().filter(|(id,_)|!self.overrides.contains_key(id)))}
     fn len(&self)->usize {self.iter().count()}
+    fn is_empty(&self)->bool {self.frame.is_empty() && self.overrides.is_empty()}
     fn compatible(held:&super::placement::Placement,placement:&super::placement::Placement)->Result<(),GpuRasterError> {
         debug_assert!(held.matches(placement),"incompatible source placements");
         if held.matches(placement) {Ok(())}else {Err(GpuRasterError::Invariant("incompatible source placements"))}
@@ -879,10 +880,24 @@ impl AcceptedInputs {
         resolve(&self.leases,self.selection(address)?)
     }
     pub(crate) fn track(self,encoder:&mut crate::submission::CommandEncoder) {
+        if self.leases.is_empty() && self.decisions.0.is_empty() && self.placements.is_empty() {return;}
         Lease::track(self.leases,encoder);
         let placements=self.placements;
         let witnesses=resident_witnesses(self.decisions.0.into_values());
         encoder.hold((placements,witnesses));
+    }
+    pub(crate) fn release(self,sources:&DecodedTiles,device:&crate::PipelineDevice,queue:&wgpu::Queue,in_flight:bool) {
+        let Self {leases,placements,decisions,..}=self;
+        sources.consumed_leases(&leases);
+        if !in_flight {return;}
+        let pins=leases.into_iter().map(|lease|(lease.owner,lease._encoded)).collect::<Vec<_>>();
+        let witnesses=resident_witnesses(decisions.0.into_values());
+        if pins.is_empty() && witnesses.is_empty() && placements.is_empty() {return;}
+        let hold=sources.decoded.heap().retire();
+        device.on_queue_done(queue,move|| {
+            drop((pins,placements,witnesses));
+            drop(hold);
+        });
     }
     #[expect(clippy::too_many_arguments,reason="A contact refresh names its scene, target, planes, tiles and the brush's persistent writes")]
     pub(in crate::scene) fn refresh_contact(&mut self,r:&WgpuRasterizer,scene:SceneView<'_>,target:SourceTarget,planes:&[RasterPlane],tiles:std::collections::BTreeSet<[u32;2]>,
@@ -1557,6 +1572,27 @@ impl DecodedTiles {
     pub(crate) fn consumed<'a>(&self,views:impl Iterator<Item=&'a wgpu::TextureView>) {
         for view in views {
             if let Some(index)=self.views.get(view) {self.slots[*index].lease.release_demand();}
+        }
+    }
+    pub(crate) fn consumed_leases(&self,leases:&[Lease]) {
+        let mut promoted=crate::IdSet::default();
+        for lease in leases {
+            let mut missed=false;
+            if let Some(read)=lease.read.as_ref() {
+                for view in read.assembly.iter().flat_map(|assembly|assembly.sources()).chain([&read.tile.view]) {
+                    if let Some(&index)=self.views.get(view) {self.slots[index].lease.release_demand();}
+                    else {missed=true;}
+                }
+            }
+            if missed {promoted.insert(lease.id());}
+        }
+        if !promoted.is_empty() {
+            for slot in &self.slots {
+                if let Some(pin)=slot.pin.lock().unwrap().upgrade()
+                    && promoted.contains(&(Arc::as_ptr(&pin) as *const () as usize)) {
+                    slot.lease.release_demand();
+                }
+            }
         }
     }
     #[cfg(test)]

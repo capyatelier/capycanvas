@@ -4988,6 +4988,9 @@ impl WgpuRasterizer {
         let installed = preview.map(|preview| self.transform_preview.replace(preview.clone()));
         self.wet_plan = self.plan_wet(packet, settling);
         self.register_tiled_sources(packet.scene);
+        if let Some(display) = self.scale_display.as_mut() {
+            display.release_ending_stamp_contact_inputs(packet, &self.source_tiles.borrow(), &self.device, &self.queue);
+        }
         self.begin_frame_memory(packet);
         if self.bake_preflight.as_ref().is_some_and(|state|!state.matches(packet,self.document_color())) {self.bake_preflight=None;}
         if self.fill_edges_preflight.as_ref().is_some_and(|state|!state.matches(packet,self.document_color())) {self.fill_edges_preflight=None;}

@@ -3538,3 +3538,128 @@ fn a_filter_makes_no_pictures_before_its_input_loads_and_frees_the_ones_it_repla
     last.gate.release();
     crate::test_support::submit_settled(&mut r,FramePacket {time_seconds:1.,..frame});
 }
+
+#[test]
+fn ending_stamp_contact_releases_exclusive_photo_slots_before_restore_completes() {
+    let extent=[4096,2048];
+    let (mut doc,below)=over_a_photo(extent);
+    doc.working.occurrence=Some(below);
+    doc.working.target=doc.scene().source_target(below);
+    let target=doc.active_target().unwrap();
+    let base=doc.scene().paint_base(target).unwrap();
+    let photo=base.image.storage().clone();
+    let style=crate::layer_tests::preset_style(DefaultBrushPreset::Paintbrush);
+    assert!(style.is_stamp());
+    let mut frame=packet(doc.scene(),extent);frame.composite_all=false;frame.view=view_at(extent,4);
+    let sweep=[[1200.,640.],[2300.,640.],[3400.,640.],[1200.,1400.],[2300.,1400.],[3400.,1400.]];
+    let wide_dab=|[x,y]:[f32;2]|layer_render::Dab {radii:[520.;2],..material_dab(x,y,&style)};
+    let batch_for=|dab:&layer_render::Dab,start:bool,end:bool|layer_render::DabBatch {
+        stroke_id:layer_core::StrokeId(1),stroke_start:start,stroke_end:end,
+        ..dab_batch(target,style.clone(),dab.bounds())
+    };
+    let end_dab=material_dab(64.,64.,&style);
+    let end_batch=batch_for(&end_dab,false,true);
+    let end_packet=FramePacket {dabs:std::slice::from_ref(&end_dab),dab_batches:std::slice::from_ref(&end_batch),time_seconds:0.08,..frame};
+
+    let mut twin=renderer(&doc);
+    crate::test_support::submit_settled(&mut twin,frame);
+    for (step,at) in sweep.into_iter().enumerate() {
+        let dab=wide_dab(at);let batch=batch_for(&dab,step==0,false);
+        crate::test_support::submit_ready(&mut twin,FramePacket {dabs:std::slice::from_ref(&dab),dab_batches:std::slice::from_ref(&batch),time_seconds:0.01*(step+1) as f32,..frame}).unwrap();
+    }
+    crate::test_support::submit_ready(&mut twin,end_packet).unwrap();
+    crate::test_support::submit_settled(&mut twin,FramePacket {time_seconds:1.,..frame});
+    let expected=display_pixels(&twin);
+
+    let mut r=renderer(&doc);
+    crate::test_support::submit_settled(&mut r,frame);
+    let plan=r.scale_display.as_ref().unwrap().plan;
+    let mut contact=None;
+    for (step,at) in sweep.into_iter().enumerate() {
+        let dab=wide_dab(at);let batch=batch_for(&dab,step==0,false);
+        crate::test_support::submit_ready(&mut r,FramePacket {dabs:std::slice::from_ref(&dab),dab_batches:std::slice::from_ref(&batch),time_seconds:0.01*(step+1) as f32,..frame}).unwrap();
+        let id=r.scale_display.as_ref().unwrap().contact_id();
+        if step==0 {assert!(id.is_some());contact=id;}
+        assert_eq!(id,contact,"step {step} stays in one stamp contact");
+    }
+    crate::test_support::evict_sources(&mut r);
+    let shared_tile=[4,2];
+    let exclusive_tile=[13,5];
+    assert!(!r.source_tiles.borrow().holds_base(base,[0,0]));
+    assert!(r.source_tiles.borrow().holds_base(base,shared_tile));
+    assert!(r.source_tiles.borrow().holds_base(base,exclusive_tile));
+    let before_arrays=r.source_tiles.borrow().live_arrays();
+    assert!(before_arrays>=2,"contact must pin photo tiles across multiple arrays: {before_arrays}");
+    let shared_view=r.source_tiles.borrow().prepared_view(&photo,shared_tile).unwrap().clone();
+    let shared_lease=r.source_tiles.borrow().lease(&shared_view).unwrap();
+    let mut shared_reader=submission::CommandEncoder::new(&r.device,&Default::default());
+    crate::scene::sources::Lease::track(vec![shared_lease],&mut shared_reader);
+    let shown_before=display_pixels(&r);
+    let visible_before:Vec<_>=pages::coordinates(plan.bounds,plan.level).map(|c|shows_cell(&r,c)).collect();
+
+    let mut gated=(*photo).clone();
+    gated.tiles.retain(|coordinate,_|*coordinate==[0,0]);
+    let store=crate::test_support::GatedStore::new(&layer_core::raster_storage::RetainedTiles::from_sources([&gated]),false);
+    r.device.source_samples.trim_to(0);
+    assert!(!r.raster_dependencies_ready(end_packet,None),"restore must wait on the gated tile");
+    assert!(r.restore_preflight.is_some() && !r.stamp.merge_pending());
+    crate::test_support::complete(&r);
+    crate::test_support::evict_sources(&mut r);
+    assert!(!r.source_tiles.borrow().holds_base(base,exclusive_tile),"exclusive contact photo slot must be reusable before merge");
+    assert!(r.source_tiles.borrow().live_arrays()<before_arrays,"fewer photo arrays must survive pressure: {} vs {before_arrays}",r.source_tiles.borrow().live_arrays());
+    assert!(r.source_tiles.borrow().holds_base(base,shared_tile),"shared photo slot must survive pressure");
+    let validation=r.device.push_error_scope(wgpu::ErrorFilter::Validation);
+    shared_reader.submit(&r.queue);
+    crate::test_support::complete(&r);
+    assert!(pollster::block_on(validation.pop()).is_none(),"shared reader submission must remain valid");
+    assert_eq!(display_pixels(&r),shown_before);
+    r.test.discard_frame=true;
+    crate::test_support::submit_ready(&mut r,FramePacket {dabs:&[],dab_batches:&[],time_seconds:0.1,..frame}).unwrap();
+    assert!(!r.test.discard_frame);
+    assert_eq!(display_pixels(&r),shown_before);
+    assert_eq!(pages::coordinates(plan.bounds,plan.level).map(|c|shows_cell(&r,c)).collect::<Vec<_>>(),visible_before);
+
+    store.gate.release();
+    crate::test_support::submit_ready(&mut r,end_packet).unwrap();
+    crate::test_support::submit_settled(&mut r,FramePacket {time_seconds:1.,..frame});
+    let error=max_error(&display_pixels(&r),&expected);
+    assert!(error<1e-4,"finished stamp stroke must match twin renderer: {error}");
+}
+
+#[test]
+fn ending_gpen_contact_keeps_its_contact_pins_while_restore_waits() {
+    let extent=[4096,2048];
+    let (mut doc,below)=over_a_photo(extent);
+    doc.working.occurrence=Some(below);
+    doc.working.target=doc.scene().source_target(below);
+    let target=doc.active_target().unwrap();
+    let base=doc.scene().paint_base(target).unwrap();
+    let photo=base.image.storage().clone();
+    let mut frame=packet(doc.scene(),extent);frame.composite_all=false;frame.view=view_at(extent,4);
+    let mut r=renderer(&doc);
+    crate::test_support::submit_settled(&mut r,frame);
+    let plan=r.scale_display.as_ref().unwrap().plan;
+    let cell=pages::bounds([1,0],plan.level,plan.extent);
+    r.scale_display.as_ref().unwrap().pages.lock().unwrap().discard_source_chunks(target,plan.level as u32,cell);
+    let dab0=stroke_dab(1600.,900.);
+    let batch0=stroke_batch(target,&dab0,true,false);
+    submit_decoded(&mut r,FramePacket {dabs:std::slice::from_ref(&dab0),dab_batches:std::slice::from_ref(&batch0),time_seconds:0.01,..frame});
+    let dab1=stroke_dab(1620.,900.);
+    let batch1=stroke_batch(target,&dab1,false,false);
+    submit_decoded(&mut r,FramePacket {dabs:std::slice::from_ref(&dab1),dab_batches:std::slice::from_ref(&batch1),time_seconds:0.02,..frame});
+    assert!(r.scale_display.as_ref().unwrap().contact_id().is_some());
+    crate::test_support::evict_sources(&mut r);
+    assert!(!r.source_tiles.borrow().holds_base(base,[0,0]));
+    assert!(r.source_tiles.borrow().holds_base(base,[4,0]));
+
+    let mut gated=(*photo).clone();
+    gated.tiles.retain(|coordinate,_|*coordinate==[0,0]);
+    let _store=crate::test_support::GatedStore::new(&layer_core::raster_storage::RetainedTiles::from_sources([&gated]),false);
+    r.device.source_samples.trim_to(0);
+    let end_dab=stroke_dab(64.,64.);
+    let end_batch=stroke_batch(target,&end_dab,false,true);
+    let end_packet=FramePacket {dabs:std::slice::from_ref(&end_dab),dab_batches:std::slice::from_ref(&end_batch),time_seconds:0.02,..frame};
+    assert!(!r.raster_dependencies_ready(end_packet,None));
+    crate::test_support::evict_sources(&mut r);
+    assert!(r.source_tiles.borrow().holds_base(base,[4,0]),"G-Pen contact must keep its path while restore waits");
+}

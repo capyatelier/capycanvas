@@ -1837,3 +1837,41 @@ fn a_refused_source_upload_waits_for_released_room_within_the_upload_limit() {
     woken.recv_timeout(std::time::Duration::from_secs(5)).expect("released upload room wakes the refused upload");
     assert!(r.reserve_upload(crate::residency::Class::Visible,NORMALIZED_PAGE_BYTES).is_some(),"the woken upload fits");
 }
+
+#[test]
+fn released_accepted_inputs_drop_when_complete_and_defer_when_in_flight() {
+    let mut r=crate::memory::memory_tests::renderer(Default::default(),layer_core::DeviceMemoryFacts {budget_bytes:Some(1<<30),..Default::default()}).unwrap();
+    let source=scan_source(4,0);
+    let acquire=|r:&mut WgpuRasterizer,tiles:&[[u32;2]]| {
+        let mut inputs=Inputs::default();
+        for &coordinate in tiles {inputs.image_for(&source,coordinate,r.document_color().space,SourceUse::Native);}
+        inputs.acquire(r,crate::residency::Class::Visible).unwrap()
+    };
+    let held=acquire(&mut r,&[[0,0],[1,0]]);
+    let shared_view=r.source_tiles.borrow().keyed(&Key::Image(Arc::downgrade(&source),[1,0])).unwrap().view.clone();
+    let shared_lease=r.source_tiles.borrow().lease(&shared_view).unwrap();
+    let before=crate::test_support::PassCounts::snapshot();
+    held.release(&r.source_tiles.borrow(),&r.device,&r.queue,false);
+    assert_eq!(crate::test_support::PassCounts::snapshot().delta(before).completion_callbacks,0);
+    assert_eq!(r.scene_tiers.display.heap().evict(u64::MAX,crate::residency::Class::Visible),page_bytes(wgpu::TextureFormat::Rgba8Unorm));
+    assert!(r.source_tiles.borrow_mut().retire_evicted()>0);
+    assert!(r.source_tiles.borrow().keyed(&Key::Image(Arc::downgrade(&source),[0,0])).is_none());
+    assert!(r.source_tiles.borrow().keyed(&Key::Image(Arc::downgrade(&source),[1,0])).is_some());
+    drop(shared_lease);
+    crate::test_support::evict_sources(&mut r);
+    assert!(r.scene_tiers.display.heap().retiring().is_none());
+
+    let in_flight=acquire(&mut r,&[[2,0],[3,0]]);
+    let promoted_tile=r.source_tiles.borrow().keyed(&Key::Image(Arc::downgrade(&source),[3,0])).map(|slot|RawTile {texture:slot.layer.texture(),view:slot.view.clone()}).unwrap();
+    let _=r.source_tiles.borrow_mut().promote(&r,promoted_tile).unwrap();
+    let before=crate::test_support::PassCounts::snapshot();
+    in_flight.release(&r.source_tiles.borrow(),&r.device,&r.queue,true);
+    assert_eq!(crate::test_support::PassCounts::snapshot().delta(before).completion_callbacks,1);
+    crate::test_support::complete(&r);
+    r.device.retirement_handle().flush().unwrap();
+    assert!(r.scene_tiers.display.heap().retiring().is_none());
+    assert!(r.scene_tiers.display.heap().evict(u64::MAX,crate::residency::Class::Visible)>=page_bytes(wgpu::TextureFormat::Rgba8Unorm)+NORMALIZED_PAGE_BYTES);
+    assert!(r.source_tiles.borrow_mut().retire_evicted()>0);
+    assert!(r.source_tiles.borrow().keyed(&Key::Image(Arc::downgrade(&source),[2,0])).is_none());
+    assert!(r.source_tiles.borrow().keyed(&Key::Image(Arc::downgrade(&source),[3,0])).is_none());
+}
