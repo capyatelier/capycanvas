@@ -1287,7 +1287,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                 };
                 if self.fixed_settings_presented() && self.finger_object_tool() == LayerCanvasTool::Move {
                     let snapping = ContextMenuItem { label: self.localization().text(MessageId::TOOLBAR_SNAP_OBJECTS).to_string(), ..item(&CommandId::TransformSnapping) };
-                    sections.push(vec![item(&CommandId::MoveLeaveCopy), snapping]);
+                    sections.push(vec![item(&CommandId::MoveLeaveCopy), snapping, item(&CommandId::ObjectAllLayers)]);
                 }
                 if self.fixed_settings_presented() {
                     let perspective: Vec<_> = [self.perspective_directions(), ruler_tool.then(|| self.perspective_edge_sets()).flatten()].into_iter().flatten().filter_map(submenu).collect();
@@ -1385,7 +1385,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                 }
                 if self.fixed_settings_presented() {
                     sections.push(
-                        [CommandId::MoveLeaveCopy, CommandId::TransformSnapping]
+                        [CommandId::MoveLeaveCopy, CommandId::TransformSnapping, CommandId::ObjectAllLayers]
                             .iter()
                             .chain((!self.only_texts_selected()).then_some(&CommandId::ScaleOutlineWidths))
                             .map(item)

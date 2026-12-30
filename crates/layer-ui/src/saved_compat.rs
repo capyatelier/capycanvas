@@ -547,6 +547,7 @@ fn complete_settings()->Settings {
     value["drawing_hand"]="left".into();
     value["fonts"]=json!({"favorites":[{"font":"comic-neue","like":"Comic Sans MS"}],"recent":[{"font":"bangers"}],"groups":{"bangers":crate::fonts::FontGroup::Comic}});
     value["ignore_fingers_on_controls"]=true.into();
+    value["object_current_layer_only"]=true.into();
     let quick_menu = crate::QuickMenu {
         id: crate::STARTER_QUICK_MENU_ID,
         tabs: vec![

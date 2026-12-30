@@ -201,6 +201,8 @@ pub struct Settings {
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub keep_outline_widths: bool,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub object_current_layer_only: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub gallery_sidebar_hidden: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub gallery_sidebar_width: Option<f32>,
@@ -362,6 +364,7 @@ impl Default for Settings {
             eraser_end: EraserEnd::default(),
             vector_eraser: VectorEraser::default(),
             keep_outline_widths: false,
+            object_current_layer_only: false,
             gallery_sidebar_hidden: false,
             gallery_sidebar_width: None,
             gallery_added_folders: Vec::new(),

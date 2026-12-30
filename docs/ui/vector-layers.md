@@ -259,7 +259,12 @@ With **Object** on a vector layer, whether or not pixels are selected:
 
 - Hovering a pickable path with a mouse or pen highlights it. Pressing a path
   selects the front-most visible, unlocked path under the pen within 6 screen
-  pixels and drags it. Dragging any selected path drags the whole selection;
+  pixels and drags it; with **Select on all layers** on (default, saved with
+  the preferences), pressing or hovering on another visible, unlocked layer's
+  shape, text, balloon or image picks and drags it when the current layer has
+  no hit, while a paint layer, group, mask or pixel selection keeps dragging
+  and picks on a tap. Turning **Select on all layers** off keeps picking on the
+  current layer. Dragging any selected path drags the whole selection;
   tapping a path inside a multi-selection without dragging narrows the selection
   to that path alone. Shift adds a path to the selection or removes it.
 - Pressing empty canvas and dragging draws a marquee that selects the paths it

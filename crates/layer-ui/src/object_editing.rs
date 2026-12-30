@@ -153,7 +153,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         self.selected_frame().map_or_else(Vec::new, |frame| frame.handles(f64::from(self.ruler_reach())).into_iter()
             .map(|(_, [x, y])| map(Point { x: x as f32, y: y as f32 })).collect())
     }
-    fn object_hit(&self, point: [f64; 2]) -> Option<ObjectHandle> {
+    pub(super) fn object_hit(&self, point: [f64; 2]) -> Option<ObjectHandle> {
         let frame = self.session_frame()?;
         frame.hit(point, f64::from(self.ruler_reach()))
             .or_else(|| self.selected_objects().iter().any(|h| self.engine.document().object_contains(*h, point)).then_some(ObjectHandle::Move))
@@ -169,11 +169,20 @@ impl<R: CanvasRenderer> UiSession<R> {
     }
 
     pub(super) fn object_hit_snapshot(&self) -> Option<super::canvas_hits::ObjectHit> {
-        if !self.object_picking_enabled() { return None; }
-        let (doc, frame) = (self.engine.document(), self.session_frame());
+        let tool = self.finger_object_tool();
+        let transform_pick = tool == LayerCanvasTool::Transform && self.object_picking_enabled();
+        let move_pick = tool == LayerCanvasTool::Move && (self.object_picking_enabled() || self.object_move_picks_on_down(layer_engine::ToolKind::Finger));
+        if !transform_pick && !move_pick { return None; }
+        let (doc, frame) = (self.engine.document(), self.object_target().and_then(|_| self.session_frame()));
         let mut handles: BTreeSet<_> = if frame.is_some() { self.selected_objects() } else { BTreeSet::new() };
         if self.finger.object.is_none() {
-            handles.extend(doc.scene().order().iter().copied().filter(|&l| doc.layer_is_visible(l) && !doc.is_locked(l)).filter_map(|l| doc.scene().object_handle(l)));
+            if transform_pick || self.object_picks_all_layers() {
+                handles.extend(doc.scene().order().iter().copied().filter(|&l| doc.layer_is_visible(l) && !doc.is_locked(l)).filter_map(|l| doc.scene().object_handle(l)));
+            } else if let Some(layer) = doc.working.occurrence.filter(|&l| doc.layer_is_visible(l) && !doc.is_locked(l))
+                && let Some(h) = doc.scene().object_handle(layer)
+            {
+                handles.insert(h);
+            }
         }
         let boxes: Vec<_> = handles.into_iter().filter_map(|h| Some((doc.object_document_affine(h)?.inverse()?, doc.scene().object(h)?.image.extent.map(f64::from)))).collect();
         (frame.is_some() || !boxes.is_empty()).then_some((frame, f64::from(self.ruler_reach()), boxes))
@@ -192,7 +201,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         let point = self.pointer64([event.surface_position.x, event.surface_position.y]);
         if event.phase != PenPhase::Cancel && !point.iter().all(|v| v.is_finite()) { return Err("Invalid canvas point".into()); }
         match event.phase {
-            PenPhase::Down => self.begin_object_gesture(point)?,
+            PenPhase::Down => self.begin_object_gesture(point, None)?,
             PenPhase::Move => self.update_object_gesture(point)?,
             PenPhase::Up => { self.update_object_gesture(point)?; self.finish_object_gesture(true)?; }
             PenPhase::Cancel => { self.finish_object_gesture(false)?; }
@@ -205,17 +214,27 @@ impl<R: CanvasRenderer> UiSession<R> {
         let doc = self.engine.document();
         doc.selected_objects().into_iter().filter_map(|h| doc.scene().object_owner(h)).find_map(|owner| doc.position_lock_holder(owner))
     }
-    fn begin_object_gesture(&mut self, point: [f64; 2]) -> Result<(), String> {
+    pub(super) fn begin_object_gesture(&mut self, point: [f64; 2], explicit: Option<(OccurrenceHandle, ImageObjectHandle)>) -> Result<(), String> {
         self.require_document_idle_except_placement()?;
         let modifiers = self.interaction.modifiers;
+        let picked = explicit.or_else(|| {
+            if self.finger_object_tool() == LayerCanvasTool::Transform {
+                self.engine.document().pick_image_object(point)
+            } else if let Some(super::vector_moves::CanvasObjectPick::Image { layer, object }) = self.pick_canvas_object(point, 0.0, self.object_picks_all_layers()) {
+                Some((layer, object))
+            } else {
+                None
+            }
+        });
         let doc = self.engine.document();
-        let Some(active) = doc.working.occurrence.or_else(|| doc.pick_image_object(point).map(|(layer, _)| layer)) else { return Ok(()); };
+        let active_opt = doc.working.occurrence;
+        let Some(active) = active_opt.or_else(|| picked.map(|(layer, _)| layer)) else { return Ok(()); };
         let selected = doc.selected_objects();
         let hit = self.object_hit(point);
         let (handle, layer, objects) = match hit {
             _ if self.objects.placing() => (hit.unwrap_or(ObjectHandle::Pivot), active, selected.clone()),
             Some(handle) if handle != ObjectHandle::Move || !modifiers.shift => (handle, active, selected.clone()),
-            _ if modifiers.shift => match doc.pick_image_object(point) {
+            _ if modifiers.shift => match picked {
                 Some((layer, object)) => {
                     let mut objects = selected.clone();
                     if !objects.remove(&object) { objects.insert(object); }
@@ -223,13 +242,13 @@ impl<R: CanvasRenderer> UiSession<R> {
                 }
                 None => (ObjectHandle::Pivot, active, selected.clone()),
             },
-            _ => match doc.pick_image_object(point) {
-                Some((layer, object)) if layer == active && selected.contains(&object) => (ObjectHandle::Move, layer, selected.clone()),
+            _ => match picked {
+                Some((layer, object)) if active_opt == Some(layer) && selected.contains(&object) => (ObjectHandle::Move, layer, selected.clone()),
                 Some((layer, object)) => (ObjectHandle::Move, layer, BTreeSet::from([object])),
                 None => (ObjectHandle::Pivot, active, BTreeSet::new()),
             },
         };
-        let setup = if layer != active || objects != selected {
+        let setup = if active_opt != Some(layer) || objects != selected || doc.working.target.is_some() || doc.working.inspect_mask.is_some() {
             let edit = self.object_selection_edit(layer, objects.clone());
             let inverse = self.engine.document().clone().apply(edit.clone()).map_err(error)?;
             self.engine.preview_edit(edit.clone()).map_err(error)?;
@@ -240,6 +259,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             let pivot = hit == Some(ObjectHandle::Pivot) && setup.is_none() && frame.is_some();
             self.objects.gesture = Some(Gesture { handle: ObjectHandle::Pivot, nudge: None, press: point, setup, copy: false,
                 start: Vec::new(), frame: frame.unwrap_or(Frame { unit: Affine64::default(), pivot: point, corners: None }), delta: Affine64::default(), snapping: None, moved: false, pivot });
+            self.layer_interaction.changed = true;
             return Ok(());
         }
         let doc = self.engine.document();
@@ -248,6 +268,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         let copy = handle == ObjectHandle::Move && self.move_leaves_copy() && !self.objects.placing();
         self.objects.gesture = Some(Gesture { handle, nudge: None, press: point, setup, copy, start,
             frame: frame.unwrap(), delta: Affine64::default(), snapping, moved: false, pivot: false });
+        self.layer_interaction.changed = true;
         Ok(())
     }
     fn gesture_delta(&mut self, point: [f64; 2]) -> Option<Affine64> {

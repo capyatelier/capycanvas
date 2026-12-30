@@ -628,7 +628,7 @@ fn flatten_for_hit(geo: &PathGeometry, rule: FillRule) -> Vec<Ring> {
     normalize_shape(&flat.rings, flat.rule)
 }
 
-fn balloon_body_containing_local(path: &PathItem, local: [f64; 2]) -> Option<u64> {
+pub(super) fn balloon_body_containing_local(path: &PathItem, local: [f64; 2]) -> Option<u64> {
     for body in path.balloon.as_ref()?.bodies.iter().rev() {
         let [x, y, w, h] = body.frame;
         let raw = match &body.kind { BalloonBodyKind::Drawn { geometry, .. } => geometry.hull(), _ => [x, y, x + w, y + h] };
@@ -1069,10 +1069,10 @@ impl<R: CanvasRenderer> UiSession<R> {
     ) -> Option<(OccurrenceHandle, ItemId, u64, Affine64)> {
         let (doc, scene) = (self.engine.document(), self.engine.document().scene());
         for layer in layers {
-            let Some(object) = scene.vector_layer(layer).filter(|_| scene.visible(layer) && !doc.is_locked(layer)) else { continue };
+            let Some(object) = scene.vector_layer(layer).filter(|_| doc.layer_is_visible(layer) && !doc.is_locked(layer)) else { continue };
             let [ox, oy] = scene.occurrence_offset64(layer);
             let query = object.inverse_transform().map_bounds([point[0] - ox - reach, point[1] - oy - reach, point[0] - ox + reach, point[1] - oy + reach]);
-            for pos in self.vector_moves.index.borrow_mut().near(object, query) {
+            for pos in self.with_vector_index(layer, |idx| idx.near(object, query)) {
                 let Some(Record::Path(path)) = object.record(pos) else { continue };
                 if !accepts(path) { continue; }
                 let Some(to_canvas) = object.outer_placement(path.id).map(|m| translation([ox, oy]).compose(m)) else { continue };
@@ -1090,6 +1090,11 @@ impl<R: CanvasRenderer> UiSession<R> {
             }
         }
         None
+    }
+
+    pub(super) fn balloon_body_in_layer(&self, layer: OccurrenceHandle, point: [f64; 2]) -> Option<(ItemId, u64)> {
+        self.shape_under([layer], point, 0.0, |p| !p.hidden && !p.locked && p.balloon.is_some())
+            .map(|(_, id, k, _)| (id, k))
     }
 
     pub(super) fn balloon_body_under(&self, point: [f64; 2]) -> Option<(OccurrenceHandle, ItemId, u64)> {

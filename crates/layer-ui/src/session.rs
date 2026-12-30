@@ -4009,6 +4009,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             || (id == CommandId::SelectionFromCenter && self.selection_tools.options.from_center)
             || (id == CommandId::FigureSquare && self.figure_options.square)
             || (id == CommandId::MoveLeaveCopy && self.operation.leave_copy)
+            || (id == CommandId::ObjectAllLayers && !self.state.settings.object_current_layer_only)
             || tool_settings::color_mixing(id).is_some_and(|space| {
                 let brush = self.engine.configured_brush();
                 tool_settings::color_mixing_available_for(self.state.brush.base, brush) && brush.wet_mix.mix_space == space
@@ -8269,6 +8270,11 @@ impl<R: CanvasRenderer> UiSession<R> {
                 self.refresh_tools();
                 Ok((BRUSH | COMMANDS, true))
             }
+            CommandId::ObjectAllLayers => {
+                self.state.settings.object_current_layer_only ^= true;
+                self.refresh_tools();
+                Ok((SETTINGS | BRUSH | COMMANDS, true))
+            }
             CommandId::SelectionFixedRatio | CommandId::SelectionFixedSize | CommandId::SelectionFromCenter => {
                 let options = &mut self.selection_tools.options;
                 if command == CommandId::SelectionFromCenter { options.from_center = !options.from_center; }
@@ -9135,6 +9141,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                     C::SmoothRegionEdges => reg.refinement.smooth_edges, C::StopAtColors => reg.stop_at_colors,
                     C::ShowRulers => rlr.visible, C::SnapRulers => rlr.snapping,
                     C::MoveLeaveCopy => op.leave_copy, C::TransformSnapping => op.snapping,
+                    C::ObjectAllLayers => true,
                     C::FigureSquare => figures::FigureOptions::default().square,
                     C::TransformUniform => op.aspect, C::TransformPerspective => operation::Operation::DEFAULT_PERSPECTIVE,
                     C::CenterZoomClicks => zm.center_clicked_point, C::SelectionAntialias => sel.antialias,
@@ -9648,6 +9655,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                 .then_some(CommandId::MoveLeaveCopy)
                 .into_iter()
                 .chain(moving.then_some(CommandId::TransformSnapping))
+                .chain(moving.then_some(CommandId::ObjectAllLayers))
                 .chain((guides || brush_guides_menu.is_some()).then_some(CommandId::SnapRulers))
                 .chain(guides.then_some(CommandId::ShowRulers))
                 .chain(guide.map(|_| CommandId::PauseRuler))

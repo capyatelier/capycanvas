@@ -36,8 +36,11 @@ visibility, locks, masks, opacity, blending, filters and context menus.
 
 - Move and Scale–Rotate transform selected Object layers without resampling the
   source. Each source retains its own layer and ancestor offsets.
-- Canvas picking selects the frontmost visible, unlocked Object layer under the
-  pointer. Shift-click extends or reduces the ordinary layer selection across
+- Canvas picking prefers the selected frame and handles, then the current
+  layer, then the topmost visible, unlocked object (image, shape, text or
+  balloon) across layers while **Select on all layers** is on (default, saved
+  with preferences); turning it off limits Move picking to the current layer.
+  Shift-click extends or reduces the ordinary image layer selection across
   layers. Existing transform handles take precedence over picking.
 - Dragging moves, scales or rotates about the pivot. Each gesture is one undo
   step; Escape cancels it. Alt or Leave Copy duplicates the selected layers at

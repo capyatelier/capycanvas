@@ -888,6 +888,7 @@ command_ids! {
     CropFitContent,
     TransformLanczos,
     MoveLeaveCopy,
+    ObjectAllLayers,
     Copy,
     Cut,
     CopyMerged,
@@ -988,6 +989,7 @@ impl CommandId {
                 | Self::EditLastStroke
                 | Self::LayerMaskEnabled
                 | Self::MoveLeaveCopy
+                | Self::ObjectAllLayers
                 | Self::BlendPerceptual
                 | Self::BlendLinear
                 | Self::PreviewSdr
@@ -1263,6 +1265,7 @@ impl CommandId {
             Self::CropFitContent => "fit-content",
             Self::TransformLanczos => "lanczos",
             Self::MoveLeaveCopy => "leave-copy",
+            Self::ObjectAllLayers => "layers",
             Self::Copy => "copy",
             Self::Cut => "cut",
             Self::CopyMerged => "copy-merged",
@@ -1648,6 +1651,7 @@ impl CommandId {
             Self::CropFitContent => MessageId::COMMAND_CROP_FIT_CONTENT,
             Self::TransformLanczos => MessageId::COMMAND_TRANSFORM_LANCZOS,
             Self::MoveLeaveCopy => MessageId::COMMAND_MOVE_LEAVE_COPY,
+            Self::ObjectAllLayers => MessageId::COMMAND_OBJECT_ALL_LAYERS,
             Self::Copy => MessageId::COMMAND_COPY,
             Self::Cut => MessageId::COMMAND_CUT,
             Self::CopyMerged => MessageId::COMMAND_COPY_MERGED,

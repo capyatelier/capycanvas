@@ -442,6 +442,8 @@ command-crop-fit-content = Sesuaikan Pangkas dengan Isi
 command-transform-lanczos = Lanczos
 
 command-move-leave-copy = Tinggalkan Salinan
+command-object-all-layers = Pilih di semua lapisan
+commands-help-object-all-layers = Pilih objek di lapisan mana pun yang terlihat; jika mati, hanya di lapisan saat ini
 
 command-copy = Salin
 

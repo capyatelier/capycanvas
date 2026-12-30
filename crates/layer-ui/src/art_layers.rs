@@ -2298,8 +2298,63 @@ impl<R: CanvasRenderer> UiSession<R> {
         }
         Ok(sections)
     }
+    pub(super) fn object_move_picks_on_down(&self, tool: layer_engine::ToolKind) -> bool {
+        let doc = self.engine.document();
+        if self.finger_object_tool() != LayerCanvasTool::Move || self.operation.active()
+            || self.objects.placing() || self.objects.layer_move || self.selection_masks.target().is_some()
+            || (doc.working.selection.is_some() && self.finger.object.is_none())
+            || matches!(doc.working.target, Some(SourceTarget::Coverage(_)))
+            || self.choosing_text_path() || self.choosing_balloon_target()
+        { return false; }
+        if tool == layer_engine::ToolKind::Finger && !self.finger_drawing() { return true; }
+        let scene = doc.scene();
+        doc.working.occurrence.is_none_or(|layer| {
+            if scene.vector_layer(layer).is_some() { doc.layer_roots(self.selected_layers()).len() <= 1 }
+            else { scene.object_layer(layer).is_some() && doc.working.layer_selection.iter().all(|h| scene.object_layer(*h).is_some()) }
+        })
+    }
+
+    pub(super) fn object_selected_wins(&self, point: [f64; 2], tool: layer_engine::ToolKind) -> bool {
+        if self.object_picking_enabled()
+            && self.object_hit(point).is_some_and(|h| h != super::transform_frame::FrameHandle::Move || !self.interaction.modifiers.shift)
+        { return true; }
+        let Some(layer) = self.vector_move_layer() else { return false; };
+        let reach = f64::from(self.ruler_reach()).max(self.vector_pick_reach(tool));
+        if self.text_bracket_at(point).is_some()
+            || self.hit_balloon_handle(point, reach).is_some()
+        { return true; }
+        if self.selected_single_balloon().is_none()
+            && self.vector_frame().and_then(|f| f.hit(point, f64::from(self.ruler_reach())))
+                .is_some_and(|h| matches!(h, super::transform_frame::FrameHandle::Scale(_) | super::transform_frame::FrameHandle::Rotate))
+        { return true; }
+        self.engine.document().is_locked(layer) && self.selected_vector_items().is_some()
+            && self.vector_frame().and_then(|f| f.unit.inverse())
+                .is_some_and(|inv| { let q = inv.map(point); (0.0..=1.0).contains(&q[0]) && (0.0..=1.0).contains(&q[1]) })
+    }
+
+    fn object_move_down(&mut self, event: PenEvent, p: Point) -> Result<Option<bool>, String> {
+        let point = self.pointer64([event.surface_position.x, event.surface_position.y]);
+        if !point.iter().all(|v| v.is_finite()) { return Err("Invalid canvas point".into()); }
+        if self.vector_move_layer().is_some() && (self.drain_vector_tap(&event)? || (!self.choosing_balloon_target() && self.balloon_handle_pen(event, p)?)) {
+            return Ok(Some(true));
+        }
+        if self.object_selected_wins(point, event.tool) || (self.interaction.modifiers.shift && (self.vector_move_layer().is_some() || self.object_picking_enabled())) {
+            return Ok(None);
+        }
+        match self.pick_canvas_object(point, self.vector_pick_reach(event.tool), self.object_picks_all_layers()) {
+            Some(super::vector_moves::CanvasObjectPick::Vector { layer, .. }) if self.vector_move_layer() != Some(layer) => {
+                Ok(Some(self.begin_picked_vector_drag(event, p, layer)?))
+            }
+            Some(super::vector_moves::CanvasObjectPick::Image { layer, object }) => {
+                self.begin_object_gesture(point, Some((layer, object)))?;
+                Ok(Some(true))
+            }
+            _ => Ok(None),
+        }
+    }
+
     pub(super) fn object_tool_pen(&mut self, event: PenEvent, p: Point, existing_only: bool) -> Result<bool, String> {
-        if self.text_letters_pen(event, p)? || self.text_double_click(event, p)? { return Ok(true); }
+        if self.text_letters_pen(event, p)? || self.object_tap_or_double_click(event, p)? { return Ok(true); }
         if event.tool == layer_engine::ToolKind::Finger && self.finger.object.is_some() && !self.typing.open() {
             if !self.object_pen(event)? && !self.vector_move_pen(event, p)? { let _ = self.operation_ruler_pen(event, p)?; }
             return Ok(true);
@@ -2314,6 +2369,11 @@ impl<R: CanvasRenderer> UiSession<R> {
             if self.rulers.prompt.is_some() || self.rulers.matching.is_some() { return Ok(false); }
             let had = self.rulers.selected.is_some();
             return Ok(self.operation_ruler_pen(event, p)? || (had && self.rulers.selected.is_none()));
+        }
+        if event.phase == PenPhase::Down && self.object_move_picks_on_down(event.tool)
+            && let Some(handled) = self.object_move_down(event, p)?
+        {
+            return Ok(handled);
         }
         if self.object_pen(event)? || self.vector_move_pen(event, p)? || (!existing_only && self.vector_path_pen(event, p)?)
             || self.vector_points_pen(event, p)? || (!existing_only && (self.vector_correct_pen(event, p)? || self.balloon_pen(event, p)?))
@@ -2535,6 +2595,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         let sweep = self.cancel_visibility_sweep()?;
         let sdr = self.cancel_sdr_gesture()?;
         let transform = self.cancel_object_interaction()? || self.cancel_transform()? || self.cancel_vector_move() | self.cancel_vector_path() | self.cancel_vector_points() | self.cancel_vector_correct() | self.cancel_vector_width_scrub();
+        if transform { self.typing.clear_taps(); }
         self.cancel_ruler_gesture();
         let matching = self.cancel_match_picture();
         let prompt = self.cancel_perspective_prompt() | self.cancel_text_path_choice() | self.cancel_balloon_pick();

@@ -1594,7 +1594,7 @@ fn guide_bar_sits_at_the_tool_settings_place_under_ruler_and_move() {
     assert_eq!(actions(&s), [CommandId::SnapRulers, CommandId::EditLastStroke, CommandId::EditBrush, CommandId::ResetBrush]);
     invoke(&mut s, CommandId::Move);
     assert_eq!(s.state.canvas_bar.as_ref().map(|b| b.context.kind), Some(CanvasBarKind::Guide), "above the selection bar");
-    assert_eq!(actions(&s), [CommandId::MoveLeaveCopy, CommandId::TransformSnapping, CommandId::SnapRulers, CommandId::ShowRulers, CommandId::PauseRuler, CommandId::DeleteRuler]);
+    assert_eq!(actions(&s), [CommandId::MoveLeaveCopy, CommandId::TransformSnapping, CommandId::ObjectAllLayers, CommandId::SnapRulers, CommandId::ShowRulers, CommandId::PauseRuler, CommandId::DeleteRuler]);
     let overlay = |s: &UiSession<Recorder>| {
         let mut segments = Vec::new();
         s.append_ruler_overlay(&mut segments);
@@ -1613,7 +1613,7 @@ fn guide_bar_sits_at_the_tool_settings_place_under_ruler_and_move() {
     guide_pen(&mut s, 5, PenPhase::Up, [700., 150.]);
     assert!(s.rulers.selected.is_none(), "a Move click that misses the guide deselects it");
     assert_eq!(overlay(&s), 0);
-    assert_eq!(actions(&s), [CommandId::MoveLeaveCopy, CommandId::TransformSnapping]);
+    assert_eq!(actions(&s), [CommandId::MoveLeaveCopy, CommandId::TransformSnapping, CommandId::ObjectAllLayers]);
     assert_eq!(s.state.canvas_bar.as_ref().map(|b| b.context.kind), Some(CanvasBarKind::Selection));
 
     invoke(&mut s, CommandId::Ruler);

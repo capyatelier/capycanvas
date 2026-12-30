@@ -546,6 +546,7 @@ fn action_description(action: &UiAction, l: &Localizer) -> String {
             Trim => l.text(MessageId::COMMANDS_HELP_TRIM).to_string(),
             RevealAll => l.text(MessageId::COMMANDS_HELP_REVEAL_ALL).to_string(),
             MoveLeaveCopy => l.text(MessageId::COMMANDS_HELP_MOVE_LEAVE_COPY).to_string(),
+            ObjectAllLayers => l.text(MessageId::COMMANDS_HELP_OBJECT_ALL_LAYERS).to_string(),
             Copy => l.text(MessageId::COMMANDS_HELP_COPY).to_string(),
             Cut => l.text(MessageId::COMMANDS_HELP_CUT).to_string(),
             CopyMerged => l.text(MessageId::COMMANDS_HELP_COPY_MERGED).to_string(),

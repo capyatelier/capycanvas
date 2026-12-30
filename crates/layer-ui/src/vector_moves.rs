@@ -73,8 +73,10 @@ impl VectorTaps {
     }
 }
 
+type GroupScope = (OccurrenceHandle, Vec<ItemId>);
+
 enum Gesture {
-    Drag { layer: OccurrenceHandle, items: Arc<BTreeSet<ItemId>>, motion_items: Arc<BTreeSet<ItemId>>, start: [f64; 2], offset: [f64; 2], nudge: Option<String>, copy: bool, original: Option<VectorObject>, narrow: Option<ItemId>, moved: bool, tap_item: Option<ItemId>, tap_local: Option<([f64; 2], f64)>, narrowed_from: Option<BTreeSet<ItemId>> },
+    Drag { layer: OccurrenceHandle, items: Arc<BTreeSet<ItemId>>, motion_items: Arc<BTreeSet<ItemId>>, start: [f64; 2], offset: [f64; 2], nudge: Option<String>, copy: bool, original: Option<VectorObject>, narrow: Option<ItemId>, moved: bool, tap_item: Option<ItemId>, tap_local: Option<([f64; 2], f64)>, narrowed_from: Option<BTreeSet<ItemId>>, previous_working: Option<(layer_core::WorkingState, Option<GroupScope>)> },
     Marquee { layer: OccurrenceHandle, start: [f64; 2], end: [f64; 2], adding: bool },
     Transform { layer: OccurrenceHandle, items: Arc<BTreeSet<ItemId>>, motion_items: Arc<BTreeSet<ItemId>>, frame: Frame, handle: FrameHandle, press: [f64; 2], start_angle: f64, original: VectorObject, latest: Option<([f64; 2], Modifiers)>, delta: Option<Affine64>, balloon_words: bool, balloons: BTreeSet<ItemId>, tap_item: Option<ItemId>, tap_local: Option<([f64; 2], f64)>, strayed: bool },
     Bracket { end: bool, foot: [f64; 2], start: [f64; 2], moved: bool },
@@ -103,13 +105,34 @@ impl SelectedPaths {
 
 type CachedSelection = (VectorObject, Arc<BTreeSet<ItemId>>, SelectedPaths);
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum CanvasObjectPick {
+    Vector { layer: OccurrenceHandle, item: ItemId, balloon_body: Option<(ItemId, u64)> },
+    Image { layer: OccurrenceHandle, object: layer_core::authored::ImageObjectHandle },
+}
+impl CanvasObjectPick {
+    pub(super) fn layer(self) -> OccurrenceHandle {
+        match self { Self::Vector { layer, .. } | Self::Image { layer, .. } => layer }
+    }
+}
+
+#[derive(Default)]
+pub(super) struct VectorIndices { owner: u64, pub(super) by_layer: std::collections::HashMap<OccurrenceHandle, VectorIndex> }
+impl VectorIndices {
+    pub(super) fn with<T>(&mut self, doc: &Document, layer: OccurrenceHandle, f: impl FnOnce(&mut VectorIndex) -> T) -> T {
+        if self.owner != doc.owner { self.by_layer.clear(); self.owner = doc.owner; }
+        else if self.by_layer.len() > 16 { self.by_layer.retain(|&h, _| doc.scene().vector_layer(h).is_some()); }
+        f(self.by_layer.entry(layer).or_default())
+    }
+}
+
 #[derive(Default)]
 pub(super) struct VectorMoves {
     gesture: Option<Gesture>,
     selected: RefCell<Option<CachedSelection>>,
-    group_scope: Option<(OccurrenceHandle, Vec<ItemId>)>,
+    group_scope: Option<GroupScope>,
     pub(super) shown_styles: Option<PathStyles>,
-    pub(super) index: RefCell<VectorIndex>,
+    pub(super) index: RefCell<VectorIndices>,
     context: (bool, bool, Option<u32>, usize),
     pub(super) color_scrub: Option<VectorRestyleScrub>,
     pub(super) width_scrub: Option<VectorRestyleScrub>,
@@ -131,16 +154,82 @@ impl<R: CanvasRenderer> UiSession<R> {
         self.single_vector_layer().filter(|_| self.finger_object_tool() == LayerCanvasTool::Move
             && self.finger.object.as_ref().is_none_or(|h| h.kind == super::finger_input::FingerObjectKind::Vector))
     }
+    pub(super) fn with_vector_index<T>(&self, layer: OccurrenceHandle, f: impl FnOnce(&mut VectorIndex) -> T) -> T {
+        self.vector_moves.index.borrow_mut().with(self.engine.document(), layer, f)
+    }
+    pub(super) fn object_picks_all_layers(&self) -> bool {
+        !self.state.settings.object_current_layer_only
+    }
+    pub(super) fn pick_canvas_object_in(&self, layer: OccurrenceHandle, point: [f64; 2], reach: f64, scoped: bool) -> Option<CanvasObjectPick> {
+        let doc = self.engine.document();
+        if !doc.layer_is_visible(layer) || doc.is_locked(layer) { return None; }
+        let scene = doc.scene();
+        if let Some(object) = scene.vector_layer(layer) {
+            let [ox, oy] = scene.occurrence_offset64(layer);
+            let scope = if scoped && doc.working.occurrence == Some(layer) { self.vector_group_scope(layer) } else { Vec::new() };
+            return self.pick_in_scope(layer, object, [point[0] - ox, point[1] - oy], reach, &scope)
+                .map(|(item, balloon_body)| CanvasObjectPick::Vector { layer, item, balloon_body });
+        }
+        doc.pick_image_object_in(layer, point).map(|object| CanvasObjectPick::Image { layer, object })
+    }
+    pub(super) fn pick_canvas_object(&self, point: [f64; 2], reach: f64, all_layers: bool) -> Option<CanvasObjectPick> {
+        let doc = self.engine.document();
+        let active = doc.working.occurrence;
+        if let Some(layer) = active && let Some(hit) = self.pick_canvas_object_in(layer, point, reach, true) {
+            return Some(hit);
+        }
+        if !all_layers { return None; }
+        doc.scene().order().iter().copied()
+            .filter(|&layer| Some(layer) != active)
+            .find_map(|layer| self.pick_canvas_object_in(layer, point, reach, false))
+    }
+    pub(super) fn select_canvas_object_pick(&mut self, pick: CanvasObjectPick) -> Result<(), String> {
+        if self.selection_masks.target().is_some() { self.return_to_artwork()?; }
+        match pick {
+            CanvasObjectPick::Vector { layer, item, balloon_body } => {
+                if self.engine.document().working.occurrence != Some(layer) {
+                    self.clear_vector_group_scope();
+                }
+                self.layer_action(LayerAction::SelectContent { id: occurrence_token(layer) })?;
+                self.select_vector_items(layer, BTreeSet::from([item]))?;
+                if let Some((bid, bkey)) = balloon_body { self.set_active_balloon_body(layer, bid, bkey); }
+            }
+            CanvasObjectPick::Image { layer, object } => {
+                self.clear_vector_group_scope();
+                self.select_objects(layer, BTreeSet::from([object]))?;
+            }
+        }
+        Ok(())
+    }
     pub(super) fn vector_hit_snapshot(&self) -> Option<super::canvas_hits::VectorHit> {
         let doc = self.engine.document();
-        let move_layer = self.vector_move_layer().filter(|layer| !doc.is_locked(*layer));
-        let points_layer = self.points_layer().filter(|layer| !doc.is_locked(*layer));
-        let layer = move_layer.or(points_layer)?;
         let scene = doc.scene();
-        let object = scene.vector_layer(layer)?.clone();
+        let move_layer = self.vector_move_layer().filter(|&layer| doc.layer_is_visible(layer) && !doc.is_locked(layer));
+        let points_layer = self.points_layer().filter(|&layer| doc.layer_is_visible(layer) && !doc.is_locked(layer));
+        let primary = move_layer.or(points_layer);
+        let mut layers: Vec<(VectorObject, [f64; 2])> = Vec::new();
+        if let Some(layer) = primary && let Some(object) = scene.vector_layer(layer) {
+            layers.push((object.clone(), scene.occurrence_offset64(layer)));
+        }
+        let move_all = points_layer.is_none()
+            && self.finger.object.is_none()
+            && self.object_picks_all_layers()
+            && self.object_move_picks_on_down(layer_engine::ToolKind::Finger);
+        if move_all {
+            for &layer in scene.order() {
+                if Some(layer) == primary || !doc.layer_is_visible(layer) || doc.is_locked(layer) { continue; }
+                if let Some(object) = scene.vector_layer(layer) {
+                    layers.push((object.clone(), scene.occurrence_offset64(layer)));
+                }
+            }
+        }
+        if layers.is_empty() { return None; }
         let frame = move_layer.and_then(|_| self.vector_frame()).map(|f| (f, f64::from(self.ruler_reach())));
-        let offset = scene.occurrence_offset64(layer);
-        let (point_handles, edited_paths) = if points_layer.is_some() { self.vector_points_hit_data(&self.text_curve(layer).unwrap_or_else(|| object.clone())) } else {
+        let (point_handles, edited_paths) = if let Some(layer) = points_layer {
+            let object = scene.vector_layer(layer)?;
+            self.vector_points_hit_data(&self.text_curve(layer).unwrap_or_else(|| object.clone()))
+        } else if let Some(layer) = move_layer {
+            let offset = scene.occurrence_offset64(layer);
             (
                 self.text_bracket_grips()
                     .into_iter()
@@ -149,11 +238,13 @@ impl<R: CanvasRenderer> UiSession<R> {
                     .collect(),
                 Vec::new(),
             )
+        } else {
+            (Vec::new(), Vec::new())
         };
         let selected = self.finger.object.is_some().then(|| self.selected_vector_items().map(|s| s.items.clone()).unwrap_or_default());
         Some(super::canvas_hits::VectorHit {
-            object, offset, reach: self.vector_pick_reach(layer_engine::ToolKind::Finger),
-            frame, point_handles, edited_paths, picks_texts: move_layer.is_some(), selected,
+            layers, reach: self.vector_pick_reach(layer_engine::ToolKind::Finger),
+            frame, point_handles, edited_paths, picks_texts: points_layer.is_none(), selected,
         })
     }
     pub(super) fn selected_vector_items(&self) -> Option<&VectorItemSelection> {
@@ -192,21 +283,20 @@ impl<R: CanvasRenderer> UiSession<R> {
     fn selected_only_groups(&self) -> bool {
         self.selected_vector_object().is_some_and(|(o, s)| s.items.iter().all(|id| o.is_group(*id)))
     }
-    pub(super) fn pick_in_scope(
-        &self,
-        object: &VectorObject,
-        local: [f64; 2],
-        reach: f64,
-        scope: &[ItemId],
-    ) -> Option<(ItemId, Option<(ItemId, u64)>)> {
-        let raw = self.vector_moves.index.borrow_mut().hit(object, local, reach)?;
-        let (resolved, mut body) = if let Some((bid, bkey)) = super::text_balloon::balloon_for_text(object, raw) {
-            (bid, Some((bid, bkey)))
-        } else if let Some(path) = object.path_item(raw) && path.balloon.is_some() {
-            let body_local = object.outer_placement(raw).and_then(Affine64::inverse).map_or(local, |inv| inv.map(local));
-            (raw, super::text_balloon::balloon_body_at_local(path, body_local).map(|k| (raw, k)))
+    pub(super) fn pick_in_scope(&self, layer: OccurrenceHandle, object: &VectorObject, local: [f64; 2], reach: f64, scope: &[ItemId]) -> Option<(ItemId, Option<(ItemId, u64)>)> {
+        let (resolved, mut body) = if let Some(raw) = self.with_vector_index(layer, |idx| idx.hit(object, local, reach)) {
+            if let Some((bid, bkey)) = super::text_balloon::balloon_for_text(object, raw) {
+                (bid, Some((bid, bkey)))
+            } else if let Some(path) = object.path_item(raw) && path.balloon.is_some() {
+                let body_local = object.outer_placement(raw).and_then(Affine64::inverse).map_or(local, |inv| inv.map(local));
+                (raw, super::text_balloon::balloon_body_at_local(path, body_local).map(|k| (raw, k)))
+            } else {
+                (raw, None)
+            }
         } else {
-            (raw, None)
+            let [ox, oy] = self.engine.document().scene().occurrence_offset64(layer);
+            let (id, key) = self.balloon_body_in_layer(layer, [local[0] + ox, local[1] + oy])?;
+            (id, Some((id, key)))
         };
         let target = object.direct_child_in_scope(resolved, scope)?;
         if target != resolved { body = None; }
@@ -220,7 +310,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             if !object.is_group(group) || object.direct_child_in_scope(group, &scope) != Some(group) { return Ok(()); }
             scope.push(group);
             match click {
-                Some((local, reach)) => self.pick_in_scope(object, local, reach, &scope).map(|(id, body)| {
+                Some((local, reach)) => self.pick_in_scope(layer, object, local, reach, &scope).map(|(id, body)| {
                     picked_body = body;
                     id
                 }).into_iter().collect(),
@@ -439,6 +529,32 @@ impl<R: CanvasRenderer> UiSession<R> {
         self.select_vector_items(layer, edit_items)?;
         self.object_tool(LayerCanvasTool::EditPoints)
     }
+    pub(super) fn begin_picked_vector_drag(&mut self, event: PenEvent, p: Point, layer: OccurrenceHandle) -> Result<bool, String> {
+        self.cancel_vector_move();
+        let previous = self.engine.document().working.clone();
+        let previous_scope = self.vector_moves.group_scope.take();
+        let mut working = previous.clone();
+        working.occurrence = Some(layer);
+        working.layer_selection = BTreeSet::from([layer]);
+        working.layer_anchor = Some(layer);
+        working.target = None;
+        working.inspect_mask = None;
+        working.vector_items = None;
+        self.engine.preview_edit(Edit::Working(working)).map_err(error)?;
+        match self.vector_move_pen(event, p) {
+            Ok(took) => {
+                if let Some(Gesture::Drag { previous_working, .. }) = &mut self.vector_moves.gesture {
+                    *previous_working = Some((previous, previous_scope));
+                }
+                Ok(took)
+            }
+            Err(err) => {
+                let _ = self.engine.preview_edit(Edit::Working(previous));
+                self.vector_moves.group_scope = previous_scope;
+                Err(err)
+            }
+        }
+    }
     pub(super) fn vector_move_pen(&mut self, event: PenEvent, p: Point) -> Result<bool, String> {
         if self.drain_vector_tap(&event)? { return Ok(true); }
         if !self.choosing_balloon_target() && self.balloon_handle_pen(event, p)? { return Ok(true); }
@@ -465,7 +581,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                 let object = doc.scene().vector_layer(layer).ok_or("The vector layer was removed")?;
                 let offset = doc.scene().occurrence_offset64(layer);
                 let local = [point[0] - offset[0], point[1] - offset[1]];
-                let picked = self.pick_in_scope(object, local, reach, &scope);
+                let picked = self.pick_in_scope(layer, object, local, reach, &scope);
                 let hit = picked.map(|(id, _)| id);
                 let picked_balloon_body = picked.and_then(|(_, body)| body);
                 let is_balloon = hit.is_some_and(|id| object.path_item(id).is_some_and(|p| p.balloon.is_some()));
@@ -528,7 +644,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                     }
                     let tap_item = (!adding && !alt).then_some(id);
                     let tap_local = tap_item.map(|_| (local, reach));
-                    self.vector_moves.gesture = Some(Gesture::Drag { layer, items, motion_items, start: point, offset: [0.; 2], nudge: None, copy, original: None, narrow, moved: false, tap_item, tap_local, narrowed_from });
+                    self.vector_moves.gesture = Some(Gesture::Drag { layer, items, motion_items, start: point, offset: [0.; 2], nudge: None, copy, original: None, narrow, moved: false, tap_item, tap_local, narrowed_from, previous_working: None });
                 }
                 Ok(true)
             }
@@ -671,7 +787,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         let motion_items = self.engine.document().scene().vector_layer(selection.layer)
             .map(|o| super::text_balloon::motion_items_with_balloon_texts(o, &selection.items))
             .unwrap_or_else(|| selection.items.clone());
-        let gesture = self.vector_moves.gesture.get_or_insert_with(|| Gesture::Drag { layer: selection.layer, items: selection.items.clone(), motion_items, start: [0.; 2], offset: [0.; 2], nudge: None, copy: false, original: None, narrow: None, moved: true, tap_item: None, tap_local: None, narrowed_from: None });
+        let gesture = self.vector_moves.gesture.get_or_insert_with(|| Gesture::Drag { layer: selection.layer, items: selection.items.clone(), motion_items, start: [0.; 2], offset: [0.; 2], nudge: None, copy: false, original: None, narrow: None, moved: true, tap_item: None, tap_local: None, narrowed_from: None, previous_working: None });
         let Gesture::Drag { layer, motion_items, offset, nudge, .. } = gesture else { return Ok(false) };
         *nudge = Some(key.into());
         *offset = [offset[0] + delta[0], offset[1] + delta[1]];
@@ -685,7 +801,13 @@ impl<R: CanvasRenderer> UiSession<R> {
         self.vector_taps.clear_sequence();
         self.engine.backend_mut().set_vector_motion(None);
         match gesture {
-            Gesture::Drag { layer, original, .. } => { let _ = self.restore_vector_original(layer, original); }
+            Gesture::Drag { layer, original, previous_working, .. } => {
+                let _ = self.restore_vector_original(layer, original);
+                if let Some((previous, scope)) = previous_working {
+                    let _ = self.engine.preview_edit(Edit::Working(previous));
+                    self.vector_moves.group_scope = scope;
+                }
+            }
             Gesture::Bracket { moved: true, .. } => { self.cancel_pending_text_edit(); }
             Gesture::Transform { .. } if self.text_edits.has_pending_move() => { self.cancel_pending_text_edit(); }
             _ => (),
@@ -728,9 +850,13 @@ impl<R: CanvasRenderer> UiSession<R> {
                 self.select_vector_items(layer, [target].into())?;
                 self.complete_vector_move_tap(layer, release, tap_item, tap_local, narrowed_from, true)
             })(),
-            Gesture::Drag { layer, items, offset, copy, moved, .. } if offset != [0.; 2] && (!copy || moved) => (|| {
+            Gesture::Drag { layer, items, offset, copy, moved, previous_working, .. } if offset != [0.; 2] && (!copy || moved) => (|| {
                 self.vector_taps.clear_sequence();
                 if let Some((lock, holder)) = self.engine.document().position_lock_holder(layer) {
+                    if let Some((previous, scope)) = previous_working {
+                        let _ = self.engine.preview_edit(Edit::Working(previous));
+                        self.vector_moves.group_scope = scope;
+                    }
                     return Err(super::notices::lock_holder_text(self.engine.document(), lock, holder, MessageId::COMMANDS_THE_ACTIVE_LAYER_IS_LOCKED, self.localization()).to_string());
                 }
                 let object = self.engine.document().scene().vector_layer(layer).ok_or("The vector layer was removed")?.clone();
@@ -785,7 +911,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                 let swept = area[2] - area[0] > reach || area[3] - area[1] > reach;
                 let found: BTreeSet<ItemId> = match doc.scene().vector_layer(layer) {
                     Some(object) if swept => {
-                        let raw = self.vector_moves.index.borrow_mut().within(object, area);
+                        let raw = self.with_vector_index(layer, |idx| idx.within(object, area));
                         object.direct_children_in_scope(&raw, &scope)
                     }
                     _ => BTreeSet::new(),
@@ -1126,6 +1252,28 @@ impl<R: CanvasRenderer> UiSession<R> {
         self.layer_edit(edit)?;
         Ok(true)
     }
+    fn append_lit_vector_target(&self, layer: OccurrenceHandle, target: ItemId, segments: &mut Vec<CursorSegment>) {
+        let doc = self.engine.document();
+        let Some(object) = doc.scene().vector_layer(layer) else { return };
+        let [ox, oy] = doc.scene().occurrence_offset64(layer);
+        if !object.has_tree_or_text() {
+            let Some(path) = object.path_item(target) else { return };
+            self.append_lit_path(&path.geometry, translation([ox, oy]).compose(object.transform()), segments);
+            return;
+        }
+        let ids = BTreeSet::from([target]);
+        let paths = object.subtree_paths_with_transforms(&ids);
+        let shift = translation([ox, oy]);
+        for (_, path, plane) in &paths {
+            self.append_lit_path(&path.geometry, shift.compose(*plane), segments);
+        }
+        if paths.is_empty() && object.is_group(target) && let Some([x0, y0, x1, y1]) = object.items_bounds(&ids) {
+            let map = self.document_to_logical();
+            let pt = |x: f64, y: f64| map(Point { x: (x + ox) as f32, y: (y + oy) as f32 });
+            let corners = [pt(x0, y0), pt(x1, y0), pt(x1, y1), pt(x0, y1)];
+            for i in 0..4 { segments.push(CursorSegment { from: corners[i], to: corners[(i + 1) % 4], distance: 0., marker: 1., scale: 1. }); }
+        }
+    }
     pub(super) fn append_hovered_vector_path(&self, layer: OccurrenceHandle, segments: &mut Vec<CursorSegment>) {
         if self.finger.object.is_some() { return; }
         let Some(event) = self.cursor.event.filter(|e| e.phase == PenPhase::Hover && e.tool != layer_engine::ToolKind::Finger) else { return };
@@ -1135,7 +1283,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         let doc_point = self.state.camera.input_transform().map(event.surface_position);
         let local = [f64::from(doc_point.x) - ox, f64::from(doc_point.y) - oy];
         let slop = self.vector_pick_reach(event.tool);
-        let Some(pos) = self.vector_moves.index.borrow_mut().hit_position(object, local, slop) else { return };
+        let Some(pos) = self.with_vector_index(layer, |idx| idx.hit_position(object, local, slop)) else { return };
         if !object.has_tree_or_text() {
             let Some(path) = object.record(pos).and_then(layer_core::authored::vector::Record::path) else { return };
             self.append_lit_path(&path.geometry, translation([ox, oy]).compose(object.transform()), segments);
@@ -1150,18 +1298,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             let Some(child) = object.direct_child_in_scope(resolved, &scope) else { return };
             child
         };
-        let ids = BTreeSet::from([target]);
-        let paths = object.subtree_paths_with_transforms(&ids);
-        let shift = translation([ox, oy]);
-        for (_, path, plane) in &paths {
-            self.append_lit_path(&path.geometry, shift.compose(*plane), segments);
-        }
-        if paths.is_empty() && object.is_group(target) && let Some([x0, y0, x1, y1]) = object.items_bounds(&ids) {
-            let map = self.document_to_logical();
-            let pt = |x: f64, y: f64| map(Point { x: (x + ox) as f32, y: (y + oy) as f32 });
-            let corners = [pt(x0, y0), pt(x1, y0), pt(x1, y1), pt(x0, y1)];
-            for i in 0..4 { segments.push(CursorSegment { from: corners[i], to: corners[(i + 1) % 4], distance: 0., marker: 1., scale: 1. }); }
-        }
+        self.append_lit_vector_target(layer, target, segments);
     }
     pub(super) fn append_lit_path(&self, geometry: &PathGeometry, to_canvas: Affine64, segments: &mut Vec<CursorSegment>) {
         let map = self.document_to_logical();
@@ -1182,7 +1319,20 @@ impl<R: CanvasRenderer> UiSession<R> {
             && !matches!(self.vector_moves.gesture, Some(Gesture::Drag { .. } | Gesture::Transform { .. } | Gesture::Marquee { .. }))
     }
     pub(super) fn append_vector_move_overlay(&self, segments: &mut Vec<CursorSegment>) {
-        let Some(layer) = self.vector_move_layer() else { return };
+        if self.finger.object.is_none()
+            && self.vector_moves.gesture.is_none() && !self.objects.busy() && !self.trying()
+            && let Some(event) = self.cursor.event.filter(|e| e.phase == PenPhase::Hover && e.tool != layer_engine::ToolKind::Finger)
+            && self.object_move_picks_on_down(event.tool)
+        {
+            let p = self.state.camera.input_transform().map(event.surface_position);
+            let point = [f64::from(p.x), f64::from(p.y)];
+            if !self.object_selected_wins(point, event.tool)
+                && let Some(CanvasObjectPick::Vector { layer, item, .. }) = self.pick_canvas_object(point, self.vector_pick_reach(event.tool), self.object_picks_all_layers())
+            {
+                self.append_lit_vector_target(layer, item, segments);
+            }
+        }
+        if self.vector_move_layer().is_none() { return; }
         let map = self.document_to_logical();
         let point = |x: f64, y: f64| map(Point { x: x as f32, y: y as f32 });
         let mut rect = |[x0, y0, x1, y1]: [f64; 4]| {
@@ -1192,18 +1342,6 @@ impl<R: CanvasRenderer> UiSession<R> {
         if let Some(Gesture::Marquee { start, end, .. }) = &self.vector_moves.gesture {
             rect([start[0].min(end[0]), start[1].min(end[1]), start[0].max(end[0]), start[1].max(end[1])]);
             return;
-        }
-        if self.vector_moves.gesture.is_none() {
-            let on_handle = self.cursor.event
-                .filter(|e| e.phase == PenPhase::Hover && e.tool != layer_engine::ToolKind::Finger)
-                .and_then(|e| {
-                    let p = self.state.camera.input_transform().map(e.surface_position);
-                    self.vector_frame()?.hit([f64::from(p.x), f64::from(p.y)], f64::from(self.ruler_reach()))
-                })
-                .is_some_and(|handle| matches!(handle, FrameHandle::Scale(_) | FrameHandle::Rotate));
-            if !on_handle {
-                self.append_hovered_vector_path(layer, segments);
-            }
         }
         let idle = self.vector_selection_idle();
         let frame = match &self.vector_moves.gesture {

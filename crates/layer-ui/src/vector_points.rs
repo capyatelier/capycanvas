@@ -151,7 +151,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                 self.vector_points.selected = selected;
                 let Some(part) = self.point_part(&object, point, reach) else {
                     self.vector_taps.clear_sequence();
-                    let hit = self.engine.document().scene().vector_layer(layer).and_then(|object| self.vector_moves.index.borrow_mut().hit(object, point, reach));
+                    let hit = self.engine.document().scene().vector_layer(layer).and_then(|object| self.with_vector_index(layer, |idx| idx.hit(object, point, reach)));
                     if let Some(id) = hit {
                         self.vector_points.selected.clear();
                         self.select_vector_items(layer, [id].into())?;

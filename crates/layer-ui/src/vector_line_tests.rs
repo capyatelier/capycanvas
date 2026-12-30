@@ -1153,22 +1153,57 @@ fn crowded_vector_layer_session_costs() {
 
 #[test]
 fn vector_layer_masks_take_brush_strokes_while_paths_stay() {
-    let (mut s, handle) = vector_session();
-    draw_line(&mut s, 1, 30);
-    let drawn = s.engine.document().scene().vector_layer(handle).unwrap().clone();
-    let id = occurrence_token(handle);
-    layer(&mut s, LayerAction::AddMask { id, replace: false });
-    layer(&mut s, LayerAction::Select { id, mask: true });
-    assert!(matches!(s.engine.document().working.target, Some(SourceTarget::Coverage(_))));
-    let revision = s.engine.document().revision;
-    draw_line(&mut s, 100, 30);
-    assert_eq!(s.engine.document().scene().vector_layer(handle).unwrap(), &drawn, "mask strokes leave the paths");
-    assert_ne!(s.engine.document().revision, revision, "the stroke paints the mask");
-    assert_eq!(s.state.notice, None);
-    invoke(&mut s, CommandId::Move);
-    let start = surface_at(&s, drawn.paths().next().unwrap().1.geometry.subpaths()[0].anchor(0).point());
-    press(&mut s, 200, &[start, start]);
-    assert!(s.engine.document().working.vector_items.is_none(), "Move on the mask leaves the paths unselected");
+    for linked in [true, false] {
+        let (mut s, handle) = vector_session();
+        draw_line(&mut s, 1, 30);
+        let paths = |s: &UiSession<Recorder>| s.engine.document().scene().vector_layer(handle).unwrap().clone();
+        let drawn = paths(&s);
+        let id = occurrence_token(handle);
+        layer(&mut s, LayerAction::AddMask { id, replace: false });
+        layer(&mut s, LayerAction::LinkMask { id, value: linked });
+        layer(&mut s, LayerAction::Select { id, mask: true });
+        let mask = s.engine.document().working.target;
+        assert!(matches!(mask, Some(SourceTarget::Coverage(_))));
+        let revision = s.engine.document().revision;
+        draw_line(&mut s, 100, 30);
+        assert_eq!(paths(&s), drawn, "mask strokes leave the paths");
+        assert_ne!(s.engine.document().revision, revision, "the stroke paints the mask");
+        assert_eq!(s.state.notice, None);
+
+        invoke(&mut s, CommandId::Move);
+        let path = drawn.paths().next().unwrap().1.clone();
+        let on_path = |s: &UiSession<Recorder>| {
+            let (point, offset) = (path.geometry.subpaths()[0].anchor(0).point(), s.engine.document().layer_offset(handle));
+            surface_at(s, [point[0] + offset[0] as f64, point[1] + offset[1] as f64])
+        };
+        let drag_path = |s: &mut UiSession<Recorder>, first: u64| {
+            let at = on_path(s);
+            press(s, first, &[at, Point { x: at.x + 20., y: at.y + 10. }, Point { x: at.x + 40., y: at.y + 20. }]);
+        };
+        let mask_at = |s: &UiSession<Recorder>| s.engine.document().scene().target_origin(mask.unwrap());
+        let mask_shown = |s: &UiSession<Recorder>| s.state.layers.iter().find(|row| row.id == id).unwrap().mask_selected;
+        let home = mask_at(&s);
+        drag_path(&mut s, 200);
+        let moved = mask_at(&s);
+        assert_ne!(moved, home, "linked={linked}: a drag moves the mask");
+        assert_eq!(s.engine.document().layer_offset(handle) != [0, 0], linked, "only a linked mask takes its layer along");
+        assert_eq!((paths(&s) == drawn, s.engine.document().working.vector_items.is_none(), s.engine.document().working.target, mask_shown(&s)), (true, true, mask, true), "linked={linked}: a drag on the mask picks nothing");
+
+        let at = on_path(&s);
+        press(&mut s, 300, &[at, at]);
+        assert_eq!(s.selected_vector_items().map(|selected| (*selected.items).clone()), Some([path.id].into()), "linked={linked}: a tap picks the path");
+        assert_eq!((mask_shown(&s), s.vector_frame().is_some()), (false, true), "linked={linked}: the layer row and the frame show the path as target");
+        drag_path(&mut s, 400);
+        assert_eq!((paths(&s) != drawn, mask_at(&s)), (true, moved), "linked={linked}: the next drag moves the path in the frame");
+        invoke(&mut s, CommandId::Pen);
+        draw_line(&mut s, 500, 30);
+        assert_eq!((paths(&s).path_count(), mask_at(&s)), (2, moved), "linked={linked}: the next stroke draws a path");
+        let both = paths(&s);
+        layer(&mut s, LayerAction::Select { id, mask: true });
+        let revision = s.engine.document().revision;
+        draw_line(&mut s, 600, 30);
+        assert_eq!((mask_shown(&s), paths(&s) == both, s.engine.document().revision != revision), (true, true, true), "linked={linked}: with the mask chosen again the stroke paints the mask");
+    }
 }
 
 #[test]

@@ -503,7 +503,7 @@ pub(super) struct TextTyping {
     touched: bool,
     tapped: u64,
     lifted: Option<Lift>,
-    taps: contact_gestures::TapSequence<Option<(OccurrenceHandle, ItemId)>>,
+    taps: contact_gestures::TapSequence<Option<super::vector_moves::CanvasObjectPick>>,
     copied: Option<Arc<str>>,
     pub(super) steady_key: Option<TypingSteadyKey>,
     pub(super) waiting: WaitingTexts,
@@ -523,6 +523,7 @@ impl TextTyping {
         )
     }
     pub(super) fn cancel_press(&mut self) -> bool { self.press.take().is_some() }
+    pub(super) fn clear_taps(&mut self) { self.taps.clear(); }
     pub(super) fn reading_allowed(&self) -> bool { self.open() && self.trial.is_none() && self.fonts_for.is_none() }
     pub(super) fn editing_placed(&self) -> bool { self.visit.as_ref().is_some_and(|v| v.place.is_some() || v.balloon.is_some_and(|b| !b.created_path)) }
     pub(super) fn composing(&self) -> bool { self.visit.as_ref().is_some_and(|visit| visit.words.marked.is_some()) }
@@ -1636,78 +1637,83 @@ impl<R: CanvasRenderer> UiSession<R> {
         Ok(())
     }
 
-    fn vector_item_under(&self, layer: OccurrenceHandle, point: [f64; 2], reach: f64) -> Option<(OccurrenceHandle, ItemId)> {
-        let document = self.engine.document();
-        let scene = document.scene();
-        let object = scene.vector_layer(layer).filter(|_| scene.visible(layer) && !document.is_locked(layer))?;
-        let [ox, oy] = scene.occurrence_offset64(layer);
-        let raw = self.vector_moves.index.borrow_mut().hit(object, [point[0] - ox, point[1] - oy], reach)?;
-        let item = if Some(layer) == self.engine.document().working.occurrence {
-            object.direct_child_in_scope(raw, &self.vector_group_scope(layer))?
-        } else {
-            object.direct_child_in_scope(raw, &[])?
-        };
-        Some((layer, item))
-    }
     pub(super) fn text_under(&self, point: [f64; 2], reach: f64) -> Option<(OccurrenceHandle, ItemId)> {
         let document = self.engine.document();
-        let text = |found: &(OccurrenceHandle, ItemId)| self.is_text(found.0, found.1);
+        let scene = document.scene();
         let active = document.working.occurrence;
-        active.and_then(|layer| self.vector_item_under(layer, point, reach)).filter(text)
-            .or_else(|| document.scene().order().iter().copied().filter(|&layer| Some(layer) != active).find_map(|layer| self.vector_item_under(layer, point, reach)).filter(text))
+        let pick_in = |layer: OccurrenceHandle| {
+            let object = scene.vector_layer(layer).filter(|_| document.layer_is_visible(layer) && !document.is_locked(layer))?;
+            let [ox, oy] = scene.occurrence_offset64(layer);
+            let raw = self.with_vector_index(layer, |idx| idx.hit(object, [point[0] - ox, point[1] - oy], reach))?;
+            let scope = if Some(layer) == active { self.vector_group_scope(layer) } else { Vec::new() };
+            let item = object.direct_child_in_scope(raw, &scope)?;
+            self.is_text(layer, item).then_some((layer, item))
+        };
+        active.and_then(pick_in)
+            .or_else(|| scene.order().iter().copied().filter(|&layer| Some(layer) != active).find_map(pick_in))
     }
-    pub(super) fn text_double_click(&mut self, event: PenEvent, p: Point) -> Result<bool, String> {
-        if !matches!(self.finger_object_tool(), LayerCanvasTool::Move | LayerCanvasTool::EditPoints) { return Ok(false); }
+    fn pick_is_text_or_balloon(&self, pick: super::vector_moves::CanvasObjectPick) -> Option<(OccurrenceHandle, ItemId, Option<u64>)> {
+        let super::vector_moves::CanvasObjectPick::Vector { layer, item, balloon_body } = pick else { return None };
+        if self.is_text(layer, item) { return Some((layer, item, None)); }
+        balloon_body.map(|(_, key)| (layer, item, Some(key)))
+    }
+    pub(super) fn object_tap_or_double_click(&mut self, event: PenEvent, p: Point) -> Result<bool, String> {
+        let tool = self.finger_object_tool();
+        if !matches!(tool, LayerCanvasTool::Move | LayerCanvasTool::EditPoints) { return Ok(false); }
         let point = [f64::from(p.x), f64::from(p.y)];
         let (device, position) = (Self::vector_tap_device(event.tool), self.vector_tap_pos(&event));
+        let deferred_tap = tool == LayerCanvasTool::Move && !self.trying() && !self.object_move_picks_on_down(event.tool);
         let opened = match event.phase {
             PenPhase::Down => {
                 let (reach, spec, modifiers) = (self.vector_pick_reach(event.tool), self.vector_tap_spec(event.tool), self.interaction.modifiers);
+                let blocked = modifiers.shift || modifiers.alt || self.choosing_text_path() || self.choosing_balloon_target()
+                    || self.objects.placing() || self.operation.active();
                 let active = self.engine.document().working.occurrence;
-                let active_scope = active.map(|l| self.vector_group_scope(l)).unwrap_or_default();
-                let in_scope = |layer: OccurrenceHandle, item: ItemId| {
-                    let s: &[ItemId] = if Some(layer) == active { &active_scope } else { &[] };
-                    self.engine.document().scene().vector_layer(layer)
-                        .is_some_and(|o| o.direct_child_in_scope(item, s) == Some(item))
-                };
-                let under = self.text_under(point, reach)
-                    .or_else(|| self.balloon_body_under(point).filter(|&(l, p, _)| in_scope(l, p)).map(|(l, p, _)| (l, p)))
-                    .filter(|(layer, _)| !modifiers.shift && !modifiers.alt && !self.choosing_text_path() && !self.choosing_balloon_target()
-                        && (Some(*layer) == active || active.and_then(|active| self.vector_item_under(active, point, reach)).is_none()));
+                let selected_wins = !deferred_tap && self.object_selected_wins(point, event.tool);
+                let under = (!blocked)
+                    .then(|| self.pick_canvas_object(point, reach, self.object_picks_all_layers()))
+                    .flatten()
+                    .filter(|&pick| !selected_wins || Some(pick.layer()) == active)
+                    .filter(|&pick| deferred_tap || self.pick_is_text_or_balloon(pick).is_some());
                 if under.is_none() { self.typing.taps.clear(); }
-                under.filter(|_| self.typing.taps.down(under, device, event.device_id, position, event.timestamp_ns, spec).is_some())
+                under
+                    .filter(|_| self.typing.taps.down(under, device, event.device_id, position, event.timestamp_ns, spec).is_some())
+                    .and_then(|pick| self.pick_is_text_or_balloon(pick))
             }
             PenPhase::Move => { self.typing.taps.moved(device, event.device_id, position, event.timestamp_ns); None }
             PenPhase::Up => {
                 let pending = self.typing.taps.pending_key().copied().flatten();
-                let opened = pending.filter(|_| self.typing.taps.up(device, event.device_id, position, event.timestamp_ns, true).is_some());
-                let elsewhere = |text: &(OccurrenceHandle, ItemId)| self.typing.taps.seed_key() == Some(&Some(*text)) && self.engine.document().working.occurrence != Some(text.0);
-                if opened.is_none() && self.finger_object_tool() == LayerCanvasTool::Move && !self.trying() && let Some(text) = pending.filter(elsewhere) {
-                    return self.pick_text(event, text).map(|()| true);
+                let double = pending.filter(|_| self.typing.taps.up(device, event.device_id, position, event.timestamp_ns, true).is_some());
+                if let Some(target) = double.and_then(|pick| self.pick_is_text_or_balloon(pick)) {
+                    Some(target)
+                } else {
+                    if deferred_tap && let Some(picked) = pending.filter(|p| self.typing.taps.seed_key() == Some(&Some(*p))) {
+                        return self.pick_object_tap(event, picked).map(|()| true);
+                    }
+                    None
                 }
-                opened
             }
             PenPhase::Cancel => { self.typing.taps.clear(); None }
             PenPhase::Hover => None,
         };
-        let Some((layer, item)) = opened else { return Ok(false) };
+        let Some((layer, item, balloon_key)) = opened else { return Ok(false) };
         self.typing.touched = event.tool == layer_engine::ToolKind::Finger;
         self.layer_pen(PenEvent { phase: PenPhase::Cancel, ..event })?;
-        if self.is_text(layer, item) {
+        if balloon_key.is_none() && self.is_text(layer, item) {
             self.edit_text(layer, item, Some(point))?;
         } else {
-            let body_key = self.balloon_body_under(point).filter(|&(l, p, _)| l == layer && p == item).map_or(1, |(_, _, k)| k);
-            self.open_or_edit_balloon_body(layer, item, body_key, Some(point))?;
+            self.open_or_edit_balloon_body(layer, item, balloon_key.unwrap_or(1), Some(point))?;
         }
         Ok(true)
     }
-    fn pick_text(&mut self, event: PenEvent, (layer, item): (OccurrenceHandle, ItemId)) -> Result<(), String> {
-        let taps = std::mem::take(&mut self.typing.taps);
+    fn pick_object_tap(&mut self, event: PenEvent, picked: super::vector_moves::CanvasObjectPick) -> Result<(), String> {
+        let keep_taps = self.pick_is_text_or_balloon(picked).is_some();
+        let taps = keep_taps.then(|| std::mem::take(&mut self.typing.taps));
         let released = self.layer_pen(PenEvent { phase: PenPhase::Cancel, ..event });
-        self.typing.taps = taps;
+        if let Some(taps) = taps { self.typing.taps = taps; }
         released?;
-        self.layer_action(LayerAction::SelectContent { id: occurrence_token(layer) })?;
-        self.select_vector_items(layer, BTreeSet::from([item])).map(|_| ())
+        self.dismiss_notice();
+        self.select_canvas_object_pick(picked)
     }
     fn visit_pair_kern_info(visit: &Visit) -> Option<(u64, u64, u64, Option<f64>, bool, WritingMode)> {
         if !visit.words.selection.is_empty() || visit.words.marked.is_some() { return None; }

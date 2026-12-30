@@ -228,7 +228,7 @@ impl<R: CanvasRenderer> UiSession<R> {
     fn pick_correct_target(&self, layer: OccurrenceHandle, object: &VectorObject, point: [f64; 2], reach: f64) -> Option<PickedTarget> {
         let selected = self.selected_vector_items().filter(|s| s.layer == layer && !s.items.is_empty()).map(|s| &s.items);
         let query = object.inverse_transform().map_bounds([point[0] - reach, point[1] - reach, point[0] + reach, point[1] + reach]);
-        let candidates = self.vector_moves.index.borrow_mut().near(object, query);
+        let candidates = self.with_vector_index(layer, |idx| idx.near(object, query));
         struct Hit<'a> { pos: Position, path: &'a PathItem, plane: Affine64, stroke_half_w: f64, hit: layer_core::authored::vector::SegmentHit, edge_d: f64 }
         let mut best: Option<Hit<'_>> = None;
 
@@ -260,10 +260,11 @@ impl<R: CanvasRenderer> UiSession<R> {
         Some(PickedTarget { pos: win.pos, item: win.path.id, stroke_half_w: win.stroke_half_w, curve, s })
     }
 
-    fn find_pinch_snap_target(&self, object: &VectorObject, skip_item: ItemId, skip_subpath: usize, skip_tip: GrabbedTip, pt: [f64; 2], reach: f64) -> Option<[f64; 2]> {
+    fn find_pinch_snap_target(&self, layer: OccurrenceHandle, object: &VectorObject, skip: (ItemId, usize, GrabbedTip), pt: [f64; 2], reach: f64) -> Option<[f64; 2]> {
+        let (skip_item, skip_subpath, skip_tip) = skip;
         let pad = reach + 32.0;
         let query = object.inverse_transform().map_bounds([pt[0] - pad, pt[1] - pad, pt[0] + pad, pt[1] + pad]);
-        let candidates = self.vector_moves.index.borrow_mut().near(object, query);
+        let candidates = self.with_vector_index(layer, |idx| idx.near(object, query));
         let mut best: Option<([f64; 2], f64)> = None;
         for pos in candidates {
             let Some(Record::Path(path)) = object.record(pos) else { continue };
@@ -410,14 +411,14 @@ impl<R: CanvasRenderer> UiSession<R> {
                     let (p0, p1) = g.curve.endpoints()?;
                     let orig_tip = if tip == GrabbedTip::Start { p0 } else { p1 };
                     let cand = [orig_tip[0] + point[0] - g.grab_pt[0], orig_tip[1] + point[1] - g.grab_pt[1]];
-                    Some((g.original.clone(), g.item, g.curve.subpath_index, tip, orig_tip, cand))
+                    Some((g.layer, g.original.clone(), g.item, g.curve.subpath_index, tip, orig_tip, cand))
                 });
-                let snapped = snap_query.as_ref().and_then(|(obj, item, sub_idx, tip, _, cand)| {
-                    self.find_pinch_snap_target(obj, *item, *sub_idx, *tip, *cand, reach)
+                let snapped = snap_query.as_ref().and_then(|(layer, obj, item, sub_idx, tip, _, cand)| {
+                    self.find_pinch_snap_target(*layer, obj, (*item, *sub_idx, *tip), *cand, reach)
                 });
                 if let Some(g) = &mut self.vector_correct.gesture {
                     g.cursor = point;
-                    if let (Some(snap_pt), Some((_, _, _, _, orig_tip, _))) = (snapped, snap_query) {
+                    if let (Some(snap_pt), Some((_, _, _, _, _, orig_tip, _))) = (snapped, snap_query) {
                         g.pinch_delta = [snap_pt[0] - orig_tip[0], snap_pt[1] - orig_tip[1]];
                         g.snapped_tip = Some(snap_pt);
                     } else {

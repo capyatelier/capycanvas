@@ -912,13 +912,14 @@ fn r5_item4_vector_picking_bounds_candidates_by_chunks_reaching() {
     s.layer_edit(layer_core::Edit::Working(working)).unwrap();
 
     let vhit = s.vector_hit_snapshot().expect("vector hit snapshot");
-    let local_far = [350.0 - vhit.offset[0], 432.0 - vhit.offset[1]];
-    assert_eq!(super::canvas_hits::vector_candidate_paths(&vhit, local_far).count(), 0);
+    let (obj0, off0) = &vhit.layers[0];
+    let local_far = [350.0 - off0[0], 432.0 - off0[1]];
+    assert_eq!(super::canvas_hits::vector_candidate_paths(obj0, local_far, vhit.reach).count(), 0);
     assert!(!s.canvas_object_hits().unwrap().contains([350.0, 432.0]));
 
-    let chunk_max_x = vhit.object.chunks()[0].summary().bounds.unwrap()[2];
-    let exact_edge = [chunk_max_x + vhit.reach, 432.0 - vhit.offset[1]];
-    assert_eq!(super::canvas_hits::vector_candidate_paths(&vhit, exact_edge).count(), 4096);
+    let chunk_max_x = obj0.chunks()[0].summary().bounds.unwrap()[2];
+    let exact_edge = [chunk_max_x + vhit.reach, 432.0 - off0[1]];
+    assert_eq!(super::canvas_hits::vector_candidate_paths(obj0, exact_edge, vhit.reach).count(), 4096);
 
     let near_geom = Arc::new(PathGeometry::new(vec![Subpath::new(&[
         Anchor::corner([330.0, 432.0]),
@@ -936,15 +937,16 @@ fn r5_item4_vector_picking_bounds_candidates_by_chunks_reaching() {
     let edit = s.engine.document().vector_object_edit(vlayer, mixed_obj).unwrap();
     s.layer_edit(edit).unwrap();
     let vhit_mixed = s.vector_hit_snapshot().expect("mixed vector hit snapshot");
-    let local_near = [350.0 - vhit_mixed.offset[0], 432.0 - vhit_mixed.offset[1]];
-    let visited: Vec<u64> = super::canvas_hits::vector_candidate_paths(&vhit_mixed, local_near)
+    let (obj_m, off_m) = &vhit_mixed.layers[0];
+    let local_near = [350.0 - off_m[0], 432.0 - off_m[1]];
+    let visited: Vec<u64> = super::canvas_hits::vector_candidate_paths(obj_m, local_near, vhit_mixed.reach)
         .map(|p| p.id.0)
         .collect();
     assert_eq!(visited.len(), 64);
     assert!(visited.iter().all(|&id| id > 4032));
     assert!(s.canvas_object_hits().unwrap().contains([350.0, 432.0]));
 
-    let local_butt_miss = [357.0 - vhit_mixed.offset[0], 432.0 - vhit_mixed.offset[1]];
-    assert_eq!(super::canvas_hits::vector_candidate_paths(&vhit_mixed, local_butt_miss).count(), 64);
+    let local_butt_miss = [357.0 - off_m[0], 432.0 - off_m[1]];
+    assert_eq!(super::canvas_hits::vector_candidate_paths(obj_m, local_butt_miss, vhit_mixed.reach).count(), 64);
     assert!(!s.canvas_object_hits().unwrap().contains([357.0, 432.0]));
 }

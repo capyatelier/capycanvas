@@ -25,8 +25,7 @@ pub(super) struct FingerObjectHold {
 }
 
 enum PickedFingerObject {
-    Vector(OccurrenceHandle, layer_core::authored::vector::ItemId, Option<(layer_core::authored::vector::ItemId, u64)>),
-    Image(OccurrenceHandle, layer_core::authored::ImageObjectHandle),
+    Canvas(super::vector_moves::CanvasObjectPick),
     Ruler(layer_core::authored::PortableId),
 }
 
@@ -525,18 +524,11 @@ impl<R: CanvasRenderer> UiSession<R> {
     }
 
     fn pick_finger_object(&self, position: [f32; 2]) -> Option<PickedFingerObject> {
-        let (doc, point, reach) = (self.engine.document(), self.pointer64(position), self.vector_pick_reach(layer_engine::ToolKind::Finger));
-        let scene = doc.scene();
-        for &layer in scene.order() {
-            if !doc.layer_is_visible(layer) || doc.is_locked(layer) { continue; }
-            if let Some(object) = scene.vector_layer(layer) {
-                let offset = scene.occurrence_offset64(layer);
-                if let Some((item, body)) = self.pick_in_scope(object, [point[0] - offset[0], point[1] - offset[1]], reach, &[])
-                    .or_else(|| self.balloon_body_under(point).filter(|(l, _, _)| *l == layer).map(|(_, id, k)| (id, Some((id, k)))))
-                { return Some(PickedFingerObject::Vector(layer, item, body)); }
-            } else if let Some(image) = doc.pick_image_object_in(layer, point) { return Some(PickedFingerObject::Image(layer, image)); }
-        }
-        self.ruler_line_at(self.state.camera.input_transform().map(layer_core::Point { x: position[0], y: position[1] })).map(PickedFingerObject::Ruler)
+        let point = self.pointer64(position);
+        let reach = self.vector_pick_reach(layer_engine::ToolKind::Finger);
+        self.pick_canvas_object(point, reach, self.object_picks_all_layers())
+            .map(PickedFingerObject::Canvas)
+            .or_else(|| self.ruler_line_at(self.state.camera.input_transform().map(layer_core::Point { x: position[0], y: position[1] })).map(PickedFingerObject::Ruler))
     }
 
     pub(super) fn tap_finger_object(&mut self, position: [f32; 2], down_ns: u64, up_ns: u64) -> Result<bool, String> {
@@ -550,7 +542,11 @@ impl<R: CanvasRenderer> UiSession<R> {
             self.defer_publication(released);
             return Ok(true);
         };
-        let kind = match picked { PickedFingerObject::Vector(..) => FingerObjectKind::Vector, PickedFingerObject::Image(..) => FingerObjectKind::Image, PickedFingerObject::Ruler(_) => FingerObjectKind::Ruler };
+        let kind = match picked {
+            PickedFingerObject::Canvas(super::vector_moves::CanvasObjectPick::Vector { .. }) => FingerObjectKind::Vector,
+            PickedFingerObject::Canvas(super::vector_moves::CanvasObjectPick::Image { .. }) => FingerObjectKind::Image,
+            PickedFingerObject::Ruler(_) => FingerObjectKind::Ruler,
+        };
         if let Some(hold) = &mut self.finger.object { hold.kind = kind; } else {
             self.finger.object = Some(FingerObjectHold {
                 tool: self.current_tool_choice(), working: self.engine.document().working.clone(),
@@ -560,17 +556,16 @@ impl<R: CanvasRenderer> UiSession<R> {
         self.with_finger_object(|s| {
             if s.selection_masks.target().is_some() { s.return_to_artwork()?; }
             match picked {
-                PickedFingerObject::Vector(layer, item, body) => {
+                PickedFingerObject::Canvas(pick) => {
                     s.rulers.selected = None;
-                    s.layer_action(LayerAction::SelectContent { id: occurrence_token(layer) })?;
-                    s.select_vector_items(layer, BTreeSet::from([item]))?;
-                    if let Some((bid, bkey)) = body { s.set_active_balloon_body(layer, bid, bkey); }
-                    if body.is_some() || s.is_text(layer, item) {
+                    s.select_canvas_object_pick(pick)?;
+                    if let super::vector_moves::CanvasObjectPick::Vector { layer, item, balloon_body } = pick
+                        && (balloon_body.is_some() || s.is_text(layer, item))
+                    {
                         let (p, events) = s.finger_tap_events(position, down_ns, up_ns);
-                        for e in events { if s.text_double_click(e, p)? { break; } }
+                        for e in events { if s.object_tap_or_double_click(e, p)? { break; } }
                     }
                 }
-                PickedFingerObject::Image(layer, image) => { s.rulers.selected = None; s.select_objects(layer, BTreeSet::from([image]))?; }
                 PickedFingerObject::Ruler(id) => {
                     if s.engine.document().working.vector_items.is_some() {
                         let mut w = s.engine.document().working.clone();

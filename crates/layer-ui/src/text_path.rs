@@ -170,7 +170,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         document.working.occurrence.into_iter().chain(others).find_map(|layer| {
             let object = scene.vector_layer(layer).filter(|_| scene.visible(layer) && (anywhere || !document.is_locked(layer)))?;
             let [ox, oy] = scene.occurrence_offset64(layer);
-            let (item, plane) = self.vector_moves.index.borrow_mut().line_at(object, [point[0] - ox, point[1] - oy], reach)?;
+            let (item, plane) = self.with_vector_index(layer, |idx| idx.line_at(object, [point[0] - ox, point[1] - oy], reach))?;
             let fits = anywhere || object.path_for_text(item).is_some_and(|path| path.geometry.subpaths().len() == 1);
             fits.then(|| ((layer, item), translation([ox, oy]).compose(plane)))
         })

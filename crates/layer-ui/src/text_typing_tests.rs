@@ -326,10 +326,11 @@ fn a_double_click_with_move_opens_a_text_on_any_visible_layer() {
 }
 
 #[test]
-fn a_click_with_move_selects_a_text_on_another_layer_and_a_drag_does_not() {
+fn a_click_selects_a_text_on_another_layer_and_a_drag_moves_it_only_from_a_layer_of_objects() {
     for tool in CLICKERS {
-        for command in [CommandId::AddLayer, CommandId::NewVectorLayer] {
+        for (command, drag_picks) in [(CommandId::AddLayer, false), (CommandId::NewVectorLayer, true)] {
             let mut s = typing_session();
+            s.state.settings.finger_drawing = FingerDrawing::On;
             start_text(&mut s);
             write(&mut s, "Hello");
             text(&mut s, TextAction::Done);
@@ -338,10 +339,17 @@ fn a_click_with_move_selects_a_text_on_another_layer_and_a_drag_does_not() {
             invoke(&mut s, command);
             invoke(&mut s, CommandId::Move);
             let active = s.engine.document().working.occurrence;
-            let at = [x0 + 4., (y0 + y1) * 0.5];
+            let mut at = [x0 + 4., (y0 + y1) * 0.5];
+            let (place, _) = saved_place(&s);
             drag_text(&mut s, 200, tool, &[[x0 - 30., y0 - 30.], [x1, y1], [x1 + 30., y1 + 30.]]);
+            assert_eq!((s.engine.document().working.occurrence, saved_place(&s).0), (active, place), "{tool:?} after {command:?}: a drag from empty canvas stays in its layer");
             drag_text(&mut s, 220, tool, &[at, [at[0] + 40., at[1]], [at[0] + 80., at[1]]]);
-            assert_eq!(s.engine.document().working.occurrence, active, "{tool:?} after {command:?}: a drag stays in its layer");
+            let dragged = if drag_picks { (Some((layer, item)), Some(layer)) } else { (None, active) };
+            assert_eq!((s.selected_text(), s.engine.document().working.occurrence), dragged, "{tool:?} after {command:?}: a drag on the text");
+            let shift = if drag_picks { 80. } else { 0. };
+            assert!((saved_place(&s).0[0] - place[0] - shift).abs() < 0.01 && (saved_place(&s).0[1] - place[1]).abs() < 0.01, "{tool:?} after {command:?}: the text moves by {shift}");
+            at[0] += shift;
+            s.layer_action(LayerAction::Select { id: occurrence_token(active.unwrap()), mask: false }).unwrap();
             s.interaction.modifiers = Modifiers { shift: true, ..Default::default() };
             click_with(&mut s, tool, 300, 1, at);
             s.interaction.modifiers = Modifiers::default();

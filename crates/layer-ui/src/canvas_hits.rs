@@ -12,8 +12,7 @@ pub(super) enum TransformHit {
 
 #[derive(Debug)]
 pub(super) struct VectorHit {
-    pub(super) object: VectorObject,
-    pub(super) offset: [f64; 2],
+    pub(super) layers: Vec<(VectorObject, [f64; 2])>,
     pub(super) reach: f64,
     pub(super) frame: Option<(Frame, f64)>,
     pub(super) point_handles: Vec<[f64; 2]>,
@@ -22,14 +21,14 @@ pub(super) struct VectorHit {
     pub(super) selected: Option<Arc<std::collections::BTreeSet<layer_core::authored::vector::ItemId>>>,
 }
 
-pub(super) fn vector_candidate_paths(v: &VectorHit, local: [f64; 2]) -> impl Iterator<Item = &PathItem> {
+pub(super) fn vector_candidate_paths(object: &VectorObject, local: [f64; 2], reach: f64) -> impl Iterator<Item = &PathItem> {
     let query = [
-        (local[0] - v.reach).next_down(),
-        (local[1] - v.reach).next_down(),
-        (local[0] + v.reach).next_up(),
-        (local[1] + v.reach).next_up(),
+        (local[0] - reach).next_down(),
+        (local[1] - reach).next_down(),
+        (local[0] + reach).next_up(),
+        (local[1] + reach).next_up(),
     ];
-    v.object
+    object
         .chunks_reaching(query)
         .flat_map(|chunk| chunk.records().iter().filter_map(Record::path))
         .filter(|path| path.pickable())
@@ -96,27 +95,46 @@ impl CanvasObjectHitSnapshot {
                         if v.frame.is_some_and(|(f, r)| matches!(f.hit(point, r), Some(FrameHandle::Scale(_) | FrameHandle::Rotate))) {
                             return true;
                         }
-                        let local = [point[0] - v.offset[0], point[1] - v.offset[1]];
-                        let near = |at: [f64; 2]| (at[0] - local[0]).hypot(at[1] - local[1]) <= v.reach;
-                        let transform = v.object.transform();
-                        let inverse = v.object.inverse_transform();
-                        let unmapped = inverse.map(local);
-                        let local_tol = (v.reach * 0.1 * inverse.max_scale()).max(1e-6);
-                        let allowed = |id| v.selected.as_ref().is_none_or(|ids| v.object.direct_child_in_scope(id, &[]).is_some_and(|top| ids.contains(&top)));
-                        v.point_handles.iter().copied().any(near)
-                            || v.edited_paths.iter().any(|path| {
-                                path.geometry.subpaths().iter().any(|s| s.anchors().any(|a| near(transform.map(a.point()))))
-                                    || path.nearest_segment(unmapped, local_tol).is_some_and(|hit| {
-                                        let at = path.geometry.subpaths()[hit.subpath as usize].segment(hit.segment as usize).point(hit.t);
-                                        near(transform.map(at))
-                                    })
-                            })
-                            || vector_candidate_paths(v, local).any(|path| allowed(path.id) && path.hit_transformed(transform, inverse, local, v.reach))
-                            || (v.picks_texts && v.object.has_tree_or_text() && v.object.texts().any(|text| {
-                                !text.hidden && !text.locked && allowed(text.id) && v.object.item_bounds(text.id).is_some_and(|[x0, y0, x1, y1]| {
-                                    local[0] >= x0 - v.reach && local[0] <= x1 + v.reach && local[1] >= y0 - v.reach && local[1] <= y1 + v.reach
+                        if let Some((first, offset)) = v.layers.first() {
+                            let local = [point[0] - offset[0], point[1] - offset[1]];
+                            let near = |at: [f64; 2]| (at[0] - local[0]).hypot(at[1] - local[1]) <= v.reach;
+                            let transform = first.transform();
+                            let inverse = first.inverse_transform();
+                            let unmapped = inverse.map(local);
+                            let local_tol = (v.reach * 0.1 * inverse.max_scale()).max(1e-6);
+                            if v.point_handles.iter().copied().any(near)
+                                || v.edited_paths.iter().any(|path| {
+                                    path.geometry.subpaths().iter().any(|s| s.anchors().any(|a| near(transform.map(a.point()))))
+                                        || path.nearest_segment(unmapped, local_tol).is_some_and(|hit| {
+                                            let at = path.geometry.subpaths()[hit.subpath as usize].segment(hit.segment as usize).point(hit.t);
+                                            near(transform.map(at))
+                                        })
                                 })
-                            }))
+                            {
+                                return true;
+                            }
+                        }
+                        v.layers.iter().enumerate().any(|(idx, (object, offset))| {
+                            let local = [point[0] - offset[0], point[1] - offset[1]];
+                            let transform = object.transform();
+                            let inverse = object.inverse_transform();
+                            let allowed = |id| {
+                                idx != 0
+                                    || v.selected.as_ref().is_none_or(|ids| object.direct_child_in_scope(id, &[]).is_some_and(|top| ids.contains(&top)))
+                            };
+                            vector_candidate_paths(object, local, v.reach).any(|path| {
+                                allowed(path.id) && (path.hit_transformed(transform, inverse, local, v.reach)
+                                    || (path.balloon.is_some() && {
+                                        let body_local = object.outer_placement(path.id).and_then(Affine64::inverse).map_or(local, |inv| inv.map(local));
+                                        super::text_balloon::balloon_body_containing_local(path, body_local).is_some()
+                                    }))
+                            })
+                                || (v.picks_texts && object.has_tree_or_text() && object.texts().any(|text| {
+                                    !text.hidden && !text.locked && allowed(text.id) && object.item_bounds(text.id).is_some_and(|[x0, y0, x1, y1]| {
+                                        local[0] >= x0 - v.reach && local[0] <= x1 + v.reach && local[1] >= y0 - v.reach && local[1] <= y1 + v.reach
+                                    })
+                                }))
+                        })
                     })
             }
         }
@@ -160,6 +178,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         self.letters.picked().map(|r| (r.start, r.len)).hash(&mut h);
         self.finger.object.as_ref().map(|o| o.kind).hash(&mut h);
         self.finger_tool_command().is_some().hash(&mut h);
+        self.state.settings.object_current_layer_only.hash(&mut h);
         h.finish()
     }
 

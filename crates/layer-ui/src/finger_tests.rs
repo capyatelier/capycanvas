@@ -1381,11 +1381,17 @@ fn finger_mode_table_separates_draw_auto_and_off() {
                 invoke(&mut s, tool);
                 let sp = surface_at(&s, target_at);
                 if tool == CommandId::Move && !balloon {
-                    let cam_before = s.state.camera.view();
-                    drag(&mut s, 12, [sp.x, sp.y], [sp.x + 80., sp.y], 10);
-                    if !draws {
-                        assert_eq!((s.engine.document().working.occurrence, s.state.camera.view()), (Some(top_layer), cam_before), "{label}: drag other text");
-                    }
+                    let (cam_before, steps, (place, _)) = (s.state.camera.view(), s.engine.undo_len(), saved_place(&s));
+                    let to = [sp.x + 80., sp.y];
+                    drag(&mut s, 12, [sp.x, sp.y], to, 10);
+                    lay_out(&mut s);
+                    let picked = if touches_objects { (Some(other_layer), true, steps + 1) } else { (Some(top_layer), false, steps) };
+                    assert_eq!((s.engine.document().working.occurrence, s.selected_vector_items().is_some(), s.engine.undo_len()), picked, "{label}: Move drag other text");
+                    assert_eq!(s.state.camera.view(), cam_before, "{label}: Move drag other text keeps the view");
+                    let moved = if touches_objects { s.pointer64(to)[0] - s.pointer64([sp.x, sp.y])[0] } else { 0. };
+                    assert!((saved_place(&s).0[0] - place[0] - moved).abs() < 0.01 && (saved_place(&s).0[1] - place[1]).abs() < 0.01, "{label}: Move drag other text moves it by {moved}");
+                    s.layer_action(LayerAction::Select { id: occurrence_token(top_layer), mask: false }).unwrap();
+                    let sp = if touches_objects { surface_at(&s, [target_at[0] + moved, target_at[1]]) } else { sp };
                     tap(&mut s, 13, [sp.x, sp.y], 500);
                     finger_frames(&mut s, 550);
                     assert_eq!((s.engine.document().working.occurrence == Some(other_layer), s.selected_vector_items().is_some()), (touches_objects, touches_objects), "{label}: Move tap other text");
@@ -2965,10 +2971,11 @@ fn finger_in_object_mode_matches_pen_for_crop_at_panel_and_text_on_path() {
         assert!(s.engine.document().scene().vector_layer(layer).unwrap().path_item(bid).unwrap().clip.is_none(), "{tag}: empty tap leaves uncropped");
 
         let interior = [150., 150.];
+        let body = [290., 230.];
         tap_doc(&mut s, by_finger, 3, interior, 1_000);
         assert!(!s.choosing_balloon_target(), "{tag}: unfilled panel closes prompt");
         assert!(s.engine.document().scene().vector_layer(layer).unwrap().path_item(bid).unwrap().clip.is_some(), "{tag}: unfilled panel cropped");
-        assert!(!hit_doc(&s, empty) && !hit_doc(&s, interior), "{tag}: after answer finger hits only objects");
+        assert!(!hit_doc(&s, empty) && !hit_doc(&s, interior) && hit_doc(&s, body), "{tag}: after answer finger hits only objects");
     }
 
     for (xform_name, m, local_pt) in [
@@ -3062,7 +3069,9 @@ fn finger_in_object_mode_matches_pen_for_crop_at_panel_and_text_on_path() {
             _ => false,
         };
         assert!(on_path, "{tag}: text placed on other layer's path");
-        assert!(!hit_doc(&s, empty) && !hit_doc(&s, [400., 650.]), "{tag}: after text-on-path finger hits only active layer objects");
+        assert_eq!((hit_doc(&s, empty), hit_doc(&s, [400., 650.])), (false, !held), "{tag}: after text-on-path finger hits objects on all layers, or only the held one");
+        invoke(&mut s, CommandId::ObjectAllLayers);
+        assert!(!hit_doc(&s, [400., 650.]), "{tag}: Select on all layers off leaves the other layer alone");
     }
 
     {
@@ -3088,7 +3097,9 @@ fn finger_in_object_mode_matches_pen_for_crop_at_panel_and_text_on_path() {
         assert!(hit_doc(&s, [950., 800.]) && hit_doc(&s, [400., 500.]));
         invoke(&mut s, CommandId::CancelTransform);
         assert!(!s.choosing_text_path());
-        assert!(!hit_doc(&s, [950., 800.]) && !hit_doc(&s, [400., 500.]), "cancel text-on-path restores object-only hits");
+        assert!(!hit_doc(&s, [950., 800.]) && hit_doc(&s, [400., 500.]), "cancel text-on-path restores object-only hits");
+        invoke(&mut s, CommandId::ObjectAllLayers);
+        assert!(!hit_doc(&s, [400., 500.]), "Select on all layers off leaves the other layer alone");
     }
 
     {
@@ -3397,4 +3408,586 @@ fn finger_tap_on_empty_canvas_matches_pen_across_all_tools_modes_and_objects() {
     check_empty_tap_objects();
     check_empty_tap_all_tools();
     check_empty_tap_modes_and_invariants();
+}
+
+struct OtherLayersScene {
+    s: UiSession<Recorder>,
+    paint: OccurrenceHandle,
+    v_cur: OccurrenceHandle,
+    i_cur: OccurrenceHandle,
+    v_other: OccurrenceHandle,
+    i_other: OccurrenceHandle,
+    v_under: OccurrenceHandle,
+    cur_layers: [OccurrenceHandle; 4],
+    other_layers: [OccurrenceHandle; 4],
+    cur_pts: [[f64; 2]; 4],
+    other_pts: [[f64; 2]; 4],
+    blocked_pt: [f64; 2],
+    overlap_pt: [f64; 2],
+    empty_pt: [f64; 2],
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PickKind { Shape, Text, Balloon, Image }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PickDev { Pen, Mouse, FingerObject, FingerBrush }
+
+fn add_image_layer(s: &mut UiSession<Recorder>, name: &str, at: [f64; 2]) -> OccurrenceHandle {
+    let mut img = layer_core::ImageObject::new(layer_core::authored::Image::new(
+        rgba8_source([80, 80], |_, _| [180, 80, 40, 255]),
+    ));
+    img.affine = layer_core::authored::Affine64([1., 0., 0., 1., at[0], at[1]]);
+    let (h, edit) = s.engine.document().create_object_layer_edit(name, img, None, 0).unwrap();
+    s.engine.apply_edit(edit).unwrap();
+    h
+}
+
+fn add_vector_trio(s: &mut UiSession<Recorder>, shape_y: f64, text_x: f64, balloon_box: [f64; 4], extra_overlap: Option<[f64; 2]>) -> ([OccurrenceHandle; 3], [[f64; 2]; 3]) {
+    invoke(s, CommandId::NewVectorLayer);
+    let shape_layer = s.engine.document().working.occurrence.unwrap();
+    let mut paths = vec![straight(1, &[[80., shape_y], [200., shape_y]], false)];
+    if let Some([ox, oy]) = extra_overlap {
+        paths.push(straight(2, &[[ox - 40., oy], [ox + 40., oy]], false));
+    }
+    put_paths(s, shape_layer, paths);
+    invoke(s, CommandId::Text);
+    let tp = surface_at(s, [text_x, shape_y]);
+    pen_click(s, 1, [tp.x, tp.y]);
+    s.frame(1, 1).unwrap();
+    write(s, "hi");
+    let text_layer = s.engine.document().working.occurrence.unwrap();
+    let (tb, _) = saved_place(s);
+    let text_pt = [(tb[0] + tb[2]) * 0.5, (tb[1] + tb[3]) * 0.5];
+    text(s, TextAction::Done);
+    invoke(s, CommandId::Balloon);
+    drag_canvas(s, 2, [balloon_box[0], balloon_box[1]], [balloon_box[2], balloon_box[3]]);
+    let bal_layer = s.engine.document().working.occurrence.unwrap();
+    text(s, TextAction::Done);
+    let bal_pt = [(balloon_box[0] + balloon_box[2]) * 0.5, (balloon_box[1] + balloon_box[3]) * 0.5];
+    ([shape_layer, text_layer, bal_layer], [[140., shape_y], text_pt, bal_pt])
+}
+
+fn pen_click(s: &mut UiSession<Recorder>, id: u64, at: [f32; 2]) {
+    for (seq, phase) in [(1, PenPhase::Down), (2, PenPhase::Up)] {
+        s.pen(PenEvent { device_id: id, sequence: seq, timestamp_ns: seq * 20_000_000, surface_position: Point { x: at[0], y: at[1] }, tool: ToolKind::Pen, phase, ..event(s, seq, phase, if phase == PenPhase::Down { 1. } else { 0. }) });
+    }
+}
+
+#[inline(never)]
+fn other_layers_scene() -> OtherLayersScene {
+    let mut s = session_with(Recorder { tiled_sources: true, ..Default::default() }, Platform::Gtk);
+    s.install_text_layout(&(Arc::new(Typesetter::new(FONTS.clone())) as Arc<dyn TextLayout>));
+    let paint = s.engine.document().working.occurrence.unwrap();
+    let p0 = surface_at(&s, [60., 760.]);
+    let p1 = surface_at(&s, [160., 760.]);
+    pointer_stroke(&mut s, PointerKind::Pen, 1, [p0.x, p0.y], [p1.x, p1.y], 10);
+
+    invoke(&mut s, CommandId::NewVectorLayer);
+    let v_under = s.engine.document().working.occurrence.unwrap();
+    put_paths(&mut s, v_under, vec![straight(1, &[[80., 640.], [200., 640.]], false)]);
+    for (name, lock, hide, grouped) in [("Lck", true, false, false), ("Hid", false, true, false), ("GrpLck", true, false, true), ("GrpHid", false, true, true)] {
+        s.layer_action(LayerAction::Select { id: occurrence_token(v_under), mask: false }).unwrap();
+        invoke(&mut s, CommandId::NewVectorLayer);
+        let l = s.engine.document().working.occurrence.unwrap();
+        put_paths(&mut s, l, vec![straight(1, &[[80., 640.], [200., 640.]], false)]);
+        let target = if grouped {
+            let e = s.engine.document().group_layers_edit(&[l], layer_core::LayerBlend::Normal, name).unwrap();
+            s.layer_edit(e).unwrap();
+            s.engine.document().scene().parent(l).unwrap()
+        } else { l };
+        if lock { s.layer_action(LayerAction::Lock { id: occurrence_token(target), value: true }).unwrap(); }
+        if hide { s.layer_action(LayerAction::Visibility { id: occurrence_token(target), value: false }).unwrap(); }
+    }
+    s.layer_action(LayerAction::Select { id: occurrence_token(v_under), mask: false }).unwrap();
+
+    let ([v_cur, t_cur, b_cur], [sc, tc, bc]) = add_vector_trio(&mut s, 120., 300., [460., 70., 600., 170.], Some([140., 460.]));
+    let i_cur = add_image_layer(&mut s, "ImgCur", [660., 80.]);
+    let ([v_other, t_other, b_other], [so, to, bo]) = add_vector_trio(&mut s, 280., 300., [460., 230., 600., 330.], Some([140., 460.]));
+    let i_other = add_image_layer(&mut s, "ImgOther", [660., 240.]);
+
+    s.set_device_class(DeviceClass::Tablet);
+    s.state.settings.finger_drawing = FingerDrawing::Object;
+    OtherLayersScene {
+        s, paint, v_cur, i_cur, v_other, i_other, v_under,
+        cur_layers: [v_cur, t_cur, b_cur, i_cur],
+        other_layers: [v_other, t_other, b_other, i_other],
+        cur_pts: [sc, tc, bc, [680., 100.]],
+        other_pts: [so, to, bo, [680., 260.]],
+        blocked_pt: [140., 640.],
+        overlap_pt: [140., 460.],
+        empty_pt: [900., 880.],
+    }
+}
+
+fn send_pick(s: &mut UiSession<Recorder>, dev: PickDev, doc_pt: [f64; 2], drag_by: Option<[f32; 2]>, ms: u64) {
+    let sp = surface_at(s, doc_pt);
+    let from = [sp.x, sp.y];
+    match (dev, drag_by) {
+        (PickDev::Pen, None) => { pointer_stroke(s, PointerKind::Pen, 20, from, from, ms); }
+        (PickDev::Pen, Some(d)) => { pointer_stroke(s, PointerKind::Pen, 20, from, [from[0] + d[0], from[1] + d[1]], ms); }
+        (PickDev::Mouse, None) => { pointer_stroke(s, PointerKind::Mouse, 21, from, from, ms); }
+        (PickDev::Mouse, Some(d)) => { pointer_stroke(s, PointerKind::Mouse, 21, from, [from[0] + d[0], from[1] + d[1]], ms); }
+        (PickDev::FingerObject | PickDev::FingerBrush, None) => { finger_tap(s, 22, from, ms); finger_frames(s, ms + 60); }
+        (PickDev::FingerObject, Some(d)) => { finger_drag(s, 22, from, [from[0] + d[0], from[1] + d[1]], ms); }
+        (PickDev::FingerBrush, Some(d)) => {
+            finger_tap(s, 22, from, ms);
+            finger_frames(s, ms + 60);
+            if s.finger_object_held() { finger_drag(s, 23, from, [from[0] + d[0], from[1] + d[1]], ms + 400); }
+        }
+    }
+}
+
+#[inline(never)]
+fn check_object_pick_matrix() {
+    let kinds = [PickKind::Shape, PickKind::Text, PickKind::Balloon, PickKind::Image];
+    let devs = [PickDev::Pen, PickDev::Mouse, PickDev::FingerObject, PickDev::FingerBrush];
+    let mut sc = other_layers_scene();
+    let mut clock = 500u64;
+    for (k_idx, kind) in kinds.into_iter().enumerate() {
+        for dev in devs {
+            for all_layers in [true, false] {
+                for same_layer in [true, false] {
+                    sc.s.end_finger_object_hold();
+                    if sc.s.command(CommandId::ObjectAllLayers).selected != all_layers {
+                        invoke(&mut sc.s, CommandId::ObjectAllLayers);
+                    }
+                    let target_layer = if same_layer { sc.cur_layers[k_idx] } else { sc.other_layers[k_idx] };
+                    let start_layer = if same_layer { target_layer } else if kind == PickKind::Image { sc.v_cur } else { sc.i_cur };
+                    sc.s.layer_action(LayerAction::Select { id: occurrence_token(start_layer), mask: false }).unwrap();
+                    let _ = sc.s.select_vector_items(start_layer, std::collections::BTreeSet::new());
+                    invoke(&mut sc.s, if dev == PickDev::FingerBrush { CommandId::Brush } else { CommandId::Move });
+                    let pt = if same_layer { sc.cur_pts[k_idx] } else { sc.other_pts[k_idx] };
+                    let before = sc.s.engine.document().artwork.clone();
+                    let expect_pick = same_layer || all_layers;
+                    clock += 1000;
+                    send_pick(&mut sc.s, dev, pt, Some([30., 12.]), clock);
+                    if expect_pick {
+                        assert_eq!(sc.s.engine.document().working.occurrence, Some(target_layer), "{kind:?}/{dev:?}/all={all_layers}/same={same_layer}: layer");
+                        assert_ne!(sc.s.engine.document().artwork, before, "{kind:?}/{dev:?}/all={all_layers}/same={same_layer}: drag moves");
+                        invoke(&mut sc.s, CommandId::Undo);
+                        assert_eq!(sc.s.engine.document().artwork, before);
+                    } else {
+                        assert_ne!(sc.s.engine.document().working.occurrence, Some(target_layer), "{kind:?}/{dev:?}/all={all_layers}/same={same_layer}: stays off other layer");
+                        assert_eq!(sc.s.engine.document().artwork, before, "{kind:?}/{dev:?}/all={all_layers}/same={same_layer}: no move");
+                    }
+                }
+            }
+        }
+    }
+    if !sc.s.command(CommandId::ObjectAllLayers).selected { invoke(&mut sc.s, CommandId::ObjectAllLayers); }
+    for dev in devs {
+        sc.s.end_finger_object_hold();
+        sc.s.layer_action(LayerAction::Select { id: occurrence_token(sc.v_cur), mask: false }).unwrap();
+        invoke(&mut sc.s, if dev == PickDev::FingerBrush { CommandId::Brush } else { CommandId::Move });
+        clock += 1000;
+        send_pick(&mut sc.s, dev, sc.blocked_pt, None, clock);
+        assert_eq!(sc.s.engine.document().working.occurrence, Some(sc.v_under), "{dev:?}: locked/hidden layers and groups pass through");
+    }
+}
+
+#[inline(never)]
+fn check_priority_paint_rules_six_and_settings() {
+    let mut sc = other_layers_scene();
+    for dev in [PickDev::Pen, PickDev::Mouse, PickDev::FingerObject, PickDev::FingerBrush] {
+        sc.s.end_finger_object_hold();
+        sc.s.layer_action(LayerAction::Select { id: occurrence_token(sc.v_cur), mask: false }).unwrap();
+        invoke(&mut sc.s, if dev == PickDev::FingerBrush { CommandId::Brush } else { CommandId::Move });
+        send_pick(&mut sc.s, dev, sc.overlap_pt, None, 1000 + dev as u64 * 1000);
+        assert_eq!(sc.s.engine.document().working.occurrence, Some(sc.v_cur), "{dev:?}: current layer beats higher overlapping layer");
+    }
+
+    let mut sc = other_layers_scene();
+    let img_over_handle = add_image_layer(&mut sc.s, "BehindHandle", [185., 105.]);
+    sc.s.layer_action(LayerAction::Select { id: occurrence_token(sc.v_cur), mask: false }).unwrap();
+    invoke(&mut sc.s, CommandId::Move);
+    send_pick(&mut sc.s, PickDev::Pen, sc.cur_pts[0], None, 1000);
+    let corner = sc.s.vector_frame().unwrap().handles(f64::from(sc.s.ruler_reach()))
+        .into_iter().find(|(h, _)| matches!(h, super::transform_frame::FrameHandle::Scale(_))).unwrap().1;
+    send_pick(&mut sc.s, PickDev::Pen, corner, Some([20., 10.]), 2000);
+    assert_eq!(sc.s.engine.document().working.occurrence, Some(sc.v_cur), "selected frame handle wins over other layer");
+    assert_ne!(sc.s.engine.document().working.occurrence, Some(img_over_handle));
+
+    for all_layers in [true, false] {
+        for (k_idx, kind) in [PickKind::Shape, PickKind::Text, PickKind::Balloon, PickKind::Image].into_iter().enumerate() {
+            let mut sc = other_layers_scene();
+            if sc.s.command(CommandId::ObjectAllLayers).selected != all_layers { invoke(&mut sc.s, CommandId::ObjectAllLayers); }
+            sc.s.layer_action(LayerAction::Select { id: occurrence_token(sc.paint), mask: false }).unwrap();
+            invoke(&mut sc.s, CommandId::Move);
+            let pt = sc.other_pts[k_idx];
+            let target = sc.other_layers[k_idx];
+            let off0 = sc.s.engine.document().layer_offset(sc.paint);
+            send_pick(&mut sc.s, PickDev::Pen, pt, Some([24., 10.]), 1000);
+            assert_eq!(sc.s.engine.document().working.occurrence, Some(sc.paint), "paint drag keeps paint active ({kind:?}, all={all_layers})");
+            assert_ne!(sc.s.engine.document().layer_offset(sc.paint), off0, "paint drag moves paint ({kind:?})");
+            invoke(&mut sc.s, CommandId::Undo);
+            send_pick(&mut sc.s, PickDev::Pen, pt, None, 2000);
+            assert_eq!(sc.s.engine.document().working.occurrence == Some(target), all_layers, "paint tap picks ({kind:?}, all={all_layers})");
+        }
+        for mode in [FingerDrawing::Object, FingerDrawing::On] {
+            let mut sc = other_layers_scene();
+            sc.s.state.settings.finger_drawing = mode;
+            if sc.s.command(CommandId::ObjectAllLayers).selected != all_layers { invoke(&mut sc.s, CommandId::ObjectAllLayers); }
+            sc.s.layer_action(LayerAction::Select { id: occurrence_token(sc.paint), mask: false }).unwrap();
+            invoke(&mut sc.s, CommandId::Move);
+            let (draws, picks) = (mode == FingerDrawing::On, all_layers && mode == FingerDrawing::Object);
+            let places = |s: &UiSession<Recorder>| (s.engine.document().layer_offset(sc.paint), s.engine.document().scene().vector_layer(sc.v_other).unwrap().clone());
+            let before = places(&sc.s);
+            send_pick(&mut sc.s, PickDev::FingerObject, sc.other_pts[0], Some([24., 10.]), 3000);
+            let after = places(&sc.s);
+            assert_eq!((after.0 != before.0, after.1 != before.1), (draws, picks), "finger drag on paint moves paint only in Draw ({mode:?}, all={all_layers})");
+            assert_eq!(sc.s.engine.document().working.occurrence, Some(if picks { sc.v_other } else { sc.paint }), "{mode:?}, all={all_layers}");
+            if draws {
+                invoke(&mut sc.s, CommandId::Undo);
+                send_pick(&mut sc.s, PickDev::FingerObject, sc.other_pts[0], None, 4000);
+                assert_eq!(sc.s.engine.document().working.occurrence == Some(sc.v_other), all_layers, "finger tap on paint picks in Draw (all={all_layers})");
+            }
+        }
+    }
+
+    let mut sc = other_layers_scene();
+    let hover_segments = |s: &mut UiSession<Recorder>, doc_pt: [f64; 2]| {
+        let sp = surface_at(s, doc_pt);
+        s.cursor_input(Some(PenEvent { surface_position: sp, phase: PenPhase::Hover, tool: ToolKind::Mouse, ..event(s, 1, PenPhase::Hover, 0.) }));
+        let mut segs = Vec::new();
+        s.append_layer_overlay(&mut segs);
+        segs.len()
+    };
+    invoke(&mut sc.s, CommandId::Move);
+    sc.s.layer_action(LayerAction::Select { id: occurrence_token(sc.v_cur), mask: false }).unwrap();
+    assert!(hover_segments(&mut sc.s, sc.other_pts[0]) > 0, "vector layer active lights other layer path");
+    sc.s.layer_action(LayerAction::Select { id: occurrence_token(sc.i_cur), mask: false }).unwrap();
+    let img_only = hover_segments(&mut sc.s, sc.empty_pt);
+    assert!(hover_segments(&mut sc.s, sc.other_pts[0]) > img_only, "image layer active lights other layer path");
+    sc.s.layer_action(LayerAction::Select { id: occurrence_token(sc.paint), mask: false }).unwrap();
+    assert_eq!(hover_segments(&mut sc.s, sc.other_pts[0]), 0, "paint layer active does not light other layer path");
+    let ge = sc.s.engine.document().group_layers_edit(&[sc.paint], layer_core::LayerBlend::Normal, "PaintGrp").unwrap();
+    sc.s.layer_edit(ge).unwrap();
+    let grp = sc.s.engine.document().scene().parent(sc.paint).unwrap();
+    sc.s.layer_action(LayerAction::Select { id: occurrence_token(grp), mask: false }).unwrap();
+    invoke(&mut sc.s, CommandId::Move);
+    assert_eq!(hover_segments(&mut sc.s, sc.other_pts[0]), 0, "group active does not light other layer path");
+    send_pick(&mut sc.s, PickDev::Pen, sc.other_pts[0], Some([20., 0.]), 1000);
+    assert_eq!(sc.s.engine.document().working.occurrence, Some(grp), "group drag stays on group");
+    invoke(&mut sc.s, CommandId::Undo);
+    send_pick(&mut sc.s, PickDev::Pen, sc.other_pts[0], None, 2000);
+    assert_eq!(sc.s.engine.document().working.occurrence, Some(sc.v_other), "group tap picks object");
+
+    let mut sc = other_layers_scene();
+    sc.s.layer_action(LayerAction::Select { id: occurrence_token(sc.paint), mask: false }).unwrap();
+    invoke(&mut sc.s, CommandId::Move);
+    let sel = rectangle([40., 40., 220., 340.]);
+    select(&mut sc.s, sel);
+    assert_eq!(hover_segments(&mut sc.s, sc.other_pts[0]), hover_segments(&mut sc.s, sc.empty_pt), "pixel selection does not light other layer path");
+    send_pick(&mut sc.s, PickDev::Pen, sc.other_pts[0], Some([20., 0.]), 1000);
+    assert_eq!(sc.s.engine.document().working.occurrence, Some(sc.paint), "pixel selection drag stays on paint");
+    invoke(&mut sc.s, CommandId::Undo);
+    send_pick(&mut sc.s, PickDev::Pen, sc.other_pts[0], None, 2000);
+    assert_eq!(sc.s.engine.document().working.occurrence, Some(sc.v_other), "pixel selection tap picks object");
+
+    let mut sc = other_layers_scene();
+    let pid = occurrence_token(sc.paint);
+    sc.s.layer_action(LayerAction::AddMask { id: pid, replace: false }).unwrap();
+    sc.s.layer_action(LayerAction::Select { id: pid, mask: true }).unwrap();
+    invoke(&mut sc.s, CommandId::Move);
+    assert_eq!(hover_segments(&mut sc.s, sc.other_pts[0]), 0, "mask target does not light other layer path");
+    send_pick(&mut sc.s, PickDev::Pen, sc.other_pts[0], Some([20., 0.]), 1000);
+    assert_eq!(sc.s.engine.document().working.occurrence, Some(sc.paint), "mask drag stays on mask");
+    invoke(&mut sc.s, CommandId::Undo);
+    send_pick(&mut sc.s, PickDev::Pen, sc.other_pts[0], None, 2000);
+    assert_eq!(sc.s.engine.document().working.occurrence, Some(sc.v_other), "mask tap picks object");
+
+    let mut sc = other_layers_scene();
+    sc.s.layer_action(LayerAction::Select { id: occurrence_token(sc.v_cur), mask: false }).unwrap();
+    invoke(&mut sc.s, CommandId::Move);
+    let from = surface_at(&sc.s, [40., 240.]);
+    let to = surface_at(&sc.s, [240., 320.]);
+    pointer_stroke(&mut sc.s, PointerKind::Pen, 30, [from.x, from.y], [to.x, to.y], 1000);
+    assert_eq!(sc.s.engine.document().working.occurrence, Some(sc.v_cur), "marquee stays on current layer");
+    invoke(&mut sc.s, CommandId::SelectAll);
+    assert_eq!(sc.s.engine.document().working.occurrence, Some(sc.v_cur));
+    assert_eq!(sc.s.selected_vector_items().map(|v| v.layer), Some(sc.v_cur), "Select All stays on current layer");
+    send_pick(&mut sc.s, PickDev::Pen, sc.empty_pt, None, 2000);
+    assert!(sc.s.selected_vector_items().is_none(), "empty tap clears selection");
+    invoke(&mut sc.s, CommandId::EditPoints);
+    send_pick(&mut sc.s, PickDev::Pen, sc.other_pts[0], None, 3000);
+    assert_eq!(sc.s.engine.document().working.occurrence, Some(sc.v_cur), "Edit Points stays on current layer");
+    invoke(&mut sc.s, CommandId::CorrectLine);
+    send_pick(&mut sc.s, PickDev::Pen, sc.other_pts[0], Some([10., 10.]), 4000);
+    assert_eq!(sc.s.engine.document().working.occurrence, Some(sc.v_cur), "Correct Line stays on current layer");
+
+    let mut sc = other_layers_scene();
+    invoke(&mut sc.s, CommandId::Move);
+    sc.s.frame(1, 1).unwrap();
+    let cmd = sc.s.command(CommandId::ObjectAllLayers);
+    assert!(cmd.checkable && cmd.enabled && cmd.selected);
+    assert_eq!(cmd.label.as_ref(), "Select on all layers");
+    assert_eq!(CommandId::ObjectAllLayers.icon(), Some("layers"));
+    assert!(sc.s.state.tool_settings_panel().rows.iter().any(|r| matches!(r, ToolPanelRow::Check(item) if item.command == CommandId::ObjectAllLayers)));
+    sc.s.dispatch(UiAction::RestoreWorkspace { workspace: Box::new(WorkspaceState { layout: WorkspacePreset::Painter.layout(Platform::Gtk), ..WorkspaceState::default() }) }).unwrap();
+    sc.s.layer_action(LayerAction::Select { id: occurrence_token(sc.paint), mask: false }).unwrap();
+    invoke(&mut sc.s, CommandId::Move);
+    sc.s.frame(2, 2).unwrap();
+    let bar = sc.s.state.settings_bar.as_ref().expect("Sketch settings bar");
+    assert!(bar.entries.iter().any(|e| e.id == "object_all_layers" && e.visible));
+    assert!(bar.items.iter().any(|i| matches!(&i.option, ToolOption::Action { state, .. } if state.id == CommandId::ObjectAllLayers)));
+    let mut ph = session(Platform::Android);
+    ph.dispatch(UiAction::RestoreWorkspace { workspace: Box::new(WorkspaceState { layout: WorkspacePreset::Painter.layout(Platform::Android), ..WorkspaceState::default() }) }).unwrap();
+    ph.state.phone.preset = WorkspacePreset::Painter;
+    ph.mutate_session(|m| m.workspace.layout.set_phone_tool_settings_bar(WorkspacePreset::Painter, true)).unwrap();
+    ph.set_viewport([412., 891.], [412, 891]).unwrap();
+    invoke(&mut ph, CommandId::Move);
+    ph.frame(1, 1).unwrap();
+    assert!(ph.state.settings_bar.as_ref().is_some_and(|b| b.entries.iter().any(|e| e.id == "object_all_layers")));
+
+    let default_json = serde_json::to_value(&sc.s.state.settings).unwrap();
+    assert!(default_json.get("object_current_layer_only").is_none(), "default is omitted in JSON");
+    invoke(&mut sc.s, CommandId::ObjectAllLayers);
+    assert!(!sc.s.command(CommandId::ObjectAllLayers).selected);
+    let saved = sc.s.state.requests.iter().rev().find_map(|r| match &r.kind { HostRequestKind::SaveSettings { settings } => Some((**settings).clone()), _ => None }).expect("saved");
+    assert!(saved.object_current_layer_only);
+    let mut restored = session(Platform::Gtk);
+    restored.dispatch(UiAction::RestoreSettings { settings: Box::new(saved) }).unwrap();
+    assert!(!restored.command(CommandId::ObjectAllLayers).selected);
+    let old: Settings = serde_json::from_str("{}").unwrap();
+    assert!(!old.object_current_layer_only, "missing key defaults to on");
+
+    sc.s.layer_action(LayerAction::Select { id: occurrence_token(sc.i_cur), mask: false }).unwrap();
+    invoke(&mut sc.s, CommandId::ScaleRotate);
+    assert!(!sc.s.state.tool_actions.iter().any(|a| a.command == CommandId::ObjectAllLayers), "Transform has no checkbox");
+    send_pick(&mut sc.s, PickDev::Pen, sc.other_pts[3], None, 5000);
+    assert_eq!(sc.s.engine.document().working.occurrence, Some(sc.i_other), "Transform stays unchanged");
+}
+
+#[test]
+fn object_pick_across_layers_table_priority_rules_and_persistence() {
+    check_object_pick_matrix();
+    check_priority_paint_rules_six_and_settings();
+}
+
+#[test]
+fn double_tap_on_text_of_another_layer_opens_typing() {
+    let mut sc = other_layers_scene();
+    let text_layer = sc.other_layers[1];
+    let text_pt = sc.other_pts[1];
+    let mut clock = 1000u64;
+    for (start_name, start_layer) in [("vector", sc.v_cur), ("paint", sc.paint)] {
+        for dev in [PickDev::Pen, PickDev::Mouse, PickDev::FingerObject, PickDev::FingerBrush] {
+            if start_layer == sc.v_cur && dev == PickDev::FingerBrush { continue; }
+            sc.s.end_finger_object_hold();
+            if sc.s.typing.open() { text(&mut sc.s, TextAction::Done); }
+            if !sc.s.command(CommandId::ObjectAllLayers).selected { invoke(&mut sc.s, CommandId::ObjectAllLayers); }
+            sc.s.layer_action(LayerAction::Select { id: occurrence_token(start_layer), mask: false }).unwrap();
+            invoke(&mut sc.s, if dev == PickDev::FingerBrush { CommandId::Brush } else { CommandId::Move });
+            let sp = surface_at(&sc.s, text_pt);
+            let pos = [sp.x, sp.y];
+            clock += 1000;
+            match dev {
+                PickDev::Pen | PickDev::Mouse => {
+                    let kind = if dev == PickDev::Pen { PointerKind::Pen } else { PointerKind::Mouse };
+                    let id = if dev == PickDev::Pen { 40 } else { 41 };
+                    pointer_stroke(&mut sc.s, kind, id, pos, pos, clock);
+                    pointer_stroke(&mut sc.s, kind, id, pos, pos, clock + 120);
+                }
+                PickDev::FingerObject | PickDev::FingerBrush => {
+                    finger_tap(&mut sc.s, 42, pos, clock);
+                    finger_tap(&mut sc.s, 43, pos, clock + 120);
+                    finger_frames(&mut sc.s, clock + 200);
+                }
+            }
+            assert!(sc.s.typing.open(), "{start_name}/{dev:?}: double tap opens typing");
+            assert_eq!(sc.s.engine.document().working.occurrence, Some(text_layer), "{start_name}/{dev:?}: switches to text layer");
+            text(&mut sc.s, TextAction::Done);
+        }
+    }
+    sc.s.end_finger_object_hold();
+    invoke(&mut sc.s, CommandId::ObjectAllLayers);
+    sc.s.layer_action(LayerAction::Select { id: occurrence_token(sc.v_cur), mask: false }).unwrap();
+    invoke(&mut sc.s, CommandId::Move);
+    let sp = surface_at(&sc.s, text_pt);
+    let pos = [sp.x, sp.y];
+    pointer_stroke(&mut sc.s, PointerKind::Pen, 40, pos, pos, clock + 2000);
+    pointer_stroke(&mut sc.s, PointerKind::Pen, 40, pos, pos, clock + 2120);
+    assert!(!sc.s.typing.open(), "checkbox off keeps other-layer text closed");
+    assert_eq!(sc.s.engine.document().working.occurrence, Some(sc.v_cur));
+}
+
+#[test]
+fn cancelling_other_layer_drag_restores_layer_selection_and_masks() {
+    let mut sc = other_layers_scene();
+    for layer in [sc.v_cur, sc.i_cur, sc.paint] {
+        sc.s.layer_action(LayerAction::AddMask { id: occurrence_token(layer), replace: false }).unwrap();
+    }
+    let grp_items = sc.s.engine.document().scene().vector_layer(sc.v_cur).unwrap().pickable_children_in_scope(&[]);
+    let obj_cur = sc.s.engine.document().scene().vector_layer(sc.v_cur).unwrap().clone();
+    let (grouped, group_id) = obj_cur.group_items(&grp_items).unwrap();
+    let g_edit = sc.s.engine.document().vector_object_edit(sc.v_cur, grouped).unwrap();
+    sc.s.layer_edit(g_edit).unwrap();
+    let inner_item = *sc.s.engine.document().scene().vector_layer(sc.v_cur).unwrap()
+        .pickable_children_in_scope(&[group_id]).iter().next().unwrap();
+
+    let prepare = |s: &mut UiSession<Recorder>, start: OccurrenceHandle, group: Option<(OccurrenceHandle, ItemId, ItemId)>| {
+        s.end_finger_object_hold();
+        s.layer_action(LayerAction::Select { id: occurrence_token(start), mask: false }).unwrap();
+        invoke(s, CommandId::Move);
+        if let Some((vl, gid, item)) = group {
+            s.select_vector_items(vl, [gid].into()).unwrap();
+            invoke(s, CommandId::EditPoints);
+            s.select_vector_items(vl, [item].into()).unwrap();
+            invoke(s, CommandId::Move);
+            assert_eq!(s.vector_group_scope(vl), vec![gid]);
+        }
+        assert!(s.engine.document().scene().mask(start).is_some());
+    };
+
+    let targets = [("vector", sc.v_other, sc.other_pts[0]), ("image", sc.i_other, sc.other_pts[3])];
+    let mut clock = 1000u64;
+
+    for (start_name, start_layer, group) in [
+        ("vector_with_mask_and_group", sc.v_cur, Some((sc.v_cur, group_id, inner_item))),
+        ("image_with_mask", sc.i_cur, None),
+    ] {
+        for (target_name, target_layer, target_pt) in targets {
+            for kind in [PointerKind::Pen, PointerKind::Mouse] {
+                prepare(&mut sc.s, start_layer, group);
+                let before_working = sc.s.engine.document().working.clone();
+                let before_art = sc.s.engine.document().artwork.clone();
+                let before_scope = sc.s.vector_group_scope(start_layer);
+                let checkpoint = sc.s.engine.checkpoint();
+                let sp = surface_at(&sc.s, target_pt);
+                let from = [sp.x, sp.y];
+                let to = [from[0] + 30., from[1] + 15.];
+                let tool = if kind == PointerKind::Pen { ToolKind::Pen } else { ToolKind::Mouse };
+                let id = if kind == PointerKind::Pen { 50 } else { 51 };
+                clock += 1000;
+                for (seq, (phase, pos, dt)) in [(ContactPhase::Down, from, 0u64), (ContactPhase::Move, to, 20)].into_iter().enumerate() {
+                    let t = 1_000_000_000 + (clock + dt) * 1_000_000;
+                    let r = sc.s.input(pointer_input(id, phase, kind, PointerButton::Primary, pos, t)).unwrap();
+                    assert!(r.paint, "{start_name}/{target_name}/{kind:?}: press starts drag");
+                    sc.s.pen(PenEvent { device_id: id, sequence: (seq + 1) as u64, timestamp_ns: t,
+                        surface_position: Point { x: pos[0], y: pos[1] }, tool, phase: pen_phase(phase), ..event(&sc.s, (seq + 1) as u64, pen_phase(phase), 1.) });
+                }
+                assert_eq!(sc.s.engine.document().working.occurrence, Some(target_layer), "{start_name}/{target_name}/{kind:?}: switched during drag");
+                let esc = sc.s.input(UiInput::Key { key: "Escape".into(), latin: None, pressed: true, repeat: false, modifiers: Modifiers::default(), divider: None, editing: false }).unwrap();
+                assert!(esc.handled && esc.cancel_paint);
+                let t_up = 1_000_000_000 + (clock + 40) * 1_000_000;
+                let _ = sc.s.input(pointer_input(id, ContactPhase::Up, kind, PointerButton::Primary, to, t_up)).unwrap();
+                sc.s.frame(t_up, t_up).unwrap();
+                let after = &sc.s.engine.document().working;
+                assert_eq!(after.occurrence, before_working.occurrence, "Escape/{start_name}/{target_name}/{kind:?}: layer");
+                assert_eq!(after.layer_selection, before_working.layer_selection, "Escape/{start_name}/{target_name}/{kind:?}: layer selection");
+                assert_eq!(after.vector_items, before_working.vector_items, "Escape/{start_name}/{target_name}/{kind:?}: vector selection");
+                assert_eq!(after.target, before_working.target, "Escape/{start_name}/{target_name}/{kind:?}: target");
+                assert_eq!(after.inspect_mask, before_working.inspect_mask, "Escape/{start_name}/{target_name}/{kind:?}: inspect_mask");
+                assert_eq!(sc.s.vector_group_scope(start_layer), before_scope, "Escape/{start_name}/{target_name}/{kind:?}: group_scope");
+                assert_eq!(sc.s.engine.document().artwork, before_art, "Escape/{start_name}/{target_name}/{kind:?}: artwork");
+                assert_eq!(sc.s.engine.checkpoint(), checkpoint, "Escape/{start_name}/{target_name}/{kind:?}: checkpoint");
+            }
+        }
+    }
+
+    for (start_name, start_layer, group) in [
+        ("vector_with_mask_and_group", sc.v_cur, Some((sc.v_cur, group_id, inner_item))),
+        ("image_with_mask", sc.i_cur, None),
+        ("paint_with_mask", sc.paint, None),
+    ] {
+        for (target_name, target_layer, target_pt) in targets {
+            prepare(&mut sc.s, start_layer, group);
+            let before_working = sc.s.engine.document().working.clone();
+            let before_art = sc.s.engine.document().artwork.clone();
+            let before_scope = sc.s.vector_group_scope(start_layer);
+            let checkpoint = sc.s.engine.checkpoint();
+            let sp = surface_at(&sc.s, target_pt);
+            let from = [sp.x, sp.y];
+            let to = [from[0] + 30., from[1] + 15.];
+            clock += 1000;
+            finger_sample(&mut sc.s, 60, ContactPhase::Down, from, clock);
+            assert_eq!(sc.s.engine.document().working.occurrence, Some(target_layer), "2nd_finger/{start_name}/{target_name}: switched during drag");
+            finger_sample(&mut sc.s, 60, ContactPhase::Move, to, clock + 30);
+            finger_sample(&mut sc.s, 61, ContactPhase::Down, [from[0] + 120., from[1] + 80.], clock + 60);
+            finger_sample(&mut sc.s, 60, ContactPhase::Up, to, clock + 90);
+            finger_sample(&mut sc.s, 61, ContactPhase::Up, [from[0] + 120., from[1] + 80.], clock + 100);
+            finger_frames(&mut sc.s, clock + 120);
+            let after = &sc.s.engine.document().working;
+            assert_eq!(after.occurrence, before_working.occurrence, "2nd_finger/{start_name}/{target_name}: layer");
+            assert_eq!(after.layer_selection, before_working.layer_selection, "2nd_finger/{start_name}/{target_name}: layer selection");
+            assert_eq!(after.vector_items, before_working.vector_items, "2nd_finger/{start_name}/{target_name}: vector selection");
+            assert_eq!(after.target, before_working.target, "2nd_finger/{start_name}/{target_name}: target");
+            assert_eq!(after.inspect_mask, before_working.inspect_mask, "2nd_finger/{start_name}/{target_name}: inspect_mask");
+            assert_eq!(sc.s.vector_group_scope(start_layer), before_scope, "2nd_finger/{start_name}/{target_name}: group_scope");
+            assert_eq!(sc.s.engine.document().artwork, before_art, "2nd_finger/{start_name}/{target_name}: artwork");
+            assert_eq!(sc.s.engine.checkpoint(), checkpoint, "2nd_finger/{start_name}/{target_name}: checkpoint");
+        }
+    }
+
+    sc.s.layer_action(LayerAction::ShowMask { id: occurrence_token(sc.paint), value: true }).unwrap();
+    invoke(&mut sc.s, CommandId::Move);
+    let mask_before = sc.s.engine.document().working.clone();
+    let art_before = sc.s.engine.document().artwork.clone();
+    let cp_before = sc.s.engine.checkpoint();
+    assert_eq!(mask_before.inspect_mask, Some(sc.paint));
+    assert!(matches!(mask_before.target, Some(layer_core::authored::SourceTarget::Coverage(_))));
+    let sp = surface_at(&sc.s, sc.other_pts[0]);
+    let from = [sp.x, sp.y];
+    let to = [from[0] + 30., from[1] + 15.];
+    clock += 1000;
+    for (seq, (phase, pos, dt)) in [(ContactPhase::Down, from, 0u64), (ContactPhase::Move, to, 20)].into_iter().enumerate() {
+        let t = 1_000_000_000 + (clock + dt) * 1_000_000;
+        let r = sc.s.input(pointer_input(70, phase, PointerKind::Pen, PointerButton::Primary, pos, t)).unwrap();
+        assert!(r.paint);
+        sc.s.pen(PenEvent { device_id: 70, sequence: (seq + 1) as u64, timestamp_ns: t,
+            surface_position: Point { x: pos[0], y: pos[1] }, tool: ToolKind::Pen, phase: pen_phase(phase), ..event(&sc.s, (seq + 1) as u64, pen_phase(phase), 1.) });
+    }
+    let esc = sc.s.input(UiInput::Key { key: "Escape".into(), latin: None, pressed: true, repeat: false, modifiers: Modifiers::default(), divider: None, editing: false }).unwrap();
+    assert!(esc.handled && esc.cancel_paint);
+    let t_up = 1_000_000_000 + (clock + 40) * 1_000_000;
+    let _ = sc.s.input(pointer_input(70, ContactPhase::Up, PointerKind::Pen, PointerButton::Primary, to, t_up)).unwrap();
+    sc.s.frame(t_up, t_up).unwrap();
+    assert_eq!(sc.s.engine.document().working.occurrence, mask_before.occurrence, "Escape mask drag restores layer");
+    assert_eq!(sc.s.engine.document().working.target, mask_before.target, "Escape mask drag restores mask target");
+    assert_eq!(sc.s.engine.document().working.inspect_mask, mask_before.inspect_mask, "Escape mask drag restores inspect_mask");
+    assert_eq!(sc.s.engine.document().artwork, art_before, "Escape mask drag restores mask position");
+    assert_eq!(sc.s.engine.checkpoint(), cp_before, "Escape mask drag keeps checkpoint");
+}
+
+#[test]
+fn object_pick_and_hover_with_100k_paths_on_other_layer_reuses_spatial_index() {
+    use layer_core::authored::vector::{Anchor, ItemId, Paint, PaintEntry, PathGeometry, PathItem, Record, Stroke, Style, Subpath, VectorObject};
+    let mut s = session(Platform::Gtk);
+    invoke(&mut s, CommandId::NewVectorLayer);
+    let huge = s.engine.document().working.occurrence.unwrap();
+    let stroke = Arc::new(Style::new(vec![PaintEntry::Stroke(Stroke::new(Paint::color(layer_core::color::RgbColor::BLACK), 2.))]));
+    let records: Vec<Record> = (1..=100_000u64).map(|i| {
+        let (x, y) = (250. + (i % 500) as f64 * 1.4, 100. + (i / 500) as f64 * 3.5);
+        let geom = Arc::new(PathGeometry::new(vec![Subpath::new(&[Anchor::corner([x, y]), Anchor::corner([x + 1.0, y])], false)]).unwrap());
+        Record::Path(PathItem::new(ItemId(i), geom, Arc::clone(&stroke)))
+    }).collect();
+    let edit = s.engine.document().vector_object_edit(huge, VectorObject::from_records(records)).unwrap();
+    s.layer_edit(edit).unwrap();
+
+    invoke(&mut s, CommandId::NewVectorLayer);
+    let cur = s.engine.document().working.occurrence.unwrap();
+    put_paths(&mut s, cur, vec![straight(1, &[[40., 40.], [180., 40.]], false)]);
+    invoke(&mut s, CommandId::Move);
+
+    let hover_at = |s: &mut UiSession<Recorder>, doc_pt: [f64; 2]| {
+        let sp = surface_at(s, doc_pt);
+        s.cursor_input(Some(PenEvent { surface_position: sp, phase: PenPhase::Hover, tool: ToolKind::Mouse, ..event(s, 1, PenPhase::Hover, 0.) }));
+        let mut segs = Vec::new();
+        s.append_layer_overlay(&mut segs);
+        segs.len()
+    };
+    assert!(hover_at(&mut s, [110., 40.]) > 0, "current layer highlights");
+    assert!(!s.vector_moves.index.borrow().by_layer.contains_key(&huge), "hover answering on current layer never indexes other layer");
+
+    assert!(hover_at(&mut s, [250. + 50. * 1.4 + 0.5, 100. + 50. * 3.5]) > 0, "hover highlights path on 100k other layer");
+    assert!(s.vector_moves.index.borrow().by_layer.contains_key(&huge));
+    for step in 0..20 {
+        let x = 250. + (60 + step) as f64 * 1.4 + 0.5;
+        let y = 100. + (60 + step) as f64 * 3.5;
+        assert!(hover_at(&mut s, [110., 40.]) > 0);
+        assert!(hover_at(&mut s, [x, y]) > 0);
+    }
+    assert_eq!(s.vector_moves.index.borrow().by_layer.len(), 2, "both layer indices stay cached");
+    send_pick(&mut s, PickDev::Mouse, [250. + 50. * 1.4 + 0.5, 100. + 50. * 3.5], None, 5000);
+    assert_eq!(s.engine.document().working.occurrence, Some(huge), "clicking 100k layer picks it");
 }

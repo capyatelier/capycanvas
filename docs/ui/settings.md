@@ -107,7 +107,8 @@ values `auto`, `on`, `object`, `move_canvas`, `eraser`, `lasso`, `blend`, `off`;
 unknown values read as `auto`). Auto draws on phones and tablets until a pen
 first draws, and resolves to Object after that and on desktops. Object lets one
 finger tap and drag any visible unlocked text, balloon, shape, path, image or
-ruler line while the pen, toolbar, sliders, Tool Set and hovering cursor keep
+ruler line (checking the current layer first and respecting **Select on all
+layers**) while the pen, toolbar, sliders, Tool Set and hovering cursor keep
 the painter's tool and layer, and works on handles and open text without drawing
 or moving whole paint layers. A one-finger tap on empty canvas in Object mode
 acts like a tap with the Object tool, clearing the selected object, points,
