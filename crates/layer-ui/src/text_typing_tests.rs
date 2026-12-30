@@ -862,6 +862,24 @@ fn a_view_that_cannot_follow_the_caret_any_further_comes_back_with_it() {
 }
 
 #[test]
+fn a_caret_taller_than_the_view_leaves_the_page_where_it_is() {
+    let mut s = typing_session();
+    s.set_viewport([1000., 500.], [1000, 500]).unwrap();
+    start_text(&mut s);
+    text(&mut s, TextAction::Look { look: TextLook::Size(900.) });
+    write(&mut s, "i");
+    let mut camera = s.state.camera.clone();
+    camera.translation[1] -= 20.;
+    let center = camera.view_center();
+    s.show_camera(camera, center);
+    let shown = s.state.camera.clone();
+    for _ in 0..3 {
+        write(&mut s, "i");
+        assert_eq!(s.state.camera, shown);
+    }
+}
+
+#[test]
 fn the_text_cursor_shows_what_a_drag_would_do() {
     use crate::CanvasSystemCursor as Cursor;
     let mut s = typing_session();

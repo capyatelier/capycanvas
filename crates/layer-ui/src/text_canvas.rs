@@ -663,8 +663,9 @@ impl<R: CanvasRenderer> UiSession<R> {
             let handles = handles.filter(|rect| rect[axis + 2] <= extent);
             let Some((rect, room)) = handles.map(|rect| (rect, 0.)).or(fallback.map(|rect| (rect, CARET_ROOM))) else { return 0. };
             let (at, size) = (rect[axis], rect[axis + 2]);
-            let (low, high) = (start, start + extent - size);
-            let room = room.min((high - low).max(0.) * 0.5);
+            let end = start + extent - size;
+            let (low, high) = (start.min(end), start.max(end));
+            let room = room.min((high - low) * 0.5);
             if at < low { low + room - at } else if at > high { high - room - at } else { 0. }
         });
         if shift == [0.; 2] { return 0; }
