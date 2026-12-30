@@ -412,32 +412,33 @@ impl<R: CanvasRenderer> UiSession<R> {
         *action != UiAction::Invoke { command: CommandId::Eyedropper } || self.eyedropper.picking.previous.is_some()
     }
 
+    fn restore_action(restore: Restore) -> UiAction {
+        match restore {
+            Restore::Tool(choice) if choice.canvas == LayerCanvasTool::Paint => tools::select_brush_action(choice.preset, choice.erasing),
+            Restore::Tool(choice) => UiAction::Layer { action: LayerAction::Tool { tool: choice.canvas } },
+            Restore::Toggle(command, _) => UiAction::Invoke { command },
+            Restore::Slot(slot) => UiAction::Color { action: ColorAction::Select { slot } },
+        }
+    }
+
     pub(super) fn restore(&mut self, restore: Restore) -> Result<UiChange, String> {
         match restore {
             Restore::Tool(choice) if self.current_tool_choice() != choice => {
-                let brush_action = tools::select_brush_action(choice.preset, choice.erasing);
                 if choice.canvas != LayerCanvasTool::Paint && (self.state.brush.preset != choice.preset || self.is_erasing() != choice.erasing) {
+                    let brush_action = tools::select_brush_action(choice.preset, choice.erasing);
                     match self.select_brush_preserving_recent(choice.preset, choice.erasing) {
                         Ok(()) => {}
                         Err(GateError::Deferred) => {
-                            self.queue_brush_input_if_pending(crate::brush_library::QueuedBrushInput::Action(brush_action.clone()));
+                            self.queue_brush_input_if_pending(crate::brush_library::QueuedBrushInput::Action(brush_action));
                         }
                         Err(GateError::Failed(error)) => return Err(error),
                     }
                 }
-                let action = if choice.canvas == LayerCanvasTool::Paint {
-                    brush_action
-                } else {
-                    self.recall_action(UiAction::Layer { action: LayerAction::Tool { tool: choice.canvas } })
-                };
+                let action = self.recall_action(Self::restore_action(restore));
                 self.dispatch(action)
             }
-            Restore::Toggle(command, selected) if self.command(command).selected != selected => {
-                self.dispatch(UiAction::Invoke { command })
-            }
-            Restore::Slot(slot) if self.state.colors.slot != slot => {
-                self.dispatch(UiAction::Color { action: ColorAction::Select { slot } })
-            }
+            Restore::Toggle(command, selected) if self.command(command).selected != selected => self.dispatch(Self::restore_action(restore)),
+            Restore::Slot(slot) if self.state.colors.slot != slot => self.dispatch(Self::restore_action(restore)),
             _ => Ok(UiChange::default()),
         }
     }
@@ -468,11 +469,25 @@ impl<R: CanvasRenderer> UiSession<R> {
             .map(Restore::Tool)
     }
 
+    pub(super) fn holds_ready(&self, target: Option<&UiAction>, settled: bool, at_front: bool) -> bool {
+        let idle = if at_front { !self.paint_contact_busy() && !self.pen_contact && self.live_contact_idle(false) } else { self.require_idle().is_ok() };
+        let deferred = |action: &UiAction| if at_front { self.live_defers(action) } else { self.defers(action) };
+        idle && !self.picking_contact() && !self.operation.active()
+            && !self.interaction.pointer.is_some_and(|pointer| pointer.navigation.is_some())
+            && !self.interaction.restores.iter().any(|&r| deferred(&Self::restore_action(r)))
+            && (settled || (!(self.interaction.held_tool.is_some()
+                && self.interaction.hold_base.is_some_and(|c| deferred(&Self::restore_action(Restore::Tool(c)))))
+                && !target.is_some_and(deferred)))
+    }
+    pub(super) fn pending_holds_ready(&self) -> bool {
+        let releasing = self.finger_tool_releasing();
+        (releasing || !self.interaction.restores.is_empty()) && self.holds_ready(self.interaction.holds.last().map(|(_, a)| a), !releasing, false)
+    }
+
     pub(super) fn settle_holds(&mut self) -> Result<Option<UiChange>, String> {
         let target = self.interaction.holds.last().map(|(_, action)| action.clone());
         let settled = target == self.interaction.held_tool && target.as_ref().is_none_or(|a| self.hold_active(a));
-        if (settled && self.interaction.restores.is_empty()) || self.picking_contact()
-            || self.interaction.pointer.is_some_and(|pointer| pointer.navigation.is_some()) || self.require_idle().is_err() || self.operation.active() {
+        if (settled && self.interaction.restores.is_empty()) || !self.holds_ready(target.as_ref(), settled, false) {
             return Ok(None);
         }
         let mut change = UiChange::default();

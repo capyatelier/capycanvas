@@ -2336,4 +2336,366 @@ mod painted_selection_checks {
         assert!(err.is_err(), "worker-unavailable error must propagate instead of silently retiring the stroke");
         assert!(s.painted_selections.busy(), "worker-unavailable error must keep stroke A for replay after recovery");
     }
+
+    #[test]
+    fn finger_tool_after_waiting_snap_selection_keeps_pen_tool_and_cancels_cleanly() {
+        const FLASH: u32 = regions::BRUSH | regions::SETTINGS_BAR | regions::CUSTOMIZATION | regions::SETTINGS;
+        for mode in [FingerDrawing::Eraser, FingerDrawing::Lasso, FingerDrawing::Blend] {
+            let mut s = snapping_session();
+            s.set_device_class(DeviceClass::Tablet);
+            s.state.settings.finger_drawing = mode;
+            let base = s.current_tool_choice();
+            let prev_tools = s.interaction.tools;
+            let mut tick = 2;
+
+            lift_snap_stroke(&mut s, 100., tick);
+            assert!(s.painted_selections.busy(), "{mode:?}: snap stroke waiting");
+
+            let mut flash = 0;
+            flash |= finger_sample(&mut s, 1, ContactPhase::Down, [300., 300.], 10).change.regions;
+            flash |= finger_sample(&mut s, 1, ContactPhase::Move, [380., 310.], 30).change.regions;
+            flash |= finger_sample(&mut s, 1, ContactPhase::Move, [340., 370.], 50).change.regions;
+            flash |= finger_sample(&mut s, 1, ContactPhase::Up, [340., 370.], 70).change.regions;
+
+            settle_snap_stroke(&mut s, disc_at(110., 300., 50.), 255, &mut tick);
+            for step in 0..16 {
+                let t = 1_000_000_000 + (90 + step * 20) * 1_000_000;
+                flash |= s.frame(t, t).unwrap().regions;
+                if !s.holding_input() && !s.engine.has_active_stroke() && !s.engine.has_pending_input() && s.interaction.held_tool.is_none() {
+                    break;
+                }
+            }
+            assert_eq!(flash & FLASH, 0, "{mode:?}: no toolbar/settings flash ({flash:#x})");
+            assert_eq!(s.current_tool_choice(), base, "{mode:?}: pen keeps Paint selection after finger stroke");
+            assert!(s.snap_selection_active(), "{mode:?}: Snap stays on");
+            assert_eq!(s.interaction.tools, prev_tools, "{mode:?}: PreviousTool unchanged");
+            assert_eq!(s.engine.undo_len(), 2, "{mode:?}: Snap selection + finger stroke = 2 undo steps");
+            invoke(&mut s, CommandId::Undo);
+            assert!(s.engine.document().working.selection.is_some(), "{mode:?}: first Undo reverses finger stroke only");
+            invoke(&mut s, CommandId::Undo);
+            assert!(s.engine.document().working.selection.is_none(), "{mode:?}: second Undo reverses Snap selection");
+
+            let mut q = snapping_session();
+            q.set_device_class(DeviceClass::Tablet);
+            q.state.settings.finger_drawing = mode;
+            let q_base = q.current_tool_choice();
+            let mut q_tick = 2;
+            lift_snap_stroke(&mut q, 100., q_tick);
+            finger_sample(&mut q, 3, ContactPhase::Down, [300., 300.], 10);
+            finger_sample(&mut q, 3, ContactPhase::Move, [380., 310.], 30);
+            finger_sample(&mut q, 3, ContactPhase::Move, [340., 370.], 50);
+            finger_sample(&mut q, 3, ContactPhase::Up, [340., 370.], 70);
+            pen_at(&mut q, 20, PenPhase::Down, [160., 300.]);
+            pen_at(&mut q, 21, PenPhase::Up, [180., 300.]);
+            settle_snap_stroke(&mut q, disc_at(110., 300., 50.), 255, &mut q_tick);
+            for step in 0..24 {
+                q_tick = 1_000_000_000 + (90 + step * 20) * 1_000_000;
+                q.frame(q_tick, q_tick).unwrap();
+                if q.painted_selections.busy() {
+                    break;
+                }
+            }
+            assert!(q.painted_selections.busy(), "{mode:?}: queued pen stroke runs as Paint selection with Snap");
+            settle_snap_stroke(&mut q, disc_at(170., 300., 50.), 200, &mut q_tick);
+            assert_eq!(q.current_tool_choice(), q_base, "{mode:?}: queued pen after queued finger keeps Paint selection");
+            assert!(q.snap_selection_active(), "{mode:?}: Snap stays on after queued pen");
+            assert_eq!(q.engine.undo_len(), 3, "{mode:?}: Snap + finger + queued pen Snap = 3 undo steps");
+            if mode != FingerDrawing::Lasso {
+                assert_eq!(q.engine.metrics().committed_strokes, 1, "{mode:?}: only finger stroke drew raster ink");
+            }
+
+            for cancel_kind in ["cancel", "escape"] {
+                let mut c = snapping_session();
+                c.set_device_class(DeviceClass::Tablet);
+                c.state.settings.finger_drawing = mode;
+                let c_base = c.current_tool_choice();
+                let c_prev = c.interaction.tools;
+                let mut c_tick = 2;
+
+                lift_snap_stroke(&mut c, 100., c_tick);
+                let mut c_flash = 0;
+                c_flash |= finger_sample(&mut c, 2, ContactPhase::Down, [300., 300.], 10).change.regions;
+                c_flash |= finger_sample(&mut c, 2, ContactPhase::Move, [360., 320.], 30).change.regions;
+                if cancel_kind == "cancel" {
+                    c_flash |= finger_sample(&mut c, 2, ContactPhase::Cancel, [360., 320.], 50).change.regions;
+                } else {
+                    escape(&mut c);
+                    c_flash |= finger_sample(&mut c, 2, ContactPhase::Up, [360., 320.], 50).change.regions;
+                }
+                settle_snap_stroke(&mut c, disc_at(110., 300., 50.), 255, &mut c_tick);
+                for step in 0..16 {
+                    let t = 1_000_000_000 + (70 + step * 20) * 1_000_000;
+                    c_flash |= c.frame(t, t).unwrap().regions;
+                }
+                assert_eq!(c_flash & FLASH, 0, "{mode:?}/{cancel_kind}: cancelled finger stroke must not flash ({c_flash:#x})");
+                assert_eq!(c.current_tool_choice(), c_base, "{mode:?}/{cancel_kind}: pen keeps Paint selection");
+                assert_eq!(c.interaction.tools, c_prev, "{mode:?}/{cancel_kind}: PreviousTool unchanged");
+                assert_eq!(c.engine.undo_len(), 1, "{mode:?}/{cancel_kind}: only Snap selection commits");
+            }
+        }
+    }
+
+    #[test]
+    fn snapped_finger_lasso_and_finger_tools_restore_pen_tool_without_flashing_or_hijacking_pen() {
+        const FLASH: u32 = regions::BRUSH | regions::SETTINGS_BAR | regions::CUSTOMIZATION | regions::SETTINGS;
+        let answer_strips = |s: &mut UiSession<Recorder>, ms: &mut u64| -> u32 {
+            let mut reg = 0;
+            for _ in 0..32 {
+                if let Some(req) = std::mem::take(&mut s.engine.backend_mut().strip_requests).pop() {
+                    let count = req.strip.rows.len() * (req.strip.side as usize * 2 + 1);
+                    s.engine.backend_mut().region_output = Some(layer_render::RegionOutput::EdgeStrip {
+                        request_id: req.request_id,
+                        colors: vec![[50., 0., 0., 100.]; count],
+                    });
+                }
+                *ms += 16;
+                let t = 1_000_000_000 + *ms * 1_000_000;
+                reg |= s.frame(t, t).unwrap().regions;
+                if !s.region_tools.lines.waiting() && !s.region_tools.busy() && s.interaction.held_tool.is_none() {
+                    break;
+                }
+            }
+            reg
+        };
+
+        let mut s = snapping_session();
+        s.set_device_class(DeviceClass::Tablet);
+        s.state.settings.finger_drawing = FingerDrawing::Lasso;
+        s.selection_tools.options.lasso.snap = true;
+        let base = s.current_tool_choice();
+        let prev_tools = s.interaction.tools;
+        let mut ms = 10;
+
+        let mut flash = 0;
+        flash |= finger_sample(&mut s, 1, ContactPhase::Down, [260., 260.], ms).change.regions;
+        ms += 16;
+        flash |= finger_sample(&mut s, 1, ContactPhase::Move, [380., 260.], ms).change.regions;
+        ms += 16;
+        flash |= finger_sample(&mut s, 1, ContactPhase::Move, [380., 380.], ms).change.regions;
+        ms += 16;
+        flash |= finger_sample(&mut s, 1, ContactPhase::Move, [260., 380.], ms).change.regions;
+        ms += 16;
+        flash |= finger_sample(&mut s, 1, ContactPhase::Up, [260., 380.], ms).change.regions;
+        assert!(s.region_tools.lines.waiting(), "snapped finger lasso awaits edge reads");
+        flash |= answer_strips(&mut s, &mut ms);
+        assert_eq!(flash & FLASH, 0, "snapped finger lasso must not flash toolbar/settings ({flash:#x})");
+        assert_eq!(s.current_tool_choice(), base, "pen tool restored after snapped finger lasso");
+        assert_eq!(s.interaction.tools, prev_tools, "PreviousTool not corrupted with Lasso");
+        assert!(s.has_selection(), "snapped finger lasso commits selection");
+
+        for mode in [FingerDrawing::Eraser, FingerDrawing::Blend, FingerDrawing::Lasso] {
+            let mut p = snapping_session();
+            p.set_device_class(DeviceClass::Tablet);
+            p.state.settings.finger_drawing = mode;
+            if mode == FingerDrawing::Lasso {
+                p.selection_tools.options.lasso.snap = true;
+            }
+            let p_base = p.current_tool_choice();
+            let mut ms = 10;
+
+            finger_sample(&mut p, 1, ContactPhase::Down, [260., 260.], ms);
+            ms += 16;
+            finger_sample(&mut p, 1, ContactPhase::Move, [380., 260.], ms);
+            ms += 16;
+            finger_sample(&mut p, 1, ContactPhase::Move, [380., 380.], ms);
+            ms += 16;
+            finger_sample(&mut p, 1, ContactPhase::Up, [380., 380.], ms);
+
+            pen_at(&mut p, 10, PenPhase::Down, [100., 300.]);
+            pen_at(&mut p, 11, PenPhase::Move, [120., 300.]);
+            pen_at(&mut p, 12, PenPhase::Up, [120., 300.]);
+
+            for _ in 0..32 {
+                if let Some(req) = std::mem::take(&mut p.engine.backend_mut().strip_requests).pop() {
+                    let count = req.strip.rows.len() * (req.strip.side as usize * 2 + 1);
+                    p.engine.backend_mut().region_output = Some(layer_render::RegionOutput::EdgeStrip {
+                        request_id: req.request_id,
+                        colors: vec![[50., 0., 0., 100.]; count],
+                    });
+                }
+                ms += 16;
+                let t = 1_000_000_000 + ms * 1_000_000;
+                p.frame(t, t).unwrap();
+                if p.engine.backend().look_wish.is_some() {
+                    break;
+                }
+            }
+            assert!(
+                p.engine.backend().look_wish.is_some(),
+                "{mode:?}: immediate pen stroke after finger lift must run as Paint selection with Snap"
+            );
+            let mut tick = 1_000_000_000 + (ms + 16) * 1_000_000;
+            settle_snap_stroke(&mut p, disc_at(110., 300., 50.), 255, &mut tick);
+            assert_eq!(p.current_tool_choice(), p_base, "{mode:?}: pen keeps Paint selection");
+            assert_eq!(p.engine.undo_len(), 2, "{mode:?}: finger edit + pen Snap selection = 2 undo steps");
+            if mode != FingerDrawing::Lasso {
+                assert_eq!(p.engine.metrics().committed_strokes, 1, "{mode:?}: pen stroke did not draw ink/erase");
+            }
+        }
+    }
+
+    #[test]
+    fn held_modifier_while_snap_selection_waits_restores_pen_tool_cleanly() {
+        for release_before in [true, false] {
+            let mut s = snapping_session();
+            let mut holds = s.state.settings.hold_keys(Platform::Gtk);
+            let alt_hold = holds.iter_mut().find(|h| h.key.key == "alt").unwrap();
+            alt_hold.actions.insert(ToolCategory::Selection, CommandId::Eraser.shortcut_id());
+            s.state.settings.hold_keys = Some(holds);
+            let base = s.current_tool_choice();
+            let prev = s.interaction.tools;
+            let mut tick = 2;
+
+            lift_snap_stroke(&mut s, 100., tick);
+            assert!(s.painted_selections.busy());
+
+            held_key(&mut s, "Alt_L", true, Modifiers::default());
+            if release_before {
+                held_key(&mut s, "Alt_L", false, Modifiers::default());
+            }
+            settle_snap_stroke(&mut s, disc_at(110., 300., 50.), 255, &mut tick);
+            for _ in 0..4 {
+                tick += 1;
+                s.frame(tick, tick).unwrap();
+            }
+            if release_before {
+                assert_eq!(s.current_tool_choice(), base, "released hold while waiting must not leave pen on Eraser");
+                assert!(s.snap_selection_active());
+                assert_eq!(s.interaction.tools, prev);
+            } else {
+                assert!(s.command(CommandId::Eraser).selected, "still-held modifier activates once Snap commits");
+                held_key(&mut s, "Alt_L", false, Modifiers::default());
+                tick += 1;
+                s.frame(tick, tick).unwrap();
+                assert_eq!(s.current_tool_choice(), base, "releasing modifier restores Paint selection");
+                assert!(s.snap_selection_active());
+                assert_eq!(s.interaction.tools, prev);
+            }
+        }
+    }
+
+    #[test]
+    fn snap_selection_keeps_dabs_and_path_aligned_when_view_moves_during_stroke() {
+        let pen_surface = |s: &mut UiSession<Recorder>, sequence: u64, phase: PenPhase, p: [f32; 2]| {
+            let mut e = event(s, sequence, phase, 1.);
+            e.surface_position = Point { x: p[0], y: p[1] };
+            s.pen(e);
+        };
+        for held in [false, true] {
+            let mut s = snapping_session();
+            s.set_viewport([1000., 1000.], [1000, 1000]).unwrap();
+            invoke(&mut s, CommandId::ActualPixels);
+            s.frame(1, 1).unwrap();
+            if held {
+                s.renderer_mut().painting_unready = true;
+            }
+            let down_pos = [300., 300.];
+            pen_surface(&mut s, 1, PenPhase::Down, down_pos);
+            let down_doc = s.state.camera.input_transform().map(Point { x: down_pos[0], y: down_pos[1] });
+
+            s.set_viewport([1600., 1000.], [1600, 1000]).unwrap();
+            s.frame(2, 2).unwrap();
+            let up_pos = [500., 340.];
+            let up_doc = s.state.camera.input_transform().map(Point { x: up_pos[0], y: up_pos[1] });
+            let stale_doc = Camera::new(s.engine.document().composition().size, [1000, 1000]).input_transform().map(Point { x: up_pos[0], y: up_pos[1] });
+            assert!((up_doc.x - stale_doc.x).hypot(up_doc.y - stale_doc.y) > 50.);
+
+            pen_surface(&mut s, 2, PenPhase::Move, [420., 320.]);
+            pen_surface(&mut s, 3, PenPhase::Up, up_pos);
+
+            s.renderer_mut().painting_unready = false;
+            s.frame(3, 3).unwrap();
+            let last_dab = s.engine.backend().selection_updates.last()
+                .and_then(|u| u.dabs.last())
+                .expect("dabs recorded")
+                .center;
+            assert!(
+                (last_dab.x - up_doc.x).hypot(last_dab.y - up_doc.y) < 4.0,
+                "held={held}: last dab {last_dab:?} must match Up doc {up_doc:?} (down was {down_doc:?})"
+            );
+            if !held {
+                let first = s.engine.backend().look_wish.clone().expect("first look asked");
+                s.engine.backend_mut().look_replies.push_back(look_for(&first, disc_at(250., 300., 90.)));
+                s.frame(4, 4).unwrap();
+            }
+            let req = s.engine.backend().look_wish.clone().expect("look asked");
+            assert!(
+                req.points.iter().any(|p| (p.x - up_doc.x).hypot(p.y - up_doc.y) < 32.0)
+                    && req.points.iter().all(|p| (p.x - stale_doc.x).hypot(p.y - stale_doc.y) > 150.0),
+                "held={held}: look prompts must follow resized Up doc {up_doc:?}, not stale {stale_doc:?}: {:?}",
+                req.points
+            );
+        }
+
+        let mut panned = snapping_session();
+        panned.set_device_class(DeviceClass::Tablet);
+        panned.state.settings.finger_drawing = FingerDrawing::MoveCanvas;
+        panned.set_viewport([1000., 1000.], [1000, 1000]).unwrap();
+        invoke(&mut panned, CommandId::ActualPixels);
+        panned.frame(1, 1).unwrap();
+        panned.renderer_mut().painting_unready = true;
+        let drawn_camera = panned.state.camera.clone();
+        pen_surface(&mut panned, 1, PenPhase::Down, [300., 300.]);
+        pen_surface(&mut panned, 2, PenPhase::Move, [360., 320.]);
+        pen_surface(&mut panned, 3, PenPhase::Up, [360., 320.]);
+        assert!(panned.holding_input());
+
+        finger_sample(&mut panned, 5, ContactPhase::Down, [400., 400.], 10);
+        finger_sample(&mut panned, 5, ContactPhase::Move, [580., 490.], 30);
+        finger_sample(&mut panned, 5, ContactPhase::Up, [580., 490.], 50);
+        assert_ne!(panned.state.camera.view(), drawn_camera.view(), "Hand finger pans while lifted Snap stroke waits");
+
+        let expected_start = drawn_camera.input_transform().map(Point { x: 300., y: 300. });
+        let expected_end = drawn_camera.input_transform().map(Point { x: 360., y: 320. });
+        let shifted_end = panned.state.camera.input_transform().map(Point { x: 360., y: 320. });
+        assert!((shifted_end.x - expected_end.x).hypot(shifted_end.y - expected_end.y) > 100.0);
+        panned.renderer_mut().painting_unready = false;
+        let mut tick = 2;
+        panned.frame(tick, tick).unwrap();
+        let dabs = &panned.engine.backend().selection_updates.last().expect("selection update").dabs;
+        let first_dab = dabs.first().expect("first dab").center;
+        let last_dab = dabs.last().expect("last dab").center;
+        assert!((first_dab.x - expected_start.x).hypot(first_dab.y - expected_start.y) < 4.0);
+        assert!((last_dab.x - expected_end.x).hypot(last_dab.y - expected_end.y) < 4.0);
+        let req = panned.engine.backend().look_wish.clone().expect("held Snap stroke asks look");
+        assert!(!req.points.is_empty());
+        assert!(
+            req.points.iter().all(|p| p.x >= expected_start.x - 4.0 && p.x <= expected_end.x + 4.0
+                && p.y >= expected_start.y - 4.0 && p.y <= expected_end.y + 4.0),
+            "held Snap prompts must stay in drawn coords {expected_start:?}..{expected_end:?}: {:?}",
+            req.points
+        );
+        settle_snap_stroke(&mut panned, disc_at(expected_end.x, expected_end.y, 50.), 255, &mut tick);
+        assert!(panned.engine.document().working.selection.is_some());
+    }
+
+    #[test]
+    fn held_e_key_while_snap_selection_waits_erases_and_restores_pen_tool() {
+        let mut s = snapping_session();
+        let base = s.current_tool_choice();
+        let mut tick = 2;
+
+        lift_snap_stroke(&mut s, 100., tick);
+        assert!(s.painted_selections.busy());
+
+        held_key(&mut s, "e", true, Modifiers::default());
+        for (seq, phase, at) in [(10, PenPhase::Down, [300., 300.]), (11, PenPhase::Move, [360., 320.]), (12, PenPhase::Up, [360., 320.])] {
+            let contact_phase = match phase { PenPhase::Down => ContactPhase::Down, PenPhase::Up => ContactPhase::Up, _ => ContactPhase::Move };
+            let r = s.input(pointer_input(1, contact_phase, PointerKind::Pen, PointerButton::Primary, at, seq * 10_000_000)).unwrap();
+            assert!(r.paint);
+            pen_at(&mut s, seq, phase, at);
+        }
+        held_key(&mut s, "e", false, Modifiers::default());
+
+        settle_snap_stroke(&mut s, disc_at(110., 300., 50.), 255, &mut tick);
+        for step in 0..16 {
+            let t = 1_000_000_000 + (step * 16) * 1_000_000;
+            s.frame(t, t).unwrap();
+        }
+        assert!(s.deferred_edits.is_empty());
+        assert_eq!(s.engine.metrics().committed_strokes, 1, "queued stroke after E must draw");
+        assert_eq!(s.renderer_mut().last_style.as_ref().unwrap().mode, layer_render::DabMode::Erase, "queued stroke must erase");
+        assert_eq!(s.current_tool_choice(), base, "releasing E must restore Paint selection after the queued eraser stroke");
+        assert!(s.snap_selection_active());
+    }
 }

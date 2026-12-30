@@ -681,18 +681,17 @@ impl<R: CanvasRenderer> UiSession<R> {
             return;
         }
         if self.deferred_edits.is_empty() { self.finger_tool_begin(&event); }
-        if starts_contact(&event) && self.brush_unavailable() {
-            self.discarded_contacts.push(event.device_id);
-            self.raise_message_notice(MessageId::COMMON_BRUSH_UNAVAILABLE);
-            return;
-        }
-        if starts_contact(&event) && self.deferred_edits.is_empty() && self.contact_assets_failed(&event) {
-            self.discarded_contacts.push(event.device_id);
-            self.raise_message_notice(MessageId::BRUSH_LIBRARY_TIP_LOAD_FAILED);
-            return;
-        }
-        if starts_contact(&event) && self.layer_interaction.tool == LayerCanvasTool::Paint {
-            self.pin_active_brush_masks_for_stroke();
+        if starts_contact(&event) {
+            if let Some(message) = self.contact_failure(&event)
+                .filter(|m| self.deferred_edits.is_empty() || *m == MessageId::COMMON_BRUSH_UNAVAILABLE)
+            {
+                self.discarded_contacts.push(event.device_id);
+                self.raise_message_notice(message);
+                return;
+            }
+            if !self.finger_tool_pending(&event) && self.layer_interaction.tool == LayerCanvasTool::Paint {
+                self.pin_active_brush_masks_for_stroke();
+            }
         }
         let sample_count = self.record_contact_sample(&event);
         let held = starts_contact(&event) && !self.contact_paint_ready(&event);
@@ -759,11 +758,12 @@ impl<R: CanvasRenderer> UiSession<R> {
     }
     fn front_held_contact(&self) -> Option<PenEvent> {
         self.deferred_edits.front().and_then(|edit| match edit.input {
-            EditInput::Pen { event, .. } if starts_contact(&event) => Some(event),
+            EditInput::Pen { event, .. } if starts_contact(&event) && !self.finger_tool_pending(&event) => Some(event),
             _ => None,
         })
     }
     fn contact_failure(&self, event: &PenEvent) -> Option<MessageId> {
+        if self.finger_tool_pending(event) { return None; }
         if self.brush_unavailable() {
             Some(MessageId::COMMON_BRUSH_UNAVAILABLE)
         } else if self.contact_assets_failed(event) {
@@ -788,6 +788,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         self.retire_contact_at(0, true);
         self.papers.held_asset_wait = None;
         self.release_stroke_pinned_masks_if_idle();
+        self.end_unused_finger_tool(false);
         self.raise_message_notice(message);
     }
     pub(super) fn retire_failed_front_contact(&mut self) -> bool {
@@ -1041,12 +1042,13 @@ impl<R: CanvasRenderer> UiSession<R> {
         self.engine.set_stamp_display(display);
     }
 
-    fn edits_pending(&self, action: &UiAction) -> bool {
+    fn edits_pending(&self, action: &UiAction) -> bool { !self.deferred_edits.is_empty() || self.live_edits_pending(action) }
+    fn live_edits_pending(&self, action: &UiAction) -> bool {
         let action = action.unscoped();
         let history = matches!(action, UiAction::Invoke { command: CommandId::Undo | CommandId::Redo });
         let workspace = matches!(action, UiAction::WorkspaceManager { .. });
         let applying = self.applying_mode() && self.applies_open_mode(action);
-        applying || self.fill_waits_for_commit() || !self.deferred_edits.is_empty() || self.painting_selection()
+        applying || self.fill_waits_for_commit() || self.painting_selection()
             || (self.pen_contact && edits_layers(action))
             || ((history || workspace) && (self.region_tools.publishing_edit() || self.files.pending.is_some()))
             || (workspace && self.stroke_lifecycle() == StrokeLifecycle::Committing)
@@ -1058,6 +1060,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             || (self.engine.live_edit_settle_pending() && detaches_live_edit(action, self.edit_last_stroke.enabled))
             || (self.file_boundary_pending() && !held_actions::selects_tool(action) && !configures_brush(action))
     }
+    pub(super) fn live_defers(&self, action: &UiAction) -> bool { self.deferrable(action) && self.live_edits_pending(action) }
     pub fn defers(&self, action: &UiAction) -> bool {
         if let UiAction::Control { input } = action {
             return self
@@ -1224,6 +1227,10 @@ impl<R: CanvasRenderer> UiSession<R> {
                     || self.input_pending || self.engine.has_pending_input() || self.engine.has_active_stroke()))
     }
     pub(super) fn deferred_edits_runnable(&self) -> bool {
+        if self.finger_tool_releasing() {
+            return self.deferred_edits.front().is_some_and(|edit| self.deferred_edit_retired(edit)
+                || self.holds_ready(self.interaction.holds.last().map(|(_, a)| a), false, true));
+        }
         self.front_contact_failure().is_some()
             || self.deferred_edits.front().is_some_and(|edit| self.deferred_edit_retired(edit) || !self.deferred_edit_waits(edit))
     }
@@ -1240,6 +1247,10 @@ impl<R: CanvasRenderer> UiSession<R> {
                     self.release_deferred(&edit);
                 }
                 continue;
+            }
+            if self.finger_tool_releasing() {
+                self.settle_finger_tool(); changed |= self.finish_finger_tool();
+                if self.finger_tool_releasing() { break; }
             }
             if let EditInput::Pen { event, .. } = &edit.input { self.finger_tool_begin(event); }
             if let EditInput::Pen { event, .. } = &edit.input
@@ -1335,7 +1346,9 @@ impl<R: CanvasRenderer> UiSession<R> {
                     let held = std::mem::replace(&mut self.interaction.modifiers, modifiers);
                     let previous_map = std::mem::replace(&mut self.region_tools.replayed_outline_map, outline_map.clone());
                     self.sync_camera();
+                    let mut restores = std::mem::take(&mut self.interaction.restores);
                     let result = self.pen_ready(event);
+                    restores.append(&mut self.interaction.restores); self.interaction.restores = restores;
                     self.region_tools.replayed_outline_map = previous_map;
                     self.interaction.modifiers = held;
                     self.engine.set_pressure_curve(current_pressure);self.engine.set_tilt_curve(current_tilt);

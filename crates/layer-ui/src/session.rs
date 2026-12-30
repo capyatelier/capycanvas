@@ -7450,6 +7450,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             || self.vector_simplify.as_ref().is_some_and(|draft| draft.working())
             || self.painted_selections_runnable()
             || self.deferred_edits_runnable()
+            || (self.deferred_edits.is_empty() && self.pending_holds_ready())
             || self.content_bounds.busy()
             || self.conversion_busy()
             || self.notices.publishing()
@@ -9951,11 +9952,13 @@ impl<R: CanvasRenderer> UiSession<R> {
             || self.selection_masks.quick_property_gesture.is_some()
             || self.sdr_gesture.is_some()
     }
-    fn contact_idle(&self, navigation: bool) -> bool {
+    pub(super) fn live_contact_idle(&self, navigation: bool) -> bool {
         !self.non_paint_canvas_contact()
-            && !self.deferred_contact().unwrap_or(self.pen_contact)
             && !self.trial_handle_dragging()
             && (navigation || self.layer_interaction.path.is_empty())
+    }
+    fn contact_idle(&self, navigation: bool) -> bool {
+        self.live_contact_idle(navigation) && !self.deferred_contact().unwrap_or(self.pen_contact)
     }
     fn path_allows_navigation(&self) -> bool {
         self.layer_interaction.path.is_empty()
@@ -10043,7 +10046,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         if self.state.phone.menu_navigation.retain(menu.as_ref()) { regions |= regions::LAYOUT | regions::CUSTOMIZATION; }
         regions |= if std::mem::take(&mut self.host_requests_changed) { regions::HOST } else { 0 };
         regions |= if std::mem::take(&mut self.settings_changed) { regions::SETTINGS } else { 0 };
-        if held && (self.interaction.applying_hold || self.finger.withdrawing) {
+        if (held && self.interaction.applying_hold) || (self.finger.withdrawing && (held || self.finger_tool_command().is_some())) {
             regions &= !(regions::BRUSH | regions::COMMANDS | regions::SETTINGS_BAR | regions::CUSTOMIZATION | regions::SETTINGS);
         }
         if !held {

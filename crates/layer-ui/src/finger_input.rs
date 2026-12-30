@@ -148,11 +148,18 @@ impl<R: CanvasRenderer> UiSession<R> {
             || event.flags.contains(layer_engine::SampleFlags::PREDICTED) || self.finger.tool_hold.is_some() { return None; }
         self.finger_tool_command()
     }
+    pub(super) fn finger_tool_releasing(&self) -> bool {
+        self.finger.tool_hold.is_some() && !self.interaction.holds.iter().any(|(t, _)| t == held_actions::FINGER_TOOL)
+            && self.interaction.held_tool.as_ref() != self.interaction.holds.last().map(|(_, a)| a)
+    }
+    pub(super) fn finger_tool_pending(&self, event: &PenEvent) -> bool { self.finger_tool_releasing() || self.finger_tool_wanted(event).is_some() }
     pub(super) fn finger_tool_waits(&self, event: &PenEvent) -> bool {
-        self.finger_tool_wanted(event).is_some() && (self.pen_contact || self.paint_contact_busy())
+        self.finger_tool_releasing()
+            || self.finger_tool_wanted(event).is_some_and(|command| !self.holds_ready(Some(&UiAction::Invoke { command }), false, true))
     }
     pub(super) fn finger_tool_begin(&mut self, event: &PenEvent) {
         let Some(command) = self.finger_tool_wanted(event) else { return; };
+        if self.finger_tool_waits(event) { return; }
         self.capture_finger_draft(event);
         self.finger.tool_hold = Some(FingerToolHold {
             brush: self.state.brush.clone(),
@@ -160,16 +167,19 @@ impl<R: CanvasRenderer> UiSession<R> {
             canvas_tool: self.layer_interaction.tool,
             swapped: false,
         });
-        self.press_hold(held_actions::FINGER_TOOL.into(), UiAction::Invoke { command });
+        let action = UiAction::Invoke { command };
+        self.press_hold(held_actions::FINGER_TOOL.into(), action.clone());
         self.settle_finger_tool();
-        if self.interaction.held_tool.is_none() {
+        if self.interaction.held_tool.as_ref() != Some(&action) {
             self.release_hold(held_actions::FINGER_TOOL);
             self.finger.tool_hold = None;
         }
     }
-    fn settle_finger_tool(&mut self) {
+    pub(super) fn settle_finger_tool(&mut self) {
         let earlier = std::mem::take(&mut self.deferred_change);
+        let mut restores = std::mem::take(&mut self.interaction.restores);
         let settled = self.settle_holds().ok().flatten().unwrap_or_default();
+        restores.append(&mut self.interaction.restores); self.interaction.restores = restores;
         self.deferred_change = earlier.merged(UiChange { regions: settled.regions & regions::HOST, ..settled });
     }
     pub(super) fn set_canvas_tool(&mut self, tool: LayerCanvasTool) {
@@ -200,7 +210,8 @@ impl<R: CanvasRenderer> UiSession<R> {
         true
     }
     pub(super) fn finish_finger_tool(&mut self) -> u32 {
-        if self.finger.tool_hold.is_none() || self.interaction.held_tool.is_some() { return 0; }
+        if self.finger.tool_hold.is_none() || self.interaction.holds.iter().any(|(t, _)| t == held_actions::FINGER_TOOL)
+            || self.finger_tool_releasing() { return 0; }
         self.finger.tool_hold = None;
         let gen_changed = self.state.layer_tools.working_generation != self.engine.document().working.generation;
         self.refresh_document();
@@ -215,7 +226,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         if self.finger.tool_hold.is_none() { return; }
         self.release_hold(held_actions::FINGER_TOOL);
         self.settle_finger_tool();
-        if !finished { return; }
+        if !finished { if !self.finger_tool_releasing() { self.finger.tool_hold = None; } return; }
         let refreshed = self.finish_finger_tool();
         if refreshed != 0 {
             let change = self.changed(refreshed, true);
@@ -301,7 +312,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         let change = self.changed(regions::DOCUMENT | regions::BRUSH | regions::COMMANDS | regions::CAMERA | bubbles, true);
         self.finger.withdrawing = false;
         reply.change = reply.change.merged(change);
-        if self.finger.tool_hold.is_some() && self.interaction.held_tool.is_none() {
+        if self.finger.tool_hold.is_some() && !self.finger_tool_releasing() {
             self.finger.tool_hold = None;
         }
         Ok(())

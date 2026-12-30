@@ -53,6 +53,7 @@ impl SelectionStroke {
             style,
         }
     }
+    pub fn set_transform(&mut self, transform: ViewTransform) { self.transform = transform; }
     pub fn input_budget_exhausted(&self) -> bool {
         self.real_points >= crate::canvas::MAX_CONTACT_POINTS
     }

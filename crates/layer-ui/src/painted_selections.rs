@@ -558,7 +558,8 @@ impl<R: CanvasRenderer> UiSession<R> {
                 update: None,
             });
         }
-        let doc_pos = self.state.camera.input_transform().map(event.surface_position);
+        let transform = self.state.camera.input_transform();
+        let doc_pos = transform.map(event.surface_position);
         let Some(gesture) = self
             .painted_selections
             .gestures
@@ -576,6 +577,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         }
         let (dabs, _) = gesture.chunks.back_mut().unwrap();
         let before_dabs = dabs.len();
+        gesture.stroke.set_transform(transform);
         let areas = gesture.stroke.push(event, dabs);
         if let Some(snap) = &mut gesture.snap
             && matches!(event.phase, PenPhase::Down | PenPhase::Move | PenPhase::Up)
