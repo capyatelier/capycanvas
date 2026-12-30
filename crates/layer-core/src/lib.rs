@@ -1141,6 +1141,18 @@ pub enum WatercolorTip {
 
 impl WatercolorTip {
     pub const ALL: [Self; 5] = [Self::Round, Self::Flat, Self::Mop, Self::Rigger, Self::Filbert];
+
+    pub fn half_width(self, pressure: f32) -> f32 {
+        match self {
+            Self::Round => (0.25 + 0.75 * pressure) * (0.85 + 0.25 * pressure),
+            Self::Flat => 0.28 * (0.6 + 0.6 * pressure),
+            Self::Mop => 1.35 * (0.7 + 0.3 * pressure),
+            Self::Rigger => 0.35 * (0.5 + 0.5 * pressure),
+            Self::Filbert => 0.45 * (0.6 + 0.6 * pressure),
+        }
+    }
+
+    pub fn light_touch_share(self) -> f32 { self.half_width(0.0) / self.half_width(1.0) }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]

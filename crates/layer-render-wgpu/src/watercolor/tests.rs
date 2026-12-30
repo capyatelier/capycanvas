@@ -534,6 +534,28 @@ fn all_twelve_watercolor_presets_resolve_to_a14_gpu_brush_records() {
 }
 
 #[test]
+fn every_watercolor_tip_follows_the_width_of_its_dab() {
+    use layer_core::{DefaultBrushPreset, StrokeTool, WatercolorTip};
+    for tip in WatercolorTip::ALL {
+        let mut brush = layer_core::default_brush(DefaultBrushPreset::WatercolorWash);
+        brush.shape.watercolor_tip = tip;
+        let style = layer_render::DabStyle::for_brush(&brush, StrokeTool::Brush);
+        let half_width = |share: f32, pressure: f32| {
+            let mut dab = crate::tests::test_dab([128., 128.], [0.2, 0.3, 0.8, 1.0], brush.flow);
+            dab.radii = [brush.diameter * 0.5 * share; 2];
+            dab.contact[0] = pressure;
+            wet::StrokeRecord::open(&dab, &style, CellPitch::Fine).0.advance(&dab, &style).unwrap().0.rb
+        };
+        let cells = brush.diameter * 0.5 / CellPitch::Fine.cell_pixels() as f32;
+        for pressure in [0.1, 0.5, 1.0] {
+            let full = half_width(1.0, pressure);
+            assert!((full - cells * tip.half_width(pressure)).abs() < 1e-4, "{tip:?} at {pressure}");
+            assert!((half_width(0.5, pressure) - full * 0.5).abs() < 1e-4, "{tip:?} at {pressure} ignores the dab's width");
+        }
+    }
+}
+
+#[test]
 fn shuffled_slots_and_a_grown_atlas_compute_the_same_cells_as_ordered_slots() {
     let h = Harness::new(false);
     let tiles = [[0, 0], [1, 0], [2, 0], [0, 1], [1, 1], [2, 1]];

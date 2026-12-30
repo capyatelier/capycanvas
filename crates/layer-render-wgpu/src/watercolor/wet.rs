@@ -271,7 +271,7 @@ impl StrokeRecord {
         let dab_r = (dab.radii[0] * dab.radii[1]).sqrt() / cell_px;
         let r_base = if dab_r > 0.0 { dab_r } else { self.r_cells }.max(min_r);
         let round_radius = r_base * (0.25 + 0.75 * p);
-        let rb = round_radius * (0.85 + 0.25 * p);
+        let rb = r_base * WatercolorTip::Round.half_width(p);
         let lp = rb * (0.85 + 1.1 * elong * (0.6 + 0.6 * p));
         let authored = dab.rotation[1].atan2(dab.rotation[0]);
         let angle = if !matches!(self.tip_shape, 1 | 4) || fade == 0. || style.follow_direction >= 1. {
@@ -287,14 +287,8 @@ impl StrokeRecord {
         let (sy, cx) = angle.sin_cos();
         let chisel = [cx, sy];
         let normal = [-sy, cx];
-        let r = self.r_cells;
-        let width = match self.tip_shape {
-            1 => 0.28 * r * (0.6 + 0.6 * p),
-            2 => 1.35 * r * (0.7 + 0.3 * p),
-            3 => 0.35 * r * (0.5 + 0.5 * p),
-            4 => 0.45 * r * (0.6 + 0.6 * p),
-            _ => rb,
-        };
+        let r = if dab.radii[0] > 0.0 { dab.radii[0] / cell_px } else { self.r_cells }.max(min_r);
+        let width = if self.tip_shape == 0 { rb } else { r * style.watercolor_tip.half_width(p) };
         let lean = [tz_c, tz_s];
         let along_normal = lay * (lean[0] * normal[0] + lean[1] * normal[1]);
         let (axis, front, half_width, offset, power) = match self.tip_shape {
