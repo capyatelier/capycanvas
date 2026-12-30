@@ -1554,6 +1554,8 @@ pub fn read_sut(
         if num("usedualbrush").is_some_and(|v| v != 0.0) {
             push_note(&mut notes, BrushImportNote::SutDualBrushLeftOut);
         }
+        let thinned_by_gap = num("brushadjustflowbyinterval") == Some(1.0) && !darkens_once && (num("brushribbon") != Some(1.0) || num("brushusespray") == Some(1.0));
+        let gap_flow = |settings: &BTreeMap<String, f32>| if thinned_by_gap { (settings.get("spacing").copied().unwrap_or(0.1) / thin_side * GAP_FLOW).min(1.0) } else { 1.0 };
         let mut texture = Some(SavedBrushTexture::Off);
         let mut contact_rules = Vec::new();
         if let Some((_, strip, strip_color, repeat)) = ribbon {
@@ -1576,7 +1578,7 @@ pub fn read_sut(
             let contact = (if placement == GrainPlacement::CanvasFixed { code == 9 || (matches!(code, 2 | 4 | 8) && !emphasize) } else { mixing && code == 8 })
                 .then(|| csp_contact_texture(code, density, levels, base_flow, density_eff.as_ref(), flow_eff.as_ref())).flatten();
             let whole = placement == GrainPlacement::PerStroke;
-            let headroom = if whole { 1.0 } else { 1.0 / base_flow.max(f32::EPSILON) };
+            let headroom = if whole { 1.0 } else { 1.0 / (base_flow * gap_flow(&settings)).max(f32::EPSILON) };
             let plain = contact.is_none().then(|| csp_texture(code, density, levels, [reversed, emphasize, mixing && whole], headroom)).flatten();
             let placement = if contact.is_some() { GrainPlacement::CanvasFixed } else { placement };
             if contact.is_some() || plain.is_some() {
@@ -1615,7 +1617,7 @@ pub fn read_sut(
                         contact_rules = rules;
                     } else if let Some((mode, depth, levels, flow_scale)) = plain {
                         levels.write_settings(&mut settings, mode, depth);
-                        if flow_scale != 1.0 { settings.insert("flow".into(), (base_flow * flow_scale).clamp(0.0, 1.0)); }
+                        if flow_scale != 1.0 { settings.insert("flow".into(), base_flow * flow_scale); }
                         if let Some(eff) = density_eff {
                             apply_effector(&mut settings, &mut responses, &mut tilt_rules, "grain_depth", &eff, 5);
                             if placement == GrainPlacement::PerStroke { tilt_rules.retain(|rule| rule.base != "grain_depth"); }
@@ -1688,11 +1690,9 @@ pub fn read_sut(
                 settings.insert("color_mixing".into(), f32::from(mix_space as u8));
             }
         }
-        let one_ribbon = num("brushribbon") == Some(1.0) && num("brushusespray") != Some(1.0);
-        if num("brushadjustflowbyinterval") == Some(1.0) && !darkens_once && !one_ribbon {
-            let gap = settings.get("spacing").copied().unwrap_or(0.1) / thin_side;
-            let flow = settings.get("flow").copied().unwrap_or(1.0) * (gap * GAP_FLOW).min(1.0);
-            settings.insert("flow".into(), flow);
+        if thinned_by_gap {
+            let flow = settings.get("flow").copied().unwrap_or(1.0) * gap_flow(&settings);
+            settings.insert("flow".into(), flow.min(1.0));
         }
         responses.sort_by_key(|response| response.0);
         let curves = [PenInput::Pressure, PenInput::Speed, PenInput::Random].into_iter()

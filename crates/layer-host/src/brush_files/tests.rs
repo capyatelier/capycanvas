@@ -5390,22 +5390,26 @@ fn clip_studio_textures_follow_clip_studio_laws() {
     tex_blob.extend(utf16le("0:data:tex-law"));
     tex_blob.extend([0, 0]);
 
-    let import_case = |code: i64, density_pct: f64, brightness: f64, contrast: f64, inverted: bool, emphasize: bool, mixing_whole: bool, flow_pct: f64, eff: Option<Vec<u8>>| {
+    let import_spaced = |gap: Option<f64>, code: i64, density_pct: f64, brightness: f64, contrast: f64, inverted: bool, emphasize: bool, mixing_whole: bool, flow_pct: f64, eff: Option<Vec<u8>>| {
         let db = test_database(&[
             ("Node", "CREATE TABLE Node(NodeName TEXT, NodeVariantID INTEGER)", vec![vec![SqlValue::Text("Case".into()), SqlValue::Int(1)]]),
             (
                 "Variant",
-                "CREATE TABLE Variant(VariantID INTEGER, BrushSize REAL, BrushFlow REAL, BrushUseWatercolor INTEGER, TextureImage BLOB, TextureCompositeMode INTEGER, TextureDensity REAL, TextureBrightness REAL, TextureContrast REAL, TextureReverseDensity INTEGER, TextureStressDensity INTEGER, TextureForPlot INTEGER, TextureDensityEffector BLOB)",
+                "CREATE TABLE Variant(VariantID INTEGER, BrushSize REAL, BrushFlow REAL, BrushUseWatercolor INTEGER, TextureImage BLOB, TextureCompositeMode INTEGER, TextureDensity REAL, TextureBrightness REAL, TextureContrast REAL, TextureReverseDensity INTEGER, TextureStressDensity INTEGER, TextureForPlot INTEGER, TextureDensityEffector BLOB, BrushInterval REAL, BrushAdjustFlowByInterval INTEGER)",
                 vec![vec![
                     SqlValue::Int(1), SqlValue::Real(40.0), SqlValue::Real(flow_pct), SqlValue::Int(i64::from(mixing_whole)),
                     SqlValue::Blob(tex_blob.clone()), SqlValue::Int(code), SqlValue::Real(density_pct), SqlValue::Real(brightness),
                     SqlValue::Real(contrast), SqlValue::Int(i64::from(inverted)), SqlValue::Int(i64::from(emphasize)),
                     SqlValue::Int(i64::from(!mixing_whole)), eff.map_or(SqlValue::Null, SqlValue::Blob),
+                    gap.map_or(SqlValue::Null, SqlValue::Real), SqlValue::Int(i64::from(gap.is_some())),
                 ]],
             ),
             ("MaterialFile", "CREATE TABLE MaterialFile(OriginalPath TEXT, FileData BLOB)", vec![vec![SqlValue::Text("0:data:tex-law".into()), SqlValue::Blob(tex_tar.clone())]]),
         ]);
         read_sut(&db, "law.sut", None, &mut BrushJobBudget::for_process(), &AtomicBool::new(false)).unwrap()
+    };
+    let import_case = |code, density_pct, brightness, contrast, inverted, emphasize, mixing_whole, flow_pct, eff| {
+        import_spaced(None, code, density_pct, brightness, contrast, inverted, emphasize, mixing_whole, flow_pct, eff)
     };
 
     let round_trip = |read: &ReadBrushArchive| {
@@ -5497,6 +5501,15 @@ fn clip_studio_textures_follow_clip_studio_laws() {
                     assert!((got - want).abs() <= 0.01, "b={b} inv={inv} em={em} d={d} flow={flow} g={g}: {got} for {want}");
                 }
             }
+        }
+    }
+
+    for (d, inv, em) in [(74.0, false, false), (13.0, false, true), (13.0, true, true)] {
+        let (_, thinned) = round_trip(&import_spaced(Some(10.0), 0, d, 0.0, 0.0, inv, em, false, 100.0, None));
+        for step in 0..=40 {
+            let g = step as f32 / 40.0;
+            let (got, want) = (painted_with_grain(&thinned, 1.0, g), csp_texture_law(0, d as f32 / 100.0, (0.0, 0.0, inv), em, false, 0.3, g));
+            assert!((got - want).abs() <= 0.01, "a gap of 10 % with d={d} inv={inv} em={em} g={g}: {got} for {want}");
         }
     }
 
