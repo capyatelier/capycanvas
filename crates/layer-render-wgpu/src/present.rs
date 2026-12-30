@@ -13,6 +13,32 @@ const SHARP_RAIL_IDLE_FRAMES: u64 = 8;
 /// The viewport shader for `format` and `color`. `paper` keeps the paper
 /// lighting code; `plain` leaves out selections, crop, proof, screen marks,
 /// clipping stripes, fill reveal and the moving split.
+pub(crate) fn viewport_wgsl(space: layer_core::color::RgbSpace, sampling: &str, format: wgpu::TextureFormat, color: SdrSurfaceColor, paper: bool, plain: bool) -> String {
+    format!(
+        "const PAPER:bool={};\nconst PLAIN:bool={};\nconst VIEW_8BIT:bool={};\nconst VIEW_SRGB_ATTACHMENT:bool={};\nconst VIEW_FLOAT16:bool={};\nconst VIEW_WHITE_SCALE:f32={};\nconst VIEW_PQ:bool={};\nconst VIEW_EXTENDED_SRGB:bool={};\nconst SCREEN_SAMPLE_STRIDE:u32={}u;\nconst CANVAS_SPACE:u32={}u;\nconst VIEW_SRGB:bool={};\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}",
+        paper,
+        plain,
+        matches!(format,wgpu::TextureFormat::Rgba8Unorm|wgpu::TextureFormat::Bgra8Unorm|wgpu::TextureFormat::Rgba8UnormSrgb|wgpu::TextureFormat::Bgra8UnormSrgb),
+        format.is_srgb(),
+        format == wgpu::TextureFormat::Rgba16Float,
+        if color == SdrSurfaceColor::WindowsScrgb { 2.5375 } else { 1. },
+        color == SdrSurfaceColor::Bt2100Pq,
+        color == SdrSurfaceColor::ExtendedSrgb,
+        crate::present_screen::SAMPLE_STRIDE,
+        crate::working_color::space_id(space),
+        color.primaries() == layer_core::color::RgbSpace::Srgb,
+        crate::view_color::matrix_shader("view_bt2020", layer_core::color::hdr::srgb_to_bt2020()),
+        crate::view_color::shader(space, color.primaries()),
+        concat!(include_str!("sdr_color.wgsl"), "\n", include_str!("dither.wgsl")),
+        crate::view_color::hdr_shader(space, color.primaries()),
+        concat!(include_str!("float_number.wgsl"), "\n", include_str!("guide_luminance.wgsl"), "\n", include_str!("hdr_view.wgsl")),
+        concat!(include_str!("tetrahedron.wgsl"), "\n", include_str!("proof_view.wgsl")),
+        [sampling, include_str!("area_sample.wgsl"), include_str!("mapped_sample.wgsl"), include_str!("paper_shade.wgsl"), crate::selection_clip::addressing_wgsl(), include_str!("present.wgsl")].join("\n").replace("resample.", "camera.mapped."),
+        crate::view_color::checker_shader(),
+        include_str!("present_screen.wgsl")
+    )
+}
+
 pub(super) fn viewport_shader(device: &crate::PipelineDevice, format: wgpu::TextureFormat, color: SdrSurfaceColor, paper: bool, plain: bool) -> wgpu::ShaderModule {
     device.create_shader_module(wgpu::ShaderModuleDescriptor {
         label: Some(match (paper, plain) {
@@ -21,32 +47,7 @@ pub(super) fn viewport_shader(device: &crate::PipelineDevice, format: wgpu::Text
             (false, true) => "plain viewport shader",
             (true, true) => "plain viewport shader with paper lighting",
         }),
-        source: wgpu::ShaderSource::Wgsl(
-            format!(
-                "const PAPER:bool={};\nconst PLAIN:bool={};\nconst VIEW_8BIT:bool={};\nconst VIEW_SRGB_ATTACHMENT:bool={};\nconst VIEW_FLOAT16:bool={};\nconst VIEW_WHITE_SCALE:f32={};\nconst VIEW_PQ:bool={};\nconst VIEW_EXTENDED_SRGB:bool={};\nconst SCREEN_SAMPLE_STRIDE:u32={}u;\nconst CANVAS_SPACE:u32={}u;\nconst VIEW_SRGB:bool={};\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}",
-                paper,
-                plain,
-                matches!(format,wgpu::TextureFormat::Rgba8Unorm|wgpu::TextureFormat::Bgra8Unorm|wgpu::TextureFormat::Rgba8UnormSrgb|wgpu::TextureFormat::Bgra8UnormSrgb),
-                format.is_srgb(),
-                format == wgpu::TextureFormat::Rgba16Float,
-                if color == SdrSurfaceColor::WindowsScrgb { 2.5375 } else { 1. },
-                color == SdrSurfaceColor::Bt2100Pq,
-                color == SdrSurfaceColor::ExtendedSrgb,
-                crate::present_screen::SAMPLE_STRIDE,
-                crate::working_color::space_id(device.working_space()),
-                color.primaries() == layer_core::color::RgbSpace::Srgb,
-                crate::view_color::matrix_shader("view_bt2020", layer_core::color::hdr::srgb_to_bt2020()),
-                crate::view_color::shader(device.working_space(), color.primaries()),
-                concat!(include_str!("sdr_color.wgsl"), "\n", include_str!("dither.wgsl")),
-                crate::view_color::hdr_shader(device.working_space(), color.primaries()),
-                concat!(include_str!("float_number.wgsl"), "\n", include_str!("guide_luminance.wgsl"), "\n", include_str!("hdr_view.wgsl")),
-                concat!(include_str!("tetrahedron.wgsl"), "\n", include_str!("proof_view.wgsl")),
-                [device.float_sampling_wgsl(), include_str!("area_sample.wgsl"), include_str!("mapped_sample.wgsl"), include_str!("paper_shade.wgsl"), crate::selection_clip::addressing_wgsl(), include_str!("present.wgsl")].join("\n").replace("resample.", "camera.mapped."),
-                crate::view_color::checker_shader(),
-                include_str!("present_screen.wgsl")
-            )
-            .into(),
-        ),
+        source: wgpu::ShaderSource::Wgsl(viewport_wgsl(device.working_space(), device.float_sampling_wgsl(), format, color, paper, plain).into()),
     })
 }
 

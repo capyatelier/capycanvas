@@ -272,3 +272,46 @@ fn every_invocation_reaches_the_barriers_of_selection_shaders_as_browsers_requir
         assert_eq!(check(label, &source), [""; 0], "{label}: a barrier that some invocations skip fails to compile in browsers");
     }
 }
+
+fn branches(module: &naga::Module, function: &naga::Function) -> usize {
+    fn count(module: &naga::Module, block: &naga::Block) -> usize {
+        block.iter().map(|statement| match statement {
+            naga::Statement::Call { function, .. } => branches(module, &module.functions[*function]),
+            naga::Statement::Block(inner) => count(module, inner),
+            naga::Statement::If { .. } | naga::Statement::Switch { .. } | naga::Statement::Loop { .. } => 1,
+            _ => 0,
+        }).sum()
+    }
+    count(module, &function.body)
+}
+
+fn returns_behind_short_circuits(function: &naga::Function, block: &naga::Block) -> usize {
+    use naga::{Expression as E, Statement as S};
+    block.iter().map(|statement| match statement {
+        S::Block(inner) => returns_behind_short_circuits(function, inner),
+        S::If { condition, accept, reject } => {
+            let returns = accept.iter().chain(reject.iter()).any(|inner| matches!(inner, S::Return { .. }));
+            let short_circuit = matches!(function.expressions[*condition], E::Load { pointer }
+                if matches!(function.expressions[pointer], E::LocalVariable(variable) if function.local_variables[variable].name.is_none()));
+            usize::from(returns && short_circuit) + returns_behind_short_circuits(function, accept) + returns_behind_short_circuits(function, reject)
+        }
+        _ => 0,
+    }).sum()
+}
+
+#[test]
+fn the_viewport_shader_leaves_early_without_branches_that_old_tablet_compilers_multiply() {
+    let source = crate::present::viewport_wgsl(
+        layer_core::color::RgbSpace::Srgb,
+        crate::pipeline_device::float_sampling_wgsl(false),
+        wgpu::TextureFormat::Bgra8Unorm,
+        crate::SdrSurfaceColor::Srgb,
+        false,
+        false,
+    );
+    let module = naga::front::wgsl::parse_str(&source).unwrap_or_else(|error| panic!("{}", error.emit_to_string(&source)));
+    let function = |name: &str| module.functions.iter().find(|(_, function)| function.name.as_deref() == Some(name)).unwrap().1;
+    let surface = function("surface_color");
+    let found = [returns_behind_short_circuits(surface, &surface.body), branches(&module, function("encoded_view"))];
+    assert_eq!(found, [0, 0], "an A10X iPad copies the rest of this shader for each && or || in front of an early return and runs out of memory; use & and |");
+}

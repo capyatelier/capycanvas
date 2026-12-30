@@ -48,28 +48,7 @@ fn rail_glass_cpu_wgsl_validates_in_naga_for_all_output_formats() {
     }
     let _ = validate_wgsl("present_transition", crate::present_transition::SHADER);
     let _ = validate_wgsl("v3_reference_oracle", &v3_reference_wgsl());
-    let present_src = format!(
-        "const PAPER:bool=false;\nconst PLAIN:bool=false;\nconst VIEW_8BIT:bool=true;\nconst VIEW_SRGB_ATTACHMENT:bool=false;\nconst VIEW_FLOAT16:bool=false;\nconst VIEW_WHITE_SCALE:f32=1.;\nconst VIEW_PQ:bool=false;\nconst VIEW_EXTENDED_SRGB:bool=false;\nconst SCREEN_SAMPLE_STRIDE:u32={}u;\nconst CANVAS_SPACE:u32=0u;\nconst VIEW_SRGB:bool=true;\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}",
-        crate::present_screen::SAMPLE_STRIDE,
-        crate::view_color::matrix_shader("view_bt2020", layer_core::color::hdr::srgb_to_bt2020()),
-        crate::view_color::shader(layer_core::color::RgbSpace::Srgb, layer_core::color::RgbSpace::Srgb),
-        concat!(include_str!("sdr_color.wgsl"), "\n", include_str!("dither.wgsl")),
-        crate::view_color::hdr_shader(layer_core::color::RgbSpace::Srgb, layer_core::color::RgbSpace::Srgb),
-        concat!(include_str!("float_number.wgsl"), "\n", include_str!("guide_luminance.wgsl"), "\n", include_str!("hdr_view.wgsl")),
-        concat!(include_str!("tetrahedron.wgsl"), "\n", include_str!("proof_view.wgsl")),
-        [
-            crate::pipeline_device::float_sampling_wgsl(true),
-            include_str!("area_sample.wgsl"),
-            include_str!("mapped_sample.wgsl"),
-            include_str!("paper_shade.wgsl"),
-            crate::selection_clip::addressing_wgsl(),
-            include_str!("present.wgsl"),
-        ]
-        .join("\n")
-        .replace("resample.", "camera.mapped."),
-        crate::view_color::checker_shader(),
-        include_str!("present_screen.wgsl"),
-    );
+    let present_src = crate::present::viewport_wgsl(layer_core::color::RgbSpace::Srgb, crate::pipeline_device::float_sampling_wgsl(true), wgpu::TextureFormat::Rgba8Unorm, SdrSurfaceColor::Srgb, false, false);
     let _ = validate_wgsl("present", &present_src);
 }
 
