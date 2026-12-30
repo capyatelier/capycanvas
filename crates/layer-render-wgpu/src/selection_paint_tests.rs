@@ -393,6 +393,7 @@ fn a_selection_capture_beyond_the_memory_budget_is_refused_before_its_words_are_
         let mut r = crate::memory::memory_tests::renderer_in_budget(Default::default(), layer_core::DeviceMemoryFacts { budget_bytes: Some(2 << 30), ..Default::default() }, budget.clone()).unwrap();
         crate::test_support::submit_settled(&mut r, FramePacket { reset_layers: true, ..packet(paint_document([128; 2], "artwork").scene(), [128; 2]) });
         r.document_extent = [65536, 1024];
+        budget.raise_required_limit();
         let _elsewhere = budget.admit_import(budget.import_headroom_bytes().saturating_sub(headroom)).unwrap();
         let mut update = request(1, Selection::empty(), SelectionPaintMode::Add, 1.);
         update.finish = true;
@@ -2259,7 +2260,7 @@ fn finished_selection_stroke_waits_through_temporary_ram_dip_like_paint_stroke()
         pollster::block_on(r.compilation.prepare_all(r.recipes.selection_paint.pipelines.iter().chain(r.selection_clip.pipelines()))).unwrap();
 
         let mut ram_ms = 2_000u64;
-        budget.update_ram(facts_at(if avail_dip { 1100 * MIB } else { 2750 * MIB }, 0), ram_ms);
+        budget.update_ram(facts_at(if avail_dip { 900 * MIB } else { 2750 * MIB }, 0), ram_ms);
         budget.update_ram(facts_at(2750 * MIB, 1350 * MIB), ram_ms + 1_000);
         ram_ms += 2_000;
         let braked = budget.ram_limit_bytes();
@@ -2639,7 +2640,7 @@ fn ram_dip_starting_after_submission_with_two_page_enclosure_still_completes() {
     ])
     .unwrap();
     let mut ram_ms = 2_000u64;
-    budget.update_ram(facts_at(1100 * MIB, 0), ram_ms);
+    budget.update_ram(facts_at(900 * MIB, 0), ram_ms);
     budget.update_ram(facts_at(2750 * MIB, 1350 * MIB), ram_ms + 1_000);
     ram_ms += 2_000;
     let braked = budget.ram_limit_bytes();
@@ -2693,7 +2694,7 @@ fn ram_dip_starting_after_submission_with_two_page_enclosure_still_completes() {
     stuck.finish = true;
     other.report(MemoryReport::default());
     budget.flush_reports();
-    budget.update_ram(facts_at(1100 * MIB, 0), ram_ms);
+    budget.update_ram(facts_at(900 * MIB, 0), ram_ms);
     budget.update_ram(facts_at(2750 * MIB, 1350 * MIB), ram_ms + 1_000);
     ram_ms += 2_000;
     let braked2 = budget.ram_limit_bytes();
@@ -2716,7 +2717,7 @@ fn ram_dip_starting_after_submission_with_two_page_enclosure_still_completes() {
     }
     let mut refused = None;
     for _ in 0..3 {
-        budget.update_ram(facts_at(1100 * MIB, 1350 * MIB), ram_ms);
+        budget.update_ram(facts_at(900 * MIB, 1350 * MIB), ram_ms);
         ram_ms += 1_000;
         if let Some(reply) = r.take_selection_paint() {
             refused = Some(reply);

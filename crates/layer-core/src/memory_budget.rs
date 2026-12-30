@@ -135,6 +135,7 @@ struct State {
     override_bytes: Option<u64>,
     ram_limit: u64,
     ram_target: u64,
+    ram_required: u64,
     last_ram_ms: u64,
     ram_updates: u64,
     initialized: bool,
@@ -458,36 +459,32 @@ impl MemoryBudget {
         }
         state.ram_limit = state.ram_limit.min(ceiling);
         state.ram_target = target.min(ceiling);
+        let above_reserve = low.map_or(0, |available| ours.saturating_add(available).saturating_sub(reserved));
+        let settled = if low.is_some_and(|available| available >= reserved.saturating_add(band)) { target } else { 0 };
+        state.ram_required = above_reserve.max(settled).max(384 * MIB).min(ceiling);
         state.last_ram_ms = now_ms;
         state.ram_updates = state.ram_updates.wrapping_add(1);
         state.initialized = facts.available_bytes.is_some() || facts.total_bytes.is_some() || facts.host_default_bytes.is_some() || state.override_bytes.or(facts.override_bytes).is_some();
         state.facts = facts;
         self.rebalance(state);
     }
-    pub fn release_required_brake(&self, wait_until: Option<u64>) -> Option<u64> {
+    pub fn raise_required_limit(&self) -> Option<u64> {
         let mut state = self.0.state.lock().unwrap();
-        let reserved = reserve(state.facts);
-        let threshold = reserved.saturating_add(reserved / 4);
-        let samples = &state.available_samples[..state.sample_count];
-        let (Some(low), Some(high)) = (samples.iter().min().copied(), samples.iter().max().copied()) else {
-            return None;
-        };
-        let sustained = state.sample_count == 3 && high < reserved;
-        if state.ram_limit >= state.ram_target || state.facts.pressure || state.pressure_trip || sustained || state.facts.available_bytes.is_none() {
-            return None;
-        }
+        if state.out_of_ram() || state.ram_limit >= state.ram_required { return None; }
         let seen = state.ram_updates;
-        if low >= threshold {
-            state.apply_reports();
-            state.ram_limit = state.ram_target;
-            state.last_growth = state.last_ram_ms;
-            state.ram_updates = seen.wrapping_add(1);
-            self.rebalance(state);
-            return Some(seen);
-        }
-        if state.sample_count == 3 && high < threshold {
-            return None;
-        }
+        state.apply_reports();
+        state.ram_limit = state.ram_required;
+        state.last_growth = state.last_ram_ms;
+        state.ram_updates = seen.wrapping_add(1);
+        self.rebalance(state);
+        Some(seen)
+    }
+    pub fn release_required_brake(&self, wait_until: Option<u64>) -> Option<u64> {
+        if let Some(seen) = self.raise_required_limit() { return Some(seen); }
+        let state = self.0.state.lock().unwrap();
+        let (seen, reserved) = (state.ram_updates, reserve(state.facts));
+        let settled_low = state.sample_count == 3 && state.available_samples.iter().all(|&available| available < reserved.saturating_add(reserved / 4));
+        if state.out_of_ram() || state.ram_limit >= state.ram_target || settled_low { return None; }
         wait_until.is_none_or(|until| seen < until).then_some(seen)
     }
     pub fn wait_ram_update(&self, seen: u64, wake: Option<&Arc<dyn Fn() + Send + Sync>>) -> bool {
@@ -516,6 +513,7 @@ impl MemoryBudget {
         if state.pressure_trip { return; }
         state.ram_limit = (state.ram_limit / 2).max(384 * MIB);
         state.ram_target = state.ram_target.min(state.ram_limit);
+        state.ram_required = state.ram_required.min(state.ram_limit);
         state.last_growth = Self::now_ms();
         state.pressure_trip = true;
         state.ram_updates = state.ram_updates.wrapping_add(1);
@@ -736,6 +734,10 @@ impl State {
         self.owners.values().filter(|owner|owner.device==Some(device)).fold(0,|sum,owner|sum.saturating_add(owner.report.gpu_bytes))
     }
     fn device_physical(&self,device:MemoryDevice)->u64 {self.owned_gpu(device).saturating_add(self.devices[&device].slack_bytes)}
+    fn out_of_ram(&self) -> bool {
+        self.facts.pressure || self.pressure_trip || self.facts.available_bytes.is_none()
+            || self.sample_count == 3 && self.available_samples.iter().all(|&available| available < reserve(self.facts))
+    }
     fn unified_slack(&self)->u64 {self.devices.values().filter(|device|device.facts.unified).fold(0u64,|sum,device|sum.saturating_add(device.slack_bytes))}
     fn gpu_working_limit(&self,id:u64)->u64 {
         let Some((device,sampled))=self.owners[&id].device.and_then(|device|self.devices.get(&device).map(|sampled|(device,sampled))) else {return 0;};
@@ -2021,7 +2023,20 @@ mod tests {
         steady_low.update_ram(p43s(1100 * MIB, 0, false), 15_000);
         steady_low.update_ram(p43s(1100 * MIB, 1557 * MIB, false), 16_000);
         assert_eq!(steady_low.ram_limit_bytes(), 384 * MIB);
-        assert_eq!(steady_low.release_required_brake(None), None);
+        assert!(steady_low.release_required_brake(None).is_some(), "a stroke may use what is free above the reserve");
+        assert_eq!((steady_low.ram_limit_bytes(), steady_low.release_required_brake(None)), (976 * MIB, None));
+
+        let second = MemoryBudget::with_facts(p43s(1387 * MIB, 1000 * MIB, false));
+        let painted = owner(&second, MemoryClass::Pinned, None, 0, 0);
+        let caches = owner(&second, MemoryClass::Warm, None, 2 * GIB, 0);
+        painted.report(MemoryReport { ram_bytes: 476 * MIB, pinned_ram_bytes: 476 * MIB, ..Default::default() });
+        for (i, avail) in [1369 * MIB, 1367 * MIB].into_iter().enumerate() { second.update_ram(p43s(avail, 985 * MIB, false), 12_000 + i as u64 * 1000); }
+        assert!(second.ram_limit_bytes() <= 583 * MIB, "caches keep their distance from the reserve");
+        assert!(second.release_required_brake(None).is_some());
+        assert_eq!(second.ram_limit_bytes(), (476 + 1367 - 1024) * MIB);
+        assert_eq!(second.release_required_brake(None), None);
+        second.update_ram(p43s(1367 * MIB, 985 * MIB, false), 14_000);
+        assert_eq!((second.ram_limit_bytes(), caches.grant().ram_bytes), (565 * MIB, (565 - 476) * MIB));
 
         let (pressured, _pinned) = braked(2750 * MIB, 590);
         pressured.update_ram(p43s(3340 * MIB, 1557 * MIB, true), 15_000);
