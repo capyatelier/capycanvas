@@ -3565,10 +3565,10 @@ fn apple_pencil_and_finger_tap_shared_picker_lists_ipad_setting_nothing_menus_an
     assert!(picked_menu.sections[0].actions.iter().any(|a| a.id == crate::quick_menu_action_id(LAYERS_QUICK_MENU_ID) && a.selected));
 
     s.dispatch(UiAction::Preferences { action: PreferenceAction::ChooseAction { id: crate::quick_menu_action_id(STARTER_QUICK_MENU_ID) } }).unwrap();
-    assert_eq!(s.state.settings.quick_menu_for_gesture(PENCIL_SQUEEZE_TRIGGER, Platform::Ios, &s.state.localization), Some(STARTER_QUICK_MENU_ID));
+    assert_eq!(s.state.settings.quick_menu_for_gesture(PENCIL_SQUEEZE_TRIGGER, Platform::Ios), Some(STARTER_QUICK_MENU_ID));
     s.dispatch(UiAction::Preferences { action: PreferenceAction::OpenActionPicker { trigger: PENCIL_SQUEEZE_TRIGGER.into() } }).unwrap();
     s.dispatch(UiAction::Preferences { action: PreferenceAction::ChooseAction { id: String::new() } }).unwrap();
-    assert_eq!(s.state.settings.quick_menu_for_gesture(PENCIL_SQUEEZE_TRIGGER, Platform::Ios, &s.state.localization), None);
+    assert_eq!(s.state.settings.quick_menu_for_gesture(PENCIL_SQUEEZE_TRIGGER, Platform::Ios), None);
     assert_eq!(s.state.settings.gestures.get(PENCIL_SQUEEZE_TRIGGER).map(String::as_str), Some(""));
 
     s.dispatch(UiAction::Preferences { action: PreferenceAction::OpenActionPicker { trigger: PENCIL_SQUEEZE_TRIGGER.into() } }).unwrap();
@@ -3585,9 +3585,9 @@ fn apple_pencil_and_finger_tap_shared_picker_lists_ipad_setting_nothing_menus_an
     assert_eq!(tap_picker.leading.iter().map(|a| a.id.as_str()).collect::<Vec<_>>(), [""]);
     assert_eq!(tap_picker.sections[0].title, "Quick Menus");
     s.dispatch(UiAction::Preferences { action: PreferenceAction::ChooseAction { id: crate::quick_menu_action_id(LAYERS_QUICK_MENU_ID) } }).unwrap();
-    assert_eq!(s.state.settings.quick_menu_for_gesture("touch.tap.2", Platform::Ios, &s.state.localization), Some(LAYERS_QUICK_MENU_ID));
+    assert_eq!(s.state.settings.quick_menu_for_gesture("touch.tap.2", Platform::Ios), Some(LAYERS_QUICK_MENU_ID));
     s.dispatch(UiAction::Preferences { action: PreferenceAction::ResetTrigger { trigger: "touch.tap.2".into() } }).unwrap();
-    assert_eq!(s.state.settings.quick_menu_for_gesture("touch.tap.2", Platform::Ios, &s.state.localization), None);
+    assert_eq!(s.state.settings.quick_menu_for_gesture("touch.tap.2", Platform::Ios), None);
     assert_eq!(s.state.settings.gesture_binding("touch.tap.2"), CommandId::Undo.shortcut_id());
 
     let mut desktop = session(Platform::Gtk);
@@ -3624,7 +3624,7 @@ fn apple_pencil_capture_on_opener_page_leaves_drawing_alone_and_uses_ipad_layout
     assert_eq!(conflict.detail, "Now used for Undo");
     let confirm = s.preferences().unwrap().capture.unwrap().confirm_action();
     s.dispatch(UiAction::Preferences { action: confirm }).unwrap();
-    assert_eq!(s.state.settings.quick_menu_for_gesture(PENCIL_DOUBLE_TAP_TRIGGER, Platform::Ios, &s.state.localization), Some(STARTER_QUICK_MENU_ID));
+    assert_eq!(s.state.settings.quick_menu_for_gesture(PENCIL_DOUBLE_TAP_TRIGGER, Platform::Ios), Some(STARTER_QUICK_MENU_ID));
     let detail = s.preferences().unwrap().quick_menus.detail.unwrap();
     assert!(detail.openers.iter().any(|o| o.label == "Pencil double-tap"));
 }
@@ -3756,14 +3756,14 @@ fn apple_pencil_leaves_a_drawing_behind_the_gallery_alone() {
 fn resetting_all_shortcuts_returns_apple_pencil_to_the_ipad_setting() {
     let mut s = ipad_session(PencilPreferredAction::SwitchEraser, PencilPreferredAction::ShowToolPalette);
     s.dispatch(UiAction::QuickMenu { action: QuickMenuAction::CreateMenu { tab: QuickMenuNewTab::Panel { panel: Panel::Layers } } }).unwrap();
-    let menu = s.state.settings.effective_quick_menus(&s.state.localization).last().unwrap().id;
+    let menu = s.state.settings.effective_quick_menus().last().unwrap().id;
     s.dispatch(UiAction::QuickMenu { action: QuickMenuAction::DeleteMenu { menu: STARTER_QUICK_MENU_ID } }).unwrap();
     let opener = QuickMenuOpener::Gesture { trigger: PENCIL_SQUEEZE_TRIGGER.into() };
     s.dispatch(UiAction::QuickMenu { action: QuickMenuAction::AddOpener { menu, opener: opener.clone(), replace: true } }).unwrap();
     s.dispatch(UiAction::OpenSettings { page: SettingsPage::Shortcuts }).unwrap();
     s.dispatch(UiAction::Preferences { action: PreferenceAction::ResetAllShortcuts }).unwrap();
     s.dispatch(UiAction::CloseSettings).unwrap();
-    let menus = s.state.settings.effective_quick_menus(&s.state.localization).into_owned();
+    let menus = s.state.settings.effective_quick_menus().into_owned();
     assert!(menus.iter().all(|m| !s.state.settings.quick_menu_openers(m, Platform::Ios).contains(&opener)));
     assert_eq!(pencil_rows(&mut s).1.detail, "iPad setting");
 }
@@ -3806,7 +3806,7 @@ fn apple_pencil_absent_without_fact_and_settings_round_trip_every_platform() {
         assert_eq!(restored.gestures.get(PENCIL_DOUBLE_TAP_TRIGGER).map(String::as_str), Some("command.Undo"), "{platform:?}");
         assert_eq!(restored.gestures.get(PENCIL_SQUEEZE_TRIGGER).map(String::as_str), Some(""), "{platform:?}");
         assert_eq!(
-            restored.quick_menu_for_gesture(PENCIL_SQUEEZE_TRIGGER, platform, &english),
+            restored.quick_menu_for_gesture(PENCIL_SQUEEZE_TRIGGER, platform),
             platform.apple_pencil().then_some(STARTER_QUICK_MENU_ID),
             "{platform:?}"
         );

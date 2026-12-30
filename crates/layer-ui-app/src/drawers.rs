@@ -367,7 +367,7 @@ impl MountedDockSurface {
                         snapshot
                             .settings
                             .settings
-                            .effective_quick_menus(loc)
+                            .effective_quick_menus()
                             .iter()
                             .find(|m| m.id == qm.menu)
                             .map(|m| m.first_tab_name(loc))
@@ -3470,7 +3470,7 @@ mod tests {
             }).unwrap();
         }
         let _ = sync(&mut session, &mut host, &mut snapshot, &mut seq);
-        let saved_before = snapshot.settings.settings.effective_quick_menus(&snapshot.settings.localization)
+        let saved_before = snapshot.settings.settings.effective_quick_menus()
             .iter().find(|m| m.id == STARTER_QUICK_MENU_ID).unwrap()
             .tab_for_panel(panel).unwrap().size.expect("custom saved size");
         let rect_before = host.latest_layout().drawers.iter()
@@ -3508,7 +3508,7 @@ mod tests {
             }
         }
         assert_eq!(seen, expected_ids);
-        let saved_after_add = snapshot.settings.settings.effective_quick_menus(&snapshot.settings.localization)
+        let saved_after_add = snapshot.settings.settings.effective_quick_menus()
             .iter().find(|m| m.id == STARTER_QUICK_MENU_ID).unwrap()
             .tab_for_panel(panel).unwrap().size;
         assert_eq!(saved_after_add, Some(saved_before), "saved size is not rewritten when a row is added");
@@ -3643,7 +3643,7 @@ mod tests {
                 action: QuickMenuAction::AddTab { menu: STARTER_QUICK_MENU_ID, tab: QuickMenuNewTab::NewToolbar },
             }).unwrap();
             let empty_tab = session.state().settings
-                .effective_quick_menus(session.localization())
+                .effective_quick_menus()
                 .iter()
                 .find(|m| m.id == STARTER_QUICK_MENU_ID)
                 .unwrap()
@@ -4013,7 +4013,7 @@ mod tests {
         let qm_tab_count = |snap: &UiSnapshot| {
             snap.settings
                 .settings
-                .effective_quick_menus(&snap.settings.localization)
+                .effective_quick_menus()
                 .iter()
                 .find(|m| m.id == STARTER_QUICK_MENU_ID)
                 .unwrap()

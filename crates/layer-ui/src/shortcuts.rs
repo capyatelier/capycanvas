@@ -1232,7 +1232,7 @@ impl Settings {
         }
         let action = canonical(action);
         if let UiAction::QuickMenu { action: QuickMenuAction::Toggle { menu, .. } | QuickMenuAction::Open { menu, .. } } = &action {
-            let mut keys = self.quick_menu_keys(*menu, platform, &Localizer::shared(UiLanguage::English));
+            let mut keys = self.quick_menu_keys(*menu, platform);
             keys.retain(|key| key.available(platform));
             return keys;
         }
@@ -1378,7 +1378,7 @@ impl Settings {
             .collect();
         if canvas.is_some() {
             let english = Localizer::shared(UiLanguage::English);
-            let menus = self.effective_quick_menus(&english);
+            let menus = self.effective_quick_menus();
             if let Some(menu) = menus
                 .iter()
                 .find(|m| self.quick_menu_openers(m, platform).contains(&QuickMenuOpener::Key { chord: chord.clone() }))
@@ -1400,7 +1400,7 @@ impl Settings {
             BindingScope::Tools { categories } => shortcut_with_tools(l, categories.iter().map(|c| c.localized_label(l).to_string()).collect::<Vec<_>>().join(", ")),
         };
         let keys_of = |action_id: &str| match crate::parse_quick_menu_action_id(action_id) {
-            Some(menu_id) => self.quick_menu_keys(menu_id, platform, l),
+            Some(menu_id) => self.quick_menu_keys(menu_id, platform),
             None => self.keys(action_id),
         };
         let mut overlaps = Vec::new();
@@ -1442,7 +1442,7 @@ impl Settings {
             .collect();
         if scope.overlaps(&BindingScope::Canvas) {
             let needle = QuickMenuOpener::Key { chord: chord.clone() };
-            for menu in self.effective_quick_menus(l).iter() {
+            for menu in self.effective_quick_menus().iter() {
                 let menu_action = crate::quick_menu_action_id(menu.id);
                 if menu_action != id && self.quick_menu_openers(menu, platform).contains(&needle) {
                     conflicts.push(self.quick_menu_definition(menu, l));

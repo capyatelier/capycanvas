@@ -162,12 +162,12 @@ fn check_inputs(directory:&Path,check:impl Fn(&str,Value)) {
             check("export-presets-complete.json",serde_json::to_value(crate::ExportPresets::restore(&std::fs::read(path).unwrap())).unwrap());
         } else if name=="bindings-complete.capykeys" {
             let imported=crate::keymaps::import_typed(&Settings::default(),&std::fs::read_to_string(path).unwrap(),Platform::Gtk,&english).unwrap();
-            check("bindings-complete.json",serde_json::from_str(&crate::keymaps::export(&imported.applied(&Settings::default(),&english))).unwrap());
+            check("bindings-complete.json",serde_json::from_str(&crate::keymaps::export(&imported.applied(&Settings::default()))).unwrap());
         }
     }
     let keymap=std::fs::read_to_string(directory.join("bindings.capykeys")).unwrap();
     let imported=crate::keymaps::import_typed(&Settings::default(),&keymap,Platform::Gtk,&english).unwrap();
-    check("bindings.json",serde_json::from_str(&crate::keymaps::export(&imported.applied(&Settings::default(),&english))).unwrap());
+    check("bindings.json",serde_json::from_str(&crate::keymaps::export(&imported.applied(&Settings::default()))).unwrap());
     let records:Vec<crate::profile_library::ProfileRecord>=serde_json::from_slice(&std::fs::read(directory.join("profiles.json")).unwrap()).unwrap();
     let entries:Vec<_>=records.iter().map(|record| {
         let bytes=std::fs::read(directory.join(format!("{}.icc",record.id))).unwrap();
@@ -215,13 +215,13 @@ fn saved_documents_tolerate_missing_and_unknown_fields() {
     let directory=root().join("1.0.15");let english=Localizer::shared(crate::UiLanguage::English);
     let mut keymap:Value=serde_json::from_slice(&std::fs::read(directory.join("bindings.capykeys")).unwrap()).unwrap();
     let import=|value:&Value|crate::keymaps::import_typed(&Settings::default(),&value.to_string(),Platform::Gtk,&english);
-    let baseline=crate::keymaps::export(&import(&keymap).unwrap().applied(&Settings::default(),&english));
+    let baseline=crate::keymaps::export(&import(&keymap).unwrap().applied(&Settings::default()));
     keymap["future"]=true.into();keymap["keymap"]["future"]=true.into();
     for hold in keymap["modifiers"].as_array_mut().unwrap() {hold["future"]=true.into();hold["key"]["future"]=true.into();}
-    assert_eq!(crate::keymaps::export(&import(&keymap).unwrap().applied(&Settings::default(),&english)),baseline);
+    assert_eq!(crate::keymaps::export(&import(&keymap).unwrap().applied(&Settings::default())),baseline);
     for field in ["keymap","shortcuts","gestures","modifiers","pen_buttons"] {
         let mut missing=keymap.clone();missing.as_object_mut().unwrap().remove(field);
-        let imported=import(&missing).unwrap().applied(&Settings::default(),&english);imported.validate().unwrap();
+        let imported=import(&missing).unwrap().applied(&Settings::default());imported.validate().unwrap();
         let remaining:Value=serde_json::from_str(&crate::keymaps::export(&imported)).unwrap();
         let expected:Value=serde_json::from_str(&baseline).unwrap();
         for (key,value) in expected.as_object().unwrap() {if key!=field {assert_eq!(&remaining[key],value,"missing {field}, retained {key}");}}
@@ -318,11 +318,11 @@ fn generated_saved_documents_set_every_field() {
     assert_eq!(serde_json::to_value(Settings::restore(&settings.to_string())).unwrap(),settings);
     assert_every_field_differs("settings",&settings,&serde_json::to_value(Settings::default()).unwrap(),&["/version"]);
     let settings=Settings::restore(&settings.to_string());
-    let imported=crate::keymaps::import_typed(&settings,&std::fs::read_to_string(directory.join("bindings.capykeys")).unwrap(),Platform::Gtk,&english).unwrap().applied(&settings,&english);
+    let imported=crate::keymaps::import_typed(&settings,&std::fs::read_to_string(directory.join("bindings.capykeys")).unwrap(),Platform::Gtk,&english).unwrap().applied(&settings);
     assert_eq!(imported,settings);
     let file=std::fs::read_to_string(directory.join("bindings.capykeys")).unwrap();
     let fresh=crate::keymaps::import_typed(&Settings::default(),&file,Platform::Gtk,&english).unwrap();
-    assert_eq!(serde_json::from_str::<Value>(&crate::keymaps::export(&fresh.applied(&Settings::default(),&english))).unwrap(),serde_json::from_str::<Value>(&file).unwrap());
+    assert_eq!(serde_json::from_str::<Value>(&crate::keymaps::export(&fresh.applied(&Settings::default()))).unwrap(),serde_json::from_str::<Value>(&file).unwrap());
     let defaults=serde_json::to_value(Settings::default()).unwrap();
     assert_every_field_differs("keymap settings",&serde_json::to_value(&imported).unwrap(),&defaults,&["/version"]);
     for (name,value,default,pairs) in [

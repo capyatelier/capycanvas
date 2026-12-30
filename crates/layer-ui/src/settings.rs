@@ -2014,12 +2014,12 @@ impl Settings {
 }
 fn reset_binding(settings: &mut Settings, id: &str, platform: Platform, localizer: &Localizer) -> Result<(), String> {
     if let Some(menu_id) = crate::parse_quick_menu_action_id(id) {
-        if !settings.effective_quick_menus(localizer).iter().any(|m| m.id == menu_id) {
+        if !settings.effective_quick_menus().iter().any(|m| m.id == menu_id) {
             return Err(localizer.text(MessageId::SETTINGS_UNKNOWN_SHORTCUT_ACTION).to_string());
         }
         let defaults = settings.quick_menu_default_keys(menu_id, platform);
         let mut candidate = settings.clone();
-        candidate.edit_quick_menu_openers(menu_id, platform, localizer, |openers| {
+        candidate.edit_quick_menu_openers(menu_id, platform, |openers| {
             openers.retain(|o| !matches!(o, crate::QuickMenuOpener::Key { .. }));
             for chord in &defaults {
                 let opener = crate::QuickMenuOpener::Key { chord: chord.clone() };
@@ -2072,8 +2072,8 @@ impl PreferencesState {
             import.set_localization(localizer);
         }
     }
-    pub(crate) fn reconcile_quick_menu(&mut self, settings: &Settings, localizer: &Localizer) {
-        let menus = settings.effective_quick_menus(localizer);
+    pub(crate) fn reconcile_quick_menu(&mut self, settings: &Settings) {
+        let menus = settings.effective_quick_menus();
         if let Some(crate::QuickMenuPickerMode::AddTab { menu }) = self.quick_menu_picker
             && !menus.iter().any(|m| m.id == menu)
         {
@@ -2197,11 +2197,11 @@ impl PreferencesState {
         };
         let qm_page_title = SettingsPage::QuickMenus.localized_title(localizer);
         let qm_english_title = SettingsPage::QuickMenus.title();
-        let qm_menus = settings.effective_quick_menus(localizer);
+        let qm_menus = settings.effective_quick_menus();
         let english_qm_menus = if query.is_empty() || localizer.language() == UiLanguage::English {
             std::borrow::Cow::Borrowed(&[][..])
         } else {
-            settings.effective_quick_menus(&english)
+            settings.effective_quick_menus()
         };
         if !query.is_empty() {
             for menu in qm_menus.iter() {
@@ -2285,7 +2285,7 @@ impl PreferencesState {
             let row = shortcuts.iter().find(|r| &r.id == id)?;
             let quick_menu = crate::parse_quick_menu_action_id(id);
             let current_keys = match quick_menu {
-                Some(menu_id) => settings.quick_menu_keys(menu_id, platform, localizer),
+                Some(menu_id) => settings.quick_menu_keys(menu_id, platform),
                 None => settings.keys(id),
             };
             let bindings: Vec<_> = current_keys
@@ -2528,7 +2528,7 @@ impl PreferencesState {
     ) -> Result<(), PreferenceEditError> {
         let id = crate::shortcuts::hold_target(&id).unwrap_or(id);
         let is_quick_menu = crate::parse_quick_menu_action_id(&id)
-            .is_some_and(|menu| settings.effective_quick_menus(localizer).iter().any(|m| m.id == menu));
+            .is_some_and(|menu| settings.effective_quick_menus().iter().any(|m| m.id == menu));
         if !is_quick_menu
             && !crate::shortcuts::definitions(platform)
                 .iter()
@@ -2644,11 +2644,11 @@ impl PreferencesState {
                     return Err(PreferenceEditError::Localized(localizer.text(MessageId::SETTINGS_SHORTCUT_EDITOR_IS_NOT_OPEN).to_string()));
                 }
                 if let Some(menu_id) = crate::parse_quick_menu_action_id(&id) {
-                    let keys = settings.quick_menu_keys(menu_id, platform, localizer);
+                    let keys = settings.quick_menu_keys(menu_id, platform);
                     let Some(chord) = keys.get(index).cloned() else {
                         return Err(PreferenceEditError::Localized(localizer.text(MessageId::SETTINGS_UNKNOWN_SHORTCUT_BINDING).to_string()));
                     };
-                    let _ = settings.edit_quick_menu_openers(menu_id, platform, localizer, |openers| {
+                    let _ = settings.edit_quick_menu_openers(menu_id, platform, |openers| {
                         let before = openers.len();
                         openers.retain(|o| *o != crate::QuickMenuOpener::Key { chord: chord.clone() });
                         openers.len() != before
@@ -2664,12 +2664,12 @@ impl PreferencesState {
             }
             PreferenceAction::BeginShortcut { id } => {
                 let label = if let Some(menu_id) = crate::parse_quick_menu_action_id(&id) {
-                    let menus = settings.effective_quick_menus(localizer);
+                    let menus = settings.effective_quick_menus();
                     let menu = menus
                         .iter()
                         .find(|m| m.id == menu_id)
                         .ok_or(localizer.text(MessageId::SETTINGS_UNKNOWN_SHORTCUT_ACTION).to_string())?;
-                    if settings.quick_menu_keys(menu_id, platform, localizer).len() >= crate::shortcuts::MAX_SHORTCUTS {
+                    if settings.quick_menu_keys(menu_id, platform).len() >= crate::shortcuts::MAX_SHORTCUTS {
                         return Err(PreferenceEditError::Localized(localizer.text(MessageId::SETTINGS_REMOVE_A_SHORTCUT_BEFORE_ADDING_ANOTHER).to_string()));
                     }
                     menu.first_tab_name(localizer)
@@ -2828,8 +2828,8 @@ impl PreferencesState {
             }
             PreferenceAction::ConfirmKeymapImport => {
                 let imported = self.keymap_import.take().ok_or(localizer.text(MessageId::SETTINGS_CHOOSE_A_KEYMAP_FILE_FIRST).to_string())?;
-                imported.apply(settings, platform, localizer);
-                self.reconcile_quick_menu(settings, localizer);
+                imported.apply(settings, platform);
+                self.reconcile_quick_menu(settings);
                 self.capture = None;
             }
             PreferenceAction::CancelKeymapImport => self.keymap_import = None,
@@ -2892,7 +2892,7 @@ impl PreferencesState {
                 settings.gestures.remove(&trigger);
                 settings.pen_buttons.remove(&trigger);
                 if !def.held {
-                    settings.steal_quick_menu_opener(&crate::QuickMenuOpener::Gesture { trigger: trigger.clone() }, platform, localizer);
+                    settings.steal_quick_menu_opener(&crate::QuickMenuOpener::Gesture { trigger: trigger.clone() }, platform);
                 }
                 self.shortcut_page.picker = None;
             }
@@ -2970,7 +2970,7 @@ impl PreferencesState {
                 self.credits_selected = None;
             }
             PreferenceAction::EditQuickMenu { menu } => {
-                if !settings.effective_quick_menus(localizer).iter().any(|m| m.id == menu) {
+                if !settings.effective_quick_menus().iter().any(|m| m.id == menu) {
                     return Err(PreferenceEditError::Localized(localizer.text(MessageId::SETTINGS_UNKNOWN_SHORTCUT_ACTION).to_string()));
                 }
                 self.page = SettingsPage::QuickMenus;
@@ -2989,7 +2989,7 @@ impl PreferencesState {
             }
             PreferenceAction::OpenQuickMenuPicker { menu } => {
                 if let Some(id) = menu
-                    && !settings.effective_quick_menus(localizer).iter().any(|m| m.id == id)
+                    && !settings.effective_quick_menus().iter().any(|m| m.id == id)
                 {
                     return Err(PreferenceEditError::Localized(localizer.text(MessageId::SETTINGS_UNKNOWN_SHORTCUT_ACTION).to_string()));
                 }
@@ -3010,7 +3010,7 @@ impl PreferencesState {
                 self.quick_menu_picker = None;
             }
             PreferenceAction::BeginQuickMenuOpener { menu, replace } => {
-                let menus = settings.effective_quick_menus(localizer);
+                let menus = settings.effective_quick_menus();
                 let found = menus
                     .iter()
                     .find(|m| m.id == menu)
@@ -3035,7 +3035,7 @@ impl PreferencesState {
                 if matches!(opener, crate::QuickMenuOpener::Key { .. }) || !opener.is_valid() {
                     return Err(PreferenceEditError::Localized(localizer.text(MessageId::SETTINGS_UNKNOWN_GESTURE_OR_PEN_BUTTON).to_string()));
                 }
-                let menus = settings.effective_quick_menus(localizer);
+                let menus = settings.effective_quick_menus();
                 let found = menus
                     .iter()
                     .find(|m| m.id == menu)
@@ -3093,7 +3093,7 @@ impl PreferencesState {
                 self.quick_menu_opener_message = None;
                 self.pending_quick_menu_opener = Some(opener.clone());
                 let label = settings
-                    .effective_quick_menus(localizer)
+                    .effective_quick_menus()
                     .iter()
                     .find(|m| m.id == menu)
                     .map_or_else(String::new, |m| m.first_tab_name(localizer));
@@ -3151,7 +3151,7 @@ impl PreferencesState {
                 localizer.text(MessageId::SETTINGS_NEW_MODIFIER_KEY).to_string()
             } else if let Some(menu_id) = crate::parse_quick_menu_action_id(&capture.id) {
                 settings
-                    .effective_quick_menus(localizer)
+                    .effective_quick_menus()
                     .iter()
                     .find(|m| m.id == menu_id)
                     .map_or_else(|| capture.label.clone(), |m| m.first_tab_name(localizer))
@@ -3925,7 +3925,7 @@ mod localization_tests {
         let mut state = PreferencesState::default();
         let text = crate::keymaps::export(&settings);
         assert!(state.edit(&mut settings, PreferenceAction::ImportKeymap { text }, Platform::Gtk, &english));
-        let candidate = state.keymap_import.as_ref().unwrap().applied(&settings, &english);
+        let candidate = state.keymap_import.as_ref().unwrap().applied(&settings);
         let before = settings.clone();
         for text in [format!("{}{{broken 日本語", " ".repeat(1024 * 1024)), r#"{"format":"unsupported","version":1}"#.into(), r#"{"format":"capycanvas-keymap","version":999}"#.into()] {
             assert!(!state.edit(&mut settings, PreferenceAction::ImportKeymap { text }, Platform::Gtk, &english));
@@ -3934,7 +3934,7 @@ mod localization_tests {
                 let localizer = Localizer::shared(language);
                 state.set_localization(&settings, Platform::Gtk, &localizer);
                 assert_eq!(state.error.as_ref(), Some(&reason.message(&localizer)));
-                assert_eq!(state.keymap_import.as_ref().unwrap().applied(&settings, &english), candidate);
+                assert_eq!(state.keymap_import.as_ref().unwrap().applied(&settings), candidate);
                 assert_eq!(settings, before);
             }
         }

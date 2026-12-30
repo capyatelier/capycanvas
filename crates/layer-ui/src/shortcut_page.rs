@@ -216,7 +216,7 @@ pub(crate) fn resolve_pencil_gesture(
     l: &Localizer,
 ) -> ResolvedPencil {
     let trigger = crate::shortcuts::pencil_trigger(gesture);
-    let capy_choice = if let Some(menu) = settings.quick_menu_for_gesture(trigger, platform, l) {
+    let capy_choice = if let Some(menu) = settings.quick_menu_for_gesture(trigger, platform) {
         Some(PencilAction::QuickMenu { menu, name: settings.quick_menu_name(menu, l), tab: None })
     } else {
         settings.gestures.get(trigger).map(|bound| {
@@ -227,7 +227,7 @@ pub(crate) fn resolve_pencil_gesture(
         })
     };
     let ipad_menu = |panel: Option<Panel>| {
-        let menus = settings.effective_quick_menus(l);
+        let menus = settings.effective_quick_menus();
         let found = match panel {
             Some(panel) => menus
                 .iter()
@@ -399,7 +399,7 @@ fn actions_summary(all: &[(ShortcutDefinition, ShortcutSection)], actions: &std:
 }
 
 fn trigger_quick_menu_label(settings: &Settings, trigger: &GestureTrigger, platform: Platform, l: &Localizer) -> Option<String> {
-    settings.quick_menu_for_gesture(trigger.id, platform, l).map(|id| settings.quick_menu_name(id, l))
+    settings.quick_menu_for_gesture(trigger.id, platform).map(|id| settings.quick_menu_name(id, l))
 }
 
 pub(crate) fn trigger_owner_label(
@@ -468,8 +468,8 @@ pub(crate) fn pen_editor_localized(settings: &Settings, platform: Platform, trig
     let all = definitions(platform);
     let pen_actions = settings.pen_actions(trigger);
     let (per_tool, mut actions) = per_tool_rows(all, &pen_actions, per_tool, l);
-    if let Some(menu_id) = settings.quick_menu_for_gesture(trigger, platform, l)
-        && let Some(menu) = settings.effective_quick_menus(l).iter().find(|m| m.id == menu_id)
+    if let Some(menu_id) = settings.quick_menu_for_gesture(trigger, platform)
+        && let Some(menu) = settings.effective_quick_menus().iter().find(|m| m.id == menu_id)
     {
         let label = menu.first_tab_name(l);
         for row in &mut actions {
@@ -493,7 +493,7 @@ pub(crate) fn set_pen_button_localized(settings: &mut Settings, platform: Platfo
     if !action.is_empty() && !definitions(platform).iter().any(|(d, _)| d.id == action && d.assignable()) {
         return Err(l.text(MessageId::SHORTCUT_UNKNOWN_ACTION).to_string());
     }
-    settings.steal_quick_menu_opener(&crate::QuickMenuOpener::Gesture { trigger: trigger.to_owned() }, platform, l);
+    settings.steal_quick_menu_opener(&crate::QuickMenuOpener::Gesture { trigger: trigger.to_owned() }, platform);
     let mut actions = settings.pen_actions(trigger);
     apply_action(&mut actions, category, action);
     settings.gestures.remove(trigger);
@@ -690,7 +690,7 @@ pub(crate) fn rows_localized(settings: &Settings, platform: Platform, pencil: Op
     let tools_section = ShortcutSection::Tools;
     let scope_text = scope_label_localized(&BindingScope::Canvas, l);
     let scope_cap = scope_caption(&BindingScope::Canvas, l);
-    for menu in settings.effective_quick_menus(l).iter() {
+    for menu in settings.effective_quick_menus().iter() {
         let id = crate::quick_menu_action_id(menu.id);
         let openers = settings.quick_menu_openers(menu, platform);
         let keys: Vec<KeyChord> = openers
@@ -806,7 +806,7 @@ pub(crate) fn trigger_rows(settings: &Settings, platform: Platform, pencil: Opti
                     action: resolved.action.label(l),
                     detail: if resolved.from_ipad { l.text(MessageId::SHORTCUT_IPAD_SETTING).to_string() } else { String::new() },
                     modified: settings.gestures.contains_key(trigger.id)
-                        || settings.quick_menu_for_gesture(trigger.id, platform, l).is_some(),
+                        || settings.quick_menu_for_gesture(trigger.id, platform).is_some(),
                 };
             }
             let (action, detail) = if let Some(label) = trigger_quick_menu_label(settings, trigger, platform, l) {
@@ -825,7 +825,7 @@ pub(crate) fn trigger_rows(settings: &Settings, platform: Platform, pencil: Opti
                 detail,
                 modified: settings.gestures.contains_key(trigger.id)
                     || settings.pen_buttons.contains_key(trigger.id)
-                    || (!trigger.held && settings.quick_menu_for_gesture(trigger.id, platform, l).is_some()),
+                    || (!trigger.held && settings.quick_menu_for_gesture(trigger.id, platform).is_some()),
             }
         })
         .collect()
@@ -928,7 +928,7 @@ pub(crate) fn view_localized(
     let picker = modifier_picker.or(pen_picker).or_else(|| state.picker.as_ref().and_then(|(id, picker_query)| {
         let trigger = GESTURE_TRIGGERS.iter().find(|t| t.id == *id)?;
         let is_pencil = pencil_gesture_for_trigger(trigger.id).is_some();
-        let current_menu = settings.quick_menu_for_gesture(trigger.id, platform, l);
+        let current_menu = settings.quick_menu_for_gesture(trigger.id, platform);
         let ipad_selected = is_pencil && current_menu.is_none() && !settings.gestures.contains_key(trigger.id);
         let nothing_selected = current_menu.is_none()
             && if is_pencil { settings.gestures.get(trigger.id).is_some_and(String::is_empty) } else { settings.gesture_binding(trigger.id).is_empty() };
@@ -939,7 +939,7 @@ pub(crate) fn view_localized(
             let qm_title = l.text(MessageId::SETTINGS_PAGE_QUICK_MENUS).to_string();
             let qm_english = english.text(MessageId::SETTINGS_PAGE_QUICK_MENUS);
             let menu_actions: Vec<_> = settings
-                .effective_quick_menus(l)
+                .effective_quick_menus()
                 .iter()
                 .filter_map(|menu| {
                     let label = menu.first_tab_name(l);
@@ -1029,12 +1029,12 @@ pub(crate) fn choose_localized(
         if !is_pencil {
             return Err(l.text(MessageId::SHORTCUT_UNKNOWN_ACTION).to_string());
         }
-        settings.steal_quick_menu_opener(&crate::QuickMenuOpener::Gesture { trigger: trigger.id.to_owned() }, platform, l);
+        settings.steal_quick_menu_opener(&crate::QuickMenuOpener::Gesture { trigger: trigger.id.to_owned() }, platform);
         settings.gestures.remove(trigger.id);
         return Ok(());
     }
     if let Some(menu_id) = crate::parse_quick_menu_action_id(id) {
-        if trigger.held || !settings.effective_quick_menus(l).iter().any(|m| m.id == menu_id) {
+        if trigger.held || !settings.effective_quick_menus().iter().any(|m| m.id == menu_id) {
             return Err(l.text(MessageId::SHORTCUT_UNKNOWN_ACTION).to_string());
         }
         settings.set_quick_menu_opener(
@@ -1059,7 +1059,7 @@ pub(crate) fn choose_localized(
             return Err(shortcut_cannot_hold(l, trigger.localized_label(l)));
         }
     }
-    settings.steal_quick_menu_opener(&crate::QuickMenuOpener::Gesture { trigger: trigger.id.to_owned() }, platform, l);
+    settings.steal_quick_menu_opener(&crate::QuickMenuOpener::Gesture { trigger: trigger.id.to_owned() }, platform);
     if !is_pencil && id == settings.gesture_default(trigger.id) {
         settings.gestures.remove(trigger.id);
     } else {

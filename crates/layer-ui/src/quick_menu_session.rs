@@ -2,7 +2,7 @@ use super::*;
 use crate::customization::{CustomizationError, ToolDestination};
 use std::collections::{BTreeMap, HashSet};
 
-type MenuToolbarMut<'a> = (&'a mut Option<[f32; 2]>, &'a mut Vec<ToolbarTile>, &'a mut TileStyle, &'a mut String);
+type MenuToolbarMut<'a> = (&'a mut Option<[f32; 2]>, &'a mut Vec<ToolbarTile>, &'a mut TileStyle);
 
 const QUICK_MENU_BIN_SIZE: f32 = 44.0;
 const QUICK_MENU_BIN_GAP: f32 = 12.0;
@@ -189,7 +189,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             return None;
         }
         let active_panel = open.columns.first()?.first().copied()?;
-        let menus = self.state.settings.effective_quick_menus(&self.state.localization);
+        let menus = self.state.settings.effective_quick_menus();
         menus
             .iter()
             .find(|m| m.id == menu_id)?
@@ -217,7 +217,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             .or(qm.top_left)
             .or_else(|| self.quick_menu_estimated_bounds(open).map(|b| [b.x, b.y]));
         let (tab_key, next_drawer) = {
-            let menus = self.state.settings.effective_quick_menus(&self.state.localization);
+            let menus = self.state.settings.effective_quick_menus();
             let found = menus.iter().find(|m| m.id == menu).ok_or("Unknown quick menu")?;
             let tab = found.tab_for_panel(panel).ok_or("Unknown quick menu tab")?;
             (
@@ -610,7 +610,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                 QuickMenuDropSource::MenuTab { menu, panel },
                 QuickMenuDropHit::Target { target: DockTarget::Tab { index: Some(insertion), .. }, .. },
             ) => {
-                let menus = self.state.settings.effective_quick_menus(&self.state.localization);
+                let menus = self.state.settings.effective_quick_menus();
                 let Some(found) = menus.iter().find(|m| m.id == menu) else {
                     return Ok(0);
                 };
@@ -636,7 +636,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         tab: QuickMenuNewTab,
         index: Option<usize>,
     ) -> GateResult<(u32, QuickMenuTabKey, bool)> {
-        let next_tb = self.state.settings.next_quick_menu_toolbar_id(&self.state.localization)?;
+        let next_tb = self.state.settings.next_quick_menu_toolbar_id()?;
         let built = self.build_new_tab(&tab, next_tb)?;
         let target_key = built.key();
         let mut already = false;
@@ -681,7 +681,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             return Ok(QuickMenuDragOutcome::Outside(restored));
         }
         let (hit, overlay) = {
-            let menus = self.state.settings.effective_quick_menus(&self.state.localization);
+            let menus = self.state.settings.effective_quick_menus();
             let active = self.state.customization.quick_menu.as_ref().and_then(|drawer| {
                 let qm = drawer.quick_menu.as_ref()?;
                 let menu = menus.iter().find(|m| m.id == qm.menu)?;
@@ -840,7 +840,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             let Some(active) = drawer.columns.first().and_then(|c| c.first()).copied() else {
                 return Ok(self.changed(0, false));
             };
-            let menus = self.state.settings.effective_quick_menus(&self.state.localization);
+            let menus = self.state.settings.effective_quick_menus();
             let Some(menu) = menus.iter().find(|m| m.id == qm.menu) else {
                 return Ok(self.changed(0, false));
             };
@@ -881,7 +881,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         }
         let delta = [position[0] - press[0], position[1] - press[1]];
         let limits = self.quick_menu_available_bounds(viewport);
-        let menus = self.state.settings.effective_quick_menus(&self.state.localization);
+        let menus = self.state.settings.effective_quick_menus();
         if let Some(menu) = menus.iter().find(|m| m.id == menu_id) {
             let min_size = self.quick_menu_min_size(menu, tab.panel(), limits, None);
             if let Ok(mut next) = edge.resize_bounds(start, delta, min_size, limits) {
@@ -972,7 +972,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             if self.open_quick_menu_id() != Some(menu_id) {
                 return Ok(self.changed(0, false));
             }
-            let menus = self.state.settings.effective_quick_menus(&self.state.localization);
+            let menus = self.state.settings.effective_quick_menus();
             let Some(menu) = menus.iter().find(|m| m.id == menu_id) else {
                 return Ok(self.changed(0, false));
             };
@@ -1124,7 +1124,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             && self
                 .state
                 .settings
-                .effective_quick_menus(&self.state.localization)
+                .effective_quick_menus()
                 .iter()
                 .find(|m| m.id == qm.menu)
                 .is_some_and(|m| m.tabs.iter().any(|t| t.key() == remembered))
@@ -1149,7 +1149,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         if self.open_quick_menu_id().is_some() {
             regions |= self.close_quick_menu_internal(true)?;
         }
-        let menus = self.state.settings.effective_quick_menus(&self.state.localization);
+        let menus = self.state.settings.effective_quick_menus();
         let menu = menus.iter().find(|m| m.id == menu_id).ok_or("Unknown quick menu")?;
         let key = tab
             .filter(|k| menu.tabs.iter().any(|t| t.key() == *k))
@@ -1185,7 +1185,7 @@ impl<R: CanvasRenderer> UiSession<R> {
     ) -> Result<u32, String> {
         if self.open_quick_menu_id() == Some(menu) {
             let effective = {
-                let menus = self.state.settings.effective_quick_menus(&self.state.localization);
+                let menus = self.state.settings.effective_quick_menus();
                 let found = menus.iter().find(|m| m.id == menu).ok_or("Unknown quick menu")?;
                 tab.filter(|k| found.tabs.iter().any(|t| t.key() == *k))
                     .unwrap_or_else(|| self.quick_menu_default_tab(found))
@@ -1200,7 +1200,7 @@ impl<R: CanvasRenderer> UiSession<R> {
 
     pub(super) fn sync_open_quick_menu(&mut self) -> u32 {
         self.project_quick_menu_panels();
-        self.state.preferences.reconcile_quick_menu(&self.state.settings, &self.state.localization);
+        self.state.preferences.reconcile_quick_menu(&self.state.settings);
         let Some(open) = self.state.customization.quick_menu.as_ref() else {
             return 0;
         };
@@ -1210,7 +1210,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         let current_panel = open.columns.first().and_then(|c| c.first()).copied();
         let prev_tabs = open.tabs.as_ref().map(|t| t.panels.clone());
         let rebuilt = {
-            let menus = self.state.settings.effective_quick_menus(&self.state.localization);
+            let menus = self.state.settings.effective_quick_menus();
             menus.iter().find(|m| m.id == qm.menu).and_then(|menu| {
                 let tab = current_panel.and_then(|p| menu.tab_for_panel(p)).or_else(|| {
                     let key = self.quick_menu_default_tab(menu);
@@ -1273,7 +1273,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         ) -> Result<Option<Option<(MessageId, String, QuickMenuUndo)>>, String>,
     ) -> Result<u32, String> {
         let l = self.state.localization.clone();
-        let mut next_menus = self.state.settings.effective_quick_menus(&l).into_owned();
+        let mut next_menus = self.state.settings.effective_quick_menus().into_owned();
         let mut next_tabs = self.state.settings.quick_menu_tabs.clone();
         let Some(undo_notice) = edit(&mut next_menus, &mut next_tabs, &l)? else {
             return Ok(0);
@@ -1321,8 +1321,8 @@ impl<R: CanvasRenderer> UiSession<R> {
         let mut reopen = undo.reopen;
         let changed = match undo.item {
             QuickMenuUndoItem::Tile { menu, toolbar, index, tiles: restored } => {
-                let mut menus = self.state.settings.effective_quick_menus(&l).into_owned();
-                if let Ok((_, tiles, _, _)) = Self::menu_toolbar_mut(&mut menus, menu, toolbar) {
+                let mut menus = self.state.settings.effective_quick_menus().into_owned();
+                if let Ok((_, tiles, _)) = Self::menu_toolbar_mut(&mut menus, menu, toolbar) {
                     let at = index.min(tiles.len());
                     for (offset, mut tile) in restored.into_iter().enumerate() {
                         if tiles.iter().any(|t| t.id == tile.id) {
@@ -1338,7 +1338,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                 }
             }
             QuickMenuUndoItem::Tab { menu, index, mut tab, was_saved_last } => {
-                let mut menus = self.state.settings.effective_quick_menus(&l).into_owned();
+                let mut menus = self.state.settings.effective_quick_menus().into_owned();
                 let mut inserted = None;
                 if let Some(target_pos) = menus.iter().position(|m| m.id == menu)
                     && menus[target_pos].tabs.len() < MAX_QUICK_MENU_TABS
@@ -1368,7 +1368,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                 if self.state.settings.opener_explicitly_claimed_by_other(menu, &opener, platform, &l) {
                     false
                 } else {
-                    self.state.settings.edit_quick_menu_openers(menu, platform, &l, |list| {
+                    self.state.settings.edit_quick_menu_openers(menu, platform, |list| {
                         if list.contains(&opener) {
                             return false;
                         }
@@ -1378,7 +1378,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                 }
             }
             QuickMenuUndoItem::Menu { index, mut menu, saved_tab } => {
-                let mut menus = self.state.settings.effective_quick_menus(&l).into_owned();
+                let mut menus = self.state.settings.effective_quick_menus().into_owned();
                 if menus.len() < MAX_QUICK_MENUS && !menus.iter().any(|m| m.id == menu.id) {
                     if let Some(openers) = &mut menu.openers {
                         openers.retain(|o| !self.state.settings.opener_explicitly_claimed_by_other(menu.id, o, platform, &l));
@@ -1402,7 +1402,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                 }
             }
             QuickMenuUndoItem::RestoreStarter { previous, saved_tab } => {
-                let mut menus = self.state.settings.effective_quick_menus(&l).into_owned();
+                let mut menus = self.state.settings.effective_quick_menus().into_owned();
                 menus.retain(|m| m.id != STARTER_QUICK_MENU_ID);
                 self.state.settings.quick_menu_tabs.remove(&STARTER_QUICK_MENU_ID);
                 if let Some((index, mut old_menu)) = previous {
@@ -1437,7 +1437,6 @@ impl<R: CanvasRenderer> UiSession<R> {
     }
 
     fn build_new_tab(&self, new_tab: &QuickMenuNewTab, next_toolbar_id: u32) -> Result<QuickMenuTab, String> {
-        let l = &self.state.localization;
         match new_tab {
             QuickMenuNewTab::Panel { panel } => {
                 if panel.kind() != PanelKind::Content {
@@ -1448,7 +1447,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             QuickMenuNewTab::NewToolbar => Ok(QuickMenuTab {
                 content: QuickMenuTabContent::Toolbar {
                     id: next_toolbar_id,
-                    name: l.text(MessageId::QUICK_MENU_NEW_TOOLBAR).to_string(),
+                    name: Default::default(),
                     icon: None,
                     tile_style: TileStyle::Medium,
                     tiles: Vec::new(),
@@ -1456,7 +1455,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                 size: None,
             }),
             QuickMenuNewTab::StarterToolbar => {
-                let mut tab = starter_quick_menu(l).tabs.into_iter().next().unwrap();
+                let mut tab = starter_quick_menu().tabs.into_iter().next().unwrap();
                 if let QuickMenuTabContent::Toolbar { id, .. } = &mut tab.content {
                     *id = next_toolbar_id;
                 }
@@ -1477,7 +1476,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                 Ok(QuickMenuTab {
                     content: QuickMenuTabContent::Toolbar {
                         id: next_toolbar_id,
-                        name: config.title_localized(l),
+                        name: QuickMenuToolbarName::of_toolbar(config),
                         icon: None,
                         tile_style,
                         tiles,
@@ -1499,10 +1498,10 @@ impl<R: CanvasRenderer> UiSession<R> {
             .iter_mut()
             .find(|t| matches!(t.content, QuickMenuTabContent::Toolbar { id, .. } if id == toolbar_id))
             .ok_or("Unknown quick menu toolbar")?;
-        let QuickMenuTabContent::Toolbar { name, tile_style, tiles, .. } = &mut tab.content else {
+        let QuickMenuTabContent::Toolbar { tile_style, tiles, .. } = &mut tab.content else {
             unreachable!()
         };
-        Ok((&mut tab.size, tiles, tile_style, name))
+        Ok((&mut tab.size, tiles, tile_style))
     }
 
     pub(super) fn quick_menu_action(&mut self, action: QuickMenuAction) -> GateResult<UiChange> {
@@ -1577,8 +1576,8 @@ impl<R: CanvasRenderer> UiSession<R> {
                 Ok(self.changed(regions, false))
             }
             QuickMenuAction::CreateMenu { tab } => {
-                let id = self.state.settings.next_quick_menu_id(&self.state.localization)?;
-                let next_tb = self.state.settings.next_quick_menu_toolbar_id(&self.state.localization)?;
+                let id = self.state.settings.next_quick_menu_id()?;
+                let next_tb = self.state.settings.next_quick_menu_toolbar_id()?;
                 let built = self.build_new_tab(&tab, next_tb)?;
                 let regions = self.mutate_quick_menus(|menus, _, _| {
                     if menus.len() >= MAX_QUICK_MENUS {
@@ -1603,7 +1602,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                 let active_tab = self
                     .state
                     .settings
-                    .effective_quick_menus(&self.state.localization)
+                    .effective_quick_menus()
                     .iter()
                     .find(|m| m.id == menu)
                     .map(|m| self.quick_menu_default_tab(m));
@@ -1624,10 +1623,10 @@ impl<R: CanvasRenderer> UiSession<R> {
                 Ok(self.changed(regions, false))
             }
             QuickMenuAction::RestoreStarter => {
-                if !self.state.settings.can_restore_starter(self.state.platform, &self.state.localization) {
+                if !self.state.settings.can_restore_starter(self.state.platform) {
                     return Ok(self.changed(0, false));
                 }
-                let mut starter = starter_quick_menu(&self.state.localization);
+                let mut starter = starter_quick_menu();
                 let regions = self.mutate_quick_menus(|menus, tabs, _| {
                     let previous = menus
                         .iter()
@@ -1663,7 +1662,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                 let platform = self.state.platform;
                 let l = self.state.localization.clone();
                 let mut removed = None;
-                let changed = self.state.settings.edit_quick_menu_openers(menu, platform, &l, |list| {
+                let changed = self.state.settings.edit_quick_menu_openers(menu, platform, |list| {
                     let Some(index) = list.iter().position(|o| o == &opener) else {
                         return false;
                     };
@@ -1736,7 +1735,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             }
             QuickMenuAction::SetToolbarStyle { menu, toolbar, style } => {
                 let regions = self.mutate_quick_menus(|menus, _, _| {
-                    let (tab_size, _, current_style, _) = Self::menu_toolbar_mut(menus, menu, toolbar)?;
+                    let (tab_size, _, current_style) = Self::menu_toolbar_mut(menus, menu, toolbar)?;
                     if *current_style == style {
                         return Ok(None);
                     }
@@ -1749,7 +1748,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             QuickMenuAction::RemoveTile { menu, toolbar, tile } => {
                 let is_open = self.open_quick_menu_id() == Some(menu);
                 let regions = self.mutate_quick_menus(|menus, _, l| {
-                    let (_, tiles, _, _) = Self::menu_toolbar_mut(menus, menu, toolbar)?;
+                    let (_, tiles, _) = Self::menu_toolbar_mut(menus, menu, toolbar)?;
                     let index = tiles.iter().position(|t| t.id == tile).ok_or("The tool no longer exists")?;
                     let removed = tiles[index].clone();
                     let next_after = tiles.get(index + 1).cloned();
@@ -1770,7 +1769,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             }
             QuickMenuAction::MoveTile { menu, toolbar, tile, before } => {
                 let regions = self.mutate_quick_menus(|menus, _, _| {
-                    let (_, tiles, _, _) = Self::menu_toolbar_mut(menus, menu, toolbar)?;
+                    let (_, tiles, _) = Self::menu_toolbar_mut(menus, menu, toolbar)?;
                     let from = tiles.iter().position(|t| t.id == tile).ok_or("The tool no longer exists")?;
                     if before == Some(tile) {
                         return Ok(None);
@@ -1794,7 +1793,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             QuickMenuAction::InsertControl { menu, toolbar, before, control } => {
                 control.validate_admission().map_err(crate::WorkspaceValidationError::diagnostic)?;
                 let regions = self.mutate_quick_menus(|menus, _, _| {
-                    let (_, tiles, _, _) = Self::menu_toolbar_mut(menus, menu, toolbar)?;
+                    let (_, tiles, _) = Self::menu_toolbar_mut(menus, menu, toolbar)?;
                     let mut next_id = tiles.iter().map(|t| t.id).max().unwrap_or(0) + 1;
                     let insert_before = before.filter(|id| tiles.iter().any(|t| t.id == *id));
                     crate::layout::splice_toolbar(
@@ -1811,7 +1810,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             QuickMenuAction::OpenSettings { menu } => {
                 let closed = self.close_quick_menu_internal(true)?;
                 let opened = self.dispatch(UiAction::OpenSettings { page: SettingsPage::QuickMenus })?;
-                if self.state.settings.effective_quick_menus(&self.state.localization).iter().any(|m| m.id == menu) {
+                if self.state.settings.effective_quick_menus().iter().any(|m| m.id == menu) {
                     self.state.preferences.open_quick_menu_editor(
                         menu,
                         false,
@@ -1878,11 +1877,10 @@ impl<R: CanvasRenderer> UiSession<R> {
             }
             return Some(Ok(self.changed(regions::CUSTOMIZATION, false)));
         }
-        let l = self.state.localization.clone();
         let menu_id = self
             .state
             .settings
-            .effective_quick_menus(&l)
+            .effective_quick_menus()
             .iter()
             .find(|m| m.tab_for_panel(Panel::QuickMenuToolbar(toolbar_id)).is_some())
             .map(|m| m.id);
@@ -1896,7 +1894,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             }
         }
         let regions = match self.mutate_quick_menus(|menus, _, _| {
-            let (_, tiles, _, _) = Self::menu_toolbar_mut(menus, menu_id, toolbar_id)?;
+            let (_, tiles, _) = Self::menu_toolbar_mut(menus, menu_id, toolbar_id)?;
             let mut next_id = tiles.iter().map(|t| t.id).max().unwrap_or(0) + 1;
             let insert_before = before.filter(|id| tiles.iter().any(|t| t.id == *id));
             crate::layout::splice_toolbar(

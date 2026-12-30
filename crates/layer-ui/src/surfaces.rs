@@ -534,7 +534,7 @@ mod tests {
     fn session_open_surfaces_tracks_quick_menu_columns_and_divider_drag() {
         let mut s = desktop_session();
         let (menu, second_panel) = {
-            let menus = s.state().settings.effective_quick_menus(s.localization());
+            let menus = s.state().settings.effective_quick_menus();
             (menus[0].id, menus[0].tabs.get(1).map(|t| t.panel()))
         };
         s.dispatch(UiAction::QuickMenu {
@@ -889,7 +889,7 @@ mod tests {
         s.close_surfaces(&[fonts.id(), zen.id()]).unwrap();
         s.dispatch(UiAction::Invoke { command: CommandId::ZenMode }).unwrap();
 
-        let menu = s.state().settings.effective_quick_menus(s.localization())[0].id;
+        let menu = s.state().settings.effective_quick_menus()[0].id;
         s.dispatch(UiAction::QuickMenu {
             action: QuickMenuAction::AddTab {
                 menu,

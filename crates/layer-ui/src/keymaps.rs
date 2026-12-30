@@ -471,7 +471,7 @@ pub(crate) struct KeymapImport {
 }
 
 impl KeymapImport {
-    pub(crate) fn apply(&self, settings: &mut Settings, platform: crate::Platform, l: &crate::Localizer) {
+    pub(crate) fn apply(&self, settings: &mut Settings, platform: crate::Platform) {
         if let Some(keymap) = &self.patch.keymap {
             settings.keymap = Some(keymap.clone());
         }
@@ -480,14 +480,14 @@ impl KeymapImport {
         settings.hold_keys = self.patch.hold_keys.clone();
         settings.pen_buttons = self.patch.pen_buttons.clone();
         for opener in &self.patch.stolen_openers {
-            settings.steal_quick_menu_opener(opener, platform, l);
+            settings.steal_quick_menu_opener(opener, platform);
         }
     }
 
     #[cfg(test)]
-    pub(crate) fn applied(&self, base: &Settings, l: &crate::Localizer) -> Settings {
+    pub(crate) fn applied(&self, base: &Settings) -> Settings {
         let mut copy = base.clone();
-        self.apply(&mut copy, self.platform, l);
+        self.apply(&mut copy, self.platform);
         copy
     }
 }
@@ -712,7 +712,7 @@ pub(crate) fn import_typed(settings: &Settings, text: &str, platform: crate::Pla
         }
     }
     for opener in &stolen_openers {
-        candidate.steal_quick_menu_opener(opener, platform, localization);
+        candidate.steal_quick_menu_opener(opener, platform);
     }
     candidate.validate_localized(localization).map_err(KeymapImportError::Literal)?;
     let mut copy = KeymapPreviewCopy {
@@ -729,9 +729,9 @@ pub(crate) fn import_typed(settings: &Settings, text: &str, platform: crate::Pla
             _ => copy.changed.push(Entry::Change { action, before: Value::Keys(before), after: Value::Keys(after) }),
         }
     }
-    for menu in settings.effective_quick_menus(localization).iter() {
-        let before = settings.quick_menu_keys(menu.id, platform, localization);
-        let after = candidate.quick_menu_keys(menu.id, platform, localization);
+    for menu in settings.effective_quick_menus().iter() {
+        let before = settings.quick_menu_keys(menu.id, platform);
+        let after = candidate.quick_menu_keys(menu.id, platform);
         let action = Value::Literal(menu.first_tab_name(localization));
         match (before.is_empty(), after.is_empty()) {
             _ if before == after => {}
@@ -747,7 +747,7 @@ pub(crate) fn import_typed(settings: &Settings, text: &str, platform: crate::Pla
         }
         let binding = |settings: &Settings| {
             if is_pencil
-                && settings.quick_menu_for_gesture(trigger.id, platform, localization).is_none()
+                && settings.quick_menu_for_gesture(trigger.id, platform).is_none()
                 && !settings.gestures.contains_key(trigger.id)
             {
                 return crate::shortcuts::ShortcutLabel::Message(crate::MessageId::SHORTCUT_IPAD_SETTING);
@@ -763,8 +763,8 @@ pub(crate) fn import_typed(settings: &Settings, text: &str, platform: crate::Pla
         }
     }
     let right_binding = |s: &Settings| {
-        if let Some(menu_id) = s.quick_menu_for_right_click(platform, localization)
-            && let Some(menu) = s.effective_quick_menus(localization).iter().find(|m| m.id == menu_id)
+        if let Some(menu_id) = s.quick_menu_for_right_click(platform)
+            && let Some(menu) = s.effective_quick_menus().iter().find(|m| m.id == menu_id)
         {
             return crate::shortcuts::ShortcutLabel::Literal(menu.first_tab_name(localization));
         }
@@ -848,7 +848,7 @@ mod copy_tests {
         let mut imported = import_typed(&settings, &source, crate::Platform::Gtk, &english).unwrap();
         let applied_value = |imported: &KeymapImport| {
             let mut copy = settings.clone();
-            imported.apply(&mut copy, crate::Platform::Gtk, &english);
+            imported.apply(&mut copy, crate::Platform::Gtk);
             serde_json::to_value(&copy).unwrap()
         };
         let candidate = applied_value(&imported);
@@ -870,7 +870,7 @@ mod copy_tests {
         let settings = Settings::default();
         let file = serde_json::json!({"format": KEYMAP_FORMAT, "version": KEYMAP_VERSION, "keymap": {"id": "clip-studio", "revision": 1}, "shortcuts": {}}).to_string();
         let imported = import_typed(&settings, &file, crate::Platform::Gtk, &localization).unwrap();
-        let applied = imported.applied(&settings, &localization);
+        let applied = imported.applied(&settings);
         assert_eq!(applied.keymap.as_ref().unwrap().id, "clip-studio");
         assert_eq!(imported.preview.heading, "Import Clip Studio Paint Style?");
         assert_eq!(imported.preview.cancel_label.as_ref(), "Cancel");

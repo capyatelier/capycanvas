@@ -81,7 +81,7 @@ fn merge_settings_value(disk: Option<&str>, base: &layer_ui::Settings, next: &la
         && let Some(next_menus) = &next.quick_menus
         && disk_obj.contains_key("quick_menus")
     {
-        let defaults: Vec<_> = layer_ui::default_quick_menus(&layer_ui::Localizer::shared(layer_ui::UiLanguage::English))
+        let defaults: Vec<_> = layer_ui::default_quick_menus()
             .into_iter()
             .map(|default| next_menus.iter().find(|menu| menu.is_unmodified_default(&default)).cloned().unwrap_or(default))
             .collect();
@@ -400,9 +400,8 @@ mod tests {
         window_a.quick_menus = Some(Vec::new());
         store.write_changes(&base, &window_a).unwrap();
 
-        let japanese = layer_ui::Localizer::shared(layer_ui::UiLanguage::Japanese);
         let mut window_b = base.clone();
-        let mut menus = layer_ui::default_quick_menus(&japanese);
+        let mut menus = layer_ui::default_quick_menus();
         menus.push(layer_ui::QuickMenu {
             id: 2,
             tabs: vec![layer_ui::QuickMenuTab {
@@ -432,7 +431,7 @@ mod tests {
             store.write_changes(&base, &base).unwrap();
 
             let mut win_qm = base.clone();
-            let mut starter = layer_ui::starter_quick_menu(&english);
+            let mut starter = layer_ui::starter_quick_menu();
             starter.openers = Some(vec![layer_ui::QuickMenuOpener::Key { chord: chord.clone() }]);
             win_qm.quick_menus = Some(vec![starter]);
 
@@ -450,7 +449,7 @@ mod tests {
             let restored = Settings::restore(&saved);
             assert!(restored.validate_localized(&english).is_ok());
             assert!(restored.shortcuts.get("command.Brush").is_some_and(|keys| keys.contains(&chord)));
-            assert_eq!(restored.quick_menu_for_key(&chord, layer_ui::Platform::Gtk, &english), Some(layer_ui::STARTER_QUICK_MENU_ID));
+            assert_eq!(restored.quick_menu_for_key(&chord, layer_ui::Platform::Gtk), Some(layer_ui::STARTER_QUICK_MENU_ID));
             let winner = restored
                 .shortcut_definitions(layer_ui::Platform::Gtk, &english)
                 .into_iter()
@@ -479,7 +478,7 @@ mod tests {
         store.write_changes(&base, &base).unwrap();
 
         let mut win_qm = base.clone();
-        let mut starter = layer_ui::starter_quick_menu(&english);
+        let mut starter = layer_ui::starter_quick_menu();
         starter.openers = Some(vec![
             layer_ui::QuickMenuOpener::Gesture { trigger: "touch.tap.2".into() },
             layer_ui::QuickMenuOpener::Gesture { trigger: "pen.button.primary".into() },
@@ -506,12 +505,12 @@ mod tests {
         assert_eq!(restored.pen_buttons.get("pen.button.primary"), Some(&pen_primary));
         assert_eq!(restored.pen_buttons.get("pen.button.secondary"), Some(&pen_secondary));
         assert_eq!(
-            restored.quick_menu_for_gesture("touch.tap.2", layer_ui::Platform::Gtk, &english),
+            restored.quick_menu_for_gesture("touch.tap.2", layer_ui::Platform::Gtk),
             Some(layer_ui::STARTER_QUICK_MENU_ID),
             "quick menu wins on tap clash while keeping gestures map"
         );
         assert_eq!(
-            restored.quick_menu_for_gesture("pen.button.primary", layer_ui::Platform::Gtk, &english),
+            restored.quick_menu_for_gesture("pen.button.primary", layer_ui::Platform::Gtk),
             Some(layer_ui::STARTER_QUICK_MENU_ID),
             "quick menu wins on pen button clash while keeping pen_buttons map"
         );

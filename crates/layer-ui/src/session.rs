@@ -1760,7 +1760,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                             && let Some(menu) = self
                                 .state
                                 .settings
-                                .quick_menu_for_right_click(self.state.platform, &self.state.localization)
+                                .quick_menu_for_right_click(self.state.platform)
                         {
                             self.quick_menu.right_click = Some(RightClickTrack {
                                 id: *id,

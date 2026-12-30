@@ -718,7 +718,7 @@ fn openers_phone_quick_menu_fonts_keeps_parent_and_cascades_close() {
     let mut ph = SurfaceHarness::phone([390.0, 844.0], WorkspacePreset::Illustrator);
     ph.dispatch(UiAction::Text { action: TextAction::New });
     ph.dispatch(UiAction::Text { action: TextAction::Paste { text: "Hi".into() } });
-    let phone_menu_id = ph.session.state().settings.effective_quick_menus(ph.session.localization())[0].id;
+    let phone_menu_id = ph.session.state().settings.effective_quick_menus()[0].id;
     ph.dispatch(UiAction::QuickMenu { action: QuickMenuAction::AddTab { menu: phone_menu_id, tab: QuickMenuNewTab::Panel { panel: Panel::ToolSettings } } });
     ph.dispatch(UiAction::QuickMenu { action: QuickMenuAction::Open { menu: phone_menu_id, tab: None, origin: Some([195.0, 320.0]) } });
     ph.dispatch(UiAction::QuickMenu { action: QuickMenuAction::SelectTab { menu: phone_menu_id, panel: Panel::ToolSettings, top_left: None } });
@@ -771,7 +771,7 @@ fn openers_desktop_fonts_and_child_drawers_keep_recorded_parent() {
     let mut h = SurfaceHarness::desktop([1600.0, 1000.0], WorkspacePreset::Illustrator);
     h.dispatch(UiAction::Text { action: TextAction::New });
     h.dispatch(UiAction::Text { action: TextAction::Paste { text: "Hello".into() } });
-    let menu_id = h.session.state().settings.effective_quick_menus(h.session.localization())[0].id;
+    let menu_id = h.session.state().settings.effective_quick_menus()[0].id;
     h.dispatch(UiAction::QuickMenu { action: QuickMenuAction::AddTab { menu: menu_id, tab: QuickMenuNewTab::Panel { panel: Panel::ToolSettings } } });
 
     let ts_group = h.session.state().workspace.layout.panel_group(Panel::ToolSettings).unwrap();
@@ -1238,7 +1238,7 @@ fn real_presses_action_and_surviving_surfaces() {
     h.dispatch(UiAction::Customize { action: CustomizationAction::SetColumnCollapsed { group: ts_group, collapsed: false } });
     let _ = h.sync();
 
-    let menu = h.session.state().settings.effective_quick_menus(h.session.localization())[0].id;
+    let menu = h.session.state().settings.effective_quick_menus()[0].id;
     h.dispatch(UiAction::QuickMenu { action: QuickMenuAction::AddTab { menu, tab: QuickMenuNewTab::Panel { panel: Panel::ToolSettings } } });
     h.dispatch(UiAction::QuickMenu { action: QuickMenuAction::Open { menu, tab: None, origin: Some([220.0, 200.0]) } });
     h.dispatch(UiAction::QuickMenu { action: QuickMenuAction::SelectTab { menu, panel: Panel::ToolSettings, top_left: None } });
