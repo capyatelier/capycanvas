@@ -309,9 +309,38 @@ mod tests {
     pub(super) fn owner(poll:impl FnMut()->Result<bool,String>+Send+'static)->Owner {
         let (handle,receiver)=RetirementHandle::channel();Owner::start(poll,handle,receiver,Default::default(),Default::default()).unwrap()
     }
+    const QUEUED:usize=16;
+    struct BusyQueue<'a,F> {
+        r:&'a crate::WgpuRasterizer,
+        submit:F,
+        outstanding:Arc<std::sync::atomic::AtomicUsize>,
+        finished:Arc<std::sync::atomic::AtomicUsize>,
+        idle:Arc<std::sync::atomic::AtomicBool>,
+    }
+    impl<'a,F:FnMut()> BusyQueue<'a,F> {
+        fn start(r:&'a crate::WgpuRasterizer,submit:F)->Self {
+            let mut queue=Self {r,submit,outstanding:Arc::default(),finished:Arc::default(),idle:Arc::default()};
+            queue.refill();queue.idle.store(false,std::sync::atomic::Ordering::Release);queue
+        }
+        fn refill(&mut self) {
+            use std::sync::atomic::Ordering;
+            while self.outstanding.load(Ordering::Acquire)<QUEUED {
+                self.outstanding.fetch_add(1,Ordering::AcqRel);
+                (self.submit)();
+                let (outstanding,finished,idle)=(self.outstanding.clone(),self.finished.clone(),self.idle.clone());
+                self.r.queue.on_submitted_work_done(move|| {
+                    finished.fetch_add(1,Ordering::AcqRel);
+                    if outstanding.fetch_sub(1,Ordering::AcqRel)==1 {idle.store(true,Ordering::Release);}
+                });
+                self.r.device.request_poll();
+            }
+        }
+        fn finished(&self)->usize {self.finished.load(std::sync::atomic::Ordering::Acquire)}
+        fn live(&self)->bool {use std::sync::atomic::Ordering;!self.idle.load(Ordering::Acquire) && self.outstanding.load(Ordering::Acquire)>0}
+    }
     #[test]
     fn retirement_releases_its_charge_and_waiter_while_later_gpu_submissions_continue() {
-        use std::sync::atomic::{AtomicBool,AtomicUsize,Ordering};
+        use std::sync::atomic::{AtomicUsize,Ordering};
         use std::time::Instant;
         use crate::residency::{Class,Tier};
         struct Charge {buffer:wgpu::Buffer,_charge:crate::residency::Charge,disposed:mpsc::Sender<usize>,finished:Arc<AtomicUsize>}
@@ -326,49 +355,29 @@ mod tests {
             usage:wgpu::BufferUsages::COPY_DST,mapped_at_creation:false});
         let mut first=r.device.create_command_encoder(&Default::default());first.clear_buffer(&buffer,0,None);
         r.device.submit(&r.queue,[first.finish()]).unwrap();
-        let (disposed,disposal)=mpsc::channel();let finished=Arc::new(AtomicUsize::new(0));
-        let mut held=Some(handle.retirement(Charge {buffer,_charge:tier.charge(4),disposed,finished:finished.clone()}));
-        let outstanding=Arc::new(AtomicUsize::new(0));
-        let sustaining=Arc::new(AtomicBool::new(false));
-        let idle=Arc::new(AtomicBool::new(false));
-        let (completed,completion)=mpsc::channel();
-        let submit=|| {
-            outstanding.fetch_add(1,Ordering::AcqRel);
-            r.device.submit(&r.queue,[raw(5)]).unwrap();
-            let (outstanding,sustaining,idle,completed,finished)=(outstanding.clone(),sustaining.clone(),idle.clone(),completed.clone(),finished.clone());
-            r.queue.on_submitted_work_done(move|| {
-                finished.fetch_add(1,Ordering::AcqRel);
-                if outstanding.fetch_sub(1,Ordering::AcqRel)==1 && sustaining.load(Ordering::Acquire) {idle.store(true,Ordering::Release);}
-                let _=completed.send(());
-            });
-            r.device.request_poll();
-        };
-        for _ in 0..3 {submit();}
-        sustaining.store(true,Ordering::Release);
-        let start=Instant::now();let end=start+Duration::from_secs(2);
+        let (disposed,disposal)=mpsc::channel();
+        let mut queue=BusyQueue::start(&r,||{r.device.submit(&r.queue,[raw(5)]).unwrap();});
+        let held=handle.retirement(Charge {buffer,_charge:tier.charge(4),disposed,finished:queue.finished.clone()});
         let (woken,wake)=mpsc::channel();
-        let mut dropped=None;let mut sent=3;let mut producer_error=None;
-        while Instant::now()<end && sent<512 {
-            if dropped.is_none() && start.elapsed()>=Duration::from_millis(100) {
-                let (check,woken,finished_at_wake)=(tier.clone(),woken.clone(),finished.clone());
-                let wake:Notify=Arc::new(move|| {if check.used()==0 {let _=woken.send(finished_at_wake.load(Ordering::Acquire));}});
-                handle.on_release(&tier.admit(Class::Visible,1).err().unwrap(),&wake);
-                dropped=Some(finished.load(Ordering::Acquire));drop(held.take());
-            }
-            if let Err(error)=completion.recv_timeout(Duration::from_secs(1)) {producer_error=Some(error);break;}
-            submit();sent+=1;
-        }
-        let loop_end=Instant::now();sustaining.store(false,Ordering::Release);
+        let (check,finished_at_wake)=(tier.clone(),queue.finished.clone());
+        let notify:Notify=Arc::new(move|| {if check.used()==0 {let _=woken.send(finished_at_wake.load(Ordering::Acquire));}});
+        handle.on_release(&tier.admit(Class::Visible,1).err().unwrap(),&notify);
+        let dropped=queue.finished();
         drop(held);
+        let deadline=Instant::now()+Duration::from_secs(10);
+        let (mut released,mut notified)=(None,None);
+        while (released.is_none() || notified.is_none()) && Instant::now()<deadline {
+            queue.refill();
+            if released.is_none() {released=disposal.try_recv().ok();}
+            if notified.is_none() {notified=wake.recv_timeout(Duration::from_millis(1)).ok();}
+            else if released.is_none() {released=disposal.recv_timeout(Duration::from_millis(1)).ok();}
+        }
+        let live_queue=queue.live();
         r.device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
         handle.flush().unwrap();
-        let released=disposal.recv_timeout(Duration::from_secs(1));
-        let notified=wake.try_recv();
-        let live_queue=!idle.load(Ordering::Acquire);
-        assert!(producer_error.is_none() && sent<512 && loop_end>=end && live_queue,"sustained nonempty GPU queue prerequisite failed");
-        let dropped=dropped.expect("retirement must drop during the sustained workload");
-        let after=[released.unwrap(),notified.expect("retirement release must wake its capacity waiter")].map(|at|at-dropped);
-        assert!(after.iter().all(|finished|*finished<=8),"three submissions were in flight at the drop, but {after:?} finished before the release and its waiter's wake");
+        assert!(live_queue,"sustained nonempty GPU queue prerequisite failed");
+        let after=[released.expect("retirement must release while submissions continue"),notified.expect("retirement release must wake its capacity waiter while submissions continue")].map(|at|at-dropped);
+        assert!(after.iter().all(|finished|*finished<=2*QUEUED),"{QUEUED} submissions were in flight at the drop, but {after:?} finished before the release and its waiter's wake");
         assert_eq!(tier.used(),0);
     }
     #[cfg(target_vendor="apple")]
@@ -509,24 +518,17 @@ mod tests {
     }
     #[test]
     fn close_joins_its_inflight_fence_while_a_raw_straggler_keeps_submitting() {
-        use std::sync::atomic::{AtomicUsize,Ordering};
         use std::time::Instant;
         let r=crate::WgpuRasterizer::new_native_headless(Default::default()).unwrap();
         assert_ne!(r.adapter.get_info().device_type,wgpu::DeviceType::Cpu);
         let (unused,_duration,raw)=crate::test_support::bounded_outstanding_gpu_work(&r);drop(unused);
         let handle=r.device.retirement_handle();handle.flush().unwrap();
-        let outstanding=Arc::new(AtomicUsize::new(0));
-        let submit=|| {
-            outstanding.fetch_add(1,Ordering::AcqRel);r.queue.submit([raw(12)]);
-            let outstanding=outstanding.clone();
-            r.queue.on_submitted_work_done(move|| {outstanding.fetch_sub(1,Ordering::AcqRel);});r.device.request_poll();
-        };
-        const QUEUED:usize=16;for _ in 0..QUEUED {submit();}
+        let mut queue=BusyQueue::start(&r,||{r.queue.submit([raw(12)]);});
         let binding=r.device.poll_binding();let (send,receive)=mpsc::channel();
         let closing=std::thread::spawn(move|| {binding.retire_lost(||{});let _=send.send(());});
         let deadline=Instant::now()+Duration::from_secs(10);let mut joined=false;
         while !joined && Instant::now()<deadline {
-            while outstanding.load(Ordering::Acquire)<QUEUED {submit();}
+            queue.refill();
             r.device.poll(wgpu::PollType::Poll).unwrap();
             joined=receive.recv_timeout(Duration::from_millis(1)).is_ok();
         }
