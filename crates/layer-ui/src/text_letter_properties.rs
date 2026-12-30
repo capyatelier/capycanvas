@@ -1,6 +1,6 @@
 use super::*;
 use super::effects::{PropertyControl, PropertyKind};
-use super::text_letters::{LetterAdjustment, MAX_LETTER_SCALE, MIN_LETTER_SCALE, adjust_letters};
+use super::text_letters::{LetterAdjustment, LetterField, MAX_LETTER_SCALE, MIN_LETTER_SCALE, adjust_letters};
 use super::text_properties::{TextPropertiesSnapshot, is_story_text_property};
 use layer_core::{
     EffectValue,
@@ -124,16 +124,20 @@ impl<R: CanvasRenderer> UiSession<R> {
         let EffectValue::Number(value) = *value else { return None };
         let value = canon_f64(f64::from(value));
         if !value.is_finite() || !is_letter_property(key) { return None; }
+        let preview = self.effect_gesture.is_some();
+        if !preview { self.settle_letters_for_edit(); }
         let typed = self.typing_property_target().filter(|typed| typed.layer == layer)?;
         let (letters, picked) = self.highlighted_letters()?;
-        let next = adjust_letters(&typed.story, letters, picked, |adjusted| match key {
-            LETTER_OFFSET_X => adjusted.offset_em[0] = value,
-            LETTER_OFFSET_Y => adjusted.offset_em[1] = value,
-            LETTER_SCALE_X => adjusted.transform.scale_inline = value.clamp(MIN_LETTER_SCALE, MAX_LETTER_SCALE),
-            LETTER_SCALE_Y => adjusted.transform.scale_descent = value.clamp(MIN_LETTER_SCALE, MAX_LETTER_SCALE),
-            _ => adjusted.transform.turn = canon_f64(value.to_radians()),
-        })?;
-        self.apply_typing_property_edit(next, (*typed.frame).clone(), self.effect_gesture.is_some());
+        let field = match key {
+            LETTER_OFFSET_X => LetterField::OffsetX(value),
+            LETTER_OFFSET_Y => LetterField::OffsetY(value),
+            LETTER_SCALE_X => LetterField::ScaleX(value),
+            LETTER_SCALE_Y => LetterField::ScaleY(value),
+            _ => LetterField::TurnDeg(value),
+        };
+        let next = adjust_letters(&typed.story, letters, picked, field)?;
+        if next == *typed.story { return Some(()); }
+        self.apply_typing_property_edit(next, (*typed.frame).clone(), preview);
         Some(())
     }
 

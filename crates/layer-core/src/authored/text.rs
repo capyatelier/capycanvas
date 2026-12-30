@@ -270,6 +270,18 @@ pub struct TreatmentSpan {
     pub offset: Option<[Length; 2]>, pub advance: Option<Length>, pub hidden: Option<bool>, pub order: Option<i64>,
     pub paints: Option<Arc<StepList>>, pub replacement: Option<TreatmentReplacement>, pub opacity: Option<f64>,
 }
+impl TreatmentSpan {
+    pub fn is_piece(&self) -> bool {
+        self.order.is_some_and(|o| o != 0)
+            || self.opacity.is_some_and(|o| o < 1.0)
+            || self.has_paint()
+    }
+    pub(crate) fn has_paint(&self) -> bool {
+        self.paints.as_ref().is_some_and(|steps| {
+            steps.entries.iter().any(|e| matches!(e, StepEntry::Paint(PaintEntry::Fill(_) | PaintEntry::Stroke(_))))
+        })
+    }
+}
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)] pub enum PenAnchor { Start = 0, Center = 1, End = 2 }
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct PenSpan { pub x: Option<f64>, pub y: Option<f64>, pub dx: Option<Length>, pub dy: Option<Length>, pub anchor: Option<PenAnchor> }

@@ -175,7 +175,7 @@ impl Laid {
     }
 }
 
-pub(super) struct TypedProperties { pub layer: OccurrenceHandle, pub item: Option<ItemId>, pub story: Arc<Story>, pub frame: Arc<Frame>, pub result: Option<Arc<TextResult>>, pub range: (usize, usize), pub reading_range: Option<(usize, usize)>, pub letters: Option<TextRange> }
+pub(super) struct TypedProperties { pub layer: OccurrenceHandle, pub item: Option<ItemId>, pub story: Arc<Story>, pub frame: Arc<Frame>, pub result: Option<Arc<TextResult>>, pub range: (usize, usize), pub reading_range: Option<(usize, usize)> }
 type EditableText = (Arc<Story>, Arc<Frame>, Option<Arc<TextResult>>, Affine64);
 
 pub struct TextLayoutJob { layout: Arc<dyn TextLayout>, work: LayoutWork }
@@ -546,6 +546,29 @@ pub(super) struct TypingSteadyKey {
     name: Option<Arc<str>>,
 }
 
+fn same_letter_layout(a_story: &Story, a_frame: &Frame, b_story: &Story, b_frame: &Frame) -> bool {
+    if a_frame == b_frame && a_story == b_story { return true; }
+    if (a_frame, &a_story.text, &a_story.fonts, &a_story.chars, &a_story.paragraphs, &a_story.runs, &a_story.para_rows, a_story.writing)
+        != (b_frame, &b_story.text, &b_story.fonts, &b_story.chars, &b_story.paragraphs, &b_story.runs, &b_story.para_rows, b_story.writing)
+    {
+        return false;
+    }
+    #[derive(PartialEq)]
+    enum LayoutSpan<'a> {
+        Other(&'a layer_core::authored::text::SpanBody),
+        Treatment(Option<layer_core::authored::text::Length>, Option<&'a layer_core::authored::text::TreatmentReplacement>),
+    }
+    fn key(sp: &layer_core::authored::text::Span) -> Option<(TextRange, LayoutSpan<'_>)> {
+        match &sp.body {
+            layer_core::authored::text::SpanBody::Treatment(t) => {
+                (t.advance.is_some() || t.replacement.is_some()).then_some((sp.range, LayoutSpan::Treatment(t.advance, t.replacement.as_ref())))
+            }
+            other => Some((sp.range, LayoutSpan::Other(other))),
+        }
+    }
+    a_story.spans.iter().filter_map(key).eq(b_story.spans.iter().filter_map(key))
+}
+
 impl<R: CanvasRenderer> UiSession<R> {
     pub fn install_text_layout(&mut self, layout: &Arc<dyn TextLayout>) {
         if self.typing.layout.is_none() { self.typing.layout = Some(layout.clone()); }
@@ -888,9 +911,9 @@ impl<R: CanvasRenderer> UiSession<R> {
             TextAction::New => self.new_text()?,
             TextAction::Edit => self.edit_selected_text()?,
             TextAction::Done if self.take_back_letters()? => (),
-            TextAction::SendLetterBack => self.edit_highlighted_letters(|story, letters| story.upsert_treatment(letters, |tr| tr.order = Some(tr.order.unwrap_or(0).saturating_sub(1)))),
-            TextAction::BringLetterForward => self.edit_highlighted_letters(|story, letters| story.upsert_treatment(letters, |tr| tr.order = Some(tr.order.unwrap_or(0).saturating_add(1)))),
-            TextAction::ResetLetter => self.edit_highlighted_letters(|story, letters| story.reset_treatment(letters)),
+            TextAction::SendLetterBack => self.edit_highlighted_letters(|story, geom, letters| story.step_treatment_order(letters, geom.letter_starts(), -1)),
+            TextAction::BringLetterForward => self.edit_highlighted_letters(|story, geom, letters| story.step_treatment_order(letters, geom.letter_starts(), 1)),
+            TextAction::ResetLetter => self.edit_highlighted_letters(text_letters::reset_letters),
             TextAction::Done if self.reading_open() => self.accept_reading()?,
             TextAction::Done => self.leave_text()?,
             TextAction::OpenReading => self.open_reading()?,
@@ -1360,9 +1383,17 @@ impl<R: CanvasRenderer> UiSession<R> {
     pub(super) fn text_options(&mut self) -> Vec<ToolOption> {
         self.text_now().map_or_else(Vec::new, |now| text_look::options(&now, self.localization()))
     }
-    fn edit_highlighted_letters(&mut self, change: impl Fn(&Story, TextRange) -> Result<Story, &'static str>) {
+    pub(super) fn settle_letters_for_edit(&mut self) {
+        if self.highlighted_letters().is_none() || self.typing.visit.as_ref().is_some_and(|v| !v.waiting.is_empty()) {
+            let _ = self.settle_text();
+        }
+    }
+    fn edit_highlighted_letters(&mut self, change: impl Fn(&Story, &LetterGeometry, TextRange) -> Result<Story, &'static str>) {
+        self.settle_letters_for_edit();
         let Some(typed) = self.typing_property_target() else { return };
-        let Some(next) = typed.letters.and_then(|letters| change(&typed.story, letters).ok()) else { return };
+        let Some((geom, letters)) = self.highlighted_letters() else { return };
+        let Ok(next) = change(&typed.story, geom, letters) else { return };
+        if next == *typed.story { return; }
         self.apply_typing_property_edit(next, (*typed.frame).clone(), false);
     }
     fn text_reach(&mut self, point: [f64; 2], reach: TextReach) -> Result<(), String> {
@@ -1800,13 +1831,14 @@ impl<R: CanvasRenderer> UiSession<R> {
         };
         let reading_range = reading::reading_target_range_at(&visit.words.story, visit.words.selection);
         let result = visit.shown.as_ref().and_then(|shown| shown.laid.result.clone());
-        let letters = self.highlighted_letters().map(|(_, letters)| letters);
-        Some(TypedProperties { layer, item, story: visit.words.story.clone(), frame: visit.frame.clone(), result, range, reading_range, letters })
+        Some(TypedProperties { layer, item, story: visit.words.story.clone(), frame: visit.frame.clone(), result, range, reading_range })
     }
 
     pub(super) fn highlighted_letters(&self) -> Option<(&LetterGeometry, TextRange)> {
         let visit = self.typing.visit.as_ref().filter(|visit| visit.words.marked.is_none())?;
-        let laid = &visit.shown.as_ref().filter(|shown| shown.laid.words.text() == visit.words.text())?.laid;
+        let laid = &visit.shown.as_ref().filter(|shown| {
+            same_letter_layout(&shown.laid.words.story, &shown.laid.frame, &visit.words.story, &visit.frame)
+        })?.laid;
         let (start, end) = visit.words.selection.ordered();
         let letters = laid.letters()?;
         Some((letters, letters.whole_letters(TextRange::new(start, end - start))?))

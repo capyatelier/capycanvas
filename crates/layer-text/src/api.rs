@@ -1,5 +1,5 @@
 use crate::analyze::{Boundaries, analyze_story};
-use crate::treat::{letter_cell, letter_cells, letter_drawn};
+use crate::treat::{letter_cells, letter_drawn};
 use layer_core::authored::{
     Affine64,
     text::{
@@ -1491,7 +1491,8 @@ impl EditMap {
         let analyzed = analyze_story(story, &mut Analyzer::new(), &mut Analysis::new()).unwrap_or_default();
         let Boundaries { paragraphs: paragraph_ranges, words: word_boundaries, graphemes: grapheme_boundaries } = Boundaries::of(&analyzed.paragraphs, story_len);
 
-        let cells = if story.has_treatments() { letter_cells(story, result) } else { Vec::new() };
+        let cluster_cells = if story.has_treatments() { letter_cells(story, result) } else { Vec::new() };
+        let cells: Vec<_> = cluster_cells.iter().flatten().copied().collect();
         let mut lines: Vec<LineEditInfo> = Vec::new();
         for (frag_idx, frag) in result.fragments.iter().enumerate() {
             if frag.source.aux.is_some() {
@@ -1502,7 +1503,7 @@ impl EditMap {
             let mut min_inline = f64::INFINITY;
             let mut max_inline = f64::NEG_INFINITY;
 
-            for cl in result.clusters.iter() {
+            for (cl_idx, cl) in result.clusters.iter().enumerate() {
                 if cl.fragment != frag_idx as u64 || cl.source.aux.is_some() {
                     continue;
                 }
@@ -1516,8 +1517,8 @@ impl EditMap {
                 let p1 = p0 + cl.advance[0] * frag.tangent[0] + cl.advance[1] * frag.tangent[1];
                 min_inline = min_inline.min(p0).min(p1);
                 max_inline = max_inline.max(p0).max(p1);
-                let cell = (!cells.is_empty()).then(|| letter_cell(story, result, cl)).flatten();
-                let (drawn, order) = cell.map(|cell| letter_drawn(story, &cell, &cells)).unwrap_or_default();
+                let cell = cluster_cells.get(cl_idx).and_then(Option::as_ref);
+                let (drawn, order) = cell.map(|cell| letter_drawn(story, cell, &cells)).unwrap_or_default();
                 clusters.push(ClusterEditInfo {
                     source: cl.source.base,
                     origin: cl.origin,

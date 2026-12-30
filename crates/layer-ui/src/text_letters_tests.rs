@@ -2337,4 +2337,530 @@ mod text_letters_tests {
         text(&mut s, TextAction::Look { look: TextLook::Size(120.) });
         assert!(s.state.camera.revision > rev, "a bigger font size still follows");
     }
+
+    fn compose_61b(story: &Story, frame: &layer_core::authored::text::Frame) -> TextResult {
+        let input = layer_text::ComposeInput::new(Arc::new(story.clone()), Arc::new(frame.clone()));
+        loop {
+            match layer_text::Composer::new().compose(&input, FONTS.as_ref(), &mut layer_text::Work::default()) {
+                layer_text::Outcome::Ready(p) => return p.result,
+                layer_text::Outcome::NeedAssets(_) => { fetch_all(&FONTS); }
+                other => panic!("unexpected compose outcome: {other:?}"),
+            }
+        }
+    }
+
+    fn plain_61b(words: &str, family: &str, size: f64, writing: layer_core::authored::text::WritingMode) -> Story {
+        use layer_core::authored::text::{CharStyle, FontDescriptor, ParagraphStyle};
+        Story::plain(words, FontDescriptor::new(vec![Arc::from(family)]), CharStyle { size: Some(size), ..CharStyle::new(0) }, ParagraphStyle::default(), writing).unwrap()
+    }
+
+    fn glyph_xf(res: &TextResult, byte: u64) -> [f64; 6] {
+        let ci = res.clusters.iter().position(|c| c.source.aux.is_none() && c.source.base.start == byte).expect("cluster") as u64;
+        res.playback.instances.iter().find(|i| i.cluster == Some(ci)).expect("instance").transform.0
+    }
+
+    fn glyph_xy(res: &TextResult, byte: u64) -> [f64; 2] {
+        let m = glyph_xf(res, byte);
+        [m[4], m[5]]
+    }
+
+    fn diamond_path() -> layer_core::authored::text::Frame {
+        use layer_core::authored::vector::{Anchor, PathGeometry, Subpath};
+        let a = [[100.0, 0.0], [200.0, 100.0], [100.0, 200.0], [0.0, 100.0]].map(Anchor::corner);
+        layer_core::authored::text::Frame::path(Arc::new(PathGeometry::new(vec![Subpath::new(&a, true)]).unwrap()))
+    }
+
+    fn flat_plane() -> layer_core::authored::vector::TextPlane {
+        layer_core::authored::vector::TextPlane::new(Vec::new(), [0.0; 4], layer_core::authored::Affine64::default())
+    }
+
+    #[test]
+    fn astra_61_61b_and_66_examples_keep_edits_inside_highlighted_letters() {
+        use crate::session::text_letters::{LetterField, adjust_letters, apply_entries_with_delta, is_resettable, letter_adjustment, letter_entries, picked_frame, reset_letters};
+        use layer_core::authored::{
+            Affine64,
+            text::{
+                FitMode, Frame as TextFrame, FrameFit, Gradient, GradientBox, GradientKind, GradientMix,
+                GradientSpread, ReadingLayout, ReadingPair, Span, StepEntry, StepList, StepOp,
+                TreatmentPivot, TreatmentSpan, TreatmentTransform, TreatmentUnit, UprightMode,
+                UprightSpan, WritingMode,
+            },
+            vector::{Fill, Paint, TextPlane, map::PlaneMap},
+        };
+        use layer_text::treat::{letter_cells, letter_drawn};
+
+        let pt = TextFrame::point();
+        let ctr = || Some(TreatmentPivot { anchor: PivotAnchor::Center, inline: Length::px(0.0), descent: Length::px(0.0) });
+        let tf = |si, sd, turn| Some(TreatmentTransform { scale_inline: si, scale_descent: sd, shear: 0.0, turn });
+        let spin = |t: &mut TreatmentSpan| { t.pivot = ctr(); t.transform = tf(1.2, 1.2, 0.6); };
+        let abc = plain_61b("ABC", "Adwaita Sans", 40.0, WritingMode::HorizontalTb);
+        let fit_half = TextFrame { fit: Some(FrameFit { mode: FitMode::Shrink, min_ratio: 0.5, max_ratio: 0.5 }), ..TextFrame::box_frame(130.0, 120.0) };
+        let circle = diamond_path();
+        let abcd = plain_61b("ABCD", "Adwaita Sans", 40.0, WritingMode::HorizontalTb).restyle_chars(2, 4, |c, _| c.size = Some(80.0)).unwrap();
+        let rtl = plain_61b("\u{0627}\u{0627}\u{0627}", "TestArabic", 40.0, WritingMode::HorizontalTb).restyle_chars(2, 6, |c, _| c.size = Some(20.0)).unwrap();
+        let path10 = plain_61b("ABCDEFGHIJ", "Adwaita Sans", 40.0, WritingMode::HorizontalTb);
+        let grad_paint = Paint::Gradient {
+            gradient: Arc::new(Gradient {
+                kind: GradientKind::Linear { start: [0.0, 0.0], end: [1.0, 0.0] }, box_mode: GradientBox::OwnPiece,
+                spread: GradientSpread::Pad, mix: GradientMix::Srgb, transform: Affine64::default(),
+                stops: Box::new([(0.0, RgbColor::BLACK), (1.0, RgbColor::WHITE)]),
+            }),
+            unknown: None,
+        };
+
+        let reset_table = [
+            ("kern-neg", abc.set_pair_kern(0, 1, 2, Some(Length::px(-45.0))).unwrap(),
+                abc.set_pair_kern(0, 1, 2, Some(Length::px(-45.0))).unwrap().upsert_treatment(TextRange::new(0, 3), |t| t.offset = Some([Length::em(0.0), Length::em(-0.25)])).unwrap(),
+                pt.clone(), TextRange::new(1, 1), vec![0, 2], vec![1]),
+            ("track-neg", abc.restyle_chars(0, 1, |c, _| c.tracking = Some(Length::em(-1.0))).unwrap(),
+                abc.restyle_chars(0, 1, |c, _| c.tracking = Some(Length::em(-1.0))).unwrap().upsert_treatment(TextRange::new(0, 3), |t| t.offset = Some([Length::em(0.0), Length::em(-0.25)])).unwrap(),
+                pt.clone(), TextRange::new(1, 1), vec![0, 2], vec![1]),
+            ("fit-spin", abc.clone(), abc.upsert_treatment(TextRange::new(0, 2), spin).unwrap(),
+                fit_half.clone(), TextRange::new(1, 1), vec![0, 2], vec![1]),
+            ("mixed-adv", abcd.clone(),
+                abcd.upsert_treatment(TextRange::new(0, 3), |t| t.advance = Some(Length::px(5.0))).unwrap()
+                    .upsert_treatment(TextRange::new(1, 2), |t| t.advance = Some(Length::px(5.0))).unwrap(),
+                pt.clone(), TextRange::new(0, 1), vec![1, 2, 3], vec![]),
+            ("keep-marks", abc.clone(),
+                abc.upsert_treatment(TextRange::new(0, 1), |t| t.offset = Some([Length::px(0.0), Length::px(-20.0)])).unwrap()
+                    .upsert_treatment(TextRange::new(0, 2), |t| t.offset = Some([Length::px(0.0), Length::px(20.0)])).unwrap(),
+                pt.clone(), TextRange::new(1, 1), vec![0, 2], vec![1]),
+            ("own-grad", abc.clone(),
+                abc.upsert_treatment(TextRange::new(0, 3), |t| t.paints = Some(Arc::new(StepList::new(vec![
+                    StepEntry::Contents { unknown: None }, StepEntry::Paint(PaintEntry::Fill(Fill { paint: grad_paint.clone(), unknown: None })),
+                ])))).unwrap(),
+                pt.clone(), TextRange::new(1, 1), vec![0, 2], vec![1]),
+            ("rtl-sizes", rtl.clone(), rtl.upsert_treatment(TextRange::new(0, 6), |t| t.offset = Some([Length::em(0.0), Length::em(1.0)])).unwrap(),
+                pt.clone(), TextRange::new(2, 2), vec![0, 4], vec![2]),
+            ("path-tiny", path10.clone(),
+                path10.upsert_treatment(TextRange::new(0, 9), |t| { spin(t); t.transform.as_mut().unwrap().scale_inline = 1e-9; }).unwrap(),
+                circle.clone(), TextRange::new(1, 6), vec![0, 7, 8, 9], vec![1, 2, 3, 4, 5, 6]),
+            ("keep-adv", abc.upsert_treatment(TextRange::new(1, 1), |t| t.advance = Some(Length::px(10.0))).unwrap(),
+                abc.upsert_treatment(TextRange::new(0, 2), |t| { t.pivot = ctr(); t.transform = tf(2.0, 1.0, 0.0); }).unwrap()
+                    .upsert_treatment(TextRange::new(1, 1), |t| t.advance = Some(Length::px(10.0))).unwrap(),
+                pt.clone(), TextRange::new(1, 1), vec![0, 2], vec![1]),
+            ("reflect-x", abc.clone(), abc.upsert_treatment(TextRange::new(0, 2), |t| { t.pivot = ctr(); t.transform = tf(-1.0, 1.0, 0.0); }).unwrap(),
+                pt.clone(), TextRange::new(1, 1), vec![0, 2], vec![1]),
+            ("reflect-y", abc.clone(), abc.upsert_treatment(TextRange::new(0, 2), |t| { t.pivot = ctr(); t.transform = tf(1.0, -1.0, 0.0); }).unwrap(),
+                pt.clone(), TextRange::new(1, 1), vec![0, 2], vec![1]),
+            ("turn-180", abc.clone(), abc.upsert_treatment(TextRange::new(0, 2), |t| { t.pivot = ctr(); t.transform = tf(1.0, 1.0, std::f64::consts::PI); }).unwrap(),
+                pt.clone(), TextRange::new(1, 1), vec![0, 2], vec![1]),
+        ];
+        for (name, plain, story, frame, picked, outside, check_plain) in reset_table {
+            let (plain_res, res0) = (compose_61b(&plain, &frame), compose_61b(&story, &frame));
+            let outer_marks: Vec<u64> = story.spans.iter().filter(|sp| sp.range.start < picked.start || sp.range.start + sp.range.len > picked.start + picked.len).map(|sp| sp.mark).collect();
+            let after = reset_letters(&story, &LetterGeometry::new(&story, &res0), picked).unwrap();
+            let res1 = compose_61b(&after, &frame);
+            assert!(outer_marks.iter().all(|m| after.spans.iter().any(|sp| sp.mark == *m)), "{name}: outer mark lost");
+            for b in outside {
+                let (p0, p1) = (glyph_xy(&res0, b), glyph_xy(&res1, b));
+                assert!((p0[0] - p1[0]).hypot(p0[1] - p1[1]) < 1e-4, "{name}: outside byte {b} moved");
+            }
+            for b in check_plain {
+                let (got, want) = (glyph_xy(&res1, b), glyph_xy(&plain_res, b));
+                assert!((got[0] - want[0]).hypot(got[1] - want[1]) < 0.01, "{name}: reset byte {b} off plain");
+            }
+            let g1 = LetterGeometry::new(&after, &res1);
+            assert!(!is_resettable(&after, &g1, picked), "{name}: still resettable");
+            assert_eq!(reset_letters(&after, &g1, picked).unwrap(), after, "{name}: second reset changed story");
+            if name == "rtl-sizes" {
+                for (b, dy) in [(0u64, 40.0), (2, 0.0), (4, 40.0)] {
+                    assert!((glyph_xy(&res1, b)[1] - glyph_xy(&plain_res, b)[1] - dy).abs() < 0.01);
+                }
+            }
+        }
+
+        let ab_px = abc.upsert_treatment(TextRange::new(0, 2), |t| t.offset = Some([Length::px(0.0), Length::px(20.0)])).unwrap();
+        let ab_px_reset = reset_letters(&ab_px, &LetterGeometry::new(&ab_px, &compose_61b(&ab_px, &pt)), TextRange::new(1, 1)).unwrap();
+        let r80 = compose_61b(&ab_px_reset.restyle_chars(0, 3, |c, _| c.size = Some(80.0)).unwrap(), &pt);
+        let p80 = compose_61b(&abc.restyle_chars(0, 3, |c, _| c.size = Some(80.0)).unwrap(), &pt);
+        assert!((glyph_xy(&r80, 0)[1] - (glyph_xy(&p80, 0)[1] + 20.0)).abs() < 0.01);
+
+        for extreme in [0.0, 1e-11] {
+            let p_ext = path10.upsert_treatment(TextRange::new(0, 9), |t| { spin(t); t.transform.as_mut().unwrap().scale_inline = extreme; }).unwrap();
+            let g_ext = LetterGeometry::new(&p_ext, &compose_61b(&p_ext, &circle));
+            assert!(reset_letters(&p_ext, &g_ext, TextRange::new(1, 6)).is_err());
+        }
+
+        let fit_plain = compose_61b(&abc, &fit_half);
+        let fit_e = letter_entries(&abc, &LetterGeometry::new(&abc, &fit_plain), TextRange::new(1, 1), &flat_plane()).unwrap();
+        let (fit_dragged, _) = apply_entries_with_delta(&fit_e, &flat_plane(), &abc, Affine64([1.0, 0.0, 0.0, 1.0, 0.0, 10.0])).unwrap();
+        assert!((glyph_xy(&compose_61b(&fit_dragged, &fit_half), 1)[1] - (glyph_xy(&fit_plain, 1)[1] + 10.0)).abs() < 0.01);
+
+        let del_c = abcd.upsert_treatment(TextRange::new(0, 3), |t| t.advance = Some(Length::px(5.0))).unwrap().replace_range(2, 3, "", None, &[]).unwrap();
+        assert_eq!(del_c.treatment_at(TextRange::new(0, 2)).unwrap().advance, Some(Length::px(5.0)));
+
+        let mut each_turn = abc.clone();
+        each_turn.spans = Box::from([Span { mark: 1, range: TextRange::new(0, 3), body: SpanBody::Treatment(Box::new(TreatmentSpan { unit: Some(TreatmentUnit::EachLetter), pivot: ctr(), transform: tf(1.0, 1.0, 30f64.to_radians()), ..TreatmentSpan::default() })) }]);
+        each_turn.next_mark = Some(2);
+        let eg = LetterGeometry::new(&each_turn, &compose_61b(&each_turn, &pt));
+        assert!((letter_adjustment(&each_turn, &eg, TextRange::new(0, 1)).unwrap().transform.turn.to_degrees() - 30.0).abs() < 1e-4);
+        let t45 = adjust_letters(&each_turn, &eg, TextRange::new(0, 1), LetterField::TurnDeg(45.0)).unwrap();
+        assert!((letter_adjustment(&t45, &LetterGeometry::new(&t45, &compose_61b(&t45, &pt)), TextRange::new(0, 1)).unwrap().transform.turn.to_degrees() - 45.0).abs() < 1e-4);
+
+        let wi = abc.upsert_treatment(TextRange::new(0, 2), |t| { t.pivot = ctr(); t.transform = tf(1.0, 1.0, 10f64.to_radians()); }).unwrap()
+            .upsert_treatment(TextRange::new(0, 1), |t| { t.pivot = ctr(); t.transform = tf(1.0, 1.0, 30f64.to_radians()); }).unwrap();
+        assert!((letter_adjustment(&wi, &LetterGeometry::new(&wi, &compose_61b(&wi, &pt)), TextRange::new(0, 2)).unwrap().transform.turn.to_degrees() - 10.0).abs() < 1e-4);
+
+        let (mut alt, mut tiny) = (abc.clone(), abc.clone());
+        for i in 0..20 {
+            let g = LetterGeometry::new(&alt, &compose_61b(&alt, &pt));
+            alt = adjust_letters(&alt, &g, TextRange::new((i % 2) as u64, 2), LetterField::ScaleX(0.05)).unwrap();
+            assert!(alt.spans.iter().map(|sp| sp.range).collect::<BTreeSet<_>>().len() <= 5);
+        }
+        for _ in 0..7 {
+            let e = letter_entries(&tiny, &LetterGeometry::new(&tiny, &compose_61b(&tiny, &pt)), TextRange::new(0, 1), &flat_plane()).unwrap();
+            tiny = apply_entries_with_delta(&e, &flat_plane(), &tiny, Affine64([0.05, 0.0, 0.0, 1.0, 0.0, 0.0])).unwrap().0;
+        }
+        assert!((letter_adjustment(&tiny, &LetterGeometry::new(&tiny, &compose_61b(&tiny, &pt)), TextRange::new(0, 1)).unwrap().transform.scale_inline - 0.05f64.powi(7)).abs() < 1e-12);
+
+        let s40 = abc.upsert_treatment(TextRange::new(0, 2), |t| { t.pivot = ctr(); t.transform = tf(20.0, 1.0, 0.0); }).unwrap()
+            .upsert_treatment(TextRange::new(1, 1), |t| { t.pivot = ctr(); t.transform = tf(2.0, 1.0, 0.0); }).unwrap();
+        let s40_g = LetterGeometry::new(&s40, &compose_61b(&s40, &pt));
+        assert!((letter_adjustment(&s40, &s40_g, TextRange::new(1, 1)).unwrap().transform.scale_inline - 40.0).abs() < 1e-6);
+        assert_eq!(adjust_letters(&s40, &s40_g, TextRange::new(1, 1), LetterField::ScaleX(40.0)).unwrap(), s40);
+        let five = abc.upsert_treatment(TextRange::new(0, 2), |t| { t.pivot = ctr(); t.transform = tf(0.05, 1.0, 0.0); }).unwrap();
+        let boost = adjust_letters(&five, &LetterGeometry::new(&five, &compose_61b(&five, &pt)), TextRange::new(1, 1), LetterField::ScaleX(20.0)).unwrap();
+        assert!((boost.treatment_at(TextRange::new(1, 1)).unwrap().transform.unwrap().scale_inline - 400.0).abs() < 1e-4);
+
+        let oc = abc.upsert_treatment(TextRange::new(0, 3), |t| t.order = Some(1)).unwrap()
+            .upsert_treatment(TextRange::new(0, 1), |t| { t.order = Some(2); t.offset = Some([Length::px(52.0), Length::px(0.0)]); }).unwrap();
+        let oc_after = reset_letters(&oc, &LetterGeometry::new(&oc, &compose_61b(&oc, &pt)), TextRange::new(1, 1)).unwrap();
+        assert!(cluster_draw_order(&compose_61b(&oc_after, &pt), 0) > cluster_draw_order(&compose_61b(&oc_after, &pt), 2));
+
+        let tokyo = plain_61b("東京駅前", "Noto Sans CJK JP", 40.0, WritingMode::HorizontalTb)
+            .set_reading_range(3, 9, &[ReadingPair { base_len: 6, text: "きょうえき".into() }], ReadingLayout::Together).unwrap()
+            .upsert_treatment(TextRange::new(0, 9), |t| t.offset = Some([Length::px(0.0), Length::px(20.0)])).unwrap();
+        let t_mark = tokyo.spans.iter().find(|sp| sp.range == TextRange::new(0, 9)).unwrap().mark;
+        let t_fwd = tokyo.step_treatment_order(TextRange::new(6, 6), LetterGeometry::new(&tokyo, &compose_61b(&tokyo, &pt)).letter_starts(), 1).unwrap();
+        assert!(t_fwd.spans.iter().any(|sp| sp.range == TextRange::new(0, 9) && sp.mark == t_mark));
+
+        let bend_s = plain_61b("東京駅前", "Noto Sans CJK JP", 40.0, WritingMode::HorizontalTb)
+            .set_reading_range(0, 12, &[ReadingPair { base_len: 6, text: "とうきょう".into() }, ReadingPair { base_len: 6, text: "えきまえ".into() }], ReadingLayout::Together).unwrap();
+        let bend_p = TextPlane::new(vec![PlaneMap::new(&StepOp::Bend { style: 1, vertical: false, bend: 0.25, hd: 0.0, vd: 0.0, rect: [0.0, -40.0, 200.0, 20.0] }).unwrap()], [0.0, -40.0, 200.0, 20.0], Affine64::default());
+        let bend_e = letter_entries(&bend_s, &LetterGeometry::new(&bend_s, &compose_61b(&bend_s, &pt)), TextRange::new(0, 12), &bend_p).unwrap();
+        assert_eq!(bend_e.iter().map(|e| e.range).collect::<Vec<_>>(), vec![TextRange::new(0, 6), TextRange::new(6, 6)]);
+        assert!(apply_entries_with_delta(&bend_e, &bend_p, &bend_s, Affine64([1.0, 0.0, 0.0, 1.0, 0.0, 10.0])).unwrap().0.treatment_at(TextRange::new(6, 6)).is_some());
+
+        let mut leg = plain_61b("AB\u{0301}", "Adwaita Sans", 40.0, WritingMode::HorizontalTb);
+        leg.spans = Box::from([Span { mark: 7, range: TextRange::new(0, 2), body: SpanBody::Pair(layer_core::authored::text::PairSpan { seam: 1, kern: Some(Length::em(-0.2)) }) }]);
+        leg.next_mark = Some(8);
+        let leg_r0 = compose_61b(&leg, &pt);
+        let leg_x = leg.replace_range(4, 4, "X", None, &[]).unwrap();
+        let leg_r1 = compose_61b(&leg_x, &pt);
+        assert!((glyph_xy(&leg_r0, 1)[0] - glyph_xy(&leg_r1, 1)[0]).abs() < 1e-4);
+        let leg_clip = plain_61b("X", "Adwaita Sans", 40.0, WritingMode::HorizontalTb).copy_range(0, 1).unwrap();
+        let leg_p = leg.paste_range(4, 4, &leg_clip).unwrap();
+        assert!((glyph_xy(&leg_r0, 1)[0] - glyph_xy(&compose_61b(&leg_p, &pt), 1)[0]).abs() < 1e-4);
+
+        let mut cap_ss = plain_61b("ß", "Adwaita Sans", 40.0, WritingMode::HorizontalTb)
+            .restyle_chars(0, 2, |c, _| c.case = Some(layer_core::authored::text::TextCase::Uppercase)).unwrap();
+        cap_ss.spans = Box::from([Span { mark: 1, range: TextRange::new(0, 2), body: SpanBody::Treatment(Box::new(TreatmentSpan {
+            unit: Some(TreatmentUnit::EachLetter), pivot: ctr(), transform: tf(1.0, 1.0, 30f64.to_radians()), ..TreatmentSpan::default()
+        })) }]);
+        cap_ss.next_mark = Some(2);
+        let ss_g = LetterGeometry::new(&cap_ss, &compose_61b(&cap_ss, &pt));
+        assert!((letter_adjustment(&cap_ss, &ss_g, TextRange::new(0, 2)).unwrap().transform.turn.to_degrees() - 30.0).abs() < 1e-4);
+        let ss_45 = adjust_letters(&cap_ss, &ss_g, TextRange::new(0, 2), LetterField::TurnDeg(45.0)).unwrap();
+        let ss_r = compose_61b(&ss_45, &pt);
+        for inst in &ss_r.playback.instances {
+            let deg = inst.transform.0[1].atan2(inst.transform.0[0]).to_degrees();
+            assert!((deg - 45.0).abs() < 1e-3, "capital ß glyph angle {deg}");
+        }
+
+        let mut up12 = plain_61b("12", "Noto Sans CJK JP", 40.0, WritingMode::VerticalRl)
+            .restyle_paragraphs(0, 2, |p| p.upright_numbers = Some((2, false))).unwrap()
+            .upsert_treatment(TextRange::new(0, 1), |t| { t.pivot = ctr(); t.transform = tf(1.0, 1.0, 30f64.to_radians()); }).unwrap();
+        let mut up12_sp = up12.spans.to_vec();
+        up12_sp.push(Span { mark: 2, range: TextRange::new(0, 2), body: SpanBody::Upright(UprightSpan { mode: UprightMode::Combine }) });
+        up12.spans = up12_sp.into();
+        up12.next_mark = Some(3);
+        let up12_g = LetterGeometry::new(&up12, &compose_61b(&up12, &pt));
+        assert!((letter_adjustment(&up12, &up12_g, TextRange::new(0, 2)).unwrap().transform.turn.to_degrees() - 30.0).abs() < 1e-4);
+        let up12_45 = adjust_letters(&up12, &up12_g, TextRange::new(0, 2), LetterField::TurnDeg(45.0)).unwrap();
+        let up12_r = compose_61b(&up12_45, &pt);
+        for inst in &up12_r.playback.instances {
+            let deg = inst.transform.0[1].atan2(inst.transform.0[0]).to_degrees();
+            assert!((deg - 45.0).abs() < 1e-3, "combined 12 glyph angle {deg}");
+        }
+
+        for pivot_init in [ctr(), None] {
+            let mut px12 = plain_61b("AB", "Adwaita Sans", 48.0, WritingMode::HorizontalTb)
+                .upsert_treatment(TextRange::new(0, 2), |t| {
+                    t.pivot = pivot_init;
+                    t.offset = Some([Length::px(0.0), Length::px(12.0)]);
+                }).unwrap();
+            for deg in [0.0, 10.0, 25.0, 0.0] {
+                let g = LetterGeometry::new(&px12, &compose_61b(&px12, &pt));
+                px12 = adjust_letters(&px12, &g, TextRange::new(0, 2), LetterField::TurnDeg(deg)).unwrap();
+            }
+            assert_eq!(px12.treatment_at(TextRange::new(0, 2)).unwrap().offset, Some([Length::px(0.0), Length::px(12.0)]));
+            let big = px12.restyle_chars(0, 2, |c, _| c.size = Some(96.0)).unwrap();
+            let plain_big = plain_61b("AB", "Adwaita Sans", 96.0, WritingMode::HorizontalTb);
+            let dy = glyph_xy(&compose_61b(&big, &pt), 0)[1] - glyph_xy(&compose_61b(&plain_big, &pt), 0)[1];
+            assert!((dy - 12.0).abs() < 1e-3, "y at 96px: {dy}");
+
+            let g = LetterGeometry::new(&px12, &compose_61b(&px12, &pt));
+            let moved_x = adjust_letters(&px12, &g, TextRange::new(0, 2), LetterField::OffsetX(0.5)).unwrap();
+            assert_eq!(moved_x.treatment_at(TextRange::new(0, 2)).unwrap().offset, Some([Length::em(0.5), Length::px(12.0)]));
+            let dragged = apply_entries_with_delta(&letter_entries(&px12, &g, TextRange::new(0, 2), &flat_plane()).unwrap(), &flat_plane(), &px12, Affine64([1.0, 0.0, 0.0, 1.0, 20.0, 0.0])).unwrap().0;
+            assert_eq!(dragged.treatment_at(TextRange::new(0, 2)).unwrap().offset.unwrap()[1], Length::px(12.0));
+        }
+        for group_turn in [None, tf(1.0, 1.0, 30f64.to_radians())] {
+            let mut grp_b = plain_61b("AB", "Adwaita Sans", 48.0, WritingMode::HorizontalTb)
+                .upsert_treatment(TextRange::new(0, 2), |t| {
+                    if group_turn.is_some() { t.pivot = ctr(); t.transform = group_turn; } else { t.order = Some(1); }
+                }).unwrap()
+                .upsert_treatment(TextRange::new(1, 1), |t| {
+                    t.pivot = ctr();
+                    t.offset = Some([Length::px(0.0), Length::px(12.0)]);
+                }).unwrap();
+            for deg in [0.0, 10.0, 25.0, 0.0] {
+                let g = LetterGeometry::new(&grp_b, &compose_61b(&grp_b, &pt));
+                grp_b = adjust_letters(&grp_b, &g, TextRange::new(1, 1), LetterField::TurnDeg(deg)).unwrap();
+            }
+            assert_eq!(grp_b.treatment_at(TextRange::new(1, 1)).unwrap().offset, Some([Length::px(0.0), Length::px(12.0)]));
+            if group_turn.is_none() {
+                let g = LetterGeometry::new(&grp_b, &compose_61b(&grp_b, &pt));
+                let dragged = apply_entries_with_delta(&letter_entries(&grp_b, &g, TextRange::new(1, 1), &flat_plane()).unwrap(), &flat_plane(), &grp_b, Affine64([1.0, 0.0, 0.0, 1.0, 20.0, 0.0])).unwrap().0;
+                assert_eq!(dragged.treatment_at(TextRange::new(1, 1)).unwrap().offset.unwrap()[1], Length::px(12.0));
+            }
+        }
+
+        let pz = path10.upsert_treatment(TextRange::new(0, 9), |t| { spin(t); t.transform.as_mut().unwrap().scale_inline = 0.0; }).unwrap();
+        let pz_g = LetterGeometry::new(&pz, &compose_61b(&pz, &circle));
+        assert!(picked_frame(&pz, &pz_g, TextRange::new(1, 6), &flat_plane()).is_some());
+        assert!(reset_letters(&pz, &pz_g, TextRange::new(1, 6)).is_err());
+        assert!(reset_letters(&pz, &pz_g, TextRange::new(0, 9)).unwrap().spans.is_empty());
+
+        let mut sh = abc.upsert_treatment(TextRange::new(0, 2), |t| { t.pivot = ctr(); t.transform = tf(2.0, 1.0, 0.0); }).unwrap()
+            .upsert_treatment(TextRange::new(0, 1), |t| { t.pivot = ctr(); t.transform = tf(1.0, 1.0, std::f64::consts::FRAC_PI_4); }).unwrap();
+        for f in [LetterField::ScaleX(1.0), LetterField::ScaleY(1.0), LetterField::TurnDeg(0.0)] {
+            sh = adjust_letters(&sh, &LetterGeometry::new(&sh, &compose_61b(&sh, &pt)), TextRange::new(0, 1), f).unwrap();
+        }
+        let sh_g = LetterGeometry::new(&sh, &compose_61b(&sh, &pt));
+        assert!(is_resettable(&sh, &sh_g, TextRange::new(0, 1)));
+        let sh_r = reset_letters(&sh, &sh_g, TextRange::new(0, 1)).unwrap();
+        assert!(!is_resettable(&sh_r, &LetterGeometry::new(&sh_r, &compose_61b(&sh_r, &pt)), TextRange::new(0, 1)));
+
+        let mut up = plain_61b("A12", "Noto Sans CJK JP", 40.0, WritingMode::VerticalRl)
+            .restyle_paragraphs(0, 3, |p| p.upright_numbers = Some((2, false))).unwrap()
+            .upsert_treatment(TextRange::new(0, 2), |t| t.offset = Some([Length::px(0.0), Length::px(10.0)])).unwrap();
+        let mut v = up.spans.to_vec();
+        v.push(Span { mark: 2, range: TextRange::new(1, 2), body: SpanBody::Upright(UprightSpan { mode: UprightMode::Combine }) });
+        up.spans = v.into();
+        up.next_mark = Some(3);
+        let up_g = LetterGeometry::new(&up, &compose_61b(&up, &pt));
+        assert_eq!(up.treatment_parts(TextRange::new(1, 2), up_g.letter_starts()), vec![TextRange::new(1, 1)]);
+        assert!(!adjust_letters(&up, &up_g, TextRange::new(1, 2), LetterField::OffsetX(0.5)).unwrap().spans.iter().any(|sp| sp.range == TextRange::new(2, 1)));
+
+        let persp = TextPlane::new(vec![PlaneMap::new(&StepOp::Perspective { rect: [0.0, -40.0, 120.0, 20.0], corners: [[0.0, -40.0], [110.0, -30.0], [110.0, 15.0], [0.0, 20.0]] }).unwrap()], [0.0, -40.0, 120.0, 20.0], Affine64::default());
+        let pe = letter_entries(&abc, &LetterGeometry::new(&abc, &compose_61b(&abc, &pt)), TextRange::new(0, 2), &persp).unwrap();
+        let dd = Affine64([1.0, 0.0, 0.0, 1.0, 8.0, -6.0]);
+        let (pm, _) = apply_entries_with_delta(&pe, &persp, &abc, dd).unwrap();
+        let pc: Vec<_> = letter_cells(&pm, &compose_61b(&pm, &pt)).into_iter().flatten().collect();
+        for b in [0usize, 1] {
+            let cell = pc.iter().find(|c| c.story_start == b).unwrap();
+            let cs = cell.corners_frame();
+            let old_c = [0.25 * cs.iter().map(|p| p[0]).sum::<f64>(), 0.25 * cs.iter().map(|p| p[1]).sum::<f64>()];
+            let got = persp.map(letter_drawn(&pm, cell, &pc).0.map(old_c)).unwrap();
+            let want = dd.map(persp.map(old_c).unwrap());
+            assert!((got[0] - want[0]).hypot(got[1] - want[1]) < 0.05);
+        }
+
+        let eq = abc.upsert_treatment(TextRange::new(0, 2), |t| t.offset = Some([Length::px(10.0), Length::px(0.0)])).unwrap()
+            .upsert_treatment(TextRange::new(0, 1), |t| t.offset = Some([Length::px(5.0), Length::px(0.0)])).unwrap()
+            .replace_range(1, 2, "", None, &[]).unwrap();
+        let eq_t = adjust_letters(&eq, &LetterGeometry::new(&eq, &compose_61b(&eq, &pt)), TextRange::new(0, 1), LetterField::TurnDeg(30.0)).unwrap();
+        assert_eq!((eq_t.spans.len(), &eq_t.spans[1]), (2, &eq.spans[1]));
+        assert!((letter_adjustment(&eq_t, &LetterGeometry::new(&eq_t, &compose_61b(&eq_t, &pt)), TextRange::new(0, 1)).unwrap().transform.turn.to_degrees() - 30.0).abs() < 1e-4);
+
+        let mut deep = plain_61b(&"A".repeat(66), "Adwaita Sans", 40.0, WritingMode::HorizontalTb);
+        for len in (2..=65).rev() { deep = deep.upsert_treatment(TextRange::new(0, len), |t| t.order = Some(1)).unwrap(); }
+        let mark_before = deep.next_mark;
+        assert!(deep.upsert_treatment(TextRange::new(0, 1), |t| t.order = Some(1)).is_err());
+        assert_eq!(deep.next_mark, mark_before);
+    }
+
+    #[test]
+    fn random_300_letter_edits_across_nine_layouts_keep_outsiders_equal_and_undo_exact() {
+        use crate::session::text_letters::{LetterField, adjust_letters, apply_entries_with_delta, is_resettable, letter_adjustment, letter_entries, picked_frame, reset_letters};
+        use layer_core::authored::{Affine64, text::{FitMode, Frame as TextFrame, FrameFit, ReadingLayout, ReadingPair, Span, TreatmentPivot, TreatmentSpan, TreatmentTransform, TreatmentUnit, WritingMode}};
+        use layer_text::treat::{letter_cells, letter_drawn};
+
+        let lat = plain_61b("ABCDEFGHI", "Adwaita Sans", 40.0, WritingMode::HorizontalTb);
+        let mixed = lat.restyle_chars(4, 9, |c, _| c.size = Some(26.0)).unwrap();
+        let fit_box = TextFrame { fit: Some(FrameFit { mode: FitMode::Shrink, min_ratio: 0.4, max_ratio: 1.0 }), ..TextFrame::box_frame(130.0, 130.0) };
+        let ver = plain_61b("東京へ東京へ東京へ", "Noto Sans CJK JP", 40.0, WritingMode::VerticalRl).restyle_chars(12, 27, |c, _| c.size = Some(26.0)).unwrap();
+        let rtl = plain_61b("\u{0627}\u{0628}\u{062A}\u{0643}\u{0627}\u{0628}\u{062A}\u{0643}\u{0627}", "TestArabic", 40.0, WritingMode::HorizontalTb).restyle_chars(8, 18, |c, _| c.size = Some(26.0)).unwrap();
+        let furigana = plain_61b("東京へ東京へ東京へ", "Noto Sans CJK JP", 40.0, WritingMode::HorizontalTb)
+            .set_reading_range(0, 6, &[ReadingPair { base_len: 3, text: "とう".into() }, ReadingPair { base_len: 3, text: "きょう".into() }], ReadingLayout::Apart).unwrap()
+            .set_reading_range(9, 15, &[ReadingPair { base_len: 6, text: "とうきょう".into() }], ReadingLayout::Together).unwrap();
+        let mut each = mixed.clone();
+        each.spans = Box::from([Span { mark: 7, range: TextRange::new(0, 9), body: SpanBody::Treatment(Box::new(TreatmentSpan {
+            unit: Some(TreatmentUnit::EachLetter), pivot: Some(TreatmentPivot { anchor: PivotAnchor::Center, inline: Length::px(0.0), descent: Length::px(0.0) }),
+            transform: Some(TreatmentTransform { scale_inline: 1.1, scale_descent: 1.1, shear: 0.0, turn: 0.25 }), opacity: Some(0.7), ..TreatmentSpan::default()
+        })) }]);
+        each.next_mark = Some(8);
+
+        let plane = flat_plane();
+        let whole_at = |s: &Story, byte: usize| -> Vec<Span> {
+            s.spans.iter().filter(|sp| (sp.range.start as usize) <= byte && byte < (sp.range.start + sp.range.len) as usize && matches!(&sp.body, SpanBody::Treatment(t) if t.unit != Some(TreatmentUnit::EachLetter))).cloned().collect()
+        };
+        let each_at = |s: &Story, byte: usize| -> Vec<TreatmentSpan> {
+            s.spans.iter().filter_map(|sp| match &sp.body { SpanBody::Treatment(t) if t.unit == Some(TreatmentUnit::EachLetter) && (sp.range.start as usize) <= byte && byte < (sp.range.start + sp.range.len) as usize => Some((**t).clone()), _ => None }).collect()
+        };
+
+        for (name, initial, frame) in [
+            ("point", lat, TextFrame::point()), ("box", mixed.clone(), TextFrame::box_frame(109.0, 550.0)),
+            ("vertical", ver, TextFrame::point()), ("rtl", rtl, TextFrame::point()), ("mixed", mixed.clone(), TextFrame::point()),
+            ("fitted", mixed.clone(), fit_box), ("path", mixed.clone(), diamond_path()), ("furigana", furigana, TextFrame::point()), ("each", each, TextFrame::point()),
+        ] {
+            let start_bytes = initial.canonical_encode().unwrap();
+            let plain_res = compose_61b(&Story { spans: initial.spans.iter().filter(|sp| !matches!(sp.body, SpanBody::Treatment(_))).cloned().collect(), ..initial.clone() }, &frame);
+            let mut story = initial.clone();
+            let mut res = compose_61b(&initial, &frame);
+            let mut doc = layer_core::Document::new(layer_core::authored::PortableId::random(), 400, 400, layer_core::DocumentNames { paint: "Paint".into(), paper: "Paper".into() });
+            let (mut obj, item_id) = layer_core::authored::vector::VectorObject::default().with_text(&story, &frame, &res, &[], Affine64::default()).unwrap();
+            let (layer_id, create_edit) = doc.create_vector_layer_edit("T", obj.clone(), None, 0).unwrap();
+            doc.apply(create_edit).unwrap();
+            let mut editor = layer_core::Editor::new(doc);
+            let mut snapshots = Vec::new();
+            let (mut accepted, mut refused) = (0usize, 0usize);
+            let mut state = 0x61b_1234_5678u64 ^ (name.as_bytes()[0] as u64);
+            let mut rnd = || -> usize { state ^= state << 13; state ^= state >> 7; state ^= state << 17; state as usize };
+            let mut bounds: Vec<usize> = story.text.char_indices().map(|(i, _)| i).collect();
+            let n = bounds.len();
+            bounds.push(story.text.len());
+
+            let cur_bytes = |ed: &layer_core::Editor| {
+                let vo = ed.document().scene().vector_layer(layer_id).unwrap();
+                let layer_core::authored::vector::Record::Text(t) = vo.record(vo.find(item_id).unwrap()).unwrap() else { panic!("text") };
+                let layer_core::authored::text::TextState::Editable { story, .. } = t.state() else { panic!("editable") };
+                story.canonical_encode().unwrap()
+            };
+            for step in 0..300 {
+                let (x, y) = (rnd() % n, rnd() % n);
+                let (a, b) = (bounds[x.min(y)], bounds[1 + x.max(y)]);
+                let picked = TextRange::new(a as u64, (b - a) as u64);
+                let geom = LetterGeometry::new(&story, &res);
+                let op = rnd() % 11;
+                let (mut want_delta, mut want_field, mut was_reset) = (None, None, false);
+                let next_opt = match op {
+                    0 => { let d = Affine64([1.0, 0.0, 0.0, 1.0, (rnd() % 21) as f64 - 10.0, (rnd() % 21) as f64 - 10.0]); want_delta = Some(d); letter_entries(&story, &geom, picked, &plane).and_then(|e| apply_entries_with_delta(&e, &plane, &story, d).map(|(s, _)| s)) }
+                    1 => { let [px, py] = picked_frame(&story, &geom, picked, &plane).unwrap().pivot; let (s_a, c_a) = (((rnd() % 9) as f64 - 4.0) * 0.15).sin_cos(); let d = Affine64([c_a, s_a, -s_a, c_a, px - c_a * px + s_a * py, py - s_a * px - c_a * py]); want_delta = Some(d); letter_entries(&story, &geom, picked, &plane).and_then(|e| apply_entries_with_delta(&e, &plane, &story, d).map(|(s, _)| s)) }
+                    2 => { let [px, py] = picked_frame(&story, &geom, picked, &plane).unwrap().pivot; let (sx, sy) = (0.75 + (rnd() % 6) as f64 * 0.1, 0.75 + (rnd() % 6) as f64 * 0.1); let d = Affine64([sx, 0.0, 0.0, sy, px - sx * px, py - sy * py]); want_delta = Some(d); letter_entries(&story, &geom, picked, &plane).and_then(|e| apply_entries_with_delta(&e, &plane, &story, d).map(|(s, _)| s)) }
+                    3 => { let f = LetterField::OffsetX(((rnd() % 11) as f64 - 5.0) * 0.1); want_field = Some(f); adjust_letters(&story, &geom, picked, f) }
+                    4 => { let f = LetterField::OffsetY(((rnd() % 11) as f64 - 5.0) * 0.1); want_field = Some(f); adjust_letters(&story, &geom, picked, f) }
+                    5 => { let f = LetterField::ScaleX(0.5 + (rnd() % 10) as f64 * 0.15); want_field = Some(f); adjust_letters(&story, &geom, picked, f) }
+                    6 => { let f = LetterField::ScaleY(0.5 + (rnd() % 10) as f64 * 0.15); want_field = Some(f); adjust_letters(&story, &geom, picked, f) }
+                    7 => { let f = LetterField::TurnDeg(((rnd() % 13) as f64 - 6.0) * 15.0); want_field = Some(f); adjust_letters(&story, &geom, picked, f) }
+                    8 => story.step_treatment_order(picked, geom.letter_starts(), 1).ok(),
+                    9 => story.step_treatment_order(picked, geom.letter_starts(), -1).ok(),
+                    _ => { was_reset = true; reset_letters(&story, &geom, picked).ok() }
+                };
+                let Some(next) = next_opt else { refused += 1; continue };
+                accepted += 1;
+                let _ = next.canonical_encode().expect("canonical");
+                let next_res = compose_61b(&next, &frame);
+                for &byte in &bounds[..n] {
+                    if byte < a || byte >= b {
+                        assert_eq!((whole_at(&next, byte), each_at(&next, byte)), (whole_at(&story, byte), each_at(&story, byte)), "{name} step {step} outside {byte}");
+                        let (m0, m1) = (glyph_xf(&res, byte as u64), glyph_xf(&next_res, byte as u64));
+                        assert!((0..4).all(|k| (m0[k] - m1[k]).abs() <= 1e-4) && (m0[4] - m1[4]).hypot(m0[5] - m1[5]) <= 0.01, "{name} step {step} outside transform {byte}");
+                    }
+                }
+                if name == "each" && story.spans.iter().any(|sp| sp.mark == 7 && (sp.range.start as usize) < a) {
+                    assert_eq!(next.spans.iter().find(|sp| matches!(&sp.body, SpanBody::Treatment(t) if t.unit == Some(TreatmentUnit::EachLetter))).unwrap().mark, 7);
+                }
+                if let Some(d) = want_delta {
+                    let (c0s, c1s): (Vec<_>, Vec<_>) = (letter_cells(&story, &res).into_iter().flatten().collect(), letter_cells(&next, &next_res).into_iter().flatten().collect());
+                    for &byte in &bounds[..n] {
+                        if byte >= a && byte < b {
+                            let (c0, c1) = (c0s.iter().find(|c| c.story_start == byte).unwrap(), c1s.iter().find(|c| c.story_start == byte).unwrap());
+                            let (m0, m1) = (letter_drawn(&story, c0, &c0s).0, letter_drawn(&next, c1, &c1s).0);
+                            for p in c0.corners_frame() {
+                                let (w, g) = (d.map(m0.map(p)), m1.map(p));
+                                assert!((w[0] - g[0]).hypot(w[1] - g[1]) <= 0.01, "{name} step {step} op {op}");
+                            }
+                            if op == 0 {
+                                let (w, g) = (d.map(glyph_xy(&res, byte as u64)), glyph_xy(&next_res, byte as u64));
+                                assert!((w[0] - g[0]).hypot(w[1] - g[1]) <= 0.01, "{name} step {step} playback");
+                            }
+                        }
+                    }
+                }
+                if let Some(f) = want_field {
+                    let adj = letter_adjustment(&next, &LetterGeometry::new(&next, &next_res), picked).unwrap();
+                    match f {
+                        LetterField::OffsetX(v) => assert!((adj.offset_em[0] - v).abs() < 1e-4),
+                        LetterField::OffsetY(v) => assert!((adj.offset_em[1] - v).abs() < 1e-4),
+                        LetterField::ScaleX(v) => assert!((adj.transform.scale_inline - v).abs() < 1e-4),
+                        LetterField::ScaleY(v) => assert!((adj.transform.scale_descent - v).abs() < 1e-4),
+                        LetterField::TurnDeg(v) => assert!(((adj.transform.turn.to_degrees() - v + 540.0).rem_euclid(360.0) - 180.0).abs() < 1e-3),
+                    }
+                }
+                if was_reset {
+                    for &byte in &bounds[..n] {
+                        if byte >= a && byte < b {
+                            let (g, w) = (glyph_xy(&next_res, byte as u64), glyph_xy(&plain_res, byte as u64));
+                            assert!((g[0] - w[0]).hypot(g[1] - w[1]) <= 0.01, "{name} step {step} reset {byte}");
+                        }
+                    }
+                    let ng = LetterGeometry::new(&next, &next_res);
+                    let adj = letter_adjustment(&next, &ng, picked).unwrap();
+                    assert!(adj.offset_em[0].abs() < 1e-4 && adj.offset_em[1].abs() < 1e-4 && (adj.transform.scale_inline - 1.0).abs() < 1e-4 && (adj.transform.scale_descent - 1.0).abs() < 1e-4 && adj.transform.turn.abs() < 1e-4 && adj.transform.shear.abs() < 1e-4);
+                    assert!(!adj.resettable && !is_resettable(&next, &ng, picked) && reset_letters(&next, &ng, picked).unwrap() == next);
+                }
+                assert!(next.spans.iter().filter_map(|sp| matches!(&sp.body, SpanBody::Treatment(t) if t.unit != Some(TreatmentUnit::EachLetter)).then_some(sp.range)).collect::<BTreeSet<_>>().len() < 2 * n);
+                if next != story {
+                    snapshots.push(story.canonical_encode().unwrap());
+                    obj = obj.replace_text(item_id, &next, &frame, &next_res, &[], Affine64::default()).unwrap();
+                    let edit = editor.document().vector_object_edit(layer_id, obj.clone()).unwrap();
+                    editor.perform(edit).unwrap();
+                }
+                (story, res) = (next, next_res);
+                if step == 199 {
+                    let mid_bytes = cur_bytes(&editor);
+                    for want in snapshots.iter().rev() {
+                        assert!(editor.undo().unwrap());
+                        assert_eq!(&cur_bytes(&editor), want, "{name}: mid undo step mismatch");
+                    }
+                    assert_eq!(cur_bytes(&editor), start_bytes, "{name}: mid start bytes mismatch");
+                    for _ in 0..snapshots.len() { assert!(editor.redo().unwrap()); }
+                    assert_eq!(cur_bytes(&editor), mid_bytes, "{name}: mid redo mismatch");
+                }
+            }
+            eprintln!("random_300 {name}: accepted={accepted} refused={refused}");
+            assert_eq!(refused, 0, "{name}: unexpected refused edits ({refused})");
+            let keep = editor.undo_len();
+            assert!(keep > 0);
+            for want in snapshots.iter().rev().take(keep) {
+                assert!(editor.undo().unwrap());
+                assert_eq!(&cur_bytes(&editor), want, "{name}: undo step mismatch");
+            }
+        }
+
+        let mut s = letters_session();
+        let (layer, item) = create_text(&mut s, "ABCDEF", 48.0, TextFlow::Horizontal, None);
+        let initial_bytes = current_text(&s, layer, item).0.canonical_encode().unwrap();
+        text(&mut s, TextAction::Edit);
+        highlight_span(&mut s, layer, item, 100, 0, 2);
+        let mid = unit_center_doc(&s, layer, item, 1);
+        drag_doc(&mut s, 140, mid, [mid[0], mid[1] - 10.0], [mid[0], mid[1] - 20.0]);
+        highlight_span(&mut s, layer, item, 180, 1, 3);
+        text(&mut s, TextAction::BringLetterForward);
+        text(&mut s, TextAction::ResetLetter);
+        text(&mut s, TextAction::ResetLetter);
+        let cur_scale = property_value(&s, "text_letter_scale_x").unwrap();
+        let undo_before = s.engine.undo_len();
+        run_action(&mut s, UiAction::Effect { action: EffectAction::Set { layer: occurrence_token(layer), key: "text_letter_scale_x".into(), value: cur_scale } });
+        assert_eq!(s.engine.undo_len(), undo_before);
+        while current_text(&s, layer, item).0.canonical_encode().unwrap() != initial_bytes {
+            let before = s.engine.undo_len();
+            invoke(&mut s, CommandId::Undo);
+            assert!(s.engine.undo_len() < before);
+        }
+        assert_eq!(current_text(&s, layer, item).0.canonical_encode().unwrap(), initial_bytes);
+    }
 }

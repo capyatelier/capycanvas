@@ -1130,96 +1130,243 @@ impl Story {
         })
     }
 
-    pub fn upsert_treatment(&self, range: TextRange, edit: impl FnOnce(&mut TreatmentSpan)) -> Result<Story, &'static str> {
-        if range.is_empty() { return Err("Treatment range cannot be empty"); }
+    pub fn treatment_parts(&self, range: TextRange, letter_starts: &[usize]) -> Vec<TextRange> {
         let (a, b) = (range.start as usize, (range.start + range.len) as usize);
-        check_range(&self.text, a, b)?;
+        if a >= b { return Vec::new(); }
+        let mut cuts = vec![a, b];
+        for sp in self.spans.iter().take_while(|sp| (sp.range.start as usize) < b) {
+            let SpanBody::Treatment(t) = &sp.body else { continue };
+            if t.unit == Some(TreatmentUnit::EachLetter) { continue; }
+            let (s, e) = (sp.range.start as usize, (sp.range.start + sp.range.len) as usize);
+            if s < a && e > a && e < b { cuts.push(e); }
+            if s > a && s < b && e > b { cuts.push(s); }
+        }
+        cuts.sort_unstable();
+        cuts.dedup();
+        cuts.windows(2).filter_map(|w| {
+            let at = letter_starts.partition_point(|&st| st < w[0]);
+            (w[0] < w[1] && letter_starts.get(at).is_some_and(|&st| st < w[1])).then_some(TextRange::new(w[0] as u64, (w[1] - w[0]) as u64))
+        }).collect()
+    }
 
+    pub fn upsert_treatment(&self, range: TextRange, edit: impl FnOnce(&mut TreatmentSpan)) -> Result<Story, &'static str> {
+        let mut edit = Some(edit);
+        self.upsert_treatments(&[range], |_, tr| if let Some(f) = edit.take() { f(tr); })
+    }
+
+    pub fn upsert_treatments(&self, ranges: &[TextRange], edit: impl FnMut(usize, &mut TreatmentSpan)) -> Result<Story, &'static str> {
+        if ranges.is_empty() { return Ok(self.clone()); }
+        for &r in ranges {
+            if r.is_empty() { return Err("Treatment range cannot be empty"); }
+            check_range(&self.text, r.start as usize, (r.start + r.len) as usize)?;
+        }
+        let mut order: Vec<usize> = (0..ranges.len()).collect();
+        order.sort_by_key(|&i| ranges[i].start);
+        for w in order.windows(2) {
+            if ranges[w[0]].start + ranges[w[0]].len > ranges[w[1]].start {
+                return Err("Treatment ranges must be disjoint");
+            }
+        }
+        for sp in self.spans.iter() {
+            if !matches!(&sp.body, SpanBody::Treatment(t) if t.unit != Some(TreatmentUnit::EachLetter)) { continue; }
+            let (s, e) = (sp.range.start as usize, (sp.range.start + sp.range.len) as usize);
+            let mut k = order.partition_point(|&i| (ranges[i].start + ranges[i].len) as usize <= s);
+            while k < order.len() {
+                let r = ranges[order[k]];
+                let (a, b) = (r.start as usize, (r.start + r.len) as usize);
+                if a >= e { break; }
+                if !((s <= a && b <= e) || (a <= s && e <= b)) {
+                    return Err("Treatment range crosses an existing whole treatment");
+                }
+                k += 1;
+            }
+        }
+        let first_whole: HashMap<TextRange, usize> = self.spans.iter().enumerate().rev().filter_map(|(i, sp)| {
+            matches!(&sp.body, SpanBody::Treatment(t) if t.unit != Some(TreatmentUnit::EachLetter)).then_some((sp.range, i))
+        }).collect();
+        let targets: Vec<(Option<usize>, TextRange)> = ranges.iter().map(|&r| (first_whole.get(&r).copied(), r)).collect();
+        self.write_whole_treatments(&targets, edit)
+    }
+
+    fn write_whole_treatments(&self, targets: &[(Option<usize>, TextRange)], mut edit: impl FnMut(usize, &mut TreatmentSpan)) -> Result<Story, &'static str> {
+        if targets.is_empty() { return Ok(self.clone()); }
         let mut next_mark = self.next_mark_seed();
-        let target_idx = self.spans.iter().position(|sp| {
-            matches!(&sp.body, SpanBody::Treatment(t) if sp.range == range && t.unit != Some(TreatmentUnit::EachLetter))
-        });
-        let (existing_mark, mut tr) = match target_idx {
-            Some(idx) => {
-                let SpanBody::Treatment(t) = &self.spans[idx].body else { unreachable!() };
-                (Some(self.spans[idx].mark), (**t).clone())
+        let (mut updates, mut inserts, mut insert_by_range, mut active) = (HashMap::<usize, Option<Box<TreatmentSpan>>>::new(), Vec::new(), HashMap::<TextRange, usize>::new(), Vec::new());
+        let mut changed = false;
+        for (i, &(target_idx, range)) in targets.iter().enumerate() {
+            let (mut tr, had_motion) = match target_idx {
+                Some(idx) => {
+                    let SpanBody::Treatment(t) = &self.spans[idx].body else { unreachable!() };
+                    ((**t).clone(), t.transform.is_some() || t.offset.is_some())
+                }
+                None => (TreatmentSpan::default(), false),
+            };
+            edit(i, &mut tr);
+            if tr.unit == Some(TreatmentUnit::EachLetter) { return Err("upsert_treatment accepts whole treatments only"); }
+            let edited = match canonical_span_body(&SpanBody::Treatment(Box::new(tr))) {
+                SpanBody::Treatment(mut c) => {
+                    if had_motion && c.transform.is_none() && c.offset.is_none() { c.pivot = None; }
+                    treatment_has_effect(&c).then_some(c)
+                }
+                _ => None,
+            };
+            match (target_idx, edited) {
+                (None, None) => {}
+                (Some(idx), None) => { updates.insert(idx, None); changed = true; }
+                (Some(idx), Some(c)) => {
+                    if !matches!(&self.spans[idx].body, SpanBody::Treatment(prev) if *prev == c) {
+                        updates.insert(idx, Some(c));
+                        active.push((range.start as usize, (range.start + range.len) as usize));
+                        changed = true;
+                    }
+                }
+                (None, Some(c)) => {
+                    insert_by_range.insert(range, inserts.len());
+                    inserts.push(Some(Span { mark: alloc_mark(&mut next_mark)?, range, body: SpanBody::Treatment(c) }));
+                    active.push((range.start as usize, (range.start + range.len) as usize));
+                    changed = true;
+                }
             }
-            None => (None, TreatmentSpan::default()),
-        };
-        edit(&mut tr);
-        let edited = match canonical_span_body(&SpanBody::Treatment(Box::new(tr))) {
-            SpanBody::Treatment(mut canon) => {
-                if canon.transform.is_none() && canon.offset.is_none() { canon.pivot = None; }
-                treatment_has_effect(&canon).then_some(canon)
-            }
-            _ => None,
-        };
-        let Some(edited) = edited else {
-            let spans: Vec<Span> = self.spans.iter().enumerate()
-                .filter(|&(idx, _)| Some(idx) != target_idx)
-                .map(|(_, sp)| sp.clone())
-                .collect();
-            return Ok(canonicalize_story(self.text.clone(), (&self.fonts, &self.chars, &self.paragraphs), &self.runs, &self.para_rows, spans, self.writing, Some(next_mark))?.0);
-        };
+        }
+        if !changed { return Ok(self.clone()); }
+        active.sort_by_key(|&(a, _)| a);
 
-        let mark = match existing_mark { Some(m) => m, None => alloc_mark(&mut next_mark)? };
-        let insert_at = target_idx.or_else(|| {
-            (edited.unit != Some(TreatmentUnit::EachLetter)).then(|| {
-                self.spans.iter().position(|sp| {
-                    matches!(&sp.body, SpanBody::Treatment(t) if sp.range == range && t.unit == Some(TreatmentUnit::EachLetter))
-                })
-            }).flatten()
-        }).unwrap_or(self.spans.len());
-
-        let new_span = Span { mark, range, body: SpanBody::Treatment(edited.clone()) };
-        let mut spans = Vec::with_capacity(self.spans.len() + 2);
+        let (mut spans, mut deferred) = (Vec::with_capacity(self.spans.len() + inserts.len() + 2), Vec::new());
         for (idx, sp) in self.spans.iter().enumerate() {
-            if idx == insert_at {
-                spans.push(new_span.clone());
-                if target_idx == Some(idx) { continue; }
-            }
-            let SpanBody::Treatment(t) = &sp.body else {
-                spans.push(sp.clone());
+            if let Some(replacement) = updates.remove(&idx) {
+                if let Some(edited) = replacement {
+                    spans.push(Span { mark: sp.mark, range: sp.range, body: SpanBody::Treatment(edited) });
+                }
                 continue;
-            };
-            let ok = if idx < insert_at {
-                treatments_can_coexist((sp.range, t), (range, &edited))
-            } else {
-                treatments_can_coexist((range, &edited), (sp.range, t))
-            };
-            if ok {
-                spans.push(sp.clone());
-            } else {
-                let (s, e) = (sp.range.start as usize, (sp.range.start + sp.range.len) as usize);
-                push_trimmed_treatment(&mut spans, sp.mark, t, (s, e), (a, b), &mut next_mark)?;
             }
+            if let SpanBody::Treatment(t) = &sp.body && t.unit == Some(TreatmentUnit::EachLetter) {
+                let (s, e) = (sp.range.start as usize, (sp.range.start + sp.range.len) as usize);
+                let mut k = active.partition_point(|&(_, b)| b <= s);
+                if k < active.len() && active[k].0 < e {
+                    if active[k].0 <= s && active[k].1 >= e {
+                        if let Some(slot) = insert_by_range.remove(&sp.range) && let Some(ins) = inserts[slot].take() {
+                            spans.push(ins);
+                        }
+                        spans.push(sp.clone());
+                    } else {
+                        let (mut cur, mut kept_mark) = (s, Some(sp.mark));
+                        let mut piece_mark = |next_mark: &mut u64| match kept_mark.take() {
+                            Some(m) => Ok(m),
+                            None => alloc_mark(next_mark),
+                        };
+                        while k < active.len() && active[k].0 < e {
+                            let (a, b) = active[k];
+                            if cur < a {
+                                spans.push(Span { mark: piece_mark(&mut next_mark)?, range: TextRange::new(cur as u64, (a - cur) as u64), body: SpanBody::Treatment(t.clone()) });
+                            }
+                            let (ms, me) = (cur.max(a), e.min(b));
+                            if ms < me {
+                                deferred.push(Span { mark: piece_mark(&mut next_mark)?, range: TextRange::new(ms as u64, (me - ms) as u64), body: SpanBody::Treatment(t.clone()) });
+                            }
+                            cur = me;
+                            k += 1;
+                        }
+                        if cur < e {
+                            spans.push(Span { mark: piece_mark(&mut next_mark)?, range: TextRange::new(cur as u64, (e - cur) as u64), body: SpanBody::Treatment(t.clone()) });
+                        }
+                    }
+                    continue;
+                }
+            }
+            spans.push(sp.clone());
         }
-        if insert_at == self.spans.len() {
-            spans.push(new_span);
-        }
-        Ok(canonicalize_story(self.text.clone(), (&self.fonts, &self.chars, &self.paragraphs), &self.runs, &self.para_rows, spans, self.writing, Some(next_mark))?.0)
+        spans.extend(inserts.into_iter().flatten());
+        spans.extend(deferred);
+        let mark_seed = (next_mark != self.next_mark_seed()).then_some(next_mark).or(self.next_mark);
+        Ok(canonicalize_story(self.text.clone(), (&self.fonts, &self.chars, &self.paragraphs), &self.runs, &self.para_rows, spans, self.writing, mark_seed)?.0)
     }
 
     pub fn reset_treatment(&self, range: TextRange) -> Result<Story, &'static str> {
         if range.is_empty() { return Err("Treatment range cannot be empty"); }
         let (a, b) = (range.start as usize, (range.start + range.len) as usize);
         check_range(&self.text, a, b)?;
-
-        let mut next_mark = self.next_mark_seed();
-        let mut spans = Vec::with_capacity(self.spans.len() + 1);
+        let (mut next_mark, mut spans, mut changed) = (self.next_mark_seed(), Vec::with_capacity(self.spans.len() + 1), false);
         for sp in self.spans.iter() {
-            let SpanBody::Treatment(t) = &sp.body else {
-                spans.push(sp.clone());
-                continue;
-            };
             let (s, e) = (sp.range.start as usize, (sp.range.start + sp.range.len) as usize);
-            if e <= a || s >= b {
-                spans.push(sp.clone());
-            } else if !(s >= a && e <= b) {
-                push_trimmed_treatment(&mut spans, sp.mark, t, (s, e), (a, b), &mut next_mark)?;
+            let SpanBody::Treatment(t) = &sp.body else { spans.push(sp.clone()); continue; };
+            if e <= a || s >= b { spans.push(sp.clone()); }
+            else if t.unit == Some(TreatmentUnit::EachLetter) {
+                changed = true;
+                if !(s >= a && e <= b) { push_trimmed_treatment(&mut spans, sp.mark, t, (s, e), (a, b), &mut next_mark)?; }
+            } else if s >= a && e <= b {
+                let kept = TreatmentSpan { advance: t.advance, replacement: t.replacement.clone(), ..TreatmentSpan::default() };
+                if treatment_has_effect(&kept) {
+                    changed |= kept != **t;
+                    spans.push(Span { mark: sp.mark, range: sp.range, body: SpanBody::Treatment(Box::new(kept)) });
+                } else { changed = true; }
+            } else { spans.push(sp.clone()); }
+        }
+        if !changed { return Ok(self.clone()); }
+        Ok(canonicalize_story(self.text.clone(), (&self.fonts, &self.chars, &self.paragraphs), &self.runs, &self.para_rows, spans, self.writing, Some(next_mark))?.0)
+    }
+
+    pub fn step_treatment_order(&self, range: TextRange, letter_starts: &[usize], delta: i64) -> Result<Story, &'static str> {
+        if range.is_empty() { return Err("Treatment range cannot be empty"); }
+        check_range(&self.text, range.start as usize, (range.start + range.len) as usize)?;
+        let parts = self.treatment_parts(range, letter_starts);
+        if delta == 0 || parts.is_empty() { return Ok(self.clone()); }
+
+        fn whole_piece(sp: &Span) -> Option<&TreatmentSpan> {
+            match &sp.body {
+                SpanBody::Treatment(t) if t.unit != Some(TreatmentUnit::EachLetter) && t.is_piece() => Some(t.as_ref()),
+                _ => None,
             }
         }
-        Ok(canonicalize_story(self.text.clone(), (&self.fonts, &self.chars, &self.paragraphs), &self.runs, &self.para_rows, spans, self.writing, Some(next_mark))?.0)
+        let next_order = |idx: usize, t: &TreatmentSpan| -> i64 {
+            let te = self.spans[idx].range.start + self.spans[idx].range.len;
+            let has_inner = self.spans[idx + 1..].iter()
+                .take_while(|sp| sp.range.start < te)
+                .any(|sp| whole_piece(sp).is_some() && sp.range.start + sp.range.len <= te);
+            let mut next = t.order.unwrap_or(0).saturating_add(delta);
+            if next == 0 && has_inner && !t.has_paint() && !t.opacity.is_some_and(|o| o < 1.0) { next = next.saturating_add(delta); }
+            next
+        };
+
+        let first_whole: HashMap<TextRange, usize> = self.spans.iter().enumerate().rev().filter_map(|(i, sp)| {
+            matches!(&sp.body, SpanBody::Treatment(t) if t.unit != Some(TreatmentUnit::EachLetter)).then_some((sp.range, i))
+        }).collect();
+        let (mut targets, mut orders) = (Vec::new(), Vec::new());
+        for part in parts {
+            let (pa, pb) = (part.start as usize, (part.start + part.len) as usize);
+            let lo = self.spans.partition_point(|sp| sp.range.start < part.start);
+            let hi = self.spans.partition_point(|sp| sp.range.start < part.start + part.len);
+            if let Some((idx, t)) = self.spans[lo..hi].iter().enumerate().find_map(|(off, sp)| (sp.range == part).then(|| whole_piece(sp).map(|t| (lo + off, t))).flatten()) {
+                targets.push((Some(idx), part));
+                orders.push(next_order(idx, t));
+                continue;
+            }
+            let (mut cur, mut any_inner) = (pa, false);
+            for (off, sp) in self.spans[lo..hi].iter().enumerate() {
+                let Some(t) = whole_piece(sp) else { continue };
+                let (s, e) = (sp.range.start as usize, (sp.range.start + sp.range.len) as usize);
+                if e > pb || e <= cur { continue; }
+                any_inner = true;
+                if cur < s {
+                    for b in self.treatment_parts(TextRange::new(cur as u64, (s - cur) as u64), letter_starts) {
+                        targets.push((first_whole.get(&b).copied(), b));
+                        orders.push(delta);
+                    }
+                }
+                targets.push((Some(lo + off), sp.range));
+                orders.push(next_order(lo + off, t));
+                cur = e;
+            }
+            if !any_inner {
+                targets.push((first_whole.get(&part).copied(), part));
+                orders.push(delta);
+            } else if cur < pb {
+                for b in self.treatment_parts(TextRange::new(cur as u64, (pb - cur) as u64), letter_starts) {
+                    targets.push((first_whole.get(&b).copied(), b));
+                    orders.push(delta);
+                }
+            }
+        }
+        self.write_whole_treatments(&targets, |i, tr| tr.order = Some(orders[i]))
     }
 }
 
@@ -1282,7 +1429,7 @@ mod letter_span_tests {
     }
 
     #[test]
-    fn upsert_treatment_preserves_mark_cleans_empty_and_trims_crossings() {
+    fn upsert_treatment_preserves_mark_cleans_empty_and_refuses_crossings() {
         let s0 = plain_story("KRAKOOM!");
         let s1 = s0.upsert_treatment(TextRange::new(2, 1), |t| {
             t.offset = Some([Length::em(0.1), Length::em(-0.2)]);
@@ -1302,10 +1449,23 @@ mod letter_span_tests {
         }).unwrap();
         assert_eq!(s3.spans.len(), 2);
 
-        let s4 = s3.upsert_treatment(TextRange::new(0, 2), |t| {
+        assert!(s3.upsert_treatment(TextRange::new(0, 2), |t| {
             t.offset = Some([Length::em(0.05), Length::em(0.0)]);
-        }).unwrap();
-        assert!(s4.canonical_encode().is_ok());
+        }).is_err());
+        assert!(s3.upsert_treatment(TextRange::new(0, 1), |t| {
+            t.unit = Some(TreatmentUnit::EachLetter);
+            t.order = Some(1);
+        }).is_err());
+        let starts: Vec<usize> = (0..s3.text.len()).collect();
+        assert_eq!(
+            s3.treatment_parts(TextRange::new(0, 2), &starts),
+            vec![TextRange::new(0, 1), TextRange::new(1, 1)],
+        );
+        let upright = plain_story("A12").upsert_treatment(TextRange::new(0, 2), |t| t.order = Some(1)).unwrap();
+        assert_eq!(
+            upright.treatment_parts(TextRange::new(1, 2), &[0, 1]),
+            vec![TextRange::new(1, 1)],
+        );
 
         let s5 = s2.upsert_treatment(TextRange::new(2, 1), |t| {
             t.offset = Some([Length::em(0.0), Length::em(0.0)]);
@@ -1313,22 +1473,195 @@ mod letter_span_tests {
             t.order = Some(0);
         }).unwrap();
         assert!(s5.spans.is_empty());
+
+        let mut each = plain_story("ABC");
+        each.spans = Box::from([Span {
+            mark: 7,
+            range: TextRange::new(0, 3),
+            body: SpanBody::Treatment(Box::new(TreatmentSpan {
+                unit: Some(TreatmentUnit::EachLetter),
+                opacity: Some(0.5),
+                ..TreatmentSpan::default()
+            })),
+        }]);
+        each.next_mark = Some(8);
+        let with_b = each.upsert_treatment(TextRange::new(1, 1), |t| {
+            t.offset = Some([Length::px(10.0), Length::px(0.0)]);
+        }).unwrap();
+        assert_eq!(with_b.spans.len(), 4);
+        assert_eq!((with_b.spans[0].mark, with_b.spans[0].range), (7, TextRange::new(0, 1)));
+        assert_eq!(with_b.spans[1].range, TextRange::new(1, 1));
+        assert_eq!(with_b.spans[2].range, TextRange::new(1, 1));
+        assert_eq!(with_b.spans[3].range, TextRange::new(2, 1));
+        assert!(with_b.canonical_encode().is_ok());
     }
 
     #[test]
-    fn reset_treatment_splits_enclosing_word_and_keeps_neighbors() {
+    fn reset_treatment_keeps_outer_whole_keeps_advance_and_trims_each_letter() {
         let s0 = plain_story("KRAKOOM!");
         let s1 = s0.upsert_treatment(TextRange::new(0, 5), |t| {
             t.order = Some(1);
             t.transform = Some(TreatmentTransform { scale_inline: 1.1, scale_descent: 1.1, shear: 0.0, turn: 0.1 });
             t.pivot = Some(TreatmentPivot { anchor: PivotAnchor::Center, inline: Length::px(0.0), descent: Length::px(0.0) });
+        }).unwrap()
+        .upsert_treatment(TextRange::new(2, 1), |t| {
+            t.offset = Some([Length::px(10.0), Length::px(0.0)]);
+            t.advance = Some(Length::px(5.0));
         }).unwrap();
+        let outer_mark = s1.spans[0].mark;
+        let inner_mark = s1.spans[1].mark;
         let s2 = s1.reset_treatment(TextRange::new(2, 1)).unwrap();
         assert_eq!(s2.spans.len(), 2);
-        assert_eq!(s2.spans[0].range, TextRange::new(0, 2));
-        assert_eq!(s2.spans[1].range, TextRange::new(3, 2));
-        assert_ne!(s2.spans[0].mark, s2.spans[1].mark);
-        assert!(!s2.has_treatment_in(TextRange::new(2, 1)));
+        assert_eq!((s2.spans[0].mark, s2.spans[0].range), (outer_mark, TextRange::new(0, 5)));
+        let SpanBody::Treatment(kept) = &s2.spans[1].body else { panic!("treatment") };
+        assert_eq!((s2.spans[1].mark, s2.spans[1].range, kept.offset, kept.advance), (inner_mark, TextRange::new(2, 1), None, Some(Length::px(5.0))));
+        assert_eq!(s2.reset_treatment(TextRange::new(2, 1)).unwrap(), s2);
+
+        let mut each = plain_story("ABC");
+        each.spans = Box::from([Span {
+            mark: 7,
+            range: TextRange::new(0, 3),
+            body: SpanBody::Treatment(Box::new(TreatmentSpan {
+                unit: Some(TreatmentUnit::EachLetter),
+                opacity: Some(0.5),
+                ..TreatmentSpan::default()
+            })),
+        }]);
+        each.next_mark = Some(8);
+        let trimmed = each.reset_treatment(TextRange::new(1, 1)).unwrap();
+        assert_eq!(trimmed.spans.len(), 2);
+        assert_eq!((trimmed.spans[0].mark, trimmed.spans[0].range), (7, TextRange::new(0, 1)));
+        assert_eq!(trimmed.spans[1].range, TextRange::new(2, 1));
+        assert_ne!(trimmed.spans[1].mark, 7);
+    }
+
+    #[test]
+    fn step_treatment_order_preserves_siblings_cuts_bare_stretches_and_skips_dissolving_zero() {
+        let starts: Vec<usize> = (0..5).collect();
+        let s = plain_story("ABC")
+            .upsert_treatment(TextRange::new(0, 1), |t| t.order = Some(2)).unwrap()
+            .upsert_treatment(TextRange::new(2, 1), |t| t.order = Some(1)).unwrap();
+        let ab_fwd = s.step_treatment_order(TextRange::new(0, 2), &starts[..3], 1).unwrap();
+        assert_eq!(ab_fwd.treatment_at(TextRange::new(0, 1)).and_then(|t| t.order), Some(3));
+        assert_eq!(ab_fwd.treatment_at(TextRange::new(1, 1)).and_then(|t| t.order), Some(1));
+        assert_eq!(ab_fwd.treatment_at(TextRange::new(2, 1)).and_then(|t| t.order), Some(1));
+        assert!(ab_fwd.treatment_at(TextRange::new(0, 2)).is_none());
+
+        let nested = plain_story("ABC")
+            .upsert_treatment(TextRange::new(0, 2), |t| t.order = Some(1)).unwrap()
+            .upsert_treatment(TextRange::new(0, 1), |t| t.order = Some(3)).unwrap()
+            .upsert_treatment(TextRange::new(2, 1), |t| t.order = Some(2)).unwrap();
+        let back = nested.step_treatment_order(TextRange::new(0, 2), &starts[..3], -1).unwrap();
+        assert_eq!(back.treatment_at(TextRange::new(0, 2)).and_then(|t| t.order), Some(-1));
+        assert_eq!(back.treatment_at(TextRange::new(0, 1)).and_then(|t| t.order), Some(3));
+        let fwd_again = back.step_treatment_order(TextRange::new(0, 2), &starts[..3], 1).unwrap();
+        assert_eq!(fwd_again.treatment_at(TextRange::new(0, 2)).and_then(|t| t.order), Some(1));
+
+        let opaque = plain_story("CAB")
+            .upsert_treatment(TextRange::new(1, 2), |t| t.opacity = Some(0.5)).unwrap()
+            .upsert_treatment(TextRange::new(1, 1), |t| t.order = Some(1)).unwrap();
+        let op_fwd = opaque.step_treatment_order(TextRange::new(1, 2), &starts[..3], 1).unwrap();
+        assert_eq!(op_fwd.treatment_at(TextRange::new(1, 2)).and_then(|t| t.order), Some(1));
+        let op_back = op_fwd.step_treatment_order(TextRange::new(1, 2), &starts[..3], -1).unwrap();
+        assert_eq!(op_back.treatment_at(TextRange::new(1, 2)).and_then(|t| t.order), None);
+        assert_eq!(op_back.treatment_at(TextRange::new(1, 2)).and_then(|t| t.opacity), Some(0.5));
+
+        let bare_cut = plain_story("ABCDE")
+            .upsert_treatment(TextRange::new(0, 3), |t| t.offset = Some([Length::px(0.0), Length::px(-10.0)])).unwrap()
+            .upsert_treatment(TextRange::new(1, 1), |t| t.order = Some(2)).unwrap()
+            .upsert_treatment(TextRange::new(4, 1), |t| t.order = Some(2)).unwrap();
+        let all_fwd = bare_cut.step_treatment_order(TextRange::new(0, 5), &starts, 1).unwrap();
+        assert_eq!(all_fwd.treatment_at(TextRange::new(0, 3)).and_then(|t| t.order), None);
+        assert_eq!(all_fwd.treatment_at(TextRange::new(0, 1)).and_then(|t| t.order), Some(1));
+        assert_eq!(all_fwd.treatment_at(TextRange::new(1, 1)).and_then(|t| t.order), Some(3));
+        assert_eq!(all_fwd.treatment_at(TextRange::new(2, 1)).and_then(|t| t.order), Some(1));
+        assert_eq!(all_fwd.treatment_at(TextRange::new(3, 1)).and_then(|t| t.order), Some(1));
+        assert_eq!(all_fwd.treatment_at(TextRange::new(4, 1)).and_then(|t| t.order), Some(3));
+
+        let contents_only = TreatmentSpan {
+            paints: Some(Arc::new(StepList::new(vec![StepEntry::Contents { unknown: None }]))),
+            ..TreatmentSpan::default()
+        };
+        assert!(!contents_only.is_piece());
+        let with_fill = TreatmentSpan {
+            paints: Some(Arc::new(StepList::new(vec![
+                StepEntry::Contents { unknown: None },
+                StepEntry::Paint(crate::authored::vector::PaintEntry::Fill(crate::authored::vector::Fill {
+                    paint: crate::authored::vector::Paint::color(crate::color::RgbColor::BLACK),
+                    unknown: None,
+                })),
+            ]))),
+            ..TreatmentSpan::default()
+        };
+        assert!(with_fill.is_piece());
+        let contents_group = plain_story("ABC")
+            .upsert_treatment(TextRange::new(0, 2), |t| {
+                t.order = Some(1);
+                t.paints = contents_only.paints.clone();
+            }).unwrap()
+            .upsert_treatment(TextRange::new(0, 1), |t| t.order = Some(2)).unwrap();
+        let contents_back = contents_group.step_treatment_order(TextRange::new(0, 2), &starts[..3], -1).unwrap();
+        assert_eq!(contents_back.treatment_at(TextRange::new(0, 2)).and_then(|t| t.order), Some(-1));
+
+        let mut each5 = plain_story("ABCDE");
+        each5.spans = Box::from([Span {
+            mark: 7,
+            range: TextRange::new(0, 5),
+            body: SpanBody::Treatment(Box::new(TreatmentSpan {
+                unit: Some(TreatmentUnit::EachLetter),
+                opacity: Some(0.5),
+                ..TreatmentSpan::default()
+            })),
+        }]);
+        each5.next_mark = Some(8);
+        let split_each = each5.upsert_treatments(&[TextRange::new(0, 1), TextRange::new(3, 1)], |_, t| {
+            t.offset = Some([Length::px(0.0), Length::px(-5.0)]);
+        }).unwrap();
+        assert!(split_each.spans.iter().any(|sp| sp.range == TextRange::new(0, 1) && sp.mark == 7));
+        assert!(each5.upsert_treatments(&[TextRange::new(0, 2), TextRange::new(1, 2)], |_, t| t.order = Some(1)).is_err());
+
+        let mut each_abc = plain_story("ABC");
+        each_abc.spans = Box::from([Span {
+            mark: 43,
+            range: TextRange::new(0, 3),
+            body: SpanBody::Treatment(Box::new(TreatmentSpan { unit: Some(TreatmentUnit::EachLetter), opacity: Some(0.5), ..TreatmentSpan::default() })),
+        }]);
+        each_abc.next_mark = Some(44);
+        let moved_a = each_abc.upsert_treatment(TextRange::new(0, 1), |t| t.offset = Some([Length::px(0.0), Length::px(10.0)])).unwrap();
+        assert_eq!(moved_a.spans.iter().map(|sp| (sp.range, sp.mark)).collect::<Vec<_>>(), [(TextRange::new(0, 1), 44), (TextRange::new(0, 1), 43), (TextRange::new(1, 2), 45)]);
+
+        let mut each_ab = plain_story("AB");
+        each_ab.spans = Box::from([Span {
+            mark: 43,
+            range: TextRange::new(0, 2),
+            body: SpanBody::Treatment(Box::new(TreatmentSpan { unit: Some(TreatmentUnit::EachLetter), opacity: Some(0.5), ..TreatmentSpan::default() })),
+        }]);
+        each_ab.next_mark = Some(u64::MAX - 3);
+        let batch_ab = each_ab.upsert_treatments(&[TextRange::new(0, 1), TextRange::new(1, 1)], |_, t| {
+            t.offset = Some([Length::px(0.0), Length::px(10.0)]);
+        }).unwrap();
+        assert_eq!(batch_ab.next_mark, Some(u64::MAX));
+        assert!(batch_ab.spans.iter().any(|sp| sp.range == TextRange::new(0, 1) && sp.mark == 43));
+
+        let custom_pivot = TreatmentPivot { anchor: PivotAnchor::Center, inline: Length::px(7.0), descent: Length::px(1.0) };
+        let mut with_pivot = plain_story("A");
+        with_pivot.spans = Box::from([Span {
+            mark: 1,
+            range: TextRange::new(0, 1),
+            body: SpanBody::Treatment(Box::new(TreatmentSpan {
+                opacity: Some(0.5),
+                order: Some(2),
+                pivot: Some(custom_pivot),
+                ..TreatmentSpan::default()
+            })),
+        }]);
+        with_pivot.next_mark = Some(2);
+        let pivot_bytes = with_pivot.canonical_encode().unwrap();
+        let pivot_fwd = with_pivot.step_treatment_order(TextRange::new(0, 1), &[0], 1).unwrap();
+        let pivot_tr = pivot_fwd.treatment_at(TextRange::new(0, 1)).unwrap();
+        assert_eq!((pivot_tr.order, pivot_tr.pivot), (Some(3), Some(custom_pivot)));
+        let pivot_noop = with_pivot.upsert_treatment(TextRange::new(0, 1), |_| {}).unwrap();
+        assert_eq!(pivot_noop.canonical_encode().unwrap(), pivot_bytes);
     }
 
     #[test]
@@ -1417,6 +1750,32 @@ mod letter_span_tests {
         let SpanBody::Treatment(inner) = &with_outer.spans[1].body else { panic!("inner") };
         assert_eq!((outer.unit, outer.order, inner.unit), (None, Some(5), Some(TreatmentUnit::EachLetter)));
         assert!(with_outer.canonical_encode().is_ok());
+
+        let mut tied = plain_story("AB");
+        let reading = SpanBody::Reading(ReadingSpan {
+            pairs: Box::from([ReadingPair { base_len: 2, text: Arc::from("ab") }]),
+            layout: Some(ReadingLayout::Apart),
+            side: Some(ReadingSide::Auto),
+            style: None,
+            overhang: None,
+        });
+        tied.spans = Box::from([
+            Span { mark: 45, range: TextRange::new(0, 2), body: SpanBody::Treatment(Box::new(TreatmentSpan { order: Some(1), ..TreatmentSpan::default() })) },
+            Span { mark: 43, range: TextRange::new(0, 2), body: SpanBody::Treatment(Box::new(TreatmentSpan { unit: Some(TreatmentUnit::EachLetter), opacity: Some(0.5), ..TreatmentSpan::default() })) },
+            Span { mark: 44, range: TextRange::new(0, 2), body: reading.clone() },
+        ]);
+        tied.next_mark = Some(46);
+        let tied_fwd = tied.step_treatment_order(TextRange::new(0, 2), &[0, 1], 1).unwrap();
+        assert_eq!(tied_fwd.spans.iter().map(|sp| sp.mark).collect::<Vec<_>>(), [45, 43, 44]);
+
+        let mut read_then_each = plain_story("AB");
+        read_then_each.spans = Box::from([
+            Span { mark: 44, range: TextRange::new(0, 2), body: reading },
+            Span { mark: 43, range: TextRange::new(0, 2), body: SpanBody::Treatment(Box::new(TreatmentSpan { unit: Some(TreatmentUnit::EachLetter), opacity: Some(0.5), ..TreatmentSpan::default() })) },
+        ]);
+        read_then_each.next_mark = Some(45);
+        let inserted_before_each = read_then_each.upsert_treatment(TextRange::new(0, 2), |t| t.order = Some(1)).unwrap();
+        assert_eq!(inserted_before_each.spans.iter().map(|sp| sp.mark).collect::<Vec<_>>(), [44, 45, 43]);
     }
 
     #[test]

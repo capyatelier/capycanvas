@@ -203,9 +203,9 @@ pub fn resolve_treatment_stack_transform(
                 let e = s.saturating_add(sp.range.len as usize);
                 let matching: Vec<&CellBox> = all_cells
                     .iter()
-                    .filter(|c| c.story_start < e && c.story_end > s)
+                    .filter(|c| c.story_start >= s && c.story_start < e)
                     .collect();
-                let first = matching.first().copied().unwrap_or(cell);
+                let first = matching.iter().copied().min_by_key(|c| c.story_start).unwrap_or(cell);
                 let pf = match anchor {
                     PivotAnchor::BaselineStart => first.basis.origin,
                     PivotAnchor::Center => {
@@ -240,27 +240,38 @@ pub fn enclosing_treatments_for_byte(story: &Story, byte: usize) -> Vec<usize> {
     out
 }
 
-pub fn letter_cell(story: &Story, result: &TextResult, cluster: &ResultCluster) -> Option<CellBox> {
+fn off_tangent(line: &layer_core::authored::text::ResultFragment, c: &ResultCluster) -> bool {
+    let [tx, ty] = line.tangent;
+    (tx * (c.origin[1] - line.origin[1]) - ty * (c.origin[0] - line.origin[0])).abs() > 1e-6
+        || (tx * c.advance[1] - ty * c.advance[0]).abs() > 1e-6
+}
+
+fn make_letter_cell(story: &Story, result: &TextResult, cluster: &ResultCluster, curved: bool) -> Option<CellBox> {
     let base = cluster.source.base;
     if cluster.source.aux.is_some() || base.len == 0 { return None; }
     let line = result.fragments.get(cluster.fragment as usize)?;
     let (story_start, story_end) = (base.start as usize, base.end()? as usize);
     story.text.get(story_start..story_end)?;
-    let inline_len = cluster.advance[0].hypot(cluster.advance[1]);
-    let tangent = if inline_len > 1e-9 { cluster.advance.map(|side| side / inline_len) } else { line.tangent };
+    let len = cluster.advance[0].hypot(cluster.advance[1]);
+    let (tangent, inline_len) = if len <= 1e-9 { (line.tangent, 0.0) }
+        else if curved { (cluster.advance.map(|s| s / len), len) }
+        else { (line.tangent, cluster.advance[0] * line.tangent[0] + cluster.advance[1] * line.tangent[1]) };
     Some(CellBox {
-        story_start,
-        story_end,
-        base_size: story.base_char_style_at(story_start).size.unwrap_or(16.0),
+        story_start, story_end,
+        base_size: story.base_char_style_at(story_start).size.unwrap_or(16.0) * result.fit,
         basis: LocalBasis::from_tangent(cluster.origin, tangent),
-        inline_len,
-        ascent: line.ascent,
-        descent: line.descent,
+        inline_len, ascent: line.ascent, descent: line.descent,
     })
 }
 
-pub fn letter_cells(story: &Story, result: &TextResult) -> Vec<CellBox> {
-    result.clusters.iter().filter_map(|cluster| letter_cell(story, result, cluster)).collect()
+pub fn letter_cells(story: &Story, result: &TextResult) -> Vec<Option<CellBox>> {
+    let mut curved = vec![false; result.fragments.len()];
+    for c in result.clusters.iter().filter(|c| c.source.aux.is_none() && c.source.base.len > 0) {
+        if let Some(line) = result.fragments.get(c.fragment as usize) && !curved[c.fragment as usize] && off_tangent(line, c) {
+            curved[c.fragment as usize] = true;
+        }
+    }
+    result.clusters.iter().map(|c| make_letter_cell(story, result, c, curved.get(c.fragment as usize).copied().unwrap_or(false))).collect()
 }
 
 pub fn letter_drawn(story: &Story, cell: &CellBox, cells: &[CellBox]) -> (Affine64, i64) {
