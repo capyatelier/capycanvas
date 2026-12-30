@@ -3284,12 +3284,14 @@ fn apple_pencil_follows_every_ipad_setting_and_updates_rows() {
     .unwrap();
     let (dt, sq) = pencil_rows(&mut s);
     assert_eq!((dt.action.as_str(), dt.detail.as_str()), ("Switch to Last Tool", "iPad setting"));
-    assert_eq!((sq.action.as_str(), sq.detail.as_str()), ("Essentials", "iPad setting"));
+    assert_eq!((sq.action.as_str(), sq.detail.as_str()), ("Color", "iPad setting"));
     invoke(&mut s, CommandId::Lasso);
     assert!(s.input(UiInput::PencilGesture { gesture: PencilGesture::DoubleTap, position: None }).unwrap().handled);
     assert!(painting_with(&s, pen));
     assert!(s.input(UiInput::PencilGesture { gesture: PencilGesture::Squeeze, position: None }).unwrap().handled);
-    assert_eq!(s.state.customization.quick_menu.as_ref().unwrap().columns[0][0], Panel::Color);
+    let drawer = s.state.customization.quick_menu.as_ref().unwrap();
+    assert_eq!(drawer.quick_menu.as_ref().unwrap().menu, COLOR_QUICK_MENU_ID);
+    assert_eq!(drawer.columns[0][0], Panel::Color);
     s.dispatch(UiAction::QuickMenu { action: QuickMenuAction::Close }).unwrap();
 
     s.input(UiInput::PencilSettings {
@@ -3322,21 +3324,24 @@ fn apple_pencil_follows_every_ipad_setting_and_updates_rows() {
 #[test]
 fn apple_pencil_handles_missing_tab_deleted_essentials_and_no_quick_menus() {
     let mut s = ipad_session(PencilPreferredAction::ShowColorPalette, PencilPreferredAction::ShowToolPalette);
-    s.dispatch(UiAction::QuickMenu { action: QuickMenuAction::RemoveTab { menu: STARTER_QUICK_MENU_ID, panel: Panel::Color } }).unwrap();
-    s.dispatch(UiAction::QuickMenu { action: QuickMenuAction::CreateMenu { tab: QuickMenuNewTab::Panel { panel: Panel::Layers } } }).unwrap();
-    let second_id = s.state.settings.effective_quick_menus(&s.state.localization).last().unwrap().id;
-    s.dispatch(UiAction::QuickMenu { action: QuickMenuAction::AddTab { menu: second_id, tab: QuickMenuNewTab::Panel { panel: Panel::Color } } }).unwrap();
 
     let (dt, sq) = pencil_rows(&mut s);
-    assert_eq!((dt.action.as_str(), dt.detail.as_str()), ("Layers", "iPad setting"));
+    assert_eq!((dt.action.as_str(), dt.detail.as_str()), ("Color", "iPad setting"));
     assert_eq!((sq.action.as_str(), sq.detail.as_str()), ("Essentials", "iPad setting"));
     s.input(UiInput::PencilGesture { gesture: PencilGesture::DoubleTap, position: None }).unwrap();
     let drawer = s.state.customization.quick_menu.as_ref().unwrap();
-    assert_eq!(drawer.quick_menu.as_ref().unwrap().menu, second_id);
+    assert_eq!(drawer.quick_menu.as_ref().unwrap().menu, COLOR_QUICK_MENU_ID);
     assert_eq!(drawer.columns[0][0], Panel::Color);
     s.dispatch(UiAction::QuickMenu { action: QuickMenuAction::Close }).unwrap();
 
-    s.dispatch(UiAction::QuickMenu { action: QuickMenuAction::RemoveTab { menu: second_id, panel: Panel::Color } }).unwrap();
+    s.dispatch(UiAction::QuickMenu { action: QuickMenuAction::DeleteMenu { menu: COLOR_QUICK_MENU_ID } }).unwrap();
+    s.input(UiInput::PencilGesture { gesture: PencilGesture::DoubleTap, position: None }).unwrap();
+    let drawer = s.state.customization.quick_menu.as_ref().unwrap();
+    assert_eq!(drawer.quick_menu.as_ref().unwrap().menu, STARTER_QUICK_MENU_ID);
+    assert_eq!(drawer.columns[0][0], Panel::Color);
+    s.dispatch(UiAction::QuickMenu { action: QuickMenuAction::Close }).unwrap();
+
+    s.dispatch(UiAction::QuickMenu { action: QuickMenuAction::RemoveTab { menu: STARTER_QUICK_MENU_ID, panel: Panel::Color } }).unwrap();
     let (dt, _) = pencil_rows(&mut s);
     assert_eq!((dt.action.as_str(), dt.detail.as_str()), ("Essentials", "iPad setting"));
     s.input(UiInput::PencilGesture { gesture: PencilGesture::DoubleTap, position: None }).unwrap();
@@ -3347,10 +3352,10 @@ fn apple_pencil_handles_missing_tab_deleted_essentials_and_no_quick_menus() {
     let (dt, sq) = pencil_rows(&mut s);
     assert_eq!((dt.action.as_str(), sq.action.as_str()), ("Layers", "Layers"));
     s.input(UiInput::PencilGesture { gesture: PencilGesture::Squeeze, position: None }).unwrap();
-    assert_eq!(s.state.customization.quick_menu.as_ref().unwrap().quick_menu.as_ref().unwrap().menu, second_id);
+    assert_eq!(s.state.customization.quick_menu.as_ref().unwrap().quick_menu.as_ref().unwrap().menu, LAYERS_QUICK_MENU_ID);
     s.dispatch(UiAction::QuickMenu { action: QuickMenuAction::Close }).unwrap();
 
-    s.dispatch(UiAction::QuickMenu { action: QuickMenuAction::DeleteMenu { menu: second_id } }).unwrap();
+    s.dispatch(UiAction::QuickMenu { action: QuickMenuAction::DeleteMenu { menu: LAYERS_QUICK_MENU_ID } }).unwrap();
     let (dt, sq) = pencil_rows(&mut s);
     assert_eq!((dt.action.as_str(), dt.detail.as_str()), ("Nothing", "iPad setting"));
     assert_eq!((sq.action.as_str(), sq.detail.as_str()), ("Nothing", "iPad setting"));
@@ -3427,6 +3432,7 @@ fn apple_pencil_off_and_system_shortcut_win_over_saved_capy_choices() {
 #[test]
 fn apple_pencil_menu_toggle_tab_switch_in_place_last_tab_and_origins() {
     let mut s = ipad_session(PencilPreferredAction::ShowColorPalette, PencilPreferredAction::ShowToolPalette);
+    s.dispatch(UiAction::QuickMenu { action: QuickMenuAction::DeleteMenu { menu: COLOR_QUICK_MENU_ID } }).unwrap();
     let tools_panel = Panel::QuickMenuToolbar(STARTER_TOOLS_TOOLBAR_ID);
     let tools_key = QuickMenuTabKey::Toolbar { id: STARTER_TOOLS_TOOLBAR_ID };
     let palettes_key = QuickMenuTabKey::Panel { panel: Panel::Palettes };
@@ -3535,9 +3541,6 @@ fn apple_pencil_opener_removal_goes_to_nothing_and_undo_restores_it() {
 #[test]
 fn apple_pencil_and_finger_tap_shared_picker_lists_ipad_setting_nothing_menus_and_actions() {
     let mut s = ipad_session(PencilPreferredAction::SwitchEraser, PencilPreferredAction::ShowToolPalette);
-    s.dispatch(UiAction::QuickMenu { action: QuickMenuAction::CreateMenu { tab: QuickMenuNewTab::Panel { panel: Panel::Layers } } }).unwrap();
-    let layers_id = s.state.settings.effective_quick_menus(&s.state.localization).last().unwrap().id;
-
     s.dispatch(UiAction::OpenSettings { page: SettingsPage::Input }).unwrap();
     s.dispatch(UiAction::Preferences { action: PreferenceAction::OpenActionPicker { trigger: PENCIL_SQUEEZE_TRIGGER.into() } }).unwrap();
     let picker = s.preferences().unwrap().shortcut_page.picker.unwrap();
@@ -3546,7 +3549,7 @@ fn apple_pencil_and_finger_tap_shared_picker_lists_ipad_setting_nothing_menus_an
         [(PENCIL_IPAD_SETTING_ACTION, "iPad setting", true), ("", "Nothing", false)]
     );
     assert_eq!(picker.sections[0].title, "Quick Menus");
-    assert_eq!(picker.sections[0].actions.iter().map(|a| a.label.as_str()).collect::<Vec<_>>(), ["Essentials", "Layers"]);
+    assert_eq!(picker.sections[0].actions.iter().map(|a| a.label.as_str()).collect::<Vec<_>>(), ["Essentials", "Color", "Layers"]);
 
     s.dispatch(UiAction::Preferences { action: PreferenceAction::SearchActionPicker { query: "Layers".into() } }).unwrap();
     let filtered = s.preferences().unwrap().shortcut_page.picker.unwrap();
@@ -3555,11 +3558,11 @@ fn apple_pencil_and_finger_tap_shared_picker_lists_ipad_setting_nothing_menus_an
     assert_eq!(filtered.sections[0].actions.len(), 1);
     assert_eq!(filtered.sections[0].actions[0].label, "Layers");
 
-    s.dispatch(UiAction::Preferences { action: PreferenceAction::ChooseAction { id: crate::quick_menu_action_id(layers_id) } }).unwrap();
+    s.dispatch(UiAction::Preferences { action: PreferenceAction::ChooseAction { id: crate::quick_menu_action_id(LAYERS_QUICK_MENU_ID) } }).unwrap();
     s.dispatch(UiAction::Preferences { action: PreferenceAction::OpenActionPicker { trigger: PENCIL_SQUEEZE_TRIGGER.into() } }).unwrap();
     let picked_menu = s.preferences().unwrap().shortcut_page.picker.unwrap();
     assert!(picked_menu.leading.iter().all(|a| !a.selected) && picked_menu.modified);
-    assert!(picked_menu.sections[0].actions.iter().any(|a| a.id == crate::quick_menu_action_id(layers_id) && a.selected));
+    assert!(picked_menu.sections[0].actions.iter().any(|a| a.id == crate::quick_menu_action_id(LAYERS_QUICK_MENU_ID) && a.selected));
 
     s.dispatch(UiAction::Preferences { action: PreferenceAction::ChooseAction { id: crate::quick_menu_action_id(STARTER_QUICK_MENU_ID) } }).unwrap();
     assert_eq!(s.state.settings.quick_menu_for_gesture(PENCIL_SQUEEZE_TRIGGER, Platform::Ios, &s.state.localization), Some(STARTER_QUICK_MENU_ID));
@@ -3581,8 +3584,8 @@ fn apple_pencil_and_finger_tap_shared_picker_lists_ipad_setting_nothing_menus_an
     let tap_picker = s.preferences().unwrap().shortcut_page.picker.unwrap();
     assert_eq!(tap_picker.leading.iter().map(|a| a.id.as_str()).collect::<Vec<_>>(), [""]);
     assert_eq!(tap_picker.sections[0].title, "Quick Menus");
-    s.dispatch(UiAction::Preferences { action: PreferenceAction::ChooseAction { id: crate::quick_menu_action_id(layers_id) } }).unwrap();
-    assert_eq!(s.state.settings.quick_menu_for_gesture("touch.tap.2", Platform::Ios, &s.state.localization), Some(layers_id));
+    s.dispatch(UiAction::Preferences { action: PreferenceAction::ChooseAction { id: crate::quick_menu_action_id(LAYERS_QUICK_MENU_ID) } }).unwrap();
+    assert_eq!(s.state.settings.quick_menu_for_gesture("touch.tap.2", Platform::Ios, &s.state.localization), Some(LAYERS_QUICK_MENU_ID));
     s.dispatch(UiAction::Preferences { action: PreferenceAction::ResetTrigger { trigger: "touch.tap.2".into() } }).unwrap();
     assert_eq!(s.state.settings.quick_menu_for_gesture("touch.tap.2", Platform::Ios, &s.state.localization), None);
     assert_eq!(s.state.settings.gesture_binding("touch.tap.2"), CommandId::Undo.shortcut_id());

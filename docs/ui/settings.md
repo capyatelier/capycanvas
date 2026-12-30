@@ -333,8 +333,10 @@ the Quick Menus page manages each quick menu's tabs and openers (keys,
 right-click, pen buttons, finger taps and Apple Pencil gestures). By default a
 two-finger tap undoes, a three-finger tap redoes, and Pen button 1 samples color
 while held, while the starter quick menu (**Essentials**) opens with Y,
-right-click (except in Clip Studio Paint Style) and Pen button 2. Four-finger
-taps and Pen button 3 on Linux do nothing until chosen. An unbound pen button
+right-click (except in Clip Studio Paint Style) and Pen button 2. Two more quick
+menus hold one panel each: **Color** opens with Shift+C (except in GIMP Style)
+and **Layers** with Shift+L. Four-finger taps and Pen button 3 on Linux do
+nothing until chosen. An unbound pen button
 stays with the tablet driver and the host's previous behavior. Tap and Apple
 Pencil overrides are stored under `gestures`, keyed by trigger ID. An empty
 value turns off a default (or, for Apple Pencil, chooses Nothing instead of
@@ -347,8 +349,8 @@ an **Apple Pencil** group (in place of Pen buttons) with **Double-tap** and
 with Apple Pencil** cards and leaves out the pen side-button note and drawing.
 With no override in `gestures` or `quick_menus`, both gestures follow iPad
 Settings (Switch to Eraser, Switch to Last Tool, Show Tool Palette on the first
-quick menu's last tab, Show Color Palette on the first menu with a Color tab,
-Show Ink Attributes on the first menu with a Tool Set tab; Off and a system
+quick menu's last tab, Show Color Palette on the menu whose Color tab comes
+earliest, Show Ink Attributes likewise for Tool Set; Off and a system
 shortcut win over any choice saved in Capy and run nothing). Both gestures are
 one-shot and open the shared finger-tap picker, which lists **iPad setting**
 (for Apple Pencil), **Nothing**, **Quick Menus** and the actions. A gesture

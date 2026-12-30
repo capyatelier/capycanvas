@@ -544,7 +544,7 @@ mod tests {
                 assert!(m.hit(D::QuickMenuPickerGroup(0), FormTarget::Option(0)).is_some());
                 let back: Vec<_> = m.host.key_event(&escape_key(), m.t + 50).into_ui_actions().collect();
                 m.sync(back);
-                assert!(m.session.preferences().unwrap().quick_menus.menus.is_empty(), "backing out of picker creates nothing");
+                assert_eq!(m.session.preferences().unwrap().quick_menus.menus.len(), 2, "backing out of picker creates nothing");
 
                 let open_picker = m.click(D::QuickMenuNew, FormTarget::Activate);
                 m.sync(open_picker);
@@ -557,7 +557,7 @@ mod tests {
                 assert!(m.hit(D::QuickMenuTabs, FormTarget::Toggle(0)).is_none(), "single tab omits remove button");
 
                 m.sync([preference(PreferenceAction::CloseQuickMenu)]);
-                for _ in 1..layer_ui::MAX_QUICK_MENUS {
+                for _ in 3..layer_ui::MAX_QUICK_MENUS {
                     m.session.dispatch(quick_menu(QuickMenuAction::CreateMenu {
                         tab: layer_ui::QuickMenuNewTab::Panel { panel: layer_ui::Panel::Layers },
                     })).unwrap();
@@ -595,7 +595,7 @@ mod tests {
     #[test]
     fn quick_menu_list_pictures_layout_a11y_scroll_and_german() {
         use ctk_scene::DrawCmd;
-        use layer_ui::{Localizer, Panel, QuickMenuNewTab, UiLanguage};
+        use layer_ui::{COLOR_QUICK_MENU_ID, LAYERS_QUICK_MENU_ID, Localizer, Panel, QuickMenuNewTab, UiLanguage};
 
         let in_box = |b: ctk_scene::Rect, row: ctk_scene::Rect| {
             b.x >= row.x - 1.0 && b.max_x() <= row.max_x() + 1.0 && b.y >= row.y - 1.0 && b.max_y() <= row.max_y() + 1.0
@@ -612,6 +612,7 @@ mod tests {
         for (platform, viewport) in [(Platform::Gtk, [1400.0, 900.0]), (Platform::Android, [390.0, 844.0])] {
             for dark in [false, true] {
                 let mut m = Mounted::open(platform, viewport, dark);
+                m.sync([COLOR_QUICK_MENU_ID, LAYERS_QUICK_MENU_ID].map(|menu| quick_menu(QuickMenuAction::DeleteMenu { menu })));
                 let row0 = m.hit(D::QuickMenuList, FormTarget::Option(0)).expect("lone starter row");
                 let built = m.host.build_scene(viewport, 1.0, Some(dark), m.t + 1);
                 assert!(has_polyline(&built, row0), "lone menu paints paper brush strokes");
@@ -639,9 +640,7 @@ mod tests {
         }
 
         let mut m = Mounted::open(Platform::Gtk, [1400.0, 900.0], false);
-        for tab in [QuickMenuNewTab::Panel { panel: Panel::Color }, QuickMenuNewTab::Panel { panel: Panel::Layers }, QuickMenuNewTab::NewToolbar] {
-            m.session.dispatch(quick_menu(QuickMenuAction::CreateMenu { tab })).unwrap();
-        }
+        m.session.dispatch(quick_menu(QuickMenuAction::CreateMenu { tab: QuickMenuNewTab::NewToolbar })).unwrap();
         m.sync([preference(PreferenceAction::CloseQuickMenu)]);
         let built = m.host.build_scene([1400.0, 900.0], 1.0, Some(false), m.t + 1);
         let strip_fill = layer_ui_kit::CapyTheme::light_default().palette.tabbar_opaque.0;
@@ -669,7 +668,7 @@ mod tests {
         de.session.dispatch(quick_menu(QuickMenuAction::AddTab { menu: new_id, tab: QuickMenuNewTab::Panel { panel: Panel::ToolSettings } })).unwrap();
         de.sync([preference(PreferenceAction::CloseQuickMenu)]);
         let built_de = de.host.build_scene([390.0, 844.0], 1.0, Some(false), de.t + 1);
-        for index in 0..2 {
+        for index in [0, 3] {
             let row = de.hit(D::QuickMenuList, FormTarget::Option(index)).unwrap();
             for (run, rect) in built_de.scene.text_runs_in_view() {
                 if rect.y >= row.y - 1.0 && rect.y < row.max_y() {

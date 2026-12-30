@@ -231,8 +231,9 @@ pub(crate) fn resolve_pencil_gesture(
         let found = match panel {
             Some(panel) => menus
                 .iter()
-                .find(|m| m.tab_for_panel(panel).is_some())
-                .map(|m| (m, Some(QuickMenuTabKey::Panel { panel })))
+                .filter_map(|m| m.tabs.iter().position(|t| t.panel() == panel).map(|at| (at, m)))
+                .min_by_key(|(at, _)| *at)
+                .map(|(_, m)| (m, Some(QuickMenuTabKey::Panel { panel })))
                 .or_else(|| menus.first().map(|m| (m, None))),
             None => menus
                 .iter()

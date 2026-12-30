@@ -6,6 +6,8 @@ use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
 
 pub const STARTER_QUICK_MENU_ID: u32 = 1;
+pub const COLOR_QUICK_MENU_ID: u32 = 0x4000_0001;
+pub const LAYERS_QUICK_MENU_ID: u32 = 0x4000_0002;
 pub const STARTER_QUICK_MENU_TOOLBAR_ID: u32 = 1;
 pub const STARTER_TOOLS_TOOLBAR_ID: u32 = 2;
 pub const QUICK_MENU_ACTION_PREFIX: &str = "quick_menu.";
@@ -369,7 +371,7 @@ impl QuickMenu {
         self.tabs.iter_mut().find(|t| t.panel() == panel)
     }
 
-    pub fn matches_starter_tabs(&self, reference: &QuickMenu) -> bool {
+    pub fn same_tabs(&self, reference: &QuickMenu) -> bool {
         self.tabs.len() == reference.tabs.len()
             && self.tabs.iter().zip(&reference.tabs).all(|(a, b)| {
                 a.size == b.size
@@ -384,12 +386,10 @@ impl QuickMenu {
             })
     }
 
-    pub fn is_unmodified_starter(&self) -> bool {
-        if self.id != STARTER_QUICK_MENU_ID || self.openers.is_some() {
-            return false;
-        }
-        let reference = starter_quick_menu(&Localizer::shared(UiLanguage::English));
-        self.matches_starter_tabs(&reference)
+    pub fn is_unmodified_default(&self, reference: &QuickMenu) -> bool {
+        self.id == reference.id
+            && self.openers.is_none()
+            && self.same_tabs(reference)
             && self.tabs.iter().zip(&reference.tabs).all(|(a, b)| match (&a.content, &b.content) {
                 (
                     QuickMenuTabContent::Toolbar { id: ia, .. },
@@ -416,6 +416,15 @@ impl QuickMenu {
     }
 }
 
+pub fn default_quick_menus(l: &Localizer) -> Vec<QuickMenu> {
+    let single = |id, panel| QuickMenu {
+        id,
+        tabs: vec![QuickMenuTab { content: QuickMenuTabContent::Panel { panel }, size: None }],
+        openers: None,
+    };
+    vec![starter_quick_menu(l), single(COLOR_QUICK_MENU_ID, Panel::Color), single(LAYERS_QUICK_MENU_ID, Panel::Layers)]
+}
+
 pub fn starter_quick_menu(l: &Localizer) -> QuickMenu {
     use layer_core::DefaultBrushPreset as P;
     let numbered = |controls: Vec<ToolbarControl>| -> Vec<ToolbarTile> {
@@ -429,8 +438,8 @@ pub fn starter_quick_menu(l: &Localizer) -> QuickMenu {
         ToolbarControl::Command { command: CommandId::Eraser },
         ToolbarControl::Command { command: CommandId::NewSymmetryRuler },
         ToolbarControl::Command { command: CommandId::AddLayer },
-        ToolbarControl::Color,
-        ToolbarControl::Panel { panel: Panel::Brushes },
+        ToolbarControl::Panel { panel: Panel::Layers },
+        ToolbarControl::Command { command: CommandId::ScaleRotate },
     ]);
     let tools_tiles = numbered(
         crate::layout::PAINT_TOOLS_CONTROLS
@@ -942,7 +951,7 @@ impl Settings {
     pub fn effective_quick_menus(&self, l: &Localizer) -> std::borrow::Cow<'_, [QuickMenu]> {
         match &self.quick_menus {
             Some(menus) => std::borrow::Cow::Borrowed(menus.as_slice()),
-            None => std::borrow::Cow::Owned(vec![starter_quick_menu(l)]),
+            None => std::borrow::Cow::Owned(default_quick_menus(l)),
         }
     }
 
@@ -954,7 +963,7 @@ impl Settings {
     }
 
     pub(crate) fn ensure_quick_menus_materialized(&mut self, l: &Localizer) -> &mut Vec<QuickMenu> {
-        self.quick_menus.get_or_insert_with(|| vec![starter_quick_menu(l)])
+        self.quick_menus.get_or_insert_with(|| default_quick_menus(l))
     }
 
     pub(crate) fn edit_quick_menu_openers(
@@ -1021,7 +1030,7 @@ impl Settings {
             return menus.len() < MAX_QUICK_MENUS;
         };
         let reference = starter_quick_menu(l);
-        !current.matches_starter_tabs(&reference)
+        !current.same_tabs(&reference)
             || self.quick_menu_openers(current, platform) != self.quick_menu_openers(&reference, platform)
     }
 
@@ -1573,10 +1582,12 @@ impl Settings {
     }
 
     pub fn quick_menu_default_keys(&self, menu_id: u32, _platform: Platform) -> Vec<KeyChord> {
-        if menu_id == STARTER_QUICK_MENU_ID {
-            vec![KeyChord::new("y", Modifiers::default())]
-        } else {
-            Vec::new()
+        let shift = Modifiers { shift: true, ..Modifiers::default() };
+        match menu_id {
+            STARTER_QUICK_MENU_ID => vec![KeyChord::new("y", Modifiers::default())],
+            COLOR_QUICK_MENU_ID => vec![KeyChord::new("c", shift)],
+            LAYERS_QUICK_MENU_ID => vec![KeyChord::new("l", shift)],
+            _ => Vec::new(),
         }
     }
 
@@ -1584,14 +1595,15 @@ impl Settings {
         if let Some(openers) = &menu.openers {
             return openers.clone();
         }
+        let mut defaults: Vec<_> = self
+            .quick_menu_default_keys(menu.id, platform)
+            .into_iter()
+            .filter(|chord| !self.key_claimed_by_non_menu(chord, platform))
+            .map(|chord| QuickMenuOpener::Key { chord })
+            .filter(|key| !self.explicit_opener_claimed_elsewhere(menu.id, key))
+            .collect();
         if menu.id != STARTER_QUICK_MENU_ID {
-            return Vec::new();
-        }
-        let mut defaults = Vec::with_capacity(3);
-        let y_chord = KeyChord::new("y", Modifiers::default());
-        let y = QuickMenuOpener::Key { chord: y_chord.clone() };
-        if !self.key_claimed_by_non_menu(&y_chord, platform) && !self.explicit_opener_claimed_elsewhere(menu.id, &y) {
-            defaults.push(y);
+            return defaults;
         }
         if !self.explicit_opener_claimed_elsewhere(menu.id, &QuickMenuOpener::RightClick) {
             defaults.push(QuickMenuOpener::RightClick);

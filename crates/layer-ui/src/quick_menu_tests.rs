@@ -20,8 +20,8 @@ fn quick_menu_starter_has_five_tabs_nine_tiles_and_paint_tools_without_color_or_
                 ToolbarControl::Command { command: CommandId::Eraser },
                 ToolbarControl::Command { command: CommandId::NewSymmetryRuler },
                 ToolbarControl::Command { command: CommandId::AddLayer },
-                ToolbarControl::Color,
-                ToolbarControl::Panel { panel: Panel::Brushes },
+                ToolbarControl::Panel { panel: Panel::Layers },
+                ToolbarControl::Command { command: CommandId::ScaleRotate },
             ]);
         }
         other => panic!("expected toolbar tab, got {other:?}"),
@@ -42,6 +42,52 @@ fn quick_menu_starter_has_five_tabs_nine_tiles_and_paint_tools_without_color_or_
     }
     assert_eq!(starter.tabs[3].panel(), Panel::Color);
     assert_eq!(starter.tabs[4].panel(), Panel::Palettes);
+}
+
+#[test]
+fn color_and_layers_menus_open_on_their_own_keys_and_yield_them() {
+    let english = Localizer::shared(UiLanguage::English);
+    let shift = |key: &str| KeyChord::new(key, Modifiers { shift: true, ..Modifiers::default() });
+    let opens = |settings: &Settings, key: &str| settings.quick_menu_for_key(&shift(key), Platform::Gtk, &english);
+    for keymap in crate::keymaps::KEYMAP_PRESETS {
+        let mut settings = Settings::default();
+        crate::keymaps::select(&mut settings, keymap.id).unwrap();
+        assert_eq!(opens(&settings, "c"), (keymap.id != "gimp").then_some(COLOR_QUICK_MENU_ID), "{}", keymap.id);
+        assert_eq!(opens(&settings, "l"), Some(LAYERS_QUICK_MENU_ID), "{}", keymap.id);
+    }
+
+    let mut settings = Settings::default();
+    settings.shortcuts.insert(CommandId::MergeDown.shortcut_id(), vec![shift("l")]);
+    assert_eq!(opens(&settings, "l"), None);
+    let menu = settings.effective_quick_menus(&english).iter().find(|m| m.id == LAYERS_QUICK_MENU_ID).unwrap().clone();
+    assert!(settings.quick_menu_openers(&menu, Platform::Gtk).is_empty());
+
+    let mut s = session(Platform::Gtk);
+    s.dispatch(UiAction::QuickMenu {
+        action: QuickMenuAction::Open { menu: LAYERS_QUICK_MENU_ID, tab: None, origin: Some([500.0, 400.0]) },
+    })
+    .unwrap();
+    assert_eq!(s.state.customization.quick_menu.as_ref().unwrap().columns, [vec![Panel::Layers]]);
+    s.dispatch(UiAction::QuickMenu { action: QuickMenuAction::DeleteMenu { menu: LAYERS_QUICK_MENU_ID } }).unwrap();
+    assert_eq!(opens(&s.state.settings, "l"), None);
+    assert_eq!(opens(&s.state.settings, "c"), Some(COLOR_QUICK_MENU_ID));
+}
+
+#[test]
+fn saved_quick_menus_gain_neither_new_menus_nor_new_keys() {
+    let english = Localizer::shared(UiLanguage::English);
+    let mut saved = starter_quick_menu(&english);
+    saved.openers = None;
+    let own = QuickMenu {
+        id: 2,
+        tabs: vec![QuickMenuTab { content: QuickMenuTabContent::Panel { panel: Panel::Color }, size: None }],
+        openers: Some(Vec::new()),
+    };
+    let settings = Settings { quick_menus: Some(vec![saved, own]), ..Settings::default() };
+    assert_eq!(settings.effective_quick_menus(&english).iter().map(|m| m.id).collect::<Vec<_>>(), [STARTER_QUICK_MENU_ID, 2]);
+    assert!(settings.quick_menu_default_keys(2, Platform::Gtk).is_empty());
+    let shift_c = KeyChord::new("c", Modifiers { shift: true, ..Modifiers::default() });
+    assert_eq!(settings.quick_menu_for_key(&shift_c, Platform::Gtk, &english), None);
 }
 
 #[test]
@@ -187,8 +233,8 @@ fn quick_menu_list_rows_describe_tabs_real_columns_previews_and_accessible_label
                 QuickMenuPreviewTileKind::Icon { icon: "eraser" },
                 QuickMenuPreviewTileKind::Icon { icon: "ruler-symmetry" },
                 QuickMenuPreviewTileKind::Icon { icon: "add-layer" },
-                QuickMenuPreviewTileKind::Color,
-                QuickMenuPreviewTileKind::Icon { icon: "tool-set" },
+                QuickMenuPreviewTileKind::Icon { icon: "layers" },
+                QuickMenuPreviewTileKind::Icon { icon: "transform" },
             ]);
             assert!((tiles[0].bounds.y - tiles[2].bounds.y).abs() < 0.5, "row 0 has 3 tiles");
             assert!(tiles[3].bounds.y > tiles[0].bounds.y + tiles[0].bounds.height);
@@ -212,14 +258,14 @@ fn quick_menu_list_rows_describe_tabs_real_columns_previews_and_accessible_label
         "Essentials, Tool Set, Tools, Color, Palettes. Opens with Y, Right button, Pen button 2"
     );
 
-    for tab in [QuickMenuNewTab::Panel { panel: Panel::Color }, QuickMenuNewTab::Panel { panel: Panel::Layers }, QuickMenuNewTab::NewToolbar] {
-        s.dispatch(UiAction::QuickMenu { action: QuickMenuAction::CreateMenu { tab } }).unwrap();
-    }
+    s.dispatch(UiAction::QuickMenu { action: QuickMenuAction::CreateMenu { tab: QuickMenuNewTab::NewToolbar } }).unwrap();
     s.dispatch(UiAction::Preferences { action: PreferenceAction::CloseQuickMenu }).unwrap();
     let rows = s.preferences().unwrap().quick_menus.menus;
     assert_eq!(rows.len(), 4);
     assert_eq!(rows[1].tabs[0].preview, QuickMenuTabPreview::Panel { panel: Panel::Color });
+    assert_eq!(rows[1].openers, ["Shift+C"]);
     assert_eq!(rows[2].tabs[0].preview, QuickMenuTabPreview::Panel { panel: Panel::Layers });
+    assert_eq!(rows[2].openers, ["Shift+L"]);
     assert_eq!(rows[3].tabs[0].preview, QuickMenuTabPreview::Toolbar { width: 0.0, height: 0.0, tiles: vec![] });
     assert!(rows[3].openers.is_empty());
     assert_eq!(rows[3].accessible_label(&view.quick_menus.copy.opens_with, &view.quick_menus.copy.not_set), "New Toolbar. Not set");
@@ -232,7 +278,7 @@ fn quick_menu_settings_decode_leniently_and_keep_1_0_15_compat() {
     let raw_1015 = std::fs::read_to_string(released).unwrap();
     let restored = Settings::restore(&raw_1015);
     assert!(restored.quick_menus.is_none());
-    assert_eq!(restored.effective_quick_menus(&english).len(), 1);
+    assert_eq!(restored.effective_quick_menus(&english).as_ref(), default_quick_menus(&english));
 
     let empty = Settings::restore(r#"{"version":1,"quick_menus":[]}"#);
     assert_eq!(empty.quick_menus.as_deref(), Some(&[][..]));
@@ -328,7 +374,7 @@ fn quick_menu_unified_lookup_and_keymap_import_patch() {
     assert!(!preview.removed.is_empty() || !preview.changed.is_empty());
     preference(&mut import_s, PreferenceAction::ConfirmKeymapImport);
     assert_eq!(import_s.state.settings.theme, Some(Theme::Dark));
-    assert_eq!(import_s.state.settings.effective_quick_menus(&english).len(), 2);
+    assert_eq!(import_s.state.settings.effective_quick_menus(&english).len(), 4);
     assert_eq!(import_s.state.settings.quick_menu_for_key(&y, Platform::Gtk, &english), None);
     assert_eq!(import_s.state.settings.quick_menu_for_gesture("pen.button.secondary", Platform::Gtk, &english), None);
 }
@@ -867,10 +913,10 @@ fn quick_menu_hold_to_peek_repeats_child_drawer_and_escape_order() {
     s.dispatch(UiAction::QuickMenu { action: QuickMenuAction::ReleaseHold { source: QuickMenuHoldSource::Key { key: "y".into() }, pick: None, moved: false, held_long: false } }).unwrap();
     assert!(s.state.customization.quick_menu.is_some(), "short tap without move stays open");
 
-    let color_tile = s.state.workspace.layout.panel(Panel::QuickMenuToolbar(1)).unwrap().tiles().iter().find(|t| t.control == ToolbarControl::Color).unwrap().id;
-    s.dispatch(UiAction::ActivateTile { panel: Panel::QuickMenuToolbar(1), tile: color_tile }).unwrap();
-    assert!(s.state.customization.quick_menu.is_some(), "Color tile keeps quick menu open");
-    assert!(s.state.customization.drawer.is_some(), "Color tile opens child drawer");
+    let layers_tile = s.state.workspace.layout.panel(Panel::QuickMenuToolbar(1)).unwrap().tiles().iter().find(|t| t.control == ToolbarControl::Panel { panel: Panel::Layers }).unwrap().id;
+    s.dispatch(UiAction::ActivateTile { panel: Panel::QuickMenuToolbar(1), tile: layers_tile }).unwrap();
+    assert!(s.state.customization.quick_menu.is_some(), "Layers tile keeps quick menu open");
+    assert!(s.state.customization.drawer.is_some(), "Layers tile opens child drawer");
 
     key(&mut s, "Escape", true, false, false);
     assert!(s.state.customization.drawer.is_none(), "first Escape closes child drawer");
@@ -1137,7 +1183,7 @@ fn quick_menu_preferences_page_search_window_menu_and_edit_tools() {
     invoke(&mut s, CommandId::QuickMenus);
     let view = s.preferences().unwrap();
     assert_eq!(view.page, SettingsPage::QuickMenus);
-    assert_eq!(view.quick_menus.menus.len(), 1);
+    assert_eq!(view.quick_menus.menus.len(), 3);
     assert!(!view.quick_menus.can_restore_starter);
     assert!(view.quick_menus.detail.is_none());
     assert!(view.quick_menus.menus[0].tabs.iter().any(|tab| tab.title == "Palettes"));
@@ -1451,7 +1497,8 @@ fn quick_menu_ids_drop_high_values_and_allocate_below_group_bit() {
             control: ToolbarControl::Command { command: CommandId::Eraser },
         },
     }).unwrap();
-    let QuickMenuTabContent::Toolbar { tiles, .. } = &s.state.settings.effective_quick_menus(&english)[1].tabs[0].content else {
+    let menus = s.state.settings.effective_quick_menus(&english);
+    let QuickMenuTabContent::Toolbar { tiles, .. } = &menus.last().unwrap().tabs[0].content else {
         panic!("expected toolbar");
     };
     assert_eq!(tiles.len(), 2);
@@ -1909,7 +1956,7 @@ fn quick_menu_preferences_icons_remove_label_close_path_and_subpage_reconcile() 
             tab: QuickMenuNewTab::Panel { panel: Panel::Layers },
         },
     }).unwrap();
-    let second_id = s.state.settings.effective_quick_menus(&english)[1].id;
+    let second_id = s.state.settings.effective_quick_menus(&english).last().unwrap().id;
     s.dispatch(UiAction::OpenSettings { page: SettingsPage::QuickMenus }).unwrap();
     s.dispatch(UiAction::Preferences {
         action: PreferenceAction::EditQuickMenu { menu: second_id },
@@ -2026,7 +2073,7 @@ fn quick_menu_reset_binding_and_reset_all_keep_single_owner() {
     s.dispatch(UiAction::QuickMenu {
         action: QuickMenuAction::CreateMenu { tab: QuickMenuNewTab::Panel { panel: Panel::Layers } },
     }).unwrap();
-    let custom_id = s.state.settings.effective_quick_menus(&english)[1].id;
+    let custom_id = s.state.settings.effective_quick_menus(&english).last().unwrap().id;
     let f9 = KeyChord::new("F9", Modifiers::default());
     let y = KeyChord::new("y", Modifiers::default());
     s.dispatch(UiAction::QuickMenu {
@@ -2329,7 +2376,7 @@ fn quick_menu_right_click_hidden_never_removed_and_keeps_hold_keys_unpinned() {
     no_default_right.dispatch(UiAction::QuickMenu {
         action: QuickMenuAction::CreateMenu { tab: QuickMenuNewTab::Panel { panel: Panel::Layers } },
     }).unwrap();
-    let custom_id = no_default_right.state.settings.effective_quick_menus(&english)[1].id;
+    let custom_id = no_default_right.state.settings.effective_quick_menus(&english).last().unwrap().id;
     no_default_right.dispatch(UiAction::QuickMenu {
         action: QuickMenuAction::AddOpener {
             menu: custom_id,
@@ -2351,7 +2398,7 @@ fn quick_menu_right_click_hidden_never_removed_and_keeps_hold_keys_unpinned() {
     custom_no_right.dispatch(UiAction::QuickMenu {
         action: QuickMenuAction::CreateMenu { tab: QuickMenuNewTab::Panel { panel: Panel::Layers } },
     }).unwrap();
-    let custom_id2 = custom_no_right.state.settings.effective_quick_menus(&english)[1].id;
+    let custom_id2 = custom_no_right.state.settings.effective_quick_menus(&english).last().unwrap().id;
     custom_no_right.dispatch(UiAction::QuickMenu {
         action: QuickMenuAction::AddOpener {
             menu: custom_id2,
@@ -2378,7 +2425,7 @@ fn quick_menu_right_click_hidden_never_removed_and_keeps_hold_keys_unpinned() {
     hidden_takeover.dispatch(UiAction::QuickMenu {
         action: QuickMenuAction::CreateMenu { tab: QuickMenuNewTab::Panel { panel: Panel::Layers } },
     }).unwrap();
-    let other_id = hidden_takeover.state.settings.effective_quick_menus(&english)[1].id;
+    let other_id = hidden_takeover.state.settings.effective_quick_menus(&english).last().unwrap().id;
     hidden_takeover.dispatch(UiAction::QuickMenu {
         action: QuickMenuAction::AddOpener {
             menu: other_id,
@@ -2454,7 +2501,7 @@ fn restore_essentials_resets_modified_menu_keeps_others_takes_only_free_openers_
     s.dispatch(UiAction::QuickMenu {
         action: QuickMenuAction::CreateMenu { tab: QuickMenuNewTab::Panel { panel: Panel::Layers } },
     }).unwrap();
-    let other_id = s.state.settings.effective_quick_menus(&english)[1].id;
+    let other_id = s.state.settings.effective_quick_menus(&english).last().unwrap().id;
     let y = QuickMenuOpener::Key { chord: KeyChord::new("y", Modifiers::default()) };
     s.dispatch(UiAction::QuickMenu {
         action: QuickMenuAction::AddOpener { menu: other_id, opener: y.clone(), replace: true },
@@ -2470,7 +2517,7 @@ fn restore_essentials_resets_modified_menu_keeps_others_takes_only_free_openers_
     s.dispatch(UiAction::QuickMenu { action: QuickMenuAction::RestoreStarter }).unwrap();
     let restored = s.preferences().unwrap();
     assert!(!restored.quick_menus.can_restore_starter);
-    assert_eq!(restored.quick_menus.menus.len(), 2, "other menu stays");
+    assert_eq!(restored.quick_menus.menus.len(), 4, "other menus stay");
     assert_eq!(restored.quick_menus.menus[0].tabs.len(), 5);
     assert!(restored.quick_menus.menus[0].highlight.is_some(), "restored Essentials highlights");
     assert_eq!(s.state.settings.quick_menu_for_key(&KeyChord::new("y", Modifiers::default()), Platform::Gtk, &english), Some(other_id));
@@ -2498,13 +2545,13 @@ fn quick_menu_picker_navigation_routes_and_back_creates_nothing() {
 
     s.dispatch(UiAction::Preferences { action: PreferenceAction::CloseQuickMenuPicker }).unwrap();
     let back_list = s.preferences().unwrap();
-    assert_eq!(back_list.quick_menus.menus.len(), 1);
+    assert_eq!(back_list.quick_menus.menus.len(), 3);
     assert_eq!(back_list.navigation.quick_menus, [PreferencesRoute::Root]);
 
     s.dispatch(UiAction::Preferences { action: PreferenceAction::OpenQuickMenuPicker { menu: None } }).unwrap();
     s.dispatch(UiAction::QuickMenu { action: QuickMenuAction::CreateMenu { tab: QuickMenuNewTab::StarterToolbar } }).unwrap();
     let after_create = s.preferences().unwrap();
-    assert_eq!(after_create.quick_menus.menus.len(), 2);
+    assert_eq!(after_create.quick_menus.menus.len(), 4);
     assert_eq!(
         after_create.navigation.quick_menus,
         [PreferencesRoute::Root, PreferencesRoute::QuickMenu, PreferencesRoute::QuickMenuOpener]

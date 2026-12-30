@@ -3030,7 +3030,7 @@ mod tests {
         p_session.dispatch(UiAction::QuickMenu {
             action: QuickMenuAction::Open { menu: layer_ui::STARTER_QUICK_MENU_ID, tab: None, origin: Some([120.0, 320.0]) },
         }).unwrap();
-        let color_tile = p_session
+        let layers_tile = p_session
             .state()
             .workspace
             .layout
@@ -3038,10 +3038,10 @@ mod tests {
             .unwrap()
             .tiles()
             .iter()
-            .find(|t| t.control == ToolbarControl::Color)
+            .find(|t| t.control == ToolbarControl::Panel { panel: Panel::Layers })
             .unwrap()
             .id;
-        p_session.dispatch(UiAction::ActivateTile { panel: Panel::QuickMenuToolbar(1), tile: color_tile }).unwrap();
+        p_session.dispatch(UiAction::ActivateTile { panel: Panel::QuickMenuToolbar(1), tile: layers_tile }).unwrap();
         assert!(p_session.state().customization.drawer.is_some());
         let p_snap = snap(&mut p_session, None, 1);
         p_host.update_snapshot(p_snap.clone(), 1_000_000);

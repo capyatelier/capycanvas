@@ -81,15 +81,11 @@ fn merge_settings_value(disk: Option<&str>, base: &layer_ui::Settings, next: &la
         && let Some(next_menus) = &next.quick_menus
         && disk_obj.contains_key("quick_menus")
     {
-        let starter = next_menus
-            .iter()
-            .find(|menu| menu.is_unmodified_starter())
-            .cloned()
-            .unwrap_or_else(|| {
-                layer_ui::starter_quick_menu(&layer_ui::Localizer::shared(layer_ui::UiLanguage::English))
-            });
-        let starter = serde_json::to_value(vec![starter]).map_err(|e| e.to_string())?;
-        base_obj.insert("quick_menus".into(), starter);
+        let defaults: Vec<_> = layer_ui::default_quick_menus(&layer_ui::Localizer::shared(layer_ui::UiLanguage::English))
+            .into_iter()
+            .map(|default| next_menus.iter().find(|menu| menu.is_unmodified_default(&default)).cloned().unwrap_or(default))
+            .collect();
+        base_obj.insert("quick_menus".into(), serde_json::to_value(defaults).map_err(|e| e.to_string())?);
     }
     Ok(Value::Object(merge_root(disk_obj, base_obj, next_obj)))
 }
@@ -406,17 +402,16 @@ mod tests {
 
         let japanese = layer_ui::Localizer::shared(layer_ui::UiLanguage::Japanese);
         let mut window_b = base.clone();
-        window_b.quick_menus = Some(vec![
-            layer_ui::starter_quick_menu(&japanese),
-            layer_ui::QuickMenu {
-                id: 2,
-                tabs: vec![layer_ui::QuickMenuTab {
-                    content: layer_ui::QuickMenuTabContent::Panel { panel: layer_ui::Panel::Color },
-                    size: None,
-                }],
-                openers: Some(Vec::new()),
-            },
-        ]);
+        let mut menus = layer_ui::default_quick_menus(&japanese);
+        menus.push(layer_ui::QuickMenu {
+            id: 2,
+            tabs: vec![layer_ui::QuickMenuTab {
+                content: layer_ui::QuickMenuTabContent::Panel { panel: layer_ui::Panel::Color },
+                size: None,
+            }],
+            openers: Some(Vec::new()),
+        });
+        window_b.quick_menus = Some(menus);
         store.write_changes(&base, &window_b).unwrap();
 
         let restored = Settings::restore(&store.read().unwrap());
