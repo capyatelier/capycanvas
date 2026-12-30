@@ -659,7 +659,6 @@ resources-text-letter-offset-y = Dịch dọc
 resources-text-letter-scale-x = Tỉ lệ ngang
 resources-text-letter-scale-y = Tỉ lệ dọc
 resources-text-letter-rotation = Xoay
-resources-text-letter-order = Thứ tự
 resources-text-kerning = Khoảng cách cặp chữ
 resources-layer-type-text = Lớp văn bản
 resources-text-section-character = Ký tự

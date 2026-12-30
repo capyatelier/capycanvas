@@ -659,7 +659,6 @@ resources-text-letter-offset-y = Смещение по вертикали
 resources-text-letter-scale-x = Масштаб по горизонтали
 resources-text-letter-scale-y = Масштаб по вертикали
 resources-text-letter-rotation = Поворот
-resources-text-letter-order = Порядок
 resources-text-kerning = Кернинг
 resources-layer-type-text = Текстовый слой
 resources-text-section-character = Символ

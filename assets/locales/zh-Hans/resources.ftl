@@ -775,7 +775,6 @@ resources-text-letter-offset-y = 垂直偏移
 resources-text-letter-scale-x = 水平缩放
 resources-text-letter-scale-y = 垂直缩放
 resources-text-letter-rotation = 旋转
-resources-text-letter-order = 顺序
 resources-text-kerning = 字偶距
 resources-layer-type-text = 文字图层
 resources-text-section-character = 字符

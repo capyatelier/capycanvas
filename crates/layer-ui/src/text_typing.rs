@@ -1,10 +1,10 @@
 use super::*;
-use super::{filter_trial::ScenePreviewOwner, text_convert::{PathsJob, PathsReply, TextToPaths}, text_layout_queue::{EditLayoutJob, EditLayoutReply, TextChange, TextEditMode}, text_letters::EditableTextItem, text_look::{self, TextLook, TextNow}, text_path::cut_off, text_waiting::{SetTexts, UnsetLayer, WaitingTexts, set_texts}, text_words::{TextMove, TextSpan, Words, text_name}, transform_frame::translation};
+use super::{filter_trial::ScenePreviewOwner, text_convert::{PathsJob, PathsReply, TextToPaths}, text_layout_queue::{EditLayoutJob, EditLayoutReply, TextChange, TextEditMode}, text_letter_properties::TextPropertySnapshot, text_letters::{EditableTextItem, LetterBox, LetterGeometry}, text_look::{self, TextLook, TextNow}, text_path::cut_off, text_waiting::{SetTexts, UnsetLayer, WaitingTexts, set_texts}, text_words::{TextMove, TextSpan, Words, text_name}, transform_frame::translation};
 use layer_core::{Edit, Point, Revision, authored::{Affine64, Image, text::{CharStyle, Frame, FrameKind, BoxSizing, ParagraphStyle, ResultMode, Story, TextRange, TextResult, TextState, WritingMode}, text_edits::StoryClip, vector::{Cap, ItemId, Join, Record, TextPlane, VectorObject, origin_shift}}};
 use layer_render::CursorSegment;
 use crate::{font_files::LibraryFonts, font_replacements::replaced_fonts, fonts::{FontGroup, FontPick, FontShelf, FontWords}};
 use layer_text::{AutoBlockAdjustment, Candidates, CaretPos, ComposeInput, Composer, EditMap, FaceKey, FontSource, Load, Outcome, Proposal, ProposalMedia, Query, SelectionRange, Work};
-use std::{collections::{BTreeSet, VecDeque}, sync::{Arc, Mutex}, time::Duration};
+use std::{collections::{BTreeSet, VecDeque}, sync::{Arc, Mutex, OnceLock}, time::Duration};
 use web_time::Instant;
 
 #[path = "text_canvas.rs"]
@@ -34,7 +34,7 @@ const SELECTION_OPACITY: f32 = 0.38;
 pub enum TextAction {
     New,
     Edit,
-    AdjustLetters,
+    Letters { on: bool },
     SendLetterBack,
     BringLetterForward,
     ResetLetter,
@@ -110,6 +110,9 @@ pub struct TextTypingView {
     pub italic: bool,
     pub taps: u64,
     pub reading: Option<ReadingFieldView>,
+    pub picks_letters: bool,
+    pub holds_letters: bool,
+    pub keyboard: bool,
 }
 
 pub trait TextLayout: Send + Sync {
@@ -151,8 +154,12 @@ impl Pictures {
 }
 
 #[derive(Clone)]
-struct Laid { token: Arc<()>, words: Words, frame: Arc<Frame>, links: Option<Box<[ItemId]>>, placement: Affine64, slip: [f64; 2], result: Option<Arc<TextResult>>, pictures: Pictures, map: Arc<EditMap>, revision: u64, step: u64 }
+struct Laid { token: Arc<()>, words: Words, frame: Arc<Frame>, links: Option<Box<[ItemId]>>, placement: Affine64, slip: [f64; 2], result: Option<Arc<TextResult>>, pictures: Pictures, map: Arc<EditMap>, letters: Arc<OnceLock<LetterGeometry>>, revision: u64, step: u64 }
 impl Laid {
+    fn letters(&self) -> Option<&LetterGeometry> {
+        let result = self.result.as_deref()?;
+        Some(self.letters.get_or_init(|| LetterGeometry::new(&self.words.story, result)))
+    }
     fn waits(&self) -> bool { self.result.as_ref().is_some_and(|result| result.waits()) }
     fn same_text(&self, other: &Self) -> bool {
         self.words.story == other.words.story && self.frame == other.frame && self.links == other.links && self.placement == other.placement
@@ -171,7 +178,7 @@ impl Laid {
     }
 }
 
-pub(super) struct TypedProperties { pub layer: OccurrenceHandle, pub item: Option<ItemId>, pub story: Arc<Story>, pub frame: Arc<Frame>, pub result: Option<Arc<TextResult>>, pub range: (usize, usize), pub reading_range: Option<(usize, usize)> }
+pub(super) struct TypedProperties { pub layer: OccurrenceHandle, pub item: Option<ItemId>, pub story: Arc<Story>, pub frame: Arc<Frame>, pub result: Option<Arc<TextResult>>, pub range: (usize, usize), pub reading_range: Option<(usize, usize)>, pub letters: Option<TextRange> }
 type EditableText = (Arc<Story>, Arc<Frame>, Option<Arc<TextResult>>, Affine64);
 
 pub struct TextLayoutJob { layout: Arc<dyn TextLayout>, work: LayoutWork }
@@ -312,7 +319,7 @@ impl TypedText {
             Outcome::NeedAssets(_) => (Some(Arc::new(TextResult::waiting(TextRange::new(0, self.words.text().len() as u64)))), EditMap::empty(writing)),
             Outcome::NeedChoice(_) | Outcome::Cancelled | Outcome::Failed(_) => (None, EditMap::empty(writing)),
         };
-        Laid { token: self.token, words: self.words, frame, links: self.links, placement, slip, result, pictures, map: Arc::new(map), revision: self.revision, step: self.step }
+        Laid { token: self.token, words: self.words, frame, links: self.links, placement, slip, result, pictures, map: Arc::new(map), letters: Arc::default(), revision: self.revision, step: self.step }
     }
 }
 
@@ -356,6 +363,9 @@ struct Visit {
     keep_steps: bool,
     ime_reset: u64,
     dropped: Option<DroppedWord>,
+    picks_letters: bool,
+    released_letters: Option<(u64, LetterBox)>,
+    wants_keyboard: bool,
 }
 
 impl Visit {
@@ -506,6 +516,7 @@ pub(super) struct TextTyping {
     taps: contact_gestures::TapSequence<Option<super::vector_moves::CanvasObjectPick>>,
     copied: Option<Arc<str>>,
     pub(super) steady_key: Option<TypingSteadyKey>,
+    pub(super) shown_properties: Option<TextPropertySnapshot>,
     pub(super) waiting: WaitingTexts,
     pub(super) to_paths: Option<TextToPaths>,
 }
@@ -518,6 +529,8 @@ impl TextTyping {
                 canvas::Press::Edge { dragged: true, .. }
                     | canvas::Press::Slide { dragged: true, .. }
                     | canvas::Press::Select { dragged: true, .. }
+                    | canvas::Press::Letters { dragged: true, .. }
+                    | canvas::Press::Pick { dragged: true, .. }
                     | canvas::Press::Draw { .. }
             )
         )
@@ -533,7 +546,7 @@ impl TextTyping {
 pub(super) fn ends_typing(command: CommandId) -> bool {
     use shortcuts::ShortcutSection as S;
     command == CommandId::CloseDocument
-        || !matches!(command, CommandId::Undo | CommandId::Redo | CommandId::NewText | CommandId::AdjustLetters)
+        || !matches!(command, CommandId::Undo | CommandId::Redo | CommandId::NewText)
             && matches!(shortcuts::command_section(command), S::Edit | S::Select | S::Transform | S::Layer | S::Tools)
 }
 
@@ -556,7 +569,7 @@ impl<R: CanvasRenderer> UiSession<R> {
     }
     pub(super) fn text_layout_ref(&self) -> Option<&Arc<dyn TextLayout>> { self.typing.layout.as_ref() }
     pub fn take_copied_text(&mut self) -> Option<Arc<str>> { self.typing.copied.take() }
-    pub fn uses_fonts(&mut self) -> bool { self.typing.visit.is_some() || self.typing.trial.is_some() || self.letters.open() || self.text_edits.has_pending() || self.texts_wait() }
+    pub fn uses_fonts(&mut self) -> bool { self.typing.visit.is_some() || self.typing.trial.is_some() || self.text_edits.has_pending() || self.texts_wait() }
     pub fn fonts_arrived(&mut self) {
         self.typing.waiting.fonts_arrived();
         self.text_edits.fonts_arrived();
@@ -654,7 +667,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             && now.as_ref() == Some(&key)
         {
             self.bump_layer_preview_revision(key.place.layer);
-            if self.text_properties() != self.letters.shown_properties {
+            if self.text_properties() != self.typing.shown_properties {
                 self.refresh_layer_properties();
             }
             let followed = self.show_words();
@@ -670,12 +683,12 @@ impl<R: CanvasRenderer> UiSession<R> {
         let (token, revision) = (Arc::new(()), 1);
         let (map, laid_out) = result.as_ref().map_or_else(|| (EditMap::empty(words.story.writing.unwrap_or(WritingMode::HorizontalTb)), 0),
             |result| (EditMap::from_result_for_frame(&words.story, &frame, result), revision));
-        let laid = Laid { token: token.clone(), words: words.clone(), frame: frame.clone(), links: None, placement, slip: [0.; 2], result, pictures: Pictures::default(), map: Arc::new(map), revision: laid_out, step: 0 };
+        let laid = Laid { token: token.clone(), words: words.clone(), frame: frame.clone(), links: None, placement, slip: [0.; 2], result, pictures: Pictures::default(), map: Arc::new(map), letters: Arc::default(), revision: laid_out, step: 0 };
         let shown = Some(Shown { place, selection: words.selection, laid: Arc::new(laid), revision: laid_out, foreign: false });
         self.typing.visit = Some(Visit {
             place, path: None, balloon, outer, words, frame, links: None, placement, first_baseline: None, slip: [0.; 2], pulled_sides: [false; 2], token, revision, step: 0, burst: None, shown,
             undo: Vec::new(), redo: Vec::new(), waiting: VecDeque::new(), history: self.engine.undo_len(), committed: None, asked: 0,
-            pending_kern: None, keep_steps: false, ime_reset: 0, dropped: None,
+            pending_kern: None, keep_steps: false, ime_reset: 0, dropped: None, picks_letters: false, released_letters: None, wants_keyboard: true,
         });
         self.layer_interaction.changed = true;
         if self.layer_interaction.tool != LayerCanvasTool::Text { self.object_tool(LayerCanvasTool::Text)?; }
@@ -889,11 +902,11 @@ impl<R: CanvasRenderer> UiSession<R> {
         match action {
             TextAction::New => self.new_text()?,
             TextAction::Edit => self.edit_selected_text()?,
-            TextAction::AdjustLetters => self.enter_adjust_letters()?,
-            TextAction::SendLetterBack => self.step_picked_letter_order(-1)?,
-            TextAction::BringLetterForward => self.step_picked_letter_order(1)?,
-            TextAction::ResetLetter => self.reset_picked_letters()?,
-            TextAction::Done if self.letters.open() => self.leave_letters()?,
+            TextAction::Done | TextAction::Letters { .. } if self.take_back_letters()? => (),
+            TextAction::Letters { on } => self.switch_letters(on),
+            TextAction::SendLetterBack => self.edit_highlighted_letters(|story, letters| story.upsert_treatment(letters, |tr| tr.order = Some(tr.order.unwrap_or(0).saturating_sub(1)))),
+            TextAction::BringLetterForward => self.edit_highlighted_letters(|story, letters| story.upsert_treatment(letters, |tr| tr.order = Some(tr.order.unwrap_or(0).saturating_add(1)))),
+            TextAction::ResetLetter => self.edit_highlighted_letters(|story, letters| story.reset_treatment(letters)),
             TextAction::Done if self.reading_open() => self.accept_reading()?,
             TextAction::Done => self.leave_text()?,
             TextAction::OpenReading => self.open_reading()?,
@@ -941,7 +954,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         }
         self.layer_interaction.changed = true;
         self.offer_text_options();
-        if self.text_properties() != self.letters.shown_properties {
+        if self.text_properties() != self.typing.shown_properties {
             self.refresh_document();
         }
         self.refresh_commands();
@@ -984,6 +997,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                     visit.dropped = None;
                 }
                 visit.words.write(&write, app_lang)?;
+                if visit.words.story != before.story { (visit.picks_letters, visit.wants_keyboard) = (false, true); }
             }
             TextAction::Paste { text } => {
                 visit.dropped = None;
@@ -1081,7 +1095,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                     visit.pending_kern = None;
                 }
             }
-            TextAction::New | TextAction::Edit | TextAction::AdjustLetters | TextAction::SendLetterBack | TextAction::BringLetterForward | TextAction::ResetLetter | TextAction::Properties | TextAction::FinishMarked | TextAction::Done | TextAction::Fonts { .. } | TextAction::FavoriteFont { .. } | TextAction::AddFont | TextAction::OpenReading | TextAction::SetReadingInput { .. } | TextAction::ReadingUndo | TextAction::ReadingRedo | TextAction::ReadingNext | TextAction::ReadingPrevious | TextAction::AcceptReading | TextAction::CancelReading | TextAction::RemoveReading => (),
+            TextAction::New | TextAction::Edit | TextAction::Letters { .. } | TextAction::SendLetterBack | TextAction::BringLetterForward | TextAction::ResetLetter | TextAction::Properties | TextAction::FinishMarked | TextAction::Done | TextAction::Fonts { .. } | TextAction::FavoriteFont { .. } | TextAction::AddFont | TextAction::OpenReading | TextAction::SetReadingInput { .. } | TextAction::ReadingUndo | TextAction::ReadingRedo | TextAction::ReadingNext | TextAction::ReadingPrevious | TextAction::AcceptReading | TextAction::CancelReading | TextAction::RemoveReading => (),
         }
         visit.note(&before, kind, self.typing.trial.is_some());
         Ok(())
@@ -1201,7 +1215,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             self.typing.shelf.open(words);
         }
         self.refresh_commands();
-        if self.text_properties() == self.letters.shown_properties { return self.changed(regions::BRUSH | regions::COMMANDS, false); }
+        if self.text_properties() == self.typing.shown_properties { return self.changed(regions::BRUSH | regions::COMMANDS, false); }
         self.refresh_document();
         self.changed(regions::BRUSH | regions::COMMANDS | regions::DOCUMENT, false)
     }
@@ -1332,7 +1346,6 @@ impl<R: CanvasRenderer> UiSession<R> {
     pub(super) fn offer_text_options(&mut self) -> bool {
         if self.typing.offered == self.text_now() { return false; }
         if self.layer_interaction.tool == LayerCanvasTool::Text
-            && !self.letters.open()
             && !self.cropping()
             && !self.refining_edge()
             && !self.operation.active()
@@ -1352,6 +1365,18 @@ impl<R: CanvasRenderer> UiSession<R> {
     }
     pub(super) fn text_options(&mut self) -> Vec<ToolOption> {
         self.text_now().map_or_else(Vec::new, |now| text_look::options(&now, self.localization()))
+    }
+    fn switch_letters(&mut self, on: bool) {
+        self.finish_open_word(true);
+        let keyboard_open = self.state.phone.keyboard > 0.;
+        let Some(visit) = self.typing.visit.as_mut().filter(|visit| visit.picks_letters != on) else { return };
+        if on { visit.wants_keyboard = keyboard_open; }
+        visit.picks_letters = on;
+    }
+    fn edit_highlighted_letters(&mut self, change: impl Fn(&Story, TextRange) -> Result<Story, &'static str>) {
+        let Some(typed) = self.typing_property_target() else { return };
+        let Some(next) = typed.letters.and_then(|letters| change(&typed.story, letters).ok()) else { return };
+        self.apply_typing_property_edit(next, (*typed.frame).clone(), false);
     }
     fn text_reach(&mut self, point: [f64; 2], reach: TextReach) -> Result<(), String> {
         let Some(visit) = &mut self.typing.visit else { return Ok(()) };
@@ -1785,7 +1810,16 @@ impl<R: CanvasRenderer> UiSession<R> {
         };
         let reading_range = reading::reading_target_range_at(&visit.words.story, visit.words.selection);
         let result = visit.shown.as_ref().and_then(|shown| shown.laid.result.clone());
-        Some(TypedProperties { layer, item, story: visit.words.story.clone(), frame: visit.frame.clone(), result, range, reading_range })
+        let letters = self.highlighted_letters().map(|(_, letters)| letters);
+        Some(TypedProperties { layer, item, story: visit.words.story.clone(), frame: visit.frame.clone(), result, range, reading_range, letters })
+    }
+
+    pub(super) fn highlighted_letters(&self) -> Option<(&LetterGeometry, TextRange)> {
+        let visit = self.typing.visit.as_ref().filter(|visit| visit.words.marked.is_none())?;
+        let laid = &visit.shown.as_ref().filter(|shown| shown.laid.words.text() == visit.words.text())?.laid;
+        let (start, end) = visit.words.selection.ordered();
+        let letters = laid.letters()?;
+        Some((letters, letters.whole_letters(TextRange::new(start, end - start))?))
     }
 
     pub(super) fn typing_flow_target(&self, layer: OccurrenceHandle) -> Option<(Arc<Frame>, Box<[ItemId]>)> {
@@ -1868,6 +1902,9 @@ impl<R: CanvasRenderer> UiSession<R> {
             composing: visit.words.marked.is_some(), vertical, reset_seq: visit.ime_reset, bold: emphasis.bold, italic: emphasis.italic,
             taps: self.typing.tapped,
             reading: self.reading_field_view(),
+            picks_letters: visit.picks_letters,
+            holds_letters: matches!(self.typing.press, Some(canvas::Press::Letters { .. })),
+            keyboard: self.device_class() == DeviceClass::Desktop || visit.wants_keyboard && !visit.picks_letters,
         })
     }
 }

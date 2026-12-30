@@ -775,7 +775,6 @@ resources-text-letter-offset-y = 세로 이동
 resources-text-letter-scale-x = 가로 비율
 resources-text-letter-scale-y = 세로 비율
 resources-text-letter-rotation = 회전
-resources-text-letter-order = 순서
 resources-text-kerning = 커닝
 resources-layer-type-text = 텍스트 레이어
 resources-text-section-character = 문자

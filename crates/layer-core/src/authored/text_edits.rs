@@ -990,6 +990,8 @@ impl Story {
         })
     }
 
+    pub fn has_treatments(&self) -> bool { self.has_treatment_in(TextRange::new(0, self.text.len() as u64)) }
+
     pub fn has_treatment_in(&self, range: TextRange) -> bool {
         let (a, b) = (range.start, range.start + range.len);
         self.spans.iter().any(|sp| {

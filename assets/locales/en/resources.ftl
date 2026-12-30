@@ -659,7 +659,6 @@ resources-text-letter-offset-y = Vertical offset
 resources-text-letter-scale-x = Horizontal scale
 resources-text-letter-scale-y = Vertical scale
 resources-text-letter-rotation = Rotation
-resources-text-letter-order = Order
 resources-text-kerning = Kerning
 resources-layer-type-text = Text layer
 resources-text-section-character = Character

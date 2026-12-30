@@ -1,4 +1,5 @@
 use crate::analyze::{Boundaries, analyze_story};
+use crate::treat::{letter_cell, letter_cells, letter_drawn};
 use layer_core::authored::{
     Affine64,
     text::{
@@ -513,6 +514,18 @@ pub struct ClusterEditInfo {
     pub bidi_level: u8,
     pub is_whitespace: bool,
     pub is_hard_break: bool,
+    pub drawn: Affine64,
+    pub order: i64,
+}
+
+impl ClusterEditInfo {
+    fn owns(&self, stop: &CaretGeometry) -> bool {
+        let end = self.source.end().unwrap_or(self.source.start);
+        match stop.affinity {
+            CaretAffinity::Downstream => (self.source.start..end).contains(&stop.offset),
+            CaretAffinity::Upstream => self.source.start < stop.offset && stop.offset <= end,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -583,21 +596,30 @@ impl LineEditInfo {
         })
     }
 
+    fn distance_to(&self, letter: &ClusterEditInfo, direction: [f64; 2], point: [f64; 2]) -> f64 {
+        let from = [point[0] - letter.origin[0], point[1] - letter.origin[1]];
+        let (along, down) = (dot(from, direction), cross(direction, from));
+        let length = dot(letter.advance, direction);
+        let beside = (-along).max(along - length).max(0.0);
+        let above = (-self.ascent - down).max(down - self.descent).max(0.0);
+        beside.hypot(above)
+    }
+
     fn nearest_turned_letter(&self, point: [f64; 2]) -> Option<(f64, &ClusterEditInfo, [f64; 2])> {
         if !self.is_curved() {
             return None;
         }
         let letters = self.clusters.iter().zip(self.letter_directions());
         letters
-            .map(|(cluster, direction)| {
-                let from = [point[0] - cluster.origin[0], point[1] - cluster.origin[1]];
-                let (along, down) = (dot(from, direction), cross(direction, from));
-                let length = dot(cluster.advance, direction);
-                let beside = (-along).max(along - length).max(0.0);
-                let above = (-self.ascent - down).max(down - self.descent).max(0.0);
-                (beside.hypot(above), cluster, direction)
-            })
+            .map(|(cluster, direction)| (self.distance_to(cluster, direction, point), cluster, direction))
             .min_by(|a, b| a.0.total_cmp(&b.0))
+    }
+
+    fn letters_drawn_over(&self, point: [f64; 2]) -> impl Iterator<Item = (&Self, &ClusterEditInfo)> {
+        self.clusters.iter().zip(self.letter_directions()).filter_map(move |(letter, direction)| {
+            let laid_out = letter.drawn.inverse()?.map(point);
+            (!letter.is_hard_break && self.distance_to(letter, direction, laid_out) == 0.0).then_some((self, letter))
+        })
     }
 
     pub fn bounds(&self) -> [f64; 4] {
@@ -883,6 +905,17 @@ impl EditMap {
         best.map_or(CaretPos::downstream(0), |(_, pos)| pos)
     }
 
+    fn hit_test_letters(&self, point: [f64; 2]) -> Option<HitResult> {
+        if self.lines.iter().flat_map(|line| &line.clusters).all(|letter| letter.drawn == Affine64::default()) {
+            return None;
+        }
+        let (line, letter) = self.lines.iter().flat_map(|line| line.letters_drawn_over(point)).max_by_key(|(_, letter)| letter.order)?;
+        let along = letter.drawn.map_vector(letter.advance);
+        let distance = |stop: &CaretGeometry| dot([stop.origin[0] - point[0], stop.origin[1] - point[1]], along).abs();
+        let stop = line.visual_stops.iter().filter(|stop| letter.owns(stop)).min_by(|a, b| distance(a).total_cmp(&distance(b)))?;
+        Some(HitResult { pos: CaretPos::new(stop.offset, stop.affinity), row: line.row, inside: true })
+    }
+
     pub fn hit_test(&self, point: [f64; 2]) -> HitResult {
         if self.lines.is_empty() {
             return HitResult {
@@ -890,6 +923,9 @@ impl EditMap {
                 row: 0,
                 inside: false,
             };
+        }
+        if let Some(hit) = self.hit_test_letters(point) {
+            return hit;
         }
 
         let frag_dists = |line: &LineEditInfo| -> (f64, bool, f64) {
@@ -1010,10 +1046,10 @@ impl EditMap {
                     adv = [cl.advance[0] * (b - a), cl.advance[1] * (b - a)];
                 }
                 let q = SelectionQuad {
-                    origin: orig,
-                    inline_vec: adv,
-                    ascent_vec: av,
-                    descent_vec: dv,
+                    origin: cl.drawn.map(orig),
+                    inline_vec: cl.drawn.map_vector(adv),
+                    ascent_vec: cl.drawn.map_vector(av),
+                    descent_vec: cl.drawn.map_vector(dv),
                     row: line.row,
                     range: TextRange::new(ov_s, ov_e - ov_s),
                 };
@@ -1455,6 +1491,7 @@ impl EditMap {
         let analyzed = analyze_story(story, &mut Analyzer::new(), &mut Analysis::new()).unwrap_or_default();
         let Boundaries { paragraphs: paragraph_ranges, words: word_boundaries, graphemes: grapheme_boundaries } = Boundaries::of(&analyzed.paragraphs, story_len);
 
+        let cells = if story.has_treatments() { letter_cells(story, result) } else { Vec::new() };
         let mut lines: Vec<LineEditInfo> = Vec::new();
         for (frag_idx, frag) in result.fragments.iter().enumerate() {
             if frag.source.aux.is_some() {
@@ -1479,6 +1516,8 @@ impl EditMap {
                 let p1 = p0 + cl.advance[0] * frag.tangent[0] + cl.advance[1] * frag.tangent[1];
                 min_inline = min_inline.min(p0).min(p1);
                 max_inline = max_inline.max(p0).max(p1);
+                let cell = (!cells.is_empty()).then(|| letter_cell(story, result, cl)).flatten();
+                let (drawn, order) = cell.map(|cell| letter_drawn(story, &cell, &cells)).unwrap_or_default();
                 clusters.push(ClusterEditInfo {
                     source: cl.source.base,
                     origin: cl.origin,
@@ -1486,6 +1525,8 @@ impl EditMap {
                     bidi_level: cl.bidi_level,
                     is_whitespace,
                     is_hard_break,
+                    drawn,
+                    order,
                 });
                 stops.push(&cl.stops);
             }
@@ -1534,8 +1575,8 @@ impl EditMap {
                 .flat_map(|((letter, cluster), stops)| {
                     stops.iter().map(move |stop| CaretGeometry {
                         origin: stop.caret,
-                        ascent_vec: letter.ascent_vec,
-                        descent_vec: letter.descent_vec,
+                        ascent_vec: cluster.drawn.map_vector(letter.ascent_vec),
+                        descent_vec: cluster.drawn.map_vector(letter.descent_vec),
                         row: letter.row,
                         bidi_level: cluster.bidi_level,
                         offset: stop.offset,

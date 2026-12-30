@@ -381,7 +381,6 @@ pub(super) fn command_settles_pending_text_edit(command: CommandId) -> bool {
             | CommandId::Hand
             | CommandId::Zoom
             | CommandId::RotateView
-            | CommandId::AdjustLetters
     ) {
         return false;
     }
@@ -417,11 +416,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             }
             UiAction::Color { .. }
             | UiAction::SetColor { .. }
-            | UiAction::ColorContact { .. } => !self.letters.open() && !self.recolors_texts(),
-            UiAction::SetToolSetting { .. }
-            | UiAction::ToolSettingContact { .. }
-            | UiAction::StepToolSetting { .. }
-            | UiAction::ResetToolSetting { .. } => !self.letters.open(),
+            | UiAction::ColorContact { .. } => !self.recolors_texts(),
             UiAction::Balloon { action } => !matches!(action, super::text_balloon::BalloonAction::SetShape { .. } | super::text_balloon::BalloonAction::SetOutline { .. }),
             UiAction::Layer { .. }
             | UiAction::SelectLayer { .. }
@@ -435,7 +430,11 @@ impl<R: CanvasRenderer> UiSession<R> {
             | UiAction::FrequencySeparation { .. }
             | UiAction::Tonal { .. }
             | UiAction::ChooseSnappedShape { .. }
-            | UiAction::GradientColorValue { .. } => true,
+            | UiAction::GradientColorValue { .. }
+            | UiAction::SetToolSetting { .. }
+            | UiAction::ToolSettingContact { .. }
+            | UiAction::StepToolSetting { .. }
+            | UiAction::ResetToolSetting { .. } => true,
             _ => false,
         }
     }
@@ -926,7 +925,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                     && self.state.document_file.modified == self.files_modified()
                 {
                     self.bump_layer_preview_revision(layer);
-                    if self.text_properties() != self.letters.shown_properties {
+                    if self.text_properties() != self.typing.shown_properties {
                         self.refresh_layer_properties();
                     }
                     return Ok(self.changed(regions::DOCUMENT | regions::CANVAS_BAR, true));

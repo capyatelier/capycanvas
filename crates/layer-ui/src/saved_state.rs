@@ -154,6 +154,11 @@ mod tests {
         let library = EditingState::restore(&value.to_string(), &english).color_library;
         assert_eq!(library.palettes, [&palettes[..1], &palettes[2..]].concat());
         assert_eq!(library.active_palette(), &palettes[0]);
+        let toolbar = |commands: &[&str]| {
+            let tiles: Vec<_> = commands.iter().map(|command| json!({"id": command.len(), "control": {"kind": "command", "command": command}})).collect();
+            serde_json::from_value::<crate::PanelContent>(json!({"kind": "toolbar", "tiles": tiles})).unwrap()
+        };
+        assert_eq!(toolbar(&["undo", "adjust_letters", "new_text"]), toolbar(&["undo", "new_text"]));
     }
     #[test]
     fn saved_documents_tolerate_missing_and_unknown_fields() {

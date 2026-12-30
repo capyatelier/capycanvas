@@ -2737,6 +2737,9 @@ impl WorkspaceHost {
             ctk::cancel_active_capture(&mut self.components, &mut self.state, now_ns, &mut win, |s| CapyEventCtx::new(s, &[], node, now_ns));
             return Some(self.finish_outcome(win, now_ns));
         }
+        if self.typing_on_canvas() && self.canvas_text.holds_letters() {
+            return Some(self.send_canvas_text(self.canvas_text.step_back(), now_ns));
+        }
         if let Some(owner) = focused && !priority.contains(&focused) && self.text_input_active()
             && let Some(out) = self.route_key(owner, &esc, phase, now_ns)
         {
@@ -2849,7 +2852,7 @@ impl WorkspaceHost {
             }
             let session_closes_more = is_escape && snap.customization.has_drawer();
             if self.typing_on_canvas() && !session_closes_more && phase != ctk::KeyPhase::Repeat {
-                return Some(self.send_canvas_text(layer_ui::TextAction::Done, now_ns));
+                return Some(self.send_canvas_text(self.canvas_text.step_back(), now_ns));
             }
             if !is_escape && let Some(action) = self.canvas_bar_back_action() {
                 return Some(UiEventOutcome {

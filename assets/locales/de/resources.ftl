@@ -658,7 +658,6 @@ resources-text-letter-offset-y = Vertikaler Versatz
 resources-text-letter-scale-x = Horizontale Skalierung
 resources-text-letter-scale-y = Vertikale Skalierung
 resources-text-letter-rotation = Drehung
-resources-text-letter-order = Reihenfolge
 resources-text-kerning = Unterschneidung
 resources-layer-type-text = Textebene
 resources-text-section-character = Zeichen

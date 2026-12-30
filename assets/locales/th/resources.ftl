@@ -659,7 +659,6 @@ resources-text-letter-offset-y = ระยะเลื่อนแนวตั�
 resources-text-letter-scale-x = สัดส่วนแนวนอน
 resources-text-letter-scale-y = สัดส่วนแนวตั้ง
 resources-text-letter-rotation = การหมุน
-resources-text-letter-order = ลำดับ
 resources-text-kerning = ช่องไฟคู่ตัวอักษร
 resources-layer-type-text = เลเยอร์ข้อความ
 resources-text-section-character = อักขระ

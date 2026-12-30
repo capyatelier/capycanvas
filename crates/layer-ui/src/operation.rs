@@ -367,7 +367,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             UiAction::Invoke { command: CommandId::RefineEdge } if self.refining_edge() => false,
             UiAction::Layer { action: LayerAction::Tool { tool } } if *tool == self.layer_interaction.tool => false,
             action if super::held_actions::selects_tool(action) => true,
-            UiAction::Invoke { command } if self.typing.open() || self.letters.open() => super::text_typing::ends_typing(*command),
+            UiAction::Invoke { command } if self.typing.open() => super::text_typing::ends_typing(*command),
             UiAction::Invoke { command } => self.command_flags(*command).0 && (super::command_catalog::document_action(*command)
                 || matches!(command, CommandId::SaveDocument | CommandId::SaveDocumentAs | CommandId::CloseDocument | CommandId::QuickMask | CommandId::NewSelectionLayer | CommandId::MaskSelection)),
             UiAction::Selection { action } => !matches!(action, SelectionAction::ResizeRadius { .. } | SelectionAction::ApplyResize { .. } | SelectionAction::CancelResize { .. }),
@@ -391,7 +391,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         }
     }
     fn layer_mode_open(&self) -> bool {
-        self.operation.transforming() || self.refining_edge() || self.objects.placing() || self.vector_paths.drafting() || self.typing.open() || self.letters.open()
+        self.operation.transforming() || self.refining_edge() || self.objects.placing() || self.vector_paths.drafting() || self.typing.open()
     }
     pub(super) fn applying_mode(&self) -> bool {
         self.content_bounds.baking() || self.region_tools.applying_transform() || self.applying_edge()
@@ -400,7 +400,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         self.operation.active() || self.objects.placing() || self.vector_paths.drafting()
     }
     pub fn prepare_document_action(&mut self) -> Result<(), String> {
-        if self.applying_mode() || !self.deferred_edits.is_empty() || !(self.mode_open() || self.typing.open() || self.letters.open() || self.text_edits.has_pending()) { return Ok(()); }
+        if self.applying_mode() || !self.deferred_edits.is_empty() || !(self.mode_open() || self.typing.open() || self.text_edits.has_pending()) { return Ok(()); }
         if self.operation.active() || self.objects.placing() {
             let apply = UiAction::Invoke { command: CommandId::ApplyTransform };
             if !self.defer_document_action(&apply) {
@@ -412,7 +412,6 @@ impl<R: CanvasRenderer> UiSession<R> {
         self.finish_text()?;
         self.settle_pending_text_edit()?;
         self.finish_text_paths()?;
-        self.leave_letters()?;
         self.refresh_file_state();
         Ok(())
     }

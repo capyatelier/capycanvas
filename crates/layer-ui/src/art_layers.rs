@@ -2354,7 +2354,7 @@ impl<R: CanvasRenderer> UiSession<R> {
     }
 
     pub(super) fn object_tool_pen(&mut self, event: PenEvent, p: Point, existing_only: bool) -> Result<bool, String> {
-        if self.text_letters_pen(event, p)? || self.object_tap_or_double_click(event, p)? { return Ok(true); }
+        if self.object_tap_or_double_click(event, p)? { return Ok(true); }
         if event.tool == layer_engine::ToolKind::Finger && self.finger.object.is_some() && !self.typing.open() {
             if !self.object_pen(event)? && !self.vector_move_pen(event, p)? { let _ = self.operation_ruler_pen(event, p)?; }
             return Ok(true);
@@ -2591,7 +2591,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         if self.cancel_selection_contact() { return Ok(true); }
         let tonal=self.cancel_tonal();
         let effect = self.cancel_effect_gesture()?;
-        let typing_press = self.typing.cancel_press();
+        let typing_press = self.take_back_letters()? || self.typing.cancel_press();
         let sweep = self.cancel_visibility_sweep()?;
         let sdr = self.cancel_sdr_gesture()?;
         let transform = self.cancel_object_interaction()? || self.cancel_transform()? || self.cancel_vector_move() | self.cancel_vector_path() | self.cancel_vector_points() | self.cancel_vector_correct() | self.cancel_vector_width_scrub();
@@ -2761,14 +2761,13 @@ impl<R: CanvasRenderer> UiSession<R> {
         self.append_ruler_overlay(segments);
         self.append_transform_overlay(segments);
         self.append_object_overlay(segments);
-        if self.text_shape.is_some() { self.append_text_shape_overlay(segments); } else if !self.letters.open() { self.append_vector_move_overlay(segments); }
+        if self.text_shape.is_some() { self.append_text_shape_overlay(segments); } else { self.append_vector_move_overlay(segments); }
         self.append_vector_path_overlay(segments);
         self.append_vector_points_overlay(segments);
         self.append_vector_correct_overlay(segments);
         self.append_text_path_overlay(segments);
         self.append_balloon_overlay(segments);
         self.append_text_overlay(segments);
-        self.append_letter_overlay(segments);
         self.append_crop_overlay(segments);
         self.append_clone_overlay(segments);
         self.append_filter_handle_overlay(segments);

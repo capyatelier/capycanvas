@@ -730,7 +730,6 @@ workspace-tool-description-export-brush-set = ส่งออกชุดแป�
 workspace-tool-brush-set-description = สลับไปยังชุดแปรงนี้โดยตรง
 workspace-refusal-brushes-changed-in-another-window = แปรงถูกเปลี่ยนแปลงในหน้าต่างอื่น โปรดลองอีกครั้ง
 workspace-tool-description-import-report = ตรวจสอบสิ่งที่เปลี่ยนแปลงหรือไม่ได้นำเข้าจากไฟล์ต้นฉบับ
-workspace-tool-description-adjust-letters = ย้าย หมุน ปรับขนาด เปลี่ยนสี และเรียงลำดับตัวอักษรแต่ละตัว
 workspace-tool-description-balloon = ลากเพื่อสร้างบอลลูนคำพูดแล้วพิมพ์ข้อความด้านใน
 workspace-tool-description-selection-snap = ระบายด้านในวัตถุ หรือวาดรอบวัตถุด้วยบ่วง เพื่อเลือกไปจนถึงขอบ
 quick-menu-starter-name = พื้นฐาน

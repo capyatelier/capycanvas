@@ -314,21 +314,38 @@ fn escape_and_back_close_what_lies_over_the_words_before_they_end_the_text() {
         }
     }
     fn align(drawer: &mut Drawer) { drawer.tap(drawer.named("settings-bar-text-align")); }
+    fn letters(drawer: &mut Drawer) {
+        let button = drawer.named("settings-bar-text-letters");
+        drawer.tap(button);
+        let tree = drawer.host.build_accessibility_tree();
+        let shown = tree.nodes.iter().find(|(id, _)| *id == button).map(|(_, node)| (node.label().map(str::to_owned), node.toggled()));
+        assert_eq!(shown, Some((Some("Letters".into()), Some(accesskit::Toggled::True))));
+    }
+    fn fonts_over_letters(drawer: &mut Drawer) { letters(drawer); fonts(drawer); }
     fn phone_action(drawer: &mut Drawer, action: PhoneAction) { drawer.session.dispatch(UiAction::Phone { action }).unwrap(); }
-    let desktop: [(&str, usize, Open); 6] = [
+    let desktop: [(&str, usize, Open); 8] = [
         ("nothing", 0, |_| ()), ("fonts", 1, fonts), ("menu", 1, more), ("style in the menu", 2, style),
-        ("align", 1, align), ("color editor", 1, color_editor),
+        ("align", 1, align), ("color editor", 1, color_editor), ("letters", 1, letters), ("fonts over letters", 2, fonts_over_letters),
     ];
-    let phone: [(&str, usize, Open); 6] = [
-        ("nothing", 0, |_| ()), ("fonts", 1, fonts), ("align", 1, align), ("app menu", 1, |drawer| phone_action(drawer, PhoneAction::Menu)),
+    let phone: [(&str, usize, Open); 7] = [
+        ("nothing", 0, |_| ()), ("fonts", 1, fonts), ("app menu", 1, |drawer| phone_action(drawer, PhoneAction::Menu)),
         ("properties", 1, |drawer| drawer.text(TextAction::Properties)),
-        ("color", 1, |drawer| phone_action(drawer, PhoneAction::Panel { panel: Panel::Color })),
+        ("color", 1, |drawer| phone_action(drawer, PhoneAction::Panel { panel: Panel::Color })), ("letters", 1, letters), ("fonts over letters", 2, fonts_over_letters),
     ];
     let escape = |host: &mut WorkspaceHost, now| host.key_event(&KeyPress { keysym: KEYSYM_ESCAPE, utf8: String::new(), modifiers: KeyModifiers::default() }, now);
     let back = |host: &mut WorkspaceHost, now| host.handle_back_gesture(BackGesture::Committed, now);
     type Leave = fn(&mut WorkspaceHost, u64) -> UiEventOutcome;
     let ways: [(&str, Leave); 2] = [("Escape", escape), ("Back", back)];
     for (key, leave) in ways {
+        let mut dragging = Drawer::open(DESKTOP, UiLanguage::English, "Boom!");
+        let mut snapshot = apply_host_measurements(&mut dragging.session, dragging.viewport, 1.0, 2);
+        let typing = snapshot.text_typing.as_ref().clone().map(|view| layer_ui::TextTypingView { holds_letters: true, ..view });
+        Arc::make_mut(&mut snapshot).text_typing = Arc::new(typing);
+        let now = dragging.now() + 950_000_000;
+        dragging.host.update_snapshot(snapshot, now);
+        let actions: Vec<_> = leave(&mut dragging.host, now).into_ui_actions().collect();
+        assert!(matches!(actions[..], [UiAction::Text { action: TextAction::Letters { on: false } }]), "{key} lets go of the letters before the drawer closes: {actions:?}");
+
         let column: (&str, usize, Open) = ("color column", 1, color_column);
         let on_desktop = desktop.iter().chain((key == "Escape").then_some(&column)).map(|case| (DESKTOP, case));
         for (viewport, (name, surfaces, open)) in on_desktop.chain(phone.iter().map(|case| (SMALL_PHONE, case))) {

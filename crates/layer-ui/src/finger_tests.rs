@@ -1317,6 +1317,7 @@ fn finger_mode_table_separates_draw_auto_and_off() {
         lay_out(&mut s);
         let sel = typed(&s).1;
         assert_eq!(sel[0] != sel[1], touches_objects, "{label}: drag inside open text selects words");
+        if touches_objects { s.set_typing_selection(layer_text::SelectionRange::caret(layer_text::CaretPos::downstream(0))); }
         let (edge, pulled) = (surface_at(&s, [bounds[2] + 6., mid_y]), surface_at(&s, [bounds[2] + 90., mid_y]));
         drag(&mut s, 7, [edge.x, edge.y], [pulled.x, pulled.y], 400);
         lay_out(&mut s);
@@ -2840,21 +2841,17 @@ fn finger_object_handle_and_started_body_drag_do_not_open_color_picker() {
         text(&mut s, TextAction::Done);
         let layer = s.engine.document().working.occurrence.unwrap();
         let tid = s.engine.document().scene().vector_layer(layer).unwrap().texts().next().unwrap().id;
-        invoke(&mut s, CommandId::Move);
-        s.select_vector_items(layer, [tid].into()).unwrap();
-        invoke(&mut s, CommandId::AdjustLetters);
+        text(&mut s, TextAction::Edit);
+        text(&mut s, TextAction::Letters { on: true });
         let letter_center = |s: &UiSession<Recorder>| {
             let ed = s.editable_text_with_transforms(layer, tid).unwrap();
-            let q = super::text_letters::build_letter_geometry(&ed.story, &ed.result).units[0].treated_quads[0];
+            let q = super::text_letters::LetterGeometry::new(&ed.story, &ed.result).units[0].treated_quads[0];
             ed.plane.map([(q[0][0] + q[2][0]) * 0.5, (q[0][1] + q[2][1]) * 0.5]).unwrap()
         };
         let c0 = letter_center(&s);
         tap_doc(&mut s, 50, c0, 50);
-        assert_eq!(s.letters.picked(), Some(TextRange::new(0, 1)));
-        let ed = s.editable_text_with_transforms(layer, tid).unwrap();
-        let geom = super::text_letters::build_letter_geometry(&ed.story, &ed.result);
-        let rot = super::text_letters::compute_picked_frame(&ed.story, &geom, TextRange::new(0, 1), &ed.plane).unwrap()
-            .frame.handles(f64::from(s.ruler_reach())).into_iter().find(|(h, _)| *h == FrameHandle::Rotate).unwrap().1;
+        assert_eq!(s.highlighted_letters().unwrap().1, TextRange::new(0, 1));
+        let rot = s.letter_box().unwrap().turn_stem()[1];
         let u0 = s.engine.undo_len();
         drag_with_pause(&mut s, 51, rot, [rot[0] + 4., rot[1]], [rot[0] + 40., rot[1] + 20.], 200, "letter_handle");
         lay_out(&mut s);
@@ -3162,14 +3159,13 @@ fn tap_doc_as(s: &mut UiSession<Recorder>, by_finger: bool, id: u64, at: [f64; 2
 struct TapSnap {
     art_same: bool, rulers: usize, vec_sel: Option<VectorItemSelection>, layers: std::collections::BTreeSet<OccurrenceHandle>,
     pts: std::collections::BTreeMap<layer_core::authored::vector::ItemId, std::collections::BTreeSet<layer_core::authored::vector::AnchorRef>>,
-    ruler_sel: bool, letters_open: bool, picked: Option<layer_core::authored::text::TextRange>, typing: bool, undo: usize,
+    ruler_sel: bool, typing: bool, undo: usize,
 }
 fn tap_snap(s: &UiSession<Recorder>, art0: &layer_core::authored::Artwork) -> TapSnap {
     TapSnap {
         art_same: &s.engine.document().artwork == art0, rulers: s.engine.document().rulers().count(),
         vec_sel: s.engine.document().working.vector_items.clone(), layers: s.engine.document().working.layer_selection.clone(),
-        pts: s.selected_points(), ruler_sel: s.selected_ruler().is_some(), letters_open: s.letters.open(),
-        picked: s.letters.picked(), typing: s.state.text_typing.is_some(), undo: s.engine.undo_len(),
+        pts: s.selected_points(), ruler_sel: s.selected_ruler().is_some(), typing: s.state.text_typing.is_some(), undo: s.engine.undo_len(),
     }
 }
 fn ios_finger_session(mode: FingerDrawing, seen: bool) -> UiSession<Recorder> {
@@ -3191,24 +3187,17 @@ fn add_filled_box(s: &mut UiSession<Recorder>) -> OccurrenceHandle {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum EmptyTapObj { Text, Path, Balloon, Points, Image, ImageTransform, RulerMove, RulerLockedPaint, RulerTool, RulerPerspective, LettersNear, LettersFar, Correct }
+enum EmptyTapObj { Text, Path, Balloon, Points, Image, ImageTransform, RulerMove, RulerLockedPaint, RulerTool, RulerPerspective, Correct }
 
 fn setup_empty_tap_obj(obj: EmptyTapObj, mode: FingerDrawing, seen: bool) -> (UiSession<Recorder>, [f64; 2]) {
     use layer_core::authored::{Affine64, vector::ItemId};
-    let (mut s, mut empty) = (ios_finger_session(mode, seen), [1100., 800.]);
+    let (mut s, empty) = (ios_finger_session(mode, seen), [1100., 800.]);
     match obj {
-        EmptyTapObj::Text | EmptyTapObj::LettersNear | EmptyTapObj::LettersFar => {
+        EmptyTapObj::Text => {
             start_text(&mut s); text(&mut s, TextAction::Look { look: TextLook::Size(48.) }); write(&mut s, "A B"); text(&mut s, TextAction::Done);
             let l = s.engine.document().working.occurrence.unwrap();
             let tid = s.engine.document().scene().vector_layer(l).unwrap().texts().next().unwrap().id;
             invoke(&mut s, CommandId::Move); s.select_vector_items(l, [tid].into()).unwrap();
-            if matches!(obj, EmptyTapObj::LettersNear | EmptyTapObj::LettersFar) {
-                invoke(&mut s, CommandId::AdjustLetters);
-                let ed = s.editable_text_with_transforms(l, tid).unwrap();
-                let q = super::text_letters::build_letter_geometry(&ed.story, &ed.result).units[0].treated_quads[0];
-                tap_doc_as(&mut s, false, 1, ed.plane.map([(q[0][0] + q[2][0]) * 0.5, (q[0][1] + q[2][1]) * 0.5]).unwrap(), 20);
-                if obj == EmptyTapObj::LettersNear { let b = s.letters_bar_bounds().unwrap(); empty = [f64::from(b[2]) + 4., f64::from(b[3]) + 4.]; }
-            }
         }
         EmptyTapObj::Path | EmptyTapObj::Points | EmptyTapObj::Correct => {
             let l = add_filled_box(&mut s);
@@ -3246,7 +3235,7 @@ fn setup_empty_tap_obj(obj: EmptyTapObj, mode: FingerDrawing, seen: bool) -> (Ui
 #[inline(never)]
 fn check_empty_tap_objects() {
     use EmptyTapObj::*;
-    for obj in [Text, Path, Balloon, Points, Image, ImageTransform, RulerMove, RulerLockedPaint, RulerTool, RulerPerspective, LettersNear, LettersFar, Correct] {
+    for obj in [Text, Path, Balloon, Points, Image, ImageTransform, RulerMove, RulerLockedPaint, RulerTool, RulerPerspective, Correct] {
         let (mut spen, empty) = setup_empty_tap_obj(obj, FingerDrawing::Object, false);
         let art_p = spen.engine.document().artwork.clone();
         let before_pen = tap_snap(&spen, &art_p);

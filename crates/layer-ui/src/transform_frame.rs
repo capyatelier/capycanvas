@@ -3,6 +3,7 @@ use layer_core::authored::Affine64;
 use layer_render::CursorSegment;
 
 const UNIT_HANDLES: [[f64; 2]; 8] = [[0., 0.], [0.5, 0.], [1., 0.], [1., 0.5], [1., 1.], [0.5, 1.], [0., 1.], [0., 0.5]];
+const UNIT_CORNERS: [[f64; 2]; 4] = [[0., 0.], [1., 0.], [1., 1.], [0., 1.]];
 const SHIFT_TURN_STEP: f64 = std::f64::consts::PI / 12.;
 const HANDLE_CATCH: layer_core::Catch = layer_core::Catch { hold: 8., reach: 28. };
 const PULL_FULL_PX: f64 = 40.;
@@ -22,6 +23,16 @@ pub(super) struct Frame {
 }
 impl Frame {
     pub fn moved(self, delta: Affine64) -> Self { Self { unit: delta.compose(self.unit), pivot: delta.map(self.pivot), corners: self.corners.map(|corners| corners.map(|p| delta.map(p))) } }
+    pub fn padded(self, [across, down]: [f64; 2]) -> Self {
+        let [a, b, c, d, _, _] = self.unit.0;
+        let area = (a * d - b * c).abs().max(f64::MIN_POSITIVE);
+        let unit = self.unit.compose(about([0.5; 2], [1. + 2. * across * c.hypot(d) / area, 0., 0., 1. + 2. * down * a.hypot(b) / area]));
+        let corners = self.corners.map(|corners| std::array::from_fn(|corner| {
+            let (from, to) = (self.unit.map(UNIT_CORNERS[corner]), unit.map(UNIT_CORNERS[corner]));
+            [0, 1].map(|axis| corners[corner][axis] + to[axis] - from[axis])
+        }));
+        Self { unit, corners, ..self }
+    }
     pub fn at(self, [u, v]: [f64; 2]) -> [f64; 2] {
         let Some([a, b, c, d]) = self.corners else { return self.unit.map([u, v]) };
         [0, 1].map(|axis| (a[axis] * (1. - u) + b[axis] * u) * (1. - v) + (d[axis] * (1. - u) + c[axis] * u) * v)
@@ -36,7 +47,7 @@ impl Frame {
             .chain([(FrameHandle::Rotate, rotate), (FrameHandle::Pivot, self.pivot)]).collect()
     }
     pub fn corners(self) -> [[f64; 2]; 4] {
-        self.corners.unwrap_or_else(|| [[0., 0.], [1., 0.], [1., 1.], [0., 1.]].map(|u| self.unit.map(u)))
+        self.corners.unwrap_or_else(|| UNIT_CORNERS.map(|u| self.unit.map(u)))
     }
     pub fn hit(self, point: [f64; 2], reach: f64) -> Option<FrameHandle> {
         let scale = scale_reach(self.corners(), point, reach);

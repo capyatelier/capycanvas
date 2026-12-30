@@ -366,9 +366,6 @@ fn entry(
             command: CommandId::ConvertToPaths,
         } => Some(MessageId::COMMANDS_ALIAS_CONVERT_TO_PATHS),
         UiAction::Invoke {
-            command: CommandId::AdjustLetters,
-        } => Some(MessageId::COMMANDS_ALIAS_ADJUST_LETTERS),
-        UiAction::Invoke {
             command: CommandId::Eraser | CommandId::EraseToIntersection,
         } => Some(MessageId::COMMANDS_ALIAS_ERASER),
         UiAction::Layer {
@@ -1195,9 +1192,6 @@ impl<R: CanvasRenderer> UiSession<R> {
             return l.text(MessageId::COMMANDS_THIS_DRAWING_IS_CLOSING);
         }
         if let Some(reason) = self.object_disabled_reason(command).or_else(|| self.vector_disabled_reason(command)) {
-            return reason;
-        }
-        if command == C::AdjustLetters && let Some(reason) = self.adjust_letters_disabled_reason() {
             return reason;
         }
         if self.workspace_read_only() && !matches!(command, C::ApplyTransform | C::CancelTransform) {

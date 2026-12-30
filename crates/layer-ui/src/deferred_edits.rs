@@ -212,7 +212,7 @@ fn wet_use(action: &UiAction) -> Option<WetUse> {
                 | NewDocument | OpenDocument | ExportDocument | ExportAgain | UseReferenceBelow | SelectAll | Deselect | InvertSelection
                 | GrowSelection | ShrinkSelection | FeatherSelection | BorderSelection | SmoothSelection | TransformSelectionOutline | RefineEdge
                 | NewDodgeBurnLayer | BlendPerceptual | BlendLinear | LoadSelectionLayer | InvertSelectionLayer | InvertLayerMask
-                | LayerMaskEnabled | FrequencySeparation | SimplifyPaths | BendText | DistortText | TextOnPath | FlipTextSide | ConvertToPointText | ConvertToTextBox | ConvertToPaths | AdjustLetters | CanvasSize | ImageSize)).then_some(Writes),
+                | LayerMaskEnabled | FrequencySeparation | SimplifyPaths | BendText | DistortText | TextOnPath | FlipTextSide | ConvertToPointText | ConvertToTextBox | ConvertToPaths | CanvasSize | ImageSize)).then_some(Writes),
         UiAction::Layer { action } => match action {
             LayerAction::DuplicateSelected | LayerAction::Duplicate { .. } => Some(Reads),
             LayerAction::Flatten | LayerAction::Clear { .. } | LayerAction::RasterizeSource { .. }

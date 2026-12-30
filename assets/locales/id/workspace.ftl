@@ -1319,7 +1319,6 @@ workspace-tool-description-export-brush-set = Ekspor set kuas aktif
 workspace-tool-brush-set-description = Beralih langsung ke set kuas ini
 workspace-refusal-brushes-changed-in-another-window = Kuas berubah di jendela lain. Coba lagi.
 workspace-tool-description-import-report = Tinjau perubahan atau bagian yang tidak diimpor dari file asli
-workspace-tool-description-adjust-letters = Geser, putar, ubah skala, ganti warna, dan atur urutan tiap huruf
 workspace-tool-description-balloon = Seret untuk membuat balon kata lalu ketik di dalamnya
 workspace-tool-description-selection-snap = Lukis di dalam objek, atau gambar mengelilinginya dengan laso, untuk memilihnya sampai ke tepinya
 quick-menu-starter-name = Utama

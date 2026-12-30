@@ -986,7 +986,7 @@ impl<R: layer_render::CanvasRenderer> UiSession<R> {
         for item in items {
             builder.push_option(target, &item.option);
             if let Some(menu) = item.menu { builder.push_menu_sections(target, &self.canvas_bar_menu_sections(menu)); }
-            if matches!(&item.option, ToolOption::Choice { id: "text-align", .. }) && !self.letters.open() && self.typing.reading_allowed() {
+            if matches!(&item.option, ToolOption::Choice { id: "text-align", .. }) && self.typing.reading_allowed() {
                 builder.push_action(target, UiAction::Text { action: TextAction::OpenReading });
             }
         }
@@ -1041,7 +1041,7 @@ impl<R: layer_render::CanvasRenderer> UiSession<R> {
                 reset_slots.push((Arc::from(id), g, slot));
             }
             if let Some(menu) = item.menu { builder.push_menu_sections(target, &self.canvas_bar_menu_sections(menu)); }
-            if matches!(&item.option, ToolOption::Choice { id: "text-align", .. }) && !self.letters.open() && self.typing.reading_allowed() {
+            if matches!(&item.option, ToolOption::Choice { id: "text-align", .. }) && self.typing.reading_allowed() {
                 builder.push_action(target, UiAction::Text { action: TextAction::OpenReading });
             }
         }

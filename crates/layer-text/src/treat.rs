@@ -2,7 +2,8 @@ use crate::metrics::resolve_length;
 use layer_core::authored::{
     Affine64,
     text::{
-        PivotAnchor, Span, SpanBody, Story, TreatmentSpan, TreatmentUnit, WritingMode, canon_f64,
+        PivotAnchor, ResultCluster, Span, SpanBody, Story, TextResult, TreatmentSpan, TreatmentUnit, WritingMode,
+        canon_f64,
     },
 };
 
@@ -237,6 +238,35 @@ pub fn enclosing_treatments_for_byte(story: &Story, byte: usize) -> Vec<usize> {
         }
     }
     out
+}
+
+pub fn letter_cell(story: &Story, result: &TextResult, cluster: &ResultCluster) -> Option<CellBox> {
+    let base = cluster.source.base;
+    if cluster.source.aux.is_some() || base.len == 0 { return None; }
+    let line = result.fragments.get(cluster.fragment as usize)?;
+    let (story_start, story_end) = (base.start as usize, base.end()? as usize);
+    story.text.get(story_start..story_end)?;
+    let inline_len = cluster.advance[0].hypot(cluster.advance[1]);
+    let tangent = if inline_len > 1e-9 { cluster.advance.map(|side| side / inline_len) } else { line.tangent };
+    Some(CellBox {
+        story_start,
+        story_end,
+        base_size: story.base_char_style_at(story_start).size.unwrap_or(16.0),
+        basis: LocalBasis::from_tangent(cluster.origin, tangent),
+        inline_len,
+        ascent: line.ascent,
+        descent: line.descent,
+    })
+}
+
+pub fn letter_cells(story: &Story, result: &TextResult) -> Vec<CellBox> {
+    result.clusters.iter().filter_map(|cluster| letter_cell(story, result, cluster)).collect()
+}
+
+pub fn letter_drawn(story: &Story, cell: &CellBox, cells: &[CellBox]) -> (Affine64, i64) {
+    let treatments = enclosing_treatments_for_byte(story, cell.story_start);
+    let (drawn, _, order) = resolve_treatment_stack_transform(story, &treatments, cell, cells);
+    (drawn, order)
 }
 
 pub fn trailing_advance_delta(story: &Story, unit_start: usize, unit_end: usize, em_size: f64) -> f64 {

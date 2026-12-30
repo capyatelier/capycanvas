@@ -1,8 +1,8 @@
 use super::*;
 use super::effects::{PropertyControl, PropertyKind};
 use super::text_layout_queue::{TextChange, TextEditMode};
-use super::text_letter_properties::{PAIR_KERN_STEP_EM, PAIR_KERNING, PairKernSnapshot, mixed_label};
-use super::text_letters::{fill_style_for_color, letter_paint_color};
+use super::text_letter_properties::{PAIR_KERN_STEP_EM, PAIR_KERNING, PairKernSnapshot, letter_rows, mixed_label};
+use super::text_letters::{LetterAdjustment, fill_style_for_color, letter_adjustment, letter_paint_color};
 use super::text_look::{Shown, overlapping_char_styles, resolve_align};
 use super::vector_properties::{OutlineSpec, edit_stroke_property, outline_values, push_outline_controls};
 use crate::{font_replacements::{MissingFont, device_font_note, is_renamed_font, use_original_font}, fonts::{Emphasis, FontShelf, drawn_by}};
@@ -172,6 +172,7 @@ pub(super) struct TextPropertiesSnapshot {
     pub(super) leading_auto: Shown<bool>,
     pub(super) leading_px: Shown<f64>,
     pub(super) pair_kern: Option<PairKernSnapshot>,
+    pub(super) letters: Option<LetterAdjustment>,
     pub(super) scale_x: Shown<f64>,
     pub(super) scale_y: Shown<f64>,
     pub(super) baseline_px: Shown<f64>,
@@ -505,6 +506,7 @@ fn build_snapshot(
         leading_auto,
         leading_px,
         pair_kern,
+        letters: None,
         scale_x,
         scale_y,
         baseline_px,
@@ -541,6 +543,7 @@ fn build_snapshot(
 
 pub(super) fn controls(tp: &TextPropertiesSnapshot, l: &Localizer) -> Vec<PropertyControl> {
     let sec_char = l.text(MessageId::RESOURCES_TEXT_SECTION_CHARACTER).to_string();
+    let sec_letters = l.text(MessageId::TEXT_LETTERS).to_string();
     let sec_para = l.text(MessageId::RESOURCES_TEXT_SECTION_PARAGRAPH).to_string();
     let sec_box = l.text(MessageId::RESOURCES_TEXT_SECTION_BOX).to_string();
     let layer_token = occurrence_token(tp.layer);
@@ -660,6 +663,10 @@ pub(super) fn controls(tp: &TextPropertiesSnapshot, l: &Localizer) -> Vec<Proper
     }
     if let Some(rsize) = tp.reading_size_px {
         push(&sec_char, TEXT_READING_SIZE, MessageId::RESOURCES_TEXT_READING_SIZE, rsize.mixed, PropertyKind::Number { numeric: size_control }, EffectValue::Number(rsize.value as f32), EffectValue::Number(rsize.value as f32), false);
+    }
+
+    for (key, label, kind, value, rest, disabled) in letter_rows(tp.letters.as_ref()) {
+        push(&sec_letters, key, label, false, kind, value, rest, disabled);
     }
 
     let flow_opts: Arc<[Arc<str>]> = [MessageId::TEXT_FLOW_HORIZONTAL, MessageId::TEXT_FLOW_VERTICAL].map(|id| l.text(id)).into();
@@ -1006,6 +1013,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         if let Some(typed) = self.typing_property_target().filter(|typed| typed.layer == active) {
             let mut snap = build_snapshot(active, &[TextPart { story: &typed.story, frame: &typed.frame, result: typed.result.as_deref(), range: typed.range, outline: typed.item.and_then(outline_of), reading_range: typed.reading_range }], fonts, self.typing_pair_kern_snapshot(), desktop)?;
             snap.balloon = self.balloon_properties_for_text(active, typed.item, &typed.story, &typed.frame);
+            snap.letters = self.highlighted_letters().and_then(|(letters, picked)| letter_adjustment(&typed.story, letters, picked));
             return Some(snap);
         }
         let texts = self.texts_for_properties(active);

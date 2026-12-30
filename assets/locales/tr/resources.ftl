@@ -658,7 +658,6 @@ resources-text-letter-offset-y = Dikey kaydırma
 resources-text-letter-scale-x = Yatay ölçek
 resources-text-letter-scale-y = Dikey ölçek
 resources-text-letter-rotation = Döndürme
-resources-text-letter-order = Sıra
 resources-text-kerning = Harf aralığı
 resources-layer-type-text = Metin katmanı
 resources-text-section-character = Karakter

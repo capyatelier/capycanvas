@@ -36,14 +36,13 @@ pub enum CanvasBarKind {
     VectorPaths,
     VectorPoints,
     VectorSnap,
-    TextLetters,
     Settings,
     RefineEdge,
 }
 impl CanvasBarKind {
     /// Kinds that keep their completion at the bottom edge while the bar is turned off.
     fn essential(self) -> bool {
-        matches!(self, Self::Placement | Self::Transform | Self::Polygon | Self::Crop | Self::Picker | Self::TextLetters | Self::RefineEdge)
+        matches!(self, Self::Placement | Self::Transform | Self::Polygon | Self::Crop | Self::Picker | Self::RefineEdge)
     }
     pub(super) fn shortens(self) -> bool {
         matches!(self, Self::Transform | Self::Placement | Self::RefineEdge)
@@ -596,7 +595,6 @@ pub(super) struct CanvasBarKey {
     edits_text: Option<bool>,
     balloon: Option<(super::text_balloon::BalloonFitChoice, u32, u32, bool, bool)>,
     in_vector_group: bool,
-    letters: Option<super::text_letters::LettersBarKey>,
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -809,8 +807,6 @@ enum PlanItem {
     BalloonAddTail,
     BalloonFit,
     BalloonMargin,
-    LetterBar(super::text_letters::LetterBarAction),
-    FinishLetters,
     LeaveVectorGroup,
     Divider,
 }
@@ -820,7 +816,7 @@ impl PlanItem {
         let (primary, shown) = match self {
             Self::Command(id) | Self::Button(id, _) => (Some(id), &[][..]),
             Self::Menu(menu) => (menu.primary(), menu.shown()),
-            Self::RulerToggle(..) | Self::Divider | Self::EditText | Self::BalloonAddTail | Self::BalloonFit | Self::BalloonMargin | Self::LetterBar(_) | Self::FinishLetters | Self::LeaveVectorGroup => (None, &[][..]),
+            Self::RulerToggle(..) | Self::Divider | Self::EditText | Self::BalloonAddTail | Self::BalloonFit | Self::BalloonMargin | Self::LeaveVectorGroup => (None, &[][..]),
         };
         primary.into_iter().chain(shown.iter().copied())
     }
@@ -1086,19 +1082,6 @@ impl<R: CanvasRenderer> UiSession<R> {
                     PlanItem::Button(CommandId::ApplyTransform, MessageId::COMMON_DONE),
                 ],
                 placement: Some(CanvasBarPlacement::BottomEdge),
-            });
-        }
-        if self.letters.open() {
-            return Some(Plan {
-                kind: CanvasBarKind::TextLetters,
-                label: None,
-                items: vec![
-                    PlanItem::LetterBar(super::text_letters::LetterBarAction::SendBack),
-                    PlanItem::LetterBar(super::text_letters::LetterBarAction::BringForward),
-                    PlanItem::LetterBar(super::text_letters::LetterBarAction::Reset),
-                ],
-                completion: vec![PlanItem::FinishLetters],
-                placement: None,
             });
         }
         if self.typing.open() || self.trying_item() { return None; }
@@ -1373,7 +1356,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                     sections.insert(1, [CommandId::DuplicateVectorPaths, CommandId::ClearSelected].iter().map(item).collect());
                 }
                 if self.selected_text().is_some() {
-                    sections.insert(0, [CommandId::AdjustLetters, CommandId::TextOnPath].iter().map(item).collect());
+                    sections.insert(0, [CommandId::TextOnPath].iter().map(item).collect());
                     sections.insert(1, CONVERSIONS.iter().filter(|id| self.text_convert_refusal(**id).is_ok()).map(item).collect());
                 }
                 if !self.only_texts_selected() {
@@ -1495,13 +1478,12 @@ impl<R: CanvasRenderer> UiSession<R> {
             CanvasBarKind::Selection => self.canvas_bar.selection.as_ref().and_then(|s| s.1),
             CanvasBarKind::CloneSource => self.clone_disc_bounds(),
             CanvasBarKind::VectorPaths | CanvasBarKind::VectorPoints => self.selected_vector_bounds().or_else(|| self.vector_group_scope_bounds()),
-            CanvasBarKind::TextLetters => self.letters_bar_bounds(),
             CanvasBarKind::VectorSnap => self.recent_snap_bounds(),
         }
     }
 
     pub(super) fn canvas_bar_contact(&self) -> bool {
-        self.interaction.pointer.is_some() || self.touch.is_active() || self.vector_moves.gesturing() || self.balloons.dragging() || self.vector_points.gesturing() || self.vector_correct.gesturing() || self.vector_lines.active() || self.letters.gesturing()
+        self.interaction.pointer.is_some() || self.touch.is_active() || self.vector_moves.gesturing() || self.balloons.dragging() || self.vector_points.gesturing() || self.vector_correct.gesturing() || self.vector_lines.active()
     }
 
     /// Escape dismisses what the bar edits: a selected object, guide or Clone
@@ -1615,7 +1597,6 @@ impl<R: CanvasRenderer> UiSession<R> {
             edits_text: plan.items.contains(&PlanItem::EditText).then(|| self.vector_paths_editable()),
             balloon: self.selected_balloon_bar_values().map(|(fit, m, em, sep, clip)| (fit, m.round().max(0.0) as u32, em.round().max(0.0) as u32, sep, clip)),
             in_vector_group: plan.completion.contains(&PlanItem::LeaveVectorGroup),
-            letters: self.letters_bar_key().filter(|_| plan.kind == CanvasBarKind::TextLetters),
         };
         if self.canvas_bar.key.as_ref() == Some(&key) {
             return false;
@@ -1648,7 +1629,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                     continue;
                 }
                 PlanItem::Command(id) => id,
-                PlanItem::Menu(_) | PlanItem::Button(..) | PlanItem::RulerToggle(..) | PlanItem::EditText | PlanItem::BalloonAddTail | PlanItem::BalloonFit | PlanItem::BalloonMargin | PlanItem::LetterBar(_) | PlanItem::FinishLetters | PlanItem::LeaveVectorGroup => {
+                PlanItem::Menu(_) | PlanItem::Button(..) | PlanItem::RulerToggle(..) | PlanItem::EditText | PlanItem::BalloonAddTail | PlanItem::BalloonFit | PlanItem::BalloonMargin | PlanItem::LeaveVectorGroup => {
                     items.push(CanvasBarItem { separated: std::mem::take(&mut separated), ..self.canvas_bar_item(entry) });
                     continue;
                 }
@@ -1681,7 +1662,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         }
         let mut completion: Vec<CanvasBarItem> = plan.completion.iter().map(|&item| self.canvas_bar_item(item)).collect();
         if let Some(first) = completion.first_mut() {
-            first.separated = !items.is_empty() && (first.icon_only || plan.kind == CanvasBarKind::TextLetters);
+            first.separated = !items.is_empty() && first.icon_only;
         }
         self.state.canvas_bar = Some(CanvasBarView {
             context: CanvasBarContext {
@@ -1739,7 +1720,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                 label,
                 items,
                 entries,
-                completion: if typing { settings::text_completion(self.localization(), self.panel_is_presented(crate::Panel::Properties)) } else { Vec::new() },
+                completion: if typing { settings::text_completion(self.localization(), self.panel_is_presented(crate::Panel::Properties), self.picks_letters()) } else { Vec::new() },
                 resettable: self.state.workspace.layout.bar_settings.contains_key(key),
             });
         }
@@ -2070,34 +2051,6 @@ impl<R: CanvasRenderer> UiSession<R> {
                     setting: Some(CanvasBarSetting { id: BALLOON_MARGIN_CHOICE.into(), face: CanvasBarFace::ChoiceWord, row: CanvasBarRow::Bottom, dot_roles: Vec::new() }),
                     reset_plan: None,
                 };
-            }
-            PlanItem::LetterBar(kind) => {
-                use super::text_letters::LetterBarAction;
-                let (id, label_id, action) = match kind {
-                    LetterBarAction::SendBack => ("text-letters-send-back", MessageId::TEXT_LETTERS_SEND_BACK, TextAction::SendLetterBack),
-                    LetterBarAction::BringForward => ("text-letters-bring-forward", MessageId::TEXT_LETTERS_BRING_FORWARD, TextAction::BringLetterForward),
-                    LetterBarAction::Reset => ("text-letters-reset", MessageId::TEXT_LETTERS_RESET_LETTER, TextAction::ResetLetter),
-                };
-                let enabled = self.letters_bar_item_enabled(kind);
-                let disabled_reason = (!enabled).then(|| {
-                    self.localization().text(if self.letters.picked().is_none() {
-                        MessageId::TEXT_LETTERS_PICK_FIRST
-                    } else {
-                        MessageId::TEXT_LETTERS_NOTHING_TO_RESET
-                    })
-                });
-                let button = ToolSetItem {
-                    enabled, disabled_reason, tooltip: None, label: self.localization().text(label_id), icon: "",
-                    action: UiAction::Text { action }, tap_action: None, selected: false, preview: None, changed: false,
-                };
-                return CanvasBarItem::from_item(id, button, false, false);
-            }
-            PlanItem::FinishLetters => {
-                let done = ToolSetItem {
-                    enabled: true, disabled_reason: None, tooltip: None, label: self.localization().text(MessageId::COMMON_DONE), icon: "",
-                    action: UiAction::Text { action: TextAction::Done }, tap_action: None, selected: false, preview: None, changed: false,
-                };
-                return CanvasBarItem::from_item("text-letters-done", done, false, true);
             }
             PlanItem::LeaveVectorGroup => {
                 let done = ToolSetItem {
@@ -2442,12 +2395,11 @@ impl<R: CanvasRenderer> UiSession<R> {
             | CanvasBarKind::RefineEdge
             | CanvasBarKind::Guide
             | CanvasBarKind::Settings => Vec::new(),
-            CanvasBarKind::Selection | CanvasBarKind::CloneSource | CanvasBarKind::VectorPaths | CanvasBarKind::VectorPoints | CanvasBarKind::VectorSnap | CanvasBarKind::TextLetters => {
+            CanvasBarKind::Selection | CanvasBarKind::CloneSource | CanvasBarKind::VectorPaths | CanvasBarKind::VectorPoints | CanvasBarKind::VectorSnap => {
                 let [x0, y0, x1, y1] = match kind {
                     CanvasBarKind::Selection => match self.canvas_bar.selection.as_ref().and_then(|s| s.1) { Some(bounds) => bounds, None => return Vec::new() },
                     CanvasBarKind::CloneSource => match self.clone_disc_bounds() { Some(bounds) => bounds, None => return Vec::new() },
                     CanvasBarKind::VectorSnap => match self.recent_snap_bounds() { Some(bounds) => bounds, None => return Vec::new() },
-                    CanvasBarKind::TextLetters => match self.letters_bar_bounds() { Some(bounds) => bounds, None => return Vec::new() },
                     _ => match self.selected_vector_bounds().or_else(|| self.vector_group_scope_bounds()) { Some(bounds) => bounds, None => return Vec::new() },
                 };
                 let to_logical = self.document_to_logical();
@@ -2700,7 +2652,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                 };
                 let mut sections: Vec<_> = [Some(items), ways.as_ref()].into_iter().flatten().map(|items| choice_items(items, true, &wrap)).collect();
                 if *id == "text-align" && self.typing.open() {
-                    let allowed = !self.letters.open() && self.typing.reading_allowed();
+                    let allowed = self.typing.reading_allowed();
                     let action = allowed.then(|| wrap(UiAction::Text { action: TextAction::OpenReading })).flatten();
                     sections.push(vec![ContextMenuItem {
                         enabled: action.is_some(),

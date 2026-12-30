@@ -659,7 +659,6 @@ resources-text-letter-offset-y = Deslocamento vertical
 resources-text-letter-scale-x = Escala horizontal
 resources-text-letter-scale-y = Escala vertical
 resources-text-letter-rotation = Rotação
-resources-text-letter-order = Ordem
 resources-text-kerning = Espaçamento entre pares
 resources-layer-type-text = Camada de texto
 resources-text-section-character = Caractere

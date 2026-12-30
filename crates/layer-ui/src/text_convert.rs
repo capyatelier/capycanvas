@@ -129,7 +129,7 @@ impl<R: CanvasRenderer> UiSession<R> {
     }
     pub(super) fn show_text_paths(&mut self) -> Result<bool, String> {
         let made = self.typing.to_paths.as_ref().is_some_and(|text| text.made.is_some());
-        if !made || self.trying() || self.typing.open() || self.letters.open() || self.document_idle_reason().is_some() { return Ok(false); }
+        if !made || self.trying() || self.typing.open() || self.document_idle_reason().is_some() { return Ok(false); }
         let Some(TextToPaths { owner, at: (layer, item), was, made: Some(made), .. }) = self.typing.to_paths.take() else { return Ok(false) };
         let document = self.engine.document();
         if document.owner != owner || document.is_locked(layer) { return Ok(false); }

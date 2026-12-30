@@ -1068,6 +1068,7 @@ pub(super) fn measure_option_width(spec: &OptionWidthSpec<'_>, theme: &CapyTheme
         ToolOption::Gradient(_) => (150.0 + clearance * 2.0).ceil(),
         ToolOption::Checklist { label, items, .. } => {
             if face == Some(layer_ui::CanvasBarFace::Toggle) && items.len() == 1 {
+                if spec.icon_only && spec.icon.is_some() { return spec.tile_size; }
                 let caption = if spec.label.is_empty() { items[0].label.as_ref() } else { spec.label };
                 if !spec.icon_only && text_w(caption) + m.spacing.sm * 2.0 <= spec.tile_size {
                     return spec.tile_size;

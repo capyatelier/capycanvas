@@ -1,7 +1,7 @@
 mod text_letters_tests {
     use super::*;
     use std::collections::BTreeSet;
-    use crate::session::text_letters::{build_letter_geometry, compute_picked_frame};
+    use crate::session::text_letters::LetterGeometry;
     use crate::session::transform_frame::FrameHandle;
     use layer_core::authored::{
         text::{
@@ -12,6 +12,9 @@ mod text_letters_tests {
     };
     use layer_core::color::{RgbColor, RgbSpace};
     use layer_core::EffectValue;
+    use layer_engine::ToolKind;
+    use layer_render::CursorSegment;
+    use layer_text::{CaretPos, SelectionRange};
 
     const LETTERS_AT: [f64; 2] = [240.0, 260.0];
 
@@ -390,7 +393,7 @@ mod text_letters_tests {
 
     fn unit_center_doc(s: &UiSession<Recorder>, layer: OccurrenceHandle, item: ItemId, byte_start: usize) -> [f64; 2] {
         let ed = s.editable_text_with_transforms(layer, item).unwrap();
-        let geom = build_letter_geometry(&ed.story, &ed.result);
+        let geom = LetterGeometry::new(&ed.story, &ed.result);
         let unit = geom.units.iter().find(|u| u.range.start as usize == byte_start).expect("unit at byte_start");
         let quad = unit.treated_quads[0];
         let cx = 0.25 * (quad[0][0] + quad[1][0] + quad[2][0] + quad[3][0]);
@@ -398,13 +401,19 @@ mod text_letters_tests {
         ed.plane.map([cx, cy]).expect("mapped unit center")
     }
 
-    fn picked_handle_doc(s: &UiSession<Recorder>, layer: OccurrenceHandle, item: ItemId, want: FrameHandle) -> [f64; 2] {
-        let picked = s.letters.picked().expect("picked letter range");
-        let ed = s.editable_text_with_transforms(layer, item).unwrap();
-        let geom = build_letter_geometry(&ed.story, &ed.result);
-        let info = compute_picked_frame(&ed.story, &geom, picked, &ed.plane).expect("picked frame");
-        let reach = f64::from(s.ruler_reach());
-        info.frame.handles(reach).into_iter().find(|(h, _)| *h == want).expect("handle").1
+    fn picked(s: &UiSession<Recorder>) -> Option<TextRange> { s.highlighted_letters().map(|(_, picked)| picked) }
+
+    fn pick_letters(s: &mut UiSession<Recorder>) {
+        text(s, TextAction::Edit);
+        text(s, TextAction::Letters { on: true });
+    }
+
+    fn picked_handle_doc(s: &UiSession<Recorder>, want: FrameHandle) -> [f64; 2] {
+        let around = s.letter_box().expect("a box around the picked letters");
+        match want {
+            FrameHandle::Rotate => around.turn_stem()[1],
+            want => around.resize_handles().into_iter().find(|(corner, _)| FrameHandle::Scale(*corner) == want).expect("handle").1,
+        }
     }
 
     fn click_doc(s: &mut UiSession<Recorder>, t: u64, at: [f64; 2]) {
@@ -463,16 +472,13 @@ mod text_letters_tests {
         s.state.layer_properties.controls.iter().find(|c| c.key == key).map(|c| c.value.clone())
     }
 
-    fn more_menu_commands(s: &UiSession<Recorder>) -> Vec<CommandId> {
-        let ctx = s.state.canvas_bar.as_ref().expect("canvas bar").context;
-        s.canvas_bar_more_raw_sections(ctx)
-            .into_iter()
-            .flatten()
-            .filter_map(|item| match item.action {
-                Some(UiAction::Invoke { command }) => Some(command),
-                _ => None,
-            })
-            .collect()
+    const LETTER_ROWS: [&str; 8] = [
+        "text_letter_offset_x", "text_letter_offset_y", "text_letter_scale_x", "text_letter_scale_y",
+        "text_letter_rotation", "text_letter_send_back", "text_letter_bring_forward", "text_letter_reset",
+    ];
+
+    fn row_enabled(s: &UiSession<Recorder>, key: &str) -> bool {
+        !s.state.layer_properties.controls.iter().find(|c| c.key == key).unwrap_or_else(|| panic!("no row {key}")).disabled
     }
 
     #[test]
@@ -480,27 +486,16 @@ mod text_letters_tests {
         let mut s = letters_session();
         let (layer, item) = create_text(&mut s, "KRAKOOM!", 64.0, TextFlow::Horizontal, None);
 
-        assert!(more_menu_commands(&s).contains(&CommandId::AdjustLetters), "More menu on selected text offers Adjust Letters");
-        invoke(&mut s, CommandId::AdjustLetters);
-        assert!(s.letters.open());
-
-        let bar = s.state.canvas_bar.as_ref().expect("adjusting letters bar");
-        assert_eq!(bar.context.kind, CanvasBarKind::TextLetters);
-        let labels: Vec<&str> = bar.items.iter().map(|i| &*i.label).collect();
-        assert_eq!(labels, ["Send Back", "Bring Forward", "Reset Letter"]);
-        assert_eq!(bar.completion.len(), 1);
-        assert!(bar.completion[0].accent && &*bar.completion[0].label == "Done");
-        assert!(bar.completion[0].separated);
-        assert!(!s.letters_bar_item_enabled(crate::session::text_letters::LetterBarAction::SendBack));
-        assert!(!s.letters_bar_item_enabled(crate::session::text_letters::LetterBarAction::Reset));
+        pick_letters(&mut s);
+        assert!(s.picks_letters() && s.letter_box().is_none());
+        assert!(LETTER_ROWS.iter().all(|key| !row_enabled(&s, key)), "nothing is highlighted yet");
 
         let a_center = unit_center_doc(&s, layer, item, 2);
         let (_, res_before) = current_text(&s, layer, item);
         let a_ink_before = cluster_first_instance_xy(&res_before, 2);
         click_doc(&mut s, 100, a_center);
-        assert_eq!(s.letters.picked(), Some(TextRange::new(2, 1)));
-        assert!(s.letters_bar_item_enabled(crate::session::text_letters::LetterBarAction::SendBack));
-        assert!(!s.letters_bar_item_enabled(crate::session::text_letters::LetterBarAction::Reset));
+        assert_eq!(picked(&s), Some(TextRange::new(2, 1)));
+        assert!(LETTER_ROWS.iter().all(|key| row_enabled(&s, key) == (*key != "text_letter_reset")));
 
         let steps_before_move = s.engine.undo_len();
         drag_doc(&mut s, 200, a_center, [a_center[0] + 8.0, a_center[1] - 12.0], [a_center[0] + 16.0, a_center[1] - 32.0]);
@@ -512,10 +507,10 @@ mod text_letters_tests {
         assert!(ox.value > 0.15 && oy.value < -0.35, "moved right and up in em: {:?}", [ox.value, oy.value]);
         let a_ink_moved = cluster_first_instance_xy(&res_moved, 2);
         assert!(a_ink_moved[1] < a_ink_before[1] - 20.0);
-        assert!(s.letters_bar_item_enabled(crate::session::text_letters::LetterBarAction::Reset));
+        assert!(row_enabled(&s, "text_letter_reset"));
 
         let steps_before_scale = s.engine.undo_len();
-        let corner = picked_handle_doc(&s, layer, item, FrameHandle::Scale([1.0, 1.0]));
+        let corner = picked_handle_doc(&s, FrameHandle::Scale([1.0, 1.0]));
         drag_doc(&mut s, 300, corner, [corner[0] + 10.0, corner[1] + 10.0], [corner[0] + 24.0, corner[1] + 24.0]);
         assert_eq!(s.engine.undo_len(), steps_before_scale + 1, "one undo step for scale drag");
         let (story_scaled, _) = current_text(&s, layer, item);
@@ -525,7 +520,7 @@ mod text_letters_tests {
         assert_eq!(tr_s.pivot.map(|p| p.anchor), Some(PivotAnchor::Center));
 
         let steps_before_turn = s.engine.undo_len();
-        let rot = picked_handle_doc(&s, layer, item, FrameHandle::Rotate);
+        let rot = picked_handle_doc(&s, FrameHandle::Rotate);
         drag_doc(&mut s, 400, rot, [rot[0] + 20.0, rot[1] + 5.0], [rot[0] + 45.0, rot[1] + 20.0]);
         assert_eq!(s.engine.undo_len(), steps_before_turn + 1, "one undo step for rotate drag");
         let (story_turned, _) = current_text(&s, layer, item);
@@ -534,9 +529,9 @@ mod text_letters_tests {
 
         let red = RgbColor::new(RgbSpace::Srgb, [0.95, 0.2, 0.1, 1.0]).unwrap();
         run_action(&mut s, UiAction::Color { action: ColorAction::Definition { color: red } });
-        assert!(s.letters.open(), "Color keeps letter mode open");
+        assert_eq!(picked(&s), Some(TextRange::new(2, 1)), "the color keeps the highlight");
         run_action(&mut s, UiAction::SetToolSetting { id: "size".into(), value: 84.0 });
-        assert!(s.letters.open(), "Size keeps letter mode open");
+        assert_eq!(picked(&s), Some(TextRange::new(2, 1)), "the size keeps the highlight");
 
         let (story_styled, _) = current_text(&s, layer, item);
         assert_eq!(crate::session::text_letters::char_style_at(&story_styled, 2).size, Some(84.0));
@@ -546,8 +541,8 @@ mod text_letters_tests {
         });
         assert_eq!(a_color, Some(red));
 
-        assert_eq!(property_value(&s, "text_letter_size"), Some(EffectValue::Number(84.0)));
-        assert_eq!(property_value(&s, "text_letter_color"), Some(EffectValue::Color(red)));
+        assert_eq!(property_value(&s, "text_size"), Some(EffectValue::Number(84.0)));
+        assert_eq!(property_value(&s, "text_color"), Some(EffectValue::Color(red)));
         assert!(matches!(property_value(&s, "text_letter_rotation"), Some(EffectValue::Number(deg)) if (f64::from(deg) - turn_rad.to_degrees()).abs() < 0.2));
 
         let layer_tok = occurrence_token(layer);
@@ -566,8 +561,6 @@ mod text_letters_tests {
         assert!(story_unreset.treatment_at(TextRange::new(2, 1)).is_some(), "Undo restores reset treatment");
 
         text(&mut s, TextAction::Done);
-        assert!(!s.letters.open());
-
         text(&mut s, TextAction::Edit);
         for _ in 0..4 {
             text(&mut s, TextAction::Erase { forward: false, span: TextSpan::Letter });
@@ -584,19 +577,19 @@ mod text_letters_tests {
     fn adjust_a_word_as_one_turns_around_one_point_and_typing_inside_joins_it() {
         let mut s = letters_session();
         let (layer, item) = create_text(&mut s, "BIG BANG", 60.0, TextFlow::Horizontal, None);
-        invoke(&mut s, CommandId::AdjustLetters);
+        pick_letters(&mut s);
 
         let b_pos = unit_center_doc(&s, layer, item, 0);
         let g_pos = unit_center_doc(&s, layer, item, 2);
         let mid = [(b_pos[0] + g_pos[0]) * 0.5, (b_pos[1] + g_pos[1]) * 0.5];
         drag_doc(&mut s, 100, b_pos, mid, g_pos);
-        assert_eq!(s.letters.picked(), Some(TextRange::new(0, 3)), "dragging across BIG picks it as one");
+        assert_eq!(picked(&s), Some(TextRange::new(0, 3)), "dragging across BIG picks it as one");
 
         let b_before = unit_center_doc(&s, layer, item, 0);
         let g_before = unit_center_doc(&s, layer, item, 2);
         let mid_before = [(b_before[0] + g_before[0]) * 0.5, (b_before[1] + g_before[1]) * 0.5];
 
-        let rot = picked_handle_doc(&s, layer, item, FrameHandle::Rotate);
+        let rot = picked_handle_doc(&s, FrameHandle::Rotate);
         let steps = s.engine.undo_len();
         drag_doc(&mut s, 200, rot, [rot[0] + 30.0, rot[1] + 10.0], [rot[0] + 60.0, rot[1] + 35.0]);
         assert_eq!(s.engine.undo_len(), steps + 1);
@@ -638,7 +631,7 @@ mod text_letters_tests {
         let (layer, item) = create_text(&mut s, "AB", 72.0, TextFlow::Horizontal, None);
         let layer_order_before: Vec<_> = s.engine.document().scene().order().to_vec();
 
-        invoke(&mut s, CommandId::AdjustLetters);
+        pick_letters(&mut s);
         let a_pos = unit_center_doc(&s, layer, item, 0);
         let b_pos = unit_center_doc(&s, layer, item, 1);
         click_doc(&mut s, 100, a_pos);
@@ -799,11 +792,11 @@ mod text_letters_tests {
         assert!(gids_of(&res0, teh_start as u64).contains(&6), "fatha mark is in teh cluster");
         assert!(gids_of(&res0, (teh_start + teh_len) as u64).contains(&10), "alef starts in joined fina form");
 
-        invoke(&mut s, CommandId::AdjustLetters);
+        pick_letters(&mut s);
         let teh_pos = unit_center_doc(&s, layer, item, teh_start);
         click_doc(&mut s, 100, teh_pos);
         assert_eq!(
-            s.letters.picked(),
+            picked(&s),
             Some(TextRange::new(teh_start as u64, teh_len as u64)),
             "Arabic base and its fatha mark are picked as one letter"
         );
@@ -811,9 +804,9 @@ mod text_letters_tests {
         let steps = s.engine.undo_len();
         drag_doc(&mut s, 200, teh_pos, [teh_pos[0], teh_pos[1] - 10.0], [teh_pos[0], teh_pos[1] - 28.0]);
         assert_eq!(s.engine.undo_len(), steps + 1);
-        let rot = picked_handle_doc(&s, layer, item, FrameHandle::Rotate);
+        let rot = picked_handle_doc(&s, FrameHandle::Rotate);
         drag_doc(&mut s, 240, rot, [rot[0] + 15.0, rot[1] + 5.0], [rot[0] + 35.0, rot[1] + 15.0]);
-        let corner = picked_handle_doc(&s, layer, item, FrameHandle::Scale([0.0, 0.0]));
+        let corner = picked_handle_doc(&s, FrameHandle::Scale([0.0, 0.0]));
         drag_doc(&mut s, 280, corner, [corner[0] - 6.0, corner[1] - 8.0], [corner[0] - 12.0, corner[1] - 16.0]);
         let orange = RgbColor::new(RgbSpace::Srgb, [0.85, 0.38, 0.1, 1.0]).unwrap();
         run_action(&mut s, UiAction::Color { action: ColorAction::Definition { color: orange } });
@@ -853,8 +846,8 @@ mod text_letters_tests {
         let alef_pos = unit_center_doc(&s, layer, item, alef_start);
         drag_doc(&mut s, 320, kaf_pos, [(kaf_pos[0] + alef_pos[0]) * 0.5, (kaf_pos[1] + alef_pos[1]) * 0.5], alef_pos);
         let joined_span = TextRange::new(0, (alef_start + "\u{0627}".len()) as u64);
-        assert_eq!(s.letters.picked(), Some(joined_span), "dragging across Arabic joined letters picks them as one");
-        let wrot = picked_handle_doc(&s, layer, item, FrameHandle::Rotate);
+        assert_eq!(picked(&s), Some(joined_span), "dragging across Arabic joined letters picks them as one");
+        let wrot = picked_handle_doc(&s, FrameHandle::Rotate);
         drag_doc(&mut s, 360, wrot, [wrot[0] + 15.0, wrot[1] + 5.0], [wrot[0] + 35.0, wrot[1] + 15.0]);
         assert!(current_text(&s, layer, item).0.treatment_at(joined_span).is_some());
         assert!(gids_of(&current_text(&s, layer, item).1, teh_start as u64).contains(&9), "joined word stays joined when turned as one");
@@ -873,16 +866,16 @@ mod text_letters_tests {
     }
 
     #[test]
-    fn vertical_japanese_adjust_one_letter_word_order_and_retype() {
+    fn vertical_japanese_letters_move_turn_reorder_and_keep_after_retyping() {
         let mut s = letters_session();
         let (layer, item) = create_text(&mut s, "東京東京", 52.0, TextFlow::Vertical, Some("noto-sans-cjk"));
-        invoke(&mut s, CommandId::AdjustLetters);
+        pick_letters(&mut s);
 
         let kyo_pos = unit_center_doc(&s, layer, item, 3);
         let (_, res0) = current_text(&s, layer, item);
         let kyo_xy0 = cluster_first_instance_xy(&res0, 3);
         click_doc(&mut s, 100, kyo_pos);
-        assert_eq!(s.letters.picked(), Some(TextRange::new(3, 3)));
+        assert_eq!(picked(&s), Some(TextRange::new(3, 3)));
 
         drag_doc(&mut s, 200, kyo_pos, [kyo_pos[0] + 18.0, kyo_pos[1] + 8.0], [kyo_pos[0] + 36.0, kyo_pos[1] + 18.0]);
         let (story1, res1) = current_text(&s, layer, item);
@@ -890,10 +883,10 @@ mod text_letters_tests {
         assert!(kyo_xy1[0] > kyo_xy0[0] + 25.0 && kyo_xy1[1] > kyo_xy0[1] + 12.0, "vertical drag follows screen dx and dy");
         assert!(story1.treatment_at(TextRange::new(3, 3)).is_some());
 
-        let kyo_rot = picked_handle_doc(&s, layer, item, FrameHandle::Rotate);
+        let kyo_rot = picked_handle_doc(&s, FrameHandle::Rotate);
         drag_doc(&mut s, 230, kyo_rot, [kyo_rot[0] + 15.0, kyo_rot[1] + 10.0], [kyo_rot[0] + 30.0, kyo_rot[1] + 20.0]);
         assert!(current_text(&s, layer, item).0.treatment_at(TextRange::new(3, 3)).unwrap().transform.unwrap().turn.abs() > 0.1);
-        let kyo_corner = picked_handle_doc(&s, layer, item, FrameHandle::Scale([0.0, 0.0]));
+        let kyo_corner = picked_handle_doc(&s, FrameHandle::Scale([0.0, 0.0]));
         drag_doc(&mut s, 260, kyo_corner, [kyo_corner[0] + 8.0, kyo_corner[1] - 6.0], [kyo_corner[0] + 16.0, kyo_corner[1] - 12.0]);
 
         let red = RgbColor::new(RgbSpace::Srgb, [0.9, 0.1, 0.1, 1.0]).unwrap();
@@ -910,9 +903,9 @@ mod text_letters_tests {
         let c2 = unit_center_doc(&s, layer, item, 6);
         let c3 = unit_center_doc(&s, layer, item, 9);
         drag_doc(&mut s, 300, c2, [(c2[0] + c3[0]) * 0.5, (c2[1] + c3[1]) * 0.5], c3);
-        assert_eq!(s.letters.picked(), Some(TextRange::new(6, 6)));
+        assert_eq!(picked(&s), Some(TextRange::new(6, 6)));
 
-        let rot = picked_handle_doc(&s, layer, item, FrameHandle::Rotate);
+        let rot = picked_handle_doc(&s, FrameHandle::Rotate);
         drag_doc(&mut s, 400, rot, [rot[0] + 15.0, rot[1] + 15.0], [rot[0] + 30.0, rot[1] + 30.0]);
         assert!(current_text(&s, layer, item).0.treatment_at(TextRange::new(6, 6)).unwrap().transform.unwrap().turn.abs() > 0.1);
 
@@ -939,7 +932,7 @@ mod text_letters_tests {
         let emoji_len = "\u{1F600}".len();
 
         let (layer, item) = create_text(&mut s, words, 60.0, TextFlow::Horizontal, Some("TestEmoji"));
-        invoke(&mut s, CommandId::AdjustLetters);
+        pick_letters(&mut s);
 
         for (start, len, t, dy) in [
             (accent_start, accent_len, 100u64, -20.0),
@@ -949,7 +942,7 @@ mod text_letters_tests {
             let p = unit_center_doc(&s, layer, item, start);
             click_doc(&mut s, t, p);
             assert_eq!(
-                s.letters.picked(),
+                picked(&s),
                 Some(TextRange::new(start as u64, len as u64)),
                 "cluster at {start} must be picked whole ({len} bytes)"
             );
@@ -972,34 +965,12 @@ mod text_letters_tests {
     }
 
     #[test]
-    fn adjust_letters_exits_on_escape_and_click_outside_and_refuses_locked_layer() {
-        let mut s = letters_session();
-        let (layer, _) = create_text(&mut s, "HEY", 60.0, TextFlow::Horizontal, None);
-
-        invoke(&mut s, CommandId::AdjustLetters);
-        assert!(s.letters.open());
-        key(&mut s, "escape", true, false, false);
-        key(&mut s, "escape", false, false, false);
-        assert!(!s.letters.open(), "Escape leaves Adjust Letters");
-
-        invoke(&mut s, CommandId::AdjustLetters);
-        assert!(s.letters.open());
-        click_doc(&mut s, 100, [10.0, 10.0]);
-        assert!(!s.letters.open(), "Clicking far outside text leaves Adjust Letters");
-
-        s.dispatch(UiAction::Layer { action: LayerAction::Lock { id: occurrence_token(layer), value: true } }).unwrap();
-        assert!(!s.command(CommandId::AdjustLetters).enabled);
-        assert!(s.dispatch(UiAction::Invoke { command: CommandId::AdjustLetters }).is_err());
-    }
-
-    #[test]
     fn color_and_properties_scrub_are_one_undo_step_and_mixed_word_shows_mixed_labels() {
         let mut s = letters_session();
         let (layer, item) = create_text(&mut s, "POW", 60.0, TextFlow::Horizontal, None);
-        invoke(&mut s, CommandId::AdjustLetters);
+        pick_letters(&mut s);
 
         let p_pos = unit_center_doc(&s, layer, item, 0);
-        let w_pos = unit_center_doc(&s, layer, item, 2);
         click_doc(&mut s, 100, p_pos);
         let steps_color = s.engine.undo_len();
         s.dispatch(UiAction::ColorContact { phase: ContactPhase::Down }).unwrap();
@@ -1010,12 +981,11 @@ mod text_letters_tests {
         s.dispatch(UiAction::ColorContact { phase: ContactPhase::Up }).unwrap();
         lay_out(&mut s);
         assert_eq!(s.engine.undo_len(), steps_color + 1, "color scrub commits as one undo step");
-        let steps_size = s.engine.undo_len();
-        s.dispatch(UiAction::ToolSettingContact { id: "size".into(), phase: ContactPhase::Down, value: Some(68.0), gesture_id: 7 }).unwrap();
-        s.dispatch(UiAction::ToolSettingContact { id: "size".into(), phase: ContactPhase::Move, value: Some(74.0), gesture_id: 7 }).unwrap();
-        s.dispatch(UiAction::ToolSettingContact { id: "size".into(), phase: ContactPhase::Up, value: Some(80.0), gesture_id: 7 }).unwrap();
-        lay_out(&mut s);
-        assert_eq!(s.engine.undo_len(), steps_size + 1, "size scrub commits as one undo step");
+        text(&mut s, TextAction::Look { look: TextLook::Size(80.0) });
+        text(&mut s, TextAction::Done);
+        pick_letters(&mut s);
+        let p_pos = unit_center_doc(&s, layer, item, 0);
+        click_doc(&mut s, 150, p_pos);
 
         let tok = occurrence_token(layer);
         let steps_prop = s.engine.undo_len();
@@ -1042,23 +1012,26 @@ mod text_letters_tests {
         let turn_deg = current_text(&s, layer, item).0.treatment_at(TextRange::new(0, 1)).unwrap().transform.unwrap().turn.to_degrees();
         assert!((turn_deg - 30.0).abs() < 1e-4);
 
+        let w_pos = unit_center_doc(&s, layer, item, 2);
         click_doc(&mut s, 200, w_pos);
         let size_setting = s.state.tool_settings.iter().find(|st| st.id == "size").unwrap().value;
         assert!((size_setting - 60.0).abs() < 1e-4, "size slider follows clicked letter size");
 
         drag_doc(&mut s, 300, p_pos, [(p_pos[0] + w_pos[0]) * 0.5, p_pos[1]], w_pos);
-        assert_eq!(s.letters.picked(), Some(TextRange::new(0, 3)));
-        let size_label = &s.state.layer_properties.controls.iter().find(|c| c.key == "text_letter_size").unwrap().label;
-        let color_label = &s.state.layer_properties.controls.iter().find(|c| c.key == "text_letter_color").unwrap().label;
+        assert_eq!(picked(&s), Some(TextRange::new(0, 3)));
+        let size_label = &s.state.layer_properties.controls.iter().find(|c| c.key == "text_size").unwrap().label;
+        let color_label = &s.state.layer_properties.controls.iter().find(|c| c.key == "text_color").unwrap().label;
         assert!(size_label.contains("mixed"), "mixed word size label: {size_label}");
         assert!(color_label.contains("mixed"), "mixed word color label: {color_label}");
     }
 
-    fn pen_step(s: &mut UiSession<Recorder>, phase: PenPhase, t: u64, doc_pt: [f64; 2]) {
+    fn pen_step(s: &mut UiSession<Recorder>, phase: PenPhase, t: u64, doc_pt: [f64; 2]) { step_with(s, ToolKind::Mouse, phase, t, doc_pt); }
+
+    fn step_with(s: &mut UiSession<Recorder>, tool: ToolKind, phase: PenPhase, t: u64, doc_pt: [f64; 2]) -> UiChange {
         let mut e = event(s, t, phase, if matches!(phase, PenPhase::Up | PenPhase::Cancel) { 0.0 } else { 0.5 });
-        e.surface_position = surface_at(s, doc_pt);
+        (e.surface_position, e.tool) = (surface_at(s, doc_pt), tool);
         s.pen(e);
-        s.frame(t * 10_000_000, t * 10_000_000).unwrap();
+        s.frame(t * 10_000_000, t * 10_000_000).unwrap()
     }
 
     #[test]
@@ -1072,7 +1045,7 @@ mod text_letters_tests {
             let document = s.engine.document();
             let edit = document.vector_object_edit(layer, reshape(document.scene().vector_layer(layer).unwrap(), item)).unwrap();
             s.engine.apply_edit(edit).unwrap();
-            run_action(&mut s, UiAction::Invoke { command: CommandId::AdjustLetters });
+            pick_letters(&mut s);
             let drawn = |s: &UiSession<Recorder>| {
                 let object = s.engine.document().scene().vector_layer(layer).unwrap();
                 let (paths, _) = object.text_to_paths(item).unwrap();
@@ -1081,9 +1054,9 @@ mod text_letters_tests {
             };
             let at = unit_center_doc(&s, layer, item, 3);
             click_doc(&mut s, 100, at);
-            assert_eq!(s.letters.picked(), Some(TextRange::new(3, 1)), "{name}");
+            assert_eq!(picked(&s), Some(TextRange::new(3, 1)), "{name}");
             let around = |s: &UiSession<Recorder>| {
-                let (frame, _) = s.letters_hit_frame().unwrap();
+                let frame = s.letter_box().unwrap().letters;
                 let ([x0, y0, x1, y1], _) = drawn(s);
                 let corners = [[0., 0.], [1., 0.], [1., 1.], [0., 1.]].map(|corner| frame.at(corner));
                 let side = |axis: usize, pick: fn(f64, f64) -> f64| corners.iter().map(|p| p[axis]).reduce(pick).unwrap();
@@ -1092,11 +1065,10 @@ mod text_letters_tests {
                 let [x, y] = frame.at([0.5, 0.5]);
                 assert!((x - (x0 + x1) * 0.5).hypot(y - (y0 + y1) * 0.5) < 25., "{name}: {x} {y} in the middle of {:?}", [x0, y0, x1, y1]);
                 let mut overlay = Vec::new();
-                s.append_letter_overlay(&mut overlay);
-                let of = |marker: f32| overlay.iter().filter(move |segment| segment.marker == marker);
-                let squares: Vec<_> = of(2.).map(|square| [0, 1].map(|axis| (square.from[axis] + square.to[axis]) * 0.5)).collect();
-                assert_eq!(of(0.).count(), 4, "{name}");
-                assert!(of(0.).all(|side| squares.iter().any(|at| (at[0] - side.from[0]).hypot(at[1] - side.from[1]) < 0.01)), "{name}: the dashed frame passes through its corner handles: {overlay:?}");
+                s.append_text_overlay(&mut overlay);
+                let of = |marker: f32| overlay.iter().filter(move |segment| segment.marker == marker).collect::<Vec<_>>();
+                let squares: Vec<_> = of(2.).iter().map(|square| [0, 1].map(|axis| (square.from[axis] + square.to[axis]) * 0.5)).collect();
+                assert!(of(0.).iter().rev().take(4).all(|side| squares.iter().any(|at| (at[0] - side.from[0]).hypot(at[1] - side.from[1]) < 0.01)), "{name}: the dashed frame passes through its corner handles: {overlay:?}");
             };
             around(&s);
             let (was, steps) = (drawn(&s).1, s.engine.undo_len());
@@ -1107,7 +1079,7 @@ mod text_letters_tests {
             let went = (now[0] - was[0]).hypot(now[1] - was[1]);
             assert!((went - 40.).abs() < 4., "{name}: {went}");
             around(&s);
-            let corner = picked_handle_doc(&s, layer, item, FrameHandle::Scale([1., 1.]));
+            let corner = picked_handle_doc(&s, FrameHandle::Scale([1., 1.]));
             drag_doc(&mut s, 300, corner, corner, corner);
             assert_eq!(s.engine.undo_len(), steps + 1, "{name}: a press on a corner changes nothing");
         }
@@ -1117,14 +1089,14 @@ mod text_letters_tests {
     fn drag_with_late_worker_replies_moves_frame_immediately_wins_last_and_commits_once() {
         let mut s = letters_session();
         let (layer, item) = create_text(&mut s, "KRAKOOM!", 64.0, TextFlow::Horizontal, None);
-        invoke(&mut s, CommandId::AdjustLetters);
+        pick_letters(&mut s);
         lay_out(&mut s);
 
         let a0 = unit_center_doc(&s, layer, item, 2);
         let (_, res0) = current_text(&s, layer, item);
         let ink0 = cluster_first_instance_xy(&res0, 2);
         click_doc(&mut s, 100, a0);
-        let frame0_pivot = s.letters_hit_frame().unwrap().0.pivot;
+        let frame0_pivot = s.letter_box().unwrap().letters.pivot;
         let steps0 = s.engine.undo_len();
 
         let p1 = [a0[0] + 10.0, a0[1] - 12.0];
@@ -1134,7 +1106,7 @@ mod text_letters_tests {
         pen_step(&mut s, PenPhase::Down, 200, a0);
         pen_step(&mut s, PenPhase::Move, 210, p1);
         let job1 = s.take_text_layout().expect("worker job for step 1");
-        let frame1_pivot = s.letters_hit_frame().unwrap().0.pivot;
+        let frame1_pivot = s.letter_box().unwrap().letters.pivot;
         assert!((frame1_pivot[0] - (frame0_pivot[0] + 10.0)).abs() < 1.5, "frame follows pointer at step 1 before worker replies");
         assert!((frame1_pivot[1] - (frame0_pivot[1] - 12.0)).abs() < 1.5);
         assert_eq!(cluster_first_instance_xy(&current_text(&s, layer, item).1, 2), ink0, "ink waits for worker reply");
@@ -1143,17 +1115,17 @@ mod text_letters_tests {
         pen_step(&mut s, PenPhase::Move, 230, p3);
         pen_step(&mut s, PenPhase::Up, 240, p3);
         assert_eq!(s.engine.undo_len(), steps0, "releasing while worker busy does not block or double-commit");
-        let frame3_pivot = s.letters_hit_frame().unwrap().0.pivot;
+        let frame3_pivot = s.letter_box().unwrap().letters.pivot;
         assert!((frame3_pivot[0] - (frame0_pivot[0] + 30.0)).abs() < 1.5, "frame stays at dropped position before reply");
         assert!((frame3_pivot[1] - (frame0_pivot[1] - 40.0)).abs() < 1.5);
 
         s.finish_text_layout(job1.run()).unwrap();
-        assert_eq!(s.engine.undo_len(), steps0, "late reply for step 1 previews but does not commit stale position");
+        assert_eq!(s.engine.undo_len(), steps0 + 1, "the first reply opens the one undo step of the drag");
 
         let job_last = s.take_text_layout().expect("newest coalesced job for step 3");
         assert!(s.take_text_layout().is_none(), "intermediate step 2 coalesced away");
         s.finish_text_layout(job_last.run()).unwrap();
-        assert_eq!(s.engine.undo_len(), steps0 + 1, "one undo step once newest reply commits");
+        assert_eq!(s.engine.undo_len(), steps0 + 1, "the newest reply joins the same undo step");
         let (_, res_final) = current_text(&s, layer, item);
         let ink_final = cluster_first_instance_xy(&res_final, 2);
         assert!((ink_final[0] - (ink0[0] + 30.0)).abs() < 2.0, "last position wins: {ink_final:?} vs {ink0:?}");
@@ -1191,7 +1163,7 @@ mod text_letters_tests {
         let (layer, item) = create_text(&mut s, "POW!", 64.0, TextFlow::Horizontal, None);
 
         layout.ready.store(false, std::sync::atomic::Ordering::Release);
-        invoke(&mut s, CommandId::AdjustLetters);
+        pick_letters(&mut s);
         assert!(s.uses_fonts() && s.take_text_layout().is_none(), "preloading asks for the font files without laying out text");
 
         let o0 = unit_center_doc(&s, layer, item, 1);
@@ -1207,7 +1179,6 @@ mod text_letters_tests {
         pen_step(&mut s, PenPhase::Up, 220, p_end);
         let pending_job = s.take_text_layout().expect("edit job dispatched");
         s.finish_text_layout(pending_job.run()).unwrap();
-        assert!(s.text_edits.has_pending(), "waits for the font");
         assert_eq!(s.engine.undo_len(), steps0, "waiting for font is not an error and does not commit prematurely");
         assert!(s.take_text_layout().is_none(), "does not spin while font is still loading");
 
@@ -1215,7 +1186,6 @@ mod text_letters_tests {
         s.fonts_arrived();
         let ready_job = s.take_text_layout().expect("font arrival resumes waiting edit");
         s.finish_text_layout(ready_job.run()).unwrap();
-        assert!(!s.text_edits.has_pending());
         assert_eq!(s.engine.undo_len(), steps0 + 1, "commits once after font arrives");
         let (_, res1) = current_text(&s, layer, item);
         assert!(cluster_first_instance_xy(&res1, 1)[1] < ink0[1] - 25.0);
@@ -1230,7 +1200,7 @@ mod text_letters_tests {
         let mut s = reopened_with(&s, &fonts);
         let (layer, item, ..) = saved_texts(&s).remove(0);
         s.edit_text(layer, item, None).unwrap();
-        s.dispatch(UiAction::Text { action: TextAction::AdjustLetters }).unwrap();
+        s.dispatch(UiAction::Text { action: TextAction::Letters { on: true } }).unwrap();
         let at = unit_center_doc(&s, layer, item, 1);
         pen_step(&mut s, PenPhase::Down, 100, at);
         pen_step(&mut s, PenPhase::Up, 110, at);
@@ -1239,7 +1209,7 @@ mod text_letters_tests {
         pen_step(&mut s, PenPhase::Move, 210, [at[0], at[1] - 15.0]);
         pen_step(&mut s, PenPhase::Up, 220, [at[0], at[1] - 32.0]);
         while let Some(job) = s.take_text_layout() { s.finish_text_layout(job.run()).unwrap(); }
-        assert!(s.uses_fonts() && s.text_edits.has_pending() && s.engine.undo_len() == steps, "waits for the list of fonts");
+        assert!(s.uses_fonts() && s.engine.undo_len() == steps, "waits for the list of fonts");
 
         fonts.all_known();
         s.fonts_arrived();
@@ -1254,7 +1224,7 @@ mod text_letters_tests {
     fn undo_before_worker_reply_drops_uncommitted_edit_and_keeps_prior_history() {
         let mut s = letters_session();
         let (layer, item) = create_text(&mut s, "KRAKOOM!", 64.0, TextFlow::Horizontal, None);
-        invoke(&mut s, CommandId::AdjustLetters);
+        pick_letters(&mut s);
         lay_out(&mut s);
 
         let a0 = unit_center_doc(&s, layer, item, 2);
@@ -1300,6 +1270,16 @@ mod text_letters_tests {
         [b[0] + off[0], b[1] + off[1], b[2] + off[0], b[3] + off[1]]
     }
 
+    fn scrub_size(s: &mut UiSession<Recorder>, layer: OccurrenceHandle, phase: ContactPhase, size: f32) {
+        let action = Box::new(EffectAction::Set { layer: occurrence_token(layer), key: "text_size".into(), value: EffectValue::Number(size) });
+        s.dispatch(UiAction::Effect { action: EffectAction::Gesture { phase, action } }).unwrap();
+        s.frame(1, 1).unwrap();
+    }
+
+    fn first_size(s: &UiSession<Recorder>, layer: OccurrenceHandle, item: ItemId) -> Option<f32> {
+        crate::session::text_letters::char_style_at(&current_text(s, layer, item).0, 0).size.map(|size| size as f32)
+    }
+
     #[test]
     fn moving_another_path_before_reply_keeps_both_edits_and_two_undo_steps_in_order() {
         let layout = Arc::new(DeferredFontLayout {
@@ -1315,30 +1295,24 @@ mod text_letters_tests {
         let path0 = path_bounds_doc(&s, layer, path_id);
         let path_center = [(path0[0] + path0[2]) * 0.5, (path0[1] + path0[3]) * 0.5];
 
+        invoke(&mut s, CommandId::Text);
         s.select_vector_items(layer, BTreeSet::from([item])).unwrap();
-        invoke(&mut s, CommandId::AdjustLetters);
-        let o0 = unit_center_doc(&s, layer, item, 1);
-        let (_, res0) = current_text(&s, layer, item);
-        let ink0 = cluster_first_instance_xy(&res0, 1);
-        click_doc(&mut s, 100, o0);
-
         let steps0 = s.engine.undo_len();
-        pen_step(&mut s, PenPhase::Down, 120, o0);
-        pen_step(&mut s, PenPhase::Move, 130, [o0[0], o0[1] - 12.0]);
-        let preview_job = s.take_text_layout().expect("preview job");
-        s.finish_text_layout(preview_job.run()).unwrap();
-        assert!((cluster_first_instance_xy(&current_text(&s, layer, item).1, 1)[1] - (ink0[1] - 12.0)).abs() < 2.5);
+        scrub_size(&mut s, layer, ContactPhase::Down, 66.0);
+        scrub_size(&mut s, layer, ContactPhase::Move, 70.0);
+        lay_out(&mut s);
+        assert_eq!(first_size(&s, layer, item), Some(70.0));
 
         layout.ready.store(false, std::sync::atomic::Ordering::Release);
-        pen_step(&mut s, PenPhase::Move, 140, [o0[0], o0[1] - 32.0]);
-        pen_step(&mut s, PenPhase::Up, 150, [o0[0], o0[1] - 32.0]);
+        scrub_size(&mut s, layer, ContactPhase::Move, 76.0);
+        scrub_size(&mut s, layer, ContactPhase::Up, 80.0);
         let waiting_job = s.take_text_layout().expect("commit job");
         s.finish_text_layout(waiting_job.run()).unwrap();
         assert!(s.text_edits.has_pending());
         assert_eq!(s.engine.undo_len(), steps0);
 
         invoke(&mut s, CommandId::Move);
-        assert_eq!(cluster_first_instance_xy(&current_text(&s, layer, item).1, 1), ink0, "preview ink taken back while waiting");
+        assert_eq!(first_size(&s, layer, item), Some(64.0), "preview taken back while waiting");
         assert!(s.text_edits.has_pending(), "waiting change kept across tool switch");
 
         pen_step(&mut s, PenPhase::Down, 200, path_center);
@@ -1355,11 +1329,11 @@ mod text_letters_tests {
         assert_eq!(s.engine.undo_len(), steps0 + 2, "text edit committed as step 2");
         let path_after_reply = path_bounds_doc(&s, layer, path_id);
         assert!((path_after_reply[0] - path1[0]).abs() < 1e-4, "reply did not overwrite moved path");
-        assert!(cluster_first_instance_xy(&current_text(&s, layer, item).1, 1)[1] < ink0[1] - 25.0, "text edit landed");
+        assert_eq!(first_size(&s, layer, item), Some(80.0), "text edit landed");
 
         invoke(&mut s, CommandId::Undo);
         assert_eq!(s.engine.undo_len(), steps0 + 1);
-        assert_eq!(cluster_first_instance_xy(&current_text(&s, layer, item).1, 1), ink0, "first undo reverts text edit");
+        assert_eq!(first_size(&s, layer, item), Some(64.0), "first undo reverts text edit");
         assert!((path_bounds_doc(&s, layer, path_id)[0] - path1[0]).abs() < 1e-4, "first undo keeps moved path");
 
         invoke(&mut s, CommandId::Undo);
@@ -1405,20 +1379,13 @@ mod text_letters_tests {
         s.know_fonts(&FONTS.known());
         let (layer, item) = create_text(&mut s, "POW!", 64.0, TextFlow::Horizontal, None);
 
-        invoke(&mut s, CommandId::AdjustLetters);
-        let o0 = unit_center_doc(&s, layer, item, 1);
-        let (_, res0) = current_text(&s, layer, item);
-        let ink0 = cluster_first_instance_xy(&res0, 1);
-        click_doc(&mut s, 100, o0);
-
-        pen_step(&mut s, PenPhase::Down, 120, o0);
-        pen_step(&mut s, PenPhase::Move, 130, [o0[0], o0[1] - 10.0]);
-        let preview_job = s.take_text_layout().expect("preview job");
-        s.finish_text_layout(preview_job.run()).unwrap();
+        scrub_size(&mut s, layer, ContactPhase::Down, 66.0);
+        scrub_size(&mut s, layer, ContactPhase::Move, 70.0);
+        lay_out(&mut s);
 
         layout.ready.store(false, std::sync::atomic::Ordering::Release);
-        pen_step(&mut s, PenPhase::Move, 140, [o0[0], o0[1] - 30.0]);
-        pen_step(&mut s, PenPhase::Up, 150, [o0[0], o0[1] - 30.0]);
+        scrub_size(&mut s, layer, ContactPhase::Move, 76.0);
+        scrub_size(&mut s, layer, ContactPhase::Up, 80.0);
         let wait_job = s.take_text_layout().expect("waiting job");
         s.finish_text_layout(wait_job.run()).unwrap();
         assert!(s.text_edits.has_pending());
@@ -1443,7 +1410,7 @@ mod text_letters_tests {
         let saved_obj = saved.artwork.vectors.get(vec_handle).unwrap();
         let Record::Text(saved_text) = saved_obj.record(saved_obj.find(item).unwrap()).unwrap() else { panic!("text") };
         let TextState::Editable { story: saved_story, .. } = saved_text.state() else { panic!("editable") };
-        assert!(saved_story.treatment_at(TextRange::new(1, 1)).is_none(), "save writes clean document without uncommitted preview");
+        assert_eq!(crate::session::text_letters::char_style_at(saved_story, 0).size, Some(64.0), "save writes clean document without uncommitted preview");
         s.complete_document_request(save_id, Ok(true)).unwrap();
         assert!(!s.state.document_file.modified, "document is clean right after save");
         assert!(s.text_edits.has_pending(), "save does not drop waiting edit");
@@ -1453,7 +1420,7 @@ mod text_letters_tests {
         let ready_job = s.take_text_layout().expect("waiting edit resumes after save");
         s.finish_text_layout(ready_job.run()).unwrap();
         assert!(s.state.document_file.modified, "document counts as modified again once edit lands");
-        assert!(cluster_first_instance_xy(&current_text(&s, layer, item).1, 1)[1] < ink0[1] - 25.0);
+        assert_eq!(first_size(&s, layer, item), Some(80.0));
     }
 
     #[test]
@@ -1469,12 +1436,8 @@ mod text_letters_tests {
         let (layer, item) = create_text(&mut s, "BYE", 64.0, TextFlow::Horizontal, None);
 
         layout.ready.store(false, std::sync::atomic::Ordering::Release);
-        invoke(&mut s, CommandId::AdjustLetters);
-        let y0 = unit_center_doc(&s, layer, item, 1);
-        click_doc(&mut s, 100, y0);
-        pen_step(&mut s, PenPhase::Down, 120, y0);
-        pen_step(&mut s, PenPhase::Move, 130, [y0[0], y0[1] - 28.0]);
-        pen_step(&mut s, PenPhase::Up, 140, [y0[0], y0[1] - 28.0]);
+        scrub_size(&mut s, layer, ContactPhase::Down, 66.0);
+        scrub_size(&mut s, layer, ContactPhase::Up, 80.0);
         let wait_job = s.take_text_layout().expect("waiting job");
         s.finish_text_layout(wait_job.run()).unwrap();
         assert!(s.text_edits.has_pending());
@@ -1489,13 +1452,11 @@ mod text_letters_tests {
 
         invoke(&mut s, CommandId::Undo);
         assert!(s.engine.document().scene().occurrence(layer).is_some());
-        assert!(current_text(&s, layer, item).0.treatment_at(TextRange::new(1, 1)).is_none(), "undoing delete does not resurrect dropped edit");
+        assert_eq!(first_size(&s, layer, item), Some(64.0), "undoing delete does not resurrect dropped edit");
 
-        invoke(&mut s, CommandId::AdjustLetters);
-        click_doc(&mut s, 200, y0);
-        pen_step(&mut s, PenPhase::Down, 210, y0);
-        pen_step(&mut s, PenPhase::Move, 220, [y0[0], y0[1] - 28.0]);
-        pen_step(&mut s, PenPhase::Up, 230, [y0[0], y0[1] - 28.0]);
+        s.select_vector_items(layer, BTreeSet::from([item])).unwrap();
+        scrub_size(&mut s, layer, ContactPhase::Down, 66.0);
+        scrub_size(&mut s, layer, ContactPhase::Up, 80.0);
         let in_flight = s.take_text_layout().expect("in-flight job");
         s.dispatch(UiAction::Layer { action: LayerAction::Delete { id: occurrence_token(layer) } }).unwrap();
         assert!(s.engine.document().scene().occurrence(layer).is_none());
@@ -1624,7 +1585,7 @@ mod text_letters_tests {
         byte_start: usize,
     ) -> [f64; 2] {
         let ed = s.editable_text_with_transforms(layer, item).unwrap();
-        let geom = build_letter_geometry(&ed.story, &ed.result);
+        let geom = LetterGeometry::new(&ed.story, &ed.result);
         let unit = geom.units.iter().find(|u| u.range.start as usize == byte_start).expect("unit");
         let q = unit.treated_quads[0].map(|p| ed.plane.map(p).expect("mapped corner"));
         let dist = |a: [f64; 2], b: [f64; 2]| (b[0] - a[0]).hypot(b[1] - a[1]);
@@ -1632,16 +1593,16 @@ mod text_letters_tests {
     }
 
     #[test]
-    fn bend_adjust_letter_drag_keeps_size_under_pointer_stops_before_fold_and_undoes() {
+    fn bend_letter_drag_keeps_size_under_pointer_stops_before_fold_and_undoes() {
         let mut s = letters_session();
         let (layer, item) = create_text(&mut s, "KRAK", 64.0, TextFlow::Horizontal, None);
         apply_bend_amount(&mut s, 0.30);
         let bytes_before = vector_text_bytes(&s, layer, item);
 
-        invoke(&mut s, CommandId::AdjustLetters);
+        pick_letters(&mut s);
         let a_center0 = unit_center_doc(&s, layer, item, 2);
         click_doc(&mut s, 100, a_center0);
-        assert_eq!(s.letters.picked(), Some(TextRange::new(2, 1)));
+        assert_eq!(picked(&s), Some(TextRange::new(2, 1)));
 
         let b0 = cluster_mapped_ink_bounds_doc(&s, layer, item, 2);
         let (w0, h0) = (b0[2] - b0[0], b0[3] - b0[1]);
@@ -1705,7 +1666,7 @@ mod text_letters_tests {
         let mut sw = letters_session();
         let (wlayer, witem) = create_text(&mut sw, "KRAKOOM!", 64.0, TextFlow::Horizontal, None);
         apply_bend_amount(&mut sw, 0.30);
-        invoke(&mut sw, CommandId::AdjustLetters);
+        pick_letters(&mut sw);
         let wa0 = unit_center_doc(&sw, wlayer, witem, 2);
         click_doc(&mut sw, 100, wa0);
         let wb0 = cluster_mapped_ink_bounds_doc(&sw, wlayer, witem, 2);
@@ -1721,16 +1682,16 @@ mod text_letters_tests {
     }
 
     #[test]
-    fn distort_adjust_letter_drag_keeps_size_under_pointer_stops_at_horizon_and_undoes() {
+    fn distort_letter_drag_keeps_size_under_pointer_stops_at_horizon_and_undoes() {
         let mut s = letters_session();
         let (layer, item) = create_text(&mut s, "KRAK", 64.0, TextFlow::Horizontal, None);
         apply_distort_corners(&mut s, &[(1, [-10.0, 26.0]), (2, [-15.0, -18.0])]);
         let bytes_before = vector_text_bytes(&s, layer, item);
 
-        invoke(&mut s, CommandId::AdjustLetters);
+        pick_letters(&mut s);
         let a_center0 = unit_center_doc(&s, layer, item, 2);
         click_doc(&mut s, 100, a_center0);
-        assert_eq!(s.letters.picked(), Some(TextRange::new(2, 1)));
+        assert_eq!(picked(&s), Some(TextRange::new(2, 1)));
 
         let b0 = cluster_mapped_ink_bounds_doc(&s, layer, item, 2);
         let (w0, h0) = (b0[2] - b0[0], b0[3] - b0[1]);
@@ -1782,44 +1743,31 @@ mod text_letters_tests {
     }
 
     #[test]
-    fn bent_text_arrow_keys_multi_letter_drag_and_handles_work_on_what_is_seen() {
+    fn bent_text_multi_letter_drag_and_handles_work_on_what_is_seen() {
         let mut s = letters_session();
         let (layer, item) = create_text(&mut s, "KRAK", 64.0, TextFlow::Horizontal, None);
         apply_bend_amount(&mut s, 0.30);
 
-        invoke(&mut s, CommandId::AdjustLetters);
+        pick_letters(&mut s);
         let a0 = unit_center_doc(&s, layer, item, 2);
         let b0 = cluster_mapped_ink_bounds_doc(&s, layer, item, 2);
         let (w0, h0) = (b0[2] - b0[0], b0[3] - b0[1]);
         click_doc(&mut s, 100, a0);
 
-        for _ in 0..8 {
-            s.input(UiInput::Key {
-                key: "arrowdown".into(),
-                latin: None,
-                pressed: true,
-                repeat: false,
-                modifiers: Modifiers { shift: true, ..Modifiers::default() },
-                editing: false,
-                divider: None,
-            });
-            lay_out(&mut s);
-        }
-        let a_nudged = unit_center_doc(&s, layer, item, 2);
-        let b_nudged = cluster_mapped_ink_bounds_doc(&s, layer, item, 2);
-        assert!(a_nudged[1] > a0[1] + 40.0, "arrow keys move A down on screen: {a0:?} -> {a_nudged:?}");
-        assert!(((b_nudged[2] - b_nudged[0]) - w0).abs() / w0 < 0.05);
-        assert!(((b_nudged[3] - b_nudged[1]) - h0).abs() / h0 < 0.05);
+        drag_doc(&mut s, 150, a0, [a0[0], a0[1] + 20.0], [a0[0], a0[1] + 45.0]);
+        let b_moved = cluster_mapped_ink_bounds_doc(&s, layer, item, 2);
+        assert!(((b_moved[2] - b_moved[0]) - w0).abs() / w0 < 0.05);
+        assert!(((b_moved[3] - b_moved[1]) - h0).abs() / h0 < 0.05);
 
-        let rot = picked_handle_doc(&s, layer, item, FrameHandle::Rotate);
-        let pivot_before = s.letters_hit_frame().unwrap().0.pivot;
+        let rot = picked_handle_doc(&s, FrameHandle::Rotate);
+        let pivot_before = s.letter_box().unwrap().letters.pivot;
         drag_doc(&mut s, 200, rot, [rot[0] + 20.0, rot[1] + 10.0], [rot[0] + 40.0, rot[1] + 25.0]);
-        let pivot_after = s.letters_hit_frame().unwrap().0.pivot;
+        let pivot_after = s.letter_box().unwrap().letters.pivot;
         assert!((pivot_after[0] - pivot_before[0]).hypot(pivot_after[1] - pivot_before[1]) < 2.0);
         let turn = current_text(&s, layer, item).0.treatment_at(TextRange::new(2, 1)).unwrap().transform.unwrap().turn;
         assert!(turn.abs() > 0.2, "rotate handle turns bent letter on screen: {turn}");
 
-        let corner = picked_handle_doc(&s, layer, item, FrameHandle::Scale([1.0, 1.0]));
+        let corner = picked_handle_doc(&s, FrameHandle::Scale([1.0, 1.0]));
         let b_pre_scale = cluster_mapped_ink_bounds_doc(&s, layer, item, 2);
         drag_doc(&mut s, 300, corner, [corner[0] + 12.0, corner[1] + 12.0], [corner[0] + 24.0, corner[1] + 24.0]);
         let b_post_scale = cluster_mapped_ink_bounds_doc(&s, layer, item, 2);
@@ -1833,7 +1781,7 @@ mod text_letters_tests {
         let (mlayer, mitem) = create_text(&mut sm, "KRAK", 64.0, TextFlow::Horizontal, None);
         apply_bend_amount(&mut sm, 0.30);
         let mbytes_before = vector_text_bytes(&sm, mlayer, mitem);
-        invoke(&mut sm, CommandId::AdjustLetters);
+        pick_letters(&mut sm);
         let r0 = unit_center_doc(&sm, mlayer, mitem, 1);
         let a0m = unit_center_doc(&sm, mlayer, mitem, 2);
         let rb0 = cluster_mapped_ink_bounds_doc(&sm, mlayer, mitem, 1);
@@ -1844,7 +1792,7 @@ mod text_letters_tests {
         let rh0 = rb0[3] - rb0[1];
 
         drag_doc(&mut sm, 100, r0, [0.5 * (r0[0] + a0m[0]), 0.5 * (r0[1] + a0m[1])], a0m);
-        assert_eq!(sm.letters.picked(), Some(TextRange::new(1, 2)));
+        assert_eq!(picked(&sm), Some(TextRange::new(1, 2)));
 
         let mid = [0.5 * (r0[0] + a0m[0]), 0.5 * (r0[1] + a0m[1])];
         let dy = 1.5 * ah0;
@@ -1869,5 +1817,273 @@ mod text_letters_tests {
 
         invoke(&mut sm, CommandId::Undo);
         assert_eq!(vector_text_bytes(&sm, mlayer, mitem), mbytes_before, "undo restores exact old bytes for multi-letter drag");
+    }
+
+    struct Marks { dashed: Vec<CursorSegment>, handles: Vec<[f32; 2]>, grips: Vec<[f32; 2]>, bands: Vec<CursorSegment>, cells: Vec<CursorSegment> }
+
+    fn marks(s: &UiSession<Recorder>) -> Marks {
+        let mut segments = Vec::new();
+        s.append_text_overlay(&mut segments);
+        let middle = |segment: &CursorSegment| [0, 1].map(|axis| (segment.from[axis] + segment.to[axis]) * 0.5);
+        let of = |marker: f32| segments.iter().filter(|segment| segment.marker == marker).copied().collect::<Vec<_>>();
+        let (bands, cells) = segments.iter().filter(|segment| segment.marker < -CursorSegment::BAND).partition(|segment| segment.distance as u32 % 64 > 20);
+        Marks { dashed: of(0.), handles: of(2.).iter().map(middle).collect(), grips: of(CursorSegment::BALL).iter().map(middle).collect(), bands, cells }
+    }
+
+    fn highlight(s: &UiSession<Recorder>) -> (u32, u32) {
+        let view = s.text_typing_view().unwrap();
+        (view.anchor.min(view.caret), view.anchor.max(view.caret))
+    }
+
+    fn logical_at(s: &UiSession<Recorder>, doc: [f64; 2]) -> [f32; 2] {
+        let at = surface_at(s, doc);
+        [at.x, at.y].map(|at| at / s.surface_scale())
+    }
+
+    fn carets(s: &mut UiSession<Recorder>) -> Vec<[f32; 4]> {
+        (0..=7).map(|at| {
+            s.set_typing_selection(SelectionRange::caret(CaretPos::downstream(at)));
+            s.text_typing_view().unwrap().caret_rect
+        }).collect()
+    }
+
+    fn opened_word(words: &str) -> (UiSession<Recorder>, OccurrenceHandle, ItemId) {
+        let mut s = letters_session();
+        let (layer, item) = create_text(&mut s, words, 72.0, TextFlow::Horizontal, None);
+        text(&mut s, TextAction::Edit);
+        (s, layer, item)
+    }
+
+    #[test]
+    fn highlighting_changes_only_the_highlight_until_the_pointer_lifts() {
+        let (mut s, layer, item) = opened_word("KRAKOOM");
+        let at = |s: &UiSession<Recorder>, letter| unit_center_doc(s, layer, item, letter);
+        let outline = marks(&s);
+        assert!(!outline.dashed.is_empty() && outline.handles.len() == 2 && s.letter_box().is_none());
+
+        let points = [1, 2, 3, 4].map(|letter| at(&s, letter));
+        pen_step(&mut s, PenPhase::Down, 100, points[0]);
+        for (index, point) in points.iter().enumerate().skip(1) {
+            pen_step(&mut s, PenPhase::Move, 100 + index as u64, *point);
+            let during = marks(&s);
+            assert_eq!((&during.dashed, &during.handles), (&outline.dashed, &outline.handles), "the outline stays during a sweep");
+            assert!(!during.bands.is_empty() && s.letter_box().is_none());
+        }
+        pen_step(&mut s, PenPhase::Up, 105, points[3]);
+        let first = marks(&s);
+        assert_eq!((first.dashed.len(), first.handles.len()), (4, 5), "the letter box takes the place of the outline");
+        assert_ne!(first.dashed, outline.dashed);
+
+        s.interaction.modifiers.shift = true;
+        let last = at(&s, 6);
+        pen_step(&mut s, PenPhase::Down, 200, last);
+        pen_step(&mut s, PenPhase::Move, 201, [last[0], last[1] + 8.]);
+        let during = marks(&s);
+        assert_eq!((&during.dashed, &during.handles), (&first.dashed, &first.handles), "the box stays while Shift extends the highlight");
+        assert_ne!(during.bands, first.bands);
+        pen_step(&mut s, PenPhase::Up, 202, last);
+        s.interaction.modifiers.shift = false;
+        assert_ne!(marks(&s).dashed, first.dashed);
+
+        let point = at(&s, 5);
+        pen_step(&mut s, PenPhase::Down, 300, [point[0], point[1]]);
+        pen_step(&mut s, PenPhase::Up, 301, point);
+        assert_eq!((s.letter_box(), marks(&s).dashed), (None, outline.dashed), "the outline returns with the caret");
+    }
+
+    #[test]
+    fn a_grip_follows_the_finger_and_the_box_waits_for_the_lift() {
+        let (mut s, layer, item) = opened_word("KRAKOOM");
+        let (from, to) = (unit_center_doc(&s, layer, item, 1), unit_center_doc(&s, layer, item, 3));
+        for (phase, t, at) in [(PenPhase::Down, 100, from), (PenPhase::Move, 101, to), (PenPhase::Up, 102, to)] { step_with(&mut s, ToolKind::Finger, phase, t, at); }
+        let (before, grip) = (marks(&s), s.letter_box().unwrap().grip(true).unwrap());
+        assert_eq!((before.grips.len(), before.handles.len()), (2, 3));
+        let far = [grip[0] + 90., grip[1]];
+        for (phase, t, at) in [(PenPhase::Down, 200, grip), (PenPhase::Move, 201, far)] { step_with(&mut s, ToolKind::Finger, phase, t, at); }
+        let during = marks(&s);
+        assert_eq!((&during.dashed, &during.handles, during.grips[0]), (&before.dashed, &before.handles, before.grips[0]));
+        assert!(during.grips[1][0] > before.grips[1][0] + 30. && (during.grips[1][1] - before.grips[1][1]).abs() < 1., "the grip goes along: {:?} {:?}", before.grips, during.grips);
+        assert!(highlight(&s).1 > 4);
+        step_with(&mut s, ToolKind::Finger, PenPhase::Up, 202, far);
+        assert_ne!(marks(&s).dashed, before.dashed);
+    }
+
+    #[test]
+    fn the_letters_button_picks_letters_without_moving_the_cells_or_calling_the_keyboard() {
+        let (mut s, layer, item) = opened_word("KRAKOOM");
+        s.set_device_class(DeviceClass::Tablet);
+        let view = |s: &UiSession<Recorder>| s.text_typing_view().unwrap();
+        assert!(view(&s).keyboard && marks(&s).cells.is_empty());
+        let steps = s.engine.undo_len();
+        text(&mut s, TextAction::Letters { on: true });
+        let (taps, cells) = (view(&s).taps, marks(&s).cells);
+        assert!(!view(&s).keyboard && cells.len() == 7);
+        let centers: Vec<_> = (0..7).map(|letter| unit_center_doc(&s, layer, item, letter)).collect();
+        for (t, sweep, want) in [(100, [2, 4], (2, 5)), (200, [5, 3], (3, 6)), (300, [1, 1], (1, 2))] {
+            step_with(&mut s, ToolKind::Finger, PenPhase::Down, t, centers[sweep[0]]);
+            step_with(&mut s, ToolKind::Finger, PenPhase::Move, t + 1, centers[sweep[1]]);
+            assert_eq!(marks(&s).cells, cells, "the cells stand still");
+            step_with(&mut s, ToolKind::Finger, PenPhase::Up, t + 2, centers[sweep[1]]);
+            assert_eq!(highlight(&s), want);
+            assert_eq!(s.text_typing_view().unwrap().taps, taps, "picking never calls the keyboard");
+            let away = [centers[6][0] + 14., centers[6][1]];
+            step_with(&mut s, ToolKind::Finger, PenPhase::Down, t + 50, away);
+            step_with(&mut s, ToolKind::Finger, PenPhase::Up, t + 51, away);
+        }
+        click_doc(&mut s, 400, centers[1]);
+        text(&mut s, TextAction::Letters { on: false });
+        assert_eq!((highlight(&s), s.engine.undo_len(), view(&s).keyboard), ((1, 2), steps, false), "the highlight stays, nothing was edited and a closed keyboard stays closed");
+        s.state.phone.keyboard = 200.;
+        for on in [true, false, true] {
+            text(&mut s, TextAction::Letters { on });
+            assert_eq!(view(&s).keyboard, !on, "an open keyboard comes back");
+        }
+        s.state.phone.keyboard = 0.;
+        text(&mut s, TextAction::Write { write: TextWrite::text("U") });
+        assert!(!s.picks_letters() && s.letter_box().is_none());
+        assert_eq!(&*current_text(&s, layer, item).0.text, "KUAKOOM", "a typed letter replaces the highlight");
+    }
+
+    #[test]
+    fn highlight_caret_and_clicks_follow_a_moved_and_turned_letter() {
+        let (mut s, layer, item) = opened_word("KRAKOOM");
+        text(&mut s, TextAction::Letters { on: true });
+        let home = unit_center_doc(&s, layer, item, 2);
+        click_doc(&mut s, 100, home);
+        drag_doc(&mut s, 200, home, [home[0], home[1] - 40.], [home[0] + 10., home[1] - 90.]);
+        let turn = picked_handle_doc(&s, FrameHandle::Rotate);
+        let middle = unit_center_doc(&s, layer, item, 2);
+        drag_doc(&mut s, 300, turn, [middle[0] + 60., middle[1] - 60.], [middle[0] + 90., middle[1]]);
+        text(&mut s, TextAction::Letters { on: false });
+
+        let center = unit_center_doc(&s, layer, item, 2);
+        let [band] = marks(&s).bands[..] else { panic!("one highlighted letter") };
+        let (drawn, seen) = ([0, 1].map(|axis| (band.from[axis] + band.to[axis]) * 0.5), logical_at(&s, center));
+        assert!((drawn[0] - seen[0]).hypot(drawn[1] - seen[1]) < 0.5, "{drawn:?} {seen:?}");
+        assert!((band.to[1] - band.from[1]).abs() > (band.to[0] - band.from[0]).abs() * 2., "the highlight turns with its letter: {band:?}");
+        let fresh = carets(&mut s);
+        assert!(fresh[2][2] > fresh[2][3] * 2., "the caret turns with its letter: {:?}", fresh[2]);
+        text(&mut s, TextAction::Done);
+        text(&mut s, TextAction::Edit);
+        assert_eq!(carets(&mut s), fresh);
+        let below = [center[0], center[1] + 12.];
+        click_doc(&mut s, 500, below);
+        assert_eq!(highlight(&s), (3, 3), "a click on the far half of the turned letter puts the caret after it");
+        assert!(s.typing.open());
+    }
+
+    #[test]
+    fn one_drag_is_one_undo_step_and_picks_and_cancelled_drags_cost_none() {
+        let (mut s, layer, item) = opened_word("KRAKOOM");
+        text(&mut s, TextAction::Letters { on: true });
+        let steps = s.engine.undo_len();
+        let home = unit_center_doc(&s, layer, item, 2);
+        click_doc(&mut s, 100, home);
+        let still = current_text(&s, layer, item);
+        for (phase, t, down) in [(PenPhase::Down, 200, 0.), (PenPhase::Move, 201, 20.), (PenPhase::Move, 202, 40.), (PenPhase::Cancel, 203, 40.)] {
+            pen_step(&mut s, phase, t, [home[0], home[1] + down]);
+            lay_out(&mut s);
+            assert_eq!(s.text_typing_view().unwrap().holds_letters, phase != PenPhase::Cancel);
+        }
+        assert_eq!((current_text(&s, layer, item), s.engine.undo_len(), highlight(&s)), (still.clone(), steps, (2, 3)));
+        drag_doc(&mut s, 300, home, [home[0], home[1] + 20.], [home[0], home[1] + 40.]);
+        assert_eq!(s.engine.undo_len(), steps + 1);
+        let moved = current_text(&s, layer, item).0;
+        text(&mut s, TextAction::Letters { on: false });
+        for at in [3, 2] {
+            s.set_typing_selection(SelectionRange::caret(CaretPos::downstream(at)));
+            text(&mut s, TextAction::Write { write: TextWrite::text("x") });
+        }
+        let story = current_text(&s, layer, item).0;
+        let offset = |story: &Story, at: u64| story.treatment_at(TextRange::new(at, 1)).and_then(|treatment| treatment.offset);
+        assert_eq!((&*story.text, offset(&story, 3)), ("KRxAxKOOM", offset(&moved, 2)));
+        assert!([0, 1, 2, 4, 5, 6, 7, 8].into_iter().all(|at| offset(&story, at).is_none()), "letters beside a moved one stay in line");
+        while s.engine.undo_len() > steps { invoke(&mut s, CommandId::Undo); lay_out(&mut s); }
+        assert_eq!(current_text(&s, layer, item), still);
+    }
+
+    #[test]
+    fn handles_keep_their_distance_and_stay_where_they_can_be_reached() {
+        for (words, flow, font, starts_right) in [("KRAKOOM", TextFlow::Horizontal, None, false), ("東京東京", TextFlow::Vertical, Some("noto-sans-cjk"), true), ("كتاب", TextFlow::Horizontal, Some("TestArabic"), true)] {
+            for (tool, size, least, gap, turn) in [(ToolKind::Finger, 18., 72., 24., 32.), (ToolKind::Finger, 80., 72., 24., 32.), (ToolKind::Pen, 18., 40., 12., 24.), (ToolKind::Pen, 80., 40., 12., 24.)] {
+                let mut s = letters_session();
+                let (layer, item) = create_text(&mut s, words, size, flow, font);
+                pick_letters(&mut s);
+                let first = unit_center_doc(&s, layer, item, 0);
+                for (phase, t) in [(PenPhase::Down, 100), (PenPhase::Up, 101)] { step_with(&mut s, tool, phase, t, first); }
+                let (around, unit) = (s.letter_box().unwrap(), s.document_per_logical_point());
+                let [a, b, c, _] = around.frame().corners();
+                let inner = around.letters.corners();
+                let long = |a: [f64; 2], b: [f64; 2]| (b[0] - a[0]).hypot(b[1] - a[1]) / unit;
+                for (outer, inner) in [(long(a, b), long(inner[0], inner[1])), (long(b, c), long(inner[1], inner[2]))] {
+                    assert!((outer - (inner + gap * 2.).max(least)).abs() < 0.01, "{words} {tool:?} {size}: {outer} around {inner}");
+                }
+                let stem = around.turn_stem();
+                assert!((long(stem[0], stem[1]) - turn).abs() < 0.01);
+                let touch = tool == ToolKind::Finger;
+                assert_eq!(around.resize_handles().count(), if touch { 2 } else { 4 });
+                if touch {
+                    let (start, end) = (around.grip(false).unwrap(), around.grip(true).unwrap());
+                    assert_eq!((start[0] > end[0], start[1] < end[1]), (starts_right, true), "{words}");
+                }
+            }
+        }
+        for (tool, edge) in [ToolKind::Finger, ToolKind::Pen].into_iter().flat_map(|tool| [[0., -1.], [0., 1.], [-1., 0.], [1., 0.]].map(|edge| (tool, edge))) {
+            let (mut s, layer, item) = opened_word("KRA");
+            s.set_viewport([1000., 700.], [1000, 700]).unwrap();
+            text(&mut s, TextAction::Letters { on: true });
+            let area = s.typing_area().unwrap();
+            let letter = surface_at(&s, unit_center_doc(&s, layer, item, 1));
+            let scale = s.surface_scale();
+            let near = [area.x + area.width * 0.5 + edge[0] as f32 * (area.width * 0.5 - 30.), area.y + area.height * 0.5 + edge[1] as f32 * (area.height * 0.5 - 30.)];
+            let mut camera = s.state.camera.clone();
+            camera.translation[0] += near[0] * scale - letter.x;
+            camera.translation[1] += near[1] * scale - letter.y;
+            camera.revision += 1;
+            let center = camera.view_center();
+            s.show_camera(camera, center);
+            let at = unit_center_doc(&s, layer, item, 1);
+            step_with(&mut s, tool, PenPhase::Down, 100, at);
+            let revision = s.state.camera.revision;
+            let change = step_with(&mut s, tool, PenPhase::Up, 101, at);
+            assert!(s.state.camera.revision > revision && change.regions & regions::CAMERA != 0, "{tool:?} {edge:?}");
+            let (around, reach) = (s.letter_box().unwrap(), if tool == ToolKind::Finger { 21.5 } else { 9.5 });
+            for at in around.frame().corners().into_iter().chain([around.turn_stem()[1]]) {
+                let [x, y] = logical_at(&s, at);
+                assert!(x - reach >= area.x && y - reach >= area.y && x + reach <= area.x + area.width && y + reach <= area.y + area.height, "{tool:?} {edge:?}: {x} {y} in {area:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_finger_that_moves_the_canvas_still_holds_letters_and_their_handles() {
+        let (mut s, layer, item) = opened_word("KRAKOOM");
+        s.set_device_class(DeviceClass::Tablet);
+        s.state.settings.finger_drawing = FingerDrawing::MoveCanvas;
+        text(&mut s, TextAction::Letters { on: true });
+        let home = unit_center_doc(&s, layer, item, 2);
+        click_doc(&mut s, 100, home);
+        drag_doc(&mut s, 200, home, [home[0], home[1] + 60.], [home[0], home[1] + 130.]);
+        let around = s.letter_box().unwrap();
+        let held: Vec<_> = around.resize_handles().map(|(_, at)| at).chain([around.turn_stem()[1], unit_center_doc(&s, layer, item, 2)]).collect();
+        for at in held {
+            let Point { x, y } = surface_at(&s, at);
+            assert!(s.finger_types([x, y]), "{at:?}");
+        }
+        text(&mut s, TextAction::Step { to: TextMove::Left, span: TextSpan::Letter, extend: false });
+        let Point { x, y } = surface_at(&s, unit_center_doc(&s, layer, item, 2));
+        assert!(s.finger_types([x, y]), "a moved letter is still text");
+        let Point { x, y } = surface_at(&s, [home[0] + 400., home[1] + 200.]);
+        assert!(!s.finger_types([x, y]));
+        assert!(s.finger_tap([x, y], 900_000_000, 940_000_000).unwrap() && !s.typing.open());
+    }
+
+    #[test]
+    fn an_open_word_of_an_input_method_has_no_letter_box() {
+        let (mut s, _, _) = opened_word("KRAKOOM");
+        text(&mut s, TextAction::SelectAll);
+        assert!(s.letter_box().is_some());
+        text(&mut s, TextAction::Write { write: TextWrite { preedit: Some("ab".into()), preedit_cursor: Some([0, 2]), ..TextWrite::default() } });
+        assert!(s.letter_box().is_none() && marks(&s).handles.len() < 4);
     }
 }

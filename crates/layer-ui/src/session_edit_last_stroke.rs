@@ -853,7 +853,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         let _ = self.cancel_active_setting_edit();
         let before = self.shown_setting_value(&setting_id);
         let open_text_before = self.open_text_layer();
-        let (kind, mut change) = if setting_id == "size" && (self.letters.open() || self.letters.size_scrub_active() || self.selected_vector_outline_width().is_some() || self.vector_moves.width_scrub.is_some()) {
+        let (kind, mut change) = if setting_id == "size" && (self.selected_vector_outline_width().is_some() || self.vector_moves.width_scrub.is_some()) {
             let gid = self.edit_last_stroke.alloc_gesture_id();
             let (r, wake) = self.edit_selected_vector_width(initial_value, Some(ContactPhase::Down), gid)?.unwrap_or((regions::BRUSH, false));
             (SettingEditKind::VectorWidth { engine_gesture_id: gid }, self.changed(r, wake))

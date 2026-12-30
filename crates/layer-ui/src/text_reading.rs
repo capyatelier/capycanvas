@@ -398,7 +398,7 @@ impl<R: CanvasRenderer> UiSession<R> {
     }
 
     pub(super) fn open_reading(&mut self) -> Result<(), String> {
-        if self.reading_open() || self.letters.open() || self.typing.trial.is_some() || self.typing.fonts_for.is_some() { return Ok(()); }
+        if self.reading_open() || self.typing.trial.is_some() || self.typing.fonts_for.is_some() { return Ok(()); }
         let select_first = self.localization().text(MessageId::TEXT_READING_SELECT_FIRST).to_string();
         let from_object = !self.typing.open();
         if from_object {

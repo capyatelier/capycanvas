@@ -106,7 +106,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         self.finger.device = device;
         self.state.phone.device_class = device;
         let (bounds_changed, followed) = self.sync_work_area();
-        let props_changed = self.text_properties() != self.letters.shown_properties;
+        let props_changed = self.text_properties() != self.typing.shown_properties;
         if props_changed {
             self.refresh_document();
         }
@@ -126,7 +126,7 @@ impl<R: CanvasRenderer> UiSession<R> {
     pub(super) fn finger_waits_for_answer(&self) -> bool {
         self.typing.open() || self.operation.active() || self.cropping() || self.refining_edge()
             || self.trying() || self.rulers.matching.is_some() || self.rulers.prompt.is_some()
-            || self.objects.placing() || self.letters.open() || self.choosing_text_path()
+            || self.objects.placing() || self.choosing_text_path()
             || self.choosing_balloon_target() || self.targeted_curve.is_some() || self.eyedropper.calibration.is_some()
     }
     pub(super) fn finger_tool_command(&self) -> Option<CommandId> {
@@ -468,7 +468,7 @@ impl<R: CanvasRenderer> UiSession<R> {
 
     fn has_object_selection(&self) -> bool {
         self.selected_vector_items().is_some() || !self.selected_objects().is_empty()
-            || self.selected_ruler().is_some() || self.letters.open() || self.typing.open()
+            || self.selected_ruler().is_some() || self.typing.open()
     }
 
     pub(super) fn finger_tap(&mut self, position: [f32; 2], down_ns: u64, up_ns: u64) -> Result<bool, String> {
@@ -477,7 +477,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         let is_text = self.layer_interaction.tool == LayerCanvasTool::Text;
         if is_text && self.finger_types(position) { return Ok(false); }
         if !is_text && mode != FingerDrawing::Object { return Ok(false); }
-        if !is_text && !self.letters.open() && (self.finger.object.is_some() || !Self::finger_object_direct_tool(self.layer_interaction.tool)) {
+        if !is_text && (self.finger.object.is_some() || !Self::finger_object_direct_tool(self.layer_interaction.tool)) {
             if !self.tap_finger_object(position, down_ns, up_ns)? { return Ok(false); }
             self.sync_text_typing_view();
             return Ok(true);
@@ -582,7 +582,7 @@ impl<R: CanvasRenderer> UiSession<R> {
 
     fn keeps_finger_object_command(command: CommandId) -> bool {
         matches!(command, CommandId::Move | CommandId::ScaleRotate | CommandId::EditPoints
-            | CommandId::CorrectLine | CommandId::Text | CommandId::AdjustLetters)
+            | CommandId::CorrectLine | CommandId::Text)
     }
 
     fn keeps_finger_object_canvas(tool: LayerCanvasTool) -> bool {
@@ -639,7 +639,6 @@ impl<R: CanvasRenderer> UiSession<R> {
         let a = action.unscoped();
         if held_actions::selects_tool(action)
             || matches!(a, UiAction::PreviousTool | UiAction::ChooseToolVariant { .. }
-                | UiAction::Invoke { command: CommandId::AdjustLetters }
                 | UiAction::Balloon { action: BalloonAction::SetShape { .. } })
         {
             if matches!(a, UiAction::PreviousTool) && self.previous_tool_restore().is_none() { return 0; }

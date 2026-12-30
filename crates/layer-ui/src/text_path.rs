@@ -132,21 +132,24 @@ impl<R: CanvasRenderer> UiSession<R> {
         }
         self.vector_move_layer()?;
         let (layer, item) = self.selected_text()?;
-        let text = self.engine.document().scene().vector_layer(layer)?.text_item(item).filter(|text| on_path(text))?;
+        self.engine.document().scene().vector_layer(layer)?.text_item(item).filter(|text| on_path(text))?;
         let now = self.editable_text_with_transforms(layer, item)?;
-        let room = now.frame.curve.as_ref()?.hull();
-        self.track(now.frame, TextPlane::new(text.maps(), room, now.to_doc), cut_off(&now.result, &now.story.text))
+        self.track(now.frame, now.plane, cut_off(&now.result, &now.story.text))
     }
 
+    fn brackets(&self, track: &Track, unit: f64) -> Vec<Bracket> {
+        if self.hides_side_handles() { return Vec::new(); }
+        [false, true].into_iter().filter_map(|end| track.bracket(end, unit)).collect()
+    }
     pub(super) fn text_bracket_at(&self, point: Spot) -> Option<(bool, Spot)> {
         let (track, unit) = (self.text_track()?, self.document_per_logical_point());
         let far = |bracket: &Bracket| distance(bracket.grip, point);
-        let near = [false, true].into_iter().filter_map(|end| track.bracket(end, unit)).min_by(|a, b| far(a).total_cmp(&far(b)))?;
+        let near = self.brackets(&track, unit).into_iter().min_by(|a, b| far(a).total_cmp(&far(b)))?;
         (far(&near) <= f64::from(HIT_DISTANCE) * unit).then(|| (near.end, [near.foot[0] - point[0], near.foot[1] - point[1]]))
     }
     pub(super) fn text_bracket_grips(&self) -> Vec<Spot> {
         let unit = self.document_per_logical_point();
-        self.text_track().map_or_else(Vec::new, |track| [false, true].into_iter().filter_map(|end| Some(track.bracket(end, unit)?.grip)).collect())
+        self.text_track().map_or_else(Vec::new, |track| self.brackets(&track, unit).into_iter().map(|bracket| bracket.grip).collect())
     }
     pub(super) fn path_window(&self, frame: &Frame) -> Option<f64> { Some(self.measured_curve(frame)?.resolve_window(frame.start, frame.end).1) }
     pub(super) fn text_slid(&self, end: bool, foot: Spot) -> Option<Arc<Frame>> {
@@ -332,7 +335,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             }
             last = next;
         }
-        for bracket in [false, true].into_iter().filter_map(|end| track.bracket(end, unit)) {
+        for bracket in self.brackets(&track, unit) {
             let line = |from, to| CursorSegment { from: place(from), to: place(to), distance: 0., marker: 1., scale: 1. };
             let base = beside(bracket.grip, &[(toward(bracket.top, bracket.hook), -GRIP_INSIDE_PT * unit)]);
             segments.extend([line(bracket.hook, bracket.top), line(bracket.top, base), line(base, bracket.grip)]);

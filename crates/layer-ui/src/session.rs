@@ -456,7 +456,6 @@ pub struct UiSession<R: CanvasRenderer> {
     vector_paths: vector_paths::VectorPaths,
     typing: Box<text_typing::TextTyping>,
     text_edits: Box<text_layout_queue::TextEditQueue>,
-    letters: Box<text_letters::TextLetters>,
     text_paths: text_path::TextPaths,
     balloons: text_balloon::BalloonState,
     vector_points: vector_points::VectorPoints,
@@ -809,7 +808,6 @@ impl<R: CanvasRenderer> UiSession<R> {
             vector_paths: Default::default(),
             typing: Default::default(),
             text_edits: Default::default(),
-            letters: Default::default(),
             text_paths: Default::default(),
             balloons: Default::default(),
             vector_points: Default::default(),
@@ -2107,7 +2105,6 @@ impl<R: CanvasRenderer> UiSession<R> {
                     && !self.trying_item()
                     && !(key == "enter" && self.trying());
                 if self.object_nudge(&key, pressed, nudges, modifiers)?
-                    || self.text_letters_key(&key, pressed, nudges, modifiers)?
                     || self.vector_nudge(&key, pressed, nudges, modifiers)?
                     || self.transform_nudge(&key, pressed, nudges, modifiers)? {
                     self.refresh_commands();
@@ -3803,7 +3800,6 @@ impl<R: CanvasRenderer> UiSession<R> {
             | CommandId::SimplifyPaths | CommandId::DuplicateVectorPaths | CommandId::SmoothPoints | CommandId::CornerPoints
             | CommandId::BendText | CommandId::DistortText | CommandId::TextOnPath | CommandId::FlipTextSide
             | CommandId::ConvertToPointText | CommandId::ConvertToTextBox | CommandId::ConvertToPaths => false,
-            CommandId::AdjustLetters => self.adjust_letters_enabled(),
             CommandId::MaskSelection => {
                 idle && document.working.selection.is_some()
                     && self.selection_masks.target().is_none()
@@ -6911,7 +6907,6 @@ impl<R: CanvasRenderer> UiSession<R> {
         }
         if event.phase == PenPhase::Down
             && !event.flags.contains(layer_engine::SampleFlags::PREDICTED)
-            && !self.letters.open()
             && self.layer_interaction.tool.navigation().is_none()
             && self.eyedropper.picking.previous.is_none()
             && let Err(error) = self.settle_pending_text_edit()
@@ -7658,7 +7653,6 @@ impl<R: CanvasRenderer> UiSession<R> {
             changed |= regions::BRUSH | regions::COMMANDS | regions::CUSTOMIZATION | regions::COLOR_PREVIEW;
         }
         changed |= self.recolor_selected_vector_paths(before_colors)?.0;
-        self.sync_letters_after_edit();
         let quiet_preview = self.quiet_preview_active();
         let flushed = if quiet_preview {
             self.quiet_refresh_owed = true;
@@ -7671,7 +7665,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             || (preview == Some([revision, self.engine.document().revision]) && !self.layer_interaction.changed
                 && self.engine.document().working.generation == working_generation
                 && self.path_styles() == self.vector_moves.shown_styles
-                && self.text_properties() == self.letters.shown_properties);
+                && self.text_properties() == self.typing.shown_properties);
         if (self.engine.document().revision != revision || self.layer_interaction.changed) && !unpublished_preview {
             self.layer_interaction.changed = false;
             self.refresh_document();
@@ -7735,9 +7729,6 @@ impl<R: CanvasRenderer> UiSession<R> {
             || self.effect_gesture.as_ref().is_some_and(effects::EffectGesture::is_text)
             || self.controls.active_setting.as_ref().is_some_and(|e| self.is_quiet_text_setting(&e.setting_id))
             || self.vector_moves.color_scrub.as_ref().is_some_and(vector_properties::VectorRestyleScrub::recolors_texts)
-            || self.letters.dragging()
-            || self.letters.color_scrub_active()
-            || self.letters.size_scrub_active()
             || (self.typing.open() && self.color_history.has_contact())
     }
     pub(super) fn flush_quiet_refresh(&mut self) -> u32 {
@@ -7776,7 +7767,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         }
         let settles = text_layout_queue::command_settles_pending_text_edit(command);
         if settles { self.settle_pending_text_edit()?; }
-        if settles || command == CommandId::AdjustLetters { self.finish_text_paths()?; }
+        if settles { self.finish_text_paths()?; }
         if let Some(result) = self.object_command(command) {
             result?;
             return Ok((DOCUMENT | BRUSH | COMMANDS, true));
@@ -8485,10 +8476,6 @@ impl<R: CanvasRenderer> UiSession<R> {
             CommandId::BendText | CommandId::DistortText | CommandId::FlipTextSide
             | CommandId::ConvertToPointText | CommandId::ConvertToTextBox | CommandId::ConvertToPaths => Err(self.localization().text(MessageId::COMMANDS_SELECT_A_TEXT).to_string().into()),
             CommandId::TextOnPath => Err(self.localization().text(MessageId::COMMANDS_SELECT_A_TEXT_OR_PATH).to_string().into()),
-            CommandId::AdjustLetters => {
-                self.enter_adjust_letters()?;
-                Ok((DOCUMENT | BRUSH | COMMANDS | CANVAS_BAR, true))
-            }
             CommandId::BringToFront | CommandId::BringForward | CommandId::SendBackward | CommandId::SendToBack => {
                 use layer_core::authored::vector::Arrange;
                 self.arrange_vector_items(match command { CommandId::BringToFront => Arrange::Front, CommandId::BringForward => Arrange::Forward, CommandId::SendBackward => Arrange::Backward, _ => Arrange::Back })?;
@@ -9783,8 +9770,6 @@ impl<R: CanvasRenderer> UiSession<R> {
                 .collect()
         } else if matches!(self.layer_interaction.tool, LayerCanvasTool::Ruler { .. }) || self.guide_bar_tool() && self.selected_ruler().is_some() {
             self.ruler_controls()
-        } else if self.letters.open() {
-            self.letter_settings()
         } else if self.layer_interaction.tool == LayerCanvasTool::Text {
             self.text_settings()
         } else if self.layer_interaction.tool == LayerCanvasTool::Balloon {
@@ -10570,7 +10555,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         let paths = self.path_styles();
         self.vector_moves.shown_styles.clone_from(&paths);
         let text_props = self.text_properties();
-        self.letters.shown_properties.clone_from(&text_props);
+        self.typing.shown_properties.clone_from(&text_props);
         let doc = self.engine.document();
         self.state.layer_properties = if self.selection_masks.quick() {
             selection_properties::properties(

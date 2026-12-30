@@ -150,7 +150,7 @@ impl<R: CanvasRenderer> UiSession<R> {
 
     fn finger_working_on_object(&self) -> bool {
         self.vector_moves.working_on_object() || self.balloons.working_on_object()
-            || self.objects.working_on_object() || self.rulers.working_on_object() || self.letters.working_on_object()
+            || self.objects.working_on_object() || self.rulers.working_on_object() || self.typing.working_on_letters()
     }
 
     fn finger_hold_contact(&self) -> Option<(u64, [f32; 2])> {

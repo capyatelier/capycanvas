@@ -953,7 +953,7 @@ pub(crate) fn command_section(command: CommandId) -> ShortcutSection {
         | C::EdgeRemoveFringe => ShortcutSection::Select,
         C::JoinPaths | C::ClosePath | C::SplitPath | C::ReversePath | C::MakeCompoundPath | C::ReleaseCompoundPath
         | C::GroupObjects | C::UngroupObjects
-        | C::SimplifyPaths | C::BendText | C::DistortText | C::TextOnPath | C::FlipTextSide | C::ConvertToPointText | C::ConvertToTextBox | C::ConvertToPaths | C::DuplicateVectorPaths | C::SmoothPoints | C::CornerPoints | C::AdjustLetters
+        | C::SimplifyPaths | C::BendText | C::DistortText | C::TextOnPath | C::FlipTextSide | C::ConvertToPointText | C::ConvertToTextBox | C::ConvertToPaths | C::DuplicateVectorPaths | C::SmoothPoints | C::CornerPoints
         | C::AddLayer | C::NewVectorLayer | C::NewText | C::DeleteLayer | C::RaiseLayer | C::LowerLayer | C::BringToFront | C::BringForward | C::SendBackward | C::SendToBack | C::RasterizeSource | C::RasterizeLayer | C::ConvertToObject | C::RepairSourceProfile
         | C::UseReferenceBelow | C::CopySelectionToLayer | C::CutSelectionToLayer | C::DiscardPaintEdits | C::InvertLayerMask
         | C::LayerMaskEnabled | C::ApplyLayerMask | C::EditLayerMask | C::EditLayerContent | C::MergeDown | C::MergeGroup

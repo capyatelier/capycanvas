@@ -153,16 +153,17 @@ fn transform_rotation_snap_table_across_objects_pointers_angles_and_views() {
                     let (l, id) = make_text(&mut s, "A B", 0.0, false, 0.);
                     invoke(&mut s, CommandId::Move);
                     s.select_vector_items(l, [id].into()).unwrap();
-                    invoke(&mut s, CommandId::AdjustLetters);
+                    for action in [TextAction::Edit, TextAction::SelectAll, TextAction::Look { look: TextLook::Size(30.) }, TextAction::Letters { on: true }] { s.dispatch(UiAction::Text { action }).unwrap(); }
+                    lay_out(&mut s);
                     let pick_pt = {
                         let ed = s.editable_text_with_transforms(l, id).unwrap();
-                        let geom = super::text_letters::build_letter_geometry(&ed.story, &ed.result);
+                        let geom = super::text_letters::LetterGeometry::new(&ed.story, &ed.result);
                         let q = geom.units[0].treated_quads[0];
                         ed.plane.map([(q[0][0] + q[2][0]) * 0.5, (q[0][1] + q[2][1]) * 0.5]).unwrap()
                     };
                     send_step(&mut s, PointerKind::Mouse, 2, ContactPhase::Down, pick_pt, 5, 1);
                     send_step(&mut s, PointerKind::Mouse, 2, ContactPhase::Up, pick_pt, 15, 2);
-                    assert_eq!(s.letters.picked(), Some(TextRange::new(0, 1)));
+                    assert_eq!(s.highlighted_letters().unwrap().1, TextRange::new(0, 1));
                     if start_deg != 0.0 {
                         s.dispatch(UiAction::Effect {
                             action: EffectAction::Set { layer: occurrence_token(l), key: "text_letter_rotation".into(), value: layer_core::EffectValue::Number(start_deg as f32) },
@@ -308,11 +309,8 @@ fn transform_rotation_snap_table_across_objects_pointers_angles_and_views() {
                             (logical_to_doc(&s, pts[9]), logical_to_doc(&s, pts[8]))
                         }
                         ObjKind::Letter => {
-                            let ed = s.editable_text_with_transforms(v_layer.unwrap(), v_ids[0]).unwrap();
-                            let geom = super::text_letters::build_letter_geometry(&ed.story, &ed.result);
-                            let info = super::text_letters::compute_picked_frame(&ed.story, &geom, TextRange::new(0, 1), &ed.plane).unwrap();
-                            let rot = info.frame.handles(f64::from(s.ruler_reach())).into_iter().find(|(h, _)| *h == FrameHandle::Rotate).unwrap().1;
-                            (info.frame.pivot, rot)
+                            let around = s.letter_box().unwrap();
+                            (around.letters.pivot, around.turn_stem()[1])
                         }
                         ObjKind::Transform => {
                             let pts = s.transform_handle_points();

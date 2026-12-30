@@ -988,11 +988,14 @@ fn bar_action_item(
     item
 }
 
-pub(super) fn text_completion(loc: &Localizer, properties_shown: bool) -> Vec<CanvasBarItem> {
+pub(super) fn text_completion(loc: &Localizer, properties_shown: bool, picks_letters: bool) -> Vec<CanvasBarItem> {
     let item = |id, label, icon, action, enabled, accent| bar_action_item(id, loc.text(label), icon, UiAction::Text { action }, enabled, accent);
     let more = item("text-properties", MessageId::TEXT_MORE_SETTINGS, "text-settings", TextAction::Properties, !properties_shown, false);
+    let letters = bar_set_item(loc.text(MessageId::TEXT_LETTERS), "text-letters", UiAction::Text { action: TextAction::Letters { on: !picks_letters } }, picks_letters, true, None);
+    let letters = CanvasBarItem { icon: Some("text-letters"), icon_only: true, ..CanvasBarItem::plain(ToolOption::Checklist { id: "text-letters", label: letters.label.clone(), before: None, items: vec![letters] }, "".into()) }
+        .with_setting("text-letters", CanvasBarFace::Toggle, CanvasBarRow::Bottom);
     let done = item("text-done", MessageId::COMMON_DONE, "check", TextAction::Done, true, true);
-    vec![CanvasBarItem { separated: true, ..more }, done]
+    vec![CanvasBarItem { separated: true, ..more }, letters, done]
 }
 
 const BEND_STYLE_NAMES: [MessageId; layer_core::authored::vector::BEND_STYLES as usize] = [

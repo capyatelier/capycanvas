@@ -761,7 +761,7 @@ fn a_finger_gets_round_handles_to_change_what_is_selected() {
     drag_text(&mut s, 100, finger, &[end, [end[0] + 20., end[1]], [x1 + 30., end[1]]]);
     assert_eq!(typed(&s).1, [4, 13], "the end handle takes more letters");
     let start = balls(&mut s)[0];
-    drag_text(&mut s, 120, finger, &[start, [x0, start[1]], [x0 - 5., start[1]]]);
+    drag_text(&mut s, 120, finger, &[start, [x0, start[1]], [x0 - 30., start[1]]]);
     assert_eq!(typed(&s).1, [13, 0]);
     drag_text(&mut s, 200, layer_engine::ToolKind::Mouse, &[middle, middle]);
     assert!(balls(&mut s).is_empty(), "a mouse needs no handles");
@@ -1479,7 +1479,8 @@ fn steady_state_text_layout_matches_full_refresh_at_every_step() {
     text(&mut s, TextAction::Done);
     assert_matches_full(&mut s, "done_typing");
 
-    text(&mut s, TextAction::AdjustLetters);
+    text(&mut s, TextAction::Edit);
+    text(&mut s, TextAction::Letters { on: true });
     let [lx0, ly0, lx1, ly1] = s.selected_vector_bounds().unwrap().map(f64::from);
     let pick = [lx0 + (lx1 - lx0) * 0.1, ly0 + (ly1 - ly0) * 0.3];
     let mut e = event(&s, 200, PenPhase::Down, 0.5);
@@ -1492,13 +1493,13 @@ fn steady_state_text_layout_matches_full_refresh_at_every_step() {
     s.pen(e);
     s.frame(201 * 10_000_000, 201 * 10_000_000).unwrap();
     lay_out(&mut s);
-    assert_matches_full(&mut s, "adjust_letters_live_preview");
+    assert_matches_full(&mut s, "letter_drag_live_preview");
     let mut e = event(&s, 202, PenPhase::Up, 0.5);
     e.surface_position = surface_at(&s, [pick[0] + 24., pick[1] + 12.]);
     s.pen(e);
     s.frame(202 * 10_000_000, 202 * 10_000_000).unwrap();
     lay_out(&mut s);
-    assert_matches_full(&mut s, "adjust_letters_commit");
+    assert_matches_full(&mut s, "letter_drag_commit");
 }
 
 #[test]

@@ -1087,7 +1087,6 @@ resources-text-letter-offset-y = Geser vertikal
 resources-text-letter-scale-x = Skala horizontal
 resources-text-letter-scale-y = Skala vertikal
 resources-text-letter-rotation = Rotasi
-resources-text-letter-order = Urutan
 resources-text-kerning = Spasi pasangan
 resources-layer-type-text = Lapisan teks
 resources-text-section-character = Karakter

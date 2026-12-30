@@ -1314,8 +1314,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         }
     }
     pub(super) fn vector_selection_idle(&self) -> bool {
-        !self.letters.open()
-            && self.text_shape.is_none()
+        self.text_shape.is_none()
             && !matches!(self.vector_moves.gesture, Some(Gesture::Drag { .. } | Gesture::Transform { .. } | Gesture::Marquee { .. }))
     }
     pub(super) fn append_vector_move_overlay(&self, segments: &mut Vec<CursorSegment>) {

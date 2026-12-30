@@ -775,7 +775,6 @@ resources-text-letter-offset-y = 垂直オフセット
 resources-text-letter-scale-x = 水平スケール
 resources-text-letter-scale-y = 垂直スケール
 resources-text-letter-rotation = 回転
-resources-text-letter-order = 重ね順
 resources-text-kerning = カーニング
 resources-layer-type-text = テキストレイヤー
 resources-text-section-character = 文字

@@ -745,7 +745,6 @@ workspace-tool-description-export-brush-set = Exporter l'ensemble de pinceaux ac
 workspace-tool-brush-set-description = Passer directement à cet ensemble de pinceaux
 workspace-refusal-brushes-changed-in-another-window = Les pinceaux ont été modifiés dans une autre fenêtre. Réessayez.
 workspace-tool-description-import-report = Voir ce qui a changé ou n’a pas été importé du fichier d’origine
-workspace-tool-description-adjust-letters = Déplacer, pivoter, redimensionner, recolorer et réordonner des lettres individuelles
 workspace-tool-description-balloon = Faites glisser pour créer une bulle et saisissez le texte
 workspace-tool-description-selection-snap = Peignez à l’intérieur du sujet, ou tracez autour avec un lasso, pour le sélectionner jusqu’à ses bords
 quick-menu-starter-name = Essentiels

@@ -925,8 +925,8 @@ fn assemble_lines_into(
                 };
 
                 let stops: Box<[CaretStop]> = stops.into();
-                let local_av = [canon_f64(tan[1] * line.band.ascent), canon_f64(-tan[0] * line.band.ascent)];
-                let local_dv = [canon_f64(-tan[1] * line.band.descent), canon_f64(tan[0] * line.band.descent)];
+                let local_av = treat_m.map_vector([canon_f64(tan[1] * line.band.ascent), canon_f64(-tan[0] * line.band.ascent)]);
+                let local_dv = treat_m.map_vector([canon_f64(-tan[1] * line.band.descent), canon_f64(tan[0] * line.band.descent)]);
                 for s in stops.iter() {
                     line_visual_stops.push(CaretGeometry {
                         origin: s.caret,
@@ -965,6 +965,8 @@ fn assemble_lines_into(
                     bidi_level: pu.bidi_level,
                     is_whitespace: unit.is_whitespace,
                     is_hard_break: unit.kind == UnitKind::HardBreak,
+                    drawn: treat_m,
+                    order: treat_order,
                 });
 
                 if is_hidden {

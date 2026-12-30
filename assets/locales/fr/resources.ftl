@@ -658,7 +658,6 @@ resources-text-letter-offset-y = Décalage vertical
 resources-text-letter-scale-x = Échelle horizontale
 resources-text-letter-scale-y = Échelle verticale
 resources-text-letter-rotation = Rotation
-resources-text-letter-order = Ordre
 resources-text-kerning = Crénage
 resources-layer-type-text = Calque de texte
 resources-text-section-character = Caractère
