@@ -833,6 +833,27 @@ fn view_offers_only_its_highest_scoring_guess_before_checking_runs_out() {
 }
 
 #[test]
+fn narrow_part_that_leaves_the_view_gets_one_wider_look() {
+    let body = |[x, y]: [f32; 2]| (x - 2000.0).abs() < 200.0 && (y - 1500.0).abs() < 200.0;
+    let leg = |[x, y]: [f32; 2]| (x - 2000.0).abs() < 12.0 && (1700.0..1790.0).contains(&y);
+    for (long, looks_again) in [(true, true), (false, false)] {
+        let thing = |place: [f32; 2]| body(place) || long && leg(place);
+        let mut looks = PaintedLooks::begin(PAGE, Vec::new(), true, [2000.0, 1500.0, 8.0 * PAINTED_SHARE]);
+        looks.lift();
+        let mut last = None;
+        while let Some(question) = looks.next_question() {
+            if question.square.last { last = Some(question.square); }
+            let mut seen = answer(&question, [&thing; 4], &nothing);
+            seen.ratings = if question.square.longest() == 500.0 { [0.95; 4] } else { [0.1; 4] };
+            looks.answer(seen);
+        }
+        assert_eq!(last.is_some(), looks_again, "{last:?}");
+        let area = looks.area().unwrap();
+        assert!(inside(area, [2000.0, 1690.0]) && inside(area, [2000.0, 1780.0]) == long && !inside(area, [2000.0, 1800.0]));
+    }
+}
+
+#[test]
 fn closer_look_that_cuts_the_found_thing_off_is_not_taken() {
     let page = [3840u32, 2880];
     let square800 = |[x, y]: [f32; 2]| (x - 1920.0).abs() < 400.0 && (y - 1440.0).abs() < 400.0;

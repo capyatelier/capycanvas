@@ -173,7 +173,7 @@ def last_square(square, change, stroke, page):
     side = int((far - near).max())
     size = min(LAST_INPUT, max(FINDING_INPUT, math.ceil(side / CELL) * CELL))
     closer = max(square.lengths) / square.input > LEAST_CLOSER * side / size
-    return Square(tuple(map(int, near)), tuple(map(int, far - near)), size) if closer else None
+    return Square(tuple(map(int, near)), tuple(map(int, far - near)), size) if closer or any(square.cut_off(change, page)) else None
 
 
 def agreement(change, before, editable):

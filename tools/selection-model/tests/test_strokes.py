@@ -150,6 +150,22 @@ class Strokes(unittest.TestCase):
         rows = np.flatnonzero(selection.selected.any(1))
         self.assertLess(max(abs(rows[0] - 1040), abs(rows[-1] - 1840)), 16)
 
+    def test_narrow_part_that_leaves_the_view_gets_one_wider_look(self):
+        for long in (True, False):
+            selection, looked = PaintedSelection(KnowsColors(), np.zeros((3000, 4000, 3), np.uint8)), []
+
+            def look(square):
+                looked.append(square)
+                width, height = square.grid
+                y, x = (np.mgrid[:height, :width] + 0.5) * max(square.lengths) / max(square.grid) + np.array(square.corner[::-1])[:, None, None]
+                inside = (abs(x - 2000) < 200) & (abs(y - 1500) < 200) | long & (abs(x - 2000) < 12) & (abs(y - 1745) < 45)
+                return [(1.95 if max(square.lengths) == 500 else 1, np.where(inside, 6, -6).astype(np.float32), inside)]
+
+            selection.look = look
+            selection.paint(Stroke(np.array([[2000, 1500]], np.float32), 8, True))
+            self.assertEqual(max(looked[-1].lengths) > 500, long)
+            self.assertLess(abs(np.flatnonzero(selection.selected.any(1))[-1] - (1789 if long else 1699)), 8)
+
     def test_closer_look_that_runs_out_never_replaces_the_found_thing(self):
         selection = PaintedSelection(KnowsColors(), np.zeros((2880, 3840, 3), np.uint8))
 
@@ -211,7 +227,8 @@ class Strokes(unittest.TestCase):
             change[int(1400 / whole.cell[1]) :][:reach, int(2000 / whole.cell[0]) - reach // 2 :][:, :reach] = True
             self.assertEqual(last_square(whole, change, stroke, page).input, side)
         close = Square.around((2000, 1400), 400, page)
-        self.assertIsNone(last_square(close, np.ones(close.grid[::-1], bool), stroke, page))
+        filled = np.pad(np.ones(np.subtract(close.grid[::-1], 2), bool), 1)
+        self.assertIsNone(last_square(close, filled, stroke, page))
 
     def test_undecided_area_between_two_sure_ones_settles_without_stripes(self):
         y, x = np.mgrid[:160, :160]

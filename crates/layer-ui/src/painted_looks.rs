@@ -545,7 +545,8 @@ impl PaintedLooks {
         let side = x.1.max(y.1);
         let size = side.div_ceil(CELL).saturating_mul(CELL).clamp(FINDING_INPUT, LAST_INPUT);
         let closer = f64::from(square.longest()) / f64::from(square.input) > LEAST_CLOSER * f64::from(side) / f64::from(size);
-        closer.then_some(Square { region: [x.0, y.0, x.1, y.1], input: size, last: true })
+        let goes_on = square.cut_off(change, self.extent) != [0; 4];
+        (closer || goes_on).then_some(Square { region: [x.0, y.0, x.1, y.1], input: size, last: true })
     }
     fn seen_signature(&self, square: Square) -> Option<SeenMarks> {
         let marks = self.marks.iter().find(|marks| marks.square == square)?;
