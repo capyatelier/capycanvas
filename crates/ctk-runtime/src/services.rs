@@ -19,6 +19,7 @@ pub enum ServiceError {
     Unsupported,
     Denied,
     NotFound,
+    Changed,
     Failed(String),
 }
 
@@ -28,6 +29,7 @@ impl fmt::Display for ServiceError {
             Self::Unsupported => f.write_str("This device does not offer that service"),
             Self::Denied => f.write_str("The system denied access"),
             Self::NotFound => f.write_str("The file could not be found"),
+            Self::Changed => f.write_str("The file changed while it was being saved"),
             Self::Failed(reason) => f.write_str(reason),
         }
     }

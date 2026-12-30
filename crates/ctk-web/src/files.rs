@@ -147,7 +147,7 @@ impl PlatformFile for WebFile {
         match handle {
             Some(handle) => wasm_bindgen_futures::spawn_local(async move {
                 let array = js_sys::Uint8Array::from(bytes.as_slice());
-                done(write_handle(&handle, &array).await.map_err(|e| ServiceError::Failed(format!("{e:?}"))));
+                done(write_handle(&handle, &array).await);
             }),
             None => done(download(&name, &js_sys::Uint8Array::from(bytes.as_slice())).map_err(|e| ServiceError::Failed(format!("{e:?}")))),
         }
@@ -189,7 +189,7 @@ impl Drop for WebWriter {
                 let name = self.name.clone();
                 wasm_bindgen_futures::spawn_local(async move {
                     if let Err(error) = write_handle(&handle, &bytes).await {
-                        web_sys::console::error_2(&format!("Saving {name} failed").into(), &error);
+                        web_sys::console::error_2(&format!("Saving {name} failed").into(), &error.to_string().into());
                     }
                 });
             }
@@ -219,11 +219,21 @@ async fn call(target: &JsValue, name: &str, args: &[&JsValue]) -> Result<JsValue
     }
 }
 
-async fn write_handle(handle: &JsValue, bytes: &js_sys::Uint8Array) -> Result<(), JsValue> {
-    let writable = call(handle, "createWritable", &[]).await?;
-    call(&writable, "write", &[bytes]).await?;
-    call(&writable, "close", &[]).await?;
-    Ok(())
+async fn write_handle(handle: &JsValue, bytes: &js_sys::Uint8Array) -> Result<(), ServiceError> {
+    let before = file_stamp(handle).await.map_err(service_error)?;
+    let writable = call(handle, "createWritable", &[]).await.map_err(service_error)?;
+    let written = async {
+        call(&writable, "write", &[bytes]).await.map_err(service_error)?;
+        if file_stamp(handle).await.map_err(service_error)? != before { return Err(ServiceError::Changed); }
+        call(&writable, "close", &[]).await.map_err(service_error)
+    }.await;
+    if written.is_err() { let _ = call(&writable, "abort", &[]).await; }
+    written.map(drop)
+}
+
+async fn file_stamp(handle: &JsValue) -> Result<(f64, f64), JsValue> {
+    let file: web_sys::File = call(handle, "getFile", &[]).await?.dyn_into()?;
+    Ok((file.size(), file.last_modified()))
 }
 
 fn download(name: &str, bytes: &js_sys::Uint8Array) -> Result<(), JsValue> {

@@ -44,11 +44,12 @@ function thumbLeaf(name) {
   if(names.length!==1)throw Error('Invalid thumbnail cache member');
   return names[0];
 }
-async function writeOpfsAtomic(dir,leaf,bytes) {
+async function writeOpfsAtomic(dir,leaf,bytes,checkTarget=async()=>{}) {
   const tempName=`.tmp-${Date.now().toString(36)}-${(++galleryNonce).toString(36)}`;
   const tempHandle=await dir.getFileHandle(tempName,{create:true});
   try {
     await writeSyncOrWritable(tempHandle,bytes,true);
+    await checkTarget();
     if(typeof tempHandle.move==='function') {
       await tempHandle.move(dir,leaf);
     } else {
@@ -91,7 +92,7 @@ async function galleryExists(dir,leaf) {
   catch(error){if(error.name!=='NotFoundError'&&error.name!=='TypeMismatchError')throw error;}
   return null;
 }
-async function writeSyncOrWritable(handle,bytes,allowSync=true) {
+async function writeSyncOrWritable(handle,bytes,allowSync=true,checkTarget=async()=>{}) {
   if(allowSync&&typeof handle.createSyncAccessHandle==='function') {
     const sync=await handle.createSyncAccessHandle();
     try {
@@ -102,7 +103,7 @@ async function writeSyncOrWritable(handle,bytes,allowSync=true) {
     return;
   }
   const writable=await handle.createWritable();
-  try {await writable.write(bytes);await writable.close();}
+  try {await writable.write(bytes);await checkTarget();await writable.close();}
   catch(error){try{await writable.abort();}catch{}throw error;}
 }
 async function sha256Hex(bytes) {
@@ -112,21 +113,22 @@ async function sha256Hex(bytes) {
 async function galleryWriteAtomic(name,bytes,noReplace=false,expected=null,dirKey=null) {
   const [dir,leaf]=await galleryParent(name,!expected,dirKey);
   if(noReplace&&await galleryExists(dir,leaf))throw Object.assign(Error('Gallery entry already exists'),{name:'AlreadyExistsError'});
-  if(expected) {
+  const checkTarget=async()=>{
+    if(!expected)return;
     const current=await (await dir.getFileHandle(leaf)).getFile();
     if(current.size!==expected.bytes||await sha256Hex(await current.arrayBuffer())!==expected.sha256)throw Object.assign(Error('Gallery entry changed'),{name:'ConflictError'});
-  }
+  };
   if(dirKey) {
     const existed=Boolean(await galleryExists(dir,leaf));
-    const targetHandle=await dir.getFileHandle(leaf,{create:true});
+    const targetHandle=await dir.getFileHandle(leaf,{create:!expected});
     try {
-      await writeSyncOrWritable(targetHandle,bytes,false);
+      await writeSyncOrWritable(targetHandle,bytes,false,checkTarget);
     } catch(error) {
       if(!existed)await dir.removeEntry(leaf).catch(()=>{});
       throw error;
     }
   } else {
-    await writeOpfsAtomic(dir,leaf,bytes);
+    await writeOpfsAtomic(dir,leaf,bytes,checkTarget);
   }
   const finalHandle=await dir.getFileHandle(leaf);
   const info=await finalHandle.getFile();

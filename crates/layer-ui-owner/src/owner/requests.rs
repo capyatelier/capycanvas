@@ -1406,6 +1406,8 @@ impl HostRequests {
 
     fn write_staged(&mut self, id: RequestId, session: &mut Session, file: FileHandle, bytes: Vec<u8>, output: StagedOutput) -> Result<(), String> {
         let destination = SaveDestination::chosen(&file, session.localization())?;
+        let changed = layer_ui::DocumentDeliveryMessage::DestinationChanged.message(session.localization()).to_string();
+        let refused = move |error: ServiceError| if error == ServiceError::Changed { changed } else { error.to_string() };
         match output {
             StagedOutput::Save(fingerprint) => {
                 let worker = self.uses_web_worker().then(|| self.psd_worker.clone()).flatten();
@@ -1413,7 +1415,7 @@ impl HostRequests {
                 self.running.insert(id, CaptureControl::default());
                 self.submit_async(id, move || async move {
                     let result = async {
-                        file.commit_bytes(bytes).await.map_err(|e| SaveFailure::Error(e.to_string()))?;
+                        file.commit_bytes(bytes).await.map_err(|e| SaveFailure::Error(refused(e)))?;
                         if file.entry().is_some() {
                             let readback = observe_handle(&file, Some(fingerprint.bytes.saturating_add(1)), worker.as_ref()).await;
                             if !verified_write(&fingerprint, &readback) {
@@ -1430,7 +1432,7 @@ impl HostRequests {
                 admit_export(session, id.request, &recipe, psd_report.as_ref(), &destination)?;
                 self.running.insert(id, CaptureControl::default());
                 self.submit_async(id, move || async move {
-                    let written = file.commit_bytes(bytes).await.map(|()| None).map_err(String::from);
+                    let written = file.commit_bytes(bytes).await.map(|()| None).map_err(refused);
                     drop(reservations);
                     let remembered = remember_presets(&written, remember, presets).await;
                     ResultKind::Exported(written, remembered)
@@ -2567,6 +2569,7 @@ impl layer_host::gallery::SaveStore for HandleSaveStore<'_> {
             self.file.commit_bytes(bytes).await.map_err(|err| match err {
                 ServiceError::NotFound => E::NotFound(err.to_string()),
                 ServiceError::Denied => E::ReadOnly(err.to_string()),
+                ServiceError::Changed => E::AlreadyExists(rel_path.to_owned()),
                 other => E::Io(other.to_string()),
             })?;
             Ok(StoreWriteMeta { fingerprint: fp, modified_ms: 0, bytes: len, local_path: None, actual_rel_path: None })
@@ -3663,6 +3666,42 @@ mod tests {
         commit(Ok(()));
         settle(&mut owner, "the repair settles", |owner| !owner.state().document_file.busy);
         assert_eq!((file.layers(), chooser.chooser_requests().len(), owner.state().document_file.modified), (layers, 1, false));
+    }
+
+    #[test]
+    fn a_file_changed_while_it_is_written_keeps_the_other_bytes_and_asks_for_a_location() {
+        let held = Arc::new(Mutex::new(Vec::<Completion<()>>::new()));
+        let file = PickedFile { held: Some(held.clone()), ..PickedFile::new("web-file:1/Orca.capy", ORCA) };
+        let (mut owner, chooser) = opened(&file);
+        edit(&mut owner);
+        owner.dispatch(UiAction::Invoke { command: CommandId::SaveDocument });
+        turn_until(&mut owner, "the save reaches the file", |_| !held.lock().unwrap().is_empty());
+        *file.bytes.lock().unwrap() = b"saved by another app".to_vec();
+        let commit = held.lock().unwrap().remove(0);
+        commit(Err(ServiceError::Changed));
+        settle(&mut owner, "the refused save settles", |owner| !owner.state().document_file.busy);
+        assert_eq!((file.contents(), chooser.chooser_requests().len()), (b"saved by another app".to_vec(), 2), "the changed file asks for a location");
+        assert!(owner.state().document_file.modified, "the drawing stays unsaved");
+        assert_eq!(owner.host_error(), None);
+    }
+
+    #[test]
+    fn a_save_as_into_a_file_changed_while_it_is_written_says_so_and_keeps_the_drawing_unsaved() {
+        let (mut owner, chooser) = opened(&PickedFile::new("web-file:1/Orca.capy", ORCA));
+        picker_empties_file(&chooser, true);
+        let held = Arc::new(Mutex::new(Vec::<Completion<()>>::new()));
+        let copy = PickedFile { held: Some(held.clone()), ..PickedFile::new("web-file:2/Copy.capy", b"saved by another app") };
+        chooser.answer(FileChoice::Selected(vec![FileHandle::new(copy.clone())]));
+        edit(&mut owner);
+        owner.dispatch(UiAction::Invoke { command: CommandId::SaveDocumentAs });
+        turn_until(&mut owner, "the save reaches the file", |_| !held.lock().unwrap().is_empty());
+        let commit = held.lock().unwrap().remove(0);
+        commit(Err(ServiceError::Changed));
+        settle(&mut owner, "the refused save settles", |owner| !owner.state().document_file.busy);
+        assert_eq!(copy.contents(), b"saved by another app");
+        assert!(owner.state().document_file.modified, "the drawing stays unsaved");
+        let changed = layer_ui::DocumentDeliveryMessage::DestinationChanged.message(owner.session().localization()).to_string();
+        assert_eq!(owner.host_error(), Some(changed));
     }
 
     #[test]

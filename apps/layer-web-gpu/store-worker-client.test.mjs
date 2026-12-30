@@ -776,6 +776,41 @@ test('added folder failed write cleans up new empty entry, preserves existing fi
   assert.equal(renamedOpfs._entry.modified,1_700_000_000_000,'OPFS move must preserve modified timestamp');
 });
 
+test('a file changed while it is written is left alone in an added folder and in browser storage',async()=>{
+  const tasks=[],replies=[],opfs=memoryOpfsRoot(),added=memoryOpfsRoot({external:true});
+  added.queryPermission=async()=>'granted';
+  const scope={navigator:{storage:{async getDirectory(){return opfs;}}},crypto:globalThis.crypto,MessageChannel:channels(tasks),
+    self:{location:{origin:'https://gallery.example'},postMessage:reply=>replies.push(reply)},Uint8Array,Number,Date,Math,Error,Object,Set,Map,Boolean,
+    createLegacyRestartReader,createFileHandleStore:()=>({read:async()=>added}),createSourceRegistry};
+  runInNewContext(readFileSync(new URL('./store-worker.js',import.meta.url),'utf8').replace(/^import .*;\n/gm,''),scope);
+  const encode=text=>new TextEncoder().encode(text);
+  const expected={bytes:6,sha256:Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256',encode('opened'))),byte=>byte.toString(16).padStart(2,'0')).join('')};
+  async function write(folder,dirKey) {
+    scope.self.onmessage({data:{id:replies.length+1,request:request('gallery-write',{dir_key:dirKey,path:'Harbour.capy',no_replace:false,expected},[encode('from the canvas')])}});
+    await tasks.shift()();
+    const held=folder._files.get('Harbour.capy');
+    return [replies.at(-1).errorName,held&&new TextDecoder().decode(held._entry.bytes),[...folder._files.keys()].filter(name=>name.startsWith('.tmp-')).length];
+  }
+  for(const [folder,dirKey] of [[added,'dir:work'],[await opfs.getDirectoryHandle('capy-gallery',{create:true}),null]]) {
+    const {_entry:file}=await folder.getFileHandle('Harbour.capy',{create:true});
+    file.bytes=encode('opened');
+    const changeWhileWritten=change=>{
+      const getFileHandle=folder.getFileHandle;
+      folder.getFileHandle=async(name,options)=>{
+        const handle=await getFileHandle(name,options);
+        const open=dirKey?'createWritable':'createSyncAccessHandle',original=handle[open];
+        handle[open]=async()=>{handle[open]=original;folder.getFileHandle=getFileHandle;const output=await original();change();return output;};
+        return handle;
+      };
+    };
+    changeWhileWritten(()=>{file.bytes=encode('from another app');});
+    assert.deepEqual(await write(folder,dirKey),['ConflictError','from another app',0]);
+    file.bytes=encode('opened');
+    changeWhileWritten(()=>folder._files.delete('Harbour.capy'));
+    assert.deepEqual(await write(folder,dirKey),['NotFoundError',undefined,0]);
+  }
+});
+
 test('OPFS thumbnail cache RPCs store headers, prioritize reads, touch mtime and bypass gallery locks',async()=>{
   const tasks=[],replies=[],opfs=memoryOpfsRoot();
   const scope={navigator:{storage:{async getDirectory(){return opfs;}}},crypto:globalThis.crypto,MessageChannel:channels(tasks),

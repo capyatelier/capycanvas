@@ -95,8 +95,27 @@ try {
   assert.equal(psdResult, 'picked.psd:psd-meta:8BPS:32', 'worker file input retains dropped FileHandle and transfers buffers');
   const memoryResult = await cdp.evaluate(`window.services.then(s => s.web_worker_reads_memory_file(new URL('./services.js', location.href).href))`);
   assert.equal(memoryResult, 'memory-meta:8BPS:32', 'a worker file job reads an in-memory file');
+  const saveOver = during => cdp.evaluate(`(async () => {
+    const folder = await navigator.storage.getDirectory();
+    const write = async (file, text) => { const output = await file.createWritable(); await output.write(text); await output.close(); };
+    const other = await folder.getFileHandle('picked.txt', {create: true});
+    await write(other, 'as it was opened');
+    const file = await folder.getFileHandle('picked.txt');
+    file.createWritable = async () => {
+      const output = await FileSystemFileHandle.prototype.createWritable.call(file);
+      await (${during})(output, () => write(other, 'from another app'));
+      return output;
+    };
+    window.showOpenFilePicker = async () => [file];
+    try { return [await (await window.services).web_save_over_picked_file('from the canvas'), await (await other.getFile()).text()]; }
+    finally { delete window.showOpenFilePicker; }
+  })()`);
+  assert.deepEqual(await saveOver('() => {}'), ['saved', 'from the canvas'], 'a picked file takes the new bytes');
+  assert.deepEqual(await saveOver('(_, changeFile) => changeFile()'), ['The file changed while it was being saved', 'from another app'], 'a file changed while it is written is left alone');
+  assert.deepEqual(await saveOver(`output => { output.write = async () => { throw new DOMException('Disk full', 'QuotaExceededError'); }; }`), ['Disk full', 'as it was opened'], 'a failed write keeps the file');
+
   assert.deepEqual(cdp.errors, []);
-  console.log('Services smoke: clipboard PNG and app clip round-trip, an opened file reads, a saved file downloads, a launched file opens, worker jobs read picked and in-memory files');
+  console.log('Services smoke: clipboard PNG and app clip round-trip, an opened file reads, a saved file downloads, a picked file is written only while unchanged, a launched file opens, worker jobs read picked and in-memory files');
 } finally {
   await cdp.close();
   server.close();

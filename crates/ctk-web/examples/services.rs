@@ -57,6 +57,14 @@ pub async fn web5_open_and_save(save_text: String) -> Result<String, JsValue> {
 }
 
 #[wasm_bindgen]
+pub async fn web_save_over_picked_file(text: String) -> Result<String, JsValue> {
+    let services = WebServices::new(Vec::new());
+    let opened = completed(|done| { let _ = services.choose_files(request(FileChooserMode::Open { multiple: false }), Box::new(done)); }).await;
+    let Ok(FileChoice::Selected(files)) = opened else { return Err(JsValue::from_str(&format!("open: {opened:?}"))) };
+    Ok(files[0].commit_bytes(text.into_bytes()).await.map_or_else(|error| error.to_string(), |()| "saved".into()))
+}
+
+#[wasm_bindgen]
 pub fn web7_listen_for_launched_files() -> js_sys::Promise {
     js_sys::Promise::new(&mut |resolve, _| {
         let resolve = std::cell::RefCell::new(Some(resolve));
