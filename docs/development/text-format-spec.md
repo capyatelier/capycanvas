@@ -429,7 +429,7 @@ or automatic gap applies to that advance.
 | --- | --- | --- |
 | C1 face | U S2 index | Required. |
 | C2 size | Q positive px per em | 16. |
-| C3 paint | Raw Paints | One opaque encoded sRGB black Fill. Present empty paints nothing and leaves a silhouette. |
+| C3 paint | Raw Paints | One opaque encoded sRGB black Fill. An empty list adds no paint and keeps coverage. |
 | C4 language | Raw ASCII, 1…128 bytes matching `[A-Za-z0-9]{1,8}(-[A-Za-z0-9]{1,8})*` in full | `und`. Never replace a stored tag with the device locale. |
 | C5 tracking | L between adjacent typographic units | 0 em. |
 | C6 kerning | E metrics/optical/off | Metrics. S7.0 overrides. |
@@ -449,6 +449,8 @@ or automatic gap applies to that advance.
 | C21 digits | E as typed/Western/Arabic/Persian | As typed. Map decimal values to the series starting U+0030, U+0660 or U+06F0, respectively. |
 | C22 underline side | E auto/left/right | Auto. In vertical text right for Japanese and Korean, left for Chinese and otherwise left. Horizontal uses normal underlining. Strike stays centered. |
 | C23 stand-in | U S2 index, Q size ratio, Q width ratio, List(Tag4,H) axes, List(Tag4,U) features, Byte synthesis as C13, Opt(Str ASCII language as C4), Opt(E case as C11) | Absent, no stand-in accepted. |
+
+A color glyph keeps the font’s colors even with empty C3. Apply no C3 paints to it. Where the font requests foreground, use the first solid C3 Fill or opaque black. Outline its coverage with S7.1 field 8 or a live step.
 
 Read C4 and C23 language in either case. Compare and write in ASCII lowercase, including script
 and region. Do not check a registry or infer validity from the installed locale data. A future
@@ -513,7 +515,7 @@ or reflection. Zoom, C9/C10, fit, letter transforms and V3 never change this con
 | P8 auto leading | Q positive multiplier | 1.2. |
 | P9 breaks | E ordinary/even | Ordinary. Even balances legal lines only. |
 | P10 hyphens | E off/on | Off for automatic hyphenation. Typed characters remain. |
-| P11 mixed sizes | E baseline/top/center/bottom | Baseline horizontally, center vertically. Explicit 0 always means baseline. Align in the line band from ascent to descent. |
+| P11 mixed sizes | E baseline/top/center/bottom | Baseline horizontally, center vertically. Explicit 0 always means baseline. Align in the line band from ascent to descent. Align before applying C8. Include the shift in the occupied band. |
 | P12 upright numbers | U longest digit run 0…4, B combine punctuation pairs | 0 and false. Each switch is independent. New vertical Japanese text writes 2 and true. |
 | P13 break rules | E auto/strict/normal/loose | Auto, strict for Japanese, normal otherwise. |
 | P14 hanging stops | E off/when needed | Off. |
@@ -548,7 +550,7 @@ positions, which can address source scalars. Stored boundaries are checked again
 reshaping with the reader's fonts. If shaping binds components together, act on the unit once.
 A visual edit selecting one component of a required ligature expands to the whole unit including
 attached marks. If existing requests cover only parts after reshaping, take the treatment stack
-at the first base and retain every original range for later edits. A relative pen offset alone allows an optional ligature. Separate optional ligature components wherever S7.1 requires independent letters or the components require incompatible paints. Preserve required shaping and surrounding context.
+at the first base and retain every original range for later edits. A relative pen offset alone allows an optional ligature. Separate optional ligature components wherever S7.1 requires independent letters or the components have different C3 paints. Preserve required shaping and surrounding context.
 
 ### S7.0 · Pair
 
@@ -646,8 +648,10 @@ nesting are independent. A fit and a treatment can cross.
 | Reading 1 pairs | List(U base byte length, Str reading), at least one | Required. Positive base lengths partition the range exactly on S1 scalar boundaries. A reading may be empty. |
 | Reading 2 layout | E apart/together/Zhuyin | Apart. Place each reading on its own base, space a continuous reading across consecutive pairs on this line, or place phonetic signs vertically beside their base, respectively. |
 | Reading 3 style | U S3 index | Inherit the first base letter's style **per pair** at half C2, or three tenths of C2 for Zhuyin. A present index, even 0, supplies the full explicit style including size. |
-| Reading 4 side | E auto/over/under | Auto, over for ordinary readings, right for Zhuyin. |
+| Reading 4 side | E auto/over/under | Auto means over. For Zhuyin retain field 4 inactive and always stack the signs to the right of the base. |
 | Reading 5 overhang | E auto/none | Auto. Allow extension into unused neighbor space only when clear. None reserves the full advance. |
+
+Without an explicit reading style, use half the size of the first base letter of each pair, or 30% for Zhuyin, with a minimum of 1 px.
 
 Upright ranges never overlap one another. Reading ranges never overlap one another. The two kinds
 can coincide. Neither an upright range nor a reading pair can contain a hard break. Create pairs
@@ -882,9 +886,10 @@ requires running a particular shaper, installing a face or reproducing its measu
    case and C21 for shaping. Digit substitutions keep source direction and ordering. Shape with
    surrounding context. Resolve required ligatures and associated marks in **one** covering face,
    preferring the first base letter's face. Keep both requests in S5 and the actual face in R3
-   and R7. §13 says which face a letter keeps when words are laid out again. Color alone never changes shaping. Across size and
-   font runs retain neighbor context. For a required unit spanning conflicting paints the first
-   base supplies the unit paint.
+   and R7. §13 says which face a letter keeps when words are laid out again. An optional ligature
+   may span only letters with the same C3 paints, including color and alpha (S7). Otherwise color
+   alone leaves shaping unchanged. Across size and font runs retain neighbor context. For a
+   required unit spanning conflicting paints the first base supplies the unit paint.
 3. Measure replacements, kerning, tracking, trailing advance changes, pen positions, fits, language
    gaps, readings and emphasis. Inside a connected Arabic join suppress C5, S7.0 and S7.1 field 5.
    Keep marks with their base. On justification, P18 auto first uses lengthened joins supported
@@ -895,9 +900,9 @@ requires running a particular shaper, installing a face or reproducing its measu
    reset line-end levels, reorder each piece visually and mirror at odd levels once. Place the
    baselines, resolve treatment transforms and curve stations, then assemble R. Check alignment
    and fitting before publishing. Keep every overset byte and its settings.
-5. A treatment makes a paint piece if field 8 contains a Fill or Stroke, opacity is below 1 or order is nonzero. Apply this test separately to each application in S7.1. Other treatments supply no paint boundary. In each piece and at the root, paint immediate children in increasing signed order. A bare letter has order zero. An enclosing order positions the piece only among its own siblings. Break ties by the first targeted logical source position, preserving the outside-first nesting of equal ranges. Place a reading at its pair's first base after the base at an equal position and order. Preserve pair order and the order of components within a letter. When overlapping letter targets tie in distance, prefer the later one in this same paint order.
+5. A treatment makes a paint piece if field 8 contains a Fill or Stroke, opacity is below 1 or order is nonzero. Apply this test separately to each application in S7.1. Other treatments supply no paint boundary. In each piece and at the root, paint immediate children in increasing signed order. A bare letter has order zero. An enclosing order positions the piece only among its own siblings. Break ties by the first targeted logical source position, preserving the outside-first nesting of equal ranges. Place a reading at its pair's first base after the base at an equal position and order. Preserve pair order and the order of components within a letter. At equal distance walk R8 from its last draw. A draw that covers some but not all of the remaining letters keeps only those. Skip draws inside zero-opacity groups. When no draw separates them, prefer the later source letter.
 
-   Consecutive joined neighbors with identical resolved paints, including gradient mappings, paint their union once inside the same piece. Never join across a piece boundary. A stacked letter paints separately. Split decorations at piece boundaries and where the transform or resolved paint changes. A move, turn or scale alone permits joined paint. Hidden letters retain advance and selection but contribute no ink, decoration or silhouette.
+   Consecutive joined neighbors with identical resolved paints, including gradient mappings, paint their union once inside the same piece. Never join across a piece boundary. Split C14 at each stacked letter. Paint that letter separately, uniting it with its share of each decoration wherever the resolved paints match. Split decorations at piece boundaries and where the transform or resolved paint changes. A move, turn or scale alone permits joined paint. Hidden letters retain advance and selection but contribute no ink, decoration or silhouette.
 
    Apply field 8 in stored order. Contents inserts the enclosed result once. Fills and strokes use the union of the enclosed nonhidden letter coverage in final treated positions, including readings, unpainted letters and image coverage as in §9. Exclude separate decorations, emphasis marks and earlier paint widths. Leave gaps open. A Stroke before Contents gives one border behind that union. Apply the piece's opacity to the finished result once. Preserve the order and isolation in R8.
 
@@ -1522,6 +1527,8 @@ invalidate a protected link or lose required or settled data, transfer the entir
 refuse the operation. These drops never extend into reused S, F or R, including an
 ignorable property inside an R8 paint. Preserve the entire original local extent and
 rebind only the outer tables.
+
+Give an existing character a new function only with an explicit mark or field. Otherwise a newer composer could reinterpret old text when it lays it out again. A skippable shared list that must survive edits stands alone, is copy-safe and names no layer. A live list that must name layers needs a required drawing record. Within one vector object, guard both texts against word edits and link them reciprocally through V22 to prevent deleting either alone. With only the source link, 1.2 refused deletion but allowed the target’s words to be emptied.
 
 ## 12. Older readers and the layer picture
 
