@@ -3644,6 +3644,7 @@ impl StampEngine {
             &stroke.style, stroke.is_mask, wet_mix, direct, per_stroke_grain,
             base.is_some(), region.reduce_perceptual, reduced_cert.is_some_and(|c| c.pitch == 4),
         );
+        let native_base_max = if base.is_some_and(|view| view.texture().format() == wgpu::TextureFormat::Rgba8Unorm) { 255. } else { 0. };
 
         let rendering = stroke.style.rendering;
         let constant_color = if stroke.is_mask {
@@ -3744,7 +3745,7 @@ impl StampEngine {
                 rendering.burnt_edge.clamp(0.0, 1.0), 0.0,
             ],
             grain_tone: [grain_brightness, grain_contrast, grain_sharp[0] as f32, grain_sharp[1] as f32],
-            alpha_threshold_grain_lod: [rendering.alpha_threshold.clamp(0.0, 1.0), grain_lod, wet_paint_load(&stroke.style), 0.0],
+            alpha_threshold_grain_lod: [rendering.alpha_threshold.clamp(0.0, 1.0), grain_lod, wet_paint_load(&stroke.style), native_base_max],
             flags: [
                 blend_code, mode_flags, conv | (edge_code << 8),
                 u32::from(region.slot_mask) | (grain_mode << 16),
@@ -7424,7 +7425,7 @@ impl WgpuRasterizer {
                             if is_mask {
                                 let _ = inputs.raw_scalar(this, target, plane, c)?;
                             } else {
-                                let _ = inputs.raw_color(this, target, c)?;
+                                let _ = inputs.raw_native_color(this, target, c)?;
                             }
                         }
                         Ok(())
@@ -7535,7 +7536,7 @@ impl WgpuRasterizer {
             if let Some(read) = if is_mask {
                 accepted.raw_scalar(self, target, plane, c)?
             } else {
-                accepted.raw_color(self, target, c)?.into_iter().next().flatten()
+                accepted.raw_native_color(self, target, c)?.into_iter().next().flatten()
             } {
                 base_view = Some(read.sampled().take(&mut base_complete).view.clone());
             }

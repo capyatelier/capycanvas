@@ -17,6 +17,7 @@ pub(super) struct Contact {
     stamp_stroke:Option<layer_core::StrokeId>,
     stamp_committed:IdMap<[u32;2],u64>,
     stamp_preview:BTreeSet<[u32;2]>,
+    stamp_reached:BTreeSet<[u32;2]>,
     stamp_signature:Option<crate::stamp::StampOverlaySignature>,
     #[allow(clippy::type_complexity)]
     stamp_next:Option<(IdMap<[u32;2],u64>,BTreeSet<[u32;2]>,Option<crate::stamp::StampOverlaySignature>)>,
@@ -170,12 +171,12 @@ fn swept(reach:DocRect,[dx,dy]:[f32;2],stride:u32)->impl Iterator<Item=DocRect> 
 fn request_ahead(r:&mut WgpuRasterizer,scene:SceneView<'_>,frame:&Arc<SignatureFrame>,encoder:&mut submission::CommandEncoder,target:SourceTarget,phase:[u32;2],
     tiles:impl Iterator<Item=[u32;2]>,
 ) {
-    let (wet,extent)=(frame.watercolor(target),scene.target_extent(target));
+    let (wet,stamp,extent)=(frame.watercolor(target),r.stamp_active_stroke(target).is_some(),scene.target_extent(target));
     let read=members(wet,tiles);
     if read.is_empty() {return;}
     let declared=crate::scene::sources::declare(Default::default(),crate::scene::sources::Declaration::scene(frame.clone(),Some(encoder.submission())),|accepted| {
         for tile in read.into_iter().flat_map(|tile|native_tiles(page_rect(tile).into(),phase,extent)) {
-            accepted.color(r,scene,target,tile)?;
+            if stamp {accepted.native_color(r,scene,target,tile)?;}else {accepted.color(r,scene,target,tile)?;}
             if wet {accepted.scalar(r,scene,target,layer_core::raster::RasterPlane::WatercolorWetness,tile)?;}
         }
         Ok(())
@@ -464,7 +465,7 @@ impl Cache {
         self.hold_current(&frame);
         let tip=pointwise_reach(packet,plan,&frame,target,drawn_directly,&[DabBatchKind::Preview]);
         self.gesture=Some(Contact {id:NEXT.fetch_add(1,std::sync::atomic::Ordering::Relaxed),stroke,target,plan:self.plan,source,window,root,tiled,frame,composed,predicted,
-            previewed,stamp_stroke,stamp_committed,stamp_preview,stamp_signature,stamp_next:None,next:None,
+            previewed,stamp_stroke,stamp_committed,stamp_reached:stamp_preview.clone(),stamp_preview,stamp_signature,stamp_next:None,next:None,
             ahead,
             footprints,tainted,guard,generation:std::sync::Mutex::new(generation),exit:std::sync::OnceLock::new(),preview_level,cells,inputs,pages,level,
             stale,stamp_stale_slots,written:IdMap::default(),submissions:Vec::new(),stamps:Arc::default(),reduced:if level.is_some() {reduced}else {BTreeSet::new()},
@@ -478,6 +479,17 @@ impl Cache {
         let Some(contact)=self.gesture.as_ref() else {return Ok(false);};
         let (root,target,tiled,level)=(contact.root.clone(),contact.target,contact.tiled,contact.level);
         let Some(current)=contact.next.as_ref().map(|(current,..)|current.clone()) else {return Ok(true);};
+        let contact=self.gesture.as_mut().expect("live contact");
+        let left=contact.stamp_reached.extract_if(..,|tile|!r.stamp_overlay_touches(target,*tile)).collect::<Vec<_>>();
+        for (_,declared,_) in &mut contact.cells {for tile in &left {declared.need_exact(target,*tile);}}
+        let native=left.into_iter().filter(|tile|contact.inputs.reads_natively(target,*tile)).collect::<Vec<_>>();
+        if !native.is_empty() {
+            let declared=crate::scene::sources::declare(Default::default(),crate::scene::sources::Declaration::current(None),
+                |accepted|native.iter().try_for_each(|tile|accepted.exact_color(r,packet.scene,target,*tile).map(drop)));
+            let Ok(exact)=declared.and_then(|declared|declared.accept_query(r,Some(scene),Class::Visible,crate::frame_demand::Allowance::Fresh)) else {return Ok(false);};
+            contact.inputs.adopt(exact,encoder)?;
+        }
+        let contact=self.gesture.as_ref().expect("live contact");
         let frame=Arc::new(contact.frame.advanced(target,current,r.preview_declaration(target).cloned(),r.stamp_overlay_signature(target)));
         let known=contact.cells.iter().map(|(cell,..)|*cell).collect::<Vec<_>>();
         let mut owed=contact.owed.clone();
@@ -513,7 +525,7 @@ impl Cache {
         contact.cells.extend(cells);contact.cell_reads.extend(cell_reads);contact.footprints.extend(readers);
         if level.is_some() {contact.level=level;contact.reduced.extend(tiles);}
         contact.reduced.extend(&refill);contact.refill.extend(refill);
-        contact.inputs.adopt(inputs)?;
+        contact.inputs.adopt(inputs,encoder)?;
         for (key,page) in held {contact.pages.entry(key).or_insert(page);}
         owed.retain(|cell|!contact.cells.iter().any(|(declared,..)|declared==cell));
         contact.owed=owed;
@@ -614,7 +626,7 @@ impl Cache {
         let level=level.or_else(||requests.iter().find(|(id,_)|*id==target).map(|(_,request)|request.plan.level as u32));
         let reductions=match level.filter(|_|!tiles.is_empty()) {Some(level)=>Self::declare_reductions(scene,r,packet,frame,target,level,tiles,encoder),None=>Ok(Default::default())};
         let Some(mut inputs)=reductions.ok().and_then(|inputs|inputs.accept_query(r,Some(scene),crate::residency::Class::Visible,crate::frame_demand::Allowance::Fresh).ok()) else {return Ok(None);};
-        for claimed in claimed {inputs.adopt(claimed)?;}
+        for claimed in claimed {inputs.adopt(claimed,encoder)?;}
         let cell_reads=self.cell_reads(target,&cells.iter().map(|(cell,..)|*cell).collect::<Vec<_>>());
         let span=display_mips::cell_span(self.plan.level);
         cells.retain(|(cell,..)|cell_reads.contains_key(&[cell.min_x()/span,cell.min_y()/span]));
@@ -695,6 +707,7 @@ impl Cache {
             stamp_preview_dirty.extend(contact.stamp_preview.iter().chain(&now_preview).copied());
             changed.extend(stamp_committed_dirty.iter().copied());
             changed.extend(stamp_preview_dirty.iter().copied());
+            contact.stamp_reached.extend(stamp_committed_dirty.iter().chain(&stamp_preview_dirty).copied());
             let sig=r.stamp_committed_overlay_signature(target);
             Some((now_committed,now_preview,sig))
         }else {None};
@@ -899,7 +912,10 @@ impl Cache {
         }
         for (tile,now) in witnessed {match now {Some(now)=>{contact.reduced_from.insert(tile,now);},None=>{contact.reduced_from.remove(&tile);}}}
         if let Some((versions,_,predicted,previewed))=contact.next.take() {contact.composed=versions;contact.predicted=predicted;contact.previewed=previewed;}
-        if let Some((committed,preview,sig))=contact.stamp_next.take() {contact.stamp_committed=committed;contact.stamp_preview=preview;contact.stamp_signature=sig;}
+        if let Some((committed,preview,sig))=contact.stamp_next.take() {
+            contact.stamp_reached.retain(|tile|!committed.contains_key(tile));
+            contact.stamp_committed=committed;contact.stamp_preview=preview;contact.stamp_signature=sig;
+        }
         contact.tip=tip;
         {
             let tipped:BTreeSet<_>=if contact.stamp_stroke.is_some() {BTreeSet::new()}else {contact.phased(&contact.previewed).collect()};

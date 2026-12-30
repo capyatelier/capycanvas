@@ -117,6 +117,7 @@ impl SourceRead {
         Self {tile,pending,assembly,complete:true}
     }
     pub fn sampled(self)->Sampled<RawTile> {Sampled::new(self.tile,self.complete)}
+    pub fn format(&self)->wgpu::TextureFormat {self.tile.texture.format()}
     pub fn consumed(&self,sources:&scene::sources::DecodedTiles) {sources.consumed(self.assembly.iter().flat_map(|assembly|assembly.sources()).chain([&self.tile.view]));}
     pub fn ready(&self)->bool {self.pending.iter().all(|pending|pending.ready())}
     pub fn encode(&self,r:&mut WgpuRasterizer,encoder:&mut crate::submission::CommandEncoder,class:crate::residency::Class)->Result<bool,GpuRasterError> {

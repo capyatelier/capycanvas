@@ -22358,3 +22358,207 @@ fn non_preview_after_stamp_end_or_overlapping_merge_returns_invariant_and_keeps_
     let center = (64 * 128 + 64) * 4;
     assert_eq!(&pixels[center..center + 4], &[255, 0, 0, 255], "first stroke must finish intact");
 }
+
+fn stamp_zoom_view(extent: [u32; 2], zoom: f32) -> layer_render::ViewState {
+    layer_render::ViewState {
+        width_px: ((extent[0] as f32 * zoom).round() as u32).max(1),
+        height_px: ((extent[1] as f32 * zoom).round() as u32).max(1),
+        document_to_surface: [zoom, 0.0, 0.0, zoom, 0.0, 0.0],
+    }
+}
+
+fn prepare_cold_8bit_base(
+    extent: [u32; 2],
+    view: layer_render::ViewState,
+    evict: bool,
+) -> (Document, SourceTarget, WgpuRasterizer) {
+    let mut doc = doc_with_color(extent, DocumentColor::default());
+    let tid = target(&doc);
+    let mut r = WgpuRasterizer::new_native_headless(doc.composition().color).unwrap();
+    let pages = extent[0].div_ceil(PAGE_SIZE);
+    let base_style = stamp_style(BrushAccumulation::Flow, 1.0, BlendSpace::Perceptual, BrushBlendMode::Normal);
+    let dabs: Vec<Dab> = (0..pages)
+        .flat_map(|c| {
+            let x = c as f32 * PAGE_SIZE as f32;
+            [
+                make_dab([x + 96.0, 112.0], 72.0, [0.78, 0.24, 0.16, 1.0], 0.85, 0.75),
+                make_dab([x + 176.0, 148.0], 68.0, [0.18, 0.62, 0.44, 1.0], 0.55, 0.65),
+            ]
+        })
+        .collect();
+    let rev = layer_core::raster::RasterRevision::pending();
+    submit_settled(
+        &mut r,
+        FramePacket {
+            reset_layers: true,
+            view,
+            dabs: &dabs,
+            dab_batches: &[make_batch(
+                tid,
+                1,
+                DabBatchKind::Persistent,
+                true,
+                true,
+                0,
+                dabs.len() as u32,
+                base_style,
+                extent,
+            )],
+            stamp_publication: Some((tid, &rev)),
+            ..packet(doc.scene(), extent)
+        },
+    );
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !rev.host_backed() {
+        assert!(Instant::now() < deadline, "base stroke did not back");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    paint_mut(&mut doc).raster = rev;
+    if evict {
+        r.paint_layers.iter_mut().find(|l| l.id == tid).unwrap().pages.clear();
+        let mut enc = submission::CommandEncoder::new(&r.device, &Default::default());
+        r.evict_raster(u64::MAX, &[], &[], &mut enc);
+    }
+    (doc, tid, r)
+}
+
+#[test]
+fn evicted_8bit_base_stays_native_from_pen_down_through_finish() {
+    for (extent, zoom) in [([1024, 256], 1.0f32), ([2048, 256], 0.1f32), ([1024, 256], 0.25f32)] {
+        let view = stamp_zoom_view(extent, zoom);
+        let (doc, tid, mut r) = prepare_cold_8bit_base(extent, view, true);
+        let pages = extent[0].div_ceil(PAGE_SIZE) as usize;
+        assert_eq!(r.source_tiles.borrow().format_slots(wgpu::TextureFormat::Rgba32Float), 0);
+        assert_eq!(r.source_tiles.borrow().format_slots(wgpu::TextureFormat::Rgba8Unorm), 0);
+        let src_before = r.source_tiles.borrow().gpu_bytes();
+
+        let mut brush = stamp_brush(DefaultBrushPreset::Paintbrush);
+        brush.diameter = 96.0;
+        brush.grain = None;
+        let style = DabStyle::for_brush(&brush, StrokeTool::Brush);
+        let dabs: Vec<Dab> = (0..pages)
+            .map(|c| make_dab([c as f32 * PAGE_SIZE as f32 + 128.0, 128.0], 48.0, [0.15, 0.35, 0.85, 1.0], 0.8, 0.9))
+            .collect();
+
+        submit_ready(
+            &mut r,
+            FramePacket {
+                view,
+                dabs: &dabs,
+                dab_batches: &[make_batch(tid, 2, DabBatchKind::Persistent, true, false, 0, dabs.len() as u32, style.clone(), extent)],
+                blend_space: BlendSpace::Perceptual,
+                ..packet(doc.scene(), extent)
+            },
+        ).unwrap();
+        complete(&r);
+
+        let f32_live = r.source_tiles.borrow().format_slots(wgpu::TextureFormat::Rgba32Float);
+        let u8_live = r.source_tiles.borrow().format_slots(wgpu::TextureFormat::Rgba8Unorm);
+        let src_growth = r.source_tiles.borrow().gpu_bytes() - src_before;
+        let expected_bytes = u8_live as u64 * (256 << 10);
+        assert_eq!(f32_live, 0, "zoom={zoom}: no Rgba32Float slot on pen-down/live display");
+        assert!((1..=pages).contains(&u8_live), "zoom={zoom}: evicted pages must use Rgba8Unorm slots");
+        assert_eq!(src_growth, expected_bytes, "zoom={zoom}: source_tiles must grow by 256 KiB per page");
+
+        let rev = layer_core::raster::RasterRevision::pending();
+        submit_ready(
+            &mut r,
+            FramePacket {
+                view,
+                dabs: &[],
+                dab_batches: &[make_batch(tid, 2, DabBatchKind::Persistent, false, true, 0, 0, style, extent)],
+                stamp_publication: Some((tid, &rev)),
+                blend_space: BlendSpace::Perceptual,
+                ..packet(doc.scene(), extent)
+            },
+        ).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while r.stamp.merge_pending() || r.settling.is_some() {
+            assert!(Instant::now() < deadline, "zoom={zoom}: finish did not settle");
+            complete(&r);
+            assert_eq!(r.source_tiles.borrow().format_slots(wgpu::TextureFormat::Rgba32Float), 0, "zoom={zoom}: no Rgba32Float slot during finish");
+            r.poll_pending(view).unwrap();
+        }
+        assert_eq!(r.source_tiles.borrow().format_slots(wgpu::TextureFormat::Rgba32Float), 0, "zoom={zoom}: no Rgba32Float slot after finish");
+    }
+}
+
+#[test]
+fn native_cold_base_matches_resident_base_bit_for_bit() {
+    let near = ([512u32, 256], 1.0f32);
+    let far = ([2048u32, 256], 0.1f32);
+    for (preset, mode, (extent, zoom)) in [
+        (DefaultBrushPreset::Paintbrush, "normal", near),
+        (DefaultBrushPreset::Paintbrush, "erase", far),
+        (DefaultBrushPreset::Paintbrush, "alpha_lock", near),
+        (DefaultBrushPreset::Paintbrush, "behind", far),
+        (DefaultBrushPreset::OpaqueGouache, "normal", far),
+        (DefaultBrushPreset::OpaqueGouache, "erase", near),
+    ] {
+        let mut brush = stamp_brush(preset);
+        brush.diameter = 96.0;
+        brush.grain = None;
+        if mode == "behind" {
+            brush.rendering.blend_mode = BrushBlendMode::Behind;
+        }
+        let tool = if mode == "erase" { StrokeTool::Eraser } else { StrokeTool::Brush };
+        let mut style = DabStyle::for_brush(&brush, tool);
+        style.alpha_locked |= mode == "alpha_lock";
+        let view = stamp_zoom_view(extent, zoom);
+        let pages = extent[0].div_ceil(PAGE_SIZE) as usize;
+        let dabs: Vec<Dab> = (0..pages)
+            .map(|c| {
+                let mut d = make_dab([c as f32 * PAGE_SIZE as f32 + 128.0, 128.0], 48.0, [0.16, 0.34, 0.86, 1.0], 0.78, 0.85);
+                d.dilution = style.wet_mix.dilution;
+                d.material = [0.0, 0.8, 1.0, 0.0];
+                d
+            })
+            .collect();
+        let run = |cold: bool| {
+            let (doc, tid, mut r) = prepare_cold_8bit_base(extent, view, cold);
+            submit_ready(
+                &mut r,
+                FramePacket {
+                    view,
+                    dabs: &dabs,
+                    dab_batches: &[make_batch(tid, 2, DabBatchKind::Persistent, true, false, 0, dabs.len() as u32, style.clone(), extent)],
+                    ..packet(doc.scene(), extent)
+                },
+            ).unwrap();
+            complete(&r);
+            if cold && style.stamp_wet_mix() {
+                r.paint_layers.iter_mut().find(|l| l.id == tid).unwrap().pages.clear();
+                let mut enc = submission::CommandEncoder::new(&r.device, &Default::default());
+                r.evict_raster(u64::MAX, &[], &[], &mut enc);
+                submit_ready(&mut r, FramePacket { view, ..packet(doc.scene(), extent) }).unwrap();
+                complete(&r);
+            }
+            let live = r.readback_srgb_rgba8().unwrap();
+            if cold && !style.stamp_wet_mix() {
+                assert_eq!(r.source_tiles.borrow().format_slots(wgpu::TextureFormat::Rgba32Float), 0, "{preset:?}/{mode}/zoom={zoom}: live f32 slot");
+                assert!(r.source_tiles.borrow().format_slots(wgpu::TextureFormat::Rgba8Unorm) > 0, "{preset:?}/{mode}/zoom={zoom}: live must read native");
+            }
+            let rev = layer_core::raster::RasterRevision::pending();
+            submit_settled(
+                &mut r,
+                FramePacket {
+                    view,
+                    dabs: &[],
+                    dab_batches: &[make_batch(tid, 2, DabBatchKind::Persistent, false, true, 0, 0, style.clone(), extent)],
+                    stamp_publication: Some((tid, &rev)),
+                    ..packet(doc.scene(), extent)
+                },
+            );
+            if cold && !style.stamp_wet_mix() {
+                assert_eq!(r.source_tiles.borrow().format_slots(wgpu::TextureFormat::Rgba32Float), 0, "{preset:?}/{mode}/zoom={zoom}: finish f32 slot");
+            }
+            (live, canonical_pixels(&mut r))
+        };
+        let (warm_live, warm_final) = run(false);
+        let (cold_live, cold_final) = run(true);
+        assert_eq!(cold_live, warm_live, "{preset:?}/{mode}/zoom={zoom}: live display mismatch");
+        let cold_bits: Vec<[u32; 4]> = cold_final.iter().map(|p| p.map(f32::to_bits)).collect();
+        let warm_bits: Vec<[u32; 4]> = warm_final.iter().map(|p| p.map(f32::to_bits)).collect();
+        assert_eq!(cold_bits, warm_bits, "{preset:?}/{mode}/zoom={zoom}: finished pixels mismatch");
+    }
+}

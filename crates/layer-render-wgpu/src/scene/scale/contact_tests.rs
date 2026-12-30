@@ -3666,3 +3666,69 @@ fn ending_gpen_contact_keeps_its_contact_pins_while_restore_waits() {
     crate::test_support::evict_sources(&mut r);
     assert!(r.source_tiles.borrow().holds_base(base,[4,0]),"G-Pen contact must keep its path while restore waits");
 }
+
+fn cold_paint(extent:[u32;2],raster:layer_core::raster::RasterRevision)->layer_core::Document {
+    let mut doc=document_at(extent);
+    let paint=paint_mut(&mut doc,0);paint.base=None;paint.raster=raster;
+    doc
+}
+fn cold_frame(doc:&layer_core::Document,extent:[u32;2],divisor:u32)->FramePacket<'_> {
+    FramePacket {composite_all:false,view:view_at(extent,divisor),blend_space:layer_core::BlendSpace::Perceptual,..packet(doc.scene(),extent)}
+}
+
+#[test]
+fn a_cold_page_shows_its_own_paint_after_a_prediction_leaves_it() {
+    let extent=[1024,512];
+    let pages=page_coordinates(PixelRect::full(extent)).collect::<Vec<_>>();
+    for divisor in [8,4,1] {
+        let run=|tips:[f32;7]| {
+            let doc=cold_paint(extent,crate::test_support::tiled_raster(document_at(extent).composition().color,&pages));
+            let (target,frame)=(primary_target(&doc),cold_frame(&doc,extent,divisor));
+            let style=crate::layer_tests::preset_style(DefaultBrushPreset::Paintbrush);
+            let mut r=renderer(&doc);
+            crate::test_support::submit_settled(&mut r,frame);
+            crate::test_support::evict_decoded_sources(&mut r);
+            let held=tips.into_iter().enumerate().map(|(step,tip)| {
+                let dabs=[material_dab(120.+2.*step as f32,128.,&style),material_dab(tip,128.,&style)];
+                predicted_frame(&mut r,frame,target,&style,1,&dabs,step==0,0.01*(step+1) as f32);
+                crate::test_support::complete(&r);
+                r.scale_display.as_ref().unwrap().contact_id()
+            }).collect::<Vec<_>>();
+            assert!(held[4].is_some() && held[4..].iter().all(|contact|*contact==held[4]),"one contact holds the stroke while its prediction leaves a page: {held:?}");
+            display_pixels(&r)
+        };
+        let expected=run([132.;7]);
+        for tips in [[640.,640.,640.,640.,640.,132.,132.],[132.,132.,132.,132.,640.,132.,132.]] {
+            let error=max_error(&run(tips),&expected);
+            assert!(error<=2f32.powi(-12),"at 1/{divisor} the page the prediction left shows the paint it had after {tips:?}: {error}");
+        }
+    }
+}
+
+#[test]
+fn a_page_read_in_working_color_keeps_it_beside_a_stamped_page_of_the_same_content() {
+    let extent=[512,256];
+    let color=document_at(extent).composition().color;
+    let tile=crate::test_support::tiled_raster(color,&[[0,0]]).try_data().unwrap().unwrap().tiles.values().next().unwrap().clone();
+    let tiles=[[0,0],[1,0]].map(|coordinate|(layer_core::raster::TileKey {plane:layer_core::raster::RasterPlane::Color,coordinate},tile.clone())).into();
+    let doc=cold_paint(extent,layer_core::raster::RasterRevision::backed(layer_core::raster::RasterData {tiles,watercolor:None}));
+    let (target,scene)=(primary_target(&doc),doc.scene());
+    let mut r=renderer(&doc);
+    crate::test_support::submit_settled(&mut r,cold_frame(&doc,extent,1));
+    crate::test_support::evict_decoded_sources(&mut r);
+    let mut accept=|coordinate,native:bool| {
+        let declared=crate::scene::sources::declare(Default::default(),crate::scene::sources::Declaration::current(None),|inputs| {
+            if native {inputs.native_color(&r,scene,target,coordinate)}else {inputs.color(&r,scene,target,coordinate)}.map(drop)
+        }).unwrap();
+        let bytes=declared.additional_bytes(&r.source_tiles.borrow());
+        declared.accept_overdraft(&mut r,bytes).unwrap()
+    };
+    let (mut held,exact)=(accept([0,0],true),accept([1,0],false));
+    let mut encoder=crate::submission::CommandEncoder::new(&r.device,&Default::default());
+    held.adopt(exact,&mut encoder).unwrap();
+    encoder.submit(&r.queue);
+    for coordinate in [[0,0],[1,0]] {
+        let [read,_]=held.color(&r,scene,target,coordinate).unwrap();
+        assert_eq!(read.unwrap().sampled().take(&mut true).view.texture().format(),wgpu::TextureFormat::Rgba32Float,"{coordinate:?}");
+    }
+}

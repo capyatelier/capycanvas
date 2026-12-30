@@ -193,10 +193,10 @@ impl Declaration {
     fn wanted(&self)->Result<&super::SignatureFrame,GpuRasterError> {
         self.wanted.as_deref().ok_or(GpuRasterError::Invariant("source declaration has no signature frame"))
     }
-    fn raw_color(&self,inputs:&mut Inputs,r:&WgpuRasterizer,target:SourceTarget,coordinate:[u32;2])->Result<(),GpuRasterError> {
+    fn raw_color(&self,inputs:&mut Inputs,r:&WgpuRasterizer,target:SourceTarget,coordinate:[u32;2],use_:SourceUse)->Result<(),GpuRasterError> {
         let (preview,expected)=self.raw.as_ref().map_or((None,None),|raw|(raw.preview,raw.expected.as_ref().map(|versions|versions.tile(RasterPlane::Color,coordinate))));
         let expected=expected.or_else(||self.wanted.as_ref().and_then(|frame|frame.tile_version(target,RasterPlane::Color,coordinate)));
-        inputs.raw_color(r,target,coordinate,preview,expected.as_ref(),self.consumer.as_ref())
+        inputs.raw_color(r,target,coordinate,preview,expected.as_ref(),self.consumer.as_ref(),use_)
     }
 }
 #[cfg(test)]
@@ -333,6 +333,11 @@ impl Inputs {
             if use_==SourceUse::Exact {*held=use_;}
         }else {self.tiles.push((key,color,pixels,use_));}
     }
+    pub(in crate::scene) fn need_exact(&mut self,target:SourceTarget,coordinate:[u32;2]) {
+        for choice in self.decisions.0.get(&(target,RasterPlane::Color,coordinate)).into_iter().flat_map(|(_,choices)|choices.iter().flatten()) {
+            if let Selected::Decoded(key)=choice && let Some((_,_,_,use_))=self.tiles.iter_mut().find(|(stored,..)|stored.matches(key)) {*use_=SourceUse::Exact;}
+        }
+    }
     pub(crate) fn image(&mut self,source:&Arc<SourceImage>,coordinate:[u32;2],destination:RgbSpace) {
         self.image_for(source,coordinate,destination,SourceUse::Exact);
     }
@@ -388,7 +393,8 @@ impl Inputs {
         }else {None};
         self.decisions.insert((id,plane,coordinate),true,[selected,None])
     }
-    fn raw_color(&mut self,r:&WgpuRasterizer,id:SourceTarget,coordinate:[u32;2],preview:Option<PreviewStage>,expected:Option<&layer_core::raster::ContentVersion>,consumer:Option<&crate::submission::Submission>)->Result<(),GpuRasterError> {
+    #[expect(clippy::too_many_arguments,reason="A page read names its layer, preview, version, consumer and format")]
+    fn raw_color(&mut self,r:&WgpuRasterizer,id:SourceTarget,coordinate:[u32;2],preview:Option<PreviewStage>,expected:Option<&layer_core::raster::ContentVersion>,consumer:Option<&crate::submission::Submission>,use_:SourceUse)->Result<(),GpuRasterError> {
         if let Some(expected)=expected && r.current_raster_version(id,RasterPlane::Color,coordinate)?.matches(expected)!=Some(true) {return Err(GpuRasterError::NotReady);}
         let predicted=preview.and_then(|_|r.preview_page(id,coordinate));
         let persistent=r.paint_layers.iter().find(|layer|layer.id==id).and_then(|layer|layer.pages.at(coordinate));
@@ -406,7 +412,7 @@ impl Inputs {
         let selected=if let Some(read)=resident {Some(read)}else {
             let space=r.document_color().space;
             if let Some(blob)=r.native_color_tile(id,coordinate)? {
-                let key=Key::raster(&blob,space,space);self.raster(blob,space,space);Some(Selected::Decoded(key))
+                let key=Key::raster(&blob,space,space);self.raster_for(blob,space,space,use_);Some(Selected::Decoded(key))
             }else if let Some(base)=r.tiled_sources.get(&id) && source_access::paint_base_contains(base,coordinate) {
                 self.base(base,coordinate,space);Some(Selected::Decoded(Key::base(base,coordinate)))
             }else {None}
@@ -841,6 +847,10 @@ impl AcceptedInputs {
             (_,[None,None])=>Some(Ground(None)),(_,[Some(Selected::Decoded(key)),None])=>Some(Ground(Some(key.clone()))),_=>None,
         }
     }
+    pub(in crate::scene) fn reads_natively(&self,target:SourceTarget,coordinate:[u32;2])->bool {
+        self.decisions.0.get(&(target,RasterPlane::Color,coordinate)).and_then(|(_,choices)|resolve(&self.leases,choices).ok())
+            .is_some_and(|reads|reads.iter().flatten().any(|read|read.format()==wgpu::TextureFormat::Rgba8Unorm))
+    }
     pub(crate) fn witnesses(&self,target:SourceTarget,plane:RasterPlane,coordinate:[u32;2])->Vec<crate::resident::Input> {
         self.decisions().0.get(&(target,plane,coordinate)).into_iter().flat_map(|(_,choices)|choices)
             .filter_map(|choice|match choice {Some(Selected::Resident(_,witness))=>Some(witness.clone()),_=>None}).collect()
@@ -849,6 +859,9 @@ impl AcceptedInputs {
         self.decisions().0.get(&(target,plane,coordinate)).and_then(|(_,[base,overlay])|overlay.as_ref().or(base.as_ref())).map_or(0,Selected::level)
     }
     pub(crate) fn color(&mut self,r:&WgpuRasterizer,scene:SceneView<'_>,target:SourceTarget,coordinate:[u32;2])->Result<[Option<source_access::SourceRead>;2],GpuRasterError> {
+        self.color_for(r,scene,target,coordinate,if r.stamp_overlay_touches(target,coordinate) {SourceUse::Native}else {SourceUse::Exact})
+    }
+    pub(crate) fn exact_color(&mut self,r:&WgpuRasterizer,scene:SceneView<'_>,target:SourceTarget,coordinate:[u32;2])->Result<[Option<source_access::SourceRead>;2],GpuRasterError> {
         self.color_for(r,scene,target,coordinate,SourceUse::Exact)
     }
     pub(crate) fn native_color(&mut self,r:&WgpuRasterizer,scene:SceneView<'_>,target:SourceTarget,coordinate:[u32;2])->Result<[Option<source_access::SourceRead>;2],GpuRasterError> {
@@ -857,14 +870,23 @@ impl AcceptedInputs {
     fn color_for(&mut self,r:&WgpuRasterizer,scene:SceneView<'_>,target:SourceTarget,coordinate:[u32;2],use_:SourceUse)->Result<[Option<source_access::SourceRead>;2],GpuRasterError> {
         let address=(target,RasterPlane::Color,coordinate);
         let reads=self.decide(r,address,None,|inputs,declaration|match declaration.raw {
-            Some(_)=>declaration.raw_color(inputs,r,target,coordinate),
+            Some(_)=>declaration.raw_color(inputs,r,target,coordinate,use_),
             None=>inputs.color(r,scene,declaration,target,coordinate,use_),
         })?;
         if use_==SourceUse::Exact && let Some((inputs,_))=self.declaring.as_deref_mut() {inputs.require_exact(address);}
         Ok(reads)
     }
     pub(crate) fn raw_color(&mut self,r:&WgpuRasterizer,target:SourceTarget,coordinate:[u32;2])->Result<[Option<source_access::SourceRead>;2],GpuRasterError> {
-        self.decide(r,(target,RasterPlane::Color,coordinate),Some(true),|inputs,declaration|declaration.raw_color(inputs,r,target,coordinate))
+        self.raw_color_for(r,target,coordinate,SourceUse::Exact)
+    }
+    pub(crate) fn raw_native_color(&mut self,r:&WgpuRasterizer,target:SourceTarget,coordinate:[u32;2])->Result<[Option<source_access::SourceRead>;2],GpuRasterError> {
+        self.raw_color_for(r,target,coordinate,SourceUse::Native)
+    }
+    fn raw_color_for(&mut self,r:&WgpuRasterizer,target:SourceTarget,coordinate:[u32;2],use_:SourceUse)->Result<[Option<source_access::SourceRead>;2],GpuRasterError> {
+        let address=(target,RasterPlane::Color,coordinate);
+        let reads=self.decide(r,address,Some(true),|inputs,declaration|declaration.raw_color(inputs,r,target,coordinate,use_))?;
+        if use_==SourceUse::Exact && let Some((inputs,_))=self.declaring.as_deref_mut() {inputs.require_exact(address);}
+        Ok(reads)
     }
     pub(crate) fn raw_scalar(&mut self,r:&WgpuRasterizer,target:SourceTarget,plane:RasterPlane,coordinate:[u32;2])->Result<Option<source_access::SourceRead>,GpuRasterError> {
         self.decide(r,(target,plane,coordinate),Some(true),|inputs,declaration|inputs.raw_scalar(r,target,plane,coordinate,declaration.wanted.as_deref(),declaration.consumer.as_ref())).map(|[input,_]|input)
@@ -939,9 +961,17 @@ impl AcceptedInputs {
         encoder.hold(replaced);
         true
     }
-    pub(in crate::scene) fn adopt(&mut self,other:Self)->Result<(),GpuRasterError> {
+    pub(in crate::scene) fn adopt(&mut self,other:Self,encoder:&mut crate::submission::CommandEncoder)->Result<(),GpuRasterError> {
         for (address,choice) in other.decisions.0 {self.decisions.0.entry(address).or_insert(choice);}
-        for input in other.leases {if !self.leases.iter().any(|held|Arc::ptr_eq(&held.owner,&input.owner)) {self.leases.push(input);}}
+        let mut replaced=Vec::new();
+        for input in other.leases {
+            match self.leases.iter_mut().find(|held|Arc::ptr_eq(&held.owner,&input.owner)) {
+                None=>self.leases.push(input),
+                Some(held) if input.read.as_ref().is_some_and(|read|read.tile.texture.format()==wgpu::TextureFormat::Rgba32Float)=>replaced.push(std::mem::replace(held,input)),
+                Some(_)=>{},
+            }
+        }
+        Lease::track(replaced,encoder);
         self.placements.extend(other.placements)
     }
     pub(in crate::scene) fn overlay(&mut self,current:&Self) {
@@ -1849,6 +1879,10 @@ impl DecodedTiles {
     }
     pub(crate) fn resident_format(&self, source: &Arc<SourceImage>, coordinate: [u32; 2]) -> Option<wgpu::TextureFormat> {
         self.keyed(&Key::Image(Arc::downgrade(source), coordinate)).filter(|slot| slot.ready()).map(|slot| slot.layer.format())
+    }
+    #[cfg(test)]
+    pub(crate) fn format_slots(&self, format: wgpu::TextureFormat) -> usize {
+        self.slots.iter().filter(|slot| slot.layer.format() == format).count()
     }
     fn prepared_slot(&self, key: &Key) -> Option<&wgpu::TextureView> {
         let slot = self.keyed(key).filter(|slot| slot.ready())?;

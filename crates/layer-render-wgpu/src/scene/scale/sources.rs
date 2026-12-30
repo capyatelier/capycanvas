@@ -954,8 +954,9 @@ impl Scene {
                 && !(r.preview_contribution && r.has_preview_layer(id))
             {
                 flush_pending(&mut local_stamps, &mut pending, &mut self.jobs);
-                let [base, _] = self.color_inputs(r, packet.scene, id, tile, accepted)?;
                 let perceptual = blend_space == layer_core::BlendSpace::Perceptual;
+                if level > 0 && !perceptual { accepted.exact_color(r, packet.scene, id, tile)?; }
+                let [base, _] = self.color_inputs(r, packet.scene, id, tile, accepted)?;
                 let slot_mask = if level > 0 {
                     slot_masks.and_then(|masks| masks.get(&tile).copied()).unwrap_or(0xffff)
                 } else {

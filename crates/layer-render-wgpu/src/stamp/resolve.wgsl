@@ -143,6 +143,15 @@ fn ring_color(color: vec3<f32>, ring: f32) -> vec3<f32> {
     return color * mix(vec3<f32>(1.0), clamp(color, vec3<f32>(0.0), vec3<f32>(1.0)), 0.9 * ring);
 }
 
+fn load_base(p: vec2<u32>) -> vec4<f32> {
+    let value = textureLoad(base_tex, vec2<i32>(p), 0);
+    let maximum = params.alpha_threshold_grain_lod.w;
+    if maximum == 0.0 {
+        return value;
+    }
+    return native_unorm(value, u32(maximum));
+}
+
 fn quantize_native_color(raw_val: vec4<f32>) -> vec4<f32> {
     let native_flags = params.native_quant.w;
     if (native_flags & 2u) == 0u {
@@ -298,7 +307,7 @@ fn resolve_pixel(local_u: vec2<u32>, mode_flags: u32, convert_mode: u32, touched
     let coord = vec2<i32>(local_u);
     var base = vec4<f32>(0.0);
     if (mode_flags & RESOLVE_HAS_BASE) != 0u {
-        base = textureLoad(base_tex, coord, 0);
+        base = load_base(local_u);
     }
     let world_u = params.page_origin_extent.xy + local_u;
     if any(world_u >= params.page_origin_extent.zw) {
@@ -870,7 +879,7 @@ fn average_base_box(start: vec2<u32>, box_size: vec2<u32>, want_perceptual: bool
     var sum = vec4<f32>(0.0);
     for (var sy = 0u; sy < box_size.y; sy += 1u) {
         for (var sx = 0u; sx < box_size.x; sx += 1u) {
-            let b = textureLoad(base_tex, vec2<i32>(start + vec2<u32>(sx, sy)), 0);
+            let b = load_base(start + vec2<u32>(sx, sy));
             sum += convert_scene_out(b, u32(want_perceptual));
         }
     }
@@ -949,7 +958,7 @@ fn resolve_fast_pixel_with_base(
         if raw_a * op >= 1.0 {
             return vec4<f32>(0.0);
         }
-        let base = textureLoad(base_tex, vec2<i32>(local_u), 0);
+        let base = load_base(local_u);
         return blend_fast_over_base(base, vec4<f32>(0.0, 0.0, 0.0, raw_a), true, perceptual, want_perceptual, native_sdr, maximum, scale, inv_max, c_const);
     }
     let raw = read_stroke_texel(slot, local_u.x & 63u, local_u.y & 63u);
@@ -958,7 +967,7 @@ fn resolve_fast_pixel_with_base(
     if !multiply && a_eff >= 1.0 {
         return finalize_empty_base(raw, op, perceptual, want_perceptual, native_sdr, maximum, scale, inv_max, c_const);
     }
-    let base = textureLoad(base_tex, vec2<i32>(local_u), 0);
+    let base = load_base(local_u);
     return blend_fast_over_base(base, raw, false, perceptual, want_perceptual, native_sdr, maximum, scale, inv_max, c_const);
 }
 
@@ -1026,7 +1035,7 @@ fn resolve_fast_main(id_xy: vec2<u32>, lid: u32) {
         }
         if slot < 0 && pslot < 0 {
             if has_base {
-                let b = textureLoad(base_tex, vec2<i32>(local_u), 0);
+                let b = load_base(local_u);
                 store_resolve_out(out_coord, convert_scene_out(b, u32(want_perceptual)));
             } else {
                 store_resolve_out(out_coord, vec4<f32>(0.0));
@@ -1056,7 +1065,7 @@ fn resolve_fast_main(id_xy: vec2<u32>, lid: u32) {
             store_resolve_out(out_coord, finalize_empty_base(raw, op, perceptual, want_perceptual, native_sdr, maximum, scale, inv_max, c_const));
             return;
         }
-        let base = textureLoad(base_tex, vec2<i32>(local_u), 0);
+        let base = load_base(local_u);
         store_resolve_out(out_coord, blend_fast_over_base(base, raw, erase, perceptual, want_perceptual, native_sdr, maximum, scale, inv_max, c_const));
         return;
     }
@@ -1183,7 +1192,7 @@ fn resolve_fast_main(id_xy: vec2<u32>, lid: u32) {
                 if !has_base {
                     sum += finalize_empty_base(raw, op, perceptual, want_perceptual, native_sdr, maximum, scale, inv_max, c_const);
                 } else {
-                    let base = textureLoad(base_tex, vec2<i32>(p), 0);
+                    let base = load_base(p);
                     sum += blend_fast_over_base(base, raw, erase, perceptual, want_perceptual, native_sdr, maximum, scale, inv_max, c_const);
                 }
             }

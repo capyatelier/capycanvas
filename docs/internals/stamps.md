@@ -136,7 +136,9 @@ While you paint, composition resolves each touched page from the original layer
 pixels and the slots. Per-stroke grain, the second tip, edges, opacity and blend
 mode are each applied once per pixel here, however many stamps overlap. A page's
 resolve sees 6 × 6 slots, its own 16 and a one-slot border, because interpolation
-reaches across page boundaries.
+reaches across page boundaries. An 8-bit page that has to be loaded for this is
+read as it is stored, a quarter of the size of float color, and the shader
+decodes it.
 
 At pen-up the finished stroke stays on screen through that resolve. Meanwhile the
 same shader writes the touched pages into a small window of spare surfaces, hands
