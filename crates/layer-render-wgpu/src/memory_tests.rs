@@ -147,7 +147,7 @@ pub(crate) fn display_frame_with_budget(r: &mut WgpuRasterizer, frame: FramePack
     budget.flush_reports();
     r.memory.invalidate_limits();
     r.refresh_memory_limits();
-    assert_eq!(r.memory.display_grant(), bytes.max(r.memory.display.handle.reported().pinned_gpu_bytes));
+    assert_eq!(r.memory.display_grant(), bytes.max(pinned));
     other
 }
 
@@ -400,6 +400,7 @@ fn device_bytes_after_the_lane_and_authored_display_work(waits: bool) -> (u64, u
     let stopped = r.memory.stop().is_some();
     let display = r.admit_display(None, crate::residency::Class::Authored, unit,crate::frame_demand::Allowance::Fresh);
     assert_eq!(display.is_ok(), !stopped, "a waiting lane holds every display admission back, so nothing draws on the reservations it borrows");
+    crate::test_support::wait_until("the lane's reclaim must drain", || {complete(&r); if r.lane_waits() {Err(())} else {Ok(())}});
     r.publish_memory(); budget.flush_reports(); r.sync_raster_report();
     let room = r.raster_tiers.raster.limit().saturating_sub(r.raster_tiers.raster.used());
     let raster = r.admit_raster_working(room,crate::frame_demand::Allowance::Fresh).expect("the lane takes the room its ledger shows");
@@ -542,8 +543,32 @@ fn a_lane_rechecking_after_its_reclaim_drains_spends_the_search_its_wait_saved()
     edge.flush().unwrap();
     assert!(!r.lane_waits(), "the drained reclaim leaves the lane one recheck");
     let _ = r.admit_raster_working(wanted, crate::frame_demand::Allowance::Fresh);
-    assert!(!later.evicted(), "a recheck after the reclaim it waited on spends no second search, whatever allowance its caller passes");
-    drop(held);
+    assert!(later.evicted() && r.lane_waits(), "a recheck after the first reclaim searches with a fresh allowance and waits on the new victim");
+    assert_eq!(r.take_lane_failure(layer_core::StrokeId(1)), None);
+    let later_hold = later.take_batch().expect("the second victim carries its batch");
+    edge.run(move || drop((held, later_hold)));
+    edge.flush().unwrap();
+    assert!(!r.lane_waits());
+    let zero = r.scene_tiers.display.heap().lease(&notice);
+    zero.offer(0, 0);
+    assert_eq!(r.scene_tiers.display.heap().reclaim(u64::MAX), 0);
+    assert!(r.admit_raster_working(wanted, crate::frame_demand::Allowance::Fresh).is_err());
+    assert_eq!(r.take_lane_failure(layer_core::StrokeId(1)), Some(GpuRasterError::StrokeMemory));
+    assert!(!zero.evicted());
+
+    r.live_stroke = Some(layer_core::StrokeId(2)); r.memory.claim(r.live_stroke);
+    let display_victim = r.scene_tiers.display.heap().lease(&notice);
+    let display_charge = r.scene_tiers.display.charge(8 * MIB);
+    display_victim.offer(8 * MIB, 0);
+    assert!(r.admit_lane_group(0, 0, 2 << 30, crate::frame_demand::Allowance::Fresh, true).is_err());
+    assert!(display_victim.evicted() && !zero.evicted() && r.lane_waits());
+    let display_hold = display_victim.take_batch().expect("the display victim carries its batch");
+    edge.run(move || drop((display_charge, display_hold)));
+    edge.flush().unwrap();
+    assert!(!r.lane_waits());
+    assert!(r.admit_lane_group(0, 0, 2 << 30, crate::frame_demand::Allowance::Fresh, true).is_err());
+    assert_eq!(r.take_lane_failure(layer_core::StrokeId(2)), Some(GpuRasterError::StrokeMemory));
+    assert!(!zero.evicted() && r.scene_tiers.display.heap().retiring().is_none());
 }
 
 #[test]
@@ -2120,7 +2145,7 @@ fn raster_headroom(r: &WgpuRasterizer) -> u64 {
     r.memory.raster.handle.gpu_working_limit().saturating_sub(r.raster_tiers.raster.used())
 }
 
-fn lendable(r: &WgpuRasterizer) -> u64 {
+pub(crate) fn lendable(r: &WgpuRasterizer) -> u64 {
     r.publish_memory();
     r.memory.lane.borrow().lendable
 }
@@ -3530,6 +3555,9 @@ fn a_waiting_blue_stamp_stroke_finishes_after_a_commit_or_availability_dip_durin
             DeviceMemoryFacts { budget_bytes: Some(3969 * MIB), unified: true, ..Default::default() },
             budget.clone(),
         ).unwrap();
+        if avail_dip && !unbounded {
+            gpu.memory_samples = Arc::new(crate::memory_sample::MemorySampler::simulated(budget.clone(), gpu.factory.memory_device()));
+        }
         let wakes = Arc::new(AtomicUsize::new(0));
         let (wake_tx, wake_rx) = std::sync::mpsc::channel();
         let wakes_in = wakes.clone();
@@ -3585,7 +3613,7 @@ fn a_waiting_blue_stamp_stroke_finishes_after_a_commit_or_availability_dip_durin
         }).collect();
         push_stroke(&mut engine, &red_pts, &mut clock);
 
-        let (mut blue_queued, mut dipped, mut recovered_samples, mut ram_ms) = (false, false, 0u64, 1_000u64);
+        let (mut blue_queued, mut dipped, mut readings_sent, mut ram_ms) = (false, false, 0u64, 1_000u64);
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
         while std::time::Instant::now() < deadline {
             clock += 16_000_000;
@@ -3598,9 +3626,14 @@ fn a_waiting_blue_stamp_stroke_finishes_after_a_commit_or_availability_dip_durin
                 if !unbounded {
                     engine.backend().publish_memory();
                     budget.flush_reports();
-                    budget.update_ram(facts_at(if avail_dip { 1100 * MIB } else { 2750 * MIB }, 0), ram_ms);
-                    budget.update_ram(facts_at(2750 * MIB, 1350 * MIB), ram_ms + 1_000);
-                    ram_ms += 2_000;
+                    if avail_dip {
+                        budget.update_ram(facts_at(900 * MIB, 0), ram_ms);
+                        ram_ms += 1_000;
+                    } else {
+                        budget.update_ram(facts_at(2750 * MIB, 0), ram_ms);
+                        budget.update_ram(facts_at(2750 * MIB, 1350 * MIB), ram_ms + 1_000);
+                        ram_ms += 2_000;
+                    }
                     let braked = budget.ram_limit_bytes();
                     assert!(braked < 650 * MIB, "the dip must brake ram_limit below recovery: {braked}");
                     let held = braked.saturating_sub(baseline_pinned).saturating_sub(48 * MIB);
@@ -3609,12 +3642,13 @@ fn a_waiting_blue_stamp_stroke_finishes_after_a_commit_or_availability_dip_durin
                     dipped = true;
                 }
             }
-            if dipped && avail_dip && matches!(engine.backend().lane_hold(), Some(crate::frame_demand::UnitWait::Input(crate::frame_demand::Producer::Budget(_), _))) && engine.backend().lane_waits() && recovered_samples < 2 {
+            if dipped && avail_dip && matches!(engine.backend().lane_hold(), Some(crate::frame_demand::UnitWait::Input(crate::frame_demand::Producer::Budget(_), _))) && engine.backend().lane_waits() && readings_sent < 2 {
                 assert_eq!(engine.backend().next_frame(), layer_render::FrameDemand::Wait, "waiting on a budget sample must not poll");
                 let before = wakes.load(Ordering::Acquire);
-                budget.update_ram(facts_at(2750 * MIB, 1350 * MIB), ram_ms);
+                let next = if readings_sent == 0 { facts_at(900 * MIB, 0) } else { facts_at(2750 * MIB, 1350 * MIB) };
+                budget.update_ram(next, ram_ms);
                 ram_ms += 1_000;
-                recovered_samples += 1;
+                readings_sent += 1;
                 assert!(wakes.load(Ordering::Acquire) > before, "a budget update must wake the waiting required claim");
                 continue;
             }
@@ -3631,7 +3665,7 @@ fn a_waiting_blue_stamp_stroke_finishes_after_a_commit_or_availability_dip_durin
         }
         engine.backend_mut().wait_idle().unwrap();
         if !unbounded && avail_dip {
-            assert_eq!(recovered_samples, 2, "availability dip must wait for the two remaining budget samples before raising");
+            assert_eq!(readings_sent, 2, "availability dip must wait on Producer::Budget until recovery arrives on the second reading");
         }
         let failures = engine.take_stamp_failures();
         let data = engine.document().target_raster(target).unwrap().wait_data().unwrap();

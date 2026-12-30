@@ -2260,8 +2260,9 @@ fn finished_selection_stroke_waits_through_temporary_ram_dip_like_paint_stroke()
         pollster::block_on(r.compilation.prepare_all(r.recipes.selection_paint.pipelines.iter().chain(r.selection_clip.pipelines()))).unwrap();
 
         let mut ram_ms = 2_000u64;
-        budget.update_ram(facts_at(if avail_dip { 900 * MIB } else { 2750 * MIB }, 0), ram_ms);
-        budget.update_ram(facts_at(2750 * MIB, 1350 * MIB), ram_ms + 1_000);
+        let dipped = if avail_dip { 900 * MIB } else { 2750 * MIB };
+        budget.update_ram(facts_at(dipped, 0), ram_ms);
+        budget.update_ram(facts_at(dipped, 1350 * MIB), ram_ms + 1_000);
         ram_ms += 2_000;
         let braked = budget.ram_limit_bytes();
         let pinned = budget.snapshot().ram_pinned_bytes;
@@ -2289,21 +2290,10 @@ fn finished_selection_stroke_waits_through_temporary_ram_dip_like_paint_stroke()
                 std::thread::sleep(std::time::Duration::from_millis(1));
             }
             assert_eq!(r.next_frame(), layer_render::FrameDemand::Wait, "waiting on RAM sample must not poll");
-            let mut recovered = 0;
-            let mut done = None;
-            while recovered < 2 {
-                let before = wakes.load(Ordering::Acquire);
-                budget.update_ram(facts_at(2750 * MIB, 1350 * MIB), ram_ms);
-                ram_ms += 1_000;
-                recovered += 1;
-                assert!(wakes.load(Ordering::Acquire) > before, "budget update must wake waiting selection stroke");
-                if let Some(reply) = r.take_selection_paint() {
-                    done = Some(reply);
-                    break;
-                }
-            }
-            assert_eq!(recovered, 2, "availability dip must wait for the 2 recovered samples");
-            done.expect("capture must complete on the 2nd recovered RAM sample")
+            let before = wakes.load(Ordering::Acquire);
+            budget.update_ram(facts_at(2750 * MIB, 1350 * MIB), ram_ms);
+            assert!(wakes.load(Ordering::Acquire) > before, "budget update must wake waiting selection stroke");
+            r.take_selection_paint().expect("capture must complete on the first recovered RAM sample")
                 .expect("finished selection stroke must succeed once brake lifts")
         } else {
             crate::test_support::wait_until("ram dip selection capture timed out", || r.take_selection_paint().ok_or(()))
@@ -2641,7 +2631,7 @@ fn ram_dip_starting_after_submission_with_two_page_enclosure_still_completes() {
     .unwrap();
     let mut ram_ms = 2_000u64;
     budget.update_ram(facts_at(900 * MIB, 0), ram_ms);
-    budget.update_ram(facts_at(2750 * MIB, 1350 * MIB), ram_ms + 1_000);
+    budget.update_ram(facts_at(900 * MIB, 1350 * MIB), ram_ms + 1_000);
     ram_ms += 2_000;
     let braked = budget.ram_limit_bytes();
     let pinned = budget.snapshot().ram_pinned_bytes;
@@ -2695,7 +2685,7 @@ fn ram_dip_starting_after_submission_with_two_page_enclosure_still_completes() {
     other.report(MemoryReport::default());
     budget.flush_reports();
     budget.update_ram(facts_at(900 * MIB, 0), ram_ms);
-    budget.update_ram(facts_at(2750 * MIB, 1350 * MIB), ram_ms + 1_000);
+    budget.update_ram(facts_at(900 * MIB, 1350 * MIB), ram_ms + 1_000);
     ram_ms += 2_000;
     let braked2 = budget.ram_limit_bytes();
     let pinned2 = budget.snapshot().ram_pinned_bytes;

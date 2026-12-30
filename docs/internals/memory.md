@@ -213,9 +213,11 @@ the reserve the display isn't using, except for one unit, and gives it back when
 its paint pages are released. While the stroke waits, no new display work is
 admitted.
 
-If nothing is left to release, the process limit may still be climbing back
-after a cut. The stroke then skips the slow climb if free memory allows it, or
-waits for up to three more memory samples. Failing that, it ends. The part
+While any of our own memory is still being released, the stroke waits and tries
+again each time. When nothing is left to release, it may raise the process limit
+to `ours + last sample − reserve`: the band and the slow climb are only for
+caches. If that isn't enough either, it waits for two more memory samples and
+then ends. The part
 already drawn is committed as an undo step, and a stroke with nothing drawn is
 withdrawn. The painter sees one message.
 

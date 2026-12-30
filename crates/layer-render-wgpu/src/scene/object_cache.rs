@@ -62,10 +62,10 @@ impl Task {
             pin
         })
     }
-    fn offer(&self) {
+    fn offer(&self, schedule: &Schedule) {
         let pages = u64::from(self.key.size[0].div_ceil(PAGE_SIZE)) * u64::from(self.key.size[1].div_ceil(PAGE_SIZE));
         let done = if !self.valid.load(Ordering::Acquire) { 0 } else if self.complete { pages } else { self.tile as u64 };
-        let bytes = self.gpu_bytes();
+        let bytes = self.gpu_bytes() + self.group.as_ref().map_or(0, |group| schedule.group_reserved(group));
         self.lease.offer(bytes, crate::residency::rebuild_value(done * PASS_TAPS, bytes));
     }
     fn unfinished(&self) -> bool { !self.complete || !self.valid.load(Ordering::Acquire) }
@@ -76,14 +76,14 @@ impl Task {
         decoding.then_some(Input::Decode)
     }
     fn use_in(&mut self, frame: u64, tier: &Arc<Tier>) -> Option<Arc<TaskPin>> { (self.used != frame).then(|| { self.used = frame; self.pin(tier) }) }
-    fn sync(&mut self, tier: &Arc<Tier>, retains: bool) -> Result<(), GpuRasterError> {
+    fn sync(&mut self, tier: &Arc<Tier>, retains: bool, schedule: &Schedule) -> Result<(), GpuRasterError> {
         let gpu = self.gpu_bytes();
         if !self.gpu.shrink_to(gpu) { return Err(GpuRasterError::Invariant("an object task outgrew the storage it spent")); }
         self.ram.resize(self.ram_bytes());
         let holds = self.complete && !retains;
         if !holds { self.hold = None; } else if self.hold.is_none() { self.hold = Some(self.pin(tier)); }
         if let Some(pin) = self.pin.upgrade() { pin.0.lock().unwrap().resize(gpu); }
-        self.offer();
+        self.offer(schedule);
         Ok(())
     }
     fn release(&mut self) {
@@ -272,10 +272,10 @@ impl ObjectCache {
     }
     pub fn retire_evicted(&mut self) -> u64 {
         if !self.evicted.swap(false, Ordering::AcqRel) { return 0; }
-        let mut bytes = 0;
+        let (mut bytes, schedule) = (0, self.schedule.clone());
         self.retire_where(|task| {
             let evicted = task.lease.evicted() && task.pin.strong_count() == 0;
-            if evicted { bytes += task.gpu_bytes(); } else { task.lease.restore(); task.offer(); }
+            if evicted { bytes += task.gpu_bytes(); } else { task.lease.restore(); task.offer(&schedule); }
             evicted
         });
         bytes
@@ -326,7 +326,7 @@ impl ObjectCache {
                 inputs.hold(task.pin(pinned));
             }
             if ready {
-                used.extend(task.use_in(*frame, pinned)); task.offer();
+                used.extend(task.use_in(*frame, pinned)); task.offer(schedule);
                 pieces.push((task.job.output.clone(), bounds));
             } else { complete = false; }
         }
@@ -362,7 +362,7 @@ impl ObjectCache {
             task.lease.stamp(self.requester);
             if let Some(group)=&task.group {self.schedule.rewant(group,self.requester,self.gpu.heap().epoch());}
             if let Some(inputs)=inputs {inputs.hold(task.pin(&self.pinned));}
-            if task.complete && task.valid.load(Ordering::Acquire) {self.used.extend(task.use_in(self.frame,&self.pinned));task.offer();return Ok(Some(task.job.output.clone()));}
+            if task.complete && task.valid.load(Ordering::Acquire) {self.used.extend(task.use_in(self.frame,&self.pinned));task.offer(&self.schedule);return Ok(Some(task.job.output.clone()));}
             return Ok(None);
         }
         self.add(r,request,self.requester,inputs)?;
@@ -377,7 +377,7 @@ impl ObjectCache {
         let mut task=Task {collection:Some(collection),key,job,texture:None,accumulation:None,tiles:Vec::new(),phase:0,tile:0,step:0,
             valid:Arc::new(AtomicBool::new(true)),bounds:request.bounds(),side:request.window.side,complete:false,used:0,coordinates:None,coordinates_first:0,inputs:Default::default(),
             gpu:self.gpu.charge(0),ram:self.ram.charge(0),group:Some(group),seats:Vec::new(),holds_part:false,lease,pin:std::sync::Weak::new(),hold:None};
-        task.sync(&self.pinned,self.retains)?;
+        task.sync(&self.pinned,self.retains,&self.schedule)?;
         if let Some(inputs)=inputs {inputs.hold(task.pin(&self.pinned));}
         self.insert(task);
         Ok(())
@@ -398,6 +398,7 @@ impl ObjectCache {
         if room==0 {return Err(GpuRasterError::SourceWorkingSetExceeded);}
         Ok(Closure {bytes,seats:pages.clamp(1,SEATS).min(room as usize) as u32,seat})
     }
+    fn offer_scheduled(&self) { for task in self.tasks.values() { if task.group.is_some() { task.offer(&self.schedule); } } }
     pub(super) fn admit(&mut self,r:&WgpuRasterizer,class:Class,requests:&[CollectionJob],mut inputs:Option<&mut sources::AcceptedInputs>)->Result<Option<crate::residency::Blocked>,GpuRasterError> {
         let epoch=self.gpu.heap().epoch();
         for request in requests {
@@ -408,6 +409,7 @@ impl ObjectCache {
             } else {self.add(r,request,class,inputs.as_deref_mut())?;}
         }
         let stop=self.schedule.admit(epoch,|wait|wait.observe(r),r.memory.display_grant(),|class,bytes,allowance|r.admit_tier(None,&self.objects,class,bytes,allowance));
+        self.offer_scheduled();
         let waiting=requests.iter().any(|request|self.find(request).is_some_and(|id|self.tasks[&id].group.as_ref().is_some_and(|group|!self.schedule.admitted(group))));
         Ok(stop.filter(|_|waiting))
     }
@@ -436,6 +438,7 @@ impl ObjectCache {
         }
         for tag in self.schedule.lapsed(self.owner) { if let Some(task) = self.take(tag) { self.retire(task); } }
         self.schedule.admit(epoch, |wait| wait.observe(r), r.memory.display_grant(), |class, bytes, allowance| r.admit_tier(Some(scene), &self.objects, class, bytes, allowance));
+        self.offer_scheduled();
         if self.in_flight() { return Ok(0); }
         let runnable = self.schedule.runnable(self.owner);
         if runnable.is_empty() { return Ok(0); }
@@ -450,7 +453,7 @@ impl ObjectCache {
                 if let Some(c) = &mut task.collection { c.spare = None; }
                 task.gpu = self.gpu.charge(task.gpu_bytes());
             } else if let (Some(group), Some(input)) = (&task.group, task.waits_for()) { self.schedule.block(group, input); }
-            let synced = task.sync(&self.pinned, self.retains);
+            let synced = task.sync(&self.pinned, self.retains, &self.schedule);
             self.tasks.insert(tag, task);
             synced?;
             used += result?;
@@ -502,7 +505,7 @@ impl ObjectCache {
             task.tiles.clear();task.tiles.reserve_exact(pages);task.tiles.extend(page_coordinates(bounds));task.accumulation=Some(acc);
             let bytes=task.gpu_bytes();
             task.gpu=self.schedule.budget(group,|budget|budget.spend(&self.working,bytes)).flatten().ok_or(GpuRasterError::Invariant("a started object window spends beyond its admitted budget"))?;
-            task.sync(&self.pinned,self.retains)?;
+            task.sync(&self.pinned,self.retains,&self.schedule)?;
             sampler.initialize(encoder,task.accumulation.as_ref().unwrap());steps+=PASS_TAPS;
             track_batch(encoder, &flight, &task.valid); recorded = true;
         }

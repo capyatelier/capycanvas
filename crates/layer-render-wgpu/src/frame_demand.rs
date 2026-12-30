@@ -165,7 +165,7 @@ impl Producer {
             Self::DecodeProgress(progress,receipt) => r.preparation_progress()==*progress
                 && receipt.as_ref().is_none_or(|receipt|r.moving_decode.as_ref().is_some_and(|(_,queue)|queue.waits_on(receipt)))
                 && r.image_decode_waiting(),
-            Self::Budget(seen) => r.factory.memory_budget().wait_ram_update(*seen, wake),
+            Self::Budget(seen) => r.factory.memory_budget().wait_ram_reading(*seen, wake),
         }
     }
     fn observe(&self, r: &WgpuRasterizer, wake: Option<&crate::residency::Wake>, allowance: Allowance) -> Turn {
@@ -234,6 +234,9 @@ impl Turn {
 
 impl UnitWait {
     pub(crate) fn refused(need: crate::residency::Blocked, allowance: Allowance) -> Self {
+        if need.external() && need.waiting().is_some() {
+            return Self::Reclaim(need, Allowance::Fresh);
+        }
         match Self::parked(need, allowance) {
             Self::Parked(need) if need.class().required() => Self::End(None),
             wait => wait,
@@ -871,5 +874,21 @@ mod tests {
         assert!(!r.has_ready_decodes());
         assert_eq!(r.frame_demand(), FrameDemand::Wait);
         assert_eq!(r.host_frame_demand(), FrameDemand::Wait);
+    }
+    #[test]
+    fn external_refused_wait_always_restarts_with_fresh_allowance_while_local_stays_bounded() {
+        let tier = Arc::new(crate::residency::Tier::default());
+        let first = crate::residency::Search::open([]);
+        let first_need = tier.wanting(crate::residency::Class::Authored, 64).awaiting(first.batch());
+        assert!(matches!(UnitWait::refused(first_need, Allowance::Spent), UnitWait::Reclaim(_, Allowance::Fresh)));
+        let settled = crate::residency::Search::open([]).seal();
+        let settled_need = tier.wanting(crate::residency::Class::Authored, 64).awaiting(settled);
+        assert!(matches!(UnitWait::refused(settled_need.clone(), Allowance::Fresh), UnitWait::Reclaim(_, Allowance::Fresh)));
+        assert_eq!(UnitWait::refused(settled_need.reclaiming(None), Allowance::Fresh), UnitWait::End(None));
+        let local = crate::residency::Search::open([]);
+        let local_need = tier.wanting(crate::residency::Class::Visible, 64).reclaiming(Some(local.batch()));
+        assert!(matches!(UnitWait::refused(local_need.clone(), Allowance::Fresh), UnitWait::Reclaim(_, Allowance::Spent)));
+        assert_eq!(UnitWait::refused(local_need, Allowance::Spent), UnitWait::End(None));
+        drop((first, local));
     }
 }

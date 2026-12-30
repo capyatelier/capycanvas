@@ -368,6 +368,7 @@ impl WgpuRasterizer {
         result
     }
     fn admit_lane_group(&mut self,least:u64,raster:u64,display:u64,allowance:crate::frame_demand::Allowance,required:bool)->Result<(crate::residency::Reservation,crate::residency::Reservation),crate::residency::Blocked> {
+        self.stamp.reconcile_pools();
         let wait={let mut lane=self.memory.lane.borrow_mut();lane.asked|=required;lane.wait.clone()};
         let Some(saved)=wait.eligible(self) else {
             return Err(self.memory.lane.borrow().refused.clone().unwrap_or_else(||self.raster_tiers.admitted.wanting(crate::residency::Class::Authored,raster)));
@@ -463,20 +464,34 @@ impl WgpuRasterizer {
         }
         trimmed
     }
-    fn hold_lane(&mut self,blocked:crate::residency::Blocked,allowance:crate::frame_demand::Allowance,trimmed:Option<crate::residency::Batch>)->crate::residency::Blocked {
-        let batch=(allowance==crate::frame_demand::Allowance::Fresh).then(||crate::residency::Batch::joined(blocked.waiting().cloned().into_iter().chain(trimmed).chain(self.raster_backing_landed()).chain(self.device.transient_display.heap().retiring()))).flatten();
-        let blocked=blocked.reclaiming(batch);
+    fn reads_live_memory(&self)->bool {
+        #[cfg(target_arch="wasm32")] { false }
+        #[cfg(not(target_arch="wasm32"))] { self.memory_samples.reads_system() }
+    }
+    fn hold_lane_wait(blocked:crate::residency::Blocked,allowance:crate::frame_demand::Allowance,batch:Option<crate::residency::Batch>,budget:&layer_core::MemoryBudget,reads_system:bool,limit:Option<u64>)->(crate::residency::Blocked,crate::frame_demand::UnitWait,Option<u64>) {
+        let blocked=match batch.filter(|batch|!batch.settled()) {Some(batch)=>blocked.awaiting(batch),None=>blocked.reclaiming(None)};
         let mut wait=crate::frame_demand::UnitWait::refused(blocked.clone(),allowance);
+        let mut brake_until=limit;
+        if matches!(wait,crate::frame_demand::UnitWait::Reclaim(..)) {brake_until=None;}
+        else if matches!(wait,crate::frame_demand::UnitWait::End(None)) {
+            if budget.raise_required_limit().is_some() {wait=crate::frame_demand::UnitWait::Ready(crate::frame_demand::Allowance::Fresh);}
+            else if reads_system && let Some(seen)=budget.ram_reading() {
+                let until=limit.unwrap_or_else(||seen.saturating_add(2));
+                if seen<until {(brake_until,wait)=(Some(until),crate::frame_demand::UnitWait::input(crate::frame_demand::Producer::Budget(seen)));}
+            }
+        }
+        (blocked,wait,brake_until)
+    }
+    fn hold_lane(&mut self,blocked:crate::residency::Blocked,allowance:crate::frame_demand::Allowance,trimmed:Option<crate::residency::Batch>)->crate::residency::Blocked {
+        let batch=crate::residency::Batch::joined(blocked.waiting().cloned().into_iter().chain(trimmed)
+            .chain(self.raster_backing_landed()).chain(self.device.transient_display.heap().retiring())
+            .chain(self.scene_tiers.display.heap().retiring()).chain(self.raster_tiers.raster.heap().retiring())
+            .filter(|batch|!batch.settled()));
         let (claimant,limit)={
             let lane=self.memory.lane.borrow();
             (lane.claimant,lane.owner.is_some_and(|(owner,_)|owner==lane.claimant).then_some(lane.brake_until).flatten())
         };
-        let mut brake_until=limit;
-        if matches!(wait,crate::frame_demand::UnitWait::End(None))
-            && let Some(seen)=self.factory.memory_budget().release_required_brake(limit) {
-            brake_until=Some(limit.unwrap_or_else(||seen.saturating_add(3)));
-            wait=crate::frame_demand::UnitWait::input(crate::frame_demand::Producer::Budget(seen));
-        }
+        let (blocked,wait,brake_until)=Self::hold_lane_wait(blocked,allowance,batch,self.factory.memory_budget(),self.reads_live_memory(),limit);
         if matches!(wait,crate::frame_demand::UnitWait::End(_)) && claimant.is_none() {self.end_lane_wait();return blocked;}
         let generation=self.memory.next_lane_generation();
         let mut lane=self.memory.lane.borrow_mut();
@@ -538,9 +553,8 @@ impl WgpuRasterizer {
     }
     pub(crate) fn lane_waits(&self)->bool {matches!(self.lane_turn(),crate::frame_demand::Turn::Sleep(_))}
     pub(crate) fn lane_hold(&self)->Option<crate::frame_demand::UnitWait> {
-        let wait=self.memory.lane.borrow().wait.clone();
-        (matches!(wait.observe(self),crate::frame_demand::Turn::Sleep(_))
-            || matches!(wait,crate::frame_demand::UnitWait::Input(crate::frame_demand::Producer::Budget(_),_))).then_some(wait)
+        let lane=self.memory.lane.borrow();
+        (lane.refused.is_some() && !matches!(lane.wait,crate::frame_demand::UnitWait::End(_))).then(||lane.wait.clone())
     }
     fn end_lane_wait(&self) {
         let (ended,end)={let mut lane=self.memory.lane.borrow_mut();lane.wanted=0;lane.wait=Default::default();lane.brake_until=None;lane.owner=None;(lane.refused.take().is_some(),lane.end.take())};
@@ -604,7 +618,7 @@ impl WgpuRasterizer {
     }
     pub(crate) fn close_steps_past_own_reclaim(&self,packet:FramePacket<'_>)->bool {
         let operation=packet.operation();
-        let own={let lane=self.memory.lane.borrow();lane.owner.is_some_and(|(owner,_)|owner==Some(operation)) && matches!(&lane.wait,crate::frame_demand::UnitWait::Reclaim(need,_) if !need.external())};
+        let own={let lane=self.memory.lane.borrow();lane.owner.is_some_and(|(owner,_)|owner==Some(operation)) && matches!(lane.wait,crate::frame_demand::UnitWait::Reclaim(..))};
         if !own || packet.dab_batches.iter().any(|batch|batch.dab_count!=0) || !self.close_generation(packet).is_some_and(|(generation,finishes)|self.presented(generation,finishes,packet)) {return false;}
         self.end_lane_wait();
         self.memory.lane.borrow_mut().wait=crate::frame_demand::UnitWait::Ready(crate::frame_demand::Allowance::Spent);
@@ -1092,5 +1106,118 @@ mod tests {
                 assert_eq!(retained_limit(grant, grant), 0);
             }
         }
+    }
+    fn p43s_facts(avail: u64, free_commit: u64) -> layer_core::MemoryFacts {
+        layer_core::MemoryFacts {
+            total_bytes: Some(7939 * MIB), available_bytes: Some(avail),
+            process_limit_bytes: Some(9250 * MIB + free_commit), process_used_bytes: Some(9250 * MIB),
+            ..Default::default()
+        }
+    }
+    #[test]
+    fn new_release_during_wait_restarts_with_fresh_allowance_without_refusal() {
+        use crate::frame_demand::{Allowance, UnitWait};
+        let tier = Arc::new(crate::residency::Tier::default());
+        let budget = layer_core::MemoryBudget::with_facts(p43s_facts(3340 * MIB, 1557 * MIB));
+        let first = crate::residency::Search::open([]);
+        let (_, wait1, limit1) = WgpuRasterizer::hold_lane_wait(
+            tier.wanting(crate::residency::Class::Authored, 64), Allowance::Fresh, Some(first.batch()), &budget, true, Some(99),
+        );
+        assert!(matches!(wait1, UnitWait::Reclaim(_, Allowance::Fresh)));
+        assert_eq!(limit1, None);
+        let second = crate::residency::Search::open([]);
+        drop(first);
+        let (_, wait2, limit2) = WgpuRasterizer::hold_lane_wait(
+            tier.wanting(crate::residency::Class::Authored, 64), Allowance::Spent, Some(second.batch()), &budget, true, limit1,
+        );
+        assert!(matches!(wait2, UnitWait::Reclaim(_, Allowance::Fresh)));
+        assert_eq!(limit2, None);
+        let settled = second.seal();
+        assert!(settled.settled());
+        let (_, wait3, _) = WgpuRasterizer::hold_lane_wait(
+            tier.wanting(crate::residency::Class::Authored, 64), Allowance::Fresh, Some(settled), &budget, false, None,
+        );
+        assert_eq!(wait3, UnitWait::End(None));
+    }
+    #[test]
+    fn nothing_pending_waits_for_two_readings_and_raises_from_latest_sample() {
+        use crate::frame_demand::{Allowance, Producer, UnitWait};
+        use std::sync::atomic::{AtomicU64, Ordering};
+        let tier = Arc::new(crate::residency::Tier::default());
+        let budget = layer_core::MemoryBudget::with_facts(p43s_facts(3340 * MIB, 1557 * MIB));
+        let pinned = budget.register_owner(Kind::Other, layer_core::MemoryClass::Pinned, None);
+        pinned.report(MemoryReport { ram_bytes: 590 * MIB, pinned_ram_bytes: 590 * MIB, ..Default::default() });
+        budget.update_ram(p43s_facts(900 * MIB, 0), 10_000);
+        let (_, wait0, limit0) = WgpuRasterizer::hold_lane_wait(
+            tier.wanting(crate::residency::Class::Authored, 64), Allowance::Fresh, None, &budget, true, None,
+        );
+        let UnitWait::Input(Producer::Budget(seen0), Allowance::Fresh) = wait0 else { panic!("expected reading wait, got {wait0:?}"); };
+        assert_eq!(limit0, Some(seen0 + 2));
+        let wakes = Arc::new(AtomicU64::new(0));
+        let wake: Arc<dyn Fn() + Send + Sync> = { let w = wakes.clone(); Arc::new(move || { w.fetch_add(1, Ordering::SeqCst); }) };
+        assert!(budget.wait_ram_reading(seen0, Some(&wake)));
+        budget.update_ram(p43s_facts(900 * MIB, 0), 11_000);
+        assert_eq!((wakes.load(Ordering::SeqCst), budget.wait_ram_reading(seen0, Some(&wake))), (1, false));
+        let (_, wait1, limit1) = WgpuRasterizer::hold_lane_wait(
+            tier.wanting(crate::residency::Class::Authored, 64), Allowance::Fresh, None, &budget, true, limit0,
+        );
+        let UnitWait::Input(Producer::Budget(seen1), Allowance::Fresh) = wait1 else { panic!("expected second reading wait, got {wait1:?}"); };
+        assert_eq!((seen1, limit1), (seen0 + 1, Some(seen0 + 2)));
+        assert!(budget.wait_ram_reading(seen1, Some(&wake)));
+        budget.update_ram(p43s_facts(2750 * MIB, 1350 * MIB), 12_000);
+        assert_eq!((wakes.load(Ordering::SeqCst), budget.wait_ram_reading(seen1, Some(&wake))), (2, false));
+        let reading_before_raise = budget.ram_reading().unwrap();
+        let (_, wait2, limit2) = WgpuRasterizer::hold_lane_wait(
+            tier.wanting(crate::residency::Class::Authored, 64), Allowance::Fresh, None, &budget, true, limit1,
+        );
+        assert_eq!(wait2, UnitWait::Ready(Allowance::Fresh));
+        assert_eq!(limit2, limit1);
+        assert_eq!(budget.ram_reading(), Some(reading_before_raise));
+        assert_eq!(budget.ram_limit_bytes(), 1940 * MIB);
+    }
+    #[test]
+    fn request_that_never_fits_refuses_once_after_two_real_readings() {
+        use crate::frame_demand::{Allowance, Producer, UnitWait};
+        let tier = Arc::new(crate::residency::Tier::default());
+        let budget = layer_core::MemoryBudget::with_facts(p43s_facts(3340 * MIB, 1557 * MIB));
+        let pinned = budget.register_owner(Kind::Other, layer_core::MemoryClass::Pinned, None);
+        pinned.report(MemoryReport { ram_bytes: 590 * MIB, pinned_ram_bytes: 590 * MIB, ..Default::default() });
+        budget.update_ram(p43s_facts(1100 * MIB, 0), 10_000);
+        budget.update_ram(p43s_facts(2750 * MIB, 1350 * MIB), 11_000);
+        let (_, raised, limit) = WgpuRasterizer::hold_lane_wait(
+            tier.wanting(crate::residency::Class::Authored, 64), Allowance::Fresh, None, &budget, true, None,
+        );
+        assert_eq!((raised, limit), (UnitWait::Ready(Allowance::Fresh), None));
+        let (_, wait0, limit0) = WgpuRasterizer::hold_lane_wait(
+            tier.wanting(crate::residency::Class::Authored, 64), Allowance::Fresh, None, &budget, true, limit,
+        );
+        let UnitWait::Input(Producer::Budget(seen0), Allowance::Fresh) = wait0 else { panic!("expected reading 1 wait, got {wait0:?}"); };
+        budget.update_ram(p43s_facts(2750 * MIB, 1350 * MIB), 12_000);
+        let (_, wait1, limit1) = WgpuRasterizer::hold_lane_wait(
+            tier.wanting(crate::residency::Class::Authored, 64), Allowance::Fresh, None, &budget, true, limit0,
+        );
+        assert_eq!(wait1, UnitWait::Input(Producer::Budget(seen0 + 1), Allowance::Fresh));
+        budget.update_ram(p43s_facts(2750 * MIB, 1350 * MIB), 13_000);
+        let (_, refused, _) = WgpuRasterizer::hold_lane_wait(
+            tier.wanting(crate::residency::Class::Authored, 64), Allowance::Fresh, None, &budget, true, limit1,
+        );
+        assert_eq!(refused, UnitWait::End(None));
+    }
+    #[test]
+    fn no_live_reading_refuses_at_once() {
+        use crate::frame_demand::{Allowance, UnitWait};
+        let tier = Arc::new(crate::residency::Tier::default());
+        let fixed = layer_core::MemoryBudget::with_facts(p43s_facts(3340 * MIB, 1557 * MIB));
+        let (_, wait_fixed, _) = WgpuRasterizer::hold_lane_wait(
+            tier.wanting(crate::residency::Class::Authored, 64), Allowance::Fresh, None, &fixed, false, None,
+        );
+        assert_eq!(wait_fixed, UnitWait::End(None));
+        let no_avail = layer_core::MemoryBudget::with_facts(layer_core::MemoryFacts {
+            host_default_bytes: Some(2 << 30), override_bytes: Some(2 << 30), ..Default::default()
+        });
+        let (_, wait_no_avail, _) = WgpuRasterizer::hold_lane_wait(
+            tier.wanting(crate::residency::Class::Authored, 64), Allowance::Fresh, None, &no_avail, true, None,
+        );
+        assert_eq!(wait_no_avail, UnitWait::End(None));
     }
 }

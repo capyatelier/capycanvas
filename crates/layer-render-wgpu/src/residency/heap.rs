@@ -53,7 +53,7 @@ impl Heap {
         while marked < wanted && let Some(entry) = queue.entries.pop() {
             let Some(lease) = entry.lease.upgrade() else { continue; };
             let mut state = lease.state.lock().unwrap();
-            if state.offered == Some(entry.sequence) && (protected(state.demand, epoch) || state.guarded()) { kept.push(entry); }
+            if state.offered == Some(entry.sequence) && (state.bytes == 0 || protected(state.demand, epoch) || state.guarded()) { kept.push(entry); }
             else if state.offered == Some(entry.sequence) {
                 (state.offered, state.evicted) = (None, true);
                 state.batch = Some(search.get_or_insert_with(|| Search::open([])).hold());
@@ -214,5 +214,18 @@ mod tests {
         assert!(heap.queue.lock().unwrap().entries.len() <= 4 * 8 + 64 + 1);
         drop(leases);
         assert_eq!(heap.queue.lock().unwrap().live, 0);
+    }
+    #[test]
+    fn zero_byte_leases_are_not_evicted_and_enroll_no_retiring_batch() {
+        let (heap, notice) = (Arc::new(Heap::default()), Arc::new(AtomicBool::new(false)));
+        let zero = heap.lease(&notice);
+        zero.offer(0, 0);
+        assert_eq!(heap.evict(16, Class::Fallback), 0);
+        assert_eq!(heap.reclaim(16), 0);
+        assert!(heap.retiring().is_none() && !zero.evicted() && !heap.marked());
+        let real = heap.lease(&notice);
+        real.offer(4, 0);
+        assert_eq!(heap.evict(4, Class::Fallback), 4);
+        assert!(!zero.evicted() && real.evicted() && heap.retiring().is_some_and(|batch| !batch.settled()));
     }
 }

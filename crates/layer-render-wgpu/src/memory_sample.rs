@@ -8,6 +8,7 @@ pub(super) struct MemorySampler {
     snapshot: Arc<Mutex<Option<Sample>>>,
     updates: Option<Arc<mpsc::SyncSender<()>>>,
     worker: Option<std::thread::JoinHandle<()>>,
+    reads_system: bool,
 }
 impl Drop for MemorySampler {
     fn drop(&mut self) {
@@ -21,7 +22,7 @@ struct Sample { memory: MemorySnapshot, budget: Arc<MemoryBudgetSummary> }
 impl MemorySampler {
     pub(super) fn of_budget(budget: MemoryBudget, id: MemoryDevice) -> Self {
         let refresh = budget.clone();
-        Self::with_updates(move || {
+        let mut sampler = Self::with_updates(move || {
             budget.flush_reports();
             let snapshot = budget.snapshot();
             Sample { memory: MemorySnapshot { sampled_at: Instant::now(), process: None, gpu: None },
@@ -30,7 +31,9 @@ impl MemorySampler {
             refresh.flush_reports();
             let snapshot = refresh.snapshot();
             sample.budget = Arc::new(MemoryBudgetSummary::new(&snapshot, id));
-        })
+        });
+        sampler.reads_system = false;
+        sampler
     }
     pub fn new(device: wgpu::Device, budget: MemoryBudget, id: MemoryDevice) -> Self {
         let mut peak = 0;
@@ -108,8 +111,9 @@ impl MemorySampler {
                 }
             }
         }).ok();
-        Self { snapshot, updates: Some(updates), worker }
+        Self { snapshot, updates: Some(updates), reads_system: worker.is_some(), worker }
     }
+    pub fn reads_system(&self) -> bool { self.reads_system && self.worker.is_some() }
     pub fn request_update(&self) { if let Some(updates)=&self.updates { let _=updates.try_send(()); } }
     pub fn snapshot(&self) -> Option<MemorySnapshot> { self.snapshot.try_lock().ok().and_then(|snapshot| snapshot.as_ref().map(|sample| sample.memory)) }
     pub fn budget_snapshot(&self) -> Option<Arc<MemoryBudgetSummary>> {
@@ -177,6 +181,15 @@ fn process_memory() -> Option<ProcessMemory> {
 fn process_memory() -> Option<ProcessMemory> { None }
 
 #[cfg(test)]
+impl MemorySampler {
+    pub(crate) fn simulated(budget: MemoryBudget, id: MemoryDevice) -> Self {
+        let mut sampler = Self::of_budget(budget, id);
+        sampler.reads_system = true;
+        sampler
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -234,7 +247,8 @@ mod tests {
         running.recv_timeout(Duration::from_secs(5)).unwrap();
         let old_state = Arc::downgrade(&retired.snapshot);
         let retired=std::thread::spawn(move || drop(retired));
-        let replacement = MemorySampler { snapshot: Arc::new(Mutex::new(None)), updates: Some(Arc::new(mpsc::sync_channel(1).0)), worker: None };
+        let replacement = MemorySampler { snapshot: Arc::new(Mutex::new(None)), updates: Some(Arc::new(mpsc::sync_channel(1).0)), worker: None, reads_system: true };
+        assert!(!replacement.reads_system());
         release.send(()).unwrap();
         retired.join().unwrap();
         done.recv_timeout(Duration::from_secs(5)).unwrap();

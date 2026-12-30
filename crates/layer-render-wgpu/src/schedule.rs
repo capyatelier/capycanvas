@@ -153,6 +153,9 @@ impl Schedule {
     pub(crate) fn admitted(&self, group: &Group) -> bool {
         self.0.lock().unwrap().entries.get(&group.id).is_some_and(|entry| !matches!(entry.phase, Phase::Wanted))
     }
+    pub(crate) fn group_reserved(&self, group: &Group) -> u64 {
+        self.0.lock().unwrap().entries.get(&group.id).map_or(0, |entry| match &entry.phase { Phase::Admitted(budget) | Phase::Running(budget) => budget.reservation.bytes(), Phase::Wanted => 0 })
+    }
     pub(crate) fn admit(&self, epoch: u64, observe: impl Fn(&UnitWait) -> Turn, working: u64, mut reserve: impl FnMut(Class, u64, Allowance) -> Result<Reservation, Blocked>) -> Option<Blocked> {
         let mut allowance = Allowance::Fresh;
         let (previous, mut admitted) = loop {

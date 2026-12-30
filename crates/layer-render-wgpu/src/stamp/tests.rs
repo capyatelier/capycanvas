@@ -22216,6 +22216,75 @@ fn idle_group_scratch_yields_to_waiting_stroke_and_grows_only_from_spare_room() 
     drop(other_t);
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_second_stroke_waits_for_a_first_strokes_retiring_blocks_and_readback() {
+    const MIB: u64 = 1024 * 1024;
+    let mut r = crate::memory::memory_tests::renderer(Default::default(), layer_core::DeviceMemoryFacts { budget_bytes: Some(1 << 30), ..Default::default() }).unwrap();
+    let (send, woken) = std::sync::mpsc::channel();
+    r.set_preparation_wake(Arc::new(move || { let _ = send.send(()); }));
+    r.prepare_source_backing().unwrap();
+    pollster::block_on(r.compilation.prepare_all(r.native_edit.as_ref().unwrap().required_pipelines(r.document_color().depth))).unwrap();
+
+    let mut pool = BlockPool::with_max_slots(&r.device, &r.raster_tiers.paint, StorageMode::ColorF32, 512);
+    let mut page_blocks = crate::IdMap::default();
+    let mut enc = submission::CommandEncoder::new(&r.device, &Default::default());
+    let slots = pool.alloc(&r.device, &mut enc, &[[0, 0], [4, 0]], 512, &mut page_blocks, || {}).unwrap();
+    assert_eq!(pool.block_count(), 2);
+    let extra_bytes = 512 * StorageMode::ColorF32.slot_bytes();
+    let reserves: Vec<(u32, u32)> = page_blocks.drain().map(|(_, br)| br).collect();
+    pool.retire_on_submit(enc.submission(), &slots, &reserves);
+    r.stamp.pools[StorageMode::ColorF32.index()] = Some(pool);
+
+    let tiles: Vec<_> = (0..32).map(|_| (
+        crate::test_support::page_texture(&r, wgpu::TextureFormat::Rgba32Float),
+        layer_core::raster::RasterTile::pending(layer_core::raster::RasterPlane::Color.descriptor(r.document_color())),
+    )).collect();
+    let capture = r.encode_private_tiles(tiles, &mut enc).unwrap();
+
+    let notice = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let victim = r.scene_tiers.display.heap().lease(&notice);
+    let victim_charge = r.scene_tiers.display.charge(4 * MIB);
+    victim.offer(4 * MIB, 0);
+    r.publish_memory(); r.factory.memory_budget().flush_reports(); r.refresh_memory_limits(); r.publish_memory(); r.factory.memory_budget().flush_reports();
+
+    let wanted = r.raster_tiers.raster.limit().saturating_sub(r.raster_tiers.raster.used())
+        + crate::memory::memory_tests::lendable(&r) + extra_bytes + 6 * MIB;
+    r.live_stroke = Some(layer_core::StrokeId(2));
+    r.memory.claim(r.live_stroke);
+    assert!(r.admit_raster_working(wanted, crate::frame_demand::Allowance::Fresh).is_err());
+    assert!(victim.evicted() && r.lane_waits());
+    assert_eq!(r.take_lane_failure(layer_core::StrokeId(2)), None);
+
+    let presentation = r.prioritize_raster_presentation();
+    let submitted = enc.submit(&r.queue);
+    assert!(submitted.is_some());
+    r.submit_private_tiles(capture).unwrap();
+    assert!(r.raster_backing_landed().is_some());
+
+    let hold = victim.take_batch().unwrap();
+    let edge = r.device.retirement_handle();
+    edge.run(move || drop((victim_charge, hold)));
+    edge.flush().unwrap();
+    assert!(!r.lane_waits());
+
+    assert!(r.admit_raster_working(wanted, crate::frame_demand::Allowance::Fresh).is_err());
+    assert!(r.lane_waits());
+    assert_eq!(r.take_lane_failure(layer_core::StrokeId(2)), None);
+
+    while woken.try_recv().is_ok() {}
+    drop(presentation);
+    complete(&r);
+    while r.lane_waits() {
+        woken.recv_timeout(std::time::Duration::from_secs(10)).unwrap();
+    }
+    complete(&r);
+    r.device.retirement_handle().flush().unwrap();
+    assert!(r.admit_raster_working(wanted, crate::frame_demand::Allowance::Fresh).is_ok());
+    assert_eq!(r.take_lane_failure(layer_core::StrokeId(2)), None);
+    assert_eq!(r.stamp.pools[StorageMode::ColorF32.index()].as_ref().unwrap().block_count(), 1);
+}
+
 #[test]
 fn non_preview_after_stamp_end_or_overlapping_merge_returns_invariant_and_keeps_first_stroke() {
     let extent = [128, 128];
