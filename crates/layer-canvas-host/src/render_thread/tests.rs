@@ -9570,3 +9570,227 @@ fn command_waiting_checks_ready_deferred_head_when_inbox_is_empty() {
     deferred.clear();
     assert!(receiver.command_waiting(&deferred, true, false));
 }
+
+#[test]
+fn a_layer_change_while_a_strokes_last_frame_waits_keeps_the_canvas_and_pixels() {
+    use layer_engine::{CanvasEngine, PenEvent, PenPhase, SampleFlags, ToolKind, ViewTransform, input_queue};
+
+    type TilePixels = ([u32; 2], Vec<u8>);
+
+    fn run_case(switch_early: bool) -> (Vec<u8>, Vec<TilePixels>) {
+        let extent = [2048, 1536];
+        let mut document = layer_ui::new_drawing(extent[0], extent[1], &layer_ui::Localizer::shared(layer_ui::UiLanguage::English)).unwrap();
+        let lower = document.working.occurrence.unwrap();
+        let target = document.working.target.unwrap();
+        let color = document.composition().color;
+        let backed_tile = layer_core::raster::TileBlob::encode(
+            color.paint_descriptor(),
+            &[40u8, 80, 120, 255].repeat((layer_core::raster::TILE_SIZE * layer_core::raster::TILE_SIZE) as usize),
+        ).unwrap();
+        let held_tile = layer_core::raster::RasterTile::pending(color.paint_descriptor());
+        let corner = [7, 5];
+        let initial = layer_core::raster::RasterRevision::backed(layer_core::raster::RasterData {
+            tiles: [(layer_core::raster::TileKey { plane: layer_core::raster::RasterPlane::Color, coordinate: corner }, held_tile.clone())].into_iter().collect(),
+            watercolor: None,
+        });
+        document.apply(layer_core::Edit::SetRaster { target, revision: initial }).unwrap();
+        let paint = layer_core::RecordChange::insert(
+            &document.artwork.paint,
+            layer_core::authored::PaintSource { domain: extent, raster: Default::default(), base: None, operations: Arc::default() },
+        );
+        let occ = layer_core::RecordChange::insert(
+            &document.artwork.occurrences,
+            layer_core::authored::Occurrence::new(layer_core::authored::OccurrenceContent::Paint(paint.handle), "Upper"),
+        );
+        let upper = occ.handle;
+        let stack = document.composition().result;
+        let mut entries = document.artwork.stacks.get(stack).unwrap().clone();
+        entries.entries.insert(document.content_insertion(None, 0).0, upper);
+        document.apply(layer_core::Edit::Batch(vec![
+            layer_core::Edit::Paint(paint),
+            layer_core::Edit::Occurrence(occ),
+            layer_core::Edit::Stack(layer_core::RecordChange::replace(&document.artwork.stacks, stack, Some(entries)).unwrap()),
+        ])).unwrap();
+        document.apply(document.select_occurrence_edit(lower).unwrap()).unwrap();
+
+        let view = ViewState { width_px: 1792, height_px: 1280, document_to_surface: [1., 0., 0., 1., 0., 0.] };
+        let (mut worker, commands, _chrome, _reply) = channels(color);
+        worker.geometry = Some(Geometry { epoch: 0, position: [0; 2], scale: OutputScale::ONE, corner_radius: 0. });
+        let in_flight = worker.in_flight.clone();
+        let (mut input, consumer) = input_queue(256);
+        let mut engine = CanvasEngine::new(worker, document, consumer, view, ViewTransform { revision: 0, surface_to_document: [1., 0., 0., 1., 0., 0.] }).unwrap();
+        let mut brush = layer_core::default_brush(layer_core::DefaultBrushPreset::GPen);
+        brush.diameter = 500.;
+        brush.flow = 0.4;
+        brush.color_rgba_linear = [0.85, 0.15, 0.1, 1.];
+        engine.set_brush(brush).unwrap();
+
+        let mut renderer = WgpuRasterizer::new_native_headless(color).expect("hardware GPU required");
+        renderer.resize_surface(view.width_px, view.height_px).unwrap();
+        let mut pending: VecDeque<Box<Frame>> = VecDeque::new();
+
+        let retired_commands = std::cell::Cell::new(0usize);
+        let step_once = |renderer: &mut WgpuRasterizer, pending: &mut VecDeque<Box<Frame>>, allow_frames: bool| {
+            let mut next_frame = None;
+            while let Ok(cmd) = commands.try_recv() {
+                match cmd {
+                    Command::RetireStrokeSources => {
+                        retired_commands.set(retired_commands.get() + 1);
+                        renderer.retire_stroke_sources();
+                    }
+                    Command::Frame(frame, _) => {
+                        if allow_frames {
+                            let admitted = admit_frame(Some(frame), pending, |frame| {
+                                if !renderer.can_submit() { return Ok(false); }
+                                match renderer.submit_when_ready(frame.packet(), frame.transform_preview.as_ref()) {
+                                    std::task::Poll::Pending => Ok(false),
+                                    std::task::Poll::Ready(result) => result.map(|_| true),
+                                }
+                            }).expect("canvas worker must keep running");
+                            if admitted != 0 { in_flight.fetch_sub(admitted, Ordering::AcqRel); }
+                            break;
+                        }
+                        next_frame = Some(frame);
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+            if let Some(frame) = next_frame {
+                pending.push_back(frame);
+            }
+            renderer.poll_pending(view).expect("poll_pending must succeed");
+            if allow_frames && !pending.is_empty() {
+                let admitted = admit_frame(None, pending, |frame| {
+                    if !renderer.can_submit() { return Ok(false); }
+                    match renderer.submit_when_ready(frame.packet(), frame.transform_preview.as_ref()) {
+                        std::task::Poll::Pending => Ok(false),
+                        std::task::Poll::Ready(result) => result.map(|_| true),
+                    }
+                }).expect("canvas worker must keep running");
+                if admitted != 0 { in_flight.fetch_sub(admitted, Ordering::AcqRel); }
+            }
+        };
+
+        let drain_pending = |renderer: &mut WgpuRasterizer, pending: &mut VecDeque<Box<Frame>>| {
+            let deadline = std::time::Instant::now() + layer_core::raster::CAPTURE_TIMEOUT;
+            loop {
+                step_once(renderer, pending, true);
+                renderer.wait_idle().unwrap();
+                if pending.is_empty() && renderer.can_submit() && !renderer.has_pending_submission() {
+                    if let Ok(cmd) = commands.try_recv() {
+                        match cmd {
+                            Command::RetireStrokeSources => {
+                                retired_commands.set(retired_commands.get() + 1);
+                                renderer.retire_stroke_sources();
+                            }
+                            Command::Frame(frame, _) => { pending.push_back(frame); continue; }
+                            _ => continue,
+                        }
+                    }
+                    break;
+                }
+                assert!(std::time::Instant::now() < deadline, "frame dependencies must settle");
+                std::thread::yield_now();
+            }
+        };
+
+        let pen = |sequence: u64, phase: PenPhase, x: f32, y: f32| PenEvent {
+            device_id: 1, sequence, timestamp_ns: sequence * 8_000_000, view_revision: 0,
+            surface_position: layer_core::Point { x, y }, pressure: 1., tilt_radians: [0.; 2],
+            twist_radians: 0., distance: 0., phase, tool: ToolKind::Pen, flags: SampleFlags::PRIMARY,
+        };
+
+        engine.render_frame().unwrap();
+        drain_pending(&mut renderer, &mut pending);
+
+        let mut seq = 1u64;
+        for (phase, x, y) in [
+            (PenPhase::Down, 128., 128.),
+            (PenPhase::Move, 768., 128.),
+            (PenPhase::Move, 1408., 128.),
+            (PenPhase::Move, 1408., 512.),
+            (PenPhase::Move, 768., 512.),
+            (PenPhase::Move, 128., 512.),
+            (PenPhase::Move, 128., 896.),
+            (PenPhase::Move, 768., 896.),
+            (PenPhase::Move, 1408., 896.),
+        ] {
+            input.push(pen(seq, phase, x, y)).unwrap();
+            seq += 1;
+        }
+        engine.render_frame().unwrap();
+        drain_pending(&mut renderer, &mut pending);
+        assert!(renderer.metrics().coverage_pages > 16, "first batch must exceed WARM_COVERAGE_PAGES: {}", renderer.metrics().coverage_pages);
+        retired_commands.set(0);
+
+        for (phase, x, y) in [
+            (PenPhase::Move, 128., 128.),
+            (PenPhase::Move, 1408., 128.),
+            (PenPhase::Move, 1408., 512.),
+            (PenPhase::Move, 128., 512.),
+            (PenPhase::Move, 128., 896.),
+            (PenPhase::Move, 1408., 896.),
+            (PenPhase::Up, 1900., 1400.),
+        ] {
+            input.push(pen(seq, phase, x, y)).unwrap();
+            seq += 1;
+        }
+        engine.render_frame().unwrap();
+        let last_root = engine.document().target_raster(target).unwrap().clone();
+        assert!(last_root.try_data().is_none(), "stroke end publication is pending");
+
+        let end_frame = loop {
+            match commands.try_recv().expect("stroke end frame queued") {
+                Command::Frame(frame, _) => break frame,
+                Command::RetireStrokeSources => renderer.retire_stroke_sources(),
+                _ => {}
+            }
+        };
+        let admitted = admit_frame(Some(end_frame), &mut pending, |frame| {
+            if !renderer.can_submit() { return Ok(false); }
+            match renderer.submit_when_ready(frame.packet(), frame.transform_preview.as_ref()) {
+                std::task::Poll::Pending => Ok(false),
+                std::task::Poll::Ready(result) => result.map(|_| true),
+            }
+        }).expect("first poll of waiting end frame must defer, not fail");
+        assert_eq!(admitted, 0, "the pending corner tile holds the stroke end frame for restore");
+        assert_eq!(pending.len(), 1);
+
+        if switch_early {
+            engine.set_active_layer(upper).unwrap();
+            engine.set_paint_color(layer_core::color::RgbColor::from_linear(layer_core::color::RgbSpace::Srgb, [0.1, 0.7, 0.2, 1.]).unwrap());
+            step_once(&mut renderer, &mut pending, false);
+        }
+
+        held_tile.publish(Ok(backed_tile)).unwrap();
+
+        let deadline = std::time::Instant::now() + layer_core::raster::CAPTURE_TIMEOUT;
+        loop {
+            step_once(&mut renderer, &mut pending, true);
+            renderer.wait_idle().unwrap();
+            engine.poll_completed_stroke();
+            if pending.is_empty() && renderer.can_submit() && !renderer.has_pending_submission() && last_root.host_backed() {
+                break;
+            }
+            assert!(std::time::Instant::now() < deadline, "stroke end must settle and publish");
+            std::thread::yield_now();
+        }
+        engine.poll_completed_stroke();
+        drain_pending(&mut renderer, &mut pending);
+        assert!(retired_commands.get() > 0, "stroke sources must retire once publication resolves");
+        let data = last_root.try_data().unwrap().expect("stroke publication must succeed");
+        let mut tiles: Vec<([u32; 2], Vec<u8>)> = data.tiles.iter()
+            .filter(|(k, _)| k.plane == layer_core::raster::RasterPlane::Color)
+            .map(|(k, t)| (k.coordinate, t.try_backing().unwrap().unwrap().decode_on_worker().unwrap()))
+            .collect();
+        tiles.sort_by_key(|(c, _)| *c);
+        assert!(!tiles.is_empty());
+        (renderer.readback_srgb_rgba8().unwrap(), tiles)
+    }
+
+    let (expected_view, expected_tiles) = run_case(false);
+    let (actual_view, actual_tiles) = run_case(true);
+    assert_eq!(actual_tiles, expected_tiles, "saved layer pixels must equal the run without an early layer change");
+    assert_eq!(actual_view, expected_view, "rendered picture must equal the run without an early layer change");
+}

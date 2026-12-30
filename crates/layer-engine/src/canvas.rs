@@ -314,6 +314,7 @@ pub struct CanvasEngine<B: CanvasRenderer> {
     completed_stroke: Option<CompletedStroke>,
     completed_publication: Option<layer_core::raster::RasterRevision>,
     completed_extra_publications: Vec<(SourceTarget, layer_core::raster::RasterRevision)>,
+    retiring_publications: Vec<layer_core::raster::RasterRevision>,
     completed_before: Option<layer_core::raster::RasterRevision>,
     completed_dab_limit: Option<(u32, u32)>,
     stamp_journal: crate::stamp_journal::StampJournal,
@@ -473,6 +474,7 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
             completed_stroke: None,
             completed_publication: None,
             completed_extra_publications: Vec::new(),
+            retiring_publications: Vec::new(),
             completed_before: None,
             completed_dab_limit: None,
             stamp_journal: crate::stamp_journal::StampJournal::new(),
@@ -582,7 +584,7 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
     pub fn capture_session(&self, session_generation: u64) -> Result<layer_core::package::session::EditorCapture, DocumentError> {
         let Self {editor,settings:_,used_colors:_,recording:_,backend:_,input:_,queued_contacts:_,ruler_overrides:_,contact_settings:_,
             view:_,transforms:_,clone_stroke:_,retouch_points:_,prepared_retouch:_,builder:_,dab_generator:_,
-            finalized_real_points:_,active_stroke:_,hover_epoch:_,paint_grant:_,live_preview_grant:_,pending_up:_,frame_clock_ns:_,completed_stroke:_,completed_publication:_,completed_extra_publications:_,completed_before:_,
+            finalized_real_points:_,active_stroke:_,hover_epoch:_,paint_grant:_,live_preview_grant:_,pending_up:_,frame_clock_ns:_,completed_stroke:_,completed_publication:_,completed_extra_publications:_,retiring_publications:_,completed_before:_,
             completed_dab_limit:_,stamp_journal:_,recently_published_stamp:_,stamp_failures:_,completed_clone_start:_,late_clone:_,restore_rasters:_,handed_rasters:_,admitted_samples:_,ink:_,ink_ledger:_,preview_ink:_,ink_observed:_,unsettled_strokes:_,unpainted_tail:_,pending_frame:_,rebuild_completed:_,estimates:_,stroke_dabs:_,
             pending_chunk_dabs:_,dabs:_,batches:_,liquify_preview:_,transform_preview:_,transform_selection:_,selection_display:_,
             scene_preview:_,next_preview_revision:_,rebuild_all:_,composite_all:_,edited_behind_preview:_,raster_dirty:_,animation_origin_ns:_,animation_time:_,
@@ -686,6 +688,8 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
         self.pending_up = None;
         self.completed_stroke = None;
         self.completed_publication = None;
+        self.completed_extra_publications.clear();
+        self.retiring_publications.clear();
         self.completed_before = None;
         self.completed_dab_limit = None;
         self.pending_frame = None;
@@ -732,6 +736,7 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
             context.original = context.current.clone();
         }
         self.restore_rasters.clear();
+        self.retiring_publications.clear();
         self.renderer_stopped();
         if !backend.resume_retained(self.editor.document()) {
             self.rebuild_all = true;
@@ -2358,7 +2363,21 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
         true
     }
 
+    fn stash_retiring_publications(&mut self) {
+        self.retiring_publications.extend(
+            self.completed_publication.take().into_iter()
+                .chain(self.completed_extra_publications.drain(..).map(|(_, rev)| rev))
+                .filter(|rev| rev.try_data().is_none()),
+        );
+    }
+
     fn retire_completed_stroke(&mut self) {
+        if !self.retiring_publications.is_empty() {
+            self.retiring_publications.retain(|rev| rev.try_data().is_none());
+            if self.retiring_publications.is_empty() && self.completed_publication.is_none() && self.active_stroke.is_none() && self.pending_up.is_none() {
+                self.backend.retire_stroke_sources();
+            }
+        }
         let Some(publication) = self.completed_publication.as_ref() else { return; };
         if self
             .stamp_journal
@@ -2389,13 +2408,13 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
     }
     fn release_completed_stroke(&mut self) {
         self.completed_stroke = None;
-        self.completed_publication = None;
-        self.completed_extra_publications.clear();
+        self.stash_retiring_publications();
         self.completed_before = None;
         self.completed_dab_limit = None;
         self.completed_clone_start = None;
         self.rebuild_completed = false;
-        if self.active_stroke.is_none() && self.pending_up.is_none() {
+        self.retiring_publications.retain(|revision| revision.try_data().is_none());
+        if self.retiring_publications.is_empty() && self.active_stroke.is_none() && self.pending_up.is_none() {
             self.backend.retire_stroke_sources();
         }
     }
@@ -2423,7 +2442,9 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
         let publication = layer_core::raster::RasterRevision::pending();
         if let Some(previous) = &self.completed_publication { publication.bound_pending_tiles(previous.tile_bound(usize::MAX)); }
         self.editor.amend(Edit::SetRaster { target: layer, revision: publication.clone() })?;
-        self.completed_publication = Some(publication);
+        if let Some(previous) = self.completed_publication.replace(publication) && previous.try_data().is_none() {
+            self.retiring_publications.push(previous);
+        }
         self.rebuild_completed = true;
         self.rebuild_all |= !self.backend.supports_raster_damage();
         Ok(())
@@ -4059,6 +4080,7 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
         self.ruler_overrides.clear();
         self.contact_settings = None;
         self.handed_rasters = Default::default();
+        self.retiring_publications.clear();
         self.fail_unsubmitted_edits("Renderer stopped before raster submission");
         self.renderer_stopped();
     }
@@ -4814,8 +4836,8 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
                     debug_assert!(admitted);
                 }
                 self.recently_published_stamp = None;
-                (self.completed_stroke, self.completed_publication, self.completed_before, self.completed_dab_limit, self.completed_clone_start) = (None, None, None, None, None);
-                self.completed_extra_publications.clear();
+                self.stash_retiring_publications();
+                (self.completed_stroke, self.completed_before, self.completed_dab_limit, self.completed_clone_start) = (None, None, None, None);
                 self.admitted_samples.clear();
                 let room = TileRoom {
                     before: before.try_data().and_then(Result::ok),
@@ -20196,5 +20218,96 @@ mod tests {
         input.push(event(13, PenPhase::Down, 32.)).unwrap();
         input.push(event(14, PenPhase::Cancel, 32.)).unwrap();
         assert!(canvas.has_pending_stroke());
+    }
+
+    #[test]
+    fn retiring_stroke_sources_waits_for_unresolved_publications() {
+        for case in 0..5 {
+            let (mut input, mut engine) = engine("retire order", 64, 64);
+            let lower = engine.document().working.occurrence.unwrap();
+            let (upper, _, insertion) = paint_insert(engine.document(), empty_paint(engine.document()), "Upper", 0);
+            engine.apply_edit(Edit::Batch(insertion)).unwrap();
+            engine.set_active_layer(lower).unwrap();
+            engine.set_brush(default_brush(DefaultBrushPreset::GPen)).unwrap();
+            engine.render_frame().unwrap();
+            engine.backend_mut().hold_captures = true;
+            for (sequence, phase, x) in [(1, PenPhase::Down, 8.), (2, PenPhase::Move, 20.), (3, PenPhase::Up, 30.)] {
+                input.push(event(sequence, phase, x)).unwrap();
+                engine.render_frame().unwrap();
+            }
+            let root = active_paint(engine.document()).raster.clone();
+            assert!(root.try_data().is_none(), "case {case}: stroke publication starts unresolved");
+            let retired = engine.backend().retired_sources;
+            match case {
+                0 => {
+                    engine.set_active_layer(upper).unwrap();
+                }
+                1 => {
+                    engine.set_brush(default_brush(DefaultBrushPreset::WetRound)).unwrap();
+                    engine.set_active_layer(upper).unwrap();
+                }
+                2 => {
+                    let mut colored = default_brush(DefaultBrushPreset::GPen);
+                    colored.color_rgba_linear = [0.2, 0.4, 0.8, 1.];
+                    engine.set_paint_color(layer_core::color::RgbColor::from_linear(layer_core::color::RgbSpace::Srgb, [0.2, 0.4, 0.8, 1.]).unwrap());
+                    engine.set_brush(colored).unwrap();
+                    engine.set_active_layer(upper).unwrap();
+                }
+                3 => {
+                    assert!(engine.undo().unwrap());
+                }
+                _ => {
+                    engine.set_active_layer(upper).unwrap();
+                }
+            }
+            assert_eq!(engine.backend().retired_sources, retired, "case {case}: unresolved publication blocks immediate retire");
+            engine.poll_completed_stroke();
+            engine.render_frame().unwrap();
+            assert_eq!(engine.backend().retired_sources, retired, "case {case}: polling before resolution does not retire");
+            if case == 4 {
+                root.publish(Err("stopped".into())).unwrap();
+            } else {
+                publish_backed(&root, layer_core::raster::RasterPlane::Color, engine.document().composition().color);
+            }
+            engine.poll_completed_stroke();
+            assert_eq!(engine.backend().retired_sources, retired + 1, "case {case}: resolution retires once");
+            engine.poll_completed_stroke();
+            engine.render_frame().unwrap();
+            assert_eq!(engine.backend().retired_sources, retired + 1, "case {case}: resolved retire does not repeat");
+        }
+
+        let (mut input, mut engine) = engine("retire order second stroke", 64, 64);
+        let lower = engine.document().working.occurrence.unwrap();
+        let (upper, _, insertion) = paint_insert(engine.document(), empty_paint(engine.document()), "Upper", 0);
+        engine.apply_edit(Edit::Batch(insertion)).unwrap();
+        engine.set_active_layer(lower).unwrap();
+        engine.set_brush(default_brush(DefaultBrushPreset::GPen)).unwrap();
+        engine.render_frame().unwrap();
+        engine.backend_mut().hold_captures = true;
+        for (sequence, phase, x) in [(1, PenPhase::Down, 8.), (2, PenPhase::Move, 20.), (3, PenPhase::Up, 30.)] {
+            input.push(event(sequence, phase, x)).unwrap();
+            engine.render_frame().unwrap();
+        }
+        let first_root = active_paint(engine.document()).raster.clone();
+        assert!(first_root.try_data().is_none());
+        let retired = engine.backend().retired_sources;
+        engine.set_active_layer(upper).unwrap();
+        assert_eq!(engine.backend().retired_sources, retired);
+        input.push(event(4, PenPhase::Down, 12.)).unwrap();
+        input.push(event(5, PenPhase::Move, 24.)).unwrap();
+        engine.render_frame().unwrap();
+        assert!(engine.has_active_stroke());
+        publish_backed(&first_root, layer_core::raster::RasterPlane::Color, engine.document().composition().color);
+        engine.poll_completed_stroke();
+        engine.render_frame().unwrap();
+        assert_eq!(engine.backend().retired_sources, retired, "first resolution must not retire during an active second stroke");
+        input.push(event(6, PenPhase::Up, 36.)).unwrap();
+        engine.render_frame().unwrap();
+        let second_root = active_paint(engine.document()).raster.clone();
+        assert!(second_root.try_data().is_none());
+        assert_eq!(engine.backend().retired_sources, retired);
+        publish_backed(&second_root, layer_core::raster::RasterPlane::Color, engine.document().composition().color);
+        engine.poll_completed_stroke();
+        assert_eq!(engine.backend().retired_sources, retired + 1, "the second stroke's release retires once it resolves");
     }
 }
