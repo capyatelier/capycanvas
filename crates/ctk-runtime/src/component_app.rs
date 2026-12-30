@@ -91,7 +91,8 @@ where
                     .with_window_leave(window_leave)
                     .with_palm(palm)
                     .with_press_grant(press_grant);
-                dispatch_pointer_event(&mut self.components, &self.hits, &mut self.shell, &[], event, |_, _, _, _, _| false, |_, _| ())
+                let press = self.hits.resolve_press(event.pos, &[], Some(event.source));
+                dispatch_pointer_event(&mut self.components, press, &mut self.shell, event, |_, _, _, _, _| false, |_, _| ())
             }
             AppInput::PointerHover { pos, source, modifiers, now_ns, .. } => {
                 let style = DefaultTheme::default().tooltip_style(DefaultClass, SurfaceTone::Opaque);
@@ -229,6 +230,7 @@ mod tests {
             input_ns: t0,
             now_ns: t0,
             presentation: None,
+            popup_state: Default::default(),
             window_leave: false,
             palm: ctk::PalmTouch::NONE,
         });

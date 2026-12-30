@@ -43,7 +43,7 @@ const PHASE_AND_DEVICE_ALLOW: [(&str, usize, &str); 24] = [
     ("layer-ui-app/src/calibration.rs", 2, "audit 2-3: per-phase and per-device branches move onto ctk claims and gesture tokens"),
     ("layer-ui-app/src/dialogs.rs", 4, "audit 2-3: per-phase and per-device branches move onto ctk claims and gesture tokens"),
     ("layer-ui-app/src/header.rs", 11, "audit 2-3: per-phase and per-device branches move onto ctk claims and gesture tokens"),
-    ("layer-ui-app/src/host.rs", 2, "audit 2-3: per-phase and per-device branches move onto ctk claims and gesture tokens"),
+    ("layer-ui-app/src/host.rs", 1, "audit 2-3: per-phase and per-device branches move onto ctk claims and gesture tokens"),
     ("layer-ui-app/src/overlays.rs", 3, "audit 2-3: per-phase and per-device branches move onto ctk claims and gesture tokens"),
     ("layer-ui-app/src/panels/color.rs", 5, "audit 2-3: per-phase and per-device branches move onto ctk claims and gesture tokens"),
     ("layer-ui-app/src/panels/gradient.rs", 5, "audit 2-3: per-phase and per-device branches move onto ctk claims and gesture tokens"),
@@ -75,7 +75,7 @@ const RECT_LOOKUP_ALLOW: [(&str, usize, &str); 8] = [
     ("layer-ui-app/src/brush_settings.rs", 1, "audit 7: rect lookups use the scroll-aware rect_of"),
     ("layer-ui-app/src/calibration.rs", 1, "audit 7: rect lookups use the scroll-aware rect_of"),
     ("layer-ui-app/src/header.rs", 1, "audit 7: rect lookups use the scroll-aware rect_of"),
-    ("layer-ui-app/src/host.rs", 2, "audit 7: rect lookups use the scroll-aware rect_of"),
+    ("layer-ui-app/src/host.rs", 1, "audit 7: rect lookups use the scroll-aware rect_of"),
     ("layer-ui-app/src/overlays.rs", 3, "audit 7: rect lookups use the scroll-aware rect_of"),
     ("layer-ui-app/src/workspace.rs", 2, "audit 7: rect lookups use the scroll-aware rect_of"),
 ];
@@ -493,7 +493,7 @@ const CIRCLE_SHAPE_ALLOW: [(&str, usize, &str); 7] = [
     ("ctk/src/paint.rs", 2, "circle_hit and Element::circle/pill opt-in"),
     ("ctk/src/widget/button.rs", 2, "Button::circle opt-in and IconButton circle clamping"),
     ("layer-ui-kit/src/color_shaders.rs", 1, "circular HDR swatch shader dispatch"),
-    ("layer-ui-kit/src/components/bubble.rs", 15, "tool bubbles intentional circle motif"),
+    ("layer-ui-kit/src/components/bubble.rs", 14, "tool bubbles intentional circle motif"),
     ("layer-ui-kit/src/components/charts.rs", 10, "circular swatches, color wheel markers, proof dial, dab preview"),
     ("layer-ui-kit/src/theme.rs", 3, "intentional circle/pill classes: CircleIcon, Chip, and the window outline on the desktop's circular window corner"),
 ];
@@ -936,4 +936,39 @@ fn g25_row_drags_find_their_targets_and_open_them_through_ctk() {
     assert_eq!(cached_hit_rects("ctx: &mut PanelContentContext<'_>, rect: Rect, cell: PaletteCell<'_>, rows: &[Rect],"), 0);
     assert_eq!(unscrolled_lookup("let (routed, _) = ctx.hits().hit_path(pos, &[]).find(|(routed, _)| {"), 1);
     assert_eq!(unscrolled_lookup("ctx.hits.hit_path(event.pos, ctx.scroll_offsets).find(|(r, _)| r.owner == *source)"), 0);
+}
+
+fn direct_drawer_open_assignment(line: &str) -> usize {
+    let code = line.split("//").next().unwrap_or(line).trim();
+    if let Some((_, rhs)) = code.split_once(".drawer =") {
+        let rhs = rhs.trim();
+        let closes = rhs == "None;" || rhs == "None," || rhs == "None";
+        return usize::from(!closes);
+    }
+    0
+}
+
+#[test]
+fn g26_drawers_open_through_open_drawer() {
+    let mut found = scan_in(&["layer-ui"], direct_drawer_open_assignment);
+    found.remove("layer-ui/src/new_drawing_dialog.rs");
+    assert_allowed(
+        "G26 open content drawers only through UiSession::open_drawer so the opener surface is always recorded",
+        found,
+        &[("layer-ui/src/surfaces.rs", 1, "UiSession::open_drawer")],
+    );
+    for planted in [
+        "self.state.customization.drawer = Some(drawer);",
+        "self.drawer = (!close).then_some(drawer);",
+        "self.state.customization.drawer = if open { None } else { Some(d) };",
+    ] {
+        assert_eq!(direct_drawer_open_assignment(planted), 1, "{planted}");
+    }
+    for allowed in [
+        "self.state.customization.drawer = None;",
+        "self.drawer = None;",
+        "if self.state.customization.drawer.is_some() {}",
+    ] {
+        assert_eq!(direct_drawer_open_assignment(allowed), 0, "{allowed}");
+    }
 }

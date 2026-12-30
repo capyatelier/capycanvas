@@ -251,6 +251,10 @@ impl DockLayout {
         Ok(())
     }
 
+    pub fn column_edge(&self, column: u32) -> Option<Edge> {
+        self.bands.iter().find(|b| b.root.find(column).is_some()).map(|b| b.edge)
+    }
+
     pub fn column_stack(&self, column: u32) -> ColumnStack {
         self.column_stacks
             .iter()

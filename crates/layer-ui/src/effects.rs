@@ -2131,11 +2131,12 @@ impl<R: CanvasRenderer> UiSession<R> {
             if std::mem::take(&mut self.state.phone.hidden) {
                 extra |= regions::COMMANDS;
             }
-            self.state.customization.drawer = Some(ContentDrawer::for_control_in(
+            let drawer = ContentDrawer::for_control_in(
                 ToolbarControl::Panel { panel: Panel::Properties },
                 DrawerAnchor::Phone { anchor: PhoneDrawerAnchor::Sheet },
                 false,
-            )?);
+            )?;
+            self.open_drawer(drawer);
             return Ok(regions::CUSTOMIZATION | extra);
         }
         self.try_mutate_session(|m| m.workspace.layout.reveal_after(Panel::Properties, Panel::Adjustments))?;

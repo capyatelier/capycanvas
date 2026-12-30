@@ -80,6 +80,33 @@ pub(crate) struct Bubbles {
 impl Bubbles {
     pub(super) fn moving(&self)->bool {self.drag.is_some()||self.pending_drag.is_some()}
     pub(super) fn chrome_in_motion(&self)->bool {self.moving()||self.desk.moving()||self.ring.is_some()||self.wheel.is_some()}
+    pub(crate) fn open_chooser(&self) -> Option<u32> { self.chooser.map(|c| c.id) }
+    pub(crate) fn open_pill(&self) -> Option<u32> { self.pill }
+    pub(crate) fn open_card(&self) -> Option<u32> { self.card }
+    pub(crate) fn close_surface_part(&mut self, bubble: u32, part: crate::BubbleSurfacePart) -> bool {
+        match part {
+            crate::BubbleSurfacePart::Chooser => {
+                if self.chooser.is_some_and(|c| c.id == bubble) {
+                    self.chooser = None;
+                    return true;
+                }
+            }
+            crate::BubbleSurfacePart::Pill => {
+                if self.pill == Some(bubble) {
+                    self.pill = None;
+                    return true;
+                }
+            }
+            crate::BubbleSurfacePart::Card => {
+                if self.card == Some(bubble) {
+                    self.card = None;
+                    self.properties = false;
+                    return true;
+                }
+            }
+        }
+        false
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -243,10 +270,14 @@ impl<R: CanvasRenderer> UiSession<R> {
     }
 
     pub fn can_take_bubble(&mut self, grab: BubbleGrab, position: [f32; 2], viewport: [f32; 2]) -> bool {
+        self.can_take_bubble_over(grab, position, viewport, DropSurface::Canvas)
+    }
+
+    pub(crate) fn can_take_bubble_over(&mut self, grab: BubbleGrab, position: [f32; 2], viewport: [f32; 2], drop_under: DropSurface) -> bool {
         if self.phone_layout().is_some() { return false; }
         valid_viewport(viewport).is_ok() && position.into_iter().all(f32::is_finite)
             && self.bubble_canvas(viewport).contains(position[0], position[1])
-            && self.grab_source(grab, viewport).is_ok_and(|(_, bounds)| !self.bubble_homing(viewport, position, bounds))
+            && self.grab_source(grab, viewport).is_ok_and(|(_, bounds)| !self.bubble_homing(position, bounds, drop_under))
     }
 
     fn bubble_viewport(&self) -> [f32; 2] {
@@ -299,10 +330,6 @@ impl<R: CanvasRenderer> UiSession<R> {
 
     fn bubble_canvas(&mut self, viewport: [f32; 2]) -> Bounds {
         if self.interaction.hidden { self.state.workspace.layout.free_area(viewport) } else { self.layout(viewport).work_area }
-    }
-
-    fn bubble_center(&self, bubble: &ToolBubble) -> [f32; 2] {
-        self.bubble_state.desk.center(bubble.id).unwrap_or_else(|| bubble.center(self.bubble_viewport()))
     }
 
     fn sync_bubbles(&mut self) {
@@ -771,44 +798,6 @@ impl<R: CanvasRenderer> UiSession<R> {
         }
     }
 
-    fn fold_cards(&mut self) {
-        let folds = self.bubble_state.card.and_then(|id| self.state.workspace.layout.bubbles.get(id)).is_some_and(|b| b.options.fold);
-        if folds {
-            self.bubble_state.card = None;
-            self.bubble_state.properties = false;
-        }
-    }
-
-    fn contains_open_part(&self, id: u32, point: [f32; 2]) -> bool {
-        let Some(bubble) = self.state.workspace.layout.bubbles.get(id) else { return false };
-        let view = self.bubble_view(bubble);
-        let center = self.bubble_center(bubble);
-        view.hit([point[0] - center[0], point[1] - center[1]]).is_some()
-    }
-
-    pub(crate) fn dismiss_bubble_parts(&mut self, position: [f32; 2]) -> bool {
-        let state = &self.bubble_state;
-        let open: Vec<_> = [state.chooser.map(|c| c.id), state.pill, state.card].into_iter().flatten().collect();
-        let mut changed = false;
-        for id in open {
-            if self.contains_open_part(id, position) {
-                continue;
-            }
-            let before = (self.bubble_state.chooser, self.bubble_state.pill, self.bubble_state.card);
-            if self.bubble_state.chooser.is_some_and(|c| c.id == id) {
-                self.bubble_state.chooser = None;
-            }
-            if self.bubble_state.pill == Some(id) {
-                self.bubble_state.pill = None;
-            }
-            if self.bubble_state.card == Some(id) {
-                self.fold_cards();
-            }
-            changed |= before != (self.bubble_state.chooser, self.bubble_state.pill, self.bubble_state.card);
-        }
-        changed
-    }
-
     pub(crate) fn bubble_stroke(&mut self, phase: PenPhase, surface: [f32; 2]) {
         if self.state.workspace.layout.bubbles.bubbles.is_empty() {
             return;
@@ -817,14 +806,10 @@ impl<R: CanvasRenderer> UiSession<R> {
         let point = surface.map(|v| v / scale);
         match phase {
             PenPhase::Down => {
-                let before = (self.bubble_state.chooser, self.bubble_state.pill, self.bubble_state.card);
-                self.bubble_state.chooser = None;
-                self.bubble_state.pill = None;
-                self.fold_cards();
                 self.bubble_state.stroke = true;
                 let cleared = self.bubble_state.desk.fade(None);
                 let faded = self.bubble_state.desk.fade(Some(point));
-                self.bubble_state.dirty |= cleared || faded || before != (self.bubble_state.chooser, self.bubble_state.pill, self.bubble_state.card);
+                self.bubble_state.dirty |= cleared || faded;
             }
             PenPhase::Move => {
                 self.bubble_state.dirty |= self.bubble_state.desk.fade(Some(point));
@@ -842,7 +827,7 @@ impl<R: CanvasRenderer> UiSession<R> {
 
     pub(crate) fn bubble_action(&mut self, action: BubbleAction) -> GateResult<UiChange> {
         match action {
-            BubbleAction::Drag { grab, phase, position, viewport, velocity } => self.drag_bubble(grab, phase, position, viewport, velocity),
+            BubbleAction::Drag { grab, phase, position, viewport, velocity, drop_under } => self.drag_bubble(grab, phase, position, viewport, velocity, drop_under),
             BubbleAction::Tap { id, position } => self.tap_bubble(id, position),
             BubbleAction::Ring { id, phase, position } => Ok(self.bubble_ring(id, phase, position)?),
             BubbleAction::Wheel { id, phase, part, position, pointer } => Ok(self.bubble_color(id, phase, Some(part), position, pointer)?),
@@ -1347,21 +1332,8 @@ impl<R: CanvasRenderer> UiSession<R> {
         Ok(ContextMenu { title: self.localization().text(MessageId::WORKSPACE_BUBBLE_PALETTE).to_string(), sections: vec![rows] })
     }
 
-    fn bubble_home(&mut self, viewport: [f32; 2], point: [f32; 2]) -> bool {
-        let hidden = self.interaction.hidden;
-        let header = self.state.workspace.layout.header_presentation.height.max(HEADER_HEIGHT);
-        (!hidden && point[1] < header)
-            || self.interaction.facts.content_drawer.is_some_and(|b|b.contains(point[0],point[1]))
-            || self.interaction.facts.drawer_connection.is_some_and(|b|b.contains(point[0],point[1]))
-            || self.interaction.facts.expanded_panel.is_some_and(|p|p.bounds.contains(point[0],point[1]))
-            || self.state.customization.column_drawer_bounds.iter().any(|m|m.bounds.contains(point[0],point[1]))
-            || self.layout(viewport).groups.iter().any(|g| {
-                (!hidden || g.floating || self.state.workspace.layout.shows_in_zen(g.id)) && g.bounds.contains(point[0], point[1])
-            })
-    }
-
-    fn bubble_homing(&mut self, viewport: [f32; 2], point: [f32; 2], source: Option<Bounds>) -> bool {
-        self.bubble_home(viewport, point) || source.is_some_and(|s| near(s, point, crate::layout::WORKSPACE_PROXIMITY))
+    fn bubble_homing(&self, point: [f32; 2], source: Option<Bounds>, drop_under: DropSurface) -> bool {
+        drop_under == DropSurface::Chrome || source.is_some_and(|s| near(s, point, crate::layout::WORKSPACE_PROXIMITY))
     }
 
     fn grab_source(&self, grab: BubbleGrab, viewport: [f32; 2]) -> Result<(BubbleSource, Option<Bounds>), String> {
@@ -1423,7 +1395,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         Ok(false)
     }
 
-    pub(crate) fn drag_bubble(&mut self, grab: BubbleGrab, phase: ContactPhase, position: [f32; 2], viewport: [f32; 2], velocity: Option<[f32; 2]>) -> GateResult<UiChange> {
+    pub(crate) fn drag_bubble(&mut self, grab: BubbleGrab, phase: ContactPhase, position: [f32; 2], viewport: [f32; 2], velocity: Option<[f32; 2]>, drop_under: DropSurface) -> GateResult<UiChange> {
         use super::quick_menu_session::{QuickMenuDragOutcome, QuickMenuDropSource};
         valid_viewport(viewport)?;
         if !position.into_iter().all(f32::is_finite) {
@@ -1438,24 +1410,24 @@ impl<R: CanvasRenderer> UiSession<R> {
         if phase == ContactPhase::Down {
             if let BubbleGrab::Rim { id } = grab && self.bubble_state.wheel.is_some_and(|wheel| wheel.id == id) {
                 let restored = self.cancel_bubble_wheel()?.unwrap_or_default();
-                return Ok(restored.merged(self.drag_bubble(grab, phase, position, viewport, None)?));
+                return Ok(restored.merged(self.drag_bubble(grab, phase, position, viewport, None, drop_under)?));
             }
             if self.bubble_state.moving() || self.workspace_drag.is_some() {
                 return Err("Another item is already moving".into());
             }
             let over_qm = match qm_source {
-                Some(source) => self.step_quick_menu_drag(source, phase, position, viewport, true, |_| Ok(()))? == QuickMenuDragOutcome::OverMenu,
+                Some(source) => self.step_quick_menu_drag(source, phase, position, viewport, true, drop_under, |_| Ok(()))? == QuickMenuDragOutcome::OverMenu,
                 None => false,
             };
             if !matches!(grab, BubbleGrab::Bubble { .. } | BubbleGrab::Rim { .. })
-                && (over_qm || !self.can_take_bubble(grab, position, viewport))
+                && (over_qm || !self.can_take_bubble_over(grab, position, viewport, drop_under))
             {
                 self.grab_source(grab, viewport)?;
                 self.bubble_state.pending_drag = Some(grab);
                 let regions = if self.state.customization.quick_menu_drag.is_some() { regions::CUSTOMIZATION } else { 0 };
                 return Ok(self.changed(regions, false));
             }
-            return self.lift_bubble(grab, position, viewport);
+            return self.lift_bubble(grab, position, viewport, drop_under);
         }
         if phase == ContactPhase::Cancel {
             let had_pre_drag = self.quick_menu.pre_drag_tab.is_some();
@@ -1477,7 +1449,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         }
         let mut change = UiChange::default();
         let qm_outcome = match qm_source {
-            Some(source) => self.step_quick_menu_drag(source, phase, position, viewport, true, |s| {
+            Some(source) => self.step_quick_menu_drag(source, phase, position, viewport, true, drop_under, |s| {
                 s.cancel_active_bubble_drag()?;
                 Ok(())
             })?,
@@ -1497,9 +1469,9 @@ impl<R: CanvasRenderer> UiSession<R> {
             change = change.merged(self.changed(regions::CUSTOMIZATION, false));
         }
         if let Some(pending) = self.bubble_state.pending_drag {
-            if !over_qm && matches!(phase, ContactPhase::Move | ContactPhase::Up) && self.can_take_bubble(pending, position, viewport) {
+            if !over_qm && matches!(phase, ContactPhase::Move | ContactPhase::Up) && self.can_take_bubble_over(pending, position, viewport, drop_under) {
                 self.bubble_state.pending_drag = None;
-                change = change.merged(self.lift_bubble(pending, position, viewport)?);
+                change = change.merged(self.lift_bubble(pending, position, viewport, drop_under)?);
             } else {
                 if phase == ContactPhase::Up {
                     self.bubble_state.pending_drag = None;
@@ -1521,7 +1493,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         match phase {
             ContactPhase::Move if present => {
                 self.bubble_state.desk.drag(center);
-                let homing = !over_qm && self.bubble_homing(viewport, position, drag.source);
+                let homing = !over_qm && self.bubble_homing(position, drag.source, drop_under);
                 self.bubble_state.desk.home(homing);
                 return Ok(change);
             }
@@ -1529,7 +1501,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                 self.bubble_state.drag = None;
                 self.bubble_state.drag_desk = None;
                 self.bubble_state.desk.home(false);
-                if exiting || self.bubble_homing(viewport, position, drag.source)
+                if exiting || self.bubble_homing(position, drag.source, drop_under)
                     || drag.pulled && !self.bubble_canvas(viewport).contains(position[0],position[1]) {
                     let source = self.bubble(drag.id)?.source;
                     let before = self.workspace_history.gesture_start().cloned();
@@ -1584,7 +1556,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         }
     }
 
-    fn lift_bubble(&mut self, grab: BubbleGrab, position: [f32; 2], viewport: [f32; 2]) -> GateResult<UiChange> {
+    fn lift_bubble(&mut self, grab: BubbleGrab, position: [f32; 2], viewport: [f32; 2], drop_under: DropSurface) -> GateResult<UiChange> {
         if self.bubble_state.drag.is_some() || self.workspace_drag.is_some() {
             return Err("Another item is already moving".into());
         }
@@ -1624,10 +1596,6 @@ impl<R: CanvasRenderer> UiSession<R> {
         };
         let pulled = !matches!(grab, BubbleGrab::Bubble { .. } | BubbleGrab::Rim { .. });
         let mut closes = pulled && self.state.customization.drawer.take().is_some();
-        if closes {
-            self.interaction.facts.content_drawer = None;
-            self.interaction.facts.drawer_connection = None;
-        }
         if let BubbleGrab::Tile { panel, .. } = grab {
             self.state.customization.column_drawers.retain(|drawer| {
                 let source = drawer.panels().any(|p| p == panel);
@@ -1648,7 +1616,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             self.bubble_state.desk.catch_up();
         }
         self.bubble_state.desk.drag(center);
-        let homing = self.bubble_homing(viewport, position, bounds);
+        let homing = self.bubble_homing(position, bounds, drop_under);
         self.bubble_state.desk.home(homing);
         Ok(self.changed(regions::BUBBLES | if closes { regions::CUSTOMIZATION } else { 0 }, false))
     }

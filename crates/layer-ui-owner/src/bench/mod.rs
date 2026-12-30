@@ -560,7 +560,7 @@ impl BenchRunner {
         for release in prepared.pacer.release(now) {
             for batch in prepared.releases.pop_front().unwrap_or_default() {
                 self.stamps.push((send.len(), prepared.released.len()));
-                send.push(OwnerMsg::Contact { batch, info: Arc::clone(&pen.info) });
+                send.push(OwnerMsg::Contact { batch, info: Arc::clone(&pen.info), dismiss_surfaces: Arc::from([]) });
             }
             prepared.released.push(release);
         }

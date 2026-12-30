@@ -8,7 +8,7 @@ use ctk_scene::Rect;
 use layer_ui::{
     BUBBLE_GLIDE_DECELERATION, BUBBLE_GLIDE_MAX_SPEED, BUBBLE_GLIDE_REBOUND, BUBBLE_GLIDE_STOP_SPEED, Bounds,
     BubbleAdjustment, BubbleGrab, BubbleHit, BubbleKind, BubblePlacement, BubblePresentation, ContactPhase,
-    FADED_BUBBLE, pinched_size,
+    DropSurface, FADED_BUBBLE, pinched_size,
 };
 
 use super::motion::BubbleMotions;
@@ -16,7 +16,7 @@ use super::{BubbleA11y, BubbleMotionFrame, BubblePart, BubbleVisualState, bubble
 
 pub trait BubbleBinding: Sized {
     fn tap(id: u32, local: [f32; 2]) -> Self;
-    fn drag(grab: BubbleGrab, phase: ContactPhase, position: [f32; 2], viewport: [f32; 2], velocity: Option<[f32; 2]>) -> Self;
+    fn drag(grab: BubbleGrab, phase: ContactPhase, position: [f32; 2], viewport: [f32; 2], velocity: Option<[f32; 2]>, drop_under: DropSurface) -> Self;
     fn adjust(id: u32, part: BubbleAdjustment, phase: ContactPhase, local: [f32; 2]) -> Self;
     fn reset(id: u32, hit: BubbleHit, local: [f32; 2]) -> Option<Self>;
     fn resize(id: u32, scale: f32) -> Self;
@@ -56,6 +56,12 @@ pub enum BubbleFeedback { #[default] None, Grabbing, Palettes(u32) }
 
 pub struct BubbleDown<'a> { pub part: BubblePart, pub face: Rect, pub presented: &'a BubblePresentation }
 
+pub struct BubbleDropHooks<'a, D, N> {
+    pub placements: &'a [BubblePlacement],
+    pub drop_at: D,
+    pub next_action_seq: N,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct BubbleInteraction {
     contact: Option<DirectDrag<BubblePress>>,
@@ -89,7 +95,7 @@ impl BubbleInteraction {
         let (center, scale) = super::bubble_pose(down.face, down.presented);
         let tap = (hit.adjusts() && hit.reset_action(down.part.id(), local(pos, center, scale)).is_some())
             .then_some(ctk::TapBinding::CONTROL);
-        ctk::LeafOffers { gestures, tap }
+        ctk::LeafOffers { gestures, tap, drag_keeps: None }
     }
 
     pub fn has_active_interaction(&self) -> bool { self.contact.as_ref().is_some_and(DirectDrag::is_held) }
@@ -115,10 +121,11 @@ impl BubbleInteraction {
     pub fn cancel_pull_intent<I: BubbleBinding>(&mut self, position: [f32; 2], viewport: [f32; 2]) -> Option<I> {
         let Some(Contact::Pull { grab, pull }) = self.contact.as_ref().map(|d| d.payload.contact) else { return None };
         self.cancel_pull();
-        pull.is_pulled().then(|| I::drag(grab, ContactPhase::Cancel, position, viewport, None))
+        pull.is_pulled().then(|| I::drag(grab, ContactPhase::Cancel, position, viewport, None, DropSurface::Canvas))
     }
     pub fn track_pull<I: BubbleBinding>(
-        &mut self, event: &PointerEvent, live: &[BubblePresentation], placements: &[BubblePlacement], next_action_seq: impl FnOnce() -> u64,
+        &mut self, event: &PointerEvent, live: &[BubblePresentation], placements: &[BubblePlacement],
+        drop_at: impl Fn([f32; 2], Option<u32>) -> DropSurface, next_action_seq: impl FnOnce() -> u64,
     ) -> (PullStep, Update<I>) {
         self.now_ns = event.now_ns;
         let Some(mut drag) = self.contact.take().filter(|d| matches!(d.payload.contact, Contact::Pull { .. })) else { return (PullStep::Cancelled, Update::consumed()) };
@@ -128,7 +135,10 @@ impl BubbleInteraction {
         let homing = self.is_homing(id, event.pos, placements);
         let step = drag.track_pull(&mut pull, event, &spec, self.reduced || homing, next_action_seq);
         drag.payload.contact = Contact::Pull { grab, pull };
-        let action = |phase, velocity| I::drag(grab, phase, event.pos, event.viewport, velocity);
+        let action = |phase, velocity| {
+            let under = if phase == ContactPhase::Cancel { DropSurface::Canvas } else { drop_at(event.pos, id) };
+            I::drag(grab, phase, event.pos, event.viewport, velocity, under)
+        };
         match step {
             PullDragStep::Pending => { self.contact = Some(drag); (PullStep::Pending, Update::consumed()) }
             PullDragStep::Pulled => {
@@ -242,9 +252,19 @@ impl BubbleInteraction {
         }
     }
 
-    pub fn contact_gesture<I: BubbleBinding, T, K>(&mut self, gesture: &ContactGesture<'_, T, K>, down: BubbleDown<'_>,
-        placements: &[BubblePlacement], viewport: [f32; 2], history: impl FnOnce(u8) -> Option<I>, next_action_seq: impl FnOnce() -> u64,
-    ) -> Update<I> {
+    pub fn contact_gesture<I: BubbleBinding, T, K, D, N>(
+        &mut self,
+        gesture: &ContactGesture<'_, T, K>,
+        down: BubbleDown<'_>,
+        viewport: [f32; 2],
+        history: impl FnOnce(u8) -> Option<I>,
+        hooks: BubbleDropHooks<'_, D, N>,
+    ) -> Update<I>
+    where
+        D: Fn([f32; 2], Option<u32>) -> DropSurface,
+        N: FnOnce() -> u64,
+    {
+        let BubbleDropHooks { placements, drop_at, next_action_seq } = hooks;
         use ContactPhase as C;
         let id = down.part.id();
         match (gesture.intent, gesture.phase) {
@@ -262,7 +282,7 @@ impl BubbleInteraction {
             self.glides.retain(|key| *key != Some(id));
             let press = BubblePress { id: Some(id), center, scale, contact: Contact::Pair { spread: pair_spread(pair.origins), pinch } };
             self.contact = Some(DirectDrag::start(press, origin, center, None, gesture.device_ns, gesture.now_ns));
-            update = Update::intent(I::drag(BubbleGrab::Bubble { id }, C::Down, origin, viewport, None)).with_rebuild();
+            update = Update::intent(I::drag(BubbleGrab::Bubble { id }, C::Down, origin, viewport, None, drop_at(origin, Some(id)))).with_rebuild();
         }
         let Some(drag) = self.contact.as_mut().filter(|d| d.payload.id == Some(id) && d.is_held() && d.payload.contact.moves_bubble()) else { return update };
         let point = if let Some(pair) = gesture.pair {
@@ -274,7 +294,7 @@ impl BubbleInteraction {
         match gesture.phase {
             PointerPhase::Move => {
                 drag.move_to(point, &spec, gesture.device_ns, gesture.now_ns);
-                update.with_intent(I::drag(BubbleGrab::Bubble { id }, C::Move, point, viewport, None)).with_rebuild()
+                update.with_intent(I::drag(BubbleGrab::Bubble { id }, C::Move, point, viewport, None, drop_at(point, Some(id)))).with_rebuild()
             }
             PointerPhase::Up => {
                 let resize = drag.payload.contact.pinch().and_then(|(start, target)| {
@@ -284,21 +304,34 @@ impl BubbleInteraction {
                 let floor = next_action_seq() + 1 + u64::from(resize.is_some());
                 if let Some((diameter, _)) = resize { self.released_pinch = Some((id, diameter, floor)); }
                 let velocity = self.release_contact(point, &spec, gesture.device_ns, gesture.now_ns, placements, floor);
-                let update = update.with_intent(I::drag(BubbleGrab::Bubble { id }, C::Up, point, viewport, Some(velocity))).with_rebuild();
+                let update = update.with_intent(I::drag(BubbleGrab::Bubble { id }, C::Up, point, viewport, Some(velocity), drop_at(point, Some(id)))).with_rebuild();
                 if let Some((_, scale)) = resize { update.with_intent(I::resize(id, scale)) } else { update }
             }
-            _ => { self.contact = None; update.with_intent(I::drag(BubbleGrab::Bubble { id }, C::Cancel, point, viewport, None)).with_rebuild() }
+            _ => { self.contact = None; update.with_intent(I::drag(BubbleGrab::Bubble { id }, C::Cancel, point, viewport, None, DropSurface::Canvas)).with_rebuild() }
         }
     }
 
-    pub fn handle_pointer<I: BubbleBinding>(&mut self, event: &PointerEvent, down: Option<BubbleDown<'_>>, live: &[BubblePresentation],
-        placements: &[BubblePlacement], next_action_seq: impl FnOnce() -> u64, feedback: &mut BubbleFeedback,
-    ) -> Update<I> {
+    pub fn handle_pointer<I: BubbleBinding, D, N>(
+        &mut self,
+        event: &PointerEvent,
+        down: Option<BubbleDown<'_>>,
+        live: &[BubblePresentation],
+        hooks: BubbleDropHooks<'_, D, N>,
+        feedback: &mut BubbleFeedback,
+    ) -> Update<I>
+    where
+        D: Fn([f32; 2], Option<u32>) -> DropSurface,
+        N: FnOnce() -> u64,
+    {
+        let BubbleDropHooks { placements, drop_at, next_action_seq } = hooks;
         use ContactPhase as C;
         self.now_ns = event.now_ns;
         let pos = event.pos;
         if event.phase == PointerPhase::Down {
             let Some(BubbleDown { part, face, presented }) = down else { return Update::ignored(); };
+            if matches!(part, BubblePart::SurfaceBody { .. }) {
+                return Update::consumed();
+            }
             let (id, hit) = (part.id(), part.hit());
             self.glides.retain(|key| *key != Some(id));
             let (center, scale) = super::bubble_pose(face, presented);
@@ -339,7 +372,9 @@ impl BubbleInteraction {
                         drag.move_to(pos, &spec, event.device_ns, event.now_ns);
                         *feedback = BubbleFeedback::Grabbing;
                         let grab = BubbleGrab::Bubble { id };
-                        return Update::intent(I::drag(grab, C::Down, origin, event.viewport, None)).with_intent(I::drag(grab, C::Move, pos, event.viewport, None)).with_rebuild();
+                        return Update::intent(I::drag(grab, C::Down, origin, event.viewport, None, drop_at(origin, Some(id))))
+                            .with_intent(I::drag(grab, C::Move, pos, event.viewport, None, drop_at(pos, Some(id))))
+                            .with_rebuild();
                     }
                     _ => {
                         let position = local(pos, press.center, press.scale);
@@ -355,7 +390,7 @@ impl BubbleInteraction {
                     drag.payload.contact = Contact::Rim;
                     drag.begin_drag([pos[0] - away[0] / len * radius, pos[1] - away[1] / len * radius], pos, pos, &spec, event.device_ns, event.now_ns);
                     *feedback = BubbleFeedback::Grabbing;
-                    return Update::intent(I::drag(BubbleGrab::Rim { id }, C::Down, pos, event.viewport, None)).with_rebuild().veto_tap();
+                    return Update::intent(I::drag(BubbleGrab::Rim { id }, C::Down, pos, event.viewport, None, drop_at(pos, Some(id)))).with_rebuild().veto_tap();
                 }
                 if phase == C::Move {
                     return Update::intent(I::adjust(id, adjust, C::Move, position));
@@ -371,12 +406,12 @@ impl BubbleInteraction {
             Contact::Drag | Contact::Rim => {
                 let grab = if matches!(press.contact, Contact::Rim) { BubbleGrab::Rim { id } } else { BubbleGrab::Bubble { id } };
                 match phase {
-                    C::Move => { drag.move_to(pos, &spec, event.device_ns, event.now_ns); return Update::intent(I::drag(grab, C::Move, pos, event.viewport, None)).with_rebuild(); }
+                    C::Move => { drag.move_to(pos, &spec, event.device_ns, event.now_ns); return Update::intent(I::drag(grab, C::Move, pos, event.viewport, None, drop_at(pos, Some(id)))).with_rebuild(); }
                     C::Up => {
                         let velocity = self.release_contact(pos, &spec, event.device_ns, event.now_ns, placements, next_action_seq());
-                        return Update::intent(I::drag(grab, C::Up, pos, event.viewport, Some(velocity))).with_release().with_rebuild();
+                        return Update::intent(I::drag(grab, C::Up, pos, event.viewport, Some(velocity), drop_at(pos, Some(id)))).with_release().with_rebuild();
                     }
-                    _ => Update::intent(I::drag(grab, phase, pos, event.viewport, None)).with_rebuild(),
+                    _ => Update::intent(I::drag(grab, phase, pos, event.viewport, None, DropSurface::Canvas)).with_rebuild(),
                 }
             }
             Contact::Button(part) => match (phase, part) {

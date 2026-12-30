@@ -145,8 +145,18 @@ impl PanelModule for ToolSetPanel {
                 }
                 let hit = drop_at(self.panel, ctx, &press.drag, event);
                 let (live, placements) = ctx.snapshot.map_or((&[][..], &[][..]), |s| (&s.bubbles[..], &s.bubble_placements[..]));
+                let live_layout = ctx.live_layout;
+                let scroll_offsets = ctx.scroll_offsets;
+                let drop_at = |pos, lifted| {
+                    crate::bubbles::drop_surface_for_bubble(live_layout, scroll_offsets, Some(event.source), pos, lifted)
+                };
                 let next_action_seq = || { *ctx.next_action_seq += 1; *ctx.next_action_seq - 1 };
-                let (step, mut update) = press.drag.step(event, hit, false, RowPull { bubbles: ctx.bubbles, live, placements, next_action_seq });
+                let (step, mut update) = press.drag.step(
+                    event,
+                    hit,
+                    false,
+                    RowPull { bubbles: ctx.bubbles, live, placements, drop_at, next_action_seq },
+                );
                 if matches!(step, RowStep::Pulled | RowStep::Ended) { update.merge(scroll.cancel_drag()); }
                 if step.is_over() {
                     let press = self.press.take().unwrap();

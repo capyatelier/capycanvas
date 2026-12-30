@@ -1184,6 +1184,8 @@ pub enum BubbleAction {
         viewport: [f32; 2],
         #[serde(default, skip_serializing_if = "Option::is_none")]
         velocity: Option<[f32; 2]>,
+        #[serde(default)]
+        drop_under: crate::DropSurface,
     },
     Tap { id: u32, position: [f32; 2] },
     Ring { id: u32, phase: ContactPhase, position: [f32; 2] },

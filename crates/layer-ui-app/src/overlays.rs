@@ -1513,7 +1513,7 @@ mod tests {
         let up_inside = host.dispatch_pointer(PointerEvent::mouse(MouseButton::Primary, PointerPhase::Up, pt, [1400.0, 900.0], 5_000));
         assert!(up_inside.ops.iter().any(|op| matches!(
             op,
-            AppOutputOp::Action(SessionCommand::Ui(UiAction::Notice { id: 42, accept: true, action: Some(NoticeActionId::NewPaintLayer) }))
+            AppOutputOp::Action(SessionCommand::Ui { action: UiAction::Notice { id: 42, accept: true, action: Some(NoticeActionId::NewPaintLayer) }, .. })
         )));
     }
 
@@ -1900,7 +1900,7 @@ mod tests {
         assert!(up_outside.ops.is_empty());
         let _ = host.dispatch_pointer(PointerEvent::mouse(MouseButton::Primary, PointerPhase::Down, pt, [1400.0, 900.0], BAR_READY_NS + 4_000));
         let up_inside = host.dispatch_pointer(PointerEvent::mouse(MouseButton::Primary, PointerPhase::Up, pt, [1400.0, 900.0], BAR_READY_NS + 5_000));
-        assert!(up_inside.ops.iter().any(|op| matches!(op, AppOutputOp::Action(SessionCommand::Ui(UiAction::Control { .. })))));
+        assert!(up_inside.ops.iter().any(|op| matches!(op, AppOutputOp::Action(SessionCommand::Ui { action: UiAction::Control { .. }, .. }))));
     }
 
     #[test]

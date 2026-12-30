@@ -72,6 +72,8 @@ pub use session_brush_library::import_capacity_error;
 mod session_edit_last_stroke;
 #[path = "zen_peek.rs"]
 mod zen_peek;
+#[path = "surfaces.rs"]
+pub(crate) mod surfaces;
 #[path = "edge_contacts.rs"]
 mod edge_contacts;
 #[path = "canvas_hits.rs"]
@@ -543,6 +545,8 @@ pub struct UiSession<R: CanvasRenderer> {
     tool_origin: Option<(DrawerAnchor, tool_slots::ToolControlGroup)>,
     pending_tool_drawer: Option<(DrawerAnchor, DrawerAnchor, ToolVariant)>,
     quick_menu: QuickMenuRuntime,
+    surfaces: surfaces::SurfaceRegistry,
+    active_press_surface: Option<SurfaceId>,
     files: document_files::DocumentFiles,
 }
 
@@ -897,6 +901,8 @@ impl<R: CanvasRenderer> UiSession<R> {
             pending_tool_drawer: None,
             tool_origin: None,
             quick_menu: QuickMenuRuntime::default(),
+            surfaces: surfaces::SurfaceRegistry::default(),
+            active_press_surface: None,
             files: document_files::DocumentFiles::default(),
             state: Box::new(UiState {
                 tile_actions: ActionTileState::default(),
@@ -1004,6 +1010,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         session.update_toolbar_context();
         let _ = session.update_settings_bar();
         session.sync_phone_bound_sliders();
+        session.sync_surfaces();
         session.engine.set_canvas_transition(layer_render::CanvasFade::WAITING_NAVIGATOR);
         session.engine.flush_canvas_transition();
         Ok(session)
@@ -1500,9 +1507,12 @@ impl<R: CanvasRenderer> UiSession<R> {
     /// Small event/reply boundary shared by native and Wasm hosts. Pen samples
     /// are only queued when `paint` is true, without serializing UiState.
     pub fn input(&mut self, input: UiInput) -> Result<InputReply, String> {
-        self.input_inner(input, TouchCancelReason::Rollback)
+        self.input_inner(input, TouchCancelReason::Rollback, &[])
     }
-    pub(super) fn input_inner(&mut self, input: UiInput, cancel_reason: TouchCancelReason) -> Result<InputReply, String> {
+    pub fn input_with_dismiss(&mut self, input: UiInput, dismiss_surfaces: &[SurfaceId]) -> Result<InputReply, String> {
+        self.input_inner(input, TouchCancelReason::Rollback, dismiss_surfaces)
+    }
+    pub(super) fn input_inner(&mut self, input: UiInput, cancel_reason: TouchCancelReason, dismiss_surfaces: &[SurfaceId]) -> Result<InputReply, String> {
         self.storage_activity.touch();
         self.release_switch_contacts();
         if matches!(input, UiInput::Pointer { phase: ContactPhase::Down, .. }) {
@@ -1527,7 +1537,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         let held = touch_time.map_or(Ok(UiChange::default()), |time_ns| self.advance_due_touch(time_ns))?;
         let mut reply = match self.hold_switch_input(&input, cancel_reason) {
             Some(reply) => reply,
-            None => self.route_input(input, cancel_reason)?,
+            None => self.route_input(input, cancel_reason, dismiss_surfaces)?,
         };
         reply.change = held.merged(reply.change);
         let flushed = self.flush_quiet_refresh();
@@ -1545,7 +1555,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             ..reply
         })
     }
-    fn route_input(&mut self, mut input: UiInput, cancel_reason: TouchCancelReason) -> Result<InputReply, String> {
+    fn route_input(&mut self, mut input: UiInput, cancel_reason: TouchCancelReason, dismiss_surfaces: &[SurfaceId]) -> Result<InputReply, String> {
         if matches!(input, UiInput::LayerTouch { .. }) {
             return self.layer_touch_input(input);
         }
@@ -1594,18 +1604,10 @@ impl<R: CanvasRenderer> UiSession<R> {
                 self.quick_menu_observe_pencil(*position);
             }
         }
-        if !silent_touch && let UiInput::Pointer { phase: ContactPhase::Down, kind, button, position, .. } = &input {
+        if !silent_touch && let UiInput::Pointer { phase: ContactPhase::Down, kind, .. } = &input {
             if self.state.customization.header_editing {
                 reply.handled = true;
                 return Ok(reply);
-            }
-            let scale = self.logical_viewport.map_or(1., |v| (self.state.camera.viewport[0] as f32 / v[0]).max(f32::EPSILON));
-            let logical = position.map(|v| v / scale);
-            if self.end_zen_peek(logical) {
-                reply.change = reply.change.merged(self.changed(regions::LAYOUT, false));
-            }
-            if !self.interaction.facts.popup_open && self.dismiss_bubble_parts(logical) {
-                reply.change = reply.change.merged(self.changed(regions::BUBBLES, false));
             }
             let was_hidden = self.interaction.hidden;
             if std::mem::take(&mut self.interaction.keep_chrome_until_contact) {
@@ -1615,29 +1617,8 @@ impl<R: CanvasRenderer> UiSession<R> {
                     return Ok(reply);
                 }
             }
-            if self.quick_menu_is_open() {
-                let keep_for_right_click = *kind == PointerKind::Mouse
-                    && *button == PointerButton::Secondary
-                    && !self.interaction.modifiers.command
-                    && !self.interaction.modifiers.shift
-                    && !self.interaction.modifiers.alt
-                    && self
-                        .state
-                        .settings
-                        .quick_menu_for_right_click(self.state.platform, &self.state.localization)
-                        .is_some();
-                if !keep_for_right_click {
-                    let closed_id = self.open_quick_menu_id();
-                    let closed = self.close_quick_menu_internal(true)?;
-                    reply.change = reply.change.merged(self.changed(closed, false));
-                    if *kind == PointerKind::Mouse {
-                        reply.handled = true;
-                        return Ok(reply);
-                    }
-                    if *kind == PointerKind::Touch {
-                        self.quick_menu.closed_by_touch_down = closed_id;
-                    }
-                }
+            if !dismiss_surfaces.is_empty() {
+                reply.change = reply.change.merged(self.close_surfaces(dismiss_surfaces)?);
             }
         }
         if !silent_touch && self.finger_input(&input, cancel_reason, &mut reply)? { return Ok(reply); }
@@ -1673,7 +1654,6 @@ impl<R: CanvasRenderer> UiSession<R> {
         if !self.touch.contacts.active() {
             self.touch.navigation_only = false;
             self.quick_menu.tap_count = 0;
-            self.quick_menu.closed_by_touch_down = None;
         }
         reply.change.canvas_wake |= self.touch_repeat_pending();
         Ok(reply)
@@ -1713,7 +1693,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                         ..
                     }
                     | UiInput::Chrome {
-                        event: ChromeEvent::Contact { .. },
+                        event: ChromeEvent::Contact,
                         ..
                     }
             )
@@ -1801,10 +1781,6 @@ impl<R: CanvasRenderer> UiSession<R> {
                         && (logical[0] - track.start[0]).hypot(logical[1] - track.start[1]) >= self.interaction.touch_policy.slop
                     {
                         track.moved = true;
-                        if self.quick_menu_is_open() {
-                            let closed = self.close_quick_menu_internal(true)?;
-                            reply.change = reply.change.merged(self.changed(closed, false));
-                        }
                     }
                     *button = self
                         .interaction
@@ -1860,14 +1836,9 @@ impl<R: CanvasRenderer> UiSession<R> {
                 viewport,
             } => {
                 valid_viewport(viewport)?;
-                if let ChromeEvent::Contact { position } = event
-                    && !position.into_iter().all(f32::is_finite)
-                {
-                    return Ok(InputReply::default());
-                }
                 let popover_opened = self.interaction.facts.settings_bar_popover.is_none()
                     && facts.settings_bar_popover.is_some();
-                self.interaction.facts = facts.clone();
+                self.interaction.facts = facts;
                 self.interaction.viewport = Some(viewport);
                 if popover_opened && self.typing.open() {
                     let moved = self.show_words_for_popover();
@@ -1875,186 +1846,9 @@ impl<R: CanvasRenderer> UiSession<R> {
                         reply.change = reply.change.merged(self.changed(moved, true));
                     }
                 }
-                if let ChromeEvent::Contact { position } = event
-                    && (self.state.phone.menu || self.state.phone.sheet.is_some_and(|k| k.bar_slot().is_some()))
-                    && !facts.content_drawer.is_some_and(|b| b.contains(position[0], position[1]))
-                    && !facts.drawer_connection.is_some_and(|b| b.contains(position[0], position[1]))
-                    && !self.phone_layout().is_some_and(|p| p.grid.contains(position[0], position[1])) {
-                    self.state.phone.menu = false;
-                    if self.state.phone.sheet.is_some_and(|k| k.bar_slot().is_some()) {
-                        self.state.phone.sheet = None;
-                    }
-                    reply.change = self.changed(regions::LAYOUT | regions::CUSTOMIZATION, false);
-                }
-                if let ChromeEvent::Contact { .. } = event {
+                if matches!(event, ChromeEvent::Contact) {
                     self.quick_menu_clear_pointer();
                     self.interaction.keep_chrome_until_contact = false;
-                }
-                if let ChromeEvent::Contact { position } = event
-                    && self.quick_menu_is_open()
-                    && !facts.popup_open
-                    && !facts.keep_quick_menu
-                    && !facts.quick_menu.is_some_and(|b| ResizeEdge::outer_bounds(b).contains(position[0], position[1]))
-                    && !facts.content_drawer.is_some_and(|b| b.contains(position[0], position[1]))
-                    && !facts.drawer_connection.is_some_and(|b| b.contains(position[0], position[1]))
-                {
-                    let closed = self.close_quick_menu_internal(true)?;
-                    reply.change = reply.change.merged(self.changed(closed, false));
-                }
-                if let ChromeEvent::Contact { position } = event
-                    && !facts.popup_open
-                    && self.divider_drag.is_none()
-                    && self.workspace_drag.is_none()
-                    && (self.state.customization.column_drawers.iter().any(|d| d.dismissal == DrawerDismissal::OutsideContact)
-                        || self.state.workspace.layout.column_stacks.iter().any(|stack| stack.auto_hide && stack.open_column.is_some()))
-                {
-                    let layout = self.layout(viewport);
-                    let outside: Vec<_> = self
-                        .state
-                        .customization
-                        .column_drawers
-                        .iter()
-                        .filter_map(|d| {
-                            let DrawerAnchor::Column { column, group, .. } = d.anchor else {
-                                return None;
-                            };
-                            if d.dismissal != DrawerDismissal::OutsideContact {
-                                return None;
-                            }
-                            let strip = layout.collapsed.iter().find(|c| c.id == column)?;
-                            if layout.dividers.iter().any(|divider| {
-                                divider.bounds.contains(position[0], position[1])
-                                    && layout.open_column_at_divider(divider.id) == Some(column)
-                            }) {
-                                return None;
-                            }
-                            let body = strip.open.as_ref().map(|p| p.bounds).or_else(|| {
-                                self.state
-                                    .customization
-                                    .column_drawer_bounds
-                                    .iter()
-                                    .find(|m| m.group == group)
-                                    .map(|m| m.bounds)
-                            });
-                            let connection = d
-                                .placement(
-                                    &self.state.workspace.layout,
-                                    viewport,
-                                    &vec![0.; d.columns.len()],
-                                )
-                                .and_then(|p| p.connection());
-                            (!layout.collapsed.iter().any(|c| c.stack == strip.stack
-                                    && c.bounds.contains(position[0], position[1]))
-                                && !body.is_some_and(|b| b.contains(position[0], position[1]))
-                                && !connection
-                                    .is_some_and(|c| c.bounds.contains(position[0], position[1]))
-                                && !facts
-                                    .content_drawer
-                                    .is_some_and(|b| b.contains(position[0], position[1]))
-                                && !facts
-                                    .drawer_connection
-                                    .is_some_and(|b| b.contains(position[0], position[1])))
-                            .then_some(column)
-                        })
-                        .collect();
-                    let mut outside = outside;
-                    for stack in &self.state.workspace.layout.column_stacks {
-                        if !stack.auto_hide || stack.open_column.is_none() { continue; }
-                        let inside = layout.collapsed.iter().filter(|c| c.stack == stack.column).any(|c| {
-                            c.bounds.contains(position[0], position[1])
-                                || c.open.as_ref().is_some_and(|o| o.bounds.contains(position[0], position[1])
-                                    || o.connections.iter().any(|(_, c)| c.bounds.contains(position[0], position[1])))
-                        }) || layout.dividers.iter().any(|d| d.bounds.contains(position[0], position[1])
-                            && layout.open_column_at_divider(d.id) == stack.open_column)
-                            || facts.content_drawer.is_some_and(|b| b.contains(position[0], position[1]))
-                            || facts.drawer_connection.is_some_and(|b| b.contains(position[0], position[1]));
-                        if !inside { outside.push(stack.column); }
-                    }
-                    for column in outside {
-                        let change = self.dispatch(UiAction::Customize {
-                            action: CustomizationAction::CloseColumn { column },
-                        })?;
-                        reply.change.regions |= change.regions;
-                        reply.change.canvas_wake |= change.canvas_wake;
-                        reply.change.presentation_wake |= change.presentation_wake;
-                    }
-                }
-                if let ChromeEvent::Contact { position } = event
-                    && self.end_zen_peek(position)
-                {
-                    reply.change = reply.change.merged(self.changed(regions::LAYOUT, false));
-                }
-                if let ChromeEvent::Contact { position } = event
-                    && !facts.popup_open
-                    && self.dismiss_bubble_parts(position)
-                {
-                    reply.change = reply.change.merged(self.changed(regions::BUBBLES, false));
-                }
-                if let ChromeEvent::Contact { position } = event
-                    && let Some(drawer) = &self.state.customization.drawer
-                    && drawer.dismissal == DrawerDismissal::OutsideContact
-                    && !facts.popup_open
-                    && !facts
-                        .content_drawer
-                        .is_some_and(|b| b.contains(position[0], position[1]))
-                    && !facts
-                        .drawer_connection
-                        .is_some_and(|b| b.contains(position[0], position[1]))
-                    && !self.phone_layout().is_some_and(|phone| {
-                        matches!(drawer.anchor, DrawerAnchor::Phone { .. })
-                            && phone.grid.contains(position[0], position[1])
-                    })
-                    && (facts.opens_popup
-                        || !self
-                            .state
-                            .customization
-                            .drawer_placement(
-                                drawer,
-                                &self.layout_resolve_input(),
-                                viewport,
-                                &vec![0.0; drawer.columns.len()],
-                            )
-                            .is_some_and(|p| p.anchor.contains(position[0], position[1])))
-                {
-                    let tile = self
-                        .layout(viewport)
-                        .tile_at(&self.state.workspace.layout, position)
-                        .or_else(|| self.state.customization.drawer_tile_at(position));
-                    let header_item = self
-                        .state
-                        .workspace
-                        .layout
-                        .header_presentation
-                        .items
-                        .iter()
-                        .find(|m| m.bounds.contains(position[0], position[1]))
-                        .and_then(|m| self.state.workspace.layout.header.entry(m.id).ok());
-                    let fixed_settings = self.state.workspace.layout.fixed_settings();
-                    let switches_header = !facts.opens_popup
-                        && matches!(drawer.anchor, DrawerAnchor::Header { .. })
-                        && header_item.is_some_and(|e| matches!(e.item, HeaderItem::Tool { control } if control.switches_drawer_in(fixed_settings)));
-                    if !switches_header
-                        && (facts.opens_popup || !tile.is_some_and(|anchor| self.switches_toolbar_drawer(anchor)))
-                    {
-                        reply.change = reply.change.merged(self.dispatch(UiAction::Customize {
-                            action: CustomizationAction::CloseExpanded,
-                        })?);
-                    }
-                }
-                if let ChromeEvent::Contact { position } = event
-                    && self.state.customization.expanded.is_some()
-                    && !facts.popup_open
-                    && !facts.expanded_panel.is_some_and(|e| {
-                        let tab = facts.contact_tab.is_some_and(|tab| {
-                            self.state.workspace.layout.panel_group(tab) == Some(e.group)
-                        });
-                        e.contains(position) && (!e.header_contains(position) || tab)
-                    })
-                {
-                    reply.change = reply.change.merged(self.dispatch(UiAction::Customize {
-                        action: CustomizationAction::CloseExpanded,
-                    })?);
-                    reply.handled = true;
                 }
             }
             UiInput::Key {
@@ -2769,13 +2563,14 @@ impl<R: CanvasRenderer> UiSession<R> {
         position: [f32; 2],
         viewport: [f32; 2],
         tabs: std::sync::Arc<[TabHit]>,
+        drop_under: DropSurface,
     ) -> GateResult<u32> {
         valid_viewport(viewport)?;
         if !position.into_iter().all(f32::is_finite) {
             return Err("Invalid drag position".into());
         }
         if let DockItem::Tile { panel: panel @ Panel::QuickMenuToolbar(_), tile } = item {
-            return self.quick_menu_drag_menu_tile(panel, tile, phase, position, viewport);
+            return self.quick_menu_drag_menu_tile(panel, tile, phase, position, viewport, drop_under);
         }
         if phase == ContactPhase::Cancel {
             return self.cancel_workspace_drag(item);
@@ -2970,7 +2765,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         drag.moved |= position != drag.press;
         let mut qm_regions = 0;
         if let Some(source) = self.quick_menu_is_open().then(|| self.workspace_drag_quick_menu_source(drag)).flatten() {
-            match self.step_quick_menu_drag(source, phase, position, viewport, drag.moved, |s| {
+            match self.step_quick_menu_drag(source, phase, position, viewport, drag.moved, drop_under, |s| {
                 s.cancel_workspace_drag(item)?;
                 Ok(())
             })? {
@@ -3099,7 +2894,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         }
         let Some(grab) = torn else { return Ok(qm_regions) };
         for phase in [ContactPhase::Down, ContactPhase::Up] {
-            let dragged = self.drag_bubble(grab, phase, position, viewport, None)?;
+            let dragged = self.drag_bubble(grab, phase, position, viewport, None, drop_under)?;
             self.defer_publication(dragged);
         }
         Ok(regions::BUBBLES | qm_regions)
@@ -3443,6 +3238,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                     drag.position,
                     drag.viewport,
                     Default::default(),
+                    DropSurface::Canvas,
                 );
                 return Ok(Some(self.changed(regions::LAYOUT | regions::CUSTOMIZATION, false)));
             }
@@ -3587,11 +3383,12 @@ impl<R: CanvasRenderer> UiSession<R> {
     pub(crate) fn toggle_phone_drawer(&mut self, control: ToolbarControl, phone: PhoneDrawerAnchor) -> Result<UiChange, String> {
         let anchor = DrawerAnchor::Phone { anchor: phone };
         let extra = self.close_phone_sheets_except(Some(PhoneSheetKind::Drawer(phone)));
-        self.state.customization.drawer = if self.state.customization.drawer.as_ref().is_some_and(|d| d.anchor == anchor) {
-            None
+        if self.state.customization.drawer.as_ref().is_some_and(|d| d.anchor == anchor) {
+            self.state.customization.drawer = None;
         } else {
-            Some(ContentDrawer::for_control_in(control, anchor, self.state.workspace.layout.fixed_settings_at(anchor))?)
-        };
+            let drawer = ContentDrawer::for_control_in(control, anchor, self.state.workspace.layout.fixed_settings_at(anchor))?;
+            self.open_drawer(drawer);
+        }
         Ok(self.changed(regions::CUSTOMIZATION | extra, false))
     }
     pub fn capy_action(&self) -> UiAction {
@@ -4257,9 +4054,20 @@ impl<R: CanvasRenderer> UiSession<R> {
     }
 
     pub fn dispatch_user_action_with_seq(&mut self, action: UiAction, seq: u64) -> Result<UiChange, String> {
-        let previous = std::mem::replace(&mut self.active_dispatch_seq, (seq > 0).then_some(seq));
+        self.dispatch_user_action_from_surface(action, seq, None)
+    }
+
+    pub fn dispatch_user_action_from_surface(
+        &mut self,
+        action: UiAction,
+        seq: u64,
+        surface: Option<SurfaceId>,
+    ) -> Result<UiChange, String> {
+        let previous_surface = std::mem::replace(&mut self.active_press_surface, surface);
+        let previous_seq = std::mem::replace(&mut self.active_dispatch_seq, (seq > 0).then_some(seq));
         let result = self.dispatch_user_action(action);
-        self.active_dispatch_seq = previous;
+        self.active_dispatch_seq = previous_seq;
+        self.active_press_surface = previous_surface;
         result
     }
 
@@ -4430,6 +4238,24 @@ impl<R: CanvasRenderer> UiSession<R> {
         }
     }
     fn dispatch_action(&mut self, action: UiAction) -> GateResult<UiChange> {
+        match action.unscoped() {
+            UiAction::Layer { action: LayerAction::CloseOpacity { generation } } => {
+                if self.state.layer_tools.opacity_popup.is_some()
+                    && generation.is_none_or(|g| self.state.layer_tools.opacity_generation == g)
+                {
+                    self.state.layer_tools.opacity_popup = None;
+                    return Ok(self.changed(regions::DOCUMENT, false));
+                }
+                return Ok(UiChange::default());
+            }
+            UiAction::CloseSurfaces { ids } => {
+                if self.workspace_read_only() {
+                    return Err(self.workspace_read_only_error().into());
+                }
+                return self.close_surfaces_gated(ids);
+            }
+            _ => {}
+        }
         if let UiAction::PenInput{device,sample}=action {
             if device.key.is_empty() || sample.is_some_and(|v|v.iter().any(|n|!n.is_finite()) || v[..7].iter().any(|n|!(*n as f32).is_finite()) || v[7]<0. || v[7]>=u64::MAX as f64 || v[8]<0. || v[8]>4. || v[8].fract()!=0.) {return Err("Invalid pen input".into());}
             self.register_pen_device(&device);
@@ -4696,11 +4522,13 @@ impl<R: CanvasRenderer> UiSession<R> {
                     beside.map_or_else(|| self.beside_text(), |bounds| DrawerAnchor::Button { bounds })
                 };
                 let open = self.state.customization.drawer.as_ref().is_some_and(|drawer| drawer.picker == Some(DrawerPicker::Fonts));
-                if !open {
+                if open {
+                    self.state.customization.drawer = None;
+                } else {
                     self.finish_open_word(true);
                     self.choose_fonts_for(layer);
+                    self.open_drawer(ContentDrawer::for_picker(DrawerPicker::Fonts, anchor));
                 }
-                self.state.customization.drawer = (!open).then(|| ContentDrawer::for_picker(DrawerPicker::Fonts, anchor));
                 (CUSTOMIZATION | LAYOUT | closed | if self.typing.open() { DOCUMENT } else { 0 }, true)
             }
             UiAction::Text { action: TextAction::FavoriteFont { pick, favorite } } => {
@@ -4824,11 +4652,12 @@ impl<R: CanvasRenderer> UiSession<R> {
                     PhoneAction::Panel { panel } => {
                         self.state.workspace.layout.panel(panel)?;
                         cancelled |= self.close_phone_sheets_except(Some(PhoneSheetKind::Drawer(PhoneDrawerAnchor::Sheet)));
-                        self.state.customization.drawer = Some(ContentDrawer::for_control_in(
+                        let drawer = ContentDrawer::for_control_in(
                             ToolbarControl::Panel { panel },
                             DrawerAnchor::Phone { anchor: PhoneDrawerAnchor::Sheet },
                             false,
-                        )?);
+                        )?;
+                        self.open_drawer(drawer);
                     }
                     PhoneAction::Picker { picker } => {
                         if !matches!(picker, DrawerPicker::Filters | DrawerPicker::FillAndShape | DrawerPicker::Brush { .. })
@@ -4837,7 +4666,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                             return Err(self.localization().text(MessageId::COMMANDS_UNAVAILABLE_IN_THE_CURRENT_TOOL_OR_EDIT_TARGET).to_string().into());
                         }
                         cancelled |= self.close_phone_sheets_except(Some(PhoneSheetKind::Drawer(PhoneDrawerAnchor::Sheet)));
-                        self.state.customization.drawer = Some(ContentDrawer::for_picker(
+                        self.open_drawer(ContentDrawer::for_picker(
                             picker,
                             DrawerAnchor::Phone { anchor: PhoneDrawerAnchor::Sheet },
                         ));
@@ -5540,8 +5369,6 @@ impl<R: CanvasRenderer> UiSession<R> {
             UiAction::LayerGesture { document_epoch, document_revision, surface, gesture } => {
                 return Ok(self.perform_layer_gesture(document_epoch, document_revision, surface, gesture)?);
             }
-            UiAction::Layer { action: LayerAction::CloseOpacity { generation: Some(generation) } }
-                if self.state.layer_tools.opacity_generation != generation => return Ok(UiChange::default()),
             UiAction::Layer { action } => {
                 self.require_idle()?;
                 let host = matches!(action, LayerAction::RepairSourceProfile { .. } | LayerAction::RasterizeSource { .. });
@@ -5626,8 +5453,9 @@ impl<R: CanvasRenderer> UiSession<R> {
                 position,
                 viewport,
                 tabs,
+                drop_under,
             } => {
-                let extra = self.drag_workspace(item, phase, position, viewport, tabs)?;
+                let extra = self.drag_workspace(item, phase, position, viewport, tabs, drop_under)?;
                 (LAYOUT | CUSTOMIZATION | extra, false)
             }
             UiAction::ResizeFloating {
@@ -5774,37 +5602,57 @@ impl<R: CanvasRenderer> UiSession<R> {
                 }
                 let platform = self.state.platform;
                 let before_ref = workspace_before.as_ref();
-                let changed = self.try_mutate_session(|m| {
-                    let mut changed = m.customization.edit_localized(
-                        &mut m.workspace.layout,
-                        action,
-                        platform,
-                        viewport,
-                        m.localization,
-                    )?;
-                    if editing_header && m.workspace.zen_mode {
-                        m.workspace.zen_mode = false;
-                        changed |= LAYOUT;
+                let toggle_anchor = match action {
+                    CustomizationAction::ToggleToolDrawer { anchor } => Some(DrawerAnchor::from(anchor)),
+                    CustomizationAction::ToggleHeaderDrawer { id } => Some(DrawerAnchor::Header { id }),
+                    _ => None,
+                };
+                if let Some(anchor) = toggle_anchor {
+                    let next = self.try_mutate_session(|m| {
+                        m.customization.prepare_toggle_drawer(
+                            &m.workspace.layout,
+                            anchor,
+                            viewport,
+                            m.localization,
+                        )
+                    })?;
+                    if let Some(drawer) = next {
+                        self.open_drawer(drawer);
                     }
-                    if !is_bar_settings
-                        && changed & LAYOUT != 0
-                        && let Some(before) = before_ref
-                    {
-                        let geometry = before.layout.resolved(viewport);
-                        m.workspace
-                            .layout
-                            .reclaim_removed_columns(&before.layout, &geometry);
+                    (CUSTOMIZATION | brush_reset.regions, brush_reset.canvas_wake)
+                } else {
+                    let changed = self.try_mutate_session(|m| {
+                        let mut changed = m.customization.edit_localized(
+                            &mut m.workspace.layout,
+                            action,
+                            platform,
+                            viewport,
+                            m.localization,
+                        )?;
+                        if editing_header && m.workspace.zen_mode {
+                            m.workspace.zen_mode = false;
+                            changed |= LAYOUT;
+                        }
+                        if !is_bar_settings
+                            && changed & LAYOUT != 0
+                            && let Some(before) = before_ref
+                        {
+                            let geometry = before.layout.resolved(viewport);
+                            m.workspace
+                                .layout
+                                .reclaim_removed_columns(&before.layout, &geometry);
+                        }
+                        Ok(changed)
+                    })?;
+                    if is_bar_settings && changed == 0 {
+                        return Ok(brush_reset);
                     }
-                    Ok(changed)
-                })?;
-                if is_bar_settings && changed == 0 {
-                    return Ok(brush_reset);
+                    let mut changed = changed;
+                    if invalidates_controls && changed & LAYOUT != 0 {
+                        changed |= self.invalidate_workspace_controls(false);
+                    }
+                    (changed | brush_reset.regions, brush_reset.canvas_wake)
                 }
-                let mut changed = changed;
-                if invalidates_controls && changed & LAYOUT != 0 {
-                    changed |= self.invalidate_workspace_controls(false);
-                }
-                (changed | brush_reset.regions, brush_reset.canvas_wake)
             }
             UiAction::ChooseToolVariant { anchor, variant } => {
                 let mut change = self.choose_tool_variant(anchor, variant)?;
@@ -6505,6 +6353,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                 (HOST | switch_regions | if handled { COMMANDS } else { 0 }, false)
             }
             UiAction::QuickMenu { action } => return self.quick_menu_action(action),
+            UiAction::CloseSurfaces { .. } => unreachable!(),
             UiAction::CloseSettings => {
                 self.close_settings();
                 (SETTINGS, false)
@@ -10238,6 +10087,9 @@ impl<R: CanvasRenderer> UiSession<R> {
         if !held && regions & (regions::LAYOUT | regions::BRUSH | regions::CANVAS_BAR | regions::SETTINGS_BAR | regions::DOCUMENT) != 0 {
             self.sync_phone_bound_sliders();
         }
+        if self.sync_surfaces() && regions == 0 {
+            regions |= regions::LAYOUT;
+        }
         if regions != 0 {
             self.state.revision += 1;
             if regions & !(regions::CAMERA | regions::COLOR_PREVIEW | regions::COMMAND_SEARCH | regions::CANVAS_BAR_GEOMETRY) != 0 {
@@ -10441,6 +10293,9 @@ impl<R: CanvasRenderer> UiSession<R> {
             self.state.tool_choices_follow_commands();
             self.state.layer_tools.footer = self.layer_footer();
             let drawer = self.update_slot_drawer();
+            if drawer {
+                self.sync_surfaces();
+            }
             self.deferred_change.regions |= regions::COMMANDS | if drawer { regions::CUSTOMIZATION } else { 0 };
         }
         changed
@@ -10996,13 +10851,13 @@ mod tests {
                     .map(|(index, _)| TabHit { group: source, index,
                         bounds: Bounds { x: bounds.x + index as f32 * 60., width: 60., height: TAB_BAR_HEIGHT, ..bounds } }).collect();
                 let position = [bounds.x + 20., bounds.y + 12.];
-                s.drag_workspace(item, ContactPhase::Down, position, viewport, tabs.as_slice().into()).unwrap();
+                s.drag_workspace(item, ContactPhase::Down, position, viewport, tabs.as_slice().into(), DropSurface::Canvas).unwrap();
                 if matches!(item, DockItem::Panel { .. }) {
                     s.begin_tab_drag(&tabs, bounds);
                     assert!(s.workspace_tab_drag.is_some());
                 }
                 assert!(s.chrome_in_motion(false));
-                s.drag_workspace(item, ending, position, viewport, tabs.as_slice().into()).unwrap();
+                s.drag_workspace(item, ending, position, viewport, tabs.as_slice().into(), DropSurface::Canvas).unwrap();
                 assert!(!s.chrome_in_motion(false));
             }
             s.dispatch(UiAction::MoveGroup { group, target: DockTarget::Float { position: [400., 200.] }, viewport }).unwrap();
@@ -16858,10 +16713,7 @@ mod tests {
                     assert!(!invoke(&mut s, CommandId::ZenMode).canvas_wake);
                     assert!(s.interaction.hidden);
                     assert_eq!(s.header_view().model, normal);
-                    let contacts = [[600., 450.], [600., 6.], [600., 898.],
-                        [6., 450.], [1198., 450.], [24., 24.]].into_iter()
-                        .map(|position| ChromeEvent::Contact { position });
-                    for event in [ChromeEvent::Refresh, ChromeEvent::Motion].into_iter().chain(contacts) {
+                    for event in [ChromeEvent::Refresh, ChromeEvent::Motion, ChromeEvent::Contact] {
                         let reply = chrome(&mut s, event, ChromeFacts::default());
                         assert!(reply.chrome_hidden);
                         assert_eq!(reply.keep_zen_button, capy);
@@ -16893,8 +16745,7 @@ mod tests {
                 let [held, dragging, popup_open, until_contact, settings, customization, read_only, transitioning] =
                     std::array::from_fn(|bit| mask & (1 << bit) != 0);
                 let facts = ChromeFacts { held, dragging, popup_open, ..Default::default() };
-                for input in [ChromeEvent::Refresh, ChromeEvent::Motion,
-                    ChromeEvent::Contact { position: [600., 450.] }]
+                for input in [ChromeEvent::Refresh, ChromeEvent::Motion, ChromeEvent::Contact]
                     .map(|event| UiInput::Chrome { event, facts: facts.clone(), viewport: [1200., 900.] })
                     .into_iter().chain([UiInput::Blur, UiInput::CursorLeave]) {
                     s.mutate_session(|m| m.workspace.zen_mode = zen).unwrap();
@@ -16907,7 +16758,7 @@ mod tests {
                     s.interaction.facts = facts.clone();
                     s.refresh_chrome();
                     s.refresh_commands();
-                    let contact = matches!(input, UiInput::Chrome { event: ChromeEvent::Contact { .. }, .. });
+                    let contact = matches!(input, UiInput::Chrome { event: ChromeEvent::Contact, .. });
                     let blocked = transitioning || (read_only && contact);
                     let blur = matches!(input, UiInput::Blur) && !blocked;
                     let pinned = (held && !blur) || dragging || popup_open || settings || customization
@@ -17389,9 +17240,9 @@ mod tests {
         ]) }).unwrap();
         let source = app.layout(viewport).groups.into_iter().find(|placed| placed.id == group).unwrap().bounds;
         let item = DockItem::Group { group };
-        app.drag_workspace(item, ContactPhase::Down, [source.x + 40., source.y + 12.], viewport, Default::default()).unwrap();
-        app.drag_workspace(item, ContactPhase::Move, [600., 400.], viewport, Default::default()).unwrap();
-        app.drag_workspace(item, ContactPhase::Up, [600., 400.], viewport, Default::default()).unwrap();
+        app.drag_workspace(item, ContactPhase::Down, [source.x + 40., source.y + 12.], viewport, Default::default(), DropSurface::Canvas).unwrap();
+        app.drag_workspace(item, ContactPhase::Move, [600., 400.], viewport, Default::default(), DropSurface::Canvas).unwrap();
+        app.drag_workspace(item, ContactPhase::Up, [600., 400.], viewport, Default::default(), DropSurface::Canvas).unwrap();
         let placed = |app: &UiSession<_>| app.layout(viewport).groups.into_iter().find(|placed| placed.id == group).unwrap().bounds;
         let before = placed(&app);
         app.dispatch(UiAction::MeasurePanels { measurements: measured_batch(&app,viewport,vec![
@@ -17538,6 +17389,7 @@ mod tests {
                         position,
                         viewport,
                         tabs: Default::default(),
+                        drop_under: DropSurface::Canvas,
                     }
                 })
                 .unwrap();
@@ -19390,14 +19242,7 @@ mod tests {
         assert_eq!(d.tabs.as_ref().unwrap().active, Panel::Properties);
         assert_eq!(d.placed_column_widths(&s.layout_resolve_input(), viewport).unwrap(), width);
         assert_eq!(d.dismissal, DrawerDismissal::Explicit);
-        s.input(UiInput::Chrome {
-            event: ChromeEvent::Contact {
-                position: [600., 500.],
-            },
-            facts: ChromeFacts::default(),
-            viewport,
-        })
-        .unwrap();
+        assert!(crate::session::surfaces::decide_canvas_mouse(s.open_surfaces()).is_empty());
         assert_eq!(s.state.customization.column_drawers.len(), 2);
         // Re-selecting the active drawer tab never opens configuration.
         s.dispatch(UiAction::SelectPanelTab {
@@ -19547,21 +19392,21 @@ mod tests {
                     let item = if whole { DockItem::Group { group } }
                         else { DockItem::Panel { panel: Panel::Layers } };
                     let before = s.state.workspace.clone();
-                    s.drag_workspace(item, ContactPhase::Down, press, viewport, Default::default()).unwrap();
+                    s.drag_workspace(item, ContactPhase::Down, press, viewport, Default::default(), DropSurface::Canvas).unwrap();
                     let near = point(crate::layout::WORKSPACE_PROXIMITY);
-                    s.drag_workspace(item, ContactPhase::Move, near, viewport, Default::default()).unwrap();
+                    s.drag_workspace(item, ContactPhase::Move, near, viewport, Default::default(), DropSurface::Canvas).unwrap();
                     assert_eq!(s.state.workspace, before, "{platform:?}/{whole}/{direction}: threshold stays attached");
                     let away = point(crate::layout::WORKSPACE_PROXIMITY + 1.);
-                    s.drag_workspace(item, ContactPhase::Move, away, viewport, Default::default()).unwrap();
+                    s.drag_workspace(item, ContactPhase::Move, away, viewport, Default::default(), DropSurface::Canvas).unwrap();
                     let drag = s.workspace_drag.unwrap();
                     assert!(drag.torn_off, "{platform:?}/{whole}/{direction}: beyond the strip threshold detaches");
                     let preview = drag.preview.unwrap();
                     assert_eq!([preview.width, preview.height], [bounds.width, bounds.height]);
                     assert_eq!([preview.x, preview.y], [away[0] - drag.offset[0], away[1] - drag.offset[1]]);
-                    s.drag_workspace(item, ContactPhase::Cancel, away, viewport, Default::default()).unwrap();
+                    s.drag_workspace(item, ContactPhase::Cancel, away, viewport, Default::default(), DropSurface::Canvas).unwrap();
                     assert_eq!(s.state.workspace, before);
-                    s.drag_workspace(item, ContactPhase::Down, press, viewport, Default::default()).unwrap();
-                    s.drag_workspace(item, ContactPhase::Up, [600., 450.], viewport, Default::default()).unwrap();
+                    s.drag_workspace(item, ContactPhase::Down, press, viewport, Default::default(), DropSurface::Canvas).unwrap();
+                    s.drag_workspace(item, ContactPhase::Up, [600., 450.], viewport, Default::default(), DropSurface::Canvas).unwrap();
                     assert_eq!(s.state.workspace.layout.floating.len(), 1);
                     let after = s.state.workspace.clone();
                     invoke(&mut s, CommandId::UndoWorkspace);
@@ -19593,18 +19438,18 @@ mod tests {
                 }).collect();
                 let press = [bounds.x + 90., bounds.y + 18.];
                 let item = DockItem::Panel { panel: Panel::Adjustments };
-                s.drag_workspace(item, ContactPhase::Down, press, viewport, tabs.as_slice().into()).unwrap();
+                s.drag_workspace(item, ContactPhase::Down, press, viewport, tabs.as_slice().into(), DropSurface::Canvas).unwrap();
                 let point = [press[0] + direction * 70., press[1]];
-                s.drag_workspace(item, ContactPhase::Move, point, viewport, tabs.as_slice().into()).unwrap();
+                s.drag_workspace(item, ContactPhase::Move, point, viewport, tabs.as_slice().into(), DropSurface::Canvas).unwrap();
                 assert!(s.drop_hint(viewport, point, &tabs, item, None).is_some(), "{platform:?} {direction}");
                 assert!(s.workspace_update().drag.unwrap().drop_hint.is_some(), "{platform:?} {direction}");
                 s.begin_tab_drag(&tabs, bounds);
                 let presentation = s.workspace_update().drag.unwrap();
                 assert!(presentation.tab.is_some());
                 assert!(presentation.drop_hint.is_none(), "{platform:?} {direction}");
-                s.drag_workspace(item, ContactPhase::Move, [600., 450.], viewport, tabs.as_slice().into()).unwrap();
+                s.drag_workspace(item, ContactPhase::Move, [600., 450.], viewport, tabs.as_slice().into(), DropSurface::Canvas).unwrap();
                 assert!(!s.dragging_attached_tab());
-                s.drag_workspace(item, ContactPhase::Move, point, viewport, tabs.as_slice().into()).unwrap();
+                s.drag_workspace(item, ContactPhase::Move, point, viewport, tabs.as_slice().into(), DropSurface::Canvas).unwrap();
                 let presentation = s.workspace_update().drag.unwrap();
                 assert!(presentation.tab.is_none());
                 assert!(matches!(presentation.drop_hint.unwrap().target, DockTarget::Tab { group: target, .. } if target == group));
@@ -19659,7 +19504,7 @@ mod tests {
                     panel: Panel::Adjustments,
                 };
                 let before = s.state.workspace.clone();
-                s.drag_workspace(item, ContactPhase::Down, press, viewport, tabs.as_slice().into())
+                s.drag_workspace(item, ContactPhase::Down, press, viewport, tabs.as_slice().into(), DropSurface::Canvas)
                     .unwrap();
                 s.begin_tab_drag(&tabs, bounds);
                 s.drag_workspace(
@@ -19668,10 +19513,10 @@ mod tests {
                     [press[0] + 9., press[1]],
                     viewport,
                     tabs.as_slice().into(),
+                    DropSurface::Canvas,
                 )
                 .unwrap();
                 assert_eq!(s.state.workspace, before);
-                // Even a changed host measurement cannot change the chosen slot.
                 for tab in &mut tabs {
                     tab.bounds.x += 100.;
                 }
@@ -19686,8 +19531,7 @@ mod tests {
                     }),
                     "{platform:?}, delta {delta}"
                 );
-                // Release can cross a switch without an intervening move event.
-                s.drag_workspace(item, ContactPhase::Up, release, viewport, tabs.as_slice().into())
+                s.drag_workspace(item, ContactPhase::Up, release, viewport, tabs.as_slice().into(), DropSurface::Canvas)
                     .unwrap();
                 assert_eq!(
                     s.state.workspace.layout.group_panels(group).unwrap(),
@@ -19752,6 +19596,7 @@ mod tests {
                     position,
                     viewport,
                     tabs: tabs.as_slice().into(),
+                    drop_under: DropSurface::Canvas,
                 })
                 .unwrap();
             }
@@ -19771,6 +19616,7 @@ mod tests {
                 position: [bounds.x + 10., bounds.y + 18.],
                 viewport,
                 tabs: tabs.into(),
+                drop_under: DropSurface::Canvas,
             })
             .unwrap();
             assert!(s.workspace_drag.is_none());
@@ -19869,36 +19715,21 @@ mod tests {
             let current = placement(&s);
             assert_eq!(current.anchor.y, 160.);
             assert_eq!(s.state.customization.column_drawers.len(), 1);
-            let reply = s
-                .input(UiInput::Chrome {
-                    event: ChromeEvent::Contact {
-                        position: [current.anchor.x + 4., 164.],
-                    },
-                    facts: ChromeFacts {
-                        content_drawer: Some(current.bounds),
-                        ..Default::default()
-                    },
-                    viewport,
-                })
-                .unwrap();
-            assert!(!reply.handled);
+            let anchor = s.state.customization.drawer.as_ref().unwrap().anchor.tile().unwrap();
+            let opener = contact_gestures::SurfacePress::control(
+                None,
+                Some(crate::SteerTarget::yield_to_popup(crate::steer_panel_switch(anchor.panel))),
+                contact_gestures::TapDevice::Mouse,
+                true,
+            );
+            assert!(contact_gestures::decide_surfaces(&crate::session::surfaces::entries_of(s.open_surfaces()), opener).is_empty());
             assert!(s.state.customization.drawer.is_some());
-            s.dispatch(activate.clone()).unwrap(); // Original tile closes only its child.
+            s.dispatch(activate.clone()).unwrap();
             assert!(s.state.customization.drawer.is_none());
             assert_eq!(s.state.customization.column_drawers.len(), 1);
             s.dispatch(activate.clone()).unwrap();
-            let _ = s
-                .input(UiInput::Chrome {
-                    event: ChromeEvent::Contact {
-                        position: [600., 850.],
-                    },
-                    facts: ChromeFacts {
-                        content_drawer: Some(placement(&s).bounds),
-                        ..Default::default()
-                    },
-                    viewport,
-                })
-                .unwrap();
+            let outside = crate::session::surfaces::decide_canvas_mouse(s.open_surfaces());
+            s.close_surfaces(&outside.surface_down).unwrap();
             assert!(s.state.customization.drawer.is_none());
             assert_eq!(s.state.customization.column_drawers.len(), 1);
             s.dispatch(activate.clone()).unwrap();
@@ -19913,13 +19744,6 @@ mod tests {
             })
             .unwrap();
             assert!(s.state.customization.drawer.is_none());
-            // Old bounds from the hidden tab must not create a phantom origin.
-            assert!(
-                s.state
-                    .customization
-                    .drawer_tile_at([current.anchor.x + 4., 164.])
-                    .is_none()
-            );
             let projected = serde_json::to_value(&s.state.customization).unwrap();
             assert!(projected.get("drawer_tiles").is_none());
         }
@@ -21509,53 +21333,14 @@ mod tests {
             customize(app, CustomizationAction::ShowAllControls { panel: Panel::Sizes });
         };
         open(&mut app);
-        let facts = ChromeFacts {
-            expanded_panel: Some(PanelExpansion {
-                group: 6,
-                concave_join: false,
-                bounds: Bounds {
-                    x: 10.0,
-                    y: 100.0,
-                    width: 600.0,
-                    height: 400.0,
-                },
-                preview: Bounds {
-                    x: 0.0,
-                    y: 0.0,
-                    width: 220.0,
-                    height: 400.0,
-                },
-                configuration: Bounds {
-                    x: 220.0,
-                    y: TAB_BAR_HEIGHT,
-                    width: 380.0,
-                    height: 400.0 - TAB_BAR_HEIGHT,
-                },
-            }),
-            ..ChromeFacts::default()
-        };
-        let inside = chrome(
-            &mut app,
-            ChromeEvent::Contact {
-                position: [400.0, 200.0],
-            },
-            facts.clone(),
-        );
-        assert!(!inside.handled);
+        let exp_id = app.open_surfaces().iter().find(|o| matches!(o.kind, crate::SurfaceKind::ExpandedPanel { .. })).unwrap().id();
+        assert!(contact_gestures::decide_surfaces(&crate::session::surfaces::entries_of(app.open_surfaces()), contact_gestures::SurfacePress::control(Some(exp_id), None, contact_gestures::TapDevice::Mouse, true)).is_empty());
         assert_eq!(app.state.customization.expanded, Some(Panel::Sizes));
-        let outside = chrome(
-            &mut app,
-            ChromeEvent::Contact {
-                position: [800.0, 700.0],
-            },
-            facts.clone(),
-        );
-        assert!(outside.handled && !outside.paint);
-        assert!(
-            !outside.chrome_hidden,
-            "closing a drawer must not also hide the workspace"
-        );
-        assert_ne!(outside.change.regions & regions::CUSTOMIZATION, 0);
+        let outside = contact_gestures::CanvasSurfacePlan::from_entries(&crate::session::surfaces::entries_of(app.open_surfaces()), &[]).unwrap();
+        assert!(outside.mouse.blocks_target && outside.touch.blocks_target && outside.pen.blocks_target);
+        let change = app.close_surfaces(&outside.mouse.surface_down).unwrap();
+        assert!(!app.interaction.hidden, "closing a drawer must not also hide the workspace");
+        assert_ne!(change.regions & regions::CUSTOMIZATION, 0);
         assert!(app.state.customization.expanded.is_none());
         assert!(
             !chrome(
@@ -21578,14 +21363,9 @@ mod tests {
             .unwrap();
         assert!(second.handled && second.chrome_hidden && !second.paint);
         open(&mut app);
-        let header = chrome(
-            &mut app,
-            ChromeEvent::Contact {
-                position: [80.0, 115.0],
-            },
-            facts,
-        );
-        assert!(header.handled);
+        let header_gap = contact_gestures::decide_surfaces(&crate::session::surfaces::entries_of(app.open_surfaces()), contact_gestures::SurfacePress::control(None, None, contact_gestures::TapDevice::Mouse, true));
+        assert!(!header_gap.surface_down.is_empty());
+        app.close_surfaces(&header_gap.surface_down).unwrap();
         assert!(app.state.customization.expanded.is_none());
         open(&mut app);
         let reply = app
@@ -21634,45 +21414,20 @@ mod tests {
             assert_eq!(app.state.revision, revision);
             customize(&mut app, CustomizationAction::ShowAllControls { panel: Panel::Sizes });
             assert_eq!(app.state.customization.expanded, Some(Panel::Sizes));
-            let expanded = app
-                .state
-                .workspace
-                .layout
-                .expanded_panel([1200.0, 900.0], Panel::Sizes, [400.0; 2], 1.0)
-                .unwrap();
-            let event = ChromeEvent::Contact {
-                position: [
-                    expanded.bounds.x + expanded.preview.x + 10.0,
-                    expanded.bounds.y + 10.0,
-                ],
-            };
-            let facts = ChromeFacts {
-                expanded_panel: Some(expanded),
-                contact_tab: Some(Panel::Layers),
-                ..ChromeFacts::default()
-            };
-            assert!(!chrome(&mut app, event, facts.clone()).handled);
+            let tab_press = contact_gestures::SurfacePress::control(None, Some(crate::SteerTarget::keep(crate::steer_panel_tab(group))), contact_gestures::TapDevice::Mouse, true);
+            assert!(contact_gestures::decide_surfaces(&crate::session::surfaces::entries_of(app.open_surfaces()), tab_press).is_empty());
             assert_eq!(app.state.customization.expanded, Some(Panel::Sizes));
             activate(&mut app, Panel::Layers);
             assert_eq!(app.state.customization.expanded, Some(Panel::Layers));
-            assert!(!chrome(&mut app, event, facts.clone()).handled);
+            assert!(contact_gestures::decide_surfaces(&crate::session::surfaces::entries_of(app.open_surfaces()), tab_press).is_empty());
             assert_eq!(app.state.customization.expanded, Some(Panel::Layers));
             activate(&mut app, Panel::Layers);
             assert_eq!(app.state.customization.expanded, Some(Panel::Layers));
             activate(&mut app, Panel::Sizes);
             activate(&mut app, Panel::Sizes);
             assert_eq!(app.state.customization.expanded, Some(Panel::Sizes));
-            assert!(
-                chrome(
-                    &mut app,
-                    event,
-                    ChromeFacts {
-                        contact_tab: None,
-                        ..facts
-                    }
-                )
-                .handled
-            );
+            let header_gap = contact_gestures::decide_surfaces(&crate::session::surfaces::entries_of(app.open_surfaces()), contact_gestures::SurfacePress::control(None, None, contact_gestures::TapDevice::Mouse, true));
+            app.close_surfaces(&header_gap.surface_down).unwrap();
             assert!(app.state.customization.expanded.is_none());
             let saved = app.state.workspace.clone();
             app.dispatch(UiAction::SelectPanelTab {
@@ -21712,7 +21467,6 @@ mod tests {
             for zen in [false, true] {
                 let mut s = session(platform);
                 s.mutate_session(|m| m.workspace.zen_mode = zen).unwrap();
-                let viewport = [1200., 900.];
                 let tiles = s
                     .state
                     .workspace
@@ -21761,13 +21515,6 @@ mod tests {
                 activate(&mut s, brush);
                 for tile in [eraser, color, brush] {
                     let previous = s.state.customization.drawer.as_ref().unwrap().clone();
-                    let old = previous
-                        .placement(
-                            &s.state.workspace.layout,
-                            viewport,
-                            &vec![400.; previous.columns.len()],
-                        )
-                        .unwrap();
                     let next = ContentDrawer::for_tile(
                         &s.state.workspace.layout,
                         TileAnchor {
@@ -21776,25 +21523,13 @@ mod tests {
                         },
                     )
                     .unwrap();
-                    let target = next
-                        .placement(
-                            &s.state.workspace.layout,
-                            viewport,
-                            &vec![400.; next.columns.len()],
-                        )
-                        .unwrap();
-                    let reply = chrome(
-                        &mut s,
-                        ChromeEvent::Contact {
-                            position: [target.anchor.x + 4., target.anchor.y + 4.],
-                        },
-                        ChromeFacts {
-                            content_drawer: Some(old.bounds),
-                            drawer_connection: old.connection().map(|c| c.bounds),
-                            ..Default::default()
-                        },
+                    let press = contact_gestures::SurfacePress::control(
+                        None,
+                        Some(crate::SteerTarget::yield_to_popup(crate::steer_panel_switch(Panel::Toolbar))),
+                        contact_gestures::TapDevice::Mouse,
+                        true,
                     );
-                    assert!(!reply.handled);
+                    assert!(contact_gestures::decide_surfaces(&crate::session::surfaces::entries_of(s.open_surfaces()), press).is_empty());
                     assert_eq!(
                         s.state.customization.drawer.as_ref().unwrap(),
                         &previous,
@@ -21862,9 +21597,10 @@ mod tests {
                 s.dispatch(UiAction::MeasureHeader { height: 60., items: vec![HeaderItemBounds { id, bounds: Bounds { x: 800., y: 0., width: 40., height: 60. } }], menu: None }).unwrap();
                 s.dispatch(UiAction::ActivateHeaderItem { id }).unwrap();
                 assert_eq!(s.state.customization.drawer.as_ref().unwrap().dismissal, DrawerDismissal::OutsideContact);
-                let reply = chrome(&mut s, ChromeEvent::Contact { position: [700., 500.] }, ChromeFacts::default());
+                let plan = contact_gestures::CanvasSurfacePlan::from_entries(&crate::session::surfaces::entries_of(s.open_surfaces()), &[]).unwrap();
+                assert!(plan.mouse.blocks_target && plan.touch.blocks_target && !plan.pen.blocks_target);
+                s.close_surfaces(&plan.mouse.surface_down).unwrap();
                 assert!(s.state.customization.drawer.is_none());
-                assert!(!reply.paint, "the dismissing contact does not paint");
             }
         }
     }
@@ -21872,7 +21608,6 @@ mod tests {
     #[test]
     fn tool_drawer_selection_dismissal_and_configuration_are_core_policy() {
         let mut s = session(Platform::Gtk);
-        let viewport = [1200.0, 900.0];
         chrome(&mut s, ChromeEvent::Refresh, ChromeFacts::default());
         let tiles = s
             .state
@@ -21900,53 +21635,27 @@ mod tests {
         );
         s.dispatch(UiAction::SetBrushSize { value: 123.0 }).unwrap();
         assert!(s.state.customization.drawer.is_some());
-        let placement = s
-            .state
-            .customization
-            .drawer
-            .as_ref()
-            .unwrap()
-            .placement(&s.state.workspace.layout, viewport, &[400.0, 600.0])
-            .unwrap();
-        let facts = ChromeFacts {
-            content_drawer: Some(placement.bounds),
-            ..Default::default()
-        };
-        let point = |b: Bounds| [b.x + 10.0, b.y + 10.0];
-        assert!(
-            !chrome(
-                &mut s,
-                ChromeEvent::Contact {
-                    position: point(placement.anchor),
-                },
-                facts.clone()
-            )
-            .handled
-        );
+        assert!(contact_gestures::decide_surfaces(
+            &crate::session::surfaces::entries_of(s.open_surfaces()),
+            contact_gestures::SurfacePress::control(
+                None,
+                Some(crate::SteerTarget::yield_to_popup(crate::steer_panel_switch(Panel::Toolbar))),
+                contact_gestures::TapDevice::Mouse,
+                true,
+            ),
+        ).is_empty());
         activate(&mut s, 0);
         assert!(s.state.customization.drawer.is_none());
         activate(&mut s, 0);
-        // Another eligible tool in this toolbar selects and switches its drawer.
-        let other = ContentDrawer::for_tile(
-            &s.state.workspace.layout,
-            TileAnchor {
-                panel: Panel::Toolbar,
-                tile: tiles[1].id,
-            },
-        )
-        .unwrap()
-        .placement(&s.state.workspace.layout, viewport, &[0.0, 0.0])
-        .unwrap();
-        assert!(
-            !chrome(
-                &mut s,
-                ChromeEvent::Contact {
-                    position: point(other.anchor),
-                },
-                facts
-            )
-            .handled
-        );
+        assert!(contact_gestures::decide_surfaces(
+            &crate::session::surfaces::entries_of(s.open_surfaces()),
+            contact_gestures::SurfacePress::control(
+                None,
+                Some(crate::SteerTarget::yield_to_popup(crate::steer_panel_switch(Panel::Toolbar))),
+                contact_gestures::TapDevice::Mouse,
+                true,
+            ),
+        ).is_empty());
         activate(&mut s, 1);
         assert_eq!(
             s.state.customization.drawer.as_ref().unwrap().anchor.tile(),
@@ -21957,7 +21666,7 @@ mod tests {
         );
         assert_eq!(s.state.brush.tool, Tool::Eraser);
         let tool = s.state.brush.tool;
-        activate(&mut s, 6); // Color is a direct-open, non-selectable tile.
+        activate(&mut s, 6);
         assert_eq!(s.state.brush.tool, tool);
         assert_eq!(
             s.state.customization.drawer.as_ref().unwrap().columns,
@@ -21967,39 +21676,21 @@ mod tests {
         assert!(s.state.customization.drawer.is_none());
         activate(&mut s, 6);
         assert!(s.state.customization.expanded.is_none());
-        let reply = chrome(
-            &mut s,
-            ChromeEvent::Contact {
-                position: [900.0, 800.0],
-            },
-            ChromeFacts::default(),
-        );
-        assert!(!reply.paint);
+        let plan = contact_gestures::CanvasSurfacePlan::from_entries(&crate::session::surfaces::entries_of(s.open_surfaces()), &[]).unwrap();
+        assert!(plan.mouse.blocks_target && plan.touch.blocks_target && !plan.pen.blocks_target);
+        s.close_surfaces(&plan.mouse.surface_down).unwrap();
         assert!(s.state.customization.drawer.is_none());
-        // Explicit policy is for persistent column drawers: outside does not
-        // dismiss, without a per-platform special case.
         activate(&mut s, 6);
         s.state.customization.drawer.as_mut().unwrap().dismissal = DrawerDismissal::Explicit;
-        chrome(
-            &mut s,
-            ChromeEvent::Contact {
-                position: [900.0, 800.0],
-            },
-            ChromeFacts::default(),
-        );
+        s.sync_surfaces();
+        assert!(crate::session::surfaces::decide_canvas_mouse(s.open_surfaces()).is_empty());
         assert!(s.state.customization.drawer.is_some());
         activate(&mut s, 6);
         invoke(&mut s, CommandId::ZenMode);
         activate(&mut s, 6);
-        chrome(
-            &mut s,
-            ChromeEvent::Contact {
-                position: [900.0, 800.0],
-            },
-            ChromeFacts::default(),
-        );
+        let closing = crate::session::surfaces::decide_canvas_mouse(s.open_surfaces());
+        s.close_surfaces(&closing.surface_down).unwrap();
         assert!(!chrome(&mut s, ChromeEvent::Refresh, ChromeFacts::default()).chrome_hidden);
-        // Removing the originating tile also closes the transient drawer.
         activate(&mut s, 6);
         customize(&mut s, CustomizationAction::RemoveTool {
             panel: Panel::Toolbar,

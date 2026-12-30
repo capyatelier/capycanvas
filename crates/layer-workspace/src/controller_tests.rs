@@ -3118,7 +3118,7 @@ fn a_pending_switch_admits_only_host_reports_and_the_end_of_held_gestures_and_co
     f.input(serde_json::json!({"type":"form","action":{"type":"new"}}));
     f.input(serde_json::json!({"type":"submit","name":"Painting"}));
     let now = f.backend.now.get();
-    let drag = |phase| UiAction::DragWorkspace { item: DockItem::Group { group: 1 }, phase, position: [10., 10.], viewport: [1200., 900.], tabs: Default::default() };
+    let drag = |phase| UiAction::DragWorkspace { item: DockItem::Group { group: 1 }, phase, position: [10., 10.], viewport: [1200., 900.], tabs: Default::default(), drop_under: layer_ui::DropSurface::Canvas };
     let refused = [drag(ContactPhase::Down), drag(ContactPhase::Move), UiAction::Invoke { command: CommandId::AddLayer }];
     let admitted = [drag(ContactPhase::Up), drag(ContactPhase::Cancel), UiAction::CompleteRequest { id: 1, error: None },
         UiAction::WorkspaceManager { command: WorkspaceCommand::Manage }];

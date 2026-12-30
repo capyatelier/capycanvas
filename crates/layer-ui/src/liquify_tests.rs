@@ -859,3 +859,102 @@ fn multi_layer_liquify_joins_member_with_earlier_own_field_and_reconstructs_sele
     assert_eq!(s.engine.document().scene().paint(ha).unwrap(), &original_a);
     assert_eq!(s.engine.document().scene().paint(hb).unwrap(), &original_b);
 }
+
+#[test]
+fn repeat_surface_and_stale_opacity_closes_do_not_cut_liquify_amount_drag() {
+    let mut s = deformed();
+    s.set_viewport([1600.0, 1000.0], [1600, 1000]).unwrap();
+    let layers_group = s.state.workspace.layout.panel_group(Panel::Layers).unwrap();
+    let col = s.state.workspace.layout.collapsible_column_for_group(layers_group).unwrap();
+    s.dispatch(UiAction::Customize { action: CustomizationAction::SetColumnCollapsed { group: layers_group, collapsed: true } }).unwrap();
+    s.dispatch(UiAction::Customize { action: CustomizationAction::SetColumnAutoHide { column: col, auto_hide: true } }).unwrap();
+    s.dispatch(UiAction::Customize { action: CustomizationAction::SetColumnDrawers { column: col, drawers: false } }).unwrap();
+    s.dispatch(UiAction::Customize { action: CustomizationAction::ToggleColumnDrawer { group: layers_group, panel: Panel::Layers } }).unwrap();
+    let col_id = s.open_surfaces().iter()
+        .find(|o| matches!(o.kind, SurfaceKind::ColumnStack { open_column, .. } if open_column == col))
+        .expect("open auto-hide column")
+        .id();
+
+    invoke(&mut s, CommandId::LiquifyAdjust);
+    let liq = |phase, value| UiAction::ToolSettingContact { id: "liquify_amount".into(), phase, value, gesture_id: 0 };
+    let slider = s.test_controls()
+        .find_action(ControlSurface::ToolPanel, &liq(ContactPhase::Down, None))
+        .expect("liquify_amount control offer");
+    let current_amount = |s: &UiSession<Recorder>| {
+        s.state.tool_settings.iter().find(|t| t.id == "liquify_amount").unwrap().value
+    };
+    let open_opacity = |s: &mut UiSession<Recorder>, layer_id: u64| {
+        let epoch = s.state.document_file.epoch;
+        s.dispatch(UiAction::LayerGesture {
+            document_epoch: epoch,
+            document_revision: None,
+            surface: 1,
+            gesture: LayerGesture::Opacity(layer_id),
+        }).unwrap();
+    };
+
+    let cp0 = s.engine.checkpoint();
+    s.dispatch(UiAction::CloseSurfaces { ids: vec![col_id] }).unwrap();
+    assert!(s.open_surfaces().iter().all(|o| o.id() != col_id));
+    let cid1 = UiSession::<Recorder>::test_contact_id(101);
+    s.dispatch(ControlInput::down(slider, cid1, 0, liq(ContactPhase::Down, None))).unwrap();
+    s.dispatch(ControlInput::moved(cid1, liq(ContactPhase::Move, Some(0.55)))).unwrap();
+    assert!(s.liquify_preview_active());
+    assert_eq!(s.engine.checkpoint(), cp0);
+
+    s.dispatch(UiAction::CloseSurfaces { ids: vec![col_id] }).unwrap();
+    assert!(s.liquify_preview_active(), "repeat CloseSurfaces for already-closed surface must not end drag");
+    assert_eq!(s.engine.checkpoint(), cp0, "repeat CloseSurfaces must not commit intermediate amount");
+
+    s.dispatch(ControlInput::moved(cid1, liq(ContactPhase::Move, Some(0.25)))).unwrap();
+    s.dispatch(ControlInput::up(cid1, liq(ContactPhase::Up, None))).unwrap();
+    for frame in 1..=3 { s.frame(frame, frame).unwrap(); }
+    assert_eq!(s.engine.checkpoint(), cp0 + 1, "one undo step for the whole drag");
+    assert!((current_amount(&s) - 0.25).abs() < 1e-4, "final amount matches last dragged value");
+
+    let layer_id = s.state.layers[0].id;
+    open_opacity(&mut s, layer_id);
+    let gen1 = s.state.layer_tools.opacity_generation;
+    s.dispatch(UiAction::Layer { action: LayerAction::CloseOpacity { generation: Some(gen1) } }).unwrap();
+    assert_eq!(s.state.layer_tools.opacity_popup, None);
+
+    let cp1 = s.engine.checkpoint();
+    let slider2 = s.test_controls()
+        .find_action(ControlSurface::ToolPanel, &liq(ContactPhase::Down, None))
+        .expect("liquify_amount offer");
+    let cid2 = UiSession::<Recorder>::test_contact_id(102);
+    s.dispatch(ControlInput::down(slider2, cid2, 0, liq(ContactPhase::Down, None))).unwrap();
+    s.dispatch(ControlInput::moved(cid2, liq(ContactPhase::Move, Some(0.6)))).unwrap();
+    assert!(s.liquify_preview_active());
+    assert_eq!(s.engine.checkpoint(), cp1);
+
+    s.dispatch(UiAction::Layer { action: LayerAction::CloseOpacity { generation: Some(gen1) } }).unwrap();
+    assert!(s.liquify_preview_active(), "repeat CloseOpacity when already closed must not end drag");
+    assert_eq!(s.engine.checkpoint(), cp1);
+
+    s.dispatch(ControlInput::moved(cid2, liq(ContactPhase::Move, Some(0.85)))).unwrap();
+    s.dispatch(ControlInput::up(cid2, liq(ContactPhase::Up, None))).unwrap();
+    for frame in 4..=6 { s.frame(frame, frame).unwrap(); }
+    assert_eq!(s.engine.checkpoint(), cp1 + 1, "one undo step after repeat CloseOpacity");
+    assert!((current_amount(&s) - 0.85).abs() < 1e-4);
+
+    open_opacity(&mut s, layer_id);
+    let gen2 = s.state.layer_tools.opacity_generation;
+    assert_ne!(gen2, gen1);
+    let cp2 = s.engine.checkpoint();
+    let slider3 = s.test_controls()
+        .find_action(ControlSurface::ToolPanel, &liq(ContactPhase::Down, None))
+        .expect("liquify_amount offer");
+    let cid3 = UiSession::<Recorder>::test_contact_id(103);
+    s.dispatch(ControlInput::down(slider3, cid3, 0, liq(ContactPhase::Down, None))).unwrap();
+    s.dispatch(ControlInput::moved(cid3, liq(ContactPhase::Move, Some(0.45)))).unwrap();
+    s.dispatch(UiAction::Layer { action: LayerAction::CloseOpacity { generation: Some(gen1) } }).unwrap();
+    assert_eq!(s.state.layer_tools.opacity_popup, Some(layer_id), "old generation CloseOpacity leaves new Opacity open");
+    assert!(s.liquify_preview_active(), "old generation CloseOpacity keeps Liquify Amount drag running");
+    assert_eq!(s.engine.checkpoint(), cp2);
+    s.dispatch(ControlInput::moved(cid3, liq(ContactPhase::Move, Some(0.15)))).unwrap();
+    s.dispatch(ControlInput::up(cid3, liq(ContactPhase::Up, None))).unwrap();
+    for frame in 7..=9 { s.frame(frame, frame).unwrap(); }
+    assert_eq!(s.engine.checkpoint(), cp2 + 1);
+    assert!((current_amount(&s) - 0.15).abs() < 1e-4);
+}

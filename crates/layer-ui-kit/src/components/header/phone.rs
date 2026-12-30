@@ -323,6 +323,7 @@ pub fn mount_phone_bar<O: Copy + Eq + std::hash::Hash>(
         }
 
         let mut paint_active_grid = |out: &mut PaintCtx<'_, LocalHit, O>| {
+            out.with_steer(Some(ctk_scene::SteerTarget::keep(layer_ui::steer_phone_bar())), |out| {
             if layout.hidden {
                 for (tile_view, &rect) in content.view.tiles.iter().zip(tile_rects.iter()) {
                     if rect.is_empty() {
@@ -374,6 +375,7 @@ pub fn mount_phone_bar<O: Copy + Eq + std::hash::Hash>(
                     }
                 },
             );
+            });
         };
         if let Some(tx) = content.grid_transform {
             out.with_transform(tx, paint_active_grid);
@@ -409,6 +411,10 @@ pub fn mount_phone_bar<O: Copy + Eq + std::hash::Hash>(
     controls.parts
 }
 
+pub fn phone_slider_steer(index: usize) -> ctk_scene::SteerKey {
+    ctk_scene::SteerKey::hashed(0x41, &[index as u8])
+}
+
 pub fn mount_phone_sliders<O: Copy + Eq + std::hash::Hash>(
     out: &mut PaintCtx<'_, LocalHit, O>,
     owner: O,
@@ -430,12 +436,15 @@ pub fn mount_phone_sliders<O: Copy + Eq + std::hash::Hash>(
         if let Some((index, tap, generation)) = content.second_tap {
             let [track, thumb] = phone_slider_second_tap_rects(layout, index, fills[index], tap);
             let hit = controls.hit(PhonePart::SliderTrack(index));
-            out.with_exclusive_touch(|out| {
+            let entry = crate::components::brush_slider::brush_slider_preview_entry(
+                generation,
+                phone_slider_steer(index),
+                None,
+            );
+            out.in_popup(entry, |out| out.with_exclusive_touch(|out| {
                 out.hit_unconditional(track, hit);
                 out.hit_touch_only(thumb, hit);
-            });
-            let bounds = ctk_scene::PopupOutline::rectangular(thumb);
-            out.nonmodal(ctk_scene::NonmodalTransient { generation, opener: track, bounds, consume_outside: false });
+            }));
         }
         out.with_effect(content.effect, |out| {
             for (index, entry) in content.entries.iter().enumerate() {
@@ -453,7 +462,7 @@ pub fn mount_phone_sliders<O: Copy + Eq + std::hash::Hash>(
                 hit_layouts[index] = hit_layout;
                 let part = PhonePart::Slider(index);
                 let a11y_rect = entry.rect.intersect(viewport);
-                let state = out.with_exclusive_touch(|out| {
+                let state = out.with_steer(Some(ctk_scene::SteerTarget::keep(phone_slider_steer(index))), |out| out.with_exclusive_touch(|out| {
                     if !hit_layout.track_peek_hit.is_empty() {
                         let track_hit = controls.hit(PhonePart::SliderTrack(index));
                         out.hit_unconditional(hit_layout.track_peek_hit, track_hit);
@@ -473,7 +482,7 @@ pub fn mount_phone_sliders<O: Copy + Eq + std::hash::Hash>(
                             node
                         },
                     )
-                });
+                }));
                 paint_phone_edge_slider_layout(
                     out,
                     theme,
@@ -496,9 +505,6 @@ pub fn mount_phone_sliders<O: Copy + Eq + std::hash::Hash>(
             let bm_probe = LocalHit::probe(mount, bm_part.key());
             let bm_state = out.interaction_for_owned(&owner, &bm_probe, Some(bm_part.node()));
             let card_hit = controls.hit(PhonePart::SliderPreview);
-            let opener = hit_layouts[preview.index]
-                .track_peek_hit
-                .union(hit_layouts[preview.index].touch_thumb_hit);
             let _ = mount_brush_slider_preview(
                 out,
                 theme,
@@ -520,7 +526,7 @@ pub fn mount_phone_sliders<O: Copy + Eq + std::hash::Hash>(
                         localizer: preview.localizer,
                     },
                     generation: preview.generation,
-                    opener,
+                    steer: phone_slider_steer(preview.index),
                 },
                 card_hit,
                 |out, painted, label| {

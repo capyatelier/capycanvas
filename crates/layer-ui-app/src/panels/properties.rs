@@ -517,7 +517,7 @@ mod tests {
         fn handle(&mut self, ctx: &mut Self::EventCtx<'_>, _: Option<&ctk::RoutedHit<u8, u8>>, _: Rect, input: ComponentInput<'_, u8, u8>) -> Update<AppIntent> {
             let ComponentInput::Pointer(ev, _) = input else { return Update::ignored() };
             let pctx = crate::panels::PanelEventCtx {
-                panel_mount: ctx.mount, is_primary: true, snapshot: None, live_snapshot: None,
+                panel_mount: ctx.mount, is_primary: true, snapshot: None, live_snapshot: None, live_layout: None,
                 hits: &ctx.hits, parts: &ctx.parts, scroll_offsets: &[], scroll_bindings: &ctx.nodes, outer_scroll: None, scale: 1.0,
                 next_action_seq: &mut ctx.seq, bubbles: &mut ctx.bubbles, control_surface: None, bar_slot: None,
             };
@@ -550,16 +550,20 @@ mod tests {
 
         let leave = PointerEvent::mouse(MouseButton::Primary, PointerPhase::Leave, [40.0, 60.0], [400.0, 400.0], 10);
         let u2 = comps.route_pointer(&mut ctx, &hits, leave);
-        assert!(u2.ops.iter().any(|op| matches!(op, UpdateOp::Intent(AppIntent::Session(crate::SessionCommand::Ui(UiAction::Control { input: layer_ui::ControlInput::Cancel { .. } }))))));
+        assert!(u2.ops.iter().any(|op| matches!(op, UpdateOp::Intent(AppIntent::Session(crate::SessionCommand::Ui { action: UiAction::Control { input: layer_ui::ControlInput::Cancel { .. } }, .. })))));
         assert!(!ctx.panel.has_extra_interaction());
 
         let is_remove = |op: &UpdateOp<AppIntent>| match op {
-            UpdateOp::Intent(AppIntent::Session(crate::SessionCommand::Ui(
-                UiAction::CurveEditor { action: CurveEditorAction::RemoveAt { point_count: Some(2), first_point: Some(_), .. }, .. },
-            ))) => true,
-            UpdateOp::Intent(AppIntent::Session(crate::SessionCommand::Ui(UiAction::Control {
-                input: layer_ui::ControlInput::DoubleTap { action, .. },
-            }))) => matches!(
+            UpdateOp::Intent(AppIntent::Session(crate::SessionCommand::Ui {
+                action: UiAction::CurveEditor { action: CurveEditorAction::RemoveAt { point_count: Some(2), first_point: Some(_), .. }, .. },
+                ..
+            })) => true,
+            UpdateOp::Intent(AppIntent::Session(crate::SessionCommand::Ui {
+                action: UiAction::Control {
+                    input: layer_ui::ControlInput::DoubleTap { action, .. },
+                },
+                ..
+            })) => matches!(
                 action.as_ref(),
                 UiAction::CurveEditor { action: CurveEditorAction::RemoveAt { point_count: Some(2), first_point: Some(_), .. }, .. }
             ),

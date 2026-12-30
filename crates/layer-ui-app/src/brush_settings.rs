@@ -43,8 +43,6 @@ pub enum BrushItem {
     Library(LibraryItem),
 }
 
-const PEN_POPOVER: &str = "brush-settings-pen-popover";
-
 #[derive(Default)]
 pub(crate) struct BrushSettingsHost {
     pub(crate) form: FormHost<DialogItem>,
@@ -269,6 +267,7 @@ fn setting_row<'a>(host: &'a BrushSettingsHost, row: &'a BrushSettingRow) -> For
         indent: true,
         dynamics: row.has_pen_settings().then_some(details),
         pen_expanded: host.dynamics.open_key() == Some(row.setting.id),
+        pen_steer: (!details.dynamics.is_empty()).then(|| brush_dynamics_steer(row.setting.id)),
         reset: row.changed.then_some(&*row.default_tooltip),
         trailing: None,
         editor: host.numeric.editing_field(&brush_item),
@@ -595,6 +594,7 @@ fn body<'a>(view: &'a BrushSettingsView, host: &'a BrushSettingsHost) -> Form<'a
                         indent: true,
                         dynamics: None,
                         pen_expanded: false,
+                        pen_steer: None,
                         reset: None,
                         trailing: Some(remove_toggle(&binding.remove_tooltip)),
                         editor: host.numeric.editing_field(&brush_item),
@@ -1506,9 +1506,9 @@ fn part_update(ctx: &mut CapyEventCtx<'_>, part: FormPart<DialogItem>, hit: Loca
         && view(ctx.snapshot()).and_then(|view| view.row(id)).is_some_and(BrushSettingRow::has_pen_settings)
     {
         let anchor = ctx.rect_of(hit).unwrap_or_default();
-        let host = &mut ctx.state_mut().brush_settings;
-        host.anchor_dynamics(anchor);
-        host.dynamics.toggle(id);
+        let state = ctx.state_mut();
+        state.brush_settings.anchor_dynamics(anchor);
+        state.brush_settings.dynamics.toggle(id);
         let update = Update::consumed().with_rebuild();
         return match node { Some(node) => update.with_focus(node), None => update };
     }
@@ -1844,11 +1844,37 @@ pub(crate) fn focus_lost(ctx: &mut CapyEventCtx<'_>, node: accesskit::NodeId) ->
 }
 
 pub(crate) fn dismiss(state: &mut HostState, generation: Option<u64>) -> bool {
-    let dismissed = state.brush_settings.dynamics.dismiss(PEN_POPOVER, generation);
+    let dismissed = state.brush_settings.dynamics.dismiss(generation);
     if dismissed {
         let _ = state.brush_settings.numeric.cancel();
     }
     dismissed
+}
+
+fn brush_dynamics_steer(setting: &str) -> ctk_scene::SteerKey {
+    ctk_scene::SteerKey::hashed(0x44, setting.as_bytes())
+}
+
+pub(crate) fn dynamics_surface_entry(
+    state: &HostState,
+    snap: &UiSnapshot,
+    parent: Option<ctk_scene::SurfaceId>,
+) -> Option<ctk_scene::SurfaceEntry> {
+    let view = snap.brush_settings.as_deref()?;
+    if view.page != LibraryPage::Brush || !view.available {
+        return None;
+    }
+    let host = &state.brush_settings;
+    let generation = host.dynamics.generation()?;
+    let row = view.row(host.dynamics.open_key()?)?;
+    host.dynamics_scroll.as_ref()?;
+    let mut entry = ctk_scene::SurfaceEntry::new(
+        ctk_scene::SurfaceId::popover(generation),
+        ctk_scene::SurfacePreset::POPUP_PASS_THROUGH,
+    )
+    .with_steered_by(ctk_scene::SteerKeys::one(brush_dynamics_steer(row.setting.id)));
+    entry.parent = parent;
+    Some(entry)
 }
 
 fn mount_pen_popover(frame: &CapyCtx<'_>, out: &mut crate::retained::CapyPaintCtx<'_>, parts: &mut ctk::PartTable<OverlayPart>, mount: ctk::MountId,
@@ -1857,10 +1883,12 @@ fn mount_pen_popover(frame: &CapyCtx<'_>, out: &mut crate::retained::CapyPaintCt
     use layer_ui_kit::components::number_row::{NumberRow, NumberRowLayout, NumberRowMode, PenDynamicsPopover, resolve_slider_fill_and_text, zero_fill};
     let state = frame.state();
     let host = &state.brush_settings;
+    let snap = frame.frame().snapshot?;
+    let entry = dynamics_surface_entry(state, snap, None)?;
     let row = view.row(host.dynamics.open_key()?)?;
     let scroll = host.dynamics_scroll.as_ref()?;
     let title = view_text(frame, layer_ui::MessageId::BRUSH_SETTINGS_PEN_DYNAMICS)?;
-    let loc = &frame.frame().snapshot?.settings.localization;
+    let loc = &snap.settings.localization;
     let more = (!row.pen.is_empty() && !row.setting.details.dynamics.is_empty()).then(|| {
         let count = |message, count: usize| {
             let mut args = layer_ui::FluentArgs::new();
@@ -1895,80 +1923,81 @@ fn mount_pen_popover(frame: &CapyCtx<'_>, out: &mut crate::retained::CapyPaintCt
     };
     let scope = out.begin_overlay();
     let focus = out.replace_focus_kind(ctk::FocusScopeKind::Popover);
-    let popup = PenDynamicsPopover::paint(out, theme, host.dynamics_anchor.translate(0.0, -host.form.scroll().presented_offset_y()), viewport, &title, &row.setting, Some((&link, parts_height)));
-    let scroll_part = OverlayPart::DialogBody(OverlayScroll::PenDynamics.key());
-    let scroll_hit = parts.register_hit(mount, scroll_part.part_key(), scroll_part);
-    let mut bind = |part: FormPart<DialogItem>, _: &str| {
-        let overlay = OverlayPart::Form(part);
-        let node = overlay.node().expect("form parts have nodes");
-        (parts.register_hit(mount, overlay.part_key(), overlay), node)
-    };
-    let state_of = |out: &mut crate::retained::CapyPaintCtx<'_>, hit: LocalHit, node| out.interaction_for_owned(&ComponentKey::BrushSettings, &hit, Some(node));
-    let (surface, _) = bind(part(BrushItem::PenPopover, FormTarget::Activate), "");
-    popup.outline.input_rects(out.corner_curve(), |rect| { out.hit_unconditional(rect, surface); });
-    let area = crate::brush_library::scroll_area(frame, OverlayScroll::PenDynamics, popup.rows, popup.rows_height);
-    let mut thumb = |out: &mut crate::retained::CapyPaintCtx<'_>, part: FormPart<DialogItem>, track, fill| out.slider_thumb(&state.allocator, PropertyTarget::FormSlider(ctk::hash_key(part)), track, false, fill);
-    scroll.paint(out, theme, area, scroll_hit, |out, _| {
-        popup.paint_labels(out, theme, &row.setting);
-        for (index, dynamic) in row.setting.details.dynamics.iter().enumerate() {
-            let rect = popup.row(&theme.metrics, index);
-            let brush_item = BrushItem::Dynamic(dynamic.setting.id);
-            let id = item(brush_item);
-            let (slider_hit, slider_node) = bind(part(brush_item, FormTarget::Slider), "");
-            let (readout_hit, readout_node) = bind(part(brush_item, FormTarget::Readout), "");
-            let (slider_state, readout_state) = (state_of(out, slider_hit, slider_node), state_of(out, readout_hit, readout_node));
-            let value = host.form.slider_value(id, dynamic.setting.value);
-            let (fill, readout) = resolve_slider_fill_and_text(&dynamic.setting.numeric, value);
-            let editor = host.numeric.editing_field(&brush_item);
-            let layout = NumberRowLayout::for_control(out, theme, ToolNumberStyle::Inline, rect, &dynamic.setting.numeric, ("", editor.is_none().then_some(readout.as_str())), slider_state);
-            let track = layout.track_rect.unwrap_or(layout.hit_rect);
-            let thumb_transform = thumb(out, part(brush_item, FormTarget::Slider), track, fill);
-            NumberRow {
-                layout, label: "", readout: &readout,
-                mode: NumberRowMode::Slider { fill, zero: zero_fill(&dynamic.setting.numeric), thumb_transform },
-                slider: layer_ui_kit::CapySlider::Labeled,
-                row_state: slider_state, readout_state,
-                editor: editor.map(|(field, _)| field), invalid: editor.is_some_and(|(_, bad)| bad),
-            }.paint(out, theme);
-            MountedNumericControl {
-                slider: Some((slider_hit, slider_node, layout.hit_rect, true)),
-                readout: Some((readout_hit, readout_node)),
-                readout_drags_track: false,
+    let popup_rect = out.in_popup(entry, |out| {
+        let popup = PenDynamicsPopover::paint(out, theme, host.dynamics_anchor.translate(0.0, -host.form.scroll().presented_offset_y()), viewport, &title, &row.setting, Some((&link, parts_height)));
+        let scroll_part = OverlayPart::DialogBody(OverlayScroll::PenDynamics.key());
+        let scroll_hit = parts.register_hit(mount, scroll_part.part_key(), scroll_part);
+        let mut bind = |part: FormPart<DialogItem>, _: &str| {
+            let overlay = OverlayPart::Form(part);
+            let node = overlay.node().expect("form parts have nodes");
+            (parts.register_hit(mount, overlay.part_key(), overlay), node)
+        };
+        let state_of = |out: &mut crate::retained::CapyPaintCtx<'_>, hit: LocalHit, node| out.interaction_for_owned(&ComponentKey::BrushSettings, &hit, Some(node));
+        let (surface, _) = bind(part(BrushItem::PenPopover, FormTarget::Activate), "");
+        out.hit_popup_outline(popup.outline, surface);
+        let area = crate::brush_library::scroll_area(frame, OverlayScroll::PenDynamics, popup.rows, popup.rows_height);
+        let mut thumb = |out: &mut crate::retained::CapyPaintCtx<'_>, part: FormPart<DialogItem>, track, fill| out.slider_thumb(&state.allocator, PropertyTarget::FormSlider(ctk::hash_key(part)), track, false, fill);
+        scroll.paint(out, theme, area, scroll_hit, |out, _| {
+            popup.paint_labels(out, theme, &row.setting);
+            for (index, dynamic) in row.setting.details.dynamics.iter().enumerate() {
+                let rect = popup.row(&theme.metrics, index);
+                let brush_item = BrushItem::Dynamic(dynamic.setting.id);
+                let id = item(brush_item);
+                let (slider_hit, slider_node) = bind(part(brush_item, FormTarget::Slider), "");
+                let (readout_hit, readout_node) = bind(part(brush_item, FormTarget::Readout), "");
+                let (slider_state, readout_state) = (state_of(out, slider_hit, slider_node), state_of(out, readout_hit, readout_node));
+                let value = host.form.slider_value(id, dynamic.setting.value);
+                let (fill, readout) = resolve_slider_fill_and_text(&dynamic.setting.numeric, value);
+                let editor = host.numeric.editing_field(&brush_item);
+                let layout = NumberRowLayout::for_control(out, theme, ToolNumberStyle::Inline, rect, &dynamic.setting.numeric, ("", editor.is_none().then_some(readout.as_str())), slider_state);
+                let track = layout.track_rect.unwrap_or(layout.hit_rect);
+                let thumb_transform = thumb(out, part(brush_item, FormTarget::Slider), track, fill);
+                NumberRow {
+                    layout, label: "", readout: &readout,
+                    mode: NumberRowMode::Slider { fill, zero: zero_fill(&dynamic.setting.numeric), thumb_transform },
+                    slider: layer_ui_kit::CapySlider::Labeled,
+                    row_state: slider_state, readout_state,
+                    editor: editor.map(|(field, _)| field), invalid: editor.is_some_and(|(_, bad)| bad),
+                }.paint(out, theme);
+                MountedNumericControl {
+                    slider: Some((slider_hit, slider_node, layout.hit_rect, true)),
+                    readout: Some((readout_hit, readout_node)),
+                    readout_drags_track: false,
+                    parent,
+                    author: "",
+                    label: &dynamic.setting.label,
+                    editable: true,
+                    numeric: &dynamic.setting.numeric,
+                    value,
+                    layout,
+                    editor,
+                    enabled: true,
+                    loc,
+                }.mount(out, ComponentKey::BrushSettings, popup.rows, |_, _, _| {});
+            }
+            let area = Rect { x: popup.parts.x - indent, width: popup.parts.width + indent, ..popup.parts };
+            parts_form.paint(out, theme, area, FormStyle::BrushColumn, &mut FormBinding {
+                owner: ComponentKey::BrushSettings,
                 parent,
-                author: "",
-                label: &dynamic.setting.label,
-                editable: true,
-                numeric: &dynamic.setting.numeric,
-                value,
-                layout,
-                editor,
-                enabled: true,
+                clip: popup.rows,
+                bind: &mut bind,
+                thumb: &mut thumb,
+                rows: None,
+                strip: None,
                 loc,
-            }.mount(out, ComponentKey::BrushSettings, popup.rows, |_, _, _| {});
-        }
-        let area = Rect { x: popup.parts.x - indent, width: popup.parts.width + indent, ..popup.parts };
-        parts_form.paint(out, theme, area, FormStyle::BrushColumn, &mut FormBinding {
-            owner: ComponentKey::BrushSettings,
-            parent,
-            clip: popup.rows,
-            bind: &mut bind,
-            thumb: &mut thumb,
-            rows: None,
-            strip: None,
-            loc,
-            missing_images: None,
-            top_fade: false,
+                missing_images: None,
+                top_fade: false,
+            });
         });
+        let (link_hit, link_node) = bind(part(BrushItem::PenCurveLink, FormTarget::Activate), "");
+        let link_state = state_of(out, link_hit, link_node);
+        popup.mount_link(out, theme, &link, (link_hit, link_node, link_state), (ComponentKey::BrushSettings, parent, popup.outline.rect));
+        popup.outline.rect
     });
-    let (link_hit, link_node) = bind(part(BrushItem::PenCurveLink, FormTarget::Activate), "");
-    let link_state = state_of(out, link_hit, link_node);
-    popup.mount_link(out, theme, &link, (link_hit, link_node, link_state), (ComponentKey::BrushSettings, parent, popup.outline.rect));
-    let generation = host.dynamics.generation(PEN_POPOVER);
     out.stamp_owner(ComponentKey::BrushSettings);
     out.replace_focus_kind(focus);
     out.end_overlay(scope);
-    out.nonmodal(ctk_scene::NonmodalTransient { generation, opener: host.dynamics_anchor, bounds: popup.outline, consume_outside: false });
-    Some(popup.outline.rect)
+    Some(popup_rect)
 }
 
 fn view_text(frame: &CapyCtx<'_>, message: layer_ui::MessageId) -> Option<std::sync::Arc<str>> {

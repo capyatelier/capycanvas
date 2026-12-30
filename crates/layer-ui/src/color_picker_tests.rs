@@ -14,10 +14,9 @@ fn malformed_chrome_contact_is_dropped_without_side_effects() {
     for platform in Platform::ALL {
         let mut s=session(platform);
         let before=serde_json::to_value(&s.state).unwrap();let checkpoint=s.engine.checkpoint();
-        for position in [[f32::NAN,300.],[300.,f32::INFINITY]] {
-            let reply=s.input(UiInput::Chrome {event:ChromeEvent::Contact{position},
-                facts:ChromeFacts{popup_open:true,..Default::default()},viewport:[1200.,900.]}).unwrap();
-            assert!(!reply.handled && !reply.dismiss_popups);
+        for viewport in [[f32::NAN,900.],[1200.,f32::INFINITY]] {
+            assert!(s.input(UiInput::Chrome {event:ChromeEvent::Contact,
+                facts:ChromeFacts{popup_open:true,..Default::default()},viewport}).is_err());
             assert_eq!(serde_json::to_value(&s.state).unwrap(),before);assert_eq!(s.engine.checkpoint(),checkpoint);
         }
     }
@@ -616,13 +615,10 @@ fn color_picker_size_and_style_are_settings_and_navigator_stays_navigation() {
     assert_eq!(drawer.placed_column_widths(&s.layout_resolve_input(), [1200., 800.]).unwrap(), [360.]);
     assert_eq!(drawer.dismissal, DrawerDismissal::Explicit);
     s.state.customization.drawer = Some(drawer.clone());
-    chrome(
-        &mut s,
-        ChromeEvent::Contact {
-            position: [900., 20.],
-        },
-        ChromeFacts::default(),
-    );
+    s.sync_surfaces();
+    let closing = crate::session::surfaces::decide_canvas_mouse(s.open_surfaces());
+    assert!(closing.is_empty());
+    s.close_surfaces(&closing.surface_down).unwrap();
     assert_eq!(s.state.customization.drawer, Some(drawer.clone()));
     assert_eq!(
         s.state

@@ -773,6 +773,26 @@ pub(crate) fn opacity_receipt(snapshot: &UiSnapshot) -> Option<u64> {
         tools.opacity_surface, layer, tools.opacity_generation)))
 }
 
+pub(crate) fn opacity_surface_entry(
+    snapshot: &UiSnapshot,
+    mount: ctk::MountId,
+    parent: Option<ctk_scene::SurfaceId>,
+) -> Option<ctk_scene::SurfaceEntry> {
+    let tools = &snapshot.document.layer_tools;
+    if tools.opacity_surface != hash_key(mount) {
+        return None;
+    }
+    let generation = opacity_receipt(snapshot)?;
+    let layer = tools.opacity_popup?;
+    let mut entry = ctk_scene::SurfaceEntry::new(
+        ctk_scene::SurfaceId::popover(generation),
+        ctk_scene::SurfacePreset::POPUP_PASS_THROUGH,
+    )
+    .with_steered_by(ctk_scene::SteerKeys::one(layer_opacity_steer(mount, layer)));
+    entry.parent = parent;
+    Some(entry)
+}
+
 fn paint_layers_content(ctx: &mut PanelContentContext<'_>, body: Rect, state: &LayersPaintState<'_>) -> Option<Rect> {
     let (snapshot, m) = (ctx.snapshot, ctx.theme.metrics);
     let doc_id_str = active_document_id_str(snapshot);
@@ -881,16 +901,18 @@ fn paint_layers_content(ctx: &mut PanelContentContext<'_>, body: Rect, state: &L
     });
     if let Some(header) = frame.header { paint_layers_header(ctx, header, doc_id_arc.as_ref(), state.numbers, opacity_anchor.is_none()); }
     if let Some(footer) = frame.footer { paint_layers_footer(ctx, footer); }
-    if let (Some(generation), Some((anchor, layer))) = (open, opacity_anchor) {
-        ctx.with_overlay(|ctx| {
+    if let (Some(generation), Some((anchor, layer))) = (open, opacity_anchor)
+        && let Some(entry) = opacity_surface_entry(snapshot, ctx.panel_mount, None)
+    {
+        ctx.with_overlay(|ctx| ctx.with_popup(entry, |ctx| {
             let popup = layer_ui_kit::components::number_row::PanelPopover::number(&mut ctx.paint, ctx.theme, anchor, Rect::from_size(ctx.viewport));
-            ctx.bind_popover(popup.outline, anchor, generation, generation, false);
+            ctx.bind_popover_surface(popup.outline, generation);
             let label = snapshot.settings.localization.text(MessageId::RESOURCES_OPACITY);
             state.numbers.paint_number(ctx, popup.content, super::tool_settings::BoundNumber {
                 id: SliderId::LayerOpacity(layer.id), label: &label, tooltip: &label, numeric: &NumericControl::layer_opacity(), value: layer.opacity,
                 style: layer_ui_kit::components::controls::ToolNumberStyle::Panel, dynamics: None, reset: None, enabled: tools.controls.opacity,
             });
-        });
+        }));
     }
     rename_box
 }
@@ -911,10 +933,10 @@ fn paint_layers_header(ctx: &mut PanelContentContext<'_>, rect: Rect, doc_id: Op
     let blend_enabled = controls.blend && ed.is_some() && tools.blend_menu.is_some();
     let blend_state = ctx.interaction_for(&blend_part, Some(blend_node)).with(Interaction::DISABLED, !blend_enabled);
     ctx.with_inventory(|paint, theme, record| paint_panel_menu(paint, theme, layer_ui_kit::CapyMenuButton::Standard, hs.blend, None, blend_label, blend_state, record));
-    if blend_enabled { ctx.paint.popup_trigger(hs.blend, blend_node, ctk::PopupGroup::siblings("layer-blend")); }
-    super::bind_button_target(ctx, hs.blend, blend_part, blend_node, blend_label, PanelButtonOptions {
+    let trigger = blend_enabled.then(|| ctk::PopupTrigger::new(ctk::PopupGroup::siblings("layer-blend"), blend_node));
+    ctx.with_popup_trigger(trigger, |ctx| super::bind_button_target(ctx, hs.blend, blend_part, blend_node, blend_label, PanelButtonOptions {
         enabled: blend_enabled, has_popup: true, author_id: Some("layer-blend"), ..Default::default()
-    });
+    }));
     let opacity_label = loc.text(MessageId::RESOURCES_OPACITY);
     numbers.paint_number_bound(ctx, hs.slider, super::tool_settings::BoundNumber {
         id: SliderId::LayerOpacity(layer_id), label: "", tooltip: &opacity_label, numeric: &NumericControl::layer_opacity(), value: opacity,
@@ -984,30 +1006,34 @@ fn paint_layer_row(ctx: &mut PanelContentContext<'_>, state: &LayersPaintState<'
     interaction.row = ctx.interaction_for(&row_part, Some(row_node));
     let focus = crate::panel_ctx::MountedFocus::Button;
     let owner = ctx.component_key();
-    let body_hit = ctx.mount_control(view.row, row_part, focus.control(row_node, CursorIcon::Default), None);
+    let body_hit = ctx.with_steer(Some(ctk_scene::SteerTarget::keep(layer_opacity_steer(ctx.panel_mount, layer.id))), |ctx| {
+        ctx.mount_control(view.row, row_part, focus.control(row_node, CursorIcon::Default), None)
+    });
     if ctx.snapshot.settings.platform == layer_ui::Platform::Windows && view.rename_box.is_none() && let Some((hit, _)) = body_hit {
         focus.register(&mut ctx.paint, owner, hit, LayerRowSemantics::name(row_node));
     }
     let children = body_hit.map(|(hit, _)| ctx.paint.begin_growing_hit_children(&hit));
-    for (control, rect) in view.controls() {
-        let node = LayerRowSemantics::control(row_node, control);
-        if control == LayerRowControl::Content {
-            if let Some((hit, _)) = body_hit {
-                interaction.set(control, ctx.paint.interaction_for_owned(&owner, &hit, Some(node)));
-                focus.register(&mut ctx.paint, owner, hit, node);
+    ctx.with_steer(Some(ctk_scene::SteerTarget::keep(layer_opacity_steer(ctx.panel_mount, layer.id))), |ctx| {
+        for (control, rect) in view.controls() {
+            let node = LayerRowSemantics::control(row_node, control);
+            if control == LayerRowControl::Content {
+                if let Some((hit, _)) = body_hit {
+                    interaction.set(control, ctx.paint.interaction_for_owned(&owner, &hit, Some(node)));
+                    focus.register(&mut ctx.paint, owner, hit, node);
+                }
+                continue;
             }
-            continue;
+            let key = row_control_key(document, layer.id, control);
+            let action = control.action(layer);
+            let part_key = super::PanelPartKey::Action(key);
+            interaction.set(control, ctx.interaction_for_part(&part_key, Some(node)).with(Interaction::DISABLED, action.is_none()));
+            if let Some(action) = action {
+                ctx.mount_control(rect, PanelPart::Action { key, action: wrap_row_action(document, action) }, focus.control(node, CursorIcon::Default), None);
+                ctx.parts.declare_tip(&part_key, ctx.snapshot.settings.localization.text(control.label(layer)));
+                ctx.parts.mark_icon_tip(&part_key);
+            }
         }
-        let key = row_control_key(document, layer.id, control);
-        let action = control.action(layer);
-        let part_key = super::PanelPartKey::Action(key);
-        interaction.set(control, ctx.interaction_for_part(&part_key, Some(node)).with(Interaction::DISABLED, action.is_none()));
-        if let Some(action) = action {
-            ctx.mount_control(rect, PanelPart::Action { key, action: wrap_row_action(document, action) }, focus.control(node, CursorIcon::Default), None);
-            ctx.parts.declare_tip(&part_key, ctx.snapshot.settings.localization.text(control.label(layer)));
-            ctx.parts.mark_icon_tip(&part_key);
-        }
-    }
+    });
     let rn = ctx.scoped_node(LAYER_RENAME_NODE_ID);
     if let Some(rect) = view.rename_box {
         interaction.rename = ctx.interaction_for(&PanelPart::LayerRenameInput { id: layer.id }, Some(rn));
@@ -1028,6 +1054,10 @@ fn paint_layer_row(ctx: &mut PanelContentContext<'_>, state: &LayersPaintState<'
         });
     }
     (view.rename_box.map(|r| r.translate(0.0, -ctx.paint.scroll_y())), view.slots.thumb)
+}
+
+fn layer_opacity_steer(mount: ctk::MountId, layer_id: u64) -> ctk_scene::SteerKey {
+    ctk_scene::SteerKey::hashed(0x45, &ctk::hash_key((mount, layer_id)).to_le_bytes())
 }
 
 fn paint_layers_footer(ctx: &mut PanelContentContext<'_>, rect: Rect) {
@@ -1382,7 +1412,7 @@ mod tests {
         let mut panel = LayersPanel::new(ScrollAreaKey(1), None);
         let (mut seq, mut bubbles, parts, hits, nodes) = (1u64, layer_ui_kit::components::bubble::BubbleInteraction::default(), crate::targets::ScenePartTables::default(), crate::hit::SceneHits::new(layer_ui::CAPY_CORNER_CURVE), crate::targets::ScrollBindings::default());
         let mut pctx = PanelEventCtx {
-            panel_mount: MountId::new(WidgetId::next(), MountGeneration::INITIAL), is_primary: true, snapshot: None, live_snapshot: None,
+            panel_mount: MountId::new(WidgetId::next(), MountGeneration::INITIAL), is_primary: true, snapshot: None, live_snapshot: None, live_layout: None,
             hits: &hits, parts: &parts, scroll_offsets: &[], scroll_bindings: &nodes, outer_scroll: None, scale: 1.0, next_action_seq: &mut seq, bubbles: &mut bubbles,
             control_surface: None, bar_slot: None,
         };
@@ -1390,12 +1420,12 @@ mod tests {
         ev.modifiers = KeyModifiers { ctrl: true, shift: true, ..KeyModifiers::default() };
         let mask_p = PanelPart::Action { key: mask_action_key(0, 42), action: UiAction::Layer { action: LayerAction::Select { id: 42, mask: true } } };
         let u1 = panel.handle_pointer(&ev, Some(&mask_p), Rect::new(0.0, 0.0, 28.0, 28.0), &mut pctx);
-        assert!(u1.ops.iter().any(|op| matches!(op, UpdateOp::Intent(AppIntent::Session(crate::SessionCommand::Ui(action))) if matches!(action.unscoped(), UiAction::Selection { action: SelectionAction::LoadThumbnail { id: 42, mask: true, shift: true, .. } }))));
+        assert!(u1.ops.iter().any(|op| matches!(op, UpdateOp::Intent(AppIntent::Session(crate::SessionCommand::Ui { action, .. })) if matches!(action.unscoped(), UiAction::Selection { action: SelectionAction::LoadThumbnail { id: 42, mask: true, shift: true, .. } }))));
 
         ev.modifiers = KeyModifiers { shift: true, ..KeyModifiers::default() };
         let sel_p = PanelPart::Action { key: sel_action_key(0, 42), action: UiAction::Layer { action: LayerAction::ToggleSelection { id: 42 } } };
         let u2 = panel.handle_pointer(&ev, Some(&sel_p), Rect::new(0.0, 0.0, 26.0, 26.0), &mut pctx);
-        assert!(u2.ops.iter().any(|op| matches!(op, UpdateOp::Intent(AppIntent::Session(crate::SessionCommand::Ui(action))) if matches!(action.unscoped(), UiAction::Layer { action: LayerAction::SelectRow { id: 42, extend: true, toggle: true } }))));
+        assert!(u2.ops.iter().any(|op| matches!(op, UpdateOp::Intent(AppIntent::Session(crate::SessionCommand::Ui { action, .. })) if matches!(action.unscoped(), UiAction::Layer { action: LayerAction::SelectRow { id: 42, extend: true, toggle: true } }))));
 
         let stale_mask = PanelPart::Action { key: mask_action_key(1, 42), action: UiAction::Layer { action: LayerAction::Select { id: 42, mask: true } } };
         let stale = panel.handle_pointer(&ev, Some(&stale_mask), Rect::new(0., 0., 28., 28.), &mut pctx);
@@ -2016,7 +2046,7 @@ mod tests {
                 _ => None,
             })).expect("Painter Layers control");
             for (phase, pos) in [(ContactPhase::Down, [100., 24.]), (ContactPhase::Move, [720., 450.]), (ContactPhase::Up, [720., 450.])] {
-                compact_session.dispatch(UiAction::Bubble { action: BubbleAction::Drag { grab, phase, position: pos, viewport: VIEWPORT, velocity: None } }).unwrap();
+                compact_session.dispatch(UiAction::Bubble { action: BubbleAction::Drag { grab, phase, position: pos, viewport: VIEWPORT, velocity: None, drop_under: layer_ui::DropSurface::Canvas } }).unwrap();
             }
             let snap = apply_host_measurements(&mut compact_session, VIEWPORT, 1., 1);
             let bubble = snap.bubbles.iter().find(|b| b.view.kind == layer_ui::BubbleKind::Layers).unwrap();

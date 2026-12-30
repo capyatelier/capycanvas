@@ -489,13 +489,19 @@ fn quick_menu_finger_tap_midpoint_and_outside_pen_vs_mouse_rules() {
     assert!(s.state.customization.quick_menu.is_none(), "second two-finger tap closes without reopening");
 
     s.dispatch(UiAction::QuickMenu { action: QuickMenuAction::Open { menu: STARTER_QUICK_MENU_ID, tab: None, origin: Some([500.0, 400.0]) } }).unwrap();
-    let mouse_out = s.input(UiInput::Pointer { id: 10, phase: ContactPhase::Down, kind: PointerKind::Mouse, button: PointerButton::Primary, position: [50.0, 50.0], time_ns: 400_000_000 }).unwrap();
-    assert!(mouse_out.handled && !mouse_out.paint);
+    let plan = contact_gestures::CanvasSurfacePlan::from_entries(&crate::session::surfaces::entries_of(s.open_surfaces()), &[]).unwrap();
+    assert!(plan.mouse.blocks_target && plan.touch.blocks_target && !plan.pen.blocks_target);
+    s.close_surfaces(&plan.mouse.surface_down).unwrap();
     assert!(s.state.customization.quick_menu.is_none());
 
     s.dispatch(UiAction::QuickMenu { action: QuickMenuAction::Open { menu: STARTER_QUICK_MENU_ID, tab: None, origin: Some([500.0, 400.0]) } }).unwrap();
-    let pen_out = s.input(UiInput::Pointer { id: 11, phase: ContactPhase::Down, kind: PointerKind::Pen, button: PointerButton::Primary, position: [50.0, 50.0], time_ns: 500_000_000 }).unwrap();
-    assert!(pen_out.paint, "pen stroke outside quick menu closes it and paints at once");
+    let plan = contact_gestures::CanvasSurfacePlan::from_entries(&crate::session::surfaces::entries_of(s.open_surfaces()), &[]).unwrap();
+    assert!(!plan.pen.surface_down.is_empty() && plan.pen.surface_up.is_empty());
+    let pen_out = s.input_with_dismiss(
+        UiInput::Pointer { id: 11, phase: ContactPhase::Down, kind: PointerKind::Pen, button: PointerButton::Primary, position: [50.0, 50.0], time_ns: 500_000_000 },
+        &plan.pen.surface_down,
+    ).unwrap();
+    assert!(pen_out.paint, "pen stroke outside quick menu paints at once");
     assert!(s.state.customization.quick_menu.is_none());
 }
 
@@ -633,12 +639,12 @@ fn quick_menu_drag_from_outside_copies_and_rolls_back_dock_and_bubbles() {
         tb_group.body().y + tb_group.tiles.as_ref().unwrap().tiles[0].y + 10.0,
     ];
     let item = DockItem::Tile { panel: Panel::Toolbar, tile: tb_tile.id };
-    s.dispatch(UiAction::DragWorkspace { item, phase: ContactPhase::Down, position: tb_tile_pos, viewport: vp, tabs: Default::default() }).unwrap();
-    s.dispatch(UiAction::DragWorkspace { item, phase: ContactPhase::Move, position: qm_body_center, viewport: vp, tabs: Default::default() }).unwrap();
+    s.dispatch(UiAction::DragWorkspace { item, phase: ContactPhase::Down, position: tb_tile_pos, viewport: vp, tabs: Default::default(), drop_under: DropSurface::Chrome }).unwrap();
+    s.dispatch(UiAction::DragWorkspace { item, phase: ContactPhase::Move, position: qm_body_center, viewport: vp, tabs: Default::default(), drop_under: DropSurface::QuickMenu }).unwrap();
     let overlay = s.state.customization.quick_menu_drag.as_ref().expect("drop overlay over quick menu");
     assert!(overlay.copy && overlay.drop_hint.is_some());
     assert!(s.workspace_update().drag.unwrap().drop_hint.is_none());
-    s.dispatch(UiAction::DragWorkspace { item, phase: ContactPhase::Up, position: qm_body_center, viewport: vp, tabs: Default::default() }).unwrap();
+    s.dispatch(UiAction::DragWorkspace { item, phase: ContactPhase::Up, position: qm_body_center, viewport: vp, tabs: Default::default(), drop_under: DropSurface::QuickMenu }).unwrap();
     assert_eq!(s.durable_workspace().layout, layout_before);
     assert!(!s.workspace_history.can_undo());
     assert!(s.state.notice.is_none());
@@ -647,41 +653,41 @@ fn quick_menu_drag_from_outside_copies_and_rolls_back_dock_and_bubbles() {
     assert!(tiles.iter().any(|t| t.control == tb_tile.control));
 
     s.dispatch(UiAction::QuickMenu {
-        action: QuickMenuAction::DragControl { control: ToolbarControl::Command { command: CommandId::FlipVertical }, phase: ContactPhase::Down, position: [40.0, 40.0], viewport: vp },
+        action: QuickMenuAction::DragControl { control: ToolbarControl::Command { command: CommandId::FlipVertical }, phase: ContactPhase::Down, position: [40.0, 40.0], viewport: vp, drop_under: DropSurface::Chrome },
     }).unwrap();
     s.dispatch(UiAction::QuickMenu {
-        action: QuickMenuAction::DragControl { control: ToolbarControl::Command { command: CommandId::FlipVertical }, phase: ContactPhase::Move, position: [100.0, 100.0], viewport: vp },
+        action: QuickMenuAction::DragControl { control: ToolbarControl::Command { command: CommandId::FlipVertical }, phase: ContactPhase::Move, position: [100.0, 100.0], viewport: vp, drop_under: DropSurface::Canvas },
     }).unwrap();
     assert!(s.state.customization.quick_menu_drag.is_none());
     s.dispatch(UiAction::QuickMenu {
-        action: QuickMenuAction::DragControl { control: ToolbarControl::Command { command: CommandId::FlipVertical }, phase: ContactPhase::Up, position: [100.0, 100.0], viewport: vp },
+        action: QuickMenuAction::DragControl { control: ToolbarControl::Command { command: CommandId::FlipVertical }, phase: ContactPhase::Up, position: [100.0, 100.0], viewport: vp, drop_under: DropSurface::Canvas },
     }).unwrap();
     let QuickMenuTabContent::Toolbar { tiles, .. } = &s.state.settings.effective_quick_menus(&s.state.localization)[0].tabs[0].content else { unreachable!() };
     assert_eq!(tiles.len(), 10);
 
     let brush_grab = BubbleGrab::Variant { variant: ToolVariant::BrushPreset { id: layer_core::DefaultBrushPreset::Airbrush as u32 } };
-    s.dispatch(UiAction::Bubble { action: BubbleAction::Drag { grab: brush_grab, phase: ContactPhase::Down, position: [300.0, 300.0], viewport: vp, velocity: None } }).unwrap();
-    s.dispatch(UiAction::Bubble { action: BubbleAction::Drag { grab: brush_grab, phase: ContactPhase::Move, position: qm_body_center, viewport: vp, velocity: None } }).unwrap();
+    s.dispatch(UiAction::Bubble { action: BubbleAction::Drag { grab: brush_grab, phase: ContactPhase::Down, position: [300.0, 300.0], viewport: vp, velocity: None, drop_under: DropSurface::Canvas } }).unwrap();
+    s.dispatch(UiAction::Bubble { action: BubbleAction::Drag { grab: brush_grab, phase: ContactPhase::Move, position: qm_body_center, viewport: vp, velocity: None, drop_under: DropSurface::QuickMenu } }).unwrap();
     assert!(s.state.customization.quick_menu_drag.as_ref().is_some_and(|d| d.copy && d.drop_hint.is_some()));
-    s.dispatch(UiAction::Bubble { action: BubbleAction::Drag { grab: brush_grab, phase: ContactPhase::Up, position: qm_body_center, viewport: vp, velocity: None } }).unwrap();
+    s.dispatch(UiAction::Bubble { action: BubbleAction::Drag { grab: brush_grab, phase: ContactPhase::Up, position: qm_body_center, viewport: vp, velocity: None, drop_under: DropSurface::QuickMenu } }).unwrap();
     assert!(s.state.workspace.layout.bubbles.bubbles.is_empty());
     assert!(!s.workspace_history.can_undo());
     let QuickMenuTabContent::Toolbar { tiles, .. } = &s.state.settings.effective_quick_menus(&s.state.localization)[0].tabs[0].content else { unreachable!() };
     assert_eq!(tiles.len(), 11);
 
     let medium_grab = BubbleGrab::Variant { variant: ToolVariant::BrushGroup { group: ToolGroup::Pen } };
-    s.dispatch(UiAction::Bubble { action: BubbleAction::Drag { grab: medium_grab, phase: ContactPhase::Down, position: [300.0, 300.0], viewport: vp, velocity: None } }).unwrap();
-    s.dispatch(UiAction::Bubble { action: BubbleAction::Drag { grab: medium_grab, phase: ContactPhase::Move, position: qm_body_center, viewport: vp, velocity: None } }).unwrap();
+    s.dispatch(UiAction::Bubble { action: BubbleAction::Drag { grab: medium_grab, phase: ContactPhase::Down, position: [300.0, 300.0], viewport: vp, velocity: None, drop_under: DropSurface::Canvas } }).unwrap();
+    s.dispatch(UiAction::Bubble { action: BubbleAction::Drag { grab: medium_grab, phase: ContactPhase::Move, position: qm_body_center, viewport: vp, velocity: None, drop_under: DropSurface::QuickMenu } }).unwrap();
     assert!(s.state.customization.quick_menu_drag.is_none());
-    s.dispatch(UiAction::Bubble { action: BubbleAction::Drag { grab: medium_grab, phase: ContactPhase::Cancel, position: qm_body_center, viewport: vp, velocity: None } }).unwrap();
+    s.dispatch(UiAction::Bubble { action: BubbleAction::Drag { grab: medium_grab, phase: ContactPhase::Cancel, position: qm_body_center, viewport: vp, velocity: None, drop_under: DropSurface::Canvas } }).unwrap();
 
     let layers_group = s.layout(vp).groups.into_iter().find(|g| g.panels.contains(&Panel::Layers)).unwrap();
     let layers_pos = [layers_group.bounds.x + 20.0, layers_group.bounds.y + 18.0];
     let layers_item = DockItem::Panel { panel: Panel::Layers };
-    s.dispatch(UiAction::DragWorkspace { item: layers_item, phase: ContactPhase::Down, position: layers_pos, viewport: vp, tabs: Default::default() }).unwrap();
-    s.dispatch(UiAction::DragWorkspace { item: layers_item, phase: ContactPhase::Move, position: qm_tab_center, viewport: vp, tabs: Default::default() }).unwrap();
+    s.dispatch(UiAction::DragWorkspace { item: layers_item, phase: ContactPhase::Down, position: layers_pos, viewport: vp, tabs: Default::default(), drop_under: DropSurface::Chrome }).unwrap();
+    s.dispatch(UiAction::DragWorkspace { item: layers_item, phase: ContactPhase::Move, position: qm_tab_center, viewport: vp, tabs: Default::default(), drop_under: DropSurface::QuickMenu }).unwrap();
     assert!(s.state.customization.quick_menu_drag.as_ref().is_some_and(|d| d.copy && d.drop_hint.is_some()));
-    s.dispatch(UiAction::DragWorkspace { item: layers_item, phase: ContactPhase::Up, position: qm_tab_center, viewport: vp, tabs: Default::default() }).unwrap();
+    s.dispatch(UiAction::DragWorkspace { item: layers_item, phase: ContactPhase::Up, position: qm_tab_center, viewport: vp, tabs: Default::default(), drop_under: DropSurface::QuickMenu }).unwrap();
     assert_eq!(s.durable_workspace().layout, layout_before);
     assert!(!s.workspace_history.can_undo());
     assert_eq!(s.state.settings.effective_quick_menus(&s.state.localization)[0].tabs.len(), 6);
@@ -692,10 +698,10 @@ fn quick_menu_drag_from_outside_copies_and_rolls_back_dock_and_bubbles() {
     let brushes_pos = [brushes_group.bounds.x + 20.0, brushes_group.bounds.y + 18.0];
     let brushes_item = DockItem::Panel { panel: Panel::Brushes };
     let qm_now = s.quick_menu_current_bounds(vp).unwrap();
-    s.dispatch(UiAction::DragWorkspace { item: brushes_item, phase: ContactPhase::Down, position: brushes_pos, viewport: vp, tabs: Default::default() }).unwrap();
-    s.dispatch(UiAction::DragWorkspace { item: brushes_item, phase: ContactPhase::Move, position: [qm_now.x + 20.0, qm_now.y + 18.0], viewport: vp, tabs: Default::default() }).unwrap();
+    s.dispatch(UiAction::DragWorkspace { item: brushes_item, phase: ContactPhase::Down, position: brushes_pos, viewport: vp, tabs: Default::default(), drop_under: DropSurface::Chrome }).unwrap();
+    s.dispatch(UiAction::DragWorkspace { item: brushes_item, phase: ContactPhase::Move, position: [qm_now.x + 20.0, qm_now.y + 18.0], viewport: vp, tabs: Default::default(), drop_under: DropSurface::QuickMenu }).unwrap();
     assert!(s.state.customization.quick_menu_drag.as_ref().is_some_and(|d| !d.copy));
-    s.dispatch(UiAction::DragWorkspace { item: brushes_item, phase: ContactPhase::Up, position: [qm_now.x + 20.0, qm_now.y + 18.0], viewport: vp, tabs: Default::default() }).unwrap();
+    s.dispatch(UiAction::DragWorkspace { item: brushes_item, phase: ContactPhase::Up, position: [qm_now.x + 20.0, qm_now.y + 18.0], viewport: vp, tabs: Default::default(), drop_under: DropSurface::QuickMenu }).unwrap();
     assert_eq!(s.state.settings.effective_quick_menus(&s.state.localization)[0].tabs.len(), 6);
     assert_eq!(s.state.customization.quick_menu.as_ref().unwrap().tabs.as_ref().unwrap().active, Panel::Brushes);
     assert_eq!(saves_count(&s), base_saves);
@@ -703,10 +709,10 @@ fn quick_menu_drag_from_outside_copies_and_rolls_back_dock_and_bubbles() {
     let multi = s.layout(vp).groups.into_iter().find(|g| g.panels.len() > 1).unwrap();
     let multi_pos = [multi.bounds.x + 20.0, multi.bounds.y + 18.0];
     let multi_item = DockItem::Group { group: multi.id };
-    s.dispatch(UiAction::DragWorkspace { item: multi_item, phase: ContactPhase::Down, position: multi_pos, viewport: vp, tabs: Default::default() }).unwrap();
-    s.dispatch(UiAction::DragWorkspace { item: multi_item, phase: ContactPhase::Move, position: [qm_now.x + 20.0, qm_now.y + 18.0], viewport: vp, tabs: Default::default() }).unwrap();
+    s.dispatch(UiAction::DragWorkspace { item: multi_item, phase: ContactPhase::Down, position: multi_pos, viewport: vp, tabs: Default::default(), drop_under: DropSurface::Chrome }).unwrap();
+    s.dispatch(UiAction::DragWorkspace { item: multi_item, phase: ContactPhase::Move, position: [qm_now.x + 20.0, qm_now.y + 18.0], viewport: vp, tabs: Default::default(), drop_under: DropSurface::QuickMenu }).unwrap();
     assert!(s.state.customization.quick_menu_drag.is_none());
-    s.dispatch(UiAction::DragWorkspace { item: multi_item, phase: ContactPhase::Cancel, position: [qm_now.x + 20.0, qm_now.y + 18.0], viewport: vp, tabs: Default::default() }).unwrap();
+    s.dispatch(UiAction::DragWorkspace { item: multi_item, phase: ContactPhase::Cancel, position: [qm_now.x + 20.0, qm_now.y + 18.0], viewport: vp, tabs: Default::default(), drop_under: DropSurface::Canvas }).unwrap();
 
     let mut s2 = session(Platform::Gtk);
     s2.set_viewport(vp, [1440, 900]).unwrap();
@@ -717,8 +723,8 @@ fn quick_menu_drag_from_outside_copies_and_rolls_back_dock_and_bubbles() {
     s2.dispatch(UiAction::Customize { action: CustomizationAction::SetColumnCollapsed { group: col_group.id, collapsed: true } }).unwrap();
     s2.dispatch(UiAction::Customize { action: CustomizationAction::ToggleColumnDrawer { group: col_group.id, panel: Panel::Layers } }).unwrap();
     let bubble_grab = BubbleGrab::Variant { variant: ToolVariant::BrushPreset { id: layer_core::DefaultBrushPreset::Pencil as u32 } };
-    s2.dispatch(UiAction::Bubble { action: BubbleAction::Drag { grab: bubble_grab, phase: ContactPhase::Down, position: [540.0, 500.0], viewport: vp, velocity: None } }).unwrap();
-    s2.dispatch(UiAction::Bubble { action: BubbleAction::Drag { grab: bubble_grab, phase: ContactPhase::Up, position: [540.0, 500.0], viewport: vp, velocity: None } }).unwrap();
+    s2.dispatch(UiAction::Bubble { action: BubbleAction::Drag { grab: bubble_grab, phase: ContactPhase::Down, position: [540.0, 500.0], viewport: vp, velocity: None, drop_under: DropSurface::Canvas } }).unwrap();
+    s2.dispatch(UiAction::Bubble { action: BubbleAction::Drag { grab: bubble_grab, phase: ContactPhase::Up, position: [540.0, 500.0], viewport: vp, velocity: None, drop_under: DropSurface::Canvas } }).unwrap();
     s2.dispatch(UiAction::QuickMenu {
         action: QuickMenuAction::Open { menu: STARTER_QUICK_MENU_ID, tab: None, origin: Some([760.0, 440.0]) },
     }).unwrap();
@@ -737,9 +743,9 @@ fn quick_menu_drag_from_outside_copies_and_rolls_back_dock_and_bubbles() {
     let drag_start = [col_drawer_bounds.x + 20.0, col_drawer_bounds.y + 18.0];
     let drop_at = [qm2.x + 24.0, qm2.y + 18.0];
     let panel_item = DockItem::Panel { panel: Panel::Layers };
-    s2.dispatch(UiAction::DragWorkspace { item: panel_item, phase: ContactPhase::Down, position: drag_start, viewport: vp, tabs: Default::default() }).unwrap();
-    s2.dispatch(UiAction::DragWorkspace { item: panel_item, phase: ContactPhase::Move, position: drop_at, viewport: vp, tabs: Default::default() }).unwrap();
-    s2.dispatch(UiAction::DragWorkspace { item: panel_item, phase: ContactPhase::Up, position: drop_at, viewport: vp, tabs: Default::default() }).unwrap();
+    s2.dispatch(UiAction::DragWorkspace { item: panel_item, phase: ContactPhase::Down, position: drag_start, viewport: vp, tabs: Default::default(), drop_under: DropSurface::Chrome }).unwrap();
+    s2.dispatch(UiAction::DragWorkspace { item: panel_item, phase: ContactPhase::Move, position: drop_at, viewport: vp, tabs: Default::default(), drop_under: DropSurface::QuickMenu }).unwrap();
+    s2.dispatch(UiAction::DragWorkspace { item: panel_item, phase: ContactPhase::Up, position: drop_at, viewport: vp, tabs: Default::default(), drop_under: DropSurface::QuickMenu }).unwrap();
     assert_eq!(s2.durable_workspace().layout, durable_before);
     assert_eq!(s2.state.workspace.layout.bubbles, bubbles_before);
     assert_eq!(s2.state.customization.column_drawers.len(), column_drawers_before.len());
@@ -761,10 +767,10 @@ fn quick_menu_drag_from_outside_copies_and_rolls_back_dock_and_bubbles() {
     let first_grab = BubbleGrab::Tile { panel: Panel::Toolbar, tile: s2.state.workspace.layout.panel(Panel::Toolbar).unwrap().tiles()[0].id };
     let other_grab = BubbleGrab::Variant { variant: ToolVariant::BrushPreset { id: layer_core::DefaultBrushPreset::Airbrush as u32 } };
     let inside_body = [qm2.x + 24.0, qm2.y + TAB_BAR_HEIGHT + 24.0];
-    s2.dispatch(UiAction::Bubble { action: BubbleAction::Drag { grab: first_grab, phase: ContactPhase::Down, position: [40.0, 200.0], viewport: vp, velocity: None } }).unwrap();
-    s2.dispatch(UiAction::Bubble { action: BubbleAction::Drag { grab: other_grab, phase: ContactPhase::Up, position: inside_body, viewport: vp, velocity: None } }).unwrap();
+    s2.dispatch(UiAction::Bubble { action: BubbleAction::Drag { grab: first_grab, phase: ContactPhase::Down, position: [40.0, 200.0], viewport: vp, velocity: None, drop_under: DropSurface::Chrome } }).unwrap();
+    s2.dispatch(UiAction::Bubble { action: BubbleAction::Drag { grab: other_grab, phase: ContactPhase::Up, position: inside_body, viewport: vp, velocity: None, drop_under: DropSurface::QuickMenu } }).unwrap();
     assert_eq!(s2.state.workspace.layout.panel(qm_panel).unwrap().tiles().len(), tiles_before);
-    s2.dispatch(UiAction::Bubble { action: BubbleAction::Drag { grab: first_grab, phase: ContactPhase::Up, position: inside_body, viewport: vp, velocity: None } }).unwrap();
+    s2.dispatch(UiAction::Bubble { action: BubbleAction::Drag { grab: first_grab, phase: ContactPhase::Up, position: inside_body, viewport: vp, velocity: None, drop_under: DropSurface::QuickMenu } }).unwrap();
     assert_eq!(s2.state.workspace.layout.panel(qm_panel).unwrap().tiles().len(), tiles_before + 1);
 }
 
@@ -802,12 +808,12 @@ fn quick_menu_inside_drag_move_cross_tab_copy_tab_reorder_bin_and_canvas_tear_of
     let item = DockItem::Tile { panel: qm_panel, tile: first_tile.id };
     let start_pos = [qm_bounds.x + 24.0, qm_bounds.y + TAB_BAR_HEIGHT + 24.0];
     let end_pos = [qm_bounds.x + qm_bounds.width - 12.0, qm_bounds.y + qm_bounds.height - 12.0];
-    s.dispatch(UiAction::DragWorkspace { item, phase: ContactPhase::Down, position: start_pos, viewport: vp, tabs: Default::default() }).unwrap();
+    s.dispatch(UiAction::DragWorkspace { item, phase: ContactPhase::Down, position: start_pos, viewport: vp, tabs: Default::default(), drop_under: DropSurface::QuickMenu }).unwrap();
     let bin = s.state.customization.quick_menu_drag.as_ref().and_then(|d| d.bin).expect("bin shown for menu tile");
     assert!(bin.y > qm_bounds.y + qm_bounds.height);
-    s.dispatch(UiAction::DragWorkspace { item, phase: ContactPhase::Move, position: end_pos, viewport: vp, tabs: Default::default() }).unwrap();
+    s.dispatch(UiAction::DragWorkspace { item, phase: ContactPhase::Move, position: end_pos, viewport: vp, tabs: Default::default(), drop_under: DropSurface::QuickMenu }).unwrap();
     assert!(s.state.customization.quick_menu_drag.as_ref().is_some_and(|d| !d.copy && d.drop_hint.is_some()));
-    s.dispatch(UiAction::DragWorkspace { item, phase: ContactPhase::Up, position: end_pos, viewport: vp, tabs: Default::default() }).unwrap();
+    s.dispatch(UiAction::DragWorkspace { item, phase: ContactPhase::Up, position: end_pos, viewport: vp, tabs: Default::default(), drop_under: DropSurface::QuickMenu }).unwrap();
     assert!(!s.workspace_history.can_undo());
     assert_eq!(s.state.workspace.layout.panel(qm_panel).unwrap().tiles().last().unwrap().id, first_tile.id);
 
@@ -819,26 +825,26 @@ fn quick_menu_inside_drag_move_cross_tab_copy_tab_reorder_bin_and_canvas_tear_of
     let tools_tab_pos = [tab_bounds[2].x + tab_bounds[2].width * 0.5, tab_bounds[2].y + 18.0];
     let color_tab_pos = [tab_bounds[3].x + tab_bounds[3].width * 0.5, tab_bounds[3].y + 18.0];
     let tools_before = s.state.workspace.layout.panel(tools_panel).unwrap().tiles().len();
-    s.dispatch(UiAction::DragWorkspace { item, phase: ContactPhase::Down, position: end_pos, viewport: vp, tabs: Default::default() }).unwrap();
-    s.dispatch(UiAction::DragWorkspace { item, phase: ContactPhase::Move, position: color_tab_pos, viewport: vp, tabs: Default::default() }).unwrap();
+    s.dispatch(UiAction::DragWorkspace { item, phase: ContactPhase::Down, position: end_pos, viewport: vp, tabs: Default::default(), drop_under: DropSurface::QuickMenu }).unwrap();
+    s.dispatch(UiAction::DragWorkspace { item, phase: ContactPhase::Move, position: color_tab_pos, viewport: vp, tabs: Default::default(), drop_under: DropSurface::QuickMenu }).unwrap();
     assert!(s.state.customization.quick_menu_drag.as_ref().is_some_and(|d| d.hovered_tab.is_none() && d.drop_hint.is_none()));
-    s.dispatch(UiAction::DragWorkspace { item, phase: ContactPhase::Move, position: tools_tab_pos, viewport: vp, tabs: Default::default() }).unwrap();
+    s.dispatch(UiAction::DragWorkspace { item, phase: ContactPhase::Move, position: tools_tab_pos, viewport: vp, tabs: Default::default(), drop_under: DropSurface::QuickMenu }).unwrap();
     assert!(s.state.customization.quick_menu_drag.as_ref().is_some_and(|d| d.copy && d.hovered_tab == Some(tools_panel)));
-    s.dispatch(UiAction::DragWorkspace { item, phase: ContactPhase::Up, position: tools_tab_pos, viewport: vp, tabs: Default::default() }).unwrap();
+    s.dispatch(UiAction::DragWorkspace { item, phase: ContactPhase::Up, position: tools_tab_pos, viewport: vp, tabs: Default::default(), drop_under: DropSurface::QuickMenu }).unwrap();
     assert_eq!(s.state.workspace.layout.panel(tools_panel).unwrap().tiles().len(), tools_before + 1);
     assert_eq!(s.state.workspace.layout.panel(qm_panel).unwrap().tiles().len(), 9);
 
     let near_canvas = [qm_bounds.x - 30.0, qm_bounds.y + 60.0];
-    s.dispatch(UiAction::DragWorkspace { item, phase: ContactPhase::Down, position: end_pos, viewport: vp, tabs: Default::default() }).unwrap();
-    s.dispatch(UiAction::DragWorkspace { item, phase: ContactPhase::Move, position: near_canvas, viewport: vp, tabs: Default::default() }).unwrap();
-    s.dispatch(UiAction::DragWorkspace { item, phase: ContactPhase::Up, position: near_canvas, viewport: vp, tabs: Default::default() }).unwrap();
+    s.dispatch(UiAction::DragWorkspace { item, phase: ContactPhase::Down, position: end_pos, viewport: vp, tabs: Default::default(), drop_under: DropSurface::QuickMenu }).unwrap();
+    s.dispatch(UiAction::DragWorkspace { item, phase: ContactPhase::Move, position: near_canvas, viewport: vp, tabs: Default::default(), drop_under: DropSurface::Canvas }).unwrap();
+    s.dispatch(UiAction::DragWorkspace { item, phase: ContactPhase::Up, position: near_canvas, viewport: vp, tabs: Default::default(), drop_under: DropSurface::Canvas }).unwrap();
     assert_eq!(s.state.workspace.layout.panel(qm_panel).unwrap().tiles().len(), 9);
     assert!(s.state.workspace.layout.bubbles.bubbles.is_empty());
 
     let far_canvas = [qm_bounds.x - 160.0, qm_bounds.y + 60.0];
-    s.dispatch(UiAction::DragWorkspace { item, phase: ContactPhase::Down, position: end_pos, viewport: vp, tabs: Default::default() }).unwrap();
-    s.dispatch(UiAction::DragWorkspace { item, phase: ContactPhase::Move, position: far_canvas, viewport: vp, tabs: Default::default() }).unwrap();
-    s.dispatch(UiAction::DragWorkspace { item, phase: ContactPhase::Up, position: far_canvas, viewport: vp, tabs: Default::default() }).unwrap();
+    s.dispatch(UiAction::DragWorkspace { item, phase: ContactPhase::Down, position: end_pos, viewport: vp, tabs: Default::default(), drop_under: DropSurface::QuickMenu }).unwrap();
+    s.dispatch(UiAction::DragWorkspace { item, phase: ContactPhase::Move, position: far_canvas, viewport: vp, tabs: Default::default(), drop_under: DropSurface::Canvas }).unwrap();
+    s.dispatch(UiAction::DragWorkspace { item, phase: ContactPhase::Up, position: far_canvas, viewport: vp, tabs: Default::default(), drop_under: DropSurface::Canvas }).unwrap();
     assert_eq!(s.state.workspace.layout.panel(qm_panel).unwrap().tiles().len(), 9);
     assert_eq!(s.state.workspace.layout.bubbles.bubbles.len(), 1);
 
@@ -848,10 +854,10 @@ fn quick_menu_inside_drag_move_cross_tab_copy_tab_reorder_bin_and_canvas_tear_of
         viewport: vp,
     }).unwrap();
     let bin_center = [bin.x + bin.width * 0.5, bin.y + bin.height * 0.5];
-    s.dispatch(UiAction::DragWorkspace { item, phase: ContactPhase::Down, position: end_pos, viewport: vp, tabs: Default::default() }).unwrap();
-    s.dispatch(UiAction::DragWorkspace { item, phase: ContactPhase::Move, position: bin_center, viewport: vp, tabs: Default::default() }).unwrap();
+    s.dispatch(UiAction::DragWorkspace { item, phase: ContactPhase::Down, position: end_pos, viewport: vp, tabs: Default::default(), drop_under: DropSurface::QuickMenu }).unwrap();
+    s.dispatch(UiAction::DragWorkspace { item, phase: ContactPhase::Move, position: bin_center, viewport: vp, tabs: Default::default(), drop_under: DropSurface::Canvas }).unwrap();
     assert!(s.state.customization.quick_menu_drag.as_ref().is_some_and(|d| d.bin_hovered));
-    s.dispatch(UiAction::DragWorkspace { item, phase: ContactPhase::Up, position: bin_center, viewport: vp, tabs: Default::default() }).unwrap();
+    s.dispatch(UiAction::DragWorkspace { item, phase: ContactPhase::Up, position: bin_center, viewport: vp, tabs: Default::default(), drop_under: DropSurface::Canvas }).unwrap();
     assert_eq!(s.state.workspace.layout.panel(qm_panel).unwrap().tiles().len(), 8);
     let undo_id = s.state.notice.as_ref().unwrap().id;
     s.dispatch(UiAction::Notice { id: undo_id, accept: true, action: None }).unwrap();
@@ -894,10 +900,10 @@ fn quick_menu_inside_drag_move_cross_tab_copy_tab_reorder_bin_and_canvas_tear_of
         action: QuickMenuAction::Open { menu: STARTER_QUICK_MENU_ID, tab: Some(QuickMenuTabKey::Toolbar { id: STARTER_QUICK_MENU_TOOLBAR_ID }), origin: Some(near_bottom) },
     }).unwrap();
     let bottom_bounds = s.quick_menu_current_bounds(vp).unwrap();
-    s.dispatch(UiAction::DragWorkspace { item, phase: ContactPhase::Down, position: [bottom_bounds.x + 24.0, bottom_bounds.y + 50.0], viewport: vp, tabs: Default::default() }).unwrap();
+    s.dispatch(UiAction::DragWorkspace { item, phase: ContactPhase::Down, position: [bottom_bounds.x + 24.0, bottom_bounds.y + 50.0], viewport: vp, tabs: Default::default(), drop_under: DropSurface::QuickMenu }).unwrap();
     let bin_above = s.state.customization.quick_menu_drag.as_ref().and_then(|d| d.bin).expect("bin moves above when no room below");
     assert!(bin_above.y + bin_above.height < bottom_bounds.y);
-    s.dispatch(UiAction::DragWorkspace { item, phase: ContactPhase::Cancel, position: [bottom_bounds.x + 24.0, bottom_bounds.y + 50.0], viewport: vp, tabs: Default::default() }).unwrap();
+    s.dispatch(UiAction::DragWorkspace { item, phase: ContactPhase::Cancel, position: [bottom_bounds.x + 24.0, bottom_bounds.y + 50.0], viewport: vp, tabs: Default::default(), drop_under: DropSurface::Canvas }).unwrap();
 }
 
 #[test]
@@ -1580,7 +1586,7 @@ fn quick_menu_opening_place_uses_canvas_center_after_chrome_contact() {
         time_ns: 1,
     }).unwrap();
     s.input(UiInput::Chrome {
-        event: ChromeEvent::Contact { position: [24.0, 200.0] },
+        event: ChromeEvent::Contact,
         facts: ChromeFacts::default(),
         viewport: [1280.0, 800.0],
     }).unwrap();
@@ -1847,6 +1853,7 @@ fn quick_menu_cancelled_drag_restores_tab_and_unchanged_close_does_not_overwrite
         position: [500.0, 420.0],
         viewport: vp,
         tabs: Default::default(),
+        drop_under: DropSurface::QuickMenu,
     }).unwrap();
     s.dispatch(UiAction::QuickMenu {
         action: QuickMenuAction::SelectTab { menu: STARTER_QUICK_MENU_ID, panel: qm_key.panel(), top_left: None },
@@ -1879,6 +1886,7 @@ fn quick_menu_cancelled_drag_restores_tab_and_unchanged_close_does_not_overwrite
         position: dock_start,
         viewport: vp,
         tabs: Default::default(),
+        drop_under: DropSurface::Chrome,
     }).unwrap();
     s.dispatch(UiAction::QuickMenu {
         action: QuickMenuAction::SelectTab { menu: STARTER_QUICK_MENU_ID, panel: qm_key.panel(), top_left: None },
@@ -1890,6 +1898,7 @@ fn quick_menu_cancelled_drag_restores_tab_and_unchanged_close_does_not_overwrite
         [1100.0, 720.0],
         vp,
         Default::default(),
+        DropSurface::Canvas,
     ).unwrap();
     assert_eq!(
         s.state.customization.quick_menu.as_ref().unwrap().columns[0][0],

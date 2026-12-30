@@ -2133,7 +2133,7 @@ mod tests {
                         active_workspace: Some("paint"), workspace_fallback: MessageId::WORKSPACE_WORKSPACES,
                         workspace_ready: true, settings_open: false, zen_mode: false, zen_icon: "capy-looking-up",
                         geometry: self.geom, tools: &[], header_offers: None, color_pair: None,
-                        drawer: self.drawer, zen_hidden: false, open_menu: None,
+                        drawer: self.drawer, fixed_settings: false, zen_hidden: false, open_menu: None,
                     };
                     let _ = mounted::mount_header(out, 1, self.mount, self.frame, Some(content));
                 }
@@ -2340,7 +2340,7 @@ mod tests {
             let mount = out.mount_id(&1).unwrap();
             let content = mounted::HeaderContent { geometry, model, drag: None, edit_drag: None, canvas_info: true, tools: &[], header_offers: None, color_pair: None, active_workspace,
                 workspace_fallback: MessageId::WORKSPACE_WORKSPACES, workspace_ready: true, settings_open: false,
-                zen_mode: false, zen_icon: "capy-looking-up", drawer: None, zen_hidden: false, open_menu: None };
+                zen_mode: false, zen_icon: "capy-looking-up", drawer: None, fixed_settings: false, zen_hidden: false, open_menu: None };
             receipt = mounted::mount_header(out, 1, mount, frame, Some(content)).1.workspace_switcher;
         });
         (cmds, receipt)

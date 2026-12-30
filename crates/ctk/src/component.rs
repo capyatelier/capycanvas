@@ -187,12 +187,14 @@ pub trait Component: Sized {
     ) -> Option<R> { None }
     fn takes_wheel(_ctx: &Self::EventCtx<'_>, _target: &Self::Target) -> bool { false }
     fn takes_secondary_press(_ctx: &Self::EventCtx<'_>, _target: &Self::Target) -> bool { false }
+    fn opened_popup(_ctx: &Self::EventCtx<'_>, _ops: &[crate::UpdateOp<Self::Msg>]) -> bool { false }
     fn scroll_view<'a, 'b>(&'a mut self, _ctx: &'a mut Self::EventCtx<'b>, _target: &Self::Target) -> Option<&'a mut ScrollView> { None }
     fn can_reuse(&self) -> bool { true }
     fn presence(&self, _ctx: &Self::BuildCtx<'_>) -> Presence { Presence::Live }
     fn translation(&self, _ctx: &Self::BuildCtx<'_>) -> [f32; 2] { [0.0, 0.0] }
     fn live_scalar(&self, _ctx: &Self::BuildCtx<'_>, _key: u64) -> Option<f32> { None }
     fn live_clip(&self, _ctx: &Self::BuildCtx<'_>, _key: u64) -> Option<(Rect, ctk_scene::Radii)> { None }
+    fn bind_surface(&self, _ctx: &Self::BuildCtx<'_>, _slot: crate::hit::SurfaceSlot) -> Option<ctk_scene::SurfaceId> { None }
     fn build(&mut self, ctx: &mut BuildInputs<'_, '_, Self>, out: &mut PaintCtx<'_, Self::Target, Self::Key>);
     #[cfg(debug_assertions)]
     fn verify_cached(&self, _ctx: &mut BuildInputs<'_, '_, Self>, _out: &mut PaintCtx<'_, Self::Target, Self::Key>) -> bool { false }
@@ -234,16 +236,16 @@ pub(crate) fn point_in_expanded_rect(rect: Rect, pos: [f32; 2], slop: f32) -> bo
 }
 
 pub(crate) fn point_in_expanded_bounds(
-    rect: Rect, mask: Option<ctk_scene::HitMask>, pos: [f32; 2], slop: f32, curve: ctk_scene::CornerCurve,
+    rect: Rect, mask: Option<&ctk_scene::HitMask>, pos: [f32; 2], slop: f32, curve: ctk_scene::CornerCurve,
 ) -> bool {
     point_in_expanded_rect(rect, pos, slop) && mask.is_none_or(|m| m.contains_expanded(rect, pos, slop, curve))
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 struct PressRecord {
     rect: Rect, mask: Option<ctk_scene::HitMask>, slop: f32,
     activate_on: crate::ActivateOn, eligible: bool, tap_live: bool,
-    dismiss: Option<[f32; 2]>,
+    dismiss: Option<([f32; 2], Vec<ctk_scene::SurfaceId>)>,
     adjusts: Option<(GestureOffers, [f32; 2])>, adjusted_to: Option<[f32; 2]>,
 }
 
@@ -435,9 +437,9 @@ impl<K: Eq + Hash + Clone, T> InteractionState<K, T> {
         let Some(press) = self.press_record[lane.index()].as_mut() else { return within_target };
         if !press.eligible { press.tap_live = false; return false; }
         let in_bounds = match live {
-            Some(Some((rect, mask))) => { (press.rect, press.mask) = (rect, mask); point_in_expanded_bounds(rect, mask, pos, press.slop, curve) }
+            Some(Some((rect, mask))) => { (press.rect, press.mask) = (rect, mask); point_in_expanded_bounds(rect, press.mask.as_ref(), pos, press.slop, curve) }
             Some(None) => false,
-            None if !press.rect.is_empty() => point_in_expanded_bounds(press.rect, press.mask, pos, press.slop, curve),
+            None if !press.rect.is_empty() => point_in_expanded_bounds(press.rect, press.mask.as_ref(), pos, press.slop, curve),
             None => within_target,
         };
         if !in_bounds { (press.eligible, press.tap_live) = (false, false); }
@@ -445,7 +447,7 @@ impl<K: Eq + Hash + Clone, T> InteractionState<K, T> {
     }
 
     fn activates_on_release(&self, lane: ContactLane) -> bool {
-        self.press_record[lane.index()].is_none_or(|press| press.activate_on == crate::ActivateOn::Release)
+        self.press_record[lane.index()].as_ref().is_none_or(|press| press.activate_on == crate::ActivateOn::Release)
     }
 
     fn take_pressed_routed_in(&mut self, lane: ContactLane) -> Option<RoutedHit<T, K>> {
@@ -511,7 +513,7 @@ struct HeldPointer {
 
 pub struct Components<C: Component> {
     entries: Vec<C>,
-    transient: Option<ctk_scene::NonmodalTransient>,
+    popups: Vec<ctk_scene::SurfaceEntry>,
     popup_triggers: Vec<(C::Key, crate::PopupTrigger)>,
     pen_surfaces: Vec<Rect>,
     input_mounts: Vec<MountId>,
@@ -547,7 +549,7 @@ pub struct Components<C: Component> {
 impl<C: Component> Components<C> {
     pub fn new(corner_curve: ctk_scene::CornerCurve) -> Self {
         Self {
-            entries: Vec::new(), transient: None, popup_triggers: Vec::new(), pen_surfaces: Vec::new(), input_mounts: Vec::new(), index: HashMap::new(), caches: HashMap::new(),
+            entries: Vec::new(), popups: Vec::new(), popup_triggers: Vec::new(), pen_surfaces: Vec::new(), input_mounts: Vec::new(), index: HashMap::new(), caches: HashMap::new(),
             mounts: MountRegistry::new(), focus: FocusManager::new(),
             focus_owners: HashMap::new(), fallback_focus: None, mounted_focus: None, pruned_focus_owner: None,
             dispatcher: InputDispatcher::new(), gesture_policy: contact_gestures::Policy::logical(1.), double_click: DoubleClickPolicy::default(), display_density: crate::DisplayDensity::DEFAULT, gestures: [None, None, None], captions: [None, None, None], pen_down: Vec::new(), suppressed_touches: Vec::new(), deadlines: Vec::new(), held_pointers: [None, None, None], precise_scroll: None, interaction: InteractionState::default(),
@@ -573,6 +575,15 @@ impl<C: Component> Components<C> {
     pub fn set_display_density(&mut self, density: crate::DisplayDensity) { self.display_density = density; }
 
     pub fn clear_double_click(&mut self) { self.interaction.clear_all_clicks(); }
+
+    pub(crate) fn clear_tap_dismiss(&mut self, lane: ContactLane) {
+        if let Some(press) = self.interaction.press_record[lane.index()].as_mut() {
+            press.dismiss = None;
+        }
+        if let Some(group) = self.gestures[lane.index()].as_mut() {
+            group.down_dismiss.clear();
+        }
+    }
 
     pub fn clear_double_click_if(&mut self, mut pred: impl FnMut(&C::Key) -> bool) {
         for clicks in &mut self.interaction.clicks {
@@ -875,7 +886,7 @@ impl<C: Component> Components<C> {
     where C::Target: Clone {
         if let Some(g) = self.gestures[lane.index()].as_ref().filter(|g| !g.is_direct()) {
             g.pending_tap_contact()
-        } else if self.interaction.press_record[lane.index()].is_some_and(|press| press.tap_live) {
+        } else if self.interaction.press_record[lane.index()].as_ref().is_some_and(|press| press.tap_live) {
             self.interaction.pressed_in(lane).cloned()
         } else {
             None
@@ -1252,7 +1263,7 @@ impl<C: Component> Components<C> {
             VERIFY.get_or_init(|| std::env::var_os("CTK_VERIFY_RETAINED").is_some())
         };
         debug_assert_eq!(target.hits.corner_curve(), self.corner_curve);
-        self.transient = None;
+        self.popups.clear();
         self.popup_triggers.clear();
         self.pen_surfaces.clear();
         let mut overlays = Vec::new();
@@ -1333,12 +1344,17 @@ impl<C: Component> Components<C> {
                     let event_owner = hit_owner.cloned().unwrap_or_else(|| key.clone());
                     focus_owners.insert(entry.node, (key.clone(), event_owner));
                 });
-                if let Some(receipt) = subtree.transient { self.transient = Some(receipt.translated(translation[0], translation[1])); }
-                self.popup_triggers.extend(subtree.popup_triggers.iter().map(|t| (key.clone(), t.translated(translation))));
+                for &(mut entry, parent_slot) in &subtree.popups {
+                    if entry.parent.is_none() && let Some(slot) = parent_slot {
+                        entry.parent = component.bind_surface(ctx, slot);
+                    }
+                    self.popups.push(entry);
+                }
+                self.popup_triggers.extend(subtree.popup_triggers.iter().map(|&t| (key.clone(), t)));
                 self.pen_surfaces.extend(subtree.pen_surfaces.iter().map(|rect| rect.translate(translation[0], translation[1])));
             }
             subtree.update_live_clips(translation, last_live_clips, |k| component.live_clip(ctx, k), target.damage);
-            let offsets = subtree.splice_into_with_clips(translation, dragged, live, last_live_clips, target, |_| key.clone());
+            let offsets = subtree.splice_into_with_clips(translation, dragged, live, last_live_clips, target, |_| key.clone(), |slot| component.bind_surface(ctx, slot));
             subtree.apply_live_translations(translation, last_live_clips, last_live_scalars, |k| component.live_scalar(ctx, k), target);
             for band in &subtree.a11y_transforms {
                 if band.transform != TransformId::ROOT
@@ -1356,7 +1372,8 @@ impl<C: Component> Components<C> {
         }
         for (key, translation, offsets, live) in overlays {
             let cache = &self.caches[&key];
-            cache.subtree.splice_overlays(offsets, translation, live, &cache.last_live_clips, target, |_| key.clone());
+            let entry = self.index.get(&key).map(|&i| &self.entries[i]);
+            cache.subtree.splice_overlays(offsets, translation, live, &cache.last_live_clips, target, |_| key.clone(), |slot| entry.and_then(|c| c.bind_surface(ctx, slot)));
         }
         self.input_mounts.clear();
         for (_, hit) in target.hits.iter() {
@@ -1427,17 +1444,15 @@ impl<C: Component> Components<C> {
     }
 
     pub fn publish_input_receipts(&self, regions: &mut ctk_scene::HitTestRegions) {
-        regions.1 = self.transient;
-        regions.2 = self.popup_triggers.iter().map(|(_, t)| t.rect).collect();
         regions.3 = self.pen_surfaces.iter().copied().collect();
+    }
+
+    pub fn scene_popups(&self) -> &[ctk_scene::SurfaceEntry] {
+        &self.popups
     }
 
     pub fn popup_trigger(&self, node: NodeId) -> Option<&(C::Key, crate::PopupTrigger)> {
         self.popup_triggers.iter().find(|(_, t)| t.node == node)
-    }
-
-    pub fn popup_trigger_at(&self, pos: [f32; 2]) -> Option<&(C::Key, crate::PopupTrigger)> {
-        self.popup_triggers.iter().rev().find(|(_, t)| t.rect.contains(pos))
     }
 
     pub fn popup_sibling(&self, node: NodeId, forward: bool) -> Option<&(C::Key, crate::PopupTrigger)> {
@@ -1532,7 +1547,7 @@ impl<C: Component> Components<C> {
                     .map(|(_, owner, target, rect)| (RoutedHit { owner, target: target.clone() }, rect))
             })
             .flatten();
-        self.route_pointer_entry(ctx, Some((hits, &[])), false, event, hit).0
+        self.route_pointer_entry(ctx, Some((hits, &[])), false, event, hit, Vec::new()).0
     }
 
     pub fn route_pointer_with_hit<'p>(
@@ -1547,7 +1562,7 @@ impl<C: Component> Components<C> {
     pub fn route_pointer_with_hit_tracked<'p>(
         &mut self, ctx: &mut C::EventCtx<'p>, event: PointerEvent, hit: Option<ComponentHit<C>>,
     ) -> (Update<C::Msg>, CaptureTransition) where C::Target: Clone + PartialEq {
-        self.route_pointer_entry(ctx, None, false, event, hit)
+        self.route_pointer_entry(ctx, None, false, event, hit, Vec::new())
     }
 
     pub(crate) fn matches_capture_in(&self, lane: ContactLane, source: PointerSource) -> bool {
@@ -1563,13 +1578,21 @@ impl<C: Component> Components<C> {
         &mut self, ctx: &mut C::EventCtx<'p>, hits: &OwnedHits<C::Target, C::Key>,
         scrolls: &[crate::ScrollHitOffset], event: PointerEvent, current: Option<ComponentHit<C>>,
     ) -> (Update<C::Msg>, CaptureTransition) where C::Target: Clone + PartialEq {
-        self.route_pointer_entry(ctx, Some((hits, scrolls)), true, event, current)
+        self.route_pointer_entry(ctx, Some((hits, scrolls)), true, event, current, Vec::new())
+    }
+
+    pub(crate) fn route_mounted_pointer_with_dismiss<'p>(
+        &mut self, ctx: &mut C::EventCtx<'p>, hits: &OwnedHits<C::Target, C::Key>,
+        scrolls: &[crate::ScrollHitOffset], event: PointerEvent, current: Option<ComponentHit<C>>,
+        tap_dismiss: Vec<ctk_scene::SurfaceId>,
+    ) -> (Update<C::Msg>, CaptureTransition) where C::Target: Clone + PartialEq {
+        self.route_pointer_entry(ctx, Some((hits, scrolls)), true, event, current, tap_dismiss)
     }
 
     fn dropped_adjustment(&self, event: &PointerEvent) -> Option<PointerEvent> {
         let lane = ContactLane::of(event.source);
         let captured = event.phase == PointerPhase::Cancel && self.dispatcher.matches_capture_in(lane, event.source);
-        let pos = self.interaction.press_record[lane.index()].filter(|_| captured)?.adjusted_to?;
+        let pos = self.interaction.press_record[lane.index()].as_ref().filter(|_| captured)?.adjusted_to?;
         let mut dropped = event.with_phase(PointerPhase::Up);
         dropped.pos = pos;
         Some(dropped)
@@ -1587,7 +1610,7 @@ impl<C: Component> Components<C> {
 
     fn route_pointer_entry<'p>(
         &mut self, ctx: &mut C::EventCtx<'p>, hits_and_scrolls: Option<HitContext<'_, C>>, mounted: bool,
-        event: PointerEvent, hit: Option<ComponentHit<C>>,
+        event: PointerEvent, hit: Option<ComponentHit<C>>, tap_dismiss: Vec<ctk_scene::SurfaceId>,
     ) -> (Update<C::Msg>, CaptureTransition) where C::Target: Clone + PartialEq {
         if self.is_exclusive_secondary_touch(&event) {
             return (Update::ignored(), CaptureTransition::Unchanged);
@@ -1606,16 +1629,22 @@ impl<C: Component> Components<C> {
         } else {
             let event = pending_event.unwrap();
             let mounted_hits = mounted.then_some(hits_and_scrolls).flatten();
-            match self.observe_raw_tap(ctx, mounted_hits, event, hit.as_ref()) {
+            match self.observe_raw_tap(ctx, mounted_hits, event, hit.as_ref(), !tap_dismiss.is_empty()) {
                 TapObservation::Handled(mut out) => {
                     if !mouse_stop.ops.is_empty() { mouse_stop.merge(out.0); out.0 = mouse_stop; }
                     self.sync_contact(lane);
                     return out;
                 }
-                TapObservation::DirectText(ev) => self.route_pointer_tracked(ctx, hits_and_scrolls, ev, hit),
-                TapObservation::Continue(ev, leaf_offers, down_plan) => match hits_and_scrolls {
-                    Some(hits) if mounted => self.route_mounted_pointer_inner(ctx, hits, ev, hit, leaf_offers, down_plan),
-                    _ => self.route_pointer_tracked(ctx, hits_and_scrolls, ev, hit),
+                TapObservation::DirectText(ev) => self.route_pointer_tracked(ctx, hits_and_scrolls, ev, hit, tap_dismiss),
+                TapObservation::Continue(ev, leaf_offers, plan) => match hits_and_scrolls {
+                    Some(hits) if mounted => self.route_mounted_pointer_inner(
+                        ctx,
+                        hits,
+                        ev,
+                        hit,
+                        gestures::MountedDownInput { leaf_offers, plan, tap_dismiss },
+                    ),
+                    _ => self.route_pointer_tracked(ctx, hits_and_scrolls, ev, hit, tap_dismiss),
                 },
             }
         };
@@ -1639,7 +1668,7 @@ impl<C: Component> Components<C> {
         Some((Update::consumed(), CaptureTransition::Unchanged))
     }
 
-    fn observe_raw_tap(&mut self, ctx: &mut C::EventCtx<'_>, mounted_hits: Option<HitContext<'_, C>>, event: PointerEvent, current: Option<&ComponentHit<C>>) -> TapObservation<C>
+    fn observe_raw_tap(&mut self, ctx: &mut C::EventCtx<'_>, mounted_hits: Option<HitContext<'_, C>>, event: PointerEvent, current: Option<&ComponentHit<C>>, has_tap_dismiss: bool) -> TapObservation<C>
     where C::Target: Clone + PartialEq {
         let lane = ContactLane::of(event.source);
         let slot = lane.index();
@@ -1654,7 +1683,7 @@ impl<C: Component> Components<C> {
             PointerPhase::Up => TapObservation::Continue(event, None, None),
             PointerPhase::Down => {
                 let leaf_offers = current.map(|(leaf, rect)| C::gesture_offers(ctx, &leaf.target, &event, *rect));
-                if event.click_dismiss() || self.gestures[slot].is_some() || self.dispatcher.has_lane_capture(lane) {
+                if has_tap_dismiss || self.gestures[slot].is_some() || self.dispatcher.has_lane_capture(lane) {
                     self.interaction.clicks[slot].clear();
                     return TapObservation::Continue(event, leaf_offers, None);
                 }
@@ -1776,7 +1805,7 @@ impl<C: Component> Components<C> {
 
     pub(super) fn route_pointer_tracked<'p>(
         &mut self, ctx: &mut C::EventCtx<'p>, hits_and_scrolls: Option<HitContext<'_, C>>,
-        event: PointerEvent, hit: Option<ComponentHit<C>>,
+        event: PointerEvent, hit: Option<ComponentHit<C>>, tap_dismiss: Vec<ctk_scene::SurfaceId>,
     ) -> (Update<C::Msg>, CaptureTransition) where C::Target: Clone + PartialEq {
         let lane = ContactLane::of(event.source);
         let event = event.with_policy(self.gesture_policy).with_double_click(self.double_click).with_display_density(self.display_density);
@@ -1796,7 +1825,8 @@ impl<C: Component> Components<C> {
         let interaction = &mut self.interaction;
         let curve = self.corner_curve;
         let hit_ref = hit.as_ref();
-        let mut contact_dismissed = false;
+        let mut surfaces_dismissed = Vec::new();
+        let mut tap_dismiss = Some(tap_dismiss);
         let allow_secondary = is_down && hit.as_ref().is_some_and(|(r, _)| C::takes_secondary_press(ctx, &r.target));
         let (mut resp, transition) = self.dispatcher.dispatch_pointer(
             &event, hit_owner.clone(), allow_secondary,
@@ -1824,6 +1854,9 @@ impl<C: Component> Components<C> {
                         let mask = hits_and_scrolls
                             .and_then(|(hits, scrolls)| routed.and_then(|r| hits.target_bounds(scrolls, &r.owner, &r.target, rect)))
                             .and_then(|(_, mask)| mask);
+                        let down_dismiss = tap_dismiss
+                            .take()
+                            .filter(|ids| !ids.is_empty() && ev.source.is_primary() && !claimed_drag);
                         interaction.press_record[lane.index()] = Some(PressRecord {
                             rect,
                             mask,
@@ -1831,7 +1864,7 @@ impl<C: Component> Components<C> {
                             activate_on,
                             eligible: !claimed_drag,
                             tap_live: primary && ev.gesture.is_none(),
-                            dismiss: (ev.click_dismiss() && ev.source.is_primary() && !claimed_drag).then_some(ev.pos),
+                            dismiss: down_dismiss.map(|ids| (ev.pos, ids)),
                             adjusts: routed.filter(|_| crate::allows_drag_scroll(ev.source))
                                 .and_then(|r| C::gesture_offers(ctx, &r.target, ev, rect).gestures)
                                 .filter(|offers| offers.adjusts())
@@ -1868,7 +1901,7 @@ impl<C: Component> Components<C> {
                                 is_touch, over_physical.then(|| interaction.pressed_in(lane).cloned()).flatten(),
                             );
                         }
-                        let prev_rect = interaction.press_record[lane.index()].map_or(Rect::ZERO, |p| p.rect);
+                        let prev_rect = interaction.press_record[lane.index()].as_ref().map_or(Rect::ZERO, |p| p.rect);
                         let live = hits_and_scrolls.map(|(hits, scrolls)| {
                             interaction.pressed_in(lane).and_then(|(k, t)| hits.target_bounds(scrolls, k, t, prev_rect))
                         });
@@ -1877,7 +1910,7 @@ impl<C: Component> Components<C> {
                         let is_up = ev.phase == PointerPhase::Up;
                         if let Some(press) = interaction.press_record[lane.index()].as_mut() {
                             press.track_adjustment(ev);
-                            if press.dismiss.is_some_and(|origin| ev.moved_past(origin)) {
+                            if press.dismiss.as_ref().is_some_and(|(origin, _)| ev.moved_past(*origin)) {
                                 press.dismiss = None;
                             }
                             if is_up {
@@ -1885,7 +1918,9 @@ impl<C: Component> Components<C> {
                             }
                         }
                         let release_activates = interaction.activates_on_release(lane);
-                        let dismiss = is_up && interaction.press_record[lane.index()].is_some_and(|p| p.dismiss.is_some());
+                        let dismiss = is_up
+                            .then(|| interaction.press_record[lane.index()].as_mut().and_then(|p| p.dismiss.take()))
+                            .flatten();
                         let routed = if is_up {
                             interaction.take_pressed_routed_in(lane)
                         } else {
@@ -1895,8 +1930,8 @@ impl<C: Component> Components<C> {
                         };
                         let hovered = if is_up { eligible } else { over_physical && !is_touch };
                         let activated = is_up && eligible && release_activates;
-                        if activated && dismiss {
-                            contact_dismissed = true;
+                        if activated && let Some((_, surfaces)) = dismiss {
+                            surfaces_dismissed = surfaces;
                             interaction.clicks[lane.index()].clear();
                             let cancel_ev = ev.cancelled();
                             let mut resp = entries[idx].handle(
@@ -1937,8 +1972,8 @@ impl<C: Component> Components<C> {
                 }
             },
         );
-        if contact_dismissed {
-            resp.contact_dismissed = true;
+        if !surfaces_dismissed.is_empty() {
+            resp.surfaces_dismissed = surfaces_dismissed;
         }
         if is_down && event.source.is_touch() && matches!(transition, CaptureTransition::Started(..))
             && hits_and_scrolls.is_some_and(|(hits, scrolls)| hits.exclusive_touch_at(event.pos, scrolls, Some(event.source)))

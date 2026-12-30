@@ -6,8 +6,8 @@ use crate::dispatch::{
 };
 use crate::hit::{OwnedHits, RoutedHit};
 use crate::host::{
-    WindowOutcome, WindowShell, dispatch_pointer_event, dispatch_timers, open_menu_popup,
-    popup_pointer_click,
+    WindowOutcome, WindowShell, close_menu_popup, dispatch_pointer_event, dispatch_timers,
+    open_menu_popup, popup_pointer_click,
 };
 use crate::overlay::stack::PopupItemSpec;
 use crate::paint::PaintCtx;
@@ -257,6 +257,7 @@ struct MatrixRig {
     theme: DefaultTheme,
     events: Vec<MatrixMsg>,
     menu_clicks: Vec<u8>,
+    blocked_popup_contact: Option<(PointerSource, Option<ctk_scene::SurfaceId>)>,
 }
 
 const TAB_RECT: Rect = Rect::new(100.0, 10.0, 80.0, 28.0);
@@ -310,6 +311,7 @@ impl MatrixRig {
             theme: DefaultTheme::light(),
             events: Vec::new(),
             menu_clicks: Vec::new(),
+            blocked_popup_contact: None,
         }
     }
 
@@ -332,15 +334,46 @@ impl MatrixRig {
 
     fn pointer(&mut self, source: PointerSource, phase: PointerPhase, pos: [f32; 2], ns: u64) -> WindowOutcome<MatrixMsg> {
         let ev = PointerEvent::from_source(source, phase, pos, self.viewport, ns).with_device_ns(ns);
-        let out = dispatch_pointer_event(
-            &mut self.components,
-            &self.hits,
-            &mut self.shell,
-            &[],
-            ev,
-            |_, _, _, _, _| false,
-            |_, _| MatrixCtx::default(),
-        );
+        let mut popup_state = ctk_scene::PopupPressState::NONE;
+        if let Some((blocked, pending_up)) = self.blocked_popup_contact
+            && blocked == source
+        {
+            if matches!(phase, PointerPhase::Up | PointerPhase::Cancel) {
+                self.blocked_popup_contact = None;
+                if phase == PointerPhase::Up && let Some(id) = pending_up && id.owner == ctk_scene::SurfaceOwner::Menu {
+                    let mut close_out = WindowOutcome::default();
+                    close_menu_popup(&mut self.components, &mut self.shell, ns, &mut close_out, |_| MatrixCtx::default());
+                }
+            }
+            return WindowOutcome { consumed: true, ..Default::default() };
+        }
+        if phase == PointerPhase::Down
+            && let Some(entry) = self.shell.popups.menu_surface_entry(None)
+            && self.shell.popups.hit_pane(pos).is_none()
+        {
+            let kind = match source {
+                PointerSource::Mouse { .. } => ctk_scene::HitPointerKind::Mouse,
+                PointerSource::Touch { .. } => ctk_scene::HitPointerKind::Touch,
+                PointerSource::Pen { .. } => ctk_scene::HitPointerKind::Pen,
+            };
+            let decision = ctk_scene::decide_popups(
+                &[entry],
+                ctk_scene::SurfacePress::control(None, None, kind, source.is_primary()),
+                &[],
+            );
+            popup_state = decision.state;
+            if decision.down.contains(&entry.id) {
+                let mut close_out = WindowOutcome::default();
+                close_menu_popup(&mut self.components, &mut self.shell, ns, &mut close_out, |_| MatrixCtx::default());
+            }
+            let pending_up = decision.up.first().copied();
+            if decision.blocks_target {
+                self.blocked_popup_contact = Some((source, pending_up));
+                return WindowOutcome { consumed: true, ..Default::default() };
+            }
+        }
+        let press = self.hits.resolve_press(ev.pos, &[], Some(ev.source)).with_popup_state(popup_state);
+        let out = dispatch_pointer_event(&mut self.components, press, &mut self.shell, ev, |_, _, _, _, _| false, |_, _| MatrixCtx::default());
         for op in &out.ops {
             if let UpdateOp::Intent(msg) = op {
                 self.events.push(*msg);
@@ -349,10 +382,17 @@ impl MatrixRig {
         out
     }
 
-    fn tick(&mut self, now_ns: u64) -> WindowOutcome<MatrixMsg> {
+    fn tick(&mut self, now_ns: u64) -> crate::TimerDispatch<MatrixMsg> {
         let tip_style = self.theme.tooltip_style(DefaultClass, SurfaceTone::Opaque);
         let out = dispatch_timers(&mut self.components, &mut self.shell, now_ns, &tip_style, |_| MatrixCtx::default());
-        for op in &out.ops {
+        for (_, g) in &out.gestures {
+            for op in &g.ops {
+                if let UpdateOp::Intent(msg) = op {
+                    self.events.push(*msg);
+                }
+            }
+        }
+        for op in &out.general.ops {
             if let UpdateOp::Intent(msg) = op {
                 self.events.push(*msg);
             }
@@ -1100,6 +1140,8 @@ fn entry(
         scroll_id,
         scroll_viewport,
         targeting: crate::hit::HitTargeting::Any,
+        surface: None,
+        steer: None,
         target,
     }
 }
@@ -1130,7 +1172,7 @@ fn build_parented_hits(ctx: &ParentedCtx, include_plain: bool) -> OwnedHits<Pare
         entries.push(entry(Some(0), Rect::new(140.0, 240.0, 100.0, 40.0), Some(ctx.outer_v.scroll_id), M::None, T::EagerChild));
     }
     let mut hits = OwnedHits::new(ctk_scene::CornerCurve::SQUIRCLE);
-    hits.splice_entries(&entries, &[], |p| p, [0.0, 0.0], ctk_scene::ScrollOffset::default(), |_| 0);
+    hits.splice_entries(&entries, &[], |p| p, [0.0, 0.0], ctk_scene::ScrollOffset::default(), |_| 0, |_| None);
     hits
 }
 
@@ -1276,8 +1318,9 @@ fn parented_scroll_default_matrix_covers_both_axes_nesting_slop_holds_and_recove
             let mut events = Vec::new();
             send(&mut c, &mut ctx, &hits, src, Down, [150.0, 208.0], 10_000_000, &mut events);
             let due = c.next_timer_ns().expect("hold deadline");
-            let (tick_upd, _) = c.tick_gesture(&mut ctx, due);
-            collect(tick_upd, &mut events);
+            for tick in c.tick_gesture(&mut ctx, due) {
+                collect(tick.update, &mut events);
+            }
             send(&mut c, &mut ctx, &hits, src, Up, [150.0, 208.0], due + 10_000_000, &mut events);
             assert_eq!(events, vec![E::HoldFired], "{dev_name}: hold fires without tap");
             assert_eq!(c.get(&0).unwrap().outer_v.offset_y(), 0.0);
@@ -1355,7 +1398,7 @@ fn debug_assert_catches_unkeyed_overflowing_viewport_bypass() {
         entry(Some(0), Rect::new(10.0, 10.0, 100.0, 40.0), Some(ctx.outer_v.scroll_id), M::None, ParentedTarget::UnkeyedChild),
     ];
     let mut hits = OwnedHits::new(ctk_scene::CornerCurve::SQUIRCLE);
-    hits.splice_entries(&entries, &[], |p| p, [0.0, 0.0], ctk_scene::ScrollOffset::default(), |_| 0);
+    hits.splice_entries(&entries, &[], |p| p, [0.0, 0.0], ctk_scene::ScrollOffset::default(), |_| 0, |_| None);
     let mut c = Components::new(ctk_scene::CornerCurve::SQUIRCLE);
     c.push(ParentedComponent::default());
     let ev = PointerEvent::touch(1, PointerPhase::Down, [50.0, 30.0], [600.0, 400.0], 10_000_000);
@@ -1374,7 +1417,7 @@ fn debug_assert_catches_lost_parent_overflowing_viewport() {
         entry(None, Rect::new(20.0, 20.0, 100.0, 40.0), Some(ctx.outer_v.scroll_id), M::None, ParentedTarget::LostParentChild),
     ];
     let mut hits = OwnedHits::new(ctk_scene::CornerCurve::SQUIRCLE);
-    hits.splice_entries(&entries, &[], |p| p, [0.0, 0.0], ctk_scene::ScrollOffset::default(), |_| 0);
+    hits.splice_entries(&entries, &[], |p| p, [0.0, 0.0], ctk_scene::ScrollOffset::default(), |_| 0, |_| None);
     let mut c = Components::new(ctk_scene::CornerCurve::SQUIRCLE);
     c.push(ParentedComponent::default());
     let ev = PointerEvent::touch(1, PointerPhase::Down, [50.0, 30.0], [600.0, 400.0], 10_000_000);
@@ -1393,7 +1436,7 @@ fn debug_assert_catches_winning_scroll_without_scroll_view() {
         entry(Some(0), Rect::new(330.0, 160.0, 100.0, 40.0), Some(ctx.no_view_v.scroll_id), M::None, ParentedTarget::NoViewChild),
     ];
     let mut hits = OwnedHits::new(ctk_scene::CornerCurve::SQUIRCLE);
-    hits.splice_entries(&entries, &[], |p| p, [0.0, 0.0], ctk_scene::ScrollOffset::default(), |_| 0);
+    hits.splice_entries(&entries, &[], |p| p, [0.0, 0.0], ctk_scene::ScrollOffset::default(), |_| 0, |_| None);
     let mut c = Components::new(ctk_scene::CornerCurve::SQUIRCLE);
     c.push(ParentedComponent::default());
     for (phase, pos, ns) in [
@@ -1532,8 +1575,9 @@ fn control_press_stays_eligible_inside_expanded_bounds_and_yields_to_axis_scroll
             send(&mut c, &mut ctx, &hits, src, Down, h, ms(10), &mut evs);
             send(&mut c, &mut ctx, &hits, src, Move, drifted, ms(50), &mut evs);
             let due = c.next_timer_ns().expect("hold survives allowed drift");
-            let (upd, _) = c.tick_gesture(&mut ctx, due);
-            for op in upd.ops { if let UpdateOp::Intent(e) = op { evs.push(e); } }
+            for tick in c.tick_gesture(&mut ctx, due) {
+                for op in tick.update.ops { if let UpdateOp::Intent(e) = op { evs.push(e); } }
+            }
             assert_eq!(evs, vec![E::HoldDragFired(drifted)], "{dev_name}: hold after allowed drift");
             send(&mut c, &mut ctx, &hits, src, Move, [drifted[0] + 3.0, drifted[1]], due + ms(10), &mut evs);
             assert_eq!(evs.len(), 1, "{dev_name}: 3pt jitter after arming does not instantly lift");
@@ -2181,7 +2225,7 @@ impl Component for ChainComponent {
                 contact_gestures::Axis::Vertical => crate::DragClaim::Vertical,
             })).into(),
             ChainTarget::DirectSurface => GestureOffers::direct_surface().into(),
-            ChainTarget::TextField => crate::LeafOffers { gestures: Some(GestureOffers::TAP_YIELDING_DRAGS), tap: Some(crate::TapBinding::TEXT) },
+            ChainTarget::TextField => crate::LeafOffers { gestures: Some(GestureOffers::TAP_YIELDING_DRAGS), tap: Some(crate::TapBinding::TEXT), drag_keeps: None },
             ChainTarget::Undeclared => crate::LeafOffers::NONE,
             ChainTarget::PullOut => (GestureOffers::TAP | GestureOffers::drag(crate::DragClaim::ExitOrHold)).into(),
         }
@@ -2238,7 +2282,7 @@ fn build_chain_hits(ctx: &ChainCtx) -> OwnedHits<ChainTarget, u8> {
         parent, rect, radii: ctk_scene::Radii::ZERO, mask: None, window_part: None,
         pointer_filter: ctk_scene::HitPointerFilter::All, exclusive_touch: false,
         shape: ctk_scene::ShapeKind::Squircle, cursor: ctk_scene::CursorIcon::Default.into(),
-        opaque: true, scroll_id, scroll_viewport, targeting: crate::hit::HitTargeting::Any, target,
+        opaque: true, scroll_id, scroll_viewport, targeting: crate::hit::HitTargeting::Any, surface: None, steer: None, target,
     };
     let entries = vec![
         mk(None, Rect::new(0.0, 0.0, 400.0, 400.0), None, M::None, ChainTarget::Body),
@@ -2251,7 +2295,7 @@ fn build_chain_hits(ctx: &ChainCtx) -> OwnedHits<ChainTarget, u8> {
         mk(Some(1), Rect::new(200.0, 80.0, 80.0, 40.0), sid, M::None, ChainTarget::PullOut),
     ];
     let mut hits = OwnedHits::new(ctk_scene::CornerCurve::SQUIRCLE);
-    hits.splice_entries(&entries, &[], |p| p, [0.0, 0.0], ctk_scene::ScrollOffset::default(), |_| 0);
+    hits.splice_entries(&entries, &[], |p| p, [0.0, 0.0], ctk_scene::ScrollOffset::default(), |_| 0, |_| None);
     hits
 }
 
@@ -2528,7 +2572,7 @@ fn scroll_chain_respects_palm_suppression_hover_and_edge_back_preemption() {
         let btn = [60.0, 40.0];
         let send = |c: &mut Components<ChainComponent>, shell: &mut WindowShell<u8, u8, ChainTarget, u8>, src, phase, pos, t| {
             let ev = PointerEvent::from_source(src, phase, pos, viewport, t).with_device_ns(t);
-            dispatch_pointer_event(c, &hits, shell, &[], ev, |_, _, _, _, _| false, |_, _| ctx.clone())
+            dispatch_pointer_event(c, hits.resolve_press(ev.pos, &[], Some(ev.source)), shell, ev, |_, _, _, _, _| false, |_, _| ctx.clone())
         };
 
         let _ = send(&mut c, &mut shell, pen, Down, btn, ms(0));
@@ -2555,7 +2599,7 @@ fn scroll_chain_respects_palm_suppression_hover_and_edge_back_preemption() {
         let btn = [60.0, 40.0];
         let send = |c: &mut Components<ChainComponent>, shell: &mut WindowShell<u8, u8, ChainTarget, u8>, src, phase, pos, t| {
             let ev = PointerEvent::from_source(src, phase, pos, viewport, t).with_device_ns(t);
-            dispatch_pointer_event(c, &hits, shell, &[], ev, |_, _, _, _, _| false, |_, _| ctx.clone())
+            dispatch_pointer_event(c, hits.resolve_press(ev.pos, &[], Some(ev.source)), shell, ev, |_, _, _, _, _| false, |_, _| ctx.clone())
         };
 
         let _ = send(&mut c, &mut shell, touch, Down, btn, ms(0));
@@ -2589,7 +2633,7 @@ fn scroll_chain_respects_palm_suppression_hover_and_edge_back_preemption() {
                     crate::cancel_active_capture(c, shell, t, &mut win, |_| ctx.clone());
                 }
                 crate::EdgeBackStep::Tracking | crate::EdgeBackStep::Ignored => {
-                    let _ = dispatch_pointer_event(c, &hits, shell, &[], ev, |_, _, _, _, _| false, |_, _| ctx.clone());
+                    let _ = dispatch_pointer_event(c, hits.resolve_press(ev.pos, &[], Some(ev.source)), shell, ev, |_, _, _, _, _| false, |_, _| ctx.clone());
                 }
                 crate::EdgeBackStep::Dragging | crate::EdgeBackStep::Cancelled | crate::EdgeBackStep::Committed => {}
             }
@@ -2607,8 +2651,8 @@ fn scroll_chain_respects_palm_suppression_hover_and_edge_back_preemption() {
 
         let ev_down = PointerEvent::from_source(touch, Down, [40.0, 40.0], viewport, ms(100)).with_device_ns(ms(100));
         let ev_move = PointerEvent::from_source(touch, Move, [80.0, 40.0], viewport, ms(116)).with_device_ns(ms(116));
-        let _ = dispatch_pointer_event(&mut c, &hits, &mut shell, &[], ev_down, |_, _, _, _, _| false, |_, _| ctx.clone());
-        let _ = dispatch_pointer_event(&mut c, &hits, &mut shell, &[], ev_move, |_, _, _, _, _| false, |_, _| ctx.clone());
+        let _ = dispatch_pointer_event(&mut c, hits.resolve_press(ev_down.pos, &[], Some(ev_down.source)), &mut shell, ev_down, |_, _, _, _, _| false, |_, _| ctx.clone());
+        let _ = dispatch_pointer_event(&mut c, hits.resolve_press(ev_move.pos, &[], Some(ev_move.source)), &mut shell, ev_move, |_, _, _, _, _| false, |_, _| ctx.clone());
         assert!((c.get(&0).unwrap().track.sample(ms(116)) - 240.0).abs() < 1e-3);
         let mut win = WindowOutcome::default();
         crate::cancel_active_capture(&mut c, &mut shell, ms(124), &mut win, |_| ctx.clone());
@@ -2656,27 +2700,15 @@ fn sheet_track_enforces_single_owning_source_across_grip_and_scroll_chain() {
         c.push(ChainComponent::new(200.0, 1));
         let mut shell = WindowShell::<u8, u8, ChainTarget, u8>::new(250, 251, [ChainTarget::Undeclared; 3], ctk_scene::CornerCurve::SQUIRCLE);
         let btn = [60.0, 40.0];
-        let _ = dispatch_pointer_event(
-            &mut c, &hits, &mut shell, &[],
-            PointerEvent::from_source(src_b, Down, btn, viewport, ms(0)).with_device_ns(ms(0)),
-            |_, _, _, _, _| false, |_, _| ctx.clone(),
-        );
-        let _ = dispatch_pointer_event(
-            &mut c, &hits, &mut shell, &[],
-            PointerEvent::from_source(src_b, Move, [btn[0], btn[1] - 40.0], viewport, ms(16)).with_device_ns(ms(16)),
-            |_, _, _, _, _| false, |_, _| ctx.clone(),
-        );
+        let _ = { let __ev = PointerEvent::from_source(src_b, Down, btn, viewport, ms(0)).with_device_ns(ms(0)); let __press = hits.resolve_press(__ev.pos, &[], Some(__ev.source)); dispatch_pointer_event(&mut c, __press, &mut shell, __ev, |_, _, _, _, _| false, |_, _| ctx.clone()) };
+        let _ = { let __ev = PointerEvent::from_source(src_b, Move, [btn[0], btn[1] - 40.0], viewport, ms(16)).with_device_ns(ms(16)); let __press = hits.resolve_press(__ev.pos, &[], Some(__ev.source)); dispatch_pointer_event(&mut c, __press, &mut shell, __ev, |_, _, _, _, _| false, |_, _| ctx.clone()) };
         assert!((c.get(&0).unwrap().track.sample(ms(16)) - 240.0).abs() < 1e-3);
         assert!(c.get(&0).unwrap().track.is_owned_by(src_b));
         let mut a_track = c.get(&0).unwrap().track;
         assert!(!a_track.begin_grip(1, &PointerEvent::from_source(src_a, Down, [60.0, 200.0], viewport, ms(20)).with_device_ns(ms(20)), 1, -1.0));
         assert_eq!(a_track.grip_pointer(&ctx.spec, &PointerEvent::from_source(src_a, Up, [60.0, 200.0], viewport, ms(24)).with_device_ns(ms(24)), false), crate::SheetTrackStep::Ignored);
         assert!(a_track.is_owned_by(src_b), "A grip Up cannot cancel B chain as a tap");
-        let _ = dispatch_pointer_event(
-            &mut c, &hits, &mut shell, &[],
-            PointerEvent::from_source(src_b, Up, [btn[0], btn[1] - 40.0], viewport, ms(32)).with_device_ns(ms(32)),
-            |_, _, _, _, _| false, |_, _| ctx.clone(),
-        );
+        let _ = { let __ev = PointerEvent::from_source(src_b, Up, [btn[0], btn[1] - 40.0], viewport, ms(32)).with_device_ns(ms(32)); let __press = hits.resolve_press(__ev.pos, &[], Some(__ev.source)); dispatch_pointer_event(&mut c, __press, &mut shell, __ev, |_, _, _, _, _| false, |_, _| ctx.clone()) };
         assert!(!c.get(&0).unwrap().track.is_held());
     }
 }
@@ -2701,16 +2733,8 @@ fn scroll_chain_samples_live_opening_extent_when_drag_wins() {
     let mut shell = WindowShell::<u8, u8, ChainTarget, u8>::new(252, 253, [ChainTarget::Undeclared; 3], ctk_scene::CornerCurve::SQUIRCLE);
     let touch = PointerSource::Touch { id: 1 };
     let start = [60.0, 120.0];
-    let _ = dispatch_pointer_event(
-        &mut c, &hits, &mut shell, &[],
-        PointerEvent::from_source(touch, Down, start, viewport, ms(t_down)).with_device_ns(ms(t_down)),
-        |_, _, _, _, _| false, |_, _| ctx.clone(),
-    );
-    let _ = dispatch_pointer_event(
-        &mut c, &hits, &mut shell, &[],
-        PointerEvent::from_source(touch, Move, [start[0], start[1] - 20.0], viewport, ms(t_win)).with_device_ns(ms(t_win)),
-        |_, _, _, _, _| false, |_, _| ctx.clone(),
-    );
+    let _ = { let __ev = PointerEvent::from_source(touch, Down, start, viewport, ms(t_down)).with_device_ns(ms(t_down)); let __press = hits.resolve_press(__ev.pos, &[], Some(__ev.source)); dispatch_pointer_event(&mut c, __press, &mut shell, __ev, |_, _, _, _, _| false, |_, _| ctx.clone()) };
+    let _ = { let __ev = PointerEvent::from_source(touch, Move, [start[0], start[1] - 20.0], viewport, ms(t_win)).with_device_ns(ms(t_win)); let __press = hits.resolve_press(__ev.pos, &[], Some(__ev.source)); dispatch_pointer_event(&mut c, __press, &mut shell, __ev, |_, _, _, _, _| false, |_, _| ctx.clone()) };
     let after = c.get(&0).unwrap().track.sample(ms(t_win));
     assert!(
         (after - (live_at_win + 20.0)).abs() < 2.0,
@@ -2737,21 +2761,9 @@ fn scroll_chain_clears_viewport_active_drag_when_parent_absorbs_whole_pull() {
         let mut c = Components::new(ctk_scene::CornerCurve::SQUIRCLE);
         c.push(ChainComponent::new(initial_ext, initial_stop));
         let mut shell = WindowShell::<u8, u8, ChainTarget, u8>::new(254, 255, [ChainTarget::Undeclared; 3], ctk_scene::CornerCurve::SQUIRCLE);
-        let _ = dispatch_pointer_event(
-            &mut c, &hits, &mut shell, &[],
-            PointerEvent::from_source(touch, Down, start, viewport, ms(0)).with_device_ns(ms(0)),
-            |_, _, _, _, _| false, |_, _| ctx.clone(),
-        );
-        let _ = dispatch_pointer_event(
-            &mut c, &hits, &mut shell, &[],
-            PointerEvent::from_source(touch, Move, [start[0], start[1] + dy], viewport, ms(16)).with_device_ns(ms(16)),
-            |_, _, _, _, _| false, |_, _| ctx.clone(),
-        );
-        let _ = dispatch_pointer_event(
-            &mut c, &hits, &mut shell, &[],
-            PointerEvent::from_source(touch, Up, [start[0], start[1] + dy], viewport, ms(32)).with_device_ns(ms(32)),
-            |_, _, _, _, _| false, |_, _| ctx.clone(),
-        );
+        let _ = { let __ev = PointerEvent::from_source(touch, Down, start, viewport, ms(0)).with_device_ns(ms(0)); let __press = hits.resolve_press(__ev.pos, &[], Some(__ev.source)); dispatch_pointer_event(&mut c, __press, &mut shell, __ev, |_, _, _, _, _| false, |_, _| ctx.clone()) };
+        let _ = { let __ev = PointerEvent::from_source(touch, Move, [start[0], start[1] + dy], viewport, ms(16)).with_device_ns(ms(16)); let __press = hits.resolve_press(__ev.pos, &[], Some(__ev.source)); dispatch_pointer_event(&mut c, __press, &mut shell, __ev, |_, _, _, _, _| false, |_, _| ctx.clone()) };
+        let _ = { let __ev = PointerEvent::from_source(touch, Up, [start[0], start[1] + dy], viewport, ms(32)).with_device_ns(ms(32)); let __press = hits.resolve_press(__ev.pos, &[], Some(__ev.source)); dispatch_pointer_event(&mut c, __press, &mut shell, __ev, |_, _, _, _, _| false, |_, _| ctx.clone()) };
         assert!(
             !c.get(&0).unwrap().scroll.has_active_drag(),
             "{case}: released list must not remain active after lift",
@@ -2788,7 +2800,7 @@ fn coasting_scroll_inside_scroll_parent_keeps_parent_on_catch_and_retract() {
                 coasting: comp.is_scroll_coasting(ScrollAreaKey(101)),
             }];
             let ev = PointerEvent::from_source(src, phase, pos, viewport, t).with_device_ns(t);
-            let out = dispatch_pointer_event(c, &hits, shell, &scrolls, ev, |_, _, _, _, _| false, |_, _| ctx.clone());
+            let out = dispatch_pointer_event(c, hits.resolve_press(ev.pos, &scrolls, Some(ev.source)), shell, ev, |_, _, _, _, _| false, |_, _| ctx.clone());
             let effects: Vec<_> = out.effects_iter().cloned().collect();
             comp.apply_effects(&effects);
             out
@@ -2855,7 +2867,7 @@ fn coasting_scroll_inside_scroll_parent_keeps_parent_on_catch_and_retract() {
         coasting: true,
     }];
     let mouse_down = PointerEvent::from_source(PointerSource::Mouse { button: crate::MouseButton::Primary }, Down, start, viewport, ms(10)).with_device_ns(ms(10));
-    let mouse_out = dispatch_pointer_event(&mut ov_c, &hits, &mut ov_shell, &ov_scrolls, mouse_down, |_, _, _, _, _| false, |_, _| ctx.clone());
+    let mouse_out = dispatch_pointer_event(&mut ov_c, hits.resolve_press(mouse_down.pos, &ov_scrolls, Some(mouse_down.source)), &mut ov_shell, mouse_down, |_, _, _, _, _| false, |_, _| ctx.clone());
     assert!(mouse_out.effects_iter().any(|e| *e == Effect::ScrollTo(ScrollAreaKey(101), presented_overshoot)), "mouse catch freezes presented overshoot");
     let settle_from = mouse_out.effects_iter().find_map(|e| match e {
         Effect::StartFling(f) if f.key == ScrollAreaKey(101) => Some(f.settle.sample(ms(10))),
@@ -2877,11 +2889,11 @@ fn coasting_scroll_inside_scroll_parent_keeps_parent_on_catch_and_retract() {
     }];
     let touch_src = PointerSource::Touch { id: 9 };
     let t_down = PointerEvent::from_source(touch_src, Down, start, viewport, ms(10)).with_device_ns(ms(10));
-    let t_out = dispatch_pointer_event(&mut touch_c, &hits, &mut touch_shell, &touch_scrolls, t_down, |_, _, _, _, _| false, |_, _| ctx.clone());
+    let t_out = dispatch_pointer_event(&mut touch_c, hits.resolve_press(t_down.pos, &touch_scrolls, Some(t_down.source)), &mut touch_shell, t_down, |_, _, _, _, _| false, |_, _| ctx.clone());
     assert!(t_out.effects_iter().any(|e| *e == Effect::ScrollTo(ScrollAreaKey(101), 50.0)), "touch catch freezes presented 50.0");
     let _ = touch_c.get_mut(&0).unwrap().scroll.sync_offset(95.0, Some(ctx.viewport.max_scroll_y));
     let t_move = PointerEvent::from_source(touch_src, Move, [start[0], start[1] + 50.0], viewport, ms(26)).with_device_ns(ms(26));
-    let _ = dispatch_pointer_event(&mut touch_c, &hits, &mut touch_shell, &touch_scrolls, t_move, |_, _, _, _, _| false, |_, _| ctx.clone());
+    let _ = dispatch_pointer_event(&mut touch_c, hits.resolve_press(t_move.pos, &touch_scrolls, Some(t_move.source)), &mut touch_shell, t_move, |_, _, _, _, _| false, |_, _| ctx.clone());
     assert!(touch_c.get(&0).unwrap().scroll.offset_y().abs() < 0.5, "chain starts from caught presented 50.0 even after unseen sync 95.0");
 }
 
@@ -2909,7 +2921,7 @@ fn a_parent_drag_keeps_the_list_request_presents_it_in_each_range_and_commits_on
         let mut shell = WindowShell::<u8, u8, ChainTarget, u8>::new(201, 202, [ChainTarget::Undeclared; 3], ctk_scene::CornerCurve::SQUIRCLE);
         let mut send = |c: &mut Components<ChainComponent>, ctx: &ChainCtx, phase: PointerPhase, dy: f32, t: u64| {
             let ev = PointerEvent::from_source(PointerSource::Touch { id: 1 }, phase, [start[0], start[1] + dy], viewport, t).with_device_ns(t);
-            let _ = dispatch_pointer_event(c, &hits, &mut shell, &[], ev, |_, _, _, _, _| false, |_, _| ctx.clone());
+            let _ = dispatch_pointer_event(c, hits.resolve_press(ev.pos, &[], Some(ev.source)), &mut shell, ev, |_, _, _, _, _| false, |_, _| ctx.clone());
         };
 
         send(&mut c, &ctx, Down, 0.0, ms(0));
@@ -2970,7 +2982,7 @@ fn below_full_a_collapsing_drag_scrolls_the_list_first_and_a_list_last_release_f
             }).flatten().collect();
             let src = PointerSource::Touch { id: 31 };
             let mut send = |c: &mut Components<ChainComponent>, phase, pos, t| {
-                dispatch_pointer_event(c, &hits, &mut shell, &[], PointerEvent::from_source(src, phase, pos, viewport, t).with_device_ns(t), |_, _, _, _, _| false, |_, _| ctx.clone())
+                { let __ev = PointerEvent::from_source(src, phase, pos, viewport, t).with_device_ns(t); let __press = hits.resolve_press(__ev.pos, &[], Some(__ev.source)); dispatch_pointer_event(c, __press, &mut shell, __ev, |_, _, _, _, _| false, |_, _| ctx.clone()) }
             };
             let _ = send(&mut c, Down, at(0.0), t0 + ms(1));
             for (i, &along) in (1..).zip(&path) { let _ = send(&mut c, Move, at(along), t0 + ms(1 + step_ms * i)); }
@@ -3040,11 +3052,7 @@ fn catching_coasting_bounce_past_end_starts_from_presented_overshoot() {
         let mut shell = WindowShell::<u8, u8, ChainTarget, u8>::new(211, 212, [ChainTarget::Undeclared; 3], ctk_scene::CornerCurve::SQUIRCLE);
         let _ = c.get_mut(&0).unwrap().scroll.sync_offset(unseen_before, Some(max));
         let src = PointerSource::Touch { id: 21 };
-        let down = dispatch_pointer_event(
-            &mut c, &hits, &mut shell, &scrolls,
-            PointerEvent::from_source(src, Down, start, viewport, ms(10)).with_device_ns(ms(10)),
-            |_, _, _, _, _| false, |_, _| ctx.clone(),
-        );
+        let down = { let __ev = PointerEvent::from_source(src, Down, start, viewport, ms(10)).with_device_ns(ms(10)); let __press = hits.resolve_press(__ev.pos, &scrolls, Some(__ev.source)); dispatch_pointer_event(&mut c, __press, &mut shell, __ev, |_, _, _, _, _| false, |_, _| ctx.clone()) };
         assert!(down.effects_iter().any(|e| *e == Effect::CancelFling(ScrollAreaKey(101))));
         assert!(down.effects_iter().any(|e| *e == Effect::ScrollTo(ScrollAreaKey(101), presented)));
         let sv = &c.get(&0).unwrap().scroll;
@@ -3052,11 +3060,7 @@ fn catching_coasting_bounce_past_end_starts_from_presented_overshoot() {
         assert!((sv.overshoot() - (presented - max)).abs() < 1e-4, "overshoot must equal presented - max ({}), got {}", presented - max, sv.overshoot());
 
         let _ = c.get_mut(&0).unwrap().scroll.sync_offset(unseen_after, Some(max));
-        let up = dispatch_pointer_event(
-            &mut c, &hits, &mut shell, &scrolls,
-            PointerEvent::from_source(src, Up, start, viewport, ms(26)).with_device_ns(ms(26)),
-            |_, _, _, _, _| false, |_, _| ctx.clone(),
-        );
+        let up = { let __ev = PointerEvent::from_source(src, Up, start, viewport, ms(26)).with_device_ns(ms(26)); let __press = hits.resolve_press(__ev.pos, &scrolls, Some(__ev.source)); dispatch_pointer_event(&mut c, __press, &mut shell, __ev, |_, _, _, _, _| false, |_, _| ctx.clone()) };
         let (from, target) = up.effects_iter().find_map(|e| match e {
             Effect::StartFling(f) if f.key == ScrollAreaKey(101) => Some((f.settle.sample(ms(26)), f.settle.target())),
             _ => None,
@@ -3071,20 +3075,12 @@ fn catching_coasting_bounce_past_end_starts_from_presented_overshoot() {
         let mut shell = WindowShell::<u8, u8, ChainTarget, u8>::new(213, 214, [ChainTarget::Undeclared; 3], ctk_scene::CornerCurve::SQUIRCLE);
         let _ = c.get_mut(&0).unwrap().scroll.sync_offset(unseen_before, Some(max));
         let src = PointerSource::Touch { id: 22 };
-        let down = dispatch_pointer_event(
-            &mut c, &hits, &mut shell, &scrolls,
-            PointerEvent::from_source(src, Down, start, viewport, ms(10)).with_device_ns(ms(10)),
-            |_, _, _, _, _| false, |_, _| ctx.clone(),
-        );
+        let down = { let __ev = PointerEvent::from_source(src, Down, start, viewport, ms(10)).with_device_ns(ms(10)); let __press = hits.resolve_press(__ev.pos, &scrolls, Some(__ev.source)); dispatch_pointer_event(&mut c, __press, &mut shell, __ev, |_, _, _, _, _| false, |_, _| ctx.clone()) };
         assert!(down.effects_iter().any(|e| *e == Effect::ScrollTo(ScrollAreaKey(101), presented)));
         assert!((c.get(&0).unwrap().scroll.overshoot() - (presented - max)).abs() < 1e-4);
 
         let _ = c.get_mut(&0).unwrap().scroll.sync_offset(unseen_after, Some(max));
-        let mv = dispatch_pointer_event(
-            &mut c, &hits, &mut shell, &scrolls,
-            PointerEvent::from_source(src, Move, [start[0], start[1] + 20.0], viewport, ms(26)).with_device_ns(ms(26)),
-            |_, _, _, _, _| false, |_, _| ctx.clone(),
-        );
+        let mv = { let __ev = PointerEvent::from_source(src, Move, [start[0], start[1] + 20.0], viewport, ms(26)).with_device_ns(ms(26)); let __press = hits.resolve_press(__ev.pos, &scrolls, Some(__ev.source)); dispatch_pointer_event(&mut c, __press, &mut shell, __ev, |_, _, _, _, _| false, |_, _| ctx.clone()) };
         let edge = crate::settle::Zone::Resist { max_travel: ctx.viewport.length().max(1.0), stiffness: crate::settle::RUBBER_BAND };
         let spec = crate::component::scroll_settle_spec(max, edge);
         let expected_after_pull = spec.present(spec.raw(presented) - 20.0);
@@ -3103,11 +3099,7 @@ fn catching_coasting_bounce_past_end_starts_from_presented_overshoot() {
         c.push(ChainComponent::new(700.0, 2));
         let mut shell = WindowShell::<u8, u8, ChainTarget, u8>::new(215, 216, [ChainTarget::Undeclared; 3], ctk_scene::CornerCurve::SQUIRCLE);
         let _ = c.get_mut(&0).unwrap().scroll.sync_offset(unseen_before, Some(max));
-        let down = dispatch_pointer_event(
-            &mut c, &hits, &mut shell, &scrolls,
-            PointerEvent::from_source(PointerSource::Mouse { button: crate::MouseButton::Primary }, Down, start, viewport, ms(10)).with_device_ns(ms(10)),
-            |_, _, _, _, _| false, |_, _| ctx.clone(),
-        );
+        let down = { let __ev = PointerEvent::from_source(PointerSource::Mouse { button: crate::MouseButton::Primary }, Down, start, viewport, ms(10)).with_device_ns(ms(10)); let __press = hits.resolve_press(__ev.pos, &scrolls, Some(__ev.source)); dispatch_pointer_event(&mut c, __press, &mut shell, __ev, |_, _, _, _, _| false, |_, _| ctx.clone()) };
         assert!(down.effects_iter().any(|e| *e == Effect::CancelFling(ScrollAreaKey(101))));
         assert!(down.effects_iter().any(|e| *e == Effect::ScrollTo(ScrollAreaKey(101), presented)));
         let (from, target) = down.effects_iter().find_map(|e| match e {
@@ -3265,8 +3257,8 @@ fn pending_directional_claim_retires_tap_on_axis_travel_and_preserves_off_axis_t
         route(&mut c, &mut ctx, src, Move, [center[0], center[1] - 12.0], ms(20), &mut evs);
         assert_eq!(c.contact(), None, "{dev_name}: 12 pt vertical move clears contact feedback");
         assert_eq!(c.pressed(), None, "{dev_name}: 12 pt vertical move clears pressed feedback");
-        let (hold_upd, _) = c.tick_gesture(&mut ctx, ms(20) + crate::LONG_PRESS_NS);
-        assert!(hold_upd.ops.is_empty(), "{dev_name}: hold cancelled after vertical excursion");
+        let fired = c.tick_gesture(&mut ctx, ms(20) + crate::LONG_PRESS_NS);
+        assert!(fired.iter().all(|t| t.update.ops.is_empty()), "{dev_name}: hold cancelled after vertical excursion");
         route(&mut c, &mut ctx, src, Move, center, ms(30), &mut evs);
         route(&mut c, &mut ctx, src, Up, center, ms(40), &mut evs);
         assert!(evs.is_empty(), "{dev_name}: 12 pt vertical return must not activate or deliver Down: {evs:?}");
@@ -3479,7 +3471,7 @@ fn pen_double_tap_survives_drifting_touch_palm_between_taps() {
         let mut msgs = Vec::new();
         let mut send = |src, phase, pos, t, palm_flags| {
             let ev = PointerEvent::from_source(src, phase, pos, vp, t).with_device_ns(t).with_palm(palm_flags);
-            let out = dispatch_pointer_event(&mut c, &hits, &mut shell, &[], ev, |_, _, _, _, _| false, |_, _| ());
+            let out = dispatch_pointer_event(&mut c, hits.resolve_press(ev.pos, &[], Some(ev.source)), &mut shell, ev, |_, _, _, _, _| false, |_, _| ());
             msgs.extend(out.intents_vec());
             out.suppressed
         };
@@ -3660,7 +3652,7 @@ fn a_mouse_press_on_another_control_clears_the_pens_double_tap_and_a_finger_neve
         let mut msgs = Vec::new();
         let mut send = |src, phase, p, t, flags| {
             let ev = PointerEvent::from_source(src, phase, p, vp, t).with_device_ns(t).with_palm(flags);
-            let out = dispatch_pointer_event(&mut c, &hits, &mut shell, &[], ev, |_, _, _, _, _| false, |_, _| ());
+            let out = dispatch_pointer_event(&mut c, hits.resolve_press(ev.pos, &[], Some(ev.source)), &mut shell, ev, |_, _, _, _, _| false, |_, _| ());
             msgs.extend(out.intents_vec());
             out.suppressed
         };
@@ -3688,7 +3680,7 @@ fn a_mouse_press_on_another_control_clears_the_pens_double_tap_and_a_finger_neve
     let mut shell = WindowShell::<u8, u8, Target, u8>::new(0, 0, [Target::PlainButton; 3], ctk_scene::CornerCurve::SQUIRCLE);
     let send = |c: &mut Components<CrossLaneComp>, shell: &mut WindowShell<u8, u8, Target, u8>, src, phase, p, t, flags| {
         let ev = PointerEvent::from_source(src, phase, p, vp, t).with_device_ns(t).with_palm(flags);
-        dispatch_pointer_event(c, &hits, shell, &[], ev, |_, _, _, _, _| false, |_, _| ())
+        dispatch_pointer_event(c, hits.resolve_press(ev.pos, &[], Some(ev.source)), shell, ev, |_, _, _, _, _| false, |_, _| ())
     };
     let reused = PointerSource::Touch { id: 42 };
     let ignored = PalmTouch { controls_ignored: true };
@@ -3757,13 +3749,14 @@ fn dismiss_contact_on_click_handles_mouse_pen_and_finger_across_gestures() {
         }
 
         fn gesture_offers(_: &ScrollBinding, target: &Self::Target, _: &PointerEvent, _: Rect) -> crate::LeafOffers {
+            const DROP_KEY: ctk_scene::SteerKey = ctk_scene::SteerKey::hashed(7, b"matrix-drag-target");
             match target {
-                Target::Direct => crate::LeafOffers::NONE,
-                Target::Draggable => (GestureOffers::TAP | GestureOffers::drag(DragClaim::Both)).into(),
+                Target::Direct => crate::LeafOffers::NONE.drag_keeps(DROP_KEY),
+                Target::Draggable => crate::LeafOffers::gestures(GestureOffers::TAP | GestureOffers::drag(DragClaim::Both)).drag_keeps(DROP_KEY),
                 Target::ScrollViewport => GestureOffers::NONE.into(),
-                Target::ScrollItem => GestureOffers::TAP_YIELDING_DRAGS.into(),
-                Target::HoldDrag => (GestureOffers::TAP | GestureOffers::HOLD_DRAG).into(),
-                Target::Chord => (GestureOffers::TAP | GestureOffers::TRANSFORM | GestureOffers::MULTI_TAP).into(),
+                Target::ScrollItem => crate::LeafOffers::gestures(GestureOffers::TAP_YIELDING_DRAGS).drag_keeps(DROP_KEY),
+                Target::HoldDrag => crate::LeafOffers::gestures(GestureOffers::TAP | GestureOffers::HOLD_DRAG).drag_keeps(DROP_KEY),
+                Target::Chord => crate::LeafOffers::gestures(GestureOffers::TAP | GestureOffers::TRANSFORM | GestureOffers::MULTI_TAP).drag_keeps(DROP_KEY),
             }
         }
 
@@ -3888,12 +3881,20 @@ fn dismiss_contact_on_click_handles_mouse_pen_and_finger_across_gestures() {
         };
         (c, state, assembly.hits)
     };
+    const DROP_KEY: ctk_scene::SteerKey = ctk_scene::SteerKey::hashed(7, b"matrix-drag-target");
+    let qm_id = ctk_scene::SurfaceId::session(1);
+    let dismissed = vec![qm_id];
+    let surfaces = [ctk_scene::SurfaceEntry {
+        id: qm_id,
+        parent: None,
+        preset: ctk_scene::SurfacePreset::PenAtPress,
+        steered_by: ctk_scene::SteerKeys::one(DROP_KEY),
+    }];
     let send = |c: &mut Components<DismissComp>, state: &mut DismissState, hits: &OwnedHits<Target, u8>, src, phase, pos, t, arm: bool| {
-        let mut ev = PointerEvent::from_source(src, phase, pos, vp, t).with_device_ns(t);
-        if arm {
-            ev = ev.with_click_dismiss();
-        }
-        dispatch_pointer_event(c, hits, state, &[], ev, |_, _, _, _, _| false, |s, _| s.binding)
+        let ev = PointerEvent::from_source(src, phase, pos, vp, t).with_device_ns(t);
+        let active: &[ctk_scene::SurfaceEntry] = if arm { &surfaces } else { &[] };
+        let press = hits.resolve_press(ev.pos, &[], Some(ev.source)).with_surfaces(active, true);
+        dispatch_pointer_event(c, press, state, ev, |_, _, _, _, _| false, |s, _| s.binding)
     };
     let devices = [
         ("mouse", PointerSource::Mouse { button: MouseButton::Primary }),
@@ -3905,15 +3906,15 @@ fn dismiss_contact_on_click_handles_mouse_pen_and_finger_across_gestures() {
         let (mut c, mut shell, hits) = make();
         let p = center(direct_r);
         let d = send(&mut c, &mut shell, &hits, src, Down, p, ms(10), true);
-        assert!(!d.contact_dismissed, "{name} direct down");
+        assert!(d.surfaces_dismissed.is_empty(), "{name} direct down");
         let u = send(&mut c, &mut shell, &hits, src, Up, p, ms(30), false);
-        assert!(u.contact_dismissed, "{name} direct click dismisses");
+        assert_eq!(u.surfaces_dismissed, dismissed, "{name} direct click dismisses");
         assert_eq!(u.intents_vec(), vec![Msg::Cancel(Target::Direct)], "{name} direct click cancels pressed part");
 
         let p2 = center(drag_r);
         let _ = send(&mut c, &mut shell, &hits, src, Down, p2, ms(100), true);
         let u2 = send(&mut c, &mut shell, &hits, src, Up, p2, ms(120), false);
-        assert!(u2.contact_dismissed, "{name} gesture click dismisses");
+        assert_eq!(u2.surfaces_dismissed, dismissed, "{name} gesture click dismisses");
         assert!(u2.intents_vec().is_empty(), "{name} gesture click never activates target");
 
         let (mut c, mut shell, hits) = make();
@@ -3923,7 +3924,7 @@ fn dismiss_contact_on_click_handles_mouse_pen_and_finger_across_gestures() {
         let _ = send(&mut c, &mut shell, &hits, src, Move, far, ms(20), false);
         let _ = send(&mut c, &mut shell, &hits, src, Move, p, ms(30), false);
         let u = send(&mut c, &mut shell, &hits, src, Up, p, ms(40), false);
-        assert!(!u.contact_dismissed, "{name} direct drag past slop and back never dismisses");
+        assert!(u.surfaces_dismissed.is_empty(), "{name} direct drag past slop and back never dismisses");
         assert_eq!(u.intents_vec(), vec![Msg::DragUp(Target::Direct)]);
 
         let p = [drag_r.x + 12.0, drag_r.y + 22.0];
@@ -3932,7 +3933,7 @@ fn dismiss_contact_on_click_handles_mouse_pen_and_finger_across_gestures() {
         let _ = send(&mut c, &mut shell, &hits, src, Move, far, ms(110), false);
         let _ = send(&mut c, &mut shell, &hits, src, Move, p, ms(120), false);
         let u = send(&mut c, &mut shell, &hits, src, Up, p, ms(130), false);
-        assert!(!u.contact_dismissed, "{name} gesture drag past slop and back never dismisses");
+        assert!(u.surfaces_dismissed.is_empty(), "{name} gesture drag past slop and back never dismisses");
         assert_eq!(u.intents_vec(), vec![Msg::DragUp(Target::Draggable)]);
 
         let (mut c, mut shell, hits) = make();
@@ -3941,21 +3942,24 @@ fn dismiss_contact_on_click_handles_mouse_pen_and_finger_across_gestures() {
         let theme = DefaultTheme::dark();
         let tip_style = theme.tooltip_style(DefaultClass, SurfaceTone::Opaque);
         let tick = dispatch_timers(&mut c, &mut shell, ms(10) + LONG_PRESS_NS, &tip_style, |s| s.binding);
-        assert!(!tick.contact_dismissed);
-        assert_eq!(tick.intents_vec(), vec![Msg::LongPress(Target::HoldDrag)], "{name} hold lifts");
+        assert!(tick.general.surfaces_dismissed.is_empty());
+        assert_eq!(tick.gestures.len(), 1);
+        assert_eq!(tick.gestures[0].0, src);
+        assert!(tick.gestures[0].1.surfaces_dismissed.is_empty());
+        assert_eq!(tick.gestures[0].1.intents_vec(), vec![Msg::LongPress(Target::HoldDrag)], "{name} hold lifts");
         let _ = send(&mut c, &mut shell, &hits, src, Move, [p[0] + 30.0, p[1]], ms(20) + LONG_PRESS_NS, false);
         let u = send(&mut c, &mut shell, &hits, src, Up, [p[0] + 30.0, p[1]], ms(30) + LONG_PRESS_NS, false);
-        assert!(!u.contact_dismissed, "{name} hold then drag never dismisses");
+        assert!(u.surfaces_dismissed.is_empty(), "{name} hold then drag never dismisses");
         assert_eq!(u.intents_vec(), vec![Msg::HoldDragUp(Target::HoldDrag)]);
 
         let (mut c, mut shell, hits) = make();
         let p = center(direct_r);
         let _ = send(&mut c, &mut shell, &hits, src, Down, p, ms(10), true);
         let can = send(&mut c, &mut shell, &hits, src, Cancel, p, ms(20), false);
-        assert!(!can.contact_dismissed, "{name} cancelled contact never dismisses");
+        assert!(can.surfaces_dismissed.is_empty(), "{name} cancelled contact never dismisses");
         let _ = send(&mut c, &mut shell, &hits, src, Down, p, ms(50), false);
         let ok = send(&mut c, &mut shell, &hits, src, Up, p, ms(70), false);
-        assert!(!ok.contact_dismissed && ok.intents_vec() == vec![Msg::Click(Target::Direct)], "{name} next click works after cancel");
+        assert!(ok.surfaces_dismissed.is_empty() && ok.intents_vec() == vec![Msg::Click(Target::Direct)], "{name} next click works after cancel");
     }
 
     for (name, src) in [("pen", PointerSource::Pen { tool_id: 7 }), ("finger", PointerSource::Touch { id: 1 })] {
@@ -3964,7 +3968,7 @@ fn dismiss_contact_on_click_handles_mouse_pen_and_finger_across_gestures() {
         let _ = send(&mut c, &mut shell, &hits, src, Down, p, ms(10), true);
         let _ = send(&mut c, &mut shell, &hits, src, Move, [p[0], p[1] - 40.0], ms(20), false);
         let u = send(&mut c, &mut shell, &hits, src, Up, [p[0], p[1] - 40.0], ms(40), false);
-        assert!(!u.contact_dismissed, "{name} scroll never dismisses");
+        assert!(u.surfaces_dismissed.is_empty(), "{name} scroll never dismisses");
         assert!(c.get(&0).unwrap().scroll.offset_y() > 0.0, "{name} scroll moved");
     }
 
@@ -3975,7 +3979,7 @@ fn dismiss_contact_on_click_handles_mouse_pen_and_finger_across_gestures() {
         let _ = send(&mut c, &mut shell, &hits, mouse, Down, p, ms(10), true);
         let wheel = crate::dispatch::ScrollInput::new(p, [0.0, 40.0], ms(20));
         let w = crate::host::dispatch_wheel(&mut c, &mut shell, &hits, &wheel, &[], |s, _| s.binding);
-        assert!(!w.contact_dismissed);
+        assert!(w.surfaces_dismissed.is_empty());
         let offset_y = c.get(&0).unwrap().scroll.offset_y();
         assert!(offset_y > 0.0, "mouse wheel scroll moved");
         let scrolls = [crate::ScrollHitOffset {
@@ -3986,16 +3990,16 @@ fn dismiss_contact_on_click_handles_mouse_pen_and_finger_across_gestures() {
             axis: shell.binding.axis,
             coasting: false,
         }];
+        let ev = PointerEvent::from_source(mouse, Up, p, vp, ms(30)).with_device_ns(ms(30));
         let u = dispatch_pointer_event(
             &mut c,
-            &hits,
+            hits.resolve_press(ev.pos, &scrolls, Some(ev.source)),
             &mut shell,
-            &scrolls,
-            PointerEvent::from_source(mouse, Up, p, vp, ms(30)).with_device_ns(ms(30)),
+            ev,
             |_, _, _, _, _| false,
             |s, _| s.binding,
         );
-        assert!(!u.contact_dismissed, "scrolled-away item is no longer an activating click");
+        assert!(u.surfaces_dismissed.is_empty(), "scrolled-away item is no longer an activating click");
         assert!(!u.intents_vec().contains(&Msg::Click(Target::ScrollItem)), "mouse wheel scroll must not run scrolled-away control");
     }
 
@@ -4008,9 +4012,9 @@ fn dismiss_contact_on_click_handles_mouse_pen_and_finger_across_gestures() {
         let _ = send(&mut c, &mut shell, &hits, mouse, Down, p_mouse, ms(10), true);
         let _ = send(&mut c, &mut shell, &hits, pen, Down, p_pen, ms(20), true);
         let u_pen = send(&mut c, &mut shell, &hits, pen, Up, p_pen, ms(30), false);
-        assert!(u_pen.contact_dismissed, "pen tap elsewhere dismisses");
+        assert_eq!(u_pen.surfaces_dismissed, dismissed, "pen tap elsewhere dismisses");
         let u_mouse = send(&mut c, &mut shell, &hits, mouse, Up, p_mouse, ms(40), false);
-        assert!(u_mouse.contact_dismissed, "held mouse click still dismisses after pen press elsewhere");
+        assert_eq!(u_mouse.surfaces_dismissed, dismissed, "held mouse click still dismisses after pen press elsewhere");
         assert_eq!(u_mouse.intents_vec(), vec![Msg::Cancel(Target::Direct)], "held mouse must not emit Click");
     }
 
@@ -4022,10 +4026,10 @@ fn dismiss_contact_on_click_handles_mouse_pen_and_finger_across_gestures() {
         let _ = send(&mut c, &mut shell, &hits, pen, Down, p_pen, ms(10), true);
         let wheel = crate::dispatch::ScrollInput::new(p_scroll, [0.0, 40.0], ms(20));
         let w = crate::host::dispatch_wheel(&mut c, &mut shell, &hits, &wheel, &[], |s, _| s.binding);
-        assert!(!w.contact_dismissed);
+        assert!(w.surfaces_dismissed.is_empty());
         assert!(c.get(&0).unwrap().scroll.offset_y() > 0.0, "mouse wheel scrolled list");
         let u_pen = send(&mut c, &mut shell, &hits, pen, Up, p_pen, ms(30), false);
-        assert!(u_pen.contact_dismissed, "pen tap still dismisses after mouse wheel scroll elsewhere");
+        assert_eq!(u_pen.surfaces_dismissed, dismissed, "pen tap still dismisses after mouse wheel scroll elsewhere");
         assert!(u_pen.intents_vec().is_empty(), "pen tap must not run control after wheel scroll elsewhere");
     }
 
@@ -4041,7 +4045,7 @@ fn dismiss_contact_on_click_handles_mouse_pen_and_finger_across_gestures() {
         let _ = send(&mut c, &mut shell, &hits, mouse, Down, p, ms(10), true);
         let _ = c.route_input(&0, &mut shell.binding, None, Rect::ZERO, ComponentInput::Key(&key, crate::KeyPhase::Down(None)));
         let u = send(&mut c, &mut shell, &hits, mouse, Up, p, ms(30), false);
-        assert!(u.contact_dismissed, "key routed between down and up preserves click dismiss");
+        assert_eq!(u.surfaces_dismissed, dismissed, "key routed between down and up preserves click dismiss");
         assert_eq!(u.intents_vec(), vec![Msg::Cancel(Target::Direct)], "key between down and up must not let control run");
     }
 
@@ -4054,7 +4058,7 @@ fn dismiss_contact_on_click_handles_mouse_pen_and_finger_across_gestures() {
     let _ = send(&mut c, &mut shell, &hits, f2, Down, p2, ms(20), true);
     let u2 = send(&mut c, &mut shell, &hits, f2, Up, p2, ms(40), false);
     let u1 = send(&mut c, &mut shell, &hits, f1, Up, p1, ms(50), false);
-    assert!(!u2.contact_dismissed && !u1.contact_dismissed, "second finger joining a gesture never dismisses");
+    assert!(u2.surfaces_dismissed.is_empty() && u1.surfaces_dismissed.is_empty(), "second finger joining a gesture never dismisses");
 
     let (mut c, mut shell, hits) = make();
     let p = center(direct_r);
@@ -4062,7 +4066,7 @@ fn dismiss_contact_on_click_handles_mouse_pen_and_finger_across_gestures() {
     let _ = send(&mut c, &mut shell, &hits, f2, Down, center(drag_r), ms(20), false);
     let u2 = send(&mut c, &mut shell, &hits, f2, Up, center(drag_r), ms(30), false);
     let u1 = send(&mut c, &mut shell, &hits, f1, Up, p, ms(40), false);
-    assert!(!u2.contact_dismissed && u1.contact_dismissed, "ignored second finger leaves direct click dismiss armed");
+    assert!(u2.surfaces_dismissed.is_empty() && u1.surfaces_dismissed == dismissed, "ignored second finger leaves direct click dismiss armed");
     assert_eq!(u1.intents_vec(), vec![Msg::Cancel(Target::Direct)], "ignored second finger must not let direct control run");
 
     let (mut c, mut shell, hits) = make();
@@ -4071,6 +4075,6 @@ fn dismiss_contact_on_click_handles_mouse_pen_and_finger_across_gestures() {
     let _ = send(&mut c, &mut shell, &hits, f2, Down, center(drag_r), ms(20), true);
     let u2 = send(&mut c, &mut shell, &hits, f2, Up, center(drag_r), ms(30), false);
     let u1 = send(&mut c, &mut shell, &hits, f1, Up, p, ms(40), false);
-    assert!(!u2.contact_dismissed && !u1.contact_dismissed, "second finger while another touch holds capture never hijacks it");
+    assert!(u2.surfaces_dismissed.is_empty() && u1.surfaces_dismissed.is_empty(), "second finger while another touch holds capture never hijacks it");
     assert_eq!(u1.intents_vec(), vec![Msg::Click(Target::Direct)]);
 }

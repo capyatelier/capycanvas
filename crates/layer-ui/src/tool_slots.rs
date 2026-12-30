@@ -1729,8 +1729,10 @@ impl<R: CanvasRenderer> UiSession<R> {
         } else {
             anchor
         };
-        let Ok(drawer) = ContentDrawer::for_control_in(control, anchor, self.state.workspace.layout.fixed_settings_at(anchor)) else { return; };
-        self.state.customization.drawer = Some(drawer);
+        let previous_opener = self.state.customization.drawer.as_ref().and_then(|d| d.opener);
+        let Ok(mut drawer) = ContentDrawer::for_control_in(control, anchor, self.state.workspace.layout.fixed_settings_at(anchor)) else { return; };
+        drawer.opener = previous_opener;
+        self.open_drawer(drawer);
         if self.layer_interaction.tool.selection_tool().is_some() { self.refresh_tools(); }
         self.update_slot_drawer();
     }

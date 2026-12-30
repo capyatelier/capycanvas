@@ -611,6 +611,7 @@ pub struct EditorEdgeBack {
 pub struct PresentedHitSnapshot {
     pub scene_seq: u64,
     pub sample_seq: u64,
+    pub presentation_id: u64,
     pub regions: Arc<HitTestRegions>,
     pub content_gesture: Option<Arc<dyn ctk::pointer::ContentGestureRegion>>,
     pub editor_edge_back: Option<EditorEdgeBack>,
@@ -626,6 +627,10 @@ impl PresentedHitSnapshot {
     pub fn opaque_hit_at(&self, pos: [f32; 2], is_touch: bool) -> Option<&ctk_scene::HitRegion> {
         self.regions.opaque_hit_sampled(pos, is_touch, &self.scroll_hits, &self.transform_offsets)
     }
+
+    pub fn opaque_hit_for(&self, pos: [f32; 2], kind: ctk_scene::HitPointerKind) -> Option<&ctk_scene::HitRegion> {
+        self.regions.opaque_hit_sampled_for(pos, kind, &self.scroll_hits, &self.transform_offsets)
+    }
 }
 
 pub(crate) struct SampledPresentation {
@@ -639,14 +644,58 @@ pub struct PresentedPalm {
     pub pen_seen: bool,
 }
 
+#[derive(Default)]
+struct SurfaceSyncState {
+    live: Option<Arc<[ctk_scene::SurfaceId]>>,
+    sent: Vec<(ctk_scene::SurfaceId, u64, bool)>,
+    next_dismiss_seq: u64,
+}
+
+#[derive(Clone, Default)]
+pub(crate) struct SurfaceSyncSnapshot {
+    live: Option<Arc<[ctk_scene::SurfaceId]>>,
+    sent: Vec<(ctk_scene::SurfaceId, bool)>,
+}
+
+impl SurfaceSyncSnapshot {
+    pub(crate) fn is_live(&self, id: ctk_scene::SurfaceId) -> bool {
+        self.live.as_deref().is_none_or(|ids| ids.contains(&id))
+    }
+
+    pub(crate) fn is_sent(&self, id: ctk_scene::SurfaceId) -> bool {
+        self.sent.iter().any(|&(s, _)| s == id)
+    }
+
+    pub(crate) fn is_dismissed_blocking(&self, id: ctk_scene::SurfaceId) -> bool {
+        self.sent.iter().any(|&(s, blocking)| s == id && blocking)
+    }
+
+    pub(crate) fn menu_active(&self, generation: u64) -> bool {
+        let id = ctk_scene::SurfaceId::menu(generation);
+        self.is_live(id) && !self.is_dismissed_blocking(id)
+    }
+
+    pub(crate) fn inactive_popups_in(&self, snap: &PresentedHitSnapshot) -> Vec<ctk_scene::SurfaceId> {
+        snap.regions
+            .surfaces()
+            .iter()
+            .filter_map(|e| {
+                (e.preset.is_popup() && (!self.is_live(e.id) || self.is_dismissed_blocking(e.id)))
+                    .then_some(e.id)
+            })
+            .collect()
+    }
+}
+
 pub struct UiOwned {
     pub(crate) presented_hits: ArcSwap<PresentedHitSnapshot>,
     pub(crate) palm: ArcSwap<PresentedPalm>,
     pub(crate) input_pins: Mutex<Vec<(u64, u32)>>,
     pub(crate) direct_scrolls: Mutex<DirectScrollState>,
     caption_band: Mutex<CaptionBandWatch>,
-    menu_live: AtomicBool,
     next_sample_seq: AtomicU64,
+    next_presentation_id: AtomicU64,
+    surface_sync: Mutex<SurfaceSyncState>,
 }
 
 #[derive(Default)]
@@ -660,17 +709,48 @@ impl UiOwned {
         self.presented_hits.load().regions.menu().is_some()
     }
 
-    pub(crate) fn set_menu_live(&self, live: bool) {
-        self.menu_live.store(live, Ordering::Release);
+    pub(crate) fn surface_sync(&self) -> SurfaceSyncSnapshot {
+        let st = self.surface_sync.lock().unwrap();
+        SurfaceSyncSnapshot {
+            live: st.live.clone(),
+            sent: st.sent.iter().map(|&(id, _, blocking)| (id, blocking)).collect(),
+        }
     }
 
-    pub(crate) fn menu_live(&self) -> bool {
-        self.menu_live.load(Ordering::Acquire)
+    pub(crate) fn note_sent_dismiss(&self, entries: &[(ctk_scene::SurfaceId, bool)]) -> u64 {
+        let mut st = self.surface_sync.lock().unwrap();
+        st.next_dismiss_seq = st.next_dismiss_seq.wrapping_add(1).max(1);
+        let seq = st.next_dismiss_seq;
+        for &(id, blocking) in entries {
+            st.sent.push((id, seq, blocking));
+        }
+        seq
+    }
+
+    pub(crate) fn publish_live_surfaces(&self, ids: Option<Vec<ctk_scene::SurfaceId>>, handled_dismiss_seq: u64) {
+        let mut st = self.surface_sync.lock().unwrap();
+        if let Some(live) = ids {
+            st.sent.retain(|&(id, seq, _)| {
+                (handled_dismiss_seq == 0 || seq > handled_dismiss_seq) && live.contains(&id)
+            });
+            if st.live.as_deref() != Some(live.as_slice()) {
+                st.live = Some(Arc::from(live));
+            }
+        } else if handled_dismiss_seq != 0 {
+            st.sent.retain(|&(_, seq, _)| seq > handled_dismiss_seq);
+        }
+    }
+
+    pub fn set_live_surfaces(&self, ids: Vec<ctk_scene::SurfaceId>) {
+        self.publish_live_surfaces(Some(ids), u64::MAX);
     }
 
     fn live_menu_contains(&self, pos: [f32; 2]) -> bool {
         let snap = self.presented_hits.load();
-        self.menu_live() && snap.regions.menu().is_some_and(|menu| menu.contains(pos, snap.regions.corner_curve()))
+        let sync = self.surface_sync();
+        snap.regions.menu().is_some_and(|menu| {
+            sync.menu_active(menu.generation) && menu.contains(pos, snap.regions.corner_curve())
+        })
     }
 
     pub fn set_palm(&self, palm: PresentedPalm) { if **self.palm.load() != palm { self.palm.store(Arc::new(palm)); } }
@@ -701,8 +781,8 @@ impl UiOwned {
 
     pub fn publish_presented_hits_arc(&self, scene_seq: u64, regions: Arc<HitTestRegions>) {
         let guard = self.input_pins.lock().unwrap();
-        self.presented_hits
-            .store(Arc::new(PresentedHitSnapshot { scene_seq, regions: Arc::clone(&regions), ..PresentedHitSnapshot::default() }));
+        let presentation_id = self.next_presentation_id.fetch_add(1, Ordering::AcqRel) + 1;
+        self.presented_hits.store(Arc::new(PresentedHitSnapshot { scene_seq, presentation_id, regions: Arc::clone(&regions), ..PresentedHitSnapshot::default() }));
         drop(guard);
         self.notify_caption_band(&regions);
     }
@@ -762,10 +842,16 @@ impl UiOwned {
             }
             (Arc::new(frame.scene.hit_regions.clone()), targets)
         };
+        let presentation_id = if same_scene && let Some(p) = prev {
+            p.presentation_id
+        } else {
+            self.next_presentation_id.fetch_add(1, Ordering::AcqRel) + 1
+        };
         Some(SampledPresentation {
             snapshot: PresentedHitSnapshot {
                 scene_seq: frame.scene_seq,
                 sample_seq: self.next_sample_seq.fetch_add(1, Ordering::AcqRel) + 1,
+                presentation_id,
                 regions,
                 content_gesture: frame.content_gesture.clone(),
                 editor_edge_back: frame.editor_edge_back.clone(),
@@ -990,8 +1076,9 @@ impl RuntimeCore {
                 input_pins: Mutex::new(Vec::new()),
                 direct_scrolls: Mutex::new(DirectScrollState::default()),
                 caption_band: Mutex::default(),
-                menu_live: AtomicBool::new(true),
                 next_sample_seq: AtomicU64::new(0),
+                next_presentation_id: AtomicU64::new(0),
+                surface_sync: Mutex::default(),
             },
             compositor: CompositorOwned {
                 ui_clock,
@@ -1243,6 +1330,7 @@ pub enum ShellUiMsg {
         modifiers: KeyModifiers,
         press_grant: Option<PressGrant>,
         presentation: Option<Arc<PresentedHitSnapshot>>,
+        popup_state: ctk_scene::PopupPressState,
         input_ns: u64,
         input_seq: u64,
         window_leave: bool,
@@ -1253,6 +1341,7 @@ pub enum ShellUiMsg {
         position_logical: [f32; 2],
         modifiers: KeyModifiers,
         presentation: Option<Arc<PresentedHitSnapshot>>,
+        popup_state: ctk_scene::PopupPressState,
         input_ns: u64,
     },
     PointerHover {
@@ -1274,15 +1363,11 @@ pub enum ShellUiMsg {
         position_logical: [f32; 2],
         input_ns: u64,
     },
-    MenuDismissed {
-        generation: u64,
-    },
     PopupDismissed {
         slot: PopupSlot,
         generation: u64,
     },
-    TransientDismissed { generation: u64, input_ns: u64 },
-    ContentDismissed { generation: u64, input_ns: u64 },
+    SurfacesDismissed { ids: Arc<[ctk_scene::SurfaceId]>, dismiss_seq: u64, input_ns: u64 },
     EdgeClaimBegin { claim: ctk::EdgeClaim, presentation: Arc<PresentedHitSnapshot> },
     Key {
         key: ctk::KeyEvent,
@@ -1364,6 +1449,7 @@ impl<S: MaybeSend + MaybeSync + 'static, Q: MaybeSend + 'static> From<ShellUiMsg
                 modifiers,
                 press_grant,
                 presentation,
+                popup_state,
                 input_ns,
                 input_seq,
                 window_leave,
@@ -1375,6 +1461,7 @@ impl<S: MaybeSend + MaybeSync + 'static, Q: MaybeSend + 'static> From<ShellUiMsg
                 modifiers,
                 press_grant,
                 presentation,
+                popup_state,
                 input_ns,
                 input_seq,
                 window_leave,
@@ -1385,12 +1472,14 @@ impl<S: MaybeSend + MaybeSync + 'static, Q: MaybeSend + 'static> From<ShellUiMsg
                 position_logical,
                 modifiers,
                 presentation,
+                popup_state,
                 input_ns,
             } => UiMsg::PointerSecondary {
                 source,
                 position_logical,
                 modifiers,
                 presentation,
+                popup_state,
                 input_ns,
             },
             ShellUiMsg::PointerHover {
@@ -1429,14 +1518,11 @@ impl<S: MaybeSend + MaybeSync + 'static, Q: MaybeSend + 'static> From<ShellUiMsg
                 position_logical,
                 input_ns,
             },
-            ShellUiMsg::MenuDismissed { generation } => UiMsg::MenuDismissed { generation },
             ShellUiMsg::PopupDismissed { slot, generation } => {
                 UiMsg::PopupDismissed { slot, generation }
             }
-            ShellUiMsg::TransientDismissed { generation, input_ns } =>
-                UiMsg::TransientDismissed { generation, input_ns },
-            ShellUiMsg::ContentDismissed { generation, input_ns } =>
-                UiMsg::ContentDismissed { generation, input_ns },
+            ShellUiMsg::SurfacesDismissed { ids, dismiss_seq, input_ns } =>
+                UiMsg::SurfacesDismissed { ids, dismiss_seq, input_ns },
             ShellUiMsg::EdgeClaimBegin { claim, presentation } =>
                 UiMsg::EdgeClaimBegin { claim, presentation },
             ShellUiMsg::Key { key, input_ns } => UiMsg::Key { key, input_ns },
@@ -1482,6 +1568,7 @@ pub enum UiMsg<S: MaybeSend + MaybeSync + 'static, Q: MaybeSend + 'static> {
         modifiers: KeyModifiers,
         press_grant: Option<PressGrant>,
         presentation: Option<Arc<PresentedHitSnapshot>>,
+        popup_state: ctk_scene::PopupPressState,
         input_ns: u64,
         input_seq: u64,
         window_leave: bool,
@@ -1492,6 +1579,7 @@ pub enum UiMsg<S: MaybeSend + MaybeSync + 'static, Q: MaybeSend + 'static> {
         position_logical: [f32; 2],
         modifiers: KeyModifiers,
         presentation: Option<Arc<PresentedHitSnapshot>>,
+        popup_state: ctk_scene::PopupPressState,
         input_ns: u64,
     },
     PointerHover {
@@ -1513,15 +1601,11 @@ pub enum UiMsg<S: MaybeSend + MaybeSync + 'static, Q: MaybeSend + 'static> {
         position_logical: [f32; 2],
         input_ns: u64,
     },
-    MenuDismissed {
-        generation: u64,
-    },
     PopupDismissed {
         slot: PopupSlot,
         generation: u64,
     },
-    TransientDismissed { generation: u64, input_ns: u64 },
-    ContentDismissed { generation: u64, input_ns: u64 },
+    SurfacesDismissed { ids: Arc<[ctk_scene::SurfaceId]>, dismiss_seq: u64, input_ns: u64 },
     EdgeClaimBegin { claim: ctk::EdgeClaim, presentation: Arc<PresentedHitSnapshot> },
     Key {
         key: ctk::KeyEvent,
@@ -1862,5 +1946,33 @@ mod present_count_tests {
         assert_eq!(unknown.quarter_turns_since(&p0), 0, "known->unknown");
         assert_eq!(p90.quarter_turns_since(&unknown), 0, "unknown->known");
         assert_eq!(unknown.quarter_turns_since(&unknown), 0, "unknown->unknown");
+    }
+
+    #[test]
+    fn publish_live_surfaces_keeps_equal_list_and_retires_handled_requests() {
+        let core = super::RuntimeCore::default();
+        let ui = &core.ui;
+        let a = ctk_scene::SurfaceId::popover(1);
+        let b = ctk_scene::SurfaceId::popover(2);
+
+        ui.publish_live_surfaces(Some(vec![a, b]), 0);
+        let first = ui.surface_sync().live.expect("live surfaces published");
+        assert_eq!(first.as_ref(), &[a, b]);
+
+        let seq1 = ui.note_sent_dismiss(&[(a, true)]);
+        let seq2 = ui.note_sent_dismiss(&[(b, true)]);
+
+        ui.publish_live_surfaces(Some(vec![a, b]), seq1);
+        let after_same = ui.surface_sync();
+        let second = after_same.live.expect("live surfaces still present");
+        assert!(Arc::ptr_eq(&first, &second), "equal live ids must reuse the existing list");
+        assert_eq!(after_same.sent, vec![(b, true)]);
+
+        ui.publish_live_surfaces(Some(vec![b]), seq2);
+        let after_change = ui.surface_sync();
+        let third = after_change.live.expect("changed live surfaces published");
+        assert!(!Arc::ptr_eq(&first, &third));
+        assert_eq!(third.as_ref(), &[b]);
+        assert!(after_change.sent.is_empty());
     }
 }

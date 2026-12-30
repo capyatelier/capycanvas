@@ -817,7 +817,7 @@ mod tests {
             let header=host.session.state().workspace.layout.header.entries().find(|entry|entry.item==HeaderItem::Tool {control:ToolbarControl::Panel {panel:Panel::Layers}}).unwrap().id;
             for phase in [ContactPhase::Down,ContactPhase::Move,ContactPhase::Up] {
                 host.dispatch(UiAction::Bubble {action:BubbleAction::Drag {
-                    grab:BubbleGrab::Header {id:header},phase,position:[640.,520.],viewport:[1200.,900.],velocity:None
+                    grab:BubbleGrab::Header {id:header},phase,position:[640.,520.],viewport:[1200.,900.],velocity:None,drop_under:layer_ui::DropSurface::Canvas
                 }}).unwrap();
             }
             let id=host.session.state().workspace.layout.bubbles.bubbles.last().unwrap().id;
@@ -996,6 +996,7 @@ mod tests {
             position,
             viewport: host.logical,
             tabs: Default::default(),
+            drop_under: layer_ui::DropSurface::Canvas,
         })
         .unwrap();
     }

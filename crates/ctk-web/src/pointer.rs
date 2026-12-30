@@ -803,14 +803,27 @@ mod tests {
                 }].into(),
             }),
             ..Default::default()
-        };
+        }
+        .with_surfaces(
+            std::sync::Arc::from([ctk_scene::SurfaceEntry {
+                id: ctk_scene::SurfaceId::menu(generation),
+                parent: None,
+                preset: ctk_scene::SurfacePreset::POPUP_MODAL,
+                steered_by: ctk_scene::SteerKeys::EMPTY,
+            }]),
+            8.0,
+        );
         shell.link.core.ui.publish_presented_hits(generation, regions);
     }
 
     fn dismissed(rx: &std::sync::mpsc::Receiver<ctk_runtime::state::ShellUiMsg>) -> Vec<u64> {
-        rx.try_iter().filter_map(|msg| match msg {
-            ctk_runtime::state::ShellUiMsg::MenuDismissed { generation } => Some(generation),
-            _ => None,
+        rx.try_iter().flat_map(|msg| match msg {
+            ctk_runtime::state::ShellUiMsg::SurfacesDismissed { ids, .. } => ids
+                .iter()
+                .filter(|id| id.owner == ctk_scene::SurfaceOwner::Menu)
+                .map(|id| id.value)
+                .collect(),
+            _ => Vec::new(),
         }).collect()
     }
 
@@ -1050,7 +1063,8 @@ mod tests {
                 s.receipt_ns,
             )
             .with_device_ns(s.event_ns);
-            let _ = dispatch_pointer_event(&mut comps, &hits, &mut shell, &[], ev, |_, _, _, _, _| false, |_, _| ());
+            let press = hits.resolve_press(ev.pos, &[], Some(ev.source));
+            let _ = dispatch_pointer_event(&mut comps, press, &mut shell, ev, |_, _, _, _, _| false, |_, _| ());
         }
         let deadline = shell.next_timer_ns(&comps).expect("hold deadline must survive skewed move timestamps");
         assert_eq!(deadline, receipt_down + ctk::LONG_PRESS_NS);
@@ -1148,7 +1162,8 @@ mod tests {
                     s.receipt_ns,
                 )
                 .with_device_ns(s.event_ns);
-                let _ = dispatch_pointer_event(&mut comps, &hits, &mut shell, &[], ev, |_, _, _, _, _| false, |_, _| ());
+                let press = hits.resolve_press(ev.pos, &[], Some(ev.source));
+            let _ = dispatch_pointer_event(&mut comps, press, &mut shell, ev, |_, _, _, _, _| false, |_, _| ());
             }
             let tile = comps.iter().next().unwrap();
             (tile.long_presses, tile.taps)

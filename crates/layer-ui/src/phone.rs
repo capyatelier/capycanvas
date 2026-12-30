@@ -591,11 +591,12 @@ impl PhoneState {
     pub fn bound_sliders(&self) -> [bool; 2] {
         self.bound_sliders.unwrap_or([true, true])
     }
+    pub fn is_phone(&self, viewport: [f32; 2]) -> bool {
+        self.platform.is_some_and(crate::Platform::presents_phone_layout)
+            && self.keyboard_phone.unwrap_or_else(|| phone_window(viewport))
+    }
     pub fn resolve(&self, layout: &DockLayout, viewport: [f32; 2]) -> Option<PhoneLayout> {
-        if !self.platform.is_some_and(crate::Platform::presents_phone_layout) {
-            return None;
-        }
-        if !self.keyboard_phone.unwrap_or_else(|| phone_window(viewport)) {
+        if !self.is_phone(viewport) {
             return None;
         }
         let landscape = viewport[0] > viewport[1];

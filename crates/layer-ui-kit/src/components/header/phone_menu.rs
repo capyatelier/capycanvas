@@ -413,6 +413,7 @@ pub fn mount_phone_menu_shell<O: Copy + Eq + std::hash::Hash>(
     owner: O,
     mount: MountId,
     theme: &CapyTheme,
+    surface: ctk::SurfaceSlot,
     content: &PhoneMenuShellContent<'_>,
     label: &str,
 ) -> PartTable<PhoneMenuPart> {
@@ -436,18 +437,15 @@ pub fn mount_phone_menu_shell<O: Copy + Eq + std::hash::Hash>(
     }
 
     let body_hit = controls.hit(PhoneMenuPart::Body);
-    paint_edge_sheet_shell(out, theme, &sample, content.sheet_transform, GlassMode::CanvasBlur, |out, rect, layout| {
+    paint_edge_sheet_shell(out, theme, &sample, surface, content.sheet_transform, GlassMode::CanvasBlur, |out, rect, layout| {
         if rect.is_empty() {
             return;
         }
-        let body_region = out.hit_unconditional_shaped(
-            rect,
-            ctk_scene::ShapeKind::Squircle,
-            layout.outer_radii,
-            ctk_scene::CursorIcon::Default,
+        out.surface_body(
+            surface,
+            ctk::SurfaceShape::Shaped { rect, shape: ctk_scene::ShapeKind::Squircle, radii: layout.outer_radii },
             body_hit,
-        );
-        out.with_hit_parent(Some(body_region), |out| {
+            |out, body_region| out.with_hit_parent(body_region, |out| {
             if let Some(grip_rect) = layout.grip_hit.filter(|r| !r.is_empty()) {
                     let grip_node = phone_sheet_grip_node_id(PHONE_MENU_NODE_ID);
                     out.a11y(None, grip_node, || {
@@ -538,7 +536,7 @@ pub fn mount_phone_menu_shell<O: Copy + Eq + std::hash::Hash>(
                         }
                 }
             }
-        });
+        }));
     });
 
     out.set_base_rect(surface_rect, false);
@@ -555,6 +553,7 @@ pub fn mount_phone_menu_content<O: Copy + Eq + std::hash::Hash, K: Clone + Eq + 
     owner: O,
     mount: MountId,
     theme: &CapyTheme,
+    surface: ctk::SurfaceSlot,
     content: &PhoneMenuContent<'_, K, O>,
 ) -> PartTable<PhoneMenuPart> {
     let mut controls = ChromeMount::new(owner, mount);
@@ -573,21 +572,18 @@ pub fn mount_phone_menu_content<O: Copy + Eq + std::hash::Hash, K: Clone + Eq + 
     let clip_radii = MenuSheetSamples::content_clip_radii(&sample);
 
     out.with_modal_focus(ctk::ModalFocus { scope: ctk::FocusScopeId::modal(PHONE_MENU_NODE_ID), initial }, |out| {
-        let mut paint_inner = |out: &mut PaintCtx<'_, LocalHit, O>| {
+        let paint_inner = |out: &mut PaintCtx<'_, LocalHit, O>| {
             let paint_list = |out: &mut PaintCtx<'_, LocalHit, O>| {
                 if list.is_empty() {
                     return;
                 }
                 let body_hit = controls.hit(PhoneMenuPart::Body);
                 let page_hit = controls.hit(PhoneMenuPart::Page);
-                let body_region = out.hit_unconditional_shaped(
-                    list,
-                    ctk_scene::ShapeKind::Squircle,
-                    Radii::ZERO,
-                    ctk_scene::CursorIcon::Default,
+                out.surface_body(
+                    surface,
+                    ctk::SurfaceShape::Shaped { rect: list, shape: ctk_scene::ShapeKind::Squircle, radii: Radii::ZERO },
                     body_hit,
-                );
-                out.with_hit_parent(Some(body_region), |out| {
+                    |out, body_region| out.with_hit_parent(body_region, |out| {
                     let local_list = Rect::new(0.0, 0.0, list.width, list.height);
                     let area = DialogScrollArea {
                         pool: content.pool,
@@ -683,7 +679,7 @@ pub fn mount_phone_menu_content<O: Copy + Eq + std::hash::Hash, K: Clone + Eq + 
                             });
                         },
                     );
-                });
+                }));
             };
             if let Some(clip_key) = content.content_clip_key {
                 out.with_live_clip(clip_key, list, clip_radii, paint_list);
@@ -697,9 +693,9 @@ pub fn mount_phone_menu_content<O: Copy + Eq + std::hash::Hash, K: Clone + Eq + 
             }
         };
         if let Some(tx) = content.content_transform {
-            out.with_transform(tx, paint_inner);
+            out.in_surface(surface, |out| out.with_transform(tx, paint_inner));
         } else {
-            paint_inner(out);
+            out.in_surface(surface, paint_inner);
         }
     });
 
@@ -962,8 +958,8 @@ mod tests {
             10,
         );
         let ((shell_parts, body_parts), commands) = capture_local(layout.viewport, |ctx| {
-            let sp = mount_phone_menu_shell(ctx, 0, shell_mount, &theme, &shell, "Menu");
-            let bp = mount_phone_menu_content(ctx, 0, body_mount, &theme, &content);
+            let sp = mount_phone_menu_shell(ctx, 0, shell_mount, &theme, ctk::SurfaceSlot(0), &shell, "Menu");
+            let bp = mount_phone_menu_content(ctx, 0, body_mount, &theme, ctk::SurfaceSlot(0), &content);
             (sp, bp)
         });
 
@@ -1044,8 +1040,8 @@ mod tests {
             let mut comps = ctk::Components::new(ctk_scene::CornerCurve::SQUIRCLE);
             let mut parts = None;
             comps.push(Probe(Some(|ctx: &mut PaintCtx<'_, LocalHit, u8>| {
-                parts = Some(mount_phone_menu_shell(ctx, 0, mount, &theme, &shell, "Menu"));
-                let _ = mount_phone_menu_content(ctx, 0, body_mount, &theme, &content);
+                parts = Some(mount_phone_menu_shell(ctx, 0, mount, &theme, ctk::SurfaceSlot(0), &shell, "Menu"));
+                let _ = mount_phone_menu_content(ctx, 0, body_mount, &theme, ctk::SurfaceSlot(0), &content);
             })));
             let mut assembly = ctk::SceneAssembly::new(ctk_scene::TransformTree::new(), layout.viewport, 1.0, 0.0, ctk_scene::CornerCurve::SQUIRCLE);
             let mut target = assembly.splice_target();

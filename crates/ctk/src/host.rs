@@ -32,7 +32,7 @@ pub struct EventOutcome<Op> {
     pub cursor_changed: bool,
     pub consumed: bool,
     pub suppressed: bool,
-    pub contact_dismissed: bool,
+    pub surfaces_dismissed: Vec<ctk_scene::SurfaceId>,
 }
 
 pub type WindowOutcome<Msg> = EventOutcome<UpdateOp<Msg>>;
@@ -68,7 +68,7 @@ impl<Op> Default for EventOutcome<Op> {
             cursor_changed: false,
             consumed: false,
             suppressed: false,
-            contact_dismissed: false,
+            surfaces_dismissed: Vec::new(),
         }
     }
 }
@@ -81,7 +81,7 @@ impl<Op> EventOutcome<Op> {
         self.a11y_changed |= other.a11y_changed;
         self.cursor_changed |= other.cursor_changed;
         self.consumed |= other.consumed;
-        self.contact_dismissed |= other.contact_dismissed;
+        self.surfaces_dismissed.extend_from_slice(&other.surfaces_dismissed);
     }
 }
 
@@ -545,7 +545,7 @@ impl<PK, PM, T, O> WindowShell<PK, PM, T, O> {
             out.needs_rebuild = true;
         }
         out.consumed |= upd.consumed;
-        out.contact_dismissed |= upd.contact_dismissed;
+        out.surfaces_dismissed.extend(upd.surfaces_dismissed);
     }
 
     pub fn activate_popup_item<C: Component<Key = O>, Msg>(
@@ -769,24 +769,53 @@ where
     closed
 }
 
-fn press_beside_open_menu<C, S, PK, PM>(
-    components: &mut Components<C>,
-    state: &mut S,
-    pos: [f32; 2],
-    now_ns: u64,
-    out: &mut WindowOutcome<C::Msg>,
-    make_ctx: impl FnMut(&mut S) -> C::EventCtx<'_>,
+pub struct PressSurfaces {
+    press: ctk_scene::SurfacePress,
+    popup_state: ctk_scene::PopupPressState,
+    decision: ctk_scene::SurfaceDecision,
+    had_menu: bool,
+}
+
+impl PressSurfaces {
+    pub fn before<T, K>(press: &crate::hit::ResolvedPress<'_, T, K>, source: PointerSource, drag_keeps: Option<ctk_scene::SteerKey>, had_menu: bool) -> Option<Self> {
+        if !press.allows_surface_dismiss() || press.surfaces().is_empty() { return None; }
+        let sp = ctk_scene::SurfacePress::control(press.surface(), press.steer(), source.pointer_kind(), source.is_primary())
+            .with_drag_keeps(drag_keeps);
+        let popup_state = press.popup_state().clone();
+        let decision = ctk_scene::decide_ordinary_surfaces(press.surfaces(), sp, &popup_state);
+        Some(Self { press: sp, popup_state, decision, had_menu })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn finish<C: Component, S: AsMut<WindowShell<PK, PM, C::Target, C::Key>>, PK, PM>(
+        self, entries: &[ctk_scene::SurfaceEntry], components: &mut Components<C>, state: &mut S, scrolls: &[ScrollHitOffset], lane: Option<ContactLane>, all_phases: bool,
+        out: &mut WindowOutcome<C::Msg>, mut make_ctx: impl for<'b> FnMut(&'b mut S, &'b [ScrollHitOffset]) -> C::EventCtx<'b>,
+    ) {
+        let opened_popup = !self.popup_state.shielded
+            && ((!self.had_menu && state.as_mut().popups.top_menu().is_some()) || C::opened_popup(&make_ctx(state, scrolls), &out.ops));
+        let decision = if opened_popup {
+            let d = ctk_scene::decide_ordinary_surfaces(entries, self.press.with_opened_popup(true), &self.popup_state);
+            if let Some(lane) = lane && !d.surface_down.is_empty() { components.clear_tap_dismiss(lane); }
+            d
+        } else {
+            self.decision
+        };
+        let ids = if all_phases { decision.all_surfaces() } else { decision.surface_down };
+        let combined = ctk_scene::merge_surface_ids(&decision.popup_down, &ids);
+        out.surfaces_dismissed.extend(combined.iter().copied());
+    }
+}
+
+fn press_menu_trigger_while_open<C, S, PK, PM>(
+    components: &mut Components<C>, state: &mut S, press: &crate::hit::ResolvedPress<'_, C::Target, C::Key>, source: PointerSource,
+    now_ns: u64, out: &mut WindowOutcome<C::Msg>, make_ctx: impl FnMut(&mut S) -> C::EventCtx<'_>,
 ) -> bool
-where
-    C: Component,
-    C::Target: Clone + PartialEq + Hash,
-    S: AsMut<WindowShell<PK, PM, C::Target, C::Key>>,
-{
+where C: Component, C::Target: Clone + PartialEq + Hash, S: AsMut<WindowShell<PK, PM, C::Target, C::Key>> {
+    let Some(pressed) = source.is_primary().then(|| press.popup_trigger()).flatten() else { return false };
     let popups = &state.as_mut().popups;
-    if popups.top_menu().is_none() { return false; }
+    if popups.menu_generation().is_none() { return false; }
     let open = popups.opener_node().and_then(|node| components.popup_trigger(node)).map(|(_, t)| *t);
-    let pressed = components.popup_trigger_at(pos).map(|(_, t)| *t);
-    if PopupTrigger::press_while_open(open, pressed) == TriggerPress::Switch { return false; }
+    if PopupTrigger::press_while_open(open, Some(pressed)) == TriggerPress::Switch { return false; }
     close_menu_popup(components, state, now_ns, out, make_ctx);
     out.consumed = true;
     true
@@ -813,7 +842,7 @@ where
 pub fn hover_popup_group<C, S, PK, PM>(
     components: &mut Components<C>,
     state: &mut S,
-    pos: [f32; 2],
+    press: &crate::hit::ResolvedPress<'_, C::Target, C::Key>,
     out: &mut WindowOutcome<C::Msg>,
     make_ctx: impl FnOnce(&mut S) -> C::EventCtx<'_>,
 ) -> bool
@@ -822,9 +851,10 @@ where
     S: AsMut<WindowShell<PK, PM, C::Target, C::Key>>,
 {
     let Some(open) = state.as_mut().popups.opener_node().and_then(|node| components.popup_trigger(node)).map(|(_, t)| *t) else { return false };
-    let Some((owner, hovered)) = components.popup_trigger_at(pos).cloned() else { return false };
+    let Some(hovered) = press.popup_trigger() else { return false };
+    let Some((hit, _)) = press.hit() else { return false };
     if !PopupTrigger::hover_switches(open, hovered) { return false; }
-    switch_popup_trigger(components, state, (owner, hovered.node), out, make_ctx)
+    switch_popup_trigger(components, state, (hit.owner.clone(), hovered.node), out, make_ctx)
 }
 
 pub fn step_popup_group<C, S, PK, PM>(
@@ -895,44 +925,52 @@ where
     popup_touch_action(components, state, action, now_ns, map_action, make_ctx)
 }
 
+pub struct TimerDispatch<Msg> {
+    pub gestures: Vec<(PointerSource, WindowOutcome<Msg>)>,
+    pub general: WindowOutcome<Msg>,
+}
+
 pub fn dispatch_timers<C, S, PK, PM>(
     components: &mut Components<C>, state: &mut S, now_ns: u64, tooltip_style: &TooltipStyle,
     make_ctx: impl FnOnce(&mut S) -> C::EventCtx<'_>,
-) -> WindowOutcome<C::Msg>
+) -> TimerDispatch<C::Msg>
 where C: Component, C::Target: Clone + PartialEq + Hash, S: AsMut<WindowShell<PK, PM, C::Target, C::Key>> {
-    let mut out = WindowOutcome::default();
+    let mut general = WindowOutcome::default();
     let prev_cursor = {
         let shell = state.as_mut();
         if shell.reconcile_tooltip_with(|t| components.target_is_live(t)) || shell.popups.tick_tooltip(now_ns, tooltip_style) {
-            (out.popup_changed, out.a11y_changed) = (true, true);
+            (general.popup_changed, general.a11y_changed) = (true, true);
         }
         shell.cursor_decision()
     };
     let before = components.interaction_snapshot();
-    let (upd, transition) = {
+    let (fired, idle_scroll) = {
         let mut ctx = make_ctx(state);
-        let (mut upd, transition) = components.tick_gesture(&mut ctx, now_ns);
-        upd.merge(components.release_idle_scroll(&mut ctx, now_ns));
-        (upd, transition)
+        (components.tick_gesture(&mut ctx, now_ns), components.release_idle_scroll(&mut ctx, now_ns))
     };
     let shell = state.as_mut();
-    shell.apply_capture_transition(transition, None, &mut out);
-    shell.invalidate_pointer_paint(components, &before, &mut out);
-    shell.apply_update(components, upd, &mut out);
+    let mut gestures = Vec::with_capacity(fired.len());
+    for tick in fired {
+        let mut out = WindowOutcome::default();
+        shell.apply_capture_transition(tick.transition, None, &mut out);
+        shell.apply_update(components, tick.update, &mut out);
+        gestures.push((tick.source, out));
+    }
+    shell.invalidate_pointer_paint(components, &before, &mut general);
+    shell.apply_update(components, idle_scroll, &mut general);
     let due = components.take_due(now_ns);
-    shell.apply_update(components, due, &mut out);
-    if shell.cursor_decision() != prev_cursor { out.cursor_changed = true; }
-    out
+    shell.apply_update(components, due, &mut general);
+    if shell.cursor_decision() != prev_cursor { general.cursor_changed = true; }
+    TimerDispatch { gestures, general }
 }
 
 pub fn dispatch_secondary_click<C, S, PK, PM>(
     components: &mut Components<C>,
-    hits: &OwnedHits<C::Target, C::Key>,
+    press: crate::hit::ResolvedPress<'_, C::Target, C::Key>,
     state: &mut S,
-    scrolls: &[ScrollHitOffset],
     event: SecondaryClickEvent,
     allows_window_menu: impl FnOnce(&S) -> bool,
-    make_ctx: impl for<'a> FnOnce(&'a mut S, &'a [ScrollHitOffset]) -> C::EventCtx<'a>,
+    mut make_ctx: impl for<'a> FnMut(&'a mut S, &'a [ScrollHitOffset]) -> C::EventCtx<'a>,
 ) -> WindowOutcome<C::Msg>
 where
     C: Component,
@@ -945,47 +983,38 @@ where
         return out;
     }
     components.clear_double_click();
-    let hit = hits.routed_hit_scrolled(event.pos, scrolls);
-    if hit.as_ref().is_some_and(|(h, _)| !components.target_is_live(&h.target)) { return out; }
-    let shell = state.as_mut();
-    if shell.dismiss_all_popups(components) {
-        out.popup_changed = true;
-        out.a11y_changed = true;
-        out.cursor_changed = true;
+    if press.kind() == crate::hit::PressHitKind::Blocker { return out; }
+    let hit = press.hit();
+    if hit.is_some_and(|(h, _)| !components.target_is_live(&h.target)) { return out; }
+    let surface_check = PressSurfaces::before(&press, event.source, None, state.as_mut().popups.top_menu().is_some());
+    {
+        let shell = state.as_mut();
+        if shell.close_tooltip() { (out.popup_changed, out.a11y_changed) = (true, true); }
+        shell.window_chrome.clear_pending_move();
+        if allows_hover(event.source) { shell.remember_hover(Some(event.pos), Some(event.source), event.modifiers); }
     }
-    shell.window_chrome.clear_pending_move();
-    if allows_hover(event.source) {
-        shell.remember_hover(Some(event.pos), Some(event.source), event.modifiers);
-    }
-    let Some((routed, rect)) = hit else {
-        return out;
-    };
-    if hits.caption_at(event.pos, scrolls, Some(event.source)) && allows_window_menu(&*state) {
+    let Some((routed, rect)) = hit else { return out };
+    if press.is_caption() && allows_window_menu(&*state) {
         out.consumed = true;
         if let Some(cmd) = state.as_mut().window_chrome.drag_region_secondary_click(event.pos) {
             out.ops.push(UpdateOp::WindowCommand(cmd));
         }
+        if let Some(ps) = surface_check { out.surfaces_dismissed.extend(ps.decision.all_surfaces().iter().copied()); }
         return out;
     }
     let upd = {
-        let mut ctx = make_ctx(state, scrolls);
-        components.route_input(
-            &routed.owner,
-            &mut ctx,
-            Some(&routed),
-            rect,
-            ComponentInput::SecondaryClick(event),
-        )
+        let mut ctx = make_ctx(state, press.scrolls());
+        components.route_input(&routed.owner, &mut ctx, Some(routed), rect, ComponentInput::SecondaryClick(event))
     };
     state.as_mut().apply_update(components, upd, &mut out);
+    if let Some(ps) = surface_check { ps.finish(press.surfaces(), components, state, press.scrolls(), None, true, &mut out, make_ctx); }
     out
 }
 
 pub fn dispatch_pointer_event<C, S, PK, PM>(
     components: &mut Components<C>,
-    hits: &OwnedHits<C::Target, C::Key>,
+    press: crate::hit::ResolvedPress<'_, C::Target, C::Key>,
     state: &mut S,
-    scrolls: &[ScrollHitOffset],
     event: PointerEvent,
     on_down: impl FnOnce(
         &mut Components<C>,
@@ -1006,10 +1035,12 @@ where
         .with_policy(components.gesture_policy())
         .with_double_click(components.double_click_policy())
         .with_display_density(components.display_density());
+    let (hits, scrolls) = (press.hits(), press.scrolls());
     let lane = ContactLane::of(event.source);
     let down = event.phase == PointerPhase::Down;
-    let needs_hit = down || (components.has_lane_capture(lane) && matches!(event.phase, PointerPhase::Move | PointerPhase::Up));
-    let current = needs_hit.then(|| hits.hit_and_cursor(event.pos, scrolls, Some(event.source))).flatten();
+    let needs_hit = down
+        || (components.has_lane_capture(lane) && matches!(event.phase, PointerPhase::Move | PointerPhase::Up));
+    let current = needs_hit.then(|| press.hit_and_cursor()).flatten();
     let risk = if down && event.source.is_touch() {
         let ctx = make_ctx(state, scrolls);
         C::touch_risk(&ctx, current.as_ref().map(|(h, _, _)| &h.target))
@@ -1046,24 +1077,39 @@ where
         shell.focus_cursor_device(Some(event.source));
     }
     let cancelled_hover = if preserve_pointer_chrome { false } else { shell.remember_pointer_position(&event) };
+    let had_menu = shell.popups.top_menu().is_some();
+    let mut tap_dismiss = Vec::new();
+    let mut surface_check = None;
     if down && !preserve_pointer_chrome {
         if shell.close_tooltip() {
             out.popup_changed = true;
             out.a11y_changed = true;
         }
-        if press_beside_open_menu(components, state, event.pos, event.now_ns, &mut out, |s| make_ctx(s, &[]))
+        if press_menu_trigger_while_open(components, state, &press, event.source, event.now_ns, &mut out, |s| make_ctx(s, &[]))
             || on_down(components, state, &event, &hit, &mut out)
         {
             components.clear_double_click();
             out.cursor_changed |= state.as_mut().cursor_decision() != prev_cursor;
             return out;
         }
+        if press.kind() == crate::hit::PressHitKind::Control {
+            let drag_keeps = event.source.is_primary()
+                .then(|| hit.as_ref().and_then(|(routed, rect)| {
+                    let ctx = make_ctx(state, scrolls);
+                    C::gesture_offers(&ctx, &routed.target, &event, *rect).drag_keeps
+                }))
+                .flatten();
+            if let Some(ps) = PressSurfaces::before(&press, event.source, drag_keeps, had_menu) {
+                tap_dismiss = ps.decision.surface_up.to_vec();
+                surface_check = Some(ps);
+            }
+        }
     }
     let before = components.interaction_snapshot();
     let (source, phase) = (event.source, event.phase);
     let (upd, transition) = {
         let mut ctx = make_ctx(state, scrolls);
-        components.route_mounted_pointer(&mut ctx, hits, scrolls, event, hit)
+        components.route_mounted_pointer_with_dismiss(&mut ctx, hits, scrolls, event, hit, tap_dismiss)
     };
     let pressed_cursor = components.pressed_in(lane)
         .filter(|(owner, target)| current.is_none_or(|(hit, _, _)| (&hit.owner, &hit.target) != (owner, target)))
@@ -1085,6 +1131,9 @@ where
         out.cursor_changed = true;
     }
     shell.apply_update(components, upd, &mut out);
+    if let Some(ps) = surface_check {
+        ps.finish(press.surfaces(), components, state, scrolls, Some(lane), false, &mut out, make_ctx);
+    }
     out
 }
 
@@ -1143,12 +1192,12 @@ where
     let before = components.interaction_snapshot();
     let (mut upd, mut transition) = {
         let mut ctx = make_ctx(state, scrolls);
-        components.route_pointer_tracked(&mut ctx, Some((hits, scrolls)), down, Some(binding.clone()))
+        components.route_pointer_tracked(&mut ctx, Some((hits, scrolls)), down, Some(binding.clone()), Vec::new())
     };
     if components.has_lane_capture(lane) {
         let (step, next_tr) = {
             let mut ctx = make_ctx(state, scrolls);
-            components.route_pointer_tracked(&mut ctx, Some((hits, scrolls)), moved, None)
+            components.route_pointer_tracked(&mut ctx, Some((hits, scrolls)), moved, None, Vec::new())
         };
         upd.merge(step);
         if transition == CaptureTransition::Unchanged && next_tr != CaptureTransition::Unchanged {

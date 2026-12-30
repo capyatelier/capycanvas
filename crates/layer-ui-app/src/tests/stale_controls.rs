@@ -147,7 +147,7 @@ impl ReproHarness {
         for op in out.ops {
             if let crate::AppOutputOp::Action(cmd) = op {
                 match cmd {
-                    crate::SessionCommand::Ui(_) | crate::SessionCommand::Proof(_) => {
+                    crate::SessionCommand::Ui { .. } | crate::SessionCommand::Proof(_) => {
                         let seq = self.host.next_action_seq();
                         self.pending.push((seq, cmd));
                         count += 1;
@@ -184,7 +184,7 @@ impl ReproHarness {
         while self.pending.first().is_some_and(|(seq, _)| max_seq.is_none_or(|limit| *seq <= limit)) {
             let (seq, cmd) = self.pending.remove(0);
             match cmd {
-                crate::SessionCommand::Ui(action) => {
+                crate::SessionCommand::Ui { action, .. } => {
                     self.dispatch_user(action);
                 }
                 crate::SessionCommand::Proof(action) => {
@@ -3421,8 +3421,8 @@ fn review11e_valid_double_tap_pairs_across_all_control_families() {
 
     let mut h = ReproHarness::new(Platform::Gtk, [1440.0, 960.0], WorkspacePreset::Illustrator);
     let grab = BubbleGrab::Variant { variant: ToolVariant::BrushPreset { id: 1 } };
-    h.session.dispatch(UiAction::Bubble { action: BubbleAction::Drag { grab, phase: ContactPhase::Down, position: [600.0, 400.0], viewport: [1440.0, 960.0], velocity: None } }).unwrap();
-    h.session.dispatch(UiAction::Bubble { action: BubbleAction::Drag { grab, phase: ContactPhase::Up, position: [600.0, 400.0], viewport: [1440.0, 960.0], velocity: None } }).unwrap();
+    h.session.dispatch(UiAction::Bubble { action: BubbleAction::Drag { grab, phase: ContactPhase::Down, position: [600.0, 400.0], viewport: [1440.0, 960.0], velocity: None, drop_under: layer_ui::DropSurface::Canvas } }).unwrap();
+    h.session.dispatch(UiAction::Bubble { action: BubbleAction::Drag { grab, phase: ContactPhase::Up, position: [600.0, 400.0], viewport: [1440.0, 960.0], velocity: None, drop_under: layer_ui::DropSurface::Canvas } }).unwrap();
     let bubble_id = h.session.state().workspace.layout.bubbles.bubbles.first().expect("spawned bubble").id;
     h.publish();
     if h.snap.bubbles.iter().find(|b| b.view.id == bubble_id).unwrap().view.rings.is_empty() {

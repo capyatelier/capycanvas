@@ -122,6 +122,7 @@ pub struct FormNumberRow<'a, I> {
     pub indent: bool,
     pub dynamics: Option<&'a layer_ui::ToolSettingDetails>,
     pub pen_expanded: bool,
+    pub pen_steer: Option<ctk_scene::SteerKey>,
     pub reset: Option<&'a str>,
     pub trailing: Option<FormToggle<'a>>,
     pub editor: Option<(&'a TextField, bool)>,
@@ -2740,11 +2741,13 @@ fn paint_number_row<O: Copy + Eq + Hash, I: Copy + Eq + Hash>(
         ctx.hit(label_hit_rect, (binding.bind)(part(FormTarget::Label), num.description).0);
     }
     let after_label = if let Some((button, details)) = pen {
-        let state = bind_tipped_control(ctx, binding, part(FormTarget::Pen), button.rect, num.enabled || num.pen_sets, MountedFocus::Button, &details.pen_tooltip, |r| {
-            let mut node = labeled_node(Role::Button, "", &*details.pen_tooltip, Some(r));
-            node.set_has_popup(accesskit::HasPopup::Dialog);
-            node.set_expanded(num.pen_expanded);
-            node
+        let state = ctx.with_steer(num.pen_steer.map(ctk_scene::SteerTarget::keep), |ctx| {
+            bind_tipped_control(ctx, binding, part(FormTarget::Pen), button.rect, num.enabled || num.pen_sets, MountedFocus::Button, &details.pen_tooltip, |r| {
+                let mut node = labeled_node(Role::Button, "", &*details.pen_tooltip, Some(r));
+                node.set_has_popup(accesskit::HasPopup::Dialog);
+                node.set_expanded(num.pen_expanded);
+                node
+            })
         });
         button.paint(ctx, theme, state, |_, _, _| {});
         button.rect.max_x()

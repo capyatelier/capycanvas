@@ -190,13 +190,18 @@ impl EdgeSheetSample {
         ]
     }
 
-    pub fn hit_body<T, O>(&self, ctx: &mut PaintCtx<'_, T, O>, target: T) -> ctk_scene::NodeId {
-        ctx.hit_unconditional_shaped(
-            self.open_rect,
-            ctk_scene::ShapeKind::Squircle,
-            self.outer_radii,
-            ctk_scene::CursorIcon::Default,
+    pub fn surface_body<T, O, R>(
+        &self,
+        ctx: &mut PaintCtx<'_, T, O>,
+        surface: ctk::SurfaceSlot,
+        target: T,
+        paint: impl FnOnce(&mut PaintCtx<'_, T, O>, Option<ctk_scene::NodeId>) -> R,
+    ) -> R {
+        ctx.surface_body(
+            surface,
+            ctk::SurfaceShape::Shaped { rect: self.open_rect, shape: ctk_scene::ShapeKind::Squircle, radii: self.outer_radii },
             target,
+            paint,
         )
     }
 
@@ -759,12 +764,14 @@ pub fn paint_edge_sheet_grip<T, O>(ctx: &mut PaintCtx<'_, T, O>, theme: &CapyThe
 }
 
 pub fn paint_edge_sheet_shell<T, O, R>(ctx: &mut PaintCtx<'_, T, O>, theme: &CapyTheme, sample: &EdgeSheetSample,
-    transform: Option<TransformId>, mode: GlassMode, content: impl FnOnce(&mut PaintCtx<'_, T, O>, Rect, &EdgeSheetSample) -> R) -> R
+    surface: ctk::SurfaceSlot, transform: Option<TransformId>, mode: GlassMode, content: impl FnOnce(&mut PaintCtx<'_, T, O>, Rect, &EdgeSheetSample) -> R) -> R
 {
     let paint_in = |ctx: &mut PaintCtx<'_, T, O>, rect: Rect, local: &EdgeSheetSample| {
-        if rect.is_empty() { return content(ctx, rect, local); }
-        dock_panel_shell(ctx, theme, CapySurface::Sheet, (rect, local.outer_radii), mode, false, &[]);
-        ctx.with_clip(rect, local.outer_radii, |ctx| content(ctx, rect, local))
+        ctx.in_surface(surface, |ctx| {
+            if rect.is_empty() { return content(ctx, rect, local); }
+            dock_panel_shell(ctx, theme, CapySurface::Sheet, (rect, local.outer_radii), mode, false, &[]);
+            ctx.with_clip(rect, local.outer_radii, |ctx| content(ctx, rect, local))
+        })
     };
     match transform {
         Some(tx) => { let local = sample.local_untranslated(); ctx.with_transform(tx, |ctx| paint_in(ctx, sample.open_rect, &local)) }
@@ -773,9 +780,9 @@ pub fn paint_edge_sheet_shell<T, O, R>(ctx: &mut PaintCtx<'_, T, O>, theme: &Cap
 }
 
 pub fn paint_edge_sheet<T, O, R>(ctx: &mut PaintCtx<'_, T, O>, theme: &CapyTheme, sample: &EdgeSheetSample,
-    transform: Option<TransformId>, mode: GlassMode, content: impl FnOnce(&mut PaintCtx<'_, T, O>, &EdgeSheetSample) -> R) -> R
+    surface: ctk::SurfaceSlot, transform: Option<TransformId>, mode: GlassMode, content: impl FnOnce(&mut PaintCtx<'_, T, O>, &EdgeSheetSample) -> R) -> R
 {
-    paint_edge_sheet_shell(ctx, theme, sample, transform, mode, |ctx, rect, local| {
+    paint_edge_sheet_shell(ctx, theme, sample, surface, transform, mode, |ctx, rect, local| {
         let out = content(ctx, local);
         if !rect.is_empty() { paint_edge_sheet_grip(ctx, theme, local); }
         out
@@ -1691,14 +1698,14 @@ mod tests {
         assert_eq!(alert_inner_width([120.0, 200.0], &alert_policy, 200.0), ALERT_MIN_INNER_WIDTH);
 
         let (_, cmds) = capture([390.0, 844.0], |ctx| {
-            paint_edge_sheet(ctx, &theme, &open, None, GlassMode::CanvasBlur, |_, _| ())
+            paint_edge_sheet(ctx, &theme, &open, ctk::SurfaceSlot(0), None, GlassMode::CanvasBlur, |_, _| ())
         });
         assert!(cmds.iter().any(|c| matches!(c, DrawCmd::GlassPanel { shape: ShapeKind::Squircle, .. })));
         assert!(cmds.iter().any(|c| matches!(c, DrawCmd::QuadSdf { rect, shape: ShapeKind::Circle, .. } if *rect == grip)));
 
         let sheet_tx = TransformId::press_slot(1);
         let (_, tx_cmds) = capture([390.0, 844.0], |ctx| {
-            paint_edge_sheet(ctx, &theme, &half, Some(sheet_tx), GlassMode::CanvasBlur, |_, local| {
+            paint_edge_sheet(ctx, &theme, &half, ctk::SurfaceSlot(0), Some(sheet_tx), GlassMode::CanvasBlur, |_, local| {
                 assert_eq!(local.offset, [0.0, 0.0]);
                 assert_eq!(local.content_rect, open.content_rect);
             })

@@ -41,13 +41,17 @@ pub type AppSliderGroup = SliderGroup<SliderId, NumericControl>;
 
 #[derive(Debug)]
 pub enum SessionCommand {
-    Ui(UiAction), Proof(ProofAction),
+    Ui { action: UiAction, surface: Option<layer_ui::SurfaceId> }, Proof(ProofAction),
     SelectDrawingTab(String), CloseDrawingTab(String),
     ReorderDrawingTab { id: String, before_id: Option<String> },
     DrawingTabOrderHistory { redo: bool },
     StrokeRecording, CrashReport, RestartCanvas,
     CloseConfirm(u32, CloseDecision), WorkspaceCloseRecovery(bool), SessionRecovery(u64, layer_ui::RestoreChoice), CancelRequest(u64),
     Chrome { event: layer_ui::ChromeEvent, facts: layer_ui::ChromeFacts, viewport: [f32; 2] },
+}
+
+impl SessionCommand {
+    pub fn ui(action: UiAction) -> Self { Self::Ui { action, surface: None } }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -68,7 +72,7 @@ pub(crate) enum AppIntent {
 }
 
 impl From<UiAction> for AppIntent {
-    fn from(action: UiAction) -> Self { Self::Session(SessionCommand::Ui(action)) }
+    fn from(action: UiAction) -> Self { Self::Session(SessionCommand::ui(action)) }
 }
 impl From<ProofAction> for AppIntent {
     fn from(action: ProofAction) -> Self { Self::Session(SessionCommand::Proof(action)) }
@@ -240,7 +244,8 @@ pub(crate) fn measure_bubble_card(snapshot: &UiSnapshot, card: &layer_ui::Bubble
 }
 pub(crate) struct PanelEventCtx<'a> {
     pub panel_mount: MountId, pub is_primary: bool, pub control_surface: Option<layer_ui::ControlSurface>, pub bar_slot: Option<layer_ui::CanvasBarSlot>,
-    pub snapshot: Option<&'a UiSnapshot>, pub live_snapshot: Option<&'a UiSnapshot>, pub hits: &'a SceneHits, pub parts: &'a ScenePartTables,
+    pub snapshot: Option<&'a UiSnapshot>, pub live_snapshot: Option<&'a UiSnapshot>, pub live_layout: Option<&'a crate::host::LayoutTree>,
+    pub hits: &'a SceneHits, pub parts: &'a ScenePartTables,
     pub scroll_offsets: &'a [ScrollHitOffset], pub scroll_bindings: &'a ScrollBindings,
     pub outer_scroll: Option<&'a mut ScrollView>,
     pub scale: f32, pub next_action_seq: &'a mut u64,
@@ -445,6 +450,8 @@ pub(crate) fn bind_button_target(
         node
     };
     if options.enabled || options.context_menu {
+        let fonts = part.button_action().is_some_and(|a| matches!(match a { UiAction::Control { input } => input.inner_action().unwrap_or(a), a => a.unscoped() }, UiAction::Text { action: layer_ui::TextAction::Fonts { .. } }));
+        let prev = fonts.then(|| ctx.paint.begin_steer(Some(ctk_scene::SteerTarget::yield_to_popup(layer_ui::steer_fonts()))));
         let spec = if options.enabled {
             crate::panel_ctx::MountedFocus::Button.control(node, options.cursor.unwrap_or_else(|| ctk::CursorRole::Widget(options.role).icon()))
         } else {
@@ -452,6 +459,7 @@ pub(crate) fn bind_button_target(
         };
         ctx.bind_control(rect, part, spec, options.hit_shape,
             |hit, world| (crate::targets::A11yBinding::PanelButton(hit), semantics(world)));
+        if let Some(prev) = prev { ctx.paint.end_steer(prev); }
         ctx.parts.declare_tip(&key, label);
         if options.icon_only { ctx.parts.mark_icon_tip(&key); }
     } else if ctx.paint.scrolled_out(rect) {
@@ -741,9 +749,9 @@ impl PanelRegistry {
     }
 
     pub(crate) fn invalidate_brush_context(&mut self) -> bool {
-        self.instances.iter_mut().fold(false, |changed, (&mount, instance)| changed | match &mut instance.body {
+        self.instances.iter_mut().fold(false, |changed, (_, instance)| changed | match &mut instance.body {
             PanelBody::Toolbar(toolbar) => toolbar.invalidate_brush_context(),
-            PanelBody::ToolSettings(settings) => settings.dismiss_popovers(mount, None).0
+            PanelBody::ToolSettings(settings) => settings.dismiss_popovers(None).0
                 | settings.sliders.discard_optimistic_where(|id| matches!(id, SliderId::ToolSetting(_))),
             PanelBody::Standard(standard) => standard.sliders.as_mut()
                 .is_some_and(|s| s.discard_optimistic_where(|id| matches!(id, SliderId::ToolSetting(_)))),
@@ -751,14 +759,8 @@ impl PanelRegistry {
         })
     }
     pub(crate) fn transient_opener(&self, snapshot: Option<&UiSnapshot>) -> Option<NodeId> {
-        self.transient_opener_in(snapshot, false)
-    }
-    pub(crate) fn has_blocking_popover(&self, snapshot: Option<&UiSnapshot>) -> bool {
-        self.transient_opener_in(snapshot, true).is_some()
-    }
-    fn transient_opener_in(&self, snapshot: Option<&UiSnapshot>, blocking_only: bool) -> Option<NodeId> {
         self.instances.iter().find_map(|(&mount, i)| match &i.body {
-            PanelBody::ToolSettings(settings) => settings.popover_opener(mount, i.is_primary, snapshot, blocking_only),
+            PanelBody::ToolSettings(settings) => settings.popover_opener(mount, i.is_primary, snapshot),
             PanelBody::Layers(_) => {
                 let doc = &snapshot?.document;
                 (doc.layer_tools.opacity_surface == ctk::hash_key(mount)).then_some(())?;
@@ -767,15 +769,41 @@ impl PanelRegistry {
             _ => None,
         })
     }
-    pub(crate) fn dismiss_toolbar_preview(&mut self, mount: MountId) -> bool {
-        match self.instances.get_mut(&mount).map(|i| &mut i.body) { Some(PanelBody::Toolbar(toolbar)) => toolbar.dismiss_preview(), _ => false }
+    pub(crate) fn live_popups(&self, snap: &UiSnapshot, out: &mut Vec<ctk_scene::SurfaceEntry>) {
+        for (&mount, instance) in &self.instances {
+            let parent = crate::scene::panel_slot_surface(snap, instance.slot);
+            match &instance.body {
+                PanelBody::ToolSettings(settings) => {
+                    if let Some(entry) = settings.dynamics_surface_entry(mount, snap, parent) {
+                        out.push(entry);
+                    }
+                    if instance.slot == PanelSlot::SettingsBar
+                        && let Some(entry) = settings.bar_editor_surface_entry(snap)
+                    {
+                        out.push(entry);
+                    }
+                }
+                PanelBody::Toolbar(toolbar) => {
+                    if let Some(entry) = toolbar.preview_surface_entry(mount, instance.panel, snap, parent) {
+                        out.push(entry);
+                    }
+                }
+                PanelBody::Layers(_) => {
+                    if let Some(entry) = layers::opacity_surface_entry(snap, mount, parent) {
+                        out.push(entry);
+                    }
+                }
+                _ => {}
+            }
+        }
     }
+
     pub(crate) fn dismiss_transient(&mut self, generation: Option<u64>) -> (bool, bool) {
         let mut bar_closed = false;
-        let changed = self.instances.iter_mut().fold(false, |changed, (&mount, instance)| changed | match &mut instance.body {
-            PanelBody::Toolbar(toolbar) if generation.is_none_or(|g| g == toolbar.preview_generation(mount)) => toolbar.dismiss_preview(),
+        let changed = self.instances.iter_mut().fold(false, |changed, (_, instance)| changed | match &mut instance.body {
+            PanelBody::Toolbar(toolbar) if generation.is_none_or(|g| g == toolbar.preview_generation()) => toolbar.dismiss_preview(),
             PanelBody::ToolSettings(settings) => {
-                let (closed, bar) = settings.dismiss_popovers(mount, generation);
+                let (closed, bar) = settings.dismiss_popovers(generation);
                 bar_closed |= bar && instance.slot == PanelSlot::SettingsBar;
                 closed
             }
@@ -790,8 +818,8 @@ impl PanelRegistry {
         }
     }
     pub(crate) fn bar_editor_target(&self, snap: &layer_ui::UiSnapshot) -> Option<(u64, tool_settings::BarPopoverTarget)> {
-        self.instances.iter().find_map(|(&mount, i)| match &i.body {
-            PanelBody::ToolSettings(settings) if i.slot == PanelSlot::SettingsBar => settings.bar_editor_target(mount, snap),
+        self.instances.values().find_map(|i| match &i.body {
+            PanelBody::ToolSettings(settings) if i.slot == PanelSlot::SettingsBar => settings.bar_editor_target(snap),
             _ => None,
         })
     }
@@ -1062,7 +1090,7 @@ impl PanelRegistry {
                 layer_ui::ControlRef { revision: 0, surface: surface as u32, slot: 0 }
             });
             AppIntent::from(layer_ui::ControlInput::activate(source, ui))
-        } else if let (Some(surface), Some(s), AppIntent::Session(SessionCommand::Ui(ui))) = (slider_surface(surface, id), snap, slider_direct_msg(id, value)) {
+        } else if let (Some(surface), Some(s), AppIntent::Session(SessionCommand::Ui { action: ui, .. })) = (slider_surface(surface, id), snap, slider_direct_msg(id, value)) {
             AppIntent::from(crate::panel_ctx::scope_control_action(&s.controls, surface, ui, true))
         } else {
             slider_direct_msg(id, value)
@@ -1374,7 +1402,7 @@ pub fn handle_slider_group_pointer(
             let bar_reset = parts.bar_reset_for_key(panel_mount, &PanelPartKey::Slider(id.clone()));
             if let Some(surface) = slider_surface(ctx_surface, id)
                 && let Some(serial) = std::num::NonZeroU64::new(gesture_id)
-                && let AppIntent::Session(SessionCommand::Ui(action)) = slider_msg_with_gesture(id, contact, val, 0)
+                && let AppIntent::Session(SessionCommand::Ui { action, .. }) = slider_msg_with_gesture(id, contact, val, 0)
             {
                 let cid = layer_ui::ContactId::new(STREAM_PANEL_SLIDER, serial);
                 if contact == ContactPhase::Up && event.is_double_click()
@@ -1445,7 +1473,7 @@ impl NumericPanelControls {
             NumericControlAction::SetValue { id, value, phase, commit } => {
                 let contact = pointer_to_contact(phase);
                 let msg = if let Some(surface) = slider_surface(self.surface, &id)
-                    && let AppIntent::Session(SessionCommand::Ui(ui)) = slider_msg_with_gesture(&id, contact, value, 0)
+                    && let AppIntent::Session(SessionCommand::Ui { action: ui, .. }) = slider_msg_with_gesture(&id, contact, value, 0)
                 {
                     let Some(cid) = self.active_contact.step(STREAM_NUMERIC_CONTROL, &id, contact) else { return Update::consumed(); };
                     AppIntent::from(wrap_contact_action_in_group(surface, controls, self.active_reset.map(|r| r.entry_id), turn, contact, cid, ui))
@@ -1462,7 +1490,7 @@ impl NumericPanelControls {
             }
             NumericControlAction::DirectValue { id, value } => {
                 let msg = match (slider_surface(self.surface, &id), controls, slider_direct_msg(&id, value)) {
-                    (Some(s), Some(c), AppIntent::Session(SessionCommand::Ui(ui))) => AppIntent::from(crate::panel_ctx::scope_control_action(c, s, ui, true)),
+                    (Some(s), Some(c), AppIntent::Session(SessionCommand::Ui { action: ui, .. })) => AppIntent::from(crate::panel_ctx::scope_control_action(c, s, ui, true)),
                     (_, _, msg) => msg,
                 };
                 sliders.set_value(id, value, Some(alloc_seq()), msg)
@@ -1480,7 +1508,7 @@ impl NumericPanelControls {
             }
             NumericControlAction::LabelTap(id) => {
                 let Some(surface) = slider_surface(self.surface, &id) else { return Update::ignored(); };
-                let AppIntent::Session(SessionCommand::Ui(raw)) = slider_direct_msg(&id, 0.0) else { return Update::ignored(); };
+                let AppIntent::Session(SessionCommand::Ui { action: raw, .. }) = slider_direct_msg(&id, 0.0) else { return Update::ignored(); };
                 match controls.and_then(|c| c.find_action(surface, &raw)) {
                     Some(source) => Update::intent(AppIntent::from(layer_ui::ControlInput::tap(source))),
                     None => Update::consumed(),
@@ -1500,7 +1528,7 @@ impl NumericPanelControls {
                 } else {
                     Some(match (&id, default) {
                         (_, Some(v)) => match slider_direct_msg(&id, v) {
-                            AppIntent::Session(SessionCommand::Ui(ui)) => ui,
+                            AppIntent::Session(SessionCommand::Ui { action: ui, .. }) => ui,
                             _ => return Update::ignored(),
                         },
                         (SliderId::ToolSetting(name), None) => UiAction::ResetToolSetting { id: (*name).into() },
@@ -1513,11 +1541,11 @@ impl NumericPanelControls {
                 let fb = match fallback {
                     Some(fb_val) => match self.active_contact.step(STREAM_NUMERIC_CONTROL, &id, ContactPhase::Up) {
                         Some(cid) => match slider_msg_with_gesture(&id, ContactPhase::Up, fb_val, 0) {
-                            AppIntent::Session(SessionCommand::Ui(ui)) => Some(layer_ui::ControlInput::Up { id: cid, action: Box::new(ui) }),
+                            AppIntent::Session(SessionCommand::Ui { action: ui, .. }) => Some(layer_ui::ControlInput::Up { id: cid, action: Box::new(ui) }),
                             _ => None,
                         },
                         None => match slider_direct_msg(&id, fb_val) {
-                            AppIntent::Session(SessionCommand::Ui(ui)) => {
+                            AppIntent::Session(SessionCommand::Ui { action: ui, .. }) => {
                                 let fb_source = controls.and_then(|c| {
                                     bound_reset.and_then(|r| c.find_action_in_group(surface, r.entry_id, &ui)).or_else(|| c.find_action(surface, &ui))
                                 }).unwrap_or(source);

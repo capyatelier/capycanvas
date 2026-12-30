@@ -75,6 +75,7 @@ fn dock_tab_items<T, O>(
 
 fn dock_tab_bar<'a, S, I>(
     theme: &CapyTheme, frame: &DockTabFrame<'_>, items: &'a [DockTabItem<S, I>], scroll_offset: f32, focus_nodes: &'a [NodeId],
+    tab_steer: Option<ctk_scene::SteerTarget>,
 ) -> DockTabBar<'a, CapyTabBar, S, I> {
     let m = &theme.metrics;
     DockTabBar {
@@ -82,7 +83,7 @@ fn dock_tab_bar<'a, S, I>(
         rect: dock_tab_strip_rect(frame.rect, m), radii: frame.radii, top_radius: m.radius.surface, foot_radius: TAB_FOOT_RADIUS,
         grip_size: [m.tab_grip_width, layer_ui::PANEL_CONTROL_METRICS.tab_grip_height], grip_icon: TAB_GRIP_ICON,
         grip_color: Some(tab_grip_color(theme)), glass_mode: frame.glass,
-        dragging: frame.dragging, scroll_offset, items, focus_nodes,
+        dragging: frame.dragging, scroll_offset, items, focus_nodes, tab_steer,
     }
 }
 
@@ -113,15 +114,17 @@ pub struct DockTabNodes<F> {
 }
 
 pub fn paint_dock_tabs<O: Copy + Eq + std::hash::Hash>(
-    slides: &mut TabSlideTracker<Panel>, ctx: &mut PaintCtx<'_, LocalHit, O>, theme: &CapyTheme, frame: DockTabFrame<'_>, scroll_offset: f32,
+    slides: &mut TabSlideTracker<Panel>, ctx: &mut PaintCtx<'_, LocalHit, O>, theme: &CapyTheme, frame: DockTabFrame<'_>,
+    scroll_and_steer: (f32, Option<ctk_scene::SteerTarget>),
     nodes: Option<DockTabNodes<impl Fn(Panel) -> NodeId>>,
     binding: (O, impl FnMut(usize) -> LocalHit, Option<(LocalHit, LocalHit)>),
 ) -> DockTabAllocation {
+    let (scroll_offset, tab_steer) = scroll_and_steer;
     let (owner, mut tab_hit, grip) = binding;
     let items = dock_tab_items(ctx, theme, &frame, slides);
     let mut tab_hits = Vec::with_capacity(items.len());
     let focus_nodes: Vec<NodeId> = nodes.as_ref().filter(|_| ctx.interactive).map_or_else(Vec::new, |nodes| frame.panels.iter().map(|panel| (nodes.node_for)(*panel)).collect());
-    let allocation = dock_tab_bar(theme, &frame, &items, scroll_offset, &focus_nodes).paint_with_icons(ctx, theme, owner, (|index| { let hit = tab_hit(index); tab_hits.push(hit); hit }, grip),
+    let allocation = dock_tab_bar(theme, &frame, &items, scroll_offset, &focus_nodes, tab_steer).paint_with_icons(ctx, theme, owner, (|index| { let hit = tab_hit(index); tab_hits.push(hit); hit }, grip),
             |ctx, icon, bounds, tint, state| icon.paint_at(ctx, theme, bounds, tint, state));
     if nodes.is_some() && ctx.interactive {
         for (index, hit) in tab_hits.iter().enumerate() {
@@ -253,17 +256,36 @@ fn dock_panel_shell_with_style<T, O>(
     body_rect
 }
 
+pub fn split_header_body_radii(radii: Radii, tabs_visible: bool) -> (Radii, Radii) {
+    if tabs_visible {
+        (Radii::new(radii.0[0], radii.0[1], 0.0, 0.0), Radii::new(0.0, 0.0, radii.0[2], radii.0[3]))
+    } else {
+        (Radii::ZERO, radii)
+    }
+}
+
 pub struct PanelShellNode<'a> { pub parent: NodeId, pub node: NodeId, pub author: String, pub label: &'a str }
-pub fn bind_panel_shell<T, O: Clone>(
-    ctx: &mut PaintCtx<'_, T, O>, rect: Rect, radii: Radii, hit: Option<T>,
+#[allow(clippy::too_many_arguments)]
+pub fn bind_panel_shell<T, O: Clone, R>(
+    ctx: &mut PaintCtx<'_, T, O>, surface: ctk::SurfaceSlot, rect: Rect, radii: Radii, hit: Option<T>,
     owner: O, node: Option<PanelShellNode<'_>>,
-) -> Option<ctk_scene::NodeId> {
+    paint: impl FnOnce(&mut PaintCtx<'_, T, O>, Option<ctk_scene::NodeId>) -> R,
+) -> R {
     if let Some(node) = node {
         ctx.a11y(Some(node.parent), node.node, || labeled_node(Role::Group, node.author, node.label, Some(rect)));
     }
-    let node = ctx.hit_unconditional_shaped(rect, ShapeKind::Squircle, radii, CursorIcon::Default, hit?);
-    ctx.stamp_owner(owner);
-    Some(node)
+    match hit {
+        Some(target) => ctx.surface_body(
+            surface,
+            ctk::SurfaceShape::Shaped { rect, shape: ShapeKind::Squircle, radii },
+            target,
+            |ctx, id| {
+                ctx.stamp_owner(owner);
+                paint(ctx, id)
+            },
+        ),
+        None => ctx.in_surface(surface, |ctx| paint(ctx, None)),
+    }
 }
 
 pub fn header_pill_shaped<T, O>(
@@ -477,7 +499,14 @@ impl PanelBridgeLayout {
     }
 }
 
-pub fn panel_bridge_surface<T, O>(ctx: &mut PaintCtx<'_, T, O>, theme: &CapyTheme, shape: &PanelBridgeGeometry) {
+pub fn panel_bridge_surface<T, O: Clone>(
+    ctx: &mut PaintCtx<'_, T, O>,
+    theme: &CapyTheme,
+    shape: &PanelBridgeGeometry,
+    surface: ctk::SurfaceSlot,
+    owner: O,
+    hit: Option<T>,
+) {
     ctx.record_damage(shape.bounds);
     let style = theme.surface_style(CapySurface::Panel, ctx.tone);
     let (tint, contrast) = match ContrastFill::over_canvas(style.contrast, GlassMode::CanvasBlur) {
@@ -496,6 +525,22 @@ pub fn panel_bridge_surface<T, O>(ctx: &mut PaintCtx<'_, T, O>, theme: &CapyThem
         effect: ctx.effect,
         transform: ctx.transform,
     });
+    if let Some(hit) = hit {
+        ctx.in_surface(surface, |ctx| {
+            ctx.connector_hit(
+                ctk::SurfaceShape::Masked {
+                    rect: shape.bounds,
+                    mask: ctk_scene::HitMask::Path {
+                        origin: [shape.origin[0] - shape.bounds.x, shape.origin[1] - shape.bounds.y],
+                        scale: 1.0,
+                        path: shape.path.clone(),
+                    },
+                },
+                hit,
+            );
+            ctx.stamp_owner(owner);
+        });
+    }
 }
 
 pub struct DrawerSurfaceGeometry {
@@ -512,20 +557,30 @@ impl DrawerSurfaceGeometry {
     }
 }
 
-pub fn drawer_surface_clipped<T, O>(
-    ctx: &mut PaintCtx<'_, T, O>, theme: &CapyTheme,
-    geometry: &DrawerSurfaceGeometry, mode: GlassMode,
-    animating: bool, tabs_visible: bool, transform: TransformId,
-) -> ClipId {
-    let style = theme.surface_style(CapySurface::Sheet, ctx.tone);
-    drawer_surface_with_style(ctx, theme, geometry, style, Some(mode), animating, tabs_visible, transform)
+#[allow(clippy::too_many_arguments)]
+pub enum DrawerShellHit<T, O> {
+    None,
+    Active { connector: T, owner: O },
+    Retiring { block: T },
 }
 
 #[allow(clippy::too_many_arguments)]
-pub fn drawer_surface_with_style<T, O>(
+pub fn drawer_surface_clipped<T: Clone, O: Clone>(
+    ctx: &mut PaintCtx<'_, T, O>, theme: &CapyTheme,
+    geometry: &DrawerSurfaceGeometry, mode: GlassMode,
+    animating: bool, tabs_visible: bool, transform: TransformId,
+    surface: ctk::SurfaceSlot, shell_hit: DrawerShellHit<T, O>,
+) -> ClipId {
+    let style = theme.surface_style(CapySurface::Sheet, ctx.tone);
+    drawer_surface_with_style(ctx, theme, geometry, style, Some(mode), animating, tabs_visible, transform, surface, shell_hit)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn drawer_surface_with_style<T: Clone, O: Clone>(
     ctx: &mut PaintCtx<'_, T, O>, theme: &CapyTheme,
     geometry: &DrawerSurfaceGeometry, style: ctk::GlassSurfaceStyle, mode: Option<GlassMode>,
     animating: bool, tabs_visible: bool, transform: TransformId,
+    surface: ctk::SurfaceSlot, shell_hit: DrawerShellHit<T, O>,
 ) -> ClipId {
     let DrawerSurfaceGeometry { rect, connection, radii, .. } = *geometry;
     let conn_bounds = connection.map(|c| bounds_to_rect(c.bounds));
@@ -538,15 +593,30 @@ pub fn drawer_surface_with_style<T, O>(
     });
     ctx.with_clip_id(reveal_clip, |ctx| {
         if let Some(conn) = connection {
-            for (b, sr) in conn.glass() {
-                let piece = Rect::new(b[0], b[1], b[2], b[3]);
-                if let Some(mode) = mode {
-                    SignedGlass { rect: piece, radii: Radii(sr), tint: style.tint, mode }.draw(ctx);
-                } else {
-                    ctx.record_damage(piece);
-                    ctx.declare(piece).radii(Radii(sr)).shape(ShapeKind::Squircle).fill(style.tint).finish();
+            ctx.in_surface(surface, |ctx| {
+                for (b, sr) in conn.glass() {
+                    let piece = Rect::new(b[0], b[1], b[2], b[3]);
+                    if let Some(mode) = mode {
+                        SignedGlass { rect: piece, radii: Radii(sr), tint: style.tint, mode }.draw(ctx);
+                    } else {
+                        ctx.record_damage(piece);
+                        ctx.declare(piece).radii(Radii(sr)).shape(ShapeKind::Squircle).fill(style.tint).finish();
+                    }
+                    match &shell_hit {
+                        DrawerShellHit::Active { connector, owner } => {
+                            ctx.connector_hit(
+                                ctk::SurfaceShape::Shaped { rect: piece, shape: ShapeKind::Squircle, radii: Radii(sr) },
+                                connector.clone(),
+                            );
+                            ctx.stamp_owner(owner.clone());
+                        }
+                        DrawerShellHit::Retiring { block } => {
+                            ctx.block_content_shaped(piece, ShapeKind::Squircle, Radii(sr), block.clone());
+                        }
+                        DrawerShellHit::None => {}
+                    }
                 }
-            }
+            });
         }
         match mode {
             Some(mode) => {
@@ -557,6 +627,9 @@ pub fn drawer_surface_with_style<T, O>(
                 let decl = cutout.into_iter().fold(decl, |d, c| d.shadow_cutout(c));
                 decl.fill(style.tint).border(style.border).finish();
             }
+        }
+        if let DrawerShellHit::Retiring { block } = &shell_hit {
+            ctx.block_content_shaped(rect, ShapeKind::Squircle, radii, block.clone());
         }
         ctx.set_base_rect(outer, false);
         ctx.push_clip(reveal_clip, rect, radii, transform)
@@ -1360,8 +1433,10 @@ pub struct CollapsedRailFrame<'a> {
 pub struct RailIconBinding<T> {
     pub hit: T, pub node: NodeId, pub label: String, pub icon: &'static str,
 }
+#[allow(clippy::too_many_arguments)]
 pub fn paint_collapsed_rail<T: PartialEq + std::hash::Hash, O: Clone + Eq + std::hash::Hash>(
     ctx: &mut PaintCtx<'_, T, O>, theme: &CapyTheme, frame: CollapsedRailFrame<'_>,
+    surface: ctk::SurfaceSlot,
     (owner, parent): (O, NodeId), hits: (Option<T>, Option<T>),
     mut bind_icon: impl FnMut(u32, Panel) -> RailIconBinding<T>,
     mut record_divider: impl FnMut(Rect),
@@ -1369,42 +1444,43 @@ pub fn paint_collapsed_rail<T: PartialEq + std::hash::Hash, O: Clone + Eq + std:
     let (body_hit, grip_hit) = hits;
     let (class, glass) = if frame.elevated { (CapySurface::PanelElevated, GlassMode::ElevatedBlur) } else { (CapySurface::CollapsedColumn, GlassMode::CanvasBlur) };
     dock_panel_shell(ctx, theme, class, (frame.rect, frame.radii), glass, false, frame.cutouts);
-    bind_panel_shell(ctx, frame.rect, frame.radii, body_hit, owner.clone(), None);
-    ctx.with_clip(frame.content, frame.radii, |ctx| {
-        for group in frame.groups {
-            let divider = bounds_to_rect(group.divider);
-            if !divider.is_empty() {
-                let size = [divider.width.min(layer_ui::DIVIDER_LENGTH), divider.height];
-                let line = super::controls::paint_centered_divider(ctx, theme, divider, size).intersect(frame.content);
-                if !line.is_empty() { record_divider(line); }
-            }
-            for icon in &group.icons {
-                let rect = bounds_to_rect(icon.bounds);
-                let visible = rect.intersect(frame.content);
-                if visible.is_empty() { continue; }
-                let drawer = frame.open_drawer.filter(|&(g, panel, _)| g == group.group && panel == icon.panel);
-                let open = (frame.open && group.active == icon.panel) || drawer.is_some();
-                let radii = drawer.map_or(Radii(icon.corner_radii), |(_, _, source)| Radii(icon.corner_radii).squared(source.corners(icon.bounds)));
-                let binding = bind_icon(group.group, icon.panel);
-                let state = ctx.interaction_for_owned(&owner, &binding.hit, Some(binding.node));
-                collapsed_column_icon(ctx, theme, rect, radii, binding.icon, open, state);
-                if frame.interactive {
-                    ctx.hit_unconditional(visible, binding.hit);
-                    ctx.a11y(Some(parent), binding.node, || labeled_button(
-                        format!("column-icon-{}", String::from(icon.panel)), &binding.label, visible,
-                    ));
+    bind_panel_shell(ctx, surface, frame.rect, frame.radii, body_hit, owner.clone(), None, |ctx, _| {
+        ctx.with_clip(frame.content, frame.radii, |ctx| {
+            for group in frame.groups {
+                let divider = bounds_to_rect(group.divider);
+                if !divider.is_empty() {
+                    let size = [divider.width.min(layer_ui::DIVIDER_LENGTH), divider.height];
+                    let line = super::controls::paint_centered_divider(ctx, theme, divider, size).intersect(frame.content);
+                    if !line.is_empty() { record_divider(line); }
                 }
+                for icon in &group.icons {
+                    let rect = bounds_to_rect(icon.bounds);
+                    let visible = rect.intersect(frame.content);
+                    if visible.is_empty() { continue; }
+                    let drawer = frame.open_drawer.filter(|&(g, panel, _)| g == group.group && panel == icon.panel);
+                    let open = (frame.open && group.active == icon.panel) || drawer.is_some();
+                    let radii = drawer.map_or(Radii(icon.corner_radii), |(_, _, source)| Radii(icon.corner_radii).squared(source.corners(icon.bounds)));
+                    let binding = bind_icon(group.group, icon.panel);
+                    let state = ctx.interaction_for_owned(&owner, &binding.hit, Some(binding.node));
+                    collapsed_column_icon(ctx, theme, rect, radii, binding.icon, open, state);
+                    if frame.interactive {
+                        ctx.hit_unconditional(visible, binding.hit);
+                        ctx.a11y(Some(parent), binding.node, || labeled_button(
+                            format!("column-icon-{}", String::from(icon.panel)), &binding.label, visible,
+                        ));
+                    }
+                }
+            }
+        });
+        ctx.stamp_owner(owner.clone());
+        if !frame.grip.is_empty() {
+            panel_grip(ctx, theme, frame.grip, true);
+            if let Some(hit) = grip_hit {
+                ctx.hit_unconditional_cursor(frame.grip, CursorIcon::Grab, hit);
+                ctx.stamp_owner(owner);
             }
         }
     });
-    ctx.stamp_owner(owner.clone());
-    if !frame.grip.is_empty() {
-        panel_grip(ctx, theme, frame.grip, true);
-        if let Some(hit) = grip_hit {
-            ctx.hit_unconditional_cursor(frame.grip, CursorIcon::Grab, hit);
-            ctx.stamp_owner(owner);
-        }
-    }
 }
 
 pub fn collapsed_column_icon<T, O>(
@@ -1460,6 +1536,10 @@ pub fn status_bubble_pill<T, O>(
         ctx.declare(text_rect).text(text, font, c.text, TextAlign::Center).text_tabular_nums(true).max_lines(Some(1)).finish();
     });
 }
+
+#[cfg(any(test, feature = "test-support"))]
+#[path = "painted_shells_test.rs"]
+pub mod painted_shells;
 
 #[cfg(test)]
 mod tests {
@@ -1520,6 +1600,8 @@ mod tests {
                 false,
                 true,
                 TransformId::ROOT,
+                ctk::SurfaceSlot(0),
+                DrawerShellHit::None,
             );
         });
         let shadow = cmds.iter().find_map(|c| match *c {
@@ -1549,7 +1631,7 @@ mod tests {
         assert_eq!(least, 176.0);
         let drawer = ContentDrawer {
             layer_properties: None, tool_set: None, sets_column: false, picker: None, anchor: DrawerAnchor::Header { id: 1 },
-            columns: vec![vec![Panel::Color, Panel::Palettes]], dismissal: layer_ui::DrawerDismissal::OutsideContact, tabs: None, compact: false, quick_menu: None,
+            columns: vec![vec![Panel::Color, Panel::Palettes]], dismissal: layer_ui::DrawerDismissal::OutsideContact, tabs: None, compact: false, quick_menu: None, opener: None,
         };
         for hdr in [false, true] {
             let wheel = layer_ui::ColorPanelLayout::fit_wheel(0.0, 0.0, 0.0, hdr, 128.0).unwrap();
@@ -1705,6 +1787,7 @@ mod tests {
             tabs: None,
             compact: false,
             quick_menu: None,
+            opener: None,
         };
         let input = layer_ui::LayoutResolveInput::from(layout);
         let placement = resolve_drawer_placement(&drawer, &input, [1440.0, 900.0], false, m, DrawerContentMeasure::default())
@@ -1736,6 +1819,7 @@ mod tests {
             tabs: None,
             compact: false,
             quick_menu: None,
+            opener: None,
         };
         let unscaled_grid = PalettePanelRects::grid(540.0, &crate::CAPY_METRICS);
         let (unscaled_h, unscaled_scroll) = PalettePanelRects::measured_height(unscaled_grid, 18, &crate::CAPY_METRICS);
@@ -1783,6 +1867,7 @@ mod tests {
             tabs: None,
             compact: false,
             quick_menu: None,
+            opener: None,
         };
         let content = DrawerContentMeasure { properties: None, palette_cells: Some(18), ..Default::default() };
         let input = layer_ui::LayoutResolveInput::from(layout);
@@ -1843,6 +1928,7 @@ mod tests {
             tabs: None,
             compact: false,
             quick_menu: None,
+            opener: None,
         };
         let input = layer_ui::LayoutResolveInput::from(layout);
         let content = DrawerContentMeasure { properties: None, palette_cells: Some(18), ..Default::default() };
@@ -1910,6 +1996,7 @@ mod tests {
             tabs: None,
             compact: false,
             quick_menu: None,
+            opener: None,
         };
         let input = layer_ui::LayoutResolveInput::from(layout.clone());
 
@@ -2035,6 +2122,7 @@ mod tests {
             tabs: None,
             compact: false,
             quick_menu: None,
+            opener: None,
         };
         let col_input = layer_ui::LayoutResolveInput::from(collapsed_layout);
         let tall_content = DrawerContentMeasure { properties: None, palette_cells: Some(18), ..Default::default() };
@@ -2142,6 +2230,7 @@ mod tests {
             tabs: None,
             compact: false,
             quick_menu: None,
+            opener: None,
         };
         let content = DrawerContentMeasure {
             drawer_picker: Some(&picker_view),
@@ -2198,6 +2287,7 @@ mod tests {
             tabs: None,
             compact: false,
             quick_menu: None,
+            opener: None,
         };
         let measure = DrawerContentMeasure {
             palette_cells: Some(21),
@@ -2316,6 +2406,7 @@ mod tests {
             tabs: None,
             compact: false,
             quick_menu: None,
+            opener: None,
         };
         let measure = DrawerContentMeasure {
             palette_cells: Some(21),
@@ -2500,6 +2591,7 @@ mod tests {
                         tabs: None,
                         compact: false,
                         quick_menu: None,
+                        opener: None,
                     };
                     for history_expanded in [false, true] {
                         let measure = DrawerContentMeasure {
@@ -2527,6 +2619,7 @@ mod tests {
             tabs: None,
             compact: false,
             quick_menu: None,
+            opener: None,
         };
         let tight = Rect::new(0.0, 0.0, 320.0, 220.0);
         let expanded_measure = DrawerContentMeasure {

@@ -669,14 +669,20 @@ impl<'a> PanelContentContext<'a> {
             (None, None) => self.panel_clip,
         }
     }
-    pub fn bind_popover(&mut self, outline: ctk_scene::PopupOutline, opener: Rect, generation: u64, key: u64, consume_outside: bool) {
-        self.paint.nonmodal(ctk_scene::NonmodalTransient { generation, opener, bounds: outline, consume_outside });
-        self.bind_popover_surface(outline, key);
-    }
     pub fn bind_popover_surface(&mut self, outline: ctk_scene::PopupOutline, key: u64) {
         self.paint.record_damage(outline.bounds());
         let hit = self.register_part(PanelPart::Local { key });
-        outline.input_rects(self.paint.corner_curve(), |rect| self.paint.hit_raw_cursor(rect, None, CursorIcon::Default, hit));
+        self.paint.hit_popup_outline(outline, hit);
+    }
+
+    pub fn with_steer<R>(&mut self, steer: Option<ctk_scene::SteerTarget>, paint: impl FnOnce(&mut Self) -> R) -> R {
+        let prev = self.paint.begin_steer(steer); let res = paint(self); self.paint.end_steer(prev); res
+    }
+    pub fn with_popup_trigger<R>(&mut self, trigger: Option<ctk::PopupTrigger>, paint: impl FnOnce(&mut Self) -> R) -> R {
+        let prev = self.paint.begin_popup_trigger(trigger); let res = paint(self); self.paint.end_steer(prev); res
+    }
+    pub fn with_popup<R>(&mut self, entry: ctk_scene::SurfaceEntry, paint: impl FnOnce(&mut Self) -> R) -> R {
+        let prev = self.paint.begin_popup(entry); let res = paint(self); self.paint.end_popup(prev); res
     }
     pub fn with_overlay(&mut self, paint: impl FnOnce(&mut Self)) {
         let scope = self.paint.begin_overlay();

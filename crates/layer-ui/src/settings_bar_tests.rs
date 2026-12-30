@@ -1626,7 +1626,7 @@ fn gradient_stop_color_edit_draws_on_first_canvas_drag_and_undoes_in_one_step() 
     let paint_before = s.engine.document().scene().paint_source(occ).unwrap().clone();
     assert!(!s.command(CommandId::Undo).enabled);
     let reply = s.input(UiInput::Chrome {
-        event: ChromeEvent::Contact { position: [400.0, 400.0] },
+        event: ChromeEvent::Contact,
         facts: ChromeFacts::default(),
         viewport,
     }).unwrap();
@@ -2366,7 +2366,7 @@ fn brush_settings_bar_visibility_matrix_covers_workspace_halo_panel_strip_zen_an
         let vp = [1400., 900.];
         for (phase, pos) in [(ContactPhase::Down, [60., 60.]), (ContactPhase::Move, [300., 300.]), (ContactPhase::Up, [300., 300.])] {
             s.dispatch(UiAction::Bubble {
-                action: BubbleAction::Drag { grab, phase, position: pos, viewport: vp, velocity: None },
+                action: BubbleAction::Drag { grab, phase, position: pos, viewport: vp, velocity: None, drop_under: crate::DropSurface::Canvas },
             }).unwrap();
         }
         s.state.workspace.layout.bubbles.bubbles.last().unwrap().id
@@ -2520,7 +2520,7 @@ fn brush_settings_bar_follows_bubble_ring_saves_per_brush_matches_halo_undo_and_
     let grab = BubbleGrab::Variant { variant: ToolVariant::BrushPreset { id: preset } };
     for (phase, pos) in [(ContactPhase::Down, [60., 60.]), (ContactPhase::Move, [300., 300.]), (ContactPhase::Up, [300., 300.])] {
         halo_s.dispatch(UiAction::Bubble {
-            action: BubbleAction::Drag { grab, phase, position: pos, viewport: [1400., 900.], velocity: None },
+            action: BubbleAction::Drag { grab, phase, position: pos, viewport: [1400., 900.], velocity: None, drop_under: crate::DropSurface::Canvas },
         }).unwrap();
     }
     let bubble_id = halo_s.state.workspace.layout.bubbles.bubbles.last().unwrap().id;

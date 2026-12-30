@@ -318,8 +318,8 @@ fn own_brushes_work_in_toolbars_slots_and_bubbles() {
 
     let grab = BubbleGrab::Variant { variant: ToolVariant::BrushPreset { id: own } };
     assert!(s.bubble_grab(grab, true).is_some());
-    s.dispatch(UiAction::Bubble { action: crate::BubbleAction::Drag { grab, phase: ContactPhase::Down, position: [500.0, 400.0], viewport: [1200.0, 900.0], velocity: None } }).unwrap();
-    s.dispatch(UiAction::Bubble { action: crate::BubbleAction::Drag { grab, phase: ContactPhase::Up, position: [500.0, 400.0], viewport: [1200.0, 900.0], velocity: None } }).unwrap();
+    s.dispatch(UiAction::Bubble { action: crate::BubbleAction::Drag { grab, phase: ContactPhase::Down, position: [500.0, 400.0], viewport: [1200.0, 900.0], velocity: None, drop_under: crate::DropSurface::Canvas } }).unwrap();
+    s.dispatch(UiAction::Bubble { action: crate::BubbleAction::Drag { grab, phase: ContactPhase::Up, position: [500.0, 400.0], viewport: [1200.0, 900.0], velocity: None, drop_under: crate::DropSurface::Canvas } }).unwrap();
     let bubble = s.bubbles().into_iter().find(|b| b.source == BubbleSource::Control { control: ToolbarControl::Brush { id: own } }).expect("own brush bubble");
     assert_eq!(bubble.label, "Mist Pro");
     assert_eq!(bubble.preview, Some(own));
@@ -453,8 +453,8 @@ fn entry_points_handle_deletion_fallback_and_all_search_commands() {
     assert_eq!(s.state.tool_slots.choices.get(&ToolSlotId::Paint), Some(&ToolVariant::BrushPreset { id: own }));
 
     let grab = BubbleGrab::Variant { variant: ToolVariant::BrushPreset { id: own } };
-    s.dispatch(UiAction::Bubble { action: crate::BubbleAction::Drag { grab, phase: ContactPhase::Down, position: [500.0, 400.0], viewport: [1200.0, 900.0], velocity: None } }).unwrap();
-    s.dispatch(UiAction::Bubble { action: crate::BubbleAction::Drag { grab, phase: ContactPhase::Up, position: [500.0, 400.0], viewport: [1200.0, 900.0], velocity: None } }).unwrap();
+    s.dispatch(UiAction::Bubble { action: crate::BubbleAction::Drag { grab, phase: ContactPhase::Down, position: [500.0, 400.0], viewport: [1200.0, 900.0], velocity: None, drop_under: crate::DropSurface::Canvas } }).unwrap();
+    s.dispatch(UiAction::Bubble { action: crate::BubbleAction::Drag { grab, phase: ContactPhase::Up, position: [500.0, 400.0], viewport: [1200.0, 900.0], velocity: None, drop_under: crate::DropSurface::Canvas } }).unwrap();
     let bubble_id = s.bubbles().into_iter().find(|b| b.source == BubbleSource::Control { control: ToolbarControl::Brush { id: own } }).unwrap().id;
     assert!(s.state.tool_set.subtools.iter().any(|i| i.action == UiAction::SelectBrush { id: own }));
 
@@ -1649,7 +1649,7 @@ fn set_order_is_unified_with_scoped_reorder_undo_backup_and_legacy_upgrade() {
 
 #[test]
 fn anchored_brush_drawer_dismissal_changes_by_page_and_escape() {
-    use crate::{BrushLibraryAction, BrushSettingsAction, ChromeEvent, ChromeFacts, DrawerDismissal, LibraryPage, UiInput};
+    use crate::{BrushLibraryAction, BrushSettingsAction, DrawerDismissal, LibraryPage, UiInput};
     let viewport = [1280.0, 900.0];
     let mut s = session(Platform::Gtk);
     s.set_viewport(viewport, [1280, 900]).unwrap();
@@ -1670,19 +1670,17 @@ fn anchored_brush_drawer_dismissal_changes_by_page_and_escape() {
     s.dispatch(UiAction::ActivateHeaderItem { id: brush_id }).unwrap();
     assert_eq!(s.state.customization.drawer.as_ref().unwrap().dismissal, DrawerDismissal::OutsideContact);
 
-    let popup_contact = s.input(UiInput::Chrome {
-        event: ChromeEvent::Contact { position: [200.0, 400.0] },
-        facts: ChromeFacts { popup_open: true, ..ChromeFacts::default() },
-        viewport,
-    }).unwrap();
-    assert!(!popup_contact.handled && s.state.customization.drawer.is_some());
+    let mut shielded = crate::PopupPressState::NONE;
+    shielded.shielded = true;
+    assert!(contact_gestures::decide_ordinary_surfaces(
+        &crate::session::surfaces::entries_of(s.open_surfaces()),
+        contact_gestures::SurfacePress::control(None, None, contact_gestures::TapDevice::Mouse, true),
+        &shielded,
+    ).surface_down.is_empty());
+    assert!(s.state.customization.drawer.is_some());
 
-    let outside = s.input(UiInput::Chrome {
-        event: ChromeEvent::Contact { position: [200.0, 400.0] },
-        facts: ChromeFacts::default(),
-        viewport,
-    }).unwrap();
-    assert!(!outside.handled);
+    let outside = crate::session::surfaces::decide_canvas_mouse(s.open_surfaces());
+    s.close_surfaces(&outside.surface_down).unwrap();
     assert!(s.state.customization.drawer.is_none());
     assert!(s.state.brush_settings.is_none());
 
@@ -1694,12 +1692,9 @@ fn anchored_brush_drawer_dismissal_changes_by_page_and_escape() {
         .iter().flatten().map(|i| i.label.as_str()).collect();
     assert!(!settings_menu_labels.iter().any(|l| l.eq_ignore_ascii_case("keep open")));
 
-    let outside_explicit = s.input(UiInput::Chrome {
-        event: ChromeEvent::Contact { position: [200.0, 400.0] },
-        facts: ChromeFacts::default(),
-        viewport,
-    }).unwrap();
-    assert!(!outside_explicit.handled);
+    let outside_explicit = crate::session::surfaces::decide_canvas_mouse(s.open_surfaces());
+    assert!(outside_explicit.is_empty());
+    s.close_surfaces(&outside_explicit.surface_down).unwrap();
     assert!(s.state.customization.drawer.is_some(), "the brush editor stays open");
 
     s.input(UiInput::Pointer {

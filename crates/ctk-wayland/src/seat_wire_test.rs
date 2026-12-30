@@ -202,6 +202,15 @@ impl WireShell {
                 rows: vec![].into(),
             }].into(),
         });
+        let regions = regions.with_surfaces(
+            std::sync::Arc::from([ctk_scene::SurfaceEntry {
+                id: ctk_scene::SurfaceId::menu(generation),
+                parent: None,
+                preset: ctk_scene::SurfacePreset::POPUP_MODAL,
+                steered_by: ctk_scene::SteerKeys::EMPTY,
+            }]),
+            8.0,
+        );
         self.shared.ui.set_hit_regions(regions);
     }
 }
@@ -704,7 +713,8 @@ impl FrameShell {
             ShellUiMsg::PointerSecondary { .. } => Some("secondary"),
             ShellUiMsg::PointerHover { .. } => Some("hover"),
             ShellUiMsg::PenButton { .. } => Some("side button"),
-            ShellUiMsg::MenuDismissed { .. } => Some("menu dismissed"),
+            ShellUiMsg::SurfacesDismissed { ids, .. }
+                if ids.iter().any(|id| id.owner == ctk_scene::SurfaceOwner::Menu) => Some("menu dismissed"),
             _ => None,
         }).collect()
     }
@@ -761,17 +771,23 @@ fn frame_strip_and_resize_edge_presses_dismiss_open_menus_and_consuming_editors_
     server.event(pointer, wl_pointer::EVT_FRAME_OPCODE, &[]);
     assert_no_resize(&mut server, 41);
     let msgs: Vec<_> = shell.ui_rx.try_iter().collect();
-    assert!(msgs.iter().any(|m| matches!(m, ShellUiMsg::MenuDismissed { generation: 11 })),
+    assert!(msgs.iter().any(|m| matches!(m, ShellUiMsg::SurfacesDismissed { ids, .. } if ids.contains(&ctk_scene::SurfaceId::menu(11)))),
         "frame-strip mouse press must dismiss the open menu");
 
     let publish_editor = |generation| {
-        let mut regions = ctk_scene::HitRegionBuilder::new(ctk_scene::CornerCurve::SQUIRCLE).build();
-        regions.1 = Some(ctk_scene::NonmodalTransient {
-            generation,
-            opener: ctk_scene::Rect::new(200.0, 440.0, 40.0, 40.0),
-            bounds: ctk_scene::PopupOutline::rectangular(ctk_scene::Rect::new(180.0, 220.0, 180.0, 160.0)),
-            consume_outside: true,
-        });
+        let mut builder = ctk_scene::HitRegionBuilder::new(ctk_scene::CornerCurve::SQUIRCLE);
+        let editor_id = ctk_scene::SurfaceId::popover(generation);
+        let idx = builder.push(ctk_scene::Rect::new(180.0, 220.0, 180.0, 160.0), true, None);
+        builder.set_surface(idx, Some(editor_id));
+        let regions = builder.build().with_surfaces(
+            std::sync::Arc::from([ctk_scene::SurfaceEntry {
+                id: editor_id,
+                parent: None,
+                preset: ctk_scene::SurfacePreset::POPUP_MODAL,
+                steered_by: ctk_scene::SteerKeys::EMPTY,
+            }]),
+            8.0,
+        );
         shell.shared.ui.set_hit_regions(regions);
     };
 
@@ -785,7 +801,7 @@ fn frame_strip_and_resize_edge_presses_dismiss_open_menus_and_consuming_editors_
     server.event(pointer, wl_pointer::EVT_FRAME_OPCODE, &[]);
     assert_no_resize(&mut server, 42);
     let msgs: Vec<_> = shell.ui_rx.try_iter().collect();
-    assert!(msgs.iter().any(|m| matches!(m, ShellUiMsg::TransientDismissed { generation: 12, .. })),
+    assert!(msgs.iter().any(|m| matches!(m, ShellUiMsg::SurfacesDismissed { ids, .. } if ids.contains(&ctk_scene::SurfaceId::popover(12)))),
         "inner resize-edge click must dismiss the consuming editor");
 
     publish_editor(13);
@@ -797,7 +813,7 @@ fn frame_strip_and_resize_edge_presses_dismiss_open_menus_and_consuming_editors_
     server.event(touch, wl_touch::EVT_FRAME_OPCODE, &[]);
     assert_no_resize(&mut server, 43);
     let msgs: Vec<_> = shell.ui_rx.try_iter().collect();
-    assert!(msgs.iter().any(|m| matches!(m, ShellUiMsg::TransientDismissed { generation: 13, .. })),
+    assert!(msgs.iter().any(|m| matches!(m, ShellUiMsg::SurfacesDismissed { ids, .. } if ids.contains(&ctk_scene::SurfaceId::popover(13)))),
         "frame-strip touch must dismiss the consuming editor");
 
     assert_eq!(content_rx.try_iter().collect::<Vec<_>>(), [], "dismissal presses never reach the canvas");
@@ -1228,7 +1244,7 @@ fn popup_touch_order(shell: &WireShell) -> Vec<&'static str> {
     shell.ui_rx.try_iter().filter_map(|msg| match msg {
         ShellUiMsg::MenuGesture { gesture: ctk_runtime::state::PopupGesture::Touch { .. }, .. } => Some("touch"),
         ShellUiMsg::MenuGesture { gesture: ctk_runtime::state::PopupGesture::Scroll { .. }, .. } => Some("scroll"),
-        ShellUiMsg::MenuDismissed { .. } => Some("dismissed"),
+        ShellUiMsg::SurfacesDismissed { .. } => Some("dismissed"),
         _ => None,
     }).collect()
 }
@@ -1293,7 +1309,7 @@ fn a_chrome_press_after_a_tap_that_dismisses_a_menu_keeps_its_move_grant() {
     popups.server.event(pointer, wl_pointer::EVT_FRAME_OPCODE, &[]);
     popups.server.roundtrip(214);
     let presses: Vec<_> = popups.shell.ui_rx.try_iter().filter_map(|msg| match msg {
-        ShellUiMsg::MenuDismissed { .. } => Some("dismissed"),
+        ShellUiMsg::SurfacesDismissed { .. } => Some("dismissed"),
         ShellUiMsg::Pointer { phase: PointerPhase::Down, source: PointerSource::Mouse { .. }, press_grant, .. } =>
             Some(if press_grant.is_some() { "granted press" } else { "press" }),
         _ => None,

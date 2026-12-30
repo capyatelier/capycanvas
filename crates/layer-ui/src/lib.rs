@@ -49,6 +49,13 @@ mod document_tabs;
 pub mod gallery;
 pub use gallery::*;
 mod phone;
+pub use session::surfaces::{
+    BubbleSurfacePart, DropSurface, OpenSurface, PopupPressState, SteerKey, SteerKeys, SteerTarget,
+    SurfaceEntry, SurfaceId, SurfaceKind, SurfaceOwner, SurfacePreset, steer_bubble,
+    steer_column_divider, steer_column_stack, steer_fonts, steer_header_switch, steer_header_tool,
+    steer_bar_strip, steer_panel_switch, steer_panel_tab, steer_phone_bar,
+    steer_quick_menu_drag, steer_tile,
+};
 mod dialog_presentation;
 mod menu_presentation;
 pub use menu_presentation::{MenuAnchor, MenuPresentation, MenuTarget};
@@ -218,7 +225,7 @@ mod drawer_geometry;
 mod panel_bridges;
 pub use panel_bridges::{PackedContourCommand, PanelBridge, PanelBridgeReceiver, PanelVectorSurface, PanelVectorCache};
 pub use drawers::{
-    ColumnDrawerMeasurement, ContentDrawer, DrawerAnchor, PhoneDrawerAnchor, DrawerConnection, DrawerDismissal,
+    ColumnDrawerMeasurement, ContentDrawer, DrawerAnchor, PhoneDrawerAnchor, DrawerConnection, DrawerDismissal, DrawerOpener,
     DrawerFrameQuery, DrawerFrame, DrawerColorBudget, DrawerColorLayout, DrawerColorMeasure, DrawerColorMetrics, DrawerMenuMeasurement, DrawerMeasure, DrawerPicker, DrawerPlacement, DrawerScale, DrawerSource, DrawerTabs, DrawerTileMeasurement, PhoneSheetScale, SELECT_DRAWER_WIDTH, TileAnchor, drawer_frame,
 };
 mod interaction;
@@ -2208,6 +2215,8 @@ pub enum UiAction {
         viewport: [f32; 2],
         #[serde(default)]
         tabs: std::sync::Arc<[TabHit]>,
+        #[serde(default)]
+        drop_under: DropSurface,
     },
     /// Freeze the displayed tab slots and clip after recognizing a panel drag.
     BeginTabDrag {
@@ -2462,6 +2471,10 @@ pub enum UiAction {
     QuickMenu {
         action: QuickMenuAction,
     },
+    CloseSurfaces {
+        #[serde(with = "session::surfaces::serde_surface_ids")]
+        ids: Vec<SurfaceId>,
+    },
     CloseSettings,
 }
 
@@ -2576,7 +2589,7 @@ impl UiAction {
             | Self::ExportDialog { .. } | Self::RespondExportDialog { .. } | Self::RespondDocumentProperties { .. }
             | Self::ImportReport { .. } | Self::ImportPrompt { .. } | Self::SourceDialog { .. }
             | Self::ColorChangeDialog { .. } | Self::SavedProfile { .. } | Self::CompleteRequest { .. }
-            | Self::CompleteRequestFailure { .. } | Self::QuickMenu { .. } | Self::CloseSettings => self == offered,
+            | Self::CompleteRequestFailure { .. } | Self::QuickMenu { .. } | Self::CloseSurfaces { .. } | Self::CloseSettings => self == offered,
         }
     }
 
@@ -2617,7 +2630,7 @@ impl UiAction {
             | Self::CanvasSize { .. } | Self::ImageSize { .. } | Self::OpenNewDrawing { .. } | Self::NewDrawing { .. } | Self::NewDocumentPreferences { .. } | Self::ColorEditor { .. } | Self::PalettePrompt { .. }
             | Self::PaperPicker { .. } | Self::FrequencySeparation { .. } | Self::SimplifyPaths { .. } | Self::TextShape { .. } | Self::ReleaseFingerObject | Self::OpenSettings { .. } | Self::Preferences { .. } | Self::CloseSettings
             | Self::ExportDialog { .. } | Self::RespondExportDialog { .. } | Self::RespondDocumentProperties { .. } | Self::ImportReport { .. } | Self::ImportPrompt { .. }
-            | Self::SourceDialog { .. } | Self::ColorChangeDialog { .. } | Self::SavedProfile { .. } | Self::QuickMenu { .. } => true,
+            | Self::SourceDialog { .. } | Self::ColorChangeDialog { .. } | Self::SavedProfile { .. } | Self::QuickMenu { .. } | Self::CloseSurfaces { .. } => true,
             Self::LayerEdit { action, .. } => action.admitted_without_control_offer(),
             Self::Phone { action } => match action {
                 P::Capy | P::Menu | P::SettingsBar { .. } | P::SelectionToolBar | P::MenuSelect { .. } | P::MenuBack { .. } | P::MenuOpen { .. } | P::DismissSheet { .. } | P::BeginWorkspaceSwitch { .. }

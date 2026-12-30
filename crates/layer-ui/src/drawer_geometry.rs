@@ -15,7 +15,7 @@ struct Geometry {
 impl Geometry {
     fn drawer(self)->ContentDrawer {
         ContentDrawer {picker:self.picker,anchor:self.anchor,columns:self.columns,tabs:self.tabs,compact:self.compact,
-            layer_properties:self.layer_properties,tool_set:None,sets_column:false,dismissal:DrawerDismissal::OutsideContact,quick_menu:None}
+            layer_properties:self.layer_properties,tool_set:None,sets_column:false,dismissal:DrawerDismissal::OutsideContact,quick_menu:None,opener:None}
     }
 }
 

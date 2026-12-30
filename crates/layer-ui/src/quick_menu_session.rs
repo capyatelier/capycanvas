@@ -109,15 +109,19 @@ impl<R: CanvasRenderer> UiSession<R> {
     }
 
     fn close_quick_menu_child_drawer(&mut self, keep_panel: Option<Panel>) {
+        let Some(qm_id) = self.open_quick_menu_surface_id() else { return };
         if self
             .state
             .customization
             .drawer
             .as_ref()
-            .and_then(|d| d.anchor.tile())
-            .is_some_and(|a| matches!(a.panel, Panel::QuickMenuToolbar(_)) && Some(a.panel) != keep_panel)
+            .and_then(|d| d.opener)
+            .is_some_and(|o| o.surface == qm_id && keep_panel.is_none_or(|tab| o.tab != Some(tab)))
         {
             self.state.customization.drawer = None;
+            if matches!(self.state.phone.sheet, Some(PhoneSheetKind::Drawer(_))) {
+                self.state.phone.sheet = None;
+            }
         }
     }
 
@@ -365,12 +369,11 @@ impl<R: CanvasRenderer> UiSession<R> {
 
     pub(super) fn quick_menu_hit_target(
         &self,
-        drawer: &ContentDrawer,
-        menu: &QuickMenu,
-        menu_bounds: Bounds,
+        (drawer, menu, menu_bounds): (&ContentDrawer, &QuickMenu, Bounds),
         source: QuickMenuDropSource,
         position: [f32; 2],
         viewport: [f32; 2],
+        drop_under: DropSurface,
     ) -> Option<QuickMenuDropHit> {
         let allow_bin = match source {
             QuickMenuDropSource::MenuTile { menu: m, .. } => m == menu.id,
@@ -400,7 +403,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                 hovered_tab: None,
             });
         }
-        if !menu_bounds.contains(position[0], position[1]) {
+        if drop_under != DropSurface::QuickMenu {
             return None;
         }
         if let QuickMenuDropSource::ExternalPanel(src_panel) = source {
@@ -661,6 +664,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         Ok((regions, target_key, already))
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn step_quick_menu_drag(
         &mut self,
         source: QuickMenuDropSource,
@@ -668,6 +672,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         position: [f32; 2],
         viewport: [f32; 2],
         moved: bool,
+        drop_under: DropSurface,
         before_commit: impl FnOnce(&mut Self) -> GateResult<()>,
     ) -> GateResult<QuickMenuDragOutcome> {
         if phase == ContactPhase::Cancel {
@@ -686,7 +691,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             match active {
                 Some((drawer, menu, bounds)) => {
                     let hit = moved
-                        .then(|| self.quick_menu_hit_target(drawer, menu, bounds, source, position, viewport))
+                        .then(|| self.quick_menu_hit_target((drawer, menu, bounds), source, position, viewport, drop_under))
                         .flatten();
                     let overlay = (phase != ContactPhase::Up)
                         .then(|| self.quick_menu_overlay_for(menu, bounds, source, hit.as_ref(), position, viewport))
@@ -727,6 +732,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         phase: ContactPhase,
         position: [f32; 2],
         viewport: [f32; 2],
+        drop_under: DropSurface,
     ) -> GateResult<u32> {
         let Panel::QuickMenuToolbar(toolbar) = panel else {
             return Ok(0);
@@ -779,7 +785,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             }
             (QuickMenuDropSource::MenuTile { menu, toolbar, tile, control }, moved)
         };
-        let outcome = self.step_quick_menu_drag(source, phase, position, viewport, moved, |s| {
+        let outcome = self.step_quick_menu_drag(source, phase, position, viewport, moved, drop_under, |s| {
             s.quick_menu.interaction = None;
             Ok(())
         })?;
@@ -795,11 +801,11 @@ impl<R: CanvasRenderer> UiSession<R> {
                 && self.state.phone_presentation(viewport).is_none()
                 && BubbleSource::for_control(control).is_some()
                 && self.quick_menu_current_bounds(viewport).is_some_and(|b| b.distance_to(position) > crate::layout::WORKSPACE_PROXIMITY)
-                && self.can_take_bubble(BubbleGrab::Tile { panel, tile }, position, viewport);
+                && self.can_take_bubble_over(BubbleGrab::Tile { panel, tile }, position, viewport, drop_under);
             if tear_off {
                 let mut total = extra | regions::CUSTOMIZATION | regions::BUBBLES;
                 for step in [ContactPhase::Down, ContactPhase::Up] {
-                    let change = self.drag_bubble(BubbleGrab::Tile { panel, tile }, step, position, viewport, None)?;
+                    let change = self.drag_bubble(BubbleGrab::Tile { panel, tile }, step, position, viewport, None, drop_under)?;
                     total |= change.regions;
                 }
                 return Ok(total);
@@ -1018,7 +1024,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             moved
         };
         let source = QuickMenuDropSource::MenuTab { menu: menu_id, panel };
-        let outcome = self.step_quick_menu_drag(source, phase, position, viewport, moved, |s| {
+        let outcome = self.step_quick_menu_drag(source, phase, position, viewport, moved, DropSurface::QuickMenu, |s| {
             s.quick_menu.interaction = None;
             Ok(())
         })?;
@@ -1038,6 +1044,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         phase: ContactPhase,
         position: [f32; 2],
         viewport: [f32; 2],
+        drop_under: DropSurface,
     ) -> GateResult<UiChange> {
         valid_viewport(viewport)?;
         if !position.into_iter().all(f32::is_finite) {
@@ -1073,7 +1080,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             moved
         };
         let source = QuickMenuDropSource::ExternalControl(control);
-        let outcome = self.step_quick_menu_drag(source, phase, position, viewport, moved, |s| {
+        let outcome = self.step_quick_menu_drag(source, phase, position, viewport, moved, drop_under, |s| {
             s.quick_menu.interaction = None;
             Ok(())
         })?;
@@ -1849,8 +1856,8 @@ impl<R: CanvasRenderer> UiSession<R> {
             QuickMenuAction::DragTab { menu, panel, phase, position, viewport, clip } => {
                 self.quick_menu_drag_tab(menu, panel, phase, position, viewport, clip)
             }
-            QuickMenuAction::DragControl { control, phase, position, viewport } => {
-                self.quick_menu_drag_control(control, phase, position, viewport)
+            QuickMenuAction::DragControl { control, phase, position, viewport, drop_under } => {
+                self.quick_menu_drag_control(control, phase, position, viewport, drop_under)
             }
         }
     }

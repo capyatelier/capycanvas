@@ -532,6 +532,11 @@ impl TextRun {
     }
 }
 
+pub use crate::surfaces::{
+    CanvasSurfacePlan, SteerKey, SurfaceDecision, SurfaceEntry, SurfaceId, SurfaceOwner, SurfacePress,
+    decide_surfaces,
+};
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum PathSegment {
     Move([f32; 2]), Line([f32; 2]), Cubic([[f32; 2]; 3]), Close,
@@ -541,6 +546,43 @@ pub enum PathSegment {
 pub struct PathMask {
     pub fill: Vec<PathSegment>,
     pub subtract: Vec<PathSegment>,
+}
+
+impl PathMask {
+    pub fn contains(&self, point: [f32; 2]) -> bool {
+        contour_winding(&self.fill, point) != 0 && contour_winding(&self.subtract, point) == 0
+    }
+}
+
+fn edge_winding(a: [f32; 2], b: [f32; 2], p: [f32; 2]) -> i32 {
+    let cross = (b[0] - a[0]) * (p[1] - a[1]) - (p[0] - a[0]) * (b[1] - a[1]);
+    if a[1] <= p[1] { i32::from(b[1] > p[1] && cross > 0.0) } else { -i32::from(b[1] <= p[1] && cross < 0.0) }
+}
+
+fn contour_winding(segments: &[PathSegment], point: [f32; 2]) -> i32 {
+    let (mut winding, mut start, mut cur) = (0, None, [0.0; 2]);
+    for seg in segments {
+        match *seg {
+            PathSegment::Move(to) => {
+                if let Some(s) = start && cur != s { winding += edge_winding(cur, s, point); }
+                (start, cur) = (Some(to), to);
+            }
+            PathSegment::Line(to) => { winding += edge_winding(cur, to, point); cur = to; }
+            PathSegment::Cubic([c1, c2, to]) => {
+                let (p0, mut prev) = (cur, cur);
+                for step in 1..=12 {
+                    let (t, u) = (step as f32 / 12.0, 1.0 - step as f32 / 12.0);
+                    let next = [0, 1].map(|a| u*u*u*p0[a] + 3.0*u*u*t*c1[a] + 3.0*u*t*t*c2[a] + t*t*t*to[a]);
+                    winding += edge_winding(prev, next, point);
+                    prev = next;
+                }
+                cur = to;
+            }
+            PathSegment::Close => if let Some(s) = start.take() && cur != s { winding += edge_winding(cur, s, point); cur = s; },
+        }
+    }
+    if let Some(s) = start && cur != s { winding += edge_winding(cur, s, point); }
+    winding
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -935,7 +977,7 @@ pub fn rect_contains_shape(rect: Rect, shape: ShapeKind, radii: Radii, point: [f
         return false;
     }
     match shape {
-        ShapeKind::Circle => {
+        ShapeKind::Circle if radii == Radii::ZERO => {
             let rx = rect.width * 0.5;
             let ry = rect.height * 0.5;
             let dx = (point[0] - (rect.x + rx)) / rx;
@@ -952,24 +994,37 @@ pub fn rect_contains_shape(rect: Rect, shape: ShapeKind, radii: Radii, point: [f
             let dy = (point[1] - (rect.y + ry)) / ry;
             curve.contains_unit(dx, dy)
         }
-        ShapeKind::Squircle => {
-            let [tl, tr, br, bl] = radii.clamped(rect.width, rect.height).0;
-            if tl <= 0.0 && tr <= 0.0 && br <= 0.0 && bl <= 0.0 {
+        ShapeKind::Circle | ShapeKind::Squircle => {
+            let corner = if shape == ShapeKind::Circle { CornerCurve::CIRCLE } else { curve };
+            let [tl, tr, br, bl] = radii.clamped_signed(rect.width, rect.height).0;
+            if tl == 0.0 && tr == 0.0 && br == 0.0 && bl == 0.0 {
                 return true;
             }
             let max_x = rect.max_x();
             let max_y = rect.max_y();
             if tl > 0.0 && point[0] < rect.x + tl && point[1] < rect.y + tl {
-                return curve.norm(point[0] - (rect.x + tl), point[1] - (rect.y + tl)) <= tl;
+                return corner.norm(point[0] - (rect.x + tl), point[1] - (rect.y + tl)) <= tl;
+            }
+            if tl < 0.0 && corner.norm(point[0] - rect.x, point[1] - rect.y) < -tl {
+                return false;
             }
             if tr > 0.0 && point[0] > max_x - tr && point[1] < rect.y + tr {
-                return curve.norm(point[0] - (max_x - tr), point[1] - (rect.y + tr)) <= tr;
+                return corner.norm(point[0] - (max_x - tr), point[1] - (rect.y + tr)) <= tr;
+            }
+            if tr < 0.0 && corner.norm(max_x - point[0], point[1] - rect.y) < -tr {
+                return false;
             }
             if br > 0.0 && point[0] > max_x - br && point[1] > max_y - br {
-                return curve.norm(point[0] - (max_x - br), point[1] - (max_y - br)) <= br;
+                return corner.norm(point[0] - (max_x - br), point[1] - (max_y - br)) <= br;
+            }
+            if br < 0.0 && corner.norm(max_x - point[0], max_y - point[1]) < -br {
+                return false;
             }
             if bl > 0.0 && point[0] < rect.x + bl && point[1] > max_y - bl {
-                return curve.norm(point[0] - (rect.x + bl), point[1] - (max_y - bl)) <= bl;
+                return corner.norm(point[0] - (rect.x + bl), point[1] - (max_y - bl)) <= bl;
+            }
+            if bl < 0.0 && corner.norm(point[0] - rect.x, max_y - point[1]) < -bl {
+                return false;
             }
             true
         }
@@ -996,11 +1051,12 @@ impl HitArc {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum HitMask {
     Arc(HitArc),
     OutsideCircle { center: [f32; 2], radius: f32 },
     OutsideCorner { center: [f32; 2], radius: f32 },
+    Path { origin: [f32; 2], scale: f32, path: Arc<PathMask> },
 }
 
 impl HitMask {
@@ -1019,26 +1075,37 @@ impl HitMask {
                 center: [center[0] * factor, center[1] * factor],
                 radius: radius * factor,
             },
+            Self::Path { origin, scale, path } => Self::Path {
+                origin: [origin[0] * factor, origin[1] * factor],
+                scale: scale * factor,
+                path,
+            },
         }
     }
 
-    fn contains(self, rect: Rect, point: [f32; 2], curve: CornerCurve) -> bool {
+    fn contains(&self, rect: Rect, point: [f32; 2], curve: CornerCurve) -> bool {
         rect.contains(point) && self.contains_expanded(rect, point, 0.0, curve)
     }
 
-    pub fn contains_expanded(self, rect: Rect, point: [f32; 2], slop: f32, curve: CornerCurve) -> bool {
+    pub fn contains_expanded(&self, rect: Rect, point: [f32; 2], slop: f32, curve: CornerCurve) -> bool {
         let slop = slop.max(0.0);
         match self {
-            Self::Arc(arc) => HitArc { thickness: arc.thickness + slop * 2.0, ..arc }.contains(rect, point),
+            Self::Arc(arc) => HitArc { thickness: arc.thickness + slop * 2.0, ..*arc }.contains(rect, point),
             Self::OutsideCircle { center, radius } => {
                 (point[0] - rect.x - center[0]).hypot(point[1] - rect.y - center[1]) >= (radius - slop).max(0.0)
             }
             Self::OutsideCorner { center, radius } => {
                 curve.norm(point[0] - rect.x - center[0], point[1] - rect.y - center[1]) >= (radius - slop).max(0.0)
             }
+            Self::Path { origin, scale, path } => *scale > 0.0 && path.contains([
+                (point[0] - rect.x - origin[0]) / *scale,
+                (point[1] - rect.y - origin[1]) / *scale,
+            ]),
         }
     }
 }
+
+pub use contact_gestures::TapDevice as HitPointerKind;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum HitPointerFilter {
@@ -1046,19 +1113,73 @@ pub enum HitPointerFilter {
     All,
     TouchOnly,
     NonTouch,
+    MouseOnly,
 }
 
 impl HitPointerFilter {
-    pub const fn matches_touch(self, is_touch: bool) -> bool {
+    pub const fn matches_kind(self, kind: HitPointerKind) -> bool {
         match self {
             Self::All => true,
-            Self::TouchOnly => is_touch,
-            Self::NonTouch => !is_touch,
+            Self::TouchOnly => matches!(kind, HitPointerKind::Touch),
+            Self::NonTouch => !matches!(kind, HitPointerKind::Touch),
+            Self::MouseOnly => matches!(kind, HitPointerKind::Mouse),
         }
+    }
+
+    pub const fn matches_touch(self, is_touch: bool) -> bool {
+        self.matches_kind(if is_touch { HitPointerKind::Touch } else { HitPointerKind::Mouse })
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum HitPriority {
+    #[default]
+    Control,
+    SurfaceBody,
+    Connector,
+    Blocker,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct HitWinner<T> {
+    connector: Option<T>,
+    blocked: Option<T>,
+}
+
+impl<T> Default for HitWinner<T> {
+    fn default() -> Self { Self { connector: None, blocked: None } }
+}
+
+impl<T> HitWinner<T> {
+    pub fn visit<R>(&mut self, priority: HitPriority, item: T, mut accept: impl FnMut(T) -> Option<R>) -> Option<R> {
+        match priority {
+            HitPriority::Blocker => {
+                self.blocked.get_or_insert(item);
+                None
+            }
+            HitPriority::Connector => {
+                self.connector.get_or_insert(item);
+                None
+            }
+            HitPriority::SurfaceBody => {
+                if let Some(c) = self.connector.take() && let Some(res) = accept(c) {
+                    return Some(res);
+                }
+                accept(item)
+            }
+            HitPriority::Control => accept(item),
+        }
+    }
+
+    pub fn has_blocker(&self) -> bool { self.blocked.is_some() }
+
+    pub fn finish<R>(self, mut accept: impl FnMut(T) -> Option<R>) -> (Option<T>, Option<R>) {
+        let hit = self.connector.and_then(&mut accept);
+        (self.blocked, hit)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
 pub struct HitRegion {
     pub id: NodeId,
     pub mask: Option<HitMask>,
@@ -1066,11 +1187,15 @@ pub struct HitRegion {
     pub shape: ShapeKind,
     pub radii: Radii,
     pub opaque: bool,
+    pub priority: HitPriority,
     pub scroll_id: Option<ScrollId>,
     pub window_part: Option<WindowPart>,
     pub pointer_filter: HitPointerFilter,
     pub exclusive_touch: bool,
     pub allow_finger: bool,
+    pub surface: Option<SurfaceId>,
+    pub steer: Option<SteerKey>,
+    pub menu_trigger: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1085,7 +1210,7 @@ impl HitRegion {
     }
 
     pub fn contains_at(&self, rect: Rect, point: [f32; 2], curve: CornerCurve) -> bool {
-        self.mask.map_or_else(
+        self.mask.as_ref().map_or_else(
             || rect_contains_shape(rect, self.shape, self.radii, point, curve),
             |mask| mask.contains(rect, point, curve),
         )
@@ -1123,12 +1248,16 @@ impl HitRegionBuilder {
             shape,
             radii,
             opaque,
+            priority: HitPriority::Control,
             scroll_id,
             mask: None,
             window_part: None,
             pointer_filter: HitPointerFilter::All,
             exclusive_touch: false,
             allow_finger: false,
+            surface: None,
+            steer: None,
+            menu_trigger: false,
         });
         id
     }
@@ -1152,6 +1281,9 @@ impl HitRegionBuilder {
             self.regions[index].exclusive_touch = true;
         }
     }
+    pub fn set_surface(&mut self, id: NodeId, surface: Option<SurfaceId>) { if let Some(i) = self.index_of(id) { self.regions[i].surface = surface; } }
+    pub fn set_steer(&mut self, id: NodeId, steer: Option<SteerKey>) { if let Some(i) = self.index_of(id) { self.regions[i].steer = steer; } }
+    pub fn set_menu_trigger(&mut self, id: NodeId, is_trigger: bool) { if let Some(i) = self.index_of(id) { self.regions[i].menu_trigger = is_trigger; } }
     pub fn mark_exclusive_touch_from(&mut self, start: usize) {
         for region in self.regions.get_mut(start..).into_iter().flatten() {
             region.exclusive_touch = true;
@@ -1173,7 +1305,7 @@ impl HitRegionBuilder {
         for r in slice {
             r.rect = r.rect.scale(scale).translate(translation[0], translation[1]);
             r.radii = r.radii.scale(scale);
-            r.mask = r.mask.map(|m| m.scale(scale));
+            r.mask = r.mask.take().map(|m| m.scale(scale));
         }
     }
 
@@ -1214,7 +1346,7 @@ impl PopupPointer {
         rx * (1. - (y-self.base[1]).abs()/ry)
     }
 
-    fn input_rects(self, mut add: impl FnMut(Rect)) {
+    pub fn input_rects(self, mut add: impl FnMut(Rect)) {
         let clip = self.bounds();
         for y in clip.y.floor() as i32..clip.max_y().ceil() as i32 {
             let center = y as f32 + 0.5;
@@ -1311,22 +1443,6 @@ impl PopupOutline {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct NonmodalTransient {
-    pub generation: u64,
-    pub opener: Rect,
-    pub bounds: PopupOutline,
-    pub consume_outside: bool,
-}
-impl NonmodalTransient {
-    pub fn contains(&self, point: [f32; 2], curve: CornerCurve) -> bool {
-        self.opener.contains(point) || self.bounds.contains(point, curve)
-    }
-    pub fn translated(self, x: f32, y: f32) -> Self {
-        Self { opener: self.opener.translate(x, y), bounds: self.bounds.translated(x, y), ..self }
-    }
-}
-
 #[derive(Clone, Debug, PartialEq)]
 pub struct PresentedMenuPane {
     pub id: u64,
@@ -1362,16 +1478,32 @@ pub struct TransformClipBand {
     pub start: usize,
     pub end: usize,
     pub transform: TransformId,
-    pub clip: Rect,
+    pub clip: Option<Rect>,
+    pub scale: [f32; 2],
+    pub point_only: bool,
 }
 
 impl TransformClipBand {
+    pub const fn new(start: usize, end: usize, transform: TransformId, clip: Rect) -> Self {
+        Self { start, end, transform, clip: Some(clip), scale: [1.0, 1.0], point_only: false }
+    }
+
     pub const fn contains(self, index: usize) -> bool {
         index >= self.start && index < self.end
     }
 
     pub fn apply(self, rect: Rect, offset: [f32; 2]) -> Rect {
-        rect.translate(offset[0], offset[1]).intersect(self.clip)
+        if self.point_only { return rect; }
+        self.apply_visible(rect, offset)
+    }
+
+    pub fn apply_visible(self, rect: Rect, offset: [f32; 2]) -> Rect {
+        let [sx, sy] = self.scale;
+        let transformed = Rect::new(rect.x * sx + offset[0], rect.y * sy + offset[1], rect.width * sx, rect.height * sy);
+        match self.clip {
+            Some(clip) => transformed.intersect(clip),
+            None => transformed,
+        }
     }
 }
 
@@ -1390,15 +1522,24 @@ pub fn apply_transform_bands(
 }
 
 pub fn unapply_transform_bands<B>(
-    mut point: [f32; 2], index: usize, bands: &[B],
-    band_of: impl Fn(&B) -> TransformClipBand, mut offset_of: impl FnMut(&B) -> [f32; 2],
+    mut point: [f32; 2],
+    index: usize,
+    bands: &[B],
+    band_of: impl Fn(&B) -> TransformClipBand,
+    mut offset_of: impl FnMut(&B) -> [f32; 2],
 ) -> Option<[f32; 2]> {
     for entry in bands.iter().rev() {
         let band = band_of(entry);
         if !band.contains(index) { continue; }
-        if !band.clip.contains(point) { return None; }
+        if let Some(clip) = band.clip && !clip.contains(point) {
+            return None;
+        }
         let off = offset_of(entry);
-        point = [point[0] - off[0], point[1] - off[1]];
+        let [sx, sy] = band.scale;
+        if sx.abs() < f32::EPSILON || sy.abs() < f32::EPSILON {
+            return None;
+        }
+        point = [(point[0] - off[0]) / sx, (point[1] - off[1]) / sy];
     }
     Some(point)
 }
@@ -1441,34 +1582,16 @@ impl PresentedEdgeCandidate {
 }
 
 #[derive(Clone, Debug, PartialEq)]
-pub struct PresentedContentDismissal {
-    pub generation: u64,
-    pub outlines: Arc<[PopupOutline]>,
-    pub consume_mouse: bool,
-    pub consume_touch: bool,
-    pub consume_pen: bool,
-    pub pending_touch_chord: bool,
-    pub touch_slop: f32,
-}
-
-impl PresentedContentDismissal {
-    pub fn contains(&self, point: [f32; 2], curve: CornerCurve) -> bool {
-        self.outlines.iter().any(|outline| outline.contains(point, curve))
-    }
-}
-
-#[derive(Clone, Debug, PartialEq)]
 pub struct HitTestRegions(
     pub Arc<[HitRegion]>,
-    pub Option<NonmodalTransient>,
-    pub Arc<[Rect]>,
+    pub Arc<[SurfaceEntry]>,
+    pub (Option<Box<CanvasSurfacePlan>>, f32),
     pub Arc<[Rect]>,
     pub Option<PresentedMenu>,
     pub CornerCurve,
     pub Arc<[(ScrollId, Rect, [f32; 2])]>,
     pub bool,
     pub Option<Box<PresentedEdgeCandidate>>,
-    pub Option<Box<PresentedContentDismissal>>,
     pub Arc<[(TransformClipBand, [f32; 2])]>,
 );
 
@@ -1478,28 +1601,62 @@ impl Default for HitTestRegions {
 
 impl HitTestRegions {
     pub fn from_vec(regions: Vec<HitRegion>) -> Self {
-        Self(Arc::from(regions), None, Arc::from([]), Arc::from([]), None, CornerCurve::SQUIRCLE, Arc::from([]), false, None, None, Arc::from([]))
+        let regions = if regions.is_empty() { Arc::default() } else { Arc::from(regions) };
+        Self(regions, Arc::default(), (None, 0.0), Arc::default(), None, CornerCurve::SQUIRCLE, Arc::default(), false, None, Arc::default())
+    }
+    pub fn with_surfaces(mut self, surfaces: Arc<[SurfaceEntry]>, touch_slop: f32) -> Self {
+        self.2 = (CanvasSurfacePlan::from_entries(&surfaces, &[]).map(Box::new), touch_slop);
+        self.1 = surfaces;
+        self
     }
     pub fn with_corner_curve(mut self, curve: CornerCurve) -> Self { self.5 = curve; self }
     pub fn with_scroll_viewports(mut self, viewports: Vec<(ScrollId, Rect, [f32; 2])>) -> Self { self.6 = Arc::from(viewports); self }
     pub fn with_preferences_open(mut self, open: bool) -> Self { self.7 = open; self }
     pub fn with_edge_candidate(mut self, candidate: Option<PresentedEdgeCandidate>) -> Self { self.8 = candidate.map(Box::new); self }
-    pub fn with_content_dismissal(mut self, dismissal: Option<PresentedContentDismissal>) -> Self { self.9 = dismissal.map(Box::new); self }
-    pub fn with_transform_bands(mut self, bands: Vec<(TransformClipBand, [f32; 2])>) -> Self { self.10 = Arc::from(bands); self }
+    pub fn with_transform_bands(mut self, bands: Vec<(TransformClipBand, [f32; 2])>) -> Self { self.9 = Arc::from(bands); self }
+    pub fn surfaces(&self) -> &[SurfaceEntry] { &self.1 }
+    pub fn canvas_plan(&self) -> Option<&CanvasSurfacePlan> { self.2.0.as_deref() }
+    pub fn touch_slop(&self) -> f32 { self.2.1 }
+    pub fn popover(&self) -> Option<SurfaceEntry> { self.1.iter().copied().rev().find(|s| s.id.owner == SurfaceOwner::Popover) }
+    pub fn visible_part(&self, index: usize) -> Rect {
+        let Some(r) = self.0.get(index) else { return Rect::ZERO };
+        if r.rect.is_empty() { return Rect::ZERO; }
+        let rect = match r.scroll_id.and_then(|sid| self.6.iter().rev().find(|(id, _, _)| *id == sid)) {
+            Some((_, vp, _)) => r.rect.intersect(*vp),
+            None => r.rect,
+        };
+        self.9.iter().filter(|&&(b, _)| b.contains(index)).fold(rect, |acc, &(b, off)| b.apply_visible(acc, off))
+    }
+    pub fn surface_bounds(&self, id: SurfaceId) -> Option<Rect> {
+        let mut union = Rect::ZERO;
+        for (i, r) in self.0.iter().enumerate() {
+            if r.surface != Some(id) || r.rect.is_empty() { continue; }
+            let rect = self.visible_part(i);
+            if !rect.is_empty() { union = if union.is_empty() { rect } else { union.union(rect) }; }
+        }
+        (!union.is_empty()).then_some(union)
+    }
+    pub fn has_active_popup(&self, ignored_popups: &[SurfaceId]) -> bool {
+        self.1.iter().any(|s| s.preset.is_popup() && !ignored_popups.contains(&s.id))
+    }
+    pub fn has_blocking_popup(&self, ignored_popups: &[SurfaceId]) -> bool {
+        self.1.iter().any(|s| s.preset.is_popup() && s.preset.blocks_canvas(HitPointerKind::Mouse) && !ignored_popups.contains(&s.id))
+    }
+    pub fn decide_popups(&self, press: SurfacePress, ignored_popups: &[SurfaceId]) -> contact_gestures::PopupDecision {
+        contact_gestures::decide_popups(&self.1, press, ignored_popups)
+    }
     pub fn corner_curve(&self) -> CornerCurve { self.5 }
     pub fn scroll_viewports(&self) -> &[(ScrollId, Rect, [f32; 2])] { &self.6 }
     pub fn preferences_open(&self) -> bool { self.7 }
     pub fn edge_candidate(&self) -> Option<&PresentedEdgeCandidate> { self.8.as_deref() }
-    pub fn content_dismissal(&self) -> Option<&PresentedContentDismissal> { self.9.as_deref() }
-    pub fn popup_trigger_at(&self, point: [f32; 2]) -> bool { self.2.iter().any(|r| r.contains(point)) }
     pub fn pen_surface_at(&self, point: [f32; 2]) -> bool { self.3.iter().any(|r| r.contains(point)) }
     pub fn menu(&self) -> Option<&PresentedMenu> { self.4.as_ref() }
     pub fn sample_transforms(&self, transforms: &TransformTree) -> Arc<[(TransformId, [f32; 2])]> {
-        if self.10.is_empty() {
-            return Arc::from([]);
+        if self.9.is_empty() {
+            return Arc::default();
         }
-        let mut out: Vec<(TransformId, [f32; 2])> = Vec::with_capacity(self.10.len());
-        for (band, default_off) in self.10.iter() {
+        let mut out: Vec<(TransformId, [f32; 2])> = Vec::with_capacity(self.9.len());
+        for (band, default_off) in self.9.iter() {
             if band.transform == TransformId::ROOT || out.iter().any(|(id, _)| *id == band.transform) {
                 continue;
             }
@@ -1516,7 +1673,7 @@ impl HitTestRegions {
         scrolls: &[(ScrollId, Rect, [f32; 2])],
         transforms: &[(TransformId, [f32; 2])],
     ) -> bool {
-        let Some(local) = unapply_transform_bands(point, index, &self.10, |&(b, _)| b, |&(b, def)| {
+        let Some(local) = unapply_transform_bands(point, index, &self.9, |&(b, _)| b, |&(b, def)| {
             transforms.iter().rev().find_map(|&(id, v)| (id == b.transform).then_some(v)).unwrap_or(def)
         }) else { return false; };
         if let Some(sid) = r.scroll_id {
@@ -1537,17 +1694,24 @@ impl HitTestRegions {
             (r.pointer_filter.matches_touch(is_touch) && self.region_contains(i, r, point, &[], &[])).then_some(r)
         })
     }
-    pub fn opaque_hit_sampled(
-        &self,
-        point: [f32; 2],
-        is_touch: bool,
-        scrolls: &[(ScrollId, Rect, [f32; 2])],
-        transforms: &[(TransformId, [f32; 2])],
-    ) -> Option<&HitRegion> {
-        self.0.iter().enumerate().rev().find_map(|(i, r)| {
-            (r.opaque && r.pointer_filter.matches_touch(is_touch) && self.region_contains(i, r, point, scrolls, transforms))
-                .then_some(r)
-        })
+    pub fn opaque_hit_sampled_for(&self, point: [f32; 2], kind: HitPointerKind, scrolls: &[(ScrollId, Rect, [f32; 2])], transforms: &[(TransformId, [f32; 2])]) -> Option<&HitRegion> {
+        let mut winner = HitWinner::default();
+        for (i, r) in self.0.iter().enumerate().rev() {
+            if !r.opaque || !r.pointer_filter.matches_kind(kind) || !self.region_contains(i, r, point, scrolls, transforms) {
+                continue;
+            }
+            if let Some(hit) = winner.visit(r.priority, r, Some) {
+                return Some(hit);
+            }
+        }
+        let (blocked, hit) = winner.finish(Some);
+        hit.or(blocked)
+    }
+    pub fn opaque_hit_sampled(&self, point: [f32; 2], is_touch: bool, scrolls: &[(ScrollId, Rect, [f32; 2])], transforms: &[(TransformId, [f32; 2])]) -> Option<&HitRegion> {
+        self.opaque_hit_sampled_for(point, if is_touch { HitPointerKind::Touch } else { HitPointerKind::Mouse }, scrolls, transforms)
+    }
+    pub fn opaque_hit_for(&self, point: [f32; 2], kind: HitPointerKind) -> Option<&HitRegion> {
+        self.opaque_hit_sampled_for(point, kind, &[], &[])
     }
     pub fn opaque_hit_scrolled(&self, point: [f32; 2], is_touch: bool, scrolls: &[(ScrollId, Rect, [f32; 2])]) -> Option<&HitRegion> {
         self.opaque_hit_sampled(point, is_touch, scrolls, &[])

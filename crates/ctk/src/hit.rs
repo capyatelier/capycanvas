@@ -1,8 +1,8 @@
 use crate::motion::DirectScrollTarget;
 use ctk_scene::{
-    CornerCurve, CursorIcon, HitMask, HitPointerFilter, HitRegionBuilder, HitTestRegions, NodeId, Radii, Rect, ScrollId, ScrollOffset,
-    ShapeKind, TransformClipBand, TransformId, TransformTree, apply_transform_bands,
-    unapply_transform_bands,
+    CornerCurve, CursorIcon, HitMask, HitPointerFilter, HitPointerKind, HitPriority, HitRegionBuilder, HitTestRegions,
+    HitWinner, NodeId, Radii, Rect, ScrollId, ScrollOffset, ShapeKind, SteerTarget, SurfaceId, TransformClipBand,
+    TransformId, TransformTree, apply_transform_bands, unapply_transform_bands,
 };
 
 use crate::widget::scrollbar::{ScrollAreaKey, ScrollBinding};
@@ -132,6 +132,35 @@ impl ScrollViewportMark {
     pub(crate) const fn is_overflowing(self) -> bool { matches!(self, Self::Overflowing) }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct SurfaceSlot(pub u32);
+
+impl SurfaceSlot {
+    const POPUP_BIT: u32 = 0x8000_0000;
+    pub(crate) const fn popup(index: usize) -> Self { Self(Self::POPUP_BIT | (index as u32)) }
+    pub(crate) const fn popup_index(self) -> Option<usize> {
+        if self.0 & Self::POPUP_BIT != 0 { Some((self.0 & !Self::POPUP_BIT) as usize) } else { None }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum SurfaceShape { Rect(Rect), Shaped { rect: Rect, shape: ShapeKind, radii: Radii }, Masked { rect: Rect, mask: HitMask } }
+
+impl SurfaceShape {
+    pub fn rect(&self) -> Rect { match self { Self::Rect(r) | Self::Shaped { rect: r, .. } | Self::Masked { rect: r, .. } => *r } }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PressHitKind { Control, Blocker, Canvas }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum HitSteer { Steer(SteerTarget), Trigger(crate::PopupTrigger) }
+
+impl HitSteer {
+    pub(crate) fn steer(self) -> Option<SteerTarget> { match self { Self::Steer(st) => Some(st), Self::Trigger(_) => None } }
+    pub(crate) fn trigger(self) -> Option<crate::PopupTrigger> { match self { Self::Trigger(t) => Some(t), Self::Steer(_) => None } }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct HitEntry<T> {
     pub(crate) parent: Option<usize>,
@@ -147,15 +176,19 @@ pub(crate) struct HitEntry<T> {
     pub(crate) scroll_id: Option<ScrollId>,
     pub(crate) scroll_viewport: ScrollViewportMark,
     pub(crate) targeting: HitTargeting,
+    pub(crate) surface: Option<SurfaceSlot>,
+    pub(crate) steer: Option<HitSteer>,
     pub(crate) target: T,
 }
 
 #[derive(Clone, Debug)]
-pub struct HitRegistry<T> {
+pub struct HitRegistry<T, S = SurfaceSlot> {
     regions: HitRegionBuilder,
     cursors: Vec<crate::HoverCursors>,
     scroll_viewports: Vec<ScrollViewportMark>,
     targeting: Vec<HitTargeting>,
+    surfaces: Vec<Option<S>>,
+    steers: Vec<Option<HitSteer>>,
     targets: Vec<T>,
     parents: Vec<Option<usize>>,
     transform_bands: Vec<TransformClipBand>,
@@ -163,24 +196,41 @@ pub struct HitRegistry<T> {
     transform_offsets: Vec<(TransformId, [f32; 2])>,
     pub(crate) active_parent: Option<usize>,
     pub(crate) active_bounds: Option<(usize, Rect)>,
+    pub(crate) active_surface: Option<S>,
+    pub(crate) active_steer: Option<HitSteer>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum HitTargeting { Any, Mouse, Never, BlockContent }
+pub(crate) enum HitTargeting { Any, Mouse, Never, BlockContent, SurfaceBody, Connector }
 
 impl HitTargeting {
     fn targets(self, mouse: bool) -> bool {
-        match self { Self::Any => true, Self::Mouse => mouse, Self::Never | Self::BlockContent => false }
+        match self {
+            Self::Any | Self::SurfaceBody | Self::Connector => true,
+            Self::Mouse => mouse,
+            Self::Never | Self::BlockContent => false,
+        }
+    }
+
+    const fn priority(self) -> HitPriority {
+        match self {
+            Self::Any | Self::Mouse => HitPriority::Control,
+            Self::SurfaceBody => HitPriority::SurfaceBody,
+            Self::Connector => HitPriority::Connector,
+            Self::BlockContent | Self::Never => HitPriority::Blocker,
+        }
     }
 }
 
-impl<T> HitRegistry<T> {
+impl<T, S: Copy> HitRegistry<T, S> {
     pub(crate) fn new(curve: CornerCurve) -> Self {
         Self {
             regions: HitRegionBuilder::new(curve),
             cursors: Vec::new(),
             scroll_viewports: Vec::new(),
             targeting: Vec::new(),
+            surfaces: Vec::new(),
+            steers: Vec::new(),
             targets: Vec::new(),
             parents: Vec::new(),
             transform_bands: Vec::new(),
@@ -188,6 +238,8 @@ impl<T> HitRegistry<T> {
             transform_offsets: Vec::new(),
             active_parent: None,
             active_bounds: None,
+            active_surface: None,
+            active_steer: None,
         }
     }
 
@@ -200,6 +252,8 @@ impl<T> HitRegistry<T> {
         self.cursors.clear();
         self.scroll_viewports.clear();
         self.targeting.clear();
+        self.surfaces.clear();
+        self.steers.clear();
         self.targets.clear();
         self.parents.clear();
         self.transform_bands.clear();
@@ -207,6 +261,8 @@ impl<T> HitRegistry<T> {
         self.transform_offsets.clear();
         self.active_parent = None;
         self.active_bounds = None;
+        self.active_surface = None;
+        self.active_steer = None;
     }
 
     pub(crate) fn index_of(&self, node: NodeId) -> Option<usize> { self.regions.index_of(node) }
@@ -224,6 +280,8 @@ impl<T> HitRegistry<T> {
         self.cursors.truncate(len);
         self.scroll_viewports.truncate(len);
         self.targeting.truncate(len);
+        self.surfaces.truncate(len);
+        self.steers.truncate(len);
         self.targets.truncate(len);
         self.parents.truncate(len);
     }
@@ -245,6 +303,10 @@ impl<T> HitRegistry<T> {
 
     fn index_has_band(&self, index: usize) -> bool {
         self.transform_bands.iter().any(|band| band.contains(index))
+    }
+
+    fn index_has_layout_band(&self, index: usize) -> bool {
+        self.transform_bands.iter().any(|band| !band.point_only && band.contains(index))
     }
 
     fn unapply_bands(&self, index: usize, point: [f32; 2]) -> Option<[f32; 2]> {
@@ -270,17 +332,22 @@ impl<T> HitRegistry<T> {
         }
         let len = self.targets.len();
         let mut covered = vec![false; len];
-        for band in &self.transform_bands {
-            let lo = band.start.min(len);
-            let hi = band.end.min(len);
-            for slot in &mut covered[lo..hi] {
-                *slot = true;
+        for band in &mut self.transform_bands {
+            if !band.point_only {
+                let lo = band.start.min(len);
+                let hi = band.end.min(len);
+                for slot in &mut covered[lo..hi] {
+                    *slot = true;
+                }
             }
-            if band.transform != TransformId::ROOT
-                && !self.transform_offsets.iter().any(|&(tx, _)| tx == band.transform)
-            {
-                let off = transforms.get(band.transform).map_or([0.0, 0.0], |node| node.translation);
-                self.transform_offsets.push((band.transform, off));
+            if band.transform != TransformId::ROOT {
+                if let Some(node) = transforms.get(band.transform) {
+                    band.scale = node.scale;
+                }
+                if !self.transform_offsets.iter().any(|&(tx, _)| tx == band.transform) {
+                    let off = transforms.get(band.transform).map_or([0.0, 0.0], |node| node.translation);
+                    self.transform_offsets.push((band.transform, off));
+                }
             }
         }
         for (index, is_covered) in covered.into_iter().enumerate() {
@@ -390,6 +457,7 @@ impl<T> HitRegistry<T> {
 
     pub fn push_window_drag(&mut self, rect: Rect, target: T) -> NodeId {
         let id = self.push(rect, true, None, target);
+        self.mark_last(HitTargeting::SurfaceBody);
         self.regions.set_window_part(id, ctk_scene::WindowPart::Caption);
         id
     }
@@ -446,24 +514,31 @@ impl<T> HitRegistry<T> {
             && rect.y >= parent.y - 0.5 && rect.x + rect.width <= parent.x + parent.width + 0.5 && rect.y + rect.height <= parent.y + parent.height + 0.5),
             "a child hit {rect:?} lies outside its parent {:?}", self.active_bounds);
         self.targeting.push(HitTargeting::Any);
+        self.surfaces.push(self.active_surface);
+        self.steers.push(self.active_steer);
         self.parents.push(self.active_parent);
         self.targets.push(target);
         id
     }
+}
 
+impl<T> HitRegistry<T, SurfaceSlot> {
     pub(crate) fn drain_entries(&mut self) -> Vec<HitEntry<T>> {
         let regions = self.regions.drain();
         let cursors = std::mem::take(&mut self.cursors);
         let scroll_viewports = std::mem::take(&mut self.scroll_viewports);
         let targeting = std::mem::take(&mut self.targeting);
+        let surfaces = std::mem::take(&mut self.surfaces);
+        let steers = std::mem::take(&mut self.steers);
         let targets = std::mem::take(&mut self.targets);
         let parents = std::mem::take(&mut self.parents);
         regions
             .into_iter()
             .zip(cursors)
             .zip(scroll_viewports.into_iter().zip(targeting))
-            .zip(targets).zip(parents)
-            .map(|((((r, cursor), (scroll_viewport, targeting)), target), parent)| HitEntry {
+            .zip(surfaces.into_iter().zip(steers))
+            .zip(targets.into_iter().zip(parents))
+            .map(|((((r, cursor), (scroll_viewport, targeting)), (surface, steer)), (target, parent))| HitEntry {
                 parent,
                 rect: r.rect,
                 shape: r.shape,
@@ -477,37 +552,106 @@ impl<T> HitRegistry<T> {
                 scroll_id: r.scroll_id,
                 scroll_viewport,
                 targeting,
+                surface,
+                steer,
                 target,
             })
             .collect()
     }
+}
 
-    fn hit_test(&self, point: [f32; 2]) -> Option<(NodeId, &T, Rect, crate::HoverCursors)> {
-        self.hit_test_with(point, |id, rect, cursor, t| Some((id, t, *rect, cursor)))
+impl<T, S: Copy> HitRegistry<T, S> {
+    fn pointer_kind(source: Option<crate::PointerSource>) -> HitPointerKind {
+        source.map_or(HitPointerKind::Mouse, crate::PointerSource::pointer_kind)
     }
 
-    fn hit_test_with<'a, R>(
-        &'a self,
+    fn hit_test(&self, point: [f32; 2]) -> Option<(NodeId, &T, Rect, crate::HoverCursors)> {
+        let (index, rect, cursor, _) = self.resolve_entry(point, &[], None)?;
+        let id = self.regions.iter().as_slice()[index].id;
+        Some((id, &self.targets[index], rect, cursor))
+    }
+
+    fn walk_hits<R>(
+        &self,
         point: [f32; 2],
-        mut f: impl FnMut(NodeId, &'a Rect, crate::HoverCursors, &'a T) -> Option<R>,
-    ) -> Option<R> {
+        scrolls: &[ScrollHitOffset],
+        source: Option<crate::PointerSource>,
+        mut visit: impl FnMut(usize, Rect, crate::HoverCursors, f32) -> Option<R>,
+    ) -> (bool, Option<R>) {
+        let pointer_kind = Self::pointer_kind(source);
+        let mouse = pointer_kind == HitPointerKind::Mouse;
         let curve = self.corner_curve();
-        self.regions
+        let has_bands = !self.transform_bands.is_empty();
+        let mut winner = HitWinner::default();
+        for (index, ((r, &cursor), (&vp, &targeting))) in self
+            .regions
             .iter()
-            .zip(self.cursors.iter())
-            .zip(self.targets.iter().zip(&self.targeting))
+            .zip(&self.cursors)
+            .zip(self.scroll_viewports.iter().zip(&self.targeting))
             .enumerate()
             .rev()
-            .find_map(|(index, ((r, &cursor), (t, targeting)))| {
-                if !targeting.targets(true) { return None; }
-                let hit = if !self.transform_bands.is_empty() && self.index_has_band(index) {
-                    self.unapply_bands(index, point)
-                        .is_some_and(|local| r.contains_at(self.base_rect_at(index).unwrap_or(r.rect), local, curve))
-                } else {
-                    r.contains(point, curve)
-                };
-                hit.then(|| f(r.id, &r.rect, cursor, t))?
-            })
+        {
+            if targeting == HitTargeting::Never
+                || (targeting == HitTargeting::Mouse && !mouse)
+                || !r.pointer_filter.matches_kind(pointer_kind)
+            {
+                continue;
+            }
+            let has_any_band = has_bands && self.index_has_band(index);
+            let Some(local) = (if has_any_band {
+                self.unapply_bands(index, point)
+            } else {
+                Some(point)
+            }) else {
+                continue;
+            };
+            let banded = has_any_band && self.index_has_layout_band(index);
+            let base_rect = if banded { self.base_rect_at(index).unwrap_or(r.rect) } else { r.rect };
+            let offset = r.scroll_id.filter(|_| !vp.is_viewport()).map(|sid| {
+                scrolls
+                    .iter()
+                    .find(|s| s.scroll_id == sid)
+                    .map(|off| (off.viewport_rect, Some(off)))
+                    .or_else(|| {
+                        self.scroll_viewports()
+                            .find(|(id, ..)| *id == sid)
+                            .map(|(_, viewport, _)| (viewport, None))
+                    })
+            });
+            let (local_rect, viewport_clip, delta_y) = match offset.flatten() {
+                Some((viewport, _)) if !viewport.contains(local) => continue,
+                Some((viewport, Some(off))) => (off.shift(base_rect), Some(viewport), off.delta_y),
+                Some((viewport, None)) => (base_rect, Some(viewport), 0.0),
+                None => (base_rect, None, 0.0),
+            };
+            if !r.contains_at(local_rect, local, curve) {
+                continue;
+            }
+            let rect = if banded && targeting != HitTargeting::BlockContent {
+                let clipped = viewport_clip.map_or(local_rect, |vp_rect| local_rect.intersect(vp_rect));
+                apply_transform_bands(clipped, index, &self.transform_bands, |tx| self.band_offset(tx))
+            } else {
+                local_rect
+            };
+            if let Some(res) = winner.visit(
+                targeting.priority(),
+                (index, rect, cursor, delta_y),
+                |(i, r, c, dy)| visit(i, r, c, dy),
+            ) {
+                return (winner.has_blocker(), Some(res));
+            }
+        }
+        let (blocked, hit) = winner.finish(|(i, r, c, dy)| visit(i, r, c, dy));
+        (blocked.is_some(), hit)
+    }
+
+    fn resolve_entry(
+        &self,
+        point: [f32; 2],
+        scrolls: &[ScrollHitOffset],
+        source: Option<crate::PointerSource>,
+    ) -> Option<(usize, Rect, crate::HoverCursors, f32)> {
+        self.walk_hits(point, scrolls, source, |i, r, c, dy| Some((i, r, c, dy))).1
     }
 
     fn hit_test_scrolled_with<'a, R>(
@@ -517,39 +661,10 @@ impl<T> HitRegistry<T> {
         source: Option<crate::PointerSource>,
         mut map: impl FnMut(NodeId, &'a T, Rect, crate::HoverCursors, f32) -> Option<R>,
     ) -> Option<R> {
-        let mouse = source.is_none_or(|source| matches!(source, crate::PointerSource::Mouse { .. }));
-        let is_touch = source.is_some_and(crate::PointerSource::is_touch);
-        let curve = self.corner_curve();
-        let has_bands = !self.transform_bands.is_empty();
-        self.regions
-            .iter()
-            .zip(self.cursors.iter())
-            .zip(self.scroll_viewports.iter().zip(&self.targeting))
-            .zip(self.targets.iter())
-            .enumerate()
-            .rev()
-            .find_map(|(index, (((r, &cursor), (&vp, &targeting)), t))| {
-                if !targeting.targets(mouse) || !r.pointer_filter.matches_touch(is_touch) { return None; }
-                let banded = has_bands && self.index_has_band(index);
-                let local = if banded { self.unapply_bands(index, point)? } else { point };
-                let base_rect = if banded { self.base_rect_at(index).unwrap_or(r.rect) } else { r.rect };
-                let offset = r.scroll_id.filter(|_| !vp.is_viewport()).map(|sid| scrolls.iter().find(|s| s.scroll_id == sid).map(|off| (off.viewport_rect, Some(off)))
-                    .or_else(|| self.scroll_viewports().find(|(id, ..)| *id == sid).map(|(_, viewport, _)| (viewport, None))));
-                let (local_rect, viewport_clip, delta_y) = match offset.flatten() {
-                    Some((viewport, _)) if !viewport.contains(local) => return None,
-                    Some((viewport, Some(off))) => (off.shift(base_rect), Some(viewport), off.delta_y),
-                    Some((viewport, None)) => (base_rect, Some(viewport), 0.0),
-                    None => (base_rect, None, 0.0),
-                };
-                if !r.contains_at(local_rect, local, curve) { return None; }
-                let rect = if banded {
-                    let clipped = viewport_clip.map_or(local_rect, |vp_rect| local_rect.intersect(vp_rect));
-                    apply_transform_bands(clipped, index, &self.transform_bands, |tx| self.band_offset(tx))
-                } else {
-                    local_rect
-                };
-                map(r.id, t, rect, cursor, delta_y)
-            })
+        self.walk_hits(point, scrolls, source, |index, rect, cursor, delta_y| {
+            let id = self.regions.iter().as_slice()[index].id;
+            map(id, &self.targets[index], rect, cursor, delta_y)
+        }).1
     }
 
     fn scroll_viewports_with_bands<'a>(&'a self, bands: &'a [TransformClipBand]) -> impl Iterator<Item = (ScrollId, Rect, &'a T)> + 'a {
@@ -557,8 +672,10 @@ impl<T> HitRegistry<T> {
             let scroll_id = viewport.is_viewport().then_some(rect.scroll_id?)?;
             let mut vp = self.base_rect_at(index).unwrap_or(rect.rect);
             for band in bands {
-                if band.transform == TransformId::ROOT && band.contains(index) {
-                    vp = vp.intersect(band.clip);
+                if !band.point_only && band.transform == TransformId::ROOT && band.contains(index)
+                    && let Some(clip) = band.clip
+                {
+                    vp = vp.intersect(clip);
                 }
             }
             Some((scroll_id, vp, target))
@@ -578,7 +695,7 @@ impl<T> HitRegistry<T> {
             .filter(|(_, (_, targeting))| targeting.targets(true)).map(|(r, (t, _))| (&r.rect, r.scroll_id, t))
     }
 
-    fn to_hit_test_regions(&self) -> HitTestRegions {
+    fn to_hit_test_regions(&self, surface_of: impl Fn(S) -> SurfaceId) -> HitTestRegions {
         let viewports: Vec<_> = self.scroll_viewports().map(|(id, rect, _)| (id, rect, [0.0; 2])).collect();
         let mut index_map = Vec::with_capacity(self.targets.len() + 1);
         let mut regions = Vec::with_capacity(self.targets.len());
@@ -590,12 +707,19 @@ impl<T> HitRegistry<T> {
         {
             index_map.push(regions.len());
             if targeting == HitTargeting::Never { continue; }
-            let mut region = *r;
+            let mut region = r.clone();
             if let Some(base) = self.base_rect_at(idx) {
                 region.rect = base;
             }
-            if targeting == HitTargeting::Mouse { region.pointer_filter = HitPointerFilter::NonTouch; }
+            if targeting == HitTargeting::Mouse { region.pointer_filter = HitPointerFilter::MouseOnly; }
+            region.priority = targeting.priority();
             if vp.is_viewport() { region.scroll_id = None; }
+            region.surface = self.surfaces[idx].map(&surface_of);
+            match self.steers[idx] {
+                Some(HitSteer::Steer(st)) => region.steer = Some(st.key),
+                Some(HitSteer::Trigger(_)) => region.menu_trigger = true,
+                None => {}
+            }
             regions.push(region);
         }
         index_map.push(regions.len());
@@ -603,7 +727,7 @@ impl<T> HitRegistry<T> {
             let start = index_map[band.start.min(self.targets.len())];
             let end = index_map[band.end.min(self.targets.len())];
             (start < end).then(|| (
-                TransformClipBand { start, end, transform: band.transform, clip: band.clip },
+                TransformClipBand { start, end, ..*band },
                 self.band_offset(band.transform),
             ))
         }).collect();
@@ -622,7 +746,7 @@ pub struct RoutedHit<T, O> {
 
 #[derive(Clone, Debug)]
 pub struct OwnedHits<T, O> {
-    inner: HitRegistry<RoutedHit<T, O>>,
+    inner: HitRegistry<RoutedHit<T, O>, SurfaceId>,
 }
 
 impl<T, O> OwnedHits<T, O> {
@@ -747,6 +871,11 @@ impl<T, O> OwnedHits<T, O> {
         self.inner.push_scroll_viewport(rect, scroll_id, RoutedHit { owner, target })
     }
 
+    pub fn set_pointer_filter(&mut self, id: NodeId, filter: HitPointerFilter) {
+        self.inner.set_pointer_filter(id, filter);
+    }
+
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn splice_entries(
         &mut self,
         entries: &[HitEntry<T>],
@@ -755,11 +884,20 @@ impl<T, O> OwnedHits<T, O> {
         offset: [f32; 2],
         scroll_offset: ScrollOffset,
         mut fallback_owner: impl FnMut(&T) -> O,
+        bind_surface: impl Fn(SurfaceSlot) -> Option<SurfaceId>,
     ) where
         T: Clone,
         O: Clone,
     {
         let [dx, dy] = offset;
+        let mut slot_cache: [Option<(SurfaceSlot, Option<SurfaceId>)>; 4] = [None; 4];
+        let mut slot_count = 0usize;
+        let mut resolve_slot = |slot: SurfaceSlot| -> Option<SurfaceId> {
+            if let Some(&(_, id)) = slot_cache[..slot_count].iter().flatten().find(|&&(c, _)| c == slot) { return id; }
+            let id = bind_surface(slot);
+            if slot_count < slot_cache.len() { slot_cache[slot_count] = Some((slot, id)); slot_count += 1; }
+            id
+        };
         for (idx, entry) in entries.iter().enumerate() {
             let rect = entry.rect.translate(dx, dy);
             let scroll_id = entry.scroll_id.map(|s| scroll_offset.rebase(s));
@@ -779,7 +917,9 @@ impl<T, O> OwnedHits<T, O> {
             let index = self.inner.len() - 1;
             self.inner.parents[index] = entry.parent.map(&parent_index);
             self.inner.targeting[index] = entry.targeting;
-            if let Some(mask) = entry.mask { self.inner.regions.set_mask(id, mask); }
+            self.inner.surfaces[index] = entry.surface.and_then(&mut resolve_slot);
+            self.inner.steers[index] = entry.steer;
+            if let Some(mask) = entry.mask.clone() { self.inner.regions.set_mask(id, mask); }
             if let Some(part) = entry.window_part { self.inner.regions.set_window_part(id, part); }
             if entry.pointer_filter != HitPointerFilter::All {
                 self.inner.regions.set_pointer_filter(id, entry.pointer_filter);
@@ -795,6 +935,25 @@ impl<T, O> OwnedHits<T, O> {
         self.inner.mark_last(HitTargeting::BlockContent);
     }
 
+    pub fn resolve_press<'a>(&'a self, point: [f32; 2], scrolls: &'a [ScrollHitOffset], source: Option<crate::PointerSource>) -> ResolvedPress<'a, T, O> {
+        self.resolve_press_excluding(point, scrolls, source, |_| false)
+    }
+
+    pub fn resolve_press_excluding<'a>(
+        &'a self, point: [f32; 2], scrolls: &'a [ScrollHitOffset], source: Option<crate::PointerSource>, mut exclude: impl FnMut(&RoutedHit<T, O>) -> bool,
+    ) -> ResolvedPress<'a, T, O> {
+        let (blocked, entry) = self.inner.walk_hits(point, scrolls, source, |i, r, c, dy| (!exclude(&self.inner.targets[i])).then_some((i, r, c, dy)));
+        let (kind, index, rect, cursor, surface, steer) = match entry {
+            Some((i, rect, cursor, _)) => (PressHitKind::Control, Some(i), rect, Some(cursor.for_source(source)), self.inner.surfaces[i], self.inner.steers[i]),
+            None => (if blocked { PressHitKind::Blocker } else { PressHitKind::Canvas }, None, Rect::ZERO, None, None, None),
+        };
+        ResolvedPress { hits: self, scrolls, surfaces: &[], allow_surface_dismiss: true, popup_state: ctk_scene::PopupPressState::NONE, kind, index, rect, cursor, surface, steer }
+    }
+
+    pub fn surface_of(&self, target: &T) -> Option<SurfaceId> where T: PartialEq {
+        self.inner.targets.iter().zip(&self.inner.surfaces).rev().find_map(|(hit, &s)| (&hit.target == target).then_some(s).flatten())
+    }
+
     pub fn hit_path<'a>(&'a self, point: [f32; 2], scrolls: &'a [ScrollHitOffset]) -> impl Iterator<Item = (&'a RoutedHit<T, O>, Rect)> + 'a {
         self.hit_path_for(point, scrolls, None)
     }
@@ -804,15 +963,18 @@ impl<T, O> OwnedHits<T, O> {
         self.hit_path_entries_for(point, scrolls, source).map(|(_, hit, rect, _, _)| (hit, rect))
     }
 
-    pub(crate) fn hit_path_entries_for<'a>(&'a self, point: [f32; 2], scrolls: &'a [ScrollHitOffset], source: Option<crate::PointerSource>)
-        -> impl Iterator<Item = (usize, &'a RoutedHit<T, O>, Rect, Option<ScrollId>, ScrollViewportMark)> + 'a {
-        let mut next = self.inner.hit_test_scrolled_with(point, scrolls, source, |id, _, rect, _, _| Some((self.inner.regions.index_of(id)?, rect)));
+    fn path_entries_from<'a>(
+        &'a self,
+        start: Option<(usize, Rect)>,
+        scrolls: &'a [ScrollHitOffset],
+    ) -> impl Iterator<Item = (usize, &'a RoutedHit<T, O>, Rect, Option<ScrollId>, ScrollViewportMark)> + 'a {
+        let mut next = start;
         std::iter::from_fn(move || {
             let (index, rect) = next.take()?;
-            let region = self.inner.regions.iter().as_slice()[index];
+            let region = &self.inner.regions.iter().as_slice()[index];
             let vp = self.inner.scroll_viewports[index];
             if let Some(parent_index) = self.inner.parents[index] {
-                let parent_region = self.inner.regions.iter().as_slice()[parent_index];
+                let parent_region = &self.inner.regions.iter().as_slice()[parent_index];
                 let bounds = parent_region.scroll_id
                     .filter(|_| !self.inner.scroll_viewports[parent_index].is_viewport())
                     .and_then(|id| scrolls.iter().find(|offset| offset.scroll_id == id))
@@ -821,6 +983,12 @@ impl<T, O> OwnedHits<T, O> {
             }
             Some((index, &self.inner.targets[index], rect, region.scroll_id, vp))
         })
+    }
+
+    pub(crate) fn hit_path_entries_for<'a>(&'a self, point: [f32; 2], scrolls: &'a [ScrollHitOffset], source: Option<crate::PointerSource>)
+        -> impl Iterator<Item = (usize, &'a RoutedHit<T, O>, Rect, Option<ScrollId>, ScrollViewportMark)> + 'a {
+        let entry = self.inner.resolve_entry(point, scrolls, source);
+        self.path_entries_from(entry.map(|(index, rect, _, _)| (index, rect)), scrolls)
     }
 
     pub(crate) fn has_overflowing_viewport_for(&self, scroll_id: ScrollId) -> bool {
@@ -897,7 +1065,13 @@ impl<T, O> OwnedHits<T, O> {
         point: [f32; 2],
         mut f: impl FnMut(&'a Rect, &'a O, &'a T) -> Option<R>,
     ) -> Option<R> {
-        self.inner.hit_test_with(point, |_, rect, _, r| f(rect, &r.owner, &r.target))
+        let regions = self.inner.regions.iter().as_slice();
+        self.inner
+            .walk_hits(point, &[], None, |index, _, _, _| {
+                let hit = &self.inner.targets[index];
+                f(&regions[index].rect, &hit.owner, &hit.target)
+            })
+            .1
     }
 
     pub fn hit_test_scrolled_with<'a, R>(
@@ -971,7 +1145,7 @@ impl<T, O> OwnedHits<T, O> {
         let mut best: Option<(f32, Rect, Option<HitMask>)> = None;
         for (index, (region, (hit, targeting))) in self.inner.regions.iter().zip(self.inner.targets.iter().zip(&self.inner.targeting)).enumerate() {
             if !targeting.targets(true) || &hit.owner != owner || &hit.target != target { continue; }
-            let banded = !self.inner.transform_bands.is_empty() && self.inner.index_has_band(index);
+            let banded = !self.inner.transform_bands.is_empty() && self.inner.index_has_layout_band(index);
             let base = if banded { self.inner.base_rect_at(index).unwrap_or(region.rect) } else { region.rect };
             let scrolled = match region.scroll_id.and_then(|id| scrolls.iter().find(|s| s.scroll_id == id)) {
                 Some(offset) => offset.shift(base).intersect(offset.viewport_rect),
@@ -983,9 +1157,9 @@ impl<T, O> OwnedHits<T, O> {
                 scrolled
             };
             if rect.is_empty() { continue; }
-            if rect == prev { return Some((rect, region.mask)); }
+            if rect == prev { return Some((rect, region.mask.clone())); }
             let dist = (rect.x - prev.x).hypot(rect.y - prev.y);
-            if best.is_none_or(|(d, _, _)| dist < d) { best = Some((dist, rect, region.mask)); }
+            if best.as_ref().is_none_or(|(d, _, _)| dist < *d) { best = Some((dist, rect, region.mask.clone())); }
         }
         best.map(|(_, rect, mask)| (rect, mask))
     }
@@ -1001,15 +1175,25 @@ impl<T, O> OwnedHits<T, O> {
     fn find_placed(&self, scrolls: &[ScrollHitOffset], pred: impl Fn(&T) -> bool, within: impl Fn(Rect, Rect) -> Rect) -> Option<Rect> {
         self.inner.regions.iter().zip(self.inner.targets.iter().zip(&self.inner.targeting)).enumerate().find_map(|(index, (region, (hit, targeting)))| {
             if !targeting.targets(true) || !pred(&hit.target) { return None; }
-            let base = self.inner.base_rect_at(index).unwrap_or(region.rect);
+            let banded = !self.inner.transform_bands.is_empty() && self.inner.index_has_layout_band(index);
+            let base = if banded { self.inner.base_rect_at(index).unwrap_or(region.rect) } else { region.rect };
             let scrolled = match region.scroll_id.and_then(|id| scrolls.iter().find(|s| s.scroll_id == id)) {
                 Some(offset) => within(offset.shift(base), offset.viewport_rect),
                 None => base,
             };
-            let rect = self.inner.transform_bands.iter().filter(|band| band.contains(index)).fold(scrolled, |rect, band| {
-                let [x, y] = self.inner.band_offset(band.transform);
-                within(rect.translate(x, y), band.clip)
-            });
+            let rect = if banded {
+                self.inner.transform_bands.iter().filter(|band| !band.point_only && band.contains(index)).fold(scrolled, |rect, band| {
+                    let [x, y] = self.inner.band_offset(band.transform);
+                    let [sx, sy] = band.scale;
+                    let moved = Rect::new(rect.x * sx + x, rect.y * sy + y, rect.width * sx, rect.height * sy);
+                    match band.clip {
+                        Some(clip) => within(moved, clip),
+                        None => moved,
+                    }
+                })
+            } else {
+                scrolled
+            };
             (!rect.is_empty()).then_some(rect)
         })
     }
@@ -1023,7 +1207,7 @@ impl<T, O> OwnedHits<T, O> {
     }
 
     pub fn to_hit_test_regions(&self) -> HitTestRegions {
-        self.inner.to_hit_test_regions()
+        self.inner.to_hit_test_regions(|id| id)
     }
 
     pub fn stamp_finger_allowed(
@@ -1045,5 +1229,37 @@ impl<T, O> OwnedHits<T, O> {
         ) {
             region.allow_finger = targeting.targets(false) && allow(&hit.target);
         }
+    }
+}
+
+pub struct ResolvedPress<'a, T, O> {
+    hits: &'a OwnedHits<T, O>, scrolls: &'a [ScrollHitOffset], surfaces: &'a [ctk_scene::SurfaceEntry],
+    allow_surface_dismiss: bool, popup_state: ctk_scene::PopupPressState, kind: PressHitKind,
+    index: Option<usize>, rect: Rect, cursor: Option<CursorIcon>, surface: Option<SurfaceId>, steer: Option<HitSteer>,
+}
+
+impl<T, O> Clone for ResolvedPress<'_, T, O> {
+    fn clone(&self) -> Self {
+        Self { popup_state: self.popup_state.clone(), ..*self }
+    }
+}
+
+impl<'a, T, O> ResolvedPress<'a, T, O> {
+    pub fn with_surfaces(mut self, surfaces: &'a [ctk_scene::SurfaceEntry], allow_dismiss: bool) -> Self { self.surfaces = surfaces; self.allow_surface_dismiss = allow_dismiss; self }
+    pub fn with_popup_state(mut self, state: ctk_scene::PopupPressState) -> Self { self.popup_state = state; self }
+    pub(crate) fn hits(&self) -> &'a OwnedHits<T, O> { self.hits }
+    pub(crate) fn scrolls(&self) -> &'a [ScrollHitOffset] { self.scrolls }
+    pub fn surfaces(&self) -> &'a [ctk_scene::SurfaceEntry] { self.surfaces }
+    pub fn allows_surface_dismiss(&self) -> bool { self.allow_surface_dismiss }
+    pub fn popup_state(&self) -> &ctk_scene::PopupPressState { &self.popup_state }
+    pub fn kind(&self) -> PressHitKind { self.kind }
+    pub fn surface(&self) -> Option<SurfaceId> { self.surface }
+    pub fn steer(&self) -> Option<SteerTarget> { self.steer.and_then(HitSteer::steer) }
+    pub fn popup_trigger(&self) -> Option<crate::PopupTrigger> { self.steer.and_then(HitSteer::trigger) }
+    pub fn hit(&self) -> Option<(&'a RoutedHit<T, O>, Rect)> { self.index.map(|i| (&self.hits.inner.targets[i], self.rect)) }
+    pub fn hit_and_cursor(&self) -> Option<(&'a RoutedHit<T, O>, Rect, CursorIcon)> { self.index.zip(self.cursor).map(|(i, c)| (&self.hits.inner.targets[i], self.rect, c)) }
+    pub fn is_caption(&self) -> bool { self.index.is_some_and(|i| self.hits.inner.regions.iter().as_slice()[i].window_part == Some(ctk_scene::WindowPart::Caption)) }
+    pub fn path(&self) -> impl Iterator<Item = (&'a RoutedHit<T, O>, Rect)> + 'a {
+        self.hits.path_entries_from(self.index.map(|i| (i, self.rect)), self.scrolls).map(|(_, hit, rect, _, _)| (hit, rect))
     }
 }

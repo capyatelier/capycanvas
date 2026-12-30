@@ -109,7 +109,7 @@ impl ScrollA11yBounds {
 pub struct TransformA11yBounds {
     pub base_bounds: Option<Rect>,
     pub scroll: Option<ScrollA11yBounds>,
-    pub bands: Vec<(TransformId, Rect)>,
+    pub bands: Vec<(TransformId, Option<Rect>)>,
     pub translation: [f32; 2],
 }
 
@@ -135,7 +135,10 @@ impl TransformA11yBounds {
             } else {
                 transform_offset(tx).unwrap_or([0.0, 0.0])
             };
-            rect = rect.translate(off[0], off[1]).intersect(clip);
+            rect = rect.translate(off[0], off[1]);
+            if let Some(clip) = clip {
+                rect = rect.intersect(clip);
+            }
         }
         if rect.is_empty() {
             node.clear_bounds();
@@ -167,7 +170,7 @@ pub struct SpliceOffsets {
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) struct PaintPosition { pub commands: usize, pub hits: usize }
+pub(crate) struct PaintPosition { pub commands: usize, pub hits: usize, pub a11y: usize }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct PaintOverlay {
@@ -298,12 +301,12 @@ impl<K> RetiredSurface<K> {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct DeclaredLiveClip {
     pub key: u64,
     pub clip: ClipId,
-    pub hit_band: Option<usize>,
-    pub a11y_band: Option<usize>,
+    pub hit_bands: std::ops::Range<usize>,
+    pub a11y_bands: std::ops::Range<usize>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -327,7 +330,7 @@ pub struct RetainedSubtree<T, O> {
     hit_owners: Vec<O>,
     hit_transforms: Vec<TransformClipBand>,
     pub(crate) overlays: Vec<PaintOverlay>,
-    pub(crate) transient: Option<ctk_scene::NonmodalTransient>,
+    pub(crate) popups: Vec<(ctk_scene::SurfaceEntry, Option<crate::hit::SurfaceSlot>)>,
     pub(crate) popup_triggers: Vec<crate::PopupTrigger>,
     pub(crate) pen_surfaces: Vec<Rect>,
     distinct_hit_owners: Vec<O>,
@@ -357,7 +360,7 @@ impl<T, O> Default for RetainedSubtree<T, O> {
             declared_live_translations: Vec::new(),
             declared_live_clips: Vec::new(),
             declared_opacities: Vec::new(),
-            hits: Vec::new(), hit_owners: Vec::new(), hit_transforms: Vec::new(), overlays: Vec::new(), transient: None, popup_triggers: Vec::new(), pen_surfaces: Vec::new(), distinct_hit_owners: Vec::new(),
+            hits: Vec::new(), hit_owners: Vec::new(), hit_transforms: Vec::new(), overlays: Vec::new(), popups: Vec::new(), popup_triggers: Vec::new(), pen_surfaces: Vec::new(), distinct_hit_owners: Vec::new(),
             a11y_nodes: Vec::new(), a11y_transforms: Vec::new(), a11y_focus: None,
             focus_entries: Vec::new(), modal: None,
             interactive_targets: Vec::new(),
@@ -410,16 +413,17 @@ impl Truncatable for ScrollTree {
     fn truncate(&mut self, len: usize) { ScrollTree::truncate(self, len); }
 }
 
-impl<T> Truncatable for HitRegistry<T> {
+impl<T, S: Copy> Truncatable for HitRegistry<T, S> {
     fn len(&self) -> usize { HitRegistry::len(self) }
     fn truncate(&mut self, len: usize) { HitRegistry::truncate(self, len); }
 }
 
 pub(crate) struct SubtreeMark {
-    lens: [usize; 23],
+    lens: [usize; 24],
     active_parent: Option<usize>,
     active_bounds: Option<(usize, Rect)>,
-    transient: Option<ctk_scene::NonmodalTransient>,
+    active_surface: Option<crate::hit::SurfaceSlot>,
+    active_steer: Option<crate::hit::HitSteer>,
     root_transform: Option<TransformId>,
     base_rect: Rect,
     modal: Option<ModalFocus>,
@@ -436,7 +440,7 @@ pub struct SubtreeBuilder<T, O> {
     hit_owners: Vec<Option<O>>,
     pub(crate) hit_transforms: Vec<TransformClipBand>,
     pub(crate) overlays: Vec<PaintOverlay>,
-    pub(crate) transient: Option<ctk_scene::NonmodalTransient>,
+    pub(crate) popups: Vec<(ctk_scene::SurfaceEntry, Option<crate::hit::SurfaceSlot>)>,
     pub(crate) popup_triggers: Vec<crate::PopupTrigger>,
     pub(crate) pen_surfaces: Vec<Rect>,
     pub interaction: InteractionSnapshot<O, T>,
@@ -471,7 +475,7 @@ impl<T, O> SubtreeBuilder<T, O> {
         Self {
             list: DisplayList::new(Size::new(viewport[0], viewport[1]), scale),
             clips: ClipTree::new(), effects: Vec::new(), surfaces: Vec::new(), scrolls: ScrollTree::new(), hits: HitRegistry::new(curve),
-            hit_owners: Vec::new(), hit_transforms: Vec::new(), overlays: Vec::new(), transient: None, popup_triggers: Vec::new(), pen_surfaces: Vec::new(), interaction, transforms: Vec::new(),
+            hit_owners: Vec::new(), hit_transforms: Vec::new(), overlays: Vec::new(), popups: Vec::new(), popup_triggers: Vec::new(), pen_surfaces: Vec::new(), interaction, transforms: Vec::new(),
             declared_scales: Vec::new(),
             declared_translations: Vec::new(),
             declared_settle_translations: Vec::new(),
@@ -492,11 +496,11 @@ impl<T, O> SubtreeBuilder<T, O> {
         std::mem::replace(&mut self.declares_a11y, enabled)
     }
 
-    fn paint_buffers(&mut self) -> [&mut dyn Truncatable; 23] {
+    fn paint_buffers(&mut self) -> [&mut dyn Truncatable; 24] {
         [
             &mut self.list.commands, &mut self.list.layers, &mut self.clips, &mut self.effects,
             &mut self.surfaces, &mut self.scrolls, &mut self.hits, &mut self.hit_owners,
-            &mut self.hit_transforms, &mut self.overlays, &mut self.popup_triggers, &mut self.pen_surfaces,
+            &mut self.hit_transforms, &mut self.overlays, &mut self.popups, &mut self.popup_triggers, &mut self.pen_surfaces,
             &mut self.transforms, &mut self.declared_scales, &mut self.declared_translations,
             &mut self.declared_settle_translations, &mut self.declared_live_translations,
             &mut self.declared_live_clips, &mut self.declared_opacities, &mut self.a11y_transforms,
@@ -507,10 +511,12 @@ impl<T, O> SubtreeBuilder<T, O> {
     pub(crate) fn mark(&mut self) -> SubtreeMark {
         let active_parent = self.hits.active_parent;
         let active_bounds = self.hits.active_bounds;
-        let (transient, root_transform, base_rect, modal) = (self.transient, self.root_transform, self.base_rect, self.modal);
+        let active_surface = self.hits.active_surface;
+        let active_steer = self.hits.active_steer;
+        let (root_transform, base_rect, modal) = (self.root_transform, self.base_rect, self.modal);
         let flags = [self.elevated, self.used_interaction, self.used_focus];
         let lens = self.paint_buffers().map(|buf| buf.len());
-        SubtreeMark { lens, active_parent, active_bounds, transient, root_transform, base_rect, modal, flags }
+        SubtreeMark { lens, active_parent, active_bounds, active_surface, active_steer, root_transform, base_rect, modal, flags }
     }
 
     pub(crate) fn rewind_paint(&mut self, mark: SubtreeMark) {
@@ -518,7 +524,9 @@ impl<T, O> SubtreeBuilder<T, O> {
             buf.truncate(len);
         }
         self.hits.active_parent = mark.active_parent; self.hits.active_bounds = mark.active_bounds;
-        self.transient = mark.transient; self.root_transform = mark.root_transform;
+        self.hits.active_surface = mark.active_surface;
+        self.hits.active_steer = mark.active_steer;
+        self.root_transform = mark.root_transform;
         self.base_rect = mark.base_rect; self.modal = mark.modal;
         [self.elevated, self.used_interaction, self.used_focus] = mark.flags;
     }
@@ -634,10 +642,49 @@ impl<T, O> SubtreeBuilder<T, O> {
     }
 
     pub(crate) fn record_transform_bands(
-        &mut self, hits: std::ops::Range<usize>, a11y: std::ops::Range<usize>, transform: TransformId, clip: Rect,
-    ) -> (Option<usize>, Option<usize>) {
-        (push_transform_band(&mut self.hit_transforms, hits, transform, clip),
-         push_transform_band(&mut self.a11y_transforms, a11y, transform, clip))
+        &mut self,
+        hits: std::ops::Range<usize>,
+        a11y: std::ops::Range<usize>,
+        transform: TransformId,
+        clip: Rect,
+    ) -> (std::ops::Range<usize>, std::ops::Range<usize>) {
+        (
+            push_bands_excluding_overlays(
+                &mut self.hit_transforms,
+                &self.overlays,
+                hits,
+                |ov| ov.start.hits..ov.end.hits,
+                transform,
+                Some(clip),
+                false,
+            ),
+            push_bands_excluding_overlays(
+                &mut self.a11y_transforms,
+                &self.overlays,
+                a11y,
+                |ov| ov.start.a11y..ov.end.a11y,
+                transform,
+                Some(clip),
+                false,
+            ),
+        )
+    }
+
+    pub(crate) fn record_point_transform_bands(
+        &mut self,
+        hits: std::ops::Range<usize>,
+        transform: TransformId,
+        clip: Option<Rect>,
+    ) {
+        push_bands_excluding_overlays(
+            &mut self.hit_transforms,
+            &self.overlays,
+            hits,
+            |ov| ov.start.hits..ov.end.hits,
+            transform,
+            clip,
+            true,
+        );
     }
 
     pub(crate) fn record_live_clip(&mut self, clip: DeclaredLiveClip) {
@@ -785,7 +832,7 @@ impl<T, O> SubtreeBuilder<T, O> {
             declared_live_clips: self.declared_live_clips,
             declared_opacities: self.declared_opacities,
             hits: self.hits.drain_entries(),
-            hit_owners, hit_transforms: self.hit_transforms, overlays: self.overlays, transient: self.transient, popup_triggers: self.popup_triggers, pen_surfaces: self.pen_surfaces, distinct_hit_owners,
+            hit_owners, hit_transforms: self.hit_transforms, overlays: self.overlays, popups: self.popups, popup_triggers: self.popup_triggers, pen_surfaces: self.pen_surfaces, distinct_hit_owners,
             a11y_nodes: self.a11y_nodes, a11y_transforms: self.a11y_transforms, a11y_focus: self.a11y_focus,
             focus_entries: self.focus_entries, modal: self.modal,
             interactive_targets: self.interactive_targets,
@@ -992,9 +1039,9 @@ impl<T, O> RetainedSubtree<T, O> {
         self.transforms.iter().rev().find(|st| st.id == id).map(|st| st.translation)
     }
 
-    fn live_clip_for_band(&self, pred: impl Fn(&DeclaredLiveClip) -> bool, live_clips: &[(u64, Rect, Radii, [f32; 2])]) -> Option<Rect> {
+    fn live_clip_for_band(&self, pred: impl Fn(&DeclaredLiveClip) -> bool, live_clips: &[(u64, Rect, Radii, [f32; 2])]) -> Option<(Rect, Radii)> {
         let decl = self.declared_live_clips.iter().find(|decl| pred(decl))?;
-        live_clips.iter().find_map(|&(k, rect, _, _)| (k == decl.key).then_some(rect))
+        live_clips.iter().find_map(|&(k, rect, radii, _)| (k == decl.key).then_some((rect, radii)))
     }
 
     fn clip_damage_rect(&self, damage: Rect, decl_clip: Option<ClipId>, live_translation: [f32; 2], live_clips: &[(u64, Rect, Radii, [f32; 2])]) -> Rect {
@@ -1005,7 +1052,7 @@ impl<T, O> RetainedSubtree<T, O> {
         while let Some(id) = cur {
             if depth >= self.clips.len() { break; }
             depth += 1;
-            if let Some(rect) = self.live_clip_for_band(|decl| decl.clip == id, live_clips) {
+            if let Some((rect, _)) = self.live_clip_for_band(|decl| decl.clip == id, live_clips) {
                 shifted = shifted.intersect(rect.translate(live_translation[0], live_translation[1]));
             }
             cur = self.clips.get(id.index()).and_then(|node| node.parent);
@@ -1032,7 +1079,9 @@ impl<T, O> RetainedSubtree<T, O> {
                 if !band.contains(index) {
                     continue;
                 }
-                let clip = self.live_clip_for_band(|d| d.a11y_band == Some(band_idx), live_clips).unwrap_or(band.clip);
+                let clip = self.live_clip_for_band(|d| band.clip.is_some() && d.a11y_bands.contains(&band_idx), live_clips)
+                    .map(|(r, _)| r)
+                    .or(band.clip);
                 node_bands.push((band.transform, clip));
             }
             if entry.scroll.is_some() || !node_bands.is_empty() {
@@ -1099,14 +1148,16 @@ impl<T, O> RetainedSubtree<T, O> {
         T: Clone,
         O: Clone,
     {
-        self.splice_into_with_clips(live_translation, moving, takes_input, &[], target, fallback_owner)
+        self.splice_into_with_clips(live_translation, moving, takes_input, &[], target, fallback_owner, |_| None)
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn splice_into_with_clips(
         &self, live_translation: [f32; 2], moving: bool, takes_input: bool,
         live_clips: &[(u64, Rect, Radii, [f32; 2])],
         target: &mut SubtreeSpliceTarget<'_, T, O>,
         fallback_owner: impl FnMut(&T) -> O,
+        bind_surface: impl Fn(crate::hit::SurfaceSlot) -> Option<ctk_scene::SurfaceId>,
     ) -> SpliceOffsets
     where
         T: Clone,
@@ -1146,11 +1197,11 @@ impl<T, O> RetainedSubtree<T, O> {
         let mut start = PaintPosition::default();
         let mut fallback_owner = fallback_owner;
         for range in &self.overlays {
-            self.splice_paint(start..range.start, offsets, live_translation, takes_input, live_clips, target, &mut fallback_owner);
+            self.splice_paint(start..range.start, offsets, live_translation, takes_input, live_clips, target, &mut fallback_owner, &bind_surface);
             start = range.end;
         }
-        let end = PaintPosition { commands: self.commands.len(), hits: self.hits.len() };
-        self.splice_paint(start..end, offsets, live_translation, takes_input, live_clips, target, &mut fallback_owner);
+        let end = PaintPosition { commands: self.commands.len(), hits: self.hits.len(), a11y: self.a11y_nodes.len() };
+        self.splice_paint(start..end, offsets, live_translation, takes_input, live_clips, target, &mut fallback_owner, &bind_surface);
         offsets
     }
 
@@ -1212,12 +1263,14 @@ impl<T, O> RetainedSubtree<T, O> {
         normalize(self) == normalize(other)
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn splice_overlays(&self, offsets: SpliceOffsets, translation: [f32; 2], takes_input: bool,
         live_clips: &[(u64, Rect, Radii, [f32; 2])],
         target: &mut SubtreeSpliceTarget<'_, T, O>, mut fallback_owner: impl FnMut(&T) -> O,
+        bind_surface: impl Fn(crate::hit::SurfaceSlot) -> Option<ctk_scene::SurfaceId>,
     ) where T: Clone, O: Clone {
         for range in &self.overlays {
-            self.splice_paint(range.start..range.end, offsets, translation, takes_input, live_clips, target, &mut fallback_owner);
+            self.splice_paint(range.start..range.end, offsets, translation, takes_input, live_clips, target, &mut fallback_owner, &bind_surface);
         }
     }
 
@@ -1225,6 +1278,7 @@ impl<T, O> RetainedSubtree<T, O> {
     fn splice_paint(&self, items: std::ops::Range<PaintPosition>, offsets: SpliceOffsets, translation: [f32; 2], takes_input: bool,
         live_clips: &[(u64, Rect, Radii, [f32; 2])],
         target: &mut SubtreeSpliceTarget<'_, T, O>, mut fallback_owner: impl FnMut(&T) -> O,
+        bind_surface: &impl Fn(crate::hit::SurfaceSlot) -> Option<ctk_scene::SurfaceId>,
     ) where T: Clone, O: Clone {
         let (first, base) = (items.start.commands, target.list.commands.len());
         for cmd in &self.commands[first..items.end.commands] {
@@ -1239,12 +1293,19 @@ impl<T, O> RetainedSubtree<T, O> {
                 clip: layer.clip.map(|id| offsets.clip.rebase(id)), effect: offsets.effect.rebase(layer.effect), ..*layer
             });
         }
+        let resolve_surface = |slot: crate::hit::SurfaceSlot| -> Option<ctk_scene::SurfaceId> {
+            if let Some(index) = slot.popup_index() {
+                self.popups.get(index).map(|(entry, _)| entry.id)
+            } else {
+                bind_surface(slot)
+            }
+        };
         let hits = items.start.hits..items.end.hits;
         if !takes_input {
             let (entries, owners): (Vec<_>, Vec<_>) = hits.filter(|&i| self.hits[i].targeting == HitTargeting::BlockContent)
                 .map(|i| (HitEntry { parent: None, ..self.hits[i].clone() }, self.hit_owners.get(i).cloned().unwrap_or_else(|| fallback_owner(&self.hits[i].target))))
                 .unzip();
-            target.hits.splice_entries(&entries, &owners, |parent| parent, translation, offsets.scroll, fallback_owner);
+            target.hits.splice_entries(&entries, &owners, |parent| parent, translation, offsets.scroll, fallback_owner, resolve_surface);
             return;
         }
         let run = target.hits.len();
@@ -1254,28 +1315,69 @@ impl<T, O> RetainedSubtree<T, O> {
                 .map(|r| r.end.hits - r.start.hits).sum();
             offsets.hit_base + parent - skipped
         };
-        target.hits.splice_entries(&self.hits[hits.clone()], &self.hit_owners[hits.clone()], parent_index, translation, offsets.scroll, fallback_owner);
+        target.hits.splice_entries(&self.hits[hits.clone()], &self.hit_owners[hits.clone()], parent_index, translation, offsets.scroll, fallback_owner, resolve_surface);
         for (band_idx, band) in self.hit_transforms.iter().enumerate() {
             let lo = band.start.max(hits.start);
             let hi = band.end.min(hits.end);
             if lo < hi {
-                let clip = self.live_clip_for_band(|d| d.hit_band == Some(band_idx), live_clips).unwrap_or(band.clip);
+                let clip = match self.live_clip_for_band(|d| band.clip.is_some() && d.hit_bands.contains(&band_idx), live_clips) {
+                    Some((r, _)) => Some(r),
+                    None => band.clip,
+                };
+                let clip = clip.map(|r| r.translate(translation[0], translation[1]));
                 target.hit_transforms.push(TransformClipBand {
                     start: run + (lo - hits.start),
                     end: run + (hi - hits.start),
-                    transform: band.transform,
-                    clip: clip.translate(translation[0], translation[1]),
+                    clip,
+                    ..*band
                 });
             }
         }
     }
 }
 
-fn push_transform_band(bands: &mut Vec<TransformClipBand>, range: std::ops::Range<usize>, transform: TransformId, clip: Rect) -> Option<usize> {
-    if range.is_empty() { return None; }
-    let idx = bands.len();
-    bands.push(TransformClipBand { start: range.start, end: range.end, transform, clip });
-    Some(idx)
+fn push_bands_excluding_overlays(
+    bands: &mut Vec<TransformClipBand>,
+    overlays: &[PaintOverlay],
+    range: std::ops::Range<usize>,
+    overlay_range: impl Fn(&PaintOverlay) -> std::ops::Range<usize>,
+    transform: TransformId,
+    clip: Option<Rect>,
+    point_only: bool,
+) -> std::ops::Range<usize> {
+    let first = bands.len();
+    if range.is_empty() { return first..first; }
+    let mut push = |start: usize, end: usize, band_clip: Option<Rect>| {
+        if start < end {
+            bands.push(TransformClipBand {
+                start,
+                end,
+                transform,
+                clip: band_clip,
+                scale: [1.0, 1.0],
+                point_only,
+            });
+        }
+    };
+    if clip.is_none() || overlays.is_empty() {
+        push(range.start, range.end, clip);
+        return first..bands.len();
+    }
+    let mut cur = range.start;
+    for ov in overlays {
+        let r = overlay_range(ov);
+        if r.end <= cur || r.start >= range.end { continue; }
+        let lo = r.start.max(cur);
+        let hi = r.end.min(range.end);
+        push(cur, lo, clip);
+        if transform != TransformId::ROOT {
+            push(lo, hi, None);
+        }
+        cur = hi;
+        if cur >= range.end { break; }
+    }
+    push(cur, range.end, clip);
+    first..bands.len()
 }
 
 fn targets_match_interaction<O: PartialEq + std::hash::Hash, T: std::hash::Hash>(

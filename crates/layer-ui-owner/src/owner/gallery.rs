@@ -2280,6 +2280,7 @@ impl OwnerRuntime {
                     UiAction::Invoke { command: CommandId::NewDocument },
                     seq,
                     now_ns,
+                    None,
                 );
                 self.flush_batch_snapshot();
             }
@@ -4617,6 +4618,7 @@ impl OwnerRuntime {
             UiAction::SetGalleryAddedFolders { folders: folders.clone() },
             seq,
             now_ns,
+            None,
         );
         self.spawn_apply_added_folders(folders);
     }
@@ -5692,6 +5694,7 @@ impl OwnerRuntime {
                             UiAction::SetGalleryAddedFolders { folders: saved },
                             seq,
                             now_ns,
+                            None,
                         );
                     }
                 }
@@ -9066,7 +9069,7 @@ mod tests {
         owner.send(OwnerMsg::RequestBrushSwatches(vec![(deferred, None)]));
         owner.send(OwnerMsg::RequestTileImages(vec![paper.clone()]));
         owner.turn();
-        owner.send(OwnerMsg::Pointer { id: 1, phase: layer_ui::ContactPhase::Down, button: layer_ui::PointerButton::Primary, position_physical: [600.0, 400.0], time: InputTimestamp::same(1_000_000) });
+        owner.send(OwnerMsg::Pointer { id: 1, phase: layer_ui::ContactPhase::Down, button: layer_ui::PointerButton::Primary, position_physical: [600.0, 400.0], time: InputTimestamp::same(1_000_000), dismiss_surfaces: Arc::default() });
         owner.turn();
         assert!(owner.session().engine().has_active_stroke(), "the stroke is under way while the swatch decodes");
         owner.hold_lane("capy-pixels", false);
@@ -9756,6 +9759,7 @@ mod tests {
             button: PointerButton::Primary,
             position_physical: [500.0, 400.0],
             time: InputTimestamp::same(t0),
+            dismiss_surfaces: Arc::default(),
         });
         owner.turn();
         owner.send(OwnerMsg::Pointer {
@@ -9764,6 +9768,7 @@ mod tests {
             button: PointerButton::Primary,
             position_physical: [620.0, 440.0],
             time: InputTimestamp::same(owner.clock.now_ns()),
+            dismiss_surfaces: Arc::default(),
         });
         owner.turn();
         owner.send(OwnerMsg::Pointer {
@@ -9772,6 +9777,7 @@ mod tests {
             button: PointerButton::Primary,
             position_physical: [660.0, 460.0],
             time: InputTimestamp::same(owner.clock.now_ns()),
+            dismiss_surfaces: Arc::default(),
         });
         assert!(settle_until(&mut owner, |owner| {
             owner.session().state().document_file.modified && owner.frame_demand() == Demand::Wait
@@ -20284,7 +20290,7 @@ mod tests {
         assert!(settle_until(&mut owner, |owner| owner.frame_demand() == Demand::Wait));
         for (phase, at) in [(ContactPhase::Down, [500.0, 400.0]), (ContactPhase::Move, [620.0, 440.0])] {
             let time_ns = owner.clock.now_ns();
-            owner.send(OwnerMsg::Pointer { id: 1, phase, button: PointerButton::Primary, position_physical: at, time: InputTimestamp::same(time_ns) });
+            owner.send(OwnerMsg::Pointer { id: 1, phase, button: PointerButton::Primary, position_physical: at, time: InputTimestamp::same(time_ns), dismiss_surfaces: Arc::default() });
             owner.turn();
         }
         owner.dispatch(UiAction::Invoke { command: CommandId::Gallery });
@@ -20946,7 +20952,7 @@ mod tests {
             out.ops
                 .into_iter()
                 .filter_map(|op| match op {
-                    layer_ui_app::AppOutputOp::Action(layer_ui_app::SessionCommand::Ui(action)) => Some(action),
+                    layer_ui_app::AppOutputOp::Action(layer_ui_app::SessionCommand::Ui { action, .. }) => Some(action),
                     _ => None,
                 })
                 .collect()
@@ -21302,7 +21308,7 @@ mod tests {
             .ops
             .into_iter()
             .filter_map(|op| match op {
-                layer_ui_app::AppOutputOp::Action(layer_ui_app::SessionCommand::Ui(action)) => Some(action),
+                layer_ui_app::AppOutputOp::Action(layer_ui_app::SessionCommand::Ui { action, .. }) => Some(action),
                 _ => None,
             })
             .collect();
@@ -21558,6 +21564,7 @@ mod tests {
                 route: ContactRoute::Direct,
                 cancel_reason: layer_ui::TouchCancelReason::Rollback,
                 navigation_only: false,
+                dismiss_surfaces: Arc::from([]),
             }]));
             owner.turn();
         };
@@ -21638,6 +21645,7 @@ mod tests {
                 route: ContactRoute::Direct,
                 cancel_reason: layer_ui::TouchCancelReason::Rollback,
                 navigation_only: false,
+                dismiss_surfaces: Arc::from([]),
             }]));
             owner.turn();
         };
@@ -21707,6 +21715,7 @@ mod tests {
                     route: ContactRoute::Direct,
                     cancel_reason: layer_ui::TouchCancelReason::Rollback,
                     navigation_only: false,
+                    dismiss_surfaces: Arc::from([]),
                 }]));
             };
             owner.dispatch(UiAction::Invoke { command: CommandId::AddLayer });
@@ -21955,10 +21964,10 @@ mod tests {
             let dispatch_ops = |owner: &mut OwnerFixture, host: &mut layer_ui_app::WorkspaceHost, ops: Vec<AppOutputOp>, at: u64| {
                 let mut sent = false;
                 for op in ops {
-                    if let AppOutputOp::Action(SessionCommand::Ui(action)) = op {
+                    if let AppOutputOp::Action(SessionCommand::Ui { action, .. }) = op {
                         let seq = host.next_action_seq();
                         host.bind_gallery_dispatch_seq(&action, seq);
-                        owner.send(OwnerMsg::DispatchAsync { action, seq, accepted_ns: at });
+                        owner.send(OwnerMsg::DispatchAsync { action, seq, accepted_ns: at, surface: None });
                         sent = true;
                     }
                 }
@@ -22475,6 +22484,7 @@ mod tests {
             action: UiAction::Gallery { action: GalleryAction::ReturnToCanvas },
             seq: return_seq,
             accepted_ns: now_ns,
+            surface: None,
         });
         assert!(settle_until(&mut owner, |o| {
             o.runtime().gallery.state.screen == ScreenMode::Canvas
@@ -22500,17 +22510,17 @@ mod tests {
         now_ns += 16_000_000;
         let down = host.dispatch_pointer(ctk::PointerEvent::mouse(ctk::MouseButton::Primary, ctk::PointerPhase::Down, pos, vp, now_ns));
         for op in down.ops {
-            if let AppOutputOp::Action(SessionCommand::Ui(action)) = op {
+            if let AppOutputOp::Action(SessionCommand::Ui { action, .. }) = op {
                 let seq = host.next_action_seq();
-                owner.send(OwnerMsg::DispatchAsync { action, seq, accepted_ns: now_ns });
+                owner.send(OwnerMsg::DispatchAsync { action, seq, accepted_ns: now_ns, surface: None });
             }
         }
         now_ns += 16_000_000;
         let up = host.dispatch_pointer(ctk::PointerEvent::mouse(ctk::MouseButton::Primary, ctk::PointerPhase::Up, pos, vp, now_ns));
         for op in up.ops {
-            if let AppOutputOp::Action(SessionCommand::Ui(action)) = op {
+            if let AppOutputOp::Action(SessionCommand::Ui { action, .. }) = op {
                 let seq = host.next_action_seq();
-                owner.send(OwnerMsg::DispatchAsync { action, seq, accepted_ns: now_ns });
+                owner.send(OwnerMsg::DispatchAsync { action, seq, accepted_ns: now_ns, surface: None });
             }
         }
         assert_eq!(host.gallery_transition_key(), Some(key_b.get()));
@@ -22979,6 +22989,7 @@ mod tests {
             action: UiAction::Gallery { action: GalleryAction::ReturnToCanvas },
             seq: return_seq,
             accepted_ns: now_ns,
+            surface: None,
         });
         assert!(settle_until(&mut owner, |o| {
             o.runtime().gallery.state.screen == ScreenMode::Canvas
@@ -23002,17 +23013,17 @@ mod tests {
         now_ns += 16_000_000;
         let down = host.dispatch_pointer(ctk::PointerEvent::mouse(ctk::MouseButton::Primary, ctk::PointerPhase::Down, pos, vp, now_ns));
         for op in down.ops {
-            if let AppOutputOp::Action(SessionCommand::Ui(action)) = op {
+            if let AppOutputOp::Action(SessionCommand::Ui { action, .. }) = op {
                 let seq = host.next_action_seq();
-                owner.send(OwnerMsg::DispatchAsync { action, seq, accepted_ns: now_ns });
+                owner.send(OwnerMsg::DispatchAsync { action, seq, accepted_ns: now_ns, surface: None });
             }
         }
         now_ns += 16_000_000;
         let up = host.dispatch_pointer(ctk::PointerEvent::mouse(ctk::MouseButton::Primary, ctk::PointerPhase::Up, pos, vp, now_ns));
         for op in up.ops {
-            if let AppOutputOp::Action(SessionCommand::Ui(action)) = op {
+            if let AppOutputOp::Action(SessionCommand::Ui { action, .. }) = op {
                 let seq = host.next_action_seq();
-                owner.send(OwnerMsg::DispatchAsync { action, seq, accepted_ns: now_ns });
+                owner.send(OwnerMsg::DispatchAsync { action, seq, accepted_ns: now_ns, surface: None });
             }
         }
         assert_eq!(host.gallery_transition_key(), Some(key_b.get()));
@@ -23080,6 +23091,7 @@ mod tests {
                 action,
                 seq,
                 accepted_ns: now_ns,
+                surface: None,
             });
         };
         let vp = [1280.0_f32, 800.0_f32];
@@ -23138,7 +23150,7 @@ mod tests {
         );
         let mut sent_confirm = false;
         for op in confirm_out.ops {
-            if let layer_ui_app::AppOutputOp::Action(layer_ui_app::SessionCommand::Ui(action)) = op {
+            if let layer_ui_app::AppOutputOp::Action(layer_ui_app::SessionCommand::Ui { action, .. }) = op {
                 send_ui(&mut owner, &mut host, action, now_ns);
                 sent_confirm = true;
             }
@@ -23699,9 +23711,12 @@ mod tests {
         let opens_anything = |ops: &[AppOutputOp]| {
             ops.iter().any(|op| matches!(
                 op,
-                AppOutputOp::Action(SessionCommand::Ui(UiAction::Gallery {
-                    action: GalleryAction::OpenDrawing { .. } | GalleryAction::ReturnToCanvas | GalleryAction::ToggleSelect { .. } | GalleryAction::BeginRename { .. }
-                }))
+                AppOutputOp::Action(SessionCommand::Ui {
+                    action: UiAction::Gallery {
+                        action: GalleryAction::OpenDrawing { .. } | GalleryAction::ReturnToCanvas | GalleryAction::ToggleSelect { .. } | GalleryAction::BeginRename { .. }
+                    },
+                    ..
+                })
             ))
         };
         assert!(!opens_anything(&down.ops) && !opens_anything(&up.ops), "clicking Saving sheet must emit zero gallery open/select/rename ops: down={:?} up={:?}", down.ops, up.ops);
@@ -23756,9 +23771,9 @@ mod tests {
         now_ns += 16_000_000;
         let u2 = host.dispatch_pointer(ctk::PointerEvent::mouse(ctk::MouseButton::Primary, ctk::PointerPhase::Up, pos, vp, now_ns));
         for op in d2.ops.into_iter().chain(u2.ops) {
-            if let AppOutputOp::Action(SessionCommand::Ui(action)) = op {
+            if let AppOutputOp::Action(SessionCommand::Ui { action, .. }) = op {
                 let seq = host.next_action_seq();
-                owner.send(OwnerMsg::DispatchAsync { action, seq, accepted_ns: now_ns });
+                owner.send(OwnerMsg::DispatchAsync { action, seq, accepted_ns: now_ns, surface: None });
             }
         }
         assert!(settle_until(&mut owner, |o| {
@@ -24166,9 +24181,9 @@ mod tests {
         let send_ops = |owner: &mut OwnerFixture, host: &mut layer_ui_app::WorkspaceHost, ops: Vec<AppOutputOp>, at: u64| {
             let mut sent = false;
             for op in ops {
-                if let AppOutputOp::Action(SessionCommand::Ui(action)) = op {
+                if let AppOutputOp::Action(SessionCommand::Ui { action, .. }) = op {
                     let seq = host.next_action_seq();
-                    owner.send(OwnerMsg::DispatchAsync { action, seq, accepted_ns: at });
+                    owner.send(OwnerMsg::DispatchAsync { action, seq, accepted_ns: at, surface: None });
                     sent = true;
                 }
             }
@@ -24302,10 +24317,10 @@ mod tests {
         let mut dispatched_seq = None;
         let mut send_ops = |owner: &mut OwnerFixture, host: &mut layer_ui_app::WorkspaceHost, ops: Vec<AppOutputOp>, at: u64| {
             for op in ops {
-                if let AppOutputOp::Action(SessionCommand::Ui(action)) = op {
+                if let AppOutputOp::Action(SessionCommand::Ui { action, .. }) = op {
                     let seq = host.next_action_seq();
                     host.bind_gallery_dispatch_seq(&action, seq);
-                    owner.send(OwnerMsg::DispatchAsync { action, seq, accepted_ns: at });
+                    owner.send(OwnerMsg::DispatchAsync { action, seq, accepted_ns: at, surface: None });
                     dispatched_seq = Some(seq);
                 }
             }
@@ -24426,10 +24441,10 @@ mod tests {
         }
         let send_ops = |owner: &mut OwnerFixture, host: &mut layer_ui_app::WorkspaceHost, ops: Vec<AppOutputOp>, at: u64| {
             for op in ops {
-                if let AppOutputOp::Action(SessionCommand::Ui(action)) = op {
+                if let AppOutputOp::Action(SessionCommand::Ui { action, .. }) = op {
                     let seq = host.next_action_seq();
                     host.bind_gallery_dispatch_seq(&action, seq);
-                    owner.send(OwnerMsg::DispatchAsync { action, seq, accepted_ns: at });
+                    owner.send(OwnerMsg::DispatchAsync { action, seq, accepted_ns: at, surface: None });
                 }
             }
         };
@@ -24572,7 +24587,7 @@ mod tests {
         let mut queued = Vec::new();
         let mut collect_ops = |host: &mut layer_ui_app::WorkspaceHost, ops: Vec<AppOutputOp>, at: u64| {
             for op in ops {
-                if let AppOutputOp::Action(SessionCommand::Ui(action)) = op {
+                if let AppOutputOp::Action(SessionCommand::Ui { action, .. }) = op {
                     let seq = host.next_action_seq();
                     host.bind_gallery_dispatch_seq(&action, seq);
                     queued.push((action, seq, at));
@@ -24609,7 +24624,7 @@ mod tests {
 
         backend.set_hold_reads(true);
         for (action, seq, at) in queued {
-            owner.send(OwnerMsg::DispatchAsync { action, seq, accepted_ns: at });
+            owner.send(OwnerMsg::DispatchAsync { action, seq, accepted_ns: at, surface: None });
         }
         assert!(settle_until(&mut owner, |o| {
             o.runtime().snapshot.acked_action_seq >= open_seq
@@ -24741,10 +24756,10 @@ mod tests {
         let send_ops = |owner: &mut OwnerFixture, host: &mut layer_ui_app::WorkspaceHost, ops: Vec<AppOutputOp>, at: u64| {
             let mut sent = false;
             for op in ops {
-                if let AppOutputOp::Action(SessionCommand::Ui(action)) = op {
+                if let AppOutputOp::Action(SessionCommand::Ui { action, .. }) = op {
                     let seq = host.next_action_seq();
                     host.bind_gallery_dispatch_seq(&action, seq);
-                    owner.send(OwnerMsg::DispatchAsync { action, seq, accepted_ns: at });
+                    owner.send(OwnerMsg::DispatchAsync { action, seq, accepted_ns: at, surface: None });
                     sent = true;
                 }
             }
@@ -24889,6 +24904,7 @@ mod tests {
             action: UiAction::Gallery { action: GalleryAction::ReturnToCanvas },
             seq: return_seq,
             accepted_ns: now_ns,
+            surface: None,
         });
         assert!(settle_until(&mut owner, |o| o.runtime().gallery.state.screen == ScreenMode::Canvas && o.runtime().snapshot.acked_action_seq >= return_seq));
         let _ = owner.ui_messages();
@@ -24904,11 +24920,11 @@ mod tests {
             now_ns += 16_000_000;
             let out = host.dispatch_pointer(ctk::PointerEvent::mouse(ctk::MouseButton::Primary, phase, pos, vp, now_ns));
             for op in out.ops {
-                if let AppOutputOp::Action(SessionCommand::Ui(action)) = op {
+                if let AppOutputOp::Action(SessionCommand::Ui { action, .. }) = op {
                     let seq = host.next_action_seq();
                     host.bind_gallery_dispatch_seq(&action, seq);
                     tap_seq = seq;
-                    owner.send(OwnerMsg::DispatchAsync { action, seq, accepted_ns: now_ns });
+                    owner.send(OwnerMsg::DispatchAsync { action, seq, accepted_ns: now_ns, surface: None });
                 }
             }
         }
@@ -25005,10 +25021,10 @@ mod tests {
             now_ns += 16_000_000;
             let out = host.dispatch_pointer(ctk::PointerEvent::mouse(ctk::MouseButton::Primary, phase, pos, vp, now_ns));
             for op in out.ops {
-                if let AppOutputOp::Action(SessionCommand::Ui(action)) = op {
+                if let AppOutputOp::Action(SessionCommand::Ui { action, .. }) = op {
                     let seq = host.next_action_seq();
                     host.bind_gallery_dispatch_seq(&action, seq);
-                    owner.send(OwnerMsg::DispatchAsync { action, seq, accepted_ns: now_ns });
+                    owner.send(OwnerMsg::DispatchAsync { action, seq, accepted_ns: now_ns, surface: None });
                 }
             }
         }
@@ -25189,10 +25205,10 @@ mod tests {
             now_ns += 16_000_000;
             let out = host.dispatch_pointer(ctk::PointerEvent::mouse(ctk::MouseButton::Primary, phase, pos, vp, now_ns));
             for op in out.ops {
-                if let AppOutputOp::Action(SessionCommand::Ui(action)) = op {
+                if let AppOutputOp::Action(SessionCommand::Ui { action, .. }) = op {
                     let seq = host.next_action_seq();
                     host.bind_gallery_dispatch_seq(&action, seq);
-                    owner.send(OwnerMsg::DispatchAsync { action, seq, accepted_ns: now_ns });
+                    owner.send(OwnerMsg::DispatchAsync { action, seq, accepted_ns: now_ns, surface: None });
                 }
             }
         }
@@ -25664,10 +25680,10 @@ mod tests {
         let out = host.handle_back_gesture(layer_ui_app::BackGesture::Committed, now_ns);
         let mut back_seq = None;
         for op in out.ops {
-            if let AppOutputOp::Action(SessionCommand::Ui(action)) = op {
+            if let AppOutputOp::Action(SessionCommand::Ui { action, .. }) = op {
                 let seq = host.next_action_seq();
                 back_seq = Some(seq);
-                owner.send(OwnerMsg::DispatchAsync { action, seq, accepted_ns: now_ns });
+                owner.send(OwnerMsg::DispatchAsync { action, seq, accepted_ns: now_ns, surface: None });
             }
         }
         let back_seq = back_seq.expect("Back emits OpenScreen");
@@ -25727,10 +25743,10 @@ mod tests {
         let out = host.handle_back_gesture(layer_ui_app::BackGesture::Committed, now_ns);
         let mut beta_seq = None;
         for op in out.ops {
-            if let AppOutputOp::Action(SessionCommand::Ui(action)) = op {
+            if let AppOutputOp::Action(SessionCommand::Ui { action, .. }) = op {
                 let seq = host.next_action_seq();
                 beta_seq = Some(seq);
-                owner.send(OwnerMsg::DispatchAsync { action, seq, accepted_ns: now_ns });
+                owner.send(OwnerMsg::DispatchAsync { action, seq, accepted_ns: now_ns, surface: None });
             }
         }
         let beta_seq = beta_seq.expect("second Back emits OpenScreen");
@@ -25965,10 +25981,10 @@ mod tests {
         let out = host.handle_back_gesture(layer_ui_app::BackGesture::CommittedImmediate, now_ns);
         let mut back_seq = None;
         for op in out.ops {
-            if let AppOutputOp::Action(SessionCommand::Ui(action)) = op {
+            if let AppOutputOp::Action(SessionCommand::Ui { action, .. }) = op {
                 let seq = host.next_action_seq();
                 back_seq = Some(seq);
-                owner.send(OwnerMsg::DispatchAsync { action, seq, accepted_ns: now_ns });
+                owner.send(OwnerMsg::DispatchAsync { action, seq, accepted_ns: now_ns, surface: None });
             }
         }
         let back_seq = back_seq.expect("Web Back emits OpenScreen");
@@ -26105,10 +26121,10 @@ mod tests {
             now_ns += 16_000_000;
             let out = host.dispatch_pointer(ctk::PointerEvent::mouse(ctk::MouseButton::Primary, phase, pos, vp, now_ns));
             for op in out.ops {
-                if let AppOutputOp::Action(SessionCommand::Ui(action)) = op {
+                if let AppOutputOp::Action(SessionCommand::Ui { action, .. }) = op {
                     let seq = host.next_action_seq();
                     host.bind_gallery_dispatch_seq(&action, seq);
-                    owner.send(OwnerMsg::DispatchAsync { action, seq, accepted_ns: now_ns });
+                    owner.send(OwnerMsg::DispatchAsync { action, seq, accepted_ns: now_ns, surface: None });
                 }
             }
         }
@@ -26701,7 +26717,7 @@ mod tests {
         let t0 = owner.clock.now_ns();
         let sample = |phase, time_ns| Sample { position: [300.0, 240.0], pressure: 0.6, tilt: [0.0; 2], twist: 0.0, distance: 0.0, time_ns, phase, estimate: None };
         for batch in norm.normalize_predicted(BatchMeta::new(Arc::clone(&device), 9, ToolKind::Pen, SampleFlags::PRIMARY, t0), &[sample(PenPhase::Down, t0)]) {
-            owner.send(OwnerMsg::Contact { batch, info: Arc::clone(&pen_info) });
+            owner.send(OwnerMsg::Contact { batch, info: Arc::clone(&pen_info), dismiss_surfaces: Arc::from([]) });
         }
         owner.app_mut().rt.paint_contact(layer_engine::PenEvent {
             device_id: 1, sequence: 99, timestamp_ns: t0, surface_position: layer_core::Point { x: 300.0, y: 240.0 },
@@ -26712,7 +26728,7 @@ mod tests {
 
         for (phase, time_ns) in [(PenPhase::Down, t0 + 10_000_000), (PenPhase::Up, t0 + 26_000_000)] {
             for batch in norm.normalize_real(BatchMeta::new(Arc::clone(&device), 1, ToolKind::Pen, SampleFlags::PRIMARY, time_ns), &[sample(phase, time_ns)]) {
-                owner.send(OwnerMsg::Contact { batch, info: Arc::clone(&pen_info) });
+                owner.send(OwnerMsg::Contact { batch, info: Arc::clone(&pen_info), dismiss_surfaces: Arc::from([]) });
             }
         }
         owner.turn();
@@ -27186,10 +27202,10 @@ mod tests {
         let dispatch_ops = |owner: &mut OwnerFixture, host: &mut layer_ui_app::WorkspaceHost, ops: Vec<AppOutputOp>, at: u64| {
             let mut last_seq = None;
             for op in ops {
-                if let AppOutputOp::Action(SessionCommand::Ui(action)) = op {
+                if let AppOutputOp::Action(SessionCommand::Ui { action, .. }) = op {
                     let seq = host.next_action_seq();
                     host.bind_gallery_dispatch_seq(&action, seq);
-                    owner.send(OwnerMsg::DispatchAsync { action, seq, accepted_ns: at });
+                    owner.send(OwnerMsg::DispatchAsync { action, seq, accepted_ns: at, surface: None });
                     last_seq = Some(seq);
                 }
             }

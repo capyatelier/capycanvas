@@ -966,6 +966,30 @@ impl DockLayout {
         Some((node.id(), band.edge))
     }
 
+    pub fn divider_open_column(&self, divider_id: u32, band: bool, axis: Axis) -> Option<u32> {
+        if axis == Axis::Horizontal {
+            let d = Divider {
+                fixed: false,
+                owner_side: None,
+                id: divider_id,
+                band,
+                axis,
+                bounds: Bounds::default(),
+                parent: Bounds::default(),
+                reversed: false,
+            };
+            let (col, _) = self.divider_column(&d)?;
+            return self.open_stack_column(col).or_else(|| self.is_collapsed(col).then_some(col));
+        }
+        if !band {
+            return self.column_stacks.iter().find_map(|s| {
+                let open = self.open_stack_column(s.column)?;
+                self.node(open).is_some_and(|n| n.find(divider_id).is_some()).then_some(open)
+            });
+        }
+        None
+    }
+
     pub(crate) fn divider_owner(&self, divider: &Divider) -> Option<Edge> {
         if divider.band {
             self.bands.iter().find(|b| b.id == divider.id).map(|b| b.edge)

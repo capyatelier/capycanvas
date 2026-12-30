@@ -52,7 +52,7 @@ fn reopening_layers_card_sizes_current_rows_from_intrinsic_measurements() {
 }
 
 fn contact<R: CanvasRenderer>(s: &mut UiSession<R>, grab: BubbleGrab, phase: ContactPhase, position: [f32; 2]) -> Result<UiChange, String> {
-    act(s, BubbleAction::Drag { grab, phase, position, viewport: VIEW, velocity: None })
+    act(s, BubbleAction::Drag { grab, phase, position, viewport: VIEW, velocity: None, drop_under: crate::DropSurface::Canvas })
 }
 
 #[test]
@@ -164,13 +164,11 @@ fn bubble_pickup_rejects_off_canvas_drops_and_unrelated_move_events() {
 #[test]
 fn bubble_pickup_keeps_drawer_surfaces_and_pending_contacts_out_of_canvas() {
     let mut s=desk();let grab=brush(DefaultBrushPreset::PointyPencil);
-    s.interaction.facts.content_drawer=Some(Bounds{x:FAR[0]-20.,y:FAR[1]-20.,width:40.,height:40.});
-    assert!(!s.can_take_bubble(grab,FAR,VIEW));
-    contact(&mut s,grab,ContactPhase::Down,FAR).unwrap();
+    assert!(!s.can_take_bubble_over(grab,FAR,VIEW,crate::DropSurface::Chrome));
+    act(&mut s, BubbleAction::Drag { grab, phase: ContactPhase::Down, position: FAR, viewport: VIEW, velocity: None, drop_under: crate::DropSurface::Chrome }).unwrap();
     assert!(s.state.workspace.layout.bubbles.bubbles.is_empty());
     assert!(s.require_workspace_idle().is_err());
-    s.interaction.facts.content_drawer=None;
-    contact(&mut s,grab,ContactPhase::Move,FAR).unwrap();
+    act(&mut s, BubbleAction::Drag { grab, phase: ContactPhase::Move, position: FAR, viewport: VIEW, velocity: None, drop_under: crate::DropSurface::Canvas }).unwrap();
     assert_eq!(s.state.workspace.layout.bubbles.bubbles.len(),1);
     contact(&mut s,grab,ContactPhase::Cancel,FAR).unwrap();
     assert!(s.state.workspace.layout.bubbles.bubbles.is_empty());
@@ -826,13 +824,15 @@ fn dropping_a_bubble_on_a_panel_or_the_title_bar_puts_it_back() {
     let group = s.layout(VIEW).groups[0].bounds;
     let grab = BubbleGrab::Bubble { id };
     contact(&mut s, grab, ContactPhase::Down, FAR).unwrap();
-    contact(&mut s, grab, ContactPhase::Move, [group.x + 4., group.y + 4.]).unwrap();
+    act(&mut s, BubbleAction::Drag { grab, phase: ContactPhase::Move, position: [group.x + 4., group.y + 4.], viewport: VIEW, velocity: None, drop_under: crate::DropSurface::Chrome }).unwrap();
     assert!(s.bubble_placements()[0].homing, "the lifted bubble shows it will go back");
-    contact(&mut s, grab, ContactPhase::Up, [group.x + 4., group.y + 4.]).unwrap();
+    act(&mut s, BubbleAction::Drag { grab, phase: ContactPhase::Up, position: [group.x + 4., group.y + 4.], viewport: VIEW, velocity: None, drop_under: crate::DropSurface::Chrome }).unwrap();
     assert!(s.state.workspace.layout.bubbles.bubbles.is_empty());
     invoke(&mut s, CommandId::UndoWorkspace);
     assert_eq!(saved(&s, id), FAR);
-    drag(&mut s, grab, FAR, [600., 8.]);
+    contact(&mut s, grab, ContactPhase::Down, FAR).unwrap();
+    act(&mut s, BubbleAction::Drag { grab, phase: ContactPhase::Move, position: [600., 8.], viewport: VIEW, velocity: None, drop_under: crate::DropSurface::Chrome }).unwrap();
+    act(&mut s, BubbleAction::Drag { grab, phase: ContactPhase::Up, position: [600., 8.], viewport: VIEW, velocity: None, drop_under: crate::DropSurface::Chrome }).unwrap();
     assert!(s.state.workspace.layout.bubbles.bubbles.is_empty());
     let id = take(&mut s, brush(DefaultBrushPreset::PointyPencil), FAR);
     act(&mut s, BubbleAction::PutBack { id }).unwrap();
@@ -916,9 +916,9 @@ fn bubble_edge_dismissal_requires_outward_motion_in_an_unchanged_viewport() {
     contact(&mut s, grab, ContactPhase::Cancel, [0., 0.]).unwrap();
     assert_eq!(s.state.workspace, before, "cancellation coordinates cannot dismiss a bubble");
     contact(&mut s, grab, ContactPhase::Down, FAR).unwrap();
-    act(&mut s, BubbleAction::Drag { grab, phase: ContactPhase::Move, position: FAR, viewport: [600., 400.], velocity: None }).unwrap();
+    act(&mut s, BubbleAction::Drag { grab, phase: ContactPhase::Move, position: FAR, viewport: [600., 400.], velocity: None, drop_under: crate::DropSurface::Canvas }).unwrap();
     assert_eq!(s.bubbles().len(), 1, "resizing the viewport cannot dismiss a stationary contact");
-    act(&mut s, BubbleAction::Drag { grab, phase: ContactPhase::Cancel, position: FAR, viewport: [600., 400.], velocity: None }).unwrap();
+    act(&mut s, BubbleAction::Drag { grab, phase: ContactPhase::Cancel, position: FAR, viewport: [600., 400.], velocity: None, drop_under: crate::DropSurface::Canvas }).unwrap();
     assert_eq!(s.state.workspace, before);
 }
 
@@ -1630,7 +1630,8 @@ fn halos_stay_until_tapped_or_the_brush_changes_while_choosers_close_on_contacts
     let id = take(&mut s, brush(DefaultBrushPreset::PointyPencil), FAR);
     let dial = take_control(&mut s, ToolbarControl::ToolSlot { slot: ToolSlotId::Marquee }, [300., 300.]);
     tap(&mut s, id);
-    chrome(&mut s, ChromeEvent::Contact { position: [100., 700.] }, ChromeFacts::default());
+    let closing = crate::session::surfaces::decide_canvas_mouse(s.open_surfaces());
+    s.close_surfaces(&closing.surface_down).unwrap();
     assert!(view(&s, id).open, "the halo stays");
     s.dispatch(UiAction::SelectBrush { id: DefaultBrushPreset::GPen as u32 }).unwrap();
     assert!(!view(&s, id).open, "another brush closes it");
@@ -1638,12 +1639,15 @@ fn halos_stay_until_tapped_or_the_brush_changes_while_choosers_close_on_contacts
     assert!(!view(&s, id).open, "and it stays closed");
     tap(&mut s, dial);
     tap(&mut s, dial);
-    let item = view(&s, dial).chooser[0].center;
-    chrome(&mut s, ChromeEvent::Contact { position: [300. + item[0], 300. + item[1]] }, ChromeFacts::default());
+    let chooser_id = s.open_surfaces().iter().find(|o| matches!(o.kind, crate::SurfaceKind::BubblePart { bubble, part: crate::BubbleSurfacePart::Chooser } if bubble == dial)).unwrap().id();
+    let on_ring = contact_gestures::decide_surfaces(&crate::session::surfaces::entries_of(s.open_surfaces()), contact_gestures::SurfacePress::control(Some(chooser_id), None, contact_gestures::TapDevice::Mouse, true));
+    assert!(on_ring.is_empty());
+    s.close_surfaces(&on_ring.surface_down).unwrap();
     assert!(!view(&s, dial).chooser.is_empty(), "contacts on the ring keep it");
-    let reply = chrome(&mut s, ChromeEvent::Contact { position: [100., 700.] }, ChromeFacts::default());
+    let outside = crate::session::surfaces::decide_canvas_mouse(s.open_surfaces());
+    let change = s.close_surfaces(&outside.surface_down).unwrap();
     assert!(view(&s, dial).chooser.is_empty());
-    assert_ne!(reply.change.regions & regions::BUBBLES, 0);
+    assert_ne!(change.regions & regions::BUBBLES, 0);
 }
 
 #[test]
@@ -1655,6 +1659,8 @@ fn painting_fades_nearby_bubbles_and_closes_choosers_but_not_the_halo() {
     tap(&mut s, pencil);
     tap(&mut s, layers);
     assert!(view(&s, layers).card.is_some() && view(&s, pencil).open, "opening a card keeps the halo");
+    let dismiss = crate::session::surfaces::decide_canvas_mouse(s.open_surfaces()).surface_down;
+    s.input_with_dismiss(UiInput::Pointer { id: 1, phase: ContactPhase::Down, kind: PointerKind::Pen, button: PointerButton::Primary, position: [300., 380.], time_ns: 1 }, &dismiss).unwrap();
     stroke(&mut s, 1, PenPhase::Down, [300., 380.]);
     assert!(view(&s, pencil).open, "the halo stays while painting");
     assert!(view(&s, layers).card.is_none(), "painting folds the card");
@@ -1697,9 +1703,13 @@ fn the_layers_card_unfolds_flips_to_properties_and_folds() {
     assert_ne!(view(&s, layers).card.unwrap().disclosure, "Properties", "the footer then goes back to all layers");
     act(&mut s, BubbleAction::Properties { id: layers }).unwrap();
     assert!(!view(&s, layers).card.unwrap().properties, "All layers goes back");
-    chrome(&mut s, ChromeEvent::Contact { position: [800., 500. + card.size[1] * 0.5 - 10.] }, ChromeFacts::default());
+    let card_id = s.open_surfaces().iter().find(|o| matches!(o.kind, crate::SurfaceKind::BubblePart { bubble, part: crate::BubbleSurfacePart::Card } if bubble == layers)).unwrap().id();
+    let on_card = contact_gestures::decide_surfaces(&crate::session::surfaces::entries_of(s.open_surfaces()), contact_gestures::SurfacePress::control(Some(card_id), None, contact_gestures::TapDevice::Mouse, true));
+    assert!(on_card.is_empty());
+    s.close_surfaces(&on_card.surface_down).unwrap();
     assert!(view(&s, layers).card.is_some(), "contacts on the card keep it");
-    chrome(&mut s, ChromeEvent::Contact { position: [100., 120.] }, ChromeFacts::default());
+    let outside = crate::session::surfaces::decide_canvas_mouse(s.open_surfaces());
+    s.close_surfaces(&outside.surface_down).unwrap();
     assert!(view(&s, layers).card.is_none(), "a contact elsewhere folds it");
     assert!(act(&mut s, BubbleAction::Properties { id: layers }).is_err());
     s.dispatch(item(&s, "Full").unwrap()).unwrap();
@@ -1710,7 +1720,9 @@ fn the_layers_card_unfolds_flips_to_properties_and_folds() {
     act(&mut s, BubbleAction::MeasureCard { id:layers, measurement:PanelScrollMeasurement {fixed_height:44.,unit_height:40.}, properties_height:395. }).unwrap();
     assert_eq!(view(&s, layers).card.unwrap().size[1], 333., "the host's measurement sizes the card");
     assert!(act(&mut s, BubbleAction::MeasureCard { id:layers, measurement:PanelScrollMeasurement {fixed_height:0.,unit_height:f32::NAN}, properties_height:1. }).is_err());
-    chrome(&mut s, ChromeEvent::Contact { position: [100., 120.] }, ChromeFacts::default());
+    let no_fold = crate::session::surfaces::decide_canvas_mouse(s.open_surfaces());
+    assert!(no_fold.is_empty());
+    s.close_surfaces(&no_fold.surface_down).unwrap();
     assert!(view(&s, layers).card.is_some(), "a card that doesn't fold stays open");
     s.dispatch(item(&s, "Close").unwrap()).unwrap();
     assert!(view(&s, layers).card.is_none());
@@ -1875,7 +1887,7 @@ fn dragging_an_open_palette_closes_it_and_reopening_at_the_edge_stays_inside() {
     let before=s.state.workspace.clone();
     let from=s.bubble_placements().into_iter().find(|p|p.id==id).unwrap().center;
     let grab=BubbleGrab::Bubble {id};
-    let drag=|s:&mut UiSession<Recorder>,phase,position| act(s,BubbleAction::Drag {grab,phase,position,viewport,velocity:None}).unwrap();
+    let drag=|s:&mut UiSession<Recorder>,phase,position| act(s,BubbleAction::Drag {grab,phase,position,viewport,velocity:None,drop_under:crate::DropSurface::Canvas}).unwrap();
     drag(&mut s,ContactPhase::Down,from);
     assert!(view(&s,id).pill.is_none(),"Dragging closes the palette; its always-published pill rectangle is not a visible surface");
     let edge=[work.x+work.width-12.,work.y+work.height-12.];
@@ -2143,7 +2155,8 @@ fn color_beads_pick_select_and_switch_palettes() {
     tap_bead(&mut s, id, Bead::Swatch { index: 0 });
     assert!(view(&s, id).pill.is_none(), "picking a color closes the name");
     tap_bead(&mut s, id, Bead::Palettes);
-    chrome(&mut s, ChromeEvent::Contact { position: [100., 120.] }, ChromeFacts::default());
+    let outside = crate::session::surfaces::decide_canvas_mouse(s.open_surfaces());
+    s.close_surfaces(&outside.surface_down).unwrap();
     assert!(view(&s, id).pill.is_none(), "so does a contact elsewhere");
     let options = BubbleOptions { palette: false, ..view(&s, id).options };
     act(&mut s, BubbleAction::SetOptions { id, options }).unwrap();
@@ -2327,7 +2340,10 @@ fn toolbars_can_stay_in_zen_mode() {
         let bounds = find_group(&s, VIEW, |g| g.id == group).bounds;
         let inside = [bounds.x + bounds.width * 0.5, bounds.y + bounds.height * 0.5];
         let id = take(&mut s, brush(DefaultBrushPreset::PointyPencil), FAR);
-        drag(&mut s, BubbleGrab::Bubble { id }, FAR, inside);
+        let grab = BubbleGrab::Bubble { id };
+        contact(&mut s, grab, ContactPhase::Down, FAR).unwrap();
+        act(&mut s, BubbleAction::Drag { grab, phase: ContactPhase::Move, position: inside, viewport: VIEW, velocity: None, drop_under: crate::DropSurface::Chrome }).unwrap();
+        act(&mut s, BubbleAction::Drag { grab, phase: ContactPhase::Up, position: inside, viewport: VIEW, velocity: None, drop_under: crate::DropSurface::Chrome }).unwrap();
         assert!(s.state.workspace.layout.bubbles.bubbles.is_empty(), "a toolbar shown in Zen takes bubbles back");
         invoke(&mut s, CommandId::UndoWorkspace);
         assert_eq!(s.state.workspace.layout.bubbles.bubbles.len(), 1);
@@ -2369,11 +2385,14 @@ fn an_edge_swipe_in_zen_peeks_that_edges_toolbars_until_a_contact_elsewhere() {
         assert!(find_group(&s, VIEW, |g| g.id == group.id).zen_kept);
         assert!(s.zen_keeps(group.id), "swiping in from the edge shows its toolbar");
         touch(&mut s, ContactPhase::Up, at(60.));
-        let inside = [group.bounds.x + group.bounds.width * 0.5, group.bounds.y + group.bounds.height * 0.5];
-        chrome(&mut s, ChromeEvent::Contact { position: inside }, ChromeFacts::default());
+        let zen_id = s.open_surfaces().iter().find(|o| matches!(o.kind, crate::SurfaceKind::ZenPeek { edge: e } if e == edge)).unwrap().id();
+        let on_zen = contact_gestures::decide_surfaces(&crate::session::surfaces::entries_of(s.open_surfaces()), contact_gestures::SurfacePress::control(Some(zen_id), None, contact_gestures::TapDevice::Mouse, true));
+        assert!(on_zen.is_empty());
+        s.close_surfaces(&on_zen.surface_down).unwrap();
         assert!(s.zen_keeps(group.id), "using the peeked toolbar keeps it");
-        let hidden = chrome(&mut s, ChromeEvent::Contact { position: [600., 450.] }, ChromeFacts::default());
-        assert_ne!(hidden.change.regions & regions::LAYOUT, 0);
+        let outside = crate::session::surfaces::decide_canvas_mouse(s.open_surfaces());
+        let hidden = s.close_surfaces(&outside.surface_down).unwrap();
+        assert_ne!(hidden.regions & regions::LAYOUT, 0);
         assert!(!find_group(&s, VIEW, |g| g.id == group.id).zen_kept);
         assert!(!s.zen_keeps(group.id), "a contact elsewhere hides it again");
         touch(&mut s, ContactPhase::Down, [600., 450.]);
@@ -3354,7 +3373,7 @@ fn a_held_tile_dropped_outside_any_dock_and_its_toolbar_becomes_a_bubble_at_the_
     let nudge = [from[0] + 2., from[1] + 2.];
     for (drop, bubbles) in [(nudge, 0), (FAR, 1)] {
         for (phase, at) in [(ContactPhase::Down, from), (ContactPhase::Move, [from[0] + 40., from[1] + 40.]), (ContactPhase::Move, drop), (ContactPhase::Up, drop)] {
-            s.dispatch(UiAction::DragWorkspace { item, phase, position: at, viewport: VIEW, tabs: Default::default() }).unwrap();
+            s.dispatch(UiAction::DragWorkspace { item, phase, position: at, viewport: VIEW, tabs: Default::default(), drop_under: crate::DropSurface::Canvas }).unwrap();
         }
         assert_eq!(s.bubbles().len(), bubbles, "drop at {drop:?}");
     }
@@ -3431,7 +3450,6 @@ fn pulling_bubble_from_full_height_brush_drawer_clears_stale_drawer_bounds_and_s
     assert_eq!(drawer.brush_family(), Some(BrushSetFamily::Drawing));
     assert!(s.state.brush_settings.as_ref().is_some_and(|b| b.anchored));
     let placement = s.state.customization.drawer_placement(&drawer, &s.layout_resolve_input(), VIEW, &[]).expect("placement");
-    s.interaction.facts.content_drawer = Some(placement.bounds);
     let inside_old_drawer = [placement.bounds.x + 24., placement.bounds.y + placement.bounds.height * 0.6];
     assert!(placement.bounds.contains(inside_old_drawer[0], inside_old_drawer[1]));
 
@@ -3440,9 +3458,8 @@ fn pulling_bubble_from_full_height_brush_drawer_clears_stale_drawer_bounds_and_s
     contact(&mut s, grab, ContactPhase::Move, [520., 460.]).unwrap();
     assert!(s.state.customization.drawer.is_none());
     assert!(s.state.brush_settings.is_none());
-    assert!(s.interaction.facts.content_drawer.is_none());
-    contact(&mut s, grab, ContactPhase::Move, inside_old_drawer).unwrap();
-    contact(&mut s, grab, ContactPhase::Up, inside_old_drawer).unwrap();
+    act(&mut s, BubbleAction::Drag { grab, phase: ContactPhase::Move, position: inside_old_drawer, viewport: VIEW, velocity: None, drop_under: crate::DropSurface::Canvas }).unwrap();
+    act(&mut s, BubbleAction::Drag { grab, phase: ContactPhase::Up, position: inside_old_drawer, viewport: VIEW, velocity: None, drop_under: crate::DropSurface::Canvas }).unwrap();
     assert_eq!(s.state.workspace.layout.bubbles.bubbles.len(), 1);
 }
 

@@ -122,10 +122,6 @@ impl<R: CanvasRenderer> UiSession<R> {
             TouchGesture::Tap(fingers) => {
                 let trigger = match fingers { 2 => "touch.tap.2", 3 => "touch.tap.3", 4 => "touch.tap.4", _ => return Ok(()) };
                 if let Some(menu) = self.state.settings.quick_menu_for_gesture(trigger, self.state.platform, &self.state.localization) {
-                    if self.quick_menu.closed_by_touch_down == Some(menu) {
-                        reply.handled = true;
-                        return Ok(());
-                    }
                     UiAction::QuickMenu { action: QuickMenuAction::Toggle { menu, origin: self.quick_menu.tap_midpoint } }
                 } else {
                     let Some(action) = self.trigger_action(self.state.settings.gesture_binding(trigger)) else { return Ok(()); };

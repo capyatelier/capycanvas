@@ -3,7 +3,7 @@ use layer_ui::{
     BubbleAction, BubbleAdjustment, BubbleCard, BubbleGrab, BubbleHit, BubblePresentation, ContactPhase, Panel, UiAction, UiSnapshot,
 };
 use layer_ui_kit::components::bubble::{
-    BubbleA11y, BubbleBinding, BubbleDown, BubbleFeedback, BubbleInteraction, BubbleTextures, paint_bubble,
+    BubbleA11y, BubbleBinding, BubbleDown, BubbleFeedback, BubbleInteraction, BubbleSurfaceSlots, BubbleTextures, paint_bubble,
 };
 use layer_ui_kit::components::row_drag::RowPull;
 use crate::{
@@ -16,7 +16,7 @@ use crate::{
     retained::CapyPaintCtx,
 };
 
-const BUBBLE_NODE_BASE: u64 = 85_000;
+pub(crate) const BUBBLE_NODE_BASE: u64 = 85_000;
 
 pub use layer_ui_kit::components::bubble::BubblePart;
 
@@ -24,8 +24,15 @@ impl BubbleBinding for AppIntent {
     fn tap(id: u32, position: [f32; 2]) -> Self {
         Self::from(UiAction::Bubble { action: BubbleAction::Tap { id, position } })
     }
-    fn drag(grab: BubbleGrab, phase: ContactPhase, position: [f32; 2], viewport: [f32; 2], velocity: Option<[f32; 2]>) -> Self {
-        Self::from(UiAction::Bubble { action: BubbleAction::Drag { grab, phase, position, viewport, velocity } })
+    fn drag(
+        grab: BubbleGrab,
+        phase: ContactPhase,
+        position: [f32; 2],
+        viewport: [f32; 2],
+        velocity: Option<[f32; 2]>,
+        drop_under: layer_ui::DropSurface,
+    ) -> Self {
+        Self::from(UiAction::Bubble { action: BubbleAction::Drag { grab, phase, position, viewport, velocity, drop_under } })
     }
     fn adjust(id: u32, part: BubbleAdjustment, phase: ContactPhase, local: [f32; 2]) -> Self {
         Self::from(UiAction::Bubble { action: part.action(id, phase, local) })
@@ -66,12 +73,10 @@ impl BubblesController {
         state: &mut HostState, layout: &crate::host::LayoutTree, event: &PointerEvent, hit: Option<LocalHit>,
     ) -> Update<AppIntent> {
         let down = (event.phase == PointerPhase::Down).then(|| bubble_down(layout, hit?)).flatten();
-        let area = bubble_work_area(state.snapshot.as_deref(), layout.resolved.as_deref(), event.viewport);
-        state.bubbles.interaction.set_work_area(area);
-        let live: &[BubblePresentation] = state.snapshot.as_deref().map_or(&[], |s| &s.bubbles[..]);
-        let placements = state.snapshot.as_deref().map_or(&[][..], |s| &s.bubble_placements[..]);
         let mut effect = BubbleFeedback::default();
-        let update = state.bubbles.interaction.handle_pointer(event, down, live, placements, || state.shell.next_action_seq(), &mut effect);
+        let update = with_bubble_interaction(state, layout, event.viewport, Some(event.source), |interaction, live, placements, drop_at, next_action_seq| {
+            interaction.handle_pointer(event, down, live, layer_ui_kit::components::bubble::BubbleDropHooks { placements, drop_at, next_action_seq }, &mut effect)
+        });
         match effect {
             BubbleFeedback::None => {}
             BubbleFeedback::Grabbing => { state.shell.set_capture_cursor(Some(ctk_scene::CursorIcon::Grabbing)); }
@@ -84,27 +89,76 @@ impl BubblesController {
         hit: Option<LocalHit>, viewport: [f32; 2],
     ) -> Update<AppIntent> {
         let Some(down) = hit.and_then(|hit| bubble_down(layout, hit)) else { return Update::consumed() };
-        let area = bubble_work_area(state.snapshot.as_deref(), layout.resolved.as_deref(), viewport);
-        state.bubbles.interaction.set_work_area(area);
-        let placements = state.snapshot.as_deref().map_or(&[][..], |s| &s.bubble_placements[..]);
         let settings = layout.snapshot.as_deref().map(|snap| &snap.settings.settings);
         let history = |fingers| settings?.color_history_tap(fingers).map(|action| AppIntent::from(UiAction::Color { action }));
-        state.bubbles.interaction.contact_gesture(gesture, down, placements, viewport, history, || state.shell.next_action_seq())
+        with_bubble_interaction(state, layout, viewport, None, |interaction, _, placements, drop_at, next_action_seq| {
+            interaction.contact_gesture(gesture, down, viewport, history, layer_ui_kit::components::bubble::BubbleDropHooks { placements, drop_at, next_action_seq })
+        })
     }
-    pub(crate) fn row_pull<'a>(
-        state: &'a mut HostState, layout: &crate::host::LayoutTree, viewport: [f32; 2],
-    ) -> RowPull<'a, impl FnOnce() -> u64 + 'a> {
-        let area = bubble_work_area(state.snapshot.as_deref(), layout.resolved.as_deref(), viewport);
-        state.bubbles.interaction.set_work_area(area);
-        let (live, placements) = state.snapshot.as_deref().map_or((&[][..], &[][..]), |s| (&s.bubbles[..], &s.bubble_placements[..]));
-        RowPull { bubbles: &mut state.bubbles.interaction, live, placements, next_action_seq: || state.shell.next_action_seq() }
+    pub(crate) fn with_row_pull<R>(
+        state: &mut HostState,
+        layout: &crate::host::LayoutTree,
+        viewport: [f32; 2],
+        source: Option<ctk::PointerSource>,
+        f: impl FnOnce(
+            RowPull<
+                '_,
+                &dyn Fn([f32; 2], Option<u32>) -> layer_ui::DropSurface,
+                &mut dyn FnMut() -> u64,
+            >,
+        ) -> R,
+    ) -> R {
+        with_bubble_interaction(state, layout, viewport, source, |bubbles, live, placements, drop_at, next_action_seq| {
+            f(RowPull { bubbles, live, placements, drop_at, next_action_seq })
+        })
     }
     pub(crate) fn track_pull_in(
         state: &mut HostState, layout: &crate::host::LayoutTree, event: &PointerEvent,
     ) -> (ctk::PullStep, Update<AppIntent>) {
-        let pull = Self::row_pull(state, layout, event.viewport);
-        pull.bubbles.track_pull(event, pull.live, pull.placements, pull.next_action_seq)
+        Self::with_row_pull(state, layout, event.viewport, Some(event.source), |pull| {
+            pull.bubbles.track_pull(event, pull.live, pull.placements, pull.drop_at, pull.next_action_seq)
+        })
     }
+}
+
+pub(crate) fn drop_surface_for_bubble(
+    layout: Option<&crate::host::LayoutTree>,
+    scroll_offsets: &[ctk::ScrollHitOffset],
+    source: Option<ctk::PointerSource>,
+    pos: [f32; 2],
+    lifted: Option<u32>,
+) -> layer_ui::DropSurface {
+    layout.map_or(layer_ui::DropSurface::Canvas, |layout| {
+        layout.drop_surface_at(pos, scroll_offsets, source, crate::host::DraggedSurface::Bubble(lifted))
+    })
+}
+
+fn with_bubble_interaction<R>(
+    state: &mut HostState,
+    layout: &crate::host::LayoutTree,
+    viewport: [f32; 2],
+    source: Option<ctk::PointerSource>,
+    f: impl FnOnce(
+        &mut BubbleInteraction,
+        &[BubblePresentation],
+        &[layer_ui::BubblePlacement],
+        &dyn Fn([f32; 2], Option<u32>) -> layer_ui::DropSurface,
+        &mut dyn FnMut() -> u64,
+    ) -> R,
+) -> R {
+    state.bubbles.interaction.set_work_area(bubble_work_area(
+        state.snapshot.as_deref(),
+        layout.resolved.as_deref(),
+        viewport,
+    ));
+    let mut offsets = Vec::new();
+    state.layout.scroll_hit_offsets(Some(state), None, &mut offsets);
+    let live: &[BubblePresentation] = state.snapshot.as_deref().map_or(&[], |s| &s.bubbles[..]);
+    let placements = state.snapshot.as_deref().map_or(&[][..], |s| &s.bubble_placements[..]);
+    let host_layout = &state.layout;
+    let drop_at = |pos, lifted| drop_surface_for_bubble(Some(host_layout), &offsets, source, pos, lifted);
+    let mut next_seq = || state.shell.next_action_seq();
+    f(&mut state.bubbles.interaction, live, placements, &drop_at, &mut next_seq)
 }
 
 pub(crate) fn bubble_work_area(
@@ -132,7 +186,14 @@ fn bubble_down(layout: &crate::host::LayoutTree, hit: LocalHit) -> Option<Bubble
 
 pub(crate) fn gesture_offers(layout: &crate::host::LayoutTree, hit: LocalHit, source: ctk::PointerSource, pos: [f32; 2]) -> ctk::LeafOffers {
     let Some(down) = bubble_down(layout, hit) else { return ctk::LeafOffers::NONE };
-    BubbleInteraction::gesture_offers(down, source, pos)
+    let mut offers = BubbleInteraction::gesture_offers(down, source, pos);
+    if matches!(
+        layout.parts.bubble(hit),
+        Some(BubblePart::Face { .. } | BubblePart::HistoryHalf { .. } | BubblePart::Wheel { .. })
+    ) {
+        offers.drag_keeps = Some(layer_ui::steer_quick_menu_drag());
+    }
+    offers
 }
 
 pub(crate) fn additional_contact_reach(layout: &crate::host::LayoutTree, hit: LocalHit) -> Option<ctk_scene::Rect> {
@@ -216,13 +277,20 @@ fn build_bubble(snap: &UiSnapshot, bubble: &BubblePresentation, ctx: &CapyCtx<'_
             visual,
             &interaction.motion_frame(bubble),
             Some(ids),
+            BubbleSurfaceSlots {
+                chooser: crate::hit::BUBBLE_SLOT_CHOOSER,
+                pill: crate::hit::BUBBLE_SLOT_PILL,
+                card: crate::hit::BUBBLE_SLOT_CARD,
+            },
             |part| parts.register_hit(mount, part.part_key(), part),
         );
         if let (Some(card), Some(output)) = (&bubble.view.card, output) {
-            out.stamp_owner(owner);
-            out.with_clip(painted.clip.0, painted.clip.1, |out| out.with_surface_motion(card_moving, |out| {
-                paint_mounted_panel(s, f, &f.theme, out, PanelSlot::Bubble(id), card_panel(card), (painted.face_rect, painted.clip.1), ids.card, snap, None, None, output);
-            }));
+            out.in_surface(crate::hit::BUBBLE_SLOT_CARD, |out| {
+                out.stamp_owner(owner);
+                out.with_clip(painted.clip.0, painted.clip.1, |out| out.with_surface_motion(card_moving, |out| {
+                    paint_mounted_panel(s, f, &f.theme, out, PanelSlot::Bubble(id), card_panel(card), (painted.face_rect, painted.clip.1), ids.card, snap, None, None, output);
+                }));
+            });
         }
         painted
     });
@@ -309,7 +377,7 @@ mod tests {
             (ContactPhase::Up, at),
         ] {
             let _ = session.dispatch(UiAction::Bubble {
-                action: BubbleAction::Drag { grab, phase, position: pos, viewport: vp, velocity: None },
+                action: BubbleAction::Drag { grab, phase, position: pos, viewport: vp, velocity: None, drop_under: layer_ui::DropSurface::Canvas },
             });
         }
         session.state().workspace.layout.bubbles.bubbles.last().expect("spawned bubble").id
@@ -492,10 +560,10 @@ mod tests {
         let _ = session.finish_workspace_startup();
         for _ in 0..2 { session.dispatch(UiAction::Layer { action: LayerAction::New { group: false, clipped: false } }).unwrap(); }
         let id = spawn_bubble(&mut session, grab, [720., 450.]);
-        let mut folded = (*snap(&mut session, None, 1)).clone();
-        let bubble = std::sync::Arc::make_mut(&mut folded.bubbles).iter_mut().find(|b| b.view.id == id).unwrap();
-        bubble.view.card = None;
-        let view = bubble.view.clone();
+        session.dispatch(UiAction::Bubble { action: BubbleAction::Close { id } }).unwrap();
+        let folded = (*snap(&mut session, None, 1)).clone();
+        let view = folded.bubbles.iter().find(|b| b.view.id == id).unwrap().view.clone();
+        assert!(view.card.is_none());
         assert!(view.layers >= 3, "{} layers", view.layers);
         let layer = view.layer.expect("the face shows the current layer");
         let mut host = WorkspaceHost::new();
@@ -719,7 +787,14 @@ mod tests {
         let crossed = pointer(&mut host, ContactPhase::Move, dest, 11);
         let grab = BubbleGrab::Variant { variant: ToolVariant::BrushPreset { id: 1 } };
         assert!(crossed.ui_actions().eq([ContactPhase::Down, ContactPhase::Move].map(|phase| UiAction::Bubble {
-            action: BubbleAction::Drag { grab, phase, position: dest, viewport: vp, velocity: None }
+            action: BubbleAction::Drag {
+                grab,
+                phase,
+                position: dest,
+                viewport: vp,
+                velocity: None,
+                drop_under: layer_ui::DropSurface::Canvas,
+            }
         }).iter()));
         for action in crossed.into_ui_actions() { session.dispatch(action).unwrap(); }
         let s1 = snap(&mut session, Some(&s0), 2);
@@ -854,23 +929,28 @@ mod tests {
         let [w, h] = bubbles[0].view.face;
         let face_rect = ctk_scene::Rect::new(100. - w * 0.5, 100. - h * 0.5, w, h);
         let input = |part: Option<BubblePart>| part.map(|part| BubbleDown { part, face: face_rect, presented: &bubbles[0] });
-        let down = interaction.handle_pointer::<AppIntent>(&PointerEvent::touch(1, PointerPhase::Down, [100., 100.], [240., 240.], 0), input(Some(face)), bubbles, &snapshot.bubble_placements, || 1, &mut effect);
+        let hooks = |seq| layer_ui_kit::components::bubble::BubbleDropHooks {
+            placements: &snapshot.bubble_placements,
+            drop_at: |_, _| layer_ui::DropSurface::Canvas,
+            next_action_seq: move || seq,
+        };
+        let down = interaction.handle_pointer::<AppIntent, _, _>(&PointerEvent::touch(1, PointerPhase::Down, [100., 100.], [240., 240.], 0), input(Some(face)), bubbles, hooks(1), &mut effect);
         assert!(down.consumed && down.ops.is_empty());
         let visual = |interaction: &BubbleInteraction| interaction.visual_state(id, &snapshot.bubble_placements, ids, |_, _| Interaction::HOVER);
         assert_eq!(visual(&interaction).face, Interaction::PRESSED);
         interaction.step_layout_motion(&snapshot.bubbles, &snapshot.bubble_placements, 0, &[], 0, false);
-        let moved = interaction.handle_pointer::<AppIntent>(&PointerEvent::touch(1, PointerPhase::Move, [100. + PULL_OUT_THRESHOLD + 1., 100.], [240., 240.], 1), input(None), bubbles, &snapshot.bubble_placements, || 1, &mut effect);
+        let moved = interaction.handle_pointer::<AppIntent, _, _>(&PointerEvent::touch(1, PointerPhase::Move, [100. + PULL_OUT_THRESHOLD + 1., 100.], [240., 240.], 1), input(None), bubbles, hooks(1), &mut effect);
         assert_eq!(moved.ops.len(), 2);
         assert!(visual(&interaction).lifted && effect == BubbleFeedback::Grabbing);
         assert_eq!(visual(&interaction).face, Interaction::NONE);
         let release_pos = [100. + PULL_OUT_THRESHOLD + 11., 100.];
-        let _ = interaction.handle_pointer::<AppIntent>(&PointerEvent::touch(1, PointerPhase::Move, release_pos, [240., 240.], 2), input(None), bubbles, &snapshot.bubble_placements, || 1, &mut effect);
+        let _ = interaction.handle_pointer::<AppIntent, _, _>(&PointerEvent::touch(1, PointerPhase::Move, release_pos, [240., 240.], 2), input(None), bubbles, hooks(1), &mut effect);
         interaction.step_layout_motion(&snapshot.bubbles, &snapshot.bubble_placements, 0, &[], 2, false);
         interaction.step_layout_motion(&snapshot.bubbles, &snapshot.bubble_placements, 0, &[], 60_000_001, false);
         assert!(visual(&interaction).lift_scale > 1.);
         assert!(visual(&interaction).lift_scale < layer_ui_kit::components::bubble::BUBBLE_LIFTED_SCALE);
-        let up = interaction.handle_pointer::<AppIntent>(&PointerEvent::touch(1, PointerPhase::Up, release_pos, [240., 240.], 61_000_000),
-            input(None), bubbles, &snapshot.bubble_placements, || 8, &mut effect);
+        let up = interaction.handle_pointer::<AppIntent, _, _>(&PointerEvent::touch(1, PointerPhase::Up, release_pos, [240., 240.], 61_000_000),
+            input(None), bubbles, hooks(8), &mut effect);
         assert!(up.consumed && up.ops.len() == 1);
         assert!(!interaction.has_active_interaction(), "a released drag is no live contact");
         let session_center = snapshot.bubble_placements.iter().find(|p| p.id == id).unwrap().center;
@@ -881,9 +961,9 @@ mod tests {
         interaction.step_layout_motion(&snapshot.bubbles, &snapshot.bubble_placements, 9, &[], 62_000_000, true);
         assert_eq!(visual(&interaction).lift_scale, 1.);
         assert!(!interaction.has_layout_motion());
-        let again = interaction.handle_pointer::<AppIntent>(&PointerEvent::touch(2, PointerPhase::Down, [100., 100.], [240., 240.], 70_000_000), input(Some(face)), bubbles, &snapshot.bubble_placements, || 9, &mut effect);
+        let again = interaction.handle_pointer::<AppIntent, _, _>(&PointerEvent::touch(2, PointerPhase::Down, [100., 100.], [240., 240.], 70_000_000), input(Some(face)), bubbles, hooks(9), &mut effect);
         assert!(again.consumed);
-        let dragged = interaction.handle_pointer::<AppIntent>(&PointerEvent::touch(2, PointerPhase::Move, [100. + PULL_OUT_THRESHOLD + 5., 100.], [240., 240.], 71_000_000), input(None), bubbles, &snapshot.bubble_placements, || 9, &mut effect);
+        let dragged = interaction.handle_pointer::<AppIntent, _, _>(&PointerEvent::touch(2, PointerPhase::Move, [100. + PULL_OUT_THRESHOLD + 5., 100.], [240., 240.], 71_000_000), input(None), bubbles, hooks(9), &mut effect);
         assert_eq!(dragged.ops.len(), 2, "the next drag on the face moves the bubble although the last release was never acked");
         assert!(interaction.has_active_interaction());
     }
@@ -2178,6 +2258,7 @@ mod tests {
         let brush_id = spawn_bubble(&mut session, brush_grab, [500., 450.]);
         let color_id = spawn_bubble(&mut session, color_grab, [800., 450.]);
         let layers_id = spawn_bubble(&mut session, layers_grab, [1100., 450.]);
+        session.dispatch(UiAction::Bubble { action: BubbleAction::Close { id: layers_id } }).unwrap();
 
         let mut seq = 1u64;
         for (choice, transparency) in [(2, Transparency::Medium), (0, Transparency::Off)] {
@@ -2187,10 +2268,7 @@ mod tests {
             assert_eq!(session.state().settings.transparency, transparency);
             for dark in [false, true] {
                 seq += 1;
-                let mut snapshot = (*snap(&mut session, None, seq)).clone();
-                if let Some(layers) = std::sync::Arc::make_mut(&mut snapshot.bubbles).iter_mut().find(|b| b.view.id == layers_id) {
-                    layers.view.card = None;
-                }
+                let snapshot = (*snap(&mut session, None, seq)).clone();
                 let mut host = WorkspaceHost::new();
                 host.update_snapshot(std::sync::Arc::new(snapshot), 0);
                 let (built, inventory) = host.build_scene_with_inventory(vp, 1.0, Some(dark), 1);
@@ -2289,7 +2367,7 @@ mod tests {
             let dispatch_out = |host: &mut WorkspaceHost, session: &mut UiSession<StubRenderer>, out: crate::UiEventOutcome, seq: &mut u64| {
                 for op in out.ops {
                     match op {
-                        crate::AppOutputOp::Action(crate::SessionCommand::Ui(action)) => {
+                        crate::AppOutputOp::Action(crate::SessionCommand::Ui { action, .. }) => {
                             *seq = host.next_action_seq();
                             session.dispatch(action).unwrap();
                         }

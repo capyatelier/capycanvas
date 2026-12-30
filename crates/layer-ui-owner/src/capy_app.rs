@@ -1043,6 +1043,7 @@ impl ContentEventSink for CapyContentSink {
                 button,
                 position_physical,
                 time,
+                dismiss_surfaces,
             } => {
                 self.owner.send(OwnerMsg::Pointer {
                     id,
@@ -1050,6 +1051,7 @@ impl ContentEventSink for CapyContentSink {
                     button: to_pointer_button(button),
                     position_physical,
                     time,
+                    dismiss_surfaces,
                 });
             }
             RoutedContentEvent::PointerHover(hover) => {
@@ -1082,6 +1084,7 @@ impl ContentEventSink for CapyContentSink {
                     time: contact.time,
                     cancel_reason: to_touch_cancel_reason(contact.cancel_reason),
                     navigation_only: contact.navigation_only,
+                    dismiss_surfaces: contact.dismiss_surfaces,
                 }).collect()));
             }
             RoutedContentEvent::Pinch {
@@ -1108,9 +1111,9 @@ impl ContentEventSink for CapyContentSink {
             }
             RoutedContentEvent::Scroll(scroll) => self.owner.send(OwnerMsg::Scroll(scroll)),
             RoutedContentEvent::StopScroll => self.owner.send(OwnerMsg::StopScroll),
-            RoutedContentEvent::Contact { batch, .. } => {
+            RoutedContentEvent::Contact { batch, dismiss_surfaces, .. } => {
                 let info = self.resolve_pen_info(batch.device());
-                self.owner.send(OwnerMsg::Contact { batch, info });
+                self.owner.send(OwnerMsg::Contact { batch, info, dismiss_surfaces });
             }
             RoutedContentEvent::PenSurfaceContact { batch } => {
                 let info = self.resolve_pen_info(batch.device());
@@ -1165,7 +1168,7 @@ pub struct CapyCtkApp {
     owner_keys: Vec<KeyPress>,
     owner_repeat: Option<ctk::HeldKey>,
     key_modifiers: ctk::KeyModifiers,
-    last_pointer_logical: Option<[f32; 2]>,
+    last_pointer: Option<([f32; 2], Option<ctk::PointerSource>)>,
     quick_menu_key_presses: Vec<(u32, String, [f32; 2], u64)>,
     quick_menu_pen_press: Option<(layer_ui::PenButton, [f32; 2], u64)>,
 }
@@ -1180,6 +1183,10 @@ pub(crate) fn press_button_to_pen(button: content_input::PressButton) -> Option<
 }
 
 impl CapyCtkApp {
+    pub fn menu_live(&self) -> bool {
+        self.host.menu_live()
+    }
+
     pub fn new(non_canvas_focus: Arc<AtomicBool>, owner: OwnerSender, chrome: Arc<CapyChrome>) -> Self {
         let host = WorkspaceHost::new();
         Self {
@@ -1206,7 +1213,7 @@ impl CapyCtkApp {
             owner_keys: Vec::new(),
             owner_repeat: None,
             key_modifiers: ctk::KeyModifiers::default(),
-            last_pointer_logical: None,
+            last_pointer: None,
             quick_menu_key_presses: Vec::new(),
             quick_menu_pen_press: None,
         }
@@ -1217,7 +1224,7 @@ impl CapyCtkApp {
         source: layer_ui::QuickMenuHoldSource,
         start: [f32; 2],
         start_ns: u64,
-        current: [f32; 2],
+        (current, pointer_source): ([f32; 2], Option<ctk::PointerSource>),
         now_ns: u64,
         outcome: &mut InputOutcome<CapyAction>,
     ) {
@@ -1228,7 +1235,7 @@ impl CapyCtkApp {
         let policy = self.host.gesture_policy();
         let moved = !busy && policy.moved_past(start, current);
         let held_long = !busy && now_ns.saturating_sub(start_ns) >= policy.hold_ns();
-        let pick = moved.then(|| self.host.quick_menu_pick_at(current)).flatten();
+        let pick = moved.then(|| self.host.quick_menu_pick_at(current, pointer_source)).flatten();
         let seq = self.host.next_action_seq();
         outcome.push_action(CapyAction(OwnerMsg::DispatchAsync {
             action: UiAction::QuickMenu {
@@ -1241,6 +1248,7 @@ impl CapyCtkApp {
             },
             seq,
             accepted_ns: now_ns,
+            surface: None,
         }));
     }
 
@@ -1253,7 +1261,7 @@ impl CapyCtkApp {
             ctk::KeyEnd::Released(keysym) => {
                 if let Some(pos) = self.quick_menu_key_presses.iter().position(|(sym, ..)| ctk::keysym_eq_ignore_case(*sym, keysym)) {
                     let (_, key, start, start_ns) = self.quick_menu_key_presses.swap_remove(pos);
-                    let current = self.last_pointer_logical.unwrap_or(start);
+                    let current = self.last_pointer.unwrap_or((start, None));
                     self.finish_quick_menu_hold(
                         layer_ui::QuickMenuHoldSource::Key { key },
                         start,
@@ -1322,7 +1330,7 @@ impl CapyCtkApp {
         let dirty = AppDirty { rebuild: out.needs_rebuild, a11y: out.a11y_changed };
         let consumed = out.consumed;
         let ops = out.ops.into_iter().map(|op| op.map_action(|command| CapyAction(match command {
-            SessionCommand::Ui(action) => { let seq = self.host.next_action_seq(); self.host.bind_gallery_dispatch_seq(&action, seq); OwnerMsg::DispatchAsync { action, seq, accepted_ns } }
+            SessionCommand::Ui { action, surface } => { let seq = self.host.next_action_seq(); self.host.bind_gallery_dispatch_seq(&action, seq); OwnerMsg::DispatchAsync { action, seq, accepted_ns, surface } }
             SessionCommand::Proof(action) => OwnerMsg::DispatchProofAsync { action, seq: self.host.next_action_seq(), accepted_ns },
             SessionCommand::SelectDrawingTab(id) => OwnerMsg::SelectDrawingTab(id),
             SessionCommand::CloseDrawingTab(id) => OwnerMsg::CloseDrawingTab(id),
@@ -1408,15 +1416,16 @@ impl CtkApp for CapyCtkApp {
                 modifiers,
                 press_grant,
                 presentation,
+                popup_state,
                 input_ns,
                 now_ns,
                 window_leave,
                 palm,
             } => {
                 if window_leave || phase == ctk::PointerPhase::Leave {
-                    self.last_pointer_logical = None;
+                    self.last_pointer = None;
                 } else if pos.iter().all(|v| v.is_finite()) {
-                    self.last_pointer_logical = Some(pos);
+                    self.last_pointer = Some((pos, Some(source)));
                 }
                 let ev = PointerEvent::from_source(source, phase, pos, viewport, now_ns)
                     .with_device_ns(input_ns)
@@ -1424,8 +1433,7 @@ impl CtkApp for CapyCtkApp {
                     .with_palm(palm)
                     .with_modifiers(modifiers)
                     .with_press_grant(press_grant);
-                let (scene_seq, captured, captured_transforms) = input_geometry(presentation.as_deref());
-                let out = self.host.dispatch_pointer_for_sample(ev, scene_seq, captured, captured_transforms);
+                let out = self.host.dispatch_pointer_routed(ev, input_geometry(presentation.as_deref()), popup_state);
                 self.convert_outcome(out, now_ns)
             }
             AppInput::PointerSecondary {
@@ -1433,25 +1441,28 @@ impl CtkApp for CapyCtkApp {
                 pos,
                 modifiers,
                 presentation,
+                popup_state,
                 input_ns: _,
                 now_ns,
             } => {
-                let out = self.host.secondary_click_for_sample(
+                let out = self.host.secondary_click_routed(
                     ctk::SecondaryClickEvent { source, pos, modifiers, now_ns },
                     input_geometry(presentation.as_deref()),
+                    popup_state,
                 );
                 self.convert_outcome(out, now_ns)
             }
             AppInput::PointerHover { pos, source, modifiers, input_ns: _, now_ns } => {
-                self.last_pointer_logical = pos.filter(|p| p.iter().all(|v| v.is_finite()));
+                self.last_pointer = pos.filter(|p| p.iter().all(|v| v.is_finite())).map(|p| (p, source));
                 let out = self.host.pointer_hover_with(pos, source, modifiers, now_ns);
                 self.convert_outcome(out, now_ns)
             }
             AppInput::PenButton { button, pos, canceled, now_ns, .. } => {
+                let pen_source = Some(ctk::PointerSource::Pen { tool_id: 0 });
                 let finite = pos.iter().all(|v| v.is_finite());
-                let over_canvas = !canceled && finite && !self.host.pointer_hits_chrome(pos);
+                let over_canvas = !canceled && finite && !self.host.pointer_hits_chrome(pos, pen_source);
                 if finite && !canceled {
-                    self.last_pointer_logical = Some(pos);
+                    self.last_pointer = Some((pos, pen_source));
                 }
                 let mut outcome = InputOutcome::default();
                 let held = (!canceled).then(|| press_button_to_pen(button)).flatten();
@@ -1462,18 +1473,18 @@ impl CtkApp for CapyCtkApp {
                         && Some(prev_pen) != held
                     {
                         self.quick_menu_pen_press = None;
-                        let current = if finite { pos } else { self.last_pointer_logical.unwrap_or(start) };
+                        let current = if finite { pos } else { self.last_pointer.map_or(start, |(p, _)| p) };
                         self.finish_quick_menu_hold(
                             layer_ui::QuickMenuHoldSource::PenButton { button: prev_pen },
                             start,
                             start_ns,
-                            current,
+                            (current, pen_source),
                             now_ns,
                             &mut outcome,
                         );
                     }
                     if let Some(pen_btn) = held && self.quick_menu_pen_press.is_none() {
-                        let start = if finite { pos } else { self.last_pointer_logical.unwrap_or([0.0, 0.0]) };
+                        let start = if finite { pos } else { self.last_pointer.map_or([0.0, 0.0], |(p, _)| p) };
                         self.quick_menu_pen_press = Some((pen_btn, start, now_ns));
                     }
                 }
@@ -1527,7 +1538,7 @@ impl CtkApp for CapyCtkApp {
                             if let Some(ctk::KeyName { name, latin }) = key.name() {
                                 let k = layer_ui::shortcut_key(&name, latin.as_deref()).to_ascii_lowercase();
                                 let canonical = layer_ui::KeyChord::new(&k, layer_ui::Modifiers::default()).key;
-                                let start = self.last_pointer_logical.unwrap_or([0.0, 0.0]);
+                                let start = self.last_pointer.map_or([0.0, 0.0], |(p, _)| p);
                                 if let Some(existing) = self.quick_menu_key_presses.iter_mut().find(|(sym, ..)| ctk::keysym_eq_ignore_case(*sym, key.keysym)) {
                                     *existing = (key.keysym, canonical, start, now_ns);
                                 } else {
@@ -1568,20 +1579,12 @@ impl CtkApp for CapyCtkApp {
                 let out = self.host.menu_pointer_click(generation, rows_id, row, pos);
                 self.convert_outcome(out, now_ns)
             }
-            AppInput::MenuDismissed { generation } => {
-                let result = self.host.dismiss_menu(generation);
-                self.convert_outcome(result, 0)
+            AppInput::SurfacesDismissed { ids, now_ns } => {
+                let out = self.host.dismiss_surfaces(&ids, now_ns);
+                self.convert_outcome(out, now_ns)
             }
             AppInput::PopupDismissed { slot: PopupSlot::Tooltip, .. } => {
                 AppDirty { a11y: self.host.close_tooltip_popup(), ..Default::default() }.into()
-            }
-            AppInput::TransientDismissed { generation, now_ns } => {
-                let out = self.host.dismiss_transient(Some(generation));
-                self.convert_outcome(out, now_ns)
-            }
-            AppInput::ContentDismissed { generation, now_ns } => {
-                let out = self.host.dismiss_content(generation, now_ns);
-                self.convert_outcome(out, now_ns)
             }
             AppInput::EdgeClaimBegin { claim, viewport, presentation, now_ns } => {
                 let (scene_seq, captured, _) = input_geometry(Some(presentation.as_ref()));
@@ -1923,7 +1926,7 @@ impl CtkApp for CapyCtkApp {
             .into_iter()
             .map(|action| {
                 let seq = self.host.next_action_seq();
-                CapyAction(OwnerMsg::DispatchAsync { action, seq, accepted_ns: now_ns })
+                CapyAction(OwnerMsg::DispatchAsync { action, seq, accepted_ns: now_ns, surface: None })
             }))
             .collect();
         if let Some(drawing) = self.host.snapshot().map(|snap| snap.document.document_file.drawing) {
@@ -2053,8 +2056,8 @@ impl CtkApp for CapyCtkApp {
         self.host.popup_surface(slot, self.env_dark_override, scale)
     }
 
-    fn menu_live(&self) -> bool {
-        self.host.menu_live()
+    fn live_surface_ids(&self) -> Option<Vec<ctk_scene::SurfaceId>> {
+        Some(self.host.live_surfaces().into_iter().map(|entry| entry.id).collect())
     }
 
     fn build_popup_scene(&mut self, slot: PopupSlot, scale: f32) -> Option<SceneTransaction> {
@@ -2232,7 +2235,11 @@ mod tests {
         for (device, swap) in [(&upright, false), (&upright, false), (&turned, true)] {
             let meta = content_input::BatchMeta::new(Arc::clone(device), 4, content_input::ToolKind::Pen, content_input::SampleFlags::NONE, 1);
             let batch = normalizer.normalize_real(meta, &[sample]).pop().unwrap();
-            sink.on_content_event(RoutedContentEvent::Contact { batch, route: ctk_runtime::router::ContactRoute::Direct });
+            sink.on_content_event(RoutedContentEvent::Contact {
+                batch,
+                route: ctk_runtime::router::ContactRoute::Direct,
+                dismiss_surfaces: Arc::from([]),
+            });
             let Ok(OwnerMsg::Contact { info, .. }) = inbox.try_recv() else { panic!("expected a pen contact") };
             assert_eq!(info.native_to_surface.swap, swap);
         }
@@ -3068,6 +3075,7 @@ mod tests {
                 modifiers: Default::default(),
                 press_grant: None,
                 presentation: None,
+                popup_state: Default::default(),
                 input_ns: now_ns,
                 now_ns,
                 window_leave: false,
@@ -3096,7 +3104,7 @@ mod tests {
             .menu()
             .expect("the tapped menu is open")
             .generation;
-        deliver(app.handle_input(AppInput::MenuDismissed { generation }));
+        deliver(app.handle_input(AppInput::SurfacesDismissed { ids: Arc::from([ctk_scene::SurfaceId::menu(generation)]), now_ns: 5 }));
         render(&mut app, 5);
         render(&mut app, 6);
         assert_eq!(
@@ -3130,7 +3138,7 @@ mod tests {
             needs_rebuild: true,
             a11y_changed: true,
             ops: vec![
-                OutcomeOp::Action(SessionCommand::Ui(UiAction::Invoke { command: CommandId::Undo })),
+                OutcomeOp::Action(SessionCommand::ui(UiAction::Invoke { command: CommandId::Undo })),
                 OutcomeOp::Effect(ctk::Effect::CancelFling(ctk::ScrollAreaKey(42))),
                 OutcomeOp::Action(SessionCommand::SelectDrawingTab("7".into())),
                 OutcomeOp::WindowCommand(ctk::WindowCommand::Close),
@@ -3823,15 +3831,15 @@ mod tests {
         ui_tx.send(UiMsg::Snapshot(Arc::new(snap.clone()))).unwrap();
         sync_only();
         let (_seq_moved, hits_moved) = take_latest_scene();
-        assert!(hits_moved.scene.hit_regions.1.is_none(), "a track click moves the knob without the preview");
+        assert!(hits_moved.scene.hit_regions.popover().is_none(), "a track click moves the knob without the preview");
         shared.ui.present_frame(&hits_moved);
         sync_only();
         let mut content = click(wedge, 500 + 4 * ctk::DEFAULT_DOUBLE_CLICK_NS);
         sync_only();
         let (_seq_preview, hits_preview) = take_latest_scene();
-        let transient = hits_preview.scene.hit_regions.1.expect("actual stationary wedge opens the nonmodal preview");
+        let transient = hits_preview.scene.hit_regions.popover().expect("actual stationary wedge opens the nonmodal preview");
         let canvas = [viewport[0] * 0.5, viewport[1] * 0.5];
-        assert!(!transient.contains(canvas, hits_preview.scene.hit_regions.corner_curve()) && !hits_preview.scene.hit_regions.opaque_at(canvas));
+        assert!(hits_preview.scene.hit_regions.hit_test(canvas).is_none_or(|r| r.surface != Some(transient.id)) && !hits_preview.scene.hit_regions.opaque_at(canvas));
         shared.ui.present_frame(&hits_preview);
         sync_only();
 
@@ -3844,7 +3852,7 @@ mod tests {
         assert!(!router.pointer_captured_by_ui(), "the same outside press begins the canvas contact");
         sync_only();
         let (_seq_dismissed, hits_dismissed) = take_latest_scene();
-        assert!(hits_dismissed.scene.hit_regions.1.is_none(), "the actual app closed the preview on the outside Down");
+        assert!(hits_dismissed.scene.hit_regions.popover().is_none(), "the actual app closed the preview on the outside Down");
         shared.ui.present_frame(&hits_dismissed);
         let ui_receipt = shared.telemetry.newest_ui_input_ns.load(Ordering::Acquire);
         assert_eq!(ui_receipt, 520, "only the outside Down delivers a transient dismissal");
@@ -4280,7 +4288,7 @@ mod tests {
         let mut drag = |phase, step: u64| {
             let t = (step + 1) * 8_000_000;
             app.handle_input(AppInput::Pointer { phase, source: ctk::PointerSource::Mouse { button: MouseButton::Primary },
-                pos: at(step), viewport: vp, modifiers: Default::default(), press_grant: None, presentation: None, input_ns: t, now_ns: t, window_leave: false, palm: ctk::PalmTouch::NONE });
+                pos: at(step), viewport: vp, modifiers: Default::default(), press_grant: None, presentation: None, popup_state: Default::default(), input_ns: t, now_ns: t, window_leave: false, palm: ctk::PalmTouch::NONE });
             app.build_scene(vp, 1., t)
         };
         for step in 0..3 { drag(if step == 0 { PointerPhase::Down } else { PointerPhase::Move }, step); }
@@ -4330,7 +4338,7 @@ mod tests {
         let t_sw = 5_000_000u64;
         app.handle_input(AppInput::Pointer {
             phase: PointerPhase::Down, source: touch, pos: swipe_start, viewport: vp,
-            modifiers: Default::default(), press_grant: None, presentation: None, input_ns: t_sw, now_ns: t_sw, window_leave: false, palm: ctk::PalmTouch::NONE,
+            modifiers: Default::default(), press_grant: None, presentation: None, popup_state: Default::default(), input_ns: t_sw, now_ns: t_sw, window_leave: false, palm: ctk::PalmTouch::NONE,
         });
         let _ = app.build_scene(vp, scale, t_sw);
         let mut swiped_open = false;
@@ -4341,7 +4349,7 @@ mod tests {
             let pos = [swipe_start[0] - step as f32 * 14.0, swipe_start[1]];
             let outcome = app.handle_input(AppInput::Pointer {
                 phase: PointerPhase::Move, source: touch, pos, viewport: vp,
-                modifiers: Default::default(), press_grant: None, presentation: None, input_ns: t, now_ns: t, window_leave: false, palm: ctk::PalmTouch::NONE,
+                modifiers: Default::default(), press_grant: None, presentation: None, popup_state: Default::default(), input_ns: t, now_ns: t, window_leave: false, palm: ctk::PalmTouch::NONE,
             });
             for op in outcome.ops {
                 if let ctk::OutcomeOp::Action(CapyAction(OwnerMsg::DispatchAsync { action, .. })) = op {
@@ -4368,7 +4376,7 @@ mod tests {
         let t_rel = t_sw + 15 * 8_000_000;
         app.handle_input(AppInput::Pointer {
             phase: PointerPhase::Up, source: touch, pos: [swipe_start[0] - 196.0, swipe_start[1]], viewport: vp,
-            modifiers: Default::default(), press_grant: None, presentation: None, input_ns: t_rel, now_ns: t_rel, window_leave: false, palm: ctk::PalmTouch::NONE,
+            modifiers: Default::default(), press_grant: None, presentation: None, popup_state: Default::default(), input_ns: t_rel, now_ns: t_rel, window_leave: false, palm: ctk::PalmTouch::NONE,
         });
         let mut swipe_settled = None;
         for step in 0..80u64 {
@@ -4482,7 +4490,7 @@ mod tests {
         let t_drag = 4_100_000_000u64;
         app.handle_input(AppInput::Pointer {
             phase: PointerPhase::Down, source: ctk::PointerSource::Mouse { button: MouseButton::Primary },
-            pos: start, viewport: vp, modifiers: Default::default(), press_grant: None, presentation: None,
+            pos: start, viewport: vp, modifiers: Default::default(), press_grant: None, presentation: None, popup_state: Default::default(),
             input_ns: t_drag, now_ns: t_drag, window_leave: false, palm: ctk::PalmTouch::NONE,
         });
         let _ = app.build_scene(vp, scale, t_drag);
@@ -4491,7 +4499,7 @@ mod tests {
             app.handle_input(AppInput::Pointer {
                 phase: PointerPhase::Move, source: ctk::PointerSource::Mouse { button: MouseButton::Primary },
                 pos: [start[0], start[1] - step as f32 * 3.0], viewport: vp, modifiers: Default::default(),
-                press_grant: None, presentation: None, input_ns: t, now_ns: t, window_leave: false, palm: ctk::PalmTouch::NONE,
+                press_grant: None, presentation: None, popup_state: Default::default(), input_ns: t, now_ns: t, window_leave: false, palm: ctk::PalmTouch::NONE,
             });
             let built = app.build_scene(vp, scale, t);
             assert!(!has_tex(&built, layer_ui_kit::components::charts::NAVIGATOR_TEXTURE_ID),
@@ -4507,7 +4515,7 @@ mod tests {
         app.handle_input(AppInput::Pointer {
             phase: PointerPhase::Up, source: ctk::PointerSource::Mouse { button: MouseButton::Primary },
             pos: [start[0], start[1] - 60.0], viewport: vp, modifiers: Default::default(),
-            press_grant: None, presentation: None, input_ns: t_up, now_ns: t_up, window_leave: false, palm: ctk::PalmTouch::NONE,
+            press_grant: None, presentation: None, popup_state: Default::default(), input_ns: t_up, now_ns: t_up, window_leave: false, palm: ctk::PalmTouch::NONE,
         });
         let mut final_resize_bake = None;
         for step in 0..40u64 {
@@ -4663,7 +4671,7 @@ mod tests {
             let t = (step + 1) * 8_000_000;
             let outcome = app.handle_input(AppInput::Pointer { phase, source: ctk::PointerSource::Mouse { button: MouseButton::Primary },
                 pos: [start[0] - 7.3 * step as f32, start[1]], viewport: vp, modifiers: Default::default(), press_grant: None,
-                presentation: None, input_ns: t, now_ns: t, window_leave: false, palm: ctk::PalmTouch::NONE });
+                presentation: None, popup_state: Default::default(), input_ns: t, now_ns: t, window_leave: false, palm: ctk::PalmTouch::NONE });
             for op in outcome.ops {
                 let OutcomeOp::Action(CapyAction(OwnerMsg::DispatchAsync { action, seq, .. })) = op else { continue };
                 let change = session.dispatch(action).unwrap();
@@ -4770,7 +4778,7 @@ mod tests {
             app.handle_input(AppInput::Pointer {
                 phase, source: ctk::PointerSource::Mouse { button: ctk::MouseButton::Primary },
                 pos, viewport, modifiers: ctk::KeyModifiers::default(), press_grant: None,
-                presentation: None, input_ns: now_ns, now_ns, window_leave: false, palm: ctk::PalmTouch::NONE,
+                presentation: None, popup_state: Default::default(), input_ns: now_ns, now_ns, window_leave: false, palm: ctk::PalmTouch::NONE,
             });
         }
         assert!(app.ime_state().enabled);
@@ -5380,7 +5388,7 @@ mod tests {
         watercolor.gallery = snap.gallery.clone();
         app.notify(AppEvent::Snapshot { snapshot: Arc::new(watercolor), now_ns: 2_005_000_000 });
         let _ = app.handle_input(AppInput::Pointer { phase: PointerPhase::Down, source: ctk::PointerSource::Mouse { button: MouseButton::Primary },
-            pos: [640.0, 430.0], viewport, modifiers: Default::default(), press_grant: None, presentation: None,
+            pos: [640.0, 430.0], viewport, modifiers: Default::default(), press_grant: None, presentation: None, popup_state: Default::default(),
             input_ns: 2_010_000_000, now_ns: 2_010_000_000, window_leave: false, palm: ctk::PalmTouch::NONE });
         let next = requested_swatches(app.build_scene(viewport, 1.0, 2_020_000_000));
         let shown = *next.iter().find(|id| !asked.contains(id)).expect("the frame after the snapped one asks for the swatches the snapped frame showed first");
@@ -5729,7 +5737,7 @@ mod tests {
 
     fn outcome_ui_actions(outcome: layer_ui_app::UiEventOutcome) -> Vec<UiAction> {
         outcome.ops.into_iter().filter_map(|op| match op {
-            layer_ui_app::AppOutputOp::Action(layer_ui_app::SessionCommand::Ui(action)) => Some(action),
+            layer_ui_app::AppOutputOp::Action(layer_ui_app::SessionCommand::Ui { action, .. }) => Some(action),
             _ => None,
         }).collect()
     }
@@ -6328,7 +6336,7 @@ mod tests {
                 let mut actions = Vec::new();
                 for msg in ui_rx.try_iter() {
                     if let ShellUiMsg::Pointer {
-                        phase, source, position_logical, modifiers, press_grant, presentation, input_ns, window_leave, palm, ..
+                        phase, source, position_logical, modifiers, press_grant, presentation, popup_state, input_ns, window_leave, palm, ..
                     } = msg
                     {
                         let out = app.handle_input(AppInput::Pointer {
@@ -6339,6 +6347,7 @@ mod tests {
                             modifiers,
                             press_grant,
                             presentation,
+                            popup_state,
                             input_ns,
                             now_ns: t,
                             window_leave,
@@ -7001,13 +7010,13 @@ mod tests {
             phase: ctk::PointerPhase::Down,
             source: ctk::PointerSource::Mouse { button: ctk::MouseButton::Primary },
             pos: center, viewport: vp, modifiers: Default::default(), press_grant: None,
-            presentation: None, input_ns: 2_000, now_ns: 2_000, window_leave: false, palm: ctk::PalmTouch::NONE,
+            presentation: None, popup_state: Default::default(), input_ns: 2_000, now_ns: 2_000, window_leave: false, palm: ctk::PalmTouch::NONE,
         });
         let _ = app.handle_input(AppInput::Pointer {
             phase: ctk::PointerPhase::Up,
             source: ctk::PointerSource::Mouse { button: ctk::MouseButton::Primary },
             pos: center, viewport: vp, modifiers: Default::default(), press_grant: None,
-            presentation: None, input_ns: 2_100, now_ns: 2_100, window_leave: false, palm: ctk::PalmTouch::NONE,
+            presentation: None, popup_state: Default::default(), input_ns: 2_100, now_ns: 2_100, window_leave: false, palm: ctk::PalmTouch::NONE,
         });
         assert!(app.host.text_input_active());
         let _ = app.handle_input(AppInput::Key {
@@ -7996,8 +8005,8 @@ mod tests {
                                 OutcomeOp::Action(CapyAction(OwnerMsg::PenButton { held, origin })) => {
                                     self.sync_owner_pen(held, origin, t_ns);
                                 }
-                                OutcomeOp::Action(CapyAction(OwnerMsg::DispatchAsync { action, .. })) => {
-                                    let change = self.session.dispatch(action).unwrap();
+                                OutcomeOp::Action(CapyAction(OwnerMsg::DispatchAsync { action, surface, .. })) => {
+                                    let change = self.session.dispatch_user_action_from_surface(action, 0, surface).unwrap();
                                     self.seq += 1;
                                     self.snap = self.snap.publish_session(&mut self.session, change, self.seq);
                                     let _ = self.app.notify(AppEvent::Snapshot { snapshot: Arc::new(self.snap.clone()), now_ns: t_ns });

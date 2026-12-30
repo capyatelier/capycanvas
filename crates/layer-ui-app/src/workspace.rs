@@ -16,7 +16,7 @@ use layer_ui::{
 };
 use layer_ui_kit::components::surface::{
     DockTabFrame, DockTabNodes, CollapsedRailFrame, RailIconBinding, paint_collapsed_rail,
-    bind_panel_shell, declare_group_grip, dock_panel_shell, group_grip_rects, PanelShellNode, panel_bridge_surface, panel_grip, status_bubble_pill,
+    bind_panel_shell, declare_group_grip, dock_panel_shell, group_grip_rects, PanelShellNode, panel_bridge_surface, panel_grip, split_header_body_radii, status_bubble_pill,
 };
 use layer_ui_kit::components::controls::{ToolbarButton, tile_radii};
 use layer_ui_kit::components::dock::{ColumnGive, DockTabSnapshot, DockTabScroll, DockTabInput, MountedDockTabStrip, DockLayoutMotion, DockMotionId};
@@ -75,9 +75,11 @@ pub enum WorkspacePart {
     CollapsedColumnBody { column: u32, transform_id: TransformId },
     CollapsedColumnGrip { column: u32, transform_id: TransformId },
     CollapsedColumnIcon { column: u32, group: u32, panel: Panel },
+    ColumnBridge { column: u32 },
     Divider { id: u32, band: bool, axis: Axis },
     Resize { target: ResizeTarget, edge: ResizeEdge },
     DrawerBody { id: crate::hit::DrawerId, transform_id: TransformId },
+    DrawerJoint { id: crate::hit::DrawerId },
     PhoneDrawerScroll,
     PhoneSheetGrip { id: crate::hit::DrawerId },
     PhoneSheetFilterAction { context: layer_ui::CanvasBarContext, target: layer_ui_kit::components::header::PhoneFooterTarget, enabled: bool },
@@ -99,10 +101,12 @@ impl WorkspacePart {
             Self::CollapsedColumnBody { column, .. } => hash_key((4u8, *column)),
             Self::CollapsedColumnGrip { column, .. } => hash_key((5u8, *column)),
             Self::CollapsedColumnIcon { column, group, panel } => hash_key((6u8, *column, *group, *panel)),
+            Self::ColumnBridge { column } => hash_key((21u8, *column)),
             Self::Divider { id, .. } => hash_key((7u8, *id)),
             Self::Resize { target, edge } => hash_key((8u8, *target, std::mem::discriminant(edge))),
             Self::CanvasViewInfo => hash_key(10u8),
             Self::DrawerBody { id, .. } => hash_key((11u8, *id)),
+            Self::DrawerJoint { id } => hash_key((22u8, *id)),
             Self::PhoneDrawerScroll => hash_key(19u8),
             Self::PhoneSheetGrip { id } => hash_key((17u8, *id)),
             Self::PhoneSheetFilterAction { context, target, .. } => hash_key((18u8, *context, *target)),
@@ -179,12 +183,12 @@ impl WorkspaceDrag {
             .then(|| Box::new((**original).clone()));
         Self { contact, original, preview }
     }
-    fn action(&self, phase: ContactPhase, position: [f32;2], viewport: [f32;2], tabs: &DockTabSnapshot) -> UiAction {
+    fn action(&self, phase: ContactPhase, position: [f32; 2], viewport: [f32; 2], tabs: &DockTabSnapshot, drop_under: layer_ui::DropSurface) -> UiAction {
         use UiAction as U;
         use WorkspaceDragKind as D;
         match self.contact {
             D::Divider { id, .. } => U::DragDivider { id, phase, position, viewport },
-            D::WorkspaceItem { item, .. } => U::DragWorkspace { item, phase, position, viewport, tabs: tabs.hits() },
+            D::WorkspaceItem { item, .. } => U::DragWorkspace { item, phase, position, viewport, tabs: tabs.hits(), drop_under },
             D::QuickMenuTab { menu, panel, .. } => U::QuickMenu {
                 action: layer_ui::QuickMenuAction::DragTab {
                     menu,
@@ -201,6 +205,7 @@ impl WorkspaceDrag {
                     phase,
                     position,
                     viewport,
+                    drop_under,
                 },
             },
             D::Resize { target: ResizeTarget::Floating { group }, edge, .. } => {
@@ -211,6 +216,28 @@ impl WorkspaceDrag {
             },
             D::Cancelled => unreachable!("cancelled gesture has already emitted its terminal action"),
         }
+    }
+    fn drop_under(
+        &self,
+        live_layout: &crate::host::LayoutTree,
+        offsets: &[ctk::ScrollHitOffset],
+        pos: [f32; 2],
+        source: Option<ctk::PointerSource>,
+    ) -> layer_ui::DropSurface {
+        let dragged = match self.contact {
+            WorkspaceDragKind::WorkspaceItem { item: DockItem::Group { group }, .. }
+            | WorkspaceDragKind::WorkspaceItem { group_id: Some(group), move_group: true, .. } => {
+                crate::host::DraggedSurface::Group(group)
+            }
+            WorkspaceDragKind::WorkspaceItem { item: DockItem::Column { column }, .. } => {
+                crate::host::DraggedSurface::Column(column)
+            }
+            WorkspaceDragKind::WorkspaceItem { .. } | WorkspaceDragKind::QuickMenuControl { .. } => {
+                crate::host::DraggedSurface::None
+            }
+            _ => return layer_ui::DropSurface::Canvas,
+        };
+        live_layout.drop_surface_at(pos, offsets, source, dragged)
     }
     fn update_layout(&mut self, pos: [f32; 2], delta: [f32; 2], viewport: [f32; 2]) {
         let Some(layout) = self.preview.as_mut() else { return; };
@@ -256,7 +283,7 @@ impl WorkspaceController {
         drag.move_free(point, now_ns, now_ns);
         let delta = drag.delta();
         drag.payload.update_layout(point, delta, viewport);
-        Some(drag.payload.action(ContactPhase::Move, point, viewport, tabs))
+        Some(drag.payload.action(ContactPhase::Move, point, viewport, tabs, layer_ui::DropSurface::Canvas))
     }
     pub(crate) fn interpolate_layout(
         &mut self, previous: Option<&ResolvedLayout>, resolved: &mut ResolvedLayout, layout: &DockLayout, now_ns: u64, reduced: bool,
@@ -516,7 +543,10 @@ impl WorkspaceController {
         let presented_resolver = || presented_resolver(layout);
         let start_drag = |st: &mut HostState, contact: D, original, origin| {
             let kind = WorkspaceDrag::new(contact, original);
-            let intent = AppIntent::from(kind.action(C::Down, origin, vp, &layout.tabs));
+            let mut offsets = Vec::new();
+            st.layout.scroll_hit_offsets(Some(st), None, &mut offsets);
+            let drop_under = kind.drop_under(&st.layout, &offsets, origin, Some(ev.source));
+            let intent = AppIntent::from(kind.action(C::Down, origin, vp, &layout.tabs, drop_under));
             st.workspace.drag = Some(DirectDrag::start(kind, origin, origin, Some(ev.source), ev.device_ns, ev.now_ns));
             intent
         };
@@ -550,7 +580,9 @@ impl WorkspaceController {
         if let Some(P::PhoneSheetFilterAction { context, target, enabled }) = target {
             return crate::phone::footer_target_pointer_update((state.presented_snapshot(layout), state.snapshot.as_deref()), context, target, enabled, ev, hit, hit_rect);
         }
-        if matches!(target, Some(P::CanvasViewInfo)) { return ctk::button_pointer_update(ev, || state.workspace.zoom.toggle()); }
+        if matches!(target, Some(P::CanvasViewInfo)) {
+            return ctk::button_pointer_update(ev, || state.workspace.zoom.toggle());
+        }
         if let Some(snap) = state.snapshot.clone() {
             let rect = hit.and_then(|h| layout.hits.iter().find_map(|(r, x)| (*x == h).then_some(*r)));
             if let Some(update) = state.workspace.zoom.handle_pointer(ev, target, rect, &snap, || state.shell.next_action_seq()) {
@@ -666,7 +698,7 @@ impl WorkspaceController {
                     }
                     cust(CA::ToggleColumnDrawer { group, panel })
                 }
-                Some(P::GroupBody { .. } | P::DrawerBody { .. } | P::PhoneDrawerScroll | P::PhoneSheetGrip { .. } | P::PhoneSheetFilterAction { .. } | P::CanvasViewInfo | P::ZoomSurface | P::ZoomScroll(_) | P::ZoomItem(_) | P::ZoomField(_) | P::ZoomButton(_)) => Update::consumed(),
+                Some(P::GroupBody { .. } | P::ColumnBridge { .. } | P::DrawerBody { .. } | P::DrawerJoint { .. } | P::PhoneDrawerScroll | P::PhoneSheetGrip { .. } | P::PhoneSheetFilterAction { .. } | P::CanvasViewInfo | P::ZoomSurface | P::ZoomScroll(_) | P::ZoomItem(_) | P::ZoomField(_) | P::ZoomButton(_)) => Update::consumed(),
                 None => Update::ignored(),
             },
             PointerPhase::Move | PointerPhase::Up => {
@@ -686,6 +718,9 @@ impl WorkspaceController {
                     }
                     return release_drawer_swipe(state, Some(ev.pos[0]), ev.device_ns, ev.now_ns).map_or_else(Update::consumed, cust).with_release().with_rebuild();
                 }
+                let mut live_offsets = Vec::new();
+                state.layout.scroll_hit_offsets(Some(state), None, &mut live_offsets);
+                let live_layout = &state.layout;
                 let Some(drag) = state.workspace.drag.as_mut().filter(|d| d.is_held()) else {
                     return if handle_target {
                         if up { Update::consumed().with_release() } else { Update::consumed() }
@@ -704,17 +739,11 @@ impl WorkspaceController {
                 let mut update = Update::consumed();
                 if !up && ev.moved_past(origin) {
                     let mut grabbed = false;
+                    let mut started_workspace_item = None;
                     match &mut drag.payload.contact {
                         D::WorkspaceItem { pending_tab, item, .. } => {
                             if let Some((tabs, clip)) = pending_tab.take() {
-                                update.push_intent(AppIntent::from(UiAction::DragWorkspace {
-                                    item: *item,
-                                    phase: C::Down,
-                                    position: origin,
-                                    viewport: vp,
-                                    tabs: tabs.clone(),
-                                }));
-                                update.push_intent(AppIntent::from(UiAction::BeginTabDrag { tabs, clip }));
+                                started_workspace_item = Some((*item, tabs, clip));
                             }
                             grabbed = true;
                         }
@@ -734,6 +763,18 @@ impl WorkspaceController {
                             grabbed = true;
                         }
                         _ => {}
+                    }
+                    if let Some((item, tabs, clip)) = started_workspace_item {
+                        let origin_drop = drag.payload.drop_under(live_layout, &live_offsets, origin, Some(ev.source));
+                        update.push_intent(AppIntent::from(UiAction::DragWorkspace {
+                            item,
+                            phase: C::Down,
+                            position: origin,
+                            viewport: vp,
+                            tabs: tabs.clone(),
+                            drop_under: origin_drop,
+                        }));
+                        update.push_intent(AppIntent::from(UiAction::BeginTabDrag { tabs, clip }));
                     }
                     if grabbed {
                         state.shell.set_capture_cursor(Some(CursorIcon::Grabbing));
@@ -760,7 +801,8 @@ impl WorkspaceController {
                     return selected.map_or_else(Update::consumed, Update::intent).with_release().with_rebuild();
                 }
                 drag.payload.update_layout(pos, delta, vp);
-                update.push_intent(drag.payload.action(phase, pos, vp, &layout.tabs).into());
+                let drop_under = drag.payload.drop_under(live_layout, &live_offsets, pos, Some(ev.source));
+                update.push_intent(drag.payload.action(phase, pos, vp, &layout.tabs, drop_under).into());
                 if up {
                     update = update.with_release();
                 }
@@ -786,7 +828,10 @@ impl WorkspaceController {
         }
         let start_tile_drag = |state: &mut HostState, contact: WorkspaceDragKind, original: Arc<LayoutResolveInput<'static>>| {
             let kind = WorkspaceDrag::new(contact, original);
-            let intent = AppIntent::from(kind.action(ContactPhase::Down, ev.pos, ev.viewport, &layout.tabs));
+            let mut offsets = Vec::new();
+            state.layout.scroll_hit_offsets(Some(state), None, &mut offsets);
+            let drop_under = kind.drop_under(&state.layout, &offsets, ev.pos, Some(ev.source));
+            let intent = AppIntent::from(kind.action(ContactPhase::Down, ev.pos, ev.viewport, &layout.tabs, drop_under));
             state.workspace.drag = Some(DirectDrag::pointer(kind, ev, ev.pos));
             state.shell.set_capture_cursor(Some(CursorIcon::Grabbing));
             Some(Update::intent(intent).with_capture().with_rebuild())
@@ -858,7 +903,7 @@ impl WorkspaceController {
             return Update::consumed().with_release().with_rebuild();
         }
         let Some(drag) = self.drag.as_mut().filter(|d| d.is_held()) else { return Update::ignored() };
-        let intent = drag.payload.action(ContactPhase::Cancel, event.pos, event.viewport, tabs);
+        let intent = drag.payload.action(ContactPhase::Cancel, event.pos, event.viewport, tabs, layer_ui::DropSurface::Canvas);
         drag.payload.cancel();
         drag.cancel(seq);
         Update::intent(intent.into()).with_release().with_rebuild()
@@ -948,14 +993,19 @@ pub(crate) fn group_translation_for(group: &GroupPlacement, workspace: &Workspac
 
 pub(crate) fn bridges_visible(ctx: &CapyCtx<'_>) -> bool { !ctx.frame().bridges.is_empty() }
 pub(crate) fn build_bridges(inputs: &mut crate::scene::BuildInputs<'_, '_>, out: &mut CapyPaintCtx<'_>) {
+    let Some(mount) = out.mount_id(&ComponentKey::Bridges) else { return };
     let theme = inputs.read(|ctx| ctx.frame().theme);
     let effect = inputs.read(|ctx| ctx.frame().zen_effect);
+    let zen_hidden = inputs.read(|ctx| ctx.frame().zen_hidden);
     let bridges = inputs.read(|ctx| ctx.frame().bridges.iter().cloned().collect::<Vec<_>>());
+    let mut table = PartTable::new();
     let mut bounds = Rect::ZERO;
     out.with_effect(effect, |out| for bridge in bridges {
         bounds = bounds.union(bridge.bounds);
-        panel_bridge_surface(out, &theme, &bridge);
+        let hit = (!zen_hidden).then(|| reg(&mut table, mount, WorkspacePart::ColumnBridge { column: bridge.column }));
+        panel_bridge_surface(out, &theme, &bridge, ctk::SurfaceSlot(bridge.column), ComponentKey::Workspace, hit);
     });
+    inputs.publish((mount, table), |ctx, (mount, parts)| ctx.state().parts_builder.publish(mount, crate::targets::MountedParts::Workspace(parts)));
     out.set_base_rect(bounds, false);
 }
 
@@ -975,7 +1025,7 @@ pub(crate) fn collapsed_column_visible(id: u32, ctx: &CapyCtx<'_>) -> bool {
 pub(crate) fn build_collapsed_column(id: u32, inputs: &mut crate::scene::BuildInputs<'_, '_>, out: &mut CapyPaintCtx<'_>, dividers: &mut Vec<Rect>) {
     dividers.clear();
     use WorkspacePart as P;
-    let Some((rect, radii, zen_mode, open_drawer, cutouts, content, grip, groups, open, elevated)) = inputs.read(move |ctx| {
+    let Some((rect, radii, zen_mode, open_drawer, cutouts, content, grip, groups, open, elevated, stack)) = inputs.read(move |ctx| {
         let f = ctx.frame();
         let column = collapsed_column(ctx, id)?;
         let rect = bounds_to_rect(column.bounds);
@@ -987,8 +1037,9 @@ pub(crate) fn build_collapsed_column(id: u32, inputs: &mut crate::scene::BuildIn
         if let Some((_, _, source)) = open_drawer {
             radii = radii.squared(source.corners(column.bounds));
         }
+        let stack = f.snapshot.expect("mounted collapsed column").layout.workspace.layout.column_stack(id).column;
         Some((rect, radii, f.zen_hidden, open_drawer, f.bridges.column_cutouts(id),
-            column.content, column.grip, column.groups.clone(), column.open.is_some(), ctx.state().workspace.column_drag(id).is_some()))
+            column.content, column.grip, column.groups.clone(), column.open.is_some(), ctx.state().workspace.column_drag(id).is_some(), stack))
     }) else { return };
     let cid = id;
     let want_inventory = inputs.read(|ctx| ctx.frame().want_inventory);
@@ -1002,18 +1053,23 @@ pub(crate) fn build_collapsed_column(id: u32, inputs: &mut crate::scene::BuildIn
     let body_hit = (!zen_mode).then(|| reg(&mut table, mount, P::CollapsedColumnBody { column: cid, transform_id: tx }));
     let grip_hit = (!zen_mode && !bounds_to_rect(grip).is_empty()).then(|| reg(&mut table, mount, P::CollapsedColumnGrip { column: cid, transform_id: tx }));
     out.set_root_transform(tx);
-    out.with_transform(tx, |out| out.with_effect(effect, |out| paint_collapsed_rail(out, theme,
-        CollapsedRailFrame { rect, radii, content: bounds_to_rect(content), grip: bounds_to_rect(grip),
-            groups: &groups, open, open_drawer, cutouts: &cutouts, interactive: !zen_mode, elevated },
-        (ComponentKey::Workspace, a11y::WORKSPACE_CONTAINER_NODE_ID), (body_hit, grip_hit),
-        |group, panel| {
-            let (label, icon) = inputs.read(move |ctx| {
-                let snapshot = ctx.frame().snapshot.expect("mounted collapsed column");
-                snapshot.layout.workspace.layout.panel_label_icon(panel, &snapshot.settings.localization)
-            });
-            RailIconBinding { hit: reg(&mut table, mount, P::CollapsedColumnIcon { column: cid, group, panel }),
-                node: a11y::column_icon_node_id(cid, group, panel), label, icon }
-        }, |line| { if want_inventory { dividers.push(line); } })));
+    out.with_transform(tx, |out| out.with_effect(effect, |out| {
+        out.with_steer(Some(ctk_scene::SteerTarget::keep(layer_ui::steer_column_stack(stack))), |out| {
+            paint_collapsed_rail(out, theme,
+                CollapsedRailFrame { rect, radii, content: bounds_to_rect(content), grip: bounds_to_rect(grip),
+                    groups: &groups, open, open_drawer, cutouts: &cutouts, interactive: !zen_mode, elevated },
+                crate::hit::SURFACE_SLOT_PRIMARY,
+                (ComponentKey::Workspace, a11y::WORKSPACE_CONTAINER_NODE_ID), (body_hit, grip_hit),
+                |group, panel| {
+                    let (label, icon) = inputs.read(move |ctx| {
+                        let snapshot = ctx.frame().snapshot.expect("mounted collapsed column");
+                        snapshot.layout.workspace.layout.panel_label_icon(panel, &snapshot.settings.localization)
+                    });
+                    RailIconBinding { hit: reg(&mut table, mount, P::CollapsedColumnIcon { column: cid, group, panel }),
+                        node: a11y::column_icon_node_id(cid, group, panel), label, icon }
+                }, |line| { if want_inventory { dividers.push(line); } });
+        });
+    }));
     inputs.publish((mount, table), |ctx, (mount, parts)| ctx.state().parts_builder.publish(mount, crate::targets::MountedParts::Workspace(parts)));
     out.set_base_rect(rect, elevated);
 }
@@ -1099,11 +1155,14 @@ impl SurfaceMount {
     pub(crate) fn grip(&mut self, group: u32, panel: Panel) -> LocalHit {
         self.register(WorkspacePart::GroupGrip { group, panel, transform_id: self.tx })
     }
-    pub(crate) fn bind_body(&mut self, out: &mut CapyPaintCtx<'_>, rect: Rect, radii: Radii,
-        part: Option<WorkspacePart>, node: PanelShellNode<'_>,
-    ) -> Option<(LocalHit, ctk_scene::NodeId)> {
+    pub(crate) fn bind_body<R>(
+        &mut self, out: &mut CapyPaintCtx<'_>, surface: ctk::SurfaceSlot, (rect, radii): (Rect, Radii),
+        part: Option<WorkspacePart>, node: Option<PanelShellNode<'_>>,
+        paint: impl FnOnce(&mut CapyPaintCtx<'_>, &mut Self, Option<ctk_scene::NodeId>) -> R,
+    ) -> R {
         let hit = part.map(|p| self.register(p));
-        hit.zip(bind_panel_shell(out, rect, radii, hit, self.key, Some(node)))
+        let key = self.key;
+        bind_panel_shell(out, surface, rect, radii, hit, key, node, |out, region| paint(out, self, region))
     }
 }
 
@@ -1167,7 +1226,8 @@ pub(crate) fn paint_mounted_tabs(tabs: &mut MountedDockTabStrip, state: &HostSta
         },
         node_for: |panel| a11y::panel_tab_node_id(group, panel),
     });
-    tabs.paint(out, theme, frame, DockTabInput { group, previous: previous_tabs(state).map(Arc::as_ref), scroll: &state.workspace.tabs }, nodes,
+    let tab_steer = (!quick_menu).then(|| ctk_scene::SteerTarget::keep(layer_ui::steer_panel_tab(group)));
+    tabs.paint(out, theme, frame, DockTabInput { group, previous: previous_tabs(state).map(Arc::as_ref), scroll: &state.workspace.tabs, tab_steer }, nodes,
         (surface.key, |index| surface.register(if quick_menu {
             WorkspacePart::QuickMenuTab {
                 menu: layer_ui::quick_menu_id_from_tab_group(group).unwrap_or(group),
@@ -1237,16 +1297,16 @@ impl MountedDockSurface {
                     }
                 }
             }
-            let clip_radii = if joined.is_some() { Radii::ZERO } else { radii };
-            let body_hit = surface.bind_body(out, outer, clip_radii, interactive.then_some(P::GroupBody { group: gid, panel: active, transform_id: surface.tx }), PanelShellNode {
-                parent: a11y::WORKSPACE_CONTAINER_NODE_ID, node: group_node_id, author: format!("workspace-group-{gid}"), label: active.localized_label(loc).as_ref(),
-            });
-            out.with_hit_parent(body_hit.map(|(_, region)| region), |out| out.with_clip(outer, clip_radii, |out| out.with_interactive(interactive, |out| {
+            let shell_label = active.localized_label(loc);
+            let shell_node = PanelShellNode {
+                parent: a11y::WORKSPACE_CONTAINER_NODE_ID, node: group_node_id, author: format!("workspace-group-{gid}"), label: shell_label.as_ref(),
+            };
+            let paint_tabs = |tabs: &mut MountedDockTabStrip, out: &mut CapyPaintCtx<'_>, surface: &mut SurfaceMount| {
                 if g.tabs_visible {
                     let tab_drag = drag_pres.and_then(|d| d.tab.as_ref()).filter(|t| t.group == gid);
                     let grip = surface.grip(gid, active);
                     let drag = surface.tab_strip_drag(gid);
-                    paint_mounted_tabs(&mut self.tabs, s, out, theme, surface, DockTabMount {
+                    paint_mounted_tabs(tabs, s, out, theme, surface, DockTabMount {
                         group: gid, parent: group_node_id, grip: Some((drag, grip)), grip_node: true, quick_menu: false,
                     }, DockTabFrame {
                         colors: crate::panels::color::color_pair(snapshot, f.optimistic_sdr),
@@ -1257,25 +1317,74 @@ impl MountedDockSurface {
                         now_ns: f.now_ns, reduced_motion: s.motion.reduced_motion() || snapshot.settings.reduced_motion,
                     });
                 } else {
-                    self.tabs.clear();
+                    tabs.clear();
                 }
+            };
+            let paint_body_contents = |panel_output: &mut PanelRenderOutput, out: &mut CapyPaintCtx<'_>, surface: &mut SurfaceMount| {
                 let (footer_grip, preferred_grip) = group_grip_rects(body, g, interactive && !g.tabs_visible && layout.panel(g.active).is_ok());
                 if interactive && !g.tabs_visible && let Some(grip) = preferred_grip {
                     declare_group_grip(out, group_node_id, NodeId(a11y::GROUP_GRIP_BASE + u64::from(gid)), gid, grip, loc);
                 }
-                self.panel_output.inventory_panel(f.want_inventory, active, rect);
+                panel_output.inventory_panel(f.want_inventory, active, rect);
                 out.with_surface_motion(content_moving, |out| {
                     paint_mounted_panel(s, f, theme, out, slot, active, (body, radii), group_node_id, snapshot,
-                        Some((layout, g)), joined.map(|(config, _, view, _)| (view, config)), &mut self.panel_output);
+                        Some((layout, g)), joined.map(|(config, _, view, _)| (view, config)), panel_output);
                 });
                 if let Some(grip) = footer_grip {
                     panel_grip(out, theme, grip, g.axis == Axis::Vertical);
                     out.hit_cursor(grip, CursorIcon::Grab, surface.grip(gid, active));
                 }
                 out.stamp_owner(ComponentKey::Workspace);
-            })));
-            if interactive && g.floating {
-                register_resize_handles(out, surface, rect, clip_radii, ResizeTarget::Floating { group: gid });
+            };
+            if let Some((config, config_radii, ..)) = joined {
+                let visible = config.intersect(outer);
+                let (header_radii, body_radii) = split_header_body_radii(radii, g.tabs_visible);
+                out.a11y(Some(shell_node.parent), shell_node.node, || {
+                    ctk::a11y::labeled_node(accesskit::Role::Group, shell_node.author, shell_node.label, Some(outer))
+                });
+                if g.tabs_visible {
+                    let header = Rect { height: (body.y - rect.y).max(0.0), ..rect };
+                    surface.bind_body(
+                        out, crate::hit::SURFACE_SLOT_PRIMARY, (header, header_radii),
+                        interactive.then_some(P::GroupBody { group: gid, panel: active, transform_id: surface.tx }),
+                        None,
+                        |out, surface, header_region| out.with_hit_parent(header_region, |out| out.with_clip(header, header_radii, |out| out.with_interactive(interactive, |out| {
+                            paint_tabs(&mut self.tabs, out, surface);
+                            out.stamp_owner(ComponentKey::Workspace);
+                        }))),
+                    );
+                } else {
+                    self.tabs.clear();
+                }
+                surface.bind_body(
+                    out, crate::hit::SURFACE_SLOT_EXPANDED, (body, body_radii),
+                    interactive.then_some(P::GroupBody { group: gid, panel: active, transform_id: surface.tx }),
+                    None,
+                    |out, surface, body_region| {
+                        if !visible.is_empty() {
+                            let config_hit = interactive.then(|| surface.register(P::GroupBody { group: gid, panel: active, transform_id: surface.tx }));
+                            bind_panel_shell(out, crate::hit::SURFACE_SLOT_EXPANDED, visible, config_radii, config_hit, ComponentKey::Group(gid), None, |_, _| {});
+                        }
+                        out.with_hit_parent(body_region, |out| out.with_clip(outer, Radii::ZERO, |out| out.with_interactive(interactive, |out| {
+                            paint_body_contents(&mut self.panel_output, out, surface);
+                        })));
+                    },
+                );
+            } else {
+                surface.bind_body(
+                    out, crate::hit::SURFACE_SLOT_PRIMARY, (outer, radii),
+                    interactive.then_some(P::GroupBody { group: gid, panel: active, transform_id: surface.tx }),
+                    Some(shell_node),
+                    |out, surface, body_region| {
+                        out.with_hit_parent(body_region, |out| out.with_clip(outer, radii, |out| out.with_interactive(interactive, |out| {
+                            paint_tabs(&mut self.tabs, out, surface);
+                            paint_body_contents(&mut self.panel_output, out, surface);
+                        })));
+                        if interactive && g.floating {
+                            register_resize_handles(out, surface, rect, radii, ResizeTarget::Floating { group: gid });
+                        }
+                    },
+                );
             }
             out.set_base_rect(outer, elevated);
         });
@@ -1291,15 +1400,24 @@ pub(crate) fn build_workspace(inputs: &mut crate::scene::BuildInputs<'_, '_>, ou
     let Some(mount) = out.mount_id(&ComponentKey::Workspace) else { return };
     let mut table = PartTable::new();
     let zen_mode = inputs.read(|ctx| ctx.frame().zen_hidden);
-    let dividers = inputs.read(|ctx| ctx.frame().resolved.into_iter().flat_map(|r| r.dividers.iter())
-        .filter(|d| !d.fixed).map(|d| (d.id, d.band, d.axis, bounds_to_rect(d.bounds))).collect::<Vec<_>>());
-    for (id, band, axis, bounds) in dividers {
+    let dividers = inputs.read(|ctx| {
+        let f = ctx.frame();
+        let layout = f.effective_layout;
+        f.resolved.into_iter().flat_map(|r| r.dividers.iter())
+            .filter(|d| !d.fixed)
+            .map(|d| (d.id, d.band, d.axis, bounds_to_rect(d.bounds), layout.and_then(|l| l.divider_open_column(d.id, d.band, d.axis))))
+            .collect::<Vec<_>>()
+    });
+    for (id, band, axis, bounds, open_column) in dividers {
         if bounds.is_empty() { continue; }
         if !zen_mode {
             let part = WorkspacePart::Divider { id, band, axis };
             let columns = axis == Axis::Horizontal;
             let hit = reg(&mut table, mount, part);
-            out.hit_unconditional_cursor(bounds, ctk::CursorRole::Divider { columns }.icon(), hit);
+            let steer = open_column.map(|col| ctk_scene::SteerTarget::keep(layer_ui::steer_column_divider(col)));
+            out.with_steer(steer, |out| {
+                out.body_hit_cursor(bounds, ctk::CursorRole::Divider { columns }.icon(), hit);
+            });
             ctk::paint::MountedFocus::Numeric.register(out, ComponentKey::Workspace, hit, a11y::divider_node_id(id));
             out.a11y(
                 Some(a11y::WORKSPACE_CONTAINER_NODE_ID), a11y::divider_node_id(id),
@@ -1327,7 +1445,9 @@ pub(crate) fn build_workspace(inputs: &mut crate::scene::BuildInputs<'_, '_>, ou
         out.with_effect(effect, |out| {
             status_bubble_pill(out, &theme, pill_rect, &readout, st);
             if !zen_mode {
-                out.hit_unconditional(pill_rect, hit);
+                out.with_steer(Some(ctk_scene::SteerTarget::keep(crate::zoom::ZOOM_STEER)), |out| {
+                    out.hit_unconditional(pill_rect, hit);
+                });
                 let owner = ComponentKey::Canvas;
                 let label = inputs.read(|ctx| ctx.frame().snapshot.map(|s| s.settings.localization.text(MessageId::COMMAND_ZOOM)).unwrap_or_default());
                 let expanded = inputs.read(|ctx| ctx.state().workspace.zoom.is_open());

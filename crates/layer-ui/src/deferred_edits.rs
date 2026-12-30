@@ -458,7 +458,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         let mut painting = false;
         for (_, input) in held {
             match input {
-                SwitchInput::Pointer(input, cancel_reason) => painting = match self.input_inner(input, cancel_reason) {
+                SwitchInput::Pointer(input, cancel_reason) => painting = match self.input_inner(input, cancel_reason, &[]) {
                     Ok(reply) => reply.paint,
                     Err(error) => { self.notify(error); false }
                 },

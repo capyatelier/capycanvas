@@ -62,6 +62,7 @@ pub enum AppInput {
         modifiers: KeyModifiers,
         press_grant: Option<PressGrant>,
         presentation: Option<Arc<crate::state::PresentedHitSnapshot>>,
+        popup_state: ctk_scene::PopupPressState,
         input_ns: u64,
         now_ns: u64,
         window_leave: bool,
@@ -72,6 +73,7 @@ pub enum AppInput {
         pos: [f32; 2],
         modifiers: KeyModifiers,
         presentation: Option<Arc<crate::state::PresentedHitSnapshot>>,
+        popup_state: ctk_scene::PopupPressState,
         input_ns: u64,
         now_ns: u64,
     },
@@ -137,15 +139,11 @@ pub enum AppInput {
         pos: [f32; 2],
         now_ns: u64,
     },
-    MenuDismissed {
-        generation: u64,
-    },
     PopupDismissed {
         slot: PopupSlot,
         generation: u64,
     },
-    TransientDismissed { generation: u64, now_ns: u64 },
-    ContentDismissed { generation: u64, now_ns: u64 },
+    SurfacesDismissed { ids: Arc<[ctk_scene::SurfaceId]>, now_ns: u64 },
     EdgeClaimBegin { claim: ctk::EdgeClaim, viewport: [f32; 2], presentation: Arc<crate::state::PresentedHitSnapshot>, now_ns: u64 },
     WindowFocus { focused: bool, now_ns: u64 },
     ContentFocus { now_ns: u64 },
@@ -332,9 +330,7 @@ pub trait CtkApp: MaybeSend + 'static {
         None
     }
 
-    fn menu_live(&self) -> bool {
-        false
-    }
+    fn live_surface_ids(&self) -> Option<Vec<ctk_scene::SurfaceId>> { None }
 
     fn build_popup_scene(&mut self, _slot: PopupSlot, _scale: f32) -> Option<SceneTransaction> {
         None
@@ -565,7 +561,7 @@ impl<S, Q> DispatchedMsg<S, Q> {
 #[allow(clippy::too_many_arguments)]
 pub fn start_ui_loop<App: CtkApp>(
     slot: LoopSlot,
-    mut app: App,
+    app: App,
     shared: Arc<SharedState<App::Snapshot>>,
     ui_self_tx: UiSender<App::Snapshot, App::Query>,
     rx: mpsc::Receiver<UiMsg<App::Snapshot, App::Query>>,
@@ -578,7 +574,6 @@ pub fn start_ui_loop<App: CtkApp>(
     let inbox_waker = slot.waker.clone();
     let font_waker = slot.waker.clone();
     slot.start(Box::new(move || {
-        let _ = app.notify(AppEvent::WindowChrome(shared.shell.layout.load().window_chrome()));
         ctk::style::text_measure::set_font_change_callback(Some(Arc::new(move |_epoch| font_waker.wake())));
         let a11y_action_tx = ui_self_tx.clone();
         let paste_tx = ui_self_tx.clone();
@@ -591,7 +586,7 @@ pub fn start_ui_loop<App: CtkApp>(
                 let _ = ui_self_tx.send(UiMsg::AccessibilityActivated);
             }),
         );
-        let ui = UiLoop {
+        let mut ui = UiLoop {
             app,
             shared,
             comp_tx,
@@ -629,6 +624,8 @@ pub fn start_ui_loop<App: CtkApp>(
             pending_custom: Vec::new(),
             async_rewake: false,
         };
+        let chrome = ui.shared.shell.layout.load().window_chrome();
+        let _ = ui.call_app(0, |app| app.notify(AppEvent::WindowChrome(chrome)));
         Some(Box::new(ModelLoop::new(ui, Inbox::new(rx, inbox_waker))) as Box<dyn LoopBody>)
     }))
 }
@@ -689,16 +686,23 @@ struct UiLoop<App: CtkApp> {
 }
 
 impl<App: CtkApp> UiLoop<App> {
+    fn call_app<R>(&mut self, handled_dismiss_seq: u64, f: impl FnOnce(&mut App) -> R) -> R {
+        let out = f(&mut self.app);
+        self.shared.ui.set_palm(self.app.palm_config());
+        self.shared.ui.publish_live_surfaces(self.app.live_surface_ids(), handled_dismiss_seq);
+        out
+    }
+
     fn answer_queries(&mut self, now_ns: u64) {
         let vp = [self.logical_size[0].max(1) as f32, self.logical_size[1].max(1) as f32];
         let sc = self.scale.max(0.5) as f32;
         for query in std::mem::take(&mut self.pending_queries) {
-            let out = self.app.notify(AppEvent::Custom {
+            let out = self.call_app(0, |app| app.notify(AppEvent::Custom {
                 query,
                 viewport: vp,
                 scale: sc,
                 now_ns,
-            });
+            }));
             self.apply_notify_outcome(out);
         }
     }
@@ -793,14 +797,16 @@ impl<App: CtkApp> UiLoop<App> {
             if advanced && let Some(size) = viewport {
                 self.a11y.set_root_bounds(f64::from(size.width), f64::from(size.height));
             }
-            let out = self.app.notify(AppEvent::ScenePresented {
+            let pointer = self.shared.window_hover();
+            let now_ns = self.shared.now_ns();
+            let out = self.call_app(0, |app| app.notify(AppEvent::ScenePresented {
                 scene_seq,
                 retain_from,
                 scroll_offsets: snap.scroll_offsets.clone(),
                 transform_offsets: snap.transform_offsets.clone(),
-                pointer: self.shared.window_hover(),
-                now_ns: self.shared.now_ns(),
-            });
+                pointer,
+                now_ns,
+            }));
             self.apply_notify_outcome(out);
         }
     }
@@ -817,7 +823,7 @@ impl<App: CtkApp> UiLoop<App> {
                 self.latest_input_ns = self.latest_input_ns.max(configure.input_ns);
                 self.dirty.rebuild = true;
                 self.dirty.a11y = true;
-                let out = self.app.notify(AppEvent::WindowChrome(configure.chrome));
+                let out = self.call_app(0, |app| app.notify(AppEvent::WindowChrome(configure.chrome)));
                 self.apply_notify_outcome(out);
                 return;
             }
@@ -878,6 +884,7 @@ impl<App: CtkApp> UiLoop<App> {
                 modifiers,
                 press_grant,
                 presentation,
+                popup_state,
                 input_ns,
                 input_seq,
                 window_leave,
@@ -894,6 +901,7 @@ impl<App: CtkApp> UiLoop<App> {
                         modifiers,
                         press_grant,
                         presentation,
+                        popup_state,
                         input_ns,
                         now_ns: now,
                         window_leave,
@@ -910,6 +918,7 @@ impl<App: CtkApp> UiLoop<App> {
                 position_logical: pos,
                 modifiers,
                 presentation,
+                popup_state,
                 input_ns,
             } => {
                 let scene_seq = presentation.as_ref().map_or(0, |receipt| receipt.scene_seq);
@@ -920,6 +929,7 @@ impl<App: CtkApp> UiLoop<App> {
                         pos,
                         modifiers,
                         presentation,
+                        popup_state,
                         input_ns,
                         now_ns: now,
                     },
@@ -954,22 +964,17 @@ impl<App: CtkApp> UiLoop<App> {
                     input_ns,
                 )
             }
-            UiMsg::MenuDismissed { generation } => {
-                DispatchedMsg::input(AppInput::MenuDismissed { generation }, 0)
-            }
             UiMsg::PopupDismissed { slot, generation } => {
                 if !self.popup_generation_live(slot, generation) {
                     return;
                 }
                 DispatchedMsg::input(AppInput::PopupDismissed { slot, generation }, 0)
             }
-            UiMsg::TransientDismissed { generation, input_ns } => {
+            UiMsg::SurfacesDismissed { ids, dismiss_seq, input_ns } => {
                 self.latest_input_ns = self.latest_input_ns.max(input_ns);
-                DispatchedMsg::input(AppInput::TransientDismissed { generation, now_ns: now }, input_ns)
-            }
-            UiMsg::ContentDismissed { generation, input_ns } => {
-                self.latest_input_ns = self.latest_input_ns.max(input_ns);
-                DispatchedMsg::input(AppInput::ContentDismissed { generation, now_ns: now }, input_ns)
+                let out = self.call_app(dismiss_seq, |app| app.handle_input(AppInput::SurfacesDismissed { ids, now_ns: now }));
+                self.dispatch_input_outcome(out, input_ns, 0);
+                return;
             }
             UiMsg::EdgeClaimBegin { claim, presentation } => {
                 let scene_seq = presentation.scene_seq;
@@ -987,7 +992,7 @@ impl<App: CtkApp> UiLoop<App> {
                 let Some(last) = keys.pop() else { return };
                 for key in keys {
                     let press = matches!(key, ctk::KeyEvent::Press { .. });
-                    let out = self.app.handle_input(AppInput::Key { key, input_ns, now_ns: now });
+                    let out = self.call_app(0, |app| app.handle_input(AppInput::Key { key, input_ns, now_ns: now }));
                     if press && out.consumed {
                         self.shell.note_key_handled();
                     }
@@ -1049,8 +1054,7 @@ impl<App: CtkApp> UiLoop<App> {
         match dispatched {
             DispatchedMsg::Input { input, input_ns, input_seq, pinned_scene_seq } => {
                 let key_press = matches!(&input, AppInput::Key { key: ctk::KeyEvent::Press { .. }, .. });
-                let out = self.app.handle_input(input);
-                self.shared.ui.set_palm(self.app.palm_config());
+                let out = self.call_app(0, |app| app.handle_input(input));
                 if key_press && out.consumed {
                     self.shell.note_key_handled();
                 }
@@ -1060,8 +1064,7 @@ impl<App: CtkApp> UiLoop<App> {
                 self.dispatch_input_outcome(out, input_ns, input_seq);
             }
             DispatchedMsg::Event { event, is_snapshot } => {
-                let out = self.app.notify(event);
-                self.shared.ui.set_palm(self.app.palm_config());
+                let out = self.call_app(0, |app| app.notify(event));
                 if is_snapshot && (out.dirty.rebuild || !self.initialized) {
                     self.dirty.rebuild = true;
                     self.dirty.a11y = true;
@@ -1073,7 +1076,7 @@ impl<App: CtkApp> UiLoop<App> {
 
     fn handle_back_gesture(&mut self, phase: BackGesturePhase, input_ns: u64, now_ns: u64) {
         self.latest_input_ns = self.latest_input_ns.max(input_ns);
-        let outcome = self.app.handle_input(AppInput::BackGesture { phase, input_ns, now_ns });
+        let outcome = self.call_app(0, |app| app.handle_input(AppInput::BackGesture { phase, input_ns, now_ns }));
         let consumed = outcome.consumed;
         self.dispatch_input_outcome(outcome, input_ns, 0);
         if matches!(phase, BackGesturePhase::CommittedImmediate) {
@@ -1174,7 +1177,7 @@ impl<App: CtkApp> UiLoop<App> {
         if let Some(deadline_ns) = self.app.next_timer_ns()
             && now_ns >= deadline_ns
         {
-            let out = self.app.handle_input(AppInput::TimerTick { now_ns });
+            let out = self.call_app(0, |app| app.handle_input(AppInput::TimerTick { now_ns }));
             self.dispatch_input_outcome(out, now_ns, 0);
             true
         } else {
@@ -1203,17 +1206,17 @@ impl<App: CtkApp> ModelApp for UiLoop<App> {
         for query in std::mem::take(&mut self.pending_custom) {
             let vp = [self.logical_size[0].max(1) as f32, self.logical_size[1].max(1) as f32];
             let sc = self.scale.max(0.5) as f32;
-            let out = self.app.notify(AppEvent::Custom {
+            let now_ns = self.shared.now_ns();
+            let out = self.call_app(0, |app| app.notify(AppEvent::Custom {
                 query,
                 viewport: vp,
                 scale: sc,
-                now_ns: self.shared.now_ns(),
-            });
+                now_ns,
+            }));
             self.apply_notify_outcome(out);
         }
         let now_ns = self.shared.now_ns();
         let _ = self.dispatch_due_timer(now_ns);
-        self.shared.ui.set_menu_live(self.app.menu_live());
         self.dirty.rebuild |= ctk::async_results::take_invalidation();
         if self.shared.shell.lifecycle().presents()
             && let Some(req) = self.app.ime_keyboard_request()
@@ -1259,10 +1262,7 @@ impl<App: CtkApp> ModelApp for UiLoop<App> {
             self.answer_queries(now_ns);
             return;
         }
-        if self.dispatch_due_timer(now_ns) {
-            self.shared.ui.set_menu_live(self.app.menu_live());
-            self.shared.ui.set_palm(self.app.palm_config());
-        }
+        let _ = self.dispatch_due_timer(now_ns);
         let mut dirty = std::mem::take(&mut self.dirty);
         dirty.rebuild |= ctk::async_results::take_invalidation();
         let latest_input_ns = std::mem::take(&mut self.latest_input_ns);
@@ -1285,11 +1285,9 @@ impl<App: CtkApp> ModelApp for UiLoop<App> {
             let sc = self.scale.max(0.5) as f32;
             let build_start = web_time::Instant::now();
             if repaint && !dirty.rebuild { self.app.prepare_repaint(); }
-            let mut built = self.app.build_scene(vp, sc, now_ns);
+            let mut built = self.call_app(0, |app| app.build_scene(vp, sc, now_ns));
             built.scene.hit_regions = built.scene.hit_regions.with_corner_curve(App::corner_curve());
             let ui_build_ns = build_start.elapsed().as_nanos().min(u64::MAX as u128) as u64;
-            self.shared.ui.set_menu_live(self.app.menu_live());
-            self.shared.ui.set_palm(self.app.palm_config());
             for action in built.actions {
                 self.action_sink.send_action(action);
             }
@@ -1534,6 +1532,7 @@ pub(crate) mod tests {
             input_seq: ns,
             window_leave: false,
             palm: ctk::PalmTouch::NONE,
+            popup_state: ctk_scene::PopupPressState::NONE,
         };
         let touch_move = |id, x, ns| pointer(PointerPhase::Move, PointerSource::Touch { id }, x, ns);
         let scroll = |dy, ns| UiMsg::Scroll {
@@ -1969,17 +1968,19 @@ pub(crate) mod tests {
                         ..Default::default()
                     },
                 ),
-                AppInput::MenuDismissed { .. } => {
-                    self.popup_id = None;
-                    ("menu_dismissed", AppDirty { rebuild: true, a11y: true }.into())
-                }
                 AppInput::PopupDismissed { .. } => {
                     self.tooltip_id = None;
                     self.tooltip_anchor = None;
                     ("popup_dismissed", AppDirty { a11y: true, ..Default::default() }.into())
                 }
-                AppInput::TransientDismissed { .. } => ("transient_dismissed", InputOutcome::default()),
-                AppInput::ContentDismissed { .. } => ("content_dismissed", InputOutcome::default()),
+                AppInput::SurfacesDismissed { ids, .. } => {
+                    if self.popup_id.is_some_and(|id| ids.contains(&ctk_scene::SurfaceId::menu(id))) {
+                        self.popup_id = None;
+                        ("menu_dismissed", AppDirty { rebuild: true, a11y: true }.into())
+                    } else {
+                        ("surfaces_dismissed", InputOutcome::default())
+                    }
+                }
                 AppInput::EdgeClaimBegin { .. } => ("edge_claim_begin", InputOutcome::default()),
                 AppInput::WindowFocus { .. } => ("window_focus", InputOutcome::default()),
                 AppInput::ContentFocus { .. } => ("content_focus", InputOutcome::default()),
@@ -2103,6 +2104,15 @@ pub(crate) mod tests {
                         rows: Arc::from([]),
                     }]),
                 });
+                scene.hit_regions = scene.hit_regions.with_surfaces(
+                    Arc::from([ctk_scene::SurfaceEntry {
+                        id: ctk_scene::SurfaceId::menu(id),
+                        parent: None,
+                        preset: ctk_scene::SurfacePreset::POPUP_MODAL,
+                        steered_by: ctk_scene::SteerKeys::EMPTY,
+                    }]),
+                    8.0,
+                );
             }
             BuiltAppScene {
                 content_gesture: None,
@@ -2148,8 +2158,8 @@ pub(crate) mod tests {
             })
         }
 
-        fn menu_live(&self) -> bool {
-            self.popup_id.is_some()
+        fn live_surface_ids(&self) -> Option<Vec<ctk_scene::SurfaceId>> {
+            Some(self.popup_id.into_iter().map(ctk_scene::SurfaceId::menu).collect())
         }
 
         fn build_popup_scene(&mut self, slot: PopupSlot, scale: f32) -> Option<SceneTransaction> {
@@ -2330,12 +2340,7 @@ pub(crate) mod tests {
         let mut regions = ctk_scene::HitRegionBuilder::new(ctk_scene::CornerCurve::SQUIRCLE);
         regions.push(ctk_scene::Rect::new(0.0, 0.0, 395.0, 44.0), true, None);
         frame_mut.scene.hit_regions = regions.build().with_transform_bands(vec![(
-            ctk_scene::TransformClipBand {
-                start: 0,
-                end: 1,
-                transform: tx,
-                clip: ctk_scene::Rect::new(0.0, 0.0, 395.0, 400.0),
-            },
+            ctk_scene::TransformClipBand::new(0, 1, tx, ctk_scene::Rect::new(0.0, 0.0, 395.0, 400.0)),
             [395.0, 0.0],
         )]);
         shared.ui.present_frame(&first);
@@ -2391,6 +2396,7 @@ pub(crate) mod tests {
         ui_tx.send(UiMsg::PointerSecondary {
             source: PointerSource::Mouse { button: MouseButton::Secondary }, position_logical: [12.0, 14.0],
             modifiers: KeyModifiers::default(), presentation: None, input_ns: 120,
+            popup_state: ctk_scene::PopupPressState::NONE,
         }).unwrap();
         let _ = sync_ui_barrier(&ui_tx);
         let unhandled_backs = || shell.cmds.lock().unwrap().iter().filter(|cmd| **cmd == "back_unhandled").count();
@@ -2404,6 +2410,7 @@ pub(crate) mod tests {
         ui_tx.send(UiMsg::PointerSecondary {
             source: PointerSource::Mouse { button: MouseButton::Secondary }, position_logical: [12.0, 14.0],
             modifiers: KeyModifiers::default(), presentation: None, input_ns: 145,
+            popup_state: ctk_scene::PopupPressState::NONE,
         }).unwrap();
         let _ = sync_ui_barrier(&ui_tx);
         ui_tx.send(UiMsg::BackGesture { phase: BackGesturePhase::Committed, input_ns: 150 }).unwrap();
@@ -2488,6 +2495,7 @@ pub(crate) mod tests {
             input_seq: 1,
             window_leave: false,
             palm: ctk::PalmTouch::NONE,
+            popup_state: ctk_scene::PopupPressState::NONE,
         }).unwrap();
         let _ = sync_ui_barrier(&ui_tx);
         ui_tx.send(UiMsg::Pointer {
@@ -2501,6 +2509,7 @@ pub(crate) mod tests {
             input_seq: 2,
             window_leave: false,
             palm: ctk::PalmTouch::NONE,
+            popup_state: ctk_scene::PopupPressState::NONE,
         }).unwrap();
         let _ = sync_ui_barrier(&ui_tx);
         for msg in [
@@ -2510,6 +2519,7 @@ pub(crate) mod tests {
                 modifiers: KeyModifiers::default(),
                 presentation: None,
                 input_ns: 120,
+                popup_state: ctk_scene::PopupPressState::NONE,
             },
             UiMsg::MenuPointerMotion {
                 generation: 1,
@@ -2528,7 +2538,7 @@ pub(crate) mod tests {
                 position_logical: [20.0, 30.0],
                 input_ns: 130,
             },
-            UiMsg::MenuDismissed { generation: 1 },
+            UiMsg::SurfacesDismissed { ids: Arc::from([ctk_scene::SurfaceId::menu(1)]), dismiss_seq: 0, input_ns: 0 },
             UiMsg::PointerHover {
                 position_logical: Some([5.0, 6.0]),
                 source: Some(PointerSource::Mouse { button: MouseButton::Primary }),
@@ -2552,6 +2562,7 @@ pub(crate) mod tests {
                 input_seq: 3,
                 window_leave: false,
                 palm: ctk::PalmTouch::NONE,
+                popup_state: ctk_scene::PopupPressState::NONE,
             },
             UiMsg::Scroll {
                 presentation: None,
@@ -3175,6 +3186,7 @@ pub(crate) mod tests {
                 input_seq: 1,
                 window_leave: false,
                 palm: ctk::PalmTouch::NONE,
+                popup_state: ctk_scene::PopupPressState::NONE,
             })
             .unwrap();
         let _ = sync_ui_barrier(&ui_tx);
@@ -3284,7 +3296,7 @@ pub(crate) mod tests {
         }, |action| touch_actions.push(action));
         assert!(touch_actions.iter().any(|action| matches!(action, RouterAction::ContentTouch(_))),
             "touch press inside the old menu bounds [20, 10] reaches the canvas: {touch_actions:?}");
-        assert!(router_ui_rx.try_iter().all(|msg| !matches!(msg, crate::state::ShellUiMsg::MenuDismissed { .. })));
+        assert!(router_ui_rx.try_iter().all(|msg| !matches!(msg, crate::state::ShellUiMsg::SurfacesDismissed { .. })));
         ui_tx.send(UiMsg::Shutdown).unwrap();
         handle.join();
     }
@@ -3532,7 +3544,8 @@ pub(crate) mod tests {
             fn handle_input(&mut self, input: AppInput) -> InputOutcome {
                 if let AppInput::Pointer { phase, source, pos, viewport, now_ns, .. } = input {
                     let ev = PointerEvent::from_source(source, phase, pos, viewport, now_ns);
-                    let outcome = dispatch_pointer_event(&mut self.components, &self.hits, &mut self.shell, &[], ev, |_, _, _, _, _| false, |_, _| ());
+                    let press = self.hits.resolve_press(ev.pos, &[], Some(ev.source));
+                    let outcome = dispatch_pointer_event(&mut self.components, press, &mut self.shell, ev, |_, _, _, _, _| false, |_, _| ());
                     for op in outcome.ops {
                         if let UpdateOp::Intent(target) = op {
                             self.pressed.push(target);
@@ -3561,12 +3574,12 @@ pub(crate) mod tests {
             app.handle_input(AppInput::Pointer {
                 phase: PointerPhase::Down, source: PointerSource::Mouse { button: ctk::MouseButton::Primary },
                 pos, viewport: [200.0, 200.0], modifiers: Default::default(), press_grant: None,
-                presentation: None, input_ns: t, now_ns: t, window_leave: false, palm: ctk::PalmTouch::NONE,
+                presentation: None, popup_state: Default::default(), input_ns: t, now_ns: t, window_leave: false, palm: ctk::PalmTouch::NONE,
             });
             app.handle_input(AppInput::Pointer {
                 phase: PointerPhase::Up, source: PointerSource::Mouse { button: ctk::MouseButton::Primary },
                 pos, viewport: [200.0, 200.0], modifiers: Default::default(), press_grant: None,
-                presentation: None, input_ns: t + 1, now_ns: t + 1, window_leave: false, palm: ctk::PalmTouch::NONE,
+                presentation: None, popup_state: Default::default(), input_ns: t + 1, now_ns: t + 1, window_leave: false, palm: ctk::PalmTouch::NONE,
             });
         };
         press(&mut app, corner, 10);
@@ -3638,6 +3651,7 @@ pub(crate) mod tests {
             phase: PointerPhase::Up, source: PointerSource::Touch { id: 1 }, position_logical: [x, 10.0],
             modifiers: KeyModifiers::default(), press_grant: None, presentation: None,
             input_ns: seq * 1_000, input_seq: seq, window_leave: false, palm: ctk::PalmTouch::NONE,
+            popup_state: ctk_scene::PopupPressState::NONE,
         };
         let builds = || events.lock().unwrap().iter().filter(|e| **e == "build").count();
 

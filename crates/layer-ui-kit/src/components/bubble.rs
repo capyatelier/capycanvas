@@ -1,6 +1,6 @@
 mod contact;
 mod motion;
-pub use contact::{BubbleBinding, BubbleDown, BubbleFeedback, BubbleInteraction, bubble_glide_spec};
+pub use contact::{BubbleBinding, BubbleDown, BubbleDropHooks, BubbleFeedback, BubbleInteraction, bubble_glide_spec};
 pub use motion::BubbleMotionFrame;
 
 use accesskit::{NodeId, Role};
@@ -84,17 +84,18 @@ pub enum BubblePart {
     Choose { id: u32, index: usize },
     PaletteStep { id: u32, step: i32 },
     PaletteMenu { id: u32 },
+    SurfaceBody { id: u32 },
 }
 impl BubblePart {
     pub fn id(self) -> u32 {
         match self {
             Self::Face { id, .. } | Self::HistoryHalf { id, .. } | Self::Ring { id, .. } | Self::Bead { id, .. }
-            | Self::Wheel { id } | Self::Intensity { id } | Self::Choose { id, .. } | Self::PaletteStep { id, .. } | Self::PaletteMenu { id } => id,
+            | Self::Wheel { id } | Self::Intensity { id } | Self::Choose { id, .. } | Self::PaletteStep { id, .. } | Self::PaletteMenu { id } | Self::SurfaceBody { id } => id,
         }
     }
     pub fn hit(self) -> BubbleHit {
         match self {
-            Self::Face { .. } => BubbleHit::Face,
+            Self::Face { .. } | Self::SurfaceBody { .. } => BubbleHit::Face,
             Self::HistoryHalf { index, .. } => BubbleHit::Half(index),
             Self::Ring { .. } => BubbleHit::Ring,
             Self::Bead { .. } => BubbleHit::Bead,
@@ -178,6 +179,13 @@ pub fn bubble_face(bubble: &BubblePresentation, theme: &CapyTheme) -> (Rect, Rad
     (Rect::new(-fw * 0.5, -fh * 0.5, fw, fh), Radii::uniform(radius), shape)
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BubbleSurfaceSlots {
+    pub chooser: ctk::SurfaceSlot,
+    pub pill: ctk::SurfaceSlot,
+    pub card: ctk::SurfaceSlot,
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn paint_bubble<T: PartialEq + Clone, O>(
     ctx: &mut PaintCtx<'_, T, O>,
@@ -189,10 +197,14 @@ pub fn paint_bubble<T: PartialEq + Clone, O>(
     state: BubbleVisualState,
     motion: &BubbleMotionFrame<'_>,
     a11y: Option<BubbleA11y>,
+    surfaces: BubbleSurfaceSlots,
     hit: impl FnMut(BubblePart) -> T,
 ) -> BubblePaintResult {
-    ctx.with_interactive(ctx.interactive && state.targetable, |ctx|
-        paint_bubble_parts(ctx, theme, bubble, textures, brush_swatch, wheel_display, state, motion, a11y, hit))
+    ctx.with_interactive(ctx.interactive && state.targetable, |ctx| {
+        ctx.with_steer(Some(ctk_scene::SteerTarget::keep(layer_ui::steer_bubble(bubble.view.id))), |ctx| {
+            paint_bubble_parts(ctx, theme, bubble, textures, brush_swatch, wheel_display, state, motion, a11y, surfaces, hit)
+        })
+    })
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -213,6 +225,7 @@ fn paint_bubble_parts<T: PartialEq + Clone, O>(
     state: BubbleVisualState,
     motion: &BubbleMotionFrame<'_>,
     a11y: Option<BubbleA11y>,
+    surfaces: BubbleSurfaceSlots,
     mut hit: impl FnMut(BubblePart) -> T,
 ) -> BubblePaintResult {
     let mode = GlassMode::CanvasBlur;
@@ -231,7 +244,7 @@ fn paint_bubble_parts<T: PartialEq + Clone, O>(
         let (shell, shell_radii) = (rect.scale(unfold), radii.scale(unfold));
         dock_panel_shell(ctx, theme, if state.lifted { CapySurface::PanelElevated } else { CapySurface::Overlay }, (shell, shell_radii),
             mode, false, &[ShadowCutout { rect: shell, radii: shell_radii, shape: ShapeKind::Squircle }]);
-        ctx.shaped_hit(rect, ShapeKind::Squircle, radii, face_cursor, hit(face));
+        ctx.surface_body(surfaces.card, ctk::SurfaceShape::Shaped { rect: shell, shape: ShapeKind::Squircle, radii: shell_radii }, hit(face), |_, _| {});
         if let Some(a11y) = a11y {
             ctx.a11y(Some(a11y.parent), a11y.root, || labeled_node(Role::Group, format!("bubble-{id}"), &bubble.view.label, Some(rect)));
             ctx.a11y(Some(a11y.root), a11y.card, || labeled_node(Role::Group, "bubble-card", &bubble.view.label, Some(rect)));
@@ -530,6 +543,20 @@ fn paint_bubble_parts<T: PartialEq + Clone, O>(
         }
     }
 
+    fn paint_glass_surface<T: Clone, O>(
+        ctx: &mut PaintCtx<'_, T, O>,
+        slot: ctk::SurfaceSlot,
+        rect: Rect,
+        radii: Radii,
+        style: GlassSurfaceStyle,
+        overlay: Color,
+        alpha: f32,
+        body: T,
+    ) {
+        bubble_glass(ctx, rect, ShapeKind::Circle, radii, style, overlay, alpha);
+        ctx.surface_body(slot, ctk::SurfaceShape::Shaped { rect, shape: ShapeKind::Circle, radii }, body, |_, _| {});
+    }
+
     for (index, &(item, shown)) in motion.items.iter().enumerate() {
         if shown <= 0. { continue; }
         let grow = 0.6 + 0.4 * shown;
@@ -540,7 +567,7 @@ fn paint_bubble_parts<T: PartialEq + Clone, O>(
         let style = theme.surface_style(if item.selected { CapySurface::BubbleFaceSelected } else { CapySurface::BubbleFace }, ctx.tone);
         let item_alpha = alpha * shown * if item.enabled { 1. } else { BUBBLE_DISABLED_ALPHA };
         let item_overlay = if item.selected { c.switcher_selection_glass } else { Color::TRANSPARENT };
-        bubble_glass(ctx, r, ShapeKind::Circle, radii, style, item_overlay, item_alpha);
+        paint_glass_surface(ctx, surfaces.chooser, r, radii, style, item_overlay, item_alpha, hit(BubblePart::SurfaceBody { id }));
         if item.kind == ChooserKind::Brush {
             if let Some(swatch) = item.preview.and_then(&brush_swatch) {
                 let preview = super::controls::fit_swatch_rect(Rect::new(x - w * 0.38, r.y + 3. * scale, w * 0.76, 22. * scale));
@@ -556,12 +583,16 @@ fn paint_bubble_parts<T: PartialEq + Clone, O>(
             if item.shown && shown >= 1. {
                 let tag = item.tag;
                 let tag = Rect::new(tag.x, tag.y, tag.width, tag.height).scale(scale);
-                bubble_glass(ctx, tag, ShapeKind::Circle, Radii::uniform(m.bubble_tag_radius * scale), style, item_overlay, item_alpha);
+                paint_glass_surface(ctx, surfaces.chooser, tag, Radii::uniform(m.bubble_tag_radius * scale), style, item_overlay, item_alpha, hit(BubblePart::SurfaceBody { id }));
                 ctx.declare(tag).text(item.label.as_str(), m.typography.body, c.text.with_alpha(item_alpha), TextAlign::Center).max_lines(Some(1)).finish();
                 bounds = bounds.union(tag);
             }
         }
-        if item.enabled && motion.items_live { ctx.shaped_hit(r, ShapeKind::Circle, radii, idle_cursor, hit(BubblePart::Choose { id, index })); }
+        if item.enabled && motion.items_live {
+            ctx.in_surface(surfaces.chooser, |ctx| {
+                ctx.shaped_hit(r, ShapeKind::Circle, radii, idle_cursor, hit(BubblePart::Choose { id, index }));
+            });
+        }
         bounds = bounds.union(r);
     }
 
@@ -571,16 +602,18 @@ fn paint_bubble_parts<T: PartialEq + Clone, O>(
         let pill = Rect::new(x - b.width * 0.5, y - b.height * 0.5, b.width, b.height).scale(scale);
         let style = theme.surface_style(CapySurface::BubbleReadout, ctx.tone);
         let ink = c.text.with_alpha(alpha);
-        bubble_glass(ctx, pill, ShapeKind::Circle, Radii::capsule(pill), style, Color::TRANSPARENT, alpha);
-        let side = pill.height;
-        for (step, x, icon) in [(-1, pill.x, "go-previous-symbolic"), (1, pill.max_x() - side, "go-next-symbolic")] {
-            let button = Rect::new(x, pill.y, side, side);
-            ctx.declare(square_at([x + side * 0.5, pill.y + side * 0.5], m.icon.md * scale)).icon(icon, ink, Some(m.icon.md * scale)).finish();
-            ctx.shaped_hit(button, ShapeKind::Circle, Radii::uniform(side * 0.5), idle_cursor, hit(BubblePart::PaletteStep { id, step }));
-        }
-        let label = Rect::new(pill.x + side, pill.y, pill.width - side * 2.0, pill.height);
-        ctx.declare(label).text(name.as_str(), m.typography.body, ink, TextAlign::Center).max_lines(Some(1)).finish();
-        ctx.shaped_hit(label, ShapeKind::Squircle, Radii::ZERO, idle_cursor, hit(BubblePart::PaletteMenu { id }));
+        paint_glass_surface(ctx, surfaces.pill, pill, Radii::capsule(pill), style, Color::TRANSPARENT, alpha, hit(BubblePart::SurfaceBody { id }));
+        ctx.in_surface(surfaces.pill, |ctx| {
+            let side = pill.height;
+            for (step, x, icon) in [(-1, pill.x, "go-previous-symbolic"), (1, pill.max_x() - side, "go-next-symbolic")] {
+                let button = Rect::new(x, pill.y, side, side);
+                ctx.declare(square_at([x + side * 0.5, pill.y + side * 0.5], m.icon.md * scale)).icon(icon, ink, Some(m.icon.md * scale)).finish();
+                ctx.shaped_hit(button, ShapeKind::Circle, Radii::uniform(side * 0.5), idle_cursor, hit(BubblePart::PaletteStep { id, step }));
+            }
+            let label = Rect::new(pill.x + side, pill.y, pill.width - side * 2.0, pill.height);
+            ctx.declare(label).text(name.as_str(), m.typography.body, ink, TextAlign::Center).max_lines(Some(1)).finish();
+            ctx.shaped_hit(label, ShapeKind::Squircle, Radii::ZERO, idle_cursor, hit(BubblePart::PaletteMenu { id }));
+        });
         bounds = bounds.union(pill);
     }
 
@@ -739,6 +772,12 @@ mod tests {
         }
     }
 
+    const TEST_SLOTS: BubbleSurfaceSlots = BubbleSurfaceSlots {
+        chooser: ctk::SurfaceSlot(0),
+        pill: ctk::SurfaceSlot(1),
+        card: ctk::SurfaceSlot(2),
+    };
+
     fn test_hit(part: BubblePart) -> u32 {
         match part {
             BubblePart::Face { .. } => 1,
@@ -750,6 +789,7 @@ mod tests {
             BubblePart::Choose { index: i, .. } => 50 + i as u32,
             BubblePart::PaletteStep { step, .. } => if step < 0 { 60 } else { 62 },
             BubblePart::PaletteMenu { .. } => 61,
+            BubblePart::SurfaceBody { .. } => 63,
         }
     }
 
@@ -767,7 +807,7 @@ mod tests {
             bubble.view.readout = Some(text.clone());
             let (_, cmds) = capture([240.0, 240.0], |ctx| {
                 paint_bubble(ctx, &theme, &bubble, BubbleTextures::default(), |_| None, (0., SdrRendition::default()), state,
-                    &BubbleMotionFrame::still(&bubble), None, test_hit)
+                    &BubbleMotionFrame::still(&bubble), None, TEST_SLOTS, test_hit)
             });
             let width = crate::components::fitted_text_width(&cmds, &text);
             assert_eq!(*widths.entry(value.to_string().len()).or_insert(width), width, "the pill holds its width at {value} %");
@@ -799,6 +839,7 @@ mod tests {
                 state,
                 &BubbleMotionFrame::still(&bubble),
                 None,
+                TEST_SLOTS,
                 test_hit,
             )
         });
@@ -849,7 +890,7 @@ mod tests {
         let state = BubbleVisualState { face: Interaction::default(), history_halves: [Interaction::default(); 2], lifted: false,
             homing: false, lift_scale: 1.0, diameter: None, opacity: 1.0, targetable: true };
         let (_, cmds) = capture([240.0, 240.0], |ctx| paint_bubble(ctx, &theme, &bubble, BubbleTextures::default(), |_| None, (0., SdrRendition::default()),
-            state, &BubbleMotionFrame::still(&bubble), None, test_hit));
+            state, &BubbleMotionFrame::still(&bubble), None, TEST_SLOTS, test_hit));
         let tag = Rect::new(-30., -100., 60., 26.);
         assert!(cmds.iter().any(|c| matches!(*c, DrawCmd::GlassPanel { rect, radii, shape: ShapeKind::Circle, .. }
             if rect == tag && radii == Radii::uniform(9.))));
@@ -884,6 +925,7 @@ mod tests {
                 homing_state,
                 &BubbleMotionFrame::still(&bubble),
                 None,
+                TEST_SLOTS,
                 test_hit,
             )
         });
@@ -914,6 +956,7 @@ mod tests {
                 lifted_state,
                 &BubbleMotionFrame::still(&bubble),
                 None,
+                TEST_SLOTS,
                 test_hit,
             )
         });
@@ -945,7 +988,7 @@ mod tests {
         let state = BubbleVisualState { face: Interaction::default(), history_halves: [Interaction::default(); 2], lifted: true,
             homing: false, lift_scale: BUBBLE_LIFTED_SCALE, diameter, opacity: 1.0, targetable: true };
         let (_, cmds) = capture([800.0, 800.0], |ctx| paint_bubble(ctx, &theme, bubble, BubbleTextures::default(), |_| None,
-            (1., SdrRendition::default()), state, &BubbleMotionFrame::still(bubble), None, test_hit));
+            (1., SdrRendition::default()), state, &BubbleMotionFrame::still(bubble), None, TEST_SLOTS, test_hit));
         cmds.iter().map(|c| match c {
             DrawCmd::QuadSdf { rect, .. } => (0, rect.to_array().to_vec()),
             DrawCmd::ShadowSdf { rect, offset, blur_radius, .. } => (1, [&rect.to_array()[..], offset, &[*blur_radius]].concat()),
@@ -990,7 +1033,7 @@ mod tests {
                     homing: false, lift_scale: 1.0, diameter: None, opacity: 1.0, targetable: true,
                 };
                 let (res, cmds) = capture([240.0, 240.0], |ctx| paint_bubble(ctx, &theme, &bubble, BubbleTextures::default(), |_| None,
-                    (0., SdrRendition::default()), state, &BubbleMotionFrame::still(&bubble), None, test_hit));
+                    (0., SdrRendition::default()), state, &BubbleMotionFrame::still(&bubble), None, TEST_SLOTS, test_hit));
                 let glass = cmds.iter().find_map(|c| match *c {
                     DrawCmd::GlassPanel { rect, tint, contrast, .. } if rect == res.face_rect => Some((tint, contrast)),
                     _ => None,
@@ -1047,7 +1090,7 @@ mod tests {
                     homing: false, lift_scale: 1.0, diameter: None, opacity: 1.0, targetable: true,
                 };
                 let (res, cmds) = capture([240.0, 240.0], |ctx| paint_bubble(ctx, &theme, &bubble, BubbleTextures::default(), |_| None,
-                    (0., SdrRendition::default()), state, &BubbleMotionFrame::still(&bubble), None, test_hit));
+                    (0., SdrRendition::default()), state, &BubbleMotionFrame::still(&bubble), None, TEST_SLOTS, test_hit));
                 for (part, target) in [("face", res.face_rect), ("chooser item", item_rect)] {
                     let glass_bw = cmds.iter().find_map(|c| match *c {
                         DrawCmd::GlassPanel { rect, border_width, .. } if rect == target => Some(border_width),
@@ -1070,7 +1113,7 @@ mod tests {
                 bubble.view.selected = false;
                 bubble.view.chooser.clear();
                 let (rest_res, rest_cmds) = capture([240.0, 240.0], |ctx| paint_bubble(ctx, &theme, &bubble, BubbleTextures::default(), |_| None,
-                    (0., SdrRendition::default()), state, &BubbleMotionFrame::still(&bubble), None, test_hit));
+                    (0., SdrRendition::default()), state, &BubbleMotionFrame::still(&bubble), None, TEST_SLOTS, test_hit));
                 assert!(!rest_cmds.iter().any(|c| matches!(*c, DrawCmd::QuadSdf { rect, .. } if rect == rest_res.face_rect)),
                     "dark={dark} {transparency:?}: unselected rest face adds no extra QuadSdf command");
             }
@@ -1173,6 +1216,11 @@ mod tests {
                         state,
                         &BubbleMotionFrame::still(&bubble),
                         None,
+                        BubbleSurfaceSlots {
+                            chooser: ctk::SurfaceSlot(0),
+                            pill: ctk::SurfaceSlot(1),
+                            card: ctk::SurfaceSlot(2),
+                        },
                         test_hit,
                     )
                 });

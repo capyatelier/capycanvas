@@ -381,7 +381,8 @@ impl<T, O> PaintCtx<'_, T, O> {
                 }
             };
             if sample.clip_contents {
-                ctx.with_shaped_clip(sample.rect, Radii::uniform(sample.radius), ShapeKind::Squircle, paint_contents);
+                let clip_id = ctx.push_shaped_clip(ctx.clip, sample.rect, Radii::uniform(sample.radius), ShapeKind::Squircle, ctx.transform);
+                ctx.with_clip_id_raw(Some(clip_id), paint_contents);
             } else {
                 paint_contents(ctx);
             }

@@ -2212,7 +2212,9 @@ fn paint_canvas_bar<O: Copy + Eq + std::hash::Hash, A, I: Hash>(
         let expanded = match entry.target { CanvasBarTarget::Menu(id) => Some(view.open_menu == Some(id)), _ => None };
         let part = bind(bar.context, entry.target, entry.enabled);
         let key = part.part_key();
-        let st = controls.button(part, entry.enabled)
+        let steer = matches!(entry.target, CanvasBarTarget::Menu(CanvasBarMenuId::More))
+            .then_some(ctk_scene::SteerTarget::keep(layer_ui::steer_bar_strip(layer_ui::CanvasBarSlot::Command)));
+        let st = out.with_steer(steer, |out| controls.button(part, entry.enabled)
             .bind(out, owner, r, ButtonParent::Children(&mut bar_children), || {
                 let author = match entry.target {
                     CanvasBarTarget::Command(command) => format!("canvas-bar-{}", a11y::command_id_slug(command)),
@@ -2231,7 +2233,7 @@ fn paint_canvas_bar<O: Copy + Eq + std::hash::Hash, A, I: Hash>(
                 }
                 bar_a11y_bounds = ctk::a11y::union_non_empty(bar_a11y_bounds, r);
                 node
-            });
+            }));
         (st.with(Interaction::SELECTED, expanded == Some(true)), key)
     });
     if !bar_children.is_empty() {
@@ -2676,7 +2678,7 @@ fn paint_gripless_alert_sheet<O: Copy + Eq + Hash, A, I: Hash>(
     out.declare(full).fill(theme.palette.scrim).finish();
     out.hit_unconditional(full, reg_overlay(parts, mount, OverlayPart::DialogScrim));
     let card_hit = reg_overlay(parts, mount, OverlayPart::DialogCard);
-    paint_edge_sheet(out, theme, &sample, None, GlassMode::CanvasBlur, |out, local| {
+    paint_edge_sheet(out, theme, &sample, ctk::SurfaceSlot(0), None, GlassMode::CanvasBlur, |out, local| {
         out.hit_unconditional(local.surface_rect(), card_hit);
         out.with_modal_focus(
             ctk::ModalFocus { scope: ctk::FocusScopeId::modal(spec.dialog), initial: spec.initial },

@@ -280,6 +280,7 @@ pub struct UiSnapshot {
     pub panel_configuration: Option<Arc<crate::PanelView>>,
     pub toolbar_prompt: Option<Arc<crate::ToolbarPromptView>>,
     pub brush_settings: Option<Arc<crate::BrushSettingsView>>,
+    pub open_surfaces: Arc<[crate::OpenSurface]>,
     pub controls: crate::ControlOffers,
     pub color_menu_context: Option<crate::ColorMenuContext>,
     pub color_hold: Option<(crate::ColorContactScope, crate::ColorHold)>,
@@ -704,6 +705,7 @@ impl UiSnapshot {
             drawing_selector_menu: None,
             tool_menus: Arc::from([]),
             tool_picker: None, color_editor: None, toolbar_manager: None, panel_configuration: None, toolbar_prompt: None, export_dialog: None, document_properties: None, import_report: None, import_compare: None, brush_settings: None, import_prompt: None, source_dialog: None, color_change_dialog: None, saved_profiles: Arc::from([]), profile_manager: None, palette_prompt: None, paper_picker: None,
+            open_surfaces: Arc::default(),
             controls: crate::ControlOffers::default(),
             color_menu_context: None,
             color_hold: None,
@@ -983,6 +985,7 @@ impl UiSnapshot {
             brush_settings: self.brush_settings.clone(),
             import_prompt: self.import_prompt.clone(), source_dialog: self.source_dialog.clone(), color_change_dialog: self.color_change_dialog.clone(),
             saved_profiles: self.saved_profiles.clone(), profile_manager: self.profile_manager.clone(),
+            open_surfaces: Arc::clone(&self.open_surfaces),
             controls: self.controls.clone(),
             color_menu_context: self.color_menu_context,
             color_hold: self.color_hold,
@@ -1255,6 +1258,13 @@ impl UiSnapshot {
         let next_fit = session.settings_bar_fit();
         if self.settings_bar_fit.as_ref().as_ref() != next_fit {
             next.settings_bar_fit = Arc::new(next_fit.cloned());
+        }
+        if next.open_surfaces.as_ref() != session.open_surfaces() {
+            next.open_surfaces = if session.open_surfaces().is_empty() {
+                Arc::default()
+            } else {
+                Arc::from(session.open_surfaces())
+            };
         }
         session.publish_controls(&mut next);
         if next.layout.phone.bound_sliders != session.state().phone.bound_sliders {

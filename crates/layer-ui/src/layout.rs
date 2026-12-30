@@ -968,7 +968,7 @@ impl Panel {
 }
 
 crate::variants! {
-    #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
     #[serde(rename_all = "snake_case")]
     pub enum Edge {
         Top,
@@ -1990,8 +1990,6 @@ pub struct PanelExpansion {
     pub concave_join: bool,
 }
 impl PanelExpansion {
-    /// One interpolation for opening, closing and changing tabs. Starting from
-    /// the last presented placement also makes interrupted animations continuous.
     pub fn interpolate_from(self, from: Self, progress: f32) -> Self {
         Self {
             bounds: self.bounds.interpolate_from(from.bounds, progress),
@@ -2001,19 +1999,6 @@ impl PanelExpansion {
                 .interpolate_from(from.configuration, progress),
             ..self
         }
-    }
-    pub fn contains(self, point: [f32; 2]) -> bool {
-        let local = [point[0] - self.bounds.x, point[1] - self.bounds.y];
-        self.bounds.contains(point[0], point[1])
-            && (self.preview.contains(local[0], local[1])
-                || self.configuration.contains(local[0], local[1]))
-    }
-    pub fn header_contains(self, point: [f32; 2]) -> bool {
-        let mut header = self.preview;
-        header.x += self.bounds.x;
-        header.y += self.bounds.y;
-        header.height = self.configuration.y.min(header.height);
-        header.contains(point[0], point[1])
     }
 }
 

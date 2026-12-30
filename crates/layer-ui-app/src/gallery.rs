@@ -162,6 +162,7 @@ pub(crate) fn gesture_offers(
                 Some(GestureOffers::TAP_YIELDING_DRAGS)
             },
             tap: rename_open.then_some(ctk::TapBinding::TEXT),
+            drag_keeps: None,
         },
         _ => GestureOffers::TAP_YIELDING_DRAGS.into(),
     }
@@ -1827,7 +1828,7 @@ mod tests {
     fn gallery_actions(ops: &[AppOutputOp]) -> Vec<GalleryAction> {
         ops.iter()
             .filter_map(|op| match op {
-                AppOutputOp::Action(SessionCommand::Ui(UiAction::Gallery { action })) => {
+                AppOutputOp::Action(SessionCommand::Ui { action: UiAction::Gallery { action }, .. }) => {
                     Some(action.clone())
                 }
                 _ => None,
@@ -2883,7 +2884,7 @@ mod tests {
                         let up = press(&mut host, ctk::PointerPhase::Up, now + 40_000_000);
                         assert!(up.ops.iter().any(|op| matches!(
                             op,
-                            AppOutputOp::Action(SessionCommand::Ui(UiAction::Gallery { action: GalleryAction::OpenScreen }))
+                            AppOutputOp::Action(SessionCommand::Ui { action: UiAction::Gallery { action: GalleryAction::OpenScreen }, .. })
                         )),
                             "the Gallery button asks for the gallery: {:?}", up.ops);
                         now += 80_000_000;
@@ -3155,7 +3156,7 @@ mod tests {
         let out_open_up = host.dispatch_pointer_for_scene(up_open, 3, None);
         let activated_gallery = out_open_up.ops.iter().any(|op| matches!(
             op,
-            AppOutputOp::Action(SessionCommand::Ui(UiAction::Gallery { action: GalleryAction::OpenScreen }))
+            AppOutputOp::Action(SessionCommand::Ui { action: UiAction::Gallery { action: GalleryAction::OpenScreen }, .. })
         ));
         assert!(activated_gallery, "Gallery press mid-open must reverse to Gallery: {:?}", out_open_up.ops);
 
@@ -5894,7 +5895,7 @@ mod tests {
             let request = accesskit::ActionRequest { action: accesskit::Action::Click, target_tree: accesskit::TreeId::ROOT, target_node: *capy, data: None };
             let out = host.apply_accessibility_action(request, 3);
             assert!(
-                out.ops.iter().any(|op| matches!(op, AppOutputOp::Action(SessionCommand::Ui(UiAction::GallerySidebar { open: false })))),
+                out.ops.iter().any(|op| matches!(op, AppOutputOp::Action(SessionCommand::Ui { action: UiAction::GallerySidebar { open: false }, .. }))),
                 "{viewport:?}: the Capy hides the chrome"
             );
             let (tree, ids) = shown(&mut host, true);
@@ -5907,7 +5908,7 @@ mod tests {
             let request = accesskit::ActionRequest { action: accesskit::Action::Click, target_tree: accesskit::TreeId::ROOT, target_node: *capy, data: None };
             let out = host.apply_accessibility_action(request, 3);
             assert!(
-                out.ops.iter().any(|op| matches!(op, AppOutputOp::Action(SessionCommand::Ui(UiAction::GallerySidebar { open: true })))),
+                out.ops.iter().any(|op| matches!(op, AppOutputOp::Action(SessionCommand::Ui { action: UiAction::GallerySidebar { open: true }, .. }))),
                 "{viewport:?}: the Capy shows the chrome again"
             );
         }
@@ -6094,7 +6095,7 @@ mod tests {
 
     fn saved_sidebar_widths(ops: &[AppOutputOp]) -> Vec<f32> {
         ops.iter().filter_map(|op| match op {
-            AppOutputOp::Action(SessionCommand::Ui(UiAction::GallerySidebarWidth { width })) => Some(*width),
+            AppOutputOp::Action(SessionCommand::Ui { action: UiAction::GallerySidebarWidth { width }, .. }) => Some(*width),
             _ => None,
         }).collect()
     }

@@ -233,11 +233,12 @@ fn sketch_brush_slider_preview_bookmark_end_to_end_through_input_router() {
         }
 
         let scene = last_scene.as_ref().expect("preview scene");
-        let transient = scene.hit_regions.1.expect("brush slider preview nonmodal transient");
-        assert_eq!(transient.bounds.shape, ctk_scene::ShapeKind::Superellipse);
+        let transient = scene.hit_regions.popover().expect("brush slider preview popover");
+        let card_hit = scene.hit_regions.0.iter().find(|r| r.surface == Some(transient.id)).expect("brush slider preview hit").clone();
+        assert_eq!(card_hit.shape, ctk_scene::ShapeKind::Superellipse);
         let expected_radius = layer_ui::TileStyle::Medium.corner_radius();
-        assert_eq!(transient.bounds.radius, expected_radius);
-        let card = transient.bounds.rect;
+        assert_eq!(card_hit.radii, ctk_scene::Radii::uniform(expected_radius));
+        let card = card_hit.rect;
         let plus_icon = scene.display_list.commands.iter().find_map(|c| match c {
             ctk_scene::DrawCmd::Icon { icon, rect, transform, .. } if icon.as_str() == "layer-plus-symbolic" => {
                 let r = scene.transforms.transform_rect(*transform, *rect);
@@ -246,7 +247,7 @@ fn sketch_brush_slider_preview_bookmark_end_to_end_through_input_router() {
             _ => None,
         }).expect("preview bookmark plus icon");
         let bm_center = [plus_icon.x + plus_icon.width * 0.5, plus_icon.y + plus_icon.height * 0.5];
-        let bm_hit = *scene.hit_regions.hit_test(bm_center).expect("bookmark hit region");
+        let bm_hit = scene.hit_regions.hit_test(bm_center).expect("bookmark hit region").clone();
         assert_eq!(bm_hit.shape, ctk_scene::ShapeKind::Squircle);
         assert_eq!(bm_hit.radii, ctk_scene::Radii::uniform(expected_radius));
 
@@ -272,7 +273,7 @@ fn sketch_brush_slider_preview_bookmark_end_to_end_through_input_router() {
         assert!(last_scene.as_ref().unwrap().display_list.commands.iter().any(|c| matches!(c, ctk_scene::DrawCmd::Icon { icon, .. } if icon.as_str() == "layer-plus-symbolic")), "{platform:?} repainted plus icon");
 
         let outer_corner = [card.max_x() - 1.0, card.y + 1.0];
-        assert!(!transient.bounds.contains(outer_corner, last_scene.as_ref().unwrap().hit_regions.corner_curve()), "squircle transient outline excludes outer corner");
+        assert!(!card_hit.contains(outer_corner, last_scene.as_ref().unwrap().hit_regions.corner_curve()), "squircle transient outline excludes outer corner");
         assert!(last_scene.as_ref().unwrap().hit_regions.hit_test(outer_corner).is_none_or(|r| r.id != bm_hit.id), "squircle outer corner does not hit bookmark button");
 
         ui_tx.send(UiMsg::Shutdown).unwrap();

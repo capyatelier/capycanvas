@@ -1172,7 +1172,7 @@ pub struct BrushSliderPreviewSpec<'a> {
 pub struct BrushSliderPreviewMountSpec<'a> {
     pub preview: BrushSliderPreviewSpec<'a>,
     pub generation: u64,
-    pub opener: Rect,
+    pub steer: ctk_scene::SteerKey,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -1414,6 +1414,20 @@ pub fn paint_brush_slider_preview<T, O>(
     })
 }
 
+pub fn brush_slider_preview_entry(
+    generation: u64,
+    steer: ctk_scene::SteerKey,
+    parent: Option<ctk_scene::SurfaceId>,
+) -> ctk_scene::SurfaceEntry {
+    let mut entry = ctk_scene::SurfaceEntry::new(
+        ctk_scene::SurfaceId::popover(generation),
+        ctk_scene::SurfacePreset::POPUP_PREVIEW,
+    )
+    .with_steered_by(ctk_scene::SteerKeys::one(steer));
+    entry.parent = parent;
+    entry
+}
+
 pub fn mount_brush_slider_preview<T, O>(
     ctx: &mut PaintCtx<'_, T, O>,
     theme: &CapyTheme,
@@ -1422,30 +1436,27 @@ pub fn mount_brush_slider_preview<T, O>(
     bind_bookmark: impl FnOnce(&mut PaintCtx<'_, T, O>, PaintedButton, &str),
 ) -> Option<BrushSliderPreviewLayout> {
     let scope = ctx.begin_overlay();
+    let entry = brush_slider_preview_entry(spec.generation, spec.steer, None);
     let layout = paint_brush_slider_preview(ctx, theme, &spec.preview).inspect(|pl| {
         ctx.record_damage(spec.preview.strip_rect);
         ctx.record_damage(pl.outline.bounds());
-        ctx.nonmodal(ctk_scene::NonmodalTransient {
-            generation: spec.generation,
-            opener: spec.opener,
-            bounds: pl.outline,
-            consume_outside: false,
+        ctx.in_popup(entry, |ctx| {
+            ctx.shaped_hit(
+                pl.outline.rect,
+                pl.outline.shape,
+                pl.outline.radii(),
+                ctk_scene::CursorIcon::Default,
+                card_hit,
+            );
+            if let Some(bookmark) = pl.bookmark {
+                let label = spec.preview.localizer.text(if spec.preview.bookmarked {
+                    layer_ui::MessageId::WORKSPACE_TOOLBAR_REMOVE_BOOKMARK
+                } else {
+                    layer_ui::MessageId::WORKSPACE_TOOLBAR_BOOKMARK_VALUE
+                });
+                bind_bookmark(ctx, bookmark, label.as_ref());
+            }
         });
-        ctx.shaped_hit(
-            pl.outline.rect,
-            pl.outline.shape,
-            pl.outline.radii(),
-            ctk_scene::CursorIcon::Default,
-            card_hit,
-        );
-        if let Some(bookmark) = pl.bookmark {
-            let label = spec.preview.localizer.text(if spec.preview.bookmarked {
-                layer_ui::MessageId::WORKSPACE_TOOLBAR_REMOVE_BOOKMARK
-            } else {
-                layer_ui::MessageId::WORKSPACE_TOOLBAR_BOOKMARK_VALUE
-            });
-            bind_bookmark(ctx, bookmark, label.as_ref());
-        }
     });
     ctx.end_overlay(scope);
     layout

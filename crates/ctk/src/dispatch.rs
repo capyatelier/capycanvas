@@ -37,6 +37,10 @@ impl PointerSource {
         match self.tap_device_and_id() { Some((device, _)) => Some(device), None => None }
     }
 
+    pub const fn pointer_kind(self) -> ctk_scene::HitPointerKind {
+        match self { Self::Mouse { .. } => ctk_scene::HitPointerKind::Mouse, Self::Touch { .. } => ctk_scene::HitPointerKind::Touch, Self::Pen { .. } => ctk_scene::HitPointerKind::Pen }
+    }
+
     pub(crate) const fn tap_device_and_id(self) -> Option<(contact_gestures::TapDevice, u64)> {
         match self {
             Self::Mouse { button: MouseButton::Primary } => Some((contact_gestures::TapDevice::Mouse, 0)),
@@ -123,7 +127,6 @@ pub struct PointerEvent {
     double_click_origins: Option<([f32; 2], [f32; 2])>,
     double_click_key: Option<u64>,
     second_tap: Option<contact_gestures::SecondTap>,
-    click_dismiss: bool,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -195,7 +198,7 @@ impl PointerEvent {
             now_ns, policy: contact_gestures::Policy::logical(1.),
             double_click: DoubleClickPolicy { interval_ns: DEFAULT_DOUBLE_CLICK_NS, distance: DEFAULT_DOUBLE_CLICK_DIST },
             display_density: crate::DisplayDensity::DEFAULT,
-            window_leave: false, palm: PalmTouch::NONE, activation: None, container: None, click_count: 0, double_click_origins: None, double_click_key: None, second_tap: None, click_dismiss: false,
+            window_leave: false, palm: PalmTouch::NONE, activation: None, container: None, click_count: 0, double_click_origins: None, double_click_key: None, second_tap: None,
         }
     }
 
@@ -270,13 +273,6 @@ impl PointerEvent {
         self.display_density = density;
         self
     }
-
-    pub const fn with_click_dismiss(mut self) -> Self {
-        self.click_dismiss = matches!(self.phase, PointerPhase::Down) && self.source.is_primary();
-        self
-    }
-
-    pub(crate) const fn click_dismiss(&self) -> bool { self.click_dismiss }
 
     pub const fn is_window_leave(&self) -> bool { self.window_leave || matches!(self.phase, PointerPhase::Leave) }
 
@@ -368,7 +364,6 @@ impl PointerEvent {
             now_ns: self.now_ns, device_ns: self.device_ns, gesture: self.gesture,
             policy: self.policy, double_click: self.double_click, display_density: self.display_density, window_leave: false, palm: self.palm,
             activation: None, container: None, click_count: 0, double_click_origins: None, double_click_key: None, second_tap: None,
-            click_dismiss: self.click_dismiss && matches!(phase, PointerPhase::Down),
         }
     }
 }

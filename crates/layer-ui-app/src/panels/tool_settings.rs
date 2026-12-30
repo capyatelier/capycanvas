@@ -233,7 +233,6 @@ pub(crate) enum BarPopoverTarget {
 
 impl BarPopoverTarget {
     pub(crate) fn slot(self) -> CanvasBarSlot { match self { Self::Drawer { slot, .. } => slot, Self::CommandGroup { .. } => CanvasBarSlot::Command } }
-    pub(crate) fn blocks_canvas(self) -> bool { match self { Self::Drawer { mode, .. } => mode.blocks_canvas(), Self::CommandGroup { .. } => true } }
 }
 
 impl Default for BarPopoverTarget {
@@ -265,6 +264,20 @@ pub struct ToolSettingsPanel {
     curve_drag: Option<super::properties::CurveDrag>,
     curve_points: usize,
     levels_drag: Option<ctk::DirectDrag<LevelsDrag>>,
+}
+
+fn tool_dynamics_steer(mount: ctk::MountId, setting: &str) -> ctk_scene::SteerKey {
+    ctk_scene::SteerKey::hashed(0x46, &ctk::hash_key((mount, setting)).to_le_bytes())
+}
+
+fn bar_editor_entry(generation: u64, slot: CanvasBarSlot, keep_clear: bool) -> ctk_scene::SurfaceEntry {
+    let preset = if keep_clear {
+        ctk_scene::SurfacePreset::Explicit
+    } else {
+        ctk_scene::SurfacePreset::POPUP_MODAL
+    };
+    ctk_scene::SurfaceEntry::new(ctk_scene::SurfaceId::popover(generation), preset)
+        .with_steered_by(ctk_scene::SteerKeys::one(layer_ui::steer_bar_strip(slot)))
 }
 
 impl ToolSettingsPanel {
@@ -299,9 +312,53 @@ impl ToolSettingsPanel {
         }
     }
 
-    pub(super) fn bar_editor_target(&self, mount: ctk::MountId, snap: &layer_ui::UiSnapshot) -> Option<(u64, BarPopoverTarget)> {
+    pub(super) fn bar_editor_target(&self, snap: &layer_ui::UiSnapshot) -> Option<(u64, BarPopoverTarget)> {
         let target = self.bar_editor.open_key()?;
-        bar_editor_target_live(target, snap).then(|| (self.bar_editor.generation(mount), target))
+        let generation = self.bar_editor.generation()?;
+        bar_editor_target_live(target, snap).then_some((generation, target))
+    }
+
+    pub(crate) fn bar_editor_surface_entry(
+        &self,
+        snap: &layer_ui::UiSnapshot,
+    ) -> Option<ctk_scene::SurfaceEntry> {
+        let (generation, target) = self.bar_editor_target(snap)?;
+        match target {
+            BarPopoverTarget::CommandGroup { group, .. } => snap
+                .tool_panel
+                .rows
+                .iter()
+                .any(|row| group.matches_row(row))
+                .then(|| bar_editor_entry(generation, CanvasBarSlot::Command, false)),
+            BarPopoverTarget::Drawer { slot, .. } => {
+                if snap.active_phone_sheet.is_some() {
+                    return None;
+                }
+                let bar = snap.bar_view(slot)?;
+                bar.key.as_deref()?;
+                Some(bar_editor_entry(generation, slot, bar.mode.is_keep_clear()))
+            }
+        }
+    }
+
+    pub(crate) fn dynamics_surface_entry(
+        &self,
+        mount: ctk::MountId,
+        snap: &layer_ui::UiSnapshot,
+        parent: Option<ctk_scene::SurfaceId>,
+    ) -> Option<ctk_scene::SurfaceEntry> {
+        let id = self.dynamics.open_key()?;
+        let generation = self.dynamics.generation()?;
+        self.dynamics_scroll.as_ref()?;
+        snap.brush.tool_panel_settings().any(|s| s.id == id).then(|| {
+            let mut entry = ctk_scene::SurfaceEntry::new(
+                ctk_scene::SurfaceId::popover(generation),
+                ctk_scene::SurfacePreset::POPUP_PASS_THROUGH,
+            )
+            .with_steered_by(ctk_scene::SteerKeys::one(tool_dynamics_steer(mount, id)));
+            entry.parent = parent;
+            entry
+        })
     }
     pub(super) fn toggle_bar_drawer(&mut self, slot: CanvasBarSlot, snap: &layer_ui::UiSnapshot) -> bool {
         let Some(bar) = snap.bar_view(slot).filter(|b| b.has_drawer()) else { return false };
@@ -381,9 +438,12 @@ impl ToolSettingsPanel {
             };
             paint_canvas_bar_button(&mut ctx.paint, ctx.theme, more_r, draw, state);
             let label = ctx.snapshot.settings.localization.text(layer_ui::MessageId::TOOLBAR_MORE);
+            let steer = ctx.settings_bar_floating.then(|| ctk_scene::SteerTarget::keep(layer_ui::steer_bar_strip(CanvasBarSlot::Settings)));
+            let prev = steer.map(|s| ctx.paint.begin_steer(Some(s)));
             super::bind_panel_button(ctx, more_r, SETTINGS_BAR_MORE_KEY, None, &label, super::PanelButtonOptions {
                 author_id: Some("settings-bar-more"), has_popup: true, icon_only: true, ..Default::default()
             });
+            if let Some(prev) = prev { ctx.paint.end_steer(prev); }
         }
         for (idx, entry) in fit.completion.iter().enumerate() {
             let slot_rect = layer_ui_kit::bounds_to_rect(entry.bounds).translate(body.x, body.y);
@@ -411,18 +471,20 @@ impl ToolSettingsPanel {
             &ctx.snapshot.settings.localization,
         );
         let list = ToolSettingsList::with_title(&rows, content_width, &m, &title);
+        let popup_prev = ctx.bar_editor_generation.map(|g| {
+            ctx.paint.begin_popup(bar_editor_entry(g, CanvasBarSlot::Command, false))
+        });
         let (surface, body) = layer_ui_kit::components::number_row::PanelPopover::titled(
             &mut ctx.paint, ctx.theme, opener, vp, &title, width, list.height(),
         );
         ctx.panel_clip = surface.outline.bounds();
-        if let Some(generation) = ctx.bar_editor_generation {
-            ctx.bind_popover(surface.outline, opener, generation, BAR_EDITOR_SURFACE_KEY, true);
-        }
+        if ctx.bar_editor_generation.is_some() { ctx.bind_popover_surface(surface.outline, BAR_EDITOR_SURFACE_KEY); }
         ctx.with_scroll(body, list.height(), |ctx, _| {
             list.fields(Rect { height: list.height(), ..body }, 0.0, |idx, r, field| {
                 self.controls.paint_field(ctx, None, idx, r, field, None);
             });
         });
+        if let Some(prev) = popup_prev { ctx.paint.end_popup(prev); }
     }
 
     fn paint_settings_bar_popover(&self, ctx: &mut PanelContentContext<'_>, opener: Rect) {
@@ -441,11 +503,13 @@ impl ToolSettingsPanel {
         let has_position = slot == CanvasBarSlot::Settings && ctx.settings_bar_floating;
         let touch_targets = ctx.snapshot.settings.platform.touch_primary();
         let phone_sheet = ctx.phone_sheet;
-        let mut sheet_prev_parent = None;
+        let popup_prev = phone_sheet
+            .is_none()
+            .then_some(ctx.bar_editor_generation)
+            .flatten()
+            .map(|g| ctx.paint.begin_popup(bar_editor_entry(g, slot, bar.mode.is_keep_clear())));
         let popup = if let Some(sheet) = phone_sheet {
-            let bg_hit = ctx.parts.register_keyed(ctx.panel_mount, PanelPartKey::Local(BAR_EDITOR_SURFACE_KEY), PanelPart::Local { key: BAR_EDITOR_SURFACE_KEY });
-            let body_region = sheet.sample.hit_body(&mut ctx.paint, bg_hit);
-            sheet_prev_parent = Some(ctx.paint.swap_hit_parent(Some(body_region)));
+            let _ = ctx.parts.register_keyed(ctx.panel_mount, PanelPartKey::Local(BAR_EDITOR_SURFACE_KEY), PanelPart::Local { key: BAR_EDITOR_SURFACE_KEY });
             if let Some(band) = sheet.grip_band_hit {
                 let content = sheet.sample.content_rect;
                 let header = Rect { height: SettingsBarPopover::phone_header_band(ctx.theme).min(content.height), ..content };
@@ -470,12 +534,8 @@ impl ToolSettingsPanel {
             );
             ctx.panel_clip = popup.outline.bounds();
             ctx.output.settings_bar_popover = Some(popup.outline.bounds());
-            if let Some(generation) = ctx.bar_editor_generation {
-                if bar.mode.blocks_canvas() {
-                    ctx.bind_popover(popup.outline, opener, generation, BAR_EDITOR_SURFACE_KEY, true);
-                } else {
-                    ctx.bind_popover_surface(popup.outline, BAR_EDITOR_SURFACE_KEY);
-                }
+            if ctx.bar_editor_generation.is_some() {
+                ctx.bind_popover_surface(popup.outline, BAR_EDITOR_SURFACE_KEY);
             }
             popup
         };
@@ -702,8 +762,8 @@ impl ToolSettingsPanel {
                 );
             }
         });
-        if let Some(previous) = sheet_prev_parent {
-            ctx.paint.restore_hit_parent(previous);
+        if let Some(prev) = popup_prev {
+            ctx.paint.end_popup(prev);
         }
         if let Some((source_id, drag)) = &self.bar_drag
             && let Some((vis_idx, &(_, _, item))) = rows.iter().enumerate().find(|(_, (_, e, _))| hash_key(e.id.as_str()) == *source_id)
@@ -910,10 +970,10 @@ impl ToolSettingsPanel {
         }
     }
 
-    pub(super) fn popover_opener(&self, mount: ctk::MountId, primary: bool, snap: Option<&layer_ui::UiSnapshot>, blocking_only: bool) -> Option<accesskit::NodeId> {
+    pub(super) fn popover_opener(&self, mount: ctk::MountId, primary: bool, snap: Option<&layer_ui::UiSnapshot>) -> Option<accesskit::NodeId> {
         let key = match self.dynamics.open_key() {
             Some(id) => PanelPartKey::Local(hash_key(("tool-setting-inputs", SliderId::ToolSetting(id)))),
-            None => match self.bar_editor.open_key().filter(|t| !blocking_only || (t.blocks_canvas() && snap.is_none_or(|s| bar_editor_target_live(*t, s))))? {
+            None => match self.bar_editor.open_key()? {
                 BarPopoverTarget::Drawer { slot: CanvasBarSlot::Settings, .. } => PanelPartKey::Local(SETTINGS_BAR_MORE_KEY),
                 BarPopoverTarget::Drawer { slot: CanvasBarSlot::Command, .. } => return crate::overlays::canvas_bar_more_node(snap?.bar_view(CanvasBarSlot::Command)?.context),
                 BarPopoverTarget::CommandGroup { context, .. } => return crate::overlays::canvas_bar_more_node(context),
@@ -923,9 +983,9 @@ impl ToolSettingsPanel {
         Some(crate::panel_ctx::scoped_panel_node((!primary).then_some(mount), node))
     }
 
-    pub(super) fn dismiss_popovers(&mut self, mount: ctk::MountId, generation: Option<u64>) -> (bool, bool) {
-        let dyn_closed = self.dynamics.dismiss(mount, generation) && self.cancel_dynamics_edit();
-        let bar_closed = self.bar_editor.dismiss(mount, generation);
+    pub(super) fn dismiss_popovers(&mut self, generation: Option<u64>) -> (bool, bool) {
+        let dyn_closed = self.dynamics.dismiss(generation) && self.cancel_dynamics_edit();
+        let bar_closed = self.bar_editor.dismiss(generation);
         (dyn_closed || bar_closed, bar_closed)
     }
 
@@ -1014,16 +1074,17 @@ impl PanelModule for ToolSettingsPanel {
                 self.controls.paint_field(ctx, None, footer_idx, bounds, field, Some(&self.gradient));
             });
         }
-        if let Some((id, anchor)) = opener && let Some(setting) = ctx.snapshot.brush.tool_panel_settings().find(|s| s.id == id)
+        if let Some((id, anchor)) = opener
+            && let Some(setting) = ctx.snapshot.brush.tool_panel_settings().find(|s| s.id == id)
             && let Some(scroll) = &self.dynamics_scroll
+            && let Some(entry) = self.dynamics_surface_entry(ctx.panel_mount, ctx.snapshot, None)
         {
             let loc = &ctx.snapshot.settings.localization;
             let vp = Rect::from_size(ctx.viewport);
-            let generation = self.dynamics.generation(ctx.panel_mount);
-            ctx.with_overlay(|ctx| {
+            ctx.with_overlay(|ctx| ctx.with_popup(entry, |ctx| {
                 let title = loc.text(layer_ui::MessageId::BRUSH_SETTINGS_PEN_DYNAMICS);
                 let popup = layer_ui_kit::components::number_row::PenDynamicsPopover::paint(&mut ctx.paint, ctx.theme, anchor, vp, &title, setting, None);
-                ctx.bind_popover(popup.outline, anchor, generation, DYNAMICS_SURFACE, false);
+                ctx.bind_popover_surface(popup.outline, DYNAMICS_SURFACE);
                 ctx.panel_clip = popup.outline.bounds();
                 ctx.with_scroll_view(scroll, popup.rows, popup.rows_height, None, |ctx, _| {
                     popup.paint_labels(&mut ctx.paint, ctx.theme, setting);
@@ -1033,7 +1094,7 @@ impl PanelModule for ToolSettingsPanel {
                             numeric: &amount.numeric, value: amount.value, style: ToolNumberStyle::Inline, dynamics: None, reset: None, enabled: true });
                     }
                 });
-            });
+            }));
         }
     }
 
@@ -1637,8 +1698,10 @@ impl NumericPanelControls {
             ctx.with_inventory(|paint, theme, record| button.paint(paint, theme, state, record));
             if let SliderId::ToolSetting(setting) = &id {
                 let author = format!("tool-setting-inputs-{setting}");
-                super::bind_panel_button(ctx, button.rect, key, None, &details.pen_tooltip, super::PanelButtonOptions {
-                    author_id: Some(&author), has_popup: true, enabled, ..Default::default()
+                ctx.with_steer(Some(ctk_scene::SteerTarget::keep(tool_dynamics_steer(ctx.panel_mount, setting))), |ctx| {
+                    super::bind_panel_button(ctx, button.rect, key, None, &details.pen_tooltip, super::PanelButtonOptions {
+                        author_id: Some(&author), has_popup: true, enabled, ..Default::default()
+                    });
                 });
             }
         }
@@ -2871,7 +2934,7 @@ mod tests {
         assert!(open.needs_rebuild);
         rev += 1;
         let pop_scene = host.build_scene(viewport, 1.0, Some(true), rev);
-        assert!(pop_scene.scene.hit_regions.1.expect("settings-bar-more popover").consume_outside);
+        assert!(pop_scene.scene.hit_regions.popover().expect("settings-bar-more popover").preset.blocks_canvas(ctk_scene::HitPointerKind::Mouse));
         let pop_texts: Vec<_> = pop_scene.scene.display_list.commands.iter().filter_map(|c| match c {
             ctk_scene::DrawCmd::TextRun(run) => Some(run.text.to_string()),
             _ => None,
@@ -3080,7 +3143,7 @@ mod tests {
         let _ = click_center(&mut host, more_rect, 450);
         rev += 1;
         let pop_scene = host.build_scene(viewport, 1.0, Some(true), rev);
-        assert!(pop_scene.scene.hit_regions.1.expect("settings-bar-more popover").consume_outside);
+        assert!(pop_scene.scene.hit_regions.popover().expect("settings-bar-more popover").preset.blocks_canvas(ctk_scene::HitPointerKind::Mouse));
         let pop_texts: Vec<_> = pop_scene.scene.display_list.commands.iter().filter_map(|c| match c {
             ctk_scene::DrawCmd::TextRun(run) => Some(run.text.to_string()),
             _ => None,
@@ -3183,7 +3246,7 @@ mod tests {
         };
         let canvas_contact_admitted = |s: &mut UiSession<TestRenderer>, facts: layer_ui::ChromeFacts| -> bool {
             let reply = s.input(layer_ui::UiInput::Chrome {
-                event: layer_ui::ChromeEvent::Contact { position: [400.0, 400.0] },
+                event: layer_ui::ChromeEvent::Contact,
                 facts,
                 viewport,
             }).unwrap();
@@ -3191,7 +3254,7 @@ mod tests {
         };
         let sync_chrome = |s: &mut UiSession<TestRenderer>, host: &mut WorkspaceHost, snap: &mut Arc<UiSnapshot>,
             rev: &mut u64, facts: &mut layer_ui::ChromeFacts, outcomes: Vec<crate::host::UiEventOutcome>,
-            extra: Vec<UiAction>| -> Option<ctk_scene::NonmodalTransient>
+            extra: Vec<UiAction>| -> Option<(ctk_scene::SurfaceEntry, Rect)>
         {
             let mut actions = Vec::new();
             for out in outcomes {
@@ -3201,7 +3264,7 @@ mod tests {
                             *facts = next.clone();
                             let _ = s.input(layer_ui::UiInput::Chrome { event, facts: next, viewport: vp }).unwrap();
                         }
-                        crate::host::AppOutputOp::Action(crate::SessionCommand::Ui(a)) => actions.push(a),
+                        crate::host::AppOutputOp::Action(crate::SessionCommand::Ui { action: a, .. }) => actions.push(a),
                         _ => {}
                     }
                 }
@@ -3217,7 +3280,9 @@ mod tests {
             for _ in 0..3 {
                 *rev += 1;
                 let built = host.build_scene(viewport, 1.0, Some(true), *rev);
-                transient = built.scene.hit_regions.1;
+                transient = built.scene.hit_regions.popover().map(|p| {
+                    (p, built.scene.hit_regions.surface_bounds(p.id).unwrap_or(Rect::ZERO))
+                });
                 if let Some((event, next, vp)) = built.chrome {
                     *facts = next.clone();
                     let _ = s.input(layer_ui::UiInput::Chrome { event, facts: next, viewport: vp }).unwrap();
@@ -3285,8 +3350,8 @@ mod tests {
             let ce_id = s.color_editor_view().unwrap().id;
             let green = layer_core::color::RgbColor::new(layer_core::color::RgbSpace::Srgb, [43.0 / 255.0, 188.0 / 255.0, 94.0 / 255.0, 1.0]).unwrap();
             let outside_dismiss = open_transient.or(Some(transient))
-                .filter(|t| !t.contains([450.0, 480.0], layer_ui::CAPY_CORNER_CURVE))
-                .map(|t| host.dismiss_transient(Some(t.generation)));
+                .filter(|(_, bounds)| !bounds.contains([450.0, 480.0]))
+                .map(|(t, _)| host.dismiss_transient(Some(t.id.value)));
             sync_chrome(&mut s, &mut host, &mut snap, &mut rev, &mut facts, outside_dismiss.into_iter().collect(), vec![
                 UiAction::ColorEditor { action: layer_ui::ColorEditorDialogAction::Edit { id: ce_id, action: layer_ui::ColorEditorAction::Color { color: green } } },
             ]);
@@ -3359,7 +3424,7 @@ mod tests {
             let _ = click_center(&mut host, more_rect, 100);
             rev += 1;
             let built = host.build_scene(viewport, 1.0, Some(true), rev);
-            let generation = built.scene.hit_regions.1.expect("⋮ transient").generation;
+            let generation = built.scene.hit_regions.popover().expect("⋮ transient").id.value;
             let bar_rect = host.latest_layout().hits.iter().find_map(|(r, hit)| {
                 host.latest_layout().parts.with_panel(*hit, |_, part| match part {
                     PanelPart::GradientBar { .. } => Some(*r),
@@ -4103,7 +4168,7 @@ mod tests {
             assert!(click.needs_rebuild, "clicking {label} opens editor popover");
             *rev += 2;
             let built = host.build_scene(viewport, 1.0, Some(true), *rev);
-            assert!(built.scene.hit_regions.1.expect("canvas-bar-more editor popover").consume_outside);
+            assert!(built.scene.hit_regions.popover().expect("canvas-bar-more editor popover").preset.blocks_canvas(ctk_scene::HitPointerKind::Mouse));
         };
         let bounds_host = |preset: layer_ui::WorkspacePreset| {
             let mut s = UiSession::blank_localized(
@@ -4830,7 +4895,8 @@ mod tests {
         sync_sketch(&mut s, &mut host, &mut snap, &mut rev, vp, open.into_ui_actions());
         rev += 2_000_000_000;
         let built = host.build_scene(vp, 1.0, Some(true), rev);
-        let popover = built.scene.hit_regions.1.expect("More menu popover").bounds.bounds();
+        let pop_entry = built.scene.hit_regions.popover().expect("More menu popover");
+        let popover = built.scene.hit_regions.surface_bounds(pop_entry.id).expect("More menu popover bounds");
         assert_eq!(popover.width - 16.0, 364.0 * 1.25, "1.25 × the old 364 px content inside the 8 px surface inset: {popover:?}");
         let title_r = built.scene.display_list.commands.iter().find_map(|c| match c {
             ctk_scene::DrawCmd::TextRun(run) if run.text.as_ref() == title => Some(run.rect),
@@ -4872,7 +4938,8 @@ mod tests {
         sync_sketch(&mut ns, &mut nhost, &mut nsnap, &mut nrev, narrow, open.into_ui_actions());
         nrev += 2_000_000_000;
         let built = nhost.build_scene(narrow, 1.0, Some(true), nrev);
-        let popover = built.scene.hit_regions.1.expect("narrow More menu popover").bounds.bounds();
+        let pop_entry = built.scene.hit_regions.popover().expect("narrow More menu popover");
+        let popover = built.scene.hit_regions.surface_bounds(pop_entry.id).expect("narrow More menu popover bounds");
         assert!(popover.x == 8.0 && popover.max_x() == narrow[0] - 8.0, "clamped to the viewport less its 8 px margins: {popover:?}");
     }
 
@@ -7786,7 +7853,10 @@ mod tests {
         let zoom_built = host.build_scene(resized, 1.0, Some(true), 400_000_000);
         host.record_submitted_scene(3);
         let _ = host.ack_scene_presented_retaining(3, 3);
-        let zoom_rect = zoom_built.scene.hit_regions.1.expect("zoom popover").bounds.rect;
+        let zoom_pop = zoom_built.scene.hit_regions.popover().expect("zoom popover");
+        let zoom_rect = zoom_built.scene.hit_regions.0.iter().enumerate()
+            .find_map(|(i, r)| (r.surface == Some(zoom_pop.id)).then(|| zoom_built.scene.hit_regions.visible_part(i)))
+            .expect("zoom popover bounds");
         assert!(zoom_rect.x >= expected_usable.x - 0.5 && zoom_rect.y >= expected_usable.y - 0.5
             && zoom_rect.max_x() <= expected_usable.max_x() + 0.5 && zoom_rect.max_y() <= expected_usable.max_y() + 0.5,
             "zoom popover must stay inside independent usable rect: {zoom_rect:?} vs {expected_usable:?}");
@@ -7858,7 +7928,8 @@ mod tests {
         );
         let _ = phost.build_scene(resized, 1.0, Some(true), 66);
         let ed_built = phost.build_scene(resized, 1.0, Some(true), 400_000_000);
-        let ed_rect = ed_built.scene.hit_regions.1.expect("settings bar editor").bounds.rect;
+        let ed_pop = ed_built.scene.hit_regions.popover().expect("settings bar editor");
+        let ed_rect = ed_built.scene.hit_regions.surface_bounds(ed_pop.id).expect("settings bar editor bounds");
         assert!(ed_rect.x >= expected_usable.x - 0.5 && ed_rect.y >= expected_usable.y - 0.5
             && ed_rect.max_x() <= expected_usable.max_x() + 0.5 && ed_rect.max_y() <= expected_usable.max_y() + 0.5,
             "settings bar editor must stay inside independent usable rect: {ed_rect:?} vs {expected_usable:?}");
@@ -7923,7 +7994,8 @@ mod tests {
         );
         let _ = phost.build_scene(resized, 1.0, Some(true), rev + 4);
         let cmd_built = phost.build_scene(resized, 1.0, Some(true), rev + 400_000_000);
-        let cmd_rect = cmd_built.scene.hit_regions.1.expect("command group editor").bounds.rect;
+        let cmd_pop = cmd_built.scene.hit_regions.popover().expect("command group editor");
+        let cmd_rect = cmd_built.scene.hit_regions.surface_bounds(cmd_pop.id).expect("command group editor bounds");
         assert!(cmd_rect.x >= tight_usable.x - 0.5 && cmd_rect.y >= tight_usable.y - 0.5
             && cmd_rect.max_x() <= tight_usable.max_x() + 0.5 && cmd_rect.max_y() <= tight_usable.max_y() + 0.5,
             "command group editor must stay inside independent tight usable rect: {cmd_rect:?} vs {tight_usable:?}");
@@ -7997,7 +8069,7 @@ mod tests {
             open(host, t0);
             let _ = host.build_scene(vp, 1.0, Some(true), t0);
             let mid_in = host.build_scene(vp, 1.0, Some(true), t0 + 50_000_000);
-            assert!(mid_in.scene.hit_regions.1.is_some(), "{name} hits active during entrance");
+            assert!(mid_in.scene.hit_regions.popover().is_some(), "{name} hits active during entrance");
             let (pop_tx, in_op, in_sc) = popover_fade(&mid_in.scene).unwrap_or_else(|| panic!("{name} mid-entrance popover"));
             assert!(in_op > 0.0 && in_op < 1.0 && in_sc > 0.95 && in_sc < 1.0, "{name} entrance fade: op={in_op} sc={in_sc}");
             if name == "settings-bar-more" {
@@ -8019,7 +8091,7 @@ mod tests {
             let _ = host.dismiss_transient(None);
             let _ = host.build_scene(vp, 1.0, Some(true), t_close);
             let mid_out = host.build_scene(vp, 1.0, Some(true), t_close + 40_000_000);
-            assert!(mid_out.scene.hit_regions.1.is_none(), "{name} must drop hits immediately on close");
+            assert!(mid_out.scene.hit_regions.popover().is_none(), "{name} must drop hits immediately on close");
             let (_, out_op, _) = popover_fade(&mid_out.scene).unwrap_or_else(|| panic!("{name} mid-exit popover"));
             assert!(out_op > 0.0 && out_op < 1.0, "{name} mid-exit opacity {out_op}");
 
@@ -8070,9 +8142,10 @@ mod tests {
         assert_eq!(mid_moved.scene.transforms.world_scale(bar_tx), [1.0, 1.0], "sliding bar keeps unit scale");
         let pop_sc = mid_moved.scene.transforms.world_scale(pop_tx)[0];
         assert!(pop_sc > 0.95 && pop_sc < 1.0, "sliding More popover animates entrance scale: {pop_sc}");
-        let transient = mid_moved.scene.hit_regions.1.expect("sliding More transient receipt");
-        for (a, b) in pop_world.to_array().into_iter().zip(transient.bounds.bounds().to_array()) {
-            assert!((a - b).abs() < 0.5, "sliding More draw bounds {pop_world:?} must match transient {transient:?}");
+        let transient = mid_moved.scene.hit_regions.popover().expect("sliding More transient receipt");
+        let transient_bounds = mid_moved.scene.hit_regions.surface_bounds(transient.id).expect("sliding More bounds");
+        for (a, b) in pop_world.to_array().into_iter().zip(transient_bounds.to_array()) {
+            assert!((a - b).abs() < 0.5, "sliding More draw bounds {pop_world:?} must match transient {transient_bounds:?}");
         }
         let center = [pop_world.x + pop_world.width * 0.5, pop_world.y + pop_world.height * 0.5];
         let [hit] = host.hit_probe(&[center]).try_into().unwrap();
@@ -8141,16 +8214,19 @@ mod tests {
         let enter_scene = zhost.build_scene(vp, 1.0, Some(true), enter_t);
         let painted_popover = enter_scene.scene.display_list.commands.iter().rev().find_map(|c| match c {
             ctk_scene::DrawCmd::Popover { outline, transform, .. } => {
-                Some(enter_scene.scene.transforms.transform_rect(*transform, outline.rect))
+                Some(enter_scene.scene.transforms.transform_rect(*transform, outline.bounds()))
             }
             _ => None,
         }).expect("painted Zoom popover during entrance");
-        let enter_transient = enter_scene.scene.hit_regions.1.expect("Zoom transient during entrance");
-        assert_eq!(enter_transient.opener, zr, "Zoom opener stays fixed during entrance");
-        assert!((enter_transient.bounds.rect.y - painted_popover.y).abs() < 0.75
-            && (enter_transient.bounds.rect.height - painted_popover.height).abs() < 0.75,
+        let enter_transient = enter_scene.scene.hit_regions.popover().expect("Zoom transient during entrance");
+        let enter_bounds = enter_scene.scene.hit_regions.surface_bounds(enter_transient.id).expect("Zoom bounds during entrance");
+        let opener_hit = enter_scene.scene.hit_regions.hit_test(zc).expect("Zoom opener hit");
+        assert!(opener_hit.steer.is_some_and(|k| enter_transient.steered_by.contains(k)), "Zoom opener steers Zoom during entrance");
+        assert_eq!(opener_hit.rect, zr, "Zoom opener stays fixed during entrance");
+        assert!((enter_bounds.y - painted_popover.y).abs() < 0.75
+            && (enter_bounds.height - painted_popover.height).abs() < 0.75,
             "Zoom outline must follow surface transform during entrance: {:?} vs {:?}",
-            enter_transient.bounds.rect, painted_popover);
+            enter_bounds, painted_popover);
 
         let first_enter_a11y = zhost.build_accessibility_tree().nodes.into_iter().find_map(|(_, n)| {
             (n.role() == accesskit::Role::MenuItem && n.author_id().is_some_and(|id| id.starts_with("zoom-menu-")))
@@ -8164,15 +8240,16 @@ mod tests {
             "Zoom a11y bounds must match transformed hit during entrance: {first_enter_a11y:?} vs {first_enter_hit:?}");
 
         let settled_scene = zhost.build_scene(vp, 1.0, Some(true), 2_400_000_000);
-        let settled_transient = settled_scene.scene.hit_regions.1.expect("settled Zoom transient");
+        let settled_transient = settled_scene.scene.hit_regions.popover().expect("settled Zoom transient");
+        let settled_bounds = settled_scene.scene.hit_regions.surface_bounds(settled_transient.id).expect("settled Zoom bounds");
         let first_settled_hit = zhost.latest_layout().hits.iter().find_map(|(r, h)| {
             matches!(zhost.latest_layout().parts.workspace(*h), Some(crate::workspace::WorkspacePart::ZoomItem(0))).then_some(*r)
         }).expect("settled first Zoom item hit");
         assert!((first_enter_hit.y - first_settled_hit.y).abs() > 4.0,
             "entrance scale must noticeably shift top Zoom item relative to settled rect: {first_enter_hit:?} vs {first_settled_hit:?}");
-        assert!((enter_transient.bounds.rect.height - settled_transient.bounds.rect.height).abs() > 4.0);
+        assert!((enter_bounds.height - settled_bounds.height).abs() > 4.0);
 
-        zhost.dismiss_transient(Some(settled_transient.generation));
+        zhost.dismiss_transient(Some(settled_transient.id.value));
         let _ = zhost.build_scene(vp, 1.0, Some(true), 2_800_000_000);
         zhost.pointer_event(layer_ui::ContactPhase::Down, layer_ui::PointerButton::Primary, zc, vp, 3_000_000_000);
         zhost.pointer_event(layer_ui::ContactPhase::Up, layer_ui::PointerButton::Primary, zc, vp, 3_000_000_001);

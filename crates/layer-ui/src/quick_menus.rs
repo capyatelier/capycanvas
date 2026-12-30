@@ -537,6 +537,8 @@ pub enum QuickMenuAction {
         phase: ContactPhase,
         position: [f32; 2],
         viewport: [f32; 2],
+        #[serde(default)]
+        drop_under: crate::DropSurface,
     },
 }
 
@@ -861,7 +863,6 @@ pub(crate) struct QuickMenuRuntime {
     pub right_click: Option<RightClickTrack>,
     pub tap_midpoint: Option<[f32; 2]>,
     pub tap_count: usize,
-    pub closed_by_touch_down: Option<u32>,
     pub undo: Option<(u64, QuickMenuUndo)>,
     pub next_undo_id: u64,
     pub interaction: Option<QuickMenuInteraction>,

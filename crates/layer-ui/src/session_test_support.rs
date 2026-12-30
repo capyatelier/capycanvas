@@ -713,7 +713,7 @@ pub(crate) fn drag(
     position: [f32; 2],
     viewport: [f32; 2],
 ) -> UiChange {
-    s.dispatch(UiAction::DragWorkspace { item, phase, position, viewport, tabs: Default::default() }).unwrap()
+    s.dispatch(UiAction::DragWorkspace { item, phase, position, viewport, tabs: Default::default(), drop_under: crate::DropSurface::Canvas }).unwrap()
 }
 pub(crate) fn find_group(
     s: &UiSession<Recorder>,

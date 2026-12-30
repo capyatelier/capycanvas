@@ -1,5 +1,4 @@
 use accesskit::NodeId;
-use ctk_scene::Rect;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct PopupGroup { pub id: u64, pub switch_on_hover: bool }
@@ -9,14 +8,14 @@ impl PopupGroup {
     pub fn siblings(name: &str) -> Self { Self { id: crate::hash_key(name), switch_on_hover: false } }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct PopupTrigger { pub group: PopupGroup, pub node: NodeId, pub rect: Rect }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PopupTrigger { pub group: PopupGroup, pub node: NodeId }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TriggerPress { Close, Switch }
 
 impl PopupTrigger {
-    pub(crate) fn translated(self, [x, y]: [f32; 2]) -> Self { Self { rect: self.rect.translate(x, y), ..self } }
+    pub const fn new(group: PopupGroup, node: NodeId) -> Self { Self { group, node } }
 
     pub fn press_while_open(owner: Option<Self>, pressed: Option<Self>) -> TriggerPress {
         match (owner, pressed) {
@@ -38,7 +37,7 @@ mod tests {
     fn a_press_on_the_menu_owner_closes_it_however_it_was_opened_and_a_sibling_switches() {
         let bar = PopupGroup::menu_bar("bar");
         let pair = PopupGroup::siblings("pair");
-        let trigger = |group, node| PopupTrigger { group, node: NodeId(node), rect: Rect::new(0.0, 0.0, 1.0, 1.0) };
+        let trigger = |group, node| PopupTrigger { group, node: NodeId(node) };
         let (file, edit, blend) = (trigger(bar, 1), trigger(bar, 2), trigger(pair, 3));
         let mut owner = Some(file);
         let mut transitions = Vec::new();

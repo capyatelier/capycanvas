@@ -1258,7 +1258,7 @@ fn sketch_fill_header_remembers_its_tool_opens_tools_and_takes_a_bubble() {
         }
         for phase in [ContactPhase::Down, ContactPhase::Move, ContactPhase::Up] {
             s.dispatch(UiAction::Bubble { action: BubbleAction::Drag {
-                grab: BubbleGrab::Header { id }, phase, position: [640., 520.], viewport: [1200., 900.], velocity: None,
+                grab: BubbleGrab::Header { id }, phase, position: [640., 520.], viewport: [1200., 900.], velocity: None, drop_under: crate::DropSurface::Canvas,
             } }).unwrap();
         }
         assert_eq!(s.bubbles().len(), 1);

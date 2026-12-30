@@ -222,6 +222,7 @@ pub struct DockTabBar<'a, C, S, I = &'static str> {
     pub scroll_offset: f32,
     pub items: &'a [DockTabItem<S, I>],
     pub focus_nodes: &'a [NodeId],
+    pub tab_steer: Option<ctk_scene::SteerTarget>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -562,9 +563,11 @@ impl<C: Copy, S: AsRef<str>, I: Copy> DockTabBar<'_, C, S, I> {
                 });
             }
             ctx.with_hit_owner(owner.clone(), |ctx| {
-                for entry in prepared {
-                    if !entry.hit_r.is_empty() { ctx.hit_cursor(entry.hit_r, tab_cursor, entry.hit); }
-                }
+                ctx.with_steer(self.tab_steer, |ctx| {
+                    for entry in prepared {
+                        if !entry.hit_r.is_empty() { ctx.hit_cursor(entry.hit_r, tab_cursor, entry.hit); }
+                    }
+                });
             });
 
             if has_grip {
@@ -770,6 +773,7 @@ mod tests {
             scroll_offset: 0.0,
             items: &items,
             focus_nodes: &[],
+            tab_steer: None,
         }
         .paint(&mut PaintCtx::from_builder(&mut builder), &theme, 0u32, (|i| i as u32, Some((98u32, 99u32))));
         let grip_r = allocation.grip;
@@ -864,7 +868,7 @@ mod tests {
                 top_radius: 18.0, foot_radius: TAB_FOOT_RADIUS, grip_size: [20.0, 24.0],
                 grip_icon: DockGripIcon { name: "layer-grip-symbolic", size: 16., offset: 0. },
                 grip_color: None, glass_mode, dragging: false,
-                scroll_offset, items: &items, focus_nodes: &[],
+                scroll_offset, items: &items, focus_nodes: &[], tab_steer: None,
             }
             .paint(&mut PaintCtx::from_builder(&mut builder), &theme, 0u32, (|i| i as u32, Some((98u32, 99u32))));
             builder
@@ -922,7 +926,7 @@ mod tests {
             class: DefaultTabBarClass::Dock, rect: strip, radii: Radii::uniform(18.),
             top_radius: 18., foot_radius: TAB_FOOT_RADIUS, grip_size: [20., 24.],
             grip_icon: DockGripIcon { name: "layer-grip-symbolic", size: 16., offset: 0. },
-            grip_color: None, glass_mode: GlassMode::CanvasBlur, dragging: true, scroll_offset: 0., items: &items, focus_nodes: &[],
+            grip_color: None, glass_mode: GlassMode::CanvasBlur, dragging: true, scroll_offset: 0., items: &items, focus_nodes: &[], tab_steer: None,
         }.paint(&mut PaintCtx::from_builder(&mut builder), &theme, 0u32, (|i| i as u32, Some((98, 99))));
         let xf = ctk_scene::TransformTree::new();
         let visible = |label: &str, x| builder.list.commands.iter().any(|cmd| {
@@ -982,6 +986,7 @@ mod tests {
             scroll_offset: 0.0,
             items: &items,
             focus_nodes: &[],
+            tab_steer: None,
         }
         .paint(&mut PaintCtx::from_builder(&mut builder), &theme, 0u32, (|i| i as u32, Some((98u32, 99u32))));
         let grip_r = allocation.grip;
@@ -1062,6 +1067,7 @@ mod tests {
                 scroll_offset: 0.0,
                 items: &items,
                 focus_nodes: &[],
+                tab_steer: None,
             }
             .paint(&mut ctx, &theme, 7u32, (|i| i as u32, Some((98u32, 99u32))));
             ctx.stamp_owner(99u32);

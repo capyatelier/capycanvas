@@ -3,6 +3,7 @@
 mod clock;
 mod edge;
 mod motion;
+pub mod surfaces;
 pub use clock::DeviceMillisClock;
 pub use edge::{
     EDGE_GRAB_CATCH_UP_MS, EDGE_GRAB_DISTANCE, EDGE_REACH, EdgeAxes, EdgeGrab, EdgeGrabProgress, EdgeMotion, EdgeReach,
@@ -11,6 +12,11 @@ pub use edge::{
 pub use motion::{
     Axis, PairMotion, QUICK_PINCH_IN_MAX, QUICK_PINCH_LIFT_NS, QUICK_PINCH_MAX_NS,
     QUICK_PINCH_MAX_SIN_TURN, QUICK_PINCH_OUT_MIN, ScaleQuickPinch, Transform,
+};
+pub use surfaces::{
+    CanvasSurfacePlan, DismissPhase, PopupDecision, PopupPressState, SteerKey, SteerKeys, SteerTarget, SurfaceDecision,
+    SurfaceEntry, SurfaceId, SurfaceOwner, SurfacePreset, SurfacePress, SurfacePressTarget, decide_ordinary_surfaces,
+    decide_popups, decide_surfaces, merge_surface_ids, resolve_close_ids,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

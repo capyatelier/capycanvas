@@ -1,6 +1,12 @@
 use super::*;
 use contact_gestures::{Axis, Contacts, ControlMotion, Intent, Joinable, PairMotion, Phase, Policy};
 
+pub(crate) struct GestureTick<Msg> {
+    pub(crate) source: PointerSource,
+    pub(crate) update: Update<Msg>,
+    pub(crate) transition: CaptureTransition,
+}
+
 pub(super) struct CaptionHandle {
     origin: [f32; 2],
     grant: Option<crate::PressGrant>,
@@ -27,15 +33,18 @@ pub enum DragClaim {
 pub struct LeafOffers {
     pub gestures: Option<GestureOffers>,
     pub tap: Option<crate::TapBinding>,
+    pub drag_keeps: Option<ctk_scene::SteerKey>,
 }
 
 impl LeafOffers {
-    pub const NONE: Self = Self { gestures: None, tap: None };
-    pub const fn gestures(offers: GestureOffers) -> Self { Self { gestures: Some(offers), tap: None } }
-    pub const fn tap(tap: crate::TapBinding) -> Self { Self { gestures: None, tap: Some(tap) } }
+    pub const NONE: Self = Self { gestures: None, tap: None, drag_keeps: None };
+    pub const fn gestures(offers: GestureOffers) -> Self { Self { gestures: Some(offers), tap: None, drag_keeps: None } }
+    pub const fn tap(tap: crate::TapBinding) -> Self { Self { gestures: None, tap: Some(tap), drag_keeps: None } }
     pub const fn with_tap(mut self, tap: crate::TapBinding) -> Self { self.tap = Some(tap); self }
     pub const fn maybe_tap(mut self, tap: Option<crate::TapBinding>) -> Self { self.tap = tap; self }
     pub const fn with_gestures(mut self, gestures: Option<GestureOffers>) -> Self { self.gestures = gestures; self }
+    pub const fn with_drag_keeps(mut self, key: Option<ctk_scene::SteerKey>) -> Self { self.drag_keeps = key; self }
+    pub const fn drag_keeps(mut self, key: ctk_scene::SteerKey) -> Self { self.drag_keeps = Some(key); self }
 }
 
 impl From<GestureOffers> for LeafOffers {
@@ -43,7 +52,7 @@ impl From<GestureOffers> for LeafOffers {
 }
 
 impl From<Option<GestureOffers>> for LeafOffers {
-    fn from(gestures: Option<GestureOffers>) -> Self { Self { gestures, tap: None } }
+    fn from(gestures: Option<GestureOffers>) -> Self { Self { gestures, tap: None, drag_keeps: None } }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -249,6 +258,12 @@ pub(super) struct MountedDownPlan<C: Component> {
     direct_press: bool,
 }
 
+pub(super) struct MountedDownInput<C: Component> {
+    pub(super) leaf_offers: Option<crate::LeafOffers>,
+    pub(super) plan: Option<MountedDownPlan<C>>,
+    pub(super) tap_dismiss: Vec<ctk_scene::SurfaceId>,
+}
+
 impl<C: Component> MountedDownPlan<C> {
     pub(super) fn has_drag_competitor(&self) -> bool {
         self.directional.is_some()
@@ -276,6 +291,7 @@ pub(super) struct MountedContacts<C: Component> {
     policy: Policy,
     pub(super) source: PointerSource,
     down: Option<PointerEvent>,
+    pub(super) down_dismiss: Vec<ctk_scene::SurfaceId>,
     paths: Vec<OfferPath<C>>,
     winner: Option<(ComponentHit<C>, Intent)>,
     press: Option<(C::Key, C::Target)>,
@@ -297,7 +313,7 @@ pub(super) struct MountedContacts<C: Component> {
 
 impl<C: Component> MountedContacts<C> {
     fn new(source: PointerSource, policy: Policy) -> Self {
-        Self { recognizer: Contacts::default(), policy, source, down: None, paths: Vec::new(),
+        Self { recognizer: Contacts::default(), policy, source, down: None, down_dismiss: Vec::new(), paths: Vec::new(),
             winner: None, press: None, directional: None, directional_axes: [false; 2], scroll_parent: None, scroll_chain: None, caught_offset: None, hold_drag: false, hold_context: false, held: false, suppressed: false, left: false, tap_retired: false, exit_drag_ready: false, direct: DirectMode::None, mouse_hold: false }
     }
     pub(super) fn take_scroll_chain(&mut self) -> Option<ScrollChain<C>> { self.scroll_chain.take() }
@@ -513,7 +529,7 @@ fn update_leaf_bounds<C: Component>(
     let ((hit, stored), _) = g.paths.first_mut()?.first_mut()?;
     let (live, in_bounds) = match hits_and_scrolls {
         Some((hits, scrolls)) => match hits.target_bounds(scrolls, &hit.owner, &hit.target, *stored) {
-            Some((rect, mask)) => { *stored = rect; (Some(rect), point_in_expanded_bounds(rect, mask, pos, g.policy.slop, hits.corner_curve())) }
+            Some((rect, mask)) => { *stored = rect; (Some(rect), point_in_expanded_bounds(rect, mask.as_ref(), pos, g.policy.slop, hits.corner_curve())) }
             None => (None, false),
         },
         None if !stored.is_empty() => (Some(*stored), point_in_expanded_rect(*stored, pos, g.policy.slop)),
@@ -621,39 +637,38 @@ impl<C: Component> Components<C> {
         out
     }
 
-    pub(crate) fn tick_gesture_lane(&mut self, lane: ContactLane, ctx: &mut C::EventCtx<'_>, now_ns: u64) -> (Update<C::Msg>, CaptureTransition)
+    pub(crate) fn tick_gesture_lane(&mut self, lane: ContactLane, ctx: &mut C::EventCtx<'_>, now_ns: u64) -> Option<GestureTick<C::Msg>>
     where C::Target: Clone + PartialEq {
-        let Some(mut g) = self.gestures[lane.index()].take() else { return (Update::ignored(), CaptureTransition::Unchanged); };
-        let out = if g.deadline().is_some_and(|due| now_ns >= due) {
-            self.trigger_hold(lane, &mut g, ctx, None, HoldAt { now_ns, device_ns: now_ns, pos: None })
-        } else { (Update::ignored(), CaptureTransition::Unchanged) };
+        let mut g = self.gestures[lane.index()].take()?;
+        let source = g.source;
+        let fired = g.deadline().is_some_and(|due| now_ns >= due).then(|| {
+            let (update, transition) = self.trigger_hold(lane, &mut g, ctx, None, HoldAt { now_ns, device_ns: now_ns, pos: None });
+            GestureTick { source, update, transition }
+        });
         self.gestures[lane.index()] = Some(g);
         self.sync_contact(lane);
-        out
+        fired
     }
 
-    pub(crate) fn tick_gesture(&mut self, ctx: &mut C::EventCtx<'_>, now_ns: u64) -> (Update<C::Msg>, CaptureTransition)
+    pub(crate) fn tick_gesture(&mut self, ctx: &mut C::EventCtx<'_>, now_ns: u64) -> Vec<GestureTick<C::Msg>>
     where C::Target: Clone + PartialEq {
-        let mut out = (Update::ignored(), CaptureTransition::Unchanged);
-        for lane in ContactLane::PRIORITY {
-            let (upd, tr) = self.tick_gesture_lane(lane, ctx, now_ns);
-            out.0.merge(upd);
-            if out.1 == CaptureTransition::Unchanged && tr != CaptureTransition::Unchanged { out.1 = tr; }
-        }
-        out
+        ContactLane::PRIORITY
+            .into_iter()
+            .filter_map(|lane| self.tick_gesture_lane(lane, ctx, now_ns))
+            .collect()
     }
 
     fn press_directly(
         &mut self,
         ctx: &mut C::EventCtx<'_>,
-        hits: &OwnedHits<C::Target, C::Key>,
-        scrolls: &[crate::ScrollHitOffset],
+        (hits, scrolls): HitContext<'_, C>,
         mut path: OfferPath<C>,
         event: PointerEvent,
         current: Option<ComponentHit<C>>,
+        tap_dismiss: Vec<ctk_scene::SurfaceId>,
     ) -> (Update<C::Msg>, CaptureTransition) where C::Target: Clone + PartialEq {
         let (lane, down) = (ContactLane::of(event.source), event.with_phase(PointerPhase::Down));
-        let routed = self.route_pointer_tracked(ctx, Some((hits, scrolls)), event, current);
+        let routed = self.route_pointer_tracked(ctx, Some((hits, scrolls)), event, current, tap_dismiss);
         for (_, offers) in &mut path { *offers = offers.only_chords(); }
         self.gestures[lane.index()] = Some(MountedContacts::observe(down, path, self.gesture_policy, DirectMode::Chord));
         routed
@@ -1078,10 +1093,15 @@ impl<C: Component> Components<C> {
         MountedDownPlan { drag_scroll_source, directional, path, has_scroll, pending_parent, direct_press }
     }
 
-    pub(super) fn route_mounted_pointer_inner(&mut self, ctx: &mut C::EventCtx<'_>, (hits, scrolls): HitContext<'_, C>,
-        mut event: PointerEvent, current: Option<ComponentHit<C>>, leaf_offers: Option<crate::LeafOffers>,
-        down_plan: Option<MountedDownPlan<C>>,
+    pub(super) fn route_mounted_pointer_inner(
+        &mut self,
+        ctx: &mut C::EventCtx<'_>,
+        (hits, scrolls): HitContext<'_, C>,
+        mut event: PointerEvent,
+        current: Option<ComponentHit<C>>,
+        down: MountedDownInput<C>,
     ) -> (Update<C::Msg>, CaptureTransition) where C::Target: Clone + PartialEq {
+        let MountedDownInput { leaf_offers, plan: down_plan, tap_dismiss } = down;
         let lane = ContactLane::of(event.source);
         let ordinary = current.as_ref().zip(leaf_offers)
             .and_then(|((leaf, _), declared)| GestureOffers::from_declared::<C>(ctx, &leaf.target, &event, declared, true));
@@ -1095,35 +1115,36 @@ impl<C: Component> Components<C> {
             }).filter(|path| g.chord_takes_over(path, &event));
             return match joining {
                 Some(path) => self.take_over_as_chord(lane, ctx, path, event),
-                None => self.route_pointer_tracked(ctx, Some((hits, scrolls)), event, current),
+                None => self.route_pointer_tracked(ctx, Some((hits, scrolls)), event, current, tap_dismiss),
             };
         }
         let id = contact_id(event.source);
         let mut down_path = None;
         if self.gestures[lane.index()].is_none() {
             if event.source.is_secondary() {
-                return self.route_pointer_tracked(ctx, Some((hits, scrolls)), event, current);
+                return self.route_pointer_tracked(ctx, Some((hits, scrolls)), event, current, tap_dismiss);
             }
             let Some((leaf, rect)) = current.as_ref().filter(|_| phase == Phase::Down && !self.dispatcher.has_lane_capture(lane)) else {
-                return self.route_pointer_tracked(ctx, Some((hits, scrolls)), event, current);
+                return self.route_pointer_tracked(ctx, Some((hits, scrolls)), event, current, tap_dismiss);
             };
             let raw_leaf_offers = leaf_offers.unwrap_or_default();
             let plan = down_plan.unwrap_or_else(|| self.plan_mounted_down(ctx, (hits, scrolls), &event, (leaf, *rect), raw_leaf_offers, ordinary));
             if plan.direct_press {
-                return self.press_directly(ctx, hits, scrolls, plan.path, event, current);
+                return self.press_directly(ctx, (hits, scrolls), plan.path, event, current, tap_dismiss);
             }
             let MountedDownPlan { drag_scroll_source, directional, path, has_scroll, pending_parent, .. } = plan;
             if directional.is_none() && ordinary.is_none() && !has_scroll && pending_parent.is_none() {
-                return self.route_pointer_tracked(ctx, Some((hits, scrolls)), event, current);
+                return self.route_pointer_tracked(ctx, Some((hits, scrolls)), event, current, tap_dismiss);
             }
             let has_competitor = directional.is_some()
                 || pending_parent.is_some()
                 || path.first().is_some_and(|(_, offers)| offers.0 & (GestureOffers::SCROLL_MASK | GestureOffers::MULTI_TAP.0 | GestureOffers::HOLD.0 | GestureOffers::DRAG_AFTER_HOLD) != 0)
                 || path.iter().skip(1).any(|(_, offers)| offers.competes_with_tap());
             if path.first().is_some_and(|(_, offers)| offers.0 & GestureOffers::NEEDS_COMPETITOR != 0) && !has_competitor {
-                return self.route_pointer_tracked(ctx, Some((hits, scrolls)), event, current);
+                return self.route_pointer_tracked(ctx, Some((hits, scrolls)), event, current, tap_dismiss);
             }
             let mut group = MountedContacts::new(event.source, self.gesture_policy);
+            group.down_dismiss = tap_dismiss;
             group.mouse_hold = C::holds_from_mouse(ctx, &leaf.target);
             group.directional_axes = directional.as_ref().map_or([false; 2], |claim| claim.axes);
             group.directional = directional;
@@ -1361,13 +1382,12 @@ impl<C: Component> Components<C> {
                         let ev = g.event(*intent, event.phase, first, event.now_ns, event.device_ns);
                         out.merge(self.route_input(&hit.owner, ctx, Some(hit), *rect, ComponentInput::ContactGesture(&ev)));
                     }
-                } else if *intent == Intent::Tap(1)
-                    && g.down.as_ref().is_some_and(PointerEvent::click_dismiss)
-                {
-                    self.interaction.clicks[lane.index()].clear();
+                } else if *intent == Intent::Tap(1) && !g.down_dismiss.is_empty() {
+                    let surfaces = std::mem::take(&mut g.down_dismiss);
                     g.down = None;
+                    self.interaction.clicks[lane.index()].clear();
                     out.consumed = true;
-                    out.contact_dismissed = true;
+                    out.surfaces_dismissed = surfaces;
                 } else if *intent != Intent::Hold || g.hold_drag && (g.down.is_none() || phase == Phase::Move && g.recognizer.moved()) {
                     if matches!(intent, Intent::Drag(_)) && g.down.is_some() && phase != Phase::Move {
                         if let Some(&idx) = self.index.get(&hit.owner)
@@ -1381,10 +1401,10 @@ impl<C: Component> Components<C> {
                             down.gesture = Some(*intent);
                             if *intent == Intent::Hold { (down.now_ns, down.device_ns) = (event.now_ns, event.device_ns); }
                             let delivery_rect = if *intent == Intent::Tap(1) { leaf_live_rect.unwrap_or(*rect) } else { *rect };
-                            let (begin, change) = self.route_pointer_tracked(ctx, Some((hits, scrolls)), down, Some((hit.clone(), delivery_rect)));
+                            let (begin, change) = self.route_pointer_tracked(ctx, Some((hits, scrolls)), down, Some((hit.clone(), delivery_rect)), Vec::new());
                             out.merge(if g.held { begin.with_menu_dismissal() } else { begin }); transition = change;
                         }
-                        let (update, change) = self.route_pointer_tracked(ctx, Some((hits, scrolls)), event, current);
+                        let (update, change) = self.route_pointer_tracked(ctx, Some((hits, scrolls)), event, current, Vec::new());
                         out.merge(update);
                         if change != CaptureTransition::Unchanged { transition = change; }
                     }

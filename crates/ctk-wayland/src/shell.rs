@@ -1418,8 +1418,9 @@ impl WaylandPopupBackend<'_> {
         let surface = self.surface_for(spec.slot);
         let region = spec.input_region.as_ref().map(|input| {
             let region = self.compositor.create_region(self.qh, ());
-            for hit in input.0.iter() {
-                let r = hit.rect;
+            for i in 0..input.0.len() {
+                let r = input.visible_part(i);
+                if r.is_empty() { continue; }
                 let [x, y] = [(r.x - 0.5).ceil() as i32, (r.y - 0.5).ceil() as i32];
                 let [right, bottom] = [(r.max_x() - 0.5).ceil() as i32, (r.max_y() - 0.5).ceil() as i32];
                 if right > x && bottom > y { region.add(x, y, right-x, bottom-y); }
@@ -2062,7 +2063,7 @@ impl ShellState {
             }
             let press_grant = if phase == PenPhase::Down
                 && !self.router.has_consuming_popup()
-                && self.router.hits_ui(committed.logical_position)
+                && self.router.hits_ui(committed.logical_position, ctk_scene::HitPointerKind::Pen)
             {
                 let seat_id = self.seat_id();
                 committed
@@ -3471,7 +3472,7 @@ impl Dispatch<WlPointer, ()> for ShellState {
                             }
                         }
                         if state.with_router(conn, |router, emit| router.begin_mouse_press(emit))
-                            && state.router.hits_ui(state.router.pointer_logical())
+                            && state.router.hits_ui(state.router.pointer_logical(), ctk_scene::HitPointerKind::Mouse)
                             && !state.router.has_consuming_popup()
                         {
                             let seat_id = state.seat_id();
@@ -3572,7 +3573,7 @@ impl Dispatch<WlTouch, ()> for ShellState {
                     }
                     return;
                 }
-                if state.router.hits_ui(pos) && !state.router.has_consuming_popup() {
+                if state.router.hits_ui(pos, ctk_scene::HitPointerKind::Touch) && !state.router.has_consuming_popup() {
                     let seat_id = state.seat_id();
                     press_grant = Some(state.serials.record_touch_down(seat_id, id, serial));
                 }

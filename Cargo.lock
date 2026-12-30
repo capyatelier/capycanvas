@@ -941,6 +941,7 @@ dependencies = [
 name = "ctk-scene"
 version = "1.2.0"
 dependencies = [
+ "contact-gestures",
  "display-geometry",
 ]
 
@@ -2231,6 +2232,7 @@ version = "1.2.0"
 dependencies = [
  "accesskit",
  "ctk",
+ "ctk-runtime",
  "ctk-scene",
  "layer-core",
  "layer-render",

@@ -27,6 +27,7 @@ fn open_anchored_erasers_drawer(s: &mut UiSession<Recorder>) {
         tabs: None,
         compact: false,
         quick_menu: None,
+        opener: None,
     });
     s.sync_brush_drawer();
 }

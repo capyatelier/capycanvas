@@ -1666,20 +1666,20 @@ fn a_canvas_contact_resolves_the_layout_only_when_an_open_column_could_close() {
     let (mut s, left, right) = stack_fixture();
     stack_move(&mut s, right, left, false);
     set_drawers(&mut s, left, false);
-    let contact = |s: &mut UiSession<Recorder>| s.input(UiInput::Chrome {
-        event: ChromeEvent::Contact { position: [900., 700.] },
+    let resolves = || test_support::LAYOUT_RESOLVES.with(|count| count.replace(0));
+    resolves();
+    s.input(UiInput::Chrome {
+        event: ChromeEvent::Contact,
         facts: ChromeFacts::default(),
         viewport: STACK_VIEW,
     }).unwrap();
-    let resolves = || test_support::LAYOUT_RESOLVES.with(|count| count.replace(0));
-    resolves();
-    contact(&mut s);
-    assert_eq!(resolves(), 0, "a canvas contact with nothing to close resolves no layout");
+    assert_eq!(resolves(), 0, "a chrome contact resolves no layout");
     set_auto_hide(&mut s, left, true);
     click_column(&mut s, Panel::Brushes);
-    resolves();
-    let _ = contact(&mut s);
-    assert!(resolves() > 0 && s.state.workspace.layout.column_stack(left).open_column.is_none());
+    let closing = crate::session::surfaces::decide_canvas_mouse(s.open_surfaces());
+    assert!(!closing.surface_down.is_empty());
+    s.close_surfaces(&closing.surface_down).unwrap();
+    assert!(s.state.workspace.layout.column_stack(left).open_column.is_none());
 }
 
 #[test]
@@ -1689,44 +1689,22 @@ fn auto_hide_consumes_canvas_contact_and_preserves_popup_and_nested_drawer_conta
     set_drawers(&mut s, left, false);
     set_auto_hide(&mut s, left, true);
     click_column(&mut s, Panel::Brushes);
-    let point = [900., 700.];
-    for facts in [
-        ChromeFacts {
-            popup_open: true,
-            ..Default::default()
-        },
-        ChromeFacts {
-            content_drawer: Some(Bounds {
-                x: 850.,
-                y: 650.,
-                width: 100.,
-                height: 100.,
-            }),
-            ..Default::default()
-        },
-    ] {
-        s.input(UiInput::Chrome {
-            event: ChromeEvent::Contact {
-                position: point,
-            },
-            facts,
-            viewport: STACK_VIEW,
-        })
-        .unwrap();
-        assert_eq!(
-            s.state.workspace.layout.column_stack(left).open_column,
-            Some(left)
-        );
-    }
-    let _ = s
-        .input(UiInput::Chrome {
-            event: ChromeEvent::Contact {
-                position: point,
-            },
-            facts: ChromeFacts::default(),
-            viewport: STACK_VIEW,
-        })
-        .unwrap();
+    let entries = crate::session::surfaces::entries_of(s.open_surfaces());
+    let mut shielded = crate::PopupPressState::NONE;
+    shielded.shielded = true;
+    assert!(contact_gestures::decide_ordinary_surfaces(
+        &entries,
+        contact_gestures::SurfacePress::control(None, None, contact_gestures::TapDevice::Mouse, true),
+        &shielded,
+    ).surface_down.is_empty());
+    let col_id = s.open_surfaces().iter().find(|o| matches!(o.kind, crate::SurfaceKind::ColumnStack { .. })).unwrap().id();
+    assert!(contact_gestures::decide_surfaces(
+        &entries,
+        contact_gestures::SurfacePress::control(Some(col_id), None, contact_gestures::TapDevice::Mouse, true),
+    ).is_empty());
+    let plan = contact_gestures::CanvasSurfacePlan::from_entries(&entries, &[]).unwrap();
+    assert!(plan.mouse.blocks_target && plan.touch.blocks_target && !plan.pen.blocks_target);
+    s.close_surfaces(&plan.mouse.surface_down).unwrap();
     assert!(
         s.state
             .workspace
@@ -2056,7 +2034,7 @@ fn same_order_drop_from_member_into_previous_column_is_not_cancelled() {
         (ContactPhase::Move, target),
         (ContactPhase::Up, target),
     ] {
-        s.dispatch(UiAction::DragWorkspace { item, phase, position, viewport: STACK_VIEW, tabs: Default::default() }).unwrap();
+        s.dispatch(UiAction::DragWorkspace { item, phase, position, viewport: STACK_VIEW, tabs: Default::default(), drop_under: crate::DropSurface::Canvas }).unwrap();
     }
     let after = crate::durable_layout(&s.state.workspace.layout);
     assert_eq!(s.layout(STACK_VIEW).collapsed.len(), 2);
@@ -2260,7 +2238,7 @@ fn a_workspace_drag_refused_during_a_transition_ends_without_error_like_divider_
     let press = [group.bounds.x + 20., group.bounds.y + 10.];
     let before = crate::durable_layout(&s.state.workspace.layout);
     let action = |phase, position| UiAction::DragWorkspace {
-        item: DockItem::Group { group: group.id }, phase, position, viewport: STACK_VIEW, tabs: Default::default(),
+        item: DockItem::Group { group: group.id }, phase, position, viewport: STACK_VIEW, tabs: Default::default(), drop_under: crate::DropSurface::Canvas,
     };
     s.begin_workspace_transition().unwrap();
     assert!(s.dispatch(action(ContactPhase::Down, press)).is_err());
@@ -2277,7 +2255,7 @@ fn workspace_gestures_aimed_at_a_replaced_layout_end_silently() {
     let mut s = session(Platform::Gtk);
     let before = crate::durable_layout(&s.state.workspace.layout);
     let at = [400., 300.];
-    let drag = |item, phase| UiAction::DragWorkspace { item, phase, position: at, viewport: STACK_VIEW, tabs: Default::default() };
+    let drag = |item, phase| UiAction::DragWorkspace { item, phase, position: at, viewport: STACK_VIEW, tabs: Default::default(), drop_under: crate::DropSurface::Canvas };
     let stale = 9_999;
     for item in [DockItem::Group { group: stale }, DockItem::Column { column: stale }, DockItem::Panel { panel: Panel::CustomToolbar(stale) },
         DockItem::Tile { panel: Panel::Layers, tile: stale }] {

@@ -2528,6 +2528,37 @@ impl CustomizationState {
     ) -> Result<u32, String> {
         self.edit_localized(layout, action, platform, viewport, &Localizer::shared(UiLanguage::English))
     }
+    pub(crate) fn prepare_toggle_drawer(
+        &mut self,
+        layout: &DockLayout,
+        anchor: DrawerAnchor,
+        viewport: [f32; 2],
+        localization: &Localizer,
+    ) -> Result<Option<ContentDrawer>, String> {
+        let mut drawer = match anchor {
+            DrawerAnchor::Tile { panel, tile } => ContentDrawer::for_tile(layout, TileAnchor { panel, tile })?,
+            DrawerAnchor::Header { id } => ContentDrawer::for_header(layout, id)?,
+            _ => return Err(localization.text(MessageId::WORKSPACE_REFUSAL_CUSTOMIZATION_THE_ORIGINATING_TILE_IS_NOT_VISIBLE).to_string()),
+        };
+        drawer.configure_picker(layout);
+        if self
+            .drawer_placement(&drawer, &crate::LayoutResolveInput::new(layout, None), viewport, &vec![0.0; drawer.columns.len()])
+            .is_none()
+        {
+            return Err(localization.text(MessageId::WORKSPACE_REFUSAL_CUSTOMIZATION_THE_ORIGINATING_TILE_IS_NOT_VISIBLE).to_string());
+        }
+        let close = self
+            .drawer
+            .as_ref()
+            .is_some_and(|d| d.anchor == drawer.anchor);
+        self.expanded = None;
+        self.picker = None;
+        self.control = None;
+        self.toolbar_manager = None;
+        self.drawer = None;
+        Ok((!close).then_some(drawer))
+    }
+
     pub(crate) fn edit_localized(&mut self, layout: &mut DockLayout, action: CustomizationAction, platform: Platform, viewport: [f32; 2], localization: &Localizer) -> Result<u32, String> {
         use CustomizationAction::*;
         match action {
@@ -2812,27 +2843,7 @@ impl CustomizationState {
                 changed |= regions::LAYOUT;
             }
             ToggleToolDrawer { .. } | ToggleHeaderDrawer { .. } => {
-                let mut drawer = match action {
-                    ToggleToolDrawer { anchor } => ContentDrawer::for_tile(layout, anchor)?,
-                    ToggleHeaderDrawer { id } => ContentDrawer::for_header(layout, id)?,
-                    _ => unreachable!(),
-                };
-                drawer.configure_picker(layout);
-                if self
-                    .drawer_placement(&drawer, &crate::LayoutResolveInput::new(layout, None), viewport, &vec![0.0; drawer.columns.len()])
-                    .is_none()
-                {
-                    return Err(localization.text(MessageId::WORKSPACE_REFUSAL_CUSTOMIZATION_THE_ORIGINATING_TILE_IS_NOT_VISIBLE).to_string());
-                }
-                let close = self
-                    .drawer
-                    .as_ref()
-                    .is_some_and(|d| d.anchor == drawer.anchor);
-                self.expanded = None;
-                self.picker = None;
-                self.control = None;
-                self.toolbar_manager = None;
-                self.drawer = (!close).then_some(drawer);
+                unreachable!("handled by UiSession::open_drawer")
             }
             SetColumnCollapsed { group, collapsed } => {
                 layout.set_column_collapsed(group, collapsed, viewport)?;

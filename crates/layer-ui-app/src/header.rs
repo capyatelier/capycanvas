@@ -188,6 +188,7 @@ impl HeaderComponent {
                 else if layout.workspace.layout.panel_group(layer_ui::Panel::Navigator).is_some() { layer_ui::MessageId::WORKSPACE_BUILTIN_ILLUSTRATOR }
                 else { layer_ui::MessageId::WORKSPACE_BUILTIN_PAINTER },
             zen_icon: settings.settings.zen_icon.icon(), zen_mode: layout.workspace.zen_mode, settings_open: settings.settings_open,
+            fixed_settings: layout.workspace.layout.fixed_settings(),
             zen_hidden: inputs.read(|ctx| ctx.frame().zen_hidden),
             drawer: inputs.read(|ctx| ctx.frame().drawers.iter().find_map(|d| match d.anchor { DrawerAnchor::Header { id } => Some((id, d.source()?)), _ => None })),
             open_menu: inputs.read(|ctx| match ctx.state().popups.open_menu_key() { Some(AppPopupKey::Application(menu)) => Some(*menu), _ => None }),
@@ -1292,14 +1293,16 @@ mod tests {
     #[test]
     fn menu_bar_press_on_the_open_title_closes_it_whether_a_click_or_hover_opened_it() {
         let (mut host, _) = make_host_with_tabs(1);
-        let _ = host.build_scene([1400.0, 800.0], 1.0, Some(true), 1_000);
+        let mut router = crate::tests::TestRouter::new();
+        router.sync(host.build_scene([1400.0, 800.0], 1.0, Some(true), 1_000).scene.hit_regions);
         let center = |m| { let r = host.target_rect(TargetQuery::Menu(m)).unwrap(); [r.x + r.width * 0.5, r.y + r.height * 0.5] };
         let (file, edit, image) = (center(ApplicationMenu::File), center(ApplicationMenu::Edit), center(ApplicationMenu::Image));
         let mut ns = 2_000;
         let mut press = |host: &mut WorkspaceHost, pos| {
             ns += 10;
-            let down = host.dispatch_pointer(PointerEvent::mouse(MouseButton::Primary, PointerPhase::Down, pos, [1400.0, 800.0], ns));
-            let up = host.dispatch_pointer(PointerEvent::mouse(MouseButton::Primary, PointerPhase::Up, pos, [1400.0, 800.0], ns + 1));
+            let down = router.mouse(host, PointerPhase::Down, pos, [1400.0, 800.0], 1.0, ns);
+            let up = router.mouse(host, PointerPhase::Up, pos, [1400.0, 800.0], 1.0, ns + 1);
+            router.sync(host.build_scene([1400.0, 800.0], 1.0, Some(true), ns + 2).scene.hit_regions);
             (down, up)
         };
         let open = |host: &WorkspaceHost| match host.active_menu_popup().map(|m| &m.kind) {
@@ -1630,7 +1633,9 @@ mod tests {
             let mouse = (pos, PointerSource::Mouse { button: MouseButton::Primary }, ctk::KeyModifiers::default());
             let sample = (device == Device::Mouse).then_some(mouse);
             if device == Device::Mouse { self.hover(pos); }
-            if self.open().is_some() && !self.regions.popup_trigger_at(pos) {
+            if self.open().is_some()
+                && !self.regions.opaque_hit_for(pos, ctk_scene::HitPointerKind::Mouse).is_some_and(|r| r.menu_trigger)
+            {
                 self.host.close_menu_popup();
                 self.frame(sample);
                 return Vec::new();
@@ -1693,8 +1698,8 @@ mod tests {
         }).unwrap();
         let (wide, narrow) = (compact_at(false), compact_at(true));
         let tab_id = snap.layout.workspace.layout.header.entries().find(|e| e.item == HeaderItem::DocumentTitle).unwrap().id;
-        let is_ui = |want: UiAction| move |op: &AppOutputOp, _: &UiAction| matches!(op, AppOutputOp::Action(SessionCommand::Ui(a)) if *a == want);
-        let same_ui = |op: &AppOutputOp, row: &UiAction| matches!(op, AppOutputOp::Action(SessionCommand::Ui(a)) if a == row);
+        let is_ui = |want: UiAction| move |op: &AppOutputOp, _: &UiAction| matches!(op, AppOutputOp::Action(SessionCommand::Ui { action: a, .. }) if *a == want);
+        let same_ui = |op: &AppOutputOp, row: &UiAction| matches!(op, AppOutputOp::Action(SessionCommand::Ui { action: a, .. }) if a == row);
         let select_tab = |op: &AppOutputOp, _: &UiAction| matches!(op, AppOutputOp::Action(SessionCommand::SelectDrawingTab(id)) if id == "2");
         type Expect<'a> = Box<dyn Fn(&AppOutputOp, &UiAction) -> bool + 'a>;
         type Case<'a> = (&'a str, f32, HeaderPart, Option<(HeaderPart, AppPopupKey)>, AppPopupKey, Expect<'a>);
@@ -1753,7 +1758,7 @@ mod tests {
                 let at = rig.at(&HeaderPart::WorkspaceSwitch { id: id.into() });
                 let ops = rig.press(device, at);
                 let want = UiAction::WorkspaceManager { command: WorkspaceCommand::Switch { id: id.into() } };
-                assert!(ops.iter().any(|op| matches!(op, AppOutputOp::Action(SessionCommand::Ui(a)) if *a == want)),
+                assert!(ops.iter().any(|op| matches!(op, AppOutputOp::Action(SessionCommand::Ui { action: a, .. }) if *a == want)),
                     "workspace choice {id} by {device:?} switches, got {ops:?}");
             }
             let options = rig.at(&HeaderPart::WorkspaceOptions);
@@ -1764,7 +1769,7 @@ mod tests {
             assert_eq!(rig.open(), None, "a workspace choice pressed by {device:?} beside the open options menu closes it");
             let ops = rig.press(device, choice);
             let want = UiAction::WorkspaceManager { command: WorkspaceCommand::Switch { id: "ws-1".into() } };
-            assert!(ops.iter().any(|op| matches!(op, AppOutputOp::Action(SessionCommand::Ui(a)) if *a == want)),
+            assert!(ops.iter().any(|op| matches!(op, AppOutputOp::Action(SessionCommand::Ui { action: a, .. }) if *a == want)),
                 "the next {device:?} press on a workspace choice switches, got {ops:?}");
         }
     }

@@ -203,23 +203,6 @@ pub(crate) struct SessionReports {
     settings_bar_popover: Option<layer_ui::Bounds>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) enum ContentDismissalTarget {
-    PhoneSheet(u64),
-    Desktop { close_expanded: bool, columns: Vec<u32>, close_quick_menu: bool },
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) enum ContentDismissalKey {
-    Phone(u64, layer_ui::PhoneSheetKind),
-    Desktop {
-        drawer: Option<(layer_ui::DrawerAnchor, Option<layer_ui::DrawerPicker>)>,
-        expanded: Option<Panel>,
-        columns: Vec<u32>,
-        quick_menu: Option<u32>,
-    },
-}
-
 pub(crate) type TransformOffsets = Arc<[(ctk_scene::TransformId, [f32; 2])]>;
 
 #[derive(Clone)]
@@ -247,12 +230,20 @@ pub(crate) struct LayoutTree {
     pub(crate) sampled_transform_offsets: Option<TransformOffsets>,
     pub(crate) semantics: Option<Arc<ctk::component::SemanticLayout<ComponentKey>>>,
     pub(crate) menu_a11y: Option<Arc<TreeUpdate>>,
-    pub(crate) sheet_outline: Option<(layer_ui::Bounds, Option<layer_ui::Bounds>)>,
-    pub(crate) content_dismissal: Option<(u64, ContentDismissalTarget)>,
+    pub(crate) surfaces: Arc<[ctk_scene::SurfaceEntry]>,
     pub(crate) sheet_extent: Option<crate::phone::BuiltSheetExtent>,
     pub(crate) gallery_texture_gen: u64,
     pub(crate) settings_bar_popover: Option<Rect>,
 }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DraggedSurface {
+    None,
+    Bubble(Option<u32>),
+    Group(u32),
+    Column(u32),
+    PhoneBar,
+}
+
 impl LayoutTree {
     pub(crate) fn quick_menu_bounds(&self) -> Option<layer_ui::Bounds> {
         self.drawers
@@ -271,6 +262,52 @@ impl LayoutTree {
 
     pub(crate) fn quick_menu_top_left(&self) -> Option<[f32; 2]> {
         self.quick_menu_bounds().map(|b| [b.x, b.y])
+    }
+
+    pub(crate) fn drop_surface_at(
+        &self, pos: [f32; 2], scroll_offsets: &[ScrollHitOffset], source: Option<PointerSource>, dragged: DraggedSurface,
+    ) -> layer_ui::DropSurface {
+        let placements = self.snapshot.as_deref().map_or(&[][..], |s| &s.bubble_placements[..]);
+        let press = self.hits.resolve_press_excluding(pos, scroll_offsets, source, |hit| match dragged {
+            DraggedSurface::None => false,
+            DraggedSurface::Bubble(lifted) => matches!(
+                hit.owner,
+                ComponentKey::Bubble(id) | ComponentKey::Panel(crate::hit::PanelSlot::Bubble(id), _)
+                    if lifted == Some(id) || placements.iter().any(|p| p.id == id && p.lifted)
+            ),
+            DraggedSurface::Group(group) => matches!(
+                hit.owner,
+                ComponentKey::Group(g) | ComponentKey::Panel(crate::hit::PanelSlot::Group(g), _) if g == group
+            ) || matches!(
+                self.parts.workspace(hit.target),
+                Some(
+                    crate::workspace::WorkspacePart::GroupBody { group: g, .. }
+                        | crate::workspace::WorkspacePart::GroupGrip { group: g, .. }
+                        | crate::workspace::WorkspacePart::TabStripDrag { group: g }
+                        | crate::workspace::WorkspacePart::PanelTab { group: g, .. }
+                        | crate::workspace::WorkspacePart::Resize { target: crate::workspace::ResizeTarget::Floating { group: g }, .. }
+                ) if g == group
+            ),
+            DraggedSurface::Column(column) => hit.owner == ComponentKey::CollapsedColumn(column)
+                || matches!(
+                    self.parts.workspace(hit.target),
+                    Some(
+                        crate::workspace::WorkspacePart::CollapsedColumnBody { column: c, .. }
+                            | crate::workspace::WorkspacePart::CollapsedColumnGrip { column: c, .. }
+                            | crate::workspace::WorkspacePart::CollapsedColumnIcon { column: c, .. }
+                    ) if c == column
+                ),
+            DraggedSurface::PhoneBar => hit.owner == ComponentKey::Phone,
+        });
+        if let Some(surface) = press.surface()
+            && self.snapshot.as_deref().is_some_and(|snap| snap.open_surfaces.iter().any(|s| s.id() == surface && matches!(s.kind, layer_ui::SurfaceKind::QuickMenu { .. })))
+        {
+            return layer_ui::DropSurface::QuickMenu;
+        }
+        match press.hit().map(|(hit, _)| hit.owner) {
+            None | Some(ComponentKey::Bubble(_) | ComponentKey::Panel(crate::hit::PanelSlot::Bubble(_), _) | ComponentKey::Canvas) => layer_ui::DropSurface::Canvas,
+            Some(_) => layer_ui::DropSurface::Chrome,
+        }
     }
 }
 
@@ -300,8 +337,7 @@ impl Default for LayoutTree {
             sampled_transform_offsets: None,
             semantics: None,
             menu_a11y: None,
-            sheet_outline: None,
-            content_dismissal: None,
+            surfaces: Arc::default(),
             sheet_extent: None,
             gallery_texture_gen: 0,
             settings_bar_popover: None,
@@ -336,7 +372,7 @@ impl LayoutTree {
     pub(crate) fn find_header_rect(&self, pred: impl Fn(&HeaderPart) -> bool) -> Option<Rect> {
         self.hits.iter().find_map(|(r, h)| self.parts.with_header(*h, &pred).filter(|&ok| ok).map(|_| *r))
     }
-    fn scroll_hit_offsets(&self, live: Option<&HostState>, captured: Option<&[ctk::PresentedScroll]>, out: &mut Vec<ScrollHitOffset>) {
+    pub(crate) fn scroll_hit_offsets(&self, live: Option<&HostState>, captured: Option<&[ctk::PresentedScroll]>, out: &mut Vec<ScrollHitOffset>) {
         let sampled = captured.or(self.sampled_scroll_offsets.as_deref());
         self.scroll_bindings.fill_hit_offsets(|key| {
             let entry = sampled.and_then(|s| s.iter().find(|p| p.key == key));
@@ -611,10 +647,10 @@ pub(crate) struct HostState {
     pub(crate) navigator_generation: u64,
     pub(crate) navigator_ready_generation: Option<u64>,
     pub(crate) navigator_handoff: Option<layer_ui::NavigatorHandoff>,
-    pub(crate) content_dismissal_gen: u64,
-    pub(crate) content_dismissal_key: Option<ContentDismissalKey>,
     pub(crate) quick_menu_spring_tab: Option<(u32, Panel)>,
     pub(crate) pending_quick_menu_focus: bool,
+    pub(crate) popup_opener_surface: Option<ctk_scene::SurfaceId>,
+    pub(crate) built_owner_popups: Vec<ctk_scene::SurfaceId>,
 }
 
 impl Deref for HostState { type Target = CapyShell; fn deref(&self) -> &CapyShell { &self.shell } }
@@ -732,20 +768,21 @@ impl HostState {
             navigator_generation: 0,
             navigator_ready_generation: None,
             navigator_handoff: None,
-            content_dismissal_gen: 0,
-            content_dismissal_key: None,
             quick_menu_spring_tab: None,
             pending_quick_menu_focus: false,
+            popup_opener_surface: None,
+            built_owner_popups: Vec::new(),
         }
     }
-    pub(crate) fn content_dismissal_generation(&mut self, key: Option<ContentDismissalKey>) -> Option<u64> {
-        if self.content_dismissal_key != key {
-            self.content_dismissal_key = key;
-            if self.content_dismissal_key.is_some() {
-                self.content_dismissal_gen = self.content_dismissal_gen.wrapping_add(1).max(1);
-            }
-        }
-        self.content_dismissal_key.is_some().then_some(self.content_dismissal_gen)
+    pub(crate) fn drop_surface_at(
+        &self,
+        pos: [f32; 2],
+        source: Option<PointerSource>,
+        dragged: DraggedSurface,
+    ) -> layer_ui::DropSurface {
+        let mut offsets = Vec::new();
+        self.layout.scroll_hit_offsets(Some(self), None, &mut offsets);
+        self.layout.drop_surface_at(pos, &offsets, source, dragged)
     }
     pub(crate) fn glass_prepared(snapshot: &UiSnapshot) -> bool {
         let settings = &snapshot.settings;
@@ -783,6 +820,10 @@ impl HostState {
     }
     pub(crate) fn pending_close_confirm(&self) -> Option<(u32, &str)> {
         pending_close_confirm(&self.snapshot.as_ref()?.host.requests)
+    }
+    pub(crate) fn front_modal_open(&self, snap: &UiSnapshot) -> bool {
+        self.workspace_close_recovery_open || snap.command_search.is_some()
+            || pending_close_confirm(&snap.host.requests).is_some() || crate::overlays::modal_open(snap)
     }
     pub(crate) fn sync_scroll_offset(&mut self, key: ScrollAreaKey, offset_y: f32) -> bool {
         let max_y = self.layout.scroll_bindings.get(&key).map(|b| b.max_scroll_y);
@@ -857,7 +898,7 @@ impl HostState {
             let bar_slot = self.panels.bar_slot_for(mount, snap);
             let outer_scroll = (self.panels.slot_for(mount) == Some(crate::hit::PanelSlot::Drawer(DrawerId::Phone)))
                 .then_some(&mut self.phone.drawer_scroll);
-            let mut ctx = panel_event_ctx(is_primary, control_surface, bar_slot, snap, self.snapshot.as_deref(), layout, mount, scroll_offsets, outer_scroll, &mut self.shell.next_action_seq, &mut self.bubbles.interaction);
+            let mut ctx = panel_event_ctx(is_primary, control_surface, bar_slot, snap, self.snapshot.as_deref(), Some(&self.layout), layout, mount, scroll_offsets, outer_scroll, &mut self.shell.next_action_seq, &mut self.bubbles.interaction);
             f(self.panels.get_mut_by_mount(mount)?, &mut ctx)
         };
         let has_rename = self.panels.mount_has_inline_rename(mount);
@@ -1138,7 +1179,7 @@ impl<'a> CapyEventCtx<'a> {
         let area = crate::bubbles::bubble_work_area(state.snapshot.as_deref(), hit_layout.resolved.as_deref(), hit_layout.viewport);
         state.bubbles.interaction.set_work_area(area);
         let snap = presented_snapshot_in(state.has_presented_scene, state.snapshot.as_deref(), hit_layout);
-        let mut ctx = panel_event_ctx(state.panels.is_primary(mount), Some(layer_ui::ControlSurface::Toolbar), None, snap, state.snapshot.as_deref(), hit_layout, mount, self.scroll_offsets, None, &mut state.shell.next_action_seq, &mut state.bubbles.interaction);
+        let mut ctx = panel_event_ctx(state.panels.is_primary(mount), Some(layer_ui::ControlSurface::Toolbar), None, snap, state.snapshot.as_deref(), Some(&state.layout), hit_layout, mount, self.scroll_offsets, None, &mut state.shell.next_action_seq, &mut state.bubbles.interaction);
         f(&mut state.configuration_sliders, &mut ctx)
     }
     pub(crate) fn with_panel(
@@ -1152,15 +1193,83 @@ impl<'a> CapyEventCtx<'a> {
 fn presented_snapshot_in<'a>(has_presented_scene: bool, live: Option<&'a UiSnapshot>, layout: &'a LayoutTree) -> Option<&'a UiSnapshot> {
     if has_presented_scene || layout.snapshot.is_some() { layout.snapshot.as_deref() } else { live }
 }
+
+pub(crate) fn owner_popups_in(
+    state: &HostState,
+    snapshot: Option<&UiSnapshot>,
+) -> Vec<ctk_scene::SurfaceEntry> {
+    let Some(snap) = snapshot else { return Vec::new() };
+    let mut out = Vec::new();
+    if let Some(entry) = state.workspace.zoom.surface_entry(snap) {
+        out.push(entry);
+    }
+    let brush_parent = snap
+        .brush_settings
+        .as_deref()
+        .filter(|view| view.anchored)
+        .and_then(|_| snap.customization.drawer.as_ref().filter(|drawer| drawer.is_picker()))
+        .and_then(|drawer| crate::scene::drawer_surface(snap, crate::hit::DrawerId::from_anchor(drawer.anchor)));
+    if let Some(entry) = crate::brush_settings::dynamics_surface_entry(state, snap, brush_parent) {
+        out.push(entry);
+    }
+    state.panels.live_popups(snap, &mut out);
+    if let Some(entry) = state.phone.slider_popup_entry(snap) {
+        out.push(entry);
+    }
+    out
+}
+
+pub(crate) fn merge_live_surfaces(
+    state: &HostState,
+    components: &Components<CapyComponent>,
+    snapshot: Option<&UiSnapshot>,
+    owners: Vec<ctk_scene::SurfaceEntry>,
+) -> Vec<ctk_scene::SurfaceEntry> {
+    let mut live: Vec<_> = if snapshot.is_some_and(|snap| !state.front_modal_open(snap) && state.pending_open().is_none()) {
+        snapshot.map(|s| s.open_surfaces.iter().map(|e| e.entry).collect()).unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+    for &entry in components.scene_popups() {
+        if state.built_owner_popups.contains(&entry.id) {
+            if let Some(&updated) = owners.iter().find(|o| o.id == entry.id) {
+                live.push(updated);
+            }
+            continue;
+        }
+        live.push(entry);
+    }
+    for entry in owners {
+        if live.iter().any(|existing| existing.id == entry.id)
+            || state.built_owner_popups.contains(&entry.id)
+        {
+            continue;
+        }
+        live.push(entry);
+    }
+    if let Some(entry) = state.popups.menu_surface_entry(state.popup_opener_surface) {
+        live.push(entry);
+    }
+    live
+}
+
+pub(crate) fn live_surfaces_in(
+    state: &HostState,
+    components: &Components<CapyComponent>,
+    snapshot: Option<&UiSnapshot>,
+) -> Vec<ctk_scene::SurfaceEntry> {
+    let owners = owner_popups_in(state, snapshot);
+    merge_live_surfaces(state, components, snapshot, owners)
+}
 #[allow(clippy::too_many_arguments)]
 fn panel_event_ctx<'a>(
-    is_primary: bool, control_surface: Option<layer_ui::ControlSurface>, bar_slot: Option<layer_ui::CanvasBarSlot>, snapshot: Option<&'a UiSnapshot>, live_snapshot: Option<&'a UiSnapshot>, layout: &'a LayoutTree, mount: MountId, scroll_offsets: &'a [ScrollHitOffset],
+    is_primary: bool, control_surface: Option<layer_ui::ControlSurface>, bar_slot: Option<layer_ui::CanvasBarSlot>, snapshot: Option<&'a UiSnapshot>, live_snapshot: Option<&'a UiSnapshot>, live_layout: Option<&'a LayoutTree>, layout: &'a LayoutTree, mount: MountId, scroll_offsets: &'a [ScrollHitOffset],
     outer_scroll: Option<&'a mut ScrollView>,
     next_action_seq: &'a mut u64, bubbles: &'a mut layer_ui_kit::components::bubble::BubbleInteraction,
 ) -> PanelEventCtx<'a> {
     PanelEventCtx {
         panel_mount: mount, is_primary, control_surface, bar_slot,
-        snapshot, live_snapshot, hits: &layout.hits, parts: &layout.parts, scroll_offsets,
+        snapshot, live_snapshot, live_layout, hits: &layout.hits, parts: &layout.parts, scroll_offsets,
         scroll_bindings: &layout.scroll_bindings, outer_scroll, scale: layout.scale, next_action_seq, bubbles,
     }
 }
@@ -1176,6 +1285,7 @@ struct PendingLayerContext {
     opener: Option<NodeId>,
     overflow: Vec<layer_ui::ContextMenuItem>,
     button: bool,
+    surface: Option<ctk_scene::SurfaceId>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1183,6 +1293,12 @@ enum ImeOwner {
     Canvas,
     Reading,
     Field(Option<NodeId>),
+}
+
+#[derive(Clone, Copy)]
+enum ActiveContact {
+    Rejected,
+    Accepted(Option<ctk_scene::SurfaceId>),
 }
 
 pub struct WorkspaceHost {
@@ -1199,6 +1315,7 @@ pub struct WorkspaceHost {
     full_rebuild_dirty: bool,
     snapped_pointer_capture: bool,
     edge_back: ctk::EdgeBackTrack,
+    active_contacts: Vec<(PointerSource, ActiveContact)>,
 }
 impl Default for WorkspaceHost { fn default() -> Self { Self::new() } }
 
@@ -1233,7 +1350,15 @@ impl WorkspaceHost {
             key_modifiers: KeyModifiers::default(), repaint: None, full_rebuild_dirty: false,
             snapped_pointer_capture: false,
             edge_back: ctk::EdgeBackTrack::default(),
+            active_contacts: Vec::new(),
         }
+    }
+
+    fn active_contact_surface(&self, source: PointerSource) -> Option<ctk_scene::SurfaceId> {
+        self.active_contacts.iter().find_map(|&(s, contact)| match contact {
+            ActiveContact::Accepted(surface) if s == source => surface,
+            _ => None,
+        })
     }
 
     pub fn record_submitted_scene(&mut self, scene_seq: u64) {
@@ -1295,8 +1420,8 @@ impl WorkspaceHost {
         if let Some((generation, _)) = self.state.snapshot.as_deref().and_then(|s| self.state.panels.bar_editor_target(s)) {
             return Some(ctk::FocusScopeId::popover(generation));
         }
-        if self.state.workspace.zoom.is_open() {
-            return Some(ctk::FocusScopeId::popover(self.state.workspace.zoom.generation()));
+        if let Some(generation) = self.state.workspace.zoom.generation() {
+            return Some(ctk::FocusScopeId::popover(generation));
         }
         self.state
             .snapshot
@@ -1304,13 +1429,14 @@ impl WorkspaceHost {
             .is_some_and(|s| s.customization.quick_menu.is_some())
             .then(crate::drawers::quick_menu_focus_scope)
     }
-    pub fn pointer_hits_chrome(&self, position: [f32; 2]) -> bool {
+    pub fn pointer_hits_chrome(&self, position: [f32; 2], source: Option<PointerSource>) -> bool {
         let layout = self.presented_layout().unwrap_or_else(|| self.state.layout.clone());
         let mut offsets = Vec::new();
         layout.scroll_hit_offsets(Some(&self.state), None, &mut offsets);
         layout
             .hits
-            .routed_hit_scrolled(position, &offsets)
+            .resolve_press(position, &offsets, source)
+            .hit()
             .is_some_and(|(hit, _)| self.components.target_is_live(&hit.target))
     }
     fn has_mounted_transient(&self) -> bool {
@@ -1365,6 +1491,16 @@ impl WorkspaceHost {
     pub fn retained_hover(&self) -> Option<([f32; 2], Option<PointerSource>, KeyModifiers)> { self.state.retained_hover() }
     pub fn platform(&self) -> Platform { self.state.platform }
     pub(crate) fn latest_layout(&self) -> &LayoutTree { &self.state.layout }
+    #[cfg(test)]
+    pub(crate) fn latest_layout_mut(&mut self) -> &mut LayoutTree { Arc::make_mut(&mut self.state.layout) }
+    #[cfg(test)]
+    pub(crate) fn drop_surface_at(
+        &self,
+        pos: [f32; 2],
+        dragged: DraggedSurface,
+    ) -> layer_ui::DropSurface {
+        self.state.drop_surface_at(pos, None, dragged)
+    }
     #[cfg(test)]
     pub(crate) fn sheet_rect(&self, now_ns: u64) -> Option<Rect> {
         let layout = &self.state.layout;
@@ -1652,28 +1788,47 @@ impl WorkspaceHost {
         let available = |id| snap.commands.iter().any(|command| command.id == id && command.enabled);
         Some(target.hint(names, available, &snap.settings.localization))
     }
-    pub fn dismiss_content(&mut self, generation: u64, now_ns: u64) -> UiEventOutcome {
-        let Some(target) = self.state.layout.content_dismissal.as_ref().filter(|(g, _)| *g == generation).map(|(_, t)| t.clone()) else {
+    pub fn live_surfaces(&self) -> Vec<ctk_scene::SurfaceEntry> {
+        live_surfaces_in(&self.state, &self.components, self.state.snapshot.as_deref())
+    }
+
+    fn stale_popup_surface(&self, surface: Option<ctk_scene::SurfaceId>) -> bool {
+        surface.is_some_and(|id| {
+            id.owner != ctk_scene::SurfaceOwner::Session
+                && !self.live_surfaces().iter().any(|entry| entry.id == id)
+        })
+    }
+
+    pub fn dismiss_surfaces(&mut self, ids: &[ctk_scene::SurfaceId], now_ns: u64) -> UiEventOutcome {
+        if ids.is_empty() { return UiEventOutcome::default(); }
+        let live = self.live_surfaces();
+        let targets = ctk_scene::resolve_close_ids(&live, ids);
+        if targets.is_empty() {
             return UiEventOutcome::default();
-        };
-        let mut win = WindowOutcome { needs_rebuild: true, consumed: true, ..Default::default() };
-        match target {
-            ContentDismissalTarget::PhoneSheet(serial) => {
-                win.ops.push(ctk::UpdateOp::Intent(AppIntent::from(UiAction::Phone { action: layer_ui::PhoneAction::DismissSheet { sheet: Some(serial) } })));
-            }
-            ContentDismissalTarget::Desktop { close_expanded, columns, close_quick_menu } => {
-                for column in columns {
-                    win.ops.push(ctk::UpdateOp::Intent(AppIntent::from(UiAction::Customize { action: layer_ui::CustomizationAction::CloseColumn { column } })));
-                }
-                if close_expanded {
-                    win.ops.push(ctk::UpdateOp::Intent(AppIntent::from(UiAction::Customize { action: layer_ui::CustomizationAction::CloseExpanded })));
-                }
-                if close_quick_menu {
-                    win.ops.push(ctk::UpdateOp::Intent(AppIntent::from(UiAction::QuickMenu { action: layer_ui::QuickMenuAction::Close })));
-                }
+        }
+        let (mut out, mut session_ids) = (UiEventOutcome::default(), Vec::new());
+        let mut absorb = |res: UiEventOutcome| { out.merge_changes(&res); out.ops.extend(res.ops); };
+        for id in targets {
+            match id.owner {
+                ctk_scene::SurfaceOwner::Menu => absorb(self.dismiss_menu(id.value)),
+                ctk_scene::SurfaceOwner::Popover => absorb(self.dismiss_transient(Some(id.value))),
+                ctk_scene::SurfaceOwner::Session => session_ids.push(id),
             }
         }
-        self.finish_outcome(win, now_ns)
+        if !session_ids.is_empty() {
+            let win = WindowOutcome { ops: vec![ctk::UpdateOp::Intent(AppIntent::from(UiAction::CloseSurfaces { ids: session_ids }))], needs_rebuild: true, consumed: true, ..Default::default() };
+            absorb(self.finish_outcome(win, now_ns));
+        }
+        out
+    }
+
+    fn prepend_dismissed(&mut self, dismissed: Vec<ctk_scene::SurfaceId>, now_ns: u64, out: &mut UiEventOutcome) {
+        if dismissed.is_empty() { return; }
+        let mut dismissed_out = self.dismiss_surfaces(&dismissed, now_ns);
+        out.merge_changes(&dismissed_out);
+        dismissed_out.ops.extend(std::mem::take(&mut out.ops));
+        out.ops = dismissed_out.ops;
+        out.surfaces_dismissed = dismissed;
     }
 
     pub fn begin_edge_claim(
@@ -1711,14 +1866,13 @@ impl WorkspaceHost {
     }
     pub fn focus_canvas(&mut self, now_ns: u64) -> UiEventOutcome {
         let reduced = self.state.motion.reduced_motion();
-        let peek_closed = self.state.phone.dismiss_slider_preview_at(now_ns, reduced);
         let focused = self.components.focused_node();
         let (changed, lost) = {
             let mut ctx = CapyEventCtx::new(&mut self.state, &[], focused, now_ns);
             self.components.transition_focus(&mut ctx, Some(a11y::DRAWING_CANVAS_NODE_ID), ctk::FocusModality::Pointer)
         };
         let slider_focus = self.state.phone.sync_slider_keyboard_focus(self.components.focused_node(), now_ns, reduced);
-        let mut win = WindowOutcome { a11y_changed: changed, needs_rebuild: changed || peek_closed || slider_focus, ..Default::default() };
+        let mut win = WindowOutcome { a11y_changed: changed, needs_rebuild: changed || slider_focus, ..Default::default() };
         self.state.apply_update(&mut self.components, lost, &mut win);
         self.finish_outcome(win, now_ns)
     }
@@ -1736,9 +1890,9 @@ impl WorkspaceHost {
         self.state.set_window_chrome(&mut self.components, chrome)
     }
     pub fn dismiss_transient(&mut self, generation: Option<u64>) -> UiEventOutcome {
+        let owner_popups = owner_popups_in(&self.state, self.state.snapshot.as_deref());
         let (mut changed, bar_closed) = self.state.panels.dismiss_transient(generation);
-        let phone_mount = self.components.mount_id(&ComponentKey::PhoneSliders);
-        if generation.is_none_or(|g| phone_mount.is_some_and(|m| self.state.phone.slider_preview_generation(m) == g)) {
+        if generation.is_none_or(|g| self.state.phone.slider_preview_generation() == g) {
             let reduced = self.state.motion.reduced_motion();
             changed |= self.state.phone.dismiss_slider_preview(reduced);
         }
@@ -1758,18 +1912,17 @@ impl WorkspaceHost {
                 let upd = self.state.panels.cancel_settings_bar_popover(mount);
                 self.state.apply_update(&mut self.components, upd, &mut win);
             }
-            self.merge_outcome(win, 0, &mut out);
+            self.merge_outcome(win, 0, None, &mut out);
         }
         if let Some(snapshot) = self.state.snapshot.as_deref()
             && let Some(receipt) = crate::panels::layers::opacity_receipt(snapshot)
-            && generation.map_or_else(|| {
-                let layout = self.latest_layout();
-                layout.hits.iter().any(|(_, hit)| matches!(layout.parts.panel(*hit),
-                    Some((Panel::Layers, crate::panels::PanelPart::Local { key })) if key == receipt))
-            }, |g| g == receipt)
+            && generation.map_or_else(
+                || owner_popups.iter().any(|entry| entry.id == ctk_scene::SurfaceId::popover(receipt)),
+                |g| g == receipt,
+            )
         {
             let generation = Some(snapshot.document.layer_tools.opacity_generation);
-            out.ops.push(AppOutputOp::Action(SessionCommand::Ui(UiAction::Layer { action: LayerAction::CloseOpacity { generation } })));
+            out.ops.push(AppOutputOp::Action(SessionCommand::ui(UiAction::Layer { action: LayerAction::CloseOpacity { generation } })));
             changed = true;
         }
         out.consumed = changed;
@@ -1789,7 +1942,7 @@ impl WorkspaceHost {
             ctk::cancel_active_capture(&mut self.components, &mut self.state, now_ns, &mut win,
                 |s| CapyEventCtx::new(s, &[], focused, now_ns));
             self.inputs.release();
-            self.merge_outcome(win, now_ns, out);
+            self.merge_outcome(win, now_ns, None, out);
         }
         if self.state.dismiss_all_popups(&mut self.components) {
             self.reconcile_closed_menu(&mut WindowOutcome::default());
@@ -1808,11 +1961,11 @@ impl WorkspaceHost {
             || self.state.snapshot.as_deref().is_some_and(|s| s.customization.quick_menu_drag.is_some())
     }
 
-    pub fn quick_menu_pick_at(&self, pos: [f32; 2]) -> Option<UiAction> {
+    pub fn quick_menu_pick_at(&self, pos: [f32; 2], source: Option<PointerSource>) -> Option<UiAction> {
         let snap = self.state.snapshot.as_deref()?;
         snap.customization.quick_menu.as_ref()?;
         let layout = self.presented_layout().unwrap_or_else(|| self.state.layout.clone());
-        let (routed, _) = layout.hits.routed_hit_scrolled(pos, &self.scroll_offsets)?;
+        let (routed, _) = layout.hits.resolve_press(pos, &self.scroll_offsets, source).hit()?;
         let ComponentKey::Panel(crate::hit::PanelSlot::Drawer(crate::hit::DrawerId::QuickMenu), panel) = routed.owner else {
             return None;
         };
@@ -2135,7 +2288,7 @@ impl WorkspaceHost {
             ..Default::default()
         };
         for action in built.actions {
-            out.ops.push(AppOutputOp::Action(SessionCommand::Ui(action)));
+            out.ops.push(AppOutputOp::Action(SessionCommand::ui(action)));
         }
         for effect in built.effects {
             out.ops.push(AppOutputOp::Effect(effect));
@@ -2282,7 +2435,7 @@ impl WorkspaceHost {
                 (flight.serial, flight.dispatch_seq, flight.direction, flight.phase, flight.target, flight.settled, flight.capture_pending, flight.reduced) = (None, Some(dispatch_seq), layer_ui::gallery::GalleryFlightDirection::Close, layer_ui::gallery::GalleryFlightPhase::Pending, scrub_target, false, !reversing_open, immediate);
                 self.state.pending_full_redraw = true;
                 UiEventOutcome {
-                    ops: vec![AppOutputOp::Action(SessionCommand::Ui(UiAction::Gallery { action: layer_ui::gallery::GalleryAction::OpenScreen }))],
+                    ops: vec![AppOutputOp::Action(SessionCommand::ui(UiAction::Gallery { action: layer_ui::gallery::GalleryAction::OpenScreen }))],
                     consumed: true, needs_rebuild: true, a11y_changed: true, ..Default::default()
                 }
             }
@@ -2336,12 +2489,20 @@ impl WorkspaceHost {
         let focused = self.components.focused_node();
         let layout = self.presented_layout().unwrap_or_else(|| self.state.layout.clone());
         let origin = self.inputs.captured().cloned();
-        let mut win = dispatch_timers(&mut self.components, &mut self.state, now_ns, &style, |s| {
+        let mut timers = dispatch_timers(&mut self.components, &mut self.state, now_ns, &style, |s| {
             CapyEventCtx::with_contact(s, layout, origin, &[], focused, now_ns)
         });
         let reduced = self.state.motion.reduced_motion();
-        win.needs_rebuild |= self.state.phone.step_timers(now_ns, reduced);
-        let mut out = self.finish_outcome(win, now_ns);
+        timers.general.needs_rebuild |= self.state.phone.step_timers(now_ns, reduced);
+        let gesture_outcomes: Vec<_> = timers
+            .gestures
+            .into_iter()
+            .map(|(source, win)| (self.active_contact_surface(source), win))
+            .collect();
+        let mut out = self.finish_outcomes(
+            gesture_outcomes.into_iter().chain(std::iter::once((None, timers.general))),
+            now_ns,
+        );
         if let Some(mut key) = self.focused_held_key().filter(|k| k.deadline().is_some_and(|due| now_ns >= due)).map(|k| k.press.clone())
             && let Some(owner) = self.components.focused_owner() {
             key.modifiers = self.key_modifiers;
@@ -2391,7 +2552,7 @@ impl WorkspaceHost {
         let upd = self.state.panels.set_slider_value(id, value, phase, seq);
         let mut win = WindowOutcome { needs_rebuild: true, ..Default::default() };
         self.state.apply_update(&mut self.components, upd, &mut win);
-        self.merge_outcome(win, 0, out);
+        self.merge_outcome(win, 0, None, out);
     }
     pub fn open_drawing_selector(&mut self, input_ns: u64) -> bool {
         let layout = &self.state.layout;
@@ -2446,7 +2607,7 @@ impl WorkspaceHost {
     fn record_popup_rename_invoker(&mut self, opener_mount: Option<MountId>, win: &WindowOutcome<AppIntent>) {
         if let Some(mount) = opener_mount && win.ops.iter().any(|op| matches!(
             op,
-            UpdateOp::Intent(AppIntent::Session(crate::SessionCommand::Ui(action)))
+            UpdateOp::Intent(AppIntent::Session(crate::SessionCommand::Ui { action, .. }))
                 if matches!(action.unscoped(), UiAction::Layer { action: LayerAction::BeginRename { .. } })
         )) {
             self.state.panels.prefer_rename_mount(mount);
@@ -2475,9 +2636,10 @@ impl WorkspaceHost {
             };
             if !blocked {
                 let opener_mount = self.state.popups.opener().map(|(m, _)| m);
+                let action_surface = self.state.popup_opener_surface;
                 let win = ctk::popup_touch_action(&mut self.components, &mut self.state, action, times[1], AppIntent::from, empty_event_ctx);
                 self.record_popup_rename_invoker(opener_mount, &win);
-                return self.finish_outcome(win, times[1]);
+                return self.finish_outcome_from_surface(win, times[1], action_surface);
             }
         }
         let changed = before != self.state.popups.content_rev();
@@ -2489,11 +2651,12 @@ impl WorkspaceHost {
     }
     pub fn popup_pointer_click(&mut self, pos: [f32; 2]) -> UiEventOutcome {
         let opener_mount = self.state.popups.opener().map(|(m, _)| m);
+        let action_surface = self.state.popup_opener_surface;
         let win = popup_pointer_click(
             &mut self.components, &mut self.state, pos, 0, AppIntent::from, empty_event_ctx,
         );
         self.record_popup_rename_invoker(opener_mount, &win);
-        self.finish_outcome(win, 0)
+        self.finish_outcome_from_surface(win, 0, action_surface)
     }
     pub fn dismiss_menu(&mut self, generation: u64) -> UiEventOutcome {
         if self.state.popups.menu_generation() != Some(generation) { return UiEventOutcome::default(); }
@@ -2503,7 +2666,15 @@ impl WorkspaceHost {
     pub fn secondary_click_for_scene(&mut self, event: SecondaryClickEvent, scene_seq: u64, captured: Option<&[ctk::PresentedScroll]>) -> UiEventOutcome {
         self.secondary_click_for_sample(event, (scene_seq, captured, None))
     }
-    pub fn secondary_click_for_sample(&mut self, event: SecondaryClickEvent, (scene_seq, captured, transforms): PresentedScene<'_>) -> UiEventOutcome {
+    pub fn secondary_click_for_sample(&mut self, event: SecondaryClickEvent, sample: PresentedScene<'_>) -> UiEventOutcome {
+        self.secondary_click_routed(event, sample, ctk_scene::PopupPressState::NONE)
+    }
+    pub fn secondary_click_routed(
+        &mut self,
+        event: SecondaryClickEvent,
+        (scene_seq, captured, transforms): PresentedScene<'_>,
+        popup_state: ctk_scene::PopupPressState,
+    ) -> UiEventOutcome {
         let snapped = self.snap_screen_switch_and_rebuild(event.now_ns);
         let geometry_seq = if snapped.is_some() { 0 } else if scene_seq != 0 { scene_seq } else { self.inputs.presented_seq() };
         let Some(layout) = self.input_layout_at((geometry_seq, captured, transforms)) else {
@@ -2512,33 +2683,59 @@ impl WorkspaceHost {
         self.pending_layer_context = None;
         self.sync_popup_viewport(layout.usable_viewport);
         let (focused, now_ns) = (self.components.focused_node(), event.now_ns);
-        let hit = layout.hits.routed_hit_scrolled(event.pos, &self.scroll_offsets);
-        let takes_secondary = hit.as_ref().is_some_and(|(routed, _)| {
+        let press = layout.hits.resolve_press(event.pos, &self.scroll_offsets, Some(event.source));
+        if self.stale_popup_surface(press.surface()) {
+            return merge_snapped_outcome(snapped, UiEventOutcome { consumed: true, ..Default::default() });
+        }
+        let hit = press.hit();
+        let takes_secondary = hit.is_some_and(|(routed, _)| {
             let ctx = CapyEventCtx::with_layout(&mut self.state, layout.clone(), &self.scroll_offsets, focused, now_ns);
             self.components.takes_secondary_click(&ctx, event.source, &routed.target)
         });
         let text_entry = (!takes_secondary)
-            .then(|| hit.as_ref().and_then(|(routed, _)| self.components.focus().entries()
+            .then(|| hit.and_then(|(routed, _)| self.components.focus().entries()
                 .iter().find(|e| e.takes_text && LocalHit::probe(e.mount, e.part_key) == routed.target).map(|e| e.node)))
             .flatten();
-        let contact = self.chrome_contact(&layout, event.pos, layout.viewport, false);
-        if let Some(node) = text_entry {
-            self.begin_chrome_contact(contact.as_ref());
-            let mut out = self.open_text_edit_menu(node, Rect::new(event.pos[0], event.pos[1], 1.0, 1.0), now_ns);
-            self.prepend_chrome_contact(contact, &mut out);
-            return merge_snapped_outcome(snapped, out);
+        let action_surface = press.surface();
+        let contact = self.chrome_contact(&layout, &press, layout.viewport);
+        if let Some(SessionCommand::Chrome { facts, .. }) = &contact {
+            self.state.reports.popup_open = facts.popup_open;
         }
-        let ctx_layout = layout.clone();
-        let scrollbar_changed = self.state.shell.observe_input_device(event.source);
-        let mut win = dispatch_secondary_click(
-            &mut self.components, &layout.hits, &mut self.state, &self.scroll_offsets, event,
-            |state| !state.snapshot.as_deref().is_some_and(|snap| snap.customization.header_editing),
-            |s, sc| CapyEventCtx::with_layout(s, ctx_layout, sc, focused, now_ns),
-        );
-        win.needs_rebuild |= scrollbar_changed;
-        self.begin_chrome_contact(contact.as_ref());
-        let mut out = self.finish_outcome(win, now_ns);
-        self.prepend_chrome_contact(contact, &mut out);
+        let allow_dismiss = self.allows_surface_dismiss(&layout, &press);
+        let mut out = if let Some(node) = text_entry {
+            let hit_live = hit.is_some_and(|(h, _)| self.components.target_is_live(&h.target));
+            let surface_check = ctk::PressSurfaces::before(
+                &press.with_surfaces(&layout.surfaces, allow_dismiss && hit_live).with_popup_state(popup_state),
+                event.source, None, self.state.popups.top_menu().is_some(),
+            );
+            let mut text_out = self.open_text_edit_menu(node, Rect::new(event.pos[0], event.pos[1], 1.0, 1.0), action_surface, now_ns);
+            if let Some(ps) = surface_check {
+                let mut win = WindowOutcome::default();
+                let ctx_layout = layout.clone();
+                ps.finish(&layout.surfaces, &mut self.components, &mut self.state, &self.scroll_offsets, None, true, &mut win,
+                    |s, sc| CapyEventCtx::with_layout(s, ctx_layout.clone(), sc, focused, now_ns));
+                self.prepend_dismissed(win.surfaces_dismissed, now_ns, &mut text_out);
+            }
+            text_out
+        } else {
+            let ctx_layout = layout.clone();
+            let scrollbar_changed = self.state.shell.observe_input_device(event.source);
+            let mut win = dispatch_secondary_click(
+                &mut self.components,
+                press.with_surfaces(&layout.surfaces, allow_dismiss).with_popup_state(popup_state),
+                &mut self.state, event,
+                |state| !state.snapshot.as_deref().is_some_and(|snap| snap.customization.header_editing),
+                |s, sc| CapyEventCtx::with_layout(s, ctx_layout.clone(), sc, focused, now_ns),
+            );
+            win.needs_rebuild |= scrollbar_changed;
+            let dismissed = std::mem::take(&mut win.surfaces_dismissed);
+            let mut res = self.finish_outcome_from_surface(win, now_ns, action_surface);
+            self.prepend_dismissed(dismissed, now_ns, &mut res);
+            res
+        };
+        if let Some(contact) = contact {
+            out.ops.insert(0, AppOutputOp::Action(contact));
+        }
         merge_snapped_outcome(snapped, out)
     }
     pub fn pointer_hover_with(
@@ -2551,7 +2748,8 @@ impl WorkspaceHost {
         if let Some(pt) = pos.filter(|_| source.is_none_or(ctk::allows_hover)) && !drag {
             let mut hover_menu_out = WindowOutcome::default();
             let focused = self.components.focused_node();
-            if ctk::hover_popup_group(&mut self.components, &mut self.state, pt, &mut hover_menu_out,
+            let press = layout.hits.resolve_press(pt, &self.scroll_offsets, source);
+            if ctk::hover_popup_group(&mut self.components, &mut self.state, &press, &mut hover_menu_out,
                 |s| CapyEventCtx::with_layout(s, layout.clone(), &[], focused, now_ns)) {
                 self.state.shell.remember_hover(pos, source, modifiers);
                 hover_menu_out.needs_rebuild |= scrollbar_changed;
@@ -2615,6 +2813,12 @@ impl WorkspaceHost {
             |state, offsets| CapyEventCtx { focused_hit, ..CapyEventCtx::with_layout(state, layout, offsets, focused, now_ns) })
     }
 
+    fn focused_surface(&self, layout: &LayoutTree) -> Option<ctk_scene::SurfaceId> {
+        let entry = self.components.focus().focused_entry()?;
+        let hit = LocalHit::probe(entry.mount, entry.part_key);
+        layout.hits.surface_of(&hit)
+    }
+
     fn route_key(&mut self, owner: ComponentKey, key: &KeyPress, phase: ctk::KeyPhase, now_ns: u64) -> Option<UiEventOutcome> {
         if owner == ComponentKey::Popups && matches!(phase, ctk::KeyPhase::Down(_)) {
             let (layout, focused, mut win) = (self.presented_input_layout(), self.components.focused_node(), WindowOutcome::default());
@@ -2624,6 +2828,12 @@ impl WorkspaceHost {
             }
         }
         let opener = self.state.popups.opener().map(|(mount, _)| mount);
+        let action_surface = if owner == ComponentKey::Popups {
+            self.state.popup_opener_surface
+        } else {
+            let layout = self.presented_input_layout();
+            self.focused_surface(&layout)
+        };
         let focused = self.components.focused_node();
         let mut win = self.dispatch_focused_input(&owner, ComponentInput::Key(key, phase), now_ns);
         if !win.consumed { return None; }
@@ -2631,7 +2841,7 @@ impl WorkspaceHost {
             self.state.apply_update(&mut self.components, reveal, &mut win);
         }
         if owner == ComponentKey::Popups { self.record_popup_rename_invoker(opener, &win); }
-        let mut out = self.finish_outcome(win, now_ns);
+        let mut out = self.finish_outcome_from_surface(win, now_ns, action_surface);
         if owner == ComponentKey::Popups && !out.ops.is_empty() { (out.needs_rebuild, out.a11y_changed) = (true, true); }
         Some(out)
     }
@@ -2715,7 +2925,7 @@ impl WorkspaceHost {
         if matches!(phase, ctk::KeyPhase::Down(_)) && self.is_same_target_key_reversal(key) {
             if self.state.screen_switch.target() == ctk::ScreenTarget::Secondary {
                 return UiEventOutcome {
-                    ops: vec![AppOutputOp::Action(SessionCommand::Ui(UiAction::Gallery {
+                    ops: vec![AppOutputOp::Action(SessionCommand::ui(UiAction::Gallery {
                         action: layer_ui::gallery::GalleryAction::ReturnToCanvas,
                     }))],
                     consumed: true,
@@ -2766,13 +2976,13 @@ impl WorkspaceHost {
         }
         if self.state.reading.is_open() {
             return Some(UiEventOutcome {
-                ops: vec![AppOutputOp::Action(SessionCommand::Ui(UiAction::Text { action: layer_ui::TextAction::CancelReading }))],
+                ops: vec![AppOutputOp::Action(SessionCommand::ui(UiAction::Text { action: layer_ui::TextAction::CancelReading }))],
                 consumed: true, needs_rebuild: true, a11y_changed: true, ..Default::default()
             });
         }
         if self.editing_title_bar() {
             return Some(UiEventOutcome {
-                ops: vec![AppOutputOp::Action(SessionCommand::Ui(layer_ui::HeaderAction::Cancel.action()))],
+                ops: vec![AppOutputOp::Action(SessionCommand::ui(layer_ui::HeaderAction::Cancel.action()))],
                 consumed: true, needs_rebuild: true, a11y_changed: true, ..Default::default()
             });
         }
@@ -2789,7 +2999,7 @@ impl WorkspaceHost {
             }
             if let Some(id) = self.state.gallery_rename_id {
                 return Some(UiEventOutcome {
-                    ops: vec![AppOutputOp::Action(SessionCommand::Ui(UiAction::Gallery {
+                    ops: vec![AppOutputOp::Action(SessionCommand::ui(UiAction::Gallery {
                         action: layer_ui::gallery::GalleryAction::CancelRename { id },
                     }))],
                     consumed: true, needs_rebuild: true, a11y_changed: true, ..Default::default()
@@ -2817,13 +3027,13 @@ impl WorkspaceHost {
             } else if let Some(snap) = self.state.snapshot.as_deref() {
                 if snap.gallery.select_mode {
                     return Some(UiEventOutcome {
-                        ops: vec![AppOutputOp::Action(SessionCommand::Ui(UiAction::Gallery { action: layer_ui::gallery::GalleryAction::ToggleSelectMode }))],
+                        ops: vec![AppOutputOp::Action(SessionCommand::ui(UiAction::Gallery { action: layer_ui::gallery::GalleryAction::ToggleSelectMode }))],
                         consumed: true, needs_rebuild: true, a11y_changed: true, ..Default::default()
                     });
                 }
                 if !matches!(snap.gallery.route, layer_ui::gallery::GalleryRoute::Root) {
                     return Some(UiEventOutcome {
-                        ops: vec![AppOutputOp::Action(SessionCommand::Ui(UiAction::Gallery { action: layer_ui::gallery::GalleryAction::LeaveStack }))],
+                        ops: vec![AppOutputOp::Action(SessionCommand::ui(UiAction::Gallery { action: layer_ui::gallery::GalleryAction::LeaveStack }))],
                         consumed: true, needs_rebuild: true, a11y_changed: true, ..Default::default()
                     });
                 }
@@ -2834,7 +3044,7 @@ impl WorkspaceHost {
             if self.phone_layout().is_some() {
                 if snap.layout.phone.menu && snap.layout.phone.menu_navigation.parent().is_some() {
                     return Some(UiEventOutcome {
-                        ops: vec![AppOutputOp::Action(SessionCommand::Ui(UiAction::Phone {
+                        ops: vec![AppOutputOp::Action(SessionCommand::ui(UiAction::Phone {
                             action: layer_ui::PhoneAction::MenuBack { route: snap.layout.phone.menu_navigation.current(), menu: None },
                         }))],
                         consumed: true, needs_rebuild: true, a11y_changed: true, ..Default::default()
@@ -2842,7 +3052,7 @@ impl WorkspaceHost {
                 }
                 if crate::phone::active_sheet_in(snap).is_some() {
                     return Some(UiEventOutcome {
-                        ops: vec![AppOutputOp::Action(SessionCommand::Ui(UiAction::Phone {
+                        ops: vec![AppOutputOp::Action(SessionCommand::ui(UiAction::Phone {
                             action: layer_ui::PhoneAction::DismissSheet { sheet: None },
                         }))],
                         consumed: true, needs_rebuild: true, a11y_changed: true, ..Default::default()
@@ -2850,7 +3060,7 @@ impl WorkspaceHost {
                 }
                 if snap.layout.phone.menu {
                     return Some(UiEventOutcome {
-                        ops: vec![AppOutputOp::Action(SessionCommand::Ui(UiAction::Phone {
+                        ops: vec![AppOutputOp::Action(SessionCommand::ui(UiAction::Phone {
                             action: layer_ui::PhoneAction::Menu,
                         }))],
                         consumed: true, needs_rebuild: true, a11y_changed: true, ..Default::default()
@@ -2859,13 +3069,13 @@ impl WorkspaceHost {
             }
             if snap.customization.drawer.is_some() {
                 return Some(UiEventOutcome {
-                    ops: vec![AppOutputOp::Action(SessionCommand::Ui(UiAction::Customize { action: CustomizationAction::CloseExpanded }))],
+                    ops: vec![AppOutputOp::Action(SessionCommand::ui(UiAction::Customize { action: CustomizationAction::CloseExpanded }))],
                     consumed: true, needs_rebuild: true, a11y_changed: true, ..Default::default()
                 });
             }
             if snap.customization.quick_menu.is_some() {
                 return Some(UiEventOutcome {
-                    ops: vec![AppOutputOp::Action(SessionCommand::Ui(UiAction::QuickMenu { action: layer_ui::QuickMenuAction::Close }))],
+                    ops: vec![AppOutputOp::Action(SessionCommand::ui(UiAction::QuickMenu { action: layer_ui::QuickMenuAction::Close }))],
                     consumed: true, needs_rebuild: true, a11y_changed: true, ..Default::default()
                 });
             }
@@ -2875,7 +3085,7 @@ impl WorkspaceHost {
             }
             if !is_escape && let Some(action) = self.canvas_bar_back_action() {
                 return Some(UiEventOutcome {
-                    ops: vec![AppOutputOp::Action(SessionCommand::Ui(action))],
+                    ops: vec![AppOutputOp::Action(SessionCommand::ui(action))],
                     consumed: true, needs_rebuild: true, a11y_changed: true, ..Default::default()
                 });
             }
@@ -2953,7 +3163,8 @@ impl WorkspaceHost {
             && let Some(entry) = self.components.focus().focused_entry().copied().filter(|e| e.takes_text) {
             let hit = LocalHit::probe(entry.mount, entry.part_key);
             let anchor = self.state.layout.hits.visible_rect(&self.scroll_offsets, |h| *h == hit).unwrap_or_default();
-            return self.open_text_edit_menu(entry.node, anchor, now_ns);
+            let surface = self.state.layout.hits.surface_of(&hit);
+            return self.open_text_edit_menu(entry.node, anchor, surface, now_ns);
         }
         let popup = self.popup_takes_keys().then_some(ComponentKey::Popups);
         let capture = self.components.captured_primary_owner();
@@ -2975,13 +3186,14 @@ impl WorkspaceHost {
             && let Some(entry) = self.components.focus().focused_entry().copied().filter(|e| !e.takes_text)
         {
             let layout = self.presented_input_layout();
-            let mut ctx = CapyEventCtx::with_layout(&mut self.state, layout, &self.scroll_offsets, Some(entry.node), now_ns);
             let hit = LocalHit::probe(entry.mount, entry.part_key);
+            let action_surface = layout.hits.surface_of(&hit);
+            let mut ctx = CapyEventCtx::with_layout(&mut self.state, layout, &self.scroll_offsets, Some(entry.node), now_ns);
             let update = if context_menu { ctx.show_context_hit(hit, entry.node) } else { ctx.activate_panel_hit(hit) };
             if let Some(update) = update {
                 let mut win = WindowOutcome::default();
                 self.state.apply_update(&mut self.components, update, &mut win);
-                return self.finish_outcome(win, now_ns);
+                return self.finish_outcome_from_surface(win, now_ns, action_surface);
             }
         }
         if matches!(phase, ctk::KeyPhase::Down(_))
@@ -3026,7 +3238,13 @@ impl WorkspaceHost {
         Some(self.state.scroll_view_mut(key)?.reveal::<AppIntent>(start as f32, size as f32, binding))
     }
 
-    fn open_text_edit_menu(&mut self, node: NodeId, anchor: Rect, now_ns: u64) -> UiEventOutcome {
+    fn open_text_edit_menu(
+        &mut self,
+        node: NodeId,
+        anchor: Rect,
+        surface: Option<ctk_scene::SurfaceId>,
+        now_ns: u64,
+    ) -> UiEventOutcome {
         let Some(snap) = self.state.snapshot.as_deref() else { return UiEventOutcome::default() };
         let model = layer_ui::text_edit_context_menu(snap.settings.platform, &snap.settings.localization);
         let mount = self.components.focus().entries().iter().find(|e| e.node == node).map(|e| e.mount);
@@ -3034,7 +3252,9 @@ impl WorkspaceHost {
         self.text_edit_target = Some(node);
         let mut win = WindowOutcome { consumed: true, needs_rebuild: true, a11y_changed: true, ..Default::default() };
         let source = MenuSource::Frozen(AppPopupKey::TextEdit, std::sync::Arc::new(model));
-        open_menu(&mut self.components, &mut self.state, source, anchor, now_ns, mount.map(|mount| (mount, Some(node))), &mut win);
+        if open_menu(&mut self.components, &mut self.state, source, anchor, now_ns, mount.map(|mount| (mount, Some(node))), &mut win) {
+            self.state.popup_opener_surface = surface;
+        }
         self.finish_outcome(win, now_ns)
     }
 
@@ -3102,7 +3322,7 @@ impl WorkspaceHost {
             };
             let action = snap.and_then(crate::dialogs::OpenDialog::of).and_then(|dialog| dialog.paste(text));
             return action.map_or_else(UiEventOutcome::default, |action| UiEventOutcome {
-                ops: vec![AppOutputOp::Action(SessionCommand::Ui(action))], consumed: true, needs_rebuild: true, ..Default::default()
+                ops: vec![AppOutputOp::Action(SessionCommand::ui(action))], consumed: true, needs_rebuild: true, ..Default::default()
             });
         }
         if node == a11y::reading_input_node_id() {
@@ -3213,13 +3433,18 @@ impl WorkspaceHost {
         let presented = self.inputs.presented().is_some();
         let layout = self.presented_input_layout();
         let popup_owner = a11y::popups::POPUP_A11Y_IDS.contains_node(&self.state.popups, req.target_node).then_some(ComponentKey::Popups);
+        let action_surface = if popup_owner.is_some() {
+            self.state.popup_opener_surface
+        } else {
+            focus_hit.and_then(|(_, hit)| layout.hits.surface_of(&hit))
+        };
         let ctx_layout = layout.clone();
         let win = dispatch_accessibility_action(
             &mut self.components, &mut self.state, &req, presented.then(|| layout.semantics.as_deref()).flatten(), popup_owner, &self.scroll_offsets,
             |s, offsets| CapyEventCtx { focus_hit, ..CapyEventCtx::with_layout(s, ctx_layout, offsets, focused, now_ns) },
         );
         self.record_popup_rename_invoker(opener_mount, &win);
-        self.finish_outcome(win, now_ns)
+        self.finish_outcome_from_surface(win, now_ns, action_surface)
     }
     pub fn scroll_event_for_scene(&mut self, scroll: ScrollInput, scene_seq: u64, captured: Option<&[ctk::PresentedScroll]>) -> UiEventOutcome {
         self.scroll_event_for_sample(scroll, (scene_seq, captured, None))
@@ -3435,6 +3660,9 @@ impl WorkspaceHost {
         let opened = open_menu(
             &mut self.components, &mut self.state, menu, pending.anchor, now_ns, Some((pending.mount, pending.opener)), &mut out,
         );
+        if opened {
+            self.state.popup_opener_surface = pending.surface;
+        }
         opened || changed
     }
     pub fn dispatch_pointer(&mut self, event: PointerEvent) -> UiEventOutcome {
@@ -3449,6 +3677,14 @@ impl WorkspaceHost {
         scene_seq: u64,
         captured: Option<&[ctk::PresentedScroll]>,
         captured_transforms: Option<&[(ctk_scene::TransformId, [f32; 2])]>,
+    ) -> UiEventOutcome {
+        self.dispatch_pointer_routed(event, (scene_seq, captured, captured_transforms), ctk_scene::PopupPressState::NONE)
+    }
+    pub fn dispatch_pointer_routed(
+        &mut self,
+        event: PointerEvent,
+        (scene_seq, captured, captured_transforms): PresentedScene<'_>,
+        popup_state: ctk_scene::PopupPressState,
     ) -> UiEventOutcome {
         let lane = ctk::ContactLane::of(event.source);
         let down = event.phase == PointerPhase::Down;
@@ -3476,6 +3712,7 @@ impl WorkspaceHost {
                 let node = self.components.focused_node();
                 ctk::cancel_active_capture(&mut self.components, &mut self.state, event.now_ns, &mut win, |s| CapyEventCtx::new(s, &[], node, event.now_ns));
                 self.inputs.release();
+                self.active_contacts.clear();
                 self.snapped_pointer_capture = false;
                 return merge_snapped_outcome(snapped, self.finish_outcome(win, event.now_ns));
             }
@@ -3487,7 +3724,7 @@ impl WorkspaceHost {
             }
             ctk::EdgeBackStep::Ignored | ctk::EdgeBackStep::Tracking => {}
         }
-        let (event_pos, event_viewport) = (event.pos, event.viewport);
+        let event_viewport = event.viewport;
         let had_capture = self.components.has_lane_capture(lane);
         let mut use_current_layout = snapped.is_some() || reversed_press;
         let geometry_seq = if use_current_layout || (!down && self.snapped_pointer_capture) {
@@ -3525,24 +3762,46 @@ impl WorkspaceHost {
         } else { self.inputs.captured_for(lane).cloned() };
         let ctx_layout = layout.clone();
         let (now_ns, focused) = (event.now_ns, self.components.focused_node());
-        let keep_quick_menu = down
-            && !background_touch
-            && event_source.is_primary()
-            && self.is_outside_quick_menu_drag_source(&layout, event_pos);
-        let contact = (down && !background_touch)
-            .then(|| self.chrome_contact(&layout, event_pos, event_viewport, keep_quick_menu))
-            .flatten();
-        let event = if keep_quick_menu { event.with_click_dismiss() } else { event };
-        let mut win = dispatch_pointer_event(
-            &mut self.components, &layout.hits, &mut self.state, &self.scroll_offsets, event,
-            |_, state, ev, hit, out| {
-                if ev.phase == PointerPhase::Down && let Some((routed, _)) = hit
-                    && matches!(layout.parts.panel(routed.target), Some((_, PanelPart::ToolbarTile { .. })))
-                    && state.panels.dismiss_toolbar_preview(routed.target.mount) {
-                    out.needs_rebuild = true;
+        let (press, action_surface) = if down {
+            self.active_contacts.retain(|(s, _)| *s != event_source);
+            let press = layout.hits.resolve_press(event.pos, &self.scroll_offsets, Some(event.source));
+            if self.stale_popup_surface(press.surface()) {
+                self.active_contacts.push((event_source, ActiveContact::Rejected));
+                return merge_snapped_outcome(snapped, UiEventOutcome { consumed: true, ..Default::default() });
+            }
+            let surface = press.surface();
+            self.active_contacts.push((event_source, ActiveContact::Accepted(surface)));
+            (press, surface)
+        } else {
+            let entry = self.active_contacts.iter().position(|(s, _)| *s == event_source).map(|pos| {
+                if event.phase.ends_contact() {
+                    self.active_contacts.swap_remove(pos).1
+                } else {
+                    self.active_contacts[pos].1
                 }
-                false
-            },
+            });
+            match entry {
+                Some(ActiveContact::Rejected) => {
+                    return merge_snapped_outcome(snapped, UiEventOutcome { consumed: true, ..Default::default() });
+                }
+                Some(ActiveContact::Accepted(surface)) => {
+                    (layout.hits.resolve_press(event.pos, &self.scroll_offsets, Some(event.source)), surface)
+                }
+                None => {
+                    (layout.hits.resolve_press(event.pos, &self.scroll_offsets, Some(event.source)), None)
+                }
+            }
+        };
+        let contact = (down && !background_touch)
+            .then(|| self.chrome_contact(&layout, &press, event_viewport))
+            .flatten();
+        let allow_dismiss = self.allows_surface_dismiss(&layout, &press);
+        let mut win = dispatch_pointer_event(
+            &mut self.components,
+            press.with_surfaces(&layout.surfaces, allow_dismiss).with_popup_state(popup_state),
+            &mut self.state,
+            event,
+            |_, _, _, _, _| false,
             |s, sc| CapyEventCtx::with_contact(s, ctx_layout.clone(), origin.clone(), sc, focused, now_ns),
         );
         if win.suppressed {
@@ -3554,24 +3813,21 @@ impl WorkspaceHost {
         let scrollbar_changed = if background_touch { false } else { self.state.shell.observe_input_device(event_source) };
         win.needs_rebuild |= scrollbar_changed;
         if win.has_intents() { win.needs_rebuild = true; }
-        self.begin_chrome_contact(contact.as_ref());
+        if let Some(SessionCommand::Chrome { facts, .. }) = &contact {
+            self.state.reports.popup_open = facts.popup_open;
+        }
         let was_full_dirty = self.full_rebuild_dirty;
-        let mut out = self.finish_outcome(win, now_ns);
+        let dismissed = std::mem::take(&mut win.surfaces_dismissed);
+        let mut out = self.finish_outcome_from_surface(win, now_ns, action_surface);
         if down && !background_touch && event_source.is_primary() && out.consumed && self.typing_on_canvas() && self.canvas_text.has_open_word() {
             let had_composing = self.canvas_text.is_composing();
             self.canvas_text.send(&layer_ui::TextAction::FinishMarked, self.peek_action_seq());
-            out.ops.insert(0, AppOutputOp::Action(SessionCommand::Ui(UiAction::Text {
+            out.ops.insert(0, AppOutputOp::Action(SessionCommand::ui(UiAction::Text {
                 action: layer_ui::TextAction::FinishMarked,
             })));
             out.ime_changed |= had_composing;
         }
-        if out.contact_dismissed {
-            out.ops.push(AppOutputOp::Action(SessionCommand::Ui(UiAction::QuickMenu {
-                action: layer_ui::QuickMenuAction::Close,
-            })));
-            out.consumed = true;
-            out.needs_rebuild = true;
-        }
+        self.prepend_dismissed(dismissed, now_ns, &mut out);
         if down && self.components.has_lane_capture(lane) && !had_capture {
             if use_current_layout {
                 self.snapped_pointer_capture = true;
@@ -3584,7 +3840,7 @@ impl WorkspaceHost {
             let single_owner = (!down
                 && had_capture
                 && !scrollbar_changed
-                && !out.contact_dismissed
+                && out.surfaces_dismissed.is_empty()
                 && !self.state.pending_full_redraw
                 && self.state.popups.top_menu().is_none()
                 && self.state.popups.tooltip().is_none())
@@ -3596,130 +3852,65 @@ impl WorkspaceHost {
                 self.repaint = Some(scene::RepaintScope::Owner(owner));
             }
         }
-        self.prepend_chrome_contact(contact, &mut out);
-        merge_snapped_outcome(snapped, out)
-    }
-
-    fn begin_chrome_contact(&mut self, contact: Option<&SessionCommand>) {
-        if let Some(SessionCommand::Chrome { facts, .. }) = contact {
-            self.state.reports.popup_open = facts.popup_open;
-        }
-    }
-
-    fn prepend_chrome_contact(&self, contact: Option<SessionCommand>, out: &mut UiEventOutcome) {
-        if let Some(mut contact) = contact {
-            if let SessionCommand::Chrome { facts, .. } = &mut contact {
-                facts.opens_popup = !facts.popup_open && self.popup_open();
-            }
+        if let Some(contact) = contact {
             out.ops.insert(0, AppOutputOp::Action(contact));
         }
+        merge_snapped_outcome(snapped, out)
     }
 
     fn editing_title_bar(&self) -> bool {
         self.state.snapshot.as_deref().is_some_and(|s| s.customization.header_editing)
     }
     pub(crate) fn popup_open(&self) -> bool {
-        self.state.popups.top_menu().is_some() || self.state.workspace.zoom.is_open()
-            || self.state.panels.has_blocking_popover(self.state.snapshot.as_deref())
+        self.live_surfaces().iter().any(|entry| entry.preset.shields_below())
     }
 
-    fn is_outside_quick_menu_drag_source(&self, layout: &LayoutTree, position: [f32; 2]) -> bool {
-        let Some(snap) = self.state.snapshot.as_deref() else { return false };
-        if snap.customization.quick_menu.is_none() {
-            return false;
-        }
-        if let Some(b) = layout.quick_menu_bounds()
-            && layer_ui::ResizeEdge::outer_bounds(b).contains(position[0], position[1])
-        {
-            return false;
-        }
-        if let Some(child) = snap.customization.drawer.as_ref()
-            && let Some(shown) = layout.drawers.iter().find(|d| d.anchor == child.anchor)
-        {
-            let (b, c) = shown.outline();
-            if b.contains(position[0], position[1]) || c.is_some_and(|b| b.contains(position[0], position[1])) {
-                return false;
-            }
-        }
-        let Some((hit, _)) = layout.hits.routed_hit_scrolled(position, &self.scroll_offsets) else {
-            return false;
-        };
-        if !self.components.target_is_live(&hit.target) {
-            return false;
-        }
-        if let Some(part) = layout.parts.workspace(hit.target) {
-            return matches!(
-                part,
-                crate::workspace::WorkspacePart::PanelTab { .. }
-                    | crate::workspace::WorkspacePart::CollapsedColumnIcon { .. }
-                    | crate::workspace::WorkspacePart::GroupGrip { .. }
-                    | crate::workspace::WorkspacePart::TabStripDrag { .. }
-            );
-        }
-        if let Some(part) = layout.parts.header(hit.target) {
-            return !snap.customization.header_editing
-                && matches!(
-                    part,
-                    crate::header::HeaderPart::Item { item: layer_ui::HeaderItem::Tool { control }, .. }
-                        if layer_ui::BubbleSource::for_control(control).is_some()
-                );
-        }
-        if let Some(part) = layout.parts.bubble(hit.target) {
-            return matches!(
-                part,
-                crate::bubbles::BubblePart::Face { .. }
-                    | crate::bubbles::BubblePart::HistoryHalf { .. }
-                    | crate::bubbles::BubblePart::Wheel { .. }
-            );
-        }
-        if let Some(part) = layout.parts.phone(hit.target) {
-            return matches!(part, layer_ui_kit::components::header::phone::PhonePart::Tile(id)
-                if snap.phone_bar.as_deref().is_some_and(|bar| bar.tiles.iter().any(|t| t.id == id && matches!(t.kind, layer_ui::PhoneTileKind::Control(_)))));
-        }
-        if let Some(part) = layout.parts.form_part(hit.target) {
-            return matches!(
-                part.item,
-                crate::dialogs::DialogItem::Brush(crate::brush_settings::BrushItem::Library(crate::brush_library::LibraryItem::Brush(_)))
-            );
-        }
-        layout.parts.with_panel(hit.target, |panel, part| {
-            !matches!(panel, Panel::QuickMenuToolbar(_))
-                && matches!(
-                    part,
-                    PanelPart::ToolbarTile { control, .. } if control.slider().is_none()
-                )
-                || matches!(part, PanelPart::TileGrip { .. } | PanelPart::ToolChoice { .. })
-        }) == Some(true)
+    fn allows_surface_dismiss(
+        &self,
+        layout: &LayoutTree,
+        press: &ctk::ResolvedPress<'_, LocalHit, ComponentKey>,
+    ) -> bool {
+        let is_notice = press.hit().is_some_and(|(h, _)| {
+            layout.parts.with_overlay(h.target, |part| {
+                matches!(part, crate::overlays::OverlayPart::NoticeAction { .. })
+            }) == Some(true)
+        });
+        !is_notice
+            && !layout
+                .snapshot
+                .as_deref()
+                .or(self.state.snapshot.as_deref())
+                .is_some_and(|snap| self.state.front_modal_open(snap))
     }
 
-    fn chrome_contact(&self, layout: &LayoutTree, position: [f32; 2], viewport: [f32; 2], keep_quick_menu: bool) -> Option<SessionCommand> {
-        let (hit, _) = layout.hits.routed_hit_scrolled(position, &self.scroll_offsets)?;
+    fn live_chrome_hit<'a>(
+        &self,
+        layout: &LayoutTree,
+        press: &'a ctk::ResolvedPress<'a, LocalHit, ComponentKey>,
+    ) -> Option<&'a RoutedHit<LocalHit, ComponentKey>> {
+        let (hit, _) = press.hit()?;
         if !self.components.target_is_live(&hit.target) {
             return None;
         }
         if layout.parts.with_overlay(hit.target, |part| matches!(part, crate::overlays::OverlayPart::NoticeAction { .. })) == Some(true) {
             return None;
         }
-        let contact_tab = layout.hits.hit_path(position, &self.scroll_offsets).find_map(|(hit, _)| match layout.parts.workspace(hit.target)? {
-            crate::workspace::WorkspacePart::PanelTab { panel, .. } => Some(panel), _ => None,
-        });
-        self.chrome_event(layout, layer_ui::ChromeEvent::Contact { position }, contact_tab, viewport, keep_quick_menu)
+        Some(hit)
     }
 
-    fn chrome_event(&self, layout: &LayoutTree, event: layer_ui::ChromeEvent, contact_tab: Option<Panel>, viewport: [f32; 2], keep_quick_menu: bool) -> Option<SessionCommand> {
-        self.chrome_change(layout, event, contact_tab, viewport, keep_quick_menu).map(|(event, facts, viewport)| SessionCommand::Chrome { event, facts, viewport })
+    fn chrome_contact(
+        &self,
+        layout: &LayoutTree,
+        press: &ctk::ResolvedPress<'_, LocalHit, ComponentKey>,
+        viewport: [f32; 2],
+    ) -> Option<SessionCommand> {
+        self.live_chrome_hit(layout, press)?;
+        self.chrome_change(layout, layer_ui::ChromeEvent::Contact, viewport)
+            .map(|(event, facts, viewport)| SessionCommand::Chrome { event, facts, viewport })
     }
 
-    fn chrome_change(&self, layout: &LayoutTree, event: layer_ui::ChromeEvent, contact_tab: Option<Panel>, viewport: [f32; 2], keep_quick_menu: bool) -> Option<ChromeChange> {
-        let snapshot = self.state.snapshot.as_deref().filter(|snap| !self.state.workspace_close_recovery_open && snap.command_search.is_none()
-            && pending_close_confirm(&snap.host.requests).is_none() && !crate::overlays::modal_open(snap))?;
-        let drawer = snapshot
-            .customization
-            .drawer
-            .as_ref()
-            .and_then(|open| layout.drawers.iter().find(|shown| shown.anchor == open.anchor))
-            .map(crate::drawers::PresentedDrawer::outline)
-            .or_else(|| crate::phone::sheet_outline(layout));
+    fn chrome_change(&self, layout: &LayoutTree, event: layer_ui::ChromeEvent, viewport: [f32; 2]) -> Option<ChromeChange> {
+        let snapshot = self.state.snapshot.as_deref().filter(|snap| !self.state.front_modal_open(snap))?;
         let (quick_menu, quick_menu_tabs) = match snapshot.customization.quick_menu.as_ref() {
             Some(open) => {
                 let bounds = layout
@@ -3739,13 +3930,8 @@ impl WorkspaceHost {
         let settings_bar_popover = layout.settings_bar_popover.map(layer_ui_kit::rect_to_bounds);
         let facts = layer_ui::ChromeFacts {
             popup_open: self.popup_open(),
-            content_drawer: drawer.map(|(bounds, _)| bounds),
-            drawer_connection: drawer.and_then(|(_, connection)| connection),
             quick_menu,
             quick_menu_tabs,
-            keep_quick_menu,
-            expanded_panel: layout.expansion.as_ref().map(|(expansion, _)| *expansion),
-            contact_tab,
             settings_bar_popover,
             ..Default::default()
         };
@@ -3770,7 +3956,7 @@ impl WorkspaceHost {
         {
             return None;
         }
-        let change = self.chrome_change(&self.state.layout, layer_ui::ChromeEvent::Refresh, None, self.state.layout.viewport, false)?;
+        let change = self.chrome_change(&self.state.layout, layer_ui::ChromeEvent::Refresh, self.state.layout.viewport)?;
         self.state.reports.popup_open = popup_open;
         self.state.reports.quick_menu_geometry = quick_menu_geometry;
         self.state.reports.settings_bar_popover = settings_bar_popover;
@@ -3778,19 +3964,40 @@ impl WorkspaceHost {
     }
 
     fn finish_outcome(&mut self, win: WindowOutcome<AppIntent>, now_ns: u64) -> UiEventOutcome {
-        let mut out = self.settle_outcome(win, now_ns);
+        self.finish_outcome_from_surface(win, now_ns, None)
+    }
+
+    fn finish_outcome_from_surface(&mut self, win: WindowOutcome<AppIntent>, now_ns: u64, surface: Option<ctk_scene::SurfaceId>) -> UiEventOutcome {
+        self.finish_outcomes([(surface, win)], now_ns)
+    }
+
+    fn finish_outcomes(
+        &mut self,
+        items: impl IntoIterator<Item = (Option<ctk_scene::SurfaceId>, WindowOutcome<AppIntent>)>,
+        now_ns: u64,
+    ) -> UiEventOutcome {
+        let mut out = self.settle_outcomes(items, now_ns);
         if let Some((event, facts, viewport)) = self.changed_session_facts() {
             out.ops.push(AppOutputOp::Action(SessionCommand::Chrome { event, facts, viewport }));
         }
         out
     }
 
-    fn settle_outcome(&mut self, mut win: WindowOutcome<AppIntent>, now_ns: u64) -> UiEventOutcome {
-        win.needs_rebuild |= self.state.shell.sync_scroll_hover(&self.state.layout.scroll_bindings, now_ns);
+    fn settle_outcome(&mut self, win: WindowOutcome<AppIntent>, now_ns: u64, surface: Option<ctk_scene::SurfaceId>) -> UiEventOutcome {
+        self.settle_outcomes([(surface, win)], now_ns)
+    }
+
+    fn settle_outcomes(
+        &mut self,
+        items: impl IntoIterator<Item = (Option<ctk_scene::SurfaceId>, WindowOutcome<AppIntent>)>,
+        now_ns: u64,
+    ) -> UiEventOutcome {
+        let mut head = WindowOutcome::default();
+        head.needs_rebuild |= self.state.shell.sync_scroll_hover(&self.state.layout.scroll_bindings, now_ns);
         let reduced = self.state.motion.reduced_motion();
         if let Some(h) = self.state.phone.menu_swipe_handoff() { crate::scene::handoff_phone_menu_swipe(&mut self.components, Some(h)); }
-        win.needs_rebuild |= self.state.phone.sync_slider_keyboard_focus(self.components.focused_node(), now_ns, reduced);
-        self.reconcile_closed_menu(&mut win);
+        head.needs_rebuild |= self.state.phone.sync_slider_keyboard_focus(self.components.focused_node(), now_ns, reduced);
+        self.reconcile_closed_menu(&mut head);
         for lane in ctk::ContactLane::ALL {
             if !self.components.has_lane_capture(lane) {
                 self.inputs.release_lane(lane);
@@ -3799,8 +4006,14 @@ impl WorkspaceHost {
         if !self.components.has_capture() {
             self.snapped_pointer_capture = false;
         }
+        if self.state.popups.top_menu().is_none() {
+            self.state.popup_opener_surface = None;
+        }
         let mut out = UiEventOutcome::default();
-        self.merge_outcome(win, now_ns, &mut out);
+        for (surface, win) in items {
+            self.merge_outcome(win, now_ns, surface, &mut out);
+        }
+        self.merge_outcome(head, now_ns, None, &mut out);
         sync_phone_timers(&mut self.components, &self.state);
         if out.ime_changed {
             let text_active = self.text_input_active();
@@ -3817,12 +4030,13 @@ impl WorkspaceHost {
     }
 
     fn ack_floor(&self, out: &UiEventOutcome) -> u64 {
-        let prior = out.ops.iter().filter(|op| matches!(op, AppOutputOp::Action(SessionCommand::Ui(_) | SessionCommand::Proof(_)))).count() as u64;
+        let prior = out.ops.iter().filter(|op| matches!(op, AppOutputOp::Action(SessionCommand::Ui { .. } | SessionCommand::Proof(_)))).count() as u64;
         self.peek_action_seq() + prior
     }
 
-    fn merge_outcome(&mut self, win: WindowOutcome<AppIntent>, now_ns: u64, out: &mut UiEventOutcome) {
-        let ui = |a| AppOutputOp::Action(SessionCommand::Ui(a));
+    fn merge_outcome(&mut self, win: WindowOutcome<AppIntent>, now_ns: u64, surface: Option<ctk_scene::SurfaceId>, out: &mut UiEventOutcome) {
+        let session_surface = surface.filter(|id| id.owner == ctk_scene::SurfaceOwner::Session);
+        let ui = |action| AppOutputOp::Action(SessionCommand::Ui { action, surface: session_surface });
         out.merge_changes(&win);
         for op in win.ops {
             match op {
@@ -3830,42 +4044,42 @@ impl WorkspaceHost {
                 UpdateOp::WindowCommand(c) => out.ops.push(AppOutputOp::WindowCommand(c)),
                 UpdateOp::Focus(_) | UpdateOp::Blur(_) | UpdateOp::InitialTextFocus(_) => {}
                 UpdateOp::Intent(intent) => match intent {
-                    AppIntent::Session(crate::SessionCommand::Ui(UiAction::Phone { action: layer_ui::PhoneAction::Drawing { id, close } })) =>
+                    AppIntent::Session(crate::SessionCommand::Ui { action: UiAction::Phone { action: layer_ui::PhoneAction::Drawing { id, close } }, .. }) =>
                         out.ops.push(AppOutputOp::Action(if close { SessionCommand::CloseDrawingTab(id.to_string()) } else { SessionCommand::SelectDrawingTab(id.to_string()) })),
-                    AppIntent::Session(crate::SessionCommand::Ui(UiAction::DrawingTabOrder { redo })) =>
+                    AppIntent::Session(crate::SessionCommand::Ui { action: UiAction::DrawingTabOrder { redo }, .. }) =>
                         out.ops.push(AppOutputOp::Action(SessionCommand::DrawingTabOrderHistory { redo })),
-                    AppIntent::Session(crate::SessionCommand::Ui(a @ UiAction::Notice { id, .. })) => {
+                    AppIntent::Session(crate::SessionCommand::Ui { action: a @ UiAction::Notice { id, .. }, .. }) => {
                         self.components.schedule(notice_timer(Some(id)), None);
                         out.ops.push(ui(a));
                     }
-                    AppIntent::Session(crate::SessionCommand::Ui(a @ UiAction::PaletteCommand { request, command: layer_ui::PaletteCommand::RenameColor { id } })) => {
+                    AppIntent::Session(crate::SessionCommand::Ui { action: a @ UiAction::PaletteCommand { request, command: layer_ui::PaletteCommand::RenameColor { id } }, .. }) => {
                         if self.state.panels.arm_palette_name(request, id, self.ack_floor(out)) {
                             out.ops.push(ui(a));
                         }
                     }
-                    AppIntent::Session(SessionCommand::Ui(UiAction::TextEdit { action })) => {
+                    AppIntent::Session(SessionCommand::Ui { action: UiAction::TextEdit { action }, .. }) => {
                         let edited = self.run_text_edit(action, now_ns);
                         out.merge_changes(&edited);
                         out.ops.extend(edited.ops);
                     }
-                    AppIntent::Session(SessionCommand::Ui(UiAction::BrushSettings {
+                    AppIntent::Session(SessionCommand::Ui { action: UiAction::BrushSettings {
                         action: layer_ui::BrushSettingsAction::OpenPenDynamics { setting },
-                    })) => {
+                    }, .. }) => {
                         if crate::brush_settings::open_pen_dynamics(&mut self.state, &setting) {
                             out.needs_rebuild = true;
                             out.a11y_changed = true;
                         }
                     }
-                    AppIntent::Session(crate::SessionCommand::Ui(a))
+                    AppIntent::Session(crate::SessionCommand::Ui { action: a, .. })
                         if matches!(a.unscoped(), UiAction::Layer { action: LayerAction::BeginRename { .. } | LayerAction::Rename { .. } | LayerAction::CancelRename }) =>
                     {
                         let target = if let UiAction::Layer { action: LayerAction::BeginRename { id } } = a.unscoped() { Some(*id) } else { None };
                         self.state.panels.arm_layer_rename(target, self.ack_floor(out));
                         out.ops.push(ui(a));
                     }
-                    AppIntent::Session(SessionCommand::Ui(UiAction::Gallery {
+                    AppIntent::Session(SessionCommand::Ui { action: UiAction::Gallery {
                         action: action @ (layer_ui::gallery::GalleryAction::OpenDrawing { .. } | layer_ui::gallery::GalleryAction::ConfirmImportFile { .. }),
-                    })) => {
+                    }, .. }) => {
                         let ack_floor = self.ack_floor(out);
                         if let layer_ui::gallery::GalleryAction::OpenDrawing { target } | layer_ui::gallery::GalleryAction::ConfirmImportFile { target, .. } = &action {
                             let press_scale = self.state.snapshot.as_deref().and_then(|s| s.gallery.key_for(target).map(|k| {
@@ -3894,23 +4108,24 @@ impl WorkspaceHost {
                             }
                         }
                     }
-                    AppIntent::Session(crate::SessionCommand::Ui(UiAction::Control {
+                    AppIntent::Session(crate::SessionCommand::Ui { action: UiAction::Control {
                         input: layer_ui::ControlInput::OpenEditor { source },
-                    })) => {
+                    }, .. }) => {
                         if let Some((context, group)) = self.state.snapshot.as_deref().and_then(|s| s.controls.open_bar_editor(source))
                             && self.state.panels.open_command_bar_editor(context, group)
                         {
                             out.needs_rebuild = true;
                         }
                     }
-                    AppIntent::Session(SessionCommand::Ui(
-                        UiAction::Gallery { action: layer_ui::gallery::GalleryAction::OpenScreen },
-                    )) if self.state.snapshot.as_deref().is_some_and(|s| s.layout.gallery_available) => {
+                    AppIntent::Session(SessionCommand::Ui {
+                        action: UiAction::Gallery { action: layer_ui::gallery::GalleryAction::OpenScreen },
+                        ..
+                    }) if self.state.snapshot.as_deref().is_some_and(|s| s.layout.gallery_available) => {
                         let ret = self.return_to_gallery_step(BackGesture::Committed, now_ns, self.ack_floor(out));
                         out.merge_changes(&ret);
                         out.ops.extend(ret.ops);
                     }
-                    AppIntent::Session(SessionCommand::Ui(action)) if matches!(action, UiAction::Invoke { .. }) => {
+                    AppIntent::Session(SessionCommand::Ui { action, .. }) if matches!(action, UiAction::Invoke { .. }) => {
                         if let Some(edited) = self.try_dispatch_text_edit_command(&action, now_ns) {
                             out.merge_changes(&edited);
                             out.ops.extend(edited.ops);
@@ -3918,8 +4133,11 @@ impl WorkspaceHost {
                             out.ops.push(ui(action));
                         }
                     }
-                    AppIntent::Session(command) => {
+                    AppIntent::Session(mut command) => {
                         if matches!(command, SessionCommand::CancelRequest(_)) { self.state.job_notice.settle(); }
+                        if let SessionCommand::Ui { surface: target, .. } = &mut command && target.is_none() {
+                            *target = session_surface;
+                        }
                         out.ops.push(AppOutputOp::Action(command));
                     }
                     AppIntent::Copy { text, target } => {
@@ -3952,7 +4170,8 @@ impl WorkspaceHost {
                     AppIntent::OpenMenu { source, anchor, opener } => {
                         let mut nested = WindowOutcome::default();
                         if self.open_menu_preserving_text_focus(source, anchor, now_ns, opener, &mut nested) {
-                            self.merge_outcome(nested, now_ns, out);
+                            self.state.popup_opener_surface = surface;
+                            self.merge_outcome(nested, now_ns, surface, out);
                         }
                     }
                     AppIntent::ShowTooltip { target, content, anchor } => {
@@ -3963,7 +4182,7 @@ impl WorkspaceHost {
                         }
                     }
                     AppIntent::RequestLayerContextMenu { request, target, anchor, mount, opener, overflow, button } => {
-                        self.pending_layer_context = Some(PendingLayerContext { request, target, anchor, mount, opener, overflow, button });
+                        self.pending_layer_context = Some(PendingLayerContext { request, target, anchor, mount, opener, overflow, button, surface });
                         out.ops.push(ui(UiAction::LayerContextMenu { request, target }));
                     }
                     AppIntent::MenuSwipeBack => {
@@ -4012,7 +4231,7 @@ impl WorkspaceHost {
         if hovered && self.components.hovered().is_none() && let Some(presented) = self.presented_layout() {
             let (pos, source, modifiers) = self.state.shell.retained_hover().map_or((None, None, KeyModifiers::default()), |(pos, source, modifiers)| (Some(pos), source, modifiers));
             let win = self.dispatch_hover(&presented, pos, source, modifiers, now_ns);
-            let _ = self.settle_outcome(win, now_ns);
+            let _ = self.settle_outcome(win, now_ns, None);
         }
         self.sync_canvas_cursor();
         sync_phone_timers(&mut self.components, &self.state);
@@ -4296,7 +4515,7 @@ mod edge_back_tests {
         let _ = session.input(layer_ui::UiInput::Chrome { event: ev, facts: facts.clone(), viewport: vp }).unwrap();
 
         let contact = session.input(layer_ui::UiInput::Chrome {
-            event: layer_ui::ChromeEvent::Contact { position: [720.0, 450.0] },
+            event: layer_ui::ChromeEvent::Contact,
             facts,
             viewport: vp,
         }).unwrap();

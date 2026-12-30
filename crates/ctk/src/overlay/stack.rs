@@ -1443,6 +1443,11 @@ impl<M, A> PopupStack<M, A> {
         (!self.menus.is_empty()).then_some(self.menu_surface_id)
     }
 
+    pub fn menu_surface_entry(&self, parent: Option<ctk_scene::SurfaceId>) -> Option<ctk_scene::SurfaceEntry> {
+        let id = ctk_scene::SurfaceId::menu(self.menu_generation()?);
+        Some(ctk_scene::SurfaceEntry { id, parent, preset: ctk_scene::SurfacePreset::POPUP_MENU, steered_by: ctk_scene::SteerKeys::EMPTY })
+    }
+
     pub fn menu_matches(&self, generation: u64, rows_id: Option<u64>, pos: Option<[f32; 2]>) -> bool {
         if self.menu_generation() != Some(generation) { return false; }
         let Some(rows_id) = rows_id else { return true };
@@ -1816,6 +1821,9 @@ impl<M, A> PopupStack<M, A> {
         self.paint_menus_in_window(&mut assembly.splice_target(), vp, scale, class, theme, ((), ()))?;
         let (mut scene, _) = assembly.finalize(vp, 0, true, 0, &mut crate::PodDamageTracker::default(), &mut crate::CompositorMotionState::default());
         scene.hit_regions.4 = self.presented_menu();
+        if let Some(entry) = self.menu_surface_entry(None) {
+            scene.hit_regions = scene.hit_regions.with_surfaces(Arc::from([entry]), 0.0);
+        }
         Some(scene)
     }
 }

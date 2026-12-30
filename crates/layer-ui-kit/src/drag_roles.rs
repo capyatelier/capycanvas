@@ -203,11 +203,11 @@ mod tests {
             let mut msgs = Vec::new();
             let mut send = |phase, pos, t| {
                 let ev = PointerEvent::from_source(source, phase, pos, vp, t);
+                let press = assembly.hits.resolve_press(ev.pos, &[], Some(ev.source));
                 let out = dispatch_pointer_event(
                     &mut comps,
-                    &assembly.hits,
+                    press,
                     &mut state,
-                    &[],
                     ev,
                     |_, _, _, _, _| false,
                     |s, _| s.binding,

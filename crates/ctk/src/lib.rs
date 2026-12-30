@@ -35,6 +35,11 @@ pub mod update;
 pub mod widget;
 pub mod window_chrome;
 
+pub use ctk_scene::{
+    CanvasSurfacePlan, DismissPhase, PopupDecision, PopupPressState, SteerKey, SteerKeys, SteerTarget, SurfaceDecision,
+    SurfaceEntry, SurfaceId, SurfaceOwner, SurfacePreset, SurfacePress, SurfacePressTarget, decide_ordinary_surfaces,
+    decide_popups, decide_surfaces, resolve_close_ids,
+};
 pub use a11y::{FocusPriority, TreeBuilder};
 pub use contact_gestures::{
     Axis as GestureAxis, CHORD_NS, DEFAULT_DOUBLE_TAP_NS, DEFAULT_HOLD_MS, DEFAULT_SLOP,
@@ -78,11 +83,11 @@ pub use focus::{
 pub use drop::{DropHover, drop_target_at};
 pub use measure::MeasuredSurfaces;
 pub use hit::{
-    HitRegistry, HitShape, MIN_SCROLLABLE_EXTENT, OwnedHits, PresentedScroll, RoutedHit, ScrollHitOffset,
-    ScrollBindings, in_scroll_hit_range, select_scrollable_index,
+    HitRegistry, HitShape, MIN_SCROLLABLE_EXTENT, OwnedHits, PresentedScroll, PressHitKind, ResolvedPress, RoutedHit, ScrollHitOffset,
+    ScrollBindings, SurfaceShape, SurfaceSlot, in_scroll_hit_range, select_scrollable_index,
 };
 pub use host::{
-    EdgeClaim, EventOutcome, PrimaryInput, SCROLLBAR_FADE_DELAY_NS, SCROLLBAR_FADE_NS, ScrollbarReveal, WindowOutcome, WindowShell, cancel_active_capture, close_menu_popup,
+    EdgeClaim, EventOutcome, PressSurfaces, PrimaryInput, SCROLLBAR_FADE_DELAY_NS, SCROLLBAR_FADE_NS, ScrollbarReveal, TimerDispatch, WindowOutcome, WindowShell, cancel_active_capture, close_menu_popup,
     dispatch_accessibility_action, dispatch_bound_pointer_begin, dispatch_component_input, dispatch_leave, dispatch_wheel,
     dispatch_pointer_event, dispatch_secondary_click, dispatch_timers, hover_popup_group, open_menu_popup,
     popup_pointer_click, popup_touch_action, step_popup_group,
@@ -102,7 +107,7 @@ pub use style::{PageLayerMotion, PageShow, PageSlide, PageSwipeHandoff};
 pub use overlay::{
     AlertContent, AlertSpacing, AlertWidths, ChoiceIndicator, DialogAlign, DialogFooter, DialogFrame, DialogHeaderBar, DialogHeaderButton,
     DialogKey, DialogLayout, DialogMotion, DialogPage, DialogPull, DialogResponse, PageScope, PageSlideClock, PageStack, PageSwipe, Presented, StackCover, StackLook, StackTransition, DialogScrollArea, DialogSlot, DialogSurface, MenuKeyOutcome, MenuPopup, MenuTouchAction, PopupA11yIds,
-    MorphFace, MorphSample, PopupFade, PopupGroup, PopupItemLayout, PopupItemSpec, PopupPicture, PopupKind, PopupModel, PopupTrigger, TriggerPress, InlineMenu, InlineMenuKey, InlineMenuNav, Popover, PopoverBlock, PopoverMenu, PopoverSurface, PopupStack, RectMorph, HeroPose, ScreenSwitch, ScreenSwitchSample, ScreenTarget, ScrubSample,
+    MorphFace, MorphSample, PopupFade, PopupGroup, PopupItemLayout, PopupItemSpec, PopupPicture, PopupKind, PopupModel, PopupTrigger, TriggerPress, InlineMenu, InlineMenuKey, InlineMenuNav, Popover, PopoverBlock, PopoverMenu, PopoverSurface, PopupStack, RectMorph, HeroPose, ScreenSwitch, ScreenSwitchSample, ScreenTarget, ScrubSample, next_popover_id,
     SearchDialog, SearchDialogIds, SearchDialogState, SearchKeyAction, SearchResult, SearchResultsScroll, SurfaceMorph, TOOLTIP_DELAY_NS,
     ToastBanner, TooltipContent, TooltipPhase, TooltipPopup, TooltipRow, dialog_key, toast_banner_rect,
 };

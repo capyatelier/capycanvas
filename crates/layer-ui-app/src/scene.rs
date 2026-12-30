@@ -205,6 +205,15 @@ impl Component for CapyComponent {
                 .and_then(|p| p.capture.as_ref())
                 .is_some_and(layer_ui::ShortcutCapture::accepts_secondary_click)
     }
+    fn opened_popup(_ctx: &CapyEventCtx<'_>, ops: &[ctk::UpdateOp<AppIntent>]) -> bool {
+        ops.iter().any(|op| matches!(op,
+            ctk::UpdateOp::Intent(AppIntent::OpenMenu { .. })
+            | ctk::UpdateOp::Intent(AppIntent::Session(crate::SessionCommand::Ui {
+                action: layer_ui::UiAction::Control { input: layer_ui::ControlInput::OpenEditor { .. } }
+                    | layer_ui::UiAction::BrushSettings { action: layer_ui::BrushSettingsAction::OpenPenDynamics { .. } }, ..
+            }))
+        ))
+    }
     fn drag_claims(ctx: &CapyEventCtx<'_>, hit: &LocalHit) -> ctk::GestureOffers {
         use ctk::GestureOffers as G;
         use layer_ui_kit::drag_roles as R;
@@ -263,13 +272,13 @@ impl Component for CapyComponent {
                     && ctx.focused() == Some(node)
                     && ctx.state().has_active_form_editor(node)
                 {
-                    return L { gestures: R::text_selection(ev.source), tap: Some(T::TEXT) };
+                    return L { gestures: R::text_selection(ev.source), tap: Some(T::TEXT), drag_keeps: None };
                 }
                 if part.target == FormTarget::Field && ctx.state().form_is_scrub(&part.item) {
                     return R::readout(ev.source, false).into();
                 }
                 if part.target == FormTarget::Field {
-                    return L { gestures: Some(G::TAP_YIELDING_DRAGS), tap: Some(T::TEXT) };
+                    return L { gestures: Some(G::TAP_YIELDING_DRAGS), tap: Some(T::TEXT), drag_keeps: None };
                 }
                 if part.target == FormTarget::Label
                     && let crate::dialogs::DialogItem::Brush(brush_item) = part.item
@@ -278,19 +287,21 @@ impl Component for CapyComponent {
                     return L {
                         gestures: Some(G::TAP_YIELDING_DRAGS),
                         tap: Some(T::CONTROL.keyed(ctk::hash_key(("brush-label", preset, brush_item)))),
+                        drag_keeps: None,
                     };
                 }
                 if part.target == FormTarget::Surface && part.item == crate::dialogs::DialogItem::ColorWheel {
                     let active = layout.snapshot.as_deref()
                         .and_then(crate::dialogs::OpenDialog::of)
                         .is_some_and(|dialog| dialog.owns_surface_point(part.item, rect, ev.pos));
-                    return L { gestures: Some(if active { G::direct_surface() } else { G::NONE }), tap: None };
+                    return L { gestures: Some(if active { G::direct_surface() } else { G::NONE }), tap: None, drag_keeps: None };
                 }
             }
             if let Some(offers) = layout.parts.with_overlay(*hit, |part| match part {
                 crate::overlays::OverlayPart::CommandSearchInput => L {
                     gestures: part.gesture_offers(ev.source),
                     tap: Some(T::TEXT),
+                    drag_keeps: None,
                 },
                 crate::overlays::OverlayPart::Form(layer_ui_kit::components::form::FormPart {
                     item: crate::dialogs::DialogItem::Brush(curve @ (crate::brush_settings::BrushItem::Curve(_) | crate::brush_settings::BrushItem::PartCurve(_))),
@@ -302,6 +313,7 @@ impl Component for CapyComponent {
                             .within(layer_ui::CURVE_PICK_RADIUS_FINGER, layer_ui::CURVE_PICK_RADIUS_PRECISE)
                             .keyed(ctk::hash_key(("brush-curve", *curve, preset, epoch)))
                     }),
+                    drag_keeps: None,
                 },
                 crate::overlays::OverlayPart::Form(layer_ui_kit::components::form::FormPart {
                     item: crate::dialogs::DialogItem::Calibration(crate::calibration::CalibrationItem::Curve),
@@ -313,6 +325,7 @@ impl Component for CapyComponent {
                             .within(layer_ui::CURVE_PICK_RADIUS_FINGER, layer_ui::CURVE_PICK_RADIUS_PRECISE)
                             .keyed(ctk::hash_key(("cal-curve", tilt, id, epoch)))
                     }),
+                    drag_keeps: None,
                 },
                 _ => part.gesture_offers(ev.source).into(),
             }) {
@@ -322,9 +335,14 @@ impl Component for CapyComponent {
                 let editing = ctx.state().snapshot.as_ref().is_some_and(|s| s.customization.header_editing);
                 return match part {
                     header::HeaderPart::DragRegion { .. } => L::tap(T::TITLE),
-                    header::HeaderPart::Item { id, .. } if !editing => {
+                    header::HeaderPart::Item { id, item } if !editing => {
                         let has_dc = ctx.snapshot().is_some_and(|s| s.header_items.iter().any(|item| item.id == id && item.double_click.is_some()));
-                        if has_dc { L::tap(T::CONTROL) } else { L::NONE }
+                        let drag_keeps = matches!(
+                            item,
+                            layer_ui::HeaderItem::Tool { control } if layer_ui::BubbleSource::for_control(control).is_some()
+                        )
+                        .then_some(layer_ui::steer_quick_menu_drag());
+                        L { gestures: None, tap: has_dc.then_some(T::CONTROL), drag_keeps }
                     }
                     header::HeaderPart::Item { .. } | header::HeaderPart::EditorChip(_) if editing => ctk::Pickup::Immediate.offers().into(),
                     _ => L::NONE,
@@ -332,13 +350,24 @@ impl Component for CapyComponent {
             }
             if let Some(part) = layout.parts.workspace(*hit) {
                 let ws_id = ctx.snapshot().and_then(|s| s.layout.workspace_id.as_deref());
+                let qm_drag = Some(layer_ui::steer_quick_menu_drag());
                 return match part {
-                    W::GroupGrip { group, .. } | W::TabStripDrag { group } => L::tap(T::CONTROL.keyed(ctk::hash_key(("ws-group", ws_id, group)))),
+                    W::GroupGrip { group, .. } | W::TabStripDrag { group } => L {
+                        gestures: None,
+                        tap: Some(T::CONTROL.keyed(ctk::hash_key(("ws-group", ws_id, group)))),
+                        drag_keeps: qm_drag,
+                    },
+                    W::PanelTab { .. } => L { gestures: None, tap: None, drag_keeps: qm_drag },
                     W::CollapsedColumnGrip { column, .. } => L::tap(T::CONTROL.keyed(ctk::hash_key(("ws-col", ws_id, column)))),
-                    W::CollapsedColumnIcon { .. } => (G::TAP | G::HOLD_DRAG).into(),
+                    W::CollapsedColumnIcon { .. } => L {
+                        gestures: Some(G::TAP | G::HOLD_DRAG),
+                        tap: None,
+                        drag_keeps: qm_drag,
+                    },
                     W::CollapsedColumnBody { column, .. } => L {
                         gestures: ctk::allows_long_press(ev.source).then_some(G::TAP),
                         tap: Some(T::CONTROL.keyed(ctk::hash_key(("ws-col", ws_id, column)))),
+                        drag_keeps: None,
                     },
                     W::GroupBody { .. } | W::DrawerBody { id: DrawerId::Column { .. }, .. } => G::NONE.into(),
                     W::ZoomField(_) => R::plot_x(ev.source).into(),
@@ -476,6 +505,7 @@ impl Component for CapyComponent {
                         )
                     }
                     P::ToolChoice { .. } => (Some(R::pull_out()), None),
+                    P::TileGrip { .. } => return L { gestures: None, tap: None, drag_keeps: Some(layer_ui::steer_quick_menu_drag()) },
                     P::BarReorderGrip { .. } => (Some(R::grab_handle(ev.source)), None),
                     P::Action { action, .. } if matches!(action.unscoped(), layer_ui::UiAction::Layer { action: layer_ui::LayerAction::Visibility { id: 1.., .. } }) => (R::sweep_toggle(ev.source), None),
                     p if p.is_button() || matches!(p, P::Menu { .. }) => (R::button_in_scroll(ev.source), bar_reset.map(bar_action_tap)),
@@ -486,7 +516,11 @@ impl Component for CapyComponent {
                 {
                     gestures = Some(single | G::MULTI_TAP | G::MULTI_HOLD | G::TRANSFORM | G::QUICK_PINCH);
                 }
-                L { gestures, tap }
+                let drag_keeps = ((!matches!(panel, Panel::QuickMenuToolbar(_))
+                    && matches!(part, P::ToolbarTile { control, .. } if control.slider().is_none()))
+                    || matches!(part, P::ToolChoice { .. }))
+                    .then_some(layer_ui::steer_quick_menu_drag());
+                L { gestures, tap, drag_keeps }
             }).unwrap_or(L::NONE)
         })();
         if let Some(id) = workspace::eligible_edge_reset(ctx.state(), layout, *hit, rect, ev) {
@@ -612,6 +646,29 @@ impl Component for CapyComponent {
             _ => None,
         }
     }
+    fn bind_surface(&self, ctx: &CapyCtx<'_>, slot: ctk::SurfaceSlot) -> Option<ctk_scene::SurfaceId> {
+        use layer_ui::{BubbleSurfacePart as B, SurfaceKind as K};
+        let snap = ctx.frame().snapshot?;
+        if snap.open_surfaces.is_empty() { return None; }
+        let find = |pred: &dyn Fn(&layer_ui::OpenSurface) -> bool| snap.open_surfaces.iter().find(|s| pred(s)).map(|s| s.id());
+        let layout = &snap.layout.workspace.layout;
+        match self {
+            Self::PhoneMenuShell(_) | Self::PhoneMenu(_) if slot == crate::hit::SURFACE_SLOT_PRIMARY => find(&|s| s.kind == K::PhoneMenu),
+            Self::Panel(PanelSlot::SettingsBarPopover, Panel::ToolSettings) if slot == crate::hit::SURFACE_SLOT_PRIMARY => {
+                panel_slot_surface(snap, PanelSlot::SettingsBarPopover)
+            }
+            Self::Drawer(id, _) if slot == crate::hit::SURFACE_SLOT_PRIMARY => drawer_surface(snap, *id),
+            Self::Bridges => find(&|s| matches!(s.kind, K::ColumnStack { open_column, .. } if open_column == slot.0)).or_else(|| zen_surface(snap, layout.column_edge(slot.0))),
+            Self::CollapsedColumn(column, _) if slot == crate::hit::SURFACE_SLOT_PRIMARY => zen_surface(snap, layout.column_edge(*column)),
+            Self::Group(group, _) if slot == crate::hit::SURFACE_SLOT_EXPANDED => find(&|s| s.kind == K::ExpandedPanel { group: *group }),
+            Self::Group(group, _) if slot == crate::hit::SURFACE_SLOT_PRIMARY => group_container_surface(snap, *group),
+            Self::Bubble(b) => {
+                let part = match slot { crate::hit::BUBBLE_SLOT_CHOOSER => B::Chooser, crate::hit::BUBBLE_SLOT_PILL => B::Pill, crate::hit::BUBBLE_SLOT_CARD => B::Card, _ => return None };
+                find(&|s| s.kind == K::BubblePart { bubble: b.id, part })
+            }
+            _ => None,
+        }
+    }
     fn build(&mut self, inputs: &mut BuildInputs<'_, '_>, out: &mut crate::retained::CapyPaintCtx<'_>) {
         #[cfg(test)]
         crate::tests::record_mounted_build(self.key());
@@ -697,7 +754,8 @@ impl Component for CapyComponent {
                         (g, target, s.revision, ctx.frame().usable_viewport.to_array().map(f32::to_bits),
                             s.controls.surface_revision(slot.control_surface()), opener)
                     }));
-                    (face_key, loading_lang, ctx.frame().theme, scrollbars, open_menu, popover_rev, settings_key, popover_key)
+                    let is_phone = ctx.frame().resolved.is_some_and(|r| r.phone.is_some());
+                    (face_key, loading_lang, ctx.frame().theme, scrollbars, open_menu, popover_rev, settings_key, popover_key, is_phone)
                 });
                 inputs.publish((out, effect, moving, tx), |ctx, (out, effect, moving, tx)| {
                     out.set_root_transform(tx);
@@ -839,8 +897,9 @@ impl CapyComponent {
                 }).unwrap_or_else(Update::ignored)
             }
             (Self::Workspace | Self::Group(..) | Self::Drawer(..) | Self::CollapsedColumn(..), I::Scroll(scroll)) => workspace::wheel(ctx, hit_target, scroll),
-            (Self::Workspace, I::SecondaryClick(_)) if hit_target.is_some_and(|hit| matches!(ctx.layout().parts.workspace(hit), Some(workspace::WorkspacePart::CanvasViewInfo))) =>
-                ctx.state_mut().workspace.zoom.open(),
+            (Self::Workspace, I::SecondaryClick(_)) if hit_target.is_some_and(|hit| matches!(ctx.layout().parts.workspace(hit), Some(workspace::WorkspacePart::CanvasViewInfo))) => {
+                ctx.state_mut().workspace.zoom.open()
+            }
             (Self::Workspace, I::Key(key, _)) => {
                 let Some(part) = ctx.focused_hit().and_then(|hit| ctx.layout().parts.workspace(hit)) else { return Update::ignored() };
                 let Some(snap) = ctx.state().snapshot.clone() else { return Update::ignored() };
@@ -2111,22 +2170,7 @@ pub(crate) fn build_scene_inner(
     }
     let sheet_edge = resolved_owned.as_deref().and_then(|r| r.phone.as_ref())
         .and_then(|phone| state.phone.sheet.edge(phone, state.phone.keyboard_focused, &theme, now_ns));
-    let sheet_outline = resolved_owned.as_deref().and_then(|r| r.phone.as_ref()).and_then(|phone| {
-        let snap = snapshot.as_deref()?;
-        let active = crate::phone::active_sheet_in(snap)?;
-        if !matches!(active, layer_ui::PhoneSheetKind::Drawer(_) | layer_ui::PhoneSheetKind::Menu | layer_ui::PhoneSheetKind::Bar { .. }) { return None; }
-        let bounds = state.phone.sheet.current_visible_bounds(phone, state.phone.keyboard_focused, &theme, now_ns).unwrap_or_else(|| phone.sheet_layout(false).open);
-        let connection = active.bar_slot()
-            .and_then(|slot| snap.bar_presentation(slot))
-            .and_then(|p| p.layout)
-            .map(|l| l.bounds);
-        Some((bounds, connection))
-    });
-    let canvas_interactive = snapshot.as_deref().is_some_and(|snap| {
-        !state.workspace_close_recovery_open && snap.command_search.is_none()
-            && layer_ui::pending_close_confirm(&snap.host.requests).is_none()
-            && !crate::overlays::modal_open(snap) && state.pending_open().is_none()
-    });
+    let canvas_interactive = snapshot.as_deref().is_some_and(|snap| !state.front_modal_open(snap) && state.pending_open().is_none());
     let policy = components.gesture_policy();
     scene.hit_regions.8 = if canvas_interactive && !zen_hidden
         && let (Some(snap), Some(edge), Some(kind)) = (snapshot.as_deref(), sheet_edge, state.phone.sheet.active())
@@ -2135,142 +2179,15 @@ pub(crate) fn build_scene_inner(
     } else {
         None
     };
-    let push_outline = |out: &mut Vec<ctk_scene::PopupOutline>, b: layer_ui::Bounds| {
-        out.push(ctk_scene::PopupOutline::rectangular(layer_ui_kit::bounds_to_rect(b)));
-    };
-    let push_pair = |out: &mut Vec<_>, (b, c): (layer_ui::Bounds, Option<layer_ui::Bounds>)| {
-        push_outline(out, b);
-        if let Some(c) = c { push_outline(out, c); }
-    };
-    let push_collapsed = |out: &mut Vec<_>, c: &layer_ui::CollapsedColumnPlacement| {
-        push_outline(out, c.bounds);
-        if let Some(open) = &c.open {
-            push_outline(out, open.bounds);
-            for (_, conn) in &open.connections { push_outline(out, conn.bounds); }
-        }
-    };
-    let dismissal_spec = if canvas_interactive && let Some(snap) = snapshot.as_deref() {
-        let is_filters_trial = |d: &layer_ui::ContentDrawer| {
-            d.picker == Some(layer_ui::DrawerPicker::Filters) && snap.filter_trial_active
-        };
-        if let Some(phone) = resolved_owned.as_deref().and_then(|r| r.phone.as_ref()) {
-            let quick_menu = snap.customization.quick_menu.as_ref();
-            crate::phone::active_sheet_in(snap).and_then(|active| {
-                let (cm, ct, cp, chord) = match active {
-                    layer_ui::PhoneSheetKind::Menu => (true, true, true, true),
-                    layer_ui::PhoneSheetKind::Bar { slot } => {
-                        let pass = snap.bar_view(slot).is_some_and(|b| !b.mode.blocks_canvas());
-                        (!pass, !pass, !pass, !pass)
-                    }
-                    layer_ui::PhoneSheetKind::Drawer(_) => {
-                        let d = snap.customization.drawer.as_ref().filter(|d| d.dismissal == layer_ui::DrawerDismissal::OutsideContact)?;
-                        let pass = is_filters_trial(d);
-                        (!pass, !pass, false, !pass)
-                    }
-                    _ => return None,
-                };
-                let mut outlines = Vec::new();
-                if let Some(pair) = sheet_outline { push_pair(&mut outlines, pair); }
-                if let Some(shown) = quick_menu.and_then(|open| drawers.iter().find(|shown| shown.anchor == open.anchor)) {
-                    let (b, c) = shown.outline();
-                    push_pair(&mut outlines, (layer_ui::ResizeEdge::outer_bounds(b), c));
-                }
-                push_outline(&mut outlines, phone.grid);
-                Some((
-                    crate::host::ContentDismissalKey::Phone(snap.layout.phone.sheet_serial, active),
-                    crate::host::ContentDismissalTarget::PhoneSheet(snap.layout.phone.sheet_serial),
-                    (outlines, cm, ct, cp, chord),
-                ))
-            }).or_else(|| {
-                let qm = quick_menu?;
-                let mut outlines = Vec::new();
-                if let Some(shown) = drawers.iter().find(|shown| shown.anchor == qm.anchor) {
-                    let (b, c) = shown.outline();
-                    push_pair(&mut outlines, (layer_ui::ResizeEdge::outer_bounds(b), c));
-                }
-                if let Some(shown) = snap.customization.drawer.as_ref().and_then(|open| drawers.iter().find(|shown| shown.anchor == open.anchor)) {
-                    push_pair(&mut outlines, shown.outline());
-                }
-                Some((
-                    crate::host::ContentDismissalKey::Desktop {
-                        drawer: snap.customization.drawer.as_ref().map(|d| (d.anchor, d.picker)),
-                        expanded: None,
-                        columns: Vec::new(),
-                        quick_menu: qm.quick_menu.as_ref().map(|q| q.menu),
-                    },
-                    crate::host::ContentDismissalTarget::Desktop {
-                        close_expanded: snap.customization.drawer.is_some(),
-                        columns: Vec::new(),
-                        close_quick_menu: true,
-                    },
-                    (outlines, true, true, false, true),
-                ))
-            })
-        } else {
-            let (mut columns, mut outlines) = (Vec::new(), Vec::new());
-            if snap.workspace_update.drag.is_none() {
-                let resolved = resolved_owned.as_deref().filter(|_| !zen_hidden);
-                for d in snap.customization.column_drawers.iter().filter(|d| d.dismissal == layer_ui::DrawerDismissal::OutsideContact) {
-                    let layer_ui::DrawerAnchor::Column { column, .. } = d.anchor else { continue; };
-                    if !columns.contains(&column) { columns.push(column); }
-                    if let Some(r) = resolved && let Some(strip) = r.collapsed.iter().find(|c| c.id == column) {
-                        for c in r.collapsed.iter().filter(|c| c.stack == strip.stack) { push_outline(&mut outlines, c.bounds); }
-                        push_collapsed(&mut outlines, strip);
-                    }
-                    if let Some(shown) = drawers.iter().find(|shown| shown.anchor == d.anchor) { push_pair(&mut outlines, shown.outline()); }
-                }
-                for stack in snap.layout.workspace.layout.column_stacks.iter().filter(|s| !zen_hidden && s.auto_hide && s.open_column.is_some()) {
-                    if !columns.contains(&stack.column) { columns.push(stack.column); }
-                    if let Some(r) = resolved {
-                        for c in r.collapsed.iter().filter(|c| c.stack == stack.column) { push_collapsed(&mut outlines, c); }
-                    }
-                }
-            }
-            let drawer = snap.customization.drawer.as_ref().filter(|d| d.dismissal == layer_ui::DrawerDismissal::OutsideContact);
-            if let Some(shown) = drawer.and_then(|open| drawers.iter().find(|shown| shown.anchor == open.anchor)) {
-                push_pair(&mut outlines, shown.outline());
-            }
-            let quick_menu = snap.customization.quick_menu.as_ref();
-            if let Some(shown) = quick_menu.and_then(|open| drawers.iter().find(|shown| shown.anchor == open.anchor)) {
-                let (b, c) = shown.outline();
-                push_pair(&mut outlines, (layer_ui::ResizeEdge::outer_bounds(b), c));
-            }
-            if let Some((exp, _)) = expansion.as_ref() { push_outline(&mut outlines, exp.bounds); }
-            let close_expanded = snap.customization.expanded.is_some() || drawer.is_some();
-            let close_quick_menu = quick_menu.is_some();
-            (close_expanded || close_quick_menu || !columns.is_empty()).then(|| {
-                let filters_trial = drawer.is_some_and(is_filters_trial);
-                let has_expanded = snap.customization.expanded.is_some();
-                let consume = has_expanded || close_quick_menu || !columns.is_empty() || !filters_trial;
-                (
-                    crate::host::ContentDismissalKey::Desktop {
-                        drawer: drawer.map(|d| (d.anchor, d.picker)),
-                        expanded: snap.customization.expanded,
-                        columns: columns.clone(),
-                        quick_menu: quick_menu.and_then(|d| d.quick_menu.as_ref().map(|q| q.menu)),
-                    },
-                    crate::host::ContentDismissalTarget::Desktop { close_expanded, columns, close_quick_menu },
-                    (outlines, consume, consume, has_expanded, consume),
-                )
-            })
-        }
-    } else {
-        None
-    };
-    let (key, target, presented) = match dismissal_spec {
-        Some((k, t, p)) => (Some(k), Some(t), Some(p)),
-        None => (None, None, None),
-    };
-    let (content_dismissal, presented_content_dismissal) = match (state.content_dismissal_generation(key), target, presented) {
-        (Some(generation), Some(target), Some((outlines, consume_mouse, consume_touch, consume_pen, pending_touch_chord))) => (
-            Some((generation, target)),
-            Some(ctk_scene::PresentedContentDismissal {
-                generation, outlines: Arc::from(outlines), consume_mouse, consume_touch, consume_pen, pending_touch_chord, touch_slop: policy.slop,
-            }),
-        ),
-        _ => (None, None),
-    };
-    scene.hit_regions.9 = presented_content_dismissal.map(Box::new);
+    let owner_popups = crate::host::owner_popups_in(state, snapshot.as_deref());
+    state.built_owner_popups = owner_popups.iter().map(|entry| entry.id).collect();
+    let surfaces: Arc<[ctk_scene::SurfaceEntry]> = Arc::from(crate::host::merge_live_surfaces(
+        state,
+        components,
+        snapshot.as_deref(),
+        owner_popups,
+    ));
+    scene.hit_regions = scene.hit_regions.with_surfaces(Arc::clone(&surfaces), policy.slop);
     let sheet_extent = resolved_owned.as_deref().and_then(|r| r.phone.as_ref())
         .and_then(|phone| state.phone.sheet.built_extent(phone, state.phone.keyboard_focused, now_ns));
     let gallery_texture_gen = snapshot.as_deref().map(|s| s.gallery.texture_gen).into_iter()
@@ -2285,7 +2202,7 @@ pub(crate) fn build_scene_inner(
         header_geometry: header_geom, optimistic_layout: opt_layout.map(Arc::new), snapshot: state.snapshot.clone(),
         maximized: chrome.maximized, copied: state.copied, zen_hidden, scale, viewport, insets: chrome.insets, usable_viewport,
         scroll_bindings: Arc::new(scroll_bindings), sampled_scroll_offsets: None, sampled_transform_offsets: None,
-        semantics: None, menu_a11y: None, sheet_extent, sheet_outline, content_dismissal, gallery_texture_gen,
+        semantics: None, menu_a11y: None, sheet_extent, surfaces, gallery_texture_gen,
         settings_bar_popover: output.settings_bar_popover,
     });
     components.reconcile_long_press_target(&state.layout.hits);
@@ -2314,7 +2231,7 @@ pub(crate) fn build_scene_inner(
     actions.extend(measured.into_iter().filter_map(|(surface, measure)| state.reports.surfaces.report(surface, measure)));
     for op in unmount_out.ops {
         match op {
-            ctk::UpdateOp::Intent(AppIntent::Session(crate::SessionCommand::Ui(a))) => actions.push(a),
+            ctk::UpdateOp::Intent(AppIntent::Session(crate::SessionCommand::Ui { action: a, .. })) => actions.push(a),
             ctk::UpdateOp::Effect(e) => effects.push(e),
             _ => {}
         }
@@ -2567,7 +2484,9 @@ fn build_settings_bar(ctx: &CapyCtx<'_>, out: &mut crate::retained::CapyPaintCtx
             out.set_base_rect(bounds, false);
         }
         let block = out.mount_id(&key).map(|mount| LocalHit::probe(mount, 0));
-        out.paint_surface_morph(
+        let phone_steer = f.resolved.is_some_and(|r| r.phone.is_some())
+            .then(|| ctk_scene::SteerTarget::keep(layer_ui::steer_bar_strip(layer_ui::CanvasBarSlot::Settings)));
+        out.with_steer(phone_steer, |out| out.paint_surface_morph(
             &s.settings_bar_morph,
             block,
             |out, rect, radius| layer_ui_kit::components::header::paint_canvas_bar_surface_with_radius(out, &f.theme, rect, radius),
@@ -2593,7 +2512,7 @@ fn build_settings_bar(ctx: &CapyCtx<'_>, out: &mut crate::retained::CapyPaintCtx
                     crate::phone::paint_workspace_name_content(ctx, out, *rect, names, *active, *landscape);
                 }
             },
-        );
+        ));
     }
     if let Some((generation, target)) = s.panels.bar_editor_target(snap)
         && (target.slot() == layer_ui::CanvasBarSlot::Command || !f.settings_bar_zen_hidden)
@@ -2681,6 +2600,12 @@ fn build_phone_settings_bar_sheet(inputs: &mut BuildInputs<'_, '_>, out: &mut cr
         let sheet_theme = crate::phone::sheet_theme(&f.theme, kind, snap);
         let open_menu = crate::overlays::open_canvas_menu(s);
         let key = ComponentKey::Panel(PanelSlot::SettingsBarPopover, Panel::ToolSettings);
+        let body_hit = out.mount_id(&key).map(|mount| {
+            ctk::LocalHit::probe(
+                mount,
+                crate::panels::PanelPartKey::Local(crate::panels::tool_settings::BAR_EDITOR_SURFACE_KEY).token(),
+            )
+        });
         let mut output = PanelRenderOutput::default();
         let (presented, ()) = crate::phone::paint_phone_sheet(
             out, s, &sheet_theme, phone, kind, snap, f.now_ns, true,
@@ -2691,10 +2616,19 @@ fn build_phone_settings_bar_sheet(inputs: &mut BuildInputs<'_, '_>, out: &mut cr
                     filter_footer,
                     open_menu,
                 };
-                crate::panel_ctx::paint_mounted_panel_in_phone_sheet(
-                    s, f, &sheet_theme, out, PanelSlot::SettingsBarPopover, Panel::ToolSettings,
-                    content, a11y::settings_bar_sheet_node_id(), snap, sheet_ctx, &mut output,
-                );
+                let mut paint_panel = |out: &mut crate::retained::CapyPaintCtx<'_>| {
+                    crate::panel_ctx::paint_mounted_panel_in_phone_sheet(
+                        s, f, &sheet_theme, out, PanelSlot::SettingsBarPopover, Panel::ToolSettings,
+                        content, a11y::settings_bar_sheet_node_id(), snap, sheet_ctx, &mut output,
+                    );
+                };
+                if let Some(hit) = body_hit {
+                    local.surface_body(out, crate::hit::SURFACE_SLOT_PRIMARY, hit, |out, body_region| {
+                        out.with_hit_parent(body_region, paint_panel);
+                    });
+                } else {
+                    paint_panel(out);
+                }
             },
         );
         if out.declares_a11y() && !presented.retiring {
@@ -2781,4 +2715,53 @@ fn scene_component_keys(state: &HostState, snap: &UiSnapshot, res: &ResolvedLayo
     }
     keys.extend([ComponentKey::Launch, ComponentKey::WindowOutline]);
     keys
+}
+
+pub(crate) fn drawer_surface(snap: &UiSnapshot, id: DrawerId) -> Option<ctk_scene::SurfaceId> {
+    use layer_ui::SurfaceKind as K;
+    if snap.open_surfaces.is_empty() { return None; }
+    let find = |pred: &dyn Fn(&layer_ui::OpenSurface) -> bool| snap.open_surfaces.iter().find(|s| pred(s)).map(|s| s.id());
+    let layout = &snap.layout.workspace.layout;
+    match id {
+        DrawerId::QuickMenu => find(&|s| matches!(s.kind, K::QuickMenu { .. })),
+        DrawerId::Column { column, group } => find(&|s| matches!(s.kind, K::ColumnDrawer { column: c, group: g, .. } if c == column && g == group))
+            .or_else(|| layout.column_edge(column).and_then(|e| find(&|s| s.kind == K::ZenPeek { edge: e }))),
+        other => find(&|s| matches!(s.kind, K::Drawer { anchor, .. } if DrawerId::from_anchor(anchor) == other)),
+    }
+}
+
+fn zen_surface(snap: &UiSnapshot, edge: Option<layer_ui::Edge>) -> Option<ctk_scene::SurfaceId> {
+    edge.and_then(|e| {
+        snap.open_surfaces
+            .iter()
+            .find(|s| s.kind == layer_ui::SurfaceKind::ZenPeek { edge: e })
+            .map(|s| s.id())
+    })
+}
+
+fn group_container_surface(snap: &UiSnapshot, group: u32) -> Option<ctk_scene::SurfaceId> {
+    let layout = &snap.layout.workspace.layout;
+    layout
+        .collapsed_column_for_group(group)
+        .and_then(|c| {
+            snap.open_surfaces
+                .iter()
+                .find(|s| matches!(s.kind, layer_ui::SurfaceKind::ColumnStack { open_column, .. } if open_column == c))
+                .map(|s| s.id())
+        })
+        .or_else(|| zen_surface(snap, layout.group_edge(group)))
+}
+
+pub(crate) fn panel_slot_surface(snap: &UiSnapshot, slot: PanelSlot) -> Option<ctk_scene::SurfaceId> {
+    use layer_ui::{BubbleSurfacePart as B, SurfaceKind as K};
+    if snap.open_surfaces.is_empty() { return None; }
+    let find = |pred: &dyn Fn(&layer_ui::OpenSurface) -> bool| snap.open_surfaces.iter().find(|s| pred(s)).map(|s| s.id());
+    match slot {
+        PanelSlot::Drawer(id) => drawer_surface(snap, id),
+        PanelSlot::Group(group) => find(&|s| s.kind == K::ExpandedPanel { group })
+            .or_else(|| group_container_surface(snap, group)),
+        PanelSlot::Bubble(id) => find(&|s| s.kind == K::BubblePart { bubble: id, part: B::Card }),
+        PanelSlot::SettingsBarPopover => find(&|s| matches!(s.kind, K::PhoneBarSheet { .. })),
+        PanelSlot::SettingsBar => None,
+    }
 }

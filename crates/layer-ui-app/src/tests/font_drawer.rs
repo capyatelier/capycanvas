@@ -256,7 +256,7 @@ fn the_font_button_opens_the_drawer_beside_itself_and_while_typing_beside_the_wo
         let button = drawer.host.build_accessibility_tree().nodes.iter().find(|(_, node)| node.role() == accesskit::Role::Button && node.label() == Some("Comic Neue")).map(|(id, _)| *id).expect("the font's name is a button");
         let bounds = drawer.bounds(button).unwrap();
         drawer.tap(button);
-        let Some(layer_ui::DrawerAnchor::Button { bounds: [x, y, ..] }) = drawer.session.state().customization.drawer.as_ref().map(|drawer| drawer.anchor) else { panic!("the drawer opens") };
+        let Some(layer_ui::DrawerAnchor::Button { bounds: [x, y, ..], .. }) = drawer.session.state().customization.drawer.as_ref().map(|drawer| drawer.anchor) else { panic!("the drawer opens") };
         assert_eq!((x as f32 - bounds.x).abs() < 2. && (y as f32 - bounds.y).abs() < 2., !typing, "{x} {y} {bounds:?}");
         drawer.press(KEYSYM_ESCAPE);
     }
@@ -271,7 +271,7 @@ fn on_a_computer_the_drawer_leaves_the_words_in_view() {
         let words = [viewport[0] as i32 / 6, viewport[1] as i32 / 2 - 30, 170, 60];
         drawer.session.dispatch(UiAction::Text { action: TextAction::Fonts { beside: Some(words), layer: None } }).unwrap();
         drawer.show();
-        let Some(layer_ui::DrawerAnchor::Button { bounds }) = drawer.session.state().customization.drawer.as_ref().map(|drawer| drawer.anchor) else { panic!("the drawer opens") };
+        let Some(layer_ui::DrawerAnchor::Button { bounds, .. }) = drawer.session.state().customization.drawer.as_ref().map(|drawer| drawer.anchor) else { panic!("the drawer opens") };
         let [x, y, width, height] = bounds.map(|side| side as f32);
         let list = drawer.bounds(crate::a11y::TOOL_DRAWER_NODE_ID).expect("the drawer is on screen");
         assert!(list.x >= x + width || list.max_x() <= x || list.y >= y + height || list.max_y() <= y, "{viewport:?}: {list:?} covers {bounds:?}");
@@ -437,9 +437,10 @@ fn phone_text_settings_sheet_replaces_keyboard_restores_on_word_tap_and_reaches_
 
     let caret_rect = drawer.session.state().text_typing.as_ref().unwrap().caret_rect;
     let word_spot = [(caret_rect[0] - 60.0).max(24.0), (caret_rect[1] + caret_rect[3] * 0.5).min(sheet_bounds.y - 24.0)];
-    let dismissal = drawer.show().scene.hit_regions.content_dismissal().expect("sheet content dismissal").clone();
-    assert!(!dismissal.contains(word_spot, layer_ui::CAPY_CORNER_CURVE), "word tap lies outside phone sheet");
-    assert!(!dismissal.consume_touch && !dismissal.consume_mouse && !dismissal.consume_pen, "KeepClear phone sheet passes outside tap through to words");
+    let built_sheet = drawer.show();
+    let dismissal = built_sheet.scene.hit_regions.canvas_plan().expect("sheet content dismissal").clone();
+    assert!(!built_sheet.scene.hit_regions.opaque_at(word_spot), "word tap lies outside phone sheet");
+    assert!(!dismissal.touch.blocks_canvas && !dismissal.mouse.blocks_canvas && !dismissal.pen.blocks_canvas, "KeepClear phone sheet passes outside tap through to words");
     let now = drawer.now() + 960_000_000;
     let down_ev = ctk::PointerEvent::from_source(ctk::PointerSource::Touch { id: 7 }, ctk::PointerPhase::Down, word_spot, drawer.viewport, now + 10_000_000)
         .with_device_ns(now + 10_000_000);
@@ -449,7 +450,7 @@ fn phone_text_settings_sheet_replaces_keyboard_restores_on_word_tap_and_reaches_
         button: layer_ui::PointerButton::Primary, position: word_spot, time_ns: now + 10_000_000,
     }).unwrap();
     assert!(down_reply.paint, "word touch down is admitted to canvas text input while KeepClear phone sheet is open");
-    let dismiss = drawer.host.dismiss_content(dismissal.generation, now + 30_000_000);
+    let dismiss = drawer.host.dismiss_surfaces(&dismissal.touch.surface_up, now + 30_000_000);
     drawer.act(dismiss);
     let up_reply = drawer.session.input(layer_ui::UiInput::Pointer {
         id: 7, phase: layer_ui::ContactPhase::Up, kind: layer_ui::PointerKind::Touch,
@@ -466,8 +467,8 @@ fn phone_text_settings_sheet_replaces_keyboard_restores_on_word_tap_and_reaches_
     drawer.session.dispatch(UiAction::Invoke { command: CommandId::ShowToolSettingsBar }).unwrap();
     drawer.show();
     drawer.tap(drawer.named("settings-bar-more"));
-    let tool_dismissal = drawer.show().scene.hit_regions.content_dismissal().expect("tool sheet dismissal").clone();
-    assert!(tool_dismissal.consume_touch && tool_dismissal.consume_mouse && tool_dismissal.consume_pen, "ordinary tool phone sheet still consumes outside taps");
+    let tool_dismissal = drawer.show().scene.hit_regions.canvas_plan().expect("tool sheet dismissal").clone();
+    assert!(tool_dismissal.touch.blocks_canvas && tool_dismissal.mouse.blocks_canvas && tool_dismissal.pen.blocks_canvas, "ordinary tool phone sheet still consumes outside taps");
 }
 
 #[test]
@@ -585,7 +586,7 @@ fn keep_clear_drawer_lets_finger_pen_mouse_and_two_finger_gestures_work_on_canva
         }).unwrap();
     }
     assert!(!drawer.host.popup_open(), "KeepClear drawer does not block canvas");
-    assert!(built.scene.hit_regions.1.is_none(), "KeepClear drawer registers surface-only without transient catcher");
+    assert!(!built.scene.hit_regions.has_active_popup(&[]), "KeepClear drawer registers surface-only without transient catcher");
     assert!(drawer.host.latest_layout().settings_bar_popover.is_some());
     drawer.host.set_canvas_cursor_hint(ctk_scene::CursorIcon::Text);
     assert_eq!(drawer.host.desired_cursor(), ctk_scene::CursorIcon::Text);
@@ -662,7 +663,7 @@ fn keep_clear_drawer_lets_finger_pen_mouse_and_two_finger_gestures_work_on_canva
     drawer.tap(drawer.named("settings-bar-more"));
     let ordinary = drawer.show();
     assert!(drawer.host.popup_open(), "ordinary tool drawer stays transient and blocking");
-    assert!(ordinary.scene.hit_regions.1.is_some(), "ordinary tool drawer keeps transient catcher");
+    assert!(ordinary.scene.hit_regions.has_active_popup(&[]), "ordinary tool drawer keeps transient catcher");
 }
 
 #[test]
@@ -759,6 +760,22 @@ fn selection_bar_opts_in_to_shared_drawer_alongside_settings_bar_on_desktop_and_
                 let kind = layer_ui::PhoneSheetKind::Bar { slot };
                 s.active_phone_sheet = Some(kind);
                 Arc::make_mut(&mut s.layout).phone.sheet = Some(kind);
+                let preset = if s.bar_view(slot).is_some_and(|b| b.mode.is_keep_clear()) {
+                    layer_ui::SurfacePreset::Passes
+                } else {
+                    layer_ui::SurfacePreset::BlocksAll
+                };
+                let mut open = s.open_surfaces.to_vec();
+                open.retain(|e| !matches!(e.kind, layer_ui::SurfaceKind::PhoneBarSheet { .. }));
+                open.push(layer_ui::OpenSurface {
+                    entry: layer_ui::SurfaceEntry::new(layer_ui::SurfaceId::session(*rev + 100), preset)
+                        .with_steered_by(layer_ui::SteerKeys::two(
+                            layer_ui::steer_phone_bar(),
+                            layer_ui::steer_bar_strip(slot),
+                        )),
+                    kind: layer_ui::SurfaceKind::PhoneBarSheet { slot, serial: s.layout.phone.sheet_serial },
+                });
+                s.open_surfaces = Arc::from(open);
             }
             host.update_snapshot(snap, now);
             let _ = host.build_scene(viewport, 1.0, Some(false), now);
@@ -787,8 +804,8 @@ fn selection_bar_opts_in_to_shared_drawer_alongside_settings_bar_on_desktop_and_
         let open_built = show(&mut session, &mut host, &mut rev, true, phone_slot);
         if is_phone {
             assert!(!host.build_accessibility_tree().nodes.iter().any(|(_, n)| n.author_id().is_some_and(|id| id.starts_with("phone-sheet-try-"))), "KeepClear phone sheet omits filter trial footer");
-            let d = open_built.scene.hit_regions.content_dismissal().expect("phone selection dismissal");
-            assert!(!d.consume_touch && !d.consume_mouse && !d.consume_pen, "Selection KeepClear phone sheet passes canvas contact through");
+            let d = open_built.scene.hit_regions.canvas_plan().expect("phone selection dismissal");
+            assert!(!d.touch.blocks_canvas && !d.mouse.blocks_canvas && !d.pen.blocks_canvas, "Selection KeepClear phone sheet passes canvas contact through");
         } else {
             assert!(host.latest_layout().settings_bar_popover.is_some(), "Selection More opens shared drawer");
             assert!(!host.popup_open(), "Selection KeepClear drawer leaves canvas open");
@@ -841,8 +858,8 @@ fn selection_bar_opts_in_to_shared_drawer_alongside_settings_bar_on_desktop_and_
 
         if is_phone {
             let settings_built = show(&mut session, &mut host, &mut rev, true, Some(layer_ui::CanvasBarSlot::Settings));
-            let sd = settings_built.scene.hit_regions.content_dismissal().expect("settings sheet dismissal");
-            assert!(sd.consume_touch, "switching to Settings bar phone sheet restores blocking dismissal");
+            let sd = settings_built.scene.hit_regions.canvas_plan().expect("settings sheet dismissal");
+            assert!(sd.touch.blocks_canvas, "switching to Settings bar phone sheet restores blocking dismissal");
             session.dispatch(UiAction::Invoke { command: CommandId::Deselect }).unwrap();
             let _ = show(&mut session, &mut host, &mut rev, false, None);
             assert!(!host.build_accessibility_tree().nodes.iter().any(|(_, n)| n.author_id() == Some("settings-bar-popover-copy")));
@@ -863,6 +880,93 @@ fn selection_bar_opts_in_to_shared_drawer_alongside_settings_bar_on_desktop_and_
             assert_eq!(host.latest_layout().settings_bar_popover, None, "Deselect closes Selection drawer");
         }
     }
+}
+
+#[test]
+fn phone_landscape_command_bar_more_steers_command_sheet_per_slot() {
+    let _fonts = lock_font_epoch();
+    let size = [900u32, 412];
+    let viewport = size.map(|v| v as f32);
+    let screen = Some(layer_ui::ScreenInfo { extent: size, ppi: Some(160) });
+    let mut session = UiSession::blank_on_screen(
+        DummyRenderer::default(), size, Platform::Android, Localizer::shared(UiLanguage::English), screen, layer_core::MemoryBudget::process(),
+    ).unwrap();
+    let _ = session.finish_workspace_startup();
+    session.set_host_attention(true);
+    session.set_viewport(viewport, size).unwrap();
+    session.dispatch(UiAction::Invoke { command: CommandId::RectangleSelect }).unwrap();
+    session.dispatch(UiAction::Invoke { command: CommandId::SelectAll }).unwrap();
+    let mut host = WorkspaceHost::with_platform(Platform::Android);
+    host.set_accessibility_active(true);
+
+    let _ = apply_host_measurements(&mut session, viewport, 1.0, 1);
+    let theme = layer_ui_kit::CapyTheme::light_default();
+    for _ in 0..3 {
+        if let Some(bar) = session.state().canvas_bar.as_ref() {
+            let measure = layer_ui_kit::components::header::canvas_bar_measure(bar, &theme, session.localization());
+            let _ = session.dispatch(UiAction::MeasureCanvasBar { measure });
+        }
+        if let Some(shown) = session.canvas_bar_presentation().copied() {
+            let _ = session.dispatch(UiAction::RevealCanvasBar { context: shown.context, hold: shown.hold });
+        }
+    }
+    let mut snap = apply_host_measurements(&mut session, viewport, 1.0, 2);
+    let mut sel = snap.canvas_bar.as_ref().as_ref().expect("Selection canvas bar").clone();
+    sel.key = Some(Arc::from("filter/selection"));
+    sel.mode = layer_ui::BarMode::KeepClear;
+    if sel.label.is_none() { sel.label = Some("Selection".into()); }
+    let s = Arc::make_mut(&mut snap);
+    s.canvas_bar = Arc::new(Some(sel));
+    if let Some(p) = &mut Arc::make_mut(&mut s.workspace_update).canvas_bar
+        && let Some(layout) = &mut p.layout
+    {
+        layout.items = 1;
+        layout.bounds = layer_ui::Bounds { x: 24.0, y: 12.0, width: 180.0, height: 44.0 };
+    }
+    let kind = layer_ui::PhoneSheetKind::Bar { slot: layer_ui::CanvasBarSlot::Command };
+    s.active_phone_sheet = Some(kind);
+    Arc::make_mut(&mut s.layout).phone.sheet = Some(kind);
+    let declared_sheet = layer_ui::OpenSurface {
+        entry: layer_ui::SurfaceEntry::new(layer_ui::SurfaceId::session(102), layer_ui::SurfacePreset::Passes)
+            .with_steered_by(layer_ui::SteerKeys::two(
+                layer_ui::steer_phone_bar(),
+                layer_ui::steer_bar_strip(layer_ui::CanvasBarSlot::Command),
+            )),
+        kind: layer_ui::SurfaceKind::PhoneBarSheet { slot: layer_ui::CanvasBarSlot::Command, serial: s.layout.phone.sheet_serial },
+    };
+    let mut open = s.open_surfaces.to_vec();
+    open.retain(|e| !matches!(e.kind, layer_ui::SurfaceKind::PhoneBarSheet { .. }));
+    open.push(declared_sheet);
+    s.open_surfaces = Arc::from(open);
+    host.update_snapshot(snap, 1_000_000_000);
+    let _ = host.build_scene(viewport, 1.0, Some(false), 1_000_000_000);
+    let _ = host.build_scene(viewport, 1.0, Some(false), 1_900_000_000);
+
+    let tree = host.build_accessibility_tree();
+    let (_, more_node) = tree.nodes.iter().find(|(_, n)| n.author_id() == Some("canvas-bar-more")).expect("landscape command bar more button");
+    let b = more_node.bounds().expect("canvas-bar-more bounds");
+    let pt = [((b.x0 + b.x1) * 0.5) as f32, ((b.y0 + b.y1) * 0.5) as f32];
+    let mouse = ctk::PointerSource::Mouse { button: ctk::MouseButton::Primary };
+    let mut scroll_offsets = Vec::new();
+    host.latest_layout().scroll_hit_offsets(None, None, &mut scroll_offsets);
+    let press = host.latest_layout().hits.resolve_press(pt, &scroll_offsets, Some(mouse));
+    let (routed, _) = press.hit().expect("Command More button must win hit test");
+    assert_eq!(
+        press.steer(),
+        Some(ctk_scene::SteerTarget::keep(layer_ui::steer_bar_strip(layer_ui::CanvasBarSlot::Command))),
+        "Command More button carries Command slot steer key matching session's declaration",
+    );
+    assert!(declared_sheet.entry.steered_by.contains(layer_ui::steer_bar_strip(layer_ui::CanvasBarSlot::Command)));
+    assert_eq!(
+        host.latest_layout().parts.with_overlay(routed.target, |p| {
+            matches!(p, crate::overlays::OverlayPart::CanvasBarMenu { id: layer_ui::CanvasBarMenuId::More, .. })
+        }),
+        Some(true),
+        "hit belongs to landscape command bar More button",
+    );
+    let down = host.dispatch_pointer(ctk::PointerEvent::from_source(mouse, ctk::PointerPhase::Down, pt, viewport, 1_950_000_000));
+    assert!(down.consumed, "Command More press must not miss");
+    assert!(down.surfaces_dismissed.is_empty(), "pressing Command More in landscape must keep Command phone sheet open on Down: {:?}", down.surfaces_dismissed);
 }
 
 #[test]

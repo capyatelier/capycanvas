@@ -708,7 +708,7 @@ impl ShellState {
 
     #[cfg(target_os = "macos")]
     pub(crate) fn hits_ui(&self, position: [f32; 2]) -> bool {
-        self.router.hits_ui(position)
+        self.router.hits_ui(position, ctk_scene::HitPointerKind::Mouse)
     }
 
     pub(crate) fn pointer_leave(&mut self, time_ns: u64) {

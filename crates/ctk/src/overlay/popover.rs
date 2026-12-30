@@ -1,27 +1,37 @@
-use std::hash::Hash;
+use std::sync::atomic::{AtomicU64, Ordering};
 
-use ctk_scene::{NonmodalTransient, Radii, Rect, Size};
+use ctk_scene::{Radii, Rect, Size, SurfaceId};
 
 use crate::interaction::Interaction;
 use crate::overlay::stack::{PopoverSurface, PopupItemLayout, PopupItemSpec, PopupModel};
 use crate::paint::PaintCtx;
 use crate::style::{MenuCatalog, MenuStyle, SurfaceTone};
 
+static NEXT_POPOVER_ID: AtomicU64 = AtomicU64::new(1);
+
+pub fn next_popover_id() -> u64 {
+    crate::hash_key(("popover", NEXT_POPOVER_ID.fetch_add(1, Ordering::Relaxed)))
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct Popover<K> { open: Option<K>, serial: u64 }
+pub struct Popover<K> {
+    open: Option<(K, u64)>,
+    revision: u64,
+}
 
 impl<K: Copy + PartialEq> Popover<K> {
-    pub fn open_key(&self) -> Option<K> { self.open }
-    pub fn revision(&self) -> u64 { self.serial }
-    pub fn generation(&self, owner: impl Hash) -> u64 { crate::hash_key((owner, self.serial)) }
+    pub fn open_key(&self) -> Option<K> { self.open.map(|(key, _)| key) }
+    pub fn revision(&self) -> u64 { self.revision }
+    pub fn generation(&self) -> Option<u64> { self.open.map(|(_, id)| id) }
+    pub fn surface_id(&self) -> Option<SurfaceId> { self.generation().map(SurfaceId::popover) }
 
     pub fn open(&mut self, key: K) {
-        self.open = Some(key);
-        self.serial = self.serial.wrapping_add(1);
+        self.open = Some((key, next_popover_id()));
+        self.revision = self.revision.wrapping_add(1);
     }
 
     pub fn toggle(&mut self, key: K) -> bool {
-        let reopen = self.open != Some(key);
+        let reopen = self.open_key() != Some(key);
         self.close();
         if reopen { self.open(key); }
         reopen
@@ -29,12 +39,12 @@ impl<K: Copy + PartialEq> Popover<K> {
 
     pub fn close(&mut self) -> bool {
         if self.open.take().is_none() { return false; }
-        self.serial = self.serial.wrapping_add(1);
+        self.revision = self.revision.wrapping_add(1);
         true
     }
 
-    pub fn dismiss(&mut self, owner: impl Hash, generation: Option<u64>) -> bool {
-        generation.is_none_or(|g| g == self.generation(owner)) && self.close()
+    pub fn dismiss(&mut self, generation: Option<u64>) -> bool {
+        self.open.is_some_and(|(_, id)| generation.is_none_or(|g| g == id)) && self.close()
     }
 }
 
@@ -91,10 +101,6 @@ impl<A> PopoverMenu<A> {
             separators: lines.into_iter().map(|y| inner(y - 0.5, 1.)).collect(),
             surface, viewport: body, content_height, rows,
         }
-    }
-
-    pub fn transient(&self, generation: u64, opener: Rect) -> NonmodalTransient {
-        NonmodalTransient { generation, opener, bounds: self.surface.outline, consume_outside: true }
     }
 
     pub fn paint_surface<T, O>(&self, ctx: &mut PaintCtx<'_, T, O>, style: &MenuStyle) {

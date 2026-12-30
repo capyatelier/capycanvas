@@ -136,6 +136,7 @@ pub enum RoutedContentEvent {
         button: MouseButton,
         position_physical: [f32; 2],
         time: InputTimestamp,
+        dismiss_surfaces: Arc<[ctk_scene::SurfaceId]>,
     },
     PointerHover(Option<([f32; 2], u64)>),
     Touch(Vec<ContentTouch>),
@@ -156,7 +157,11 @@ pub enum RoutedContentEvent {
     },
     Scroll(ContentScroll),
     StopScroll,
-    Contact { batch: ContentBatch, route: ContactRoute },
+    Contact {
+        batch: ContentBatch,
+        route: ContactRoute,
+        dismiss_surfaces: Arc<[ctk_scene::SurfaceId]>,
+    },
     PenSurfaceContact { batch: ContentBatch },
     PencilSettings(content_input::PencilSettings),
     PencilGesture {
@@ -173,24 +178,13 @@ pub trait ContentEventSink: ctk_loop::MaybeSend + ctk_loop::MaybeSync + 'static 
     fn on_content_event(&self, event: RoutedContentEvent);
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-struct PendingDismissal {
-    menu: Option<u64>,
-    transient: Option<u64>,
-    content: Option<u64>,
-}
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct PendingDismissal { popups: Arc<[ctk_scene::SurfaceId]>, surfaces: Arc<[ctk_scene::SurfaceId]> }
 
 impl PendingDismissal {
-    const NONE: Self = Self { menu: None, transient: None, content: None };
-
-    const fn is_empty(self) -> bool {
-        self.menu.is_none() && self.transient.is_none() && self.content.is_none()
-    }
-
-    const fn with_content(mut self, generation: u64) -> Self {
-        self.content = Some(generation);
-        self
-    }
+    fn is_empty(&self) -> bool { self.popups.is_empty() && self.surfaces.is_empty() }
+    fn with_popups(mut self, ids: Arc<[ctk_scene::SurfaceId]>) -> Self { self.popups = ctk_scene::merge_surface_ids(&self.popups, &ids); self }
+    fn with_surfaces(mut self, ids: Arc<[ctk_scene::SurfaceId]>) -> Self { self.surfaces = ctk_scene::merge_surface_ids(&self.surfaces, &ids); self }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -307,7 +301,7 @@ impl SecondTap {
     }
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 struct ContactCapture {
     pos: [f32; 2],
     target: CaptureTarget,
@@ -315,11 +309,11 @@ struct ContactCapture {
 }
 
 impl ContactCapture {
-    const fn new(pos: [f32; 2], target: CaptureTarget) -> Self {
-        Self { pos, target, deferred: PendingDismissal::NONE }
+    fn new(pos: [f32; 2], target: CaptureTarget) -> Self {
+        Self { pos, target, deferred: PendingDismissal::default() }
     }
 
-    const fn with_deferred(pos: [f32; 2], target: CaptureTarget, deferred: PendingDismissal) -> Self {
+    fn with_deferred(pos: [f32; 2], target: CaptureTarget, deferred: PendingDismissal) -> Self {
         Self { pos, target, deferred }
     }
 }
@@ -341,12 +335,13 @@ struct PendingTouchRecord {
     down_pos: [f32; 2],
     down_time: InputTimestamp,
     scale: f32,
+    dismiss_surfaces: Arc<[ctk_scene::SurfaceId]>,
     moves: Vec<([f32; 2], InputTimestamp)>,
 }
 
 impl PendingTouchRecord {
-    fn new(slot: i32, id: u64, down_pos: [f32; 2], down_time: InputTimestamp, scale: f32) -> Self {
-        Self { slot, id, down_pos, down_time, scale, moves: Vec::new() }
+    fn new(slot: i32, id: u64, down_pos: [f32; 2], down_time: InputTimestamp, scale: f32, dismiss_surfaces: Arc<[ctk_scene::SurfaceId]>) -> Self {
+        Self { slot, id, down_pos, down_time, scale, dismiss_surfaces, moves: Vec::new() }
     }
     fn chord_eligible(&self, event_ns: u64) -> bool {
         event_ns.saturating_sub(self.down_time.event_ns) <= ctk::CHORD_NS
@@ -365,14 +360,18 @@ struct PendingEdgeContact {
     record: PendingTouchRecord,
     presentation: Option<PinnedPresentation>,
     candidate: ctk_scene::PresentedEdgeCandidate,
-    dismissal: Option<ctk_scene::PresentedContentDismissal>,
+    plan: Option<ctk_scene::CanvasSurfacePlan>,
 }
 
 #[derive(Clone, Debug)]
 struct PendingDismissContact {
     record: PendingTouchRecord,
-    dismissal: ctk_scene::PresentedContentDismissal,
+    plan: ctk_scene::SurfaceDecision,
+    touch_slop: f32,
 }
+
+#[derive(Clone, Copy)]
+struct PressQuery { pos: [f32; 2], kind: ctk_scene::HitPointerKind, allow_dismiss: bool, primary: bool, controls_ignored: bool }
 
 struct PendingTouchSample {
     scale: f32,
@@ -390,6 +389,7 @@ struct EdgeBackContact {
     viewport: [f32; 2],
     insets: [f32; 2],
     blocked: Vec<ctk_scene::Rect>,
+    dismiss_surfaces: Arc<[ctk_scene::SurfaceId]>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -536,6 +536,7 @@ pub enum RouterAction {
         button: MouseButton,
         position_physical: [f32; 2],
         time: InputTimestamp,
+        dismiss_surfaces: Arc<[ctk_scene::SurfaceId]>,
     },
     ContentPointerHover(Option<([f32; 2], u64)>),
     ContentTouch(Vec<ContentTouch>),
@@ -556,7 +557,11 @@ pub enum RouterAction {
     },
     ContentScroll(ContentScroll),
     ContentStopScroll,
-    ContentContact { batch: ContentBatch, route: ContactRoute },
+    ContentContact {
+        batch: ContentBatch,
+        route: ContactRoute,
+        dismiss_surfaces: Arc<[ctk_scene::SurfaceId]>,
+    },
     PenSurfaceContact { batch: ContentBatch },
     ContentBlur,
     ContentEndHeldPens,
@@ -589,7 +594,7 @@ pub enum TouchCancelReason {
     Turn,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct ContentTouch {
     pub route: ContactRoute,
     pub id: u64,
@@ -598,6 +603,7 @@ pub struct ContentTouch {
     pub time: InputTimestamp,
     pub cancel_reason: TouchCancelReason,
     pub navigation_only: bool,
+    pub dismiss_surfaces: Arc<[ctk_scene::SurfaceId]>,
 }
 
 const MOUSE_HOVER: PointerSource = PointerSource::Mouse { button: MouseButton::Primary };
@@ -605,13 +611,18 @@ const MOUSE_HOVER: PointerSource = PointerSource::Mouse { button: MouseButton::P
 enum PressRoute {
     Ignored,
     Menu { generation: u64, rows_id: u64, row: Option<usize>, controls_ignored: bool },
-    Dismiss { menu: Option<u64>, transient: Option<u64> },
-    Ui { presentation: Arc<crate::state::PresentedHitSnapshot>, transient: Option<u64>, exclusive: bool },
+    Dismiss { popups_down: Arc<[ctk_scene::SurfaceId]>, popups_up: Arc<[ctk_scene::SurfaceId]> },
+    Ui {
+        presentation: Arc<crate::state::PresentedHitSnapshot>,
+        popup_down: Arc<[ctk_scene::SurfaceId]>,
+        popup_up: Arc<[ctk_scene::SurfaceId]>,
+        popup_state: ctk_scene::PopupPressState,
+        exclusive: bool,
+    },
     Content {
         presentation: Arc<crate::state::PresentedHitSnapshot>,
-        transient: Option<u64>,
         edge_candidate: Option<(ctk_scene::PresentedEdgeCandidate, PinnedPresentation)>,
-        content_dismissal: Option<ctk_scene::PresentedContentDismissal>,
+        canvas_plan: Option<Box<ctk_scene::CanvasSurfacePlan>>,
     },
 }
 
@@ -665,9 +676,6 @@ pub struct InputRouter {
     trackpad_touches: HashMap<u64, (u64, [f32; 2])>,
     trackpad_ignored: bool,
     tooltip_generation: Option<u64>,
-    dismissed_menu: Option<u64>,
-    dismissed_transient: Option<u64>,
-    dismissed_content: Option<u64>,
     arbiter: ContactArbiter,
     last_synced_policy: PalmPolicy,
     scroll_stream: ScrollStream,
@@ -708,9 +716,6 @@ impl InputRouter {
             trackpad_touches: HashMap::new(),
             trackpad_ignored: false,
             tooltip_generation: None,
-            dismissed_menu: None,
-            dismissed_transient: None,
-            dismissed_content: None,
             arbiter: ContactArbiter::default(),
             last_synced_policy: PalmPolicy::default(),
             scroll_stream: ScrollStream::default(),
@@ -752,18 +757,52 @@ impl InputRouter {
         emit(RouterAction::ContentScroll(content));
     }
 
+    fn pending_blockers_live(&self, blockers: &[ctk_scene::SurfaceId]) -> bool {
+        if blockers.is_empty() {
+            return true;
+        }
+        let snap = self.shared.ui.presented_hits.load();
+        let sync = self.shared.ui.surface_sync();
+        blockers.iter().all(|id| {
+            sync.is_live(*id)
+                && !sync.is_dismissed_blocking(*id)
+                && snap.regions.surfaces().iter().any(|s| s.id == *id)
+        })
+    }
+
     fn pending_edge_is_live(&self, pending: &PendingEdgeContact) -> bool {
         let snap = self.shared.ui.presented_hits.load();
         snap.regions.edge_candidate().map(|c| c.revision) == Some(pending.candidate.revision)
-            && pending.dismissal.as_ref().is_none_or(|d| snap.regions.content_dismissal().map(|c| c.generation) == Some(d.generation))
+            && pending.plan.as_ref().is_none_or(|p| self.pending_blockers_live(&p.touch.blocking_after_down))
     }
 
-    fn pending_dismiss_is_live(&self, pending: &PendingDismissContact) -> bool {
-        self.shared.ui.presented_hits.load().regions.content_dismissal().map(|c| c.generation) == Some(pending.dismissal.generation)
+    fn expire_stale_pending_dismiss(&mut self, skip_slot: Option<i32>) -> bool {
+        let Some(pending) = self.pending_dismiss.as_ref() else { return false };
+        if self.pending_blockers_live(&pending.plan.blocking_after_down) {
+            return true;
+        }
+        let slot = self.pending_dismiss.take().unwrap().record.slot;
+        if skip_slot != Some(slot) {
+            self.set_slot_target(slot, CaptureTarget::Swallowed);
+        }
+        false
     }
 
     fn pending_edge_can_reach_content(pending: &PendingEdgeContact) -> bool {
-        pending.dismissal.as_ref().is_none_or(|d| !d.consume_touch)
+        pending.plan.as_ref().is_none_or(|p| !p.touch.blocks_canvas)
+    }
+
+    fn retire_stale_pending_edge(&mut self, pending: PendingEdgeContact) {
+        let Some((_, capture)) = self.touch_contacts.get_mut(&pending.record.slot) else { return };
+        if let Some(plan) = pending.plan {
+            let ids = plan.touch.surface_up;
+            if !ids.is_empty() || !capture.deferred.is_empty() {
+                capture.target = CaptureTarget::PopupDismissal;
+                capture.deferred = std::mem::take(&mut capture.deferred).with_surfaces(ids);
+                return;
+            }
+        }
+        capture.target = CaptureTarget::Swallowed;
     }
 
     fn prune_consuming_pending_edge(pending: &mut PendingEdgeContact, time_ns: u64) {
@@ -833,7 +872,7 @@ impl InputRouter {
             .touch_contacts
             .values()
             .filter(|(_, c)| !c.target.is_ignored())
-            .map(|&(id, c)| (id, c.pos))
+            .map(|(id, c)| (*id, c.pos))
             .collect();
         active.sort_unstable_by_key(|&(id, _)| id);
         active
@@ -872,7 +911,7 @@ impl InputRouter {
             let Some(slot) = self
                 .touch_contacts
                 .iter()
-                .find_map(|(&slot, &(cid, c))| (cid == id && !c.target.is_ignored()).then_some(slot))
+                .find_map(|(&slot, (cid, c))| (*cid == id && !c.target.is_ignored()).then_some(slot))
             else {
                 continue;
             };
@@ -883,7 +922,7 @@ impl InputRouter {
             if matches!(old_target, CaptureTarget::PendingEdge | CaptureTarget::PendingDismiss) {
                 if let Some((_, c)) = self.touch_contacts.get_mut(&slot) {
                     c.target = CaptureTarget::Suppressed;
-                    c.deferred = PendingDismissal::NONE;
+                    c.deferred = PendingDismissal::default();
                 }
                 self.arbiter.suppress_touch(id);
                 self.cancel_pending_slot(slot);
@@ -895,7 +934,7 @@ impl InputRouter {
             let Some(cancel_reason) = cancel_reason else { continue };
             if let Some((_, c)) = self.touch_contacts.get_mut(&slot) {
                 c.target = CaptureTarget::Suppressed;
-                c.deferred = PendingDismissal::NONE;
+                c.deferred = PendingDismissal::default();
             }
             if old_target == CaptureTarget::EdgeBack {
                 self.cancel_edge_back(time.event_ns);
@@ -1041,7 +1080,7 @@ impl InputRouter {
                 });
             }
             if let Some((menu, _)) = self.active_menu() {
-                self.dismiss_menu(menu.generation, time.event_ns);
+                self.apply_surface_dismissal(Arc::from([ctk_scene::SurfaceId::menu(menu.generation)]), time.event_ns);
             }
             emit(RouterAction::ContentEndHeldPens);
         } else {
@@ -1061,7 +1100,7 @@ impl InputRouter {
             if let Some(capture) = self.pen_captures.get_mut(&tool_id) {
                 let (pos, old_target) = (capture.pos, capture.target);
                 capture.target = CaptureTarget::Suppressed;
-                capture.deferred = PendingDismissal::NONE;
+                capture.deferred = PendingDismissal::default();
                 self.cancel_capture(old_target, PointerSource::Pen { tool_id }, pos, time.event_ns);
             }
         }
@@ -1130,83 +1169,75 @@ impl InputRouter {
         !self.touch_contacts.is_empty() || !self.pending_touch.is_empty()
     }
 
-    pub fn hits_ui(&self, pos: [f32; 2]) -> bool {
-        self.hits_ui_for(pos, false)
-    }
-
-    pub fn hits_ui_for(&self, pos: [f32; 2], is_touch: bool) -> bool {
+    pub fn hits_ui(&self, pos: [f32; 2], kind: ctk_scene::HitPointerKind) -> bool {
         if !self.hits_ready(None) {
             return false;
         }
         let snap = self.shared.ui.presented_hits.load();
-        self.active_menu_in(&snap).is_some_and(|m| m.contains(pos, snap.regions.corner_curve())) || snap.opaque_hit_at(pos, is_touch).is_some()
+        let sync = self.shared.ui.surface_sync();
+        self.active_menu_in(&snap, &sync).is_some_and(|m| m.contains(pos, snap.regions.corner_curve()))
+            || snap.opaque_hit_for(pos, kind).is_some()
     }
 
     pub fn window_part_at(&self, pos: [f32; 2]) -> Option<ctk_scene::WindowPart> {
-        let regions = &self.shared.ui.presented_hits.load().regions;
-        (self.active_menu().is_none() && regions.1.is_none()).then(|| regions.window_part_at(pos)).flatten()
+        let snap = self.shared.ui.presented_hits.load();
+        let sync = self.shared.ui.surface_sync();
+        let inactive = sync.inactive_popups_in(&snap);
+        (!snap.regions.has_active_popup(&inactive))
+            .then(|| snap.regions.window_part_at(pos))
+            .flatten()
     }
 
     pub fn caption_band(&self) -> Option<f32> {
         self.shared.ui.presented_hits.load().regions.caption_band()
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn classify_press(
-        &self,
-        snap: Option<&Arc<crate::state::PresentedHitSnapshot>>,
-        pos: [f32; 2],
-        is_touch: bool,
-        allow_dismiss: bool,
-        exempt_triggers: bool,
-        controls_ignored: bool,
-    ) -> PressRoute {
+    fn canvas_plan_in(&self, snap: &crate::state::PresentedHitSnapshot, ignored: &[ctk_scene::SurfaceId]) -> Option<ctk_scene::CanvasSurfacePlan> {
+        if ignored.is_empty() { snap.regions.canvas_plan().cloned() } else { ctk_scene::CanvasSurfacePlan::from_entries(snap.regions.surfaces(), ignored) }
+    }
+
+    fn classify_press(&self, snap: Option<&Arc<crate::state::PresentedHitSnapshot>>, query: PressQuery) -> PressRoute {
+        let is_touch = query.kind == ctk_scene::HitPointerKind::Touch;
+        let sync = self.shared.ui.surface_sync();
         let mut route = self.shared.ui.classify_presented_scene_in(snap, |snap| {
             let curve = snap.regions.corner_curve();
-            let controls_ignored = is_touch && controls_ignored && !snap.regions.preferences_open();
-            let menu = self.active_menu_in(snap);
-            if let Some(menu) = menu && let Some(pane) = menu.hit_pane(pos, curve) {
-                return (PressRoute::Menu { generation: menu.generation, rows_id: pane.rows_id, row: pane.hit_row(pos), controls_ignored }, false);
+            let controls_ignored = is_touch && query.controls_ignored && !snap.regions.preferences_open();
+            if let Some(menu) = self.active_menu_in(snap, &sync) && let Some(pane) = menu.hit_pane(query.pos, curve) {
+                return (PressRoute::Menu { generation: menu.generation, rows_id: pane.rows_id, row: pane.hit_row(query.pos), controls_ignored }, false);
             }
-            let top = snap.opaque_hit_at(pos, is_touch);
-            let ignored = controls_ignored && top.is_some_and(|r| !r.allow_finger);
-            let allow_dismiss = allow_dismiss && !ignored;
-            let transient = snap.regions.1
-                .filter(|r| allow_dismiss && self.dismissed_transient != Some(r.generation) && !r.contains(pos, curve));
-            let dismiss_menu = allow_dismiss
-                .then(|| menu.filter(|_| !exempt_triggers || !snap.regions.popup_trigger_at(pos)).map(|m| m.generation))
-                .flatten();
-            if dismiss_menu.is_some() || transient.is_some_and(|r| r.consume_outside) {
-                return (PressRoute::Dismiss { menu: dismiss_menu, transient: transient.map(|r| r.generation) }, false);
-            }
-            if ignored {
-                return (PressRoute::Ignored, false);
-            }
-            let transient = transient.map(|r| r.generation);
+            let inactive_popups = sync.inactive_popups_in(snap);
+            let top = snap.opaque_hit_for(query.pos, query.kind);
             if let Some(top) = top {
-                let exclusive = is_touch && top.exclusive_touch;
-                (PressRoute::Ui { presentation: Arc::clone(snap), transient, exclusive }, true)
-            } else {
-                let edge_candidate = is_touch
-                    .then(|| snap.regions.edge_candidate().filter(|c| c.strip_contains(pos)).cloned())
-                    .flatten();
-                let pin_edge = edge_candidate.is_some();
-                let content_dismissal = allow_dismiss
-                    .then(|| snap.regions.content_dismissal().filter(|d| !d.contains(pos, curve)).cloned())
-                    .flatten();
-                (
-                    PressRoute::Content {
-                        presentation: Arc::clone(snap),
-                        transient,
-                        edge_candidate: edge_candidate.map(|c| (c, PinnedPresentation::from_pinned(&self.shared, Arc::clone(snap)))),
-                        content_dismissal,
-                    },
-                    pin_edge,
-                )
+                if top.surface.is_some_and(|id| {
+                    id.owner != ctk_scene::SurfaceOwner::Session && !sync.is_live(id)
+                }) {
+                    return (PressRoute::Dismiss { popups_down: Arc::default(), popups_up: Arc::default() }, false);
+                }
+                if controls_ignored && !top.allow_finger { return (PressRoute::Ignored, false); }
+                let decision = if query.allow_dismiss && !snap.regions.surfaces().is_empty() {
+                    snap.regions.decide_popups(
+                        ctk_scene::SurfacePress::control(top.surface, top.steer.map(ctk_scene::SteerTarget::keep), query.kind, query.primary)
+                            .with_menu_trigger(top.menu_trigger),
+                        &inactive_popups,
+                    )
+                } else { ctk_scene::PopupDecision::default() };
+                if decision.blocks_target {
+                    return (PressRoute::Dismiss { popups_down: decision.down, popups_up: decision.up }, false);
+                }
+                return (PressRoute::Ui { presentation: Arc::clone(snap), popup_down: decision.down, popup_up: decision.up, popup_state: decision.state, exclusive: is_touch && top.exclusive_touch }, true);
             }
+            let canvas_plan = query.allow_dismiss.then(|| self.canvas_plan_in(snap, &inactive_popups)).flatten();
+            if let Some(sp) = canvas_plan.as_ref().map(|p| p.for_pointer(query.kind))
+                && sp.blocks_canvas && !sp.pending_touch_chord && (!sp.popup_down.is_empty() || !sp.popup_up.is_empty())
+            {
+                return (PressRoute::Dismiss { popups_down: Arc::clone(&sp.popup_down), popups_up: Arc::clone(&sp.popup_up) }, false);
+            }
+            let edge_candidate = is_touch.then(|| snap.regions.edge_candidate().filter(|c| c.strip_contains(query.pos)).cloned()).flatten();
+            let pin_edge = edge_candidate.is_some();
+            (PressRoute::Content { presentation: Arc::clone(snap), edge_candidate: edge_candidate.map(|c| (c, PinnedPresentation::from_pinned(&self.shared, Arc::clone(snap)))), canvas_plan: canvas_plan.map(Box::new) }, pin_edge)
         });
         if let PressRoute::Content { edge_candidate, .. } = &mut route
-            && edge_candidate.as_ref().is_some_and(|(c, _)| c.excluded(pos))
+            && edge_candidate.as_ref().is_some_and(|(c, _)| c.excluded(query.pos))
         {
             *edge_candidate = None;
         }
@@ -1214,42 +1245,50 @@ impl InputRouter {
     }
 
     fn commit_pending_dismissal(&mut self, pending: PendingDismissal, input_ns: u64) {
-        if pending.is_empty() {
-            return;
-        }
+        if pending.is_empty() { return; }
+        self.apply_surface_dismissal(ctk_scene::merge_surface_ids(&pending.popups, &pending.surfaces), input_ns);
+    }
+
+    fn resolve_close_in(
+        &self,
+        snap: &crate::state::PresentedHitSnapshot,
+        sync: &crate::state::SurfaceSyncSnapshot,
+        ids: &[ctk_scene::SurfaceId],
+    ) -> (Vec<ctk_scene::SurfaceEntry>, Vec<ctk_scene::SurfaceId>) {
+        let active: Vec<_> = snap.regions.surfaces().iter().copied()
+            .filter(|e| sync.is_live(e.id) && !(e.preset.is_popup() && sync.is_dismissed_blocking(e.id)))
+            .collect();
+        let resolved = ctk_scene::resolve_close_ids(&active, ids);
+        (active, resolved)
+    }
+
+    fn resolve_pass_through_down(&self, snap: &crate::state::PresentedHitSnapshot, ids: Arc<[ctk_scene::SurfaceId]>) -> Arc<[ctk_scene::SurfaceId]> {
+        if ids.is_empty() { return ids; }
+        let sync = self.shared.ui.surface_sync();
+        let (_, resolved) = self.resolve_close_in(snap, &sync, &ids);
+        if resolved.is_empty() { Arc::default() } else { Arc::from(resolved) }
+    }
+
+    fn apply_surface_dismissal(&mut self, ids: Arc<[ctk_scene::SurfaceId]>, input_ns: u64) {
+        if ids.is_empty() { return; }
         let snap = self.shared.ui.presented_hits.load();
-        let menu = pending.menu.filter(|&generation| {
-            self.active_menu_in(&snap).is_some_and(|m| m.generation == generation)
-        });
-        let transient = pending.transient.filter(|&generation| {
-            self.dismissed_transient != Some(generation)
-                && snap.regions.1.is_some_and(|r| r.generation == generation)
-        });
-        let content = pending.content.filter(|&generation| {
-            snap.regions.content_dismissal().is_some_and(|d| d.generation == generation)
-        });
-        self.apply_outside_dismissal(menu, transient, input_ns);
-        if let Some(generation) = content {
-            self.apply_content_dismissal(generation, input_ns);
-        }
-    }
-
-    fn apply_content_dismissal(&mut self, generation: u64, input_ns: u64) {
-        if self.dismissed_content == Some(generation) { return; }
-        self.dismissed_content = Some(generation);
+        let sync = self.shared.ui.surface_sync();
+        let (active, resolved) = self.resolve_close_in(&snap, &sync, &ids);
+        let fresh: Vec<(ctk_scene::SurfaceId, bool)> = resolved
+            .into_iter()
+            .filter(|id| !sync.is_sent(*id))
+            .filter_map(|id| {
+                let entry = active.iter().find(|e| e.id == id)?;
+                let blocking_popup = entry.preset.is_popup()
+                    && entry.preset.blocks_canvas(ctk_scene::HitPointerKind::Mouse);
+                Some((id, blocking_popup))
+            })
+            .collect();
+        if fresh.is_empty() { return; }
+        let dismiss_seq = self.shared.ui.note_sent_dismiss(&fresh);
+        let ids: Arc<[ctk_scene::SurfaceId]> = fresh.into_iter().map(|(id, _)| id).collect();
         self.note_ui_input(input_ns);
-        self.ui_tx.send(ShellUiMsg::ContentDismissed { generation, input_ns });
-    }
-
-    fn apply_outside_dismissal(&mut self, menu: Option<u64>, transient: Option<u64>, input_ns: u64) {
-        if let Some(generation) = transient {
-            self.dismissed_transient = Some(generation);
-            self.note_ui_input(input_ns);
-            self.ui_tx.send(ShellUiMsg::TransientDismissed { generation, input_ns });
-        }
-        if let Some(generation) = menu {
-            self.dismiss_menu(generation, input_ns);
-        }
+        self.ui_tx.send(ShellUiMsg::SurfacesDismissed { ids, dismiss_seq, input_ns });
     }
 
     pub fn has_active_menu(&self) -> bool {
@@ -1258,27 +1297,24 @@ impl InputRouter {
 
     pub fn has_consuming_popup(&self) -> bool {
         let snap = self.shared.ui.presented_hits.load();
-        self.active_menu_in(&snap).is_some()
-            || snap.regions.1.is_some_and(|r| r.consume_outside && self.dismissed_transient != Some(r.generation))
+        let sync = self.shared.ui.surface_sync();
+        let inactive = sync.inactive_popups_in(&snap);
+        snap.regions.has_blocking_popup(&inactive)
     }
 
-    fn active_menu_in<'a>(&self, snap: &'a crate::state::PresentedHitSnapshot) -> Option<&'a ctk_scene::PresentedMenu> {
-        if !self.shared.ui.menu_live() {
-            return None;
-        }
+    fn active_menu_in<'a>(
+        &self,
+        snap: &'a crate::state::PresentedHitSnapshot,
+        sync: &crate::state::SurfaceSyncSnapshot,
+    ) -> Option<&'a ctk_scene::PresentedMenu> {
         let menu = snap.regions.menu()?;
-        (self.dismissed_menu != Some(menu.generation)).then_some(menu)
+        sync.menu_active(menu.generation).then_some(menu)
     }
 
     fn active_menu(&self) -> Option<(ctk_scene::PresentedMenu, ctk_scene::CornerCurve)> {
         let snap = self.shared.ui.presented_hits.load();
-        self.active_menu_in(&snap).cloned().map(|menu| (menu, snap.regions.corner_curve()))
-    }
-
-    fn dismiss_menu(&mut self, generation: u64, input_ns: u64) {
-        self.dismissed_menu = Some(generation);
-        self.note_ui_input(input_ns);
-        self.ui_tx.send(ShellUiMsg::MenuDismissed { generation });
+        let sync = self.shared.ui.surface_sync();
+        self.active_menu_in(&snap, &sync).cloned().map(|menu| (menu, snap.regions.corner_curve()))
     }
 
     fn send_menu_click(
@@ -1304,7 +1340,7 @@ impl InputRouter {
 
     fn hover_at(&mut self, pos: [f32; 2], scale: f32, modifiers: KeyModifiers, time: InputTimestamp, emit: &mut impl FnMut(RouterAction)) {
         self.remember_hover(pos, MOUSE_HOVER, modifiers);
-        let over_ui = self.hits_ui(pos);
+        let over_ui = self.hits_ui(pos, ctk_scene::HitPointerKind::Mouse);
         if over_ui || self.pointer_over_chrome || self.tooltip_generation.is_some() {
             self.pointer_over_chrome = over_ui;
             if over_ui { self.note_ui_input(time.event_ns); }
@@ -1350,38 +1386,27 @@ impl InputRouter {
         self.route(emit, |router, mut emit| router.flush_touch(&mut emit));
         let pos = position_logical.unwrap_or(self.pointer_logical);
         let is_mouse = matches!(source, PointerSource::Mouse { .. });
-        match self.classify_press(None, pos, source.is_touch(), true, false, false) {
+        let kind = source.pointer_kind();
+        match self.classify_press(None, PressQuery { pos, kind, allow_dismiss: true, primary: false, controls_ignored: false }) {
             PressRoute::Ignored => false,
             PressRoute::Menu { .. } => !is_mouse,
-            PressRoute::Dismiss { menu, transient } => {
-                if is_mouse {
-                    return false;
-                }
-                self.apply_outside_dismissal(menu, transient, input_ns);
+            PressRoute::Dismiss { popups_down, popups_up } => {
+                if is_mouse { return false; }
+                self.apply_surface_dismissal(ctk_scene::merge_surface_ids(&popups_down, &popups_up), input_ns);
                 true
             }
-            PressRoute::Content { transient, content_dismissal, .. } => {
-                self.apply_outside_dismissal(None, transient, input_ns);
-                if let Some(d) = content_dismissal {
-                    if is_mouse {
-                        return false;
-                    }
-                    let consumes = if source.is_touch() { d.consume_touch } else { d.consume_pen };
-                    self.apply_content_dismissal(d.generation, input_ns);
-                    return consumes;
-                }
-                false
+            PressRoute::Content { canvas_plan, .. } => {
+                if is_mouse { return false; }
+                canvas_plan.is_some_and(|plan| {
+                    let sp = plan.for_pointer(kind);
+                    self.apply_surface_dismissal(ctk_scene::merge_surface_ids(&sp.all_popups(), &sp.all_surfaces()), input_ns);
+                    sp.blocks_canvas
+                })
             }
-            PressRoute::Ui { presentation, transient, .. } => {
-                self.apply_outside_dismissal(None, transient, input_ns);
+            PressRoute::Ui { presentation, popup_down, popup_up, popup_state, .. } => {
+                self.apply_surface_dismissal(ctk_scene::merge_surface_ids(&popup_down, &popup_up), input_ns);
                 self.note_ui_input(input_ns);
-                self.ui_tx.send(ShellUiMsg::PointerSecondary {
-                    source,
-                    position_logical: pos,
-                    modifiers,
-                    presentation: Some(presentation),
-                    input_ns,
-                });
+                self.ui_tx.send(ShellUiMsg::PointerSecondary { source, position_logical: pos, modifiers, presentation: Some(presentation), popup_state, input_ns });
                 true
             }
         }
@@ -1401,7 +1426,7 @@ impl InputRouter {
         let cancel_slots: Vec<_> = self
             .touch_contacts
             .iter()
-            .filter_map(|(&slot, &(id, capture))| retires(capture.target).then_some((slot, id, capture.target, capture.pos)))
+            .filter_map(|(&slot, (id, capture))| retires(capture.target).then_some((slot, *id, capture.target, capture.pos)))
             .collect();
         for (slot, id, target, pos) in cancel_slots {
             self.touch_contacts.remove(&slot);
@@ -1416,7 +1441,7 @@ impl InputRouter {
         let pen_entries: Vec<_> = self
             .pen_captures
             .iter()
-            .filter_map(|(&tool_id, &capture)| retires(capture.target).then_some((tool_id, capture.target, capture.pos)))
+            .filter_map(|(&tool_id, capture)| retires(capture.target).then_some((tool_id, capture.target, capture.pos)))
             .collect();
         let mut pen_tools = Vec::new();
         for (tool_id, target, pos) in pen_entries {
@@ -1491,7 +1516,7 @@ impl InputRouter {
         presentation: Option<Arc<crate::state::PresentedHitSnapshot>>,
         input_ns: u64,
     ) {
-        self.deliver_ui_pointer_with(phase, source, position_logical, modifiers, press_grant, presentation, input_ns, false, PalmTouch::NONE);
+        self.deliver_ui_pointer_with(phase, source, position_logical, modifiers, press_grant, presentation, ctk_scene::PopupPressState::NONE, input_ns, false, PalmTouch::NONE);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1503,6 +1528,7 @@ impl InputRouter {
         modifiers: KeyModifiers,
         press_grant: Option<PressGrant>,
         presentation: Option<Arc<crate::state::PresentedHitSnapshot>>,
+        popup_state: ctk_scene::PopupPressState,
         input_ns: u64,
         window_leave: bool,
         palm: PalmTouch,
@@ -1516,6 +1542,7 @@ impl InputRouter {
             modifiers,
             press_grant,
             presentation,
+            popup_state,
             input_ns,
             input_seq,
             window_leave,
@@ -1537,12 +1564,14 @@ impl InputRouter {
         let pos = self.pointer_logical;
         match target {
             CaptureTarget::Ui => self.deliver_ui_pointer_with(
-                phase, PointerSource::Mouse { button }, pos, modifiers, None, None, time.event_ns, window_leave, PalmTouch::NONE,
+                phase, PointerSource::Mouse { button }, pos, modifiers, None, None,
+                ctk_scene::PopupPressState::NONE, time.event_ns, window_leave, PalmTouch::NONE,
             ),
             CaptureTarget::Content => emit(RouterAction::ContentPointer {
                 id: 1, phase, button,
                 position_physical: Point::<WindowLogical>::from_array(pos).to_physical(OutputScale::new(scale)).to_array(),
                 time,
+                dismiss_surfaces: Arc::default(),
             }),
             CaptureTarget::ExclusiveUi | CaptureTarget::ContentNav | CaptureTarget::EdgeBack | CaptureTarget::PendingEdge | CaptureTarget::PendingDismiss | CaptureTarget::Menu { .. } | CaptureTarget::PopupDismissal | CaptureTarget::Suppressed | CaptureTarget::Swallowed => {}
         }
@@ -1582,10 +1611,20 @@ impl InputRouter {
         cancel_reason: TouchCancelReason,
         content: &mut Vec<ContentTouch>,
     ) {
+        self.deliver_touch_full(target, id, phase, position_logical, scale, press_grant, presentation, time, palm, cancel_reason, Arc::default(), content);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn deliver_touch_full(
+        &self, target: CaptureTarget, id: u64, phase: PointerPhase, position_logical: [f32; 2], scale: f32,
+        press_grant: Option<PressGrant>, presentation: Option<Arc<crate::state::PresentedHitSnapshot>>,
+        time: InputTimestamp, palm: PalmTouch, cancel_reason: TouchCancelReason,
+        dismiss_surfaces: Arc<[ctk_scene::SurfaceId]>, content: &mut Vec<ContentTouch>,
+    ) {
         match target {
             CaptureTarget::Ui | CaptureTarget::ExclusiveUi => self.deliver_ui_pointer_with(
                 phase, PointerSource::Touch { id }, position_logical, KeyModifiers::default(),
-                press_grant, presentation, time.event_ns, false, palm,
+                press_grant, presentation, ctk_scene::PopupPressState::NONE, time.event_ns, false, palm,
             ),
             CaptureTarget::Content | CaptureTarget::ContentNav => content.push(ContentTouch {
                 route: match self.content_touch_candidate {
@@ -1600,6 +1639,11 @@ impl InputRouter {
                 time,
                 cancel_reason,
                 navigation_only: target == CaptureTarget::ContentNav,
+                dismiss_surfaces: if phase == PointerPhase::Down {
+                    dismiss_surfaces
+                } else {
+                    Arc::default()
+                },
             }),
             CaptureTarget::Menu { generation, rows_id, row } => {
                 self.send_menu_contact(
@@ -1675,7 +1719,7 @@ impl InputRouter {
             c.target = CaptureTarget::Content;
             c.pos
         });
-        self.deliver_touch(
+        self.deliver_touch_full(
             CaptureTarget::Content,
             contact.id,
             PointerPhase::Down,
@@ -1685,6 +1729,8 @@ impl InputRouter {
             None,
             contact.down_time,
             PalmTouch::NONE,
+            TouchCancelReason::Rollback,
+            contact.dismiss_surfaces,
             content,
         );
         if let Some(pos) = moved_pos && pos != contact.down_pos {
@@ -1724,6 +1770,7 @@ impl InputRouter {
         time: InputTimestamp,
         cfg: crate::state::EditorEdgeBack,
         viewport: [f32; 2],
+        dismiss_surfaces: Arc<[ctk_scene::SurfaceId]>,
         ) -> bool {
         self.edge_back.reset();
         let event = Self::edge_back_event(id, PointerPhase::Down, pos, viewport, time).with_policy(cfg.policy);
@@ -1740,6 +1787,7 @@ impl InputRouter {
                 viewport,
                 insets: cfg.insets,
                 blocked: cfg.blocked,
+                dismiss_surfaces,
             });
             true
         } else {
@@ -1776,7 +1824,7 @@ impl InputRouter {
             ctk::EdgeBackStep::Tracking => false,
             ctk::EdgeBackStep::Claimed => {
                 if let Some((_, c)) = self.touch_contacts.get_mut(&slot) {
-                    c.deferred = PendingDismissal::NONE;
+                    c.deferred = PendingDismissal::default();
                 }
                 self.content_touch_candidate = None;
                 self.send_back_gesture(BackGesturePhase::Started, time.event_ns);
@@ -1809,7 +1857,7 @@ impl InputRouter {
                     if let Some((_, c)) = self.touch_contacts.get_mut(&slot) {
                         c.target = CaptureTarget::Content;
                     }
-                    self.deliver_touch(
+                    self.deliver_touch_full(
                         CaptureTarget::Content,
                         contact.id,
                         PointerPhase::Down,
@@ -1819,6 +1867,8 @@ impl InputRouter {
                         None,
                         contact.down_time,
                         PalmTouch::NONE,
+                        TouchCancelReason::Rollback,
+                        contact.dismiss_surfaces,
                         content,
                     );
                     self.deliver_touch(
@@ -1847,7 +1897,11 @@ impl InputRouter {
         record: &PendingTouchRecord,
         content: &mut Vec<ContentTouch>,
     ) {
-        self.deliver_touch(target, record.id, PointerPhase::Down, record.down_pos, record.scale, None, None, record.down_time, PalmTouch::NONE, content);
+        self.deliver_touch_full(
+            target, record.id, PointerPhase::Down, record.down_pos, record.scale,
+            None, None, record.down_time, PalmTouch::NONE, TouchCancelReason::Rollback,
+            Arc::clone(&record.dismiss_surfaces), content,
+        );
         for &(pos, time) in &record.moves {
             self.deliver_touch(target, record.id, PointerPhase::Move, pos, record.scale, None, None, time, PalmTouch::NONE, content);
         }
@@ -1874,20 +1928,21 @@ impl InputRouter {
     fn finish_pending_content(
         &mut self,
         record: PendingTouchRecord,
-        dismissal: Option<ctk_scene::PresentedContentDismissal>,
+        plan: Option<ctk_scene::CanvasSurfacePlan>,
         end: Option<(PointerPhase, ContactCapture, f32, InputTimestamp)>,
         time_ns: u64,
         content: &mut Vec<ContentTouch>,
     ) {
-        let deferred = match end {
-            Some((_, capture, ..)) => capture.deferred,
-            None => self.touch_contacts.get(&record.slot).map_or(PendingDismissal::NONE, |(_, c)| c.deferred),
+        let deferred = match &end {
+            Some((_, capture, ..)) => capture.deferred.clone(),
+            None => self.touch_contacts.get(&record.slot).map_or_else(PendingDismissal::default, |(_, c)| c.deferred.clone()),
         };
-        let combined = match &dismissal {
-            Some(d) => deferred.with_content(d.generation),
+        let blocks = plan.as_ref().is_some_and(|p| p.touch.blocks_canvas);
+        let combined = match plan {
+            Some(p) => deferred.with_surfaces(p.touch.surface_up),
             None => deferred,
         };
-        if dismissal.as_ref().is_some_and(|d| d.consume_touch) {
+        if blocks {
             if matches!(end, Some((PointerPhase::Up, ..))) {
                 self.commit_pending_dismissal(combined, time_ns);
             } else if let Some((_, capture)) = self.touch_contacts.get_mut(&record.slot) {
@@ -1898,7 +1953,7 @@ impl InputRouter {
         }
         if let Some((_, capture)) = self.touch_contacts.get_mut(&record.slot) {
             capture.target = CaptureTarget::Content;
-            capture.deferred = combined;
+            capture.deferred = combined.clone();
         }
         self.replay_pending_to_content(CaptureTarget::Content, &record, content);
         if let Some((phase, capture, scale, time)) = end {
@@ -1912,8 +1967,8 @@ impl InputRouter {
     fn resolve_pending_edge_on_move(&mut self, slot: i32, pos: [f32; 2], scale: f32, time: InputTimestamp, content: &mut Vec<ContentTouch>) {
         let Some(pending) = self.pending_edge.as_ref().filter(|p| p.record.slot == slot) else { return };
         if !self.pending_edge_is_live(pending) {
-            self.pending_edge = None;
-            self.set_slot_target(slot, CaptureTarget::Swallowed);
+            let pending = self.pending_edge.take().unwrap();
+            self.retire_stale_pending_edge(pending);
             return;
         }
         let elapsed = time.event_ns.saturating_sub(pending.record.down_time.event_ns);
@@ -1935,8 +1990,8 @@ impl InputRouter {
             return;
         }
         let pending = self.pending_edge.take().unwrap();
-        let Some(&(_, capture)) = self.touch_contacts.get(&slot) else { return };
-        self.finish_pending_content(pending.record, pending.dismissal, Some((PointerPhase::Move, capture, scale, time)), time.event_ns, content);
+        let Some((_, capture)) = self.touch_contacts.get(&slot).cloned() else { return };
+        self.finish_pending_content(pending.record, pending.plan, Some((PointerPhase::Move, capture, scale, time)), time.event_ns, content);
     }
 
     fn resolve_pending_edge_on_end(&mut self, slot: i32, capture: ContactCapture, phase: PointerPhase, scale: f32, time: InputTimestamp, content: &mut Vec<ContentTouch>) {
@@ -1946,8 +2001,12 @@ impl InputRouter {
             return;
         }
         if !self.pending_edge_is_live(pending) {
-            self.pending_edge = None;
-            self.commit_pending_dismissal(capture.deferred, time.event_ns);
+            let pending = self.pending_edge.take().unwrap();
+            let combined = match pending.plan {
+                Some(p) => capture.deferred.with_surfaces(p.touch.surface_up),
+                None => capture.deferred,
+            };
+            self.commit_pending_dismissal(combined, time.event_ns);
             return;
         }
         let held = time.event_ns.saturating_sub(pending.record.down_time.event_ns) >= pending.candidate.hold_ns;
@@ -1961,21 +2020,19 @@ impl InputRouter {
             return;
         }
         let pending = self.pending_edge.take().unwrap();
-        self.finish_pending_content(pending.record, pending.dismissal, Some((PointerPhase::Up, capture, scale, time)), time.event_ns, content);
+        self.finish_pending_content(pending.record, pending.plan, Some((PointerPhase::Up, capture, scale, time)), time.event_ns, content);
     }
 
     fn resolve_pending_dismiss_on_move(&mut self, slot: i32, pos: [f32; 2], time: InputTimestamp) {
-        let Some(pending) = self.pending_dismiss.as_ref().filter(|p| p.record.slot == slot) else { return };
-        if !self.pending_dismiss_is_live(pending) {
-            self.pending_dismiss = None;
-            self.set_slot_target(slot, CaptureTarget::Swallowed);
-            return;
-        }
-        if ctk::GestureAxis::motion(pending.record.down_pos, pos, pending.dismissal.touch_slop).is_some() {
+        if self.pending_dismiss.as_ref().is_none_or(|p| p.record.slot != slot) { return; }
+        if !self.expire_stale_pending_dismiss(None) { return; }
+        let pending = self.pending_dismiss.as_ref().unwrap();
+        if ctk::GestureAxis::motion(pending.record.down_pos, pos, pending.touch_slop).is_some() {
             let pending = self.pending_dismiss.take().unwrap();
             if let Some((_, capture)) = self.touch_contacts.get_mut(&slot) {
                 capture.target = CaptureTarget::PopupDismissal;
-                capture.deferred = capture.deferred.with_content(pending.dismissal.generation);
+                capture.deferred = std::mem::take(&mut capture.deferred)
+                    .with_surfaces(pending.plan.surface_up);
             }
         } else {
             self.pending_dismiss.as_mut().unwrap().record.record_move(pos, time, false);
@@ -1983,12 +2040,11 @@ impl InputRouter {
     }
 
     fn resolve_pending_dismiss_on_end(&mut self, slot: i32, phase: PointerPhase, time: InputTimestamp, deferred: PendingDismissal) {
-        let Some(pending) = self.pending_dismiss.as_ref().filter(|p| p.record.slot == slot) else { return };
-        let live = phase == PointerPhase::Up && self.pending_dismiss_is_live(pending);
-        let pending = self.pending_dismiss.take().unwrap();
-        if phase == PointerPhase::Up {
-            let combined = if live { deferred.with_content(pending.dismissal.generation) } else { deferred };
-            self.commit_pending_dismissal(combined, time.event_ns);
+        if self.pending_dismiss.as_ref().is_none_or(|p| p.record.slot != slot) { return; }
+        let live = phase == PointerPhase::Up && self.expire_stale_pending_dismiss(Some(slot));
+        let pending = self.pending_dismiss.take();
+        if let Some(p) = pending.filter(|_| live) {
+            self.commit_pending_dismissal(deferred.with_surfaces(p.plan.surface_up), time.event_ns);
         }
     }
 
@@ -1996,14 +2052,11 @@ impl InputRouter {
         if self.pending_edge.is_some() || self.pending_dismiss.is_some() {
             self.flush_touch_up_to(time_ns, emit);
         }
-        if let Some(pending) = self.pending_dismiss.as_ref() && !self.pending_dismiss_is_live(pending) {
-            let pending = self.pending_dismiss.take().unwrap();
-            self.set_slot_target(pending.record.slot, CaptureTarget::Swallowed);
-        }
+        let _ = self.expire_stale_pending_dismiss(None);
         let Some(pending) = self.pending_edge.as_ref() else { return };
         if !self.pending_edge_is_live(pending) {
             let pending = self.pending_edge.take().unwrap();
-            self.set_slot_target(pending.record.slot, CaptureTarget::Swallowed);
+            self.retire_stale_pending_edge(pending);
             return;
         }
         if !Self::pending_edge_can_reach_content(pending) {
@@ -2015,37 +2068,43 @@ impl InputRouter {
         }
         let pending = self.pending_edge.take().unwrap();
         let mut content = Vec::new();
-        self.finish_pending_content(pending.record, pending.dismissal, None, time_ns, &mut content);
+        self.finish_pending_content(pending.record, pending.plan, None, time_ns, &mut content);
         if !content.is_empty() { emit(RouterAction::ContentTouch(content)); }
     }
 
     fn handle_second_touch_for_pending(&mut self, new_slot: i32, new_is_content: bool, time: InputTimestamp, content: &mut Vec<ContentTouch>) -> Option<CaptureTarget> {
-        let (record, dismissal, live) = if let Some(p) = self.pending_edge.as_ref() {
-            let live = self.pending_edge_is_live(p);
+        let (record, plan) = if let Some(p) = self.pending_edge.as_ref() {
+            if !self.pending_edge_is_live(p) {
+                let p = self.pending_edge.take().unwrap();
+                if p.record.slot != new_slot {
+                    self.retire_stale_pending_edge(p);
+                }
+                return None;
+            }
             let p = self.pending_edge.take().unwrap();
-            (p.record, p.dismissal, live)
+            (p.record, p.plan)
         } else {
-            let p = self.pending_dismiss.as_ref()?;
-            let live = self.pending_dismiss_is_live(p);
-            let p = self.pending_dismiss.take().unwrap();
-            (p.record, Some(p.dismissal), live)
+            if !self.expire_stale_pending_dismiss(Some(new_slot)) {
+                return None;
+            }
+            let p = self.pending_dismiss.take()?;
+            let wrapped = ctk_scene::CanvasSurfacePlan { touch: p.plan, ..Default::default() };
+            (p.record, Some(wrapped))
         };
         if record.slot == new_slot { return None; }
-        if !live {
-            self.set_slot_target(record.slot, CaptureTarget::Swallowed);
-            return None;
-        }
         if new_is_content && record.chord_eligible(time.event_ns) {
-            let target = if dismissal.as_ref().is_some_and(|d| d.consume_touch) { CaptureTarget::ContentNav } else { CaptureTarget::Content };
+            let target = if plan.as_ref().is_some_and(|p| p.touch.blocks_canvas) { CaptureTarget::ContentNav } else { CaptureTarget::Content };
             self.set_slot_target(record.slot, target);
             self.replay_pending_to_content(target, &record, content);
             return Some(target);
         }
         if !new_is_content {
-            self.set_slot_target(record.slot, CaptureTarget::PopupDismissal);
+            if let Some((_, capture)) = self.touch_contacts.get_mut(&record.slot) {
+                capture.target = CaptureTarget::PopupDismissal;
+            }
             return None;
         }
-        self.finish_pending_content(record, dismissal, None, time.event_ns, content);
+        self.finish_pending_content(record, plan, None, time.event_ns, content);
         None
     }
 
@@ -2073,13 +2132,13 @@ impl InputRouter {
                     self.replace_touch_contact(slot, (contact_id, ContactCapture::new(pos, CaptureTarget::Suppressed)), scale, time, content);
                     return;
                 }
-                let exclusive_touch_held = self.touch_contacts.iter().any(|(&existing, &(_, c))| existing != slot && c.target == CaptureTarget::ExclusiveUi);
+                let exclusive_touch_held = self.touch_contacts.iter().any(|(&existing, (_, c))| existing != slot && c.target == CaptureTarget::ExclusiveUi);
                 if exclusive_touch_held {
                     self.replace_touch_contact(slot, (contact_id, ContactCapture::new(pos, CaptureTarget::Swallowed)), scale, time, content);
                     return;
                 }
                 let preserve_mouse = self.pointer_capture.is_some();
-                let route = self.classify_press(snapshot, pos, true, !preserve_mouse, true, self.arbiter.controls_ignored());
+                let route = self.classify_press(snapshot, PressQuery { pos, kind: ctk_scene::HitPointerKind::Touch, allow_dismiss: !preserve_mouse, primary: true, controls_ignored: self.arbiter.controls_ignored() });
                 self.second_tap.note_press(PointerSource::Touch { id: contact_id }, pos, time.event_ns, &route, &self.shared.shell.layout.load());
                 if matches!(route, PressRoute::Ignored) {
                     self.arbiter.suppress_touch(contact_id);
@@ -2100,9 +2159,9 @@ impl InputRouter {
                     && self.pointer_capture.is_none()
                     && !self.pen_captures.values().any(|c| !c.target.is_ignored())
                     && !self.arbiter.pen_active();
-                let content_nav_active = self.touch_contacts.iter().any(|(&s, &(_, c))| s != slot && c.target == CaptureTarget::ContentNav);
+                let content_nav_active = self.touch_contacts.iter().any(|(&s, (_, c))| s != slot && c.target == CaptureTarget::ContentNav);
                 let mut touch_palm = PalmTouch::NONE;
-                let (mut target, presentation, edge_back_cfg, deferred) = match route {
+                let (mut target, presentation, edge_back_cfg, deferred, dismiss_surfaces) = match route {
                     PressRoute::Ignored => return,
                     PressRoute::Menu { generation, rows_id, row, controls_ignored } => {
                         let target = CaptureTarget::Menu { generation, rows_id, row };
@@ -2111,47 +2170,76 @@ impl InputRouter {
                         self.deliver_touch(target, contact_id, phase, pos, scale, None, None, time, touch_palm, content);
                         return;
                     }
-                    PressRoute::Dismiss { menu, transient } => {
-                        let deferred = PendingDismissal { menu, transient, content: None };
+                    PressRoute::Dismiss { popups_down, popups_up } => {
+                        self.apply_surface_dismissal(popups_down, time.event_ns);
+                        let deferred = PendingDismissal::default().with_popups(popups_up);
                         self.replace_touch_contact(slot, (contact_id, ContactCapture::with_deferred(pos, CaptureTarget::PopupDismissal, deferred)), scale, time, content);
                         return;
                     }
-                    PressRoute::Ui { presentation, transient, exclusive } => (
-                        if exclusive { CaptureTarget::ExclusiveUi } else { CaptureTarget::Ui },
-                        Some(presentation),
-                        None,
-                        PendingDismissal { menu: None, transient, content: None },
-                    ),
-                    PressRoute::Content { presentation, transient, edge_candidate, content_dismissal } => {
-                        let transient_only = PendingDismissal { menu: None, transient, content: None };
+                    PressRoute::Ui { presentation, popup_down, popup_up, popup_state, exclusive } => {
+                        self.apply_surface_dismissal(popup_down, time.event_ns);
+                        let target = if exclusive { CaptureTarget::ExclusiveUi } else { CaptureTarget::Ui };
+                        let deferred = PendingDismissal::default().with_popups(popup_up);
+                        self.replace_touch_contact(slot, (contact_id, ContactCapture::with_deferred(pos, target, deferred)), scale, time, content);
+                        self.deliver_ui_pointer_with(
+                            PointerPhase::Down, PointerSource::Touch { id: contact_id }, pos, KeyModifiers::default(),
+                            press_grant, Some(presentation), popup_state, time.event_ns, false, touch_palm,
+                        );
+                        return;
+                    }
+                    PressRoute::Content { presentation, edge_candidate, canvas_plan } => {
+                        let popup_down = canvas_plan.as_ref().map_or_else(Arc::default, |p| Arc::clone(&p.touch.popup_down));
+                        let popup_up = canvas_plan.as_ref().map_or_else(Arc::default, |p| Arc::clone(&p.touch.popup_up));
+                        let popup_only = PendingDismissal::default().with_popups(popup_up);
+                        let touch_down = canvas_plan.as_ref().map_or_else(Arc::default, |p| Arc::clone(&p.touch.surface_down));
+                        let blocks_or_nav = canvas_plan.as_ref().is_some_and(|p| p.touch.blocks_canvas)
+                            || joined_target == Some(CaptureTarget::ContentNav)
+                            || content_nav_active;
+                        let pass_down = if blocks_or_nav {
+                            self.apply_surface_dismissal(ctk_scene::merge_surface_ids(&popup_down, &touch_down), time.event_ns);
+                            Arc::default()
+                        } else {
+                            self.apply_surface_dismissal(popup_down, time.event_ns);
+                            self.resolve_pass_through_down(&presentation, touch_down)
+                        };
                         if let Some(joined) = joined_target {
-                            (joined, None, None, transient_only)
+                            (joined, None, None, popup_only, pass_down)
                         } else if content_nav_active {
-                            (CaptureTarget::ContentNav, None, None, transient_only)
+                            (CaptureTarget::ContentNav, None, None, popup_only, Arc::default())
                         } else {
                             if single && let Some((candidate, pinned)) = edge_candidate {
                                 self.pending_edge = Some(PendingEdgeContact {
-                                    record: PendingTouchRecord::new(slot, contact_id, pos, time, scale),
+                                    record: PendingTouchRecord::new(slot, contact_id, pos, time, scale, pass_down),
                                     presentation: Some(pinned),
                                     candidate,
-                                    dismissal: content_dismissal,
+                                    plan: canvas_plan.map(|p| *p),
                                 });
-                                self.replace_touch_contact(slot, (contact_id, ContactCapture::with_deferred(pos, CaptureTarget::PendingEdge, transient_only)), scale, time, content);
+                                self.replace_touch_contact(slot, (contact_id, ContactCapture::with_deferred(pos, CaptureTarget::PendingEdge, popup_only)), scale, time, content);
                                 return;
                             }
-                            let mut deferred = transient_only;
-                            if let Some(d) = content_dismissal {
-                                if !d.consume_touch {
-                                    deferred = deferred.with_content(d.generation);
-                                } else if d.pending_touch_chord && single {
+                            let mut deferred = popup_only;
+                            if let Some(plan) = canvas_plan {
+                                if !plan.touch.blocks_canvas {
+                                    let multi_content = self.touch_contacts.iter().any(|(&s, (_, c))| s != slot && c.target == CaptureTarget::Content);
+                                    if multi_content {
+                                        for (&s, (_, c)) in self.touch_contacts.iter_mut() {
+                                            if s != slot && c.target == CaptureTarget::Content {
+                                                c.deferred.surfaces = Arc::default();
+                                            }
+                                        }
+                                    } else {
+                                        deferred = deferred.with_surfaces(plan.touch.surface_up);
+                                    }
+                                } else if plan.touch.pending_touch_chord && single {
                                     self.pending_dismiss = Some(PendingDismissContact {
-                                        record: PendingTouchRecord::new(slot, contact_id, pos, time, scale),
-                                        dismissal: d,
+                                        record: PendingTouchRecord::new(slot, contact_id, pos, time, scale, Arc::default()),
+                                        plan: plan.touch,
+                                        touch_slop: presentation.regions.touch_slop(),
                                     });
-                                    self.replace_touch_contact(slot, (contact_id, ContactCapture::with_deferred(pos, CaptureTarget::PendingDismiss, transient_only)), scale, time, content);
+                                    self.replace_touch_contact(slot, (contact_id, ContactCapture::with_deferred(pos, CaptureTarget::PendingDismiss, deferred)), scale, time, content);
                                     return;
                                 } else {
-                                    let deferred = deferred.with_content(d.generation);
+                                    let deferred = deferred.with_surfaces(plan.touch.surface_up);
                                     self.replace_touch_contact(slot, (contact_id, ContactCapture::with_deferred(pos, CaptureTarget::PopupDismissal, deferred)), scale, time, content);
                                     return;
                                 }
@@ -2166,18 +2254,21 @@ impl InputRouter {
                                 Some((cfg.clone(), viewport))
                             }).flatten();
                             self.content_touch_candidate = revision.map(|revision| (contact_id, revision));
-                            (CaptureTarget::Content, None, edge_back, deferred)
+                            (CaptureTarget::Content, None, edge_back, deferred, pass_down)
                         }
                     }
                 };
                 if target == CaptureTarget::Content
                     && let Some((cfg, viewport)) = edge_back_cfg
-                    && self.try_arm_edge_back(slot, contact_id, pos, scale, time, cfg, viewport)
+                    && self.try_arm_edge_back(slot, contact_id, pos, scale, time, cfg, viewport, Arc::clone(&dismiss_surfaces))
                 {
                     target = CaptureTarget::EdgeBack;
                 }
                 self.replace_touch_contact(slot, (contact_id, ContactCapture::with_deferred(pos, target, deferred)), scale, time, content);
-                self.deliver_touch(target, contact_id, PointerPhase::Down, pos, scale, press_grant, presentation, time, touch_palm, content);
+                self.deliver_touch_full(
+                    target, contact_id, PointerPhase::Down, pos, scale, press_grant, presentation, time, touch_palm,
+                    TouchCancelReason::Rollback, dismiss_surfaces, content,
+                );
             }
             (PointerPhase::Move, Some(pos)) => {
                 let Some((contact_id, capture)) = self.touch_contacts.get_mut(&slot)
@@ -2398,6 +2489,7 @@ impl InputRouter {
                             .to_physical(OutputScale::new(scale))
                             .to_array(),
                         time,
+                        dismiss_surfaces: Arc::default(),
                     }),
                     Some((CaptureTarget::ExclusiveUi | CaptureTarget::ContentNav | CaptureTarget::EdgeBack | CaptureTarget::PendingEdge | CaptureTarget::PendingDismiss | CaptureTarget::Menu { .. } | CaptureTarget::PopupDismissal | CaptureTarget::Suppressed | CaptureTarget::Swallowed, _)) => {}
                     None => self.route_idle_hover(position_logical, scale, modifiers, time, &mut emit),
@@ -2451,7 +2543,7 @@ impl InputRouter {
                     match active_target {
                         CaptureTarget::Content => {
                             self.content_hover = Some(MOUSE_HOVER);
-                            if self.hits_ui(pos) {
+                            if self.hits_ui(pos, ctk_scene::HitPointerKind::Mouse) {
                                 self.withdraw_content_hover(&mut emit);
                                 self.pointer_over_chrome = true;
                                 self.ui_tx.send(ShellUiMsg::PointerHover {
@@ -2477,11 +2569,11 @@ impl InputRouter {
                 self.content_touch_candidate = None;
                 self.shared.shell.remember_hover(None);
                 let pos = self.pointer_logical;
-                let route = self.classify_press(pinned, pos, false, true, true, false);
+                let route = self.classify_press(pinned, PressQuery { pos, kind: ctk_scene::HitPointerKind::Mouse, allow_dismiss: true, primary: button == MouseButton::Primary, controls_ignored: false });
                 if button == MouseButton::Primary {
                     self.second_tap.note_press(PointerSource::Mouse { button }, pos, time.event_ns, &route, &self.shared.shell.layout.load());
                 }
-                let (target, presentation) = match route {
+                let (target, presentation, popup_state, dismiss_surfaces) = match route {
                     PressRoute::Ignored => return,
                     PressRoute::Menu { generation, rows_id, row, .. } => {
                         self.withdraw_content_hover(&mut emit);
@@ -2493,27 +2585,32 @@ impl InputRouter {
                         }
                         return;
                     }
-                    PressRoute::Dismiss { menu, transient } => {
-                        self.apply_outside_dismissal(menu, transient, time.event_ns);
+                    PressRoute::Dismiss { popups_down, popups_up } => {
+                        let ids = ctk_scene::merge_surface_ids(&popups_down, &popups_up);
+                        self.apply_surface_dismissal(ids, time.event_ns);
                         self.withdraw_content_hover(&mut emit);
                         self.pointer_capture = Some((CaptureTarget::PopupDismissal, button));
                         return;
                     }
-                    PressRoute::Ui { presentation, transient, .. } => {
-                        self.apply_outside_dismissal(None, transient, time.event_ns);
-                        (CaptureTarget::Ui, Some(presentation))
+                    PressRoute::Ui { presentation, popup_down, popup_state, .. } => {
+                        self.apply_surface_dismissal(popup_down, time.event_ns);
+                        (CaptureTarget::Ui, Some(presentation), popup_state, Arc::default())
                     }
-                    PressRoute::Content { transient, content_dismissal, .. } => {
-                        self.apply_outside_dismissal(None, transient, time.event_ns);
-                        if let Some(d) = content_dismissal {
-                            self.apply_content_dismissal(d.generation, time.event_ns);
-                            if d.consume_mouse {
+                    PressRoute::Content { presentation, canvas_plan, .. } => {
+                        let dismiss = if let Some(plan) = canvas_plan {
+                            if plan.mouse.blocks_canvas {
+                                let ids = ctk_scene::merge_surface_ids(&plan.mouse.popup_down, &plan.mouse.surface_down);
+                                self.apply_surface_dismissal(ids, time.event_ns);
                                 self.withdraw_content_hover(&mut emit);
                                 self.pointer_capture = Some((CaptureTarget::PopupDismissal, button));
                                 return;
                             }
-                        }
-                        (CaptureTarget::Content, None)
+                            self.apply_surface_dismissal(plan.mouse.popup_down, time.event_ns);
+                            self.resolve_pass_through_down(&presentation, plan.mouse.surface_down)
+                        } else {
+                            Arc::default()
+                        };
+                        (CaptureTarget::Content, None, ctk_scene::PopupPressState::NONE, dismiss)
                     }
                 };
                 self.pointer_capture = Some((target, button));
@@ -2522,9 +2619,9 @@ impl InputRouter {
                         self.withdraw_content_hover(&mut emit);
                         self.pointer_over_chrome = true;
                         self.remember_hover(pos, PointerSource::Mouse { button }, modifiers);
-                        self.deliver_ui_pointer(
+                        self.deliver_ui_pointer_with(
                             PointerPhase::Down, PointerSource::Mouse { button }, pos,
-                            modifiers, press_grant, presentation, time.event_ns,
+                            modifiers, press_grant, presentation, popup_state, time.event_ns, false, PalmTouch::NONE,
                         );
                     }
                     CaptureTarget::Content => {
@@ -2543,6 +2640,7 @@ impl InputRouter {
                                 .to_physical(OutputScale::new(scale))
                                 .to_array(),
                             time,
+                            dismiss_surfaces,
                         });
                     }
                     CaptureTarget::ExclusiveUi | CaptureTarget::ContentNav | CaptureTarget::EdgeBack | CaptureTarget::PendingEdge | CaptureTarget::PendingDismiss | CaptureTarget::Menu { .. } | CaptureTarget::PopupDismissal | CaptureTarget::Suppressed | CaptureTarget::Swallowed => {}
@@ -2590,7 +2688,7 @@ impl InputRouter {
                     return;
                 }
                 if delta_logical[0].abs() <= 1e-4 && delta_logical[1].abs() <= 1e-4 {
-                    if to_content && !self.hits_ui(pos) { self.emit_canvas_scroll(content, &mut emit); return; }
+                    if to_content && !self.hits_ui(pos, ctk_scene::HitPointerKind::Mouse) { self.emit_canvas_scroll(content, &mut emit); return; }
                     if gesture == ctk::ScrollGesture::Detent { self.stop_canvas_scroll(&mut emit); return; }
                 }
                 let Some(presentation) = self.shared.ui.pin_presented_scene_at_for(pos, false) else {
@@ -2677,7 +2775,7 @@ impl InputRouter {
                         || self.has_consuming_popup()
                         || self.pen_captures.values().any(|c| c.target != CaptureTarget::Content && !c.target.is_ignored())
                         || !self.hits_ready(None)
-                        || self.hits_ui(origin);
+                        || self.hits_ui(origin, ctk_scene::HitPointerKind::Mouse);
                 }
                 if self.pinch_ignored {
                     self.pinch_ignored = !terminal;
@@ -2728,7 +2826,7 @@ impl InputRouter {
                             self.flush_touch(&mut emit);
                             self.trackpad_ignored = !self.touch_contacts.is_empty()
                                 || !self.hits_ready(None)
-                                || self.hits_ui(self.pointer_logical);
+                                || self.hits_ui(self.pointer_logical, ctk_scene::HitPointerKind::Mouse);
                         }
                         self.trackpad_touches.insert(slot, (self.next_touch_id, position_physical));
                         self.next_touch_id += 1;
@@ -2818,16 +2916,19 @@ impl InputRouter {
         let (first, last) = (*batch.first(), *batch.last());
         let hover = first.phase == PenPhase::Hover && last.phase == PenPhase::Hover;
         let was_ignored = !hover && self.pen_captures.get(&tool_id).is_some_and(|c| c.target.is_ignored());
-        let route = match batch.kind() {
+        let (route, dismiss_surfaces) = match batch.kind() {
             BatchKind::Real => {
                 if first.phase == PenPhase::Down && self.hits_ready(pinned) { self.stop_canvas_scroll(&mut *emit); }
                 self.flush_touch(&mut *emit);
                 let mut route = PenRoute::Content;
+                let mut dismiss: Arc<[ctk_scene::SurfaceId]> = Arc::default();
                 if first.phase == PenPhase::Down {
-                    route = self.route_pen(tool_id, PenPhase::Down, logical(&first), first.tilt, scale, modifiers, press_grant, pinned, first.time_ns, &mut *emit);
+                    let (r, d) = self.route_pen_down(tool_id, logical(&first), first.tilt, scale, modifiers, press_grant, pinned, first.time_ns, &mut *emit);
+                    route = r;
+                    dismiss = d;
                 }
-                if first.phase != PenPhase::Down || batch.samples().len() > 1 {
-                    let next = self.route_pen(tool_id, last.phase, logical(&last), last.tilt, scale, modifiers, None, None, last.time_ns, &mut *emit);
+                if first.phase != PenPhase::Down || (batch.samples().len() > 1 && last.phase != PenPhase::Down) {
+                    let next = self.route_pen(tool_id, last.phase, logical(&last), last.tilt, scale, modifiers, last.time_ns, &mut *emit);
                     route = match (route, next) {
                         (PenRoute::Content, PenRoute::Content) => PenRoute::Content,
                         (PenRoute::Consumed, _) | (_, PenRoute::Consumed) => PenRoute::Consumed,
@@ -2840,14 +2941,14 @@ impl InputRouter {
                         self.pen_estimate_routes.record(device_id, tool_id, estimate.token, to_content);
                     }
                 }
-                route
+                (route, dismiss)
             }
             BatchKind::Predicted => {
                 if self.pen_captures.get(&tool_id).is_none_or(|c| c.target == CaptureTarget::Content) {
                     self.flush_touch(&mut *emit);
-                    PenRoute::Content
+                    (PenRoute::Content, Arc::default())
                 } else {
-                    PenRoute::Consumed
+                    (PenRoute::Consumed, Arc::default())
                 }
             }
             BatchKind::Correction => {
@@ -2874,9 +2975,9 @@ impl InputRouter {
                 };
                 if to_content {
                     self.flush_touch(&mut *emit);
-                    PenRoute::Content
+                    (PenRoute::Content, Arc::default())
                 } else {
-                    PenRoute::Consumed
+                    (PenRoute::Consumed, Arc::default())
                 }
             }
         };
@@ -2904,10 +3005,74 @@ impl InputRouter {
             return;
         }
         let ends_hover = last.phase == PenPhase::Up && self.content_hover.is_none();
-        emit(RouterAction::ContentContact { batch, route: ContactRoute::Direct });
+        emit(RouterAction::ContentContact { batch, route: ContactRoute::Direct, dismiss_surfaces });
         if ends_hover {
             emit(RouterAction::ContentPointerHover(None));
         }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn route_pen_down(
+        &mut self, tool_id: u64, position_logical: [f32; 2], tilt: [f32; 2], scale: f32, modifiers: KeyModifiers,
+        press_grant: Option<PressGrant>, pinned: Option<&Arc<PresentedHitSnapshot>>, input_ns: u64, mut emit: impl FnMut(RouterAction),
+    ) -> (PenRoute, Arc<[ctk_scene::SurfaceId]>) {
+        self.sync_palm();
+        if !self.hits_ready(pinned) {
+            self.pen_captures.insert(tool_id, ContactCapture::new(position_logical, CaptureTarget::Suppressed));
+            return (PenRoute::Consumed, Arc::default());
+        }
+        let geometry = self.shared.shell.layout.load().palm_geometry();
+        let active = self.active_touch_positions();
+        let actions = self.arbiter.on_pen_down(tool_id, position_logical, Some(tilt), geometry, &active);
+        self.cancel_palm_touches(&actions, scale, InputTimestamp::same(input_ns), &mut emit);
+        self.content_touch_candidate = None;
+        self.shared.shell.remember_hover(None);
+        let route = self.classify_press(pinned, PressQuery { pos: position_logical, kind: ctk_scene::HitPointerKind::Pen, allow_dismiss: true, primary: true, controls_ignored: false });
+        self.second_tap.note_press(PointerSource::Pen { tool_id }, position_logical, input_ns, &route, &self.shared.shell.layout.load());
+        let (content_deferred, pass_through_dismiss) = match route {
+            PressRoute::Ignored => return (PenRoute::Consumed, Arc::default()),
+            PressRoute::Menu { generation, rows_id, row, .. } => {
+                self.withdraw_content_hover(&mut emit);
+                self.pen_captures.insert(tool_id, ContactCapture::new(position_logical, CaptureTarget::Menu { generation, rows_id, row }));
+                self.send_menu_contact(generation, rows_id, row, PointerSource::Pen { tool_id }, PointerPhase::Down, position_logical, input_ns, PalmTouch::NONE);
+                return (PenRoute::Consumed, Arc::default());
+            }
+            PressRoute::Dismiss { popups_down, popups_up } => {
+                self.apply_surface_dismissal(popups_down, input_ns);
+                self.withdraw_content_hover(&mut emit);
+                self.pen_captures.insert(tool_id, ContactCapture::with_deferred(position_logical, CaptureTarget::PopupDismissal, PendingDismissal::default().with_popups(popups_up)));
+                return (PenRoute::Consumed, Arc::default());
+            }
+            PressRoute::Ui { presentation, popup_down, popup_up, popup_state, .. } => {
+                self.apply_surface_dismissal(popup_down, input_ns);
+                self.withdraw_content_hover(&mut emit);
+                self.pen_over_chrome = true;
+                self.remember_hover(position_logical, PointerSource::Pen { tool_id }, modifiers);
+                self.pen_captures.insert(tool_id, ContactCapture::with_deferred(position_logical, CaptureTarget::Ui, PendingDismissal::default().with_popups(popup_up)));
+                self.deliver_ui_pointer_with(PointerPhase::Down, PointerSource::Pen { tool_id }, position_logical, modifiers, press_grant, Some(presentation), popup_state, input_ns, false, PalmTouch::NONE);
+                return (PenRoute::Ui, Arc::default());
+            }
+            PressRoute::Content { presentation, canvas_plan: Some(plan), .. } => {
+                let deferred = PendingDismissal::default().with_popups(Arc::clone(&plan.pen.popup_up));
+                if plan.pen.blocks_canvas {
+                    self.apply_surface_dismissal(ctk_scene::merge_surface_ids(&plan.pen.popup_down, &plan.pen.surface_down), input_ns);
+                    self.withdraw_content_hover(&mut emit);
+                    self.pen_captures.insert(tool_id, ContactCapture::with_deferred(position_logical, CaptureTarget::PopupDismissal, deferred.with_surfaces(plan.pen.surface_up)));
+                    return (PenRoute::Consumed, Arc::default());
+                }
+                self.apply_surface_dismissal(Arc::clone(&plan.pen.popup_down), input_ns);
+                let pass_down = self.resolve_pass_through_down(&presentation, plan.pen.surface_down);
+                (deferred.with_surfaces(plan.pen.surface_up), pass_down)
+            }
+            PressRoute::Content { canvas_plan: None, .. } => (PendingDismissal::default(), Arc::default()),
+        };
+        self.pen_captures.insert(tool_id, ContactCapture::with_deferred(position_logical, CaptureTarget::Content, content_deferred));
+        self.content_hover = None;
+        if self.pen_over_chrome {
+            self.pen_over_chrome = false;
+            self.ui_tx.send(ShellUiMsg::PointerHover { position_logical: None, source: Some(PointerSource::Pen { tool_id }), modifiers, input_ns });
+        }
+        (PenRoute::Content, pass_through_dismiss)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2919,8 +3084,6 @@ impl InputRouter {
         tilt: [f32; 2],
         scale: f32,
         modifiers: KeyModifiers,
-        press_grant: Option<PressGrant>,
-        pinned: Option<&Arc<PresentedHitSnapshot>>,
         input_ns: u64,
         mut emit: impl FnMut(RouterAction),
     ) -> PenRoute {
@@ -2975,7 +3138,7 @@ impl InputRouter {
                 }
                 let capture = self.pen_captures.remove(&tool_id);
                 let pos = if phase == PenPhase::Cancel {
-                    capture.map_or(position_logical, |c| c.pos)
+                    capture.as_ref().map_or(position_logical, |c| c.pos)
                 } else {
                     position_logical
                 };
@@ -2990,11 +3153,14 @@ impl InputRouter {
                 } else {
                     self.shared.shell.clear_hover_source(PointerSource::Pen { tool_id });
                 }
-                if phase == PenPhase::Up && let Some(c) = capture {
-                    self.commit_pending_dismissal(c.deferred, input_ns);
-                }
-                let Some(target) = capture.map(|c| c.target).filter(|t| *t != CaptureTarget::Content) else {
-                    let over_chrome = self.hits_ui(pos);
+                let target = capture.map(|c| {
+                    if phase == PenPhase::Up {
+                        self.commit_pending_dismissal(c.deferred, input_ns);
+                    }
+                    c.target
+                });
+                let Some(target) = target.filter(|t| *t != CaptureTarget::Content) else {
+                    let over_chrome = self.hits_ui(pos, ctk_scene::HitPointerKind::Pen);
                     self.content_hover = (phase == PenPhase::Up && !over_chrome)
                         .then_some(PointerSource::Pen { tool_id });
                     if phase == PenPhase::Up && over_chrome {
@@ -3041,89 +3207,10 @@ impl InputRouter {
                     _ => PenRoute::Consumed,
                 }
             }
-            PenPhase::Down => {
-                if !self.hits_ready(pinned) {
-                    self.pen_captures.insert(tool_id, ContactCapture::new(position_logical, CaptureTarget::Suppressed));
-                    return PenRoute::Consumed;
-                }
-                let geometry = self.shared.shell.layout.load().palm_geometry();
-                let active = self.active_touch_positions();
-                let actions = self.arbiter.on_pen_down(tool_id, position_logical, Some(tilt), geometry, &active);
-                self.cancel_palm_touches(&actions, scale, InputTimestamp::same(input_ns), &mut emit);
-                self.content_touch_candidate = None;
-                self.shared.shell.remember_hover(None);
-                let route = self.classify_press(pinned, position_logical, false, true, true, false);
-                self.second_tap.note_press(PointerSource::Pen { tool_id }, position_logical, input_ns, &route, &self.shared.shell.layout.load());
-                let content_deferred = match route {
-                    PressRoute::Ignored => return PenRoute::Consumed,
-                    PressRoute::Menu { generation, rows_id, row, .. } => {
-                        self.withdraw_content_hover(&mut emit);
-                        self.pen_captures
-                            .insert(tool_id, ContactCapture::new(position_logical, CaptureTarget::Menu { generation, rows_id, row }));
-                        self.send_menu_contact(
-                            generation,
-                            rows_id,
-                            row,
-                            PointerSource::Pen { tool_id },
-                            PointerPhase::Down,
-                            position_logical,
-                            input_ns,
-                            PalmTouch::NONE,
-                        );
-                        return PenRoute::Consumed;
-                    }
-                    PressRoute::Dismiss { menu, transient } => {
-                        let deferred = PendingDismissal { menu, transient, content: None };
-                        self.withdraw_content_hover(&mut emit);
-                        self.pen_captures
-                            .insert(tool_id, ContactCapture::with_deferred(position_logical, CaptureTarget::PopupDismissal, deferred));
-                        return PenRoute::Consumed;
-                    }
-                    PressRoute::Ui { presentation, transient, .. } => {
-                        let deferred = PendingDismissal { menu: None, transient, content: None };
-                        self.withdraw_content_hover(&mut emit);
-                        self.pen_over_chrome = true;
-                        self.remember_hover(position_logical, PointerSource::Pen { tool_id }, modifiers);
-                        self.pen_captures
-                            .insert(tool_id, ContactCapture::with_deferred(position_logical, CaptureTarget::Ui, deferred));
-                        self.deliver_ui_pointer(
-                            PointerPhase::Down,
-                            PointerSource::Pen { tool_id },
-                            position_logical,
-                            modifiers,
-                            press_grant,
-                            Some(presentation),
-                            input_ns,
-                        );
-                        return PenRoute::Ui;
-                    }
-                    PressRoute::Content { transient, content_dismissal, .. } => {
-                        let deferred = PendingDismissal { menu: None, transient, content: content_dismissal.as_ref().map(|d| d.generation) };
-                        if content_dismissal.as_ref().is_some_and(|d| d.consume_pen) {
-                            self.withdraw_content_hover(&mut emit);
-                            self.pen_captures
-                                .insert(tool_id, ContactCapture::with_deferred(position_logical, CaptureTarget::PopupDismissal, deferred));
-                            return PenRoute::Consumed;
-                        }
-                        deferred
-                    }
-                };
-                self.pen_captures.insert(tool_id, ContactCapture::with_deferred(position_logical, CaptureTarget::Content, content_deferred));
-                self.content_hover = None;
-                if self.pen_over_chrome {
-                    self.pen_over_chrome = false;
-                    self.ui_tx.send(ShellUiMsg::PointerHover {
-                        position_logical: None,
-                        source: Some(PointerSource::Pen { tool_id }),
-                        modifiers,
-                        input_ns,
-                    });
-                }
-                PenRoute::Content
-            }
+            PenPhase::Down => unreachable!(),
             PenPhase::Hover => {
-                if let Some(&ContactCapture { target, .. }) = self.pen_captures.get(&tool_id) {
-                    if target.is_ignored() || target == CaptureTarget::Content {
+                if let Some(ContactCapture { target, .. }) = self.pen_captures.get(&tool_id) {
+                    if target.is_ignored() || *target == CaptureTarget::Content {
                         self.pen_captures.remove(&tool_id);
                     } else {
                         self.withdraw_content_hover(&mut emit);
@@ -3157,7 +3244,7 @@ impl InputRouter {
                     return PenRoute::Consumed;
                 }
                 self.remember_hover(position_logical, PointerSource::Pen { tool_id }, modifiers);
-                if self.hits_ui(position_logical) {
+                if self.hits_ui(position_logical, ctk_scene::HitPointerKind::Pen) {
                     self.pen_over_chrome = true;
                     self.ui_tx.send(ShellUiMsg::PointerHover {
                         position_logical: Some(position_logical),
@@ -3223,15 +3310,17 @@ pub fn dispatch_content_action(
             button,
             position_physical,
             time,
+            dismiss_surfaces,
         } => RoutedContentEvent::Pointer {
             id,
             phase,
             button,
             position_physical,
             time,
+            dismiss_surfaces,
         },
         RouterAction::ContentPointerHover(hover) => RoutedContentEvent::PointerHover(hover),
-        RouterAction::ContentContact { batch, route } => RoutedContentEvent::Contact { batch, route },
+        RouterAction::ContentContact { batch, route, dismiss_surfaces } => RoutedContentEvent::Contact { batch, route, dismiss_surfaces },
         RouterAction::PenSurfaceContact { batch } => RoutedContentEvent::PenSurfaceContact { batch },
         RouterAction::ContentBlur => RoutedContentEvent::Blur,
         RouterAction::ContentEndHeldPens => RoutedContentEvent::EndHeldPens,
@@ -3274,6 +3363,27 @@ mod tests {
     use ctk::{DirectScrollTarget, KeyModifiers, ScrollAreaKey};
     use ctk_scene::{HitRegionBuilder, Radii, Rect, ShapeKind, TransformId};
     use std::sync::mpsc;
+
+    fn test_surface(
+        id: u64,
+        preset: ctk_scene::SurfacePreset,
+    ) -> Arc<[ctk_scene::SurfaceEntry]> {
+        Arc::from([ctk_scene::SurfaceEntry::new(ctk_scene::SurfaceId::session(id), preset)])
+    }
+
+    fn test_menu_surface(
+        generation: u64,
+        parent: Option<ctk_scene::SurfaceId>,
+    ) -> ctk_scene::SurfaceEntry {
+        let mut entry = ctk_scene::SurfaceEntry::new(
+            ctk_scene::SurfaceId::menu(generation),
+            ctk_scene::SurfacePreset::POPUP_MENU,
+        );
+        if let Some(parent) = parent {
+            entry = entry.with_parent(parent);
+        }
+        entry
+    }
 
     struct NoopWaker;
     impl LoopWaker for NoopWaker {
@@ -3322,6 +3432,14 @@ mod tests {
 
         fn publish_menu(&self, generation: u64, rect: Rect, rows_id: u64) {
             let mut regions = self.shared.ui.presented_hits().regions.as_ref().clone();
+            let mut surfaces: Vec<_> = regions
+                .surfaces()
+                .iter()
+                .copied()
+                .filter(|e| e.id.owner != ctk_scene::SurfaceOwner::Menu)
+                .collect();
+            surfaces.push(test_menu_surface(generation, None));
+            regions = regions.with_surfaces(Arc::from(surfaces), 8.0);
             regions.4 = Some(ctk_scene::PresentedMenu {
                 generation,
                 panes: Arc::from([ctk_scene::PresentedMenuPane {
@@ -3336,6 +3454,13 @@ mod tests {
 
         fn clear_menu(&self) {
             let mut regions = self.shared.ui.presented_hits().regions.as_ref().clone();
+            let surfaces: Vec<_> = regions
+                .surfaces()
+                .iter()
+                .copied()
+                .filter(|e| e.id.owner != ctk_scene::SurfaceOwner::Menu)
+                .collect();
+            regions = regions.with_surfaces(Arc::from(surfaces), 8.0);
             regions.4 = None;
             self.shared.ui.set_hit_regions(regions);
         }
@@ -3596,9 +3721,10 @@ mod tests {
         };
         let mut f = RouterFixture::new();
         click(&mut f, MouseButton::Primary, thumbnail, 1_000);
-        f.shared.ui.set_hit_regions(HitRegionBuilder::new(ctk_scene::CornerCurve::SQUIRCLE).build().with_content_dismissal(Some(ctk_scene::PresentedContentDismissal {
-            generation: 3, outlines: Arc::from([]), consume_mouse: true, consume_touch: true, consume_pen: true, pending_touch_chord: false, touch_slop: 8.0,
-        })));
+        f.shared.ui.set_hit_regions(HitRegionBuilder::new(ctk_scene::CornerCurve::SQUIRCLE).build().with_surfaces(
+            Arc::from([ctk_scene::SurfaceEntry::new(ctk_scene::SurfaceId::popover(3), ctk_scene::SurfacePreset::POPUP_MODAL)]),
+            8.0,
+        ));
         assert_eq!(click(&mut f, MouseButton::Primary, second, 1_090), 0, "the click closes the popup");
         f.shared.ui.set_hit_regions(HitRegionBuilder::new(ctk_scene::CornerCurve::SQUIRCLE).build());
         assert_eq!(click(&mut f, MouseButton::Secondary, second, 1_180), 2, "a right-click there reaches the canvas");
@@ -3617,13 +3743,20 @@ mod tests {
     fn nonmodal_transient_dismisses_before_original_granted_down_for_each_source() {
         let mut f = RouterFixture::new();
         let mods = KeyModifiers::default();
+        let opener_key = ctk_scene::SteerKey::hashed(1, b"test-nonmodal-opener");
         let publish = |f: &mut RouterFixture, generation| {
-            let mut regions = f.shared.ui.presented_hits().regions.as_ref().clone();
-            regions.1 = Some(ctk_scene::NonmodalTransient {
-                generation, opener: Rect::new(20.0, 20.0, 40.0, 80.0),
-                bounds: ctk_scene::PopupOutline::rectangular(Rect::new(62.0, 20.0, 100.0, 100.0)),
-                consume_outside: false,
-            });
+            let mut b = HitRegionBuilder::new(ctk_scene::CornerCurve::SQUIRCLE);
+            b.push(Rect::new(0.0, 0.0, 300.0, 900.0), true, None);
+            let opener = b.push(Rect::new(20.0, 20.0, 40.0, 80.0), true, None);
+            b.set_steer(opener, Some(opener_key));
+            let body = b.push(Rect::new(62.0, 20.0, 100.0, 100.0), true, None);
+            let id = ctk_scene::SurfaceId::popover(generation);
+            b.set_surface(body, Some(id));
+            let regions = b.build().with_surfaces(
+                Arc::from([ctk_scene::SurfaceEntry::new(id, ctk_scene::SurfacePreset::POPUP_PASS_THROUGH)
+                    .with_steered_by(ctk_scene::SteerKeys::one(opener_key))]),
+                8.0,
+            );
             f.shared.ui.publish_presented_hits(generation, regions);
         };
         publish(&mut f, 10);
@@ -3634,7 +3767,7 @@ mod tests {
             press_grant: Some(test_grant(42)), time: InputTimestamp::same(20),
         }).is_empty());
         assert!(matches!(f.ui_rx.try_recv().unwrap(),
-            ShellUiMsg::TransientDismissed { generation: 10, input_ns: 20 }));
+            ShellUiMsg::SurfacesDismissed { ids, input_ns: 20, .. } if ids.as_ref() == [ctk_scene::SurfaceId::popover(10)]));
         assert!(matches!(f.ui_rx.try_recv().unwrap(), ShellUiMsg::Pointer {
             phase: PointerPhase::Down, presentation: Some(ref receipt), press_grant: Some(ref grant), ..
         } if receipt.scene_seq == 10 && grant.serial() == Some(42)));
@@ -3657,7 +3790,7 @@ mod tests {
         assert!(matches!(content(&f.send(touch(PointerPhase::Up, [30.0, 80.0], 32))).as_slice(),
             [ContentTouch { phase: PointerPhase::Up, .. }]));
         assert!(matches!(f.ui_rx.try_recv().unwrap(),
-            ShellUiMsg::TransientDismissed { generation: 11, input_ns: 32 }));
+            ShellUiMsg::SurfacesDismissed { ids, input_ns: 32, .. } if ids.as_ref() == [ctk_scene::SurfaceId::popover(11)]));
         assert!(f.ui_rx.try_recv().is_err());
 
         publish(&mut f, 12);
@@ -3667,7 +3800,7 @@ mod tests {
         assert!(f.ui_rx.try_recv().is_err());
         assert_eq!(f.pen(9, PenPhase::Up, [30.0, 80.0], 42), (true, vec![]));
         assert!(matches!(f.ui_rx.try_recv().unwrap(),
-            ShellUiMsg::TransientDismissed { generation: 12, input_ns: 42 }));
+            ShellUiMsg::SurfacesDismissed { ids, input_ns: 42, .. } if ids.as_ref() == [ctk_scene::SurfaceId::popover(12)]));
         assert!(matches!(f.ui_rx.try_recv().unwrap(), ShellUiMsg::PointerHover { source: Some(PointerSource::Pen { tool_id: 9 }), .. }));
         assert!(f.ui_rx.try_recv().is_err());
         assert_eq!(f.pen(9, PenPhase::Down, [500.0, 80.0], 43), (true, vec![]));
@@ -3999,7 +4132,7 @@ mod tests {
         let press = f.send(RouterInput::PointerButton {
             button: MouseButton::Primary, pressed: true, scale: 1.0, modifiers, press_grant: None, time: InputTimestamp::same(20),
         });
-        assert!(f.ui_rx.try_iter().any(|msg| matches!(msg, ShellUiMsg::MenuDismissed { generation: 9 })),
+        assert!(f.ui_rx.try_iter().any(|msg| matches!(msg, ShellUiMsg::SurfacesDismissed { ids, .. } if ids.as_ref() == [ctk_scene::SurfaceId::menu(9)])),
             "the earlier touch dismisses the menu");
         assert!(press.iter().any(|action| matches!(action, RouterAction::ContentPointer { phase: PointerPhase::Down, .. })),
             "the later mouse press reaches the canvas once the menu is dismissed: {press:?}");
@@ -4282,6 +4415,7 @@ mod tests {
                 button: MouseButton::Primary,
                 position_physical: [1000.0, 800.0],
                 time: InputTimestamp::new(50, 55),
+                dismiss_surfaces: Arc::default(),
             }]
         );
         assert!(matches!(f.ui_rx.try_recv().unwrap(), ShellUiMsg::PointerHover {
@@ -4302,6 +4436,7 @@ mod tests {
                 button: MouseButton::Primary,
                 position_physical: [80.0, 80.0],
                 time: InputTimestamp::new(60, 65),
+                dismiss_surfaces: Arc::default(),
             }]
         );
         assert!(f.ui_rx.try_recv().is_err());
@@ -4321,6 +4456,7 @@ mod tests {
                 button: MouseButton::Primary,
                 position_physical: [80.0, 80.0],
                 time: InputTimestamp::new(70, 75),
+                dismiss_surfaces: Arc::default(),
             }, RouterAction::ContentPointerHover(None)]
         );
         assert!(matches!(f.ui_rx.try_recv().unwrap(), ShellUiMsg::PointerHover {
@@ -4394,6 +4530,7 @@ mod tests {
                 time: InputTimestamp::same(120),
                 cancel_reason: TouchCancelReason::Rollback,
                 navigation_only: false,
+                dismiss_surfaces: Arc::from([]),
             }])]
         );
         assert!(matches!(
@@ -4433,6 +4570,7 @@ mod tests {
                 time: InputTimestamp::same(130),
                 cancel_reason: TouchCancelReason::Rollback,
                 navigation_only: false,
+                dismiss_surfaces: Arc::from([]),
             }])]
         );
 
@@ -4747,8 +4885,14 @@ mod tests {
     #[test]
     fn outside_press_on_a_declared_popup_trigger_reaches_the_ui_instead_of_dismissing() {
         let mut f = RouterFixture::new();
-        let mut regions = f.shared.ui.presented_hits().regions.as_ref().clone();
-        regions.2 = Arc::from([Rect::new(10.0, 0.0, 40.0, 30.0)]);
+        let mut b = HitRegionBuilder::new(ctk_scene::CornerCurve::SQUIRCLE);
+        b.push(Rect::new(0.0, 0.0, 300.0, 900.0), true, None);
+        let trig = b.push(Rect::new(10.0, 0.0, 40.0, 30.0), true, None);
+        b.set_menu_trigger(trig, true);
+        let mut regions = b.build().with_surfaces(
+            Arc::from([test_menu_surface(7, None)]),
+            8.0,
+        );
         regions.4 = Some(ctk_scene::PresentedMenu {
             generation: 7,
             panes: Arc::from([ctk_scene::PresentedMenuPane {
@@ -4784,7 +4928,7 @@ mod tests {
         f.send(pointer_enter([100.0, 200.0]));
         assert!(matches!(f.ui_rx.try_recv().unwrap(), ShellUiMsg::PointerHover { position_logical: Some([100.0, 200.0]), .. }));
         assert!(f.send(button(true, 14)).is_empty());
-        assert!(matches!(f.ui_rx.try_recv().unwrap(), ShellUiMsg::MenuDismissed { generation: 7 }));
+        assert!(matches!(f.ui_rx.try_recv().unwrap(), ShellUiMsg::SurfacesDismissed { ids, .. } if ids.as_ref() == [ctk_scene::SurfaceId::menu(7)]));
     }
 
     #[test]
@@ -4947,9 +5091,7 @@ mod tests {
         assert_eq!(actions, [RouterAction::ContentPointerHover(None)], "the dismissing press only withdraws the canvas hover");
         assert!(matches!(
             f.ui_rx.try_recv().unwrap(),
-            ShellUiMsg::MenuDismissed {
-                generation: 21
-            }
+            ShellUiMsg::SurfacesDismissed { ids, .. } if ids.as_ref() == [ctk_scene::SurfaceId::menu(21)]
         ));
         assert!(f.ui_rx.try_recv().is_err());
         assert!(
@@ -4987,9 +5129,7 @@ mod tests {
         assert_eq!(f.pen(88, PenPhase::Up, [460.0, 90.0], 62), (false, vec![]));
         assert!(matches!(
             f.ui_rx.try_recv().unwrap(),
-            ShellUiMsg::MenuDismissed {
-                generation: 22
-            }
+            ShellUiMsg::SurfacesDismissed { ids, .. } if ids.as_ref() == [ctk_scene::SurfaceId::menu(22)]
         ));
         assert!(f.ui_rx.try_recv().is_err());
         assert_eq!(f.pen(88, PenPhase::Down, [460.0, 90.0], 63), (true, vec![]),
@@ -5009,7 +5149,7 @@ mod tests {
             test_sample(PenPhase::Move, [1220.0, 800.0], 3),
         ]);
         let actions = f.send(contact(real.clone()));
-        assert!(matches!(actions.as_slice(), [RouterAction::ContentContact { batch, route: ContactRoute::Direct }] if *batch == real));
+        assert!(matches!(actions.as_slice(), [RouterAction::ContentContact { batch, route: ContactRoute::Direct, .. }] if *batch == real));
         let predicted = test_batch_with(&mut pen7, 7, content_input::PressButton::Primary, BatchKind::Predicted, &[test_sample(PenPhase::Move, [1230.0, 800.0], 4)]);
         assert_eq!(f.send(contact(predicted)).len(), 1);
         assert!(f.ui_rx.try_recv().is_err());
@@ -5057,7 +5197,7 @@ mod tests {
                     let active_button = if held_before || index == 2 { button } else { PressButton::Primary };
                     let batch = test_batch_with(&mut pen7, 7, active_button, BatchKind::Real, &[test_sample(phase, position, 1 + index as u64)]);
                     let actions = f.send(contact(batch.clone()));
-                    assert!(matches!(actions.as_slice(), [RouterAction::ContentContact { batch: routed, route: ContactRoute::Direct }] if *routed == batch),
+                    assert!(matches!(actions.as_slice(), [RouterAction::ContentContact { batch: routed, route: ContactRoute::Direct, .. }] if *routed == batch),
                         "{button:?} held_before={held_before} {phase:?}: {actions:?}");
                 }
                 assert!(f.ui_rx.try_recv().is_err(), "side buttons never reach the UI during a canvas stroke");
@@ -5227,8 +5367,8 @@ mod tests {
         let center = [430.0, 430.0];
         let mods = KeyModifiers::default();
 
-        assert!(!f.router.hits_ui(corner));
-        assert!(f.router.hits_ui(center));
+        assert!(!f.router.hits_ui(corner, ctk_scene::HitPointerKind::Mouse));
+        assert!(f.router.hits_ui(center, ctk_scene::HitPointerKind::Mouse));
 
         f.send(RouterInput::PointerMove {
             buttons: None,
@@ -6127,10 +6267,9 @@ mod tests {
 
         let halo_only = [36.0, 224.0];
         let drawn_thumb = [10.0, 224.0];
-        assert!(f.router.hits_ui_for(halo_only, true));
-        assert!(!f.router.hits_ui_for(halo_only, false));
-        assert!(!f.router.hits_ui(halo_only));
-        assert!(f.router.hits_ui(drawn_thumb));
+        assert!(f.router.hits_ui(halo_only, ctk_scene::HitPointerKind::Touch));
+        assert!(!f.router.hits_ui(halo_only, ctk_scene::HitPointerKind::Mouse));
+        assert!(f.router.hits_ui(drawn_thumb, ctk_scene::HitPointerKind::Mouse));
 
         let touch_actions = f.send(RouterInput::Touch {
             scale: 1.0,
@@ -6231,14 +6370,20 @@ mod tests {
     fn consuming_transient_and_menu_outside_presses_dismiss_once_and_swallow_through_release_for_all_devices() {
         let mut f = RouterFixture::new();
         let mods = KeyModifiers::default();
+        let opener_key = ctk_scene::SteerKey::hashed(1, b"test-consuming-opener");
         let publish_consuming = |f: &mut RouterFixture, generation| {
-            let mut regions = f.shared.ui.presented_hits().regions.as_ref().clone();
-            regions.1 = Some(ctk_scene::NonmodalTransient {
-                generation,
-                opener: Rect::new(20.0, 20.0, 40.0, 40.0),
-                bounds: ctk_scene::PopupOutline::rectangular(Rect::new(64.0, 20.0, 120.0, 120.0)),
-                consume_outside: true,
-            });
+            let mut b = HitRegionBuilder::new(ctk_scene::CornerCurve::SQUIRCLE);
+            b.push(Rect::new(0.0, 0.0, 300.0, 900.0), true, None);
+            let opener = b.push(Rect::new(20.0, 20.0, 40.0, 40.0), true, None);
+            b.set_steer(opener, Some(opener_key));
+            let body = b.push(Rect::new(64.0, 20.0, 120.0, 120.0), true, None);
+            let id = ctk_scene::SurfaceId::popover(generation);
+            b.set_surface(body, Some(id));
+            let regions = b.build().with_surfaces(
+                Arc::from([ctk_scene::SurfaceEntry::new(id, ctk_scene::SurfacePreset::POPUP_MODAL)
+                    .with_steered_by(ctk_scene::SteerKeys::one(opener_key))]),
+                8.0,
+            );
             f.shared.ui.publish_presented_hits(generation, regions);
         };
         publish_consuming(&mut f, 30);
@@ -6247,7 +6392,7 @@ mod tests {
         assert_eq!(f.send(RouterInput::PointerButton {
             button: MouseButton::Secondary, pressed: true, scale: 1.0, modifiers: mods, press_grant: None, time: InputTimestamp::same(11),
         }), [RouterAction::ContentPointerHover(None)], "the dismissing press only withdraws the canvas hover");
-        assert!(matches!(f.ui_rx.try_recv().unwrap(), ShellUiMsg::TransientDismissed { generation: 30, input_ns: 11 }));
+        assert!(matches!(f.ui_rx.try_recv().unwrap(), ShellUiMsg::SurfacesDismissed { ids, input_ns: 11, .. } if ids.as_ref() == [ctk_scene::SurfaceId::popover(30)]));
         assert!(f.ui_rx.try_recv().is_err());
         assert!(f.send(RouterInput::PointerMove { buttons: None, position_logical: [510.0, 400.0], scale: 1.0, modifiers: mods, time: InputTimestamp::same(12) }).is_empty());
         let _ = f.send(RouterInput::PointerButton {
@@ -6271,7 +6416,7 @@ mod tests {
         assert!(f.send(touch(PointerPhase::Move, [520.0, 400.0], 21)).is_empty());
         assert!(f.ui_rx.try_recv().is_err());
         assert!(f.send(touch(PointerPhase::Up, [520.0, 400.0], 22)).is_empty());
-        assert!(matches!(f.ui_rx.try_recv().unwrap(), ShellUiMsg::TransientDismissed { generation: 31, input_ns: 22 }));
+        assert!(matches!(f.ui_rx.try_recv().unwrap(), ShellUiMsg::SurfacesDismissed { ids, input_ns: 22, .. } if ids.as_ref() == [ctk_scene::SurfaceId::popover(31)]));
         assert!(f.ui_rx.try_recv().is_err());
         assert!(matches!(content(&f.send(touch(PointerPhase::Down, [500.0, 400.0], 23))).as_slice(),
             [ContentTouch { phase: PointerPhase::Down, .. }]), "the next finger reaches the canvas");
@@ -6284,7 +6429,7 @@ mod tests {
         assert_eq!(f.pen(5, PenPhase::Move, [510.0, 400.0], 31), (false, vec![]));
         assert!(f.ui_rx.try_recv().is_err());
         assert_eq!(f.pen(5, PenPhase::Up, [510.0, 400.0], 32), (false, vec![]));
-        assert!(matches!(f.ui_rx.try_recv().unwrap(), ShellUiMsg::TransientDismissed { generation: 32, input_ns: 32 }));
+        assert!(matches!(f.ui_rx.try_recv().unwrap(), ShellUiMsg::SurfacesDismissed { ids, input_ns: 32, .. } if ids.as_ref() == [ctk_scene::SurfaceId::popover(32)]));
         assert!(f.ui_rx.try_recv().is_err());
         assert_eq!(f.pen(5, PenPhase::Down, [510.0, 400.0], 33), (true, vec![]));
         assert_eq!(f.pen(5, PenPhase::Up, [515.0, 400.0], 34), (true, vec![]));
@@ -6292,7 +6437,7 @@ mod tests {
         let mut regions = HitRegionBuilder::new(ctk_scene::CornerCurve::SQUIRCLE);
         let header = regions.push(Rect::new(0.0, 0.0, 800.0, 36.0), true, None);
         regions.set_window_part(header, ctk_scene::WindowPart::Caption);
-        let mut built = regions.build();
+        let mut built = regions.build().with_surfaces(Arc::from([test_menu_surface(40, None)]), 8.0);
         built.4 = Some(ctk_scene::PresentedMenu {
             generation: 40,
             panes: Arc::from([
@@ -6317,7 +6462,7 @@ mod tests {
         assert!(!f.send(RouterInput::PointerButton {
             button: MouseButton::Primary, pressed: true, scale: 1.0, modifiers: mods, press_grant: None, time: InputTimestamp::same(42),
         }).iter().any(|a| matches!(a, RouterAction::ContentPointer { .. })));
-        assert!(matches!(f.ui_rx.try_recv().unwrap(), ShellUiMsg::MenuDismissed { generation: 40 }));
+        assert!(matches!(f.ui_rx.try_recv().unwrap(), ShellUiMsg::SurfacesDismissed { ids, .. } if ids.as_ref() == [ctk_scene::SurfaceId::menu(40)]));
         assert_eq!(f.router.window_part_at([300.0, 10.0]), Some(ctk_scene::WindowPart::Caption),
             "window drag resumes once the menu is dismissed");
     }
@@ -6326,14 +6471,22 @@ mod tests {
     fn pen_side_button_outside_consuming_editor_and_nested_menu_dismisses_both() {
         let mut f = RouterFixture::new();
         let mods = KeyModifiers::default();
+        let opener_key = ctk_scene::SteerKey::hashed(1, b"test-editor-opener");
         let publish_chain = |f: &mut RouterFixture, editor_gen, menu_gen| {
-            let mut regions = HitRegionBuilder::new(ctk_scene::CornerCurve::SQUIRCLE).build();
-            regions.1 = Some(ctk_scene::NonmodalTransient {
-                generation: editor_gen,
-                opener: Rect::new(20.0, 20.0, 40.0, 40.0),
-                bounds: ctk_scene::PopupOutline::rectangular(Rect::new(64.0, 20.0, 180.0, 160.0)),
-                consume_outside: true,
-            });
+            let mut b = HitRegionBuilder::new(ctk_scene::CornerCurve::SQUIRCLE);
+            let opener = b.push(Rect::new(20.0, 20.0, 40.0, 40.0), true, None);
+            b.set_steer(opener, Some(opener_key));
+            let body = b.push(Rect::new(64.0, 20.0, 180.0, 160.0), true, None);
+            let editor_id = ctk_scene::SurfaceId::popover(editor_gen);
+            b.set_surface(body, Some(editor_id));
+            let mut regions = b.build().with_surfaces(
+                Arc::from([
+                    ctk_scene::SurfaceEntry::new(editor_id, ctk_scene::SurfacePreset::POPUP_MODAL)
+                        .with_steered_by(ctk_scene::SteerKeys::one(opener_key)),
+                    test_menu_surface(menu_gen, Some(editor_id)),
+                ]),
+                8.0,
+            );
             regions.4 = Some(ctk_scene::PresentedMenu {
                 generation: menu_gen,
                 panes: Arc::from([ctk_scene::PresentedMenuPane {
@@ -6343,7 +6496,7 @@ mod tests {
                     rows: Arc::from([(0, Rect::new(120.0, 60.0, 140.0, 30.0))]),
                 }]),
             });
-            f.shared.ui.set_menu_live(true);
+            f.shared.ui.set_live_surfaces(regions.surfaces().iter().map(|s| s.id).collect());
             f.shared.ui.publish_presented_hits(menu_gen, regions);
         };
 
@@ -6351,23 +6504,26 @@ mod tests {
         assert!(f.router.has_consuming_popup());
         assert!(f.router.try_secondary_click(PointerSource::Pen { tool_id: 7 }, Some([500.0, 400.0]), mods, 100, |_| {}));
         let msgs: Vec<_> = f.ui_rx.try_iter().collect();
-        assert!(msgs.iter().any(|m| matches!(m, ShellUiMsg::TransientDismissed { generation: 50, input_ns: 100 })));
-        assert!(msgs.iter().any(|m| matches!(m, ShellUiMsg::MenuDismissed { generation: 51 })));
+        assert!(msgs.iter().any(|m| matches!(m, ShellUiMsg::SurfacesDismissed { ids, input_ns: 100, .. }
+            if ids.as_ref() == [ctk_scene::SurfaceId::menu(51), ctk_scene::SurfaceId::popover(50)])));
         assert!(!f.router.has_consuming_popup());
 
         publish_chain(&mut f, 52, 53);
         f.ui_rx.try_iter().for_each(drop);
         assert!(f.router.try_secondary_click(PointerSource::Pen { tool_id: 7 }, Some([80.0, 40.0]), mods, 110, |_| {}));
         let msgs: Vec<_> = f.ui_rx.try_iter().collect();
-        assert!(!msgs.iter().any(|m| matches!(m, ShellUiMsg::TransientDismissed { .. })),
-            "pressing inside the consuming editor keeps the editor open");
-        assert!(msgs.iter().any(|m| matches!(m, ShellUiMsg::MenuDismissed { generation: 53 })));
+        assert!(msgs.iter().any(|m| matches!(m, ShellUiMsg::SurfacesDismissed { ids, .. }
+            if ids.as_ref() == [ctk_scene::SurfaceId::menu(53)])),
+            "pressing inside the consuming editor keeps the editor open and dismisses only the menu");
         assert!(f.router.has_consuming_popup());
 
         let mut regions = HitRegionBuilder::new(ctk_scene::CornerCurve::SQUIRCLE);
-        regions.push(Rect::new(300.0, 100.0, 80.0, 30.0), true, None);
-        let mut built = regions.build();
-        built.2 = Arc::from([Rect::new(300.0, 100.0, 80.0, 30.0)]);
+        let trig = regions.push(Rect::new(300.0, 100.0, 80.0, 30.0), true, None);
+        regions.set_menu_trigger(trig, true);
+        let mut built = regions.build().with_surfaces(
+            Arc::from([test_menu_surface(54, None)]),
+            8.0,
+        );
         built.4 = Some(ctk_scene::PresentedMenu {
             generation: 54,
             panes: Arc::from([ctk_scene::PresentedMenuPane {
@@ -6377,12 +6533,13 @@ mod tests {
                 rows: Arc::from([]),
             }]),
         });
-        f.shared.ui.set_menu_live(true);
+        f.shared.ui.set_live_surfaces(built.surfaces().iter().map(|s| s.id).collect());
         f.shared.ui.publish_presented_hits(54, built);
         f.ui_rx.try_iter().for_each(drop);
         assert!(f.router.try_secondary_click(PointerSource::Pen { tool_id: 7 }, Some([340.0, 115.0]), mods, 120, |_| {}));
         let msgs: Vec<_> = f.ui_rx.try_iter().collect();
-        assert!(msgs.iter().any(|m| matches!(m, ShellUiMsg::MenuDismissed { generation: 54 })),
+        assert!(msgs.iter().any(|m| matches!(m, ShellUiMsg::SurfacesDismissed { ids, .. }
+            if ids.as_ref() == [ctk_scene::SurfaceId::menu(54)])),
             "standalone pen side-button over another popup trigger must dismiss the open menu");
         assert!(!f.router.has_active_menu());
     }
@@ -6390,7 +6547,9 @@ mod tests {
     #[test]
     fn trackpad_pinch_over_live_menu_stays_blocked_until_dismissed() {
         let mut f = RouterFixture::new();
-        let mut regions = HitRegionBuilder::new(ctk_scene::CornerCurve::SQUIRCLE).build();
+        let mut regions = HitRegionBuilder::new(ctk_scene::CornerCurve::SQUIRCLE)
+            .build()
+            .with_surfaces(Arc::from([test_menu_surface(60, None)]), 8.0);
         regions.4 = Some(ctk_scene::PresentedMenu {
             generation: 60,
             panes: Arc::from([ctk_scene::PresentedMenuPane {
@@ -6400,7 +6559,7 @@ mod tests {
                 rows: Arc::from([]),
             }]),
         });
-        f.shared.ui.set_menu_live(true);
+        f.shared.ui.set_live_surfaces(regions.surfaces().iter().map(|s| s.id).collect());
         f.shared.ui.publish_presented_hits(60, regions);
 
         let origin = [150.0, 90.0];
@@ -6418,7 +6577,7 @@ mod tests {
         assert!(f.send(pinch(GesturePhase::Update)).is_empty());
         assert!(f.send(pinch(GesturePhase::End)).is_empty());
 
-        f.shared.ui.set_menu_live(false);
+        f.shared.ui.set_live_surfaces(Vec::new());
         assert!(f.send(pinch(GesturePhase::Begin)).iter().any(|a| matches!(a, RouterAction::ContentPinch { phase: GesturePhase::Begin, .. })),
             "pinch at the same origin reaches the canvas once the menu is dismissed");
         let _ = f.send(pinch(GesturePhase::End));
@@ -6434,7 +6593,9 @@ mod tests {
             RouterAction::ContentTrackpadTouch { id, phase, position_physical, .. } => Some((*id, *phase, *position_physical)),
             _ => None,
         }).collect::<Vec<_>>();
-        let mut regions = HitRegionBuilder::new(ctk_scene::CornerCurve::SQUIRCLE).build();
+        let mut regions = HitRegionBuilder::new(ctk_scene::CornerCurve::SQUIRCLE)
+            .build()
+            .with_surfaces(Arc::from([test_menu_surface(60, None)]), 8.0);
         regions.4 = Some(ctk_scene::PresentedMenu {
             generation: 60,
             panes: Arc::from([ctk_scene::PresentedMenuPane {
@@ -6444,7 +6605,7 @@ mod tests {
                 rows: Arc::from([]),
             }]),
         });
-        f.shared.ui.set_menu_live(true);
+        f.shared.ui.set_live_surfaces(regions.surfaces().iter().map(|s| s.id).collect());
         f.shared.ui.publish_presented_hits(60, regions);
 
         let _ = f.send(hover(150.));
@@ -6631,17 +6792,20 @@ mod tests {
             let mut f = RouterFixture::new();
             f.shared.ui.set_palm(crate::state::PresentedPalm { policy, pen_seen: false });
             f.router.set_contact_policy(policy);
+            let rail_key = ctk_scene::SteerKey::hashed(1, b"test-exclusive-rail");
             let mut builder = HitRegionBuilder::new(ctk_scene::CornerCurve::SQUIRCLE);
             let rail = builder.push(Rect::new(0.0, 0.0, 80.0, 900.0), true, None);
             builder.set_exclusive_touch(rail);
+            builder.set_steer(rail, Some(rail_key));
             let _ordinary = builder.push(Rect::new(100.0, 0.0, 200.0, 900.0), true, None);
-            let mut regions = builder.build();
-            regions.1 = Some(ctk_scene::NonmodalTransient {
-                generation: 99,
-                opener: Rect::new(0.0, 0.0, 80.0, 900.0),
-                bounds: ctk_scene::PopupOutline::rectangular(Rect::new(310.0, 20.0, 120.0, 120.0)),
-                consume_outside: false,
-            });
+            let body = builder.push(Rect::new(310.0, 20.0, 120.0, 120.0), true, None);
+            let pop_id = ctk_scene::SurfaceId::popover(99);
+            builder.set_surface(body, Some(pop_id));
+            let regions = builder.build().with_surfaces(
+                Arc::from([ctk_scene::SurfaceEntry::new(pop_id, ctk_scene::SurfacePreset::POPUP_PASS_THROUGH)
+                    .with_steered_by(ctk_scene::SteerKeys::one(rail_key))]),
+                8.0,
+            );
             f.shared.ui.publish_presented_hits(99, regions);
             let touch = |slot, phase, pos, ns| RouterInput::Touch {
                 scale: 1.0,
@@ -6674,7 +6838,7 @@ mod tests {
             assert!(matches!(content(&after_lift).as_slice(), [ContentTouch { phase: Down, .. }]), "{policy:?}: fresh canvas touch works after rail lifts");
             assert!(f.ui_rx.try_recv().is_err());
             let _ = f.send(touch(3, Up, [600.0, 400.0], 80));
-            assert!(matches!(f.ui_rx.try_recv(), Ok(ShellUiMsg::TransientDismissed { generation: 99, .. })));
+            assert!(matches!(f.ui_rx.try_recv(), Ok(ShellUiMsg::SurfacesDismissed { ids, .. }) if ids.as_ref() == [ctk_scene::SurfaceId::popover(99)]));
 
             assert!(content(&f.send(touch(4, Down, [150.0, 100.0], 90))).is_empty());
             assert!(matches!(f.ui_rx.try_recv(), Ok(ShellUiMsg::Pointer { phase: Down, source: PointerSource::Touch { .. }, .. })));
@@ -7831,15 +7995,7 @@ mod tests {
                 hold_ns: 450 * ms,
                 exclusions: None,
             }))
-            .with_content_dismissal(Some(ctk_scene::PresentedContentDismissal {
-                generation: 3,
-                outlines: Arc::from([ctk_scene::PopupOutline::rectangular(sheet)]),
-                consume_mouse: true,
-                consume_touch: true,
-                consume_pen: false,
-                pending_touch_chord: true,
-                touch_slop: 8.0,
-            }));
+            .with_surfaces(test_surface(3, ctk_scene::SurfacePreset::BlocksMouseAndFinger), 8.0);
         f.shared.ui.present_frame(&crate::state::Frame {
             content_gesture: None,
             editor_edge_back: None,
@@ -7923,15 +8079,10 @@ mod tests {
                         ctk_scene::SharedHitTest::new(RectExclusions(exclusions))
                     }),
                 }))
-                .with_content_dismissal(with_dismissal.then(|| ctk_scene::PresentedContentDismissal {
-                    generation: seq,
-                    outlines: Arc::from([ctk_scene::PopupOutline::rectangular(sheet)]),
-                    consume_mouse: true,
-                    consume_touch: true,
-                    consume_pen: false,
-                    pending_touch_chord: true,
-                    touch_slop: 8.0,
-                }));
+                .with_surfaces(
+                    if with_dismissal { test_surface(seq, ctk_scene::SurfacePreset::BlocksMouseAndFinger) } else { Arc::default() },
+                    8.0,
+                );
             f.shared.ui.present_frame(&crate::state::Frame {
                 content_gesture: None,
                 editor_edge_back: None,
@@ -8006,7 +8157,7 @@ mod tests {
         };
         let batch = test_batch_with(f.normalizers.entry(1).or_default(), 1, content_input::PressButton::Primary, BatchKind::Real, &[pen_up]);
         let _ = f.send(RouterInput::Contact(ContactInput { batch, scale: 1.0, modifiers: KeyModifiers::default(), press_grant: None }));
-        assert!(matches!(f.ui_rx.try_recv(), Ok(ShellUiMsg::ContentDismissed { generation: 5, .. })));
+        assert!(matches!(f.ui_rx.try_recv(), Ok(ShellUiMsg::SurfacesDismissed { ids, .. }) if ids.as_ref() == [ctk_scene::SurfaceId::session(5)]));
         let _ = f.send(RouterInput::ContactLeave { contact: 1, time_ns: 430 * ms });
         let _ = f.send(touch(4, Up, [120.0, 404.0], 440));
         let _ = f.ui_rx.try_iter().count();
@@ -8044,15 +8195,7 @@ mod tests {
                     hold_ns: 450 * ms,
                     exclusions: None,
                 }))
-                .with_content_dismissal(Some(ctk_scene::PresentedContentDismissal {
-                    generation: seq,
-                    outlines: Arc::from([ctk_scene::PopupOutline::rectangular(sheet)]),
-                    consume_mouse: true,
-                    consume_touch: true,
-                    consume_pen: false,
-                    pending_touch_chord: true,
-                    touch_slop: 8.0,
-                }));
+                .with_surfaces(test_surface(seq, ctk_scene::SurfacePreset::BlocksMouseAndFinger), 8.0);
             f.shared.ui.present_frame(&crate::state::Frame {
                 content_gesture: None,
                 editor_edge_back: None,
@@ -8099,7 +8242,7 @@ mod tests {
         assert!(f.ui_rx.try_recv().is_err());
         assert!(late.is_empty());
         let _ = f.send(touch(4, Up, [120.0, 200.0], 1_020));
-        assert!(matches!(f.ui_rx.try_recv(), Ok(ShellUiMsg::ContentDismissed { generation: 3, .. })));
+        assert!(matches!(f.ui_rx.try_recv(), Ok(ShellUiMsg::SurfacesDismissed { ids, .. }) if ids.as_ref() == [ctk_scene::SurfaceId::session(3)]));
         let _ = f.send(touch(5, Up, [220.0, 200.0], 1_030));
         assert!(f.ui_rx.try_recv().is_err());
 
@@ -8108,13 +8251,13 @@ mod tests {
         assert!(content(&f.send(touch(6, Move, [120.0, 220.0], 1_120))).is_empty());
         assert!(f.ui_rx.try_recv().is_err());
         assert!(content(&f.send(touch(6, Up, [120.0, 220.0], 1_140))).is_empty());
-        assert!(matches!(f.ui_rx.try_recv(), Ok(ShellUiMsg::ContentDismissed { generation: 4, .. })));
+        assert!(matches!(f.ui_rx.try_recv(), Ok(ShellUiMsg::SurfacesDismissed { ids, .. }) if ids.as_ref() == [ctk_scene::SurfaceId::session(4)]));
         assert!(f.ui_rx.try_recv().is_err());
 
         present(&f, 5);
         assert!(content(&f.send(touch(7, Down, [120.0, 404.0], 1_200))).is_empty());
         assert!(content(&f.send(touch(7, Up, [120.0, 404.0], 1_220))).is_empty());
-        assert!(matches!(f.ui_rx.try_recv(), Ok(ShellUiMsg::ContentDismissed { generation: 5, .. })));
+        assert!(matches!(f.ui_rx.try_recv(), Ok(ShellUiMsg::SurfacesDismissed { ids, .. }) if ids.as_ref() == [ctk_scene::SurfaceId::session(5)]));
 
         f.shared.ui.publish_presented_hits(6, HitRegionBuilder::new(ctk_scene::CornerCurve::SQUIRCLE).build());
         assert_eq!(f.shared.ui.presentation().1, 6);
@@ -8135,27 +8278,20 @@ mod tests {
             let _ = hits.push(tile, true, None);
             let rail_idx = hits.push(rail, true, None);
             hits.set_exclusive_touch(rail_idx);
-            scene.hit_regions = hits.build();
-            if with_menu {
-                scene.hit_regions.4 = Some(ctk_scene::PresentedMenu {
-                    generation: seq,
-                    panes: Arc::from([ctk_scene::PresentedMenuPane {
-                        id: 1,
-                        rows_id: 1,
-                        outline: ctk_scene::PopupOutline::rectangular(Rect::new(200.0, 50.0, 120.0, 120.0)),
-                        rows: Arc::from([]),
-                    }]),
-                });
-            }
+            let mut surfaces = vec![ctk_scene::SurfaceEntry::new(
+                ctk_scene::SurfaceId::session(seq),
+                ctk_scene::SurfacePreset::BlocksMouseAndFinger,
+            )];
             if with_transient {
-                scene.hit_regions.1 = Some(ctk_scene::NonmodalTransient {
-                    generation: seq,
-                    opener: Rect::ZERO,
-                    bounds: ctk_scene::PopupOutline::rectangular(Rect::new(200.0, 50.0, 120.0, 120.0)),
-                    consume_outside: true,
-                });
+                let pop = hits.push(Rect::new(200.0, 50.0, 120.0, 120.0), true, None);
+                let pop_id = ctk_scene::SurfaceId::popover(seq);
+                hits.set_surface(pop, Some(pop_id));
+                surfaces.push(ctk_scene::SurfaceEntry::new(pop_id, ctk_scene::SurfacePreset::POPUP_MODAL));
             }
-            scene.hit_regions = scene.hit_regions
+            if with_menu {
+                surfaces.push(test_menu_surface(seq, None));
+            }
+            scene.hit_regions = hits.build()
                 .with_edge_candidate(Some(ctk_scene::PresentedEdgeCandidate {
                     revision: seq,
                     sheet_rect: sheet,
@@ -8168,15 +8304,19 @@ mod tests {
                     hold_ns: 450 * ms,
                     exclusions: None,
                 }))
-                .with_content_dismissal(Some(ctk_scene::PresentedContentDismissal {
+                .with_surfaces(Arc::from(surfaces), 8.0);
+            if with_menu {
+                scene.hit_regions.4 = Some(ctk_scene::PresentedMenu {
                     generation: seq,
-                    outlines: Arc::from([ctk_scene::PopupOutline::rectangular(sheet)]),
-                    consume_mouse: true,
-                    consume_touch: true,
-                    consume_pen: false,
-                    pending_touch_chord: true,
-                    touch_slop: 8.0,
-                }));
+                    panes: Arc::from([ctk_scene::PresentedMenuPane {
+                        id: 1,
+                        rows_id: 1,
+                        outline: ctk_scene::PopupOutline::rectangular(Rect::new(200.0, 50.0, 120.0, 120.0)),
+                        rows: Arc::from([]),
+                    }]),
+                });
+            }
+            f.shared.ui.set_live_surfaces(scene.hit_regions.surfaces().iter().map(|s| s.id).collect());
             f.shared.ui.present_frame(&crate::state::Frame {
                 content_gesture: None,
                 editor_edge_back: None,
@@ -8196,20 +8336,18 @@ mod tests {
             contacts: vec![TouchInput { slot, phase, position_logical: Some(pos), press_grant: None, time: InputTimestamp::same(t_ms * ms) }],
         };
 
-        f.shared.ui.set_menu_live(true);
         present(&f, 1, true, false);
         assert!(content(&f.send(touch(0, Down, [120.0, 404.0], 10))).is_empty());
         assert!(f.ui_rx.try_recv().is_err());
         let _ = f.send(touch(0, Up, [120.0, 404.0], 20));
-        assert!(matches!(f.ui_rx.try_recv(), Ok(ShellUiMsg::MenuDismissed { generation: 1 })));
+        assert!(matches!(f.ui_rx.try_recv(), Ok(ShellUiMsg::SurfacesDismissed { ids, .. }) if ids.as_ref() == [ctk_scene::SurfaceId::menu(1)]));
         assert!(f.ui_rx.try_recv().is_err());
-        f.shared.ui.set_menu_live(false);
 
         present(&f, 2, false, true);
         assert!(content(&f.send(touch(1, Down, [120.0, 404.0], 30))).is_empty());
         assert!(f.ui_rx.try_recv().is_err());
         let _ = f.send(touch(1, Up, [120.0, 404.0], 40));
-        assert!(matches!(f.ui_rx.try_recv(), Ok(ShellUiMsg::TransientDismissed { generation: 2, .. })));
+        assert!(matches!(f.ui_rx.try_recv(), Ok(ShellUiMsg::SurfacesDismissed { ids, .. }) if ids.as_ref() == [ctk_scene::SurfaceId::popover(2)]));
         assert!(f.ui_rx.try_recv().is_err());
 
         present(&f, 3, false, false);
@@ -8234,7 +8372,7 @@ mod tests {
         assert!(f.ui_rx.try_recv().is_err());
         let _ = f.send(touch(4, Up, [120.0, 200.0], 110));
         let _ = f.send(touch(5, Up, [120.0, 404.0], 120));
-        assert!(matches!(f.ui_rx.try_recv(), Ok(ShellUiMsg::ContentDismissed { generation: 4, .. })));
+        assert!(matches!(f.ui_rx.try_recv(), Ok(ShellUiMsg::SurfacesDismissed { ids, .. }) if ids.as_ref() == [ctk_scene::SurfaceId::session(4)]));
 
         present(&f, 5, false, false);
         let _ = f.send(RouterInput::PointerMove {
@@ -8246,7 +8384,7 @@ mod tests {
             modifiers: KeyModifiers::default(), press_grant: None, time: InputTimestamp::same(140 * ms),
         });
         assert!(!mouse_down.iter().any(|a| matches!(a, RouterAction::ContentPointer { .. })));
-        assert!(matches!(f.ui_rx.try_recv(), Ok(ShellUiMsg::ContentDismissed { generation: 5, .. })));
+        assert!(matches!(f.ui_rx.try_recv(), Ok(ShellUiMsg::SurfacesDismissed { ids, .. }) if ids.as_ref() == [ctk_scene::SurfaceId::session(5)]));
         let _ = f.send(RouterInput::PointerButton {
             button: MouseButton::Primary, pressed: false, scale: 1.0,
             modifiers: KeyModifiers::default(), press_grant: None, time: InputTimestamp::same(150 * ms),
@@ -8267,7 +8405,7 @@ mod tests {
         };
         let batch = test_batch_with(f.normalizers.entry(2).or_default(), 2, content_input::PressButton::Primary, BatchKind::Real, &[pen_up]);
         let _ = f.send(RouterInput::Contact(ContactInput { batch, scale: 1.0, modifiers: KeyModifiers::default(), press_grant: None }));
-        assert!(matches!(f.ui_rx.try_recv(), Ok(ShellUiMsg::ContentDismissed { generation: 6, .. })));
+        assert!(matches!(f.ui_rx.try_recv(), Ok(ShellUiMsg::SurfacesDismissed { ids, .. }) if ids.as_ref() == [ctk_scene::SurfaceId::session(6)]));
 
         f.shared.ui.publish_presented_hits(7, HitRegionBuilder::new(ctk_scene::CornerCurve::SQUIRCLE).build());
         assert_eq!(f.shared.ui.presentation().1, 7);
@@ -8295,15 +8433,7 @@ mod tests {
                 hold_ns: 450 * ms,
                 exclusions: None,
             }))
-            .with_content_dismissal(Some(ctk_scene::PresentedContentDismissal {
-                generation: 1,
-                outlines: Arc::from([ctk_scene::PopupOutline::rectangular(sheet)]),
-                consume_mouse: true,
-                consume_touch: true,
-                consume_pen: false,
-                pending_touch_chord: true,
-                touch_slop: 8.0,
-            }));
+            .with_surfaces(test_surface(1, ctk_scene::SurfacePreset::BlocksMouseAndFinger), 8.0);
         f.shared.ui.present_frame(&crate::state::Frame {
             content_gesture: None, editor_edge_back: None, platform: Arc::default(), scene_seq: 1,
             configure_generation: 1, glass_still: None, hides_content: false, covers_canvas: false,
@@ -8321,7 +8451,7 @@ mod tests {
             ],
         };
         assert!(content(&f.send(frame)).is_empty());
-        assert!(matches!(f.ui_rx.try_recv(), Ok(ShellUiMsg::ContentDismissed { generation: 1, .. })));
+        assert!(matches!(f.ui_rx.try_recv(), Ok(ShellUiMsg::SurfacesDismissed { ids, .. }) if ids.as_ref() == [ctk_scene::SurfaceId::session(1)]));
         assert!(f.ui_rx.try_recv().is_err());
 
         assert!(content(&f.send(RouterInput::Touch { scale: 1.0, contacts: vec![touch(1, Move, [48.0, 360.0], 40)] })).is_empty());
@@ -8359,15 +8489,7 @@ mod tests {
                 hold_ns: 450 * ms,
                 exclusions: None,
             }))
-            .with_content_dismissal(Some(ctk_scene::PresentedContentDismissal {
-                generation: 1,
-                outlines: Arc::from([ctk_scene::PopupOutline::rectangular(sheet)]),
-                consume_mouse: true,
-                consume_touch: true,
-                consume_pen: false,
-                pending_touch_chord: true,
-                touch_slop: 8.0,
-            }));
+            .with_surfaces(test_surface(1, ctk_scene::SurfacePreset::BlocksMouseAndFinger), 8.0);
         f.shared.ui.present_frame(&crate::state::Frame {
             content_gesture: None, editor_edge_back: None, platform: Arc::default(), scene_seq: 1,
             configure_generation: 1, glass_still: None, hides_content: false, covers_canvas: false,
@@ -8417,15 +8539,7 @@ mod tests {
                 hold_ns: 450 * ms,
                 exclusions: None,
             }))
-            .with_content_dismissal(Some(ctk_scene::PresentedContentDismissal {
-                generation: 1,
-                outlines: Arc::from([ctk_scene::PopupOutline::rectangular(sheet)]),
-                consume_mouse: true,
-                consume_touch: true,
-                consume_pen: false,
-                pending_touch_chord: true,
-                touch_slop: 8.0,
-            }));
+            .with_surfaces(test_surface(1, ctk_scene::SurfacePreset::BlocksMouseAndFinger), 8.0);
         f.shared.ui.present_frame(&crate::state::Frame {
             content_gesture: None, editor_edge_back: None, platform: Arc::default(), scene_seq: 1,
             configure_generation: 1, glass_still: None, hides_content: false, covers_canvas: false,
@@ -8464,7 +8578,7 @@ mod tests {
         let ms = 1_000_000u64;
         let mut f = RouterFixture::new();
         let sheet = Rect::new(0.0, 446.0, 390.0, 398.0);
-        let present = |f: &RouterFixture, seq: u64, dismissal: Option<ctk_scene::PresentedContentDismissal>| {
+        let present = |f: &RouterFixture, seq: u64, surfaces: Arc<[ctk_scene::SurfaceEntry]>| {
             let mut scene = ctk_scene::SceneTransaction::empty(ctk_scene::Size::new(390.0, 844.0), 1.0);
             let mut hits = HitRegionBuilder::new(ctk_scene::CornerCurve::SQUIRCLE);
             let _ = hits.push(sheet, true, None);
@@ -8481,7 +8595,7 @@ mod tests {
                     hold_ns: 600 * ms,
                     exclusions: None,
                 }))
-                .with_content_dismissal(dismissal);
+                .with_surfaces(surfaces, 8.0);
             f.shared.ui.present_frame(&crate::state::Frame {
                 content_gesture: None, editor_edge_back: None, platform: Arc::default(), scene_seq: seq,
                 configure_generation: 1, glass_still: None, hides_content: false, covers_canvas: false,
@@ -8493,7 +8607,7 @@ mod tests {
             contacts: vec![TouchInput { slot, phase, position_logical: Some(pos), press_grant: None, time: InputTimestamp::same(t_ms * ms) }],
         };
 
-        present(&f, 1, None);
+        present(&f, 1, Arc::default());
         assert!(content(&f.send(touch(0, Down, [48.0, 434.0], 100))).is_empty());
         assert_eq!(f.router.next_deadline_ns(), Some(700 * ms));
         assert!(content(&f.send(RouterInput::Tick { time_ns: 699 * ms })).is_empty());
@@ -8504,15 +8618,7 @@ mod tests {
         assert_eq!(f.router.next_deadline_ns(), None);
         let _ = f.send(touch(0, Up, [48.0, 434.0], 750));
 
-        present(&f, 2, Some(ctk_scene::PresentedContentDismissal {
-            generation: 2,
-            outlines: Arc::from([ctk_scene::PopupOutline::rectangular(sheet)]),
-            consume_mouse: true,
-            consume_touch: true,
-            consume_pen: false,
-            pending_touch_chord: true,
-            touch_slop: 8.0,
-        }));
+        present(&f, 2, test_surface(2, ctk_scene::SurfacePreset::BlocksMouseAndFinger));
         assert!(content(&f.send(touch(1, Down, [48.0, 434.0], 800))).is_empty());
         assert_eq!(f.router.next_deadline_ns(), Some(1_400 * ms));
         assert!(content(&f.send(RouterInput::Tick { time_ns: 1_400 * ms })).is_empty());
@@ -8520,7 +8626,7 @@ mod tests {
         let _ = f.send(touch(1, Up, [48.0, 434.0], 1_500));
         let _ = f.ui_rx.try_iter().count();
 
-        present(&f, 3, None);
+        present(&f, 3, Arc::default());
         assert!(content(&f.send(touch(2, Down, [48.0, 434.0], 201))).is_empty());
         assert!(content(&f.send(touch(2, Move, [48.0, 434.0], 205))).is_empty());
         assert!(content(&f.send(touch(2, Move, [48.0, 431.0], 210))).is_empty());
@@ -8657,15 +8763,7 @@ mod tests {
                     hold_ns: hold_ms * ms,
                     exclusions: None,
                 }))
-                .with_content_dismissal(Some(ctk_scene::PresentedContentDismissal {
-                    generation: 1,
-                    outlines: Arc::from([ctk_scene::PopupOutline::rectangular(sheet)]),
-                    consume_mouse: true,
-                    consume_touch: true,
-                    consume_pen: false,
-                    pending_touch_chord: true,
-                    touch_slop: 8.0,
-                }));
+                .with_surfaces(test_surface(1, ctk_scene::SurfacePreset::BlocksMouseAndFinger), 8.0);
             f.shared.ui.present_frame(&crate::state::Frame {
                 content_gesture: None, editor_edge_back: None, platform: Arc::default(), scene_seq: seq,
                 configure_generation: 1, glass_still: None, hides_content: false, covers_canvas: false,
@@ -8700,7 +8798,7 @@ mod tests {
 
         let _ = f.ui_rx.try_iter().count();
         assert!(content(&f.send(touch(0, Up, [48.0, 434.0], 2_350))).is_empty());
-        assert!(matches!(f.ui_rx.try_recv(), Ok(ShellUiMsg::ContentDismissed { generation: 1, .. })));
+        assert!(matches!(f.ui_rx.try_recv(), Ok(ShellUiMsg::SurfacesDismissed { ids, .. }) if ids.as_ref() == [ctk_scene::SurfaceId::session(1)]));
 
         let mut f2 = RouterFixture::new();
         present(&f2, 1, 450);
@@ -8726,7 +8824,7 @@ mod tests {
         assert_eq!(f3.router.next_deadline_ns(), None);
         let _ = f3.ui_rx.try_iter().count();
         assert!(content(&f3.send(touch(0, Up, [48.0, 200.0], 900))).is_empty());
-        assert!(matches!(f3.ui_rx.try_recv(), Ok(ShellUiMsg::ContentDismissed { generation: 1, .. })));
+        assert!(matches!(f3.ui_rx.try_recv(), Ok(ShellUiMsg::SurfacesDismissed { ids, .. }) if ids.as_ref() == [ctk_scene::SurfaceId::session(1)]));
     }
 
     #[test]
@@ -8743,10 +8841,7 @@ mod tests {
                     revision: 1, sheet_rect: sheet, axis: 1, closing_sign: 1.0, reach: 36.0,
                     closing_only: true, grip_binding: 9, touch_slop: 8.0, hold_ns: 450 * ms, exclusions: None,
                 }))
-                .with_content_dismissal(Some(ctk_scene::PresentedContentDismissal {
-                    generation: 1, outlines: Arc::from([ctk_scene::PopupOutline::rectangular(sheet)]),
-                    consume_mouse: true, consume_touch: true, consume_pen: false, pending_touch_chord: true, touch_slop: 8.0,
-                }));
+                .with_surfaces(test_surface(1, ctk_scene::SurfacePreset::BlocksMouseAndFinger), 8.0);
             f.shared.ui.present_frame(&crate::state::Frame {
                 content_gesture: None, editor_edge_back: None, platform: Arc::default(), scene_seq: seq,
                 configure_generation: 1, glass_still: None, hides_content: false, covers_canvas: false,
@@ -8758,7 +8853,7 @@ mod tests {
             contacts: vec![TouchInput { slot, phase, position_logical: Some(pos), press_grant: None, time: InputTimestamp::same(t_ms * ms) }],
         };
         let dismissals = |f: &RouterFixture| {
-            f.ui_rx.try_iter().filter(|m| matches!(m, ShellUiMsg::ContentDismissed { .. })).count()
+            f.ui_rx.try_iter().filter(|m| matches!(m, ShellUiMsg::SurfacesDismissed { .. })).count()
         };
 
         for (label, down_pos) in [("PendingEdge", [48.0, 434.0]), ("PendingDismiss", [48.0, 200.0])] {
@@ -8888,10 +8983,7 @@ mod tests {
                     revision: 1, sheet_rect: sheet, axis: 1, closing_sign: 1.0, reach: 36.0,
                     closing_only: true, grip_binding: 9, touch_slop: 8.0, hold_ns: 450 * ms, exclusions: None,
                 }))
-                .with_content_dismissal(Some(ctk_scene::PresentedContentDismissal {
-                    generation: 1, outlines: Arc::from([ctk_scene::PopupOutline::rectangular(sheet)]),
-                    consume_mouse: true, consume_touch: true, consume_pen: false, pending_touch_chord: true, touch_slop: 8.0,
-                }));
+                .with_surfaces(test_surface(1, ctk_scene::SurfacePreset::BlocksMouseAndFinger), 8.0);
             f.shared.ui.present_frame(&crate::state::Frame {
                 content_gesture: None, editor_edge_back: None, platform: Arc::default(), scene_seq: seq,
                 configure_generation: 1, glass_still: None, hides_content: false, covers_canvas: false,
@@ -8937,7 +9029,7 @@ mod tests {
                     let moved = content(&f.send(touch(0, Move, [down_pos[0], down_pos[1] - 40.0], 175)));
                     let lifted = content(&f.send(touch(0, Up, [down_pos[0], down_pos[1] - 40.0], 200)));
                     assert!(moved.is_empty() && lifted.is_empty(), "{kind} {pen_phase:?} {zone}: discarded pending touch stays suppressed until physical Up");
-                    let dismissed = f.ui_rx.try_iter().any(|m| matches!(m, ShellUiMsg::ContentDismissed { .. }));
+                    let dismissed = f.ui_rx.try_iter().any(|m| matches!(m, ShellUiMsg::SurfacesDismissed { .. }));
                     assert!(!dismissed, "{kind} {pen_phase:?} {zone}: discarded pending touch must not dismiss on Up");
                 }
             }
@@ -8969,13 +9061,9 @@ mod tests {
                 let free = self.shared.ui.input_pins.try_lock().is_ok();
                 self.lock_free.store(free, Ordering::Relaxed);
                 if free {
-                    let sheet = Rect::new(0.0, 446.0, 390.0, 398.0);
                     let mut scene = ctk_scene::SceneTransaction::empty(ctk_scene::Size::new(390.0, 844.0), 1.0);
                     scene.hit_regions = HitRegionBuilder::new(ctk_scene::CornerCurve::SQUIRCLE).build()
-                        .with_content_dismissal(Some(ctk_scene::PresentedContentDismissal {
-                            generation: 1, outlines: Arc::from([ctk_scene::PopupOutline::rectangular(sheet)]),
-                            consume_mouse: true, consume_touch: false, consume_pen: false, pending_touch_chord: false, touch_slop: 8.0,
-                        }));
+                        .with_surfaces(test_surface(1, ctk_scene::SurfacePreset::Passes), 8.0);
                     self.shared.ui.present_frame(&crate::state::Frame {
                         content_gesture: None, editor_edge_back: None, platform: Arc::default(), scene_seq: 2,
                         configure_generation: 1, glass_still: None, hides_content: false, covers_canvas: false,
@@ -9007,10 +9095,7 @@ mod tests {
                     closing_only: true, grip_binding: 9, touch_slop: 8.0, hold_ns: 450 * ms,
                     exclusions: Some(ctk_scene::SharedHitTest(probe.clone())),
                 }))
-                .with_content_dismissal(Some(ctk_scene::PresentedContentDismissal {
-                    generation: 1, outlines: Arc::from([ctk_scene::PopupOutline::rectangular(sheet)]),
-                    consume_mouse: true, consume_touch: false, consume_pen: false, pending_touch_chord: false, touch_slop: 8.0,
-                }));
+                .with_surfaces(test_surface(1, ctk_scene::SurfacePreset::Passes), 8.0);
             f.shared.ui.present_frame(&crate::state::Frame {
                 content_gesture: None, editor_edge_back: None, platform: Arc::default(), scene_seq: 1,
                 configure_generation: 1, glass_still: None, hides_content: false, covers_canvas: false,
@@ -9048,7 +9133,7 @@ mod tests {
         assert!(f_excl.ui_rx.try_recv().is_err(), "deferred content dismissal must wait for lift");
         assert_eq!(content(&f_excl.send(touch(0, PointerPhase::Up, [48.0, 434.0], 120))).len(), 1);
         assert!(
-            f_excl.ui_rx.try_iter().any(|m| matches!(m, ShellUiMsg::ContentDismissed { generation: 1, .. })),
+            f_excl.ui_rx.try_iter().any(|m| matches!(m, ShellUiMsg::SurfacesDismissed { ids, .. } if ids.as_ref() == [ctk_scene::SurfaceId::session(1)])),
             "rejected edge must preserve scene 1 content_dismissal from the same press snapshot and commit at lift",
         );
     }
@@ -9064,7 +9149,30 @@ mod tests {
             let mut hits = HitRegionBuilder::new(ctk_scene::CornerCurve::SQUIRCLE);
             let _ = hits.push(sheet, true, None);
             let _ = hits.push(tile, true, None);
-            scene.hit_regions = hits.build();
+            let mut surfaces = Vec::new();
+            if let Some((generation, chord, consume_pen)) = content_gen {
+                let (id, preset) = if !chord {
+                    (ctk_scene::SurfaceId::popover(generation), ctk_scene::SurfacePreset::POPUP_MODAL)
+                } else if consume_pen {
+                    (ctk_scene::SurfaceId::session(generation), ctk_scene::SurfacePreset::BlocksAll)
+                } else {
+                    (ctk_scene::SurfaceId::session(generation), ctk_scene::SurfacePreset::BlocksMouseAndFinger)
+                };
+                surfaces.push(ctk_scene::SurfaceEntry::new(id, preset));
+            }
+            if let Some((generation, consume_outside)) = transient {
+                let pop = hits.push(Rect::new(200.0, 50.0, 120.0, 120.0), true, None);
+                let pop_id = ctk_scene::SurfaceId::popover(generation);
+                hits.set_surface(pop, Some(pop_id));
+                surfaces.push(ctk_scene::SurfaceEntry::new(
+                    pop_id,
+                    if consume_outside { ctk_scene::SurfacePreset::POPUP_MODAL } else { ctk_scene::SurfacePreset::POPUP_PASS_THROUGH },
+                ));
+            }
+            if let Some(generation) = menu_gen {
+                surfaces.push(test_menu_surface(generation, None));
+            }
+            scene.hit_regions = hits.build().with_surfaces(Arc::from(surfaces), 8.0);
             if let Some(generation) = menu_gen {
                 scene.hit_regions.4 = Some(ctk_scene::PresentedMenu {
                     generation,
@@ -9075,25 +9183,14 @@ mod tests {
                     }]),
                 });
             }
-            if let Some((generation, consume_outside)) = transient {
-                scene.hit_regions.1 = Some(ctk_scene::NonmodalTransient {
-                    generation, opener: Rect::ZERO,
-                    bounds: ctk_scene::PopupOutline::rectangular(Rect::new(200.0, 50.0, 120.0, 120.0)),
-                    consume_outside,
-                });
-            }
-            if let Some((generation, chord, consume_pen)) = content_gen {
+            if let Some((generation, _, _)) = content_gen {
                 scene.hit_regions = scene.hit_regions
                     .with_edge_candidate(Some(ctk_scene::PresentedEdgeCandidate {
                         revision: generation, sheet_rect: sheet, axis: 1, closing_sign: 1.0, reach: 36.0,
                         closing_only: true, grip_binding: 9, touch_slop: 8.0, hold_ns: 450 * ms, exclusions: None,
-                    }))
-                    .with_content_dismissal(Some(ctk_scene::PresentedContentDismissal {
-                        generation, outlines: Arc::from([ctk_scene::PopupOutline::rectangular(sheet)]),
-                        consume_mouse: true, consume_touch: true, consume_pen, pending_touch_chord: chord, touch_slop: 8.0,
                     }));
             }
-            f.shared.ui.set_menu_live(menu_gen.is_some());
+            f.shared.ui.set_live_surfaces(scene.hit_regions.surfaces().iter().map(|s| s.id).collect());
             f.shared.ui.present_frame(&crate::state::Frame {
                 content_gesture: None, editor_edge_back: None, platform: Arc::default(), scene_seq: seq,
                 configure_generation: 1, glass_still: None, hides_content: false, covers_canvas: false,
@@ -9114,10 +9211,7 @@ mod tests {
             f.send(RouterInput::Contact(ContactInput { batch, scale: 1.0, modifiers: KeyModifiers::default(), press_grant: None }))
         };
         let drain_dismissals = |f: &RouterFixture| -> Vec<ShellUiMsg> {
-            f.ui_rx.try_iter().filter(|m| matches!(
-                m,
-                ShellUiMsg::MenuDismissed { .. } | ShellUiMsg::TransientDismissed { .. } | ShellUiMsg::ContentDismissed { .. }
-            )).collect()
+            f.ui_rx.try_iter().filter(|m| matches!(m, ShellUiMsg::SurfacesDismissed { .. })).collect()
         };
 
         for (label, down_pos, move_pos, chord) in [
@@ -9145,13 +9239,14 @@ mod tests {
                 assert!(drain_dismissals(&f).is_empty(), "{label} {cancel_kind}: cancelled contact must never dismiss");
             }
 
+            let expected_id = if chord { ctk_scene::SurfaceId::session(1) } else { ctk_scene::SurfaceId::popover(1) };
             let mut f = RouterFixture::new();
             present(&f, 1, None, None, Some((1, chord, true)));
             assert!(content(&f.send(touch(0, Down, down_pos, 10))).is_empty());
             assert!(content(&f.send(touch(0, Move, move_pos, 20))).is_empty());
             assert!(drain_dismissals(&f).is_empty(), "{label}: must stay pending before Up");
             assert!(content(&f.send(touch(0, Up, move_pos, 30))).is_empty());
-            assert!(matches!(drain_dismissals(&f).as_slice(), [ShellUiMsg::ContentDismissed { generation: 1, .. }]),
+            assert!(matches!(drain_dismissals(&f).as_slice(), [ShellUiMsg::SurfacesDismissed { ids, .. }] if ids.as_ref() == [expected_id]),
                 "{label}: Up commits pending content dismissal");
 
             let mut f_stale = RouterFixture::new();
@@ -9160,7 +9255,10 @@ mod tests {
             assert!(content(&f_stale.send(touch(0, Move, move_pos, 20))).is_empty());
             present(&f_stale, 2, None, None, Some((2, chord, true)));
             assert!(content(&f_stale.send(touch(0, Up, move_pos, 30))).is_empty());
-            assert!(drain_dismissals(&f_stale).is_empty(), "{label}: stale generation must not dismiss newer drawer at Up");
+            assert!(
+                drain_dismissals(&f_stale).is_empty(),
+                "{label}: stale generation must not dismiss newer surface at Up",
+            );
         }
 
         for is_pen in [false, true] {
@@ -9184,8 +9282,8 @@ mod tests {
                 let _ = f.send(touch(1, Up, [48.0, 200.0], 40));
             }
             let msgs = drain_dismissals(&f);
-            assert!(msgs.iter().any(|m| matches!(m, ShellUiMsg::MenuDismissed { generation: 10 })), "is_pen={is_pen}: Up dismisses menu");
-            assert!(msgs.iter().any(|m| matches!(m, ShellUiMsg::TransientDismissed { generation: 11, .. })), "is_pen={is_pen}: Up dismisses transient");
+            assert!(msgs.iter().any(|m| matches!(m, ShellUiMsg::SurfacesDismissed { ids, .. } if ids.contains(&ctk_scene::SurfaceId::menu(10)))), "is_pen={is_pen}: Up dismisses menu");
+            assert!(msgs.iter().any(|m| matches!(m, ShellUiMsg::SurfacesDismissed { ids, .. } if ids.contains(&ctk_scene::SurfaceId::popover(11)))), "is_pen={is_pen}: Up dismisses transient");
 
             for (target_label, pt) in [("ui_control", [24.0, 24.0]), ("canvas", [48.0, 200.0])] {
                 let mut f_tr = RouterFixture::new();
@@ -9207,7 +9305,7 @@ mod tests {
                     assert!(drain_dismissals(&f_tr).is_empty());
                     let _ = f_tr.send(touch(1, Up, pt, 40));
                 }
-                assert!(matches!(drain_dismissals(&f_tr).as_slice(), [ShellUiMsg::TransientDismissed { generation: 20, .. }]),
+                assert!(matches!(drain_dismissals(&f_tr).as_slice(), [ShellUiMsg::SurfacesDismissed { ids, .. }] if ids.as_ref() == [ctk_scene::SurfaceId::popover(20)]),
                     "is_pen={is_pen} {target_label}: Up commits deferred transient");
 
                 let mut f_tr_stale = RouterFixture::new();
@@ -9233,7 +9331,7 @@ mod tests {
             button: MouseButton::Primary, pressed: true, scale: 1.0,
             modifiers: KeyModifiers::default(), press_grant: None, time: InputTimestamp::same(10 * ms),
         });
-        assert!(matches!(drain_dismissals(&f_mouse).as_slice(), [ShellUiMsg::MenuDismissed { generation: 30 }]),
+        assert!(matches!(drain_dismissals(&f_mouse).as_slice(), [ShellUiMsg::SurfacesDismissed { ids, .. }] if ids.as_ref() == [ctk_scene::SurfaceId::menu(30)]),
             "mouse keeps press-time menu dismissal");
         let _ = f_mouse.send(RouterInput::PointerButton {
             button: MouseButton::Primary, pressed: false, scale: 1.0,
@@ -9244,7 +9342,7 @@ mod tests {
             button: MouseButton::Primary, pressed: true, scale: 1.0,
             modifiers: KeyModifiers::default(), press_grant: None, time: InputTimestamp::same(30 * ms),
         });
-        assert!(matches!(drain_dismissals(&f_mouse).as_slice(), [ShellUiMsg::ContentDismissed { generation: 31, .. }]),
+        assert!(matches!(drain_dismissals(&f_mouse).as_slice(), [ShellUiMsg::SurfacesDismissed { ids, .. }] if ids.as_ref() == [ctk_scene::SurfaceId::session(31)]),
             "mouse keeps press-time content dismissal");
     }
 
@@ -9257,11 +9355,12 @@ mod tests {
             let mut scene = ctk_scene::SceneTransaction::empty(ctk_scene::Size::new(390.0, 844.0), 1.0);
             let mut hits = HitRegionBuilder::new(ctk_scene::CornerCurve::SQUIRCLE);
             let _ = hits.push(sheet, true, None);
-            scene.hit_regions = hits.build()
-                .with_content_dismissal(Some(ctk_scene::PresentedContentDismissal {
-                    generation: 1, outlines: Arc::from([ctk_scene::PopupOutline::rectangular(sheet)]),
-                    consume_mouse: true, consume_touch: true, consume_pen: false, pending_touch_chord: chord, touch_slop: 8.0,
-                }));
+            let entry = if chord {
+                ctk_scene::SurfaceEntry::new(ctk_scene::SurfaceId::session(1), ctk_scene::SurfacePreset::BlocksMouseAndFinger)
+            } else {
+                ctk_scene::SurfaceEntry::new(ctk_scene::SurfaceId::popover(1), ctk_scene::SurfacePreset::POPUP_MODAL)
+            };
+            scene.hit_regions = hits.build().with_surfaces(Arc::from([entry]), 8.0);
             f.shared.ui.present_frame(&crate::state::Frame {
                 content_gesture: None, editor_edge_back: None, platform: Arc::default(), scene_seq: 1,
                 configure_generation: 1, glass_still: None, hides_content: false, covers_canvas: false,
@@ -9287,7 +9386,7 @@ mod tests {
             f.send(RouterInput::Contact(ContactInput { batch, scale: 1.0, modifiers: KeyModifiers::default(), press_grant: None }))
         };
         let content_dismissals = |f: &RouterFixture| -> usize {
-            f.ui_rx.try_iter().filter(|m| matches!(m, ShellUiMsg::ContentDismissed { .. })).count()
+            f.ui_rx.try_iter().filter(|m| matches!(m, ShellUiMsg::SurfacesDismissed { .. })).count()
         };
 
         for chord in [false, true] {
@@ -9334,19 +9433,21 @@ mod tests {
         use PointerPhase::{Cancel, Down, Move, Up};
         let ms = 1_000_000u64;
         let sheet = Rect::new(0.0, 446.0, 390.0, 398.0);
-        let present = |f: &RouterFixture, consume_touch: bool, consume_pen: bool, chord: bool| {
+        let present = |f: &RouterFixture, consume_touch: bool, consume_pen: bool, _chord: bool| {
             let mut scene = ctk_scene::SceneTransaction::empty(ctk_scene::Size::new(390.0, 844.0), 1.0);
             let mut hits = HitRegionBuilder::new(ctk_scene::CornerCurve::SQUIRCLE);
             let _ = hits.push(sheet, true, None);
+            let preset = match (consume_touch, consume_pen) {
+                (true, true) => ctk_scene::SurfacePreset::BlocksAll,
+                (true, false) => ctk_scene::SurfacePreset::BlocksMouseAndFinger,
+                (false, _) => ctk_scene::SurfacePreset::Passes,
+            };
             scene.hit_regions = hits.build()
                 .with_edge_candidate(Some(ctk_scene::PresentedEdgeCandidate {
                     revision: 1, sheet_rect: sheet, axis: 1, closing_sign: 1.0, reach: 36.0,
                     closing_only: true, grip_binding: 9, touch_slop: 8.0, hold_ns: 450 * ms, exclusions: None,
                 }))
-                .with_content_dismissal(Some(ctk_scene::PresentedContentDismissal {
-                    generation: 1, outlines: Arc::from([ctk_scene::PopupOutline::rectangular(sheet)]),
-                    consume_mouse: true, consume_touch, consume_pen, pending_touch_chord: chord, touch_slop: 8.0,
-                }));
+                .with_surfaces(test_surface(1, preset), 8.0);
             f.shared.ui.present_frame(&crate::state::Frame {
                 content_gesture: None, editor_edge_back: None, platform: Arc::default(), scene_seq: 1,
                 configure_generation: 1, glass_still: None, hides_content: false, covers_canvas: false,
@@ -9367,7 +9468,7 @@ mod tests {
             f.send(RouterInput::Contact(ContactInput { batch, scale: 1.0, modifiers: KeyModifiers::default(), press_grant: None }))
         };
         let dismissals = |f: &RouterFixture| -> usize {
-            f.ui_rx.try_iter().filter(|m| matches!(m, ShellUiMsg::ContentDismissed { generation: 1, .. })).count()
+            f.ui_rx.try_iter().filter(|m| matches!(m, ShellUiMsg::SurfacesDismissed { ids, .. } if ids.as_ref() == [ctk_scene::SurfaceId::session(1)])).count()
         };
 
         for cancel in [false, true] {
@@ -9468,8 +9569,9 @@ mod tests {
         assert!(!has_content(&f.send(contact(c1_final))), "final correction for UI tap must not leak after lift");
         assert!(!has_content(&f.send(contact(c2_final))), "lift correction for UI tap must not leak after lift");
 
-        // Popup dismissal (PressRoute::Dismiss) records as non-content too.
-        let mut regions = HitRegionBuilder::new(ctk_scene::CornerCurve::SQUIRCLE).build();
+        let mut regions = HitRegionBuilder::new(ctk_scene::CornerCurve::SQUIRCLE)
+            .build()
+            .with_surfaces(Arc::from([test_menu_surface(1, None)]), 8.0);
         regions.4 = Some(ctk_scene::PresentedMenu {
             generation: 1,
             panes: Arc::from([ctk_scene::PresentedMenuPane {
@@ -9479,7 +9581,7 @@ mod tests {
                 rows: Arc::from([(0, Rect::new(300.0, 200.0, 120.0, 30.0))]),
             }]),
         });
-        f.shared.ui.set_menu_live(true);
+        f.shared.ui.set_live_surfaces(regions.surfaces().iter().map(|s| s.id).collect());
         f.shared.ui.publish_presented_hits(1, regions);
         let dismiss_down = test_batch_with(&mut pen, 7, PressButton::Primary, BatchKind::Real, &[sample(PenPhase::Down, [600.0, 400.0], 40, est(3, true))]);
         let dismiss_up = test_batch_with(&mut pen, 7, PressButton::Primary, BatchKind::Real, &[sample(PenPhase::Up, [600.0, 400.0], 50, est(4, true))]);
@@ -10003,5 +10105,459 @@ mod tests {
         let tc = content(&touch_cancel);
         assert_eq!(tc.len(), 1);
         assert_eq!((tc[0].phase, tc[0].position_physical), (PointerPhase::Cancel, [809.0, 1101.0]), "touch Cancel must use last accepted position");
+    }
+
+    #[test]
+    fn pass_through_dismiss_carries_pressed_scene_ids_on_mouse_touch_and_pen_down() {
+        use content_input::PressButton;
+        use crate::state::{PresentedHitSnapshot, SampledPresentation};
+
+        let mut f = RouterFixture::new();
+        let ids_a = vec![ctk_scene::SurfaceId::session(11), ctk_scene::SurfaceId::session(12)];
+        let ids_b = vec![ctk_scene::SurfaceId::session(22)];
+        let install = |shared: &RuntimeCore, seq: u64, ids: Vec<ctk_scene::SurfaceId>| {
+            let entries: Arc<[ctk_scene::SurfaceEntry]> = ids
+                .into_iter()
+                .rev()
+                .map(|id| ctk_scene::SurfaceEntry::new(id, ctk_scene::SurfacePreset::AtPress))
+                .collect();
+            let regions = ctk_scene::HitTestRegions::default().with_surfaces(entries, 8.0);
+            let _ = shared.ui.install_presented(SampledPresentation {
+                snapshot: PresentedHitSnapshot { scene_seq: seq, regions: Arc::new(regions), geometry_generation: 1, ..Default::default() },
+                direct_scroll_targets: Vec::new(),
+            });
+        };
+        install(&f.shared, 1, ids_a.clone());
+
+        let mods = KeyModifiers::default();
+        let _ = f.send(RouterInput::PointerMove { buttons: None, position_logical: [400.0, 400.0], scale: 1.0, modifiers: mods, time: InputTimestamp::same(10) });
+        let down = f.send(RouterInput::PointerButton { button: MouseButton::Primary, pressed: true, scale: 1.0, modifiers: mods, press_grant: None, time: InputTimestamp::same(12) });
+        let mouse_down_ids = down.iter().find_map(|a| match a {
+            RouterAction::ContentPointer { phase: PointerPhase::Down, dismiss_surfaces, .. } => Some(dismiss_surfaces.to_vec()),
+            _ => None,
+        });
+        assert_eq!(mouse_down_ids, Some(ids_a.clone()));
+        install(&f.shared, 2, ids_b.clone());
+        let up = f.send(RouterInput::PointerButton { button: MouseButton::Primary, pressed: false, scale: 1.0, modifiers: mods, press_grant: None, time: InputTimestamp::same(16) });
+        let mouse_up_ids = up.iter().find_map(|a| match a {
+            RouterAction::ContentPointer { phase: PointerPhase::Up, dismiss_surfaces, .. } => Some(dismiss_surfaces.to_vec()),
+            _ => None,
+        });
+        assert_eq!(mouse_up_ids, Some(Vec::new()));
+
+        install(&f.shared, 3, ids_a.clone());
+        let t_down = f.send(RouterInput::Touch {
+            scale: 1.0,
+            contacts: vec![TouchInput { slot: 1, phase: PointerPhase::Down, position_logical: Some([420.0, 420.0]), press_grant: None, time: InputTimestamp::same(20) }],
+        });
+        assert_eq!(content(&t_down)[0].dismiss_surfaces.as_ref(), ids_a.as_slice());
+        install(&f.shared, 4, ids_b.clone());
+        let t_up = f.send(RouterInput::Touch {
+            scale: 1.0,
+            contacts: vec![TouchInput { slot: 1, phase: PointerPhase::Up, position_logical: Some([420.0, 420.0]), press_grant: None, time: InputTimestamp::same(24) }],
+        });
+        assert!(content(&t_up)[0].dismiss_surfaces.is_empty());
+
+        install(&f.shared, 6, ids_a.clone());
+        let mut pen = ContactNormalizer::new();
+        let p_down = test_batch_with(&mut pen, 9, PressButton::Primary, BatchKind::Real, &[test_sample(PenPhase::Down, [440.0, 440.0], 40)]);
+        let pen_actions = f.send(RouterInput::Contact(ContactInput { batch: p_down, scale: 1.0, modifiers: mods, press_grant: None }));
+        let pen_down_ids = pen_actions.iter().find_map(|a| match a {
+            RouterAction::ContentContact { dismiss_surfaces, .. } => Some(dismiss_surfaces.to_vec()),
+            _ => None,
+        });
+        assert_eq!(pen_down_ids, Some(ids_a));
+        install(&f.shared, 7, ids_b);
+        let p_up = test_batch_with(&mut pen, 9, PressButton::Primary, BatchKind::Real, &[test_sample(PenPhase::Up, [445.0, 445.0], 46)]);
+        let pen_up_actions = f.send(RouterInput::Contact(ContactInput { batch: p_up, scale: 1.0, modifiers: mods, press_grant: None }));
+        let pen_up_ids = pen_up_actions.iter().find_map(|a| match a {
+            RouterAction::ContentContact { dismiss_surfaces, .. } => Some(dismiss_surfaces.to_vec()),
+            _ => None,
+        });
+        assert_eq!(pen_up_ids, Some(Vec::new()));
+    }
+
+    #[test]
+    fn pen_hover_and_lift_ignore_mouse_only_regions() {
+        use content_input::PressButton;
+        use crate::state::{PresentedHitSnapshot, SampledPresentation};
+
+        let mut f = RouterFixture::new();
+        let mut b = ctk_scene::HitRegionBuilder::new(ctk_scene::CornerCurve::SQUIRCLE);
+        let id = b.push(Rect::new(100.0, 100.0, 40.0, 200.0), true, None);
+        b.set_pointer_filter(id, ctk_scene::HitPointerFilter::MouseOnly);
+        let _ = f.shared.ui.install_presented(SampledPresentation {
+            snapshot: PresentedHitSnapshot { scene_seq: 1, regions: Arc::new(b.build()), geometry_generation: 1, ..Default::default() },
+            direct_scroll_targets: Vec::new(),
+        });
+
+        let mut pen = ContactNormalizer::new();
+        let hover = test_batch_with(&mut pen, 7, PressButton::Primary, BatchKind::Real, &[test_sample(PenPhase::Hover, [120.0, 150.0], 1)]);
+        let actions = f.send(RouterInput::Contact(ContactInput { batch: hover, scale: 1.0, modifiers: KeyModifiers::default(), press_grant: None }));
+        assert!(
+            actions.iter().any(|a| matches!(a, RouterAction::ContentContact { .. })),
+            "pen hover over mouse-only scrollbar must stay on content: {actions:?}",
+        );
+        assert!(
+            !f.ui_rx.try_iter().any(|m| matches!(m, ShellUiMsg::PointerHover { position_logical: Some(_), .. })),
+            "pen hover over mouse-only region must not report chrome hover",
+        );
+
+        let down = test_batch_with(&mut pen, 7, PressButton::Primary, BatchKind::Real, &[test_sample(PenPhase::Down, [120.0, 150.0], 2)]);
+        let _ = f.send(RouterInput::Contact(ContactInput { batch: down, scale: 1.0, modifiers: KeyModifiers::default(), press_grant: None }));
+        let _ = f.ui_rx.try_iter().count();
+        let up = test_batch_with(&mut pen, 7, PressButton::Primary, BatchKind::Real, &[test_sample(PenPhase::Up, [120.0, 150.0], 3)]);
+        let _ = f.send(RouterInput::Contact(ContactInput { batch: up, scale: 1.0, modifiers: KeyModifiers::default(), press_grant: None }));
+        assert!(
+            !f.ui_rx.try_iter().any(|m| matches!(m, ShellUiMsg::PointerHover { position_logical: Some(_), .. })),
+            "pen Up over mouse-only region must not mark pen over chrome",
+        );
+    }
+
+    #[test]
+    fn router_carries_popup_shielding_and_retained_parents_and_swallows_blocked_right_click() {
+        use ctk_scene::{HitRegionBuilder, PopupPressState, SteerKey, SteerKeys, SurfaceEntry, SurfaceId, SurfacePreset};
+
+        let mut f = RouterFixture::new();
+        let mods = KeyModifiers::default();
+        let drawer = SurfaceId::session(10);
+        let opacity = SurfaceId::popover(20);
+        let preview = SurfaceId::popover(21);
+        let modal = SurfaceId::popover(22);
+        let preview_key = SteerKey::hashed(7, b"preview-opener");
+
+        let mut b = HitRegionBuilder::new(ctk_scene::CornerCurve::SQUIRCLE);
+        b.push(Rect::new(20.0, 20.0, 80.0, 40.0), true, None);
+        let opener_r = b.push(Rect::new(140.0, 20.0, 80.0, 40.0), true, None);
+        b.set_steer(opener_r, Some(preview_key));
+        let regions = b.build().with_surfaces(
+            Arc::from([
+                SurfaceEntry::new(drawer, SurfacePreset::BlocksMouseAndFinger),
+                SurfaceEntry::new(opacity, SurfacePreset::POPUP_PASS_THROUGH).with_parent(drawer),
+            ]),
+            8.0,
+        );
+        f.shared.ui.publish_presented_hits(1, regions);
+
+        let _ = f.send(RouterInput::PointerMove { buttons: None, position_logical: [40.0, 35.0], scale: 1.0, modifiers: mods, time: InputTimestamp::same(1) });
+        let _ = f.send(RouterInput::PointerButton { button: MouseButton::Primary, pressed: true, scale: 1.0, modifiers: mods, press_grant: None, time: InputTimestamp::same(2) });
+        let _ = f.send(RouterInput::PointerButton { button: MouseButton::Primary, pressed: false, scale: 1.0, modifiers: mods, press_grant: None, time: InputTimestamp::same(3) });
+        let msgs1: Vec<_> = f.ui_rx.try_iter().collect();
+        assert!(msgs1.iter().any(|m| matches!(m, ShellUiMsg::SurfacesDismissed { ids, .. } if ids.as_ref() == [opacity])));
+        assert!(msgs1.iter().any(|m| matches!(m, ShellUiMsg::Pointer { phase: PointerPhase::Down, popup_state, .. } if popup_state.shielded)));
+
+        f.shared.ui.set_live_surfaces(vec![drawer]);
+        let _ = f.send(RouterInput::PointerButton { button: MouseButton::Primary, pressed: true, scale: 1.0, modifiers: mods, press_grant: None, time: InputTimestamp::same(4) });
+        let _ = f.send(RouterInput::PointerButton { button: MouseButton::Primary, pressed: false, scale: 1.0, modifiers: mods, press_grant: None, time: InputTimestamp::same(5) });
+        let msgs2: Vec<_> = f.ui_rx.try_iter().collect();
+        assert!(!msgs2.iter().any(|m| matches!(m, ShellUiMsg::SurfacesDismissed { .. })));
+        assert!(msgs2.iter().any(|m| matches!(m, ShellUiMsg::Pointer { phase: PointerPhase::Down, popup_state, .. } if !popup_state.shielded)));
+
+        let mut b2 = HitRegionBuilder::new(ctk_scene::CornerCurve::SQUIRCLE);
+        let op2 = b2.push(Rect::new(140.0, 20.0, 80.0, 40.0), true, None);
+        b2.set_steer(op2, Some(preview_key));
+        let regions2 = b2.build().with_surfaces(
+            Arc::from([
+                SurfaceEntry::new(drawer, SurfacePreset::BlocksMouseAndFinger),
+                SurfaceEntry::new(preview, SurfacePreset::POPUP_PREVIEW).with_parent(drawer).with_steered_by(SteerKeys::one(preview_key)),
+            ]),
+            8.0,
+        );
+        f.shared.ui.publish_presented_hits(2, regions2);
+        f.shared.ui.set_live_surfaces(vec![drawer, preview]);
+        let _ = f.send(RouterInput::PointerMove { buttons: None, position_logical: [160.0, 35.0], scale: 1.0, modifiers: mods, time: InputTimestamp::same(10) });
+        let _ = f.send(RouterInput::PointerButton { button: MouseButton::Primary, pressed: true, scale: 1.0, modifiers: mods, press_grant: None, time: InputTimestamp::same(11) });
+        let _ = f.send(RouterInput::PointerButton { button: MouseButton::Primary, pressed: false, scale: 1.0, modifiers: mods, press_grant: None, time: InputTimestamp::same(12) });
+        let msgs3: Vec<_> = f.ui_rx.try_iter().collect();
+        assert!(msgs3.iter().any(|m| matches!(
+            m,
+            ShellUiMsg::Pointer { phase: PointerPhase::Down, popup_state, .. }
+                if !popup_state.shielded && popup_state.retired().is_empty() && popup_state.closed_down().is_empty()
+        )));
+
+        let mut b3 = HitRegionBuilder::new(ctk_scene::CornerCurve::SQUIRCLE);
+        b3.push(Rect::new(20.0, 20.0, 80.0, 40.0), true, None);
+        let regions3 = b3.build().with_surfaces(
+            Arc::from([SurfaceEntry::new(modal, SurfacePreset::POPUP_MODAL)]),
+            8.0,
+        );
+        f.shared.ui.publish_presented_hits(3, regions3);
+        f.shared.ui.set_live_surfaces(vec![modal]);
+        let _ = f.send(RouterInput::PointerMove { buttons: None, position_logical: [40.0, 35.0], scale: 1.0, modifiers: mods, time: InputTimestamp::same(20) });
+        let _ = f.send(RouterInput::PointerButton { button: MouseButton::Secondary, pressed: true, scale: 1.0, modifiers: mods, press_grant: None, time: InputTimestamp::same(21) });
+        let _ = f.send(RouterInput::PointerButton { button: MouseButton::Secondary, pressed: false, scale: 1.0, modifiers: mods, press_grant: None, time: InputTimestamp::same(22) });
+        let msgs4: Vec<_> = f.ui_rx.try_iter().collect();
+        assert!(msgs4.iter().any(|m| matches!(m, ShellUiMsg::SurfacesDismissed { ids, .. } if ids.as_ref() == [modal])));
+        assert!(!msgs4.iter().any(|m| matches!(m, ShellUiMsg::Pointer { .. } | ShellUiMsg::PointerSecondary { .. })));
+        let _ = PopupPressState::NONE;
+    }
+
+    #[test]
+    fn refused_popup_unretires_while_confirmed_popup_stays_retired_until_gone() {
+        use ctk_scene::{HitPointerKind, SurfaceEntry, SurfaceId, SurfacePreset};
+        let mut f = RouterFixture::new();
+        let mods = KeyModifiers::default();
+        let pop = SurfaceId::popover(77);
+        let make_regions = |with_pop: bool| {
+            let mut b = HitRegionBuilder::new(ctk_scene::CornerCurve::SQUIRCLE);
+            if with_pop {
+                let idx = b.push(Rect::new(100.0, 100.0, 120.0, 80.0), true, None);
+                b.set_surface(idx, Some(pop));
+            }
+            let entries: Vec<_> = with_pop.then(|| SurfaceEntry::new(pop, SurfacePreset::POPUP_MODAL)).into_iter().collect();
+            b.build().with_surfaces(Arc::from(entries), 8.0)
+        };
+        f.shared.ui.publish_presented_hits(1, make_regions(true));
+        f.shared.ui.set_live_surfaces(vec![pop]);
+        assert!(f.router.hits_ui([140.0, 130.0], HitPointerKind::Mouse));
+
+        let _ = f.send(RouterInput::PointerMove { buttons: None, position_logical: [20.0, 20.0], scale: 1.0, modifiers: mods, time: InputTimestamp::same(1) });
+        let _ = f.send(RouterInput::PointerButton { button: MouseButton::Primary, pressed: true, scale: 1.0, modifiers: mods, press_grant: None, time: InputTimestamp::same(2) });
+        let _ = f.send(RouterInput::PointerButton { button: MouseButton::Primary, pressed: false, scale: 1.0, modifiers: mods, press_grant: None, time: InputTimestamp::same(3) });
+        assert!(f.ui_rx.try_iter().any(|m| matches!(m, ShellUiMsg::SurfacesDismissed { ids, .. } if ids.as_ref() == [pop])));
+        assert!(!f.router.has_consuming_popup(), "sent close stops blocking immediately while UI handles it");
+        let _ = f.send(RouterInput::PointerMove { buttons: None, position_logical: [140.0, 130.0], scale: 1.0, modifiers: mods, time: InputTimestamp::same(4) });
+        let _ = f.ui_rx.try_iter().count();
+        let queued = f.send(RouterInput::PointerButton { button: MouseButton::Primary, pressed: true, scale: 1.0, modifiers: mods, press_grant: None, time: InputTimestamp::same(5) });
+        let _ = f.send(RouterInput::PointerButton { button: MouseButton::Primary, pressed: false, scale: 1.0, modifiers: mods, press_grant: None, time: InputTimestamp::same(6) });
+        assert!(queued.is_empty() && f.ui_rx.try_iter().any(|m| matches!(m, ShellUiMsg::Pointer { phase: PointerPhase::Down, .. })), "sampled body press while still live stays routed for UI admission check");
+
+        f.shared.ui.set_live_surfaces(vec![pop]);
+        assert!(f.router.has_consuming_popup(), "refused close restores popup blocking on UI publish");
+        let _ = f.send(RouterInput::PointerMove { buttons: None, position_logical: [140.0, 130.0], scale: 1.0, modifiers: mods, time: InputTimestamp::same(7) });
+        let _ = f.send(RouterInput::PointerButton { button: MouseButton::Primary, pressed: true, scale: 1.0, modifiers: mods, press_grant: None, time: InputTimestamp::same(8) });
+        let _ = f.send(RouterInput::PointerButton { button: MouseButton::Primary, pressed: false, scale: 1.0, modifiers: mods, press_grant: None, time: InputTimestamp::same(9) });
+        assert!(f.ui_rx.try_iter().any(|m| matches!(m, ShellUiMsg::Pointer { phase: PointerPhase::Down, .. })), "refused close keeps popup UI routing");
+
+        let _ = f.send(RouterInput::PointerMove { buttons: None, position_logical: [20.0, 20.0], scale: 1.0, modifiers: mods, time: InputTimestamp::same(10) });
+        let _ = f.send(RouterInput::PointerButton { button: MouseButton::Primary, pressed: true, scale: 1.0, modifiers: mods, press_grant: None, time: InputTimestamp::same(11) });
+        let _ = f.send(RouterInput::PointerButton { button: MouseButton::Primary, pressed: false, scale: 1.0, modifiers: mods, press_grant: None, time: InputTimestamp::same(12) });
+        assert!(f.ui_rx.try_iter().any(|m| matches!(m, ShellUiMsg::SurfacesDismissed { ids, .. } if ids.as_ref() == [pop])));
+        f.shared.ui.set_live_surfaces(Vec::new());
+        f.shared.ui.publish_presented_hits(2, make_regions(true));
+        assert!(!f.router.has_consuming_popup(), "closed popup stays inactive across stale frame");
+        let _ = f.send(RouterInput::PointerMove { buttons: None, position_logical: [140.0, 130.0], scale: 1.0, modifiers: mods, time: InputTimestamp::same(13) });
+        let _ = f.ui_rx.try_iter().count();
+        let swallowed = f.send(RouterInput::PointerButton { button: MouseButton::Primary, pressed: true, scale: 1.0, modifiers: mods, press_grant: None, time: InputTimestamp::same(14) });
+        let _ = f.send(RouterInput::PointerButton { button: MouseButton::Primary, pressed: false, scale: 1.0, modifiers: mods, press_grant: None, time: InputTimestamp::same(15) });
+        assert!(swallowed.is_empty() && !f.ui_rx.try_iter().any(|m| !matches!(m, ShellUiMsg::PointerHover { .. })), "press on closed popup in stale frame is swallowed without control or canvas action");
+        assert!(f.router.try_secondary_click(PointerSource::Pen { tool_id: 9 }, Some([140.0, 130.0]), mods, 16, |_| {}) && f.ui_rx.try_iter().next().is_none(), "standalone secondary click on closed popup is consumed with no dismissal");
+
+        f.shared.ui.publish_presented_hits(3, make_regions(false));
+        f.shared.ui.set_live_surfaces(vec![pop]);
+        f.shared.ui.publish_presented_hits(4, make_regions(true));
+        assert!(f.router.has_consuming_popup(), "once live again, popup blocks again");
+    }
+
+    #[test]
+    fn waiting_finger_joins_pinch_iff_every_blocking_surface_stays_same_across_presets_and_popups() {
+        use ctk_scene::{HitRegionBuilder, SurfaceEntry, SurfaceId, SurfacePreset};
+
+        #[derive(Clone, Copy, Debug)]
+        enum MidChange {
+            Stays,
+            PopupClosesOnly,
+            Closes,
+            Replaced,
+        }
+
+        let ord_id = SurfaceId::session(1);
+        let child_id = SurfaceId::session(2);
+        let replacement_id = SurfaceId::session(99);
+        let pop_id = SurfaceId::popover(50);
+
+        let ord_cases: &[(&str, Vec<SurfaceEntry>, SurfaceId)] = &[
+            ("blocks_mouse_and_finger", vec![SurfaceEntry::new(ord_id, SurfacePreset::BlocksMouseAndFinger)], ord_id),
+            ("blocks_all", vec![SurfaceEntry::new(ord_id, SurfacePreset::BlocksAll)], ord_id),
+            ("pen_at_press", vec![SurfaceEntry::new(ord_id, SurfacePreset::PenAtPress)], ord_id),
+            (
+                "zen_parent_with_blocking_child",
+                vec![
+                    SurfaceEntry::new(ord_id, SurfacePreset::AtPress),
+                    SurfaceEntry::new(child_id, SurfacePreset::BlocksMouseAndFinger).with_parent(ord_id),
+                ],
+                child_id,
+            ),
+        ];
+        let popup_presets: &[Option<SurfacePreset>] = &[
+            None,
+            Some(SurfacePreset::POPUP_PASS_THROUGH),
+            Some(SurfacePreset::POPUP_PREVIEW),
+            Some(SurfacePreset::POPUP_MODAL),
+            Some(SurfacePreset::POPUP_MENU),
+        ];
+        let make_regions = |entries: Vec<SurfaceEntry>| {
+            HitRegionBuilder::new(ctk_scene::CornerCurve::SQUIRCLE)
+                .build()
+                .with_surfaces(Arc::from(entries), 8.0)
+        };
+
+        for (label, base, blocker_id) in ord_cases {
+            let blocker_preset = base.iter().find(|e| e.id == *blocker_id).unwrap().preset;
+            let parent_at_press = base.iter().any(|e| e.id != *blocker_id && e.preset == SurfacePreset::AtPress);
+            for &popup in popup_presets {
+                let attach_modes: &[Option<SurfaceId>] = if popup.is_some() { &[None, Some(*blocker_id)] } else { &[None] };
+                for &pop_parent in attach_modes {
+                    let changes: &[MidChange] = if popup.is_some() {
+                        &[MidChange::Stays, MidChange::PopupClosesOnly, MidChange::Closes, MidChange::Replaced]
+                    } else {
+                        &[MidChange::Stays, MidChange::Closes, MidChange::Replaced]
+                    };
+                    for &change in changes {
+                        let mut initial = base.clone();
+                        if let Some(p) = popup {
+                            let mut pe = SurfaceEntry::new(pop_id, p);
+                            pe.parent = pop_parent;
+                            initial.push(pe);
+                        }
+
+                        let updated = match change {
+                            MidChange::Stays => initial.clone(),
+                            MidChange::PopupClosesOnly => base.clone(),
+                            MidChange::Closes => Vec::new(),
+                            MidChange::Replaced => vec![SurfaceEntry::new(replacement_id, blocker_preset)],
+                        };
+
+                        let mut f = RouterFixture::new();
+                        f.shared.ui.publish_presented_hits(1, make_regions(initial));
+
+                        let down1 = f.send(RouterInput::Touch {
+                            scale: 1.0,
+                            contacts: vec![TouchInput {
+                                slot: 1,
+                                phase: PointerPhase::Down,
+                                position_logical: Some([120.0, 200.0]),
+                                press_grant: None,
+                                time: InputTimestamp::same(10_000_000),
+                            }],
+                        });
+                        assert!(down1.is_empty(), "{label} popup={popup:?} {change:?}: finger 1 waits on blocking surface");
+
+                        f.shared.ui.publish_presented_hits(2, make_regions(updated.clone()));
+
+                        let down2 = f.send(RouterInput::Touch {
+                            scale: 1.0,
+                            contacts: vec![TouchInput {
+                                slot: 2,
+                                phase: PointerPhase::Down,
+                                position_logical: Some([260.0, 200.0]),
+                                press_grant: None,
+                                time: InputTimestamp::same(60_000_000),
+                            }],
+                        });
+
+                        let popup_blocks_touch = popup.is_some_and(|p| p.blocks_canvas(ctk_scene::HitPointerKind::Touch));
+                        let shielded = popup.is_some_and(SurfacePreset::shields_below);
+                        let blocker_closed_on_down = parent_at_press && !shielded;
+                        let blocker_survives_down = !blocker_closed_on_down;
+                        let blocker_still_same = updated.iter().any(|e| e.id == *blocker_id);
+                        let expected_join = !popup_blocks_touch && (!blocker_survives_down || blocker_still_same);
+
+                        let joined_ids: Vec<(u64, bool)> = down2
+                            .iter()
+                            .flat_map(|action| match action {
+                                RouterAction::ContentTouch(touches) => touches.iter().map(|t| (t.id, t.navigation_only)).collect::<Vec<_>>(),
+                                _ => Vec::new(),
+                            })
+                            .collect();
+                        let finger1_joined = joined_ids.iter().any(|&(id, nav)| id == 1 && nav);
+                        assert_eq!(
+                            finger1_joined,
+                            expected_join,
+                            "{label} popup={popup:?} parent={pop_parent:?} {change:?}: finger1_joined={finger1_joined} expected={expected_join} emitted={joined_ids:?}",
+                        );
+                    }
+                }
+            }
+        }
+
+        let mut f = RouterFixture::new();
+        let initial = vec![
+            SurfaceEntry::new(ord_id, SurfacePreset::BlocksMouseAndFinger),
+            SurfaceEntry::new(pop_id, SurfacePreset::POPUP_PASS_THROUGH).with_parent(ord_id),
+        ];
+        f.shared.ui.publish_presented_hits(1, make_regions(initial));
+        f.shared.ui.set_live_surfaces(vec![ord_id, pop_id]);
+        let down1 = f.send(RouterInput::Touch {
+            scale: 1.0,
+            contacts: vec![TouchInput {
+                slot: 1,
+                phase: PointerPhase::Down,
+                position_logical: Some([120.0, 200.0]),
+                press_grant: None,
+                time: InputTimestamp::same(10_000_000),
+            }],
+        });
+        assert!(down1.is_empty());
+        f.shared.ui.set_live_surfaces(vec![replacement_id]);
+        let down2 = f.send(RouterInput::Touch {
+            scale: 1.0,
+            contacts: vec![TouchInput {
+                slot: 2,
+                phase: PointerPhase::Down,
+                position_logical: Some([260.0, 200.0]),
+                press_grant: None,
+                time: InputTimestamp::same(60_000_000),
+            }],
+        });
+        let joined = down2.iter().any(|action| match action {
+            RouterAction::ContentTouch(touches) => touches.iter().any(|t| t.id == 1 && t.navigation_only),
+            _ => false,
+        });
+        assert!(!joined, "replacement in live list before presentation must discard waiting finger");
+    }
+
+    #[test]
+    fn two_fingers_lifted_in_turn_ask_for_the_same_close_after_ui_handles_first() {
+        let mut f = RouterFixture::new();
+        let col = ctk_scene::SurfaceId::session(501);
+        let entry = ctk_scene::SurfaceEntry::new(col, ctk_scene::SurfacePreset::BlocksMouseAndFinger);
+        let regions = ctk_scene::HitRegionBuilder::new(ctk_scene::CornerCurve::SQUIRCLE)
+            .build()
+            .with_surfaces(Arc::from([entry]), 10.0);
+        f.shared.ui.publish_presented_hits(1, regions);
+        f.shared.ui.set_live_surfaces(vec![col]);
+
+        assert!(f.send(RouterInput::Touch {
+            scale: 1.0,
+            contacts: vec![TouchInput {
+                slot: 1, phase: PointerPhase::Down, position_logical: Some([120.0, 200.0]),
+                press_grant: None, time: InputTimestamp::same(10_000_000),
+            }],
+        }).is_empty());
+        assert!(f.send(RouterInput::Touch {
+            scale: 1.0,
+            contacts: vec![TouchInput {
+                slot: 2, phase: PointerPhase::Down, position_logical: Some([240.0, 200.0]),
+                press_grant: None, time: InputTimestamp::same(610_000_000),
+            }],
+        }).is_empty());
+
+        let _ = f.send(RouterInput::Touch {
+            scale: 1.0,
+            contacts: vec![TouchInput {
+                slot: 1, phase: PointerPhase::Up, position_logical: Some([120.0, 200.0]),
+                press_grant: None, time: InputTimestamp::same(630_000_000),
+            }],
+        });
+        let first_seq = f.ui_rx.try_iter().find_map(|m| match m {
+            ShellUiMsg::SurfacesDismissed { ids, dismiss_seq, .. } if ids.as_ref() == [col] => Some(dismiss_seq),
+            _ => None,
+        }).expect("first finger lift requests close");
+
+        f.shared.ui.publish_live_surfaces(Some(vec![col]), first_seq);
+
+        let _ = f.send(RouterInput::Touch {
+            scale: 1.0,
+            contacts: vec![TouchInput {
+                slot: 2, phase: PointerPhase::Up, position_logical: Some([240.0, 200.0]),
+                press_grant: None, time: InputTimestamp::same(660_000_000),
+            }],
+        });
+        let second_seq = f.ui_rx.try_iter().find_map(|m| match m {
+            ShellUiMsg::SurfacesDismissed { ids, dismiss_seq, .. } if ids.as_ref() == [col] => Some(dismiss_seq),
+            _ => None,
+        }).expect("second finger lift asks for the same close once UI handled first while surface still live");
+        assert!(second_seq > first_seq);
     }
 }

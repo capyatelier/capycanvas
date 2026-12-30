@@ -343,12 +343,13 @@ impl ModelMsg for OwnerMsg {
     fn merge(&mut self, later: Self) {
         match (self, later) {
             (
-                OwnerMsg::DispatchAsync { action, seq, accepted_ns },
-                OwnerMsg::DispatchAsync { action: next, seq: next_seq, accepted_ns: next_ns },
+                OwnerMsg::DispatchAsync { action, seq, accepted_ns, surface },
+                OwnerMsg::DispatchAsync { action: next, seq: next_seq, accepted_ns: next_ns, surface: next_surface },
             ) => {
                 *action = next;
                 *seq = (*seq).max(next_seq);
                 *accepted_ns = (*accepted_ns).max(next_ns);
+                *surface = next_surface;
             }
             (
                 OwnerMsg::DispatchProofAsync { action, seq, accepted_ns },
@@ -2472,6 +2473,7 @@ impl OwnerRuntime {
         action: layer_ui::UiAction,
         seq: u64,
         accepted_ns: u64,
+        surface: Option<layer_ui::SurfaceId>,
     ) {
         if let UiAction::PrintProof { document_epoch, drawing, edit } = action {
             let owner = self.session.engine().backend().proof_owner;
@@ -2508,7 +2510,7 @@ impl OwnerRuntime {
             }
         );
         let restores_settings = matches!(action, UiAction::RestoreSettings { .. } | UiAction::RestoreSavedSettings { .. });
-        let result = self.session.dispatch_user_action_with_seq(action, seq);
+        let result = self.session.dispatch_user_action_from_surface(action, seq, surface);
         self.action_seq.acknowledge(seq, self.earliest_deferred_action_seq());
         match result {
             Ok(mut change) => {
@@ -3279,6 +3281,7 @@ impl OwnerRuntime {
                 time: ctk_runtime::router::InputTimestamp::same(now_ns),
                 cancel_reason: layer_ui::TouchCancelReason::Rollback,
                 navigation_only: false,
+                dismiss_surfaces: Arc::default(),
             });
         }
         self.touch_points.clear();
@@ -4241,6 +4244,7 @@ impl OwnerLoopState {
         &mut self,
         batch: content_input::ContentBatch,
         info: &layer_ui::PenDeviceInfo,
+        dismiss_surfaces: &[ctk_scene::SurfaceId],
         pen_down_arrived: &mut bool,
         immediate_expedite: &mut bool,
     ) {
@@ -4275,7 +4279,10 @@ impl OwnerLoopState {
                 continue;
             }
             match batch.kind() {
-                content_input::BatchKind::Real => self.handle_pen_event(event, pen_down_arrived, immediate_expedite),
+                content_input::BatchKind::Real => {
+                    let dismiss = if event.phase == PenPhase::Down { dismiss_surfaces } else { &[] };
+                    self.handle_pen_event(event, dismiss, pen_down_arrived, immediate_expedite);
+                }
                 content_input::BatchKind::Predicted => {
                     if self.rt.painting_pen == Some(event.device_id)
                         && let Some(contact) = self.rt.session.filter_pen_contact(event)
@@ -4293,7 +4300,13 @@ impl OwnerLoopState {
         }
     }
 
-    fn handle_pen_event(&mut self, event: PenEvent, pen_down_arrived: &mut bool, immediate_expedite: &mut bool) {
+    fn handle_pen_event(
+        &mut self,
+        event: PenEvent,
+        dismiss_surfaces: &[ctk_scene::SurfaceId],
+        pen_down_arrived: &mut bool,
+        immediate_expedite: &mut bool,
+    ) {
         let Some(contact) = self.rt.session.filter_pen_contact(event) else {
             return;
         };
@@ -4318,14 +4331,17 @@ impl OwnerLoopState {
             let paint = self
                 .rt
                 .session
-                .input(UiInput::Pointer {
-                    id: event.device_id,
-                    phase: contact_phase,
-                    kind: pointer_kind,
-                    button: PointerButton::Primary,
-                    position: [event.surface_position.x, event.surface_position.y],
-                    time_ns: event.timestamp_ns,
-                })
+                .input_with_dismiss(
+                    UiInput::Pointer {
+                        id: event.device_id,
+                        phase: contact_phase,
+                        kind: pointer_kind,
+                        button: PointerButton::Primary,
+                        position: [event.surface_position.x, event.surface_position.y],
+                        time_ns: event.timestamp_ns,
+                    },
+                    dismiss_surfaces,
+                )
                 .map(|reply| {
                     if reply.cancel_paint && reply.paint_cancelled {
                         self.rt.touch_points.clear();
@@ -4409,19 +4425,22 @@ impl OwnerLoopState {
             }
             OwnerMsg::Pointer { phase, .. } if !self.rt.workspace_admits(&phase) => {}
             OwnerMsg::Chrome { event, facts, viewport } => { self.rt.chrome_input(event, facts, viewport); }
-            OwnerMsg::Pointer { id, phase, button, position_physical, time } => {
+            OwnerMsg::Pointer { id, phase, button, position_physical, time, dismiss_surfaces } => {
                 if phase == ContactPhase::Down {
                     self.rt.stop_pan_momentum();
                     self.rt.focus_canvas_if_needed();
                 }
-                if let Ok(reply) = self.rt.session.input(UiInput::Pointer {
-                    id,
-                    phase,
-                    kind: PointerKind::Mouse,
-                    button,
-                    position: position_physical,
-                    time_ns: time.event_ns,
-                }) && self.rt.apply_pointer_reply(&reply, time.receipt_ns)
+                if let Ok(reply) = self.rt.session.input_with_dismiss(
+                    UiInput::Pointer {
+                        id,
+                        phase,
+                        kind: PointerKind::Mouse,
+                        button,
+                        position: position_physical,
+                        time_ns: time.event_ns,
+                    },
+                    &dismiss_surfaces,
+                ) && self.rt.apply_pointer_reply(&reply, time.receipt_ns)
                 {
                     self.rt.emit_pointer_pen(phase, position_physical, time.event_ns, ToolKind::Mouse);
                 }
@@ -4576,8 +4595,8 @@ impl OwnerLoopState {
                 };
                 let _ = reply.send(res);
             }
-            OwnerMsg::DispatchAsync { action, seq, accepted_ns } => {
-                self.rt.handle_dispatch_async(action, seq, accepted_ns);
+            OwnerMsg::DispatchAsync { action, seq, accepted_ns, surface } => {
+                self.rt.handle_dispatch_async(action, seq, accepted_ns, surface);
             }
             OwnerMsg::DispatchProofAsync { action, seq, accepted_ns } => {
                 self.rt.handle_dispatch_proof_async(action, seq, accepted_ns);
@@ -4617,7 +4636,7 @@ impl OwnerLoopState {
             OwnerMsg::WindowControlOrder(order) => self.rt.pending_window_control_order = Some(order),
             OwnerMsg::SystemSettings(settings) => {
                 let (seq, now_ns) = (self.rt.action_seq.get(), self.rt.now_ns());
-                for action in system_settings_actions(&settings) { self.rt.handle_dispatch_async(action, seq, now_ns); }
+                for action in system_settings_actions(&settings) { self.rt.handle_dispatch_async(action, seq, now_ns, None); }
                 let _ = self.rt.ui_tx.send(UiMsg::App(gesture_policy(&settings), Delivery::BeforeRender));
                 let _ = self.rt.session.set_touch_policy(session_touch_policy(&settings, self.rt.scale_factor()));
                 self.rt.system = settings;
@@ -4959,7 +4978,7 @@ impl OwnerLoopState {
                 match self.rt.session.phone_layout().and_then(|_| layer_ui_app::page_dialog_dismissal(&self.rt.snapshot)) {
                     Some(dismiss) => {
                         let (seq, now_ns) = (self.rt.action_seq.get(), self.rt.now_ns());
-                        self.rt.handle_dispatch_async(dismiss, seq, now_ns);
+                        self.rt.handle_dispatch_async(dismiss, seq, now_ns, None);
                     }
                     None => self.rt.request_window_close(),
                 }
@@ -5171,7 +5190,9 @@ impl OwnerLoopState {
         immediate_expedite: &mut bool,
     ) {
         match msg {
-            OwnerMsg::Contact { batch, info } => self.handle_contact(batch, &info, pen_down_arrived, immediate_expedite),
+            OwnerMsg::Contact { batch, info, dismiss_surfaces } => {
+                self.handle_contact(batch, &info, &dismiss_surfaces, pen_down_arrived, immediate_expedite)
+            }
             OwnerMsg::PenSurfaceContact { batch, info } => {
                 if batch.samples().iter().any(|s| s.phase == PenPhase::Down) {
                     self.rt.stop_pan_momentum();
@@ -5219,8 +5240,8 @@ impl OwnerLoopState {
         for msg in coalesce(post_batch) {
             let Some(msg) = self.rt.hold_until_painted(msg) else { continue };
             match msg {
-                OwnerMsg::DispatchAsync { action, seq, accepted_ns } => {
-                    self.rt.handle_dispatch_async(action, seq, accepted_ns);
+                OwnerMsg::DispatchAsync { action, seq, accepted_ns, surface } => {
+                    self.rt.handle_dispatch_async(action, seq, accepted_ns, surface);
                 }
                 OwnerMsg::DispatchProofAsync { action, seq, accepted_ns } => {
                     self.rt.handle_dispatch_proof_async(action, seq, accepted_ns);
@@ -6079,6 +6100,7 @@ mod tests {
             button: layer_ui::PointerButton::Primary,
             position_physical: [600.0, 400.0],
             time: InputTimestamp::same(1_000_000),
+            dismiss_surfaces: Arc::default(),
         });
         owner.send(OwnerMsg::Pointer {
             id: 1,
@@ -6086,6 +6108,7 @@ mod tests {
             button: layer_ui::PointerButton::Primary,
             position_physical: [600.0, 400.0],
             time: InputTimestamp::same(2_000_000),
+            dismiss_surfaces: Arc::default(),
         });
         owner.settle(64);
         assert_eq!(owner.action_seq(), 0);
@@ -6095,6 +6118,7 @@ mod tests {
             action: UiAction::Invoke { command: layer_ui::CommandId::AddLayer },
             seq: 5,
             accepted_ns: 3_000_000,
+            surface: None,
         });
         owner.settle(64);
         assert_eq!(owner.action_seq(), 5);
@@ -6105,6 +6129,7 @@ mod tests {
             action: UiAction::Layer { action: layer_ui::LayerAction::BeginRename { id: layer_id } },
             seq: 6,
             accepted_ns: 4_000_000,
+            surface: None,
         });
         owner.settle(64);
         assert_eq!(owner.runtime().snapshot.document.layer_tools.rename_layer, Some(layer_id));
@@ -6116,12 +6141,14 @@ mod tests {
             button: layer_ui::PointerButton::Primary,
             position_physical: [600.0, 400.0],
             time: InputTimestamp::same(6_000_000),
+            dismiss_surfaces: Arc::default(),
         });
         owner.turn();
         owner.send(OwnerMsg::DispatchAsync {
             action: UiAction::Layer { action: layer_ui::LayerAction::Rename { id: layer_id, name: "Renamed".into() } },
             seq: 7,
             accepted_ns: 6_500_000,
+            surface: None,
         });
         owner.turn();
         assert_eq!(owner.action_seq(), 6);
@@ -6132,6 +6159,7 @@ mod tests {
             button: layer_ui::PointerButton::Primary,
             position_physical: [600.0, 400.0],
             time: InputTimestamp::same(7_000_000),
+            dismiss_surfaces: Arc::default(),
         });
         owner.settle(64);
         assert_eq!(owner.action_seq(), 7);
@@ -6158,6 +6186,7 @@ mod tests {
             action: UiAction::Invoke { command: layer_ui::CommandId::Text },
             seq: 1,
             accepted_ns: 1_000_000,
+            surface: None,
         });
         owner.settle(64);
         let probe = UiAction::SetToolSetting { id: "size".into(), value: 36.0 };
@@ -6175,6 +6204,7 @@ mod tests {
             ),
             seq: 2,
             accepted_ns: 2_000_000,
+            surface: None,
         });
         owner.settle(16);
         while owner.ui.try_recv().is_ok() {}
@@ -6186,6 +6216,7 @@ mod tests {
                 ),
                 seq: 2 + step,
                 accepted_ns: (2 + step) * 16_000_000,
+                surface: None,
             });
             owner.turn();
         }
@@ -6198,6 +6229,7 @@ mod tests {
             ),
             seq: 23,
             accepted_ns: 400_000_000,
+            surface: None,
         });
         owner.settle(64);
         let after: Vec<_> = owner.ui.try_iter().filter_map(|m| match m { UiMsg::Snapshot(s) => Some(s), _ => None }).collect();
@@ -6447,7 +6479,7 @@ mod tests {
         owner.settle(64);
         let in_flight = owner.worker.frames_in_flight();
         use std::sync::atomic::AtomicUsize;
-        let pointer = |phase, x: f32, time_ns| OwnerMsg::Pointer { id: 1, phase, button: PointerButton::Primary, position_physical: [x, 400.], time: InputTimestamp::same(time_ns) };
+        let pointer = |phase, x: f32, time_ns| OwnerMsg::Pointer { id: 1, phase, button: PointerButton::Primary, position_physical: [x, 400.], time: InputTimestamp::same(time_ns), dismiss_surfaces: Arc::default() };
         let now = owner.clock.now_ns();
         owner.send(pointer(ContactPhase::Down, 500., now));
         owner.turn();
@@ -6480,6 +6512,7 @@ mod tests {
                 },
                 seq: 1,
                 accepted_ns: 100,
+                surface: None,
             },
             OwnerMsg::DispatchAsync {
                 action: UiAction::SetLayerOpacity {
@@ -6488,6 +6521,7 @@ mod tests {
                 },
                 seq: 2,
                 accepted_ns: 200,
+                surface: None,
             },
             OwnerMsg::DispatchAsync {
                 action: UiAction::Effect {
@@ -6502,6 +6536,7 @@ mod tests {
                 },
                 seq: 3,
                 accepted_ns: 250,
+                surface: None,
             },
             OwnerMsg::DispatchAsync {
                 action: UiAction::SetLayerOpacity {
@@ -6510,6 +6545,7 @@ mod tests {
                 },
                 seq: 4,
                 accepted_ns: 300,
+                surface: None,
             },
             OwnerMsg::DispatchAsync {
                 action: UiAction::Effect {
@@ -6524,11 +6560,13 @@ mod tests {
                 },
                 seq: 5,
                 accepted_ns: 350,
+                surface: None,
             },
             OwnerMsg::DispatchAsync {
                 action: UiAction::SelectLayer { id: 9 },
                 seq: 6,
                 accepted_ns: 400,
+                surface: None,
             },
             OwnerMsg::DispatchAsync {
                 action: UiAction::SetLayerOpacity {
@@ -6537,6 +6575,7 @@ mod tests {
                 },
                 seq: 7,
                 accepted_ns: 500,
+                surface: None,
             },
         ];
         let out = coalesce(batch);
@@ -6772,7 +6811,7 @@ mod tests {
         let sample = |seq, scope, phase| OwnerMsg::DispatchAsync {
             action: UiAction::ScopedColorContact { scope, phase, action: matches!(phase, ContactPhase::Down | ContactPhase::Move)
                 .then_some(ColorAction::PickWheel { part: ColorWheelPart::Field, point: [seq as f32, 42.], size: 160. }) },
-            seq, accepted_ns: seq,
+            seq, accepted_ns: seq, surface: None,
         };
         let out = coalesce(vec![
             sample(1, first, ContactPhase::Down), sample(2, first, ContactPhase::Move),
@@ -6794,7 +6833,7 @@ mod tests {
                 request: seq, contact, document_epoch, document_revision: 3, workspace: None,
                 source, target: seq, band: layer_ui::LayerDropBand::Top, surface: layer_ui::LayerDropSurface::Row,
             }},
-            seq, accepted_ns: seq,
+            seq, accepted_ns: seq, surface: None,
         };
         let messages = coalesce(vec![
             sample(1, 1, 2, 3), sample(2, 1, 2, 3), sample(3, 2, 2, 3),
@@ -7159,6 +7198,7 @@ mod tests {
             },
             seq: 1,
             accepted_ns: 10,
+            surface: None,
         };
         let step2 = OwnerMsg::DispatchAsync {
             action: UiAction::Effect {
@@ -7170,6 +7210,7 @@ mod tests {
             },
             seq: 2,
             accepted_ns: 20,
+            surface: None,
         };
         let curve1 = OwnerMsg::DispatchAsync {
             action: UiAction::Effect {
@@ -7183,6 +7224,7 @@ mod tests {
             },
             seq: 3,
             accepted_ns: 30,
+            surface: None,
         };
         let curve2 = OwnerMsg::DispatchAsync {
             action: UiAction::Effect {
@@ -7196,6 +7238,7 @@ mod tests {
             },
             seq: 4,
             accepted_ns: 40,
+            surface: None,
         };
         let abs1 = OwnerMsg::DispatchAsync {
             action: UiAction::Effect {
@@ -7207,6 +7250,7 @@ mod tests {
             },
             seq: 5,
             accepted_ns: 50,
+            surface: None,
         };
         let abs2 = OwnerMsg::DispatchAsync {
             action: UiAction::Effect {
@@ -7218,6 +7262,7 @@ mod tests {
             },
             seq: 6,
             accepted_ns: 60,
+            surface: None,
         };
         let out = coalesce(vec![step1, step2, curve1, curve2, abs1, abs2]);
         assert_eq!(out.len(), 5);
@@ -9325,7 +9370,7 @@ mod tests {
                 BatchMeta::new(Arc::clone(&device), 1, ToolKind::Pen, SampleFlags::PRIMARY, now),
                 &[Sample { position: [x, 400.0], pressure: 0.5, tilt: [0.0, 0.0], twist: 0.0, distance: 0.0, time_ns: now, phase, estimate: None }],
             );
-            for batch in batches { owner.send(OwnerMsg::Contact { batch, info: Arc::clone(&pen_info) }); }
+            for batch in batches { owner.send(OwnerMsg::Contact { batch, info: Arc::clone(&pen_info), dismiss_surfaces: Arc::from([]) }); }
             owner.turn();
         };
         contact(&mut owner, PenPhase::Down, 500.0);
@@ -9355,7 +9400,7 @@ mod tests {
             BatchMeta::new(Arc::clone(&device), 1, ToolKind::Pen, SampleFlags::PRIMARY, now),
             &[Sample { position: [500.0, 400.0], pressure: 0.5, tilt: [0.0, 0.0], twist: 0.0, distance: 0.0, time_ns: now, phase: PenPhase::Down, estimate: None }],
         );
-        for batch in down { owner.send(OwnerMsg::Contact { batch, info: Arc::clone(&pen_info) }); }
+        for batch in down { owner.send(OwnerMsg::Contact { batch, info: Arc::clone(&pen_info), dismiss_surfaces: Arc::from([]) }); }
         owner.turn();
         assert!(owner.runtime().waiting_for_worker && !owner.down_expedited(), "full slots stop the down before the engine sees it");
         owner.worker.frames_in_flight().store(0, Ordering::Release);
@@ -9513,7 +9558,7 @@ mod tests {
                     BatchMeta::new(Arc::clone(&device), contact, ToolKind::Pen, SampleFlags::PRIMARY, now),
                     &[Sample { position, pressure: 0.5, tilt: [0.0, 0.0], twist: 0.0, distance: 0.0, time_ns: now, phase, estimate: None }],
                 );
-                for batch in batches { owner.send(OwnerMsg::Contact { batch, info: Arc::clone(&pen_info) }); }
+                for batch in batches { owner.send(OwnerMsg::Contact { batch, info: Arc::clone(&pen_info), dismiss_surfaces: Arc::from([]) }); }
                 owner.clock.advance_ms(8);
                 owner.turn();
             }
@@ -9556,7 +9601,7 @@ mod tests {
             BatchMeta::new(Arc::clone(&device), 1, ToolKind::Pen, SampleFlags::PRIMARY, now),
             &[Sample { position: [500.0, 400.0], pressure: 0.5, tilt: [0.0, 0.0], twist: 0.0, distance: 0.0, time_ns: now, phase: PenPhase::Down, estimate: None }],
         );
-        for batch in down { owner.send(OwnerMsg::Contact { batch, info: Arc::clone(&pen_info) }); }
+        for batch in down { owner.send(OwnerMsg::Contact { batch, info: Arc::clone(&pen_info), dismiss_surfaces: Arc::from([]) }); }
         owner.turn();
         owner.turn();
         assert!(owner.runtime().session.held_input_waits(), "the down waits for the brush");
@@ -10272,7 +10317,7 @@ mod tests {
         owner.turn();
         assert_eq!(owner.session().touch_policy(), layer_ui::TouchPolicy { hold_ms: 400, double_tap_ms: 300, slop: 20. });
         let touch = crate::owner_state::CanvasTouch { id: 1, phase: ContactPhase::Down, position_physical: [600., 400.],
-            time: InputTimestamp { event_ns: 1, receipt_ns: 1 }, route: ContactRoute::Direct, cancel_reason: layer_ui::TouchCancelReason::Rollback, navigation_only: false };
+            time: InputTimestamp { event_ns: 1, receipt_ns: 1 }, route: ContactRoute::Direct, cancel_reason: layer_ui::TouchCancelReason::Rollback, navigation_only: false, dismiss_surfaces: Arc::from([]) };
         owner.send(OwnerMsg::Touch(vec![touch]));
         owner.turn();
         assert_eq!(owner.session().touch_policy(), layer_ui::TouchPolicy { hold_ms: 400, double_tap_ms: 300, slop: 20. });
@@ -10325,7 +10370,7 @@ mod tests {
             let sample = content_input::Sample { position: [600., 400.], pressure: 0., tilt: [0.; 2], twist: 0., distance: 0., time_ns, phase: PenPhase::Hover, estimate: None };
             let meta = content_input::BatchMeta::new(Arc::clone(&device), 4, content_input::ToolKind::Pen, content_input::SampleFlags::NONE, time_ns).with_button(button);
             let batch = normalizer.normalize_real(meta, &[sample]).pop().unwrap();
-            owner.send(OwnerMsg::Contact { batch, info: Arc::clone(&info) });
+            owner.send(OwnerMsg::Contact { batch, info: Arc::clone(&info), dismiss_surfaces: Arc::from([]) });
             owner.turn();
             owner.session().command(CommandId::Eyedropper).selected
         };
@@ -10409,7 +10454,7 @@ mod tests {
         let mut contact = |x: f32, phase, time_ns| {
             let sample = content_input::Sample { position: [x, 400.], pressure: 0.5, tilt: [0.; 2], twist: 0., distance: 0., time_ns, phase, estimate: None };
             let meta = content_input::BatchMeta::new(Arc::clone(&device), 1, content_input::ToolKind::Pen, content_input::SampleFlags::PRIMARY, time_ns);
-            OwnerMsg::Contact { batch: normalizer.normalize_real(meta, &[sample]).pop().unwrap(), info: Arc::clone(&info) }
+            OwnerMsg::Contact { batch: normalizer.normalize_real(meta, &[sample]).pop().unwrap(), info: Arc::clone(&info), dismiss_surfaces: Arc::from([]) }
         };
         owner.send(contact(500., PenPhase::Down, 10_000_000));
         owner.turn();
@@ -10775,7 +10820,7 @@ mod tests {
             let t = (idx as u64 + 1) * 16_000_000;
             let out = host.dispatch_pointer(ctk::PointerEvent::touch(1, phase, pos, viewport, t));
             for op in out.ops {
-                if let layer_ui_app::AppOutputOp::Action(layer_ui_app::SessionCommand::Ui(action)) = op
+                if let layer_ui_app::AppOutputOp::Action(layer_ui_app::SessionCommand::Ui { action, .. }) = op
                     && let Ok(change) = session.dispatch(action)
                 {
                     seq += 1;
@@ -12405,14 +12450,14 @@ mod tests {
         let viewport = [1200.0, 800.0];
         let grab = BubbleGrab::Variant { variant: ToolVariant::BrushPreset { id: 1 } };
         for (phase, pos) in [(ContactPhase::Down, [700.0, 400.0]), (ContactPhase::Move, [700.0, 400.0]), (ContactPhase::Up, [700.0, 400.0])] {
-            owner.dispatch(UiAction::Bubble { action: BubbleAction::Drag { grab, phase, position: pos, viewport, velocity: None } });
+            owner.dispatch(UiAction::Bubble { action: BubbleAction::Drag { grab, phase, position: pos, viewport, velocity: None, drop_under: layer_ui::DropSurface::Canvas } });
         }
         owner.turn();
         let id = owner.runtime().session.state().workspace.layout.bubbles.bubbles[0].id;
         let bgrab = BubbleGrab::Bubble { id };
-        owner.dispatch(UiAction::Bubble { action: BubbleAction::Drag { grab: bgrab, phase: ContactPhase::Down, position: [700.0, 400.0], viewport, velocity: None } });
-        owner.dispatch(UiAction::Bubble { action: BubbleAction::Drag { grab: bgrab, phase: ContactPhase::Move, position: [620.0, 400.0], viewport, velocity: None } });
-        owner.dispatch(UiAction::Bubble { action: BubbleAction::Drag { grab: bgrab, phase: ContactPhase::Up, position: [620.0, 400.0], viewport, velocity: Some([-900.0, 0.0]) } });
+        owner.dispatch(UiAction::Bubble { action: BubbleAction::Drag { grab: bgrab, phase: ContactPhase::Down, position: [700.0, 400.0], viewport, velocity: None, drop_under: layer_ui::DropSurface::Canvas } });
+        owner.dispatch(UiAction::Bubble { action: BubbleAction::Drag { grab: bgrab, phase: ContactPhase::Move, position: [620.0, 400.0], viewport, velocity: None, drop_under: layer_ui::DropSurface::Canvas } });
+        owner.dispatch(UiAction::Bubble { action: BubbleAction::Drag { grab: bgrab, phase: ContactPhase::Up, position: [620.0, 400.0], viewport, velocity: Some([-900.0, 0.0]), drop_under: layer_ui::DropSurface::Canvas } });
         owner.deliver();
         while owner.ui.try_recv().is_ok() {}
         let mut published_xs = Vec::new();
@@ -12507,6 +12552,7 @@ mod tests {
             button: PointerButton::Primary,
             position_physical: [x, 400.0],
             time: InputTimestamp::same(raf - input_lag),
+            dismiss_surfaces: Arc::default(),
         });
         owner.deliver();
         let _ = owner.render_now();
@@ -12523,6 +12569,7 @@ mod tests {
                 button: PointerButton::Primary,
                 position_physical: [x, 400.0 + (step as f32 * 0.4).sin() * 12.0],
                 time: InputTimestamp::same(raf - input_lag),
+                dismiss_surfaces: Arc::default(),
             });
             owner.deliver();
             let _ = owner.render_now();
@@ -12539,6 +12586,7 @@ mod tests {
             button: PointerButton::Primary,
             position_physical: [x + 12.0, 400.0],
             time: InputTimestamp::same(raf - input_lag),
+            dismiss_surfaces: Arc::default(),
         });
         owner.deliver();
         let first_wake = owner.render_now();
@@ -13087,8 +13135,8 @@ mod tests {
             router.handle(input, |action| actions.push(action));
             for action in actions {
                 match action {
-                    RouterAction::ContentContact { batch, .. } => {
-                        owner.send(OwnerMsg::Contact { batch, info: Arc::clone(&pen_info) });
+                    RouterAction::ContentContact { batch, dismiss_surfaces, .. } => {
+                        owner.send(OwnerMsg::Contact { batch, info: Arc::clone(&pen_info), dismiss_surfaces });
                     }
                     RouterAction::ContentTouch(touches) => {
                         owner.send(OwnerMsg::Touch(touches.into_iter().map(|t| crate::owner_state::CanvasTouch {
@@ -13108,6 +13156,7 @@ mod tests {
                                 ctk_runtime::router::TouchCancelReason::Turn => layer_ui::TouchCancelReason::Turn,
                             },
                             navigation_only: t.navigation_only,
+                            dismiss_surfaces: t.dismiss_surfaces,
                         }).collect()));
                     }
                     _ => {}
@@ -13184,9 +13233,10 @@ mod tests {
                         .with_device_ns(input_ns);
                     let out = host.dispatch_pointer(ev);
                     for op in out.ops {
-                        if let layer_ui_app::AppOutputOp::Action(layer_ui_app::SessionCommand::Ui(
-                            action @ UiAction::WorkspaceManager { command: WorkspaceCommand::Switch { .. } },
-                        )) = op
+                        if let layer_ui_app::AppOutputOp::Action(layer_ui_app::SessionCommand::Ui {
+                            action: action @ UiAction::WorkspaceManager { command: WorkspaceCommand::Switch { .. } },
+                            ..
+                        }) = op
                         {
                             switch_actions.push(action);
                         }
@@ -13257,7 +13307,7 @@ mod tests {
                 estimate: None,
             }],
         );
-        for batch in down { owner.send(OwnerMsg::Contact { batch, info: Arc::clone(&pen_info) }); }
+        for batch in down { owner.send(OwnerMsg::Contact { batch, info: Arc::clone(&pen_info), dismiss_surfaces: Arc::from([]) }); }
         owner.turn();
         assert_eq!(owner.runtime().session.stroke_lifecycle(), layer_ui::StrokeLifecycle::ContactHeld);
 
@@ -13277,7 +13327,7 @@ mod tests {
                 estimate: None,
             }],
         );
-        for batch in up { owner.send(OwnerMsg::Contact { batch, info: Arc::clone(&pen_info) }); }
+        for batch in up { owner.send(OwnerMsg::Contact { batch, info: Arc::clone(&pen_info), dismiss_surfaces: Arc::from([]) }); }
         owner.turn();
         assert_eq!(owner.runtime().session.stroke_lifecycle(), layer_ui::StrokeLifecycle::Idle);
 
@@ -14481,6 +14531,7 @@ mod tests {
             action: layer_ui::ControlInput::activate(r1, UiAction::SetToolSetting { id: "size".into(), value: 40.0 }),
             seq: 1,
             accepted_ns: 1_000_000,
+            surface: None,
         });
         owner.send(OwnerMsg::Pointer {
             id: 1,
@@ -14488,11 +14539,13 @@ mod tests {
             button: layer_ui::PointerButton::Primary,
             position_physical: [600.0, 400.0],
             time: InputTimestamp::same(2_000_000),
+            dismiss_surfaces: Arc::default(),
         });
         owner.send(OwnerMsg::DispatchAsync {
             action: UiAction::SetBrushSize { value: 90.0 },
             seq: 2,
             accepted_ns: 3_000_000,
+            surface: None,
         });
 
         owner.turn();
@@ -14506,6 +14559,7 @@ mod tests {
             button: layer_ui::PointerButton::Primary,
             position_physical: [600.0, 400.0],
             time: InputTimestamp::same(4_000_000),
+            dismiss_surfaces: Arc::default(),
         });
         owner.settle(32);
 
@@ -14516,11 +14570,13 @@ mod tests {
             button: layer_ui::PointerButton::Primary,
             position_physical: [620.0, 400.0],
             time: InputTimestamp::same(5_000_000),
+            dismiss_surfaces: Arc::default(),
         });
         owner.send(OwnerMsg::DispatchAsync {
             action: layer_ui::ControlInput::activate(r2, UiAction::SetToolSetting { id: "size".into(), value: 25.0 }),
             seq: 3,
             accepted_ns: 6_000_000,
+            surface: None,
         });
         owner.turn();
         assert_eq!(owner.session().engine().brush().diameter, 90.0);
@@ -14532,6 +14588,7 @@ mod tests {
             button: layer_ui::PointerButton::Primary,
             position_physical: [620.0, 400.0],
             time: InputTimestamp::same(7_000_000),
+            dismiss_surfaces: Arc::default(),
         });
         owner.settle(32);
 
@@ -14577,12 +14634,14 @@ mod tests {
             action: layer_ui::ControlInput::down(r3, cid(5), turn, size_contact(layer_ui::ContactPhase::Down, 33.0)),
             seq: 4,
             accepted_ns: 8_000_000,
+            surface: None,
         });
-        owner.send(OwnerMsg::Contact { batch: pen_down_batch, info });
+        owner.send(OwnerMsg::Contact { batch: pen_down_batch, info, dismiss_surfaces: Arc::from([]) });
         owner.send(OwnerMsg::DispatchAsync {
             action: layer_ui::ControlInput::moved(cid(5), size_contact(layer_ui::ContactPhase::Move, 77.0)),
             seq: 5,
             accepted_ns: 10_000_000,
+            surface: None,
         });
         owner.turn();
         assert_eq!(owner.session().engine().brush().diameter, 33.0);
@@ -14592,16 +14651,19 @@ mod tests {
             action: layer_ui::ControlInput::moved(cid(9), size_contact(layer_ui::ContactPhase::Move, 12.0)),
             seq: 10,
             accepted_ns: 10,
+            surface: None,
         };
         let moved_same_b = OwnerMsg::DispatchAsync {
             action: layer_ui::ControlInput::moved(cid(9), size_contact(layer_ui::ContactPhase::Move, 18.0)),
             seq: 11,
             accepted_ns: 11,
+            surface: None,
         };
         let moved_other_gesture = OwnerMsg::DispatchAsync {
             action: layer_ui::ControlInput::moved(cid(10), size_contact(layer_ui::ContactPhase::Move, 24.0)),
             seq: 12,
             accepted_ns: 12,
+            surface: None,
         };
         let merged = ctk_runtime::model::coalesce(vec![moved_same_a, moved_same_b, moved_other_gesture]);
         assert_eq!(merged.len(), 2);
@@ -14622,6 +14684,7 @@ mod tests {
             ),
             seq: 20,
             accepted_ns: 20,
+            surface: None,
         };
         let curve_b = OwnerMsg::DispatchAsync {
             action: layer_ui::ControlInput::moved(
@@ -14639,6 +14702,7 @@ mod tests {
             ),
             seq: 21,
             accepted_ns: 21,
+            surface: None,
         };
         assert_eq!(ctk_runtime::model::coalesce(vec![curve_a, curve_b]).len(), 2);
 
@@ -14649,6 +14713,7 @@ mod tests {
             action: UiAction::SetBrushSize { value: 64.0 },
             seq: 29,
             accepted_ns: 19_000_000,
+            surface: None,
         })
         .unwrap();
         tx.send(OwnerMsg::Pointer {
@@ -14657,12 +14722,14 @@ mod tests {
             button: layer_ui::PointerButton::Primary,
             position_physical: [610.0, 410.0],
             time: InputTimestamp::same(20_000_000),
+            dismiss_surfaces: Arc::default(),
         })
         .unwrap();
         tx.send(OwnerMsg::DispatchAsync {
             action: UiAction::SetBrushSize { value: 88.0 },
             seq: 30,
             accepted_ns: 21_000_000,
+            surface: None,
         })
         .unwrap();
         owner.drain_post_render_with(&mut test_inbox);
@@ -14678,6 +14745,7 @@ mod tests {
             action: UiAction::SetBrushSize { value: 96.0 },
             seq: 31,
             accepted_ns: 22_000_000,
+            surface: None,
         })
         .unwrap();
         owner.drain_post_render_with(&mut test_inbox);
@@ -14922,7 +14990,7 @@ mod tests {
                 BatchMeta::new(Arc::clone(&device), 1, ToolKind::Pen, SampleFlags::PRIMARY, now),
                 &[Sample { position: [x, 400.0], pressure: 0.85, tilt: [0.0, 0.0], twist: 0.0, distance: 0.0, time_ns: now, phase, estimate: None }],
             );
-            for batch in batches { owner.send(OwnerMsg::Contact { batch, info: Arc::clone(&pen_info) }); }
+            for batch in batches { owner.send(OwnerMsg::Contact { batch, info: Arc::clone(&pen_info), dismiss_surfaces: Arc::from([]) }); }
             owner.turn();
         }
     }
@@ -15397,7 +15465,7 @@ mod tests {
     }
 
     fn browser_pointer(phase: ContactPhase, x: f32, time_ns: u64) -> OwnerMsg {
-        OwnerMsg::Pointer { id: 1, phase, button: PointerButton::Primary, position_physical: [x, 400.], time: InputTimestamp::same(time_ns) }
+        OwnerMsg::Pointer { id: 1, phase, button: PointerButton::Primary, position_physical: [x, 400.], time: InputTimestamp::same(time_ns), dismiss_surfaces: Arc::default() }
     }
 
     #[test]
@@ -15524,7 +15592,7 @@ mod tests {
         let down_batch = normalizer.normalize_real(down_meta, &[down_sample]).pop().unwrap();
         let late_tail = canvas_scroll(Pixels([10., 10.]), Momentum, down_ns + ms);
         h.clock.set_now(down_ns + ms);
-        h.owner.send(OwnerMsg::Contact { batch: down_batch, info: Arc::clone(&pen_info) });
+        h.owner.send(OwnerMsg::Contact { batch: down_batch, info: Arc::clone(&pen_info), dismiss_surfaces: Arc::from([]) });
         h.owner.send(late_tail);
         h.owner.deliver();
         assert_eq!(h.owner.session().camera().revision, still_rev);
@@ -15540,7 +15608,7 @@ mod tests {
         };
         let up_meta = content_input::BatchMeta::new(Arc::clone(&pen_device), 9, content_input::ToolKind::Pen, content_input::SampleFlags::PRIMARY, up_ns);
         let up_batch = normalizer.normalize_real(up_meta, &[up_sample]).pop().unwrap();
-        h.deliver_at(up_ns, OwnerMsg::Contact { batch: up_batch, info: Arc::clone(&pen_info) });
+        h.deliver_at(up_ns, OwnerMsg::Contact { batch: up_batch, info: Arc::clone(&pen_info), dismiss_surfaces: Arc::from([]) });
         for _ in 0..6 { let _ = h.next_frame(true); }
         assert_eq!(h.owner.session().camera().translation, still_camera.translation);
         assert_eq!(h.owner.frame_demand(), Demand::Wait);
@@ -15554,17 +15622,18 @@ mod tests {
                 pressed: true, input_ns: 0, divider: None,
             },
             OwnerMsg::Pinch { phase: GesturePhase::Begin, origin_physical: [600., 400.], delta_physical: [0.; 2], scale: 1.0, rotation: 0.0, time_ns: 0, explicit_end: false },
-            OwnerMsg::Pointer { id: 1, phase: ContactPhase::Down, button: PointerButton::Primary, position_physical: [600., 400.], time: InputTimestamp::same(0) },
+            OwnerMsg::Pointer { id: 1, phase: ContactPhase::Down, button: PointerButton::Primary, position_physical: [600., 400.], time: InputTimestamp::same(0), dismiss_surfaces: Arc::default() },
             OwnerMsg::Touch(vec![crate::owner_state::CanvasTouch {
                 id: 1, phase: ContactPhase::Down, position_physical: [600., 400.],
                 time: ctk_runtime::router::InputTimestamp::same(0),
                 route: ctk_runtime::router::ContactRoute::Direct,
                 cancel_reason: layer_ui::TouchCancelReason::Rollback,
                 navigation_only: false,
+                dismiss_surfaces: Arc::from([]),
             }]),
             OwnerMsg::DispatchAsync {
                 action: UiAction::Invoke { command: layer_ui::CommandId::NewDocument },
-                seq: 1, accepted_ns: 0,
+                seq: 1, accepted_ns: 0, surface: None,
             },
         ].into_iter().enumerate() {
             let mut h = BrowserOwner::start(period_ns, true);
@@ -16266,9 +16335,9 @@ mod tests {
 
         let mut norm = content_input::ContactNormalizer::new();
         let t0 = control.clock.now_ns() + 10_000_000;
-        control.send(OwnerMsg::Contact { batch: make_batch(&mut norm, PenPhase::Down, s_down, 0.7, t0), info: Arc::clone(&pen_info) });
+        control.send(OwnerMsg::Contact { batch: make_batch(&mut norm, PenPhase::Down, s_down, 0.7, t0), info: Arc::clone(&pen_info), dismiss_surfaces: Arc::from([]) });
         control.turn();
-        control.send(OwnerMsg::Contact { batch: make_batch(&mut norm, PenPhase::Move, s_move_a, 0.7, t0 + 8_000_000), info: Arc::clone(&pen_info) });
+        control.send(OwnerMsg::Contact { batch: make_batch(&mut norm, PenPhase::Move, s_move_a, 0.7, t0 + 8_000_000), info: Arc::clone(&pen_info), dismiss_surfaces: Arc::from([]) });
         control.turn();
         control.send(configure(2, DisplayRotation::R90, size_b));
         control.turn();
@@ -16278,9 +16347,9 @@ mod tests {
         let s_up_b_real = to_surface(&cam_b, d_up_b);
         let stale_up = cam_a.input_transform().map(layer_core::Point { x: s_up_b_real[0], y: s_up_b_real[1] });
         assert!((stale_up.x - d_up_b[0]).hypot(stale_up.y - d_up_b[1]) > 50.0, "precondition: camera A and camera B must disagree at Up B");
-        control.send(OwnerMsg::Contact { batch: make_batch(&mut norm, PenPhase::Move, s_move_b_real, 0.7, t0 + 16_000_000), info: Arc::clone(&pen_info) });
+        control.send(OwnerMsg::Contact { batch: make_batch(&mut norm, PenPhase::Move, s_move_b_real, 0.7, t0 + 16_000_000), info: Arc::clone(&pen_info), dismiss_surfaces: Arc::from([]) });
         control.turn();
-        control.send(OwnerMsg::Contact { batch: make_batch(&mut norm, PenPhase::Up, s_up_b_real, 0.0, t0 + 24_000_000), info: Arc::clone(&pen_info) });
+        control.send(OwnerMsg::Contact { batch: make_batch(&mut norm, PenPhase::Up, s_up_b_real, 0.0, t0 + 24_000_000), info: Arc::clone(&pen_info), dismiss_surfaces: Arc::from([]) });
         control.settle(32);
         let extract_anchors = |owner: &super::fixture::OwnerFixture| -> Vec<[f64; 2]> {
             let layer = owner.session().engine().document().working.occurrence.expect("vector layer active");
@@ -16296,12 +16365,12 @@ mod tests {
         let mut batched = setup_owner(true);
         let mut norm = content_input::ContactNormalizer::new();
         let t1 = batched.clock.now_ns() + 10_000_000;
-        batched.send(OwnerMsg::Contact { batch: make_batch(&mut norm, PenPhase::Down, s_down, 0.7, t1), info: Arc::clone(&pen_info) });
+        batched.send(OwnerMsg::Contact { batch: make_batch(&mut norm, PenPhase::Down, s_down, 0.7, t1), info: Arc::clone(&pen_info), dismiss_surfaces: Arc::from([]) });
         batched.turn();
-        batched.send(OwnerMsg::Contact { batch: make_batch(&mut norm, PenPhase::Move, s_move_a, 0.7, t1 + 8_000_000), info: Arc::clone(&pen_info) });
+        batched.send(OwnerMsg::Contact { batch: make_batch(&mut norm, PenPhase::Move, s_move_a, 0.7, t1 + 8_000_000), info: Arc::clone(&pen_info), dismiss_surfaces: Arc::from([]) });
         batched.send(configure(2, DisplayRotation::R90, size_b));
-        batched.send(OwnerMsg::Contact { batch: make_batch(&mut norm, PenPhase::Move, s_move_b_real, 0.7, t1 + 16_000_000), info: Arc::clone(&pen_info) });
-        batched.send(OwnerMsg::Contact { batch: make_batch(&mut norm, PenPhase::Up, s_up_b_real, 0.0, t1 + 24_000_000), info: Arc::clone(&pen_info) });
+        batched.send(OwnerMsg::Contact { batch: make_batch(&mut norm, PenPhase::Move, s_move_b_real, 0.7, t1 + 16_000_000), info: Arc::clone(&pen_info), dismiss_surfaces: Arc::from([]) });
+        batched.send(OwnerMsg::Contact { batch: make_batch(&mut norm, PenPhase::Up, s_up_b_real, 0.0, t1 + 24_000_000), info: Arc::clone(&pen_info), dismiss_surfaces: Arc::from([]) });
         batched.deliver();
         batched.settle(32);
         let batched_pts = extract_anchors(&batched);
@@ -16321,9 +16390,9 @@ mod tests {
         let t2 = queued_before.clock.now_ns() + 10_000_000;
         queued_before.dispatch(UiAction::Invoke { command: layer_ui::CommandId::NewVectorLayer });
         queued_before.send(configure(2, DisplayRotation::R90, size_b));
-        queued_before.send(OwnerMsg::Contact { batch: make_batch(&mut norm, PenPhase::Down, s_move_b_real, 0.7, t2), info: Arc::clone(&pen_info) });
-        queued_before.send(OwnerMsg::Contact { batch: make_batch(&mut norm, PenPhase::Move, s_up_b_real, 0.7, t2 + 8_000_000), info: Arc::clone(&pen_info) });
-        queued_before.send(OwnerMsg::Contact { batch: make_batch(&mut norm, PenPhase::Up, s_up_b_real, 0.0, t2 + 16_000_000), info: Arc::clone(&pen_info) });
+        queued_before.send(OwnerMsg::Contact { batch: make_batch(&mut norm, PenPhase::Down, s_move_b_real, 0.7, t2), info: Arc::clone(&pen_info), dismiss_surfaces: Arc::from([]) });
+        queued_before.send(OwnerMsg::Contact { batch: make_batch(&mut norm, PenPhase::Move, s_up_b_real, 0.7, t2 + 8_000_000), info: Arc::clone(&pen_info), dismiss_surfaces: Arc::from([]) });
+        queued_before.send(OwnerMsg::Contact { batch: make_batch(&mut norm, PenPhase::Up, s_up_b_real, 0.0, t2 + 16_000_000), info: Arc::clone(&pen_info), dismiss_surfaces: Arc::from([]) });
         queued_before.deliver();
         queued_before.settle(32);
         let second_vector = queued_before.session().engine().document().working.occurrence.expect("new vector layer active");
@@ -16359,10 +16428,10 @@ mod tests {
                 owner.send(if finger {
                     OwnerMsg::Touch(vec![crate::owner_state::CanvasTouch {
                         id: 1, phase, position_physical, time: ctk_runtime::router::InputTimestamp::same(time_ns), route: ctk_runtime::router::ContactRoute::Direct,
-                        cancel_reason: layer_ui::TouchCancelReason::Rollback, navigation_only: false,
+                        cancel_reason: layer_ui::TouchCancelReason::Rollback, navigation_only: false, dismiss_surfaces: Arc::from([]),
                     }])
                 } else {
-                    OwnerMsg::Pointer { id: 1, phase, button: PointerButton::Primary, position_physical, time: InputTimestamp::same(time_ns) }
+                    OwnerMsg::Pointer { id: 1, phase, button: PointerButton::Primary, position_physical, time: InputTimestamp::same(time_ns), dismiss_surfaces: Arc::default() }
                 });
                 owner.turn();
             }
@@ -17153,7 +17222,7 @@ mod tests {
             let sample = content_input::Sample { position: [700.0, 450.0], pressure: p, tilt: [0.0; 2], twist: 0.0, distance: 0.0, time_ns: t, phase, estimate: None };
             let meta = content_input::BatchMeta::new(Arc::clone(&pen_device), 7, content_input::ToolKind::Pen, content_input::SampleFlags::PRIMARY, t);
             for batch in norm.normalize_real(meta, &[sample]) {
-                owner.send(OwnerMsg::Contact { batch, info: info.clone() });
+                owner.send(OwnerMsg::Contact { batch, info: info.clone(), dismiss_surfaces: Arc::from([]) });
             }
         }
         owner.settle(32);
@@ -17357,7 +17426,7 @@ mod tests {
             let mut seq = 0u64;
             let mut dispatch = |owner: &mut super::fixture::OwnerFixture, action: UiAction| {
                 seq += 1;
-                owner.send(OwnerMsg::DispatchAsync { action, seq, accepted_ns: owner.clock.now_ns() });
+                owner.send(OwnerMsg::DispatchAsync { action, seq, accepted_ns: owner.clock.now_ns(), surface: None });
                 owner.turn();
             };
             dispatch(&mut owner, UiAction::Preferences {
@@ -17389,6 +17458,7 @@ mod tests {
                     route: ContactRoute::Direct,
                     cancel_reason: layer_ui::TouchCancelReason::Rollback,
                     navigation_only: false,
+                    dismiss_surfaces: Arc::from([]),
                 }]));
                 owner.turn();
             };
@@ -17445,7 +17515,7 @@ mod tests {
         let mut seq = 0u64;
         let mut dispatch = |owner: &mut super::fixture::OwnerFixture, action: UiAction| {
             seq += 1;
-            owner.send(OwnerMsg::DispatchAsync { action, seq, accepted_ns: owner.clock.now_ns() });
+            owner.send(OwnerMsg::DispatchAsync { action, seq, accepted_ns: owner.clock.now_ns(), surface: None });
             owner.turn();
         };
         let touch = |owner: &mut super::fixture::OwnerFixture, id: u64, phase: ContactPhase, pos: [f32; 2]| {
@@ -17459,6 +17529,7 @@ mod tests {
                 route: ContactRoute::Direct,
                 cancel_reason: layer_ui::TouchCancelReason::Rollback,
                 navigation_only: false,
+                dismiss_surfaces: Arc::from([]),
             }]));
             owner.turn();
         };
@@ -17482,7 +17553,7 @@ mod tests {
                 let sample = content_input::Sample { position: pos, pressure, tilt: [0.0; 2], twist: 0.0, distance: 0.0, time_ns: t, phase, estimate: None };
                 let meta = content_input::BatchMeta::new(Arc::clone(&pen_device), 7, content_input::ToolKind::Pen, content_input::SampleFlags::PRIMARY, t);
                 for batch in norm.normalize_real(meta, &[sample]) {
-                    owner.send(OwnerMsg::Contact { batch, info: pen_info.clone() });
+                    owner.send(OwnerMsg::Contact { batch, info: pen_info.clone(), dismiss_surfaces: Arc::from([]) });
                 }
                 owner.turn();
             }
@@ -17713,8 +17784,8 @@ mod tests {
                     RouterAction::ContentTouch(contacts) => {
                         ctk_runtime::router::ContentEventSink::on_content_event(&sink, ctk_runtime::router::RoutedContentEvent::Touch(contacts));
                     }
-                    RouterAction::ContentContact { batch, route } => {
-                        ctk_runtime::router::ContentEventSink::on_content_event(&sink, ctk_runtime::router::RoutedContentEvent::Contact { batch, route });
+                    RouterAction::ContentContact { batch, route, dismiss_surfaces } => {
+                        ctk_runtime::router::ContentEventSink::on_content_event(&sink, ctk_runtime::router::RoutedContentEvent::Contact { batch, route, dismiss_surfaces });
                     }
                     RouterAction::ContentPointerHover(h) => {
                         ctk_runtime::router::ContentEventSink::on_content_event(&sink, ctk_runtime::router::RoutedContentEvent::PointerHover(h));
@@ -17765,8 +17836,8 @@ mod tests {
                             RouterAction::ContentTouch(contacts) => {
                                 ctk_runtime::router::ContentEventSink::on_content_event(&sink, ctk_runtime::router::RoutedContentEvent::Touch(contacts));
                             }
-                            RouterAction::ContentContact { batch, route } => {
-                                ctk_runtime::router::ContentEventSink::on_content_event(&sink, ctk_runtime::router::RoutedContentEvent::Contact { batch, route });
+                            RouterAction::ContentContact { batch, route, dismiss_surfaces } => {
+                                ctk_runtime::router::ContentEventSink::on_content_event(&sink, ctk_runtime::router::RoutedContentEvent::Contact { batch, route, dismiss_surfaces });
                             }
                             _ => {}
                         }
@@ -17921,8 +17992,8 @@ mod tests {
                         RouterAction::ContentTouch(touches) => {
                             ctk_runtime::router::ContentEventSink::on_content_event(sink, ctk_runtime::router::RoutedContentEvent::Touch(touches));
                         }
-                        RouterAction::ContentContact { batch, route } => {
-                            ctk_runtime::router::ContentEventSink::on_content_event(sink, ctk_runtime::router::RoutedContentEvent::Contact { batch, route });
+                        RouterAction::ContentContact { batch, route, dismiss_surfaces } => {
+                            ctk_runtime::router::ContentEventSink::on_content_event(sink, ctk_runtime::router::RoutedContentEvent::Contact { batch, route, dismiss_surfaces });
                         }
                         _ => {}
                     }
@@ -18780,10 +18851,66 @@ mod tests {
         }
     }
 
+    struct GatedWaker {
+        inner: Arc<dyn ctk_runtime::platform::LoopWaker>,
+        state: std::sync::Mutex<(bool, bool)>,
+        cv: std::sync::Condvar,
+    }
+
+    impl GatedWaker {
+        fn new(inner: Arc<dyn ctk_runtime::platform::LoopWaker>) -> Self {
+            Self { inner, state: std::sync::Mutex::new((false, false)), cv: std::sync::Condvar::new() }
+        }
+        fn pause(&self) {
+            let mut s = self.state.lock().unwrap();
+            s.0 = true;
+            self.inner.wake();
+            while !s.1 {
+                s = self.cv.wait(s).unwrap();
+            }
+        }
+        fn resume(&self) {
+            let mut s = self.state.lock().unwrap();
+            s.0 = false;
+            self.cv.notify_all();
+            drop(s);
+            self.inner.wake();
+        }
+    }
+
+    impl ctk_runtime::platform::LoopWaker for GatedWaker {
+        fn wake(&self) {
+            let s = self.state.lock().unwrap();
+            if !s.0 {
+                self.inner.wake();
+            }
+        }
+        fn wait_until(&self, deadline_ns: Option<u64>) {
+            {
+                let mut s = self.state.lock().unwrap();
+                s.1 = true;
+                self.cv.notify_all();
+                while s.0 {
+                    s = self.cv.wait(s).unwrap();
+                }
+                s.1 = false;
+            }
+            self.inner.wait_until(deadline_ns);
+            let mut s = self.state.lock().unwrap();
+            while s.0 {
+                s.1 = true;
+                self.cv.notify_all();
+                s = self.cv.wait(s).unwrap();
+                s.1 = false;
+            }
+        }
+    }
+
     struct PhoneRouterHarness {
         owner: super::fixture::OwnerFixture,
         shared: Arc<ctk_runtime::state::SharedState<layer_ui::UiSnapshot>>,
         ui_tx: CapyUiSender,
+        ui_gate: Arc<GatedWaker>,
         comp_rx: mpsc::Receiver<CompMsg>,
         _ui: Box<dyn ctk_runtime::platform::ShellJoin>,
         router: ctk_runtime::router::InputRouter,
@@ -18794,6 +18921,7 @@ mod tests {
         pen_norm: content_input::ContactNormalizer,
         pen_device: Arc<content_input::InputDevice>,
         content_touches: usize,
+        ime_enabled: Arc<AtomicBool>,
     }
 
     impl PhoneRouterHarness {
@@ -18851,8 +18979,32 @@ mod tests {
                 configured: true,
                 ..Default::default()
             }));
-            let (ui_slot, ui_tx, ui_rx) = crate::capy_app::test_ui_channel();
+            let ui_gate = Arc::new(GatedWaker::new(Arc::new(ctk_runtime::platform::CondvarWaker::new(
+                Arc::new(ctk_runtime::platform::StdMonotonicClock),
+            ))));
+            let ui_gate_waker: Arc<dyn ctk_runtime::platform::LoopWaker> = ui_gate.clone();
+            let ui_host = ctk_runtime::platform::ThreadLoopHost::new(
+                Arc::new(ctk_runtime::platform::StdMonotonicClock),
+                Arc::new(move || Ok(ui_gate_waker.clone())),
+            );
+            let ui_slot = ctk_runtime::platform::LoopHost::register(
+                &ui_host,
+                ctk_runtime::platform::UI_STAGE,
+                "ctk-ui",
+            ).unwrap();
+            let (ui_tx, ui_rx) = ctk_runtime::state::channel(ui_slot.waker.clone());
             let (comp_tx, comp_rx) = mpsc::channel();
+            let ime_enabled = Arc::new(AtomicBool::new(false));
+            struct RecordingShell(Arc<AtomicBool>);
+            impl ctk_runtime::platform::ShellHandle for RecordingShell {
+                fn send(&self, cmd: ShellCmd) {
+                    if let ShellCmd::SetImeState(ime) = cmd {
+                        self.0.store(ime.enabled, Ordering::Relaxed);
+                    }
+                }
+                fn stop(&self) {}
+            }
+            let shell_ime = Arc::clone(&ime_enabled);
             let ui = ctk_runtime::ui::start_ui_loop(
                 ui_slot,
                 CapyCtkApp::new(Arc::clone(&owner.runtime().non_canvas_focus), owner.sender(), Arc::new(CapyChrome::default())),
@@ -18862,7 +19014,7 @@ mod tests {
                 CompSender::new(comp_tx, Arc::new(Quiet)),
                 Box::new(|_, _, _| Box::new(Quiet)),
                 Arc::new(CapyActionSink::new(owner.sender())),
-                Arc::new(Quiet),
+                Arc::new(RecordingShell(shell_ime)),
                 Arc::new(ctk_runtime::services::UnsupportedServices::default()),
             ).unwrap();
             ui_tx.send(UiMsg::Viewport(SurfaceConfigure::from_layout(&shared.shell.layout.load(), 1, false, 0))).unwrap();
@@ -18891,6 +19043,7 @@ mod tests {
                 owner,
                 shared,
                 ui_tx,
+                ui_gate,
                 comp_rx,
                 _ui: ui,
                 router,
@@ -18901,6 +19054,7 @@ mod tests {
                 pen_norm: content_input::ContactNormalizer::new(),
                 pen_device,
                 content_touches: 0,
+                ime_enabled,
             };
             h.owner.settle(32);
             h.settle();
@@ -18959,6 +19113,22 @@ mod tests {
             let seq = self.present_step().unwrap_or_else(|| panic!("expected ScenePresented after seq {before}"));
             assert_eq!(seq, before + 1, "expected ScenePresented seq {}, got {seq}", before + 1);
             seq
+        }
+
+        fn sync_ui_only(&self) {
+            let (tx, rx) = mpsc::channel();
+            self.ui_tx.send(UiMsg::App(CapyUiEvent::Sync(tx), Delivery::AfterRender)).unwrap();
+            rx.recv_timeout(std::time::Duration::from_secs(5)).expect("ui sync");
+        }
+
+        fn with_ui_paused(&mut self, f: impl FnOnce(&mut Self)) {
+            struct Guard(Arc<GatedWaker>);
+            impl Drop for Guard {
+                fn drop(&mut self) { self.0.resume(); }
+            }
+            self.ui_gate.pause();
+            let _guard = Guard(Arc::clone(&self.ui_gate));
+            f(self);
         }
 
         fn settle(&mut self) {
@@ -19073,7 +19243,7 @@ mod tests {
             self.send_touch_at(contacts, at_ns, true)
         }
 
-        fn send_pen(&mut self, phase: PenPhase, pt: [f32; 2], pressure: f32) -> Option<(PenPhase, [f32; 2])> {
+        fn send_pen_raw(&mut self, phase: PenPhase, pt: [f32; 2], pressure: f32) -> Option<(PenPhase, [f32; 2])> {
             use ctk_runtime::router::{ContactInput, RouterAction, RouterInput, dispatch_content_action};
             self.owner.clock.advance_ms(8);
             let at_ns = self.owner.clock.now_ns();
@@ -19091,12 +19261,50 @@ mod tests {
                     dispatch_content_action(Some(sink), a);
                 });
             }
+            first
+        }
+
+        fn send_pen(&mut self, phase: PenPhase, pt: [f32; 2], pressure: f32) -> Option<(PenPhase, [f32; 2])> {
+            let first = self.send_pen_raw(phase, pt, pressure);
             self.settle();
             first
         }
 
         fn drawer_open(&self) -> bool {
             self.owner.session().state().customization.drawer.is_some()
+        }
+
+        fn ime_enabled(&self) -> bool {
+            self.ime_enabled.load(Ordering::Relaxed)
+        }
+
+        fn mouse_click(&mut self, button: ctk::MouseButton, pt: [f32; 2]) {
+            use ctk_runtime::router::{InputTimestamp, RouterInput};
+            self.owner.clock.advance_ms(16);
+            let t = self.owner.clock.now_ns();
+            let _ = self.route(RouterInput::PointerMove { buttons: None, position_logical: pt, scale: 1.0, modifiers: Default::default(), time: InputTimestamp::same(t) });
+            let _ = self.route(RouterInput::PointerButton { button, pressed: true, scale: 1.0, modifiers: Default::default(), press_grant: None, time: InputTimestamp::same(t + 1) });
+            let _ = self.route(RouterInput::PointerButton { button, pressed: false, scale: 1.0, modifiers: Default::default(), press_grant: None, time: InputTimestamp::same(t + 2) });
+            self.settle();
+        }
+
+        fn right_click(&mut self, pt: [f32; 2]) {
+            use ctk_runtime::router::{InputTimestamp, RouterInput};
+            self.owner.clock.advance_ms(16);
+            let t = self.owner.clock.now_ns();
+            let handled = self.router.try_secondary_click(
+                ctk::PointerSource::Mouse { button: ctk::MouseButton::Secondary },
+                Some(pt),
+                Default::default(),
+                t,
+                |_| {},
+            );
+            if !handled {
+                let _ = self.route(RouterInput::PointerMove { buttons: None, position_logical: pt, scale: 1.0, modifiers: Default::default(), time: InputTimestamp::same(t) });
+                let _ = self.route(RouterInput::PointerButton { button: ctk::MouseButton::Secondary, pressed: true, scale: 1.0, modifiers: Default::default(), press_grant: None, time: InputTimestamp::same(t + 1) });
+                let _ = self.route(RouterInput::PointerButton { button: ctk::MouseButton::Secondary, pressed: false, scale: 1.0, modifiers: Default::default(), press_grant: None, time: InputTimestamp::same(t + 2) });
+            }
+            self.settle();
         }
     }
 
@@ -19407,6 +19615,1175 @@ mod tests {
         assert!(
             h.owner.session().state().customization.drawer.as_ref().is_some_and(|d| d.is_color()),
             "tapping Color tile while Layers drawer is open must switch to Color in one tap",
+        );
+    }
+
+    #[test]
+    fn phone_expanded_drawer_tap_in_added_area_stays_open_and_activates_control() {
+        use layer_ui::{BrushSetFamily, DrawerPicker, Panel, PhoneAction};
+        use layer_ui_app::TargetQuery;
+
+        #[derive(Clone, Copy, Debug)]
+        enum DrawerKind { Brushes, Color }
+
+        let open_drawer = |h: &mut PhoneRouterHarness, kind: DrawerKind| -> ctk_scene::Rect {
+            match kind {
+                DrawerKind::Brushes => {
+                    h.owner.dispatch(UiAction::Phone {
+                        action: PhoneAction::Picker { picker: DrawerPicker::Brush { family: BrushSetFamily::Drawing } },
+                    });
+                    h.present_next();
+                    h.shared.ui.presented_hits().regions.edge_candidate().expect("Brushes edge").sheet_rect
+                }
+                DrawerKind::Color => h.open_panel(Panel::Color),
+            }
+        };
+
+        let swipe_expand = |h: &mut PhoneRouterHarness, open_rect: ctk_scene::Rect, landscape: bool, slot: i32, present_moves: bool, settle_after: bool| {
+            let grip = if landscape {
+                [open_rect.x + 8.0, open_rect.y + open_rect.height * 0.5]
+            } else {
+                [open_rect.x + open_rect.width * 0.5, open_rect.y + 8.0]
+            };
+            let drag_end = if landscape {
+                [(open_rect.x - 220.0).max(24.0), grip[1]]
+            } else {
+                [grip[0], (open_rect.y - 260.0).max(80.0)]
+            };
+            h.owner.clock.advance_ms(16);
+            let t0 = h.owner.clock.now_ns();
+            h.send_touch_at(&[(slot, ctk::PointerPhase::Down, grip)], t0, present_moves);
+            h.owner.clock.advance_ms(16);
+            let t1 = h.owner.clock.now_ns();
+            h.send_touch_at(&[(slot, ctk::PointerPhase::Move, drag_end)], t1, present_moves);
+            h.owner.clock.advance_ms(16);
+            let t2 = h.owner.clock.now_ns();
+            h.send_touch_at(&[(slot, ctk::PointerPhase::Up, drag_end)], t2, settle_after);
+        };
+
+        let added_rect = |open_rect: ctk_scene::Rect, full_rect: ctk_scene::Rect, landscape: bool| -> ctk_scene::Rect {
+            if landscape {
+                assert!(full_rect.x + 24.0 < open_rect.x, "landscape expanded: open={open_rect:?} full={full_rect:?}");
+                ctk_scene::Rect::new(full_rect.x, full_rect.y, open_rect.x - full_rect.x, full_rect.height)
+            } else {
+                assert!(full_rect.y + 24.0 < open_rect.y, "portrait expanded: open={open_rect:?} full={full_rect:?}");
+                ctk_scene::Rect::new(full_rect.x, full_rect.y, full_rect.width, open_rect.y - full_rect.y)
+            }
+        };
+
+        let pick_added_controls = |h: &PhoneRouterHarness, kind: DrawerKind, added: ctk_scene::Rect, landscape: bool| -> Vec<[f32; 2]> {
+            match kind {
+                DrawerKind::Brushes => {
+                    let x = if landscape {
+                        (added.max_x() - 36.0).max(added.x + added.width * 0.65)
+                    } else {
+                        added.x + added.width * 0.72
+                    };
+                    let dys = if landscape { [240.0, 280.0, 180.0, 120.0] } else { [144.0, 176.0, 112.0, 80.0] };
+                    dys.into_iter()
+                        .filter_map(|dy| {
+                            let y = added.y + dy;
+                            (y < added.max_y() - 8.0).then_some([x, y])
+                        })
+                        .collect()
+                }
+                DrawerKind::Color => {
+                    let wheel = h.query(TargetQuery::ColorWheel).expect("ColorWheel");
+                    let hit = wheel.intersect(added);
+                    let mut pts = Vec::new();
+                    if hit.width >= 16.0 && hit.height >= 16.0 {
+                        let cx = wheel.x + wheel.width * 0.5;
+                        let cy = wheel.y + wheel.height * 0.5;
+                        let d = wheel.width.min(wheel.height);
+                        for (dx, dy) in [
+                            (0.0, 0.0), (0.14 * d, -0.14 * d), (-0.14 * d, -0.14 * d),
+                            (0.14 * d, 0.14 * d), (-0.14 * d, 0.14 * d),
+                            (0.0, -0.22 * d), (-0.22 * d, 0.0),
+                        ] {
+                            let p = [cx + dx, cy + dy];
+                            if hit.contains(p) { pts.push(p); }
+                        }
+                        if pts.is_empty() {
+                            pts.push([hit.x + hit.width * 0.5, hit.y + hit.height * 0.5]);
+                        }
+                    } else {
+                        pts.push([added.x + added.width * 0.5, added.y + added.height * 0.5]);
+                    }
+                    pts
+                }
+            }
+        };
+
+        for landscape in [false, true] {
+            let size = if landscape { [844u32, 390] } else { [411u32, 760] };
+            for kind in [DrawerKind::Brushes, DrawerKind::Color] {
+                let label = format!("{kind:?} landscape={landscape}");
+                let mut h = PhoneRouterHarness::new(false, size);
+                h.set_finger_drawing(1);
+
+                let open_rect = open_drawer(&mut h, kind);
+                swipe_expand(&mut h, open_rect, landscape, 0, true, true);
+                let full_rect = h.query(TargetQuery::Drawer).expect("expanded drawer");
+                let added = added_rect(open_rect, full_rect, landscape);
+                let added_empty = [added.x + 12.0, added.y + 10.0];
+                let candidates = pick_added_controls(&h, kind, added, landscape);
+                assert!(!candidates.is_empty(), "{label}: must have control candidates in {added:?}");
+
+                let brush_before = h.owner.session().state().brush.preset;
+                let color_before = h.owner.session().state().colors.foreground;
+                let mut reacted_pt = None;
+                for (idx, &pt) in candidates.iter().enumerate() {
+                    let slot = 10 + idx as i32;
+                    h.send_touch(&[(slot, ctk::PointerPhase::Down, pt)]);
+                    h.send_touch(&[(slot, ctk::PointerPhase::Up, pt)]);
+                    assert!(h.drawer_open(), "{label}: tapping control {pt:?} in added area after settle must keep drawer open");
+                    let reacted = match kind {
+                        DrawerKind::Brushes => h.owner.session().state().brush.preset != brush_before,
+                        DrawerKind::Color => h.owner.session().state().colors.foreground != color_before,
+                    };
+                    if reacted {
+                        reacted_pt = Some(pt);
+                        break;
+                    }
+                }
+                let added_control = reacted_pt.unwrap_or_else(|| panic!("{label}: tapping control in added area ({candidates:?}, added={added:?}) must react"));
+
+                h.send_touch(&[(2, ctk::PointerPhase::Down, added_empty)]);
+                h.send_touch(&[(2, ctk::PointerPhase::Up, added_empty)]);
+                assert!(h.drawer_open(), "{label}: tapping empty spot in newly exposed area must keep drawer open");
+
+                let old_pt = [open_rect.x + open_rect.width * 0.5, open_rect.y + open_rect.height * 0.5];
+                h.send_touch(&[(3, ctk::PointerPhase::Down, old_pt)]);
+                h.send_touch(&[(3, ctk::PointerPhase::Up, old_pt)]);
+                assert!(h.drawer_open(), "{label}: tapping old area must keep drawer open");
+
+                let canvas_pt = if landscape { [24.0, 24.0] } else { [size[0] as f32 * 0.5, 24.0] };
+                h.send_touch(&[(4, ctk::PointerPhase::Down, canvas_pt)]);
+                h.send_touch(&[(4, ctk::PointerPhase::Up, canvas_pt)]);
+                assert!(!h.drawer_open(), "{label}: tapping exposed canvas must close drawer");
+
+                let mut h_pre = PhoneRouterHarness::new(false, size);
+                h_pre.set_finger_drawing(1);
+                let open_pre = open_drawer(&mut h_pre, kind);
+                assert!(!open_pre.contains(added_control), "{label}: pre-expand sheet {open_pre:?} must not contain {added_control:?}");
+                swipe_expand(&mut h_pre, open_pre, landscape, 50, false, false);
+                let (ptx, prx) = mpsc::channel();
+                h_pre.ui_tx.send(UiMsg::App(CapyUiEvent::Sync(ptx), Delivery::AfterRender)).unwrap();
+                prx.recv_timeout(std::time::Duration::from_secs(5)).expect("sync queued expand");
+                h_pre.owner.clock.advance_ms(16);
+                let pt0 = h_pre.owner.clock.now_ns();
+                h_pre.send_touch_at(&[(5, ctk::PointerPhase::Down, added_control)], pt0, false);
+                h_pre.owner.clock.advance_ms(16);
+                let pt1 = h_pre.owner.clock.now_ns();
+                h_pre.send_touch_at(&[(5, ctk::PointerPhase::Up, added_control)], pt1, true);
+                assert!(!h_pre.drawer_open(), "{label}: tapping added-area point before expanded frame is presented must close drawer");
+
+                let mut h = PhoneRouterHarness::new(false, size);
+                h.set_finger_drawing(1);
+                let open_settle = open_drawer(&mut h, kind);
+                swipe_expand(&mut h, open_settle, landscape, 6, true, false);
+                let _ = h.present_step();
+                let settling_rect = h.shared.ui.presented_hits().regions.edge_candidate().expect("settling sheet").sheet_rect;
+                let settling_added = added_rect(open_settle, settling_rect, landscape);
+                let settling_empty = [settling_added.x + 12.0, settling_added.y + 10.0];
+                h.send_touch(&[(7, ctk::PointerPhase::Down, settling_empty)]);
+                h.send_touch(&[(7, ctk::PointerPhase::Up, settling_empty)]);
+                assert!(h.drawer_open(), "{label}: tapping added area during settle must keep drawer open");
+                let settling_brush_before = h.owner.session().state().brush.preset;
+                let settling_color_before = h.owner.session().state().colors.foreground;
+                let settling_candidates = pick_added_controls(&h, kind, settling_added, landscape);
+                let mut settling_reacted = false;
+                for (idx, &pt) in settling_candidates.iter().enumerate() {
+                    let slot = 30 + idx as i32;
+                    h.send_touch(&[(slot, ctk::PointerPhase::Down, pt)]);
+                    h.send_touch(&[(slot, ctk::PointerPhase::Up, pt)]);
+                    assert!(h.drawer_open(), "{label}: tapping control in added area during settle must keep drawer open");
+                    if match kind {
+                        DrawerKind::Brushes => h.owner.session().state().brush.preset != settling_brush_before,
+                        DrawerKind::Color => h.owner.session().state().colors.foreground != settling_color_before,
+                    } {
+                        settling_reacted = true;
+                        break;
+                    }
+                }
+                assert!(settling_reacted, "{label}: tapping control during settle ({settling_candidates:?}) must react");
+                h.settle();
+
+                let collapse_grip = if landscape {
+                    [full_rect.x + 8.0, full_rect.y + full_rect.height * 0.5]
+                } else {
+                    [full_rect.x + full_rect.width * 0.5, full_rect.y + 8.0]
+                };
+                let collapse_end = if landscape {
+                    [open_rect.x, collapse_grip[1]]
+                } else {
+                    [collapse_grip[0], open_rect.y]
+                };
+                h.owner.clock.advance_ms(16);
+                let ct0 = h.owner.clock.now_ns();
+                h.send_touch_at(&[(8, ctk::PointerPhase::Down, collapse_grip)], ct0, false);
+                h.owner.clock.advance_ms(16);
+                let ct1 = h.owner.clock.now_ns();
+                h.send_touch_at(&[(8, ctk::PointerPhase::Move, collapse_end)], ct1, false);
+                h.owner.clock.advance_ms(200);
+                let ct2 = h.owner.clock.now_ns();
+                h.send_touch_at(&[(8, ctk::PointerPhase::Move, collapse_end)], ct2, false);
+                h.owner.clock.advance_ms(16);
+                let ct3 = h.owner.clock.now_ns();
+                h.send_touch_at(&[(8, ctk::PointerPhase::Up, collapse_end)], ct3, false);
+                let (tx, rx) = mpsc::channel();
+                h.ui_tx.send(UiMsg::App(CapyUiEvent::Sync(tx), Delivery::AfterRender)).unwrap();
+                rx.recv_timeout(std::time::Duration::from_secs(5)).expect("sync queued collapse");
+                h.owner.clock.advance_ms(16);
+                let tt0 = h.owner.clock.now_ns();
+                h.send_touch_at(&[(9, ctk::PointerPhase::Down, added_empty)], tt0, false);
+                h.owner.clock.advance_ms(16);
+                let tt1 = h.owner.clock.now_ns();
+                h.send_touch_at(&[(9, ctk::PointerPhase::Up, added_empty)], tt1, true);
+                assert!(h.drawer_open(), "{label}: with collapse queued but not presented, tapping presented added area must follow presented frame");
+            }
+
+            let mut h = PhoneRouterHarness::new(false, size);
+            h.set_finger_drawing(1);
+            let canvas_pt = if landscape { [24.0, 24.0] } else { [size[0] as f32 * 0.5, 24.0] };
+            h.owner.dispatch(UiAction::Phone { action: PhoneAction::Menu });
+            h.present_next();
+            assert!(h.owner.session().state().phone.menu, "landscape={landscape}: menu opens");
+            let menu_rect = h.shared.ui.presented_hits().regions.edge_candidate().expect("menu edge").sheet_rect;
+            let menu_inside = [menu_rect.x + 12.0, menu_rect.y + 8.0];
+            h.send_touch(&[(20, ctk::PointerPhase::Down, menu_inside)]);
+            h.send_touch(&[(20, ctk::PointerPhase::Up, menu_inside)]);
+            assert!(h.owner.session().state().phone.menu, "landscape={landscape}: tapping menu sheet keeps menu open");
+            h.send_touch(&[(21, ctk::PointerPhase::Down, canvas_pt)]);
+            h.send_touch(&[(21, ctk::PointerPhase::Up, canvas_pt)]);
+            assert!(!h.owner.session().state().phone.menu, "landscape={landscape}: tapping canvas closes menu sheet");
+
+            let mut h = PhoneRouterHarness::new(false, size);
+            h.set_finger_drawing(1);
+            if h.owner.session().state().settings_bar.is_none() {
+                h.owner.dispatch(UiAction::Invoke { command: layer_ui::CommandId::ShowToolSettingsBar });
+                h.settle();
+            }
+            h.owner.dispatch(UiAction::Phone { action: PhoneAction::SettingsBar { context: None, sheet: None } });
+            h.settle();
+            assert_eq!(
+                h.owner.session().state().phone.sheet,
+                Some(layer_ui::PhoneSheetKind::Bar { slot: layer_ui::CanvasBarSlot::Settings }),
+                "landscape={landscape}: settings_bar={} phone_bar={} active={:?}",
+                h.owner.session().state().settings_bar.is_some(),
+                h.owner.session().state().workspace.layout.phone_tool_settings_bar(h.owner.session().state().phone.preset),
+                h.owner.session().state().active_phone_sheet(),
+            );
+            let sb_rect = h.shared.ui.presented_hits().regions.edge_candidate().expect("settings bar edge").sheet_rect;
+            let sb_inside = [sb_rect.x + sb_rect.width * 0.5, sb_rect.y + sb_rect.height * 0.5];
+            h.send_touch(&[(22, ctk::PointerPhase::Down, sb_inside)]);
+            h.send_touch(&[(22, ctk::PointerPhase::Up, sb_inside)]);
+            assert_eq!(h.owner.session().state().phone.sheet, Some(layer_ui::PhoneSheetKind::Bar { slot: layer_ui::CanvasBarSlot::Settings }), "landscape={landscape}: tapping settings bar sheet keeps it open");
+            h.send_touch(&[(23, ctk::PointerPhase::Down, canvas_pt)]);
+            h.send_touch(&[(23, ctk::PointerPhase::Up, canvas_pt)]);
+            assert_eq!(h.owner.session().state().phone.sheet, None, "landscape={landscape}: tapping canvas closes settings bar sheet");
+        }
+    }
+
+    #[test]
+    fn pass_through_stroke_uses_pressed_scene_answer_and_preserves_replacement() {
+        use ctk_runtime::router::{InputTimestamp, RouterInput};
+        use layer_ui::{
+            BubbleAction, BubbleGrab, BubbleSurfacePart, ContactPhase, DropSurface, Panel,
+            SurfaceKind, ToolSlotId, ToolbarControl,
+        };
+
+        let size = [1600u32, 1000];
+        let viewport = [size[0] as f32, size[1] as f32];
+        let mut h = PhoneRouterHarness::from_owner(false, size, super::fixture::OwnerFixture::with_storage(size, None));
+        h.set_finger_drawing(1);
+
+        let place = |h: &mut PhoneRouterHarness, control: ToolbarControl, pos: [f32; 2]| -> u32 {
+            let before: Vec<u32> = h.owner.session().state().workspace.layout.bubbles.bubbles.iter().map(|b| b.id).collect();
+            let tile = h.owner.session().state().workspace.layout.panel(Panel::Toolbar).unwrap().tiles().iter()
+                .find(|t| t.control == control)
+                .map(|t| t.id)
+                .unwrap_or_else(|| {
+                    let mut ws = h.owner.session().state().workspace.clone();
+                    ws.layout.insert_tools(Panel::Toolbar, None, &[control]).unwrap();
+                    let id = ws.layout.panel(Panel::Toolbar).unwrap().tiles().last().unwrap().id;
+                    h.owner.dispatch(UiAction::RestoreWorkspace { workspace: Box::new(ws) });
+                    h.settle();
+                    id
+                });
+            let grab = BubbleGrab::Tile { panel: Panel::Toolbar, tile };
+            for phase in [ContactPhase::Down, ContactPhase::Move, ContactPhase::Up] {
+                h.owner.dispatch(UiAction::Bubble {
+                    action: BubbleAction::Drag {
+                        grab,
+                        phase,
+                        position: pos,
+                        viewport,
+                        velocity: None,
+                        drop_under: DropSurface::Canvas,
+                    },
+                });
+            }
+            h.settle();
+            h.owner.session().state().workspace.layout.bubbles.bubbles.iter()
+                .map(|b| b.id)
+                .find(|id| !before.contains(id))
+                .expect("new bubble")
+        };
+
+        let bubble_a = place(&mut h, ToolbarControl::Panel { panel: Panel::Layers }, [460.0, 420.0]);
+        let bubble_b = place(&mut h, ToolbarControl::ToolSlot { slot: ToolSlotId::Drawing }, [960.0, 420.0]);
+        let canvas_pt = [700.0, 720.0];
+
+        let open_card = |h: &mut PhoneRouterHarness, id: u32| -> layer_ui::SurfaceId {
+            h.owner.dispatch(UiAction::Bubble { action: BubbleAction::Tap { id, position: [0.0, 0.0] } });
+            h.settle();
+            h.owner.session().open_surfaces().iter()
+                .find(|s| matches!(s.kind, SurfaceKind::BubblePart { bubble, part: BubbleSurfacePart::Card } if bubble == id))
+                .map(|s| s.id())
+                .unwrap_or_else(|| panic!("bubble card surface for {id}: open={:?}", h.owner.session().open_surfaces()))
+        };
+        let open_chooser_on_session = |h: &mut PhoneRouterHarness, id: u32| -> layer_ui::SurfaceId {
+            let session = &mut h.owner.app_mut().rt.session;
+            for _ in 0..4 {
+                if let Some(surface) = session.open_surfaces().iter()
+                    .find(|s| matches!(s.kind, SurfaceKind::BubblePart { bubble, part: BubbleSurfacePart::Chooser } if bubble == id))
+                {
+                    return surface.id();
+                }
+                session.dispatch(UiAction::Bubble { action: BubbleAction::Tap { id, position: [0.0, 0.0] } }).unwrap();
+            }
+            panic!("bubble chooser surface for {id}: open={:?} bubbles={:?}", session.open_surfaces(), session.bubbles());
+        };
+
+        let card_a_pen = open_card(&mut h, bubble_a);
+        assert_eq!(h.shared.ui.presented_hits().regions.canvas_plan().unwrap().pen.surface_down.as_ref(), &[card_a_pen]);
+        assert!(h.send_pen_raw(PenPhase::Down, canvas_pt, 0.5).is_some());
+        let chooser_b_pen = open_chooser_on_session(&mut h, bubble_b);
+        assert_ne!(chooser_b_pen, card_a_pen);
+        h.settle();
+        assert!(
+            h.owner.session().open_surfaces().iter().any(|s| s.id() == chooser_b_pen),
+            "pen pass-through Down carrying A must not close replacement B",
+        );
+        let _ = h.send_pen(PenPhase::Up, canvas_pt, 0.0);
+        h.owner.dispatch(UiAction::CloseSurfaces { ids: vec![chooser_b_pen] });
+        h.settle();
+
+        let card_a_touch = open_card(&mut h, bubble_a);
+        assert_eq!(h.shared.ui.presented_hits().regions.canvas_plan().unwrap().touch.surface_down.as_ref(), &[card_a_touch]);
+        h.owner.clock.advance_ms(16);
+        let t0 = h.owner.clock.now_ns();
+        let _ = h.send_touch_at(&[(1, ctk::PointerPhase::Down, canvas_pt)], t0, false);
+        let chooser_b_touch = open_chooser_on_session(&mut h, bubble_b);
+        h.settle();
+        assert!(
+            h.owner.session().open_surfaces().iter().any(|s| s.id() == chooser_b_touch),
+            "touch pass-through Down carrying A must not close replacement B",
+        );
+        h.send_touch(&[(1, ctk::PointerPhase::Up, canvas_pt)]);
+        h.owner.dispatch(UiAction::CloseSurfaces { ids: vec![chooser_b_touch] });
+        h.settle();
+
+        let card_a_mouse = open_card(&mut h, bubble_a);
+        assert_eq!(h.shared.ui.presented_hits().regions.canvas_plan().unwrap().mouse.surface_down.as_ref(), &[card_a_mouse]);
+        h.owner.clock.advance_ms(16);
+        let t1 = h.owner.clock.now_ns();
+        let _ = h.route(RouterInput::PointerMove {
+            buttons: None, position_logical: canvas_pt, scale: 1.0, modifiers: Default::default(), time: InputTimestamp::same(t1),
+        });
+        let _ = h.route(RouterInput::PointerButton {
+            button: ctk::MouseButton::Primary, pressed: true, scale: 1.0, modifiers: Default::default(), press_grant: None, time: InputTimestamp::same(t1 + 1),
+        });
+        let chooser_b_mouse = open_chooser_on_session(&mut h, bubble_b);
+        h.settle();
+        assert!(
+            h.owner.session().open_surfaces().iter().any(|s| s.id() == chooser_b_mouse),
+            "mouse pass-through Down carrying A must not close replacement B",
+        );
+        let _ = h.route(RouterInput::PointerButton {
+            button: ctk::MouseButton::Primary, pressed: false, scale: 1.0, modifiers: Default::default(), press_grant: None, time: InputTimestamp::same(t1 + 2),
+        });
+        h.settle();
+    }
+
+    #[test]
+    fn default_color_and_layers_quick_menus_and_essentials_layers_drawer_steps() {
+        use ctk_runtime::router::{InputTimestamp, RouterInput};
+        use layer_ui::{
+            COLOR_QUICK_MENU_ID, LAYERS_QUICK_MENU_ID, Panel, QuickMenuAction,
+            STARTER_QUICK_MENU_ID, SurfaceKind, ToolbarControl,
+        };
+        use layer_ui_app::TargetQuery;
+
+        let size = [1600u32, 1000];
+        let mut h = PhoneRouterHarness::from_owner(false, size, super::fixture::OwnerFixture::with_storage(size, None));
+        h.owner.report_launch_presented();
+        h.settle();
+        h.owner.settle(32);
+        assert!(h.owner.runtime().query().paint_ready, "worker must be paint-ready before pen stroke");
+        let click_mouse = |h: &mut PhoneRouterHarness, pt: [f32; 2]| {
+            h.owner.clock.advance_ms(16);
+            let t = h.owner.clock.now_ns();
+            let _ = h.route(RouterInput::PointerMove {
+                buttons: None, position_logical: pt, scale: 1.0, modifiers: Default::default(), time: InputTimestamp::same(t),
+            });
+            let _ = h.route(RouterInput::PointerButton {
+                button: ctk::MouseButton::Primary, pressed: true, scale: 1.0, modifiers: Default::default(), press_grant: None, time: InputTimestamp::same(t + 1),
+            });
+            let _ = h.route(RouterInput::PointerButton {
+                button: ctk::MouseButton::Primary, pressed: false, scale: 1.0, modifiers: Default::default(), press_grant: None, time: InputTimestamp::same(t + 2),
+            });
+            h.settle();
+        };
+
+        let canvas_pt = [960.0, 760.0];
+        h.owner.dispatch(UiAction::QuickMenu {
+            action: QuickMenuAction::Open { menu: COLOR_QUICK_MENU_ID, tab: None, origin: Some([560.0, 460.0]) },
+        });
+        h.settle();
+        let color_qm = h.owner.session().open_surfaces().iter()
+            .find(|s| s.kind == SurfaceKind::QuickMenu { menu: COLOR_QUICK_MENU_ID })
+            .map(|s| s.id())
+            .expect("Color quick menu open");
+        let color_qm_rect = h.query(TargetQuery::Drawer).expect("Color quick menu rect");
+        let color_before = h.owner.session().state().colors.foreground;
+        let pick_pt = [color_qm_rect.x + color_qm_rect.width * 0.5 + 18.0, color_qm_rect.y + color_qm_rect.height * 0.42];
+        click_mouse(&mut h, pick_pt);
+        assert!(h.owner.session().open_surfaces().iter().any(|s| s.id() == color_qm), "picking color keeps Color quick menu open");
+        assert_ne!(h.owner.session().state().colors.foreground, color_before, "picking color updates foreground");
+        click_mouse(&mut h, canvas_pt);
+        assert!(h.owner.session().open_surfaces().iter().all(|s| s.id() != color_qm), "clicking canvas closes Color quick menu");
+
+        h.owner.dispatch(UiAction::QuickMenu {
+            action: QuickMenuAction::Open { menu: COLOR_QUICK_MENU_ID, tab: None, origin: Some([560.0, 460.0]) },
+        });
+        h.settle();
+        let color_qm_pen = h.owner.session().open_surfaces().iter()
+            .find(|s| s.kind == SurfaceKind::QuickMenu { menu: COLOR_QUICK_MENU_ID })
+            .map(|s| s.id())
+            .expect("Color quick menu reopened");
+        let strokes_before = h.owner.session().engine().metrics().committed_strokes;
+        assert!(h.send_pen(PenPhase::Down, canvas_pt, 0.6).is_some());
+        let _ = h.send_pen(PenPhase::Move, [canvas_pt[0] + 24.0, canvas_pt[1]], 0.6);
+        let _ = h.send_pen(PenPhase::Up, [canvas_pt[0] + 24.0, canvas_pt[1]], 0.0);
+        h.owner.settle(32);
+        h.settle();
+        assert!(h.owner.session().open_surfaces().iter().all(|s| s.id() != color_qm_pen), "pen stroke closes Color quick menu");
+        assert!(h.owner.session().engine().metrics().committed_strokes > strokes_before, "pen stroke passes through Color quick menu");
+
+        h.owner.dispatch(UiAction::QuickMenu {
+            action: QuickMenuAction::Open { menu: LAYERS_QUICK_MENU_ID, tab: None, origin: Some([560.0, 460.0]) },
+        });
+        h.settle();
+        let layers_qm = h.owner.session().open_surfaces().iter()
+            .find(|s| s.kind == SurfaceKind::QuickMenu { menu: LAYERS_QUICK_MENU_ID })
+            .map(|s| s.id())
+            .expect("Layers quick menu open");
+        let layers_rect = h.query(TargetQuery::Drawer).expect("Layers quick menu rect");
+        click_mouse(&mut h, [layers_rect.x + layers_rect.width * 0.5, layers_rect.y + layers_rect.height * 0.5]);
+        assert!(h.owner.session().open_surfaces().iter().any(|s| s.id() == layers_qm), "clicking inside Layers quick menu keeps it open");
+        click_mouse(&mut h, canvas_pt);
+        assert!(h.owner.session().open_surfaces().iter().all(|s| s.id() != layers_qm), "clicking canvas closes Layers quick menu");
+
+        h.owner.dispatch(UiAction::QuickMenu {
+            action: QuickMenuAction::Open { menu: STARTER_QUICK_MENU_ID, tab: None, origin: Some([460.0, 460.0]) },
+        });
+        h.settle();
+        let essentials_qm = h.owner.session().open_surfaces().iter()
+            .find(|s| s.kind == SurfaceKind::QuickMenu { menu: STARTER_QUICK_MENU_ID })
+            .map(|s| s.id())
+            .expect("Essentials quick menu open");
+        let layers_tile = h.owner.session().state().workspace.layout.panel(Panel::QuickMenuToolbar(1)).unwrap().tiles().iter()
+            .find(|t| t.control == ToolbarControl::Panel { panel: Panel::Layers })
+            .map(|t| t.id)
+            .expect("Essentials Layers button");
+        let essentials_rect = h.query(TargetQuery::Drawer).expect("Essentials quick menu rect");
+        let mut candidates = Vec::new();
+        let mut y = essentials_rect.y + 8.0;
+        while y < essentials_rect.y + essentials_rect.height {
+            let mut x = essentials_rect.x + 8.0;
+            while x < essentials_rect.x + essentials_rect.width {
+                candidates.push([x, y]);
+                x += 12.0;
+            }
+            y += 12.0;
+        }
+        let (probe_tx, probe_rx) = mpsc::channel();
+        h.ui_tx.send(UiMsg::App(CapyUiEvent::QueryHits(candidates.clone(), probe_tx), Delivery::Inline)).unwrap();
+        let hits = probe_rx.recv_timeout(std::time::Duration::from_secs(5)).expect("query hits");
+        let needle = format!("tile_id: {layers_tile}");
+        let layers_btn = candidates.into_iter().zip(hits)
+            .find_map(|(pos, hit)| hit.is_some_and(|h| h.contains(&needle)).then_some(pos))
+            .expect("Essentials Layers tile hit");
+        click_mouse(&mut h, layers_btn);
+        let child_layers = h.owner.session().open_surfaces().iter()
+            .find(|s| matches!(s.kind, SurfaceKind::Drawer { panel: Some(Panel::Layers), .. }))
+            .copied()
+            .expect("Layers child drawer beside Essentials");
+        assert_eq!(child_layers.parent(), Some(essentials_qm));
+        click_mouse(&mut h, layers_btn);
+        assert!(h.owner.session().open_surfaces().iter().any(|s| s.id() == essentials_qm), "toggling Layers button keeps Essentials open");
+        assert!(h.owner.session().open_surfaces().iter().all(|s| s.id() != child_layers.id()), "toggling Layers button closes child Layers drawer");
+        click_mouse(&mut h, layers_btn);
+        assert!(
+            h.owner.session().open_surfaces().iter().any(|s| matches!(s.kind, SurfaceKind::Drawer { panel: Some(Panel::Layers), .. }) && s.parent() == Some(essentials_qm)),
+            "clicking Layers button again reopens child Layers drawer beside Essentials",
+        );
+        let canvas_clear = [240.0, 860.0];
+        click_mouse(&mut h, canvas_clear);
+        assert!(
+            h.owner.session().open_surfaces().iter().all(|s| !matches!(s.kind, SurfaceKind::QuickMenu { .. } | SurfaceKind::Drawer { .. })),
+            "clicking canvas closes Essentials and its Layers child drawer: open={:?}",
+            h.owner.session().open_surfaces(),
+        );
+    }
+
+    #[test]
+    fn timing_end_to_end_mouse_finger_pen_right_button_across_surfaces() {
+        use ctk_runtime::router::{InputTimestamp, RouterInput};
+        use layer_ui::{
+            BubbleAction, BubbleGrab, COLOR_QUICK_MENU_ID, CommandId, ContactPhase,
+            CustomizationAction, DrawerPicker, DropSurface, Edge, EffectAction,
+            Panel, QuickMenuAction, SurfaceKind, TileAnchor, ToolbarControl,
+        };
+
+        let size = [1600u32, 1000];
+        let viewport = [size[0] as f32, size[1] as f32];
+        let mut h = PhoneRouterHarness::from_owner(false, size, super::fixture::OwnerFixture::with_storage(size, None));
+        h.owner.report_launch_presented();
+        h.settle();
+        h.owner.settle(32);
+        assert!(h.owner.runtime().query().paint_ready);
+        h.set_finger_drawing(1);
+
+        let work_area = h.owner.session().state().camera.work_area;
+        let canvas_a = [work_area[0] + work_area[2] * 0.28, work_area[1] + work_area[3] * 0.78];
+        let canvas_b = [canvas_a[0] + 36.0, canvas_a[1]];
+
+        let mouse_step = |h: &mut PhoneRouterHarness, button: ctk::MouseButton, phase: ctk::PointerPhase, pt: [f32; 2]| {
+            h.owner.clock.advance_ms(16);
+            let t = h.owner.clock.now_ns();
+            match phase {
+                ctk::PointerPhase::Down => {
+                    let _ = h.route(RouterInput::PointerMove {
+                        buttons: None, position_logical: pt, scale: 1.0, modifiers: Default::default(), time: InputTimestamp::same(t),
+                    });
+                    let _ = h.route(RouterInput::PointerButton {
+                        button, pressed: true, scale: 1.0, modifiers: Default::default(), press_grant: None, time: InputTimestamp::same(t + 1),
+                    });
+                }
+                ctk::PointerPhase::Move => {
+                    let _ = h.route(RouterInput::PointerMove {
+                        buttons: None, position_logical: pt, scale: 1.0, modifiers: Default::default(), time: InputTimestamp::same(t),
+                    });
+                }
+                ctk::PointerPhase::Up => {
+                    let _ = h.route(RouterInput::PointerButton {
+                        button, pressed: false, scale: 1.0, modifiers: Default::default(), press_grant: None, time: InputTimestamp::same(t),
+                    });
+                }
+                _ => {}
+            }
+            h.settle();
+        };
+
+        let layers_bubble = {
+            let before: Vec<u32> = h.owner.session().state().workspace.layout.bubbles.bubbles.iter().map(|b| b.id).collect();
+            let mut ws = h.owner.session().state().workspace.clone();
+            let tile = ws.layout.panel(Panel::Toolbar).unwrap().tiles().iter()
+                .find(|t| t.control == ToolbarControl::Panel { panel: Panel::Layers })
+                .map(|t| t.id)
+                .unwrap_or_else(|| {
+                    ws.layout.insert_tools(Panel::Toolbar, None, &[ToolbarControl::Panel { panel: Panel::Layers }]).unwrap();
+                    let id = ws.layout.panel(Panel::Toolbar).unwrap().tiles().last().unwrap().id;
+                    h.owner.dispatch(UiAction::RestoreWorkspace { workspace: Box::new(ws) });
+                    h.settle();
+                    id
+                });
+            let grab = BubbleGrab::Tile { panel: Panel::Toolbar, tile };
+            for phase in [ContactPhase::Down, ContactPhase::Move, ContactPhase::Up] {
+                h.owner.dispatch(UiAction::Bubble {
+                    action: BubbleAction::Drag {
+                        grab, phase, position: [760.0, 320.0], viewport, velocity: None, drop_under: DropSurface::Canvas,
+                    },
+                });
+            }
+            h.settle();
+            h.owner.session().state().workspace.layout.bubbles.bubbles.iter()
+                .map(|b| b.id)
+                .find(|id| !before.contains(id))
+                .expect("layers bubble")
+        };
+
+        let color_tile = h.owner.session().state().workspace.layout.panel(Panel::Toolbar).unwrap().tiles().iter()
+            .find(|t| t.control == ToolbarControl::Color)
+            .map(|t| t.id)
+            .expect("toolbar color tile");
+
+        #[derive(Clone, Copy, Debug)]
+        enum Target { QuickMenu, Drawer, BubbleCard, ZenPeek }
+        #[derive(Clone, Copy, Debug)]
+        enum Src { Mouse, Finger, Pen, Right }
+
+        let open_target = |h: &mut PhoneRouterHarness, target: Target| -> layer_ui::SurfaceId {
+            match target {
+                Target::QuickMenu => {
+                    h.owner.dispatch(UiAction::QuickMenu {
+                        action: QuickMenuAction::Open { menu: COLOR_QUICK_MENU_ID, tab: None, origin: Some([720.0, 420.0]) },
+                    });
+                    h.settle();
+                    h.owner.session().open_surfaces().iter()
+                        .find(|s| s.kind == SurfaceKind::QuickMenu { menu: COLOR_QUICK_MENU_ID })
+                        .expect("Color quick menu").id()
+                }
+                Target::Drawer => {
+                    h.owner.dispatch(UiAction::Customize {
+                        action: CustomizationAction::ToggleToolDrawer { anchor: TileAnchor { panel: Panel::Toolbar, tile: color_tile } },
+                    });
+                    h.settle();
+                    h.owner.session().open_surfaces().iter()
+                        .find(|s| matches!(s.kind, SurfaceKind::Drawer { .. }))
+                        .expect("Color toolbar drawer").id()
+                }
+                Target::BubbleCard => {
+                    h.owner.dispatch(UiAction::Bubble { action: BubbleAction::Tap { id: layers_bubble, position: [0.0, 0.0] } });
+                    h.settle();
+                    h.owner.session().open_surfaces().iter()
+                        .find(|s| matches!(s.kind, SurfaceKind::BubblePart { bubble, part: layer_ui::BubbleSurfacePart::Card } if bubble == layers_bubble))
+                        .expect("Layers bubble card").id()
+                }
+                Target::ZenPeek => {
+                    if !h.owner.session().state().workspace.zen_mode {
+                        h.owner.dispatch(UiAction::Invoke { command: CommandId::ZenMode });
+                        h.settle();
+                    }
+                    let t = h.owner.clock.now_ns();
+                    let _ = h.owner.app_mut().rt.session.input(layer_ui::UiInput::Pointer {
+                        id: 41, phase: ContactPhase::Down, kind: layer_ui::PointerKind::Touch,
+                        button: layer_ui::PointerButton::Primary, position: [4.0, 500.0], time_ns: t,
+                    }).unwrap();
+                    let _ = h.owner.app_mut().rt.session.input(layer_ui::UiInput::Pointer {
+                        id: 41, phase: ContactPhase::Move, kind: layer_ui::PointerKind::Touch,
+                        button: layer_ui::PointerButton::Primary, position: [90.0, 500.0], time_ns: t + 10_000_000,
+                    }).unwrap();
+                    let reply = h.owner.app_mut().rt.session.input(layer_ui::UiInput::Pointer {
+                        id: 41, phase: ContactPhase::Up, kind: layer_ui::PointerKind::Touch,
+                        button: layer_ui::PointerButton::Primary, position: [90.0, 500.0], time_ns: t + 20_000_000,
+                    }).unwrap();
+                    h.owner.app_mut().rt.publish_snapshot(reply.change, SnapshotSource::Action);
+                    h.settle();
+                    h.owner.session().open_surfaces().iter()
+                        .find(|s| s.kind == SurfaceKind::ZenPeek { edge: Edge::Left })
+                        .expect("Zen peek").id()
+                }
+            }
+        };
+
+        let cleanup_target = |h: &mut PhoneRouterHarness, target: Target, id: layer_ui::SurfaceId| {
+            if h.owner.session().open_surfaces().iter().any(|s| s.id() == id) {
+                h.owner.dispatch(UiAction::CloseSurfaces { ids: vec![id] });
+                h.settle();
+            }
+            if matches!(target, Target::ZenPeek) && h.owner.session().state().workspace.zen_mode {
+                h.owner.dispatch(UiAction::Invoke { command: CommandId::ZenMode });
+                h.settle();
+            }
+        };
+
+        for target in [Target::QuickMenu, Target::Drawer, Target::BubbleCard, Target::ZenPeek] {
+            for src in [Src::Mouse, Src::Finger, Src::Pen, Src::Right] {
+                let id = open_target(&mut h, target);
+                let has = |h: &PhoneRouterHarness| h.owner.session().open_surfaces().iter().any(|s| s.id() == id);
+                let strokes0 = h.owner.session().engine().metrics().committed_strokes;
+                let (open_down, open_move, open_up, paints) = match (target, src) {
+                    (Target::QuickMenu, Src::Mouse) => (false, false, false, false),
+                    (Target::QuickMenu, Src::Finger) => (true, true, false, false),
+                    (Target::QuickMenu, Src::Pen) => (false, false, false, true),
+                    (Target::QuickMenu, Src::Right) => (false, false, false, false),
+                    (Target::Drawer, Src::Mouse) => (false, false, false, false),
+                    (Target::Drawer, Src::Finger) => (true, true, false, false),
+                    (Target::Drawer, Src::Pen) => (true, true, false, true),
+                    (Target::Drawer, Src::Right) => (false, false, false, false),
+                    (Target::BubbleCard | Target::ZenPeek, Src::Mouse) => (false, false, false, true),
+                    (Target::BubbleCard | Target::ZenPeek, Src::Finger) => (false, false, false, true),
+                    (Target::BubbleCard | Target::ZenPeek, Src::Pen) => (false, false, false, true),
+                    (Target::BubbleCard | Target::ZenPeek, Src::Right) => (false, false, false, false),
+                };
+
+                match src {
+                    Src::Mouse => {
+                        mouse_step(&mut h, ctk::MouseButton::Primary, ctk::PointerPhase::Down, canvas_a);
+                        assert_eq!(has(&h), open_down, "{target:?} {src:?} after Down");
+                        mouse_step(&mut h, ctk::MouseButton::Primary, ctk::PointerPhase::Move, canvas_b);
+                        assert_eq!(has(&h), open_move, "{target:?} {src:?} after Move");
+                        mouse_step(&mut h, ctk::MouseButton::Primary, ctk::PointerPhase::Up, canvas_b);
+                        h.owner.settle(32);
+                        h.settle();
+                        assert_eq!(has(&h), open_up, "{target:?} {src:?} after Up");
+                    }
+                    Src::Right => {
+                        mouse_step(&mut h, ctk::MouseButton::Secondary, ctk::PointerPhase::Down, canvas_a);
+                        assert_eq!(has(&h), open_down, "{target:?} {src:?} after Down");
+                        mouse_step(&mut h, ctk::MouseButton::Secondary, ctk::PointerPhase::Move, canvas_b);
+                        assert_eq!(has(&h), open_move, "{target:?} {src:?} after Move");
+                        mouse_step(&mut h, ctk::MouseButton::Secondary, ctk::PointerPhase::Up, canvas_b);
+                        h.owner.settle(32);
+                        h.settle();
+                        assert_eq!(has(&h), open_up, "{target:?} {src:?} after Up");
+                    }
+                    Src::Finger => {
+                        let _ = h.send_touch(&[(1, ctk::PointerPhase::Down, canvas_a)]);
+                        assert_eq!(has(&h), open_down, "{target:?} {src:?} after Down");
+                        let _ = h.send_touch(&[(1, ctk::PointerPhase::Move, canvas_b)]);
+                        assert_eq!(has(&h), open_move, "{target:?} {src:?} after Move");
+                        let _ = h.send_touch(&[(1, ctk::PointerPhase::Up, canvas_b)]);
+                        h.owner.settle(32);
+                        h.settle();
+                        assert_eq!(has(&h), open_up, "{target:?} {src:?} after Up");
+                    }
+                    Src::Pen => {
+                        let _ = h.send_pen(PenPhase::Down, canvas_a, 0.6);
+                        assert_eq!(has(&h), open_down, "{target:?} {src:?} after Down");
+                        let _ = h.send_pen(PenPhase::Move, canvas_b, 0.6);
+                        assert_eq!(has(&h), open_move, "{target:?} {src:?} after Move");
+                        let _ = h.send_pen(PenPhase::Up, canvas_b, 0.0);
+                        h.owner.settle(32);
+                        h.settle();
+                        assert_eq!(has(&h), open_up, "{target:?} {src:?} after Up");
+                    }
+                }
+                let committed = h.owner.session().engine().metrics().committed_strokes > strokes0;
+                assert_eq!(committed, paints, "{target:?} {src:?} stroke committed");
+                cleanup_target(&mut h, target, id);
+            }
+        }
+
+        let drawer_cancel = open_target(&mut h, Target::Drawer);
+        let _ = h.send_pen(PenPhase::Down, canvas_a, 0.6);
+        assert!(h.owner.session().open_surfaces().iter().any(|s| s.id() == drawer_cancel), "Drawer stays open on Pen Down");
+        let _ = h.send_pen(PenPhase::Cancel, canvas_a, 0.0);
+        assert!(h.owner.session().open_surfaces().iter().any(|s| s.id() == drawer_cancel), "Drawer stays open on Pen Cancel");
+        cleanup_target(&mut h, Target::Drawer, drawer_cancel);
+
+        let mut ws = h.owner.session().state().workspace.clone();
+        ws.layout = layer_ui::WorkspacePreset::Painter.layout(h.owner.session().state().platform);
+        h.owner.dispatch(UiAction::RestoreWorkspace { workspace: Box::new(ws) });
+        h.settle();
+        h.owner.dispatch(UiAction::Effect { action: EffectAction::TryFilter { effect: "gaussian_blur".into() } });
+        h.settle();
+        let adj_id = h.owner.session().state().workspace.layout.header.entries()
+            .find(|e| matches!(e.item, layer_ui::HeaderItem::Tool { control: ToolbarControl::Panel { panel: Panel::Adjustments } }))
+            .map(|e| e.id)
+            .expect("Painter Adjustments header button");
+        let open_filters = |h: &mut PhoneRouterHarness| -> layer_ui::SurfaceId {
+            h.owner.dispatch(UiAction::Customize { action: CustomizationAction::ToggleHeaderDrawer { id: adj_id } });
+            h.settle();
+            h.owner.session().open_surfaces().iter()
+                .find(|s| matches!(s.kind, SurfaceKind::Drawer { picker: Some(DrawerPicker::Filters), .. }))
+                .expect("Filters drawer during trial").id()
+        };
+
+        let f_pen = open_filters(&mut h);
+        let drawer_rect = h.query(layer_ui_app::TargetQuery::Drawer).expect("Filters drawer rect");
+        let wa2 = h.owner.session().state().camera.work_area;
+        let canvas_f = [
+            [wa2[0] + wa2[2] * 0.5, wa2[1] + wa2[3] * 0.45],
+            [wa2[0] + wa2[2] * 0.85, wa2[1] + wa2[3] * 0.45],
+            [wa2[0] + wa2[2] * 0.15, wa2[1] + wa2[3] * 0.45],
+        ]
+        .into_iter()
+        .find(|&p| !drawer_rect.contains(p))
+        .expect("bare canvas point outside Filters drawer");
+        let _ = h.send_pen(PenPhase::Down, canvas_f, 0.6);
+        assert!(h.owner.session().open_surfaces().iter().any(|s| s.id() == f_pen), "Filters drawer stays open at Pen Down during trial");
+        let _ = h.send_pen(PenPhase::Up, canvas_f, 0.0);
+        assert!(
+            h.owner.session().open_surfaces().iter().all(|s| s.id() != f_pen),
+            "Filters drawer closes at Pen Up during trial (canvas_f={canvas_f:?}, drawer={drawer_rect:?}, dismissal={:?})",
+            h.shared.ui.presented_hits().regions.canvas_plan(),
+        );
+
+        let f_mouse = open_filters(&mut h);
+        mouse_step(&mut h, ctk::MouseButton::Primary, ctk::PointerPhase::Down, canvas_f);
+        assert!(h.owner.session().open_surfaces().iter().all(|s| s.id() != f_mouse), "Filters drawer closes at Mouse Down during trial");
+        mouse_step(&mut h, ctk::MouseButton::Primary, ctk::PointerPhase::Up, canvas_f);
+
+        let f_pinch = open_filters(&mut h);
+        let p1 = canvas_f;
+        let p2 = [canvas_f[0] + 120.0, canvas_f[1]];
+        let _ = h.send_touch(&[(21, ctk::PointerPhase::Down, p1)]);
+        let _ = h.send_touch(&[(22, ctk::PointerPhase::Down, p2)]);
+        let _ = h.send_touch(&[(21, ctk::PointerPhase::Move, [p1[0] - 40.0, p1[1]]), (22, ctk::PointerPhase::Move, [p2[0] + 40.0, p2[1]])]);
+        let _ = h.send_touch(&[(21, ctk::PointerPhase::Up, [p1[0] - 40.0, p1[1]]), (22, ctk::PointerPhase::Up, [p2[0] + 40.0, p2[1]])]);
+        assert!(h.owner.session().open_surfaces().iter().any(|s| s.id() == f_pinch), "Pinch keeps Filters drawer open during trial");
+        let _ = h.send_touch(&[(23, ctk::PointerPhase::Down, canvas_f)]);
+        assert!(h.owner.session().open_surfaces().iter().any(|s| s.id() == f_pinch), "Finger Down keeps Filters drawer open during trial");
+        let _ = h.send_touch(&[(23, ctk::PointerPhase::Up, canvas_f)]);
+        assert!(h.owner.session().open_surfaces().iter().all(|s| s.id() != f_pinch), "Finger Up closes Filters drawer during trial");
+        assert!(h.owner.session().has_filter_trial());
+    }
+
+    #[test]
+    fn timing_quick_menu_with_child_closes_both_at_pen_down() {
+        use ctk_runtime::router::{InputTimestamp, RouterInput};
+        use layer_ui::{Panel, QuickMenuAction, STARTER_QUICK_MENU_ID, SurfaceKind, ToolbarControl};
+        use layer_ui_app::TargetQuery;
+
+        let size = [1600u32, 1000];
+        let mut h = PhoneRouterHarness::from_owner(false, size, super::fixture::OwnerFixture::with_storage(size, None));
+        h.owner.report_launch_presented();
+        h.settle();
+        h.owner.settle(32);
+        let wa = h.owner.session().state().camera.work_area;
+        let canvas_a = [wa[0] + wa[2] * 0.28, wa[1] + wa[3] * 0.78];
+        let canvas_b = [canvas_a[0] + 36.0, canvas_a[1]];
+
+        h.owner.dispatch(UiAction::QuickMenu {
+            action: QuickMenuAction::Open { menu: STARTER_QUICK_MENU_ID, tab: None, origin: Some([wa[0] + wa[2] * 0.45, wa[1] + wa[3] * 0.4]) },
+        });
+        h.settle();
+        let essentials = h.owner.session().open_surfaces().iter()
+            .find(|s| s.kind == SurfaceKind::QuickMenu { menu: STARTER_QUICK_MENU_ID })
+            .expect("Essentials quick menu").id();
+        let layers_tile = h.owner.session().state().workspace.layout.panel(Panel::QuickMenuToolbar(1)).unwrap().tiles().iter()
+            .find(|t| t.control == ToolbarControl::Panel { panel: Panel::Layers })
+            .map(|t| t.id)
+            .expect("Essentials Layers button");
+        let essentials_rect = h.query(TargetQuery::Drawer).expect("Essentials rect");
+        let mut pts = Vec::new();
+        let mut y = essentials_rect.y + 8.0;
+        while y < essentials_rect.y + essentials_rect.height {
+            let mut x = essentials_rect.x + 8.0;
+            while x < essentials_rect.x + essentials_rect.width {
+                pts.push([x, y]);
+                x += 12.0;
+            }
+            y += 12.0;
+        }
+        let (ptx, prx) = mpsc::channel();
+        h.ui_tx.send(UiMsg::App(CapyUiEvent::QueryHits(pts.clone(), ptx), Delivery::Inline)).unwrap();
+        let hits = prx.recv_timeout(std::time::Duration::from_secs(5)).expect("query hits");
+        let needle = format!("tile_id: {layers_tile}");
+        let layers_btn = pts.into_iter().zip(hits)
+            .find_map(|(p, hit)| hit.is_some_and(|s| s.contains(&needle)).then_some(p))
+            .expect("Essentials Layers tile");
+        h.owner.clock.advance_ms(16);
+        let t = h.owner.clock.now_ns();
+        let _ = h.route(RouterInput::PointerMove { buttons: None, position_logical: layers_btn, scale: 1.0, modifiers: Default::default(), time: InputTimestamp::same(t) });
+        let _ = h.route(RouterInput::PointerButton { button: ctk::MouseButton::Primary, pressed: true, scale: 1.0, modifiers: Default::default(), press_grant: None, time: InputTimestamp::same(t + 1) });
+        let _ = h.route(RouterInput::PointerButton { button: ctk::MouseButton::Primary, pressed: false, scale: 1.0, modifiers: Default::default(), press_grant: None, time: InputTimestamp::same(t + 2) });
+        h.settle();
+        let child_layers = h.owner.session().open_surfaces().iter()
+            .find(|s| matches!(s.kind, SurfaceKind::Drawer { panel: Some(Panel::Layers), .. }) && s.parent() == Some(essentials))
+            .expect("child Layers drawer").id();
+        let strokes_child = h.owner.session().engine().metrics().committed_strokes;
+        let _ = h.send_pen(PenPhase::Down, canvas_a, 0.6);
+        assert!(
+            h.owner.session().open_surfaces().iter().all(|s| s.id() != essentials && s.id() != child_layers),
+            "pen Down closes Essentials quick menu together with its child Layers drawer: open={:?}",
+            h.owner.session().open_surfaces(),
+        );
+        let _ = h.send_pen(PenPhase::Move, canvas_b, 0.6);
+        let _ = h.send_pen(PenPhase::Up, canvas_b, 0.0);
+        h.owner.settle(32);
+        h.settle();
+        assert!(h.owner.session().engine().metrics().committed_strokes > strokes_child, "pen stroke paints when closing quick menu + child");
+    }
+
+    #[test]
+    fn timing_opacity_popup_over_quick_menu_keeps_quick_menu_open() {
+        use ctk_runtime::router::{InputTimestamp, RouterInput};
+        use layer_ui::{LAYERS_QUICK_MENU_ID, QuickMenuAction, SurfaceKind};
+        use layer_ui_app::TargetQuery;
+
+        let size = [1600u32, 1000];
+        let mut h = PhoneRouterHarness::from_owner(false, size, super::fixture::OwnerFixture::with_storage(size, None));
+        h.owner.report_launch_presented();
+        h.settle();
+        h.owner.settle(32);
+        let wa = h.owner.session().state().camera.work_area;
+        let canvas_a = [wa[0] + wa[2] * 0.28, wa[1] + wa[3] * 0.78];
+
+        h.owner.dispatch(UiAction::QuickMenu {
+            action: QuickMenuAction::Open { menu: LAYERS_QUICK_MENU_ID, tab: None, origin: Some([wa[0] + wa[2] * 0.55, wa[1] + wa[3] * 0.42]) },
+        });
+        h.settle();
+        let layers_qm = h.owner.session().open_surfaces().iter()
+            .find(|s| s.kind == SurfaceKind::QuickMenu { menu: LAYERS_QUICK_MENU_ID })
+            .expect("Layers quick menu").id();
+        let layer_id = h.owner.session().state().layers[0].id;
+        let qm_rect = h.query(TargetQuery::Drawer).expect("Layers quick menu rect");
+        let mut row_pts = Vec::new();
+        let mut ry = qm_rect.y + 40.0;
+        while ry < qm_rect.max_y() - 8.0 {
+            row_pts.push([qm_rect.x + qm_rect.width * 0.5, ry]);
+            ry += 12.0;
+        }
+        let (rtx, rrx) = mpsc::channel();
+        h.ui_tx.send(UiMsg::App(CapyUiEvent::QueryHits(row_pts.clone(), rtx), Delivery::Inline)).unwrap();
+        let rhits = rrx.recv_timeout(std::time::Duration::from_secs(5)).expect("layer row probe");
+        let row_pt = row_pts.into_iter().zip(rhits)
+            .find_map(|(p, hit)| hit.is_some_and(|s| s.contains("LayerRow")).then_some(p))
+            .expect("layer row in Layers quick menu");
+        let a = [row_pt[0] - 18.0, row_pt[1]];
+        let b = [row_pt[0] + 18.0, row_pt[1]];
+        h.send_touch(&[(10, ctk::PointerPhase::Down, a), (11, ctk::PointerPhase::Down, b)]);
+        h.send_touch(&[(10, ctk::PointerPhase::Up, a), (11, ctk::PointerPhase::Up, b)]);
+        assert_eq!(h.owner.session().state().layer_tools.opacity_popup, Some(layer_id));
+
+        let strokes0 = h.owner.session().engine().metrics().committed_strokes;
+        h.owner.clock.advance_ms(16);
+        let t = h.owner.clock.now_ns();
+        let _ = h.route(RouterInput::PointerMove { buttons: None, position_logical: canvas_a, scale: 1.0, modifiers: Default::default(), time: InputTimestamp::same(t) });
+        let _ = h.route(RouterInput::PointerButton { button: ctk::MouseButton::Primary, pressed: true, scale: 1.0, modifiers: Default::default(), press_grant: None, time: InputTimestamp::same(t + 1) });
+        let _ = h.route(RouterInput::PointerButton { button: ctk::MouseButton::Primary, pressed: false, scale: 1.0, modifiers: Default::default(), press_grant: None, time: InputTimestamp::same(t + 2) });
+        h.owner.settle(32);
+        h.settle();
+        assert_eq!(h.owner.session().state().layer_tools.opacity_popup, None, "click bare canvas closes opacity popup");
+        assert!(
+            h.owner.session().open_surfaces().iter().any(|s| s.id() == layers_qm),
+            "click bare canvas with opacity popup open must not close Layers quick menu underneath",
+        );
+        assert_eq!(h.owner.session().engine().metrics().committed_strokes, strokes0, "consumed popup click must not paint");
+    }
+
+    #[test]
+    fn right_drag_never_closes_quick_menu_opened_after_down() {
+        use ctk_runtime::router::{InputTimestamp, RouterInput};
+        use layer_ui::{COLOR_QUICK_MENU_ID, QuickMenuAction, SurfaceKind};
+
+        let size = [1600u32, 1000];
+        let mut h = PhoneRouterHarness::from_owner(false, size, super::fixture::OwnerFixture::with_storage(size, None));
+        h.owner.report_launch_presented();
+        h.settle();
+        h.owner.settle(32);
+
+        let start = [500.0, 500.0];
+        let moved = [620.0, 540.0];
+        h.owner.clock.advance_ms(16);
+        let t0 = h.owner.clock.now_ns();
+        let _ = h.route(RouterInput::PointerMove {
+            buttons: None, position_logical: start, scale: 1.0, modifiers: Default::default(), time: InputTimestamp::same(t0),
+        });
+        let _ = h.route(RouterInput::PointerButton {
+            button: ctk::MouseButton::Secondary, pressed: true, scale: 1.0, modifiers: Default::default(), press_grant: None, time: InputTimestamp::same(t0 + 1),
+        });
+        h.settle();
+
+        h.owner.dispatch(UiAction::QuickMenu {
+            action: QuickMenuAction::Open { menu: COLOR_QUICK_MENU_ID, tab: None, origin: Some([760.0, 460.0]) },
+        });
+        h.settle();
+        let qm_id = h.owner.session().open_surfaces().iter()
+            .find(|s| s.kind == SurfaceKind::QuickMenu { menu: COLOR_QUICK_MENU_ID })
+            .expect("Color quick menu opened while right button held").id();
+
+        h.owner.clock.advance_ms(16);
+        let t1 = h.owner.clock.now_ns();
+        let _ = h.route(RouterInput::PointerMove {
+            buttons: None, position_logical: moved, scale: 1.0, modifiers: Default::default(), time: InputTimestamp::same(t1),
+        });
+        h.settle();
+        assert!(
+            h.owner.session().open_surfaces().iter().any(|s| s.id() == qm_id),
+            "right-drag Move must not close quick menu opened after Down",
+        );
+
+        h.owner.clock.advance_ms(16);
+        let t2 = h.owner.clock.now_ns();
+        let _ = h.route(RouterInput::PointerButton {
+            button: ctk::MouseButton::Secondary, pressed: false, scale: 1.0, modifiers: Default::default(), press_grant: None, time: InputTimestamp::same(t2),
+        });
+        h.settle();
+        assert!(
+            h.owner.session().open_surfaces().iter().any(|s| s.id() == qm_id),
+            "right-drag Up after move must keep quick menu opened after Down",
+        );
+    }
+
+    #[test]
+    fn replacement_unrelated_quick_menu_keeps_original_finger_tap_dismissal() {
+        use layer_ui::{COLOR_QUICK_MENU_ID, CustomizationAction, Panel, QuickMenuAction, SurfaceKind, TileAnchor, ToolbarControl};
+
+        let size = [1600u32, 1000];
+        let mut h = PhoneRouterHarness::from_owner(false, size, super::fixture::OwnerFixture::with_storage(size, None));
+        h.owner.report_launch_presented();
+        h.settle();
+        h.owner.settle(32);
+        h.set_finger_drawing(1);
+
+        let wa = h.owner.session().state().camera.work_area;
+        let canvas_pt = [wa[0] + wa[2] * 0.28, wa[1] + wa[3] * 0.78];
+        let color_tile = h.owner.session().state().workspace.layout.panel(Panel::Toolbar).unwrap().tiles().iter()
+            .find(|t| t.control == ToolbarControl::Color)
+            .map(|t| t.id)
+            .expect("Color tile");
+
+        h.owner.dispatch(UiAction::Customize {
+            action: CustomizationAction::ToggleToolDrawer { anchor: TileAnchor { panel: Panel::Toolbar, tile: color_tile } },
+        });
+        h.settle();
+        let color_drawer = h.owner.session().open_surfaces().iter()
+            .find(|s| matches!(s.kind, SurfaceKind::Drawer { .. }))
+            .expect("Color drawer").id();
+
+        let _ = h.send_touch(&[(1, ctk::PointerPhase::Down, canvas_pt)]);
+        assert!(h.owner.session().open_surfaces().iter().any(|s| s.id() == color_drawer), "Color drawer stays open on Finger Down");
+        h.owner.dispatch(UiAction::QuickMenu {
+            action: QuickMenuAction::Open { menu: COLOR_QUICK_MENU_ID, tab: None, origin: Some([wa[0] + wa[2] * 0.55, wa[1] + wa[3] * 0.42]) },
+        });
+        h.settle();
+        let color_qm = h.owner.session().open_surfaces().iter()
+            .find(|s| s.kind == SurfaceKind::QuickMenu { menu: COLOR_QUICK_MENU_ID })
+            .expect("unrelated Color quick menu").id();
+        let _ = h.send_touch(&[(1, ctk::PointerPhase::Up, canvas_pt)]);
+        assert!(
+            h.owner.session().open_surfaces().iter().all(|s| s.id() != color_drawer),
+            "finger Up must still close original Color drawer after unrelated quick menu opened",
+        );
+        assert!(
+            h.owner.session().open_surfaces().iter().any(|s| s.id() == color_qm),
+            "finger Up must preserve unrelated quick menu opened after Down",
+        );
+    }
+
+    #[test]
+    fn replacement_explicit_brush_editor_survives_stale_library_press() {
+        use ctk_runtime::router::{InputTimestamp, RouterInput};
+        use layer_ui::{BrushLibraryAction, CommandId, DrawerPicker, SurfaceKind, ToolbarControl, WorkspacePreset};
+        use layer_ui_app::TargetQuery;
+
+        let size = [1600u32, 1000];
+        let mut h = PhoneRouterHarness::from_owner(false, size, super::fixture::OwnerFixture::with_storage(size, None));
+        h.owner.report_launch_presented();
+        h.settle();
+        h.owner.settle(32);
+
+        let mut ws = h.owner.session().state().workspace.clone();
+        ws.layout = WorkspacePreset::Painter.layout(h.owner.session().state().platform);
+        h.owner.dispatch(UiAction::RestoreWorkspace { workspace: Box::new(ws) });
+        h.settle();
+
+        let brush_btn = h.query(TargetQuery::HeaderTool(ToolbarControl::Command { command: CommandId::DrawingBrush })).expect("DrawingBrush header button");
+        let click_at = |h: &mut PhoneRouterHarness, pt: [f32; 2], settle: bool| {
+            h.owner.clock.advance_ms(16);
+            let t = h.owner.clock.now_ns();
+            let _ = h.route(RouterInput::PointerMove { buttons: None, position_logical: pt, scale: 1.0, modifiers: Default::default(), time: InputTimestamp::same(t) });
+            let _ = h.route(RouterInput::PointerButton { button: ctk::MouseButton::Primary, pressed: true, scale: 1.0, modifiers: Default::default(), press_grant: None, time: InputTimestamp::same(t + 1) });
+            let _ = h.route(RouterInput::PointerButton { button: ctk::MouseButton::Primary, pressed: false, scale: 1.0, modifiers: Default::default(), press_grant: None, time: InputTimestamp::same(t + 2) });
+            if settle { h.settle(); }
+        };
+        click_at(&mut h, [brush_btn.x + brush_btn.width * 0.5, brush_btn.y + brush_btn.height * 0.5], true);
+        let brush_drawer = h.owner.session().open_surfaces().iter()
+            .find(|s| matches!(s.kind, SurfaceKind::Drawer { picker: Some(DrawerPicker::Brush { .. }), .. }))
+            .expect("Drawing brush picker drawer").id();
+        let neutral = h.query(TargetQuery::HeaderDrag).expect("neutral header drag region");
+
+        let active = h.owner.session().state().brush.preset;
+        h.owner.app_mut().rt.session.dispatch(UiAction::BrushLibrary { action: BrushLibraryAction::OpenBrush { id: active } }).unwrap();
+        assert!(
+            h.owner.session().open_surfaces().iter().any(|s| s.id() == brush_drawer && !s.preset().closes_outside()),
+            "brush editor keeps drawer id with closes_outside == false",
+        );
+
+        click_at(&mut h, [neutral.x + neutral.width * 0.5, neutral.y + neutral.height * 0.5], true);
+        assert!(
+            h.owner.session().open_surfaces().iter().any(|s| s.id() == brush_drawer),
+            "old press from library frame must not close explicit brush editor",
+        );
+    }
+
+    #[test]
+    fn replacement_locked_column_stack_survives_stale_press() {
+        use ctk_runtime::router::{InputTimestamp, RouterInput};
+        use layer_ui::{ContactPhase, CustomizationAction, Panel, SurfaceKind};
+        use layer_ui_app::TargetQuery;
+
+        let size = [1600u32, 1000];
+        let mut h = PhoneRouterHarness::from_owner(false, size, super::fixture::OwnerFixture::with_storage(size, None));
+        h.owner.report_launch_presented();
+        h.settle();
+        h.owner.settle(32);
+
+        let layers_group = h.owner.session().state().workspace.layout.panel_group(Panel::Layers).unwrap();
+        h.owner.dispatch(UiAction::Customize { action: CustomizationAction::SetColumnCollapsed { group: layers_group, collapsed: true } });
+        h.settle();
+        let col = h.owner.session().state().workspace.layout.collapsed_column_for_group(layers_group).unwrap();
+        h.owner.dispatch(UiAction::Customize { action: CustomizationAction::SetColumnDrawers { column: col, drawers: false } });
+        h.owner.dispatch(UiAction::Customize { action: CustomizationAction::SetColumnAutoHide { column: col, auto_hide: true } });
+        h.owner.dispatch(UiAction::Customize { action: CustomizationAction::ToggleColumnDrawer { group: layers_group, panel: Panel::Layers } });
+        h.settle();
+        let stack_id = h.owner.session().open_surfaces().iter()
+            .find(|s| matches!(s.kind, SurfaceKind::ColumnStack { open_column, .. } if open_column == col))
+            .expect("auto-hide column stack").id();
+        let neutral = h.query(TargetQuery::HeaderDrag).expect("neutral header drag region");
+
+        let div_id = h.owner.session().layout([1600.0, 1000.0]).dividers.first().map(|d| d.id).expect("workspace divider");
+        h.owner.app_mut().rt.session.dispatch(UiAction::DragDivider {
+            id: div_id, phase: ContactPhase::Down, position: [800.0, 500.0], viewport: [1600.0, 1000.0],
+        }).unwrap();
+        assert!(
+            h.owner.session().open_surfaces().iter().any(|s| s.id() == stack_id && !s.preset().closes_outside()),
+            "divider drag locks column stack",
+        );
+
+        h.owner.clock.advance_ms(16);
+        let t = h.owner.clock.now_ns();
+        let pt = [neutral.x + neutral.width * 0.5, neutral.y + neutral.height * 0.5];
+        let _ = h.route(RouterInput::PointerMove { buttons: None, position_logical: pt, scale: 1.0, modifiers: Default::default(), time: InputTimestamp::same(t) });
+        let _ = h.route(RouterInput::PointerButton { button: ctk::MouseButton::Primary, pressed: true, scale: 1.0, modifiers: Default::default(), press_grant: None, time: InputTimestamp::same(t + 1) });
+        let _ = h.route(RouterInput::PointerButton { button: ctk::MouseButton::Primary, pressed: false, scale: 1.0, modifiers: Default::default(), press_grant: None, time: InputTimestamp::same(t + 2) });
+        h.settle();
+        assert!(
+            h.owner.session().open_surfaces().iter().any(|s| s.id() == stack_id),
+            "press before divider drag must not close locked column stack",
+        );
+    }
+
+    #[test]
+    fn replacement_shortcut_and_phone_drawer_only_close_pressed_ids() {
+        use layer_ui::{COLOR_QUICK_MENU_ID, LAYERS_QUICK_MENU_ID, Panel, QuickMenuAction, SurfaceKind};
+
+        let size = [1600u32, 1000];
+        let mut h = PhoneRouterHarness::from_owner(false, size, super::fixture::OwnerFixture::with_storage(size, None));
+        h.owner.report_launch_presented();
+        h.settle();
+        h.owner.settle(32);
+        h.set_finger_drawing(1);
+
+        let wa = h.owner.session().state().camera.work_area;
+        let canvas_pt = [wa[0] + wa[2] * 0.28, wa[1] + wa[3] * 0.78];
+        h.owner.dispatch(UiAction::QuickMenu {
+            action: QuickMenuAction::Open { menu: COLOR_QUICK_MENU_ID, tab: None, origin: Some([wa[0] + wa[2] * 0.55, wa[1] + wa[3] * 0.42]) },
+        });
+        h.settle();
+        let _ = h.send_touch(&[(4, ctk::PointerPhase::Down, canvas_pt)]);
+        h.owner.dispatch(UiAction::QuickMenu {
+            action: QuickMenuAction::Open { menu: LAYERS_QUICK_MENU_ID, tab: None, origin: Some([wa[0] + wa[2] * 0.55, wa[1] + wa[3] * 0.42]) },
+        });
+        h.settle();
+        let layers_qm = h.owner.session().open_surfaces().iter()
+            .find(|s| s.kind == SurfaceKind::QuickMenu { menu: LAYERS_QUICK_MENU_ID })
+            .expect("replacement Layers quick menu").id();
+        let _ = h.send_touch(&[(4, ctk::PointerPhase::Up, canvas_pt)]);
+        assert!(
+            h.owner.session().open_surfaces().iter().any(|s| s.id() == layers_qm),
+            "finger Up for Color quick menu must not close replacement Layers quick menu",
+        );
+
+        let mut ph = PhoneRouterHarness::new(false, [390, 844]);
+        ph.set_finger_drawing(1);
+        let _ = ph.open_panel(Panel::Color);
+        let _ = ph.send_touch(&[(5, ctk::PointerPhase::Down, [195.0, 180.0])]);
+        let _ = ph.open_panel(Panel::Layers);
+        let phone_layers = ph.owner.session().open_surfaces().iter()
+            .find(|s| matches!(s.kind, SurfaceKind::Drawer { panel: Some(Panel::Layers), .. }))
+            .expect("replacement phone Layers drawer").id();
+        let _ = ph.send_touch(&[(5, ctk::PointerPhase::Up, [195.0, 180.0])]);
+        assert!(
+            ph.owner.session().open_surfaces().iter().any(|s| s.id() == phone_layers),
+            "finger Up for phone Color drawer must not close replacement phone Layers drawer",
         );
     }
 
@@ -19902,6 +21279,7 @@ mod tests {
                     time: t,
                     cancel_reason: layer_ui::TouchCancelReason::Rollback,
                     navigation_only: false,
+                    dismiss_surfaces: Arc::from([]),
                 }]));
                 owner.turn();
             };
@@ -19989,6 +21367,7 @@ mod tests {
                 time: InputTimestamp::same(gallery_owner.clock.now_ns()),
                 cancel_reason: layer_ui::TouchCancelReason::Rollback,
                 navigation_only: false,
+                dismiss_surfaces: Arc::from([]),
             }]));
             gallery_owner.turn();
         }
@@ -20177,6 +21556,7 @@ mod tests {
                         button: PointerButton::Primary,
                         position_physical: pos,
                         time: InputTimestamp::same(h.owner.clock.now_ns()),
+                        dismiss_surfaces: Arc::default(),
                     });
                     h.owner.turn();
                 }
@@ -20272,7 +21652,7 @@ mod tests {
                 h.present_next();
                 assert_eq!(h.owner.session().state().layer_tools.tool, layer_ui::LayerCanvasTool::Move);
                 assert!(h.shared.ui.presented_hits().regions.edge_candidate().is_some());
-                assert!(h.shared.ui.presented_hits().regions.content_dismissal().is_none());
+                assert!(h.shared.ui.presented_hits().regions.canvas_plan().is_none());
                 sheet.y
             } else {
                 h.owner.dispatch(UiAction::Invoke { command: CommandId::Move });
@@ -20509,7 +21889,7 @@ mod tests {
                     Some(layer_id),
                     "web={web_batch}: two-finger tap opened Layers opacity popup",
                 );
-                assert!(h.shared.ui.presented_hits().regions.1.is_some(), "web={web_batch}: opacity popup presented as transient");
+                assert!(h.shared.ui.presented_hits().regions.popover().is_some(), "web={web_batch}: opacity popup presented as transient");
                 let slider = h.query(TargetQuery::LayerOpacitySlider).expect("opacity popup slider");
                 let popup_pt = [slider.x + slider.width * 0.5, slider.y + slider.height * 0.5];
                 let touches0 = h.content_touches;
@@ -21043,7 +22423,7 @@ mod tests {
                         h.send_touch(&[(0, ctk::PointerPhase::Down, a), (1, ctk::PointerPhase::Down, b)]);
                         h.send_touch(&[(0, ctk::PointerPhase::Up, a), (1, ctk::PointerPhase::Up, b)]);
                         assert_eq!(h.owner.session().state().layer_tools.opacity_popup, Some(layer_id));
-                        assert!(h.shared.ui.presented_hits().regions.1.is_some(), "transient popover must be presented");
+                        assert!(h.shared.ui.presented_hits().regions.popover().is_some(), "transient popover must be presented");
                     }
                 }
             }
@@ -21273,7 +22653,7 @@ mod tests {
             owner.settle(64);
             let touch = |phase, x: f32, t| OwnerMsg::Touch(vec![crate::owner_state::CanvasTouch {
                 id: 1, phase, position_physical: [x, 400.], time: InputTimestamp { event_ns: t, receipt_ns: t }, route: ContactRoute::Direct,
-                cancel_reason: layer_ui::TouchCancelReason::Rollback, navigation_only: false,
+                cancel_reason: layer_ui::TouchCancelReason::Rollback, navigation_only: false, dismiss_surfaces: Arc::from([]),
             }]);
             let hold_ms = u64::from(owner.session().touch_policy().hold_ms);
             owner.send(touch(ContactPhase::Down, 600., owner.clock.now_ns()));
@@ -21308,7 +22688,7 @@ mod tests {
             let t = owner.clock.now_ns();
             owner.send(OwnerMsg::Touch(vec![crate::owner_state::CanvasTouch {
                 id, phase, position_physical, time: InputTimestamp { event_ns: t, receipt_ns: t }, route: ContactRoute::Direct,
-                cancel_reason: layer_ui::TouchCancelReason::Rollback, navigation_only: false,
+                cancel_reason: layer_ui::TouchCancelReason::Rollback, navigation_only: false, dismiss_surfaces: Arc::from([]),
             }]));
         };
         let glass = |owner: &super::fixture::OwnerFixture| owner.session().engine().backend().picker.map_or(0., |glass| glass.radius);
@@ -21381,6 +22761,7 @@ mod tests {
                 route: ContactRoute::Direct,
                 cancel_reason: layer_ui::TouchCancelReason::Rollback,
                 navigation_only: false,
+                dismiss_surfaces: Arc::from([]),
             }]));
         };
         let check_cleared = |owner: &mut super::fixture::OwnerFixture, label: &str| {
@@ -21580,11 +22961,11 @@ mod tests {
             let mut forwarded = 0;
             for act in actions {
                 match act {
-                    RouterAction::ContentContact { batch, .. } => {
+                    RouterAction::ContentContact { batch, dismiss_surfaces, .. } => {
                         forwarded += 1;
-                        owner.send(OwnerMsg::Contact { batch, info: Arc::clone(pen_info) });
+                        owner.send(OwnerMsg::Contact { batch, info: Arc::clone(pen_info), dismiss_surfaces });
                     }
-                    RouterAction::ContentPointer { id, phase, button, position_physical, time } => {
+                    RouterAction::ContentPointer { id, phase, button, position_physical, time, dismiss_surfaces } => {
                         forwarded += 1;
                         owner.send(OwnerMsg::Pointer {
                             id,
@@ -21602,6 +22983,7 @@ mod tests {
                             },
                             position_physical,
                             time,
+                            dismiss_surfaces,
                         });
                     }
                     RouterAction::ContentEndHeldPens => {
@@ -21852,6 +23234,7 @@ mod tests {
                             ctk_runtime::router::TouchCancelReason::Turn => layer_ui::TouchCancelReason::Turn,
                         },
                         navigation_only: t.navigation_only,
+                        dismiss_surfaces: t.dismiss_surfaces,
                     }).collect()));
                 }
             }
@@ -21969,6 +23352,7 @@ mod tests {
             time: InputTimestamp::same(keep_view_t),
             cancel_reason: layer_ui::TouchCancelReason::Rollback,
             navigation_only: false,
+            dismiss_surfaces: Arc::from([]),
         }]));
         owner.send(OwnerMsg::Touch(vec![crate::owner_state::CanvasTouch {
             route: ctk_runtime::router::ContactRoute::Direct,
@@ -21978,6 +23362,7 @@ mod tests {
             time: InputTimestamp::same(next_t()),
             cancel_reason: layer_ui::TouchCancelReason::Rollback,
             navigation_only: false,
+            dismiss_surfaces: Arc::from([]),
         }]));
         owner.turn();
         owner.send(OwnerMsg::Touch(vec![crate::owner_state::CanvasTouch {
@@ -21988,6 +23373,7 @@ mod tests {
             time: InputTimestamp::same(next_t()),
             cancel_reason: layer_ui::TouchCancelReason::KeepView,
             navigation_only: false,
+            dismiss_surfaces: Arc::from([]),
         }]));
         owner.settle(32);
         assert_eq!(path_count(&owner), 0, "KeepView (pen landing outside palm zone) must still roll back finger stroke");
@@ -22396,5 +23782,1775 @@ mod tests {
         assert_eq!(owner.runtime().applied_quarter_turns, 1, "refused geometry moves nothing");
         assert_eq!(owner.runtime().applied_geometry.geometry_epoch, 3);
         assert_eq!(owner.state().camera, locked_cam);
+    }
+
+    #[test]
+    fn high_byte_surface_id_closes_through_router_and_app() {
+        use ctk_runtime::router::{InputRouter, InputTimestamp, RouterInput};
+        use ctk_runtime::state::{CompSender, RuntimeCore, ShellUiMsg, ShellUiSender};
+        use layer_ui_app::TargetQuery;
+
+        let size = [1600u32, 1000];
+        let mut h = PhoneRouterHarness::from_owner(false, size, super::fixture::OwnerFixture::with_storage(size, None));
+        h.owner.report_launch_presented();
+        h.settle();
+        h.owner.settle(32);
+
+        let zoom_rect = h.query(TargetQuery::CanvasViewInfo).expect("zoom readout");
+        let zoom_pt = [zoom_rect.x + zoom_rect.width * 0.5, zoom_rect.y + zoom_rect.height * 0.5];
+        let wa = h.owner.session().state().camera.work_area;
+        let outside = [wa[0] + wa[2] * 0.25, wa[1] + wa[3] * 0.35];
+
+        let mut high_popover = None;
+        for _ in 0..8 {
+            h.mouse_click(ctk::MouseButton::Primary, zoom_pt);
+            let pop = h.shared.ui.presented_hits().regions.popover().expect("zoom popover open");
+            if pop.id.value >> 56 != 0 {
+                high_popover = Some(pop.id);
+                break;
+            }
+            h.mouse_click(ctk::MouseButton::Primary, outside);
+            assert!(h.shared.ui.presented_hits().regions.popover().is_none());
+        }
+        let high_id = high_popover.expect("real popover generation with non-zero high byte");
+        assert_ne!(high_id.value >> 56, 0);
+        h.mouse_click(ctk::MouseButton::Primary, outside);
+        assert!(h.shared.ui.presented_hits().regions.popover().is_none(), "outside click closed high-byte popover {high_id:?}");
+
+        let high_session = ctk_scene::SurfaceId::session(0xFE12_3456_789A_BCDE);
+        let shared = Arc::new(RuntimeCore::default());
+        let regions = ctk_scene::HitRegionBuilder::new(ctk_scene::CornerCurve::SQUIRCLE)
+            .build()
+            .with_surfaces(Arc::from([ctk_scene::SurfaceEntry::new(high_session, ctk_scene::SurfacePreset::BlocksMouseAndFinger)]), 8.0);
+        shared.ui.set_hit_regions(regions);
+        let (ui_tx, ui_rx) = mpsc::channel();
+        struct NoopWaker;
+        impl ctk_runtime::platform::LoopWaker for NoopWaker { fn wake(&self) {} fn wait_until(&self, _: Option<u64>) {} }
+        let mut router = InputRouter::new(Arc::clone(&shared), CompSender::new(mpsc::channel().0, Arc::new(NoopWaker)), ShellUiSender::from_channel(ui_tx));
+        router.handle(RouterInput::PointerEnter { position_logical: outside, scale: 1.0, modifiers: Default::default(), time: InputTimestamp::same(10) }, |_| {});
+        router.handle(RouterInput::PointerButton { button: ctk::MouseButton::Primary, pressed: true, scale: 1.0, modifiers: Default::default(), press_grant: None, time: InputTimestamp::same(11) }, |_| {});
+        let dismissed = ui_rx.try_iter().find_map(|m| match m { ShellUiMsg::SurfacesDismissed { ids, .. } => Some(ids), _ => None }).expect("router dismissal");
+        assert_eq!(dismissed.as_ref(), &[high_session]);
+        let mut host = layer_ui_app::WorkspaceHost::new();
+        let mut snap = (**h.owner.runtime().shared.model.snapshot.load().as_ref().as_ref().expect("snapshot")).clone();
+        snap.open_surfaces = Arc::from([layer_ui::OpenSurface {
+            entry: ctk_scene::SurfaceEntry::new(high_session, ctk_scene::SurfacePreset::BlocksMouseAndFinger),
+            kind: layer_ui::SurfaceKind::PhoneMenu,
+        }]);
+        host.update_snapshot(Arc::new(snap), 11);
+        let actions: Vec<_> = host.dismiss_surfaces(&dismissed, 12).ops.into_iter().filter_map(|op| match op {
+            layer_ui_app::AppOutputOp::Action(layer_ui_app::SessionCommand::Ui { action, .. }) => Some(action),
+            _ => None,
+        }).collect();
+        assert_eq!(actions, vec![UiAction::CloseSurfaces { ids: vec![high_session] }]);
+        let encoded = serde_json::to_string(&actions[0]).unwrap();
+        let decoded: UiAction = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(decoded, UiAction::CloseSurfaces { ids: vec![high_session] });
+    }
+
+    #[test]
+    fn file_menu_to_blend_trigger_closes_at_press_for_all_pointers() {
+        use ctk_runtime::router::{InputTimestamp, RouterInput};
+        use layer_ui::ApplicationMenu;
+        use layer_ui_app::TargetQuery;
+
+        let size = [1600u32, 1000];
+        let mut h = PhoneRouterHarness::from_owner(false, size, super::fixture::OwnerFixture::with_storage(size, None));
+        h.owner.report_launch_presented();
+        h.settle();
+        h.owner.settle(32);
+
+        let file_rect = h.query(TargetQuery::Menu(ApplicationMenu::File)).expect("File menu button");
+        let blend_rect = h.query(TargetQuery::LayerBlend).expect("Layers Blend dropdown trigger");
+        let file_pt = [file_rect.x + file_rect.width * 0.5, file_rect.y + file_rect.height * 0.5];
+        let blend_pt = [blend_rect.x + blend_rect.width * 0.5, blend_rect.y + blend_rect.height * 0.5];
+
+        h.mouse_click(ctk::MouseButton::Primary, blend_pt);
+        assert!(h.shared.ui.presented_hits().regions.menu().is_some(), "Blend trigger opens its own menu");
+        h.mouse_click(ctk::MouseButton::Primary, blend_pt);
+        assert!(h.shared.ui.presented_hits().regions.menu().is_none(), "second press on Blend closes it");
+
+        for pointer in ["mouse", "finger", "pen"] {
+            h.mouse_click(ctk::MouseButton::Primary, file_pt);
+            assert!(h.shared.ui.presented_hits().regions.menu().is_some(), "{pointer}: File menu open");
+            match pointer {
+                "mouse" => {
+                    h.owner.clock.advance_ms(16);
+                    let t = h.owner.clock.now_ns();
+                    let _ = h.route(RouterInput::PointerMove { buttons: None, position_logical: blend_pt, scale: 1.0, modifiers: Default::default(), time: InputTimestamp::same(t) });
+                    let _ = h.route(RouterInput::PointerButton { button: ctk::MouseButton::Primary, pressed: true, scale: 1.0, modifiers: Default::default(), press_grant: None, time: InputTimestamp::same(t + 1) });
+                    h.settle();
+                    assert!(h.shared.ui.presented_hits().regions.menu().is_none(), "mouse: Blend press closes File at Down");
+                    let _ = h.route(RouterInput::PointerButton { button: ctk::MouseButton::Primary, pressed: false, scale: 1.0, modifiers: Default::default(), press_grant: None, time: InputTimestamp::same(t + 2) });
+                    h.settle();
+                }
+                "finger" => {
+                    let _ = h.send_touch(&[(1, ctk::PointerPhase::Down, blend_pt)]);
+                    assert!(h.shared.ui.presented_hits().regions.menu().is_none(), "finger: Blend press closes File at Down");
+                    let _ = h.send_touch(&[(1, ctk::PointerPhase::Up, blend_pt)]);
+                }
+                "pen" => {
+                    let _ = h.send_pen(PenPhase::Down, blend_pt, 0.6);
+                    assert!(h.shared.ui.presented_hits().regions.menu().is_none(), "pen: Blend press closes File at Down");
+                    let _ = h.send_pen(PenPhase::Up, blend_pt, 0.0);
+                    h.owner.clock.advance_ms(3000);
+                }
+                _ => unreachable!(),
+            }
+            assert!(h.shared.ui.presented_hits().regions.menu().is_none(), "{pointer}: Blend does not reopen after closing File");
+        }
+    }
+
+    #[test]
+    fn right_click_keeps_zoom_phone_grid_collapsed_strip_and_bubble_open() {
+        use layer_ui::{
+            BubbleAction, BubbleGrab, BubbleSurfacePart, ContactPhase, CustomizationAction, DropSurface, Panel,
+            PhoneAction, PhoneSheetKind, PhoneTileKind, SurfaceKind, ToolbarControl,
+        };
+        use layer_ui_app::TargetQuery;
+
+        let size = [1600u32, 1000];
+        let viewport = [size[0] as f32, size[1] as f32];
+        let mut h = PhoneRouterHarness::from_owner(false, size, super::fixture::OwnerFixture::with_storage(size, None));
+        h.owner.report_launch_presented();
+        h.settle();
+        h.owner.settle(32);
+
+        let zoom_rect = h.query(TargetQuery::CanvasViewInfo).expect("zoom readout");
+        let zoom_pt = [zoom_rect.x + zoom_rect.width * 0.5, zoom_rect.y + zoom_rect.height * 0.5];
+        h.mouse_click(ctk::MouseButton::Primary, zoom_pt);
+        let zoom_id = h.shared.ui.presented_hits().regions.popover().expect("Zoom popover").id;
+        h.right_click(zoom_pt);
+        assert_eq!(h.shared.ui.presented_hits().regions.popover().map(|p| p.id), Some(zoom_id), "right-click on zoom readout keeps Zoom open");
+        let wa = h.owner.session().state().camera.work_area;
+        h.mouse_click(ctk::MouseButton::Primary, [wa[0] + wa[2] * 0.25, wa[1] + wa[3] * 0.35]);
+        assert!(h.shared.ui.presented_hits().regions.popover().is_none());
+
+        let layers_group = h.owner.session().state().workspace.layout.panel_group(Panel::Layers).expect("Layers group");
+        h.owner.dispatch(UiAction::Customize { action: CustomizationAction::SetColumnCollapsed { group: layers_group, collapsed: true } });
+        h.settle();
+        let col = h.owner.session().state().workspace.layout.collapsed_column_for_group(layers_group).expect("collapsed column");
+        h.owner.dispatch(UiAction::Customize { action: CustomizationAction::SetColumnAutoHide { column: col, auto_hide: true } });
+        h.owner.dispatch(UiAction::Customize { action: CustomizationAction::SetColumnDrawers { column: col, drawers: false } });
+        h.owner.dispatch(UiAction::Customize { action: CustomizationAction::ToggleColumnDrawer { group: layers_group, panel: Panel::Layers } });
+        h.settle();
+        let col_id = h.owner.session().open_surfaces().iter()
+            .find(|s| matches!(s.kind, SurfaceKind::ColumnStack { open_column, .. } if open_column == col))
+            .expect("open auto-hide column stack").id();
+        let strip_rect = h.query(TargetQuery::Collapsed(Panel::Layers)).expect("collapsed strip");
+        h.right_click([strip_rect.x + strip_rect.width * 0.5, strip_rect.y + strip_rect.height * 0.5]);
+        assert!(h.owner.session().open_surfaces().iter().any(|s| s.id() == col_id), "right-click on collapsed strip keeps auto-hide column open");
+        h.owner.dispatch(UiAction::CloseSurfaces { ids: vec![col_id] });
+        h.owner.dispatch(UiAction::Customize { action: CustomizationAction::SetColumnCollapsed { group: layers_group, collapsed: false } });
+        h.settle();
+
+        let before: Vec<u32> = h.owner.session().state().workspace.layout.bubbles.bubbles.iter().map(|b| b.id).collect();
+        let tile = h.owner.session().state().workspace.layout.panel(Panel::Toolbar).unwrap().tiles().iter()
+            .find(|t| t.control == ToolbarControl::Panel { panel: Panel::Layers })
+            .map(|t| t.id)
+            .unwrap_or_else(|| {
+                let mut ws = h.owner.session().state().workspace.clone();
+                ws.layout.insert_tools(Panel::Toolbar, None, &[ToolbarControl::Panel { panel: Panel::Layers }]).unwrap();
+                let id = ws.layout.panel(Panel::Toolbar).unwrap().tiles().last().unwrap().id;
+                h.owner.dispatch(UiAction::RestoreWorkspace { workspace: Box::new(ws) });
+                h.settle();
+                id
+            });
+        let grab = BubbleGrab::Tile { panel: Panel::Toolbar, tile };
+        for phase in [ContactPhase::Down, ContactPhase::Move, ContactPhase::Up] {
+            h.owner.dispatch(UiAction::Bubble { action: BubbleAction::Drag { grab, phase, position: [760.0, 320.0], viewport, velocity: None, drop_under: DropSurface::Canvas } });
+        }
+        h.settle();
+        let bubble_id = h.owner.session().state().workspace.layout.bubbles.bubbles.iter().map(|b| b.id).find(|id| !before.contains(id)).expect("bubble");
+        h.owner.dispatch(UiAction::Bubble { action: BubbleAction::Tap { id: bubble_id, position: [0.0, 0.0] } });
+        h.settle();
+        let card_id = h.owner.session().open_surfaces().iter()
+            .find(|s| s.kind == SurfaceKind::BubblePart { bubble: bubble_id, part: BubbleSurfacePart::Card })
+            .expect("bubble card surface").id();
+        let bubble_rect = h.query(TargetQuery::Bubble(bubble_id)).expect("bubble face rect");
+        h.right_click([bubble_rect.x + bubble_rect.width * 0.5, bubble_rect.y + bubble_rect.height * 0.5]);
+        assert!(h.owner.session().open_surfaces().iter().any(|s| s.id() == card_id), "right-click on bubble face keeps bubble card open");
+
+        let mut ph = PhoneRouterHarness::new(false, [390, 844]);
+        ph.owner.dispatch(UiAction::Phone { action: PhoneAction::Panel { panel: Panel::Layers } });
+        ph.settle();
+        let drawer_id = ph.owner.session().open_surfaces().iter()
+            .find(|s| matches!(s.kind, SurfaceKind::Drawer { .. }))
+            .expect("phone Layers drawer").id();
+        let phone_layout = ph.owner.session().phone_layout().expect("phone layout");
+        let bar = ph.owner.session().state().phone_bar().expect("phone bar");
+        let tile_idx = bar.tiles.iter().position(|t| t.enabled && matches!(t.kind, PhoneTileKind::Control(_))).expect("phone tile");
+        let tb = phone_layout.tiles[tile_idx];
+        ph.right_click([tb.x + tb.width * 0.5, tb.y + tb.height * 0.5]);
+        assert!(ph.owner.session().open_surfaces().iter().any(|s| s.id() == drawer_id), "right-click on phone tile keeps phone drawer open");
+        if ph.shared.ui.presented_hits().regions.menu().is_some() {
+            ph.mouse_click(ctk::MouseButton::Primary, [195.0, 140.0]);
+            assert!(ph.shared.ui.presented_hits().regions.menu().is_none());
+            assert!(ph.owner.session().open_surfaces().iter().any(|s| s.id() == drawer_id));
+        }
+        let (t0, t1) = phone_layout.tiles.iter().enumerate().find_map(|(i, a)| {
+            phone_layout.tiles[i + 1..].iter().find(|b| (a.y - b.y).abs() < 1.0 && b.x > a.x + a.width + 1.0).map(|b| (*a, *b))
+        }).expect("two adjacent tiles on same phone grid row");
+        let gap_pt = [(t0.x + t0.width + t1.x) * 0.5, t0.y + t0.height * 0.5];
+        assert!(ph.shared.ui.presented_hits().regions.opaque_hit_for(gap_pt, ctk_scene::HitPointerKind::Mouse).is_some_and(|r| r.steer.is_some()), "gap point hits phone grid with steer");
+        ph.right_click(gap_pt);
+        assert!(ph.owner.session().open_surfaces().iter().any(|s| s.id() == drawer_id), "right-click on phone grid gap keeps phone drawer open");
+
+        ph.owner.dispatch(UiAction::Phone { action: PhoneAction::Menu });
+        ph.settle();
+        assert_eq!(ph.owner.session().state().active_phone_sheet(), Some(PhoneSheetKind::Menu));
+        let menu_id = ph.owner.session().open_surfaces().iter().find(|s| s.kind == SurfaceKind::PhoneMenu).expect("phone menu surface").id();
+        ph.right_click([tb.x + tb.width * 0.5, tb.y + tb.height * 0.5]);
+        assert!(ph.owner.session().open_surfaces().iter().any(|s| s.id() == menu_id), "right-click on phone grid keeps phone menu open");
+    }
+
+    #[test]
+    fn opacity_over_layers_two_fingers_desktop() {
+        use layer_ui::{LAYERS_QUICK_MENU_ID, QuickMenuAction, SurfaceKind};
+        use layer_ui_app::TargetQuery;
+
+        let size = [1600u32, 1000];
+        let mut h = PhoneRouterHarness::from_owner(false, size, super::fixture::OwnerFixture::with_storage(size, None));
+        h.owner.report_launch_presented();
+        h.settle();
+        h.owner.settle(32);
+        h.set_finger_drawing(1);
+
+        let wa = h.owner.session().state().camera.work_area;
+        let canvas_pt = [wa[0] + wa[2] * 0.25, wa[1] + wa[3] * 0.72];
+        h.owner.dispatch(UiAction::QuickMenu {
+            action: QuickMenuAction::Open { menu: LAYERS_QUICK_MENU_ID, tab: None, origin: Some([wa[0] + wa[2] * 0.55, wa[1] + wa[3] * 0.42]) },
+        });
+        h.settle();
+        let layers_qm = h.owner.session().open_surfaces().iter()
+            .find(|s| s.kind == SurfaceKind::QuickMenu { menu: LAYERS_QUICK_MENU_ID })
+            .expect("Layers quick menu").id();
+        let layer_id = h.owner.session().state().layers[0].id;
+        let qm_rect = h.query(TargetQuery::Drawer).expect("Layers quick menu rect");
+        let mut row_pts = Vec::new();
+        let mut ry = qm_rect.y + 40.0;
+        while ry < qm_rect.max_y() - 8.0 {
+            row_pts.push([qm_rect.x + qm_rect.width * 0.5, ry]);
+            ry += 12.0;
+        }
+        let (rtx, rrx) = mpsc::channel();
+        h.ui_tx.send(UiMsg::App(CapyUiEvent::QueryHits(row_pts.clone(), rtx), Delivery::Inline)).unwrap();
+        let rhits = rrx.recv_timeout(std::time::Duration::from_secs(5)).expect("layer row probe");
+        let row_pt = row_pts.into_iter().zip(rhits).find_map(|(p, hit)| hit.is_some_and(|s| s.contains("LayerRow")).then_some(p)).expect("layer row");
+        h.send_touch(&[(10, ctk::PointerPhase::Down, [row_pt[0] - 18.0, row_pt[1]]), (11, ctk::PointerPhase::Down, [row_pt[0] + 18.0, row_pt[1]])]);
+        h.send_touch(&[(10, ctk::PointerPhase::Up, [row_pt[0] - 18.0, row_pt[1]]), (11, ctk::PointerPhase::Up, [row_pt[0] + 18.0, row_pt[1]])]);
+        assert_eq!(h.owner.session().state().layer_tools.opacity_popup, Some(layer_id));
+
+        let pop = h.shared.ui.presented_hits().regions.popover().expect("opacity popover entry");
+        let pop_bounds = h.shared.ui.presented_hits().regions.surface_bounds(pop.id).expect("opacity popover bounds");
+        let popup_pt = [pop_bounds.x + pop_bounds.width * 0.5, pop_bounds.y + pop_bounds.height * 0.5];
+        assert_eq!(h.shared.ui.presented_hits().regions.opaque_hit_for(popup_pt, ctk_scene::HitPointerKind::Touch).and_then(|r| r.surface), Some(pop.id));
+        let touches0 = h.content_touches;
+        h.send_touch(&[(0, ctk::PointerPhase::Down, canvas_pt)]);
+        assert_eq!(h.owner.session().state().layer_tools.opacity_popup, Some(layer_id));
+        h.send_touch(&[(1, ctk::PointerPhase::Down, popup_pt)]);
+        h.send_touch(&[(1, ctk::PointerPhase::Up, popup_pt)]);
+        assert_eq!(h.owner.session().state().layer_tools.opacity_popup, Some(layer_id));
+        h.send_touch(&[(0, ctk::PointerPhase::Up, canvas_pt)]);
+
+        assert_eq!(h.owner.session().state().layer_tools.opacity_popup, None, "lifting finger 0 closes Opacity");
+        assert!(h.owner.session().open_surfaces().iter().any(|s| s.id() == layers_qm), "Layers quick menu stays open");
+        assert_eq!(h.content_touches, touches0, "zero canvas events");
+    }
+
+    #[test]
+    fn drag_keeps_tap_after_quick_menu_replaced_on_router() {
+        use ctk_runtime::router::{InputTimestamp, RouterInput};
+        use layer_ui::{COLOR_QUICK_MENU_ID, CommandId, LAYERS_QUICK_MENU_ID, Panel, QuickMenuAction, SurfaceKind, ToolbarControl};
+
+        let size = [1600u32, 1000];
+        let mut h = PhoneRouterHarness::from_owner(false, size, super::fixture::OwnerFixture::with_storage(size, None));
+        h.owner.report_launch_presented();
+        h.settle();
+        h.owner.settle(32);
+
+        let eraser_tile = h.owner.session().state().workspace.layout.panel(Panel::Toolbar).unwrap().tiles().iter()
+            .find(|t| t.control == ToolbarControl::Command { command: CommandId::Eraser })
+            .expect("toolbar Eraser tile").id;
+        let mut pts = Vec::new();
+        let mut y = 80.0;
+        while y < 900.0 {
+            let mut x = 16.0;
+            while x < 240.0 {
+                pts.push([x, y]);
+                x += 16.0;
+            }
+            y += 16.0;
+        }
+        let (ptx, prx) = mpsc::channel();
+        h.ui_tx.send(UiMsg::App(CapyUiEvent::QueryHits(pts.clone(), ptx), Delivery::Inline)).unwrap();
+        let hits = prx.recv_timeout(std::time::Duration::from_secs(5)).expect("query toolbar hits");
+        let needle = format!("tile_id: {eraser_tile}");
+        let eraser_pt = pts.into_iter().zip(hits).find_map(|(p, hit)| hit.is_some_and(|s| s.contains(&needle)).then_some(p)).expect("Eraser tile position");
+
+        h.owner.dispatch(UiAction::QuickMenu { action: QuickMenuAction::Open { menu: COLOR_QUICK_MENU_ID, tab: None, origin: Some([820.0, 460.0]) } });
+        h.settle();
+        let qm_a = h.owner.session().open_surfaces().iter().find(|s| s.kind == SurfaceKind::QuickMenu { menu: COLOR_QUICK_MENU_ID }).expect("Color quick menu A").id();
+        let tool_before = h.owner.session().state().brush.tool;
+
+        h.owner.clock.advance_ms(16);
+        let t = h.owner.clock.now_ns();
+        let _ = h.route(RouterInput::PointerMove { buttons: None, position_logical: eraser_pt, scale: 1.0, modifiers: Default::default(), time: InputTimestamp::same(t) });
+        let _ = h.route(RouterInput::PointerButton { button: ctk::MouseButton::Primary, pressed: true, scale: 1.0, modifiers: Default::default(), press_grant: None, time: InputTimestamp::same(t + 1) });
+        h.settle();
+        assert!(h.owner.session().open_surfaces().iter().any(|s| s.id() == qm_a), "drag_keeps keeps Color quick menu A open at Down");
+
+        h.owner.dispatch(UiAction::QuickMenu { action: QuickMenuAction::Open { menu: LAYERS_QUICK_MENU_ID, tab: None, origin: Some([820.0, 460.0]) } });
+        h.settle();
+        let qm_b = h.owner.session().open_surfaces().iter().find(|s| s.kind == SurfaceKind::QuickMenu { menu: LAYERS_QUICK_MENU_ID }).expect("Layers quick menu B").id();
+        assert_ne!(qm_a, qm_b);
+
+        h.owner.clock.advance_ms(16);
+        let t2 = h.owner.clock.now_ns();
+        let _ = h.route(RouterInput::PointerButton { button: ctk::MouseButton::Primary, pressed: false, scale: 1.0, modifiers: Default::default(), press_grant: None, time: InputTimestamp::same(t2) });
+        h.settle();
+        assert!(h.owner.session().open_surfaces().iter().any(|s| s.id() == qm_b), "Up after replacement keeps Layers quick menu B open");
+        assert_eq!(h.owner.session().state().brush.tool, tool_before, "drag_keeps tap after replacement picks no tool");
+    }
+
+    #[test]
+    fn phone_typing_sheet_pinch_and_word_tap_restores_keyboard() {
+        use layer_ui::{CanvasBarSlot, CommandId, CustomizationAction, PhoneAction, PhoneSheetKind, SurfaceKind, TextAction, TextWrite};
+
+        for web_batch in [false, true] {
+            let mut h = PhoneRouterHarness::new(web_batch, [390, 844]);
+            h.owner.report_launch_presented();
+            h.settle();
+            h.owner.settle(32);
+
+            h.owner.dispatch(UiAction::Invoke { command: CommandId::NewText });
+            h.settle();
+            h.owner.dispatch(UiAction::Text { action: TextAction::Write { write: TextWrite::text("Hello world") } });
+            h.owner.settle(32);
+            h.settle();
+            h.owner.dispatch(UiAction::Customize { action: CustomizationAction::CloseExpanded });
+            h.settle();
+            assert!(h.owner.session().state().text_typing.is_some(), "web={web_batch}: typing active");
+            assert!(h.ime_enabled(), "web={web_batch}: keyboard active before opening typing sheet");
+
+            h.owner.dispatch(UiAction::Phone { action: PhoneAction::SettingsBar { context: None, sheet: None } });
+            h.settle();
+            assert_eq!(h.owner.session().state().active_phone_sheet(), Some(PhoneSheetKind::Bar { slot: CanvasBarSlot::Settings }));
+            let sheet_id = h.owner.session().open_surfaces().iter()
+                .find(|s| matches!(s.kind, SurfaceKind::PhoneBarSheet { slot: CanvasBarSlot::Settings, .. }))
+                .expect("phone typing sheet surface").id();
+            let plan = h.shared.ui.presented_hits().regions.canvas_plan().expect("typing sheet canvas plan").clone();
+            assert!(!plan.mouse.blocks_canvas && !plan.touch.blocks_canvas && !plan.pen.blocks_canvas, "web={web_batch}: phone typing sheet passes through");
+            assert!(!h.ime_enabled(), "web={web_batch}: phone typing sheet replaces on-screen keyboard");
+
+            let cam0 = h.owner.session().camera().zoom;
+            let (p0, p1) = ([120.0, 180.0], [270.0, 180.0]);
+            let (m0, m1) = ([60.0, 180.0], [330.0, 180.0]);
+            h.send_touch(&[(1, ctk::PointerPhase::Down, p0), (2, ctk::PointerPhase::Down, p1)]);
+            h.send_touch(&[(1, ctk::PointerPhase::Move, m0), (2, ctk::PointerPhase::Move, m1)]);
+            h.send_touch(&[(1, ctk::PointerPhase::Up, m0), (2, ctk::PointerPhase::Up, m1)]);
+            assert!(h.owner.session().open_surfaces().iter().any(|s| s.id() == sheet_id), "web={web_batch}: pinch keeps phone typing sheet open");
+            assert!((h.owner.session().camera().zoom - cam0).abs() > 0.01, "web={web_batch}: pinch zoomed canvas");
+            assert!(!h.ime_enabled(), "web={web_batch}: keyboard stays off while typing sheet stays open");
+
+            let caret = h.owner.session().state().text_typing.as_ref().unwrap().caret_rect;
+            let sheet_top = h.shared.ui.presented_hits().regions.surface_bounds(sheet_id).map_or(420.0, |r| r.y);
+            let word_pt = [(caret[0] - 40.0).clamp(32.0, 358.0), (caret[1] + caret[3] * 0.5).clamp(80.0, sheet_top - 24.0)];
+            h.send_touch(&[(3, ctk::PointerPhase::Down, word_pt)]);
+            assert!(h.owner.session().open_surfaces().iter().any(|s| s.id() == sheet_id), "web={web_batch}: typing sheet stays open on finger Down");
+            h.send_touch(&[(3, ctk::PointerPhase::Up, word_pt)]);
+            assert_eq!(h.owner.session().state().active_phone_sheet(), None, "web={web_batch}: word tap closes phone typing sheet at Up");
+            assert!(h.owner.session().state().text_typing.is_some(), "web={web_batch}: word tap keeps typing open");
+            assert!(h.ime_enabled(), "web={web_batch}: keyboard comes back after word tap");
+        }
+    }
+
+    #[test]
+    fn dialog_press_keeps_drawer_behind_open() {
+        use layer_ui::{CloseDecision, CommandId, CustomizationAction, Panel, SurfaceKind, TileAnchor, ToolbarControl};
+        use layer_ui_app::TargetQuery;
+
+        let size = [1600u32, 1000];
+        let mut h = PhoneRouterHarness::from_owner(false, size, super::fixture::OwnerFixture::with_storage(size, None));
+        h.owner.report_launch_presented();
+        h.settle();
+        h.owner.settle(32);
+
+        let color_tile = h.owner.session().state().workspace.layout.panel(Panel::Toolbar).unwrap().tiles().iter()
+            .find(|t| t.control == ToolbarControl::Color).expect("Color tile").id;
+        h.owner.dispatch(UiAction::Customize { action: CustomizationAction::ToggleToolDrawer { anchor: TileAnchor { panel: Panel::Toolbar, tile: color_tile } } });
+        h.settle();
+        let drawer_id = h.owner.session().open_surfaces().iter().find(|s| matches!(s.kind, SurfaceKind::Drawer { .. })).expect("Color drawer").id();
+
+        h.owner.dispatch(UiAction::Invoke { command: CommandId::AddLayer });
+        h.settle();
+        let change = h.owner.app_mut().rt.session.request_document_close().expect("request close confirm");
+        h.owner.app_mut().rt.publish_snapshot(change, SnapshotSource::Action);
+        h.settle();
+        assert!(layer_ui::pending_close_confirm(&h.owner.session().state().requests).is_some());
+        assert!(h.owner.session().open_surfaces().iter().any(|s| s.id() == drawer_id), "drawer remains behind dialog");
+
+        let cancel_rect = h.query(TargetQuery::CloseConfirm(CloseDecision::Cancel)).expect("dialog Cancel button");
+        let dialog_body_pt = [cancel_rect.x + cancel_rect.width * 0.5, cancel_rect.y - 120.0];
+        h.mouse_click(ctk::MouseButton::Primary, dialog_body_pt);
+        assert!(layer_ui::pending_close_confirm(&h.owner.session().state().requests).is_some(), "mouse press stayed inside dialog");
+        assert!(h.owner.session().open_surfaces().iter().any(|s| s.id() == drawer_id), "mouse press inside dialog keeps drawer behind open");
+        h.send_touch(&[(1, ctk::PointerPhase::Down, dialog_body_pt)]);
+        h.send_touch(&[(1, ctk::PointerPhase::Up, dialog_body_pt)]);
+        assert!(layer_ui::pending_close_confirm(&h.owner.session().state().requests).is_some(), "finger press stayed inside dialog");
+        assert!(h.owner.session().open_surfaces().iter().any(|s| s.id() == drawer_id), "finger press inside dialog keeps drawer behind open");
+        h.send_pen(PenPhase::Down, dialog_body_pt, 0.6);
+        h.send_pen(PenPhase::Up, dialog_body_pt, 0.0);
+        assert!(layer_ui::pending_close_confirm(&h.owner.session().state().requests).is_some(), "pen press stayed inside dialog");
+        assert!(h.owner.session().open_surfaces().iter().any(|s| s.id() == drawer_id), "pen press inside dialog keeps drawer behind open");
+    }
+
+    #[test]
+    fn two_fingers_separate_frames_keep_drawer_filters_trial_and_phone_typing_sheet_open() {
+        use layer_ui::{CanvasBarSlot, CommandId, CustomizationAction, DrawerPicker, EffectAction, Panel, PhoneAction, SurfaceKind, TextAction, TextWrite};
+
+        for web_batch in [false, true] {
+            for case in ["drawer", "filters_trial", "phone_typing_sheet"] {
+                let mut h = PhoneRouterHarness::new(web_batch, [390, 844]);
+                h.owner.report_launch_presented();
+                h.settle();
+                h.owner.settle(32);
+                h.set_finger_drawing(1);
+
+                let (surface_id, expect_blocks_touch) = match case {
+                    "drawer" => {
+                        h.owner.dispatch(UiAction::Phone { action: PhoneAction::Panel { panel: Panel::Color } });
+                        h.settle();
+                        let id = h.owner.session().open_surfaces().iter().find(|s| matches!(s.kind, SurfaceKind::Drawer { .. })).expect("phone Color drawer").id();
+                        (id, true)
+                    }
+                    "filters_trial" => {
+                        h.owner.dispatch(UiAction::Phone { action: PhoneAction::Picker { picker: DrawerPicker::Filters } });
+                        h.settle();
+                        h.owner.dispatch(UiAction::Effect { action: EffectAction::TryFilter { effect: "gaussian_blur".into() } });
+                        h.settle();
+                        h.owner.dispatch(UiAction::Phone { action: PhoneAction::Picker { picker: DrawerPicker::Filters } });
+                        h.settle();
+                        assert!(h.owner.session().has_filter_trial());
+                        let id = h.owner.session().open_surfaces().iter().find(|s| matches!(s.kind, SurfaceKind::Drawer { picker: Some(DrawerPicker::Filters), .. })).expect("Filters trial drawer").id();
+                        (id, false)
+                    }
+                    "phone_typing_sheet" => {
+                        h.owner.dispatch(UiAction::Invoke { command: CommandId::NewText });
+                        h.settle();
+                        h.owner.dispatch(UiAction::Text { action: TextAction::Write { write: TextWrite::text("Hello world") } });
+                        h.owner.settle(32);
+                        h.settle();
+                        h.owner.dispatch(UiAction::Customize { action: CustomizationAction::CloseExpanded });
+                        h.settle();
+                        h.owner.dispatch(UiAction::Phone { action: PhoneAction::SettingsBar { context: None, sheet: None } });
+                        h.settle();
+                        let id = h.owner.session().open_surfaces().iter().find(|s| matches!(s.kind, SurfaceKind::PhoneBarSheet { slot: CanvasBarSlot::Settings, .. })).expect("phone typing sheet").id();
+                        (id, false)
+                    }
+                    _ => unreachable!(),
+                };
+
+                let plan = h.shared.ui.presented_hits().regions.canvas_plan().expect("canvas plan").clone();
+                assert_eq!(plan.touch.blocks_canvas, expect_blocks_touch, "web={web_batch} {case}: touch blocking");
+
+                let cam0 = h.owner.session().camera().zoom;
+                let (p0, p1) = ([130.0, 170.0], [260.0, 170.0]);
+                let (m0, m1) = ([65.0, 170.0], [325.0, 170.0]);
+
+                h.send_touch(&[(10, ctk::PointerPhase::Down, p0)]);
+                assert!(h.owner.session().open_surfaces().iter().any(|s| s.id() == surface_id), "web={web_batch} {case}: still open after frame 1 finger 0 Down");
+
+                h.owner.clock.advance_ms(24);
+                let t2 = h.owner.clock.now_ns();
+                h.send_touch_at(&[(11, ctk::PointerPhase::Down, p1)], t2, true);
+                assert!(h.owner.session().open_surfaces().iter().any(|s| s.id() == surface_id), "web={web_batch} {case}: still open after frame 2 finger 1 Down");
+
+                h.send_touch(&[(10, ctk::PointerPhase::Move, m0), (11, ctk::PointerPhase::Move, m1)]);
+                assert!(h.owner.session().open_surfaces().iter().any(|s| s.id() == surface_id), "web={web_batch} {case}: still open during pinch Move");
+
+                h.send_touch(&[(10, ctk::PointerPhase::Up, m0)]);
+                assert!(h.owner.session().open_surfaces().iter().any(|s| s.id() == surface_id), "web={web_batch} {case}: still open after finger 0 Up");
+
+                h.send_touch(&[(11, ctk::PointerPhase::Up, m1)]);
+                assert!(h.owner.session().open_surfaces().iter().any(|s| s.id() == surface_id), "web={web_batch} {case}: still open after finger 1 Up");
+                assert!((h.owner.session().camera().zoom - cam0).abs() > 0.01, "web={web_batch} {case}: two-finger pinch navigated canvas");
+            }
+        }
+    }
+
+    #[test]
+    fn overhanging_preview_bookmark_hits_bookmark_not_canvas() {
+        use layer_ui::{ToolbarControl, WorkspacePreset};
+
+        let size = [1600u32, 1000];
+        let mut h = PhoneRouterHarness::from_owner(false, size, super::fixture::OwnerFixture::with_storage(size, None));
+        h.owner.report_launch_presented();
+        h.settle();
+        h.owner.settle(32);
+
+        let mut ws = h.owner.session().state().workspace.clone();
+        ws.layout = WorkspacePreset::Painter.layout(h.owner.session().state().platform);
+        h.owner.dispatch(UiAction::RestoreWorkspace { workspace: Box::new(ws) });
+        h.settle();
+
+        let (rail, cap_tile) = h.owner.session().state().workspace.layout.panels.iter()
+            .find_map(|p| p.tiles().iter().find(|t| t.control == ToolbarControl::BrushSizeSlider).map(|t| (p.id, t.id)))
+            .expect("Painter BrushSizeSlider tile");
+        h.owner.dispatch(UiAction::Customize {
+            action: layer_ui::CustomizationAction::SetSliderStyle {
+                panel: rail,
+                tile: cap_tile,
+                style: layer_ui::ToolbarSliderStyle { show_value: true, expand: false },
+            },
+        });
+        h.settle();
+
+        let mut pts = Vec::new();
+        let mut y = 60.0;
+        while y < 940.0 {
+            let mut x = 8.0;
+            while x < 220.0 {
+                pts.push([x, y]);
+                x += 10.0;
+            }
+            y += 10.0;
+        }
+        let (ptx, prx) = mpsc::channel();
+        h.ui_tx.send(UiMsg::App(CapyUiEvent::QueryHits(pts.clone(), ptx), Delivery::Inline)).unwrap();
+        let hits = prx.recv_timeout(std::time::Duration::from_secs(5)).expect("probe toolbar hits");
+        let needle = format!("tile_id: {cap_tile}");
+        let cap_pt = pts.into_iter().zip(hits).find_map(|(p, hit)| hit.is_some_and(|s| s.contains(&needle)).then_some(p)).expect("brush size readout cap");
+
+        h.mouse_click(ctk::MouseButton::Primary, cap_pt);
+        let regions = h.shared.ui.presented_hits().regions.clone();
+        let preview = regions.popover().expect("brush slider preview popup");
+        let bm_rect = regions.0.iter()
+            .filter(|r| r.surface == Some(preview.id) && r.rect.width > 0.0 && r.rect.height > 0.0)
+            .min_by(|a, b| (a.rect.width * a.rect.height).total_cmp(&(b.rect.width * b.rect.height)))
+            .expect("bookmark button region inside preview")
+            .rect;
+        let bm_pt = [bm_rect.x + bm_rect.width * 0.5, bm_rect.y + bm_rect.height * 0.5];
+        assert_eq!(
+            regions.opaque_hit_for(bm_pt, ctk_scene::HitPointerKind::Mouse).and_then(|r| r.surface),
+            Some(preview.id),
+            "overhanging preview bookmark must win hit test instead of being clipped by toolbar group",
+        );
+
+        let bm_count = |h: &PhoneRouterHarness| {
+            let s = h.owner.session().state();
+            layer_ui_kit::components::brush_slider::bookmark_values_for(&s.settings, s.brush.preset, layer_ui::ToolbarNumericBinding::BrushSize).len()
+        };
+        let rev_before = bm_count(&h);
+        h.mouse_click(ctk::MouseButton::Primary, bm_pt);
+        assert!(h.shared.ui.presented_hits().regions.popover().is_some_and(|p| p.id == preview.id), "clicking bookmark keeps preview open");
+        assert_ne!(bm_count(&h), rev_before, "bookmark click toggled bookmark");
+    }
+
+    #[test]
+    fn rejected_stack_and_fonts_closes_do_not_disable_future_canvas_dismissal() {
+        use ctk_runtime::router::{InputTimestamp, RouterInput};
+        use layer_ui::{ContactPhase, CustomizationAction, DrawerPicker, Panel, SurfaceKind, TextAction};
+
+        let size = [1600u32, 1000];
+        let mut h = PhoneRouterHarness::from_owner(false, size, super::fixture::OwnerFixture::with_storage(size, None));
+        h.owner.report_launch_presented();
+        h.settle();
+        h.owner.settle(32);
+
+        let layers_group = h.owner.session().state().workspace.layout.panel_group(Panel::Layers).unwrap();
+        h.owner.dispatch(UiAction::Customize { action: CustomizationAction::SetColumnCollapsed { group: layers_group, collapsed: true } });
+        h.settle();
+        let col = h.owner.session().state().workspace.layout.collapsed_column_for_group(layers_group).unwrap();
+        h.owner.dispatch(UiAction::Customize { action: CustomizationAction::SetColumnDrawers { column: col, drawers: false } });
+        h.owner.dispatch(UiAction::Customize { action: CustomizationAction::SetColumnAutoHide { column: col, auto_hide: true } });
+        h.owner.dispatch(UiAction::Customize { action: CustomizationAction::ToggleColumnDrawer { group: layers_group, panel: Panel::Layers } });
+        h.settle();
+        let stack_id = h.owner.session().open_surfaces().iter()
+            .find(|s| matches!(s.kind, SurfaceKind::ColumnStack { open_column, .. } if open_column == col))
+            .expect("open auto-hide Layers stack").id();
+
+        let wa = h.owner.session().state().camera.work_area;
+        let canvas_pt = [wa[0] + wa[2] * 0.35, wa[1] + wa[3] * 0.45];
+        h.send_touch(&[(1, ctk::PointerPhase::Down, canvas_pt)]);
+        h.send_touch(&[(1, ctk::PointerPhase::Move, [canvas_pt[0] + 40.0, canvas_pt[1]])]);
+
+        let div_id = h.owner.session().layout([1600.0, 1000.0]).dividers.first().map(|d| d.id).expect("stack divider");
+        h.owner.dispatch(UiAction::DragDivider { id: div_id, phase: ContactPhase::Down, position: [800.0, 500.0], viewport: [1600.0, 1000.0] });
+        h.settle();
+        assert!(h.owner.session().open_surfaces().iter().any(|s| s.id() == stack_id && !s.preset().closes_outside()));
+
+        h.send_touch(&[(1, ctk::PointerPhase::Up, [canvas_pt[0] + 40.0, canvas_pt[1]])]);
+        assert!(h.owner.session().open_surfaces().iter().any(|s| s.id() == stack_id), "locked stack vetoes finger lift");
+
+        h.owner.dispatch(UiAction::DragDivider { id: div_id, phase: ContactPhase::Up, position: [800.0, 500.0], viewport: [1600.0, 1000.0] });
+        h.settle();
+        assert!(h.owner.session().open_surfaces().iter().any(|s| s.id() == stack_id && s.preset().closes_outside()));
+
+        h.mouse_click(ctk::MouseButton::Primary, canvas_pt);
+        assert!(
+            !h.owner.session().open_surfaces().iter().any(|s| s.id() == stack_id),
+            "fresh outside click after divider release must close unlocked stack",
+        );
+
+        h.owner.dispatch(UiAction::Customize { action: CustomizationAction::SetColumnDrawers { column: col, drawers: true } });
+        h.owner.dispatch(UiAction::Customize { action: CustomizationAction::ToggleColumnDrawer { group: layers_group, panel: Panel::Layers } });
+        h.settle();
+        let parent_id = h.owner.session().open_surfaces().iter()
+            .find(|s| matches!(s.kind, SurfaceKind::ColumnDrawer { column, .. } if column == col))
+            .expect("parent column drawer").id();
+        h.send_touch(&[(2, ctk::PointerPhase::Down, canvas_pt)]);
+        h.owner.app_mut().rt.session.dispatch_user_action_from_surface(
+            UiAction::Text { action: TextAction::Fonts { beside: Some([200, 200, 80, 32]), layer: None } },
+            0,
+            Some(parent_id),
+        ).unwrap();
+        let fonts_id = h.owner.session().open_surfaces().iter()
+            .find(|s| matches!(s.kind, SurfaceKind::Drawer { picker: Some(DrawerPicker::Fonts), .. }))
+            .expect("Fonts child drawer").id();
+        let rev = h.owner.session().state().revision;
+        h.owner.app_mut().rt.publish_snapshot(layer_ui::UiChange { revision: rev, regions: layer_ui::regions::ALL, ..Default::default() }, SnapshotSource::Action);
+        h.settle();
+
+        h.send_touch(&[(2, ctk::PointerPhase::Up, canvas_pt)]);
+        assert!(h.owner.session().open_surfaces().iter().any(|s| s.id() == parent_id), "Fonts child vetoes closing parent");
+
+        h.owner.dispatch(UiAction::CloseSurfaces { ids: vec![fonts_id] });
+        h.settle();
+        assert!(!h.owner.session().open_surfaces().iter().any(|s| s.id() == fonts_id));
+
+        h.owner.clock.advance_ms(16);
+        let t = h.owner.clock.now_ns();
+        let _ = h.route(RouterInput::PointerMove { buttons: None, position_logical: canvas_pt, scale: 1.0, modifiers: Default::default(), time: InputTimestamp::same(t) });
+        let _ = h.route(RouterInput::PointerButton { button: ctk::MouseButton::Primary, pressed: true, scale: 1.0, modifiers: Default::default(), press_grant: None, time: InputTimestamp::same(t + 1) });
+        let _ = h.route(RouterInput::PointerButton { button: ctk::MouseButton::Primary, pressed: false, scale: 1.0, modifiers: Default::default(), press_grant: None, time: InputTimestamp::same(t + 2) });
+        h.settle();
+        assert!(
+            !h.owner.session().open_surfaces().iter().any(|s| s.id() == parent_id),
+            "fresh outside click after Fonts closes must close parent drawer",
+        );
+    }
+
+    #[test]
+    fn new_menu_protects_parent_drawer_from_older_finger_lift() {
+        use layer_ui::{CustomizationAction, Panel, SurfaceKind, TileAnchor, ToolbarControl};
+        use layer_ui_app::TargetQuery;
+
+        let size = [1600u32, 1000];
+        let mut h = PhoneRouterHarness::from_owner(false, size, super::fixture::OwnerFixture::with_storage(size, None));
+        h.owner.report_launch_presented();
+        h.settle();
+        h.owner.settle(32);
+
+        let tile = h.owner.session().state().workspace.layout.panel(Panel::Toolbar).unwrap().tiles().iter()
+            .find(|t| t.control == ToolbarControl::Panel { panel: Panel::Layers })
+            .map(|t| t.id)
+            .unwrap_or_else(|| {
+                let mut ws = h.owner.session().state().workspace.clone();
+                ws.layout.insert_tools(Panel::Toolbar, None, &[ToolbarControl::Panel { panel: Panel::Layers }]).unwrap();
+                let id = ws.layout.panel(Panel::Toolbar).unwrap().tiles().last().unwrap().id;
+                h.owner.dispatch(UiAction::RestoreWorkspace { workspace: Box::new(ws) });
+                h.settle();
+                id
+            });
+        h.owner.dispatch(UiAction::Customize { action: CustomizationAction::ToggleToolDrawer { anchor: TileAnchor { panel: Panel::Toolbar, tile } } });
+        h.settle();
+        let drawer_id = h.owner.session().open_surfaces().iter()
+            .find(|s| matches!(s.kind, SurfaceKind::Drawer { .. }))
+            .expect("Layers drawer").id();
+
+        let wa = h.owner.session().state().camera.work_area;
+        let canvas_pt = [wa[0] + wa[2] * 0.55, wa[1] + wa[3] * 0.55];
+        h.send_touch(&[(1, ctk::PointerPhase::Down, canvas_pt)]);
+
+        let drawer_rect = h.query(TargetQuery::Drawer).expect("Layers drawer rect");
+        let mut pts = Vec::new();
+        let mut y = drawer_rect.y + 8.0;
+        while y < drawer_rect.max_y() - 8.0 {
+            let mut x = drawer_rect.x + 8.0;
+            while x < drawer_rect.max_x() - 8.0 {
+                pts.push([x, y]);
+                x += 16.0;
+            }
+            y += 16.0;
+        }
+        let (ptx, prx) = mpsc::channel();
+        h.ui_tx.send(UiMsg::App(CapyUiEvent::QueryHits(pts.clone(), ptx), Delivery::Inline)).unwrap();
+        let hits = prx.recv_timeout(std::time::Duration::from_secs(5)).expect("drawer hit probe");
+        let blend_pt = pts.into_iter().zip(hits).find_map(|(p, hit)| hit.is_some_and(|s| s.contains("LayerBlendButton")).then_some(p)).expect("Blend button inside Layers drawer");
+
+        h.mouse_click(ctk::MouseButton::Primary, blend_pt);
+        assert!(h.shared.ui.presented_hits().regions.menu().is_some(), "Blend menu opened inside Layers drawer");
+        assert!(h.owner.session().open_surfaces().iter().any(|s| s.id() == drawer_id));
+
+        h.send_touch(&[(1, ctk::PointerPhase::Up, canvas_pt)]);
+        assert!(
+            h.owner.session().open_surfaces().iter().any(|s| s.id() == drawer_id),
+            "older finger lift must not close Layers drawer underneath live Blend menu",
+        );
+        assert!(h.shared.ui.presented_hits().regions.menu().is_some(), "Blend menu keeps its opener");
+    }
+
+    #[test]
+    fn blocked_canvas_press_commits_down_closes_at_once_for_finger_pen_and_pinch() {
+        use layer_ui::{CommandId, ContactPhase, CustomizationAction, Edge, Panel, SurfaceKind};
+
+        let size = [1600u32, 1000];
+        let mut h = PhoneRouterHarness::from_owner(false, size, super::fixture::OwnerFixture::with_storage(size, None));
+        h.owner.report_launch_presented();
+        h.settle();
+        h.owner.settle(32);
+        h.set_finger_drawing(1);
+
+        let left_group = h.owner.session().state().workspace.layout.panel_group(Panel::Toolbar).unwrap();
+        h.owner.dispatch(UiAction::Customize { action: CustomizationAction::SetColumnCollapsed { group: left_group, collapsed: true } });
+        h.settle();
+        let left_col = h.owner.session().state().workspace.layout.collapsed_column_for_group(left_group).unwrap();
+        h.owner.dispatch(UiAction::Customize { action: CustomizationAction::SetColumnDrawers { column: left_col, drawers: false } });
+        h.owner.dispatch(UiAction::Customize { action: CustomizationAction::SetColumnAutoHide { column: left_col, auto_hide: true } });
+        h.owner.dispatch(UiAction::Invoke { command: CommandId::ZenMode });
+        h.settle();
+
+        let open_zen_and_col = |h: &mut PhoneRouterHarness| -> (layer_ui::SurfaceId, layer_ui::SurfaceId) {
+            let t = h.owner.clock.now_ns();
+            let _ = h.owner.app_mut().rt.session.input(layer_ui::UiInput::Pointer {
+                id: 41, phase: ContactPhase::Down, kind: layer_ui::PointerKind::Touch,
+                button: layer_ui::PointerButton::Primary, position: [4.0, 500.0], time_ns: t,
+            }).unwrap();
+            let mv = h.owner.app_mut().rt.session.input(layer_ui::UiInput::Pointer {
+                id: 41, phase: ContactPhase::Move, kind: layer_ui::PointerKind::Touch,
+                button: layer_ui::PointerButton::Primary, position: [90.0, 500.0], time_ns: t + 10_000_000,
+            }).unwrap();
+            let up = h.owner.app_mut().rt.session.input(layer_ui::UiInput::Pointer {
+                id: 41, phase: ContactPhase::Up, kind: layer_ui::PointerKind::Touch,
+                button: layer_ui::PointerButton::Primary, position: [90.0, 500.0], time_ns: t + 20_000_000,
+            }).unwrap();
+            let mut change = mv.change;
+            change.regions |= up.change.regions;
+            change.revision = up.change.revision;
+            h.owner.app_mut().rt.publish_snapshot(change, SnapshotSource::Action);
+            h.settle();
+            let zen_id = h.owner.session().open_surfaces().iter()
+                .find(|s| s.kind == SurfaceKind::ZenPeek { edge: Edge::Left })
+                .expect("Zen edge").id();
+            h.owner.dispatch(UiAction::Customize { action: CustomizationAction::ToggleColumnDrawer { group: left_group, panel: Panel::Toolbar } });
+            h.settle();
+            let col_id = h.owner.session().open_surfaces().iter()
+                .find(|s| matches!(s.kind, SurfaceKind::ColumnStack { open_column, .. } if open_column == left_col))
+                .expect("auto-hide column inside Zen edge").id();
+            (zen_id, col_id)
+        };
+
+        let canvas_a = [900.0, 480.0];
+        let canvas_b = [1080.0, 480.0];
+
+        let (zen_id, col_id) = open_zen_and_col(&mut h);
+        let touches0 = h.content_touches;
+        h.send_touch(&[(1, ctk::PointerPhase::Down, canvas_a)]);
+        assert!(!h.owner.session().open_surfaces().iter().any(|s| s.id() == zen_id), "finger Down closes Zen edge at once");
+        assert!(!h.owner.session().open_surfaces().iter().any(|s| s.id() == col_id), "finger Down closes promoted child column at once");
+        h.send_touch(&[(1, ctk::PointerPhase::Move, [canvas_a[0] + 40.0, canvas_a[1]])]);
+        h.send_touch(&[(1, ctk::PointerPhase::Cancel, [canvas_a[0] + 40.0, canvas_a[1]])]);
+        assert_eq!(h.content_touches, touches0, "blocked finger stays blocked after Down close");
+
+        let (zen_id, col_id) = open_zen_and_col(&mut h);
+        let cam0 = h.owner.session().camera().zoom;
+        h.send_touch(&[(10, ctk::PointerPhase::Down, canvas_a)]);
+        assert!(!h.owner.session().open_surfaces().iter().any(|s| s.id() == zen_id || s.id() == col_id), "pinch first finger Down closes Zen edge and child");
+        h.owner.clock.advance_ms(20);
+        let t2 = h.owner.clock.now_ns();
+        h.send_touch_at(&[(11, ctk::PointerPhase::Down, canvas_b)], t2, true);
+        h.send_touch(&[(10, ctk::PointerPhase::Move, [canvas_a[0] - 80.0, canvas_a[1]]), (11, ctk::PointerPhase::Move, [canvas_b[0] + 80.0, canvas_b[1]])]);
+        h.send_touch(&[(10, ctk::PointerPhase::Up, [canvas_a[0] - 80.0, canvas_a[1]]), (11, ctk::PointerPhase::Up, [canvas_b[0] + 80.0, canvas_b[1]])]);
+        assert!(!h.owner.session().open_surfaces().iter().any(|s| s.id() == zen_id || s.id() == col_id), "pinch leaves both closed");
+        assert!((h.owner.session().camera().zoom - cam0).abs() > 0.01, "pinch still navigates");
+
+        let (zen_id, col_id) = open_zen_and_col(&mut h);
+        h.owner.dispatch(UiAction::Customize { action: CustomizationAction::ShowAllControls { panel: Panel::Brushes } });
+        h.settle();
+        let pen_down = h.send_pen(PenPhase::Down, canvas_a, 0.6);
+        assert!(pen_down.is_none(), "blocked pen contact does not reach canvas");
+        assert!(!h.owner.session().open_surfaces().iter().any(|s| s.id() == zen_id || s.id() == col_id), "blocked pen Down commits Down closes at once");
+        let _ = h.send_pen(PenPhase::Cancel, canvas_a, 0.0);
+
+        h.owner.dispatch(UiAction::Invoke { command: CommandId::ZenMode });
+        h.settle();
+        let layers_group = h.owner.session().state().workspace.layout.panel_group(Panel::Layers).unwrap();
+        h.owner.dispatch(UiAction::Customize { action: CustomizationAction::ShowAllControls { panel: Panel::Layers } });
+        h.owner.dispatch(UiAction::QuickMenu { action: layer_ui::QuickMenuAction::Open { menu: layer_ui::STARTER_QUICK_MENU_ID, tab: None, origin: Some([760.0, 440.0]) } });
+        h.settle();
+        let exp_id = h.owner.session().open_surfaces().iter()
+            .find(|s| s.kind == SurfaceKind::ExpandedPanel { group: layers_group })
+            .expect("expanded Layers panel").id();
+        let qm_id = h.owner.session().open_surfaces().iter()
+            .find(|s| matches!(s.kind, SurfaceKind::QuickMenu { .. }))
+            .expect("QuickMenu (PenAtPress)").id();
+        let pen_down = h.send_pen(PenPhase::Down, canvas_a, 0.6);
+        assert!(pen_down.is_none(), "expanded panel blocks pen from reaching canvas");
+        assert!(!h.owner.session().open_surfaces().iter().any(|s| s.id() == qm_id), "blocked pen Down closes PenAtPress QuickMenu at once");
+        assert!(h.owner.session().open_surfaces().iter().any(|s| s.id() == exp_id), "Up-timed BlocksAll expanded panel waits for pen lift");
+        let _ = h.send_pen(PenPhase::Cancel, canvas_a, 0.0);
+        assert!(h.owner.session().open_surfaces().iter().any(|s| s.id() == exp_id), "pen Cancel drops only the Up close");
+    }
+
+    #[test]
+    fn retired_zoom_surface_swallows_press_before_next_picture_then_paints() {
+        use ctk_runtime::router::{InputTimestamp, RouterAction, RouterInput};
+        use layer_ui_app::TargetQuery;
+
+        let size = [1600u32, 1000];
+        let mut h = PhoneRouterHarness::from_owner(false, size, super::fixture::OwnerFixture::with_storage(size, None));
+        h.owner.report_launch_presented();
+        h.settle();
+        h.owner.settle(32);
+
+        let zoom_rect = h.query(TargetQuery::CanvasViewInfo).expect("zoom readout");
+        let zoom_pt = [zoom_rect.x + zoom_rect.width * 0.5, zoom_rect.y + zoom_rect.height * 0.5];
+        h.mouse_click(ctk::MouseButton::Primary, zoom_pt);
+        let regions = h.shared.ui.presented_hits().regions.clone();
+        let zoom_id = regions.popover().expect("Zoom popover").id;
+        let zoom_bounds = regions.surface_bounds(zoom_id).expect("Zoom popover bounds");
+        let zoom_body = [zoom_bounds.x + zoom_bounds.width * 0.5, zoom_bounds.y + zoom_bounds.height * 0.5];
+        let wa = h.owner.session().state().camera.work_area;
+        let outside = [wa[0] + wa[2] * 0.25, wa[1] + wa[3] * 0.35];
+
+        let zoom_before = h.owner.session().camera().zoom;
+        h.owner.clock.advance_ms(16);
+        let t = h.owner.clock.now_ns();
+        let _ = h.route(RouterInput::PointerMove { buttons: None, position_logical: outside, scale: 1.0, modifiers: Default::default(), time: InputTimestamp::same(t) });
+        let _ = h.route(RouterInput::PointerButton { button: ctk::MouseButton::Primary, pressed: true, scale: 1.0, modifiers: Default::default(), press_grant: None, time: InputTimestamp::same(t + 1) });
+        let _ = h.route(RouterInput::PointerButton { button: ctk::MouseButton::Primary, pressed: false, scale: 1.0, modifiers: Default::default(), press_grant: None, time: InputTimestamp::same(t + 2) });
+
+        let mut content_before = false;
+        h.router.handle(RouterInput::PointerMove { buttons: None, position_logical: zoom_body, scale: 1.0, modifiers: Default::default(), time: InputTimestamp::same(t + 3) }, |_| {});
+        h.router.handle(RouterInput::PointerButton { button: ctk::MouseButton::Primary, pressed: true, scale: 1.0, modifiers: Default::default(), press_grant: None, time: InputTimestamp::same(t + 4) }, |a| {
+            if matches!(a, RouterAction::ContentPointer { phase: ctk::PointerPhase::Down, .. }) { content_before = true; }
+        });
+        h.router.handle(RouterInput::PointerButton { button: ctk::MouseButton::Primary, pressed: false, scale: 1.0, modifiers: Default::default(), press_grant: None, time: InputTimestamp::same(t + 5) }, |_| {});
+        assert!(!content_before, "pressing over retired Zoom body before next picture must be swallowed");
+        h.settle();
+        assert_eq!(h.owner.session().camera().zoom, zoom_before, "swallowed press on retired Zoom triggers no Zoom control");
+        assert!(h.shared.ui.presented_hits().regions.popover().is_none(), "next picture removes Zoom popover");
+
+        let mut content_after = false;
+        h.router.handle(RouterInput::PointerMove { buttons: None, position_logical: zoom_body, scale: 1.0, modifiers: Default::default(), time: InputTimestamp::same(t + 10) }, |_| {});
+        h.router.handle(RouterInput::PointerButton { button: ctk::MouseButton::Primary, pressed: true, scale: 1.0, modifiers: Default::default(), press_grant: None, time: InputTimestamp::same(t + 11) }, |a| {
+            if matches!(a, RouterAction::ContentPointer { phase: ctk::PointerPhase::Down, .. }) { content_after = true; }
+        });
+        h.router.handle(RouterInput::PointerButton { button: ctk::MouseButton::Primary, pressed: false, scale: 1.0, modifiers: Default::default(), press_grant: None, time: InputTimestamp::same(t + 12) }, |_| {});
+        assert!(content_after, "pressing over old Zoom spot after next picture reaches canvas");
+        h.settle();
+    }
+
+    #[test]
+    fn control_inside_keep_clear_more_closes_unrelated_auto_hide_column() {
+        use layer_ui::{CommandId, CustomizationAction, Panel, SurfaceKind, TextAction, TextWrite};
+        use layer_ui_app::TargetQuery;
+
+        let size = [1600u32, 1000];
+        let mut h = PhoneRouterHarness::from_owner(false, size, super::fixture::OwnerFixture::with_storage(size, None));
+        h.owner.report_launch_presented();
+        h.settle();
+        h.owner.settle(32);
+
+        let color_group = h.owner.session().state().workspace.layout.panel_group(Panel::Color).unwrap();
+        h.owner.dispatch(UiAction::Customize { action: CustomizationAction::SetColumnCollapsed { group: color_group, collapsed: true } });
+        h.settle();
+        let color_col = h.owner.session().state().workspace.layout.collapsed_column_for_group(color_group).unwrap();
+        h.owner.dispatch(UiAction::Customize { action: CustomizationAction::SetColumnDrawers { column: color_col, drawers: false } });
+        h.owner.dispatch(UiAction::Customize { action: CustomizationAction::SetColumnAutoHide { column: color_col, auto_hide: true } });
+        h.owner.dispatch(UiAction::Invoke { command: CommandId::NewText });
+        h.settle();
+        h.owner.dispatch(UiAction::Text { action: TextAction::Write { write: TextWrite::text("Hi") } });
+        h.settle();
+
+        let (ptx, prx) = mpsc::channel();
+        let mut pts = Vec::new();
+        let mut y = 40.0;
+        while y < 960.0 {
+            let mut x = 200.0;
+            while x < 1400.0 {
+                pts.push([x, y]);
+                x += 20.0;
+            }
+            y += 20.0;
+        }
+        h.ui_tx.send(UiMsg::App(CapyUiEvent::QueryHits(pts.clone(), ptx), Delivery::Inline)).unwrap();
+        let hits = prx.recv_timeout(std::time::Duration::from_secs(5)).expect("probe settings bar more");
+        let more_key = format!("key: {}", 0x7365_7474_696e_6d6fu64);
+        let more_pt = pts.into_iter().zip(hits).find_map(|(p, hit)| hit.is_some_and(|s| s.contains(&more_key)).then_some(p)).expect("Settings bar More button");
+        h.mouse_click(ctk::MouseButton::Primary, more_pt);
+        let more_entry = h.shared.ui.presented_hits().regions.popover().expect("KeepClear More explicit host surface");
+        assert!(!more_entry.preset.closes_outside(), "desktop typing More is Explicit");
+
+        let strip = h.query(TargetQuery::Collapsed(Panel::Color)).expect("collapsed Color strip");
+        h.mouse_click(ctk::MouseButton::Primary, [strip.x + strip.width * 0.5, strip.y + strip.height * 0.5]);
+        let col_id = h.owner.session().open_surfaces().iter()
+            .find(|s| matches!(s.kind, SurfaceKind::ColumnStack { open_column, .. } if open_column == color_col))
+            .expect("auto-hide Color column stack").id();
+
+        let more_bounds = h.shared.ui.presented_hits().regions.surface_bounds(more_entry.id).expect("More bounds");
+        let inside_more = [more_bounds.x + more_bounds.width * 0.5, more_bounds.y + 44.0];
+        assert_eq!(
+            h.shared.ui.presented_hits().regions.opaque_hit_for(inside_more, ctk_scene::HitPointerKind::Mouse).and_then(|r| r.surface),
+            Some(more_entry.id),
+            "More surface id must win at the probed control offset",
+        );
+        h.mouse_click(ctk::MouseButton::Primary, inside_more);
+        assert!(
+            !h.owner.session().open_surfaces().iter().any(|s| s.id() == col_id),
+            "control press inside KeepClear More must close unrelated auto-hide Color column",
+        );
+        assert!(
+            h.shared.ui.presented_hits().regions.surfaces().iter().any(|e| e.id == more_entry.id),
+            "KeepClear More itself stays open",
+        );
+    }
+
+    #[test]
+    fn preview_cap_cancel_and_phone_slider_focus_keep_preview_open() {
+        use ctk_runtime::router::{InputTimestamp, RouterInput};
+        use layer_ui::{ToolbarControl, WorkspacePreset};
+
+        let size = [1600u32, 1000];
+        let mut h = PhoneRouterHarness::from_owner(false, size, super::fixture::OwnerFixture::with_storage(size, None));
+        h.owner.report_launch_presented();
+        h.settle();
+        h.owner.settle(32);
+
+        let mut ws = h.owner.session().state().workspace.clone();
+        ws.layout = WorkspacePreset::Painter.layout(h.owner.session().state().platform);
+        h.owner.dispatch(UiAction::RestoreWorkspace { workspace: Box::new(ws) });
+        h.settle();
+        let (rail, cap_tile) = h.owner.session().state().workspace.layout.panels.iter()
+            .find_map(|p| p.tiles().iter().find(|t| t.control == ToolbarControl::BrushSizeSlider).map(|t| (p.id, t.id)))
+            .expect("BrushSizeSlider");
+        h.owner.dispatch(UiAction::Customize {
+            action: layer_ui::CustomizationAction::SetSliderStyle {
+                panel: rail,
+                tile: cap_tile,
+                style: layer_ui::ToolbarSliderStyle { show_value: true, expand: false },
+            },
+        });
+        h.settle();
+        let mut pts = Vec::new();
+        let mut y = 60.0;
+        while y < 940.0 {
+            let mut x = 8.0;
+            while x < 220.0 { pts.push([x, y]); x += 10.0; }
+            y += 10.0;
+        }
+        let (ptx, prx) = mpsc::channel();
+        h.ui_tx.send(UiMsg::App(CapyUiEvent::QueryHits(pts.clone(), ptx), Delivery::Inline)).unwrap();
+        let hits = prx.recv_timeout(std::time::Duration::from_secs(5)).expect("probe toolbar hits");
+        let needle = format!("tile_id: {cap_tile}");
+        let cap_pt = pts.into_iter().zip(hits).find_map(|(p, hit)| hit.is_some_and(|s| s.contains(&needle)).then_some(p)).expect("size cap");
+
+        h.mouse_click(ctk::MouseButton::Primary, cap_pt);
+        let preview_id = h.shared.ui.presented_hits().regions.popover().expect("preview opened").id;
+
+        h.owner.clock.advance_ms(16);
+        let t = h.owner.clock.now_ns();
+        let _ = h.route(RouterInput::PointerMove { buttons: None, position_logical: cap_pt, scale: 1.0, modifiers: Default::default(), time: InputTimestamp::same(t) });
+        let _ = h.route(RouterInput::PointerButton { button: ctk::MouseButton::Primary, pressed: true, scale: 1.0, modifiers: Default::default(), press_grant: None, time: InputTimestamp::same(t + 1) });
+        h.settle();
+        assert!(h.shared.ui.presented_hits().regions.popover().is_some_and(|p| p.id == preview_id), "pressing same cap must not close preview on Down");
+        let _ = h.route(RouterInput::PointerMove { buttons: None, position_logical: [cap_pt[0] + 120.0, cap_pt[1]], scale: 1.0, modifiers: Default::default(), time: InputTimestamp::same(t + 2) });
+        let _ = h.route(RouterInput::PointerButton { button: ctk::MouseButton::Primary, pressed: false, scale: 1.0, modifiers: Default::default(), press_grant: None, time: InputTimestamp::same(t + 3) });
+        h.settle();
+        assert!(h.shared.ui.presented_hits().regions.popover().is_some_and(|p| p.id == preview_id), "cancelling press on same cap keeps preview open");
+
+        h.send_touch(&[(31, ctk::PointerPhase::Down, cap_pt)]);
+        assert!(h.shared.ui.presented_hits().regions.popover().is_some_and(|p| p.id == preview_id), "touch Down on same cap keeps preview open");
+        h.send_touch(&[(31, ctk::PointerPhase::Cancel, cap_pt)]);
+        assert!(h.shared.ui.presented_hits().regions.popover().is_some_and(|p| p.id == preview_id), "real touch Cancel on same cap keeps preview open");
+
+        h.mouse_click(ctk::MouseButton::Primary, cap_pt);
+        assert!(h.shared.ui.presented_hits().regions.popover().is_some(), "clean click on cap keeps preview open");
+
+        let mut ph = PhoneRouterHarness::new(false, [390, 844]);
+        ph.owner.report_launch_presented();
+        ph.settle();
+        ph.owner.settle(32);
+        let find_slider = |ph: &PhoneRouterHarness| -> [f32; 2] {
+            let mut pts = Vec::new();
+            let mut y = 120.0;
+            while y < 740.0 {
+                let mut x = 6.0;
+                while x < 386.0 { pts.push([x, y]); x += 12.0; }
+                y += 16.0;
+            }
+            let (ptx, prx) = mpsc::channel();
+            ph.ui_tx.send(UiMsg::App(CapyUiEvent::QueryHits(pts.clone(), ptx), Delivery::Inline)).unwrap();
+            let hits = prx.recv_timeout(std::time::Duration::from_secs(5)).expect("probe phone sliders");
+            pts.into_iter().zip(hits).find_map(|(p, hit)| {
+                hit.is_some_and(|s| s.contains("Slider(0)") || s.contains("SliderTrack(0)")).then_some(p)
+            }).expect("phone size slider")
+        };
+        for tap in 0..3 {
+            if ph.shared.ui.presented_hits().regions.popover().is_some() { break; }
+            let slider_pt = find_slider(&ph);
+            ph.owner.clock.advance_ms(600);
+            ph.send_touch(&[(10 + tap, ctk::PointerPhase::Down, slider_pt)]);
+            ph.send_touch(&[(10 + tap, ctk::PointerPhase::Up, slider_pt)]);
+        }
+        let phone_preview = ph.shared.ui.presented_hits().regions.popover().expect("phone slider preview").id;
+        ph.owner.runtime().non_canvas_focus.store(true, Ordering::Release);
+
+        let canvas_pt = [200.0, 260.0];
+        ph.send_touch(&[(20, ctk::PointerPhase::Down, canvas_pt)]);
+        assert!(!ph.owner.runtime().non_canvas_focus.load(Ordering::Acquire), "canvas Down ran focus_canvas");
+        assert!(
+            ph.shared.ui.presented_hits().regions.popover().is_some_and(|p| p.id == phone_preview),
+            "holding finger on phone canvas must not dismiss slider preview via focus_canvas before lift",
+        );
+        ph.send_touch(&[(20, ctk::PointerPhase::Cancel, canvas_pt)]);
+        assert!(
+            ph.shared.ui.presented_hits().regions.popover().is_some_and(|p| p.id == phone_preview),
+            "cancelling canvas finger keeps phone slider preview open",
+        );
+    }
+
+    #[test]
+    fn opacity_over_auto_hide_layers_swallows_click_on_old_margin_across_rebuild() {
+        use ctk_runtime::router::{InputTimestamp, RouterInput};
+        use layer_ui::{CustomizationAction, Panel, SurfaceKind};
+
+        let size = [1600u32, 1000];
+        let mut h = PhoneRouterHarness::from_owner(false, size, super::fixture::OwnerFixture::with_storage(size, None));
+        h.owner.report_launch_presented();
+        h.settle();
+        h.owner.settle(32);
+
+        let layers_group = h.owner.session().state().workspace.layout.panel_group(Panel::Layers).unwrap();
+        h.owner.dispatch(UiAction::Customize { action: CustomizationAction::SetColumnCollapsed { group: layers_group, collapsed: true } });
+        h.settle();
+        let col = h.owner.session().state().workspace.layout.collapsed_column_for_group(layers_group).unwrap();
+        h.owner.dispatch(UiAction::Customize { action: CustomizationAction::SetColumnDrawers { column: col, drawers: false } });
+        h.owner.dispatch(UiAction::Customize { action: CustomizationAction::SetColumnAutoHide { column: col, auto_hide: true } });
+        h.owner.dispatch(UiAction::Customize { action: CustomizationAction::ToggleColumnDrawer { group: layers_group, panel: Panel::Layers } });
+        h.settle();
+        let stack_id = h.owner.session().open_surfaces().iter()
+            .find(|s| matches!(s.kind, SurfaceKind::ColumnStack { open_column, .. } if open_column == col))
+            .expect("auto-hide Layers stack").id();
+
+        let stack_bounds = h.shared.ui.presented_hits().regions.surface_bounds(stack_id).expect("stack bounds");
+        let mut pts = Vec::new();
+        let mut y = stack_bounds.y + 8.0;
+        while y < stack_bounds.max_y() - 8.0 {
+            let mut x = stack_bounds.x + 8.0;
+            while x < stack_bounds.max_x() - 8.0 { pts.push([x, y]); x += 12.0; }
+            y += 12.0;
+        }
+        let (ptx, prx) = mpsc::channel();
+        h.ui_tx.send(UiMsg::App(CapyUiEvent::QueryHits(pts.clone(), ptx), Delivery::Inline)).unwrap();
+        let hits = prx.recv_timeout(std::time::Duration::from_secs(5)).expect("probe layers stack");
+        let row_pt = pts.iter().copied().zip(hits.iter()).find_map(|(p, hit)| {
+            hit.as_ref().is_some_and(|s| s.contains("LayerRow")).then_some(p)
+        }).expect("LayerRow inside auto-hide Layers stack");
+        let other_inside = pts.iter().copied().zip(hits.iter()).find_map(|(p, hit)| {
+            ((p[1] - row_pt[1]).abs() > 80.0 && hit.as_ref().is_some_and(|s| s.contains("GroupBody"))).then_some(p)
+        }).unwrap_or([stack_bounds.x + 12.0, stack_bounds.max_y() - 16.0]);
+
+        h.owner.clock.advance_ms(32);
+        let t0 = h.owner.clock.now_ns();
+        h.send_touch_at(&[(1, ctk::PointerPhase::Down, row_pt), (2, ctk::PointerPhase::Down, [row_pt[0] + 18.0, row_pt[1]])], t0, true);
+        h.send_touch_at(&[(1, ctk::PointerPhase::Up, row_pt), (2, ctk::PointerPhase::Up, [row_pt[0] + 18.0, row_pt[1]])], t0 + 30_000_000, true);
+        let regions_with_opacity = h.shared.ui.presented_hits().regions.clone();
+        let opacity_id = regions_with_opacity.popover().expect("Opacity popover over auto-hide Layers stack").id;
+        let opacity_bounds = regions_with_opacity.surface_bounds(opacity_id).expect("Opacity bounds");
+        let mut old_margin_pt = None;
+        let mut py = opacity_bounds.y + 4.0;
+        while py < opacity_bounds.max_y() - 4.0 && old_margin_pt.is_none() {
+            let mut px = opacity_bounds.x + 4.0;
+            while px < opacity_bounds.max_x() - 4.0 {
+                let p = [px, py];
+                if stack_bounds.contains(p)
+                    && regions_with_opacity.opaque_hit_for(p, ctk_scene::HitPointerKind::Mouse).and_then(|r| r.surface) == Some(opacity_id)
+                {
+                    old_margin_pt = Some(p);
+                    break;
+                }
+                px += 4.0;
+            }
+            py += 4.0;
+        }
+        let old_margin_pt = old_margin_pt.expect("point on Opacity popover overlapping auto-hide Layers stack");
+
+        let t1 = t0 + 80_000_000;
+        let _ = h.route(RouterInput::PointerMove { buttons: None, position_logical: other_inside, scale: 1.0, modifiers: Default::default(), time: InputTimestamp::same(t1) });
+        let _ = h.route(RouterInput::PointerButton { button: ctk::MouseButton::Primary, pressed: true, scale: 1.0, modifiers: Default::default(), press_grant: None, time: InputTimestamp::same(t1 + 1) });
+        let _ = h.route(RouterInput::PointerButton { button: ctk::MouseButton::Primary, pressed: false, scale: 1.0, modifiers: Default::default(), press_grant: None, time: InputTimestamp::same(t1 + 2) });
+
+        for _ in 0..4 {
+            h.owner.turn();
+            for message in h.owner.ui.try_iter() { let _ = h.ui_tx.send(message); }
+            let (tx, rx) = mpsc::channel();
+            h.ui_tx.send(UiMsg::App(CapyUiEvent::Sync(tx), Delivery::AfterRender)).unwrap();
+            rx.recv_timeout(std::time::Duration::from_secs(5)).expect("ui rebuild without presenting");
+        }
+        assert!(h.shared.ui.presented_hits().regions.popover().is_some_and(|p| p.id == opacity_id), "router still holds old presentation before present");
+
+        let t2 = t1 + 20_000_000;
+        let _ = h.route(RouterInput::PointerMove { buttons: None, position_logical: old_margin_pt, scale: 1.0, modifiers: Default::default(), time: InputTimestamp::same(t2) });
+        let _ = h.route(RouterInput::PointerButton { button: ctk::MouseButton::Primary, pressed: true, scale: 1.0, modifiers: Default::default(), press_grant: None, time: InputTimestamp::same(t2 + 1) });
+        let _ = h.route(RouterInput::PointerButton { button: ctk::MouseButton::Primary, pressed: false, scale: 1.0, modifiers: Default::default(), press_grant: None, time: InputTimestamp::same(t2 + 2) });
+        h.settle();
+        assert!(
+            h.owner.session().open_surfaces().iter().any(|s| s.id() == stack_id),
+            "clicking old Opacity margin after rebuild before presentation must keep auto-hide Layers stack open",
+        );
+    }
+
+    #[test]
+    fn size_preview_in_auto_hide_column_closes_with_parent_on_other_slider_press_and_cancel() {
+        use layer_ui::{CustomizationAction, Panel, SurfaceKind, ToolbarControl};
+
+        let size = [1600u32, 1000];
+        let mut h = PhoneRouterHarness::from_owner(false, size, super::fixture::OwnerFixture::with_storage(size, None));
+        h.owner.report_launch_presented();
+        h.settle();
+        h.owner.settle(32);
+
+        let mut ws = h.owner.session().state().workspace.clone();
+        ws.layout.insert_tools(Panel::Toolbar, None, &[ToolbarControl::BrushSizeSlider]).unwrap();
+        let size_tile = ws.layout.panel(Panel::Toolbar).unwrap().tiles().iter()
+            .find(|t| t.control == ToolbarControl::BrushSizeSlider).unwrap().id;
+        h.owner.dispatch(UiAction::RestoreWorkspace { workspace: Box::new(ws) });
+        h.settle();
+        let rail_panel = Panel::Toolbar;
+        h.owner.dispatch(UiAction::Customize {
+            action: CustomizationAction::SetSliderStyle {
+                panel: rail_panel,
+                tile: size_tile,
+                style: layer_ui::ToolbarSliderStyle { show_value: true, expand: false },
+            },
+        });
+        let rail_group = h.owner.session().state().workspace.layout.panel_group(rail_panel).unwrap();
+        h.owner.dispatch(UiAction::Customize { action: CustomizationAction::SetColumnCollapsed { group: rail_group, collapsed: true } });
+        h.settle();
+        let rail_col = h.owner.session().state().workspace.layout.collapsed_column_for_group(rail_group).unwrap();
+        h.owner.dispatch(UiAction::Customize { action: CustomizationAction::SetColumnDrawers { column: rail_col, drawers: false } });
+        h.owner.dispatch(UiAction::Customize { action: CustomizationAction::SetColumnAutoHide { column: rail_col, auto_hide: true } });
+        h.settle();
+
+        let other_slider = h.query(layer_ui_app::TargetQuery::SizeSlider).expect("slider in ToolSettings column");
+        let other_pt = [other_slider.x + other_slider.width * 0.5, other_slider.y + other_slider.height * 0.5];
+
+        let open_stack_and_preview = |h: &mut PhoneRouterHarness| -> (layer_ui::SurfaceId, layer_ui::SurfaceId) {
+            h.owner.dispatch(UiAction::Customize { action: CustomizationAction::ToggleColumnDrawer { group: rail_group, panel: rail_panel } });
+            h.settle();
+            let stack_id = h.owner.session().open_surfaces().iter()
+                .find(|s| matches!(s.kind, SurfaceKind::ColumnStack { open_column, .. } if open_column == rail_col))
+                .expect("open auto-hide toolbar stack").id();
+            let sb = h.shared.ui.presented_hits().regions.surface_bounds(stack_id).expect("stack bounds");
+            let mut pts = Vec::new();
+            let mut y = sb.y + 8.0;
+            while y < sb.max_y() - 8.0 {
+                let mut x = sb.x + 8.0;
+                while x < sb.max_x() - 8.0 { pts.push([x, y]); x += 10.0; }
+                y += 10.0;
+            }
+            let (ptx, prx) = mpsc::channel();
+            h.ui_tx.send(UiMsg::App(CapyUiEvent::QueryHits(pts.clone(), ptx), Delivery::Inline)).unwrap();
+            let hits = prx.recv_timeout(std::time::Duration::from_secs(5)).expect("probe toolbar stack");
+            let needle = format!("tile_id: {size_tile}");
+            let cap_pt = pts.into_iter().zip(hits).find_map(|(p, hit)| hit.is_some_and(|s| s.contains(&needle)).then_some(p)).expect("size cap inside auto-hide stack");
+            h.mouse_click(ctk::MouseButton::Primary, cap_pt);
+            let preview = h.shared.ui.presented_hits().regions.popover().expect("size preview");
+            assert_eq!(preview.parent, Some(stack_id), "preview is child of auto-hide stack");
+            (stack_id, preview.id)
+        };
+
+        let (stack_id, preview_id) = open_stack_and_preview(&mut h);
+        h.send_touch(&[(1, ctk::PointerPhase::Down, other_pt)]);
+        assert!(!h.owner.session().open_surfaces().iter().any(|s| s.id() == stack_id), "finger Down on another column must close auto-hide stack with its promoted preview");
+        assert!(h.shared.ui.presented_hits().regions.popover().is_none(), "promoted preview closes on Down with its parent");
+        h.send_touch(&[(1, ctk::PointerPhase::Cancel, other_pt)]);
+        assert!(!h.owner.session().open_surfaces().iter().any(|s| s.id() == stack_id), "Cancel keeps closed stack closed");
+        let _ = preview_id;
+
+        let (stack_id2, _preview_id2) = open_stack_and_preview(&mut h);
+        let t = h.owner.clock.now_ns() + 16_000_000;
+        h.send_touch_at(&[(2, ctk::PointerPhase::Down, other_pt)], t, false);
+        h.send_touch_at(&[(2, ctk::PointerPhase::Up, other_pt)], t + 20_000_000, false);
+        h.settle();
+        assert!(!h.owner.session().open_surfaces().iter().any(|s| s.id() == stack_id2), "queued Up after promoted Down leaves stack closed");
+        assert!(h.shared.ui.presented_hits().regions.popover().is_none(), "queued Up leaves promoted preview closed");
+    }
+
+    #[test]
+    fn zen_pinch_zooms_after_down_close_without_redraw_and_closes_edge_and_column() {
+        use layer_ui::{CommandId, ContactPhase, CustomizationAction, Edge, Panel, SurfaceKind};
+
+        let size = [1600u32, 1000];
+        let mut h = PhoneRouterHarness::from_owner(false, size, super::fixture::OwnerFixture::with_storage(size, None));
+        h.owner.report_launch_presented();
+        h.settle();
+        h.owner.settle(32);
+        h.set_finger_drawing(1);
+
+        let left_group = h.owner.session().state().workspace.layout.panel_group(Panel::Toolbar).unwrap();
+        h.owner.dispatch(UiAction::Customize { action: CustomizationAction::SetColumnCollapsed { group: left_group, collapsed: true } });
+        h.settle();
+        let left_col = h.owner.session().state().workspace.layout.collapsed_column_for_group(left_group).unwrap();
+        h.owner.dispatch(UiAction::Customize { action: CustomizationAction::SetColumnDrawers { column: left_col, drawers: false } });
+        h.owner.dispatch(UiAction::Customize { action: CustomizationAction::SetColumnAutoHide { column: left_col, auto_hide: true } });
+        h.owner.dispatch(UiAction::Invoke { command: CommandId::ZenMode });
+        h.settle();
+
+        let t = h.owner.clock.now_ns();
+        let _ = h.owner.app_mut().rt.session.input(layer_ui::UiInput::Pointer {
+            id: 51, phase: ContactPhase::Down, kind: layer_ui::PointerKind::Touch,
+            button: layer_ui::PointerButton::Primary, position: [4.0, 500.0], time_ns: t,
+        }).unwrap();
+        let mv = h.owner.app_mut().rt.session.input(layer_ui::UiInput::Pointer {
+            id: 51, phase: ContactPhase::Move, kind: layer_ui::PointerKind::Touch,
+            button: layer_ui::PointerButton::Primary, position: [90.0, 500.0], time_ns: t + 10_000_000,
+        }).unwrap();
+        let up = h.owner.app_mut().rt.session.input(layer_ui::UiInput::Pointer {
+            id: 51, phase: ContactPhase::Up, kind: layer_ui::PointerKind::Touch,
+            button: layer_ui::PointerButton::Primary, position: [90.0, 500.0], time_ns: t + 20_000_000,
+        }).unwrap();
+        let mut change = mv.change;
+        change.regions |= up.change.regions;
+        change.revision = up.change.revision;
+        h.owner.app_mut().rt.publish_snapshot(change, SnapshotSource::Action);
+        h.settle();
+        let zen_id = h.owner.session().open_surfaces().iter()
+            .find(|s| s.kind == SurfaceKind::ZenPeek { edge: Edge::Left })
+            .expect("Zen edge").id();
+        h.owner.dispatch(UiAction::Customize { action: CustomizationAction::ToggleColumnDrawer { group: left_group, panel: Panel::Toolbar } });
+        h.settle();
+        let col_id = h.owner.session().open_surfaces().iter()
+            .find(|s| matches!(s.kind, SurfaceKind::ColumnStack { open_column, .. } if open_column == left_col))
+            .expect("auto-hide column inside Zen edge").id();
+
+        let canvas_a = [900.0, 480.0];
+        let canvas_b = [1080.0, 480.0];
+        let cam0 = h.owner.session().camera().zoom;
+        let t0 = h.owner.clock.now_ns() + 16_000_000;
+        h.send_touch_at(&[(20, ctk::PointerPhase::Down, canvas_a)], t0, false);
+        h.send_touch_at(&[(21, ctk::PointerPhase::Down, canvas_b)], t0 + 16_000_000, false);
+        h.send_touch_at(
+            &[
+                (20, ctk::PointerPhase::Move, [canvas_a[0] - 80.0, canvas_a[1]]),
+                (21, ctk::PointerPhase::Move, [canvas_b[0] + 80.0, canvas_b[1]]),
+            ],
+            t0 + 32_000_000,
+            false,
+        );
+        h.send_touch_at(
+            &[
+                (20, ctk::PointerPhase::Up, [canvas_a[0] - 80.0, canvas_a[1]]),
+                (21, ctk::PointerPhase::Up, [canvas_b[0] + 80.0, canvas_b[1]]),
+            ],
+            t0 + 48_000_000,
+            true,
+        );
+        assert!(
+            !h.owner.session().open_surfaces().iter().any(|s| s.id() == zen_id || s.id() == col_id),
+            "pinch closes Zen edge and auto-hide column",
+        );
+        assert!(
+            (h.owner.session().camera().zoom - cam0).abs() > 0.01,
+            "pinch without redraw between fingers still zooms canvas",
+        );
+    }
+
+    #[test]
+    fn closing_size_preview_by_mouse_keeps_pending_finger_to_close_auto_hide_column() {
+        use layer_ui::{CustomizationAction, Panel, SurfaceKind, ToolbarControl};
+
+        let size = [1600u32, 1000];
+        let mut h = PhoneRouterHarness::from_owner(false, size, super::fixture::OwnerFixture::with_storage(size, None));
+        h.owner.report_launch_presented();
+        h.settle();
+        h.owner.settle(32);
+
+        let mut ws = h.owner.session().state().workspace.clone();
+        ws.layout.insert_tools(Panel::Toolbar, None, &[ToolbarControl::BrushSizeSlider]).unwrap();
+        let size_tile = ws.layout.panel(Panel::Toolbar).unwrap().tiles().iter()
+            .find(|t| t.control == ToolbarControl::BrushSizeSlider).unwrap().id;
+        h.owner.dispatch(UiAction::RestoreWorkspace { workspace: Box::new(ws) });
+        h.settle();
+        let rail_panel = Panel::Toolbar;
+        h.owner.dispatch(UiAction::Customize {
+            action: CustomizationAction::SetSliderStyle {
+                panel: rail_panel,
+                tile: size_tile,
+                style: layer_ui::ToolbarSliderStyle { show_value: true, expand: false },
+            },
+        });
+        let rail_group = h.owner.session().state().workspace.layout.panel_group(rail_panel).unwrap();
+        h.owner.dispatch(UiAction::Customize { action: CustomizationAction::SetColumnCollapsed { group: rail_group, collapsed: true } });
+        h.settle();
+        let rail_col = h.owner.session().state().workspace.layout.collapsed_column_for_group(rail_group).unwrap();
+        h.owner.dispatch(UiAction::Customize { action: CustomizationAction::SetColumnDrawers { column: rail_col, drawers: false } });
+        h.owner.dispatch(UiAction::Customize { action: CustomizationAction::SetColumnAutoHide { column: rail_col, auto_hide: true } });
+        h.settle();
+
+        h.owner.dispatch(UiAction::Customize { action: CustomizationAction::ToggleColumnDrawer { group: rail_group, panel: rail_panel } });
+        h.settle();
+        let stack_id = h.owner.session().open_surfaces().iter()
+            .find(|s| matches!(s.kind, SurfaceKind::ColumnStack { open_column, .. } if open_column == rail_col))
+            .expect("open auto-hide toolbar stack")
+            .id();
+
+        let sb = h.shared.ui.presented_hits().regions.surface_bounds(stack_id).expect("stack bounds");
+        let mut pts = Vec::new();
+        let mut y = sb.y + 4.0;
+        while y < sb.max_y() - 4.0 {
+            let mut x = sb.x + 4.0;
+            while x < sb.max_x() - 4.0 {
+                pts.push([x, y]);
+                x += 8.0;
+            }
+            y += 8.0;
+        }
+        let (ptx, prx) = mpsc::channel();
+        h.ui_tx.send(UiMsg::App(CapyUiEvent::QueryHits(pts.clone(), ptx), Delivery::Inline)).unwrap();
+        let hits = prx.recv_timeout(std::time::Duration::from_secs(5)).expect("probe toolbar stack");
+        let needle = format!("tile_id: {size_tile}");
+        let cap_pt = pts.iter().copied().zip(hits.iter())
+            .find_map(|(p, hit)| hit.as_ref().is_some_and(|s| s.contains(&needle)).then_some(p))
+            .expect("size cap inside auto-hide stack");
+
+        h.mouse_click(ctk::MouseButton::Primary, cap_pt);
+        let preview = h.shared.ui.presented_hits().regions.popover().expect("size preview open");
+        assert_eq!(preview.parent, Some(stack_id));
+
+        let regions_now = h.shared.ui.presented_hits().regions.clone();
+        let empty_in_stack = pts.iter().copied().find(|&p| {
+            regions_now.opaque_hit_for(p, ctk_scene::HitPointerKind::Mouse).is_some_and(|r| {
+                r.surface == Some(stack_id) && r.steer.is_none()
+            })
+        }).expect("empty space inside stack outside preview");
+
+        let canvas_pt = [900.0, 500.0];
+        assert!(regions_now.opaque_hit_for(canvas_pt, ctk_scene::HitPointerKind::Touch).is_none());
+
+        h.send_touch(&[(30, ctk::PointerPhase::Down, canvas_pt)]);
+        assert!(h.owner.session().open_surfaces().iter().any(|s| s.id() == stack_id), "finger Down waits for lift");
+        assert!(h.shared.ui.presented_hits().regions.popover().is_some(), "size preview waits for lift");
+
+        h.mouse_click(ctk::MouseButton::Primary, empty_in_stack);
+        assert!(h.shared.ui.presented_hits().regions.popover().is_none(), "mouse click in stack closes size preview");
+        assert!(h.owner.session().open_surfaces().iter().any(|s| s.id() == stack_id), "mouse click in stack leaves stack open");
+
+        h.send_touch(&[(30, ctk::PointerPhase::Up, canvas_pt)]);
+        assert!(
+            !h.owner.session().open_surfaces().iter().any(|s| s.id() == stack_id),
+            "lifting held finger after size preview closed must still close the auto-hide column",
+        );
+    }
+
+    #[test]
+    fn size_bookmark_works_after_mouse_dismissal_refused_during_touch_hold() {
+        use layer_ui::WorkspacePreset;
+
+        let size = [1600u32, 1000];
+        let mut h = PhoneRouterHarness::from_owner(false, size, super::fixture::OwnerFixture::with_storage(size, None));
+        h.owner.report_launch_presented();
+        h.settle();
+        h.owner.settle(32);
+
+        let mut ws = h.owner.session().state().workspace.clone();
+        ws.layout = WorkspacePreset::Painter.layout(h.owner.session().state().platform);
+        h.owner.dispatch(UiAction::RestoreWorkspace { workspace: Box::new(ws) });
+        h.settle();
+
+        let mut pts = Vec::new();
+        let mut y = 60.0;
+        while y < 940.0 {
+            let mut x = 6.0;
+            while x < 220.0 { pts.push([x, y]); x += 8.0; }
+            y += 8.0;
+        }
+        let (ptx, prx) = mpsc::channel();
+        h.ui_tx.send(UiMsg::App(CapyUiEvent::QueryHits(pts.clone(), ptx), Delivery::Inline)).unwrap();
+        let hits = prx.recv_timeout(std::time::Duration::from_secs(5)).expect("probe Painter sliders");
+        let size_pts: Vec<_> = pts.iter().copied().zip(hits.iter()).filter_map(|(p, hit)| {
+            hit.as_ref().is_some_and(|s| s.contains("ToolbarSize")).then_some(p)
+        }).collect();
+        let strength_pt = pts.iter().copied().zip(hits.iter()).find_map(|(p, hit)| {
+            hit.as_ref().is_some_and(|s| s.contains("ToolbarStrength")).then_some(p)
+        }).expect("Strength slider rail");
+
+        let mut held_pt = None;
+        for &p in &size_pts {
+            h.send_touch(&[(1, ctk::PointerPhase::Down, p)]);
+            if h.shared.ui.presented_hits().regions.popover().is_some() {
+                held_pt = Some(p);
+                break;
+            }
+            h.send_touch(&[(1, ctk::PointerPhase::Cancel, p)]);
+        }
+        let held_pt = held_pt.expect("holding Size thumb opens preview");
+        let preview = h.shared.ui.presented_hits().regions.popover().expect("open Size preview");
+
+        h.mouse_click(ctk::MouseButton::Primary, strength_pt);
+        assert!(
+            h.shared.ui.presented_hits().regions.popover().is_some_and(|p| p.id == preview.id),
+            "mouse click on Strength rail while Size thumb is held leaves Size preview open",
+        );
+
+        h.send_touch(&[(1, ctk::PointerPhase::Up, held_pt)]);
+        assert!(
+            h.shared.ui.presented_hits().regions.popover().is_some_and(|p| p.id == preview.id),
+            "lifting without moving keeps same Size preview ID open",
+        );
+
+        let regions = h.shared.ui.presented_hits().regions.clone();
+        let bm_rect = regions.0.iter()
+            .filter(|r| r.surface == Some(preview.id) && r.rect.width > 0.0 && r.rect.height > 0.0)
+            .min_by(|a, b| (a.rect.width * a.rect.height).total_cmp(&(b.rect.width * b.rect.height)))
+            .expect("bookmark button inside Size preview")
+            .rect;
+        let bm_pt = [bm_rect.x + bm_rect.width * 0.5, bm_rect.y + bm_rect.height * 0.5];
+        let bm_count = |h: &PhoneRouterHarness| {
+            let s = h.owner.session().state();
+            layer_ui_kit::components::brush_slider::bookmark_values_for(&s.settings, s.brush.preset, layer_ui::ToolbarNumericBinding::BrushSize).len()
+        };
+        let before = bm_count(&h);
+        h.mouse_click(ctk::MouseButton::Primary, bm_pt);
+        assert_ne!(bm_count(&h), before, "Size bookmark must remain interactive after refused mouse dismissal");
+    }
+
+    #[test]
+    fn shielded_phone_sheet_replaced_by_mouse_discards_waiting_finger_from_pinch() {
+        use layer_ui::Panel;
+        use layer_ui_app::TargetQuery;
+
+        for web_batch in [false, true] {
+            let mut h = PhoneRouterHarness::new(web_batch, [390, 844]);
+            h.set_finger_drawing(1);
+
+            let sheet = h.open_panel(Panel::Layers);
+            let layer_id = h.owner.session().state().layers[0].id;
+            let row = h.query(TargetQuery::LayerRow(layer_id)).expect("active layer row");
+            let a = [row.x + row.width * 0.43, row.y + row.height * 0.5];
+            let b = [row.x + row.width * 0.57, row.y + row.height * 0.5];
+            h.send_touch(&[(0, ctk::PointerPhase::Down, a), (1, ctk::PointerPhase::Down, b)]);
+            h.send_touch(&[(0, ctk::PointerPhase::Up, a), (1, ctk::PointerPhase::Up, b)]);
+            assert_eq!(
+                h.owner.session().state().layer_tools.opacity_popup,
+                Some(layer_id),
+                "web={web_batch}: two-finger tap opened Opacity over Layers sheet",
+            );
+            assert!(h.shared.ui.presented_hits().regions.popover().is_some());
+
+            let color_tile = h.owner.session().phone_layout().expect("phone layout")
+                .tiles.iter().enumerate()
+                .find_map(|(i, b)| {
+                    h.owner.runtime().snapshot.phone_bar.as_deref()
+                        .and_then(|bar| bar.tiles.get(i))
+                        .filter(|t| matches!(
+                            t.kind,
+                            layer_ui::PhoneTileKind::Control(
+                                layer_ui::ToolbarControl::Color | layer_ui::ToolbarControl::Panel { panel: Panel::Color }
+                            )
+                        ))
+                        .map(|_| [b.x + b.width * 0.5, b.y + b.height * 0.5])
+                })
+                .expect("Color tile in phone grid");
+
+            let p1 = [120.0, 200.0];
+            let p2 = [270.0, 200.0];
+            assert!(p1[1] < sheet.y - 40.0, "web={web_batch}: p1 is away from sheet edge");
+            assert!(h.shared.ui.presented_hits().regions.opaque_hit_for(p1, ctk_scene::HitPointerKind::Touch).is_none());
+
+            let cam0 = h.owner.session().camera().zoom;
+            let rev0 = h.owner.runtime().query().document_revision;
+            h.owner.clock.advance_ms(16);
+            let t0 = h.owner.clock.now_ns();
+            h.send_touch_at(&[(10, ctk::PointerPhase::Down, p1)], t0, true);
+            assert_eq!(h.owner.session().state().layer_tools.opacity_popup, Some(layer_id));
+
+            h.mouse_click(ctk::MouseButton::Primary, color_tile);
+            assert_eq!(
+                h.owner.session().state().layer_tools.opacity_popup,
+                None,
+                "web={web_batch}: Color click closes Opacity",
+            );
+            assert!(
+                h.owner.session().state().customization.drawer.as_ref().is_some_and(|d| d.is_color()),
+                "web={web_batch}: Color click replaces Layers with Color sheet",
+            );
+
+            let t1 = (h.owner.clock.now_ns() + 16_000_000).max(t0 + 60_000_000);
+            assert!(t1 - t0 < 500_000_000, "web={web_batch}: second finger arrives within 500 ms");
+            h.send_touch_at(&[(11, ctk::PointerPhase::Down, p2)], t1, true);
+            h.send_touch_at(
+                &[
+                    (10, ctk::PointerPhase::Move, [p1[0] - 80.0, p1[1]]),
+                    (11, ctk::PointerPhase::Move, [p2[0] + 80.0, p2[1]]),
+                ],
+                t1 + 16_000_000,
+                true,
+            );
+            h.send_touch_at(
+                &[
+                    (10, ctk::PointerPhase::Up, [p1[0] - 80.0, p1[1]]),
+                    (11, ctk::PointerPhase::Up, [p2[0] + 80.0, p2[1]]),
+                ],
+                t1 + 32_000_000,
+                true,
+            );
+
+            assert!(
+                (h.owner.session().camera().zoom - cam0).abs() < 1e-4,
+                "web={web_batch}: replaced shielded sheet must discard the waiting finger instead of joining the pinch (zoom {} vs {})",
+                h.owner.session().camera().zoom,
+                cam0,
+            );
+            assert_eq!(h.owner.runtime().query().document_revision, rev0, "web={web_batch}: no stroke painted");
+        }
+    }
+
+    #[test]
+    fn queued_stroke_paints_whole_after_zoom_right_click_and_menu_outside_tap() {
+        use ctk_runtime::router::{InputTimestamp, RouterInput};
+        use layer_ui::ApplicationMenu;
+        use layer_ui_app::TargetQuery;
+
+        let size = [1600u32, 1000];
+        let mut h = PhoneRouterHarness::from_owner(false, size, super::fixture::OwnerFixture::with_storage(size, None));
+        h.owner.report_launch_presented();
+        h.settle();
+        h.owner.settle(32);
+
+        let wa = h.owner.session().state().camera.work_area;
+        let c0 = [wa[0] + wa[2] * 0.45, wa[1] + wa[3] * 0.45];
+        let c1 = [c0[0] + 30.0, c0[1] + 12.0];
+        let c2 = [c0[0] + 64.0, c0[1] + 24.0];
+
+        let zoom_rect = h.query(TargetQuery::CanvasViewInfo).expect("CanvasViewInfo zoom opener");
+        let zoom_pt = [zoom_rect.x + zoom_rect.width * 0.5, zoom_rect.y + zoom_rect.height * 0.5];
+        h.mouse_click(ctk::MouseButton::Primary, zoom_pt);
+        assert!(h.shared.ui.presented_hits().regions.popover().is_some(), "Zoom popover open");
+
+        let rev0 = h.owner.runtime().query().document_revision;
+        let _ = h.take_owner_events();
+        h.owner.clock.advance_ms(16);
+        let t = h.owner.clock.now_ns();
+        let _ = h.route(RouterInput::PointerMove { buttons: None, position_logical: c0, scale: 1.0, modifiers: Default::default(), time: InputTimestamp::same(t) });
+        let _ = h.route(RouterInput::PointerButton { button: ctk::MouseButton::Secondary, pressed: true, scale: 1.0, modifiers: Default::default(), press_grant: None, time: InputTimestamp::same(t + 1) });
+        let _ = h.route(RouterInput::PointerButton { button: ctk::MouseButton::Secondary, pressed: false, scale: 1.0, modifiers: Default::default(), press_grant: None, time: InputTimestamp::same(t + 2) });
+        let _ = h.route(RouterInput::PointerButton { button: ctk::MouseButton::Primary, pressed: true, scale: 1.0, modifiers: Default::default(), press_grant: None, time: InputTimestamp::same(t + 3) });
+        let _ = h.route(RouterInput::PointerMove { buttons: Some(ctk_runtime::router::MouseButtons(0b1)), position_logical: c1, scale: 1.0, modifiers: Default::default(), time: InputTimestamp::same(t + 4) });
+        let _ = h.route(RouterInput::PointerMove { buttons: Some(ctk_runtime::router::MouseButtons(0b1)), position_logical: c2, scale: 1.0, modifiers: Default::default(), time: InputTimestamp::same(t + 5) });
+        let _ = h.route(RouterInput::PointerButton { button: ctk::MouseButton::Primary, pressed: false, scale: 1.0, modifiers: Default::default(), press_grant: None, time: InputTimestamp::same(t + 6) });
+        let events = h.take_owner_events();
+        assert_eq!(
+            events.iter().filter(|&&e| e == "pointer").count(),
+            4,
+            "left-button stroke queued right after Zoom right-click dismissal must deliver Down, Moves and Up whole: {events:?}",
+        );
+        h.settle();
+        h.owner.settle(32);
+        assert!(h.shared.ui.presented_hits().regions.popover().is_none(), "Zoom closed");
+        assert!(h.owner.runtime().query().document_revision > rev0, "queued left-button stroke painted document");
+
+        let menu_rect = h.query(TargetQuery::Menu(ApplicationMenu::File)).expect("File menu button");
+        let menu_pt = [menu_rect.x + menu_rect.width * 0.5, menu_rect.y + menu_rect.height * 0.5];
+        h.mouse_click(ctk::MouseButton::Primary, menu_pt);
+        assert!(h.shared.ui.presented_hits().regions.menu().is_some(), "File menu open");
+
+        let rev1 = h.owner.runtime().query().document_revision;
+        let _ = h.take_owner_events();
+        h.owner.clock.advance_ms(16);
+        let t2 = h.owner.clock.now_ns();
+        let m0 = [c0[0], c0[1] + 40.0];
+        let m1 = [m0[0] + 30.0, m0[1] + 10.0];
+        let m2 = [m0[0] + 64.0, m0[1] + 20.0];
+        let _ = h.send_touch_at(&[(1, ctk::PointerPhase::Down, m0)], t2, false);
+        let _ = h.send_touch_at(&[(1, ctk::PointerPhase::Up, m0)], t2 + 8_000_000, false);
+        let _ = h.route(RouterInput::PointerMove { buttons: None, position_logical: m0, scale: 1.0, modifiers: Default::default(), time: InputTimestamp::same(t2 + 10_000_000) });
+        let _ = h.route(RouterInput::PointerButton { button: ctk::MouseButton::Primary, pressed: true, scale: 1.0, modifiers: Default::default(), press_grant: None, time: InputTimestamp::same(t2 + 11_000_000) });
+        let _ = h.route(RouterInput::PointerMove { buttons: Some(ctk_runtime::router::MouseButtons(0b1)), position_logical: m1, scale: 1.0, modifiers: Default::default(), time: InputTimestamp::same(t2 + 12_000_000) });
+        let _ = h.route(RouterInput::PointerMove { buttons: Some(ctk_runtime::router::MouseButtons(0b1)), position_logical: m2, scale: 1.0, modifiers: Default::default(), time: InputTimestamp::same(t2 + 13_000_000) });
+        let _ = h.route(RouterInput::PointerButton { button: ctk::MouseButton::Primary, pressed: false, scale: 1.0, modifiers: Default::default(), press_grant: None, time: InputTimestamp::same(t2 + 14_000_000) });
+        let events2 = h.take_owner_events();
+        assert_eq!(
+            events2.iter().filter(|&&e| e == "pointer").count(),
+            4,
+            "mouse stroke queued right after outside finger tap on menu must deliver whole: {events2:?}",
+        );
+        h.settle();
+        h.owner.settle(32);
+        assert!(h.shared.ui.presented_hits().regions.menu().is_none(), "menu closed");
+        assert!(h.owner.runtime().query().document_revision > rev1, "queued mouse stroke painted document");
+    }
+
+    #[test]
+    fn queued_click_on_size_bookmark_after_escape_does_nothing() {
+        use ctk_runtime::router::{InputTimestamp, RouterInput};
+        use layer_ui::WorkspacePreset;
+
+        let size = [1600u32, 1000];
+        let mut h = PhoneRouterHarness::from_owner(false, size, super::fixture::OwnerFixture::with_storage(size, None));
+        h.owner.report_launch_presented();
+        h.settle();
+        h.owner.settle(32);
+
+        let mut ws = h.owner.session().state().workspace.clone();
+        ws.layout = WorkspacePreset::Painter.layout(h.owner.session().state().platform);
+        h.owner.dispatch(UiAction::RestoreWorkspace { workspace: Box::new(ws) });
+        h.settle();
+
+        let mut pts = Vec::new();
+        let mut y = 60.0;
+        while y < 940.0 {
+            let mut x = 6.0;
+            while x < 220.0 { pts.push([x, y]); x += 8.0; }
+            y += 8.0;
+        }
+        let (ptx, prx) = mpsc::channel();
+        h.ui_tx.send(UiMsg::App(CapyUiEvent::QueryHits(pts.clone(), ptx), Delivery::Inline)).unwrap();
+        let hits = prx.recv_timeout(std::time::Duration::from_secs(5)).expect("probe Painter sliders");
+        let size_pts: Vec<_> = pts.iter().copied().zip(hits.iter()).filter_map(|(p, hit)| {
+            hit.as_ref().is_some_and(|s| s.contains("ToolbarSize")).then_some(p)
+        }).collect();
+
+        let open_preview = |h: &mut PhoneRouterHarness| -> [f32; 2] {
+            let mut held_pt = None;
+            for &p in &size_pts {
+                h.send_touch(&[(1, ctk::PointerPhase::Down, p)]);
+                if h.shared.ui.presented_hits().regions.popover().is_some() {
+                    held_pt = Some(p);
+                    break;
+                }
+                h.send_touch(&[(1, ctk::PointerPhase::Cancel, p)]);
+            }
+            let held_pt = held_pt.expect("holding Size thumb opens preview");
+            h.send_touch(&[(1, ctk::PointerPhase::Up, held_pt)]);
+            let regions = h.shared.ui.presented_hits().regions.clone();
+            let preview = regions.popover().expect("open Size preview");
+            let bm_rect = regions.0.iter()
+                .filter(|r| r.surface == Some(preview.id) && r.rect.width > 0.0 && r.rect.height > 0.0)
+                .min_by(|a, b| (a.rect.width * a.rect.height).total_cmp(&(b.rect.width * b.rect.height)))
+                .expect("bookmark button inside Size preview")
+                .rect;
+            [bm_rect.x + bm_rect.width * 0.5, bm_rect.y + bm_rect.height * 0.5]
+        };
+        let bm_count = |h: &PhoneRouterHarness| {
+            let s = h.owner.session().state();
+            layer_ui_kit::components::brush_slider::bookmark_values_for(&s.settings, s.brush.preset, layer_ui::ToolbarNumericBinding::BrushSize).len()
+        };
+
+        let escape_key = ctk::KeyEvent::from(ctk::KeyPress {
+            keysym: ctk::text_edit::KEYSYM_ESCAPE,
+            utf8: String::new(),
+            modifiers: Default::default(),
+        });
+
+        for sync_after_escape in [false, true] {
+            let bm_pt = open_preview(&mut h);
+            let before = bm_count(&h);
+            h.owner.clock.advance_ms(16);
+            let t = h.owner.clock.now_ns();
+            let send_click = |h: &mut PhoneRouterHarness| {
+                let _ = h.route(RouterInput::PointerMove { buttons: None, position_logical: bm_pt, scale: 1.0, modifiers: Default::default(), time: InputTimestamp::same(t + 1) });
+                let _ = h.route(RouterInput::PointerButton { button: ctk::MouseButton::Primary, pressed: true, scale: 1.0, modifiers: Default::default(), press_grant: None, time: InputTimestamp::same(t + 2) });
+                let _ = h.route(RouterInput::PointerButton { button: ctk::MouseButton::Primary, pressed: false, scale: 1.0, modifiers: Default::default(), press_grant: None, time: InputTimestamp::same(t + 3) });
+            };
+            if sync_after_escape {
+                h.ui_tx.send(UiMsg::Key { key: escape_key.clone(), input_ns: t }).unwrap();
+                h.sync_ui_only();
+                send_click(&mut h);
+            } else {
+                h.with_ui_paused(|h| {
+                    h.ui_tx.send(UiMsg::Key { key: escape_key.clone(), input_ns: t }).unwrap();
+                    send_click(h);
+                });
+            }
+            h.settle();
+            assert!(h.shared.ui.presented_hits().regions.popover().is_none(), "sync={sync_after_escape}: Escape closed Size preview");
+            assert_eq!(bm_count(&h), before, "sync={sync_after_escape}: queued click on Size bookmark after Escape must do nothing");
+        }
+
+        h.owner.dispatch(UiAction::Customize {
+            action: layer_ui::CustomizationAction::SetPanelVisible { panel: layer_ui::Panel::Layers, visible: true },
+        });
+        h.owner.dispatch(UiAction::MovePanel {
+            panel: layer_ui::Panel::Layers,
+            target: layer_ui::DockTarget::Edge { edge: layer_ui::Edge::Right, outer: false },
+            viewport: [1600.0, 1000.0],
+        });
+        h.settle();
+        h.owner.settle(32);
+        let slider = h.query(layer_ui_app::TargetQuery::LayerOpacitySlider).expect("docked Layers header opacity slider");
+        assert!(slider.width > 30.0, "opacity slider width: {slider:?}");
+        let op_pt = |frac: f32| [slider.x + slider.width * frac, slider.y + slider.height * 0.5];
+
+        for lift_a_first in [true, false] {
+            assert!((h.owner.session().state().layers[0].opacity - 1.0).abs() < 0.01);
+
+            let bm_pt = open_preview(&mut h);
+            let bm_before = bm_count(&h);
+            let undo0 = h.owner.session().engine().undo_len();
+            h.owner.clock.advance_ms(16);
+            let t = h.owner.clock.now_ns();
+            let (a0, a1, a2, a3) = (op_pt(0.85), op_pt(0.55), op_pt(0.25), op_pt(0.15));
+
+            h.with_ui_paused(|h| {
+                h.ui_tx.send(UiMsg::Key { key: escape_key.clone(), input_ns: t }).unwrap();
+                h.send_touch_at(&[(11, ctk::PointerPhase::Down, a0)], t + 2_000_000, false);
+                h.send_touch_at(&[(11, ctk::PointerPhase::Move, a1)], t + 4_000_000, false);
+                h.send_touch_at(&[(12, ctk::PointerPhase::Down, bm_pt)], t + 6_000_000, false);
+                h.send_touch_at(&[(11, ctk::PointerPhase::Move, a2)], t + 8_000_000, false);
+                if lift_a_first {
+                    h.send_touch_at(&[(11, ctk::PointerPhase::Up, a2)], t + 10_000_000, false);
+                    h.send_touch_at(&[(12, ctk::PointerPhase::Up, bm_pt)], t + 12_000_000, false);
+                } else {
+                    h.send_touch_at(&[(12, ctk::PointerPhase::Up, bm_pt)], t + 10_000_000, false);
+                    h.send_touch_at(&[(11, ctk::PointerPhase::Move, a3)], t + 12_000_000, false);
+                    h.send_touch_at(&[(11, ctk::PointerPhase::Up, a3)], t + 14_000_000, false);
+                }
+            });
+            h.settle();
+            h.owner.settle(32);
+
+            let op_after = h.owner.session().state().layers[0].opacity;
+            let expected_max = if lift_a_first { 0.40 } else { 0.30 };
+            assert!(
+                h.shared.ui.presented_hits().regions.popover().is_none(),
+                "lift_a_first={lift_a_first}: Escape closed Size preview",
+            );
+            assert_eq!(
+                bm_count(&h),
+                bm_before,
+                "lift_a_first={lift_a_first}: rejected finger B on old Size bookmark must do nothing",
+            );
+            assert!(
+                op_after < expected_max,
+                "lift_a_first={lift_a_first}: opacity slider must keep following finger A past B's press (got {op_after})",
+            );
+            assert_eq!(
+                h.owner.session().engine().undo_len(),
+                undo0 + 1,
+                "lift_a_first={lift_a_first}: slider drag must complete as exactly one undo step",
+            );
+            h.send_touch(&[(11, ctk::PointerPhase::Move, op_pt(0.95))]);
+            h.send_touch(&[(12, ctk::PointerPhase::Move, op_pt(0.95))]);
+            h.owner.settle(32);
+            assert!(
+                (h.owner.session().state().layers[0].opacity - op_after).abs() < 0.01,
+                "lift_a_first={lift_a_first}: no slider capture left after lifting A and B",
+            );
+            h.owner.dispatch(UiAction::Invoke { command: layer_ui::CommandId::Undo });
+            h.settle();
+            h.owner.settle(32);
+            assert_eq!(
+                h.owner.session().engine().undo_len(),
+                undo0,
+                "lift_a_first={lift_a_first}: single Undo pops the one slider edit",
+            );
+            assert!(
+                (h.owner.session().state().layers[0].opacity - 1.0).abs() < 0.01,
+                "lift_a_first={lift_a_first}: single Undo reverts the whole opacity drag",
+            );
+        }
     }
 }

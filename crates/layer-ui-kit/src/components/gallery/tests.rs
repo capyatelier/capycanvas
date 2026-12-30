@@ -1849,7 +1849,7 @@ fn paint_view_header(theme: &CapyTheme, chrome: WindowChromeState, viewport: [f3
     let build = |hover: Option<LocalHit>| {
         let content = mounted::HeaderContent { geometry: &geometry, model: model(), drag: None, edit_drag: None, canvas_info: true, tools: &[], header_offers: None,
             color_pair: None, active_workspace: None, workspace_fallback: layer_ui::MessageId::WORKSPACE_WORKSPACES, workspace_ready: true,
-            settings_open: false, zen_mode: false, zen_icon: "capy-looking-up", drawer: None, zen_hidden: false, open_menu: None };
+            settings_open: false, zen_mode: false, zen_icon: "capy-looking-up", drawer: None, fixed_settings: false, zen_hidden: false, open_menu: None };
         let mut content = Some(content);
         let mut mounted_at = None;
         let mut comps = Components::new(ctk_scene::CornerCurve::SQUIRCLE);

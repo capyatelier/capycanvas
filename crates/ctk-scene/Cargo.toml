@@ -6,4 +6,5 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+contact-gestures = { path = "../contact-gestures" }
 display-geometry = { path = "../display-geometry" }

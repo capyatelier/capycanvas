@@ -754,7 +754,7 @@ fn fill_with_drawing_off_navigation_only_chord_starts_no_region_request() {
         (2, ContactPhase::Up, [260.0, 260.0], 80 * ms),
     ];
     for (id, phase, pos, t) in seq {
-        let reply = s.canvas_touch_nav(id, phase, pos, vp, false, true, t, TouchCancelReason::Rollback).unwrap();
+        let reply = s.canvas_touch_nav(id, phase, pos, vp, false, true, t, TouchCancelReason::Rollback, &[]).unwrap();
         assert!(!reply.paint);
     }
     assert!(s.renderer_mut().region_requests.is_empty());

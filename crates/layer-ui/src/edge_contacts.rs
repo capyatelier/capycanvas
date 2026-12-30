@@ -59,13 +59,13 @@ impl<R: CanvasRenderer> UiSession<R> {
     pub fn canvas_touch(&mut self, id: u64, phase: ContactPhase, position: [f32; 2],
         viewport: [f32; 2], gesture_candidate: bool, time_ns: u64,
         cancel_reason: TouchCancelReason) -> Result<InputReply, String> {
-        self.canvas_touch_nav(id, phase, position, viewport, gesture_candidate, false, time_ns, cancel_reason)
+        self.canvas_touch_nav(id, phase, position, viewport, gesture_candidate, false, time_ns, cancel_reason, &[])
     }
 
     #[allow(clippy::too_many_arguments)]
     pub fn canvas_touch_nav(&mut self, id: u64, phase: ContactPhase, position: [f32; 2],
         viewport: [f32; 2], gesture_candidate: bool, navigation_only: bool, time_ns: u64,
-        cancel_reason: TouchCancelReason) -> Result<InputReply, String> {
+        cancel_reason: TouchCancelReason, dismiss_surfaces: &[SurfaceId]) -> Result<InputReply, String> {
         if phase == ContactPhase::Down {
             self.touch.navigation_only = navigation_only || (self.touch.navigation_only && self.touch.contacts.active());
         }
@@ -84,7 +84,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             let mut edge = self.input(UiInput::EdgeContact { id, phase, kind: PointerKind::Touch,
                 contact: EdgeContact::Free, position: point, viewport, time_ns })?;
             if !active && edge.handled && phase == ContactPhase::Move {
-                let cancelled = self.input_inner(pointer(ContactPhase::Cancel), TouchCancelReason::Rollback)?;
+                let cancelled = self.input_inner(pointer(ContactPhase::Cancel), TouchCancelReason::Rollback, &[])?;
                 edge.change = edge.change.merged(cancelled.change);
                 edge.cancel_paint = true;
                 edge.paint_cancelled = cancelled.paint_cancelled;
@@ -94,7 +94,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                 return Ok(edge);
             }
         }
-        let mut reply = self.input_inner(pointer(phase), cancel_reason)?;
+        let mut reply = self.input_inner(pointer(phase), cancel_reason, dismiss_surfaces)?;
         reply.change = held.merged(reply.change);
         Ok(reply)
     }

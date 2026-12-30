@@ -969,6 +969,7 @@ mod tests {
             let scene = ctk::SceneAssembly::standalone([400.0, 400.0], 1.0, ctk_scene::CornerCurve::SQUIRCLE, |ctx| {
                 let _ = components::surface::drawer_surface_with_style(
                     ctx, &theme, &geom, custom, Some(ctk_scene::GlassMode::ElevatedBlur), false, tabs, ctk_scene::TransformId::ROOT,
+                    ctk::SurfaceSlot(0), components::surface::DrawerShellHit::None,
                 );
             });
             let panel_tint = scene.display_list.commands.iter().find_map(|cmd| match cmd {

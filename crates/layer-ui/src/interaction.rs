@@ -162,30 +162,13 @@ pub enum PointerButton {
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct ChromeFacts {
-    /// Native title-bar grab (or DOM header contact), including WM-owned grabs.
     pub held: bool,
-    /// Native tool-tile DND only. DragWorkspace owns its own Zen lifecycle.
     pub dragging: bool,
     pub popup_open: bool,
-    #[serde(default)]
-    pub opens_popup: bool,
-    /// Actual animated columns from shared layout, for outside contact.
-    #[serde(default)]
-    pub expanded_panel: Option<crate::PanelExpansion>,
-    /// Actual animated content drawer; origin hit-testing stays in Rust.
-    #[serde(default)]
-    pub content_drawer: Option<crate::Bounds>,
-    #[serde(default)]
-    pub drawer_connection: Option<crate::Bounds>,
     #[serde(default)]
     pub quick_menu: Option<crate::Bounds>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub quick_menu_tabs: Vec<crate::Bounds>,
-    #[serde(default)]
-    pub keep_quick_menu: bool,
-    /// Native/DOM tab hit for the current contact; labels have host-measured widths.
-    #[serde(default)]
-    pub contact_tab: Option<crate::Panel>,
     #[serde(default)]
     pub settings_bar_popover: Option<crate::Bounds>,
 }
@@ -195,7 +178,7 @@ pub struct ChromeFacts {
 pub enum ChromeEvent {
     Refresh,
     Motion,
-    Contact { position: [f32; 2] },
+    Contact,
 }
 
 /// Positions are logical window units for chrome, physical canvas pixels for

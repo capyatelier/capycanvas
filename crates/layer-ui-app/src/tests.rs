@@ -16,6 +16,7 @@ mod font_drawer;
 mod slider_handoff;
 mod stale_controls;
 mod stale_dialogs;
+mod surfaces;
 
 use layer_ui::{
     BubbleAction, BubbleGrab, CloseDecision, CommandId, ContactPhase, CustomizationAction,
@@ -52,14 +53,14 @@ impl OutcomeActions for crate::UiEventOutcome {
     }
     fn ui_actions(&self) -> impl DoubleEndedIterator<Item = &UiAction> {
         self.ops.iter().filter_map(|op| match op {
-            AppOutputOp::Action(SessionCommand::Ui(a)) => Some(a),
+            AppOutputOp::Action(SessionCommand::Ui { action: a, .. }) => Some(a),
             _ => None,
         })
     }
 
     fn into_ui_actions(self) -> impl DoubleEndedIterator<Item = UiAction> {
         self.ops.into_iter().filter_map(|op| match op {
-            AppOutputOp::Action(SessionCommand::Ui(a)) => Some(a),
+            AppOutputOp::Action(SessionCommand::Ui { action: a, .. }) => Some(a),
             _ => None,
         })
     }
@@ -127,6 +128,110 @@ impl WorkspaceHost {
     pub(super) fn pointer_hover(&mut self, pos: Option<[f32; 2]>, now: u64) -> crate::UiEventOutcome {
         self.pointer_hover_with(pos, pos.map(|_| ctk::PointerSource::Mouse { button: ctk::MouseButton::Primary }), KeyModifiers::default(), now)
     }
+}
+
+pub(crate) struct TestRouter {
+    shared: Arc<ctk_runtime::state::RuntimeCore>,
+    router: ctk_runtime::router::InputRouter,
+    ui_rx: std::sync::mpsc::Receiver<ctk_runtime::state::ShellUiMsg>,
+}
+
+impl TestRouter {
+    pub(crate) fn new() -> Self {
+        struct NoopWake;
+        impl ctk_runtime::platform::LoopWaker for NoopWake { fn wake(&self) {} fn wait_until(&self, _: Option<u64>) {} }
+        let shared = Arc::new(ctk_runtime::state::RuntimeCore::default());
+        let (ui_tx, ui_rx) = std::sync::mpsc::channel();
+        let router = ctk_runtime::router::InputRouter::new(
+            Arc::clone(&shared),
+            ctk_runtime::state::CompSender::new(std::sync::mpsc::channel().0, Arc::new(NoopWake)),
+            ctk_runtime::state::ShellUiSender::from_channel(ui_tx),
+        );
+        Self { shared, router, ui_rx }
+    }
+
+    pub(crate) fn sync(&self, regions: ctk_scene::HitTestRegions) {
+        self.shared.ui.set_hit_regions(regions);
+    }
+
+    fn drain(&mut self, host: &mut WorkspaceHost, vp: [f32; 2]) -> crate::UiEventOutcome {
+        let mut out = crate::UiEventOutcome::default();
+        for msg in self.ui_rx.try_iter() {
+            match msg {
+                ctk_runtime::state::ShellUiMsg::SurfacesDismissed { ids, input_ns, .. } => {
+                    let res = host.dismiss_surfaces(&ids, input_ns);
+                    self.shared.ui.set_live_surfaces(host.live_surfaces().into_iter().map(|e| e.id).collect());
+                    out.merge_changes(&res);
+                    out.ops.extend(res.ops);
+                }
+                ctk_runtime::state::ShellUiMsg::Pointer { phase, source, position_logical, modifiers, press_grant, popup_state, input_ns, .. } => {
+                    let ev = ctk::PointerEvent::from_source(source, phase, position_logical, vp, input_ns)
+                        .with_modifiers(modifiers)
+                        .with_press_grant(press_grant);
+                    let res = host.dispatch_pointer_routed(ev, (0, None, None), popup_state);
+                    self.shared.ui.set_live_surfaces(host.live_surfaces().into_iter().map(|e| e.id).collect());
+                    out.merge_changes(&res);
+                    out.ops.extend(res.ops);
+                }
+                _ => {}
+            }
+        }
+        out
+    }
+
+    pub(crate) fn mouse(
+        &mut self,
+        host: &mut WorkspaceHost,
+        phase: ctk::PointerPhase,
+        pos: [f32; 2],
+        vp: [f32; 2],
+        scale: f32,
+        now_ns: u64,
+    ) -> crate::UiEventOutcome {
+        let time = ctk_runtime::router::InputTimestamp::same(now_ns);
+        let modifiers = ctk::KeyModifiers::default();
+        self.router.handle(ctk_runtime::router::RouterInput::PointerMove { buttons: None, position_logical: pos, scale, modifiers, time }, |_| {});
+        let _ = self.ui_rx.try_iter().count();
+        match phase {
+            ctk::PointerPhase::Down | ctk::PointerPhase::Up => {
+                self.router.handle(ctk_runtime::router::RouterInput::PointerButton {
+                    button: ctk::MouseButton::Primary,
+                    pressed: phase == ctk::PointerPhase::Down,
+                    scale,
+                    modifiers,
+                    press_grant: None,
+                    time,
+                }, |_| {});
+            }
+            _ => {}
+        }
+        self.drain(host, vp)
+    }
+
+    pub(crate) fn touch(
+        &mut self,
+        host: &mut WorkspaceHost,
+        slot: i32,
+        phase: ctk::PointerPhase,
+        pos: [f32; 2],
+        (vp, scale): ([f32; 2], f32),
+        now_ns: u64,
+    ) -> crate::UiEventOutcome {
+        let contact = ctk_runtime::router::TouchInput {
+            slot,
+            phase,
+            position_logical: Some(pos),
+            press_grant: None,
+            time: ctk_runtime::router::InputTimestamp::same(now_ns),
+        };
+        if let Some(frame) = ctk_runtime::router::RouterInput::touch_frame(scale, vec![contact]) {
+            self.router.handle(frame, |_| {});
+        }
+        self.drain(host, vp)
+    }
+}
+
+impl WorkspaceHost {
     pub(super) fn scroll_event(&mut self, pos: [f32; 2], delta: [f32; 2], now: u64) -> crate::UiEventOutcome {
         self.scroll_event_for_scene(ctk::ScrollInput::new(pos, delta, now), 0, None)
     }
@@ -581,12 +686,12 @@ fn bubble_homing_samples_paint_hit_and_accessibility_in_one_app_frame() {
     let mut session = test_session();
     let mut host = WorkspaceHost::new();
     let viewport = [1600., 1000.];
-    let send = |session: &mut UiSession<DummyRenderer>, grab, phase, position| {
-        session.dispatch(UiAction::Bubble { action: BubbleAction::Drag { grab, phase, position, viewport, velocity: None } }).unwrap();
+    let send = |session: &mut UiSession<DummyRenderer>, grab, phase, position, drop_under| {
+        session.dispatch(UiAction::Bubble { action: BubbleAction::Drag { grab, phase, position, viewport, velocity: None, drop_under } }).unwrap();
     };
     let source = BubbleGrab::Variant { variant: ToolVariant::BrushPreset { id: 1 } };
     for (phase, pos) in [(ContactPhase::Down, [120., 200.]), (ContactPhase::Move, [400., 300.]), (ContactPhase::Up, [400., 300.])] {
-        send(&mut session, source, phase, pos);
+        send(&mut session, source, phase, pos, layer_ui::DropSurface::Canvas);
     }
     let mut snap = snap_from(&mut session, None, 1);
     let bubble_id = snap.bubbles[0].view.id;
@@ -596,9 +701,11 @@ fn bubble_homing_samples_paint_hit_and_accessibility_in_one_app_frame() {
     host.update_snapshot(snap.clone(), 0);
     host.build_scene(viewport, 1., Some(true), 0);
     let grab = BubbleGrab::Rim { id: bubble_id };
-    send(&mut session, grab, ContactPhase::Down, [start[0] + radius, start[1]]);
+    let drop_at = |pos| host.drop_surface_at(pos, crate::host::DraggedSurface::Bubble(Some(bubble_id)));
+    let rim_start = [start[0] + radius, start[1]];
+    send(&mut session, grab, ContactPhase::Down, rim_start, drop_at(rim_start));
     let target = [start[0] + 100., layer_ui::HEADER_HEIGHT * 0.5];
-    send(&mut session, grab, ContactPhase::Move, target);
+    send(&mut session, grab, ContactPhase::Move, target, drop_at(target));
     let mut last = start;
     let mut samples = 0;
     for step in 1..=16 {
@@ -628,7 +735,7 @@ fn bubble_homing_samples_paint_hit_and_accessibility_in_one_app_frame() {
         assert_eq!(host.target_rect(TargetQuery::Bubble(bubble_id)), Some(rect));
     }
     assert!(samples > 1, "the owner supplies intermediate homing samples");
-    send(&mut session, grab, ContactPhase::Up, target);
+    send(&mut session, grab, ContactPhase::Up, target, host.drop_surface_at(target, crate::host::DraggedSurface::Bubble(Some(bubble_id))));
     host.update_snapshot(snap_from(&mut session, Some(&snap), 18), 150_000_000);
     host.build_scene(viewport, 1., Some(true), 150_000_000);
     assert!(host.target_rect(TargetQuery::Bubble(bubble_id)).is_none());
@@ -1204,14 +1311,26 @@ fn zoom_readout_popover_runs_shared_items_fields_and_navigation_until_escape() {
     let menu = session.zoom_menu();
 
     assert!(click(&mut host, center(readout), 1).ui_actions().next().is_none());
-    let receipt = host.build_scene(viewport, 1.0, Some(true), 3).scene.hit_regions.1.expect("zoom popover receipt");
-    assert!(receipt.bounds.rect.max_y() <= readout.y && receipt.bounds.pointer.is_some());
+    let built = host.build_scene(viewport, 1.0, Some(true), 3);
+    let receipt = built.scene.hit_regions.popover().expect("zoom popover receipt");
+    let zoom_outline = built.scene.display_list.commands.iter().rev().find_map(|cmd| match cmd {
+        DrawCmd::Popover { outline, transform, .. } => {
+            let world = outline.transformed(
+                built.scene.transforms.world_offset(*transform),
+                built.scene.transforms.effective_scale(*transform),
+            );
+            (built.scene.hit_regions.opaque_hit_for(center(world.rect), ctk_scene::HitPointerKind::Mouse).and_then(|r| r.surface) == Some(receipt.id))
+                .then_some(world)
+        }
+        _ => None,
+    }).expect("zoom painted popover outline");
+    assert!(zoom_outline.rect.max_y() <= readout.y && zoom_outline.pointer.is_some());
     let level = menu.menu.sections.iter().flatten().position(|i| i.action == Some(UiAction::SetZoom { zoom: 2.0 })).unwrap();
     let row = center(part(&host, W::ZoomItem(level)).unwrap());
     host.pointer_event(ContactPhase::Down, PointerButton::Primary, row, viewport, 4);
     assert!(host.pointer_event(ContactPhase::Up, PointerButton::Primary, [row[0] - 400., row[1]], viewport, 4).ui_actions().next().is_none(), "a press released off its row activates nothing");
     assert!(click(&mut host, row, 4).ui_actions().any(|a| *a == UiAction::SetZoom { zoom: 2.0 }));
-    assert!(host.build_scene(viewport, 1.0, Some(true), 6).scene.hit_regions.1.is_none());
+    assert!(host.build_scene(viewport, 1.0, Some(true), 6).scene.hit_regions.popover().is_none());
 
     click(&mut host, center(readout), 7);
     host.build_scene(viewport, 1.0, Some(true), 9);
@@ -1229,10 +1348,10 @@ fn zoom_readout_popover_runs_shared_items_fields_and_navigation_until_escape() {
     let button = center(part(&host, W::ZoomButton(rotate)).unwrap());
     let pressed = click(&mut host, button, 12);
     assert!(pressed.ui_actions().any(|a| *a == UiAction::Invoke { command: CommandId::RotateRight }));
-    assert!(host.build_scene(viewport, 1.0, Some(true), 14).scene.hit_regions.1.is_some());
+    assert!(host.build_scene(viewport, 1.0, Some(true), 14).scene.hit_regions.popover().is_some());
     let escape = KeyPress { keysym: ctk::text_edit::KEYSYM_ESCAPE, utf8: String::new(), modifiers: KeyModifiers::default() };
     assert!(host.key_event(&escape, 15).consumed);
-    assert!(host.build_scene(viewport, 1.0, Some(true), 16).scene.hit_regions.1.is_none());
+    assert!(host.build_scene(viewport, 1.0, Some(true), 16).scene.hit_regions.popover().is_none());
     assert_eq!(host.focused_a11y_node(), Some(crate::a11y::CANVAS_VIEW_INFO_NODE_ID));
 }
 
@@ -1995,7 +2114,7 @@ fn a_touch_or_pen_down_on_a_coasting_brushes_list_stops_it_and_drags_immediately
     let has_selection = |ops: &[AppOutputOp]| {
         ops.iter().any(|op| matches!(
             op,
-            AppOutputOp::Action(SessionCommand::Ui(UiAction::SelectBrush { .. } | UiAction::SelectToolGroup { .. } | UiAction::Control { .. }))
+            AppOutputOp::Action(SessionCommand::Ui { action: UiAction::SelectBrush { .. } | UiAction::SelectToolGroup { .. } | UiAction::Control { .. }, .. })
         ))
     };
     let choice_point = |list: &PresentedList| list.row_shown_at(list.host.scroll_offset(list.key)).0;
@@ -2115,7 +2234,7 @@ fn a_finger_holding_a_list_caught_past_its_end_keeps_it_there_through_a_rebuild_
 fn a_click_or_tap_on_a_moving_brushes_list_meets_the_row_where_it_shows() {
     let selections = |ops: &[AppOutputOp]| -> Vec<UiAction> {
         ops.iter().filter_map(|op| match op {
-            AppOutputOp::Action(SessionCommand::Ui(action @ (UiAction::SelectBrush { .. } | UiAction::SelectToolGroup { .. }))) => Some(action.clone()),
+            AppOutputOp::Action(SessionCommand::Ui { action: action @ (UiAction::SelectBrush { .. } | UiAction::SelectToolGroup { .. }), .. }) => Some(action.clone()),
             _ => None,
         }).collect()
     };
@@ -2149,7 +2268,7 @@ fn a_tap_selects_the_row_once_the_compositor_stops_a_fling_outside_scroll_view()
     let has_selection = |ops: &[AppOutputOp]| {
         ops.iter().any(|op| matches!(
             op,
-            AppOutputOp::Action(SessionCommand::Ui(UiAction::SelectBrush { .. } | UiAction::SelectToolGroup { .. }))
+            AppOutputOp::Action(SessionCommand::Ui { action: UiAction::SelectBrush { .. } | UiAction::SelectToolGroup { .. }, .. })
         ))
     };
     for cancel_explicitly in [true, false] {
@@ -2238,7 +2357,7 @@ fn a_mouse_click_on_a_coasting_brushes_list_stops_fling_freezes_and_selects_pres
     };
     let selections_in = |ops: &[AppOutputOp]| -> Vec<UiAction> {
         ops.iter().filter_map(|op| match op {
-            AppOutputOp::Action(SessionCommand::Ui(action @ (UiAction::SelectBrush { .. } | UiAction::SelectToolGroup { .. }))) => Some(action.clone()),
+            AppOutputOp::Action(SessionCommand::Ui { action: action @ (UiAction::SelectBrush { .. } | UiAction::SelectToolGroup { .. }), .. }) => Some(action.clone()),
             _ => None,
         }).collect()
     };
@@ -2775,17 +2894,17 @@ fn tool_panel_places_clickable_dynamics_after_the_numeric_captions() {
     };
     assert!(click(&mut host, point, 1).consumed);
     let view = host.build_scene(viewport, 1., Some(true), 3);
-    let first = view.scene.hit_regions.1.expect("presented pen dynamics popover");
-    assert!(!first.consume_outside && host.native_popup_a11y().is_none());
-    let pointer = view.scene.display_list.commands.iter().find_map(|cmd| match cmd {
+    let first = view.scene.hit_regions.popover().expect("presented pen dynamics popover");
+    assert!(!first.preset.blocks_canvas(ctk_scene::HitPointerKind::Mouse) && host.native_popup_a11y().is_none());
+    let (outline, pointer) = view.scene.display_list.commands.iter().find_map(|cmd| match cmd {
         DrawCmd::Popover { outline, transform, .. } =>
-            outline.pointer.map(|pointer| world_rect_of_cmd(&view.scene, pointer.bounds(), *transform)), _ => None,
+            outline.pointer.map(|pointer| (outline.transformed(view.scene.transforms.world_offset(*transform), 1.0), world_rect_of_cmd(&view.scene, pointer.bounds(), *transform))), _ => None,
     }).expect("Pen dynamics uses the anchored popup pointer");
-    let body = first.bounds.rect;
+    let body = outline.rect;
     assert_eq!(body.width, 320., "280px native content plus the widget margins and padding");
-    let toward = if body.y >= first.opener.max_y() { body.y - 2. } else { body.max_y() + 2. };
-    assert!(first.contains([pointer.x + pointer.width * 0.5, toward], view.scene.hit_regions.corner_curve()));
-    assert!(!first.contains([body.x, body.y], view.scene.hit_regions.corner_curve()));
+    let toward = if pointer.y < body.y { body.y - 2. } else { body.max_y() + 2. };
+    assert!(view.scene.hit_regions.opaque_hit_for([pointer.x + pointer.width * 0.5, toward], ctk_scene::HitPointerKind::Mouse).is_some_and(|r| r.surface == Some(first.id)));
+    assert!(view.scene.hit_regions.opaque_hit_for([body.x, body.y], ctk_scene::HitPointerKind::Mouse).is_none_or(|r| r.surface != Some(first.id)));
     assert!(body.x >= 6. && body.max_x() <= viewport[0] - 6.);
     host.record_submitted_scene(1);
     host.ack_scene_presented(1);
@@ -2804,7 +2923,7 @@ fn tool_panel_places_clickable_dynamics_after_the_numeric_captions() {
     }
     let field = popup_tree.nodes.iter().find(|(_, n)| n.author_id() == Some("tool-setting-flow@pressure")).expect("editable pressure amount").1.bounds().unwrap();
     let point = [(field.x0 + field.x1) as f32 * 0.5, (field.y0 + field.y1) as f32 * 0.5];
-    assert!(first.bounds.contains(point, view.scene.hit_regions.corner_curve()) && click(&mut host, point, 4).consumed);
+    assert!(outline.contains(point, view.scene.hit_regions.corner_curve()) && click(&mut host, point, 4).consumed);
     assert!(host.ime_state().enabled);
     let key = |sym, text: &str| KeyPress { keysym: sym, utf8: text.into(), modifiers: KeyModifiers::default() };
     host.key_event(&key(0x33, "3"), 6);
@@ -2822,21 +2941,21 @@ fn tool_panel_places_clickable_dynamics_after_the_numeric_captions() {
     host.key_event(&key(0x39, "9"), 11);
     let cancel = host.key_event(&key(ctk::text_edit::KEYSYM_ESCAPE, ""), 12);
     assert!(cancel.consumed && cancel.ui_actions().next().is_none() && !host.ime_state().enabled);
-    assert_eq!(host.build_scene(viewport, 1., Some(true), 13).scene.hit_regions.1.unwrap().generation, first.generation);
+    assert_eq!(host.build_scene(viewport, 1., Some(true), 13).scene.hit_regions.popover().unwrap().id, first.id);
     assert!(host.key_event(&key(ctk::text_edit::KEYSYM_ESCAPE, ""), 14).consumed);
-    assert!(host.build_scene(viewport, 1., Some(true), 15).scene.hit_regions.1.is_none());
+    assert!(host.build_scene(viewport, 1., Some(true), 15).scene.hit_regions.popover().is_none());
     assert_eq!(host.focused_a11y_node(), Some(opener));
     assert!(a11y_action(&mut host, accesskit::Action::Click, opener, None, 16).consumed);
-    let second = host.build_scene(viewport, 1.25, Some(true), 17).scene.hit_regions.1.unwrap();
-    assert_ne!(first.generation, second.generation);
+    let second = host.build_scene(viewport, 1.25, Some(true), 17).scene.hit_regions.popover().unwrap();
+    assert_ne!(first.id, second.id);
     assert!(host.open_menu_popup(layer_ui::ApplicationMenu::File, ctk_scene::Rect::new(80., 10., 35., 20.), 19));
     let menu = host.build_scene(viewport, 1.25, Some(true), 19).scene.hit_regions.4.expect("in-window menu");
     assert!(!host.dismiss_menu(menu.generation + 99).consumed);
     assert!(host.dismiss_menu(menu.generation).consumed);
     assert!(!host.dismiss_menu(menu.generation).consumed);
     assert!(host.build_scene(viewport, 1.25, Some(true), 20).scene.hit_regions.4.is_none());
-    assert!(!host.dismiss_transient(Some(first.generation)).consumed);
-    assert!(host.dismiss_transient(Some(second.generation)).consumed);
+    assert!(!host.dismiss_transient(Some(first.id.value)).consumed);
+    assert!(host.dismiss_transient(Some(second.id.value)).consumed);
 }
 
 #[test]
@@ -5464,6 +5583,7 @@ fn panel_group_drag_and_bubble_move_reuse_cached_commands_via_stable_transforms(
             position: [120.0, 200.0],
             viewport,
             velocity: None,
+            drop_under: host.drop_surface_at([120.0, 200.0], crate::host::DraggedSurface::None),
         },
     });
     let _ = session.dispatch(UiAction::Bubble {
@@ -5473,6 +5593,7 @@ fn panel_group_drag_and_bubble_move_reuse_cached_commands_via_stable_transforms(
             position: [400.0, 300.0],
             viewport,
             velocity: None,
+            drop_under: host.drop_surface_at([400.0, 300.0], crate::host::DraggedSurface::None),
         },
     });
     let _ = session.dispatch(UiAction::Bubble {
@@ -5482,6 +5603,7 @@ fn panel_group_drag_and_bubble_move_reuse_cached_commands_via_stable_transforms(
             position: [400.0, 300.0],
             viewport,
             velocity: None,
+            drop_under: host.drop_surface_at([400.0, 300.0], crate::host::DraggedSurface::None),
         },
     });
     let b_snap = snap_from(&mut session, None, 20);
@@ -8902,7 +9024,7 @@ fn unmount_of_dragged_bubble_clears_capture_drag_cursor_and_transform() {
         (ContactPhase::Up, [400.0, 300.0]),
     ] {
         let _ = session.dispatch(UiAction::Bubble {
-            action: BubbleAction::Drag { grab, phase, position: pos, viewport, velocity: None },
+            action: BubbleAction::Drag { grab, phase, position: pos, viewport, velocity: None, drop_under: layer_ui::DropSurface::Canvas },
         });
     }
     let with_bubble = snap_from(&mut session, None, 2);
@@ -9708,6 +9830,7 @@ fn two_simultaneous_panel_placements_keep_distinct_mounts_tables_and_scroll_stat
         columns: vec![vec![Panel::Layers]],
         compact: false,
         quick_menu: None,
+        opener: None,
     });
     snap.customization = Arc::new(cust);
 
@@ -9758,7 +9881,7 @@ fn mounted_numeric_ime_follows_focus_between_dock_and_drawer_with_retained_scene
         layer_properties: None, tool_set: None, sets_column: false, picker: None,
         anchor: layer_ui::DrawerAnchor::Header { id: header_id },
         dismissal: layer_ui::DrawerDismissal::OutsideContact,
-        tabs: None, columns: vec![vec![Panel::ToolSettings]], compact: false, quick_menu: None,
+        tabs: None, columns: vec![vec![Panel::ToolSettings]], compact: false, quick_menu: None, opener: None,
     });
     snap.customization = Arc::new(cust);
     let mut host = WorkspaceHost::new();
@@ -10929,6 +11052,7 @@ fn with_layers_header_drawer(snap: Arc<UiSnapshot>) -> Arc<UiSnapshot> {
         columns: vec![vec![Panel::Layers]],
         compact: false,
         quick_menu: None,
+        opener: None,
     });
     s.customization = Arc::new(cust);
     Arc::new(s)
@@ -11504,23 +11628,40 @@ fn layer_opacity_popover_binds_only_the_current_mount_layer_and_owner_receipt() 
         doc.layer_tools.opacity_surface = surface;
         doc.layer_tools.opacity_generation = time;
         host.update_snapshot(Arc::new(snap.clone()), time);
-        host.build_scene(vp, 1., Some(false), time).scene.hit_regions.1
+        let built = host.build_scene(vp, 1., Some(false), time);
+        built.scene.hit_regions.popover().map(|entry| {
+            let outline = built.scene.display_list.commands.iter().rev().find_map(|cmd| match cmd {
+                DrawCmd::Popover { outline, transform, .. } => {
+                    let world = outline.transformed(
+                        built.scene.transforms.world_offset(*transform),
+                        built.scene.transforms.effective_scale(*transform),
+                    );
+                    let pt = [world.rect.x + world.rect.width * 0.5, world.rect.y + world.rect.height * 0.5];
+                    (built.scene.hit_regions.opaque_hit_for(pt, ctk_scene::HitPointerKind::Mouse).and_then(|r| r.surface) == Some(entry.id))
+                        .then_some(world)
+                }
+                _ => None,
+            }).expect("opacity painted popover outline");
+            (entry, outline, built.scene.hit_regions)
+        })
     };
     assert!(publish(&mut host, &mut snap, 0, 1).is_none());
     assert!(!host.dismiss_transient(None).consumed);
-    let receipt = publish(&mut host, &mut snap, ctk::hash_key(mount), 2).expect("matching mounted layer opens its opacity number");
-    assert!(!receipt.consume_outside);
+    let (receipt, receipt_outline, receipt_regions) = publish(&mut host, &mut snap, ctk::hash_key(mount), 2).expect("matching mounted layer opens its opacity number");
+    assert!(!receipt.preset.blocks_canvas(ctk_scene::HitPointerKind::Mouse));
     let tree = host.build_accessibility_tree();
     let curve = layer_ui::CAPY_CORNER_CURVE;
     let in_popup = |name| tree.nodes.iter().filter(move |(_, node)| node.author_id() == Some(name)
-        && node.bounds().is_some_and(|r| receipt.bounds.contains([((r.x0+r.x1)*0.5) as f32, ((r.y0+r.y1)*0.5) as f32], curve)));
+        && node.bounds().is_some_and(|r| receipt_outline.contains([((r.x0+r.x1)*0.5) as f32, ((r.y0+r.y1)*0.5) as f32], curve)));
     assert_eq!(in_popup("layer-opacity").count(), 1);
     let slider = in_popup("layer-opacity-slider").next().unwrap().0;
     let mut parts = 0;
     for (rect, hit) in host.latest_layout().hits.iter().filter(|(_, hit)| hit.mount == mount) {
         if matches!(host.latest_layout().parts.panel(*hit), Some((_, PanelPart::Slider { id: crate::SliderId::LayerOpacity(id), .. }
             | PanelPart::NumericReadout { id: crate::SliderId::LayerOpacity(id), .. })) if id == layer) {
-            assert!(receipt.bounds.contains([rect.x+rect.width*0.5, rect.y+rect.height*0.5], curve));
+            let pt = [rect.x + rect.width * 0.5, rect.y + rect.height * 0.5];
+            assert!(receipt_outline.contains(pt, curve));
+            assert_eq!(receipt_regions.opaque_hit_for(pt, ctk_scene::HitPointerKind::Mouse).and_then(|r| r.surface), Some(receipt.id));
             parts += 1;
         }
     }
@@ -11531,10 +11672,10 @@ fn layer_opacity_popover_binds_only_the_current_mount_layer_and_owner_receipt() 
         UiAction::Control { input: layer_ui::ControlInput::Activate { action, .. } }
             if matches!(action.as_ref(), UiAction::Effect { action: layer_ui::EffectAction::LayerOpacity { layer: id, opacity } } if *id == layer && (*opacity - 0.37).abs() < 0.001)
     )));
-    let next = publish(&mut host, &mut snap, ctk::hash_key(mount), 4).unwrap();
-    assert_ne!(receipt.generation, next.generation);
-    assert!(!host.dismiss_transient(Some(receipt.generation)).consumed);
-    assert!(host.dismiss_transient(Some(next.generation)).ui_actions().any(|a|
+    let (next, _, _) = publish(&mut host, &mut snap, ctk::hash_key(mount), 4).unwrap();
+    assert_ne!(receipt.id, next.id);
+    assert!(!host.dismiss_transient(Some(receipt.id.value)).consumed);
+    assert!(host.dismiss_transient(Some(next.id.value)).ui_actions().any(|a|
         matches!(a, UiAction::Layer { action: LayerAction::CloseOpacity { generation: Some(4) } })));
     let escape = KeyPress { keysym: ctk::text_edit::KEYSYM_ESCAPE, utf8: String::new(), modifiers: Default::default() };
     let closed = host.key_event(&escape, 5);
@@ -15661,7 +15802,7 @@ fn sketch_drawer_category_taps_replace_the_mounted_brushes_without_reopening() {
                     let mut change = UiChange::default();
                     for op in out.ops {
                         match op {
-                            AppOutputOp::Action(SessionCommand::Ui(action)) => {
+                            AppOutputOp::Action(SessionCommand::Ui { action, .. }) => {
                                 change = change.merged(session.dispatch(action.clone()).unwrap());
                                 actions.push(action);
                             }
@@ -16574,7 +16715,7 @@ impl ContactRig {
         let mut actions = Vec::new();
         for op in out.ops {
             match op {
-                AppOutputOp::Action(SessionCommand::Ui(action)) => { self.session.dispatch(action.clone()).unwrap(); actions.push(action); }
+                AppOutputOp::Action(SessionCommand::Ui { action, .. }) => { self.session.dispatch(action.clone()).unwrap(); actions.push(action); }
                 AppOutputOp::Action(SessionCommand::Chrome { event, facts, viewport }) => { self.session.input(layer_ui::UiInput::Chrome { event, facts, viewport }).unwrap(); }
                 _ => {}
             }
@@ -16756,7 +16897,7 @@ fn a_tile_carried_off_its_toolbar_is_let_go_when_the_toolbar_closes_or_the_tile_
             for phase in [ContactPhase::Move, ContactPhase::Move, ContactPhase::Up] { h.contact(phase, to); }
             assert!(!h.host.has_active_drag() && h.bubbles().iter().all(|(_, lifted)| !lifted), "{case}: nothing is still carried");
             let (panel, tile, _) = tile(&h);
-            let next = BubbleAction::Drag { grab: BubbleGrab::Tile { panel, tile }, phase: ContactPhase::Down, position: to, viewport: ContactRig::VIEWPORT, velocity: None };
+            let next = BubbleAction::Drag { grab: BubbleGrab::Tile { panel, tile }, phase: ContactPhase::Down, position: to, viewport: ContactRig::VIEWPORT, velocity: None, drop_under: h.host.drop_surface_at(to, crate::host::DraggedSurface::None) };
             assert!(h.session.dispatch(UiAction::Bubble { action: next }).is_ok(), "{case}: another tile can be carried");
         }
     }
@@ -18125,7 +18266,7 @@ fn claim_rig() -> ClaimRig {
     scenes.push((PalettesRoomy, palettes(&mut roomy, roomy_viewport), roomy_viewport));
     let grab = layer_ui::BubbleGrab::Variant { variant: layer_ui::ToolVariant::BrushPreset { id: 1 } };
     for (phase, position) in [(ContactPhase::Down, [120., 200.]), (ContactPhase::Move, [700., 360.]), (ContactPhase::Up, [700., 360.])] {
-        session.dispatch(UiAction::Bubble { action: layer_ui::BubbleAction::Drag { grab, phase, position, viewport, velocity: None } }).unwrap();
+        session.dispatch(UiAction::Bubble { action: layer_ui::BubbleAction::Drag { grab, phase, position, viewport, velocity: None, drop_under: layer_ui::DropSurface::Canvas } }).unwrap();
     }
     scenes.push((Bubble, snap_with_n_layers(&apply_host_measurements(&mut session, viewport, 1., 2), 40), viewport));
     for (scene, wheel) in [(ClaimScene::ColorDrawer, ColorWheelHost::Drawer), (ClaimScene::ColorBubble, ColorWheelHost::Bubble)] {
@@ -20507,7 +20648,7 @@ fn escape_and_back_close_the_title_bar_editor_exactly_like_cancel() {
         (session, columns)
     };
     let (cancelled, columns) = close_editor(&|_| crate::UiEventOutcome {
-        ops: vec![AppOutputOp::Action(SessionCommand::Ui(HeaderAction::Cancel.action()))], consumed: true, ..Default::default()
+        ops: vec![AppOutputOp::Action(SessionCommand::ui(HeaderAction::Cancel.action()))], consumed: true, ..Default::default()
     });
     assert!(!cancelled.state().customization.header_editing);
     let escape = |host: &mut WorkspaceHost| host.key_event(&ctk::KeyPress { keysym: ctk::text_edit::KEYSYM_ESCAPE, utf8: String::new(), modifiers: Default::default() }, 2);
@@ -21210,6 +21351,7 @@ fn every_non_bubble_circle_corner_draw_command_is_a_true_circle_or_pill() {
                         position: pos,
                         viewport,
                         velocity: None,
+                        drop_under: layer_ui::DropSurface::Canvas,
                     },
                 });
             }
@@ -21538,7 +21680,7 @@ fn color_wheel_session(host: ColorWheelHost, viewport: [f32; 2]) -> UiSession<Du
     if let ColorWheelHost::Drawer = host { sketch.dispatch(UiAction::ActivateHeaderItem { id: color }).unwrap(); }
     else {
         for (phase, position) in [(ContactPhase::Down, [120., 200.]), (ContactPhase::Move, [700., 400.]), (ContactPhase::Up, [700., 400.])] {
-            sketch.dispatch(UiAction::Bubble { action: layer_ui::BubbleAction::Drag { grab: layer_ui::BubbleGrab::Header { id: color }, phase, position, viewport, velocity: None } }).unwrap();
+            sketch.dispatch(UiAction::Bubble { action: layer_ui::BubbleAction::Drag { grab: layer_ui::BubbleGrab::Header { id: color }, phase, position, viewport, velocity: None, drop_under: layer_ui::DropSurface::Canvas } }).unwrap();
         }
     }
     sketch
@@ -26091,7 +26233,7 @@ fn menus_and_popovers_emit_the_same_glass_command_as_a_drawer() {
                 let _ = host.pointer_click(click_center(zoom_btn), viewport, t + 10_000_000);
                 t += 500_000_000;
                 let zoom_scene = host.build_scene_with_theme(viewport, 1.0, theme, t);
-                assert!(zoom_scene.scene.hit_regions.1.is_some(), "{label}: zoom popover opened");
+                assert!(zoom_scene.scene.hit_regions.popover().is_some(), "{label}: zoom popover opened");
                 assert_eq!(extract_popover(&zoom_scene.scene), drawer, "{label}: zoom popover must match drawer glass");
                 let _ = host.dismiss_transient(None);
 
@@ -26622,9 +26764,39 @@ fn ios_popup_menus_expose_activatable_items_and_dismiss_via_escape_and_outside_t
 
     let escape = KeyPress { keysym: ctk::text_edit::KEYSYM_ESCAPE, utf8: String::new(), modifiers: KeyModifiers::default() };
     let outside_tap = |host: &mut WorkspaceHost, vp: [f32; 2], t: u64| {
+        use ctk_runtime::router::{InputRouter, InputTimestamp, RouterInput, TouchInput};
+        use ctk_runtime::state::{CompSender, RuntimeCore, ShellUiMsg, ShellUiSender};
+        use std::sync::mpsc;
+
+        struct NoopWake;
+        impl ctk_runtime::platform::LoopWaker for NoopWake {
+            fn wake(&self) {}
+            fn wait_until(&self, _: Option<u64>) {}
+        }
+
+        let built = host.build_scene(vp, 2.0, Some(true), t);
+        let shared = Arc::new(RuntimeCore::default());
+        shared.ui.publish_presented_hits(1, built.scene.hit_regions);
+        let (ui_tx, ui_rx) = mpsc::channel();
+        let mut router = InputRouter::new(
+            Arc::clone(&shared),
+            CompSender::new(mpsc::channel().0, Arc::new(NoopWake)),
+            ShellUiSender::from_channel(ui_tx),
+        );
         let pt = [vp[0] - 8.0, vp[1] - 8.0];
-        let _ = host.dispatch_pointer(ctk::PointerEvent::from_source(ctk::PointerSource::Touch { id: 77 }, ctk::PointerPhase::Down, pt, vp, t));
-        let _ = host.dispatch_pointer(ctk::PointerEvent::from_source(ctk::PointerSource::Touch { id: 77 }, ctk::PointerPhase::Up, pt, vp, t + 20_000_000));
+        for (phase, at) in [(ctk::PointerPhase::Down, t), (ctk::PointerPhase::Up, t + 20_000_000)] {
+            router.handle(RouterInput::Touch {
+                scale: 2.0,
+                contacts: vec![TouchInput {
+                    slot: 77, phase, position_logical: Some(pt), press_grant: None, time: InputTimestamp::same(at),
+                }],
+            }, |_| {});
+        }
+        for msg in ui_rx.try_iter() {
+            if let ShellUiMsg::SurfacesDismissed { ids, input_ns, .. } = msg {
+                let _ = host.dismiss_surfaces(&ids, input_ns);
+            }
+        }
     };
 
     let viewport = [1366.0_f32, 1024.0_f32];
@@ -27726,7 +27898,7 @@ fn touch_taps_on_same_layer_title_across_two_mounts_never_pair() {
     let bubble_pos = [edge.x - 40.0, docked_title.1.y + 186.0];
     for (phase, pos) in [(ContactPhase::Down, [120.0, 200.0]), (ContactPhase::Move, bubble_pos), (ContactPhase::Up, bubble_pos)] {
         let _ = session.dispatch(UiAction::Bubble {
-            action: BubbleAction::Drag { grab, phase, position: pos, viewport: vp, velocity: None },
+            action: BubbleAction::Drag { grab, phase, position: pos, viewport: vp, velocity: None, drop_under: host.drop_surface_at(pos, crate::host::DraggedSurface::None) },
         });
     }
     let bubble_id = session.state().workspace.layout.bubbles.bubbles.last().expect("spawned layers bubble").id;

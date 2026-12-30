@@ -242,6 +242,7 @@ pub struct HeaderContent<'a> {
     pub header_offers: Option<&'a layer_ui::Offers>,
     pub color_pair: Option<ColorPair>,
     pub drawer: Option<(u32, layer_ui::DrawerSource)>,
+    pub fixed_settings: bool,
     pub zen_hidden: bool,
     pub open_menu: Option<ApplicationMenu>,
 }
@@ -407,9 +408,9 @@ fn paint_header_into<O: Copy + Eq + std::hash::Hash>(
             I::MenuLabels => out.with_opacity(dim, |out| {
                 let compact = geom.compact.contains(&id) || rect.width < m.header_compact_menu_threshold;
                 paint_header_menu_bar(out, theme, rect, compact.then(|| size.icon() as f32), loc, open_menu, |out, menu, label, r| {
-                    if live && !compact { out.popup_trigger(r, menu_node_id(menu), ctk::PopupGroup::menu_bar("application-menu")); }
-                    controls.bind_header(out, P::MenuButton(menu), r, live.then_some(true), ch,
-                        || popup_button(MENU_IDS[menu_idx(menu)], label, r))
+                    let trigger = (live && !compact).then(|| ctk::PopupTrigger::new(ctk::PopupGroup::menu_bar("application-menu"), menu_node_id(menu)));
+                    out.with_popup_trigger(trigger, |out| controls.bind_header(out, P::MenuButton(menu), r, live.then_some(true), ch,
+                        || popup_button(MENU_IDS[menu_idx(menu)], label, r)))
                 });
             }),
             I::Workspaces => {
@@ -471,13 +472,19 @@ fn paint_header_into<O: Copy + Eq + std::hash::Hash>(
                 let part = if item == I::Menu { P::MenuButton(AM::Primary) } else { P::Item { id, item } };
                 let offered = !matches!(item, I::Tool { .. }) || view.is_some_and(|v| v.menu)
                     || content.header_offers.is_some_and(|o| o.offers_header_item(id));
-                let st = controls.bind_header(out, part, rect, live.then_some(offered && (enabled || has_variants)), ch, || {
+                let steer = match item {
+                    I::Tool { control } if !editing => Some(ctk_scene::SteerTarget::yield_to_popup(
+                        if !view.is_some_and(|v| v.menu) && control.switches_drawer_in(content.fixed_settings) { layer_ui::steer_header_switch() } else { layer_ui::steer_header_tool(id) }
+                    )),
+                    _ => None,
+                };
+                let st = out.with_steer(steer, |out| controls.bind_header(out, part, rect, live.then_some(offered && (enabled || has_variants)), ch, || {
                     if item == I::Menu { return menu_button_node(loc, AM::Primary, rect); }
                     let mut node = toggle_button(format!("header-item-{id}"),
                         view.map_or_else(|| item.localized_label(loc), |v| v.label.clone()), rect, selected, enabled || has_variants);
                     if view.is_some_and(|v| v.menu) { node.set_has_popup(HasPopup::Menu); }
                     node
-                }).with(Interaction::SELECTED, selected).with(Interaction::DISABLED, !enabled);
+                })).with(Interaction::SELECTED, selected).with(Interaction::DISABLED, !enabled);
                 let glyph = match view.and_then(|v| v.resolved_control) {
                     Some(layer_ui::ToolbarControl::Color) => content.color_pair.map_or(ControlGlyph::static_symbol(icon), ControlGlyph::Colors),
                     Some(layer_ui::ToolbarControl::Divider) => ControlGlyph::Divider,

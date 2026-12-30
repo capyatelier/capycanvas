@@ -3776,7 +3776,7 @@ fn owner_main_menu_and_more_open_close_have_zero_full_window_base_passes() {
         now_ns += 2_000_000;
         check_motion("more.open", true, &mut host, &mut driver, &mut scene_seq, &mut now_ns);
 
-        let more_gen = host.build_scene(vp, scale, Some(true), now_ns).scene.hit_regions.1.expect("open more popover").generation;
+        let more_gen = host.build_scene(vp, scale, Some(true), now_ns).scene.hit_regions.popover().expect("open more popover").id.value;
         let _ = host.dismiss_transient(Some(more_gen));
         now_ns += frame_ns;
         check_motion("more.close", false, &mut host, &mut driver, &mut scene_seq, &mut now_ns);

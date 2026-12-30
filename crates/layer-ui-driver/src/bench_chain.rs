@@ -1543,7 +1543,7 @@ pub fn run_native_bench_chain(app_id: &str, launch_app: AppLauncher) {
                             let sample = content_input::Sample { position, pressure, tilt: [0.; 2], twist: 0., distance: 0., time_ns, phase, estimate: None };
                             let meta = content_input::BatchMeta::new(Arc::clone(&device), 99, content_input::ToolKind::Pen, content_input::SampleFlags::NONE, time_ns);
                             if let Some(batch) = normalizer.normalize_real_one(meta, sample) {
-                                owner.send(layer_ui_owner::owner_state::OwnerMsg::Contact { batch, info: Arc::clone(&info) });
+                                owner.send(layer_ui_owner::owner_state::OwnerMsg::Contact { batch, info: Arc::clone(&info), dismiss_surfaces: Arc::from([]) });
                             }
                         };
                         let mut seq = 1u64;

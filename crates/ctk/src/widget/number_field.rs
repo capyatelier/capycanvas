@@ -1908,7 +1908,7 @@ mod tests {
                     ev.source,
                     crate::GestureOffers::TAP | crate::GestureOffers::drag(crate::DragClaim::Horizontal),
                 );
-                crate::LeafOffers { gestures: offers, tap: Some(crate::TapBinding::CONTROL) }
+                crate::LeafOffers { gestures: offers, tap: Some(crate::TapBinding::CONTROL), drag_keeps: None }
             }
             fn build(&mut self, _: &mut crate::BuildInputs<'_, '_, Self>, _: &mut PaintCtx<'_, u8, u8>) {}
             fn handle(&mut self, _: &mut (), _: Option<&crate::RoutedHit<u8, u8>>, _: Rect, input: crate::ComponentInput<'_, u8, u8>) -> Update<NumericControlAction<&'static str>> {

@@ -2060,7 +2060,7 @@ fn an_action_refused_during_a_workspace_change_is_a_passing_notice_not_a_canvas_
         snapshot().workspace_manager.as_deref().is_some_and(|v| v.page == Some(ManagerPage::Workspaces) && !v.busy)
     }));
     let layers = snapshot().document.layers.len();
-    app.owner.send(OwnerMsg::DispatchAsync { action: UiAction::Invoke { command: CommandId::AddLayer }, seq: 0, accepted_ns: 0 });
+    app.owner.send(OwnerMsg::DispatchAsync { action: UiAction::Invoke { command: CommandId::AddLayer }, seq: 0, accepted_ns: 0, surface: None });
     assert!(headless.wait_until(Duration::from_secs(10), || {
         headless.advance_frame();
         snapshot().host.notice.is_some()
@@ -2070,7 +2070,7 @@ fn an_action_refused_during_a_workspace_change_is_a_passing_notice_not_a_canvas_
     assert_eq!(refused.host.host_error, None, "a refusal never asks to restart the canvas");
     assert_eq!(refused.document.layers.len(), layers);
     app.dispatch(workspace_input_action(WorkspaceInput::Dismiss)).unwrap();
-    app.owner.send(OwnerMsg::DispatchAsync { action: UiAction::Invoke { command: CommandId::AddLayer }, seq: 0, accepted_ns: 0 });
+    app.owner.send(OwnerMsg::DispatchAsync { action: UiAction::Invoke { command: CommandId::AddLayer }, seq: 0, accepted_ns: 0, surface: None });
     assert!(headless.wait_until(Duration::from_secs(10), || {
         headless.advance_frame();
         snapshot().document.layers.len() == layers + 1
@@ -2086,7 +2086,7 @@ fn restart_canvas_clears_a_host_failure_and_painting_continues() {
     let headless = HeadlessApp::launch(HeadlessAppConfig::default().with_initial_size([1504, 1003])).expect("launch headless app");
     headless.wait_ready(Duration::from_secs(30)).unwrap();
     let app = headless.app();
-    app.owner.send(OwnerMsg::DispatchAsync { action: UiAction::CompleteRequest { id: u32::MAX, error: None }, seq: 0, accepted_ns: 0 });
+    app.owner.send(OwnerMsg::DispatchAsync { action: UiAction::CompleteRequest { id: u32::MAX, error: None }, seq: 0, accepted_ns: 0, surface: None });
     assert!(headless.wait_until(Duration::from_secs(10), || app.query_owner().is_ok_and(|q| q.host_error.is_some())), "a failed host report is a host failure");
     app.owner.send(OwnerMsg::RestartCanvas);
     let before = headless.wait_idle(Duration::from_secs(10)).expect("Restart canvas clears the failure");
@@ -3016,7 +3016,7 @@ fn bubbles_answer_a_held_finger_with_their_menu_and_follow_two_fingers() {
     let spot = [(area[0] + area[2] * 0.5) as f32, (area[1] + area[3] * 0.5) as f32];
     let grab = BubbleGrab::Variant { variant: ToolVariant::BrushPreset { id: layer_core::DefaultBrushPreset::Charcoal as u32 } };
     for phase in [ContactPhase::Down, ContactPhase::Move, ContactPhase::Up] {
-        app.dispatch(UiAction::Bubble { action: BubbleAction::Drag { grab, phase, position: spot, viewport: [1200., 900.], velocity: None } }).unwrap();
+        app.dispatch(UiAction::Bubble { action: BubbleAction::Drag { grab, phase, position: spot, viewport: [1200., 900.], velocity: None, drop_under: layer_ui::DropSurface::Canvas } }).unwrap();
     }
     let id = {
         let mut found = None;
@@ -3491,7 +3491,7 @@ fn a_bubble_pulled_out_past_a_window_edge_leaves_before_release_and_workspace_un
     let spot = [(area[0] + area[2] * 0.5) as f32, (area[1] + area[3] * 0.5) as f32];
     let grab = BubbleGrab::Variant { variant: ToolVariant::BrushPreset { id: layer_core::DefaultBrushPreset::Charcoal as u32 } };
     for phase in [ContactPhase::Down, ContactPhase::Move, ContactPhase::Up] {
-        app.dispatch(UiAction::Bubble { action: BubbleAction::Drag { grab, phase, position: spot, viewport: size, velocity: None } }).unwrap();
+        app.dispatch(UiAction::Bubble { action: BubbleAction::Drag { grab, phase, position: spot, viewport: size, velocity: None, drop_under: layer_ui::DropSurface::Canvas } }).unwrap();
     }
     let bubble = |headless: &HeadlessApp| snapshot(headless).layout.workspace.layout.bubbles.bubbles.first().map(|b| b.id);
     assert!(headless.wait_until(timeout, || { headless.advance_frame(); bubble(&headless).is_some() }), "the bubble reaches the canvas");
@@ -6694,7 +6694,7 @@ fn brush_preview_layout_across_drawer_widths_and_bubble_chooser_light_and_dark()
         let grab = BubbleGrab::Variant { variant: ToolVariant::BrushGroup { group: ToolGroup::Pastel } };
         for phase in [ContactPhase::Down, ContactPhase::Move, ContactPhase::Up] {
             app.dispatch(UiAction::Bubble {
-                action: BubbleAction::Drag { grab, phase, position: spot, viewport: [1400., 900.], velocity: None },
+                action: BubbleAction::Drag { grab, phase, position: spot, viewport: [1400., 900.], velocity: None, drop_under: layer_ui::DropSurface::Canvas },
             })
             .unwrap();
         }

@@ -1535,7 +1535,7 @@ impl ShellState {
             };
 
             let press_grant = if phase == PenPhase::Down
-                && self.router.hits_ui(pos_logical)
+                && self.router.hits_ui(pos_logical, ctk_scene::HitPointerKind::Pen)
             {
                 self.clear_pointer_grant(pointer_id);
                 let (press_gen, grant) = self.issue_win32_grant(u64::from(pointer_id));

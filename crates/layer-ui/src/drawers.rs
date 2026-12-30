@@ -151,6 +151,12 @@ impl DrawerPicker {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct DrawerOpener {
+    pub surface: SurfaceId,
+    pub tab: Option<Panel>,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct ContentDrawer {
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -170,6 +176,8 @@ pub struct ContentDrawer {
     pub compact: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub quick_menu: Option<QuickMenuDrawer>,
+    #[serde(skip)]
+    pub opener: Option<DrawerOpener>,
 }
 
 pub const FLOATING_PANEL_MEDIUM_MIN_SIDE: f32 = 720.0;
@@ -825,39 +833,6 @@ impl DrawerPlacement {
     }
 }
 
-impl ResolvedLayout {
-    pub(crate) fn tile_at(&self, layout: &DockLayout, point: [f32; 2]) -> Option<TileAnchor> {
-        let group = self
-            .groups
-            .iter()
-            .rev()
-            .find(|g| g.bounds.contains(point[0], point[1]))?;
-        let local = [
-            point[0] - group.bounds.x,
-            point[1]
-                - group.bounds.y
-                - if group.tabs_visible {
-                    TAB_BAR_HEIGHT
-                } else {
-                    0.0
-                },
-        ];
-        let config = layout.panel(group.active).ok()?;
-        group
-            .tiles
-            .as_ref()?
-            .tiles
-            .iter()
-            .zip(config.tiles())
-            .find_map(|(bounds, tile)| {
-                bounds.contains(local[0], local[1]).then_some(TileAnchor {
-                    panel: group.active,
-                    tile: tile.id,
-                })
-            })
-    }
-}
-
 impl ToolbarControl {
     pub(crate) fn sketch_brush_family(self) -> Option<crate::BrushSetFamily> {
         match self {
@@ -885,7 +860,7 @@ impl ToolbarControl {
     pub(crate) fn has_drawer_in(self, fixed_settings: bool) -> bool {
         self.drawer_picker_in(fixed_settings).is_some() || self.drawer_columns_in(fixed_settings).is_some()
     }
-    pub(crate) fn switches_drawer_in(self, fixed_settings: bool) -> bool {
+    pub fn switches_drawer_in(self, fixed_settings: bool) -> bool {
         !self.is_component() && self.has_drawer_in(fixed_settings)
     }
     #[cfg(test)]
@@ -1048,6 +1023,7 @@ impl ContentDrawer {
             tool_set: None,
             sets_column: false,
             quick_menu: None,
+            opener: None,
         }
     }
     pub(crate) fn for_quick_menu(
@@ -1074,6 +1050,7 @@ impl ContentDrawer {
             }),
             compact: false,
             quick_menu: Some(QuickMenuDrawer { menu: menu.id, origin, top_left, tab_size, opened_by_keyboard }),
+            opener: None,
         }
     }
     pub(crate) fn for_control_in(control: ToolbarControl, anchor: DrawerAnchor, fixed_settings: bool) -> Result<Self, String> {
@@ -1089,7 +1066,7 @@ impl ContentDrawer {
             anchor,
             columns: Self::presented_columns_in(columns, fixed_settings && !control.picks_color()),
             dismissal: DrawerDismissal::OutsideContact,
-            tabs: None, compact: false, tool_set: None, sets_column: false, quick_menu: None,
+            tabs: None, compact: false, tool_set: None, sets_column: false, quick_menu: None, opener: None,
         })
     }
     pub(crate) fn for_header(layout: &DockLayout, id: u32) -> Result<Self, String> {
@@ -1136,6 +1113,7 @@ impl ContentDrawer {
             tool_set: None,
             sets_column: false,
             quick_menu: None,
+            opener: None,
             dismissal: if layout.column_stack(column).auto_hide {
                 DrawerDismissal::OutsideContact
             } else {
@@ -1435,7 +1413,7 @@ impl ContentDrawer {
                 .find(|m| m.id == id)?
                 .bounds;
             (anchor, Some(Edge::Top), Axis::Horizontal)
-        } else if let DrawerAnchor::Button { bounds } = self.anchor {
+        } else if let DrawerAnchor::Button { bounds, .. } = self.anchor {
             let [x, y, width, height] = bounds.map(|side| side as f32);
             let anchor = Bounds { x, y, width, height }.intersection(Bounds { x: 0.0, y: 0.0, width: viewport[0], height: viewport[1] })?;
             let free = layout.free_area(viewport);
@@ -2070,15 +2048,6 @@ impl CustomizationState {
         Ok(())
     }
 
-    pub(crate) fn drawer_tile_at(&self, point: [f32; 2]) -> Option<TileAnchor> {
-        self.drawer_tiles.iter().rev().find_map(|m| {
-            (self.accepts_drawer_tile(m) && m.bounds.contains(point[0], point[1]))
-                .then_some(m.anchor)
-        })
-    }
-
-    /// All hosts use this for current drawer geometry, including live projected
-    /// toolbar origins. Normal dock origins need no measurements.
     pub fn drawer_placement(
         &self,
         drawer: &ContentDrawer,

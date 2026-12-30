@@ -45,6 +45,12 @@ impl ControlSlot {
     const fn new(key: u64, bits: u8) -> Self { Self { key, bits, filled: false, ring: None } }
 }
 
+#[derive(Clone, Copy, Debug)]
+pub struct SteerScope(Option<crate::hit::HitSteer>);
+
+#[derive(Clone, Copy, Debug)]
+pub struct PopupScope(Option<crate::hit::SurfaceSlot>, Option<crate::hit::HitSteer>);
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ActiveScroll { pub scroll_id: ScrollId, pub viewport: Rect, pub offset: f32, pub axis: contact_gestures::Axis }
 
@@ -157,7 +163,7 @@ pub struct PaintCtx<'a, T = (), O = ()> {
 #[derive(Clone, Copy)]
 pub enum MountedFocus { None, Button, Numeric, NumericText, Text }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum MountedHitShape { Rect, Circle, Shaped(ShapeKind, Radii), Mask(ctk_scene::HitMask) }
 
 pub struct MountedControlSpec {
@@ -643,7 +649,7 @@ impl<'a, T, O> PaintCtx<'a, T, O> {
         let result = if frame == crate::SurfaceFrame::SETTLED { f(self) } else {
             let moved = frame.scale != 1.0 || frame.offset != [0.0; 2];
             let (hit_start, a11y_start) = (self.out.hits.len(), self.out.a11y_len());
-            let prev_transient = (moved && transform_input).then(|| self.out.transient.take()).flatten();
+            let (hit_tr_start, a11y_tr_start) = (self.out.hit_transforms.len(), self.out.a11y_transforms.len());
             let prev_scale = self.surface_scale;
             let surface_tx = moved.then(|| {
                 let (translation, scale) = frame.transform(pivot);
@@ -658,11 +664,8 @@ impl<'a, T, O> PaintCtx<'a, T, O> {
             if transform_input && let Some((translation, scale)) = surface_tx {
                 self.out.hits.transform_range(hit_start..self.out.hits.len(), translation, scale);
                 self.out.transform_a11y_range(a11y_start..self.out.a11y_len(), translation, scale);
-                if let Some(mut receipt) = self.out.transient.take() {
-                    receipt.bounds = receipt.bounds.transformed(translation, scale);
-                    self.out.transient = Some(receipt);
-                } else {
-                    self.out.transient = prev_transient;
+                for band in self.out.hit_transforms[hit_tr_start..].iter_mut().chain(&mut self.out.a11y_transforms[a11y_tr_start..]) {
+                    band.clip = band.clip.map(|r| r.scale(scale).translate(translation[0], translation[1]));
                 }
             }
             result
@@ -791,7 +794,7 @@ impl<'a, T, O> PaintCtx<'a, T, O> {
     }
 
     fn paint_position(&self) -> PaintPosition {
-        PaintPosition { commands: self.out.list.commands.len(), hits: self.out.hits.len() }
+        PaintPosition { commands: self.out.list.commands.len(), hits: self.out.hits.len(), a11y: self.out.a11y_len() }
     }
 
     pub fn begin_overlay(&mut self) -> OverlayScope {
@@ -803,16 +806,53 @@ impl<'a, T, O> PaintCtx<'a, T, O> {
         self.out.hits.active_parent = scope.previous_hit_parent;
         let end = self.paint_position();
         if scope.start == end { return; }
-        while self.out.overlays.last().is_some_and(|r| r.start.commands >= scope.start.commands && r.start.hits >= scope.start.hits) {
+        while self.out.overlays.last().is_some_and(|r| r.start.commands >= scope.start.commands && r.start.hits >= scope.start.hits && r.start.a11y >= scope.start.a11y) {
             self.out.overlays.pop();
         }
         self.out.overlays.push(crate::retained::PaintOverlay { start: scope.start, end });
     }
 
-    pub fn nonmodal(&mut self, receipt: ctk_scene::NonmodalTransient) { self.out.transient = Some(receipt); }
-    pub fn popup_trigger(&mut self, rect: Rect, node: accesskit::NodeId, group: crate::PopupGroup) {
-        self.out.popup_triggers.push(crate::PopupTrigger { group, node, rect });
+    pub fn begin_steer(&mut self, steer: Option<ctk_scene::SteerTarget>) -> SteerScope {
+        SteerScope(std::mem::replace(&mut self.out.hits.active_steer, steer.map(crate::hit::HitSteer::Steer)))
     }
+    pub fn begin_popup_trigger(&mut self, trigger: Option<crate::PopupTrigger>) -> SteerScope {
+        if let Some(t) = trigger { self.out.popup_triggers.push(t); }
+        SteerScope(std::mem::replace(&mut self.out.hits.active_steer, trigger.map(crate::hit::HitSteer::Trigger)))
+    }
+    pub fn end_steer(&mut self, prev: SteerScope) { self.out.hits.active_steer = prev.0; }
+    pub fn with_steer<R>(&mut self, steer: Option<ctk_scene::SteerTarget>, f: impl FnOnce(&mut Self) -> R) -> R {
+        let prev = self.begin_steer(steer); let res = f(self); self.end_steer(prev); res
+    }
+    pub fn with_popup_trigger<R>(&mut self, trigger: Option<crate::PopupTrigger>, f: impl FnOnce(&mut Self) -> R) -> R {
+        let prev = self.begin_popup_trigger(trigger); let res = f(self); self.end_steer(prev); res
+    }
+    pub fn begin_popup(&mut self, mut entry: ctk_scene::SurfaceEntry) -> PopupScope {
+        let prev_surface = self.out.hits.active_surface;
+        let index = self.out.popups.iter().position(|(e, _)| e.id == entry.id).unwrap_or_else(|| {
+            let parent_slot = match (entry.parent, prev_surface) {
+                (None, Some(slot)) => match slot.popup_index() {
+                    Some(pi) => { entry.parent = self.out.popups.get(pi).map(|(e, _)| e.id); None }
+                    None => Some(slot),
+                },
+                _ => None,
+            };
+            self.out.popups.push((entry, parent_slot));
+            self.out.popups.len() - 1
+        });
+        self.out.hits.active_surface = Some(crate::hit::SurfaceSlot::popup(index));
+        PopupScope(prev_surface, self.out.hits.active_steer.take())
+    }
+    pub fn end_popup(&mut self, prev: PopupScope) {
+        (self.out.hits.active_surface, self.out.hits.active_steer) = (prev.0, prev.1);
+    }
+    pub fn hit_popup_outline(&mut self, outline: ctk_scene::PopupOutline, target: T) where T: Copy {
+        self.hit_unconditional_shaped(outline.rect, outline.shape, outline.radii(), CursorIcon::Default, target);
+        if let Some(pointer) = outline.pointer { pointer.input_rects(|rect| { self.hit_unconditional(rect, target); }); }
+    }
+    pub fn in_popup<R>(&mut self, entry: ctk_scene::SurfaceEntry, f: impl FnOnce(&mut Self) -> R) -> R {
+        let prev = self.begin_popup(entry); let res = f(self); self.end_popup(prev); res
+    }
+
     pub fn pen_surface(&mut self, rect: Rect) { self.out.pen_surfaces.push(rect); }
 
     pub fn translated<R>(&mut self, translation: Option<(TransformId, [f32; 2])>, f: impl FnOnce(&mut Self) -> R) -> R {
@@ -825,6 +865,15 @@ impl<'a, T, O> PaintCtx<'a, T, O> {
         let prev = std::mem::replace(&mut self.transform, tx);
         let res = f(self);
         self.transform = prev;
+        res
+    }
+
+    pub fn with_hit_transform<R>(&mut self, tx: TransformId, f: impl FnOnce(&mut Self) -> R) -> R {
+        let hit_start = self.out.hits.len();
+        let res = self.with_transform(tx, f);
+        if tx != TransformId::ROOT {
+            self.out.record_point_transform_bands(hit_start..self.out.hits.len(), tx, None);
+        }
         res
     }
 
@@ -848,10 +897,10 @@ impl<'a, T, O> PaintCtx<'a, T, O> {
             self.out.hits.transform_range(hit_start..self.out.hits.len(), origin, 1.0);
             self.out.transform_a11y_range(a11y_start..self.out.a11y_len(), origin, 1.0);
             for band in &mut self.out.hit_transforms[hit_tr_start..] {
-                band.clip = band.clip.translate(origin[0], origin[1]);
+                band.clip = band.clip.map(|r| r.translate(origin[0], origin[1]));
             }
             for band in &mut self.out.a11y_transforms[a11y_tr_start..] {
-                band.clip = band.clip.translate(origin[0], origin[1]);
+                band.clip = band.clip.map(|r| r.translate(origin[0], origin[1]));
             }
             for (_, decl) in &mut self.out.declared_translations[decl_tr..] {
                 decl.damage = decl.damage.translate(origin[0], origin[1]);
@@ -872,27 +921,41 @@ impl<'a, T, O> PaintCtx<'a, T, O> {
 
     pub fn with_shaped_clip<R>(&mut self, rect: Rect, radii: Radii, shape: ShapeKind, f: impl FnOnce(&mut Self) -> R) -> R {
         let clip_id = self.push_shaped_clip(self.clip, rect, radii, shape, self.transform);
-        self.with_clip_id(Some(clip_id), f)
+        let hit_start = self.out.hits.len();
+        let res = self.with_clip_id_raw(Some(clip_id), f);
+        if self.scroll.is_none() {
+            self.out.record_point_transform_bands(hit_start..self.out.hits.len(), TransformId::ROOT, Some(rect));
+        }
+        res
     }
 
     pub fn with_live_clip<R>(&mut self, key: u64, rect: Rect, radii: Radii, f: impl FnOnce(&mut Self) -> R) -> R {
         let clip_id = self.push_shaped_clip(self.clip, rect, radii, ShapeKind::Squircle, self.transform);
         let (hit_start, a11y_start) = (self.out.hits.len(), self.out.a11y_len());
-        let res = self.with_clip_id(Some(clip_id), f);
-        let (hit_band, a11y_band) = self.out.record_transform_bands(
+        let res = self.with_clip_id_raw(Some(clip_id), f);
+        let (hit_bands, a11y_bands) = self.out.record_transform_bands(
             hit_start..self.out.hits.len(),
             a11y_start..self.out.a11y_len(),
             TransformId::ROOT,
             rect,
         );
-        self.out.record_live_clip(crate::retained::DeclaredLiveClip { key, clip: clip_id, hit_band, a11y_band });
+        self.out.record_live_clip(crate::retained::DeclaredLiveClip { key, clip: clip_id, hit_bands, a11y_bands });
+        res
+    }
+
+    pub(crate) fn with_clip_id_raw<R>(&mut self, clip: Option<ClipId>, f: impl FnOnce(&mut Self) -> R) -> R {
+        let prev = std::mem::replace(&mut self.clip, clip);
+        let res = f(self);
+        self.clip = prev;
         res
     }
 
     pub fn with_clip_id<R>(&mut self, clip: Option<ClipId>, f: impl FnOnce(&mut Self) -> R) -> R {
-        let prev = std::mem::replace(&mut self.clip, clip);
-        let res = f(self);
-        self.clip = prev;
+        let hit_start = self.out.hits.len();
+        let res = self.with_clip_id_raw(clip, f);
+        if self.scroll.is_none() && let Some(cid) = clip && let Some(node) = self.out.clips.get(cid).copied() && node.transform == self.transform {
+            self.out.record_point_transform_bands(hit_start..self.out.hits.len(), TransformId::ROOT, Some(node.rect));
+        }
         res
     }
 
@@ -1170,6 +1233,12 @@ impl<'a, T, O> PaintCtx<'a, T, O> {
         self.out.hits.mark_last(crate::hit::HitTargeting::BlockContent);
     }
 
+    pub fn block_content_shaped(&mut self, rect: Rect, shape: ShapeKind, radii: Radii, target: T) {
+        self.last_control_key = None;
+        self.out.hits.push_shaped(rect, shape, radii, CursorIcon::Default, true, None, target);
+        self.out.hits.mark_last(crate::hit::HitTargeting::BlockContent);
+    }
+
     pub fn window_drag_hit(&mut self, rect: Rect, target: T) {
         self.last_control_key = None;
         self.out.hits.push_window_drag(rect, target);
@@ -1182,6 +1251,25 @@ impl<'a, T, O> PaintCtx<'a, T, O> {
     pub fn hit_count(&self) -> usize {
         self.out.hits.len()
     }
+
+    fn push_surface_shape(&mut self, shape: crate::hit::SurfaceShape, target: T, targeting: crate::hit::HitTargeting) -> Option<ctk_scene::NodeId> {
+        self.last_control_key = None;
+        if shape.rect().is_empty() { return None; }
+        let id = match shape {
+            crate::hit::SurfaceShape::Rect(rect) => self.out.hits.push(rect, true, None, target),
+            crate::hit::SurfaceShape::Shaped { rect, shape, radii } => self.out.hits.push_shaped(rect, shape, radii, CursorIcon::Default, true, None, target),
+            crate::hit::SurfaceShape::Masked { rect, mask } => self.out.hits.push_masked(rect, mask, CursorIcon::Default, None, target),
+        };
+        self.out.hits.mark_last(targeting);
+        Some(id)
+    }
+    pub fn surface_body<R>(&mut self, slot: crate::hit::SurfaceSlot, shape: crate::hit::SurfaceShape, target: T, paint: impl FnOnce(&mut Self, Option<ctk_scene::NodeId>) -> R) -> R {
+        self.in_surface(slot, |ctx| { let id = ctx.push_surface_shape(shape, target, crate::hit::HitTargeting::SurfaceBody); paint(ctx, id) })
+    }
+    pub fn in_surface<R>(&mut self, slot: crate::hit::SurfaceSlot, paint: impl FnOnce(&mut Self) -> R) -> R {
+        let prev = self.out.hits.active_surface.replace(slot); let result = paint(self); self.out.hits.active_surface = prev; result
+    }
+    pub fn connector_hit(&mut self, shape: crate::hit::SurfaceShape, target: T) { let _ = self.push_surface_shape(shape, target, crate::hit::HitTargeting::Connector); }
 
     pub fn mark_exclusive_touch_from(&mut self, start: usize) {
         self.out.hits.mark_exclusive_touch_from(start);
@@ -1197,6 +1285,11 @@ impl<'a, T, O> PaintCtx<'a, T, O> {
     pub fn hit_unconditional_cursor(&mut self, rect: Rect, cursor: CursorIcon, target: T) {
         self.last_control_key = None;
         self.out.hits.push_cursor(rect, cursor, true, None, target);
+    }
+
+    pub fn body_hit_cursor(&mut self, rect: Rect, cursor: CursorIcon, target: T) {
+        self.hit_unconditional_cursor(rect, cursor, target);
+        self.out.hits.mark_last(crate::hit::HitTargeting::SurfaceBody);
     }
 
     pub fn hit_unconditional_masked(&mut self, rect: Rect, mask: ctk_scene::HitMask, cursor: CursorIcon, target: T) {
@@ -1256,19 +1349,11 @@ impl<'a, T, O> PaintCtx<'a, T, O> {
         self.end_hit_children(container.previous);
     }
 
-    pub fn swap_hit_parent(&mut self, parent: Option<ctk_scene::NodeId>) -> Option<usize> {
-        let index = parent.and_then(|node| self.out.hits.index_of(node));
-        std::mem::replace(&mut self.out.hits.active_parent, index)
-    }
-
-    pub fn restore_hit_parent(&mut self, previous: Option<usize>) {
-        self.out.hits.active_parent = previous;
-    }
-
     pub fn with_hit_parent<R>(&mut self, parent: Option<ctk_scene::NodeId>, paint: impl FnOnce(&mut Self) -> R) -> R {
-        let previous = self.swap_hit_parent(parent);
+        let index = parent.and_then(|node| self.out.hits.index_of(node));
+        let previous = std::mem::replace(&mut self.out.hits.active_parent, index);
         let result = paint(self);
-        self.restore_hit_parent(previous);
+        self.out.hits.active_parent = previous;
         result
     }
 

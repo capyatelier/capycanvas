@@ -10,6 +10,9 @@ pub(crate) struct ZenPeek {
 }
 impl ZenPeek {
     pub fn swiping(&self) -> bool { self.swipe.is_some() }
+    pub(crate) fn edge(&self) -> Option<Edge> { self.edge }
+    #[cfg(test)]
+    pub(crate) fn for_edge(edge: Edge) -> Self { Self { edge: Some(edge), swipe: None } }
 }
 
 impl<R: CanvasRenderer> UiSession<R> {
@@ -81,14 +84,5 @@ impl<R: CanvasRenderer> UiSession<R> {
                 false
             }
         }
-    }
-
-    pub(crate) fn end_zen_peek(&mut self, position: [f32; 2]) -> bool {
-        let Some(edge) = self.zen_peek.edge else { return false };
-        let inside = self.edge_groups(edge).any(|g| g.bounds.contains(position[0], position[1]));
-        if !inside || !self.state.workspace.zen_mode {
-            self.zen_peek = ZenPeek::default();
-        }
-        !inside
     }
 }

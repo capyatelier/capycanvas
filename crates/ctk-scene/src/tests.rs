@@ -732,6 +732,44 @@ fn hit_regions_filter_touch_and_non_touch_sources() {
     assert!(built.exclusive_touch_at([24.0, 40.0]));
     assert!(!built.exclusive_touch_at([24.0, 160.0]), "ordinary opaque region above exclusive region wins");
     assert!(!built.exclusive_touch_at([80.0, 160.0]));
+
+    let mut mouse_only = HitRegionBuilder::new(CornerCurve::SQUIRCLE);
+    let bar = mouse_only.push(Rect::new(0.0, 0.0, 14.0, 200.0), true, None);
+    mouse_only.set_pointer_filter(bar, HitPointerFilter::MouseOnly);
+    let built = mouse_only.build();
+    assert!(built.opaque_hit_sampled_for([7.0, 40.0], crate::HitPointerKind::Mouse, &[], &[]).is_some());
+    assert!(built.opaque_hit_sampled_for([7.0, 40.0], crate::HitPointerKind::Pen, &[], &[]).is_none());
+    assert!(built.opaque_hit_sampled_for([7.0, 40.0], crate::HitPointerKind::Touch, &[], &[]).is_none());
+}
+
+#[test]
+fn path_mask_hits_filled_curve_and_excludes_subtracted_notch_and_scales() {
+    use crate::{HitMask, PathMask, PathSegment::*};
+    let path = std::sync::Arc::new(PathMask {
+        fill: vec![
+            Move([0.0, 0.0]), Line([18.0, 0.0]), Line([18.0, 6.0]),
+            Cubic([[8.0, 6.0], [3.0, 5.0], [3.0, 10.0]]),
+            Cubic([[3.0, 15.0], [8.0, 14.0], [18.0, 14.0]]),
+            Line([18.0, 20.0]), Line([0.0, 20.0]), Close,
+        ],
+        subtract: vec![
+            Move([14.0, 0.0]), Line([18.0, 0.0]), Line([18.0, 20.0]), Line([14.0, 20.0]), Close,
+        ],
+    });
+    let mut builder = HitRegionBuilder::new(CornerCurve::SQUIRCLE);
+    let id = builder.push(Rect::new(4.0, 4.0, 18.0, 20.0), true, None);
+    builder.set_mask(id, HitMask::Path { origin: [0.0, 0.0], scale: 1.0, path: path.clone() });
+    let built = builder.clone().build();
+    for p in [[5.0, 14.0], [14.0, 8.0], [14.0, 20.0]] {
+        assert!(built.opaque_at(p), "inside bridge curve at {p:?}");
+    }
+    for p in [[14.0, 14.0], [20.0, 8.0], [3.0, 8.0]] {
+        assert!(!built.opaque_at(p), "outside bridge curve or subtracted body at {p:?}");
+    }
+    builder.transform_range(0..1, [10.0, 20.0], 2.0);
+    let scaled = builder.build();
+    assert!(scaled.opaque_at([10.0 + 5.0 * 2.0, 20.0 + 14.0 * 2.0]));
+    assert!(!scaled.opaque_at([10.0 + 14.0 * 2.0, 20.0 + 14.0 * 2.0]));
 }
 
 #[test]
@@ -1163,4 +1201,16 @@ fn superellipse_popup_outline_excludes_corner_crescents_and_matches_input_rects(
             }
         }
     }
+}
+
+#[test]
+fn rect_contains_shape_excludes_concave_negative_radii() {
+    let curve = CornerCurve::SQUIRCLE;
+    let rect = Rect::new(10.0, 20.0, 20.0, 60.0);
+    let radii = Radii::new(-10.0, 0.0, 0.0, -10.0);
+    assert!(!crate::rect_contains_shape(rect, ShapeKind::Squircle, radii, [11.0, 21.0], curve));
+    assert!(!crate::rect_contains_shape(rect, ShapeKind::Squircle, radii, [11.0, 79.0], curve));
+    assert!(crate::rect_contains_shape(rect, ShapeKind::Squircle, radii, [19.0, 29.0], curve));
+    assert!(crate::rect_contains_shape(rect, ShapeKind::Squircle, radii, [25.0, 21.0], curve));
+    assert!(crate::rect_contains_shape(rect, ShapeKind::Squircle, radii, [25.0, 50.0], curve));
 }

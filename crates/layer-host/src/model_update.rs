@@ -301,7 +301,7 @@ mod tests {
             let mut retained = read(&mut host);
             for (phase, position) in [(ContactPhase::Down, [800., 20.]), (ContactPhase::Move, [640., 520.])] {
                 host.dispatch(UiAction::Bubble { action: BubbleAction::Drag {
-                    grab: BubbleGrab::Header { id: 2 }, phase, position, viewport: [1600., 1000.], velocity: None,
+                    grab: BubbleGrab::Header { id: 2 }, phase, position, viewport: [1600., 1000.], velocity: None, drop_under: layer_ui::DropSurface::Canvas,
                 }}).unwrap();
             }
             let update = host.take_model_update_bytes().unwrap().expect("canvas entry publishes the new native model");
@@ -309,7 +309,7 @@ mod tests {
             assert_eq!(retained["bubbles"].as_array().unwrap().len(), 1);
             assert!(retained["bubbles"][0]["view"]["card"].is_object());
             host.dispatch(UiAction::Bubble { action: BubbleAction::Drag {
-                grab: BubbleGrab::Header { id: 2 }, phase: ContactPhase::Cancel, position: [640., 520.], viewport: [1600., 1000.], velocity: None,
+                grab: BubbleGrab::Header { id: 2 }, phase: ContactPhase::Cancel, position: [640., 520.], viewport: [1600., 1000.], velocity: None, drop_under: layer_ui::DropSurface::Canvas,
             }}).unwrap();
             apply(&mut retained, read(&mut host));
             assert!(retained["bubbles"].as_array().unwrap().is_empty(), "cancellation retires the published bubble");
@@ -338,7 +338,7 @@ mod tests {
             }], menu: None }).unwrap();
             for phase in [ContactPhase::Down, ContactPhase::Move, ContactPhase::Up] {
                 host.dispatch(UiAction::Bubble { action: BubbleAction::Drag {
-                    grab: BubbleGrab::Header { id: layers_header }, phase, position: [640., 520.], viewport: [1600., 1000.], velocity: None,
+                    grab: BubbleGrab::Header { id: layers_header }, phase, position: [640., 520.], viewport: [1600., 1000.], velocity: None, drop_under: layer_ui::DropSurface::Canvas,
                 }}).unwrap();
             }
             if drawer {
@@ -350,12 +350,13 @@ mod tests {
             let layers_before = retained["state"]["layers"].clone();
             assert!(host.take_model_update_bytes().unwrap().is_none());
             let revision = host.session.state().revision;
-            let reply = host.input(UiInput::Chrome {
-                event: ChromeEvent::Contact { position: [1500., 950.] },
+            let ids = host.session.open_surfaces().iter().map(|s| s.id()).collect();
+            host.dispatch(UiAction::CloseSurfaces { ids }).unwrap();
+            let _ = host.input(UiInput::Chrome {
+                event: ChromeEvent::Contact,
                 facts: ChromeFacts::default(), viewport: [1600., 1000.],
             }).unwrap();
-            assert!(reply.change.revision > revision, "outside contact must advance the published revision; drawer={drawer}");
-            assert_ne!(reply.change.regions & layer_ui::regions::BUBBLES, 0);
+            assert!(host.session.state().revision > revision, "outside contact must advance the published revision; drawer={drawer}");
             assert!(host.session.bubbles()[0].card.is_none());
             let update = host.take_model_update_bytes().unwrap().expect("touch-only dismissal publishes a model update");
             apply(&mut retained, serde_json::from_slice(&update).unwrap());

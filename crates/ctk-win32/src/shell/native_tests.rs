@@ -131,13 +131,18 @@ fn in_window_menu_routes_window_presses_and_nonmodal_panel_preserves_parent_capt
     let mut hits = ctk_scene::HitRegionBuilder::new(ctk_scene::CornerCurve::SQUIRCLE);
     hits.push(Rect::new(10., 10., 400., 250.), true, None);
     let visible = Rect::new(60., 60., 120., 120.);
-    let mut regions = hits.build();
-    regions.1 = Some(ctk_scene::NonmodalTransient {
-        generation: 3,
-        opener: Rect::new(50., 50., 10., 10.),
-        bounds: ctk_scene::PopupOutline::rectangular(visible),
-        consume_outside: false,
-    });
+    let panel_id = ctk_scene::SurfaceId::popover(3);
+    let idx = hits.push(visible, true, None);
+    hits.set_surface(idx, Some(panel_id));
+    let mut regions = hits.build().with_surfaces(
+        std::sync::Arc::from([ctk_scene::SurfaceEntry {
+            id: panel_id,
+            parent: None,
+            preset: ctk_scene::SurfacePreset::POPUP_PASS_THROUGH,
+            steered_by: ctk_scene::SteerKeys::EMPTY,
+        }]),
+        8.0,
+    );
     window.shared.ui.publish_presented_hits(19, regions.clone());
     window.uninterrupted(&[(WM_LBUTTONDOWN, 1, point(100., 100.)), (WM_MOUSEMOVE, 1, point(240., 120.)), (WM_LBUTTONUP, 0, point(240., 120.))]);
     let mut packets = Vec::new();
@@ -145,7 +150,9 @@ fn in_window_menu_routes_window_presses_and_nonmodal_panel_preserves_parent_capt
         match message {
             ShellUiMsg::Pointer { phase, press_grant, position_logical: [x, _], .. } =>
                 packets.push((phase, press_grant.is_some(), x.round() as i32)),
-            ShellUiMsg::MenuDismissed { .. } => panic!("the nonmodal panel dismissed a menu"),
+            ShellUiMsg::SurfacesDismissed { ids, .. }
+                if ids.iter().any(|id| id.owner == ctk_scene::SurfaceOwner::Menu) =>
+                panic!("the nonmodal panel dismissed a menu"),
             _ => {}
         }
     }
@@ -162,6 +169,15 @@ fn in_window_menu_routes_window_presses_and_nonmodal_panel_preserves_parent_capt
             rows: vec![].into(),
         }].into(),
     });
+    let regions = regions.with_surfaces(
+        std::sync::Arc::from([ctk_scene::SurfaceEntry {
+            id: ctk_scene::SurfaceId::menu(4),
+            parent: None,
+            preset: ctk_scene::SurfacePreset::POPUP_MODAL,
+            steered_by: ctk_scene::SteerKeys::EMPTY,
+        }]),
+        8.0,
+    );
     window.shared.ui.publish_presented_hits(20, regions);
     window.message(WM_LBUTTONDOWN, 1, point(100., 100.));
     assert!(window.ui.try_iter().any(|message| matches!(message, ShellUiMsg::MenuPointerClick {

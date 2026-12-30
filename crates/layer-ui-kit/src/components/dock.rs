@@ -94,6 +94,7 @@ pub struct DockTabInput<'a> {
     pub group: u32,
     pub previous: Option<&'a DockTabSnapshot>,
     pub scroll: &'a DockTabScroll,
+    pub tab_steer: Option<ctk_scene::SteerTarget>,
 }
 
 #[derive(Default)]
@@ -113,8 +114,8 @@ impl MountedDockTabStrip {
         &mut self, ctx: &mut PaintCtx<'_, ctk::LocalHit, O>, theme: &CapyTheme, frame: DockTabFrame<'_>, input: DockTabInput<'_>,
         nodes: Option<DockTabNodes<impl Fn(Panel) -> accesskit::NodeId>>, binding: (O, impl FnMut(usize) -> ctk::LocalHit, Option<(ctk::LocalHit, ctk::LocalHit)>),
     ) {
-        let DockTabInput { group, previous, scroll } = input;
-        let strip = paint_dock_tabs(&mut self.slides, ctx, theme, frame, scroll.tab_offset(previous, group), nodes, binding);
+        let DockTabInput { group, previous, scroll, tab_steer } = input;
+        let strip = paint_dock_tabs(&mut self.slides, ctx, theme, frame, (scroll.tab_offset(previous, group), tab_steer), nodes, binding);
         self.active = self.slides.is_active(frame.now_ns);
         self.allocation = ctx.interactive.then(|| {
             let next = strip.translated(frame.translation);

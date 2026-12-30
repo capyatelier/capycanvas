@@ -115,7 +115,7 @@ fn inventory_scene(key: &str) -> Option<Scene> {
             let viewport = scene.viewport;
             let grab = layer_ui::BubbleGrab::Variant { variant: layer_ui::ToolVariant::BrushPreset { id: 1 } };
             for (phase, position) in [(ContactPhase::Down, [px(120), px(200)]), (ContactPhase::Move, [px(700), px(360)]), (ContactPhase::Up, [px(700), px(360)])] {
-                scene.session.dispatch(UiAction::Bubble { action: layer_ui::BubbleAction::Drag { grab, phase, position, viewport, velocity: None } }).unwrap();
+                scene.session.dispatch(UiAction::Bubble { action: layer_ui::BubbleAction::Drag { grab, phase, position, viewport, velocity: None, drop_under: layer_ui::DropSurface::Canvas } }).unwrap();
             }
             scene
         }
@@ -132,7 +132,7 @@ fn inventory_scene(key: &str) -> Option<Scene> {
             let _ = scene.session.finish_workspace_startup();
             let viewport = scene.viewport;
             for (phase, position) in [(ContactPhase::Down, [px(120), px(200)]), (ContactPhase::Move, [px(720), px(450)]), (ContactPhase::Up, [px(720), px(450)])] {
-                scene.session.dispatch(UiAction::Bubble { action: layer_ui::BubbleAction::Drag { grab, phase, position, viewport, velocity: None } }).unwrap();
+                scene.session.dispatch(UiAction::Bubble { action: layer_ui::BubbleAction::Drag { grab, phase, position, viewport, velocity: None, drop_under: layer_ui::DropSurface::Canvas } }).unwrap();
             }
             scene
         }
@@ -181,6 +181,7 @@ fn inventory_scene(key: &str) -> Option<Scene> {
 struct LiveRig {
     session: UiSession<DummyRenderer>,
     host: WorkspaceHost,
+    router: crate::tests::TestRouter,
     real: Arc<UiSnapshot>,
     viewport: [f32; 2],
     scale: f32,
@@ -206,7 +207,7 @@ impl LiveRig {
         let mut host = WorkspaceHost::new();
         host.set_accessibility_active(true);
         host.set_gesture_policy(ctk::GesturePolicy::logical(scale));
-        let mut rig = Self { session, host, real, viewport, scale, layers, tabs, float, print: Default::default(), finger: phone, now: 0, seq: 2, frames: 0, open_press: None, gestured: [0.0; 2], actions: Vec::new(), ops: Vec::new(), handled: Default::default() };
+        let mut rig = Self { session, host, router: crate::tests::TestRouter::new(), real, viewport, scale, layers, tabs, float, print: Default::default(), finger: phone, now: 0, seq: 2, frames: 0, open_press: None, gestured: [0.0; 2], actions: Vec::new(), ops: Vec::new(), handled: Default::default() };
         rig.answer_requests();
         rig.publish();
         rig.settle();
@@ -245,7 +246,9 @@ impl LiveRig {
     fn settle_frames(&mut self, frames: usize, step_ns: u64) {
         for _ in 0..frames {
             self.now += step_ns;
-            let actions = self.host.build_scene(self.viewport, self.scale, Some(true), self.now).actions;
+            let built = self.host.build_scene(self.viewport, self.scale, Some(true), self.now);
+            let actions = built.actions;
+            self.router.sync(built.scene.hit_regions);
             self.frames += 1;
             self.host.record_submitted_scene(self.frames);
             self.host.ack_scene_presented(self.frames);
@@ -331,15 +334,19 @@ impl LiveRig {
         match self.host.menu_placement().filter(|(_, menu)| menu.contains(at)) {
             Some(_) => self.host.popup_pointer_click(at),
             None if self.finger => {
-                let mut down = self.press(ContactPhase::Down, at, true);
-                let up = self.host.touch_event(5, ContactPhase::Up, at, self.viewport, self.now + 40_000_000);
+                let mut down = self.router.touch(&mut self.host, 5, ctk::PointerPhase::Down, at, (self.viewport, self.scale), self.now);
+                let up = self.router.touch(&mut self.host, 5, ctk::PointerPhase::Up, at, (self.viewport, self.scale), self.now + 40_000_000);
                 down.merge_changes(&up);
                 down.ops.extend(up.ops);
                 down
             }
             None => {
                 let _ = self.host.pointer_hover_with(Some(at), Some(ctk::PointerSource::Mouse { button: ctk::MouseButton::Primary }), ctk::KeyModifiers::default(), self.now - 1_000_000);
-                self.host.pointer_click(at, self.viewport, self.now)
+                let mut down = self.router.mouse(&mut self.host, ctk::PointerPhase::Down, at, self.viewport, self.scale, self.now);
+                let up = self.router.mouse(&mut self.host, ctk::PointerPhase::Up, at, self.viewport, self.scale, self.now + 1);
+                down.merge_changes(&up);
+                down.ops.extend(up.ops);
+                down
             }
         }
     }

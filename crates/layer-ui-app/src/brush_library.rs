@@ -1170,6 +1170,7 @@ pub(crate) fn gesture_offers(ctx: &CapyEventCtx<'_>, part: FormPart<DialogItem>,
             if !ctx.state().brush_settings.library.swipe.is_open(&item) {
                 offers = offers.with_tap(ctk::TapBinding::CONTROL);
             }
+            offers.drag_keeps = Some(layer_ui::steer_quick_menu_drag());
             Some(offers)
         }
         LibraryItem::Set(set) => Some(layer_ui_kit::drag_roles::hold_reorder_row(ev.source, movable(set), !view.narrow).into()),
@@ -1516,7 +1517,13 @@ fn continue_drag(ctx: &mut CapyEventCtx<'_>, mut drag: LibraryRowDrag, ev: &Poin
     let over_target = matches!(hit, GridHit::Target(_));
     let layout = ctx.layout_arc();
     let state = ctx.state_mut();
-    let (step, mut upd) = drag.step(ev, hit, over_target, crate::bubbles::BubblesController::row_pull(state, &layout, ev.viewport));
+    let (step, mut upd) = crate::bubbles::BubblesController::with_row_pull(
+        state,
+        &layout,
+        ev.viewport,
+        Some(ev.source),
+        |pull| drag.step(ev, hit, over_target, pull),
+    );
     let ended = step.is_over();
     if let Some(action) = step_action(&drag, step) { upd.push_intent(AppIntent::from(action)); }
     if !ended { state.brush_settings.library.drag = Some(drag); }
@@ -1754,9 +1761,12 @@ mod tests {
         assert!(
             enter_out.ops.iter().any(|op| matches!(
                 op,
-                AppOutputOp::Action(SessionCommand::Ui(UiAction::BrushLibrary {
-                    action: BrushLibraryAction::RenameSet { set, name }
-                })) if *set == new_set && name == "Studio Inks"
+                AppOutputOp::Action(SessionCommand::Ui {
+                    action: UiAction::BrushLibrary {
+                        action: BrushLibraryAction::RenameSet { set, name }
+                    },
+                    ..
+                }) if *set == new_set && name == "Studio Inks"
             )),
             "expected RenameSet for {new_set:?}, got {:?}",
             enter_out.ops,
@@ -1862,9 +1872,12 @@ mod tests {
         );
         assert!(enter_out.ops.iter().any(|op| matches!(
             op,
-            AppOutputOp::Action(SessionCommand::Ui(UiAction::BrushLibrary {
-                action: BrushLibraryAction::RenameSet { set, name }
-            })) if *set == new_set && name == "Bottom Set"
+            AppOutputOp::Action(SessionCommand::Ui {
+                action: UiAction::BrushLibrary {
+                    action: BrushLibraryAction::RenameSet { set, name }
+                },
+                ..
+            }) if *set == new_set && name == "Bottom Set"
         )));
     }
 

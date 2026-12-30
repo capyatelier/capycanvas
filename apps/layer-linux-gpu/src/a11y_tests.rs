@@ -149,7 +149,7 @@ fn accesskit_tree_covers_l1_widgets_and_actions() {
         4_000_000,
     );
     assert!(zen_out.ops.iter().any(|op| matches!(op,
-        AppOutputOp::Action(SessionCommand::Ui(UiAction::Invoke { command: layer_ui::CommandId::ZenMode }))
+        AppOutputOp::Action(SessionCommand::Ui { action: UiAction::Invoke { command: layer_ui::CommandId::ZenMode }, .. })
     )));
 
     let slider_out = host.apply_accessibility_action(
@@ -162,7 +162,7 @@ fn accesskit_tree_covers_l1_widgets_and_actions() {
         5_000_000,
     );
     assert!(slider_out.consumed);
-    assert!(slider_out.ops.iter().any(|op| matches!(op, AppOutputOp::Action(SessionCommand::Ui(_)))));
+    assert!(slider_out.ops.iter().any(|op| matches!(op, AppOutputOp::Action(SessionCommand::Ui { .. }))));
 }
 
 #[derive(Debug)]
@@ -515,7 +515,7 @@ fn windowless_atspi_dbus_exposes_l1_widgets_and_handles_actions() {
         assert_eq!(received.target_node, ZEN_NODE_ID);
         let outcome = host.apply_accessibility_action(received, 9_000_000);
         assert!(outcome.ops.iter().any(|op| matches!(op,
-            AppOutputOp::Action(SessionCommand::Ui(UiAction::Invoke { command: layer_ui::CommandId::ZenMode }))
+            AppOutputOp::Action(SessionCommand::Ui { action: UiAction::Invoke { command: layer_ui::CommandId::ZenMode }, .. })
         )));
     });
 }

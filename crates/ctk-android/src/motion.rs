@@ -751,15 +751,15 @@ mod tests {
                 hold_ns: 450 * ms,
                 exclusions: None,
             }))
-            .with_content_dismissal(Some(ctk_scene::PresentedContentDismissal {
-                generation: 1,
-                outlines: Arc::from([ctk_scene::PopupOutline::rectangular(sheet)]),
-                consume_mouse: true,
-                consume_touch: true,
-                consume_pen: false,
-                pending_touch_chord: true,
-                touch_slop: 8.0,
-            }));
+            .with_surfaces(
+                Arc::from([ctk_scene::SurfaceEntry {
+                    id: ctk_scene::SurfaceId::session(1),
+                    parent: None,
+                    preset: ctk_scene::SurfacePreset::BlocksMouseAndFinger,
+                    steered_by: ctk_scene::SteerKeys::EMPTY,
+                }]),
+                8.0,
+            );
         shared.ui.publish_presented_hits(1, open_regions.clone());
 
         let mut queue: EventQueue<(i32, [f32; 2], u64, Option<PinnedPresentation>)> = EventQueue::default();

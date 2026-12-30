@@ -460,13 +460,15 @@ impl<R: CanvasRenderer> UiSession<R> {
             .or_else(|| resolved.primary_family_of_set(set));
 
         let mut extra = 0u32;
+        let previous_opener = self.state.customization.drawer.as_ref().and_then(|d| d.opener);
         let anchored = match self.state.customization.drawer.as_ref().and_then(|d| d.brush_family().map(|f| (d.anchor, f))) {
             Some((_, drawer_family)) if target_family == Some(drawer_family) => true,
             Some((anchor, _)) => {
                 if let Some(next_family) = target_family
-                    && let Some(next_drawer) = self.matching_brush_drawer_for(&anchor, next_family)
+                    && let Some(mut next_drawer) = self.matching_brush_drawer_for(&anchor, next_family)
                 {
-                    self.state.customization.drawer = Some(next_drawer);
+                    next_drawer.opener = previous_opener;
+                    self.open_drawer(next_drawer);
                     extra |= crate::regions::CUSTOMIZATION | crate::regions::LAYOUT;
                     true
                 } else {

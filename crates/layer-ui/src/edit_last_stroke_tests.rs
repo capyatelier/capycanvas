@@ -728,11 +728,11 @@ fn edit_last_stroke_bubble_rings_and_curve_drags_preview_settle_and_cancel() {
     let grab = BubbleGrab::Tile { panel, tile };
     let at = [640.0, 420.0];
     s.dispatch(UiAction::Bubble {
-        action: BubbleAction::Drag { grab, phase: ContactPhase::Down, position: at, viewport: [1280.0, 800.0], velocity: None },
+        action: BubbleAction::Drag { grab, phase: ContactPhase::Down, position: at, viewport: [1280.0, 800.0], velocity: None, drop_under: crate::DropSurface::Canvas },
     })
     .unwrap();
     s.dispatch(UiAction::Bubble {
-        action: BubbleAction::Drag { grab, phase: ContactPhase::Up, position: at, viewport: [1280.0, 800.0], velocity: None },
+        action: BubbleAction::Drag { grab, phase: ContactPhase::Up, position: at, viewport: [1280.0, 800.0], velocity: None, drop_under: crate::DropSurface::Canvas },
     })
     .unwrap();
     let (id, arc) = s

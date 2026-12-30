@@ -552,8 +552,8 @@ fn edge_sliders_relative_scrub_tap_peek_dismissal_and_keyboard() {
             assert!(h.host.next_timer_ns().is_none(), "tap open must not arm a peek timer");
             let open_scene = h.frame();
             assert!(open_scene.panels.requested_toolbar_stamp);
-            let receipt = open_scene.scene.hit_regions.1.expect("phone preview transient");
-            assert!(h.host.dismiss_transient(Some(receipt.generation)).consumed);
+            let receipt = open_scene.scene.hit_regions.popover().expect("phone preview transient");
+            assert!(h.host.dismiss_transient(Some(receipt.id.value)).consumed);
             assert!(!h.frame().panels.requested_toolbar_stamp);
         } else {
             assert!(h.snap.brush.brush.diameter > initial_diameter, "always-visible landscape rail track tap snaps immediately");
@@ -8916,17 +8916,10 @@ fn phone_command_search_curves_opens_properties_sheet_and_handles_gestures() {
             let outside_down = h.touch(13, PointerPhase::Down, outside_canvas, 2);
             assert!(!outside_down.consumed, "{name} dark={dark}: touching canvas outside sheet should fall through to canvas");
             let _ = h.touch(13, PointerPhase::Up, outside_canvas, 20);
-            let facts = layer_ui::ChromeFacts {
-                content_drawer: Some(layer_ui_kit::rect_to_bounds(visible_sheet)),
-                ..Default::default()
-            };
-            let reply = h.session.input(layer_ui::UiInput::Chrome {
-                event: layer_ui::ChromeEvent::Contact { position: outside_canvas },
-                facts,
-                viewport: vp,
-            }).unwrap();
-            assert_ne!(reply.change.regions, 0, "{name} dark={dark}: canvas contact outside sheet must dismiss Curves sheet");
-            h.publish();
+            let dismissal = h.frame().scene.hit_regions.canvas_plan().expect("Curves canvas dismissal").clone();
+            let dismiss_acts: Vec<_> = h.host.dismiss_surfaces(&dismissal.touch.surface_up, h.now).into_ui_actions().collect();
+            assert!(!dismiss_acts.is_empty(), "{name} dark={dark}: canvas contact outside sheet must dismiss Curves sheet");
+            h.apply(dismiss_acts);
             h.settle();
             h.now += 1_000 * MS;
             let _ = h.frame();
@@ -10430,7 +10423,10 @@ fn a_knob_tap_closes_the_rail_preview_and_parks_at_once_while_its_knob_still_tak
             DrawCmd::GlassRail { rect, tapered: true, transform, .. } => Some(built.scene.transforms.transform_rect(*transform, *rect)),
             _ => None,
         }).expect("size rail");
-        (rect, built.panels.requested_toolbar_stamp, built.scene.hit_regions.hit_test(beside).is_some(), built.scene.hit_regions.1)
+        let receipt = built.scene.hit_regions.popover().map(|p| {
+            (p, built.scene.hit_regions.surface_bounds(p.id).unwrap_or(ctk_scene::Rect::ZERO))
+        });
+        (rect, built.panels.requested_toolbar_stamp, built.scene.hit_regions.hit_test(beside).is_some(), receipt)
     };
     let (parked, _, beside_hit, _) = rail(&mut h);
     assert!(!beside_hit, "the knob zone beside the parked rail is canvas");
@@ -10450,9 +10446,8 @@ fn a_knob_tap_closes_the_rail_preview_and_parks_at_once_while_its_knob_still_tak
         assert!(beside_hit, "the knob takes a second tap while the rail parks");
         receipt.expect("the knob zone passes outside presses through to the canvas")
     };
-    let receipt = open_then_tap_knob(&mut h);
-    let spot = receipt.opener;
-    assert!(!receipt.consume_outside && (spot.y - (knob[1] - reach)).abs() < 0.01 && (spot.max_y() - (knob[1] + reach)).abs() < 0.01, "the spot is where a second tap would count");
+    let (receipt, spot) = open_then_tap_knob(&mut h);
+    assert!(!receipt.preset.blocks_canvas(ctk_scene::HitPointerKind::Touch) && (spot.y - (knob[1] - reach)).abs() < 0.01 && (spot.max_y() - (knob[1] + reach)).abs() < 0.01, "the spot is where a second tap would count");
     let due = h.host.next_timer_ns().expect("the knob zone closes when the double-tap window ends");
     h.now = due;
     let _ = h.host.tick_timers(due);
@@ -10820,9 +10815,9 @@ fn a_finger_just_outside_the_color_drawer_top_grabs_the_sheet_and_a_tap_there_re
     let (mut h, _sheet) = open_color_drawer([390.0, 844.0], false);
     let built = h.frame();
     let candidate = built.scene.hit_regions.edge_candidate().expect("phone edge candidate").clone();
-    let dismissal = built.scene.hit_regions.content_dismissal().expect("phone content dismissal").clone();
+    let dismissal = built.scene.hit_regions.canvas_plan().expect("phone content dismissal").clone();
     assert_eq!(edge_claim_for(&candidate, [0.0, 0.0]), None);
-    let acts: Vec<_> = h.host.dismiss_content(dismissal.generation, h.now).into_ui_actions().collect();
+    let acts: Vec<_> = h.host.dismiss_surfaces(&dismissal.touch.surface_up, h.now).into_ui_actions().collect();
     assert!(!acts.is_empty(), "a tap outside resolves to dismissal");
     h.apply(acts);
     let _ = h.frame();
@@ -10916,16 +10911,16 @@ fn a_second_touch_disarms_a_stale_sheet_is_refused_and_swapped_sides_use_the_can
     let above = [sheet.x + 40.0, sheet.y - 12.0];
     let built = h.frame();
     let stale_candidate = built.scene.hit_regions.edge_candidate().expect("Color edge candidate").clone();
-    let stale_dismissal = built.scene.hit_regions.content_dismissal().expect("Color dismissal").clone();
+    let stale_dismissal = built.scene.hit_regions.canvas_plan().expect("Color dismissal").clone();
     assert!(stale_candidate.contains(above));
 
     h.apply([UiAction::Phone { action: PhoneAction::DismissSheet { sheet: None } }]);
     h.apply([UiAction::Phone { action: PhoneAction::Panel { panel: Panel::Color } }]);
     let built = h.frame();
     let fresh_candidate = built.scene.hit_regions.edge_candidate().expect("reopened Color edge candidate").clone();
-    let fresh_dismissal = built.scene.hit_regions.content_dismissal().expect("reopened Color dismissal").clone();
+    let fresh_dismissal = built.scene.hit_regions.canvas_plan().expect("reopened Color dismissal").clone();
     assert_ne!(fresh_candidate.revision, stale_candidate.revision, "a reopened sheet has a new revision");
-    assert_ne!(fresh_dismissal.generation, stale_dismissal.generation, "a reopened sheet has a new dismissal generation");
+    assert_ne!(fresh_dismissal.touch.surface_up, stale_dismissal.touch.surface_up, "a reopened sheet has new dismissal ids");
     assert!(!h.host.begin_edge_claim(
         test_edge_claim(PointerSource::Touch { id: 10 }, &stale_candidate, above, h.now, [above[0], above[1] - 30.0], h.now + 16 * MS),
         h.viewport,
@@ -10933,7 +10928,10 @@ fn a_second_touch_disarms_a_stale_sheet_is_refused_and_swapped_sides_use_the_can
         None,
         h.now + 16 * MS,
     ).consumed, "the UI refuses a stale sheet revision");
-    assert!(h.host.dismiss_content(stale_dismissal.generation, h.now).ops.is_empty(), "the UI refuses a stale dismissal generation");
+    let stale_acts: Vec<_> = h.host.dismiss_surfaces(&stale_dismissal.touch.surface_up, h.now).into_ui_actions().collect();
+    h.apply(stale_acts);
+    let _ = h.frame();
+    assert!(h.host.target_rect(crate::TargetQuery::Drawer).is_some(), "stale dismissal ids leave the reopened sheet open");
 
     let (mut h, sheet) = open_color_drawer([844.0, 390.0], true);
     let built = h.frame();
@@ -11185,10 +11183,10 @@ fn dismissing_the_color_drawer_closes_it_without_starting_color_picking() {
     h.apply([finger_drawing(layer_ui::FingerDrawing::Off)]);
     let built = h.frame();
     let candidate = built.scene.hit_regions.edge_candidate().expect("Color edge candidate").clone();
-    let dismissal = built.scene.hit_regions.content_dismissal().expect("Color dismissal").clone();
+    let dismissal = built.scene.hit_regions.canvas_plan().expect("Color dismissal").clone();
     let above = [sheet.x + 40.0, sheet.y - 12.0];
-    assert!(candidate.contains(above) && candidate.hold_ns > 0 && dismissal.consume_touch);
-    let acts: Vec<_> = h.host.dismiss_content(dismissal.generation, h.now + candidate.hold_ns + MS).into_ui_actions().collect();
+    assert!(candidate.contains(above) && candidate.hold_ns > 0 && dismissal.touch.blocks_canvas);
+    let acts: Vec<_> = h.host.dismiss_surfaces(&dismissal.touch.surface_up, h.now + candidate.hold_ns + MS).into_ui_actions().collect();
     h.apply(acts);
     let _ = h.frame();
     assert!(h.host.target_rect(crate::TargetQuery::Drawer).is_none());
@@ -11264,17 +11262,18 @@ fn steer37_phone_preview_card_hit_bookmark_and_nonmodal_outside_canvas_dismiss()
     let open_scene = h.frame();
     assert!(open_scene.panels.requested_toolbar_stamp, "knob tap after drag reopens preview");
     assert!(open_scene.scene.hit_regions.exclusive_touch_at(new_knob), "phone brush rail opts into exclusive touch");
-    let receipt = open_scene.scene.hit_regions.1.expect("phone preview must publish NonmodalTransient receipt");
-    assert!(!receipt.consume_outside, "outside press must pass through to canvas");
-    assert!(!open_scene.scene.hit_regions.exclusive_touch_at(PhoneHarness::center(receipt.bounds.rect)), "preview card is not exclusive touch");
+    let receipt = open_scene.scene.hit_regions.popover().expect("phone preview must publish popover surface");
+    let receipt_bounds = open_scene.scene.hit_regions.surface_bounds(receipt.id).expect("phone preview bounds");
+    assert!(!receipt.preset.blocks_canvas(ctk_scene::HitPointerKind::Touch), "outside press must pass through to canvas");
+    assert!(!open_scene.scene.hit_regions.exclusive_touch_at(PhoneHarness::center(receipt_bounds)), "preview card is not exclusive touch");
     let tile_pt = PhoneHarness::center(h.part_rect(PhonePart::Tile(h.snap.phone_bar.as_ref().unwrap().tiles[0].id)).expect("ordinary phone tile"));
     assert!(!open_scene.scene.hit_regions.exclusive_touch_at(tile_pt), "ordinary phone tile is not exclusive touch");
 
     let canvas_pt = [205.0, 430.0];
     assert!(!open_scene.scene.hit_regions.opaque_at(canvas_pt), "canvas remains open beneath nonmodal preview");
-    assert!(!receipt.contains(canvas_pt, open_scene.scene.hit_regions.corner_curve()), "canvas press is outside transient");
+    assert!(open_scene.scene.hit_regions.hit_test(canvas_pt).is_none_or(|r| r.surface != Some(receipt.id)), "canvas press is outside transient");
 
-    let card_center = PhoneHarness::center(receipt.bounds.rect);
+    let card_center = PhoneHarness::center(receipt_bounds);
     assert!(open_scene.scene.hit_regions.opaque_at(card_center), "preview card body must have a real hit target");
     let card_down = h.touch(23, PointerPhase::Down, card_center, 2);
     let card_up = h.touch(23, PointerPhase::Up, card_center, 16);
@@ -11297,16 +11296,16 @@ fn steer37_phone_preview_card_hit_bookmark_and_nonmodal_outside_canvas_dismiss()
     assert!((marks[0] - dragged_val).abs() < 1e-2);
     assert!(h.frame().panels.requested_toolbar_stamp, "tapping + keeps preview card open");
 
-    assert!(h.host.dismiss_transient(Some(receipt.generation)).consumed, "outside canvas press dismisses phone preview via NonmodalTransient");
+    assert!(h.host.dismiss_transient(Some(receipt.id.value)).consumed, "outside canvas press dismisses phone preview via surface id");
     assert!(!h.frame().panels.requested_toolbar_stamp, "phone preview closed after outside transient dismissal");
 
     let reopen_d: Vec<_> = h.touch(25, PointerPhase::Down, new_knob, 2).into_ui_actions().collect();
     let reopen_u: Vec<_> = h.touch(25, PointerPhase::Up, new_knob, 16).into_ui_actions().collect();
     h.apply(reopen_d.into_iter().chain(reopen_u));
     let reopened = h.frame();
-    let receipt2 = reopened.scene.hit_regions.1.expect("reopened NonmodalTransient");
-    assert_ne!(receipt2.generation, receipt.generation);
-    assert!(!h.host.dismiss_transient(Some(receipt.generation)).consumed, "stale receipt must not close reopened preview");
+    let receipt2 = reopened.scene.hit_regions.popover().expect("reopened popover");
+    assert_ne!(receipt2.id, receipt.id);
+    assert!(!h.host.dismiss_transient(Some(receipt.id.value)).consumed, "stale receipt must not close reopened preview");
     assert!(h.frame().panels.requested_toolbar_stamp);
 
     let geom = layer_ui_kit::components::header::phone::phone_slider_geometry(&h.layout(), 0);
@@ -11621,32 +11620,33 @@ fn steer37_landscape_preview_card_clears_sibling_rail_and_tapping_sibling_knob_s
         h.apply(d1.into_iter().chain(u1));
         let outer_scene = h.frame();
         assert!(outer_scene.panels.requested_toolbar_stamp, "swapped={swapped}: outer rail tap opens preview");
-        let outer_receipt = outer_scene.scene.hit_regions.1.expect("outer rail preview transient");
+        let outer_receipt = outer_scene.scene.hit_regions.popover().expect("outer rail preview transient");
+        let outer_bounds = outer_scene.scene.hit_regions.surface_bounds(outer_receipt.id).expect("outer preview bounds");
         assert!(
-            outer_receipt.bounds.rect.intersect(inner_active).is_empty(),
+            outer_bounds.intersect(inner_active).is_empty(),
             "swapped={swapped}: outer preview card {:?} must not intersect sibling active rail {inner_active:?}",
-            outer_receipt.bounds.rect,
+            outer_bounds,
         );
         assert!(
-            !outer_receipt.contains(inner_knob, outer_scene.scene.hit_regions.corner_curve()),
+            outer_scene.scene.hit_regions.hit_test_for(inner_knob, true).is_none_or(|r| r.surface != Some(outer_receipt.id)),
             "swapped={swapped}: sibling knob {inner_knob:?} must lie outside outer preview transient {:?}",
-            outer_receipt.bounds.rect,
+            outer_bounds,
         );
 
         let d2: Vec<_> = h.touch(72, PointerPhase::Down, inner_knob, 2).into_ui_actions().collect();
         let u2: Vec<_> = h.touch(72, PointerPhase::Up, inner_knob, 16).into_ui_actions().collect();
         h.apply(d2.into_iter().chain(u2));
         let inner_scene = h.frame();
-        let inner_receipt = inner_scene.scene.hit_regions.1.expect("inner rail preview transient");
+        let inner_receipt = inner_scene.scene.hit_regions.popover().expect("inner rail preview transient");
         assert_ne!(
-            inner_receipt.generation,
-            outer_receipt.generation,
+            inner_receipt.id,
+            outer_receipt.id,
             "swapped={swapped}: tapping sibling knob while outer preview is open must switch to sibling rail",
         );
+        let inner_hit = inner_scene.scene.hit_regions.hit_test_for(inner_knob, true).expect("sibling knob hit");
         assert!(
-            inner_receipt.opener.contains(inner_knob),
-            "swapped={swapped}: switched preview opener {:?} must belong to sibling knob {inner_knob:?}",
-            inner_receipt.opener,
+            inner_hit.steer.is_some_and(|k| inner_receipt.steered_by.contains(k)),
+            "swapped={swapped}: switched preview must be steered by sibling knob {inner_knob:?}",
         );
     }
 }
@@ -13866,32 +13866,64 @@ fn phone_menu_file_drawings_row_tap_opens_drawings_page_and_stays_open() {
 }
 
 #[test]
-fn queued_taller_sheet_frame_does_not_overwrite_presented_sheet_outline() {
+fn queued_taller_sheet_frame_and_stale_sheet_follow_presented_frame() {
     let (mut h, open_rect) = open_color_drawer([390.0, 844.0], false);
+    let _ = h.frame();
     h.host.record_submitted_scene(1);
     h.host.ack_scene_presented(1);
     let grip_pt = [open_rect.x + open_rect.width * 0.5, open_rect.y + 8.0];
     let _ = h.drag_sheet_from(grip_pt, f32::MAX);
     h.now += 1_000 * MS;
-    let _ = h.frame();
+    let built2 = h.frame();
     h.host.record_submitted_scene(2);
     let queued_rect = h.host.sheet_rect(h.now).expect("queued expanded sheet");
     assert!(queued_rect.y + 40.0 < open_rect.y, "queued frame is taller: open={open_rect:?} queued={queued_rect:?}");
-    let mid_y = (open_rect.y + queued_rect.y) * 0.5;
-    let bar = h.snap.phone_bar.as_deref().expect("phone bar").clone();
-    let tile_pt = PhoneHarness::center(h.part_rect(PhonePart::Tile(bar.tiles[0].id)).expect("grid tile"));
-    let ev = PointerEvent::from_source(PointerSource::Touch { id: 102 }, PointerPhase::Down, tile_pt, h.viewport, h.now + 32 * MS).with_device_ns(h.now + 32 * MS);
-    let out = h.host.dispatch_pointer_for_scene(ev, 1, None);
-    let presented_bounds = out.ops.iter().find_map(|op| match op {
-        AppOutputOp::Action(crate::SessionCommand::Chrome { facts, .. }) => facts.content_drawer,
-        _ => None,
-    }).expect("presented chrome facts content_drawer");
-    assert!(
-        !presented_bounds.contains(open_rect.x + 40.0, mid_y),
-        "presented frame outline must stay at y={} instead of queued y={}: got {presented_bounds:?}",
-        open_rect.y,
-        queued_rect.y,
-);
+    let mid_pt = [open_rect.x + 40.0, (open_rect.y + queued_rect.y) * 0.5];
+
+    let ev_scene1 = PointerEvent::from_source(PointerSource::Touch { id: 102 }, PointerPhase::Down, mid_pt, h.viewport, h.now + 32 * MS).with_device_ns(h.now + 32 * MS);
+    let out_scene1 = h.host.dispatch_pointer_for_scene(ev_scene1, 1, None);
+    assert!(!out_scene1.consumed, "before expanded scene 2 is presented, tap in added area falls through to canvas on scene 1");
+
+    h.host.ack_scene_presented(2);
+    assert!(built2.scene.hit_regions.opaque_at_for(mid_pt, true), "presented expanded scene 2 covers added area");
+    let ev_scene2 = PointerEvent::from_source(PointerSource::Touch { id: 103 }, PointerPhase::Down, mid_pt, h.viewport, h.now + 48 * MS).with_device_ns(h.now + 48 * MS);
+    let out_scene2 = h.host.dispatch_pointer_for_scene(ev_scene2, 2, None);
+    assert!(out_scene2.consumed, "after scene 2 is presented, tap in added area hits sheet");
+    for op in &out_scene2.ops {
+        match op {
+            AppOutputOp::Action(crate::SessionCommand::Ui { action, .. }) => {
+                h.session.dispatch(action.clone()).unwrap();
+            }
+            AppOutputOp::Action(crate::SessionCommand::Chrome { event, facts, viewport }) => {
+                h.session.input(layer_ui::UiInput::Chrome { event: *event, facts: facts.clone(), viewport: *viewport }).unwrap();
+            }
+            _ => {}
+        }
+    }
+    h.publish();
+    assert!(h.snap.customization.drawer.is_some(), "applying commands from presented scene 2 keeps Color open");
+    let up_scene2 = PointerEvent::from_source(PointerSource::Touch { id: 103 }, PointerPhase::Up, mid_pt, h.viewport, h.now + 64 * MS).with_device_ns(h.now + 64 * MS);
+    let _ = h.host.dispatch_pointer_for_scene(up_scene2, 2, None);
+
+    let serial_a = h.snap.layout.phone.sheet_serial;
+    h.session.dispatch(UiAction::Phone { action: PhoneAction::Menu }).unwrap();
+    h.publish();
+    assert!(h.snap.layout.phone.menu && h.snap.layout.phone.sheet_serial != serial_a);
+    let stale_ev = PointerEvent::from_source(PointerSource::Touch { id: 104 }, PointerPhase::Down, mid_pt, h.viewport, h.now + 80 * MS).with_device_ns(h.now + 80 * MS);
+    let stale_out = h.host.dispatch_pointer_for_scene(stale_ev, 2, None);
+    for op in stale_out.ops {
+        match op {
+            AppOutputOp::Action(crate::SessionCommand::Ui { action, .. }) => {
+                h.session.dispatch(action).unwrap();
+            }
+            AppOutputOp::Action(crate::SessionCommand::Chrome { event, facts, viewport }) => {
+                h.session.input(layer_ui::UiInput::Chrome { event, facts, viewport }).unwrap();
+            }
+            _ => {}
+        }
+    }
+    h.publish();
+    assert!(h.snap.layout.phone.menu, "late press on sheet A (scene 2, serial {serial_a}) must not close replacement sheet B");
 }
 
 #[test]
@@ -20406,7 +20438,7 @@ fn fill_and_shape_sheet_fits_longest_tab_without_changing_brush_picker() {
         ..Default::default()
     };
     let sheet_h = |h: &PhoneHarness| {
-        crate::phone::sheet_outline(h.host.latest_layout()).expect("open sheet").0.height
+        h.host.sheet_rect(h.now).expect("open sheet").height
     };
     let rows_max_scroll = |h: &PhoneHarness| {
         h.host.latest_layout().scroll_bindings

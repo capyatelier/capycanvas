@@ -1019,9 +1019,9 @@ mod tests {
         let mut scene = build_grid(&mut comps, &mut state, vp, 0);
         let slot0 = comps.get(&TestKey::Grid).unwrap().rects[0].1;
         let down = PointerEvent::mouse(MouseButton::Primary, PointerPhase::Down, [slot0.x + 15.0, slot0.y + 15.0], vp, 10);
-        let _ = crate::dispatch_pointer_event(&mut comps, &scene.hits, &mut state, &[], down, |_, _, _, _, _| false, |s, _| &mut s.ctx);
+        let _ = crate::dispatch_pointer_event(&mut comps, scene.hits.resolve_press(down.pos, &[], Some(down.source)), &mut state, down, |_, _, _, _, _| false, |s, _| &mut s.ctx);
         let mv = PointerEvent::mouse(MouseButton::Primary, PointerPhase::Move, [slot0.x + 45.0, 75.0], vp, 20);
-        let _ = crate::dispatch_pointer_event(&mut comps, &scene.hits, &mut state, &[], mv, |_, _, _, _, _| false, |s, _| &mut s.ctx);
+        let _ = crate::dispatch_pointer_event(&mut comps, scene.hits.resolve_press(mv.pos, &[], Some(mv.source)), &mut state, mv, |_, _, _, _, _| false, |s, _| &mut s.ctx);
         scene = build_grid(&mut comps, &mut state, vp, 20);
         assert!(comps.next_timer_ns().is_none());
 
@@ -1029,7 +1029,7 @@ mod tests {
         let _ = crate::dispatch_wheel(&mut comps, &mut state, &scene.hits, &ScrollInput::new([slot0.x + 45.0, 75.0], [0.0, 120.0], 30), &[], |s, _| &mut s.ctx);
         let due = comps.next_timer_ns().expect("wheel scroll during drag arms a re-aim tick");
         let reaim = comps.take_held_pointer(due).expect("re-aim move is delivered");
-        let _ = crate::dispatch_pointer_event(&mut comps, &scene.hits, &mut state, &[], reaim, |_, _, _, _, _| false, |s, _| &mut s.ctx);
+        let _ = crate::dispatch_pointer_event(&mut comps, scene.hits.resolve_press(reaim.pos, &[], Some(reaim.source)), &mut state, reaim, |_, _, _, _, _| false, |s, _| &mut s.ctx);
         assert_ne!(comps.get(&TestKey::Grid).unwrap().drag.order(&state.ctx.keys), before);
     }
 
@@ -1041,9 +1041,9 @@ mod tests {
         let scene = build_grid(&mut comps, &mut state, wide, 0);
         let slot0 = comps.get(&TestKey::Grid).unwrap().rects[0].1;
         let down = PointerEvent::mouse(MouseButton::Primary, PointerPhase::Down, [slot0.x + 15.0, slot0.y + 15.0], wide, 10);
-        let _ = crate::dispatch_pointer_event(&mut comps, &scene.hits, &mut state, &[], down, |_, _, _, _, _| false, |s, _| &mut s.ctx);
+        let _ = crate::dispatch_pointer_event(&mut comps, scene.hits.resolve_press(down.pos, &[], Some(down.source)), &mut state, down, |_, _, _, _, _| false, |s, _| &mut s.ctx);
         let mv = PointerEvent::mouse(MouseButton::Primary, PointerPhase::Move, [150.0, 85.0], wide, 20);
-        let _ = crate::dispatch_pointer_event(&mut comps, &scene.hits, &mut state, &[], mv, |_, _, _, _, _| false, |s, _| &mut s.ctx);
+        let _ = crate::dispatch_pointer_event(&mut comps, scene.hits.resolve_press(mv.pos, &[], Some(mv.source)), &mut state, mv, |_, _, _, _, _| false, |s, _| &mut s.ctx);
         let _ = build_grid(&mut comps, &mut state, wide, 20);
         assert!(comps.next_timer_ns().is_none());
 
@@ -1052,7 +1052,7 @@ mod tests {
         let due = comps.next_timer_ns().expect("resize during drag arms a re-aim tick");
         let reaim = comps.take_held_pointer(due).expect("resize re-aim move is delivered");
         assert_eq!(reaim.viewport, narrow);
-        let _ = crate::dispatch_pointer_event(&mut comps, &scene.hits, &mut state, &[], reaim, |_, _, _, _, _| false, |s, _| &mut s.ctx);
+        let _ = crate::dispatch_pointer_event(&mut comps, scene.hits.resolve_press(reaim.pos, &[], Some(reaim.source)), &mut state, reaim, |_, _, _, _, _| false, |s, _| &mut s.ctx);
         assert_ne!(comps.get(&TestKey::Grid).unwrap().drag.order(&state.ctx.keys), before);
     }
 
@@ -1116,9 +1116,9 @@ mod tests {
         };
         let scene = build(&mut comps, &state, 0);
         let down = PointerEvent::mouse(MouseButton::Primary, PointerPhase::Down, [60.0, 40.0], vp, 10);
-        let _ = crate::dispatch_pointer_event(&mut comps, &scene.hits, &mut state, &[], down, |_, _, _, _, _| false, |s, _| &mut s.ctx);
+        let _ = crate::dispatch_pointer_event(&mut comps, scene.hits.resolve_press(down.pos, &[], Some(down.source)), &mut state, down, |_, _, _, _, _| false, |s, _| &mut s.ctx);
         let mv = PointerEvent::mouse(MouseButton::Primary, PointerPhase::Move, [120.0, 40.0], vp, 20);
-        let _ = crate::dispatch_pointer_event(&mut comps, &scene.hits, &mut state, &[], mv, |_, _, _, _, _| false, |s, _| &mut s.ctx);
+        let _ = crate::dispatch_pointer_event(&mut comps, scene.hits.resolve_press(mv.pos, &[], Some(mv.source)), &mut state, mv, |_, _, _, _, _| false, |s, _| &mut s.ctx);
         assert_eq!(comps.get(&TestKey::Grid).unwrap().moves, 1);
 
         for step in 1..=3 {
@@ -1138,15 +1138,15 @@ mod tests {
         let scene = build_grid(&mut comps, &mut state, wide, 0);
         let slot0 = comps.get(&TestKey::Grid).unwrap().rects[0].1;
         let down = PointerEvent::mouse(MouseButton::Primary, PointerPhase::Down, [slot0.x + 15.0, slot0.y + 15.0], wide, 10_000_000);
-        let _ = crate::dispatch_pointer_event(&mut comps, &scene.hits, &mut state, &[], down, |_, _, _, _, _| false, |s, _| &mut s.ctx);
+        let _ = crate::dispatch_pointer_event(&mut comps, scene.hits.resolve_press(down.pos, &[], Some(down.source)), &mut state, down, |_, _, _, _, _| false, |s, _| &mut s.ctx);
         let mv = PointerEvent::mouse(MouseButton::Primary, PointerPhase::Move, [150.0, 35.0], wide, 20_000_000);
-        let _ = crate::dispatch_pointer_event(&mut comps, &scene.hits, &mut state, &[], mv, |_, _, _, _, _| false, |s, _| &mut s.ctx);
+        let _ = crate::dispatch_pointer_event(&mut comps, scene.hits.resolve_press(mv.pos, &[], Some(mv.source)), &mut state, mv, |_, _, _, _, _| false, |s, _| &mut s.ctx);
         let scene = build_grid(&mut comps, &mut state, wide, 20_000_000);
 
         let ghost_before_drop = comps.get(&TestKey::Grid).unwrap().drag.ghost().unwrap().1;
         let up_ns = 50_000_000;
         let up = PointerEvent::mouse(MouseButton::Primary, PointerPhase::Up, [150.0, 35.0], wide, up_ns);
-        let _ = crate::dispatch_pointer_event(&mut comps, &scene.hits, &mut state, &[], up, |_, _, _, _, _| false, |s, _| &mut s.ctx);
+        let _ = crate::dispatch_pointer_event(&mut comps, scene.hits.resolve_press(up.pos, &[], Some(up.source)), &mut state, up, |_, _, _, _, _| false, |s, _| &mut s.ctx);
         assert_eq!(comps.get(&TestKey::Grid).unwrap().drag.landing(up_ns), Some(1));
 
         let landing_scene = build_grid(&mut comps, &mut state, wide, up_ns);
@@ -1355,22 +1355,22 @@ mod tests {
 
         let scene = build(&mut comps, &mut state, 0);
         let m_down = PointerEvent::mouse(MouseButton::Primary, PointerPhase::Down, [40.0, 30.0], vp, 10_000_000);
-        let _ = crate::dispatch_pointer_event(&mut comps, &scene.hits, &mut state, &[], m_down, |_, _, _, _, _| false, |s, _| &mut s.ctx);
+        let _ = crate::dispatch_pointer_event(&mut comps, scene.hits.resolve_press(m_down.pos, &[], Some(m_down.source)), &mut state, m_down, |_, _, _, _, _| false, |s, _| &mut s.ctx);
         let m_edge = PointerEvent::mouse(MouseButton::Primary, PointerPhase::Move, [40.0, 136.0], vp, 20_000_000);
-        let _ = crate::dispatch_pointer_event(&mut comps, &scene.hits, &mut state, &[], m_edge, |_, _, _, _, _| false, |s, _| &mut s.ctx);
+        let _ = crate::dispatch_pointer_event(&mut comps, scene.hits.resolve_press(m_edge.pos, &[], Some(m_edge.source)), &mut state, m_edge, |_, _, _, _, _| false, |s, _| &mut s.ctx);
         let _ = comps.next_timer_ns().expect("mouse at bottom edge schedules edge-scroll tick");
 
         let t_down = PointerEvent::touch(1, PointerPhase::Down, [310.0, 70.0], vp, 25_000_000);
-        let _ = crate::dispatch_pointer_event(&mut comps, &scene.hits, &mut state, &[], t_down, |_, _, _, _, _| false, |s, _| &mut s.ctx);
+        let _ = crate::dispatch_pointer_event(&mut comps, scene.hits.resolve_press(t_down.pos, &[], Some(t_down.source)), &mut state, t_down, |_, _, _, _, _| false, |s, _| &mut s.ctx);
         let t_move = PointerEvent::touch(1, PointerPhase::Move, [360.0, 70.0], vp, 30_000_000);
-        let _ = crate::dispatch_pointer_event(&mut comps, &scene.hits, &mut state, &[], t_move, |_, _, _, _, _| false, |s, _| &mut s.ctx);
+        let _ = crate::dispatch_pointer_event(&mut comps, scene.hits.resolve_press(t_move.pos, &[], Some(t_move.source)), &mut state, t_move, |_, _, _, _, _| false, |s, _| &mut s.ctx);
         let t_up = PointerEvent::touch(1, PointerPhase::Up, [360.0, 70.0], vp, 32_000_000);
-        let _ = crate::dispatch_pointer_event(&mut comps, &scene.hits, &mut state, &[], t_up, |_, _, _, _, _| false, |s, _| &mut s.ctx);
+        let _ = crate::dispatch_pointer_event(&mut comps, scene.hits.resolve_press(t_up.pos, &[], Some(t_up.source)), &mut state, t_up, |_, _, _, _, _| false, |s, _| &mut s.ctx);
 
         let due = comps.next_timer_ns().expect("touch lift on slider must not cancel mouse edge-scroll tick");
         let tick = comps.take_held_pointer(due).expect("mouse held tick fires after touch lift");
         assert_eq!(tick.source, crate::PointerSource::Mouse { button: MouseButton::Primary });
-        let _ = crate::dispatch_pointer_event(&mut comps, &scene.hits, &mut state, &[], tick, |_, _, _, _, _| false, |s, _| &mut s.ctx);
+        let _ = crate::dispatch_pointer_event(&mut comps, scene.hits.resolve_press(tick.pos, &[], Some(tick.source)), &mut state, tick, |_, _, _, _, _| false, |s, _| &mut s.ctx);
         let scroll_after = match comps.get(&DualKey::Grid).unwrap() {
             DualComp::Grid(grid_state) => grid_state.scroll.offset_y(),
             DualComp::Slider => 0.0,

@@ -1,6 +1,12 @@
-use ctk::{LocalHit, OwnedHits};
+use ctk::{LocalHit, OwnedHits, SurfaceSlot};
 use ctk::WindowControlButton;
 use layer_ui::{ApplicationMenu, CloseDecision, ColorSlot, DrawerAnchor, Panel, ToolbarControl};
+
+pub(crate) const SURFACE_SLOT_PRIMARY: SurfaceSlot = SurfaceSlot(0);
+pub(crate) const SURFACE_SLOT_EXPANDED: SurfaceSlot = SurfaceSlot(1);
+pub(crate) const BUBBLE_SLOT_CHOOSER: SurfaceSlot = SurfaceSlot(0);
+pub(crate) const BUBBLE_SLOT_PILL: SurfaceSlot = SurfaceSlot(1);
+pub(crate) const BUBBLE_SLOT_CARD: SurfaceSlot = SurfaceSlot(2);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum DrawerId {

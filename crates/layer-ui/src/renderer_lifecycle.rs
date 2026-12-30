@@ -418,6 +418,8 @@ impl<R: CanvasRenderer> UiSession<R> {
         self.state.revision = self.state.revision.max(previous.state.revision);
         self.next_request = self.next_request.max(previous.next_request);
         self.inherit_notice_ids(previous);
+        self.surfaces.inherit(&previous.surfaces);
+        self.sync_surfaces();
         self.inherit_canvas_bar_generations(previous);
         self.papers.inherit(&previous.papers);
         self.reupload_cached_tips();
@@ -544,6 +546,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             | UiAction::NewDrawing { .. } => true,
             UiAction::OpenSettings { .. }
             | UiAction::CloseSettings
+            | UiAction::CloseSurfaces { .. }
             | UiAction::Preferences { .. }
             | UiAction::SetTheme { .. }
             | UiAction::Notice { .. } => true,

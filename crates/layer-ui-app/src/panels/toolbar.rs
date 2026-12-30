@@ -43,7 +43,7 @@ pub struct ToolbarPanel {
 
 struct ToolbarInteraction {
     brush_slider: BrushSliderState<ToolbarContext>,
-    preview_serial: u64,
+    preview_generation: u64,
     extra_rev: u64,
     active_contact: Option<(super::BrushRailContact, ContactLane)>,
 }
@@ -64,7 +64,7 @@ impl ToolbarPanel {
             controls: NumericPanelControls::new(panel, secondary).with_surface(ControlSurface::Toolbar),
             tiles: ToolbarInteraction {
                 brush_slider: BrushSliderState::new(),
-                preview_serial: 0,
+                preview_generation: 0,
                 extra_rev: 0,
                 active_contact: None,
             },
@@ -72,8 +72,35 @@ impl ToolbarPanel {
         }
     }
 
-    pub(crate) fn preview_generation(&self, mount: ctk::MountId) -> u64 {
-        hash_key((mount, self.tiles.preview_serial))
+    pub(crate) fn preview_generation(&self) -> u64 {
+        self.tiles.preview_generation
+    }
+
+    pub(crate) fn preview_surface_entry(
+        &self,
+        mount: ctk::MountId,
+        panel: Panel,
+        snap: &layer_ui::UiSnapshot,
+        parent: Option<ctk_scene::SurfaceId>,
+    ) -> Option<ctk_scene::SurfaceEntry> {
+        let tile_id = self.tiles.brush_slider.preview_tile()?;
+        let control = snap
+            .layout
+            .workspace
+            .layout
+            .panel(panel)
+            .ok()?
+            .tiles()
+            .iter()
+            .find(|t| t.id == tile_id)
+            .map(|t| t.control)?;
+        let binding = control.slider()?;
+        snap.controls.resolve_toolbar_slider(binding)?;
+        Some(layer_ui_kit::components::brush_slider::brush_slider_preview_entry(
+            self.preview_generation(),
+            toolbar_slider_steer(mount, tile_id),
+            parent,
+        ))
     }
 
     pub(crate) fn has_toolbar_contact(&self) -> bool {
@@ -180,7 +207,7 @@ impl PanelModule for ToolbarPanel {
                     ctx, tile.id, binding, axis, tile_style, tile.slider_style, r,
                 ) && self.tiles.brush_slider.preview_tile() == Some(tile.id)
                 {
-                    preview_target = Some((tile.id, tile.control, value, handle_rect, r, show_bookmark, bookmarked));
+                    preview_target = Some((tile.id, tile.control, value, handle_rect, show_bookmark, bookmarked));
                 }
                 continue;
             }
@@ -209,9 +236,9 @@ impl PanelModule for ToolbarPanel {
                 ctx.push_part_cursor(gr, CursorIcon::Grab, part);
             }
         }
-        if let Some((tile_id, control, value, handle_rect, opener, show_bookmark, bookmarked)) = preview_target {
-            let generation = self.preview_generation(ctx.panel_mount);
-            paint_preview_overlay(ctx, tile_id, control, show_bookmark, bookmarked, tile_style, axis, value, handle_rect, body, opener, generation);
+        if let Some((tile_id, control, value, handle_rect, show_bookmark, bookmarked)) = preview_target {
+            let generation = self.preview_generation();
+            paint_preview_overlay(ctx, tile_id, control, show_bookmark, bookmarked, tile_style, axis, value, handle_rect, body, generation);
         }
     }
 
@@ -230,7 +257,7 @@ impl PanelModule for ToolbarPanel {
                     }),
                 PanelEvent::Activate { part: PanelPart::ToolbarTile { tile_id, control }, .. } if control.slider().is_some() => {
                     tiles.brush_slider.open_preview(*tile_id);
-                    tiles.preview_serial = tiles.preview_serial.wrapping_add(1);
+                    tiles.preview_generation = ctk::next_popover_id();
                     tiles.bump_rev();
                     Some(Update::consumed().with_rebuild())
                 }
@@ -325,7 +352,7 @@ impl ToolbarInteraction {
                 &bookmarks,
                 &snap.settings.localization,
             );
-            self.preview_serial = self.preview_serial.wrapping_add(1);
+            self.preview_generation = ctk::next_popover_id();
             let setting_id = bound.field.id;
             let contact_id = super::alloc_contact_id(super::STREAM_TOOLBAR_SLIDER);
             self.active_contact = Some(((contact_id, setting_id, bound.reset), lane));
@@ -405,10 +432,17 @@ fn bind_toolbar_tile(ctx: &mut PanelContentContext<'_>, panel: Panel, rect: Rect
     let offered = control.slider().is_some_and(|b| ctx.snapshot.controls.resolve_toolbar_slider(b).is_some())
         || view.menu
         || ctx.snapshot.controls.find_action(ControlSurface::WorkspaceTiles, &UiAction::ActivateTile { panel, tile: tile_id }).is_some();
-    bind_button_target(ctx, rect, part, node, &view.tooltip, PanelButtonOptions {
+    let opts = PanelButtonOptions {
         enabled: (view.enabled || view.has_variants) && offered, selected: Some(view.choice.selected),
         has_popup: view.menu, context_menu: true, ..Default::default()
+    };
+    let steer = control.slider().is_none().then(|| {
+        let switches = !view.menu && control.switches_drawer_in(ctx.snapshot.layout.workspace.layout.fixed_settings());
+        ctk_scene::SteerTarget::yield_to_popup(if switches { layer_ui::steer_panel_switch(panel) } else { layer_ui::steer_tile(panel, tile_id) })
     });
+    let prev = steer.map(|s| ctx.paint.begin_steer(Some(s)));
+    bind_button_target(ctx, rect, part, node, &view.tooltip, opts);
+    if let Some(prev) = prev { ctx.paint.end_steer(prev); }
 }
 
 fn paint_brush_wedge_tile(
@@ -463,12 +497,14 @@ fn paint_brush_wedge_tile(
         ctx.declare_disabled_slider(&slider_id, rect, geom.track_rect, numeric, value);
         return None;
     }
-    ctx.with_exclusive_touch(|ctx| {
-        ctx.bind_slider(slider_id.clone(), thumb_tx, geom.travel_rect, geom.vertical, super::SliderSurface::Scrub, Some(geom.track_rect), geom.track_rect, numeric, value);
-        ctx.parts.declare_tip(&PanelPartKey::Slider(slider_id), localization.text(binding.caption(numeric.on_screen)));
-        if !geom.cap_rect.is_empty() && let Some(view) = ctx.snapshot.toolbar_tile(ctx.panel, tile_id, tile.control()) {
-            bind_toolbar_tile(ctx, ctx.panel, geom.cap_rect, tile_id, view);
-        }
+    ctx.with_steer(Some(ctk_scene::SteerTarget::keep(toolbar_slider_steer(ctx.panel_mount, tile_id))), |ctx| {
+        ctx.with_exclusive_touch(|ctx| {
+            ctx.bind_slider(slider_id.clone(), thumb_tx, geom.travel_rect, geom.vertical, super::SliderSurface::Scrub, Some(geom.track_rect), geom.track_rect, numeric, value);
+            ctx.parts.declare_tip(&PanelPartKey::Slider(slider_id), localization.text(binding.caption(numeric.on_screen)));
+            if !geom.cap_rect.is_empty() && let Some(view) = ctx.snapshot.toolbar_tile(ctx.panel, tile_id, tile.control()) {
+                bind_toolbar_tile(ctx, ctx.panel, geom.cap_rect, tile_id, view);
+            }
+        });
     });
     Some((value, geom.thumb_rect_at(fill), bound.is_some_and(|b| b.bookmark.is_some()), bookmarks.iter().any(|b| b.selected)))
 }
@@ -476,11 +512,15 @@ fn paint_brush_wedge_tile(
 pub(crate) const BRUSH_PREVIEW_KEY: u64 = 0xa97b_4b21;
 const DISABLED_SLIDER_KEY: u64 = 0xa97b_4b22;
 
+fn toolbar_slider_steer(mount: ctk::MountId, tile_id: u32) -> ctk_scene::SteerKey {
+    ctk_scene::SteerKey::hashed(0x42, &ctk::hash_key((mount, tile_id)).to_le_bytes())
+}
+
 #[allow(clippy::too_many_arguments)]
 fn paint_preview_overlay(
     ctx: &mut PanelContentContext<'_>, tile_id: u32, control: ToolbarControl,
     show_bookmark: bool, bookmarked: bool, tile_style: layer_ui::TileStyle, axis: Axis,
-    value: f32, handle_rect: Rect, strip_rect: Rect, opener: Rect, generation: u64,
+    value: f32, handle_rect: Rect, strip_rect: Rect, generation: u64,
 ) {
     let bound = control.slider().and_then(|binding| ctx.snapshot.controls.resolve_toolbar_slider(binding));
     let on_screen = bound.is_some_and(|bound| bound.field.numeric.on_screen);
@@ -494,6 +534,7 @@ fn paint_preview_overlay(
     let vp = Rect::from_size(ctx.viewport);
     let bm_state = ctx.interaction_for_action(bm_key, None);
     let card_hit = ctx.register_part(PanelPart::Local { key: BRUSH_PREVIEW_KEY });
+    let steer = toolbar_slider_steer(ctx.panel_mount, tile_id);
     let mut painted_bm = None;
     let _ = mount_brush_slider_preview(
         &mut ctx.paint,
@@ -505,16 +546,17 @@ fn paint_preview_overlay(
                 bookmark_state: bm_state, on_screen, localizer: &ctx.snapshot.settings.localization,
             },
             generation,
-            opener,
+            steer,
         },
         card_hit,
         |_, painted, label| { painted_bm = Some((painted, label.to_owned())); },
     );
     if let Some((painted, label)) = painted_bm {
-        ctx.with_overlay(|ctx| {
+        let entry = layer_ui_kit::components::brush_slider::brush_slider_preview_entry(generation, steer, None);
+        ctx.with_overlay(|ctx| ctx.with_popup(entry, |ctx| {
             bind_painted_panel_button(ctx, painted, bm_key, UiAction::ToggleSliderBookmark { control },
                 label.as_str(), PanelButtonOptions { author_id: Some("slider-bookmark"), icon_only: true, ..Default::default() });
-        });
+        }));
     }
 }
 
@@ -854,7 +896,7 @@ mod tests {
         assert!(escape.consumed && !host.has_pointer_capture());
         for action in escape.into_ui_actions() { session.dispatch(action).unwrap(); }
         assert_eq!(session.state().brush.diameter, 18.0);
-        assert!(host.build_scene([1440.0, 900.0], 1.0, Some(true), 104).scene.hit_regions.1.is_none());
+        assert!(host.build_scene([1440.0, 900.0], 1.0, Some(true), 104).scene.hit_regions.popover().is_none());
         let release = host.dispatch_pointer(PointerEvent::mouse(MouseButton::Primary, PointerPhase::Up, move_pos, [1440.0, 900.0], 105));
         for action in release.into_ui_actions() { session.dispatch(action).unwrap(); }
         assert_eq!(session.state().brush.diameter, 18.0);
@@ -876,18 +918,18 @@ mod tests {
         let canvas = [720.0, 450.0];
         assert!(!host.latest_layout().hits.iter().any(|(r, _)| r.contains(canvas)));
         assert!(!transient.scene.hit_regions.opaque_at(canvas), "nonmodal preview must not steal canvas");
-        let receipt = transient.scene.hit_regions.1.expect("nonmodal transient receipt");
-        assert!(!receipt.contains(canvas, transient.scene.hit_regions.corner_curve()));
-        assert!(host.dismiss_transient(Some(receipt.generation)).consumed);
-        assert!(!host.dismiss_transient(Some(receipt.generation)).consumed);
+        let receipt = transient.scene.hit_regions.popover().expect("nonmodal transient receipt");
+        assert!(transient.scene.hit_regions.opaque_hit_for(canvas, ctk_scene::HitPointerKind::Mouse).is_none_or(|r| r.surface != Some(receipt.id)));
+        assert!(host.dismiss_transient(Some(receipt.id.value)).consumed);
+        assert!(!host.dismiss_transient(Some(receipt.id.value)).consumed);
         let settled = host.build_scene([1440.0, 900.0], 1.0, Some(true), 614_000_000);
         assert!(!settled.panels.requested_toolbar_stamp);
         assert!(!settled.scene.hit_regions.opaque_at(canvas));
         host.dispatch_pointer(PointerEvent::mouse(MouseButton::Primary, PointerPhase::Down, pos, [1440.0, 900.0], 615_000_000));
         host.dispatch_pointer(PointerEvent::mouse(MouseButton::Primary, PointerPhase::Up, pos, [1440.0, 900.0], 616_000_000));
         let reopened = host.build_scene([1440.0, 900.0], 1.0, Some(true), 616_000_001);
-        assert_ne!(reopened.scene.hit_regions.1.unwrap().generation, receipt.generation);
-        assert!(!host.dismiss_transient(Some(receipt.generation)).consumed, "old presented receipt cannot dismiss a new popup");
+        assert_ne!(reopened.scene.hit_regions.popover().unwrap().id, receipt.id);
+        assert!(!host.dismiss_transient(Some(receipt.id.value)).consumed, "old presented receipt cannot dismiss a new popup");
         let escape = host.key_event(&ctk::KeyPress { keysym: ctk::text_edit::KEYSYM_ESCAPE, utf8: String::new(), modifiers: Default::default() }, 617_000_000);
         assert!(escape.consumed && escape.needs_rebuild);
         assert!(!host.build_scene([1440.0, 900.0], 1.0, Some(true), 618_000_000).panels.requested_toolbar_stamp);
@@ -929,11 +971,44 @@ mod tests {
             for action in out.into_ui_actions() { session.dispatch(action).unwrap(); }
         }
         assert_eq!(session.state().brush.diameter, 18.0, "readout cap opens preview without writing size");
-        assert!(host.build_scene(vp, 1.0, Some(false), 11).panels.requested_toolbar_stamp);
+        let preview_built = host.build_scene(vp, 1.0, Some(false), 11);
+        assert!(preview_built.panels.requested_toolbar_stamp);
         let tile = host.latest_layout().hits.iter().find_map(|(r, hit)| host.latest_layout().parts.with_panel(*hit, |p, part|
             (p == panel && matches!(part, PanelPart::ToolbarTile { control: ToolbarControl::Color, .. })).then_some(*r)
         ).flatten()).unwrap();
-        let press = host.dispatch_pointer(PointerEvent::mouse(MouseButton::Primary, PointerPhase::Down, [tile.x + tile.width * 0.5, tile.y + tile.height * 0.5], vp, 12));
+        let tile_pt = [tile.x + tile.width * 0.5, tile.y + tile.height * 0.5];
+        let shared = Arc::new(ctk_runtime::state::RuntimeCore::default());
+        shared.ui.set_hit_regions(preview_built.scene.hit_regions);
+        let (ui_tx, ui_rx) = std::sync::mpsc::channel();
+        struct NoopWake;
+        impl ctk_runtime::platform::LoopWaker for NoopWake { fn wake(&self) {} fn wait_until(&self, _: Option<u64>) {} }
+        let mut router = ctk_runtime::router::InputRouter::new(
+            Arc::clone(&shared),
+            ctk_runtime::state::CompSender::new(std::sync::mpsc::channel().0, Arc::new(NoopWake)),
+            ctk_runtime::state::ShellUiSender::from_channel(ui_tx),
+        );
+        router.handle(ctk_runtime::router::RouterInput::PointerEnter {
+            position_logical: tile_pt, scale: 1.0, modifiers: Default::default(), time: ctk_runtime::router::InputTimestamp::same(12),
+        }, |_| {});
+        router.handle(ctk_runtime::router::RouterInput::PointerButton {
+            button: MouseButton::Primary, pressed: true, scale: 1.0, modifiers: Default::default(), press_grant: None, time: ctk_runtime::router::InputTimestamp::same(12),
+        }, |_| {});
+        let mut press = crate::UiEventOutcome::default();
+        for msg in ui_rx.try_iter() {
+            match msg {
+                ctk_runtime::state::ShellUiMsg::SurfacesDismissed { ids, input_ns, .. } => {
+                    let _ = host.dismiss_surfaces(&ids, input_ns);
+                }
+                ctk_runtime::state::ShellUiMsg::Pointer { phase, source, position_logical, popup_state, input_ns, .. } => {
+                    press = host.dispatch_pointer_routed(
+                        PointerEvent::from_source(source, phase, position_logical, vp, input_ns),
+                        (0, None, None),
+                        popup_state,
+                    );
+                }
+                _ => {}
+            }
+        }
         assert!(press.ui_actions().next().is_none() && host.has_pointer_capture());
         assert!(!host.build_scene(vp, 1.0, Some(false), 13).panels.requested_toolbar_stamp);
         let cancel = host.dispatch_pointer(PointerEvent::mouse(MouseButton::Primary, PointerPhase::Up, [0., 0.], vp, 14));
@@ -1145,6 +1220,12 @@ mod tests {
                     matches!(part, PanelPart::Action { action, .. } if *action == bm_action).then_some(*r)
                 }).flatten()).expect("bookmark button hit rect");
                 let bm_center = [bm_rect.x + bm_rect.width * 0.5, bm_rect.y + bm_rect.height * 0.5];
+                let preview_id = host.latest_layout().surfaces.iter().find(|e| e.id.owner == ctk_scene::SurfaceOwner::Popover).expect("preview surface").id;
+                let mut scroll_offsets = Vec::new();
+                host.latest_layout().scroll_hit_offsets(None, None, &mut scroll_offsets);
+                let bm_press = host.latest_layout().hits.resolve_press(bm_center, &scroll_offsets, Some(source));
+                assert_eq!(bm_press.surface(), Some(preview_id), "{platform:?}/{source:?}/{control:?} bookmark press wins on preview surface");
+                assert!(bm_press.hit().is_some_and(|(routed, _)| host.latest_layout().parts.with_panel(routed.target, |_, part| matches!(part, PanelPart::Action { action, .. } if *action == bm_action)).unwrap_or(false)), "{platform:?}/{source:?}/{control:?} bookmark wins hit test");
                 let shaded = |scene: &ctk_scene::SceneTransaction| scene.display_list.commands.iter().any(|cmd| {
                     matches!(cmd, DrawCmd::QuadSdf { rect, fill, .. } if !rect.intersect(bm_rect).is_empty() && fill[3] > 0.0)
                 });
@@ -2072,9 +2153,11 @@ mod tests {
         let _ = host.dispatch_pointer(PointerEvent::mouse(MouseButton::Primary, PointerPhase::Move, [press_pos[0], press_pos[1] - 10.0], vp, 15));
         let built = host.build_scene(vp, 1.0, Some(false), 20);
 
-        let transient = built.scene.hit_regions.1.as_ref().expect("brush preview publishes NonmodalTransient");
-        assert_eq!(transient.bounds.shape, ShapeKind::Superellipse);
-        let card = transient.bounds.rect;
+        let transient = built.scene.hit_regions.popover().expect("brush preview publishes popup");
+        let card_region = built.scene.hit_regions.0.iter()
+            .find(|r| r.surface == Some(transient.id) && r.shape == ShapeKind::Superellipse)
+            .expect("preview shaped hit region must use ShapeKind::Superellipse");
+        let card = card_region.rect;
         assert!(card.width >= 180.0 && card.height >= 180.0, "preview card={card:?}");
         assert!(built.scene.display_list.commands.iter().any(|cmd| matches!(
             *cmd,

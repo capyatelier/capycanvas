@@ -2,7 +2,7 @@ use std::hash::Hash;
 
 use ctk::{GestureIntent, GridDrag, GridEvent, GridHit, GridStep, PaintCtx, PointerEvent, PullStep, Update};
 use ctk_scene::Rect;
-use layer_ui::{BubbleGrab, BubblePlacement, BubblePresentation};
+use layer_ui::{BubbleGrab, BubblePlacement, BubblePresentation, DropSurface};
 
 use crate::CapyTheme;
 use crate::components::bubble::{BubbleBinding, BubbleInteraction};
@@ -16,10 +16,11 @@ pub struct RowGrab<K> {
     pub bubble: Option<BubbleGrab>,
 }
 
-pub struct RowPull<'a, F> {
+pub struct RowPull<'a, D, F> {
     pub bubbles: &'a mut BubbleInteraction,
     pub live: &'a [BubblePresentation],
     pub placements: &'a [BubblePlacement],
+    pub drop_at: D,
     pub next_action_seq: F,
 }
 
@@ -72,7 +73,11 @@ impl<K: Copy + Eq + Hash, T: Clone> RowDrag<K, T> {
     }
 
     pub fn step<I: BubbleBinding>(
-        &mut self, event: &PointerEvent, hit: GridHit<K, T>, carries_outside: bool, pull: RowPull<'_, impl FnOnce() -> u64>,
+        &mut self,
+        event: &PointerEvent,
+        hit: GridHit<K, T>,
+        carries_outside: bool,
+        pull: RowPull<'_, impl Fn([f32; 2], Option<u32>) -> DropSurface, impl FnOnce() -> u64>,
     ) -> (RowStep<T>, Update<I>) {
         if !self.holds(event) || event.phase.starts_contact() { return (RowStep::Held, Update::consumed()); }
         self.point = event.pos;
@@ -101,8 +106,12 @@ impl<K: Copy + Eq + Hash, T: Clone> RowDrag<K, T> {
         (step, update)
     }
 
-    fn follow<I: BubbleBinding>(&mut self, event: &PointerEvent, pull: RowPull<'_, impl FnOnce() -> u64>) -> (RowStep<T>, Update<I>) {
-        let (step, update) = pull.bubbles.track_pull(event, pull.live, pull.placements, pull.next_action_seq);
+    fn follow<I: BubbleBinding>(
+        &mut self,
+        event: &PointerEvent,
+        pull: RowPull<'_, impl Fn([f32; 2], Option<u32>) -> DropSurface, impl FnOnce() -> u64>,
+    ) -> (RowStep<T>, Update<I>) {
+        let (step, update) = pull.bubbles.track_pull(event, pull.live, pull.placements, pull.drop_at, pull.next_action_seq);
         let step = match step {
             PullStep::Pulled => {
                 (self.pulled, self.carried) = (true, GridDrag::new());

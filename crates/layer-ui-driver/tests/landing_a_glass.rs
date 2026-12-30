@@ -126,6 +126,7 @@ fn moving_panel_bridge_hover_bubble_and_crossfade_emit_presenter_masks_without_u
             position: [120.0, 200.0],
             viewport: vp,
             velocity: None,
+            drop_under: layer_ui::DropSurface::Canvas,
         },
     });
     let _ = session.dispatch(UiAction::Bubble {
@@ -135,6 +136,7 @@ fn moving_panel_bridge_hover_bubble_and_crossfade_emit_presenter_masks_without_u
             position: [480.0, 360.0],
             viewport: vp,
             velocity: None,
+            drop_under: layer_ui::DropSurface::Canvas,
         },
     });
     let _ = session.dispatch(UiAction::Bubble {
@@ -144,6 +146,7 @@ fn moving_panel_bridge_hover_bubble_and_crossfade_emit_presenter_masks_without_u
             position: [480.0, 360.0],
             viewport: vp,
             velocity: None,
+            drop_under: layer_ui::DropSurface::Canvas,
         },
     });
 
