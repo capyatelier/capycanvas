@@ -3923,14 +3923,23 @@ impl<I: Copy + Eq + Hash> FormHost<I> {
         let scrub = |item, phase, pixels| FormEvent::Scrub { item, phase, pixels, modifiers: event.modifiers };
         match event.phase {
             PointerPhase::Move => Some(press.drag.drag(event)
-                .map_or_else(Update::consumed, |pixels| Update::intent(scrub(press.item, PointerPhase::Move, pixels)))),
-            PointerPhase::Up | PointerPhase::Cancel => {
+                .map_or_else(Update::consumed, |pixels| Update::intent(scrub(press.item, event.phase, pixels)))),
+            PointerPhase::Up => {
                 let press = self.press.take()?;
                 if press.drag.moved() { return Some(Update::intent(scrub(press.item, event.phase, press.drag.pixels(event.pos[1]))).with_release()); }
                 let node = self.fields.get_mut(&press.item).and_then(TextField::request_typing);
                 Some(node.map_or_else(Update::consumed, |node| Update::consumed().with_focus(node)).with_release())
             }
-            PointerPhase::Down | PointerPhase::Leave => Some(Update::consumed()),
+            PointerPhase::Cancel | PointerPhase::Leave => {
+                let press = self.press.take()?;
+                let upd = if press.drag.moved() {
+                    Update::intent(scrub(press.item, PointerPhase::Cancel, press.drag.pixels(event.pos[1])))
+                } else {
+                    Update::consumed()
+                };
+                Some(upd.with_release())
+            }
+            PointerPhase::Down => Some(Update::consumed()),
         }
     }
 
@@ -4627,6 +4636,51 @@ mod tests {
         assert!(matches!(moved.intents_iter().next(), Some(FormEvent::Scrub { pixels, .. }) if *pixels == slop));
         let back = host.pointer(None, &primary(PointerPhase::Move, 21., 4), None);
         assert!(matches!(back.intents_iter().next(), Some(FormEvent::Scrub { pixels, .. }) if *pixels == -1.));
+    }
+
+    #[test]
+    fn cancelled_or_left_scrub_press_clears_state_without_requesting_typing() {
+        let mut host = FormHost::<u8>::default();
+        host.sync((1, 0), [(0, FormValue::Scrub("59"))], None, 13.);
+        let node = NodeId(30);
+        host.field(0).unwrap().set_node(node);
+        let field = Some((FormPart { item: 0, target: FormTarget::Field }, Rect::new(0., 0., 60., 30.)));
+        let primary = |phase, pos, now| PointerEvent::mouse(MouseButton::Primary, phase, pos, [400., 400.], now);
+
+        for (i, end) in [PointerPhase::Cancel, PointerPhase::Leave].into_iter().enumerate() {
+            let t = (i as u64 + 1) * 10;
+            let req0 = host.fields.get_mut(&0).unwrap().ime_state().unwrap().keyboard_request;
+            let down = host.pointer(field, &primary(PointerPhase::Down, [10., 20.], t), None);
+            assert!(down.consumed);
+            let ended = host.pointer(None, &primary(end, [10., 20.], t + 1), None);
+            assert!(ended.consumed && ended.releases_capture(), "{end:?}: releases capture");
+            assert!(ended.intents_iter().next().is_none(), "{end:?}: unmoved press emits no scrub");
+            assert!(ended.ops.iter().all(|op| !matches!(op, ctk::UpdateOp::Focus(_))), "{end:?}: unmoved cancel/leave must not focus field");
+            assert_eq!(host.fields.get_mut(&0).unwrap().ime_state().unwrap().keyboard_request, req0, "{end:?}: unmoved cancel/leave must not request keyboard");
+            let stray = host.pointer(None, &primary(PointerPhase::Move, [10., 5.], t + 2), None);
+            assert!(!stray.consumed, "{end:?}: press state cleared after end");
+        }
+
+        for (i, end) in [PointerPhase::Cancel, PointerPhase::Leave].into_iter().enumerate() {
+            let t = (i as u64 + 4) * 10;
+            let _ = host.pointer(field, &primary(PointerPhase::Down, [10., 20.], t), None);
+            let moved = host.pointer(None, &primary(PointerPhase::Move, [10., 8.], t + 1), None);
+            assert!(matches!(moved.intents_iter().next(), Some(FormEvent::Scrub { item: 0, phase: PointerPhase::Move, .. })));
+            let ended = host.pointer(None, &primary(end, [10., 8.], t + 2), None);
+            assert!(ended.releases_capture(), "{end:?}: moved press releases capture");
+            assert!(
+                matches!(ended.intents_iter().next(), Some(FormEvent::Scrub { item: 0, phase: PointerPhase::Cancel, .. })),
+                "{end:?}: moved cancel/leave ends scrub as Cancel",
+            );
+            let stray = host.pointer(None, &primary(PointerPhase::Move, [10., 2.], t + 3), None);
+            assert!(!stray.consumed, "{end:?}: moved press state cleared after end");
+        }
+
+        let req0 = host.fields.get_mut(&0).unwrap().ime_state().unwrap().keyboard_request;
+        let _ = host.pointer(field, &primary(PointerPhase::Down, [10., 20.], 70), None);
+        let clicked = host.pointer(None, &primary(PointerPhase::Up, [10., 20.], 71), None);
+        assert!(clicked.ops.iter().any(|op| matches!(op, ctk::UpdateOp::Focus(focus) if *focus == node)));
+        assert_ne!(host.fields.get_mut(&0).unwrap().ime_state().unwrap().keyboard_request, req0);
     }
 
     #[test]
