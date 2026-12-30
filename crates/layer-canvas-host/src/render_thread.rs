@@ -567,7 +567,8 @@ impl CommandInbox {
         let connected = self.receive_queued();
         let mut queued = self.queued.borrow_mut();
         let reserved = self.passed_over.get() >= SERVICE_RESERVE && !queued.is_empty();
-        if !reserved && self.preparation.ready.swap(false, Ordering::AcqRel) {
+        let visible = queued.iter().any(Command::changes_the_picture);
+        if !reserved && !visible && self.preparation.ready.swap(false, Ordering::AcqRel) {
             if !queued.is_empty() { self.passed_over.set(self.passed_over.get() + 1); }
             return Ok(Command::PreparationReady);
         }
@@ -1241,6 +1242,7 @@ impl Command {
     fn is_derived(&self) -> bool {
         matches!(self, Self::Thumbnail(..) | Self::QuickMaskThumbnail(_) | Self::BrushStamp(..) | Self::EffectValidation(_) | Self::Navigator(_))
     }
+    fn changes_the_picture(&self) -> bool { matches!(self, Self::Present(_) | Self::StampDisplay(_)) }
     fn waits_behind_a_held_frame(&self) -> bool {
         !matches!(self, Self::Stop | Self::Park(_) | Self::CanvasTransition(_) | Self::ReducedMotion(_) | Self::Hidden(_) | Self::Wake | Self::PreparationReady | Self::StampDisplay(_) | Self::ExpeditePendingMerge)
     }
@@ -3720,6 +3722,10 @@ impl Worker {
                     }
                     self.pending_presentation = Some(presentation);
                     self.apply_presentation()?;
+                    if self.initial_completion.is_none() {
+                        self.pending_present = true;
+                        self.flush_owed_present(!pending_frames.is_empty(), report, #[cfg(any(test, feature = "test-support"))] count)?;
+                    }
                 }
                 deferred.push_back(command);
                 continue;
@@ -3757,6 +3763,7 @@ impl Worker {
                     {
                         let _ = self.renderer.poll_pending(view);
                         self.note_polled_present(view);
+                        self.flush_owed_present(!pending_frames.is_empty(), report, #[cfg(any(test, feature = "test-support"))] count)?;
                     }
                     self.report_frame(report);
                 }
@@ -3940,9 +3947,7 @@ impl Worker {
                 Command::Present(_) => {
                     self.apply_presentation()?;
                     self.pending_present = true;
-                    if !self.host_present_spent() {
-                        self.flush_present(!pending_frames.is_empty(), report, #[cfg(any(test, feature = "test-support"))] count)?;
-                    }
+                    self.flush_owed_present(!pending_frames.is_empty(), report, #[cfg(any(test, feature = "test-support"))] count)?;
                 }
                 Command::Frame(frame, _) => {
                     self.chrome_requests.considered(frame.input_order);
@@ -4580,6 +4585,10 @@ impl Worker {
                 }
             }
         }
+    }
+    fn flush_owed_present(&mut self, pending_frames: bool, report: &FrameReport, #[cfg(any(test, feature = "test-support"))] count: &AtomicUsize) -> Result<(), String> {
+        if self.host_present_spent() { return Ok(()); }
+        self.flush_present(pending_frames, report, #[cfg(any(test, feature = "test-support"))] count)
     }
     fn flush_present(&mut self, pending_frames: bool, report: &FrameReport, #[cfg(any(test, feature = "test-support"))] count: &AtomicUsize) -> Result<(), String> {
         if let Some(chrome) = self.composed_chrome()

@@ -277,6 +277,20 @@ fn a_derived_command_is_served_within_the_reserve_while_preparation_completions_
 }
 
 #[test]
+fn a_new_view_or_undo_is_served_before_the_completions_that_keep_arriving() {
+    for visible in [Command::Present(None), Command::StampDisplay(layer_render::StampDisplay { hidden: Some(layer_core::StrokeId(1)) })] {
+        let (commands, inbox) = inbox();
+        for command in [Command::Navigator(None), Command::DisplayRate(60), visible] { commands.send(command).unwrap(); }
+        inbox.preparation.notify();
+        assert!(matches!(inbox.try_recv(), Ok(Command::DisplayRate(60))), "what was sent before the new picture keeps its place");
+        inbox.preparation.notify();
+        assert!(inbox.try_recv().unwrap().changes_the_picture());
+        assert!(matches!(inbox.try_recv(), Ok(Command::PreparationReady)));
+        assert!(matches!(inbox.try_recv(), Ok(Command::Navigator(None))));
+    }
+}
+
+#[test]
 fn a_derived_command_is_served_within_the_reserve_while_ordinary_commands_keep_arriving() {
     for derived in 1..=3u64 { for supply in [0usize, 1, 7, 8, 9, 50] {
         let (commands, receiver) = mpsc::channel::<Command>();
@@ -2452,24 +2466,18 @@ impl PresentGate {
 
     fn step(&self) {
         let mut state = self.state.lock().unwrap();
-        state.1 = state.1.wrapping_add(1);
+        state.1 += 1;
         self.resume.notify_all();
     }
 
     fn release(&self) {
-        let mut state = self.state.lock().unwrap();
-        state.0 = false;
-        state.1 = state.1.wrapping_add(1);
+        self.state.lock().unwrap().0 = false;
         self.resume.notify_all();
     }
 
     fn wait_if_paused(&self) {
-        let mut state = self.state.lock().unwrap();
-        if !state.0 { return; }
-        let seen = state.1;
-        while state.0 && state.1 == seen {
-            state = self.resume.wait(state).unwrap();
-        }
+        let mut state = self.resume.wait_while(self.state.lock().unwrap(), |(paused, steps)| *paused && *steps == 0).unwrap();
+        state.1 = state.1.saturating_sub(1);
     }
 }
 
