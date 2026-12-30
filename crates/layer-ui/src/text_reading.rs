@@ -469,6 +469,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         if let Some(visit) = &mut self.typing.visit {
             visit.words.select(res.target.0 as u64, CaretPos::upstream(res.target.1 as u64));
             visit.ime_reset += 1;
+            visit.follow = TextFollow::Words;
         }
         self.typing.reading = Some(draft);
         if self.close_phone_sheets_except(None) != 0 {

@@ -8388,7 +8388,10 @@ impl<R: CanvasRenderer> UiSession<R> {
             }
             CommandId::Undo | CommandId::Redo => {
                 let redo = command == CommandId::Redo;
-                if self.text_history(redo)? { return Ok((BRUSH | DOCUMENT | COMMANDS, true)); }
+                if let Some(stepped) = self.text_history(redo)? {
+                    let followed = if stepped { self.show_words() } else { 0 };
+                    return Ok((BRUSH | DOCUMENT | COMMANDS | followed, true));
+                }
                 if !redo && (self.undo_pending_text_edit() || self.typing.to_paths.take().is_some()) { return Ok((BRUSH | DOCUMENT | COMMANDS, true)); }
                 if !redo && self.rulers.matching.is_some() {
                     self.undo_match_edge();

@@ -2086,4 +2086,149 @@ mod text_letters_tests {
         text(&mut s, TextAction::Write { write: TextWrite { preedit: Some("ab".into()), preedit_cursor: Some([0, 2]), ..TextWrite::default() } });
         assert!(s.letter_box().is_none() && marks(&s).handles.len() < 4);
     }
+
+    #[test]
+    fn hand_drags_on_open_text_leave_the_page_where_it_is() {
+        let pan_to = |s: &mut UiSession<Recorder>, doc: [f64; 2], target: [f32; 2]| {
+            let at = surface_at(s, doc);
+            let scale = s.surface_scale();
+            let mut camera = s.state.camera.clone();
+            camera.translation[0] += target[0] * scale - at.x;
+            camera.translation[1] += target[1] * scale - at.y;
+            camera.revision += 1;
+            let center = camera.view_center();
+            s.show_camera(camera, center);
+        };
+        let drag_and_check = |s: &mut UiSession<Recorder>, tool: ToolKind, from: [f64; 2], to: [f64; 2], label: &str| {
+            let rev = s.state.camera.revision;
+            let mid = [(from[0] + to[0]) * 0.5, (from[1] + to[1]) * 0.5];
+            step_with(s, tool, PenPhase::Down, 100, from);
+            step_with(s, tool, PenPhase::Move, 101, mid);
+            let up = step_with(s, tool, PenPhase::Up, 102, to);
+            assert_eq!((s.state.camera.revision, up.regions & regions::CAMERA), (rev, 0), "{label}: moved on release");
+            while let Some(job) = s.take_text_layout() {
+                let late = s.finish_text_layout(job.run()).unwrap();
+                assert_eq!((s.state.camera.revision, late.regions & regions::CAMERA), (rev, 0), "{label}: moved on late layout");
+            }
+        };
+        for (place, drawer) in [("bar", false), ("drawer", true), ("edge", false)] {
+            for kind in ["move", "turn", "resize", "box", "width"] {
+                let mut s = letters_session();
+                s.set_viewport([1000., 700.], [1000, 700]).unwrap();
+                s.dispatch(UiAction::Customize { action: CustomizationAction::SetPanelVisible { panel: Panel::Properties, visible: drawer } }).unwrap();
+                invoke(&mut s, CommandId::Text);
+                text(&mut s, TextAction::Look { look: TextLook::Size(48.) });
+                let (p0, p1) = (surface_at(&s, [200., 200.]), surface_at(&s, [520., 280.]));
+                press(&mut s, 10, &[p0, p1]);
+                lay_out(&mut s);
+                text(&mut s, TextAction::Write { write: TextWrite::text("Hello there") });
+                let (layer, item) = (saved_texts(&s)[0].0, saved_texts(&s)[0].1);
+                let area = s.typing_area().unwrap();
+                if drawer { assert!(area.width < 900., "docked panel narrows typing area"); }
+                let (anchor_at, delta) = match place {
+                    "bar" => ([area.x + area.width * 0.5, area.y + area.height - 40.], [0., 56.]),
+                    "drawer" => ([area.x + area.width - 70., area.y + area.height * 0.5], [56., 0.]),
+                    _ => ([area.x + 65., area.y + area.height * 0.5], [-52., 0.]),
+                };
+                if matches!(kind, "move" | "turn" | "resize") {
+                    text(&mut s, TextAction::Letters { on: true });
+                    let tap = unit_center_doc(&s, layer, item, 4);
+                    for (phase, t) in [(PenPhase::Down, 50), (PenPhase::Up, 51)] { step_with(&mut s, ToolKind::Finger, phase, t, tap); }
+                    text(&mut s, TextAction::SelectAll);
+                    let center = unit_center_doc(&s, layer, item, 4);
+                    pan_to(&mut s, center, anchor_at);
+                    let from = match kind {
+                        "move" => unit_center_doc(&s, layer, item, 4),
+                        "turn" => picked_handle_doc(&s, FrameHandle::Rotate),
+                        _ => picked_handle_doc(&s, FrameHandle::Scale(if place == "drawer" { [1., 0.] } else { [0., 1.] })),
+                    };
+                    let before = current_text(&s, layer, item).0;
+                    let to = if kind == "turn" { [from[0] + 50., from[1] + 40.] } else { [from[0] + delta[0], from[1] + delta[1]] };
+                    drag_and_check(&mut s, ToolKind::Finger, from, to, &format!("{place} {kind}"));
+                    assert_ne!(current_text(&s, layer, item).0, before, "{place} {kind} changed text");
+                } else {
+                    let object = s.engine.document().scene().vector_layer(layer).unwrap();
+                    let Record::Text(t) = object.record(object.find(item).unwrap()).unwrap() else { unreachable!() };
+                    let TextState::Editable { frame, .. } = t.state() else { unreachable!() };
+                    let [bw, bh] = frame.size.unwrap();
+                    let box_center = [200. + bw * 0.5, 200. + bh * 0.5];
+                    pan_to(&mut s, box_center, anchor_at);
+                    let before_bytes = vector_text_bytes(&s, layer, item);
+                    let (from, to) = if kind == "box" {
+                        let top = [box_center[0], 196.];
+                        (top, [top[0] + delta[0], top[1] + delta[1]])
+                    } else {
+                        let side = [200. + bw, box_center[1]];
+                        (side, [side[0] - 180., side[1]])
+                    };
+                    drag_and_check(&mut s, ToolKind::Pen, from, to, &format!("{place} {kind}"));
+                    assert_ne!(vector_text_bytes(&s, layer, item), before_bytes, "{place} {kind} changed box");
+                }
+                let rev = s.state.camera.revision;
+                invoke(&mut s, CommandId::Undo);
+                lay_out(&mut s);
+                assert_eq!(s.state.camera.revision, rev, "{place} {kind}: undo stayed still in view");
+                invoke(&mut s, CommandId::Redo);
+                lay_out(&mut s);
+                assert_eq!(s.state.camera.revision, rev, "{place} {kind}: redo stayed still in view");
+                for command in [CommandId::Undo, CommandId::Redo] {
+                    let mut off = s.state.camera.clone();
+                    off.translation[0] += 3000. * s.surface_scale();
+                    off.revision += 1;
+                    let center = off.view_center();
+                    s.show_camera(off, center);
+                    let off_rev = s.state.camera.revision;
+                    invoke(&mut s, command);
+                    lay_out(&mut s);
+                    assert!(s.state.camera.revision > off_rev, "{place} {kind}: {command:?} brings off-screen words back");
+                }
+            }
+        }
+        let (mut s, layer, item) = opened_word("Hello there");
+        s.set_viewport([1000., 700.], [1000, 700]).unwrap();
+        let area = s.typing_area().unwrap();
+        text(&mut s, TextAction::Letters { on: true });
+        let first = unit_center_doc(&s, layer, item, 0);
+        for (phase, t) in [(PenPhase::Down, 50), (PenPhase::Up, 51)] { step_with(&mut s, ToolKind::Finger, phase, t, first); }
+        let last = unit_center_doc(&s, layer, item, 10);
+        pan_to(&mut s, last, [area.x + area.width - 25., area.y + area.height * 0.5]);
+        let first = unit_center_doc(&s, layer, item, 0);
+        drag_and_check(&mut s, ToolKind::Finger, first, [first[0], first[1] + 40.], "drag before pick");
+        let last = unit_center_doc(&s, layer, item, 10);
+        let rev = s.state.camera.revision;
+        step_with(&mut s, ToolKind::Finger, PenPhase::Down, 200, last);
+        let picked_up = step_with(&mut s, ToolKind::Finger, PenPhase::Up, 201, last);
+        assert!(s.state.camera.revision > rev && picked_up.regions & regions::CAMERA != 0, "picking another letter near the edge brings its handles into view");
+        text(&mut s, TextAction::Done);
+        let mut off = s.state.camera.clone();
+        off.translation[0] += 3000. * s.surface_scale();
+        off.revision += 1;
+        let center = off.view_center();
+        s.show_camera(off, center);
+        let off_rev = s.state.camera.revision;
+        text(&mut s, TextAction::Edit);
+        assert!(s.state.camera.revision > off_rev, "Edit Text brings an off-screen text into view");
+        let center = unit_center_doc(&s, layer, item, 4);
+        pan_to(&mut s, center, [area.x + area.width * 0.5, area.y + area.height - 20.]);
+        let rev = s.state.camera.revision;
+        text(&mut s, TextAction::Write { write: TextWrite::text("\nmore\nlines") });
+        assert!(s.state.camera.revision > rev, "typing past the lower edge still follows");
+        let set_keyboard = |s: &mut UiSession<Recorder>, keyboard| {
+            s.dispatch(UiAction::Phone { action: crate::PhoneAction::Metrics {
+                native: [0.; 2], native_counts: [0; 2], insets: [0.; 4], corners: [0.; 4], safe_area: [0.; 4], gesture_insets: [0.; 4],
+                bars_visible: false, status_bar_top: 0., movable: false, keyboard,
+            } }).unwrap();
+        };
+        let center = unit_center_doc(&s, layer, item, 4);
+        pan_to(&mut s, center, [area.x + area.width * 0.5, area.y + area.height - 30.]);
+        let rev = s.state.camera.revision;
+        set_keyboard(&mut s, 320.);
+        assert!(s.state.camera.revision > rev, "keyboard opening still lifts the words");
+        set_keyboard(&mut s, 0.);
+        let center = unit_center_doc(&s, layer, item, 4);
+        pan_to(&mut s, center, [area.x + area.width * 0.5, area.y + area.height - 15.]);
+        let rev = s.state.camera.revision;
+        text(&mut s, TextAction::Look { look: TextLook::Size(120.) });
+        assert!(s.state.camera.revision > rev, "a bigger font size still follows");
+    }
 }

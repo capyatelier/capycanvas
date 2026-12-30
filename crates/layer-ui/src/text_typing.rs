@@ -330,6 +330,9 @@ struct Place { layer: OccurrenceHandle, item: ItemId }
 struct Shown { place: Option<Place>, laid: Arc<Laid>, selection: SelectionRange, revision: u64, foreign: bool }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum TextFollow { Stay, OffScreen, Words }
+
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum EditKind { Type, Erase, Style, Font, Whole }
 
 struct Burst { kind: EditKind, at: Instant, start: u64, caret: SelectionRange }
@@ -366,6 +369,7 @@ struct Visit {
     picks_letters: bool,
     released_letters: Option<(u64, LetterBox)>,
     wants_keyboard: bool,
+    follow: TextFollow,
 }
 
 impl Visit {
@@ -389,6 +393,7 @@ impl Visit {
     fn waits(&self) -> bool { self.shown.as_ref().is_some_and(|shown| shown.laid.waits()) }
     fn map(&self) -> Option<&Arc<EditMap>> { self.shown.as_ref().map(|shown| &shown.laid.map) }
     fn note(&mut self, before: &Words, kind: EditKind, trying_fonts: bool) {
+        self.follow = TextFollow::Words;
         if self.words.story == before.story {
             let settled = self.settled();
             if let Some(shown) = self.shown.as_mut().filter(|_| settled) { shown.selection = self.words.selection; }
@@ -467,6 +472,7 @@ impl Visit {
     }
     fn return_to(&mut self, shown: Shown) {
         self.revision += 1;
+        self.follow = TextFollow::OffScreen;
         self.token = Arc::default();
         let laid_out = shown.laid.revision > 0;
         self.asked = if laid_out && !shown.laid.waits() { self.revision } else { 0 };
@@ -688,7 +694,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         self.typing.visit = Some(Visit {
             place, path: None, balloon, outer, words, frame, links: None, placement, first_baseline: None, slip: [0.; 2], pulled_sides: [false; 2], token, revision, step: 0, burst: None, shown,
             undo: Vec::new(), redo: Vec::new(), waiting: VecDeque::new(), history: self.engine.undo_len(), committed: None, asked: 0,
-            pending_kern: None, keep_steps: false, ime_reset: 0, dropped: None, picks_letters: false, released_letters: None, wants_keyboard: true,
+            pending_kern: None, keep_steps: false, ime_reset: 0, dropped: None, picks_letters: false, released_letters: None, wants_keyboard: true, follow: TextFollow::Words,
         });
         self.layer_interaction.changed = true;
         if self.layer_interaction.tool != LayerCanvasTool::Text { self.object_tool(LayerCanvasTool::Text)?; }
@@ -769,7 +775,9 @@ impl<R: CanvasRenderer> UiSession<R> {
         })?;
         let frame = self.balloon_area_frame(body_key, is_balloon, is_cloud);
         let balloon = Some(super::text_balloon::BalloonVisit { layer, path_id, body_key, created_path, created_layer });
-        self.open_text((None, balloon), outer, words, frame, Affine64::default(), None)
+        self.open_text((None, balloon), outer, words, frame, Affine64::default(), None)?;
+        if created_path && let Some(visit) = &mut self.typing.visit { visit.follow = TextFollow::Stay; }
+        Ok(())
     }
     pub(super) fn typing_path(&self) -> Option<(Arc<Frame>, TextPlane, bool)> {
         let visit = self.typing.visit.as_ref().filter(|visit| visit.on_path())?;
@@ -958,7 +966,11 @@ impl<R: CanvasRenderer> UiSession<R> {
             self.refresh_document();
         }
         self.refresh_commands();
-        let followed = if restyles { self.show_words() } else { self.show_caret() };
+        let followed = if restyles || self.typing.visit.as_ref().is_some_and(|visit| visit.follow != TextFollow::Words) {
+            self.show_words()
+        } else {
+            self.show_caret()
+        };
         Ok(self.changed(regions::DOCUMENT | regions::BRUSH | regions::COMMANDS | regions::CANVAS_BAR | followed, true))
     }
     fn run_text(&mut self) -> Result<(), String> {
@@ -1081,6 +1093,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                     visit.step += 1;
                     visit.revision += 1;
                     visit.redo.clear();
+                    visit.follow = TextFollow::Words;
                     return Ok(());
                 }
             }
@@ -1199,7 +1212,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         let Some((pick, group)) = picked else { return Ok(moved) };
         if was.as_ref() == Some(&pick.font) {
             let unchanged = self.typing.visit.as_ref().zip(before.as_ref()).is_some_and(|(visit, before)| visit.words.story == before.story && visit.undo.len() > undo);
-            if unchanged && self.text_history(false)? && let Some(visit) = &mut self.typing.visit { visit.redo.clear(); }
+            if unchanged && self.text_history(false)?.is_some() && let Some(visit) = &mut self.typing.visit { visit.redo.clear(); }
             self.refresh_document();
             return Ok(moved | regions::DOCUMENT);
         }
@@ -1380,6 +1393,7 @@ impl<R: CanvasRenderer> UiSession<R> {
     }
     fn text_reach(&mut self, point: [f64; 2], reach: TextReach) -> Result<(), String> {
         let Some(visit) = &mut self.typing.visit else { return Ok(()) };
+        visit.follow = TextFollow::Words;
         visit.waiting.push_back(TextAction::Reach { point, reach });
         self.run_text()
     }
@@ -1544,18 +1558,18 @@ impl<R: CanvasRenderer> UiSession<R> {
                 || (undo_len > visit.history && visit.shown.is_some())
         })
     }
-    pub(super) fn text_history(&mut self, redo: bool) -> Result<bool, String> {
-        if !self.typing.open() { return Ok(false); }
+    pub(super) fn text_history(&mut self, redo: bool) -> Result<Option<bool>, String> {
+        if !self.typing.open() { return Ok(None); }
         if !redo && self.typing.reading.is_some() {
             self.cancel_reading();
-            return Ok(true);
+            return Ok(Some(false));
         }
         if redo && self.typing.reading.is_some() {
             self.cancel_reading();
         }
         if !redo && self.typing.visit.as_ref().is_some_and(|visit| visit.words.marked.is_some()) {
             let undo_len = self.engine.undo_len();
-            let Some(visit) = self.typing.visit.as_mut() else { return Ok(true) };
+            let Some(visit) = self.typing.visit.as_mut() else { return Ok(Some(false)) };
             visit.dropped = None;
             visit.ime_reset += 1;
             let only_word = visit.committed == Some(visit.step) && undo_len == visit.history;
@@ -1567,6 +1581,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                 visit.words.drop_marked()?;
                 visit.burst = None;
                 visit.revision += 1;
+                visit.follow = TextFollow::OffScreen;
                 if let Some(shown) = visit.shown.as_mut().filter(|shown| shown.laid.words.story == visit.words.story && !shown.laid.waits()) {
                     shown.revision = visit.revision;
                     shown.selection = visit.words.selection;
@@ -1574,14 +1589,14 @@ impl<R: CanvasRenderer> UiSession<R> {
                 }
             }
             self.layer_interaction.changed = true;
-            return Ok(true);
+            return Ok(Some(true));
         }
         self.settle_text()?;
         let undo_len = self.engine.undo_len();
-        let Some(visit) = self.typing.visit.as_mut() else { return Ok(true) };
+        let Some(visit) = self.typing.visit.as_mut() else { return Ok(Some(false)) };
         if undo_len > visit.history { visit.absorb_foreign(undo_len); }
-        if visit.history != undo_len { return Ok(true); }
-        let Some(target) = (if redo { visit.redo.pop() } else { visit.undo.pop() }) else { return Ok(true) };
+        if visit.history != undo_len { return Ok(Some(false)); }
+        let Some(target) = (if redo { visit.redo.pop() } else { visit.undo.pop() }) else { return Ok(Some(false)) };
         if redo { self.engine.redo() } else { self.engine.undo() }.map_err(error)?;
         visit.history = self.engine.undo_len();
         let foreign = target.foreign;
@@ -1591,7 +1606,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         }
         visit.return_to(Shown { foreign: false, ..target });
         self.layer_interaction.changed = true;
-        Ok(true)
+        Ok(Some(true))
     }
 
     pub fn keep_typed_words(&mut self) -> UiChange {
@@ -1792,6 +1807,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         if let Some(visit) = self.typing.visit.as_mut() {
             visit.revision += 1;
             visit.asked = 0;
+            visit.follow = TextFollow::Words;
         }
     }
 
@@ -1849,6 +1865,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         } else if frame_changed {
             visit.step += 1;
             visit.reframed();
+            visit.follow = TextFollow::Words;
         }
         if preview {
             if !self.quiet_preview_active() {

@@ -160,6 +160,7 @@ impl Visit {
         self.revision += 1;
         self.burst = None;
         self.redo.clear();
+        self.follow = TextFollow::Stay;
     }
 }
 
@@ -494,6 +495,7 @@ impl<R: CanvasRenderer> UiSession<R> {
     }
     fn release_text(&mut self, point: [f64; 2], reach: f64) -> Result<(), String> {
         let press = self.typing.press.take();
+        let placed = matches!(press, Some(Press::Draw { .. } | Press::Edge { dragged: true, .. } | Press::Slide { dragged: true, .. } | Press::Letters { dragged: true, .. }));
         let caret_tap = matches!(press, Some(Press::Select { dragged: false, .. } | Press::Edge { dragged: false, .. } | Press::Letters { dragged: false, tap: Some(LetterTap::Reach(_)), .. }));
         if caret_tap && !self.picks_letters() {
             self.typing.tapped += 1;
@@ -523,10 +525,14 @@ impl<R: CanvasRenderer> UiSession<R> {
             Some(Press::Outside) => self.leave_text(),
             _ => Ok(()),
         }?;
-        let moved = self.bring_into_view(None);
-        if moved != 0 {
-            let change = self.changed(moved, true);
-            self.defer_publication(change);
+        if placed {
+            if let Some(visit) = &mut self.typing.visit { visit.follow = TextFollow::Stay; }
+        } else if self.typing.visit.as_ref().is_some_and(|visit| visit.follow == TextFollow::Words) {
+            let moved = self.bring_into_view(None);
+            if moved != 0 {
+                let change = self.changed(moved, true);
+                self.defer_publication(change);
+            }
         }
         Ok(())
     }
@@ -640,14 +646,33 @@ impl<R: CanvasRenderer> UiSession<R> {
         regions::CAMERA
     }
     pub(in crate::session) fn show_words(&mut self) -> u32 {
-        if self.selected_words_in_view() { 0 } else { self.show_caret() }
+        match self.typing.visit.as_ref().map(|visit| visit.follow) {
+            Some(TextFollow::Stay) | None => 0,
+            Some(TextFollow::OffScreen) => if self.words_in_view() { 0 } else { self.show_caret() },
+            Some(TextFollow::Words) => if self.selected_words_in_view() { 0 } else { self.show_caret() },
+        }
+    }
+    fn quads_in_bounds(&self, plane: &TextPlane, quads: &[layer_text::SelectionQuad], area: Bounds) -> bool {
+        quads.iter().any(|quad| {
+            self.screen_bounds(plane, std::slice::from_ref(quad)).is_some_and(|[x, y, width, height]| {
+                Bounds { x, y, width: width.max(1.), height: height.max(1.) }.intersection(area).is_some()
+            })
+        })
+    }
+    fn words_in_view(&self) -> bool {
+        let Some(viewport) = self.logical_viewport else { return true };
+        let view = settings_bar_area(&self.layout(viewport));
+        let (Some(laid), Some(plane)) = (self.shown_laid(), self.typing_plane()) else { return true };
+        let quads = laid.map.selection_shapes(0, laid.words.text().len() as u64);
+        if !quads.is_empty() {
+            return self.quads_in_bounds(&plane, &quads, view);
+        }
+        self.typed_view().is_none_or(|words| words.intersection(view).is_some())
     }
     pub(in crate::session) fn selected_words_in_view(&self) -> bool {
         let Some((from, to)) = self.typing.visit.as_ref().map(|visit| visit.shown_selection().ordered()).filter(|(from, to)| from < to) else { return false };
         let (Some(laid), Some(plane), Some(area)) = (self.shown_laid(), self.typing_plane(), self.typing_area()) else { return false };
-        laid.map.selection_shapes(from, to).iter().any(|quad| {
-            self.screen_bounds(&plane, std::slice::from_ref(quad)).is_some_and(|[x, y, width, height]| Bounds { x, y, width, height }.intersection(area).is_some())
-        })
+        self.quads_in_bounds(&plane, &laid.map.selection_shapes(from, to), area)
     }
     pub(in crate::session) fn keyboard_moved(&mut self) -> u32 {
         if self.state.phone.keyboard > 0. { return self.show_caret(); }
