@@ -350,7 +350,7 @@ fn narrow_desktop_window_shows_title_band_and_native_window_controls() {
 fn workspace_pager_swipes_settles_rubber_bands_springs_home_on_refusal_and_shows_name_bar() {
     for (viewport, swipe_delta, rubber_delta) in [
         ([390.0, 844.0], [-140.0, 0.0], [140.0, 0.0]),
-        ([844.0, 390.0], [0.0, -140.0], [0.0, 140.0]),
+        ([844.0, 390.0], [0.0, 140.0], [0.0, -140.0]),
     ] {
         let mut h = PhoneHarness::new(Platform::Android, viewport, 1.0, WorkspacePreset::Painter);
         h.host.set_reduced_motion(false);
@@ -3482,8 +3482,8 @@ fn steer10_workspace_swipe_monotonic_offscreen_exact_stride_and_zero_ghosting() 
                 let o_off = if landscape { o.y - base_grid.y } else { o.x - base_grid.x };
                 let i_off = if landscape { i.y - target_base_grid.y } else { i.x - target_base_grid.x };
                 assert!(
-                    ((i_off - o_off).abs() - stride).abs() < 0.75,
-                    "outgoing ({o_off}) and incoming ({i_off}) differ by exact stride ({stride})"
+                    (i_off - o_off + dir * stride).abs() < 0.75,
+                    "incoming ({i_off}) follows outgoing ({o_off}) one stride ({stride}) behind the finger"
                 );
             }
             if let Some(o) = out_r {
@@ -3562,7 +3562,8 @@ fn steer10_workspace_swipe_monotonic_offscreen_exact_stride_and_zero_ghosting() 
 
     run_case([390.0, 844.0], WorkspacePreset::Painter, -1.0, false, false);
     run_case([412.0, 891.0], WorkspacePreset::Illustrator, 1.0, true, true);
-    run_case([844.0, 390.0], WorkspacePreset::Painter, -1.0, false, false);
+    run_case([844.0, 390.0], WorkspacePreset::Painter, 1.0, false, false);
+    run_case([844.0, 390.0], WorkspacePreset::Illustrator, -1.0, false, true);
 }
 
 #[test]
@@ -4016,7 +4017,7 @@ fn review10_name_bar_single_rect_keeps_both_faces_zero_rebuilds_and_compositor_s
             let _ = h.frame();
 
             let layout = h.layout();
-            let axis = usize::from(layout.landscape);
+            let (axis, dir) = if layout.landscape { (1, -dir) } else { (0, dir) };
             let start = PhoneHarness::center(layer_ui_kit::bounds_to_rect(layout.grid));
             let mut comp = ctk::CompositorMotionState::default();
             let _ = h.touch(91, PointerPhase::Down, start, 2);

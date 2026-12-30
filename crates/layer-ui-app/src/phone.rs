@@ -39,7 +39,7 @@ use layer_ui_kit::components::phone_sheet::{
     EDGE_SHEET_FILTER_FOOTER_HEIGHT, EdgeSheetRetainedKey, EdgeSheetSample, MenuSheetSamples,
     WORKSPACE_NAME_BAR_HEIGHT, WorkspaceNameBarState, edge_sheet_axis_sign,
     edge_sheet_filter_covered, edge_sheet_retained_key, edge_sheet_scroll_parent, paint_edge_sheet,
-    phone_menu_swipe_settle_spec, phone_pager_axis, phone_pager_settle_spec, phone_pager_stride,
+    phone_menu_swipe_settle_spec, phone_pager_along, phone_pager_settle_spec, phone_pager_stride, phone_pager_translation,
     phone_sheet_grip_a11y_node, workspace_name_dot_offset, workspace_name_label_offset,
 };
 use layer_ui_kit::{CAPY_METRICS, CapyTheme, bounds_to_rect, rect_to_bounds};
@@ -772,7 +772,7 @@ pub(crate) struct PhonePagerHost {
     pub(crate) name_bar: RefCell<WorkspaceNameBarState>,
     held_lane: Option<ContactLane>,
     adoption_serial: Option<u64>,
-    axis: usize,
+    landscape: bool,
     stride: f32,
     last_count: usize,
     last_active: usize,
@@ -787,8 +787,8 @@ impl PhonePagerHost {
     }
 
     fn begin(&mut self, active: usize, count: usize, adoption_serial: u64, phone: &PhoneLayout, start: SwipeClaimStart) {
-        (self.axis, self.stride, self.last_count, self.last_active) = (
-            phone_pager_axis(phone.landscape),
+        (self.landscape, self.stride, self.last_count, self.last_active) = (
+            phone.landscape,
             phone_pager_stride(phone),
             count,
             active,
@@ -801,13 +801,13 @@ impl PhonePagerHost {
             (false, true) => initial.max(0.0),
             (false, false) => initial,
         };
-        self.track.press_from(active, start.origin[self.axis], 1.0, initial, start.device_ns, start.now_ns);
+        self.track.press_from(active, phone_pager_along(self.landscape, start.origin), 1.0, initial, start.device_ns, start.now_ns);
         self.name_bar.borrow_mut().begin_swipe();
     }
 
     fn drag(&mut self, count: usize, pos: [f32; 2], device_ns: u64, now_ns: u64, reduced: bool) {
         let active = self.track.payload().copied().unwrap_or(self.last_active);
-        let _ = self.track.drag(&phone_pager_settle_spec(count, active, self.stride), pos[self.axis], device_ns, now_ns, reduced);
+        let _ = self.track.drag(&phone_pager_settle_spec(count, active, self.stride), phone_pager_along(self.landscape, pos), device_ns, now_ns, reduced);
     }
 
     fn pointer(&mut self, snap: &UiSnapshot, ev: &PointerEvent, reduced: bool) -> Update<AppIntent> {
@@ -815,7 +815,7 @@ impl PhonePagerHost {
             snap.phone_workspace_pages.len(),
             self.track.payload().copied().or_else(|| snap.phone_workspace_index()).unwrap_or(0),
         );
-        match self.track.pointer(&phone_pager_settle_spec(count, active, self.stride), ev, ev.pos[self.axis], reduced) {
+        match self.track.pointer(&phone_pager_settle_spec(count, active, self.stride), ev, phone_pager_along(self.landscape, ev.pos), reduced) {
             SwipeStep::Ignored => Update::ignored(),
             SwipeStep::Held => Update::consumed().with_capture(),
             SwipeStep::Moved => Update::consumed().with_rebuild(),
@@ -846,8 +846,7 @@ impl PhonePagerHost {
 
     fn sync_snapshot(&mut self, snap: &UiSnapshot, phone: Option<&PhoneLayout>, now_ns: u64, reduced: bool) {
         let Some(phone) = phone else { self.reset(); return; };
-        let next_axis = phone_pager_axis(phone.landscape);
-        if self.track.is_active() && self.axis != next_axis {
+        if self.track.is_active() && self.landscape != phone.landscape {
             self.reset();
             return;
         }
@@ -2200,14 +2199,14 @@ impl PhoneComponent {
             (out, mount, layout, view, loc, theme, chrome, order, color_pair, unsaved, pager_offset, neighbor_indices, reorder),
             |ctx, (out, mount, layout, view, loc, theme, chrome, order, color_pair, unsaved, pager_offset, neighbor_indices, reorder)| {
                 let allocator = &ctx.state().allocator;
-                let pager_tr = if layout.landscape { [0.0, pager_offset] } else { [pager_offset, 0.0] };
+                let pager_tr = phone_pager_translation(layout.landscape, pager_offset);
                 let grid_tx = (pager_offset.abs() > f32::EPSILON).then(|| {
                     out.alloc_transform(allocator, PropertyTarget::Surface(PHONE_BAR_NODE_ID), pager_tr, [1.0, 1.0])
                 });
                 let neighbor_data = neighbor_indices.zip(ctx.frame().snapshot).and_then(|((active_idx, neighbor_idx), snap)| {
                     let page = snap.phone_workspace_pages.get(neighbor_idx)?;
                     let shift = pager_offset + if neighbor_idx > active_idx { 1.0 } else { -1.0 } * phone_pager_stride(&layout);
-                    let offset = if layout.landscape { [0.0, shift] } else { [shift, 0.0] };
+                    let offset = phone_pager_translation(layout.landscape, shift);
                     let (_, _, n_grid, n_tiles, _) = layout.grid_for_count(page.tiles.len());
                     let n_tx = out.alloc_transform(
                         allocator,

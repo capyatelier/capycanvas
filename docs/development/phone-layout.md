@@ -79,9 +79,10 @@ layout. Content and toolbar panels use the same phone sheet path.
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
 | Shape (`cols × rows`) | 6 × 1 | 7 × 1 | 4 × 2 | 3 × 3 | 5 × 2 | 6 × 2 (1 empty) | 6 × 2 | 7 × 2 | 5 × 3 | 4 × 4 |
 
-- **Swipe to change workspace.** Swiping the grid sideways in portrait (up or
-  down in landscape) switches to the previous or next workspace in the
-  switcher's order. Driven by `DirectSwipe` / `DragSettle` (`CAROUSEL_SPRING`),
+- **Swipe to change workspace.** Swiping the grid switches to the previous or
+  next workspace in the switcher's order. The next one is to the right in
+  portrait and above in landscape. Driven by `DirectSwipe` / `DragSettle`
+  (`CAROUSEL_SPRING`),
   the whole grid moves 1:1 with the finger off screen while the adjacent
   workspace's grid slides in with its own row shape. Crossing past half the
   page stride or flicking past 300 px/s (`workspace_pager_fling`) commits the

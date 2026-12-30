@@ -67,8 +67,12 @@ pub const fn edge_sheet_slide_offset(edge: Edge, closed_delta: f32) -> [f32; 2] 
     }
 }
 
-pub const fn phone_pager_axis(landscape: bool) -> usize {
-    if landscape { 1 } else { 0 }
+pub const fn phone_pager_along(landscape: bool, [x, y]: [f32; 2]) -> f32 {
+    if landscape { -y } else { x }
+}
+
+pub const fn phone_pager_translation(landscape: bool, along: f32) -> [f32; 2] {
+    if landscape { [0.0, -along] } else { [along, 0.0] }
 }
 
 pub fn phone_pager_stride(phone: &PhoneLayout) -> f32 {
@@ -980,7 +984,7 @@ fn paint_workspace_name_dots_retained<T, O>(
 }
 
 pub fn workspace_name_label_step(bar: Rect, vertical: bool) -> f32 {
-    if vertical { bar.height } else { bar.width }
+    if vertical { -bar.height } else { bar.width }
 }
 
 pub const fn workspace_name_dot_step() -> f32 {
@@ -1774,6 +1778,7 @@ mod tests {
             1
         );
         assert_eq!(workspace_name_label_offset(bar_rect, 1.0, false), -bar_rect.width);
+        assert_eq!(workspace_name_label_offset(bar_rect, 1.0, true), bar_rect.height, "the next name waits above");
         assert_eq!(workspace_name_dot_offset(names.len(), 1.0), workspace_name_dot_step());
         state.hide();
         assert_eq!(state.last_rect(), None);
