@@ -34,7 +34,6 @@ const SELECTION_OPACITY: f32 = 0.38;
 pub enum TextAction {
     New,
     Edit,
-    Letters { on: bool },
     SendLetterBack,
     BringLetterForward,
     ResetLetter,
@@ -109,7 +108,6 @@ pub struct TextTypingView {
     pub italic: bool,
     pub taps: u64,
     pub reading: Option<ReadingFieldView>,
-    pub picks_letters: bool,
     pub holds_letters: bool,
     pub keyboard: bool,
 }
@@ -347,7 +345,6 @@ struct Visit {
     keep_steps: bool,
     ime_reset: u64,
     dropped: Option<DroppedWord>,
-    picks_letters: bool,
     released_letters: Option<(u64, LetterBox)>,
     wants_keyboard: bool,
     follow: TextFollow,
@@ -517,7 +514,6 @@ impl TextTyping {
                     | canvas::Press::Slide { dragged: true, .. }
                     | canvas::Press::Select { dragged: true, .. }
                     | canvas::Press::Letters { dragged: true, .. }
-                    | canvas::Press::Pick { dragged: true, .. }
                     | canvas::Press::Draw { .. }
             )
         )
@@ -675,7 +671,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         self.typing.visit = Some(Visit {
             place, path: None, balloon, outer, words, frame, links: None, placement, first_baseline: None, slip: [0.; 2], pulled_sides: [false; 2], token, revision, step: 0, burst: None, shown,
             undo: Vec::new(), redo: Vec::new(), waiting: VecDeque::new(), history: self.engine.undo_len(), committed: None, asked: 0,
-            pending_kern: None, keep_steps: false, ime_reset: 0, dropped: None, picks_letters: false, released_letters: None, wants_keyboard: true, follow: TextFollow::Words,
+            pending_kern: None, keep_steps: false, ime_reset: 0, dropped: None, released_letters: None, wants_keyboard: true, follow: TextFollow::Words,
         });
         self.layer_interaction.changed = true;
         if self.layer_interaction.tool != LayerCanvasTool::Text { self.object_tool(LayerCanvasTool::Text)?; }
@@ -891,8 +887,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         match action {
             TextAction::New => self.new_text()?,
             TextAction::Edit => self.edit_selected_text()?,
-            TextAction::Done | TextAction::Letters { .. } if self.take_back_letters()? => (),
-            TextAction::Letters { on } => self.switch_letters(on),
+            TextAction::Done if self.take_back_letters()? => (),
             TextAction::SendLetterBack => self.edit_highlighted_letters(|story, letters| story.upsert_treatment(letters, |tr| tr.order = Some(tr.order.unwrap_or(0).saturating_sub(1)))),
             TextAction::BringLetterForward => self.edit_highlighted_letters(|story, letters| story.upsert_treatment(letters, |tr| tr.order = Some(tr.order.unwrap_or(0).saturating_add(1)))),
             TextAction::ResetLetter => self.edit_highlighted_letters(|story, letters| story.reset_treatment(letters)),
@@ -989,7 +984,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                     visit.dropped = None;
                 }
                 visit.words.write(&write, app_lang)?;
-                if visit.words.story != before.story { (visit.picks_letters, visit.wants_keyboard) = (false, true); }
+                if visit.words.story != before.story { visit.wants_keyboard = true; }
             }
             TextAction::Paste { text } => {
                 visit.dropped = None;
@@ -1088,7 +1083,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                     visit.pending_kern = None;
                 }
             }
-            TextAction::New | TextAction::Edit | TextAction::Letters { .. } | TextAction::SendLetterBack | TextAction::BringLetterForward | TextAction::ResetLetter | TextAction::FinishMarked | TextAction::Done | TextAction::Fonts { .. } | TextAction::FavoriteFont { .. } | TextAction::AddFont | TextAction::OpenReading | TextAction::SetReadingInput { .. } | TextAction::ReadingUndo | TextAction::ReadingRedo | TextAction::ReadingNext | TextAction::ReadingPrevious | TextAction::AcceptReading | TextAction::CancelReading | TextAction::RemoveReading => (),
+            TextAction::New | TextAction::Edit | TextAction::SendLetterBack | TextAction::BringLetterForward | TextAction::ResetLetter | TextAction::FinishMarked | TextAction::Done | TextAction::Fonts { .. } | TextAction::FavoriteFont { .. } | TextAction::AddFont | TextAction::OpenReading | TextAction::SetReadingInput { .. } | TextAction::ReadingUndo | TextAction::ReadingRedo | TextAction::ReadingNext | TextAction::ReadingPrevious | TextAction::AcceptReading | TextAction::CancelReading | TextAction::RemoveReading => (),
         }
         visit.note(&before, kind, self.typing.trial.is_some());
         Ok(())
@@ -1364,13 +1359,6 @@ impl<R: CanvasRenderer> UiSession<R> {
     }
     pub(super) fn text_options(&mut self) -> Vec<ToolOption> {
         self.text_now().map_or_else(Vec::new, |now| text_look::options(&now, self.localization()))
-    }
-    fn switch_letters(&mut self, on: bool) {
-        self.finish_open_word(true);
-        let keyboard_open = self.state.phone.keyboard > 0.;
-        let Some(visit) = self.typing.visit.as_mut().filter(|visit| visit.picks_letters != on) else { return };
-        if on { visit.wants_keyboard = keyboard_open; }
-        visit.picks_letters = on;
     }
     fn edit_highlighted_letters(&mut self, change: impl Fn(&Story, TextRange) -> Result<Story, &'static str>) {
         let Some(typed) = self.typing_property_target() else { return };
@@ -1907,9 +1895,8 @@ impl<R: CanvasRenderer> UiSession<R> {
             composing: visit.words.marked.is_some(), vertical, reset_seq: visit.ime_reset, bold: emphasis.bold, italic: emphasis.italic,
             taps: self.typing.tapped,
             reading: self.reading_field_view(),
-            picks_letters: visit.picks_letters,
             holds_letters: matches!(self.typing.press, Some(canvas::Press::Letters { .. })),
-            keyboard: self.device_class() == DeviceClass::Desktop || visit.wants_keyboard && !visit.picks_letters,
+            keyboard: self.device_class() == DeviceClass::Desktop || visit.wants_keyboard,
         })
     }
 }

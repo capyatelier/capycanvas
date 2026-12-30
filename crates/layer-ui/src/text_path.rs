@@ -138,7 +138,7 @@ impl<R: CanvasRenderer> UiSession<R> {
     }
 
     fn brackets(&self, track: &Track, unit: f64) -> Vec<Bracket> {
-        if self.hides_side_handles() { return Vec::new(); }
+        if self.letter_box().is_some() { return Vec::new(); }
         [false, true].into_iter().filter_map(|end| track.bracket(end, unit)).collect()
     }
     pub(super) fn text_bracket_at(&self, point: Spot) -> Option<(bool, Spot)> {

@@ -50,6 +50,7 @@ impl CanvasText {
             TextAction::SelectAll => (view.anchor, view.caret) = (0, view.words.len() as u32),
             TextAction::Look { look: TextLook::Bold(bold) } => view.bold = *bold,
             TextAction::Look { look: TextLook::Italic(italic) } => view.italic = *italic,
+            TextAction::Done if view.holds_letters => view.holds_letters = false,
             TextAction::Done => self.view = None,
             _ => (),
         }
@@ -112,9 +113,6 @@ impl CanvasText {
     }
 
     pub(crate) fn holds_letters(&self) -> bool { self.view.as_ref().is_some_and(|view| view.holds_letters) }
-    pub(crate) fn step_back(&self) -> TextAction {
-        if self.view.as_ref().is_some_and(|view| view.holds_letters || view.picks_letters) { TextAction::Letters { on: false } } else { TextAction::Done }
-    }
     fn typed(&self) -> Option<&TextTypingView> { self.view.as_ref().filter(|view| view.keyboard) }
 
     pub(crate) fn keyboard_request(&self) -> Option<u64> { self.typed().map(|_| self.keyboard_request) }
@@ -196,7 +194,7 @@ pub(crate) mod tests {
 
     pub(crate) fn typing(snapshot: &mut Arc<UiSnapshot>, words: &str, caret: u32) {
         Arc::make_mut(snapshot).text_typing = Arc::new(Some(TextTypingView {
-            words: words.into(), anchor: caret, caret, caret_rect: [200., 300., 2., 24.], composing: false, vertical: false, reset_seq: 0, bold: false, italic: false, taps: 0, reading: None, picks_letters: false, holds_letters: false, keyboard: true,
+            words: words.into(), anchor: caret, caret, caret_rect: [200., 300., 2., 24.], composing: false, vertical: false, reset_seq: 0, bold: false, italic: false, taps: 0, reading: None, holds_letters: false, keyboard: true,
         }));
     }
 
@@ -214,7 +212,6 @@ pub(crate) mod tests {
                 italic: false,
                 taps: 0,
                 reading: None,
-                picks_letters: false,
                 holds_letters: false,
                 keyboard: true,
             }),
@@ -351,7 +348,7 @@ pub(crate) mod tests {
         let mut r1 = shown.clone();
         Arc::make_mut(&mut r1).text_typing = Arc::new(Some(TextTypingView {
             words: "東京 台灣".into(), anchor: 0, caret: 6, caret_rect: [300., 300., 2., 24.],
-            composing: false, vertical: false, reset_seq: 0, bold: false, italic: false, taps: 0, picks_letters: false, holds_letters: false, keyboard: true,
+            composing: false, vertical: false, reset_seq: 0, bold: false, italic: false, taps: 0, holds_letters: false, keyboard: true,
             reading: Some(make_reading("東京", "", 1, [300., 300., 80., 32.], false, false, true)),
         }));
         host.update_snapshot(r1.clone(), 10);
@@ -427,7 +424,7 @@ pub(crate) mod tests {
         let mut r2 = shown.clone();
         Arc::make_mut(&mut r2).text_typing = Arc::new(Some(TextTypingView {
             words: "東京 台灣".into(), anchor: 7, caret: 13, caret_rect: [420., 300., 2., 24.],
-            composing: false, vertical: false, reset_seq: 0, bold: false, italic: false, taps: 0, picks_letters: false, holds_letters: false, keyboard: true,
+            composing: false, vertical: false, reset_seq: 0, bold: false, italic: false, taps: 0, holds_letters: false, keyboard: true,
             reading: Some(make_reading("台灣", "", 2, [420., 300., 32., 80.], true, true, false)),
         }));
         host.update_snapshot(r2.clone(), 31);
@@ -475,7 +472,7 @@ pub(crate) mod tests {
             let mut s = snap.clone();
             Arc::make_mut(&mut s).text_typing = Arc::new(Some(TextTypingView {
                 words: "東京".into(), anchor: 0, caret: 6, caret_rect: [300., 300., 2., 24.],
-                composing: false, vertical: false, reset_seq: 0, bold: false, italic: false, taps: 0, picks_letters: false, holds_letters: false, keyboard: true,
+                composing: false, vertical: false, reset_seq: 0, bold: false, italic: false, taps: 0, holds_letters: false, keyboard: true,
                 reading: Some(ReadingFieldView {
                     base: "東京".into(),
                     value: "とう きょ う".into(),
@@ -515,7 +512,7 @@ pub(crate) mod tests {
             let mut p_snap = snap_from(&mut ps, None, 0);
             Arc::make_mut(&mut p_snap).text_typing = Arc::new(Some(TextTypingView {
                 words: "東京 今日".into(), anchor: 0, caret: 6, caret_rect: [120., 180., 2., 24.],
-                composing: false, vertical: false, reset_seq: 0, bold: false, italic: false, taps: 0, picks_letters: false, holds_letters: false, keyboard: true,
+                composing: false, vertical: false, reset_seq: 0, bold: false, italic: false, taps: 0, holds_letters: false, keyboard: true,
                 reading: Some(ReadingFieldView {
                     base: "東京".into(),
                     value: "とう きょう".into(),
@@ -678,7 +675,7 @@ pub(crate) mod tests {
             let mut snap = base_snap.clone();
             Arc::make_mut(&mut snap).text_typing = Arc::new(Some(TextTypingView {
                 words: "東京 台灣".into(), anchor: 0, caret: 6, caret_rect: anchor,
-                composing: false, vertical, reset_seq: 0, bold: false, italic: false, taps: 0, picks_letters: false, holds_letters: false, keyboard: true,
+                composing: false, vertical, reset_seq: 0, bold: false, italic: false, taps: 0, holds_letters: false, keyboard: true,
                 reading: Some(ReadingFieldView {
                     base: if vertical { "台灣".into() } else { "東京".into() },
                     value: String::new().into(),
@@ -828,5 +825,42 @@ pub(crate) mod tests {
                 "{primary:?}: fresh canvas input works after reading closes",
             );
         }
+    }
+
+    #[test]
+    fn holds_letters_keeps_typing_open_on_done_and_hidden_keyboard_still_accepts_hardware_keys() {
+        let mut session = test_session_with_preset(Platform::Android, [900, 700], WorkspacePreset::Illustrator);
+        let mut host = crate::WorkspaceHost::with_platform(Platform::Android);
+        let mut shown = snap_from(&mut session, None, 0);
+        Arc::make_mut(&mut shown).text_typing = Arc::new(Some(TextTypingView {
+            words: "KRA".into(),
+            anchor: 1,
+            caret: 2,
+            caret_rect: [200., 300., 2., 24.],
+            composing: false,
+            vertical: false,
+            reset_seq: 0,
+            bold: false,
+            italic: false,
+            taps: 1,
+            reading: None,
+            holds_letters: true,
+            keyboard: false,
+        }));
+        host.update_snapshot(shown, 0);
+        let _ = host.build_scene([900., 700.], 1., Some(false), 1);
+
+        assert!(!host.ime_state().enabled, "hidden on-screen keyboard disables IME");
+        assert!(host.ime_keyboard_request().is_none(), "no soft keyboard request while hidden");
+
+        let esc = KeyPress { keysym: KEYSYM_ESCAPE, utf8: String::new(), modifiers: KeyModifiers::default() };
+        let release: Vec<_> = host.key_event(&esc, 2).into_ui_actions().collect();
+        assert_eq!(release, [UiAction::Text { action: TextAction::Done }], "first Escape takes back letters");
+
+        let typed: Vec<_> = host.key_event(&KeyPress { keysym: u32::from(b'u'), utf8: "u".into(), modifiers: KeyModifiers::default() }, 3).into_ui_actions().collect();
+        assert_eq!(typed, [UiAction::Text { action: TextAction::Write { write: TextWrite::text("u") } }], "hardware key still arrives while typing stays open and soft keyboard is hidden");
+
+        let finish: Vec<_> = host.key_event(&esc, 4).into_ui_actions().collect();
+        assert_eq!(finish, [UiAction::Text { action: TextAction::Done }], "second Escape ends typing");
     }
 }

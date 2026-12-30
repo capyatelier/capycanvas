@@ -327,23 +327,15 @@ fn escape_and_back_close_what_lies_over_the_words_before_they_end_the_text() {
         }
     }
     fn align(drawer: &mut Drawer) { drawer.tap(drawer.named("settings-bar-text-align")); }
-    fn letters(drawer: &mut Drawer) {
-        let button = drawer.named("settings-bar-text-letters");
-        drawer.tap(button);
-        let tree = drawer.host.build_accessibility_tree();
-        let shown = tree.nodes.iter().find(|(id, _)| *id == button).map(|(_, node)| (node.label().map(str::to_owned), node.toggled()));
-        assert_eq!(shown, Some((Some("Letters".into()), Some(accesskit::Toggled::True))));
-    }
-    fn fonts_over_letters(drawer: &mut Drawer) { letters(drawer); fonts(drawer); }
     fn phone_action(drawer: &mut Drawer, action: PhoneAction) { drawer.session.dispatch(UiAction::Phone { action }).unwrap(); }
-    let desktop: [(&str, usize, Open); 8] = [
+    let desktop: [(&str, usize, Open); 6] = [
         ("nothing", 0, |_| ()), ("fonts", 1, fonts), ("menu", 1, more), ("style in the menu", 2, style),
-        ("align", 1, align), ("color editor", 1, color_editor), ("letters", 1, letters), ("fonts over letters", 2, fonts_over_letters),
+        ("align", 1, align), ("color editor", 1, color_editor),
     ];
-    let phone: [(&str, usize, Open); 7] = [
+    let phone: [(&str, usize, Open); 5] = [
         ("nothing", 0, |_| ()), ("fonts", 1, fonts), ("app menu", 1, |drawer| phone_action(drawer, PhoneAction::Menu)),
         ("settings", 1, more),
-        ("color", 1, |drawer| phone_action(drawer, PhoneAction::Panel { panel: Panel::Color })), ("letters", 1, letters), ("fonts over letters", 2, fonts_over_letters),
+        ("color", 1, |drawer| phone_action(drawer, PhoneAction::Panel { panel: Panel::Color })),
     ];
     let escape = |host: &mut WorkspaceHost, now| host.key_event(&KeyPress { keysym: KEYSYM_ESCAPE, utf8: String::new(), modifiers: KeyModifiers::default() }, now);
     let back = |host: &mut WorkspaceHost, now| host.handle_back_gesture(BackGesture::Committed, now);
@@ -357,7 +349,15 @@ fn escape_and_back_close_what_lies_over_the_words_before_they_end_the_text() {
         let now = dragging.now() + 950_000_000;
         dragging.host.update_snapshot(snapshot, now);
         let actions: Vec<_> = leave(&mut dragging.host, now).into_ui_actions().collect();
-        assert!(matches!(actions[..], [UiAction::Text { action: TextAction::Letters { on: false } }]), "{key} lets go of the letters before the drawer closes: {actions:?}");
+        assert!(matches!(actions[..], [UiAction::Text { action: TextAction::Done }]), "{key} lets go of the letters before the drawer closes: {actions:?}");
+        let second = leave(&mut dragging.host, now + 10);
+        let second_actions: Vec<_> = second.into_ui_actions().collect();
+        assert!(matches!(second_actions[..], [UiAction::BrushSettings { action: layer_ui::BrushSettingsAction::Close } | UiAction::Customize { action: CustomizationAction::CloseExpanded }]), "{key} closes the drawer second while keeping typing open: {second_actions:?}");
+        dragging.session.dispatch(second_actions[0].clone()).unwrap();
+        let closed_drawer = apply_host_measurements(&mut dragging.session, dragging.viewport, 1.0, 3);
+        dragging.host.update_snapshot(closed_drawer, now + 20);
+        let third: Vec<_> = leave(&mut dragging.host, now + 30).into_ui_actions().collect();
+        assert!(matches!(third[..], [UiAction::Text { action: TextAction::Done }]), "{key} ends typing third: {third:?}");
 
         let column: (&str, usize, Open) = ("color column", 1, color_column);
         let on_desktop = desktop.iter().chain((key == "Escape").then_some(&column)).map(|case| (DESKTOP, case));
@@ -570,7 +570,6 @@ fn keep_clear_drawer_lets_finger_pen_mouse_and_two_finger_gestures_work_on_canva
     drawer.session.dispatch(UiAction::Text { action: TextAction::SelectAll }).unwrap();
     drawer.session.dispatch(UiAction::Text { action: TextAction::Look { look: layer_ui::TextLook::Size(64.0) } }).unwrap();
     drawer.session.dispatch(UiAction::Text { action: TextAction::Step { to: layer_ui::TextMove::End, span: layer_ui::TextSpan::All, extend: false } }).unwrap();
-    drawer.session.dispatch(UiAction::Text { action: TextAction::Letters { on: true } }).unwrap();
     while let Some(job) = drawer.session.take_text_layout() { let _ = drawer.session.finish_text_layout(job.run()); }
     drawer.show();
     drawer.tap(drawer.named("settings-bar-more"));

@@ -153,16 +153,14 @@ fn transform_rotation_snap_table_across_objects_pointers_angles_and_views() {
                     let (l, id) = make_text(&mut s, "A B", 0.0, false, 0.);
                     invoke(&mut s, CommandId::Move);
                     s.select_vector_items(l, [id].into()).unwrap();
-                    for action in [TextAction::Edit, TextAction::SelectAll, TextAction::Look { look: TextLook::Size(30.) }, TextAction::Letters { on: true }] { s.dispatch(UiAction::Text { action }).unwrap(); }
+                    for action in [
+                        TextAction::Edit,
+                        TextAction::SelectAll,
+                        TextAction::Look { look: TextLook::Size(30.) },
+                        TextAction::Step { to: TextMove::Start, span: TextSpan::All, extend: false },
+                        TextAction::Step { to: TextMove::Right, span: TextSpan::Letter, extend: true },
+                    ] { s.dispatch(UiAction::Text { action }).unwrap(); }
                     lay_out(&mut s);
-                    let pick_pt = {
-                        let ed = s.editable_text_with_transforms(l, id).unwrap();
-                        let geom = super::text_letters::LetterGeometry::new(&ed.story, &ed.result);
-                        let q = geom.units[0].treated_quads[0];
-                        ed.plane.map([(q[0][0] + q[2][0]) * 0.5, (q[0][1] + q[2][1]) * 0.5]).unwrap()
-                    };
-                    send_step(&mut s, PointerKind::Mouse, 2, ContactPhase::Down, pick_pt, 5, 1);
-                    send_step(&mut s, PointerKind::Mouse, 2, ContactPhase::Up, pick_pt, 15, 2);
                     assert_eq!(s.highlighted_letters().unwrap().1, TextRange::new(0, 1));
                     if start_deg != 0.0 {
                         s.dispatch(UiAction::Effect {

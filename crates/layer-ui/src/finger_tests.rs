@@ -2851,14 +2851,13 @@ fn finger_object_handle_and_started_body_drag_do_not_open_color_picker() {
         let layer = s.engine.document().working.occurrence.unwrap();
         let tid = s.engine.document().scene().vector_layer(layer).unwrap().texts().next().unwrap().id;
         text(&mut s, TextAction::Edit);
-        text(&mut s, TextAction::Letters { on: true });
+        text(&mut s, TextAction::Step { to: TextMove::Start, span: TextSpan::All, extend: false });
+        text(&mut s, TextAction::Step { to: TextMove::Right, span: TextSpan::Letter, extend: true });
         let letter_center = |s: &UiSession<Recorder>| {
             let ed = s.editable_text_with_transforms(layer, tid).unwrap();
             let q = super::text_letters::LetterGeometry::new(&ed.story, &ed.result).units[0].treated_quads[0];
             ed.plane.map([(q[0][0] + q[2][0]) * 0.5, (q[0][1] + q[2][1]) * 0.5]).unwrap()
         };
-        let c0 = letter_center(&s);
-        tap_doc(&mut s, 50, c0, 50);
         assert_eq!(s.highlighted_letters().unwrap().1, TextRange::new(0, 1));
         let rot = s.letter_box().unwrap().turn_stem()[1];
         let u0 = s.engine.undo_len();

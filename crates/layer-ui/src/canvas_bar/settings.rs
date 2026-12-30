@@ -1087,12 +1087,9 @@ fn bar_action_item(
     item
 }
 
-pub(super) fn text_completion(loc: &Localizer, picks_letters: bool) -> Vec<CanvasBarItem> {
-    let letters = bar_set_item(loc.text(MessageId::TEXT_LETTERS), "text-letters", UiAction::Text { action: TextAction::Letters { on: !picks_letters } }, picks_letters, true, None);
-    let letters = CanvasBarItem { separated: true, icon: Some("text-letters"), icon_only: true, ..CanvasBarItem::plain(ToolOption::Checklist { id: "text-letters", label: letters.label.clone(), before: None, items: vec![letters] }, "".into()) }
-        .with_setting("text-letters", CanvasBarFace::Toggle, CanvasBarRow::Bottom);
+pub(super) fn text_completion(loc: &Localizer) -> Vec<CanvasBarItem> {
     let done = bar_action_item("text-done", loc.text(MessageId::COMMON_DONE), "check", UiAction::Text { action: TextAction::Done }, true, true);
-    vec![letters, done]
+    vec![CanvasBarItem { separated: true, ..done }]
 }
 
 const BEND_STYLE_NAMES: [MessageId; layer_core::authored::vector::BEND_STYLES as usize] = [

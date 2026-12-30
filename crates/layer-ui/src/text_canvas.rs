@@ -1,5 +1,5 @@
 use super::*;
-use crate::{Bounds, CanvasSystemCursor, TILE_SIZE, session::{canvas_bar::settings_bar_area, filter_handles::append_handle_marker, text_letters::{BoxSize, FINGER_BOX, LetterBox, LetterDrag, LetterGeometry, POINTER_BOX, end_of, overlap, picked_frame}, transform_frame::{FrameHandle, inside_quad}}};
+use crate::{Bounds, CanvasSystemCursor, TILE_SIZE, session::{canvas_bar::settings_bar_area, filter_handles::append_handle_marker, text_letters::{BoxSize, FINGER_BOX, LetterBox, LetterDrag, LetterGeometry, POINTER_BOX, overlap, picked_frame}, transform_frame::{FrameHandle, inside_quad}}};
 use layer_core::authored::{text::FrameKind, vector::VectorObject};
 use layer_engine::ToolKind;
 
@@ -9,8 +9,6 @@ const GRIP_REACH_PT: f64 = 22.;
 const CARET_ROOM: f32 = 28.;
 const BAR_ROOM: f32 = TILE_SIZE + 24.;
 const LETTER_REACH_PT: f64 = 12.;
-const LETTER_TINT_OPACITY: f32 = 0.14;
-const LETTER_TINT_INSET: f64 = 0.06;
 const DRAWER_GAP: f32 = 12.;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -21,14 +19,10 @@ pub(super) enum Press {
     Slide { end: bool, start: [f64; 2], foot: [f64; 2], dragged: bool, changed: bool, before: Option<(OccurrenceHandle, VectorObject)> },
     Select { start: [f64; 2], grip: [f64; 2], dragged: bool, still: LetterMarks },
     Edge { edge: Edge, start: [f64; 2], held: Held, tap: TextReach, dragged: bool, changed: bool, before: Option<(OccurrenceHandle, VectorObject)> },
-    Letters { drag: Box<LetterDrag>, tap: Option<LetterTap>, start: [f64; 2], dragged: bool, changed: bool, before: Option<(OccurrenceHandle, VectorObject)> },
-    Pick { from: TextRange, start: [f64; 2], dragged: bool, still: LetterMarks },
+    Letters { drag: Box<LetterDrag>, tap: Option<TextReach>, start: [f64; 2], dragged: bool, changed: bool, before: Option<(OccurrenceHandle, VectorObject)> },
     ReadingTap { start: [f64; 2], dragged: bool },
     Outside,
 }
-
-#[derive(Clone, Copy)]
-pub(super) enum LetterTap { Reach(TextReach), Pick(TextRange) }
 
 #[derive(Clone, Default)]
 pub(super) struct LetterMarks { around: Option<LetterBox>, grips: Vec<Grip>, grabbed: Option<bool> }
@@ -47,7 +41,7 @@ impl TextTyping {
         }
     }
     pub(in crate::session) fn working_on_letters(&self) -> bool {
-        matches!(self.press, Some(Press::Letters { tap: None, .. } | Press::Letters { dragged: true, .. } | Press::Pick { dragged: true, .. } | Press::Select { dragged: true, .. }))
+        matches!(self.press, Some(Press::Letters { tap: None, .. } | Press::Letters { dragged: true, .. } | Press::Select { dragged: true, .. }))
     }
 }
 
@@ -198,14 +192,12 @@ impl<R: CanvasRenderer> UiSession<R> {
     pub(in crate::session) fn letter_box(&self) -> Option<LetterBox> {
         match &self.typing.press {
             Some(Press::Letters { drag, .. }) => return Some(drag.shown),
-            Some(Press::Select { still, .. } | Press::Pick { still, .. }) => return still.around,
+            Some(Press::Select { still, .. }) => return still.around,
             _ => (),
         }
         let waiting = self.typing.visit.as_ref().filter(|visit| !visit.settled()).and_then(|visit| visit.released_letters.filter(|(revision, _)| *revision == visit.revision));
         waiting.map(|(_, around)| around).or_else(|| self.box_around(&self.shown_letters()?))
     }
-    pub(in crate::session) fn picks_letters(&self) -> bool { self.typing.visit.as_ref().is_some_and(|visit| visit.picks_letters) }
-    pub(in crate::session) fn hides_side_handles(&self) -> bool { self.picks_letters() || self.letter_box().is_some() }
     fn moves_letters(&self) -> bool { matches!(&self.typing.press, Some(Press::Letters { drag, dragged: true, .. }) if drag.handle == FrameHandle::Move) }
     fn letter_handle_at(&self, around: LetterBox, point: Spot) -> Option<FrameHandle> { around.hit(point, self.letter_box_size().reach * self.document_per_logical_point()) }
     fn letter_under(&self, point: Spot, reach: f64) -> Option<TextRange> {
@@ -217,39 +209,21 @@ impl<R: CanvasRenderer> UiSession<R> {
     }
     fn letter_reach(&self, reach: f64) -> f64 { reach.min(LETTER_REACH_PT * self.document_per_logical_point()) }
 
-    fn press_letters(&mut self, point: Spot, reach: f64, tap: TextReach, still: &LetterMarks) -> Result<bool, String> {
-        if self.hides_side_handles() { self.settle_text()?; }
+    fn press_letters(&mut self, point: Spot, reach: f64, tap: TextReach) -> Result<bool, String> {
+        if self.letter_box().is_some() { self.settle_text()?; }
         let Some(shown) = self.shown_letters() else { return Ok(false) };
-        let (Some(letters), around) = (shown.geometry(), self.box_around(&shown)) else { return Ok(false) };
-        let handle = around.and_then(|around| self.letter_handle_at(around, point));
-        let letter = letters.letter_at(&shown.plane, point, self.letter_reach(reach));
-        let (picks, extend) = (self.picks_letters(), self.interaction.modifiers.shift);
-        let held = match (handle, letter) {
-            (Some(handle), _) => Some((handle, None)),
-            (None, Some(letter)) if shown.holds(letter) && !extend => Some((FrameHandle::Move, Some(if picks { LetterTap::Pick(letter) } else { LetterTap::Reach(tap) }))),
-            _ => None,
-        };
-        if let Some((handle, tap)) = held {
-            let Some((picked, around)) = shown.highlighted.zip(around) else { return Ok(false) };
-            let Some(drag) = LetterDrag::new(&shown.laid.words.story, letters, picked, (shown.plane.clone(), around), (handle, point)) else { return Ok(false) };
-            self.typing.press = Some(Press::Letters { drag: Box::new(drag), tap, start: point, dragged: false, changed: false, before: self.open_text_layer() });
-            return Ok(true);
-        }
-        let Some(letter) = letter.filter(|_| picks) else { return Ok(false) };
-        let from = shown.highlighted.filter(|_| extend).unwrap_or(letter);
-        self.pick_letters(from, letter);
-        self.typing.press = Some(Press::Pick { from, start: point, dragged: false, still: still.clone() });
-        Ok(true)
-    }
-    fn pick_letters(&mut self, from: TextRange, to: TextRange) {
-        let Some(visit) = &mut self.typing.visit else { return };
-        let before = visit.words.clone();
-        if to.start < from.start {
-            visit.words.select(end_of(from), CaretPos::downstream(to.start));
+        let (Some(letters), Some(picked), Some(around)) = (shown.geometry(), shown.highlighted, self.box_around(&shown)) else { return Ok(false) };
+        let held = if let Some(handle) = self.letter_handle_at(around, point) {
+            Some((handle, None))
+        } else if !self.interaction.modifiers.shift && letters.letter_at(&shown.plane, point, self.letter_reach(reach)).is_some_and(|letter| shown.holds(letter)) {
+            Some((FrameHandle::Move, Some(tap)))
         } else {
-            visit.words.select(from.start, CaretPos::upstream(end_of(to).max(end_of(from))));
-        }
-        visit.note(&before, EditKind::Whole, false);
+            None
+        };
+        let Some((handle, tap)) = held else { return Ok(false) };
+        let Some(drag) = LetterDrag::new(&shown.laid.words.story, letters, picked, (shown.plane.clone(), around), (handle, point)) else { return Ok(false) };
+        self.typing.press = Some(Press::Letters { drag: Box::new(drag), tap, start: point, dragged: false, changed: false, before: self.open_text_layer() });
+        Ok(true)
     }
     fn drag_letters(&mut self, point: Spot) {
         let (modifiers, unit) = (self.interaction.modifiers, self.document_per_logical_point());
@@ -304,7 +278,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             return None;
         }
         let boxed = self.letter_box().is_some();
-        let wraps = visit.wraps() && !self.hides_side_handles();
+        let wraps = visit.wraps() && !boxed;
         let handles = wraps.then(|| visit.side_handles(visit.shown_outline(shown, self.document_per_logical_point())));
         let grabbed = handles.into_iter().flatten().filter_map(|(at, end)| Some((far(plane.map(at)?, point), end)))
             .filter(|(far, _)| *far <= reach).min_by(|a, b| a.0.total_cmp(&b.0));
@@ -324,7 +298,6 @@ impl<R: CanvasRenderer> UiSession<R> {
     fn letter_marks(&self) -> LetterMarks {
         let (still, dragged) = match &self.typing.press {
             Some(Press::Select { still, dragged, .. }) => (still, *dragged),
-            Some(Press::Pick { still, .. }) => (still, false),
             _ => { let around = self.letter_box(); return LetterMarks { around, grips: self.text_grips(around), grabbed: None } }
         };
         let mut marks = still.clone();
@@ -403,7 +376,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         if taps == 1 && self.grab_text_grip(point, &still) { return Ok(()); }
         let extend = self.interaction.modifiers.shift;
         let tap = match taps { 2 => TextReach::Word, 3.. => TextReach::Paragraph, _ if extend => TextReach::Extend, _ => TextReach::Caret };
-        if self.press_letters(point, reach, tap, &still)? { return Ok(()); }
+        if self.press_letters(point, reach, tap)? { return Ok(()); }
         if let Some((end, foot)) = self.text_bracket_at(point) {
             self.typing.press = Some(Press::Slide { end, start: point, foot, dragged: false, changed: false, before: self.open_text_layer() });
             return Ok(());
@@ -439,14 +412,6 @@ impl<R: CanvasRenderer> UiSession<R> {
         if let Some(Press::Letters { start, dragged, .. }) = &mut self.typing.press {
             *dragged |= far(*start, point) > threshold;
             if *dragged { self.drag_letters(point); }
-            return Ok(());
-        }
-        if let Some(Press::Pick { from, start, dragged, .. }) = &mut self.typing.press {
-            *dragged |= far(*start, point) > threshold;
-            let (from, dragged) = (*from, *dragged);
-            if dragged && let Some(letter) = self.shown_letters().and_then(|shown| shown.geometry()?.letter_at(&shown.plane, point, self.letter_reach(f64::INFINITY))) {
-                self.pick_letters(from, letter);
-            }
             return Ok(());
         }
         match &mut self.typing.press {
@@ -491,15 +456,15 @@ impl<R: CanvasRenderer> UiSession<R> {
                 }
             }
             Some(Press::ReadingTap { start, dragged }) => *dragged |= far(*start, point) > threshold,
-            Some(Press::Edge { .. } | Press::Slide { .. } | Press::Letters { .. } | Press::Pick { .. } | Press::Outside) | None => (),
+            Some(Press::Edge { .. } | Press::Slide { .. } | Press::Letters { .. } | Press::Outside) | None => (),
         }
         Ok(())
     }
     fn release_text(&mut self, point: [f64; 2], reach: f64) -> Result<(), String> {
         let press = self.typing.press.take();
         let placed = matches!(press, Some(Press::Draw { .. } | Press::Edge { dragged: true, .. } | Press::Slide { dragged: true, .. } | Press::Letters { dragged: true, .. }));
-        let caret_tap = matches!(press, Some(Press::Select { dragged: false, .. } | Press::Edge { dragged: false, .. } | Press::Letters { dragged: false, tap: Some(LetterTap::Reach(_)), .. }));
-        if caret_tap && !self.picks_letters() {
+        let caret_tap = matches!(press, Some(Press::Select { dragged: false, .. } | Press::Edge { dragged: false, .. } | Press::Letters { dragged: false, tap: Some(_), .. }));
+        if caret_tap {
             self.typing.tapped += 1;
             if let Some(visit) = &mut self.typing.visit { visit.wants_keyboard = true; }
         }
@@ -514,13 +479,13 @@ impl<R: CanvasRenderer> UiSession<R> {
                 let least = self.text_size();
                 self.begin_text([start[0].min(point[0]), start[1].min(point[1])], Some(size.map(|side| side.max(least))))
             }
-            Some(Press::Edge { tap, dragged: false, .. } | Press::Letters { tap: Some(LetterTap::Reach(tap)), dragged: false, .. }) => self.text_reach(point, tap),
+            Some(Press::Edge { tap, dragged: false, .. } | Press::Letters { tap: Some(tap), dragged: false, .. }) => self.text_reach(point, tap),
             Some(Press::Letters { drag, changed: true, .. }) => {
-                if let Some(visit) = &mut self.typing.visit { visit.released_letters = Some((visit.revision, drag.shown)); }
-                Ok(())
-            }
-            Some(Press::Letters { tap: Some(LetterTap::Pick(letter)), dragged: false, .. }) => {
-                self.pick_letters(letter, letter);
+                let keyboard_open = self.state.phone.keyboard > 0.;
+                if let Some(visit) = &mut self.typing.visit {
+                    visit.released_letters = Some((visit.revision, drag.shown));
+                    if keyboard_open && visit.words.story != *drag.story() { visit.wants_keyboard = false; }
+                }
                 Ok(())
             }
             Some(Press::ReadingTap { dragged: false, .. }) => self.tap_during_reading(point, reach),
@@ -792,7 +757,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         if visit.wraps() && marks.around.is_none() {
             let bounds = visit.shown_outline(shown, self.document_per_logical_point());
             outline(&plane, bounds, segments);
-            for (middle, _) in visit.side_handles(bounds).into_iter().filter(|_| !self.hides_side_handles()) {
+            for (middle, _) in visit.side_handles(bounds) {
                 if let Some(middle) = place(&plane, middle) { append_handle_marker(segments, middle, false); }
             }
         }
@@ -845,14 +810,6 @@ impl<R: CanvasRenderer> UiSession<R> {
     }
 
     fn append_letter_box(&self, around: Option<LetterBox>, logical: impl Fn(Spot) -> [f32; 2], segments: &mut Vec<CursorSegment>) {
-        if self.picks_letters() && let Some(shown) = self.shown_letters() && let Some(letters) = shown.geometry() {
-            segments.extend(letters.quads(&shown.plane).map(|[a, b, c, d]| {
-                let (from, to) = (between(a, d, 0.5), between(b, c, 0.5));
-                let [from, to] = [LETTER_TINT_INSET, 1. - LETTER_TINT_INSET].map(|t| logical(between(from, to, t)));
-                let [top, bottom] = [between(a, b, 0.5), between(d, c, 0.5)].map(&logical);
-                CursorSegment::band(from, to, SELECTION_TINT, LETTER_TINT_OPACITY, (top[0] - bottom[0]).hypot(top[1] - bottom[1]))
-            }));
-        }
         let Some(around) = around else { return };
         let corners = around.frame().corners().map(&logical);
         segments.extend((0..4).map(|side| CursorSegment { from: corners[side], to: corners[(side + 1) % 4], distance: 0., marker: 0., scale: 1. }));

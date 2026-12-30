@@ -10922,7 +10922,7 @@ fn text_settings_drawer_in_sketch_stays_open_follows_selection_and_pins_to_bar()
 
     let bar = snapshot(&headless).bar_view(CanvasBarSlot::Settings).cloned().expect("typing bar");
     assert!(!bar.completion.iter().any(|i| i.setting_id() == Some("text-properties")), "Aa must be gone");
-    assert!(bar.completion.iter().any(|i| i.setting_id() == Some("text-letters")), "Letters button stays");
+    assert!(!bar.completion.iter().any(|i| i.setting_id() == Some("text-letters")), "Letters button must be gone");
     assert!(bar.completion.iter().any(|i| i.setting_id() == Some("text-done")));
 
     let more_rect = wait_author("settings-bar-more");

@@ -1712,9 +1712,9 @@ fn steady_state_text_layout_matches_full_refresh_at_every_step() {
     assert_matches_full(&mut s, "done_typing");
 
     text(&mut s, TextAction::Edit);
-    text(&mut s, TextAction::Letters { on: true });
-    let [lx0, ly0, lx1, ly1] = s.selected_vector_bounds().unwrap().map(f64::from);
-    let pick = [lx0 + (lx1 - lx0) * 0.1, ly0 + (ly1 - ly0) * 0.3];
+    text(&mut s, TextAction::Step { to: TextMove::Start, span: TextSpan::All, extend: false });
+    text(&mut s, TextAction::Step { to: TextMove::Right, span: TextSpan::Letter, extend: true });
+    let pick = s.letter_box().unwrap().letters.at([0.5, 0.5]);
     let mut e = event(&s, 200, PenPhase::Down, 0.5);
     e.surface_position = surface_at(&s, pick);
     s.pen(e);
@@ -1725,12 +1725,13 @@ fn steady_state_text_layout_matches_full_refresh_at_every_step() {
     s.pen(e);
     s.frame(201 * 10_000_000, 201 * 10_000_000).unwrap();
     lay_out(&mut s);
-    assert_matches_full(&mut s, "letter_drag_live_preview");
+    assert!(s.quiet_preview_active() && s.quiet_refresh_owed, "live letter drag stays in quiet preview");
     let mut e = event(&s, 202, PenPhase::Up, 0.5);
     e.surface_position = surface_at(&s, [pick[0] + 24., pick[1] + 12.]);
     s.pen(e);
     s.frame(202 * 10_000_000, 202 * 10_000_000).unwrap();
     lay_out(&mut s);
+    assert!(!s.quiet_preview_active() && !s.quiet_refresh_owed, "letter drag release flushes deferred refresh");
     assert_matches_full(&mut s, "letter_drag_commit");
 }
 
@@ -3150,8 +3151,8 @@ fn every_text_property_control_has_a_drawer_row_with_a_unique_existing_icon() {
     let check_bar = |s: &UiSession<Recorder>, label: &str| {
         let bar = s.state.settings_bar.as_ref().unwrap_or_else(|| panic!("{label}: missing settings bar"));
         assert!(!bar.completion.iter().any(|i| i.setting_id() == Some("text-properties")), "{label}: Aa must be removed");
-        assert!(bar.completion.iter().any(|i| i.setting_id() == Some("text-letters")), "{label}: Letters stays");
-        assert!(bar.completion.iter().any(|i| i.setting_id() == Some("text-done")), "{label}: Done stays");
+        assert!(!bar.completion.iter().any(|i| i.setting_id() == Some("text-letters")), "{label}: Letters button must be removed");
+        assert!(bar.completion.len() == 1 && bar.completion[0].setting_id() == Some("text-done") && bar.completion[0].separated, "{label}: separated Done stays");
         let phone = s.phone_layout().is_some();
         let typed = s.typing_property_target().expect("typing target");
         let tp = s.story_text_properties(typed.layer).expect("story text properties");
@@ -3302,6 +3303,7 @@ fn saved_text_bar_from_earlier_version_opens_with_new_rows_switched_off_and_eyes
         crate::BarEntry { id: "text-flow".into(), visible: true },
         crate::BarEntry { id: "text-style".into(), visible: false },
         crate::BarEntry { id: "text-align".into(), visible: true },
+        crate::BarEntry { id: "text-letters".into(), visible: true },
     ];
     s.dispatch(UiAction::Customize {
         action: CustomizationAction::SetBarSettings { key: "text".into(), entries: legacy },
@@ -3313,6 +3315,7 @@ fn saved_text_bar_from_earlier_version_opens_with_new_rows_switched_off_and_eyes
     assert!(bar.resettable);
     let shown_ids: Vec<_> = bar.items.iter().filter_map(|i| i.setting_id()).collect();
     assert_eq!(shown_ids, ["size", "text-font", "text-flow", "text-align"]);
+    assert!(!bar.entries.iter().any(|e| e.id == "text-letters"), "removed text-letters entry is dropped on load");
     assert!(bar.entries.iter().filter(|e| !["size", "text-font", "text-flow", "text-style", "text-align"].contains(&e.id.as_str())).all(|e| !e.visible), "all new rows join switched off");
 
     let mut pinned: Vec<_> = bar.entries.iter().map(|e| crate::BarEntry { id: e.id.clone(), visible: e.visible }).collect();

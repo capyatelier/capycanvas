@@ -1780,7 +1780,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                 label,
                 items,
                 entries,
-                completion: if typing { settings::text_completion(self.localization(), self.picks_letters()) } else { Vec::new() },
+                completion: if typing { settings::text_completion(self.localization()) } else { Vec::new() },
                 resettable: self.state.workspace.layout.bar_settings.contains_key(key),
             });
         }

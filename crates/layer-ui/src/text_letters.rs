@@ -171,13 +171,9 @@ impl LetterGeometry {
     pub(super) fn letter_at(&self, plane: &TextPlane, point: [f64; 2], reach: f64) -> Option<TextRange> {
         hit_unit(self, plane, point, reach).map(|unit| self.units[unit].range)
     }
-
-    pub(super) fn quads<'a>(&'a self, plane: &'a TextPlane) -> impl Iterator<Item = [[f64; 2]; 4]> + 'a {
-        self.units.iter().filter(|unit| !unit.is_whitespace).flat_map(move |unit| unit_doc_quads(unit, plane))
-    }
 }
 
-pub(super) fn end_of(range: TextRange) -> u64 { range.start + range.len }
+fn end_of(range: TextRange) -> u64 { range.start + range.len }
 pub(super) fn overlap(a: TextRange, b: TextRange) -> bool { a.start < end_of(b) && b.start < end_of(a) }
 
 #[derive(Clone)]
