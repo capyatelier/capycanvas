@@ -7,25 +7,24 @@
   "still-life": {
     "cucumber": [0, 1, 2, 3, 4, 5, 6],
     "front of the ledge": [1, 2, 4],
-    "left string": [0, 1, 2, 3, 4, 5],
+    "left string": [0, 1, 2, 3, 4, 5, 6],
     "left wall": [1, 2],
     "melon": [3, 6],
-    "right string": [0, 1, 2, 3, 4, 5, 6]
+    "right string": [0, 1, 2, 3]
   },
   "suspension-bridge": {
     "cliff side trees": [0, 1, 2, 3, 4, 5, 6],
     "far right tree": [0, 1, 2, 3, 4],
     "high bird": [6],
-    "left cliff": [1, 2, 3, 4],
+    "left cliff": [0, 1, 2, 3, 4],
     "left foliage": [1, 4],
-    "lower mountain": [1, 2, 3, 4, 5],
-    "lower ropes": [0, 1, 2, 4],
-    "middle cloud": [4, 6],
-    "middle firs": [1],
-    "peach mist": [0, 1, 2, 3, 4, 5, 6],
+    "lower mountain": [1, 2, 4, 5],
+    "lower ropes": [0, 1, 2, 4, 5],
+    "middle cloud": [6],
+    "peach mist": [0],
     "sky": [0, 1, 2, 3, 4, 5],
-    "straw load": [0, 1, 2, 3, 4, 5, 6],
-    "tall fir": [1, 2, 3, 4, 5],
+    "small firs": [2],
+    "tall fir": [3, 5],
     "walkway": [0, 1, 2, 3, 4, 5, 6]
   }
 }

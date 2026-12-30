@@ -12,6 +12,9 @@ use std::sync::{Arc, atomic::AtomicBool, mpsc};
 use std::time::{Duration, Instant};
 
 const SPILL_LIMIT: f64 = 0.08;
+const PART_SHARE: f64 = 0.5;
+const LARGEST_HOLE: f64 = 0.01;
+const WHOLE_FROM: f64 = 0.9;
 const SCENE_ORDER: [&str; 3] = ["still-life", "suspension-bridge", "architectonic"];
 
 #[derive(Deserialize)]
@@ -28,6 +31,8 @@ struct ObjectSpec {
     free: Vec<String>,
     #[serde(default)]
     over: Vec<String>,
+    #[serde(default)]
+    parts: Vec<String>,
     #[serde(default)]
     avoid: Option<Vec<String>>,
     need: f64,
@@ -268,19 +273,19 @@ impl<'a> SceneZones<'a> {
         })
     }
 
-    fn zones(&mut self, item: &ObjectSpec) -> (BitMask, BitMask) {
+    fn zones(&mut self, item: &ObjectSpec) -> Zones {
         let slack = if item.thin || item.need <= 0.75 { 2 } else { 8 };
         let mut core = self.layer(&item.core, -slack);
         if core.count() < 60 {
             core = self.layer(&item.core, 0);
         }
-        for name in &item.over {
-            let over = self.layer(name, 6);
-            core.and_not_assign(&over);
-        }
         if item.dark {
             core = self.layer(&item.core, 4);
             core.and_assign(self.dark_mask());
+        }
+        for name in &item.over {
+            let over = self.layer(name, 6);
+            core.and_not_assign(&over);
         }
         let mut avoid = if let Some(names) = &item.avoid {
             let mut acc = BitMask::new(self.w, self.h);
@@ -290,22 +295,82 @@ impl<'a> SceneZones<'a> {
             }
             acc
         } else {
+            let near = if item.thin { 4 } else { 16 };
             let mut acc = BitMask::new(self.w, self.h);
             for name in [&item.core, &item.own].into_iter().chain(&item.free) {
-                let m = self.layer(name, 16);
+                let m = self.layer(name, near);
                 acc.or_assign(&m);
             }
             acc.invert();
             acc
         };
         avoid.and_not_assign(&core);
-        (core, avoid)
+        for name in &item.parts {
+            let near = self.layer(name, 16);
+            avoid.and_not_assign(&near);
+        }
+        let mut whole = self.layer(&item.core, -2);
+        for name in &item.over {
+            let over = self.layer(name, 6);
+            whole.and_not_assign(&over);
+        }
+        let hole = (whole.count() as f64 * LARGEST_HOLE / std::f64::consts::PI).sqrt().round_ties_even().max(3.0) as usize;
+        Zones {
+            need: item.need,
+            hole: (item.need >= WHOLE_FROM && !item.dark).then_some(hole),
+            parts: item.parts.iter().map(|name| (name.clone(), self.layer(name, 0))).collect(),
+            core,
+            avoid,
+            whole,
+        }
     }
 }
 
-fn judge(sel: &BitMask, core: &BitMask, avoid: &BitMask) -> (f64, f64) {
-    let denom = core.count().max(1) as f64;
-    (sel.and_count(core) as f64 / denom, sel.and_count(avoid) as f64 / denom)
+struct Zones {
+    core: BitMask,
+    avoid: BitMask,
+    whole: BitMask,
+    parts: Vec<(String, BitMask)>,
+    hole: Option<usize>,
+    need: f64,
+}
+
+impl Zones {
+    fn judge(&self, sel: &BitMask) -> Judged {
+        let size = self.core.count().max(1) as f64;
+        let mut missing: Vec<String> = self
+            .parts
+            .iter()
+            .filter(|(_, part)| (sel.and_count(part) as f64) < PART_SHARE * part.count() as f64)
+            .map(|(name, _)| name.clone())
+            .collect();
+        if let Some(radius) = self.hole {
+            let mut left_out = self.whole.clone();
+            left_out.and_not_assign(sel);
+            if left_out.erode(radius).count() > 0 {
+                missing.push("a piece".to_owned());
+            }
+        }
+        let (covered, spilled) = (sel.and_count(&self.core) as f64 / size, sel.and_count(&self.avoid) as f64 / size);
+        Judged { covered, spilled, found: covered >= self.need && spilled <= SPILL_LIMIT, missing }
+    }
+
+    fn everything(&self) -> BitMask {
+        let mut all = self.whole.clone();
+        all.or_assign(&self.core);
+        for (_, part) in &self.parts {
+            all.or_assign(part);
+        }
+        all
+    }
+}
+
+#[derive(Clone)]
+struct Judged {
+    covered: f64,
+    spilled: f64,
+    found: bool,
+    missing: Vec<String>,
 }
 
 fn selection_mask(sel: Option<&Selection>, w: u32, h: u32) -> BitMask {
@@ -351,10 +416,14 @@ fn selection_mask(sel: Option<&Selection>, w: u32, h: u32) -> BitMask {
 struct GestureResult {
     place: usize,
     kind: String,
-    covered: f64,
-    spilled: f64,
-    passed: bool,
+    judged: Judged,
     wand_passed: bool,
+}
+
+impl GestureResult {
+    fn passed(&self) -> bool {
+        self.judged.found && self.judged.missing.is_empty()
+    }
 }
 
 struct ObjectRow {
@@ -365,9 +434,9 @@ struct ObjectRow {
 
 type Misses = BTreeSet<(String, String, usize)>;
 
-fn misses(rows: &[ObjectRow]) -> Misses {
+fn strokes_that(fail: impl Fn(&Judged) -> bool, rows: &[ObjectRow]) -> Misses {
     rows.iter()
-        .flat_map(|row| row.gestures.iter().filter(|g| !g.passed).map(|g| (row.scene.clone(), row.object.clone(), g.place)))
+        .flat_map(|row| row.gestures.iter().filter(|g| fail(&g.judged)).map(|g| (row.scene.clone(), row.object.clone(), g.place)))
         .collect()
 }
 
@@ -379,7 +448,7 @@ fn print_report(rows: &[ObjectRow], full_seven: bool) {
         if full_seven { "all" } else { "default" },
         rows.len(),
         all.len(),
-        share(|g| g.passed),
+        share(|g| g.passed()),
         share(|g| g.wand_passed),
     );
     let mut kinds: Vec<&str> = Vec::new();
@@ -390,7 +459,7 @@ fn print_report(rows: &[ObjectRow], full_seven: bool) {
     }
     for kind in kinds {
         let matching: Vec<&GestureResult> = rows.iter().flat_map(|r| &r.gestures).filter(|g| g.kind == kind).collect();
-        let ok = matching.iter().filter(|g| g.passed).count();
+        let ok = matching.iter().filter(|g| g.passed()).count();
         let wk = matching.iter().filter(|g| g.wand_passed).count();
         println!(
             "   {kind:14} right {:4.0}%  wand {:4.0}%",
@@ -399,13 +468,16 @@ fn print_report(rows: &[ObjectRow], full_seven: bool) {
         );
     }
     for row in rows {
-        let passed = row.gestures.iter().filter(|g| g.passed).count();
+        let passed = row.gestures.iter().filter(|g| g.passed()).count();
         let wand = row.gestures.iter().filter(|g| g.wand_passed).count();
         let n = row.gestures.len();
-        let cov: String = row.gestures.iter().map(|g| format!("{:.2}", g.covered)).collect::<Vec<_>>().join(" ");
-        let spl: String = row.gestures.iter().map(|g| format!("{:.2}", g.spilled.min(9.99))).collect::<Vec<_>>().join(" ");
+        let cov: String = row.gestures.iter().map(|g| format!("{:.2}", g.judged.covered)).collect::<Vec<_>>().join(" ");
+        let spl: String = row.gestures.iter().map(|g| format!("{:.2}", g.judged.spilled.min(9.99))).collect::<Vec<_>>().join(" ");
         let scene_col: String = row.scene.chars().take(10).collect();
         println!("   {scene_col:10} {:22} {passed}/{n} wand {wand}/{n} | covered {cov} | spilled {spl}", row.object);
+        for g in row.gestures.iter().filter(|g| !g.judged.missing.is_empty()) {
+            println!("      stroke {} leaves out {}", g.place, g.judged.missing.join(", "));
+        }
     }
 }
 
@@ -423,9 +495,9 @@ fn load_scenes_and_gestures() -> (SceneMap, GestureMap) {
     (scenes, gestures)
 }
 
-fn known_misses(scenes: &SceneMap) -> Misses {
+fn known(list: &str, scenes: &SceneMap) -> Misses {
     let listed: BTreeMap<String, BTreeMap<String, Vec<usize>>> =
-        serde_json::from_str(&std::fs::read_to_string(scenes_dir().join("known-misses.json")).unwrap()).unwrap();
+        serde_json::from_str(&std::fs::read_to_string(scenes_dir().join(list)).unwrap()).unwrap();
     let mut known = Misses::new();
     for (scene, objects) in listed {
         for (object, places) in objects {
@@ -469,32 +541,24 @@ fn selected_gesture_indices(full_seven: bool) -> &'static [usize] {
 struct PrecomputedObject {
     scene: String,
     object: String,
-    need: f64,
-    w: usize,
-    h: usize,
-    core: BitMask,
-    avoid: BitMask,
+    zones: Zones,
 }
 
 fn eval_synthetic(
     objects: &[PrecomputedObject],
     gestures: &GestureMap,
     full_seven: bool,
-    make_sel: impl Fn(&BitMask, usize, usize) -> BitMask,
+    make_sel: impl Fn(&Zones) -> BitMask,
 ) -> Vec<ObjectRow> {
     let indices = selected_gesture_indices(full_seven);
     let mut rows = Vec::with_capacity(objects.len());
     for obj in objects {
-        let sel = make_sel(&obj.core, obj.w, obj.h);
-        let (covered, spilled) = judge(&sel, &obj.core, &obj.avoid);
-        let passed = covered >= obj.need && spilled <= SPILL_LIMIT;
+        let judged = obj.zones.judge(&make_sel(&obj.zones));
         let gs = &gestures[&obj.scene][&obj.object];
         let results = indices.iter().map(|&idx| GestureResult {
             place: idx,
             kind: gs[idx].kind.clone(),
-            covered,
-            spilled,
-            passed,
+            judged: judged.clone(),
             wand_passed: gs[idx].wand_passed,
         }).collect();
         rows.push(ObjectRow { scene: obj.scene.clone(), object: obj.object.clone(), gestures: results });
@@ -554,27 +618,27 @@ fn judge_passes_perfect_selection_and_fails_empty_and_full_page() {
         let scene = &scenes[scene_name];
         let mut zones = SceneZones::new(extent, &rgba, scene);
         for (label, item) in &scene.objects {
-            let (core, avoid) = zones.zones(item);
-            objects.push(PrecomputedObject {
-                scene: scene_name.to_owned(),
-                object: label.clone(),
-                need: item.need,
-                w: extent[0] as usize,
-                h: extent[1] as usize,
-                core,
-                avoid,
-            });
+            objects.push(PrecomputedObject { scene: scene_name.to_owned(), object: label.clone(), zones: zones.zones(item) });
         }
     }
 
+    let wrong = |rows: &[ObjectRow]| strokes_that(|judged| !judged.found, rows).len();
+    let incomplete = |rows: &[ObjectRow]| strokes_that(|judged| !judged.missing.is_empty(), rows).len();
     for full_seven in [false, true] {
-        let strokes = 74 * selected_gesture_indices(full_seven).len();
-        let perfect = eval_synthetic(&objects, &gestures, full_seven, |core, _, _| core.clone());
-        assert_eq!(misses(&perfect).len(), 0, "every object can pass (full={full_seven})");
-        let empty = eval_synthetic(&objects, &gestures, full_seven, |_, w, h| BitMask::new(w, h));
-        assert_eq!(misses(&empty).len(), strokes, "nothing selected misses everywhere (full={full_seven})");
-        let page = eval_synthetic(&objects, &gestures, full_seven, |_, w, h| BitMask::full(w, h));
-        assert_eq!(misses(&page).len(), strokes, "the whole page misses everywhere (full={full_seven})");
+        let strokes = selected_gesture_indices(full_seven).len();
+        let perfect = eval_synthetic(&objects, &gestures, full_seven, Zones::everything);
+        assert_eq!((wrong(&perfect), incomplete(&perfect)), (0, 0), "every object can pass (full={full_seven})");
+        let empty = eval_synthetic(&objects, &gestures, full_seven, |zones| BitMask::new(zones.core.w, zones.core.h));
+        assert_eq!(wrong(&empty), 74 * strokes, "nothing selected misses everywhere (full={full_seven})");
+        let page = eval_synthetic(&objects, &gestures, full_seven, |zones| BitMask::full(zones.core.w, zones.core.h));
+        assert_eq!(wrong(&page), 74 * strokes, "the whole page misses everywhere (full={full_seven})");
+        let cut = eval_synthetic(&objects, &gestures, full_seven, |zones| {
+            let mut sel = zones.everything();
+            if let Some((_, part)) = zones.parts.first() { sel.and_not_assign(part); }
+            sel
+        });
+        let with_parts = objects.iter().filter(|object| !object.zones.parts.is_empty()).count();
+        assert_eq!((wrong(&cut), incomplete(&cut)), (0, with_parts * strokes), "a part left out is noticed (full={full_seven})");
     }
 }
 
@@ -624,7 +688,7 @@ fn paint_selection_on_starter_paintings() {
         let mut seq = 1u64;
 
         for (label, item) in &scene.objects {
-            let (core, avoid) = zones.zones(item);
+            let zones = zones.zones(item);
             let gs = &gestures[scene_name][label];
             let mut results = Vec::with_capacity(indices.len());
             for &idx in indices {
@@ -652,15 +716,7 @@ fn paint_selection_on_starter_paintings() {
                 wait_until_idle(&mut session, &wake_rx, &mut tick, &format!("{scene_name}/{label} {}", g.kind));
 
                 let sel = selection_mask(session.engine().document().working.selection.as_ref(), extent[0], extent[1]);
-                let (covered, spilled) = judge(&sel, &core, &avoid);
-                results.push(GestureResult {
-                    place: idx,
-                    kind: g.kind.clone(),
-                    covered,
-                    spilled,
-                    passed: covered >= item.need && spilled <= SPILL_LIMIT,
-                    wand_passed: g.wand_passed,
-                });
+                results.push(GestureResult { place: idx, kind: g.kind.clone(), judged: zones.judge(&sel), wand_passed: g.wand_passed });
 
                 if session.engine().document().working.selection.is_some() {
                     let _ = session.dispatch(UiAction::Invoke { command: CommandId::Deselect }).unwrap();
@@ -672,10 +728,17 @@ fn paint_selection_on_starter_paintings() {
     }
 
     print_report(&rows, full_seven);
-    let known = known_misses(&scenes);
-    let missed = misses(&rows);
-    let now_right: Vec<_> = known.iter().filter(|miss| indices.contains(&miss.2) && !missed.contains(*miss)).collect();
-    println!("   {} known misses, now right: {now_right:?}", known.len());
-    let new: Vec<_> = missed.difference(&known).collect();
-    assert!(new.is_empty(), "strokes that miss and are not in known-misses.json: {new:?}");
+    let mut new = Vec::new();
+    let mut allowed = Misses::new();
+    for (list, missed) in [
+        ("known-misses.json", strokes_that(|judged| !judged.found, &rows)),
+        ("known-missing-parts.json", strokes_that(|judged| judged.found && !judged.missing.is_empty(), &rows)),
+    ] {
+        let known = known(list, &scenes);
+        let now_right: Vec<_> = known.iter().filter(|miss| indices.contains(&miss.2) && !missed.contains(*miss)).collect();
+        println!("   {list}: {} strokes, now right: {now_right:?}", known.len());
+        allowed.extend(known);
+        new.extend(missed.difference(&allowed).map(|miss| format!("{miss:?} is not in {list}")));
+    }
+    assert!(new.is_empty(), "{}", new.join("\n"));
 }

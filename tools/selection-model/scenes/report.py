@@ -18,6 +18,9 @@ for tag in sys.argv[1:]:
         cov = ' '.join(f"{r['steps'][0][0]:.2f}" for r in q)
         spl = ' '.join(f"{min(9.99, r['steps'][0][1]):.2f}" for r in q)
         print(f"   {s[:10]:10} {o:22} {n}/7 wand {w}/7 | covered {cov} | spilled {spl}")
+        for k, r in enumerate(q):
+            if r['missing']:
+                print(f"      stroke {k} leaves out {', '.join(r['missing'])}")
         if not q[-1]['passed']:
             fails['long'].append(o)
         if n < 4:

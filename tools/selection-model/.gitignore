@@ -8,6 +8,7 @@ __pycache__/
 !scenes/scenes.json
 !scenes/gestures.json
 !scenes/known-misses.json
+!scenes/known-missing-parts.json
 scenes/out/
 weights/*
 !weights/start.safetensors
