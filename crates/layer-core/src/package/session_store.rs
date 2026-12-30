@@ -368,11 +368,7 @@ impl SessionStore {
     }
     async fn initialize(path:PathBuf,owner:Arc<StoreOwner>,writer:Arc<()>,reads:ReadCache)->Result<Self,String> {
         if io::marker(&*owner.io,".retired").await? {return Err("This drawing's session copy was retired".into());}
-        let published=head::read(&*owner.io).await?;
-        let (head,sequence)=match published {
-            Some(published)=>(Some(published.head),published.sequence),
-            None=>(io::read_optional(&*owner.io,"head.json",1024).await?.map(|bytes|parse_head(&bytes)).transpose()?,0),
-        };
+        let (head,sequence)=head::read_or_legacy(&*owner.io).await?;
         let mut store=Self {path,_owner:owner,_writer:writer,head,sequence,loaded:None,
             index:BTreeMap::new(),by_owner:BTreeMap::new(),append:None,programs:BTreeMap::new(),reads,generation_roots:BTreeMap::new(),published_capture:None,compaction:None,compaction_refusal:None,compaction_fallback:None,storage_scope:None,retirement:None};
         if let Ok(facts)=store._owner.io.storage_facts().await {
@@ -875,10 +871,7 @@ impl SessionStore {
         }Ok(None)
     }
     async fn refresh_head(&mut self)->Result<(),String> {
-        let (head,sequence)=match head::read(&*self._owner.io).await? {
-            Some(published)=>(Some(published.head),published.sequence),
-            None=>(io::read_optional(&*self._owner.io,"head.json",1024).await?.map(|bytes|parse_head(&bytes)).transpose()?,0),
-        };
+        let (head,sequence)=head::read_or_legacy(&*self._owner.io).await?;
         if head!=self.head {self.loaded=None;self.head=head;}self.sequence=sequence;Ok(())
     }
 }

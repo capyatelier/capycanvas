@@ -1892,3 +1892,51 @@
         let mut reopened=SessionStore::open(&directory.0).wait().unwrap();
         assert_eq!(marker(&mut reopened),11);
     }
+
+    #[test]
+    fn interrupted_upgrade_first_slot_falls_back_to_head_json_and_recovers() {
+        let cancel=AtomicBool::new(false);
+        let compat_1015=Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/compat/1.0.15/session");
+        let compat_110=Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/compat/1.1.0/session");
+        let baseline=Directory::new();copy_fixture(&compat_1015,&baseline.0);
+        let expected=session_history(&baseline.0);
+        let legacy_head:Head=serde_json::from_slice(&fs::read(compat_1015.join("head.json")).unwrap()).unwrap();
+
+        let broken_cases:[(&str,Vec<u8>);3]=[
+            ("empty",Vec::new()),
+            ("truncated",vec![b'C';100]),
+            ("garbled",vec![0x5a;head::SLOT_BYTES]),
+        ];
+        for (label,bytes) in &broken_cases {
+            let dir=Directory::new();copy_fixture(&compat_1015,&dir.0);
+            fs::write(dir.0.join("head.1"),bytes).unwrap();
+            let mut store=SessionStore::open(&dir.0).wait().unwrap_or_else(|e|panic!("{label}: open failed: {e}"));
+            let mut opened=store.load(ProjectLimits::default(),&cancel).wait().unwrap().unwrap();
+            assert_eq!(restored_history(&mut opened),expected,"{label}: history matches 1.0.15");
+            drop(opened);
+            let next=checkpoint(&mut store,&capture(77),&cancel).unwrap_or_else(|e|panic!("{label}: checkpoint failed: {e}"));
+            assert_ne!(next,legacy_head.current.id);
+            let published=head::read(&NativeTransport::new(dir.0.clone())).wait().unwrap().unwrap();
+            assert_eq!(published.sequence,1,"{label}: writes head.1 at sequence 1");
+            assert_eq!(published.head.current.id,next);
+            drop(store);
+            let mut reopened=SessionStore::open(&dir.0).wait().unwrap();
+            assert_eq!(reopened.generation(),Some(next),"{label}: head.json never comes back over newer head.1");
+            assert_eq!(marker(&mut reopened),77);
+        }
+
+        let two_broken=Directory::new();copy_fixture(&compat_1015,&two_broken.0);
+        fs::write(two_broken.0.join("head.0"),vec![0x5a;head::SLOT_BYTES]).unwrap();
+        fs::write(two_broken.0.join("head.1"),vec![0x5a;head::SLOT_BYTES]).unwrap();
+        assert!(SessionStore::open(&two_broken.0).wait().is_err(),"two broken slots stay an error even with head.json");
+
+        let dir_110_ok=Directory::new();copy_fixture(&compat_110,&dir_110_ok.0);
+        let mut store_110=SessionStore::open(&dir_110_ok.0).wait().unwrap();
+        assert!(store_110.load(ProjectLimits::default(),&cancel).wait().unwrap().is_some());
+        drop(store_110);
+        for (label,bytes) in &broken_cases {
+            let dir_110=Directory::new();copy_fixture(&compat_110,&dir_110.0);
+            fs::write(dir_110.0.join("head.1"),bytes).unwrap();
+            assert!(SessionStore::open(&dir_110.0).wait().is_err(),"1.1.0 {label} broken head.1 stays an error");
+        }
+    }

@@ -25,18 +25,32 @@ fn encode(sequence:u64,head:&Head)->Result<Vec<u8>,String> {
     bytes[16..20].copy_from_slice(&(body.len() as u32).to_le_bytes());bytes[HEADER_BYTES..HEADER_BYTES+body.len()].copy_from_slice(&body);
     let crc=checksum(&bytes);bytes[20..24].copy_from_slice(&crc.to_le_bytes());Ok(bytes)
 }
-pub(super) async fn read(io:&dyn FileTransport)->Result<Option<PublishedHead>,String> {
-    let entries=io.list("").await?;let mut latest:Option<PublishedHead>=None;let mut failure=None;
+async fn read_raw(io:&dyn FileTransport)->Result<(Option<PublishedHead>,Option<String>,usize),String> {
+    let entries=io.list("").await?;let (mut latest,mut failure,mut count)=(None::<PublishedHead>,None,0);
     for (slot,name) in NAMES.into_iter().enumerate() {
         if !entries.iter().any(|entry|entry.name==name) {continue;}
-        let file=io.open(name,FileAccess::Read).await?;
+        count+=1;let file=io.open(name,FileAccess::Read).await?;
         let decoded=if file.len().await?==SLOT_BYTES as u64 {decode(&file.read_at(0,SLOT_BYTES).await?,slot)}else {Err("Incomplete drawing head slot".into())};
         match decoded {
             Ok(head) if latest.as_ref().is_none_or(|latest|head.sequence>latest.sequence)=>latest=Some(head),
             Ok(_)=>{},Err(error)=>failure=Some(error),
         }
     }
-    match (latest,failure) {(Some(head),_)=>Ok(Some(head)),(None,Some(error))=>Err(error),(None,None)=>Ok(None)}
+    Ok((latest,failure,count))
+}
+pub(super) async fn read(io:&dyn FileTransport)->Result<Option<PublishedHead>,String> {
+    match read_raw(io).await? {(Some(head),_,_)=>Ok(Some(head)),(None,Some(error),_)=>Err(error),(None,None,_)=>Ok(None)}
+}
+pub(super) async fn read_or_legacy(io:&dyn FileTransport)->Result<(Option<Head>,u64),String> {
+    match read_raw(io).await? {
+        (Some(published),_,_)=>Ok((Some(published.head),published.sequence)),
+        (None,failure,count) if count<=1=>match super::io::read_optional(io,"head.json",1024).await? {
+            Some(bytes)=>Ok((Some(parse_head(&bytes)?),0)),
+            None=>failure.map_or(Ok((None,0)),Err),
+        },
+        (None,Some(error),_)=>Err(error),
+        (None,None,_)=>Ok((None,0)),
+    }
 }
 pub(super) async fn unfinished(io:&dyn FileTransport)->Result<bool,String> {
     let alone=!super::io::marker(io,NAMES[1]).await?;
