@@ -10,7 +10,7 @@ pub(super) fn scratch(device:&wgpu::Device)->wgpu::Buffer {
 
 struct Storage {
     buffer:wgpu::Buffer,
-    _charge:crate::residency::Charge,
+    charge:std::sync::Mutex<Option<crate::residency::Charge>>,
 }
 
 #[derive(Clone)]
@@ -19,19 +19,20 @@ impl CanonicalComparisons {
     pub fn bytes(count:usize)->Result<u64,GpuRasterError> {
         (count as u64).checked_mul(STRIDE).filter(|_|count!=0).ok_or(GpuRasterError::InvalidExtent)
     }
-    pub fn reserved(r:&mut WgpuRasterizer,count:usize,allocation:&mut crate::residency::Reservation)->Result<Self,GpuRasterError> {
+    pub fn reserved(r:&WgpuRasterizer,count:usize,allocation:&mut crate::residency::Reservation)->Result<Self,GpuRasterError> {
         let bytes=Self::bytes(count)?;
         if bytes>r.device.limits().max_buffer_size {return Err(GpuRasterError::SourceWorkingSetExceeded);}
         let paid=allocation.split(bytes).ok_or(GpuRasterError::Invariant("canonical comparisons exceed their working reservation"))?;
         let buffer=r.device.create_buffer(&wgpu::BufferDescriptor {label:Some("native capture canonical comparisons"),
             size:bytes,usage:wgpu::BufferUsages::STORAGE|wgpu::BufferUsages::COPY_SRC,mapped_at_creation:false});
-        let storage=Self {storage:Arc::new(Storage {buffer,_charge:r.raster_buffers.charge(bytes)}),offset:0,len:count};
+        let storage=Self {storage:Arc::new(Storage {buffer,charge:std::sync::Mutex::new(Some(r.raster_buffers.charge(bytes)))}),offset:0,len:count};
         drop(paid);
         Ok(storage)
     }
     pub fn len(&self)->usize {self.len}
     pub fn buffer(&self)->&wgpu::Buffer {&self.storage.buffer}
     pub fn offset(&self)->u64 {self.offset}
+    pub fn take_charge(self)->Option<crate::residency::Charge> {self.storage.charge.lock().unwrap().take()}
     pub fn window(&self,start:usize,count:usize)->Self {
         assert!(start+count<=self.len);
         Self {storage:self.storage.clone(),offset:self.offset+start as u64*STRIDE,len:count}

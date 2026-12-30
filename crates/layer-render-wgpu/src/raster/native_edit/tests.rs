@@ -900,10 +900,9 @@ fn mixed_tracking_marks_only_actual_canonical_changes() {
             size:16+u64::from(256/side).pow(2)*4,usage:wgpu::BufferUsages::STORAGE|wgpu::BufferUsages::COPY_SRC|wgpu::BufferUsages::COPY_DST,mapped_at_creation:false});
         r.queue.write_buffer(&flags,0,[side,1,0,0].map(u32::to_le_bytes).as_flattened());
         for expected in [1u32,0u32] {
-            let inputs:Vec<_>=pages.iter().map(|page|(page.clone(),RasterTile::pending(color.paint_descriptor()))).collect();
-            let count=inputs.len();
-            let mut job=r.native_capture_job(NativeFrame {capture:None,publications:Vec::new(),canonical_pages:Vec::new()},inputs,(0..count).map(|_|None).collect(),vec![None;count],vec![None;count],None).unwrap();
-            job.changes=vec![None,Some(flags.clone())];
+            let pending:std::collections::VecDeque<_>=pages.iter().enumerate()
+                .map(|(index,page)|NativeInput::Private {texture:page.clone(),tile:RasterTile::pending(color.paint_descriptor()),changes:(index==1).then(||flags.clone())}).collect();
+            let mut job=r.native_capture_job(NativeFrame {capture:None,publications:Vec::new(),canonical_pages:Vec::new()},pending,None).unwrap();
             submit_encoded(&mut r,|r,commands| {
                 commands.clear_buffer(&flags,16,None);
                 while r.step_native_rasters(&mut job,commands).unwrap() {}
@@ -968,9 +967,9 @@ fn native_capture_pass_budget_keeps_mixed_plane_jobs_in_one_encoder() {
         while !r.raster_ready() { std::thread::yield_now(); }
         reconcile(&mut r, packet(&layers, false), &[]);
         let mut job = r.prepare_native_rasters(layers.scene(), None, None).unwrap().unwrap();
-        assert!(job.inputs.len() > MAX_BATCH_TILES);
-        assert!(job.inputs.iter().any(|(t, _)| t.format() == wgpu::TextureFormat::Rgba32Float));
-        assert!(job.inputs.iter().any(|(t, _)| t.format() == wgpu::TextureFormat::R32Float));
+        assert!(job.pending.len() > MAX_BATCH_TILES);
+        assert!(job.pending.iter().any(|input| input.tile().descriptor().channels != 1));
+        assert!(job.pending.iter().any(|input| input.tile().descriptor().channels == 1));
         let passes = job.pass_count(r.native_edit.as_ref().unwrap());
         let markers = NativeJob::TIMING_PASSES;
         let mut encoder = submission::CommandEncoder::new(&r.device, &Default::default());
@@ -1710,25 +1709,49 @@ fn a_capture_without_room_still_publishes_the_painted_revision() {
 fn a_native_capture_larger_than_the_raster_room_rolls_over_onto_the_window_its_worker_returns() {
     let extent = [8192; 2];
     let mut doc = Document::new(PortableId::random(), extent[0], extent[1], layer_core::DocumentNames { paint: "Ink".into(), paper: "Paper".into() });
+    set_mask(&mut doc, reveal_all(extent, [0; 2]));
     let target = doc.active_target().unwrap();
+    let mask = mask_target(&doc);
     let SourceTarget::Paint(paint) = target else { unreachable!() };
-    doc.artwork.paint.get_mut(paint).unwrap().raster = RasterRevision::pending();
-    let dabs = (0..64).map(|n| crate::tests::test_dab([(n % 32 * PAGE_SIZE + 128) as f32, (n / 32 * PAGE_SIZE + 128) as f32], [1., 0., 1., 1.], 1.)).collect::<Vec<_>>();
-    let damage = dabs.iter().copied().map(layer_render::Dab::bounds).fold(layer_core::Rect::EMPTY, layer_core::Rect::union);
-    let batch = layer_render::DabBatch { dab_count: dabs.len() as u32, ..crate::test_support::dab_batch(target, crate::tests::test_style(BrushExecution::Dry), damage) };
-    let frame = FramePacket { dabs: &dabs, dab_batches: std::slice::from_ref(&batch), view: view([256; 2]), ..crate::test_support::packet(doc.scene(), extent) };
+    let color_dabs = (0..64).map(|n| crate::tests::test_dab([(n % 32 * PAGE_SIZE + 128) as f32, (n / 32 * PAGE_SIZE + 128) as f32], [1., 0., 1., 1.], 1.)).collect::<Vec<_>>();
+    let mask_dabs = (0..32).map(|n| crate::tests::test_dab([(n % 32 * PAGE_SIZE + 128) as f32, (n / 32 * PAGE_SIZE + 128) as f32], [0., 0., 0., 1.], 0.4)).collect::<Vec<_>>();
+    let color_damage = color_dabs.iter().copied().map(layer_render::Dab::bounds).fold(layer_core::Rect::EMPTY, layer_core::Rect::union);
+    let mask_damage = mask_dabs.iter().copied().map(layer_render::Dab::bounds).fold(layer_core::Rect::EMPTY, layer_core::Rect::union);
+    let mut dabs = color_dabs.clone();
+    dabs.extend(mask_dabs.iter().copied());
+    let batches = [
+        layer_render::DabBatch { first_dab: 0, dab_count: color_dabs.len() as u32, ..crate::test_support::dab_batch(target, crate::tests::test_style(BrushExecution::Dry), color_damage) },
+        layer_render::DabBatch { first_dab: color_dabs.len() as u32, dab_count: mask_dabs.len() as u32, stroke_id: layer_core::StrokeId(2), ..crate::test_support::dab_batch(mask, crate::tests::test_style(BrushExecution::Dry), mask_damage) },
+    ];
+    let pending_doc = |base: &Document| {
+        let mut copy = base.clone();
+        copy.artwork.paint.get_mut(paint).unwrap().raster = RasterRevision::pending();
+        *copy.target_raster_mut(mask).unwrap() = RasterRevision::pending();
+        copy
+    };
+    let whole_doc = pending_doc(&doc);
+    let whole_frame = FramePacket { dabs: &dabs, dab_batches: &batches, view: view([256; 2]), ..crate::test_support::packet(whole_doc.scene(), extent) };
     let renderer = || crate::memory::memory_tests::renderer(doc.composition().color, layer_core::DeviceMemoryFacts { budget_bytes: Some(4 << 30), ..Default::default() }).unwrap();
-    let ready = |r: &mut WgpuRasterizer| wait_until("the frame becomes ready", || r.raster_dependencies_ready(frame, None).then_some(()).ok_or(()));
+    let ready = |r: &mut WgpuRasterizer, packet: FramePacket<'_>| wait_until("the frame becomes ready", || r.raster_dependencies_ready(packet, None).then_some(()).ok_or(()));
     let mut whole = renderer();
     let base = whole.raster_tiers.raster.used();
-    ready(&mut whole);
+    ready(&mut whole, whole_frame);
     let admission = whole.restore_preflight.as_ref().unwrap().native.as_ref().unwrap();
     let (outputs, readback, full, held) = (admission.bytes, admission.readback, admission.allocation.bytes(), whole.raster_tiers.raster.used());
+    let whole_comparisons = admission.comparisons.as_ref().unwrap().len() as u64 * crate::native_tiles::comparison::STRIDE;
     assert!(admission.whole() && outputs >= readback, "the unconstrained fixture admits a whole capture of many outputs: outputs {outputs}, readback {readback}");
-    let largest = outputs / admission.capacity as u64;
+    let largest = 256 * 1024;
     let window = outputs / 2 + capture_readback(largest, largest, 0);
+    crate::test_support::submit_settled(&mut whole, whole_frame);
+    let expected_color = backing(&whole_doc.artwork.paint.get(paint).unwrap().raster);
+    let expected_mask = backing(mask_raster(&whole_doc));
     drop(whole);
+
+    let run_doc = pending_doc(&doc);
+    let frame = FramePacket { dabs: &dabs, dab_batches: &batches, view: view([256; 2]), ..crate::test_support::packet(run_doc.scene(), extent) };
     let mut r = renderer();
+    let (wake_tx, wake_rx) = mpsc::channel();
+    r.set_raster_preparation_wake(Arc::new(move || { let _ = wake_tx.send(()); }));
     let budget = r.factory.memory_budget().clone();
     let other = budget.register_owner(layer_core::MemoryOwnerKind::Other, layer_core::MemoryClass::Pinned, Some(budget.snapshot().devices[0].device));
     let limit = |r: &WgpuRasterizer| r.memory.raster_owner().gpu_working_limit();
@@ -1736,13 +1759,14 @@ fn a_native_capture_larger_than_the_raster_room_rolls_over_onto_the_window_its_w
     let pin = limit(&r).saturating_sub(r.raster_tiers.raster.used()).saturating_sub(room);
     other.report(layer_core::MemoryReport { gpu_bytes: pin, pinned_gpu_bytes: pin, ..Default::default() });
     budget.flush_reports();
-    let revision = doc.artwork.paint.get(paint).unwrap().raster.clone();
+    let revision = run_doc.artwork.paint.get(paint).unwrap().raster.clone();
+    let mask_revision = mask_raster(&run_doc).clone();
     let worker_holds_window = |r: &WgpuRasterizer| r.raster.as_ref().and_then(|runtime| runtime.worker.as_ref()).is_some_and(|worker| worker.pending.used() != 0);
     let settle_sleeps = ("settling", crate::frame_demand::Outstanding::Blocked(crate::frame_demand::Input::Gpu));
     let mut presentation = Some(r.prioritize_raster_presentation());
-    let (mut submitted, mut held_rollover, mut window_admissions, mut settling_use) = (false, false, 0, None);
+    let (mut submitted, mut held_rollover, mut window_admissions, mut settling_use, mut max_comparisons) = (false, false, 0, None, 0u64);
     wait_until(format_args!("a capture of {outputs} bytes never published within a {room} byte raster room (submitted, settling, terms)"), || {
-        if revision.try_data().is_some() { return Ok(()); }
+        if revision.try_data().is_some() && mask_revision.try_data().is_some() { return Ok(()); }
         let (before, settling) = (crate::test_support::PassCounts::snapshot(), r.settling.is_some());
         r.poll_pending(frame.view).unwrap();
         if settling && r.settling.is_some() { window_admissions += crate::test_support::PassCounts::snapshot().delta(before).raster_admissions; }
@@ -1750,18 +1774,24 @@ fn a_native_capture_larger_than_the_raster_room_rolls_over_onto_the_window_its_w
         let physical = r.telemetry().resident_bytes;
         let device = budget.snapshot().devices[0].limit_bytes;
         assert!(physical.saturating_add(pin) <= device, "the capture exceeded the device limit: physical {physical} beside a {pin} byte pin, limit {device}");
-        if r.settling.is_some() {
+        if let Some(job) = r.settling.as_ref().and_then(|pending| pending.capture.as_ref()) {
             let used = r.raster_tiers.raster.used();
             let started = *settling_use.get_or_insert(used);
             assert!(used <= started, "a capture window was held beside its predecessor: raster storage grew from {started} to {used} while settling");
+            let comparison_bytes = job.frame.capture.as_ref().and_then(|capture| capture.comparisons.as_ref())
+                .map_or(0, |comparisons| comparisons.len() as u64 * crate::native_tiles::comparison::RESULT_BYTES);
+            max_comparisons = max_comparisons.max(comparison_bytes);
         }
         if presentation.is_some() && worker_holds_window(&r) && r.outstanding_terms().contains(&settle_sleeps) {
-            held_rollover = true; presentation = None;
+            held_rollover = true;
+            while wake_rx.try_recv().is_ok() {}
             let returned = r.settling.as_ref().and_then(|pending| pending.capture.as_ref()).unwrap().returned.clone();
             returned.lock().unwrap().merge(r.raster_tiers.admitted.wanting(crate::residency::Class::Authored, 1).overcommit());
             r.poll_pending(frame.view).unwrap();
             assert_eq!(returned.lock().unwrap().bytes(), 1, "a forced poll admits no window that demand holds asleep on its worker");
             drop(returned.lock().unwrap().split(1));
+            presentation = None;
+            wake_rx.recv_timeout(READBACK_TIMEOUT).expect("worker returning a window must wake the settling renderer");
         }
         r.wait_idle().unwrap();
         Err((submitted, r.settling.is_some(), r.outstanding_terms()))
@@ -1769,10 +1799,13 @@ fn a_native_capture_larger_than_the_raster_room_rolls_over_onto_the_window_its_w
     drop(presentation);
     assert_eq!(window_admissions, 0, "a capture window rolls over onto the storage its predecessor returned, never a fresh raster admission");
     assert!(held_rollover, "the rollover never slept on the worker while it held the previous window");
+    assert!(max_comparisons > 0 && max_comparisons < whole_comparisons, "comparison storage must stay bounded by the window, not the whole stroke: max {max_comparisons}, whole {whole_comparisons}");
     let data = revision.wait_data().unwrap();
     assert_eq!(data.tiles.keys().filter(|key| key.plane == RasterPlane::Color).count(), 64, "the windowed capture published every painted tile");
     let failures = data.tiles.values().filter_map(|tile| tile.wait_backing().err()).collect::<BTreeSet<_>>();
     assert!(failures.is_empty(), "every windowed output reached its backing: {failures:?}");
+    assert_eq!(backing(&revision), expected_color, "windowed color pixels must match whole capture");
+    assert_eq!(backing(&mask_revision), expected_mask, "windowed mask pixels must match whole capture");
     drop(other);
 }
 
@@ -1844,8 +1877,8 @@ fn native_mask_capture_consumes_preflight_and_preserves_unchanged_working_names(
             let receipt=commands.submission();
             r.layer_masks.prepare(&r.device,&mut commands,(document.scene(),&[],None),[256;2],false,&mut r.selection_clip).unwrap();
             let mut job=r.prepare_native_rasters(document.scene(),None,Some(&receipt)).unwrap().unwrap();
-            assert_eq!(job.comparisons.as_ref().unwrap().buffer(),&reserved,"capture must consume the pre-authored admission");
-            let tile=job.inputs[0].1.clone();assert_eq!(tile.content_version().resolved(),None);
+            assert_eq!(job.frame.capture.as_ref().unwrap().comparisons.as_ref().unwrap().buffer(),&reserved,"capture must consume the pre-authored admission");
+            let tile=job.pending[0].tile().clone();assert_eq!(tile.content_version().resolved(),None);
             while r.step_native_rasters(&mut job,&mut commands).unwrap() {}
             assert_eq!(tile.content_version().resolved(),None);
             assert!(job.frame.capture.as_ref().unwrap().outputs[0].comparison.is_some());
@@ -1859,4 +1892,125 @@ fn native_mask_capture_consumes_preflight_and_preserves_unchanged_working_names(
             assert_eq!(&*tile.wait_backing().unwrap().decode_on_worker().unwrap(),&vec![if changed {64}else {0};65536]);
         }
     }
+}
+
+#[test]
+fn evicting_all_color_between_capture_windows_preserves_active_secondary_and_resolved_unchanged_inputs() {
+    use layer_core::raster::ContentName;
+    let color = DocumentColor { space: RgbSpace::Srgb, depth: SampleDepth::U8 };
+    let extent = [4 * PAGE_SIZE, PAGE_SIZE];
+    let mut doc = paint_document(extent, "evict between capture windows");
+    set_color(&mut doc, color);
+    let tid = target(&doc);
+    let u8_tile = |rgba: [u8; 4]| RasterTile::backed(TileBlob::encode(color.paint_descriptor(), &rgba.repeat(65536)).unwrap());
+    let initial = RasterData {
+        tiles: [
+            (TileKey { plane: RasterPlane::Color, coordinate: [0, 0] }, u8_tile([10, 20, 30, 255])),
+            (TileKey { plane: RasterPlane::Color, coordinate: [1, 0] }, u8_tile([40, 50, 60, 255])),
+            (TileKey { plane: RasterPlane::Color, coordinate: [2, 0] }, u8_tile([64, 128, 192, 255])),
+            (TileKey { plane: RasterPlane::Color, coordinate: [3, 0] }, u8_tile([70, 80, 90, 255])),
+        ].into(),
+        watercolor: None,
+    };
+    *doc.target_raster_mut(tid).unwrap() = RasterRevision::backed(initial);
+    let mut r = WgpuRasterizer::new_native_headless(color).unwrap();
+    pollster::block_on(r.compilation.prepare_all(r.native_edit.as_ref().unwrap().required_pipelines(color.depth))).unwrap();
+    crate::test_support::submit_ready(&mut r, packet(&doc, true)).unwrap();
+
+    let dabs: Vec<_> = (0..4).map(|x| crate::tests::test_dab([(x * PAGE_SIZE + 128) as f32, 128.], [1.; 4], 1.)).collect();
+    let damage = dabs.iter().copied().map(layer_render::Dab::bounds).fold(layer_core::Rect::EMPTY, layer_core::Rect::union);
+    let batch = layer_render::DabBatch { dab_count: dabs.len() as u32, damage, ..crate::layer_tests::batch(tid) };
+    let required = FramePacket { dabs: &dabs, dab_batches: std::slice::from_ref(&batch), ..packet(&doc, false) };
+    let plans = brush_tiles::plan_packet(required, |id| required.scene.target_extent(id)).unwrap();
+    reconcile(&mut r, required, &plans);
+    assert_eq!(r.paint_layers[0].pages.len(), 4);
+    for page in &mut r.paint_layers[0].pages { page.secondary = None; }
+
+    let mut authored = submission::CommandEncoder::new(&r.device, &Default::default());
+    let receipt = authored.submission();
+    let intent0 = r.raster_intent(tid, RasterPlane::Color, [0, 0]).unwrap();
+    let write0 = r.paint_layers[0].pages.iter_mut().find(|p| p.coordinate == [0, 0]).unwrap().write(false, &intent0, &receipt).unwrap();
+    drop(authored.color_pass("window 0 tile", &write0.value().view, wgpu::LoadOp::Clear(wgpu::Color { r: 0.5, g: 0.25, b: 0.125, a: 1. })));
+    let written0 = write0.publish(ContentName::fresh());
+    r.record_raster_write(tid, written0).unwrap();
+
+    let intent1 = r.raster_intent(tid, RasterPlane::Color, [1, 0]).unwrap();
+    let spare = resident::Resident::unwritten(r.create_page_surface(&r.raster_tiers.paint, "active secondary fixture"));
+    let page1 = r.paint_layers[0].pages.iter_mut().find(|p| p.coordinate == [1, 0]).unwrap();
+    page1.secondary = Some(spare);
+    let write1 = page1.write(true, &intent1, &receipt).unwrap();
+    drop(authored.color_pass("active secondary tile", &write1.value().view, wgpu::LoadOp::Clear(wgpu::Color { r: 0.125, g: 0.5, b: 0.75, a: 1. })));
+    let written1 = write1.publish(ContentName::fresh());
+    page1.active_secondary = true;
+    r.record_raster_write(tid, written1).unwrap();
+
+    let intent2 = r.raster_intent(tid, RasterPlane::Color, [2, 0]).unwrap();
+    let (pending_tile2, pending_writer2) = RasterTile::pending_from_live(color.paint_descriptor(), intent2.version().clone());
+    let write2 = r.paint_layers[0].pages.iter_mut().find(|p| p.coordinate == [2, 0]).unwrap().write(false, &intent2, &receipt).unwrap();
+    let written2 = write2.publish(pending_tile2.content_version());
+    r.record_raster_write(tid, written2).unwrap();
+
+    authored.submit(&r.queue);
+    crate::test_support::complete(&r);
+    assert!(r.raster.as_ref().unwrap().targets[&tid].contents.modified([2, 0]));
+    assert!(r.paint_layers[0].pages.iter().find(|p| p.coordinate == [1, 0]).unwrap().active_secondary);
+
+    *doc.target_raster_mut(tid).unwrap() = RasterRevision::pending();
+    assert!(r.prepare_raster_outputs(packet(&doc, false), &[]));
+    r.reconcile_rasters(packet(&doc, false), false, &[]).unwrap();
+    let abandoned = r.prepare_native_rasters(doc.scene(), None, None).unwrap().unwrap();
+    assert!(r.raster.as_ref().unwrap().targets[&tid].contents.capturing().is_some());
+    drop(abandoned);
+    assert!(r.raster.as_ref().unwrap().targets[&tid].contents.capturing().is_none(), "dropping a capture job must release its page pins");
+
+    *doc.target_raster_mut(tid).unwrap() = RasterRevision::pending();
+    assert!(r.prepare_raster_outputs(packet(&doc, false), &[]));
+    r.reconcile_rasters(packet(&doc, false), false, &[]).unwrap();
+    let mut job = r.prepare_native_rasters(doc.scene(), None, None).unwrap().unwrap();
+    r.restore_preflight = None;
+    assert!(r.settling.is_none());
+    assert_eq!(job.pending.len(), 3);
+
+    let tile_bytes = tile_output_bytes(job.pending[0].tile());
+    let held_room = {
+        let alloc = &mut job.frame.capture.as_mut().unwrap().allocation;
+        let extra = alloc.bytes().saturating_sub(tile_bytes);
+        alloc.split(extra).unwrap()
+    };
+    let mut enc0 = submission::CommandEncoder::new(&r.device, &Default::default());
+    assert!(r.step_native_rasters(&mut job, &mut enc0).unwrap());
+    enc0.submit(&r.queue);
+    assert_eq!(job.pending.len(), 2);
+
+    pending_writer2.resolve(false).unwrap();
+    assert!(!r.raster.as_ref().unwrap().targets[&tid].contents.modified([2, 0]), "resolving an earlier comparison clears modified mid-capture");
+    assert_eq!(r.pinned_paint_bytes(), r.walked_pinned_paint_bytes());
+    let (evicted, _leases) = r.evict_color(u64::MAX, &[], &[]);
+    assert_eq!(evicted.len(), 2, "eviction between windows drops only the unrelated page and the inactive spare");
+    assert!(r.paint_layers[0].pages.iter().all(|p| p.coordinate != [3, 0]), "unrelated backed page must be evicted");
+    let page1 = r.paint_layers[0].pages.iter().find(|p| p.coordinate == [1, 0]).expect("active secondary page must survive spare eviction");
+    assert!(page1.secondary.is_none() && !page1.active_secondary, "take_spare must promote the active secondary surface into primary");
+    assert!(r.paint_layers[0].pages.iter().any(|p| p.coordinate == [2, 0]), "resolved-unchanged capture page must stay resident without self.settling");
+
+    job.frame.capture.as_mut().unwrap().allocation.merge(held_room);
+    let mut enc1 = submission::CommandEncoder::new(&r.device, &Default::default());
+    while r.step_native_rasters(&mut job, &mut enc1).unwrap() {}
+    enc1.submit(&r.queue);
+    job.frame.capture.take().unwrap().finish().unwrap();
+    r.finish_native_rasters(job.frame, true).unwrap();
+
+    let published = doc.target_raster(tid).unwrap().wait_data().unwrap();
+    for coord in [[0, 0], [1, 0], [2, 0]] {
+        let tile = &published.tiles[&TileKey { plane: RasterPlane::Color, coordinate: coord }];
+        assert_eq!(tile.descriptor(), color.paint_descriptor());
+        assert!(tile.wait_backing().is_ok());
+    }
+    let tile2 = published.tiles[&TileKey { plane: RasterPlane::Color, coordinate: [2, 0] }].wait_backing().unwrap().decode_on_worker().unwrap();
+    assert_eq!(&tile2[..4], &[64, 128, 192, 255], "resolved-unchanged tile preserved its exact pixels across eviction");
+    let tile1 = published.tiles[&TileKey { plane: RasterPlane::Color, coordinate: [1, 0] }].wait_backing().unwrap().decode_on_worker().unwrap();
+    assert_ne!(&tile1[..4], &[40, 50, 60, 255], "promoted active secondary page captured its new paint rather than the evicted spare");
+
+    let (post, _) = r.evict_color(u64::MAX, &[], &[]);
+    assert_eq!(post.len(), 3, "every captured page becomes evictable once published");
+    assert!(r.paint_layers[0].pages.is_empty());
 }

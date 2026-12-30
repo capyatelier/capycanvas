@@ -868,33 +868,56 @@ impl WgpuRasterizer {
             + self.raster_buffers.transfer.used()
     }
 
+    fn alias_resident<T:crate::resident::TextureStorage>(read:crate::resident::Read<'_,T>)
+        ->Result<crate::resident::Resident<source_access::RawTile>,GpuRasterError> {
+        let pixels=source_access::RawTile {texture:read.value().texture().clone().into(),view:read.value().view().clone()};
+        read.alias(pixels).ok_or(GpuRasterError::Invariant("snapshot aliases different physical storage"))
+    }
+    pub(super) fn raster_input(
+        &self,target:SourceTarget,key:TileKey,expected:&layer_core::raster::ContentVersion,submission:Option<&submission::Submission>,
+    )->Result<crate::resident::Resident<source_access::RawTile>,GpuRasterError> {
+        match key.plane {
+            RasterPlane::Color=>{
+                let page=self.paint_layers.iter().find(|layer|layer.id==target)
+                    .and_then(|layer|layer.pages.iter().find(|page|page.coordinate==key.coordinate))
+                    .ok_or(GpuRasterError::Invariant("accepted input is missing"))?;
+                Self::alias_resident(page.active().read(expected,submission).ok_or(GpuRasterError::Invariant("accepted input is not readable"))?)
+            }
+            RasterPlane::WatercolorWetness=>{
+                let page=self.paint_layers.iter().find(|layer|layer.id==target)
+                    .and_then(|layer|layer.watercolor_wetness_pages.iter().find(|page|page.coordinate==key.coordinate))
+                    .ok_or(GpuRasterError::Invariant("accepted input is missing"))?;
+                Self::alias_resident(page.surface.read(expected,submission).ok_or(GpuRasterError::Invariant("accepted input is not readable"))?)
+            }
+            RasterPlane::Mask=>{
+                let page=self.layer_masks.pages.get(&(target,key.coordinate))
+                    .ok_or(GpuRasterError::Invariant("accepted input is missing"))?;
+                Self::alias_resident(page.read(expected,submission)?)
+            }
+        }
+    }
     #[allow(clippy::type_complexity)]
     fn raster_inputs(
         &self,target:SourceTarget,submission:Option<&submission::Submission>,include:impl Fn(TileKey)->bool,
     )->Result<(BTreeMap<TileKey,crate::resident::Resident<source_access::RawTile>>,Option<RasterWatercolor>),GpuRasterError> {
-        fn alias<T:crate::resident::TextureStorage>(read:crate::resident::Read<'_,T>)
-            ->Result<crate::resident::Resident<source_access::RawTile>,GpuRasterError> {
-            let pixels=source_access::RawTile {texture:read.value().texture().clone().into(),view:read.value().view().clone()};
-            read.alias(pixels).ok_or(GpuRasterError::Invariant("snapshot aliases different physical storage"))
-        }
         let mut inputs=BTreeMap::new();let mut watercolor=None;
         if let Some(layer)=self.paint_layers.iter().find(|layer|layer.id==target) {
             for page in &layer.pages {
                 let key=TileKey {plane:RasterPlane::Color,coordinate:page.coordinate};if !include(key) {continue;}
                 let expected=self.current_raster_version(target,key.plane,key.coordinate)?;
                 let read=page.active().read(expected,submission).ok_or(GpuRasterError::NotReady)?;
-                inputs.insert(key,alias(read)?);
+                inputs.insert(key,Self::alias_resident(read)?);
             }
             for page in &layer.watercolor_wetness_pages {
                 let key=TileKey {plane:RasterPlane::WatercolorWetness,coordinate:page.coordinate};if !include(key) {continue;}
-                inputs.insert(key,alias(self.read_wetness(target,page,submission)?)?);
+                inputs.insert(key,Self::alias_resident(self.read_wetness(target,page,submission)?)?);
             }
             watercolor=layer.watercolor.map(|w|RasterWatercolor {wet_edge:w.wet_edge,burnt_edge:w.burnt_edge,edge_width:w.edge_width});
         }else {
             for ((id,coordinate),page) in &self.layer_masks.pages {
                 let key=TileKey {plane:RasterPlane::Mask,coordinate:*coordinate};if *id!=target || !include(key) {continue;}
                 let expected=self.current_raster_version(target,key.plane,key.coordinate)?;
-                inputs.insert(key,alias(page.read(expected,submission)?)?);
+                inputs.insert(key,Self::alias_resident(page.read(expected,submission)?)?);
             }
         }
         Ok((inputs,watercolor))
@@ -1304,7 +1327,7 @@ mod chunk_mapping_tests {
         let mut allocation = r
             .admit_raster_working(CanonicalComparisons::bytes(3).unwrap(), crate::frame_demand::Allowance::Fresh)
             .unwrap();
-        let comparisons = CanonicalComparisons::reserved(&mut r, 3, &mut allocation).unwrap();
+        let comparisons = CanonicalComparisons::reserved(&r, 3, &mut allocation).unwrap();
         let mut compared_tiles = Vec::new();
         let mut results = Vec::new();
         let mut predecessors = Vec::new();

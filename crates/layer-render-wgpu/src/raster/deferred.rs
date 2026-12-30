@@ -84,6 +84,7 @@ pub(crate) struct NativeCapture {
     pub device: PipelineDevice,
     pub queue: wgpu::Queue,
     pub(super) readback:Option<Readback>,
+    pub(super) comparisons:Option<crate::native_tiles::comparison::CanonicalComparisons>,
     pub(super) allocation:crate::residency::Reservation,
     pub(super) returning:Option<std::sync::Weak<Mutex<crate::residency::Reservation>>>,
     pub(super) owner:layer_core::MemoryOwner,
@@ -108,9 +109,21 @@ impl NativeCapture {
         let returned=self.returning.as_ref().and_then(std::sync::Weak::upgrade);
         if let Some(readback)=self.readback.take() {return_storage(&self.pool,returned.as_deref(),pool::Resource::Buffer(readback.buffer),readback.charge);}
     }
+    fn recycle_comparisons(&mut self) {
+        let returned=self.returning.as_ref().and_then(std::sync::Weak::upgrade);
+        if let Some(comparisons)=self.comparisons.take()
+            && let Some(returned)=returned
+            && let Some(charge)=comparisons.take_charge() {
+            returned.lock().unwrap().absorb(charge);
+        }
+    }
+    pub(super) fn recycle_window(&mut self,returning:&Mutex<crate::residency::Reservation>) {
+        if let Some(readback)=self.readback.take() {return_storage(&self.pool,Some(returning),pool::Resource::Buffer(readback.buffer),readback.charge);}
+        if let Some(comparisons)=self.comparisons.take() && let Some(charge)=comparisons.take_charge() {returning.lock().unwrap().absorb(charge);}
+    }
     pub(super) fn take_window(&mut self,returning:std::sync::Weak<Mutex<crate::residency::Reservation>>)->Self {
         Self {outputs:std::mem::take(&mut self.outputs),pool:self.pool.clone(),device:self.device.clone(),queue:self.queue.clone(),
-            readback:self.readback.take(),allocation:self.allocation.split(0).unwrap(),returning:Some(returning),owner:self.owner.clone()}
+            readback:self.readback.take(),comparisons:self.comparisons.take(),allocation:self.allocation.split(0).unwrap(),returning:Some(returning),owner:self.owner.clone()}
     }
     pub fn append(&mut self,mut other:Self) {
         if self.readback.as_ref().map_or(0,|readback|readback.buffer.size())<other.readback.as_ref().map_or(0,|readback|readback.buffer.size()) {
@@ -165,21 +178,24 @@ impl NativeCapture {
                 .finish_recycling(drop)?;
             self.recycle(count);
         }
-        self.recycle_readback();Ok(())
+        self.recycle_readback();self.recycle_comparisons();Ok(())
     }
 }
 impl Drop for NativeCapture {
     fn drop(&mut self) {
         self.fail(&"Native raster backing was abandoned".into());
-        let outputs=std::mem::take(&mut self.outputs);let readback=self.readback.take();
-        if outputs.is_empty() && readback.is_none() {return;}
+        let outputs=std::mem::take(&mut self.outputs);let readback=self.readback.take();let comparisons=self.comparisons.take();
+        if outputs.is_empty() && readback.is_none() && comparisons.is_none() {return;}
         let allocation=(self.allocation.split(self.allocation.bytes()),self.owner.clone());
         #[cfg(not(target_arch="wasm32"))]
-        {let retired=self.device.retirement((outputs,readback,allocation));
+        {let retired=self.device.retirement((outputs,readback,comparisons,allocation));
         self.device.on_queue_done(&self.queue,move||retired.complete());}
         #[cfg(target_arch="wasm32")]
         {
-            let charges=outputs.into_iter().map(|output|output.charge).chain(readback.map(|readback|readback.charge)).collect::<Vec<_>>();
+            let charges=outputs.into_iter().map(|output|output.charge)
+                .chain(readback.map(|readback|readback.charge))
+                .chain(comparisons.and_then(|comparisons|comparisons.take_charge()))
+                .collect::<Vec<_>>();
             self.device.on_queue_done(&self.queue,move||drop((charges,allocation)));
         }
     }
@@ -219,7 +235,7 @@ impl NativeCapture {
             capture.submitted_device(&self.device).finish_browser_recycling(worker,drop).await?;
             self.recycle(count);
         }
-        self.recycle_readback();Ok(())
+        self.recycle_readback();self.recycle_comparisons();Ok(())
     }
 }
 
@@ -299,7 +315,7 @@ mod tests {
         let transfer=2*256*1024;
         first.recycle_readback();first.prepare_readback(transfer);
         let mut second=NativeCapture {outputs:first.outputs.split_off(6),pool:first.pool.clone(),device:first.device.clone(),queue:first.queue.clone(),
-            readback:None,allocation:first.allocation.split(0).unwrap(),returning:None,owner:first.owner.clone()};
+            readback:None,comparisons:None,allocation:first.allocation.split(0).unwrap(),returning:None,owner:first.owner.clone()};
         second.prepare_readback(transfer);
         let tiles:Vec<_>=first.outputs.iter().chain(&second.outputs).map(|output|output.tile.clone()).collect();
         r.prepare_source_backing().unwrap();
@@ -513,7 +529,7 @@ mod tests {
                     let (tile,name)=RasterTile::pending_from_live(descriptor,before.into());
                     assert_eq!(tile.content_version().resolved(),None);
                     let mut allocation=r.admit_raster_working(CanonicalComparisons::bytes(1).unwrap(),crate::frame_demand::Allowance::Fresh).unwrap();
-                    let comparison=CanonicalComparisons::reserved(&mut r,1,&mut allocation).unwrap();
+                    let comparison=CanonicalComparisons::reserved(&r,1,&mut allocation).unwrap();
                     let result=comparison.result(0,name);
                     let transfer=r.prepare_native_transfer(color.space).unwrap();
                     let mut commands=r.device.create_command_encoder(&Default::default());
@@ -562,7 +578,7 @@ mod tests {
         let mut r=WgpuRasterizer::new_native_headless(color).unwrap();
         let descriptor=RasterPlane::Mask.descriptor(color);
         let mut allocation=r.admit_raster_working(CanonicalComparisons::bytes(2).unwrap(),crate::frame_demand::Allowance::Fresh).unwrap();
-        let comparisons=CanonicalComparisons::reserved(&mut r,2,&mut allocation).unwrap();
+        let comparisons=CanonicalComparisons::reserved(&r,2,&mut allocation).unwrap();
         let tiles=[0,1].map(|index| {
             let (tile,name)=RasterTile::pending_from_live(descriptor,layer_core::raster::ContentName::fresh().into());
             (tile,comparisons.result(index,name))

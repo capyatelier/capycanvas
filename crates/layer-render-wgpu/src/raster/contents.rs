@@ -16,6 +16,7 @@ pub(crate) struct Contents {
     selected: Arc<RasterData>,
     fork: Option<Fork>,
     edits: BTreeMap<[u32; 2], Edit>,
+    capturing: Option<std::sync::Weak<BTreeSet<[u32; 2]>>>,
     selection: Arc<()>,
     defaults: [ContentVersion; 3],
     generation: [u64; 2],
@@ -326,12 +327,14 @@ pub(crate) fn declared_coverage_versions(source:&layer_core::authored::CoverageS
 
 impl Contents {
     pub fn new(selected: Arc<RasterData>) -> Self {
-        Self { selected, fork: None, edits: BTreeMap::new(), selection: Arc::new(()), defaults: std::array::from_fn(|plane| ContentVersion::derive(plane as u128, &[])), generation: [0; 2] }
+        Self { selected, fork: None, edits: BTreeMap::new(), capturing: None, selection: Arc::new(()), defaults: std::array::from_fn(|plane| ContentVersion::derive(plane as u128, &[])), generation: [0; 2] }
     }
     pub fn data(&self) -> &Arc<RasterData> { &self.selected }
     pub fn generation(&self) -> [u64; 2] { self.generation }
     pub fn select(&mut self, selected: Arc<RasterData>) { self.published(selected); self.selection = Arc::new(()); }
-    pub fn published(&mut self, selected: Arc<RasterData>) { self.selected = selected; self.fork = None; self.edits.clear(); self.generation[0] += 1; }
+    pub fn published(&mut self, selected: Arc<RasterData>) { self.selected = selected; self.fork = None; self.edits.clear(); self.capturing = None; self.generation[0] += 1; }
+    pub fn pin_capture(&mut self, coordinates: std::sync::Weak<BTreeSet<[u32; 2]>>) { self.capturing = Some(coordinates); }
+    pub fn capturing(&self) -> Option<Arc<BTreeSet<[u32; 2]>>> { self.capturing.as_ref().and_then(std::sync::Weak::upgrade) }
     pub fn versions(&self) -> Versions { Versions { pages: self.pages(), defaults: self.defaults.clone() } }
 
     pub fn configure(&mut self, scene: SceneView<'_>, target: SourceTarget) {

@@ -24,10 +24,12 @@ impl WgpuRasterizer {
         if self.transform_preview.is_some() || self.transforms.as_ref().is_some_and(|transform| transform.has_preview()) { return 0; }
         self.paint_layers.iter().map(|layer| {
             let contents = self.raster.as_ref().and_then(|raster| raster.targets.get(&layer.id)).map(|target| &target.contents);
+            let capturing = contents.and_then(contents::Contents::capturing);
             let held = |coordinate: [u32; 2]| self.wet.owns(layer.id, coordinate)
                 || self.raster_dependency(layer.id, coordinate);
             layer.pages.iter().filter(|page| page.stroke_start.is_none() && !held(page.coordinate)).map(|page| {
                 let color = !contents.is_some_and(|contents| contents.modified(page.coordinate))
+                    && !capturing.as_ref().is_some_and(|set| set.contains(&page.coordinate))
                     && self.restorable_color(native.backing.get(&layer.id), layer.id, contents, page.coordinate);
                 page.secondary.as_ref().map_or(0, |surface|surface.storage_bytes()) + if color { page.primary.storage_bytes() } else { 0 }
             }).sum::<u64>()
@@ -229,12 +231,16 @@ impl WgpuRasterizer {
         for layer in &self.paint_layers {
             let data = native.backing.get(&layer.id);
             let contents = self.raster.as_ref().and_then(|r| r.targets.get(&layer.id)).map(|target| &target.contents);
+            let capturing = contents.and_then(contents::Contents::capturing);
             let held = |coordinate: [u32; 2]| destinations.contains(&(layer.id, coordinate)) || self.wet.owns(layer.id, coordinate)
                 || self.raster_dependency(layer.id, coordinate);
             for page in &layer.pages {
                 if page.stroke_start.is_some() || held(page.coordinate) { continue; }
                 if let Some(spare) = &page.secondary { offer((layer.id, page.coordinate, Offered::Spare), spare.storage_bytes(), 0); }
-                if self.restorable_color(data, layer.id, contents, page.coordinate) && !contents.is_some_and(|contents| contents.modified(page.coordinate)) {
+                if self.restorable_color(data, layer.id, contents, page.coordinate)
+                    && !contents.is_some_and(|contents| contents.modified(page.coordinate))
+                    && !capturing.as_ref().is_some_and(|set| set.contains(&page.coordinate))
+                {
                     let bytes = page.primary.storage_bytes();
                     offer((layer.id, page.coordinate, Offered::Color), bytes, crate::residency::rebuild_value(bytes, bytes));
                 }
