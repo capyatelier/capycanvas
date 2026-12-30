@@ -6010,6 +6010,22 @@ fn undo_and_the_reset_arrow_bring_a_brush_back_from_the_procreate_style() {
 }
 
 #[test]
+fn a_choice_only_the_procreate_style_has_goes_with_it() {
+    use crate::BrushSettingsAction as A;
+    use layer_core::{BrushAccumulation::Capped, GrainBlendMode::{Divide, LinearBurn}};
+    let leave = [A::SetStampStyle { procreate: false }].into_iter().chain(BrushType::ALL.into_iter().filter(|to| *to != BrushType::Stamp).map(|brush_type| A::SetType { brush_type }));
+    for back in leave {
+        for (id, value) in [("grain_mode", LinearBurn as u8), ("grain_mode", Divide as u8), ("overlap", Capped as u8)] {
+            let mut s = open_brush_settings(DefaultBrushPreset::Charcoal);
+            s.dispatch(UiAction::BrushSettings { action: A::SetStampStyle { procreate: true } }).unwrap();
+            s.dispatch(UiAction::SetToolSetting { id: id.into(), value: f32::from(value) }).unwrap();
+            s.dispatch(UiAction::BrushSettings { action: back.clone() }).unwrap_or_else(|error| panic!("{back:?} {id} {value}: {error}"));
+            assert!(!s.tools.overrides.get(&s.state.brush.preset).is_some_and(|values| values.contains_key(id)), "{back:?} {id} {value}");
+        }
+    }
+}
+
+#[test]
 fn the_notice_of_a_new_style_names_the_pen_responses_that_go() {
     let mut s = open_brush_settings(DefaultBrushPreset::Sketcher);
     s.dispatch(UiAction::BrushSettings { action: crate::BrushSettingsAction::SetStampStyle { procreate: true } }).unwrap();

@@ -1489,7 +1489,9 @@ impl ToolMemory {
     }
     fn prune_for_type(&mut self, id: u32, target: &BrushSnapshot) {
         if let Some(values) = self.overrides.get_mut(&id) {
-            values.retain(|key, _| crate::tool_settings::supports(target, key) || crate::tool_settings::supports_stored(target, key));
+            let procreate = layer_core::recipe::is_procreate(target);
+            values.retain(|key, value| words::offered_in(procreate, key, *value as u8)
+                && (crate::tool_settings::supports(target, key) || crate::tool_settings::supports_stored(target, key)));
             for (key, value) in values.iter_mut() { *value = crate::tool_settings::within(target, key, *value); }
             if values.is_empty() {
                 self.overrides.remove(&id);
@@ -1528,7 +1530,7 @@ impl ToolMemory {
         let (own, before) = (self.typed(id)?, self.brush(id)?);
         let values = self.overrides.entry(id).or_default();
         let [from, to] = [words::style_chosen(values, &own), style].map(|style| style.unwrap_or(layer_core::recipe::is_procreate(&own)));
-        values.retain(|key, _| !words::is_style(key) && (from == to || words::stays_in(to, key)));
+        values.retain(|key, value| !words::is_style(key) && (from == to || words::stays_in(to, key) && words::offered_in(to, key, *value as u8)));
         if let Some(style) = style.filter(|style| *style != words::is_procreate_style(&own)) { values.extend(words::style_values(style)); }
         crate::tool_settings::carry_edges(values, style.unwrap_or_else(|| crate::tool_settings::value(&own, crate::tool_settings::INPUT_FILTER) == Some(1.0)));
         if values.is_empty() { self.overrides.remove(&id); }

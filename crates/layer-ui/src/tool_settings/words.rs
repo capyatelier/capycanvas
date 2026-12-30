@@ -150,6 +150,14 @@ pub(crate) fn rule_in_both(rule: &BrushMapping) -> Option<BrushMapping> {
     (same_amount(rule.target, rule.sensor) && rule.combine == combine && whole).then(|| BrushMapping { curve: BrushCurve::LINEAR, rule: None, ..rule.clone() })
 }
 
+pub(crate) fn offered_in(procreate: bool, id: &str, value: u8) -> bool {
+    procreate || match super::own_setting(id).unwrap_or(id) {
+        "grain_mode" => ![GrainBlendMode::LinearBurn as u8, GrainBlendMode::Divide as u8].contains(&value),
+        "overlap" => value != BrushAccumulation::Capped as u8,
+        _ => true,
+    }
+}
+
 pub(crate) fn stays_in(procreate: bool, id: &str) -> bool {
     if let Some(entry) = dynamic(id) { return RULED_IN_BOTH.contains(&entry.target) || entry.place == 0 && same_amount(entry.target, entry.sensor); }
     let own = SECOND_TIP_SETTINGS.iter().find(|(second, _)| *second == id).map_or(id, |(_, own)| own);

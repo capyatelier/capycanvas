@@ -730,13 +730,8 @@ impl ChoiceSetting {
         if self.id == "angle_follow" && !offers_stroke_start(brush) {
             options.retain(|(value, _)| *value != STROKE_START);
         }
-        if !layer_core::recipe::is_procreate(brush) {
-            options.retain(|&(value, _)| match self.id {
-                "grain_mode" => ![GrainBlendMode::LinearBurn as u8, GrainBlendMode::Divide as u8].contains(&value),
-                "overlap" => value != BrushAccumulation::Capped as u8,
-                _ => true,
-            });
-        }
+        let procreate = layer_core::recipe::is_procreate(brush);
+        options.retain(|&(value, _)| words::offered_in(procreate, self.id, value));
         if !brush.supports_native_stamp_grain() {
             if self.id == "grain_placement" {
                 options.retain(|(value, _)| *value != GrainPlacement::FollowsStroke as u8);
