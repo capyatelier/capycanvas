@@ -155,9 +155,9 @@ impl PanelModule for ToolSetPanel {
             PanelEvent::Pointer { event, part, hit_rect, ctx } => {
                 if event.phase == PointerPhase::Down {
                     if self.press.is_some() { return Update::consumed(); }
-                    if let Some(PanelPart::ToolChoice { key, action, grab, source }) = part &&
+                    if let Some(PanelPart::ToolChoice { key, grab, source, .. }) = part &&
                         let Some((_, bounds)) = ctx.hits.hit_path(event.pos, ctx.scroll_offsets).find(|(r, _)| r.owner == *source) {
-                        let (kind, label) = choice_drag_info(self.panel, ctx.snapshot, action, *grab);
+                        let (kind, label) = choice_drag_info(self.panel, ctx.snapshot, *grab);
                         ctx.bubbles.press_pull(*grab, event, bounds);
                         self.press = Some(Box::new(ChoicePress {
                             grab: *grab, reorder: ctk::ReorderDrag::pickup(kind, event, hit_rect), choice_key: *key,
@@ -302,14 +302,18 @@ impl PanelModule for ToolSetPanel {
     }
 }
 
-fn choice_drag_info(panel: Panel, snapshot: Option<&UiSnapshot>, action: &UiAction, grab: BubbleGrab) -> (ChoiceDragKind, String) {
+fn set_choice(view: &layer_ui::ToolSetView, grab: BubbleGrab) -> Option<(usize, &layer_ui::ToolSetItem)> {
+    view.groups.iter().enumerate().find(|(_, group)| BubbleGrab::for_choice(&group.action) == Some(grab))
+}
+
+fn choice_drag_info(panel: Panel, snapshot: Option<&UiSnapshot>, grab: BubbleGrab) -> (ChoiceDragKind, String) {
     let Some(snap) = snapshot else { return (ChoiceDragKind::Other, String::new()) };
     let view = ToolSetPanel::view(panel, snap);
     if let BubbleGrab::Variant { variant: ToolVariant::BrushPreset { id } } = grab {
         let label = view.subtools.iter().find(|i| i.preview == Some(id)).map_or_else(String::new, |i| i.label.to_string());
         return (ChoiceDragKind::Brush(id), label);
     }
-    if let Some((index, group)) = view.groups.iter().enumerate().find(|(_, g)| g.action == *action)
+    if let Some((index, group)) = set_choice(view, grab)
         && let Some(key) = group.set_key()
     {
         return (ChoiceDragKind::Set { key, index }, group.label.to_string());
@@ -324,14 +328,14 @@ fn choice_at(ctx: &PanelEventCtx<'_>, pos: [f32; 2]) -> Option<(PanelPart, Rect)
 }
 
 fn choice_menu_spec(panel: Panel, snapshot: &UiSnapshot, part: &PanelPart) -> Option<(u64, layer_ui::ContextMenu)> {
-    let PanelPart::ToolChoice { action, grab, .. } = part else { return None };
+    let PanelPart::ToolChoice { grab, .. } = part else { return None };
     let view = ToolSetPanel::view(panel, snapshot);
     if let BubbleGrab::Variant { variant: ToolVariant::BrushPreset { id } } = *grab {
         view.edit.as_ref()?;
         let menu = view.subtools.iter().find(|item| item.preview == Some(id))?.brush_menu(&snapshot.settings.localization)?;
         return Some((ctk::hash_key(("brush-row", id)), menu));
     }
-    let set = view.groups.iter().find(|g| g.action == *action).and_then(|g| g.set_key())?;
+    let set = set_choice(view, *grab)?.1.set_key()?;
     let menu = snapshot.brush_set_menu(set)?;
     Some((ctk::hash_key(("brush-set", set)), menu))
 }

@@ -20665,6 +20665,35 @@ fn dragging_a_set_onto_a_tool_button_shows_it_under_that_tool() {
 }
 
 #[test]
+fn an_own_sets_chip_opens_the_sets_menu_under_every_brush_tool() {
+    use layer_core::DefaultBrushPreset as Preset;
+    use layer_ui::{BrushLibraryAction, BrushSettingsAction, ResolvedLibrary, Tool};
+    let viewport = [1440.0, 900.0];
+    for (command, tool, preset) in [(CommandId::Brush, Tool::Brush, Preset::Bright), (CommandId::Blend, Tool::Blend, Preset::Smudge)] {
+        let mut session = test_session_with_preset(Platform::Gtk, [1440, 900], WorkspacePreset::Illustrator);
+        session.dispatch(UiAction::Invoke { command }).unwrap();
+        session.dispatch(UiAction::BrushLibrary { action: BrushLibraryAction::NewSet { tool } }).unwrap();
+        let set = *ResolvedLibrary::of(&session.editing_state().tools).all_sets().iter().find(|set| set.is_own()).unwrap();
+        session.dispatch(UiAction::BrushLibrary { action: BrushLibraryAction::CopyBrushes { ids: [preset as u32].into(), destination: set, index: None } }).unwrap();
+        session.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::Close }).unwrap();
+        let mut host = WorkspaceHost::with_platform(Platform::Gtk);
+        host.update_snapshot(apply_host_measurements(&mut session, viewport, 1.0, 1), 1);
+        host.build_scene(viewport, 1.0, Some(true), 1);
+        let snap = apply_host_measurements(&mut session, viewport, 1.0, 2);
+        host.update_snapshot(snap.clone(), 2);
+        host.build_scene(viewport, 1.0, Some(true), 2);
+        let grab = layer_ui::BubbleGrab::Variant { variant: layer_ui::ToolVariant::BrushSet { set } };
+        let layout = host.latest_layout();
+        let chip = layout.hits.iter()
+            .find_map(|(rect, hit)| layout.parts.with_panel(*hit, |_, part| matches!(part, PanelPart::ToolChoice { grab: chip, .. } if *chip == grab)).unwrap_or(false).then_some(*rect))
+            .expect("set chip");
+        assert!(host.secondary_click([chip.x + chip.width * 0.5, chip.y + chip.height * 0.5], 3).popup_changed, "{tool:?}");
+        let popup = host.active_menu_popup().expect("a menu");
+        assert!(popup.items.iter().map(|item| &item.action).eq(snap.brush_set_menu(set).unwrap().sections.iter().flatten().map(|item| &item.action)), "{tool:?}");
+    }
+}
+
+#[test]
 fn brush_library_touch_swipe_and_hold_menu_then_drag() {
     use crate::brush_library::LibraryItem;
     use crate::brush_settings::BrushItem as B;
