@@ -889,6 +889,14 @@ impl Story {
         &self.chars[self.run_style(at).unwrap_or_else(|| self.para_rows[para_of(&self.text, at)].1) as usize]
     }
 
+    pub fn char_styles_in(&self, start: usize, end: usize) -> impl Iterator<Item = &CharStyle> {
+        let mut next = 0;
+        self.runs.iter().map(move |&(len, style)| { next += len as usize; (next - len as usize, next, style) })
+            .skip_while(move |&(_, run_end, _)| run_end <= start)
+            .take_while(move |&(run_start, ..)| run_start < end)
+            .map(|(_, _, style)| &self.chars[style as usize])
+    }
+
     pub fn reading_pair_size_px(&self, span_style: Option<u64>, layout: ReadingLayout, base_start: usize) -> f64 {
         if let Some(ci) = span_style {
             self.chars.get(ci as usize).and_then(|c| c.size).unwrap_or(16.0)

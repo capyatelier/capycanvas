@@ -1407,8 +1407,8 @@ fn edit_map_split_row_and_multi_region_hit_test_carets_selection_and_arrows() {
             right_f.baseline_origin[0] + 0.5 * (right_f.inline_start + right_f.inline_end),
             right_f.baseline_origin[1],
         ];
-        let hit_l = map.hit_test(left_mid);
-        let hit_r = map.hit_test(right_mid);
+        let hit_l = map.hit_test(Some(&prop.result), left_mid);
+        let hit_r = map.hit_test(Some(&prop.result), right_mid);
         assert!(hit_l.inside && hit_l.row == split_row, "{label}: left hit {hit_l:?}");
         assert!(hit_r.inside && hit_r.row == split_row, "{label}: right hit {hit_r:?}");
         assert!(
@@ -1428,7 +1428,7 @@ fn edit_map_split_row_and_multi_region_hit_test_carets_selection_and_arrows() {
             r1_last.baseline_origin[0] + 0.5 * (r1_last.inline_start + r1_last.inline_end),
             r1_last.baseline_origin[1] + r1_last.descent + 12.0,
         ];
-        let hit_r1 = map.hit_test(below_r1);
+        let hit_r1 = map.hit_test(Some(&prop.result), below_r1);
         assert!(
             hit_r1.pos.offset >= r1_first.source_range.start,
             "{label}: click below region 1 must hit region 1, got {hit_r1:?}"

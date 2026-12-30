@@ -3,7 +3,7 @@ use super::{filter_trial::ScenePreviewOwner, text_convert::{PathsJob, PathsReply
 use layer_core::{Edit, Point, Revision, authored::{Affine64, Image, text::{CharStyle, Frame, FrameKind, BoxSizing, ParagraphStyle, ResultMode, Story, TextRange, TextResult, TextState, WritingMode}, text_edits::StoryClip, vector::{Cap, ItemId, Join, Record, TextPlane, VectorObject, origin_shift}}};
 use layer_render::CursorSegment;
 use crate::{font_files::LibraryFonts, font_replacements::replaced_fonts, fonts::{FontGroup, FontPick, FontShelf, FontWords}};
-use layer_text::{AutoBlockAdjustment, Candidates, CaretPos, ComposeInput, Composer, EditMap, FaceKey, FontSource, Load, Outcome, Proposal, ProposalMedia, Query, SelectionRange, Work};
+use layer_text::{AutoBlockAdjustment, Candidates, CaretPos, ComposeInput, Composer, EditMap, FaceKey, FontSource, HitResult, Load, Outcome, Proposal, ProposalMedia, Query, SelectionRange, Work};
 use std::{collections::{BTreeSet, VecDeque}, sync::{Arc, Mutex, OnceLock}, time::Duration};
 use web_time::Instant;
 
@@ -158,6 +158,7 @@ impl Laid {
         Some(self.letters.get_or_init(|| LetterGeometry::new(&self.words.story, result)))
     }
     fn waits(&self) -> bool { self.result.as_ref().is_some_and(|result| result.waits()) }
+    fn hit_test(&self, spot: [f64; 2]) -> HitResult { self.map.hit_test(self.result.as_deref(), spot) }
     fn same_text(&self, other: &Self) -> bool {
         self.words.story == other.words.story && self.frame == other.frame && self.links == other.links && self.placement == other.placement
     }
@@ -1027,7 +1028,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             TextAction::Reach { reach, .. } => {
                 visit.finish_open_word(false);
                 let Some(spot) = reached else { return Ok(()) };
-                let pos = map.hit_test(spot).pos;
+                let pos = visit.shown.as_ref().map_or(CaretPos::downstream(0), |shown| shown.laid.hit_test(spot).pos);
                 let range = match reach {
                     TextReach::Word => Some(map.word_range_at(pos.offset)),
                     TextReach::Paragraph => Some(map.paragraph_range_at(pos.offset)),

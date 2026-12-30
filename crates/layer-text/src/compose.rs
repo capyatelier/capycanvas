@@ -12,8 +12,10 @@ use crate::display::ResolvedOrientation;
 use crate::fonts::{FontSession, InstantiatedFace, PreflightOutcome};
 use crate::metrics::face_line_metrics;
 use crate::outlines::OutlineCache;
+use crate::paint::paints_differ;
 use crate::place::{AsmSink, assemble_proposal};
 use crate::result_wire::encode_style_bytes;
+use crate::treat::cell_size;
 use crate::shape::{ShapeOutcome, ShapedParagraph, UnitKind, shape_paragraph};
 use layer_core::authored::text::{
     CharStyle, FitMode, FontDescriptor, FrameFit, LineBreaks, Span, SpanBody, Story, Tag4,
@@ -223,10 +225,7 @@ fn rescale_cached_paragraph(
         shaped.insertion_face_size = ins_st.stand_in.as_deref().map_or(ins_base, |si| ins_base * si.size_ratio);
         for u in &mut shaped.units {
             if let UnitKind::Combined(comb) = &mut u.kind {
-                let mut em = shaped.display[u.display_range.0..u.display_range.1]
-                    .iter()
-                    .fold(0.0f64, |m, dc| m.max(story.chars[dc.char_style].size.unwrap_or(16.0) * shrink));
-                if em <= 0.0 { em = story.chars[u.first_char_style].size.unwrap_or(16.0) * shrink; }
+                let em = cell_size(story, u.story_start, u.story_end) * shrink;
                 for su in &mut comb.sub_units {
                     let st = &story.chars[su.first_char_style];
                     (su.base_size, su.face_size) = scale_size(st.size.unwrap_or(16.0) * shrink, su.base_size, su.face_size, st);
@@ -416,10 +415,14 @@ impl ComposerState {
         hash_char_with_fonts(&mut h, &mut ah, &mut sh, story, insertion_style, keys, shrink, &mut seen_sizes);
 
         let first_run = runs.partition_point(|&(_, end, _)| end <= p_start);
+        let mut before = None;
         for &(rs, re, ci) in &runs[first_run..] {
             if rs >= p_end {
                 break;
             }
+            let style = story.chars.get(ci);
+            h.update([u8::from(before.zip(style).is_some_and(|(a, b)| paints_differ(a, b)))]);
+            before = style;
             h.update(((rs.max(p_start) - p_start) as u64).to_le_bytes());
             h.update(((re.min(p_end) - p_start) as u64).to_le_bytes());
             hash_char_with_fonts(&mut h, &mut ah, &mut sh, story, ci, keys, shrink, &mut seen_sizes);

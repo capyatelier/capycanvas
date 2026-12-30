@@ -664,7 +664,7 @@ impl<R: CanvasRenderer> UiSession<R> {
 
     pub(super) fn tap_during_reading(&mut self, point: [f64; 2], reach: f64) -> Result<(), String> {
         let same_hit = self.typing.visit.as_ref().and_then(|v| {
-            let hit = v.map()?.hit_test(self.typed_spot(point)?);
+            let hit = v.shown.as_ref()?.laid.hit_test(self.typed_spot(point)?);
             hit.inside.then_some(hit.pos)
         });
         let other_hit = same_hit.is_none().then(|| {

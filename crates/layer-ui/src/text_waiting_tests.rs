@@ -476,7 +476,7 @@ fn finished_blank_source_pixels_results_are_kept_until_edited() {
     let edited = after.iter().find(|t| t.0 == stamped_layer).unwrap();
     let untouched = after.iter().find(|t| t.0 == sil_layer).unwrap();
     assert_eq!(edited.3.mode(), ResultMode::Native);
-    assert_eq!(edited.3.stamp().composer.as_ref(), "capy-text/1");
+    assert_eq!(edited.3.stamp().composer.as_ref(), "capy-text/2");
     assert!(!edited.3.playback.ink.is_empty());
     assert_eq!(untouched.3.mode(), ResultMode::SourcePixels);
     assert!(untouched.3.playback.ink.is_empty() && untouched.3.playback.silhouette.len() == 1);

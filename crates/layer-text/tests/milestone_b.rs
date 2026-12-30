@@ -691,8 +691,8 @@ fn path_text_reversed_rtl_circle_and_item_gradient() {
             let up = [y / x.hypot(y), -x / x.hypot(y)];
             let inside = |along: f64, high: f64| [0, 1].map(|i| letter.origin[i] + letter.advance[i] * along + up[i] * high);
             for high in [2.0, 12.0] {
-                assert_eq!(map.hit_test(inside(0.2, high)).pos.offset, at as u64, "{at} {high}");
-                assert!(map.hit_test(inside(0.2, high)).inside);
+                assert_eq!(map.hit_test(Some(&orbit_prop.result), inside(0.2, high)).pos.offset, at as u64, "{at} {high}");
+                assert!(map.hit_test(Some(&orbit_prop.result), inside(0.2, high)).inside);
             }
             let caret = map.caret_at(CaretPos::downstream(at as u64)).ascent_vec;
             assert!((caret[0] * up[1] - caret[1] * up[0]).abs() < 1e-6 && caret[0] * up[0] + caret[1] * up[1] > 10.0);
@@ -1174,7 +1174,7 @@ fn equal_range_treatment_edit_keeps_letter_origin_at_one_px() {
             panic!("expected Ready");
         };
         roundtrip_through_layer_core(story, &Frame::point(), &prop.result);
-        assert_eq!(prop.result.stamp().composer.as_ref(), "capy-text/1");
+        assert_eq!(prop.result.stamp().composer.as_ref(), "capy-text/2");
         prop.result.playback.instances[0].transform.0[4]
     };
     let x_before = origin_x(&base, &mut composer, &mut work);

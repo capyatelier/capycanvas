@@ -399,7 +399,7 @@ fn plain_latin_point_box_wrap_align_empty_and_core_roundtrip() {
 
     let fontless = EditMap::from_result_for_frame(&wrapped, &wrap_frame, &decoded);
     let mid_caret = fontless.caret_at(CaretPos::downstream(10));
-    let hit = fontless.hit_test(mid_caret.origin);
+    let hit = fontless.hit_test(Some(&decoded), mid_caret.origin);
     assert_eq!(hit.pos.offset, 10);
     let quads = prop.edit_map.selection_shapes(4, 25);
     assert!(!quads.is_empty());
@@ -845,7 +845,7 @@ fn never_crashes_or_hangs_on_arbitrary_pasted_text() {
                     panic!("unexpected non-ready outcome on sample {sample:?}: {out:?}");
                 };
                 let _ = prop.edit_map.caret_at(CaretPos::downstream(0));
-                let _ = prop.edit_map.hit_test([5.0, 5.0]);
+                let _ = prop.edit_map.hit_test(Some(&prop.result), [5.0, 5.0]);
                 let _ = prop.edit_map.selection_shapes(0, sample.len() as u64);
                 roundtrip_through_layer_core(&s_arc, frame, &prop.result);
             }

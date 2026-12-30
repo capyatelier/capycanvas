@@ -17,7 +17,7 @@ use crate::fonts::{
     is_empty_allowed_codepoint, is_nerd_font_icon_pua, resolve_effective_style,
 };
 use crate::symbol_encoding::SymbolEncoding;
-use crate::treat::span_requires_ligature_split;
+use crate::treat::{cell_size, paragraph_seams};
 use harfrust::{
     Buffer, BufferFlags, ClusterLevel, Direction, Feature, Font, Script, ShapeOptions, ShaperFont,
     Tag,
@@ -469,89 +469,250 @@ fn shape_slice(
     out
 }
 
+const OPT_LIG_TAGS: [[u8; 4]; 4] = [*b"liga", *b"clig", *b"dlig", *b"hlig"];
+
+fn cluster_starts_of(shaped: &[(u32, ShapedGlyph)], run_start: usize, run_end: usize) -> Vec<usize> {
+    let mut seen = vec![false; run_end - run_start];
+    for &(cluster, _) in shaped {
+        let c_idx = (cluster as usize).clamp(run_start, run_end - 1);
+        seen[c_idx - run_start] = true;
+    }
+    let mut starts = Vec::new();
+    starts.push(run_start);
+    for (rel, &on) in seen.iter().enumerate().skip(1) {
+        if on {
+            starts.push(run_start + rel);
+        }
+    }
+    starts.push(run_end);
+    starts
+}
+
+fn crossing_clusters(starts: &[usize], seams: &[usize]) -> Vec<(usize, usize)> {
+    let mut out = Vec::new();
+    let mut si = 0usize;
+    for win in starts.windows(2) {
+        let (cs, ce) = (win[0], win[1]);
+        while si < seams.len() && seams[si] <= cs {
+            si += 1;
+        }
+        if si < seams.len() && seams[si] < ce {
+            out.push((cs, ce));
+        }
+    }
+    out
+}
+
 #[allow(clippy::too_many_arguments)]
-pub fn probe_required_seam(
+fn shape_run_local_ligatures(
     font: &Font,
     display: &[DisplayChar],
-    start: usize,
-    seam: usize,
-    end: usize,
+    joining_edges: &[(bool, bool)],
+    para_seams: &[bool],
+    run_start: usize,
+    run_end: usize,
     direction: Direction,
     script_tag: Tag4,
     language: &str,
-) -> bool {
-    if seam <= start || seam >= end {
-        return false;
-    }
-    let opt_off = [
-        Feature::new(Tag::new(b"liga"), 0, ..),
-        Feature::new(Tag::new(b"clig"), 0, ..),
-        Feature::new(Tag::new(b"dlig"), 0, ..),
-        Feature::new(Tag::new(b"hlig"), 0, ..),
-        Feature::new(Tag::new(b"calt"), 0, ..),
-        Feature::new(Tag::new(b"kern"), 0, ..),
-    ];
-    let whole = shape_slice(
+    features: &[Feature],
+    at_para_start: bool,
+    at_para_end: bool,
+) -> Vec<(u32, ShapedGlyph)> {
+    let mut shaped = shape_slice(
         font,
         display,
-        start,
-        end,
+        run_start,
+        run_end,
         direction,
         script_tag,
         language,
-        &opt_off,
-        false,
-        false,
+        features,
+        at_para_start,
+        at_para_end,
     );
-    let distinct_clusters: BTreeSet<u32> = whole.iter().map(|(c, _)| *c).collect();
-    if !distinct_clusters.contains(&(seam as u32)) {
-        return true;
+    if para_seams.is_empty() {
+        return shaped;
+    }
+    let seams: Vec<usize> = ((run_start + 1)..run_end)
+        .filter(|&d| para_seams[d])
+        .collect();
+    if seams.is_empty() {
+        return shaped;
+    }
+    let mut starts = cluster_starts_of(&shaped, run_start, run_end);
+    if crossing_clusters(&starts, &seams).is_empty() {
+        return shaped;
     }
 
-    let left = shape_slice(
-        font,
-        display,
-        start,
-        seam,
-        direction,
-        script_tag,
-        language,
-        &opt_off,
-        false,
-        false,
-    );
-    let right = shape_slice(
-        font,
-        display,
-        seam,
-        end,
-        direction,
-        script_tag,
-        language,
-        &opt_off,
-        false,
-        false,
-    );
-
-    let mut whole_gids: Vec<u32> = whole.iter().map(|(_, g)| g.gid).collect();
-    let mut split_gids: Vec<u32> = if direction == Direction::RightToLeft {
-        right
-            .iter()
-            .chain(left.iter())
-            .map(|(_, g)| g.gid)
-            .collect()
-    } else {
-        left.iter()
-            .chain(right.iter())
-            .map(|(_, g)| g.gid)
-            .collect()
-    };
-    if whole_gids != split_gids {
-        return true;
+    let mut opt_off: Vec<Feature> = features
+        .iter()
+        .copied()
+        .filter(|f| !OPT_LIG_TAGS.contains(&f.tag.into_bytes()))
+        .collect();
+    for tag in OPT_LIG_TAGS {
+        opt_off.push(Feature::new(Tag::new(&tag), 0, ..));
     }
-    whole_gids.clear();
-    split_gids.clear();
-    false
+    let opt_off_shaped = shape_slice(
+        font,
+        display,
+        run_start,
+        run_end,
+        direction,
+        script_tag,
+        language,
+        &opt_off,
+        at_para_start,
+        at_para_end,
+    );
+    let opt_off_starts = cluster_starts_of(&opt_off_shaped, run_start, run_end);
+    let optional_seams: Vec<usize> = seams
+        .into_iter()
+        .filter(|s| opt_off_starts.binary_search(s).is_ok())
+        .collect();
+    if optional_seams.is_empty() {
+        return shaped;
+    }
+
+    let len = run_end - run_start;
+    let mut is_opt_seam = vec![false; len + 1];
+    is_opt_seam[0] = true;
+    is_opt_seam[len] = true;
+    for &s in &optional_seams {
+        is_opt_seam[s - run_start] = true;
+    }
+    let mut masked = vec![false; len];
+
+    loop {
+        let crossings = crossing_clusters(&starts, &optional_seams);
+        if crossings.is_empty() {
+            return shaped;
+        }
+        let mut changed = false;
+        let mut si = 0usize;
+        for &(cs, ce) in &crossings {
+            while si < optional_seams.len() && optional_seams[si] <= cs {
+                si += 1;
+            }
+            let mut k = si;
+            while k < optional_seams.len() && optional_seams[k] < ce {
+                let seam = optional_seams[k];
+                let left_n = display[cs..seam].iter().filter(|d| d.is_grapheme_start).count().max(1);
+                let right_n = display[seam..ce].iter().filter(|d| d.is_grapheme_start).count().max(1);
+                let (ms, me) = if left_n <= right_n { (cs, seam) } else { (seam, ce) };
+                for m in &mut masked[(ms - run_start)..(me - run_start)] {
+                    if !*m {
+                        *m = true;
+                        changed = true;
+                    }
+                }
+                k += 1;
+            }
+        }
+        if !changed {
+            return shaped;
+        }
+
+        for r in 0..len {
+            if !masked[r]
+                && is_opt_seam[r]
+                && is_opt_seam[r + 1]
+                && (r == 0 || masked[r - 1])
+                && (r + 1 == len || masked[r + 1])
+                && display[run_start + r].is_grapheme_start
+                && (r + 1 == len || display[run_start + r + 1].is_grapheme_start)
+            {
+                masked[r] = true;
+            }
+        }
+        if masked.iter().all(|&m| m) {
+            return opt_off_shaped;
+        }
+
+        let mut ranges: Vec<(usize, usize)> = Vec::new();
+        let mut r = 0usize;
+        while r < len {
+            if !masked[r] {
+                r += 1;
+                continue;
+            }
+            let rs = r;
+            while r < len && masked[r] {
+                r += 1;
+            }
+            ranges.push((run_start + rs, run_start + r));
+        }
+
+        let unsafe_start = (ranges.len() > 128).then(|| {
+            let mut flags = vec![false; len];
+            for &(c, ref g) in &shaped {
+                if g.unsafe_to_break {
+                    flags[(c as usize).clamp(run_start, run_end - 1) - run_start] = true;
+                }
+            }
+            flags
+        });
+        let mut combined = Vec::with_capacity(shaped.len());
+        let (mut c_lo, mut ri) = (run_start, 0usize);
+        while c_lo < run_end {
+            let mut c_hi = if ri + 128 < ranges.len() { ranges[ri + 128].0 } else { run_end };
+            if let Some(ref u) = unsafe_start {
+                while c_hi < run_end
+                    && (u[c_hi - run_start]
+                        || joining_edges[c_hi].0
+                        || !display[c_hi].is_grapheme_start
+                        || starts.binary_search(&c_hi).is_err())
+                {
+                    c_hi += 1;
+                }
+            }
+            if c_hi <= c_lo {
+                c_hi = run_end;
+            }
+            while ri < ranges.len() && ranges[ri].1 <= c_lo {
+                ri += 1;
+            }
+            let mut local_feats = features.to_vec();
+            let mut rj = ri;
+            while rj < ranges.len() && ranges[rj].0 < c_hi {
+                let a = ranges[rj].0.max(c_lo);
+                let b = ranges[rj].1.min(c_hi);
+                if a < b {
+                    for tag in OPT_LIG_TAGS {
+                        local_feats.push(Feature {
+                            tag: Tag::new(&tag),
+                            value: 0,
+                            start: a as u32,
+                            end: b as u32,
+                        });
+                    }
+                }
+                rj += 1;
+            }
+            let part = shape_slice(
+                font,
+                display,
+                c_lo,
+                c_hi,
+                direction,
+                script_tag,
+                language,
+                &local_feats,
+                at_para_start && c_lo == run_start,
+                at_para_end && c_hi == run_end,
+            );
+            if direction == Direction::RightToLeft {
+                combined.splice(0..0, part);
+            } else {
+                combined.extend(part);
+            }
+            c_lo = c_hi;
+            while ri < ranges.len() && ranges[ri].1 <= c_lo {
+                ri += 1;
+            }
+        }
+        shaped = combined;
+        starts = cluster_starts_of(&shaped, run_start, run_end);
+    }
 }
 
 pub fn probe_tatweel_growth(
@@ -632,7 +793,7 @@ pub fn probe_tatweel_growth(
     (growth_px > 0.0).then_some((growth_px, new_glyphs))
 }
 
-fn find_replacement_at(story: &Story, start: usize) -> Option<(usize, usize, u64, &TreatmentReplacement)> {
+pub(crate) fn find_replacement_at(story: &Story, start: usize) -> Option<(usize, usize, u64, &TreatmentReplacement)> {
     for sp in story.spans.iter() {
         let SpanBody::Treatment(tr) = &sp.body else {
             continue;
@@ -1234,6 +1395,7 @@ pub fn shape_paragraph_inner(
             pair_seams.insert((sp.range.start + p.seam) as usize);
         }
     }
+    let para_seams = paragraph_seams(story, &display);
 
     let mut units: Vec<Unit> = Vec::new();
     let mut run_start = 0usize;
@@ -1247,13 +1409,7 @@ pub fn shape_paragraph_inner(
             while c_end < display.len() && display[c_end].story_end <= cr.story_end {
                 c_end += 1;
             }
-            let mut em_size = 0.0f64;
-            for eff in run_effs.iter().take(c_end).skip(run_start) {
-                em_size = em_size.max(eff.base_size);
-            }
-            if em_size <= 0.0 {
-                em_size = run_effs[run_start].base_size;
-            }
+            let em_size = cell_size(story, cr.story_start, cr.story_end) * shrink;
             let mut sub_units: Vec<CombinedSubUnit> = Vec::new();
             let mut sub_s = run_start;
             while sub_s < c_end {
@@ -1822,7 +1978,7 @@ pub fn shape_paragraph_inner(
         ));
         let style0 = &story.chars[dc0.char_style];
         let kerning = style0.kerning.unwrap_or(Kerning::Metrics);
-        let mut features = build_features_for_run(eff, kerning, rf.orientation, run_keys[run_start].use_smcp);
+        let features = build_features_for_run(eff, kerning, rf.orientation, run_keys[run_start].use_smcp);
         let direction = match rf.orientation {
             ResolvedOrientation::VerticalUpright => Direction::TopToBottom,
             ResolvedOrientation::Horizontal | ResolvedOrientation::VerticalSideways => {
@@ -1834,36 +1990,14 @@ pub fn shape_paragraph_inner(
             }
         };
 
-        let mut split_opt_lig = false;
-        for d_idx in (run_start + 1)..run_end {
-            let seam_b = display[d_idx].story_start;
-            if span_requires_ligature_split(&story.spans, seam_b)
-                && !probe_required_seam(
-                    &inst.instance,
-                    &display,
-                    run_start,
-                    d_idx,
-                    run_end,
-                    direction,
-                    dc0.script_tag,
-                    &eff.shaping_language,
-                )
-            {
-                split_opt_lig = true;
-                break;
-            }
-        }
-        if split_opt_lig {
-            features.push(Feature::new(Tag::new(b"liga"), 0, ..));
-            features.push(Feature::new(Tag::new(b"clig"), 0, ..));
-        }
-
         let at_para_start = run_start == 0 || display[run_start - 1].is_hard_break;
         let at_para_end = run_end == display.len() || display[run_end].is_hard_break;
 
-        let shaped = shape_slice(
+        let shaped = shape_run_local_ligatures(
             &inst.instance,
             &display,
+            &joining_edges,
+            &para_seams,
             run_start,
             run_end,
             direction,

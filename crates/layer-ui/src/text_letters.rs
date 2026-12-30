@@ -13,8 +13,8 @@ use layer_text::{
     analyze::story_grapheme_ranges,
     metrics::resolve_length,
     treat::{
-        CellBox, LocalBasis, letter_cells, letter_drawn, resolve_treatment_stack_transform,
-        treatment_frame_affine, union_frame_bounds,
+        CellBox, DrawnLetters, LocalBasis, treatment_frame_affine, union_frame_bounds,
+        uppermost_letter,
     },
 };
 use std::sync::Arc;
@@ -112,10 +112,6 @@ fn is_whole_treatment(sp: &Span) -> bool {
     matches!(&sp.body, SpanBody::Treatment(t) if t.unit != Some(TreatmentUnit::EachLetter))
 }
 
-fn first_logical_cell<'a>(cells: &[&'a CellBox]) -> Option<&'a CellBox> {
-    cells.iter().copied().min_by_key(|cell| cell.story_start)
-}
-
 fn is_identity_affine(m: Affine64, pivot: [f64; 2]) -> bool {
     let q = m.map(pivot);
     (m.0[0] - 1.0).abs() <= 1e-6 && m.0[1].abs() <= 1e-6 && m.0[2].abs() <= 1e-6
@@ -139,36 +135,35 @@ pub(super) struct EditableTextItem {
 pub(super) struct LetterUnit {
     pub(super) range: TextRange,
     pub(super) is_whitespace: bool,
-    pub(super) order: i64,
+    clusters: Vec<usize>,
     pub(super) treated_quads: Vec<[[f64; 2]; 4]>,
 }
 
 pub(super) struct LetterGeometry {
-    pub(super) all_cells: Vec<CellBox>,
+    drawn: DrawnLetters,
     pub(super) units: Vec<LetterUnit>,
     letter_starts: Vec<usize>,
 }
 
 impl LetterGeometry {
     pub(super) fn new(story: &Story, result: &TextResult) -> Self {
-        let all_cells: Vec<_> = letter_cells(story, result).into_iter().flatten().collect();
-        let mut letter_starts: Vec<usize> = all_cells.iter().map(|cell| cell.story_start).collect();
-        letter_starts.sort_unstable();
+        let drawn = DrawnLetters::read(story, result);
+        let letter_starts = drawn.first_bases().collect();
         let mut units: Vec<_> = atomic_story_ranges(story, Some(result)).into_iter().map(|(start, end)| LetterUnit {
             range: TextRange::new(start as u64, (end - start) as u64),
             is_whitespace: story.text[start..end].chars().all(char::is_whitespace),
-            order: 0,
+            clusters: Vec::new(),
             treated_quads: Vec::new(),
         }).collect();
-        for cell in &all_cells {
+        for cluster in 0..result.clusters.len() {
+            let Some((cell, drawn)) = drawn.cluster(cluster) else { continue };
             let at = units.partition_point(|unit| end_of(unit.range) <= cell.story_start as u64);
             let Some(unit) = units.get_mut(at) else { continue };
-            let (drawn, order) = letter_drawn(story, cell, &all_cells);
-            unit.order = order;
+            unit.clusters.push(cluster);
             unit.treated_quads.push(cell.corners_frame().map(|p| drawn.map(p)));
         }
         units.retain(|unit| !unit.treated_quads.is_empty());
-        Self { all_cells, units, letter_starts }
+        Self { drawn, units, letter_starts }
     }
 
     fn units_in(&self, range: TextRange) -> Vec<&LetterUnit> {
@@ -176,8 +171,11 @@ impl LetterGeometry {
     }
 
     fn cells_in(&self, range: TextRange) -> Vec<&CellBox> {
-        let (start, end) = (range.start as usize, end_of(range) as usize);
-        self.all_cells.iter().filter(|cell| cell.story_start >= start && cell.story_start < end).collect()
+        self.drawn.targets(range).map(|(cell, _)| cell).collect()
+    }
+
+    fn stack_on(&self, story: &Story, part: TextRange, include_own: bool) -> (Affine64, Vec<usize>) {
+        self.drawn.plan.stack_on(story, &self.drawn.cells, part, include_own)
     }
 
     pub(super) fn letter_starts(&self) -> &[usize] { &self.letter_starts }
@@ -188,8 +186,17 @@ impl LetterGeometry {
         Some(TextRange::new(first.range.start, end_of(last.range) - first.range.start))
     }
 
-    pub(super) fn letter_at(&self, plane: &TextPlane, point: [f64; 2], reach: f64) -> Option<TextRange> {
-        hit_unit(self, plane, point, reach).map(|unit| self.units[unit].range)
+    pub(super) fn letter_at(&self, result: Option<&TextResult>, plane: &TextPlane, point: [f64; 2], reach: f64) -> Option<TextRange> {
+        let reached: Vec<_> = self.units.iter().filter(|unit| !unit.is_whitespace)
+            .map(|unit| (unit, unit_doc_quads(unit, plane).iter().map(|quad| dist_to_quad(point, quad)).fold(f64::INFINITY, f64::min)))
+            .filter(|&(_, distance)| distance <= reach)
+            .collect();
+        let nearest = reached.iter().map(|&(_, distance)| distance).fold(f64::INFINITY, f64::min);
+        let tied: Vec<_> = reached.into_iter().filter(|&(_, distance)| distance <= nearest + 1e-6).map(|(unit, _)| unit).collect();
+        if let [] | [_] = tied[..] { return tied.first().map(|unit| unit.range); }
+        let letters: Vec<_> = tied.iter().flat_map(|unit| unit.clusters.iter().map(|&cluster| (cluster, unit.range.start))).collect();
+        let start = letters[uppermost_letter(result, &letters)?].1;
+        tied.into_iter().map(|unit| unit.range).find(|range| range.start == start)
     }
 }
 
@@ -209,7 +216,16 @@ pub(super) struct LetterEntry {
     own_affine: Affine64,
     outer_affine: Affine64,
     outer_inv: Affine64,
+    correction: Affine64,
     treated_corners_frame: Vec<[f64; 2]>,
+}
+
+impl LetterEntry {
+    fn moved(&self, delta: Affine64) -> Affine64 {
+        delta.compose(self.correction).compose(self.outer_affine).compose(self.own_affine)
+    }
+
+    fn keeps_shape(&self) -> bool { linear_only(self.correction) == Affine64::default() }
 }
 
 fn center_pivot() -> TreatmentPivot {
@@ -322,32 +338,6 @@ fn units_doc_bounds(units: &[&LetterUnit], plane: &TextPlane) -> Option<[f64; 4]
     b.iter().all(|v| v.is_finite()).then_some(b)
 }
 
-fn hit_unit(geom: &LetterGeometry, plane: &TextPlane, doc_pt: [f64; 2], reach_doc: f64) -> Option<usize> {
-    let mut best: Option<(usize, f64, i64)> = None;
-    for (idx, unit) in geom.units.iter().enumerate() {
-        if unit.is_whitespace { continue; }
-        let quads = unit_doc_quads(unit, plane);
-        let dist = quads.iter().map(|q| dist_to_quad(doc_pt, q)).fold(f64::INFINITY, f64::min);
-        if dist > reach_doc { continue; }
-        let wins = match best {
-            None => true,
-            Some((best_idx, best_d, best_ord)) => {
-                if dist + 1e-6 < best_d {
-                    true
-                } else if (dist - best_d).abs() <= 1e-6 {
-                    unit.order > best_ord || (unit.order == best_ord && idx > best_idx)
-                } else {
-                    false
-                }
-            }
-        };
-        if wins {
-            best = Some((idx, dist, unit.order));
-        }
-    }
-    best.map(|(idx, _, _)| idx)
-}
-
 fn own_treatment_to_center(tr: &TreatmentSpan, first: &CellBox, pivot_frame: [f64; 2]) -> (TreatmentTransform, [f64; 2], Affine64) {
     let tr_pivot = if tr.pivot.is_some_and(|p| p.anchor == PivotAnchor::Center) { pivot_frame } else { first.basis.origin };
     let own_m = treatment_frame_affine(tr, first.basis, tr_pivot, first.base_size);
@@ -357,31 +347,10 @@ fn own_treatment_to_center(tr: &TreatmentSpan, first: &CellBox, pivot_frame: [f6
     (tr.transform.unwrap_or(ID_TRANSFORM), [canon_f64(d_local[0] / em), canon_f64(d_local[1] / em)], own_m)
 }
 
-fn part_ref(letters: &LetterGeometry, part: TextRange) -> Option<(Vec<&CellBox>, &CellBox, [f64; 2], bool)> {
+fn part_ref(letters: &LetterGeometry, part: TextRange) -> Option<(&CellBox, [f64; 2])> {
     let cells = letters.cells_in(part);
-    let first = first_logical_cell(&cells)?;
     let b = union_frame_bounds(cells.iter().copied())?;
-    let one_letter = cells.iter().all(|c| c.story_start == first.story_start);
-    Some((cells, first, [0.5 * (b[0] + b[2]), 0.5 * (b[1] + b[3])], one_letter))
-}
-
-fn part_stack_affine(story: &Story, part: TextRange, part_cells: &[&CellBox], first: &CellBox, one_letter: bool, include_own: bool, all_cells: &[CellBox]) -> (Affine64, Vec<usize>) {
-    let (a, b) = (part.start as usize, end_of(part) as usize);
-    let chain: Vec<usize> = story.spans.iter().enumerate().filter_map(|(idx, sp)| {
-        let SpanBody::Treatment(t) = &sp.body else { return None };
-        let (s, e) = (sp.range.start as usize, (sp.range.start + sp.range.len) as usize);
-        let covers = part_cells.iter().all(|c| c.story_start >= s && c.story_start < e);
-        let hit = if t.unit == Some(TreatmentUnit::EachLetter) {
-            include_own && one_letter && covers
-        } else if include_own {
-            covers
-        } else {
-            s <= a && e >= b && (s, e) != (a, b)
-        };
-        hit.then_some(idx)
-    }).collect();
-    let affine = if chain.is_empty() { Affine64::default() } else { resolve_treatment_stack_transform(story, &chain, first, all_cells).0 };
-    (affine, chain)
+    Some((cells.first()?, [0.5 * (b[0] + b[2]), 0.5 * (b[1] + b[3])]))
 }
 
 pub(super) fn picked_frame(story: &Story, letters: &LetterGeometry, picked: TextRange, plane: &TextPlane) -> Option<Frame> {
@@ -391,10 +360,9 @@ pub(super) fn picked_frame(story: &Story, letters: &LetterGeometry, picked: Text
         return Some(Frame { unit: Affine64([(x1 - x0).max(1e-3), 0.0, 0.0, (y1 - y0).max(1e-3), x0, y0]), pivot: [0.5 * (x0 + x1), 0.5 * (y0 + y1)], corners: None });
     }
     let cells = letters.cells_in(picked);
-    let first = first_logical_cell(&cells)?;
+    let first = *cells.first()?;
     let part0 = story.treatment_parts(picked, letters.letter_starts()).first().copied().unwrap_or(picked);
-    let (pcells0, first0, _, one0) = part_ref(letters, part0)?;
-    let raw_drawn = part_stack_affine(story, part0, &pcells0, first0, one0, true, &letters.all_cells).0;
+    let raw_drawn = letters.drawn.correction_on(part0).compose(letters.stack_on(story, part0, true).0);
     let (drawn, drawn_inv) = raw_drawn.inverse().map_or((Affine64::default(), Affine64::default()), |inv| (raw_drawn, inv));
 
     let [x, y] = first.basis.inline_dir;
@@ -454,25 +422,24 @@ pub(super) fn letter_entries(story: &Story, letters: &LetterGeometry, picked: Te
     let ranges = if plane.is_flat() { story.treatment_parts(picked, letter_starts) } else { bent_entry_ranges(story, letters, picked, letter_starts) };
     if ranges.is_empty() { return None; }
     ranges.into_iter().map(|range| {
-        let (pcells, first, pivot_frame, one_letter) = part_ref(letters, range)?;
+        let (first, pivot_frame) = part_ref(letters, range)?;
         let own_tr = story.treatment_at(range).cloned().unwrap_or_default();
         let (own_transform, _, own_affine) = own_treatment_to_center(&own_tr, first, pivot_frame);
-        let outer_affine = part_stack_affine(story, range, &pcells, first, one_letter, false, &letters.all_cells).0;
+        let outer_affine = letters.stack_on(story, range, false).0;
         let outer_inv = outer_affine.inverse()?;
+        let correction = letters.drawn.correction_on(range);
+        let drawn_pivot = correction.compose(outer_affine).compose(own_affine).map(pivot_frame);
         let (pre_pivot_old, treated_corners_frame) = if plane.is_flat() {
-            (outer_affine.compose(own_affine).map(pivot_frame), Vec::new())
+            (drawn_pivot, Vec::new())
         } else {
-            let corners: Vec<[f64; 2]> = letters.cells_in(range).into_iter().flat_map(|cell| {
-                let drawn = letter_drawn(story, cell, &letters.all_cells).0;
-                cell.corners_frame().map(|p| drawn.map(p))
-            }).collect();
+            let corners: Vec<[f64; 2]> = letters.drawn.targets(range).flat_map(|(cell, drawn)| cell.corners_frame().map(|p| drawn.map(p))).collect();
             let b = corners.iter().fold([f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY], |a, p| [a[0].min(p[0]), a[1].min(p[1]), a[2].max(p[0]), a[3].max(p[1])]);
-            (if b[0].is_finite() { [0.5 * (b[0] + b[2]), 0.5 * (b[1] + b[3])] } else { outer_affine.compose(own_affine).map(pivot_frame) }, corners)
+            (if b[0].is_finite() { [0.5 * (b[0] + b[2]), 0.5 * (b[1] + b[3])] } else { drawn_pivot }, corners)
         };
         Some(LetterEntry {
             range, basis: first.basis, em_size: first.base_size.max(1e-6), pivot_frame,
             pre_pivot_old, doc_pivot_old: plane.map(pre_pivot_old)?, last_pre_pivot: pre_pivot_old,
-            own_transform, own_affine, outer_affine, outer_inv, treated_corners_frame,
+            own_transform, own_affine, outer_affine, outer_inv, correction, treated_corners_frame,
         })
     }).collect()
 }
@@ -549,7 +516,7 @@ pub(super) fn apply_entries_with_delta(
     let next_story = apply_to_parts(entries, base_story, |entry| {
         if let Some(df) = flat_d_frame {
             new_pivots.push(df.map(entry.pre_pivot_old));
-            return Some((df.compose(entry.outer_affine).compose(entry.own_affine), pure_translate));
+            return Some((entry.moved(df), pure_translate && entry.keeps_shape()));
         }
         let p_new = plane.unmap_near(delta_doc.map(entry.doc_pivot_old), entry.last_pre_pivot)?;
         let (j_old, j_new) = (plane.derivative(entry.pre_pivot_old)?, plane.derivative(p_new)?);
@@ -564,7 +531,7 @@ pub(super) fn apply_entries_with_delta(
         }
         if !plane.one_to_one(pre_bounds) { return None; }
         new_pivots.push(p_new);
-        Some((df.compose(entry.outer_affine).compose(entry.own_affine), same_j))
+        Some((entry.moved(df), same_j && entry.keeps_shape()))
     })?;
     Some((next_story, new_pivots))
 }
@@ -645,8 +612,8 @@ fn is_resettable_parts(story: &Story, letters: &LetterGeometry, picked: TextRang
         }
     }
     parts.iter().any(|&part| {
-        part_ref(letters, part).is_some_and(|(pcells, first, pivot, one)| {
-            let (m, chain) = part_stack_affine(story, part, &pcells, first, one, true, &letters.all_cells);
+        part_ref(letters, part).is_some_and(|(_, pivot)| {
+            let (m, chain) = letters.stack_on(story, part, true);
             !chain.is_empty() && !is_identity_affine(m, pivot)
         })
     })
@@ -669,8 +636,8 @@ pub(super) fn reset_letters(story: &Story, letters: &LetterGeometry, picked: Tex
 pub(super) fn letter_adjustment(story: &Story, letters: &LetterGeometry, picked: TextRange) -> Option<LetterAdjustment> {
     let parts = story.treatment_parts(picked, letters.letter_starts());
     let part0 = *parts.first()?;
-    let (pcells0, first0, pivot0, one0) = part_ref(letters, part0)?;
-    let (m, chain0) = part_stack_affine(story, part0, &pcells0, first0, one0, true, &letters.all_cells);
+    let (first0, pivot0) = part_ref(letters, part0)?;
+    let (m, chain0) = letters.stack_on(story, part0, true);
     let simple = chain0.is_empty() || (chain0.len() == 1 && story.spans[chain0[0]].range == part0 && is_whole_treatment(&story.spans[chain0[0]]));
     let (transform, offset_em) = if simple {
         let (tr, off, _) = own_treatment_to_center(&story.treatment_at(part0).cloned().unwrap_or_default(), first0, pivot0);
@@ -713,8 +680,7 @@ pub(super) fn adjust_letters(story: &Story, letters: &LetterGeometry, picked: Te
 
     let entries = letter_entries(story, letters, picked, &flat_identity_plane())?;
     let part0 = entries[0].range;
-    let (pcells0, first0, _, one0) = part_ref(letters, part0)?;
-    let (m_old, chain0) = part_stack_affine(story, part0, &pcells0, first0, one0, true, &letters.all_cells);
+    let (m_old, chain0) = letters.stack_on(story, part0, true);
     if entries.len() == 1 && (chain0.is_empty() || (chain0.len() == 1 && story.spans[chain0[0]].range == part0 && is_whole_treatment(&story.spans[chain0[0]]))) {
         return story.upsert_treatment(part0, |tr| write_motion(tr, entries[0].em_size, after.offset_em, after.transform)).ok();
     }

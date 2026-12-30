@@ -2375,6 +2375,53 @@ mod text_letters_tests {
     }
 
     #[test]
+    fn a_letter_the_beta_drew_is_boxed_and_dragged_from_where_it_is() {
+        use crate::session::text_letters::{apply_entries_with_delta, letter_entries, picked_frame};
+        use layer_core::{authored::Affine64, package::{ImmutableBacking, codec::{OpenOutcome, open}}};
+        use layer_text::treat::DrawnLetters;
+
+        let bytes = &include_bytes!("../../layer-text/tests/compat/1.2.0-beta.10/rtl-treatment.capy")[..];
+        let backing = ImmutableBacking::new(Arc::new(Arc::<[u8]>::from(bytes))).unwrap();
+        let OpenOutcome::Candidate { artwork, .. } = open(backing, Default::default(), &Default::default()).unwrap() else { panic!("editable artwork") };
+        let (_, _, object) = artwork.vectors.iter().next().unwrap();
+        let (story, result) = object.records().find_map(|(_, record)| match record {
+            Record::Text(text) => match text.state() {
+                TextState::Editable { story, result, .. } => Some((story.clone(), result.clone().unwrap())),
+                _ => None,
+            },
+            _ => None,
+        }).unwrap();
+        let (geometry, dal) = (LetterGeometry::new(&story, &result), TextRange::new(0, 2));
+        let cluster = result.clusters.iter().find(|cluster| cluster.source.base == dal).unwrap();
+        let lowest = geometry.units[0].treated_quads[0].iter().fold(f64::MIN, |y, corner| y.max(corner[1]));
+        let drawn = picked_frame(&story, &geometry, dal, &flat_plane()).unwrap();
+        assert!(lowest < 52.0 && drawn.unit.map([1.0, 1.0])[1] < 52.0, "{lowest} {:?}", drawn.unit);
+
+        let entries = letter_entries(&story, &geometry, dal, &flat_plane()).unwrap();
+        let (moved, _) = apply_entries_with_delta(&entries, &flat_plane(), &story, Affine64([1.0, 0.0, 0.0, 1.0, 10.0, 0.0])).unwrap();
+        let laid_again = DrawnLetters::read(&moved, &result);
+        let cell = laid_again.cells.iter().position(|cell| cell.story_start == 0).unwrap();
+        let rule = laid_again.plan.cell_resolved(cell).unwrap().transform;
+        let [x, y] = rule.map(cluster.origin);
+        let stored = cluster.stops.iter().map(|stop| stop.caret).find(|caret| (caret[0] + 10.0 - x).abs() < 1e-6).expect("moved 10 px to the right");
+        assert!((stored[1] - y).abs() < 1e-6, "{stored:?} {y}");
+    }
+
+    #[test]
+    fn the_letter_tool_picks_the_letter_drawn_last() {
+        use layer_core::authored::text::{Frame, WritingMode};
+        let story = plain_61b("A\nB", "Adwaita Sans", 40.0, WritingMode::HorizontalTb)
+            .restyle_chars(0, 3, |c, _| c.leading = Some(Length::px(1.0))).unwrap()
+            .restyle_chars(2, 3, |c, _| c.paint = Some(Arc::new(layer_core::authored::vector::Style::new(vec![])))).unwrap();
+        let apart = layer_core::authored::text::CharStyle { paint: None, leading: Some(Length::px(100.0)), ..story.chars[1].clone() };
+        for story in [story.clone(), story.replace_range(3, 3, "\nC", Some(&apart), &story.fonts).unwrap()] {
+            let result = compose_61b(&story, &Frame::point());
+            let picked = LetterGeometry::new(&story, &result).letter_at(Some(&result), &flat_plane(), [5.0, -8.0], 0.0);
+            assert_eq!(picked, Some(TextRange::new(0, 1)), "{}", story.text);
+        }
+    }
+
+    #[test]
     fn astra_61_61b_and_66_examples_keep_edits_inside_highlighted_letters() {
         use crate::session::text_letters::{LetterField, adjust_letters, apply_entries_with_delta, is_resettable, letter_adjustment, letter_entries, picked_frame, reset_letters};
         use layer_core::authored::{
@@ -2387,7 +2434,7 @@ mod text_letters_tests {
             },
             vector::{Fill, Paint, TextPlane, map::PlaneMap},
         };
-        use layer_text::treat::{letter_cells, letter_drawn};
+        use layer_text::treat::DrawnLetters;
 
         let pt = TextFrame::point();
         let ctr = || Some(TreatmentPivot { anchor: PivotAnchor::Center, inline: Length::px(0.0), descent: Length::px(0.0) });
@@ -2658,12 +2705,12 @@ mod text_letters_tests {
         let pe = letter_entries(&abc, &LetterGeometry::new(&abc, &compose_61b(&abc, &pt)), TextRange::new(0, 2), &persp).unwrap();
         let dd = Affine64([1.0, 0.0, 0.0, 1.0, 8.0, -6.0]);
         let (pm, _) = apply_entries_with_delta(&pe, &persp, &abc, dd).unwrap();
-        let pc: Vec<_> = letter_cells(&pm, &compose_61b(&pm, &pt)).into_iter().flatten().collect();
+        let pc = DrawnLetters::read(&pm, &compose_61b(&pm, &pt));
         for b in [0usize, 1] {
-            let cell = pc.iter().find(|c| c.story_start == b).unwrap();
+            let (cell, drawn) = pc.targets(TextRange::new(b as u64, 1)).next().unwrap();
             let cs = cell.corners_frame();
             let old_c = [0.25 * cs.iter().map(|p| p[0]).sum::<f64>(), 0.25 * cs.iter().map(|p| p[1]).sum::<f64>()];
-            let got = persp.map(letter_drawn(&pm, cell, &pc).0.map(old_c)).unwrap();
+            let got = persp.map(drawn.map(old_c)).unwrap();
             let want = dd.map(persp.map(old_c).unwrap());
             assert!((got[0] - want[0]).hypot(got[1] - want[1]) < 0.05);
         }
@@ -2686,7 +2733,7 @@ mod text_letters_tests {
     fn random_300_letter_edits_across_nine_layouts_keep_outsiders_equal_and_undo_exact() {
         use crate::session::text_letters::{LetterField, adjust_letters, apply_entries_with_delta, is_resettable, letter_adjustment, letter_entries, picked_frame, reset_letters};
         use layer_core::authored::{Affine64, text::{FitMode, Frame as TextFrame, FrameFit, ReadingLayout, ReadingPair, Span, TreatmentPivot, TreatmentSpan, TreatmentTransform, TreatmentUnit, WritingMode}};
-        use layer_text::treat::{letter_cells, letter_drawn};
+        use layer_text::treat::DrawnLetters;
 
         let lat = plain_61b("ABCDEFGHI", "Adwaita Sans", 40.0, WritingMode::HorizontalTb);
         let mixed = lat.restyle_chars(4, 9, |c, _| c.size = Some(26.0)).unwrap();
@@ -2774,11 +2821,10 @@ mod text_letters_tests {
                     assert_eq!(next.spans.iter().find(|sp| matches!(&sp.body, SpanBody::Treatment(t) if t.unit == Some(TreatmentUnit::EachLetter))).unwrap().mark, 7);
                 }
                 if let Some(d) = want_delta {
-                    let (c0s, c1s): (Vec<_>, Vec<_>) = (letter_cells(&story, &res).into_iter().flatten().collect(), letter_cells(&next, &next_res).into_iter().flatten().collect());
+                    let (c0s, c1s) = (DrawnLetters::read(&story, &res), DrawnLetters::read(&next, &next_res));
                     for &byte in &bounds[..n] {
                         if byte >= a && byte < b {
-                            let (c0, c1) = (c0s.iter().find(|c| c.story_start == byte).unwrap(), c1s.iter().find(|c| c.story_start == byte).unwrap());
-                            let (m0, m1) = (letter_drawn(&story, c0, &c0s).0, letter_drawn(&next, c1, &c1s).0);
+                            let [(c0, m0), (_, m1)] = [&c0s, &c1s].map(|drawn| drawn.targets(TextRange::new(byte as u64, 1)).next().unwrap());
                             for p in c0.corners_frame() {
                                 let (w, g) = (d.map(m0.map(p)), m1.map(p));
                                 assert!((w[0] - g[0]).hypot(w[1] - g[1]) <= 0.01, "{name} step {step} op {op}");

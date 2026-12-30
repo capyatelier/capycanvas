@@ -30,6 +30,7 @@ pub(super) struct LetterMarks { around: Option<LetterBox>, grips: Vec<Grip>, gra
 struct ShownLetters { laid: Arc<Laid>, plane: TextPlane, highlighted: Option<TextRange> }
 impl ShownLetters {
     fn geometry(&self) -> Option<&LetterGeometry> { self.laid.letters() }
+    fn letter_at(&self, point: Spot, reach: f64) -> Option<TextRange> { self.geometry()?.letter_at(self.laid.result.as_deref(), &self.plane, point, reach) }
     fn holds(&self, letter: TextRange) -> bool { self.highlighted.is_some_and(|highlighted| overlap(highlighted, letter)) }
 }
 
@@ -201,8 +202,7 @@ impl<R: CanvasRenderer> UiSession<R> {
     fn moves_letters(&self) -> bool { matches!(&self.typing.press, Some(Press::Letters { drag, dragged: true, .. }) if drag.handle == FrameHandle::Move) }
     fn letter_handle_at(&self, around: LetterBox, point: Spot) -> Option<FrameHandle> { around.hit(point, self.letter_box_size().reach * self.document_per_logical_point()) }
     fn letter_under(&self, point: Spot, reach: f64) -> Option<TextRange> {
-        let shown = self.shown_letters()?;
-        shown.geometry()?.letter_at(&shown.plane, point, reach)
+        self.shown_letters()?.letter_at(point, reach)
     }
     fn moved_letter_under(&self, point: Spot) -> bool {
         self.letter_under(point, 0.).zip(self.typing.visit.as_ref()).is_some_and(|(letter, visit)| visit.words.story.treatment_at(letter).is_some())
@@ -215,7 +215,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         let (Some(letters), Some(picked), Some(around)) = (shown.geometry(), shown.highlighted, self.box_around(&shown)) else { return Ok(false) };
         let held = if let Some(handle) = self.letter_handle_at(around, point) {
             Some((handle, None))
-        } else if !self.interaction.modifiers.shift && letters.letter_at(&shown.plane, point, self.letter_reach(reach)).is_some_and(|letter| shown.holds(letter)) {
+        } else if !self.interaction.modifiers.shift && shown.letter_at(point, self.letter_reach(reach)).is_some_and(|letter| shown.holds(letter)) {
             Some((FrameHandle::Move, Some(tap)))
         } else {
             None
@@ -541,8 +541,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             let point = [f64::from(p.x), f64::from(p.y)];
             let on_letters = || {
                 let shown = self.shown_letters()?;
-                let letter = shown.geometry()?.letter_at(&shown.plane, point, 0.);
-                Some(letter.is_some_and(|letter| shown.holds(letter)) || self.letter_handle_at(self.box_around(&shown)?, point).is_some())
+                Some(shown.letter_at(point, 0.).is_some_and(|letter| shown.holds(letter)) || self.letter_handle_at(self.box_around(&shown)?, point).is_some())
             };
             if self.text_bracket_at(point).is_some() || on_letters() == Some(true) { return Some(Edge::Border); }
             self.text_edge(point, self.vector_pick_reach(event.tool)).flatten()

@@ -1,5 +1,5 @@
 use crate::analyze::{Boundaries, analyze_story};
-use crate::treat::{letter_cells, letter_drawn};
+use crate::treat::{DrawnLetters, caret_correction, uppermost_letter};
 use layer_core::authored::{
     Affine64,
     text::{
@@ -13,7 +13,7 @@ use std::sync::{
     atomic::{AtomicBool, Ordering},
 };
 
-pub const COMPOSER_STAMP: &str = "capy-text/1";
+pub const COMPOSER_STAMP: &str = "capy-text/2";
 pub const SHAPER_STAMP: &str = "harfrust/0.15.0";
 pub const UNICODE_STAMP: &str = "17.0";
 
@@ -515,7 +515,7 @@ pub struct ClusterEditInfo {
     pub is_whitespace: bool,
     pub is_hard_break: bool,
     pub drawn: Affine64,
-    pub order: i64,
+    pub cluster: usize,
 }
 
 impl ClusterEditInfo {
@@ -905,18 +905,24 @@ impl EditMap {
         best.map_or(CaretPos::downstream(0), |(_, pos)| pos)
     }
 
-    fn hit_test_letters(&self, point: [f64; 2]) -> Option<HitResult> {
-        if self.lines.iter().flat_map(|line| &line.clusters).all(|letter| letter.drawn == Affine64::default()) {
-            return None;
-        }
-        let (line, letter) = self.lines.iter().flat_map(|line| line.letters_drawn_over(point)).max_by_key(|(_, letter)| letter.order)?;
+    fn hit_test_letters(&self, result: Option<&TextResult>, point: [f64; 2]) -> Option<HitResult> {
+        let hits: Vec<_> = self.lines.iter().flat_map(|line| line.letters_drawn_over(point)).collect();
+        let (line, letter) = match hits[..] {
+            [] => return None,
+            [hit] if self.lines.iter().flat_map(|line| &line.clusters).any(|letter| letter.drawn != Affine64::default()) => hit,
+            [_] => return None,
+            _ => {
+                let letters: Vec<_> = hits.iter().map(|(_, letter)| (letter.cluster, letter.source.start)).collect();
+                hits[uppermost_letter(result, &letters)?]
+            }
+        };
         let along = letter.drawn.map_vector(letter.advance);
         let distance = |stop: &CaretGeometry| dot([stop.origin[0] - point[0], stop.origin[1] - point[1]], along).abs();
         let stop = line.visual_stops.iter().filter(|stop| letter.owns(stop)).min_by(|a, b| distance(a).total_cmp(&distance(b)))?;
         Some(HitResult { pos: CaretPos::new(stop.offset, stop.affinity), row: line.row, inside: true })
     }
 
-    pub fn hit_test(&self, point: [f64; 2]) -> HitResult {
+    pub fn hit_test(&self, result: Option<&TextResult>, point: [f64; 2]) -> HitResult {
         if self.lines.is_empty() {
             return HitResult {
                 pos: CaretPos::downstream(0),
@@ -924,7 +930,7 @@ impl EditMap {
                 inside: false,
             };
         }
-        if let Some(hit) = self.hit_test_letters(point) {
+        if let Some(hit) = self.hit_test_letters(result, point) {
             return hit;
         }
 
@@ -1491,8 +1497,7 @@ impl EditMap {
         let analyzed = analyze_story(story, &mut Analyzer::new(), &mut Analysis::new()).unwrap_or_default();
         let Boundaries { paragraphs: paragraph_ranges, words: word_boundaries, graphemes: grapheme_boundaries } = Boundaries::of(&analyzed.paragraphs, story_len);
 
-        let cluster_cells = if story.has_treatments() { letter_cells(story, result) } else { Vec::new() };
-        let cells: Vec<_> = cluster_cells.iter().flatten().copied().collect();
+        let letters = if story.has_treatments() { DrawnLetters::read(story, result) } else { DrawnLetters::default() };
         let mut lines: Vec<LineEditInfo> = Vec::new();
         for (frag_idx, frag) in result.fragments.iter().enumerate() {
             if frag.source.aux.is_some() {
@@ -1517,8 +1522,10 @@ impl EditMap {
                 let p1 = p0 + cl.advance[0] * frag.tangent[0] + cl.advance[1] * frag.tangent[1];
                 min_inline = min_inline.min(p0).min(p1);
                 max_inline = max_inline.max(p0).max(p1);
-                let cell = cluster_cells.get(cl_idx).and_then(Option::as_ref);
-                let (drawn, order) = cell.map(|cell| letter_drawn(story, cell, &cells)).unwrap_or_default();
+                let drawn = letters.cluster(cl_idx).map_or_else(
+                    || caret_correction(Affine64::default(), cl.origin, cl.advance, &cl.stops),
+                    |(_, drawn)| drawn,
+                );
                 clusters.push(ClusterEditInfo {
                     source: cl.source.base,
                     origin: cl.origin,
@@ -1527,7 +1534,7 @@ impl EditMap {
                     is_whitespace,
                     is_hard_break,
                     drawn,
-                    order,
+                    cluster: cl_idx,
                 });
                 stops.push(&cl.stops);
             }

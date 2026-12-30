@@ -7,7 +7,7 @@ use crate::east_asian::{p15_punctuation_inline_advance, p16_gap_beside_latin};
 use crate::fonts::InstantiatedFace;
 use crate::outlines::{OutlineCache, outline_bounds};
 use crate::shape::{ShapedParagraph, Unit, UnitKind};
-use crate::treat::trailing_advance_delta;
+use crate::treat::{first_base_byte, trailing_advance_delta};
 use layer_core::authored::text::{
     CharStyle, Length, LengthUnit, MixedSizeAlign, ParagraphStyle, ReadingLayout, SpanBody, Story,
     TextPosition, UnderlineSide, WritingMode,
@@ -350,7 +350,21 @@ pub fn measure_unit(
     tracking_after += p16_gap_beside_latin(unit, next_unit, display, story, para_style);
 
     if !unit.joins_next && unit.kind != UnitKind::Tab && unit.kind != UnitKind::HardBreak {
-        tracking_after += trailing_advance_delta(story, unit.story_start, unit.story_end, unit.base_size);
+        if story.has_treatments() {
+            let same_source_as_next = next_unit
+                .is_some_and(|nu| nu.story_start == unit.story_start && nu.story_end == unit.story_end);
+            let next_non_break_fb = next_unit
+                .filter(|nu| nu.kind != UnitKind::HardBreak)
+                .map(|nu| first_base_byte(&story.text, nu.story_start, nu.story_end));
+            tracking_after += trailing_advance_delta(
+                story,
+                unit.story_start,
+                unit.story_end,
+                next_non_break_fb,
+                same_source_as_next,
+                unit.base_size,
+            );
+        }
         if next_unit.is_some_and(|nu| !nu.joins_prev && nu.kind != UnitKind::Tab && nu.kind != UnitKind::HardBreak) {
             for sp in story.spans.iter() {
                 if let SpanBody::Pair(pair) = &sp.body {

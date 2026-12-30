@@ -548,9 +548,7 @@ positions, which can address source scalars. Stored boundaries are checked again
 reshaping with the reader's fonts. If shaping binds components together, act on the unit once.
 A visual edit selecting one component of a required ligature expands to the whole unit including
 attached marks. If existing requests cover only parts after reshaping, take the treatment stack
-at the first base and retain every original range for later edits. An optional ligature can stay
-together across a relative pen offset. Split it when the requested visual settings require
-independent pivots or incompatible paints.
+at the first base and retain every original range for later edits. A relative pen offset alone allows an optional ligature. Separate optional ligature components wherever S7.1 requires independent letters or the components require incompatible paints. Preserve required shaping and surrounding context.
 
 ### S7.0 · Pair
 
@@ -571,16 +569,16 @@ results are inputs to outer treatments.
 
 | Field | Payload | Absence and meaning |
 | --- | --- | --- |
-| 1 unit | E whole/each letter | Whole range as one piece. Each letter repeats the visual settings about each origin. |
+| 1 unit | E whole/each letter | Whole applies once to its targets. Each letter applies the same visual settings separately to each targeted letter. |
 | 2 pivot | E baseline start/center, L inline offset, L descent offset | Baseline start, 0,0. Center is the center of the union bounds of the targeted untransformed advance cells. |
 | 3 transform | Q scale inline, Q scale descent, Q shear, Q turn | 1,1,0,0. Signed scales, including zero. Shear is inline displacement per unit descent. |
 | 4 move | L inline, L descent | 0,0. Write em for a size-relative move and px for an absolute one. |
 | 5 advance | L delta | 0. Create on one letter in whole mode. Apply once at the trailing edge of the range, even if it grows. |
 | 6 hidden | B | False. Hidden retains advance and selection, contributes no ink or silhouette. |
-| 7 order | Z | 0. Lower paints earlier. |
-| 8 paints | Raw nested K2, K3 and K6 records | Contents alone. Exactly one Contents when present. No K7 or run-relative gradient here. |
+| 7 order | Z | 0. Lower paints earlier among immediate siblings (§8). |
+| 8 paints | Raw nested K2, K3 and K6 records | Contents alone. Exactly one Contents when present. Plain Contents alone is equivalent to absence. No K7 or run-relative gradient here. |
 | 9 replacement | E glyph/drawing then the corresponding tuple below | No replacement. Use the original letter. |
-| 10 opacity | Q in [0,1] | 1. Isolate the finished piece and multiply alpha once. Zero suppresses the paint and preserves the letter geometry unless hidden. |
+| 10 opacity | Q in [0,1] | 1. Below 1 isolate the finished piece and multiply alpha once. Zero leaves nonhidden geometry available for enclosing paints and R9. |
 
 For a glyph store U S2 index and U gid 0…16,777,215 inclusive. Require D9 and the exact D8 face
 (default 0). A face without a whole-file digest cannot supply this replacement.
@@ -591,11 +589,11 @@ in em, nonnegative, zero for no advance. The replacement targets one letter.
 Retain its S1 source for search and editing. Apply field 5 to the replacement advance.
 A drawing keeps the replaced letter's line metrics, including ascent, descent and leading.
 
-Use the first targeted letter's basis and C2 for a whole-piece pivot and move, the current letter's
-for each-letter, the last letter's for advance. Subtract the pivot, scale, add shear times scaled
-descent to inline, rotate, restore the pivot and add move. Only the advance and replacement fields of
-a treatment change line fitting. For path text use the local basis at the station. A multi-letter
-whole transform acts once on the placed piece in the first basis. Preserve the same pivot across its fragments.
+For composition, each letter has the effect of a separate whole treatment with the same visual settings on each targeted source letter, in the same enclosing treatments. Keep the stored marks and ranges. Before fitting, separate optional ligatures across treatment edges and between letters inside each-letter ranges. Preserve optional ligatures elsewhere when shaping permits. Keep a grapheme with its marks, a required shaping unit and a combined upright cell intact. All display forms of one source letter share its treatment. A space supplies a cell even without ink.
+
+A visual treatment targets a letter if the first base of the letter lies in its half-open S1 range. Use the start of the unit if it has no base. First and last follow increasing S1 byte position across all fragments, including in right-to-left text. For a whole treatment use the first placed target's basis and effective C2 for its pivot, transform and move. For each letter use that letter's own basis and effective C2. A combined upright cell uses the largest effective C2 of its characters. For a letter with several cells use its first in logical display order. Use the local basis at the station on a path. Baseline start is the origin of that cell. Center uses the frame-axis bounds of all the target's placed advance cells before treatments. Include occupied spaces and hidden cells. Exclude hard breaks, overset, readings and separate decorations. With no placed target there is no visual effect.
+
+Add the pivot offsets in that basis. Subtract the pivot, scale, add shear times scaled descent to inline, rotate, restore the pivot and add the move. A whole transform acts once across all fragments with the same pivot. Apply inner transforms first. Once the shaping units are established, only fields 5 and 9 change fitting. Apply field 5 once at the logical trailing edge using the last letter's effective C2, subject to §8.
 
 ### S7.2 · Pen and S7.3 · Fit
 
@@ -894,14 +892,11 @@ requires running a particular shaper, installing a face or reproducing its measu
    reset line-end levels, reorder each piece visually and mirror at odd levels once. Place the
    baselines, resolve treatment transforms and curve stations, then assemble R. Check alignment
    and fitting before publishing. Keep every overset byte and its settings.
-5. At each sibling level paint in increasing signed order, breaking ties in logical reading order.
-   Consecutive joined neighbors in the same scope and order with identical resolved paints,
-   including gradient mappings, paint the union once. A stacked letter paints separately. Each
-   treatment with its own paints or isolated opacity is a piece. Contents inserts its immediate
-   enclosed result once. For one border around differently painted joined letters use an enclosing
-   S7.1 field 8 Stroke before Contents. Stroke the union of the enclosed visible letters in their
-   final treated positions, without connecting empty gaps exposed by a move. Preserve this
-   ordering and isolation in R8.
+5. A treatment makes a paint piece if field 8 contains a Fill or Stroke, opacity is below 1 or order is nonzero. Apply this test separately to each application in S7.1. Other treatments supply no paint boundary. In each piece and at the root, paint immediate children in increasing signed order. A bare letter has order zero. An enclosing order positions the piece only among its own siblings. Break ties by the first targeted logical source position, preserving the outside-first nesting of equal ranges. Place a reading at its pair's first base after the base at an equal position and order. Preserve pair order and the order of components within a letter. When overlapping letter targets tie in distance, prefer the later one in this same paint order.
+
+   Consecutive joined neighbors with identical resolved paints, including gradient mappings, paint their union once inside the same piece. Never join across a piece boundary. A stacked letter paints separately. Split decorations at piece boundaries and where the transform or resolved paint changes. A move, turn or scale alone permits joined paint. Hidden letters retain advance and selection but contribute no ink, decoration or silhouette.
+
+   Apply field 8 in stored order. Contents inserts the enclosed result once. Fills and strokes use the union of the enclosed nonhidden letter coverage in final treated positions, including readings, unpainted letters and image coverage as in §9. Exclude separate decorations, emphasis marks and earlier paint widths. Leave gaps open. A Stroke before Contents gives one border behind that union. Apply the piece's opacity to the finished result once. Preserve the order and isolation in R8.
 
 ### Vertical and East Asian text
 

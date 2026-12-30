@@ -1,14 +1,15 @@
 use crate::result_wire::encode_style_bytes;
-use crate::treat::CellBox;
+use crate::treat::{CellBox, TreatmentPlan};
 use layer_core::authored::{
     Affine64,
     text::{
-        CoverageRef, GlyphProv, Gradient, GradientBox, ImageSampling, ResultDraw, SpanBody,
-        StepEntry, StepList, Story, canon_f64,
+        CharStyle, CoverageRef, GlyphProv, Gradient, GradientBox, ImageSampling, ResultDraw, Story, canon_f64,
     },
     vector::{Fill, Paint, PaintEntry, Stroke, Style},
 };
 use layer_core::color::RgbColor;
+use layer_core::package::text_result::InkBudget;
+use std::cmp::Ordering;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
@@ -22,6 +23,27 @@ pub fn default_black_style() -> Arc<Style> {
             unknown: None,
         })]
         .into(),
+    })
+}
+
+pub fn paints_differ(a: &CharStyle, b: &CharStyle) -> bool {
+    let effective = |style: &CharStyle| style.paint.clone().unwrap_or_else(default_black_style);
+    effective(a) != effective(b)
+}
+
+pub fn style_has_frame_gradient(style: &Style) -> bool {
+    style.entries.iter().any(|e| match e {
+        PaintEntry::Fill(f) => matches!(
+            &f.paint,
+            Paint::Gradient { gradient, .. }
+                if matches!(gradient.box_mode, GradientBox::OwnPiece | GradientBox::Run | GradientBox::WholeText)
+        ),
+        PaintEntry::Stroke(s) => matches!(
+            &s.paint,
+            Paint::Gradient { gradient, .. }
+                if matches!(gradient.box_mode, GradientBox::OwnPiece | GradientBox::Run | GradientBox::WholeText)
+        ),
+        PaintEntry::Opaque(_) => false,
     })
 }
 
@@ -110,44 +132,60 @@ pub fn bake_style(style: &Style, boxes: GradientBoxes) -> Arc<Style> {
     })
 }
 
-pub fn compute_run_bounds(story: &Story, cells: &[CellBox]) -> BTreeMap<usize, [f64; 4]> {
-    let mut run_ranges = Vec::with_capacity(story.runs.len());
-    let mut pos = 0usize;
-    for &(len, _) in story.runs.iter() {
-        let end = pos + len as usize;
-        run_ranges.push((pos, end));
-        pos = end;
+fn bake_or_share(style: &Arc<Style>, boxes: GradientBoxes) -> Arc<Style> {
+    if style_has_frame_gradient(style) {
+        bake_style(style, boxes)
+    } else {
+        Arc::clone(style)
     }
-    let mut out: BTreeMap<usize, [f64; 4]> = BTreeMap::new();
-    for cell in cells {
-        let r_idx = run_ranges.partition_point(|&(_, end)| end <= cell.story_start);
-        if r_idx >= run_ranges.len() {
-            continue;
-        }
-        for p in cell.corners_frame() {
-            out.entry(r_idx)
-                .and_modify(|b| {
-                    b[0] = b[0].min(p[0]);
-                    b[1] = b[1].min(p[1]);
-                    b[2] = b[2].max(p[0]);
-                    b[3] = b[3].max(p[1]);
-                })
-                .or_insert([p[0], p[1], p[0], p[1]]);
-        }
-    }
-    out
 }
 
-pub fn run_index_at(story: &Story, byte: usize) -> usize {
-    let mut pos = 0usize;
-    for (idx, &(len, _)) in story.runs.iter().enumerate() {
-        let end = pos + len as usize;
-        if byte < end {
-            return idx;
+pub struct RunBoundsTable {
+    run_ends: Vec<usize>,
+    bounds: BTreeMap<usize, [f64; 4]>,
+}
+
+impl RunBoundsTable {
+    pub fn empty() -> Self {
+        Self {
+            run_ends: Vec::new(),
+            bounds: BTreeMap::new(),
         }
-        pos = end;
     }
-    story.runs.len().saturating_sub(1)
+
+    pub fn build(story: &Story, cells: &[CellBox]) -> Self {
+        let mut run_ends = Vec::with_capacity(story.runs.len());
+        let mut pos = 0usize;
+        for &(len, _) in story.runs.iter() {
+            pos += len as usize;
+            run_ends.push(pos);
+        }
+        let mut bounds: BTreeMap<usize, [f64; 4]> = BTreeMap::new();
+        for cell in cells {
+            let r_idx = run_ends.partition_point(|&end| end <= cell.story_start);
+            if r_idx >= run_ends.len() {
+                continue;
+            }
+            for p in cell.corners_frame() {
+                bounds
+                    .entry(r_idx)
+                    .and_modify(|b| {
+                        b[0] = b[0].min(p[0]);
+                        b[1] = b[1].min(p[1]);
+                        b[2] = b[2].max(p[0]);
+                        b[3] = b[3].max(p[1]);
+                    })
+                    .or_insert([p[0], p[1], p[0], p[1]]);
+            }
+        }
+        Self { run_ends, bounds }
+    }
+
+    pub fn bounds_at(&self, byte: usize) -> Option<[f64; 4]> {
+        let r_idx = self.run_ends.partition_point(|&end| end <= byte);
+        let clamped = r_idx.min(self.run_ends.len().saturating_sub(1));
+        self.bounds.get(&clamped).copied()
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -167,222 +205,218 @@ pub enum LeafKind {
 pub struct LeafPaintItem {
     pub kind: LeafKind,
     pub cov_ref: CoverageRef,
-    pub has_coverage: bool,
-    pub logical_index: usize,
-    pub order: i64,
+    pub letter_coverage: bool,
+    pub source_start: usize,
+    pub is_aux: bool,
+    pub seq: u32,
     pub stacked: bool,
     pub unit_group_id: usize,
     pub paint: Option<Arc<Style>>,
     pub paint_key: Arc<[u8]>,
-    pub scope_chain: Vec<usize>,
+    pub piece_start: u32,
+    pub piece_len: u16,
 }
 
-struct ScopeNode {
-    span_index: Option<usize>,
-    order: i64,
-    first_logical: usize,
-    opacity: f64,
-    paints: Option<Arc<StepList>>,
-    bounds: Option<[f64; 4]>,
-    children: Vec<ScopeChild>,
-}
-
-enum ScopeChild {
-    Leaf(LeafPaintItem),
-    Scope(Box<ScopeNode>),
-}
-
-impl ScopeChild {
-    fn sort_key(&self) -> (i64, usize) {
-        match self {
-            Self::Leaf(l) => (l.order, l.logical_index),
-            Self::Scope(s) => (s.order, s.first_logical),
-        }
-    }
-
-    fn collect_visible_cov(&self, out: &mut Vec<CoverageRef>) {
-        match self {
-            Self::Leaf(l) => {
-                if l.has_coverage {
-                    out.push(l.cov_ref);
-                }
-            }
-            Self::Scope(s) => {
-                for ch in &s.children {
-                    ch.collect_visible_cov(out);
-                }
-            }
-        }
+fn node_key(leaf: &LeafPaintItem, depth: usize, plan: &TreatmentPlan) -> (i64, usize, bool, bool, u32) {
+    if let Some(app_id) = plan.piece_at(leaf.piece_start, leaf.piece_len, depth) {
+        let app = plan.app(app_id);
+        (app.order, app.first_source, false, false, app_id)
+    } else {
+        (0, leaf.source_start, leaf.is_aux, true, leaf.seq)
     }
 }
 
-fn is_paint_scope_span(story: &Story, span_idx: usize) -> bool {
-    let SpanBody::Treatment(tr) = &story.spans[span_idx].body else {
-        return false;
-    };
-    tr.paints.is_some()
-        || tr.opacity.is_some_and(|o| o < 1.0)
-        || tr.order.is_some_and(|o| o != 0)
-}
-
-pub fn filter_paint_scopes(story: &Story, chain: &[usize]) -> Vec<usize> {
-    chain
-        .iter()
-        .copied()
-        .filter(|&idx| is_paint_scope_span(story, idx))
-        .collect()
-}
-
-fn insert_leaf(
-    node: &mut ScopeNode,
-    leaf: LeafPaintItem,
-    depth: usize,
-    story: &Story,
-    cells: &[CellBox],
-) {
-    if depth >= leaf.scope_chain.len() {
-        node.children.push(ScopeChild::Leaf(leaf));
-        return;
+fn cmp_leaves(a: &LeafPaintItem, b: &LeafPaintItem, plan: &TreatmentPlan) -> Ordering {
+    let pa = plan.pieces(a.piece_start, a.piece_len);
+    let pb = plan.pieces(b.piece_start, b.piece_len);
+    let common = pa.len().min(pb.len());
+    let mut d = 0usize;
+    while d < common && pa[d] == pb[d] {
+        d += 1;
     }
-    let span_idx = leaf.scope_chain[depth];
-    let existing = node.children.iter_mut().find_map(|c| match c {
-        ScopeChild::Scope(s) if s.span_index == Some(span_idx) => Some(s),
-        _ => None,
-    });
-    if let Some(child_scope) = existing {
-        insert_leaf(child_scope, leaf, depth + 1, story, cells);
-        return;
-    }
-
-    let sp = &story.spans[span_idx];
-    let SpanBody::Treatment(tr) = &sp.body else {
-        node.children.push(ScopeChild::Leaf(leaf));
-        return;
-    };
-    let s = sp.range.start as usize;
-    let e = s.saturating_add(sp.range.len as usize);
-    let bounds = crate::treat::union_frame_bounds(
-        cells.iter().filter(|c| c.story_start < e && c.story_end > s),
-    );
-    let mut new_scope = Box::new(ScopeNode {
-        span_index: Some(span_idx),
-        order: tr.order.unwrap_or(0),
-        first_logical: leaf.logical_index,
-        opacity: tr.opacity.unwrap_or(1.0),
-        paints: tr.paints.clone(),
-        bounds,
-        children: Vec::new(),
-    });
-    insert_leaf(&mut new_scope, leaf, depth + 1, story, cells);
-    node.children.push(ScopeChild::Scope(new_scope));
+    node_key(a, d, plan).cmp(&node_key(b, d, plan))
 }
 
 type PendingPaint = (Arc<Style>, Arc<[u8]>, bool, usize);
 
-fn emit_scope_draws(
-    mut node: ScopeNode,
+#[allow(clippy::too_many_arguments)]
+fn fold_draws(
+    leaves: &[LeafPaintItem],
+    depth: usize,
+    group_depth: u32,
+    plan: &TreatmentPlan,
     whole_bounds: Option<[f64; 4]>,
     out: &mut Vec<ResultDraw>,
     emitted_images: &mut Vec<u64>,
-) {
-    if !node.children.is_sorted_by_key(ScopeChild::sort_key) {
-        node.children.sort_by_key(ScopeChild::sort_key);
-    }
-    let union_cov = node.paints.as_ref().map(|_| {
-        let mut cov = Vec::new();
-        for ch in &node.children { ch.collect_visible_cov(&mut cov); }
-        cov
-    });
-
-    let mut inner_draws: Vec<ResultDraw> = Vec::new();
+    budget: &mut InkBudget,
+) -> Result<(), &'static str> {
     let mut pending_cov: Vec<CoverageRef> = Vec::new();
     let mut pending_paint: Option<PendingPaint> = None;
-    let flush = |draws: &mut Vec<ResultDraw>, cov: &mut Vec<CoverageRef>, paint: &mut Option<PendingPaint>| {
-        if let Some((style, _, _, _)) = paint.take() && !cov.is_empty() {
-            draws.push(ResultDraw::Shape { coverage: std::mem::take(cov).into(), paints: style });
+    let flush = |draws: &mut Vec<ResultDraw>,
+                 cov: &mut Vec<CoverageRef>,
+                 paint: &mut Option<PendingPaint>,
+                 budget: &mut InkBudget| -> Result<(), &'static str> {
+        if let Some((style, key, _, _)) = paint.take() && !cov.is_empty() {
+            budget.add_shape(cov.len(), key.len()).map_err(|e| e.message)?;
+            draws.push(ResultDraw::Shape {
+                coverage: std::mem::take(cov).into(),
+                paints: style,
+            });
         }
         cov.clear();
+        Ok(())
     };
 
-    for child in node.children {
-        match child {
-            ScopeChild::Leaf(leaf) => match leaf.kind {
-                LeafKind::Image { image_leaf_id, media_key, transform, sampling, cluster, glyph } => {
-                    flush(&mut inner_draws, &mut pending_cov, &mut pending_paint);
-                    emitted_images.push(image_leaf_id);
-                    inner_draws.push(ResultDraw::Image { media_key, transform, sampling, cluster, glyph });
-                }
-                LeafKind::Instance(_) => {
-                    let Some(paint) = leaf.paint else {
-                        flush(&mut inner_draws, &mut pending_cov, &mut pending_paint);
-                        continue;
-                    };
-                    let can_merge = pending_paint.as_ref().is_some_and(|(_, k, st, ug)| {
-                        if leaf.stacked { *st && *ug == leaf.unit_group_id && *k == leaf.paint_key } else { !*st && *k == leaf.paint_key }
+    let mut i = 0usize;
+    while i < leaves.len() {
+        if let Some(app_id) = plan.piece_at(leaves[i].piece_start, leaves[i].piece_len, depth) {
+            flush(out, &mut pending_cov, &mut pending_paint, budget)?;
+            let mut j = i + 1;
+            while j < leaves.len()
+                && plan.piece_at(leaves[j].piece_start, leaves[j].piece_len, depth) == Some(app_id)
+            {
+                j += 1;
+            }
+            let slice = &leaves[i..j];
+            let app = plan.app(app_id);
+            let next_group_depth = if app.opacity < 1.0 {
+                InkBudget::check_group_depth(group_depth).map_err(|e| e.message)?;
+                budget.add_draws(1).map_err(|e| e.message)?;
+                group_depth + 1
+            } else {
+                group_depth
+            };
+
+            let mut inner_draws = Vec::new();
+            fold_draws(
+                slice,
+                depth + 1,
+                next_group_depth,
+                plan,
+                whole_bounds,
+                &mut inner_draws,
+                emitted_images,
+                budget,
+            )?;
+
+            let mut piece_draws = Vec::new();
+            if let Some(spec_idx) = app.paint_spec {
+                let union_cov: Vec<CoverageRef> = slice
+                    .iter()
+                    .filter(|l| l.letter_coverage)
+                    .map(|l| l.cov_ref)
+                    .collect();
+                let sp = plan.span_paint(spec_idx);
+                let boxes = GradientBoxes {
+                    own_piece: Some(app.bounds),
+                    run_box: Some(app.bounds),
+                    whole_text: whole_bounds,
+                };
+                if let Some((style, style_bytes)) = &sp.before && !union_cov.is_empty() {
+                    budget.add_shape(union_cov.len(), *style_bytes).map_err(|e| e.message)?;
+                    piece_draws.push(ResultDraw::Shape {
+                        coverage: if sp.after.is_some() { union_cov.clone().into() } else { union_cov.as_slice().into() },
+                        paints: bake_or_share(style, boxes),
                     });
-                    if !can_merge {
-                        flush(&mut inner_draws, &mut pending_cov, &mut pending_paint);
-                        pending_paint = Some((paint, leaf.paint_key, leaf.stacked, leaf.unit_group_id));
+                }
+                piece_draws.extend(inner_draws);
+                if let Some((style, style_bytes)) = &sp.after && !union_cov.is_empty() {
+                    budget.add_shape(union_cov.len(), *style_bytes).map_err(|e| e.message)?;
+                    piece_draws.push(ResultDraw::Shape {
+                        coverage: union_cov.into(),
+                        paints: bake_or_share(style, boxes),
+                    });
+                }
+            } else {
+                piece_draws = inner_draws;
+            }
+
+            if app.opacity < 1.0 {
+                out.push(ResultDraw::Group {
+                    opacity: canon_f64(app.opacity),
+                    children: piece_draws.into(),
+                });
+            } else {
+                out.extend(piece_draws);
+            }
+            i = j;
+            continue;
+        }
+
+        let leaf = &leaves[i];
+        match &leaf.kind {
+            LeafKind::Image {
+                image_leaf_id,
+                media_key,
+                transform,
+                sampling,
+                cluster,
+                glyph,
+            } => {
+                flush(out, &mut pending_cov, &mut pending_paint, budget)?;
+                budget.add_draws(1).map_err(|e| e.message)?;
+                emitted_images.push(*image_leaf_id);
+                out.push(ResultDraw::Image {
+                    media_key: *media_key,
+                    transform: *transform,
+                    sampling: *sampling,
+                    cluster: *cluster,
+                    glyph: *glyph,
+                });
+            }
+            LeafKind::Instance(_) => {
+                let Some(paint) = &leaf.paint else {
+                    flush(out, &mut pending_cov, &mut pending_paint, budget)?;
+                    i += 1;
+                    continue;
+                };
+                let can_merge = pending_paint.as_ref().is_some_and(|(_, k, st, ug)| {
+                    if leaf.stacked {
+                        *st && *ug == leaf.unit_group_id && *k == leaf.paint_key
+                    } else {
+                        !*st && *k == leaf.paint_key
                     }
-                    pending_cov.push(leaf.cov_ref);
+                });
+                if !can_merge {
+                    flush(out, &mut pending_cov, &mut pending_paint, budget)?;
+                    pending_paint = Some((
+                        Arc::clone(paint),
+                        Arc::clone(&leaf.paint_key),
+                        leaf.stacked,
+                        leaf.unit_group_id,
+                    ));
                 }
-            },
-            ScopeChild::Scope(sub) => {
-                flush(&mut inner_draws, &mut pending_cov, &mut pending_paint);
-                emit_scope_draws(*sub, whole_bounds, &mut inner_draws, emitted_images);
+                pending_cov.push(leaf.cov_ref);
             }
         }
+        i += 1;
     }
-    flush(&mut inner_draws, &mut pending_cov, &mut pending_paint);
-
-    let mut scope_draws: Vec<ResultDraw> = Vec::new();
-    if let (Some(steps), Some(union_cov)) = (&node.paints, union_cov) {
-        let boxes = GradientBoxes { own_piece: node.bounds, run_box: node.bounds, whole_text: whole_bounds };
-        let (mut before, mut after, mut seen) = (Vec::new(), Vec::new(), false);
-        for entry in steps.entries.iter() {
-            match entry {
-                StepEntry::Contents { .. } => seen = true,
-                StepEntry::Paint(pe) => {
-                    let baked = bake_paint_entry(pe, boxes);
-                    if seen { after.push(baked); } else { before.push(baked); }
-                }
-                StepEntry::Map { .. } => {}
-            }
-        }
-        if !before.is_empty() && !union_cov.is_empty() {
-            scope_draws.push(ResultDraw::Shape { coverage: union_cov.clone().into(), paints: Arc::new(Style { entries: before.into() }) });
-        }
-        scope_draws.extend(inner_draws);
-        if !after.is_empty() && !union_cov.is_empty() {
-            scope_draws.push(ResultDraw::Shape { coverage: union_cov.into(), paints: Arc::new(Style { entries: after.into() }) });
-        }
-    } else {
-        scope_draws = inner_draws;
-    }
-
-    if node.opacity < 1.0 {
-        out.push(ResultDraw::Group { opacity: canon_f64(node.opacity), children: scope_draws.into() });
-    } else {
-        out.extend(scope_draws);
-    }
+    flush(out, &mut pending_cov, &mut pending_paint, budget)?;
+    Ok(())
 }
 
-pub fn build_draw_tree(
-    story: &Story,
-    leaves: Vec<LeafPaintItem>,
-    cells: &[CellBox],
+pub fn build_draws(
+    mut leaves: Vec<LeafPaintItem>,
+    plan: &TreatmentPlan,
     whole_bounds: Option<[f64; 4]>,
-) -> (Vec<ResultDraw>, Vec<u64>) {
-    let mut root = ScopeNode {
-        span_index: None, order: 0, first_logical: 0, opacity: 1.0, paints: None, bounds: whole_bounds,
-        children: Vec::with_capacity(leaves.len()),
-    };
-    for leaf in leaves {
-        insert_leaf(&mut root, leaf, 0, story, cells);
+) -> Result<(Vec<ResultDraw>, Vec<u64>, InkBudget), &'static str> {
+    if !leaves.is_sorted_by(|a, b| cmp_leaves(a, b, plan) != Ordering::Greater) {
+        leaves.sort_by(|a, b| cmp_leaves(a, b, plan));
     }
-    let (mut draws, mut emitted_images) = (Vec::new(), Vec::new());
-    emit_scope_draws(root, whole_bounds, &mut draws, &mut emitted_images);
-    (draws, emitted_images)
+    let mut draws = Vec::new();
+    let mut emitted_images = Vec::new();
+    let mut budget = InkBudget::default();
+    fold_draws(
+        &leaves,
+        0,
+        0,
+        plan,
+        whole_bounds,
+        &mut draws,
+        &mut emitted_images,
+        &mut budget,
+    )?;
+    Ok((draws, emitted_images, budget))
 }
 
 pub fn style_key(style: &Style) -> Arc<[u8]> {

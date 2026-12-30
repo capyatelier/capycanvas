@@ -73,19 +73,107 @@ fn cq(v: &mut f64) -> CheckResult<()> { if !v.is_finite() { return Err(CheckErro
 fn cxy(p: &mut [f64; 2]) -> CheckResult<()> { cq(&mut p[0])?; cq(&mut p[1]) }
 fn cm(m: &mut crate::authored::Affine64) -> CheckResult<()> { for v in &mut m.0 { cq(v)?; } Ok(()) }
 
+const RESULT_TOO_LARGE: &str = "Text result exceeds 64 MiB admission";
+
+#[derive(Default, Clone, Copy, Debug)]
+pub struct InkBudget {
+    pub draws_total: usize,
+    pub shape_refs_total: usize,
+    pub silhouette_refs_total: usize,
+    pub expanded_ink: usize,
+    pub contours_total: usize,
+    pub segments_total: usize,
+    pub style_bytes: usize,
+}
+
+impl InkBudget {
+    pub fn add_draws(&mut self, n: usize) -> CheckResult<()> {
+        self.draws_total = self.draws_total.saturating_add(n);
+        if n > MAX_LIST || self.draws_total > MAX_LIST {
+            return Err(CheckError::picture(6, "R8 draw count exceeds admission"));
+        }
+        self.expand(n)
+    }
+
+    fn expand(&mut self, n: usize) -> CheckResult<()> {
+        self.expanded_ink = self.expanded_ink.saturating_add(n);
+        if self.expanded_ink > MAX_EXPANDED_INK {
+            return Err(CheckError::picture(6, "expanded ink exceeds 4,194,304"));
+        }
+        Ok(())
+    }
+
+    pub fn add_shape(&mut self, refs: usize, style_bytes: usize) -> CheckResult<()> {
+        self.add_draws(1)?;
+        self.add_shape_refs(refs)?;
+        self.style_bytes = self.style_bytes.saturating_add(style_bytes);
+        if self.style_bytes > MAX_RESULT_BYTES {
+            return Err(CheckError::picture(6, RESULT_TOO_LARGE));
+        }
+        Ok(())
+    }
+
+    pub fn add_shape_refs(&mut self, n: usize) -> CheckResult<()> {
+        check_cov_count(n, &mut self.shape_refs_total)
+    }
+
+    pub fn add_silhouette_refs(&mut self, n: usize) -> CheckResult<()> {
+        check_cov_count(n, &mut self.silhouette_refs_total)
+    }
+
+    pub fn add_outline(&mut self, o: &mut TextOutline) -> CheckResult<usize> {
+        check_outline(o, &mut self.contours_total, &mut self.segments_total, CheckOutcome::Picture, 56)
+    }
+
+    #[inline]
+    pub fn add_expanded_cov(&mut self, outline_cost: usize) -> CheckResult<()> {
+        self.expand(outline_cost.saturating_add(1))
+    }
+
+    pub fn check_group_depth(depth: u32) -> CheckResult<()> {
+        if depth >= MAX_TEXT_DEPTH {
+            return Err(CheckError::picture(6, "R8 group nesting exceeds 64"));
+        }
+        Ok(())
+    }
+
+    pub fn check_result_limits(&self, res: &TextResult, total_stops: usize) -> Result<(), &'static str> {
+        if res.faces.len() > MAX_SMALL_TABLE
+            || res.fragments.len() > MAX_LIST
+            || res.clusters.len() > MAX_LIST
+            || total_stops > MAX_LIST
+            || res.playback.outlines.len() > MAX_LIST
+            || res.playback.instances.len() > MAX_LIST
+            || res.playback.silhouette.len() > MAX_LIST
+        {
+            return Err("Text result exceeds admission limit");
+        }
+        let faces: usize = res.faces.iter().map(|f| encode_font_descriptor(&f.descriptor).len() + f.axes.len() * 8 + 32).sum();
+        let hints: usize = res.hints.iter().map(|h| h.axes.len() * 8 + h.scripts.len() * 4 + 64).sum();
+        let upper = 1024 + faces + hints + self.style_bytes
+            + (res.fragments.len() + res.clusters.len() + res.playback.instances.len() + self.draws_total) * 128
+            + (total_stops + self.segments_total) * 32
+            + (self.contours_total + res.playback.outlines.len()) * 16
+            + (self.shape_refs_total + self.silhouette_refs_total) * 8;
+        if upper > MAX_RESULT_BYTES && encode_result(res).len() > MAX_RESULT_BYTES {
+            return Err(RESULT_TOO_LARGE);
+        }
+        Ok(())
+    }
+}
+
 struct InkCtx<'a> {
     r3_len: Option<usize>,
     r5_len: Option<usize>,
     instances: &'a [ResultInstance],
     outline_costs: &'a [usize],
-    draws_total: usize,
-    shape_refs_total: usize,
-    expanded_ink: usize,
+    budget: InkBudget,
     draw_kinds: Vec<u8>,
     image_refs: Vec<u64>,
     paint_max_media: Option<u64>,
     image_media_keys: Vec<u64>,
     seen_image_media: HashSet<u64>,
+    checked_styles: HashSet<usize>,
     state: &'a mut CheckState,
 }
 
@@ -97,27 +185,27 @@ fn check_cov_count(n: usize, total: &mut usize) -> CheckResult<()> {
 
 fn check_cov_ref(
     r: CoverageRef, instances: &[ResultInstance], outline_costs: &[usize],
-    expanded_ink: &mut usize, image_refs: &mut Vec<u64>,
+    budget: &mut InkBudget, image_refs: &mut Vec<u64>,
 ) -> CheckResult<()> {
-    *expanded_ink = expanded_ink.saturating_add(1);
-    match r {
+    let cost = match r {
         CoverageRef::Instance(index) => {
             let inst = usize::try_from(index).ok().and_then(|i| instances.get(i))
                 .ok_or_else(|| CheckError::invalid(50, "CoverageRef instance outside R7"))?;
-            if let Some(&c) = outline_costs.get(inst.outline as usize) { *expanded_ink = expanded_ink.saturating_add(c); }
+            outline_costs.get(inst.outline as usize).copied().unwrap_or(0)
         }
-        CoverageRef::Image(index) => image_refs.push(index),
-    }
-    if *expanded_ink > MAX_EXPANDED_INK { return Err(CheckError::picture(6, "expanded ink exceeds 4,194,304")); }
-    Ok(())
+        CoverageRef::Image(index) => { image_refs.push(index); 0 }
+    };
+    budget.add_expanded_cov(cost)
 }
 
+type AddRefs = fn(&mut InkBudget, usize) -> CheckResult<()>;
+
 fn decode_cov_refs(
-    w: &mut WireReader<'_>, total: &mut usize, instances: &[ResultInstance], outline_costs: &[usize],
-    expanded_ink: &mut usize, image_refs: &mut Vec<u64>,
+    w: &mut WireReader<'_>, add_refs: AddRefs, instances: &[ResultInstance], outline_costs: &[usize],
+    budget: &mut InkBudget, image_refs: &mut Vec<u64>,
 ) -> CheckResult<Box<[CoverageRef]>> {
     let n = w.list_count(2, MAX_LIST)?;
-    check_cov_count(n, total)?;
+    add_refs(budget, n)?;
     let mut cov = Vec::with_capacity(n);
     for _ in 0..n {
         let r = match (w.byte()?, w.u()?) {
@@ -125,29 +213,25 @@ fn decode_cov_refs(
             (1, i) => CoverageRef::Image(i),
             _ => return Err(CheckError::picture(58, "unknown CoverageRef kind")),
         };
-        check_cov_ref(r, instances, outline_costs, expanded_ink, image_refs)?;
+        check_cov_ref(r, instances, outline_costs, budget, image_refs)?;
         cov.push(r);
     }
     Ok(cov.into())
 }
 
 fn check_cov_refs(
-    refs: &[CoverageRef], total: &mut usize, instances: &[ResultInstance], outline_costs: &[usize],
-    expanded_ink: &mut usize, image_refs: &mut Vec<u64>,
+    refs: &[CoverageRef], add_refs: AddRefs, instances: &[ResultInstance], outline_costs: &[usize],
+    budget: &mut InkBudget, image_refs: &mut Vec<u64>,
 ) -> CheckResult<()> {
-    check_cov_count(refs.len(), total)?;
+    add_refs(budget, refs.len())?;
     for &r in refs {
-        check_cov_ref(r, instances, outline_costs, expanded_ink, image_refs)?;
+        check_cov_ref(r, instances, outline_costs, budget, image_refs)?;
     }
     Ok(())
 }
 
 fn check_draw_list_header(n: usize, ctx: &mut InkCtx<'_>) -> CheckResult<()> {
-    ctx.draws_total = ctx.draws_total.saturating_add(n);
-    if n > MAX_LIST || ctx.draws_total > MAX_LIST { return Err(CheckError::picture(6, "R8 draw count exceeds admission")); }
-    ctx.expanded_ink = ctx.expanded_ink.saturating_add(n);
-    if ctx.expanded_ink > MAX_EXPANDED_INK { return Err(CheckError::picture(6, "expanded ink exceeds 4,194,304")); }
-    Ok(())
+    ctx.budget.add_draws(n)
 }
 
 fn check_r8_image_cluster(cluster: Option<u64>, r5_len: Option<usize>) -> CheckResult<()> {
@@ -160,8 +244,7 @@ fn check_r8_image_cluster(cluster: Option<u64>, r5_len: Option<usize>) -> CheckR
 fn check_r8_group(opacity: &mut f64, depth: u32) -> CheckResult<()> {
     cq(opacity)?;
     if !(0.0..=1.0).contains(opacity) { return Err(CheckError::picture(56, "R8 group opacity out of range")); }
-    if depth >= MAX_TEXT_DEPTH { return Err(CheckError::picture(6, "R8 group nesting exceeds 64")); }
-    Ok(())
+    InkBudget::check_group_depth(depth)
 }
 
 fn decode_draw_list(w: &mut WireReader<'_>, depth: u32, ctx: &mut InkCtx<'_>) -> CheckResult<Box<[ResultDraw]>> {
@@ -174,7 +257,7 @@ fn decode_draw_list(w: &mut WireReader<'_>, depth: u32, ctx: &mut InkCtx<'_>) ->
         let mut bw = WireReader::new(body);
         let draw = match op {
             0 => {
-                let coverage = decode_cov_refs(&mut bw, &mut ctx.shape_refs_total, ctx.instances, ctx.outline_costs, &mut ctx.expanded_ink, &mut ctx.image_refs)?;
+                let coverage = decode_cov_refs(&mut bw, InkBudget::add_shape_refs, ctx.instances, ctx.outline_costs, &mut ctx.budget, &mut ctx.image_refs)?;
                 let paints_blob = bw.blob()?;
                 bw.finish()?;
                 let (paints, max_slot) = vector_records::decode_paint_stream(paints_blob, 0, PaintStreamContext::ResultPaint, usize::MAX, ctx.state)?;
@@ -212,10 +295,17 @@ fn check_draw_list(draws: &mut [ResultDraw], depth: u32, ctx: &mut InkCtx<'_>) -
         match d {
             ResultDraw::Shape { coverage, paints } => {
                 ctx.draw_kinds.push(0);
-                check_cov_refs(coverage, &mut ctx.shape_refs_total, ctx.instances, ctx.outline_costs, &mut ctx.expanded_ink, &mut ctx.image_refs)?;
-                let (norm, max_slot) = vector_records::validate_style_in_memory(paints, PaintStreamContext::ResultPaint, ctx.state)?;
-                ctx.paint_max_media = ctx.paint_max_media.max(max_slot);
-                if let Some(style) = norm { *paints = Arc::new(style); }
+                check_cov_refs(coverage, InkBudget::add_shape_refs, ctx.instances, ctx.outline_costs, &mut ctx.budget, &mut ctx.image_refs)?;
+                let ptr = Arc::as_ptr(paints) as usize;
+                if !ctx.checked_styles.contains(&ptr) {
+                    let (norm, max_slot) = vector_records::validate_style_in_memory(paints, PaintStreamContext::ResultPaint, ctx.state)?;
+                    ctx.paint_max_media = ctx.paint_max_media.max(max_slot);
+                    if let Some(style) = norm {
+                        *paints = Arc::new(style);
+                    } else {
+                        ctx.checked_styles.insert(ptr);
+                    }
+                }
             }
             ResultDraw::Image { media_key, transform, cluster, glyph, .. } => {
                 ctx.draw_kinds.push(1);
@@ -512,8 +602,7 @@ fn check_r10(v: &mut f64, state: &mut CheckState) -> CheckResult<()> {
     Ok(())
 }
 
-pub(crate) fn validate_result_in_memory(r: &TextResult, state: &mut CheckState) -> CheckResult<DecodedResult> {
-    let mut res = r.clone();
+fn validate_result_in_place(res: &mut TextResult, state: &mut CheckState) -> CheckResult<(Option<u64>, Box<[u64]>, InkBudget)> {
     check_r1(res.consumed, state);
     check_r2(&res.playback.stamp, state);
 
@@ -561,19 +650,19 @@ pub(crate) fn validate_result_in_memory(r: &TextResult, state: &mut CheckState) 
         cm(&mut inst.transform)?;
     }
 
-    let (paint_max_media, image_media_keys) = {
+    let (paint_max_media, image_media_keys, budget) = {
         let mut ctx = InkCtx {
             r3_len, r5_len, instances: &res.playback.instances, outline_costs: &outline_costs,
-            draws_total: 0, shape_refs_total: 0, expanded_ink: 0, draw_kinds: Vec::new(),
+            budget: InkBudget::default(), draw_kinds: Vec::new(),
             image_refs: Vec::new(), paint_max_media: None, image_media_keys: Vec::new(),
-            seen_image_media: HashSet::new(), state,
+            seen_image_media: HashSet::new(), checked_styles: HashSet::new(), state,
         };
         check_draw_list(&mut res.playback.ink, 0, &mut ctx)?;
         check_image_refs(&ctx.image_refs, &ctx.draw_kinds)?;
-        let (mut r9_total, mut r9_image_refs) = (0usize, Vec::new());
-        check_cov_refs(&res.playback.silhouette, &mut r9_total, ctx.instances, ctx.outline_costs, &mut ctx.expanded_ink, &mut r9_image_refs)?;
+        let mut r9_image_refs = Vec::new();
+        check_cov_refs(&res.playback.silhouette, InkBudget::add_silhouette_refs, ctx.instances, ctx.outline_costs, &mut ctx.budget, &mut r9_image_refs)?;
         check_image_refs(&r9_image_refs, &ctx.draw_kinds)?;
-        (ctx.paint_max_media, ctx.image_media_keys.into_boxed_slice())
+        (ctx.paint_max_media, ctx.image_media_keys.into_boxed_slice(), ctx.budget)
     };
 
     check_r10(&mut res.fit, state)?;
@@ -592,6 +681,12 @@ pub(crate) fn validate_result_in_memory(r: &TextResult, state: &mut CheckState) 
         }
         res.unknown_ignorable = extras.into();
     }
+    Ok((paint_max_media, image_media_keys, budget))
+}
+
+pub(crate) fn validate_result_in_memory(r: &TextResult, state: &mut CheckState) -> CheckResult<DecodedResult> {
+    let mut res = r.clone();
+    let (paint_max_media, image_media_keys, _) = validate_result_in_place(&mut res, state)?;
     let fit = Some(res.fit);
     let playback = Arc::new(res.playback.clone());
     let full = (!state.is_settled()).then(|| Arc::new(res));
@@ -600,7 +695,7 @@ pub(crate) fn validate_result_in_memory(r: &TextResult, state: &mut CheckState) 
 
 pub(crate) fn encode_validated_result(r: &TextResult) -> Result<crate::authored::Resource<[u8]>, &'static str> {
     let bytes = encode_result(r);
-    if bytes.len() > MAX_RESULT_BYTES { return Err("Text result exceeds 64 MiB admission"); }
+    if bytes.len() > MAX_RESULT_BYTES { return Err(RESULT_TOO_LARGE); }
     let mut st = CheckState::default();
     let dec = validate_result_in_memory(r, &mut st).map_err(|e| e.message)?;
     let res = crate::authored::Resource::from(bytes);
@@ -735,22 +830,22 @@ pub fn decode_result_independent(data: &[u8], state: &mut CheckState) -> CheckRe
         Ok(list)
     })?;
 
-    let (ink, draw_kinds, mut expanded_ink, paint_max_media, image_media_keys) = {
+    let (ink, draw_kinds, mut budget, paint_max_media, image_media_keys) = {
         let mut ctx = InkCtx {
             r3_len, r5_len, instances: &instances, outline_costs: &outline_costs,
-            draws_total: 0, shape_refs_total: 0, expanded_ink: 0, draw_kinds: Vec::new(),
+            budget: InkBudget::default(), draw_kinds: Vec::new(),
             image_refs: Vec::new(), paint_max_media: None, image_media_keys: Vec::new(),
-            seen_image_media: HashSet::new(), state,
+            seen_image_media: HashSet::new(), checked_styles: HashSet::new(), state,
         };
         let ink = exact(raw[8].ok_or_else(|| CheckError::picture(56, "R8 missing"))?, |w| decode_draw_list(w, 0, &mut ctx))?;
         check_image_refs(&ctx.image_refs, &ctx.draw_kinds)?;
-        (ink, ctx.draw_kinds, ctx.expanded_ink, ctx.paint_max_media, ctx.image_media_keys.into_boxed_slice())
+        (ink, ctx.draw_kinds, ctx.budget, ctx.paint_max_media, ctx.image_media_keys.into_boxed_slice())
     };
 
     let silhouette = {
-        let (mut r9_total, mut r9_image_refs) = (0usize, Vec::new());
+        let mut r9_image_refs = Vec::new();
         let cov = exact(raw[9].ok_or_else(|| CheckError::picture(56, "R9 missing"))?, |w| {
-            decode_cov_refs(w, &mut r9_total, &instances, &outline_costs, &mut expanded_ink, &mut r9_image_refs)
+            decode_cov_refs(w, InkBudget::add_silhouette_refs, &instances, &outline_costs, &mut budget, &mut r9_image_refs)
         })?;
         check_image_refs(&r9_image_refs, &draw_kinds)?;
         cov

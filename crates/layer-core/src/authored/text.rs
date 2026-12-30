@@ -123,6 +123,7 @@ impl Length {
 #[inline] pub fn canon_f64(v: f64) -> f64 { if v == 0. { 0. } else { v } }
 #[inline] pub fn canon_f32(v: f32) -> f32 { if v == 0. { 0. } else { v } }
 pub fn check_invertible(matrix: Affine64) -> bool { matrix.validate().is_ok() }
+pub fn finite(values: &[f64]) -> bool { values.iter().all(|v| v.is_finite()) }
 pub fn has_hard_break(s: &str) -> bool { s.contains('\n') || s.contains('\u{2028}') }
 pub fn is_valid_catalog_id(s: &str) -> bool {
     let b = s.as_bytes();
@@ -276,7 +277,7 @@ impl TreatmentSpan {
             || self.opacity.is_some_and(|o| o < 1.0)
             || self.has_paint()
     }
-    pub(crate) fn has_paint(&self) -> bool {
+    pub fn has_paint(&self) -> bool {
         self.paints.as_ref().is_some_and(|steps| {
             steps.entries.iter().any(|e| matches!(e, StepEntry::Paint(PaintEntry::Fill(_) | PaintEntry::Stroke(_))))
         })
@@ -759,6 +760,20 @@ impl TextResult {
             && self.playback.ink.is_empty()
             && self.playback.silhouette.is_empty()
             && self.hints.is_empty()
+    }
+    pub fn is_finite(&self) -> bool {
+        fn placed(draws: &[ResultDraw]) -> bool {
+            draws.iter().all(|draw| match draw {
+                ResultDraw::Shape { .. } => true,
+                ResultDraw::Image { transform, .. } => finite(&transform.0),
+                ResultDraw::Group { children, .. } => placed(children),
+            })
+        }
+        self.fit.is_finite()
+            && self.fragments.iter().all(|f| finite(&f.origin) && finite(&f.tangent) && finite(&[f.ascent, f.descent]))
+            && self.clusters.iter().all(|c| finite(&c.origin) && finite(&c.advance) && c.stops.iter().all(|s| finite(&s.caret)))
+            && self.playback.instances.iter().all(|i| finite(&i.transform.0))
+            && placed(&self.playback.ink)
     }
     pub fn stamp(&self) -> &ResultStamp { &self.playback.stamp }
     pub fn mode(&self) -> ResultMode { self.playback.stamp.mode }

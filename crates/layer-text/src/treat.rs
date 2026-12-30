@@ -1,11 +1,20 @@
+use crate::display::DisplayChar;
 use crate::metrics::resolve_length;
+use crate::paint::paints_differ;
+use crate::result_wire::encode_style_bytes;
+use crate::shape::find_replacement_at;
+use icu_properties::{CodePointMapData, props::GeneralCategory};
 use layer_core::authored::{
     Affine64,
     text::{
-        PivotAnchor, ResultCluster, Span, SpanBody, Story, TextResult, TreatmentSpan, TreatmentUnit, WritingMode,
+        CaretStop, CharStyle, CoverageRef, PivotAnchor, ResultCluster, ResultDraw,
+        SpanBody, StepEntry, StepList, Story, TextRange, TextResult, TreatmentSpan, TreatmentUnit,
         canon_f64,
     },
+    vector::{PaintEntry, Style},
 };
+use std::ops::Range;
+use std::sync::Arc;
 
 #[derive(Clone, Copy, Debug)]
 pub struct LocalBasis {
@@ -160,84 +169,329 @@ pub fn treatment_frame_affine(
     to_frame.compose(local_m).compose(to_local).canonical()
 }
 
-pub fn resolve_treatment_stack_transform(
-    story: &Story,
-    span_indices: &[usize],
-    cell: &CellBox,
-    all_cells: &[CellBox],
-) -> (Affine64, bool, i64) {
-    let mut combined = Affine64::default();
-    let mut hidden = false;
-    let mut order = 0i64;
-
-    for &sp_idx in span_indices.iter().rev() {
-        let sp = &story.spans[sp_idx];
-        let SpanBody::Treatment(tr) = &sp.body else {
-            continue;
-        };
-        if tr.hidden == Some(true) {
-            hidden = true;
-        }
-        if let Some(o) = tr.order {
-            order = o;
-        }
-        let unit_mode = tr.unit.unwrap_or(TreatmentUnit::Whole);
-        let anchor = tr
-            .pivot
-            .map_or(PivotAnchor::BaselineStart, |p| p.anchor);
-
-        let (basis, em_size, pivot_frame) = match unit_mode {
-            TreatmentUnit::EachLetter => {
-                let pf = match anchor {
-                    PivotAnchor::BaselineStart => cell.basis.origin,
-                    PivotAnchor::Center => {
-                        let b = union_frame_bounds(std::iter::once(cell))
-                            .unwrap_or([cell.basis.origin[0], cell.basis.origin[1], cell.basis.origin[0], cell.basis.origin[1]]);
-                        [0.5 * (b[0] + b[2]), 0.5 * (b[1] + b[3])]
-                    }
-                };
-                (cell.basis, cell.base_size, pf)
-            }
-            TreatmentUnit::Whole => {
-                let s = sp.range.start as usize;
-                let e = s.saturating_add(sp.range.len as usize);
-                let matching: Vec<&CellBox> = all_cells
-                    .iter()
-                    .filter(|c| c.story_start >= s && c.story_start < e)
-                    .collect();
-                let first = matching.iter().copied().min_by_key(|c| c.story_start).unwrap_or(cell);
-                let pf = match anchor {
-                    PivotAnchor::BaselineStart => first.basis.origin,
-                    PivotAnchor::Center => {
-                        let b = union_frame_bounds(matching)
-                            .unwrap_or([first.basis.origin[0], first.basis.origin[1], first.basis.origin[0], first.basis.origin[1]]);
-                        [0.5 * (b[0] + b[2]), 0.5 * (b[1] + b[3])]
-                    }
-                };
-                (first.basis, first.base_size, pf)
-            }
-        };
-
-        let m = treatment_frame_affine(tr, basis, pivot_frame, em_size);
-        combined = m.compose(combined).canonical();
-    }
-
-    (combined, hidden, order)
+#[derive(Clone, Debug)]
+pub struct SpanPaints {
+    pub before: Option<(Arc<Style>, usize)>,
+    pub after: Option<(Arc<Style>, usize)>,
 }
 
-pub fn enclosing_treatments_for_byte(story: &Story, byte: usize) -> Vec<usize> {
-    let mut out = Vec::new();
-    for (idx, sp) in story.spans.iter().enumerate() {
-        if !matches!(sp.body, SpanBody::Treatment(_)) {
-            continue;
-        }
-        let s = sp.range.start as usize;
-        let e = s.saturating_add(sp.range.len as usize);
-        if byte >= s && byte < e {
-            out.push(idx);
+fn split_step_list(steps: &StepList) -> SpanPaints {
+    let (mut before, mut after, mut seen) = (Vec::new(), Vec::new(), false);
+    for entry in steps.entries.iter() {
+        match entry {
+            StepEntry::Contents { .. } => seen = true,
+            StepEntry::Paint(pe) => if seen { after.push(pe.clone()); } else { before.push(pe.clone()); },
+            StepEntry::Map { .. } => {}
         }
     }
-    out
+    let measured = |entries: Vec<PaintEntry>| {
+        let style = Style { entries: entries.into() };
+        let encoded = encode_style_bytes(&style).len();
+        (encoded > 0).then(|| (Arc::new(style), encoded))
+    };
+    SpanPaints { before: measured(before), after: measured(after) }
+}
+
+pub fn is_hard_break_slice(slice: &str) -> bool {
+    matches!(slice, "\n" | "\u{2028}")
+}
+
+pub fn cell_size(story: &Story, start: usize, end: usize) -> f64 {
+    let size = |style: &CharStyle| style.size.unwrap_or(16.0);
+    let base = size(story.base_char_style_at(first_base_byte(&story.text, start, end)));
+    let largest = story.char_styles_in(start, end).map(size).fold(base, f64::max);
+    if largest > base && find_replacement_at(story, start).is_none() { largest } else { base }
+}
+
+pub fn first_base_byte(text: &str, start: usize, end: usize) -> usize {
+    let Some(slice) = text.get(start..end) else {
+        return start;
+    };
+    if slice.as_bytes().first().is_some_and(|&b| (0x20..0x7F).contains(&b)) {
+        return start;
+    }
+    let gc = CodePointMapData::<GeneralCategory>::new();
+    for (rel, ch) in slice.char_indices() {
+        if !matches!(
+            gc.get(ch),
+            GeneralCategory::NonspacingMark
+                | GeneralCategory::SpacingMark
+                | GeneralCategory::EnclosingMark
+                | GeneralCategory::Format
+                | GeneralCategory::Control
+        ) {
+            return start + rel;
+        }
+    }
+    start
+}
+
+fn cells_by_first_base(story: &Story, cells: &[CellBox]) -> Vec<(usize, usize)> {
+    let mut order: Vec<(usize, usize)> = cells
+        .iter()
+        .enumerate()
+        .filter_map(|(i, c)| {
+            let slice = story.text.get(c.story_start..c.story_end)?;
+            (!is_hard_break_slice(slice)).then(|| (first_base_byte(&story.text, c.story_start, c.story_end), i))
+        })
+        .collect();
+    let key = |&(fb, i): &(usize, usize)| (fb, cells[i].story_start, cells[i].story_end, i);
+    if !order.is_sorted_by_key(key) {
+        order.sort_by_key(key);
+    }
+    order
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct SourceLetter {
+    pub first_base: usize,
+    pub story_start: usize,
+    pub story_end: usize,
+    pub bounds: [f64; 4],
+    pub first_cell_idx: usize,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct TreatmentApp {
+    pub order: i64,
+    pub opacity: f64,
+    pub first_source: usize,
+    pub bounds: [f64; 4],
+    pub paint_spec: Option<u32>,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct LetterResolved {
+    pub transform: Affine64,
+    pub hidden: bool,
+    pub piece_start: u32,
+    pub piece_len: u16,
+}
+
+#[derive(Default)]
+pub struct TreatmentPlan {
+    pub letters: Vec<SourceLetter>,
+    pub cell_to_letter: Vec<usize>,
+    pub apps: Vec<TreatmentApp>,
+    pub span_paints: Vec<SpanPaints>,
+    pub piece_pool: Vec<u32>,
+    pub resolved: Vec<LetterResolved>,
+}
+
+fn cell_bounds(cell: &CellBox) -> [f64; 4] {
+    cell.corners_frame().into_iter().fold(
+        [f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY],
+        |b, p| [b[0].min(p[0]), b[1].min(p[1]), b[2].max(p[0]), b[3].max(p[1])],
+    )
+}
+
+fn merge_bounds(a: [f64; 4], b: [f64; 4]) -> [f64; 4] {
+    [a[0].min(b[0]), a[1].min(b[1]), a[2].max(b[2]), a[3].max(b[3])]
+}
+
+fn letters_in(letters: &[SourceLetter], range: TextRange) -> Range<usize> {
+    let at = |byte: u64| letters.partition_point(|l| (l.first_base as u64) < byte);
+    at(range.start)..at(range.start.saturating_add(range.len))
+}
+
+fn range_bounds_and_affine(
+    tr: &TreatmentSpan,
+    letters: &[SourceLetter],
+    cells: &[CellBox],
+    range: Range<usize>,
+) -> ([f64; 4], Affine64) {
+    let mut bounds = letters[range.start].bounds;
+    for letter in &letters[(range.start + 1)..range.end] {
+        bounds = merge_bounds(bounds, letter.bounds);
+    }
+    let affine = if tr.transform.is_some() || tr.offset.is_some() {
+        let bc = &cells[letters[range.start].first_cell_idx];
+        let pivot = match tr.pivot.map_or(PivotAnchor::BaselineStart, |p| p.anchor) {
+            PivotAnchor::BaselineStart => bc.basis.origin,
+            PivotAnchor::Center => [0.5 * (bounds[0] + bounds[2]), 0.5 * (bounds[1] + bounds[3])],
+        };
+        treatment_frame_affine(tr, bc.basis, pivot, bc.base_size)
+    } else {
+        Affine64::default()
+    };
+    (bounds, affine)
+}
+
+impl TreatmentPlan {
+    pub fn build(story: &Story, cells: &[CellBox]) -> Self {
+        if cells.is_empty() || !story.has_treatments() {
+            return Self::default();
+        }
+        let order = cells_by_first_base(story, cells);
+        let mut letters: Vec<SourceLetter> = Vec::with_capacity(order.len());
+        let mut cell_to_letter = vec![usize::MAX; cells.len()];
+        for (fb, ci) in order {
+            let (c, cb) = (&cells[ci], cell_bounds(&cells[ci]));
+            if let Some(last) = letters.last_mut()
+                && last.story_start == c.story_start
+                && last.story_end == c.story_end
+            {
+                last.bounds = merge_bounds(last.bounds, cb);
+            } else {
+                letters.push(SourceLetter {
+                    first_base: fb,
+                    story_start: c.story_start,
+                    story_end: c.story_end,
+                    bounds: cb,
+                    first_cell_idx: ci,
+                });
+            }
+            cell_to_letter[ci] = letters.len() - 1;
+        }
+
+        let mut apps = Vec::new();
+        let mut span_paints = Vec::new();
+        let mut piece_pairs: Vec<(u32, u32)> = Vec::new();
+        let mut resolved = vec![LetterResolved::default(); letters.len()];
+
+        for sp in story.spans.iter() {
+            let SpanBody::Treatment(tr) = &sp.body else { continue };
+            let targets = letters_in(&letters, sp.range);
+            if targets.is_empty() {
+                continue;
+            }
+            let paint_spec = tr.paints.as_deref().filter(|_| tr.has_paint()).map(|st| {
+                let idx = span_paints.len() as u32;
+                span_paints.push(split_step_list(st));
+                idx
+            });
+            let is_piece = tr.is_piece();
+            let hidden = tr.hidden == Some(true);
+            let has_motion = tr.transform.is_some() || tr.offset.is_some();
+            let mut apply = |range: Range<usize>| {
+                let (bounds, affine) = range_bounds_and_affine(tr, &letters, cells, range.clone());
+                let app_id = is_piece.then(|| {
+                    let id = apps.len() as u32;
+                    apps.push(TreatmentApp {
+                        order: tr.order.unwrap_or(0),
+                        opacity: tr.opacity.unwrap_or(1.0),
+                        first_source: letters[range.start].story_start,
+                        bounds,
+                        paint_spec,
+                    });
+                    id
+                });
+                for li in range {
+                    resolved[li].hidden |= hidden;
+                    if has_motion {
+                        resolved[li].transform = resolved[li].transform.compose(affine).canonical();
+                    }
+                    if let Some(id) = app_id {
+                        piece_pairs.push((li as u32, id));
+                        resolved[li].piece_len += 1;
+                    }
+                }
+            };
+            if tr.unit == Some(TreatmentUnit::EachLetter) {
+                for li in targets {
+                    apply(li..li + 1);
+                }
+            } else {
+                apply(targets);
+            }
+        }
+
+        let mut cursor = 0u32;
+        for r in &mut resolved {
+            r.piece_start = cursor;
+            cursor += u32::from(r.piece_len);
+        }
+        let mut write_pos: Vec<u32> = resolved.iter().map(|r| r.piece_start).collect();
+        let mut piece_pool = vec![0u32; cursor as usize];
+        for (li, app_id) in piece_pairs {
+            let p = &mut write_pos[li as usize];
+            piece_pool[*p as usize] = app_id;
+            *p += 1;
+        }
+        Self { letters, cell_to_letter, apps, span_paints, piece_pool, resolved }
+    }
+
+    pub fn stack_on(&self, story: &Story, cells: &[CellBox], part: TextRange, include_own: bool) -> (Affine64, Vec<usize>) {
+        let on = letters_in(&self.letters, part);
+        let mut stack = (Affine64::default(), Vec::new());
+        if on.is_empty() {
+            return stack;
+        }
+        for (idx, sp) in story.spans.iter().enumerate() {
+            let SpanBody::Treatment(tr) = &sp.body else { continue };
+            let each = tr.unit == Some(TreatmentUnit::EachLetter);
+            let targets = letters_in(&self.letters, sp.range);
+            let acts = if include_own {
+                targets.start <= on.start && targets.end >= on.end && (!each || on.len() == 1)
+            } else {
+                !each && sp.range != part && sp.range.start <= part.start && sp.range.end() >= part.end()
+            };
+            if acts {
+                let letters = if each { on.clone() } else { targets };
+                let (_, affine) = range_bounds_and_affine(tr, &self.letters, cells, letters);
+                stack.0 = stack.0.compose(affine).canonical();
+                stack.1.push(idx);
+            }
+        }
+        stack
+    }
+
+    #[inline]
+    pub fn cell_resolved(&self, cell_idx: usize) -> Option<&LetterResolved> {
+        self.resolved.get(*self.cell_to_letter.get(cell_idx)?)
+    }
+
+    #[inline]
+    pub fn pieces(&self, start: u32, len: u16) -> &[u32] {
+        &self.piece_pool[start as usize..start as usize + len as usize]
+    }
+
+    #[inline]
+    pub fn piece_at(&self, start: u32, len: u16, depth: usize) -> Option<u32> {
+        (depth < len as usize).then(|| self.piece_pool[start as usize + depth])
+    }
+
+    #[inline]
+    pub fn app(&self, id: u32) -> &TreatmentApp {
+        &self.apps[id as usize]
+    }
+
+    #[inline]
+    pub fn span_paint(&self, idx: u32) -> &SpanPaints {
+        &self.span_paints[idx as usize]
+    }
+}
+
+fn flatten_draws<'a>(draws: &'a [ResultDraw], shown: bool, flat: &mut Vec<(&'a ResultDraw, bool)>) {
+    for draw in draws {
+        flat.push((draw, shown));
+        if let ResultDraw::Group { opacity, children } = draw {
+            flatten_draws(children, shown && *opacity > 0.0, flat);
+        }
+    }
+}
+
+pub fn uppermost_letter(result: Option<&TextResult>, letters: &[(usize, u64)]) -> Option<usize> {
+    let mut flat = Vec::new();
+    if let Some(result) = result { flatten_draws(&result.playback.ink, true, &mut flat); }
+    let picture = |draw: &ResultDraw| match draw {
+        ResultDraw::Image { cluster, .. } => *cluster,
+        _ => None,
+    };
+    let covers = |draw: &ResultDraw, letter: usize| match draw {
+        ResultDraw::Shape { coverage, .. } => coverage.iter().any(|part| Some(letter as u64) == match *part {
+            CoverageRef::Instance(at) => result.and_then(|result| result.playback.instances.get(at as usize)?.cluster),
+            CoverageRef::Image(at) => flat.get(at as usize).and_then(|&(image, _)| picture(image)),
+        }),
+        _ => picture(draw) == Some(letter as u64),
+    };
+    let mut left: Vec<usize> = (0..letters.len()).collect();
+    for (draw, _) in flat.iter().rev().filter(|(_, shown)| *shown) {
+        let covered: Vec<usize> = left.iter().copied().filter(|&at| covers(draw, letters[at].0)).collect();
+        if !covered.is_empty() { left = covered; }
+        if left.len() == 1 { break; }
+    }
+    left.into_iter().max_by_key(|&at| letters[at].1)
 }
 
 fn off_tangent(line: &layer_core::authored::text::ResultFragment, c: &ResultCluster) -> bool {
@@ -251,20 +505,21 @@ fn make_letter_cell(story: &Story, result: &TextResult, cluster: &ResultCluster,
     if cluster.source.aux.is_some() || base.len == 0 { return None; }
     let line = result.fragments.get(cluster.fragment as usize)?;
     let (story_start, story_end) = (base.start as usize, base.end()? as usize);
-    story.text.get(story_start..story_end)?;
+    let slice = story.text.get(story_start..story_end)?;
+    if is_hard_break_slice(slice) { return None; }
     let len = cluster.advance[0].hypot(cluster.advance[1]);
     let (tangent, inline_len) = if len <= 1e-9 { (line.tangent, 0.0) }
         else if curved { (cluster.advance.map(|s| s / len), len) }
         else { (line.tangent, cluster.advance[0] * line.tangent[0] + cluster.advance[1] * line.tangent[1]) };
     Some(CellBox {
         story_start, story_end,
-        base_size: story.base_char_style_at(story_start).size.unwrap_or(16.0) * result.fit,
+        base_size: cell_size(story, story_start, story_end) * result.fit,
         basis: LocalBasis::from_tangent(cluster.origin, tangent),
         inline_len, ascent: line.ascent, descent: line.descent,
     })
 }
 
-pub fn letter_cells(story: &Story, result: &TextResult) -> Vec<Option<CellBox>> {
+fn letter_cells(story: &Story, result: &TextResult) -> Vec<Option<CellBox>> {
     let mut curved = vec![false; result.fragments.len()];
     for c in result.clusters.iter().filter(|c| c.source.aux.is_none() && c.source.base.len > 0) {
         if let Some(line) = result.fragments.get(c.fragment as usize) && !curved[c.fragment as usize] && off_tangent(line, c) {
@@ -274,13 +529,93 @@ pub fn letter_cells(story: &Story, result: &TextResult) -> Vec<Option<CellBox>> 
     result.clusters.iter().map(|c| make_letter_cell(story, result, c, curved.get(c.fragment as usize).copied().unwrap_or(false))).collect()
 }
 
-pub fn letter_drawn(story: &Story, cell: &CellBox, cells: &[CellBox]) -> (Affine64, i64) {
-    let treatments = enclosing_treatments_for_byte(story, cell.story_start);
-    let (drawn, _, order) = resolve_treatment_stack_transform(story, &treatments, cell, cells);
-    (drawn, order)
+const CARET_TOLERANCE: f64 = 1e-6;
+
+pub fn caret_correction(rule: Affine64, origin: [f64; 2], advance: [f64; 2], stops: &[CaretStop]) -> Affine64 {
+    let (Some(first), Some(last)) = (stops.first(), stops.last()) else { return Affine64::default() };
+    let [start, end] = [origin, [origin[0] + advance[0], origin[1] + advance[1]]].map(|p| rule.map(p));
+    let near = |a: [f64; 2], b: [f64; 2]| (a[0] - b[0]).hypot(a[1] - b[1]) <= CARET_TOLERANCE;
+    if near(start, first.caret) && near(end, last.caret) {
+        return Affine64::default();
+    }
+    let along = |a: [f64; 2], b: [f64; 2]| [b[0] - a[0], b[1] - a[1]];
+    let (ruled, stored) = (along(start, end), along(first.caret, last.caret));
+    let [a, b] = if near(ruled, stored) || near(ruled, [0.0; 2]) || near(stored, [0.0; 2]) {
+        [1.0, 0.0]
+    } else {
+        let square = ruled[0] * ruled[0] + ruled[1] * ruled[1];
+        [
+            (stored[0] * ruled[0] + stored[1] * ruled[1]) / square,
+            (stored[1] * ruled[0] - stored[0] * ruled[1]) / square,
+        ]
+    };
+    let [x, y] = first.caret;
+    Affine64([a, b, -b, a, x - a * start[0] + b * start[1], y - b * start[0] - a * start[1]]).canonical()
 }
 
-pub fn trailing_advance_delta(story: &Story, unit_start: usize, unit_end: usize, em_size: f64) -> f64 {
+#[derive(Default)]
+pub struct DrawnLetters {
+    pub plan: TreatmentPlan,
+    pub cells: Vec<CellBox>,
+    pub transforms: Vec<Affine64>,
+    corrections: Vec<Affine64>,
+    by_first_base: Vec<(usize, usize)>,
+    cell_of_cluster: Vec<Option<usize>>,
+}
+
+impl DrawnLetters {
+    pub fn read(story: &Story, result: &TextResult) -> Self {
+        let (mut cells, mut clusters) = (Vec::with_capacity(result.clusters.len()), Vec::new());
+        let cell_of_cluster = letter_cells(story, result)
+            .into_iter()
+            .zip(&result.clusters)
+            .map(|(cell, cluster)| cell.map(|cell| { cells.push(cell); clusters.push(cluster); cells.len() - 1 }))
+            .collect();
+        let plan = TreatmentPlan::build(story, &cells);
+        let (transforms, corrections) = clusters.iter().enumerate().map(|(i, cluster)| {
+            let rule = plan.cell_resolved(i).map_or_else(Affine64::default, |r| r.transform);
+            let correction = caret_correction(rule, cluster.origin, cluster.advance, &cluster.stops);
+            (correction.compose(rule).canonical(), correction)
+        }).unzip();
+        Self { by_first_base: cells_by_first_base(story, &cells), plan, cells, transforms, corrections, cell_of_cluster }
+    }
+
+    pub fn cluster(&self, index: usize) -> Option<(&CellBox, Affine64)> {
+        let cell = (*self.cell_of_cluster.get(index)?)?;
+        Some((&self.cells[cell], self.transforms[cell]))
+    }
+
+    pub fn first_bases(&self) -> impl Iterator<Item = usize> {
+        self.by_first_base.iter().map(|&(byte, _)| byte)
+    }
+
+    fn cells_on(&self, range: TextRange) -> impl Iterator<Item = usize> {
+        let at = |byte: u64| self.by_first_base.partition_point(|&(first, _)| (first as u64) < byte);
+        let hit = at(range.start)..at(range.start.saturating_add(range.len));
+        self.by_first_base[hit].iter().map(|&(_, cell)| cell)
+    }
+
+    pub fn targets(&self, range: TextRange) -> impl Iterator<Item = (&CellBox, Affine64)> {
+        self.cells_on(range).map(|cell| (&self.cells[cell], self.transforms[cell]))
+    }
+
+    pub fn correction_on(&self, range: TextRange) -> Affine64 {
+        self.cells_on(range).next().map_or_else(Affine64::default, |cell| self.corrections[cell])
+    }
+}
+
+pub fn trailing_advance_delta(
+    story: &Story,
+    unit_start: usize,
+    unit_end: usize,
+    next_non_break_first_base: Option<usize>,
+    same_source_as_next: bool,
+    em_size: f64,
+) -> f64 {
+    if same_source_as_next {
+        return 0.0;
+    }
+    let fb = first_base_byte(&story.text, unit_start, unit_end);
     let mut delta = 0.0f64;
     for sp in story.spans.iter() {
         let SpanBody::Treatment(tr) = &sp.body else {
@@ -292,38 +627,72 @@ pub fn trailing_advance_delta(story: &Story, unit_start: usize, unit_end: usize,
         let Some(adv) = tr.advance else {
             continue;
         };
-        let sp_end = (sp.range.start + sp.range.len) as usize;
-        if unit_start < sp_end && unit_end >= sp_end {
-            delta += resolve_length(adv, em_size);
+        let sp_start = sp.range.start as usize;
+        let sp_end = sp_start.saturating_add(sp.range.len as usize);
+        if fb >= sp_start && fb < sp_end {
+            let is_last = match next_non_break_first_base {
+                Some(nb) => nb >= sp_end,
+                None => story
+                    .text
+                    .get(unit_end..sp_end)
+                    .is_none_or(|tail| tail.chars().all(|c| matches!(c, '\n' | '\u{2028}'))),
+            };
+            if is_last {
+                delta += resolve_length(adv, em_size);
+            }
         }
     }
     delta
 }
 
-pub fn span_requires_ligature_split(spans: &[Span], seam_byte: usize) -> bool {
-    for sp in spans {
+pub fn paragraph_seams(story: &Story, display: &[DisplayChar]) -> Vec<bool> {
+    let mut seams = vec![false; display.len()];
+    let (Some(first), Some(last)) = (display.first(), display.last()) else { return seams };
+    let (para_start, para_end) = (first.story_start, last.story_end);
+    for (idx, pair) in display.windows(2).enumerate() {
+        seams[idx + 1] = pair[0].char_style != pair[1].char_style
+            && pair[1].is_grapheme_start
+            && pair[0].story_start != pair[1].story_start
+            && paints_differ(&story.chars[pair[0].char_style], &story.chars[pair[1].char_style]);
+    }
+    let mark_byte = |seams: &mut [bool], byte: usize| {
+        if byte <= para_start || byte >= para_end {
+            return;
+        }
+        let idx = display.partition_point(|d| d.story_start < byte);
+        if idx > 0
+            && idx < display.len()
+            && display[idx].story_start == byte
+            && display[idx].story_start != display[idx - 1].story_start
+        {
+            seams[idx] = true;
+        }
+    };
+    for sp in &story.spans {
         let s = sp.range.start as usize;
+        if s >= para_end {
+            break;
+        }
+        let SpanBody::Treatment(tr) = &sp.body else {
+            continue;
+        };
         let e = s.saturating_add(sp.range.len as usize);
-        match &sp.body {
-            SpanBody::Treatment(tr) => {
-                if tr.unit == Some(TreatmentUnit::EachLetter) && seam_byte > s && seam_byte < e {
-                    let has_per_letter_pivot = tr.transform.is_some()
-                        || tr.offset.is_some()
-                        || tr.pivot.is_some();
-                    if has_per_letter_pivot {
-                        return true;
-                    }
-                }
-                if s == seam_byte || e == seam_byte {
-                    return true;
+        if e <= para_start {
+            continue;
+        }
+        mark_byte(&mut seams, s);
+        mark_byte(&mut seams, e);
+        if tr.unit == Some(TreatmentUnit::EachLetter) {
+            let lo = display.partition_point(|d| d.story_start < s).max(1);
+            let hi = display.partition_point(|d| d.story_start < e);
+            for idx in lo..hi {
+                if display[idx].is_grapheme_start
+                    && display[idx].story_start != display[idx - 1].story_start
+                {
+                    seams[idx] = true;
                 }
             }
-            SpanBody::Pair(p) if s + p.seam as usize == seam_byte => {
-                return true;
-            }
-            _ => {}
         }
     }
-    let _ = WritingMode::HorizontalTb;
-    false
+    seams
 }
