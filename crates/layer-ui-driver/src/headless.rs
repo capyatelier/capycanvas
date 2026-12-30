@@ -1168,11 +1168,14 @@ mod tests {
     use ctk_render::test_support::HeldPipelines;
     use ctk_runtime::state::{CompSender, RuntimeCore, ShellUiSender};
 
-    struct WithoutPrewarm(Box<HeadlessRuntimePlatform>);
+    #[derive(Clone)]
+    struct Prewarm(Option<Arc<Mutex<Option<JobLane>>>>);
 
-    struct LanesWithoutPrewarm(Arc<dyn LoopHost>);
+    struct WithPrewarm(Box<HeadlessRuntimePlatform>, Prewarm);
 
-    impl LoopHost for LanesWithoutPrewarm {
+    struct PrewarmLanes(Arc<dyn LoopHost>, Prewarm);
+
+    impl LoopHost for PrewarmLanes {
         fn clock(&self) -> Arc<dyn RuntimeClock> {
             self.0.clock()
         }
@@ -1180,16 +1183,20 @@ mod tests {
             self.0.register(stage, name)
         }
         fn job_lane(&self, name: &str) -> Result<JobLane, String> {
-            if name == "ui-shader-prewarm" { Err("no prewarm thread".into()) } else { self.0.job_lane(name) }
+            if name != "ui-shader-prewarm" { return self.0.job_lane(name); }
+            let started = self.1.0.as_ref().ok_or("no prewarm thread")?;
+            let lane = self.0.job_lane(name)?;
+            *started.lock().unwrap() = Some(lane.clone());
+            Ok(lane)
         }
         fn exit_signal(&self) -> (ctk_runtime::platform::ExitNotice, Box<dyn ctk_runtime::platform::ShellJoin>) {
             self.0.exit_signal()
         }
     }
 
-    impl RuntimePlatform<HeadlessEmbeddedHost> for WithoutPrewarm {
+    impl RuntimePlatform<HeadlessEmbeddedHost> for WithPrewarm {
         fn loop_host(&self) -> Arc<dyn LoopHost> {
-            Arc::new(LanesWithoutPrewarm(self.0.loop_host()))
+            Arc::new(PrewarmLanes(self.0.loop_host(), self.1.clone()))
         }
         fn accessibility_factory(&self) -> AccessibilityFactory {
             self.0.accessibility_factory()
@@ -1207,10 +1214,26 @@ mod tests {
 
     #[test]
     fn launch_presents_with_lazy_pipelines_when_the_prewarm_lane_is_unavailable() {
-        let headless = HeadlessApp::launch_on(HeadlessAppConfig::default(), |platform| Box::new(WithoutPrewarm(platform))).unwrap();
+        let headless = HeadlessApp::launch_on(HeadlessAppConfig::default(), |platform| Box::new(WithPrewarm(platform, Prewarm(None)))).unwrap();
         headless.wait_ready(Duration::from_secs(30)).unwrap();
         assert!(headless.app().ui_presents() > 0);
         headless.close();
+    }
+
+    #[test]
+    fn closing_waits_for_the_last_shader_prewarm_job() {
+        let started = Arc::new(Mutex::new(None));
+        let prewarm = Prewarm(Some(started.clone()));
+        let headless = HeadlessApp::launch_on(HeadlessAppConfig::default(), |platform| Box::new(WithPrewarm(platform, prewarm))).unwrap();
+        headless.wait_ready(Duration::from_secs(30)).unwrap();
+        let finished = Arc::new(AtomicBool::new(false));
+        let done = finished.clone();
+        started.lock().unwrap().take().unwrap().submit(Box::new(move || {
+            std::thread::sleep(Duration::from_millis(500));
+            done.store(true, Ordering::Release);
+        }));
+        headless.close();
+        assert!(finished.load(Ordering::Acquire), "the app closed while a shader job still ran");
     }
 
     struct WithHeldPipelines(Box<HeadlessRuntimePlatform>, HeldPipelines);

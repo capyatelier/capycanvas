@@ -1,7 +1,7 @@
 use crate::compositor::start_compositor_loop;
 use crate::pacing::PresentationClock;
 use crate::platform::{
-    COMPOSITOR_STAGE, FormFactor, GpuBackendFactory, LoopHost, RuntimePlatform, ShellHandle, ShellJoin, ShellLaunchConfig, Teardown, UI_STAGE,
+    COMPOSITOR_STAGE, FormFactor, GpuBackendFactory, JobLane, LoopHost, RuntimePlatform, ShellHandle, ShellJoin, ShellLaunchConfig, Teardown, UI_STAGE,
 };
 use crate::router::ContentEventSink;
 use crate::services::PlatformServices;
@@ -28,6 +28,7 @@ pub struct CtkAppHost<App: CtkApp> {
     gpu_factory: Arc<dyn GpuBackendFactory>,
     ui_thread: Option<Box<dyn ShellJoin>>,
     comp_thread: Option<Box<dyn ShellJoin>>,
+    shader_prewarm: Option<JobLane>,
     shell_join: Option<Box<dyn ShellJoin>>,
     closed: bool,
 }
@@ -79,9 +80,10 @@ impl<App: CtkApp> CtkAppHost<App> {
             shell_ready.shell.clone(),
             shell_ready.services.clone(),
         )?;
+        let shader_prewarm = loop_host.job_lane("ui-shader-prewarm").ok();
         let comp_thread = start_compositor_loop::<App>(
             comp_slot,
-            loop_host.job_lane("ui-shader-prewarm").ok(),
+            shader_prewarm.clone(),
             pipeline_compiler,
             shell_ready.compositor,
             gpu_factory.clone(),
@@ -105,6 +107,7 @@ impl<App: CtkApp> CtkAppHost<App> {
                 gpu_factory,
                 ui_thread: Some(ui_thread),
                 comp_thread: Some(comp_thread),
+                shader_prewarm,
                 shell_join: Some(shell_join),
                 closed: false,
             },
@@ -254,6 +257,7 @@ impl<App: CtkApp> CtkAppHost<App> {
             })
             .after(self.ui_thread.take())
             .after(self.comp_thread.take())
+            .after(self.shader_prewarm.take().map(|lane| self.loop_host.lane_end(lane)))
             .then(move || {
                 shell.send(ShellCmd::CloseWindow);
                 shell.stop();

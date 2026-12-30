@@ -193,7 +193,7 @@ pub fn channel<T>(waker: Arc<dyn LoopWaker>) -> (ChannelSender<T>, mpsc::Receive
 
 pub type ExitNotice = Job;
 
-pub trait ShellJoin: Send + 'static {
+pub trait ShellJoin: MaybeSend + 'static {
     fn join(self: Box<Self>);
 
     fn on_exit(self: Box<Self>, done: ExitNotice) {
@@ -639,6 +639,11 @@ pub trait LoopHost: Send + Sync + 'static {
     fn job_lane(&self, name: &str) -> Result<JobLane, String>;
     fn exit_signal(&self) -> (ExitNotice, Box<dyn ShellJoin>);
 
+    fn lane_end(&self, lane: JobLane) -> Box<dyn ShellJoin> {
+        let (last_job, end) = self.exit_signal();
+        Box::new(LaneEnd { lane, last_job, end })
+    }
+
     fn worker_lane(&self, name: &str) -> Result<WorkerLane, String> {
         self.job_lane(name).map(lane_workers)
     }
@@ -677,6 +682,19 @@ impl Teardown {
                 Some(TeardownStep::Exit(join)) => return join.on_exit(Box::new(move || self.start(done))),
             }
         }
+    }
+}
+
+struct LaneEnd {
+    lane: JobLane,
+    last_job: ExitNotice,
+    end: Box<dyn ShellJoin>,
+}
+
+impl ShellJoin for LaneEnd {
+    fn join(self: Box<Self>) {
+        self.lane.submit(self.last_job);
+        self.end.join();
     }
 }
 
