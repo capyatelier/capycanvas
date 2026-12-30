@@ -56,7 +56,7 @@ pub use export_presets::ExportPresetStore;
 pub mod saved_settings;
 pub use saved_settings::SettingsStore;
 pub mod recovery;
-#[cfg(target_arch="wasm32")]
+#[cfg(any(target_arch = "wasm32", test))]
 pub mod browser_recovery;
 #[cfg(target_arch="wasm32")]
 pub use layer_web_store::raw_transport as browser_store_transport;

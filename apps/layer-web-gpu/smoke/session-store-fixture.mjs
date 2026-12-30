@@ -53,7 +53,7 @@ function install() {
       if(await sha256(data)!==reference.sha256)throw Error('Checkpoint metadata checksum failed');
       const packed=JSON.parse(decoder.decode(data));return {...reference,metadata:packed.session??packed};
     }
-    return {sequence:heads[0].sequence,current:await generation(heads[0].current),previous:await generation(heads[0].previous)};
+    return {sequence:heads[0].sequence,mark:heads[0].mark??null,current:await generation(heads[0].current),previous:await generation(heads[0].previous)};
   }
   const snapshot=key=>index(`drawings/${key}`);
   async function drawing(id) {

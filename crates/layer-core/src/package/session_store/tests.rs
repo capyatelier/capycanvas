@@ -592,9 +592,21 @@
             for (index, key) in ["drawing-a", "drawing-b"].into_iter().enumerate() {
                 assert!(!root.join(key).exists()); assert_eq!(session_history(&packed.join(key)), expected[index]);
             }
-            collect_unreferenced_stores(root, &BTreeSet::new(), &AtomicBool::new(false)).wait();
+            sweep_root(root, &BTreeSet::new(), &AtomicBool::new(false));
             assert!(!packed.join(".lock").exists()); assert!(packed.join("drawing-a/head.json").is_file()); assert!(packed.join("drawing-b/head.json").is_file());
         }
+    }
+    fn sweep_root(root: &Path, reachable: &BTreeSet<String>, cancelled: &AtomicBool) -> usize {
+        let mut retired = 0;
+        for entry in fs::read_dir(root).into_iter().flatten().flatten() {
+            if cancelled.load(Ordering::Acquire) { break; }
+            if entry.file_name().to_str().is_some_and(|key| !reachable.contains(key))
+                && let Ok(SweepClaim::Claimed(store)) = claim_sweep_path(&entry.path())
+                && store.is_deletable().wait().unwrap_or(false) && store.destroy().wait().is_ok() {
+                retired += 1;
+            }
+        }
+        retired
     }
     fn many_tiles(count: u32) -> Captured {
         let mut document = Document::new(PortableId::random(), 50 * 256, count.div_ceil(50) * 256,
@@ -839,7 +851,7 @@
         checkpoint(&mut upgraded_store, &captured(&capture, json!({"marker":42})), &AtomicBool::new(false)).unwrap();
         drop(opened); drop(upgraded_store);
         let newest = session_history(&upgraded);
-        collect_unreferenced_stores(&root.0, &BTreeSet::new(), &AtomicBool::new(false)).wait();
+        sweep_root(&root.0, &BTreeSet::new(), &AtomicBool::new(false));
         assert_eq!(session_history(&upgraded), newest);
         let downgrade = root.0.join("new-legacy-window"); create_directory(&downgrade).unwrap();
         fs::write(downgrade.join("window.json"), b"fresh downgrade membership").unwrap();
@@ -1236,10 +1248,10 @@
         drop(store);
         assert!(OwnerLock::claim(&directory.0.join(".lock")).unwrap().is_none());
         assert!(SessionStore::open(&directory.0).wait().is_err());
-        collect_unreferenced_stores(&root.0, &BTreeSet::new(), &AtomicBool::new(false)).wait();
+        sweep_root(&root.0, &BTreeSet::new(), &AtomicBool::new(false));
         assert_eq!(count(&directory.0.join("packs")), 1);
         drop(bytes); drop(pack); drop(live); drop(original);
-        collect_unreferenced_stores(&root.0, &BTreeSet::new(), &AtomicBool::new(false)).wait();
+        sweep_root(&root.0, &BTreeSet::new(), &AtomicBool::new(false));
         assert_eq!(count(&directory.0.join("packs")), 0);
         assert_eq!(count(&directory.0.join("generations")), 0);
         assert!(directory.0.join(".lock").exists());
@@ -1413,8 +1425,8 @@
         fs::write(orphan.path.join("head.json"), b"invalid").unwrap();
         drop(orphan); drop(kept);
         let reachable = ["kept".into()].into();
-        assert_eq!(collect_unreferenced_stores(&root.0, &reachable, &AtomicBool::new(true)).wait(), 0);
-        collect_unreferenced_stores(&root.0, &reachable, &cancel).wait();
+        assert_eq!(sweep_root(&root.0, &reachable, &AtomicBool::new(true)), 0);
+        sweep_root(&root.0, &reachable, &cancel);
         assert!(head_path(&root.0.join("kept")).is_file());
         assert!(head_path(&root.0.join("writer")).is_file());
         assert!(!root.0.join("orphan/head.json").exists());
@@ -1423,7 +1435,7 @@
         assert_eq!(fs::read(unrecognized.join("keep")).unwrap(), b"user bytes");
         assert!(head_path(&root.0.join("unpublished")).is_file());
         drop(reader); drop(live); drop(prepared);
-        collect_unreferenced_stores(&root.0, &reachable, &cancel).wait();
+        sweep_root(&root.0, &reachable, &cancel);
         assert_eq!(count(&root.0.join("orphan/packs")), 0);
         assert!(head_path(&root.0.join("writer")).is_file());
         assert!(root.0.join("orphan/.lock").is_file());
@@ -1441,7 +1453,7 @@
         assert_eq!(count(&path.join("generations")), 1);
         drop(store);
         assert!(SessionStore::open(&path).wait().is_err());
-        collect_unreferenced_stores(&root.0, &BTreeSet::new(), &AtomicBool::new(false)).wait();
+        sweep_root(&root.0, &BTreeSet::new(), &AtomicBool::new(false));
         assert!(!path.join("head.json").exists());
         assert_eq!(count(&path.join("resources")), 0);
         assert_eq!(count(&path.join("generations")), 0);
@@ -1456,16 +1468,21 @@
         let cancel = AtomicBool::new(false);
         let mut store = SessionStore::open(&path).wait().unwrap();
         checkpoint(&mut store, &capture(1), &cancel).unwrap();
-        store.prepare_retirement().wait().unwrap();
+        store.mark_unneeded().wait().unwrap();
         drop(store);
-        collect_unreferenced_stores(&root.0, &["closing".into()].into(), &cancel).wait();
+        sweep_root(&root.0, &["closing".into()].into(), &cancel);
         let mut store = SessionStore::open(&path).wait().unwrap();
         assert_eq!(marker(&mut store), 1);
         checkpoint(&mut store, &capture(2), &cancel).unwrap();
         assert_eq!(marker(&mut store), 2);
         assert!(!path.join(".retired").exists());
         drop(store);
-        collect_unreferenced_stores(&root.0, &BTreeSet::new(), &cancel).wait();
+        assert_eq!(sweep_root(&root.0, &BTreeSet::new(), &cancel), 0);
+        let mut store = SessionStore::open(&path).wait().unwrap();
+        assert_eq!(marker(&mut store), 2);
+        store.mark_unneeded().wait().unwrap();
+        drop(store);
+        sweep_root(&root.0, &BTreeSet::new(), &cancel);
         assert_eq!(count(&path.join("resources")), 0);
         assert_eq!(count(&path.join("generations")), 0);
         assert!(SessionStore::open(&path).wait().is_err());
@@ -1499,10 +1516,10 @@
             checkpoint(&mut store, &capture(2), &cancel).unwrap();
             drop(store);
             atomic_replace(&path.join(marker), bytes).unwrap();
-            assert_eq!(collect_unreferenced_stores(&root.0, &BTreeSet::new(), &cancel).wait(), 1);
+            assert_eq!(sweep_root(&root.0, &BTreeSet::new(), &cancel), 1);
             assert!(!head_path(&path).exists() && !path.join("generations").exists());
             assert!(SessionStore::open(&path).wait().is_err());
-            assert_eq!(collect_unreferenced_stores(&root.0, &BTreeSet::new(), &cancel).wait(), 0);
+            assert_eq!(sweep_root(&root.0, &BTreeSet::new(), &cancel), 0);
             fs::remove_dir_all(path).unwrap();
         }
     }
@@ -1553,7 +1570,7 @@
         for name in ["resources", "generations"] {
             let path = root.0.join(name); let mut store = SessionStore::open(&path).wait().unwrap();
             checkpoint(&mut store, &capture(1), &cancel).unwrap();
-            store.prepare_retirement().wait().unwrap();
+            store.mark_unneeded().wait().unwrap();
             let target = outside.0.join(format!("{}.{}", PortableId::random(), if name == "resources" { "bin" } else { "json" }));
             fs::write(&target, b"outside user bytes").unwrap();
             let retained = path.join(format!("original-{name}"));
@@ -1566,7 +1583,7 @@
             assert!(NativeTransport::new(path.clone()).list(name).wait().is_err());
             drop(store);
             assert!(SessionStore::open(&path).wait().is_err());
-            assert_eq!(collect_unreferenced_stores(&root.0, &BTreeSet::new(), &cancel).wait(), 0);
+            assert_eq!(sweep_root(&root.0, &BTreeSet::new(), &cancel), 0);
             assert_eq!(fs::read(&target).unwrap(), b"outside user bytes");
             assert!(head_path(&path).is_file());
             fs::remove_file(path.join(name)).unwrap();
@@ -2049,4 +2066,90 @@
         let mut loaded=recovered.load(ProjectLimits::default(),&cancel).wait().unwrap().unwrap();
         assert_eq!(loaded.metadata.value["marker"],22,"safe head.0 survives torn retry of head.1");
         assert!(loaded.editor.undo().unwrap());
+    }
+
+    #[test]
+    fn mark_unneeded_writes_both_slots_clears_inherited_retiring_and_compaction_carries_it() {
+        use super::metadata::tests::{Memory, Unflushed};
+        let cancel = AtomicBool::new(false);
+        let disk = Memory::default();
+        let open_mem = |disk: &Memory| {
+            SessionStore::open_transport(
+                PathBuf::from(format!("mem-mark-{}", PortableId::random())),
+                Arc::new(disk.clone()),
+                Arc::new(()),
+                ReadCache::process(),
+            )
+            .wait()
+        };
+        let mut store = open_mem(&disk).unwrap();
+        checkpoint(&mut store, &capture(1), &cancel).unwrap();
+        io::create(&disk, ".retiring", b"retiring\n", &cancel).wait().unwrap();
+        assert!(io::marker(&disk, ".retiring").wait().unwrap());
+        assert!(holds_checkpoint_io(&disk).wait().unwrap(), "old .retiring with unmarked readable head is still offered");
+        store.mark_unneeded().wait().unwrap();
+        assert!(!io::marker(&disk, ".retiring").wait().unwrap(), "inherited .retiring removed durably");
+        let published = head::read(&disk).wait().unwrap().unwrap();
+        assert!(published.paired, "mark writes both head slots");
+        assert_eq!(published.head.mark, Some(HeadMark::Unneeded));
+        assert!(is_deletable_io(&disk).wait().unwrap());
+        assert!(!holds_checkpoint_io(&disk).wait().unwrap(), "marked Unneeded copy is not offered behind a set-aside list");
+
+        let remapped = Head { mark: published.head.mark.clone(), ..published.head.clone() };
+        assert_eq!(remapped.mark, Some(HeadMark::Unneeded));
+
+        checkpoint(&mut store, &capture(2), &cancel).unwrap();
+        let after_cp = head::read(&disk).wait().unwrap().unwrap();
+        assert_eq!(after_cp.head.mark, None, "later checkpoint clears mark");
+        assert!(!is_deletable_io(&disk).wait().unwrap());
+        assert!(holds_checkpoint_io(&disk).wait().unwrap());
+        drop(store);
+
+        let corrupt_disk = Memory::default();
+        let mut store = open_mem(&corrupt_disk).unwrap();
+        checkpoint(&mut store, &capture(3), &cancel).unwrap();
+        drop(store);
+        {
+            let mut inner = corrupt_disk.0.lock().unwrap();
+            for slot in ["head.0", "head.1"] {
+                if let Some(member) = inner.files.get_mut(slot) {
+                    member.visible = vec![0; head::SLOT_BYTES];
+                    member.durable = Some(vec![0; head::SLOT_BYTES]);
+                }
+            }
+        }
+        assert!(holds_checkpoint_io(&corrupt_disk).wait().unwrap(), "corrupt without note is still offered behind an unreadable list");
+        assert!(!is_deletable_io(&corrupt_disk).wait().unwrap(), "corrupt without note is not deletable");
+        let mut rstore = SessionStore::retirement_transport(
+            PathBuf::from(format!("mem-corrupt-{}", PortableId::random())),
+            Arc::new(corrupt_disk.clone()),
+            Arc::new(()),
+        )
+        .wait()
+        .unwrap()
+        .unwrap();
+        corrupt_disk.0.lock().unwrap().unreadable = Some("head.1");
+        assert!(rstore.mark_unneeded().wait().is_err(), "I/O error must not write .retiring");
+        assert!(!io::marker(&corrupt_disk, ".retiring").wait().unwrap());
+        corrupt_disk.0.lock().unwrap().unreadable = None;
+        rstore.mark_unneeded().wait().unwrap();
+        assert!(io::marker(&corrupt_disk, ".retiring").wait().unwrap(), "proved corrupt writes .retiring");
+        assert!(!holds_checkpoint_io(&corrupt_disk).wait().unwrap(), "noted corrupt copy is no longer offered");
+        assert!(is_deletable_io(&corrupt_disk).wait().unwrap());
+        drop(rstore);
+
+        let meta_disk = Memory::default();
+        let meta = MetadataStore::new(Arc::new(meta_disk.clone()), 1024);
+        meta.publish(b"v1").wait().unwrap();
+        meta_disk.0.lock().unwrap().files.remove("head.0");
+        assert!(!head::read(&meta_disk).wait().unwrap().unwrap().paired);
+        let flushes_before = meta_disk.0.lock().unwrap().head_flushes;
+        meta.confirm().wait().unwrap();
+        assert!(head::read(&meta_disk).wait().unwrap().unwrap().paired);
+        assert!(meta_disk.0.lock().unwrap().head_flushes > flushes_before);
+        let flushes_paired = meta_disk.0.lock().unwrap().head_flushes;
+        meta.confirm().wait().unwrap();
+        assert_eq!(meta_disk.0.lock().unwrap().head_flushes, flushes_paired, "confirm skips already paired slots");
+        meta_disk.restart(Unflushed::Lost);
+        assert_eq!(meta.read().wait().unwrap(), Some(b"v1".to_vec()));
     }

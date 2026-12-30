@@ -32,6 +32,14 @@ impl MetadataStore {
         for name in ["head.0","head.1",".damaged"] {crate::package::storage_budget::remove(&*self.io,name).await?;}
         Ok(())
     }
+    pub async fn confirm(&self)->Result<(),String> {
+        let Some(published)=self.published().await? else {return Ok(());};
+        self.generation(&published.head.current).await?;
+        if !published.paired {
+            let sequence=head::pair(&*self.io,published.sequence-1,&published.head).await?;
+            self.confirmed.store(sequence,Ordering::Release);
+        }Ok(())
+    }
     pub async fn publish(&self,bytes:&[u8])->Result<(),String> {
         if bytes.len() as u64>self.limit {return Err("Saved session is too large".into());}
         let confirmed=self.confirmed.swap(0,Ordering::AcqRel);let (mut sequence,mut previous)=(1,None);
@@ -45,7 +53,7 @@ impl MetadataStore {
         let mut reservation=crate::package::storage_budget::reserve(&*self.io,bytes.len() as u64+HEADS).await?;
         let created=io::create(&*self.io,&format!("generations/{generation}.json"),bytes,&cancelled).await;
         reservation.written(bytes.len() as u64)?;created?;
-        let head=Head {current:Generation::new(generation,bytes),previous};
+        let head=Head {current:Generation::new(generation,bytes),previous,mark:None};
         let published=head::pair(&*self.io,sequence,&head).await;reservation.written(HEADS)?;let sequence=published?;
         let retained=std::iter::once(head.current.id).chain(head.previous.map(|generation|generation.id)).collect();
         io::clean(&*self.io,"generations",&retained,".json").await?;
@@ -196,7 +204,7 @@ pub(super) mod tests {
     fn released(names:&[u8])->Memory {
         let disk=Memory::default();let mut previous=None;
         for count in 1..=names.len() {
-            let (id,bytes)=(PortableId::random(),&names[..count]);let head=Head {current:Generation::new(id,bytes),previous:previous.take()};
+            let (id,bytes)=(PortableId::random(),&names[..count]);let head=Head {current:Generation::new(id,bytes),previous:previous.take(),mark:None};
             pollster::block_on(async {io::create(&disk,&format!("generations/{id}.json"),bytes,&AtomicBool::new(false)).await?;head::publish(&disk,count as u64-1,&head).await}).unwrap();
             previous=Some(head.current);
         }disk

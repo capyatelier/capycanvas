@@ -152,9 +152,9 @@ try {
     await until(`sessionStoreFixture.windows().then(windows => windows.some(({manifest}) => manifest?.generation > ${generation}), () => false)`, 'the relaunch claims the listed window');
     await until(adopted(keys), step);
   };
-  const stored = `Promise.all([sessionStoreFixture.windows(), ...${drawings}.map(key => sessionStoreFixture.files(key))]).then(([windows, ...folders]) => folders.map((files, index) => {
-    const names = Object.keys(files), listed = windows.some(({manifest}) => manifest?.drawings.some(drawing => drawing.key === ${drawings}[index]));
-    return [listed && 'listed', names.includes('.retiring') && 'marked', names.join() === '.retired' ? 'swept' : 'kept'].filter(Boolean).join(' ');
+  const stored = `Promise.all([sessionStoreFixture.windows(), ...${drawings}.map(async key => [key, await sessionStoreFixture.files(key), await sessionStoreFixture.index('drawings/' + key)])]).then(([windows, ...copies]) => copies.map(([key, files, head]) => {
+    const listed = windows.some(({manifest}) => manifest?.drawings.some(drawing => drawing.key === key));
+    return [listed && 'listed', head?.mark && 'marked', Object.keys(files).join() === '.retired' ? 'swept' : 'kept'].filter(Boolean).join(' ');
   }).sort().join())`;
   const reaches = async (expected, step) => {
     await until(`${stored}.then(value => value === '${expected}', () => false)`, step, 30000).catch(() => {});
@@ -178,8 +178,11 @@ try {
 
   const others = [await openTab(), await openTab()];
   await windowsHeld(3);
+  await cdp.evaluate(`Promise.all([navigator.locks.query(), sessionStoreFixture.windows()]).then(([{held}, windows]) => Promise.all(held.map(({name}) => name.replace('capy-session-store:', ''))
+    .filter(path => path.startsWith('windows/') && !windows.some(({key}) => path === 'windows/' + key))
+    .map(path => sessionStoreFixture.publish(path, {generation: 1, drawings: [], active: 0, clean_exit: false, restoring: [], blocked: []}))))`);
   await discard(/^File$/, /^Close$/);
-  await reaches('marked kept,swept', 'a drawing closed beside other tabs is marked');
+  await reaches('marked kept,swept', 'a drawing closed beside tabs that have a list is marked');
   await navigate('/seed.html');
   for (const targetId of others) await cdp.call('Target.closeTarget', {targetId}, null);
   await windowsHeld(0);
@@ -259,7 +262,10 @@ try {
   assert.equal(await cdp.evaluate(closed), 'kept', 'a start that adopts nothing sweeps nothing');
   refused = null;
   await starts('kept+moved', 'the next start adopts the whole batch');
-  assert.equal(await cdp.evaluate(closed), 'swept', 'and sweeps the closed drawing');
+  await navigate('/seed.html');
+  await windowsHeld(0);
+  await relaunch();
+  await until(`${closed}.then(value => value === 'swept')`, 'a start without another tab sweeps the closed drawing');
 
   await stores('An import record that cannot be read', {...both, ...uncopied, imports: unfinished});
   refused = {path: 'imports'};
@@ -329,8 +335,9 @@ try {
   await listed('moved', 'nothing more is offered while another tab is open');
   assert.match(await files(), /\.damaged/, 'its list may name the drawings');
   await freed();
-  for (refused of [{path: '.away/head'}, {path: `drawings/${kept}`}, {path: `${one}/generations`, writes: true}]) {
-    await starts('moved', `nothing more is offered while ${refused.path} is refused`);
+  for (const [refuse, offered] of [[{path: '.away/head'}, 'moved'], [{path: `${one}/generations`, writes: true}, 'moved'], [{path: `drawings/${kept}`}, 'moved+new']]) {
+    refused = refuse;
+    await starts(offered, `only drawings that can be read and listed are offered while ${refused.path} is refused`);
     assert.match(await files(), /\.damaged/, 'the damaged list goes on protecting every drawing');
   }
   refused = null;

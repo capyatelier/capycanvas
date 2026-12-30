@@ -16,9 +16,31 @@ impl Generation {
         Self { id, sha256: Sha256::digest(metadata).iter().flat_map(|byte| [hex[(byte >> 4) as usize] as char, hex[(byte & 15) as usize] as char]).collect() }
     }
 }
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum HeadMark { Unneeded }
+
+pub enum SweepClaim<T = SessionStore> { Claimed(T), Missing, Busy }
+
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Head { current: Generation, previous: Option<Generation> }
+struct Head { current: Generation, previous: Option<Generation>, #[serde(default, skip_serializing_if = "Option::is_none")] mark: Option<HeadMark> }
+
+pub async fn holds_checkpoint_io(io:&dyn super::store_io::FileTransport)->Result<bool,String> {
+    if io::marker(io,".retired").await? {return Ok(false);}
+    match head::read_or_legacy_checked(io).await? {
+        head::HeadRead::Ready(Some(head),_)=>Ok(head.mark.is_none()),
+        head::HeadRead::Ready(None,_)=>Ok(false),
+        head::HeadRead::Corrupt(_)=>Ok(!io::marker(io,".retiring").await?),
+    }
+}
+pub async fn is_deletable_io(io:&dyn super::store_io::FileTransport)->Result<bool,String> {
+    let entries=io.list("").await?;
+    let terminal=entries.iter().any(|entry|entry.name==".retired");
+    if entries.is_empty() || terminal && entries.iter().all(|entry|matches!(entry.name.as_str(),".retired"|".lock")) {return Ok(false);}
+    if terminal || entries.iter().any(|entry|entry.name==".retiring") {return Ok(true);}
+    Ok(matches!(head::read_or_legacy_checked(io).await?,head::HeadRead::Ready(None,_)|head::HeadRead::Ready(Some(Head {mark:Some(HeadMark::Unneeded),..}),_)))
+}
 
 #[cfg(not(target_arch="wasm32"))]
 mod native;
@@ -268,11 +290,9 @@ impl DrawingStore {
     }
     pub async fn with_retirement_store<T>(&self,work:impl AsyncFnOnce(&mut SessionStore)->Result<T,String>)->Result<Option<T>,String> {
         let mut writer=WriterLease::take(&self.0.writer).await?;
-        if writer.store.is_none() {
-            writer.store=self.0.opener.open(&self.0.path,true).await?;
-        }
-        if writer.store.is_none() {return Ok(None);}
-        work(writer.store.as_mut().unwrap()).await.map(Some)
+        if let Some(store)=writer.store.as_mut() {return work(store).await.map(Some);}
+        let Some(mut store)=self.0.opener.open(&self.0.path,true).await? else {return Ok(None);};
+        work(&mut store).await.map(Some)
     }
 }
 
@@ -305,9 +325,7 @@ pub struct SessionStore {
     compaction_fallback:Option<Head>,
     unflushed:bool,
     storage_scope:Option<String>,
-    retirement:Option<RetirementGuard>,
 }
-pub type RetirementGuard=Arc<dyn Fn()->Result<Box<dyn Send>,String>+Send+Sync>;
 #[derive(Clone,Default)]
 struct GenerationRoots {resources:BTreeSet<PortableId>,packs:BTreeSet<PortableId>,identities:BTreeSet<PortableId>}
 struct StoreRoots {
@@ -342,7 +360,7 @@ fn claim_store_with(path:&Path,claim:impl FnOnce()->Result<Option<TransportClaim
 impl SessionStore {
     fn for_retirement(path:PathBuf,owner:Arc<StoreOwner>,writer:Arc<()>)->Self {
         Self {path,_owner:owner,_writer:writer,head:None,sequence:0,loaded:None,index:BTreeMap::new(),by_owner:BTreeMap::new(),append:None,
-            programs:BTreeMap::new(),reads:ReadCache::process(),generation_roots:BTreeMap::new(),published_capture:None,compaction:None,compaction_refusal:None,compaction_fallback:None,unflushed:false,storage_scope:None,retirement:None}
+            programs:BTreeMap::new(),reads:ReadCache::process(),generation_roots:BTreeMap::new(),published_capture:None,compaction:None,compaction_refusal:None,compaction_fallback:None,unflushed:false,storage_scope:None}
     }
     pub async fn retirement_transport(path:PathBuf,transport:Arc<dyn super::store_io::FileTransport>,lease:Arc<dyn Send+Sync>)->Result<Option<Self>,String> {
         let (owner,writer)=claim_store_with(&path,||Ok(Some((transport,lease))))?.ok_or("Recovery drawing is already open")?;
@@ -350,19 +368,12 @@ impl SessionStore {
         let missing=io::marker(&*store._owner.io,".retired").await? || store.layout_fault().await?.is_some();
         Ok((!missing).then_some(store))
     }
-    pub async fn collect_unreferenced_transport(path:PathBuf,transport:Arc<dyn super::store_io::FileTransport>,lease:Arc<dyn Send+Sync>)->bool {
-        let Ok(Some((owner,writer)))=claim_store_with(&path,||Ok(Some((transport,lease)))) else {return false;};
-        Self::collect_unreferenced_claim(path,owner,writer).await.unwrap_or(false)
+    pub async fn claim_sweep_transport(path:PathBuf,transport:Arc<dyn super::store_io::FileTransport>,lease:Arc<dyn Send+Sync>)->Result<SweepClaim,String> {
+        let Some((owner,writer))=claim_store_with(&path,||Ok(Some((transport,lease))))? else {return Ok(SweepClaim::Busy);};
+        Ok(SweepClaim::Claimed(Self::for_retirement(path,owner,writer)))
     }
-    async fn collect_unreferenced_claim(path:PathBuf,owner:Arc<StoreOwner>,writer:Arc<()>)->Result<bool,String> {
-        let entries=owner.io.list("").await?;
-        let terminal=io::marker(&*owner.io,".retired").await?;
-        let retiring=io::marker(&*owner.io,".retiring").await?;
-        if entries.iter().any(|entry|matches!(entry.name.as_str(),"head.0"|"head.1"|"head.json")) && !terminal && !retiring {return Ok(false);}
-        if entries.is_empty() || terminal && entries.iter().all(|entry|matches!(entry.name.as_str(),".retired"|".lock")) {return Ok(false);}
-        let mut store=Self::for_retirement(path,owner,writer);store.validate_layout().await?;
-        store.retire().await?;Ok(true)
-    }
+    pub async fn is_deletable(&self)->Result<bool,String> {is_deletable_io(&*self._owner.io).await}
+    pub async fn destroy(mut self)->Result<(),String> {self.retire().await}
     pub async fn open_transport(path:PathBuf,transport:Arc<dyn super::store_io::FileTransport>,lease:Arc<dyn Send+Sync>,reads:ReadCache)->Result<Self,String> {
         let (owner,writer)=claim_store_with(&path,||Ok(Some((transport,lease))))?.ok_or("Recovery drawing is already open")?;
         Self::initialize(path,owner,writer,reads).await
@@ -373,7 +384,7 @@ impl SessionStore {
         let unflushed=sequence>0 && head::flush(&*owner.io,sequence).await.is_err();
         if unflushed {sequence-=1;}
         let mut store=Self {path,_owner:owner,_writer:writer,head,sequence,loaded:None,
-            index:BTreeMap::new(),by_owner:BTreeMap::new(),append:None,programs:BTreeMap::new(),reads,generation_roots:BTreeMap::new(),published_capture:None,compaction:None,compaction_refusal:None,compaction_fallback:None,unflushed,storage_scope:None,retirement:None};
+            index:BTreeMap::new(),by_owner:BTreeMap::new(),append:None,programs:BTreeMap::new(),reads,generation_roots:BTreeMap::new(),published_capture:None,compaction:None,compaction_refusal:None,compaction_fallback:None,unflushed,storage_scope:None};
         if let Ok(facts)=store._owner.io.storage_facts().await {
             store.storage_scope=Some(facts.scope.clone());super::storage_budget::StorageBudget::process().publish(facts);
         }
@@ -460,7 +471,7 @@ impl SessionStore {
         let created=io::create(&*self._owner.io,&format!("generations/{generation}.json"),&metadata,cancelled).await;
         reservation.written(metadata.len() as u64)?;created?;
         let reference=Generation::new(generation,&metadata);
-        let head=Head {current:reference.clone(),previous:self.loaded.clone().or_else(||self.head.as_ref().map(|head|head.current.clone()))};
+        let head=Head {current:reference.clone(),previous:self.loaded.clone().or_else(||self.head.as_ref().map(|head|head.current.clone())),mark:None};
         check_cancelled(cancelled)?;
         self.unflushed=true;
         let published=head::publish(&*self._owner.io,self.sequence,&head).await;
@@ -801,23 +812,35 @@ impl SessionStore {
         resources.verify_pending().await?;Ok(session)
     }
 
-    pub fn guard_retirement(&mut self,guard:RetirementGuard)->Result<(),String> {
-        if self.retirement.is_some() {return Err("This drawing store already answers to its window".into());}
-        self.retirement=Some(guard);Ok(())
-    }
-    fn admit_retirement(&self)->Result<Option<Box<dyn Send>>,String> {self.retirement.as_ref().map(|guard|guard()).transpose()}
     pub async fn retire(&mut self)->Result<(),String> {
-        let _admitted=self.admit_retirement()?;
         self.validate_layout().await?;
         if !io::marker(&*self._owner.io,".retired").await? {io::create(&*self._owner.io,".retired",b"",&AtomicBool::new(false)).await?;}
         for name in [".retiring","head.0","head.1","head.json"] {super::storage_budget::remove(&*self._owner.io,name).await?;}
         self.head=None;self.loaded=None;self.programs.clear();self.compaction=None;self.compaction_fallback=None;self.compaction_refusal=None;self.unflushed=false;self.collect_garbage().await
     }
-    pub async fn prepare_retirement(&mut self)->Result<(),String> {
-        let _admitted=self.admit_retirement()?;
-        if io::marker(&*self._owner.io,".retired").await? {return Err("This drawing's session copy was retired".into());}
-        if !io::marker(&*self._owner.io,".retiring").await? {io::create(&*self._owner.io,".retiring",b"retiring\n",&AtomicBool::new(false)).await?;}
-        Ok(())
+    pub async fn mark_unneeded(&mut self)->Result<(),String> {
+        if io::marker(&*self._owner.io,".retired").await? {return Ok(());}
+        self.validate_layout().await?;
+        match head::read_or_legacy_checked(&*self._owner.io).await? {
+            head::HeadRead::Ready(Some(head),seq)=>{
+                let base=if self.head.is_some() {self.sequence}
+                    else if seq>0 && head::flush(&*self._owner.io,seq).await.is_err() {seq-1}
+                    else {seq};
+                super::storage_budget::remove(&*self._owner.io,".retiring").await?;
+                if self.compaction_fallback.is_none() {self.compaction_fallback=Some(head.clone());}
+                self.unflushed=true;
+                let marked=Head {mark:Some(HeadMark::Unneeded),..head};
+                let first=head::publish(&*self._owner.io,base,&marked).await?;
+                self.head=Some(marked.clone());self.sequence=first;
+                let second=head::publish(&*self._owner.io,first,&marked).await?;
+                self.sequence=second;self.compaction_fallback=None;self.unflushed=false;Ok(())
+            }
+            head::HeadRead::Ready(None,_)=>Ok(()),
+            head::HeadRead::Corrupt(_)=>{
+                if !io::marker(&*self._owner.io,".retiring").await? {io::create(&*self._owner.io,".retiring",b"retiring\n",&AtomicBool::new(false)).await?;}
+                Ok(())
+            }
+        }
     }
     pub async fn withdraw_retirement(&mut self)->Result<(),String> {
         super::storage_budget::remove(&*self._owner.io,".retiring").await

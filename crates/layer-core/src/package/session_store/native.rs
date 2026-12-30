@@ -314,26 +314,15 @@ pub(super) fn store_layout_with(path: &Path, terminal: bool) -> Result<bool, Str
         && metadata_optional(&path.join("packs"))?.is_none_or(|metadata| metadata.is_dir())
         && metadata_optional(&path.join("generations"))?.map_or(terminal, |metadata| metadata.is_dir()))
 }
-pub async fn collect_unreferenced_stores(root: &Path, reachable: &BTreeSet<String>, cancelled: &AtomicBool) -> usize {
-    let mut retired = 0;
-    for entry in fs::read_dir(root).into_iter().flatten().flatten() {
-        if cancelled.load(Ordering::Acquire) { break; }
-        if entry.file_name().to_str().is_some_and(|key| !reachable.contains(key)) && collect_unreferenced_store(&entry.path()).await.unwrap_or(false) { retired += 1; }
-    }
-    retired
-}
-async fn collect_unreferenced_store(path: &Path) -> Result<bool, String> {
-    if !store_layout_with(path, retired_store(path)?)? { return Ok(false); }
+pub fn claim_sweep_path(path: &Path) -> Result<SweepClaim, String> {
+    if !store_layout_with(path, retired_store(path)?)? { return Ok(SweepClaim::Missing); }
     let path = fs::canonicalize(path).map_err(|error| error.to_string())?;
-    let Some((owner, writer)) = claim_store(&path)? else { return Ok(false) };
-    SessionStore::collect_unreferenced_claim(path, owner, writer).await
+    let Some((owner, writer)) = claim_store(&path)? else { return Ok(SweepClaim::Busy); };
+    Ok(SweepClaim::Claimed(SessionStore::for_retirement(path, owner, writer)))
 }
 pub fn holds_checkpoint(path: &Path) -> Result<bool, String> {
-    if !metadata_optional(path)?.is_some_and(|metadata| metadata.is_dir()) || retired_store(path)? || metadata_optional(&path.join(".retiring"))?.is_some() { return Ok(false); }
-    for head in ["head.0", "head.1", "head.json"] {
-        if metadata_optional(&path.join(head))?.is_some() { return Ok(true); }
-    }
-    Ok(false)
+    if !metadata_optional(path)?.is_some_and(|metadata| metadata.is_dir()) { return Ok(false); }
+    pollster::block_on(holds_checkpoint_io(&super::super::store_io::NativeTransport::new(path.into())))
 }
 pub(super) fn retired_store(path: &Path) -> Result<bool, String> {
     Ok(metadata_optional(&path.join(".retired"))?.is_some())

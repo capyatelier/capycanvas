@@ -499,3 +499,21 @@ fn pixel_selection_history_survives_compaction_cold_open_and_shares_selection() 
     while original.redo().unwrap() {assert!(restored.redo().unwrap());check(&restored,&original);}
     assert!(!restored.redo().unwrap());
 }
+
+#[test]
+fn compaction_preserves_head_mark() {
+    let directory = Directory::new();
+    let mut store = open_store(&directory.0).wait().unwrap();
+    let previous = capture(151);
+    checkpoint(&mut store, &previous, 151);
+    let saved = capture(163);
+    checkpoint(&mut store, &saved, 163);
+    let old = sparse_dead_tail(&mut store);
+    store.mark_unneeded().wait().unwrap();
+    assert_eq!(store.head.as_ref().and_then(|h| h.mark.clone()), Some(HeadMark::Unneeded));
+    assert!(!finish(&mut store).is_empty());
+    assert!(!store.pack_path(old).exists());
+    assert_eq!(store.head.as_ref().and_then(|h| h.mark.clone()), Some(HeadMark::Unneeded));
+    let on_disk = head::read(&*store._owner.io).wait().unwrap().unwrap();
+    assert_eq!(on_disk.head.mark, Some(HeadMark::Unneeded));
+}

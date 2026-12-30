@@ -12172,6 +12172,88 @@ mod tests {
         assert_eq!(no_roots.close_window_count(), 1);
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn rec_failed_close_releases_store_on_mark_error_and_surfaces_list_error_until_next_checkpoint() {
+        use std::os::unix::fs::PermissionsExt;
+        let setup = |tag: &str| {
+            let directory = std::env::temp_dir().join(format!("capy-{tag}-{}", layer_core::PortableId::random()));
+            std::fs::create_dir_all(&directory).unwrap();
+            let roots = layer_host::StorageRoots::within(&directory);
+            let mut owner = super::fixture::OwnerFixture::released_detached(layer_ui::Platform::Gtk, roots.clone());
+            wait_recovery_ready(&mut owner);
+            let tab1 = owner.runtime().drawing_tabs.selected();
+            let before = paint_layer_count(&owner);
+            owner.dispatch(UiAction::Invoke { command: layer_ui::CommandId::AddLayer });
+            assert!(settle_until(&mut owner, |o| paint_layer_count(o) == before + 1));
+            assert!(settle_until(&mut owner, |o| o.runtime().recovery_live_keys().len() == 1));
+            let key1 = owner.runtime().recovery_live_keys()[0].clone();
+            let packed = roots.sessions().join("packed");
+            assert!(settle_until(&mut owner, |_| packed.join(&key1).join("head.1").exists()));
+            wait_recovery_idle(&mut owner);
+
+            let blank = layer_ui::startup_drawing(None, &layer_ui::Localizer::shared(layer_ui::UiLanguage::English), crate::test_memory_budget());
+            let (tx, _rx) = mpsc::channel();
+            owner.send(OwnerMsg::OpenProject(Box::new(blank), tx));
+            assert!(settle_until(&mut owner, |o| o.runtime().drawing_tabs.order().len() == 2 && o.runtime().drawing_tabs.selected() != tab1));
+            let tab2 = owner.runtime().drawing_tabs.selected();
+            let before2 = paint_layer_count(&owner);
+            owner.dispatch(UiAction::Invoke { command: layer_ui::CommandId::AddLayer });
+            assert!(settle_until(&mut owner, |o| paint_layer_count(o) == before2 + 1));
+            assert!(settle_until(&mut owner, |o| o.runtime().recovery_live_keys().len() == 2));
+            wait_recovery_idle(&mut owner);
+            (directory, roots, owner, tab1, tab2, key1, packed)
+        };
+
+        let (dir1, _roots1, mut owner1, tab1, tab2, key1, packed1) = setup("close-mark-err");
+        set_tree_mode(&packed1.join(&key1), 0o555);
+        owner1.send(OwnerMsg::CloseDrawingTab(tab1.to_string()));
+        assert!(settle_until(&mut owner1, |o| layer_ui::pending_close_confirm(&o.session().state().requests).is_some()));
+        let req1 = layer_ui::pending_close_confirm(&owner1.session().state().requests).unwrap().0;
+        owner1.send(OwnerMsg::RespondDocumentClose { id: req1, decision: layer_ui::CloseDecision::Discard, reply: None });
+        assert!(settle_until(&mut owner1, |o| o.runtime().drawing_tabs.order() == [tab2]));
+        assert!(settle_until(&mut owner1, |o| o.host_error().is_some()), "mark refusal surfaces error");
+        wait_recovery_idle(&mut owner1);
+        set_tree_mode(&packed1.join(&key1), 0o755);
+        let b2 = paint_layer_count(&owner1);
+        owner1.dispatch(UiAction::Invoke { command: layer_ui::CommandId::AddLayer });
+        assert!(settle_until(&mut owner1, |o| paint_layer_count(o) == b2 + 1));
+        std::thread::sleep(Duration::from_millis(layer_host::session_stores::SessionStores::checkpoint_interval_ms() + 100));
+        owner1.turn();
+        wait_recovery_idle(&mut owner1);
+        assert!(
+            pollster::block_on(layer_core::package::session_store::SessionStore::try_open(&packed1.join(&key1))).unwrap().is_some(),
+            "refused mark must release the closed drawing's store binding"
+        );
+        drop(owner1);
+        set_tree_mode(&packed1, 0o755);
+        let _ = std::fs::remove_dir_all(&dir1);
+
+        let (dir2, _roots2, mut owner2, tab1, tab2, key1, packed2) = setup("close-list-err");
+        std::fs::set_permissions(&packed2, std::fs::Permissions::from_mode(0o555)).unwrap();
+        owner2.send(OwnerMsg::CloseDrawingTab(tab1.to_string()));
+        assert!(settle_until(&mut owner2, |o| layer_ui::pending_close_confirm(&o.session().state().requests).is_some()));
+        let req2 = layer_ui::pending_close_confirm(&owner2.session().state().requests).unwrap().0;
+        owner2.send(OwnerMsg::RespondDocumentClose { id: req2, decision: layer_ui::CloseDecision::Discard, reply: None });
+        assert!(settle_until(&mut owner2, |o| o.runtime().drawing_tabs.order() == [tab2]));
+        wait_recovery_idle(&mut owner2);
+        assert!(settle_until(&mut owner2, |o| o.host_error().is_some()), "refused W after mark must show error to the owner");
+        assert!(
+            pollster::block_on(layer_core::package::session_store::SessionStore::try_open(&packed2.join(&key1))).unwrap().is_none(),
+            "frozen binding stays held while W is unconfirmed"
+        );
+
+        std::fs::set_permissions(&packed2, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let b2 = paint_layer_count(&owner2);
+        owner2.dispatch(UiAction::Invoke { command: layer_ui::CommandId::AddLayer });
+        assert!(settle_until(&mut owner2, |o| paint_layer_count(o) == b2 + 1));
+        assert!(settle_until(&mut owner2, |_| packed2.join(&key1).join(".retired").exists()), "next confirmed checkpoint finishes the close and sweeps copy");
+        wait_recovery_idle(&mut owner2);
+        drop(owner2);
+        set_tree_mode(&packed2, 0o755);
+        let _ = std::fs::remove_dir_all(&dir2);
+    }
+
     fn settle_answering_contexts(owner: &mut super::fixture::OwnerFixture, done: impl Fn(&super::fixture::OwnerFixture) -> bool) -> bool {
         let deadline = Instant::now() + Duration::from_secs(30);
         while !done(owner) && Instant::now() < deadline {

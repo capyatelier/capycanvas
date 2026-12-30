@@ -1020,7 +1020,7 @@ mod tests {
     #[cfg(not(target_arch="wasm32"))]
     #[test]
     fn camera_checkpoints_reuse_metadata_profiles_and_retirement_collects_them() {
-        use super::super::session_store::{SessionStore,collect_unreferenced_stores};
+        use super::super::session_store::{SessionStore,SweepClaim,claim_sweep_path};
         let root=std::env::temp_dir().join(format!("capy-session-profile-{}",PortableId::random()));let path=root.join("drawing");let cancel=AtomicBool::new(false);
         let editor=editor();let capture=editor.capture_session(editor.capture(1,Default::default()).unwrap()).unwrap();
         let bytes=crate::authored::Resource::from(vec![37;crate::color::source::MAX_PROFILE_BYTES]);let id=bytes.id();let profile=crate::color::ColorProfile::Icc(bytes);
@@ -1033,7 +1033,8 @@ mod tests {
         assert_eq!(std::fs::read_dir(path.join("packs")).unwrap().count(),1);
         let opened=pollster::block_on(store.load(ProjectLimits::default(),&cancel)).unwrap().unwrap();assert_eq!(opened.metadata.value["camera"],20);
         let crate::color::ColorProfile::Icc(bytes)=&opened.metadata.profiles[0] else{panic!()};assert_eq!(bytes.id(),id);assert_eq!(bytes.len(),crate::color::source::MAX_PROFILE_BYTES);
-        drop(opened);pollster::block_on(store.retire()).unwrap();drop(store);pollster::block_on(collect_unreferenced_stores(&root,&Default::default(),&cancel));
+        drop(opened);pollster::block_on(store.retire()).unwrap();drop(store);
+        if let Ok(SweepClaim::Claimed(s))=claim_sweep_path(&path) && pollster::block_on(s.is_deletable()).unwrap() {pollster::block_on(s.destroy()).unwrap();}
         assert!(!resource_path.exists());std::fs::remove_dir_all(root).unwrap();
     }
     #[test]

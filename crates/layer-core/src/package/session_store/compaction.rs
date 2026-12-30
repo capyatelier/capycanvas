@@ -269,7 +269,7 @@ impl SessionStore {
         if let Some(head)=self.head.clone() && publish_head {
             if self.compaction_fallback.is_none() {self.compaction_fallback=Some(head.clone());}
             for (old,new,_) in &remapped {if let Some(programs)=self.programs.get(&old.id).cloned() {self.programs.insert(new.id,programs);}}
-            let head=Head {current:generations[&head.current.id].clone(),previous:head.previous.map(|previous|generations[&previous.id].clone())};
+            let head=Head {current:generations[&head.current.id].clone(),previous:head.previous.map(|previous|generations[&previous.id].clone()),mark:head.mark};
             self.unflushed=true;
             let published=head::publish(&*self._owner.io,self.sequence,&head).await;
             reservation.as_mut().unwrap().written(head::SLOT_BYTES as u64)?;

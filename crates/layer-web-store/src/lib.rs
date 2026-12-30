@@ -153,14 +153,14 @@ pub async fn legacy_lock(kind:&'static str,name:&str)->Result<Option<Arc<dyn Sen
     Ok(lease(name,Some(kind),None).await?.map(|lease|lease as Arc<dyn Send+Sync>))
 }
 pub async fn transport(name:&str)->Result<Option<Arc<dyn FileTransport>>,String> {observed_transport(name,None).await}
+pub async fn transport_with_lease(name:&str)->Result<Option<(Arc<dyn FileTransport>,Arc<dyn Send+Sync>)>,String> {
+    Ok(lease(name,None,None).await?.map(|lease|(Arc::new(BrowserTransport {lease:lease.clone(),transient:None}) as Arc<dyn FileTransport>,lease as Arc<dyn Send+Sync>)))
+}
 pub async fn observed_transport(name:&str,transient:Option<Arc<AtomicBool>>)->Result<Option<Arc<dyn FileTransport>>,String> {
     Ok(lease(name,None,None).await?.map(|lease|Arc::new(BrowserTransport {lease,transient}) as Arc<dyn FileTransport>))
 }
 pub async fn awaited_transport(name:&str,wait_ms:u32)->Result<Option<Arc<dyn FileTransport>>,String> {
     Ok(lease(name,None,Some(wait_ms)).await?.map(|lease|Arc::new(BrowserTransport {lease,transient:None}) as Arc<dyn FileTransport>))
-}
-pub async fn collect_unreferenced(name:&str) {
-    if let Ok(Some(lease))=lease(name,None,None).await {SessionStore::collect_unreferenced_transport(name.into(),Arc::new(BrowserTransport {lease:lease.clone(),transient:None}),lease).await;}
 }
 #[derive(Deserialize)]struct Entry {name:String,directory:bool}
 fn entries(value:JsValue)->Result<Vec<DirectoryEntry>,String> {

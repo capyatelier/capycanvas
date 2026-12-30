@@ -188,6 +188,15 @@ fn failed_adoption_keeps_the_existing_binding() {
     assert_eq!(fixture.stores.bindings()[0].1.key(), "restored");
 }
 
+fn sweep_path_outcome(path:&std::path::Path)->Result<crate::recovery::SweepOutcome,String> {
+    use layer_core::package::session_store::{SweepClaim, claim_sweep_path};
+    match claim_sweep_path(path)? {
+        SweepClaim::Claimed(store) if pollster::block_on(store.is_deletable())? => { pollster::block_on(store.destroy())?; Ok(crate::recovery::SweepOutcome::Deleted) }
+        SweepClaim::Claimed(_) | SweepClaim::Missing => Ok(crate::recovery::SweepOutcome::Kept),
+        SweepClaim::Busy => Ok(crate::recovery::SweepOutcome::Busy),
+    }
+}
+
 #[test]
 fn failed_restore_copy_retires_through_its_writer_after_membership_is_removed() {
     for registered in [false,true] {
@@ -203,13 +212,13 @@ fn failed_restore_copy_retires_through_its_writer_after_membership_is_removed() 
             assert!(pollster::block_on(layer_core::package::session_store::SessionStore::try_open(bad.path())).unwrap().is_none());
         }else {let mut state=fixture.stores.0.state.lock().unwrap();state.aliases.remove(&2);state.drawings.remove(bad.key());}
         let (key,path)=(bad.key().to_owned(),bad.path().to_path_buf());drop(bad);
-        let prepare=fixture.stores.prepare_retirement(&key).unwrap();fixture.run();
-        assert!(matches!(prepare.try_take(),Some(Ok(StoreResult::RetirementPrepared))));
+        let prepare=fixture.stores.close_copy(&key,true).unwrap();fixture.run();
+        assert!(matches!(prepare.try_take(),Some(Ok(StoreResult::MarkedUnneeded))));
         assert!(heads(&path).iter().any(Option::is_some));
         let manifest=layer_ui::SessionManifest::default().stage(vec![layer_ui::session_recovery::SessionDrawing {id:1,key:good.key().into()},layer_ui::session_recovery::SessionDrawing {id:2,key:key.clone()}],1).unwrap();
         manifest.remove(2).unwrap().publish(&fixture.root.join("session.json")).unwrap();
-        let retire=fixture.stores.retire_copy(&key).unwrap();fixture.run();
-        assert!(matches!(retire.try_take(),Some(Ok(StoreResult::Retired))));
+        fixture.stores.release_key(&key);
+        assert_eq!(sweep_path_outcome(&path).unwrap(),crate::recovery::SweepOutcome::Deleted);
         assert!(!heads(&path).iter().any(Option::is_some));
         assert_eq!(heads(good.path()),good_head);
         let restored=fixture.stores.restore(1,ProjectLimits::default()).unwrap();fixture.run();assert!(restored.try_take().unwrap().is_ok());
@@ -218,8 +227,8 @@ fn failed_restore_copy_retires_through_its_writer_after_membership_is_removed() 
 
 #[test]
 fn explicit_discard_prepares_a_corrupt_head_without_decoding_or_changing_another_copy() {
-    use layer_core::package::session_store::{SessionStore, collect_unreferenced_stores};
-    let fixture=Fixture::new();let cancel=AtomicBool::new(false);
+    use layer_core::package::session_store::SessionStore;
+    let fixture=Fixture::new();
     let (saved,stamp,_,_)=capture();let good=fixture.stores.bind(2,Some("good")).unwrap();
     let reply=fixture.stores.checkpoint(2,saved,stamp,true).unwrap();fixture.run();assert!(reply.try_take().unwrap().is_ok());
     let good_head=heads(good.path());
@@ -230,15 +239,15 @@ fn explicit_discard_prepares_a_corrupt_head_without_decoding_or_changing_another
     {let mut state=fixture.stores.0.state.lock().unwrap();state.aliases.remove(&1);state.drawings.remove("corrupt");}
     for name in ["head.0", "head.1"] {std::fs::write(path.join(name),b"invalid head").unwrap();}
     assert!(pollster::block_on(SessionStore::open(&path)).is_err());
-    let reply=fixture.stores.prepare_retirement("corrupt").unwrap();fixture.run();
-    assert!(matches!(reply.try_take(),Some(Ok(StoreResult::RetirementPrepared))));
-    pollster::block_on(collect_unreferenced_stores(&fixture.root,&["corrupt".into()].into(),&cancel));
+    let reply=fixture.stores.close_copy("corrupt",true).unwrap();fixture.run();
+    assert!(matches!(reply.try_take(),Some(Ok(StoreResult::MarkedUnneeded))));
+    assert_eq!(sweep_path_outcome(good.path()).unwrap(),crate::recovery::SweepOutcome::Busy);
     assert_eq!(heads(&path),[Some(b"invalid head".to_vec()),Some(b"invalid head".to_vec())]);
     assert_eq!(std::fs::read_dir(path.join("generations")).unwrap().count(),1);
     let manifest=layer_ui::SessionManifest::default().stage(vec![layer_ui::session_recovery::SessionDrawing {id:1,key:"corrupt".into()}],1).unwrap();
     manifest.remove(1).unwrap().publish(&fixture.root.join("session.json")).unwrap();
-    let reply=fixture.stores.retire_copy("corrupt").unwrap();fixture.run();
-    assert!(matches!(reply.try_take(),Some(Ok(StoreResult::Retired))));
+    fixture.stores.release_key("corrupt");
+    assert_eq!(sweep_path_outcome(&path).unwrap(),crate::recovery::SweepOutcome::Deleted);
     assert!(!heads(&path).iter().any(Option::is_some));assert!(path.join(".retired").is_file());
     for directory in ["resources","generations","packs"] {assert!(!path.join(directory).exists());}
     assert!(pollster::block_on(SessionStore::open(&path)).is_err());
@@ -249,30 +258,29 @@ fn explicit_discard_prepares_a_corrupt_head_without_decoding_or_changing_another
 fn retirement_preserves_missing_unrecognized_and_locked_paths() {
     use layer_core::package::session_store::SessionStore;
     let fixture=Fixture::new();
-    let prepared=fixture.stores.prepare_retirement("missing").unwrap();fixture.run();
-    assert!(matches!(prepared.try_take(),Some(Ok(StoreResult::RetirementPrepared))));
-    let retired=fixture.stores.retire_copy("missing").unwrap();fixture.run();
-    assert!(matches!(retired.try_take(),Some(Ok(StoreResult::Retired))));
+    let prepared=fixture.stores.close_copy("missing",true).unwrap();fixture.run();
+    assert!(matches!(prepared.try_take(),Some(Ok(StoreResult::MarkedUnneeded))));
+    fixture.stores.release_key("missing");
+    assert_eq!(sweep_path_outcome(&fixture.root.join("missing")).unwrap(),crate::recovery::SweepOutcome::Kept);
     assert!(!fixture.root.join("missing").exists());
     let unknown=fixture.root.join("unrecognized");std::fs::create_dir_all(&unknown).unwrap();
     std::fs::write(unknown.join("keep"),b"unrecognized bytes").unwrap();
-    let prepared=fixture.stores.prepare_retirement("unrecognized").unwrap();fixture.run();
-    assert!(matches!(prepared.try_take(),Some(Ok(StoreResult::RetirementPrepared))));
-    let retired=fixture.stores.retire_copy("unrecognized").unwrap();fixture.run();
-    assert!(matches!(retired.try_take(),Some(Ok(StoreResult::Retired))));
+    let prepared=fixture.stores.close_copy("unrecognized",true).unwrap();fixture.run();
+    assert!(matches!(prepared.try_take(),Some(Ok(StoreResult::MarkedUnneeded))));
+    fixture.stores.release_key("unrecognized");
+    assert_eq!(sweep_path_outcome(&unknown).unwrap(),crate::recovery::SweepOutcome::Kept);
     assert_eq!(std::fs::read_dir(&unknown).unwrap().count(),1);
     assert_eq!(std::fs::read(unknown.join("keep")).unwrap(),b"unrecognized bytes");
     let locked=fixture.root.join("locked");let owner=pollster::block_on(SessionStore::open(&locked)).unwrap();
-    let prepared=fixture.stores.prepare_retirement("locked").unwrap();fixture.run();
+    let prepared=fixture.stores.close_copy("locked",true).unwrap();fixture.run();
     assert!(matches!(prepared.try_take(),Some(Err(error)) if error=="Recovery drawing is already open"));
-    let retired=fixture.stores.retire_copy("locked").unwrap();fixture.run();
-    assert!(matches!(retired.try_take(),Some(Err(error)) if error=="Recovery drawing is already open"));
+    assert_eq!(sweep_path_outcome(&locked).unwrap(),crate::recovery::SweepOutcome::Busy);
     assert!(!locked.join(".retiring").exists());assert!(!locked.join(".retired").exists());
     drop(owner);
-    let prepared=fixture.stores.prepare_retirement("locked").unwrap();fixture.run();
-    assert!(matches!(prepared.try_take(),Some(Ok(StoreResult::RetirementPrepared))));
-    let retired=fixture.stores.retire_copy("locked").unwrap();fixture.run();
-    assert!(matches!(retired.try_take(),Some(Ok(StoreResult::Retired))));
+    let prepared=fixture.stores.close_copy("locked",true).unwrap();fixture.run();
+    assert!(matches!(prepared.try_take(),Some(Ok(StoreResult::MarkedUnneeded))));
+    fixture.stores.release_key("locked");
+    assert_eq!(sweep_path_outcome(&locked).unwrap(),crate::recovery::SweepOutcome::Deleted);
 }
 
 #[cfg(unix)]
@@ -291,8 +299,9 @@ fn retirement_never_follows_root_or_nested_storage_symlinks() {
             let target=if ["resources","generations","packs"].contains(&name) {outside.root.clone()}else {outside.root.join("keep")};
             symlink(target,link).unwrap();
         }
-        let prepared=fixture.stores.prepare_retirement(&key).unwrap();fixture.run();assert!(prepared.try_take().is_some());
-        let retired=fixture.stores.retire_copy(&key).unwrap();fixture.run();assert!(retired.try_take().is_some());
+        let prepared=fixture.stores.close_copy(&key,true).unwrap();fixture.run();assert!(prepared.try_take().is_some());
+        fixture.stores.release_key(&key);
+        let _=sweep_path_outcome(&path);
         assert!(std::fs::symlink_metadata(if name=="root" {path.clone()}else {path.join(name)}).unwrap().file_type().is_symlink());
         assert_eq!(std::fs::read(outside.root.join("keep")).unwrap(),b"outside bytes");
         assert_eq!(std::fs::read_dir(&outside.root).unwrap().count(),1);
@@ -301,19 +310,19 @@ fn retirement_never_follows_root_or_nested_storage_symlinks() {
 
 #[test]
 fn repeated_retirement_preserves_the_empty_terminal_marker() {
-    use layer_core::package::session_store::collect_unreferenced_stores;
     let fixture=Fixture::new();let (saved,stamp,_,_)=capture();
     let binding=fixture.stores.bind(1,Some("closed")).unwrap();let path=binding.path().to_path_buf();
     let reply=fixture.stores.checkpoint(1,saved,stamp,true).unwrap();fixture.run();assert!(reply.try_take().unwrap().is_ok());
-    let prepared=fixture.stores.prepare_retirement("closed").unwrap();fixture.run();assert!(prepared.try_take().unwrap().is_ok());
-    let retired=fixture.stores.retire_copy("closed").unwrap();fixture.run();assert!(matches!(retired.try_take(),Some(Ok(StoreResult::Retired))));
+    let prepared=fixture.stores.close_copy("closed",true).unwrap();fixture.run();assert!(prepared.try_take().unwrap().is_ok());
+    fixture.stores.release_key("closed");
     drop(binding);
+    assert_eq!(sweep_path_outcome(&path).unwrap(),crate::recovery::SweepOutcome::Deleted);
     let marker=std::fs::metadata(path.join(".retired")).unwrap();let directory=std::fs::metadata(&path).unwrap();
     assert_eq!(marker.len(),0);assert!(!path.join(".retiring").exists());
     for _ in 0..8 {
-        let prepared=fixture.stores.prepare_retirement("closed").unwrap();fixture.run();assert!(prepared.try_take().unwrap().is_ok());
-        let retired=fixture.stores.retire_copy("closed").unwrap();fixture.run();assert!(retired.try_take().unwrap().is_ok());
-        pollster::block_on(collect_unreferenced_stores(&fixture.root,&Default::default(),&AtomicBool::new(false)));
+        let prepared=fixture.stores.close_copy("closed",true).unwrap();fixture.run();assert!(prepared.try_take().unwrap().is_ok());
+        fixture.stores.release_key("closed");
+        assert_eq!(sweep_path_outcome(&path).unwrap(),crate::recovery::SweepOutcome::Kept);
         let unchanged=std::fs::metadata(path.join(".retired")).unwrap();
         assert_eq!(marker.modified().unwrap(),unchanged.modified().unwrap());
         assert_eq!(directory.modified().unwrap(),std::fs::metadata(&path).unwrap().modified().unwrap());
@@ -335,8 +344,8 @@ fn retired_registry_entries_release_the_writer_but_live_tiles_keep_their_pack() 
     let packs = std::fs::read_dir(binding.path().join("packs")).unwrap()
         .map(|entry| entry.unwrap().path()).collect::<Vec<_>>();
     assert!(!packs.is_empty());
-    let reply = fixture.stores.retire_bound(&binding).unwrap(); fixture.run();
-    assert!(matches!(reply.try_take(), Some(Ok(StoreResult::Retired))));
+    pollster::block_on(binding.with_store(async |store| store.retire().await)).unwrap();
+    fixture.stores.release_key(binding.key());
     assert!(fixture.stores.bindings().is_empty());
     assert!(fixture.stores.0.state.lock().unwrap().drawings.is_empty());
     for path in &packs { assert!(path.exists()); }
@@ -552,20 +561,36 @@ fn retirement_supersedes_queued_and_new_work_and_completes_its_reply() {
     let current = fixture.stores.checkpoint_bound(&binding, capture.clone(), stamp.clone(), true, None).unwrap();
     let pressure = fixture.stores.pressure_bound(&binding, retained.clone()).unwrap();
     let checkpoint = fixture.stores.checkpoint_bound(&binding, capture.clone(), stamp.clone(), true, None).unwrap();
-    let retire = fixture.stores.retire_bound(&binding).unwrap();
+    let mark = fixture.stores.close_copy(binding.key(), true).unwrap();
     assert!(matches!(pressure.try_take(), Some(Ok(StoreResult::Superseded))));
     assert!(matches!(checkpoint.try_take(), Some(Ok(StoreResult::Superseded))));
     assert_eq!(fixture.queue.lock().unwrap().len(), 1);
     fixture.run();
     assert!(matches!(current.try_take(), Some(Ok(StoreResult::Checkpoint(_)))));
     assert_eq!(fixture.queue.lock().unwrap().len(), 1);
-    assert!(retire.try_take().is_none());
-    let rejected_checkpoint = fixture.stores.checkpoint_bound(&binding, capture, stamp, true, None).unwrap();
-    let rejected_pressure = fixture.stores.pressure_bound(&binding, retained).unwrap();
-    assert!(matches!(rejected_checkpoint.try_take(), Some(Ok(StoreResult::Superseded))));
-    assert!(matches!(rejected_pressure.try_take(), Some(Ok(StoreResult::Superseded))));
+    assert!(mark.try_take().is_none());
+    let late_cp = fixture.stores.checkpoint_bound(&binding, capture.clone(), stamp.clone(), true, None).unwrap();
+    assert!(matches!(late_cp.try_take(), Some(Ok(StoreResult::Superseded))));
+    let late_pr = fixture.stores.pressure_bound(&binding, retained.clone()).unwrap();
+    assert!(matches!(late_pr.try_take(), Some(Ok(StoreResult::Superseded))));
+    assert_eq!(fixture.stores.bind(1, None).unwrap().key(), binding.key());
+    assert!(fixture.stores.bind(2, Some(binding.key())).is_err());
+    assert!(fixture.stores.restore_bound(&binding, ProjectLimits::default()).is_err());
+    assert!(fixture.stores.close_copy(binding.key(), true).is_err());
+    assert!(fixture.stores.adopt_binding(2, binding.clone()).is_err());
+    fixture.stores.transfer_binding(1, 2);
+    assert_eq!(fixture.stores.bindings().len(), 1);
+    assert_eq!(fixture.stores.bindings()[0].0, 1);
+    fixture.stores.release_binding(1);
+    assert_eq!(fixture.stores.bindings().len(), 1);
+    fixture.stores.remap(&[(1, 3)]);
+    assert_eq!(fixture.stores.bindings()[0].0, 1);
     fixture.run();
-    assert!(matches!(retire.try_take(), Some(Ok(StoreResult::Retired))));
+    assert!(matches!(mark.try_take(), Some(Ok(StoreResult::MarkedUnneeded))));
+    let late_after = fixture.stores.checkpoint_bound(&binding, capture, stamp, true, None).unwrap();
+    assert!(matches!(late_after.try_take(), Some(Ok(StoreResult::Superseded))), "freeze persists until release_key");
+    assert!(fixture.stores.adopt_binding(2, binding.clone()).is_err(), "freeze persists until release_key");
+    fixture.stores.release_key(binding.key());
     assert!(fixture.stores.bindings().is_empty());
     assert!(fixture.stores.0.state.lock().unwrap().drawings.is_empty());
     assert!(fixture.queue.lock().unwrap().is_empty());
@@ -935,7 +960,6 @@ fn a_closed_coordinator_cannot_redirect_captured_writers_to_another_root() {
 #[test]
 fn a_window_closed_by_its_last_reply_has_released_its_lease() {
     struct Lease;
-    impl WindowLease for Lease {fn admit_retirement(&self,_:&str)->Result<Box<dyn Send>,String> {Ok(Box::new(()))}}
     let fixture=Fixture::new();let queue=fixture.queue.clone();let lease=Arc::new(Lease);let held=Arc::downgrade(&lease);
     let stores=SessionStores::new(fixture.root.clone(),Arc::new(move |work|queue.lock().unwrap().push_back(work)),Arc::new(||{})).holding(lease).unwrap();
     let document=layer_core::Document::new(PortableId::random(),64,64,layer_core::DocumentNames {paint:"Ink".into(),paper:"Paper".into()});
@@ -1040,7 +1064,7 @@ fn quota_opener(space:Arc<std::sync::atomic::AtomicU64>,quota:Arc<AtomicBool>,cr
     impl FileTransport for Disk {
         fn storage_facts(&self)->FileFuture<'_,StorageFacts> {Box::pin(async {Ok(StorageFacts {scope:self.scope.clone(),available_bytes:Some(self.space.load(Ordering::SeqCst)),epoch:StorageBudget::process().sample_epoch()})})}
         fn open<'a>(&'a self,name:&'a str,access:FileAccess)->FileFuture<'a,Arc<dyn StoreFile>> {
-            if access==FileAccess::Create && (name.starts_with("generations/") || name==".retiring") {
+            if access==FileAccess::Create && (name.starts_with("generations/") || name==".retiring" || name=="head.0") {
                 self.creates.fetch_add(1,Ordering::SeqCst);
                 if self.quota.load(Ordering::SeqCst) {return Box::pin(async {Err(STORAGE_UNAVAILABLE.into())});}
             }
@@ -1098,17 +1122,22 @@ fn refusal_epoch_preserves_sampling_cleanup_and_ignores_rollback_and_reservation
     opener.hold.store(true,Ordering::SeqCst);let reply=fixture.stores.checkpoint(1,saved.clone(),stamp.clone(),true).unwrap();
     let mut running=Box::pin(fixture.pop().run_async());let mut context=Context::from_waker(Waker::noop());
     assert!(running.as_mut().poll(&mut context).is_pending());
-    let retired=fixture.stores.retire(3).unwrap();fixture.run();assert!(retired.try_take().unwrap().is_ok());
+    let retire_space=|id:u64| {
+        let binding=fixture.stores.bind(id,None).unwrap();
+        pollster::block_on(binding.with_store(async |store|store.retire().await)).unwrap();
+        fixture.stores.release_key(binding.key());
+    };
+    retire_space(3);
     opener.hold.store(false,Ordering::SeqCst);opener.wake.lock().unwrap().take().unwrap().wake();pollster::block_on(running);
     assert!(reply.try_take().unwrap().is_err());assert!(sample(6000),"cleanup during the facts sample must survive");
     fail();assert!(!sample(8000),"the same cleanup cannot grant another attempt");
-    let retired=fixture.stores.retire(4).unwrap();fixture.run();assert!(retired.try_take().unwrap().is_ok());assert!(sample(10000));
+    retire_space(4);assert!(sample(10000));
     let reservation=match StorageBudget::process().admit(&opener.scope,64*1024*1024,0) {StorageAdmission::Granted(reservation)=>reservation,_=>panic!("expected reservation")};
     fail();drop(reservation);assert!(!sample(12000),"reservation release must not look like raw capacity growth");
     let mut now=14000;
     for (id,available) in [(5,Some(0)),(6,None)] {
         *opener.available.lock().unwrap()=available;assert!(!sample(now));now+=2000;
-        let retired=fixture.stores.retire(id).unwrap();fixture.run();assert!(retired.try_take().unwrap().is_ok());
+        retire_space(id);
         assert!(sample(now),"cleanup is independent of zero or unknown estimates");now+=2000;
         assert!(!matches!(StorageBudget::process().admit(&opener.scope,1,0),StorageAdmission::Granted(_)));
         fail();assert!(!sample(now),"failed admission consumes cleanup evidence");now+=2000;
@@ -1143,12 +1172,17 @@ fn failed_store_open_samples_without_creating_until_capacity_or_cleanup_changes(
     let retry=write();fixture.run();assert!(retry.try_take().unwrap().is_err());assert_eq!(attempts.load(Ordering::SeqCst),initial+1);
     for tick in 21..30 {assert!(!fixture.stores.observe(1,stamp.clone(),tick*2000,false).unwrap());fixture.run();}
     assert_eq!(attempts.load(Ordering::SeqCst),initial+1);assert!(!binding.path().exists());
-    let retired=fixture.stores.retire(2).unwrap();fixture.run();assert!(retired.try_take().unwrap().is_ok());
+    let retire_space=|id:u64| {
+        let binding=fixture.stores.bind(id,None).unwrap();
+        pollster::block_on(binding.with_store(async |store|store.retire().await)).unwrap();
+        fixture.stores.release_key(binding.key());
+    };
+    retire_space(2);
     assert!(!fixture.stores.observe(1,stamp.clone(),60000,false).unwrap());fixture.run();
     let retry=write();fixture.run();assert!(retry.try_take().unwrap().is_err());assert_eq!(attempts.load(Ordering::SeqCst),initial+2);
     full.store(false,Ordering::SeqCst);assert!(!fixture.stores.observe(1,stamp.clone(),62000,false).unwrap());fixture.run();
     assert_eq!(attempts.load(Ordering::SeqCst),initial+2);assert_eq!(creates.load(Ordering::SeqCst),initial_creates);assert!(!binding.path().exists());
-    let retired=fixture.stores.retire(3).unwrap();fixture.run();assert!(retired.try_take().unwrap().is_ok());
+    retire_space(3);
     assert!(!fixture.stores.observe(1,stamp.clone(),64000,false).unwrap());fixture.run();
     let retry=write();fixture.run();assert!(matches!(retry.try_take(),Some(Ok(StoreResult::Checkpoint(_)))));
     assert_eq!(attempts.load(Ordering::SeqCst),initial+3);assert_eq!(creates.load(Ordering::SeqCst),initial_creates+1);
@@ -1196,8 +1230,8 @@ fn images_past_sixteen_thousand_tiles_are_admitted_by_free_disk_space_alone() {
 fn disk_refusal_preserves_each_write_kind_and_waits_for_changed_space_without_retrying_frames() {
     use layer_core::package::storage_budget::STORAGE_UNAVAILABLE;
     use std::sync::atomic::AtomicU64;
-    for kind in ["import","pressure","checkpoint","legacy-import","prepare-retirement"] {
-        let constant=kind=="legacy-import" || kind=="prepare-retirement";
+    for kind in ["import","pressure","checkpoint","legacy-import","mark-unneeded"] {
+        let constant=kind=="legacy-import" || kind=="mark-unneeded";
         let mut fixture=Fixture::new();let space=Arc::new(AtomicU64::new(1<<30));let quota=Arc::new(AtomicBool::new(false));let creates=Arc::new(AtomicUsize::new(0));let queued=fixture.queue.clone();let wakes=fixture.wakes.clone();
         fixture.stores=SessionStores::with_opener(fixture.root.clone(),quota_opener(space.clone(),quota.clone(),creates.clone()),Arc::new(move |work|queued.lock().unwrap().push_back(work)),Arc::new(move ||{wakes.fetch_add(1,Ordering::SeqCst);}),||0,fixture.activity.clone());
         let (saved,stamp,_,_)=capture();let committed_stamp=stamp.clone();let baseline=fixture.stores.checkpoint(1,saved,stamp,true).unwrap();fixture.run();assert!(baseline.try_take().unwrap().is_ok());
@@ -1222,7 +1256,7 @@ fn disk_refusal_preserves_each_write_kind_and_waits_for_changed_space_without_re
         }else {None};
         let (saved,stamp,retained,tile)=capture();let bytes=tile.resident_bytes();
         if constant {quota.store(true,Ordering::SeqCst);}else {space.store(0,Ordering::SeqCst);}
-        let reply=match kind {"prepare-retirement"=>fixture.stores.prepare_retirement(binding.key()),"legacy-import"=>{let (expected,metadata,resources)=legacy.as_ref().unwrap();fixture.stores.import_legacy(binding.key(),Some(*expected),metadata.clone(),resources.clone())},"import"=>fixture.stores.import(1,saved.clone(),stamp.clone()),"pressure"=>fixture.stores.pressure(1,retained),_=>fixture.stores.checkpoint(1,saved.clone(),stamp.clone(),false)}.unwrap();
+        let reply=match kind {"mark-unneeded"=>fixture.stores.close_copy(binding.key(),true),"legacy-import"=>{let (expected,metadata,resources)=legacy.as_ref().unwrap();fixture.stores.import_legacy(binding.key(),Some(*expected),metadata.clone(),resources.clone())},"import"=>fixture.stores.import(1,saved.clone(),stamp.clone()),"pressure"=>fixture.stores.pressure(1,retained),_=>fixture.stores.checkpoint(1,saved.clone(),stamp.clone(),false)}.unwrap();
         fixture.run();match reply.try_take().unwrap() {
             Err(error)|Ok(StoreResult::Imported(Err(layer_core::package::session_store::ImportFailure::Io(error))))=>assert_eq!(error,STORAGE_UNAVAILABLE),_=>panic!("write must fail for unavailable storage"),
         }
@@ -1238,11 +1272,16 @@ fn disk_refusal_preserves_each_write_kind_and_waits_for_changed_space_without_re
         assert!(fixture.stores.0.state.lock().unwrap().drawings[binding.key()].storage_error.is_some());
         assert_eq!(fixture.wakes.load(Ordering::SeqCst),wakes,"unchanged full-disk facts do not wake a frame");
         if constant {
-            let retired=fixture.stores.retire(2).unwrap();fixture.run();assert!(retired.try_take().unwrap().is_ok());
+            let retire_space=|id:u64| {
+                let b=fixture.stores.bind(id,None).unwrap();
+                pollster::block_on(b.with_store(async |store|store.retire().await)).unwrap();
+                fixture.stores.release_key(b.key());
+            };
+            retire_space(2);
             assert!(!fixture.stores.observe(1,stamp.clone(),4000,false).unwrap());fixture.run();
             assert!(fixture.stores.observe(1,stamp.clone(),4001,false).unwrap());
             let retry=if let Some((expected,metadata,resources))=&legacy {fixture.stores.import_legacy(binding.key(),Some(*expected),metadata.clone(),resources.clone()).unwrap()}
-                else {fixture.stores.prepare_retirement(binding.key()).unwrap()};fixture.run();
+                else {fixture.stores.close_copy(binding.key(),true).unwrap()};fixture.run();
             assert!(matches!(retry.try_take(),Some(Err(error)) if error==STORAGE_UNAVAILABLE));
             assert_eq!(creates.load(Ordering::SeqCst),attempts+1);assert_eq!(heads(binding.path()),before);
             for tick in 3..20 {
@@ -1251,15 +1290,15 @@ fn disk_refusal_preserves_each_write_kind_and_waits_for_changed_space_without_re
             }
             assert_eq!(creates.load(Ordering::SeqCst),attempts+1,"the same removal permits only one write attempt");
             quota.store(false,Ordering::SeqCst);
-            let retired=fixture.stores.retire(3).unwrap();fixture.run();assert!(retired.try_take().unwrap().is_ok());
+            retire_space(3);
         }else {space.store(1<<30,Ordering::SeqCst);}
         assert!(!fixture.stores.observe(1,stamp.clone(),40000,false).unwrap());fixture.run();
         assert!(fixture.stores.observe(1,stamp.clone(),40001,false).unwrap());
         let retry=if let Some((expected,metadata,resources))=legacy {fixture.stores.import_legacy(binding.key(),Some(expected),metadata,resources).unwrap()}
-            else if kind=="prepare-retirement" {fixture.stores.prepare_retirement(binding.key()).unwrap()}
+            else if kind=="mark-unneeded" {fixture.stores.close_copy(binding.key(),true).unwrap()}
             else {fixture.stores.checkpoint(1,saved,stamp,true).unwrap()};
-        fixture.run();assert!(matches!(retry.try_take(),Some(Ok(StoreResult::Checkpoint(_)|StoreResult::Imported(Ok(_))|StoreResult::RetirementPrepared))));
-        if kind=="prepare-retirement" {assert_eq!(heads(binding.path()),before);assert!(binding.path().join(".retiring").is_file());}
+        fixture.run();assert!(matches!(retry.try_take(),Some(Ok(StoreResult::Checkpoint(_)|StoreResult::Imported(Ok(_))|StoreResult::MarkedUnneeded))));
+        if kind=="mark-unneeded" {assert_ne!(heads(binding.path()),before);assert!(!binding.path().join(".retiring").exists());}
         else {if kind!="legacy-import" {assert_eq!(tile.resident_bytes(),0);}assert_ne!(heads(binding.path()),before);}
     }
 }
@@ -1277,8 +1316,8 @@ fn compaction_yields_its_queue_position_to_restore_pressure_and_checkpoint() {
     assert!(matches!(pending.take().unwrap().work,Work::Checkpoint {..}));
     assert!(matches!(pending.take().unwrap().work,Work::Compact));assert!(pending.take().is_none());
     pending.push(request(Work::Compact));
-    assert!(matches!(pending.push(request(Work::Retire)).pop().unwrap().work,Work::Compact));
-    assert!(matches!(pending.take().unwrap().work,Work::Retire));assert!(pending.take().is_none());
+    assert!(matches!(pending.push(request(Work::Close {mark:true})).pop().unwrap().work,Work::Compact));
+    assert!(matches!(pending.take().unwrap().work,Work::Close {mark:true}));assert!(pending.take().is_none());
 }
 
 fn package_session(fixture:&Fixture)->layer_ui::UiSession<Photos> {
@@ -1582,4 +1621,31 @@ fn serialized_host_checkpoint_tracks_published_history_prefixes() {
         panic!("expected restored session");
     };
     assert!(restored.editor.can_redo());
+}
+
+#[test]
+fn trim_continues_past_a_closing_drawing_to_free_the_next_candidate() {
+    let fixture = Fixture::new();
+    let (cap1, stamp1, tiles1, tile1) = capture();
+    let (_cap2, _stamp2, tiles2, tile2) = capture();
+    let b1 = fixture.stores.bind(1, None).unwrap();
+    let _b2 = fixture.stores.bind(2, None).unwrap();
+    let mark = fixture.stores.close_copy(b1.key(), true).unwrap();
+    fixture.run();
+    assert!(matches!(mark.try_take(), Some(Ok(StoreResult::MarkedUnneeded))));
+
+    let budget = tiles1.resident_bytes();
+    let trim_reply = fixture.stores.trim(vec![(1, 10, tiles1.clone()), (2, 20, tiles2.clone())], budget);
+    while !fixture.queue.lock().unwrap().is_empty() { fixture.run(); }
+    assert!(matches!(trim_reply.try_take(), Some(Ok(StoreResult::Durable(_)))), "trim must succeed past a closing candidate");
+    assert_eq!(tile2.resident_bytes(), 0, "second candidate is trimmed");
+    assert!(tile1.resident_bytes() > 0, "closing candidate was skipped, not written");
+    assert!(!fixture.stores.observe(1, stamp1.clone(), 1000, true).unwrap(), "observe on closing drawing does not error");
+    let cp = fixture.stores.checkpoint(1, cap1, stamp1, true).unwrap();
+    assert!(matches!(cp.try_take(), Some(Ok(StoreResult::Superseded))), "checkpoint on closing drawing finishes Superseded");
+    let asset = fixture.stores.asset_writer(1).unwrap().resolve().unwrap().unwrap();
+    assert!((asset.write)(tiles1, None).is_err(), "writing an asset to a closing drawing must be an error, not Superseded");
+    assert!(fixture.stores.restore(1, ProjectLimits::default()).is_err(), "restore on closing drawing is refused");
+    assert!(fixture.stores.close_copy(b1.key(), true).is_err(), "second close on closing drawing is refused");
+    fixture.stores.release_key(b1.key());
 }

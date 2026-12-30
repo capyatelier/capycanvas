@@ -1,5 +1,5 @@
 use super::*;
-use layer_core::package::session_store::{NativeStoreOpener, OwnerLock, SessionStore, collect_unreferenced_stores, import_session_directories, packed_sessions};
+use layer_core::package::session_store::{NativeStoreOpener, OwnerLock, SessionStore, SweepClaim, claim_sweep_path, import_session_directories, packed_sessions};
 use layer_ui::{Localizer, UiLanguage, document_recovery_unavailable, session_recovery::{ClaimedManifest, RecoveryStep, RestoreChoice, SessionDrawing, SessionManifest, SessionRecovery}};
 use std::{collections::{BTreeMap, BTreeSet}, path::Path};
 
@@ -126,9 +126,10 @@ fn start(root: &Path, layout: Layout) -> Start {
                 }
                 RecoveryStep::Choose(choices) => for (drawing, _) in choices {
                     start.prompts.push(drawing.key.clone());
-                    let discarded = reply(stores.prepare_retirement(&drawing.key)).and_then(|_| {
+                    let discarded = reply(stores.close_copy(&drawing.key, true)).and_then(|_| {
                         recovery.choose(&drawing.key, RestoreChoice::Discard)?.ok_or("Discard did not change the session")?.publish(&path)?;
-                        reply(stores.retire_copy(&drawing.key))
+                        stores.release_key(&drawing.key);
+                        Ok(StoreResult::MarkedUnneeded)
                     });
                     if let Err(error) = discarded { start.errors.push(error); recovery.choose(&drawing.key, RestoreChoice::Later).unwrap(); }
                 },
@@ -144,7 +145,14 @@ fn start(root: &Path, layout: Layout) -> Start {
             };
             if let Some(lists) = lists {
                 let reachable: BTreeSet<_> = lists.into_iter().flat_map(|list: SessionManifest| list.drawings).map(|drawing| drawing.key).collect();
-                pollster::block_on(collect_unreferenced_stores(&directory, &reachable, &AtomicBool::new(false)));
+                for entry in std::fs::read_dir(&directory).into_iter().flatten().flatten() {
+                    if entry.file_name().to_str().is_some_and(|key| !reachable.contains(key))
+                        && let Ok(SweepClaim::Claimed(store)) = claim_sweep_path(&entry.path())
+                        && pollster::block_on(store.is_deletable()).unwrap_or(false)
+                    {
+                        let _ = pollster::block_on(store.destroy());
+                    }
+                }
             }
         }
     }
@@ -167,7 +175,10 @@ fn starting_three_times_shows_no_repeating_notice() {
             let root = std::env::temp_dir().join(format!("capy-recovery-starts-{}", PortableId::random()));
             let damaged = seed(&root, layout, saved);
             let target = layout.stores(&root.join("packed")).join(expected.target);
-            let seeded = files(&root, &target);
+            let mut seeded = files(&root, &target);
+            if matches!(saved, Saved::TornIntentListed) {
+                seeded.retain(|name, _| !name.ends_with("/.retiring"));
+            }
             let starts: Vec<_> = (0..3).map(|_| (start(&root, layout), files(&root, &root))).collect();
             let case = format!("{saved:?} {layout:?}");
             assert_eq!(starts[0].0.prompts.len(), usize::from(expected.prompt), "{case}: first start {:?}", starts[0].0);

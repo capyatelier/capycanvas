@@ -9,7 +9,7 @@ use std::{collections::{BTreeMap, BTreeSet}, sync::atomic::{AtomicBool, AtomicU6
 pub const CHECKPOINT_INTERVAL_MS: u64 = 2_000;
 pub const MAX_SESSION_DRAWINGS: usize = 1024;
 pub const MAX_SESSION_DRAWING_ID: u64 = (1u64<<53)-1;
-const MAX_MANIFEST_BYTES: usize = 1024 * 1024;
+pub const MAX_MANIFEST_BYTES: usize = 1024 * 1024;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WindowClose {
@@ -362,21 +362,11 @@ impl SessionManifest {
         store.read().await?.map(|bytes|Self::parse(&bytes)).transpose()
     }
     pub async fn publish_index(&self,store:&layer_core::package::session_store::MetadataStore)->Result<(),String> {
-        self.admit_index(store).await?;self.write_index(store).await
-    }
-    async fn admit_index(&self,store:&layer_core::package::session_store::MetadataStore)->Result<(),String> {
         self.validate()?;
         if let Some(previous)=Self::read_index(store).await? && previous!=*self && self.generation<=previous.generation {
             return Err("A newer session checkpoint is already stored".into());
-        }Ok(())
-    }
-    async fn write_index(&self,store:&layer_core::package::session_store::MetadataStore)->Result<(),String> {
+        }
         store.publish(&serde_json::to_vec(self).map_err(|error|error.to_string())?).await
-    }
-    pub async fn replace_index(&mut self,next:Self,store:&layer_core::package::session_store::MetadataStore)->Result<(),String> {
-        next.admit_index(store).await?;
-        if let Err(error)=next.write_index(store).await {self.generation=next.next()?.generation;return Err(error);}
-        *self=next;Ok(())
     }
     pub fn validate(&self)->Result<(),String> {
         let mut ids=BTreeSet::new();let mut keys=BTreeSet::new();
@@ -567,9 +557,9 @@ impl SessionRecovery {
         Ok(Self {claim:CLAIMS.fetch_add(1,Ordering::Relaxed),manifest,plan,placeholder,previous,taken:placeholder.into_iter().collect(),..Default::default()})
     }
     pub fn manifest(&self)->&SessionManifest {&self.manifest}
-    pub async fn commit_index(&mut self,candidate:Self,store:&layer_core::package::session_store::MetadataStore)->Result<(),String> {
-        self.manifest.replace_index(candidate.manifest.clone(),store).await?;
-        *self=candidate;Ok(())
+    pub fn advance_generation(&mut self,attempted:u64)->Result<(),String> {
+        let next=attempted.max(self.manifest.generation).checked_add(1).filter(|generation|*generation<=MAX_SESSION_DRAWING_ID).ok_or("Session generation exhausted")?;
+        self.manifest.generation=next;Ok(())
     }
     pub fn replaceable(&self,id:u64)->bool {self.placeholder==Some(id)}
     fn member(&self,key:&str)->Result<&SessionDrawing,String> {
@@ -684,7 +674,7 @@ impl From<SessionReadError> for String {fn from(error:SessionReadError)->Self {e
 pub(crate) mod tests {
     use super::*;
     use crate::session::test_support::{session,layer,invoke,Recorder};
-    use layer_core::package::{session_store::MetadataStore,storage_budget::StorageFacts,store_io::{DirectoryEntry,FileAccess,FileFuture,FileTransport,NativeTransport,Removal,StoreFile}};
+    use layer_core::package::{session_store::MetadataStore,store_io::NativeTransport};
     use std::sync::Arc;
     mod compat {include!("saved_compat.rs");}
     fn manifest()->SessionManifest {
@@ -703,42 +693,6 @@ pub(crate) mod tests {
             let changed=SessionManifest {clean_exit:!list.clean_exit,..list};assert!(changed.publish_index(&window()).await.is_err(),"another list of the same generation is refused");
         });
         std::fs::remove_dir_all(root).unwrap();
-    }
-    struct Refusing {inner:NativeTransport,member:std::sync::Mutex<Option<&'static str>>}
-    impl Refusing {
-        fn admit(&self,member:&str)->Result<(),String> {if *self.member.lock().unwrap()==Some(member) {Err(format!("{member} is refused"))}else {Ok(())}}
-    }
-    impl FileTransport for Refusing {
-        fn storage_facts(&self)->FileFuture<'_,StorageFacts> {self.inner.storage_facts()}
-        fn open<'a>(&'a self,name:&'a str,access:FileAccess)->FileFuture<'a,Arc<dyn StoreFile>> {Box::pin(async move {
-            if access!=FileAccess::Read {self.admit(name)?;}self.inner.open(name,access).await
-        })}
-        fn list<'a>(&'a self,directory:&'a str)->FileFuture<'a,Vec<DirectoryEntry>> {Box::pin(async move {self.admit(directory)?;self.inner.list(directory).await})}
-        fn remove<'a>(&'a self,name:&'a str)->FileFuture<'a,Removal> {self.inner.remove(name)}
-    }
-    #[test]
-    fn a_list_that_failed_to_save_after_it_became_visible_never_blocks_the_next_change() {
-        for (refused,visible) in [("head.0",false),("head.1",true),("generations",true)] {for closes_next in [false,true] {
-            let root=std::env::temp_dir().join(format!("capy-window-{}",PortableId::random()));
-            let io=Arc::new(Refusing {inner:NativeTransport::new(root.clone()),member:Default::default()});let store=MetadataStore::new(io.clone(),1024*1024);
-            pollster::block_on(async {
-                let mut tab=SessionRecovery::claim(manifest(),BTreeMap::new(),None).unwrap();
-                let mut restoring=tab.clone();let (ticket,_)=restoring.begin("drawing-b").unwrap();tab.commit_index(restoring,&store).await.unwrap();
-                let before=tab.manifest().clone();
-                let mut closed=tab.clone();closed.close("drawing-a").unwrap();let attempted=closed.manifest().clone();
-                *io.member.lock().unwrap()=Some(refused);assert!(tab.commit_index(closed,&store).await.is_err());*io.member.lock().unwrap()=None;
-                assert_eq!(SessionManifest::read_index(&store).await.unwrap().as_ref(),Some(if visible {&attempted}else {&before}));
-                assert_eq!(SessionManifest {generation:before.generation,..tab.manifest().clone()},before,"the tab still has the drawing it could not close");
-                let mut next=tab.clone();
-                if closes_next {next.end_unsaved(&ticket).unwrap();}
-                tab.commit_index(next,&store).await.unwrap_or_else(|error|panic!("{refused} refused, closes {closes_next}: {error}"));
-                assert_eq!(SessionManifest::read_index(&store).await.unwrap().as_ref(),Some(tab.manifest()));
-                assert_eq!(tab.arm(&ticket).is_err(),closes_next,"a restore that was under way goes on");
-                let stale=SessionManifest {clean_exit:true,..before};let mut older=tab;older.manifest=stale.clone();let same=older.clone();
-                assert!(older.commit_index(same,&store).await.is_err());assert_eq!(older.manifest(),&stale,"an older writer never catches up");
-            });
-            std::fs::remove_dir_all(root).unwrap();
-        }}
     }
     fn attempt(manifest:&SessionManifest,id:u64)->SessionRestoreAttempt {*manifest.restoring.iter().find(|attempt|attempt.id==id).unwrap()}
     pub(crate) struct StoredSession(std::path::PathBuf);
@@ -1387,7 +1341,7 @@ pub(crate) mod tests {
     #[cfg(not(target_arch="wasm32"))]
     #[test]
     fn first_checkpoint_is_indexed_before_any_durable_artwork_can_be_written() {
-        use layer_core::package::session_store::{SessionStore,collect_unreferenced_stores};
+        use layer_core::package::session_store::{SessionStore,SweepClaim,claim_sweep_path};
         let root=std::env::temp_dir().join(format!("capy-first-checkpoint-{}",layer_core::PortableId::random()));std::fs::create_dir(&root).unwrap();
         let cancel=AtomicBool::new(false);let path=root.join("session.json");
         let staged=SessionManifest::default().stage(vec![SessionDrawing{id:1,key:"drawing-a".into()}],1).unwrap();staged.publish(&path).unwrap();
@@ -1395,8 +1349,12 @@ pub(crate) mod tests {
         let mut store=pollster::block_on(SessionStore::open(&root.join("drawing-a"))).unwrap();assert!(pollster::block_on(store.load(ProjectLimits::default(),&cancel)).unwrap().is_none());
         let mut source=session(Platform::Gtk);source.frame(0,0).unwrap();layer(&mut source,LayerAction::New{group:false,clipped:false});source.frame(1,1).unwrap();
         pollster::block_on(source.capture_session().unwrap().checkpoint(&mut store,&cancel)).unwrap();drop(store);
-        let surviving=SessionManifest::read(&path).unwrap().unwrap();let reachable=surviving.drawings.iter().map(|drawing|drawing.key.clone()).collect();
-        pollster::block_on(collect_unreferenced_stores(&root,&reachable,&cancel));
+        let surviving=SessionManifest::read(&path).unwrap().unwrap();let reachable:BTreeSet<String>=surviving.drawings.iter().map(|drawing|drawing.key.clone()).collect();
+        for entry in std::fs::read_dir(&root).unwrap().flatten() {
+            if entry.file_name().to_str().is_some_and(|key|!reachable.contains(key))
+                && let Ok(SweepClaim::Claimed(s))=claim_sweep_path(&entry.path())
+                && pollster::block_on(s.is_deletable()).unwrap_or(false) { let _=pollster::block_on(s.destroy()); }
+        }
         let mut reopened=pollster::block_on(SessionStore::open(&root.join(&surviving.drawings[0].key))).unwrap();let copy=SessionRestore::from_core(pollster::block_on(reopened.load(ProjectLimits::default(),&cancel)).unwrap().unwrap()).unwrap();
         assert_eq!(copy.document().artwork,source.engine.document().artwork);assert!(copy.editor.can_undo());drop(copy);drop(reopened);drop(source);
         std::fs::remove_dir_all(root).unwrap();
