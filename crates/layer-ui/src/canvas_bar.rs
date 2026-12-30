@@ -77,7 +77,6 @@ pub enum BarMode { #[default] Standard, Trial, KeepClear }
 impl BarMode {
     pub const fn is_trial(self) -> bool { matches!(self, Self::Trial) }
     pub const fn is_keep_clear(self) -> bool { matches!(self, Self::KeepClear) }
-    pub const fn has_bar_toggle(self) -> bool { matches!(self, Self::Standard) }
     pub const fn fits_phone_sheet(self) -> bool { !matches!(self, Self::KeepClear) }
     pub const fn blocks_canvas(self) -> bool { !matches!(self, Self::KeepClear) }
 }
@@ -497,7 +496,7 @@ impl CanvasBarView {
     }
 
     pub fn has_drawer(&self) -> bool {
-        self.key.as_deref().is_some_and(is_settings_bar_key)
+        self.key.as_deref().is_some_and(is_settings_bar_key) && self.entries.iter().any(|entry| entry.item.is_some())
     }
 
     pub fn move_entry(&self, from: usize, to: usize) -> Option<UiAction> {
@@ -2212,15 +2211,11 @@ impl<R: CanvasRenderer> UiSession<R> {
         })
     }
 
-    pub(crate) fn hide_bar_from_menu(&mut self, bar: notices::HiddenBar, action: UiAction) -> Result<UiChange, String> {
-        let shown = |s: &Self| match bar {
-            notices::HiddenBar::CanvasAction => s.state.workspace.layout.canvas_bar,
-            notices::HiddenBar::ToolSettings => s.tool_settings_bar_shown(),
-        };
-        let was_on = shown(self);
+    pub(crate) fn hide_canvas_bar_from_menu(&mut self, action: UiAction) -> Result<UiChange, String> {
+        let was_on = self.state.workspace.layout.canvas_bar;
         let mut change = self.dispatch(action)?;
-        if was_on && !shown(self) {
-            self.notify_bar_hidden(bar);
+        if was_on && !self.state.workspace.layout.canvas_bar {
+            self.notify_canvas_bar_hidden();
             let regions = self.notice_regions();
             if regions != 0 {
                 change = change.merged(self.changed(regions, false));

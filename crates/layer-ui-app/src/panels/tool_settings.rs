@@ -91,34 +91,14 @@ pub(crate) fn settings_bar_phone_bottom_extra(metrics: &layer_ui_kit::CapyMetric
     (corner_r - metrics.radius.control - margin - metrics.drawer.padding).max(0.0)
 }
 
-fn settings_bar_popover_options<'a>(
-    snap: &layer_ui::UiSnapshot,
-    slot: CanvasBarSlot,
-    bar: &CanvasBarView,
-    has_position: bool,
-    edit: Option<SettingsBarEditAction<'a>>,
-    bottom_extra: f32,
-) -> SettingsBarPopoverOptions<'a> {
-    SettingsBarPopoverOptions {
-        has_position,
-        touch_targets: snap.settings.platform.touch_primary(),
-        has_toggle: slot == CanvasBarSlot::Settings && bar.mode.has_bar_toggle(),
-        edit,
-        bottom_extra,
-        keep_clear: None,
-    }
-}
-
 pub(crate) fn settings_bar_popover_spec(
     snap: &layer_ui::UiSnapshot,
     slot: CanvasBarSlot,
-    has_position: bool,
     bottom_extra: f32,
 ) -> Option<(&str, usize, SettingsBarPopoverOptions<'_>)> {
     let bar = snap.bar_view(slot)?;
-    let tool_key = bar.key.as_deref()?;
-    let count = applicable_bar_entries(bar).len();
-    Some((tool_key, count, settings_bar_popover_options(snap, slot, bar, has_position, None, bottom_extra)))
+    let options = SettingsBarPopoverOptions { touch_targets: snap.settings.platform.touch_primary(), bottom_extra, ..Default::default() };
+    Some((bar.key.as_deref()?, applicable_bar_entries(bar).len(), options))
 }
 
 fn set_bar_entries(bar: &CanvasBarView, edit: impl FnOnce(&mut Vec<BarEntry>)) -> Option<UiAction> {
@@ -428,6 +408,7 @@ impl ToolSettingsPanel {
         if !more_r.is_empty() {
             let state = ctx.interaction_for_part(&PanelPartKey::Local(SETTINGS_BAR_MORE_KEY), None);
             let mut draw = CanvasBarButtonDraw::bar("", Some("layer-more-symbolic"), true, hash_key((ctx.panel_mount, SETTINGS_BAR_MORE_KEY)));
+            draw.enabled = bar.has_drawer();
             draw.selected = if !ctx.settings_bar_floating {
                 ctx.snapshot.active_phone_sheet == Some(layer_ui::PhoneSheetKind::Bar { slot: CanvasBarSlot::Settings })
             } else {
@@ -441,7 +422,7 @@ impl ToolSettingsPanel {
             let steer = ctx.settings_bar_floating.then(|| ctk_scene::SteerTarget::keep(layer_ui::steer_bar_strip(CanvasBarSlot::Settings)));
             let prev = steer.map(|s| ctx.paint.begin_steer(Some(s)));
             super::bind_panel_button(ctx, more_r, SETTINGS_BAR_MORE_KEY, None, &label, super::PanelButtonOptions {
-                author_id: Some("settings-bar-more"), has_popup: true, icon_only: true, ..Default::default()
+                enabled: draw.enabled, author_id: Some("settings-bar-more"), has_popup: true, icon_only: true, ..Default::default()
             });
             if let Some(prev) = prev { ctx.paint.end_steer(prev); }
         }
@@ -500,8 +481,7 @@ impl ToolSettingsPanel {
         let rows = applicable_bar_entries(bar);
         let edit_brush = (slot == CanvasBarSlot::Settings).then(|| settings_bar_edit_brush(ctx.snapshot, tool_key)).flatten();
         let edit = edit_brush.map(|cmd| SettingsBarEditAction { icon: cmd.icon, label: &cmd.label, changed: cmd.changed });
-        let has_position = slot == CanvasBarSlot::Settings && ctx.settings_bar_floating;
-        let touch_targets = ctx.snapshot.settings.platform.touch_primary();
+        let mut options = SettingsBarPopoverOptions { touch_targets: ctx.snapshot.settings.platform.touch_primary(), edit, ..Default::default() };
         let phone_sheet = ctx.phone_sheet;
         let popup_prev = phone_sheet
             .is_none()
@@ -519,15 +499,13 @@ impl ToolSettingsPanel {
             let pad = ctx.theme.metrics.drawer.padding;
             let corner_r = sheet.sample.outer_radii.0[2].max(sheet.sample.outer_radii.0[3]);
             let margin = (sheet.sample.open_rect.max_y() - opener.max_y()).max(0.0);
-            let bottom_extra = pad + settings_bar_phone_bottom_extra(&ctx.theme.metrics, corner_r, margin).max(sheet.sample.end_inset());
-            let options = settings_bar_popover_options(ctx.snapshot, slot, bar, false, edit, bottom_extra);
+            options.bottom_extra = pad + settings_bar_phone_bottom_extra(&ctx.theme.metrics, corner_r, margin).max(sheet.sample.end_inset());
             let popup = SettingsBarPopover::paint_in(
                 &mut ctx.paint, ctx.theme, opener, pad, pad, [pad, 0.0], title, &reset_label, rows.len(), options,
             );
             ctx.panel_clip = opener;
             popup
         } else {
-            let mut options = settings_bar_popover_options(ctx.snapshot, slot, bar, has_position, edit, 0.0);
             options.keep_clear = bar.mode.is_keep_clear().then(|| ctx.settings_bar_area.unwrap_or(vp));
             let popup = SettingsBarPopover::paint(
                 &mut ctx.paint, ctx.theme, opener, vp, title, &reset_label, rows.len(), options,
@@ -713,53 +691,6 @@ impl ToolSettingsPanel {
                 ).is_some() {
                     ctx.parts.declare_tip(&PanelPartKey::BarReorderGrip(row_id), label);
                 }
-            }
-            popup.paint_divider(&mut ctx.paint, ctx.theme);
-            if let Some(pos_r) = popup.position_row {
-                let active_pos = ctx.snapshot.layout.workspace.layout.settings_bar_position;
-                let active_idx = layer_ui::SettingsBarPosition::ALL.iter().position(|&p| p == active_pos).unwrap_or(4);
-                let pos_keys = layer_ui::SettingsBarPosition::ALL.map(|p| hash_key(("settings-bar-position", tool_key, p)));
-                let states = pos_keys.map(|k| ctx.action_state(k, true));
-                let pos_label = loc.text(layer_ui::MessageId::WORKSPACE_BAR_POSITION);
-                let cells = SettingsBarPopover::paint_position_row(&mut ctx.paint, ctx.theme, pos_r, &pos_label, active_idx, states, touch_targets);
-                for ((&pos, &cell), &key) in layer_ui::SettingsBarPosition::ALL.iter().zip(&cells).zip(&pos_keys) {
-                    let author = format!("settings-bar-position-{}", pos.slug());
-                    let label = pos.localized_label(loc);
-                    super::bind_panel_button(
-                        ctx, cell, key,
-                        UiAction::Customize { action: CustomizationAction::SetSettingsBarPosition { position: pos } },
-                        &label,
-                        super::PanelButtonOptions {
-                            role: accesskit::Role::RadioButton,
-                            toggled: Some(pos == active_pos),
-                            icon_only: true,
-                            author_id: Some(&author),
-                            ..Default::default()
-                        },
-                    );
-                }
-            }
-            if let Some(toggle_r) = popup.toggle {
-                let toggle_key = hash_key(("settings-bar-show-toggle", tool_key));
-                let checked = if phone_sheet.is_some() {
-                    ctx.snapshot.layout.workspace.layout.phone_tool_settings_bar(ctx.snapshot.layout.phone.preset)
-                } else {
-                    ctx.snapshot.layout.workspace.layout.tool_settings_bar
-                };
-                let toggle_label = layer_ui::CommandId::ShowToolSettingsBar.localized_label(loc);
-                let toggle_state = ctx.action_state(toggle_key, true);
-                SettingsBarPopover::paint_toggle(&mut ctx.paint, ctx.theme, toggle_r, checked, &toggle_label, toggle_state);
-                super::bind_panel_button(
-                    ctx, toggle_r, toggle_key,
-                    UiAction::Invoke { command: layer_ui::CommandId::ShowToolSettingsBar },
-                    &toggle_label,
-                    super::PanelButtonOptions {
-                        role: accesskit::Role::MenuItemCheckBox,
-                        toggled: Some(checked),
-                        author_id: Some("settings-bar-show-toggle"),
-                        ..Default::default()
-                    },
-                );
             }
         });
         if let Some(prev) = popup_prev {
@@ -1178,8 +1109,7 @@ impl PanelModule for ToolSettingsPanel {
         }
         if let PanelEvent::Activate {
             part: PanelPart::Action {
-                action: UiAction::Invoke { command: layer_ui::CommandId::ShowToolSettingsBar | layer_ui::CommandId::EditBrush }
-                    | UiAction::Customize { action: CustomizationAction::SetSettingsBarPosition { .. } },
+                action: UiAction::Invoke { command: layer_ui::CommandId::EditBrush },
                 ..
             },
             ..
@@ -2914,12 +2844,19 @@ mod tests {
             sync_sketch(&mut s, &mut host, &mut snap, &mut rev, viewport, actions);
             let bar = snap.bar_view(CanvasBarSlot::Settings).unwrap_or_else(|| panic!("{key}: no bar"));
             assert!(bar.key.as_deref().is_some_and(|shown| shown == key || key.ends_with('/') && shown.starts_with(key)), "{key}: {:?}", bar.key);
-            let hides = bar.mode.has_bar_toggle();
             let (_, more) = a11y_bounds(&mut host, "settings-bar-more").unwrap_or_else(|| panic!("{key}: no menu"));
             assert!(click_center(&mut host, more, 100).needs_rebuild, "{key}");
             let _ = host.build_scene(viewport, 1.0, Some(true), rev + 1);
             assert!(a11y_bounds(&mut host, "settings-bar-reset").is_some(), "{key}: the menu is open");
-            assert_eq!(a11y_bounds(&mut host, "settings-bar-show-toggle").is_some(), hides, "{key}: only a bar that can be hidden offers it");
+            let layout = host.latest_layout();
+            assert!(
+                !layout.hits.iter().any(|(_, hit)| matches!(layout.parts.panel(*hit), Some((_, PanelPart::Action {
+                    action: UiAction::Invoke { command: CommandId::ShowToolSettingsBar }
+                        | UiAction::Customize { action: CustomizationAction::SetSettingsBarPosition { .. } },
+                    ..
+                })))),
+                "{key}: the menu holds settings only, not where or whether the bar shows"
+            );
         }
     }
 
@@ -4812,30 +4749,6 @@ mod tests {
         let edit_node = tree.nodes.iter().find_map(|(id, n)| (*id == edit_node_id).then_some(n)).unwrap();
         assert_eq!(edit_node.label(), Some("Edit Brush…"));
         assert!(a11y_bounds(&mut host, "settings-bar-eye-size").is_some(), "Tool panel rows appear in popover");
-        let (toggle_node_id, toggle_r) = a11y_bounds(&mut host, "settings-bar-show-toggle").expect("Show tool settings bar row");
-        let toggle_node = tree.nodes.iter().find_map(|(id, n)| (*id == toggle_node_id).then_some(n)).unwrap();
-        assert_eq!(toggle_node.toggled(), Some(accesskit::Toggled::True));
-        assert!(edit_r.max_y() <= toggle_r.y + 0.5, "Edit Brush sits in the header above the toggle");
-        let click_toggle = click_center(&mut host, toggle_r, 150);
-        sync_sketch(&mut s, &mut host, &mut snap, &mut rev, desktop_vp, click_toggle.into_ui_actions());
-        assert!(!s.state().workspace.layout.tool_settings_bar);
-        assert!(snap.bar_view(layer_ui::CanvasBarSlot::Settings).is_none());
-        let notice = s.state().notice.clone().expect("hiding from settings bar popover raises notice");
-        sync_sketch(&mut s, &mut host, &mut snap, &mut rev, desktop_vp, [
-            UiAction::Notice { id: notice.id, accept: true, action: Some(layer_ui::NoticeActionId::Undo) },
-        ]);
-        assert!(s.state().workspace.layout.tool_settings_bar);
-        assert!(snap.bar_view(layer_ui::CanvasBarSlot::Settings).is_some());
-        assert!(a11y_bounds(&mut host, "settings-bar-edit-brush").is_none(), "Undo does not ghost-reopen popover");
-        let (_, more_r2) = a11y_bounds(&mut host, "settings-bar-more").expect("reopened more button");
-        let reopen = click_center(&mut host, more_r2, 180);
-        sync_sketch(&mut s, &mut host, &mut snap, &mut rev, desktop_vp, reopen.into_ui_actions());
-        let (reopen_toggle_id, _) = a11y_bounds(&mut host, "settings-bar-show-toggle").expect("reopened Show tool settings bar row");
-        let reopen_tree = host.build_accessibility_tree();
-        let reopen_toggle = reopen_tree.nodes.iter().find_map(|(id, n)| (*id == reopen_toggle_id).then_some(n)).unwrap();
-        assert_eq!(reopen_toggle.toggled(), Some(accesskit::Toggled::True), "settings More switch rechecks true after Undo restore");
-        let (_, edit_r) = a11y_bounds(&mut host, "settings-bar-edit-brush").expect("Edit Brush header button");
-
         let click_edit = click_center(&mut host, edit_r, 200);
         sync_sketch(&mut s, &mut host, &mut snap, &mut rev, desktop_vp, click_edit.into_ui_actions());
         assert!(snap.brush_settings.is_some(), "clicking Edit Brush opens Brush Settings editor");
@@ -4904,13 +4817,14 @@ mod tests {
         }).expect("title");
         let (_, reset_r) = a11y_bounds(&mut host, "settings-bar-reset").expect("Reset");
         let (_, edit_r) = a11y_bounds(&mut host, "settings-bar-edit-brush").expect("Edit Brush");
-        let (_, toggle_r) = a11y_bounds(&mut host, "settings-bar-show-toggle").expect("Show tool settings bar");
+        let last_eye = snap.bar_view(layer_ui::CanvasBarSlot::Settings).unwrap().entries.iter().rfind(|e| e.item.is_some()).unwrap().id.clone();
+        let (_, last_r) = a11y_bounds(&mut host, &format!("settings-bar-eye-{last_eye}")).unwrap();
         let first_eye = snap.bar_view(layer_ui::CanvasBarSlot::Settings).unwrap().entries.iter().find(|e| e.item.is_some()).unwrap().id.clone();
         let (_, eye_r) = a11y_bounds(&mut host, &format!("settings-bar-eye-{first_eye}")).unwrap();
         assert!(title_r.x - popover.x < 20.0 && title_r.max_x() <= reset_r.x, "title {title_r:?} left of Reset {reset_r:?}");
         assert!(reset_r.max_x() <= edit_r.x && (popover.max_x() - edit_r.max_x() - 18.0).abs() < 0.5, "Reset {reset_r:?} then Edit Brush {edit_r:?} at the right of {popover:?}");
         assert!((reset_r.y + reset_r.height * 0.5 - edit_r.y - edit_r.height * 0.5).abs() < 0.5 && edit_r.max_y() <= eye_r.y, "both in the header above {eye_r:?}");
-        assert!(popover.max_y() - toggle_r.max_y() < 18.0 + toggle_r.height, "no footer under {toggle_r:?} in {popover:?}");
+        assert!(popover.max_y() - last_r.max_y() < 18.0 + last_r.height, "no footer under {last_r:?} in {popover:?}");
 
         let hidden = snap.bar_view(layer_ui::CanvasBarSlot::Settings).unwrap().entries.iter()
             .find(|e| !e.visible && e.item.is_some()).map(|e| e.id.clone()).expect("a hidden brush setting");
@@ -5153,7 +5067,6 @@ mod tests {
                     let open = click_center(&mut host, more_r, 50);
                     sync_sketch(&mut s, &mut host, &mut snap, &mut rev, vp, open.into_ui_actions());
                     assert!(a11y_bounds(&mut host, "settings-bar-reset").is_some(), "filter popover opened");
-                    assert!(a11y_bounds(&mut host, "settings-bar-show-toggle").is_none(), "filter trial hides Show tool settings bar row");
                     let close = click_center(&mut host, more_r, 60);
                     sync_sketch(&mut s, &mut host, &mut snap, &mut rev, vp, close.into_ui_actions());
                 }
@@ -5219,74 +5132,7 @@ mod tests {
     }
 
     #[test]
-    fn settings_bar_more_show_and_position_rows_follow_the_setting_row_columns() {
-        use ctk_scene::DrawCmd;
-        let open_and_check = |s: &mut UiSession<TestRenderer>, host: &mut WorkspaceHost, snap: &mut Arc<UiSnapshot>, rev: &mut u64,
-                              vp: [f32; 2], setup: Vec<UiAction>, toggle: bool, position: bool, case: &str| {
-            sync_sketch(s, host, snap, rev, vp, setup);
-            let (_, more) = a11y_bounds(host, "settings-bar-more").unwrap_or_else(|| panic!("{case} more button"));
-            *rev += 1;
-            let open = click_center(host, more, *rev);
-            sync_sketch(s, host, snap, rev, vp, open.into_ui_actions());
-            let (built, inv) = host.build_scene_with_inventory(vp, 1.0, Some(true), *rev + 5_000_000_000);
-            let tree = host.build_accessibility_tree();
-            let eyes: Vec<_> = tree.nodes.iter().filter_map(|(_, n)| {
-                let b = n.bounds().filter(|_| n.author_id().is_some_and(|a| a.starts_with("settings-bar-eye-")))?;
-                Some(Rect::new(b.x0 as f32, b.y0 as f32, (b.x1 - b.x0) as f32, (b.y1 - b.y0) as f32))
-            }).collect();
-            assert!(!eyes.is_empty(), "{case} setting rows");
-            let label_x = eyes.iter().map(|eye| inv.text_runs.iter()
-                .filter(|r| (eye.y..=eye.max_y()).contains(&(r.rect[1] + r.rect[3] * 0.5)) && r.rect[0] >= eye.max_x())
-                .map(|r| r.rect[0]).fold(f32::INFINITY, f32::min)).filter(|x| x.is_finite()).fold(0.0_f32, f32::max);
-            let eye_cx = eyes[0].x + eyes[0].width * 0.5;
-            let text_x = |text: &str| inv.text_runs.iter().find(|r| r.text == text).map(|r| r.rect[0]);
-            assert_eq!(text_x("Position").is_some(), position, "{case} Position row");
-            if position {
-                assert_eq!(text_x("Position"), Some(label_x), "{case} Position label starts at the setting label column");
-            }
-            let show = a11y_bounds(host, "settings-bar-show-toggle");
-            assert_eq!(show.is_some(), toggle, "{case} Show row");
-            if let Some((_, row)) = show {
-                assert_eq!(text_x("Show tool settings bar"), Some(label_x), "{case} Show label starts at the setting label column");
-                let check = built.scene.display_list.commands.iter().find_map(|c| match c {
-                    DrawCmd::QuadSdf { .. } => Some(c.world_bounds(&built.scene.transforms))
-                        .filter(|w| w.width == w.height && w.height < row.height && row.contains([w.x + w.width * 0.5, w.y + w.height * 0.5])),
-                    _ => None,
-                }).unwrap_or_else(|| panic!("{case} Show check box"));
-                assert_eq!(check.x + check.width * 0.5, eye_cx, "{case} Show check box centres on the eye column");
-            }
-        };
-
-        let desktop_vp = [1400.0, 900.0];
-        let (mut s, mut host, mut snap, mut rev) = sketch_host(desktop_vp);
-        open_and_check(&mut s, &mut host, &mut snap, &mut rev, desktop_vp, Vec::new(), true, true, "desktop brush");
-        let (mut s, mut host, mut snap, mut rev) = sketch_host(desktop_vp);
-        open_and_check(&mut s, &mut host, &mut snap, &mut rev, desktop_vp,
-            vec![UiAction::Effect { action: EffectAction::TryFilter { effect: "hue_saturation".into() } }], false, true, "desktop filter");
-
-        let phone_vp = [390.0, 844.0];
-        let (mut s, mut host, mut snap, mut rev) = sketch_host(phone_vp);
-        s.set_viewport(phone_vp, [390, 844]).unwrap();
-        open_and_check(&mut s, &mut host, &mut snap, &mut rev, phone_vp,
-            vec![UiAction::Effect { action: EffectAction::TryFilter { effect: "hue_saturation".into() } }], false, false, "phone filter");
-
-        let tablet_vp = [1024.0, 768.0];
-        let mut s = UiSession::blank_localized(TestRenderer, [1024, 768], Platform::Android, Localizer::shared(UiLanguage::English)).unwrap();
-        let capture = layer_ui::WorkspaceCapture::from_template(&layer_ui::WorkspacePreset::Painter.layout(Platform::Android)).unwrap();
-        s.adopt_workspace(layer_ui::PreparedWorkspace::new(capture).unwrap()).unwrap();
-        let _ = s.finish_workspace_startup();
-        s.set_host_attention(true);
-        s.set_viewport(tablet_vp, [1024, 768]).unwrap();
-        let mut host = WorkspaceHost::with_platform(Platform::Android);
-        host.set_accessibility_active(true);
-        let mut snap = Arc::new(snapshot_of(&mut s));
-        host.update_snapshot(snap.clone(), 1);
-        let mut rev = 10u64;
-        open_and_check(&mut s, &mut host, &mut snap, &mut rev, tablet_vp, Vec::new(), true, true, "touch tablet brush");
-    }
-
-    #[test]
-    fn settings_bar_position_drag_menu_escape_and_phone_exclusion() {
+    fn settings_bar_position_drag_escape_and_phone_exclusion() {
         use layer_ui::SettingsBarPosition as P;
         let desktop_vp = [1400.0, 900.0];
         let (mut s, mut host, mut snap, _) = sketch_host(desktop_vp);
@@ -5297,24 +5143,12 @@ mod tests {
         ]);
         assert_eq!(s.state().workspace.layout.settings_bar_position, P::BottomCenter);
 
-        let (_, more_r) = a11y_bounds(&mut host, "settings-bar-more").expect("more button");
-        t_ns += 10_000_000;
-        let open = click_center(&mut host, more_r, t_ns);
-        sync_sketch_at(&mut s, &mut host, &mut snap, &mut t_ns, desktop_vp, open.into_ui_actions().collect());
-        let tree = host.build_accessibility_tree();
-        for pos in P::ALL {
-            let author = format!("settings-bar-position-{}", pos.slug());
-            let (id, _) = a11y_bounds(&mut host, &author).unwrap_or_else(|| panic!("missing {author}"));
-            let node = tree.nodes.iter().find_map(|(nid, n)| (*nid == id).then_some(n)).unwrap();
-            assert_eq!(node.toggled(), Some(ctk::a11y::toggled(pos == P::BottomCenter)));
-        }
-        let (_, tr_r) = a11y_bounds(&mut host, "settings-bar-position-top-right").expect("top-right button");
-        t_ns += 10_000_000;
-        let pick_tr = click_center(&mut host, tr_r, t_ns);
         let settle_start_ns = t_ns;
-        sync_sketch_at(&mut s, &mut host, &mut snap, &mut t_ns, desktop_vp, pick_tr.into_ui_actions().collect());
+        sync_sketch_at(&mut s, &mut host, &mut snap, &mut t_ns, desktop_vp, vec![
+            UiAction::Customize { action: CustomizationAction::SetSettingsBarPosition { position: P::TopRight } },
+        ]);
         assert_eq!(s.state().workspace.layout.settings_bar_position, P::TopRight);
-        assert!(host.has_active_transitions(), "menu pick animates bar to new position");
+        assert!(host.has_active_transitions(), "a new position animates the bar there");
 
         let mid_vp = [1100.0, 900.0];
         t_ns = settle_start_ns + 100_000_000;
@@ -5515,7 +5349,6 @@ mod tests {
         let (_, pmore) = a11y_bounds(&mut phost, "settings-bar-more").expect("phone more button");
         let popen = click_center(&mut phost, pmore, 100);
         sync_sketch(&mut ps, &mut phost, &mut psnap, &mut prev, phone_vp, popen.into_ui_actions());
-        assert!(a11y_bounds(&mut phost, "settings-bar-position-top-left").is_none(), "phone omits position row");
         sync_sketch(&mut ps, &mut phost, &mut psnap, &mut prev, phone_vp, [
             UiAction::Customize { action: CustomizationAction::CloseExpanded },
         ]);
@@ -5852,42 +5685,8 @@ mod tests {
     }
 
     #[test]
-    fn narrow_floating_bar_vertical_swipes_move_slider_without_moving_bar_and_tablet_position_targets_are_touch_sized() {
+    fn narrow_floating_bar_vertical_swipes_move_slider_without_moving_bar() {
         use layer_ui::SettingsBarPosition as P;
-        let tablet_vp = [1024.0, 768.0];
-        let mut ts = UiSession::blank_localized(
-            TestRenderer,
-            [1024, 768],
-            Platform::Android,
-            Localizer::shared(UiLanguage::English),
-        ).unwrap();
-        let tlayout = layer_ui::WorkspacePreset::Painter.layout(Platform::Android);
-        let tcap = layer_ui::WorkspaceCapture::from_template(&tlayout).unwrap();
-        ts.adopt_workspace(layer_ui::PreparedWorkspace::new(tcap).unwrap()).unwrap();
-        let _ = ts.finish_workspace_startup();
-        ts.set_host_attention(true);
-        ts.set_viewport(tablet_vp, [1024, 768]).unwrap();
-        let mut thost = WorkspaceHost::with_platform(Platform::Android);
-        thost.set_accessibility_active(true);
-        let mut tsnap = Arc::new(snapshot_of(&mut ts));
-        thost.update_snapshot(tsnap.clone(), 1);
-        let _ = thost.build_scene(tablet_vp, 1.0, Some(true), 1);
-        let mut trev = 10u64;
-        sync_sketch(&mut ts, &mut thost, &mut tsnap, &mut trev, tablet_vp, [
-            UiAction::Invoke { command: CommandId::Fill },
-        ]);
-        let (_, tmore) = a11y_bounds(&mut thost, "settings-bar-more").expect("tablet more");
-        let topen = click_center(&mut thost, tmore, 100);
-        sync_sketch(&mut ts, &mut thost, &mut tsnap, &mut trev, tablet_vp, topen.into_ui_actions());
-        let _ = thost.build_scene(tablet_vp, 1.0, Some(true), 400_000_000);
-        let rects: Vec<_> = P::ALL.iter().map(|p| a11y_bounds(&mut thost, &format!("settings-bar-position-{}", p.slug())).expect("tablet pos cell").1).collect();
-        for (i, r) in rects.iter().enumerate() {
-            assert!(r.width >= 44.0 && r.height >= 44.0, "tablet position cell {i} must be >= 44x44: {r:?}");
-            for (j, other) in rects.iter().enumerate().skip(i + 1) {
-                assert!(r.intersect(*other).is_empty(), "tablet position cells {i} and {j} must not overlap: {r:?} vs {other:?}");
-            }
-        }
-
         let narrow_vp = [320.0, 900.0];
         let mut s = UiSession::blank_localized(
             TestRenderer,
@@ -6326,7 +6125,7 @@ mod tests {
                 let tap_up = host.dispatch_pointer(contact(PointerPhase::Up, grab, t + dt_ns));
                 t += 2 * dt_ns;
                 sync_sketch_at(&mut s, &mut host, &mut snap, &mut t, vp, tap_up.into_ui_actions().collect());
-                assert!(a11y_bounds(&mut host, "settings-bar-position-top-left").is_some(), "{context} {device}: tap on ... opens menu");
+                assert!(a11y_bounds(&mut host, "settings-bar-reset").is_some(), "{context} {device}: tap on ... opens menu");
                 assert_eq!(s.state().workspace.layout.settings_bar_position, P::BottomCenter, "{context} {device}: tap does not move bar");
 
                 let slot = settings_bar_slot(&s, &snap, vp, P::BottomLeft);
@@ -6345,7 +6144,7 @@ mod tests {
                     let shown = shown_settings_bar(&mut host, &snap, vp, t + i * dt_ns, [0.0, 0.0]);
                     assert_eq!(shown, rest.translate(shift[0], shift[1]), "{context} {device}: ... drag follows move {i}");
                     if i == 1 {
-                        assert!(a11y_bounds(&mut host, "settings-bar-position-top-left").is_none(), "{context} {device}: drag from ... dismisses open menu");
+                        assert!(a11y_bounds(&mut host, "settings-bar-reset").is_none(), "{context} {device}: drag from ... dismisses open menu");
                         match device {
                             "mouse" | "pen" => assert_eq!(host.desired_cursor(), CursorIcon::Grabbing, "{context} {device}: drag from ... shows Grabbing"),
                             _ => assert_eq!(host.desired_cursor(), CursorIcon::Default, "{context}: touch drag from ... does not change hover cursor"),
@@ -6362,7 +6161,7 @@ mod tests {
                 let after_ack = shown_settings_bar(&mut host, &snap, vp, t_up + 32_000_000, grab);
                 t = t_up + 700_000_000;
                 assert_eq!(shown_settings_bar(&mut host, &snap, vp, t, [0.0, 0.0]), slot, "{context} {device}: settles in nearest slot");
-                assert!(a11y_bounds(&mut host, "settings-bar-position-top-left").is_none(), "{context} {device}: release after ... drag does not open menu");
+                assert!(a11y_bounds(&mut host, "settings-bar-reset").is_none(), "{context} {device}: release after ... drag does not open menu");
                 assert_eq!(s.state().workspace.layout.settings_bar_position, P::BottomLeft);
                 let area = layer_ui_kit::bounds_to_rect(layer_ui::settings_bar_slot_area(&s.layout(vp)));
                 let inside = [(area.x, area.max_x() - slot.width), (area.y, area.max_y() - slot.height)];
@@ -6393,7 +6192,7 @@ mod tests {
             assert!(same_up.into_ui_actions().next().is_none(), "{context}: dragging ... out and back to same slot saves nothing");
             t += 700_000_000;
             let _ = host.build_scene(vp, 1.0, Some(true), t);
-            assert!(a11y_bounds(&mut host, "settings-bar-position-top-left").is_none(), "{context}: releasing back on ... after drag does not open menu");
+            assert!(a11y_bounds(&mut host, "settings-bar-reset").is_none(), "{context}: releasing back on ... after drag does not open menu");
 
             let _ = host.dispatch_pointer(PointerEvent::mouse(MouseButton::Primary, PointerPhase::Down, grab, vp, t));
             let _ = host.dispatch_pointer(PointerEvent::mouse(MouseButton::Primary, PointerPhase::Move, [grab[0] - 300.0, grab[1] - 240.0], vp, t + dt_ns));
@@ -6402,7 +6201,7 @@ mod tests {
             assert_ne!(host.desired_cursor(), CursorIcon::Grabbing, "{context}: Escape clears Grabbing cursor");
             t += 700_000_000;
             assert_eq!(shown_settings_bar(&mut host, &snap, vp, t, [0.0, 0.0]), rest, "{context}: Escape returns bar to start");
-            assert!(a11y_bounds(&mut host, "settings-bar-position-top-left").is_none(), "{context}: Escape does not open menu");
+            assert!(a11y_bounds(&mut host, "settings-bar-reset").is_none(), "{context}: Escape does not open menu");
 
             let _ = host.dispatch_pointer(PointerEvent::mouse(MouseButton::Primary, PointerPhase::Down, grab, vp, t));
             let mut last = grab;
@@ -6415,8 +6214,21 @@ mod tests {
             assert_eq!(leave_actions, set_slot(P::BottomLeft), "{context}: window leave during ... drag saves nearest slot");
             t += 20_000_000;
             sync_sketch_at(&mut s, &mut host, &mut snap, &mut t, vp, leave_actions);
-            assert!(a11y_bounds(&mut host, "settings-bar-position-top-left").is_none(), "{context}: window leave during ... drag does not open menu");
+            assert!(a11y_bounds(&mut host, "settings-bar-reset").is_none(), "{context}: window leave during ... drag does not open menu");
         }
+
+        sync_sketch_at(&mut s, &mut host, &mut snap, &mut t, vp, vec![UiAction::Effect { action: EffectAction::TryFilter { effect: "invert".into() } }]);
+        t += 50_000_000;
+        move_settings_bar(&mut s, &mut host, &mut snap, &mut t, vp, P::BottomCenter);
+        let (more_id, more_r) = a11y_bounds(&mut host, "settings-bar-more").expect("a filter without settings keeps ...");
+        assert!(host.build_accessibility_tree().nodes.iter().any(|(id, n)| *id == more_id && n.is_disabled()), "... with nothing behind it is dimmed");
+        assert!(click_center(&mut host, more_r, t).into_ui_actions().next().is_none());
+        t += 50_000_000;
+        let _ = host.build_scene(vp, 1.0, Some(true), t);
+        assert!(a11y_bounds(&mut host, "settings-bar-reset").is_none(), "... with nothing behind it opens no menu");
+        let grab = [more_r.x + more_r.width * 0.5, more_r.y + more_r.height * 0.5];
+        let path: Vec<_> = (1..=6).map(|i| step.map(|d| d * i as f32)).collect();
+        assert_eq!(drop_settings_bar(&mut host, vp, grab, &path, &mut t), set_slot(P::BottomLeft), "a bar without settings still moves by ...");
 
         let phone_vp = [390.0, 844.0];
         let (mut ps, mut phost, mut psnap, mut prev) = sketch_host(phone_vp);
@@ -6441,7 +6253,6 @@ mod tests {
         assert_eq!(ps.state().active_phone_sheet(), Some(layer_ui::PhoneSheetKind::Bar { slot: CanvasBarSlot::Settings }), "phone tap on ... opens SettingsBar sheet");
         assert!(ps.state().customization.drawer.is_none(), "phone tap on ... does not open ToolSettings drawer");
         assert!(a11y_bounds(&mut phost, "settings-bar-reset").is_some(), "phone SettingsBar sheet mounts shared panel");
-        assert!(a11y_bounds(&mut phost, "settings-bar-position-bottom-center").is_none(), "phone SettingsBar sheet omits desktop bar position picker");
     }
 
     #[derive(Default)]
@@ -7917,6 +7728,8 @@ mod tests {
         ps.set_host_attention(true);
         let mut phost = WorkspaceHost::with_platform(Platform::Gtk);
         phost.set_accessibility_active(true);
+        chrome.insets.keyboard.bottom = 420.0;
+        let expected_usable = Rect::new(16.0, 24.0, 868.0, 236.0);
         phost.set_window_chrome(chrome);
         let mut psnap = Arc::new(snapshot_of(&mut ps));
         phost.update_snapshot(psnap.clone(), 1);
@@ -7957,16 +7770,11 @@ mod tests {
         }).expect("Settings editor overflow must paint its scrollbar inside the popup");
         assert!(ed_sb.band().x >= ed_rect.x - 0.5 && ed_sb.band().max_x() <= ed_rect.max_x() + 0.5,
             "Settings editor scrollbar must sit inside placed popup, not at window edge: {:?} vs {ed_rect:?}", ed_sb.band());
-        let (_, last_ed_bounds) = a11y_bounds(&mut phost, "settings-bar-show-toggle")
-            .expect("Settings editor last control (Show tool settings bar) must be revealed inside viewport");
+        let last_id = psnap.bar_view(CanvasBarSlot::Settings).unwrap().entries.iter().rfind(|e| e.item.is_some()).unwrap().id.clone();
+        let (_, last_ed_bounds) = a11y_bounds(&mut phost, &format!("settings-bar-grip-{last_id}"))
+            .expect("the last Settings editor control must be revealed inside the viewport");
         assert!(last_ed_bounds.y >= ed_rect.y - 0.5 && last_ed_bounds.y + last_ed_bounds.height <= ed_rect.max_y() + 0.5,
             "revealed last Settings editor control must fit inside outline: {last_ed_bounds:?} vs {ed_rect:?}");
-        let activated_ed = phost.key_event(&enter, 430_000_000);
-        assert!(activated_ed.ui_actions().any(|a| matches!(a,
-            UiAction::Control { input: layer_ui::ControlInput::Activate { action, .. } }
-                if matches!(action.as_ref(), UiAction::Invoke { command: layer_ui::CommandId::ShowToolSettingsBar }))),
-            "activating revealed last Settings editor control must invoke ShowToolSettingsBar: {:?}",
-            activated_ed.ui_actions().collect::<Vec<_>>());
         let _ = phost.dismiss_transient(None);
         let _ = phost.build_scene(resized, 1.0, Some(true), 600_000_000);
 

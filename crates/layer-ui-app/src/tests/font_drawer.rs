@@ -970,7 +970,7 @@ fn phone_landscape_command_bar_more_steers_command_sheet_per_slot() {
 }
 
 #[test]
-fn zero_row_filter_settings_bars_open_more_on_desktop_and_phone() {
+fn zero_row_filter_settings_bars_have_no_drawer_on_desktop_and_phone() {
     let _fonts = lock_font_epoch();
     for (size, platform, is_phone) in [([1280u32, 820], Platform::Gtk, false), (SMALL_PHONE, Platform::Android, true)] {
         let viewport = size.map(|v| v as f32);
@@ -1010,29 +1010,14 @@ fn zero_row_filter_settings_bars_open_more_on_desktop_and_phone() {
             session.dispatch(UiAction::Effect { action: layer_ui::EffectAction::TryFilter { effect: filter.into() } }).unwrap();
             let bar = session.state().settings_bar.clone().expect("filter settings bar");
             assert!(bar.entries.is_empty(), "{filter} has zero rows");
-            assert!(bar.has_drawer(), "{filter} still opens More");
+            assert!(!bar.has_drawer(), "{filter} has nothing to put in a drawer");
             let _ = show(&mut session, &mut host, &mut rev);
             let more_pos = center_of(&host, "settings-bar-more");
             let clicked = host.pointer_click(more_pos, viewport, rev * 1_000_000_000 + 950_000_000);
             for a in clicked.into_ui_actions() { session.dispatch(a).unwrap(); }
             let _ = show(&mut session, &mut host, &mut rev);
-            if is_phone {
-                assert_eq!(
-                    session.state().active_phone_sheet(),
-                    Some(layer_ui::PhoneSheetKind::Bar { slot: layer_ui::CanvasBarSlot::Settings }),
-                    "{filter}: phone More opens Bar sheet",
-                );
-                session.dispatch(UiAction::Phone { action: layer_ui::PhoneAction::DismissSheet { sheet: None } }).unwrap();
-            } else {
-                assert!(host.latest_layout().settings_bar_popover.is_some(), "{filter}: desktop More opens drawer");
-                let tree = host.build_accessibility_tree();
-                assert!(
-                    tree.nodes.iter().any(|(_, n)| n.author_id().is_some_and(|id| id.starts_with("settings-bar-position-"))),
-                    "{filter}: desktop drawer keeps Position control",
-                );
-                let esc = KeyPress { keysym: KEYSYM_ESCAPE, utf8: String::new(), modifiers: KeyModifiers::default() };
-                let _ = host.key_event(&esc, rev * 1_000_000_000 + 960_000_000);
-            }
+            assert_eq!(session.state().active_phone_sheet(), None, "{filter}: More opens no empty sheet");
+            assert!(host.latest_layout().settings_bar_popover.is_none(), "{filter}: More opens no empty drawer");
             let _ = show(&mut session, &mut host, &mut rev);
             let cancel_pos = center_of(&host, "settings-bar-filter-cancel");
             let cancelled = host.pointer_click(cancel_pos, viewport, rev * 1_000_000_000 + 970_000_000);

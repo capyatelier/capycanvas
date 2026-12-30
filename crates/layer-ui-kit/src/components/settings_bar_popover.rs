@@ -1,4 +1,4 @@
-use ctk::{Border, Button, Interaction, PaintCtx};
+use ctk::{Button, Interaction, PaintCtx};
 use ctk_scene::{Rect, Size, TextAlign};
 
 use super::controls::{paint_text_styled, reset_dot_reserve};
@@ -22,14 +22,12 @@ pub struct SettingsBarRowDecoration<'a> {
 
 #[derive(Clone, Copy, Default)]
 pub struct SettingsBarPopoverOptions<'a> {
-    pub has_position: bool, pub touch_targets: bool, pub has_toggle: bool,
-    pub edit: Option<SettingsBarEditAction<'a>>, pub bottom_extra: f32, pub keep_clear: Option<Rect>,
+    pub touch_targets: bool, pub edit: Option<SettingsBarEditAction<'a>>, pub bottom_extra: f32, pub keep_clear: Option<Rect>,
 }
 
 pub struct SettingsBarPopover {
-    pub outline: ctk_scene::PopupOutline, pub reset: Rect, pub list: Rect, pub divider: Option<Rect>,
-    pub position_row: Option<Rect>, pub toggle: Option<Rect>, pub edit: Option<Rect>,
-    pub content_height: f32, pub body_height: f32, pub pitch: f32, row_height: f32, touch_targets: bool,
+    pub outline: ctk_scene::PopupOutline, pub reset: Rect, pub list: Rect, pub edit: Option<Rect>,
+    pub body_height: f32, pub pitch: f32, row_height: f32, touch_targets: bool,
 }
 
 impl SettingsBarPopover {
@@ -48,21 +46,15 @@ impl SettingsBarPopover {
         theme.metrics.drawer.padding + theme.metrics.typography.header.line_height.max(theme.metrics.control_height)
     }
 
-    fn metrics(m: &CapyMetrics, count: usize, options: SettingsBarPopoverOptions<'_>) -> (f32, f32, f32, f32, f32, f32) {
+    fn metrics(m: &CapyMetrics, count: usize, options: SettingsBarPopoverOptions<'_>) -> (f32, f32, f32, f32) {
         let (row_height, pitch) = (m.control_height + m.spacing.sm + 2.0, m.control_height + m.spacing.md + 2.0);
         let content_height = if count == 0 { 0.0 } else { count as f32 * pitch - (pitch - row_height) };
         let header_h = m.typography.header.line_height.max(m.control_height);
-        let has_section = options.has_position || options.has_toggle;
-        let divider_h = if has_section { m.spacing.md + 1.0 + m.spacing.sm } else { 0.0 };
-        let pos_h = if !options.has_position { 0.0 } else if options.touch_targets { 88.0 } else { m.control_height };
-        let between_h = if options.has_position && options.has_toggle { m.spacing.xs } else { 0.0 };
-        let toggle_h = if options.has_toggle { m.control_height } else { 0.0 };
-        let body_height = content_height + divider_h + pos_h + between_h + toggle_h + options.bottom_extra.max(0.0);
-        (row_height, pitch, content_height, header_h, pos_h, body_height)
+        (row_height, pitch, header_h, content_height + options.bottom_extra.max(0.0))
     }
 
     pub fn natural_height(m: &CapyMetrics, pad_y: f32, count: usize, options: SettingsBarPopoverOptions<'_>) -> f32 {
-        let (_, _, _, header_h, _, body_height) = Self::metrics(m, count, options);
+        let (_, _, header_h, body_height) = Self::metrics(m, count, options);
         pad_y + header_h + m.spacing.md + body_height + pad_y
     }
 
@@ -103,8 +95,7 @@ impl SettingsBarPopover {
         title: &str, reset_label: &str, count: usize, options: SettingsBarPopoverOptions<'_>,
     ) -> Self {
         let m = &theme.metrics;
-        let (row_height, pitch, content_height, header_h, pos_h, body_height) = Self::metrics(m, count, options);
-        let has_section = options.has_position || options.has_toggle;
+        let (row_height, pitch, header_h, body_height) = Self::metrics(m, count, options);
         let button_y = c.y + pad_y + (header_h - m.control_height) * 0.5;
         let edit = options.edit.map(|edit| {
             let w = super::controls::tool_action_button_width(ctx, theme, edit.icon, edit.label, true, edit.changed);
@@ -117,53 +108,7 @@ impl SettingsBarPopover {
         paint_text_styled(ctx, heading, title, m.typography.header, theme.palette.text, TextAlign::Start, Some(1));
         let body_y = c.y + pad_y + header_h + m.spacing.md;
         let list = Rect::new(c.x + list_pad_x, body_y, (c.width - list_pad_x * 2.0).max(0.0), (c.max_y() - body_y - pad_bottom).max(0.0));
-        let mut cursor_y = list.y + content_height;
-        let divider = has_section.then(|| {
-            let div_y = cursor_y + m.spacing.md;
-            let div = Rect::new(c.x + pad_x, div_y, (c.width - pad_x * 2.0).max(0.0), 1.0);
-            cursor_y = div_y + 1.0 + m.spacing.sm;
-            div
-        });
-        let position_row = options.has_position.then(|| {
-            let r = Rect::new(c.x + list_pad_x, cursor_y, (c.width - list_pad_x * 2.0).max(0.0), pos_h);
-            cursor_y = r.max_y();
-            r
-        });
-        if options.has_position && options.has_toggle { cursor_y += m.spacing.xs; }
-        let toggle = options.has_toggle.then(|| Rect::new(c.x + list_pad_x, cursor_y, (c.width - list_pad_x * 2.0).max(0.0), m.control_height));
-        Self { outline: ctk_scene::PopupOutline::rectangular(c), reset, list, divider, position_row, toggle, edit, content_height, body_height, pitch, row_height, touch_targets: options.touch_targets }
-    }
-
-    pub fn paint_divider<T, O>(&self, ctx: &mut PaintCtx<'_, T, O>, theme: &CapyTheme) {
-        if let Some(div) = self.divider { ctx.declare(div).fill(theme.palette.divider).finish(); }
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub fn paint_position_row<T, O>(
-        ctx: &mut PaintCtx<'_, T, O>, theme: &CapyTheme, row: Rect, label: &str, active: usize, states: [Interaction; 6], touch_targets: bool,
-    ) -> [Rect; 6] {
-        let (m, c) = (&theme.metrics, &theme.palette);
-        let (gap, mark_w) = (2.0, 18.0);
-        let mark_h = ((m.control_height - gap) * 0.5).floor().max(6.0);
-        let (hit_w, hit_h, hit_gap) = if touch_targets { (Self::TOUCH_TARGET, Self::TOUCH_TARGET, 0.0) } else { (mark_w, mark_h, gap) };
-        let x0 = (row.max_x() - if touch_targets { 0.0 } else { 2.0 } - (3.0 * hit_w + 2.0 * hit_gap)).max(row.x);
-        let y0 = row.y + (row.height - (2.0 * hit_h + hit_gap)) * 0.5;
-        let hits = std::array::from_fn(|i| Rect::new(x0 + (i % 3) as f32 * (hit_w + hit_gap), y0 + (i / 3) as f32 * (hit_h + hit_gap), hit_w, hit_h));
-        let text_x = Self::columns(theme, row, true, false).label.x;
-        let lh = m.typography.body.line_height.min(row.height);
-        let text_r = Rect::new(text_x, row.y + (row.height - lh) * 0.5, (hits[0].x - m.spacing.md - text_x).max(0.0), lh);
-        paint_text_styled(ctx, text_r, label, m.typography.body, c.text, TextAlign::Start, Some(1));
-        for (i, (&hit, state)) in hits.iter().zip(states).enumerate() {
-            let cell = if touch_targets { Rect::new(hit.x + ((hit.width - mark_w) * 0.5).floor(), hit.y + ((hit.height - mark_h) * 0.5).floor(), mark_w, mark_h) } else { hit };
-            let selected = i == active;
-            let fill = if selected { c.accent } else if state.is_pressed() { c.control_active } else if state.is_hovered() { c.control_hover } else { c.control_fill };
-            let border = if selected && theme.high_contrast { Border::new(c.accent_fg, m.border.standard) }
-                else if theme.high_contrast { theme.high_contrast_border() }
-                else if selected { Border::NONE } else { Border::new(c.border, m.border.standard) };
-            let focus = ctk::ButtonCatalog::button_style(theme, crate::CapyButton::Ghost, ctx.tone, state).focus_ring;
-            ctx.declare(cell).radius(m.radius.control.min(cell.height * 0.35)).fill(fill).border(border).focus_ring(focus).finish();
-        }
-        hits
+        Self { outline: ctk_scene::PopupOutline::rectangular(c), reset, list, edit, body_height, pitch, row_height, touch_targets: options.touch_targets }
     }
 
     pub fn paint_edit<T, O>(ctx: &mut PaintCtx<'_, T, O>, theme: &CapyTheme, rect: Rect, edit: SettingsBarEditAction<'_>, state: Interaction) {
@@ -172,16 +117,6 @@ impl SettingsBarPopover {
 
     pub fn paint_reset<T, O>(ctx: &mut PaintCtx<'_, T, O>, theme: &CapyTheme, rect: Rect, label: &str, state: Interaction) {
         let _ = Button::new(crate::CapyButton::Ghost, rect).label(label).state(state).paint(ctx, theme);
-    }
-
-    pub fn paint_toggle<T, O>(ctx: &mut PaintCtx<'_, T, O>, theme: &CapyTheme, row: Rect, checked: bool, label: &str, state: Interaction) {
-        let columns = Self::columns(theme, row, true, false);
-        let style = ctk::CheckboxCatalog::checkbox_style(theme, crate::CapyCheckbox::Standard, ctx.tone, state.with(Interaction::SELECTED, checked));
-        let side = style.box_size.min(row.height);
-        let box_x = columns.eye.x + (columns.eye.width - side) * 0.5;
-        ctk::Checkbox { class: crate::CapyCheckbox::Standard, rect: Rect::new(box_x, row.y, side, row.height), checked, label: None, state }.paint(ctx, theme);
-        let text_r = Rect::new(columns.label.x, row.y + (row.height - style.label_text.line_height) * 0.5, (row.max_x() - columns.label.x).max(0.0), style.label_text.line_height);
-        ctx.declare(text_r).text(label, style.label_text, style.label_color, TextAlign::Start).max_lines(Some(1)).finish();
     }
 
     pub fn paint_check<T, O>(ctx: &mut PaintCtx<'_, T, O>, theme: &CapyTheme, rect: Rect, checked: bool, state: Interaction) {
@@ -240,7 +175,7 @@ mod tests {
         let top_opener = Rect::new(600.0, 60.0, 36.0, 36.0);
         let six = SettingsBarPopover::natural_height(&theme.metrics, SettingsBarPopover::PAD_Y, 6, SettingsBarPopoverOptions::default());
 
-        let ordinary = SettingsBarPopoverOptions { has_position: true, has_toggle: true, ..Default::default() };
+        let ordinary = SettingsBarPopoverOptions::default();
         let keep_clear = SettingsBarPopoverOptions { keep_clear: Some(usable), ..ordinary };
 
         let natural_20 = SettingsBarPopover::natural_height(&theme.metrics, SettingsBarPopover::PAD_Y, 20, ordinary);

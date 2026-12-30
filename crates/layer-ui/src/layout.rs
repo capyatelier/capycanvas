@@ -1244,19 +1244,6 @@ impl SettingsBarPosition {
     pub const fn horizontal(self) -> u8 {
         match self { Self::TopLeft | Self::BottomLeft => 0, Self::TopCenter | Self::BottomCenter => 1, Self::TopRight | Self::BottomRight => 2 }
     }
-    pub const fn slug(self) -> &'static str {
-        match self {
-            Self::TopLeft => "top-left", Self::TopCenter => "top-center", Self::TopRight => "top-right",
-            Self::BottomLeft => "bottom-left", Self::BottomCenter => "bottom-center", Self::BottomRight => "bottom-right",
-        }
-    }
-    pub fn localized_label(self, localization: &crate::Localizer) -> std::sync::Arc<str> {
-        use crate::MessageId as M;
-        localization.text(match self {
-            Self::TopLeft => M::WORKSPACE_BAR_POSITION_TOP_LEFT, Self::TopCenter => M::WORKSPACE_BAR_POSITION_TOP_CENTER, Self::TopRight => M::WORKSPACE_BAR_POSITION_TOP_RIGHT,
-            Self::BottomLeft => M::WORKSPACE_BAR_POSITION_BOTTOM_LEFT, Self::BottomCenter => M::WORKSPACE_BAR_POSITION_BOTTOM_CENTER, Self::BottomRight => M::WORKSPACE_BAR_POSITION_BOTTOM_RIGHT,
-        })
-    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

@@ -8020,16 +8020,13 @@ fn phone_settings_bar_more_opens_shared_panel_with_visibility_toggles_matching_t
     let tablet_brush_rows: Vec<(String, String)> = a11y_eye_rows(&mut tablet_brush_host)
         .into_iter().map(|(_, id, label, _)| (id, label)).collect();
     assert!(!tablet_brush_rows.is_empty(), "tablet brush popover must have setting rows");
-    assert!(a11y_node(&mut tablet_brush_host, "settings-bar-position-bottom-center").is_some());
     assert!(a11y_node(&mut tablet_brush_host, "settings-bar-reset").is_some());
-    assert!(a11y_node(&mut tablet_brush_host, "settings-bar-show-toggle").is_some());
     assert!(a11y_node(&mut tablet_brush_host, "settings-bar-edit-brush").is_some());
 
     let mut desktop_brush_host = open_non_phone(Platform::Gtk, [1440.0, 900.0], false);
     let desktop_brush_rows: Vec<(String, String)> = a11y_eye_rows(&mut desktop_brush_host)
         .into_iter().map(|(_, id, label, _)| (id, label)).collect();
     assert_eq!(desktop_brush_rows, tablet_brush_rows, "desktop popover stays unchanged");
-    assert!(a11y_node(&mut desktop_brush_host, "settings-bar-position-bottom-center").is_some());
 
     let mut tablet_filter_host = open_non_phone(Platform::Ios, [1024.0, 768.0], true);
     let tablet_filter_rows: Vec<(String, String)> = a11y_eye_rows(&mut tablet_filter_host)
@@ -8059,10 +8056,6 @@ fn phone_settings_bar_more_opens_shared_panel_with_visibility_toggles_matching_t
             assert!(
                 h.session.state().customization.drawer.is_none(),
                 "{name} dark={dark}: phone ... must open settings bar sheet, not ToolSettings drawer",
-            );
-            assert!(
-                a11y_node(&mut h.host, "settings-bar-position-bottom-center").is_none(),
-                "{name} dark={dark}: phone sheet must not show desktop position picker",
             );
             let phone_rows = a11y_eye_rows(&mut h.host);
             let phone_ids_labels: Vec<(String, String)> = phone_rows.iter().map(|(_, id, l, _)| (id.clone(), l.clone())).collect();
@@ -8107,32 +8100,16 @@ fn phone_settings_bar_more_opens_shared_panel_with_visibility_toggles_matching_t
                 "{name} dark={dark}: showing {setting_id} restores it to phone bottom bar",
             );
 
-            let sheet = layer_ui_kit::bounds_to_rect(h.layout().sheet_layout(false).open);
-            let scroll_x = sheet.x + 110.0;
-            let _ = h.touch(21, PointerPhase::Down, [scroll_x, sheet.max_y() - 50.0], 2);
-            for step in 1..=5 {
-                let y = (sheet.max_y() - 50.0) - step as f32 * 40.0;
-                let _ = h.touch(21, PointerPhase::Move, [scroll_x, y], 16);
-            }
-            let _ = h.touch(21, PointerPhase::Up, [scroll_x, sheet.max_y() - 250.0], 16);
-            h.now += 1_000 * MS;
-            let _ = h.frame();
-
-            let show_toggle = a11y_node(&mut h.host, "settings-bar-show-toggle").expect("phone Show Tool Settings Bar toggle");
-            assert_eq!(
-                show_toggle.1,
-                Some(accesskit::Toggled::True),
-                "{name} dark={dark}: Show Tool Settings Bar must reflect phone_tool_settings_bar (not desktop tool_settings_bar=false)",
-            );
             assert!(a11y_node(&mut h.host, "settings-bar-edit-brush").is_some(), "{name} dark={dark}: Edit Brush missing");
-
-            let show_rect = show_toggle.0.unwrap();
-            let hide_bar = h.tap(PhoneHarness::center(show_rect));
-            h.apply(hide_bar);
+            assert!(
+                h.session.state().workspace.layout.phone_tool_settings_bar(WorkspacePreset::Illustrator),
+                "{name} dark={dark}: the phone keeps its own setting (desktop tool_settings_bar=false)",
+            );
+            h.apply([UiAction::Invoke { command: CommandId::ShowToolSettingsBar }]);
             let _ = h.frame();
             assert!(
                 !h.session.state().workspace.layout.phone_tool_settings_bar(WorkspacePreset::Illustrator),
-                "{name} dark={dark}: toggling Show Tool Settings Bar turns phone bar off",
+                "{name} dark={dark}: Show Tool Settings Bar turns phone bar off",
             );
             assert_eq!(h.snap.active_phone_sheet, None, "{name} dark={dark}: turning off phone settings bar clears active_phone_sheet");
             assert!(
@@ -8158,7 +8135,6 @@ fn phone_settings_bar_more_opens_shared_panel_with_visibility_toggles_matching_t
                 "{name} dark={dark}: phone filter ... rows must match tablet filter rows",
             );
             assert!(a11y_node(&mut h.host, "settings-bar-reset").is_some());
-            assert!(a11y_node(&mut h.host, "settings-bar-show-toggle").is_none());
             let sheet = layer_ui_kit::bounds_to_rect(h.layout().sheet_layout(false).open);
             let freset = a11y_node(&mut h.host, "settings-bar-reset").and_then(|(b, _, _)| b).unwrap();
             assert!(
@@ -8362,7 +8338,8 @@ fn phone_settings_bar_sheet_row_reorder_grips_and_sheet_drag_dismiss_stay_separa
             let rendered_scroll = built.scene.scrolls.get(target.scroll_id).map_or(0.0, |s| s.offset.current()[1]);
             assert!((rendered_scroll - target.max_scroll_y).abs() <= 0.5, "bottom_inset={bottom_inset}: scroll reached end ({rendered_scroll} vs {})", target.max_scroll_y);
         }
-        let last = a11y_node(&mut h.host, "settings-bar-show-toggle").expect("iPhone Show tool settings bar row at scroll end");
+        let last_id = h.snap.bar_view(CanvasBarSlot::Settings).unwrap().entries.iter().rfind(|e| e.item.is_some()).unwrap().id.clone();
+        let last = a11y_node(&mut h.host, &format!("settings-bar-eye-{last_id}")).expect("last iPhone setting row at scroll end");
         let clearance = sheet.max_y() - last.max_y() + layer_ui_kit::CAPY_METRICS.radius.control;
         assert!(
             clearance >= 39.0 - 0.5,

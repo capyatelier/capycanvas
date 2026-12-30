@@ -1015,8 +1015,8 @@ fn assert_control_parity(
     }
 
     let actual_outcome = OwnerOutcome::capture(&h.session);
-    let is_hide_bar = matches!(surface, ControlSurface::CanvasBar | ControlSurface::SettingsBar)
-        && matches!(raw_action, UiAction::Invoke { command: CommandId::ShowCanvasActionBar | CommandId::ShowToolSettingsBar });
+    let is_hide_bar = surface == ControlSurface::CanvasBar
+        && matches!(raw_action, UiAction::Invoke { command: CommandId::ShowCanvasActionBar });
     match expected_res {
         Ok(_) if is_hide_bar => {
             assert_eq!(actual_outcome.clone().without_notice(), expected_outcome.clone().without_notice(), "{label}: HideBar state parity mismatch");

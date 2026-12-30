@@ -151,7 +151,7 @@ pub(crate) enum OfferKind {
     Action(UiAction),
     Tile { anchor: DrawerAnchor, action: UiAction, meaning: TileMeaning, double_only: bool },
     ToolVariant { action: UiAction, anchor: DrawerAnchor, group: ToolControlGroup },
-    HideBar(super::notices::HiddenBar, CommandId),
+    HideCanvasBar,
     OpenBarEditor(CanvasBarContext, CanvasBarEditorGroup),
     Reset(ResetPlan),
 }
@@ -160,14 +160,14 @@ impl OfferKind {
     fn template_action(&self) -> Option<&UiAction> {
         match self {
             Self::Action(a) | Self::Tile { action: a, .. } | Self::ToolVariant { action: a, .. } => Some(a),
-            Self::HideBar(_, _) | Self::OpenBarEditor(_, _) | Self::Reset(_) => None,
+            Self::HideCanvasBar | Self::OpenBarEditor(_, _) | Self::Reset(_) => None,
         }
     }
     fn accepts(&self, action: &UiAction) -> bool {
         match self {
             Self::Action(template) => action.same_control(template),
             Self::Tile { action: template, .. } | Self::ToolVariant { action: template, .. } => action == template,
-            Self::HideBar(_, cmd) => matches!(action, UiAction::Invoke { command } if command == cmd),
+            Self::HideCanvasBar => matches!(action, UiAction::Invoke { command: CommandId::ShowCanvasActionBar }),
             Self::OpenBarEditor(_, _) | Self::Reset(_) => false,
         }
     }
@@ -342,7 +342,7 @@ fn control_instance_key(surface: ControlSurface, target: &ControlTarget, offer: 
         OfferKind::Tile { anchor, meaning, .. } => { 1u8.hash(&mut h); anchor.hash(&mut h); meaning.hash(&mut h); }
         OfferKind::Action(template) => { 2u8.hash(&mut h); action_control_key(template).hash(&mut h); }
         OfferKind::ToolVariant { anchor, group, .. } => { 3u8.hash(&mut h); anchor.hash(&mut h); group.hash(&mut h); }
-        OfferKind::HideBar(_, cmd) => { 4u8.hash(&mut h); cmd.hash(&mut h); }
+        OfferKind::HideCanvasBar => { 4u8.hash(&mut h); }
         OfferKind::OpenBarEditor(ctx, grp) => { 5u8.hash(&mut h); ctx.hash(&mut h); std::mem::discriminant(grp).hash(&mut h); }
         OfferKind::Reset(_) => { 7u8.hash(&mut h); }
     }
@@ -1024,7 +1024,7 @@ impl<R: layer_render::CanvasRenderer> UiSession<R> {
         for section in self.canvas_bar_more_raw_sections(bar.context).into_iter().chain(self.canvas_bar_more_context_sections(bar.context.kind)) {
             builder.push_menu_sections(target, &[section]);
         }
-        builder.push_kind(target, OfferKind::HideBar(super::notices::HiddenBar::CanvasAction, CommandId::ShowCanvasActionBar));
+        builder.push_kind(target, OfferKind::HideCanvasBar);
         if self.fixed_settings_presented() {
             for &group in CanvasBarEditorGroup::for_bar_kind(bar.context.kind).iter().filter(|g| g.offered_in(&self.state)) {
                 builder.push_kind(target, OfferKind::OpenBarEditor(bar.context, group));
@@ -1055,11 +1055,8 @@ impl<R: layer_render::CanvasRenderer> UiSession<R> {
         let mut builder = OfferBuilder::new();
         let target = builder.target(live);
         let reset_slots = self.push_bar_entries(&mut builder, target, bar);
-        if bar.mode.has_bar_toggle() {
-            let _ = builder.push_kind(target, OfferKind::HideBar(super::notices::HiddenBar::ToolSettings, CommandId::ShowToolSettingsBar));
-            if bar.key.as_deref().is_some_and(|k| k.starts_with("brush/")) && self.command(CommandId::EditBrush).enabled {
-                builder.push_action(target, UiAction::Invoke { command: CommandId::EditBrush });
-            }
+        if bar.key.as_deref().is_some_and(|k| k.starts_with("brush/")) && self.command(CommandId::EditBrush).enabled {
+            builder.push_action(target, UiAction::Invoke { command: CommandId::EditBrush });
         }
         (Some(builder), reset_slots)
     }
@@ -1279,10 +1276,7 @@ impl<R: layer_render::CanvasRenderer> UiSession<R> {
     }
 
     fn dispatch_admitted_control(&mut self, kind: OfferKind, action: UiAction, cancel_contact: Option<ContactId>) -> GateResult<UiChange> {
-        if matches!(kind, OfferKind::HideBar(_, _)) {
-            let OfferKind::HideBar(bar, _) = kind else { unreachable!() };
-            return Ok(self.hide_bar_from_menu(bar, action)?);
-        }
+        if kind == OfferKind::HideCanvasBar { return Ok(self.hide_canvas_bar_from_menu(action)?); }
         let mut extra_regions = 0;
         let is_curve_remove = matches!(
             &action,

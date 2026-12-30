@@ -4820,11 +4820,9 @@ impl<R: CanvasRenderer> UiSession<R> {
                             return Ok(UiChange::default());
                         }
                         let slot = match context {
-                            Some(c) => CanvasBarSlot::ALL.into_iter().find(|&slot| {
-                                self.bar_view(slot).is_some_and(|b| b.context == c && (slot == CanvasBarSlot::Settings || b.has_drawer()))
-                            }),
-                            None => self.state.settings_bar.as_ref().map(|_| CanvasBarSlot::Settings),
-                        };
+                            Some(c) => CanvasBarSlot::ALL.into_iter().find(|&slot| self.bar_view(slot).is_some_and(|b| b.context == c)),
+                            None => Some(CanvasBarSlot::Settings),
+                        }.filter(|&slot| self.bar_view(slot).is_some_and(|b| b.has_drawer()));
                         let Some(slot) = slot else { return Ok(UiChange::default()); };
                         let wanted = PhoneSheetKind::Bar { slot };
                         if self.state.phone.sheet == Some(wanted) {

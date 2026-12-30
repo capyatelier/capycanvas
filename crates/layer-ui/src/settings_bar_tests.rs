@@ -2744,7 +2744,9 @@ fn show_bar_switches_publish_matching_checkmarks_everywhere() {
 }
 
 #[test]
-fn show_tool_settings_bar_hides_tool_and_brush_bars_keeps_filter_trials_and_notifies_from_more() {
+fn show_tool_settings_bar_hides_tool_and_brush_bars_keeps_filter_trials_and_is_only_in_the_view_menu() {
+    let bar_offers_toggle = |s: &mut UiSession<Recorder>| s.test_controls()
+        .wrap_action(ControlSurface::SettingsBar, UiAction::Invoke { command: CommandId::ShowToolSettingsBar }).is_some();
     let mut s = sketch_session();
     assert!(s.state.workspace.layout.tool_settings_bar);
     assert!(s.state.settings_bar.is_some(), "brush bar visible by default");
@@ -2759,10 +2761,7 @@ fn show_tool_settings_bar_hides_tool_and_brush_bars_keeps_filter_trials_and_noti
 
     s.dispatch(UiAction::Effect { action: EffectAction::TryFilter { effect: "gaussian_blur".into() } }).unwrap();
     assert!(s.state.settings_bar.is_some(), "filter trial still shows bar when tool_settings_bar is off");
-    assert!(
-        s.test_controls().wrap_action(ControlSurface::SettingsBar, UiAction::Invoke { command: CommandId::ShowToolSettingsBar }).is_none(),
-        "filter trial does not offer ShowToolSettingsBar on bar menu"
-    );
+    assert!(!bar_offers_toggle(&mut s), "filter trial bar does not offer ShowToolSettingsBar");
     let serial = s.state.settings_bar.as_ref().unwrap().items.iter().find_map(|i| match &i.option {
         ToolOption::Property { trial_serial, .. } => *trial_serial,
         _ => None,
@@ -2774,19 +2773,9 @@ fn show_tool_settings_bar_hides_tool_and_brush_bars_keeps_filter_trials_and_noti
     assert!(s.state.workspace.layout.tool_settings_bar);
     assert!(s.state.settings_bar.is_some(), "On restores tool settings bar");
 
-    let hide_settings = s.test_wrap_control(ControlSurface::SettingsBar, UiAction::Invoke { command: CommandId::ShowToolSettingsBar }).unwrap();
-    s.dispatch(hide_settings).unwrap();
-    assert!(!s.state.workspace.layout.tool_settings_bar);
-    assert!(s.state.settings_bar.is_none());
-    let notice = s.state.notice.clone().expect("hiding settings bar from More shows notice");
-    assert!(notice.text.contains("Tool settings bar"), "notice names bar: {}", notice.text);
-    assert!(notice.text.contains("Main Menu › View"), "Sketch notice uses Capy/Main Menu path: {}", notice.text);
-    assert_eq!(notice.actions.len(), 1);
-    assert_eq!(notice.actions[0].id, NoticeActionId::Undo);
-    s.dispatch(UiAction::Notice { id: notice.id, accept: true, action: Some(NoticeActionId::Undo) }).unwrap();
-    assert!(s.state.workspace.layout.tool_settings_bar, "Undo on notice restores tool settings bar");
-    assert!(s.state.settings_bar.is_some());
-    assert!(s.state.notice.is_none());
+    assert!(!bar_offers_toggle(&mut s), "tool settings bar does not offer ShowToolSettingsBar");
+    invoke(&mut s, CommandId::DrawingBrush);
+    assert!(!bar_offers_toggle(&mut s), "brush bar does not offer ShowToolSettingsBar");
 
     let mut paint = session(Platform::Gtk);
     paint.set_viewport([1400., 900.], [1400, 900]).unwrap();
@@ -2811,24 +2800,28 @@ fn show_tool_settings_bar_hides_tool_and_brush_bars_keeps_filter_trials_and_noti
 
 #[test]
 fn bar_hidden_notice_undo_retires_on_newer_workspace_edit_and_workspace_switch() {
+    let hide_canvas_bar = |s: &mut UiSession<Recorder>| {
+        invoke(s, CommandId::ScaleRotate);
+        let hide = s.test_wrap_control(ControlSurface::CanvasBar, UiAction::Invoke { command: CommandId::ShowCanvasActionBar }).unwrap();
+        s.dispatch(hide).unwrap();
+        assert!(!s.state.workspace.layout.canvas_bar);
+    };
     let mut s = sketch_session();
-    let hide = s.test_wrap_control(ControlSurface::SettingsBar, UiAction::Invoke { command: CommandId::ShowToolSettingsBar }).unwrap();
-    s.dispatch(hide).unwrap();
-    assert!(!s.state.workspace.layout.tool_settings_bar);
+    hide_canvas_bar(&mut s);
     let notice = s.state.notice.clone().expect("hide notice");
     assert_eq!(notice.actions.len(), 1);
     assert_eq!(notice.actions[0].id, NoticeActionId::Undo);
 
-    invoke(&mut s, CommandId::ShowCanvasActionBar);
-    assert!(!s.state.workspace.layout.canvas_bar);
+    invoke(&mut s, CommandId::ShowToolSettingsBar);
+    assert!(!s.state.workspace.layout.tool_settings_bar);
     let updated = s.state.notice.as_ref().expect("notice stays without stale Undo");
     assert!(updated.actions.is_empty(), "later workspace edit retires Undo action on notice: {:?}", updated.actions);
     assert!(
         s.dispatch(UiAction::Notice { id: notice.id, accept: true, action: Some(NoticeActionId::Undo) }).is_err(),
         "stale Undo action must be rejected"
     );
-    assert!(!s.state.workspace.layout.canvas_bar, "unrelated action bar toggle must not be reversed");
-    assert!(!s.state.workspace.layout.tool_settings_bar);
+    assert!(!s.state.workspace.layout.tool_settings_bar, "unrelated settings bar toggle must not be reversed");
+    assert!(!s.state.workspace.layout.canvas_bar);
 
     let managed = |id: &str, name: &str, baseline: DockLayout| crate::ManagedWorkspace {
         id: id.into(),
@@ -2841,8 +2834,7 @@ fn bar_hidden_notice_undo_retires_on_newer_workspace_edit_and_workspace_switch()
     let mut ws = sketch_session();
     let baseline = ws.state.workspace.layout.clone();
     ws.configure_workspace_manager(managed("ws-a", "A", baseline.clone())).unwrap();
-    let hide_ws = ws.test_wrap_control(ControlSurface::SettingsBar, UiAction::Invoke { command: CommandId::ShowToolSettingsBar }).unwrap();
-    ws.dispatch(hide_ws).unwrap();
+    hide_canvas_bar(&mut ws);
     let ws_gen = ws.workspace_history.generation();
     let ws_notice = ws.state.notice.clone().expect("workspace hide notice");
     ws.configure_workspace_manager(managed("ws-b", "B", baseline)).unwrap();
@@ -2852,16 +2844,15 @@ fn bar_hidden_notice_undo_retires_on_newer_workspace_edit_and_workspace_switch()
         ws.dispatch(UiAction::Notice { id: ws_notice.id, accept: true, action: Some(NoticeActionId::Undo) }).is_err(),
         "retired Undo after workspace switch cannot run"
     );
-    assert!(!ws.state.workspace.layout.tool_settings_bar);
+    assert!(!ws.state.workspace.layout.canvas_bar);
 
     let mut late = sketch_session();
-    let hide_late = late.test_wrap_control(ControlSurface::SettingsBar, UiAction::Invoke { command: CommandId::ShowToolSettingsBar }).unwrap();
-    late.dispatch(hide_late).unwrap();
+    hide_canvas_bar(&mut late);
     let late_notice = late.state.notice.clone().expect("late notice");
     late.managed_workspace = Some(managed("ws-late", "Late", late.state.workspace.layout.clone()));
     late.dispatch(UiAction::Notice { id: late_notice.id, accept: true, action: Some(NoticeActionId::Undo) }).unwrap();
     assert!(late.state.notice.is_none(), "stale Undo consumes silently without raising an error notice");
-    assert!(!late.state.workspace.layout.tool_settings_bar, "stale Undo must not revert layout");
+    assert!(!late.state.workspace.layout.canvas_bar, "stale Undo must not revert layout");
 }
 
 #[test]
@@ -2915,7 +2906,8 @@ fn bar_hidden_notice_uses_resolved_menu_presentation_overflow_and_command_search
     phone.mutate_session(|m| m.workspace.layout = WorkspacePreset::Illustrator.layout(Platform::Gtk)).unwrap();
     phone.state.phone.preset = WorkspacePreset::Illustrator;
     phone.set_viewport([390., 844.], [390, 844]).unwrap();
-    let hide_phone = phone.test_wrap_control(ControlSurface::SettingsBar, UiAction::Invoke { command: CommandId::ShowToolSettingsBar }).unwrap();
+    invoke(&mut phone, CommandId::ScaleRotate);
+    let hide_phone = phone.test_wrap_control(ControlSurface::CanvasBar, UiAction::Invoke { command: CommandId::ShowCanvasActionBar }).unwrap();
     phone.dispatch(hide_phone).unwrap();
     let phone_text = phone.state.notice.as_ref().expect("phone notice").text.clone();
     assert!(phone_text.contains("Main Menu › View"), "phone uses Main Menu › View: {phone_text}");
@@ -3950,6 +3942,7 @@ fn command_bar_with_registered_key_and_rows_shares_offers_menus_resets_and_phone
     let mut psel = phone.state.canvas_bar.clone().expect("phone selection bar");
     psel.key = Some("filter/selection".into());
     psel.mode = BarMode::KeepClear;
+    psel.entries = vec![SettingsBarEntry { id: "sel-0".into(), visible: true, item: psel.items.first().cloned(), reset: None }];
     let psel_ctx = psel.context;
     phone.state.canvas_bar = Some(psel);
     phone.dispatch(UiAction::Phone { action: PhoneAction::SettingsBar { context: Some(psel_ctx), sheet: None } }).unwrap();

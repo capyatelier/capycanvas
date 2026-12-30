@@ -203,14 +203,12 @@ fn phone_settings_bar_natural_extent(
     let footer_h = if slot == CanvasBarSlot::Settings && filter_try_bar(snap).is_some() { EDGE_SHEET_FILTER_FOOTER_HEIGHT } else { 0.0 };
     let corner_r = base.corner_radii[2].max(base.corner_radii[3]);
     let bottom_extra = crate::panels::tool_settings::settings_bar_phone_bottom_extra(&metrics, corner_r, pad_b + footer_h);
-    let (tool_key, count, options) = crate::panels::tool_settings::settings_bar_popover_spec(snap, slot, false, bottom_extra)?;
+    let (tool_key, count, options) = crate::panels::tool_settings::settings_bar_popover_spec(snap, slot, bottom_extra)?;
     let key = hash_key((
         slot,
         tool_key,
         count,
-        options.has_position,
         options.touch_targets,
-        options.has_toggle,
         [
             options.bottom_extra.to_bits(),
             base.open.width.to_bits(),

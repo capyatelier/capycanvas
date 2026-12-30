@@ -686,15 +686,7 @@ workspace-tool-description-drawings = Pilih, ubah urutan, atau tutup gambar terb
 workspace-tool-description-show-canvas-action-bar = Tampilkan langkah berikutnya di samping seleksi, transformasi, dan gambar yang ditempatkan
 workspace-tool-description-show-tool-settings-bar = Tampilkan bilah mengambang untuk alat atau kuas yang aktif
 workspace-bar-canvas-action = Bilah tindakan kanvas
-workspace-bar-tool-settings = Bilah pengaturan alat
 workspace-bar-hidden-notice = { $bar } disembunyikan. Aktifkan kembali di { $path }.
-workspace-bar-position = Posisi
-workspace-bar-position-top-left = Kiri atas
-workspace-bar-position-top-center = Tengah atas
-workspace-bar-position-top-right = Kanan atas
-workspace-bar-position-bottom-left = Kiri bawah
-workspace-bar-position-bottom-center = Tengah bawah
-workspace-bar-position-bottom-right = Kanan bawah
 
 workspace-tool-description-transform-flip-horizontal = Cerminkan kotak transformasi dari kiri ke kanan
 

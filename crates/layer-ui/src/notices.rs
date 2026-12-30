@@ -45,9 +45,6 @@ pub struct NoticeAction {
     pub reason: Option<String>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum HiddenBar { CanvasAction, ToolSettings }
-
 #[derive(Clone, Copy)]
 enum BarRestorePath {
     View,
@@ -66,7 +63,7 @@ enum NoticeCopy {
     BrushTypeDropped { label: MessageId, dropped: Vec<std::sync::Arc<str>> },
     PsdImportedClean { name: String },
     PsdFirstSaved { location: String },
-    BarHidden { bar: HiddenBar, path: BarRestorePath },
+    CanvasBarHidden { path: BarRestorePath },
     QuickMenuRemoved { message: MessageId, name: String },
 }
 
@@ -137,11 +134,8 @@ impl NoticeCopy {
                 args.set("location", location.as_str());
                 return localization.format(MessageId::DOCUMENTS_PSD_FIRST_SAVE_NOTICE, &args);
             }
-            Self::BarHidden { bar, path } => {
-                let bar_name = localization.text(match bar {
-                    HiddenBar::CanvasAction => MessageId::WORKSPACE_BAR_CANVAS_ACTION,
-                    HiddenBar::ToolSettings => MessageId::WORKSPACE_BAR_TOOL_SETTINGS,
-                });
+            Self::CanvasBarHidden { path } => {
+                let bar_name = localization.text(MessageId::WORKSPACE_BAR_CANVAS_ACTION);
                 let view = localization.text(MessageId::MENU_VIEW);
                 let join = |parent: &str, child: &str| {
                     let mut p = FluentArgs::new();
@@ -647,7 +641,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         }
     }
 
-    pub(super) fn notify_bar_hidden(&mut self, bar: HiddenBar) {
+    pub(super) fn notify_canvas_bar_hidden(&mut self) {
         let path = if self.state.platform == Platform::Mac {
             BarRestorePath::View
         } else if self.phone_layout().is_some() {
@@ -670,7 +664,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                 crate::HeaderMenuPresentation::None => BarRestorePath::CommandSearch,
             }
         };
-        let copy = NoticeCopy::BarHidden { bar, path };
+        let copy = NoticeCopy::CanvasBarHidden { path };
         let text = copy.text(self.localization(), &self.tools);
         let undo = self.notice_choice(
             &copy,
