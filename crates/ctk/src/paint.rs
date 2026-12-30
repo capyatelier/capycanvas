@@ -1615,7 +1615,7 @@ impl<T, O> Element<'_, '_, T, O> {
         self.radii = Radii::capsule(self.rect);
         self
     }
-    pub fn pill(self) -> Self { self.circle() }
+    pub fn pill(mut self) -> Self { self.radii = Radii::capsule(self.rect); self }
     pub fn superellipse(mut self) -> Self { self.shape = ShapeKind::Superellipse; self }
     pub fn radii(mut self, radii: Radii) -> Self { self.radii = radii; self }
     pub fn radius(mut self, radius: f32) -> Self { self.radii = Radii::uniform(radius); self }

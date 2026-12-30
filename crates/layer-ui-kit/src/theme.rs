@@ -2261,7 +2261,6 @@ impl ButtonCatalog for CapyTheme {
                 s.fill = if sel { c.selection } else { c.control_fill };
             }
             CapyButton::Chip => {
-                s.shape = ShapeKind::Circle;
                 s.radius = PILL_RADIUS;
                 s.pad_x = m.spacing.xl;
                 if sel {

@@ -1703,7 +1703,7 @@ mod tests {
             paint_edge_sheet(ctx, &theme, &open, ctk::SurfaceSlot(0), None, GlassMode::CanvasBlur, |_, _| ())
         });
         assert!(cmds.iter().any(|c| matches!(c, DrawCmd::GlassPanel { shape: ShapeKind::Squircle, .. })));
-        assert!(cmds.iter().any(|c| matches!(c, DrawCmd::QuadSdf { rect, shape: ShapeKind::Circle, .. } if *rect == grip)));
+        assert!(cmds.iter().any(|c| matches!(c, DrawCmd::QuadSdf { rect, shape: ShapeKind::Squircle, .. } if *rect == grip)));
 
         let sheet_tx = TransformId::press_slot(1);
         let (_, tx_cmds) = capture([390.0, 844.0], |ctx| {
@@ -1906,7 +1906,7 @@ mod tests {
         });
         assert!(cmds.iter().any(|c| matches!(c, DrawCmd::GlassPanel { rect, shape: ShapeKind::Squircle, .. } if *rect == grid)));
         assert!(cmds.iter().any(|c| matches!(c, DrawCmd::QuadSdf { rect, fill, .. } if *rect == rects[0] && *fill == theme.palette.header_selection.0)));
-        assert!(cmds.iter().any(|c| matches!(c, DrawCmd::QuadSdf { fill, shape: ShapeKind::Circle, .. } if *fill == theme.palette.accent.0)));
+        assert!(cmds.iter().any(|c| matches!(c, DrawCmd::QuadSdf { fill, shape: ShapeKind::Squircle, .. } if *fill == theme.palette.accent.0)));
 
         let preview = PhoneGridInsertPreview {
             cols: 4,
@@ -2026,7 +2026,7 @@ mod tests {
                 let spec = PhoneGridPreviewSpec { bounds, preview: &preview, color_pair: None, max_cols: 3, landscape, swapped: false, drag: None };
                 let ((layout, curve), cmds) = capture([390.0, 844.0], |ctx| (paint_phone_grid_preview(ctx, &theme, &spec), ctx.corner_curve()));
                 let marker = cmds.iter().find_map(|cmd| match cmd {
-                    DrawCmd::QuadSdf { rect, fill, shape: ShapeKind::Circle, .. } if *fill == theme.palette.accent.0 => Some(*rect),
+                    DrawCmd::QuadSdf { rect, fill, shape: ShapeKind::Squircle, .. } if *fill == theme.palette.accent.0 => Some(*rect),
                     _ => None,
                 }).expect("insert marker");
                 let radii = tile_radii(Rect::from_size([layout.tile_size; 2]), None);

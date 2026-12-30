@@ -196,12 +196,10 @@ mod tests {
     fn controls_resolve_the_theme_squircle_corner() {
         for theme in [CapyTheme::light_default(), CapyTheme::dark_default()] {
             let corner = ctk_scene::ShapeKind::Squircle;
-            for class in [CapyButton::Header, CapyButton::Standard, CapyButton::Tile, CapyButton::Pill, CapyButton::Response, CapyButton::ResponseSuggested, CapyButton::WindowClose] {
+            for class in [CapyButton::Header, CapyButton::Standard, CapyButton::Tile, CapyButton::Pill, CapyButton::Response, CapyButton::ResponseSuggested, CapyButton::WindowClose, CapyButton::Chip] {
                 assert_eq!(theme.button_style(class, SurfaceTone::Opaque, Interaction::default()).shape, corner);
             }
-            for class in [CapyButton::CircleIcon, CapyButton::Chip] {
-                assert_eq!(theme.button_style(class, SurfaceTone::Opaque, Interaction::default()).shape, ctk_scene::ShapeKind::Circle);
-            }
+            assert_eq!(theme.button_style(CapyButton::CircleIcon, SurfaceTone::Opaque, Interaction::default()).shape, ctk_scene::ShapeKind::Circle);
             for class in [CapyDialog::Modal, CapyDialog::Manager, CapyDialog::Alert, CapyDialog::Sheet, CapyDialog::Floating, CapyDialog::FloatingSheet, CapyDialog::Search] {
                 assert_eq!(theme.dialog_style(class, SurfaceTone::Opaque, Interaction::default()).shape, corner);
             }
@@ -218,7 +216,7 @@ mod tests {
         let (text, icon) = (Rect::new(10.0, 10.0, 120.0, 34.0), Rect::new(10.0, 10.0, 34.0, 34.0));
         for class in [CapyButton::Standard, CapyButton::Accent, CapyButton::Destructive, CapyButton::Ghost, CapyButton::GhostDestructive,
             CapyButton::Raised, CapyButton::Secondary, CapyButton::SecondaryDestructive, CapyButton::AlertControl, CapyButton::Suggested,
-            CapyButton::Response, CapyButton::ResponseSuggested, CapyButton::PanelAction, CapyButton::CompactAction] {
+            CapyButton::Response, CapyButton::ResponseSuggested, CapyButton::PanelAction, CapyButton::CompactAction, CapyButton::Chip] {
             let (labelled, _) = components::capture([200.0, 60.0], |ctx| ctk::Button::new(class, text).label("Cancel").paint_declared(ctx, &theme));
             assert_eq!(labelled.radii, Radii::uniform(17.0), "{class:?} text button");
             let (iconic, _) = components::capture([200.0, 60.0], |ctx| ctk::Button::new(class, icon).icon("list-add-symbolic").paint_declared(ctx, &theme));

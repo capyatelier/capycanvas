@@ -3,7 +3,7 @@ use ctk::widget::TextFieldKind;
 use ctk_scene::Color;
 use layer_ui::LEGACY_CSS_CORNER_FIT;
 
-use super::{Ctx, Have, Row, c, eff, fit, n};
+use super::{Ctx, Have, OWNER_SQUIRCLE, Row, c, eff, fit, n, s};
 
 pub(super) fn all() -> Vec<Row> {
     let mut rows = Vec::new();
@@ -105,7 +105,8 @@ fn dialog_areas() -> Vec<Row> {
         row!("chip.brush.rest.fill", ".brush-settings-chip background alpha(currentColor,.08)", |d| c(d.fg(0.08)), |d| c(chip(d, Interaction::NONE).fill)),
         row!("chip.brush.selected.fill", ".brush-settings-chip.selected background var(--accent-bg-color)", |d| c(d.hex(d.pal.accent)), |d| c(chip(d, Interaction::SELECTED).fill)),
         row!("chip.brush.selected.color", ".brush-settings-chip.selected color var(--accent-fg-color)", |d| c(d.hex(d.pal.accent_foreground)), |d| c(chip(d, Interaction::SELECTED).text_color)),
-        row!("chip.brush.radius", ".brush-settings-chip border-radius 999px", |_d| n(999.0), |d| n(chip(d, Interaction::NONE).radius * if chip(d, Interaction::NONE).shape == ctk_scene::ShapeKind::Squircle { LEGACY_CSS_CORNER_FIT } else { 1.0 })),
+        row!("chip.brush.radius", ".brush-settings-chip border-radius 999px", |_d| n(999.0), |d| n(chip(d, Interaction::NONE).radius)),
+        deliberate!("chip.brush.shape", ".brush-settings-chip circular arc corners", |_d| s(ctk_scene::ShapeKind::Circle), OWNER_SQUIRCLE, |d| s(chip(d, Interaction::NONE).shape)),
         row!("chip.brush.height", ".brush-settings-chip min-height 24px", |_d| n(24.0), |d| n(d.theme.metrics.form.chip_height)),
         row!("chip.brush.pad_x", ".brush-settings-chip padding 0 10px", |_d| n(10.0), |d| n(chip(d, Interaction::NONE).pad_x)),
         row!("chip.brush.weight", ".brush-settings-chip font-weight normal", |_d| n(400.0), |d| n(chip(d, Interaction::NONE).text.weight)),

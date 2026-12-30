@@ -431,7 +431,7 @@ const OPEN_SHEET_UNDERLINE_INSET: f32 = 4.0;
 
 pub(crate) fn paint_unsaved_dot<T, O>(ctx: &mut PaintCtx<'_, T, O>, theme: &CapyTheme, tile: Rect) {
     let [side, inset] = [8.0, 7.0].map(|part| (tile.height / part).round());
-    ctx.declare(Rect::new(tile.max_x() - inset - side, tile.y + inset, side, side)).pill().fill(theme.palette.text).finish();
+    ctx.declare(Rect::new(tile.max_x() - inset - side, tile.y + inset, side, side)).circle().fill(theme.palette.text).finish();
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

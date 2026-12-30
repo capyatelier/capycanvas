@@ -15,7 +15,7 @@ const DIS: Interaction = Interaction::DISABLED;
 const FOCUS: Interaction = Interaction::FOCUSED;
 
 pub(super) const PINNED: &[(&str, usize)] = &[];
-pub(super) const PINNED_DELIBERATE: &[(&str, usize)] = &[("brushsettings", 1), ("bubble", 1), ("button", 2), ("dialog", 5), ("form", 3), ("layout", 4), ("menu", 6), ("surface", 4)];
+pub(super) const PINNED_DELIBERATE: &[(&str, usize)] = &[("brushsettings", 1), ("bubble", 1), ("button", 2), ("chip", 1), ("dialog", 5), ("form", 3), ("layout", 4), ("menu", 6), ("surface", 4)];
 
 fn btn(d: &Ctx, class: CapyButton, state: Interaction) -> ButtonStyle {
     d.theme.button_style(class, SurfaceTone::Opaque, state)
