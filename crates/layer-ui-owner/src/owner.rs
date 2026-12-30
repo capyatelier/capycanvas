@@ -2543,9 +2543,6 @@ impl OwnerRuntime {
                 }
                 self.batch_accepted_ns = self.batch_accepted_ns.max(accepted_ns);
                 self.observe_workspace_regions(change.regions);
-                if (change.regions & layer_ui::regions::HOST) != 0 {
-                    self.tick_workspaces();
-                }
                 if self.session.state().document_file.close_ready || self.has_queued_requests() {
                     self.flush_batch_snapshot();
                     self.service_document_close();
@@ -2562,6 +2559,7 @@ impl OwnerRuntime {
         if (regions & layer_workspace::OBSERVED_REGIONS) != 0 && let Some(controller) = self.workspaces.as_mut() {
             controller.observe_regions(&mut self.session, regions, wall_now_ms());
         }
+        if regions & layer_ui::regions::HOST != 0 { self.tick_workspaces(); }
     }
 
     fn service_workspace_exports_and_sweep(&mut self) {
@@ -3213,9 +3211,6 @@ impl OwnerRuntime {
         let regions = changed.regions;
         self.publish_snapshot(changed, SnapshotSource::CanvasFrame { external_regions });
         self.observe_workspace_regions(regions);
-        if (regions & layer_ui::regions::HOST) != 0 {
-            self.tick_workspaces();
-        }
         self.flush_deferred_ui_snapshot(view_due);
         if view_due && self.navigating_now(now_ns) {
             self.view_ui_ns = now_ns;
@@ -3352,8 +3347,8 @@ impl OwnerRuntime {
                 self.needs_present = true;
             }
         }
-        self.observe_workspace_regions(change.regions);
         self.publish_snapshot(change, SnapshotSource::Action);
+        self.observe_workspace_regions(change.regions);
         if self.session.state().document_file.close_ready || self.has_queued_requests() {
             self.service_document_close();
             self.drain_queued_requests();
@@ -4583,9 +4578,6 @@ impl OwnerLoopState {
                         let regions = change.regions;
                         self.rt.publish_snapshot(change, SnapshotSource::Action);
                         self.rt.observe_workspace_regions(regions);
-                        if (regions & layer_ui::regions::HOST) != 0 {
-                            self.rt.tick_workspaces();
-                        }
                         self.rt.service_document_close();
                         self.rt.drain_queued_requests();
                         Ok(())
@@ -4620,7 +4612,6 @@ impl OwnerLoopState {
                         let regions = change.regions;
                         self.rt.publish_snapshot(change, SnapshotSource::Action);
                         self.rt.observe_workspace_regions(regions);
-                        if (regions & layer_ui::regions::HOST) != 0 { self.rt.tick_workspaces(); }
                         self.rt.service_document_close();
                     }
                     Ok(None) => self.rt.publish_progress(),
@@ -12952,6 +12943,31 @@ mod tests {
         assert!(layer_host::papers::read_tip_png(&roots.papers(), &orphan_id).is_err(), "startup sweep must remove unreferenced orphan brush asset");
         drop(owner);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn undo_by_key_in_the_brush_library_reaches_the_store_with_the_key() {
+        use layer_ui::{BrushMenuAction, BrushSettingsAction, CommandId, HostRequestKind, UiAction};
+
+        let dir = std::env::temp_dir().join(format!("capy-owner-undo-key-{}", layer_core::PortableId::random()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut owner = super::fixture::OwnerFixture::released_with(
+            layer_ui::Platform::Gtk, layer_host::StorageRoots::within(&dir), Arc::new(ctk_headless::HeadlessServices::default()),
+        );
+        assert!(settle_until(&mut owner, |o| !o.runtime().session.workspace_read_only()));
+        owner.dispatch(UiAction::Invoke { command: CommandId::BrushLibrary });
+        assert!(settle_until(&mut owner, |o| o.runtime().session.state().brush_settings.is_some()));
+        let base = owner.runtime().session.state().brush.preset;
+        owner.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::Menu { id: base, action: BrushMenuAction::Duplicate } });
+        let made = |o: &super::fixture::OwnerFixture| o.runtime().session.state().brush.preset >= layer_ui::OWN_BRUSH_FIRST;
+        assert!(settle_until(&mut owner, |o| made(o) && !o.runtime().session.has_queued_brush_input()));
+
+        owner.key_with('z' as u32, "z", true, ctk::KeyModifiers { ctrl: true, ..Default::default() });
+        owner.turn();
+        assert!(!owner.runtime().session.state().requests.iter().any(|r| matches!(r.kind, HostRequestKind::Workspace { .. })), "the undo waits for the next save tick");
+        assert!(settle_until(&mut owner, |o| !made(o)));
+        drop(owner);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
