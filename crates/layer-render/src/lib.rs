@@ -598,6 +598,14 @@ impl DabStyle {
         layer_core::BrushWetMix::stamps_at_once(eff_spacing).min(MAX_WET_STAMP_PLOTS / self.copies())
     }
 
+    pub fn wet_strip_k(&self) -> usize {
+        let base = self.wet_microbatch_k();
+        if base <= 1 { return base; }
+        let eff_spacing = (self.spacing / self.wet_substeps() as f32).max(f32::EPSILON);
+        let span = f64::from(layer_core::BrushWetMix::SHARED_PICKUP_SPAN_DIAMETERS);
+        ((span / f64::from(eff_spacing) + 1e-6).floor() as usize).clamp(base, MAX_WET_STAMP_PLOTS / self.copies())
+    }
+
     pub fn tip_array_max_side(&self) -> u32 {
         if self.has_active_tip_colors() {
             layer_core::tip_masks::MAX_TIP_SIDE
@@ -938,6 +946,15 @@ pub fn stamp_wet_groups<'a>(
         i = end;
     }
     groups
+}
+
+pub fn stamp_wet_strip_groups<'a>(
+    style: &DabStyle, dabs: &'a [Dab], extent: [u32; 2],
+) -> Vec<&'a [Dab]> {
+    if style.wet_mix.mix_as_one { return stamp_wet_groups(style, dabs, extent, 0); }
+    let (contact, open, k) = (style.copies(), style.wet_microbatch_k(), style.wet_strip_k());
+    let (opening, rest) = dabs.split_at((open * contact).min(dabs.len()));
+    opening.chunks(contact).chain(rest.chunks(k * contact)).collect()
 }
 
 pub fn stamp_expand_wet_dabs(style: &DabStyle, slice: &[Dab], last_dab: &mut Option<Dab>) -> Vec<Dab> {
@@ -3126,6 +3143,7 @@ pub trait CanvasRenderer {
     fn request_brush_stamp(&mut self, _id: u64, _request: &BrushStampRequest) -> Result<bool, Self::Error> { Ok(false) }
     fn take_brush_stamp(&mut self) -> Option<Result<ReadbackImage, Self::Error>> { None }
     fn cancel_brush_stamp(&mut self) {}
+    fn set_brush_stamp_moving(&mut self, _moving: bool) {}
     fn request_effect_analysis(&mut self, _query: layer_core::ArtworkQuery) -> Result<bool, Self::Error> { Ok(false) }
     fn take_effect_analysis(&mut self) -> Option<Result<(), Self::Error>> { None }
     fn accept_effect_analysis(&mut self) -> Result<(), Self::Error> { Ok(()) }
@@ -3626,6 +3644,58 @@ mod tests {
                 }
                 assert_eq!(sliced, whole);
             }
+        }
+
+        #[test]
+        fn wet_strip_groups_size_by_travel_and_preserve_single_and_mix_as_one() {
+            let brush_style = |preset, spacing: Option<f32>, copies: u8, mix_as_one: bool| {
+                let mut brush = layer_core::default_brush(preset);
+                if let Some(s) = spacing { brush.spacing = s; }
+                brush.wet_mix.mix_as_one = mix_as_one;
+                let mut style = DabStyle::for_brush(&brush, layer_core::StrokeTool::Brush);
+                if copies > 1 {
+                    style.symmetry = Some(DabSymmetry {
+                        guide: layer_core::Symmetry {
+                            center: Point { x: 0.0, y: 0.0 }, axis: Point { x: 1.0, y: 0.0 },
+                            mode: layer_core::SymmetryMode::Mirror, sections: copies,
+                        },
+                        placed: true,
+                    });
+                }
+                style
+            };
+            let knife = brush_style(layer_core::DefaultBrushPreset::PaintingKnife, None, 1, false);
+            assert_eq!((knife.wet_microbatch_k(), knife.wet_strip_k()), (3, 6));
+            let oil2 = brush_style(layer_core::DefaultBrushPreset::HogFlat, Some(0.02), 1, false);
+            assert_eq!((oil2.wet_microbatch_k(), oil2.wet_strip_k()), (3, 4));
+            let oil5 = brush_style(layer_core::DefaultBrushPreset::HogFlat, Some(0.05), 1, false);
+            assert_eq!((oil5.wet_microbatch_k(), oil5.wet_strip_k()), (3, 3));
+            let wide = brush_style(layer_core::DefaultBrushPreset::HogFlat, Some(0.4), 1, false);
+            assert_eq!((wide.wet_microbatch_k(), wide.wet_strip_k()), (1, 1));
+            let ultra = brush_style(layer_core::DefaultBrushPreset::HogFlat, Some(0.002), 4, false);
+            assert_eq!(ultra.wet_strip_k(), MAX_WET_STAMP_PLOTS / 4);
+
+            let dab = Dab {
+                center: Point { x: 64.0, y: 32.0 }, radii: [16.0, 16.0], rotation: [1.0, 0.0],
+                motion: [1.0, 0.0], texture_sign: [1.0, 1.0], hardness: 1.0, flow: 1.0, dilution: 0.2,
+                color_rgba_linear: [0.2, 0.3, 0.4, 1.0], previous: [0.0; 4], contact: [1.0; 4],
+                previous_contact: [0.0; 4], material: [0.0, 0.5, 1.0, 0.0],
+            };
+            let dabs = vec![dab; 20];
+            let groups = stamp_wet_strip_groups(&knife, &dabs, [512, 64]);
+            let lens: Vec<usize> = groups.iter().map(|g| g.len()).collect();
+            assert_eq!(lens, vec![1, 1, 1, 6, 6, 5]);
+
+            let wide_groups = stamp_wet_strip_groups(&wide, &dabs[..5], [512, 64]);
+            assert!(wide_groups.iter().all(|g| g.len() == 1));
+
+            let mut mix_one = brush_style(layer_core::DefaultBrushPreset::HogFlat, Some(0.01), 1, true);
+            mix_one.grain = None;
+            mix_one.second_brush = None;
+            assert_eq!(
+                stamp_wet_strip_groups(&mix_one, &dabs, [512, 64]).len(),
+                stamp_wet_groups(&mix_one, &dabs, [512, 64], 0).len(),
+            );
         }
     }
 

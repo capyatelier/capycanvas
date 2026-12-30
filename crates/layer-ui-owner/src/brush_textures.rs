@@ -180,7 +180,7 @@ impl BrushPreviewUpload {
 
     pub fn enabled(&self) -> bool { self.token.is_some() }
 
-    pub fn poll<R: CanvasRenderer>(&mut self, session: &mut UiSession<R>, uploads: &mut BrushTextureUploads) {
+    pub fn poll<R: CanvasRenderer>(&mut self, session: &mut UiSession<R>, uploads: &mut BrushTextureUploads, now_ns: u64, period_ns: u64) {
         let engine = session.engine();
         if engine.has_active_stroke() || engine.live_edit_work_pending() || engine.live_edit_settle_pending() {
             return;
@@ -192,7 +192,7 @@ impl BrushPreviewUpload {
         }
         let stamp = match self.source {
             PreviewSource::Toolbar => session.toolbar_stamp(session.state().toolbar_context(), self.known),
-            PreviewSource::Pad => session.brush_pad_stamp(self.known),
+            PreviewSource::Pad => session.brush_pad_stamp_at(self.known, now_ns, period_ns),
         };
         match stamp {
             Ok(Some(stamp)) => {

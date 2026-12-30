@@ -402,8 +402,73 @@ fn second_resolve_uniforms(
     (color, params)
 }
 
-fn wet_swatch_limit(style: &DabStyle) -> u64 {
-    layer_render::MAX_STAMP_PAIRS_PER_SUBMISSION / if style.wet_mix.blur > 0.0 || style.wet_mix.average > 0.0 || style.wet_mix.mix_as_one { 4 } else { 2 }
+const SWATCH_INITIAL_WORK: u64 = layer_render::MAX_STAMP_PAIRS_PER_SUBMISSION / 4;
+const SWATCH_MIN_WORK: u64 = 1 << 16;
+const SWATCH_MOVING_TARGET_NS: u64 = 5_000_000;
+const SWATCH_REST_TARGET_NS: u64 = 25_000_000;
+const SWATCH_RATE_WINDOW: usize = 5;
+
+#[derive(Clone, Copy, Debug, Default)]
+struct SwatchPace {
+    rates: [f64; SWATCH_RATE_WINDOW],
+    count: usize,
+    next: usize,
+    last_used: u64,
+}
+
+impl SwatchPace {
+    fn observe(&mut self, used: u64, gpu_ns: u64) {
+        if used == 0 { return; }
+        self.rates[self.next] = used as f64 / gpu_ns as f64;
+        self.next = (self.next + 1) % SWATCH_RATE_WINDOW;
+        self.count = (self.count + 1).min(SWATCH_RATE_WINDOW);
+        self.last_used = used;
+    }
+
+    fn budget(&self, moving: bool) -> u64 {
+        if self.count == 0 { return SWATCH_INITIAL_WORK; }
+        let (mut top, mut second) = (0.0_f64, 0.0_f64);
+        for &r in &self.rates[..self.count] {
+            if r >= top { (top, second) = (r, top); } else if r > second { second = r; }
+        }
+        let rate = if self.count > 1 { second } else { top };
+        let target = if moving { SWATCH_MOVING_TARGET_NS } else { SWATCH_REST_TARGET_NS };
+        let desired = (rate * target as f64).round().clamp(SWATCH_MIN_WORK as f64, (u64::MAX / 2) as f64) as u64;
+        let cap = self.last_used.saturating_mul(4).max(SWATCH_INITIAL_WORK);
+        desired.min(cap).max(SWATCH_MIN_WORK)
+    }
+}
+
+type SwatchMark = std::sync::Arc<std::sync::OnceLock<(web_time::Instant, Option<u64>)>>;
+
+struct SwatchStep {
+    submission: submission::Submission,
+    ahead: SwatchMark,
+    submitted: web_time::Instant,
+    done: SwatchMark,
+    used: u64,
+}
+
+impl SwatchStep {
+    fn measured_gpu_ns(
+        submitted: web_time::Instant,
+        ahead: Option<(web_time::Instant, Option<u64>)>,
+        done: Option<(web_time::Instant, Option<u64>)>,
+    ) -> Option<u64> {
+        let (done, done_poll) = done?;
+        let start = match ahead {
+            Some((ahead, ahead_poll)) if ahead > submitted => {
+                if ahead_poll.is_some() && ahead_poll == done_poll { return None; }
+                ahead
+            }
+            _ => submitted,
+        };
+        Some(done.saturating_duration_since(start).as_nanos().min(u128::from(u64::MAX)) as u64)
+    }
+
+    fn gpu_ns(&self) -> Option<u64> {
+        Self::measured_gpu_ns(self.submitted, self.ahead.get().copied(), self.done.get().copied())
+    }
 }
 
 fn swatch_scratch_bytes(
@@ -1191,10 +1256,6 @@ fn wet_loads_bytes(style: &DabStyle) -> u64 {
 
 type DecodeStamp = Box<dyn FnOnce(&[u8]) -> Result<ReadbackImage, GpuRasterError> + Send>;
 
-fn step_done(step: &Option<submission::Submission>) -> bool {
-    step.as_ref().is_none_or(submission::Submission::complete)
-}
-
 pub(crate) enum StampPreview {
     Swatch(Box<SwatchPreview>),
     Contact(Box<crate::brush_stamp::ContactStamp>),
@@ -1204,7 +1265,7 @@ pub(crate) enum StampPreview {
 impl StampPreview {
     pub(crate) fn ready(&self) -> bool {
         match self {
-            Self::Swatch(swatch) => step_done(&swatch.step),
+            Self::Swatch(swatch) => swatch.step.as_ref().is_none_or(|s| s.submission.complete()),
             Self::Contact(contact) => contact.step_done(),
             Self::Reading(delivery) => delivery.arrived(),
         }
@@ -1308,7 +1369,8 @@ pub(crate) struct SwatchPreview {
     letterbox: bool,
     doc_depth: layer_core::color::SampleDepth,
     space: layer_core::color::RgbSpace,
-    step: Option<submission::Submission>,
+    step: Option<SwatchStep>,
+    pace: SwatchPace,
     out_view: Option<wgpu::TextureView>,
     needs_init: bool,
     _reservation: Option<(residency::Reservation, residency::Reservation)>,
@@ -1502,6 +1564,26 @@ fn wet_walk_mode(style: &DabStyle) -> usize {
     }
 }
 
+struct CopyPickups { count: usize, pickups: usize, seen: usize, step: f32, start: u32 }
+impl CopyPickups {
+    fn new(count: usize, max_pickups: usize, travel: f32, start: u32) -> Self {
+        let pickups = count.min(max_pickups).max(usize::from(count > 0));
+        Self { count, pickups, seen: 0, step: if pickups < count { travel / pickups as f32 } else { 0.0 }, start }
+    }
+    fn next_plot(&mut self) -> (usize, Option<usize>) {
+        let i = self.seen;
+        self.seen += 1;
+        let b = i * self.pickups / self.count;
+        let (s, e) = ((b * self.count).div_ceil(self.pickups), ((b + 1) * self.count).div_ceil(self.pickups));
+        (b, (i == s + (e - s - 1) / 2).then_some(b))
+    }
+    fn factors(&self, style: &DabStyle, dab: &Dab, b: usize, factors: binning::WetDabFactors, evened: [f32; 2]) -> (binning::WetDabFactors, [f32; 2]) {
+        if self.pickups == self.count { return (factors, evened); }
+        let pf = stamp_wet_dab_factors(style, dab, self.start + b as u32, self.step / layer_core::BrushWetMix::PULL_STEP_DIAMETERS);
+        (pf, [1.0 - wet_unevened(1.0, style.wet_mix.average, self.step * (b + 1) as f32), evened[1]])
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn prepare_wet_microbatch(
     style: &DabStyle,
@@ -1510,9 +1592,11 @@ fn prepare_wet_microbatch(
     extent: [u32; 2],
     cursor: &mut WetCursor,
     binned: &BinnedBatch,
+    max_pickups: usize,
     slot_for: impl Fn([u32; 2]) -> Option<SlotRef>,
     amount_slot_for: impl Fn([u32; 2]) -> SlotRef,
 ) -> Option<(Vec<WetPickup>, Vec<WetPlot>, Vec<WetJob>)> {
+    let &last_source = binned.sources.last()?;
     let analytic = matches!(style.tip, BrushTip::AnalyticEllipse);
     let mix_as_one = style.wet_mix.mix_as_one;
     let copies = style.copies();
@@ -1521,6 +1605,10 @@ fn prepare_wet_microbatch(
     let mut walk_boxes: Vec<Option<layer_render::PixelBox>> = vec![None; copies];
     let mut walk_steps = vec![u32::MAX; copies];
     let mut plots = Vec::with_capacity(binned.sources.len());
+    let mut copy_counts = vec![0usize; copies];
+    for &s in &binned.sources { copy_counts[s as usize % copies] += 1; }
+    let travel = if cursor.exchanged == 0 { f32::INFINITY } else { (chunk[last_source as usize].contact[2] - cursor.distance).max(0.0) };
+    let mut plans: Vec<_> = copy_counts.into_iter().map(|c| CopyPickups::new(c, max_pickups, travel, cursor.exchanged)).collect();
     let (mut exchange, mut unevened) = (None, 1.0);
     for (((&source, encoded), extra), radii) in binned.sources.iter().zip(&binned.encoded).zip(&binned.extras).zip(&binned.radii) {
         let dab = &chunk[source as usize];
@@ -1548,10 +1636,11 @@ fn prepare_wet_microbatch(
         let [rx, ry] = [x + y * sway, y + x * sway].map(|reach| reach.min(x.hypot(y)));
         let side = if style.mirrors(source as usize) { -ry } else { ry };
         let [cos, sin] = dab.motion;
+        let (bucket, pick_idx) = plans[copy].next_plot();
         let slot = if mix_as_one {
             copy as u32 * WET_LOAD_SLOTS * 4096 + walk_dabs[copy].len() as u32
         } else {
-            copy as u32 * WET_LOAD_SLOTS + pickups[copy].len() as u32
+            copy as u32 * WET_LOAD_SLOTS + bucket as u32
         };
         plots.push(WetPlot {
             dab: CompactDab { ay_packed: [encoded.ay_packed[0], encoded.ay_packed[1], slot, contact as u32], ..*encoded },
@@ -1586,13 +1675,14 @@ fn prepare_wet_microbatch(
                 sub_r,
                 fold: if dab.wet_fold_count() > 1.5 { 2 } else { 1 },
             });
-        } else {
+        } else if let Some(b_idx) = pick_idx {
+            let (pf, pe) = plans[copy].factors(style, dab, b_idx, factors, evened);
             pickups[copy].push(WetPickupDab {
                 center_radii: [dab.center.x, dab.center.y, radii[0], radii[1]],
-                rot_fresh_kept: [dab.rotation[0], dab.rotation[1], factors.fresh, factors.kept],
-                fg_hold: [r, g, b, factors.hold],
+                rot_fresh_kept: [dab.rotation[0], dab.rotation[1], pf.fresh, pf.kept],
+                fg_hold: [r, g, b, pf.hold],
                 tip_fade: [extra.params[0], extra.params[1], fx, fy],
-                evened: [evened[0], evened[1], x / rx, y / ry],
+                evened: [pe[0], pe[1], x / rx, y / ry],
                 load_pose: [cos, sin, rx, side],
             });
         }
@@ -2024,6 +2114,7 @@ pub(crate) struct StampEngine {
     keep_frame_damage: bool,
     resolve_staging: ResolveStaging,
     pub(crate) swatch_cache: Option<SwatchCache>,
+    pub(crate) swatch_moving: bool,
     next_generation: u64,
 }
 
@@ -2134,6 +2225,7 @@ impl StampEngine {
             keep_frame_damage: false,
             resolve_staging: ResolveStaging::default(),
             swatch_cache: None,
+            swatch_moving: false,
             next_generation: 1,
         }
     }
@@ -6469,7 +6561,7 @@ impl WgpuRasterizer {
                     if sub.is_last { pending_group = None; }
                 } else {
                     let Some((pickups, plots, jobs)) =
-                        prepare_wet_microbatch(&style, space, chunk, extent, &mut cursor, &binned, slot_lookup, amount_lookup)
+                        prepare_wet_microbatch(&style, space, chunk, extent, &mut cursor, &binned, usize::MAX, slot_lookup, amount_lookup)
                     else { continue; };
                     let accum_flags = accum_flags(&style, &binned);
                     if let Some(sub) = sub_range {
@@ -7466,7 +7558,7 @@ impl WgpuRasterizer {
         let pool_buf = self.reuse_swatch_buf(cached.pool.take(), "stamp swatch pool", (u64::from(n_slots) * storage.slot_bytes()).max(16));
         let ground = request.colored_ground.map(|g| g.map(|v| layer_core::color::f16::from_f32(v).to_bits()))
             .map(|px| cached.ground.take().filter(|g| g.texel == px && g.half_w == src_w / 2).unwrap_or_else(|| self.swatch_ground_textures(px, src_w)));
-        let (limit, wet_limit) = (layer_render::MAX_STAMP_PAIRS_PER_SUBMISSION, wet_swatch_limit(&style));
+        let limit = layer_render::MAX_STAMP_PAIRS_PER_SUBMISSION;
         let mut chunks: VecDeque<SwatchWork> = VecDeque::new();
         let mut touched = vec![false; n_slots as usize];
         let mut next_field_slot = 0u32;
@@ -7479,19 +7571,20 @@ impl WgpuRasterizer {
             });
             let second_view = wet_second_view(self, &style)?;
             let (mut initialized, mut cursor) = (false, WetCursor::default());
-            for group in layer_render::stamp_wet_groups(&style, &primaries, src_extent, 0) {
+            for group in layer_render::stamp_wet_strip_groups(&style, &primaries, src_extent) {
                 let binned = bin_dabs_shifted(
                     &style, group, src_extent, tip.metrics(), space, storage, relief,
                     grain.1, grain.2, grain_extent, None, 0, stroke_scale, 0, None, None,
                 );
                 if binned.radii.is_empty() { continue; }
+                let max_pickups = if wet_second(&style).is_some() { 3 } else { 1 };
                 let Some((pickups, mut plots, jobs)) = prepare_wet_microbatch(
-                    &style, space, group, src_extent, &mut cursor, &binned,
+                    &style, space, group, src_extent, &mut cursor, &binned, max_pickups,
                     |c| (c[0] < nx && c[1] < ny).then_some(SlotRef { block: 0, slot: c[1] * nx + c[0] }),
                     |c| SlotRef { block: 0, slot: amount_base + c[1] * nx + c[0] },
                 ) else { continue; };
                 for &(_, _, job) in &jobs { touched[job.slot_idx as usize] = true; }
-                let pickup_dabs: u64 = pickups.iter().map(|p| p.dabs.len() as u64).sum();
+                let pickup_dabs: u64 = pickups.iter().map(|p| (p.dabs.len() + p.walk.as_ref().map_or(0, |w| w.dabs.len())) as u64).sum();
                 let pickup_cells = if pickups.is_empty() { 0 } else { layer_render::stamp_wet_pickup_cells(&style, pickup_dabs) + 16_384 };
                 let (a_flags, ts_sq) = (accum_flags(&style, &binned), u64::from(binned.tile_size).pow(2));
                 let (mut pickups_opt, mut init_flag, mut pos) = (Some(pickups), initialized, 0usize);
@@ -7500,7 +7593,7 @@ impl WgpuRasterizer {
                     let (start, mut cost) = (pos, if p_vec.is_empty() { 0 } else { pickup_cells });
                     while pos < jobs.len() {
                         let jc = u64::from(jobs[pos].2.dab_start.count_ones()) * ts_sq;
-                        if (pos > start || !p_vec.is_empty()) && cost.saturating_add(jc) > wet_limit { break; }
+                        if (pos > start || !p_vec.is_empty()) && cost.saturating_add(jc) > SWATCH_INITIAL_WORK { break; }
                         cost = cost.saturating_add(jc);
                         pos += 1;
                     }
@@ -7575,17 +7668,23 @@ impl WgpuRasterizer {
             id, style, storage, extents: [src_extent, request.size], grain, paper_tooth,
             tip: tip.view, tip_slot_modes: tip.slot_modes, strip_mode, pool_buf, field_buf, transfer,
             touched, chunks, wet, ground, edge, second, second_finished: false, rgb, emit_rgba, collapse_mono,
-            letterbox, doc_depth, space, step: None, out_view, needs_init: true, _reservation: Some(reservation),
+            letterbox, doc_depth, space, step: None, pace: SwatchPace::default(), out_view, needs_init: true, _reservation: Some(reservation),
         })))))
     }
 
     fn submit_swatch_step(
-        &mut self, mut encoder: submission::CommandEncoder, mut sw: Box<SwatchPreview>, _used: u64,
+        &mut self, mut encoder: submission::CommandEncoder, mut sw: Box<SwatchPreview>, used: u64, ahead: SwatchMark,
     ) -> StampPreview {
         #[cfg(test)]
-        if _used > 0 { crate::test_support::record_brush_stamp_pairs(_used); }
-        sw.step = Some(encoder.submission());
+        if used > 0 { crate::test_support::record_brush_stamp_pairs(used); }
+        let epoch = self.device.poll_epoch();
+        let done = SwatchMark::default();
+        let done_cb = done.clone();
+        encoder.on_submitted_work_done(move || { let _ = done_cb.set((web_time::Instant::now(), epoch())); });
+        let submission = encoder.submission();
+        let submitted = web_time::Instant::now();
         self.last_submission = encoder.submit(&self.queue);
+        sw.step = Some(SwatchStep { submission, ahead, submitted, done, used });
         StampPreview::Swatch(sw)
     }
 
@@ -7605,7 +7704,14 @@ impl WgpuRasterizer {
     }
 
     fn step_swatch_preview(&mut self, mut sw: Box<SwatchPreview>) -> StampPreview {
-        if !step_done(&sw.step) { return StampPreview::Swatch(sw); }
+        if sw.step.as_ref().is_some_and(|s| !s.submission.complete()) { return StampPreview::Swatch(sw); }
+        if let Some(prev) = sw.step.take() && let Some(gpu_ns) = prev.gpu_ns() { sw.pace.observe(prev.used, gpu_ns); }
+        let ahead = SwatchMark::default();
+        if !sw.chunks.is_empty() || (!sw.second_finished && sw.second.as_ref().is_some_and(|s| s.finished_base.is_some())) {
+            let (ahead_cb, ahead_epoch) = (ahead.clone(), self.device.poll_epoch());
+            self.device.on_queue_done(&self.queue, move || { let _ = ahead_cb.set((web_time::Instant::now(), ahead_epoch())); });
+            let _ = self.device.poll(wgpu::PollType::Poll);
+        }
         let mut encoder = self.preview_encoder("stamp swatch preview");
         let ([src_w, src_h], [width, height]) = (sw.extents[0], sw.extents[1]);
         let (nx, ny) = (src_w.div_ceil(SLOT_SIDE), src_h.div_ceil(SLOT_SIDE));
@@ -7614,12 +7720,11 @@ impl WgpuRasterizer {
             for b in [Some(&sw.pool_buf), sw.field_buf.as_ref(), sw.wet.as_ref().map(|w| &w.reservoir)].into_iter().flatten() { p.clear_buffer(b, 0, None); }
             if let (Some(w), Some(g)) = (sw.wet.as_ref(), sw.ground.as_ref()) && !w.blended { self.dispatch_swatch_seed(&mut encoder, &sw.pool_buf, [nx, ny], w.is_f32, g); }
         }
-        let (limit, wet_limit) = (layer_render::MAX_STAMP_PAIRS_PER_SUBMISSION, wet_swatch_limit(&sw.style));
+        let budget = sw.pace.budget(self.stamp.swatch_moving);
         let mut used = 0u64;
         let mut wet_batch = Vec::new();
         while let Some(front) = sw.chunks.front() {
-            let is_wet = matches!(front, SwatchWork::Wet(..));
-            if used > 0 && (used.saturating_add(front.cost()) > if is_wet { wet_limit } else { limit } || (!wet_batch.is_empty() && !is_wet)) { break; }
+            if used > 0 && used.saturating_add(front.cost()) > budget { break; }
             match sw.chunks.pop_front().unwrap() {
                 SwatchWork::Wet(batch, cost) => {
                     used = used.saturating_add(cost);
@@ -7671,7 +7776,7 @@ impl WgpuRasterizer {
             }
         }
         self.flush_swatch_wet(&mut encoder, &sw, &mut wet_batch);
-        if !sw.chunks.is_empty() { return self.submit_swatch_step(encoder, sw, used); }
+        if !sw.chunks.is_empty() { return self.submit_swatch_step(encoder, sw, used, ahead); }
         if !sw.second_finished
             && let (Some(field_buf), Some(sec)) = (sw.field_buf.as_ref(), sw.second.as_ref())
             && let Some(fin_base) = sec.finished_base
@@ -7689,7 +7794,7 @@ impl WgpuRasterizer {
                 })
                 .collect();
             let finish_work = jobs.len() as u64 * u64::from(SLOT_SIDE * SLOT_SIDE);
-            if used > 0 && used.saturating_add(finish_work) > limit { return self.submit_swatch_step(encoder, sw, used); }
+            if used > 0 && used.saturating_add(finish_work) > budget { return self.submit_swatch_step(encoder, sw, used, ahead); }
             let (sgrain_view, sgrain_tile, sgrain_axes, sgrain_depth, sgrain_lod) = &sec.grain;
             self.dispatch_finish_second(
                 &mut encoder, &sec.style, [src_w, src_h], sgrain_view, *sgrain_tile, *sgrain_axes,
@@ -7740,7 +7845,7 @@ impl WgpuRasterizer {
             }
         }
         let final_work = resolve_pixels.saturating_add(u64::from(width) * u64::from(height));
-        if used > 0 && used.saturating_add(final_work) > limit { return self.submit_swatch_step(encoder, sw, used); }
+        if used > 0 && used.saturating_add(final_work) > budget { return self.submit_swatch_step(encoder, sw, used, ahead); }
         #[cfg(test)]
         if used > 0 { crate::test_support::record_brush_stamp_pairs(used); }
         let (ref grain_view, grain_tile, grain_axes, grain_depth, grain_lod) = sw.grain;

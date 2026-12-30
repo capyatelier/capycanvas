@@ -6155,3 +6155,135 @@ fn pad_cancels_doomed_in_flight_strip_on_release_and_brush_switch() {
     let _ = s.brush_pad_stamp(None).unwrap();
     assert_eq!(s.renderer_mut().cancels, 2);
 }
+
+#[test]
+fn pad_drops_stale_strip_after_two_unchanged_frames_with_finger_down_and_keeps_moving_strip() {
+    use crate::BrushSettingsAction;
+    const PERIOD: u64 = 11_111_111;
+    let mut s = pad_session(DefaultBrushPreset::DryFlat);
+    s.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::PadSize { size: [536., 64.], scale: 1., text: Default::default() } }).unwrap();
+    let drag = |s: &mut UiSession<StampRecorder>, phase, value, gesture_id| {
+        s.dispatch(UiAction::ToolSettingContact { id: "spacing".into(), phase, value: Some(value), gesture_id }).unwrap();
+    };
+    let _ = s.brush_pad_stamp_at(None, 0, PERIOD).unwrap();
+    let base_id = s.renderer_mut().requests.last().unwrap().0;
+    s.renderer_mut().complete(base_id, 20);
+    let base = s.brush_pad_stamp_at(None, PERIOD, PERIOD).unwrap().unwrap();
+    assert!(!s.renderer_mut().moving);
+
+    let mut now = 10 * PERIOD;
+    drag(&mut s, ContactPhase::Down, 0.15, 42);
+    let _ = s.brush_pad_stamp_at(Some(base.request_id), now, PERIOD).unwrap();
+    let moving_id = s.renderer_mut().requests.last().unwrap().0;
+    assert!(s.renderer_mut().moving);
+    assert_eq!(s.brush_pad_rest_deadline(PERIOD), Some(now + PERIOD));
+
+    now += PERIOD;
+    drag(&mut s, ContactPhase::Move, 0.25, 42);
+    let _ = s.brush_pad_stamp_at(Some(base.request_id), now, PERIOD).unwrap();
+    now += PERIOD;
+    drag(&mut s, ContactPhase::Move, 0.35, 42);
+    let _ = s.brush_pad_stamp_at(Some(base.request_id), now, PERIOD).unwrap();
+    assert_eq!((s.renderer_mut().cancels, s.renderer_mut().moving), (0, true));
+    s.renderer_mut().complete(moving_id, 77);
+    let mid = s.brush_pad_stamp_at(Some(base.request_id), now + PERIOD / 4, PERIOD).unwrap().unwrap();
+    assert_eq!((mid.request_id, mid.pending, mid.alpha[0]), (moving_id, true, 77));
+    let held_id = s.renderer_mut().requests.last().unwrap().0;
+    assert_ne!(held_id, moving_id);
+
+    now += PERIOD;
+    drag(&mut s, ContactPhase::Move, 0.50, 42);
+    let _ = s.brush_pad_stamp_at(Some(mid.request_id), now, PERIOD).unwrap();
+    let _ = s.brush_pad_stamp_at(Some(mid.request_id), now + PERIOD / 3, PERIOD).unwrap();
+    assert_eq!((s.renderer_mut().cancels, s.renderer_mut().moving), (0, true));
+
+    now += PERIOD;
+    let _ = s.brush_pad_stamp_at(Some(mid.request_id), now, PERIOD).unwrap();
+    assert_eq!((s.renderer_mut().cancels, s.renderer_mut().moving), (0, true));
+    assert_eq!(s.brush_pad_rest_deadline(PERIOD), Some(now + PERIOD));
+
+    now += PERIOD;
+    let _ = s.brush_pad_stamp_at(Some(mid.request_id), now, PERIOD).unwrap();
+    assert_eq!((s.renderer_mut().cancels, s.renderer_mut().moving), (1, false));
+    assert_eq!(s.brush_pad_rest_deadline(PERIOD), None);
+    let rested_id = s.renderer_mut().requests.last().unwrap().0;
+    assert_ne!(rested_id, held_id);
+
+    s.renderer_mut().complete(held_id, 99);
+    let ignored = s.brush_pad_stamp_at(Some(mid.request_id), now + PERIOD, PERIOD).unwrap().unwrap();
+    assert_eq!((ignored.request_id, ignored.pending), (mid.request_id, true));
+
+    now += 2 * PERIOD;
+    drag(&mut s, ContactPhase::Move, 0.65, 42);
+    let _ = s.brush_pad_stamp_at(Some(mid.request_id), now, PERIOD).unwrap();
+    assert_eq!((s.renderer_mut().cancels, s.renderer_mut().moving), (1, true));
+
+    s.renderer_mut().complete(rested_id, 180);
+    let resumed = s.brush_pad_stamp_at(Some(mid.request_id), now + PERIOD / 4, PERIOD).unwrap().unwrap();
+    assert_eq!((resumed.request_id, resumed.pending, resumed.alpha[0]), (rested_id, true, 180));
+}
+
+#[test]
+fn pad_never_drops_twice_in_a_row_during_pausing_drag_and_still_drops_on_release() {
+    use crate::BrushSettingsAction;
+    const PERIOD: u64 = 11_111_111;
+    let mut s = pad_session(DefaultBrushPreset::DryFlat);
+    s.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::PadSize { size: [536., 64.], scale: 1., text: Default::default() } }).unwrap();
+    let drag = |s: &mut UiSession<StampRecorder>, phase, value, gesture_id| {
+        s.dispatch(UiAction::ToolSettingContact { id: "spacing".into(), phase, value: Some(value), gesture_id }).unwrap();
+    };
+    let _ = s.brush_pad_stamp_at(None, 0, PERIOD).unwrap();
+    let base_id = s.renderer_mut().requests.last().unwrap().0;
+    s.renderer_mut().complete(base_id, 20);
+    let mut known = s.brush_pad_stamp_at(None, PERIOD, PERIOD).unwrap().unwrap().request_id;
+
+    let mut now = 10 * PERIOD;
+    let mut val = 0.15_f32;
+    drag(&mut s, ContactPhase::Down, val, 42);
+    let _ = s.brush_pad_stamp_at(Some(known), now, PERIOD).unwrap();
+    let mut flight = Some((s.renderer_mut().requests.last().unwrap().0, now));
+    let mut prev_cancels = s.renderer_mut().cancels;
+    let mut shown = 0usize;
+
+    for cycle in 0..4 {
+        val += 0.08;
+        now += PERIOD;
+        drag(&mut s, ContactPhase::Move, val, 42);
+        for hold_step in 0..3 {
+            if hold_step > 0 { now += PERIOD; }
+            if let Some((id, started)) = flight && now.saturating_sub(started) >= 4 * PERIOD {
+                s.renderer_mut().complete(id, 40 + (cycle as u8) * 10);
+                flight = None;
+            }
+            if let Some(stamp) = s.brush_pad_stamp_at(Some(known), now, PERIOD).unwrap()
+                && !stamp.alpha.is_empty() && stamp.request_id != known
+            {
+                known = stamp.request_id;
+                shown += 1;
+            }
+            if s.renderer_mut().cancels != prev_cancels {
+                prev_cancels = s.renderer_mut().cancels;
+                flight = None;
+            }
+            let latest = s.renderer_mut().requests.last().unwrap().0;
+            if flight.is_none() && latest != known {
+                flight = Some((latest, now));
+            }
+        }
+    }
+    assert!(shown >= 2, "pausing drag must still show strips instead of dropping forever (shown={shown}, cancels={})", s.renderer_mut().cancels);
+    assert!(s.renderer_mut().cancels >= 1 && s.renderer_mut().cancels <= 2);
+
+    let cancels_before = s.renderer_mut().cancels;
+    val += 0.08;
+    now += PERIOD;
+    drag(&mut s, ContactPhase::Move, val, 42);
+    let _ = s.brush_pad_stamp_at(Some(known), now, PERIOD).unwrap();
+    now += PERIOD;
+    let _ = s.brush_pad_stamp_at(Some(known), now, PERIOD).unwrap();
+    now += PERIOD;
+    let _ = s.brush_pad_stamp_at(Some(known), now, PERIOD).unwrap();
+    drag(&mut s, ContactPhase::Up, val + 0.05, 42);
+    let _ = s.brush_pad_stamp_at(Some(known), now + PERIOD, PERIOD).unwrap();
+    assert!(s.renderer_mut().cancels > cancels_before, "pointer up must always drop an outdated strip");
+}

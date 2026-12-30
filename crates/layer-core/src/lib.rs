@@ -1747,6 +1747,7 @@ impl BrushWetMix {
     /// The travel, in brush diameters, over which a mixing stamp keeps `pull`
     /// of the paint it carries.
     pub const PULL_STEP_DIAMETERS: f32 = 0.4;
+    pub const SHARED_PICKUP_SPAN_DIAMETERS: f32 = 0.08;
 
     pub fn is_active(&self) -> bool {
         self.dilution > 0.0
@@ -1762,7 +1763,7 @@ impl BrushWetMix {
     }
 
     pub fn stamps_at_once(spacing: f32) -> usize {
-        if spacing >= 0.08 { 1 } else { 3 }
+        if spacing >= Self::SHARED_PICKUP_SPAN_DIAMETERS { 1 } else { 3 }
     }
 
     pub fn substeps(spacing: f32) -> usize {

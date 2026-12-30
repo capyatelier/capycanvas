@@ -5411,8 +5411,9 @@ impl ModelApp for OwnerLoopState {
         }
         self.rt.save_painted_for_background();
         self.run_held_switches();
-        self.rt.brush_preview.poll(&mut self.rt.session, &mut self.rt.brush_textures);
-        self.rt.brush_pad.poll(&mut self.rt.session, &mut self.rt.brush_textures);
+        let now_poll = self.rt.now_ns();
+        self.rt.brush_preview.poll(&mut self.rt.session, &mut self.rt.brush_textures, now_poll, period_ns);
+        self.rt.brush_pad.poll(&mut self.rt.session, &mut self.rt.brush_textures, now_poll, period_ns);
         self.rt.poll_brush_swatches();
         if let Some(change) = self.rt.session.queued_request_change() { self.rt.publish_snapshot(change, SnapshotSource::Change); }
         self.rt.poll_layer_thumbnails();
@@ -5465,6 +5466,7 @@ impl ModelApp for OwnerLoopState {
         }
         if let Some(deadline) = self.rt.filter_previews.deadline() { next.at(deadline); }
         if let Some(deadline) = self.rt.fonts.deadline() { next.at(deadline); }
+        if let Some(deadline) = self.rt.session.brush_pad_rest_deadline(period_ns) { next.at(deadline); }
         #[cfg(any(test, feature = "bench"))]
         if let Some(poll) = self.rt.reply_bench_drain(now_wait) { next.at(poll); }
         if let Some(deadline) = self.rt.forward_navigator(now_wait) { next.at(deadline); }
@@ -11248,14 +11250,14 @@ mod tests {
         assert!(reload == first_load, "eviction changed the immutable preview");
 
         let mut preview = BrushPreviewUpload::new(PreviewSource::Toolbar);
-        preview.poll(&mut session, &mut uploads);
+        preview.poll(&mut session, &mut uploads, 0, 0);
         assert_eq!(session.renderer_mut().request_count, 3);
         preview.set_token(Some(17));
         uploads.set_preview_token(PreviewSource::Toolbar, Some(17));
-        preview.poll(&mut session, &mut uploads);
+        preview.poll(&mut session, &mut uploads, 0, 0);
         assert_eq!(session.renderer_mut().request_count, 4);
         let req = session.renderer_mut().complete_next(0x60);
-        preview.poll(&mut session, &mut uploads);
+        preview.poll(&mut session, &mut uploads, 0, 0);
         match next_upload(&mut uploads) {
             CompMsg::UploadTexture { key, pool, width, height, rgba } => {
                 assert_eq!(key.id, 17);
@@ -11269,11 +11271,11 @@ mod tests {
         }
         assert_eq!(preview.known, Some(req));
         assert!(!preview.pending);
-        preview.poll(&mut session, &mut uploads);
+        preview.poll(&mut session, &mut uploads, 0, 0);
         assert_eq!(session.renderer_mut().request_count, 4);
         preview.set_token(None);
         uploads.set_preview_token(PreviewSource::Toolbar, None);
-        preview.poll(&mut session, &mut uploads);
+        preview.poll(&mut session, &mut uploads, 0, 0);
         assert!(rx.try_recv().is_err());
 
         session.dispatch(layer_ui::UiAction::Invoke { command: layer_ui::CommandId::EditBrush }).unwrap();
@@ -11281,10 +11283,10 @@ mod tests {
         let mut pad = BrushPreviewUpload::new(PreviewSource::Pad);
         pad.set_token(Some(5));
         uploads.set_preview_token(PreviewSource::Pad, Some(5));
-        pad.poll(&mut session, &mut uploads);
+        pad.poll(&mut session, &mut uploads, 0, 0);
         assert_eq!(session.renderer_mut().request_count, 5, "an open Brush Settings asks for its pad stroke");
         session.renderer_mut().complete_next(0x70);
-        pad.poll(&mut session, &mut uploads);
+        pad.poll(&mut session, &mut uploads, 0, 0);
         match next_upload(&mut uploads) {
             CompMsg::UploadTexture { key, pool, .. } => {
                 assert_eq!((key.namespace, key.id), (layer_ui_app::TextureNamespace::StrokePad.id(), 5));

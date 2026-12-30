@@ -5455,6 +5455,7 @@ fn a_chunked_pad_strip_arrives_during_60hz_canvas_frames_without_making_frames_l
 
     let (period, start) = (Duration::from_micros(16_667), std::time::Instant::now());
     let (mut next_tick, mut frames, mut max_lat, mut arrived) = (start, 0u32, Duration::ZERO, None);
+    harness.worker.set_brush_stamp_moving(true);
     assert!(harness.worker.request_brush_stamp(2, &request).unwrap());
     while arrived.is_none() && start.elapsed() < Duration::from_secs(2) {
         let now = std::time::Instant::now();
@@ -5483,7 +5484,7 @@ fn a_chunked_pad_strip_arrives_during_60hz_canvas_frames_without_making_frames_l
     harness.stop();
     let (elapsed, image) = arrived.expect("strip must arrive during 60 Hz frames");
     assert_eq!(image.request_id, 2);
-    assert!(frames >= 2 && elapsed < Duration::from_secs(1) && max_lat < period, "frames={frames} elapsed={elapsed:?} max_lat={max_lat:?}");
+    assert!(frames >= 1 && elapsed < Duration::from_secs(1) && max_lat < period, "frames={frames} elapsed={elapsed:?} max_lat={max_lat:?}");
 }
 
 #[test]

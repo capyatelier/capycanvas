@@ -4622,6 +4622,7 @@ impl CanvasRenderer for WgpuRasterizer {
     }
     fn take_brush_stamp(&mut self)->Option<Result<ReadbackImage,Self::Error>> {self.poll_brush_stamp()}
     fn cancel_brush_stamp(&mut self) {self.abort_brush_stamp();}
+    fn set_brush_stamp_moving(&mut self,moving:bool) {self.stamp.swatch_moving=moving;}
     fn request_effect_analysis(&mut self, query: layer_core::ArtworkQuery) -> Result<bool, Self::Error> {
         if self.analysis_job.is_some() || self.analysis_candidate.is_some() { return Ok(false); }
         self.analysis_job = Some(effect_analysis::Job::start(self.snapshot_gpu(), query).map_err(GpuRasterError::Effect)?);

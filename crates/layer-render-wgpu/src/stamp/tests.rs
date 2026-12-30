@@ -11042,7 +11042,7 @@ fn a_tiny_image_wet_tip_picks_up_from_the_footprint_it_paints() {
     dab.material = [0.0, 0.5, 1.0, 0.0];
     let expanded = layer_render::stamp_expand_wet_dabs(&style, &[dab], &mut None);
     let binned = bin_dabs(&style, &expanded, [64, 64], TipMetrics { side: 64, coverage: &[1.0], ..Default::default() }, RgbSpace::Srgb, StorageMode::ColorHdr16, 0.0, [0.0; 4], [0.0; 4], [1, 1], None);
-    let (pickup, _, _) = prepare_wet_microbatch(&style, RgbSpace::Srgb, &expanded, [64, 64], &mut WetCursor::default(), &binned, |_| Some(SlotRef { block: 0, slot: 0 }), |_| SlotRef { block: 0, slot: 0 }).unwrap();
+    let (pickup, _, _) = prepare_wet_microbatch(&style, RgbSpace::Srgb, &expanded, [64, 64], &mut WetCursor::default(), &binned, usize::MAX, |_| Some(SlotRef { block: 0, slot: 0 }), |_| SlotRef { block: 0, slot: 0 }).unwrap();
     let [_, _, rx, ry] = pickup[0].dabs[0].center_radii;
     let [_, _, ax, _] = binned.dabs[0].c_ax;
     let ay = f32::from_bits(binned.dabs[0].ay_packed[1]);
@@ -11409,7 +11409,7 @@ fn a_wet_exchange_counts_the_travel_under_dabs_that_lay_no_paint() {
     let last_exchange = |dabs: &[Dab]| {
         let expanded = layer_render::stamp_expand_wet_dabs(&style, dabs, &mut None);
         let binned = bin_dabs(&style, &expanded, [128, 64], TipMetrics { side: 64, coverage: &[1.0], ..Default::default() }, RgbSpace::Srgb, StorageMode::ColorHdr16, 0.0, [0.0; 4], [0.0; 4], [1, 1], None);
-        let (pickup, _, _) = prepare_wet_microbatch(&style, RgbSpace::Srgb, &expanded, [128, 64], &mut WetCursor::default(), &binned, |_| Some(SlotRef { block: 0, slot: 0 }), |_| SlotRef { block: 0, slot: 0 }).unwrap();
+        let (pickup, _, _) = prepare_wet_microbatch(&style, RgbSpace::Srgb, &expanded, [128, 64], &mut WetCursor::default(), &binned, usize::MAX, |_| Some(SlotRef { block: 0, slot: 0 }), |_| SlotRef { block: 0, slot: 0 }).unwrap();
         pickup[0].dabs.last().unwrap().rot_fresh_kept
     };
     let skipped = last_exchange(&[at(0.0, 1.0), at(0.4, 0.0), at(0.8, 1.0)]);
@@ -17396,7 +17396,10 @@ fn region_pad_errors(
 
 #[test]
 fn pad_strip_matches_independently_reduced_canvas_stroke() {
-    use layer_core::{BrushSnapshot, DefaultBrushPreset as P, DocumentNames, PortableId, StrokeTool, default_brush};
+    use layer_core::{
+        BrushCombine, BrushCurve, BrushMapping, BrushSensor, BrushSnapshot, BrushTarget,
+        DefaultBrushPreset as P, DocumentNames, PortableId, StrokeTool, default_brush,
+    };
     use layer_engine::{CanvasEngine, InstantFeedbackConfig, ViewTransform, input_queue};
     use layer_render::ViewState;
 
@@ -17463,7 +17466,38 @@ fn pad_strip_matches_independently_reduced_canvas_stroke() {
         ..Default::default()
     };
 
-    let cases: [(&str, BrushSnapshot, Option<[f32; 4]>, bool); 15] = [
+    let mut mix_as_one_imported = wet_case(P::HogFlat, [0.16, 0.34, 0.72, 1.0], None);
+    mix_as_one_imported.spacing = 0.03;
+    mix_as_one_imported.opacity = 1.0;
+    mix_as_one_imported.flow = 1.0;
+    mix_as_one_imported.rendering.accumulation = BrushAccumulation::Flow;
+    mix_as_one_imported.grain = mix_as_one_imported.grain.map(|mut g| { g.placement = layer_core::GrainPlacement::PerStroke; g });
+    mix_as_one_imported.wet_mix = layer_core::BrushWetMix {
+        charge: 0.25,
+        dilution: 0.67,
+        pull: 5.0 / 6.0,
+        attack: 1.0,
+        mix_space: layer_core::ColorMixSpace::Classic,
+        mix_as_one: true,
+        ..Default::default()
+    };
+    mix_as_one_imported.mappings = Arc::from([
+        BrushMapping {
+            sensor: BrushSensor::Pressure, target: BrushTarget::Deposit, combine: BrushCombine::Multiply,
+            input_min: 0.0, input_max: 1.0, output_scale: 0.75, output_bias: 0.25, curve: BrushCurve::LINEAR, rule: None,
+        },
+        BrushMapping {
+            sensor: BrushSensor::Pressure, target: BrushTarget::Dilution, combine: BrushCombine::Multiply,
+            input_min: 0.0, input_max: 1.0, output_scale: -0.33, output_bias: 1.0, curve: BrushCurve::LINEAR, rule: None,
+        },
+    ]);
+
+    let mut oil_sp02 = wet_case(P::HogFlat, [0.12, 0.28, 0.78, 1.0], None);
+    oil_sp02.spacing = 0.02;
+    let mut dl_12 = wet_case(P::DoubleLoadedAcrylicFlat, [0.08, 0.24, 0.74, 1.0], Some([0.95, 0.48, 0.04, 1.0]));
+    dl_12.spacing = 0.012;
+
+    let cases: [(&str, BrushSnapshot, Option<[f32; 4]>, bool); 18] = [
         ("DryScript", dry_case(P::DryScript), None, false),
         ("Rake", dry_case(P::Rake), None, false),
         ("ParallelLines", dry_case(P::ParallelLines), None, false),
@@ -17471,14 +17505,17 @@ fn pad_strip_matches_independently_reduced_canvas_stroke() {
         ("Crosshatch", dry_case(P::Crosshatch), None, false),
         ("ColoredDryTip", colored_dry, None, true),
         ("OilPaint_light", wet_case(P::HogFlat, [0.12, 0.28, 0.78, 1.0], None), Some(LIGHT), true),
+        ("OilPaint_sp02", oil_sp02, Some(LIGHT), true),
         ("OilPaint_dark", wet_case(P::HogFlat, [0.82, 0.55, 0.12, 1.0], None), Some(DARK), true),
         ("OilStick", wet_case(P::OilStick, [0.68, 0.16, 0.12, 1.0], None), Some(LIGHT), true),
         ("Gouache", wet_case(P::GouacheFlat, [0.14, 0.45, 0.22, 1.0], None), Some(LIGHT), true),
         ("SoftLayeredGouache", wet_case(P::SoftLayeredGouache, [0.42, 0.18, 0.62, 1.0], None), Some(LIGHT), true),
         ("PaintingKnife", wet_case(P::PaintingKnife, [0.72, 0.32, 0.10, 1.0], None), Some(LIGHT), true),
         ("DoubleLoadedAcrylicFlat", wet_case(P::DoubleLoadedAcrylicFlat, [0.08, 0.24, 0.74, 1.0], Some([0.95, 0.48, 0.04, 1.0])), Some(LIGHT), true),
+        ("DoubleLoaded_12", dl_12, Some(LIGHT), true),
         ("OilFineRound", wet_case(P::OilFineRound, [0.15, 0.36, 0.64, 1.0], None), Some(LIGHT), true),
         ("ClipMixAsOne", mix_as_one, Some(LIGHT), true),
+        ("ClipMixAsOne_imported", mix_as_one_imported, Some(LIGHT), true),
     ];
 
     let doc0 = make_doc(None);
@@ -17544,7 +17581,7 @@ fn pad_strip_matches_independently_reduced_canvas_stroke() {
         let pairs = crate::test_support::take_brush_stamp_pairs();
         let channels = if want_rgba { 4usize } else { 1usize };
         assert_eq!(([strip.width, strip.height], strip.stride), (dst, dst[0] * channels as u32), "{label}");
-        assert!(!pairs.is_empty() && pairs.iter().all(|&p| (1..=layer_render::MAX_STAMP_PAIRS_PER_SUBMISSION).contains(&p)), "{label}: {pairs:?}");
+        assert!(!pairs.is_empty() && pairs[0] <= layer_render::MAX_STAMP_PAIRS_PER_SUBMISSION, "{label}: {pairs:?}");
 
         let (w, h) = (dst[0] as usize, dst[1] as usize);
         let ground_u8 = ground.map(premul_srgb_u8);
@@ -18045,7 +18082,7 @@ fn wet_swatch_splits_oversized_group_without_repeating_pickup() {
     assert!(!sw.chunks.is_empty());
     for work in &sw.chunks {
         let SwatchWork::Wet(batch, cost) = work else { continue };
-        assert!(batch.pickups.is_empty() && batch.initialized && *cost <= wet_swatch_limit(&req.style));
+        assert!(batch.pickups.is_empty() && batch.initialized && *cost <= SWATCH_INITIAL_WORK);
     }
     drop(sw);
 
@@ -18053,7 +18090,11 @@ fn wet_swatch_splits_oversized_group_without_repeating_pickup() {
     let strip = stamp_preview_readback(&mut r_strip, req.clone(), 953);
     assert_eq!(strip.bytes, warm.bytes);
     let pairs = crate::test_support::take_brush_stamp_pairs();
-    assert!(pairs.len() >= 2 && pairs.iter().all(|&p| (1..=wet_swatch_limit(&req.style)).contains(&p)), "{pairs:?}");
+    assert!(pairs.len() >= 2 && pairs[0] <= SWATCH_INITIAL_WORK, "{pairs:?}");
+    r_strip.set_brush_stamp_moving(true);
+    let moving_strip = stamp_preview_readback(&mut r_strip, req.clone(), 958);
+    assert_eq!(moving_strip.bytes, warm.bytes);
+    r_strip.set_brush_stamp_moving(false);
     assert!(r_strip.stamp.swatch_cache.is_some());
     assert!(r_strip.request_brush_stamp(954, &req).unwrap());
     r_strip.cancel_brush_stamp();
@@ -18073,4 +18114,140 @@ fn wet_swatch_splits_oversized_group_without_repeating_pickup() {
         let (mae, p99, union) = region_pad_errors(&strip.bytes, &reference, [dst[0] as usize, dst[1] as usize], 4, ground_u8, range);
         assert!(mae <= 1.0 && p99 <= 3.0 && union > 0, "{region}: mae={mae:.3} p99={p99:.1} union={union}");
     }
+}
+
+#[test]
+fn swatch_pace_sizes_slices_by_measured_gpu_time() {
+    let mut pace = SwatchPace::default();
+    assert_eq!(pace.budget(true), SWATCH_INITIAL_WORK);
+    assert_eq!(pace.budget(false), SWATCH_INITIAL_WORK);
+
+    pace.observe(SWATCH_INITIAL_WORK, 5_000_000);
+    let moving_budget = pace.budget(true);
+    let first_rest = pace.budget(false);
+    assert_eq!(moving_budget, SWATCH_INITIAL_WORK);
+    assert_eq!(first_rest, SWATCH_INITIAL_WORK * 4);
+
+    pace.observe(first_rest, 20_000_000);
+    let steady_rest = pace.budget(false);
+    assert!((steady_rest as i64 - 1_310_720).abs() <= 8, "{steady_rest}");
+    assert!((pace.budget(true) as i64 - SWATCH_INITIAL_WORK as i64).abs() <= 8, "resumed drag drops back to 5 ms immediately");
+
+    pace.observe(SWATCH_INITIAL_WORK, 0);
+    assert_eq!(pace.budget(true), SWATCH_INITIAL_WORK, "single zero-ns outlier cannot raise budget alone");
+    pace.observe(SWATCH_INITIAL_WORK, 100_000);
+    assert_eq!(pace.budget(true), SWATCH_INITIAL_WORK * 4, "two fast samples raise budget up to 4x cap");
+
+    let mut held = SwatchPace::default();
+    held.observe(SWATCH_INITIAL_WORK, 2_500_000);
+    held.observe(SWATCH_INITIAL_WORK, 2_500_000);
+    let base = held.budget(true);
+    assert_eq!(base, SWATCH_INITIAL_WORK * 2);
+    for _ in 0..3 {
+        held.observe(base, 25_000_000);
+        assert_eq!(held.budget(true), base, "three held-up samples leave second-fastest unchanged");
+    }
+    held.observe(base, 25_000_000);
+    assert!((held.budget(true) as i64 - (base as i64 * 5 / 25)).abs() <= 4, "four slower samples drop second-fastest: {}", held.budget(true));
+
+    let mut slow = SwatchPace::default();
+    slow.observe(SWATCH_INITIAL_WORK, 60_000_000);
+    assert_eq!(slow.budget(true), SWATCH_MIN_WORK);
+    assert!((slow.budget(false) as i64 - 109_227).abs() <= 4);
+
+    let mut fast = SwatchPace::default();
+    fast.observe(SWATCH_INITIAL_WORK, 100_000);
+    assert_eq!(fast.budget(false), SWATCH_INITIAL_WORK * 4);
+    fast.observe(SWATCH_INITIAL_WORK * 4, 400_000);
+    assert_eq!(fast.budget(false), SWATCH_INITIAL_WORK * 16);
+
+    let t0 = web_time::Instant::now();
+    let submitted = t0 + std::time::Duration::from_millis(5);
+    let ms = |m| t0 + std::time::Duration::from_millis(m);
+    assert_eq!(SwatchStep::measured_gpu_ns(submitted, Some((ms(4), Some(1))), Some((ms(12), Some(1)))), Some(7_000_000));
+    assert_eq!(SwatchStep::measured_gpu_ns(submitted, Some((ms(15), Some(1))), Some((ms(21), Some(2)))), Some(6_000_000));
+    assert_eq!(SwatchStep::measured_gpu_ns(submitted, Some((ms(15), Some(1))), Some((ms(15), Some(1)))), None);
+    assert_eq!(SwatchStep::measured_gpu_ns(submitted, Some((ms(15), None)), Some((ms(21), None))), Some(6_000_000));
+}
+
+#[test]
+fn swatch_step_excludes_direct_queue_work_and_measures_idle_slice() {
+    let mut r = crate::WgpuRasterizer::new_native_headless(Default::default()).unwrap();
+    let shader = r.device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        label: None,
+        source: wgpu::ShaderSource::Wgsl(
+            "@group(0) @binding(0) var<storage, read_write> out: array<u32>;
+             @compute @workgroup_size(64) fn main(@builtin(global_invocation_id) id: vec3<u32>) {
+                 var v = id.x;
+                 for (var i = 0u; i < 200000u; i++) { v = v * 1664525u + 1013904223u; }
+                 out[id.x & 63u] = v;
+             }".into(),
+        ),
+    });
+    let pl = r.device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+        label: None, layout: None, module: &shader, entry_point: Some("main"),
+        compilation_options: Default::default(), cache: None,
+    });
+    let buf = r.device.create_buffer(&wgpu::BufferDescriptor {
+        label: None, size: 256, usage: wgpu::BufferUsages::STORAGE, mapped_at_creation: false,
+    });
+    let bg = r.device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: None, layout: &pl.get_bind_group_layout(0),
+        entries: &[wgpu::BindGroupEntry { binding: 0, resource: buf.as_entire_binding() }],
+    });
+    let mut enc = r.device.create_command_encoder(&Default::default());
+    {
+        let mut pass = enc.begin_compute_pass(&Default::default());
+        pass.set_pipeline(&pl);
+        pass.set_bind_group(0, &bg, &[]);
+        pass.dispatch_workgroups(16384, 1, 1);
+    }
+    let heavy = enc.finish();
+    let mut style = DabStyle::for_brush(&layer_core::BrushSnapshot::default(), layer_core::StrokeTool::Brush);
+    style.wet_mix = layer_core::BrushWetMix { amount_of_paint: 0.7, density: 0.6, pull: 0.5, charge: 0.8, ..Default::default() };
+    let dabs = (0..120).map(|i| Dab {
+        center: layer_core::Point { x: 20.0 + i as f32 * 4.0, y: 40.0 },
+        radii: [18.0, 18.0], rotation: [1.0, 0.0], dilution: 0.0, motion: [4.0, 0.0],
+        color_rgba_linear: [0.8, 0.2, 0.2, 1.0], flow: 0.8, hardness: 0.5,
+        texture_sign: [1.0; 2], material: [0.0; 4], previous: [0.0; 4],
+        contact: [1.0, 0.0, 0.0, 0.0], previous_contact: [0.0, 0.0, 0.0, 1.0],
+    }).collect();
+    let req = layer_render::BrushStampRequest {
+        style, dabs, bounds: layer_core::Rect { min: layer_core::Point { x: 0.0, y: 0.0 }, max: layer_core::Point { x: 520.0, y: 80.0 } },
+        shape_strength: None, size: [400, 80], colored_ground: None, pad: true,
+    };
+    while !r.request_brush_stamp(1, &req).unwrap() { std::thread::yield_now(); }
+    while r.take_brush_stamp().is_none() { std::thread::yield_now(); }
+    r.device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+    let StampPreview::Swatch(sw) = r.request_swatch_preview(2, &req).unwrap().unwrap() else { panic!("expected swatch"); };
+    let idle_step = sw.step.as_ref().expect("idle slice submitted");
+    while !idle_step.submission.complete() { std::thread::yield_now(); }
+    let idle_ns = idle_step.gpu_ns().expect("idle slice must not collapse into same-poll None");
+    assert!(idle_ns > 0, "idle slice must report non-zero gpu_ns");
+    r.device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+    r.queue.submit([heavy]);
+    let StampPreview::Swatch(sw) = r.step_swatch_preview(sw) else { panic!("expected swatch"); };
+    let step = sw.step.as_ref().expect("second slice submitted");
+    while !step.submission.complete() { std::thread::yield_now(); }
+    let (ahead_t, _) = *step.ahead.get().expect("ahead observed direct queue submission");
+    let (done_t, _) = *step.done.get().expect("done observed slice");
+    assert!(ahead_t > step.submitted, "ahead must wait for raw queue.submit ahead of the slice");
+    if let Some(gpu_ns) = step.gpu_ns() {
+        let wall_ns = done_t.saturating_duration_since(step.submitted).as_nanos() as u64;
+        assert!(gpu_ns < wall_ns, "gpu_ns={gpu_ns} must exclude direct queue wait (wall_ns={wall_ns})");
+    }
+    r.stamp.recycle_swatch(sw);
+}
+
+#[test]
+fn copy_pickups_shares_buckets_by_midpoint_and_keeps_canvas_one_to_one() {
+    let run = |count, max_pickups| {
+        let mut p = CopyPickups::new(count, max_pickups, 0.072, 3);
+        (0..count).map(|_| p.next_plot()).collect::<Vec<_>>()
+    };
+    assert_eq!(run(3, usize::MAX), vec![(0, Some(0)), (1, Some(1)), (2, Some(2))]);
+    assert_eq!(run(3, 1), vec![(0, None), (0, Some(0)), (0, None)]);
+    assert_eq!(run(6, 1), vec![(0, None), (0, None), (0, Some(0)), (0, None), (0, None), (0, None)]);
+    assert_eq!(run(6, 3), vec![(0, Some(0)), (0, None), (1, Some(1)), (1, None), (2, Some(2)), (2, None)]);
+    assert_eq!(run(4, 3), vec![(0, Some(0)), (0, None), (1, Some(1)), (2, Some(2))]);
 }

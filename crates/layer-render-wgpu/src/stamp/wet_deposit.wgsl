@@ -215,7 +215,7 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_id) lid:
                 let away = world - wet_dabs.plots[plot_idx].dab.c_ax.xy;
                 let load_axes = wet_dabs.plots[plot_idx].load_axes;
                 let load_loc = vec2<f32>(dot(away, load_axes.xy), dot(away, load_axes.zw));
-                held = sample_reservoir(select(plot_idx, wet_dabs.plots[plot_idx].dab.ay_packed.z, WET_COPIES), load_loc);
+                held = sample_reservoir(wet_dabs.plots[plot_idx].dab.ay_packed.z, load_loc);
             }
             var fresh = wet_dabs.plots[plot_idx].fresh;
             if !held.found && fresh.a < WET_EMPTY_ALPHA { continue; }

@@ -286,6 +286,12 @@ impl PipelineDevice {
         #[cfg(target_arch="wasm32")]
         {COMPLETION.with_borrow(|(count,_)|*count)}
     }
+    pub(crate) fn poll_epoch(&self) -> impl Fn() -> Option<u64> + Send + Sync + Clone + 'static {
+        #[cfg(not(target_arch="wasm32"))]
+        { let handle = self.retirement_handle(); move || Some(handle.polls()) }
+        #[cfg(target_arch="wasm32")]
+        { || None }
+    }
     pub(crate) fn on_next_completion(&self,wake:&std::sync::Arc<dyn Fn()+Send+Sync>)->u64 {
         #[cfg(not(target_arch="wasm32"))]
         {self.retirement_handle().on_next_completion(wake)}

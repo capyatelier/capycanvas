@@ -334,6 +334,7 @@ impl CanvasRenderer for AttachedRenderer {
     }
     fn take_brush_stamp(&mut self)->Option<Result<ReadbackImage,Self::Error>> {self.0.as_mut()?.take_brush_stamp()}
     fn cancel_brush_stamp(&mut self) { if let Some(gpu) = &mut self.0 { gpu.cancel_brush_stamp(); } }
+    fn set_brush_stamp_moving(&mut self, moving: bool) { if let Some(gpu) = &mut self.0 { gpu.set_brush_stamp_moving(moving); } }
     fn tip_outline(&self, id: &AssetId) -> Option<&TipOutline> {
         self.0.as_ref()?.tip_outline(id)
     }

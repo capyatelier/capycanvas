@@ -264,6 +264,15 @@ measured on low and mid tiers:
   Strength is dragged: Dry Script 40.7 → 67.7, Rake 34.1 → 72.6,
   Dry Flat 40.8 → 75.4, Airbrush 50.0 → 72.5. Mixing brushes keep the old route:
   Painting Knife 72.7 and Oil Paint 56.0, which misses 60.
+- Mixing brush strokes at the top of Brush Settings painted by the canvas passes
+  and paced by GPU time (2026-12-30, `28b08c1b7c` → this change; TB336FU
+  standing in for the TCL, one round O N N O): interface frames/s while the
+  slider moves and final strip time after release in ms: Oil Paint Strength
+  58.7 → 64.5, 497 → 326 ms; Oil Paint Spacing 61.3 → 64.5, 548 → 277 ms;
+  Painting Knife Strength 69.8 → 69.8, 321 → 309 ms; Gouache Strength
+  62.1 → 65.3, 291 → 260 ms; Dry Flat Strength 72.6 → 67.4, 150 → 121 ms. All
+  five rows hold 60 fps and finish sooner; Gouache updates the strip fewer times
+  while moving (1.8 → 0.8/s), which is accepted.
 - First stamp kept on screen while the pen rests (2026-12-29, `d9ad472952` → this
   change). TCL 9491G, 2560 × 1440, pen held for 600 ms, three clips each, frames
   without the stamp after it was first shown: 512 px Pastel Stipple 4 → 0, 300 px

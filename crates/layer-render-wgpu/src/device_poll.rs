@@ -21,6 +21,7 @@ struct Mailbox {
     terminal:Mutex<Vec<Notify>>,
     completion:Mutex<Vec<Notify>>,
     completions:std::sync::atomic::AtomicU64,
+    polls:std::sync::atomic::AtomicU64,
     thread:OnceLock<std::thread::Thread>,
 }
 #[derive(Clone)]
@@ -28,7 +29,7 @@ pub(crate) struct RetirementHandle(Arc<Mailbox>);
 impl RetirementHandle {
     pub(crate) fn channel()->(Self,mpsc::Receiver<Message>) {
         let (sender,receiver)=mpsc::channel();
-        (Self(Arc::new(Mailbox {sink:Mutex::new(Sink::Open(sender)),retired:Default::default(),tickets:Mutex::new(Some(Vec::new())),rooms:Default::default(),armed:AtomicBool::new(false),released:AtomicBool::new(false),woken:AtomicBool::new(false),terminal:Default::default(),completion:Default::default(),completions:Default::default(),thread:OnceLock::new()})),receiver)
+        (Self(Arc::new(Mailbox {sink:Mutex::new(Sink::Open(sender)),retired:Default::default(),tickets:Mutex::new(Some(Vec::new())),rooms:Default::default(),armed:AtomicBool::new(false),released:AtomicBool::new(false),woken:AtomicBool::new(false),terminal:Default::default(),completion:Default::default(),completions:Default::default(),polls:Default::default(),thread:OnceLock::new()})),receiver)
     }
     fn wake(&self) {self.0.woken.store(true,SeqCst);if let Some(thread)=self.0.thread.get() {thread.unpark();}}
     fn send(&self,message:Message)->Result<(),Message> {
@@ -86,6 +87,7 @@ impl RetirementHandle {
         drop(completion);self.completions()
     }
     pub fn completions(&self)->u64 {self.0.completions.load(SeqCst)}
+    pub fn polls(&self)->u64 {self.0.polls.load(SeqCst)}
     pub fn post_completion(&self) {if !self.closed() {self.completed();}}
     fn completed(&self) {
         self.0.completions.fetch_add(1,SeqCst);
@@ -286,6 +288,7 @@ fn run(poll:&mut impl FnMut()->Result<bool,String>,handle:&RetirementHandle,rece
                 Ok(active)=>active?,
                 Err(panic)=>{failure.get_or_insert(panic);return Err("device poll panicked".into());},
             };
+            handle.0.polls.fetch_add(1,SeqCst);
             for waiter in waiters {let _=waiter.send(());}
             let drained=closing.as_ref().is_some_and(|ready|!matches!(ready.try_recv(),Err(mpsc::TryRecvError::Empty)));
             Ok((active,drained))

@@ -246,9 +246,12 @@ pub(crate) struct StampRequests {
     flight: Option<(u64, ToolbarContext, PreviewKey, f32, Option<ContactId>)>,
     ready: Vec<(ToolbarContext, PreviewKey, Option<ContactId>, BrushStamp)>,
     failure: Option<String>,
+    pad_motion: Option<(ContactId, PreviewKey, u64, u8)>,
+    pad_dropped: bool,
+    moving: bool,
 }
 impl StampRequests {
-    pub(crate) fn invalidate(&mut self) { self.flight=None; self.ready.clear(); self.failure=None; }
+    pub(crate) fn invalidate(&mut self) { self.flight=None; self.ready.clear(); self.failure=None; self.pad_motion=None; self.pad_dropped=false; }
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum StampPurpose { Dab, Taper, Pad, Swatch(u32) }
@@ -717,6 +720,10 @@ impl<R: CanvasRenderer> UiSession<R> {
     }
 
     pub fn brush_pad_stamp(&mut self, known_request: Option<u64>) -> Result<Option<BrushStamp>, String> {
+        self.brush_pad_stamp_at(known_request, 0, 0)
+    }
+
+    pub fn brush_pad_stamp_at(&mut self, known_request: Option<u64>, now_ns: u64, period_ns: u64) -> Result<Option<BrushStamp>, String> {
         if self.state().brush_settings.is_none() { return Err("Brush Settings is closed".into()); }
         if !self.brush_editable() { return Ok(None); }
         let Some(pad) = self.brush_pad() else { return Ok(None) };
@@ -736,7 +743,16 @@ impl<R: CanvasRenderer> UiSession<R> {
                     out
                 }));
         }
-        self.stamp_for(context, key, known_request, self.state().brush.tool)
+        self.stamp_for_at(context, key, known_request, self.state().brush.tool, now_ns, period_ns)
+    }
+
+    pub fn brush_pad_rest_deadline(&self, period_ns: u64) -> Option<u64> {
+        let (gesture, _, last_ns, unchanged) = self.brush_stamps.pad_motion.as_ref()?;
+        (self.active_pad_gesture() == Some(*gesture)
+            && *unchanged < 2
+            && period_ns > 0
+            && self.brush_stamps.flight.is_some())
+        .then(|| last_ns.saturating_add(period_ns))
     }
 
     fn active_pad_gesture(&self) -> Option<ContactId> {
@@ -744,16 +760,49 @@ impl<R: CanvasRenderer> UiSession<R> {
             .or_else(|| self.controls.active_brush_curve.as_ref().map(|e| e.id))
     }
 
+    fn pad_moving(&mut self, active_gesture: Option<ContactId>, key: &PreviewKey, now_ns: u64, period_ns: u64) -> bool {
+        let Some(gesture) = active_gesture else {
+            self.brush_stamps.pad_motion = None;
+            self.brush_stamps.pad_dropped = false;
+            return false;
+        };
+        match &mut self.brush_stamps.pad_motion {
+            Some((g, last_key, last_ns, unchanged)) if *g == gesture && last_key == key => {
+                if *unchanged < 2 && (period_ns == 0 || now_ns.saturating_sub(*last_ns) >= period_ns) {
+                    *unchanged += 1;
+                    *last_ns = now_ns;
+                }
+                *unchanged < 2
+            }
+            slot => {
+                if slot.as_ref().is_some_and(|(g, _, _, _)| *g != gesture) { self.brush_stamps.pad_dropped = false; }
+                *slot = Some((gesture, key.clone(), now_ns, 0));
+                true
+            }
+        }
+    }
+
     pub(crate) fn stamp_for(&mut self, context: ToolbarContext, key: PreviewKey, known_request: Option<u64>, tool: Tool) -> Result<Option<BrushStamp>, String> {
+        self.stamp_for_at(context, key, known_request, tool, 0, 0)
+    }
+
+    fn stamp_for_at(&mut self, context: ToolbarContext, key: PreviewKey, known_request: Option<u64>, tool: Tool, now_ns: u64, period_ns: u64) -> Result<Option<BrushStamp>, String> {
         self.receive_brush_stamps();
         if let Some(failure) = self.brush_stamps.failure.take() { return Err(failure); }
         let strict_key = matches!(key.0, StampPurpose::Pad | StampPurpose::Swatch(_));
         let active_gesture = (key.0 == StampPurpose::Pad).then(|| self.active_pad_gesture()).flatten();
+        let pad_moving = key.0 == StampPurpose::Pad && self.pad_moving(active_gesture, &key, now_ns, period_ns);
+        if (key.0 == StampPurpose::Pad || self.brush_stamps.flight.is_none()) && self.brush_stamps.moving != pad_moving {
+            self.brush_stamps.moving = pad_moving;
+            self.renderer_mut().set_brush_stamp_moving(pad_moving);
+        }
         let slot = self.brush_stamps.ready.iter().position(|(_, ready, _, _)| ready.0 == key.0);
+        let keep_in_flight = pad_moving || self.brush_stamps.pad_dropped;
         let progress_ok = |owner: ToolbarContext, ready_key: &PreviewKey, ready_gesture: Option<ContactId>| {
             !strict_key
                 || *ready_key == key
-                || (active_gesture.is_some()
+                || (keep_in_flight
+                    && active_gesture.is_some()
                     && ready_gesture == active_gesture
                     && pad_compatible(owner, ready_key, context, &key))
         };
@@ -761,12 +810,16 @@ impl<R: CanvasRenderer> UiSession<R> {
             .and_then(|slot| self.brush_stamps.ready.get_mut(slot))
             .filter(|(owner, ready_key, ready_gesture, stamp)| !stamp.alpha.is_empty() && progress_ok(*owner, ready_key, *ready_gesture))
             .map(|(_, _, _, stamp)| { let alpha = std::mem::take(&mut stamp.alpha); BrushStamp { alpha, ..stamp.clone() } });
+        if key.0 == StampPurpose::Pad && delivered.is_some() { self.brush_stamps.pad_dropped = false; }
         let ready = slot.and_then(|slot| self.brush_stamps.ready.get(slot));
         let matches_key = ready.is_some_and(|(_, k, _, _)| *k == key);
         let current = ready.is_some_and(|(_, _, _, stamp)|
             matches_key &&
             (known_request == Some(stamp.request_id) || delivered.as_ref().is_some_and(|d| d.request_id == stamp.request_id)));
-        if self.brush_stamps.flight.as_ref().is_some_and(|(_, o, k, _, g)| k.0 == key.0 && !progress_ok(*o, k, *g)) {
+        if let Some((_, o, k, _, g)) = self.brush_stamps.flight.as_ref() && k.0 == key.0 && !progress_ok(*o, k, *g) {
+            if key.0 == StampPurpose::Pad && active_gesture.is_some() && !pad_moving && *g == active_gesture && pad_compatible(*o, k, context, &key) {
+                self.brush_stamps.pad_dropped = true;
+            }
             self.brush_stamps.flight = None;
             self.renderer_mut().cancel_brush_stamp();
         }

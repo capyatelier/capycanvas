@@ -1212,6 +1212,7 @@ enum Command {
     Thumbnail(u64, layer_render::ThumbnailTarget),
     BrushStamp(u64, layer_render::BrushStampRequest),
     CancelBrushStamp,
+    BrushStampMoving(bool),
     Analysis(layer_core::ArtworkQuery, mpsc::Sender<Result<layer_render_wgpu::effect_analysis::Job, String>>),
     AcceptAnalysis(layer_render_wgpu::effect_analysis::Candidate),
     RetainAnalyses(Vec<OccurrenceHandle>),
@@ -1241,7 +1242,7 @@ enum Command {
 impl Command {
     fn ready_after_frames(&self, pending: bool) -> bool { !pending || !matches!(self, Self::LaunchFrame(Some(_))) }
     fn is_derived(&self) -> bool {
-        matches!(self, Self::Thumbnail(..) | Self::QuickMaskThumbnail(_) | Self::BrushStamp(..) | Self::CancelBrushStamp | Self::EffectValidation(_) | Self::Navigator(_))
+        matches!(self, Self::Thumbnail(..) | Self::QuickMaskThumbnail(_) | Self::BrushStamp(..) | Self::CancelBrushStamp | Self::BrushStampMoving(_) | Self::EffectValidation(_) | Self::Navigator(_))
     }
     fn changes_the_picture(&self) -> bool { matches!(self, Self::Present(_) | Self::StampDisplay(_)) }
     fn waits_behind_a_held_frame(&self) -> bool {
@@ -2762,6 +2763,7 @@ impl CanvasRenderer for RenderWorker {
         self.brush_stamps.pop_front().map(|result|result.map_err(|_|BackendError("Brush preview failed")))
     }
     fn cancel_brush_stamp(&mut self) { let _ = self.send(Command::CancelBrushStamp); }
+    fn set_brush_stamp_moving(&mut self, moving: bool) { let _ = self.send(Command::BrushStampMoving(moving)); }
     fn request_effect_analysis(&mut self, query: layer_core::ArtworkQuery) -> Result<bool, Self::Error> {
         if self.analysis_job.is_some() || self.analysis_candidate.is_some() { return Ok(false); }
         let (sender, receiver) = mpsc::channel();
@@ -3886,6 +3888,7 @@ impl Worker {
                 }
                 Command::BrushStamp(id, request) => { pending_stamp=Some((id,request)); }
                 Command::CancelBrushStamp => { pending_stamp=None; stamp_flight=false; self.renderer.cancel_brush_stamp(); }
+                Command::BrushStampMoving(moving) => self.renderer.set_brush_stamp_moving(moving),
                 Command::Thumbnail(id, target) => {
                     if pending_thumbnails.is_empty() {
                         thumbnail_progress = true;
