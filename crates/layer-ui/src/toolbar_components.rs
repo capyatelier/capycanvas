@@ -482,6 +482,15 @@ impl UiState {
                 .any(|a| a.command == CommandId::ApplyTransform),
         }
     }
+    pub(crate) fn tool_choices_follow_commands(&mut self) {
+        let choices = self.tool_extra.iter_mut().filter_map(|option| match option { ToolOption::Choice { items, .. } => Some(items), _ => None });
+        for item in choices.flatten() {
+            let UiAction::Invoke { command } = item.action else { continue };
+            let Some(state) = self.commands.iter().find(|state| state.id == command) else { continue };
+            (item.enabled, item.selected) = (state.enabled, state.selected);
+            item.disabled_reason.clone_from(&state.disabled_reason);
+        }
+    }
     pub fn tool_options(&self) -> Vec<ToolOption> {
         use CommandId::*;
         let mut options = Vec::new();

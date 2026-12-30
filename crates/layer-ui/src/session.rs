@@ -10354,6 +10354,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             changed = true;
         }
         if changed {
+            self.state.tool_choices_follow_commands();
             self.state.layer_tools.footer = self.layer_footer();
             self.update_slot_drawer();
         }

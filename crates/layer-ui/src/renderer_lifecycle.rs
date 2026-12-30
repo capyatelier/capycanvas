@@ -1273,6 +1273,28 @@ mod tests {
     }
 
     #[test]
+    fn tool_choices_can_be_used_again_once_a_drawing_adopted_without_a_renderer_draws() {
+        for resume in ["replace the renderer", "cancel parking"] {
+            let active = UiSession::blank(Recorder::default(), [800, 600], Platform::Gtk).unwrap();
+            let mut parked = UiSession::blank(Recorder::default(), [800, 600], Platform::Gtk).unwrap();
+            parked.frame(0, 0).unwrap();
+            parked.park_document().unwrap();
+            parked.inherit_window_state(&active).unwrap();
+            let change = match resume {
+                "replace the renderer" => parked.replace_renderer(Recorder::default()).unwrap().1,
+                _ => parked.cancel_document_park().unwrap(),
+            };
+            assert_ne!(change.regions & crate::regions::COMMANDS, 0, "{resume}");
+            let taper = parked.state().tool_extra.iter().find_map(|option| match option {
+                crate::ToolOption::Choice { id: crate::tool_settings::TAPER, items, .. } => Some(items),
+                _ => None,
+            }).expect("the default brush tapers");
+            assert!(taper.iter().all(|item| item.enabled && item.disabled_reason.is_none()), "{resume}");
+            assert_eq!(taper.iter().filter(|item| item.selected).count(), 1, "{resume}");
+        }
+    }
+
+    #[test]
     fn retired_renderer_analysis_does_not_block_drawing_activation_or_replacement() {
         for failed in [false, true] {
             let mut active = UiSession::blank(Recorder::default(), [800, 600], Platform::Gtk).unwrap();

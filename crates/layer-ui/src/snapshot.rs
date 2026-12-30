@@ -753,7 +753,8 @@ impl UiSnapshot {
             || self.brush.toolbar_context != state.toolbar_context();
         let brush_dirty = has(regions::BRUSH | regions::COLOR_PREVIEW)
             || toolbar_context_changed
-            || self.brush.tool_actions != state.tool_actions;
+            || self.brush.tool_actions != state.tool_actions
+            || (has(regions::COMMANDS) && self.brush.tool_extra != state.tool_extra);
         let doc_dirty = has(regions::DOCUMENT) || self.filter_catalog_revision != state.filter_catalog_revision
             || (has(regions::HOST) && self.document.new_drawing != state.new_drawing)
             || (has(regions::COMMANDS) && self.document.layer_tools.footer != state.layer_tools.footer);
