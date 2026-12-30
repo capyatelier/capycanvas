@@ -308,6 +308,36 @@ fn material_run_end(jobs:&[Job],start:usize,unit_ends:&[usize])->usize {
     }
     jobs.len()
 }
+#[derive(Default)]
+struct DisjointReduceRun<'a> { output: Option<&'a wgpu::Texture>, rects: Vec<PixelRect> }
+impl<'a> DisjointReduceRun<'a> {
+    fn reset(&mut self) { self.output = None; self.rects.clear(); }
+    fn can_skip_barrier(&mut self, job: &'a Job) -> bool {
+        let Job::Reduce { output, sources, values, size, kernel, format } = job else { self.reset(); return false; };
+        let texture = output.texture();
+        let Some((written, rect)) = job.material_write() else { self.reset(); return false; };
+        let in_bounds = match kernel {
+            Reduction::Pages => values[2] == size[0] && values[3] == size[1]
+                && values[0].checked_add(size[0]).is_some_and(|x| x <= texture.width())
+                && values[1].checked_add(size[1]).is_some_and(|y| y <= texture.height()),
+            Reduction::Phased => {
+                let [lx, ly, hx, hy] = [values[14] & 0xffff, values[14] >> 16, values[15] & 0xffff, values[15] >> 16];
+                hx >= lx && hy >= ly && hx - lx == size[0] && hy - ly == size[1]
+                    && values[0].checked_add(hx).is_some_and(|x| x <= texture.width())
+                    && values[1].checked_add(hy).is_some_and(|y| y <= texture.height())
+            }
+        };
+        if !in_bounds || written != texture || rect.is_empty() || texture.format() != *format
+            || !matches!(*format, wgpu::TextureFormat::Rgba16Float | wgpu::TextureFormat::Rgba32Float)
+            || texture.mip_level_count() != 1 || texture.depth_or_array_layers() != 1
+            || sources.iter().any(|s| s.texture() == texture) { self.reset(); return false; }
+        let disjoint = self.output == Some(texture) && self.rects.iter().all(|prev| prev.intersect(rect).is_empty());
+        if !disjoint { self.output = Some(texture); self.rects.clear(); }
+        self.rects.push(rect);
+        disjoint
+    }
+}
+
 impl Job {
     fn material_write(&self)->Option<(&wgpu::Texture,PixelRect)> {
         fn full(texture:&wgpu::Texture)->Option<(&wgpu::Texture,PixelRect)> {Some((texture,PixelRect::full([texture.width(),texture.height()])))}
@@ -3136,7 +3166,11 @@ impl Scene {
                 let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
                     label: Some("placed material tiles"), timestamp_writes: None,
                 });
+                let mut disjoint_reduce = DisjointReduceRun::default();
                 for (j, job) in jobs.iter().enumerate().take(end).skip(i) {
+                    if !matches!(job, Job::Reduce { .. }) {
+                        disjoint_reduce.reset();
+                    }
                     match job {
                         Job::Placement(_) => {
                             let (plane, draw) = draws.next().unwrap();
@@ -3171,7 +3205,12 @@ impl Scene {
                             });
                             pass.set_bind_group(0, &self.reduction_binding, &[((base + j) * self.stride) as u32]);
                             pass.set_bind_group(1, &binding, &[]);
-                            pass.dispatch_workgroups(size[0].div_ceil(8), size[1].div_ceil(8), 1);
+                            let (gx, gy) = (size[0].div_ceil(8), size[1].div_ceil(8));
+                            if disjoint_reduce.can_skip_barrier(job) {
+                                unsafe { pass.dispatch_workgroups_disjoint_storage_writes(gx, gy, 1); }
+                            } else {
+                                pass.dispatch_workgroups(gx, gy, 1);
+                            }
                         }
                         Job::Compose { values, output, sources, format,.. } => {
                             let binding=self.region_bindings.get(&(sources.clone(),output.clone()),||scale::RegionRecords::inputs(r,sources.each_ref(),output));

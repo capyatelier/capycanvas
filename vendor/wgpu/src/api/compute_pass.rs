@@ -90,6 +90,18 @@ impl ComputePass<'_> {
         self.inner.dispatch_workgroups(x, y, z);
     }
 
+    /// Native-only dispatch that treats `STORAGE_WRITE_ONLY` writes to already-writable textures in
+    /// this pass as ordered during this dispatch's binding flush (no-op on WebGPU).
+    ///
+    /// # Safety
+    /// Every texel written through a `STORAGE_WRITE_ONLY` texture binding must be disjoint from
+    /// every texel written to the same underlying texture (including aliased views and compressed
+    /// blocks) by earlier unsynchronized dispatches in this pass, and this dispatch must not read
+    /// any texture with unsynchronized prior writes in this pass.
+    pub unsafe fn dispatch_workgroups_disjoint_storage_writes(&mut self, x: u32, y: u32, z: u32) {
+        self.inner.dispatch_workgroups_disjoint_storage_writes(x, y, z);
+    }
+
     /// Dispatches compute work operations, based on the contents of the `indirect_buffer`.
     ///
     /// The structure expected in `indirect_buffer` must conform to [`DispatchIndirectArgs`](crate::util::DispatchIndirectArgs).

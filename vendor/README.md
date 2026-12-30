@@ -525,6 +525,17 @@ consecutive write-only storage passes still emit barriers. Remove this patch
 when upstream `wgpu-core` elides empty pre-pass command buffers. Checked by
 `non_metal_empty_pre_pass_ordering_and_closed_fallback` in the command above.
 
+`wgpu-disjoint-storage-writes.patch` adds an unsafe native per-dispatch opt-in,
+`ComputePass::dispatch_workgroups_disjoint_storage_writes`, that temporarily
+adds `STORAGE_WRITE_ONLY` to the pass-local intermediate texture tracker's
+ordered-uses mask only while flushing that single dispatch's bindings.
+`skip_barrier`, parent/device masks, buffers, clears, explicit transitions and
+write-to-sample barriers for sources written in the same pass remain unchanged;
+WebGPU ignores the opt-in and dispatches ordinarily. Metal plain compute passes
+retain in-place encoding. Checked by
+`disjoint_storage_writes_skips_same_write_barrier_but_keeps_source_and_ordinary_barriers`
+in `vendor/wgpu-core/src/command/plain_pass_tests.rs`.
+
 `wgpu-deferred-command-encoders.patch` checks a command encoder's native encoder
 out of the device's allocator when `finish` encodes its commands, or when raw
 access first opens it, instead of when the encoder is created. Encoders recorded

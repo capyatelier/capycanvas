@@ -479,6 +479,7 @@ impl IntoTrace for ArcComputeCommand {
                 values_offset,
             },
             C::DispatchWorkgroups(groups) => C::DispatchWorkgroups(groups),
+            C::DispatchWorkgroupsDisjointStorageWrites(groups) => C::DispatchWorkgroupsDisjointStorageWrites(groups),
             C::DispatchWorkgroupsIndirect { buffer, offset } => C::DispatchWorkgroupsIndirect {
                 buffer: buffer.into_trace(),
                 offset,

@@ -1,0 +1,293 @@
+diff --git a/vendor/wgpu-core/src/command/compute.rs b/vendor/wgpu-core/src/command/compute.rs
+index 7ffa164fa6..936288cb8c 100644
+--- a/vendor/wgpu-core/src/command/compute.rs
++++ b/vendor/wgpu-core/src/command/compute.rs
+@@ -341,6 +341,7 @@ impl<'scope, 'snatch_guard, 'cmd_enc> State<'scope, 'snatch_guard, 'cmd_enc> {
+         &mut self,
+         indirect_buffer: Option<&Arc<Buffer>>,
+         track_indirect_buffer: bool,
++        disjoint_storage_writes: bool,
+     ) -> Result<(), ComputePassErrorInner> {
+         for bind_group in self.pass.binder.list_active() {
+             unsafe { self.pass.scope.merge_bind_group(&bind_group.used)? };
+@@ -361,10 +362,17 @@ impl<'scope, 'snatch_guard, 'cmd_enc> State<'scope, 'snatch_guard, 'cmd_enc> {
+         // dropping `UsageScope`s is significant (even with the pool), we
+         // add and then remove usage from a single usage scope.
+ 
++        let prev_mask = self.intermediate_trackers.textures.ordered_uses_mask();
++        if disjoint_storage_writes {
++            self.intermediate_trackers.textures.set_ordered_uses_mask(prev_mask | wgt::TextureUses::STORAGE_WRITE_ONLY);
++        }
+         for bind_group in self.pass.binder.list_active() {
+             self.intermediate_trackers
+                 .set_and_remove_from_usage_scope_sparse(&mut self.pass.scope, &bind_group.used);
+         }
++        if disjoint_storage_writes {
++            self.intermediate_trackers.textures.set_ordered_uses_mask(prev_mask);
++        }
+ 
+         if track_indirect_buffer {
+             self.intermediate_trackers
+@@ -679,6 +687,7 @@ pub(super) fn can_encode_plain_metal_compute_pass<R: super::ReferenceType>(
+                     | super::ComputeCommand::SetPipeline(_)
+                     | super::ComputeCommand::SetImmediate { .. }
+                     | super::ComputeCommand::DispatchWorkgroups(_)
++                    | super::ComputeCommand::DispatchWorkgroupsDisjointStorageWrites(_)
+             )
+         })
+ }
+@@ -885,7 +894,11 @@ pub(super) fn encode_compute_pass(
+             }
+             ArcComputeCommand::DispatchWorkgroups(groups) => {
+                 let scope = PassErrorScope::Dispatch { indirect: false };
+-                dispatch_workgroups(&mut state, groups).map_pass_err(scope)?;
++                dispatch_workgroups(&mut state, groups, false).map_pass_err(scope)?;
++            }
++            ArcComputeCommand::DispatchWorkgroupsDisjointStorageWrites(groups) => {
++                let scope = PassErrorScope::Dispatch { indirect: false };
++                dispatch_workgroups(&mut state, groups, true).map_pass_err(scope)?;
+             }
+             ArcComputeCommand::DispatchWorkgroupsIndirect { buffer, offset } => {
+                 let scope = PassErrorScope::Dispatch { indirect: true };
+@@ -1081,12 +1094,12 @@ fn set_pipeline(
+     )
+ }
+ 
+-fn dispatch_workgroups(state: &mut State, groups: [u32; 3]) -> Result<(), ComputePassErrorInner> {
++fn dispatch_workgroups(state: &mut State, groups: [u32; 3], disjoint_storage_writes: bool) -> Result<(), ComputePassErrorInner> {
+     api_log!("ComputePass::dispatch {groups:?}");
+ 
+     state.is_ready()?;
+ 
+-    state.flush_bindings(None, false)?;
++    state.flush_bindings(None, false, disjoint_storage_writes)?;
+ 
+     let groups_size_limit = state
+         .pass
+@@ -1282,7 +1295,7 @@ fn dispatch_workgroups_indirect(
+                 }]);
+         }
+ 
+-        state.flush_bindings(Some(&buffer), false)?;
++        state.flush_bindings(Some(&buffer), false, false)?;
+         unsafe {
+             state
+                 .pass
+@@ -1291,7 +1304,7 @@ fn dispatch_workgroups_indirect(
+                 .dispatch_workgroups_indirect(params.dst_buffer, 0);
+         }
+     } else {
+-        state.flush_bindings(Some(&buffer), true)?;
++        state.flush_bindings(Some(&buffer), true, false)?;
+ 
+         let buf_raw = buffer.try_raw(state.pass.base.snatch_guard)?;
+         unsafe {
+@@ -1481,6 +1494,14 @@ impl Global {
+         Ok(())
+     }
+ 
++    pub fn compute_pass_dispatch_workgroups_disjoint_storage_writes(
++        &self, pass: &mut ComputePass, groups_x: u32, groups_y: u32, groups_z: u32,
++    ) -> Result<(), PassStateError> {
++        let scope = PassErrorScope::Dispatch { indirect: false };
++        pass_base!(pass, scope).commands.push(ArcComputeCommand::DispatchWorkgroupsDisjointStorageWrites([groups_x, groups_y, groups_z]));
++        Ok(())
++    }
++
+     pub fn compute_pass_dispatch_workgroups_with_id(
+         &self,
+         pass_id: id::ComputePassEncoderId,
+diff --git a/vendor/wgpu-core/src/command/compute_command.rs b/vendor/wgpu-core/src/command/compute_command.rs
+index 8092746334..97302c1217 100644
+--- a/vendor/wgpu-core/src/command/compute_command.rs
++++ b/vendor/wgpu-core/src/command/compute_command.rs
+@@ -38,6 +38,8 @@ pub enum ComputeCommand<R: ReferenceType> {
+ 
+     DispatchWorkgroups([u32; 3]),
+ 
++    DispatchWorkgroupsDisjointStorageWrites([u32; 3]),
++
+     DispatchWorkgroupsIndirect {
+         buffer: R::Buffer,
+         offset: wgt::BufferAddress,
+diff --git a/vendor/wgpu-core/src/command/plain_pass_tests.rs b/vendor/wgpu-core/src/command/plain_pass_tests.rs
+index 5bc0f957b0..ac49ee9e5e 100644
+--- a/vendor/wgpu-core/src/command/plain_pass_tests.rs
++++ b/vendor/wgpu-core/src/command/plain_pass_tests.rs
+@@ -681,3 +681,83 @@ fn retained_unfinished_encoders_check_out_no_native_encoder_until_they_are_finis
+     assert!(orphan.finish(&wgt::CommandBufferDescriptor { label: None }).1.is_some(), "an encoder finished after its queue was dropped");
+     assert_eq!(dev.command_allocator.acquisitions_and_leases()[0], acquired, "an encoder without a queue checked out a native encoder");
+ }
++
++#[test]
++fn disjoint_storage_writes_skips_same_write_barrier_but_keeps_source_and_ordinary_barriers() {
++    assert!(crate::command::compute::can_encode_plain_metal_compute_pass::<IdReferences>(
++        wgt::Backend::Metal, EncodingApi::Wgpu, true, false, false, 0, false,
++        &[ComputeCommand::DispatchWorkgroupsDisjointStorageWrites([1, 1, 1])],
++    ));
++    for backend in [wgt::Backend::Vulkan, wgt::Backend::Dx12] {
++        let (dev, _q, relay) = test_device(backend, wgt::Features::empty());
++        let (_ot, ov) = tex(&dev, wgt::TextureUsages::STORAGE_BINDING, 1);
++        let (_mt, mv) = tex(&dev, wgt::TextureUsages::STORAGE_BINDING | wgt::TextureUsages::TEXTURE_BINDING, 1);
++        let (wp, wbg) = img_compute_pipe(&dev, true, &ov);
++        let (mwp, mwbg) = img_compute_pipe(&dev, true, &mv);
++        let rw_pipe = {
++            let mut m = naga::Module::default();
++            let s_ty = m.types.insert(naga::Type { name: None, inner: naga::TypeInner::Image { dim: naga::ImageDimension::D2, arrayed: false, class: naga::ImageClass::Sampled { kind: naga::ScalarKind::Float, multi: false } } }, naga::Span::UNDEFINED);
++            let w_ty = m.types.insert(naga::Type { name: None, inner: naga::TypeInner::Image { dim: naga::ImageDimension::D2, arrayed: false, class: naga::ImageClass::Storage { format: naga::StorageFormat::Rgba8Unorm, access: naga::StorageAccess::STORE } } }, naga::Span::UNDEFINED);
++            let s_var = m.global_variables.append(naga::GlobalVariable { name: Some("s".into()), space: naga::AddressSpace::Handle, binding: Some(naga::ResourceBinding { group: 0, binding: 0 }), ty: s_ty, init: None, memory_decorations: naga::MemoryDecorations::empty() }, naga::Span::UNDEFINED);
++            let w_var = m.global_variables.append(naga::GlobalVariable { name: Some("w".into()), space: naga::AddressSpace::Handle, binding: Some(naga::ResourceBinding { group: 0, binding: 1 }), ty: w_ty, init: None, memory_decorations: naga::MemoryDecorations::empty() }, naga::Span::UNDEFINED);
++            let mut f = naga::Function::default();
++            let es = f.expressions.append(naga::Expression::GlobalVariable(s_var), naga::Span::UNDEFINED);
++            let ew = f.expressions.append(naga::Expression::GlobalVariable(w_var), naga::Span::UNDEFINED);
++            let qs = f.expressions.append(naga::Expression::ImageQuery { image: es, query: naga::ImageQuery::Size { level: None } }, naga::Span::UNDEFINED);
++            let qw = f.expressions.append(naga::Expression::ImageQuery { image: ew, query: naga::ImageQuery::Size { level: None } }, naga::Span::UNDEFINED);
++            f.body.push(naga::Statement::Emit(naga::Range::new_from_bounds(qs, qw)), naga::Span::UNDEFINED);
++            m.entry_points.push(naga::EntryPoint { name: "main".into(), stage: naga::ShaderStage::Compute, early_depth_test: None, workgroup_size: [1, 1, 1], workgroup_size_overrides: None, function: f, mesh_info: None, task_payload: None, incoming_ray_payload: None });
++            let (bgl, e1) = dev.create_bind_group_layout(&BindGroupLayoutDescriptor { label: None, entries: Cow::Borrowed(&[
++                wgt::BindGroupLayoutEntry { binding: 0, visibility: wgt::ShaderStages::COMPUTE, ty: wgt::BindingType::Texture { sample_type: wgt::TextureSampleType::Float { filterable: true }, view_dimension: wgt::TextureViewDimension::D2, multisampled: false }, count: None },
++                wgt::BindGroupLayoutEntry { binding: 1, visibility: wgt::ShaderStages::COMPUTE, ty: wgt::BindingType::StorageTexture { access: wgt::StorageTextureAccess::WriteOnly, format: wgt::TextureFormat::Rgba8Unorm, view_dimension: wgt::TextureViewDimension::D2 }, count: None },
++            ]) });
++            assert!(e1.is_none(), "{e1:?}");
++            let (pl, e2) = dev.create_pipeline_layout(&PipelineLayoutDescriptor { label: None, bind_group_layouts: Cow::Borrowed(&[Some(bgl.clone())]), immediate_size: 0 });
++            assert!(e2.is_none(), "{e2:?}");
++            let sm = dev.create_shader_module(&ShaderModuleDescriptor { label: None, runtime_checks: Default::default() }, ShaderModuleSource::Naga(Cow::Owned(m))).unwrap();
++            let (p, err) = dev.create_compute_pipeline(ComputePipelineDescriptor { label: None, layout: Some(pl), stage: ProgrammableStageDescriptor { module: sm, entry_point: Some(Cow::Borrowed("main")), constants: Default::default(), zero_initialize_workgroup_memory: false }, cache: None });
++            assert!(err.is_none(), "{err:?}");
++            let bg = dev.create_bind_group(ResolvedBindGroupDescriptor { label: None, layout: bgl, entries: Cow::Owned(vec![
++                BindGroupEntry { binding: 0, resource: ResolvedBindingResource::TextureView(mv.clone()) },
++                BindGroupEntry { binding: 1, resource: ResolvedBindingResource::TextureView(ov.clone()) },
++            ]) }).unwrap();
++            (p, bg)
++        };
++
++        let mut cmds = vec![
++            ArcComputeCommand::SetPipeline(wp.clone()),
++            ArcComputeCommand::SetBindGroup { index: 0, num_dynamic_offsets: 0, bind_group: Some(wbg.clone()) },
++            ArcComputeCommand::DispatchWorkgroups([1, 1, 1]),
++        ];
++        cmds.extend(std::iter::repeat_n(ArcComputeCommand::DispatchWorkgroupsDisjointStorageWrites([1, 1, 1]), 15));
++        let recorded = cbs(&encode_recorded(&dev, &relay, "disjoint16", vec![cpass("d16", cmds)]));
++        let pass_events = &recorded.iter().find(|c| c.1.contains(&Event::Compute(Some("d16".into())))).unwrap().1;
++        assert!(!pass_events.iter().any(|e| matches!(e, Event::TexBarriers(_))), "{backend:?}: disjoint writes emitted intra-pass barriers: {pass_events:?}");
++
++        let ord = cbs(&encode_recorded(&dev, &relay, "ord", vec![cpass("ord", vec![
++            ArcComputeCommand::SetPipeline(wp.clone()),
++            ArcComputeCommand::SetBindGroup { index: 0, num_dynamic_offsets: 0, bind_group: Some(wbg.clone()) },
++            ArcComputeCommand::DispatchWorkgroups([1, 1, 1]),
++            ArcComputeCommand::DispatchWorkgroupsDisjointStorageWrites([1, 1, 1]),
++            ArcComputeCommand::DispatchWorkgroups([1, 1, 1]),
++        ])]));
++        let ord_barriers: Vec<_> = ord.iter().find(|c| c.1.contains(&Event::Compute(Some("ord".into())))).unwrap().1
++            .iter().filter_map(|e| match e { Event::TexBarriers(ts) => Some(ts.clone()), _ => None }).collect();
++        assert_eq!(ord_barriers, vec![vec![(wgt::TextureUses::STORAGE_WRITE_ONLY, wgt::TextureUses::STORAGE_WRITE_ONLY)]], "{backend:?}: {ord_barriers:?}");
++
++        let src_bar = cbs(&encode_recorded(&dev, &relay, "src", vec![cpass("src", vec![
++            ArcComputeCommand::SetPipeline(mwp),
++            ArcComputeCommand::SetBindGroup { index: 0, num_dynamic_offsets: 0, bind_group: Some(mwbg) },
++            ArcComputeCommand::DispatchWorkgroups([1, 1, 1]),
++            ArcComputeCommand::SetPipeline(wp),
++            ArcComputeCommand::SetBindGroup { index: 0, num_dynamic_offsets: 0, bind_group: Some(wbg) },
++            ArcComputeCommand::DispatchWorkgroups([1, 1, 1]),
++            ArcComputeCommand::SetPipeline(rw_pipe.0),
++            ArcComputeCommand::SetBindGroup { index: 0, num_dynamic_offsets: 0, bind_group: Some(rw_pipe.1) },
++            ArcComputeCommand::DispatchWorkgroupsDisjointStorageWrites([1, 1, 1]),
++        ])]));
++        let src_barriers: Vec<_> = src_bar.iter().find(|c| c.1.contains(&Event::Compute(Some("src".into())))).unwrap().1
++            .iter().filter_map(|e| match e { Event::TexBarriers(ts) => Some(ts.clone()), _ => None }).collect();
++        assert_eq!(src_barriers, vec![vec![(wgt::TextureUses::STORAGE_WRITE_ONLY, wgt::TextureUses::RESOURCE)]], "{backend:?}: {src_barriers:?}");
++    }
++}
+diff --git a/vendor/wgpu-core/src/device/trace/record.rs b/vendor/wgpu-core/src/device/trace/record.rs
+index 553e41a654..3295d5edbc 100644
+--- a/vendor/wgpu-core/src/device/trace/record.rs
++++ b/vendor/wgpu-core/src/device/trace/record.rs
+@@ -479,6 +479,7 @@ impl IntoTrace for ArcComputeCommand {
+                 values_offset,
+             },
+             C::DispatchWorkgroups(groups) => C::DispatchWorkgroups(groups),
++            C::DispatchWorkgroupsDisjointStorageWrites(groups) => C::DispatchWorkgroupsDisjointStorageWrites(groups),
+             C::DispatchWorkgroupsIndirect { buffer, offset } => C::DispatchWorkgroupsIndirect {
+                 buffer: buffer.into_trace(),
+                 offset,
+diff --git a/vendor/wgpu-core/src/track/texture.rs b/vendor/wgpu-core/src/track/texture.rs
+index 50e0378180..915c7441a5 100644
+--- a/vendor/wgpu-core/src/track/texture.rs
++++ b/vendor/wgpu-core/src/track/texture.rs
+@@ -445,6 +445,9 @@ impl TextureTracker {
+         }
+     }
+ 
++    pub(crate) fn ordered_uses_mask(&self) -> TextureUses { self.ordered_uses_mask }
++    pub(crate) fn set_ordered_uses_mask(&mut self, mask: TextureUses) { self.ordered_uses_mask = mask; }
++
+     fn tracker_assert_in_bounds(&self, index: usize) {
+         self.metadata.tracker_assert_in_bounds(index);
+         self.start_set.tracker_assert_in_bounds(index);
+diff --git a/vendor/wgpu/src/api/compute_pass.rs b/vendor/wgpu/src/api/compute_pass.rs
+index c21c4e271c..3034c5717f 100644
+--- a/vendor/wgpu/src/api/compute_pass.rs
++++ b/vendor/wgpu/src/api/compute_pass.rs
+@@ -90,6 +90,18 @@ impl ComputePass<'_> {
+         self.inner.dispatch_workgroups(x, y, z);
+     }
+ 
++    /// Native-only dispatch that treats `STORAGE_WRITE_ONLY` writes to already-writable textures in
++    /// this pass as ordered during this dispatch's binding flush (no-op on WebGPU).
++    ///
++    /// # Safety
++    /// Every texel written through a `STORAGE_WRITE_ONLY` texture binding must be disjoint from
++    /// every texel written to the same underlying texture (including aliased views and compressed
++    /// blocks) by earlier unsynchronized dispatches in this pass, and this dispatch must not read
++    /// any texture with unsynchronized prior writes in this pass.
++    pub unsafe fn dispatch_workgroups_disjoint_storage_writes(&mut self, x: u32, y: u32, z: u32) {
++        self.inner.dispatch_workgroups_disjoint_storage_writes(x, y, z);
++    }
++
+     /// Dispatches compute work operations, based on the contents of the `indirect_buffer`.
+     ///
+     /// The structure expected in `indirect_buffer` must conform to [`DispatchIndirectArgs`](crate::util::DispatchIndirectArgs).
+diff --git a/vendor/wgpu/src/backend/webgpu.rs b/vendor/wgpu/src/backend/webgpu.rs
+index 96d1e65d41..559c725c8a 100644
+--- a/vendor/wgpu/src/backend/webgpu.rs
++++ b/vendor/wgpu/src/backend/webgpu.rs
+@@ -3605,6 +3605,10 @@ impl dispatch::ComputePassInterface for WebComputePassEncoder {
+             .dispatch_workgroups_with_workgroup_count_y_and_workgroup_count_z(x, y, z);
+     }
+ 
++    fn dispatch_workgroups_disjoint_storage_writes(&mut self, x: u32, y: u32, z: u32) {
++        self.inner.dispatch_workgroups_with_workgroup_count_y_and_workgroup_count_z(x, y, z);
++    }
++
+     fn dispatch_workgroups_indirect(
+         &mut self,
+         indirect_buffer: &dispatch::DispatchBuffer,
+diff --git a/vendor/wgpu/src/backend/wgpu_core.rs b/vendor/wgpu/src/backend/wgpu_core.rs
+index bd171dea65..35857d36f1 100644
+--- a/vendor/wgpu/src/backend/wgpu_core.rs
++++ b/vendor/wgpu/src/backend/wgpu_core.rs
+@@ -3147,6 +3147,12 @@ impl dispatch::ComputePassInterface for CoreComputePass {
+         }
+     }
+ 
++    fn dispatch_workgroups_disjoint_storage_writes(&mut self, x: u32, y: u32, z: u32) {
++        if let Err(cause) = self.context.0.compute_pass_dispatch_workgroups_disjoint_storage_writes(&mut self.pass, x, y, z) {
++            self.context.handle_error(&self.error_sink, cause, self.pass.label(), "ComputePass::dispatch_workgroups_disjoint_storage_writes");
++        }
++    }
++
+     fn dispatch_workgroups_indirect(
+         &mut self,
+         indirect_buffer: &dispatch::DispatchBuffer,
+diff --git a/vendor/wgpu/src/dispatch.rs b/vendor/wgpu/src/dispatch.rs
+index c16675ce11..85c35bcd68 100644
+--- a/vendor/wgpu/src/dispatch.rs
++++ b/vendor/wgpu/src/dispatch.rs
+@@ -408,6 +408,7 @@ pub trait ComputePassInterface: CommonTraits + Drop {
+     fn end_pipeline_statistics_query(&mut self);
+ 
+     fn dispatch_workgroups(&mut self, x: u32, y: u32, z: u32);
++    fn dispatch_workgroups_disjoint_storage_writes(&mut self, x: u32, y: u32, z: u32);
+     fn dispatch_workgroups_indirect(
+         &mut self,
+         indirect_buffer: &DispatchBuffer,

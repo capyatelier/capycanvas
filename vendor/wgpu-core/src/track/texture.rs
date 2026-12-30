@@ -445,6 +445,9 @@ impl TextureTracker {
         }
     }
 
+    pub(crate) fn ordered_uses_mask(&self) -> TextureUses { self.ordered_uses_mask }
+    pub(crate) fn set_ordered_uses_mask(&mut self, mask: TextureUses) { self.ordered_uses_mask = mask; }
+
     fn tracker_assert_in_bounds(&self, index: usize) {
         self.metadata.tracker_assert_in_bounds(index);
         self.start_set.tracker_assert_in_bounds(index);

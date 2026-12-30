@@ -38,6 +38,8 @@ pub enum ComputeCommand<R: ReferenceType> {
 
     DispatchWorkgroups([u32; 3]),
 
+    DispatchWorkgroupsDisjointStorageWrites([u32; 3]),
+
     DispatchWorkgroupsIndirect {
         buffer: R::Buffer,
         offset: wgt::BufferAddress,

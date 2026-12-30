@@ -341,6 +341,7 @@ impl<'scope, 'snatch_guard, 'cmd_enc> State<'scope, 'snatch_guard, 'cmd_enc> {
         &mut self,
         indirect_buffer: Option<&Arc<Buffer>>,
         track_indirect_buffer: bool,
+        disjoint_storage_writes: bool,
     ) -> Result<(), ComputePassErrorInner> {
         for bind_group in self.pass.binder.list_active() {
             unsafe { self.pass.scope.merge_bind_group(&bind_group.used)? };
@@ -361,9 +362,16 @@ impl<'scope, 'snatch_guard, 'cmd_enc> State<'scope, 'snatch_guard, 'cmd_enc> {
         // dropping `UsageScope`s is significant (even with the pool), we
         // add and then remove usage from a single usage scope.
 
+        let prev_mask = self.intermediate_trackers.textures.ordered_uses_mask();
+        if disjoint_storage_writes {
+            self.intermediate_trackers.textures.set_ordered_uses_mask(prev_mask | wgt::TextureUses::STORAGE_WRITE_ONLY);
+        }
         for bind_group in self.pass.binder.list_active() {
             self.intermediate_trackers
                 .set_and_remove_from_usage_scope_sparse(&mut self.pass.scope, &bind_group.used);
+        }
+        if disjoint_storage_writes {
+            self.intermediate_trackers.textures.set_ordered_uses_mask(prev_mask);
         }
 
         if track_indirect_buffer {
@@ -679,6 +687,7 @@ pub(super) fn can_encode_plain_metal_compute_pass<R: super::ReferenceType>(
                     | super::ComputeCommand::SetPipeline(_)
                     | super::ComputeCommand::SetImmediate { .. }
                     | super::ComputeCommand::DispatchWorkgroups(_)
+                    | super::ComputeCommand::DispatchWorkgroupsDisjointStorageWrites(_)
             )
         })
 }
@@ -885,7 +894,11 @@ pub(super) fn encode_compute_pass(
             }
             ArcComputeCommand::DispatchWorkgroups(groups) => {
                 let scope = PassErrorScope::Dispatch { indirect: false };
-                dispatch_workgroups(&mut state, groups).map_pass_err(scope)?;
+                dispatch_workgroups(&mut state, groups, false).map_pass_err(scope)?;
+            }
+            ArcComputeCommand::DispatchWorkgroupsDisjointStorageWrites(groups) => {
+                let scope = PassErrorScope::Dispatch { indirect: false };
+                dispatch_workgroups(&mut state, groups, true).map_pass_err(scope)?;
             }
             ArcComputeCommand::DispatchWorkgroupsIndirect { buffer, offset } => {
                 let scope = PassErrorScope::Dispatch { indirect: true };
@@ -1081,12 +1094,12 @@ fn set_pipeline(
     )
 }
 
-fn dispatch_workgroups(state: &mut State, groups: [u32; 3]) -> Result<(), ComputePassErrorInner> {
+fn dispatch_workgroups(state: &mut State, groups: [u32; 3], disjoint_storage_writes: bool) -> Result<(), ComputePassErrorInner> {
     api_log!("ComputePass::dispatch {groups:?}");
 
     state.is_ready()?;
 
-    state.flush_bindings(None, false)?;
+    state.flush_bindings(None, false, disjoint_storage_writes)?;
 
     let groups_size_limit = state
         .pass
@@ -1282,7 +1295,7 @@ fn dispatch_workgroups_indirect(
                 }]);
         }
 
-        state.flush_bindings(Some(&buffer), false)?;
+        state.flush_bindings(Some(&buffer), false, false)?;
         unsafe {
             state
                 .pass
@@ -1291,7 +1304,7 @@ fn dispatch_workgroups_indirect(
                 .dispatch_workgroups_indirect(params.dst_buffer, 0);
         }
     } else {
-        state.flush_bindings(Some(&buffer), true)?;
+        state.flush_bindings(Some(&buffer), true, false)?;
 
         let buf_raw = buffer.try_raw(state.pass.base.snatch_guard)?;
         unsafe {
@@ -1478,6 +1491,14 @@ impl Global {
                 groups_x, groups_y, groups_z,
             ]));
 
+        Ok(())
+    }
+
+    pub fn compute_pass_dispatch_workgroups_disjoint_storage_writes(
+        &self, pass: &mut ComputePass, groups_x: u32, groups_y: u32, groups_z: u32,
+    ) -> Result<(), PassStateError> {
+        let scope = PassErrorScope::Dispatch { indirect: false };
+        pass_base!(pass, scope).commands.push(ArcComputeCommand::DispatchWorkgroupsDisjointStorageWrites([groups_x, groups_y, groups_z]));
         Ok(())
     }
 

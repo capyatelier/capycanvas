@@ -3662,6 +3662,10 @@ impl dispatch::ComputePassInterface for WebComputePassEncoder {
             .dispatch_workgroups_with_workgroup_count_y_and_workgroup_count_z(x, y, z);
     }
 
+    fn dispatch_workgroups_disjoint_storage_writes(&mut self, x: u32, y: u32, z: u32) {
+        self.inner.dispatch_workgroups_with_workgroup_count_y_and_workgroup_count_z(x, y, z);
+    }
+
     fn dispatch_workgroups_indirect(
         &mut self,
         indirect_buffer: &dispatch::DispatchBuffer,

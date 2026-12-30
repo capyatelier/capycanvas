@@ -408,6 +408,7 @@ pub trait ComputePassInterface: CommonTraits + Drop {
     fn end_pipeline_statistics_query(&mut self);
 
     fn dispatch_workgroups(&mut self, x: u32, y: u32, z: u32);
+    fn dispatch_workgroups_disjoint_storage_writes(&mut self, x: u32, y: u32, z: u32);
     fn dispatch_workgroups_indirect(
         &mut self,
         indirect_buffer: &DispatchBuffer,

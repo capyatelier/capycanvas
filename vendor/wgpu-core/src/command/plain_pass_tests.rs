@@ -681,3 +681,83 @@ fn retained_unfinished_encoders_check_out_no_native_encoder_until_they_are_finis
     assert!(orphan.finish(&wgt::CommandBufferDescriptor { label: None }).1.is_some(), "an encoder finished after its queue was dropped");
     assert_eq!(dev.command_allocator.acquisitions_and_leases()[0], acquired, "an encoder without a queue checked out a native encoder");
 }
+
+#[test]
+fn disjoint_storage_writes_skips_same_write_barrier_but_keeps_source_and_ordinary_barriers() {
+    assert!(crate::command::compute::can_encode_plain_metal_compute_pass::<IdReferences>(
+        wgt::Backend::Metal, EncodingApi::Wgpu, true, false, false, 0, false,
+        &[ComputeCommand::DispatchWorkgroupsDisjointStorageWrites([1, 1, 1])],
+    ));
+    for backend in [wgt::Backend::Vulkan, wgt::Backend::Dx12] {
+        let (dev, _q, relay) = test_device(backend, wgt::Features::empty());
+        let (_ot, ov) = tex(&dev, wgt::TextureUsages::STORAGE_BINDING, 1);
+        let (_mt, mv) = tex(&dev, wgt::TextureUsages::STORAGE_BINDING | wgt::TextureUsages::TEXTURE_BINDING, 1);
+        let (wp, wbg) = img_compute_pipe(&dev, true, &ov);
+        let (mwp, mwbg) = img_compute_pipe(&dev, true, &mv);
+        let rw_pipe = {
+            let mut m = naga::Module::default();
+            let s_ty = m.types.insert(naga::Type { name: None, inner: naga::TypeInner::Image { dim: naga::ImageDimension::D2, arrayed: false, class: naga::ImageClass::Sampled { kind: naga::ScalarKind::Float, multi: false } } }, naga::Span::UNDEFINED);
+            let w_ty = m.types.insert(naga::Type { name: None, inner: naga::TypeInner::Image { dim: naga::ImageDimension::D2, arrayed: false, class: naga::ImageClass::Storage { format: naga::StorageFormat::Rgba8Unorm, access: naga::StorageAccess::STORE } } }, naga::Span::UNDEFINED);
+            let s_var = m.global_variables.append(naga::GlobalVariable { name: Some("s".into()), space: naga::AddressSpace::Handle, binding: Some(naga::ResourceBinding { group: 0, binding: 0 }), ty: s_ty, init: None, memory_decorations: naga::MemoryDecorations::empty() }, naga::Span::UNDEFINED);
+            let w_var = m.global_variables.append(naga::GlobalVariable { name: Some("w".into()), space: naga::AddressSpace::Handle, binding: Some(naga::ResourceBinding { group: 0, binding: 1 }), ty: w_ty, init: None, memory_decorations: naga::MemoryDecorations::empty() }, naga::Span::UNDEFINED);
+            let mut f = naga::Function::default();
+            let es = f.expressions.append(naga::Expression::GlobalVariable(s_var), naga::Span::UNDEFINED);
+            let ew = f.expressions.append(naga::Expression::GlobalVariable(w_var), naga::Span::UNDEFINED);
+            let qs = f.expressions.append(naga::Expression::ImageQuery { image: es, query: naga::ImageQuery::Size { level: None } }, naga::Span::UNDEFINED);
+            let qw = f.expressions.append(naga::Expression::ImageQuery { image: ew, query: naga::ImageQuery::Size { level: None } }, naga::Span::UNDEFINED);
+            f.body.push(naga::Statement::Emit(naga::Range::new_from_bounds(qs, qw)), naga::Span::UNDEFINED);
+            m.entry_points.push(naga::EntryPoint { name: "main".into(), stage: naga::ShaderStage::Compute, early_depth_test: None, workgroup_size: [1, 1, 1], workgroup_size_overrides: None, function: f, mesh_info: None, task_payload: None, incoming_ray_payload: None });
+            let (bgl, e1) = dev.create_bind_group_layout(&BindGroupLayoutDescriptor { label: None, entries: Cow::Borrowed(&[
+                wgt::BindGroupLayoutEntry { binding: 0, visibility: wgt::ShaderStages::COMPUTE, ty: wgt::BindingType::Texture { sample_type: wgt::TextureSampleType::Float { filterable: true }, view_dimension: wgt::TextureViewDimension::D2, multisampled: false }, count: None },
+                wgt::BindGroupLayoutEntry { binding: 1, visibility: wgt::ShaderStages::COMPUTE, ty: wgt::BindingType::StorageTexture { access: wgt::StorageTextureAccess::WriteOnly, format: wgt::TextureFormat::Rgba8Unorm, view_dimension: wgt::TextureViewDimension::D2 }, count: None },
+            ]) });
+            assert!(e1.is_none(), "{e1:?}");
+            let (pl, e2) = dev.create_pipeline_layout(&PipelineLayoutDescriptor { label: None, bind_group_layouts: Cow::Borrowed(&[Some(bgl.clone())]), immediate_size: 0 });
+            assert!(e2.is_none(), "{e2:?}");
+            let sm = dev.create_shader_module(&ShaderModuleDescriptor { label: None, runtime_checks: Default::default() }, ShaderModuleSource::Naga(Cow::Owned(m))).unwrap();
+            let (p, err) = dev.create_compute_pipeline(ComputePipelineDescriptor { label: None, layout: Some(pl), stage: ProgrammableStageDescriptor { module: sm, entry_point: Some(Cow::Borrowed("main")), constants: Default::default(), zero_initialize_workgroup_memory: false }, cache: None });
+            assert!(err.is_none(), "{err:?}");
+            let bg = dev.create_bind_group(ResolvedBindGroupDescriptor { label: None, layout: bgl, entries: Cow::Owned(vec![
+                BindGroupEntry { binding: 0, resource: ResolvedBindingResource::TextureView(mv.clone()) },
+                BindGroupEntry { binding: 1, resource: ResolvedBindingResource::TextureView(ov.clone()) },
+            ]) }).unwrap();
+            (p, bg)
+        };
+
+        let mut cmds = vec![
+            ArcComputeCommand::SetPipeline(wp.clone()),
+            ArcComputeCommand::SetBindGroup { index: 0, num_dynamic_offsets: 0, bind_group: Some(wbg.clone()) },
+            ArcComputeCommand::DispatchWorkgroups([1, 1, 1]),
+        ];
+        cmds.extend(std::iter::repeat_n(ArcComputeCommand::DispatchWorkgroupsDisjointStorageWrites([1, 1, 1]), 15));
+        let recorded = cbs(&encode_recorded(&dev, &relay, "disjoint16", vec![cpass("d16", cmds)]));
+        let pass_events = &recorded.iter().find(|c| c.1.contains(&Event::Compute(Some("d16".into())))).unwrap().1;
+        assert!(!pass_events.iter().any(|e| matches!(e, Event::TexBarriers(_))), "{backend:?}: disjoint writes emitted intra-pass barriers: {pass_events:?}");
+
+        let ord = cbs(&encode_recorded(&dev, &relay, "ord", vec![cpass("ord", vec![
+            ArcComputeCommand::SetPipeline(wp.clone()),
+            ArcComputeCommand::SetBindGroup { index: 0, num_dynamic_offsets: 0, bind_group: Some(wbg.clone()) },
+            ArcComputeCommand::DispatchWorkgroups([1, 1, 1]),
+            ArcComputeCommand::DispatchWorkgroupsDisjointStorageWrites([1, 1, 1]),
+            ArcComputeCommand::DispatchWorkgroups([1, 1, 1]),
+        ])]));
+        let ord_barriers: Vec<_> = ord.iter().find(|c| c.1.contains(&Event::Compute(Some("ord".into())))).unwrap().1
+            .iter().filter_map(|e| match e { Event::TexBarriers(ts) => Some(ts.clone()), _ => None }).collect();
+        assert_eq!(ord_barriers, vec![vec![(wgt::TextureUses::STORAGE_WRITE_ONLY, wgt::TextureUses::STORAGE_WRITE_ONLY)]], "{backend:?}: {ord_barriers:?}");
+
+        let src_bar = cbs(&encode_recorded(&dev, &relay, "src", vec![cpass("src", vec![
+            ArcComputeCommand::SetPipeline(mwp),
+            ArcComputeCommand::SetBindGroup { index: 0, num_dynamic_offsets: 0, bind_group: Some(mwbg) },
+            ArcComputeCommand::DispatchWorkgroups([1, 1, 1]),
+            ArcComputeCommand::SetPipeline(wp),
+            ArcComputeCommand::SetBindGroup { index: 0, num_dynamic_offsets: 0, bind_group: Some(wbg) },
+            ArcComputeCommand::DispatchWorkgroups([1, 1, 1]),
+            ArcComputeCommand::SetPipeline(rw_pipe.0),
+            ArcComputeCommand::SetBindGroup { index: 0, num_dynamic_offsets: 0, bind_group: Some(rw_pipe.1) },
+            ArcComputeCommand::DispatchWorkgroupsDisjointStorageWrites([1, 1, 1]),
+        ])]));
+        let src_barriers: Vec<_> = src_bar.iter().find(|c| c.1.contains(&Event::Compute(Some("src".into())))).unwrap().1
+            .iter().filter_map(|e| match e { Event::TexBarriers(ts) => Some(ts.clone()), _ => None }).collect();
+        assert_eq!(src_barriers, vec![vec![(wgt::TextureUses::STORAGE_WRITE_ONLY, wgt::TextureUses::RESOURCE)]], "{backend:?}: {src_barriers:?}");
+    }
+}

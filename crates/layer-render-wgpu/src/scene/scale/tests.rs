@@ -3975,3 +3975,123 @@ fn a_tight_display_limit_after_pen_up_finishes_every_view_cell() {
     assert!(r.outstanding_terms().is_empty(), "terms={:?}", r.outstanding_terms());
     assert!(cache.staged.is_empty(), "staged={}", cache.staged.len());
 }
+
+#[test]
+fn disjoint_reduction_dispatches_preserve_overlap_order_and_skip_barriers_on_separate_pages() {
+    let mut r = WgpuRasterizer::new_native_headless(layer_core::color::DocumentColor { space: layer_core::color::RgbSpace::Srgb, depth: SampleDepth::F32 }).unwrap();
+    let scale = &r.scene_pipelines.scale;
+    pollster::block_on(r.compilation.prepare_all([
+        &scale.full.reduce, &scale.full.reduce_phased, &scale.half.reduce, &scale.half.reduce_phased,
+    ])).unwrap();
+    let upload = |r: &WgpuRasterizer, tex: &wgpu::Texture, rgba: [f32; 4]| {
+        let data: Vec<u8> = std::iter::repeat_n(rgba, (PAGE_SIZE * PAGE_SIZE) as usize)
+            .flatten().flat_map(f32::to_le_bytes).collect();
+        crate::test_support::upload_page(r, tex, &data);
+    };
+    let page_job = |output: &wgpu::TextureView, src: &wgpu::TextureView, empty: &wgpu::TextureView, origin: [u32; 2], size: [u32; 2], side: u32, format: wgpu::TextureFormat| {
+        let mut values = [0u32; 24];
+        values[..8].copy_from_slice(&[origin[0], origin[1], size[0], size[1], PAGE_SIZE, PAGE_SIZE, side, 0]);
+        Job::Reduce { output: output.clone(), sources: [src.clone(), empty.clone(), empty.clone(), empty.clone()], values, size, kernel: Reduction::Pages, format }
+    };
+    let phased_job = |output: &wgpu::TextureView, src: &wgpu::TextureView, empty: &wgpu::TextureView, origin: [u32; 2], size: [u32; 2], side: u32, format: wgpu::TextureFormat| {
+        let mut values = [0u32; 24];
+        values[..8].copy_from_slice(&[origin[0], origin[1], size[0], size[1], PAGE_SIZE, PAGE_SIZE, side, 0]);
+        values[8] = 16;
+        values[12] = PAGE_SIZE;
+        values[13] = PAGE_SIZE;
+        values[14] = 0;
+        values[15] = size[0] | (size[1] << 16);
+        Job::Reduce { output: output.clone(), sources: [src.clone(), empty.clone(), empty.clone(), empty.clone()], values, size, kernel: Reduction::Phased, format }
+    };
+    let classify = |jobs: &[Job]| -> Vec<bool> {
+        let mut run = crate::scene::DisjointReduceRun::default();
+        jobs.iter().map(|job| run.can_skip_barrier(job)).collect()
+    };
+    let run_jobs = |r: &mut WgpuRasterizer, jobs: &[Job], separate: bool| {
+        let mut scene = Scene::new(r).unwrap();
+        let mut enc = crate::submission::CommandEncoder::new(&r.device, &Default::default());
+        if separate {
+            for job in jobs {
+                scene.encode_batch(r, &mut enc, None, std::slice::from_ref(job), &[], &[], None).unwrap();
+            }
+        } else {
+            scene.encode_batch(r, &mut enc, None, jobs, &[], &[], None).unwrap();
+        }
+        r.uploads.finish(&enc);
+        enc.submit(&r.queue);
+        crate::test_support::complete(r);
+    };
+    let read_bits = |r: &WgpuRasterizer, tex: &wgpu::Texture| -> Vec<[u32; 4]> {
+        pixels(r, tex).into_iter().map(|p| p.map(f32::to_bits)).collect()
+    };
+
+    let sources: Vec<_> = (0..16u32).map(|k| {
+        let t = crate::test_support::page_texture(&r, wgpu::TextureFormat::Rgba32Float);
+        upload(&r, &t, [(k + 1) as f32 / 17., (16 - k) as f32 / 17., ((k * 5) % 16 + 1) as f32 / 17., 1.0]);
+        let v = t.create_view(&Default::default());
+        (t, v)
+    }).collect();
+    let empty = r.empty_view.clone();
+
+    for format in [wgpu::TextureFormat::Rgba32Float, wgpu::TextureFormat::Rgba16Float] {
+        for phased in [false, true] {
+            let make = |out: &wgpu::TextureView, src: &wgpu::TextureView, origin: [u32; 2], size: [u32; 2]| {
+                if phased { phased_job(out, src, &empty, origin, size, 16, format) }
+                else { page_job(out, src, &empty, origin, size, 16, format) }
+            };
+            let out_batched = crate::test_support::page_texture(&r, format);
+            let out_ref = crate::test_support::page_texture(&r, format);
+            let (ov_b, ov_r) = (out_batched.create_view(&Default::default()), out_ref.create_view(&Default::default()));
+            let jobs = |ov: &wgpu::TextureView| -> Vec<Job> {
+                (0..16u32).map(|k| make(ov, &sources[k as usize].1, [(k % 4) * 16, (k / 4) * 16], [16, 16])).collect()
+            };
+            let batch_jobs = jobs(&ov_b);
+            let mut expected = vec![false];
+            expected.extend(std::iter::repeat_n(true, 15));
+            assert_eq!(classify(&batch_jobs), expected, "16 separate pages ({format:?}, phased={phased})");
+            run_jobs(&mut r, &batch_jobs, false);
+            run_jobs(&mut r, &jobs(&ov_r), true);
+            assert_eq!(read_bits(&r, &out_batched), read_bits(&r, &out_ref), "16 separate pixels ({format:?}, phased={phased})");
+
+            let ov_o1 = crate::test_support::page_texture(&r, format);
+            let ov_o2 = crate::test_support::page_texture(&r, format);
+            let (v1, v2) = (ov_o1.create_view(&Default::default()), ov_o2.create_view(&Default::default()));
+            let overlap = |ov: &wgpu::TextureView| vec![make(ov, &sources[0].1, [0, 0], [16, 16]), make(ov, &sources[1].1, [8, 0], [16, 16])];
+            let overlap_jobs = overlap(&v1);
+            assert_eq!(classify(&overlap_jobs), vec![false, false]);
+            run_jobs(&mut r, &overlap_jobs, false);
+            run_jobs(&mut r, &overlap(&v2), true);
+            assert_eq!(read_bits(&r, &ov_o1), read_bits(&r, &ov_o2), "overlap ({format:?}, phased={phased})");
+
+            let ov_aba1 = crate::test_support::page_texture(&r, format);
+            let ov_aba2 = crate::test_support::page_texture(&r, format);
+            let (va1, va2) = (ov_aba1.create_view(&Default::default()), ov_aba2.create_view(&Default::default()));
+            let aba = |ov: &wgpu::TextureView| vec![
+                make(ov, &sources[0].1, [0, 0], [16, 16]),
+                make(ov, &sources[1].1, [32, 0], [16, 16]),
+                make(ov, &sources[2].1, [0, 0], [16, 16]),
+            ];
+            let aba_jobs = aba(&va1);
+            assert_eq!(classify(&aba_jobs), vec![false, true, false]);
+            run_jobs(&mut r, &aba_jobs, false);
+            run_jobs(&mut r, &aba(&va2), true);
+            assert_eq!(read_bits(&r, &ov_aba1), read_bits(&r, &ov_aba2), "A-B-A ({format:?}, phased={phased})");
+        }
+    }
+
+    let mid = crate::test_support::page_texture(&r, wgpu::TextureFormat::Rgba32Float);
+    let out_same = crate::test_support::page_texture(&r, wgpu::TextureFormat::Rgba32Float);
+    let out_sep = crate::test_support::page_texture(&r, wgpu::TextureFormat::Rgba32Float);
+    let mid_ref = crate::test_support::page_texture(&r, wgpu::TextureFormat::Rgba32Float);
+    let (mv, os, or, mr) = (mid.create_view(&Default::default()), out_same.create_view(&Default::default()), out_sep.create_view(&Default::default()), mid_ref.create_view(&Default::default()));
+    let same_pass = |m: &wgpu::TextureView, o: &wgpu::TextureView| vec![
+        page_job(m, &sources[5].1, &empty, [0, 0], [16, 16], 16, wgpu::TextureFormat::Rgba32Float),
+        page_job(o, &sources[0].1, &empty, [0, 0], [16, 16], 16, wgpu::TextureFormat::Rgba32Float),
+        page_job(o, m, &empty, [16, 0], [16, 16], 1, wgpu::TextureFormat::Rgba32Float),
+    ];
+    let same_jobs = same_pass(&mv, &os);
+    assert_eq!(classify(&same_jobs), vec![false, false, true]);
+    run_jobs(&mut r, &same_jobs, false);
+    run_jobs(&mut r, &same_pass(&mr, &or), true);
+    assert_eq!(read_bits(&r, &out_same), read_bits(&r, &out_sep), "source written inside same pass must still get its barrier");
+}

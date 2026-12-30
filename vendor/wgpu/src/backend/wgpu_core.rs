@@ -3147,6 +3147,12 @@ impl dispatch::ComputePassInterface for CoreComputePass {
         }
     }
 
+    fn dispatch_workgroups_disjoint_storage_writes(&mut self, x: u32, y: u32, z: u32) {
+        if let Err(cause) = self.context.0.compute_pass_dispatch_workgroups_disjoint_storage_writes(&mut self.pass, x, y, z) {
+            self.context.handle_error(&self.error_sink, cause, self.pass.label(), "ComputePass::dispatch_workgroups_disjoint_storage_writes");
+        }
+    }
+
     fn dispatch_workgroups_indirect(
         &mut self,
         indirect_buffer: &dispatch::DispatchBuffer,
