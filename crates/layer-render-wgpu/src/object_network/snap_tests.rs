@@ -471,6 +471,27 @@ fn exact_line_matches_python_on_six_stored_cases() {
 }
 
 #[test]
+fn undecided_area_between_two_sure_ones_settles_without_stripes() {
+    let side = 160u32;
+    let place = |at: u32| (at % side, at / side);
+    let guess = (0..side * side).map(place).map(|(x, y)| match (x, y) {
+        (0..12 | 148.., _) => -6.0,
+        (_, 0..=62 | 98..) => 6.0,
+        _ if x % 3 == 1 && y % 3 == 1 => 2.4,
+        _ => -2.4,
+    });
+    let pixels = (side * side) as usize;
+    let case = SynthCase { w: side, h: side, rgb: vec![[150; 3]; pixels], guess: guess.collect(), add: vec![false; pixels], sub: vec![false; pixels] };
+    let mut r = WgpuRasterizer::new_native_headless(Default::default()).unwrap();
+    let snap = pipelines(&r.device).clone().snap(&r.device).clone();
+    pollster::block_on(r.compilation.prepare_all(snap.all().iter())).unwrap();
+    let selected = run_edge_case_gpu(&mut r, &snap, &case);
+    let row = side as usize;
+    let alone = (row..pixels - row).filter(|&at| selected[at] != selected[at - row] && selected[at] != selected[at + row]).count();
+    assert_eq!(alone, 0, "pixels that differ from both the row above and the row below");
+}
+
+#[test]
 fn thin_1x4096_picture_exact_line_succeeds() {
     let (w, h) = (1u32, 4096u32);
     assert_eq!(small_shape(w, h, 768), [1, 768]);

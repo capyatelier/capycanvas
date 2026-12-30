@@ -11,6 +11,8 @@ struct Params {
 @group(0) @binding(3) var<storage, read_write> out0: array<u32>;
 @group(0) @binding(4) var<storage, read_write> out1: array<u32>;
 
+const SETTLE_STEP: f32 = 0.2886;
+
 fn packed_sel_at(x: i32, y: i32) -> f32 {
     let rx = i32(in0[0]);
     let ry = i32(in0[1]);
@@ -876,28 +878,28 @@ fn edge_dual_step(
     if (gx + 1u) < w {
         let nb = pool_a_base_at(gx + 1u, gy, slot, tx, ty, tiles_w);
         if nb != 0xffffffffu && (free_a || out0[nb + 3u] != 0u) {
-            let f = bitcast<f32>(out1[b_base]) + (0.35 * (bitcast<f32>(out0[nb + 1u]) - ahead_a));
+            let f = bitcast<f32>(out1[b_base]) + (SETTLE_STEP * (bitcast<f32>(out0[nb + 1u]) - ahead_a));
             out1[b_base] = bitcast<u32>(clamp(f, -s01.x, s01.x));
         }
     }
     if (gy + 1u) < h {
         let nb = pool_a_base_at(gx, gy + 1u, slot, tx, ty, tiles_w);
         if nb != 0xffffffffu && (free_a || out0[nb + 3u] != 0u) {
-            let f = bitcast<f32>(out1[b_base + 1u]) + (0.35 * (bitcast<f32>(out0[nb + 1u]) - ahead_a));
+            let f = bitcast<f32>(out1[b_base + 1u]) + (SETTLE_STEP * (bitcast<f32>(out0[nb + 1u]) - ahead_a));
             out1[b_base + 1u] = bitcast<u32>(clamp(f, -s01.y, s01.y));
         }
     }
     if (gx + 1u) < w && (gy + 1u) < h {
         let nb = pool_a_base_at(gx + 1u, gy + 1u, slot, tx, ty, tiles_w);
         if nb != 0xffffffffu && (free_a || out0[nb + 3u] != 0u) {
-            let f = bitcast<f32>(out1[b_base + 2u]) + (0.35 * (bitcast<f32>(out0[nb + 1u]) - ahead_a));
+            let f = bitcast<f32>(out1[b_base + 2u]) + (SETTLE_STEP * (bitcast<f32>(out0[nb + 1u]) - ahead_a));
             out1[b_base + 2u] = bitcast<u32>(clamp(f, -s23.x, s23.x));
         }
     }
     if gx > 0u && (gy + 1u) < h {
         let nb = pool_a_base_at(gx - 1u, gy + 1u, slot, tx, ty, tiles_w);
         if nb != 0xffffffffu && (free_a || out0[nb + 3u] != 0u) {
-            let f = bitcast<f32>(out1[b_base + 3u]) + (0.35 * (bitcast<f32>(out0[nb + 1u]) - ahead_a));
+            let f = bitcast<f32>(out1[b_base + 3u]) + (SETTLE_STEP * (bitcast<f32>(out0[nb + 1u]) - ahead_a));
             out1[b_base + 3u] = bitcast<u32>(clamp(f, -s23.y, s23.y));
         }
     }
@@ -960,7 +962,7 @@ fn edge_primal_step(
     }
 
     let sel = bitcast<f32>(out0[a_base]);
-    let settled = clamp(sel + (0.35 * change), 0.0, 1.0);
+    let settled = clamp(sel + (SETTLE_STEP * change), 0.0, 1.0);
     out0[a_base + 1u] = bitcast<u32>((2.0 * settled) - sel);
     out0[a_base] = bitcast<u32>(settled);
 }

@@ -213,6 +213,13 @@ class Strokes(unittest.TestCase):
         close = Square.around((2000, 1400), 400, page)
         self.assertIsNone(last_square(close, np.ones(close.grid[::-1], bool), stroke, page))
 
+    def test_undecided_area_between_two_sure_ones_settles_without_stripes(self):
+        y, x = np.mgrid[:160, :160]
+        guess = np.where((y > 62) & (y < 98), np.where((x % 3 == 1) & (y % 3 == 1), 2.4, -2.4), 6.0)
+        guess[:, :12] = guess[:, 148:] = -6
+        line = edge.exact_line(np.full((160, 160, 3), 150, np.uint8), guess.astype(np.float32), np.zeros((2, 160, 160), bool))
+        self.assertFalse(((line[1:-1] != line[:-2]) & (line[1:-1] != line[2:])).any())
+
     def test_thin_picture(self):
         line = edge.exact_line(np.zeros((1, 4096, 3), np.uint8), np.ones((1, 4096), np.float32), np.zeros((2, 1, 4096), bool))
         self.assertEqual(line.shape, (1, 4096))
