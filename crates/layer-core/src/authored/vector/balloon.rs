@@ -854,7 +854,7 @@ impl BalloonRecipe {
         self.validate()?;
         other.validate()?;
         let (mut next_key, mut bodies, mut tails, mut key_map) = (self.next_key, self.bodies.to_vec(), self.tails.to_vec(), BTreeMap::new());
-        let mut alloc = || { let k = next_key; next_key = k.checked_add(1).ok_or("Balloon key counter exhausted")?; Ok(k) };
+        let mut alloc = || -> Result<u64, &'static str> { let k = next_key; next_key = k.checked_add(1).ok_or("Balloon key counter exhausted")?; Ok(k) };
         for body in other.bodies.iter() {
             let k = alloc()?;
             key_map.insert(body.key, k);

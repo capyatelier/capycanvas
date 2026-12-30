@@ -399,7 +399,7 @@ fn hand_kerning_covers_whole_letters() {
         .collect();
     let whole = [("Ae\u{301}", 1), ("e\u{301}V\u{308}", 3), ("V\u{308}👩\u{200d}🚀", 3), ("👩\u{200d}🚀!", 11)];
     assert_eq!(pairs, whole);
-    for (written, seam, pairs) in [("AB\u{200d}\nC", 1, 1), ("AB\u{200d}\u{2028}C", 1, 1), ("A\u{200d}\n\u{301}B", 7, 0)] {
+    for (written, seam, pairs) in [("AB\u{200d}\nC", 1, 1), ("AB\u{200d}\u{2028}C", 1, 1), ("A\u{200d}\n\u{301}B", 7, 1), ("A\u{200d}\n\u{301}B", 5, 0)] {
         let mut text = words(written);
         text.kerns = vec![(seam, -10)];
         let outcome = opened(&text);
@@ -410,6 +410,33 @@ fn hand_kerning_covers_whole_letters() {
             assert!(!written[range].contains(['\n', '\u{2028}']), "{written:?} {span:?}");
         }
     }
+}
+
+#[test]
+fn many_kerned_letters_import_in_linear_time() {
+    let build = |n: usize| {
+        let mut text = words(&"a".repeat(n));
+        text.kerns = (1..n).map(|seam| (seam, -10)).collect();
+        text
+    };
+    let sample = |n: usize| {
+        let text = build(n);
+        let t0 = std::time::Instant::now();
+        let outcome = opened(&text);
+        let dt = t0.elapsed();
+        let (story, ..) = editable(text_item(&outcome.document.artwork));
+        assert_eq!(story.spans.len(), n - 1);
+        dt
+    };
+    let _ = sample(500);
+    let times = |n: usize| {
+        let mut v = [sample(n), sample(n), sample(n)];
+        v.sort();
+        v[1]
+    };
+    let t10 = times(10_000);
+    let t20 = times(20_000);
+    assert!(t20 < t10 * 3, "20k kerned letters took {t20:?} vs 10k {t10:?}");
 }
 
 #[test]

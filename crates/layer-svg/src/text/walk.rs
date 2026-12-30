@@ -23,7 +23,7 @@ use layer_core::authored::text::{
     TextAlign, TextPosition, TextRange, TreatmentPivot, TreatmentSpan,
     TreatmentTransform, TreatmentUnit, UprightMode, UprightSpan, WritingMode, canon_f64,
 };
-use layer_core::authored::text_edits::is_combining_mark;
+use layer_core::authored::text_edits::{grapheme_boundaries, letters_beside};
 use layer_core::authored::vector::{Fill, PaintEntry, Stroke, Style};
 use layer_core::authored::{Affine64, ImportTextSetting};
 use std::collections::{HashMap, HashSet};
@@ -174,15 +174,6 @@ fn is_addressable_char(ch: char) -> bool {
             | '\u{202A}'..='\u{202E}'
             | '\u{2066}'..='\u{2069}'
     )
-}
-
-fn is_cluster_continuation(ch: char, prev: Option<char>) -> bool {
-    is_combining_mark(ch)
-        || ch == '\u{200D}'
-        || prev == Some('\u{200D}')
-        || ('\u{FE00}'..='\u{FE0F}').contains(&ch)
-        || ('\u{E0100}'..='\u{E01EF}').contains(&ch)
-        || ('\u{1F3FB}'..='\u{1F3FF}').contains(&ch)
 }
 
 #[derive(Clone)]
@@ -1220,31 +1211,42 @@ pub fn walk_svg_text<'a, 'input>(
 
     let mut carry_dx = 0.0f64;
     let mut carry_dy = 0.0f64;
-    let mut prev_ch: Option<char> = None;
-    for c in &mut ctx.chars {
-        if !is_addressable_char(c.ch) {
-            prev_ch = None;
+    let mut i = 0usize;
+    while i < ctx.chars.len() {
+        if !is_addressable_char(ctx.chars[i].ch) {
+            i += 1;
             continue;
         }
-        if is_cluster_continuation(c.ch, prev_ch) {
-            c.x = None;
-            c.y = None;
-            c.rotate_deg = None;
-            carry_dx += c.dx.unwrap_or(0.0);
-            carry_dy += c.dy.unwrap_or(0.0);
-            c.dx = None;
-            c.dy = None;
-        } else {
-            if carry_dx.abs() > 1e-9 {
-                c.dx = Some(c.dx.unwrap_or(0.0) + carry_dx);
-                carry_dx = 0.0;
-            }
-            if carry_dy.abs() > 1e-9 {
-                c.dy = Some(c.dy.unwrap_or(0.0) + carry_dy);
-                carry_dy = 0.0;
+        let run_start = i;
+        let mut run = String::new();
+        while i < ctx.chars.len() && is_addressable_char(ctx.chars[i].ch) {
+            run.push(ctx.chars[i].ch);
+            i += 1;
+        }
+        let mut bounds = grapheme_boundaries(&run).into_iter().peekable();
+        let mut byte_off = 0usize;
+        for c in &mut ctx.chars[run_start..i] {
+            let starts = bounds.next_if_eq(&byte_off).is_some();
+            byte_off += c.ch.len_utf8();
+            if !starts {
+                c.x = None;
+                c.y = None;
+                c.rotate_deg = None;
+                carry_dx += c.dx.unwrap_or(0.0);
+                carry_dy += c.dy.unwrap_or(0.0);
+                c.dx = None;
+                c.dy = None;
+            } else {
+                if carry_dx.abs() > 1e-9 {
+                    c.dx = Some(c.dx.unwrap_or(0.0) + carry_dx);
+                    carry_dx = 0.0;
+                }
+                if carry_dy.abs() > 1e-9 {
+                    c.dy = Some(c.dy.unwrap_or(0.0) + carry_dy);
+                    carry_dy = 0.0;
+                }
             }
         }
-        prev_ch = Some(c.ch);
     }
 
     let mut path_chunks = match frame_kind {
@@ -1842,6 +1844,7 @@ fn build_story_spans(
     let mut raw_spans: Vec<(TextRange, u8, SpanBody)> = Vec::new();
     let mut used_seams: HashSet<usize> = HashSet::new();
     let mut used_pen_starts: HashSet<usize> = HashSet::new();
+    let mut bounds: Option<Vec<usize>> = None;
     let is_rtl = layer_text::analyze::paragraph_is_rtl(
         text,
         ctx.paragraphs.first().and_then(|p| p.direction),
@@ -1867,7 +1870,9 @@ fn build_story_spans(
                 &char_styles[char_idx_per_char[i - 1]],
                 &char_styles[char_idx_per_char[i]],
             );
-        if pair_eligible && let Some([p_start, p_end]) = letters_beside(text, bs) {
+        if pair_eligible
+            && let Some([p_start, p_end]) = letters_beside(bounds.get_or_insert_with(|| grapheme_boundaries(text)), text, bs)
+        {
             used_seams.insert(bs);
             raw_spans.push((
                 TextRange::new(p_start as u64, (p_end - p_start) as u64),
@@ -2091,27 +2096,6 @@ fn normalize_deg(deg: f64) -> f64 {
     a
 }
 
-pub fn letters_beside(text: &str, seam: usize) -> Option<[usize; 2]> {
-    let (before, after) = text.split_at_checked(seam)?;
-    let begins = |src: &str, at: usize, letter: char| {
-        !is_combining_mark(letter)
-            && !matches!(letter, '\u{200d}' | '\u{1f3fb}'..='\u{1f3ff}')
-            && !src[..at].ends_with('\u{200d}')
-    };
-    let in_line = |letter: char| !matches!(letter, '\n' | '\u{2028}');
-    let (start, first) = before
-        .char_indices()
-        .rev()
-        .find(|&(at, letter)| begins(before, at, letter))?;
-    let second = after.chars().next()?;
-    let whole = begins(text, seam, second);
-    let mut rest = after.char_indices().skip(1);
-    let end = rest
-        .find(|&(at, letter)| begins(after, at, letter))
-        .map_or(after.len(), |(at, _)| at);
-    (whole && in_line(first) && in_line(second)).then_some([start, seam + end])
-}
-
 fn compose_point_story(
     composer: &mut layer_text::Composer,
     story: &Story,
@@ -2199,11 +2183,12 @@ pub fn refine_x_list_kerning(
     if pen_spans.is_empty() || text_str.contains('\n') {
         return Ok(());
     }
+    let bounds = grapheme_boundaries(text_str);
     for &(bs, _) in &pen_spans {
         if bs == 0 {
             continue;
         }
-        let Some([p_start, _]) = letters_beside(text_str, bs) else {
+        let Some([p_start, _]) = letters_beside(&bounds, text_str, bs) else {
             return Ok(());
         };
         let (Some(prev_cs), Some(cur_cs)) =
@@ -2245,7 +2230,7 @@ pub fn refine_x_list_kerning(
         };
         let delta = target_x - (nat_x + probe_acc);
         if delta.abs() > 0.05
-            && let Some([p_start, p_end]) = letters_beside(text_str, bs)
+            && let Some([p_start, p_end]) = letters_beside(&bounds, text_str, bs)
         {
             probe_acc += delta;
             need_split.push((p_start, p_end, bs));
@@ -2298,7 +2283,7 @@ pub fn refine_x_list_kerning(
         if delta.abs() <= 0.05 {
             removable_pen_starts.insert(bs);
         } else if delta.abs() <= font_size * 0.5
-            && let Some([p_start, p_end]) = letters_beside(text_str, bs)
+            && let Some([p_start, p_end]) = letters_beside(&bounds, text_str, bs)
         {
             acc_kern += delta;
             new_pairs.push((p_start, p_end, bs, delta / font_size.max(0.01)));

@@ -30,6 +30,7 @@ uuid = { version = "=1.26.1", features = ["v4", "js"] }
 png = "=0.18.1"
 web-time = "1.1.0"
 i_overlay = "=9.5.0"
+icu_segmenter = { version = "~2.3.0", default-features = false, features = ["compiled_data"] }
 
 [target.'cfg(all(not(target_arch = "wasm32"), not(any(target_os = "linux", target_os = "android", target_os = "windows")), any(not(target_os = "ios"), target_env = "sim")))'.dependencies]
 sysinfo = { version = "=0.37.2", default-features = false, features = ["system", "apple-sandbox"] }

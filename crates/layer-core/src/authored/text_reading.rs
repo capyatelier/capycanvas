@@ -1,6 +1,6 @@
 use crate::authored::{
     text::{ReadingLayout, ReadingPair},
-    text_edits::is_combining_mark,
+    text_edits::grapheme_boundaries,
 };
 use std::sync::Arc;
 
@@ -37,7 +37,8 @@ pub fn is_bopomofo_letter(ch: char) -> bool { matches!(ch as u32, 0x3105..=0x312
 pub fn is_zhuyin_tone(ch: char) -> bool { matches!(ch, '\u{02C9}' | '\u{02CA}' | '\u{02C7}' | '\u{02CB}' | '\u{02D9}') }
 
 pub fn is_kana_part(s: &str) -> bool {
-    !s.is_empty() && s.chars().any(is_kana_letter) && s.chars().all(|c| is_kana_letter(c) || is_combining_mark(c))
+    let bounds = grapheme_boundaries(s);
+    bounds.len() >= 2 && bounds.windows(2).all(|w| s[w[0]..w[1]].chars().next().is_some_and(is_kana_letter))
 }
 
 pub fn is_zhuyin_part(s: &str) -> bool {
@@ -60,17 +61,7 @@ fn normalize_zhuyin_part(s: &str) -> Option<String> {
 }
 
 pub fn base_grapheme_lens(base: &str) -> Vec<usize> {
-    let (mut lens, mut join_next) = (Vec::new(), false);
-    for ch in base.chars() {
-        let len = ch.len_utf8();
-        if let Some(last) = lens.last_mut() && (is_combining_mark(ch) || ch == '\u{200D}' || join_next) {
-            *last += len;
-        } else {
-            lens.push(len);
-        }
-        join_next = ch == '\u{200D}';
-    }
-    lens
+    grapheme_boundaries(base).windows(2).map(|w| w[1] - w[0]).collect()
 }
 
 fn split_space_runs(input: &str) -> Vec<(usize, usize, &str)> {

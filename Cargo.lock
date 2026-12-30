@@ -2001,6 +2001,7 @@ dependencies = [
  "flate2",
  "half",
  "i_overlay",
+ "icu_segmenter",
  "libc",
  "lz4_flex",
  "png 0.18.1",

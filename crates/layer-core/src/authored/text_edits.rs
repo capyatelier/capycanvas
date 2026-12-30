@@ -10,7 +10,7 @@ use crate::package::{
         encode_story,
     },
 };
-use std::{collections::HashMap, sync::Arc};
+use std::{collections::{HashMap, HashSet}, sync::Arc};
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct StoryClip {
@@ -20,14 +20,20 @@ pub struct StoryClip {
     pub clipped_treatments: Vec<(u64, bool, bool)>,
 }
 
-pub fn is_combining_mark(ch: char) -> bool {
-    matches!(ch as u32,
-        0x0300..=0x036F | 0x0483..=0x0489 | 0x0591..=0x05BD | 0x05BF | 0x05C1..=0x05C2
-        | 0x05C4..=0x05C5 | 0x05C7 | 0x0610..=0x061A | 0x064B..=0x065F | 0x0670
-        | 0x06D6..=0x06DC | 0x06DF..=0x06E4 | 0x06E7..=0x06E8 | 0x06EA..=0x06ED
-        | 0x0900..=0x0903 | 0x093A..=0x094F | 0x0951..=0x0957 | 0x0962..=0x0963
-        | 0x0E31 | 0x0E34..=0x0E3A | 0x0E47..=0x0E4E | 0x1AB0..=0x1AFF | 0x1DC0..=0x1DFF
-        | 0x20D0..=0x20FF | 0x3099..=0x309A | 0xFE00..=0xFE0F | 0xFE20..=0xFE2F | 0xE0100..=0xE01EF)
+pub fn grapheme_boundaries(text: &str) -> Vec<usize> {
+    const { icu_segmenter::GraphemeClusterSegmenter::new() }
+        .segment_str(text)
+        .collect()
+}
+
+pub fn letters_beside(bounds: &[usize], text: &str, seam: usize) -> Option<[usize; 2]> {
+    if seam == 0 || seam >= text.len() || !text.is_char_boundary(seam) {
+        return None;
+    }
+    let idx = bounds.binary_search(&seam).ok()?;
+    let (start, end) = (*bounds.get(idx.checked_sub(1)?)?, *bounds.get(idx + 1)?);
+    let in_line = |s: &str| !s.chars().any(|c| matches!(c, '\n' | '\u{2028}'));
+    (in_line(&text[start..seam]) && in_line(&text[seam..end])).then_some([start, end])
 }
 
 pub fn normalize_story_input(input: &str) -> String {
@@ -355,21 +361,38 @@ fn update_spans_for_replace(
 ) -> Result<Vec<Span>, &'static str> {
     let (ins, del) = (inserted.len(), end - start);
     if del == 0 && ins == 0 { return Ok(spans.to_vec()); }
-    let combining_only = !inserted.is_empty() && inserted.chars().all(is_combining_mark);
+    let (mut old_bounds, mut new_bounds) = (None, None);
+    let (mut used, mut moved) = (HashSet::new(), Vec::new());
     let mut out = Vec::with_capacity(spans.len());
+    let pair_span = |mark, ns, nm, ne, kern| Span {
+        mark, range: TextRange::new(ns as u64, (ne - ns) as u64), body: SpanBody::Pair(PairSpan { seam: (nm - ns) as u64, kern }),
+    };
     for sp in spans {
         let (s, e) = (sp.range.start as usize, (sp.range.start + sp.range.len) as usize);
         match &sp.body {
             SpanBody::Pair(pair) => {
-                let m = s + pair.seam as usize;
-                if end <= s {
-                    out.push(Span { mark: sp.mark, range: TextRange::new((s - del + ins) as u64, sp.range.len), body: sp.body.clone() });
-                } else if start >= e {
-                    out.push(sp.clone());
-                } else if start == end && combining_only && start > s && start <= m {
-                    out.push(Span { mark: sp.mark, range: TextRange::new(s as u64, sp.range.len + ins as u64), body: SpanBody::Pair(PairSpan { seam: pair.seam + ins as u64, kern: pair.kern }) });
-                } else if start == end && combining_only && start > m && start < e {
-                    out.push(Span { mark: sp.mark, range: TextRange::new(s as u64, sp.range.len + ins as u64), body: sp.body.clone() });
+                let old_b = old_bounds.get_or_insert_with(|| grapheme_boundaries(old_text));
+                let (gs, gm, ge) = (old_b.partition_point(|&p| p <= s).saturating_sub(1), old_b.partition_point(|&p| p < s + pair.seam as usize), old_b.partition_point(|&p| p < e));
+                let (shift_s, touched) = (if end <= s { s - del + ins } else { s }, old_b[gs] <= end && start <= old_b[ge]);
+                let shift_m = shift_s + pair.seam as usize;
+                let two = gs < gm && gm < ge && ge < old_b.len();
+                let mapped = (touched && two).then(|| {
+                    let new_b = new_bounds.get_or_insert_with(|| grapheme_boundaries(new_text));
+                    let mut first = None;
+                    for (offset, &x) in old_b[gs..ge].iter().enumerate() {
+                        if start < x + old_text[x..].chars().next().map_or(0, char::len_utf8) && end > x { return None; }
+                        let ng = new_b.partition_point(|&p| p <= if end <= x { x - del + ins } else { x }).checked_sub(1)?;
+                        if ng != *first.get_or_insert(ng) + offset { return None; }
+                    }
+                    let ga = first.filter(|&ga| ga + ge - gs < new_b.len())?;
+                    let (ns, nm, ne) = (new_b[ga], new_b[ga + gm - gs], new_b[ga + ge - gs]);
+                    (ns < nm && nm < ne && !has_hard_break(&new_text[ns..ne])).then_some((ns, nm, ne))
+                }).flatten();
+                if let Some((ns, nm, ne)) = mapped {
+                    if nm != shift_m { moved.push((sp, pair, (ns, nm, ne), shift_s, shift_m)); }
+                    else if used.insert(nm) { out.push(pair_span(sp.mark, ns, nm, ne, pair.kern)); }
+                } else if (!touched || (!two && (end <= s || start >= e))) && used.insert(shift_m) {
+                    out.push(pair_span(sp.mark, shift_s, shift_m, shift_s + sp.range.len as usize, pair.kern));
                 }
             }
             SpanBody::Treatment(t) => {
@@ -451,6 +474,12 @@ fn update_spans_for_replace(
                     out.push(Span { mark, range: TextRange::new(ps as u64, len), body: SpanBody::Reading(ReadingSpan { pairs: pairs.into(), layout: r.layout, style: r.style, side: r.side, overhang: r.overhang }) });
                 }
             }
+        }
+    }
+    for (sp, pair, (ns, nm, ne), shift_s, shift_m) in moved {
+        if used.insert(nm) { out.push(pair_span(sp.mark, ns, nm, ne, pair.kern)); }
+        else if (end <= sp.range.start as usize || start >= (sp.range.start + sp.range.len) as usize) && used.insert(shift_m) {
+            out.push(pair_span(sp.mark, shift_s, shift_m, shift_s + sp.range.len as usize, pair.kern));
         }
     }
     Ok(out)
@@ -1586,5 +1615,129 @@ mod letter_span_tests {
         let moved_b = plain_story("B").upsert_treatment(TextRange::new(0, 1), |t| t.offset = Some([Length::px(10.0), Length::px(0.0)])).unwrap();
         let moved_group = plain_story("XZ").upsert_treatment(TextRange::new(0, 2), |t| t.offset = Some([Length::px(10.0), Length::px(0.0)])).unwrap();
         assert_eq!(moved_group.paste_range(1, 1, &moved_b.copy_range(0, 1).unwrap()).unwrap().spans.len(), 2);
+    }
+
+    #[test]
+    fn typing_spacing_vowel_sign_onto_kerned_pair_keeps_pair_across_scripts() {
+        let kern = Length::em(-0.05);
+        let bn = plain_story("কখ").set_pair_kern(0, 3, 6, Some(kern)).unwrap();
+
+        let first_vowel = bn.replace_range(3, 3, "ি", None, &[]).unwrap();
+        assert_eq!(&*first_vowel.text, "কিখ");
+        assert_eq!(first_vowel.spans.len(), 1);
+        let SpanBody::Pair(p) = &first_vowel.spans[0].body else { panic!("pair") };
+        assert_eq!((first_vowel.spans[0].range, p.seam, p.kern), (TextRange::new(0, 9), 6, Some(kern)));
+
+        let erased_vowel = first_vowel.replace_range(3, 6, "", None, &[]).unwrap();
+        assert_eq!(&*erased_vowel.text, "কখ");
+        assert_eq!(erased_vowel.spans.len(), 1);
+        let SpanBody::Pair(p) = &erased_vowel.spans[0].body else { panic!("pair") };
+        assert_eq!((erased_vowel.spans[0].range, p.seam, p.kern), (TextRange::new(0, 6), 3, Some(kern)));
+
+        let second_vowel = bn.replace_range(6, 6, "ি", None, &[]).unwrap();
+        assert_eq!(&*second_vowel.text, "কখি");
+        assert_eq!(second_vowel.spans.len(), 1);
+        let SpanBody::Pair(p) = &second_vowel.spans[0].body else { panic!("pair") };
+        assert_eq!((second_vowel.spans[0].range, p.seam, p.kern), (TextRange::new(0, 9), 3, Some(kern)));
+
+        let after_second = bn.replace_range(6, 6, "গ", None, &[]).unwrap();
+        assert_eq!(after_second.spans.len(), 1);
+        let SpanBody::Pair(p) = &after_second.spans[0].body else { panic!("pair") };
+        assert_eq!((after_second.spans[0].range, p.seam), (TextRange::new(0, 6), 3));
+
+        assert!(bn.replace_range(3, 3, "গ", None, &[]).unwrap().spans.is_empty());
+        assert!(bn.replace_range(3, 3, "্", None, &[]).unwrap().spans.is_empty());
+
+        let ab = plain_story("AB").set_pair_kern(0, 1, 2, Some(kern)).unwrap();
+        assert!(ab.replace_range(1, 1, "X", None, &[]).unwrap().spans.is_empty());
+        let nko_mark = ab.replace_range(1, 1, "\u{07EB}", None, &[]).unwrap();
+        assert_eq!(nko_mark.spans.len(), 1);
+        let SpanBody::Pair(p) = &nko_mark.spans[0].body else { panic!("pair") };
+        assert_eq!((nko_mark.spans[0].range, p.seam), (TextRange::new(0, 4), 3));
+
+        let acute_and_x = ab.replace_range(2, 2, "\u{0301}X", None, &[]).unwrap();
+        assert_eq!(acute_and_x.spans.len(), 1);
+        let SpanBody::Pair(p) = &acute_and_x.spans[0].body else { panic!("pair") };
+        assert_eq!((acute_and_x.spans[0].range, p.seam), (TextRange::new(0, 4), 1));
+
+        let prepend_b = ab.replace_range(1, 1, "\u{0600}", None, &[]).unwrap();
+        assert_eq!(prepend_b.spans.len(), 1);
+        let SpanBody::Pair(p) = &prepend_b.spans[0].body else { panic!("pair") };
+        assert_eq!((prepend_b.spans[0].range, p.seam), (TextRange::new(0, 4), 1));
+
+        let prepend_a = ab.replace_range(0, 0, "\u{0600}", None, &[]).unwrap();
+        assert_eq!(prepend_a.spans.len(), 1);
+        let SpanBody::Pair(p) = &prepend_a.spans[0].body else { panic!("pair") };
+        assert_eq!((prepend_a.spans[0].range, p.seam), (TextRange::new(0, 4), 3));
+
+        let extend_and_prepend = ab.replace_range(1, 1, "\u{0301}\u{0600}", None, &[]).unwrap();
+        assert_eq!(extend_and_prepend.spans.len(), 1);
+        let SpanBody::Pair(p) = &extend_and_prepend.spans[0].body else { panic!("pair") };
+        assert_eq!((extend_and_prepend.spans[0].range, p.seam), (TextRange::new(0, 6), 3));
+
+        let fi_x = plain_story("fiX").set_pair_kern(0, 2, 3, Some(kern)).unwrap();
+        let fi_xz = fi_x.replace_range(3, 3, "Z", None, &[]).unwrap();
+        assert_eq!(fi_xz.spans.len(), 1);
+        let SpanBody::Pair(p) = &fi_xz.spans[0].body else { panic!("pair") };
+        assert_eq!((fi_xz.spans[0].range, p.seam), (TextRange::new(0, 3), 2));
+        assert!(fi_x.replace_range(1, 1, "Z", None, &[]).unwrap().spans.is_empty());
+        assert!(fi_x.replace_range(2, 2, "Z", None, &[]).unwrap().spans.is_empty());
+        assert!(fi_x.replace_range(0, 1, "", None, &[]).unwrap().spans.is_empty());
+        assert!(fi_x.replace_range(1, 2, "", None, &[]).unwrap().spans.is_empty());
+
+        let mut legacy = plain_story("AB\u{0301}");
+        legacy.spans = Box::from([Span { mark: 7, range: TextRange::new(0, 2), body: SpanBody::Pair(PairSpan { seam: 1, kern: Some(kern) }) }]);
+        legacy.next_mark = Some(8);
+        let appended = legacy.replace_range(4, 4, "X", None, &[]).unwrap();
+        assert_eq!(appended.spans.len(), 1);
+        let SpanBody::Pair(p) = &appended.spans[0].body else { panic!("pair") };
+        assert_eq!((appended.spans[0].mark, appended.spans[0].range, p.seam, p.kern), (7, TextRange::new(0, 4), 1, Some(kern)));
+        let clip_x = plain_story("X").copy_range(0, 1).unwrap();
+        let pasted = legacy.paste_range(4, 4, &clip_x).unwrap();
+        assert_eq!(pasted.spans.len(), 1);
+        let SpanBody::Pair(p) = &pasted.spans[0].body else { panic!("pair") };
+        assert_eq!((pasted.spans[0].mark, pasted.spans[0].range, p.seam, p.kern), (7, TextRange::new(0, 4), 1, Some(kern)));
+
+        let mut single_legacy = plain_story("A\u{0301}B");
+        single_legacy.spans = Box::from([Span { mark: 9, range: TextRange::new(0, 3), body: SpanBody::Pair(PairSpan { seam: 1, kern: Some(kern) }) }]);
+        single_legacy.next_mark = Some(10);
+        let shifted = single_legacy.replace_range(0, 0, "Z", None, &[]).unwrap();
+        assert_eq!(shifted.spans.len(), 1);
+        assert_eq!((shifted.spans[0].mark, shifted.spans[0].range), (9, TextRange::new(1, 3)));
+        let kept_end = single_legacy.replace_range(4, 4, "Z", None, &[]).unwrap();
+        assert_eq!((kept_end.spans[0].mark, kept_end.spans[0].range), (9, TextRange::new(0, 3)));
+
+        let mut flags = plain_story("\u{1F1E6}\u{1F1FA}\u{1F1F8}\u{1F1EF}\u{1F1F5}");
+        let k_us_jp = Length::em(-0.2);
+        let k_sj_p = Length::em(0.1);
+        flags.spans = Box::from([
+            Span { mark: 1, range: TextRange::new(4, 16), body: SpanBody::Pair(PairSpan { seam: 8, kern: Some(k_us_jp) }) },
+            Span { mark: 2, range: TextRange::new(8, 12), body: SpanBody::Pair(PairSpan { seam: 8, kern: Some(k_sj_p) }) },
+        ]);
+        flags.next_mark = Some(3);
+        for next in [flags.replace_range(20, 20, "X", None, &[]).unwrap(), flags.paste_range(20, 20, &clip_x).unwrap()] {
+            assert_eq!(next.spans.len(), 2);
+            let pairs: Vec<_> = next.spans.iter().map(|sp| {
+                let SpanBody::Pair(p) = &sp.body else { panic!("pair") };
+                (sp.mark, sp.range, p.seam, p.kern)
+            }).collect();
+            assert_eq!(pairs, [
+                (1, TextRange::new(4, 16), 8, Some(k_us_jp)),
+                (2, TextRange::new(8, 12), 8, Some(k_sj_p)),
+            ]);
+        }
+        let clip_c = plain_story("\u{1F1E8}").copy_range(0, 4).unwrap();
+        for next in [flags.replace_range(0, 0, "\u{1F1E8}", None, &[]).unwrap(), flags.paste_range(0, 0, &clip_c).unwrap()] {
+            let reopened = decode_story_parsed(&next.canonical_encode().unwrap(), &mut CheckState::default()).0.unwrap();
+            let seams: Vec<_> = reopened.spans.iter().map(|sp| {
+                let SpanBody::Pair(p) = &sp.body else { panic!("pair") };
+                (sp.range.start + p.seam, p.kern)
+            }).collect();
+            assert_eq!(seams, [(16, Some(k_us_jp)), (20, Some(k_sj_p))]);
+        }
+
+        assert_eq!(crate::authored::text_reading::base_grapheme_lens("কিখ"), vec![6, 3]);
+        assert!(crate::authored::text_reading::is_kana_part("か\u{3099}き"));
+        assert!(!crate::authored::text_reading::is_kana_part("\u{3099}"));
     }
 }

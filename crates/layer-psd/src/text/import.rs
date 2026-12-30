@@ -13,7 +13,7 @@ use layer_core::{
             TextCase, TextDirection, TextItem, TextPosition, TextRange, TextResult,
             UprightMode, UprightSpan, WritingMode,
         },
-        text_edits::is_combining_mark,
+        text_edits::{grapheme_boundaries, letters_beside},
         vector::{
             Anchor, AnchorKind, Cap, Fill, FillRule, ItemId, Join, Paint, PaintEntry, PathGeometry,
             Record, Slot, Stroke, Style, Subpath, VectorObject, map::PlaneMap,
@@ -31,7 +31,6 @@ use std::sync::Arc;
 
 const UNNAMED_FAMILY: &str = "sans-serif";
 const MITER_LIMIT: f64 = 4.0;
-const JOINER: char = '\u{200d}';
 
 pub(crate) struct LayerPicture {
     pub image: Image,
@@ -157,14 +156,17 @@ fn story(text: &TypeText, colors: &PsdColorPlan) -> Option<Story> {
             (range(start, end), SpanBody::Upright(upright))
         })
         .collect();
-    spans.extend(text.kerns.iter().filter_map(|&(seam, amount)| {
-        let [start, end] = letters_beside(&text.text, seam)?;
-        let pair = PairSpan {
-            seam: (seam - start) as u64,
-            kern: Some(Length::em(amount as f64 / 1000.0)),
-        };
-        Some((range(start, end), SpanBody::Pair(pair)))
-    }));
+    if !text.kerns.is_empty() {
+        let bounds = grapheme_boundaries(&text.text);
+        spans.extend(text.kerns.iter().filter_map(|&(seam, amount)| {
+            let [start, end] = letters_beside(&bounds, &text.text, seam)?;
+            let pair = PairSpan {
+                seam: (seam - start) as u64,
+                kern: Some(Length::em(amount as f64 / 1000.0)),
+            };
+            Some((range(start, end), SpanBody::Pair(pair)))
+        }));
+    }
     spans.sort_by_key(|(range, _)| (range.start, std::cmp::Reverse(range.len)));
     let spans: Box<[Span]> =
         (1..).zip(spans).map(|(mark, (range, body))| Span { mark, range, body }).collect();
@@ -180,23 +182,6 @@ fn story(text: &TypeText, colors: &PsdColorPlan) -> Option<Story> {
         spans,
         writing: text.vertical.then_some(WritingMode::VerticalRl),
     })
-}
-
-fn letters_beside(text: &str, seam: usize) -> Option<[usize; 2]> {
-    let (before, after) = text.split_at_checked(seam)?;
-    let in_line = |letter: char| !matches!(letter, '\n' | FORCED_LINE);
-    let begins = |text: &str, at: usize, letter: char| {
-        !in_line(letter)
-            || !is_combining_mark(letter)
-                && !matches!(letter, JOINER | '\u{1f3fb}'..='\u{1f3ff}')
-                && !text[..at].ends_with(JOINER)
-    };
-    let (start, first) = before.char_indices().rev().find(|&(at, letter)| begins(before, at, letter))?;
-    let second = after.chars().next()?;
-    let whole = begins(text, seam, second);
-    let mut rest = after.char_indices().skip(1);
-    let end = rest.find(|&(at, letter)| begins(after, at, letter)).map_or(after.len(), |(at, _)| at);
-    (whole && in_line(first) && in_line(second)).then_some([start, seam + end])
 }
 
 fn standing(run: &str, roman: RomanDirection, vertical: bool) -> impl Iterator<Item = (&str, Option<GlyphOrientation>)> {
