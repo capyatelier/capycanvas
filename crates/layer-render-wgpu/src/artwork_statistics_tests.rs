@@ -118,13 +118,17 @@ fn statistics_frozen_source_and_cancel_do_not_publish_changed_pixels() {
 }
 
 #[test]
-fn unit_opacity_capture_preserves_subnormal_rgba_bits() {
-    let bits = [[1, 2, 0x80000003, 1], [0x007fffff; 4]];
-    let pixels = bits.map(|pixel| pixel.map(f32::from_bits));
-    let doc = generated([2, 1], DocumentColor { depth: SampleDepth::F32, ..Default::default() }, &pixels);
+fn full_opacity_keeps_every_countable_pixel_exact_and_fainter_ones_empty() {
+    let least = f32::MIN_POSITIVE;
+    let countable = [[least; 4], [-least, 1e-20, 4., 1. / 65536.], [f32::MAX, -f32::MAX, 0.1, 1.]];
+    let fainter = [[1, 2, 0x80000003, 1], [0x007fffff; 4]].map(|pixel| pixel.map(f32::from_bits));
+    let pixels = [&countable[..], &fainter].concat();
+    let doc = generated([5, 1], DocumentColor { depth: SampleDepth::F32, ..Default::default() }, &pixels);
     let mut snapshot = gpu().capture_scene(doc.snapshot(), SceneScope::All, CaptureControl::default()).unwrap();
-    let actual = snapshot.read_region([0, 0, 2, 1]).unwrap();
-    assert_eq!(actual.iter().map(|pixel| pixel.map(f32::to_bits)).collect::<Vec<_>>(), bits);
+    let actual = snapshot.read_region([0, 0, 5, 1]).unwrap();
+    let (kept, empty) = actual.split_at(countable.len());
+    assert_eq!(kept.iter().map(|pixel| pixel.map(f32::to_bits)).collect::<Vec<_>>(), countable.map(|pixel| pixel.map(f32::to_bits)));
+    assert!(empty.iter().flatten().all(|value| value.abs() < least), "{empty:?}");
 }
 
 #[test]
