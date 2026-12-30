@@ -116,6 +116,16 @@ impl Effector {
         })
     }
 
+    fn only_pressure(&self) -> bool { self.drivers & !Dynamic::Pressure.bit() == 0 }
+
+    fn under_pressure(&self) -> Option<Vec<(f32, f32)>> {
+        let floor = self.floor(Dynamic::Pressure).filter(|floor| *floor < 1.0)?;
+        let drawn = self.curves[Dynamic::Pressure as usize].as_deref().unwrap_or(&STRAIGHT_RESPONSE);
+        let line = |x: f32| (x, drawn[0].1 + (drawn[drawn.len() - 1].1 - drawn[0].1) * x);
+        let drawn = if drawn.len() > 2 { drawn.to_vec() } else { (0..16).map(|i| line(i as f32 / 15.0)).collect() };
+        Some(drawn.into_iter().map(|(x, y)| (x, floor + (1.0 - floor) * y)).collect())
+    }
+
     fn random_floor_alone(&self) -> Option<i32> { (self.drivers == Dynamic::Random.bit()).then_some(self.floors[Dynamic::Random as usize]) }
 }
 
@@ -1071,6 +1081,17 @@ fn tilt_rule(rule: &TiltRule, base_roundness: f32) -> Option<Rule> {
     })
 }
 
+fn follow_pressure(settings: &mut BTreeMap<String, f32>, responses: &mut Responses, base: &'static str, shares: &[(f32, f32)]) {
+    let (least, most) = shares.iter().fold((f32::INFINITY, 0.0f32), |(least, most), &(_, y)| (least.min(y), most.max(y)));
+    settings.insert(base.into(), most);
+    if most <= least { return; }
+    let key = format!("{base}@pressure");
+    settings.insert(key.clone(), (most - least) / most);
+    let Some(layer_ui::BrushCurveKey::Setting(key)) = layer_ui::BrushCurveKey::parse(&key) else { return };
+    let curve: Vec<_> = shares.iter().map(|&(x, y)| (x, (y - least) / (most - least))).collect();
+    responses.push((5, PenInput::Pressure, key, normalize_capy_curve(&curve).unwrap_or_else(|| LINEAR_CURVE.to_vec())));
+}
+
 fn spray_reach_rules(eff: &Effector, random_min: Option<f64>) -> Vec<Rule> {
     let mut rules = Vec::new();
     let mul = |id: &str, by, curve, least| Rule {
@@ -1484,6 +1505,7 @@ pub fn read_sut(
                 }
             })
             .flatten();
+        let one_particle = separate_particles.is_some() && num("brushspraydensity") == Some(1.0) && effector("brushspraydensityeffector").is_none_or(|eff| eff.drivers == 0);
         if let Some(([size, jitter, spacing, across, swing], reach_eff)) = separate_particles {
             settings.insert("size@pressure".into(), 0.0);
             settings.remove("size@speed");
@@ -1609,25 +1631,27 @@ pub fn read_sut(
             let density = if mode == SMEAR { 1.0 } else { share("brushmixalpha") };
             let pigment = num("brushcolormixingmode").is_some_and(|v| v == 1.0)
                 || num("brushlmslinearity").is_some_and(|v| v > 0.0);
-            let untextured = matches!(texture, Some(SavedBrushTexture::Off));
-            let driven_mix = ["brushmixcoloreffector", "brushmixalphaeffector", "brushmixcolorextensioneffector"]
-                .into_iter()
-                .any(|column| effector(column).is_some_and(|e| e.drivers != 0));
-            let one_load = untextured
+            let bare_stamps = matches!(texture, Some(SavedBrushTexture::Off)) || settings.get("grain_placement") == Some(&(GrainPlacement::PerStroke as u8 as f32));
+            let driven = |column: &str| effector(column).filter(|eff| eff.drivers != 0);
+            let one_load = bare_stamps
                 && mode == 0
                 && density > 0.0
                 && !pigment
                 && num("usedualbrush").is_none_or(|v| v == 0.0)
                 && num("compositemode").is_none_or(|v| v == 0.0)
                 && num("brushadjustflowbyinterval").is_none_or(|v| v == 0.0)
-                && num("brushusespray").is_none_or(|v| v == 0.0)
-                && !driven_mix;
+                && (one_particle || num("brushusespray").is_none_or(|v| v == 0.0))
+                && ["brushmixcoloreffector", "brushmixalphaeffector"].into_iter().filter_map(driven).all(|eff| eff.only_pressure())
+                && driven("brushmixcolorextensioneffector").is_none();
             if one_load {
                 let (amount, stretch) = (share("brushmixcolor"), share("brushmixcolorextension"));
                 let kept = 20.0 * stretch;
+                let pressed = |column: &str| driven(column).and_then(|eff| eff.under_pressure()).unwrap_or_else(|| vec![(0.0, 1.0), (1.0, 1.0)]);
+                let charge: Vec<_> = pressed("brushmixcoloreffector").into_iter().map(|(x, y)| (x, (amount * y).powi(2))).collect();
+                let dilution: Vec<_> = pressed("brushmixalphaeffector").into_iter().map(|(x, y)| (x, 1.0 - density * y)).collect();
+                follow_pressure(&mut settings, &mut responses, "charge", &charge);
+                follow_pressure(&mut settings, &mut responses, "dilution", &dilution);
                 settings.extend([
-                    ("charge", amount * amount),
-                    ("dilution", 1.0 - density),
                     ("pull", kept / (1.0 + kept)),
                     ("attack", 1.0),
                     ("overlap", BrushAccumulation::Flow as u8 as f32),

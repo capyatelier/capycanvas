@@ -506,6 +506,8 @@ const DYNAMICS: &[DynamicRow] = dynamics_table![
     ("grain_edge_softness", GrainEdgeSoftness),
     ("grain_texture_width", GrainTextureWidth),
     ("pull", Pull),
+    ("charge", Deposit),
+    ("dilution", Dilution),
     ("strength", DeformStrength),
 ];
 

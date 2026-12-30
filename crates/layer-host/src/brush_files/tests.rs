@@ -6430,7 +6430,7 @@ fn clip_studio_colored_ribbons_handle_rotation_mixed_kinds_bounds_and_budget() {
 }
 
 #[test]
-fn clip_studio_untextured_normal_blend_maps_to_mix_as_one_and_exclusions_keep_legacy() {
+fn clip_studio_normal_blend_maps_to_mix_as_one_and_exclusions_keep_legacy() {
     let slot = |key: &str| {
         let path = utf16le(key);
         [&((8 + path.len()) as i32).to_be_bytes()[..], &(path.len() as i32).to_be_bytes(), &path].concat()
@@ -6439,7 +6439,7 @@ fn clip_studio_untextured_normal_blend_maps_to_mix_as_one_and_exclusions_keep_le
     let paper_png = layer_core::tip_masks::encode_tip_png(8, 8, &[180u8; 64]).unwrap();
     let paper_mat = make_tar(&[("thumbnail/thumbnail.png", &paper_png)]);
     let eff = |drivers: u32| -> Vec<u8> {
-        [40u32, 0, drivers, 50, 100, 100, 100, 0, 0, 0].iter().flat_map(|w| w.to_be_bytes()).collect()
+        [40u32, 0, drivers, 25, 100, 100, 100, 0, 0, 0].iter().flat_map(|w| w.to_be_bytes()).collect()
     };
 
     let import_case = |extra_cols: &str, extra_vals: Vec<SqlValue>, with_mat: bool| -> (layer_core::recipe::Recipe, layer_core::BrushSnapshot) {
@@ -6497,18 +6497,45 @@ fn clip_studio_untextured_normal_blend_maps_to_mix_as_one_and_exclusions_keep_le
     assert!(zero_amount_snap.wet_mix.mix_as_one);
     assert!((zero_amount_snap.wet_mix.charge - 0.0).abs() < 1e-6 && (zero_amount_snap.wet_mix.dilution - 0.6).abs() < 1e-6);
 
+    let texture = ", TextureImage BLOB, TextureCompositeMode INTEGER, TextureDensity REAL, TextureForPlot INTEGER";
+    let textured = |plot| vec![SqlValue::Blob(tex_ref.clone()), SqlValue::Int(3), SqlValue::Real(40.0), SqlValue::Int(plot)];
+    let (_, whole) = import_case(texture, textured(0), true);
+    assert_eq!((whole.wet_mix.mix_as_one, whole.grain.as_ref().map(|grain| grain.placement)), (true, Some(layer_core::GrainPlacement::PerStroke)));
+
+    let spray = ", BrushUseSpray INTEGER, BrushRibbon INTEGER, BrushSprayDensity INTEGER, BrushSpraySize REAL, BrushSpraySizeSyncBrushSize INTEGER, BrushSizeUnit INTEGER, BrushSpraySizeUnit INTEGER, BrushSprayUseFixedPoint INTEGER, BrushAdjustFlowByInterval INTEGER, BrushUseIn INTEGER, BrushUseOut INTEGER";
+    let sprayed = |count| [1, 0, count, 40, 0, 0, 0, 0, 0, 0, 0].map(SqlValue::Int).to_vec();
+    let (_, single) = import_case(spray, sprayed(1), false);
+    assert!(single.wet_mix.mix_as_one && single.shape.count == 1 && single.diameter == 40.0 && single.path.scatter_radial);
+
+    let pressed = |amount: u32, density: u32| {
+        let columns = ", BrushMixColorEffector BLOB, BrushMixAlphaEffector BLOB";
+        let (recipe, snap) = import_case(columns, [amount, density].map(|drivers| SqlValue::Blob(eff(drivers))).to_vec(), false);
+        assert!(snap.wet_mix.mix_as_one);
+        assert_eq!(layer_core::recipe::compile(&recipe, &|_, _| None).unwrap().brush.mappings, snap.mappings);
+        [0.0, 0.5, 1.0].map(|pressure| {
+            let at = |target, base: f32| snap.mappings.iter().filter(|rule| rule.target == target && rule.sensor == layer_core::BrushSensor::Pressure)
+                .fold(base, |value, rule| value * (rule.curve.sample(pressure) * rule.output_scale + rule.output_bias));
+            [at(layer_core::BrushTarget::Deposit, snap.wet_mix.charge), at(layer_core::BrushTarget::Dilution, snap.wet_mix.dilution)]
+        })
+    };
+    let expect = |found: [[f32; 2]; 3], shares: [[f32; 2]; 3]| for (found, [amount, density]) in found.into_iter().zip(shares) {
+        assert!((found[0] - (0.5 * amount).powi(2)).abs() < 2e-3 && (found[1] - (1.0 - 0.33 * density)).abs() < 2e-3, "{found:?} for {amount} {density}");
+    };
+    expect(pressed(0x10, 0x10), [[0.25, 0.25], [0.625, 0.625], [1.0, 1.0]]);
+    expect(pressed(0x10, 0), [[0.25, 1.0], [0.625, 1.0], [1.0, 1.0]]);
+    expect(pressed(0, 0x10), [[1.0, 0.25], [1.0, 0.625], [1.0, 1.0]]);
+
     let exclusions: &[(&str, &str, Vec<SqlValue>, bool)] = &[
-        ("resolved texture", ", TextureImage BLOB, TextureCompositeMode INTEGER, TextureDensity REAL, TextureForPlot INTEGER", vec![SqlValue::Blob(tex_ref), SqlValue::Int(3), SqlValue::Real(40.0), SqlValue::Int(0)], true),
+        ("texture on every stamp", texture, textured(1), true),
         ("dual tips", ", UseDualBrush INTEGER", vec![SqlValue::Int(1)], false),
         ("behind blend", ", CompositeMode INTEGER", vec![SqlValue::Int(31)], false),
         ("multiply blend", ", CompositeMode INTEGER", vec![SqlValue::Int(2)], false),
         ("pigment mode", ", BrushColorMixingMode INTEGER", vec![SqlValue::Int(1)], false),
         ("pigment lms", ", BrushLmsLinearity REAL", vec![SqlValue::Real(0.5)], false),
         ("adjusted flow", ", BrushAdjustFlowByInterval INTEGER", vec![SqlValue::Int(1)], false),
-        ("spray count 1", ", BrushUseSpray INTEGER, BrushSprayDensity INTEGER, BrushSpraySize REAL", vec![SqlValue::Int(1), SqlValue::Int(1), SqlValue::Real(40.0)], false),
-        ("spray count 4", ", BrushUseSpray INTEGER, BrushSprayDensity INTEGER, BrushSpraySize REAL", vec![SqlValue::Int(1), SqlValue::Int(4), SqlValue::Real(40.0)], false),
-        ("amount dynamics", ", BrushMixColorEffector BLOB", vec![SqlValue::Blob(eff(0x10))], false),
-        ("density dynamics", ", BrushMixAlphaEffector BLOB", vec![SqlValue::Blob(eff(0x10))], false),
+        ("four particles at once", spray, sprayed(4), false),
+        ("amount by pressure and at random", ", BrushMixColorEffector BLOB", vec![SqlValue::Blob(eff(0x90))], false),
+        ("density by tilt", ", BrushMixAlphaEffector BLOB", vec![SqlValue::Blob(eff(0x20))], false),
         ("stretch dynamics", ", BrushMixColorExtensionEffector BLOB", vec![SqlValue::Blob(eff(0x10))], false),
     ];
     for (label, cols, vals, with_mat) in exclusions {
