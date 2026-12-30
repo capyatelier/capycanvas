@@ -20,7 +20,7 @@ use wgpu::util::DeviceExt;
 const EDGE_CASES_BIN: &[u8] = include_bytes!("../fixtures/snap_edge_cases.bin");
 const WORKING_SIDE: u32 = 1024;
 
-fn readback_u32_range(r: &WgpuRasterizer, src: &wgpu::Buffer, offset_words: u64, count: usize) -> Vec<u32> {
+pub(super) fn readback_u32_range(r: &WgpuRasterizer, src: &wgpu::Buffer, offset_words: u64, count: usize) -> Vec<u32> {
     let bytes = (count * 4) as u64;
     let staging = r.device.create_buffer(&wgpu::BufferDescriptor {
         label: Some("snap test readback"),

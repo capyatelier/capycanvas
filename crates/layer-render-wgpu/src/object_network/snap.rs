@@ -1,6 +1,6 @@
 use super::answer::answer_working_bytes;
 use super::reading::{self, ReadingSizes};
-use super::steps::{InFlightCounter, pipelines};
+use super::steps::{Dispatch, InFlightCounter, PipeKey, pipelines};
 use super::weights::small_shape;
 use crate::{
     FramePacket, GpuRasterError, PAGE_SIZE, PipelineDevice, PixelRect, WgpuRasterizer,
@@ -562,6 +562,11 @@ fn edge_settle_peak_bytes([w, h]: [u32; 2], capture_page: u64) -> u64 {
     }
 }
 
+fn finalize_small_rgb(device: &PipelineDevice, snap: &SnapPipelines, encoder: &mut CommandEncoder, [w, h]: [u32; 2], accum: &wgpu::Buffer, rgb: &wgpu::Buffer) {
+    snap.buf(device, encoder, "finalize_small_rgb", Params { size: [w, h, 0, 0], ..Default::default() },
+        [Some(accum), None, Some(rgb), None], [w.div_ceil(8), h.div_ceil(8)]);
+}
+
 fn region_pages(w: u32, h: u32) -> VecDeque<[u32; 4]> {
     let mut pages = VecDeque::new();
     let mut ty0 = 0u32;
@@ -615,7 +620,7 @@ impl AreaSettle {
         let [rx, ry, rw, rh] = area.region;
         if rx.saturating_add(rw) > r.document_extent[0] || ry.saturating_add(rh) > r.document_extent[1] { return Err(GpuRasterError::InvalidExtent); }
         if !edge_fits([rw, rh], &r.device.limits()) { return Err(GpuRasterError::StrokeMemory); }
-        let (_, frame, scope) = r.resolve_pinned_snap_frame(&settle.source, stroke).ok_or(GpuRasterError::InvalidExtent)?;
+        let (resolved, frame, scope) = r.resolve_pinned_snap_frame(&settle.source, stroke).ok_or(GpuRasterError::InvalidExtent)?;
         let capture_page = crate::texture_bytes_for(wgpu::Extent3d { width: PAGE_SIZE, height: PAGE_SIZE, depth_or_array_layers: 1 }, 1, wgpu::TextureDimension::D2, r.device.working_format());
         let peak = edge_settle_peak_bytes([rw, rh], capture_page);
         let reservation = Arc::new(
@@ -650,13 +655,31 @@ impl AreaSettle {
         } else {
             let small_accum = buffer(&r.device, u64::from(ew) * u64::from(eh) * 16, "paint area small accum");
             let small_rgb = buffer(&r.device, u64::from(ew) * u64::from(eh) * 4, "paint area small rgb");
-            encoder.clear_buffer(&small_accum, 0, None);
             let reach = (f64::from(ew.max(eh)) / 256.0).round_ties_even() as u32 + 1;
             let mut solve = Box::new(EdgeSolve::new(&r.device, EdgeConfig { origin: [rx, ry], w: ew, h: eh, sw: ew, sh: eh, reach, paged_rgb: false, from_coarse: false }));
             solve.build_band(&r.device, &snap, &mut encoder, &chosen, &painted);
             solve.stage = EdgeStage::SampleRgb;
-            let staging = solve.mark_rgb_pages(&r.device, &snap, &mut encoder, rw, rh);
-            (AreaSettleStage::Done, Some((staging, small_accum, small_rgb, cert, chosen, painted, solve)))
+            let half = if rw.max(rh) >= 2 * WORKING_SIDE { r.half_page_view(&resolved, stroke, area.region) } else { None };
+            if let Some(half) = half {
+                pipelines(&r.device).encode(&r.device, &mut encoder, Dispatch {
+                    key: PipeKey::PreprocessHalf,
+                    params: Params {
+                        size: [ew, ew, eh, eh << 16],
+                        aux: [rx | (ry << 16), rw | (rh << 16), r.document_extent[0].div_ceil(2) | (r.document_extent[1].div_ceil(2) << 16), 0],
+                        ..Default::default()
+                    },
+                    inputs: [None, None, None],
+                    output: &small_accum,
+                    texture: Some(&half),
+                    groups: [ew.div_ceil(8), eh.div_ceil(8)],
+                });
+                finalize_small_rgb(&r.device, &snap, &mut encoder, [ew, eh], &small_accum, &small_rgb);
+                (AreaSettleStage::CoarseEdge { small_extent: [ew, eh], small_rgb, cert, chosen, painted, solve }, None)
+            } else {
+                encoder.clear_buffer(&small_accum, 0, None);
+                let staging = solve.mark_rgb_pages(&r.device, &snap, &mut encoder, rw, rh);
+                (AreaSettleStage::Done, Some((staging, small_accum, small_rgb, cert, chosen, painted, solve)))
+            }
         };
         r.uploads.finish(&encoder);
         r.metrics.command_passes += encoder.pass_count();
@@ -891,9 +914,7 @@ impl AreaSettle {
                     done_here += 1;
                 }
                 if pages.is_empty() {
-                    snap.buf(&r.device, &mut encoder, "finalize_small_rgb",
-                        Params { size: [sw, sh, 0, 0], ..Default::default() },
-                        [Some(&small_accum), None, Some(&small_rgb), None], [sw.div_ceil(8), sh.div_ceil(8)]);
+                    finalize_small_rgb(&r.device, &snap, &mut encoder, [sw, sh], &small_accum, &small_rgb);
                     self.submit(r, encoder);
                     self.stage = AreaSettleStage::CoarseEdge { small_extent: [sw, sh], small_rgb, cert, chosen, painted, solve };
                 } else {

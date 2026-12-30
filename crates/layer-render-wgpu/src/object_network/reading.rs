@@ -1483,6 +1483,15 @@ impl WgpuRasterizer {
         Some((half_extent, missing))
     }
 
+    pub(super) fn half_page_view(&self, target: &layer_render::RegionSource, stroke: u64, region: [u32; 4]) -> Option<wgpu::TextureView> {
+        let half = self.network_work.half_page.as_ref()?;
+        (half.extent == self.document_extent
+            && half.picture.matches_target(self, target, stroke)
+            && half.missing_tiles(region).is_empty()
+            && pipelines(&self.device).get(&self.device, PipeKey::PreprocessHalf).ready())
+            .then(|| half.view.clone())
+    }
+
     fn keep_look_reading(&mut self, reading: Box<Reading>, source: layer_render::RegionSource, stroke: u64, hold: &ReservationHold) -> bool {
         let Some(resolved) = reading.source.clone() else { return false; };
         let picture = LookPicture::new(source, resolved, reading.frame_eval.clone(), stroke);

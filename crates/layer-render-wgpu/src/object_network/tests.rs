@@ -3479,6 +3479,59 @@ fn half_page_4x_square_matches_cpu_half_size_average_within_one_level() {
 }
 
 #[test]
+fn the_rough_edge_reads_the_half_size_copy() {
+    use layer_render::CanvasRenderer;
+    let extent = [2048u32, 2048];
+    let mut doc = paint_document(extent, "half-page-edge");
+    let from_middle = |x: f32, y: f32| (x - 1024.0).hypot(y - 1024.0);
+    placement::set_source(
+        &mut doc,
+        layer_core::color::source::rgba8_source(extent, |x, y| {
+            let shade = ((x * 7 + y * 13) % 23) as u8;
+            if from_middle(x as f32, y as f32) <= 700.0 { [220 - shade, 80, 50 + shade, 255] } else { [30 + shade, 55, 95, 255] }
+        }),
+    );
+    let mut r = WgpuRasterizer::new_native_headless(Default::default()).unwrap();
+    r.load_object_weights(Arc::from(shipped_selection_weights())).unwrap();
+    crate::test_support::submit_settled(&mut r, FramePacket { reset_layers: true, ..packet(doc.scene(), extent) });
+    pollster::block_on(r.compilation.prepare_all(pipelines(&r.device).snap(&r.device).all().iter())).unwrap();
+    let source = layer_render::RegionSource::Scene { snapshot: doc.snapshot(), scope: SceneScope::All };
+    let cells = (0..96 * 96).map(|at| {
+        let [x, y] = [at % 96, at / 96].map(|cell| (cell as f32 + 0.5) * 2048.0 / 96.0);
+        ((710.0 - from_middle(x, y)) * 0.25).clamp(-6.0, 6.0)
+    });
+    let area = layer_render::PaintArea { region: [0, 0, 2048, 2048], side: 384, cells: cells.clone().collect(), settle: None };
+    let settle = layer_render::PaintSettle { source: source.clone(), marks: cells.map(|cell| u8::from(cell >= 6.0)).collect(), antialias: true };
+    let outline = |r: &mut WgpuRasterizer| {
+        let before = crate::test_support::PassCounts::snapshot();
+        let mut job = super::snap::AreaSettle::new(r, 1, &area, &settle).unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        let settled = loop {
+            assert!(std::time::Instant::now() < deadline, "edge settle timed out");
+            crate::test_support::settle_decodes(r);
+            if let Some((settled, _)) = job.step(r).unwrap() { break settled; }
+            crate::test_support::complete(r);
+        };
+        let captured = crate::test_support::PassCounts::snapshot().delta(before).capture_regions;
+        (super::snap_tests::readback_u32_range(r, &settled, 8, 512 * 2048), captured)
+    };
+    let (from_page, page_captures) = outline(&mut r);
+    drive_look(&mut r, &layer_render::LookRequest {
+        id: 1,
+        stroke: 1,
+        source,
+        region: area.region,
+        side: area.side,
+        points: Arc::from([layer_render::SnapPoint { x: 1024.0, y: 1024.0, adding: true }]),
+        marks: Arc::from([]),
+        previous: None,
+    });
+    let (from_copy, copy_captures) = outline(&mut r);
+    assert_eq!(from_copy, from_page);
+    assert!(copy_captures * 3 < page_captures * 2, "{copy_captures} of {page_captures}");
+}
+
+#[test]
 fn half_page_chain_captures_only_missing_tiles_and_survives_selection_change() {
     use layer_render::CanvasRenderer;
     let extent = [1536u32, 1024u32];
