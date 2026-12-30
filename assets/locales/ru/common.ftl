@@ -623,7 +623,7 @@ common-stroke-input-limit = Мазок достиг предела ввода и
 common-stroke-memory = Недостаточно памяти, чтобы рисовать здесь. Закройте другой рисунок, чтобы освободить память.
 common-brush-unavailable = Эта кисть недоступна на этом устройстве. Выберите другую кисть.
 
-native-color-stroke-recording-file-type = Запись мазков Capy
+native-color-stroke-recording-file-type = Запись мазков { common-app-name }
 
 native-header-recovery-help = Восстановление заголовка окна: меню и настройка
 

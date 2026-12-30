@@ -447,7 +447,7 @@ common-stroke-input-limit = ストロークが入力上限に達したため終�
 common-stroke-memory = ここで描くためのメモリが足りません。メモリを空けるには、ほかの描画を閉じてください。
 common-brush-unavailable = このブラシはこのデバイスでは使えません。別のブラシを選んでください。
 
-native-color-stroke-recording-file-type = Capy ストローク記録
+native-color-stroke-recording-file-type = { common-app-name }ストローク記録
 
 native-header-recovery-help = タイトルバーの復元：メニューとカスタマイズ
 

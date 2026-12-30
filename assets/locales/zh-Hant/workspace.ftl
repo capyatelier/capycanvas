@@ -25,7 +25,7 @@ workspace-size-large = 大
 workspace-builtin-painter = 素描
 workspace-builtin-illustrator = 繪畫
 workspace-builtin-photographer = 照片
-workspace-header-capy = Capy（專注模式）
+workspace-header-capy = 水豚（專注模式）
 workspace-header-menu = 主選單
 workspace-header-menu-labels = 選單標籤
 workspace-header-settings = 設定
@@ -526,7 +526,7 @@ workspace-header-size-tooltip = 標題列大小：{ $size }
 
 workspace-header-drag-component = 將{ $item }拖入標題列
 
-workspace-header-component-capy = Capy
+workspace-header-component-capy = 水豚
 
 workspace-header-more-left = 標題列左側的更多項目
 
@@ -702,7 +702,7 @@ workspace-bubble-edit-palettes = 編輯調色盤…
 
 diagnostics-fps = FPS
 diagnostics-submitted-fps = 提交 FPS
-diagnostics-cpu-tip = Capy 準備每個畫布影格所需的時間。
+diagnostics-cpu-tip = { common-app-name }準備每個畫布影格所需的時間。
 diagnostics-gpu-tip = 顯示卡繪製每個畫布影格所需的時間。
 diagnostics-gpu-unavailable-tip = 此顯示卡不回報時間。
 diagnostics-gpu-browser-tip = 此瀏覽器不回報 GPU 時間。
@@ -741,14 +741,14 @@ diagnostics-memory-stale = { $seconds } 秒前
 diagnostics-memory-in-use = 使用中
 diagnostics-memory-rest = App 其餘部分
 diagnostics-memory-peak-label = 峰值
-diagnostics-memory-available = 可供 Capy 使用
+diagnostics-memory-available = 可供{ common-app-name }使用
 diagnostics-memory-key-in-use = 實色。目前檢視和編輯正在使用
 diagnostics-memory-key-cache = 淺色。記憶體不足時釋放的快取
 diagnostics-memory-key-rest = 灰色。App 本身和顯示卡驅動程式
-diagnostics-memory-key-allowance = 刻度。Capy 開始釋放快取的位置
+diagnostics-memory-key-allowance = 刻度。{ common-app-name }開始釋放快取的位置
 diagnostics-memory-shared-with = 與 { $gpu } 共用。
 diagnostics-memory-browser-gpu = 瀏覽器未說明此 GPU 是否有獨立記憶體，因此計入此條。
-diagnostics-memory-tracked-only = 無法取得系統總量，因此該條顯示 Capy 本身的用量。
+diagnostics-memory-tracked-only = 無法取得系統總量，因此該條顯示{ common-app-name }本身的用量。
 
 workspace-phone-swap-sides = 交換兩側
 workspace-phone-title-bar-unavailable = 手機版面配置中無法編輯標題列

@@ -447,7 +447,7 @@ common-stroke-input-limit = 筆畫達到輸入上限，已結束。已繪製的�
 common-stroke-memory = 記憶體不足，無法在此處繪畫。請關閉其他繪圖以釋放記憶體。
 common-brush-unavailable = 此筆刷在此裝置上無法使用。請選擇其他筆刷。
 
-native-color-stroke-recording-file-type = Capy 筆畫記錄
+native-color-stroke-recording-file-type = { common-app-name }筆畫記錄
 
 native-header-recovery-help = 標題列復原：選單與自訂
 

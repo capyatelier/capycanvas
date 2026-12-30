@@ -399,7 +399,7 @@ common-stroke-input-limit = เส้นถึงขีดจำกัดกา�
 common-stroke-memory = หน่วยความจำไม่พอสำหรับการวาดตรงนี้ ปิดภาพวาดอื่นเพื่อเพิ่มหน่วยความจำว่าง
 common-brush-unavailable = พู่กันนี้ใช้ไม่ได้บนอุปกรณ์นี้ เลือกพู่กันอื่น
 
-native-color-stroke-recording-file-type = การบันทึกเส้นของ Capy
+native-color-stroke-recording-file-type = การบันทึกเส้นของ { common-app-name }
 
 native-header-recovery-help = กู้คืนแถบชื่อเรื่อง: เมนูและการปรับแต่ง
 

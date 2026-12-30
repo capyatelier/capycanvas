@@ -22,7 +22,7 @@ gallery-stack-item-count = { $count ->
    *[many] { $count } элементов
 }
 gallery-files-all = Все изображения
-gallery-files-drawings = Рисунки Capy
+gallery-files-drawings = Рисунки { common-app-name }
 gallery-no-drawings = Нет рисунков
 gallery-recently-deleted = Недавно удалённые
 gallery-recently-deleted-note = Рисунки отсюда удаляются через 30 дней.
@@ -65,7 +65,7 @@ gallery-folder-on-my-iphone = На iPhone
 gallery-notice-conflict = Сохранены обе копии «{ $name }». Ваша копия сохранена как «{ $copy }».
 gallery-notice-icloud-off = iCloud Drive выключен. Новые рисунки сохраняются на этом устройстве.
 gallery-notice-icloud-on = iCloud Drive включён. Новые рисунки сохраняются в iCloud Drive.
-gallery-notice-safari-storage = Safari может удалить рисунки, хранящиеся в браузере, если не открывать Capy Canvas 7 дней. Добавьте приложение на экран «Домой» или экспортируйте копии.
+gallery-notice-safari-storage = Safari может удалить рисунки, хранящиеся в браузере, если не открывать { common-app-name } 7 дней. Добавьте приложение на экран «Домой» или экспортируйте копии.
 gallery-banner-unreachable = Не удаётся открыть { $folder }. Пока новые рисунки сохраняются в разделе «{ $place }».
 gallery-banner-unreachable-no-fallback = Не удаётся открыть ваши рисунки. Сохраните копию в другое место, чтобы не потерять изменения.
 gallery-banner-read-only = Папка с рисунками доступна только для чтения. Сохраните копию в другое место, чтобы не потерять изменения.
@@ -106,7 +106,7 @@ gallery-action-new-folder-prompt = Новая папка…
 gallery-import-progress = Преобразование { $current } из { $total }
 gallery-import-tile-pending = Преобразование…
 gallery-import-file-title = Импортировать «{ $name }»?
-gallery-import-file-body = Из файла будет создан новый рисунок Capy Canvas. Исходный файл останется без изменений.
+gallery-import-file-body = Из файла будет создан новый рисунок { common-app-name }. Исходный файл останется без изменений.
 gallery-a11y-importable = { $name }, файл для импорта
 gallery-import-summary-title = { $count ->
     [one] Импортирован { $count } рисунок

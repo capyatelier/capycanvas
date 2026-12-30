@@ -47,7 +47,9 @@ domains and file-format identities use their canonical names.
 | English and the other Latin-script languages | Capy Canvas |
 
 Chinese uses the animal's name. Japanese uses the approved short name; the other
-languages retain the full brand. Do not create additional abbreviations.
+languages retain the full brand. Where English says "Capy" alone, for the
+capybara in the header, use 카피, Капи, คาปิ or 水豚; Japanese keeps カピカン. Do
+not create additional abbreviations.
 
 `tools/build/app_names.py` derives Android launcher strings, Apple
 `InfoPlist.strings`, Linux desktop/AppStream text and packaged web manifest

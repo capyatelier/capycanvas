@@ -25,7 +25,7 @@ workspace-size-large = 大
 workspace-builtin-painter = スケッチ
 workspace-builtin-illustrator = ペイント
 workspace-builtin-photographer = 写真
-workspace-header-capy = Capy（集中モード）
+workspace-header-capy = { common-app-name }（集中モード）
 workspace-header-menu = メインメニュー
 workspace-header-menu-labels = メニュー名
 workspace-header-settings = 設定
@@ -526,7 +526,7 @@ workspace-header-size-tooltip = タイトルバーのサイズ：{ $size }
 
 workspace-header-drag-component = { $item }をタイトルバーにドラッグ
 
-workspace-header-component-capy = Capy
+workspace-header-component-capy = { common-app-name }
 
 workspace-header-more-left = タイトルバー左側のその他の項目
 
@@ -702,7 +702,7 @@ workspace-bubble-edit-palettes = パレットを編集…
 
 diagnostics-fps = FPS
 diagnostics-submitted-fps = 送信 FPS
-diagnostics-cpu-tip = Capyが各キャンバスフレームの準備にかかる時間です。
+diagnostics-cpu-tip = { common-app-name }が各キャンバスフレームの準備にかかる時間です。
 diagnostics-gpu-tip = グラフィックスカードが各キャンバスフレームの描画にかかる時間です。
 diagnostics-gpu-unavailable-tip = このグラフィックスカードは時間を報告しません。
 diagnostics-gpu-browser-tip = このブラウザーはGPUの時間を報告しません。
@@ -741,14 +741,14 @@ diagnostics-memory-stale = { $seconds } 秒前
 diagnostics-memory-in-use = 使用中
 diagnostics-memory-rest = アプリのその他
 diagnostics-memory-peak-label = ピーク
-diagnostics-memory-available = Capyが使用可能
+diagnostics-memory-available = { common-app-name }が使用可能
 diagnostics-memory-key-in-use = 塗り。現在の表示と編集で使用中
 diagnostics-memory-key-cache = 淡色。メモリ不足時に解放されるキャッシュ
 diagnostics-memory-key-rest = 灰色。アプリ本体とグラフィックスドライバー
-diagnostics-memory-key-allowance = 目盛り。Capyがキャッシュの解放を始める位置
+diagnostics-memory-key-allowance = 目盛り。{ common-app-name }がキャッシュの解放を始める位置
 diagnostics-memory-shared-with = { $gpu }と共有しています。
 diagnostics-memory-browser-gpu = このGPUに専用メモリーがあるかブラウザーが報告しないため、このバーに含めます。
-diagnostics-memory-tracked-only = システム全体の値を取得できないため、バーはCapy自身の使用量を示します。
+diagnostics-memory-tracked-only = システム全体の値を取得できないため、バーは{ common-app-name }自身の使用量を示します。
 
 workspace-phone-swap-sides = 左右を入れ替え
 workspace-phone-title-bar-unavailable = スマートフォンのレイアウトではタイトルバーを編集できません

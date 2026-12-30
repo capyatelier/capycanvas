@@ -25,7 +25,7 @@ workspace-size-large = 크게
 workspace-builtin-painter = 스케치
 workspace-builtin-illustrator = 페인팅
 workspace-builtin-photographer = 사진
-workspace-header-capy = Capy(집중 모드)
+workspace-header-capy = 카피(집중 모드)
 workspace-header-menu = 주 메뉴
 workspace-header-menu-labels = 메뉴 이름
 workspace-header-settings = 환경 설정
@@ -526,7 +526,7 @@ workspace-header-size-tooltip = 제목 표시줄 크기: { $size }
 
 workspace-header-drag-component = { $item } 항목을 제목 표시줄로 드래그
 
-workspace-header-component-capy = Capy
+workspace-header-component-capy = 카피
 
 workspace-header-more-left = 제목 표시줄 왼쪽의 더 많은 항목
 
@@ -702,7 +702,7 @@ workspace-bubble-edit-palettes = 팔레트 편집…
 
 diagnostics-fps = FPS
 diagnostics-submitted-fps = 제출 FPS
-diagnostics-cpu-tip = Capy가 각 캔버스 프레임을 준비하는 데 걸리는 시간입니다.
+diagnostics-cpu-tip = { common-app-name }가 각 캔버스 프레임을 준비하는 데 걸리는 시간입니다.
 diagnostics-gpu-tip = 그래픽 카드가 각 캔버스 프레임을 그리는 데 걸리는 시간입니다.
 diagnostics-gpu-unavailable-tip = 이 그래픽 카드는 시간을 보고하지 않습니다.
 diagnostics-gpu-browser-tip = 이 브라우저는 GPU 시간을 보고하지 않습니다.
@@ -741,14 +741,14 @@ diagnostics-memory-stale = { $seconds }초 전
 diagnostics-memory-in-use = 사용 중
 diagnostics-memory-rest = 앱의 나머지
 diagnostics-memory-peak-label = 최대
-diagnostics-memory-available = Capy 사용 가능
+diagnostics-memory-available = { common-app-name } 사용 가능
 diagnostics-memory-key-in-use = 진한 색. 현재 화면과 편집에 사용 중
 diagnostics-memory-key-cache = 연한 색. 메모리가 부족하면 해제되는 캐시
 diagnostics-memory-key-rest = 회색. 앱 자체와 그래픽 드라이버
-diagnostics-memory-key-allowance = 눈금. Capy가 캐시를 해제하기 시작하는 지점
+diagnostics-memory-key-allowance = 눈금. { common-app-name }가 캐시를 해제하기 시작하는 지점
 diagnostics-memory-shared-with = { $gpu }와(과) 공유합니다.
 diagnostics-memory-browser-gpu = 브라우저가 이 GPU의 전용 메모리 여부를 알려 주지 않으므로 이 막대에 포함됩니다.
-diagnostics-memory-tracked-only = 시스템 전체 값을 알 수 없어 막대에 Capy 자체 사용량을 표시합니다.
+diagnostics-memory-tracked-only = 시스템 전체 값을 알 수 없어 막대에 { common-app-name } 자체 사용량을 표시합니다.
 
 workspace-phone-swap-sides = 좌우 바꾸기
 workspace-phone-title-bar-unavailable = 휴대폰 레이아웃에서는 제목 표시줄을 편집할 수 없습니다

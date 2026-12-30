@@ -61,6 +61,17 @@ fn catalogs_have_canonical_identities_and_format_without_errors() {
 }
 
 #[test]
+fn catalogs_with_a_translated_app_name_never_show_the_latin_one() {
+    for (locale, files) in CATALOGS {
+        let name = assert_formats(&bundle(locale, files), "common-app-name", &FluentArgs::new());
+        if name.contains("Capy") { continue; }
+        for (file, source) in *files {
+            for line in source.lines() { assert!(!line.contains("Capy"), "{locale}/{file}: {line}"); }
+        }
+    }
+}
+
+#[test]
 fn russian_counted_tools_follow_one_few_and_many_forms() {
     let files = CATALOGS.iter().find(|(locale, _)| *locale == "ru").unwrap().1;
     let bundle = bundle("ru", files);
