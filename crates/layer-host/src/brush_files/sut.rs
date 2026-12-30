@@ -899,6 +899,7 @@ pub(super) fn collect_ordered_nodes(db: &sqlite::Database<'_>, nodes: &Table) ->
 const RUNNING: i64 = 1;
 const SMEAR: i64 = 2;
 const CLOSEST_STAMPS: f32 = 0.02;
+const GAP_FLOW: f32 = 3.0;
 const STAMPS_KEPT_AT_FULL_STRETCH: f32 = 14.0;
 
 pub(super) fn paint_mixing(amount: f32, density: f32, stretch: f32, spacing: f32, bare: BareCanvas) -> [(&'static str, f32); 5] {
@@ -1465,7 +1466,7 @@ pub fn read_sut(
             && settings.get("taper") == Some(&(TaperMode::Off as u8 as f32))
             && num("brushspraysizesyncbrushsize").is_none_or(|v| v == 0.0)
             && auto_interval.is_some()
-            && ["brushsizeunit", "brushspraysizeunit", "brushsprayusefixedpoint", "brushadjustflowbyinterval"].into_iter().all(|k| num(k) == Some(0.0)))
+            && ["brushsizeunit", "brushspraysizeunit", "brushsprayusefixedpoint"].into_iter().all(|k| num(k) == Some(0.0)))
             .then(|| {
                 let pixels = |column: &str| num(column).filter(|v| (0.5..=2048.0).contains(v));
                 let (width, particle) = (pixels("brushsize")?, pixels("brushspraysize")?);
@@ -1640,7 +1641,6 @@ pub fn read_sut(
                 && !pigment
                 && num("usedualbrush").is_none_or(|v| v == 0.0)
                 && num("compositemode").is_none_or(|v| v == 0.0)
-                && num("brushadjustflowbyinterval").is_none_or(|v| v == 0.0)
                 && (one_particle || num("brushusespray").is_none_or(|v| v == 0.0))
                 && ["brushmixcoloreffector", "brushmixalphaeffector"].into_iter().filter_map(driven).all(|eff| eff.only_pressure())
                 && driven("brushmixcolorextensioneffector").is_none();
@@ -1687,6 +1687,12 @@ pub fn read_sut(
                 };
                 settings.insert("color_mixing".into(), f32::from(mix_space as u8));
             }
+        }
+        let one_ribbon = num("brushribbon") == Some(1.0) && num("brushusespray") != Some(1.0);
+        if num("brushadjustflowbyinterval") == Some(1.0) && !darkens_once && !one_ribbon {
+            let gap = settings.get("spacing").copied().unwrap_or(0.1) / thin_side;
+            let flow = settings.get("flow").copied().unwrap_or(1.0) * (gap * GAP_FLOW).min(1.0);
+            settings.insert("flow".into(), flow);
         }
         responses.sort_by_key(|response| response.0);
         let curves = [PenInput::Pressure, PenInput::Speed, PenInput::Random].into_iter()

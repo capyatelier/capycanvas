@@ -2491,6 +2491,29 @@ fn clip_studio_tips_blended_by_darken_never_build_up_within_a_stroke() {
 }
 
 #[test]
+fn clip_studio_density_adjusted_by_gap_thins_every_stamp_by_three_gaps() {
+    let measured = [
+        (30, 2, 0, 100, 0, 0, "stamps", 4), (30, 10, 0, 100, 0, 0, "stamps", 23), (30, 20, 0, 100, 0, 0, "stamps", 46), (30, 50, 0, 100, 0, 0, "stamps", 76), (10, 10, 0, 100, 0, 0, "stamps", 7),
+        (60, 10, 0, 100, 0, 0, "stamps", 46), (100, 2, 0, 100, 0, 0, "stamps", 15), (100, 10, 0, 100, 0, 0, "stamps", 76), (100, 50, 0, 100, 0, 0, "stamps", 255), (30, 0, 3, 100, 0, 0, "stamps", 9),
+        (30, 0, 2, 100, 0, 0, "stamps", 18), (30, 0, 1, 100, 0, 0, "stamps", 27), (30, 10, 0, 30, 0, 0, "stamps", 76), (30, 10, 0, 100, 1, 0, "stamps", 76), (30, 10, 0, 100, 0, 1, "stamps", 23),
+        (30, 5, 0, 30, 0, 0, "stamps", 38), (30, 10, 0, 100, 0, 0, "spray", 23), (30, 0, 2, 100, 0, 0, "spray", 18), (30, 10, 0, 100, 0, 0, "ribbon", 76),
+    ];
+    for (density, gap, auto, thickness, darken, mixing, kind, level) in measured {
+        let variant = [1, 100, density, gap, auto, thickness, darken, mixing, 0, 0, 0, 0, i64::from(kind == "spray"), 1, i64::from(kind == "ribbon"), 100, 20].map(SqlValue::Int).to_vec();
+        let db = test_database(&[
+            ("Node", "CREATE TABLE Node(NodeName TEXT, NodeVariantID INTEGER)", vec![vec![SqlValue::Text("Pen".into()), SqlValue::Int(1)]]),
+            ("Variant", "CREATE TABLE Variant(VariantID INTEGER, BrushSize REAL, BrushFlow REAL, BrushInterval REAL, BrushAutoIntervalType INTEGER, BrushThickness REAL, BrushBlendPatternByDarken INTEGER, \
+             BrushUseWaterColor INTEGER, CompositeMode INTEGER, BrushUseVectorEraser INTEGER, BrushEraseAllLayer INTEGER, BrushUseWaterEdge INTEGER, BrushUseSpray INTEGER, BrushAdjustFlowByInterval INTEGER, \
+             BrushRibbon INTEGER, BrushHardness REAL, BrushSpraySize REAL)", vec![variant]),
+        ]);
+        let read = read_sut(&db, "gap.sut", None, &mut BrushJobBudget::for_process(), &AtomicBool::new(false)).unwrap();
+        let brush = read.imported.pack.brushes[0].painted().unwrap();
+        assert!((brush.flow * 255.0 - level as f32).abs() <= 1.0, "{kind} density {density} gap {gap} auto {auto} thickness {thickness}: {} for {level}", brush.flow * 255.0);
+        assert_eq!(brush.wet_mix.mix_as_one, mixing == 1);
+    }
+}
+
+#[test]
 fn a_clip_studio_brush_keeps_its_anti_aliasing_level() {
     use layer_core::AntiAliasingStrength::{Medium, Strong, Weak};
     let pattern = [vec![0u8; 6], utf16le("0:data:block"), vec![0, 0]].concat();
@@ -6558,7 +6581,6 @@ fn clip_studio_normal_blend_maps_to_mix_as_one_and_exclusions_keep_legacy() {
         ("multiply blend", ", CompositeMode INTEGER", vec![SqlValue::Int(2)], false),
         ("pigment mode", ", BrushColorMixingMode INTEGER", vec![SqlValue::Int(1)], false),
         ("pigment lms", ", BrushLmsLinearity REAL", vec![SqlValue::Real(0.5)], false),
-        ("adjusted flow", ", BrushAdjustFlowByInterval INTEGER", vec![SqlValue::Int(1)], false),
         ("four particles at once", spray, sprayed(4), false),
         ("amount by pressure and at random", ", BrushMixColorEffector BLOB", vec![SqlValue::Blob(eff(0x90))], false),
         ("density by tilt", ", BrushMixAlphaEffector BLOB", vec![SqlValue::Blob(eff(0x20))], false),
