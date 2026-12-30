@@ -1709,7 +1709,33 @@ fn clip_studio_fixed_gaps_keep_their_own_pen_response() {
     assert!((pressure_response(fixed, layer_core::BrushTarget::Diameter, 0.5) - 0.65).abs() < 0.02);
     assert!((pressure_response(fixed, layer_core::BrushTarget::Spacing, 0.5) - 0.35).abs() < 0.02);
     let auto = brush("Auto");
-    assert_eq!((auto.settings["spacing"], auto.settings.get("spacing@pressure")), (0.10, None));
+    assert_eq!((auto.settings["spacing"], auto.settings.get("spacing@pressure")), (0.08, None));
+}
+
+#[test]
+fn clip_studio_automatic_gaps_follow_the_thin_side_and_the_softness_of_the_tip() {
+    let (wide, normal, narrow) = (1, 2, 3);
+    let rows = [
+        (100.0, 100.0, wide, 0.12), (100.0, 100.0, normal, 0.08), (100.0, 100.0, narrow, 0.04),
+        (90.0, 100.0, narrow, 0.05), (80.0, 100.0, wide, 0.18), (60.0, 100.0, narrow, 0.08), (50.0, 100.0, wide, 0.27),
+        (40.0, 100.0, narrow, 0.10), (30.0, 100.0, wide, 0.33), (20.0, 100.0, normal, 0.24), (10.0, 100.0, wide, 0.36), (1.0, 100.0, narrow, 0.12),
+        (100.0, 30.0, wide, 0.036), (100.0, 30.0, normal, 0.024), (100.0, 30.0, narrow, 0.012), (20.0, 30.0, wide, 0.108),
+        (100.0, 1.0, narrow, 0.005),
+    ];
+    let db = test_database(&[
+        ("Node", "CREATE TABLE Node(NodeName TEXT, NodeVariantID INTEGER)", (1..=rows.len() as i64).map(|id| vec![SqlValue::Text(id.to_string()), SqlValue::Int(id)]).collect()),
+        (
+            "Variant",
+            "CREATE TABLE Variant(VariantID INTEGER, BrushSize REAL, BrushHardness REAL, BrushThickness REAL, BrushInterval REAL, BrushAutoIntervalType INTEGER)",
+            rows.iter().zip(1..).map(|(&(hardness, thickness, gap, _), id)| vec![
+                SqlValue::Int(id), SqlValue::Real(100.0), SqlValue::Real(hardness), SqlValue::Real(thickness), SqlValue::Real(10.0), SqlValue::Int(gap),
+            ]).collect(),
+        ),
+    ]);
+    let read = read_sut(&db, "gaps.sut", None, &mut BrushJobBudget::for_process(), &AtomicBool::new(false)).unwrap();
+    for (brush, row) in read.manifest.brushes.iter().zip(rows) {
+        assert!((brush.settings["spacing"] - row.3).abs() < 1e-4, "{row:?}: {}", brush.settings["spacing"]);
+    }
 }
 
 mod procreate_path;
@@ -2765,13 +2791,13 @@ fn clip_studio_spray_fixed_particles_auto_gap_and_reach_dynamics() {
         (min_d, max_d, max_y)
     };
 
-    assert_eq!(settings_of("Messy300"), [Some(100.0), None, Some(0.05), Some(1.5), None, Some(-0.5)]);
-    assert_eq!(settings_of("AutoWide"), [Some(30.0), Some(0.333), Some(0.333), Some(2.0), None, Some(0.0)]);
-    assert_eq!(settings_of("AutoNormal"), [Some(30.0), Some(0.333), Some(0.133), Some(2.0), None, Some(0.0)]);
+    assert_eq!(settings_of("Messy300"), [Some(100.0), None, Some(0.04), Some(1.5), None, Some(-0.5)]);
+    assert_eq!(settings_of("AutoWide"), [Some(30.0), Some(0.333), Some(0.16), Some(2.0), None, Some(0.0)]);
+    assert_eq!(settings_of("AutoNormal"), [Some(30.0), Some(0.333), Some(0.107), Some(2.0), None, Some(0.0)]);
     assert_eq!(settings_of("FixedManual"), [Some(40.0), None, Some(0.25), Some(1.5), None, Some(0.0)]);
     assert_eq!(settings_of("FixedR100"), settings_of("FixedManual"));
-    assert_eq!(settings_of("PressureAndTilt"), [Some(20.0), None, Some(0.1), Some(2.5), None, Some(0.0)]);
-    assert_eq!(settings_of("PressureOnly"), [Some(40.0), None, Some(0.05), Some(1.5), None, Some(0.0)]);
+    assert_eq!(settings_of("PressureAndTilt"), [Some(20.0), None, Some(0.08), Some(2.5), None, Some(0.0)]);
+    assert_eq!(settings_of("PressureOnly"), [Some(40.0), None, Some(0.04), Some(1.5), None, Some(0.0)]);
 
     let messy = compiled_of("Messy300");
     assert_eq!(messy.path.particle_bias, -0.5);

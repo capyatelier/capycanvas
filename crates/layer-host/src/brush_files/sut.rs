@@ -1347,11 +1347,14 @@ pub fn read_sut(
                 }
             }
         };
+        let thin_side = if thickness > 1.0 { 1.0 / thickness } else { thickness.max(FLATTEST_TIP) };
+        let mut gap_scale = thin_side;
         if matches!(tip, SavedBrushTip::Round) && let Some(hardness) = percent("brushhardness", 0.0) {
             settings.insert("hardness".into(), hardness);
             prints = vec![Rc::new(TipPrint::round(hardness))];
+            gap_scale *= (3.5 - 2.5 * hardness).min(3.0);
         }
-        settings.insert("roundness".into(), if thickness > 1.0 { 1.0 / thickness } else { thickness.max(FLATTEST_TIP) });
+        settings.insert("roundness".into(), thin_side);
         let turns = num("brushrotationeffector").map_or(0, |v| v as i64);
         if Dynamic::Motion.drives(turns) {
             settings.insert("angle_follow".into(), 1.0);
@@ -1381,8 +1384,8 @@ pub fn read_sut(
         }
         let auto_interval = num("brushautointervaltype").map(|v| v as i64);
         let auto_spacing = match auto_interval {
-            Some(1) => Some(0.25_f64), Some(2) => Some(0.10), Some(3) => Some(0.05), _ => None,
-        };
+            Some(1) => Some(0.12_f64), Some(2) => Some(0.08), Some(3) => Some(0.04), _ => None,
+        }.map(|gap| (gap * f64::from(gap_scale)).max(0.005));
         let fixed_interval = auto_interval.is_none_or(|v| v == 0);
         let spray_gap = if fixed_interval {
             num("brushinterval").filter(|v| *v > 0.0).map(|iv| iv / 100.0)
