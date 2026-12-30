@@ -296,13 +296,36 @@ impl PipelineDevice {
         })}
     }
     pub(crate) fn submit(&self,queue:&wgpu::Queue,commands:impl IntoIterator<Item=wgpu::CommandBuffer>)->Option<wgpu::SubmissionIndex> {
-        self.queue_submit(||queue.submit(commands))
+        self.queue_submit(||queue.submit(commands), Default::default(), false)
     }
-    fn queue_submit(&self,work:impl FnOnce()->wgpu::SubmissionIndex)->Option<wgpu::SubmissionIndex> {
+    pub(crate) fn submit_encoder(
+        &self,
+        queue: &wgpu::Queue,
+        encoder: wgpu::CommandEncoder,
+        on_done: impl FnOnce(web_time::Instant) + Send + 'static,
+    ) -> Option<wgpu::SubmissionIndex> {
+        #[cfg(test)] crate::test_support::PassCounts {completion_callbacks:1,..Default::default()}.record();
+        let completed = std::sync::Arc::new(std::sync::OnceLock::new());
+        let stamp = completed.clone();
+        let callback = self.callback(move |()| {
+            let now = web_time::Instant::now();
+            let _ = stamp.set(now);
+            on_done(now);
+        });
+        encoder.on_submitted_work_done(move || callback(()));
+        let commands = encoder.finish();
+        self.queue_submit(|| queue.submit([commands]), completed, true)
+    }
+    fn queue_submit(
+        &self,
+        work: impl FnOnce() -> wgpu::SubmissionIndex,
+        completed: std::sync::Arc<std::sync::OnceLock<web_time::Instant>>,
+        observed: bool,
+    ) -> Option<wgpu::SubmissionIndex> {
         #[cfg(test)] crate::test_support::PassCounts {submissions:1,..Default::default()}.record();
         #[cfg(not(target_arch="wasm32"))]
         self.poll.handle(&self.device);
-        let work=|| {let index=work();self.latest_submission.lock().unwrap().record(&index,Default::default(),false);index};
+        let work=|| {let index=work();self.latest_submission.lock().unwrap().record(&index,completed,observed);index};
         #[cfg(not(target_arch="wasm32"))]
         let submitted=self.poll.submit(work);
         #[cfg(target_arch="wasm32")]

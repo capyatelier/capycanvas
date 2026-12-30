@@ -121,7 +121,7 @@ impl NativeCapture {
     pub fn storage_bytes(&self) -> u64 {
         self.outputs.iter().map(NativeOutput::bytes).sum::<u64>()
     }
-    fn next_transfer(&mut self, label: &str) -> Result<(usize, PreparedCapture, wgpu::CommandBuffer), String> {
+    fn next_transfer(&mut self, label: &str) -> Result<(usize, PreparedCapture, wgpu::CommandEncoder), String> {
         let readback=&self.readback.as_ref().ok_or("Native readback was not admitted")?.buffer;
         let mut count = 0;
         let mut size = 0;
@@ -138,7 +138,7 @@ impl NativeCapture {
         let mut encoder = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some(label) });
         let buffer=|bytes| {assert!(bytes<=readback.size());readback.clone()};
         let capture=prepare_capture_compared(&self.pool,&mut encoder,&copies,comparisons,buffer).map_err(|e|e.to_string())?;
-        Ok((count, capture, encoder.finish()))
+        Ok((count, capture, encoder))
     }
     pub(super) fn fail(&self, failure: &RasterFailure) {
         for output in &self.outputs {
@@ -157,11 +157,9 @@ impl NativeCapture {
     fn transfer(&mut self) -> Result<(), RasterFailure> {
         while !self.outputs.is_empty() {
             self.pool.priority.wait()?;
-            let (count, capture, commands) = self.next_transfer("background native raster readback")?;
-            // Recheck after preparation. A frame can race this check, but only
-            // this one bounded transfer can then precede it on the GPU queue.
+            let (count, capture, encoder) = self.next_transfer("background native raster readback")?;
             self.pool.priority.wait()?;
-            self.device.submit(&self.queue,[commands]);
+            self.device.submit_encoder(&self.queue, encoder, |_| {});
             capture
                 .submitted_device(&self.device)
                 .finish_recycling(drop)?;
@@ -215,9 +213,9 @@ impl NativeCapture {
     async fn transfer_browser(&mut self, worker: &browser::BrowserRasterEncoder) -> Result<(), RasterFailure> {
         while !self.outputs.is_empty() {
             self.pool.priority.wait_browser().await;
-            let (count, capture, commands) = self.next_transfer("browser native raster readback")?;
+            let (count, capture, encoder) = self.next_transfer("browser native raster readback")?;
             self.pool.priority.wait_browser().await;
-            self.device.submit(&self.queue,[commands]);
+            self.device.submit_encoder(&self.queue, encoder, |_| {});
             capture.submitted_device(&self.device).finish_browser_recycling(worker,drop).await?;
             self.recycle(count);
         }
@@ -336,6 +334,18 @@ mod tests {
     }
 
     #[test]
+    fn native_transfer_records_its_observed_completion_stamp() {
+        let (r, capture) = capture_fixture(17);
+        capture.finish().unwrap();
+        r.device.wait_queue().unwrap();
+        let before = crate::test_support::PassCounts::snapshot();
+        let completed = r.device.latest_completion(&r.queue);
+        let counts = crate::test_support::PassCounts::snapshot().delta(before);
+        assert_eq!(counts.completion_callbacks, 0);
+        assert!(completed.get().is_some());
+    }
+
+    #[test]
     fn native_capture_completion_wakes_after_publication_and_releases_its_counters() {
         let (mut r,capture)=capture_fixture(17);
         let tiles:Vec<_>=capture.outputs.iter().map(|output|output.tile.clone()).collect();
@@ -431,7 +441,7 @@ mod tests {
             let readback_bytes=readback.chunks.iter().map(|(buffer,_)|buffer.size()).sum::<u64>();
             assert_eq!(readback_bytes,output_bytes.next_power_of_two());
             observe("rounded readback accepted",&r,&capture,readback_bytes,&mut failures);
-            r.queue.submit([commands]);
+            r.queue.submit([commands.finish()]);
             readback.submitted_device(&r.device).finish_recycling(drop).unwrap();
             assert!(capture.outputs.iter().all(|output|matches!(output.tile.try_backing(),Some(Ok(_)))));
             observe("readback complete, native outputs held",&r,&capture,0,&mut failures);
