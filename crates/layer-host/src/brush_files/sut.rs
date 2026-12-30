@@ -1535,8 +1535,6 @@ pub fn read_sut(
             }
         }
         let darkens_once = num("brushblendpatternbydarken") == Some(1.0)
-            && num("brushusepatternimage") == Some(1.0)
-            && matches!(tip, SavedBrushTip::Image { .. } | SavedBrushTip::Images { .. })
             && ["compositemode", "brushusevectoreraser", "brusherasealllayer", "brushusewatercolor", "brushusewateredge", "brushusespray", "brushribbon"].into_iter().all(|k| num(k) == Some(0.0))
             && ["brushusewatercolor2", "usedualbrush", "brushchangepatterncolor"].into_iter().all(|k| num(k).is_none_or(|v| v == 0.0))
             && !["stamp_hue_jitter", "stamp_saturation_jitter", "stamp_lightness_jitter", "stamp_secondary_jitter"].into_iter().any(|k| settings.get(k).is_some_and(|v| *v != 0.0));

@@ -2487,7 +2487,7 @@ fn clip_studio_tips_blended_by_darken_never_build_up_within_a_stroke() {
     let read = read_sut(&db, "darken.sut", None, &mut BrushJobBudget::for_process(), &AtomicBool::new(false)).unwrap();
     let overlap = |name: &str| read.manifest.brushes.iter().find(|b| b.name == name).unwrap().settings.get("overlap").copied();
     let [max, uniform, flow] = [layer_core::BrushAccumulation::Max, layer_core::BrushAccumulation::Uniform, layer_core::BrushAccumulation::Flow].map(|overlap| Some(overlap as u8 as f32));
-    assert_eq!(rows.map(|row| overlap(row.0)), [max, uniform, uniform, uniform, flow, uniform]);
+    assert_eq!(rows.map(|row| overlap(row.0)), [max, uniform, max, uniform, flow, uniform]);
 }
 
 #[test]
