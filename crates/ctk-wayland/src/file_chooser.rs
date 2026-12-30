@@ -251,6 +251,7 @@ pub(crate) mod tests {
             accept_label: "Choose".into(),
             filters: vec![FileFilter { name: "Drawings".into(), extensions: vec!["capy", "png"] }],
             folder: None,
+            staged: None,
         };
         let choose = |request| choose("wayland:exported-owner", request);
         assert_eq!(choose(&save).unwrap(), FileChoice::Selected(vec![FileHandle::local("/tmp/test name.capy")]));

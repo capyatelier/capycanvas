@@ -59,7 +59,7 @@ impl HostRequests {
                 SavedProfileRequest::Add { target } => {
                     let copy = layer_ui::color_feature_copy::ProfileCopy::new(session.localization());
                     let request = FileChooserRequest { mode: FileChooserMode::Open { multiple: false }, title: copy.add_profile.clone(), accept_label: copy.add.clone(),
-                        filters: vec![FileFilter { name: copy.filter.clone(), extensions: vec!["icc", "icm"] }], folder: None };
+                        filters: vec![FileFilter { name: copy.filter.clone(), extensions: vec!["icc", "icm"] }], folder: None, staged: None };
                     let target = target.map(|target| (target, session.profile_purpose(target)));
                     self.choose_into(id, Chooser { request, folder: Some(layer_ui::ChooserFolder::Profiles) },
                         move |result| ResultKind::Profiles(ProfileResult::Picked(target, result)));

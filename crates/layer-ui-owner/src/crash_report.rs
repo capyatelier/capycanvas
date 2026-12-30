@@ -34,10 +34,13 @@ impl CrashReportWork {
             title: loc.text(MessageId::DIAGNOSTICS_SAVE_CRASH_REPORT),
             accept_label: loc.text(MessageId::COMMON_SAVE),
             filters: vec![FileFilter { name: loc.text(MessageId::DIAGNOSTICS_CRASH_REPORT_FILE_TYPE), extensions: vec!["txt"] }],
-            folder: None,
+            folder: None, staged: None,
         };
-        choose_and_save(&self.platform, &self.files, &self.owner, chooser,
-            move || Ok(compose(&details, &facts(), layer_core::run_log::running(), now_ms).into_bytes()), OwnerMsg::CrashReportDelivered);
+        let stage_name = self.platform.capabilities().save_picker_empties_file.then_some("capy-canvas-crash-report.txt");
+        choose_and_save(&self.platform, &self.files, &self.owner, chooser, move || {
+            let bytes = compose(&details, &facts(), layer_core::run_log::running(), now_ms).into_bytes();
+            layer_host::gallery::StagedStoreWrite::stage_bytes(stage_name, &bytes)
+        }, OwnerMsg::CrashReportDelivered);
     }
 
     pub fn delivered(&mut self, result: Result<FileDelivery, String>) -> Result<(), String> {
@@ -92,5 +95,84 @@ mod tests {
         let text = std::fs::read_to_string(&file).unwrap();
         std::fs::remove_dir_all(&folder).unwrap();
         for line in ["Version: 1.2.0", "Windows build: 19045.5011", "Nothing about a crash."] { assert!(text.lines().any(|found| found == line), "{text}"); }
+    }
+
+    #[test]
+    fn destructive_save_picker_receives_staged_crash_report_and_cleans_up_on_cancel() {
+        use std::collections::VecDeque;
+        use std::path::PathBuf;
+        use std::sync::Mutex;
+        struct MovingChooser {
+            actions: Mutex<VecDeque<Option<PathBuf>>>,
+            requests: Mutex<Vec<FileChooserRequest>>,
+            moved_ino: Mutex<Option<u64>>,
+        }
+        impl PlatformServices for MovingChooser {
+            fn choose_files(&self, request: FileChooserRequest, done: Completion<FileChoice>) -> Pending {
+                let staged = request.staged.clone();
+                self.requests.lock().unwrap().push(request);
+                let choice = match self.actions.lock().unwrap().pop_front().flatten() {
+                    Some(dest) => {
+                        match &staged {
+                            Some(src) => std::fs::rename(src, &dest).unwrap(),
+                            None => std::fs::write(&dest, b"").unwrap(),
+                        }
+                        #[cfg(unix)]
+                        {
+                            use std::os::unix::fs::MetadataExt;
+                            *self.moved_ino.lock().unwrap() = Some(std::fs::metadata(&dest).unwrap().ino());
+                        }
+                        FileChoice::Selected(vec![FileHandle::local(dest)])
+                    }
+                    None => FileChoice::Cancelled,
+                };
+                complete_on_worker(done, move || Ok(choice));
+                Pending::done()
+            }
+            fn capabilities(&self) -> ServiceCapabilities { ServiceCapabilities { save_picker_empties_file: true, ..Default::default() } }
+            fn clipboard_kinds(&self, _: ClipboardSource) -> DataKinds { unreachable!() }
+            fn read_clipboard(&self, _: ClipboardSource, _: DataKinds, _: Completion<Option<DataPayload>>) -> Pending { unreachable!() }
+            fn write_clipboard(&self, _: ClipboardSource, _: DataPayload, _: Completion<()>) { unreachable!() }
+            fn system_settings(&self) -> &SystemSettingsSource { unreachable!() }
+        }
+        let (owner, messages) = crate::owner_channel(Arc::new(Waker));
+        let folder = std::env::temp_dir().join(format!("capy-crash-staged-{}", layer_core::PortableId::random()));
+        std::fs::create_dir(&folder).unwrap();
+        let file = folder.join("report.txt");
+        std::fs::write(&file, b"previous").unwrap();
+        let chooser = Arc::new(MovingChooser {
+            actions: Mutex::new(VecDeque::from([None, Some(file.clone())])),
+            requests: Mutex::default(),
+            moved_ino: Mutex::default(),
+        });
+        let facts = || System { facts: vec![("iOS", "18.0".into())], events: Vec::new() };
+        let mut button = CrashReportWork::new(owner, chooser.clone(), crate::test_job_lane(), Some(facts));
+        let loc = Localizer::shared(layer_ui::UiLanguage::English);
+        let wait = Duration::from_secs(5);
+
+        button.click("Version: 1.2.0".into(), 0, &loc);
+        let OwnerMsg::CrashReportDelivered(result) = messages.recv_timeout(wait).unwrap() else { panic!("unexpected owner event") };
+        assert_eq!(result, Ok(FileDelivery::Cancelled));
+        button.delivered(result).unwrap();
+        assert_eq!(button.view(), CrashReportButton::Ready);
+        let cancel_staged = chooser.requests.lock().unwrap()[0].staged.clone().expect("crash report stages before picker");
+        assert!(!cancel_staged.parent().unwrap().exists());
+        assert_eq!(std::fs::read(&file).unwrap(), b"previous");
+
+        button.click("Version: 1.2.0".into(), 0, &loc);
+        let OwnerMsg::CrashReportDelivered(result) = messages.recv_timeout(wait).unwrap() else { panic!("unexpected owner event") };
+        assert_eq!(result, Ok(FileDelivery::Saved));
+        button.delivered(result).unwrap();
+        assert_eq!(button.view(), CrashReportButton::Ready);
+        let moved_staged = chooser.requests.lock().unwrap()[1].staged.clone().expect("crash report stages before picker");
+        assert!(!moved_staged.parent().unwrap().exists());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            assert_eq!(Some(std::fs::metadata(&file).unwrap().ino()), *chooser.moved_ino.lock().unwrap());
+        }
+        let text = std::fs::read_to_string(&file).unwrap();
+        assert!(text.contains("Version: 1.2.0") && text.contains("iOS: 18.0"));
+        let _ = std::fs::remove_dir_all(&folder);
     }
 }

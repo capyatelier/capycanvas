@@ -306,7 +306,7 @@ pub enum OwnerMsg {
     ReorderDrawingTab { id: String, before_id: Option<String> },
     DrawingTabOrderHistory { redo: bool },
     StrokeRecording,
-    StrokeRecordingStaged(Result<Option<Vec<u8>>, String>),
+    StrokeRecordingStaged(Result<Option<layer_host::gallery::StagedStoreWrite>, String>),
     StrokeRecordingDelivered(Result<crate::file_delivery::FileDelivery, String>),
     CrashReport,
     CrashReportDelivered(Result<crate::file_delivery::FileDelivery, String>),

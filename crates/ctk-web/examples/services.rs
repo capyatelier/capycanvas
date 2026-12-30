@@ -28,7 +28,7 @@ async fn completed<T: 'static>(start: impl FnOnce(Box<dyn FnOnce(T)>)) -> T {
 
 fn request(mode: FileChooserMode) -> FileChooserRequest {
     FileChooserRequest { mode, title: Arc::from("Smoke"), accept_label: Arc::from("Choose"),
-        filters: vec![FileFilter { name: Arc::from("Text"), extensions: vec!["txt"] }], folder: None }
+        filters: vec![FileFilter { name: Arc::from("Text"), extensions: vec!["txt"] }], folder: None, staged: None }
 }
 
 #[wasm_bindgen]
@@ -107,6 +107,7 @@ pub async fn web_psd_worker_retains_dropped_file(glue: String) -> Result<String,
         accept_label: Arc::from("Open"),
         filters: vec![FileFilter { name: Arc::from("PSD"), extensions: vec!["psd"] }],
         folder: None,
+        staged: None,
     };
     let opened = completed(|done| { let _ = services.choose_files(req, Box::new(done)); }).await;
     let Ok(FileChoice::Selected(files)) = opened else {

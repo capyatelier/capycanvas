@@ -207,6 +207,7 @@ pub struct FileChooserRequest {
     pub accept_label: Arc<str>,
     pub filters: Vec<FileFilter>,
     pub folder: Option<FileHandle>,
+    pub staged: Option<PathBuf>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

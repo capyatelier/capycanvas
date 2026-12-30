@@ -11,6 +11,7 @@ mod shortcut_actions;
 pub use gallery::GalleryReply;
 pub use recovery::RecoveryReply;
 pub use requests::{HostCompletion, OpenedPath, observe_file_in_worker};
+pub(crate) use requests::deliver_verified;
 use requests::HostRequests;
 
 use crate::capy_app::{
@@ -9699,6 +9700,90 @@ mod tests {
         let OwnerMsg::StrokeRecordingStaged(staged) = messages.recv_timeout(Duration::from_secs(5)).unwrap() else { panic!("unexpected owner event") };
         button.staged(staged, &loc).unwrap();
         assert_eq!(chooser.chooser_requests().len(), 1, "the Save button opens the picker with the gesture it brings");
+    }
+
+    #[test]
+    fn stroke_recording_passes_staged_file_to_destructive_picker_and_cleans_up_on_cancel() {
+        use crate::{file_delivery::FileDelivery, stroke_recording::RecordingWork};
+        use ctk_runtime::services::*;
+        use layer_engine::recording::{Record, Recording, RecordingPhase};
+        struct MovingChooser {
+            actions: Mutex<std::collections::VecDeque<Option<PathBuf>>>,
+            requests: Mutex<Vec<FileChooserRequest>>,
+            moved_ino: Mutex<Option<u64>>,
+        }
+        impl PlatformServices for MovingChooser {
+            fn choose_files(&self, request: FileChooserRequest, done: Completion<FileChoice>) -> Pending {
+                let staged = request.staged.clone();
+                self.requests.lock().unwrap().push(request);
+                let choice = match self.actions.lock().unwrap().pop_front().flatten() {
+                    Some(dest) => {
+                        match &staged {
+                            Some(src) => std::fs::rename(src, &dest).unwrap(),
+                            None => std::fs::write(&dest, b"").unwrap(),
+                        }
+                        #[cfg(unix)]
+                        {
+                            use std::os::unix::fs::MetadataExt;
+                            *self.moved_ino.lock().unwrap() = Some(std::fs::metadata(&dest).unwrap().ino());
+                        }
+                        FileChoice::Selected(vec![FileHandle::local(dest)])
+                    }
+                    None => FileChoice::Cancelled,
+                };
+                complete_on_worker(done, move || Ok(choice));
+                Pending::done()
+            }
+            fn capabilities(&self) -> ServiceCapabilities { ServiceCapabilities { save_picker_empties_file: true, ..Default::default() } }
+            fn clipboard_kinds(&self, _: ClipboardSource) -> DataKinds { unreachable!() }
+            fn read_clipboard(&self, _: ClipboardSource, _: DataKinds, _: Completion<Option<DataPayload>>) -> Pending { unreachable!() }
+            fn write_clipboard(&self, _: ClipboardSource, _: DataPayload, _: Completion<()>) { unreachable!() }
+            fn system_settings(&self) -> &SystemSettingsSource { unreachable!() }
+        }
+        struct Waker;
+        impl LoopWaker for Waker { fn wake(&self) {} fn wait_until(&self, _: Option<u64>) {} }
+        let dir = std::env::temp_dir().join(format!("capy-recording-staged-{}", layer_core::PortableId::random()));
+        std::fs::create_dir(&dir).unwrap();
+        let file = dir.join("rec.capystrokes");
+        std::fs::write(&file, b"previous").unwrap();
+        let chooser = Arc::new(MovingChooser {
+            actions: Mutex::new(std::collections::VecDeque::from([None, Some(file.clone())])),
+            requests: Mutex::default(),
+            moved_ino: Mutex::default(),
+        });
+        let (owner, messages) = owner_channel(Arc::new(Waker));
+        let mut button = RecordingWork::new(owner, chooser.clone(), crate::test_job_lane());
+        let loc = Localizer::shared(UiLanguage::English);
+        let wait = Duration::from_secs(5);
+        let recording = Recording::default();
+        button.click(recording.clone(), blank_picture, 0, &loc).unwrap();
+        button.click(recording.clone(), blank_picture, 0, &loc).unwrap();
+        let OwnerMsg::StrokeRecordingStaged(staged) = messages.recv_timeout(wait).unwrap() else { panic!("unexpected owner event") };
+        button.staged(staged, &loc).unwrap();
+        let OwnerMsg::StrokeRecordingDelivered(result) = messages.recv_timeout(wait).unwrap() else { panic!("unexpected owner event") };
+        assert_eq!(result, Ok(FileDelivery::Cancelled));
+        button.delivered(result).unwrap();
+        let cancel_staged = chooser.requests.lock().unwrap()[0].staged.clone().expect("stroke recording passes a staged file");
+        assert!(!cancel_staged.parent().unwrap().exists());
+        assert_eq!(std::fs::read(&file).unwrap(), b"previous");
+
+        button.click(recording.clone(), blank_picture, 0, &loc).unwrap();
+        let OwnerMsg::StrokeRecordingStaged(staged) = messages.recv_timeout(wait).unwrap() else { panic!("unexpected owner event") };
+        button.staged(staged, &loc).unwrap();
+        let OwnerMsg::StrokeRecordingDelivered(result) = messages.recv_timeout(wait).unwrap() else { panic!("unexpected owner event") };
+        assert_eq!(result, Ok(FileDelivery::Saved));
+        button.delivered(result).unwrap();
+        let moved_staged = chooser.requests.lock().unwrap()[1].staged.clone().expect("stroke recording passes a staged file");
+        assert!(!moved_staged.parent().unwrap().exists());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            assert_eq!(Some(std::fs::metadata(&file).unwrap().ino()), *chooser.moved_ino.lock().unwrap());
+        }
+        assert_eq!(button.view().phase, RecordingPhase::Idle);
+        let records = layer_engine::recording::read(std::fs::File::open(&file).unwrap()).unwrap();
+        assert!(matches!(records.as_slice(), [Record::Metadata(_), Record::Footer { .. }]));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

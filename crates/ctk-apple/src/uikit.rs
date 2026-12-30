@@ -1592,35 +1592,38 @@ impl NativeWindow for UIKitWindow {
         crate::display::DisplaySample::new(screen.currentEDRHeadroom(), screen.potentialEDRHeadroom(), gamut == DISPLAY_GAMUT_P3)
     }
 
-    fn choose_files(&self, request: FileChooserRequest, done: Completion<FileChoice>) {
+    fn choose_files(&self, request: FileChooserRequest, mut done: Completion<FileChoice>) {
         let mtm = MainThreadMarker::from(&*self.window);
-        let (picker, placeholder) = match &request.mode {
+        let picker = match &request.mode {
             FileChooserMode::Open { multiple } => {
                 let types = crate::services::content_types(&crate::services::chooser_extensions(&request.filters));
                 let picker: Retained<UIDocumentPickerViewController> =
                     unsafe { msg_send![UIDocumentPickerViewController::alloc(mtm), initForOpeningContentTypes: &*types, asCopy: false] };
                 picker.setAllowsMultipleSelection(*multiple);
-                (picker, None)
+                picker
             }
             FileChooserMode::OpenFolder => {
                 let types = crate::services::folder_content_types();
                 let picker: Retained<UIDocumentPickerViewController> =
                     unsafe { msg_send![UIDocumentPickerViewController::alloc(mtm), initForOpeningContentTypes: &*types, asCopy: false] };
                 picker.setAllowsMultipleSelection(false);
-                (picker, None)
+                picker
             }
-            FileChooserMode::Save { name } => match crate::services::save_placeholder(&crate::services::save_name(name, &request.filters)) {
-                Ok(placeholder) => {
-                    let urls = NSArray::from_retained_slice(&[crate::services::file_url(&placeholder)]);
-                    (UIDocumentPickerViewController::initForExportingURLs_asCopy(UIDocumentPickerViewController::alloc(mtm), &urls, false), Some(placeholder))
-                }
-                Err(error) => return done(Err(ServiceError::Failed(error.to_string()))),
-            },
+            FileChooserMode::Save { .. } => {
+                let Some(path) = &request.staged else { return done(Err(ServiceError::Failed("Save requires a staged file".into()))); };
+                let offered = match crate::services::OfferedFile::open(path) {
+                    Ok(offered) => offered,
+                    Err(error) => return done(Err(ServiceError::Failed(error.to_string()))),
+                };
+                done = Box::new(move |choice| done(choice.and_then(|choice| offered.placed(choice))));
+                let urls = NSArray::from_retained_slice(&[crate::services::file_url(path)]);
+                UIDocumentPickerViewController::initForExportingURLs_asCopy(UIDocumentPickerViewController::alloc(mtm), &urls, false)
+            }
         };
         if let Some(folder) = request.folder.as_ref().and_then(|folder| folder.local_path()) {
             picker.setDirectoryURL(Some(&crate::services::file_url(folder)));
         }
-        let delegate = DocumentPicker::new(mtm, done, placeholder);
+        let delegate = DocumentPicker::new(mtm, done);
         picker.setDelegate(Some(ProtocolObject::from_ref(&*delegate)));
         PICKER.with(|slot| slot.replace(Some(Retained::into_super(delegate))));
         if let Some(controller) = self.window.rootViewController() {
@@ -1681,7 +1684,6 @@ impl NativeWindow for UIKitWindow {
 
 struct PickerIvars {
     done: Cell<Option<Completion<FileChoice>>>,
-    placeholder: Option<PathBuf>,
 }
 
 define_class!(
@@ -1708,15 +1710,12 @@ define_class!(
 );
 
 impl DocumentPicker {
-    fn new(mtm: MainThreadMarker, done: Completion<FileChoice>, placeholder: Option<PathBuf>) -> Retained<Self> {
-        let this = Self::alloc(mtm).set_ivars(PickerIvars { done: Cell::new(Some(done)), placeholder });
+    fn new(mtm: MainThreadMarker, done: Completion<FileChoice>) -> Retained<Self> {
+        let this = Self::alloc(mtm).set_ivars(PickerIvars { done: Cell::new(Some(done)) });
         unsafe { msg_send![super(this), init] }
     }
 
     fn finish(&self, choice: FileChoice) {
-        if let Some(folder) = self.ivars().placeholder.as_ref().and_then(|placeholder| placeholder.parent()) {
-            let _ = std::fs::remove_dir_all(folder);
-        }
         if let Some(done) = self.ivars().done.take() {
             done(Ok(choice));
         }

@@ -33,6 +33,7 @@ pub(crate) fn chooser_extensions(filters: &[FileFilter]) -> Vec<&'static str> {
     extensions
 }
 
+#[cfg_attr(target_os = "ios", allow(dead_code))]
 pub(crate) fn save_name(name: &str, filters: &[FileFilter]) -> String {
     let extensions = chooser_extensions(filters);
     let typed = Path::new(name).extension().and_then(|typed| typed.to_str())
@@ -137,10 +138,10 @@ where
 }
 
 #[cfg_attr(not(target_vendor = "apple"), allow(dead_code))]
-pub(crate) fn save_placeholder(name: &str) -> std::io::Result<PathBuf> {
+pub(crate) fn share_placeholder(name: &str) -> std::io::Result<PathBuf> {
     static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let folder = std::env::temp_dir()
-        .join(format!("ctk-save-{}-{}", std::process::id(), NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)));
+        .join(format!("ctk-share-{}-{}", std::process::id(), NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)));
     std::fs::create_dir_all(&folder)?;
     let placeholder = folder.join(Path::new(name).file_name().ok_or_else(|| std::io::Error::other("The file has no name"))?);
     std::fs::File::create(&placeholder)?;
@@ -182,7 +183,7 @@ pub fn on_opened_files(handler: impl Fn(Vec<PathBuf>) + Send + 'static) {
 #[cfg(target_vendor = "apple")]
 pub(crate) use apple::{AppleServices, content_types, file_url, preferred_languages};
 #[cfg(target_os = "ios")]
-pub(crate) use apple::{accessed_url, current_app_type, folder_content_types, item_representations, system_changed};
+pub(crate) use apple::{OfferedFile, accessed_url, current_app_type, folder_content_types, item_representations, system_changed};
 
 #[cfg(target_vendor = "apple")]
 mod apple {
@@ -200,6 +201,7 @@ mod apple {
     use objc2_foundation::{NSArray, NSLocale, NSString, NSURL};
     #[cfg(target_os = "ios")]
     use objc2_foundation::NSItemProvider;
+    use std::os::{fd::AsRawFd, unix::ffi::OsStrExt};
     use std::sync::{Arc, Mutex};
 
     static APP_CLIP_TYPE: Mutex<Option<&'static str>> = Mutex::new(None);
@@ -396,7 +398,7 @@ mod apple {
                 share_files: true,
                 folder_picker: true,
                 photo_picker: cfg!(target_os = "ios"),
-                save_picker_empties_file: false,
+                save_picker_empties_file: cfg!(target_os = "ios"),
                 saves_download: false,
             }
         }
@@ -423,7 +425,7 @@ mod apple {
             std::thread::spawn(move || {
                 let prepared: Result<Vec<std::path::PathBuf>, ServiceError> = files.into_iter().map(|file| {
                     if let Some(path) = file.local_path() { return Ok(path.to_path_buf()); }
-                    let dest = super::save_placeholder(file.name()).map_err(|e| ServiceError::Failed(e.to_string()))?;
+                    let dest = super::share_placeholder(file.name()).map_err(|e| ServiceError::Failed(e.to_string()))?;
                     let mut bytes = Vec::new();
                     std::io::Read::read_to_end(&mut file.read().map_err(|e| ServiceError::Failed(e.to_string()))?, &mut bytes)
                         .map_err(|e| ServiceError::Failed(e.to_string()))?;
@@ -539,6 +541,31 @@ mod apple {
             .collect()
     }
 
+    #[cfg_attr(not(target_os = "ios"), allow(dead_code))]
+    pub(crate) struct OfferedFile {
+        file: std::fs::File,
+        path: std::path::PathBuf,
+    }
+
+    #[cfg_attr(not(target_os = "ios"), allow(dead_code))]
+    impl OfferedFile {
+        pub(crate) fn open(path: &std::path::Path) -> std::io::Result<Self> {
+            Ok(Self { file: std::fs::File::open(path)?, path: path.to_path_buf() })
+        }
+
+        pub(crate) fn placed(&self, choice: FileChoice) -> Result<FileChoice, ServiceError> {
+            if choice != FileChoice::Cancelled || self.path.exists() {
+                return Ok(choice);
+            }
+            let mut path = [0; libc::PATH_MAX as usize];
+            if unsafe { libc::fcntl(self.file.as_raw_fd(), libc::F_GETPATH, path.as_mut_ptr()) } == -1 {
+                return Err(ServiceError::Failed(std::io::Error::last_os_error().to_string()));
+            }
+            let path = std::ffi::CStr::from_bytes_until_nul(&path).map_err(|error| ServiceError::Failed(error.to_string()))?;
+            Ok(FileChoice::Selected(vec![FileHandle::local(std::ffi::OsStr::from_bytes(path.to_bytes()))]))
+        }
+    }
+
     #[cfg(target_os = "ios")]
     pub(crate) fn accessed_url(url: &NSURL) -> Option<String> {
         let _ = unsafe { url.startAccessingSecurityScopedResource() };
@@ -555,6 +582,22 @@ mod tests {
         FileFilter { name: "Images".into(), extensions: extensions.to_vec() }
     }
 
+    #[cfg(target_vendor = "apple")]
+    #[test]
+    fn a_cancel_after_the_dialog_moved_the_file_reports_where_it_went() {
+        let folder = share_placeholder("Sketch.capy").unwrap().parent().unwrap().canonicalize().unwrap();
+        let (staged, target) = (folder.join("Sketch.capy"), folder.join("Zeichnung \u{fc}.capy"));
+        std::fs::write(&staged, b"new").unwrap();
+        std::fs::write(&target, b"old").unwrap();
+        let offered = apple::OfferedFile::open(&staged).unwrap();
+        assert_eq!(offered.placed(FileChoice::Cancelled), Ok(FileChoice::Cancelled));
+        std::fs::rename(&staged, &target).unwrap();
+        let Ok(FileChoice::Selected(files)) = offered.placed(FileChoice::Cancelled) else { panic!("the moved file was reported as cancelled") };
+        assert_eq!(files.iter().map(|file| std::fs::read(file.local_path().unwrap()).unwrap()).collect::<Vec<_>>(), [b"new"]);
+        assert_eq!(files[0].local_path().unwrap().parent(), Some(folder.as_path()));
+        std::fs::remove_dir_all(folder).unwrap();
+    }
+
     #[test]
     fn mob_1_chooser_requests_and_pasteboard_types_convert_to_shared_kinds() {
         let filters = [filter(&["capy"]), filter(&["png", "PNG", "jpg"])];
@@ -569,9 +612,11 @@ mod tests {
         assert_eq!(pasteboard_kinds(&offered, None), DataKinds::TEXT | DataKinds::PNG | DataKinds::FILES);
         assert_eq!(pasteboard_kinds(&offered, Some("application/x-capycanvas-clip")),
             DataKinds::TEXT | DataKinds::PNG | DataKinds::FILES | DataKinds::APP);
-        let placeholder = save_placeholder("Sketch.capy").unwrap();
+        let placeholder = share_placeholder("Sketch.capy").unwrap();
+        let parent = placeholder.parent().unwrap();
+        assert!(parent.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with("ctk-share-")));
         assert_eq!((placeholder.file_name().unwrap().to_str(), std::fs::metadata(&placeholder).unwrap().len()), (Some("Sketch.capy"), 0));
-        std::fs::remove_dir_all(placeholder.parent().unwrap()).unwrap();
+        std::fs::remove_dir_all(parent).unwrap();
     }
 
     #[test]

@@ -637,6 +637,37 @@ impl StagedStoreWrite {
             Self::File(..) => Err(GalleryBackendError::Io("Staged bytes unavailable".into())),
         }
     }
+
+    pub fn path(&self) -> Option<&Path> {
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Self::File(file, _) = self { return Some(file.path()); }
+        None
+    }
+
+    pub fn stage(name: Option<&str>, write: impl FnOnce(&mut dyn Write) -> Result<(), String>) -> Result<Self, String> {
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(name) = name {
+            let mut fp = None;
+            let file = layer_core::atomic_file::StagedFile::write_named_in_temp(name, |buf| {
+                let mut w = layer_ui::FingerprintWriter::new(buf);
+                write(&mut w)?;
+                w.flush().map_err(|e| e.to_string())?;
+                fp = Some(w.finish());
+                Ok(())
+            }).map_err(|e| e.to_string())?;
+            return Ok(Self::File(file, fp.unwrap()));
+        }
+        let _ = name;
+        let mut bytes = Vec::new();
+        let mut w = layer_ui::FingerprintWriter::new(&mut bytes);
+        write(&mut w)?;
+        let fp = w.finish();
+        Ok(Self::Bytes(bytes, fp))
+    }
+
+    pub fn stage_bytes(name: Option<&str>, bytes: &[u8]) -> Result<Self, String> {
+        Self::stage(name, |w| w.write_all(bytes).map_err(|e| e.to_string()))
+    }
 }
 
 #[derive(Clone, Copy, Debug)]

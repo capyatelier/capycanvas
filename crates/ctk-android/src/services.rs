@@ -389,7 +389,7 @@ mod tests {
 
     fn request(mode: FileChooserMode, extensions: Vec<&'static str>, folder: Option<FileHandle>) -> FileChooserRequest {
         FileChooserRequest { mode, title: Arc::from("Open"), accept_label: Arc::from("Open"),
-            filters: vec![FileFilter { name: Arc::from("Drawings"), extensions }], folder }
+            filters: vec![FileFilter { name: Arc::from("Drawings"), extensions }], folder, staged: None }
     }
 
     #[test]

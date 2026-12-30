@@ -1,4 +1,4 @@
-use crate::{OwnerMsg, OwnerSender, file_delivery::{FileDelivery, choose_and_save}};
+use crate::{OwnerMsg, OwnerSender, file_delivery::{FileDelivery, choose_and_save, choose_staged}};
 use ctk_runtime::platform::{JobLane, MaybeSend, Outcome};
 use ctk_runtime::services::{FileChooserMode, FileChooserRequest, FileFilter, PlatformServices};
 use layer_engine::recording::{MAX_DURATION_SECS, Recording, RecordingPhase, StopReason, compress};
@@ -74,7 +74,7 @@ impl RecordingWork {
         }
         let origin = self.origin.as_ref().unwrap().clone();
         let owner = self.owner.clone();
-        self.files.request(|| false, move || encode(&origin), move |outcome| {
+        self.files.request(|| false, move || encode(&origin).and_then(|b| layer_host::gallery::StagedStoreWrite::stage_bytes(Some("stroke-recording.capystrokes"), &b)), move |outcome| {
             owner.send(OwnerMsg::StrokeRecordingStaged(match outcome {
                 Outcome::Done(staged) => staged.map(Some),
                 Outcome::Cancelled => Ok(None),
@@ -83,9 +83,9 @@ impl RecordingWork {
         });
     }
 
-    pub fn staged(&mut self, staged: Result<Option<Vec<u8>>, String>, loc: &Localizer) -> Result<(), String> {
+    pub fn staged(&mut self, staged: Result<Option<layer_host::gallery::StagedStoreWrite>, String>, loc: &Localizer) -> Result<(), String> {
         match staged {
-            Ok(Some(bytes)) if self.platform.has_user_activation() => self.choose(loc, Some(bytes)),
+            Ok(Some(staged)) if self.platform.has_user_activation() => self.choose(loc, Some(staged)),
             staged => {
                 self.saving = false;
                 staged?;
@@ -94,17 +94,21 @@ impl RecordingWork {
         Ok(())
     }
 
-    fn choose(&self, loc: &Localizer, staged: Option<Vec<u8>>) {
+    fn choose(&self, loc: &Localizer, staged: Option<layer_host::gallery::StagedStoreWrite>) {
         let origin = self.origin.as_ref().unwrap().clone();
         let chooser = FileChooserRequest {
             mode: FileChooserMode::Save { name: "stroke-recording.capystrokes".into() },
             title: loc.text(MessageId::NATIVE_COLOR_SAVE_STROKE_RECORDING),
             accept_label: loc.text(MessageId::COMMON_SAVE),
             filters: vec![FileFilter { name: loc.text(MessageId::NATIVE_COLOR_STROKE_RECORDING_FILE_TYPE), extensions: vec!["capystrokes"] }],
-            folder: None,
+            folder: None, staged: None,
         };
-        choose_and_save(&self.platform, &self.files, &self.owner, chooser,
-            move || staged.map_or_else(|| encode(&origin), Ok), OwnerMsg::StrokeRecordingDelivered);
+        match staged {
+            Some(staged) => choose_staged(&self.platform, &self.files, &self.owner, chooser, staged, OwnerMsg::StrokeRecordingDelivered),
+            None => choose_and_save(&self.platform, &self.files, &self.owner, chooser,
+                move || encode(&origin).and_then(|b| layer_host::gallery::StagedStoreWrite::stage_bytes(None, &b)),
+                OwnerMsg::StrokeRecordingDelivered),
+        }
     }
 
     pub fn delivered(&mut self, result: Result<FileDelivery, String>) -> Result<(), String> {

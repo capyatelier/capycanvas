@@ -1,33 +1,36 @@
-use crate::{OwnerMsg, OwnerSender};
+use crate::{OwnerMsg, OwnerSender, owner::deliver_verified};
 use ctk_runtime::platform::{JobLane, MaybeSend, Outcome};
-use ctk_runtime::services::{FileChoice, FileChooserRequest, FileHandle, PlatformServices};
-use std::{io::Write, sync::Arc};
+use ctk_runtime::services::{FileChoice, FileChooserRequest, PlatformServices};
+use layer_host::gallery::{LocalFiles, StagedStoreWrite};
+use std::{path::Path, sync::Arc};
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum FileDelivery { Saved, Cancelled }
 
-pub(crate) fn choose_and_save(platform: &Arc<dyn PlatformServices>, files: &JobLane, owner: &OwnerSender, chooser: FileChooserRequest,
-    bytes: impl FnOnce() -> Result<Vec<u8>, String> + MaybeSend + 'static, delivered: fn(Result<FileDelivery, String>) -> OwnerMsg) {
-    let (files, owner) = (files.clone(), owner.clone());
+pub(crate) fn choose_staged(platform: &Arc<dyn PlatformServices>, files: &JobLane, owner: &OwnerSender, mut chooser: FileChooserRequest,
+    staged: StagedStoreWrite, delivered: fn(Result<FileDelivery, String>) -> OwnerMsg) {
+    chooser.staged = staged.path().map(Path::to_path_buf);
+    let (lane, owner) = (files.clone(), owner.clone());
     let _ = platform.choose_files(chooser, Box::new(move |result| {
         let destination = result.map(FileChoice::first).map_err(String::from);
-        files.request_async(|| false, move || deliver(destination, bytes), move |outcome| {
-            owner.send(delivered(match outcome {
-                Outcome::Done(delivered) => delivered,
-                Outcome::Cancelled => Ok(FileDelivery::Cancelled),
-                Outcome::Failed(error) => Err(error),
-            }));
-        });
+        lane.request_async(|| false, move || async move {
+            let Some(file) = destination? else { return Ok(FileDelivery::Cancelled); };
+            deliver_verified(&file, staged, &LocalFiles::default(), None).await?;
+            Ok(FileDelivery::Saved)
+        }, move |outcome| owner.send(delivered(match outcome {
+            Outcome::Done(delivered) => delivered,
+            Outcome::Cancelled => Ok(FileDelivery::Cancelled),
+            Outcome::Failed(error) => Err(error),
+        })));
     }));
 }
 
-async fn deliver(destination: Result<Option<FileHandle>, String>, bytes: impl FnOnce() -> Result<Vec<u8>, String>) -> Result<FileDelivery, String> {
-    let Some(file) = destination? else { return Ok(FileDelivery::Cancelled); };
-    let bytes = bytes()?;
-    match file.local_path() {
-        Some(path) => layer_core::package::session_store::atomic_publish(path,
-            |file| file.write_all(&bytes).map_err(|error| error.to_string()), || Ok(()))?,
-        None => file.commit_bytes(bytes).await.map_err(String::from)?,
-    }
-    Ok(FileDelivery::Saved)
+pub(crate) fn choose_and_save(platform: &Arc<dyn PlatformServices>, files: &JobLane, owner: &OwnerSender, chooser: FileChooserRequest,
+    stage: impl FnOnce() -> Result<StagedStoreWrite, String> + MaybeSend + 'static, delivered: fn(Result<FileDelivery, String>) -> OwnerMsg) {
+    let (platform, lane, owner) = (Arc::clone(platform), files.clone(), owner.clone());
+    files.request(|| false, stage, move |outcome| match outcome {
+        Outcome::Done(Ok(staged)) => choose_staged(&platform, &lane, &owner, chooser, staged, delivered),
+        Outcome::Done(Err(error)) | Outcome::Failed(error) => owner.send(delivered(Err(error))),
+        Outcome::Cancelled => owner.send(delivered(Ok(FileDelivery::Cancelled))),
+    });
 }

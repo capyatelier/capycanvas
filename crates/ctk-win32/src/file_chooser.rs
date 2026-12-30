@@ -120,6 +120,7 @@ mod tests {
             accept_label: "Open".into(),
             filters: Vec::new(),
             folder: None,
+            staged: None,
         };
         assert_eq!(choose(0, &request).unwrap_err().code(), E_HANDLE);
     }

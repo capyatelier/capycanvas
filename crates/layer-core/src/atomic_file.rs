@@ -45,19 +45,34 @@ impl StagedFile {
         let dir = fs::canonicalize(dir).map_err(AtomicPublishError::Io)?;
         #[cfg(not(windows))]
         let dir = dir.to_path_buf();
-        let (temp_path, file) = create_temp_file(&dir, ".capy-save")?;
-        let temp = TempCleanup(temp_path);
-        let mut writer = BufWriter::new(file);
-        write(&mut writer).map_err(AtomicPublishError::Other)?;
-        writer
-            .flush()
-            .and_then(|()| crate::package::session_store::sync_file(writer.get_ref()))
-            .map_err(AtomicPublishError::Io)?;
-        drop(writer);
-        Ok(Self { temp, parent_dir: dir })
+        let (path, file) = create_temp_file(&dir, ".capy-save")?;
+        Self::write_to(TempCleanup { path, remove_parent: false }, file, dir, write)
     }
 
-    pub fn path(&self) -> &Path { &self.temp.0 }
+    pub fn write_named_in_temp(name: &str, write: impl FnOnce(&mut BufWriter<File>) -> Result<(), String>) -> Result<Self, AtomicPublishError> {
+        let file_name = Path::new(name).file_name().ok_or_else(|| AtomicPublishError::Other("Invalid file name".into()))?;
+        let dir = loop {
+            let candidate = next_temp_path(&std::env::temp_dir(), "ctk-save");
+            match fs::create_dir(&candidate) {
+                Ok(()) => break candidate,
+                Err(err) if err.kind() == ErrorKind::AlreadyExists => continue,
+                Err(err) => return Err(AtomicPublishError::Io(err)),
+            }
+        };
+        let temp = TempCleanup { path: dir.join(file_name), remove_parent: true };
+        let file = open_new_file(&temp.path).map_err(AtomicPublishError::Io)?;
+        Self::write_to(temp, file, dir, write)
+    }
+
+    fn write_to(temp: TempCleanup, file: File, parent_dir: PathBuf, write: impl FnOnce(&mut BufWriter<File>) -> Result<(), String>) -> Result<Self, AtomicPublishError> {
+        let mut writer = BufWriter::new(file);
+        write(&mut writer).map_err(AtomicPublishError::Other)?;
+        writer.flush().and_then(|()| crate::package::session_store::sync_file(writer.get_ref())).map_err(AtomicPublishError::Io)?;
+        drop(writer);
+        Ok(Self { temp, parent_dir })
+    }
+
+    pub fn path(&self) -> &Path { &self.temp.path }
 
     pub fn publish(&mut self, target: &Path, no_replace: bool) -> Result<(), AtomicPublishError> {
         self.publish_with_sync(target, no_replace, sync_parent_dir)
@@ -78,7 +93,7 @@ impl StagedFile {
         #[cfg(unix)]
         let destination = target;
         if no_replace {
-            move_no_replace(&self.temp.0, destination).map_err(|err| {
+            move_no_replace(&self.temp.path, destination).map_err(|err| {
                 if err.kind() == ErrorKind::AlreadyExists {
                     AtomicPublishError::AlreadyExists
                 } else {
@@ -87,9 +102,9 @@ impl StagedFile {
             })?;
         } else {
             #[cfg(unix)]
-            fs::rename(&self.temp.0, destination).map_err(AtomicPublishError::Io)?;
+            fs::rename(&self.temp.path, destination).map_err(AtomicPublishError::Io)?;
             #[cfg(windows)]
-            move_file_ex_w(&self.temp.0, destination, 1 | 8).map_err(AtomicPublishError::Io)?;
+            move_file_ex_w(&self.temp.path, destination, 1 | 8).map_err(AtomicPublishError::Io)?;
         }
         sync_parent(&self.parent_dir).map_err(AtomicPublishError::SyncDir)
     }
@@ -472,11 +487,17 @@ fn move_file_ex_w(from: &Path, to: &Path, flags: u32) -> std::io::Result<()> {
     }
 }
 
-struct TempCleanup(PathBuf);
+struct TempCleanup {
+    path: PathBuf,
+    remove_parent: bool,
+}
 
 impl Drop for TempCleanup {
     fn drop(&mut self) {
-        let _ = fs::remove_file(&self.0);
+        let _ = fs::remove_file(&self.path);
+        if self.remove_parent && let Some(parent) = self.path.parent() {
+            let _ = fs::remove_dir(parent);
+        }
     }
 }
 
@@ -486,17 +507,21 @@ fn next_temp_path(parent: &Path, prefix: &str) -> PathBuf {
     parent.join(format!("{prefix}-{}-{serial}", std::process::id()))
 }
 
+fn open_new_file(path: &Path) -> std::io::Result<File> {
+    let mut opts = OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    opts.open(path)
+}
+
 fn create_temp_file(parent: &Path, prefix: &str) -> Result<(PathBuf, File), AtomicPublishError> {
     loop {
         let candidate = next_temp_path(parent, prefix);
-        let mut opts = OpenOptions::new();
-        opts.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            opts.mode(0o600);
-        }
-        match opts.open(&candidate) {
+        match open_new_file(&candidate) {
             Ok(file) => return Ok((candidate, file)),
             Err(err) if err.kind() == ErrorKind::AlreadyExists => continue,
             Err(err) => return Err(AtomicPublishError::Io(err)),
@@ -801,5 +826,32 @@ mod tests {
         assert_eq!(fs::read(dst_dir.join("child.capy")).unwrap(), b"child-bytes");
 
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn staged_named_temp_file_cleans_up_parent_on_drop_and_after_move() {
+        assert!(StagedFile::write_named_in_temp("", |_| Ok(())).is_err());
+        assert!(StagedFile::write_named_in_temp("..", |_| Ok(())).is_err());
+
+        let staged = StagedFile::write_named_in_temp("nested/Sketch.capy", |w| w.write_all(b"drawing").map_err(|e| e.to_string())).unwrap();
+        let path = staged.path().to_path_buf();
+        let folder = path.parent().unwrap().to_path_buf();
+        assert_eq!(path.file_name().and_then(|n| n.to_str()), Some("Sketch.capy"));
+        assert_eq!(fs::read(&path).unwrap(), b"drawing");
+        drop(staged);
+        assert!(!path.exists());
+        assert!(!folder.exists());
+
+        let moved = StagedFile::write_named_in_temp("Moved.capy", |w| w.write_all(b"moved-bytes").map_err(|e| e.to_string())).unwrap();
+        let src = moved.path().to_path_buf();
+        let src_dir = src.parent().unwrap().to_path_buf();
+        let dst_dir = std::env::temp_dir().join(format!("capy-atomic-moved-{}", crate::PortableId::random()));
+        fs::create_dir(&dst_dir).unwrap();
+        let dst = dst_dir.join("Moved.capy");
+        fs::rename(&src, &dst).unwrap();
+        drop(moved);
+        assert!(!src_dir.exists());
+        assert_eq!(fs::read(&dst).unwrap(), b"moved-bytes");
+        fs::remove_dir_all(dst_dir).unwrap();
     }
 }
