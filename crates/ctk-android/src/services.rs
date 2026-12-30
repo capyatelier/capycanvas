@@ -1,4 +1,4 @@
-use ctk_runtime::services::{AppData, DataKinds, FileChooserMode, FileChooserRequest, SystemSettings};
+use ctk_runtime::services::{AppData, Completion, DataKinds, FileChoice, FileChooserMode, FileChooserRequest, FileHandle, SystemSettings};
 
 const UNKNOWN_TYPE: &str = "application/octet-stream";
 
@@ -28,6 +28,14 @@ pub(crate) fn chooser_intent(request: &FileChooserRequest) -> ChooserIntent {
     if !folder && mime_types.is_empty() { mime_types.push(if save { UNKNOWN_TYPE } else { "*/*" }); }
     let initial_uri = request.folder.as_ref().map(|folder| folder.uri()).filter(|uri| uri.starts_with("content://")).map(str::to_owned);
     ChooserIntent { save, folder, multiple, name, mime_types, initial_uri }
+}
+
+pub(crate) fn deliver_choice(waiting: Option<Completion<FileChoice>>, choice: FileChoice, opens: bool, open: impl FnOnce(Vec<FileHandle>)) {
+    match (waiting, choice) {
+        (Some(done), choice) => done(Ok(choice)),
+        (None, FileChoice::Selected(files)) if opens => open(files),
+        (None, _) => {}
+    }
 }
 
 pub(crate) fn chosen_file_name(uri: &str, name: String, taken_local_ms: Option<i64>) -> String {
@@ -410,6 +418,22 @@ mod tests {
         ] {
             assert_eq!(chosen_file_name(uri, name.into(), taken), name, "{uri}");
         }
+    }
+
+    #[test]
+    fn files_chosen_before_android_ended_the_app_are_opened_when_it_returns() {
+        let chosen = || FileChoice::Selected(vec![FileHandle::local("/sdcard/Pictures/Harbor.jpg")]);
+        let opened = |waiting, choice, opens| {
+            let files = std::cell::RefCell::new(Vec::new());
+            deliver_choice(waiting, choice, opens, |chosen| files.borrow_mut().extend(chosen));
+            files.into_inner().iter().map(|file| file.name().to_string()).collect::<Vec<_>>()
+        };
+        assert_eq!(opened(None, chosen(), true), ["Harbor.jpg"]);
+        assert!(opened(None, chosen(), false).is_empty(), "a new export file or a folder is not a file to open");
+        assert!(opened(None, FileChoice::Cancelled, true).is_empty());
+        let (reply, replies) = std::sync::mpsc::channel();
+        assert!(opened(Some(Box::new(move |choice| reply.send(choice).unwrap())), chosen(), true).is_empty());
+        assert!(matches!(replies.try_recv().unwrap(), Ok(FileChoice::Selected(files)) if files.len() == 1));
     }
 
     #[test]

@@ -65,8 +65,6 @@ object CtkShell {
     private const val TOOLTIP_Z = 3
     private const val FLAG_ATTACH_HIERARCHY = 1L
     private const val FLAG_RESIZE_CANVAS = 2L
-    private const val CHOOSER_REQUEST = 0x4300
-    private const val CHOOSER_IDS = 256
     private const val APP_TYPE = "ctk.app.type"
     private const val APP_DATA = "ctk.app.data"
     private const val URI_GRANTS = Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION
@@ -780,16 +778,15 @@ object CtkShell {
         else listOfNotNull(intent.getParcelableExtra(Intent.EXTRA_STREAM))
 
     fun activityResult(activity: Activity, requestCode: Int, resultCode: Int, data: Intent?): Boolean {
-        val id = requestCode - CHOOSER_REQUEST
-        if (id !in 0 until CHOOSER_IDS) return false
+        val chooser = chooserOf(requestCode) ?: return false
         val uris = data?.takeIf { resultCode == Activity.RESULT_OK }?.let { result ->
             result.clipData?.let { clip -> (0 until clip.itemCount).mapNotNull { clip.getItemAt(it).uri } } ?: listOfNotNull(result.data)
         }
         val grant = (data?.flags ?: 0) and URI_GRANTS
         background("ctk-chooser-read") {
-            if (uris == null) return@background nativeChosen(id, null, null, null)
+            if (uris == null) return@background nativeChosen(chooser.id, chooser.opens, null, null, null)
             uris.forEach { runCatching { activity.contentResolver.takePersistableUriPermission(it, grant) } }
-            nativeChosen(id, uriStrings(uris), displayNames(activity, uris), datesTaken(activity, uris))
+            nativeChosen(chooser.id, chooser.opens, uriStrings(uris), displayNames(activity, uris), datesTaken(activity, uris))
         }
         return true
     }
@@ -851,7 +848,8 @@ object CtkShell {
 
     @JvmStatic
     fun chooseFiles(id: Int, save: Boolean, folder: Boolean, multiple: Boolean, name: String, mimeTypes: Array<String>, initialUri: String?) {
-        val activity = activity ?: return background("ctk-chooser-read") { nativeChosen(id, null, null, null) }
+        val activity = activity ?: return background("ctk-chooser-read") { nativeChosen(id, false, null, null, null) }
+        val opens = !save && !folder
         val intent = if (folder) {
             Intent(Intent.ACTION_OPEN_DOCUMENT_TREE).apply {
                 addFlags(URI_GRANTS or Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION or Intent.FLAG_GRANT_PREFIX_URI_PERMISSION)
@@ -870,17 +868,17 @@ object CtkShell {
             }
         }
         activity.runOnUiThread {
-            try { activity.startActivityForResult(intent, CHOOSER_REQUEST + id) }
-            catch (_: ActivityNotFoundException) { background("ctk-chooser-read") { nativeChosen(id, null, null, null) } }
+            try { activity.startActivityForResult(intent, chooserRequest(Chooser(id, opens))) }
+            catch (_: ActivityNotFoundException) { background("ctk-chooser-read") { nativeChosen(id, opens, null, null, null) } }
         }
     }
 
     @JvmStatic
     fun choosePhotos(id: Int) {
-        val activity = activity ?: return background("ctk-chooser-read") { nativeChosen(id, null, null, null) }
+        val activity = activity ?: return background("ctk-chooser-read") { nativeChosen(id, true, null, null, null) }
         activity.runOnUiThread {
-            try { activity.startActivityForResult(photoPickerIntent(), CHOOSER_REQUEST + id) }
-            catch (_: ActivityNotFoundException) { background("ctk-chooser-read") { nativeChosen(id, null, null, null) } }
+            try { activity.startActivityForResult(photoPickerIntent(), chooserRequest(Chooser(id, true))) }
+            catch (_: ActivityNotFoundException) { background("ctk-chooser-read") { nativeChosen(id, true, null, null, null) } }
         }
     }
 
@@ -1078,7 +1076,7 @@ object CtkShell {
     @JvmStatic private external fun nativeDropped(x: Float, y: Float, uris: Array<String>, names: Array<String>)
     @JvmStatic private external fun nativeIme(kind: Int, text: String, before: Int, after: Int)
     @JvmStatic private external fun nativeKey(keyCode: Int, unicode: Int, metaState: Int, down: Boolean, repeatCount: Int): Boolean
-    @JvmStatic private external fun nativeChosen(id: Int, uris: Array<String>?, names: Array<String>?, taken: LongArray?)
+    @JvmStatic private external fun nativeChosen(id: Int, opens: Boolean, uris: Array<String>?, names: Array<String>?, taken: LongArray?)
     @JvmStatic private external fun nativeOpened(uris: Array<String>, names: Array<String>)
     @JvmStatic private external fun nativeLocalesChanged()
     @JvmStatic private external fun nativeLifecycle(presence: Int, callback: Int)
@@ -1098,6 +1096,17 @@ internal fun rotationAnimationForSdk(sdkInt: Int): Int =
 
 internal fun isHistoryShortcutWhileTyping(typing: Boolean, keyCode: Int, metaState: Int): Boolean =
     typing && metaState and KeyEvent.META_CTRL_ON != 0 && (keyCode == KeyEvent.KEYCODE_Z || keyCode == KeyEvent.KEYCODE_Y)
+
+private const val CHOOSER_REQUEST = 0x4300
+private const val CHOOSER_IDS = 256
+
+internal data class Chooser(val id: Int, val opens: Boolean)
+
+internal fun chooserRequest(chooser: Chooser): Int =
+    CHOOSER_REQUEST + chooser.id + if (chooser.opens) CHOOSER_IDS else 0
+
+internal fun chooserOf(requestCode: Int): Chooser? =
+    (requestCode - CHOOSER_REQUEST).takeIf { it in 0 until 2 * CHOOSER_IDS }?.let { Chooser(it % CHOOSER_IDS, it >= CHOOSER_IDS) }
 
 internal fun resolvedSurfaceRotation(surfaceRotation: Int, surfaceDisplayId: Int, displayId: Int, displayRotation: Int): Int =
     if (displayId != surfaceDisplayId) displayRotation else surfaceRotation

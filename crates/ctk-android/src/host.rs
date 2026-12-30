@@ -327,6 +327,14 @@ pub fn forward_opened_files(sink: Option<OpenedFilesSink>) {
     opened.1 = sink;
 }
 
+fn open_files(files: Vec<FileHandle>) {
+    let mut opened = OPENED.lock().unwrap();
+    match &opened.1 {
+        Some(sink) => sink(files),
+        None => opened.0.extend(files),
+    }
+}
+
 pub(crate) fn content_file(uri: String, name: String) -> FileHandle {
     FileHandle::new(ContentFile { uri, name, opened: None })
 }
@@ -558,14 +566,14 @@ impl Host {
             ]).map(drop)
         });
         if started.is_none() {
-            self.chosen(id, Err(ServiceError::Failed("Android could not open the file picker".into())));
+            self.refuse_choice(id, "Android could not open the file picker");
         }
     }
 
     pub(crate) fn choose_photos(&self, done: Completion<FileChoice>) {
         let id = self.await_choice(done);
         if self.with_env(|env| self.call(env, "choosePhotos", "(I)V", &[JValue::Int(id)]).map(drop)).is_none() {
-            self.chosen(id, Err(ServiceError::Failed("Android could not open the photo picker".into())));
+            self.refuse_choice(id, "Android could not open the photo picker");
         }
     }
 
@@ -598,10 +606,13 @@ impl Host {
         });
     }
 
-    fn chosen(&self, id: i32, choice: Result<FileChoice, ServiceError>) {
-        let done = self.choices.lock().unwrap().pending.remove(&id);
-        if let Some(done) = done {
-            done(choice);
+    fn take_choice(&self, id: i32) -> Option<Completion<FileChoice>> {
+        self.choices.lock().unwrap().pending.remove(&id)
+    }
+
+    fn refuse_choice(&self, id: i32, reason: &str) {
+        if let Some(done) = self.take_choice(id) {
+            done(Err(ServiceError::Failed(reason.into())));
         }
     }
 
@@ -948,12 +959,12 @@ pub extern "system" fn Java_art_capycanvas_ctk_CtkShell_nativeChosen<'local>(
     mut env: JNIEnv<'local>,
     _: JClass<'local>,
     id: jint,
+    opens: jboolean,
     uris: JObjectArray<'local>,
     names: JObjectArray<'local>,
     taken: jni::objects::JLongArray<'local>,
 ) {
     crate::jni_entry((), || {
-        let Some(host) = HOST.get() else { return };
         let choice = if uris.is_null() { FileChoice::Cancelled } else {
             let length = env.get_array_length(&taken).unwrap_or(0).max(0) as usize;
             let mut taken_ms = vec![0; length];
@@ -967,7 +978,8 @@ pub extern "system" fn Java_art_capycanvas_ctk_CtkShell_nativeChosen<'local>(
                 })
                 .collect())
         };
-        host.chosen(id, Ok(choice));
+        let waiting = HOST.get().and_then(|host| host.take_choice(id));
+        crate::services::deliver_choice(waiting, choice, opens != 0, open_files);
     })
 }
 
@@ -979,12 +991,7 @@ pub extern "system" fn Java_art_capycanvas_ctk_CtkShell_nativeOpened<'local>(
     names: JObjectArray<'local>,
 ) {
     crate::jni_entry((), || {
-        let files = content_files(&mut env, &uris, &names);
-        let mut opened = OPENED.lock().unwrap();
-        match &opened.1 {
-            Some(sink) => sink(files),
-            None => opened.0.extend(files),
-        }
+        open_files(content_files(&mut env, &uris, &names));
     })
 }
 
