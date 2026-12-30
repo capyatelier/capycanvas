@@ -1231,13 +1231,16 @@ unavailable directly on a path frame. This is an authoring restriction only.
 flat edge or completely collapsed patch is legal. Include amounts −1 and +1. Never require
 a global inverse, a simple boundary or a determinant sign test for these two operations.
 
-1. Map each directed contour, including its closing edge, point by point. Map the curve
-   itself through patch boundaries and overhangs. Merely mapping its Bézier controls gives
-   a different curve. Fill the mapped contours together using **the same rule** as before
-   the step. Letters that touch are one shape before a step maps them, so opposite windings
-   of that shape can cancel; separate letters are mapped one by one and joined after.
-   Expand a preceding stroke into its filled outline before mapping. A later stroke uses
-   the mapped silhouette in the new plane.
+1. A step maps filled regions. Take the region a path fills under its own rule, holes
+   included, and map its contours point by point, closing edges too. Map the curve itself
+   through patch boundaries and overhangs. Merely mapping its Bézier controls gives a
+   different curve. A place is inside when the sources that land on it, counted +1 where
+   the map keeps the orientation and −1 where it turns it over, do not add up to zero.
+   The next step starts from the region this one leaves. Each path of a union goes
+   through all following steps by itself: every glyph instance, every expanded stroke,
+   every image region. The results are joined once, after the last step. A cut before a
+   step cuts each path. A stroke around joined letters is one path, expanded before
+   mapping. A later stroke uses the mapped silhouette in the new plane.
 2. For a prior gradient or image use the last covering source sample in **source row order**.
    Of the points in the step's input plane that land on this sample, prefer greatest y,
    then greatest x. This is per painted operation, before any placement of the enclosing

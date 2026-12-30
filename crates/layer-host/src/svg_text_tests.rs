@@ -1958,3 +1958,46 @@ fn letters_of_connected_scripts_join_without_a_gap() {
         }
     }
 }
+
+#[test]
+fn folded_oo_keeps_same_fill_across_render_scales() {
+    use layer_core::authored::vector::{MaskCache, OutlineBudget, PlanOp, region};
+    use layer_text::{ComposeInput, Composer, Outcome, Work};
+
+    let (_, bytes, _) = described_library_face("arimo", 0);
+    let mut fonts = layer_text::MemoryFontSource::new();
+    fonts.add_font_bytes(bytes.into(), 0, Some("arimo"), layer_text::FontOrigin::Library, false).unwrap();
+    let arimo = fonts.candidates_slice()[0].descriptor.clone();
+    let black = Arc::new(Style::new(vec![PaintEntry::Fill(Fill { paint: paint([0., 0., 0., 1.]), unknown: None })]));
+    let style = CharStyle { size: Some(100.0), paint: Some(black), ..CharStyle::new(0) };
+    let h_story = Story::plain("H", arimo.clone(), style.clone(), ParagraphStyle::default(), WritingMode::HorizontalTb).unwrap();
+    let (obj, id) = compose_real_text(&fonts, h_story, Frame::point(), tx(100.0, 200.0));
+    let bent = obj.bend_text(id, Some((3, false, -1.0))).unwrap();
+
+    let oo_story = Story::plain("OO          ", arimo, style, ParagraphStyle::default(), WritingMode::HorizontalTb)
+        .unwrap()
+        .restyle_chars(1, 2, |c, _| c.baseline_shift = Some(Length::px(13.0)))
+        .unwrap()
+        .restyle_chars(0, 12, |c, _| c.tracking = Some(Length::px(-10.8)))
+        .unwrap();
+    let input = ComposeInput::new(Arc::new(oo_story.clone()), Arc::new(Frame::point())).with_placement(tx(100.0, 200.0));
+    let Outcome::Ready(prop) = Composer::new().compose(&input, &fonts, &mut Work::default()) else { panic!("compose OO") };
+    let bent_oo = bent.replace_text(id, &oo_story, &Frame::point(), &prop.result, &[], tx(100.0, 200.0)).unwrap();
+
+    let plan = bent_oo.draw_plan();
+    let PlanOp::Paint { mask, suffix, .. } = plan.ops.iter().find(|op| matches!(op, PlanOp::Paint { .. })).unwrap() else { unreachable!() };
+    let maps = plan.suffix_maps(*suffix).unwrap();
+    for scale in [0.25, 1.0, 4.0] {
+        let tol = 0.25 / scale;
+        let mapped = layer_core::authored::vector::resolve_mapped_mask(
+            &plan,
+            *mask,
+            &maps,
+            tol,
+            &mut 1,
+            &mut MaskCache::default(),
+            &mut OutlineBudget::default(),
+        );
+        assert!(region::point_in_rings([156.75, 215.0], &mapped), "OO lost fill at scale {scale}");
+    }
+}

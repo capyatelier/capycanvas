@@ -5,8 +5,9 @@ use layer_core::authored::{
     text::{GradientBox, ImageSampling},
     vector::{
         Cap, DrawPlan, FillRule, ItemId, Join, Mask, MaskCache, MaskId, OutlineBudget, Paint,
-        PaintEntry, PathGeometry, PathItem, PlanOp, Stroke, Style, Subpath, chain_stretch,
-        map::PlaneMap, map_rings_through_chain, region, resolve_mask, resolve_mask_rings, rings_bounds_opt,
+        PaintEntry, PathGeometry, PathItem, PlanOp, Stroke, Style, Subpath, chain_is_simple,
+        chain_stretch, map_rings_through_chain, region, resolve_mapped_mask, resolve_mask,
+        resolve_mask_rings, rings_bounds_opt,
     },
 };
 
@@ -743,25 +744,6 @@ fn derive_plan_range_inner(
     out
 }
 
-fn chain_is_simple(maps: &[PlaneMap], bounds: [f64; 4]) -> bool {
-    let mut cur = bounds;
-    for map in maps {
-        if !region::map_is_simple_on(map, cur) {
-            return false;
-        }
-        let [x0, y0, x1, y1] = cur;
-        let span = (x1 - x0).abs().max((y1 - y0).abs()).max(1.0);
-        let mapped = map.map_ring(
-            &region::Ring::simple(vec![[x0, y0], [x1, y0], [x1, y1], [x0, y1]]),
-            span / 32.0,
-        );
-        if let Some(next) = rings_bounds_opt(&[mapped]) {
-            cur = next;
-        }
-    }
-    true
-}
-
 #[expect(clippy::too_many_arguments, reason = "Plan paint emission forwards the geometry target, plan, entry, mask, stroke, suffix, frame, scratch, mask cache and outline budget")]
 fn emit_plan_paint(
     out: &mut LevelGeometry,
@@ -847,21 +829,10 @@ fn emit_plan_paint(
             }
         }
     }
-    let initial = resolve_mask_rings(plan, mask, final_tol, next_edge, mask_cache, budget);
-    if initial.is_empty() {
+    let mapped_rings = resolve_mapped_mask(plan, mask, &maps, final_tol, next_edge, mask_cache, budget);
+    if mapped_rings.is_empty() {
         return;
     }
-    let base_rings = if let Some(b) = rings_bounds_opt(&initial) {
-        let stretch = chain_stretch(&maps, b);
-        if stretch > 1.25 {
-            resolve_mask_rings(plan, mask, (final_tol / stretch).max(1e-5), next_edge, mask_cache, budget)
-        } else {
-            initial
-        }
-    } else {
-        initial
-    };
-    let mapped_rings = map_rings_through_chain(&base_rings, &maps, final_tol);
     bin_rings(out, entry, FillRule::NonZero, mapped_rings.iter().map(|ring| ring.points.iter().map(|&p| frame.map(p))), frame.clip, &mut scratch.fill);
 }
 

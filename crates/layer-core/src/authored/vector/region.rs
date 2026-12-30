@@ -455,53 +455,6 @@ pub fn point_in_rings(p: [f64; 2], rings: &[Ring]) -> bool {
     rings.iter().fold(false, |inside, ring| inside ^ point_in_ring(p, ring))
 }
 
-fn group_normalized_shapes(rings: &[Ring]) -> Vec<Vec<usize>> {
-    let mut outers: Vec<(usize, f64, [f64; 4])> = Vec::new();
-    let mut holes: Vec<usize> = Vec::new();
-    for (idx, ring) in rings.iter().enumerate() {
-        let Some(bounds) = ring.bounds() else {
-            continue;
-        };
-        let area = ring.signed_area();
-        if area >= 0.0 {
-            outers.push((idx, area, bounds));
-        } else {
-            holes.push(idx);
-        }
-    }
-    if outers.is_empty() {
-        return if holes.is_empty() { Vec::new() } else { vec![holes] };
-    }
-    let mut groups: Vec<Vec<usize>> = outers.iter().map(|&(idx, _, _)| vec![idx]).collect();
-    if outers.len() == 1 {
-        groups[0].extend(holes);
-        return groups;
-    }
-    for hole_idx in holes {
-        let Some(&pt) = rings[hole_idx].points.first() else {
-            continue;
-        };
-        let mut best: Option<(usize, f64)> = None;
-        for (gi, &(outer_idx, area, b)) in outers.iter().enumerate() {
-            if pt[0] >= b[0]
-                && pt[0] <= b[2]
-                && pt[1] >= b[1]
-                && pt[1] <= b[3]
-                && point_in_ring(pt, &rings[outer_idx])
-                && best.is_none_or(|(_, best_area)| area < best_area)
-            {
-                best = Some((gi, area));
-            }
-        }
-        if let Some((gi, _)) = best {
-            groups[gi].push(hole_idx);
-        } else {
-            groups.push(vec![hole_idx]);
-        }
-    }
-    groups
-}
-
 fn reverse_ring(ring: &mut Ring) {
     let n = ring.points.len();
     if n < 2 {
@@ -554,24 +507,12 @@ pub fn map_region(rings: &[Ring], map: &super::map::PlaneMap, tolerance: f64) ->
         }
         return out;
     }
-    let groups = group_normalized_shapes(rings);
-    let mut normalized_parts: Vec<Vec<Ring>> = Vec::with_capacity(groups.len());
-    for group in groups {
-        let mut mapped_group = Vec::with_capacity(group.len());
-        for idx in group {
-            let mapped = map.map_ring(&rings[idx], tol);
-            if mapped.points.len() >= 3 {
-                mapped_group.push(mapped);
-            }
-        }
-        if !mapped_group.is_empty() {
-            let norm = normalize_shape(&mapped_group, FillRule::NonZero);
-            if !norm.is_empty() {
-                normalized_parts.push(norm);
-            }
-        }
-    }
-    union_normalized(&normalized_parts)
+    let mapped: Vec<Ring> = rings
+        .iter()
+        .map(|ring| map.map_ring(ring, tol))
+        .filter(|ring| ring.points.len() >= 3)
+        .collect();
+    normalize_shape(&mapped, FillRule::NonZero)
 }
 
 struct OutlineCacheEntry {

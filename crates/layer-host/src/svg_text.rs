@@ -13,8 +13,8 @@ use layer_core::authored::{
     },
     vector::{
         DrawPlan, FillRule, ItemId, Mask, MaskCache, MaskId, OutlineBudget, Paint, PaintEntry,
-        PathGeometry, PlanOp, Record, Slot, Stroke, SuffixId, VectorObject, affine_at_middle, chain_stretch,
-        map_rings_through_chain, region, resolve_mask_rings, rings_bounds_opt,
+        PathGeometry, PlanOp, Record, Slot, Stroke, SuffixId, VectorObject, affine_at_middle,
+        map_rings_through_chain, region, resolve_mapped_mask, resolve_mask_rings, rings_bounds_opt,
     },
 };
 use layer_render_wgpu::snapshot::CaptureControl;
@@ -2160,21 +2160,7 @@ fn emit_plan_paint(
     let Some(maps) = plan.suffix_maps(suffix) else {
         return Ok(());
     };
-    let initial = resolve_mask_rings(plan, mask, tol, next_edge, mask_cache, &mut budget);
-    if initial.is_empty() {
-        return Ok(());
-    }
-    let base_rings = if let Some(b) = rings_bounds_opt(&initial) {
-        let stretch = chain_stretch(&maps, b);
-        if stretch > 1.25 {
-            resolve_mask_rings(plan, mask, (tol / stretch).max(1e-5), next_edge, mask_cache, &mut budget)
-        } else {
-            initial
-        }
-    } else {
-        initial
-    };
-    let mapped = map_rings_through_chain(&base_rings, &maps, tol);
+    let mapped = resolve_mapped_mask(plan, mask, &maps, tol, next_edge, mask_cache, &mut budget);
     let d = rings_d_sync(&mapped);
     if d.is_empty() {
         return Ok(());
@@ -2185,7 +2171,8 @@ fn emit_plan_paint(
             let bounds = (gradient.box_mode != GradientBox::Absolute)
                 .then(|| rings_bounds_opt(&resolve_mask_rings(plan, box_mask, tol, next_edge, mask_cache, &mut budget)))
                 .flatten();
-            let placed = rings_bounds_opt(&base_rings).and_then(|painted| affine_at_middle(maps, painted));
+            let placed = rings_bounds_opt(&resolve_mask_rings(plan, mask, tol, next_edge, mask_cache, &mut budget))
+                .and_then(|painted| affine_at_middle(maps, painted));
             let gid = emit_gradient_def(out, gradient, bounds, placed.unwrap_or_default(), ids)?;
             Some((format!("url(#{gid})"), 1.0))
         }

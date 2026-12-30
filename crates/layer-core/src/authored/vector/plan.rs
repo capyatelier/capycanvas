@@ -46,6 +46,15 @@ pub enum PlanStep {
     Map(Arc<StepOp>),
 }
 
+impl PlanStep {
+    fn to_plane_map(&self) -> Option<map::PlaneMap> {
+        match self {
+            Self::Affine(m) => Some(map::PlaneMap::Affine(*m)),
+            Self::Map(op) => map::PlaneMap::new(op),
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct SuffixNode {
     pub step: PlanStep,
@@ -150,23 +159,8 @@ impl DrawPlan {
         Some(acc)
     }
 
-    pub fn suffix_maps(&self, mut id: Option<SuffixId>) -> Option<Vec<super::map::PlaneMap>> {
-        let mut out: Vec<super::map::PlaneMap> = Vec::new();
-        while let Some(s) = id {
-            let node = &self.suffixes[s.0 as usize];
-            let step = match &node.step {
-                PlanStep::Affine(m) => super::map::PlaneMap::Affine(*m),
-                PlanStep::Map(op) => super::map::PlaneMap::new(op)?,
-            };
-            match (out.last_mut(), step) {
-                (Some(super::map::PlaneMap::Affine(prev)), super::map::PlaneMap::Affine(next)) => {
-                    *prev = crate::package::text_frame::valid_affine(next.compose(*prev))?;
-                }
-                (_, step) => out.push(step),
-            }
-            id = node.next;
-        }
-        Some(out)
+    pub fn suffix_maps(&self, id: Option<SuffixId>) -> Option<Vec<super::map::PlaneMap>> {
+        suffix_maps_from(&self.suffixes, id)
     }
 
     pub fn mask(&self, id: MaskId) -> &Mask { &self.masks[id.0 as usize] }
@@ -446,23 +440,8 @@ impl<'a> PlanBuilder<'a> {
         self.union(&emitted)
     }
 
-    fn suffix_maps(&self, mut id: Option<SuffixId>) -> Option<Vec<super::map::PlaneMap>> {
-        let mut out: Vec<super::map::PlaneMap> = Vec::new();
-        while let Some(s) = id {
-            let node = &self.suffixes[s.0 as usize];
-            let step = match &node.step {
-                PlanStep::Affine(m) => super::map::PlaneMap::Affine(*m),
-                PlanStep::Map(op) => super::map::PlaneMap::new(op)?,
-            };
-            match (out.last_mut(), step) {
-                (Some(super::map::PlaneMap::Affine(prev)), super::map::PlaneMap::Affine(next)) => {
-                    *prev = crate::package::text_frame::valid_affine(next.compose(*prev))?;
-                }
-                (_, step) => out.push(step),
-            }
-            id = node.next;
-        }
-        Some(out)
+    fn suffix_maps(&self, id: Option<SuffixId>) -> Option<Vec<super::map::PlaneMap>> {
+        suffix_maps_from(&self.suffixes, id)
     }
 
     fn image_placement(&self, binding: BindingId, suffix: Option<SuffixId>) -> Option<Affine64> {
@@ -958,6 +937,32 @@ pub fn rings_bounds_opt(rings: &[region::Ring]) -> Option<[f64; 4]> {
     bounds
 }
 
+fn suffix_maps_from(suffixes: &[SuffixNode], mut id: Option<SuffixId>) -> Option<Vec<map::PlaneMap>> {
+    let mut out: Vec<map::PlaneMap> = Vec::new();
+    while let Some(s) = id {
+        let node = &suffixes[s.0 as usize];
+        let step = node.step.to_plane_map()?;
+        match (out.last_mut(), step) {
+            (Some(map::PlaneMap::Affine(prev)), map::PlaneMap::Affine(next)) => {
+                *prev = crate::package::text_frame::valid_affine(next.compose(*prev))?;
+            }
+            (_, step) => out.push(step),
+        }
+        id = node.next;
+    }
+    Some(out)
+}
+
+fn step_bounds(plane_map: &map::PlaneMap, bounds: [f64; 4]) -> [f64; 4] {
+    let [x0, y0, x1, y1] = bounds;
+    let span = (x1 - x0).abs().max((y1 - y0).abs()).max(1.0);
+    let mapped = plane_map.map_ring(
+        &region::Ring::simple(vec![[x0, y0], [x1, y0], [x1, y1], [x0, y1]]),
+        span / 32.0,
+    );
+    rings_bounds_opt(&[mapped]).unwrap_or(bounds)
+}
+
 pub fn chain_stretch(maps: &[map::PlaneMap], bounds: [f64; 4]) -> f64 {
     let mut cur = bounds;
     let mut total = 1.0f64;
@@ -966,17 +971,20 @@ pub fn chain_stretch(maps: &[map::PlaneMap], bounds: [f64; 4]) -> f64 {
         if s.is_finite() && s > 0.0 {
             total *= s;
         }
-        let [x0, y0, x1, y1] = cur;
-        let span = (x1 - x0).abs().max((y1 - y0).abs()).max(1.0);
-        let mapped = plane_map.map_ring(
-            &region::Ring::simple(vec![[x0, y0], [x1, y0], [x1, y1], [x0, y1]]),
-            span / 32.0,
-        );
-        if let Some(next) = rings_bounds_opt(&[mapped]) {
-            cur = next;
-        }
+        cur = step_bounds(plane_map, cur);
     }
     total.max(1e-6)
+}
+
+pub fn chain_is_simple(maps: &[map::PlaneMap], bounds: [f64; 4]) -> bool {
+    let mut cur = bounds;
+    for plane_map in maps {
+        if !region::map_is_simple_on(plane_map, cur) {
+            return false;
+        }
+        cur = step_bounds(plane_map, cur);
+    }
+    true
 }
 
 pub fn map_rings_through_chain(
@@ -1008,6 +1016,148 @@ fn place_instance(playback: &PlaybackRef, index: u32, tolerance: f64, next_edge:
     let edge_offset = *next_edge;
     *next_edge = next_edge.wrapping_add(shape.last_edge.saturating_add(1)).max(1);
     Some(region::PlacedRings { shape, transform: inst.transform, edge_offset })
+}
+
+struct ResolveCtx<'a> {
+    plan: &'a DrawPlan,
+    next_edge: &'a mut u32,
+    cache: &'a mut MaskCache,
+    budget: &'a mut OutlineBudget,
+}
+
+impl ResolveCtx<'_> {
+    fn resolve(&mut self, mask: MaskId, tol: f64) -> Vec<region::Ring> {
+        resolve_mask_rings(self.plan, mask, tol, self.next_edge, self.cache, self.budget)
+    }
+
+    fn stretched(&mut self, mask: MaskId, maps: &[map::PlaneMap], final_tol: f64, initial: Vec<region::Ring>, bounds: [f64; 4]) -> Vec<region::Ring> {
+        let stretch = chain_stretch(maps, bounds);
+        if stretch > 1.25 {
+            self.resolve(mask, (final_tol / stretch).max(1e-5))
+        } else {
+            initial
+        }
+    }
+
+    fn map_single(&mut self, mask: MaskId, maps: &[map::PlaneMap], final_tol: f64) -> Vec<region::Ring> {
+        let initial = self.resolve(mask, final_tol);
+        if initial.is_empty() || maps.is_empty() {
+            return initial;
+        }
+        let base = match rings_bounds_opt(&initial) {
+            Some(bounds) => self.stretched(mask, maps, final_tol, initial, bounds),
+            None => initial,
+        };
+        map_rings_through_chain(&base, maps, final_tol)
+    }
+
+    fn collect_paths(&mut self, mask: MaskId, maps: &[map::PlaneMap], final_tol: f64, out: &mut Vec<Vec<region::Ring>>) {
+        match self.plan.mask(mask) {
+            Mask::Empty => {}
+            Mask::Union(range) => {
+                for &mid in self.plan.union_members(range.clone()) {
+                    self.collect_paths(mid, maps, final_tol, out);
+                }
+            }
+            Mask::Map { mask: inner, step } => {
+                let Some(first) = step.to_plane_map() else {
+                    return;
+                };
+                let mut combined = Vec::with_capacity(maps.len() + 1);
+                if let (map::PlaneMap::Affine(a), Some(map::PlaneMap::Affine(b))) = (&first, maps.first()) {
+                    let Some(merged) = crate::package::text_frame::valid_affine(b.compose(*a)) else {
+                        return;
+                    };
+                    combined.push(map::PlaneMap::Affine(merged));
+                    combined.extend_from_slice(&maps[1..]);
+                } else {
+                    combined.push(first);
+                    combined.extend_from_slice(maps);
+                }
+                self.collect_paths(*inner, &combined, final_tol, out);
+            }
+            Mask::Intersect { mask: inner, cut, rule } => {
+                let mut inner_paths = Vec::new();
+                self.collect_paths(*inner, &[], final_tol, &mut inner_paths);
+                if inner_paths.is_empty() {
+                    return;
+                }
+                let bounds = inner_paths.iter().filter_map(|r| rings_bounds_opt(r)).fold(None, |a, b| Some(union(a, b)));
+                let stretch = bounds.map_or(1.0, |b| chain_stretch(maps, b));
+                let cut_tol = if stretch > 1.25 { (final_tol / stretch).max(1e-5) } else { final_tol };
+                if stretch > 1.25 {
+                    inner_paths.clear();
+                    self.collect_paths(*inner, &[], cut_tol, &mut inner_paths);
+                }
+                let cut_shape = region::flatten_geometry(cut, *rule, |p| p, cut_tol, self.next_edge);
+                let cut_rings = region::normalize_shape(&cut_shape.rings, cut_shape.rule);
+                if cut_rings.is_empty() {
+                    return;
+                }
+                for path in inner_paths {
+                    let clipped = region::intersect_regions(&path, &cut_rings, FillRule::NonZero);
+                    if !clipped.is_empty() {
+                        let mapped = map_rings_through_chain(&clipped, maps, final_tol);
+                        if !mapped.is_empty() {
+                            out.push(mapped);
+                        }
+                    }
+                }
+            }
+            Mask::Path { .. }
+            | Mask::PathStroke { .. }
+            | Mask::Instance { .. }
+            | Mask::ImageRegion(_)
+            | Mask::ClosedStroke { .. } => {
+                let mapped = self.map_single(mask, maps, final_tol);
+                if !mapped.is_empty() {
+                    out.push(mapped);
+                }
+            }
+        }
+    }
+}
+
+pub fn resolve_mapped_mask(
+    plan: &DrawPlan,
+    mask: MaskId,
+    maps: &[map::PlaneMap],
+    final_tol: f64,
+    next_edge: &mut u32,
+    cache: &mut MaskCache,
+    budget: &mut OutlineBudget,
+) -> Vec<region::Ring> {
+    if maps.is_empty() {
+        return resolve_mask_rings(plan, mask, final_tol, next_edge, cache, budget);
+    }
+    let mut ctx = ResolveCtx { plan, next_edge, cache, budget };
+    if matches!(
+        plan.mask(mask),
+        Mask::Path { .. }
+            | Mask::PathStroke { .. }
+            | Mask::Instance { .. }
+            | Mask::ImageRegion(_)
+            | Mask::ClosedStroke { .. }
+    ) {
+        return ctx.map_single(mask, maps, final_tol);
+    }
+    let initial = ctx.resolve(mask, final_tol);
+    let Some(bounds) = rings_bounds_opt(&initial) else {
+        return Vec::new();
+    };
+    if chain_is_simple(maps, bounds) {
+        let base = ctx.stretched(mask, maps, final_tol, initial, bounds);
+        if rings_bounds_opt(&base).is_none_or(|b| chain_is_simple(maps, b)) {
+            return map_rings_through_chain(&base, maps, final_tol);
+        }
+    }
+    let mut parts = Vec::new();
+    ctx.collect_paths(mask, maps, final_tol, &mut parts);
+    match parts.len() {
+        0 => Vec::new(),
+        1 => parts.pop().unwrap(),
+        _ => region::union_normalized(&parts),
+    }
 }
 
 pub fn resolve_mask_rings(
@@ -1092,11 +1242,7 @@ pub fn resolve_mask(
             in_place(region::intersect_regions(&subj, &cut_shape.rings, *rule))
         }
         Mask::Map { mask: inner, step } => {
-            let plane_map = match step {
-                PlanStep::Affine(m) => Some(map::PlaneMap::Affine(*m)),
-                PlanStep::Map(op) => map::PlaneMap::new(op),
-            };
-            let Some(plane_map) = plane_map else {
+            let Some(plane_map) = step.to_plane_map() else {
                 return Arc::default();
             };
             match &plane_map {
@@ -1105,24 +1251,7 @@ pub fn resolve_mask(
                     let placed = resolve_mask(plan, *inner, inner_tol, next_edge, cache, budget);
                     placed.iter().map(|one| region::PlacedRings { transform: m.compose(one.transform), ..one.clone() }).collect()
                 }
-                _ => {
-                    let initial = resolve_mask_rings(plan, *inner, tolerance, next_edge, cache, budget);
-                    if initial.is_empty() {
-                        return Arc::default();
-                    }
-                    let rings = if let Some(b) = rings_bounds_opt(&initial) {
-                        let stretch = plane_map.stretch(b);
-                        if stretch.is_finite() && stretch > 1.25 {
-                            let tighter = (tolerance / stretch).max(1e-5);
-                            resolve_mask_rings(plan, *inner, tighter, next_edge, cache, budget)
-                        } else {
-                            initial
-                        }
-                    } else {
-                        initial
-                    };
-                    in_place(region::map_region(&rings, &plane_map, tolerance))
-                }
+                _ => in_place(resolve_mapped_mask(plan, *inner, &[plane_map], tolerance, next_edge, cache, budget)),
             }
         }
     };
@@ -1463,5 +1592,206 @@ mod tests {
         assert_eq!(tiny_img.len(), 1, "tiny image placement keeps coverage");
         assert!(super::image_mask::image_coverage_rings(&img, ImageSampling::Nearest, Affine64([1.0, 2.0, 2.0, 4.0, 0.0, 0.0]), 0.25, &mut next).is_empty(), "collapsed image drops");
         assert!(super::image_mask::image_coverage_rings(&img, ImageSampling::Nearest, Affine64([f64::NAN, 0.0, 0.0, 1.0, 0.0, 0.0]), 0.25, &mut next).is_empty(), "nonfinite image drops");
+    }
+
+    #[test]
+    fn folded_letters_keep_ink_while_single_path_dot_and_stem_cancel() {
+        let folding_grid = Arc::new(StepOp::Grid {
+            rect: [0., 0., 100., 100.],
+            u: Box::from([0., 0.5, 1.]),
+            v: Box::from([0., 1.]),
+            controls: (0..4)
+                .flat_map(|j| [0., 100. / 3., 200. / 3., 100., 200. / 3., 100. / 3., 0.].into_iter().map(move |x| [x, 100. * j as f64 / 3.]))
+                .collect(),
+        });
+        let box_contour = |x0: f32, y0: f32, x1: f32, y1: f32| OutlineContour {
+            start: [x0, y0],
+            segments: Box::from([OutlineSegment::Line([x1, y0]), OutlineSegment::Line([x1, y1]), OutlineSegment::Line([x0, y1])]),
+        };
+        let make_text_obj = |outlines: Vec<TextOutline>, instances: Vec<ResultInstance>, steps: Vec<StepEntry>| {
+            let refs: Box<[CoverageRef]> = (0..instances.len() as u64).map(CoverageRef::Instance).collect();
+            let result = TextResult {
+                consumed: TextRange::new(0, 1),
+                faces: Box::default(),
+                fragments: Box::default(),
+                clusters: Box::default(),
+                playback: TextPlayback {
+                    stamp: ResultStamp { mode: ResultMode::SourceOutlines, composer: Arc::from("test/1"), shaper: Arc::from(""), unicode: Arc::from(""), data_hash: None },
+                    outlines: outlines.into(),
+                    instances: instances.into(),
+                    ink: Box::from([ResultDraw::Shape { coverage: refs.clone(), paints: fill_style(RgbColor::BLACK) }]),
+                    silhouette: refs,
+                },
+                fit: 1.0,
+                hints: Box::default(),
+                unknown_ignorable: Box::default(),
+            };
+            let mut text = TextItem::new(ItemId(1), 0, 1, Frame::box_frame(100., 100.).canonical_encode().unwrap().into());
+            text.steps = Some(Arc::new(StepList::new(steps)));
+            VectorObject::with_slots(
+                VectorObject::from_records(vec![Record::Text(Box::new(text))]).chunks().to_vec(),
+                Arc::from([
+                    Slot::TextStory(Resource::from(plain_story_bytes())),
+                    Slot::TextResult(Resource::from(encode_result(&result))),
+                ]),
+            )
+            .resolve_texts()
+            .unwrap()
+        };
+        let fold_fill_steps = vec![
+            StepEntry::Map { op: folding_grid.clone(), unknown: None },
+            StepEntry::Contents { unknown: None },
+            StepEntry::Paint(PaintEntry::Fill(Fill { paint: Paint::color(RgbColor::BLACK), unknown: None })),
+        ];
+
+        for (label, w, x2) in [("adjacent", 50.0f32, 50.0f64), ("overlapping", 60.0f32, 40.0f64)] {
+            let outline = TextOutline { rule: FillRule::NonZero, contours: Arc::from([box_contour(0., 0., w, 100.)]) };
+            let instances = vec![
+                ResultInstance { outline: 0, glyph: None, cluster: None, transform: Affine64::default() },
+                ResultInstance { outline: 0, glyph: None, cluster: None, transform: Affine64([1., 0., 0., 1., x2, 0.]) },
+            ];
+            let vo = make_text_obj(vec![outline], instances, fold_fill_steps.clone());
+            let plan = vo.draw_plan();
+            let PlanOp::Paint { mask: r8_mask, suffix: r8_suffix, .. } = plan.ops[0] else { panic!("expected contents fill") };
+            let r8_maps = plan.suffix_maps(r8_suffix).unwrap();
+            let r8_rings = resolve_mapped_mask(&plan, r8_mask, &r8_maps, 0.25, &mut 1, &mut MaskCache::default(), &mut OutlineBudget::default());
+            assert!(region::point_in_rings([50.0, 50.0], &r8_rings), "{label} contents lost ink at (50, 50)");
+            let PlanOp::Paint { mask: after_fold_mask, .. } = plan.ops[1] else { panic!("expected post-fold fill") };
+            let rings = resolve_mask_rings(&plan, after_fold_mask, 0.25, &mut 1, &mut MaskCache::default(), &mut OutlineBudget::default());
+            assert!(region::point_in_rings([50.0, 50.0], &rings), "{label} letters lost ink at (50, 50)");
+        }
+
+        let mut inner_g = GroupItem::new(ItemId(2));
+        inner_g.clip = Some(Arc::new((rect_geo(0., 0., 100., 80.), FillRule::NonZero)));
+        let mut outer_g = GroupItem::new(ItemId(1));
+        outer_g.steps = Some(Arc::new(StepList::new(fold_fill_steps.clone())));
+        let cut_vo = VectorObject::from_records(vec![
+            Record::Group(outer_g),
+            Record::Group(inner_g),
+            Record::Path(PathItem::new(ItemId(3), Arc::new(rect_geo(0., 0., 50., 100.)), fill_style(RgbColor::BLACK))),
+            Record::Path(PathItem::new(ItemId(4), Arc::new(rect_geo(50., 0., 50., 100.)), fill_style(RgbColor::BLACK))),
+            Record::End,
+            Record::End,
+        ]);
+        let cut_plan = cut_vo.draw_plan();
+        let PlanOp::Paint { mask: cut_fill_mask, .. } = cut_plan.ops.last().unwrap() else { panic!("expected group fill") };
+        let cut_rings = resolve_mask_rings(&cut_plan, *cut_fill_mask, 0.25, &mut 1, &mut MaskCache::default(), &mut OutlineBudget::default());
+        assert!(region::point_in_rings([50.0, 40.0], &cut_rings), "cut before fold must keep each path");
+        assert!(!region::point_in_rings([50.0, 90.0], &cut_rings), "cut before fold must trim below y=80");
+
+        let joined_stroke = Stroke { cap: Cap::Butt, join: Join::Miter, miter_limit: 4.0, ..Stroke::new(Paint::color(RgbColor::BLACK), 10.0) };
+        let asym_vo = make_text_obj(
+            vec![
+                TextOutline { rule: FillRule::NonZero, contours: Arc::from([box_contour(0., 0., 50., 100.)]) },
+                TextOutline { rule: FillRule::NonZero, contours: Arc::from([box_contour(50., 0., 80., 100.)]) },
+            ],
+            vec![
+                ResultInstance { outline: 0, glyph: None, cluster: None, transform: Affine64::default() },
+                ResultInstance { outline: 1, glyph: None, cluster: None, transform: Affine64::default() },
+            ],
+            vec![
+                StepEntry::Paint(PaintEntry::Stroke(joined_stroke)),
+                StepEntry::Map { op: folding_grid.clone(), unknown: None },
+                StepEntry::Contents { unknown: None },
+            ],
+        );
+        let asym_plan = asym_vo.draw_plan();
+        let PlanOp::Paint { mask: stroke_mask, suffix: stroke_suffix, .. } = asym_plan.ops[0] else { panic!("expected stroke") };
+        let stroke_rings = resolve_mapped_mask(&asym_plan, stroke_mask, &asym_plan.suffix_maps(stroke_suffix).unwrap(), 0.25, &mut 1, &mut MaskCache::default(), &mut OutlineBudget::default());
+        assert!(region::point_in_rings([10.0, 0.0], &stroke_rings), "unfolded part of joined stroke stays inside");
+        assert!(!region::point_in_rings([60.0, 0.0], &stroke_rings), "folded stroke around joined letters cancels as one path");
+        assert!(!region::point_in_rings([99.0, 50.0], &stroke_rings), "joined stroke has no interior seam at x=50");
+
+        let i_outline = TextOutline {
+            rule: FillRule::NonZero,
+            contours: Arc::from([box_contour(10., 0., 40., 100.), box_contour(60., 0., 90., 100.)]),
+        };
+        let i_vo = make_text_obj(
+            vec![i_outline],
+            vec![ResultInstance { outline: 0, glyph: None, cluster: None, transform: Affine64::default() }],
+            fold_fill_steps,
+        );
+        let i_plan = i_vo.draw_plan();
+        let PlanOp::Paint { mask: i_mask, .. } = i_plan.ops[1] else { panic!("expected post-fold fill") };
+        for tol in [1.0, 0.25, 0.0625, 0.01] {
+            let rings = resolve_mask_rings(&i_plan, i_mask, tol, &mut 1, &mut MaskCache::default(), &mut OutlineBudget::default());
+            assert!(!region::point_in_rings([50.0, 50.0], &rings), "dot and stem must cancel at tol={tol}");
+        }
+
+        let z_fold = Arc::new(StepOp::Grid {
+            rect: [0., 0., 96., 96.],
+            u: Box::from([0., 0.25, 0.5, 1.]),
+            v: Box::from([0., 1.]),
+            controls: (0..4)
+                .flat_map(|j| [0., 32., 64., 96., 64., 32., 0., 32., 64., 96.].into_iter().map(move |x| [x, 32. * j as f64]))
+                .collect(),
+        });
+        let v_fold = Arc::new(StepOp::Grid {
+            rect: [0., 0., 96., 96.],
+            u: Box::from([0., 0.5, 1.]),
+            v: Box::from([0., 1.]),
+            controls: (0..4)
+                .flat_map(|j| [0., 32., 64., 96., 64., 32., 0.].into_iter().map(move |x| [x, 32. * j as f64]))
+                .collect(),
+        });
+        let u_contour = OutlineContour {
+            start: [0., 0.],
+            segments: Box::from([
+                OutlineSegment::Line([16., 0.]),
+                OutlineSegment::Line([16., 88.]),
+                OutlineSegment::Line([48., 88.]),
+                OutlineSegment::Line([48., 0.]),
+                OutlineSegment::Line([72., 0.]),
+                OutlineSegment::Line([72., 96.]),
+                OutlineSegment::Line([0., 96.]),
+            ]),
+        };
+        let two_step_vo = make_text_obj(
+            vec![TextOutline { rule: FillRule::NonZero, contours: Arc::from([u_contour]) }],
+            vec![ResultInstance { outline: 0, glyph: None, cluster: None, transform: Affine64::default() }],
+            vec![
+                StepEntry::Map { op: z_fold.clone(), unknown: None },
+                StepEntry::Map { op: v_fold.clone(), unknown: None },
+                StepEntry::Contents { unknown: None },
+                StepEntry::Paint(PaintEntry::Fill(Fill { paint: Paint::color(RgbColor::BLACK), unknown: None })),
+            ],
+        );
+        let (zm, vm) = (map::PlaneMap::new(&z_fold).unwrap(), map::PlaneMap::new(&v_fold).unwrap());
+        let composed_count: i32 = [10., 68., 14.].into_iter().map(|x| {
+            let p1 = zm.map([x, 48.]).unwrap();
+            let p2 = vm.map(p1).unwrap();
+            assert!((p2[0] - 80.).hypot(p2[1] - 48.) < 1e-12, "{p2:?}");
+            let det = |m: Affine64| m.0[0] * m.0[3] - m.0[1] * m.0[2];
+            (det(zm.jacobian([x, 48.]).unwrap()) * det(vm.jacobian(p1).unwrap())).signum() as i32
+        }).sum();
+        assert_eq!(composed_count, 1);
+        let two_plan = two_step_vo.draw_plan();
+        let PlanOp::Paint { mask: r8_m, suffix: r8_s, .. } = two_plan.ops[0] else { panic!("expected contents fill") };
+        let r8_out = resolve_mapped_mask(&two_plan, r8_m, &two_plan.suffix_maps(r8_s).unwrap(), 0.25, &mut 1, &mut MaskCache::default(), &mut OutlineBudget::default());
+        let PlanOp::Paint { mask: post_m, .. } = two_plan.ops[1] else { panic!("expected post-fold fill") };
+        let post_out = resolve_mask_rings(&two_plan, post_m, 0.25, &mut 1, &mut MaskCache::default(), &mut OutlineBudget::default());
+        for rings in [&r8_out, &post_out] {
+            assert!(region::point_in_rings([32.0, 48.0], rings));
+            assert!(!region::point_in_rings([80.0, 48.0], rings));
+        }
+
+        let simple_bend = Arc::new(StepOp::Bend { style: 4, vertical: false, bend: 0.25, hd: 0., vd: 0., rect: [0., 0., 100., 100.] });
+        let simple_vo = make_text_obj(
+            vec![TextOutline { rule: FillRule::NonZero, contours: Arc::from([box_contour(0., 0., 55., 100.)]) }],
+            vec![
+                ResultInstance { outline: 0, glyph: None, cluster: None, transform: Affine64::default() },
+                ResultInstance { outline: 0, glyph: None, cluster: None, transform: Affine64([1., 0., 0., 1., 45., 0.]) },
+            ],
+            vec![StepEntry::Map { op: simple_bend, unknown: None }, StepEntry::Contents { unknown: None }],
+        );
+        let simple_plan = simple_vo.draw_plan();
+        let PlanOp::Paint { mask: s_mask, suffix: s_suffix, .. } = simple_plan.ops[0] else { panic!("expected fill") };
+        let s_maps = simple_plan.suffix_maps(s_suffix).unwrap();
+        let mapped = resolve_mapped_mask(&simple_plan, s_mask, &s_maps, 0.25, &mut 1, &mut MaskCache::default(), &mut OutlineBudget::default());
+        let (mut edge, mut cache, mut budget) = (1, MaskCache::default(), OutlineBudget::default());
+        let initial = resolve_mask_rings(&simple_plan, s_mask, 0.25, &mut edge, &mut cache, &mut budget);
+        let st = chain_stretch(&s_maps, rings_bounds_opt(&initial).unwrap());
+        let base = if st > 1.25 { resolve_mask_rings(&simple_plan, s_mask, (0.25 / st).max(1e-5), &mut edge, &mut cache, &mut budget) } else { initial };
+        assert_eq!(mapped, map_rings_through_chain(&base, &s_maps, 0.25));
     }
 }
