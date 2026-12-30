@@ -2289,3 +2289,243 @@ fn a_ligature_in_a_reading_keeps_its_inner_stop() {
     assert!((middle.caret[0] - 13.84).abs() < 1e-3, "{middle:?}");
     VectorObject::default().with_text(&story, &Frame::point(), &made.result, &[], Affine64::default()).unwrap();
 }
+
+fn gradient_of_style(style: &Style) -> Option<&Gradient> {
+    for e in style.entries.iter() {
+        let p = match e {
+            PaintEntry::Fill(f) => &f.paint,
+            PaintEntry::Stroke(s) => &s.paint,
+            PaintEntry::Opaque(_) => continue,
+        };
+        if let Paint::Gradient { gradient, .. } = p {
+            return Some(gradient);
+        }
+    }
+    None
+}
+
+fn grad_with_m(box_mode: GradientBox, transform: Affine64) -> Paint {
+    Paint::Gradient {
+        gradient: Arc::new(Gradient {
+            kind: GradientKind::Linear { start: [0.0, 0.0], end: [1.0, 0.0] },
+            box_mode,
+            spread: GradientSpread::Pad,
+            mix: GradientMix::Srgb,
+            transform,
+            stops: Box::new([(0.0, RgbColor::BLACK), (1.0, color(1.0, 0.0, 0.0, 1.0))]),
+        }),
+        unknown: None,
+    }
+}
+
+#[test]
+fn fault4_own_piece_gradient_follows_piece_transform() {
+    let fonts = shipped_fonts();
+    let mut composer = Composer::new();
+
+    fn style_for_inst(p: &Proposal, target_inst: usize) -> &Style {
+        fn find(draws: &[ResultDraw], target: usize) -> Option<&Style> {
+            for d in draws {
+                match d {
+                    ResultDraw::Shape { coverage, paints } => {
+                        if coverage.iter().any(|c| matches!(c, CoverageRef::Instance(i) if *i as usize == target)) {
+                            return Some(paints);
+                        }
+                    }
+                    ResultDraw::Group { children, .. } => {
+                        if let Some(s) = find(children, target) { return Some(s); }
+                    }
+                    ResultDraw::Image { .. } => {}
+                }
+            }
+            None
+        }
+        find(&p.result.playback.ink, target_inst).expect("instance draw not found")
+    }
+
+    let abc_own = plain("ABC", "Adwaita Sans", "en", |c| {
+        c.size = Some(40.0);
+        c.paint = Some(Arc::new(Style::new(vec![fill(grad(GradientBox::OwnPiece))])));
+    }, WritingMode::HorizontalTb);
+    let p_base = compose_with(&mut composer, &abc_own, &Frame::point(), &fonts);
+    let b_inst0 = p_base.result.playback.instances.iter().position(|i| i.cluster == Some(1)).unwrap();
+    let b_gx0 = p_base.result.playback.instances[b_inst0].transform.0[4];
+    let b_grad0 = gradient_of_style(style_for_inst(&p_base, b_inst0)).unwrap().transform;
+
+    let b_moved = add_treatment_raw(
+        &abc_own,
+        TextRange::new(1, 1),
+        TreatmentSpan { offset: Some([Length::px(200.0), Length::px(0.0)]), ..Default::default() },
+        false,
+    );
+    let p_bm = compose_with(&mut composer, &b_moved, &Frame::point(), &fonts);
+    let b_inst_m = p_bm.result.playback.instances.iter().position(|i| i.cluster == Some(1)).unwrap();
+    let b_gx_m = p_bm.result.playback.instances[b_inst_m].transform.0[4];
+    let b_grad_m = gradient_of_style(style_for_inst(&p_bm, b_inst_m)).unwrap().transform;
+    assert!((b_gx_m - (b_gx0 + 200.0)).abs() < 1e-3);
+    assert!(
+        (b_grad_m.0[4] - (b_grad0.0[4] + 200.0)).abs() < 1e-3,
+        "C3 OwnPiece gradient x must move +200 px with B: expected {}, got {}",
+        b_grad0.0[4] + 200.0,
+        b_grad_m.0[4]
+    );
+
+    let abc_plain = plain("ABC", "Adwaita Sans", "en", |c| c.size = Some(40.0), WritingMode::HorizontalTb);
+    let f8_b_moved = add_treatment_raw(
+        &abc_plain,
+        TextRange::new(1, 1),
+        TreatmentSpan {
+            offset: Some([Length::px(200.0), Length::px(0.0)]),
+            paints: steps(vec![stroke(grad(GradientBox::OwnPiece))], vec![]),
+            ..Default::default()
+        },
+        false,
+    );
+    let p_f8 = compose_with(&mut composer, &f8_b_moved, &Frame::point(), &fonts);
+    let f8_grad = p_f8.result.playback.ink.iter().find_map(|d| match d {
+        ResultDraw::Shape { paints, .. } => gradient_of_style(paints).map(|g| g.transform),
+        _ => None,
+    }).expect("expected field 8 gradient shape");
+    assert!(
+        (f8_grad.0[4] - (b_grad0.0[4] + 200.0)).abs() < 1e-3,
+        "S7.1 field 8 OwnPiece gradient x must move +200 px with B: expected {}, got {}",
+        b_grad0.0[4] + 200.0,
+        f8_grad.0[4]
+    );
+
+    let ab_border_inner_b_moved = add_treatment_raw(
+        &add_treatment_raw(
+            &abc_plain,
+            TextRange::new(0, 2),
+            TreatmentSpan {
+                paints: steps(vec![stroke(grad(GradientBox::OwnPiece))], vec![]),
+                ..Default::default()
+            },
+            true,
+        ),
+        TextRange::new(1, 1),
+        TreatmentSpan { offset: Some([Length::px(200.0), Length::px(0.0)]), ..Default::default() },
+        false,
+    );
+    let p_ab = compose_with(&mut composer, &ab_border_inner_b_moved, &Frame::point(), &fonts);
+    let ResultDraw::Shape { paints: ab_paints, .. } = &p_ab.result.playback.ink[0] else { panic!("expected AB border") };
+    let ab_g = gradient_of_style(ab_paints).unwrap().transform;
+    assert!(ab_g.0[4].abs() < 1e-3, "moving inner B must leave AB field 8 gradient in AB owner coords, got {:?}", ab_g);
+
+    let nested_ab = add_treatment_raw(
+        &ab_border_inner_b_moved,
+        TextRange::new(0, 3),
+        TreatmentSpan { offset: Some([Length::px(50.0), Length::px(-15.0)]), ..Default::default() },
+        true,
+    );
+    let p_nab = compose_with(&mut composer, &nested_ab, &Frame::point(), &fonts);
+    let ResultDraw::Shape { paints: nab_paints, .. } = &p_nab.result.playback.ink[0] else { panic!("expected nested AB border") };
+    let nab_g = gradient_of_style(nab_paints).unwrap().transform;
+    assert!((nab_g.0[4] - 50.0).abs() < 1e-3 && (nab_g.0[5] - (ab_g.0[5] - 15.0)).abs() < 1e-3, "AB field 8 gradient includes enclosing ABC (+50,-15) and excludes inner B");
+
+    let custom_m = Affine64([0.5, 0.3, -0.2, 0.7, 0.1, -0.15]);
+    let noncomm_story = plain("AB", "Adwaita Sans", "en", |c| {
+        c.size = Some(40.0);
+        c.paint = Some(Arc::new(Style::new(vec![fill(grad_with_m(GradientBox::OwnPiece, custom_m))])));
+    }, WritingMode::HorizontalTb);
+    let p_nc0 = compose_with(&mut composer, &noncomm_story, &Frame::point(), &fonts);
+    let bm_expected = gradient_of_style(style_for_inst(&p_nc0, 1)).unwrap().transform;
+    let noncomm_tr = TreatmentSpan {
+        pivot: center(),
+        transform: Some(TreatmentTransform { scale_inline: 1.5, scale_descent: 0.8, shear: 0.4, turn: 0.6 }),
+        offset: Some([Length::px(30.0), Length::px(-20.0)]),
+        ..Default::default()
+    };
+    let noncomm_moved = add_treatment_raw(&noncomm_story, TextRange::new(1, 1), noncomm_tr, false);
+    let p_nc = compose_with(&mut composer, &noncomm_moved, &Frame::point(), &fonts);
+    let t_b = p_nc.edit_map.lines[0].clusters[1].drawn;
+    let expected_nc = t_b.compose(bm_expected).canonical();
+    let got_nc = gradient_of_style(style_for_inst(&p_nc, 1)).unwrap().transform;
+    for k in 0..6 {
+        assert!((got_nc.0[k] - expected_nc.0[k]).abs() < 1e-5, "T x B x M mismatch at {k}: got {got_nc:?} vs {expected_nc:?}");
+    }
+    assert!(got_nc.0[1].abs() > 1.0 && got_nc.0[2].abs() > 1.0, "rotated/sheared gradient must not be re-axis-aligned");
+
+    let reflected = add_treatment_raw(
+        &abc_own,
+        TextRange::new(1, 1),
+        TreatmentSpan {
+            pivot: center(),
+            transform: Some(TreatmentTransform { scale_inline: -1.0, scale_descent: 1.0, shear: 0.0, turn: 0.0 }),
+            ..Default::default()
+        },
+        false,
+    );
+    let p_ref = compose_with(&mut composer, &reflected, &Frame::point(), &fonts);
+    let ref_g = gradient_of_style(style_for_inst(&p_ref, 1)).unwrap().transform;
+    let ref_det = ref_g.0[0] * ref_g.0[3] - ref_g.0[1] * ref_g.0[2];
+    assert!(ref_det < 0.0, "negative scale must reflect OwnPiece gradient, det={ref_det}");
+    assert!(check_invertible(ref_g));
+
+    let collapsed = add_treatment_raw(
+        &abc_own,
+        TextRange::new(1, 1),
+        TreatmentSpan {
+            pivot: center(),
+            transform: Some(TreatmentTransform { scale_inline: 0.0, scale_descent: 1.0, shear: 0.0, turn: 0.0 }),
+            ..Default::default()
+        },
+        false,
+    );
+    let p_col = compose_with(&mut composer, &collapsed, &Frame::point(), &fonts);
+    let col_g = gradient_of_style(style_for_inst(&p_col, 1)).unwrap().transform;
+    assert_eq!(col_g, b_grad0, "collapsed T must keep untreated B x M");
+    assert!(check_invertible(col_g));
+
+    for mode in [GradientBox::Run, GradientBox::WholeText] {
+        let s = plain("ABC", "Adwaita Sans", "en", |c| {
+            c.size = Some(40.0);
+            c.paint = Some(Arc::new(Style::new(vec![fill(grad(mode))])));
+        }, WritingMode::HorizontalTb);
+        let p0 = compose_with(&mut composer, &s, &Frame::point(), &fonts);
+        let g0 = gradient_of_style(style_for_inst(&p0, 1)).unwrap().transform;
+        let sm = add_treatment_raw(&s, TextRange::new(1, 1), TreatmentSpan { offset: Some([Length::px(200.0), Length::px(0.0)]), ..Default::default() }, false);
+        let pm = compose_with(&mut composer, &sm, &Frame::point(), &fonts);
+        let gm = gradient_of_style(style_for_inst(&pm, 1)).unwrap().transform;
+        assert_eq!(gm, g0, "{mode:?} gradient must stay fixed in frame coords");
+    }
+
+    let item_story = plain("A", "Adwaita Sans", "en", |c| {
+        c.size = Some(40.0);
+        c.paint = Some(Arc::new(Style::new(vec![fill(grad(GradientBox::Item))])));
+    }, WritingMode::HorizontalTb);
+    let item_moved = add_treatment_raw(&item_story, TextRange::new(0, 1), TreatmentSpan { offset: Some([Length::px(150.0), Length::px(0.0)]), ..Default::default() }, false);
+    let p_item = compose_with(&mut composer, &item_moved, &Frame::point(), &fonts);
+    assert_eq!(gradient_of_style(style_for_inst(&p_item, 0)).unwrap().box_mode, GradientBox::Item);
+
+    let read_own = plain("東", "Noto Sans CJK JP", "ja", |c| {
+        c.size = Some(40.0);
+        c.paint = Some(Arc::new(Style::new(vec![fill(grad(GradientBox::OwnPiece))])));
+    }, WritingMode::HorizontalTb)
+        .set_reading_range(0, 3, &[ReadingPair { base_len: 3, text: Arc::from("とう") }], ReadingLayout::Apart)
+        .unwrap();
+    let p_r0 = compose_with(&mut composer, &read_own, &Frame::point(), &fonts);
+    let r_aux0 = aux_instances(&p_r0);
+    let r_g0 = gradient_of_style(style_for_inst(&p_r0, r_aux0[0].0)).unwrap().transform;
+    let read_moved = add_treatment_raw(&read_own, TextRange::new(0, 3), TreatmentSpan { offset: Some([Length::px(0.0), Length::px(100.0)]), ..Default::default() }, false);
+    let p_rm = compose_with(&mut composer, &read_moved, &Frame::point(), &fonts);
+    let r_auxm = aux_instances(&p_rm);
+    let r_gm = gradient_of_style(style_for_inst(&p_rm, r_auxm[0].0)).unwrap().transform;
+    assert!((r_gm.0[5] - (r_g0.0[5] + 100.0)).abs() < 1e-3, "reading OwnPiece gradient must follow common treatment T (+100 y)");
+
+    let overflow_m = Affine64([1e200, 0.0, 0.0, 1e200, 0.0, 0.0]);
+    let bad_story = add_treatment_raw(
+        &plain("A", "Adwaita Sans", "en", |c| {
+            c.size = Some(40.0);
+            c.paint = Some(Arc::new(Style::new(vec![fill(grad_with_m(GradientBox::OwnPiece, overflow_m))])));
+        }, WritingMode::HorizontalTb),
+        TextRange::new(0, 1),
+        TreatmentSpan {
+            transform: Some(TreatmentTransform { scale_inline: 1e200, scale_descent: 1e200, shear: 0.0, turn: 0.0 }),
+            ..Default::default()
+        },
+        false,
+    );
+    let bad_out = composer.compose(&ComposeInput::new(Arc::new(bad_story), Arc::new(Frame::point())), &fonts, &mut Work::default());
+    assert!(matches!(bad_out, Outcome::Failed(ComposeError::AdmissionExceeded(_))), "unrepresentable V27 bake must fail atomically: {bad_out:?}");
+}

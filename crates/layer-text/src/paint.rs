@@ -4,6 +4,7 @@ use layer_core::authored::{
     Affine64,
     text::{
         CharStyle, CoverageRef, GlyphProv, Gradient, GradientBox, ImageSampling, ResultDraw, Story, canon_f64,
+        check_invertible, finite,
     },
     vector::{Fill, Paint, PaintEntry, Stroke, Style},
 };
@@ -70,73 +71,86 @@ fn box_matrix(rect: [f64; 4]) -> Affine64 {
 #[derive(Clone, Copy, Debug)]
 pub struct GradientBoxes {
     pub own_piece: Option<[f64; 4]>,
+    pub own_transform: Affine64,
     pub run_box: Option<[f64; 4]>,
     pub whole_text: Option<[f64; 4]>,
 }
 
-fn bake_gradient(g: &Gradient, boxes: GradientBoxes) -> Gradient {
-    let target = match g.box_mode {
-        GradientBox::OwnPiece => boxes.own_piece,
-        GradientBox::Run => boxes.run_box,
-        GradientBox::WholeText => boxes.whole_text,
-        GradientBox::Item | GradientBox::Absolute => return g.clone(),
+fn bake_gradient(g: &Gradient, boxes: GradientBoxes) -> Result<Gradient, &'static str> {
+    let (target, apply_t) = match g.box_mode {
+        GradientBox::OwnPiece => (boxes.own_piece, true),
+        GradientBox::Run => (boxes.run_box, false),
+        GradientBox::WholeText => (boxes.whole_text, false),
+        GradientBox::Item | GradientBox::Absolute => return Ok(g.clone()),
     };
-    let b = box_matrix(nondegenerate_box(target));
-    Gradient {
+    let bm = box_matrix(nondegenerate_box(target)).compose(g.transform).canonical();
+    let baked = if apply_t {
+        let t = boxes.own_transform;
+        if !finite(&t.0) {
+            return Err("Baked gradient transform is not finite");
+        }
+        if t.has_area() { t.compose(bm).canonical() } else { bm }
+    } else {
+        bm
+    };
+    if !check_invertible(baked) {
+        return Err("Baked gradient transform is not invertible");
+    }
+    Ok(Gradient {
         kind: g.kind,
         box_mode: GradientBox::Absolute,
         spread: g.spread,
         mix: g.mix,
-        transform: b.compose(g.transform).canonical(),
+        transform: baked,
         stops: g.stops.clone(),
-    }
+    })
 }
 
-fn bake_paint(paint: &Paint, boxes: GradientBoxes) -> Paint {
+fn bake_paint(paint: &Paint, boxes: GradientBoxes) -> Result<Paint, &'static str> {
     match paint {
-        Paint::Gradient { gradient, unknown } => Paint::Gradient {
-            gradient: Arc::new(bake_gradient(gradient, boxes)),
+        Paint::Gradient { gradient, unknown } => Ok(Paint::Gradient {
+            gradient: Arc::new(bake_gradient(gradient, boxes)?),
             unknown: unknown.clone(),
-        },
-        other => other.clone(),
+        }),
+        other => Ok(other.clone()),
     }
 }
 
-pub fn bake_paint_entry(entry: &PaintEntry, boxes: GradientBoxes) -> PaintEntry {
+pub fn bake_paint_entry(entry: &PaintEntry, boxes: GradientBoxes) -> Result<PaintEntry, &'static str> {
     match entry {
-        PaintEntry::Fill(f) => PaintEntry::Fill(Fill {
-            paint: bake_paint(&f.paint, boxes),
+        PaintEntry::Fill(f) => Ok(PaintEntry::Fill(Fill {
+            paint: bake_paint(&f.paint, boxes)?,
             unknown: f.unknown.clone(),
-        }),
-        PaintEntry::Stroke(s) => PaintEntry::Stroke(Stroke {
-            paint: bake_paint(&s.paint, boxes),
+        })),
+        PaintEntry::Stroke(s) => Ok(PaintEntry::Stroke(Stroke {
+            paint: bake_paint(&s.paint, boxes)?,
             width: s.width,
             cap: s.cap,
             join: s.join,
             miter_limit: s.miter_limit,
             profile: s.profile.clone(),
             unknown: s.unknown.clone(),
-        }),
-        PaintEntry::Opaque(o) => PaintEntry::Opaque(o.clone()),
+        })),
+        PaintEntry::Opaque(o) => Ok(PaintEntry::Opaque(o.clone())),
     }
 }
 
-pub fn bake_style(style: &Style, boxes: GradientBoxes) -> Arc<Style> {
+pub fn bake_style(style: &Style, boxes: GradientBoxes) -> Result<Arc<Style>, &'static str> {
     let entries: Vec<PaintEntry> = style
         .entries
         .iter()
         .map(|e| bake_paint_entry(e, boxes))
-        .collect();
-    Arc::new(Style {
+        .collect::<Result<_, _>>()?;
+    Ok(Arc::new(Style {
         entries: entries.into(),
-    })
+    }))
 }
 
-fn bake_or_share(style: &Arc<Style>, boxes: GradientBoxes) -> Arc<Style> {
+fn bake_or_share(style: &Arc<Style>, boxes: GradientBoxes) -> Result<Arc<Style>, &'static str> {
     if style_has_frame_gradient(style) {
         bake_style(style, boxes)
     } else {
-        Arc::clone(style)
+        Ok(Arc::clone(style))
     }
 }
 
@@ -313,6 +327,7 @@ fn fold_draws(
                 let sp = plan.span_paint(spec_idx);
                 let boxes = GradientBoxes {
                     own_piece: Some(app.bounds),
+                    own_transform: app.own_transform,
                     run_box: Some(app.bounds),
                     whole_text: whole_bounds,
                 };
@@ -320,7 +335,7 @@ fn fold_draws(
                     budget.add_shape(union_cov.len(), *style_bytes).map_err(|e| e.message)?;
                     piece_draws.push(ResultDraw::Shape {
                         coverage: if sp.after.is_some() { union_cov.clone().into() } else { union_cov.as_slice().into() },
-                        paints: bake_or_share(style, boxes),
+                        paints: bake_or_share(style, boxes)?,
                     });
                 }
                 piece_draws.extend(inner_draws);
@@ -328,7 +343,7 @@ fn fold_draws(
                     budget.add_shape(union_cov.len(), *style_bytes).map_err(|e| e.message)?;
                     piece_draws.push(ResultDraw::Shape {
                         coverage: union_cov.into(),
-                        paints: bake_or_share(style, boxes),
+                        paints: bake_or_share(style, boxes)?,
                     });
                 }
             } else {

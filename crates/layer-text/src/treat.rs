@@ -257,6 +257,7 @@ pub struct TreatmentApp {
     pub opacity: f64,
     pub first_source: usize,
     pub bounds: [f64; 4],
+    pub own_transform: Affine64,
     pub paint_spec: Option<u32>,
 }
 
@@ -404,14 +405,14 @@ impl TreatmentPlan {
             let has_motion = tr.transform.is_some() || tr.offset.is_some();
             let mut apply = |range: Range<usize>| {
                 let (bounds, affine) = range_bounds_and_affine(tr, &letters, cells, range.clone());
+                let own_transform = if has_motion {
+                    resolved[range.start].transform.compose(affine).canonical()
+                } else {
+                    resolved[range.start].transform
+                };
                 let all_id = has_readings.then(|| {
                     let id = all_app_affines.len() as u32;
-                    let cum = if has_motion {
-                        resolved[range.start].transform.compose(affine).canonical()
-                    } else {
-                        resolved[range.start].transform
-                    };
-                    all_app_affines.push(cum);
+                    all_app_affines.push(own_transform);
                     id
                 });
                 let app_id = is_piece.then(|| {
@@ -421,6 +422,7 @@ impl TreatmentPlan {
                         opacity: tr.opacity.unwrap_or(1.0),
                         first_source: letters[range.start].story_start,
                         bounds,
+                        own_transform,
                         paint_spec,
                     });
                     id

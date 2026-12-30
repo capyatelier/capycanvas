@@ -115,16 +115,27 @@ pub fn foreground_from_style(style: Option<&Style>) -> RgbColor {
     RgbColor::BLACK
 }
 
-pub fn bake_em_style_to_frame(style: &Style, glyph_to_frame: Affine64) -> Arc<Style> {
+pub fn bake_em_style_to_frame(
+    style: &Style,
+    glyph_to_frame: Affine64,
+    fallback_to_frame: Affine64,
+) -> Result<Arc<Style>, &'static str> {
+    if !glyph_to_frame.0.iter().all(|v| v.is_finite()) {
+        return Err("Color glyph gradient transform is not finite");
+    }
+    let map = if glyph_to_frame.has_area() { glyph_to_frame } else { fallback_to_frame };
     let entries: Vec<PaintEntry> = style
         .entries
         .iter()
         .map(|e| match e {
-            PaintEntry::Fill(f) => PaintEntry::Fill(Fill {
+            PaintEntry::Fill(f) => Ok(PaintEntry::Fill(Fill {
                 paint: match &f.paint {
                     Paint::Gradient { gradient, unknown } => {
                         let mut g = (**gradient).clone();
-                        g.transform = glyph_to_frame.compose(g.transform).canonical();
+                        g.transform = map.compose(g.transform).canonical();
+                        if !layer_core::authored::text::check_invertible(g.transform) {
+                            return Err("Baked color glyph gradient transform is not invertible");
+                        }
                         Paint::Gradient {
                             gradient: Arc::new(g),
                             unknown: unknown.clone(),
@@ -133,13 +144,13 @@ pub fn bake_em_style_to_frame(style: &Style, glyph_to_frame: Affine64) -> Arc<St
                     other => other.clone(),
                 },
                 unknown: f.unknown.clone(),
-            }),
-            other => other.clone(),
+            })),
+            other => Ok(other.clone()),
         })
-        .collect();
-    Arc::new(Style {
+        .collect::<Result<_, _>>()?;
+    Ok(Arc::new(Style {
         entries: entries.into(),
-    })
+    }))
 }
 
 #[derive(Clone, Copy)]

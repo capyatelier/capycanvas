@@ -1178,10 +1178,7 @@ using the last at the discontinuity. Extend the first and last colors to 0 and 1
   3 and 4. An unavailable code never renumbers the rest. On Group and Path all relative
   codes address the current silhouette. Write 3 for that use.
 - For 0, 1 and 2 use frame-axis bounds of placed advance cells before visual treatments. Resolve before joining. Use the base cells of S7.1, including occupied spaces and hidden letters. For C3 use the source letter's cells for 0 and the cells whose first base belongs to the same S5 run for 1. For reading C3 use that reading letter's cells for 0 and all reading cells of its pair for 1, even in Together. Separate decorations and emphasis use their base's mapping. For S7.1 field 8 use the treatment's targeted base cells for 0. For 2 always use all consumed base cells. Adding a reading can change placement and fitting. With no cells use the pre-paint silhouette, or the unit square at the frame origin if coverage is also absent. Extend a zero side by 1 px as above.
-- In R8 bake 0, 1 and 2 to 4 with M′ = B × M, where B maps the unit square to that box.
-  Keep 4 unchanged. Keep 3 live. It uses **all R9** bounds in R8, independent of the
-  current draw, and current silhouette bounds in a live step, after preceding maps.
-  A reader never needs R4, R5 or a font to sample a saved gradient.
+- Let B map the unit square to the chosen box and M be the stored gradient map. In R8 bake 0 to 4 with M′ = T × B × M. For C3, T applies the letter's complete visual treatment stack. For field 8, T applies that treatment and its enclosing treatments, excluding its descendants. Apply each transform once, inner first. With a collapsed T use B × M for the collapsed coverage. Bake 1 and 2 to 4 with M′ = B × M. Keep 4 unchanged and 3 live. In R8, 3 uses all R9 bounds after treatments, independent of the current draw. In a live step it uses the current silhouette after preceding maps. A reader never needs R4, R5 or a font to sample a saved gradient.
 
 ### K7 · Mapping steps
 

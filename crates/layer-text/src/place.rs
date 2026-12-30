@@ -1000,9 +1000,9 @@ fn assemble_lines_into(
                 }
 
                 let style = &story.chars[unit.first_char_style];
-                let resolve_paint = |ci: usize, st: &layer_core::authored::text::CharStyle| -> (Option<Arc<Style>>, Arc<[u8]>) {
+                let resolve_paint = |ci: usize, st: &layer_core::authored::text::CharStyle| -> Result<StaticPaint, ComposeError> {
                     if let Some(Some((p, k))) = char_paints.get(ci) {
-                        return (p.clone(), Arc::clone(k));
+                        return Ok((p.clone(), Arc::clone(k)));
                     }
                     let own_bounds = plan
                         .letter_bounds(global_cell_idx)
@@ -1010,14 +1010,23 @@ fn assemble_lines_into(
                     let fb = plan
                         .cell_first_base(global_cell_idx)
                         .unwrap_or_else(|| first_base_byte(&story.text, unit.story_start, unit.story_end));
-                    let grad_boxes = GradientBoxes { own_piece: own_bounds, run_box: run_bounds.bounds_at(fb), whole_text: whole_bounds };
+                    let grad_boxes = GradientBoxes {
+                        own_piece: own_bounds,
+                        own_transform: treat_m,
+                        run_box: run_bounds.bounds_at(fb),
+                        whole_text: whole_bounds,
+                    };
                     match &st.paint {
-                        None => (Some(Arc::clone(&default_paint.0)), Arc::clone(&default_paint.1)),
-                        Some(p) if p.entries.is_empty() => (None, Arc::clone(&empty_key)),
-                        Some(p) => { let baked = bake_style(p, grad_boxes); let k = style_key(&baked); (Some(baked), k) }
+                        None => Ok((Some(Arc::clone(&default_paint.0)), Arc::clone(&default_paint.1))),
+                        Some(p) if p.entries.is_empty() => Ok((None, Arc::clone(&empty_key))),
+                        Some(p) => {
+                            let baked = bake_style(p, grad_boxes).map_err(ComposeError::AdmissionExceeded)?;
+                            let k = style_key(&baked);
+                            Ok((Some(baked), k))
+                        }
                     }
                 };
-                let (resolved_paint, paint_key) = resolve_paint(unit.first_char_style, style);
+                let (resolved_paint, paint_key) = resolve_paint(unit.first_char_style, style)?;
                 let stacked = style.overlap == Some(OverlapMode::Stacked);
                 let unit_group_id = *next_unit_group;
                 *next_unit_group += 1;
@@ -1074,7 +1083,7 @@ fn assemble_lines_into(
                         let mut sub_x = 0.0f64;
                         for su in &comb.sub_units {
                             let su_style = &story.chars[su.first_char_style];
-                            let (su_paint, su_pkey) = resolve_paint(su.first_char_style, su_style);
+                            let (su_paint, su_pkey) = resolve_paint(su.first_char_style, su_style)?;
                             if su.is_missing {
                                 let sx = su.base_size * su.scale_x * comb.compress_x;
                                 let sy = su.base_size * su.scale_y;
@@ -1350,7 +1359,8 @@ fn assemble_lines_into(
                                     outline_cache,
                                 )
                             }).flatten() {
-                                let glyph_m = treat_m.compose(build_base_m(0.0, 0.0)).compose(shear_m);
+                                let base_glyph_m = build_base_m(0.0, 0.0).compose(shear_m);
+                                let glyph_m = treat_m.compose(base_glyph_m);
                                 match color_vis {
                                     GlyphColorVisual::VectorLayers(layers) => {
                                         for layer in layers {
@@ -1361,7 +1371,8 @@ fn assemble_lines_into(
                                                 .compose(layer.local_transform_em)
                                                 .canonical();
                                             let lp = if layer.has_gradient_in_em {
-                                                bake_em_style_to_frame(&layer.paint, glyph_m)
+                                                bake_em_style_to_frame(&layer.paint, glyph_m, base_glyph_m)
+                                                    .map_err(ComposeError::AdmissionExceeded)?
                                             } else {
                                                 layer.paint
                                             };
@@ -1687,19 +1698,21 @@ fn assemble_lines_into(
 
                 let resolve_reading_paint = |rp: &ShapedReadingPair,
                                              own_bounds: Option<[f64; 4]>,
+                                             own_transform: Affine64,
                                              pair_run_bounds: Option<[f64; 4]>|
-                 -> StaticPaint {
+                 -> Result<StaticPaint, ComposeError> {
                     match &rp.reading_style.paint {
-                        None => (Some(Arc::clone(&default_paint.0)), Arc::clone(&default_paint.1)),
-                        Some(p) if p.entries.is_empty() => (None, Arc::clone(&empty_key)),
-                        Some(p) if !style_has_frame_gradient(p) => (Some(Arc::clone(p)), style_key(p)),
+                        None => Ok((Some(Arc::clone(&default_paint.0)), Arc::clone(&default_paint.1))),
+                        Some(p) if p.entries.is_empty() => Ok((None, Arc::clone(&empty_key))),
+                        Some(p) if !style_has_frame_gradient(p) => Ok((Some(Arc::clone(p)), style_key(p))),
                         Some(p) => {
                             let baked = bake_style(
                                 p,
-                                GradientBoxes { own_piece: own_bounds, run_box: pair_run_bounds, whole_text: whole_bounds },
-                            );
+                                GradientBoxes { own_piece: own_bounds, own_transform, run_box: pair_run_bounds, whole_text: whole_bounds },
+                            )
+                            .map_err(ComposeError::AdmissionExceeded)?;
                             let k = style_key(&baked);
-                            (Some(baked), k)
+                            Ok((Some(baked), k))
                         }
                     }
                 };
@@ -1927,14 +1940,18 @@ fn assemble_lines_into(
                                 .unwrap_or_else(|| base_span_of(rp.base_start, rp.base_end).map_or(rp.base_start, |s| s.min_story))
                                 - byte_shift;
                             let has_fg = rp.reading_style.paint.as_deref().is_some_and(style_has_frame_gradient);
-                            PairMeta {
+                            Ok(PairMeta {
                                 rt,
                                 first_base,
                                 stacked: rp.reading_style.overlap == Some(OverlapMode::Stacked),
-                                static_paint: (!has_fg).then(|| resolve_reading_paint(rp, None, None)),
-                            }
+                                static_paint: if has_fg {
+                                    None
+                                } else {
+                                    Some(resolve_reading_paint(rp, None, Affine64::default(), None)?)
+                                },
+                            })
                         })
-                        .collect();
+                        .collect::<Result<_, ComposeError>>()?;
 
                     for cell in fp.cells {
                         let PairMeta { rt, first_base: pair_first_base, stacked: r_stacked, ref static_paint } = pair_meta[cell.pair_idx];
@@ -1969,7 +1986,7 @@ fn assemble_lines_into(
                         let Some(ref f_inst) = ru.face else { continue };
                         let (r_paint, r_pkey) = match static_paint {
                             Some((p, k)) => (p.clone(), Arc::clone(k)),
-                            None => resolve_reading_paint(cell.rp, cell.own_bounds, pair_run_bounds[cell.pair_idx]),
+                            None => resolve_reading_paint(cell.rp, cell.own_bounds, rt.transform, pair_run_bounds[cell.pair_idx])?,
                         };
                         let upem = ru.units_per_em();
                         let (sx, sy) = (ru.face_size * ru.width_ratio * ru.scale_x, ru.face_size * ru.scale_y);
