@@ -5416,6 +5416,8 @@ fn edited_selection_drag_previews_current_content_not_stale_image() {
     };
     let revs = |r: &WgpuRasterizer| r.scene.as_ref().map_or(0, |s| s.vectors.motion_revision);
 
+    let mut r = WgpuRasterizer::new_native_headless(Default::default()).unwrap();
+    let mut p = new_presenter(&r);
     for (route, opacity) in [("presented", 1f32), ("composed", 0.85f32)] {
         let split = opacity == 1.;
         let (story, frame, result) = block_letter(70., [0.9, 0.15, 0.1, 1.]);
@@ -5427,9 +5429,8 @@ fn edited_selection_drag_previews_current_content_not_stale_image() {
         occ.opacity = opacity;
         editor.perform(layer_core::Edit::Occurrence(layer_core::RecordChange::replace(&editor.document().artwork.occurrences, layer, Some(occ)).unwrap())).unwrap();
         let items = Arc::new(std::collections::BTreeSet::from([tid]));
-        let mut r = WgpuRasterizer::new_native_headless(editor.document().composition().color).unwrap();
-        let mut p = new_presenter(&r);
         r.set_vector_selection(Some(&layer_core::authored::VectorItemSelection { layer, items: items.clone() }));
+        submit_ready(&mut r, FramePacket { view: full_view, ..packet(editor.document().scene(), extent) });
         check_drags(&mut r, &mut p, &editor, layer, &items, full_view, split, &format!("text/{route}/initial"));
         let cur = editor.document().scene().vector_layer(layer).unwrap().clone();
         commit(&mut editor, layer, cur.transform_items(&items, around([215., 195.], 0., 1.8), true).unwrap());
@@ -5475,9 +5476,8 @@ fn edited_selection_drag_previews_current_content_not_stale_image() {
 
     let (mut editor, layer) = document(extent, vec![shape(1, [170., 150., 260., 220.], [0.9, 0.2, 0.15, 1.]), shape(90, [20., 20., 95., 95.], [0.2, 0.3, 0.8, 1.])]);
     let items = Arc::new(std::collections::BTreeSet::from([ItemId(1)]));
-    let mut r = WgpuRasterizer::new_native_headless(editor.document().composition().color).unwrap();
-    let mut p = new_presenter(&r);
     r.set_vector_selection(Some(&layer_core::authored::VectorItemSelection { layer, items: items.clone() }));
+    submit_ready(&mut r, FramePacket { view: full_view, ..packet(editor.document().scene(), extent) });
     check_drags(&mut r, &mut p, &editor, layer, &items, full_view, true, "shape/initial");
     let cur = editor.document().scene().vector_layer(layer).unwrap().clone();
     commit(&mut editor, layer, cur.transform_items(&items, around([215., 185.], 0., 1.8), true).unwrap());
@@ -5509,9 +5509,8 @@ fn edited_selection_drag_previews_current_content_not_stale_image() {
     let (mut editor, layer) = document(extent, Vec::new());
     commit(&mut editor, layer, object);
     let items = Arc::new(std::collections::BTreeSet::from([bid, tid]));
-    let mut r = WgpuRasterizer::new_native_headless(editor.document().composition().color).unwrap();
-    let mut p = new_presenter(&r);
     r.set_vector_selection(Some(&layer_core::authored::VectorItemSelection { layer, items: items.clone() }));
+    submit_ready(&mut r, FramePacket { view: full_view, ..packet(editor.document().scene(), extent) });
     check_drags(&mut r, &mut p, &editor, layer, &items, full_view, true, "balloon/initial");
     let cur = editor.document().scene().vector_layer(layer).unwrap().clone();
     commit(&mut editor, layer, cur.transform_items(&items, around([240., 185.], 0., 1.4), true).unwrap());
@@ -5556,6 +5555,58 @@ fn edited_selection_drag_previews_current_content_not_stale_image() {
     let expected = fresh_shown(moved.document(), layer, half_view, true);
     let (error, moved_by) = (differing(&actual, &expected), differing(&resting, &expected));
     assert!(moved_by > 200 && error * 10 < moved_by, "balloon/immediate-drag: preview differs from committed ({error} vs {moved_by})");
+
+    let wide_extent = [768u32, 576u32];
+    let (mut wide_ref, wide_ref_layer) = document(wide_extent, Vec::new());
+    p.set_target_retention(crate::TargetRetention::Kept);
+    let draw = |rt: &mut WgpuRasterizer, pres: &mut crate::present::ViewportPresenter, target: &wgpu::TextureView, scene: SceneView<'_>, view: layer_render::ViewState, composite_all: bool| {
+        submit_ready(rt, FramePacket { view, composite_all, ..packet(scene, wide_extent) });
+        pollster::block_on(pres.prepare(rt)).unwrap();
+        pres.present(rt, target, view, [1.; 4]).unwrap();
+    };
+    let (ws, wf, wr) = block_letter(50., [0.05, 0.05, 0.05, 1.]);
+    let (wide_obj, wide_id) = VectorObject::from_records(Vec::new())
+        .with_text(&ws, &wf, &wr, &[], layer_core::authored::Affine64([9.6, 0., 0., 1., 140., 160.]))
+        .unwrap();
+    for (zoom, scale) in [("100%", 1.0f32), ("50%", 0.5), ("200%", 2.0)] {
+        let view = layer_render::ViewState { width_px: (wide_extent[0] as f32 * scale) as u32, height_px: (wide_extent[1] as f32 * scale) as u32, document_to_surface: [scale, 0., 0., scale, 0., 0.] };
+        let (target_tex, target_view) = crate::create_target(r.device(), [view.width_px, view.height_px], wgpu::TextureFormat::Rgba8UnormSrgb, "kept wide");
+        let (fresh_tex, fresh_view) = crate::create_target(fresh.device(), [view.width_px, view.height_px], wgpu::TextureFormat::Rgba8UnormSrgb, "fresh wide");
+        let (mut editor, layer) = document(wide_extent, Vec::new());
+        commit(&mut editor, layer, wide_obj.clone());
+        let wide_items = Arc::new(std::collections::BTreeSet::from([wide_id]));
+        r.set_vector_motion(None);
+        r.set_vector_selection(Some(&layer_core::authored::VectorItemSelection { layer, items: wide_items.clone() }));
+        draw(&mut r, &mut p, &target_view, editor.document().scene(), view, true);
+        let move_t = translation([-120., 120.]);
+        r.set_vector_motion(Some(layer_render::VectorMotion { owner: layer, items: wide_items.clone(), transform: move_t }));
+        draw(&mut r, &mut p, &target_view, editor.document().scene(), view, false);
+        let moved_obj = editor.document().scene().vector_layer(layer).unwrap().transform_items(&wide_items, move_t, true).unwrap();
+        commit(&mut editor, layer, moved_obj);
+        r.set_vector_motion(None);
+        draw(&mut r, &mut p, &target_view, editor.document().scene(), view, false);
+        let bounds = editor.document().scene().vector_layer(layer).unwrap().items_bounds(&wide_items).unwrap();
+        let center = [(bounds[0] + bounds[2]) * 0.5, (bounds[1] + bounds[3]) * 0.5];
+        for (phase, apply) in [("cancel", false), ("release", true)] {
+            for step in 1..=15 {
+                r.set_vector_motion(Some(layer_render::VectorMotion { owner: layer, items: wide_items.clone(), transform: around(center, f64::from(step) * 3., 1.) }));
+                draw(&mut r, &mut p, &target_view, editor.document().scene(), view, false);
+            }
+            if apply {
+                let turned = editor.document().scene().vector_layer(layer).unwrap().transform_items(&wide_items, around(center, 45., 1.), true).unwrap();
+                commit(&mut editor, layer, turned);
+            }
+            r.set_vector_motion(None);
+            draw(&mut r, &mut p, &target_view, editor.document().scene(), view, false);
+            commit(&mut wide_ref, wide_ref_layer, editor.document().scene().vector_layer(layer).unwrap().clone());
+            draw(&mut fresh, &mut fresh_presenter, &fresh_view, wide_ref.document().scene(), view, true);
+            let (actual, expected) = (crate::layer_tests::page_bytes(&r, &target_tex), crate::layer_tests::page_bytes(&fresh, &fresh_tex));
+            if actual != expected {
+                let bad = actual.as_chunks::<4>().0.iter().zip(expected.as_chunks::<4>().0).filter(|(a, e)| a != e).count();
+                panic!("wide-text/{zoom}/{phase}: kept target had {bad} differing pixels");
+            }
+        }
+    }
 }
 
 #[test]
