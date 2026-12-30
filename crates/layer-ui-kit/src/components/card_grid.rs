@@ -5,12 +5,12 @@ use accesskit::Role;
 use ctk::a11y::{labeled_node, set_click_enabled};
 use ctk::paint::MountedFocus;
 use ctk::{
-    AnimProp, Button, CursorRole, Grid, GridDrag, GridEvent, GridHit, GridStep, IconButton,
+    AnimProp, BoxShadow, Button, CursorRole, Grid, GridDrag, GridEvent, GridHit, GridStep, IconButton,
     Interaction, LocalHit, PaintCtx, Pickup, PointerEvent, ScrollView, Transition,
     TypeStyle, Update, hash_key,
 };
 use ctk_scene::{Color, IconId, Radii, Rect, ShapeKind, TextAlign, TextTruncate, TextWrap};
-use layer_ui::{QuickMenuOpener, QuickMenuTabPreview};
+use layer_ui::{QuickMenuOpener, QuickMenuTabPreview, squircle_radius};
 
 use super::controls::{
     CenteredIconLabel, ColorPair, ControlGlyph, paint_centered_icon_label, paint_check_circle,
@@ -20,11 +20,11 @@ use super::form::{
     paint_bound_reorder_grip, paint_visible,
 };
 use super::panel_drawings::{QuickMenuVisuals, paint_listen_devices, paint_opener_picture};
-use super::quick_menu_picture::{menu_card_shadows, paint_quick_menu_tab_preview};
+use super::quick_menu_picture::paint_quick_menu_tab_preview;
 use crate::theme::{CapyButton, CapyTheme};
 
-const CARD_RADIUS: f32 = 14.0;
-const LISTEN_RADIUS: f32 = 18.0;
+const CARD_RADIUS: f32 = squircle_radius(14.0);
+const LISTEN_RADIUS: f32 = squircle_radius(18.0);
 const NARROW_WIDTH: f32 = 440.0;
 const CARD_TITLE: TypeStyle = TypeStyle { size: 14.0, line_height: 18.0, weight: 600.0 };
 
@@ -335,7 +335,8 @@ fn paint_one_card<O: Copy + Eq + Hash, I: Copy + Hash>(
         Interaction::DISABLED
     } else { Interaction::default() };
 
-    ctx.box_shadows(rect, radii, &menu_card_shadows(theme, if elevated { 1.35 } else { 0.85 }));
+    let (alpha, y, blur) = if elevated { (0.33, 6.0, 18.0) } else { (0.2, 2.0, 7.0) };
+    ctx.box_shadows(rect, radii, &[BoxShadow { color: c.shadow.with_alpha(alpha), offset: [0.0, y], blur, spread: 0.0 }]);
     let fill = if state.contains(Interaction::DISABLED) { pt.palette.panel_opaque } else { theme.state_tint(pt.palette.panel_opaque, state, 0.06, 0.12) };
     ctx.declare(rect).radii(radii).shape(ShapeKind::Squircle).fill(fill).focus_ring(theme.focus_ring(state)).finish();
     paint_highlight_tint(ctx, theme, visuals.highlights, card.pulse, rect, radii);

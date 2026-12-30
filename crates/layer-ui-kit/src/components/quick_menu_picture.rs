@@ -28,14 +28,6 @@ fn paint_wrapped<T, O>(ctx: &mut PaintCtx<'_, T, O>, rect: Rect, text: &str, sty
     ctx.declare(rect).text(text, style, ink, TextAlign::Start).text_wrap(TEXT_WRAP).max_lines(None).finish();
 }
 
-pub(super) fn menu_card_shadows(theme: &CapyTheme, scale: f32) -> [BoxShadow; 2] {
-    let sa = if theme.palette.dark { 0.34 } else { 0.16 };
-    [
-        BoxShadow { color: theme.palette.shadow.with_alpha(sa * 0.5), offset: [0.0, (1.0 * scale).max(0.5)], blur: (3.0 * scale).max(1.5), spread: 0.0 },
-        BoxShadow { color: theme.palette.shadow.with_alpha(sa), offset: [0.0, (4.0 * scale).max(1.5)], blur: (12.0 * scale).max(4.0), spread: 0.0 },
-    ]
-}
-
 pub(super) fn paint_quick_menu_tab_preview<T, O>(
     ctx: &mut PaintCtx<'_, T, O>, theme: &CapyTheme, body: Rect, preview: &QuickMenuTabPreview, visuals: QuickMenuVisuals<'_>, max_scale: f32,
 ) {
@@ -130,7 +122,7 @@ impl<'a> QuickMenuPicture<'a> {
         let panel_style = pt.surface_style(CapySurface::Panel, SurfaceTone::Opaque);
         let radius = (pt.metrics.radius.surface * scale).clamp(6.0, pt.metrics.radius.surface);
         let radii = Radii::uniform(radius);
-        ctx.box_shadows(rect, radii, &menu_card_shadows(theme, scale));
+        ctx.box_shadows(rect, radii, &[BoxShadow { color: theme.palette.shadow.with_alpha(0.27), offset: [0.0, 4.0 * scale], blur: 16.0 * scale, spread: 0.0 }]);
         ctx.declare(rect).radii(radii).shape(ShapeKind::Squircle).fill(pt.palette.panel_opaque).finish();
 
         let pair = ColorPair::new(visuals.colors, visuals.headroom, visuals.rendition);

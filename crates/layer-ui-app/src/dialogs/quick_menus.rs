@@ -453,6 +453,33 @@ mod tests {
         }
     }
 
+    fn shadows(m: &mut Mounted, alpha: f32) -> Vec<(ctk_scene::Rect, ctk_scene::Radii, [f32; 2], f32)> {
+        let built = m.host.build_scene(m.viewport, 1.0, Some(m.dark), m.t);
+        built.scene.display_list.commands.iter().filter_map(|cmd| match *cmd {
+            ctk_scene::DrawCmd::ShadowSdf { rect, radii, color, offset, blur_radius, .. } if (color[3] - alpha).abs() < 1e-4 =>
+                Some((rect, radii, offset, blur_radius)),
+            _ => None,
+        }).collect()
+    }
+
+    #[test]
+    fn quick_menu_cards_and_pictures_cast_the_same_soft_shadow_in_light_and_dark() {
+        let [light, dark] = [false, true].map(|dark| {
+            let mut m = Mounted::open(Platform::Gtk, [1400.0, 1400.0], dark);
+            let menus = m.session.preferences().unwrap().quick_menus.menus.len();
+            let pictures = shadows(&mut m, 0.27);
+            assert_eq!(pictures.len(), menus, "dark={dark}");
+            let actions = m.click(D::QuickMenuList, FormTarget::Option(0));
+            m.sync(actions);
+            let card = m.tab_card(0).expect("first tab card");
+            let cards = shadows(&mut m, 0.2);
+            let &(_, radii, offset, blur) = cards.iter().find(|(rect, ..)| *rect == card).expect("card shadow");
+            assert_eq!((radii, offset, blur), (ctk_scene::Radii::uniform(layer_ui::squircle_radius(14.0)), [0.0, 2.0], 7.0), "dark={dark}");
+            (pictures, cards)
+        });
+        assert_eq!(light, dark);
+    }
+
     #[test]
     fn quick_menu_preferences_desktop_and_phone_light_and_dark_end_to_end() {
         for (platform, viewport) in [(Platform::Gtk, [1400.0, 900.0]), (Platform::Android, [390.0, 844.0])] {
