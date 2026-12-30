@@ -215,16 +215,6 @@ struct PendingAutoKern {
     delta_em: f64,
 }
 
-fn worker_pair_cluster_gap(result: &TextResult, left_start: u64, right_start: u64, is_rtl: bool) -> Option<f64> {
-    let left = result.clusters.iter().find(|c| c.source.aux.is_none() && c.source.base.start == left_start)?;
-    let right = result.clusters.iter().find(|c| c.source.aux.is_none() && c.source.base.start == right_start)?;
-    let frag = result.fragments.get(left.fragment as usize)?;
-    let sign = if is_rtl { -1.0 } else { 1.0 };
-    let dx = right.origin[0] - left.origin[0];
-    let dy = right.origin[1] - left.origin[1];
-    Some(sign * (dx * frag.tangent[0] + dy * frag.tangent[1]))
-}
-
 fn worker_auto_pair_kern_em(
     layout: &dyn TextLayout,
     story: &Story,
@@ -234,19 +224,11 @@ fn worker_auto_pair_kern_em(
     prev_result: Option<&TextResult>,
     pk: PendingAutoKern,
 ) -> Option<f64> {
-    let cur_gap = prev_result
-        .and_then(|r| worker_pair_cluster_gap(r, pk.left_start, pk.seam_abs, pk.is_rtl))
-        .or_else(|| {
-            match super::text_balloon::compose_with_area(layout, &Arc::new(story.clone()), &mut frame.clone(), area_sources, placement, 0, false) {
-                Outcome::Ready(p) => worker_pair_cluster_gap(&p.result, pk.left_start, pk.seam_abs, pk.is_rtl),
-                _ => None,
-            }
-        })?;
-    let zero_story = story.set_pair_kern(pk.left_start, pk.seam_abs, pk.right_end, Some(layer_core::authored::text::Length::em(0.0))).ok()?;
-    let Outcome::Ready(proposal) = super::text_balloon::compose_with_area(layout, &Arc::new(zero_story), &mut frame.clone(), area_sources, placement, 0, false) else { return None };
-    let zero_gap = worker_pair_cluster_gap(&proposal.result, pk.left_start, pk.seam_abs, pk.is_rtl)?;
-    let em_size = super::text_letters::char_style_at(story, pk.left_start as usize).size.unwrap_or(16.0).max(1e-6);
-    Some((cur_gap - zero_gap) / em_size)
+    let compose = |s: &Story| Ok::<_, std::convert::Infallible>(match super::text_balloon::compose_with_area(layout, &Arc::new(s.clone()), &mut frame.clone(), area_sources, placement, 0, false) {
+        Outcome::Ready(p) => Some(p.result),
+        _ => None,
+    });
+    layer_text::auto_pair_kerns_em(story, &[(pk.left_start, pk.seam_abs, pk.right_end)], prev_result, compose).ok()?.into_iter().next().flatten()
 }
 
 impl TextLayoutJob {

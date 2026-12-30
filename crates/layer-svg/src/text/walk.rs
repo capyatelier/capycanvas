@@ -739,7 +739,7 @@ impl<'a, 'input> WalkCtx<'a, 'input, '_> {
                 },
             )
             && len.is_finite()
-            && len >= 0.0
+            && len > 0.0
         {
             let adjust = match xml
                 .attribute("lengthAdjust")
@@ -1842,6 +1842,10 @@ fn build_story_spans(
     let mut raw_spans: Vec<(TextRange, u8, SpanBody)> = Vec::new();
     let mut used_seams: HashSet<usize> = HashSet::new();
     let mut used_pen_starts: HashSet<usize> = HashSet::new();
+    let is_rtl = layer_text::analyze::paragraph_is_rtl(
+        text,
+        ctx.paragraphs.first().and_then(|p| p.direction),
+    );
 
     for (i, c) in ctx.chars.iter().enumerate() {
         let bs = byte_starts[i];
@@ -1849,12 +1853,13 @@ fn build_story_spans(
         let mut emit_dx = c.dx.unwrap_or(0.0);
         let emit_dy = c.dy.unwrap_or(0.0);
         let pair_eligible = i > 0
+            && !is_rtl
             && ctx.writing == WritingMode::HorizontalTb
             && ctx.frame_kind != FrameKind::Path
             && c.x.is_none()
             && c.y.is_none()
             && emit_dy.abs() <= 1e-4
-            && c.anchor.is_none()
+            && ctx.chars[i - 1].fit_chain == c.fit_chain
             && emit_dx.abs() > 1e-4
             && emit_dx.abs() <= c.font_size * 0.5
             && !used_seams.contains(&bs)
@@ -1874,7 +1879,6 @@ fn build_story_spans(
             ));
             emit_dx = 0.0;
         }
-
         let has_pen = c.x.is_some()
             || c.y.is_some()
             || emit_dx.abs() > 1e-4
@@ -1888,7 +1892,7 @@ fn build_story_spans(
                     y: c.y.map(canon_f64),
                     dx: (emit_dx.abs() > 1e-4).then(|| Length::px(emit_dx)),
                     dy: (emit_dy.abs() > 1e-4).then(|| Length::px(emit_dy)),
-                    anchor: c.anchor,
+                    anchor: (c.x.is_some() || c.y.is_some()).then_some(c.anchor).flatten(),
                 }),
             ));
         }
@@ -2108,6 +2112,62 @@ pub fn letters_beside(text: &str, seam: usize) -> Option<[usize; 2]> {
     (whole && in_line(first) && in_line(second)).then_some([start, seam + end])
 }
 
+fn compose_point_story(
+    composer: &mut layer_text::Composer,
+    story: &Story,
+    fonts: &dyn layer_text::FontSource,
+    cancelled: &AtomicBool,
+) -> Result<Option<layer_core::authored::text::TextResult>, SvgImportError> {
+    let input = layer_text::ComposeInput::new(Arc::new(story.clone()), Arc::new(layer_core::authored::text::Frame::point()));
+    match composer.compose(&input, fonts, &mut layer_text::Work::with_cancel(cancelled)) {
+        layer_text::Outcome::Ready(proposal) => Ok(Some(proposal.result)),
+        layer_text::Outcome::NeedAssets(_) => Err(SvgImportError::PendingFonts),
+        layer_text::Outcome::Cancelled => Err(SvgImportError::Cancelled),
+        _ => Ok(None),
+    }
+}
+
+pub fn refine_dx_pair_kerning(
+    story: &mut Story,
+    fonts: &dyn layer_text::FontSource,
+    cancelled: &AtomicBool,
+) -> Result<(), SvgImportError> {
+    let pairs: Vec<(usize, u64, u64, u64)> = story.spans.iter().enumerate().filter_map(|(idx, sp)| match &sp.body {
+        SpanBody::Pair(p) if p.kern.is_some() => Some((idx, sp.range.start, sp.range.start + p.seam, sp.range.end()?)),
+        _ => None,
+    }).collect();
+    if pairs.is_empty() { return Ok(()); }
+    let mut plain = story.clone();
+    plain.spans = story.spans.iter().filter(|sp| !matches!(sp.body, SpanBody::Pair(_) | SpanBody::Pen(_) | SpanBody::Fit(_))).cloned().collect();
+    let mut composer = layer_text::Composer::new();
+    let Some(nat) = compose_point_story(&mut composer, &plain, fonts, cancelled)? else { return Ok(()); };
+    if nat.faces.is_empty() { return Ok(()); }
+    let is_rtl = |start: u64| nat.clusters.iter().find(|c| c.source.aux.is_none() && c.source.base.start == start).is_some_and(|c| c.bidi_level % 2 == 1);
+    let coords: Vec<(u64, u64, u64)> = pairs.iter().map(|&(_, l, s, r)| (l, s, r)).collect();
+    let bases = layer_text::auto_pair_kerns_em(&plain, &coords, Some(&nat), |p| compose_point_story(&mut composer, p, fonts, cancelled))?;
+    let mut spans = story.spans.to_vec();
+    let mut demoted = false;
+    for ((idx, l, s, r), base) in pairs.into_iter().zip(bases) {
+        let Some(dx_len) = (match &spans[idx].body { SpanBody::Pair(p) => p.kern, _ => None }) else { continue; };
+        let em = char_size_at(story, s as usize).max(0.01);
+        let dx_px = layer_text::metrics::resolve_length(dx_len, em);
+        if let Some(base_em) = base.filter(|_| !is_rtl(l) && !is_rtl(s)) {
+            if let SpanBody::Pair(p) = &mut spans[idx].body {
+                p.kern = Some(Length::em(canon_f64(base_em + dx_px / em)));
+            }
+        } else {
+            spans[idx].range = TextRange::new(s, r - s);
+            spans[idx].body = SpanBody::Pen(PenSpan { x: None, y: None, dx: Some(Length::px(canon_f64(dx_px))), dy: None, anchor: None });
+            demoted = true;
+        }
+    }
+    if demoted {
+        spans.sort_by(|a, b| a.range.start.cmp(&b.range.start).then_with(|| b.range.len.cmp(&a.range.len)));
+    }
+    story.spans = spans.into();
+    Ok(())
+}
+
 pub fn refine_x_list_kerning(
     story: &mut Story,
     fonts: &dyn layer_text::FontSource,
@@ -2156,27 +2216,11 @@ pub fn refine_x_list_kerning(
         }
     }
 
-    let compose_positions = |probe: Story| -> Result<Option<HashMap<usize, f64>>, SvgImportError> {
-        let input = layer_text::ComposeInput::new(
-            Arc::new(probe),
-            Arc::new(layer_core::authored::text::Frame::point()),
-        );
-        let mut composer = layer_text::Composer::new();
-        let mut work = layer_text::Work::with_cancel(cancelled);
-        match composer.compose(&input, fonts, &mut work) {
-            layer_text::Outcome::Ready(proposal) => {
-                let mut map = HashMap::new();
-                for cl in proposal.result.clusters.iter() {
-                    if cl.source.aux.is_none() {
-                        map.insert(cl.source.base.start as usize, cl.origin[0]);
-                    }
-                }
-                Ok(Some(map))
-            }
-            layer_text::Outcome::NeedAssets(_) => Err(SvgImportError::PendingFonts),
-            layer_text::Outcome::Cancelled => Err(SvgImportError::Cancelled),
-            _ => Ok(None),
-        }
+    let mut composer = layer_text::Composer::new();
+    let mut compose_positions = |probe: &Story| -> Result<Option<HashMap<usize, f64>>, SvgImportError> {
+        Ok(compose_point_story(&mut composer, probe, fonts, cancelled)?.map(|res| {
+            res.clusters.iter().filter(|cl| cl.source.aux.is_none()).map(|cl| (cl.source.base.start as usize, cl.origin[0])).collect()
+        }))
     };
 
     let mut plain_story = story.clone();
@@ -2186,7 +2230,7 @@ pub fn refine_x_list_kerning(
         .filter(|sp| !matches!(sp.body, SpanBody::Pen(_) | SpanBody::Fit(_)))
         .cloned()
         .collect();
-    let Some(mut natural_x) = compose_positions(plain_story.clone())? else {
+    let Some(mut natural_x) = compose_positions(&plain_story)? else {
         return Ok(());
     };
 
@@ -2230,7 +2274,7 @@ pub fn refine_x_list_kerning(
             .collect();
         plain_story.next_mark = (!spans.is_empty()).then_some(spans.len() as u64 + 1);
         plain_story.spans = spans.into();
-        let Some(split_x) = compose_positions(plain_story)? else {
+        let Some(split_x) = compose_positions(&plain_story)? else {
             return Ok(());
         };
         natural_x = split_x;

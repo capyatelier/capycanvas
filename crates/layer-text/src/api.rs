@@ -1843,3 +1843,47 @@ pub fn check_supported(story: &Story, frame: &Frame) -> Result<(), ComposeError>
     }
     Ok(())
 }
+
+fn pair_cluster_gap(result: &TextResult, left_start: u64, right_start: u64) -> Option<f64> {
+    let left = result.clusters.iter().find(|c| c.source.aux.is_none() && c.source.base.start == left_start)?;
+    let right = result.clusters.iter().find(|c| c.source.aux.is_none() && c.source.base.start == right_start)?;
+    let frag = (left.fragment == right.fragment).then(|| result.fragments.get(left.fragment as usize))??;
+    let sign = if left.bidi_level % 2 == 1 { -1.0 } else { 1.0 };
+    let (dx, dy) = (right.origin[0] - left.origin[0], right.origin[1] - left.origin[1]);
+    Some(sign * (dx * frag.tangent[0] + dy * frag.tangent[1]))
+}
+
+pub fn auto_pair_kerns_em<E>(
+    story: &Story,
+    pairs: &[(u64, u64, u64)],
+    natural: Option<&TextResult>,
+    mut compose: impl FnMut(&Story) -> Result<Option<TextResult>, E>,
+) -> Result<Vec<Option<f64>>, E> {
+    if pairs.is_empty() { return Ok(Vec::new()); }
+    let owned_nat;
+    let nat = match natural.filter(|r| pairs.iter().all(|&(l, s, _)| pair_cluster_gap(r, l, s).is_some())) {
+        Some(r) => r,
+        None => match compose(story)? {
+            Some(r) => { owned_nat = r; &owned_nat }
+            None => return Ok(vec![None; pairs.len()]),
+        },
+    };
+    let mut zero_story = story.clone();
+    let valid: Vec<bool> = pairs
+        .iter()
+        .map(|&(l, s, r)| {
+            pair_cluster_gap(nat, l, s).is_some()
+                && zero_story.set_pair_kern(l, s, r, Some(layer_core::authored::text::Length::em(0.0))).map(|n| zero_story = n).is_ok()
+        })
+        .collect();
+    if !valid.iter().any(|&ok| ok) { return Ok(vec![None; pairs.len()]); }
+    let Some(zero) = compose(&zero_story)? else { return Ok(vec![None; pairs.len()]); };
+    Ok(pairs
+        .iter()
+        .zip(valid)
+        .map(|(&(l, s, _), ok)| {
+            let em = ok.then(|| story.base_char_style_at(l as usize).size.unwrap_or(16.0).max(1e-6))?;
+            Some((pair_cluster_gap(nat, l, s)? - pair_cluster_gap(&zero, l, s)?) / em)
+        })
+        .collect())
+}

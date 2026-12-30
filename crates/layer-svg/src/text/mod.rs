@@ -21,7 +21,7 @@ use crate::text::frame::{
 };
 use crate::text::walk::{
     TextWalkError, WalkOptions, WalkedText, WrappedFallbackRun, parse_number_list,
-    refine_x_list_kerning, walk_svg_text,
+    refine_dx_pair_kerning, refine_x_list_kerning, walk_svg_text,
 };
 use layer_core::authored::text::{
     CharStyle, CoverageRef, FamilyClass, FitAdjust, FitSpan, FontDescriptor, FontSlant, Frame,
@@ -1147,6 +1147,7 @@ fn compose_walked_text(
         }
     }
 
+    refine_dx_pair_kerning(&mut walked.story, &combined, cancelled)?;
     if frame.kind == FrameKind::Point {
         refine_x_list_kerning(&mut walked.story, &combined, cancelled)?;
     }
@@ -1611,6 +1612,88 @@ fn format_raster_pieces_as_svg_group(
     out
 }
 
+fn pen_offset(story: &Story, at: usize, len: Option<layer_core::authored::text::Length>) -> f64 {
+    let Some(len) = len else { return 0.0 };
+    let em = story.base_char_style_at(at).size.unwrap_or(16.0);
+    if len.unit == layer_core::authored::text::LengthUnit::Px { len.value } else { len.value * em }
+}
+
+fn line_kept_side(story: &Story, line_start: usize, line_end: usize, axis: usize) -> (f64, bool) {
+    let line = story.text[..line_start].matches('\n').count();
+    let paragraph = story.para_rows.get(line).and_then(|&(at, _)| story.paragraphs.get(at as usize));
+    let rtl = axis == 0
+        && layer_text::analyze::paragraph_is_rtl(&story.text[line_start..line_end], paragraph.and_then(|p| p.direction));
+    let side = match paragraph.and_then(|p| p.alignment) {
+        Some(TextAlign::Center) => 0.5,
+        Some(TextAlign::End) if !rtl => 1.0,
+        Some(TextAlign::Right) => 1.0,
+        Some(TextAlign::Start | TextAlign::Justify) | None if rtl => 1.0,
+        _ => 0.0,
+    };
+    (side, rtl)
+}
+
+fn apply_cluster_moves(result: &mut TextResult, moves: &[Affine64]) {
+    for inst in result.playback.instances.iter_mut() {
+        if let Some(by) = inst.cluster.and_then(|at| moves.get(at as usize)) {
+            inst.transform = by.compose(inst.transform).canonical();
+        }
+    }
+    move_pictures(&mut result.playback.ink, moves);
+    for (cluster, by) in result.clusters.iter_mut().zip(moves) {
+        let ([x, y], [ax, ay]) = (cluster.origin, cluster.advance);
+        let [ex, ey] = by.map([x + ax, y + ay]);
+        cluster.origin = by.map([x, y]);
+        cluster.advance = [ex - cluster.origin[0], ey - cluster.origin[1]];
+    }
+}
+
+fn apply_relative_pens(result: &mut TextResult, story: &Story, pens: &[(usize, &PenSpan)], base: [f64; 2]) -> [f64; 2] {
+    if pens.is_empty() { return [0.0, 0.0]; }
+    let (mut sx, mut sy) = (0.0, 0.0);
+    let mut steps = Vec::with_capacity(pens.len());
+    for &(at, p) in pens {
+        if let Some(x) = p.x { sx = x - base[0]; }
+        if let Some(y) = p.y { sy = y - base[1]; }
+        sx += pen_offset(story, at, p.dx);
+        sy += pen_offset(story, at, p.dy);
+        steps.push((at, [sx, sy]));
+    }
+    let total = [sx, sy];
+    if result.clusters.is_empty() { return total; }
+    let axis = usize::from(story.writing.unwrap_or(WritingMode::HorizontalTb) != WritingMode::HorizontalTb);
+    let mut shifts: Vec<[f64; 2]> = result.clusters.iter().map(|c| {
+        let cs = c.source.base.start as usize;
+        steps.iter().rev().find(|&&(at, _)| at <= cs).map_or([0.0, 0.0], |&(_, s)| s)
+    }).collect();
+    let mut line_start = 0usize;
+    for line in story.text.split('\n') {
+        let line_end = line_start + line.len();
+        let kept = line_kept_side(story, line_start, line_end, axis).0;
+        if kept != 0.0 {
+            let on_line = |c: &ResultCluster| line_start <= c.source.base.start as usize && c.source.base.end().is_some_and(|e| e as usize <= line_end);
+            let (before, after) = result.clusters.iter().zip(&shifts).filter(|(c, _)| on_line(c)).fold(
+                ((f64::INFINITY, f64::NEG_INFINITY), (f64::INFINITY, f64::NEG_INFINITY)),
+                |((b0, b1), (a0, a1)), (c, s)| {
+                    let (p, q) = (c.origin[axis], c.origin[axis] + c.advance[axis]);
+                    let (lo, hi) = (p.min(q), p.max(q));
+                    ((b0.min(lo), b1.max(hi)), (a0.min(lo + s[axis]), a1.max(hi + s[axis])))
+                },
+            );
+            if before.0 < before.1 && after.0 < after.1 {
+                let comp = (before.0 + (before.1 - before.0) * kept) - (after.0 + (after.1 - after.0) * kept);
+                for (c, s) in result.clusters.iter().zip(&mut shifts) {
+                    if on_line(c) { s[axis] += comp; }
+                }
+            }
+        }
+        line_start = line_end + 1;
+    }
+    let moves: Vec<Affine64> = shifts.into_iter().map(|[dx, dy]| affine_translate(dx, dy)).collect();
+    apply_cluster_moves(result, &moves);
+    total
+}
+
 fn compose_source_outlines(
     story: &Story,
     frame: &Frame,
@@ -1619,74 +1702,68 @@ fn compose_source_outlines(
     notes: &mut Vec<ImportReportKind>,
 ) -> Result<Option<ComposedLetters>, SvgImportError> {
     let text_len = story.text.len();
-    let mut pens: Vec<(usize, Option<&PenSpan>)> = story
-        .spans
-        .iter()
-        .filter_map(|span| match &span.body {
-            SpanBody::Pen(pen) => Some((span.range.start as usize, Some(pen))),
-            _ => None,
+    let all_pens: Vec<(usize, &PenSpan)> = story.spans.iter().filter_map(|sp| match &sp.body {
+        SpanBody::Pen(pen) => Some((sp.range.start as usize, pen)),
+        _ => None,
+    }).collect();
+    let chunk_frame = Arc::new(if all_pens.is_empty() { frame.clone() } else { Frame::point() });
+    let is_vert = story.writing.unwrap_or(WritingMode::HorizontalTb) != WritingMode::HorizontalTb;
+    let crosses_fit = |at: usize| {
+        story.spans.iter().any(|sp| {
+            matches!(sp.body, SpanBody::Fit(_)) && (sp.range.start as usize) < at && sp.range.end().is_some_and(|e| at < e as usize)
         })
+    };
+    let mut chunks: Vec<(usize, Option<&PenSpan>)> = all_pens.iter()
+        .filter(|&&(at, p)| {
+            let inline_abs = if is_vert { p.y.is_some() } else { p.x.is_some() };
+            let cross_abs = if is_vert { p.x.is_some() } else { p.y.is_some() };
+            inline_abs || ((cross_abs || p.anchor.is_some()) && !crosses_fit(at))
+        })
+        .map(|&(s, p)| (s, Some(p)))
         .collect();
-    let chunk_frame = Arc::new(if pens.is_empty() { frame.clone() } else { Frame::point() });
-    if pens.first().is_none_or(|&(start, _)| start > 0) {
-        pens.insert(0, (0, None));
+    if chunks.first().is_none_or(|&(start, _)| start > 0) {
+        chunks.insert(0, (0, all_pens.first().filter(|&&(at, _)| at == 0).map(|&(_, p)| p)));
     }
 
     let mut composer = Composer::new();
     let mut merger = OutlineMerger::default();
-    let mut cur_x = 0.0f64;
-    let mut cur_y = 0.0f64;
-    let is_vert = story.writing.unwrap_or(WritingMode::HorizontalTb) != WritingMode::HorizontalTb;
+    let (mut cur_x, mut cur_y) = (0.0f64, 0.0f64);
 
-    for (idx, &(start, pen)) in pens.iter().enumerate() {
-        let end = pens.get(idx + 1).map_or(text_len, |next| next.0);
+    for (idx, &(start, pen)) in chunks.iter().enumerate() {
+        let end = chunks.get(idx + 1).map_or(text_len, |next| next.0);
         if let Some(p) = pen {
-            cur_x = p.x.unwrap_or(cur_x) + p.dx.map_or(0.0, |dx| dx.value);
-            cur_y = p.y.unwrap_or(cur_y) + p.dy.map_or(0.0, |dy| dy.value);
+            cur_x = p.x.unwrap_or(cur_x) + pen_offset(story, start, p.dx);
+            cur_y = p.y.unwrap_or(cur_y) + pen_offset(story, start, p.dy);
         }
-        let Some(mut sub) = slice_plain_story(story, start, end) else {
-            continue;
-        };
-        if let Some(a) = pen.and_then(|p| p.anchor)
-            && let Some(p0) = sub.paragraphs.first_mut()
-        {
-            p0.alignment = Some(match a {
-                PenAnchor::Start => TextAlign::Start,
-                PenAnchor::Center => TextAlign::Center,
-                PenAnchor::End => TextAlign::End,
-            });
+        let Some(mut sub) = slice_plain_story(story, start, end) else { continue; };
+        if let Some(a) = pen.and_then(|p| p.anchor) && let Some(p0) = sub.paragraphs.first_mut() {
+            p0.alignment = Some(match a { PenAnchor::Start => TextAlign::Start, PenAnchor::Center => TextAlign::Center, PenAnchor::End => TextAlign::End });
         }
-        let chunk_rtl = !is_vert
-            && layer_text::analyze::paragraph_is_rtl(
-                &sub.text,
-                sub.paragraphs.first().and_then(|p| p.direction),
-            );
+        let chunk_rtl = !is_vert && layer_text::analyze::paragraph_is_rtl(&sub.text, sub.paragraphs.first().and_then(|p| p.direction));
         let sub = Arc::new(sub);
-        let input = ComposeInput::new(Arc::clone(&sub), Arc::clone(&chunk_frame))
-            .with_area_sources(Arc::new(AreaSources::empty()));
-        let mut work = Work::with_cancel(cancelled);
-        match composer.compose(&input, fonts, &mut work) {
+        let input = ComposeInput::new(Arc::clone(&sub), Arc::clone(&chunk_frame)).with_area_sources(Arc::new(AreaSources::empty()));
+        match composer.compose(&input, fonts, &mut Work::with_cancel(cancelled)) {
             Outcome::Ready(mut prop) => {
                 collect_font_report_notes(&sub, &prop.result, fonts, notes);
-                let adv_x: f64 = prop.result.clusters.iter().map(|c| c.advance[0]).sum();
-                let adv_y: f64 = prop.result.clusters.iter().map(|c| c.advance[1]).sum();
-                let mut growth = 0.0;
+                let (adv_x, adv_y) = prop.result.clusters.iter().fold((0.0, 0.0), |(x, y), c| (x + c.advance[0], y + c.advance[1]));
+                let interior: Vec<(usize, &PenSpan)> = all_pens.iter().filter(|&&(at, _)| start < at && at < end).map(|&(at, p)| (at - start, p)).collect();
+                let [rel_dx, rel_dy] = apply_relative_pens(&mut prop.result, &sub, &interior, [cur_x, cur_y]);
+                let (mut growth, mut resolved_fits) = (0.0, Vec::new());
                 for span in story.spans.iter().rev() {
                     let (lo, hi) = (span.range.start as usize, span.range.end().unwrap_or(0) as usize);
-                    if let SpanBody::Fit(fit) = &span.body
-                        && start <= lo
-                        && hi <= end
-                    {
-                        growth += stretch_to_length(&mut prop.result, &sub, lo - start..hi - start, fit);
+                    if let SpanBody::Fit(fit) = &span.body && start <= lo && hi <= end {
+                        let local = lo - start..hi - start;
+                        growth += stretch_to_length(&mut prop.result, &sub, local.clone(), fit, &resolved_fits);
+                        resolved_fits.push(local);
                     }
                 }
                 merger.push_proposal(&prop.result, &prop.media, affine_translate(cur_x, cur_y));
                 if is_vert {
-                    cur_y += adv_y + growth;
+                    (cur_x, cur_y) = (cur_x + rel_dx, cur_y + adv_y + rel_dy + growth);
                 } else if chunk_rtl {
-                    cur_x -= adv_x + growth;
+                    (cur_x, cur_y) = (cur_x - adv_x - growth + rel_dx, cur_y + rel_dy);
                 } else {
-                    cur_x += adv_x + growth;
+                    (cur_x, cur_y) = (cur_x + adv_x + rel_dx + growth, cur_y + rel_dy);
                 }
             }
             Outcome::NeedAssets(_) => return Err(SvgImportError::PendingFonts),
@@ -1698,37 +1775,56 @@ fn compose_source_outlines(
     Ok(merger.finish(text_len))
 }
 
-fn stretch_to_length(result: &mut TextResult, story: &Story, letters: std::ops::Range<usize>, fit: &FitSpan) -> f64 {
+fn stretch_to_length(
+    result: &mut TextResult,
+    story: &Story,
+    letters: std::ops::Range<usize>,
+    fit: &FitSpan,
+    resolved: &[std::ops::Range<usize>],
+) -> f64 {
     let axis = usize::from(story.writing.unwrap_or(WritingMode::HorizontalTb) != WritingMode::HorizontalTb);
     let line_start = story.text[..letters.start].rfind('\n').map_or(0, |at| at + 1);
     let line_end = story.text[letters.end..].find('\n').map_or(story.text.len(), |at| letters.end + at);
-    let within = |range: &std::ops::Range<usize>, cluster: &ResultCluster| {
-        let source = &cluster.source.base;
-        range.start <= source.start as usize && source.end().is_some_and(|end| end as usize <= range.end)
+    let within = |r: &std::ops::Range<usize>, c: &ResultCluster| {
+        r.start <= c.source.base.start as usize && c.source.base.end().is_some_and(|e| e as usize <= r.end)
     };
     let mut fitted: Vec<usize> = (0..result.clusters.len()).filter(|&at| within(&letters, &result.clusters[at])).collect();
     fitted.sort_by(|&a, &b| result.clusters[a].origin[axis].total_cmp(&result.clusters[b].origin[axis]));
-    let [Some(&first), Some(&last)] = [fitted.first(), fitted.last()] else {
+    let span_of = |c: &ResultCluster| {
+        let (a, b) = (c.origin[axis], c.origin[axis] + c.advance[axis]);
+        (a.min(b), a.max(b))
+    };
+    let (from, to) = fitted.iter().fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), &at| {
+        let (a, b) = span_of(&result.clusters[at]);
+        (lo.min(a), hi.max(b))
+    });
+    let natural = to - from;
+    let factor = fit.length / natural;
+    if fitted.is_empty() || !(fit.length > 0.0 && natural > 0.0 && natural.is_finite() && factor.is_finite()) {
         return 0.0;
-    };
-    let from = result.clusters[first].origin[axis];
-    let natural = (result.clusters[last].origin[axis] + result.clusters[last].advance[axis] - from).max(1e-4);
+    }
+    let (mut unit_ranks, mut unit_count) = (Vec::new(), 0usize);
+    if fit.adjust != Some(FitAdjust::Stretch) {
+        let mut group_rank: Vec<(usize, usize)> = Vec::new();
+        for &at in &fitted {
+            let group = resolved.iter().enumerate()
+                .filter(|(_, r)| letters.start <= r.start && r.end <= letters.end && within(r, &result.clusters[at]))
+                .max_by_key(|(_, r)| r.end - r.start).map(|(i, _)| i);
+            let rank = group.and_then(|g| group_rank.iter().find(|&&(k, _)| k == g).map(|&(_, r)| r)).unwrap_or_else(|| {
+                let r = unit_count;
+                unit_count += 1;
+                if let Some(g) = group { group_rank.push((g, r)); }
+                r
+            });
+            unit_ranks.push(rank);
+        }
+        if unit_count <= 1 { return 0.0; }
+    }
     let growth = fit.length - natural;
-    let line = story.text[..line_start].matches('\n').count();
-    let paragraph = story.para_rows.get(line).and_then(|&(at, _)| story.paragraphs.get(at as usize));
-    let rtl = axis == 0
-        && layer_text::analyze::paragraph_is_rtl(&story.text[line_start..line_end], paragraph.and_then(|p| p.direction));
-    let kept_side = match paragraph.and_then(|p| p.alignment) {
-        Some(TextAlign::Center) => 0.5,
-        Some(TextAlign::End) if !rtl => 1.0,
-        Some(TextAlign::Right) => 1.0,
-        Some(TextAlign::Start | TextAlign::Justify) | None if rtl => 1.0,
-        _ => 0.0,
-    };
     let along = |by: f64| if axis == 0 { affine_translate(by, 0.0) } else { affine_translate(0.0, by) };
+    let (kept_side, line_rtl) = line_kept_side(story, line_start, line_end, axis);
     let anchor = along(-growth * kept_side);
-    let step = growth / (fitted.len().max(2) - 1) as f64;
-    let factor = (fit.length / natural).clamp(0.05, 20.0);
+    let step = if unit_count > 1 { growth / (unit_count - 1) as f64 } else { 0.0 };
     let moves: Vec<Affine64> = result
         .clusters
         .iter()
@@ -1738,24 +1834,13 @@ fn stretch_to_length(result: &mut TextResult, story: &Story, letters: std::ops::
                 let scale = if axis == 0 { affine_scale(factor, 1.0) } else { affine_scale(1.0, factor) };
                 anchor.compose(along(from)).compose(scale).compose(along(-from))
             }
-            Some(rank) => anchor.compose(along(step * rank as f64)),
+            Some(pos) => anchor.compose(along(step * unit_ranks[pos] as f64)),
             None if !within(&(line_start..line_end), cluster) => Affine64::default(),
-            None if cluster.origin[axis] >= from + natural - 1e-3 => anchor.compose(along(growth)),
+            None if (cluster.source.base.start as usize >= letters.end) ^ line_rtl => anchor.compose(along(growth)),
             None => anchor,
         })
         .collect();
-    for instance in result.playback.instances.iter_mut() {
-        if let Some(by) = instance.cluster.and_then(|at| moves.get(at as usize)) {
-            instance.transform = by.compose(instance.transform).canonical();
-        }
-    }
-    move_pictures(&mut result.playback.ink, &moves);
-    for (cluster, by) in result.clusters.iter_mut().zip(&moves) {
-        let ([x, y], [across, down]) = (cluster.origin, cluster.advance);
-        let [end_x, end_y] = by.map([x + across, y + down]);
-        cluster.origin = by.map([x, y]);
-        cluster.advance = [end_x - cluster.origin[0], end_y - cluster.origin[1]];
-    }
+    apply_cluster_moves(result, &moves);
     growth
 }
 

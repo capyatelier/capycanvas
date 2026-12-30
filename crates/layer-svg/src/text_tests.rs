@@ -1838,3 +1838,250 @@ fn encode_base64(input: &[u8]) -> String {
     }
     out
 }
+
+#[test]
+fn svg_text_lengths_and_relative_moves_match_chunk_layout() {
+    let cancel = AtomicBool::new(false);
+    let import_case = |attrs: &str, body: &str| {
+        let raw = format!(
+            "<svg xmlns='http://www.w3.org/2000/svg' width='3000' height='300'>\
+             <text x='20' y='50' font-family='Arimo' font-size='20' {attrs}>{body}</text></svg>"
+        );
+        import_svg_bytes_with_fonts(raw.as_bytes(), "len.svg", &SvgImportLimits::default(), &cancel, Some(test_fonts())).unwrap()
+    };
+    let insts = |out: &crate::SvgImportOutcome| -> Vec<[f64; 6]> {
+        let (_, _, _, res) = first_text_item(&out.document);
+        res.expect("composed result").playback.instances.iter().map(|i| i.transform.0).collect()
+    };
+    let near = |actual: f64, expected: f64, label: &str| {
+        assert!((actual - expected).abs() < 0.05, "{label}: got {actual}, expected {expected}");
+    };
+
+    let plain = insts(&import_case("", "AB"));
+    let adv_a = plain[1][4];
+    let natural_ab = adv_a * 2.0;
+
+    let zero = import_case("textLength='0' lengthAdjust='spacingAndGlyphs'", "AB");
+    let (_, z_story, z_frame, z_res) = first_text_item(&zero.document);
+    assert!(z_story.spans.iter().all(|sp| !matches!(sp.body, SpanBody::Fit(_))));
+    assert_eq!(z_res.unwrap().mode(), ResultMode::Native);
+    assert!(layer_text::check_supported(z_story, z_frame).is_ok());
+    let z = insts(&zero);
+    near(z[0][0], 20.0, "zero textLength leaves scale A");
+    near(z[1][4], adv_a, "zero textLength leaves x B");
+
+    let small_out = import_case("textLength='0.5' lengthAdjust='spacingAndGlyphs'", "AB");
+    let small = insts(&small_out);
+    near(small[0][0], 20.0 * (0.5 / natural_ab), "small stretch scale");
+    near(small[1][4], 0.25, "small stretch x B");
+    let capture = small_out.document.artwork.capture(layer_core::authored::CaptureCheckpoint {
+        owner: 1,
+        document: small_out.document.artwork.id,
+        session_generation: 0,
+        artwork_generation: 0,
+        working_generation: 0,
+        edit_checkpoint: 0,
+    }).unwrap();
+    let mut saved = Vec::new();
+    layer_core::package::codec::PreparedPackage::prepare(&capture, None, &cancel).unwrap().write(&mut saved, &cancel).unwrap();
+    let backing = layer_core::package::ImmutableBacking::new(Arc::new(Arc::<[u8]>::from(saved))).unwrap();
+    assert!(matches!(
+        layer_core::package::codec::open(backing, layer_core::ProjectLimits::for_import(), &cancel),
+        Ok(layer_core::package::codec::OpenOutcome::Candidate { .. })
+    ));
+
+    let wide = insts(&import_case("textLength='2000' lengthAdjust='spacingAndGlyphs'", "AB"));
+    near(wide[0][0], 20.0 * (2000.0 / natural_ab), "wide stretch scale");
+    near(wide[1][4], 1000.0, "wide stretch x B");
+
+    let one_sp = insts(&import_case("", "<tspan textLength='80' lengthAdjust='spacing'>A</tspan>B"));
+    near(one_sp[0][4], 0.0, "one-letter spacing x A");
+    near(one_sp[1][4], adv_a, "one-letter spacing leaves B in place");
+
+    let one_carry = insts(&import_case("", "<tspan textLength='80' lengthAdjust='spacing'>A</tspan><tspan y='70'>B</tspan>"));
+    near(one_carry[1][4], adv_a, "one-letter spacing carries zero to next chunk");
+
+    let one_st = insts(&import_case("", "<tspan textLength='80' lengthAdjust='spacingAndGlyphs'>A</tspan>B"));
+    near(one_st[0][0], 20.0 * (80.0 / adv_a), "one-letter stretch scale");
+    near(one_st[1][4], 80.0, "one-letter stretch shifts B");
+
+    let plain_abc = insts(&import_case("", "ABC"));
+    let adv_c = 120.0 - 105.5566;
+    let inner_plain = insts(&import_case("", "<tspan textLength='50' lengthAdjust='spacingAndGlyphs'>AB</tspan>C"));
+    near(inner_plain[1][4], 25.0, "inner plain B");
+    near(inner_plain[2][4], 50.0, "inner plain C");
+
+    let nested = insts(&import_case("textLength='120' lengthAdjust='spacing'", "<tspan textLength='50' lengthAdjust='spacingAndGlyphs'>AB</tspan>C"));
+    near(nested[0][4], 0.0, "nested A");
+    near(nested[1][4], 25.0, "nested B stays inside 50px stretched inner span");
+    near(nested[2][4], 120.0 - adv_c, "nested C fills outer 120px");
+
+    let nested_mid = insts(&import_case("textLength='120' lengthAdjust='spacing'", "A<tspan textLength='50' lengthAdjust='spacingAndGlyphs'>BC</tspan>D"));
+    let bc_width = (nested_mid[2][4] - nested_mid[1][4]) + (nested_mid[2][0] / 20.0) * (plain_abc[2][4] - plain_abc[1][4]);
+    near(nested_mid[0][4], 0.0, "nested mid A");
+    near(nested_mid[1][4], 34.45, "nested mid B");
+    near(nested_mid[3][4], 105.56, "nested mid D");
+    assert!((bc_width - 50.0).abs() < 2.0, "inner BC stays grouped: {nested_mid:?}");
+
+    let dy_st = insts(&import_case("textLength='80' lengthAdjust='spacingAndGlyphs'", "A<tspan dy='2'>B</tspan>"));
+    near(dy_st[0][0], 20.0 * (80.0 / natural_ab), "dy stretch scale");
+    near(dy_st[1][4], 40.0, "dy stretch x B");
+    near(dy_st[1][5], 2.0, "dy stretch y B");
+
+    let dy_sp = insts(&import_case("textLength='80' lengthAdjust='spacing'", "A<tspan dy='2'>B</tspan>"));
+    near(dy_sp[0][0], 20.0, "dy spacing scale");
+    near(dy_sp[1][4], 80.0 - adv_a, "dy spacing x B");
+    near(dy_sp[1][5], 2.0, "dy spacing y B");
+
+    let dx_st = insts(&import_case("textLength='80' lengthAdjust='spacingAndGlyphs'", "A<tspan dx='10'>B</tspan>"));
+    let dx_factor = 80.0 / (natural_ab + 10.0);
+    near(dx_st[0][0], 20.0 * dx_factor, "dx stretch scale");
+    near(dx_st[1][4], (adv_a + 10.0) * dx_factor, "dx stretch x B");
+
+    let dx_first = insts(&import_case("textLength='80' lengthAdjust='spacingAndGlyphs'", "<tspan dx='10'>A</tspan>B"));
+    near(dx_first[0][4], 10.0, "leading dx stretch x A");
+    near(dx_first[1][4], 50.0, "leading dx stretch x B");
+
+    let rot_st = insts(&import_case("textLength='80' lengthAdjust='spacingAndGlyphs'", "A<tspan rotate='30'>B</tspan>"));
+    near(rot_st[0][0], 20.0 * (80.0 / natural_ab), "rotate stretch scale A");
+    near(rot_st[1][4], 40.0, "rotate stretch x B");
+
+    let mid_dy = insts(&import_case("text-anchor='middle' textLength='80' lengthAdjust='spacingAndGlyphs'", "A<tspan dy='2'>B</tspan>"));
+    near(mid_dy[0][4], -40.0, "middle dy stretch x A");
+    near(mid_dy[1][4], 0.0, "middle dy stretch x B");
+    near(mid_dy[1][5], 2.0, "middle dy stretch y B");
+
+    let mid_dx = insts(&import_case("text-anchor='middle'", "A<tspan dx='10'>B</tspan>"));
+    near(mid_dx[0][4], -(natural_ab + 10.0) * 0.5, "middle dx x A");
+    near(mid_dx[1][4], (adv_a + 10.0) - (natural_ab + 10.0) * 0.5, "middle dx x B");
+
+    let vert_dy = insts(&import_case("writing-mode='vertical-rl' textLength='80' lengthAdjust='spacingAndGlyphs'", "A<tspan dy='10'>B</tspan>"));
+    near(vert_dy[0][5], 0.0, "vertical dy stretch y A");
+    near(vert_dy[1][5], (adv_a + 10.0) * dx_factor, "vertical dy stretch y B");
+
+    let base_av = insts(&import_case("", "AV"));
+    let dx_av_out = import_case("", "A<tspan dx='1'>V</tspan>");
+    let (_, av_story, av_frame, av_res) = first_text_item(&dx_av_out.document);
+    assert!(av_story.spans.iter().any(|sp| matches!(sp.body, SpanBody::Pair(_))));
+    assert!(av_story.spans.iter().all(|sp| !matches!(sp.body, SpanBody::Pen(_))));
+    assert_eq!(av_res.unwrap().mode(), ResultMode::Native);
+    assert!(layer_text::check_supported(av_story, av_frame).is_ok());
+    let dx_av = insts(&dx_av_out);
+    near(dx_av[1][4], base_av[1][4] + 1.0, "dx preserves AV kerning");
+    let typed_story = av_story.replace_range(2, 2, "!", None, &[]).unwrap();
+    let typed_input = layer_text::ComposeInput::new(Arc::new(typed_story), Arc::new(av_frame.clone()));
+    let layer_text::Outcome::Ready(typed_prop) =
+        layer_text::Composer::new().compose(&typed_input, test_fonts(), &mut layer_text::Work::default())
+    else {
+        panic!("expected text with small dx to remain typable");
+    };
+    assert_eq!(typed_prop.result.clusters.len(), 3);
+    near(typed_prop.result.playback.instances[1].transform.0[4], base_av[1][4] + 1.0, "typing keeps AV dx kern");
+
+    let anchored_dx_out = import_case("text-anchor='start'", "A<tspan dx='1'>V</tspan>");
+    let (_, anc_story, anc_frame, anc_res) = first_text_item(&anchored_dx_out.document);
+    assert_eq!(anc_res.unwrap().mode(), ResultMode::Native);
+    assert!(layer_text::check_supported(anc_story, anc_frame).is_ok());
+    near(insts(&anchored_dx_out)[1][4], base_av[1][4] + 1.0, "text-anchor=start dx stays typable with kern");
+
+    let empty_fonts = MemoryFontSource::new();
+    let no_font_raw = "<svg xmlns='http://www.w3.org/2000/svg' width='200' height='100'>\
+        <text x='20' y='50' font-family='Arimo' font-size='20'>A<tspan dx='1'>V</tspan></text></svg>";
+    let no_font_out = import_svg_bytes_with_fonts(
+        no_font_raw.as_bytes(),
+        "nofont.svg",
+        &SvgImportLimits::default(),
+        &cancel,
+        Some(&empty_fonts),
+    )
+    .unwrap();
+    let (_, nf_story, _, _) = first_text_item(&no_font_out.document);
+    let nf_kern = nf_story.pair_kern_at(1).expect("pair kern without loaded font");
+    near(nf_kern.value, 0.05, "without known font pair kern stays dx/em");
+
+    let tracked_dy = insts(&import_case("letter-spacing='-2'", "A<tspan dy='-5'>B</tspan>"));
+    near(tracked_dy[1][4], adv_a - 2.0, "letter-spacing preserved across dy");
+    near(tracked_dy[1][5], -5.0, "dy preserved with letter-spacing");
+
+    let after_st_neg12 = insts(&import_case("", "<tspan textLength='80' lengthAdjust='spacingAndGlyphs'>AB</tspan><tspan dx='-12'>C</tspan>"));
+    near(after_st_neg12[1][4], 40.0, "after stretch neg12 B");
+    near(after_st_neg12[2][4], 68.0, "after stretch neg12 C carries length");
+
+    let after_st_pos1_out = import_case("", "<tspan textLength='80' lengthAdjust='spacingAndGlyphs'>AB</tspan><tspan dx='1'>C</tspan>");
+    let (_, after_st_story, _, _) = first_text_item(&after_st_pos1_out.document);
+    assert!(after_st_story.spans.iter().all(|sp| !matches!(sp.body, SpanBody::Pair(_))));
+    let after_st_pos1 = insts(&after_st_pos1_out);
+    near(after_st_pos1[0][0], 20.0 * (80.0 / natural_ab), "after stretch pos1 scale");
+    near(after_st_pos1[1][4], 40.0, "after stretch pos1 B");
+    near(after_st_pos1[2][4], 81.0, "after stretch pos1 C");
+
+    let after_st_neg1 = insts(&import_case("", "<tspan textLength='80' lengthAdjust='spacingAndGlyphs'>AB</tspan><tspan dx='-1'>C</tspan>"));
+    near(after_st_neg1[2][4], 79.0, "after stretch neg1 C");
+
+    let before_st_pos1 = insts(&import_case("", "A<tspan dx='1' textLength='80' lengthAdjust='spacingAndGlyphs'>BC</tspan>"));
+    near(before_st_pos1[1][4], adv_a + 1.0, "before stretch pos1 B");
+    near(before_st_pos1[2][4], 52.75, "before stretch pos1 C");
+
+    let one_st_pos1 = insts(&import_case("", "<tspan textLength='80' lengthAdjust='spacingAndGlyphs'>A</tspan><tspan dx='1'>B</tspan>"));
+    near(one_st_pos1[0][0], 20.0 * (80.0 / adv_a), "one-letter stretch pos1 scale");
+    near(one_st_pos1[1][4], 81.0, "one-letter stretch pos1 B");
+
+    let ebg_plain = insts(&import_case("", "<tspan font-family='EB Garamond'>fiX</tspan>"));
+    let ebg_dx_out = import_case("dx='0 1'", "<tspan font-family='EB Garamond'>fiX</tspan>");
+    let (_, ebg_story, _, _) = first_text_item(&ebg_dx_out.document);
+    assert!(ebg_story.spans.iter().all(|sp| !matches!(sp.body, SpanBody::Pair(_))));
+    let ebg_dx = insts(&ebg_dx_out);
+    assert_eq!(ebg_dx.len(), 2, "fi ligature stays intact");
+    near(ebg_dx[1][4], ebg_plain[1][4] + 1.0, "ligature dx shifts X to 11.36");
+
+    let ebg_ffi_plain = insts(&import_case("", "<tspan font-family='EB Garamond'>ffiX</tspan>"));
+    let ebg_ffi_dx = insts(&import_case("dx='0 1'", "<tspan font-family='EB Garamond'>ffiX</tspan>"));
+    assert_eq!(ebg_ffi_dx.len(), 2, "ffi ligature stays intact");
+    near(ebg_ffi_dx[1][4], ebg_ffi_plain[1][4] + 1.0, "ffi ligature dx shifts X");
+
+    let bidi_plain = insts(&import_case("", "AאבB"));
+    let bidi_dx_out = import_case("", "Aא<tspan dx='1'>ב</tspan>B");
+    let (_, bidi_story, _, _) = first_text_item(&bidi_dx_out.document);
+    assert!(bidi_story.spans.iter().all(|sp| !matches!(sp.body, SpanBody::Pair(_))));
+    let bidi_dx = insts(&bidi_dx_out);
+    near(bidi_dx[1][4], bidi_plain[1][4], "bidi alef stays");
+    near(bidi_dx[2][4], bidi_plain[2][4] + 1.0, "bidi bet shifts +1 to 14.34");
+    near(bidi_dx[3][4], bidi_plain[3][4] + 1.0, "bidi B shifts +1");
+
+    let bidi_end_dx = insts(&import_case("", "Aאב<tspan dx='1'>B</tspan>"));
+    near(bidi_end_dx[1][4], bidi_plain[1][4], "bidi end alef stays");
+    near(bidi_end_dx[2][4], bidi_plain[2][4], "bidi end bet stays");
+    near(bidi_end_dx[3][4], bidi_plain[3][4] + 1.0, "bidi end B shifts +1");
+
+    let y70_st_out = import_case("textLength='80' lengthAdjust='spacingAndGlyphs'", "A<tspan y='70'>B</tspan>");
+    let y70_st = insts(&y70_st_out);
+    near(y70_st[0][0], 20.0 * (80.0 / natural_ab), "abs y stretch scale");
+    near(y70_st[1][4], 40.0, "abs y stretch x B");
+    near(y70_st[1][5], 20.0, "abs y stretch y B");
+
+    let y70_sp = insts(&import_case("textLength='80' lengthAdjust='spacing'", "A<tspan y='70'>B</tspan>"));
+    near(y70_sp[1][4], 80.0 - adv_a, "abs y spacing x B");
+    near(y70_sp[1][5], 20.0, "abs y spacing y B");
+
+    let vert_x_st = insts(&import_case("writing-mode='vertical-rl' textLength='80' lengthAdjust='spacingAndGlyphs'", "A<tspan x='40'>B</tspan>"));
+    near(vert_x_st[1][4] - vert_x_st[0][4], 20.0, "vertical abs x stretch dx B");
+    near(vert_x_st[1][5], 40.0, "vertical abs x stretch y B");
+
+    for out in [&after_st_pos1_out, &ebg_dx_out, &bidi_dx_out, &y70_st_out] {
+        let cap = out.document.artwork.capture(layer_core::authored::CaptureCheckpoint {
+            owner: 1,
+            document: out.document.artwork.id,
+            session_generation: 0,
+            artwork_generation: 0,
+            working_generation: 0,
+            edit_checkpoint: 0,
+        }).unwrap();
+        let mut buf = Vec::new();
+        layer_core::package::codec::PreparedPackage::prepare(&cap, None, &cancel).unwrap().write(&mut buf, &cancel).unwrap();
+        let backing = layer_core::package::ImmutableBacking::new(Arc::new(Arc::<[u8]>::from(buf))).unwrap();
+        assert!(matches!(
+            layer_core::package::codec::open(backing, layer_core::ProjectLimits::for_import(), &cancel),
+            Ok(layer_core::package::codec::OpenOutcome::Candidate { .. })
+        ));
+    }
+}
