@@ -1421,6 +1421,7 @@ mod wet_merge;
 mod pull;
 mod blocks;
 mod press;
+mod tip_level;
 
 #[test]
 fn live_resolve_equals_merged_exactly_across_depths_and_masks() {

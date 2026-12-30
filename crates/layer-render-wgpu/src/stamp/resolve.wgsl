@@ -94,13 +94,17 @@ fn preview_slot_at(local_u: vec2<u32>, preview_shift: u32) -> i32 {
     return lane_i32(params.preview_slots, idx);
 }
 
+fn preview_texel(local_u: vec2<u32>, preview_shift: u32) -> vec2<u32> {
+    return ((params.page_origin_extent.xy + local_u) >> vec2<u32>(preview_shift)) & vec2<u32>(63u);
+}
+
 fn read_preview_sample(local_u: vec2<u32>, preview_shift: u32) -> vec4<f32> {
     let pslot = preview_slot_at(local_u, preview_shift);
     if pslot < 0 {
         return vec4<f32>(0.0);
     }
-    let du = local_u >> vec2<u32>(preview_shift);
-    return read_stroke_texel(u32(pslot) | PREVIEW_SLOT_BIT, du.x & 63u, du.y & 63u);
+    let du = preview_texel(local_u, preview_shift);
+    return read_stroke_texel(u32(pslot) | PREVIEW_SLOT_BIT, du.x, du.y);
 }
 
 fn combine_preview_sample(c: vec4<f32>, p: vec4<f32>, preview_is_max: bool) -> vec4<f32> {
@@ -1045,8 +1049,8 @@ fn resolve_fast_main(id_xy: vec2<u32>, lid: u32) {
         if slot >= 0 {
             raw_c = read_stroke_texel(u32(slot), local_u.x & 63u, local_u.y & 63u);
         }
-        let du = local_u >> vec2<u32>(preview_shift);
-        let raw_p = read_stroke_texel(u32(pslot) | PREVIEW_SLOT_BIT, du.x & 63u, du.y & 63u);
+        let du = preview_texel(local_u, preview_shift);
+        let raw_p = read_stroke_texel(u32(pslot) | PREVIEW_SLOT_BIT, du.x, du.y);
         let raw = combine_preview_sample(raw_c, raw_p, preview_is_max);
         if !has_base {
             store_resolve_out(out_coord, finalize_empty_base(raw, op, perceptual, want_perceptual, native_sdr, maximum, scale, inv_max, c_const));
@@ -1080,8 +1084,8 @@ fn resolve_fast_main(id_xy: vec2<u32>, lid: u32) {
         return;
     }
     if slot < 0 && pslot >= 0 {
-        let du = start >> vec2<u32>(preview_shift);
-        let raw_p = read_stroke_texel(u32(pslot) | PREVIEW_SLOT_BIT, du.x & 63u, du.y & 63u);
+        let du = preview_texel(start, preview_shift);
+        let raw_p = read_stroke_texel(u32(pslot) | PREVIEW_SLOT_BIT, du.x, du.y);
         if !has_base {
             store_resolve_out(out_coord, finalize_empty_base(raw_p, op, perceptual, want_perceptual, native_sdr, maximum, scale, inv_max, c_const));
             return;
@@ -1108,8 +1112,8 @@ fn resolve_fast_main(id_xy: vec2<u32>, lid: u32) {
         if reduce_shift == 1u && all(box_size == vec2<u32>(2u)) {
             var a01_23 = read_stroke_alpha_2x2(u32(slot), start.x & 63u, start.y & 63u);
             if pslot >= 0 {
-                let du = start >> vec2<u32>(preview_shift);
-                let ap = read_stroke_alpha(u32(pslot) | PREVIEW_SLOT_BIT, du.x & 63u, du.y & 63u);
+                let du = preview_texel(start, preview_shift);
+                let ap = read_stroke_alpha(u32(pslot) | PREVIEW_SLOT_BIT, du.x, du.y);
                 if ap > 0.0 {
                     a01_23 = select(
                         a01_23 + (vec4<f32>(1.0) - a01_23) * ap,
@@ -1132,7 +1136,8 @@ fn resolve_fast_main(id_xy: vec2<u32>, lid: u32) {
         }
         var ap_single = 0.0;
         if pslot >= 0 {
-            ap_single = read_stroke_alpha(u32(pslot) | PREVIEW_SLOT_BIT, (start.x >> preview_shift) & 63u, (start.y >> preview_shift) & 63u);
+            let du = preview_texel(start, preview_shift);
+            ap_single = read_stroke_alpha(u32(pslot) | PREVIEW_SLOT_BIT, du.x, du.y);
         }
         var sum_a = 0.0;
         for (var sy = 0u; sy < box_size.y; sy += 1u) {
@@ -1151,7 +1156,8 @@ fn resolve_fast_main(id_xy: vec2<u32>, lid: u32) {
     }
     var raw_p_single = vec4<f32>(0.0);
     if pslot >= 0 {
-        raw_p_single = read_stroke_texel(u32(pslot) | PREVIEW_SLOT_BIT, (start.x >> preview_shift) & 63u, (start.y >> preview_shift) & 63u);
+        let du = preview_texel(start, preview_shift);
+        raw_p_single = read_stroke_texel(u32(pslot) | PREVIEW_SLOT_BIT, du.x, du.y);
     }
     var sum = vec4<f32>(0.0);
     for (var sy = 0u; sy < box_size.y; sy += 1u) {

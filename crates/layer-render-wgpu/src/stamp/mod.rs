@@ -519,6 +519,25 @@ fn is_fast_resolve_style(
         }
 }
 
+fn preview_slot_count(dabs: &[Dab], style: &DabStyle, extent: [u32; 2], shift: u32) -> usize {
+    let display_extent = [extent[0].div_ceil(1u32 << shift), extent[1].div_ceil(1u32 << shift)];
+    let (sx_max, sy_max) = (display_extent[0].div_ceil(SLOT_SIDE), display_extent[1].div_ceil(SLOT_SIDE));
+    let mut slots = BTreeSet::new();
+    for &raw_dab in dabs {
+        let dab = hairline(raw_dab, style, shift);
+        if let Some((x0, y0, x1, y1)) =
+            layer_render::stamp_dab_pixel_bounds_for_style(&dab, style, display_extent, shift)
+        {
+            for sy in y0 / SLOT_SIDE..y1.div_ceil(SLOT_SIDE).min(sy_max) {
+                for sx in x0 / SLOT_SIDE..x1.div_ceil(SLOT_SIDE).min(sx_max) {
+                    slots.insert([sx, sy]);
+                }
+            }
+        }
+    }
+    slots.len()
+}
+
 #[allow(clippy::too_many_arguments)]
 fn choose_preview_display_shift_for(
     view: layer_render::ViewState,
@@ -533,6 +552,7 @@ fn choose_preview_display_shift_for(
     existing_shift: u32,
     doc_color: DocumentColor,
     allow_display_preview: bool,
+    max_slots: u32,
 ) -> u32 {
     if !allow_display_preview || is_reduced {
         return 0;
@@ -571,16 +591,33 @@ fn choose_preview_display_shift_for(
     if level == 0 || extent[0] < 256 || extent[1] < 256 {
         return 0;
     }
+    let screen_level = crate::display_mips::view_level(
+        view.document_to_surface,
+        crate::display_mips::MAX_LEVEL,
+    )
+    .unwrap_or(level);
+    let ceiling = (screen_level + 1).min(crate::display_mips::MAX_LEVEL);
+    let limit = max_slots.max(1) as usize;
     if existing_shift != 0 {
-        return if existing_shift == level { level } else { 0 };
+        return if (level..=ceiling).contains(&existing_shift)
+            && preview_slot_count(dabs, style, extent, existing_shift) <= limit
+        {
+            existing_shift
+        } else {
+            0
+        };
     }
     let max_dab_diam = dabs
         .iter()
         .fold(0.0_f32, |m, d| m.max(d.radii[0].max(d.radii[1]) * 2.0));
-    if style.diameter.max(max_dab_diam) >= 256.0 {
-        level
-    } else {
-        0
+    if style.diameter.max(max_dab_diam) < 256.0 {
+        return 0;
+    }
+    let mut shift = level;
+    loop {
+        if preview_slot_count(dabs, style, extent, shift) <= limit { return shift; }
+        if shift >= ceiling { return level; }
+        shift += 1;
     }
 }
 
@@ -595,6 +632,7 @@ fn choose_preview_display_shift(
     active_empty: bool,
     doc_color: DocumentColor,
     allow_display_preview: bool,
+    max_slots: u32,
 ) -> u32 {
     if !active.preview_slots.is_empty() || (!active_empty && target_storage != active.storage) {
         return 0;
@@ -613,6 +651,7 @@ fn choose_preview_display_shift(
         active.display_preview_shift,
         doc_color,
         allow_display_preview,
+        max_slots,
     )
 }
 
@@ -4490,9 +4529,10 @@ impl WgpuRasterizer {
             Some(batch.style.grain_seed.unwrap_or(batch.stroke_id.0)),
             display_shift,
         );
+        let hairlined = hairlines(slice, &batch.style, display_shift);
         let binned = bin_dabs_shifted(
             &batch.style,
-            &hairlines(slice, &batch.style, display_shift),
+            &hairlined,
             display_extent,
             tip.metrics_with_strip(strip_mode),
             space,
@@ -4571,7 +4611,7 @@ impl WgpuRasterizer {
         let mut batch_page_rects: IdMap<[u32; 2], PixelRect> = IdMap::default();
         let mut batch_page_slots: IdMap<[u32; 2], u16> = IdMap::default();
         let mut damage = PixelRect::EMPTY;
-        for dab in slice {
+        for dab in hairlined.iter() {
             if let Some((min_x, min_y, max_x, max_y)) =
                 layer_render::stamp_dab_pixel_bounds_for_style(dab, &batch.style, display_extent, display_shift)
             {
@@ -4779,34 +4819,13 @@ impl WgpuRasterizer {
             0,
             self.document_color,
             self.live_edit_frame.is_none(),
+            preview_max_slots(&self.device, planned_storage).max(1),
         );
-        let display_extent = [
-            extent[0].div_ceil(1u32 << display_shift),
-            extent[1].div_ceil(1u32 << display_shift),
-        ];
-        let sx_max = display_extent[0].div_ceil(SLOT_SIDE);
-        let sy_max = display_extent[1].div_ceil(SLOT_SIDE);
-        let mut slots: std::collections::BTreeSet<[u32; 2]> = std::collections::BTreeSet::new();
-        for &raw_dab in active_dabs.iter() {
-            let dab = hairline(raw_dab, &batch.style, display_shift);
-            if let Some((min_x, min_y, max_x, max_y)) =
-                layer_render::stamp_dab_pixel_bounds_for_style(&dab, &batch.style, display_extent, display_shift)
-            {
-                let sx0 = min_x / SLOT_SIDE;
-                let sy0 = min_y / SLOT_SIDE;
-                let sx1 = max_x.div_ceil(SLOT_SIDE).min(sx_max);
-                let sy1 = max_y.div_ceil(SLOT_SIDE).min(sy_max);
-                for sy in sy0..sy1 {
-                    for sx in sx0..sx1 {
-                        slots.insert([sx, sy]);
-                    }
-                }
-            }
-        }
+        let slot_count = preview_slot_count(&active_dabs, &batch.style, extent, display_shift);
         let packed = batch.style.stamp_direct_feedback(is_mask) && !batch.style.stamp_direct_separate();
-        let fields = slots.len() * (usize::from(wet_mix) + usize::from(edged)) + second_needed;
+        let fields = slot_count * (usize::from(wet_mix) + usize::from(edged)) + second_needed;
         let apart = wet_mix || planned_storage != StorageMode::Scalar;
-        let demand = if apart { [(planned_storage, slots.len()), (StorageMode::Scalar, fields)] } else { [(planned_storage, slots.len() + fields), (StorageMode::Scalar, 0)] };
+        let demand = if apart { [(planned_storage, slot_count), (StorageMode::Scalar, fields)] } else { [(planned_storage, slot_count + fields), (StorageMode::Scalar, 0)] };
         if demand.iter().any(|&(mode, count)| count as u32 > preview_max_slots(&self.device, mode).max(1))
             || !preview_request_fits(planned_storage, demand[0].1, packed, raw_slice.len())
         {
@@ -5322,6 +5341,7 @@ impl WgpuRasterizer {
                 active_empty,
                 self.document_color,
                 allow_display_preview && self.live_edit_frame.is_none(),
+                preview_max_slots(&self.device, planned_storage).max(1),
             );
             if disp_shift > 0 {
                 return self.encode_display_preview_batch(
