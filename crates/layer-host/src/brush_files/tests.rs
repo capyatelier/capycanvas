@@ -5353,16 +5353,18 @@ fn csp_texture_law(code: i64, density: f32, levels: (f32, f32, bool), emphasize:
         let slope = if c < 0.0 { 1.0 + c } else { 1.0 / (1.0 - c) };
         ((g - 0.5 - 0.5 * b) * slope + 0.5).clamp(0.0, 1.0)
     };
-    if inverted { gp = 1.0 - gp; }
     if mixing_whole && matches!(code, 4 | 9) { return tip; }
     if emphasize && matches!(code, 0..=4) {
-        let q = (0.75 + 10.0 * d * (gp - 0.75)).clamp(0.0, 1.0);
+        let steep = (0.75 + 10.0 * d * (gp - 0.75)).clamp(0.0, 1.0);
+        let q = if inverted { 1.0 - steep } else { steep };
+        let factor = q + if inverted { 0.75 } else { 0.25 };
         return match code {
-            0 => (tip * (q + 0.25).min(1.0)).clamp(0.0, 1.0),
+            0 => (tip * if mixing_whole { factor.min(1.0) } else { factor }).clamp(0.0, 1.0),
             4 if !mixing_whole => if tip >= 0.4 { (tip * q).clamp(0.0, 1.0) } else { 0.0 },
             _ => (tip * q).clamp(0.0, 1.0),
         };
     }
+    if inverted { gp = 1.0 - gp; }
     let h = 1.0 - d * (1.0 - gp);
     if mixing_whole && matches!(code, 1..=3) { return (tip * h).clamp(0.0, 1.0); }
     match code {
@@ -5431,7 +5433,7 @@ fn clip_studio_textures_follow_clip_studio_laws() {
     let tips = [0.25f32, 0.5, 0.75, 1.0];
     let neutral_dry_limits = [0.26, 0.01, 0.01, 0.01, 0.01, 0.01, 0.01, 0.01, 0.01, 0.33];
     let finite_non_em_limits = [0.29, 0.10, 0.10, 0.10, 0.10, 0.10, 0.14, 0.12, 0.10, 0.41];
-    let overall_limits = [0.34, 0.43, 0.43, 0.43, 0.43, 0.32, 0.33, 0.53, 0.32, 0.46];
+    let overall_limits = [0.43, 0.43, 0.43, 0.43, 0.43, 0.32, 0.33, 0.53, 0.32, 0.46];
 
     for code in 0..=9i64 {
         let mut worst_dry_neutral = 0.0f32;
@@ -5479,6 +5481,23 @@ fn clip_studio_textures_follow_clip_studio_laws() {
         assert!(worst_dry_neutral <= neutral_dry_limits[code as usize], "code {code} dry neutral err {worst_dry_neutral:.4} > {}", neutral_dry_limits[code as usize]);
         assert!(worst_finite_non_em <= finite_non_em_limits[code as usize], "code {code} finite non-em err {worst_finite_non_em:.4} > {}", finite_non_em_limits[code as usize]);
         assert!(worst_all <= overall_limits[code as usize], "code {code} overall err {worst_all:.4} > {} ({worst_case})", overall_limits[code as usize]);
+    }
+
+    let (plain, steep) = ([0.3f32, 0.74, 1.0], [0.07f32, 0.13, 0.2]);
+    for (b, inv, em, densities) in [
+        (0.0f32, false, false, &plain[..]), (0.0, true, false, &plain[..]), (0.0, false, true, &steep[..]), (0.0, true, true, &steep[..]),
+        (-30.0, true, true, &steep[1..]), (30.0, false, true, &steep[1..]),
+    ] {
+        for &d in densities {
+            for flow in [0.24f32, 0.5] {
+                let (_, snap) = round_trip(&import_case(0, f64::from(d * 100.0), f64::from(b), 0.0, inv, em, false, f64::from(flow * 100.0), None));
+                for step in 0..=40 {
+                    let g = step as f32 / 40.0;
+                    let (got, want) = (painted_with_grain(&snap, 1.0, g), csp_texture_law(0, d, (b, 0.0, inv), em, false, flow, g));
+                    assert!((got - want).abs() <= 0.01, "b={b} inv={inv} em={em} d={d} flow={flow} g={g}: {got} for {want}");
+                }
+            }
+        }
     }
 
     let unknown_low = import_case(99, 30.0, 0.0, 0.0, false, false, false, 100.0, None);

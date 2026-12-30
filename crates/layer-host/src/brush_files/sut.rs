@@ -738,21 +738,22 @@ fn ribbon_strip(
     }))
 }
 
-fn csp_texture(code: i64, density: f32, levels: GrainLevels, emphasize: bool, mixing_whole: bool) -> Option<(GrainBlendMode, f32, GrainLevels, f32)> {
+fn csp_texture(code: i64, density: f32, levels: GrainLevels, [reversed, emphasize, mixing_whole]: [bool; 3], headroom: f32) -> Option<(GrainBlendMode, f32, GrainLevels, f32)> {
     let code = if (0..=9).contains(&code) { code } else { 0 };
     let d = density.clamp(0.0, 1.0);
     if mixing_whole && matches!(code, 4 | 9) { return None; }
-    if emphasize && matches!(code, 0..=4) {
-        let q = levels.affine(10.0 * d, 0.75 * (1.0 - 10.0 * d));
-        return match code {
-            0 => (d > 0.0).then(|| (GrainBlendMode::Multiply, 0.75, q.affine(1.0 / 0.75, 0.0), 1.0)),
-            _ => Some((GrainBlendMode::Multiply, 1.0, q, 1.0)),
-        };
-    }
+    let emphasized = |levels: GrainLevels| levels.affine(10.0 * d, 0.75 * (1.0 - 10.0 * d));
+    let steep = if reversed { emphasized(levels.swapped(1.0, 0.0)).swapped(1.0, 0.0) } else { emphasized(levels) };
+    if emphasize && matches!(code, 1..=4) { return Some((GrainBlendMode::Multiply, 1.0, steep, 1.0)); }
     if d <= 0.0 { return None; }
+    if code == 0 {
+        let (least, reach, levels) = if emphasize { (if reversed { 0.75 } else { 0.25 }, 1.0, steep) } else { (1.5 - d, d, levels) };
+        let lift = headroom.clamp(1.0, least + reach);
+        let depth = (1.0 - least / lift).max(0.0);
+        return (depth > 0.0 || lift > 1.0).then(|| (GrainBlendMode::Multiply, depth, levels.affine(reach / (lift - least).max(f32::EPSILON), 0.0), lift));
+    }
     if mixing_whole && matches!(code, 1..=3) { return Some((GrainBlendMode::Multiply, d, levels, 1.0)); }
     match code {
-        0 => (d > 0.5).then(|| (GrainBlendMode::Multiply, d - 0.5, levels.affine(d / (d - 0.5), 0.0), 1.0)),
         1 => Some((GrainBlendMode::Multiply, d, levels, 1.0)),
         2 => Some((GrainBlendMode::Subtract, d, levels, 1.0)),
         4 => Some((GrainBlendMode::Height, d * 0.25, levels, 1.0)),
@@ -1569,15 +1570,14 @@ pub fn read_sut(
         } else if let Some(tex_blob) = blob("textureimage") && let Some(tex_key) = pattern_keys(tex_blob).into_iter().next() {
             let placement = if num("textureforplot").is_some_and(|v| v != 0.0) { GrainPlacement::CanvasFixed } else { GrainPlacement::PerStroke };
             let (code, density, emphasize) = (num("texturecompositemode").map_or(0, |v| v as i64), percent("texturedensity", 0.0).unwrap_or(1.0), num("texturestressdensity").is_some_and(|v| v != 0.0));
-            let levels = GrainLevels::of_clip_studio(
-                percent("texturebrightness", -100.0).unwrap_or(0.0),
-                percent("texturecontrast", -100.0).unwrap_or(0.0),
-                num("texturereversedensity").is_some_and(|v| v != 0.0),
-            );
+            let reversed = num("texturereversedensity").is_some_and(|v| v != 0.0);
+            let levels = GrainLevels::of_clip_studio(percent("texturebrightness", -100.0).unwrap_or(0.0), percent("texturecontrast", -100.0).unwrap_or(0.0), reversed);
             let (density_eff, flow_eff, base_flow) = (effector("texturedensityeffector"), effector("brushfloweffector"), settings.get("flow").copied().unwrap_or(1.0));
             let contact = (if placement == GrainPlacement::CanvasFixed { code == 9 || (matches!(code, 2 | 4 | 8) && !emphasize) } else { mixing && code == 8 })
                 .then(|| csp_contact_texture(code, density, levels, base_flow, density_eff.as_ref(), flow_eff.as_ref())).flatten();
-            let plain = contact.is_none().then(|| csp_texture(code, density, levels, emphasize, mixing && placement == GrainPlacement::PerStroke)).flatten();
+            let whole = placement == GrainPlacement::PerStroke;
+            let headroom = if whole { 1.0 } else { 1.0 / base_flow.max(f32::EPSILON) };
+            let plain = contact.is_none().then(|| csp_texture(code, density, levels, [reversed, emphasize, mixing && whole], headroom)).flatten();
             let placement = if contact.is_some() { GrainPlacement::CanvasFixed } else { placement };
             if contact.is_some() || plain.is_some() {
                 let loaded = fit_or_stop!(lookup_cached(&mut tex_cache, &tex_key, || -> Result<_, BrushImportRefusal> {
@@ -1615,7 +1615,7 @@ pub fn read_sut(
                         contact_rules = rules;
                     } else if let Some((mode, depth, levels, flow_scale)) = plain {
                         levels.write_settings(&mut settings, mode, depth);
-                        if flow_scale < 1.0 { settings.insert("flow".into(), (base_flow * flow_scale).clamp(0.0, 1.0)); }
+                        if flow_scale != 1.0 { settings.insert("flow".into(), (base_flow * flow_scale).clamp(0.0, 1.0)); }
                         if let Some(eff) = density_eff {
                             apply_effector(&mut settings, &mut responses, &mut tilt_rules, "grain_depth", &eff, 5);
                             if placement == GrainPlacement::PerStroke { tilt_rules.retain(|rule| rule.base != "grain_depth"); }
