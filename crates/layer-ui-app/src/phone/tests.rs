@@ -19705,6 +19705,29 @@ fn the_color_drawer_stop_follows_rotation_and_replacement() {
 }
 
 #[test]
+fn a_press_in_the_cut_off_corner_of_a_phone_drawer_is_outside_the_drawer() {
+    let panel = |panel| vec![UiAction::Phone { action: PhoneAction::Panel { panel } }];
+    let brushes = vec![UiAction::Phone { action: PhoneAction::Picker { picker: layer_ui::DrawerPicker::Brush { family: layer_ui::BrushSetFamily::Drawing } } }];
+    for viewport in [[390.0, 844.0], [844.0, 390.0]] {
+        for (name, open) in [("Color", panel(Panel::Color)), ("Layers", panel(Panel::Layers)), ("Brushes", brushes.clone())] {
+            let mut h = open_settled_phone_sheet(viewport, open).expect(name);
+            for stop in ["half", "full"] {
+                if stop == "full" { let _ = drag_sheet_grip_to(&mut h, f32::MAX); }
+                let sheet = h.host.target_rect(crate::TargetQuery::Drawer).expect(name);
+                let regions = h.frame().scene.hit_regions.clone();
+                for kind in [ctk_scene::HitPointerKind::Touch, ctk_scene::HitPointerKind::Mouse] {
+                    let surface_at = |point| regions.opaque_hit_for(point, kind).and_then(|hit| hit.surface);
+                    let drawer = surface_at(PhoneHarness::center(sheet)).expect("the drawer takes presses inside it");
+                    for corner in [[sheet.x + 2.0, sheet.y + 2.0], [sheet.max_x() - 2.0, sheet.y + 2.0], [sheet.x + 2.0, sheet.max_y() - 2.0], [sheet.max_x() - 2.0, sheet.max_y() - 2.0]] {
+                        assert_ne!(surface_at(corner), Some(drawer), "{name} {viewport:?} {stop} {kind:?}: {corner:?} lies outside the rounded corner of {sheet:?}");
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn phone_brush_and_layer_drawers_centre_the_selected_rows_each_time_they_open() {
     use crate::brush_library::LibraryItem;
     use crate::brush_settings::BrushItem;

@@ -2,7 +2,7 @@ use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 
 use ctk_scene::{
-    ClipId, ClipNode, ClipOffset, ClipTree, DisplayList, DrawCmd, EffectId, EffectOffset, EffectTree,
+    ClipId, ClipNode, ClipOffset, ClipShape, ClipTree, DisplayList, DrawCmd, EffectId, EffectOffset, EffectTree,
     HitTestRegions, Radii, Rect, RetainedLayer, SceneTransaction, ScrollNode, ScrollOffset, ScrollTree,
     Size, TransformClipBand, TransformId, TransformTree,
 };
@@ -646,7 +646,7 @@ impl<T, O> SubtreeBuilder<T, O> {
         hits: std::ops::Range<usize>,
         a11y: std::ops::Range<usize>,
         transform: TransformId,
-        clip: Rect,
+        clip: ClipShape,
     ) -> (std::ops::Range<usize>, std::ops::Range<usize>) {
         (
             push_bands_excluding_overlays(
@@ -674,7 +674,7 @@ impl<T, O> SubtreeBuilder<T, O> {
         &mut self,
         hits: std::ops::Range<usize>,
         transform: TransformId,
-        clip: Option<Rect>,
+        clip: Option<ClipShape>,
     ) {
         push_bands_excluding_overlays(
             &mut self.hit_transforms,
@@ -1081,7 +1081,7 @@ impl<T, O> RetainedSubtree<T, O> {
                 }
                 let clip = self.live_clip_for_band(|d| band.clip.is_some() && d.a11y_bands.contains(&band_idx), live_clips)
                     .map(|(r, _)| r)
-                    .or(band.clip);
+                    .or(band.clip.map(|clip| clip.rect));
                 node_bands.push((band.transform, clip));
             }
             if entry.scroll.is_some() || !node_bands.is_empty() {
@@ -1320,11 +1320,10 @@ impl<T, O> RetainedSubtree<T, O> {
             let lo = band.start.max(hits.start);
             let hi = band.end.min(hits.end);
             if lo < hi {
-                let clip = match self.live_clip_for_band(|d| band.clip.is_some() && d.hit_bands.contains(&band_idx), live_clips) {
-                    Some((r, _)) => Some(r),
-                    None => band.clip,
-                };
-                let clip = clip.map(|r| r.translate(translation[0], translation[1]));
+                let clip = band.clip.map(|clip| {
+                    let live = self.live_clip_for_band(|d| d.hit_bands.contains(&band_idx), live_clips);
+                    live.map_or(clip, |(rect, radii)| ClipShape { rect, radii, ..clip }).transform(1.0, translation)
+                });
                 target.hit_transforms.push(TransformClipBand {
                     start: run + (lo - hits.start),
                     end: run + (hi - hits.start),
@@ -1342,12 +1341,12 @@ fn push_bands_excluding_overlays(
     range: std::ops::Range<usize>,
     overlay_range: impl Fn(&PaintOverlay) -> std::ops::Range<usize>,
     transform: TransformId,
-    clip: Option<Rect>,
+    clip: Option<ClipShape>,
     point_only: bool,
 ) -> std::ops::Range<usize> {
     let first = bands.len();
     if range.is_empty() { return first..first; }
-    let mut push = |start: usize, end: usize, band_clip: Option<Rect>| {
+    let mut push = |start: usize, end: usize, band_clip: Option<ClipShape>| {
         if start < end {
             bands.push(TransformClipBand {
                 start,

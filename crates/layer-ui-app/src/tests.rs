@@ -18223,8 +18223,9 @@ impl ClaimRig {
 fn claim_probe_points(host: &WorkspaceHost, r: ctk_scene::Rect) -> Vec<(String, [f32; 2])> {
     let (l, t, rr, b) = (r.x + 1.5, r.y + 1.5, r.x + r.width - 1.5, r.y + r.height - 1.5);
     let (cx, cy) = (r.x + r.width * 0.5, r.y + r.height * 0.5);
-    let mut points: Vec<(String, [f32; 2])> = [("centre", [cx, cy]), ("top-left", [l, t]), ("top-right", [rr, t]), ("bottom-left", [l, b]),
-        ("bottom-right", [rr, b]), ("top edge", [cx, t]), ("bottom edge", [cx, b]), ("left edge", [l, cy]), ("right edge", [rr, cy])]
+    let rounded = r.expand(-(r.width.min(r.height) * 0.5).min(4.0));
+    let mut points: Vec<(String, [f32; 2])> = [("centre", [cx, cy]), ("top-left", [rounded.x, rounded.y]), ("top-right", [rounded.max_x(), rounded.y]),
+        ("bottom-left", [rounded.x, rounded.max_y()]), ("bottom-right", [rounded.max_x(), rounded.max_y()]), ("top edge", [cx, t]), ("bottom edge", [cx, b]), ("left edge", [l, cy]), ("right edge", [rr, cy])]
         .into_iter().map(|(name, at)| (name.to_string(), at)).collect();
     let inside = |c: &ctk_scene::Rect| c.width * c.height < r.width * r.height && c.x >= r.x - 0.5 && c.y >= r.y - 0.5
         && c.x + c.width <= r.x + r.width + 0.5 && c.y + c.height <= r.y + r.height + 0.5;

@@ -8,7 +8,7 @@ use std::sync::{Arc, OnceLock, RwLock};
 use crate::CornerCurve;
 use crate::geometry::{FontFamilyKind, Radii, Rect, Size, TextStyle, TextWrap, fnv1a_bytes};
 use crate::property::{
-    ClipId, ClipTree, EffectId, EffectTree, NodeId, ScrollId, ScrollTree, TransformId,
+    ClipId, ClipShape, ClipTree, EffectId, EffectTree, NodeId, ScrollId, ScrollTree, TransformId,
     TransformTree,
 };
 
@@ -1478,14 +1478,14 @@ pub struct TransformClipBand {
     pub start: usize,
     pub end: usize,
     pub transform: TransformId,
-    pub clip: Option<Rect>,
+    pub clip: Option<ClipShape>,
     pub scale: [f32; 2],
     pub point_only: bool,
 }
 
 impl TransformClipBand {
     pub const fn new(start: usize, end: usize, transform: TransformId, clip: Rect) -> Self {
-        Self { start, end, transform, clip: Some(clip), scale: [1.0, 1.0], point_only: false }
+        Self { start, end, transform, clip: Some(ClipShape::rect(clip)), scale: [1.0, 1.0], point_only: false }
     }
 
     pub const fn contains(self, index: usize) -> bool {
@@ -1501,7 +1501,7 @@ impl TransformClipBand {
         let [sx, sy] = self.scale;
         let transformed = Rect::new(rect.x * sx + offset[0], rect.y * sy + offset[1], rect.width * sx, rect.height * sy);
         match self.clip {
-            Some(clip) => transformed.intersect(clip),
+            Some(clip) => transformed.intersect(clip.rect),
             None => transformed,
         }
     }
@@ -1525,13 +1525,14 @@ pub fn unapply_transform_bands<B>(
     mut point: [f32; 2],
     index: usize,
     bands: &[B],
+    curve: CornerCurve,
     band_of: impl Fn(&B) -> TransformClipBand,
     mut offset_of: impl FnMut(&B) -> [f32; 2],
 ) -> Option<[f32; 2]> {
     for entry in bands.iter().rev() {
         let band = band_of(entry);
         if !band.contains(index) { continue; }
-        if let Some(clip) = band.clip && !clip.contains(point) {
+        if let Some(clip) = band.clip && !clip.contains(point, curve) {
             return None;
         }
         let off = offset_of(entry);
@@ -1673,7 +1674,7 @@ impl HitTestRegions {
         scrolls: &[(ScrollId, Rect, [f32; 2])],
         transforms: &[(TransformId, [f32; 2])],
     ) -> bool {
-        let Some(local) = unapply_transform_bands(point, index, &self.9, |&(b, _)| b, |&(b, def)| {
+        let Some(local) = unapply_transform_bands(point, index, &self.9, self.5, |&(b, _)| b, |&(b, def)| {
             transforms.iter().rev().find_map(|&(id, v)| (id == b.transform).then_some(v)).unwrap_or(def)
         }) else { return false; };
         if let Some(sid) = r.scroll_id {

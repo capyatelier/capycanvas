@@ -9422,7 +9422,7 @@ fn overlay_escapes_inherited_clip_for_hits_and_a11y_while_keeping_transform_and_
                 });
             });
         });
-        ctx.out.record_transform_bands(h_start..ctx.out.hits.len(), a_start..ctx.out.a11y_len(), tx_id, outer_clip);
+        ctx.out.record_transform_bands(h_start..ctx.out.hits.len(), a_start..ctx.out.a11y_len(), tx_id, ctk_scene::ClipShape::rect(outer_clip));
     }
 
     let subtree = builder.finish(1, None, Rect::ZERO, false, |_| 1);
@@ -9507,7 +9507,7 @@ fn growing_surface_scales_nested_clip_bands_with_its_hits() {
     {
         let mut ctx = PaintCtx::from_builder(&mut builder).with_transitions(&transitions, 1_000_000);
         ctx.popover_surface(1u64, motion, tx_id, [0.0, 0.0], |ctx| {
-            ctx.with_clip(Rect::new(0.0, 0.0, 100.0, 100.0), Radii::ZERO, |ctx| {
+            ctx.with_clip(Rect::new(0.0, 0.0, 100.0, 100.0), Radii::uniform(40.0), |ctx| {
                 ctx.hit_unconditional(Rect::new(0.0, 0.0, 200.0, 100.0), inner_hit);
                 ctx.a11y(Some(NodeId(1)), inner_node, || {
                     let mut n = Node::new(Role::Button);
@@ -9542,6 +9542,10 @@ fn growing_surface_scales_nested_clip_bands_with_its_hits() {
     assert!(hits.resolve_press([25.0, 25.0], &[], None).hit().is_some(), "point inside scaled clip [0..50, 0..50] hits");
     assert!(hits.resolve_press([75.0, 25.0], &[], None).hit().is_none(), "point outside scaled clip [0..50] misses even though inside unscaled [0..100]");
     let regions = hits.to_hit_test_regions();
+    for (corner, inside) in [([1.0, 1.0], false), ([49.0, 49.0], false), ([5.0, 5.0], true)] {
+        assert_eq!(hits.resolve_press(corner, &[], None).hit().is_some(), inside, "the rounded clip shapes the press at {corner:?}");
+        assert_eq!(regions.opaque_hit_for(corner, ctk_scene::HitPointerKind::Touch).is_some(), inside, "the presented regions agree at {corner:?}");
+    }
     let vis = regions.visible_part(0);
     assert!((vis.width - 50.0).abs() < 1.0, "visible_part scales nested clip with surface: {vis:?}");
     let mut tree = TreeBuilder::new(NodeId(1), NodeId(1));

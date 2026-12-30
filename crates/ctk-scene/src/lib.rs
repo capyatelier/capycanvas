@@ -24,7 +24,7 @@ pub use geometry::{
     TextMeasurer, TextStyle, TextWrap, fnv1a_bytes,
 };
 pub use property::{
-    ClipId, ClipIdAllocator, ClipNode, ClipOffset, ClipTree, EffectId, EffectOffset, EffectTree, NodeId,
+    ClipId, ClipIdAllocator, ClipNode, ClipOffset, ClipShape, ClipTree, EffectId, EffectOffset, EffectTree, NodeId,
     OptimisticContact, PRESS_TRANSFORM_SLOTS, ScrollId, ScrollNode, ScrollOffset, ScrollTree, SyncedScrollOffset,
     TransformId, TransformIdAllocator, TransformTree,
 };

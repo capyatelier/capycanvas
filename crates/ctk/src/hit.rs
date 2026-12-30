@@ -310,7 +310,7 @@ impl<T, S: Copy> HitRegistry<T, S> {
     }
 
     fn unapply_bands(&self, index: usize, point: [f32; 2]) -> Option<[f32; 2]> {
-        unapply_transform_bands(point, index, &self.transform_bands, |&b| b, |b| self.band_offset(b.transform))
+        unapply_transform_bands(point, index, &self.transform_bands, self.corner_curve(), |&b| b, |b| self.band_offset(b.transform))
     }
 
     fn project_banded_rects(&mut self) {
@@ -675,7 +675,7 @@ impl<T, S: Copy> HitRegistry<T, S> {
                 if !band.point_only && band.transform == TransformId::ROOT && band.contains(index)
                     && let Some(clip) = band.clip
                 {
-                    vp = vp.intersect(clip);
+                    vp = vp.intersect(clip.rect);
                 }
             }
             Some((scroll_id, vp, target))
@@ -1187,7 +1187,7 @@ impl<T, O> OwnedHits<T, O> {
                     let [sx, sy] = band.scale;
                     let moved = Rect::new(rect.x * sx + x, rect.y * sy + y, rect.width * sx, rect.height * sy);
                     match band.clip {
-                        Some(clip) => within(moved, clip),
+                        Some(clip) => within(moved, clip.rect),
                         None => moved,
                     }
                 })

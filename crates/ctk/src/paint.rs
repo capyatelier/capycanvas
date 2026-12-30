@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use accesskit::{Node, NodeId};
 use ctk_scene::{
-    ClipId, ClipNode, Color, CornerCurve, CursorIcon, CustomDraw, DrawCmd, EffectId, FillQuad, FillStyle,
+    ClipId, ClipNode, ClipShape, Color, CornerCurve, CursorIcon, CustomDraw, DrawCmd, EffectId, FillQuad, FillStyle,
     FontFamilyKind, GlassContrast, GlassMode, IconId, PolylineVertex, Radii, Rect, ScrollId, ScrollNode,
     ShadowCutout, ShapeKind, Size, StrokeAlign, SyncedScrollOffset, TextAlign, TextMeasureRequest,
     TextRun, TextTruncate, TextWrap, TransformId,
@@ -665,7 +665,7 @@ impl<'a, T, O> PaintCtx<'a, T, O> {
                 self.out.hits.transform_range(hit_start..self.out.hits.len(), translation, scale);
                 self.out.transform_a11y_range(a11y_start..self.out.a11y_len(), translation, scale);
                 for band in self.out.hit_transforms[hit_tr_start..].iter_mut().chain(&mut self.out.a11y_transforms[a11y_tr_start..]) {
-                    band.clip = band.clip.map(|r| r.scale(scale).translate(translation[0], translation[1]));
+                    band.clip = band.clip.map(|clip| clip.transform(scale, translation));
                 }
             }
             result
@@ -896,11 +896,8 @@ impl<'a, T, O> PaintCtx<'a, T, O> {
         if origin != [0.0, 0.0] {
             self.out.hits.transform_range(hit_start..self.out.hits.len(), origin, 1.0);
             self.out.transform_a11y_range(a11y_start..self.out.a11y_len(), origin, 1.0);
-            for band in &mut self.out.hit_transforms[hit_tr_start..] {
-                band.clip = band.clip.map(|r| r.translate(origin[0], origin[1]));
-            }
-            for band in &mut self.out.a11y_transforms[a11y_tr_start..] {
-                band.clip = band.clip.map(|r| r.translate(origin[0], origin[1]));
+            for band in self.out.hit_transforms[hit_tr_start..].iter_mut().chain(&mut self.out.a11y_transforms[a11y_tr_start..]) {
+                band.clip = band.clip.map(|clip| clip.transform(1.0, origin));
             }
             for (_, decl) in &mut self.out.declared_translations[decl_tr..] {
                 decl.damage = decl.damage.translate(origin[0], origin[1]);
@@ -921,12 +918,7 @@ impl<'a, T, O> PaintCtx<'a, T, O> {
 
     pub fn with_shaped_clip<R>(&mut self, rect: Rect, radii: Radii, shape: ShapeKind, f: impl FnOnce(&mut Self) -> R) -> R {
         let clip_id = self.push_shaped_clip(self.clip, rect, radii, shape, self.transform);
-        let hit_start = self.out.hits.len();
-        let res = self.with_clip_id_raw(Some(clip_id), f);
-        if self.scroll.is_none() {
-            self.out.record_point_transform_bands(hit_start..self.out.hits.len(), TransformId::ROOT, Some(rect));
-        }
-        res
+        self.with_clip_id(Some(clip_id), f)
     }
 
     pub fn with_live_clip<R>(&mut self, key: u64, rect: Rect, radii: Radii, f: impl FnOnce(&mut Self) -> R) -> R {
@@ -937,7 +929,7 @@ impl<'a, T, O> PaintCtx<'a, T, O> {
             hit_start..self.out.hits.len(),
             a11y_start..self.out.a11y_len(),
             TransformId::ROOT,
-            rect,
+            ClipShape { rect, radii, shape: ShapeKind::Squircle },
         );
         self.out.record_live_clip(crate::retained::DeclaredLiveClip { key, clip: clip_id, hit_bands, a11y_bands });
         res
@@ -954,7 +946,7 @@ impl<'a, T, O> PaintCtx<'a, T, O> {
         let hit_start = self.out.hits.len();
         let res = self.with_clip_id_raw(clip, f);
         if self.scroll.is_none() && let Some(cid) = clip && let Some(node) = self.out.clips.get(cid).copied() && node.transform == self.transform {
-            self.out.record_point_transform_bands(hit_start..self.out.hits.len(), TransformId::ROOT, Some(node.rect));
+            self.out.record_point_transform_bands(hit_start..self.out.hits.len(), TransformId::ROOT, Some(node.outline()));
         }
         res
     }

@@ -1,4 +1,5 @@
-use crate::display::ShapeKind;
+use crate::CornerCurve;
+use crate::display::{ShapeKind, rect_contains_shape};
 use crate::geometry::{Radii, Rect, Size};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -260,6 +261,25 @@ impl ClipOffset {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ClipShape {
+    pub rect: Rect,
+    pub radii: Radii,
+    pub shape: ShapeKind,
+}
+
+impl ClipShape {
+    pub const fn rect(rect: Rect) -> Self { Self { rect, radii: Radii::ZERO, shape: ShapeKind::Squircle } }
+
+    pub fn transform(self, scale: f32, [x, y]: [f32; 2]) -> Self {
+        Self { rect: self.rect.scale(scale).translate(x, y), radii: self.radii.scale(scale), ..self }
+    }
+
+    pub fn contains(self, point: [f32; 2], curve: CornerCurve) -> bool {
+        rect_contains_shape(self.rect, self.shape, self.radii, point, curve)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ClipNode {
     pub parent: Option<ClipId>,
     pub rect: Rect,
@@ -269,6 +289,8 @@ pub struct ClipNode {
 }
 
 impl ClipNode {
+    pub fn outline(&self) -> ClipShape { ClipShape { rect: self.rect, radii: self.radii, shape: self.shape } }
+
     const EMPTY: Self = Self {
         parent: None,
         rect: Rect::ZERO,

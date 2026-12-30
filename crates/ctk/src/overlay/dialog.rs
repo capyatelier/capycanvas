@@ -627,7 +627,7 @@ impl<K: Eq + Hash> PageStack<'_, K> {
         (ctx.transform, ctx.clip) = (scope.saved.0, scope.saved.1);
         ctx.set_entering(scope.saved.2);
         if scope.motion != PageMotion::Rest && let Some(layer) = scope.layer {
-            ctx.out.record_transform_bands(scope.hit_start..ctx.out.hits.len(), scope.a11y_start..ctx.out.a11y_len(), layer, scope.pane);
+            ctx.out.record_transform_bands(scope.hit_start..ctx.out.hits.len(), scope.a11y_start..ctx.out.a11y_len(), layer, ctk_scene::ClipShape::rect(scope.pane));
         }
         match scope.motion {
             PageMotion::Rest => if !ctx.in_motion() { ctx.record_page(self.stack, self.page.key, scope.start, scope.pane); },
