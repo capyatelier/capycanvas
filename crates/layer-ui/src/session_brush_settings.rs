@@ -1681,13 +1681,16 @@ impl<R: CanvasRenderer> UiSession<R> {
         (placed, narrow, false)
     }
 
-    pub(super) fn taper_choice(&self) -> Option<ToolOption> {
-        let items = tool_settings::TAPER_COMMANDS.into_iter().map(|command| {
+    fn command_items(&self, commands: [CommandId; 4]) -> Vec<crate::ToolSetItem> {
+        commands.into_iter().map(|command| {
             let state = self.published_command(command);
-            state.choice_item(state.label.clone())
-        }).collect();
+            crate::ToolSetItem { selected: self.command_flags(command).1, ..state.choice_item(state.label.clone()) }
+        }).collect()
+    }
+
+    pub(super) fn taper_choice(&self) -> Option<ToolOption> {
         tool_settings::section_choice(tool_settings::TAPER, MessageId::TOOL_SETTING_TAPER_TYPE, MessageId::TOOL_SETTING_GROUP_TAPER,
-            true, &self.state.tool_settings, items, &self.state.localization)
+            true, &self.state.tool_settings, self.command_items(tool_settings::TAPER_COMMANDS), &self.state.localization)
     }
 
     fn setting_reset(&self, preset: u32, id: &str) -> Result<(tool_settings::SettingEdits, Vec<crate::BrushCurveKey>), String> {
@@ -1759,13 +1762,10 @@ impl<R: CanvasRenderer> UiSession<R> {
     }
 
     pub(super) fn color_mixing_choice(&self) -> ToolOption {
-        let items = tool_settings::COLOR_MIXING_COMMANDS.into_iter().map(|command| {
-            let state = self.published_command(command);
-            state.choice_item(state.label.clone())
-        }).collect();
         ToolOption::Choice {
             id: tool_settings::COLOR_MIXING, label: self.state.localization.text(MessageId::TOOL_ACTION_GROUP_COLOR_MIXING),
-            segmented: true, labeled: true, columns: None, beside: None, before: None, heading: None, reset: None, items,
+            segmented: true, labeled: true, columns: None, beside: None, before: None, heading: None, reset: None,
+            items: self.command_items(tool_settings::COLOR_MIXING_COMMANDS),
         }
     }
 

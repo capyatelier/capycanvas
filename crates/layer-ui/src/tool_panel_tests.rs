@@ -82,6 +82,23 @@ fn tool_panel_declares_every_tool_row_in_host_order() {
 }
 
 #[test]
+fn brush_settings_mark_the_taper_type_and_color_mixing_just_chosen() {
+    for (preset, commands) in [(DefaultBrushPreset::GPen, tool_settings::TAPER_COMMANDS), (DefaultBrushPreset::MixingBrush, tool_settings::COLOR_MIXING_COMMANDS)] {
+        let mut s = open_brush_settings(preset);
+        for command in commands {
+            invoke(&mut s, command);
+            let action = UiAction::Invoke { command };
+            let view = s.state.brush_settings.as_ref().unwrap();
+            let marked: Vec<_> = view.sections.iter().flat_map(|group| &group.choices).filter_map(|choice| match &choice.option {
+                ToolOption::Choice { items, .. } if items.iter().any(|item| item.action == action) => Some(items.iter().filter(|item| item.selected).map(|item| &item.action).collect::<Vec<_>>()),
+                _ => None,
+            }).collect();
+            assert!(!marked.is_empty() && marked.iter().all(|marked| *marked == [&action]), "{command:?}: {marked:?}");
+        }
+    }
+}
+
+#[test]
 fn tool_panel_marks_edit_brush_changed_except_for_working_settings() {
     let mut s = session(Platform::Gtk);
     invoke(&mut s, CommandId::Pen);
