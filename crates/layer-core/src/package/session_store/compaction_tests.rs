@@ -269,6 +269,96 @@ fn a_visible_head_flush_error_preserves_live_bytes_and_can_be_reloaded_and_check
 }
 
 #[test]
+fn compaction_head_flush_loss_across_takeover_keeps_drawing_and_steps() {
+    use super::metadata::tests::{Memory,Unflushed};
+    let cancel=AtomicBool::new(false);
+    let open_mem=|disk:&Memory| {
+        let path=PathBuf::from(format!("mem-compact-{}",PortableId::random()));
+        SessionStore::open_transport(path,Arc::new(disk.clone()),Arc::new(()),ReadCache::process()).wait()
+    };
+    let capture_with_step=|first:u8,second:u8| {
+        let mut document=Document::new(PortableId::random(),256,256,DocumentNames {paint:"Ink".into(),paper:"Paper".into()});
+        let target=document.working.target.unwrap();
+        let make=|m:u8| {
+            let tile=RasterTile::backed(TileBlob::encode(RasterPlane::Color.descriptor(Default::default()),&vec![m;256*256*4]).unwrap());
+            RasterRevision::backed(RasterData {tiles:[(TileKey {plane:RasterPlane::Color,coordinate:[0;2]},tile)].into(),..Default::default()})
+        };
+        *document.target_raster_mut(target).unwrap()=make(first);
+        let mut editor=Editor::new(document);
+        editor.perform(crate::Edit::SetRaster {target,revision:make(second)}).unwrap();
+        editor.capture_session(editor.capture(1,Default::default()).unwrap()).unwrap()
+    };
+
+    let disk=Memory::default();
+    let mut store=open_mem(&disk).unwrap();
+    let previous=capture_with_step(140,151);checkpoint(&mut store,&previous,151);
+    let saved=capture_with_step(155,163);checkpoint(&mut store,&saved,163);
+    let old_head=store.head.clone().unwrap();
+    let (pack_id,extent)=store.append.unwrap();
+    {
+        let mut d=disk.0.lock().unwrap();
+        let member=d.files.get_mut(&format!("packs/{pack_id}.bin")).unwrap();
+        let new_len=(extent+DEAD_BYTES+extent+1) as usize;
+        member.visible.resize(new_len,0);
+        member.durable=Some(member.visible.clone());
+    }
+    store.pack(pack_id,extent).wait().unwrap();
+    store.append=None;
+
+    disk.0.lock().unwrap().fail_next_head_flush=true;
+    let error=loop {match step(&mut store) {
+        Ok(CompactionStep::Copied(bytes))=>assert!(bytes<=CHUNK_BYTES),
+        Err(error)=>break error,
+        other=>panic!("expected compaction head flush failure, got {other:?}"),
+    }};
+    assert_eq!(error,"The flush failed");
+    assert_eq!(store.sequence,2,"failed compaction head flush keeps sequence on safe slot");
+    drop(store);
+
+    let copy_ok=disk.copy();
+    let store_b=open_mem(&copy_ok).unwrap();
+    drop(store_b);
+    copy_ok.restart(Unflushed::Lost);
+    let mut store_c=open_mem(&copy_ok).unwrap();
+    let mut restored=store_c.load(ProjectLimits::default(),&cancel).wait().unwrap().unwrap();
+    assert_eq!(restored.metadata.value["marker"],163,"takeover flushed compacted head before collecting old pack");
+    assert!(restored.editor.undo().unwrap());
+    drop((restored,store_c));
+
+    let copy_fail=disk.copy();
+    let files_before=copy_fail.0.lock().unwrap().files.keys().cloned().collect::<BTreeSet<_>>();
+    copy_fail.0.lock().unwrap().fail_next_head_flush=true;
+    let mut store_b=open_mem(&copy_fail).expect("failed takeover flush still opens compacted store");
+    assert_eq!(store_b.sequence,2,"failed takeover flush keeps sequence on previous slot");
+    store_b.collect_garbage().wait().unwrap();
+    assert_eq!(copy_fail.0.lock().unwrap().files.keys().cloned().collect::<BTreeSet<_>>(),files_before,"failed takeover flush collects nothing");
+    let mut restored=store_b.load(ProjectLimits::default(),&cancel).wait().unwrap().unwrap();
+    assert_eq!(restored.metadata.value["marker"],163);
+    assert!(restored.editor.undo().unwrap());
+    drop(restored);
+
+    let copy_fail_lost=copy_fail.copy();
+    let next=capture_with_step(160,167);checkpoint(&mut store_b,&next,167);
+    for generation in std::iter::once(&old_head.current).chain(old_head.previous.as_ref()) {
+        assert!(!copy_fail.0.lock().unwrap().files.contains_key(&format!("generations/{}.json",generation.id)),"next checkpoint cleans up old generations");
+    }
+    drop(store_b);
+    copy_fail.restart(Unflushed::Lost);
+    let mut store_c=open_mem(&copy_fail).unwrap();
+    let mut restored=store_c.load(ProjectLimits::default(),&cancel).wait().unwrap().unwrap();
+    assert_eq!(restored.metadata.value["marker"],167);
+    assert!(restored.editor.undo().unwrap());
+    drop((restored,store_c));
+
+    copy_fail_lost.restart(Unflushed::Lost);
+    let mut store_c=open_mem(&copy_fail_lost).unwrap();
+    let mut restored=store_c.load(ProjectLimits::default(),&cancel).wait().unwrap().unwrap();
+    assert_eq!(restored.metadata.value["marker"],163,"losing unflushed compacted slot falls back to intact safe head");
+    assert!(restored.editor.undo().unwrap());
+    drop((restored,store_c));
+}
+
+#[test]
 fn retirement_releases_failed_publication_roots_and_pending_copy_state() {
     let operation=head_flush_operation();
     for failed_publication in [false,true] {

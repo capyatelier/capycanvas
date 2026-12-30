@@ -52,6 +52,9 @@ pub(super) async fn read_or_legacy(io:&dyn FileTransport)->Result<(Option<Head>,
         (None,None,_)=>Ok((None,0)),
     }
 }
+pub(super) async fn flush(io:&dyn FileTransport,sequence:u64)->Result<(),String> {
+    io.open(NAMES[(sequence%2) as usize],FileAccess::Write).await?.flush().await
+}
 pub(super) async fn unfinished(io:&dyn FileTransport)->Result<bool,String> {
     let alone=!super::io::marker(io,NAMES[1]).await?;
     Ok(alone && super::io::read_optional(io,NAMES[0],SLOT_BYTES as u64).await?.is_some_and(|bytes|decode(&bytes,0).is_err()))

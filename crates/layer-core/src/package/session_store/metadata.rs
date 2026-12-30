@@ -54,7 +54,7 @@ impl MetadataStore {
 }
 
 #[cfg(all(test,not(target_arch="wasm32")))]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use crate::{package::{storage_budget::{StorageBudget,StorageFacts},store_io::{DirectoryEntry,FileFuture,Removal,StoreFile}},tile_io::{RangeReader,ReadCompletion}};
     #[test]
@@ -96,15 +96,15 @@ mod tests {
         std::fs::remove_dir_all(root).unwrap();
     }
     #[derive(Clone,Copy,Debug,PartialEq)]
-    enum Fault {Fail,Half,Cut}
+    pub(in super::super) enum Fault {Fail,Half,Cut}
     #[derive(Clone,Copy,Debug)]
-    enum Unflushed {Lost,Torn,Kept}
+    pub(in super::super) enum Unflushed {Lost,Torn,Kept}
     #[derive(Clone,Default)]
-    struct Member {visible:Vec<u8>,durable:Option<Vec<u8>>,dirty:bool}
+    pub(in super::super) struct Member {pub(in super::super) visible:Vec<u8>,pub(in super::super) durable:Option<Vec<u8>>,pub(in super::super) dirty:bool}
     #[derive(Clone,Default)]
-    struct Disk {files:BTreeMap<String,Member>,writes:usize,faults:Vec<(usize,Fault)>,off:bool,unreadable:Option<&'static str>}
+    pub(in super::super) struct Disk {pub(in super::super) files:BTreeMap<String,Member>,pub(in super::super) writes:usize,pub(in super::super) flushes:usize,pub(in super::super) head_flushes:usize,pub(in super::super) faults:Vec<(usize,Fault)>,pub(in super::super) off:bool,pub(in super::super) unreadable:Option<&'static str>,pub(in super::super) fail_next_head_flush:bool,pub(in super::super) fail_next_head_write:Option<Fault>}
     #[derive(Clone,Default)]
-    struct Memory(Arc<Mutex<Disk>>);
+    pub(in super::super) struct Memory(pub(in super::super) Arc<Mutex<Disk>>);
     struct MemoryFile {disk:Memory,name:String}
     fn half(length:usize)->usize {(length/2).min(100)}
     impl Disk {
@@ -115,7 +115,7 @@ mod tests {
         }
     }
     impl Memory {
-        fn copy(&self)->Self {Self(Arc::new(Mutex::new(self.0.lock().unwrap().clone())))}
+        pub(in super::super) fn copy(&self)->Self {Self(Arc::new(Mutex::new(self.0.lock().unwrap().clone())))}
         fn store(&self)->MetadataStore {MetadataStore::new(Arc::new(self.clone()),1024)}
         fn read(&self)->Result<Option<Vec<u8>>,String> {pollster::block_on(self.store().read())}
         fn damage(&self,name:&str,change:impl FnOnce(Vec<u8>)->Option<Vec<u8>>) {
@@ -125,7 +125,7 @@ mod tests {
         fn assert_either_head_reads(&self,names:&[u8]) {
             for lost in ["head.0","head.1"] {let disk=self.copy();disk.damage(lost,|_|None);assert_eq!(disk.read(),Ok(Some(names.to_vec())),"without {lost}");}
         }
-        fn restart(&self,unflushed:Unflushed) {
+        pub(in super::super) fn restart(&self,unflushed:Unflushed) {
             let mut disk=self.0.lock().unwrap();
             for member in disk.files.values_mut().filter(|member|member.durable.as_ref()!=Some(&member.visible)) {
                 match unflushed {
@@ -135,10 +135,19 @@ mod tests {
             }
             disk.files.retain(|_,member|member.durable.is_some());
             for member in disk.files.values_mut() {member.visible=member.durable.clone().unwrap();member.dirty=false;}
-            disk.faults.clear();disk.off=false;
+            disk.faults.clear();disk.off=false;disk.fail_next_head_flush=false;disk.fail_next_head_write=None;
         }
     }
-    impl RangeReader for MemoryFile {fn read(&self,_:u64,_:usize,_:Option<u32>,_:ReadCompletion) {unreachable!()}}
+    impl RangeReader for MemoryFile {
+        fn read(&self,offset:u64,length:usize,crc:Option<u32>,completion:ReadCompletion) {
+            let disk=self.disk.0.lock().unwrap();
+            let result=disk.files.get(&self.name)
+                .and_then(|member|member.visible.get(offset as usize..offset as usize+length))
+                .ok_or_else(||"Incomplete read".to_string())
+                .and_then(|bytes|{crate::tile_io::verify_crc(bytes,crc)?;Ok(Arc::<[u8]>::from(bytes))});
+            drop(disk);completion.complete(result);
+        }
+    }
     impl StoreFile for MemoryFile {
         fn len(&self)->FileFuture<'_,u64> {Box::pin(async {Ok(self.disk.0.lock().unwrap().files[&self.name].visible.len() as u64)})}
         fn read_at(&self,offset:u64,length:usize)->FileFuture<'_,Arc<[u8]>> {Box::pin(async move {
@@ -146,7 +155,8 @@ mod tests {
             disk.files[&self.name].visible.get(offset as usize..offset as usize+length).map(Arc::from).ok_or_else(||"Incomplete read".into())
         })}
         fn write_at<'a>(&'a self,offset:u64,bytes:&'a [u8])->FileFuture<'a,()> {Box::pin(async move {
-            let mut disk=self.disk.0.lock().unwrap();let fault=disk.fault()?;
+            let mut disk=self.disk.0.lock().unwrap();
+            let fault=if self.name.starts_with("head.") && let Some(fault)=disk.fail_next_head_write.take() {Some(fault)}else {disk.fault()?};
             let bytes=match fault {None=>bytes,Some(Fault::Fail)=>&[],Some(_)=>&bytes[..half(bytes.len())]};
             let member=disk.files.get_mut(&self.name).unwrap();let end=offset as usize+bytes.len();
             if member.visible.len()<end {member.visible.resize(end,0);}
@@ -154,8 +164,13 @@ mod tests {
             fault.map_or(Ok(()),|_|Err("The write failed".into()))
         })}
         fn flush(&self)->FileFuture<'_,()> {Box::pin(async {
-            let mut disk=self.disk.0.lock().unwrap();let fault=disk.fault()?;let member=disk.files.get_mut(&self.name).unwrap();
-            if std::mem::take(&mut member.dirty) && fault.is_none() {member.durable=Some(member.visible.clone());}
+            let mut disk=self.disk.0.lock().unwrap();
+            let is_head=self.name.starts_with("head.");
+            disk.flushes+=1;
+            if is_head {disk.head_flushes+=1;}
+            let fault=if is_head && std::mem::take(&mut disk.fail_next_head_flush) {Some(Fault::Fail)}else {disk.fault()?};
+            let member=disk.files.get_mut(&self.name).unwrap();
+            if fault.is_none() && std::mem::take(&mut member.dirty) {member.durable=Some(member.visible.clone());}
             fault.map_or(Ok(()),|_|Err("The flush failed".into()))
         })}
     }

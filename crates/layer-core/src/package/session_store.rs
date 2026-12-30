@@ -303,6 +303,7 @@ pub struct SessionStore {
     compaction:Option<compaction::Copy>,
     compaction_refusal:Option<super::storage_budget::StorageRefusal>,
     compaction_fallback:Option<Head>,
+    unflushed:bool,
     storage_scope:Option<String>,
     retirement:Option<RetirementGuard>,
 }
@@ -341,7 +342,7 @@ fn claim_store_with(path:&Path,claim:impl FnOnce()->Result<Option<TransportClaim
 impl SessionStore {
     fn for_retirement(path:PathBuf,owner:Arc<StoreOwner>,writer:Arc<()>)->Self {
         Self {path,_owner:owner,_writer:writer,head:None,sequence:0,loaded:None,index:BTreeMap::new(),by_owner:BTreeMap::new(),append:None,
-            programs:BTreeMap::new(),reads:ReadCache::process(),generation_roots:BTreeMap::new(),published_capture:None,compaction:None,compaction_refusal:None,compaction_fallback:None,storage_scope:None,retirement:None}
+            programs:BTreeMap::new(),reads:ReadCache::process(),generation_roots:BTreeMap::new(),published_capture:None,compaction:None,compaction_refusal:None,compaction_fallback:None,unflushed:false,storage_scope:None,retirement:None}
     }
     pub async fn retirement_transport(path:PathBuf,transport:Arc<dyn super::store_io::FileTransport>,lease:Arc<dyn Send+Sync>)->Result<Option<Self>,String> {
         let (owner,writer)=claim_store_with(&path,||Ok(Some((transport,lease))))?.ok_or("Recovery drawing is already open")?;
@@ -368,9 +369,11 @@ impl SessionStore {
     }
     async fn initialize(path:PathBuf,owner:Arc<StoreOwner>,writer:Arc<()>,reads:ReadCache)->Result<Self,String> {
         if io::marker(&*owner.io,".retired").await? {return Err("This drawing's session copy was retired".into());}
-        let (head,sequence)=head::read_or_legacy(&*owner.io).await?;
+        let (head,mut sequence)=head::read_or_legacy(&*owner.io).await?;
+        let unflushed=sequence>0 && head::flush(&*owner.io,sequence).await.is_err();
+        if unflushed {sequence-=1;}
         let mut store=Self {path,_owner:owner,_writer:writer,head,sequence,loaded:None,
-            index:BTreeMap::new(),by_owner:BTreeMap::new(),append:None,programs:BTreeMap::new(),reads,generation_roots:BTreeMap::new(),published_capture:None,compaction:None,compaction_refusal:None,compaction_fallback:None,storage_scope:None,retirement:None};
+            index:BTreeMap::new(),by_owner:BTreeMap::new(),append:None,programs:BTreeMap::new(),reads,generation_roots:BTreeMap::new(),published_capture:None,compaction:None,compaction_refusal:None,compaction_fallback:None,unflushed,storage_scope:None,retirement:None};
         if let Ok(facts)=store._owner.io.storage_facts().await {
             store.storage_scope=Some(facts.scope.clone());super::storage_budget::StorageBudget::process().publish(facts);
         }
@@ -382,10 +385,12 @@ impl SessionStore {
                 }
             }
         }
-        match store.resource_roots().await {
-            Ok(roots)=>store.collect_roots(roots).await?,
-            Err(_)=>{
-                for directory in ["","generations","resources","packs"] {io::clean(&*store._owner.io,directory,&BTreeSet::new(),".unused").await?;}
+        if !store.unflushed {
+            match store.resource_roots().await {
+                Ok(roots)=>store.collect_roots(roots).await?,
+                Err(_)=>{
+                    for directory in ["","generations","resources","packs"] {io::clean(&*store._owner.io,directory,&BTreeSet::new(),".unused").await?;}
+                }
             }
         }
         Ok(store)
@@ -457,18 +462,21 @@ impl SessionStore {
         let reference=Generation::new(generation,&metadata);
         let head=Head {current:reference.clone(),previous:self.loaded.clone().or_else(||self.head.as_ref().map(|head|head.current.clone()))};
         check_cancelled(cancelled)?;
+        self.unflushed=true;
         let published=head::publish(&*self._owner.io,self.sequence,&head).await;
         reservation.written(head::SLOT_BYTES as u64)?;
-        let sequence=match &published {
-            Ok(sequence)=>*sequence,
+        match &published {
+            Ok(sequence)=>self.sequence = *sequence,
             Err(error)=>match head::read(&*self._owner.io).await {
-                Ok(Some(current)) if current.sequence>self.sequence && current.head==head=>current.sequence,
+                Ok(Some(current)) if current.sequence>self.sequence && current.head==head=>{
+                    if self.compaction_fallback.is_none() {self.compaction_fallback=self.head.clone();}
+                }
                 _=>return Err(error.clone()),
             },
-        };
+        }
         self.generation_roots.insert(generation,(reference.clone(),roots));
-        self.head=Some(head);self.sequence=sequence;
-        if published.is_ok() {self.loaded=Some(reference);self.compaction_fallback=None;}
+        self.head=Some(head);
+        if published.is_ok() {self.loaded=Some(reference);self.compaction_fallback=None;self.unflushed=false;}
         self.programs.insert(generation,programs.clone());
         let previous=self.head.as_ref().and_then(|head|head.previous.as_ref()).map(|previous|previous.id);
         self.programs.retain(|id,_|*id==generation || Some(*id)==previous);
@@ -803,7 +811,7 @@ impl SessionStore {
         self.validate_layout().await?;
         if !io::marker(&*self._owner.io,".retired").await? {io::create(&*self._owner.io,".retired",b"",&AtomicBool::new(false)).await?;}
         for name in [".retiring","head.0","head.1","head.json"] {super::storage_budget::remove(&*self._owner.io,name).await?;}
-        self.head=None;self.loaded=None;self.programs.clear();self.compaction=None;self.compaction_fallback=None;self.compaction_refusal=None;self.collect_garbage().await
+        self.head=None;self.loaded=None;self.programs.clear();self.compaction=None;self.compaction_fallback=None;self.compaction_refusal=None;self.unflushed=false;self.collect_garbage().await
     }
     pub async fn prepare_retirement(&mut self)->Result<(),String> {
         let _admitted=self.admit_retirement()?;
@@ -817,6 +825,7 @@ impl SessionStore {
     pub async fn collect_garbage(&mut self) -> Result<(), String> {
         self.validate_layout().await?;
         self.refresh_head().await?;
+        if self.unflushed {return Ok(());}
         let roots=self.resource_roots().await?;self.collect_roots(roots).await
     }
     async fn resource_roots(&mut self)->Result<StoreRoots,String> {
@@ -872,7 +881,9 @@ impl SessionStore {
     }
     async fn refresh_head(&mut self)->Result<(),String> {
         let (head,sequence)=head::read_or_legacy(&*self._owner.io).await?;
-        if head!=self.head {self.loaded=None;self.head=head;}self.sequence=sequence;Ok(())
+        if head!=self.head {self.loaded=None;self.head=head;}
+        if !self.unflushed {self.sequence=sequence;}
+        Ok(())
     }
 }
 

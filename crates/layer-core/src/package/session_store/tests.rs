@@ -1940,3 +1940,113 @@
             assert!(SessionStore::open(&dir_110.0).wait().is_err(),"1.1.0 {label} broken head.1 stays an error");
         }
     }
+
+    #[cfg(not(target_arch="wasm32"))]
+    #[test]
+    fn takeover_flushes_chosen_head_before_collection_and_failed_flush_keeps_safe_slot() {
+        use super::metadata::tests::{Fault as MemFault,Memory,Unflushed};
+        let cancel=AtomicBool::new(false);
+        let open_mem=|disk:&Memory| {
+            let path=PathBuf::from(format!("mem-store-{}",PortableId::random()));
+            SessionStore::open_transport(path,Arc::new(disk.clone()),Arc::new(()),ReadCache::process()).wait()
+        };
+        let capture_steps=|first:u32,second:u32| {
+            let mut document=Document::new(PortableId::random(),256,256,DocumentNames {paint:"ink".into(),paper:"paper".into()});
+            let target=document.working.target.unwrap();
+            *document.target_raster_mut(target).unwrap()=tile_revision(first);
+            let mut editor=Editor::new(document);
+            editor.perform(crate::Edit::SetRaster {target,revision:tile_revision(second)}).unwrap();
+            let cap=editor.capture_session(editor.capture(1,Default::default()).unwrap()).unwrap();
+            captured(&cap,json!({"marker":second}))
+        };
+
+        let disk=Memory::default();
+        let mut store=open_mem(&disk).unwrap();
+        assert_eq!(disk.0.lock().unwrap().flushes,0,"opening empty store flushes nothing");
+        let g1=checkpoint(&mut store,&capture_steps(1,11),&cancel).unwrap();
+        let flushes_after_1=disk.0.lock().unwrap().head_flushes;
+        assert_eq!(flushes_after_1,1,"one head flush per checkpoint");
+        let _g2=checkpoint(&mut store,&capture_steps(2,22),&cancel).unwrap();
+        assert_eq!(disk.0.lock().unwrap().head_flushes,2,"no extra head flush on second checkpoint");
+
+        disk.0.lock().unwrap().fail_next_head_flush=true;
+        assert!(checkpoint(&mut store,&capture_steps(3,33),&cancel).is_err());
+        assert_eq!(store.sequence,2,"failed flush must not advance sequence");
+        drop(store);
+
+        let copy_ok=disk.copy();
+        let head_flushes_before=copy_ok.0.lock().unwrap().head_flushes;
+        let mut store_b=open_mem(&copy_ok).unwrap();
+        assert_eq!(copy_ok.0.lock().unwrap().head_flushes,head_flushes_before+1,"takeover adds one head flush");
+        let flushes_before_cp=copy_ok.0.lock().unwrap().head_flushes;
+        checkpoint(&mut store_b,&capture_steps(4,44),&cancel).unwrap();
+        assert_eq!(copy_ok.0.lock().unwrap().head_flushes,flushes_before_cp+1,"checkpoint after takeover adds no extra head flush");
+        drop(store_b);
+        copy_ok.restart(Unflushed::Lost);
+        let mut store_c=open_mem(&copy_ok).unwrap();
+        let mut loaded=store_c.load(ProjectLimits::default(),&cancel).wait().unwrap().unwrap();
+        assert_eq!(loaded.metadata.value["marker"],44);
+        assert!(loaded.editor.undo().unwrap());
+        drop((loaded,store_c));
+
+        let copy_takeover_only=disk.copy();
+        let store_b=open_mem(&copy_takeover_only).unwrap();
+        drop(store_b);
+        copy_takeover_only.restart(Unflushed::Lost);
+        let mut store_c=open_mem(&copy_takeover_only).unwrap();
+        let mut loaded=store_c.load(ProjectLimits::default(),&cancel).wait().unwrap().unwrap();
+        assert_eq!(loaded.metadata.value["marker"],33,"takeover flush made seq 3 durable before collecting g1");
+        assert!(loaded.editor.undo().unwrap());
+        drop((loaded,store_c));
+
+        let copy_fail=disk.copy();
+        let files_before=copy_fail.0.lock().unwrap().files.keys().cloned().collect::<BTreeSet<_>>();
+        copy_fail.0.lock().unwrap().fail_next_head_flush=true;
+        let mut store_b=open_mem(&copy_fail).expect("failed takeover flush still opens the drawing");
+        assert_eq!(store_b.sequence,2,"failed takeover flush keeps sequence on previous slot");
+        assert_eq!(copy_fail.0.lock().unwrap().files.keys().cloned().collect::<BTreeSet<_>>(),files_before,"failed takeover flush collects nothing");
+        store_b.collect_garbage().wait().unwrap();
+        assert_eq!(copy_fail.0.lock().unwrap().files.keys().cloned().collect::<BTreeSet<_>>(),files_before,"collect_garbage after failed takeover flush collects nothing");
+        let mut loaded=store_b.load(ProjectLimits::default(),&cancel).wait().unwrap().unwrap();
+        assert_eq!(loaded.metadata.value["marker"],33,"failed takeover flush still loads the drawing");
+        assert!(loaded.editor.undo().unwrap());
+        drop(loaded);
+
+        let copy_fail_lost=copy_fail.copy();
+        let safe_head0=copy_fail.0.lock().unwrap().files["head.0"].visible.clone();
+        checkpoint(&mut store_b,&capture_steps(4,44),&cancel).unwrap();
+        assert_eq!(copy_fail.0.lock().unwrap().files["head.0"].visible,safe_head0,"next checkpoint rewrites unflushed head.1 without touching safe head.0");
+        assert!(!copy_fail.0.lock().unwrap().files.contains_key(&format!("generations/{g1}.json")),"next checkpoint after failed takeover flush cleans up");
+        drop(store_b);
+        copy_fail.restart(Unflushed::Lost);
+        let mut store_c=open_mem(&copy_fail).unwrap();
+        let mut loaded=store_c.load(ProjectLimits::default(),&cancel).wait().unwrap().unwrap();
+        assert_eq!(loaded.metadata.value["marker"],44);
+        assert!(loaded.editor.undo().unwrap());
+        drop((loaded,store_c));
+
+        copy_fail_lost.restart(Unflushed::Lost);
+        let mut store_c=open_mem(&copy_fail_lost).unwrap();
+        let mut loaded=store_c.load(ProjectLimits::default(),&cancel).wait().unwrap().unwrap();
+        assert_eq!(loaded.metadata.value["marker"],22);
+        assert!(loaded.editor.undo().unwrap());
+        drop((loaded,store_c));
+
+        let disk2=Memory::default();
+        let mut store=open_mem(&disk2).unwrap();
+        let _=checkpoint(&mut store,&capture_steps(1,11),&cancel).unwrap();
+        let _=checkpoint(&mut store,&capture_steps(2,22),&cancel).unwrap();
+        let safe_slot=disk2.0.lock().unwrap().files["head.0"].visible.clone();
+        disk2.0.lock().unwrap().fail_next_head_flush=true;
+        assert!(checkpoint(&mut store,&capture_steps(3,33),&cancel).is_err());
+        assert_eq!(store.sequence,2);
+        disk2.0.lock().unwrap().fail_next_head_write=Some(MemFault::Half);
+        assert!(checkpoint(&mut store,&capture_steps(4,44),&cancel).is_err());
+        assert_eq!(disk2.0.lock().unwrap().files["head.0"].visible,safe_slot,"next head after failed flush reuses unflushed head.1 and never touches safe head.0");
+        drop(store);
+        disk2.restart(Unflushed::Torn);
+        let mut recovered=open_mem(&disk2).unwrap();
+        let mut loaded=recovered.load(ProjectLimits::default(),&cancel).wait().unwrap().unwrap();
+        assert_eq!(loaded.metadata.value["marker"],22,"safe head.0 survives torn retry of head.1");
+        assert!(loaded.editor.undo().unwrap());
+    }
