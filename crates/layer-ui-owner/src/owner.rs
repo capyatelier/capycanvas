@@ -23842,8 +23842,8 @@ mod tests {
 
     #[test]
     fn keep_canvas_upright_owner_withheld_turn_toggle_between_turns_and_refused_geometry() {
-        let portrait = [411u32, 674];
-        let landscape = [786u32, 275];
+        let portrait = [820u32, 1106];
+        let landscape = [1180u32, 746];
         let cfg = |epoch, rot, size: SurfaceSize, configured| OwnerMsg::CanvasGeometry {
             layout: Arc::new(ctk_runtime::state::ShellLayout {
                 geometry_epoch: epoch,

@@ -243,7 +243,7 @@ mod phone_restore_tests {
             assert!(!restored.starting_layout_available(&starting, phone), "phone={phone}: nothing left to restore");
         }
 
-        let mut s = phone_session_for(Platform::Android, WorkspacePreset::Illustrator, [390, 844]);
+        let mut s = phone_session_for(Platform::Android, WorkspacePreset::Illustrator, [1000, 1400]);
         assert!(s.command(CommandId::KeepCanvasUpright).selected);
         let cam_before = s.state.camera.clone();
         invoke(&mut s, CommandId::KeepCanvasUpright);

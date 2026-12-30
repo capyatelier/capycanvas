@@ -296,7 +296,8 @@ in the editor, and `ctk-web` maps History API `popstate` to shared Back on
 every web layout when Back is navigable (never pushing in the gallery root).
 Screen rotation on Android, iOS, Windows tablets and browsers reports
 `DisplayRotation` with the new size in `SurfaceConfigure`.
-`set_viewport_rotated` decides once from `keep_canvas_upright`: off turns the
+`set_viewport_rotated` decides once from `keep_canvas_upright`, which the phone
+layout ignores and treats as off: off turns the
 camera against the device (`Camera::resize_rotated`, unaffected by canvas
 rotation lock); on keeps its angle to the controls and refits a drawing that
 was fitted (plain window resizes keep `Camera::resize`).

@@ -3406,6 +3406,10 @@ impl<R: CanvasRenderer> UiSession<R> {
         [phone || !self.state.workspace.layout.header.entries().any(|e| matches!(e.item, HeaderItem::DocumentTitle)),
             phone || !self.state.workspace.layout.header.entries().any(|e| matches!(e.item, HeaderItem::Workspaces))]
     }
+    pub(crate) fn command_available(&self, id: CommandId) -> bool {
+        self.state.command_available(id)
+            && (id != CommandId::KeepCanvasUpright || !self.state.phone.is_phone(self.workspace_viewport()))
+    }
     fn command_flags(&self, id: CommandId) -> (bool, bool) {
         self.command_flags_with(id, self.layer_interaction.tool, None)
     }
@@ -3424,7 +3428,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         if self.rendering_suspended && !Self::command_without_renderer(id) {
             return (false, false);
         }
-        if !self.state.command_available(id) || self.state.document_file.close_ready {
+        if !self.command_available(id) || self.state.document_file.close_ready {
             return (false, false);
         }
         let document = self.engine.document();
@@ -7102,7 +7106,6 @@ impl<R: CanvasRenderer> UiSession<R> {
         }
         let turns = delta_quarter_turns % 4;
         let rotated = turns != 0;
-        let view_turns = if self.state.workspace.layout.keep_canvas_upright() { 0 } else { turns };
         if self.logical_viewport == Some(logical)
             && self.state.camera.viewport == physical
             && !self.initial_fit
@@ -7112,7 +7115,9 @@ impl<R: CanvasRenderer> UiSession<R> {
         }
         let before = self.phone_layout().map(|p| p.landscape);
         let after = self.state.phone_presentation(logical).map(|p| p.landscape);
-        let phone_transition = before != after || (rotated && (before.is_some() || after.is_some()));
+        let phone = before.is_some() || after.is_some();
+        let phone_transition = before != after || (rotated && phone);
+        let view_turns = if !phone && self.state.workspace.layout.keep_canvas_upright() { 0 } else { turns };
         let old_scale = self.surface_scale();
         let new_scale = physical[0] as f32 / logical[0];
         let swap = view_turns % 2 == 1;
@@ -10260,7 +10265,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                 };
                 let enabled = if steady {
                     previous.enabled
-                        && self.state.command_available(id)
+                        && self.command_available(id)
                         && !self.state.document_file.close_ready
                 } else {
                     enabled

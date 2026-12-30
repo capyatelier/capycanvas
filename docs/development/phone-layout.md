@@ -466,7 +466,8 @@ Screen rotation compensation applies on every device that reports display
 orientation: Android, iOS, Windows tablets and browsers via
 `screen.orientation.angle`.
 
-- **Artwork stays locked to the glass.** Shells send `DisplayRotation` together
+- **Artwork stays locked to the glass** on phones in every workspace; larger
+  layouts follow the workspace's `keep_canvas_upright`. Shells send `DisplayRotation` together
   with the new viewport size in one `SurfaceConfigure`. Shared Rust
   (`Camera::resize_rotated`) turns the camera by −Δ quarter-turns about the
   screen center while keeping zoom, the document point under screen center and

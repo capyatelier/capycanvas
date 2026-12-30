@@ -303,7 +303,9 @@ phone layout is active. On desktop it restores the desktop arrangement
 (including `keep_canvas_upright`) and keeps `phone_grid`. Both scopes preserve
 the other arrangement and support Undo and Redo. Sketch defaults
 `keep_canvas_upright` off (the drawing stays fixed to the screen on device
-turns); Paint and Photo default it on.
+turns); Paint and Photo default it on. In the phone layout the drawing always
+stays fixed to the screen, whatever the workspace says, and the command is left
+out of the menus and search.
 
 | Term | Meaning |
 | --- | --- |

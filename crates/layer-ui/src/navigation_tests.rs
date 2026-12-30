@@ -1884,9 +1884,7 @@ mod navigation_controls {
             (d.cos() - 1.0).abs() < 1e-4 && d.sin().abs() < 1e-4
         };
         let doc_size = [1200u32, 800];
-        let portrait = [400u32, 800];
-        let landscape = [800u32, 400];
-        let make = |keep_upright: bool| {
+        let make = |portrait: [u32; 2], keep_upright: bool| {
             let mut s = UiSession::new(
                 Recorder::default(),
                 Document::new(
@@ -1900,18 +1898,24 @@ mod navigation_controls {
             )
             .unwrap();
             s = launched(s);
-            let _ = s.set_device_class(crate::DeviceClass::Phone);
-            s.set_viewport([portrait[0] as f32, portrait[1] as f32], portrait).unwrap();
+            let logical = portrait.map(|side| side as f32);
+            let phone = crate::phone_window(logical);
+            let _ = s.set_device_class(if phone { crate::DeviceClass::Phone } else { crate::DeviceClass::Tablet });
+            s.set_viewport(logical, portrait).unwrap();
+            assert_eq!(s.phone_layout().is_some(), phone);
             s.mutate_session(|m| m.workspace.layout.keep_canvas_upright = Some(keep_upright)).unwrap();
             s
         };
 
-        for keep_upright in [false, true] {
+        let (phone, tablet) = ([400u32, 800], [800u32, 1600]);
+        for (portrait, switched_on) in [(phone, false), (phone, true), (tablet, false), (tablet, true)] {
+            let landscape = [portrait[1], portrait[0]];
+            let keep_upright = switched_on && portrait == tablet;
             for turns in [1u32, 2, 3] {
                 let back = (4 - turns) % 4;
                 let turned_vp = if turns % 2 == 1 { landscape } else { portrait };
                 for case in ["fitted", "zoomed_moved", "turned_30", "flipped_fitted", "flipped_moved", "both_locks_fitted", "both_locks_moved"] {
-                    let mut s = make(keep_upright);
+                    let mut s = make(portrait, switched_on);
                     let expect_refit = matches!(case, "fitted" | "flipped_fitted" | "both_locks_fitted");
                     match case {
                         "fitted" => {}
@@ -1995,19 +1999,19 @@ mod navigation_controls {
                 100,
                 layer_core::DocumentNames { paint: "Current ink".into(), paper: "Paper".into() },
             ),
-            portrait,
+            tablet,
             Platform::Android,
         )
         .unwrap();
         far = launched(far);
-        let _ = far.set_device_class(crate::DeviceClass::Phone);
-        far.set_viewport([400., 800.], [400, 800]).unwrap();
-        far.dispatch(UiAction::Phone { action: crate::PhoneAction::Capy }).unwrap();
+        let _ = far.set_device_class(crate::DeviceClass::Tablet);
+        far.set_viewport([800., 1600.], tablet).unwrap();
+        invoke(&mut far, CommandId::ZenMode);
         far.mutate_session(|m| m.workspace.layout.keep_canvas_upright = Some(true)).unwrap();
         far.dispatch(UiAction::SetZoom { zoom: 1.0 }).unwrap();
         let before = layer_core::Affine64(far.state.camera.document_to_surface().map(f64::from)).map([50., 50.]);
-        far.gesture([before[0] as f32, before[1] as f32], [200., 700.], 1., 0.).unwrap();
-        far.set_viewport_rotated([800., 400.], [800, 400], 1).unwrap();
+        far.gesture([before[0] as f32, before[1] as f32], [400., 1400.], 1., 0.).unwrap();
+        far.set_viewport_rotated([1600., 800.], [1600, 800], 1).unwrap();
         assert!(angle_close(far.state.camera.rotation, 0.0), "keep_canvas_upright keeps angle on far off-centre turn");
         assert!((far.state.camera.zoom - 1.0).abs() < 1e-5);
         assert_canvas_shown(&far, "far off-centre canvas stays in view with keep_canvas_upright");
@@ -2052,45 +2056,56 @@ mod navigation_controls {
                 && (asym.state.camera.translation[1] - cam_asym0.translation[1]).abs() < 0.05,
         );
 
-        let mut toggle = make(false);
-        toggle.set_viewport_rotated([800., 400.], [800, 400], 1).unwrap();
+        let mut toggle = make(tablet, false);
+        toggle.set_viewport_rotated([1600., 800.], [1600, 800], 1).unwrap();
         let sideways = toggle.state.camera.clone();
         invoke(&mut toggle, CommandId::KeepCanvasUpright);
         assert_eq!(toggle.state.camera, sideways, "toggling KeepCanvasUpright changes nothing on screen");
-        toggle.set_viewport_rotated([400., 800.], [400, 800], 3).unwrap();
+        toggle.set_viewport_rotated([800., 1600.], tablet, 3).unwrap();
         assert!(angle_close(toggle.state.camera.rotation, sideways.rotation), "next turn follows new KeepCanvasUpright value");
     }
 
     #[test]
     fn half_turn_with_keep_canvas_upright_cancels_sheet_and_late_trackpad_pinch() {
-        let mut s = session(Platform::Android);
-        let _ = s.set_device_class(crate::DeviceClass::Phone);
-        s.set_viewport([390., 844.], [390, 844]).unwrap();
-        s.mutate_session(|m| m.workspace.layout.keep_canvas_upright = Some(true)).unwrap();
-        s.dispatch(UiAction::SetZoom { zoom: 1.5 }).unwrap();
+        for (size, device, view_turn) in [
+            ([390u32, 844], crate::DeviceClass::Phone, std::f32::consts::PI),
+            ([800, 1200], crate::DeviceClass::Tablet, 0.),
+        ] {
+            let logical = size.map(|side| side as f32);
+            let mut s = session(Platform::Android);
+            let _ = s.set_device_class(device);
+            s.set_viewport(logical, size).unwrap();
+            s.mutate_session(|m| m.workspace.layout.keep_canvas_upright = Some(true)).unwrap();
+            s.dispatch(UiAction::SetZoom { zoom: 1.5 }).unwrap();
+            let turned = |after: f32, before: f32| ((after - before + view_turn).cos() - 1.0).abs() < 1e-4;
 
-        s.dispatch(UiAction::Phone { action: crate::PhoneAction::Panel { panel: Panel::Layers } }).unwrap();
-        assert!(s.state.customization.drawer.is_some());
-        let turn_gen = s.state.phone.turn_generation;
-        let rot_before = s.state.camera.rotation;
-        s.set_viewport_rotated([390., 844.], [390, 844], 2).unwrap();
-        assert!(s.state.customization.drawer.is_none(), "180 turn with switch on closes phone sheet");
-        assert_eq!(s.state.phone.turn_generation, turn_gen + 1);
-        assert!((s.state.camera.rotation - rot_before).abs() < 1e-5, "180 turn with switch on keeps angle");
+            if device == crate::DeviceClass::Phone {
+                s.dispatch(UiAction::Phone { action: crate::PhoneAction::Panel { panel: Panel::Layers } }).unwrap();
+                assert!(s.state.customization.drawer.is_some());
+            }
+            let turn_gen = s.state.phone.turn_generation;
+            let upright = s.state.camera.rotation;
+            s.set_viewport_rotated(logical, size, 2).unwrap();
+            assert!(s.state.customization.drawer.is_none(), "{device:?}: 180 turn closes the phone sheet");
+            assert_eq!(s.state.phone.turn_generation, turn_gen + u64::from(device == crate::DeviceClass::Phone));
+            assert!(turned(s.state.camera.rotation, upright), "{device:?}: 180 turn");
 
-        let mut hover = event(&s, 5, PenPhase::Hover, 0.);
-        hover.surface_position = Point { x: 240., y: 310. };
-        s.cursor_input(Some(hover));
-        s.begin_indirect_pinch(5, true);
-        s.update_indirect_pinch([195., 422.], [195., 422.], 0.7, 0.7, 0., 6).unwrap();
-        assert!(s.navigation.indirect_pinch.is_some());
-        let doc_under = s.state.camera.input_transform().map(s.cursor.event.unwrap().surface_position);
-        s.set_viewport_rotated([390., 844.], [390, 844], 2).unwrap();
-        assert!((s.state.camera.rotation - rot_before).abs() < 1e-5, "180 turn with switch on keeps angle during pinch");
-        let after_under = s.state.camera.input_transform().map(s.cursor.event.unwrap().surface_position);
-        assert!((doc_under.x - after_under.x).hypot(doc_under.y - after_under.y) < 0.1);
-        assert!(s.navigation.indirect_pinch.is_none(), "180 turn with switch on clears indirect pinch");
-        assert!(s.finish_indirect_pinch(7, 7, false).is_none(), "late pinch end after 180 turn must be ignored");
-        assert!(!s.animating_view());
+            let mut hover = event(&s, 5, PenPhase::Hover, 0.);
+            hover.surface_position = Point { x: 240., y: 310. };
+            s.cursor_input(Some(hover));
+            s.begin_indirect_pinch(5, true);
+            let center = logical.map(|side| side * 0.5);
+            s.update_indirect_pinch(center, center, 0.7, 0.7, 0., 6).unwrap();
+            assert!(s.navigation.indirect_pinch.is_some());
+            let before = s.state.camera.rotation;
+            let doc_under = s.state.camera.input_transform().map(s.cursor.event.unwrap().surface_position);
+            s.set_viewport_rotated(logical, size, 2).unwrap();
+            assert!(turned(s.state.camera.rotation, before), "{device:?}: 180 turn during a pinch");
+            let after_under = s.state.camera.input_transform().map(s.cursor.event.unwrap().surface_position);
+            assert!((doc_under.x - after_under.x).hypot(doc_under.y - after_under.y) < 0.1);
+            assert!(s.navigation.indirect_pinch.is_none(), "{device:?}: 180 turn clears the indirect pinch");
+            assert!(s.finish_indirect_pinch(7, 7, false).is_none(), "{device:?}: late pinch end after the turn must be ignored");
+            assert!(!s.animating_view());
+        }
     }
 }

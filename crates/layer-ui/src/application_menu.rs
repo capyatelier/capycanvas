@@ -293,7 +293,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                             section
                                 .iter()
                                 .copied()
-                                .filter(|id| self.state.command_available(*id))
+                                .filter(|id| self.command_available(*id))
                                 .filter(|id| !(menu == M::View && self.proof_panel_command(*id)))
                                 .filter(|id| !(menu == M::View && self.state.platform == Platform::Windows
                                     && *id == CommandId::SdrRendition))
@@ -554,6 +554,15 @@ mod tests {
                     "{platform:?}: query {query:?} must find keep_canvas_upright",
                 );
             }
+        }
+
+        for platform in [Platform::Android, Platform::Ios, Platform::Web] {
+            let mut s = session(platform);
+            s.set_viewport([390., 844.], [390, 844]).unwrap();
+            assert!(s.phone_layout().is_some());
+            assert!(!has_cmd(&s.application_menu(ApplicationMenu::View).sections), "{platform:?}: a phone keeps the canvas fixed to the screen");
+            assert!(!s.command_catalog().iter().any(|d| d.id == "command.keep_canvas_upright"), "{platform:?}: absent from search on a phone");
+            assert!(s.dispatch(action.clone().unwrap()).is_err(), "{platform:?}");
         }
 
         for platform in [Platform::Gtk, Platform::Mac] {
