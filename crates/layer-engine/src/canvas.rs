@@ -4269,6 +4269,11 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
         if self.active_stroke.is_some() {
             self.cancel_active();
         }
+        if self.stamp_journal.closed().and_then(|entry| entry.publication.as_ref())
+            .is_some_and(layer_core::raster::RasterRevision::host_backed)
+        {
+            let _ = self.publish_ready_stamp_head();
+        }
         self.pending_up = None;
         self.liquify_preview.clear();
         self.rebuild_completed = false;
@@ -7717,6 +7722,33 @@ mod tests {
         let mut data = RasterData::default();
         data.tiles.insert(TileKey { plane, coordinate: [0, 0] }, RasterTile::backed(blob));
         revision.publish(Ok(data)).unwrap();
+    }
+
+    fn publish_unbacked(revision: &layer_core::raster::RasterRevision, color: layer_core::color::DocumentColor) -> layer_core::raster::RasterTile {
+        use layer_core::raster::*;
+        let tile = RasterTile::pending(RasterPlane::Color.descriptor(color));
+        let mut data = RasterData::default();
+        data.tiles.insert(TileKey { plane: RasterPlane::Color, coordinate: [0, 0] }, tile.clone());
+        revision.publish(Ok(data)).unwrap();
+        tile
+    }
+
+    fn back_tile(tile: &layer_core::raster::RasterTile) {
+        use layer_core::raster::*;
+        let descriptor = tile.descriptor();
+        tile.publish(Ok(TileBlob::encode(descriptor, &vec![1; descriptor.byte_len([TILE_SIZE; 2]).unwrap()]).unwrap())).unwrap();
+    }
+
+    fn held_stamp_engine(name: &str) -> (InputProducer<PenEvent>, CanvasEngine<RecordingRenderer>) {
+        let (input, mut engine) = engine(name, 512, 256);
+        let mut brush = default_brush(DefaultBrushPreset::Paintbrush);
+        brush.diameter = 24.0;
+        brush.stabilization.strength = 0.0;
+        brush.taper.mode = layer_core::TaperMode::Off;
+        engine.set_brush(brush).unwrap();
+        engine.set_instant_feedback(InstantFeedbackConfig { enabled: false, use_platform_prediction: false, ..Default::default() }).unwrap();
+        engine.backend_mut().hold_captures = true;
+        (input, engine)
     }
 
     fn retouch_document() -> Document {
@@ -15520,54 +15552,7 @@ mod tests {
 
     #[test]
     fn stamp_next_contact_begins_before_previous_host_backing_completes() {
-        let setup_engine = |name: &str| {
-            let (input, mut eng) = engine(name, 512, 256);
-            let mut brush = default_brush(DefaultBrushPreset::Paintbrush);
-            brush.diameter = 24.0;
-            brush.stabilization.strength = 0.0;
-            brush.taper.mode = layer_core::TaperMode::Off;
-            eng.set_brush(brush).unwrap();
-            eng.set_instant_feedback(InstantFeedbackConfig {
-                enabled: false,
-                use_platform_prediction: false,
-                ..Default::default()
-            })
-            .unwrap();
-            eng.backend_mut().hold_captures = true;
-            (input, eng)
-        };
-        let publish_unbacked = |rev: &layer_core::raster::RasterRevision,
-                                color: layer_core::color::DocumentColor| {
-            let tile = layer_core::raster::RasterTile::pending(
-                layer_core::raster::RasterPlane::Color
-                    .descriptor(color),
-            );
-            let mut tiles = std::collections::BTreeMap::new();
-            tiles.insert(
-                layer_core::raster::TileKey {
-                    plane: layer_core::raster::RasterPlane::Color,
-                    coordinate: [0, 0],
-                },
-                tile.clone(),
-            );
-            rev.publish(Ok(layer_core::raster::RasterData {
-                tiles: tiles.into(),
-                watercolor: None,
-            }))
-            .unwrap();
-            tile
-        };
-        let back_tile = |tile: &layer_core::raster::RasterTile| {
-            let desc = tile.descriptor();
-            let blob = layer_core::raster::TileBlob::encode(
-                desc,
-                &vec![1; desc.byte_len([layer_core::raster::TILE_SIZE; 2]).unwrap()],
-            )
-            .unwrap();
-            tile.publish(Ok(blob)).unwrap();
-        };
-
-        let (mut input, mut eng) = setup_engine("stamp-overlap-normal");
+        let (mut input, mut eng) = held_stamp_engine("stamp-overlap-normal");
         let color = eng.document().composition().color;
         let target = eng.document().working.target.unwrap();
         let s0_id = eng.document().target_raster(target).unwrap().identity();
@@ -15610,7 +15595,7 @@ mod tests {
         assert!(eng.undo().unwrap());
         assert_eq!(eng.document().target_raster(target).unwrap().identity(), s0_id);
 
-        let (mut input_fail, mut eng_fail) = setup_engine("stamp-overlap-s1-fail");
+        let (mut input_fail, mut eng_fail) = held_stamp_engine("stamp-overlap-s1-fail");
         let s0_fail = eng_fail.document().target_raster(target).unwrap().identity();
         input_fail.push(event(1, PenPhase::Down, 20.0)).unwrap();
         input_fail.push(event(2, PenPhase::Up, 80.0)).unwrap();
@@ -15642,7 +15627,7 @@ mod tests {
             s0_fail
         );
 
-        let (mut input_cancel, mut eng_cancel) = setup_engine("stamp-overlap-cancel-s2");
+        let (mut input_cancel, mut eng_cancel) = held_stamp_engine("stamp-overlap-cancel-s2");
         input_cancel.push(event(1, PenPhase::Down, 20.0)).unwrap();
         input_cancel.push(event(2, PenPhase::Up, 80.0)).unwrap();
         eng_cancel.render_frame().unwrap();
@@ -15669,7 +15654,7 @@ mod tests {
             cancel_pub1.identity()
         );
 
-        let (mut input_live, mut eng_live) = setup_engine("stamp-overlap-live-edit");
+        let (mut input_live, mut eng_live) = held_stamp_engine("stamp-overlap-live-edit");
         let meta = |generation: u64| crate::live_edit::LiveContactMetadata {
             preset_id: 7,
             contact_generation: generation,
@@ -20003,36 +19988,45 @@ mod tests {
     }
 
     #[test]
+    fn a_saved_stamp_stroke_stays_in_the_drawing_and_its_history_when_the_canvas_stops() {
+        for (saved, next_stroke) in [(true, false), (true, true), (false, false), (false, true)] {
+            let (mut input, mut engine) = held_stamp_engine("stamp-canvas-stop");
+            let color = engine.document().composition().color;
+            let target = engine.document().working.target.unwrap();
+            let shown = |engine: &CanvasEngine<RecordingRenderer>| engine.document().target_raster(target).unwrap().identity();
+            let before = shown(&engine);
+            input.push(event(1, PenPhase::Down, 20.0)).unwrap();
+            input.push(event(2, PenPhase::Up, 80.0)).unwrap();
+            engine.render_frame().unwrap();
+            let stroke = engine.stamp_journal.head().unwrap().publication.clone().unwrap();
+            let tile = publish_unbacked(&stroke, color);
+            engine.backend_mut().settling = None;
+            if next_stroke {
+                input.push(event(3, PenPhase::Down, 140.0)).unwrap();
+                input.push(event(4, PenPhase::Move, 180.0)).unwrap();
+                engine.render_frame().unwrap();
+                assert!(engine.has_active_stroke());
+            }
+            if saved { back_tile(&tile); } else { tile.publish(Err("graphics card lost".into())).unwrap(); }
+            assert_eq!(engine.undo_len(), 0);
+
+            engine.discard_unsubmitted_input();
+            assert_eq!(engine.recover_failed_rasters().unwrap(), 0);
+
+            assert!(!engine.has_active_stroke() && !engine.stamp_journal.has_unpublished());
+            assert_eq!(engine.undo_len(), usize::from(saved), "saved {saved}, next stroke {next_stroke}");
+            assert_eq!(shown(&engine), if saved { stroke.identity() } else { before });
+            if saved {
+                assert!(engine.undo().unwrap());
+                assert_eq!(shown(&engine), before);
+                assert!(engine.redo().unwrap());
+                assert_eq!(shown(&engine), stroke.identity());
+            }
+        }
+    }
+
+    #[test]
     fn a_waiting_pen_up_holds_its_end_steady_waits_for_publication_and_commits_on_wake() {
-        let publish_unbacked = |rev: &layer_core::raster::RasterRevision,
-                                color: layer_core::color::DocumentColor| {
-            let tile = layer_core::raster::RasterTile::pending(
-                layer_core::raster::RasterPlane::Color.descriptor(color),
-            );
-            let mut tiles = std::collections::BTreeMap::new();
-            tiles.insert(
-                layer_core::raster::TileKey {
-                    plane: layer_core::raster::RasterPlane::Color,
-                    coordinate: [0, 0],
-                },
-                tile.clone(),
-            );
-            rev.publish(Ok(layer_core::raster::RasterData {
-                tiles: tiles.into(),
-                watercolor: None,
-            }))
-            .unwrap();
-            tile
-        };
-        let back_tile = |tile: &layer_core::raster::RasterTile| {
-            let desc = tile.descriptor();
-            let blob = layer_core::raster::TileBlob::encode(
-                desc,
-                &vec![1; desc.byte_len([layer_core::raster::TILE_SIZE; 2]).unwrap()],
-            )
-            .unwrap();
-            tile.publish(Ok(blob)).unwrap();
-        };
         let push_sample = |input: &mut InputProducer<PenEvent>, seq: &mut u64, phase: PenPhase, x: f32, y: f32, p: f32, ts: u64| {
             let mut ev = event(*seq, phase, x);
             *seq += 1;
