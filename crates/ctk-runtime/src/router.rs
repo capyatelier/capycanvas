@@ -215,7 +215,7 @@ impl SecondTap {
     const HOLD_NS: u64 = ctk::GesturePolicy::logical(1.0).hold_ns();
 
     fn note_press(&mut self, source: PointerSource, pos: [f32; 2], time_ns: u64, route: &PressRoute, layout: &ShellLayout) {
-        let on_interface = matches!(route, PressRoute::Ui { .. } | PressRoute::Menu { .. });
+        let on_interface = matches!(route, PressRoute::Ui { .. } | PressRoute::Menu { .. } | PressRoute::Dismiss { on_interface: true, .. });
         let first = std::mem::replace(&mut self.interface_press, on_interface.then_some((source, pos, time_ns)));
         if !self.held.is_empty() { return; }
         let slop = ctk::GesturePolicy::logical(1.0).slop;
@@ -611,7 +611,7 @@ const MOUSE_HOVER: PointerSource = PointerSource::Mouse { button: MouseButton::P
 enum PressRoute {
     Ignored,
     Menu { generation: u64, rows_id: u64, row: Option<usize>, controls_ignored: bool },
-    Dismiss { popups_down: Arc<[ctk_scene::SurfaceId]>, popups_up: Arc<[ctk_scene::SurfaceId]> },
+    Dismiss { popups_down: Arc<[ctk_scene::SurfaceId]>, popups_up: Arc<[ctk_scene::SurfaceId]>, on_interface: bool },
     Ui {
         presentation: Arc<crate::state::PresentedHitSnapshot>,
         popup_down: Arc<[ctk_scene::SurfaceId]>,
@@ -1211,7 +1211,7 @@ impl InputRouter {
                 if top.surface.is_some_and(|id| {
                     id.owner != ctk_scene::SurfaceOwner::Session && !sync.is_live(id)
                 }) {
-                    return (PressRoute::Dismiss { popups_down: Arc::default(), popups_up: Arc::default() }, false);
+                    return (PressRoute::Dismiss { popups_down: Arc::default(), popups_up: Arc::default(), on_interface: true }, false);
                 }
                 if controls_ignored && !top.allow_finger { return (PressRoute::Ignored, false); }
                 let decision = if query.allow_dismiss && !snap.regions.surfaces().is_empty() {
@@ -1222,7 +1222,7 @@ impl InputRouter {
                     )
                 } else { ctk_scene::PopupDecision::default() };
                 if decision.blocks_target {
-                    return (PressRoute::Dismiss { popups_down: decision.down, popups_up: decision.up }, false);
+                    return (PressRoute::Dismiss { popups_down: decision.down, popups_up: decision.up, on_interface: true }, false);
                 }
                 return (PressRoute::Ui { presentation: Arc::clone(snap), popup_down: decision.down, popup_up: decision.up, popup_state: decision.state, exclusive: is_touch && top.exclusive_touch }, true);
             }
@@ -1230,7 +1230,7 @@ impl InputRouter {
             if let Some(sp) = canvas_plan.as_ref().map(|p| p.for_pointer(query.kind))
                 && sp.blocks_canvas && !sp.pending_touch_chord && (!sp.popup_down.is_empty() || !sp.popup_up.is_empty())
             {
-                return (PressRoute::Dismiss { popups_down: Arc::clone(&sp.popup_down), popups_up: Arc::clone(&sp.popup_up) }, false);
+                return (PressRoute::Dismiss { popups_down: Arc::clone(&sp.popup_down), popups_up: Arc::clone(&sp.popup_up), on_interface: false }, false);
             }
             let edge_candidate = is_touch.then(|| snap.regions.edge_candidate().filter(|c| c.strip_contains(query.pos)).cloned()).flatten();
             let pin_edge = edge_candidate.is_some();
@@ -1390,7 +1390,7 @@ impl InputRouter {
         match self.classify_press(None, PressQuery { pos, kind, allow_dismiss: true, primary: false, controls_ignored: false }) {
             PressRoute::Ignored => false,
             PressRoute::Menu { .. } => !is_mouse,
-            PressRoute::Dismiss { popups_down, popups_up } => {
+            PressRoute::Dismiss { popups_down, popups_up, .. } => {
                 if is_mouse { return false; }
                 self.apply_surface_dismissal(ctk_scene::merge_surface_ids(&popups_down, &popups_up), input_ns);
                 true
@@ -2170,7 +2170,7 @@ impl InputRouter {
                         self.deliver_touch(target, contact_id, phase, pos, scale, None, None, time, touch_palm, content);
                         return;
                     }
-                    PressRoute::Dismiss { popups_down, popups_up } => {
+                    PressRoute::Dismiss { popups_down, popups_up, .. } => {
                         self.apply_surface_dismissal(popups_down, time.event_ns);
                         let deferred = PendingDismissal::default().with_popups(popups_up);
                         self.replace_touch_contact(slot, (contact_id, ContactCapture::with_deferred(pos, CaptureTarget::PopupDismissal, deferred)), scale, time, content);
@@ -2585,7 +2585,7 @@ impl InputRouter {
                         }
                         return;
                     }
-                    PressRoute::Dismiss { popups_down, popups_up } => {
+                    PressRoute::Dismiss { popups_down, popups_up, .. } => {
                         let ids = ctk_scene::merge_surface_ids(&popups_down, &popups_up);
                         self.apply_surface_dismissal(ids, time.event_ns);
                         self.withdraw_content_hover(&mut emit);
@@ -3037,7 +3037,7 @@ impl InputRouter {
                 self.send_menu_contact(generation, rows_id, row, PointerSource::Pen { tool_id }, PointerPhase::Down, position_logical, input_ns, PalmTouch::NONE);
                 return (PenRoute::Consumed, Arc::default());
             }
-            PressRoute::Dismiss { popups_down, popups_up } => {
+            PressRoute::Dismiss { popups_down, popups_up, .. } => {
                 self.apply_surface_dismissal(popups_down, input_ns);
                 self.withdraw_content_hover(&mut emit);
                 self.pen_captures.insert(tool_id, ContactCapture::with_deferred(position_logical, CaptureTarget::PopupDismissal, PendingDismissal::default().with_popups(popups_up)));
@@ -3662,6 +3662,7 @@ mod tests {
             }).collect()
         };
         let (thumbnail, second) = ([100.0, 200.0], [102.0, 201.0]);
+        let popover = ctk_scene::SurfaceId::popover(7);
         let whole = &[PointerPhase::Down, PointerPhase::Up][..];
         for device in [Device::Mouse, Device::Pen, Device::Finger] {
             for (case, first, at, start, stroke, held, reached) in [
@@ -3695,6 +3696,22 @@ mod tests {
                 assert_eq!(phases(&mut f, device, PointerPhase::Down, second, 1_090 * MS), [], "{device:?}: the second tap waits");
                 f
             };
+            for live in [vec![popover], Vec::new()] {
+                let mut f = RouterFixture::new();
+                let mut painted = HitRegionBuilder::new(ctk_scene::CornerCurve::SQUIRCLE);
+                let body = painted.push(Rect::new(80.0, 180.0, 120.0, 80.0), true, None);
+                painted.set_surface(body, Some(popover));
+                f.shared.ui.publish_presented_hits(1, painted.build().with_surfaces(
+                    Arc::from([ctk_scene::SurfaceEntry::new(popover, ctk_scene::SurfacePreset::POPUP_MODAL)]), 8.0,
+                ));
+                f.shared.ui.set_live_surfaces(live.clone());
+                phases(&mut f, device, PointerPhase::Down, thumbnail, 1_000 * MS);
+                phases(&mut f, device, PointerPhase::Up, thumbnail, 1_005 * MS);
+                f.shared.ui.set_hit_regions(HitRegionBuilder::new(ctk_scene::CornerCurve::SQUIRCLE).build());
+                let mut routed = phases(&mut f, device, PointerPhase::Down, second, 1_090 * MS);
+                routed.extend(phases(&mut f, device, PointerPhase::Up, second, 1_105 * MS));
+                assert_eq!(routed, [], "{device:?}: a double tap on a painted popover, live {live:?}");
+            }
             let mut f = held();
             assert!(matches!(f.send(RouterInput::Scroll {
                 position_logical: Some([500.0, 200.0]), scale: 1.0, motion: ScrollMotion::wheel([0, 120]), modifiers: KeyModifiers::default(), time_ns: 1_092 * MS,

@@ -24730,11 +24730,12 @@ mod tests {
         assert!(h.shared.ui.presented_hits().regions.popover().is_none(), "next picture removes Zoom popover");
 
         let mut content_after = false;
-        h.router.handle(RouterInput::PointerMove { buttons: None, position_logical: zoom_body, scale: 1.0, modifiers: Default::default(), time: InputTimestamp::same(t + 10) }, |_| {});
-        h.router.handle(RouterInput::PointerButton { button: ctk::MouseButton::Primary, pressed: true, scale: 1.0, modifiers: Default::default(), press_grant: None, time: InputTimestamp::same(t + 11) }, |a| {
+        let t = t + 10 + h.shared.shell.layout.load().double_click.interval_ns;
+        h.router.handle(RouterInput::PointerMove { buttons: None, position_logical: zoom_body, scale: 1.0, modifiers: Default::default(), time: InputTimestamp::same(t) }, |_| {});
+        h.router.handle(RouterInput::PointerButton { button: ctk::MouseButton::Primary, pressed: true, scale: 1.0, modifiers: Default::default(), press_grant: None, time: InputTimestamp::same(t + 1) }, |a| {
             if matches!(a, RouterAction::ContentPointer { phase: ctk::PointerPhase::Down, .. }) { content_after = true; }
         });
-        h.router.handle(RouterInput::PointerButton { button: ctk::MouseButton::Primary, pressed: false, scale: 1.0, modifiers: Default::default(), press_grant: None, time: InputTimestamp::same(t + 12) }, |_| {});
+        h.router.handle(RouterInput::PointerButton { button: ctk::MouseButton::Primary, pressed: false, scale: 1.0, modifiers: Default::default(), press_grant: None, time: InputTimestamp::same(t + 2) }, |_| {});
         assert!(content_after, "pressing over old Zoom spot after next picture reaches canvas");
         h.settle();
     }
