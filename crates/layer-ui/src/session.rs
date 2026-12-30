@@ -10182,10 +10182,8 @@ impl<R: CanvasRenderer> UiSession<R> {
             | self.sync_phone_serials();
         let picker_open = self.brush_settings.as_ref().is_some_and(|s| s.picker.is_some_and(DrawerPicker::is_tool_picker));
         if !held
-            && (regions & regions::COMMANDS != 0 || (picker_open && regions & (regions::DOCUMENT | regions::BRUSH) != 0))
-            && (regions & regions::BRUSH == 0 || picker_open)
             && self.brush_settings.is_some()
-            && (picker_open || !self.state.tool_actions.is_empty())
+            && (regions & regions::COMMANDS != 0 || (picker_open && regions & (regions::DOCUMENT | regions::BRUSH) != 0))
         {
             let prev = self.state.brush_settings.clone();
             self.refresh_brush_settings();

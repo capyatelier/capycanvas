@@ -5807,3 +5807,13 @@ fn pad_delivers_advancing_pictures_during_slider_drag_and_exact_on_release() {
     s.dispatch(UiAction::SelectBrush { id: DefaultBrushPreset::Crosshatch as u32 }).unwrap();
     assert!(s.brush_pad_stamp(None).unwrap().is_none());
 }
+
+#[test]
+fn color_mixing_and_taper_in_brush_settings_can_be_used_right_after_a_brush_switch() {
+    let mut s = open_brush_settings(DefaultBrushPreset::GPen);
+    for (preset, id) in [(DefaultBrushPreset::Paintbrush, tool_settings::COLOR_MIXING), (DefaultBrushPreset::GPen, tool_settings::TAPER)] {
+        s.dispatch(UiAction::SelectBrush { id: preset as u32 }).unwrap();
+        let crate::ToolOption::Choice { items, .. } = &s.state.brush_settings.as_ref().unwrap().choice(id).unwrap().option else { panic!("{id}") };
+        assert!(items.iter().all(|item| item.enabled), "{id}");
+    }
+}

@@ -1684,7 +1684,7 @@ impl<R: CanvasRenderer> UiSession<R> {
     fn command_items(&self, commands: [CommandId; 4]) -> Vec<crate::ToolSetItem> {
         commands.into_iter().map(|command| {
             let state = self.published_command(command);
-            crate::ToolSetItem { selected: self.command_flags(command).1, ..state.choice_item(state.label.clone()) }
+            state.choice_item(state.label.clone())
         }).collect()
     }
 
