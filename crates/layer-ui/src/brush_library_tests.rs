@@ -62,6 +62,22 @@ fn set_key_serde_and_resolved_library_enforces_invariants_without_mutating() {
 }
 
 #[test]
+fn the_side_list_keeps_recent_first_and_new_set_last_and_steps_stop_at_the_ends() {
+    use crate::{BrushLibraryAction, LibrarySideRow, RowSteps};
+    let ends = |lib: &crate::BrushLibraryView| lib.sets.iter().map(|set| (set.movable, set.steps)).collect::<Vec<_>>();
+    let mut s = open_brush_library(DefaultBrushPreset::GPen);
+    let lib = library_view(&s);
+    let count = lib.sets.len();
+    let sets = |range: std::ops::Range<usize>| range.map(LibrarySideRow::Set);
+    assert_eq!(lib.rows, [LibrarySideRow::Recent].into_iter().chain(sets(0..count)).chain([LibrarySideRow::NewSet]).collect::<Vec<_>>());
+    assert_eq!(ends(&lib), (0..count).map(|index| (true, RowSteps { up: index > 0, down: index + 1 < count })).collect::<Vec<_>>());
+    let last = lib.brushes.len() - 1;
+    assert_eq!(lib.brushes.iter().map(|row| row.steps).collect::<Vec<_>>(), (0..=last).map(|index| RowSteps { up: index > 0, down: index < last }).collect::<Vec<_>>());
+    brush_library(&mut s, BrushLibraryAction::SelectRecent).unwrap();
+    assert!(library_view(&s).brushes.iter().all(|row| row.steps == RowSteps::default()));
+}
+
+#[test]
 fn moving_brushes_across_sets_keeps_identity_tool_and_settings() {
     use crate::{BrushLibraryAction, SetKey};
     let mut s = open_brush_library(DefaultBrushPreset::Bright);
@@ -2485,6 +2501,9 @@ fn import_and_show_reveal_set_from_anchored_closed_and_phone_entry_points() {
     assert!(sketch.state.brush_settings.as_ref().unwrap().anchored);
     assert_eq!(library_view(&sketch).eyebrow.as_ref(), "Erasers");
     assert!(library_view(&sketch).active_set().is_some_and(|k| k.is_own()));
+    let erasers = library_view(&sketch);
+    assert_eq!(erasers.rows[..2], [crate::LibrarySideRow::Set(0), crate::LibrarySideRow::Recent]);
+    assert!(!erasers.sets[0].movable && erasers.sets[1..].iter().all(|set| set.movable) && !erasers.sets[1].steps.up);
 
     let mut closed = session(Platform::Gtk);
     assert!(closed.state.brush_settings.is_none());

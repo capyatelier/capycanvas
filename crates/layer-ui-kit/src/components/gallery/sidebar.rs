@@ -1,11 +1,12 @@
 use accesskit::NodeId;
 use ctk::{Button, CursorRole, GestureAxis, Interaction, LocalHit, PaintCtx, ScrollAreaKey, ScrollSpec, hash_key};
 use ctk::widget::ScrollbarTrack;
-use ctk_scene::{CursorIcon, Radii, Rect, TextAlign, TextTruncate};
+use ctk_scene::{CursorIcon, Radii, Rect};
 
 use crate::metrics::gallery as gm;
 use crate::components::controls::paint_separator;
-use crate::{CAPY_ICONS, CapyButton, CapyClass, CapySeparator, CapyTheme, GalleryTokens};
+use crate::components::list_row::{ListRow, ListRowLook, RowEnd, RowFold};
+use crate::{CapyButton, CapyClass, CapySeparator, CapyTheme, GalleryTokens};
 
 use super::{GalleryMount, GalleryPart, GalleryScreenContent, button_node, sidebar_width_bounds};
 
@@ -83,10 +84,6 @@ fn tree_rows<'s, 'a>(items: &'s [GallerySidebarItemSpec<'a>]) -> Vec<(usize, &'s
 
 fn indent(depth: usize) -> f32 {
     depth.min(MAX_INDENT_STEPS) as f32 * NESTED_INDENT
-}
-
-fn span_x(row: Rect, rtl: bool, start: f32, width: f32) -> f32 {
-    if rtl { row.max_x() - start - width } else { row.x + start }
 }
 
 fn disclosure_width(phone: bool) -> f32 {
@@ -293,22 +290,8 @@ fn paint_row<O: Copy + Eq + std::hash::Hash>(
         node
     });
     let drop_target = content.sidebar_drop_target == Some(index);
-    Button::new(CapyButton::ListRow, row)
-        .radius(ROW_RADIUS)
-        .state(state.with(Interaction::SELECTED, item.active || drop_target))
-        .paint(ctx, theme);
-    if drop_target {
-        ctx.declare(row)
-            .radius(ROW_RADIUS)
-            .border(tokens.card_selected_border)
-            .finish();
-    }
-
-    let icon_start = disclosure_width(content.phone) + indent(item.depth);
-    let icon_y = row.y + (row.height - ICON_SIZE) * 0.5;
-    let icon_rect = Rect::new(span_x(row, rtl, icon_start, ICON_SIZE), icon_y, ICON_SIZE, ICON_SIZE);
     let accent = tokens.card_selected_border.color;
-    let (icon_name, icon_color, title_color) = if item.is_add {
+    let (icon, icon_color, title_color) = if item.is_add {
         ("list-add-symbolic", accent, accent)
     } else if item.unavailable {
         ("folder-open-symbolic", tokens.detail_color.with_alpha(m.field.disabled_opacity), tokens.detail_color)
@@ -322,55 +305,29 @@ fn paint_row<O: Copy + Eq + std::hash::Hash>(
         };
         (name, if item.active { tokens.title_color } else { tokens.detail_color }, tokens.title_color)
     };
-    ctx.declare(icon_rect).icon(icon_name, icon_color, Some(ICON_SIZE)).finish();
-
     let reconnect = item.unavailable.then(|| {
         let width = super::bar::measure_button_width(ctx, theme, CapyButton::Ghost, item.reconnect_label, false, 64.0)
             .min((row.width * 0.45).max(48.0));
         let height = 28.0_f32.min(row.height - 6.0).max(20.0);
-        let x = span_x(row, rtl, row.width - width - m.spacing.sm, width);
+        let x = if rtl { row.x + m.spacing.sm } else { row.max_x() - m.spacing.sm - width };
         Rect::new(x, row.y + (row.height - height) * 0.5, width, height)
     });
-    let trail = match reconnect {
-        Some(rect) => rect.width + m.spacing.sm * 2.0,
-        None if item.count.is_some() => ROW_PAD_END + COUNT_W + m.spacing.sm,
-        None => ROW_PAD_END,
-    };
-    let text_start = icon_start + ICON_SIZE + ICON_GAP;
-    let text_w = (row.width - text_start - trail).max(0.0);
-    let text_x = span_x(row, rtl, text_start, text_w);
-    let align = if rtl { TextAlign::End } else { TextAlign::Start };
-    let title_h = tokens.title_style.line_height;
-    let detail_h = tokens.detail_style.line_height;
-    let block_h = item.subtitle.map_or(title_h, |_| title_h + detail_h);
-    let top = row.y + (row.height - block_h) * 0.5;
-    ctx.declare(Rect::new(text_x, top, text_w, title_h))
-        .text(item.label, tokens.title_style, title_color, align)
-        .max_lines(Some(1))
-        .text_truncate(TextTruncate::Ellipsis)
-        .finish();
-    if let Some(subtitle) = item.subtitle {
-        let subtitle_w = if reconnect.is_some() { text_w } else { (row.width - text_start - ROW_PAD_END).max(0.0) };
-        ctx.declare(Rect::new(span_x(row, rtl, text_start, subtitle_w), top + title_h, subtitle_w, detail_h))
-            .text(subtitle, tokens.detail_style, tokens.detail_color, align)
-            .max_lines(Some(1))
-            .text_truncate(TextTruncate::Ellipsis)
-            .finish();
-    }
-
-    if let Some(count) = item.count.filter(|_| reconnect.is_none()) {
-        let count_rect = Rect::new(
-            span_x(row, rtl, row.width - ROW_PAD_END - COUNT_W, COUNT_W),
-            top + (title_h - detail_h) * 0.5,
-            COUNT_W,
-            detail_h,
-        );
-        let count_align = if rtl { TextAlign::Start } else { TextAlign::End };
-        ctx.declare(count_rect)
-            .text(count.to_string(), tokens.detail_style, tokens.detail_color, count_align)
-            .max_lines(Some(1))
-            .finish();
-    }
+    let count = item.count.map(|count| count.to_string());
+    ListRow {
+        rect: row, rtl, state: state.with(Interaction::SELECTED, item.active || drop_target),
+        ring: drop_target.then_some(tokens.card_selected_border),
+        fold: item.expanded.map(|open| RowFold { start: indent(item.depth), width: disclosure_width(content.phone), open }),
+        icon: (icon, icon_color), icon_start: disclosure_width(content.phone) + indent(item.depth),
+        title: (item.label, title_color), title_lines: 1, detail: item.subtitle,
+        end: match (reconnect, count.as_deref()) {
+            (Some(rect), _) => RowEnd::Taken(rect.width + m.spacing.sm * 2.0),
+            (None, Some(text)) => RowEnd::Count { text, width: COUNT_W },
+            (None, None) => RowEnd::Plain,
+        },
+    }.paint(ctx, theme, &ListRowLook {
+        radius: ROW_RADIUS, icon_size: ICON_SIZE, icon_gap: ICON_GAP, end: ROW_PAD_END,
+        title: tokens.title_style, detail: tokens.detail_style, detail_color: tokens.detail_color,
+    });
 
     if let Some(rect) = reconnect {
         let part = GalleryPart::SidebarReconnect(item.id);
@@ -379,13 +336,6 @@ fn paint_row<O: Copy + Eq + std::hash::Hash>(
         });
         Button::new(CapyButton::Ghost, rect).label(item.reconnect_label).state(state).paint(ctx, theme);
         parts.push((part, rect));
-    }
-
-    if let Some(expanded) = item.expanded {
-        let width = disclosure_width(content.phone);
-        let slot = Rect::new(span_x(row, rtl, indent(item.depth), width), row.y, width, row.height);
-        let turn = if expanded { 90.0 } else if rtl { 180.0 } else { 0.0 };
-        ctx.declare(slot).icon(CAPY_ICONS.submenu_arrow, tokens.title_color, Some(m.icon.chevron)).atlas_rotation(turn).finish();
     }
     parts
 }

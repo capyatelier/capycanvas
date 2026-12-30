@@ -149,7 +149,7 @@ pub use brush_library::{
     AboutBrushField, BrushHistoryPatch, BrushLibraryAction, BrushLibraryOp, BrushLibraryReceipt,
     BrushLibrarySheetView, BrushLibraryView, BrushMeta, BrushSetFamily, BrushSwipeAction,
     BrushSwipePolicy, BrushSwipeTone, LibraryBrushRow, LibraryPage, LibrarySetDestination,
-    LibrarySetRow, LibrarySource, OwnSet, ResolvedLibrary, SetKey, LIBRARY_TOOLS,
+    LibrarySetRow, LibrarySideRow, LibrarySource, OwnSet, ResolvedLibrary, RowSteps, SetKey, LIBRARY_TOOLS,
     MAX_RECENT_BRUSHES, OWN_SET_FIRST, SET_NAME_LIMIT,
 };
 pub use brush_pack::{

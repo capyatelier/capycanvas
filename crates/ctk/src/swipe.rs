@@ -1,25 +1,62 @@
 use std::cell::RefCell;
 use std::hash::Hash;
 
+use contact_gestures::{Axis, Intent};
+
 use crate::anim::SpringParams;
+use crate::dispatch::{PointerEvent, PointerPhase, PointerSource};
 use crate::paint::PaintCtx;
+use crate::pointer::allows_drag_scroll;
+use crate::update::Update;
 
 const REST_EPSILON: f32 = 0.1;
 
 fn snapped(offset: f32) -> f32 { if offset.abs() <= REST_EPSILON { 0.0 } else { offset } }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct HeldSwipe<P> { contact: PointerSource, press_x: f32, origin: f32, policy: P }
+
 #[derive(Clone, Debug, PartialEq)]
-pub struct SwipeReveal<K> {
+pub struct SwipeReveal<K, P = ()> {
     open: Option<(K, f32)>,
+    held: Option<HeldSwipe<P>>,
     tracking: bool,
     painted: RefCell<Vec<(K, f32)>>,
 }
 
-impl<K> Default for SwipeReveal<K> {
-    fn default() -> Self { Self { open: None, tracking: false, painted: RefCell::default() } }
+impl<K, P> Default for SwipeReveal<K, P> {
+    fn default() -> Self { Self { open: None, held: None, tracking: false, painted: RefCell::default() } }
 }
 
-impl<K: Clone + PartialEq + Hash> SwipeReveal<K> {
+pub fn claims_swipe(event: &PointerEvent) -> bool {
+    allows_drag_scroll(event.source) && event.gesture == Some(Intent::Drag(Axis::Horizontal))
+}
+
+impl<K: Clone + PartialEq + Hash, P: Copy> SwipeReveal<K, P> {
+    pub fn is_held(&self) -> bool { self.held.is_some() }
+
+    pub fn press(&mut self, key: K, event: &PointerEvent, policy: P, offset: fn(P, f32, f32) -> f32) {
+        let origin = offset(policy, 0.0, -self.grab(key)).max(0.0);
+        self.held = Some(HeldSwipe { contact: event.source, press_x: event.pos[0], origin, policy });
+    }
+
+    pub fn step<I>(&mut self, event: &PointerEvent, offset: fn(P, f32, f32) -> f32, release: fn(P, f32, f32, bool) -> f32) -> Update<I> {
+        let (Some(HeldSwipe { contact, press_x, origin, policy }), Some((key, shown))) = (self.held, self.open.clone()) else { return Update::ignored() };
+        if contact != event.source { return Update::consumed(); }
+        let at = offset(policy, origin, event.pos[0] - press_x);
+        let rest = match event.phase {
+            PointerPhase::Down => return Update::consumed(),
+            PointerPhase::Move => {
+                self.track(key, at);
+                return Update::consumed().with_rebuild();
+            }
+            PointerPhase::Up => release(policy, origin, at, true),
+            PointerPhase::Cancel | PointerPhase::Leave => release(policy, origin, shown, false),
+        };
+        self.settle(key, rest);
+        Update::consumed().with_release().with_a11y_changed()
+    }
+
     pub fn offset(&self, key: &K) -> f32 {
         self.open.as_ref().filter(|(open, _)| open == key).map_or(0.0, |(_, offset)| *offset)
     }
@@ -28,8 +65,12 @@ impl<K: Clone + PartialEq + Hash> SwipeReveal<K> {
 
     pub fn open_key(&self) -> Option<&K> { self.open.as_ref().map(|(key, _)| key) }
 
+    pub fn painted_offset(&self, key: &K) -> f32 {
+        self.painted.borrow().iter().find(|(painted, _)| painted == key).map_or(0.0, |(_, offset)| *offset)
+    }
+
     pub fn grab(&mut self, key: K) -> f32 {
-        let painted = self.painted.get_mut().iter().find(|(painted, _)| *painted == key).map_or(0.0, |(_, offset)| *offset);
+        let painted = self.painted_offset(&key);
         self.track(key, painted);
         painted
     }
@@ -40,12 +81,12 @@ impl<K: Clone + PartialEq + Hash> SwipeReveal<K> {
     }
 
     pub fn settle(&mut self, key: K, offset: f32) {
-        self.tracking = false;
+        (self.held, self.tracking) = (None, false);
         self.open = (snapped(offset) != 0.0).then_some((key, offset));
     }
 
     pub fn close(&mut self) -> bool {
-        self.tracking = false;
+        (self.held, self.tracking) = (None, false);
         self.open.take().is_some()
     }
 
@@ -69,3 +110,41 @@ pub fn swipe_progress(offset: f32, reveal_width: f32, pull_width: f32) -> f32 {
     if span <= 0.0 { 0.0 } else { (offset.abs() / span).min(1.0) }
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const REVEAL: f32 = 80.0;
+
+    fn offset(limit: f32, origin: f32, travel: f32) -> f32 { (origin - travel).clamp(0.0, limit) }
+    fn release(limit: f32, _: f32, at: f32, lifted: bool) -> f32 { if lifted && at > limit * 0.5 { limit } else { 0.0 } }
+    fn touch(id: u64, phase: PointerPhase, x: f32) -> PointerEvent { PointerEvent::touch(id, phase, [x, 20.0], [400.0, 600.0], 0) }
+
+    #[test]
+    fn a_held_swipe_follows_its_own_contact_and_rests_open_or_closed() {
+        for (end, travel, rest) in [(PointerPhase::Up, 60.0, REVEAL), (PointerPhase::Up, 20.0, 0.0), (PointerPhase::Cancel, 60.0, 0.0)] {
+            let mut swipe = SwipeReveal::default();
+            assert!(!swipe.step::<()>(&touch(1, PointerPhase::Move, 200.0), offset, release).consumed);
+            swipe.press(7u32, &touch(1, PointerPhase::Down, 200.0), REVEAL, offset);
+            assert!(swipe.is_held());
+            let _ = swipe.step::<()>(&touch(2, PointerPhase::Move, 100.0), offset, release);
+            assert_eq!(swipe.offset(&7), 0.0);
+            let moved = swipe.step::<()>(&touch(1, PointerPhase::Move, 200.0 - travel), offset, release);
+            assert!(moved.consumed && !moved.releases_capture());
+            assert_eq!(swipe.offset(&7), travel);
+            let ended = swipe.step::<()>(&touch(1, end, 200.0 - travel), offset, release);
+            assert!(ended.releases_capture() && !swipe.is_held());
+            assert_eq!(swipe.offset(&7), rest, "{end:?} {travel}");
+        }
+    }
+
+    #[test]
+    fn only_a_sideways_finger_drag_claims_a_swipe() {
+        let with = |mut event: PointerEvent, gesture| { event.gesture = gesture; claims_swipe(&event) };
+        let mouse = PointerEvent::mouse(crate::MouseButton::Primary, PointerPhase::Down, [0.0; 2], [400.0, 600.0], 0);
+        assert!(with(touch(1, PointerPhase::Down, 0.0), Some(Intent::Drag(Axis::Horizontal))));
+        assert!(!with(touch(1, PointerPhase::Down, 0.0), Some(Intent::Drag(Axis::Vertical))));
+        assert!(!with(touch(1, PointerPhase::Down, 0.0), None));
+        assert!(!with(mouse, Some(Intent::Drag(Axis::Horizontal))));
+    }
+}

@@ -991,19 +991,25 @@ impl<T, O> OwnedHits<T, O> {
     }
 
     pub fn visible_rect(&self, scrolls: &[ScrollHitOffset], pred: impl Fn(&T) -> bool) -> Option<Rect> {
+        self.find_placed(scrolls, pred, |rect, viewport| rect.intersect(viewport))
+    }
+
+    pub fn whole_rect_of(&self, scrolls: &[ScrollHitOffset], target: &T) -> Option<Rect> where T: PartialEq {
+        self.find_placed(scrolls, |hit| hit == target, |rect, _| rect)
+    }
+
+    fn find_placed(&self, scrolls: &[ScrollHitOffset], pred: impl Fn(&T) -> bool, within: impl Fn(Rect, Rect) -> Rect) -> Option<Rect> {
         self.inner.regions.iter().zip(self.inner.targets.iter().zip(&self.inner.targeting)).enumerate().find_map(|(index, (region, (hit, targeting)))| {
             if !targeting.targets(true) || !pred(&hit.target) { return None; }
-            let banded = !self.inner.transform_bands.is_empty() && self.inner.index_has_band(index);
-            let base = if banded { self.inner.base_rect_at(index).unwrap_or(region.rect) } else { region.rect };
+            let base = self.inner.base_rect_at(index).unwrap_or(region.rect);
             let scrolled = match region.scroll_id.and_then(|id| scrolls.iter().find(|s| s.scroll_id == id)) {
-                Some(offset) => offset.shift(base).intersect(offset.viewport_rect),
+                Some(offset) => within(offset.shift(base), offset.viewport_rect),
                 None => base,
             };
-            let rect = if banded {
-                apply_transform_bands(scrolled, index, &self.inner.transform_bands, |tx| self.inner.band_offset(tx))
-            } else {
-                scrolled
-            };
+            let rect = self.inner.transform_bands.iter().filter(|band| band.contains(index)).fold(scrolled, |rect, band| {
+                let [x, y] = self.inner.band_offset(band.transform);
+                within(rect.translate(x, y), band.clip)
+            });
             (!rect.is_empty()).then_some(rect)
         })
     }

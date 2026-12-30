@@ -2470,10 +2470,21 @@ impl BrushLibrarySheetView {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+pub struct RowSteps { pub up: bool, pub down: bool }
+
+impl RowSteps {
+    pub(crate) fn at(index: usize, total: usize) -> Self { Self { up: index > 0, down: index + 1 < total } }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LibrarySideRow { Recent, Set(usize), NewSet }
+
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct LibrarySetRow {
     pub key: SetKey, pub tool: Tool, pub label: Arc<str>, pub icon: &'static str, pub count: usize,
-    pub own: bool, pub selected: bool, pub highlighted: bool,
+    pub own: bool, pub selected: bool, pub highlighted: bool, pub movable: bool, pub steps: RowSteps,
     pub accessible_name: String, pub swipe_actions: Vec<BrushSwipeAction>,
 }
 
@@ -2481,7 +2492,7 @@ pub struct LibrarySetRow {
 pub struct LibraryBrushRow {
     pub id: u32, pub set: Option<SetKey>, pub tool: Tool, pub label: Arc<str>, pub location: Option<String>,
     pub icon: &'static str, pub own: bool, pub changed: bool, pub pinned: bool,
-    pub active: bool, pub highlighted: bool, pub source_file: Option<String>,
+    pub active: bool, pub highlighted: bool, pub steps: RowSteps, pub source_file: Option<String>,
     pub accessible_name: String, pub swipe_actions: Vec<BrushSwipeAction>,
 }
 
@@ -2489,7 +2500,7 @@ pub struct LibraryBrushRow {
 pub struct BrushLibraryView {
     pub eyebrow: Arc<str>, pub tool: Tool, pub tool_label: Arc<str>, pub tool_icon: &'static str,
     pub family: Option<BrushSetFamily>, pub anchored: bool,
-    pub source: LibrarySource, pub sets: Vec<LibrarySetRow>,
+    pub source: LibrarySource, pub rows: Vec<LibrarySideRow>, pub sets: Vec<LibrarySetRow>,
     pub set_title: Arc<str>, pub set_count: usize, pub renaming_set: Option<SetKey>,
     pub set_name_check: Option<crate::BrushNameCheck>, pub brushes: Vec<LibraryBrushRow>,
     pub search_query: String,

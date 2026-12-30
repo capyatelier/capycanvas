@@ -89,6 +89,7 @@ pub enum PointerPhase {
 }
 
 impl PointerPhase {
+    pub const fn starts_contact(self) -> bool { matches!(self, Self::Down) }
     pub const fn ends_contact(self) -> bool {
         matches!(self, Self::Up | Self::Cancel | Self::Leave)
     }

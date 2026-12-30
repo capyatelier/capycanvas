@@ -692,6 +692,13 @@ fn owned_hits_push_splice_and_scrolled_queries_route_owners_and_rebase_geometry(
     assert_eq!(row_rect, Rect::new(205.0, 120.0, 90.0, 20.0));
     assert_eq!(*row_target, ToyHit::Row { id: 9 });
 
+    let mut cut_off = scroll_offsets;
+    cut_off[0].delta_y = -40.0;
+    assert_eq!(hits.rect_of(&cut_off, &ToyHit::Row { id: 9 }), Some(Rect::new(205.0, 110.0, 90.0, 20.0)));
+    cut_off[0].delta_y = -60.0;
+    assert_eq!(hits.rect_of(&cut_off, &ToyHit::Row { id: 9 }), Some(Rect::new(205.0, 100.0, 90.0, 10.0)));
+    assert_eq!(hits.whole_rect_of(&cut_off, &ToyHit::Row { id: 9 }), Some(Rect::new(205.0, 90.0, 90.0, 20.0)));
+
     let (_, vp_target, vp_hit_rect) = hits
         .hit_test_scrolled([220.0, 155.0], &scroll_offsets)
         .expect("scroll viewport stays unshifted");

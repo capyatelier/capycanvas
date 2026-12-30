@@ -15,6 +15,7 @@ mod hit;
 mod host;
 mod inventory;
 mod launch;
+mod library_drag;
 mod overlays;
 mod panel_ctx;
 mod panels;

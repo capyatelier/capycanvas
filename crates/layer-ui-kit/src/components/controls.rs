@@ -888,14 +888,16 @@ pub struct BrushPreviewRowLayout {
     pub chevron_rect: Option<Rect>,
 }
 
-pub(crate) fn paint_row_chevron<T, O>(ctx: &mut PaintCtx<'_, T, O>, theme: &CapyTheme, row: Rect, line_height: f32, state: Interaction) -> Rect {
+pub(crate) fn row_chevron_rect(theme: &CapyTheme, row: Rect, line_height: f32) -> Rect {
     let m = &theme.metrics;
     let (cw, ch) = ((m.icon.md + 8.0).min(row.width * 0.25), m.icon.md.max(line_height).min(row.height));
     let slot = Rect::new(0.0, row.y + (row.height - ch) * 0.5, cw, ch);
     let ink = crate::icons::ink_rect(m.icons.submenu_arrow, centered_square(slot, m.icon.md.min(cw).min(ch)));
-    let rect = slot.translate(row.max_x() - (ink.y - row.y) - ink.max_x(), 0.0);
-    Button::new(CapyButton::Ghost, rect).icon(m.icons.submenu_arrow).state(state).paint(ctx, theme);
-    rect
+    slot.translate(row.max_x() - (ink.y - row.y) - ink.max_x(), 0.0)
+}
+
+pub(crate) fn paint_row_chevron<T, O>(ctx: &mut PaintCtx<'_, T, O>, theme: &CapyTheme, rect: Rect, state: Interaction) {
+    Button::new(CapyButton::Ghost, rect).icon(theme.metrics.icons.submenu_arrow).state(state).paint(ctx, theme);
 }
 
 pub fn paint_brush_preview_row<T, O>(
@@ -976,7 +978,8 @@ pub fn paint_brush_preview_row<T, O>(
             let mut trail_max_x = preview_rect.max_x();
             let mut chevron_rect = None;
             if let Some(chev_state) = lib.and_then(|l| l.chevron) {
-                let r = paint_row_chevron(ctx, theme, row_rect, name_style.line_height, chev_state);
+                let r = row_chevron_rect(theme, row_rect, name_style.line_height);
+                paint_row_chevron(ctx, theme, r, chev_state);
                 chevron_rect = Some(r);
                 trail_max_x = r.x - m.spacing.xs;
             }
@@ -1059,16 +1062,6 @@ pub fn paint_tool_set_chip_drop_hint<T, O>(
         .fill(theme.palette.accent)
         .radius(theme.metrics.radius.hairline)
         .finish();
-}
-
-pub fn paint_tool_set_drag_ghost<T, O>(
-    ctx: &mut PaintCtx<'_, T, O>,
-    theme: &CapyTheme,
-    pos: [f32; 2],
-    label: &str,
-) {
-    let ghost = Rect::new(pos[0] + 8.0, pos[1] - 14.0, 160.0, 28.0);
-    crate::components::layer_row::paint_layer_drag_ghost(ctx, theme, ghost, label);
 }
 
 #[allow(clippy::too_many_arguments)]

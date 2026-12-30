@@ -16,7 +16,7 @@ use layer_ui::{BoxedListMetrics, NumericControl, NumericOperation};
 
 use super::card_grid::{CardDragHost, FormCardGrid, card_grid_height, paint_card_grid};
 use super::controls::{BRUSH_SETTING_DOT_SIZE, ToolNumberStyle, scroll_top_fade_opacity, with_scroll_top_fade};
-use super::field::FieldFrame;
+use super::field::{FieldFrame, FieldMount};
 use super::number_row::{MountedNumericControl, NUMBER_ROW_HEIGHT, NumberRow, NumberRowLayout, NumberRowMode, PenDynamicsButton, resolve_slider_fill_and_text, zero_fill};
 use super::quick_menu_picture::{paint_quick_menu_row, quick_menu_row_height, quick_menu_rows_height};
 
@@ -2605,22 +2605,15 @@ fn paint_field<O: Copy + Eq + Hash, I>(
     FieldSlot { placeholder, rect: input, enabled, class, frame }: FieldSlot<'_>,
 ) -> Interaction {
     let (hit, node) = (binding.bind)(FormPart { item: entry.item, target: FormTarget::Field }, "");
-    let world = enabled.then(|| MountedControl { hit, spec: MountedFocus::Text.control(node, CursorIcon::Text), shape: MountedHitShape::Rect }
-        .bind(ctx, binding.owner, input, binding.clip)).flatten();
-    let state = ctx.interaction_for_owned(&binding.owner, &hit, Some(node)).with(Interaction::DISABLED, !enabled);
+    let mount = FieldMount { hit, node, owner: binding.owner, parent: binding.parent, rect: input, clip: binding.clip };
+    let state = mount.bind(ctx, entry.field, enabled);
     if let Some((class, rect)) = frame { FieldFrame { class, rect, state }.paint(ctx, theme); }
     let Some(field) = entry.field else { return state };
-    field.set_node(node);
-    field.place(world);
     match entry.readout.filter(|_| !state.is_focused()) {
         Some(readout) => paint_readout(ctx, theme, class, readout, input, state, entry.invalid),
         None => TextFieldView { class, field, rect: input, state, placeholder: Some(placeholder), invalid: entry.invalid }.paint(ctx, theme),
     }
-    if ctx.declares_a11y() {
-        ctx.a11y_owned_scrolled(Some(binding.parent), node, binding.owner, input, binding.clip,
-            || field.accessibility("", if entry.name.is_empty() { placeholder } else { entry.name }, input, entry.invalid));
-        ctx.a11y_owned_scrolled(Some(node), ctk::a11y::text_run_id(node), binding.owner, input, binding.clip, || field.text_run(input));
-    }
+    mount.declare(ctx, field, "", if entry.name.is_empty() { placeholder } else { entry.name }, entry.invalid);
     state
 }
 

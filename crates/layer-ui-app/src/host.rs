@@ -348,7 +348,6 @@ impl LayoutTree {
 }
 fn notice_timer(id: Option<u64>) -> u64 { ctk::hash_key(("notice", id)) }
 fn copy_timer() -> u64 { ctk::hash_key("copy-confirmation") }
-fn spring_load_timer() -> u64 { ctk::hash_key("brush-library-spring-load") }
 fn quick_menu_spring_timer() -> u64 { ctk::hash_key("quick-menu-tab-spring-load") }
 fn brush_loading_timer() -> u64 { ctk::hash_key("brush-loading-bar") }
 fn job_timer() -> u64 { ctk::hash_key("running-job") }
@@ -967,6 +966,10 @@ impl<'a> CapyEventCtx<'a> {
     pub(crate) fn parts(&self) -> &ScenePartTables { &self.hit_layout().parts }
     pub(crate) fn hits(&self) -> &SceneHits { &self.layout.hits }
     pub(crate) fn rect_of(&self, hit: LocalHit) -> Option<Rect> { self.layout.hits.rect_of(self.scroll_offsets, &hit) }
+    pub(crate) fn whole_rect_of(&self, hit: LocalHit) -> Option<Rect> { self.layout.hits.whole_rect_of(self.scroll_offsets, &hit) }
+    pub(crate) fn find_at<R>(&self, pos: [f32; 2], mut find: impl FnMut(&ScenePartTables, LocalHit) -> Option<R>) -> Option<R> {
+        ctk::drop_target_at(&self.layout.hits, self.scroll_offsets, pos, |hit| find(&self.layout.parts, hit.target))
+    }
 
     pub(crate) fn state(&self) -> &HostState { self.state }
     pub(crate) fn state_mut(&mut self) -> &mut HostState { self.state }
@@ -3963,26 +3966,10 @@ impl WorkspaceHost {
                         self.pending_layer_context = Some(PendingLayerContext { request, target, anchor, mount, opener, overflow, button });
                         out.ops.push(ui(UiAction::LayerContextMenu { request, target }));
                     }
-                    AppIntent::ScheduleLibrarySpringLoad(target) => {
-                        self.components.schedule(
-                            spring_load_timer(),
-                            target.map(|set| {
-                                (
-                                    now_ns.saturating_add(ctk::SPRING_LOAD_NS),
-                                    ctk::Update::intent(AppIntent::FireLibrarySpringLoad(set)).with_rebuild(),
-                                )
-                            }),
-                        );
-                    }
                     AppIntent::MenuSwipeBack => {
                         let floor = self.ack_floor(out);
                         if let Some((route, menu)) = self.state.phone.send_menu_back(floor) {
                             out.ops.push(ui(UiAction::Phone { action: layer_ui::PhoneAction::MenuBack { route, menu: Some(menu) } }));
-                        }
-                    }
-                    AppIntent::FireLibrarySpringLoad(set) => {
-                        if let Some(action) = crate::brush_library::fire_set_spring_load(&mut self.state, set) {
-                            out.ops.push(ui(action));
                         }
                     }
                 },

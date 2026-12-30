@@ -116,7 +116,7 @@ pub use pointer::{
     allows_hover, allows_long_press, resolve_cursor,
 };
 pub use grid_reorder::{Arrangement, GridDrag, GridEvent, GridHit, GridStep, locate_grid, locate_visible_slot, slide_rect};
-pub use reorder::{CopyBadge, DropIndicator, DropSlot, GhostScope, Pickup, PickupGhost, PullOut, PullStep, RemoveTarget, ReorderDrag, ReorderStep, SLOT_REST_NS, SPRING_LOAD_NS, StackDropZone, drop_slot, reorder_index};
+pub use reorder::{CopyBadge, DropIndicator, DropSlot, GhostScope, Pickup, PickupGhost, PullOut, PullStep, RemoveTarget, ReorderDrag, ReorderStep, SLOT_REST_NS, SPRING_LOAD_NS, SpringLoad, StackDropZone, drop_slot, reorder_index};
 pub use retained::{
     RetainedSubtree, SceneAssembly, SpliceOffsets, SubtreeBuilder,
     SubtreeSpliceTarget, SubtreeTransform, rect_bits,
@@ -136,7 +136,7 @@ pub use style::{
     TypographyTokens, WindowControlsCatalog, WindowControlsStyle, estimate_text_width,
     with_shared_measurer,
 };
-pub use swipe::{SwipeReveal, swipe_progress};
+pub use swipe::{SwipeReveal, claims_swipe, swipe_progress};
 pub use text_edit::{
     ClipboardCommand, ImeCursorState, ImeEvent, InlineEditResult, InlineEditorGeometry, InlineTextEditor,
     HeldKey, KeyEnd, KeyEvent, KeyModifiers, KeyName, KeyPhase, KeyPress, KeyRepeat, ModifierKeys, PrimaryModifier,

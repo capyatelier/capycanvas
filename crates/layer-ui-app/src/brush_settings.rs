@@ -814,7 +814,7 @@ fn paint_panel(
             &panel,
             host,
             |out, body_mount, content, _| {
-                state.brush_settings.library.paint(ctx, out, body_mount, bounds, content, view, loc, theme, bottom_clearance);
+                state.brush_settings.library.paint(ctx, out, body_mount, content, view, loc, theme, bottom_clearance);
             },
         );
         return Some((parts, Vec::new()));

@@ -1039,7 +1039,7 @@ impl GalleryScreenComponent {
                     Some(GalleryAction::Reorder { items, before: before.and_then(to_key) })
                 }
             }
-            Some(GridStep::Moved | GridStep::Cancelled) | None => None,
+            Some(GridStep::Moved | GridStep::Open | GridStep::Cancelled) | None => None,
         };
         if let Some(action) = action { update.push_intent(AppIntent::from(UiAction::Gallery { action })); }
         update

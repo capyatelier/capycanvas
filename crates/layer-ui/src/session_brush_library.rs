@@ -3,8 +3,8 @@ use crate::brush_library::{
     build_set_context_menu, library_tool, library_tool_icon, library_tool_label,
     BrushLibraryAction, BrushLibraryOp, BrushLibraryReceipt, BrushLibrarySheet,
     BrushLibrarySheetView, BrushLibraryView, BrushOpEffect, BrushSetFamily, BrushSwipePolicy,
-    LibraryBrushRow, LibraryPage, LibrarySetRow, LibrarySource, QueuedBrushInput, ResolvedLibrary,
-    SetKey,
+    LibraryBrushRow, LibraryPage, LibrarySetRow, LibrarySideRow, LibrarySource, QueuedBrushInput, ResolvedLibrary,
+    RowSteps, SetKey,
 };
 use crate::brush_pack::{BrushExportTarget, BrushLibraryHostRequest, StagedBrushBackup};
 use crate::brush_settings::{self, BrushSettingsSession};
@@ -1033,6 +1033,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             Some(family) => resolved.sets_of_family(family),
             None => resolved.sets_of(browsing_tool),
         };
+        let fixed = usize::from(session.family == Some(BrushSetFamily::Eraser)).min(set_keys.len());
         let sets: Vec<LibrarySetRow> = set_keys.iter().enumerate().map(|(index, &key)| {
             let label = resolved.set_label(&self.tools, key, l);
             let row_tool = resolved.primary_tool_of_set(key).unwrap_or(browsing_tool);
@@ -1052,10 +1053,15 @@ impl<R: CanvasRenderer> UiSession<R> {
                 own: key.is_own(),
                 selected: matches!(session.source, LibrarySource::Set { set } if set == key),
                 highlighted: session.highlight_set == Some(key),
+                movable: index >= fixed,
+                steps: index.checked_sub(fixed).map_or_else(RowSteps::default, |index| RowSteps::at(index, set_keys.len() - fixed)),
                 accessible_name,
                 swipe_actions: BrushSwipePolicy::set_actions(key, l),
             }
         }).collect();
+        let mut rows: Vec<LibrarySideRow> = (0..sets.len()).map(LibrarySideRow::Set).collect();
+        rows.insert(fixed, LibrarySideRow::Recent);
+        rows.push(LibrarySideRow::NewSet);
 
         let (set_title, brush_ids, show_location, search_query) = match &session.source {
             LibrarySource::Set { set } => (resolved.set_label(&self.tools, *set, l), resolved.brushes_of_in_family(*set, session.family), false, String::new()),
@@ -1099,6 +1105,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                     None => true,
                 },
                 highlighted: session.highlight_brush == Some(id),
+                steps: if matches!(session.source, LibrarySource::Set { .. }) { RowSteps::at(index, total) } else { RowSteps::default() },
                 source_file: self.tools.brushes.get(&id).and_then(|o| o.meta.as_ref()?.source_file.clone()),
                 accessible_name,
                 swipe_actions,
@@ -1119,6 +1126,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             family: session.family,
             anchored: session.anchored,
             source: session.source.clone(),
+            rows,
             sets,
             set_title,
             set_count: brushes.len(),

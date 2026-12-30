@@ -22054,6 +22054,39 @@ fn brush_drawer_rejects_hits_focus_and_stale_a11y_while_inert_and_restores_on_li
 }
 
 #[test]
+fn a_brush_dropped_on_a_row_cut_off_by_the_list_goes_by_the_middle_of_the_whole_row() {
+    use crate::brush_library::LibraryItem;
+    use crate::brush_settings::BrushItem as B;
+    use crate::dialogs::DialogItem;
+    use layer_ui::BrushLibraryAction;
+    use layer_ui_kit::components::form::FormTarget as T;
+
+    let node = |id| dialog_node(DialogItem::Brush(B::Library(LibraryItem::Brush(id))), T::Activate);
+    let (viewport, mut host, snap, mut now, cut) = (520..700).step_by(10).find_map(|height| {
+        let viewport = [1400.0, height as f32];
+        let (_, host, snap, now) = open_sketch_brush_drawer(viewport);
+        let tree = host.build_accessibility_tree();
+        let height = |id| tree.nodes.iter().find(|(known, _)| *known == node(id))?.1.bounds().map(|b| b.height() as f32);
+        let brushes = &snap.brush_settings.as_ref()?.library.as_ref()?.brushes;
+        let row = height(brushes[0].id)?;
+        let cut = brushes.iter().position(|brush| height(brush.id).is_some_and(|shown| shown > 8.0 && shown < row * 0.4))?;
+        Some((viewport, host, snap, now, cut))
+    }).expect("a window height whose list cuts a row above its middle");
+    let brushes = &snap.brush_settings.as_ref().unwrap().library.as_ref().unwrap().brushes;
+    let [held, over] = [0, cut].map(|index| node_bounds(&host, node(brushes[index].id)));
+    let [held, drop_pt] = [held, over].map(|rect| [rect.x + rect.width * 0.5, rect.max_y() - 2.0]);
+    now += 20_000_000;
+    let _ = host.pointer_event(ContactPhase::Down, PointerButton::Primary, held, viewport, now);
+    let _ = host.pointer_event(ContactPhase::Move, PointerButton::Primary, drop_pt, viewport, now + 20_000_000);
+    let dropped = host.pointer_event(ContactPhase::Up, PointerButton::Primary, drop_pt, viewport, now + 40_000_000);
+    let moved = dropped.ui_actions().find_map(|action| match action {
+        UiAction::BrushLibrary { action: BrushLibraryAction::ReorderBrush { id, to_index, .. } } => Some((*id, *to_index)),
+        _ => None,
+    });
+    assert_eq!(moved, Some((brushes[0].id, cut - 1)));
+}
+
+#[test]
 fn brush_drag_release_over_drawer_chrome_cancels_instead_of_moving() {
     use crate::brush_library::LibraryItem;
     use crate::brush_settings::BrushItem as B;

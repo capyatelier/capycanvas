@@ -63,8 +63,6 @@ pub(crate) enum AppIntent {
     OpenMenu { source: crate::popup::MenuSource, anchor: Rect, opener: Option<(MountId, Option<NodeId>)> },
     ShowTooltip { target: ctk::LocalHit, content: ctk::TooltipContent, anchor: Rect },
     RequestLayerContextMenu { request: u64, target: layer_ui::LayerContextTarget, anchor: Rect, mount: MountId, opener: Option<NodeId>, overflow: Vec<layer_ui::ContextMenuItem>, button: bool },
-    ScheduleLibrarySpringLoad(Option<layer_ui::SetKey>),
-    FireLibrarySpringLoad(layer_ui::SetKey),
     ToggleBarDrawer { slot: layer_ui::CanvasBarSlot },
     MenuSwipeBack,
 }

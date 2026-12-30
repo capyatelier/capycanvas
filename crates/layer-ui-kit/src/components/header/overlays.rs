@@ -6,6 +6,7 @@ use accesskit::{NodeId, Role};
 use ctk::a11y::{ak_rect, container_node, labeled_button, labeled_node, toggled};
 use ctk::{AlertContent, AlertSpacing, DialogAlign, DialogCatalog, DialogFooter, DialogFrame, DialogHeaderBar, DialogHeaderButton, DialogMotion, DialogPage, DialogResponse, ScrollAreaKey, ScrollView,
     DialogScrollArea, DialogSlot, DialogStyle, DialogSurface, Interaction, LocalHit, MountId, PaintCtx, SearchDialog, SearchDialogIds, SearchResult, SearchResultsScroll, StableTransformPool, hash_key};
+use crate::components::field::FieldMount;
 use crate::components::form::{
     BrushTypeFooter, Form, FormBinding, FormPart, FormStyle, FormTarget, StripScroll,
     brush_type_footer_height, paint_brush_type_footer,
@@ -1833,14 +1834,8 @@ where
                 };
                 let field_rect = Rect::new(left, rect.y + (rect.height - field_h) * 0.5, field_w, field_h);
                 let clear_side = search_clear.map_or(0.0, |_| field_h.min(field_rect.width));
-                let world = ctk::paint::MountedControl {
-                    hit,
-                    spec: ctk::paint::MountedFocus::Text.control(node, ctk_scene::CursorIcon::Text),
-                    shape: ctk::paint::MountedHitShape::Rect,
-                }.bind(ctx, owner, field_rect, full);
-                let state = ctx.interaction_for_owned(&owner, &hit, Some(node));
-                field.set_node(node);
-                field.place(world);
+                let mount = FieldMount { hit, node, owner, parent: dialog, rect: field_rect, clip: full };
+                let state = mount.bind(ctx, Some(field), true);
                 ctk::TextFieldView {
                     class: CapyTextInput::Field,
                     field,
@@ -1849,10 +1844,7 @@ where
                     placeholder: Some(placeholder),
                     invalid: false,
                 }.paint_with_trailing(ctx, theme, clear_side);
-                if ctx.declares_a11y() {
-                    ctx.a11y_owned(Some(dialog), node, owner, || field.accessibility("", placeholder, field_rect, false));
-                    ctx.a11y_owned(Some(node), ctk::a11y::text_run_id(node), owner, || field.text_run(field_rect));
-                }
+                mount.declare(ctx, field, "", placeholder, false);
                 if let Some((clear_btn, clear_node, clear_hit)) = search_clear && clear_side > 0.0 {
                     let clear_rect = Rect::new(field_rect.max_x() - clear_side, field_rect.y, clear_side, field_h);
                     let clear_hit_r = if drawer_header {
@@ -1903,19 +1895,13 @@ where
                     Some((field, node, hit)) => {
                         let invalid = panel.name_error.is_some();
                         let field_rect = Rect::new(title.x, title.y - m.spacing.xs, title.width.min(280.0), heading.line_height + m.spacing.xs * 2.0);
-                        let world = ctk::paint::MountedControl { hit, spec: ctk::paint::MountedFocus::Text.control(node, ctk_scene::CursorIcon::Text),
-                            shape: ctk::paint::MountedHitShape::Rect }.bind(ctx, owner, field_rect, rect);
-                        let state = ctx.interaction_for_owned(&owner, &hit, Some(node));
-                        field.set_node(node);
-                        field.place(world);
+                        let mount = FieldMount { hit, node, owner, parent: dialog, rect: field_rect, clip: rect };
+                        let state = mount.bind(ctx, Some(field), true);
                         ctk::TextFieldView { class: CapyTextInput::Field, field, rect: field_rect, state, placeholder: None, invalid }.paint(ctx, theme);
                         if panel.name_error.is_some() {
                             name_error_anchor.set(Some((rect, field_rect)));
                         }
-                        if ctx.declares_a11y() {
-                            ctx.a11y_owned(Some(dialog), node, owner, || field.accessibility("", panel.title, field_rect, invalid));
-                            ctx.a11y_owned(Some(node), ctk::a11y::text_run_id(node), owner, || field.text_run(field_rect));
-                        }
+                        mount.declare(ctx, field, "", panel.title, invalid);
                     }
                     None if !panel.title.is_empty() => {
                         if let Some((node, hit)) = rename {

@@ -177,7 +177,7 @@ impl<I: Copy + Eq> CardDragHost<I> {
                 dropped = Some(order);
                 Update::consumed().with_rebuild()
             }
-            GridStep::Moved | GridStep::Cancelled | GridStep::Transfer { .. } => Update::consumed().with_rebuild(),
+            GridStep::Moved | GridStep::Open | GridStep::Cancelled | GridStep::Transfer { .. } => Update::consumed().with_rebuild(),
         });
         if let Some(order) = dropped {
             self.drag.wait_for(order.clone(), seq());

@@ -5,6 +5,7 @@ use layer_ui::{
 use layer_ui_kit::components::bubble::{
     BubbleA11y, BubbleBinding, BubbleDown, BubbleFeedback, BubbleInteraction, BubbleTextures, paint_bubble,
 };
+use layer_ui_kit::components::row_drag::RowPull;
 use crate::{
     a11y,
     hit::{ComponentKey, PanelSlot},
@@ -90,14 +91,19 @@ impl BubblesController {
         let history = |fingers| settings?.color_history_tap(fingers).map(|action| AppIntent::from(UiAction::Color { action }));
         state.bubbles.interaction.contact_gesture(gesture, down, placements, viewport, history, || state.shell.next_action_seq())
     }
+    pub(crate) fn row_pull<'a>(
+        state: &'a mut HostState, layout: &crate::host::LayoutTree, viewport: [f32; 2],
+    ) -> RowPull<'a, impl FnOnce() -> u64 + 'a> {
+        let area = bubble_work_area(state.snapshot.as_deref(), layout.resolved.as_deref(), viewport);
+        state.bubbles.interaction.set_work_area(area);
+        let (live, placements) = state.snapshot.as_deref().map_or((&[][..], &[][..]), |s| (&s.bubbles[..], &s.bubble_placements[..]));
+        RowPull { bubbles: &mut state.bubbles.interaction, live, placements, next_action_seq: || state.shell.next_action_seq() }
+    }
     pub(crate) fn track_pull_in(
         state: &mut HostState, layout: &crate::host::LayoutTree, event: &PointerEvent,
     ) -> (ctk::PullStep, Update<AppIntent>) {
-        let area = bubble_work_area(state.snapshot.as_deref(), layout.resolved.as_deref(), event.viewport);
-        state.bubbles.interaction.set_work_area(area);
-        let live: &[BubblePresentation] = state.snapshot.as_deref().map_or(&[], |s| &s.bubbles[..]);
-        let placements = state.snapshot.as_deref().map_or(&[][..], |s| &s.bubble_placements[..]);
-        state.bubbles.interaction.track_pull(event, live, placements, || state.shell.next_action_seq())
+        let pull = Self::row_pull(state, layout, event.viewport);
+        pull.bubbles.track_pull(event, pull.live, pull.placements, pull.next_action_seq)
     }
 }
 

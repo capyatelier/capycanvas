@@ -37,7 +37,7 @@ const STORED_INTERACTION_ALLOW: [(&str, usize, &str); 16] = [
     ("layer-ui-owner/src/owner_state.rs", 1, "input, not state: OwnerMsg::Key carries whether the key is pressed"),
 ];
 
-const PHASE_AND_DEVICE_ALLOW: [(&str, usize, &str); 25] = [
+const PHASE_AND_DEVICE_ALLOW: [(&str, usize, &str); 24] = [
     ("layer-ui-app/src/brush_settings.rs", 1, "audit 2-3: per-phase and per-device branches move onto ctk claims and gesture tokens"),
     ("layer-ui-app/src/bubbles.rs", 1, "audit 2-3: per-phase and per-device branches move onto ctk claims and gesture tokens"),
     ("layer-ui-app/src/calibration.rs", 2, "audit 2-3: per-phase and per-device branches move onto ctk claims and gesture tokens"),
@@ -53,7 +53,6 @@ const PHASE_AND_DEVICE_ALLOW: [(&str, usize, &str); 25] = [
     ("layer-ui-app/src/panels/palettes.rs", 1, "audit 2-3: per-phase and per-device branches move onto ctk claims and gesture tokens"),
     ("layer-ui-app/src/panels/proof.rs", 5, "audit 2-3: per-phase and per-device branches move onto ctk claims and gesture tokens"),
     ("layer-ui-app/src/panels/properties.rs", 5, "audit 2-3: per-phase and per-device branches move onto ctk claims and gesture tokens"),
-    ("layer-ui-app/src/panels/tool_set.rs", 2, "audit 2-3: per-phase and per-device branches move onto ctk claims and gesture tokens"),
     ("layer-ui-app/src/panels/tool_settings.rs", 1, "audit 2-3: per-phase and per-device branches move onto ctk claims and gesture tokens"),
     ("layer-ui-app/src/panels/toolbar.rs", 5, "audit 2-3: per-phase and per-device branches move onto ctk claims and gesture tokens"),
     ("layer-ui-app/src/phone.rs", 9, "audit 2-3: per-phase and per-device branches move onto ctk claims and gesture tokens"),
@@ -887,4 +886,54 @@ fn g24_async_results_reach_the_ui_through_ctk_async_results() {
     ]);
     assert_eq!(untracked_async_result_reads("self.state.gallery_thumbs.peek(&key).map(|(_, tex, _)| *tex)"), 1);
     assert_eq!(untracked_async_result_reads("while let Some(next) = chars.peek() {"), 0);
+}
+
+const APP_ROW_DRAG_ALLOW: [(&str, usize, &str); 5] = [
+    ("layer-ui-app/src/panels/gradient.rs", 1, "a colour stop's press becomes a drag"),
+    ("layer-ui-app/src/panels/layers.rs", 1, "layer rows tell a swipe from a drag; moves with multiple selection"),
+    ("layer-ui-app/src/phone.rs", 1, "which contacts scroll a phone sheet's content"),
+    ("layer-ui-app/src/scene.rs", 1, "the settings bar's press becomes a move"),
+    ("layer-ui-app/src/workspace.rs", 1, "a dock tab's press becomes a drag"),
+];
+
+fn app_row_drag(line: &str) -> usize { count(line, &[".moved_past(", "allows_drag_scroll("]) }
+
+fn app_spring_opening(line: &str) -> usize { count(line, &["SPRING_LOAD_NS", "SpringLoad"]) }
+
+fn cached_hit_rects(line: &str) -> usize {
+    let cell = line.split_once("Cell<").is_some_and(|(before, kept)| {
+        kept.contains("Rect") && !before.trim_end_matches("Ref").ends_with(|c: char| c.is_ascii_alphanumeric())
+    });
+    usize::from(cell && !line.starts_with("let "))
+}
+
+fn unscrolled_lookup(line: &str) -> usize {
+    if line.contains("&[]") { count(line, &["hit_path(", "rect_of(", "visible_rect(", "drop_target_at("]) } else { 0 }
+}
+
+#[test]
+fn g25_row_drags_find_their_targets_and_open_them_through_ctk() {
+    let app = &APP_AND_KIT[..1];
+    assert_allowed("G25 app drag thresholds; use layer-ui-kit's RowDrag or a ctk drag", scan_in(app, app_row_drag), &APP_ROW_DRAG_ALLOW);
+    assert_allowed("G25 app spring opening; use ctk::GridHit::Opens", scan_in(app, app_spring_opening), &[
+        ("layer-ui-app/src/host.rs", 1, "Quick Menu tabs open under a held pen, not under a dragged row"),
+    ]);
+    assert_allowed("G25 hit rectangles kept from paint; use rect_of or ctk::drop_target_at", scan_in(app, cached_hit_rects), &[
+        ("layer-ui-app/src/host.rs", 2, "where a tool bar's More menu and an opening Gallery drawing start from"),
+    ]);
+    assert_allowed("G25 hit tests that ignore scrolling", scan_in(app, unscrolled_lookup), &[
+        ("layer-ui-app/src/brush_settings.rs", 1, "the pen button opened from a command, before any scroll offset is presented"),
+    ]);
+    for planted in ["|| event.moved_past(press.reorder.press()))", "if allows_drag_scroll(ev.source) && policy.can_reveal() {"] {
+        assert_eq!(app_row_drag(planted), 1, "{planted}");
+    }
+    for planted in ["now_ns.saturating_add(ctk::SPRING_LOAD_NS),", "AppIntent::ScheduleLibrarySpringLoad(target) => {"] {
+        assert_eq!(app_spring_opening(planted), 1, "{planted}");
+    }
+    for planted in ["chip_rects: RefCell<Vec<(usize, SetKey, Rect)>>,", "panel_bounds: Cell<Rect>,"] {
+        assert_eq!(cached_hit_rects(planted), 1, "{planted}");
+    }
+    assert_eq!(cached_hit_rects("ctx: &mut PanelContentContext<'_>, rect: Rect, cell: PaletteCell<'_>, rows: &[Rect],"), 0);
+    assert_eq!(unscrolled_lookup("let (routed, _) = ctx.hits().hit_path(pos, &[]).find(|(routed, _)| {"), 1);
+    assert_eq!(unscrolled_lookup("ctx.hits.hit_path(event.pos, ctx.scroll_offsets).find(|(r, _)| r.owner == *source)"), 0);
 }

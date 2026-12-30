@@ -7,7 +7,7 @@ use crate::anim::Transition;
 use crate::component::ScrollView;
 use crate::dispatch::{OptimisticValue, PointerEvent};
 use crate::paint::PaintCtx;
-use crate::reorder::{ReorderDrag, ReorderStep, SLOT_REST_NS};
+use crate::reorder::{ReorderDrag, ReorderStep, SLOT_REST_NS, SpringLoad};
 use crate::style::MotionTokens;
 use crate::tree::hash_key;
 use crate::update::Update;
@@ -201,6 +201,7 @@ impl<K: Copy + Eq + Hash> Arrangement<K> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum GridHit<K, T = ()> {
     Target(T),
+    Opens { target: T, key: u64 },
     Before(Option<K>),
     RestBefore(Option<K>),
     Keep,
@@ -216,6 +217,7 @@ pub enum GridEvent<'a, K> {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum GridStep<K, T = ()> {
     Moved,
+    Open,
     Drop { moving: Vec<K>, before: Option<K>, order: Vec<K> },
     Transfer { moving: Vec<K>, target: T },
     Cancelled,
@@ -406,6 +408,11 @@ impl<K: Copy + Eq + Hash> GridDrag<K> {
         now_ns: u64,
         update: &mut Update<GridStep<K, T>>,
     ) -> bool {
+        match held.reorder.spring_over(if let GridHit::Opens { key, .. } = hit { Some(key) } else { None }, now_ns) {
+            SpringLoad::Idle => {}
+            SpringLoad::Due(due) => *update = std::mem::take(update).with_pointer_tick(due),
+            SpringLoad::Open => update.push_intent(GridStep::Open),
+        }
         match hit {
             GridHit::Before(target) => {
                 held.rest_before = None;
@@ -443,7 +450,7 @@ impl<K: Copy + Eq + Hash> GridDrag<K> {
                 }
                 false
             }
-            GridHit::Target(_) | GridHit::Keep | GridHit::Outside => {
+            GridHit::Target(_) | GridHit::Opens { .. } | GridHit::Keep | GridHit::Outside => {
                 held.rest_before = None;
                 false
             }
@@ -476,7 +483,7 @@ impl<K: Copy + Eq + Hash> GridDrag<K> {
         keys: &[K],
         ack: u64,
         mut scroll: Option<(&mut ScrollView, ScrollBinding)>,
-        locate: impl Fn([f32; 2], f32, &Arrangement<K>) -> GridHit<K, T>,
+        locate: impl FnOnce([f32; 2], f32, &Arrangement<K>) -> GridHit<K, T>,
     ) -> Update<GridStep<K, T>> {
         let event_now = match event {
             GridEvent::Lift { event, .. } | GridEvent::Pointer(event) => event.now_ns,
@@ -531,7 +538,7 @@ impl<K: Copy + Eq + Hash> GridDrag<K> {
                         self.landing = Some((held.grabbed, event.now_ns.saturating_add(LANDING_NS)));
                         let hit = locate(pos, scroll_y(&scroll), &held.arrangement);
                         match hit {
-                            GridHit::Target(target) => {
+                            GridHit::Target(target) | GridHit::Opens { target, .. } => {
                                 update.push_intent(GridStep::Transfer { moving: held.arrangement.moving, target });
                             }
                             GridHit::Outside => {
@@ -1426,6 +1433,35 @@ mod tests {
             let _ = drag.slot_at(&keys, slot);
         }
         assert_eq!(OPS.with(Cell::get), 0, "visible slot lookup does zero key comparisons");
+    }
+
+    #[test]
+    fn a_held_card_opens_the_target_it_rests_on_and_a_release_or_cancel_never_does() {
+        let keys = [1u32, 2, 3];
+        let over = |pos: [f32; 2], _: f32, _: &Arrangement<u32>| match pos[0] {
+            x if x < 100. => GridHit::Keep,
+            x => GridHit::Opens { target: x as u32, key: x as u64 },
+        };
+        let lifted = || {
+            let mut drag = GridDrag::new();
+            let _ = drag.step(GridEvent::Lift { key: 1, moving: vec![1], grab: Rect::new(0., 0., 50., 50.), event: &mouse(PointerPhase::Down, [10., 10.], 0) }, &keys, 0, None, over);
+            drag
+        };
+        let steps = |drag: &mut GridDrag<u32>, phase, x, now_ns| {
+            let update = drag.step(GridEvent::Pointer(&mouse(phase, [x, 10.], now_ns)), &keys, 0, None, over);
+            (update.intents_iter().cloned().collect::<Vec<_>>(), update.pointer_tick)
+        };
+        let late = 9 * crate::SPRING_LOAD_NS;
+        let mut drag = lifted();
+        assert_eq!(steps(&mut drag, PointerPhase::Move, 120., 10).1, Some(10 + crate::SPRING_LOAD_NS));
+        assert!(steps(&mut drag, PointerPhase::Move, 120., 10 + crate::SPRING_LOAD_NS).0.contains(&GridStep::Open));
+        assert!(!steps(&mut drag, PointerPhase::Move, 120., late).0.contains(&GridStep::Open));
+        assert_eq!(steps(&mut drag, PointerPhase::Up, 120., late + 1).0, [GridStep::Transfer { moving: vec![1], target: 120 }]);
+        for (phase, last) in [(PointerPhase::Up, GridStep::Transfer { moving: vec![1], target: 120 }), (PointerPhase::Cancel, GridStep::Cancelled)] {
+            let mut drag = lifted();
+            let _ = steps(&mut drag, PointerPhase::Move, 120., 10);
+            assert_eq!(steps(&mut drag, phase, 120., late).0, [last]);
+        }
     }
 
     #[test]

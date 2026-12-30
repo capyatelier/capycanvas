@@ -172,6 +172,10 @@ sheet keep their own scrolling and row swipes.
   palettes and Quick Menu tab cards share `ctk::GridDrag` for grid reordering
   (tab cards drag immediately with mouse or from their corner grip, and after a
   hold on touch or pen).
+- A dragged row opens the target it rests on when its owner returns
+  `ctk::GridHit::Opens`; the drag reports `GridStep::Open` after
+  `SPRING_LOAD_NS` and needs no app timer. Brush and set rows of the Brushes
+  drawer and the Tool Set drag through the kit's `RowDrag`.
 - Panel scrollbars appear for mouse interaction. Pen and touch hide them and
   leave the panel edge available to grab handles. Switching devices preserves
   the scroll position and viewport size.

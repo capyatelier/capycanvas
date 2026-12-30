@@ -111,6 +111,9 @@ impl PullOut {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum ReorderStep { Moved([f32; 2]), Dropped([f32; 2]), Cancelled }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SpringLoad { Idle, Due(u64), Open }
+
 #[derive(Clone, Copy, Debug)]
 pub struct ReorderDrag<S> {
     pub drag: DirectDrag<S>,
@@ -118,11 +121,12 @@ pub struct ReorderDrag<S> {
     contact: PointerSource,
     moved_ns: u64,
     rest: Option<(usize, u64)>,
+    spring: Option<(u64, Option<u64>)>,
 }
 
 impl<S> ReorderDrag<S> {
     pub fn pickup(source: S, event: &PointerEvent, grab: Rect) -> Self {
-        Self { drag: DirectDrag::pointer(source, event, [grab.x, grab.y]), grab, contact: event.source, moved_ns: event.now_ns, rest: None }
+        Self { drag: DirectDrag::pointer(source, event, [grab.x, grab.y]), grab, contact: event.source, moved_ns: event.now_ns, rest: None, spring: None }
     }
 
     pub fn source(&self) -> &S { &self.drag.payload }
@@ -165,6 +169,15 @@ impl<S> ReorderDrag<S> {
     pub fn rested_slot(&self, now_ns: u64) -> Option<usize> {
         let (slot, since) = self.rest?;
         (self.drag.is_released() || now_ns >= since.saturating_add(SLOT_REST_NS)).then_some(slot)
+    }
+
+    pub fn spring_over(&mut self, target: Option<u64>, now_ns: u64) -> SpringLoad {
+        if self.spring.map(|(over, _)| over) != target { self.spring = target.map(|target| (target, Some(now_ns))); }
+        let Some((_, waiting)) = self.spring.as_mut() else { return SpringLoad::Idle };
+        let Some(due) = waiting.map(|since| since.saturating_add(SPRING_LOAD_NS)) else { return SpringLoad::Idle };
+        if now_ns < due { return SpringLoad::Due(due); }
+        *waiting = None;
+        SpringLoad::Open
     }
 
     fn edge_direction(&self, viewport: Rect) -> f32 {
@@ -357,6 +370,20 @@ mod tests {
         assert_eq!(drag.rest_over(Some(5), 5_000), Some(5_000 + SLOT_REST_NS));
         let _ = drag.track(&at(PointerPhase::Up, 6_000), || 0);
         assert_eq!(drag.rested_slot(6_000), Some(5));
+    }
+
+    #[test]
+    fn resting_over_a_target_opens_it_once_and_a_new_target_waits_again() {
+        let down = PointerEvent::touch(1, PointerPhase::Down, [50., 200.], [400., 600.], 0);
+        let mut drag = ReorderDrag::pickup(0u8, &down, Rect::new(0., 150., 100., 100.));
+        assert_eq!(drag.spring_over(None, 500), SpringLoad::Idle);
+        assert_eq!(drag.spring_over(Some(7), 1_000), SpringLoad::Due(1_000 + SPRING_LOAD_NS));
+        assert_eq!(drag.spring_over(Some(7), 2_000), SpringLoad::Due(1_000 + SPRING_LOAD_NS));
+        assert_eq!(drag.spring_over(Some(8), 3_000), SpringLoad::Due(3_000 + SPRING_LOAD_NS));
+        assert_eq!(drag.spring_over(Some(8), 3_000 + SPRING_LOAD_NS), SpringLoad::Open);
+        assert_eq!(drag.spring_over(Some(8), 9 * SPRING_LOAD_NS), SpringLoad::Idle);
+        assert_eq!(drag.spring_over(None, 9 * SPRING_LOAD_NS), SpringLoad::Idle);
+        assert_eq!(drag.spring_over(Some(8), 10 * SPRING_LOAD_NS), SpringLoad::Due(11 * SPRING_LOAD_NS));
     }
 
     #[test]

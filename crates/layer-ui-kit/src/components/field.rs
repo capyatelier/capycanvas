@@ -1,7 +1,38 @@
-use ctk::{Interaction, PaintCtx, SurfaceTone, TextFieldKind, TextInputCatalog, TextInputStyle};
-use ctk_scene::{Radii, Rect};
+use std::hash::Hash;
+
+use accesskit::NodeId;
+use ctk::paint::{MountedControl, MountedFocus, MountedHitShape};
+use ctk::{Interaction, LocalHit, PaintCtx, SurfaceTone, TextField, TextFieldKind, TextInputCatalog, TextInputStyle};
+use ctk_scene::{CursorIcon, Radii, Rect};
 
 use crate::{CapyTextInput, CapyTheme};
+
+pub struct FieldMount<O> {
+    pub hit: LocalHit,
+    pub node: NodeId,
+    pub owner: O,
+    pub parent: NodeId,
+    pub rect: Rect,
+    pub clip: Rect,
+}
+
+impl<O: Copy + Eq + Hash> FieldMount<O> {
+    pub fn bind(&self, ctx: &mut PaintCtx<'_, LocalHit, O>, field: Option<&TextField>, enabled: bool) -> Interaction {
+        let control = MountedControl { hit: self.hit, spec: MountedFocus::Text.control(self.node, CursorIcon::Text), shape: MountedHitShape::Rect };
+        let shown = enabled.then(|| control.bind(ctx, self.owner, self.rect, self.clip)).flatten();
+        if let Some(field) = field {
+            field.set_node(self.node);
+            field.place(shown);
+        }
+        ctx.interaction_for_owned(&self.owner, &self.hit, Some(self.node)).with(Interaction::DISABLED, !enabled)
+    }
+
+    pub fn declare(&self, ctx: &mut PaintCtx<'_, LocalHit, O>, field: &TextField, author: &str, name: &str, invalid: bool) {
+        if !ctx.declares_a11y() { return; }
+        ctx.a11y_owned_scrolled(Some(self.parent), self.node, self.owner, self.rect, self.clip, || field.accessibility(author, name, self.rect, invalid));
+        ctx.a11y_owned_scrolled(Some(self.node), ctk::a11y::text_run_id(self.node), self.owner, self.rect, self.clip, || field.text_run(self.rect));
+    }
+}
 
 #[derive(Clone, Copy, Debug)]
 pub struct FieldFrame {
