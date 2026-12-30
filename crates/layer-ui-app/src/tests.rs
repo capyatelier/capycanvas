@@ -362,6 +362,13 @@ pub(super) fn snap_from(session: &mut UiSession<DummyRenderer>, prev: Option<&Ui
     Arc::new(published_snapshot(session, prev, seq))
 }
 
+pub(super) fn unsaved_dot(command: &DrawCmd) -> Option<ctk_scene::Rect> {
+    match command {
+        DrawCmd::QuadSdf { rect, radii, .. } if [rect.width, rect.height] == [6., 6.] && radii.0 == [3.; 4] => Some(*rect),
+        _ => None,
+    }
+}
+
 pub(super) fn snapshot_of(session: &mut UiSession<DummyRenderer>) -> UiSnapshot {
     published_snapshot(session, None, 0)
 }

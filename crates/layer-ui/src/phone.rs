@@ -2327,7 +2327,7 @@ pub struct PhoneMenuView {
 impl PhoneMenu {
     pub fn view(&self, drawings: &crate::DrawingSelector, platform: crate::Platform, localization: &crate::Localizer) -> PhoneMenuView {
         let mut menu = self.list.clone();
-        menu.sections.insert(0, vec![drawings.page.clone()]);
+        menu.sections[0].insert(0, drawings.page.clone());
         let mut pages = PhoneMenuNavigation::pages(&menu);
         pages.push(PhoneMenuPage {
             route: PhoneMenuRoute { page: Some(crate::MenuPageId::OneFingerDrag), path: Vec::new() },
@@ -2427,6 +2427,7 @@ impl<R: layer_render::CanvasRenderer> crate::UiSession<R> {
     pub fn phone_menu(&self) -> Option<PhoneMenu> {
         self.phone_layout()?;
         let mut primary = self.application_menu(crate::ApplicationMenu::Primary);
+        let save = primary.save_row();
         let mut sections = primary.sections.split_off(2);
         let fixed = self.state().workspace.layout.fixed_settings();
         let grid = self.state().effective_phone_grid();
@@ -2452,6 +2453,7 @@ impl<R: layer_render::CanvasRenderer> crate::UiSession<R> {
         if !pickers.is_empty() {
             sections.insert(0, pickers);
         }
+        sections.insert(0, save.into_iter().collect());
         let list = crate::ContextMenu { title: primary.title.clone(), sections };
         let commands = phone_menu_footer_commands(self.state().platform)
             .iter()

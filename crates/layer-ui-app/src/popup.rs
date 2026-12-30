@@ -92,6 +92,10 @@ impl AppPopupKey {
             if previous.is_some_and(|old| !snap.context_menu_changed(old)) { return None; }
             return snap.context_menu(target).map(Cow::Owned);
         }
+        if *self == Self::Application(ApplicationMenu::Primary) {
+            let menu = snap.main_menu()?;
+            return (previous.and_then(UiSnapshot::main_menu).as_ref() != Some(&menu)).then_some(Cow::Owned(menu));
+        }
         let model = self.published_model(snap)?;
         (previous.and_then(|old| self.published_model(old)) != Some(model)).then_some(Cow::Borrowed(model))
     }

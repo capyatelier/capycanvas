@@ -2171,6 +2171,7 @@ impl PhoneComponent {
         let chrome = inputs.read(|ctx| ctx.frame().chrome);
         let order = inputs.read(|ctx| ctx.frame().window_control_order);
         let color_pair = inputs.read(|ctx| ctx.frame().snapshot.map(|s| crate::panels::color::color_pair(s, None)));
+        let unsaved = inputs.read(|ctx| ctx.frame().snapshot.and_then(|s| s.unsaved_mark(&[], None))) == Some(layer_ui::UnsavedMark::MainMenu);
         let pager_offset = f32::from_bits(inputs.read(|ctx| {
             let off = ctx.state().phone.pager.offset_px(ctx.frame().now_ns);
             if off.abs() > f32::EPSILON { off.to_bits() } else { 0 }
@@ -2197,8 +2198,8 @@ impl PhoneComponent {
             PhoneGridReorder { from: drag.source().1, target: *target, ghost: drag.ghost(), removing: false }
         });
         inputs.publish(
-            (out, mount, layout, view, loc, theme, chrome, order, color_pair, pager_offset, neighbor_indices, reorder),
-            |ctx, (out, mount, layout, view, loc, theme, chrome, order, color_pair, pager_offset, neighbor_indices, reorder)| {
+            (out, mount, layout, view, loc, theme, chrome, order, color_pair, unsaved, pager_offset, neighbor_indices, reorder),
+            |ctx, (out, mount, layout, view, loc, theme, chrome, order, color_pair, unsaved, pager_offset, neighbor_indices, reorder)| {
                 let allocator = &ctx.state().allocator;
                 let pager_tr = if layout.landscape { [0.0, pager_offset] } else { [pager_offset, 0.0] };
                 let grid_tx = (pager_offset.abs() > f32::EPSILON).then(|| {
@@ -2223,7 +2224,7 @@ impl PhoneComponent {
                 let grid_offers = ctx.frame().snapshot.and_then(|s| s.controls.surface(ControlSurface::PhoneGrid));
                 let parts = mount_phone_bar(out, ComponentKey::Phone, mount, &theme, &PhoneBarContent {
                     layout: &layout, view: &view, grid_offers, reorder, grid_transform: grid_tx, grid_offset: pager_tr, neighbor_grid,
-                    color_pair, chrome, window_control_order: order, loc: loc.as_ref(),
+                    color_pair, unsaved, chrome, window_control_order: order, loc: loc.as_ref(),
                 });
                 ctx.state().parts_builder.publish(mount, crate::targets::MountedParts::Phone(parts));
             },

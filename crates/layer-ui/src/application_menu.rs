@@ -375,6 +375,22 @@ impl<R: CanvasRenderer> UiSession<R> {
 
 const ZOOM_LEVELS: [f32; 5] = [0.25, 0.5, 1.0, 2.0, 4.0];
 
+impl ContextMenu {
+    pub(crate) fn drawings_row(&self) -> Option<ContextMenuItem> {
+        let drawings = self.sections.first()?;
+        let name = &drawings.iter().find(|row| row.selected == Some(true))?.label;
+        let hint = if drawings.len() > 1 { drawings.len().to_string() } else { String::new() };
+        Some(ContextMenuItem { hint, ..ContextMenuItem::submenu(name, self.sections.clone()) })
+    }
+
+    pub(crate) fn save_row(&self) -> Option<ContextMenuItem> {
+        let save = UiAction::Invoke { command: CommandId::SaveDocument };
+        let commands = self.sections.iter().flatten().flat_map(|menu| &menu.sections).flatten();
+        let row = commands.into_iter().find(|item| item.action.as_ref() == Some(&save))?;
+        Some(ContextMenuItem { icon: Some("layer-save-document-symbolic".into()), ..row.clone() })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -606,6 +606,9 @@ impl HeaderLayout {
         self.zones[zone.index()].insert(index, entry);
         Ok(())
     }
+    fn is_drawing_name(&self, id: u32) -> bool {
+        self.entry(id).is_ok_and(|entry| entry.item == HeaderItem::DocumentTitle)
+    }
     pub fn remove(&mut self, id: u32) -> Result<(), String> {
         let (zone, index) = self
             .location(id)
@@ -633,6 +636,9 @@ pub enum HeaderMenuPresentation {
     MainMenu,
     Overflow { zone: HeaderZone, labels: bool },
 }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UnsavedMark { Name, MainMenu, Overflow(HeaderZone), Window }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct HeaderPresentation {
@@ -707,7 +713,7 @@ impl HeaderGeometry {
         let hidden = self.hidden.iter().zip(self.overflow).flat_map(|(ids, bounds)| {
             bounds.into_iter().flat_map(move |bounds| ids.iter().map(move |&id| HeaderItemBounds { id, bounds }))
         });
-        self.items.iter().copied().chain(hidden).filter(|item| model.entry(item.id).is_ok())
+        self.items.iter().copied().chain(hidden.filter(|item| !model.is_drawing_name(item.id))).filter(|item| model.entry(item.id).is_ok())
     }
 
     pub fn menu_presentation(&self, model: &HeaderLayout, compact_threshold: f32) -> HeaderMenuPresentation {
@@ -919,6 +925,25 @@ pub fn format_window_title(
 }
 
 impl UiSnapshot {
+    pub fn unsaved_mark(&self, shown: &[HeaderItemBounds], menu: Option<HeaderMenuPresentation>) -> Option<UnsavedMark> {
+        if !crate::DocumentTab::active_or_first(&self.document.tabs)?.modified { return None; }
+        if self.phone_bar.is_some() { return Some(UnsavedMark::MainMenu); }
+        if shown.iter().any(|item| self.layout.workspace.layout.header.is_drawing_name(item.id)) { return Some(UnsavedMark::Name); }
+        match menu? {
+            HeaderMenuPresentation::MenuBar => None,
+            HeaderMenuPresentation::MainMenu => Some(UnsavedMark::MainMenu),
+            HeaderMenuPresentation::Overflow { zone, .. } => Some(UnsavedMark::Overflow(zone)),
+            HeaderMenuPresentation::None => Some(UnsavedMark::Window),
+        }
+    }
+
+    pub fn main_menu(&self) -> Option<ContextMenu> {
+        let mut menu = self.application_menu(ApplicationMenu::Primary)?.clone();
+        let (name, save) = (self.drawing_selector_menu.as_deref().and_then(ContextMenu::drawings_row), menu.save_row());
+        menu.sections.insert(0, name.into_iter().chain(save).collect());
+        Some(menu)
+    }
+
     pub fn header_overflow_menu(&self, geometry: &HeaderGeometry, zone: usize) -> Option<ContextMenu> {
         let hidden = geometry.hidden.get(zone)?;
         let header = &self.layout.workspace.layout.header;
@@ -930,7 +955,7 @@ impl UiSnapshot {
             let label = view.map_or_else(|| entry.item.localized_label(loc), |v| v.label.clone());
             use HeaderItem as I;
             Some(match entry.item {
-                I::Menu | I::MenuLabels => ContextMenuItem::submenu(&label, self.application_menu(ApplicationMenu::Primary)?.sections.clone()),
+                I::Menu | I::MenuLabels => ContextMenuItem::submenu(&label, self.main_menu()?.sections),
                 I::Workspaces => ContextMenuItem::submenu(&label, self.workspace_switcher_menu.as_deref()?.sections.clone()),
                 I::Clock | I::Battery | I::Space => ContextMenuItem::submenu(&label, Vec::new()),
                 I::Capy | I::Settings | I::Fullscreen => ContextMenuItem::command(label, entry.item.activation(*id)?),

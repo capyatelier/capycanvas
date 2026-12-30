@@ -227,7 +227,7 @@ fn header_end_pad(height: f32, control_height: f32, min_pad: f32) -> f32 {
 }
 
 fn paint_header_menu_bar<T, O>(
-    ctx: &mut PaintCtx<'_, T, O>, theme: &CapyTheme, rect: Rect, compact_icon_size: Option<f32>,
+    ctx: &mut PaintCtx<'_, T, O>, theme: &CapyTheme, rect: Rect, compact: Option<(f32, bool)>,
     loc: &Localizer, open: Option<ApplicationMenu>,
     mut on_item: impl FnMut(&mut PaintCtx<'_, T, O>, ApplicationMenu, &str, Rect) -> Interaction,
 ) {
@@ -236,7 +236,7 @@ fn paint_header_menu_bar<T, O>(
         let selected = open == Some(menu);
         let state = on_item(ctx, menu, label, r).with(Interaction::SELECTED, selected);
         let style = theme.button_style(CapyButton::Header, ctx.tone, state);
-        let radius = if compact_icon_size.is_some() { layer_ui::tile_corner_radius(r.width, r.height) } else { (r.height * 0.5).min(m.radius.control) };
+        let radius = if compact.is_some() { layer_ui::tile_corner_radius(r.width, r.height) } else { (r.height * 0.5).min(m.radius.control) };
         let base_fill = if selected && !state.is_disabled() { c.text.with_alpha(0.16) } else { Color::TRANSPARENT };
         paint_glass_tile_state(ctx, theme, r, GlassTileStateSpec {
             radii: Radii::uniform(radius),
@@ -250,9 +250,10 @@ fn paint_header_menu_bar<T, O>(
             transition: style.transition,
         }, state);
         let fg = if state.is_disabled() { c.text.with_alpha(theme.metrics.field.disabled_opacity) } else { c.text };
-        if let Some(size) = compact_icon_size {
+        if let Some((size, unsaved)) = compact {
             let size = size.min(r.height - 2.0 * m.header_chrome_pad).max(m.icon.sm);
             ctx.declare(r).icon(m.icons.menu, fg, Some(size)).finish();
+            if unsaved { super::controls::paint_unsaved_dot(ctx, theme, r); }
         } else {
             let width = (r.width - m.spacing.lg * 2.0).max(8.0);
             let height = m.typography.label.line_height;
@@ -261,7 +262,7 @@ fn paint_header_menu_bar<T, O>(
                 .text_truncate(TextTruncate::Ellipsis).max_lines(Some(1)).finish();
         }
     };
-    if compact_icon_size.is_some() {
+    if compact.is_some() {
         item(ApplicationMenu::Primary, ApplicationMenu::Primary.localized_label(loc).as_ref(), rect);
     } else {
         let height = m.control_height.min(rect.height);
@@ -2123,6 +2124,7 @@ mod tests {
                 fn key(&self) -> u8 { 1 }
                 fn build(&mut self, _: &mut ctk::BuildInputs<'_, '_, Self>, out: &mut PaintCtx<'_, ctk::LocalHit, u8>) {
                     let content = mounted::HeaderContent {
+                        unsaved_mark: None,
                         drag: None, edit_drag: None, canvas_info: false,
                         model: HeaderModel {
                             header: self.model.header, loc: self.model.loc, tabs: self.model.tabs,
@@ -2338,7 +2340,7 @@ mod tests {
         let mut receipt = None;
         let cmds = capture_cmds(frame.viewport, |out| {
             let mount = out.mount_id(&1).unwrap();
-            let content = mounted::HeaderContent { geometry, model, drag: None, edit_drag: None, canvas_info: true, tools: &[], header_offers: None, color_pair: None, active_workspace,
+            let content = mounted::HeaderContent { geometry, model, unsaved_mark: None, drag: None, edit_drag: None, canvas_info: true, tools: &[], header_offers: None, color_pair: None, active_workspace,
                 workspace_fallback: MessageId::WORKSPACE_WORKSPACES, workspace_ready: true, settings_open: false,
                 zen_mode: false, zen_icon: "capy-looking-up", drawer: None, fixed_settings: false, zen_hidden: false, open_menu: None };
             receipt = mounted::mount_header(out, 1, mount, frame, Some(content)).1.workspace_switcher;

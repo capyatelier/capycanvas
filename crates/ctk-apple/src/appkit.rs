@@ -830,7 +830,10 @@ impl NativeWindow for AppKitWindow {
             ShellCmd::ToggleMaximize => self.titlebar_double_click(),
             ShellCmd::SetFullscreen(fullscreen) if *fullscreen != self.fullscreen() => self.window.toggleFullScreen(None),
             ShellCmd::SetLogicalSize([width, height]) => self.window.setContentSize(NSSize::new(f64::from(*width), f64::from(*height))),
-            ShellCmd::SetTitle(title) => self.window.setTitle(&NSString::from_str(title)),
+            ShellCmd::SetTitle(title) => {
+                self.window.setTitle(&NSString::from_str(&title.text));
+                self.window.setDocumentEdited(title.edited);
+            }
             _ => {}
         }
     }

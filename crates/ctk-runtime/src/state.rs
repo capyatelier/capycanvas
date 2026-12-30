@@ -1681,6 +1681,9 @@ pub struct SystemBars {
     pub light_icons: bool,
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct WindowTitle { pub text: String, pub edited: bool }
+
 pub enum ShellCmd {
     Minimize,
     Maximize,
@@ -1690,7 +1693,7 @@ pub enum ShellCmd {
     StartMove(PressGrant),
     ShowWindowMenu([f32; 2]),
     SetLogicalSize([u32; 2]),
-    SetTitle(String),
+    SetTitle(WindowTitle),
     SetCursor(ctk::CursorDecision),
     OpenPopup(PopupOpenSpec),
     ClosePopup { slot: PopupSlot, generation: u64 },

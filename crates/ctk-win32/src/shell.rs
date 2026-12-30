@@ -1367,7 +1367,7 @@ impl ShellState {
                     place_client_in_work_area(hwnd, [w, h], SET_WINDOW_POS_FLAGS(0));
                 }
                 ShellCmd::SetTitle(title) => {
-                    let wide = to_wide_null(&title);
+                    let wide = to_wide_null(&title.text);
                     let _ = unsafe { SetWindowTextW(hwnd, PCWSTR(wide.as_ptr())) };
                 }
                 ShellCmd::SetUnsavedWork(_) => {}

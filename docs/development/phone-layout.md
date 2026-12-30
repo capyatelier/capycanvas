@@ -323,10 +323,13 @@ their screen or sheet; Zen closes the menu and hides the controls.
 The scrolling list starts with the workspace switcher row (pills in the
 switcher well with ⋮ opening **Window → Workspaces** in place; switching keeps
 the menu open), followed by the current drawing's unsaved dot, name and open
-count (opening **Drawings** in place). When Sketch's fixed-settings mode omits
-Select or Filters from the grid, those pickers appear above the separator that
-precedes File through Window. Choosing a panel in Window opens that panel as a
-sheet.
+count (opening **Drawings** in place) and **Save**, which is **File → Save** for
+that drawing. When Sketch's fixed-settings mode omits Select or Filters from the
+grid, those pickers appear above the separator that precedes File through
+Window. Choosing a panel in Window opens that panel as a sheet.
+
+While the current drawing is unsaved, the ☰ tile carries the same dot in its
+upper right corner ([unsaved mark](../ui/document-tabs.md#unsaved-mark)).
 
 **Drawings** lists documents in tab order with the current check in the gutter,
 unsaved dots, middle-ellipsized titles and a close button per row (keeping the
@@ -346,11 +349,9 @@ ellipsis intent (`PhoneAction::Menu`, `MenuSelect`, `MenuBack`, `MenuOpen`,
 `MenuActivate`). Closing clears the stack; menu changes return to a surviving
 ancestor; `MenuActivate` rejects retired pages.
 
-On larger layouts, the Main Menu adds what the title bar leaves out: the
-drawing row when the title bar shows no drawing tabs, and the workspace
-switcher when it shows no switcher. Sketch's title bar has a switcher but no
-drawing tabs, so its Main Menu includes the drawing row; Paint and Photo show
-both.
+On larger layouts, the Main Menu starts with the same two rows, name and
+**Save**, above File (`UiSnapshot::main_menu`). Main Menu inside the title bar's
+⋯ is the same menu.
 
 ## Finger tool
 

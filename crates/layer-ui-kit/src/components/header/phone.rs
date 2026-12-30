@@ -251,6 +251,7 @@ pub struct PhoneBarContent<'a> {
     pub grid_offset: [f32; 2],
     pub neighbor_grid: Option<PhoneGridNeighbor<'a>>,
     pub color_pair: Option<ColorPair>,
+    pub unsaved: bool,
     pub chrome: WindowChromeState,
     pub window_control_order: WindowControlOrder,
     pub loc: &'a Localizer,
@@ -301,6 +302,7 @@ pub fn mount_phone_bar<O: Copy + Eq + std::hash::Hash>(
                 None,
                 false,
                 neighbor.color_pair,
+                content.unsaved,
                 |_, _, _, _| Interaction::default(),
             );
         });
@@ -365,6 +367,7 @@ pub fn mount_phone_bar<O: Copy + Eq + std::hash::Hash>(
                 lifted,
                 lifted_removing,
                 content.color_pair,
+                content.unsaved,
                 |out, index, tile_view, rect| {
                     if lifted == Some(index) {
                         bind_grid_tile(out, &mut controls, &mut children, content.grid_offers, tile_view, rect)
@@ -728,6 +731,7 @@ mod tests {
         let neighbor_tx = TransformId::press_slot(2);
 
         let content = PhoneBarContent {
+            unsaved: false,
             layout: &layout,
             view: &view,
             grid_offers: None,
@@ -886,6 +890,7 @@ mod tests {
         let slider_mount = MountId::new(ctk::WidgetId::next(), ctk::MountGeneration::INITIAL);
         let mut comps = ctk::Components::new(ctk_scene::CornerCurve::SQUIRCLE);
         let content = PhoneBarContent {
+            unsaved: false,
             layout: &portrait,
             view: &view,
             grid_offers: None,
@@ -1118,6 +1123,7 @@ mod tests {
 
             let bar_mount = MountId::new(ctk::WidgetId::next(), ctk::MountGeneration::INITIAL);
             let content = PhoneBarContent {
+                unsaved: false,
                 layout: &layout,
                 view: &view,
                 grid_offers: None,
@@ -1221,6 +1227,7 @@ mod tests {
         let bar_mount = MountId::new(ctk::WidgetId::next(), ctk::MountGeneration::INITIAL);
         let slider_mount = MountId::new(ctk::WidgetId::next(), ctk::MountGeneration::INITIAL);
         let bar_content = PhoneBarContent {
+            unsaved: false,
             layout: &layout,
             view: &view,
             grid_offers: None,
@@ -1374,6 +1381,7 @@ mod tests {
         capy_tile.selected = true;
         let view = test_phone_bar_view(vec![capy_tile], false);
         let content = PhoneBarContent {
+            unsaved: false,
             layout: &layout,
             view: &view,
             grid_offers: None,
@@ -1452,6 +1460,7 @@ mod tests {
                 let off = [f32::from_bits(off.0), f32::from_bits(off.1)];
                 let n_off = [f32::from_bits(n_off.0), f32::from_bits(n_off.1)];
                 let frame_content = PhoneBarContent {
+                    unsaved: false,
                     layout: self.layout,
                     view: self.view,
                     grid_offers: None,
@@ -1587,6 +1596,7 @@ mod tests {
                 let pill = bounds_to_rect(layout.window_pill().expect("window pill"));
                 let bar_mount = MountId::new(ctk::WidgetId::next(), ctk::MountGeneration::INITIAL);
                 let content = PhoneBarContent {
+                    unsaved: false,
                     layout: &layout,
                     view: &view,
                     grid_offers: None,

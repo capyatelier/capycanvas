@@ -542,7 +542,7 @@ impl PopupShell {
         use wayland_client::protocol::wl_surface;
         let surface = self.surface(slot);
         self.open(slot, generation);
-        self.ready.shell.send(ShellCmd::SetTitle("barrier".into()));
+        self.ready.shell.send(ShellCmd::SetTitle(ctk_runtime::state::WindowTitle { text: "barrier".into(), edited: false }));
         let mut early = Vec::new();
         loop {
             let (object, opcode, args) = self.server.request();
@@ -1736,7 +1736,7 @@ fn text_input_v3_requests_follow_keyboard_requests_across_enter_and_leave() {
     };
     let send_ime = |server: &mut SeatServer, state: ctk::ImeCursorState| {
         ready.shell.send(ShellCmd::SetImeState(state));
-        ready.shell.send(ShellCmd::SetTitle("sync".into()));
+        ready.shell.send(ShellCmd::SetTitle(ctk_runtime::state::WindowTitle { text: "sync".into(), edited: false }));
         let mut reqs = Vec::new();
         loop {
             let (object, opcode, args) = server.request();

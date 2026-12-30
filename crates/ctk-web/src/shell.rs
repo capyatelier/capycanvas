@@ -1441,7 +1441,7 @@ impl WebShell {
                 }
                 ShellCmd::SetTitle(title) => {
                     if let Some(document) = web_sys::window().and_then(|window| window.document()) {
-                        document.set_title(&title);
+                        document.set_title(&title.text);
                     }
                 }
                 ShellCmd::SetImeState(state) => self.set_ime(state),

@@ -867,9 +867,7 @@ impl<R: layer_render::CanvasRenderer> UiSession<R> {
         if route == PhoneMenuRoute::default() && let Some(sw) = &menu.switcher {
             for c in sw.choices.iter().filter(|i| i.enabled) { if let Some(a) = &c.action { builder.push_action(target, wrap(a.clone())); } }
         }
-        let mut list = menu.list;
-        list.sections.insert(0, Vec::new());
-        let mut pages = PhoneMenuNavigation::pages(&list);
+        let mut pages = PhoneMenuNavigation::pages(&menu.list);
         pages.push(crate::phone::PhoneMenuPage { route: PhoneMenuRoute { page: Some(MenuPageId::OneFingerDrag), path: Vec::new() }, parent: Some(PhoneMenuRoute::default()), menu: menu.finger });
         if let Some(page) = pages.into_iter().find(|p| p.route == route) {
             for i in page.menu.sections.into_iter().flatten().filter(|i| i.enabled) { if let Some(a) = i.action { builder.push_action(target, wrap(a)); } }

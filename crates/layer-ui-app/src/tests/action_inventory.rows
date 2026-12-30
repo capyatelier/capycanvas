@@ -236,11 +236,11 @@ PHN-04|phone|phone menu strip button|tap|opens the strip page or runs its action
 PHN-05|phone|phone menu options button|tap|opens the workspace switcher options|workspace_phone_menu.rs:277|phoneswitcher|id:phone-menu-switcher-options|A:Workspace
 PHN-06|phone|phone menu row|tap|selects the workspace|workspace_phone_menu.rs:296|phoneswitcher|id:phone-menu-switch-1|A:Switch
 PHN-07|phone|phone menu switcher toggle|tap|toggles the switcher item|workspace_phone_menu.rs:319|phoneswitcher|label:Workspaces|A:Switch
-PHN-08|phone|phone menu page toggle|tap|opens the page|workspace_phone_menu.rs:350|phonemenu|label:File|A:MenuSelect & O:label:Save
+PHN-08|phone|phone menu page toggle|tap|opens the page|workspace_phone_menu.rs:350|phonemenu|label:File|A:MenuSelect & O:label:Save As…
 PHN-09|phone|phone menu pointer tracker|tap|tracks pointer versus touch|workspace_phone_menu.rs:343|-:the handler only records whether the last input was a pointer or a touch and has no presented outcome|-|-
-PHN-10|phone|phone menu swipe|fdrag:150,0|swipes between pages|phone_menu_swipe.rs:75/83/109|phonemenu>tap@label:File|label:Save|X:label:Save & O:label:Edit
-PHN-11|phone|phone menu back key|key:Escape|navigates back|workspace_phone_menu.rs:418|phonemenu>tap@label:File|-|X:label:Save & O:label:Edit
-PHN-12|phone|phone menu vertical scroll|fdrag:0,-60|cancels a pending press|workspace_phone_menu.rs:168|phonemenu|label:File|O:label:Edit & X:label:Save
+PHN-10|phone|phone menu swipe|fdrag:150,0|swipes between pages|phone_menu_swipe.rs:75/83/109|phonemenu>tap@label:File|label:Save|X:label:Save As… & O:label:Edit
+PHN-11|phone|phone menu back key|key:Escape|navigates back|workspace_phone_menu.rs:418|phonemenu>tap@label:File|-|X:label:Save As… & O:label:Edit
+PHN-12|phone|phone menu vertical scroll|fdrag:0,-60|cancels a pending press|workspace_phone_menu.rs:168|phonemenu|label:File|O:label:Edit & X:label:Save As…
 PPR-01|paper|paper layer Properties Color button|tap|opens the colour picker for the paper colour|effects.rs:768|document|button:Color|O:id:page-dialog
 PPR-02|paper|paper layer Properties Texture button|tap|opens the paper texture picker|effects.rs:768|document|label:Texture|O:label:Use Texture
 PPR-03|paper|paper layer Properties Use selected color button|tap|sets the paper colour to the selected colour|effects.rs:768|document|label:Use selected color|A:Effect

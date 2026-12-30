@@ -443,6 +443,48 @@ fn phone_sheet_stops_grip_drag_fling_tap_stays_cancel_and_keyboard_expand() {
 }
 
 #[test]
+fn the_phone_menu_button_marks_unsaved_work_and_its_menu_starts_with_the_name_and_save() {
+    for (preset, viewport) in WorkspacePreset::ALL.into_iter().flat_map(|preset| [[360., 780.], [780., 360.], [640., 360.]].map(|viewport| (preset, viewport))) {
+        let mut h = PhoneHarness::new(Platform::Android, viewport, 1.0, preset);
+        let tile = h.snap.phone_bar.as_ref().unwrap().tiles.iter().find(|tile| tile.kind == PhoneTileKind::Menu).unwrap().id;
+        let commands = |h: &mut PhoneHarness, unsaved: bool| {
+            let commands = h.frame().scene.display_list.commands.clone();
+            let dots: Vec<_> = commands.iter().filter_map(crate::tests::unsaved_dot).collect();
+            let button = h.part_rect(PhonePart::Tile(tile)).unwrap();
+            assert_eq!(dots.len(), usize::from(unsaved), "{preset:?} {viewport:?}");
+            assert!(dots.iter().all(|dot| button.x + button.width * 0.5 < dot.x && dot.max_x() < button.max_x()
+                && button.y < dot.y && dot.max_y() < button.y + button.height * 0.5), "{preset:?} {viewport:?}: {dots:?} in {button:?}");
+            commands
+        };
+        let clean = commands(&mut h, false);
+        h.apply([UiAction::Invoke { command: CommandId::AddLayer }]);
+        let unsaved = commands(&mut h, true);
+        let bar = |commands: Vec<DrawCmd>| commands.into_iter().filter(|command| matches!(command, DrawCmd::Icon { .. })).collect::<Vec<_>>();
+        assert_eq!(bar(unsaved), bar(clean), "{preset:?} {viewport:?}: the tiles stay where they are");
+        h.apply([UiAction::Invoke { command: CommandId::Undo }]);
+        commands(&mut h, false);
+        h.apply([UiAction::Invoke { command: CommandId::AddLayer }]);
+
+        h.apply([UiAction::Phone { action: PhoneAction::Menu }]);
+        h.settle();
+        let _ = h.frame();
+        let page = &h.snap.phone_menu.as_ref().unwrap().pages[0];
+        let [name, save] = &page.sections[0][..] else { panic!("two rows: {:?}", page.sections[0]) };
+        assert!(name.label.starts_with("• ") && name.target.is_some(), "{name:?}");
+        assert_eq!((save.label.as_str(), save.icon.as_deref(), save.enabled), ("Save", Some("layer-save-document-symbolic"), true));
+        let list = h.host.latest_layout().scroll_bindings.get(&crate::panel_ctx::scroll_keys::OverlayScroll::PhoneMenu.key()).unwrap().viewport_rect;
+        let rows = [[0, 0], [0, 1]].map(|row| h.menu_part_rect(PhoneMenuPart::Row(row)).unwrap());
+        assert!(rows[0].y >= list.y && rows[0].max_y() <= rows[1].y + 0.5 && rows[1].max_y() <= list.max_y(), "{preset:?} {viewport:?}: {rows:?} in {list:?}");
+        assert!(rows.iter().all(|row| row.height >= 30.), "{preset:?} {viewport:?}: {rows:?}");
+        let pressed = h.tap(PhoneHarness::center(rows[1]));
+        h.apply(pressed);
+        assert!(!h.session.state().phone.menu, "{preset:?} {viewport:?}: Save closes the menu");
+        assert!(h.session.state().requests.iter().any(|request| matches!(request.kind,
+            layer_ui::HostRequestKind::Document { request: layer_ui::DocumentRequest::Save { .. } })), "{preset:?} {viewport:?}: Save asks to save this drawing");
+    }
+}
+
+#[test]
 fn phone_menu_uses_edge_sheet_bottom_strip_and_horizontal_back_swipe() {
     for viewport in [[390.0, 844.0], [844.0, 390.0]] {
         let mut h = PhoneHarness::new(Platform::Android, viewport, 1.0, WorkspacePreset::Painter);
@@ -17874,7 +17916,7 @@ fn steer47_every_sheet_retarget_keeps_each_presented_edge_within_the_spring_ener
                 }
                 Step::Swipe(phase, x) => {
                     if phase == PointerPhase::Down {
-                        self.swipe_y = PhoneHarness::center(self.grip_rect())[1] + 40.0;
+                        self.swipe_y = PhoneHarness::center(self.grip_rect())[1] + 72.0;
                         self.swipe_from = Some(x);
                         self.swipe_taken = Some(self.h.snap.layout.phone.menu_navigation.parent().is_some());
                     }
@@ -18234,12 +18276,12 @@ fn astra_menu_link_at_the_end_of_reveal_is_build_independent() {
             };
             let (plain,extra)=(run(false),run(true));
             println!("BOUNDARY dark={dark} regrab={regrab} normal={plain:?} extra={extra:?}");
-            let heights=if regrab {[688.52,593.76,500.65]} else {[694.01,630.84,568.76]};
+            let heights=if regrab {[690.95,610.17,530.79]} else {[695.63,641.77,588.85]};
             if plain.iter().flatten().zip(extra.iter().flatten()).any(|(a,b)|(a-b).abs()>0.5)
                 || plain[1..=3].iter().zip(heights).any(|(pose,h)|(pose[2]-h).abs()>0.5) {bad.push((dark,regrab));}
         }
     }
-    assert!(bad.is_empty(),"the swipe at the end of the reveal links the height to 694.01, 630.84, 568.76, or 688.52, 593.76, 500.65 after the regrab, whatever was built {bad:?}");
+    assert!(bad.is_empty(),"the swipe at the end of the reveal links the height to 695.63, 641.77, 588.85, or 690.95, 610.17, 530.79 after the regrab, whatever was built {bad:?}");
 }
 
 #[test]
@@ -18387,7 +18429,7 @@ fn astra_r6_early_back_uses_the_preceding_row_at_device_timing() {
                 for t in (1001..=d+256).step_by(16) {
                     r.h.now=r.t0+t*MS;
                     if t==1001 || t==1017 {
-                        row.extend(r.send(t,205.5,426.,if t==1001 {Down} else {Up}));
+                        row.extend(r.send(t,205.5,394.,if t==1001 {Down} else {Up}));
                     } else if swipe && t>=d && t<=d+224 {
                         let k=(t-d)/16;
                         let p=if k==0 {Down} else if k==14 {Up} else {Move};

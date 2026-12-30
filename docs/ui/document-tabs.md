@@ -62,6 +62,16 @@ when closing the last tab in order. Duplicate names show locations in the select
 new untitled drawings have stable numbered labels. Workspace ownership is released
 only when the final tab/window closes.
 
+### Unsaved mark
+
+The selected drawing's unsaved mark is a dot before its name. When no drawing
+name is on screen, the dot sits on the Main Menu instead, or on the title bar's
+⋯ while the Main Menu is folded into it. On macOS, whose title bar has no Main
+Menu, the window itself is then marked as edited. A title bar with menu labels
+and no name shows no dot. `UiSnapshot::unsaved_mark` decides this once from
+`document_file.modified` and the items the title bar shows; the title bar, the
+phone's ☰ tile and the window title only draw its answer.
+
 ## Ownership and switching
 
 The toolkit draws the window frame itself, so the theme background stays visible

@@ -1168,8 +1168,8 @@ fn filters_picker_clearance_outside_contact_and_phone_orientations() {
         let mut p = sketch_session();
         p.set_viewport(vp, [vp[0] as u32, vp[1] as u32]).unwrap();
         let menu = p.phone_menu().expect("phone menu");
-        assert!(menu.list.sections[0].iter().any(|i| i.action == Some(UiAction::Phone { action: PhoneAction::Picker { picker: DrawerPicker::Filters } })));
-        assert!(menu.list.sections[0].iter().any(|i| i.action == Some(UiAction::Phone { action: PhoneAction::Picker { picker: DrawerPicker::Select } })));
+        assert!(menu.list.sections[1].iter().any(|i| i.action == Some(UiAction::Phone { action: PhoneAction::Picker { picker: DrawerPicker::Filters } })));
+        assert!(menu.list.sections[1].iter().any(|i| i.action == Some(UiAction::Phone { action: PhoneAction::Picker { picker: DrawerPicker::Select } })));
         p.dispatch(UiAction::Phone { action: PhoneAction::Picker { picker: DrawerPicker::Filters } }).unwrap();
         let phone_input = |s: &UiSession<Recorder>| LayoutResolveInput::from(s.state.workspace.layout.clone()).with_phone(s.state.phone.clone());
         let d0 = p.state.customization.drawer.as_ref().unwrap()

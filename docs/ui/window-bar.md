@@ -31,8 +31,8 @@ grid to leave room); in landscape each pill sits in the top corner on its side
 (with the grid starting below when on the same side). A pill's free area moves
 the window and double-clicking it maximizes; dragging the grid itself switches
 workspaces. Phone sheets float 8 pixels inside the screen edges without a tile
-bridge. On larger layouts, Main Menu includes the drawing row or switcher when
-the title bar does not contain that item.
+bridge. Main Menu starts with the current drawing's name, which opens the list of
+drawings, and **Save**.
 
 ## Customize inline
 

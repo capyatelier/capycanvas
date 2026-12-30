@@ -2396,7 +2396,7 @@ impl ShellState {
                 let _ = conn.flush();
             }
             ShellCmd::SetTitle(title) => {
-                self.xdg_toplevel.set_title(title);
+                self.xdg_toplevel.set_title(title.text);
                 let _ = conn.flush();
             }
             ShellCmd::SetUnsavedWork(_) => {}

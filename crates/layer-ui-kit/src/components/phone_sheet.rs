@@ -1153,6 +1153,7 @@ pub fn paint_phone_grid_content<T, O>(
     lifted: Option<usize>,
     lifted_removing: bool,
     colors: Option<ColorPair>,
+    unsaved: bool,
     mut state_for: impl FnMut(&mut PaintCtx<'_, T, O>, usize, &PhoneTileView, Rect) -> Interaction,
 ) -> Radii {
     if grid_rect.is_empty() { return Radii::ZERO; }
@@ -1167,6 +1168,7 @@ pub fn paint_phone_grid_content<T, O>(
         let button = TileButton {
             variant_marker: has_variants.then_some(rect),
             sheet_open: tile.sheet_open,
+            unsaved: unsaved && tile.kind == PhoneTileKind::Menu,
             ..TileButton::new(rect, tile_view_glyph(tile, colors), sz, state, TileSurface::Glass { on_title_bar: true })
         };
         let ghost = is_lifted.then(|| ctk::PickupGhost { rect, removing: lifted_removing }.begin(ctx, theme));
@@ -1846,7 +1848,7 @@ mod tests {
         };
         for theme in [CapyTheme::light_default(), CapyTheme::dark_default()] {
             let (_, cmds) = capture([390.0, 844.0], |ctx| {
-                paint_phone_grid_content(ctx, &theme, grid, &tiles, &rects, PhoneLayout::TILE_SIZE, 28.0, 41.0, None, false, None, |_, _, _, _| Interaction::default())
+                paint_phone_grid_content(ctx, &theme, grid, &tiles, &rects, PhoneLayout::TILE_SIZE, 28.0, 41.0, None, false, None, false, |_, _, _, _| Interaction::default())
             });
             for at in std::iter::once(grid).chain(rects) {
                 let shapes = shapes_at(&cmds, at);
@@ -1878,7 +1880,7 @@ mod tests {
         ];
         for theme in [CapyTheme::light_default(), CapyTheme::dark_default()] {
             let (_, cmds) = capture([390.0, 844.0], |ctx| {
-                paint_phone_grid_content(ctx, &theme, grid, &tiles, &rects, PhoneLayout::TILE_SIZE, 28.0, 41.0, None, false, None, |_, _, _, _| Interaction::default())
+                paint_phone_grid_content(ctx, &theme, grid, &tiles, &rects, PhoneLayout::TILE_SIZE, 28.0, 41.0, None, false, None, false, |_, _, _, _| Interaction::default())
             });
             let alpha_of = |name: &str| cmds.iter().find_map(|cmd| match cmd {
                 DrawCmd::Icon { icon, tint, .. } if icon.as_str() == name => Some(tint[3]),
@@ -1900,7 +1902,7 @@ mod tests {
             PhoneTileView { id: 2, kind: PhoneTileKind::Menu, icon: Some("menu"), label: "Menu".into(), selected: false, enabled: true, sheet_open: false, tile: None },
         ];
         let (_, cmds) = capture([390.0, 844.0], |ctx| {
-            paint_phone_grid_content(ctx, &theme, grid, &tiles, &rects, PhoneLayout::TILE_SIZE, 24.0, 41.0, None, false, None, |_, _, _, _| Interaction::default())
+            paint_phone_grid_content(ctx, &theme, grid, &tiles, &rects, PhoneLayout::TILE_SIZE, 24.0, 41.0, None, false, None, false, |_, _, _, _| Interaction::default())
         });
         assert!(cmds.iter().any(|c| matches!(c, DrawCmd::GlassPanel { rect, shape: ShapeKind::Squircle, .. } if *rect == grid)));
         assert!(cmds.iter().any(|c| matches!(c, DrawCmd::QuadSdf { rect, fill, .. } if *rect == rects[0] && *fill == theme.palette.header_selection.0)));

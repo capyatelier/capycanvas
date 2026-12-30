@@ -33,7 +33,7 @@ use ctk_runtime::model::{
     Batch, Closing, Coalesce, Demand, Inbox, ModelApp, ModelLoop, ModelMsg, NextWake, Route, coalesce,
 };
 use ctk_runtime::platform::{CONTENT_STAGE, HostFrame, LoopBody, LoopHost, LoopSlot, LoopWaker, Outcome, ShellHandle, ShellJoin, StartGate, WorkerLane};
-use ctk_runtime::state::{ChannelSender, CompMsg, CompSender, Delivery, ShellCmd, SurfaceSize, TextureKey};
+use ctk_runtime::state::{ChannelSender, CompMsg, CompSender, Delivery, ShellCmd, SurfaceSize, TextureKey, WindowTitle};
 use layer_canvas_host::frame_clock::FrameClock;
 use layer_canvas_host::frame_record::FrameRecorder;
 use layer_canvas_host::pacing::{
@@ -804,7 +804,7 @@ struct OwnerRuntime {
     measurement_generation: u64,
     last_measure_style: Option<(OutputScale, bool)>,
     last_panel_batch: Option<layer_ui::PanelMeasurementBatch>,
-    last_window_title: String,
+    last_window_title: WindowTitle,
     last_unsaved_work: bool,
     launch_probe_emitted: bool,
     launch_progress: f32,
@@ -1898,11 +1898,13 @@ impl OwnerRuntime {
 
     fn sync_window_title(&mut self) {
         let state = self.session.state();
-        let title = format_window_title(
+        let text = format_window_title(
             &state.tabs,
             state.document_file.modified,
             self.localization.language().app_name(),
         );
+        let header = &self.snapshot.layout.workspace.layout.header_presentation;
+        let title = WindowTitle { text, edited: self.snapshot.unsaved_mark(&header.items, header.menu) == Some(layer_ui::UnsavedMark::Window) };
         if title != self.last_window_title {
             self.last_window_title = title.clone();
             self.shell.send(ShellCmd::SetTitle(title));
@@ -4176,7 +4178,7 @@ impl OwnerRuntime {
             measurement_generation: 0,
             last_measure_style: None,
             last_panel_batch: None,
-            last_window_title: String::new(),
+            last_window_title: WindowTitle::default(),
             last_unsaved_work: false,
             launch_probe_emitted: false,
             launch_progress: 0.0,
@@ -12107,6 +12109,71 @@ mod tests {
         assert_eq!(owner.close_window_count(), 1);
         drop(owner);
         let _ = std::fs::remove_dir_all(&directory);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_unsaved_mark_follows_the_selected_drawing_through_undo_saves_and_a_failed_save() {
+        use layer_ui::{CommandId, UnsavedMark};
+        for (platform, place) in [(Platform::Gtk, UnsavedMark::MainMenu), (Platform::Mac, UnsavedMark::Window)] {
+            let directory = std::env::temp_dir().join(format!("capy-unsaved-mark-{}", layer_core::PortableId::random()));
+            let files = directory.join("files");
+            std::fs::create_dir_all(&files).unwrap();
+            let _ = layer_core::temp_files::set_directory(std::env::temp_dir());
+            let chooser = ctk_headless::HeadlessServices::default();
+            let choose = |name: &str| chooser.answer(ctk_runtime::services::FileChoice::Selected(vec![ctk_runtime::services::FileHandle::local(files.join(name))]));
+            choose("first.capy");
+            let mut owner = super::fixture::OwnerFixture::released_detached_with(platform, layer_host::StorageRoots::within(&directory), Arc::new(chooser.clone()));
+            wait_recovery_ready(&mut owner);
+            owner.dispatch(UiAction::RestoreWorkspace { workspace: Box::new(layer_ui::WorkspaceState {
+                layout: WorkspacePreset::Painter.layout(platform), ..Default::default()
+            }) });
+            owner.turn();
+            owner.dispatch(layer_ui_app::measure_header_action(&owner.runtime().snapshot, 1200.));
+            let shows = |owner: &super::fixture::OwnerFixture, place: Option<UnsavedMark>| {
+                let snapshot = &owner.runtime().snapshot;
+                let header = &snapshot.layout.workspace.layout.header_presentation;
+                snapshot.unsaved_mark(&header.items, header.menu) == place && !owner.session().state().document_file.busy
+                    && owner.runtime().last_window_title.edited == (place == Some(UnsavedMark::Window))
+            };
+            let expect = |owner: &mut super::fixture::OwnerFixture, command: Option<CommandId>, mark: Option<UnsavedMark>, case: &str| {
+                if let Some(command) = command { owner.dispatch(UiAction::Invoke { command }); }
+                owner.turn();
+                assert!(settle_until(owner, |owner| shows(owner, mark)), "{platform:?}: {case}");
+            };
+            expect(&mut owner, None, None, "a new drawing");
+            expect(&mut owner, Some(CommandId::AddLayer), Some(place), "an edit");
+            expect(&mut owner, Some(CommandId::Undo), None, "Undo to the start");
+            expect(&mut owner, Some(CommandId::AddLayer), Some(place), "another edit");
+            expect(&mut owner, Some(CommandId::SaveDocument), None, "a confirmed save");
+            expect(&mut owner, Some(CommandId::AddLayer), Some(place), "an edit after the save");
+            expect(&mut owner, Some(CommandId::Undo), None, "Undo to the saved drawing");
+            expect(&mut owner, Some(CommandId::AddLayer), Some(place), "an edit before a failed save");
+            set_tree_mode(&files, 0o555);
+            choose("first.capy");
+            owner.dispatch(UiAction::Invoke { command: CommandId::SaveDocument });
+            assert!(settle_until(&mut owner, |owner| owner.host_error().is_some()), "{platform:?}: the save fails");
+            expect(&mut owner, None, Some(place), "a failed save");
+            set_tree_mode(&files, 0o755);
+
+            let first = owner.runtime().drawing_tabs.selected();
+            open_blank(&mut owner);
+            assert!(settle_until(&mut owner, |owner| owner.runtime().drawing_tabs.order().len() == 2 && owner.runtime().snapshot.document.opening_tab.is_none()));
+            expect(&mut owner, None, None, "a second, clean drawing beside the unsaved one");
+            expect(&mut owner, Some(CommandId::AddLayer), Some(place), "an edit in the second drawing");
+            let rows = owner.runtime().snapshot.main_menu().unwrap().sections.swap_remove(0);
+            assert_eq!(rows.iter().map(|row| (row.label.as_str(), row.hint.starts_with('2'))).collect::<Vec<_>>(), [("• Untitled 2", true), ("Save", false)]);
+            let saved = std::fs::read(files.join("first.capy")).unwrap();
+            choose("second.capy");
+            owner.dispatch(rows[1].action.clone().unwrap());
+            expect(&mut owner, None, None, "Save in the menu saves the second drawing");
+            assert!(files.join("second.capy").exists());
+            assert_eq!(std::fs::read(files.join("first.capy")).unwrap(), saved, "and leaves the first one alone");
+            owner.send(OwnerMsg::SelectDrawingTab(first.to_string()));
+            expect(&mut owner, None, Some(place), "back on the first drawing, still unsaved");
+            drop(owner);
+            let _ = std::fs::remove_dir_all(&directory);
+        }
     }
 
     #[cfg(unix)]

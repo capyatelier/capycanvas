@@ -213,7 +213,7 @@ struct MenuRow { sites: &'static [&'static str], entry: &'static str, producer: 
 
 const MENU_ROWS: &[MenuRow] = &[
     MenuRow { sites: &["workspace.rs::chrome_menu"], entry: "header menu bar buttons File, Edit, Image, Layer, Select, Filter, View, Window: click", producer: "application_menu(m)", status: MenuStatus::Executed("menu bar cases") },
-    MenuRow { sites: &["workspace_header.rs::bind", "workspace_header.rs::activate_overflow", "workspace_header.rs::new"], entry: "header recovery button when no Menu, Capy, Workspaces or MenuLabels entry exists; header overflow buttons", producer: "application_menu(Primary), header_overflow_menu", status: MenuStatus::Executed("recovery and overflow cases; the recovery button and the editing background menu fail") },
+    MenuRow { sites: &["workspace_header.rs::bind", "workspace_header.rs::activate_overflow", "workspace_header.rs::new"], entry: "header recovery button when no Menu, Capy, Workspaces or MenuLabels entry exists; header overflow buttons", producer: "main_menu, header_overflow_menu", status: MenuStatus::Executed("recovery and overflow cases; the recovery button and the editing background menu fail") },
     MenuRow { sites: &["workspace_header.rs::overflow_popup"], entry: "header overflow popover rows", producer: "header_overflow_menu(geometry, zone)", status: MenuStatus::Executed("narrow header cases") },
     MenuRow { sites: &["workspace_header.rs::build_item", "workspace_switcher.rs::build", "workspace_switcher.rs::switcher_popup", "workspace_switcher.rs::options_popup", "workspace_manager.rs::new"],
         entry: "Workspaces header item click, options button, secondary click and hold on it", producer: "workspace_switcher_menu, workspace_switcher_options", status: MenuStatus::Executed("full and narrow header cases; secondary click and hold on the switcher fail") },
@@ -385,7 +385,7 @@ fn header_scene_cases(rig: &ClaimRig, audit: &mut Audit, cases: &mut Vec<MenuCas
             H::WorkspaceOptions if seen.insert("options".into()) =>
                 cases.push(reach(full, "workspace switcher options button", "workspace_switcher.rs:89", rect, Mouse, Tap, "WorkspaceOptions".into(), snap.workspace_switcher_options.as_deref().cloned())),
             H::MenuButton(layer_ui::ApplicationMenu::Primary) =>
-                cases.push(reach(full, "Menu header item", "workspace_header.rs:735", rect, Mouse, Tap, "Application(Primary)".into(), snap.application_menu(layer_ui::ApplicationMenu::Primary).cloned())),
+                cases.push(reach(full, "Menu header item", "workspace_header.rs:735", rect, Mouse, Tap, "Application(Primary)".into(), snap.main_menu())),
             _ => {}
         }
     }

@@ -245,6 +245,7 @@ pub struct HeaderContent<'a> {
     pub fixed_settings: bool,
     pub zen_hidden: bool,
     pub open_menu: Option<ApplicationMenu>,
+    pub unsaved_mark: Option<layer_ui::UnsavedMark>,
 }
 
 pub fn mount_header<O: Copy + Eq + std::hash::Hash>(
@@ -302,6 +303,7 @@ fn paint_header_into<O: Copy + Eq + std::hash::Hash>(
     let (fullscreen, editing) = (f.chrome.fullscreen || model.fullscreen, model.editing);
     let (pill_r, mut union_bounds) = (layer_ui::tile_corner_radius(size.tile(), size.tile()), Rect::ZERO);
     let open_menu = content.open_menu;
+    let menu_unsaved = content.unsaved_mark == Some(layer_ui::UnsavedMark::MainMenu);
     let paint_pill = |out: &mut PaintCtx<'_, LocalHit, O>, b: &mut Rect, cls: CapySurface, r: Rect| {
         *b = b.union(r); out.record_damage(r);
         out.with_effect(f.zen_effect, |o| header_pill(o, theme, cls, r,
@@ -407,7 +409,7 @@ fn paint_header_into<O: Copy + Eq + std::hash::Hash>(
             }
             I::MenuLabels => out.with_opacity(dim, |out| {
                 let compact = geom.compact.contains(&id) || rect.width < m.header_compact_menu_threshold;
-                paint_header_menu_bar(out, theme, rect, compact.then(|| size.icon() as f32), loc, open_menu, |out, menu, label, r| {
+                paint_header_menu_bar(out, theme, rect, compact.then(|| (size.icon() as f32, menu_unsaved)), loc, open_menu, |out, menu, label, r| {
                     let trigger = (live && !compact).then(|| ctk::PopupTrigger::new(ctk::PopupGroup::menu_bar("application-menu"), menu_node_id(menu)));
                     out.with_popup_trigger(trigger, |out| controls.bind_header(out, P::MenuButton(menu), r, live.then_some(true), ch,
                         || popup_button(MENU_IDS[menu_idx(menu)], label, r)))
@@ -493,6 +495,7 @@ fn paint_header_into<O: Copy + Eq + std::hash::Hash>(
                 let tile = TileButton {
                     variant_marker: has_variants.then(|| if grouped { rect } else { rect.inset(ctk_scene::Edges::all(m.spacing.sm)) }),
                     drawer_source: content.drawer.filter(|_| drawer_open).map(|(_, source)| source),
+                    unsaved: item == I::Menu && menu_unsaved,
                     ..TileButton::new(rect, glyph, size.icon() as f32, st, TileSurface::Glass { on_title_bar: true })
                 };
                 tile.pressed(out, theme, ("header-item", id), |out, tile| {
@@ -514,7 +517,8 @@ fn paint_header_into<O: Copy + Eq + std::hash::Hash>(
         let standalone = !geom.bars.iter().any(|b| b.overflow == Some(zone));
         let st = controls.bind_header(out, P::Overflow { zone }, rect, (!zen).then_some(true), ch, || popup_button(
             format!("header-overflow-{zone}"), layer_ui::HeaderZone::ALL[zone].overflow_label(loc).as_ref(), rect));
-        let tile = TileButton::new(rect, ControlGlyph::static_symbol(HEADER_OVERFLOW_ICON), size.icon() as f32, st, TileSurface::Glass { on_title_bar: true });
+        let mut tile = TileButton::new(rect, ControlGlyph::static_symbol(HEADER_OVERFLOW_ICON), size.icon() as f32, st, TileSurface::Glass { on_title_bar: true });
+        tile.unsaved = content.unsaved_mark == Some(layer_ui::UnsavedMark::Overflow(layer_ui::HeaderZone::ALL[zone]));
         out.with_effect(f.zen_effect, |out| tile.pressed(out, theme, ("header-overflow", zone), |out, tile| {
             if standalone {
                 let _ = paint_pill(out, &mut union_bounds, CapySurface::HeaderBar, rect);
@@ -529,7 +533,8 @@ fn paint_header_into<O: Copy + Eq + std::hash::Hash>(
             let st = controls.bind_header(out, P::MenuButton(AM::Primary), rect, (!zen).then_some(true), ch, || popup_button(
                 MENU_IDS[menu_idx(AM::Primary)], loc.text(MessageId::NATIVE_HEADER_RECOVERY_HELP).as_ref(), rect))
                 .with(Interaction::SELECTED, selected);
-            let tile = TileButton::new(rect, ControlGlyph::static_symbol(icon), size.icon() as f32, st, TileSurface::Glass { on_title_bar: true });
+            let mut tile = TileButton::new(rect, ControlGlyph::static_symbol(icon), size.icon() as f32, st, TileSurface::Glass { on_title_bar: true });
+            tile.unsaved = menu_unsaved;
             out.with_effect(f.zen_effect, |out| tile.pressed(out, theme, "header-recovery", |out, tile| {
                 let _ = paint_pill(out, &mut union_bounds, CapySurface::HeaderBar, rect);
                 tile.paint(out, theme);

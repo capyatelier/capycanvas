@@ -429,6 +429,11 @@ pub(super) fn paint_tool_group_marker<T, O>(
 const OPEN_SHEET_UNDERLINE: [f32; 2] = [18.0, 2.5];
 const OPEN_SHEET_UNDERLINE_INSET: f32 = 4.0;
 
+pub(crate) fn paint_unsaved_dot<T, O>(ctx: &mut PaintCtx<'_, T, O>, theme: &CapyTheme, tile: Rect) {
+    let [side, inset] = [8.0, 7.0].map(|part| (tile.height / part).round());
+    ctx.declare(Rect::new(tile.max_x() - inset - side, tile.y + inset, side, side)).pill().fill(theme.palette.text).finish();
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TileSurface { Toolbar, Glass { on_title_bar: bool } }
 
@@ -446,13 +451,14 @@ pub struct TileButton<'a> {
     pub variant_marker: Option<Rect>,
     pub drawer_source: Option<layer_ui::DrawerSource>,
     pub sheet_open: bool,
+    pub unsaved: bool,
 }
 
 pub struct TileFace { pub glyph: Rect, pub label: Option<Rect>, pub marker: Option<Rect> }
 
 impl<'a> TileButton<'a> {
     pub fn new(rect: Rect, glyph: ControlGlyph, icon_size: f32, state: Interaction, surface: TileSurface) -> Self {
-        Self { rect, glyph, icon_size, state, surface, label: None, variant_marker: None, drawer_source: None, sheet_open: false }
+        Self { rect, glyph, icon_size, state, surface, label: None, variant_marker: None, drawer_source: None, sheet_open: false, unsaved: false }
     }
 
     pub fn pressed<T, O, R>(
@@ -490,6 +496,7 @@ impl<'a> TileButton<'a> {
             glyph => glyph.paint_in(ctx, theme, glyph_box, symbol_size, tint, self.state),
         };
         let marker = self.variant_marker.map(|content| paint_tool_group_marker(ctx, theme, content, c.text));
+        if self.unsaved { paint_unsaved_dot(ctx, theme, self.rect); }
         if self.sheet_open {
             let [w, h] = [OPEN_SHEET_UNDERLINE[0].min(self.rect.width), OPEN_SHEET_UNDERLINE[1].min(self.rect.height)];
             let underline = Rect::new(self.rect.x + (self.rect.width - w) * 0.5, self.rect.max_y() - OPEN_SHEET_UNDERLINE_INSET - h, w, h);
@@ -3098,7 +3105,7 @@ mod tests {
             for (kind, icon) in kinds.into_iter().zip([41.0, HeaderSize::Medium.icon() as f32]) {
                 let tiles = [phone_tile(kind)];
                 let path = capture([400., 400.], |ctx| {
-                    paint_phone_grid_content(ctx, &theme, grid, &tiles, &[rect], side, HeaderSize::Medium.icon() as f32, 41.0, None, false, None, |_, _, _, _| Interaction::NONE);
+                    paint_phone_grid_content(ctx, &theme, grid, &tiles, &[rect], side, HeaderSize::Medium.icon() as f32, 41.0, None, false, None, false, |_, _, _, _| Interaction::NONE);
                 }).1;
                 let tile = TileButton::new(rect, ControlGlyph::static_symbol("menu"), icon, state, TileSurface::Glass { on_title_bar: true });
                 cases.push((format!("phone grid {kind:?}"), rect, path, Some(shared(tile))));
@@ -3111,7 +3118,7 @@ mod tests {
                 cases.push((format!("insert preview tile {}", layout.tile_size), layout.tile_rects[1], path, None));
             }
             let pill = capture([400., 400.], |ctx| {
-                paint_phone_grid_content(ctx, &theme, Rect::new(4., 4., 2. * side + 2., side), &[phone_tile(PhoneTileKind::Menu)], &[rect], side, 28., 41., None, false, None, |_, _, _, _| Interaction::NONE);
+                paint_phone_grid_content(ctx, &theme, Rect::new(4., 4., 2. * side + 2., side), &[phone_tile(PhoneTileKind::Menu)], &[rect], side, 28., 41., None, false, None, false, |_, _, _, _| Interaction::NONE);
             }).1;
             cases.push(("phone grid pill".into(), Rect::new(4., 4., 2. * side + 2., side), pill, None));
 

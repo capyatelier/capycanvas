@@ -192,6 +192,11 @@ impl HeaderComponent {
             zen_hidden: inputs.read(|ctx| ctx.frame().zen_hidden),
             drawer: inputs.read(|ctx| ctx.frame().drawers.iter().find_map(|d| match d.anchor { DrawerAnchor::Header { id } => Some((id, d.source()?)), _ => None })),
             open_menu: inputs.read(|ctx| match ctx.state().popups.open_menu_key() { Some(AppPopupKey::Application(menu)) => Some(*menu), _ => None }),
+            unsaved_mark: inputs.read(|ctx| {
+                let (snap, geometry) = ctx.frame().snapshot.zip(ctx.frame().header_geometry)?;
+                let threshold = ctx.frame().theme.metrics.header_compact_menu_threshold;
+                snap.unsaved_mark(&geometry.items, Some(geometry.menu_presentation(&snap.layout.workspace.layout.header, threshold)))
+            }),
         });
         let (parts, painted) = mounted::mount_header(out, ComponentKey::Header, mount, &f, content);
         inputs.publish((mount, parts), |ctx, (mount, parts)| ctx.state().parts_builder.publish(mount, crate::targets::MountedParts::Header(parts)));
@@ -400,7 +405,7 @@ mod tests {
         DocumentTab, HeaderZone, Platform, UiSession, ZenIcon,
     };
 
-    use crate::tests::{DummyRenderer, snapshot_of, test_session_for_viewport};
+    use crate::tests::{DummyRenderer, snapshot_of, test_session_for_viewport, unsaved_dot};
 
     fn make_session() -> UiSession<DummyRenderer> { test_session_for_viewport(Platform::Gtk, [1400, 800]) }
     fn make_host_with_tabs(tab_count: usize) -> (WorkspaceHost, Arc<UiSnapshot>) {
@@ -1507,6 +1512,111 @@ mod tests {
         let _ = host.build_scene([1400.0, 800.0], 1.0, Some(true), 1000);
         assert!(host.open_drawing_selector(2000));
         assert!(matches!(&host.active_menu_popup().unwrap().kind, ctk::PopupKind::Menu { menu: AppPopupKey::DrawingSelector, .. }));
+    }
+
+    fn two_drawings(session: &mut UiSession<DummyRenderer>, modified: bool) -> UiSnapshot {
+        let mut snap = snapshot_of(session);
+        let labels = [(1, "Orchard".to_owned(), true), (2, "Forest ".repeat(30), modified)].map(|(id, title, modified)| layer_ui::DocumentTabLabel {
+            id, title, location: String::new(), uri: None, export_uri: None, modified,
+        });
+        Arc::make_mut(&mut snap.document).tabs = labels.iter().map(|label| DocumentTab {
+            id: label.id.to_string(), title: label.title.clone(), active: label.id == 2, modified: label.modified, location: String::new(), width: 1024, height: 768,
+        }).collect();
+        snap.drawing_selector_menu = Some(Arc::new(layer_ui::DrawingSelector::new(
+            &labels, 2, &session.command(CommandId::NewDocument), session.localization(),
+        ).context_menu()));
+        snap
+    }
+
+    #[test]
+    fn the_unsaved_dot_is_on_the_main_menu_or_the_overflow_exactly_while_no_drawing_name_is_shown() {
+        use layer_ui::{HeaderMenuPresentation as M, WorkspacePreset as W};
+        let mut places = Vec::new();
+        for (preset, named, crowded) in [(W::Painter, false, false), (W::Painter, false, true), (W::Painter, true, false), (W::Painter, true, true), (W::Illustrator, true, false), (W::Photographer, true, false)] {
+            for platform in [Platform::Gtk, Platform::Android, Platform::Mac] {
+                let mut session = crate::tests::test_session_with_preset(platform, [1400, 800], preset);
+                if named && preset == W::Painter {
+                    session.dispatch(HeaderAction::Add { zone: HeaderZone::Right, before: None, item: HeaderItem::DocumentTitle }.action()).unwrap();
+                }
+                let first = snapshot_of(&mut session).layout.workspace.layout.header.entries().next().unwrap().id;
+                for _ in 0..if crowded { 9 } else { 0 } {
+                    session.dispatch(HeaderAction::Add { zone: HeaderZone::Left, before: Some(first),
+                        item: HeaderItem::Tool { control: ToolbarControl::Command { command: CommandId::FitCanvas } } }.action()).unwrap();
+                }
+                let [clean, unsaved] = [false, true].map(|modified| Arc::new(two_drawings(&mut session, modified)));
+                let [mut clean_host, mut host] = [&clean, &unsaved].map(|snap| {
+                    let mut host = WorkspaceHost::new();
+                    host.update_snapshot(Arc::clone(snap), 0);
+                    host
+                });
+                let header = &unsaved.layout.workspace.layout.header;
+                for (frame, width) in [1400., 640., 1400., 1200., 1000., 900., 800., 700., 640., 1400.].into_iter().enumerate() {
+                    let case = format!("{preset:?} named {named} crowded {crowded} {platform:?} at {width}");
+                    let now = 1_000 + frame as u64;
+                    let [before, built] = [&mut clean_host, &mut host].map(|host| host.build_scene([width, 800.], 1., Some(true), now).scene.display_list.commands.clone());
+                    let dots: Vec<_> = built.iter().filter_map(unsaved_dot).collect();
+                    let geometry = host.latest_layout().header_geometry.clone().unwrap();
+                    let is = |id: u32, kinds: &[HeaderItem]| header.entry(id).is_ok_and(|entry| kinds.contains(&entry.item));
+                    let name = geometry.items.iter().any(|item| is(item.id, &[HeaderItem::DocumentTitle]));
+                    let menu = geometry.menu_presentation(header, CAPY_METRICS.header_compact_menu_threshold);
+                    let marked = match menu {
+                        _ if name => None,
+                        M::MainMenu => geometry.recovery.or_else(|| geometry.items.iter().find(|item| is(item.id, &[HeaderItem::Menu, HeaderItem::MenuLabels])).map(|item| item.bounds)),
+                        M::Overflow { zone, .. } => geometry.overflow[zone.index()],
+                        M::MenuBar | M::None => None,
+                    }.map(layer_ui_kit::bounds_to_rect);
+                    places.push((preset, platform, name, menu));
+                    let measured: Vec<_> = geometry.measured_items(header).collect();
+                    assert_eq!(unsaved.unsaved_mark(&measured, Some(menu)), unsaved.unsaved_mark(&geometry.items, Some(menu)), "{case}: the window title reads the measured bar");
+                    assert_eq!(unsaved.unsaved_mark(&measured, Some(menu)) == Some(layer_ui::UnsavedMark::Window), platform == Platform::Mac && !name, "{case}");
+                    assert_eq!(dots.len(), usize::from(marked.is_some()), "{case}: {menu:?}, name shown: {name}");
+                    if let Some(tile) = marked {
+                        assert!(tile.x + tile.width * 0.5 < dots[0].x && dots[0].max_x() < tile.max_x(), "{case}: {:?} in {tile:?}", dots[0]);
+                        assert!(tile.y < dots[0].y && dots[0].max_y() < tile.y + tile.height * 0.5, "{case}: {:?} in {tile:?}", dots[0]);
+                    }
+                    let same = |command: &&DrawCmd| unsaved_dot(command).is_none() && !matches!(command, DrawCmd::TextRun(_));
+                    assert_eq!(before.iter().filter(same).collect::<Vec<_>>(), built.iter().filter(same).collect::<Vec<_>>(), "{case}: nothing else moves");
+                }
+            }
+        }
+        let seen = |preset: W, platform: Platform, name: bool, menu: fn(&M) -> bool| places.iter().any(|(w, p, n, m)| (*w, *p, *n) == (preset, platform, name) && menu(m));
+        assert!(seen(W::Painter, Platform::Gtk, false, |m| *m == M::MainMenu) && seen(W::Painter, Platform::Gtk, false, |m| matches!(m, M::Overflow { .. })));
+        assert!(seen(W::Painter, Platform::Gtk, true, |m| *m == M::MainMenu) && seen(W::Illustrator, Platform::Gtk, true, |m| *m == M::MainMenu));
+        assert!(places.iter().all(|(_, platform, _, menu)| (*platform == Platform::Mac) == (*menu == M::None)));
+    }
+
+    #[test]
+    fn the_main_menu_starts_with_the_selected_drawing_and_its_save() {
+        for viewport in [[1180_u32, 820], [820, 1180], [960, 600]] {
+            let mut session = crate::tests::test_session_with_preset(Platform::Android, viewport, layer_ui::WorkspacePreset::Painter);
+            let snap = two_drawings(&mut session, true);
+            let file = snap.application_menu(ApplicationMenu::File).unwrap().sections.concat();
+            let save = file.into_iter().find(|item| item.action == Some(UiAction::Invoke { command: CommandId::SaveDocument })).unwrap();
+            let menu = snap.main_menu().unwrap();
+            let [name, row] = &menu.sections[0][..] else { panic!("two rows: {:?}", menu.sections[0]) };
+            assert_eq!((name.label.as_str(), name.hint.as_str()), (format!("• {}", "Forest ".repeat(30)).as_str(), "2"));
+            assert_eq!(name.sections, snap.drawing_selector_menu.as_ref().unwrap().sections);
+            assert_eq!(row.icon.as_deref(), Some("layer-save-document-symbolic"));
+            assert_eq!(layer_ui::ContextMenuItem { icon: None, ..row.clone() }, save, "Save is the row of the File menu, lit or dimmed as it is there");
+            assert_eq!(menu.sections[1..], snap.application_menu(ApplicationMenu::Primary).unwrap().sections);
+
+            let mut host = WorkspaceHost::new();
+            host.update_snapshot(Arc::new(snap), 0);
+            let viewport = viewport.map(|side| side as f32);
+            let _ = host.build_scene(viewport, 1.0, Some(true), 1_000);
+            let button = host.target_rect(TargetQuery::MainMenu).unwrap();
+            let point = [button.x + button.width * 0.5, button.y + button.height * 0.5];
+            assert!(host.pointer_event(layer_ui::ContactPhase::Down, layer_ui::PointerButton::Primary, point, viewport, 2_000).popup_changed, "{viewport:?}");
+            let popup = host.active_menu_popup().unwrap();
+            let rows: Vec<_> = popup.items.iter().take(3).map(|item| (item.label.as_str(), item.rect)).collect();
+            assert_eq!([rows[1].0, rows[2].0], ["Save", "File"], "{viewport:?}");
+            assert!(rows[0].0.starts_with("• Forest"), "{viewport:?}: {rows:?}");
+            let body = host.target_rect(TargetQuery::PopupMenu).unwrap();
+            assert!(body.width <= viewport[0] && body.y + rows[1].1.max_y() <= viewport[1], "{viewport:?}: {body:?} {rows:?}");
+            let actions: Vec<_> = host.popup_pointer_click(host.menu_row_center(rows[1].1)).into_ui_actions().collect();
+            assert_eq!(actions, [UiAction::Invoke { command: CommandId::SaveDocument }], "{viewport:?}");
+            assert!(host.active_menu_popup().is_none(), "{viewport:?}: Save closes the menu");
+        }
     }
 
     #[test]
