@@ -1413,30 +1413,24 @@ impl SwapChain {
         }
         self.raw
     }
+}
 
-    unsafe fn wait(
-        &mut self,
-        timeout: Option<core::time::Duration>,
-    ) -> Result<bool, crate::SurfaceError> {
-        let timeout_ms = match timeout {
-            Some(duration) => duration.as_millis() as u32,
-            None => Threading::INFINITE,
-        };
+unsafe fn wait_for_frame_slot(
+    waitable: Foundation::HANDLE,
+    timeout: Option<core::time::Duration>,
+) -> Result<(), crate::SurfaceError> {
+    let timeout_ms = match timeout {
+        Some(duration) => duration.as_millis() as u32,
+        None => Threading::INFINITE,
+    };
 
-        if let Some(waitable) = self.waitable {
-            match unsafe { Threading::WaitForSingleObject(waitable, timeout_ms) } {
-                Foundation::WAIT_ABANDONED | Foundation::WAIT_FAILED => {
-                    Err(crate::SurfaceError::Lost)
-                }
-                Foundation::WAIT_OBJECT_0 => Ok(true),
-                Foundation::WAIT_TIMEOUT => Ok(false),
-                other => {
-                    log::error!("Unexpected wait status: 0x{other:x?}");
-                    Err(crate::SurfaceError::Lost)
-                }
-            }
-        } else {
-            Ok(true)
+    match unsafe { Threading::WaitForSingleObject(waitable, timeout_ms) } {
+        Foundation::WAIT_ABANDONED | Foundation::WAIT_FAILED => Err(crate::SurfaceError::Lost),
+        Foundation::WAIT_OBJECT_0 => Ok(()),
+        Foundation::WAIT_TIMEOUT => Err(crate::SurfaceError::Timeout),
+        other => {
+            log::error!("Unexpected wait status: 0x{other:x?}");
+            Err(crate::SurfaceError::Lost)
         }
     }
 }
@@ -1729,7 +1723,9 @@ impl crate::Surface for Surface {
             wgt::Dx12UseFrameLatencyWaitableObject::None
             | wgt::Dx12UseFrameLatencyWaitableObject::DontWait => {}
             wgt::Dx12UseFrameLatencyWaitableObject::Wait => {
-                unsafe { sc.wait(timeout) }?;
+                if let Some(waitable) = sc.waitable {
+                    unsafe { wait_for_frame_slot(waitable, timeout) }?;
+                }
             }
         }
 
@@ -1899,4 +1895,21 @@ pub enum ShaderModel {
     V6_7,
     V6_8,
     V6_9,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_frame_without_a_free_slot_times_out_until_one_is_freed() {
+        let slot = Event::create(false, false).unwrap();
+        let wait = || unsafe {
+            wait_for_frame_slot(slot.0, Some(core::time::Duration::from_millis(1)))
+        };
+        assert_eq!(wait(), Err(crate::SurfaceError::Timeout));
+        unsafe { Threading::SetEvent(slot.0) }.unwrap();
+        assert_eq!(wait(), Ok(()));
+        assert_eq!(wait(), Err(crate::SurfaceError::Timeout));
+    }
 }

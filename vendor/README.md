@@ -196,6 +196,10 @@ both conditions follow Dawn ([1237175](https://crbug.com/1237175),
 answers that it supports tearing. Upstream takes an answered query for a yes, so a
 system that answers no still gets a tearing swap chain.
 
+`wgpu-dx12-acquire-timeout.patch` returns `SurfaceError::Timeout` when no frame slot
+becomes free in time, as the HAL contract asks. Upstream hands out the next back
+buffer anyway, so a stalled display blocks the caller in `Present`.
+
 The Wayland patch exposes `SurfaceColorSpace::PassThrough` and its capability bit,
 maps them to `VK_COLOR_SPACE_PASS_THROUGH_EXT`, and rejects the new choice on
 backends that cannot provide it. `Auto` behavior is unchanged. The Vulkan mapping
