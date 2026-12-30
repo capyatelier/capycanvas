@@ -267,7 +267,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                 let panel = self.state.key_settings.as_ref().ok_or_else(|| self.localization().text(MessageId::BRUSH_SETTINGS_CHOOSE_BRUSH).to_string())?;
                 let id = tool_settings::in_panel(&setting, self.engine.configured_brush(), &self.state.tool_settings)
                     .filter(|id| !tool_settings::always_in_panel(id)).ok_or("This setting is not used by the brush")?;
-                let mut chosen = panel.iter().filter(|shown| !tool_settings::always_in_panel(shown)).map(|shown| shown.to_string()).collect::<Vec<_>>();
+                let mut chosen = panel.iter().filter(|shown| !tool_settings::always_in_panel(shown) && tool_settings::panel_item(shown) == **shown).map(|shown| shown.to_string()).collect::<Vec<_>>();
                 match chosen.iter().position(|shown| shown == id) {
                     Some(index) => { chosen.remove(index); }
                     None => chosen.push(id.into()),

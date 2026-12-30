@@ -2629,14 +2629,19 @@ pub(crate) fn chosen(saved: Option<&[String]>, preset: u32, brush: &BrushSnapsho
     )
 }
 
+pub(crate) fn panel_item(id: &str) -> &str {
+    if matches!(row(id), TAPER_START | TAPER_END) { TAPER } else { id }
+}
+
 pub(crate) fn in_panel(id: &str, brush: &BrushSnapshot, controls: &[ToolSetting]) -> Option<&'static str> {
+    let id = panel_item(id);
     panel_choice(id, brush).or_else(|| shown(controls, id).map(|setting| setting.id))
 }
 
 pub(crate) fn panel_ids(saved: Option<&[String]>, preset: u32, brush: &BrushSnapshot, controls: &[ToolSetting]) -> Vec<&'static str> {
     let chosen = chosen(saved, preset, brush, controls);
     let mut ids: Vec<&'static str> = controls.iter().filter(|setting| setting.details.home.is_some()).map(|setting| setting.id)
-        .filter(|id| always_in_panel(id) || chosen.contains(id)).collect();
+        .filter(|id| always_in_panel(id) || chosen.contains(&panel_item(id))).collect();
     ids.extend(PANEL_CHOICES.into_iter().filter(|choice| chosen.contains(choice)));
     ids
 }

@@ -82,6 +82,38 @@ fn tool_panel_declares_every_tool_row_in_host_order() {
 }
 
 #[test]
+fn the_tool_panel_shows_the_taper_lengths_for_every_type_that_has_them() {
+    use crate::BrushSettingsAction::ShowInToolPanel;
+    let gpen = DefaultBrushPreset::GPen as u32;
+    let taper = |s: &UiSession<Recorder>| tool_panel_signature(&s.state.tool_settings_panel()).into_iter().filter(|row| row.starts_with("Number taper_") || row.starts_with("Option taper")).collect::<Vec<_>>();
+    let whole = ["Option taper|seg", "Number taper_start:Slider", "Number taper_end:Slider"];
+    for saved in [None, Some(vec!["taper".to_owned()]), Some(vec!["taper_end".to_owned()])] {
+        let mut s = open_brush_settings(DefaultBrushPreset::GPen);
+        if let Some(saved) = &saved { s.mutate_session(|m| m.tools.panel.insert(gpen, saved.clone())).unwrap(); }
+        for (command, rows) in [(CommandId::TaperFixed, 3), (CommandId::TaperOff, 1), (CommandId::TaperProportional, 3), (CommandId::TaperAuto, 1)] {
+            invoke(&mut s, command);
+            assert_eq!(taper(&s), whole[..rows], "{saved:?} {command:?}");
+        }
+    }
+
+    let mut s = open_brush_settings(DefaultBrushPreset::GPen);
+    invoke(&mut s, CommandId::TaperFixed);
+    let eyes = |s: &UiSession<Recorder>| {
+        let page = s.state.brush_settings.as_ref().unwrap().group(crate::BrushSettingsSection::Smoothing).unwrap();
+        page.choices.iter().filter(|choice| choice.id() == Some("taper")).map(|choice| choice.in_tool_panel)
+            .chain(page.rows.iter().filter(|row| ["taper_start", "taper_end"].contains(&row.setting.id)).map(|row| row.in_tool_panel)).collect::<Vec<_>>()
+    };
+    assert!(main_page(&s).ends_with(&["taper", "taper_start", "taper_end"]), "{:?}", main_page(&s));
+    for id in ["taper_start", "taper", "taper_end"] {
+        assert_eq!(eyes(&s), [Some(true); 3], "{id}");
+        edit_brush(&mut s, ShowInToolPanel { setting: id.into() });
+        assert_eq!((taper(&s), eyes(&s)), (vec![], vec![Some(false); 3]), "{id} hides the whole Taper section");
+        edit_brush(&mut s, ShowInToolPanel { setting: id.into() });
+        assert_eq!(taper(&s), whole, "{id} shows the whole Taper section");
+    }
+}
+
+#[test]
 fn brush_settings_mark_the_taper_type_and_color_mixing_just_chosen() {
     for (preset, commands) in [(DefaultBrushPreset::GPen, tool_settings::TAPER_COMMANDS), (DefaultBrushPreset::MixingBrush, tool_settings::COLOR_MIXING_COMMANDS)] {
         let mut s = open_brush_settings(preset);

@@ -3217,7 +3217,7 @@ pub(crate) fn view(
             details.description = tool_settings::paper_tooth_fallback(localizer);
         }
         let (changed, disabled, default_tooltip) = (details.changed, details.disabled, details.default_tooltip.clone());
-        let in_tool_panel = (!tool_settings::always_in_panel(setting.id)).then(|| input.panel.contains(&setting.id));
+        let in_tool_panel = (!tool_settings::always_in_panel(setting.id)).then(|| input.panel.contains(&tool_settings::panel_item(setting.id)));
         let panel_label = match in_tool_panel {
             None => MessageId::BRUSH_SETTINGS_ALWAYS_IN_TOOL_PANEL,
             Some(true) => MessageId::BRUSH_SETTINGS_HIDE_FROM_TOOL_PANEL,
@@ -4031,6 +4031,7 @@ impl BrushSettingsGroup {
             id if tool_settings::is_working_setting(id) => 2,
             tool_settings::ANTI_ALIASING => 3,
             id if !counts(id) => 4,
+            id if id == tool_settings::TAPER || tool_settings::shapes_taper(id) => 9,
             _ => 4 + kind,
         };
         let mut items: Vec<_> = self.choices.iter().map(|choice| {

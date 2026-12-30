@@ -256,7 +256,8 @@ discrete edits through `SetToolSetting` and `ResetToolSetting`.
   (`tool_action_label`; command search keeps Reset Brush), which works with the
   editor closed (`ToolActionRow::Brush` hides its disabled
   commands). The eye on each other row and on Taper shows that control in Main
-  and the Tool panel too, per brush, saved as `ToolMemory::panel`; rows
+  and the Tool panel too, per brush, saved as `ToolMemory::panel`; one eye covers
+  the Taper type and its lengths (`tool_settings::panel_item`); rows
   always in the Tool panel show a dimmed eye. The bubble's ring keeps its own
   `ring_defaults` list, edited from the bubble. Both start from the brush's entry
   in `tool_settings/profiles.rs`, which every new preset needs, and
