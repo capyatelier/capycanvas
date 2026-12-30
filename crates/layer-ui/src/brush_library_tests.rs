@@ -183,6 +183,28 @@ fn delete_set_and_batch_ops_undo_in_exact_order() {
 }
 
 #[test]
+fn a_kept_name_is_no_step_so_undo_takes_back_the_copy_or_the_new_set() {
+    use crate::{BrushLibraryAction, BrushSettingsAction};
+    let mut s = open_brush_library(DefaultBrushPreset::GPen);
+
+    brush_settings(&mut s, BrushSettingsAction::Duplicate).unwrap();
+    let copy = s.state.brush.preset;
+    let name = s.tools.label(copy, &s.state.localization).unwrap().to_string();
+    brush_settings(&mut s, BrushSettingsAction::Rename { id: copy, name: format!(" {name} ") }).unwrap();
+    assert!(!s.state.brush_settings.as_ref().unwrap().naming);
+    brush_library(&mut s, BrushLibraryAction::BackToLibrary).unwrap();
+    brush_settings(&mut s, BrushSettingsAction::Undo).unwrap();
+    assert!(!s.tools.exists(copy));
+
+    brush_library(&mut s, BrushLibraryAction::NewSet { tool: Tool::Pen }).unwrap();
+    let row = library_view(&s).sets.iter().find(|r| r.own).unwrap().clone();
+    brush_library(&mut s, BrushLibraryAction::RenameSet { set: row.key, name: row.label.to_string() }).unwrap();
+    assert!(library_view(&s).renaming_set.is_none());
+    brush_settings(&mut s, BrushSettingsAction::Undo).unwrap();
+    assert!(library_view(&s).sets.iter().all(|r| !r.own));
+}
+
+#[test]
 fn recent_favorites_and_command_search_follow_library_rules() {
     use crate::{BrushLibraryAction, BrushSettingsAction, BrushSwipePolicy, CommandSearchAction, MAX_RECENT_BRUSHES};
     let mut s = open_brush_library(DefaultBrushPreset::GPen);

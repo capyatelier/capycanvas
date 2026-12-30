@@ -73,7 +73,21 @@ impl<R: CanvasRenderer> UiSession<R> {
         }, true)
     }
 
+    fn finish_kept_name(&mut self, op: &BrushLibraryOp) -> bool {
+        let (saved, name) = match op {
+            BrushLibraryOp::RenameBrush { id, name } => (self.tools.brushes.get(id).map(|own| &own.name), name),
+            BrushLibraryOp::RenameSet { set: SetKey::Own(id), name } => (self.tools.sets.get(id).map(|own| &own.name), name),
+            _ => return false,
+        };
+        if saved.is_none_or(|saved| **saved != *name.trim()) { return false; }
+        if let Some(s) = self.brush_settings.as_mut() { (s.naming, s.renaming_set) = (false, None); }
+        self.refresh_brush_settings();
+        true
+    }
+
     pub(super) fn run_brush_library_op(&mut self, op: BrushLibraryOp) -> GateResult<u32> {
+        self.check_session_gate()?;
+        if self.finish_kept_name(&op) { return Ok(crate::regions::BRUSH); }
         if self.managed_workspace.is_some() {
             self.request_pending_brush_op(WorkspaceCommand::BrushLibraryOp { op: Box::new(op) })?;
             return Ok(crate::regions::HOST);
