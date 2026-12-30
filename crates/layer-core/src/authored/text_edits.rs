@@ -463,6 +463,15 @@ fn update_spans_for_replace(
     Ok(out)
 }
 
+fn treatments_can_coexist(earlier: (TextRange, &TreatmentSpan), later: (TextRange, &TreatmentSpan)) -> bool {
+    let (s1, e1) = (earlier.0.start, earlier.0.start + earlier.0.len);
+    let (s2, e2) = (later.0.start, later.0.start + later.0.len);
+    if e1 <= s2 || e2 <= s1 { return true; }
+    if s1 <= s2 && e2 <= e1 { return earlier.1.unit != Some(TreatmentUnit::EachLetter); }
+    if s2 <= s1 && e1 <= e2 { return later.1.unit != Some(TreatmentUnit::EachLetter); }
+    false
+}
+
 fn span_conflicts(existing: &[Span], cand: &Span) -> bool {
     let (cs, ce) = (cand.range.start, cand.range.start + cand.range.len);
     existing.iter().any(|sp| {
@@ -474,9 +483,7 @@ fn span_conflicts(existing: &[Span], cand: &Span) -> bool {
             (SpanBody::Fit(_), SpanBody::Fit(_)) => overlap && !nested,
             (SpanBody::Pair(a), SpanBody::Pair(b)) => s + a.seam == cs + b.seam,
             (SpanBody::Pen(_), SpanBody::Pen(_)) => cs == s,
-            (SpanBody::Treatment(a), SpanBody::Treatment(b)) => overlap && (!nested
-                || (cs >= s && ce <= e && a.unit == Some(TreatmentUnit::EachLetter))
-                || (s >= cs && e <= ce && b.unit == Some(TreatmentUnit::EachLetter))),
+            (SpanBody::Treatment(a), SpanBody::Treatment(b)) => !treatments_can_coexist((sp.range, a), (cand.range, b)),
             _ => false,
         }
     })
@@ -1005,39 +1012,66 @@ impl Story {
         check_range(&self.text, a, b)?;
 
         let mut next_mark = self.next_mark_seed();
-        let mut target: Option<(u64, TreatmentSpan)> = None;
+        let target_idx = self.spans.iter().position(|sp| {
+            matches!(&sp.body, SpanBody::Treatment(t) if sp.range == range && t.unit != Some(TreatmentUnit::EachLetter))
+        });
+        let (existing_mark, mut tr) = match target_idx {
+            Some(idx) => {
+                let SpanBody::Treatment(t) = &self.spans[idx].body else { unreachable!() };
+                (Some(self.spans[idx].mark), (**t).clone())
+            }
+            None => (None, TreatmentSpan::default()),
+        };
+        edit(&mut tr);
+        let edited = match canonical_span_body(&SpanBody::Treatment(Box::new(tr))) {
+            SpanBody::Treatment(mut canon) => {
+                if canon.transform.is_none() && canon.offset.is_none() { canon.pivot = None; }
+                treatment_has_effect(&canon).then_some(canon)
+            }
+            _ => None,
+        };
+        let Some(edited) = edited else {
+            let spans: Vec<Span> = self.spans.iter().enumerate()
+                .filter(|&(idx, _)| Some(idx) != target_idx)
+                .map(|(_, sp)| sp.clone())
+                .collect();
+            return Ok(canonicalize_story(self.text.clone(), (&self.fonts, &self.chars, &self.paragraphs), &self.runs, &self.para_rows, spans, self.writing, Some(next_mark))?.0);
+        };
+
+        let mark = match existing_mark { Some(m) => m, None => alloc_mark(&mut next_mark)? };
+        let insert_at = target_idx.or_else(|| {
+            (edited.unit != Some(TreatmentUnit::EachLetter)).then(|| {
+                self.spans.iter().position(|sp| {
+                    matches!(&sp.body, SpanBody::Treatment(t) if sp.range == range && t.unit == Some(TreatmentUnit::EachLetter))
+                })
+            }).flatten()
+        }).unwrap_or(self.spans.len());
+
+        let new_span = Span { mark, range, body: SpanBody::Treatment(edited.clone()) };
         let mut spans = Vec::with_capacity(self.spans.len() + 2);
-        for sp in self.spans.iter() {
+        for (idx, sp) in self.spans.iter().enumerate() {
+            if idx == insert_at {
+                spans.push(new_span.clone());
+                if target_idx == Some(idx) { continue; }
+            }
             let SpanBody::Treatment(t) = &sp.body else {
                 spans.push(sp.clone());
                 continue;
             };
-            let (s, e) = (sp.range.start as usize, (sp.range.start + sp.range.len) as usize);
-            let is_each = t.unit == Some(TreatmentUnit::EachLetter);
-            if !is_each && s == a && e == b && target.is_none() {
-                target = Some((sp.mark, (**t).clone()));
-                continue;
-            }
-            let disjoint = e <= a || s >= b;
-            let valid_nest = !is_each && ((s <= a && b <= e) || (a <= s && e <= b));
-            if disjoint || valid_nest {
+            let ok = if idx < insert_at {
+                treatments_can_coexist((sp.range, t), (range, &edited))
+            } else {
+                treatments_can_coexist((range, &edited), (sp.range, t))
+            };
+            if ok {
                 spans.push(sp.clone());
-                continue;
+            } else {
+                let (s, e) = (sp.range.start as usize, (sp.range.start + sp.range.len) as usize);
+                push_trimmed_treatment(&mut spans, sp.mark, t, (s, e), (a, b), &mut next_mark)?;
             }
-            push_trimmed_treatment(&mut spans, sp.mark, t, (s, e), (a, b), &mut next_mark)?;
         }
-
-        let (mark, mut tr) = match target {
-            Some(found) => found,
-            None => (alloc_mark(&mut next_mark)?, TreatmentSpan::default()),
-        };
-        edit(&mut tr);
-        if let SpanBody::Treatment(canon) = canonical_span_body(&SpanBody::Treatment(Box::new(tr))) {
-            let mut tr = *canon;
-            if tr.transform.is_none() && tr.offset.is_none() { tr.pivot = None; }
-            if treatment_has_effect(&tr) {
-                spans.push(Span { mark, range, body: SpanBody::Treatment(Box::new(tr)) });
-            }
+        if insert_at == self.spans.len() {
+            spans.push(new_span);
         }
         Ok(canonicalize_story(self.text.clone(), (&self.fonts, &self.chars, &self.paragraphs), &self.runs, &self.para_rows, spans, self.writing, Some(next_mark))?.0)
     }
@@ -1184,5 +1218,73 @@ mod letter_span_tests {
         let s4 = s3.set_pair_kern(0, 1, 2, None).unwrap();
         assert!(s4.spans.is_empty());
         assert_eq!(s4.pair_kern_at(1), None);
+    }
+
+    #[test]
+    fn equal_range_treatments_keep_order_and_copy_whole_around_each() {
+        let mut s = plain_story("A");
+        let whole_move = TreatmentSpan {
+            offset: Some([Length::px(1.0), Length::px(0.0)]),
+            ..TreatmentSpan::default()
+        };
+        let whole_scale = TreatmentSpan {
+            transform: Some(TreatmentTransform { scale_inline: 2.0, scale_descent: 2.0, shear: 0.0, turn: 0.0 }),
+            ..TreatmentSpan::default()
+        };
+        s.spans = Box::from([
+            Span { mark: 1, range: TextRange::new(0, 1), body: SpanBody::Treatment(Box::new(whole_move.clone())) },
+            Span { mark: 2, range: TextRange::new(0, 1), body: SpanBody::Treatment(Box::new(whole_scale.clone())) },
+        ]);
+        s.next_mark = Some(3);
+
+        let edited = s.upsert_treatment(TextRange::new(0, 1), |t| t.order = Some(8)).unwrap();
+        assert_eq!(edited.spans.iter().map(|sp| sp.mark).collect::<Vec<_>>(), [1, 2]);
+        let SpanBody::Treatment(first) = &edited.spans[0].body else { panic!("treatment") };
+        assert_eq!((first.order, first.offset), (Some(8), whole_move.offset));
+        assert!(edited.canonical_encode().is_ok());
+
+        let each_scale = TreatmentSpan { unit: Some(TreatmentUnit::EachLetter), ..whole_scale };
+        let mut wrapped = plain_story("A");
+        wrapped.spans = Box::from([
+            Span { mark: 1, range: TextRange::new(0, 1), body: SpanBody::Treatment(Box::new(whole_move.clone())) },
+            Span { mark: 2, range: TextRange::new(0, 1), body: SpanBody::Treatment(Box::new(each_scale.clone())) },
+        ]);
+        wrapped.next_mark = Some(3);
+
+        let wrapped_edited = wrapped.upsert_treatment(TextRange::new(0, 1), |t| t.order = Some(8)).unwrap();
+        assert_eq!(wrapped_edited.spans.iter().map(|sp| sp.mark).collect::<Vec<_>>(), [1, 2]);
+        assert!(wrapped_edited.canonical_encode().is_ok());
+
+        let clip = wrapped.copy_range(0, 1).unwrap();
+        let pasted = wrapped.paste_range(1, 1, &clip).unwrap();
+        assert_eq!(&*pasted.text, "AA");
+        assert_eq!(pasted.spans.len(), 4);
+        assert_eq!(
+            pasted.spans.iter().map(|sp| {
+                let SpanBody::Treatment(t) = &sp.body else { panic!("treatment") };
+                (sp.range, t.unit)
+            }).collect::<Vec<_>>(),
+            [
+                (TextRange::new(0, 1), None),
+                (TextRange::new(0, 1), Some(TreatmentUnit::EachLetter)),
+                (TextRange::new(1, 1), None),
+                (TextRange::new(1, 1), Some(TreatmentUnit::EachLetter)),
+            ],
+        );
+        let marks: std::collections::BTreeSet<u64> = pasted.spans.iter().map(|sp| sp.mark).collect();
+        assert_eq!(marks.len(), 4);
+        assert!(pasted.canonical_encode().is_ok());
+
+        let mut only_each = plain_story("A");
+        only_each.spans = Box::from([
+            Span { mark: 1, range: TextRange::new(0, 1), body: SpanBody::Treatment(Box::new(each_scale)) },
+        ]);
+        only_each.next_mark = Some(2);
+        let with_outer = only_each.upsert_treatment(TextRange::new(0, 1), |t| t.order = Some(5)).unwrap();
+        assert_eq!(with_outer.spans.len(), 2);
+        let SpanBody::Treatment(outer) = &with_outer.spans[0].body else { panic!("outer") };
+        let SpanBody::Treatment(inner) = &with_outer.spans[1].body else { panic!("inner") };
+        assert_eq!((outer.unit, outer.order, inner.unit), (None, Some(5), Some(TreatmentUnit::EachLetter)));
+        assert!(with_outer.canonical_encode().is_ok());
     }
 }

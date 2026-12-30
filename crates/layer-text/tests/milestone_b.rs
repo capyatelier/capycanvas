@@ -1130,3 +1130,54 @@ fn path_text_overflow_drops_whole_words() {
     assert_eq!(cjk_fit.result.consumed.len, "東".len() as u64, "respects kinsoku ban before 。");
     assert_eq!(cjk_fit.result.playback.instances.len(), 1);
 }
+
+#[test]
+fn equal_range_treatment_edit_keeps_letter_origin_at_one_px() {
+    let fonts = make_kit_source();
+    let base = Story {
+        text: Arc::from("A"),
+        fonts: Box::from([FontDescriptor::new(vec![Arc::from("Adwaita Sans")])]),
+        chars: Box::from([CharStyle { face: 0, size: Some(20.0), ..CharStyle::default() }]),
+        paragraphs: Box::from([ParagraphStyle::default()]),
+        runs: Box::from([(1, 0)]),
+        para_rows: Box::from([(0, 0)]),
+        spans: Box::from([
+            Span {
+                mark: 1,
+                range: TextRange::new(0, 1),
+                body: SpanBody::Treatment(Box::new(TreatmentSpan {
+                    offset: Some([Length::px(1.0), Length::px(0.0)]),
+                    ..TreatmentSpan::default()
+                })),
+            },
+            Span {
+                mark: 2,
+                range: TextRange::new(0, 1),
+                body: SpanBody::Treatment(Box::new(TreatmentSpan {
+                    transform: Some(TreatmentTransform { scale_inline: 2.0, scale_descent: 2.0, shear: 0.0, turn: 0.0 }),
+                    ..TreatmentSpan::default()
+                })),
+            },
+        ]),
+        writing: None,
+        next_mark: Some(3),
+    };
+    let edited = base.upsert_treatment(TextRange::new(0, 1), |t| t.order = Some(8)).unwrap();
+    let mut composer = Composer::new();
+    let mut work = Work::default();
+    let origin_x = |story: &Story, composer: &mut Composer, work: &mut Work<'_>| {
+        let Outcome::Ready(prop) = composer.compose(
+            &ComposeInput::new(Arc::new(story.clone()), Arc::new(Frame::point())),
+            &fonts,
+            work,
+        ) else {
+            panic!("expected Ready");
+        };
+        roundtrip_through_layer_core(story, &Frame::point(), &prop.result);
+        prop.result.playback.instances[0].transform.0[4]
+    };
+    let x_before = origin_x(&base, &mut composer, &mut work);
+    let x_after = origin_x(&edited, &mut composer, &mut work);
+    assert!((x_before - 1.0).abs() < 1e-6, "original origin x={x_before}");
+    assert!((x_after - 1.0).abs() < 1e-6, "edited origin x={x_after} must stay at 1 px");
+}
