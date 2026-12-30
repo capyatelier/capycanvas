@@ -1868,15 +1868,7 @@ where
                 let has_eyebrow = !panel.eyebrow.is_empty();
                 let drawer_title = (full_bleed || drawer_header) && !has_eyebrow;
                 let heading = if drawer_title { m.drawer.title } else { heading };
-                let title_x = if drawer_title {
-                    if panel.narrow {
-                        full.x + m.drawer.padding + m.drawer.chip_pad_x
-                    } else {
-                        full.x + 2.0 * m.drawer.padding
-                    }
-                } else {
-                    left
-                };
+                let title_x = if drawer_title { full.x + m.drawer.title_inset(panel.narrow) } else { left };
                 let title_free = (right - title_x - title_gap).max(0.0);
                 let fixed_title = !drawer_title && panel.id == a11y::FloatingPanelId::BrushSettings && !panel.narrow;
                 let title_w = if fixed_title { title_free.min(bsh::TITLES_WIDTH) } else { title_free };

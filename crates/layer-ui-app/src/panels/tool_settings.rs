@@ -26,7 +26,7 @@ use layer_ui_kit::components::number_row::{
     NumberRow, NumberRowLayout, NumberRowMode, paint_numeric_readout_aligned,
 };
 use layer_ui_kit::components::settings_bar_popover::{
-    SettingsBarEditAction, SettingsBarPopover, SettingsBarPopoverOptions, SettingsBarRowDecoration,
+    SettingsBarEditAction, SettingsBarHeader, SettingsBarPopover, SettingsBarPopoverOptions, SettingsBarRowDecoration,
 };
 
 use crate::SliderId;
@@ -492,7 +492,7 @@ impl ToolSettingsPanel {
             let _ = ctx.parts.register_keyed(ctx.panel_mount, PanelPartKey::Local(BAR_EDITOR_SURFACE_KEY), PanelPart::Local { key: BAR_EDITOR_SURFACE_KEY });
             if let Some(band) = sheet.grip_band_hit {
                 let content = sheet.sample.content_rect;
-                let header = Rect { height: SettingsBarPopover::phone_header_band(ctx.theme).min(content.height), ..content };
+                let header = Rect { height: ctx.theme.metrics.drawer.header_height.min(content.height), ..content };
                 let hit = ctx.parts.register_keyed(ctx.panel_mount, PanelPartKey::Local(BAR_EDITOR_SHEET_GRIP_KEY), PanelPart::Local { key: BAR_EDITOR_SHEET_GRIP_KEY });
                 for shape in [header, band] { ctx.paint.hit_unconditional_cursor(shape, CursorIcon::Grab, hit); }
             }
@@ -501,7 +501,7 @@ impl ToolSettingsPanel {
             let margin = (sheet.sample.open_rect.max_y() - opener.max_y()).max(0.0);
             options.bottom_extra = pad + settings_bar_phone_bottom_extra(&ctx.theme.metrics, corner_r, margin).max(sheet.sample.end_inset());
             let popup = SettingsBarPopover::paint_in(
-                &mut ctx.paint, ctx.theme, opener, pad, pad, [pad, 0.0], title, &reset_label, rows.len(), options,
+                &mut ctx.paint, ctx.theme, opener, SettingsBarHeader::drawer(&ctx.theme.metrics), [pad, pad, 0.0], title, &reset_label, rows.len(), options,
             );
             ctx.panel_clip = opener;
             popup
@@ -530,7 +530,7 @@ impl ToolSettingsPanel {
         if let (Some(edit_r), Some(edit), Some(cmd)) = (popup.edit, edit, edit_brush) {
             let edit_key = hash_key(("settings-bar-edit-brush", tool_key));
             let edit_state = ctx.action_state(edit_key, cmd.enabled);
-            SettingsBarPopover::paint_edit(&mut ctx.paint, ctx.theme, edit_r, edit, edit_state);
+            popup.paint_edit(&mut ctx.paint, ctx.theme, edit_r, edit, edit_state);
             super::bind_panel_button(
                 ctx, popup.target(edit_r), edit_key,
                 UiAction::Invoke { command: layer_ui::CommandId::EditBrush },

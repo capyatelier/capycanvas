@@ -1108,6 +1108,8 @@ pub struct DrawerMetrics {
 }
 
 impl DrawerMetrics {
+    pub const fn title_inset(&self, narrow: bool) -> f32 { self.padding + if narrow { self.chip_pad_x } else { self.padding } }
+
     pub const fn title_style(scale: f32) -> TypeStyle {
         let size = (DRAWER_TITLE_SIZE * scale + 0.5) as u32 as f32;
         let line_height = (size * DRAWER_TITLE_LINE_RATIO + 0.5) as u32 as f32;
@@ -1395,8 +1397,8 @@ impl CapyMetrics {
     }
 
     pub fn for_phone_sheet(mut self) -> Self {
-        let pad = layer_ui::PhoneLayout::drawer_scale().padding();
-        self.drawer.padding = pad;
+        let DrawerMetrics { padding: pad, title, header_height, .. } = self.for_drawer(layer_ui::PhoneLayout::drawer_scale()).drawer;
+        (self.drawer.padding, self.drawer.title, self.drawer.header_height) = (pad, title, header_height);
         self.drawer.layer_edge_inset = pad;
         self.drawer.palette_swatches_flush = true;
         self.form.chip_row_inset = pad;

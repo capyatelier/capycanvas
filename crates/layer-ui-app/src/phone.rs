@@ -219,7 +219,7 @@ fn phone_settings_bar_natural_extent(
             metrics.spacing.xs.to_bits(),
             metrics.spacing.sm.to_bits(),
             metrics.spacing.md.to_bits(),
-            metrics.typography.header.line_height.to_bits(),
+            metrics.drawer.header_height.to_bits(),
             metrics.drawer.padding.to_bits(),
         ],
     ));
@@ -228,6 +228,7 @@ fn phone_settings_bar_natural_extent(
     }
     let content_h = layer_ui_kit::components::settings_bar_popover::SettingsBarPopover::natural_height(
         &metrics,
+        layer_ui_kit::components::settings_bar_popover::SettingsBarHeader::drawer(&metrics),
         metrics.drawer.padding,
         count,
         options,

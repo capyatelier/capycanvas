@@ -1,4 +1,4 @@
-use ctk::{Button, Interaction, PaintCtx};
+use ctk::{Button, Interaction, PaintCtx, TypeStyle};
 use ctk_scene::{Rect, Size, TextAlign};
 
 use super::controls::{paint_text_styled, reset_dot_reserve};
@@ -26,8 +26,24 @@ pub struct SettingsBarPopoverOptions<'a> {
 }
 
 pub struct SettingsBarPopover {
-    pub outline: ctk_scene::PopupOutline, pub reset: Rect, pub list: Rect, pub edit: Option<Rect>,
+    pub outline: ctk_scene::PopupOutline, pub reset: Rect, pub list: Rect, pub edit: Option<Rect>, edit_icon_only: bool,
     pub body_height: f32, pub pitch: f32, row_height: f32, touch_targets: bool,
+}
+
+#[derive(Clone, Copy)]
+pub struct SettingsBarHeader { title: TypeStyle, title_inset: f32, top: f32, height: f32, gap: f32 }
+
+impl SettingsBarHeader {
+    fn popover(m: &CapyMetrics) -> Self {
+        let (title, pad) = (m.typography.header, SettingsBarPopover::PAD_Y);
+        Self { title, title_inset: pad, top: pad, height: title.line_height.max(m.control_height), gap: m.spacing.md }
+    }
+
+    pub fn drawer(m: &CapyMetrics) -> Self {
+        Self { title: m.drawer.title, title_inset: m.drawer.title_inset(false), top: 0.0, height: m.drawer.header_height, gap: 0.0 }
+    }
+
+    fn total(&self) -> f32 { self.top + self.height + self.gap }
 }
 
 impl SettingsBarPopover {
@@ -42,20 +58,14 @@ impl SettingsBarPopover {
         Rect::new(rect.x - (w - rect.width) * 0.5, rect.y - (h - rect.height) * 0.5, w, h)
     }
 
-    pub fn phone_header_band(theme: &CapyTheme) -> f32 {
-        theme.metrics.drawer.padding + theme.metrics.typography.header.line_height.max(theme.metrics.control_height)
-    }
-
-    fn metrics(m: &CapyMetrics, count: usize, options: SettingsBarPopoverOptions<'_>) -> (f32, f32, f32, f32) {
+    fn metrics(m: &CapyMetrics, count: usize, options: SettingsBarPopoverOptions<'_>) -> (f32, f32, f32) {
         let (row_height, pitch) = (m.control_height + m.spacing.sm + 2.0, m.control_height + m.spacing.md + 2.0);
         let content_height = if count == 0 { 0.0 } else { count as f32 * pitch - (pitch - row_height) };
-        let header_h = m.typography.header.line_height.max(m.control_height);
-        (row_height, pitch, header_h, content_height + options.bottom_extra.max(0.0))
+        (row_height, pitch, content_height + options.bottom_extra.max(0.0))
     }
 
-    pub fn natural_height(m: &CapyMetrics, pad_y: f32, count: usize, options: SettingsBarPopoverOptions<'_>) -> f32 {
-        let (_, _, header_h, body_height) = Self::metrics(m, count, options);
-        pad_y + header_h + m.spacing.md + body_height + pad_y
+    pub fn natural_height(m: &CapyMetrics, header: SettingsBarHeader, pad_bottom: f32, count: usize, options: SettingsBarPopoverOptions<'_>) -> f32 {
+        header.total() + Self::metrics(m, count, options).2 + pad_bottom
     }
 
     fn usable_bounds(viewport: Rect, options: SettingsBarPopoverOptions<'_>) -> Rect {
@@ -66,14 +76,14 @@ impl SettingsBarPopover {
 
     pub fn layout(theme: &CapyTheme, opener: Rect, viewport: Rect, count: usize, options: SettingsBarPopoverOptions<'_>) -> Size {
         let usable = Self::usable_bounds(viewport, options);
-        let natural = Self::natural_height(&theme.metrics, Self::PAD_Y, count, options);
+        let natural = Self::natural_height(&theme.metrics, SettingsBarHeader::popover(&theme.metrics), Self::PAD_Y, count, options);
         let height = if options.keep_clear.is_some() {
             let menu = theme.popup_menu_style(crate::CapyMenu::Button, None);
             let margin = theme.metrics.spacing.panel_inset;
             let chrome = (margin + menu.surface.border.width) * 2.0;
             let room = (opener.y - (usable.y + margin)).max((usable.max_y() - margin) - opener.max_y());
             let fit = (room - menu.anchor_gap - chrome).max(theme.metrics.control_height * 3.0);
-            let six = Self::natural_height(&theme.metrics, Self::PAD_Y, Self::KEEP_CLEAR_ROWS, SettingsBarPopoverOptions::default());
+            let six = Self::natural_height(&theme.metrics, SettingsBarHeader::popover(&theme.metrics), Self::PAD_Y, Self::KEEP_CLEAR_ROWS, SettingsBarPopoverOptions::default());
             natural.min((room * 0.5).max(six).min(fit))
         } else {
             natural
@@ -86,33 +96,48 @@ impl SettingsBarPopover {
         let usable = Self::usable_bounds(viewport, options);
         let size = Self::layout(theme, opener, viewport, count, options);
         let surface = PanelPopover::paint(ctx, theme, opener, usable, size.width, size.height);
-        Self { outline: surface.outline, ..Self::paint_in(ctx, theme, surface.content, Self::PAD_Y, 8.0, [Self::PAD_Y; 2], title, reset_label, count, options) }
+        Self { outline: surface.outline, ..Self::paint_in(ctx, theme, surface.content, SettingsBarHeader::popover(&theme.metrics), [Self::PAD_Y, 8.0, Self::PAD_Y], title, reset_label, count, options) }
     }
 
     #[allow(clippy::too_many_arguments)]
     pub fn paint_in<T, O>(
-        ctx: &mut PaintCtx<'_, T, O>, theme: &CapyTheme, c: Rect, pad_x: f32, list_pad_x: f32, [pad_y, pad_bottom]: [f32; 2],
+        ctx: &mut PaintCtx<'_, T, O>, theme: &CapyTheme, c: Rect, header: SettingsBarHeader, [pad_x, list_pad_x, pad_bottom]: [f32; 3],
         title: &str, reset_label: &str, count: usize, options: SettingsBarPopoverOptions<'_>,
     ) -> Self {
         let m = &theme.metrics;
-        let (row_height, pitch, header_h, body_height) = Self::metrics(m, count, options);
-        let button_y = c.y + pad_y + (header_h - m.control_height) * 0.5;
-        let edit = options.edit.map(|edit| {
-            let w = super::controls::tool_action_button_width(ctx, theme, edit.icon, edit.label, true, edit.changed);
+        let (row_height, pitch, body_height) = Self::metrics(m, count, options);
+        let centered = |height: f32| c.y + header.top + (header.height - height) * 0.5;
+        let button_y = centered(m.control_height);
+        let reset_w = theme.button_natural_width(crate::CapyButton::Ghost, ctx.tone, |s| ctx.measure_text(reset_label, s, None).width.ceil());
+        let title_x = c.x + header.title_inset;
+        let edit_w = options.edit.map(|edit| super::controls::tool_action_button_width(ctx, theme, edit.icon, edit.label, true, edit.changed));
+        let title_end = title_x + ctx.measure_text(title, header.title, None).width.ceil();
+        let edit_icon_only = options.edit.is_some_and(|edit| edit.icon.is_some())
+            && edit_w.is_some_and(|w| title_end > c.max_x() - pad_x - w - reset_w - m.spacing.sm * 2.0);
+        let edit = edit_w.map(|w| {
+            let w = if edit_icon_only { m.icon.md + layer_ui::PANEL_CONTROL_METRICS.field_padding * 2.0 } else { w };
             Rect::new(c.max_x() - pad_x - w, button_y, w, m.control_height)
         });
-        let reset_w = theme.button_natural_width(crate::CapyButton::Ghost, ctx.tone, |s| ctx.measure_text(reset_label, s, None).width.ceil());
         let reset_end = edit.map_or(c.max_x() - pad_x, |edit| edit.x - m.spacing.sm);
         let reset = Rect::new(reset_end - reset_w, button_y, reset_w, m.control_height);
-        let heading = Rect::new(c.x + pad_x, c.y + pad_y + (header_h - m.typography.header.line_height) * 0.5, (reset.x - m.spacing.sm - (c.x + pad_x)).max(0.0), m.typography.header.line_height);
-        paint_text_styled(ctx, heading, title, m.typography.header, theme.palette.text, TextAlign::Start, Some(1));
-        let body_y = c.y + pad_y + header_h + m.spacing.md;
+        let line = header.title.line_height;
+        let heading = Rect::new(title_x, centered(line), (reset.x - m.spacing.sm - title_x).max(0.0), line);
+        paint_text_styled(ctx, heading, title, header.title, theme.palette.text, TextAlign::Start, Some(1));
+        let body_y = c.y + header.total();
         let list = Rect::new(c.x + list_pad_x, body_y, (c.width - list_pad_x * 2.0).max(0.0), (c.max_y() - body_y - pad_bottom).max(0.0));
-        Self { outline: ctk_scene::PopupOutline::rectangular(c), reset, list, edit, body_height, pitch, row_height, touch_targets: options.touch_targets }
+        Self { outline: ctk_scene::PopupOutline::rectangular(c), reset, list, edit, edit_icon_only, body_height, pitch, row_height, touch_targets: options.touch_targets }
     }
 
-    pub fn paint_edit<T, O>(ctx: &mut PaintCtx<'_, T, O>, theme: &CapyTheme, rect: Rect, edit: SettingsBarEditAction<'_>, state: Interaction) {
-        let _ = super::controls::paint_tool_action_button(ctx, theme, rect, edit.icon, edit.label, true, edit.changed, state);
+    pub fn paint_edit<T, O>(&self, ctx: &mut PaintCtx<'_, T, O>, theme: &CapyTheme, rect: Rect, edit: SettingsBarEditAction<'_>, state: Interaction) {
+        if let (true, Some(icon)) = (self.edit_icon_only, edit.icon) {
+            Button::new(crate::CapyButton::PanelAction, rect).icon(icon).state(state).paint(ctx, theme);
+            if edit.changed {
+                let inset = (rect.height / 7.0).round();
+                super::controls::paint_changed_dot(ctx, theme, [rect.max_x() - inset - super::controls::BRUSH_SETTING_DOT_SIZE, rect.y + inset]);
+            }
+        } else {
+            let _ = super::controls::paint_tool_action_button(ctx, theme, rect, edit.icon, edit.label, true, edit.changed, state);
+        }
     }
 
     pub fn paint_reset<T, O>(ctx: &mut PaintCtx<'_, T, O>, theme: &CapyTheme, rect: Rect, label: &str, state: Interaction) {
@@ -166,6 +191,38 @@ impl SettingsBarPopover {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::components::capture;
+    use ctk_scene::DrawCmd;
+    use layer_ui::PhoneSheetScale;
+
+    #[test]
+    fn the_phone_drawer_title_matches_the_other_drawers_and_keeps_its_room() {
+        let base = CapyTheme::light_default();
+        let theme = base.for_phone_sheet_scale(PhoneSheetScale::Plain);
+        let brushes = base.for_phone_sheet_scale(PhoneSheetScale::List).metrics.drawer;
+        let c = Rect::new(8.0, 446.0, 374.0, 390.0);
+        let paint = |title: &str| {
+            let edit = SettingsBarEditAction { icon: Some("gear-symbolic"), label: "Edit Brush…", changed: false };
+            let options = SettingsBarPopoverOptions { edit: Some(edit), ..Default::default() };
+            let (popup, cmds) = capture([390.0, 844.0], |ctx| {
+                let pad = theme.metrics.drawer.padding;
+                SettingsBarPopover::paint_in(ctx, &theme, c, SettingsBarHeader::drawer(&theme.metrics), [pad, pad, 0.0], title, "Reset", 3, options)
+            });
+            let run = cmds.into_iter().find_map(|cmd| match cmd { DrawCmd::TextRun(run) if run.text.as_ref() == title => Some(run), _ => None }).unwrap();
+            (popup, run)
+        };
+        let (short, run) = paint("Pencil");
+        assert_eq!((run.font_size, run.font_weight), (brushes.title.size, brushes.title.weight));
+        assert_eq!(run.rect.x, c.x + brushes.title_inset(false));
+        assert!((run.rect.y + run.rect.height * 0.5 - (c.y + brushes.header_height * 0.5)).abs() <= 0.5);
+        assert_eq!(short.list.y, c.y + brushes.header_height);
+
+        let (long, run) = paint("Round Watercolor");
+        let needed = ctk::with_shared_measurer(|m| m.measure(ctk_scene::TextMeasureRequest::new("Round Watercolor", brushes.title.into()))).width;
+        assert!(run.rect.width >= needed, "the whole name is shown: {} of {needed}", run.rect.width);
+        assert!(long.edit.unwrap().width < short.edit.unwrap().width);
+        assert_eq!(long.edit.unwrap().max_x(), short.edit.unwrap().max_x());
+    }
 
     #[test]
     fn layout_caps_keep_clear_at_half_room_or_six_rows_and_leaves_ordinary_natural() {
@@ -173,12 +230,12 @@ mod tests {
         let usable = Rect::new(0.0, 48.0, 1280.0, 740.0);
         let bottom_opener = Rect::new(600.0, 736.0, 36.0, 36.0);
         let top_opener = Rect::new(600.0, 60.0, 36.0, 36.0);
-        let six = SettingsBarPopover::natural_height(&theme.metrics, SettingsBarPopover::PAD_Y, 6, SettingsBarPopoverOptions::default());
+        let six = SettingsBarPopover::natural_height(&theme.metrics, SettingsBarHeader::popover(&theme.metrics), SettingsBarPopover::PAD_Y, 6, SettingsBarPopoverOptions::default());
 
         let ordinary = SettingsBarPopoverOptions::default();
         let keep_clear = SettingsBarPopoverOptions { keep_clear: Some(usable), ..ordinary };
 
-        let natural_20 = SettingsBarPopover::natural_height(&theme.metrics, SettingsBarPopover::PAD_Y, 20, ordinary);
+        let natural_20 = SettingsBarPopover::natural_height(&theme.metrics, SettingsBarHeader::popover(&theme.metrics), SettingsBarPopover::PAD_Y, 20, ordinary);
         assert_eq!(SettingsBarPopover::layout(&theme, bottom_opener, usable, 20, ordinary).height, natural_20);
 
         let full_vp = Rect::new(0.0, 0.0, 1280.0, 820.0);
@@ -188,7 +245,7 @@ mod tests {
         assert!(top_size.height < natural_20 && top_size.height >= six);
         assert!((bottom_size.height - top_size.height).abs() <= 4.0);
 
-        let short_natural = SettingsBarPopover::natural_height(&theme.metrics, SettingsBarPopover::PAD_Y, 3, keep_clear);
+        let short_natural = SettingsBarPopover::natural_height(&theme.metrics, SettingsBarHeader::popover(&theme.metrics), SettingsBarPopover::PAD_Y, 3, keep_clear);
         assert_eq!(SettingsBarPopover::layout(&theme, bottom_opener, full_vp, 3, keep_clear).height, short_natural);
 
         let keyboard_usable = Rect::new(0.0, 48.0, 1000.0, 360.0);

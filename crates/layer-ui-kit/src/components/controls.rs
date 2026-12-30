@@ -1136,9 +1136,9 @@ pub fn paint_reset_dot<T, O>(ctx: &mut PaintCtx<'_, T, O>, theme: &CapyTheme, ta
         .circle().fill(fill).finish();
 }
 
-fn paint_changed_dot<T, O>(ctx: &mut PaintCtx<'_, T, O>, theme: &CapyTheme, [x, y]: [f32; 2]) -> Rect {
+pub(super) fn paint_changed_dot<T, O>(ctx: &mut PaintCtx<'_, T, O>, theme: &CapyTheme, [x, y]: [f32; 2]) -> Rect {
     let dot = Rect::new(x, y, BRUSH_SETTING_DOT_SIZE, BRUSH_SETTING_DOT_SIZE);
-    ctx.declare(dot).radii(Radii::capsule(dot)).fill(theme.palette.standalone_accent).finish();
+    ctx.declare(dot).circle().fill(theme.palette.standalone_accent).finish();
     dot
 }
 
@@ -3005,7 +3005,7 @@ mod tests {
         });
         assert!(btn_cmds.iter().any(|c| matches!(
             c,
-            DrawCmd::QuadSdf { rect, shape: ShapeKind::Squircle, .. } if rect.width == BRUSH_SETTING_DOT_SIZE
+            DrawCmd::QuadSdf { rect, shape: ShapeKind::Circle, .. } if rect.width == BRUSH_SETTING_DOT_SIZE
         )));
     }
 
