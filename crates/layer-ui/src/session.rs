@@ -396,6 +396,7 @@ pub struct UiSession<R: CanvasRenderer> {
     pub(crate) state: Box<UiState>,
     last_toolbar_context: Option<ToolbarContext>,
     frame_commands_pending: bool,
+    commands_published_idle: (bool, bool),
     pub(super) quiet_refresh_owed: bool,
     published_idle: IdleGates,
     pub(crate) brush_stamps: crate::toolbar_preview::StampRequests,
@@ -685,6 +686,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         self.state.adjustments = effects::catalog(&self.effect_catalog, &self.state.filter_picker, l);
         self.state.filter_categories = effects::categories(&self.effect_catalog, l);
         self.refresh_layer_presentation();
+        let deferred = self.deferred_change;
         self.refresh_trial_properties();
         self.state.commands.clear();
         self.refresh_commands();
@@ -697,6 +699,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         self.update_canvas_bar(None);
         let _ = self.update_settings_bar();
         self.refresh_canvas_bar_presentation(None, true);
+        self.deferred_change = deferred;
         self.state.revision += 1;
         self.workspace_model_revision = self.state.revision;
         self.workspace_content_revision = self.state.revision;
@@ -965,6 +968,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             effect_catalog,
             last_toolbar_context: None,
             frame_commands_pending: false,
+            commands_published_idle: (true, true),
             quiet_refresh_owed: false,
             published_idle: IdleGates::default(),
             brush_stamps: Default::default(),
@@ -985,6 +989,8 @@ impl<R: CanvasRenderer> UiSession<R> {
         session.histogram_copy();
         session.refresh_commands();
         session.refresh_shortcuts(true);
+        session.refresh_tool_set();
+        session.deferred_change = UiChange::default();
         session.project_quick_menu_panels();
         session.update_toolbar_context();
         let _ = session.update_settings_bar();
@@ -7468,7 +7474,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         let commands_pending = std::mem::replace(&mut self.frame_commands_pending, true);
         let pending_edits = self.engine.has_pending_document_edits();
         let (undo_before, redo_before, _) = self.provisional_history_state();
-        let command_activity = (self.canvas_idle(), undo_before, redo_before);
+        let command_activity = (self.canvas_idle(), self.navigation_idle(), undo_before, redo_before);
         let stamp_revision = self.engine.document().revision;
         if let Err(cause) = self.engine.poll_stamp_publication() {
             return Err(error(cause));
@@ -7687,10 +7693,17 @@ impl<R: CanvasRenderer> UiSession<R> {
         let analyses_changed = self.poll_effect_analyses(now_ns)?;
         changed |= analyses_changed;
         let (undo_after, redo_after, _) = self.provisional_history_state();
+        let idle_now = (self.canvas_idle(), self.navigation_idle());
+        let published_gate_opened = (!self.commands_published_idle.0 && idle_now.0)
+            || (!self.commands_published_idle.1 && idle_now.1);
+        let frame_gate_opened = (!command_activity.0 && idle_now.0)
+            || (!command_activity.1 && idle_now.1);
         let commands_changed = flushed == 0 && ((!quiet_preview
             && (commands_pending || changed != 0 || (pinch != 0 && !self.animating_view())
-                || pending_edits != self.engine.has_pending_document_edits()))
-            || command_activity != (self.canvas_idle(), undo_after, redo_after));
+                || pending_edits != self.engine.has_pending_document_edits()
+                || published_gate_opened))
+            || frame_gate_opened
+            || (command_activity.2, command_activity.3) != (undo_after, redo_after));
         if commands_changed && self.refresh_commands() {
             changed |= regions::COMMANDS;
         }
@@ -9399,6 +9412,9 @@ impl<R: CanvasRenderer> UiSession<R> {
         let changed = self.state.tool_set != view || self.state.tool_panels != panels;
         self.state.tool_set = view;
         self.state.tool_panels = panels;
+        if changed {
+            self.deferred_change.regions |= regions::BRUSH;
+        }
         changed
     }
 
@@ -9435,7 +9451,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         let mut items = Vec::new();
         for &set in resolved.sets_of_family(family) {
             let tool = resolved.primary_tool_of_set(set).unwrap_or_else(|| family.default_tool());
-            let command = self.command(tool.command());
+            let command = self.published_command(tool.command());
             let action = match set {
                 crate::brush_library::SetKey::Builtin(group) => UiAction::SelectBrushSet { group },
                 crate::brush_library::SetKey::Own(_) => UiAction::SelectLibrarySet { set },
@@ -10029,12 +10045,13 @@ impl<R: CanvasRenderer> UiSession<R> {
     }
     fn changed_with_canvas_bar_layout(&mut self, regions: u32, canvas_wake: bool, resolved_bar: Option<ResolvedLayout>) -> UiChange {
         let held = self.finger_tool_borrowing();
+        let deferred = if held { UiChange::default() } else { std::mem::take(&mut self.deferred_change) };
         let (trial_regions, trial_wake) = self.reconcile_trial();
-        let canvas_wake = canvas_wake || trial_wake;
+        let canvas_wake = canvas_wake || deferred.canvas_wake || trial_wake;
         self.state.text_typing = self.text_typing_view();
-        let geometry_requested = regions & regions::CANVAS_BAR_GEOMETRY != 0;
+        let geometry_requested = (regions | deferred.regions) & regions::CANVAS_BAR_GEOMETRY != 0;
         self.state.phone.swapped = self.state.settings.phone_swap_sides;
-        let mut regions = (regions | trial_regions) & !regions::CANVAS_BAR_GEOMETRY;
+        let mut regions = (regions | deferred.regions | trial_regions) & !regions::CANVAS_BAR_GEOMETRY;
         if regions & (regions::LAYOUT | regions::BUBBLES) != 0 { regions |= self.commit_removed_color_bubble(); }
         let menu = if self.state.phone.menu { self.phone_menu() } else { None };
         if self.state.phone.menu_navigation.retain(menu.as_ref()) { regions |= regions::LAYOUT | regions::CUSTOMIZATION; }
@@ -10044,15 +10061,15 @@ impl<R: CanvasRenderer> UiSession<R> {
             regions &= !(regions::BRUSH | regions::COMMANDS | regions::SETTINGS_BAR | regions::CUSTOMIZATION | regions::SETTINGS);
         }
         if !held {
-            if regions & (regions::COMMANDS | regions::LAYOUT) != 0 && self.refresh_tool_set() {
-                regions |= regions::BRUSH;
-            }
             if regions & (regions::DOCUMENT | regions::BRUSH) != 0 && self.follow_layer_brush() {
                 regions |= regions::BRUSH;
             }
             if regions & (regions::DOCUMENT | regions::BRUSH) != 0 && self.vector_tool_context_changed() {
                 self.refresh_tools();
                 regions |= regions::BRUSH | regions::COMMANDS;
+            }
+            if regions & (regions::COMMANDS | regions::LAYOUT) != 0 && self.refresh_tool_set() {
+                regions |= regions::BRUSH;
             }
         }
         if regions & regions::COMMAND_SEARCH != 0 {
@@ -10068,6 +10085,9 @@ impl<R: CanvasRenderer> UiSession<R> {
             self.sync_phone_bound_sliders();
             if self.note_tool() && self.refresh_commands() {
                 regions |= regions::COMMANDS;
+                if self.refresh_tool_set() {
+                    regions |= regions::BRUSH;
+                }
             }
         }
         if regions & regions::CAMERA != 0 {
@@ -10168,14 +10188,16 @@ impl<R: CanvasRenderer> UiSession<R> {
             self.toolbar_brushes = self.visible_toolbar_brushes();
         }
         self.prepare_shader_context();
-        std::mem::take(&mut self.deferred_change).merged(UiChange {
-            revision: self.state.revision,
-            regions,
-            canvas_wake: canvas_wake || self.engine.backend().shaders_need_update(
-                self.engine.document(), self.engine.brush(), self.engine.transform_preview().is_some()),
-            presentation_wake,
-            ..Default::default()
-        })
+        UiChange { regions: 0, ..deferred }
+            .merged(std::mem::take(&mut self.deferred_change))
+            .merged(UiChange {
+                revision: self.state.revision,
+                regions,
+                canvas_wake: canvas_wake || self.engine.backend().shaders_need_update(
+                    self.engine.document(), self.engine.brush(), self.engine.transform_preview().is_some()),
+                presentation_wake,
+                ..Default::default()
+            })
     }
     pub fn defer_publication(&mut self, change: UiChange) {
         self.deferred_change = self.deferred_change.merged(change);
@@ -10291,7 +10313,13 @@ impl<R: CanvasRenderer> UiSession<R> {
         #[cfg(test)]
         test_support::COMMAND_REFRESHES.with(|count| count.set(count.get() + 1));
         let canvas_idle = self.canvas_idle();
-        if canvas_idle { self.published_idle = self.idle_gates(); }
+        let navigation_idle = self.navigation_idle();
+        self.commands_published_idle = (canvas_idle, navigation_idle);
+        if canvas_idle {
+            self.published_idle = self.idle_gates();
+        } else if navigation_idle {
+            self.published_idle.navigation = true;
+        }
         let mut changed = false;
         let mut align = None;
         for (index, id) in CommandId::ALL.into_iter().enumerate() {
@@ -10300,12 +10328,13 @@ impl<R: CanvasRenderer> UiSession<R> {
             let icon = self.command_icon(id);
             let label = self.command_label(id);
             if let Some(previous) = self.state.commands.get(index) {
-                // A canvas contact must not flash disabled styling across the
-                // editor. Keep the published availability and its reason until
-                // it finishes; selection, icons and labels still follow live
-                // state. This is presentation only: command()/dispatch retain
-                // the stroke lock.
-                let steady = !canvas_idle && !id.follows_construction();
+                let steady = if id.follows_construction() {
+                    false
+                } else if id.follows_navigation() {
+                    !navigation_idle
+                } else {
+                    !canvas_idle
+                };
                 let enabled = if steady {
                     previous.enabled
                         && self.state.command_available(id)
@@ -10350,7 +10379,8 @@ impl<R: CanvasRenderer> UiSession<R> {
         if changed {
             self.state.tool_choices_follow_commands();
             self.state.layer_tools.footer = self.layer_footer();
-            self.update_slot_drawer();
+            let drawer = self.update_slot_drawer();
+            self.deferred_change.regions |= regions::COMMANDS | if drawer { regions::CUSTOMIZATION } else { 0 };
         }
         changed
     }

@@ -2109,7 +2109,16 @@ fn finger_tool_table_borrows_eraser_lasso_and_blend_without_flashing() {
             finger_sample(&mut s, 1, ContactPhase::Move, p2, 50);
             finger_sample(&mut s, 1, ContactPhase::Up, p2, 70);
             let drag_reg = tick(&mut s, 90);
-            assert_eq!(drag_reg & FLASH, 0, "{mode:?}/{active:?}: drag end reports no toolbar/settings flash ({drag_reg:#x})");
+            let allowed = if mode == FingerDrawing::Lasso && active == CommandId::Move { regions::BRUSH } else { 0 };
+            assert_eq!(drag_reg & (FLASH & !allowed), 0, "{mode:?}/{active:?}: drag end reports no toolbar/settings flash ({drag_reg:#x})");
+            assert_eq!(s.state.brush, base_snap.brush.brush, "{mode:?}/{active:?}: brush unchanged");
+            if allowed != 0 {
+                assert!(s.state.tool_set.subtools.iter().any(|i| matches!(
+                    i.action.unscoped(),
+                    UiAction::Invoke { command: CommandId::ScaleRotate }
+                        | UiAction::ChooseToolVariant { variant: ToolVariant::Command { command: CommandId::ScaleRotate }, .. }
+                ) && !i.enabled), "Lasso/Move updates Transform availability in tool_set for empty selection");
+            }
             assert_eq!(s.current_tool_choice(), base_choice, "{mode:?}/{active:?}: tool restored after drag");
             if active == CommandId::Hand {
                 assert_ne!(s.state.camera.view(), cam0, "{mode:?}/Hand: finger pans like Object");

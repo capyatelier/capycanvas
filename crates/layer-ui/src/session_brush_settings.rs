@@ -1699,7 +1699,7 @@ impl<R: CanvasRenderer> UiSession<R> {
 
     pub(super) fn taper_choice(&self) -> Option<ToolOption> {
         let items = tool_settings::TAPER_COMMANDS.into_iter().map(|command| {
-            let state = self.command(command);
+            let state = self.published_command(command);
             state.choice_item(state.label.clone())
         }).collect();
         tool_settings::section_choice(tool_settings::TAPER, MessageId::TOOL_SETTING_TAPER_TYPE, MessageId::TOOL_SETTING_GROUP_TAPER,
@@ -1736,7 +1736,7 @@ impl<R: CanvasRenderer> UiSession<R> {
 
     pub(super) fn color_mixing_choice(&self) -> ToolOption {
         let items = tool_settings::COLOR_MIXING_COMMANDS.into_iter().map(|command| {
-            let state = self.command(command);
+            let state = self.published_command(command);
             state.choice_item(state.label.clone())
         }).collect();
         ToolOption::Choice {

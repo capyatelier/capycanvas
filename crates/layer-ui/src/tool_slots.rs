@@ -1033,15 +1033,15 @@ impl UiState {
 }
 impl<R: CanvasRenderer> UiSession<R> {
     pub(super) fn group_choices(&self, group: ToolControlGroup, anchor: Option<DrawerAnchor>) -> Vec<(ToolVariant, ToolSetItem)> {
-        self.group_choices_from(group, anchor, |id| std::borrow::Cow::Owned(self.command(id)))
+        group
+            .variants_in(&self.state.library_faces)
+            .into_iter()
+            .filter(|v| v.command_in(&self.state.library_faces).available_on(self.state.platform))
+            .map(|variant| (variant, self.choice_item(variant, anchor)))
+            .collect()
     }
-    fn choice_item<'s>(
-        &'s self,
-        variant: ToolVariant,
-        anchor: Option<DrawerAnchor>,
-        command: &impl Fn(CommandId) -> std::borrow::Cow<'s, CommandState>,
-    ) -> ToolSetItem {
-        let command = command(variant.command_in(&self.state.library_faces));
+    fn choice_item(&self, variant: ToolVariant, anchor: Option<DrawerAnchor>) -> ToolSetItem {
+        let command = self.published_command(variant.command_in(&self.state.library_faces));
         let disabled_reason = if command.enabled {
             self.path_brush_refusal(&self.variant_action(variant))
         } else {
@@ -1062,15 +1062,6 @@ impl<R: CanvasRenderer> UiSession<R> {
             preview: if let ToolVariant::BrushPreset { id } = variant { Some(id) } else { None },
             changed: matches!(variant, ToolVariant::BrushPreset { id } if self.tools.has_changes(id)),
         }
-    }
-    fn group_choices_from<'s>(&'s self, group: ToolControlGroup, anchor: Option<DrawerAnchor>,
-        command: impl Fn(CommandId) -> std::borrow::Cow<'s, CommandState>) -> Vec<(ToolVariant, ToolSetItem)> {
-        group
-            .variants_in(&self.state.library_faces)
-            .into_iter()
-            .filter(|v| v.command_in(&self.state.library_faces).available_on(self.state.platform))
-            .map(|variant| (variant, self.choice_item(variant, anchor, &command)))
-            .collect()
     }
 
     fn active_tool_group(&self) -> Option<(ToolControlGroup, Option<DrawerAnchor>)> {
@@ -1191,12 +1182,12 @@ impl<R: CanvasRenderer> UiSession<R> {
         let occ = self.finger.object.as_ref().and_then(|h| h.working.occurrence).or(doc.working.occurrence);
         let editing_paint = occ.is_some_and(|h| doc.scene().paint_source(h).is_some());
         if !editing_paint { return None; }
-        let state = self.command(CommandId::NewVectorLayer);
+        let state = self.published_command(CommandId::NewVectorLayer);
         Some(ToolSetItem {
             enabled: state.enabled,
-            disabled_reason: state.disabled_reason,
+            disabled_reason: state.disabled_reason.clone(),
             tooltip: None,
-            label: state.label,
+            label: state.label.clone(),
             icon: state.icon.unwrap_or("add-vector-layer"),
             action: UiAction::Invoke { command: CommandId::NewVectorLayer },
             tap_action: None,
@@ -1298,7 +1289,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                         .filter(|id| id.available_on(self.state.platform))
                         .map(|id| {
                             let variant = command(id);
-                            let choice = self.choice_item(variant, Some(anchor), &|id| self.published_command(id));
+                            let choice = self.choice_item(variant, Some(anchor));
                             menu_item(variant, choice)
                         })
                         .collect::<Vec<_>>()
@@ -1307,7 +1298,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                 .collect()
         } else {
             vec![
-                self.group_choices_from(group, Some(anchor), |id| self.published_command(id))
+                self.group_choices(group, Some(anchor))
                     .into_iter()
                     .map(|(variant, choice)| menu_item(variant, choice))
                     .collect(),
@@ -1398,7 +1389,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                         continue;
                     }
                     let variant = command(id);
-                    let item = self.choice_item(variant, Some(anchor), &|id| std::borrow::Cow::Owned(self.command(id)));
+                    let item = self.choice_item(variant, Some(anchor));
                     rows.push(DrawerPickerRow {
                         key: DrawerPickerRowKey::Tool { variant },
                         location: None,

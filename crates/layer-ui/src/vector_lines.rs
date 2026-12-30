@@ -229,7 +229,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         if self.editing_vector_layer().is_none() { return Vec::new(); }
         [(CommandId::Move, LayerCanvasTool::Move), (CommandId::EditPoints, LayerCanvasTool::EditPoints), (CommandId::CorrectLine, LayerCanvasTool::CorrectLine)]
             .into_iter().map(|(command, tool)| {
-                let state = self.command(command);
+                let state = self.published_command(command);
                 ToolSetItem { selected: self.layer_interaction.tool == tool, ..state.choice_item(state.label.clone()) }
             }).collect()
     }

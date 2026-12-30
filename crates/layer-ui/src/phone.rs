@@ -2430,8 +2430,10 @@ impl<R: layer_render::CanvasRenderer> crate::UiSession<R> {
         let fill_and_shape = self.localization().text(crate::MessageId::BRUSH_LIBRARY_FILL_AND_SHAPE_TITLE).to_string();
         offer(fill_and_shape, crate::DrawerPicker::FillAndShape, "layer-fill-symbolic", true);
         if fixed {
-            let select = self.command(crate::CommandId::Select);
-            offer(select.label.to_string(), crate::DrawerPicker::Select, "layer-select-symbolic", select.enabled);
+            let select = self.published_command(crate::CommandId::Select);
+            let label = select.label.to_string();
+            let enabled = select.enabled;
+            offer(label, crate::DrawerPicker::Select, "layer-select-symbolic", enabled);
             let filters = crate::Panel::Adjustments.localized_label(self.localization()).to_string();
             offer(filters, crate::DrawerPicker::Filters, "layer-adjustments-symbolic", true);
         }
@@ -2444,7 +2446,7 @@ impl<R: layer_render::CanvasRenderer> crate::UiSession<R> {
             .copied()
             .filter(|id| self.state().command_available(*id))
             .map(|id| {
-                let command = self.command(id);
+                let command = self.published_command(id);
                 crate::ContextMenuItem {
                     enabled: command.enabled,
                     ..crate::ContextMenuItem::command(command.label.to_string(), crate::UiAction::Invoke { command: id })
@@ -2471,14 +2473,14 @@ impl<R: layer_render::CanvasRenderer> crate::UiSession<R> {
                 (Some("finger-draw"), None)
             }
             Some(crate::UiAction::Invoke { command }) => (
-                self.command(*command).icon,
-                (*command == crate::CommandId::Fullscreen).then(|| self.command(*command).selected),
+                self.published_command(*command).icon,
+                (*command == crate::CommandId::Fullscreen).then(|| self.published_command(*command).selected),
             ),
             _ => (None, None),
         };
         let tooltip = item.tooltip.or_else(|| match &item.action {
             Some(crate::UiAction::Invoke { command }) => {
-                let tip = &self.command(*command).tooltip;
+                let tip = &self.published_command(*command).tooltip;
                 (!tip.is_empty()).then(|| tip.clone().into())
             }
             _ => (!item.label.is_empty()).then(|| item.label.clone().into()),

@@ -1005,7 +1005,7 @@ impl<R: layer_render::CanvasRenderer> UiSession<R> {
             })
             .collect();
         HeaderView {
-            capy: crate::CommandState { selected: false, ..self.command(CommandId::ZenMode) },
+            capy: crate::CommandState { selected: false, ..self.published_command(CommandId::ZenMode).into_owned() },
             model,
             items,
             editing: state.customization.header_editing,

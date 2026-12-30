@@ -1198,3 +1198,312 @@ fn a_value_step_recovers_from_a_bad_number_and_returns_to_the_row_it_came_from()
     assert_eq!((search_view(&s).query.as_str(), search_view(&s).selected), ("size", Some(index)));
     assert_eq!(s.state.brush.diameter, diameter);
 }
+
+#[test]
+fn published_availability_matches_fresh_after_canvas_release() {
+    use crate::session::test_support::{on_surface, pointer_input};
+    use crate::{TextLayout, Typesetter};
+    let assert_fresh = |s: &mut UiSession<Recorder>, label: &str| {
+        assert!(s.canvas_idle() && s.navigation_idle(), "{label}: expected idle");
+        let published_commands = s.state.commands.clone();
+        let published_tiles = s.state.tile_actions;
+        let published_tool_set = s.state.tool_set.clone();
+        let published_tool_panels = s.state.tool_panels.clone();
+        let published_footer = s.state.layer_tools.footer.clone();
+        let published_extra = s.state.tool_extra.clone();
+        let fresh_commands: Vec<_> = CommandId::ALL.into_iter().map(|id| s.command(id)).collect();
+        for (published, fresh) in published_commands.iter().zip(&fresh_commands) {
+            assert_eq!(
+                (published.enabled, &published.disabled_reason, published.selected),
+                (fresh.enabled, &fresh.disabled_reason, fresh.selected),
+                "{label}: command {:?} stale",
+                fresh.id
+            );
+        }
+        assert!(!s.refresh_commands(), "{label}: fresh refresh_commands found stale command or tile state");
+        assert_eq!(published_tiles, s.state.tile_actions, "{label}: tile_actions stale");
+        assert_eq!(published_footer, s.state.layer_tools.footer, "{label}: layer footer stale");
+        assert_eq!(published_extra, s.state.tool_extra, "{label}: tool_extra stale");
+        assert!(!s.refresh_tool_set(), "{label}: fresh refresh_tool_set found stale tool_set/tool_panels");
+        assert_eq!(published_tool_set, s.state.tool_set, "{label}: tool_set stale");
+        assert_eq!(published_tool_panels, s.state.tool_panels, "{label}: tool_panels stale");
+    };
+
+    let make_text_session = || {
+        let mut s = session_with(Recorder { tiled_sources: true, ..Default::default() }, Platform::Gtk);
+        s.install_text_layout(&(Arc::new(Typesetter::new(FONTS.clone())) as Arc<dyn TextLayout>));
+        s.set_device_class(DeviceClass::Tablet);
+        s.state.settings.finger_drawing = FingerDrawing::Object;
+        invoke(&mut s, CommandId::Text);
+        let p = on_surface(&s, Point { x: 260., y: 200. });
+        for (seq, phase) in [(1, PenPhase::Down), (2, PenPhase::Up)] {
+            s.pen(PenEvent { device_id: 1, sequence: seq, timestamp_ns: seq * 20_000_000,
+                surface_position: p, tool: ToolKind::Pen, phase, ..event(&s, seq, phase, f32::from(phase == PenPhase::Down)) });
+        }
+        s.frame(60_000_000, 60_000_000).unwrap();
+        write(&mut s, "Hello");
+        let (bounds, _) = saved_place(&s);
+        text(&mut s, TextAction::Done);
+        invoke(&mut s, CommandId::Move);
+        s.frame(150_000_000, 150_000_000).unwrap();
+        let text_pt = on_surface(&s, Point { x: ((bounds[0] + bounds[2]) * 0.5) as f32, y: ((bounds[1] + bounds[3]) * 0.5) as f32 });
+        let empty_pt = on_surface(&s, Point { x: 900., y: 820. });
+        (s, [text_pt.x, text_pt.y], [empty_pt.x, empty_pt.y])
+    };
+
+    let tap_with = |s: &mut UiSession<Recorder>, kind: PointerKind, id: u64, pos: [f32; 2], ms: u64, check_during_press: bool| {
+        let tool = match kind {
+            PointerKind::Pen => ToolKind::Pen,
+            PointerKind::Mouse => ToolKind::Mouse,
+            PointerKind::Touch => ToolKind::Finger,
+        };
+        let t0 = 1_000_000_000 + ms * 1_000_000;
+        let down = s.input(pointer_input(id, ContactPhase::Down, kind, PointerButton::Primary, pos, t0)).unwrap();
+        if down.paint {
+            s.pen(PenEvent { device_id: id, sequence: 1, timestamp_ns: t0,
+                surface_position: Point { x: pos[0], y: pos[1] }, tool, phase: PenPhase::Down, ..event(s, 1, PenPhase::Down, 1.) });
+        }
+        s.frame(t0 + 16_000_000, t0 + 16_000_000).unwrap();
+        if check_during_press {
+            for item in s.state.tool_set.subtools.iter().chain(&s.state.tool_panels.tools.subtools) {
+                if matches!(item.action.unscoped(), UiAction::Invoke { command: CommandId::ScaleRotate | CommandId::Crop }
+                    | UiAction::ChooseToolVariant { variant: ToolVariant::Command { command: CommandId::ScaleRotate | CommandId::Crop }, .. })
+                {
+                    assert!(item.enabled, "{kind:?}: tool_set item {} flashed disabled during press: {:?}", item.label, item.disabled_reason);
+                }
+            }
+        }
+        let t1 = t0 + 40_000_000;
+        let up = s.input(pointer_input(id, ContactPhase::Up, kind, PointerButton::Primary, pos, t1)).unwrap();
+        if up.paint {
+            s.pen(PenEvent { device_id: id, sequence: 2, timestamp_ns: t1,
+                surface_position: Point { x: pos[0], y: pos[1] }, tool, phase: PenPhase::Up, ..event(s, 2, PenPhase::Up, 0.) });
+        }
+        let mut up_regions = up.change.regions;
+        for dt in [16u64, 40, 80, 140] {
+            let t = t1 + dt * 1_000_000;
+            up_regions |= s.frame(t, t).unwrap().regions;
+        }
+        up_regions
+    };
+
+    for (idx, kind) in [PointerKind::Pen, PointerKind::Mouse, PointerKind::Touch].into_iter().enumerate() {
+        let (mut s, text_pt, empty_pt) = make_text_session();
+        let base_id = 10 + idx as u64 * 10;
+        tap_with(&mut s, kind, base_id, empty_pt, 200, false);
+        assert!(s.selected_vector_items().is_none(), "{kind:?}: empty tap clears selection");
+        assert_fresh(&mut s, &format!("text_empty_tap/{kind:?}"));
+        let up_regions = tap_with(&mut s, kind, base_id + 1, text_pt, 600, true);
+        assert!(s.selected_vector_items().is_some(), "{kind:?}: tap picks text");
+        assert_ne!(up_regions & regions::COMMANDS, 0, "{kind:?}: release publishes COMMANDS");
+        assert_fresh(&mut s, &format!("text_pick_tap/{kind:?}"));
+        for cmd in [CommandId::ScaleRotate, CommandId::Crop] {
+            let item = s.state.tool_set.subtools.iter().find(|i| matches!(
+                i.action.unscoped(),
+                UiAction::Invoke { command } | UiAction::ChooseToolVariant { variant: ToolVariant::Command { command }, .. }
+                    if *command == cmd
+            )).unwrap_or_else(|| panic!("{kind:?}: {cmd:?} missing from tool_set"));
+            assert!(item.enabled && item.disabled_reason.is_none(), "{kind:?}: {cmd:?} gray in tool_set: {:?}", item.disabled_reason);
+        }
+    }
+
+    for (idx, kind) in [PointerKind::Pen, PointerKind::Mouse, PointerKind::Touch].into_iter().enumerate() {
+        let mut s = session_with(Recorder { tiled_sources: true, ..Default::default() }, Platform::Gtk);
+        s.set_device_class(DeviceClass::Tablet);
+        s.state.settings.finger_drawing = FingerDrawing::Object;
+        let mut object = layer_core::ImageObject::new(rgba8_source([80, 80], |_, _| [200, 80, 80, 255]).into());
+        object.affine = layer_core::authored::Affine64([1., 0., 0., 1., 180., 140.]);
+        let (img_layer, edit) = s.engine.document().create_object_layer_edit("Pic", object, None, 0).unwrap();
+        s.layer_edit(edit).unwrap();
+        s.layer_action(LayerAction::Select { id: occurrence_token(img_layer), mask: false }).unwrap();
+        invoke(&mut s, CommandId::Move);
+        s.frame(100_000_000, 100_000_000).unwrap();
+        let img_pt = on_surface(&s, Point { x: 220., y: 180. });
+        let empty_pt = on_surface(&s, Point { x: 900., y: 820. });
+        let base_id = 40 + idx as u64 * 10;
+        tap_with(&mut s, kind, base_id, [empty_pt.x, empty_pt.y], 200, false);
+        assert!(s.selected_objects().is_empty(), "{kind:?}: empty tap clears image selection");
+        assert_fresh(&mut s, &format!("image_empty_tap/{kind:?}"));
+        let up_regions = tap_with(&mut s, kind, base_id + 1, [img_pt.x, img_pt.y], 600, false);
+        assert!(!s.selected_objects().is_empty(), "{kind:?}: tap picks image");
+        assert_eq!(up_regions & (regions::COMMANDS | regions::BRUSH), regions::COMMANDS | regions::BRUSH, "{kind:?}: image pick publishes COMMANDS and BRUSH for tool_set");
+        assert_fresh(&mut s, &format!("image_pick_tap/{kind:?}"));
+        assert!(s.state.commands[CommandId::ScaleRotate as usize].enabled);
+    }
+
+    for (idx, kind) in [PointerKind::Pen, PointerKind::Mouse, PointerKind::Touch].into_iter().enumerate() {
+        let mut s = session(Platform::Gtk);
+        s.set_device_class(DeviceClass::Tablet);
+        s.state.settings.finger_drawing = FingerDrawing::On;
+        let paint = s.engine.document().working.occurrence.unwrap();
+        s.layer_action(LayerAction::Lock { id: occurrence_token(paint), value: true }).unwrap();
+        s.frame(100_000_000, 100_000_000).unwrap();
+        let pt = on_surface(&s, Point { x: 240., y: 240. });
+        tap_with(&mut s, kind, 70 + idx as u64, [pt.x, pt.y], 300, false);
+        assert_fresh(&mut s, &format!("locked_paint_release/{kind:?}"));
+    }
+
+    for (idx, kind) in [PointerKind::Pen, PointerKind::Mouse, PointerKind::Touch].into_iter().enumerate() {
+        let (mut s, text_pt, _) = make_text_session();
+        let tool = match kind {
+            PointerKind::Pen => ToolKind::Pen,
+            PointerKind::Mouse => ToolKind::Mouse,
+            PointerKind::Touch => ToolKind::Finger,
+        };
+        let id = 80 + idx as u64;
+        let t0 = 1_500_000_000u64;
+        let down = s.input(pointer_input(id, ContactPhase::Down, kind, PointerButton::Primary, text_pt, t0)).unwrap();
+        if down.paint {
+            s.pen(PenEvent { device_id: id, sequence: 1, timestamp_ns: t0,
+                surface_position: Point { x: text_pt[0], y: text_pt[1] }, tool, phase: PenPhase::Down, ..event(&s, 1, PenPhase::Down, 1.) });
+        }
+        s.frame(t0 + 16_000_000, t0 + 16_000_000).unwrap();
+        key(&mut s, "Escape", true, false, false);
+        key(&mut s, "Escape", false, false, false);
+        let t1 = t0 + 40_000_000;
+        let _ = s.input(pointer_input(id, ContactPhase::Up, kind, PointerButton::Primary, text_pt, t1)).unwrap();
+        s.frame(t1 + 16_000_000, t1 + 16_000_000).unwrap();
+        assert_fresh(&mut s, &format!("escape_cancel_drag/{kind:?}"));
+    }
+
+    for (idx, kind) in [PointerKind::Pen, PointerKind::Mouse, PointerKind::Touch].into_iter().enumerate() {
+        let mut s = session(Platform::Gtk);
+        s.set_device_class(DeviceClass::Tablet);
+        s.state.settings.finger_drawing = FingerDrawing::On;
+        invoke(&mut s, CommandId::PolygonSelect);
+        s.frame(100_000_000, 100_000_000).unwrap();
+        let p1 = on_surface(&s, Point { x: 180., y: 180. });
+        let p2 = on_surface(&s, Point { x: 320., y: 180. });
+        tap_with(&mut s, kind, 100 + idx as u64 * 2, [p1.x, p1.y], 200, false);
+        assert!(!s.canvas_idle() && s.navigation_idle(), "{kind:?}: polygon open allows navigation");
+        invoke(&mut s, CommandId::SaveView);
+        s.frame(1_500_000_000, 1_500_000_000).unwrap();
+        assert!(s.state.commands[CommandId::RestoreView as usize].enabled, "{kind:?}: RestoreView updates while navigation_idle");
+        assert_eq!(s.state.commands[CommandId::RestoreView as usize].disabled_reason, None);
+        tap_with(&mut s, kind, 101 + idx as u64 * 2, [p2.x, p2.y], 700, false);
+        assert!(!s.canvas_idle() && s.navigation_idle(), "{kind:?}: second polygon vertex keeps navigation_idle");
+        let fresh_nav = s.command(CommandId::RestoreView);
+        assert_eq!(s.state.commands[CommandId::RestoreView as usize].enabled, fresh_nav.enabled, "{kind:?}: navigation command fresh after polygon click");
+        assert_eq!(s.state.commands[CommandId::RestoreView as usize].disabled_reason, fresh_nav.disabled_reason);
+        key(&mut s, "Escape", true, false, false);
+        key(&mut s, "Escape", false, false, false);
+        s.frame(2_200_000_000, 2_200_000_000).unwrap();
+        assert_fresh(&mut s, &format!("polygon_finish/{kind:?}"));
+    }
+
+    for (idx, kind) in [PointerKind::Pen, PointerKind::Mouse, PointerKind::Touch].into_iter().enumerate() {
+        let mut s = session(Platform::Gtk);
+        s.set_device_class(DeviceClass::Tablet);
+        s.state.settings.finger_drawing = FingerDrawing::On;
+        invoke(&mut s, CommandId::NewVectorLayer);
+        s.frame(100_000_000, 100_000_000).unwrap();
+        let tool = match kind {
+            PointerKind::Pen => ToolKind::Pen,
+            PointerKind::Mouse => ToolKind::Mouse,
+            PointerKind::Touch => ToolKind::Finger,
+        };
+        let pt = on_surface(&s, Point { x: 240., y: 240. });
+        let id = 120 + idx as u64;
+        let t0 = 1_500_000_000u64;
+        let down = s.input(pointer_input(id, ContactPhase::Down, kind, PointerButton::Primary, [pt.x, pt.y], t0)).unwrap();
+        if down.paint {
+            s.pen(PenEvent { device_id: id, sequence: 1, timestamp_ns: t0,
+                surface_position: pt, tool, phase: PenPhase::Down, ..event(&s, 1, PenPhase::Down, 1.) });
+        }
+        s.frame(t0 + 16_000_000, t0 + 16_000_000).unwrap();
+        assert!(!s.canvas_idle(), "{kind:?}: vector line press makes canvas busy");
+        let t1 = t0 + 40_000_000;
+        let cancel = s.input(pointer_input(id, ContactPhase::Cancel, kind, PointerButton::Primary, [pt.x, pt.y], t1)).unwrap();
+        if cancel.paint {
+            s.pen(PenEvent { device_id: id, sequence: 2, timestamp_ns: t1,
+                surface_position: pt, tool, phase: PenPhase::Cancel, ..event(&s, 2, PenPhase::Cancel, 0.) });
+        }
+        s.frame(t1 + 16_000_000, t1 + 16_000_000).unwrap();
+        assert_fresh(&mut s, &format!("vector_line_cancel/{kind:?}"));
+    }
+}
+
+#[test]
+fn stroke_and_two_finger_pan_do_not_refresh_commands_on_contact_start() {
+    use crate::session::test_support::{COMMAND_REFRESHES, on_surface, pointer_input};
+    let refreshes = || COMMAND_REFRESHES.with(std::cell::Cell::get);
+
+    let mut s = session(Platform::Gtk);
+    s.frame(16_000_000, 16_000_000).unwrap();
+    let start_pt = on_surface(&s, Point { x: 220., y: 220. });
+    let mut t = 1_000_000_000u64;
+    let run_stroke = |s: &mut UiSession<Recorder>, id: u64, t: &mut u64, check_counts: bool| {
+        let before = refreshes();
+        let down = s.input(pointer_input(id, ContactPhase::Down, PointerKind::Pen, PointerButton::Primary, [start_pt.x, start_pt.y], *t)).unwrap();
+        assert!(down.paint);
+        s.pen(PenEvent { device_id: id, sequence: 1, timestamp_ns: *t, surface_position: start_pt, tool: ToolKind::Pen, phase: PenPhase::Down, ..event(s, 1, PenPhase::Down, 0.8) });
+        s.frame(*t + 16_000_000, *t + 16_000_000).unwrap();
+        assert!(!s.canvas_idle());
+        if check_counts {
+            assert_eq!(refreshes(), before, "first frame of a stroke must not refresh commands");
+        }
+        for step in 1..=8u64 {
+            *t += 16_000_000;
+            let pt = Point { x: start_pt.x + step as f32 * 8., y: start_pt.y + step as f32 * 4. };
+            let _ = s.input(pointer_input(id, ContactPhase::Move, PointerKind::Pen, PointerButton::Primary, [pt.x, pt.y], *t)).unwrap();
+            s.pen(PenEvent { device_id: id, sequence: step + 1, timestamp_ns: *t, surface_position: pt, tool: ToolKind::Pen, phase: PenPhase::Move, ..event(s, step + 1, PenPhase::Move, 0.8) });
+            s.frame(*t + 8_000_000, *t + 8_000_000).unwrap();
+            if check_counts {
+                assert_eq!(refreshes(), before, "stroke move frame {step} must not refresh commands");
+            }
+        }
+        let after_moves = refreshes();
+        *t += 16_000_000;
+        let end_pt = Point { x: start_pt.x + 64., y: start_pt.y + 32. };
+        let _ = s.input(pointer_input(id, ContactPhase::Up, PointerKind::Pen, PointerButton::Primary, [end_pt.x, end_pt.y], *t)).unwrap();
+        s.pen(PenEvent { device_id: id, sequence: 10, timestamp_ns: *t, surface_position: end_pt, tool: ToolKind::Pen, phase: PenPhase::Up, ..event(s, 10, PenPhase::Up, 0.) });
+        for dt in [16u64, 40, 80, 140] {
+            s.frame(*t + dt * 1_000_000, *t + dt * 1_000_000).unwrap();
+        }
+        *t += 200_000_000;
+        assert!(s.canvas_idle());
+        if check_counts {
+            assert_eq!(after_moves, before, "no refresh during stroke");
+            assert_eq!(refreshes() - before, 2, "stroke refreshes only on Up provisional undo and commit");
+        }
+    };
+    run_stroke(&mut s, 1, &mut t, false);
+    assert!(s.state.commands[CommandId::Undo as usize].enabled);
+    run_stroke(&mut s, 2, &mut t, true);
+
+    for mode in [FingerDrawing::Object, FingerDrawing::MoveCanvas, FingerDrawing::On] {
+        let mut s = session(Platform::Android);
+        s.set_device_class(DeviceClass::Tablet);
+        s.state.settings.finger_drawing = mode;
+        s.frame(16_000_000, 16_000_000).unwrap();
+        let p1 = on_surface(&s, Point { x: 240., y: 260. });
+        let p2 = on_surface(&s, Point { x: 360., y: 260. });
+        let mut t = 1_000_000_000u64;
+        let before = refreshes();
+        let r1 = s.input(pointer_input(10, ContactPhase::Down, PointerKind::Touch, PointerButton::Primary, [p1.x, p1.y], t)).unwrap();
+        if r1.paint {
+            s.pen(PenEvent { device_id: 10, sequence: 1, timestamp_ns: t, surface_position: p1, tool: ToolKind::Finger, phase: PenPhase::Down, ..event(&s, 1, PenPhase::Down, 1.) });
+        }
+        s.frame(t + 8_000_000, t + 8_000_000).unwrap();
+        assert_eq!(refreshes(), before, "{mode:?}: first touch down must not refresh commands");
+        t += 16_000_000;
+        let _ = s.input(pointer_input(11, ContactPhase::Down, PointerKind::Touch, PointerButton::Primary, [p2.x, p2.y], t)).unwrap();
+        s.frame(t + 8_000_000, t + 8_000_000).unwrap();
+        let expected_after_chord = if mode == FingerDrawing::On { 2 } else { 0 };
+        assert_eq!(refreshes() - before, expected_after_chord, "{mode:?}: two-finger chord refresh count");
+        for step in 1..=8u64 {
+            t += 16_000_000;
+            let dx = step as f32 * 6.;
+            let _ = s.input(pointer_input(10, ContactPhase::Move, PointerKind::Touch, PointerButton::Primary, [p1.x + dx, p1.y], t)).unwrap();
+            let _ = s.input(pointer_input(11, ContactPhase::Move, PointerKind::Touch, PointerButton::Primary, [p2.x + dx, p2.y], t)).unwrap();
+            s.frame(t + 8_000_000, t + 8_000_000).unwrap();
+            assert_eq!(refreshes() - before, expected_after_chord, "{mode:?}: pan move frame {step} must not refresh commands");
+        }
+        t += 16_000_000;
+        let _ = s.input(pointer_input(10, ContactPhase::Up, PointerKind::Touch, PointerButton::Primary, [p1.x + 48., p1.y], t)).unwrap();
+        let _ = s.input(pointer_input(11, ContactPhase::Up, PointerKind::Touch, PointerButton::Primary, [p2.x + 48., p2.y], t)).unwrap();
+        s.frame(t + 16_000_000, t + 16_000_000).unwrap();
+        assert_eq!(refreshes() - before, expected_after_chord, "{mode:?}: pan release must not refresh commands");
+        assert!(s.canvas_idle() && s.navigation_idle());
+    }
+}

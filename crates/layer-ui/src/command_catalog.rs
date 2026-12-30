@@ -1206,6 +1206,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         }
         let gate = match command {
             command if document_action(command) => self.require_action_idle(),
+            command if command.follows_navigation() => self.require_navigation_idle(),
             C::SaveDocument | C::SaveDocumentAs => self.require_raster_snapshot(),
             C::CloseDocument => self.require_document_snapshot_idle(),
             C::ResetLayout if self.managed_workspace.is_some() => self.require_workspace_idle(),

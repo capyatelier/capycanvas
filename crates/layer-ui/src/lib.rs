@@ -953,6 +953,27 @@ impl CommandId {
     pub fn follows_construction(self) -> bool {
         matches!(self, Self::CompleteSelection | Self::CancelSelection | Self::RemoveSelectionPoint | Self::FinishPath | Self::CancelPath)
     }
+    pub fn follows_navigation(self) -> bool {
+        matches!(
+            self,
+            Self::FitCanvas
+                | Self::FitWidth
+                | Self::FillView
+                | Self::ActualPixels
+                | Self::RotateLeft
+                | Self::RotateRight
+                | Self::ResetRotation
+                | Self::ResetView
+                | Self::FlipHorizontal
+                | Self::FlipVertical
+                | Self::SaveView
+                | Self::ZoomSelection
+                | Self::PreviousView
+                | Self::RestoreView
+                | Self::ZoomIn
+                | Self::ZoomOut
+        )
+    }
     /// Retained on/off commands can be presented as checkable menu items.
     pub fn is_toggle(self) -> bool {
         matches!(
