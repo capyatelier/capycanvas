@@ -362,7 +362,7 @@ pub(crate) fn request(r: &WgpuRasterizer, packet: FramePacket<'_>) -> Result<Req
     if r.test.reference {
         return Ok(Request { plan: display_mips::Plan::at(packet.document_extent, 0), evaluation: Evaluation::Native });
     }
-    let level = display_mips::view_level_signed(packet.view.document_to_surface, 0, display_mips::MAX_VIEW_LEVEL).ok_or(GpuRasterError::InvalidExtent)?;
+    let level = display_mips::view_level(packet.view.document_to_surface, display_mips::MAX_VIEW_LEVEL).ok_or(GpuRasterError::InvalidExtent)? as i32;
     let coarsest = display_mips::Plan::new(packet.document_extent)?.level;
     let limit = r.memory.display_limit();
     let mut sharpest = Err(GpuRasterError::ExtentUnsupported);
@@ -458,9 +458,9 @@ fn native_pointwise_alpha(program: &layer_core::EffectProgram) -> bool {
 
 /// The pixels of the levels that `required` document pixels need, and the
 /// part of them a finer cache still covers.
-fn local_damage(required: &[DocRect], covered: PixelRect, frame: SourceFrame, extent: [u32; 2], level: u32, output_level: i32, moving: bool) -> (Damage, PixelRect) {
+fn local_damage(required: &[DocRect], covered: PixelRect, frame: SourceFrame, extent: [u32; 2], level: u32, moving: bool) -> (Damage, PixelRect) {
     let local = |region: DocRect| frame.local(region, extent);
-    if frame.aligned() && !moving && output_level >= 0 { return (Damage::from_regions(required.iter().copied().map(local)), local(covered.into())); }
+    if frame.aligned() && !moving { return (Damage::from_regions(required.iter().copied().map(local)), local(covered.into())); }
     (Damage::from_regions(required.iter().map(|region| local(*region).expand(1 << level, frame.extent(extent)))), PixelRect::EMPTY)
 }
 
@@ -468,7 +468,7 @@ fn source_plan(output: display_mips::Plan, frame: SourceFrame, extent: [u32; 2],
     let level = source_level(output.level, frame, moving, preview);
     let bounds = frame.local(output.doc_bounds, extent);
     let extent = frame.extent(extent);
-    let bounds = if frame.aligned() && !moving && output.level >= 0 { bounds } else { bounds.expand(1 << level, extent) };
+    let bounds = if frame.aligned() && !moving { bounds } else { bounds.expand(1 << level, extent) };
     let coarse = source_coarse_level(display_mips::Plan::at(extent, level as i32));
     let bounds = if bounds.is_empty() { PixelRect::EMPTY } else {
         paint_transform::aligned(bounds.expand(2 << coarse, extent), PAGE_SIZE.max(1 << coarse), extent)
@@ -478,8 +478,7 @@ fn source_plan(output: display_mips::Plan, frame: SourceFrame, extent: [u32; 2],
 
 fn view_plan(packet: FramePacket<'_>, level: i32) -> Option<display_mips::Plan> {
     let extent = packet.document_extent;
-    let pad = if level >= 0 { 2 << level } else { 2 };
-    let visible = display_mips::view_bounds(packet.view, extent, pad).ok()?;
+    let visible = display_mips::view_bounds(packet.view, extent, 2 << level).ok()?;
     if visible.is_empty() { return display_mips::Plan::new(extent).ok(); }
     let span = display_mips::cell_span(level);
     let bounds = paint_transform::aligned(visible.expand(span, extent), span, extent);
@@ -507,11 +506,11 @@ pub(super) fn bounded(scene: SceneView<'_>) -> bool {
     is_bounded(scene)
 }
 fn effect_radius(scene: SceneView<'_>, level: i32) -> Option<u32> {
-    stack::support(scene, level.max(0) as u32)
+    stack::support(scene, level as u32)
 }
 fn input_plan(plan: display_mips::Plan, scene: SceneView<'_>, objects:Option<&object_spatial::SpatialIndex>) -> display_mips::Plan {
     if effect_radius(scene, plan.level) == Some(0) { return plan; }
-    let level = plan.level.max(0) as u32;
+    let level = plan.level as u32;
     let bounds = images::dependency_window(scene, plan.doc_bounds, level, objects).aligned(PAGE_SIZE.max(1 << level));
     let size = bounds.size().unwrap_or([1 << 24; 2]);
     let mut result = display_mips::Plan::window(plan.extent, plan.level, PixelRect::full(size));
@@ -522,7 +521,7 @@ fn input_plan(plan: display_mips::Plan, scene: SceneView<'_>, objects:Option<&ob
 fn unit_plan(input: display_mips::Plan, scene: SceneView<'_>, region: PixelRect, tiled: bool, objects: Option<&object_spatial::SpatialIndex>) -> display_mips::Plan {
     if tiled || bounded(scene) { return input; }
     let cells = DocRect::from(region).aligned(display_mips::cell_span(input.level));
-    let window = images::dependency_window(scene, cells, input.level.max(0) as u32, objects).aligned(display_mips::doc_align(input.level));
+    let window = images::dependency_window(scene, cells, input.level as u32, objects).aligned(display_mips::doc_align(input.level));
     let margin: [i64; 2] = std::array::from_fn(|axis| (cells.min[axis] - window.min[axis]).max(window.max[axis] - cells.max[axis]));
     let bounds = DocRect { min: std::array::from_fn(|axis| cells.min[axis] - margin[axis]), max: std::array::from_fn(|axis| cells.max[axis] + margin[axis]) };
     let Ok(size) = bounds.size() else { return input; };
@@ -532,13 +531,13 @@ fn unit_plan(input: display_mips::Plan, scene: SceneView<'_>, region: PixelRect,
     result
 }
 
-fn needs_overview(plan: display_mips::Plan) -> bool { plan.bounds != PixelRect::full(plan.extent) || plan.level < 0 }
+fn needs_overview(plan: display_mips::Plan) -> bool { plan.bounds != PixelRect::full(plan.extent) }
 
 fn overview_plan(plan: display_mips::Plan, display_limit: u64) -> display_mips::Plan {
     let coarsest = display_mips::Plan::new(plan.extent).unwrap().level;
     let texel = u64::from(crate::display_precision::DisplayPrecision::Full.format().block_copy_size(None).unwrap());
     let texels = display_mips::MAX_OVERVIEW_TEXELS.min(display_limit / display_mips::OVERVIEW_SHARE_OF_DISPLAY / texel);
-    let level = (display_mips::MAX_VIEW_LEVEL..coarsest).find(|level| {
+    let level = (display_mips::MAX_VIEW_LEVEL as i32..coarsest).find(|level| {
         let size = display_mips::texel_size(plan.extent, *level);
         size.iter().all(|side| *side <= display_mips::MAX_OVERVIEW_SIDE) && size.map(u64::from).into_iter().product::<u64>() <= texels
     }).unwrap_or(coarsest);
@@ -656,7 +655,7 @@ fn nearest_pages(bounds:PixelRect,view:layer_render::ViewState,limit:usize,held:
 }
 
 fn source_coarse_level(plan: display_mips::Plan) -> u32 {
-    display_mips::Plan::new(plan.extent).map_or(8, |p| p.level as u32).max(plan.level.max(0) as u32 + 2)
+    display_mips::Plan::new(plan.extent).map_or(8, |p| p.level as u32).max(plan.level as u32 + 2)
 }
 
 fn dab_reach(r: &WgpuRasterizer, packet: FramePacket<'_>) -> Vec<DocRect> {
@@ -708,8 +707,7 @@ impl Cache {
         request: Request,
     ) -> (Self, bool) {
         let Request {plan,evaluation}=request;
-        let pad = if plan.level >= 0 { 2 << plan.level } else { 2 };
-        let required=display_mips::view_bounds(packet.view,plan.extent,pad).expect("admitted display view");
+        let required=display_mips::view_bounds(packet.view,plan.extent,2<<plan.level).expect("admitted display view");
         let Some(mut old)=previous else {
             let mut cache=Self::new(r,request,packet.scene.order().len());
             cache.update_samples_next(packet.view);
@@ -991,7 +989,7 @@ impl Cache {
     pub fn texture(&self) -> &wgpu::Texture {&self.pixels.root().expect("composition target").texture}
     fn picture(&self)->Option<&pages::CommittedImage> {
         if let Some(overview)=&self.overview {return overview.picture();}
-        if self.plan.level<0 || self.plan.bounds!=PixelRect::full(self.plan.extent) {return None;}
+        if self.plan.bounds!=PixelRect::full(self.plan.extent) {return None;}
         self.pixels.committed_next().filter(|next|coarse_level(self.plan)>self.plan.level && next.whole().is_some())
             .or_else(||self.pixels.committed_root().filter(|root|root.whole().is_some()))
     }
@@ -1934,7 +1932,7 @@ impl Cache {
     fn reduce_from(&mut self,scene:&Scene,r:&mut WgpuRasterizer,encoder:&mut submission::CommandEncoder,commands:&mut RegionRecords,
         input:&Image,region:PixelRect,
     )->Result<Option<PixelRect>,GpuRasterError> {
-        if region.is_empty() || input.plan.level < 0 || self.plan.level < input.plan.level {return Ok(None);}
+        if region.is_empty() || self.plan.level < input.plan.level {return Ok(None);}
         let format=self.precision.format();
         if self.ensure_window(r,scene,encoder).is_err() {return Ok(None);}
         let output=self.pixels.root().unwrap();
@@ -1975,14 +1973,9 @@ impl Cache {
         let next_size = [0, 1].map(|i| next_end[i] - next_origin[i]);
         let binding = RegionRecords::binding(r, &input.view, &r.empty_view, &output.view);
         let mut values = [0; 24];
-        let (extent_w, extent_h, flags) = if input.plan.level < 0 {
-            (input.plan.size[0], input.plan.size[1], 8)
-        } else {
-            (input.plan.bounds.width(), input.plan.bounds.height(), ((input.plan.level as u32) << 8) | 8)
-        };
         values[..8].copy_from_slice(&[
             next_origin[0], next_origin[1], next_size[0], next_size[1],
-            extent_w, extent_h, 2, flags,
+            input.plan.bounds.width(), input.plan.bounds.height(), 2, ((input.plan.level as u32) << 8) | 8,
         ]);
         let (records, offset) = commands.write_reduction(r, encoder, values)?;
         let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
@@ -2009,7 +2002,6 @@ struct Placed {
     opacity: f32,
     backdrop: [f32; 4],
     encode: bool,
-    clamp_edges: u32,
 }
 
 impl Placed {
@@ -2021,8 +2013,7 @@ impl Placed {
             moved: &self.transform, kept: &self.transform,
             clip: layer_core::Affine([scale, 0., 0., scale, -(target.doc_bounds.min[0] as f32), -(target.doc_bounds.min[1] as f32)]), extent: [output.bounds.width(), output.bounds.height()], texels,
             display: pixel_transform::DisplayLevel { side: display_mips::doc_align(output.level), opacity: self.opacity, extent: output.extent, backdrop: self.backdrop, encode: self.encode, tone: 0 },
-            target, source: self.plan, origins: [[0; 2]; 2], max_lod: 0, outside: self.outside, keep_source: false, identity: false, mesh_offset: [0.; 2], clamp_edges: self.clamp_edges,
-            pixel_edge: if self.plan.level == 0 { display_mips::pixel_edge(0.75 / display_mips::doc_per_texel(output.level)) } else { 1. },
+            target, source: self.plan, origins: [[0; 2]; 2], max_lod: 0, outside: self.outside, keep_source: false, identity: false, mesh_offset: [0.; 2],
         })
     }
 }
@@ -2451,7 +2442,7 @@ impl Evaluator<'_> {
         let encode = encode && self.scene.scale_sources.entries[&id].blend_space == layer_core::BlendSpace::Linear;
         let plan_level = plan.level as u32;
         let needed=frame.local(self.region,extent);
-        let needed=if frame.aligned() && !moving && self.cache.plan.level >= 0 {needed}else {needed.expand(1<<plan_level,plan.extent)};
+        let needed=if frame.aligned() && !moving {needed}else {needed.expand(1<<plan_level,plan.extent)};
         let source=&self.scene.scale_sources.entries[&id];
         let needed=needed.intersect(PixelRect::full(source.valid_extent(plan_level)));
         if needed.is_empty() {return Ok(Value::Color([outside;4]));}
@@ -2499,16 +2490,7 @@ impl Evaluator<'_> {
         transform.placement = transform.placement.post(layer_core::Projective([1./side,0.,0.,0.,1./side,0.,0.,0.,1.]))
             .ok_or(GpuRasterError::InvalidTransform("Invalid source placement"))?;
         transform.source_from_owner = Some(from_texels.inverse().ok_or(GpuRasterError::InvalidTransform("Invalid source plan"))?);
-        let clamp_edges = if self.cache.plan.level < 0 && plan.level == 0 {
-            let doc_bounds = frame.document(plan.bounds);
-            let layer_origin = frame.origin();
-            let doc_extent = self.packet.document_extent.map(i64::from);
-            u32::from(layer_origin[0] <= 0 && doc_bounds.min[0] == 0)
-                | (u32::from(layer_origin[1] <= 0 && doc_bounds.min[1] == 0) << 1)
-                | (u32::from(layer_origin[0] + i64::from(extent[0]) >= doc_extent[0] && doc_bounds.max[0] == doc_extent[0]) << 2)
-                | (u32::from(layer_origin[1] + i64::from(extent[1]) >= doc_extent[1] && doc_bounds.max[1] == doc_extent[1]) << 3)
-        } else { 0 };
-        Ok(Value::Placed(Placed { view,slot,transform, shift: frame.shift, plan, outside, opacity: 1., backdrop: [0.; 4], encode, clamp_edges }))
+        Ok(Value::Placed(Placed { view,slot,transform, shift: frame.shift, plan, outside, opacity: 1., backdrop: [0.; 4], encode }))
     }
     fn tile_pixels(&mut self, id: SourceTarget, placement: &scene::placement::Placement, tile: [u32; 2], encode: bool) -> Result<Value, GpuRasterError> {
         let slot = if let SourceTarget::Paint(_) = id {

@@ -154,7 +154,7 @@ impl Snapshot {
     fn preview_level(&self,id:SourceTarget)->u32 {self.previews.get(&id).map_or(0,|preview|preview.quality.level)}
     fn source_level(&self,id:SourceTarget,frame:SourceFrame,extent:[u32;2],region:Option<DocRect>,input_level:i32,moving:bool)->u32 {
         let level=source_level(input_level,frame,moving,0);
-        let halo=if frame.aligned() && !moving && input_level >= 0 {0}else {1<<level};
+        let halo=if frame.aligned() && !moving {0}else {1<<level};
         let footprint=region.map_or(PixelRect::full(extent),|region|source_footprint(region,frame,extent,level,halo+self.watercolor.get(&id).map_or(0,|style|style.radius())));
         self.previews.get(&id).filter(|preview|preview.quality.level>level && preview.affects(footprint)).map_or(level,|preview|preview.quality.level)
     }
@@ -530,9 +530,8 @@ impl Prepared {
             name.add(&(use_.inverted,source.default_coverage.to_bits()));
         }
         let moving=!pigment_only && s.moving==scene.source_owner(id);
-        let source_input = if request.level < 0 { request.level } else { input_level as i32 };
-        let level=s.source_level(id,frame,extent,(!global).then_some(region),source_input,moving);name.add(&level);
-        let halo=if frame.aligned() && !moving && request.level >= 0 {0}else {1<<level};let watercolor=s.watercolor.get(&id).copied().filter(|_|!pigment_only);name.watercolor(watercolor);
+        let level=s.source_level(id,frame,extent,(!global).then_some(region),input_level as i32,moving);name.add(&level);
+        let halo=if frame.aligned() && !moving {0}else {1<<level};let watercolor=s.watercolor.get(&id).copied().filter(|_|!pigment_only);name.watercolor(watercolor);
         let local=if global {PixelRect::full(extent)}else {source_footprint(region,frame,extent,level,halo+watercolor.map_or(0,|style|style.radius()))};
         if let Some(capture)=s.captures.get(&id) {inputs.push(capture.content(region,global,pigment_only)?);}
         else {

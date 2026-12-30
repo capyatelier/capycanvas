@@ -201,7 +201,7 @@ impl Cache {
         let plan=source_plan(input,frame,extent,moving,level);
         if tiled && self.plan.level==0 && plan.level==0 {return None;}
         let plan_level = plan.level as u32;
-        let (required,covered)=local_damage(required,PixelRect::EMPTY,frame,extent,plan_level,input.level,moving);
+        let (required,covered)=local_damage(required,PixelRect::EMPTY,frame,extent,plan_level,moving);
         let required=required.intersect(PixelRect::full(scene.scale_sources.entries[&id].valid_extent(plan_level)));
         Some((id,SourceRequest {plan,required,covered}))
     }

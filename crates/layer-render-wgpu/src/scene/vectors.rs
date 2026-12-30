@@ -11,7 +11,6 @@ use layer_core::authored::{
 use std::collections::{BTreeSet, HashMap, HashSet};
 
 const CELL: f64 = 256.;
-const CHUNK_TILES: i32 = 64;
 const POOL_BYTES: u64 = 128 << 20;
 const DERIVED_BYTES: usize = 256 << 20;
 const MOTION_PIXELS: u64 = 4 << 20;
@@ -198,7 +197,7 @@ impl ItemSource {
     }
 }
 
-struct Derived { level: i32, offset: [i64; 2], chunk: Option<[i32; 2]>, geometry: Arc<LevelGeometry>, base: Option<u32>, used: u64 }
+struct Derived { level: i32, offset: [i64; 2], geometry: Arc<LevelGeometry>, base: Option<u32>, used: u64 }
 struct Item {
     generation: u64,
     source: ItemSource,
@@ -212,32 +211,30 @@ struct Item {
     seen: u64,
 }
 impl Item {
-    fn derived(&self, level: i32, offset: [i64; 2], chunk: Option<[i32; 2]>) -> Option<usize> {
-        self.derived.iter().position(|d| d.level == level && d.offset == offset && d.chunk == chunk)
+    fn derived(&self, level: i32, offset: [i64; 2]) -> Option<usize> {
+        self.derived.iter().position(|d| d.level == level && d.offset == offset)
     }
-    #[expect(clippy::too_many_arguments, reason = "Derivation cache lookup passes coordinate key, frame, deadline and memory/path counters")]
     fn derived_at(
         &mut self,
         level: i32,
         offset: [i64; 2],
-        chunk: Option<[i32; 2]>,
         frame: &Frame,
         outline_deadline: Option<web_time::Instant>,
         bytes: &mut usize,
         paths: &mut u64,
     ) -> usize {
-        if let Some(at) = self.derived(level, offset, chunk) {
+        if let Some(at) = self.derived(level, offset) {
             return at;
         }
         let geometry = Arc::new(self.source.derive(frame, outline_deadline));
         *bytes += geometry.bytes();
         *paths += 1;
-        self.derived.push(Derived { level, offset, chunk, geometry, base: None, used: 0 });
+        self.derived.push(Derived { level, offset, geometry, base: None, used: 0 });
         self.derived.len() - 1
     }
 }
 
-struct Between { units: Arc<MotionUnits>, placed: ([u64; 2], i32, [i32; 4], [u32; 2]), slots: Vec<u32>, used: u64, drawn: Arc<[(u64, DrawnPath)]> }
+struct Between { units: Arc<MotionUnits>, placed: ([u64; 2], i32, [u32; 2]), slots: Vec<u32>, used: u64, drawn: Arc<[(u64, DrawnPath)]> }
 #[derive(Default)]
 struct LayerCache {
     root: VectorObject,
@@ -712,61 +709,6 @@ fn level_frame(offset: [f64; 2], transform: Affine64, level: i32, extent: [u32; 
     let tiles = level_tiles(level, extent);
     Frame { scale: display_mips::texels_per_doc(level), origin: offset, transform, clip: [0, 0, tiles[0], tiles[1]] }
 }
-fn window_tile_bounds(origin: [i64; 2], level: i32, size: [u32; 2], extent: [u32; 2]) -> [i32; 4] {
-    let level_origin = origin.map(|v| display_mips::doc_to_texel_i64(v, level));
-    let side = i64::from(TILE);
-    let doc = level_tiles(level, extent);
-    let x0 = (level_origin[0].div_euclid(side) as i32).max(0);
-    let y0 = (level_origin[1].div_euclid(side) as i32).max(0);
-    let x1 = ((level_origin[0] + i64::from(size[0]) + side - 1).div_euclid(side) as i32).min(doc[0]);
-    let y1 = ((level_origin[1] + i64::from(size[1]) + side - 1).div_euclid(side) as i32).min(doc[1]);
-    [x0, y0, x1, y1]
-}
-fn window_clip(origin: [i64; 2], level: i32, size: [u32; 2], extent: [u32; 2]) -> [i32; 4] {
-    let doc = level_tiles(level, extent);
-    if level >= 0 { return [0, 0, doc[0], doc[1]]; }
-    let w = window_tile_bounds(origin, level, size, extent);
-    if w[0] >= w[2] || w[1] >= w[3] { return [0, 0, 0, 0]; }
-    [
-        (w[0].div_euclid(CHUNK_TILES) * CHUNK_TILES).max(0),
-        (w[1].div_euclid(CHUNK_TILES) * CHUNK_TILES).max(0),
-        (((w[2] - 1).div_euclid(CHUNK_TILES) + 1) * CHUNK_TILES).min(doc[0]),
-        (((w[3] - 1).div_euclid(CHUNK_TILES) + 1) * CHUNK_TILES).min(doc[1]),
-    ]
-}
-fn item_tile_bounds(bounds: [f64; 4], offset: [f64; 2], scale: f64, doc: [i32; 2]) -> [i32; 4] {
-    let lo_x = (((bounds[0] + offset[0]) * scale - 2.) / f64::from(TILE)).floor() as i32;
-    let lo_y = (((bounds[1] + offset[1]) * scale - 2.) / f64::from(TILE)).floor() as i32;
-    let hi_x = (((bounds[2] + offset[0]) * scale + 2.) / f64::from(TILE)).floor() as i32 + 1;
-    let hi_y = (((bounds[3] + offset[1]) * scale + 2.) / f64::from(TILE)).floor() as i32 + 1;
-    [lo_x.max(0), lo_y.max(0), hi_x.min(doc[0]), hi_y.min(doc[1])]
-}
-fn for_item_chunks(bounds: [f64; 4], offset: [f64; 2], level: i32, scale: f64, window_tiles: [i32; 4], doc: [i32; 2], mut visit: impl FnMut(Option<[i32; 2]>, [i32; 4]) -> bool) -> bool {
-    if level >= 0 {
-        return visit(None, [0, 0, doc[0], doc[1]]);
-    }
-    let tb = item_tile_bounds(bounds, offset, scale, doc);
-    if tb[0] >= tb[2] || tb[1] >= tb[3] { return true; }
-    if tb[2] - tb[0] <= CHUNK_TILES && tb[3] - tb[1] <= CHUNK_TILES {
-        return visit(None, tb);
-    }
-    let [ix0, iy0, ix1, iy1] = [tb[0].max(window_tiles[0]), tb[1].max(window_tiles[1]), tb[2].min(window_tiles[2]), tb[3].min(window_tiles[3])];
-    if ix0 >= ix1 || iy0 >= iy1 { return true; }
-    let [cx0, cy0] = [ix0.div_euclid(CHUNK_TILES), iy0.div_euclid(CHUNK_TILES)];
-    let [cx1, cy1] = [(ix1 - 1).div_euclid(CHUNK_TILES), (iy1 - 1).div_euclid(CHUNK_TILES)];
-    for cy in cy0..=cy1 {
-        for cx in cx0..=cx1 {
-            let clip = [
-                (cx * CHUNK_TILES).max(0),
-                (cy * CHUNK_TILES).max(0),
-                ((cx + 1) * CHUNK_TILES).min(doc[0]),
-                ((cy + 1) * CHUNK_TILES).min(doc[1]),
-            ];
-            if !visit(Some([cx, cy]), clip) { return false; }
-        }
-    }
-    true
-}
 fn collect_plan_units(object: &VectorObject) -> Vec<(ItemId, PlanItemKey, [f64; 4], u64)> {
     let plan = object.draw_plan();
     let transform = object.transform();
@@ -920,8 +862,8 @@ pub(super) struct Vectors {
 }
 #[derive(Clone, Copy, PartialEq)]
 struct Waiting { owner: OccurrenceHandle, origin: [i64; 2], level: i32, size: [u32; 2], extent: [u32; 2] }
-type OutlineSlotKey = (VectorHandle, u32, i32, [i64; 2], Option<[i32; 2]>);
-type OutlineKey = (VectorHandle, u32, u64, i32, [i64; 2], Option<[i32; 2]>);
+type OutlineSlotKey = (VectorHandle, u32, i32, [i64; 2]);
+type OutlineKey = (VectorHandle, u32, u64, i32, [i64; 2]);
 struct OutlineJob {
     key: OutlineKey,
     source: ItemSource,
@@ -953,7 +895,7 @@ impl Default for OutlineQueue {
 }
 impl OutlineQueue {
     fn slot_key(key: OutlineKey) -> OutlineSlotKey {
-        (key.0, key.1, key.3, key.4, key.5)
+        (key.0, key.1, key.3, key.4)
     }
     fn enqueue_pending(&self, job: OutlineJob) {
         let slot = Self::slot_key(job.key);
@@ -1676,8 +1618,7 @@ impl Scene {
         let area = bounds.in_frame(extent);
         let display = r.scale_display.as_ref().map_or(0, |cache| cache.plan.level);
         let level = (display..display_mips::MAX_LEVEL as i32).find(|&level| {
-            let texels = if level >= 0 { area.area() >> (2 * level) } else { area.area().checked_shl(2 * (-level) as u32).unwrap_or(u64::MAX) };
-            texels <= MOTION_PIXELS
+            area.area() >> (2 * level) <= MOTION_PIXELS
         }).unwrap_or(display_mips::MAX_LEVEL as i32);
         let key = MotionImageKey { owner, items, layer, level, offset, edit: edit.clone(), rebuilt };
         if self.vectors.motion.as_ref().is_some_and(|m| m.key == key) || area.is_empty() { return Ok(()); }
@@ -1692,7 +1633,7 @@ impl Scene {
         let palette = Self::vector_palette(r, packet);
         let plan = display_mips::Plan::window(extent, level, DocRect::from(area).aligned(display_mips::doc_align(level)).in_frame(extent));
         let shown = self.vectors.motion.as_ref().is_some_and(|m| m.key.same_content(&key));
-        if !needs_rebuild && shown && !self.vectors.motion_ready(packet.scene, owner, &key.items.0, plan.doc_bounds.min, level, plan.size, extent, palette) {
+        if !needs_rebuild && shown && !self.vectors.motion_ready(packet.scene, owner, &key.items.0, level, extent, palette) {
             self.vectors.deferred = true;
             return Ok(());
         }
@@ -1752,7 +1693,7 @@ impl Vectors {
                         let Some(item) = layer.items.get_mut(slot as usize).and_then(Option::as_mut)
                             .filter(|item| item.generation == generation && item.source.matches_bake(&bake_key)) else { continue };
                         let geometry = Arc::new(derived);
-                        if let Some(existing) = item.derived(0, integer, None) {
+                        if let Some(existing) = item.derived(0, integer) {
                             if !item.derived[existing].geometry.incomplete_outline {
                                 continue;
                             }
@@ -1765,7 +1706,7 @@ impl Vectors {
                             item.derived[existing].used = frame_number;
                         } else {
                             layer.derived_bytes += geometry.bytes();
-                            item.derived.push(Derived { level: 0, offset: integer, chunk: None, geometry, base: None, used: frame_number });
+                            item.derived.push(Derived { level: 0, offset: integer, geometry, base: None, used: frame_number });
                         }
                     },
                     Err(std::sync::mpsc::TryRecvError::Empty) => { running = true; break; }
@@ -1775,7 +1716,7 @@ impl Vectors {
         }
         let mut missing = Vec::new();
         for (slot, item) in layer.items.iter_mut().enumerate().filter_map(|(slot, item)| Some((slot as u32, item.as_mut()?))) {
-            match item.derived(0, integer, None) {
+            match item.derived(0, integer) {
                 Some(at) if !item.derived[at].geometry.incomplete_outline => item.derived[at].used = frame_number,
                 _ => missing.push((slot, item.generation, item.source.clone())),
             }
@@ -1790,7 +1731,7 @@ impl Vectors {
                     return false;
                 }
                 let item = items[slot as usize].as_mut().unwrap();
-                let at = item.derived_at(0, integer, None, &frame, None, derived_bytes, derived_paths);
+                let at = item.derived_at(0, integer, &frame, None, derived_bytes, derived_paths);
                 if item.derived[at].geometry.incomplete_outline {
                     if let Some(base) = item.derived[at].base.take() {
                         pool.retire(base, &item.derived[at].geometry);
@@ -1844,48 +1785,41 @@ impl Vectors {
     pub(super) fn charged(tier: &Arc<crate::residency::Tier>) -> Self {
         Self { tier: tier.clone(), batches: crate::vector::Arena::charged(tier), ..Default::default() }
     }
-    #[expect(clippy::too_many_arguments, reason = "Motion readiness names its layer, items, window, level, extent and color domain")]
-    pub fn motion_ready(&mut self, scene: SceneView<'_>, owner: OccurrenceHandle, items: &BTreeSet<ItemId>, origin: [i64; 2], level: i32, size: [u32; 2], extent: [u32; 2], palette: (layer_core::color::RgbSpace, layer_core::BlendSpace)) -> bool {
+    pub fn motion_ready(&mut self, scene: SceneView<'_>, owner: OccurrenceHandle, items: &BTreeSet<ItemId>, level: i32, extent: [u32; 2], palette: (layer_core::color::RgbSpace, layer_core::BlendSpace)) -> bool {
         let (Some(handle), Some(object)) = (scene.vector_handle(owner), scene.vector_layer(owner)) else { return true };
         let pool = self.pool.get_or_insert_with(|| Pool::charged(POOL_BYTES, &self.tier));
         let layer = self.layers.entry(handle).or_default();
         layer.update(object, palette, pool);
         let units = plan_motion(object, items).units;
         let slots = units.iter().filter_map(|id| layer.ids.get(id).copied()).collect();
-        let window_tiles = window_tile_bounds(origin, level, size, extent);
-        self.derive_within_deadline(handle, slots, scene.occurrence_offset64(owner), level, window_tiles, extent)
+        self.derive_within_deadline(handle, slots, scene.occurrence_offset64(owner), level, extent)
     }
-    fn derive_within_deadline(&mut self, handle: VectorHandle, slots: Vec<u32>, offset: [f64; 2], level: i32, window_tiles: [i32; 4], extent: [u32; 2]) -> bool {
-        let (scale, doc, integer, frame_number) = (display_mips::texels_per_doc(level), level_tiles(level, extent), offset.map(|v| v as i64), self.frame);
+    fn derive_within_deadline(&mut self, handle: VectorHandle, slots: Vec<u32>, offset: [f64; 2], level: i32, extent: [u32; 2]) -> bool {
+        let (integer, frame_number) = (offset.map(|v| v as i64), self.frame);
         self.levels.insert((handle, level), frame_number);
         let outline_limit = *self.outline_deadline.get_or_insert_with(|| web_time::Instant::now() + OUTLINE_TIME);
         let mut to_refine = Vec::new();
         let Some(layer) = self.layers.get_mut(&handle) else { return true };
-        let transform = layer.root.transform();
+        let frame = level_frame(offset, layer.root.transform(), level, extent);
         let mut all_done = true;
         for slot in slots {
             let item = layer.items[slot as usize].as_mut().unwrap();
-            let bounds = item.bounds;
-            let completed = for_item_chunks(bounds, offset, level, scale, window_tiles, doc, |chunk, clip| {
-                if item.derived(level, integer, chunk).is_some() { return true; }
-                let now = web_time::Instant::now();
-                if self.deadline.is_some_and(|deadline| now > deadline) { self.deferred = true; return false; }
-                self.deadline.get_or_insert(now + DERIVE_TIME);
-                let frame = Frame { scale, origin: offset, transform, clip };
-                let at = item.derived_at(level, integer, chunk, &frame, Some(outline_limit), &mut layer.derived_bytes, &mut layer.derived_paths);
-                item.derived[at].used = frame_number;
-                if item.derived[at].geometry.incomplete_outline {
-                    to_refine.push(OutlineJob {
-                        key: (handle, slot, item.generation, level, integer, chunk),
-                        source: item.source.clone(),
-                        frame,
-                    });
-                }
-                true
-            });
-            if !completed {
+            if item.derived(level, integer).is_some() { continue; }
+            let now = web_time::Instant::now();
+            if self.deadline.is_some_and(|deadline| now > deadline) {
+                self.deferred = true;
                 all_done = false;
                 break;
+            }
+            self.deadline.get_or_insert(now + DERIVE_TIME);
+            let at = item.derived_at(level, integer, &frame, Some(outline_limit), &mut layer.derived_bytes, &mut layer.derived_paths);
+            item.derived[at].used = frame_number;
+            if item.derived[at].geometry.incomplete_outline {
+                to_refine.push(OutlineJob {
+                    key: (handle, slot, item.generation, level, integer),
+                    source: item.source.clone(),
+                    frame,
+                });
             }
         }
         for job in to_refine {
@@ -1919,24 +1853,24 @@ impl Vectors {
         });
     }
     fn job_is_live(&self, key: OutlineKey) -> bool {
-        let (handle, slot, generation, level, integer, chunk) = key;
+        let (handle, slot, generation, level, integer) = key;
         let Some(layer) = self.layers.get(&handle) else { return false };
         let Some(item) = layer.items.get(slot as usize).and_then(Option::as_ref) else { return false };
         if item.generation != generation {
             return false;
         }
-        item.derived(level, integer, chunk)
+        item.derived(level, integer)
             .is_none_or(|at| item.derived[at].geometry.incomplete_outline)
     }
     fn install_outline(&mut self, key: OutlineKey, geometry: LevelGeometry) {
-        let (handle, slot, generation, level, integer, chunk) = key;
+        let (handle, slot, generation, level, integer) = key;
         let Some(layer) = self.layers.get_mut(&handle) else { return };
         let Some(item) = layer.items.get_mut(slot as usize).and_then(Option::as_mut) else { return };
         if item.generation != generation {
             return;
         }
         let geometry = Arc::new(geometry);
-        if let Some(at) = item.derived(level, integer, chunk) {
+        if let Some(at) = item.derived(level, integer) {
             if let (Some(pool), Some(base)) = (self.pool.as_mut(), item.derived[at].base.take()) {
                 pool.retire(base, &item.derived[at].geometry);
             }
@@ -1946,7 +1880,7 @@ impl Vectors {
             item.derived[at].used = self.frame;
         } else {
             layer.derived_bytes += geometry.bytes();
-            item.derived.push(Derived { level, offset: integer, chunk, geometry, base: None, used: self.frame });
+            item.derived.push(Derived { level, offset: integer, geometry, base: None, used: self.frame });
         }
         layer.pending.damage.push(item.bounds);
         layer.pending.touched.push(slot);
@@ -1990,8 +1924,7 @@ impl Vectors {
                 continue;
             }
             let Some((handle, slots, offset)) = self.window_slots(scene, waiting, palette, &VectorItems::All) else { continue };
-            let window_tiles = window_tile_bounds(waiting.origin, waiting.level, waiting.size, waiting.extent);
-            if self.entries(handle, slots, offset, waiting.level, window_tiles, waiting.extent, true, true).1 {
+            if self.entries(handle, slots, offset, waiting.level, waiting.extent, true, true).1 {
                 self.deferred = true;
                 self.waiting.push(waiting);
             }
@@ -2004,7 +1937,7 @@ impl Vectors {
         self.stamp += 1;
         let stamp = self.stamp;
         let side = f64::from(display_mips::doc_per_texel(at.level));
-        let pad = if at.level >= 0 { 16. } else { (16. * side).max(1.) };
+        let pad = 16.;
         let pool = self.pool.get_or_insert_with(|| Pool::charged(POOL_BYTES, &self.tier));
         let layer = self.layers.entry(handle).or_default();
         layer.update(object, palette, pool);
@@ -2031,8 +1964,7 @@ impl Vectors {
     #[expect(clippy::too_many_arguments, reason = "A window names its layer, items, placement, level, extent and color domain")]
     pub fn window_ready(&mut self, scene: SceneView<'_>, owner: OccurrenceHandle, items: &VectorItems, origin: [i64; 2], level: i32, size: [u32; 2], extent: [u32; 2], palette: (layer_core::color::RgbSpace, layer_core::BlendSpace)) -> bool {
         let Some((handle, slots, offset)) = self.window_slots(scene, Waiting { owner, origin, level, size, extent }, palette, items) else { return true };
-        let window_tiles = window_tile_bounds(origin, level, size, extent);
-        self.derive_within_deadline(handle, slots, offset, level, window_tiles, extent)
+        self.derive_within_deadline(handle, slots, offset, level, extent)
     }
     pub fn damage(&mut self, scene: SceneView<'_>, owner: OccurrenceHandle, palette: (layer_core::color::RgbSpace, layer_core::BlendSpace)) {
         let Some(handle) = scene.vector_handle(owner) else { return };
@@ -2073,13 +2005,11 @@ impl Vectors {
         let offset = scene.occurrence_offset64(owner);
         let side = f64::from(display_mips::doc_per_texel(level));
         let scale = display_mips::texels_per_doc(level);
-        let pad = if level >= 0 { 16. } else { (16. * side).max(1.) };
+        let pad = 16.;
         let tile = i64::from(TILE);
         let level_origin = origin.map(|v| display_mips::doc_to_texel_i64(v, level));
         let t0 = level_origin.map(|v| v.div_euclid(tile) as i32);
         let t1 = [0, 1].map(|i| (level_origin[i] + i64::from(size[i]) + tile - 1).div_euclid(tile) as i32);
-        let doc = level_tiles(level, extent);
-        let window_tiles = [t0[0].max(0), t0[1].max(0), t1[0].min(doc[0]), t1[1].min(doc[1])];
         let columns = (t1[0] - t0[0]).max(0) as usize;
         let rows = (t1[1] - t0[1]).max(0) as usize;
         let mut mask = vec![false; columns * rows];
@@ -2107,23 +2037,19 @@ impl Vectors {
         };
         let outline_limit = *self.outline_deadline.get_or_insert_with(|| web_time::Instant::now() + OUTLINE_TIME);
         let layer = self.layers.get_mut(&handle)?;
-        let transform = layer.root.transform();
+        let frame = level_frame(offset, layer.root.transform(), level, extent);
         let LayerCache { items: layer_items, change, derived_bytes, derived_paths, .. } = layer;
         let mut to_refine = Vec::new();
         let mut mark = |slot: Option<u32>, item: &mut Item| if inside(item.bounds) {
-            for_item_chunks(item.bounds, offset, level, scale, window_tiles, doc, |chunk, clip| {
-                let frame = Frame { scale, origin: offset, transform, clip };
-                let at = item.derived_at(level, integer_offset, chunk, &frame, Some(outline_limit), derived_bytes, derived_paths);
-                if let Some(slot) = slot && item.derived[at].geometry.incomplete_outline {
-                    to_refine.push(OutlineJob {
-                        key: (handle, slot, item.generation, level, integer_offset, chunk),
-                        source: item.source.clone(),
-                        frame,
-                    });
-                }
-                for t in item.derived[at].geometry.tile_range(t0[1]..t1[1], t0[0]..t1[0]) { mask[(t.tile[1] - t0[1]) as usize * columns + (t.tile[0] - t0[0]) as usize] = true; }
-                true
-            });
+            let at = item.derived_at(level, integer_offset, &frame, Some(outline_limit), derived_bytes, derived_paths);
+            if let Some(slot) = slot && item.derived[at].geometry.incomplete_outline {
+                to_refine.push(OutlineJob {
+                    key: (handle, slot, item.generation, level, integer_offset),
+                    source: item.source.clone(),
+                    frame,
+                });
+            }
+            for t in item.derived[at].geometry.tile_range(t0[1]..t1[1], t0[0]..t1[0]) { mask[(t.tile[1] - t0[1]) as usize * columns + (t.tile[0] - t0[0]) as usize] = true; }
         };
         if from_all {
             for slot in leaving_slots { if let Some(item) = layer_items[slot as usize].as_mut() { mark(Some(slot), item); } }
@@ -2160,7 +2086,7 @@ impl Vectors {
                 if items.draws_with(excluded.as_ref(), item.source.id(), order, top) && masked(item.bounds) { slots.push(*slot); }
             }
         }}
-        let (entries, _) = self.entries(handle, slots, offset, level, window_tiles, extent, false, true);
+        let (entries, _) = self.entries(handle, slots, offset, level, extent, false, true);
         let layers: Vec<Layer> = entries.iter().map(|(_, (geometry, base, colors))| Layer { geometry, base: *base, colors }).collect();
         let mut batch = Batch::default();
         batch.set_palette(palette);
@@ -2177,8 +2103,7 @@ impl Vectors {
         layer.update(object, palette, pool);
         let units = plan_motion(object, items).units;
         let slots = units.iter().filter_map(|id| layer.ids.get(id).copied()).collect();
-        let window_tiles = window_tile_bounds(origin, level, size, extent);
-        let (entries, _) = self.entries(handle, slots, scene.occurrence_offset64(owner), level, window_tiles, extent, false, true);
+        let (entries, _) = self.entries(handle, slots, scene.occurrence_offset64(owner), level, extent, false, true);
         let layers: Vec<Layer> = entries.iter().map(|(_, (geometry, base, colors))| Layer { geometry, base: *base, colors }).collect();
         batch.build(&layers, origin.map(|v| display_mips::doc_to_texel_i64(v, level)), size);
         batch
@@ -2189,14 +2114,13 @@ impl Vectors {
         batch.set_palette(palette);
         let (Some(handle), Some(object)) = (scene.vector_handle(owner), scene.vector_layer(owner)) else { return batch };
         let offset = scene.occurrence_offset64(owner);
-        let clip = window_clip(origin, level, size, extent);
         let changed: BTreeSet<ItemId> = match &rebuilt.layer {
             Some(layer) => {
-                self.derive_rebuilt(layer, &rebuilt.units.changing, handle, rebuilt.shifted(offset), level, clip, palette);
+                self.derive_rebuilt(layer, &rebuilt.units.changing, handle, rebuilt.shifted(offset), level, extent, palette);
                 rebuilt.units.changing.clone()
             }
             None => {
-                self.replace(paths, object, offset, level, clip, palette);
+                self.replace(paths, object, offset, level, extent, palette);
                 paths.iter().map(|path| path.id).collect()
             }
         };
@@ -2204,10 +2128,9 @@ impl Vectors {
         let layer = self.layers.entry(handle).or_default();
         layer.update(object, palette, pool);
         let unedited = rebuilt.units.changing.difference(&changed).filter_map(|id| layer.ids.get(id).copied()).collect();
-        let window_tiles = window_tile_bounds(origin, level, size, extent);
-        let between = self.entries_between(&rebuilt.units, handle, offset, level, window_tiles, extent);
+        let between = self.entries_between(&rebuilt.units, handle, offset, level, extent);
         let incomplete = self.last_incomplete;
-        let (unedited, _) = self.entries(handle, unedited, offset, level, window_tiles, extent, false, true);
+        let (unedited, _) = self.entries(handle, unedited, offset, level, extent, false, true);
         self.last_incomplete |= incomplete;
         let layer = &self.layers[&handle];
         let order = |id: &ItemId| Some(layer.order(layer.items[*layer.ids.get(id)? as usize].as_ref()?));
@@ -2227,8 +2150,8 @@ impl Vectors {
         batch.build(&layers, origin.map(|v| display_mips::doc_to_texel_i64(v, level)), size);
         batch
     }
-    fn entries_between(&mut self, units: &Arc<MotionUnits>, handle: VectorHandle, offset: [f64; 2], level: i32, window_tiles: [i32; 4], extent: [u32; 2]) -> Arc<[(u64, DrawnPath)]> {
-        let placed = (offset.map(f64::to_bits), level, window_tiles, extent);
+    fn entries_between(&mut self, units: &Arc<MotionUnits>, handle: VectorHandle, offset: [f64; 2], level: i32, extent: [u32; 2]) -> Arc<[(u64, DrawnPath)]> {
+        let placed = (offset.map(f64::to_bits), level, extent);
         let Some(layer) = self.layers.get_mut(&handle) else { return Arc::default() };
         if let Some(between) = layer.between.as_mut().filter(|between| Arc::ptr_eq(&between.units, units) && between.placed == placed) {
             between.used = self.frame;
@@ -2238,22 +2161,22 @@ impl Vectors {
         }
         let slots: Vec<u32> = units.between.iter().filter_map(|id| layer.ids.get(id).copied()).collect();
         layer.between = None;
-        let drawn: Arc<[(u64, DrawnPath)]> = self.entries(handle, slots.clone(), offset, level, window_tiles, extent, false, true).0.into();
+        let drawn: Arc<[(u64, DrawnPath)]> = self.entries(handle, slots.clone(), offset, level, extent, false, true).0.into();
         if !self.last_incomplete && let Some(layer) = self.layers.get_mut(&handle) && layer.placed_in_pool(&slots, self.frame) {
             layer.between = Some(Between { units: units.clone(), placed, slots, used: self.frame, drawn: drawn.clone() });
         }
         drawn
     }
-    #[expect(clippy::too_many_arguments, reason = "Deriving a rebuilt layer names its units, placement, level, clip and color domain")]
-    fn derive_rebuilt(&mut self, layer: &VectorObject, units: &BTreeSet<ItemId>, handle: VectorHandle, offset: [f64; 2], level: i32, clip: [i32; 4], palette: (layer_core::color::RgbSpace, layer_core::BlendSpace)) {
-        let key = (handle, level, offset.map(f64::to_bits), clip);
+    #[expect(clippy::too_many_arguments, reason = "Deriving a rebuilt layer names its units, placement, level, extent and color domain")]
+    fn derive_rebuilt(&mut self, layer: &VectorObject, units: &BTreeSet<ItemId>, handle: VectorHandle, offset: [f64; 2], level: i32, extent: [u32; 2], palette: (layer_core::color::RgbSpace, layer_core::BlendSpace)) {
+        let frame = level_frame(offset, layer.transform(), level, extent);
+        let key = (handle, level, offset.map(f64::to_bits), frame.clip);
         if self.rebuilt_motion.as_ref().is_some_and(|(shown, root, _)| *shown == key && root.same_root(layer)) { return; }
         let pool = self.pool.get_or_insert_with(|| Pool::charged(POOL_BYTES, &self.tier));
         for (_, (geometry, base, _)) in self.rebuilt_motion.take().into_iter().flat_map(|(.., drawn)| drawn) {
             pool.retire(base, &geometry);
         }
         let plan = layer.draw_plan();
-        let frame = Frame { scale: display_mips::texels_per_doc(level), origin: offset, transform: layer.transform(), clip };
         let outline_limit = *self.outline_deadline.get_or_insert_with(|| web_time::Instant::now() + OUTLINE_TIME);
         let drawn = units.iter().filter_map(|id| {
             let entry = plan.item(*id)?;
@@ -2263,68 +2186,61 @@ impl Vectors {
         }).collect();
         self.rebuilt_motion = Some((key, layer.clone(), drawn));
     }
-    #[expect(clippy::too_many_arguments, reason = "Entry lookup names the layer, slots, placement, level, window tiles, extent and budgets")]
-    fn entries(&mut self, handle: VectorHandle, slots: Vec<u32>, offset: [f64; 2], level: i32, window_tiles: [i32; 4], extent: [u32; 2], budgeted: bool, outline_budgeted: bool) -> (Vec<(u64, DrawnPath)>, bool) {
-        let scale = display_mips::texels_per_doc(level);
-        let doc = level_tiles(level, extent);
+    #[expect(clippy::too_many_arguments, reason = "Entry lookup names the layer, slots, placement, level, extent and budgets")]
+    fn entries(&mut self, handle: VectorHandle, slots: Vec<u32>, offset: [f64; 2], level: i32, extent: [u32; 2], budgeted: bool, outline_budgeted: bool) -> (Vec<(u64, DrawnPath)>, bool) {
         let integer_offset = offset.map(|v| v as i64);
         let frame_number = self.frame;
         self.levels.insert((handle, level), frame_number);
         let outline_limit = outline_budgeted.then(|| *self.outline_deadline.get_or_insert_with(|| web_time::Instant::now() + OUTLINE_TIME));
         let pool = self.pool.get_or_insert_with(|| Pool::charged(POOL_BYTES, &self.tier));
         let Some(layer) = self.layers.get_mut(&handle) else { return (Vec::new(), false) };
-        let transform = layer.root.transform();
+        let frame = level_frame(offset, layer.root.transform(), level, extent);
         let mut skipped = false;
         let mut to_refine = Vec::new();
         let mut keyed: Vec<(u64, u32)> = slots.into_iter().map(|s| (layer.order(layer.items[s as usize].as_ref().unwrap()), s)).collect();
         keyed.sort_unstable_by_key(|(order, _)| std::cmp::Reverse(*order));
         let mut entries = Vec::with_capacity(keyed.len());
         for (order, slot) in keyed {
-            let bounds = layer.items[slot as usize].as_ref().unwrap().bounds;
-            for_item_chunks(bounds, offset, level, scale, window_tiles, doc, |chunk, clip| {
+            let item = layer.items[slot as usize].as_mut().unwrap();
+            if budgeted && item.derived(level, integer_offset).is_none() {
+                let now = web_time::Instant::now();
+                if self.deadline.is_some_and(|deadline| now > deadline) { skipped = true; continue; }
+                self.deadline.get_or_insert(now + DERIVE_TIME);
+            }
+            let at = item.derived_at(level, integer_offset, &frame, outline_limit, &mut layer.derived_bytes, &mut layer.derived_paths);
+            if item.derived[at].geometry.incomplete_outline && outline_limit.is_none() {
+                if let Some(base) = item.derived[at].base.take() {
+                    pool.retire(base, &item.derived[at].geometry);
+                }
+                let exact = Arc::new(item.source.derive(&frame, None));
+                layer.derived_bytes = layer.derived_bytes.saturating_sub(item.derived[at].geometry.bytes());
+                layer.derived_bytes += exact.bytes();
+                item.derived[at].geometry = exact;
+            }
+            let derived = &mut item.derived[at];
+            derived.used = frame_number;
+            if derived.geometry.incomplete_outline {
+                to_refine.push(OutlineJob {
+                    key: (handle, slot, item.generation, level, integer_offset),
+                    source: item.source.clone(),
+                    frame,
+                });
+            }
+            if derived.base.is_none() { derived.base = pool.allocate(&derived.geometry); }
+            if derived.base.is_none() && self.evicted < frame_number {
+                self.evicted = frame_number;
+                let geometry = derived.geometry.clone();
+                layer.hold_between(frame_number);
+                for other in layer.items.iter_mut().flatten() {
+                    for d in other.derived.iter_mut().filter(|d| d.used < frame_number) { if let Some(b) = d.base.take() { pool.release(b, &d.geometry); } }
+                }
                 let item = layer.items[slot as usize].as_mut().unwrap();
-                if budgeted && item.derived(level, integer_offset, chunk).is_none() {
-                    let now = web_time::Instant::now();
-                    if self.deadline.is_some_and(|deadline| now > deadline) { skipped = true; return true; }
-                    self.deadline.get_or_insert(now + DERIVE_TIME);
-                }
-                let frame = Frame { scale, origin: offset, transform, clip };
-                let at = item.derived_at(level, integer_offset, chunk, &frame, outline_limit, &mut layer.derived_bytes, &mut layer.derived_paths);
-                if item.derived[at].geometry.incomplete_outline && outline_limit.is_none() {
-                    if let Some(base) = item.derived[at].base.take() {
-                        pool.retire(base, &item.derived[at].geometry);
-                    }
-                    let exact = Arc::new(item.source.derive(&frame, None));
-                    layer.derived_bytes = layer.derived_bytes.saturating_sub(item.derived[at].geometry.bytes());
-                    layer.derived_bytes += exact.bytes();
-                    item.derived[at].geometry = exact;
-                }
-                let derived = &mut item.derived[at];
-                derived.used = frame_number;
-                if derived.geometry.incomplete_outline {
-                    to_refine.push(OutlineJob {
-                        key: (handle, slot, item.generation, level, integer_offset, chunk),
-                        source: item.source.clone(),
-                        frame,
-                    });
-                }
-                if derived.base.is_none() { derived.base = pool.allocate(&derived.geometry); }
-                if derived.base.is_none() && self.evicted < frame_number {
-                    self.evicted = frame_number;
-                    let geometry = derived.geometry.clone();
-                    layer.hold_between(frame_number);
-                    for other in layer.items.iter_mut().flatten() {
-                        for d in other.derived.iter_mut().filter(|d| d.used < frame_number) { if let Some(b) = d.base.take() { pool.release(b, &d.geometry); } }
-                    }
-                    let item = layer.items[slot as usize].as_mut().unwrap();
-                    item.derived[at].base = pool.allocate(&geometry);
-                }
-                let item = layer.items[slot as usize].as_ref().unwrap();
-                let derived = &item.derived[at];
-                let Some(base) = derived.base else { return true };
-                entries.push((order, (derived.geometry.clone(), base, item.colors.clone())));
-                true
-            });
+                item.derived[at].base = pool.allocate(&geometry);
+            }
+            let item = layer.items[slot as usize].as_ref().unwrap();
+            let derived = &item.derived[at];
+            let Some(base) = derived.base else { continue };
+            entries.push((order, (derived.geometry.clone(), base, item.colors.clone())));
         }
         self.last_incomplete = !to_refine.is_empty();
         for job in to_refine {
@@ -2340,15 +2256,14 @@ impl Vectors {
         let at = Waiting { owner, origin, level, size, extent };
         let Some((handle, slots, offset)) = self.window_slots(scene, at, palette, items) else { return batch };
         let level_origin = origin.map(|v| display_mips::doc_to_texel_i64(v, level));
-        let window_tiles = window_tile_bounds(origin, level, size, extent);
-        let (mut entries, skipped) = self.entries(handle, slots, offset, level, window_tiles, extent, display, display);
+        let (mut entries, skipped) = self.entries(handle, slots, offset, level, extent, display, display);
         if skipped && !self.waiting.contains(&at) {
             self.deferred = true;
             self.waiting.push(at);
         }
         if let Some(paths) = preview {
             let transform = scene.vector_layer(owner).map_or_else(Affine64::default, VectorObject::transform);
-            entries.extend(self.preview_paths(paths, offset, transform, level, window_clip(origin, level, size, extent), palette).iter().map(|drawn| (0, drawn.clone())));
+            entries.extend(self.preview_paths(paths, offset, transform, level, extent, palette).iter().map(|drawn| (0, drawn.clone())));
         }
         let layers: Vec<Layer> = entries.iter().map(|(_, (geometry, base, colors))| Layer { geometry, base: *base, colors }).collect();
         batch.build(&layers, level_origin, size);
@@ -2356,18 +2271,18 @@ impl Vectors {
     }
     #[expect(clippy::too_many_arguments, reason = "A preview window names its path, placement, level, extent and color domain")]
     pub fn preview_batch(&mut self, paths: &Arc<[PathItem]>, offset: [f64; 2], transform: Affine64, origin: [i64; 2], level: i32, size: [u32; 2], extent: [u32; 2], palette: (layer_core::color::RgbSpace, layer_core::BlendSpace)) -> Batch {
-        let drawn = self.preview_paths(paths, offset, transform, level, window_clip(origin, level, size, extent), palette);
+        let drawn = self.preview_paths(paths, offset, transform, level, extent, palette);
         let layers: Vec<Layer> = drawn.iter().map(|(geometry, base, colors)| Layer { geometry, base: *base, colors }).collect();
         let mut batch = Batch::default();
         batch.build(&layers, origin.map(|v| display_mips::doc_to_texel_i64(v, level)), size);
         batch
     }
-    fn preview_paths(&mut self, paths: &Arc<[PathItem]>, offset: [f64; 2], transform: Affine64, level: i32, clip: [i32; 4], palette: (layer_core::color::RgbSpace, layer_core::BlendSpace)) -> &[DrawnPath] {
-        let key = (Arc::as_ptr(paths).cast::<PathItem>() as usize, level, offset.map(f64::to_bits), transform.0.map(f64::to_bits), clip);
+    fn preview_paths(&mut self, paths: &Arc<[PathItem]>, offset: [f64; 2], transform: Affine64, level: i32, extent: [u32; 2], palette: (layer_core::color::RgbSpace, layer_core::BlendSpace)) -> &[DrawnPath] {
+        let frame = level_frame(offset, transform, level, extent);
+        let key = (Arc::as_ptr(paths).cast::<PathItem>() as usize, level, offset.map(f64::to_bits), transform.0.map(f64::to_bits), frame.clip);
         if self.preview.as_ref().is_none_or(|(shown, _)| *shown != key) {
             let pool = self.pool.get_or_insert_with(|| Pool::charged(POOL_BYTES, &self.tier));
             for (geometry, base, _) in self.preview.take().into_iter().flat_map(|(_, drawn)| drawn) { pool.retire(base, &geometry); }
-            let frame = Frame { scale: display_mips::texels_per_doc(level), origin: offset, transform, clip };
             let drawn = paths.iter().rev().filter_map(|path| {
                 let geometry = Arc::new(tiles::derive(path, &frame));
                 let base = pool.allocate(&geometry)?;
@@ -2381,15 +2296,16 @@ impl Vectors {
     pub fn replacement_batch(&mut self, paths: &[PathItem], scene: SceneView<'_>, owner: OccurrenceHandle, origin: [i64; 2], level: i32, size: [u32; 2], extent: [u32; 2], palette: (layer_core::color::RgbSpace, layer_core::BlendSpace)) -> Batch {
         let Some(object) = scene.vector_layer(owner) else { return Batch::default() };
         let offset = scene.occurrence_offset64(owner);
-        self.replace(paths, object, offset, level, window_clip(origin, level, size, extent), palette);
+        self.replace(paths, object, offset, level, extent, palette);
         let layers: Vec<Layer> = paths.iter().rev().filter_map(|path| self.replacements.get(&(path.id, level)))
             .filter_map(|entry| Some(Layer { geometry: &entry.geometry, base: entry.base?, colors: &entry.colors })).collect();
         let mut batch = Batch::default();
         batch.build(&layers, origin.map(|v| display_mips::doc_to_texel_i64(v, level)), size);
         batch
     }
-    fn replace(&mut self, paths: &[PathItem], object: &VectorObject, offset: [f64; 2], level: i32, clip: [i32; 4], palette: (layer_core::color::RgbSpace, layer_core::BlendSpace)) {
-        let frame = Frame { scale: display_mips::texels_per_doc(level), origin: offset, transform: object.transform(), clip };
+    fn replace(&mut self, paths: &[PathItem], object: &VectorObject, offset: [f64; 2], level: i32, extent: [u32; 2], palette: (layer_core::color::RgbSpace, layer_core::BlendSpace)) {
+        let frame = level_frame(offset, object.transform(), level, extent);
+        let clip = frame.clip;
         let (frame_number, offset) = (self.frame, offset.map(f64::to_bits));
         let pool = self.pool.get_or_insert_with(|| Pool::charged(POOL_BYTES, &self.tier));
         let mut missing = Vec::new();

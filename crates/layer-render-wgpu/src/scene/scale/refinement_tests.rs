@@ -1251,7 +1251,7 @@ fn the_overview_is_as_fine_as_the_widest_view_while_it_stays_small() {
     let level_in=|extent:[u32;2],view:i32,limit:u64|overview_plan(display_mips::Plan::at(extent,view),limit).level;
     let level=|extent,view|level_in(extent,view,u64::MAX);
     for (extent,expected) in [([1,1],0),([2048,1536],2),([4248,2832],4),([8192,8192],4),([16384,16384],4),([35690,28030],4),([65536,65536],5),([65536,16384],4),([layer_core::MAX_EXTENT,16],5),([layer_core::MAX_EXTENT;2],6)] {
-        assert_eq!(level(extent,-1),expected,"{extent:?}");
+        assert_eq!(level(extent,0),expected.max(1),"{extent:?}");
         assert_eq!(level(extent,expected),expected+1,"{extent:?}: the overview is coarser than its view");
     }
     for (limit,expected) in [(256<<20,4),(200<<20,5),(16<<20,6),(8<<20,7)] {assert_eq!(level_in([35690,28030],0,limit),expected,"{limit} bytes for the display");}

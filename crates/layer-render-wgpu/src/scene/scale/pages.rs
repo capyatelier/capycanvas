@@ -976,22 +976,20 @@ impl Store {
     }
     #[cfg(test)]
     pub(super) fn written(&self,key:&Key,area:PixelRect)->PageSet {
-        let min_level = 0;
         let max_level = display_mips::MAX_LEVEL as i32;
-        let idx = |level: i32| (level - min_level) as usize;
-        let mut written:Vec<_>=(min_level..=max_level).map(PageSet::new).collect();
-        for (candidate,page) in self.present(key,area,min_level..=max_level) {
-            written[idx(candidate.level)].entries.extend(page.coverage.valid_written().copied());
+        let mut written:Vec<_>=(0..=max_level).map(PageSet::new).collect();
+        for (candidate,page) in self.present(key,area,0..=max_level) {
+            written[candidate.level as usize].entries.extend(page.coverage.valid_written().copied());
         }
-        for level in (min_level + 1)..=key.level {
-            let parents=written[idx(level - 1)].iter().map(|coordinate|coordinate.map(|value|value/2)).collect::<std::collections::HashSet<_>>();
+        for level in 1..=key.level {
+            let parents=written[level as usize - 1].iter().map(|coordinate|coordinate.map(|value|value/2)).collect::<std::collections::HashSet<_>>();
             for coordinate in parents {
-                if children(coordinate,level,key.extent).all(|child|written[idx(level - 1)].contains(&child)) {written[idx(level)].entries.insert(coordinate);}
+                if children(coordinate,level,key.extent).all(|child|written[level as usize - 1].contains(&child)) {written[level as usize].entries.insert(coordinate);}
             }
         }
         let mut covered=PageSet::new(key.level);
         for coordinate in coordinates(area,key.level) {
-            if (key.level..=max_level).any(|level|written[idx(level)].contains(&coordinate.map(|value|value>>(level-key.level) as u32))) {
+            if (key.level..=max_level).any(|level|written[level as usize].contains(&coordinate.map(|value|value>>(level-key.level) as u32))) {
                 covered.entries.insert(coordinate);
             }
         }
@@ -2067,7 +2065,7 @@ impl RegionRecords {
 
 }
 impl Cache {
-    pub(super) fn required_input_level(&self)->u32 {if self.evaluation==Evaluation::Native || self.plan.level < 0 {0}else {self.plan.level as u32}}
+    pub(super) fn required_input_level(&self)->u32 {if self.evaluation==Evaluation::Native {0}else {self.plan.level as u32}}
     pub(crate) fn waiting_for_name(&self,r:&WgpuRasterizer)->bool {
         self.waiting_cells(r) || self.overview.as_ref().is_some_and(|overview|overview.waiting_for_name(r))
     }
@@ -2655,7 +2653,7 @@ impl Cache {
         })
     }
     pub(super) fn absorptions(&self,finer:&Cache,changed:PixelRect)->Vec<PixelRect> {
-        if finer.plan.level<0 || finer.plan.level>=self.plan.level || changed.is_empty() {return Vec::new();}
+        if finer.plan.level>=self.plan.level || changed.is_empty() {return Vec::new();}
         let side=display_mips::doc_align(self.plan.level);
         let align=|area:PixelRect|PixelRect::new(area.min_x()/side*side,area.min_y()/side*side,
             area.max_x().div_ceil(side)*side,area.max_y().div_ceil(side)*side).intersect(self.plan.bounds);
@@ -5003,7 +5001,7 @@ impl Store {
         self.pages.iter().filter(|(_,page)|page.coverage.written.is_empty() || page.coverage.valid_written().next().is_some())
             .map(|(key,page)|RetainedPage {key:key.clone(),texture:page.image.texture.clone(),
                 written:PageSet {level:page.coverage.written.level,entries:page.coverage.valid_written().copied().collect()},current:PageSet {level:page.coverage.written.level,entries:page.coverage.valid_written().copied().filter(|coordinate|
-                    page.matches(self.expected.as_deref(),bounds(*coordinate,page.coverage.written.level,key.extent),key.level.max(0) as u32)).collect()},exact:page.coverage.exact.clone()}).collect()
+                    page.matches(self.expected.as_deref(),bounds(*coordinate,page.coverage.written.level,key.extent),key.level as u32)).collect()},exact:page.coverage.exact.clone()}).collect()
     }
 }
 

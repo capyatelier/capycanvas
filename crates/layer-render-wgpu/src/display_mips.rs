@@ -9,18 +9,18 @@ pub(crate) use window::{Window, WindowPipelines};
 pub(super) const MAX_LEVEL: u32 = PAGE_SIZE.ilog2();
 const MIP_COUNT: u32 = MAX_LEVEL + 1;
 pub(super) const MAX_SIDE: u32 = 512;
-pub(super) const MAX_VIEW_LEVEL: i32 = 4;
+pub(super) const MAX_VIEW_LEVEL: u32 = 4;
 pub(super) const MAX_OVERVIEW_SIDE: u32 = 4096;
 pub(super) const MAX_OVERVIEW_TEXELS: u64 = 1 << 22;
 pub(super) const OVERVIEW_SHARE_OF_DISPLAY: u64 = 4;
 
 pub(crate) fn doc_per_texel(level: i32) -> f32 { 2f32.powi(level) }
 pub(crate) fn texels_per_doc(level: i32) -> f64 { 2f64.powi(-level) }
-pub(crate) fn doc_align(level: i32) -> u32 { if level >= 0 { 1u32 << level } else { 1 } }
-pub(crate) fn cell_span(level: i32) -> u32 { if level >= 0 { PAGE_SIZE << level } else { PAGE_SIZE >> (-level) } }
-pub(crate) fn doc_to_texel_floor(value: u32, level: i32) -> u32 { if level >= 0 { value >> level } else { value << (-level) } }
-pub(crate) fn doc_to_texel_ceil(value: u32, level: i32) -> u32 { if level >= 0 { value.div_ceil(1u32 << level) } else { value << (-level) } }
-pub(crate) fn doc_to_texel_i64(value: i64, level: i32) -> i64 { if level >= 0 { value.div_euclid(1i64 << level) } else { value << (-level) } }
+pub(crate) fn doc_align(level: i32) -> u32 { 1 << level }
+pub(crate) fn cell_span(level: i32) -> u32 { PAGE_SIZE << level }
+pub(crate) fn doc_to_texel_floor(value: u32, level: i32) -> u32 { value >> level }
+pub(crate) fn doc_to_texel_ceil(value: u32, level: i32) -> u32 { value.div_ceil(1 << level) }
+pub(crate) fn doc_to_texel_i64(value: i64, level: i32) -> i64 { value.div_euclid(1 << level) }
 pub(crate) fn texel_size(size: [u32; 2], level: i32) -> [u32; 2] { size.map(|v| doc_to_texel_ceil(v, level)) }
 pub(crate) fn texel_rect(local: PixelRect, level: i32) -> [u32; 4] {
     if local.is_empty() { return [0; 4]; }
@@ -32,9 +32,8 @@ pub(crate) fn texel_rect(local: PixelRect, level: i32) -> [u32; 4] {
 }
 pub(crate) fn texel_to_doc(rect: PixelRect, origin: [u32; 2], level: i32, clip: PixelRect) -> PixelRect {
     if rect.is_empty() { return PixelRect::EMPTY; }
-    let lo = |v: u32, o: u32| if level >= 0 { o + (v << level) } else { o + (v >> (-level)) };
-    let hi = |v: u32, o: u32| if level >= 0 { o + (v << level) } else { o + v.div_ceil(1u32 << (-level)) };
-    PixelRect::new(lo(rect.min_x(), origin[0]), lo(rect.min_y(), origin[1]), hi(rect.max_x(), origin[0]), hi(rect.max_y(), origin[1])).intersect(clip)
+    let [x, y] = origin;
+    PixelRect::new(x + (rect.min_x() << level), y + (rect.min_y() << level), x + (rect.max_x() << level), y + (rect.max_y() << level)).intersect(clip)
 }
 
 pub(crate) fn pixel_edge(magnification: f32) -> f32 {
@@ -52,13 +51,9 @@ pub(super) fn view_scale(transform: [f32; 6]) -> Option<f64> {
 /// Choose a texel footprint no wider than a surface pixel in any direction.
 /// The singular value also handles rotated, reflected and nonuniform views.
 pub(super) fn view_level(transform: [f32; 6], max: u32) -> Option<u32> {
-    view_level_signed(transform, 0, max as i32).map(|level| level as u32)
-}
-
-pub(super) fn view_level_signed(transform: [f32; 6], min: i32, max: i32) -> Option<i32> {
     let scale = view_scale(transform)?;
     let unit = 1. + 4. * f64::from(f32::EPSILON);
-    Some((min..=max).rev().find(|&level| scale * f64::from(doc_per_texel(level)) <= unit).unwrap_or(min))
+    Some((0..=max).rev().find(|&level| scale * f64::from(doc_per_texel(level as i32)) <= unit).unwrap_or(0))
 }
 
 pub(super) fn view_bounds(view: layer_render::ViewState, extent: [u32; 2], padding: u32) -> Result<PixelRect, GpuRasterError> {

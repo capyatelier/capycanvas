@@ -55,14 +55,7 @@ fn mesh_source(owner:vec2<f32>)->vec2<f32> {
 @fragment fn background_color_kept(@builtin(position) position:vec4<f32>)->@location(0) vec4<f32> {
     return resample_color(vec2<u32>(position.xy),true,true,vec2(UNCOVERED),vec2(0.),vec2(0.));
 }
-fn affine_tap(position:vec2<f32>)->vec4<f32> {
-    var q=position;
-    let clamp_mask=u32(resample.encoding.w);
-    if (clamp_mask&1u)!=0u {q.x=max(q.x,.5);}
-    if (clamp_mask&2u)!=0u {q.y=max(q.y,.5);}
-    if (clamp_mask&4u)!=0u {q.x=min(q.x,resample.source_extent.x-.5);}
-    if (clamp_mask&8u)!=0u {q.y=min(q.y,resample.source_extent.y-.5);}
-    if resample.pixel_edge>1. {q=square_pixels(q-.5,resample.pixel_edge)+.5;}
+fn affine_tap(q:vec2<f32>)->vec4<f32> {
     return border_sample(moved,linear_sampler,resample.source_extent.xy,resample.options.w,q);
 }
 @compute @workgroup_size(8,8)

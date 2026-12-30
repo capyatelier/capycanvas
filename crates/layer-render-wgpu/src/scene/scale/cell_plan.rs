@@ -51,11 +51,11 @@ impl Footprint {
                 Expression::Combine { front, back, .. } => pending.extend([(back.as_ref(), region.clone(), native), (front, region, native)]),
                 Expression::Effect { input, chain, masks, .. } => {
                     let captured = chain_resolution(scene, chain, level, detail) == Resolution::Native;
-                    let grid = if captured { 0 } else { level.max(0) as u32 };
+                    let grid = if captured { 0 } else { level as u32 };
                     let output: Vec<DocRect> = if captured { region.iter().map(|area| area.aligned(display_mips::doc_align(level))).collect() } else { region };
                     let spatial: Vec<_> = chain.iter().map(|(handle, ..)| scene.effect(*handle).unwrap()).filter(|effect| !effect.program.passes.is_empty()).collect();
                     let reads = if spatial.is_empty() { output.clone() } else {
-                        let support = input.support(scene, extent, level.max(0) as u32);
+                        let support = input.support(scene, extent, level as u32);
                         output.iter().map(|area| spatial.iter().fold(*area, |area, effect| crate::effects::document_pass_regions(*effect, area, crate::effects::input_support(*effect, support, crate::pixel_rect::PixelRect::full(extent).into(), grid), grid)[0])).collect()
                     };
                     pending.extend(masks.iter().flatten().rev().map(|mask| (mask.as_ref(), output.clone(), native || captured)));

@@ -184,36 +184,3 @@ fn queued_tile_mips_match_float64_area_reference_through_partial_edges_and_updat
         }
     }
 }
-
-#[test]
-fn signed_view_levels_and_fine_windows_scale_past_one_hundred_percent() {
-    let at = |zoom: f32| [zoom, 0., 0., zoom, 0., 0.];
-    for (zoom, expected) in [
-        (0.5, 1),
-        (1.0, 0),
-        (1.5, -1),
-        (2.0, -1),
-        (2.5, -2),
-        (4.0, -2),
-        (8.0, -3),
-        (16.0, -4),
-        (32.0, -5),
-        (128.0, -7),
-        (256.0, -7),
-    ] {
-        assert_eq!(view_level_signed(at(zoom), -7, 4), Some(expected), "zoom {zoom}");
-    }
-    assert_eq!(view_level_signed(at(4.0), 0, 4), Some(0));
-
-    let extent = [4000, 3000];
-    for level in -7..=0 {
-        let span = cell_span(level);
-        let bounds = PixelRect::new(1024, 512, 1024 + span, 512 + span);
-        let plan = Plan::window(extent, level, bounds);
-        assert_eq!(plan.size, [PAGE_SIZE; 2], "level {level} cell size");
-        let texels = texel_rect(bounds.window_local(bounds), level);
-        assert_eq!(texels, [0, 0, PAGE_SIZE, PAGE_SIZE], "level {level} texel rect");
-        let doc = texel_to_doc(PixelRect::new(0, 0, PAGE_SIZE, PAGE_SIZE), [bounds.min_x(), bounds.min_y()], level, bounds);
-        assert_eq!(doc, bounds, "level {level} doc round-trip");
-    }
-}

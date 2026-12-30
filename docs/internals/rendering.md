@@ -551,10 +551,9 @@ paths are derived within the frame's 6 ms
 (`crossing_a_level_shows_the_previous_one_resampled_and_refines_a_few_pages_a_frame`).
 Past 100% the view enlarges canvas pixels, with or without vector layers, so the
 canvas always shows the pixels an export holds
-(`a_zoomed_view_is_composed_alike_with_text_shown_or_hidden`). Only visible
-64×64-tile chunks of each path are derived, so a close view of a large canvas
-keeps its memory bounded
-(`a_close_zoom_bounds_memory_to_the_visible_area_of_a_large_canvas`).
+(`a_zoomed_view_is_composed_alike_with_text_shown_or_hidden`), and composes only
+the pages around the visible part
+(`a_close_zoom_composes_only_the_visible_area_of_a_large_canvas`).
 
 A bake that draws vector layers, such as Merge Down onto paint or Rasterize
 Layer, waits in `raster_dependencies_ready` until every path of those layers has

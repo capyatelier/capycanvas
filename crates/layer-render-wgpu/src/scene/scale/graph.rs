@@ -391,7 +391,7 @@ impl Graph {
                 let node = if Expression::is_clear(&node) { node } else { Arc::new(Expression::Combine { front: node, back: Expression::color([0.; 4]), blend: 0, flags: 0 }) };
                 Expression::intern(&node, &mut self.interned)
             };
-            let upper = compose_with(FramePacket { scene: packet.scene.with_scope(&split.0), ..packet }, Some(sources), Some(&self.effects), plan.level.max(0) as u32, r.device.working_space(), None, None, false)?;
+            let upper = compose_with(FramePacket { scene: packet.scene.with_scope(&split.0), ..packet }, Some(sources), Some(&self.effects), plan.level as u32, r.device.working_space(), None, None, false)?;
             let root_above = wrap(upper.clone());
             let above = if has_above {
                 let owner_above = Arc::new(Expression::Vector { owner: *owner, offset: packet.scene.occurrence_offset64(*owner).map(f64::to_bits), items: VectorItems::Above(items.clone()) });
@@ -399,7 +399,7 @@ impl Graph {
             } else {
                 root_above.clone()
             };
-            let below = wrap(compose_with(FramePacket { scene: packet.scene.with_scope(&split.1), ..packet }, Some(sources), Some(&self.effects), plan.level.max(0) as u32, r.device.working_space(), None, Some(moving), false)?);
+            let below = wrap(compose_with(FramePacket { scene: packet.scene.with_scope(&split.1), ..packet }, Some(sources), Some(&self.effects), plan.level as u32, r.device.working_space(), None, Some(moving), false)?);
             Ok([above, below, root_above])
         };
         let motion = sources.motion_split.as_ref().zip(sources.moving.as_ref()).map(|(split, moving)| halves(split, moving)).transpose()?;
@@ -408,12 +408,12 @@ impl Graph {
         self.active = active;
         let (root, parts) = match motion {
             Some([_, below, root_above]) => (Expression::combine(root_above, below, layer_core::LayerBlend::Normal, 0), None),
-            None => split_root(packet, Some(sources), Some(&self.effects), plan.level.max(0) as u32, r.device.working_space(), Some(&mut self.objects), sources.moving.as_ref(), self.active)?,
+            None => split_root(packet, Some(sources), Some(&self.effects), plan.level as u32, r.device.working_space(), Some(&mut self.objects), sources.moving.as_ref(), self.active)?,
         };
         let root = Expression::intern(&root, &mut self.interned);
         let parts = parts.map(|parts| Parts { nodes: parts.nodes.map(|node| Expression::intern(&node, &mut self.interned)), ..parts });
         let content = if self.root.as_ref() == Some(&root) { self.content.clone() } else {
-            let whole = if parts.is_some() { compose(packet, Some(sources), Some(&self.effects), plan.level.max(0) as u32, r.device.working_space(), Some(&mut self.objects), sources.moving.as_ref())? } else { root.clone() };
+            let whole = if parts.is_some() { compose(packet, Some(sources), Some(&self.effects), plan.level as u32, r.device.working_space(), Some(&mut self.objects), sources.moving.as_ref())? } else { root.clone() };
             Some(Expression::intern(&Expression::content(&whole), &mut self.interned))
         };
         let mut all = HashSet::new();
