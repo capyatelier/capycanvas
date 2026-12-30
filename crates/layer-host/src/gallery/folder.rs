@@ -2,7 +2,7 @@ use super::thumb_cache::{MemoryThumbStore, ThumbCacheWrite, ThumbnailCache};
 use super::{
     BeforePublishFn, CachedThumbnail, GalleryBackend, GalleryBackendError, GalleryDecodedThumb, GalleryFuture,
     GalleryListing, GalleryListingEntry, GallerySaveResult, GalleryStageTarget, GalleryStore,
-    ImageThumbSource, LocalFiles, OpenedGalleryFile, Over, PackageWriter, SaveStore, StagedGalleryFile, StagedStoreWrite, StoreEntry, StoreFolder, StoreRead, StoreWriteMeta,
+    ImageThumbSource, Listing, LocalFiles, OpenedGalleryFile, Over, PackageWriter, SaveStore, StagedGalleryFile, StagedStoreWrite, StoreEntry, StoreFolder, StoreRead, StoreWriteMeta,
     ThumbImage, ThumbMeta, ThumbRead, ThumbnailRead, WriteFn, capy_stem, cloud_state_allows_read, join_rel, premultiply_rgba, split_rel,
 };
 use layer_core::{PortableId, ProjectLimits};
@@ -159,6 +159,8 @@ async fn commit_staged_unique<S: SaveStore + ?Sized>(
     Err(GalleryBackendError::AlreadyExists("Could not choose a unique file name".into()))
 }
 
+type ReadFolder = fn(Result<Listing<StoreEntry>, GalleryBackendError>) -> Result<Option<Vec<StoreEntry>>, GalleryBackendError>;
+
 pub struct FolderGallery<S: GalleryStore> {
     store: S,
     thumbs: ThumbnailCache,
@@ -200,7 +202,7 @@ impl<S: GalleryStore> FolderGallery<S> {
     }
 
     async fn remove_emptied_trash(&self, folder: &FolderId) -> bool {
-        let Ok(children) = self.store.list(folder, GALLERY_TRASH_DIR).await else { return false };
+        let Ok(children) = self.store.list(folder, GALLERY_TRASH_DIR).await.and_then(Listing::whole) else { return false };
         children.iter().all(|child| child.name == GALLERY_TRASH_META_FILE)
             && self.store.remove(folder, GALLERY_TRASH_DIR, true).await.is_ok()
     }
@@ -243,13 +245,20 @@ impl<S: GalleryStore> FolderGallery<S> {
     }
 
     async fn existing_stacks(&self, folder: &FolderId, parent: &str) -> Vec<String> {
-        self.store.list(folder, parent).await.unwrap_or_default().into_iter()
+        self.store.list(folder, parent).await.map(Listing::so_far).unwrap_or_default().into_iter()
             .filter(|e| e.is_dir && is_listed_folder(&e.name))
             .map(|e| e.name)
             .collect()
     }
 
-    async fn walk_folders(&self, folder: &FolderId, top: &str, children: &[StoreEntry], limit: usize) -> Vec<(String, Vec<StoreEntry>)> {
+    async fn walk_folders(
+        &self,
+        folder: &FolderId,
+        top: &str,
+        children: &[StoreEntry],
+        limit: usize,
+        read: ReadFolder,
+    ) -> Result<Vec<(String, Vec<StoreEntry>)>, GalleryBackendError> {
         let depth_of = |path: &str| if path.is_empty() { 0 } else { path.split('/').count() };
         let mut queue: std::collections::VecDeque<String> = children
             .iter()
@@ -261,20 +270,20 @@ impl<S: GalleryStore> FolderGallery<S> {
             if walked.len() >= limit {
                 break;
             }
-            let Ok(entries) = self.store.list(folder, &path).await else { continue };
+            let Some(entries) = read(self.store.list(folder, &path).await)? else { continue };
             if depth_of(&path) < MAX_FOLDER_DEPTH {
                 queue.extend(entries.iter().filter(|e| e.is_dir && is_listed_folder(&e.name)).map(|e| join_rel(&path, &e.name)));
             }
             walked.push((path, entries));
         }
-        walked
+        Ok(walked)
     }
 
     async fn directory_tree(&self, folder: &FolderId, stamp: &mut u64) -> Result<Vec<(String, Vec<StoreEntry>)>, GalleryBackendError> {
-        let root = self.store.list(folder, "").await?;
-        let mut tree = self.walk_folders(folder, "", &root, MAX_LISTED_FOLDERS).await;
+        let root = self.store.list(folder, "").await?.so_far();
+        let mut tree = self.walk_folders(folder, "", &root, MAX_LISTED_FOLDERS, |listing| Ok(listing.ok().map(Listing::so_far))).await?;
         if root.iter().any(|e| e.is_dir && e.name == GALLERY_TRASH_DIR) {
-            tree.push((GALLERY_TRASH_DIR.to_owned(), self.store.list(folder, GALLERY_TRASH_DIR).await.unwrap_or_default()));
+            tree.push((GALLERY_TRASH_DIR.to_owned(), self.store.list(folder, GALLERY_TRASH_DIR).await.map(Listing::so_far).unwrap_or_default()));
         }
         tree.insert(0, (String::new(), root));
         for (path, children) in &tree {
@@ -284,32 +293,50 @@ impl<S: GalleryStore> FolderGallery<S> {
     }
 
     async fn private_trash_entries(&self, folder: &FolderId, stamp: &mut u64) -> Vec<StoreEntry> {
-        let children = self.store.list(folder, GALLERY_TRASH_DIR).await.unwrap_or_default();
+        let children = self.store.list(folder, GALLERY_TRASH_DIR).await.map(Listing::so_far).unwrap_or_default();
         *stamp ^= directory_fingerprint(folder, GALLERY_TRASH_DIR, &children);
         children
     }
 
-    async fn moved_subtree(&self, folder: &FolderId, from: &str, to: &str) -> Vec<(GalleryRef, GalleryRef)> {
+    pub(super) async fn delete_empty_folder(&self, folder: &FolderId, name: &str) -> Result<(), GalleryBackendError> {
+        self.ensure_writable(folder).await?;
+        let validated = validate_stack_path(name).map_err(map_name_error)?;
+        match self.store.list(folder, &validated).await.and_then(Listing::whole) {
+            Ok(children) if children.is_empty() => {}
+            Ok(_) => return Err(GalleryBackendError::Invalid(format!("{validated} still has files in it"))),
+            Err(GalleryBackendError::NotFound(_)) => return Ok(()),
+            Err(err) => return Err(err),
+        }
+        match self.store.remove(folder, &validated, false).await {
+            Err(GalleryBackendError::NotFound(_)) => Ok(()),
+            other => other,
+        }
+    }
+
+    async fn move_subtree(&self, folder: &FolderId, from: &str, to: &str) -> Result<Vec<(GalleryRef, GalleryRef)>, GalleryBackendError> {
+        let drawings = self.subtree_drawings(folder, from).await?;
+        if from != to { self.store.rename_no_replace(folder, from, to).await?; }
         let mut moved = Vec::new();
-        for rel in self.subtree_drawings(folder, to).await {
-            let old_rel = format!("{from}{}", &rel[to.len()..]);
-            if let (Ok(old_id), Ok(new_id)) = (GalleryEntryId::new(old_rel), GalleryEntryId::new(rel)) {
+        for rel in drawings {
+            let new_rel = format!("{to}{}", &rel[from.len()..]);
+            if let (Ok(old_id), Ok(new_id)) = (GalleryEntryId::new(rel), GalleryEntryId::new(new_rel)) {
                 let (old_ref, new_ref) = (GalleryRef { folder: folder.clone(), entry: old_id }, GalleryRef { folder: folder.clone(), entry: new_id });
                 self.thumbs.carry(&old_ref, &new_ref, false).await;
                 moved.push((old_ref, new_ref));
             }
         }
-        moved
+        Ok(moved)
     }
 
-    async fn subtree_drawings(&self, folder: &FolderId, path: &str) -> Vec<String> {
-        let top = self.store.list(folder, path).await.unwrap_or_default();
-        std::iter::once((path.to_owned(), top.clone()))
-            .chain(self.walk_folders(folder, path, &top, usize::MAX).await)
+    async fn subtree_drawings(&self, folder: &FolderId, path: &str) -> Result<Vec<String>, GalleryBackendError> {
+        let top = self.store.list(folder, path).await?.whole()?;
+        let below = self.walk_folders(folder, path, &top, usize::MAX, |listing| listing?.whole().map(Some)).await?;
+        Ok(std::iter::once((path.to_owned(), top))
+            .chain(below)
             .flat_map(|(dir, entries)| {
                 entries.into_iter().filter(|e| !e.is_dir && capy_stem(&e.name).is_some()).map(move |e| join_rel(&dir, &e.name))
             })
-            .collect()
+            .collect())
     }
 
     async fn commit_unique<T, F, Fut>(
@@ -596,7 +623,7 @@ impl<S: GalleryStore> FolderGallery<S> {
     async fn retire_home_folder_trash(&self) {
         for home in self.store.folders() {
             let Some(trash) = self.store.trash_folder(&home.id) else { continue };
-            let Ok(children) = self.store.list(&home.id, GALLERY_TRASH_DIR).await else { continue };
+            let Ok(children) = self.store.list(&home.id, GALLERY_TRASH_DIR).await.and_then(Listing::whole) else { continue };
             if children.is_empty() { continue; }
             let Some(index) = self.load_trash_index(&trash).await else { continue };
             let earlier = self.load_trash_index(&home.id).await.unwrap_or_default();
@@ -921,13 +948,10 @@ impl<S: GalleryStore> GalleryBackend for FolderGallery<S> {
                 if self.ensure_writable(&folder.id).await.is_err() { continue; }
                 let stacks = self.existing_stacks(&folder.id, parent).await;
                 if !stacks.iter().any(|s| s == stack_leaf(&old_path)) { continue; }
-                if old_path != new_path {
-                    if !self.store.case_insensitive() && stacks.iter().any(|s| s == &validated) {
-                        return Err(GalleryBackendError::AlreadyExists(validated));
-                    }
-                    self.store.rename_no_replace(&folder.id, &old_path, &new_path).await?;
+                if old_path != new_path && !self.store.case_insensitive() && stacks.iter().any(|s| s == &validated) {
+                    return Err(GalleryBackendError::AlreadyExists(validated));
                 }
-                renamed.extend(self.moved_subtree(&folder.id, &old_path, &new_path).await);
+                renamed.extend(self.move_subtree(&folder.id, &old_path, &new_path).await?);
             }
             Ok(renamed)
         })
@@ -980,7 +1004,8 @@ impl<S: GalleryStore> GalleryBackend for FolderGallery<S> {
             let path = validate_stack_path(path).map_err(map_name_error)?;
             self.ensure_writable(folder).await?;
             let parent = stack_parent(&path).unwrap_or("").to_owned();
-            let children = self.store.list(folder, &path).await?;
+            self.subtree_drawings(folder, &path).await?;
+            let children = self.store.list(folder, &path).await?.whole()?;
             let drawings: Vec<GalleryRef> = children
                 .iter()
                 .filter(|e| !e.is_dir && capy_stem(&e.name).is_some())
@@ -993,8 +1018,7 @@ impl<S: GalleryStore> GalleryBackend for FolderGallery<S> {
                 let refs: Vec<&str> = taken.iter().map(String::as_str).collect();
                 let from = join_rel(&path, &child.name);
                 let to = stack_join(Some(&parent), &unique_name(&child.name, &refs));
-                self.store.rename_no_replace(folder, &from, &to).await?;
-                moved.extend(self.moved_subtree(folder, &from, &to).await);
+                moved.extend(self.move_subtree(folder, &from, &to).await?);
             }
             let _ = self.store.remove(folder, &path, false).await;
             Ok(moved)
@@ -1098,7 +1122,7 @@ impl<S: GalleryStore> GalleryBackend for FolderGallery<S> {
         Box::pin(async move {
             for folder in self.store.folders().into_iter().chain(self.private_trash_folders()) {
                 if self.ensure_writable(&folder.id).await.is_err() { continue; }
-                let children = match self.store.list(&folder.id, GALLERY_TRASH_DIR).await {
+                let children = match self.store.list(&folder.id, GALLERY_TRASH_DIR).await.and_then(Listing::settled) {
                     Ok(list) => list,
                     Err(GalleryBackendError::NotFound(_)) => continue,
                     Err(err) => return Err(err),
@@ -1142,20 +1166,20 @@ impl<S: GalleryStore> GalleryBackend for FolderGallery<S> {
         })
     }
 
-    fn delete_empty_folder<'a>(&'a self, folder: &'a FolderId, name: &'a str) -> GalleryFuture<'a, Result<(), GalleryBackendError>> {
+    fn delete_folders<'a>(&'a self, dirs: &'a [(FolderId, String)], drawings: &'a [GalleryRef], now_ms: u64) -> GalleryFuture<'a, Result<Vec<(GalleryRef, GalleryRef)>, GalleryBackendError>> {
         Box::pin(async move {
-            self.ensure_writable(folder).await?;
-            let validated = validate_stack_path(name).map_err(map_name_error)?;
-            match self.store.list(folder, &validated).await {
-                Ok(children) if children.is_empty() => {}
-                Ok(_) => return Err(GalleryBackendError::Invalid(format!("{validated} still has files in it"))),
-                Err(GalleryBackendError::NotFound(_)) => return Ok(()),
-                Err(err) => return Err(err),
+            for (folder, path) in dirs {
+                match self.subtree_drawings(folder, path).await {
+                    Ok(_) | Err(GalleryBackendError::NotFound(_)) => {}
+                    Err(err) => return Err(err),
+                }
             }
-            match self.store.remove(folder, &validated, false).await {
-                Err(GalleryBackendError::NotFound(_)) => Ok(()),
-                other => other,
+            let moved = if drawings.is_empty() { Vec::new() } else { self.move_to_trash(drawings, now_ms).await? };
+            for (folder, path) in dirs {
+                let removed = self.delete_empty_folder(folder, path).await;
+                if drawings.is_empty() { removed?; }
             }
+            Ok(moved)
         })
     }
 

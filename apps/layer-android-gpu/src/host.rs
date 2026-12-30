@@ -8,7 +8,7 @@ use layer_host::StorageRoots;
 use layer_host::packaged_files::{MAX_MANIFEST_BYTES, PACKAGED_MANIFEST_NAME, PackagedFileError, PackagedFiles, PackagedSource, validate_name};
 use layer_host::gallery::{
     AndroidGalleryBackend, AndroidGalleryBridge, AndroidRawEntry, AndroidWriteReply,
-    GalleryBackendError, android_shared_folder_name,
+    GalleryBackendError, Listing, android_shared_folder_name,
 };
 use layer_ui::PenDeviceInfo;
 use layer_ui::gallery::GalleryFolderKind;
@@ -74,7 +74,7 @@ impl AndroidGalleryBridge for JniAndroidGalleryBridge {
         &self,
         folder_name: &str,
         tree_uri: Option<&str>,
-    ) -> Result<Vec<AndroidRawEntry>, GalleryBackendError> {
+    ) -> Result<Listing<AndroidRawEntry>, GalleryBackendError> {
         let rows = ctk_android::gallery_list(folder_name, tree_uri)
             .map_err(GalleryBackendError::Unreachable)?;
         if let Some(first) = rows.first()
@@ -82,7 +82,8 @@ impl AndroidGalleryBridge for JniAndroidGalleryBridge {
         {
             return Err(parse_bridge_error(first, folder_name));
         }
-        let mut out = Vec::with_capacity(rows.len());
+        let answer = rows.last().cloned();
+        let mut entries = Vec::with_capacity(rows.len());
         for row in rows {
             let mut parts = row.splitn(5, '\t');
             let Some(kind) = parts.next() else { continue };
@@ -90,7 +91,7 @@ impl AndroidGalleryBridge for JniAndroidGalleryBridge {
             let size = parts.next().and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
             let modified_ms = parts.next().and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
             let uri = parts.next().unwrap_or_default().to_owned();
-            out.push(AndroidRawEntry {
+            entries.push(AndroidRawEntry {
                 rel_path: rel_path.to_owned(),
                 directory: kind == "D",
                 size,
@@ -98,7 +99,11 @@ impl AndroidGalleryBridge for JniAndroidGalleryBridge {
                 uri,
             });
         }
-        Ok(out)
+        Ok(match answer.as_deref() {
+            Some("UNFINISHED") => Listing::unfinished(entries),
+            Some("REMARK") => Listing::remarked(entries),
+            _ => entries.into(),
+        })
     }
 
     fn open_read(&self, uri: &str) -> Result<std::fs::File, GalleryBackendError> {

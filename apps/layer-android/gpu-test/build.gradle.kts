@@ -13,7 +13,8 @@ android {
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         testInstrumentationRunnerArguments["capyPackage"] = providers.gradleProperty("capyApplicationId").getOrElse("art.capycanvas.gpu")
     }
-    sourceSets["main"].assets.srcDirs("../../../crates/layer-workspace/tests/compat/1.0.15", "../../../crates/layer-workspace/tests/fixtures")
+    sourceSets["main"].assets.srcDirs("../../../crates/layer-workspace/tests/compat/1.0.15", "../../../crates/layer-workspace/tests/fixtures",
+        "../../../crates/layer-core/tests/compat/1.1.0")
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17
         targetCompatibility = JavaVersion.VERSION_17

@@ -840,9 +840,9 @@ object CtkShell {
     fun releaseFolderPermission(uriString: String) {
         val activity = activity ?: return
         background("ctk-folder-release") {
-            runCatching {
-                activity.contentResolver.releasePersistableUriPermission(Uri.parse(uriString), URI_GRANTS)
-            }
+            val uri = Uri.parse(uriString)
+            runCatching { activity.contentResolver.releasePersistableUriPermission(uri, URI_GRANTS) }
+            CtkGalleryStorage.stopLoadingWatch(uri)
         }
     }
 

@@ -72,6 +72,7 @@ struct MemoryStore {
     cloud_probe: Option<MemCloudProbe>,
     before_commit: Mutex<Option<BeforeCommitHook>>,
     tamper_next_write: Mutex<Option<Vec<u8>>>,
+    unreachable_dir: Mutex<Option<&'static str>>,
     reads: AtomicUsize,
 }
 
@@ -89,7 +90,7 @@ impl MemoryStore {
             });
             data.insert(FolderId::fallback(), MemFolderData::default());
         }
-        Self { folders, case_insensitive, data: Mutex::new(data), cloud_probe: None, before_commit: Mutex::new(None), tamper_next_write: Mutex::new(None), reads: AtomicUsize::new(0) }
+        Self { folders, case_insensitive, data: Mutex::new(data), cloud_probe: None, before_commit: Mutex::new(None), tamper_next_write: Mutex::new(None), unreachable_dir: Mutex::new(None), reads: AtomicUsize::new(0) }
     }
 
     fn with_cloud_probe(mut self, probe: MemCloudProbe) -> Self { self.cloud_probe = Some(probe); self }
@@ -140,7 +141,7 @@ pub(super) fn check_over(over: Over<'_>, existing: Option<&[u8]>, rel: &str) -> 
 
 impl SaveStore for MemoryStore {
     fn existing_stems<'a>(&'a self, folder: &'a FolderId, rel_dir: &'a str) -> GalleryFuture<'a, Result<Vec<String>, GalleryBackendError>> {
-        Box::pin(async move { Ok(stems_from_entries(self.list(folder, rel_dir).await?)) })
+        Box::pin(async move { Ok(stems_from_entries(self.list(folder, rel_dir).await?.so_far())) })
     }
 
     fn commit_staged<'a>(&'a self, folder: &'a FolderId, rel: &'a str, over: Over<'a>, staged: &'a mut StagedStoreWrite) -> GalleryFuture<'a, Result<StoreWriteMeta, GalleryBackendError>> {
@@ -187,14 +188,15 @@ impl GalleryStore for MemoryStore {
         ready(self.data.lock().unwrap().get(folder).map_or(GalleryAccessState::Unreachable, |f| f.access.clone().unwrap_or(GalleryAccessState::Ready)))
     }
 
-    fn list<'a>(&'a self, folder: &'a FolderId, rel_dir: &'a str) -> GalleryFuture<'a, Result<Vec<StoreEntry>, GalleryBackendError>> {
+    fn list<'a>(&'a self, folder: &'a FolderId, rel_dir: &'a str) -> GalleryFuture<'a, Result<Listing<StoreEntry>, GalleryBackendError>> {
+        if *self.unreachable_dir.lock().unwrap() == Some(rel_dir) { return ready(Err(GalleryBackendError::Unreachable("offline".into()))); }
         let guard = self.data.lock().unwrap();
         let Some(fd) = guard.get(folder) else { return ready(Err(GalleryBackendError::Unreachable("missing".into()))) };
         let mut flat: Vec<(&str, bool, u64, u64)> = fd.dirs.iter().map(|d| (d.as_str(), true, 0, 0)).collect();
         flat.extend(fd.files.iter().map(|(p, f)| (p.as_str(), false, f.modified_ms, f.bytes.len() as u64)));
         let mut entries = flat_entries_in_dir(&flat, rel_dir);
         for e in entries.iter_mut().filter(|e| !e.is_dir) { e.cloud = self.cloud_of(folder, &join_rel(rel_dir, &e.name)); }
-        ready(Ok(entries))
+        ready(Ok(entries.into()))
     }
 
     fn open_read<'a>(&'a self, folder: &'a FolderId, rel: &'a str) -> GalleryFuture<'a, Result<StoreRead, GalleryBackendError>> {
@@ -1042,11 +1044,11 @@ fn persistent_thumb_store_survives_reload_enforces_lru_and_batches_recency_touch
         fn probe_access<'a>(&'a self, _: &'a FolderId) -> GalleryFuture<'a, GalleryAccessState> {
             ready(GalleryAccessState::Ready)
         }
-        fn list<'a>(&'a self, _: &'a FolderId, rel_dir: &'a str) -> GalleryFuture<'a, Result<Vec<StoreEntry>, GalleryBackendError>> {
+        fn list<'a>(&'a self, _: &'a FolderId, rel_dir: &'a str) -> GalleryFuture<'a, Result<Listing<StoreEntry>, GalleryBackendError>> {
             if !rel_dir.is_empty() {
-                return ready(Ok(Vec::new()));
+                return ready(Ok(Vec::new().into()));
             }
-            let entries = self.files.lock().unwrap().iter().map(|(name, file)| StoreEntry {
+            let entries: Vec<_> = self.files.lock().unwrap().iter().map(|(name, file)| StoreEntry {
                 name: name.clone(),
                 is_dir: false,
                 modified_ms: file.modified_ms,
@@ -1055,7 +1057,7 @@ fn persistent_thumb_store_survives_reload_enforces_lru_and_batches_recency_touch
                 local_path: None,
                 dir_stamp_ns: 0,
             }).collect();
-            ready(Ok(entries))
+            ready(Ok(entries.into()))
         }
         fn open_read<'a>(&'a self, _: &'a FolderId, rel_path: &'a str) -> GalleryFuture<'a, Result<StoreRead, GalleryBackendError>> {
             self.reads.fetch_add(1, Ordering::Relaxed);
@@ -2221,6 +2223,33 @@ fn recently_deleted_shows_only_through_its_sidebar_entry_and_the_old_home_folder
 }
 
 #[test]
+fn a_folder_inside_that_gives_no_list_stops_delete_ungroup_and_rename_before_anything_moves() {
+    type Change = fn(&FolderGallery<MemoryStore>) -> Result<Vec<(GalleryRef, GalleryRef)>, GalleryBackendError>;
+    let changes: [(&str, Change); 3] = [
+        ("delete", |gallery| {
+            let page = GalleryRef { folder: FolderId::primary(), entry: GalleryEntryId::new("Studies/Page.capy").unwrap() };
+            block(gallery.delete_folders(&[(FolderId::primary(), "Studies".into())], &[page], 1_000))
+        }),
+        ("ungroup", |gallery| block(gallery.ungroup_folder(&FolderId::primary(), "Studies"))),
+        ("rename", |gallery| block(gallery.rename_stack(None, "Studies", "Seaside"))),
+    ];
+    for (name, change) in changes {
+        let gallery = FolderGallery::with_memory_cache(MemoryStore::new(false, false));
+        for rel in ["Studies/Page.capy", "Studies/Faces/Old.capy"] { gallery.store().put_file(&FolderId::primary(), rel, b"drawing".to_vec(), 500); }
+        *gallery.store().unreachable_dir.lock().unwrap() = Some("Studies/Faces");
+        let listed = block(gallery.list(1_000)).unwrap();
+        assert_eq!(listed.entries.iter().map(|entry| entry.drawing.name.as_str()).collect::<Vec<_>>(), ["Page"], "{name}: the Gallery shows the rest");
+
+        let refused = change(&gallery);
+        assert!(matches!(refused, Err(GalleryBackendError::Unreachable(_))), "{name}: {refused:?}");
+        for rel in ["Studies/Page.capy", "Studies/Faces/Old.capy"] { assert!(gallery.store().read_bytes(&FolderId::primary(), rel).is_some(), "{name}: {rel} stays"); }
+
+        *gallery.store().unreachable_dir.lock().unwrap() = None;
+        assert!(change(&gallery).is_ok(), "{name}");
+    }
+}
+
+#[test]
 fn save_target_gallery_missing_and_deleted_folder_never_recreate() {
     let v1 = sample_package_bytes([128, 128], [10, 20, 30, 255]);
     let v2 = sample_package_bytes([128, 128], [200, 30, 40, 255]);
@@ -2325,7 +2354,7 @@ fn save_target_flatpak_single_file_dir_refuses_beside_without_publishing() {
     let res = block(save_staged(&store, &folder, "Art.capy", &Expected::Known(vec![old_fp]), "Linux", Ok(staged)));
     assert!(matches!(res, Err(GalleryBackendError::CannotCreateBeside(_))), "expected CannotCreateBeside, got {res:?}");
     assert_eq!(store.0.read_bytes(&folder, "Art.capy").as_deref(), Some(&b"rival"[..]));
-    assert_eq!(block(store.0.list(&folder, "")).unwrap().len(), 1);
+    assert_eq!(block(store.0.list(&folder, "")).unwrap().so_far().len(), 1);
 }
 
 fn save_with_a_change_after_the_look(store: &MemoryStore, change: BeforeCommitHook) -> Result<(String, StoreWriteMeta, Option<String>), GalleryBackendError> {

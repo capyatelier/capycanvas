@@ -5,6 +5,7 @@ import android.content.ContentUris
 import android.content.ContentValues
 import android.content.Context
 import android.database.ContentObserver
+import android.database.Cursor
 import android.net.Uri
 import android.os.Environment
 import android.os.Handler
@@ -92,7 +93,8 @@ object CtkGalleryStorage {
 
     private val tempSeq = AtomicLong(1L)
     private val safWriteLock = Any()
-    private var observer: ContentObserver? = null
+    @Volatile private var observer: ContentObserver? = null
+    private val loadingWatches = HashMap<Uri, List<AutoCloseable>>()
 
     fun initialTreeUri(folderName: String): String =
         DocumentsContract.buildDocumentUri(
@@ -112,10 +114,7 @@ object CtkGalleryStorage {
     fun hasSafTree(context: Context, treeUriString: String): Boolean {
         if (treeUriString.isBlank()) return false
         val treeUri = runCatching { Uri.parse(treeUriString) }.getOrNull() ?: return false
-        val granted = context.contentResolver.persistedUriPermissions.any {
-            it.uri == treeUri && it.isReadPermission && it.isWritePermission
-        }
-        if (!granted) return false
+        if (!isGranted(context, treeUri)) return false
         return runCatching {
             val docId = DocumentsContract.getTreeDocumentId(treeUri)
             val rootDoc = DocumentsContract.buildDocumentUriUsingTree(treeUri, docId)
@@ -128,6 +127,9 @@ object CtkGalleryStorage {
             )?.use { it.moveToFirst() } == true
         }.getOrDefault(false)
     }
+
+    private fun isGranted(context: Context, treeUri: Uri): Boolean =
+        context.contentResolver.persistedUriPermissions.any { it.uri == treeUri && it.isReadPermission && it.isWritePermission }
 
     fun startWatch(context: Context, onChanged: () -> Unit) {
         stopWatch(context)
@@ -150,6 +152,32 @@ object CtkGalleryStorage {
         observer?.let {
             runCatching { context.contentResolver.unregisterContentObserver(it) }
             observer = null
+        }
+        synchronized(loadingWatches) { loadingWatches.keys.toList() }.forEach { stopLoadingWatch(it) }
+    }
+
+    fun stopLoadingWatch(treeUri: Uri) {
+        synchronized(loadingWatches) { loadingWatches.remove(treeUri) }?.forEach { it.close() }
+    }
+
+    private fun keepLoadingWatches(context: Context, treeUri: Uri, watches: List<AutoCloseable>) {
+        synchronized(loadingWatches) { if (watches.isEmpty()) loadingWatches.remove(treeUri) else loadingWatches.put(treeUri, watches) }?.forEach { it.close() }
+        if (watches.isNotEmpty() && !isGranted(context, treeUri)) stopLoadingWatch(treeUri)
+    }
+
+    private fun watchLoading(resolver: ContentResolver, childrenUri: Uri): AutoCloseable? {
+        val observer = observer ?: return null
+        val client = resolver.acquireUnstableContentProviderClient(childrenUri) ?: return null
+        return try {
+            val cursor = client.query(childrenUri, arrayOf(DocumentsContract.Document.COLUMN_DOCUMENT_ID), null, null, null)
+            cursor?.registerContentObserver(observer)
+            AutoCloseable {
+                runCatching { cursor?.close() }
+                client.close()
+            }
+        } catch (error: Exception) {
+            client.close()
+            throw error
         }
     }
 
@@ -272,7 +300,7 @@ object CtkGalleryStorage {
         val args = arrayOf(likePrefix(base))
         val out = ArrayList<String>()
         val stacks = LinkedHashSet<String>()
-        resolver.query(collection, projection, selection, args, null)?.use { cursor ->
+        query(resolver, collection, projection, selection, args).use { cursor ->
             val idIdx = cursor.getColumnIndexOrThrow(MediaStore.Files.FileColumns._ID)
             val nameIdx = cursor.getColumnIndexOrThrow(MediaStore.Files.FileColumns.DISPLAY_NAME)
             val relIdx = cursor.getColumnIndexOrThrow(MediaStore.Files.FileColumns.RELATIVE_PATH)
@@ -306,7 +334,7 @@ object CtkGalleryStorage {
         val collection = MediaStore.Files.getContentUri("external")
         val projection = arrayOf(MediaStore.Files.FileColumns._ID)
         val selection = "${MediaStore.Files.FileColumns.RELATIVE_PATH} = ? AND ${MediaStore.Files.FileColumns.DISPLAY_NAME} = ?"
-        return context.contentResolver.query(collection, projection, selection, arrayOf(dir, leaf), null)?.use { cursor ->
+        return query(context.contentResolver, collection, projection, selection, arrayOf(dir, leaf)).use { cursor ->
             if (cursor.moveToFirst()) ContentUris.withAppendedId(collection, cursor.getLong(0)) else null
         }
     }
@@ -401,7 +429,7 @@ object CtkGalleryStorage {
         val fileUri = findMediaStoreUri(context, folderName, fromRel)
         if (fileUri != null) {
             if (noReplace && findMediaStoreUri(context, folderName, toRel) != null) {
-                throw AlreadyExistsException(toRel)
+                throw BridgeException("ALREADY_EXISTS", toRel)
             }
             val (destDir, destLeaf) = mediaStoreDirAndLeaf(folderName, toRel)
             val values = ContentValues().apply {
@@ -417,13 +445,13 @@ object CtkGalleryStorage {
         val newDir = "$base${toRel.trim('/')}/"
         val collection = MediaStore.Files.getContentUri("external")
         val moves = ArrayList<Pair<Long, String>>()
-        resolver.query(
+        query(
+            resolver,
             collection,
             arrayOf(MediaStore.Files.FileColumns._ID, MediaStore.Files.FileColumns.RELATIVE_PATH),
             "${MediaStore.Files.FileColumns.RELATIVE_PATH} LIKE ? ESCAPE '\\'",
-            arrayOf(likePrefix(oldDir)),
-            null
-        )?.use { cursor ->
+            arrayOf(likePrefix(oldDir))
+        ).use { cursor ->
             while (cursor.moveToNext()) {
                 val relDir = cursor.getString(1) ?: continue
                 if (relDir.startsWith(oldDir)) moves += cursor.getLong(0) to newDir + relDir.substring(oldDir.length)
@@ -469,7 +497,34 @@ object CtkGalleryStorage {
         val modifiedMs: Long
     )
 
-    private fun querySafChildren(context: Context, treeUri: Uri, parentDocId: String): List<SafChild> {
+    private enum class SafAnswer { WHOLE, REMARK, UNFINISHED }
+
+    private class SafListing(private val children: List<SafChild>, val answer: SafAnswer, val loading: Boolean) {
+        fun soFar(): List<SafChild> = children
+
+        fun settled(): List<SafChild> =
+            if (answer == SafAnswer.UNFINISHED) throw BridgeException("UNREACHABLE", "The folder is still loading") else children
+
+        fun whole(): List<SafChild> =
+            if (answer != SafAnswer.WHOLE) throw BridgeException("UNREACHABLE", "The folder isn't listed completely") else children
+
+        fun find(name: String): SafChild? = child(name).also { if (it == null) whole() }
+
+        fun taken(name: String): SafChild? = child(name).also { if (it == null) settled() }
+
+        private fun child(name: String) = children.firstOrNull { it.name == name }
+    }
+
+    private fun query(
+        resolver: ContentResolver,
+        uri: Uri,
+        projection: Array<String>,
+        selection: String? = null,
+        args: Array<String>? = null
+    ): Cursor = resolver.query(uri, projection, selection, args, null)
+        ?: throw BridgeException("UNREACHABLE", "The folder gave no answer")
+
+    private fun querySafChildren(context: Context, treeUri: Uri, parentDocId: String): SafListing {
         val childrenUri = DocumentsContract.buildChildDocumentsUriUsingTree(treeUri, parentDocId)
         val projection = arrayOf(
             DocumentsContract.Document.COLUMN_DOCUMENT_ID,
@@ -479,7 +534,7 @@ object CtkGalleryStorage {
             DocumentsContract.Document.COLUMN_LAST_MODIFIED
         )
         val out = ArrayList<SafChild>()
-        context.contentResolver.query(childrenUri, projection, null, null, null)?.use { cursor ->
+        return query(context.contentResolver, childrenUri, projection).use { cursor ->
             val idIdx = cursor.getColumnIndexOrThrow(DocumentsContract.Document.COLUMN_DOCUMENT_ID)
             val nameIdx = cursor.getColumnIndexOrThrow(DocumentsContract.Document.COLUMN_DISPLAY_NAME)
             val mimeIdx = cursor.getColumnIndexOrThrow(DocumentsContract.Document.COLUMN_MIME_TYPE)
@@ -493,16 +548,31 @@ object CtkGalleryStorage {
                 val mod = if (cursor.isNull(modIdx)) 0L else cursor.getLong(modIdx).coerceAtLeast(0L)
                 out += SafChild(id, name, mime, size, mod)
             }
+            val loading = cursor.extras.getBoolean(DocumentsContract.EXTRA_LOADING)
+            val answer = when {
+                loading || cursor.extras.getString(DocumentsContract.EXTRA_ERROR) != null -> SafAnswer.UNFINISHED
+                cursor.extras.getString(DocumentsContract.EXTRA_INFO) != null -> SafAnswer.REMARK
+                else -> SafAnswer.WHOLE
+            }
+            SafListing(out, answer, loading)
         }
-        return out
+    }
+
+    private fun listWatched(context: Context, treeUri: Uri, dirId: String, watches: MutableList<AutoCloseable>): SafListing {
+        val listing = querySafChildren(context, treeUri, dirId)
+        if (!listing.loading) return listing
+        val childrenUri = DocumentsContract.buildChildDocumentsUriUsingTree(treeUri, dirId)
+        watches += watchLoading(context.contentResolver, childrenUri) ?: return listing
+        return querySafChildren(context, treeUri, dirId).also { if (!it.loading) watches.removeAt(watches.lastIndex).close() }
     }
 
     private fun recoverSafDir(context: Context, treeUri: Uri, dirId: String) {
         synchronized(safWriteLock) {
             val resolver = context.contentResolver
-            val children = querySafChildren(context, treeUri, dirId)
+            val listing = querySafChildren(context, treeUri, dirId)
+            if (listing.answer == SafAnswer.UNFINISHED) return
             val plan = planSafDirRecovery(
-                children.map { SafRecoveryEntry(it.docId, it.name, it.mime == MIME_DIR, it.modifiedMs) },
+                listing.settled().map { SafRecoveryEntry(it.docId, it.name, it.mime == MIME_DIR, it.modifiedMs) },
                 System.currentTimeMillis()
             )
             for (action in plan) {
@@ -521,15 +591,35 @@ object CtkGalleryStorage {
     }
 
     private fun listSaf(context: Context, treeUri: Uri): List<String> {
-        val rootId = DocumentsContract.getTreeDocumentId(treeUri)
-        recoverSafDir(context, treeUri, rootId)
+        val watches = ArrayList<AutoCloseable>()
+        try {
+            val rows = listSaf(context, treeUri, watches)
+            keepLoadingWatches(context, treeUri, watches)
+            return rows
+        } catch (error: Exception) {
+            watches.forEach { it.close() }
+            stopLoadingWatch(treeUri)
+            throw error
+        }
+    }
+
+    private fun listSaf(context: Context, treeUri: Uri, watches: MutableList<AutoCloseable>): List<String> {
         val out = ArrayList<String>()
         val queue = ArrayDeque<Triple<String, String, Int>>()
-        queue.add(Triple("", rootId, 0))
+        queue.add(Triple("", DocumentsContract.getTreeDocumentId(treeUri), 0))
         var walked = 0
+        var answer = SafAnswer.WHOLE
         while (queue.isNotEmpty()) {
             val (dir, dirId, depth) = queue.removeFirst()
-            for (child in querySafChildren(context, treeUri, dirId)) {
+            val listing = try {
+                recoverSafDir(context, treeUri, dirId)
+                listWatched(context, treeUri, dirId, watches)
+            } catch (error: Exception) {
+                if (depth == 0) throw error
+                SafListing(emptyList(), SafAnswer.UNFINISHED, loading = false)
+            }
+            answer = maxOf(answer, listing.answer)
+            for (child in listing.soFar()) {
                 if (child.name.startsWith(SAF_TEMP_PREFIX)) continue
                 val path = if (dir.isEmpty()) child.name else "$dir/${child.name}"
                 val docUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, child.docId).toString()
@@ -541,21 +631,24 @@ object CtkGalleryStorage {
                 val listed = !child.name.startsWith('.') || (depth == 0 && child.name == GALLERY_TRASH_DIR)
                 if (listed && depth < MAX_FOLDER_DEPTH && walked < MAX_LISTED_FOLDERS) {
                     walked++
-                    recoverSafDir(context, treeUri, child.docId)
                     queue.add(Triple(path, child.docId, depth + 1))
                 }
             }
         }
+        if (answer != SafAnswer.WHOLE) out += answer.name
         return out
     }
 
     private fun findSafChild(context: Context, treeUri: Uri, parentDocId: String, name: String): SafChild? =
-        querySafChildren(context, treeUri, parentDocId).firstOrNull { it.name == name }
+        querySafChildren(context, treeUri, parentDocId).find(name)
+
+    private fun takenSafChild(context: Context, treeUri: Uri, parentDocId: String, name: String): SafChild? =
+        querySafChildren(context, treeUri, parentDocId).taken(name)
 
     private fun ensureSafDir(context: Context, treeUri: Uri, rootId: String, segments: List<String>): String {
         var current = rootId
         for (segment in segments) {
-            val existing = findSafChild(context, treeUri, current, segment)
+            val existing = takenSafChild(context, treeUri, current, segment)
             if (existing != null && existing.mime == MIME_DIR) {
                 current = existing.docId
             } else {
@@ -603,7 +696,7 @@ object CtkGalleryStorage {
         val (parentId, leaf) = resolveSafParentAndLeaf(context, treeUri, relPath, true)
             ?: return "E:INVALID:$relPath"
         recoverSafDir(context, treeUri, parentId)
-        val initialExisting = findSafChild(context, treeUri, parentId, leaf)
+        val initialExisting = takenSafChild(context, treeUri, parentId, leaf)
         if (noReplace && initialExisting != null) return "E:ALREADY_EXISTS:$relPath"
         val parentUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, parentId)
         val tempName = "$SAF_TEMP_PREFIX${System.nanoTime()}-${tempSeq.incrementAndGet()}.capy"
@@ -613,13 +706,13 @@ object CtkGalleryStorage {
         val finalUri = try {
             writeUriFully(resolver, tempUri, source)
             synchronized(safWriteLock) {
-                val currentExisting = findSafChild(context, treeUri, parentId, leaf)
+                val currentExisting = takenSafChild(context, treeUri, parentId, leaf)
                 if (noReplace && currentExisting != null) {
-                    throw AlreadyExistsException(relPath)
+                    throw BridgeException("ALREADY_EXISTS", relPath)
                 }
                 if (currentExisting != null) {
                     val backupName = "$SAF_BACKUP_PREFIX$leaf"
-                    findSafChild(context, treeUri, parentId, backupName)?.let { stale ->
+                    querySafChildren(context, treeUri, parentId).soFar().firstOrNull { it.name == backupName }?.let { stale ->
                         val staleUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, stale.docId)
                         runCatching { DocumentsContract.deleteDocument(resolver, staleUri) }
                     }
@@ -661,13 +754,13 @@ object CtkGalleryStorage {
         noReplace: Boolean
     ) {
         val (fromParentId, fromLeaf) = resolveSafParentAndLeaf(context, treeUri, fromRel, false)
-            ?: throw java.io.FileNotFoundException(fromRel)
+            ?: throw BridgeException("NOT_FOUND", fromRel)
         val src = findSafChild(context, treeUri, fromParentId, fromLeaf)
-            ?: throw java.io.FileNotFoundException(fromRel)
+            ?: throw BridgeException("NOT_FOUND", fromRel)
         val (toParentId, toLeaf) = resolveSafParentAndLeaf(context, treeUri, toRel, true)
             ?: throw IOException("Invalid destination $toRel")
-        if (noReplace && findSafChild(context, treeUri, toParentId, toLeaf) != null) {
-            throw AlreadyExistsException(toRel)
+        if (noReplace && takenSafChild(context, treeUri, toParentId, toLeaf) != null) {
+            throw BridgeException("ALREADY_EXISTS", toRel)
         }
         val srcUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, src.docId)
         if (fromParentId == toParentId) {
@@ -689,7 +782,7 @@ object CtkGalleryStorage {
         val found = findSafChild(context, treeUri, parentId, leaf) ?: return
         if (found.mime == MIME_DIR && !recursive) {
             recoverSafDir(context, treeUri, found.docId)
-            if (querySafChildren(context, treeUri, found.docId).isNotEmpty()) {
+            if (querySafChildren(context, treeUri, found.docId).whole().isNotEmpty()) {
                 throw IOException("Directory is not empty: $relPath")
             }
         }
@@ -697,15 +790,14 @@ object CtkGalleryStorage {
         DocumentsContract.deleteDocument(context.contentResolver, uri)
     }
 
-    private class AlreadyExistsException(message: String) : IOException(message)
+    private class BridgeException(val code: String, message: String) : IOException(message)
 
     private fun formatError(error: Exception): String {
         val detail = error.message ?: error.javaClass.simpleName
         val lower = detail.lowercase()
         return when {
-            error is AlreadyExistsException -> "E:ALREADY_EXISTS:$detail"
-            error is java.io.FileNotFoundException -> "E:NOT_FOUND:$detail"
-            error is SecurityException -> "E:UNREACHABLE:$detail"
+            error is BridgeException -> "E:${error.code}:$detail"
+            error is java.io.FileNotFoundException || error is SecurityException -> "E:UNREACHABLE:$detail"
             lower.contains("enospc") || lower.contains("no space") -> "E:DISK_FULL:$detail"
             lower.contains("read-only") || lower.contains("erofs") -> "E:READ_ONLY:$detail"
             else -> "E:IO:$detail"

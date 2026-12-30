@@ -2,6 +2,7 @@
 
 mod a11y;
 mod display;
+mod documents;
 mod drag;
 mod ime;
 mod insets;

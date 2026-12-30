@@ -124,7 +124,8 @@ your own ID: `tools/devices/devices.py appid` prints it, and
 
 `:gpu-test` holds `SavedStateTest`, which installs released stores the way the
 Jetpack app left them and cold-starts the `:gpu` app under your ID, which it
-clears. Run it on a reserved tablet through `tools/devices/devices.py run`:
+clears. `DocumentsTest` saves into and deletes from its own document provider while that is offline, still loading
+or breaks off a write. Run them on a reserved tablet through `tools/devices/devices.py run`:
 
 ```bash
 (cd apps/layer-android && ./gradlew :gpu-test:connectedDebugAndroidTest \

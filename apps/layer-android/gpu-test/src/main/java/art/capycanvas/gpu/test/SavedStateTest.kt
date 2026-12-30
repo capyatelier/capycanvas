@@ -1,41 +1,19 @@
 package art.capycanvas.gpu.test
 
 import android.database.sqlite.SQLiteDatabase
-import android.os.ParcelFileDescriptor
 import android.os.SystemClock
-import android.view.accessibility.AccessibilityNodeInfo
-import androidx.test.platform.app.InstrumentationRegistry
 import org.json.JSONArray
 import org.json.JSONObject
-import org.junit.After
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Assert.fail
-import org.junit.Before
 import org.junit.Test
 import java.io.File
 import java.util.UUID
 
-class SavedStateTest {
-    private val instrumentation = InstrumentationRegistry.getInstrumentation()
-    private val target = InstrumentationRegistry.getArguments().getString("capyPackage") ?: "art.capycanvas.gpu"
-    private val scratch get() = File(instrumentation.context.cacheDir, "saved-state").apply { mkdirs() }
-
-    @Before fun freshInstall() {
-        require(target !in listOf("art.capycanvas", "art.capycanvas.editor")) { "Saved-state tests clear the data of $target" }
-        shell("am force-stop $target")
-        shell("pm clear $target")
-        scratch.deleteRecursively()
-        shell("input keyevent KEYCODE_WAKEUP")
-        shell("wm dismiss-keyguard")
-    }
-
-    @After fun stop() {
-        shell("am force-stop $target")
-    }
-
+class SavedStateTest : InstalledApp() {
     @Test fun damagedWorkspaceStoreIsKeptAndTheShippedSettingsAreRead() {
         val bytes = "damaged SQLite store".toByteArray()
         sharedPreferences(JSONObject().put("version", 1).put("language", JSONObject().put("Explicit", "de")).toString())
@@ -136,8 +114,6 @@ class SavedStateTest {
         }
     }
 
-    private fun english() = sharedPreferences(JSONObject().put("version", 1).put("language", JSONObject().put("Explicit", "en")).toString())
-
     private fun releasedStore(retained: Boolean, database: File = File(scratch, "store/workspaces.sqlite3").also { asset("workspaces.sqlite3", it) }): File {
         val version = versionName()
         put("files/workspaces/workspaces.sqlite3", database.readBytes())
@@ -149,12 +125,6 @@ class SavedStateTest {
         }
         put("files/workspaces/last-version", JSONObject().put("version", version).put("unreadable_identity", JSONObject.NULL).put("copies", copies).toString().toByteArray())
         return database
-    }
-
-    private fun sharedPreferences(settings: String) {
-        val escaped = settings.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace("\"", "&quot;")
-        put("shared_prefs/capy-canvas.xml", ("<?xml version='1.0' encoding='utf-8' standalone='yes' ?>\n" +
-            "<map>\n    <string name=\"settings\">$escaped</string>\n</map>\n").toByteArray())
     }
 
     private fun launch() {
@@ -177,35 +147,7 @@ class SavedStateTest {
         }
     }
 
-    private fun awaitText(what: String, ready: (List<String>) -> Boolean): List<String> {
-        val until = SystemClock.uptimeMillis() + 120_000
-        var shown = emptyList<String>()
-        while (SystemClock.uptimeMillis() < until) {
-            shown = texts()
-            if (ready(shown)) return shown
-            SystemClock.sleep(250)
-        }
-        fail("$what: $shown")
-        return shown
-    }
-
-    private fun texts(): List<String> {
-        val root = instrumentation.uiAutomation.rootInActiveWindow ?: return emptyList()
-        if (root.packageName?.toString() != target) return emptyList()
-        val found = mutableListOf<String>()
-        fun visit(node: AccessibilityNodeInfo) {
-            listOfNotNull(node.text, node.contentDescription).mapTo(found) { it.toString().filterNot { c -> c == '⁨' || c == '⁩' } }
-            for (index in 0 until node.childCount) node.getChild(index)?.let(::visit)
-        }
-        visit(root)
-        return found
-    }
-
     private fun copies() = list("files/workspaces").filter { it.startsWith("workspaces.") && it.endsWith(".sqlite3") && it != "workspaces.sqlite3" }.toSet()
-
-    private fun list(directory: String) = String(run("run-as $target ls -1 $directory")).lines().filter(String::isNotBlank)
-
-    private fun pull(path: String) = run("run-as $target cat $path")
 
     private fun pullStore(): File {
         val directory = File(scratch, "pulled-${UUID.randomUUID()}").apply { mkdirs() }
@@ -213,11 +155,6 @@ class SavedStateTest {
         for (name in listOf("workspaces.sqlite3", "workspaces.sqlite3-wal").filter { it in names })
             File(directory, name).writeBytes(pull("files/workspaces/$name"))
         return File(directory, "workspaces.sqlite3")
-    }
-
-    private fun put(path: String, bytes: ByteArray) {
-        path.substringBeforeLast('/', "").takeIf(String::isNotEmpty)?.let { run("run-as $target mkdir -p $it") }
-        run("run-as $target tee $path", bytes)
     }
 
     private fun versionName() = Regex("versionName=(\\S+)").find(String(run("dumpsys package $target")))!!.groupValues[1]
@@ -237,17 +174,7 @@ class SavedStateTest {
         destination.writeBytes(bytes(name))
     }
 
-    private fun bytes(name: String) = instrumentation.context.assets.open(name).use { it.readBytes() }
-
     private fun text(name: String) = String(bytes(name))
-
-    private fun shell(command: String) = String(run(command))
-
-    private fun run(command: String, input: ByteArray? = null): ByteArray {
-        val (output, stdin) = instrumentation.uiAutomation.executeShellCommandRw(command).let { it[0] to it[1] }
-        val writer = Thread { ParcelFileDescriptor.AutoCloseOutputStream(stdin).use { stream -> input?.let(stream::write) } }.apply { start() }
-        return ParcelFileDescriptor.AutoCloseInputStream(output).use { it.readBytes() }.also { writer.join() }
-    }
 
     private companion object {
         const val DAMAGED_EN = "Your saved workspaces were damaged. Capy Canvas started new ones."

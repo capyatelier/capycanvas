@@ -4363,14 +4363,7 @@ impl OwnerRuntime {
                         backend.create_folder(&folder, parent.as_deref(), &name).await.map(|_| Vec::new())
                     }
                     GalleryMutation::DeleteFolder { dirs, targets, now_ms } => {
-                        let remaps = if targets.is_empty() { Vec::new() } else { backend.move_to_trash(&targets, now_ms).await? };
-                        for (folder, path) in &dirs {
-                            let removed = backend.delete_empty_folder(folder, path).await;
-                            if targets.is_empty() {
-                                removed?;
-                            }
-                        }
-                        Ok(remaps)
+                        backend.delete_folders(&dirs, &targets, now_ms).await
                     }
                     GalleryMutation::MoveToLocation { targets, dest_folder, dest_stack } => {
                         backend
@@ -15146,7 +15139,7 @@ mod tests {
         use ctk_runtime::state::ActionSink;
         use ctk_runtime::ui::{AppEvent, CtkApp};
         use layer_host::gallery::{
-            FolderGallery, FsStore, GalleryFolderRoot, GalleryFuture, GalleryStore, StoreEntry,
+            FolderGallery, FsStore, GalleryFolderRoot, GalleryFuture, GalleryStore, Listing, StoreEntry,
             StoreFolder, StoreRead, StoreWriteMeta, ThumbnailCache, WriteFn,
         };
         use layer_ui::gallery::{FolderRole, GalleryAccessState, GalleryFolderKind};
@@ -15177,7 +15170,7 @@ mod tests {
             fn probe_access<'a>(&'a self, folder: &'a FolderId) -> GalleryFuture<'a, GalleryAccessState> {
                 self.inner.probe_access(folder)
             }
-            fn list<'a>(&'a self, folder: &'a FolderId, rel_dir: &'a str) -> GalleryFuture<'a, Result<Vec<StoreEntry>, GalleryBackendError>> {
+            fn list<'a>(&'a self, folder: &'a FolderId, rel_dir: &'a str) -> GalleryFuture<'a, Result<Listing<StoreEntry>, GalleryBackendError>> {
                 self.inner.list(folder, rel_dir)
             }
             fn open_read<'a>(&'a self, folder: &'a FolderId, rel_path: &'a str) -> GalleryFuture<'a, Result<StoreRead, GalleryBackendError>> {
@@ -15429,12 +15422,13 @@ mod tests {
     struct RecordingGalleryStore {
         inner: layer_host::gallery::FsStore,
         read_log: Arc<Mutex<Vec<String>>>,
+        still_loading: Arc<AtomicBool>,
         counted_changes: Option<std::sync::atomic::AtomicU64>,
     }
 
     impl RecordingGalleryStore {
         fn new(inner: layer_host::gallery::FsStore, read_log: Arc<Mutex<Vec<String>>>) -> Self {
-            Self { inner, read_log, counted_changes: None }
+            Self { inner, read_log, still_loading: Arc::default(), counted_changes: None }
         }
         fn counting_changes_in(path: std::path::PathBuf) -> Self {
             let folder = layer_host::gallery::GalleryFolderRoot {
@@ -15473,8 +15467,11 @@ mod tests {
         fn probe_access<'a>(&'a self, folder: &'a FolderId) -> layer_host::gallery::GalleryFuture<'a, GalleryAccessState> {
             self.inner.probe_access(folder)
         }
-        fn list<'a>(&'a self, folder: &'a FolderId, rel_dir: &'a str) -> layer_host::gallery::GalleryFuture<'a, Result<Vec<layer_host::gallery::StoreEntry>, GalleryBackendError>> {
-            self.inner.list(folder, rel_dir)
+        fn list<'a>(&'a self, folder: &'a FolderId, rel_dir: &'a str) -> layer_host::gallery::GalleryFuture<'a, Result<layer_host::gallery::Listing<layer_host::gallery::StoreEntry>, GalleryBackendError>> {
+            Box::pin(async move {
+                let listing = self.inner.list(folder, rel_dir).await?;
+                Ok(if self.still_loading.load(Ordering::Relaxed) { layer_host::gallery::Listing::unfinished(listing.so_far()) } else { listing })
+            })
         }
         fn open_read<'a>(&'a self, folder: &'a FolderId, rel_path: &'a str) -> layer_host::gallery::GalleryFuture<'a, Result<layer_host::gallery::StoreRead, GalleryBackendError>> {
             self.read_log.lock().unwrap().push(rel_path.to_owned());
@@ -19764,6 +19761,32 @@ mod tests {
     }
 
     #[test]
+    fn a_folder_that_is_still_loading_is_not_deleted_and_the_painter_is_told() {
+        let (dir, roots) = temp_roots("owner-delete-loading-folder");
+        let studies = roots.fallback_gallery().join("Studies");
+        std::fs::create_dir_all(&studies).unwrap();
+        write_blank_capy(&studies.join("Page.capy"));
+        let store = RecordingGalleryStore::counting_changes_in(roots.fallback_gallery());
+        let still_loading = Arc::clone(&store.still_loading);
+        still_loading.store(true, Ordering::Relaxed);
+        let mut owner = OwnerFixture::with_gallery([1200, 800], roots, Arc::new(layer_host::gallery::FolderGallery::with_memory_cache(store)));
+        assert!(settle_until(&mut owner, |owner| folder_names(owner) == ["Studies"] && owner.runtime().gallery.state.drawings.len() == 1));
+
+        let delete = || UiAction::Gallery { action: GalleryAction::DeleteStack { name: "Studies".into(), location: None } };
+        owner.dispatch(delete());
+        assert!(settle_until(&mut owner, |owner| owner.runtime().gallery.state.banner.is_some()), "the painter is told");
+        assert_eq!(owner.runtime().gallery.state.banner, Some(layer_ui::gallery::GalleryAccessState::Unreachable));
+        assert!(studies.join("Page.capy").exists());
+
+        still_loading.store(false, Ordering::Relaxed);
+        owner.dispatch(delete());
+        assert!(settle_until(&mut owner, |owner| folder_names(owner).is_empty() && owner.runtime().gallery.state.trash_count() == 1));
+        assert!(!studies.exists());
+        drop(owner);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn a_drawing_deleted_by_another_app_leaves_the_gallery_when_the_system_says_so() {
         let (dir, roots) = temp_roots("owner-deleted-outside");
         let drawing = roots.fallback_gallery().join("Page.capy");
@@ -19979,7 +20002,7 @@ mod tests {
         use ctk_runtime::services::{FileChoice, FileChooserRequest, FileHandle, PersistedFolder};
         use layer_host::gallery::{
             AndroidGalleryBackend, AndroidGalleryBridge, AndroidRawEntry, AndroidWriteReply,
-            GalleryBackendError,
+            GalleryBackendError, Listing,
         };
         use std::sync::Mutex;
 
@@ -19988,8 +20011,8 @@ mod tests {
             released: Arc<Mutex<Vec<String>>>,
         }
         impl AndroidGalleryBridge for PrimarySafBridge {
-            fn list(&self, _: &str, _: Option<&str>) -> Result<Vec<AndroidRawEntry>, GalleryBackendError> {
-                Ok(Vec::new())
+            fn list(&self, _: &str, _: Option<&str>) -> Result<Listing<AndroidRawEntry>, GalleryBackendError> {
+                Ok(Vec::new().into())
             }
             fn has_saf_tree(&self, uri: &str) -> bool {
                 !self.released.lock().unwrap().iter().any(|r| r == uri)

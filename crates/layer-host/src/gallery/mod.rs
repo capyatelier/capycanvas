@@ -1,6 +1,7 @@
 #[cfg(not(target_arch = "wasm32"))]
 pub mod android;
 pub mod folder;
+mod listing;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod native;
 pub mod opfs;
@@ -15,6 +16,7 @@ pub use android::{
     android_shared_folder_name,
 };
 pub use folder::{FolderGallery, save_staged};
+pub use listing::Listing;
 #[cfg(not(target_arch = "wasm32"))]
 use folder::save_checked;
 #[cfg(not(target_arch = "wasm32"))]
@@ -691,7 +693,7 @@ pub trait GalleryStore: SaveStore {
     fn probe_readable<'a>(&'a self, folder: &'a FolderId) -> GalleryFuture<'a, bool> {
         Box::pin(async move { self.probe_access(folder).await != GalleryAccessState::Unreachable })
     }
-    fn list<'a>(&'a self, folder: &'a FolderId, rel_dir: &'a str) -> GalleryFuture<'a, Result<Vec<StoreEntry>, GalleryBackendError>>;
+    fn list<'a>(&'a self, folder: &'a FolderId, rel_dir: &'a str) -> GalleryFuture<'a, Result<Listing<StoreEntry>, GalleryBackendError>>;
     fn open_read<'a>(&'a self, folder: &'a FolderId, rel_path: &'a str) -> GalleryFuture<'a, Result<StoreRead, GalleryBackendError>>;
     fn open_gallery_file<'a>(&'a self, folder: &'a FolderId, rel_path: &'a str) -> GalleryFuture<'a, Result<OpenedGalleryFile, GalleryBackendError>>;
     fn open_import_file<'a>(&'a self, folder: &'a FolderId, rel_path: &'a str) -> GalleryFuture<'a, Result<OpenedGalleryFile, GalleryBackendError>> {
@@ -797,7 +799,7 @@ pub trait GalleryBackend: GalleryThread {
     fn create_folder<'a>(&'a self, _folder: &'a FolderId, _parent: Option<&'a str>, _name: &'a str) -> GalleryFuture<'a, Result<String, GalleryBackendError>> {
         ready(Err(GalleryBackendError::Invalid("Folder creation is unavailable".into())))
     }
-    fn delete_empty_folder<'a>(&'a self, _folder: &'a FolderId, _name: &'a str) -> GalleryFuture<'a, Result<(), GalleryBackendError>> {
+    fn delete_folders<'a>(&'a self, _dirs: &'a [(FolderId, String)], _drawings: &'a [GalleryRef], _now_ms: u64) -> GalleryFuture<'a, Result<Vec<(GalleryRef, GalleryRef)>, GalleryBackendError>> {
         ready(Err(GalleryBackendError::Invalid("Folder removal is unavailable".into())))
     }
     fn ungroup_folder<'a>(&'a self, _folder: &'a FolderId, _path: &'a str) -> GalleryFuture<'a, Result<Vec<(GalleryRef, GalleryRef)>, GalleryBackendError>> {

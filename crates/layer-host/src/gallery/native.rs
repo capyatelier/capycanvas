@@ -1,7 +1,7 @@
 use super::folder::FolderGallery;
 use super::thumb_cache::ThumbnailCache;
 use super::{
-    GalleryBackendError, GalleryFuture, GalleryStore, LocalFiles, OpenedGalleryFile, Over, SaveStore,
+    GalleryBackendError, GalleryFuture, GalleryStore, Listing, LocalFiles, OpenedGalleryFile, Over, SaveStore,
     StagedStoreWrite, StoreEntry, StoreFolder, StoreRead, StoreWriteMeta, WriteFn, ready, stem_from_name,
 };
 use layer_core::atomic_file::{
@@ -366,7 +366,7 @@ impl GalleryStore for FsStore {
     fn case_insensitive(&self) -> bool { cfg!(any(target_os = "windows", target_os = "macos", target_os = "ios")) }
     fn probe_access<'a>(&'a self, folder: &'a FolderId) -> GalleryFuture<'a, GalleryAccessState> { ready(self.probe_access_sync(folder)) }
     fn probe_readable<'a>(&'a self, folder: &'a FolderId) -> GalleryFuture<'a, bool> { ready(self.probe_readable_sync(folder)) }
-    fn list<'a>(&'a self, folder: &'a FolderId, rel_dir: &'a str) -> GalleryFuture<'a, Result<Vec<StoreEntry>, GalleryBackendError>> { ready(self.list_sync(folder, rel_dir)) }
+    fn list<'a>(&'a self, folder: &'a FolderId, rel_dir: &'a str) -> GalleryFuture<'a, Result<Listing<StoreEntry>, GalleryBackendError>> { ready(self.list_sync(folder, rel_dir).map(Into::into)) }
 
     fn open_read<'a>(&'a self, folder: &'a FolderId, rel_path: &'a str) -> GalleryFuture<'a, Result<StoreRead, GalleryBackendError>> {
         ready(self.resolve_path(folder, rel_path).and_then(|path| {

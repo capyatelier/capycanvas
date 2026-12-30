@@ -454,16 +454,16 @@ impl Host {
     pub(crate) fn open_content(&self, uri: &str, mode: &str) -> std::io::Result<std::fs::File> {
         let failed = |error: jni::errors::Error| std::io::Error::other(error.to_string());
         let mut env = self.vm.attach_current_thread_permanently().map_err(failed)?;
-        let (uri, mode) = (env.new_string(uri).map_err(failed)?, env.new_string(mode).map_err(failed)?);
+        let (address, mode) = (env.new_string(uri).map_err(failed)?, env.new_string(mode).map_err(failed)?);
         let class: &JClass = self.shell.as_obj().into();
         let opened = env.call_static_method(class, "openContent", "(Ljava/lang/String;Ljava/lang/String;)I",
-            &[JValue::Object(&uri), JValue::Object(&mode)]).and_then(|fd| fd.i());
+            &[JValue::Object(&address), JValue::Object(&mode)]).and_then(|fd| fd.i());
         if opened.is_err() {
             let _ = env.exception_clear();
         }
         match opened.map_err(failed)? {
             fd if fd >= 0 => Ok(unsafe { std::os::fd::FromRawFd::from_raw_fd(fd) }),
-            -2 => Err(std::io::Error::new(std::io::ErrorKind::NotFound, "The file could not be found")),
+            -2 => Err(crate::documents::not_found(uri)),
             _ => Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, "The dropped file can no longer be read")),
         }
     }

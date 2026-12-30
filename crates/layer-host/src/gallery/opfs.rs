@@ -97,7 +97,7 @@ mod wasm {
         MAX_CACHE_FILE_BYTES, StoredThumbEntry, ThumbCacheStore, ThumbnailCache,
     };
     use crate::gallery::{
-        GalleryBackendError, GalleryFuture, GalleryStore, OpenedGalleryFile, Over, SaveStore, StagedStoreWrite, StoreEntry,
+        GalleryBackendError, GalleryFuture, GalleryStore, Listing, OpenedGalleryFile, Over, SaveStore, StagedStoreWrite, StoreEntry,
         StoreFolder, StoreRead, StoreWriteMeta, WriteFn, flat_entries_in_dir, ready, split_rel, stems_from_entries,
     };
     use layer_ui::gallery::{
@@ -239,7 +239,7 @@ mod wasm {
 
     impl SaveStore for OpfsStore {
         fn existing_stems<'a>(&'a self, folder: &'a FolderId, rel_dir: &'a str) -> GalleryFuture<'a, Result<Vec<String>, GalleryBackendError>> {
-            Box::pin(async move { Ok(stems_from_entries(self.list(folder, rel_dir).await?)) })
+            Box::pin(async move { Ok(stems_from_entries(self.list(folder, rel_dir).await?.so_far())) })
         }
 
         fn commit_staged<'a>(&'a self, folder: &'a FolderId, rel_path: &'a str, over: Over<'a>, staged: &'a mut StagedStoreWrite) -> GalleryFuture<'a, Result<StoreWriteMeta, GalleryBackendError>> {
@@ -332,13 +332,13 @@ mod wasm {
             })
         }
 
-        fn list<'a>(&'a self, folder: &'a FolderId, rel_dir: &'a str) -> GalleryFuture<'a, Result<Vec<StoreEntry>, GalleryBackendError>> {
+        fn list<'a>(&'a self, folder: &'a FolderId, rel_dir: &'a str) -> GalleryFuture<'a, Result<Listing<StoreEntry>, GalleryBackendError>> {
             Box::pin(async move {
                 let dir_key = self.resolve_dir_key(folder)?;
                 let cache = self.cache_for(folder);
                 let raw = cache.get_or_fetch(|| self.list_raw(dir_key.as_deref())).await?;
                 let flat: Vec<(&str, bool, u64, u64)> = raw.iter().map(|e| (e.path.as_str(), e.directory, e.modified_ms, e.size)).collect();
-                Ok(flat_entries_in_dir(&flat, rel_dir))
+                Ok(flat_entries_in_dir(&flat, rel_dir).into())
             })
         }
 
@@ -566,7 +566,7 @@ mod tests {
     use crate::gallery::folder::FolderGallery;
     use crate::gallery::tests::check_over;
     use crate::gallery::{
-        GalleryBackend, GalleryFuture, GalleryStore, OpenedGalleryFile, Over, SaveStore, StagedStoreWrite, StoreEntry, StoreFolder,
+        GalleryBackend, GalleryFuture, GalleryStore, Listing, OpenedGalleryFile, Over, SaveStore, StagedStoreWrite, StoreEntry, StoreFolder,
         StoreRead, StoreWriteMeta, WriteFn, default_observe_file, flat_entries_in_dir, ready, split_rel, stems_from_entries,
     };
     use layer_ui::gallery::{
@@ -688,7 +688,7 @@ mod tests {
 
     impl SaveStore for AsyncMockOpfsStore {
         fn existing_stems<'a>(&'a self, folder: &'a FolderId, rel_dir: &'a str) -> GalleryFuture<'a, Result<Vec<String>, GalleryBackendError>> {
-            Box::pin(async move { Ok(stems_from_entries(self.list(folder, rel_dir).await?)) })
+            Box::pin(async move { Ok(stems_from_entries(self.list(folder, rel_dir).await?.so_far())) })
         }
 
         fn commit_staged<'a>(&'a self, _folder: &'a FolderId, rel_path: &'a str, over: Over<'a>, staged: &'a mut StagedStoreWrite) -> GalleryFuture<'a, Result<StoreWriteMeta, GalleryBackendError>> {
@@ -754,7 +754,7 @@ mod tests {
             }
         }
 
-        fn list<'a>(&'a self, _folder: &'a FolderId, rel_dir: &'a str) -> GalleryFuture<'a, Result<Vec<StoreEntry>, GalleryBackendError>> {
+        fn list<'a>(&'a self, _folder: &'a FolderId, rel_dir: &'a str) -> GalleryFuture<'a, Result<Listing<StoreEntry>, GalleryBackendError>> {
             Box::pin(async move {
                 let cached = self.state.lock().unwrap().scan_cache.clone();
                 let raw = match cached {
@@ -762,7 +762,7 @@ mod tests {
                     None => self.list_raw().await?,
                 };
                 let flat: Vec<(&str, bool, u64, u64)> = raw.iter().map(|e| (e.path.as_str(), e.directory, e.modified_ms, e.size)).collect();
-                Ok(flat_entries_in_dir(&flat, rel_dir))
+                Ok(flat_entries_in_dir(&flat, rel_dir).into())
             })
         }
 
