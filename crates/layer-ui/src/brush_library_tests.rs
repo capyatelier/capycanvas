@@ -3231,3 +3231,117 @@ fn show_under_offers_the_drawing_tools_for_own_sets_and_leaves_blenders_in_place
     assert!(ResolvedLibrary::of(&s.tools).sets_of(Tool::Pen).contains(&empty));
     assert!(!ResolvedLibrary::of(&s.tools).sets_of_family(BrushSetFamily::Sculpt).contains(&empty));
 }
+
+fn library_backup(s: &mut UiSession<Recorder>) -> crate::brush_pack::BrushPack {
+    let target = crate::brush_pack::BrushExportTarget::LibraryBackup;
+    brush_library(s, crate::BrushLibraryAction::RequestExport { target: target.clone() }).unwrap();
+    s.tools.capture_brush_pack(&target, &s.state.localization).unwrap()
+}
+
+fn restore_backup(s: &mut UiSession<Recorder>, backup: &crate::brush_pack::BrushPack, mode: crate::brush_pack::RestoreBackupMode) {
+    brush_library(s, crate::BrushLibraryAction::CommitRestoreBackup { pack: Box::new(backup.clone()), mode, skipped: Vec::new() }).unwrap();
+}
+
+#[test]
+fn a_restore_leaves_brushes_the_backup_lacks_alone_and_undo_gives_back_every_working_value() {
+    use crate::brush_pack::RestoreBackupMode;
+    use crate::BrushSettingsAction;
+
+    let charcoal = DefaultBrushPreset::Charcoal as u32;
+    let set = |s: &mut UiSession<Recorder>, values: &[(&str, f32)]| for &(id, value) in values {
+        s.dispatch(UiAction::SetToolSetting { id: id.into(), value }).unwrap();
+    };
+    let saved = |s: &UiSession<Recorder>, id: u32, key: &str| s.tools.overrides[&id][key];
+    let mut s = open_brush_library(DefaultBrushPreset::Charcoal);
+    set(&mut s, &[("size", 72.0), ("flow", 0.42)]);
+    let backup = library_backup(&mut s);
+
+    brush_settings(&mut s, BrushSettingsAction::Duplicate).unwrap();
+    let copy = s.state.brush.preset;
+    set(&mut s, &[("size", 84.0), ("flow", 0.55), ("grain_depth", 0.45)]);
+    s.mutate_session(|m| m.tools.panel.insert(copy, vec!["size".into(), "flow".into()])).unwrap();
+    s.dispatch(UiAction::SelectBrush { id: charcoal }).unwrap();
+    set(&mut s, &[("size", 144.0), ("flow", 0.9)]);
+    let before = s.tools.clone();
+
+    for mode in [RestoreBackupMode::Replace, RestoreBackupMode::Merge] {
+        restore_backup(&mut s, &backup, mode);
+        assert_eq!((s.state.brush.diameter, saved(&s, charcoal, "size"), saved(&s, charcoal, "flow")), (72.0, 72.0, 0.42), "{mode:?}");
+        assert_eq!((s.tools.values(copy), s.tools.panel.get(&copy)), (before.values(copy), before.panel.get(&copy)), "{mode:?} keeps the copy as it was");
+        brush_settings(&mut s, BrushSettingsAction::Undo).unwrap();
+        assert_eq!((s.state.brush.diameter, s.tools.values(charcoal)), (144.0, before.values(charcoal)), "{mode:?}");
+
+        brush_settings(&mut s, BrushSettingsAction::Redo).unwrap();
+        set(&mut s, &[("size", 90.0)]);
+        brush_settings(&mut s, BrushSettingsAction::Undo).unwrap();
+        assert_eq!((s.state.brush.diameter, saved(&s, charcoal, "flow")), (90.0, 0.9), "a size chosen after the restore stays");
+        set(&mut s, &[("size", 144.0)]);
+    }
+}
+
+#[test]
+fn a_merge_puts_each_brush_where_the_backup_had_it_and_nowhere_else() {
+    use crate::brush_pack::RestoreBackupMode;
+    use crate::{BrushLibraryAction, BrushSettingsAction, ResolvedLibrary, SetKey};
+
+    let mut s = open_brush_library(DefaultBrushPreset::GPen);
+    let copy = |s: &mut UiSession<Recorder>, name: &str| {
+        s.dispatch(UiAction::SelectBrush { id: DefaultBrushPreset::GPen as u32 }).unwrap();
+        brush_settings(s, BrushSettingsAction::Duplicate).unwrap();
+        let id = s.state.brush.preset;
+        brush_settings(s, BrushSettingsAction::Rename { id, name: name.into() }).unwrap();
+        id
+    };
+    let new_set = |s: &mut UiSession<Recorder>| {
+        brush_library(s, BrushLibraryAction::NewSet { tool: Tool::Pen }).unwrap();
+        SetKey::Own(*s.tools.sets.keys().next_back().unwrap())
+    };
+    let move_to = |s: &mut UiSession<Recorder>, id: u32, destination: SetKey| {
+        brush_library(s, BrushLibraryAction::MoveBrushes { ids: [id].into(), destination, index: None }).unwrap();
+    };
+    let (first, second) = (new_set(&mut s), new_set(&mut s));
+    let (placed, at_home) = (copy(&mut s, "Placed"), copy(&mut s, "At home"));
+    move_to(&mut s, placed, second);
+    let home = ResolvedLibrary::of(&s.tools).set_of(at_home).unwrap();
+    let backup = library_backup(&mut s);
+
+    let newer = copy(&mut s, "Newer");
+    for id in [placed, at_home, newer] { move_to(&mut s, id, first); }
+    let before = s.tools.members.clone();
+    restore_backup(&mut s, &backup, RestoreBackupMode::Merge);
+    let places = |s: &UiSession<Recorder>| [placed, at_home, newer].map(|id| ResolvedLibrary::of(&s.tools).set_of(id).unwrap());
+    assert_eq!(places(&s), [second, home, first]);
+    let listed: Vec<u32> = s.tools.members.values().flatten().copied().collect();
+    assert_eq!(listed.iter().collect::<std::collections::BTreeSet<_>>().len(), listed.len(), "no brush is listed in two sets");
+    let last = ResolvedLibrary::of(&s.tools).sets_of(Tool::Pen).len() - 1;
+    brush_library(&mut s, BrushLibraryAction::ReorderSet { set: first, to_index: last }).unwrap();
+    assert_eq!(places(&s), [second, home, first], "changing the order of sets moves no brush");
+
+    brush_settings(&mut s, BrushSettingsAction::Undo).unwrap();
+    brush_settings(&mut s, BrushSettingsAction::Undo).unwrap();
+    assert_eq!(s.tools.members, before);
+}
+
+#[test]
+fn an_empty_set_goes_back_to_its_own_tool_after_a_restore() {
+    use crate::brush_pack::RestoreBackupMode;
+    use crate::{BrushLibraryAction, BrushSettingsAction, ResolvedLibrary, SetKey};
+
+    let mut s = open_brush_library(DefaultBrushPreset::GPen);
+    brush_library(&mut s, BrushLibraryAction::NewSet { tool: Tool::Pen }).unwrap();
+    let id = *s.tools.sets.keys().next().unwrap();
+    let set = SetKey::Own(id);
+    brush_library(&mut s, BrushLibraryAction::ShowSetUnder { set, tool: Some(Tool::Airbrush) }).unwrap();
+    let backup = library_backup(&mut s);
+    restore_backup(&mut s, &backup, RestoreBackupMode::Replace);
+    brush_library(&mut s, BrushLibraryAction::ShowSetUnder { set, tool: None }).unwrap();
+    assert!(ResolvedLibrary::of(&s.tools).sets_of(Tool::Pen).contains(&set));
+
+    let mut older = backup;
+    older.sets[0].tool = Tool::Airbrush;
+    let before = s.tools.sets.clone();
+    restore_backup(&mut s, &older, RestoreBackupMode::Merge);
+    assert_eq!(s.tools.sets[&id].tool, Tool::Airbrush);
+    brush_settings(&mut s, BrushSettingsAction::Undo).unwrap();
+    assert_eq!(s.tools.sets, before);
+}

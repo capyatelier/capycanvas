@@ -859,9 +859,11 @@ fn check_map<K: Ord, V: PartialEq>(current: &BTreeMap<K, V>, delta: &MapDelta<K,
     delta.iter().all(|(k, (b, a))| current.get(k) == (if redo { b } else { a }).as_ref())
 }
 
-fn apply_map<K: Ord + Clone, V: Clone>(current: &mut BTreeMap<K, V>, delta: &MapDelta<K, V>, redo: bool) {
+fn apply_map<K: Ord + Clone, V: Clone + PartialEq>(current: &mut BTreeMap<K, V>, delta: &MapDelta<K, V>, redo: bool) {
     for (k, (b, a)) in delta {
-        match if redo { a } else { b } {
+        let (expected, target) = if redo { (b, a) } else { (a, b) };
+        if current.get(k) != expected.as_ref() { continue; }
+        match target {
             Some(v) => { current.insert(k.clone(), v.clone()); }
             None => { current.remove(k); }
         }
@@ -895,7 +897,7 @@ fn check_nested_map<K: Ord, V: PartialEq>(current: Option<&BTreeMap<K, V>>, delt
     delta.iter().all(|(k, (b, a))| current.and_then(|m| m.get(k)) == (if redo { b } else { a }).as_ref())
 }
 
-fn apply_nested_map<K: Ord + Clone, V: Clone>(outer: &mut BTreeMap<u32, BTreeMap<K, V>>, id: u32, delta: &MapDelta<K, V>, redo: bool) {
+fn apply_nested_map<K: Ord + Clone, V: Clone + PartialEq>(outer: &mut BTreeMap<u32, BTreeMap<K, V>>, id: u32, delta: &MapDelta<K, V>, redo: bool) {
     if delta.is_empty() { return; }
     let inner = outer.entry(id).or_default();
     apply_map(inner, delta, redo);
@@ -1275,18 +1277,6 @@ fn same_own_set(a: &OwnSet, b: &OwnSet) -> bool {
     a.id == b.id && a.tool == b.tool && a.show_under == b.show_under && a.name == b.name && a.origin == b.origin && a.generation == b.generation
 }
 
-fn restore_remembered_map<K: Ord + Copy, V: PartialEq + Clone>(current: &mut BTreeMap<K, V>, delta: &MapDelta<K, V>, redo: bool) {
-    for (&k, (b, a)) in delta {
-        let (expected, target) = if redo { (b, a) } else { (a, b) };
-        if current.get(&k) == expected.as_ref() {
-            match target {
-                Some(v) => { current.insert(k, v.clone()); }
-                None => { current.remove(&k); }
-            }
-        }
-    }
-}
-
 fn restore_remembered_opt(current: &mut Option<u32>, delta: Option<(Option<u32>, Option<u32>)>, redo: bool) {
     if let Some((b, a)) = delta {
         let (expected, target) = if redo { (b, a) } else { (a, b) };
@@ -1382,7 +1372,7 @@ struct TouchedOrder {
     sets: Vec<SetKey>,
     brushes: Vec<u32>,
     pins: Vec<u32>,
-    bulk_layout: bool,
+    restored: bool,
 }
 
 fn brush_values_differ(before: &ToolMemory, after: &ToolMemory, id: u32) -> bool {
@@ -1434,6 +1424,7 @@ impl BrushHistoryPatch {
             match (before.sets.get(&id), after.sets.get(&id)) {
                 (Some(b), None) => { sets.entry(id).or_insert((Some(strip_set_uid(b.clone())), None)); }
                 (None, Some(a)) => { sets.entry(id).or_insert((None, Some(strip_set_uid(a.clone())))); }
+                (Some(b), Some(a)) if b.tool != a.tool || b.origin != a.origin => { sets.insert(id, (Some(strip_set_uid(b.clone())), Some(strip_set_uid(a.clone())))); }
                 (Some(b), Some(a)) => {
                     if b.name != a.name { set_names.entry(id).or_insert((b.name.clone(), a.name.clone())); }
                     if b.show_under != a.show_under { set_show_under.insert(id, (b.show_under, a.show_under)); }
@@ -1455,13 +1446,13 @@ impl BrushHistoryPatch {
             .chain(before.second_textures.keys()).chain(after.second_textures.keys())
             .chain(before.brush_types.keys()).chain(after.brush_types.keys())
         {
-            let include_working = before.exists(id) != after.exists(id);
+            let include_working = touched.restored || before.exists(id) != after.exists(id);
             if seen_values.insert(id) && brush_values_differ(before, after, id) {
                 let delta = BrushValuesDelta::diff_with_options(&before.values(id), &after.values(id), None, include_working);
                 if !delta.is_empty() { values.insert(id, delta); }
             }
         }
-        let (set_order_positions, set_order, brush_positions, members) = if touched.bulk_layout {
+        let (set_order_positions, set_order, brush_positions, members) = if touched.restored {
             (
                 Vec::new(),
                 (before.set_order != after.set_order).then(|| (before.set_order.clone(), after.set_order.clone())),
@@ -1587,9 +1578,8 @@ impl BrushHistoryPatch {
             return false;
         }
         for (&id, delta) in &self.values {
-            let restoring = self.brushes.get(&id).is_some_and(|(b, a)| (if redo { a } else { b }).is_some());
-            let deleting = self.brushes.get(&id).is_some_and(|(b, a)| (if redo { a } else { b }).is_none());
-            if !delta.can_apply_fields(current, id, redo, !restoring, deleting) { return false; }
+            let stays = !self.brushes.contains_key(&id) || current.brushes.contains_key(&id);
+            if !delta.can_apply_fields(current, id, redo, stays, stays) { return false; }
         }
         if !self.members.iter().all(|(&set, (b, a))| {
             let Some(list) = (if redo { a } else { b }) else { return true };
@@ -1738,9 +1728,9 @@ impl BrushHistoryPatch {
         for (&id, delta) in &self.values {
             delta.apply(current, id, redo);
         }
-        restore_remembered_map(&mut current.tools, &self.remembered_tools, redo);
-        restore_remembered_map(&mut current.groups, &self.remembered_groups, redo);
-        restore_remembered_map(&mut current.remembered_sets, &self.remembered_sets, redo);
+        apply_map(&mut current.tools, &self.remembered_tools, redo);
+        apply_map(&mut current.groups, &self.remembered_groups, redo);
+        apply_map(&mut current.remembered_sets, &self.remembered_sets, redo);
         restore_remembered_opt(&mut current.drawing, self.remembered_drawing, redo);
         restore_remembered_opt(&mut current.sculpt, self.remembered_sculpt, redo);
         restore_remembered_opt(&mut current.eraser, self.remembered_eraser, redo);
@@ -2110,7 +2100,7 @@ impl BrushLibraryOp {
                 let restored = crate::brush_pack::apply_restore_backup(tools, pack, *mode, l)?;
                 r.changed = restored.changed;
                 if restored.changed {
-                    (touched.bulk_layout, touched.pins, r.label) = (true, restored.touched_pins, l.text(MessageId::BRUSH_LIBRARY_STEP_RESTORE).to_string());
+                    (touched.restored, touched.pins, r.label) = (true, restored.touched_pins, l.text(MessageId::BRUSH_LIBRARY_STEP_RESTORE).to_string());
                 }
                 let restored = l.text(MessageId::BRUSH_LIBRARY_NOTICE_RESTORED).to_string();
                 r.effect = BrushOpEffect::RestoredBackup { notice: std::iter::once(restored).chain(skipped.iter().map(ToString::to_string)).collect::<Vec<_>>().join("\n") };

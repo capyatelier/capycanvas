@@ -651,8 +651,7 @@ impl ToolMemory {
         let resolved = ResolvedLibrary::of(self);
         let mut pack = BrushPack::default();
         for set in self.sets.values() {
-            let tool = resolved.primary_tool_of_set(SetKey::Own(set.id)).unwrap_or_else(|| library_tool(set.tool));
-            pack.sets.push(PackedSet { id: set.uid.ok_or("Own brush set has no portable UID")?, tool, name: set.name.clone(), origin: set.origin });
+            pack.sets.push(PackedSet { id: set.uid.ok_or("Own brush set has no portable UID")?, tool: library_tool(set.tool), name: set.name.clone(), origin: set.origin });
         }
         for (&id, own) in &woken.brushes {
             let set = resolved.set_of(id).and_then(|key| self.sets.keys().position(|&set| key == SetKey::Own(set)));
@@ -1327,114 +1326,105 @@ pub(crate) fn apply_import_pack(tools: &mut ToolMemory, plans: &[ImportPackFileP
     Ok(ImportPackResult { created_sets, created_brushes, target_sets })
 }
 
+struct RestoredPlaces { set_order: Vec<SetKey>, members: BTreeMap<SetKey, Vec<u32>>, pins: Vec<u32>, kept: Vec<u32> }
+
+impl RestoredPlaces {
+    fn of(
+        now: &ToolMemory, pack: &BrushPack, library: &PackedLibrary,
+        (sets, brushes): (&BTreeMap<PortableSetRef, SetKey>, &BTreeMap<PortableBrushRef, u32>), replace: bool,
+    ) -> Self {
+        let resolved = ResolvedLibrary::of(now);
+        let mut members: BTreeMap<SetKey, Vec<u32>> = library.members.keys().filter_map(|set| Some((*sets.get(set)?, Vec::new()))).collect();
+        let mut known = BTreeSet::new();
+        let listed = library.set_order.iter().chain(library.members.keys()).flat_map(|set| library.members.get(set).into_iter().flatten().map(move |&brush| (*set, brush)));
+        let packed = pack.brushes.iter().filter_map(|brush| Some((PortableSetRef::Own(pack.sets.get(brush.set?)?.id), PortableBrushRef::Own(brush.recipe.id()?))));
+        for (set, brush) in listed.chain(packed) {
+            if let (Some(&set), Some(&id)) = (sets.get(&set), brushes.get(&brush)) && known.insert(id) { members.entry(set).or_default().push(id); }
+        }
+        let own: BTreeSet<u32> = brushes.values().copied().filter(|&id| id >= OWN_BRUSH_FIRST).collect();
+        known.extend(&own);
+        let mut pins: Vec<u32> = library.pins.iter().filter_map(|brush| brushes.get(brush).copied()).collect();
+        if !replace {
+            let stays = |set, id: &u32| !known.contains(id) && resolved.set_of(*id) == Some(set);
+            for (&set, list) in &mut members { list.extend(resolved.brushes_of(set).iter().filter(|id| stays(set, id))); }
+            for (&set, list) in &now.members { members.entry(set).or_insert_with(|| list.iter().copied().filter(|id| stays(set, id)).collect()); }
+            for &id in &now.pins { if !pins.contains(&id) && !own.contains(&id) { pins.push(id); } }
+        }
+        let rest = if replace { default_set_order(&ToolMemory::default()) } else { resolved.all_sets().to_vec() };
+        let mut seen = BTreeSet::new();
+        let set_order = if !library.set_order.is_empty() {
+            library.set_order.iter().filter_map(|set| sets.get(set).copied()).chain(rest).chain(sets.values().copied()).filter(|&set| seen.insert(set)).collect()
+        } else if replace { Vec::new() } else { now.set_order.clone() };
+        let kept = now.brushes.keys().copied().filter(|id| replace && !own.contains(id)).collect();
+        Self { set_order, members, pins, kept }
+    }
+}
+
 pub(crate) struct RestoreBackupResult { pub changed: bool, pub touched_pins: Vec<u32> }
 
 pub(crate) fn apply_restore_backup(tools: &mut ToolMemory, pack: &BrushPack, mode: RestoreBackupMode, l: &Localizer) -> Result<RestoreBackupResult, String> {
     let library = pack.library.as_ref().ok_or("Choose a brush backup file to restore")?;
     let uid_index = check_packs(tools, [pack], l)?;
-    let (before_tools, before_pins) = (tools.clone(), tools.pins.clone());
-    let mut set_map: BTreeMap<_, _> = ToolGroup::ALL.into_iter().map(|g| (PortableSetRef::Builtin(g), SetKey::Builtin(g))).collect();
-    let mut matched_sets = BTreeSet::new();
-    for ps in &pack.sets {
-        let (tool, show_under) = (library_tool(ps.tool), library.show_under.get(&PortableSetRef::Own(ps.id)).copied());
-        let id = match uid_index.resolve_set(ps.id, PortableIdentityMode::UniqueMatch).map_err(str::to_string)? {
-            Some(local_id) => {
-                if let Some(ex) = tools.sets.get_mut(&local_id) && (ex.tool != tool || ex.show_under != show_under || ex.name != ps.name || ex.origin != ps.origin) {
-                    (ex.tool, ex.show_under, ex.name, ex.origin, ex.generation) = (tool, show_under, ps.name.clone(), ps.origin, ex.generation.wrapping_add(1));
-                }
-                local_id
-            }
-            None => { let id = tools.alloc_set_id()?; tools.sets.insert(id, OwnSet { id, tool, show_under, name: ps.name.clone(), origin: ps.origin, uid: Some(ps.id), generation: 1 }); id }
-        };
-        matched_sets.insert(id); set_map.insert(PortableSetRef::Own(ps.id), SetKey::Own(id));
-    }
-    let mut brush_map: BTreeMap<_, _> = DefaultBrushPreset::ALL.into_iter().map(|p| (PortableBrushRef::Builtin(p), p as u32)).collect();
-    let mut matched_brushes = BTreeSet::new();
+    let before = tools.clone();
     let replace = mode == RestoreBackupMode::Replace;
+    let mut sets: BTreeMap<_, _> = ToolGroup::ALL.into_iter().map(|group| (PortableSetRef::Builtin(group), SetKey::Builtin(group))).collect();
+    for set in &pack.sets {
+        let id = match uid_index.resolve_set(set.id, PortableIdentityMode::UniqueMatch)? { Some(id) => id, None => tools.alloc_set_id()? };
+        sets.insert(PortableSetRef::Own(set.id), SetKey::Own(id));
+    }
+    let mut brushes: BTreeMap<_, _> = DefaultBrushPreset::ALL.into_iter().map(|preset| (PortableBrushRef::Builtin(preset), preset as u32)).collect();
     for brush in &pack.brushes {
         let uid = brush.recipe.id().ok_or("A brush has no ID")?;
-        let id = match uid_index.resolve_brush(uid, PortableIdentityMode::UniqueMatch).map_err(str::to_string)? { Some(id) => id, None => tools.alloc_brush_id()? };
+        let id = match uid_index.resolve_brush(uid, PortableIdentityMode::UniqueMatch)? { Some(id) => id, None => tools.alloc_brush_id()? };
+        brushes.insert(PortableBrushRef::Own(uid), id);
+    }
+    let places = RestoredPlaces::of(&before, pack, library, (&sets, &brushes), replace);
+
+    for set in &pack.sets {
+        let reference = PortableSetRef::Own(set.id);
+        let (tool, show_under, Some(&SetKey::Own(id))) = (library_tool(set.tool), library.show_under.get(&reference).copied(), sets.get(&reference)) else { continue };
+        if let Some(own) = tools.sets.get_mut(&id) {
+            if own.tool != tool || own.show_under != show_under || own.name != set.name || own.origin != set.origin {
+                (own.tool, own.show_under, own.name, own.origin, own.generation) = (tool, show_under, set.name.clone(), set.origin, own.generation.wrapping_add(1));
+            }
+        } else {
+            tools.sets.insert(id, OwnSet { id, tool, show_under, name: set.name.clone(), origin: set.origin, uid: Some(set.id), generation: 1 });
+        }
+    }
+    for brush in &pack.brushes {
+        let uid = brush.recipe.id().ok_or("A brush has no ID")?;
+        let id = brushes[&PortableBrushRef::Own(uid)];
         let updated = brush.own(brush.name.clone(), uid, brush.meta.clone(), l)?;
         let kept = tools.brushes.get(&id).map(|own| (own.generation, OwnBrush { generation: updated.generation, ..own.clone() }));
         if !kept.as_ref().is_some_and(|(_, own)| crate::brush_library::same_own_brush(id, own, &updated)) {
             let generation = kept.map_or(updated.generation, |(generation, _)| generation.wrapping_add(1));
             tools.brushes.insert(id, OwnBrush { generation, ..updated });
         }
-        matched_brushes.insert(id); brush_map.insert(PortableBrushRef::Own(uid), id);
     }
-    let unmatched_own: Vec<u32> = if replace {
-        for sid in tools.sets.keys().copied().filter(|id| !matched_sets.contains(id)).collect::<Vec<_>>() {
-            if let Some(r) = tools.sets.remove(&sid) { tools.record_set_tombstone(sid, r.uid); }
+    if replace {
+        for id in tools.sets.keys().copied().filter(|&id| !sets.values().any(|&set| set == SetKey::Own(id))).collect::<Vec<_>>() {
+            if let Some(removed) = tools.sets.remove(&id) { tools.record_set_tombstone(id, removed.uid); }
         }
-        tools.overrides.clear(); tools.colors.clear(); tools.curves.clear(); tools.tips.clear(); tools.second_tips.clear();
-        tools.textures.clear(); tools.second_textures.clear(); tools.brush_types.clear(); tools.panel.clear(); tools.eraser_values.clear(); tools.set_order.clear(); tools.members.clear();
-        tools.brushes.keys().copied().filter(|id| !matched_brushes.contains(id)).collect()
-    } else { Vec::new() };
+        for &id in brushes.values() { tools.clear_brush_overrides(id); tools.panel.remove(&id); }
+    }
     for (target, known) in library.brushes.iter().filter(|(_, known)| **known != LibraryBrush::default()) {
-        let Some(&id) = brush_map.get(target) else { continue };
+        let Some(&id) = brushes.get(target) else { continue };
         tools.set_changes(id, known.changes.clone());
         set_or_remove(&mut tools.panel, id, known.panel.clone());
         set_or_remove(&mut tools.eraser_values, id, Some(known.eraser_values.clone()).filter(|values| !values.is_empty()));
     }
+    (tools.members, tools.pins) = (places.members, places.pins);
+    tools.write_set_order(places.set_order);
     tools.drop_unreadable();
-    let current_res = ResolvedLibrary::of(tools);
-    if !library.set_order.is_empty() {
-        let backup_order: Vec<SetKey> = library.set_order.iter().filter_map(|r| set_map.get(r).copied()).collect();
-        let defaults = default_set_order(tools);
-        let mut seen = BTreeSet::new();
-        let mut seeded = Vec::with_capacity(defaults.len());
-        for sk in backup_order {
-            if seen.insert(sk) { seeded.push(sk); }
-        }
-        if !replace {
-            for &sk in current_res.all_sets() {
-                if seen.insert(sk) { seeded.push(sk); }
-            }
-        }
-        for sk in defaults {
-            if seen.insert(sk) { seeded.push(sk); }
-        }
-        tools.write_set_order(seeded);
-    }
-    let (mut placed, mut target_member_sets) = (BTreeSet::new(), BTreeSet::new());
-    for (&sr, backup_brushes) in &library.members {
-        let Some(&sk) = set_map.get(&sr) else { continue };
-        target_member_sets.insert(sk);
-        let mut next: Vec<u32> = backup_brushes.iter().filter_map(|r| brush_map.get(r).copied()).collect();
-        placed.extend(next.iter().copied());
-        if !replace { for &ex in current_res.brushes_of(sk) { if !next.contains(&ex) { next.push(ex); } } }
-        tools.members.insert(sk, next);
-    }
-    if !replace {
-        for (&sk, list) in &mut tools.members { if !target_member_sets.contains(&sk) { list.retain(|id| !placed.contains(id)); } }
-    }
-    for brush in &pack.brushes {
-        if let Some(id) = brush.recipe.id().and_then(|uid| brush_map.get(&PortableBrushRef::Own(uid)).copied()) && !placed.contains(&id)
-            && let Some(sk) = brush.set.and_then(|set| set_map.get(&PortableSetRef::Own(pack.sets.get(set)?.id)).copied())
-        {
-            let fallback = (!tools.members.contains_key(&sk)).then(|| ResolvedLibrary::of(tools).brushes_of(sk).to_vec());
-            let list = tools.members.entry(sk).or_insert_with(|| fallback.unwrap_or_default());
-            if !list.contains(&id) { list.push(id); }
-        }
-    }
-    let backup_pins: Vec<u32> = library.pins.iter().filter_map(|r| brush_map.get(r).copied()).collect();
-    if replace {
-        tools.pins = backup_pins;
-        if !unmatched_own.is_empty() {
-            let title = l.text(MessageId::BRUSH_LIBRARY_KEPT_SET);
-            let kept = allocate_unique_own_set(tools, Tool::Brush, &title, None, PortableId::random(), l)?;
-            tools.members.insert(kept, unmatched_own);
-        }
-    } else {
-        let mut pins = backup_pins;
-        for &id in &tools.pins { if !pins.contains(&id) && !matched_brushes.contains(&id) { pins.push(id); } }
-        tools.pins = pins;
+    if !places.kept.is_empty() {
+        let kept = allocate_unique_own_set(tools, Tool::Brush, &l.text(MessageId::BRUSH_LIBRARY_KEPT_SET), None, PortableId::random(), l)?;
+        tools.members.insert(kept, places.kept);
     }
     deduplicate_names(tools, l);
     tools.reconcile_remembered();
     tools.refresh_all_compiled_curves();
-    let changed = *tools != before_tools;
-    let mut touched_pins = before_pins;
+    let changed = *tools != before;
+    let mut touched_pins = before.pins;
     for &id in &tools.pins { if !touched_pins.contains(&id) { touched_pins.push(id); } }
     Ok(RestoreBackupResult { changed, touched_pins })
 }
