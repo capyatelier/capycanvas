@@ -440,6 +440,7 @@ impl PaintedLooks {
         let (in_p, out_p) = if self.stroke.adding { (0, 1) } else { (1, 0) };
         Some((0..marks.counts.len()).map(|at| u8::from(marks.share(in_p, at) >= FULLY_PAINTED) | (u8::from(marks.share(out_p, at) >= FULLY_PAINTED) << 1)).collect())
     }
+    #[cfg_attr(target_arch = "wasm32", expect(clippy::arc_with_non_send_sync, reason = "PaintArea uses Arc across native threads while the browser paints on one thread"))]
     fn paint_area(&self, settle: Option<PaintSettle>) -> Option<Arc<PaintArea>> {
         let area = self.area.as_ref()?;
         Some(Arc::new(PaintArea { region: area.square.region, side: area.square.input, cells: area.cells.clone().into(), settle }))
