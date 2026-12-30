@@ -437,27 +437,27 @@ jobs:
           CAPYCANVAS_WEB: ${{ github.workspace }}/target/capycanvas-web
           LABEL: ${{ needs.version.outputs.label }}
         run: node tools/build/publish_beta_downloads.mjs android "$LABEL" dist/android/*.apk
-      - if: needs.version.outputs.has_windows == 'true' && needs.windows.result == 'success'
+      - if: ${{ !cancelled() && needs.version.outputs.has_windows == 'true' && needs.windows.result == 'success' }}
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: 'windows-*-package'
           path: dist/windows
           merge-multiple: true
       - name: Publish the Windows beta download page
-        if: needs.version.outputs.has_windows == 'true' && needs.windows.result == 'success'
+        if: ${{ !cancelled() && needs.version.outputs.has_windows == 'true' && needs.windows.result == 'success' }}
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
           CAPYCANVAS_WEB: ${{ github.workspace }}/target/capycanvas-web
           LABEL: ${{ needs.version.outputs.label }}
         run: node tools/build/publish_beta_downloads.mjs windows "$LABEL" dist/windows/*.exe dist/windows/*.zip
-      - if: needs.version.outputs.has_mac == 'true' && needs.apple.result == 'success'
+      - if: ${{ !cancelled() && needs.version.outputs.has_mac == 'true' && needs.apple.result == 'success' }}
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: mac-package
           path: dist/mac
       - name: Publish the Mac beta download page
-        if: needs.version.outputs.has_mac == 'true' && needs.apple.result == 'success'
+        if: ${{ !cancelled() && needs.version.outputs.has_mac == 'true' && needs.apple.result == 'success' }}
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}

@@ -1,4 +1,5 @@
 import { execFileSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import { join } from "node:path";
 
 export const BUCKET = "capycanvas-downloads";
@@ -36,11 +37,30 @@ export function wrangler(args) {
   execFileSync("npx", ["--yes", `wrangler@${WRANGLER_VERSION}`, ...args], { stdio: "inherit" });
 }
 
-export function putObject(key, filePath, { contentType, cacheControl }) {
-  const args = ["r2", "object", "put", `${BUCKET}/${key}`, "--remote", "--file", filePath];
-  if (contentType) args.push("--content-type", contentType);
-  if (cacheControl) args.push("--cache-control", cacheControl);
-  wrangler(args);
+async function s3Env(fetchImpl) {
+  const { token, account } = cloudflareEnv();
+  const response = await fetchImpl(
+    `https://api.cloudflare.com/client/v4/accounts/${account}/tokens/verify`,
+    { headers: { authorization: `Bearer ${token}` } },
+  );
+  const body = await response.json();
+  if (!body.success) {
+    throw new Error(`Verifying the Cloudflare token failed with ${response.status}: ${JSON.stringify(body.errors)}`);
+  }
+  return {
+    AWS_ACCESS_KEY_ID: body.result.id,
+    AWS_SECRET_ACCESS_KEY: createHash("sha256").update(token).digest("hex"),
+    AWS_ENDPOINT_URL: `https://${account}.r2.cloudflarestorage.com`,
+    AWS_DEFAULT_REGION: "auto",
+    AWS_REQUEST_CHECKSUM_CALCULATION: "when_required",
+  };
+}
+
+export async function putObject(key, filePath, { contentType, cacheControl }, { fetchImpl = globalThis.fetch, run = execFileSync } = {}) {
+  run("aws", ["s3", "cp", filePath, `s3://${BUCKET}/${key}`, "--only-show-errors", "--content-type", contentType, "--cache-control", cacheControl], {
+    stdio: "inherit",
+    env: { ...process.env, ...await s3Env(fetchImpl) },
+  });
 }
 
 export function deleteObject(key) {

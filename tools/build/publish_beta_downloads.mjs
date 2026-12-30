@@ -66,13 +66,13 @@ export async function publishBetaDownloads(platform, label, filePaths, webDir, o
     const key = `${prefix}${name}`;
     keepKeys.push(key);
     const contentType = CONTENT_TYPES[extname(name)] ?? "application/octet-stream";
-    put(key, filePath, { contentType, cacheControl: "public, max-age=31536000, immutable" });
+    await put(key, filePath, { contentType, cacheControl: "public, max-age=31536000, immutable" });
     if (PLATFORMS[platform].latest) {
       const versioned = `capycanvas-${label}-`;
       if (!name.startsWith(versioned)) throw new Error(`Beta asset ${name} does not start with ${versioned}`);
       const latestKey = `${prefix}capycanvas-beta-${name.slice(versioned.length)}`;
       keepKeys.push(latestKey);
-      put(latestKey, filePath, { contentType, cacheControl: "no-cache" });
+      await put(latestKey, filePath, { contentType, cacheControl: "no-cache" });
     }
   }
 
@@ -84,7 +84,7 @@ export async function publishBetaDownloads(platform, label, filePaths, webDir, o
   try {
     const indexPath = join(workDir, "index.html");
     writeFileSync(indexPath, renderIndexHtml(platform, label, names));
-    put(indexKey, indexPath, {
+    await put(indexKey, indexPath, {
       contentType: "text/html; charset=utf-8",
       cacheControl: "public, max-age=300",
     });

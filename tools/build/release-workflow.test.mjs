@@ -5,6 +5,7 @@ import { test } from "node:test";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { putObject } from "./cloudflare_r2.mjs";
 import { publishBetaDownloads, renderIndexHtml } from "./publish_beta_downloads.mjs";
 
 const root = fileURLToPath(new URL("../../", import.meta.url));
@@ -565,6 +566,37 @@ test("Mac and Windows beta packages, including the Windows ZIPs, also go up unde
     ["beta-downloads/mac/capycanvas-1.2.0-beta.8-macos-arm64.dmg", "application/x-apple-diskimage", "public, max-age=31536000, immutable"],
     ["beta-downloads/mac/capycanvas-beta-macos-arm64.dmg", "application/x-apple-diskimage", "no-cache"],
   ]);
+});
+
+test("beta downloads of any size upload through R2's S3 interface with the Cloudflare token's own key", async (t) => {
+  const names = ["CLOUDFLARE_API_TOKEN", "CLOUDFLARE_ACCOUNT_ID"];
+  const saved = names.map(name => process.env[name]);
+  t.after(() => names.forEach((name, i) => saved[i] === undefined ? delete process.env[name] : process.env[name] = saved[i]));
+  [process.env.CLOUDFLARE_API_TOKEN, process.env.CLOUDFLARE_ACCOUNT_ID] = ["token-value", "account"];
+  const runs = [];
+  const run = (...args) => runs.push(args);
+  const opts = { contentType: "application/vnd.android.package-archive", cacheControl: "no-cache" };
+  const verify = body => async (url, { headers }) => {
+    assert.equal(url, "https://api.cloudflare.com/client/v4/accounts/account/tokens/verify");
+    assert.equal(headers.authorization, "Bearer token-value");
+    return { status: body.success ? 200 : 401, json: async () => body };
+  };
+  await putObject("beta-downloads/android/a.apk", "dist/a.apk", opts, { fetchImpl: verify({ success: true, result: { id: "token-id" } }), run });
+  const [[command, args, { env }]] = runs;
+  assert.equal(command, "aws");
+  assert.deepEqual(args, ["s3", "cp", "dist/a.apk", "s3://capycanvas-downloads/beta-downloads/android/a.apk", "--only-show-errors", "--content-type", opts.contentType, "--cache-control", opts.cacheControl]);
+  assert.equal(env.AWS_ACCESS_KEY_ID, "token-id");
+  assert.equal(env.AWS_SECRET_ACCESS_KEY, "e6c02a5742ea9d4de588eb9b9de7bed43dc17011552186bed3e98b2c5958ff4a");
+  assert.equal(env.AWS_ENDPOINT_URL, "https://account.r2.cloudflarestorage.com");
+  await assert.rejects(putObject("k", "f", opts, { fetchImpl: verify({ success: false, errors: ["denied"] }), run }), /failed with 401: \["denied"\]/);
+  assert.equal(runs.length, 1);
+});
+
+test("one platform's failed beta download never skips another platform's", () => {
+  const steps = job(release, "beta-downloads").split(/^      - /m).slice(1);
+  const publishing = ["windows", "mac"].flatMap(platform => steps.filter(step => step.includes(`has_${platform} == 'true'`)));
+  assert.equal(publishing.length, 4);
+  for (const step of publishing) assert.match(step, /if: \$\{\{ !cancelled\(\) && /);
 });
 
 test("flatpak-beta-publish runs only on signed Linux betas and uses the cloudflare queue", () => {
