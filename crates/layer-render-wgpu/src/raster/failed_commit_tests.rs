@@ -117,3 +117,93 @@ fn every_layer_root_reader_shows_the_resident_layer_while_its_root_is_refused() 
     crate::test_support::submit_settled(&mut r,crate::test_support::packet(document.scene(),extent));
     assert_eq!(r.current_raster_version(target,RasterPlane::Color,[0,0]).unwrap().matches(&shown),Some(true),"a frame with a refused root keeps the resident layer");
 }
+
+#[test]
+fn a_failed_root_without_a_runtime_entry_keeps_a_multi_turn_restore_from_restarting() {
+    let extent = [5 * PAGE_SIZE, 4 * PAGE_SIZE];
+    let tiles: Vec<[u32; 2]> = (0..17u32).map(|index| [index % 5, index / 5]).collect();
+    let mut artwork = layer_core::authored::Artwork::new(extent).unwrap();
+    let (_, stored) = crate::test_support::add_paint(&mut artwork, "Stored", extent);
+    let (_, failed_first) = crate::test_support::add_paint(&mut artwork, "Failed first", extent);
+    let document = layer_core::Document::from_artwork(artwork).unwrap();
+    let color = document.composition().color;
+    let raster_with = |salt: u8| {
+        RasterRevision::backed(RasterData {
+            tiles: tiles.iter().map(|&coordinate| {
+                let bytes: Vec<u8> = (0..layer_core::raster::TILE_SIZE * layer_core::raster::TILE_SIZE)
+                    .flat_map(|i| [(i as u8).wrapping_add(salt), (i >> 8) as u8, (coordinate[0] * 17 + coordinate[1] * 31) as u8, 255])
+                    .collect();
+                (TileKey { plane: RasterPlane::Color, coordinate }, RasterTile::backed(TileBlob::encode(color.paint_descriptor(), &bytes).unwrap()))
+            }).collect(),
+            watercolor: None,
+        })
+    };
+    let refused_root = || {
+        let root = RasterRevision::pending();
+        root.publish(Err("Not enough memory to submit the raster edit".into())).unwrap();
+        root
+    };
+    let mut document = document;
+    document.apply(layer_core::Edit::SetRaster { target: stored, revision: raster_with(1) }).unwrap();
+    document.apply(layer_core::Edit::SetRaster { target: failed_first, revision: refused_root() }).unwrap();
+
+    let dabs: Vec<_> = tiles.iter().map(|&[x, y]| {
+        crate::tests::test_dab([(x * PAGE_SIZE + PAGE_SIZE / 2) as f32, (y * PAGE_SIZE + PAGE_SIZE / 2) as f32], [0.2, 0.4, 0.8, 1.0], 1.0)
+    }).collect();
+    let batch = layer_render::DabBatch {
+        dab_count: dabs.len() as u32,
+        stroke_start: true,
+        stroke_end: false,
+        ..crate::test_support::dab_batch(stored, crate::layer_tests::preset_style(layer_core::DefaultBrushPreset::GPen), layer_core::Rect::from_extent(extent))
+    };
+
+    let mut r = WgpuRasterizer::new_native_headless(color).unwrap();
+    let drive = |r: &mut WgpuRasterizer, doc: &layer_core::Document, stroke_id: u64, label: &str| {
+        let batch = layer_render::DabBatch {
+            stroke_id: layer_core::StrokeId(stroke_id),
+            ..batch.clone()
+        };
+        let frame = FramePacket {
+            dabs: &dabs,
+            dab_batches: std::slice::from_ref(&batch),
+            ..crate::test_support::packet(doc.scene(), extent)
+        };
+        let deadline = std::time::Instant::now() + crate::READBACK_TIMEOUT;
+        let (mut held_turns, mut runnable_turns) = (0usize, 0usize);
+        loop {
+            r.poll_pending(frame.view).unwrap();
+            crate::test_support::pace(r);
+            match r.submission_turn(frame, None) {
+                layer_render::SubmissionTurn::Ready(ready) => {
+                    r.submit_ready(ready, frame).unwrap();
+                    break;
+                }
+                layer_render::SubmissionTurn::Held => {
+                    if r.restore_preflight.is_some() {
+                        held_turns += 1;
+                        if r.restore_preparation() == Some(crate::frame_demand::Outstanding::Runnable) {
+                            runnable_turns += 1;
+                            assert!(runnable_turns <= 32, "{label}: restore kept restarting instead of finishing across turns");
+                        }
+                    }
+                }
+                layer_render::SubmissionTurn::Refused(_, error) => panic!("{label}: unexpected refusal: {error}"),
+            }
+            assert!(std::time::Instant::now() < deadline, "{label}: timed out waiting for multi-turn restore");
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        assert!(held_turns >= 1, "{label}: restore must take at least two turns");
+    };
+
+    assert!(r.raster.is_none());
+    drive(&mut r, &document, 1, "missing raster runtime");
+    assert!(r.raster.is_some());
+
+    let mut artwork = document.artwork.clone();
+    let (_, failed_second) = crate::test_support::add_paint(&mut artwork, "Failed second", extent);
+    let mut document = layer_core::Document::from_artwork(artwork).unwrap();
+    document.apply(layer_core::Edit::SetRaster { target: stored, revision: raster_with(2) }).unwrap();
+    document.apply(layer_core::Edit::SetRaster { target: failed_second, revision: refused_root() }).unwrap();
+    assert!(!r.raster.as_ref().unwrap().targets.contains_key(&failed_second));
+    drive(&mut r, &document, 2, "missing target entry");
+}

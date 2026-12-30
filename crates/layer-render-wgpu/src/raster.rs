@@ -579,8 +579,8 @@ impl ResidentRoots {
 
 impl WgpuRasterizer {
     pub(crate) fn resident_root(&mut self, target: SourceTarget) -> RasterRevision {
-        let Some(runtime) = self.raster.as_mut() else { return RasterRevision::default() };
-        let Some(current) = runtime.targets.get_mut(&target) else { return RasterRevision::default() };
+        let Some(runtime) = self.raster.as_mut() else { return self.empty_root.clone() };
+        let Some(current) = runtime.targets.get_mut(&target) else { return self.empty_root.clone() };
         if refused_root(&current.revision) {
             current.revision = RasterRevision::backed(current.contents.data().as_ref().clone());
             runtime.generation += 1;
