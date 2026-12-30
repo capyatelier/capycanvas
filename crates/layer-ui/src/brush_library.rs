@@ -2907,9 +2907,11 @@ impl ToolMemory {
 
     pub fn move_brushes(&mut self, ids: &[u32], destination: SetKey, index: Option<usize>, l: &Localizer) -> Result<bool, String> {
         let resolved = ResolvedLibrary::of(self);
-        let unique = dedup_ids(ids);
-        let moving: HashSet<u32> = unique.iter().copied().collect();
+        let mut unique = dedup_ids(ids);
         resolved.check_brushes_destination(self, &unique, destination, true, l)?;
+        if index.is_none() { unique.retain(|&id| resolved.set_of(id) != Some(destination)); }
+        if unique.is_empty() { return Ok(false); }
+        let moving: HashSet<u32> = unique.iter().copied().collect();
         let sources: BTreeSet<SetKey> = unique.iter().filter_map(|&id| resolved.set_of(id)).collect();
         let before_dest = resolved.brushes_of(destination).to_vec();
         for src in &sources {

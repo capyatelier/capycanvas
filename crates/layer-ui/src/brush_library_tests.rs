@@ -3377,3 +3377,24 @@ fn delete_takes_only_the_brushes_the_menu_was_opened_on() {
     brush_settings(&mut s, BrushSettingsAction::Undo).unwrap();
     assert_eq!(crate::ResolvedLibrary::of(&s.tools).brushes_of(set), [copy]);
 }
+
+#[test]
+fn moving_a_brush_to_the_set_it_is_in_changes_nothing() {
+    use crate::{BrushLibraryAction, SetKey};
+
+    let mut s = open_brush_library(DefaultBrushPreset::GPen);
+    let pen = SetKey::Builtin(ToolGroup::Pen);
+    let brushes = crate::ResolvedLibrary::of(&s.tools).brushes_of(pen).to_vec();
+    let elsewhere = DefaultBrushPreset::Pencil as u32;
+    let (before, step) = (s.tools.clone(), s.brush_history.latest_step_id());
+    let move_to_pen = |s: &mut UiSession<Recorder>, ids: &[u32]| {
+        brush_library(s, BrushLibraryAction::MoveBrushes { ids: ids.into(), destination: pen, index: None }).unwrap();
+    };
+    move_to_pen(&mut s, &brushes[..1]);
+    move_to_pen(&mut s, &brushes[..2]);
+    assert_eq!((&*s.tools, s.brush_history.latest_step_id()), (&before, step));
+
+    move_to_pen(&mut s, &[brushes[0], elsewhere]);
+    let joined: Vec<u32> = brushes.iter().copied().chain([elsewhere]).collect();
+    assert_eq!(crate::ResolvedLibrary::of(&s.tools).brushes_of(pen), joined, "only the brush from another set moves");
+}
