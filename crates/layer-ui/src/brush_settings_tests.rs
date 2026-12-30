@@ -5942,3 +5942,30 @@ fn pickup_is_on_the_mixing_page_of_every_mixing_stamp_and_changes_no_built_in_br
         }
     }
 }
+
+#[test]
+fn a_type_change_keeps_unsaved_values_within_the_range_of_the_new_type() {
+    let l = Localizer::shared(UiLanguage::English);
+    let mut limited = std::collections::BTreeSet::new();
+    for preset in DefaultBrushPreset::ALL {
+        let id = preset as u32;
+        let own = crate::tools::ToolMemory::default().brush(id).unwrap();
+        let Some(from) = BrushType::of(&own) else { continue };
+        for to in BrushType::ALL.into_iter().filter(|to| *to != from) {
+            let mut tools = crate::tools::ToolMemory::default();
+            tools.set_brush_type(id, to).unwrap();
+            let target = tools.type_defaults(id).unwrap();
+            for (setting, end) in tool_settings::every_id().flat_map(|setting| [(setting, -1e6), (setting, 1e6)]) {
+                let value = tool_settings::within(&own, setting, end);
+                if value == end || !tool_settings::supports(&target, setting) || tool_settings::within(&target, setting, value) == value { continue; }
+                let mut tools = crate::tools::ToolMemory::default();
+                if tools.set_override(id, setting, value, &l).is_err() { continue; }
+                tools.set_brush_type(id, to).unwrap();
+                let brush = tools.brush(id).unwrap_or_else(|why| panic!("{preset:?} {setting} {value} as {to:?}: {why}"));
+                assert_eq!(tool_settings::value(&brush, setting), Some(tool_settings::within(&target, setting, value)), "{preset:?} {setting} as {to:?}");
+                limited.insert(setting);
+            }
+        }
+    }
+    assert!(limited.contains("grain_depth"), "{limited:?}");
+}

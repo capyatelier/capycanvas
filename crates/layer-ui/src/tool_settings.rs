@@ -2416,6 +2416,14 @@ pub(crate) fn every_id() -> impl Iterator<Item = &'static str> {
 pub(crate) fn every_saved_id() -> std::collections::BTreeSet<&'static str> {
     every_id().chain(V4_COMMON.iter().chain(V4_STAMP).copied()).chain(["pressure_smoothing", "spacing_offset_px", "burnt_edge", "wet_edge"]).collect()
 }
+pub(crate) fn within(brush: &BrushSnapshot, id: &str, value: f32) -> f32 {
+    let range = match dynamic(id) {
+        Some(entry) => Some(dynamic_numeric(brush, &entry)),
+        None => DEFINITIONS.iter().find(|d| d.id == id).map(|d| d.numeric(brush)),
+    };
+    range.map_or(value, |range| value.clamp(range.min as f32, range.max as f32))
+}
+
 pub(crate) fn supports_stored(brush: &BrushSnapshot, id: &str) -> bool {
     V4_COMMON.contains(&id) || id == "pressure_smoothing"
         || (brush.is_stamp()

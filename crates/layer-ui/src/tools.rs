@@ -1471,6 +1471,7 @@ impl ToolMemory {
     fn prune_for_type(&mut self, id: u32, target: &BrushSnapshot) {
         if let Some(values) = self.overrides.get_mut(&id) {
             values.retain(|key, _| crate::tool_settings::supports(target, key) || crate::tool_settings::supports_stored(target, key));
+            for (key, value) in values.iter_mut() { *value = crate::tool_settings::within(target, key, *value); }
             if values.is_empty() {
                 self.overrides.remove(&id);
             }
