@@ -7,7 +7,6 @@ mod window;
 pub(crate) use window::{Window, WindowPipelines};
 
 pub(super) const MAX_LEVEL: u32 = PAGE_SIZE.ilog2();
-pub(super) const MAX_FINE_LEVEL: i32 = 7;
 const MIP_COUNT: u32 = MAX_LEVEL + 1;
 pub(super) const MAX_SIDE: u32 = 512;
 pub(super) const MAX_VIEW_LEVEL: i32 = 4;

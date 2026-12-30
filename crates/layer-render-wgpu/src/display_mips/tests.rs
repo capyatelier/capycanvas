@@ -201,12 +201,12 @@ fn signed_view_levels_and_fine_windows_scale_past_one_hundred_percent() {
         (128.0, -7),
         (256.0, -7),
     ] {
-        assert_eq!(view_level_signed(at(zoom), -MAX_FINE_LEVEL, 4), Some(expected), "zoom {zoom}");
+        assert_eq!(view_level_signed(at(zoom), -7, 4), Some(expected), "zoom {zoom}");
     }
     assert_eq!(view_level_signed(at(4.0), 0, 4), Some(0));
 
     let extent = [4000, 3000];
-    for level in -MAX_FINE_LEVEL..=0 {
+    for level in -7..=0 {
         let span = cell_span(level);
         let bounds = PixelRect::new(1024, 512, 1024 + span, 512 + span);
         let plan = Plan::window(extent, level, bounds);

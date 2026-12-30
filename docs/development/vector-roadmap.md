@@ -20,7 +20,7 @@ code.
 - path selection from Transform and the Operation tile, the canvas bars for
   selected paths and points, and Edit points;
 - recoloring and resizing the selection from the color panel and Size slider;
-- path commands, Simplify, sharp rendering past 100% zoom and SVG export.
+- path commands, Simplify and SVG export.
 
 ## Remaining from Phase 1
 
@@ -30,7 +30,7 @@ code.
 | Textured vector brushes | Pencils, markers and calligraphy pens on vector layers: a brush-path item kind rendered by the stamp engine ([design](../history/vector-layers-research.md#79-foundation-for-later-work)). |
 | Line cleanup | Thicken and thin by brushing over lines, pinch, and redrawing part of a line, as Clip Studio's Correct line tool does. |
 | Vector workspace | A fourth built-in workspace with Pen, Eraser, Fill, Select paths and Shapes up front. Sketch and Paint already reach every vector tool, so add it only if painters ask. |
-| Tier qualification | Sharp zoom and the crowded-path rows on the reference tablets, recorded in the [tier tables](../PERFORMANCE_TARGETS.md). |
+| Tier qualification | The crowded-path rows on the reference tablets, recorded in the [tier tables](../PERFORMANCE_TARGETS.md). |
 
 The default vector eraser mode is still open. Erase touched part is the
 default; Erase up to intersection is the feature painters praise most in Clip

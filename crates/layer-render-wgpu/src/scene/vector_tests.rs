@@ -2037,52 +2037,6 @@ fn paths_derived_off_the_canvas_thread_wake_the_held_bake_after_their_last_chunk
 }
 
 #[test]
-fn vector_layers_render_sharp_past_one_hundred_percent_zoom() {
-    let extent = [400u32, 300u32];
-    let diag = stroke(1, &[[100., 100.], [200., 200.]], 2., [0., 0., 0., 1.]);
-    let (editor, _) = document(extent, vec![diag]);
-    let mut r = WgpuRasterizer::new_native_headless(editor.document().composition().color).unwrap();
-    let (tex, target) = create_color_target(&r.device, [256, 256], "sharp zoom present");
-    let mut presenter = crate::test_support::float_presenter(&r);
-    presenter.set_target_retention(crate::TargetRetention::Kept);
-
-    for (zoom, expected_level) in [(4.0f32, -2), (8.0f32, -3), (16.0f32, -4)] {
-        let view = layer_render::ViewState {
-            width_px: 256,
-            height_px: 256,
-            document_to_surface: [zoom, 0., 0., zoom, 128. - 150. * zoom, 128. - 150. * zoom],
-        };
-        submit_ready(&mut r, FramePacket { view, ..packet(editor.document().scene(), extent) });
-        assert_eq!(r.scale_display.as_ref().unwrap().plan.level, expected_level, "zoom {zoom}");
-        pollster::block_on(presenter.prepare(&r)).unwrap();
-        presenter.present(&r, &target, view, [1., 1., 1., 1.]).unwrap();
-        r.wait_idle().unwrap();
-        let shown = float_pixels(&r, &tex);
-        let center_row = 128usize;
-        let transitions: usize = (0..255)
-            .filter(|&x| (shown[center_row * 256 + x][0] - shown[center_row * 256 + x + 1][0]).abs() > 0.05)
-            .count();
-        assert!(transitions >= 2, "zoom {zoom}: diagonal stroke must be visible across viewport center");
-        if zoom == 8.0 {
-            let inside = shown[120 * 256 + 130][0];
-            let outside = shown[120 * 256 + 133][0];
-            assert!(inside < 0.1 && outside > 0.9, "800% diagonal edge must transition within 3 surface pixels (0.375 doc px), got inside={inside} outside={outside}");
-            let shifted_inside = shown[124 * 256 + 134][0];
-            let shifted_outside = shown[124 * 256 + 137][0];
-            assert!(shifted_inside < 0.1 && shifted_outside > 0.9, "800% diagonal edge must step smoothly at sub-doc y+4, got inside={shifted_inside} outside={shifted_outside}");
-        }
-    }
-
-    let mut raster_art = layer_core::authored::Artwork::new(extent).unwrap();
-    crate::test_support::add_paint(&mut raster_art, "Paint", extent);
-    let raster_doc = layer_core::Document::from_artwork(raster_art).unwrap();
-    let mut rr = WgpuRasterizer::new_native_headless(raster_doc.composition().color).unwrap();
-    let view = layer_render::ViewState { width_px: 256, height_px: 256, document_to_surface: [4., 0., 0., 4., -400., -400.] };
-    submit_ready(&mut rr, FramePacket { view, ..packet(raster_doc.scene(), extent) });
-    assert_eq!(rr.scale_display.as_ref().unwrap().plan.level, 0, "raster-only drawings stay at level 0");
-}
-
-#[test]
 fn canvas_pixels_become_flat_squares_when_enlarged_with_or_without_vector_layers() {
     let extent = [64u32, 64u32];
     let dark = |x: u32, y: u32| (x + y).is_multiple_of(2);
@@ -2120,7 +2074,7 @@ fn canvas_pixels_become_flat_squares_when_enlarged_with_or_without_vector_layers
 }
 
 #[test]
-fn sharp_zoom_bounds_memory_to_visible_area_on_large_canvas() {
+fn a_close_zoom_bounds_memory_to_the_visible_area_of_a_large_canvas() {
     let extent = [4000u32, 3000u32];
     let records = vec![
         shape(1, [0., 0., 4000., 3000.], [0.9, 0.85, 0.8, 1.]),
@@ -2137,13 +2091,13 @@ fn sharp_zoom_bounds_memory_to_visible_area_on_large_canvas() {
     };
     submit_ready(&mut r, FramePacket { view: view_at(2000., 1500.), ..packet(editor.document().scene(), extent) });
     let cache = r.scale_display.as_ref().unwrap();
-    assert_eq!(cache.plan.level, -4);
-    assert!(cache.plan.size[0] <= 2048 && cache.plan.size[1] <= 2048, "1600% window {:?} must stay bounded to visible area", cache.plan.size);
+    assert_eq!(cache.plan.level, 0);
+    assert!(cache.plan.size[0] <= 768 && cache.plan.size[1] <= 768, "1600% window {:?} must stay bounded to visible area", cache.plan.size);
     let derived_bytes: usize = r.scene.as_ref().unwrap().vectors.layers.values().map(|l| l.derived_bytes).sum();
     assert!(derived_bytes < 8 << 20, "1600% derived geometry {derived_bytes} bytes must stay bounded to visible chunks");
     assert!(r.scene.as_ref().unwrap().vectors.storage_bytes() < 32 << 20);
 
-    let panned = view_at(2120., 1590.);
+    let panned = view_at(3000., 2250.);
     submit_ready(&mut r, FramePacket { view: panned, composite_all: false, ..packet(editor.document().scene(), extent) });
     let mut fresh = WgpuRasterizer::new_native_headless(editor.document().composition().color).unwrap();
     submit_ready(&mut fresh, FramePacket { view: panned, ..packet(editor.document().scene(), extent) });
@@ -2152,100 +2106,30 @@ fn sharp_zoom_bounds_memory_to_visible_area_on_large_canvas() {
 }
 
 #[test]
-fn mixed_raster_and_vector_at_high_zoom_has_no_border_halo_or_tile_seam() {
-    let extent = [512u32, 256u32];
-    let mut artwork = layer_core::authored::Artwork::new(extent).unwrap();
-    let (paint_layer, _) = crate::test_support::add_paint(&mut artwork, "Paint", extent);
-    let source = layer_core::color::source::rgba8_source(extent, |_, _| [220, 40, 40, 255]);
-    let paint_id = match artwork.occurrences.get(paint_layer).unwrap().content {
-        layer_core::authored::OccurrenceContent::Paint(id) => id,
-        _ => unreachable!(),
-    };
-    artwork.paint.get_mut(paint_id).unwrap().base = Some(layer_core::authored::PaintBase::new(source.into()));
-    let mut editor = layer_core::Editor::new(layer_core::Document::from_artwork(artwork).unwrap());
-    let (_, edit) = editor.document().create_vector_layer_edit(
-        "Ink",
-        VectorObject::from_records(vec![stroke(1, &[[10., 180.], [500., 220.]], 4., [0., 0., 0., 1.])]),
-        None,
-        0,
-    ).unwrap();
-    editor.perform(edit).unwrap();
-
-    let mut r = WgpuRasterizer::new_native_headless(editor.document().composition().color).unwrap();
-    let edge_view = layer_render::ViewState { width_px: 256, height_px: 256, document_to_surface: [4., 0., 0., 4., 0., 0.] };
-    submit_ready(&mut r, FramePacket { view: edge_view, ..packet(editor.document().scene(), extent) });
-    let cache = r.scale_display.as_ref().unwrap();
-    assert_eq!(cache.plan.level, -2);
-    let pixels = display(&r);
-    let w = cache.plan.size[0] as usize;
-    for y in 0..16 {
-        for x in 0..8 {
-            let p = pixels[y * w + x];
-            assert!(p[3] > 0.99, "border texel ({x},{y}) must not have transparent halo: {p:?}");
-            assert!(p[0] > 0.5 && p[1] < 0.1, "border texel ({x},{y}) keeps solid red: {p:?}");
-        }
-    }
-
-    let seam_view = layer_render::ViewState { width_px: 256, height_px: 256, document_to_surface: [4., 0., 0., 4., 128. - 256. * 4., 0.] };
-    submit_ready(&mut r, FramePacket { view: seam_view, composite_all: false, ..packet(editor.document().scene(), extent) });
-    let cache = r.scale_display.as_ref().unwrap();
-    assert_eq!(cache.plan.level, -2);
-    let pixels = display(&r);
-    let w = cache.plan.size[0] as usize;
-    let bx = ((256 - cache.plan.bounds.min_x()) * 4) as usize;
-    for y in 0..16 {
-        for x in (bx - 4)..(bx + 4) {
-            let p = pixels[y * w + x];
-            assert!(p[3] > 0.99, "tile seam texel ({x},{y}) must stay opaque: {p:?}");
-            assert!(p[0] > 0.5 && p[1] < 0.1, "tile seam texel ({x},{y}) must stay uniform red: {p:?}");
-        }
-    }
-}
-
-#[test]
-fn zooming_past_one_hundred_percent_keeps_finer_stand_in_and_sharp_vector_motion() {
+fn moving_a_path_in_a_close_view_settles_to_the_exact_render() {
     let extent = [2048u32, 1536u32];
     let (mut editor, layer) = document(extent, vec![
         stroke(1, &[[880., 680.], [1120., 840.]], 4., [0.1, 0.2, 0.8, 1.]),
         shape(2, [920., 700., 1060., 820.], [0.9, 0.4, 0.1, 0.9]),
     ]);
     let mut r = WgpuRasterizer::new_native_headless(editor.document().composition().color).unwrap();
-    let v1 = layer_render::ViewState { width_px: 1280, height_px: 960, document_to_surface: [1., 0., 0., 1., 640. - 1000., 480. - 760.] };
-    let v4 = layer_render::ViewState { width_px: 1280, height_px: 960, document_to_surface: [4., 0., 0., 4., 640. - 1000. * 4., 480. - 760. * 4.] };
-    submit_ready(&mut r, FramePacket { view: v1, ..packet(editor.document().scene(), extent) });
-    assert_eq!(r.scale_display.as_ref().unwrap().plan.level, 0);
-
-    let deadline = std::time::Instant::now() + crate::READBACK_TIMEOUT;
-    r.frame_pace.pin(0., [crate::scene::PASS_TAPS; 2]);
-    loop {
-        r.submit(FramePacket { view: v4, composite_all: false, ..packet(editor.document().scene(), extent) }).unwrap();
-        r.wait_idle().unwrap();
-        assert_eq!(r.scale_display.as_ref().unwrap().plan.level, -2);
-        let page = r.presentation_page(Some(v4)).expect("zoomed transition must remain presentable");
-        if page.is_whole() { break; }
-        assert!(page.covers_view(), "a gap in the finer view shows nothing");
-        let (stand_in, whole_picture) = (page.stand_in_scale(), page.next_scale() / 2.);
-        assert!(if stand_in != 0. { stand_in == 1. } else { whole_picture <= 1. }, "zooming 1x->4x must keep the level-0 picture while finer cells refine: stand-in {stand_in}, whole picture {whole_picture}");
-        assert!(std::time::Instant::now() < deadline, "level -2 must finish refining within timeout");
-    }
-    crate::test_support::pace(&mut r);
-    submit_ready(&mut r, FramePacket { view: v4, composite_all: false, ..packet(editor.document().scene(), extent) });
+    let close = layer_render::ViewState { width_px: 1280, height_px: 960, document_to_surface: [4., 0., 0., 4., 640. - 1000. * 4., 480. - 760. * 4.] };
+    submit_ready(&mut r, FramePacket { view: close, ..packet(editor.document().scene(), extent) });
 
     let items: Arc<std::collections::BTreeSet<ItemId>> = Arc::new(std::collections::BTreeSet::from([ItemId(1)]));
     let offset = [12., -8.];
     r.set_vector_selection(Some(&layer_core::authored::VectorItemSelection { layer, items: items.clone() }));
     r.set_vector_motion(Some(layer_render::VectorMotion { owner: layer, items: items.clone(), transform: translation(offset) }));
-    submit_ready(&mut r, FramePacket { view: v4, composite_all: false, ..packet(editor.document().scene(), extent) });
-    assert_eq!(r.scale_display.as_ref().unwrap().plan.level, -2);
+    submit_ready(&mut r, FramePacket { view: close, composite_all: false, ..packet(editor.document().scene(), extent) });
 
     let object = editor.document().scene().vector_layer(layer).unwrap();
     let moved = object.transform_items(&items, translation(offset), false).unwrap();
     editor.perform(editor.document().vector_object_edit(layer, moved).unwrap()).unwrap();
     r.set_vector_motion(None);
     r.set_vector_selection(None);
-    submit_ready(&mut r, FramePacket { view: v4, composite_all: true, ..packet(editor.document().scene(), extent) });
+    submit_ready(&mut r, FramePacket { view: close, composite_all: true, ..packet(editor.document().scene(), extent) });
     let mut fresh = WgpuRasterizer::new_native_headless(editor.document().composition().color).unwrap();
-    submit_ready(&mut fresh, FramePacket { view: v4, ..packet(editor.document().scene(), extent) });
+    submit_ready(&mut fresh, FramePacket { view: close, ..packet(editor.document().scene(), extent) });
     assert!(max_error(&display(&r), &display(&fresh)) < HALF_FLOAT_ROUNDING);
 }
 
@@ -5702,4 +5586,35 @@ fn editing_a_vector_layer_and_zooming_out_settles_with_exact_cells() {
     let rest_counts = crate::test_support::PassCounts::snapshot();
     submit_ready(&mut r, FramePacket { view: view_at(0.5), composite_all: false, ..packet(editor.document().scene(), extent) });
     assert_eq!(crate::test_support::PassCounts::snapshot().delta(rest_counts).destination_units, 0, "settled 50% edit evaluates no extra cells at rest");
+}
+
+#[test]
+fn a_zoomed_view_is_composed_alike_with_text_shown_or_hidden() {
+    let extent = [1366u32, 904u32];
+    let text = || VectorObject::from_records((0..12u64).map(|i| shape(i + 1, [200. + i as f64 * 60., 300., 240. + i as f64 * 60., 380.], [0.1, 0.1, 0.1, 1.])).collect());
+    let walk = |layers: usize, shown: bool| {
+        let mut artwork = layer_core::authored::Artwork::new(extent).unwrap();
+        let (photo, _) = crate::test_support::add_paint(&mut artwork, "Photo", extent);
+        let layer_core::authored::OccurrenceContent::Paint(paint) = artwork.occurrences.get(photo).unwrap().content else { unreachable!() };
+        artwork.paint.get_mut(paint).unwrap().base = Some(layer_core::authored::PaintBase::new(layer_core::color::source::rgba8_source(extent, |x, y| [x as u8, y as u8, (x ^ y) as u8, 255]).into()));
+        let mut editor = layer_core::Editor::new(layer_core::Document::from_artwork(artwork).unwrap());
+        for _ in 0..layers {
+            let (handle, edit) = editor.document().create_vector_layer_edit("Text", text(), None, 0).unwrap();
+            editor.perform(edit).unwrap();
+            let mut occurrence = editor.document().artwork.occurrences.get(handle).unwrap().clone();
+            occurrence.visible = shown;
+            let edit = layer_core::Edit::Occurrence(layer_core::authored::RecordChange::replace(&editor.document().artwork.occurrences, handle, Some(occurrence)).unwrap());
+            editor.perform(edit).unwrap();
+        }
+        let mut r = WgpuRasterizer::new_native_headless(editor.document().composition().color).unwrap();
+        [0.82f32, 3.4, 1.2, 4.5, 0.4, 2.2, 16., 1., 0.8].map(|zoom| {
+            let view = layer_render::ViewState { width_px: 1180, height_px: 820, document_to_surface: [zoom, 0., 0., zoom, 590. - 683. * zoom, 410. - 452. * zoom] };
+            submit_ready(&mut r, FramePacket { view, ..packet(editor.document().scene(), extent) });
+            let cache = r.scale_display.as_ref().unwrap();
+            assert!(cache.plan.level >= 0, "{layers} text layers, shown {shown}: {zoom}x is composed finer than the canvas at level {}", cache.plan.level);
+            assert!(r.presentation_page(Some(view)).unwrap().is_whole(), "{layers} text layers, shown {shown}: {zoom}x settles without a gap");
+            cache.plan
+        })
+    };
+    for layers in [1, 8] {assert!(walk(layers, true) == walk(layers, false), "{layers} text layers change the composed window");}
 }

@@ -325,10 +325,6 @@ pub(crate) struct Cache {
     staged: Vec<pages::Held>,
 }
 
-fn has_visible_vectors(scene: SceneView<'_>) -> bool {
-    scene.order().iter().any(|&handle| scene.visible(handle) && scene.vector_layer(handle).is_some())
-}
-
 fn requires_native_effects(scene:SceneView<'_>,level:i32)->bool {
     level<=0 && scene.order().iter().any(|handle|scene.visible(*handle)
         && scene.effect(*handle).is_some_and(|effect|
@@ -366,12 +362,7 @@ pub(crate) fn request(r: &WgpuRasterizer, packet: FramePacket<'_>) -> Result<Req
     if r.test.reference {
         return Ok(Request { plan: display_mips::Plan::at(packet.document_extent, 0), evaluation: Evaluation::Native });
     }
-    let min_level = if has_visible_vectors(packet.scene) && !requires_native_effects(packet.scene, 0) && r.transform_preview.is_none() {
-        -display_mips::MAX_FINE_LEVEL
-    } else {
-        0
-    };
-    let level = display_mips::view_level_signed(packet.view.document_to_surface, min_level, display_mips::MAX_VIEW_LEVEL).ok_or(GpuRasterError::InvalidExtent)?;
+    let level = display_mips::view_level_signed(packet.view.document_to_surface, 0, display_mips::MAX_VIEW_LEVEL).ok_or(GpuRasterError::InvalidExtent)?;
     let coarsest = display_mips::Plan::new(packet.document_extent)?.level;
     let limit = r.memory.display_limit();
     let mut sharpest = Err(GpuRasterError::ExtentUnsupported);

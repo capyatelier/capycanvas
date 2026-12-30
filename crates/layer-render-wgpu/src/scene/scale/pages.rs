@@ -976,7 +976,7 @@ impl Store {
     }
     #[cfg(test)]
     pub(super) fn written(&self,key:&Key,area:PixelRect)->PageSet {
-        let min_level = -display_mips::MAX_FINE_LEVEL;
+        let min_level = 0;
         let max_level = display_mips::MAX_LEVEL as i32;
         let idx = |level: i32| (level - min_level) as usize;
         let mut written:Vec<_>=(min_level..=max_level).map(PageSet::new).collect();
