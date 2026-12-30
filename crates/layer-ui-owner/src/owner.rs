@@ -1574,6 +1574,13 @@ impl OwnerRuntime {
         false
     }
 
+    fn admit_waiting_worker(&mut self, now_ns: u64, expedite: bool) {
+        if self.waiting_for_worker && self.worker_admits(now_ns, expedite) {
+            self.waiting_for_worker = false;
+            self.needs_present = true;
+        }
+    }
+
     fn navigating(&self, now_ns: u64, period_ns: u64) -> bool {
         self.pan_momentum.is_coasting()
             || (self.navigation_input_ns != 0
@@ -5147,6 +5154,7 @@ impl OwnerLoopState {
         if !post_navigating {
             self.rt.navigation_input_ns = 0;
         }
+        self.rt.admit_waiting_worker(after, false);
         let post_demand = self.rt.loop_demand(post_navigating, after);
         self.ui_deadline_ns = wait_deadline(post_demand);
         let post_ctx = self.rt.pace_context(after, post_period, post_navigating);
@@ -5363,10 +5371,7 @@ impl ModelApp for OwnerLoopState {
         self.rt.session.pause_effects(self.rt.backgrounded || self.rt.snapshot.progress.is_some() || self.rt.gallery.is_gallery_screen());
         if self.rt.pan_momentum.poll_release(now_ns) { self.rt.navigation_input_ns = now_ns; }
         let expedite = self.urgency.down && !self.down_expedited;
-        if self.rt.waiting_for_worker && self.rt.worker_admits(now_ns, expedite) {
-            self.rt.waiting_for_worker = false;
-            self.rt.needs_present = true;
-        }
+        self.rt.admit_waiting_worker(now_ns, expedite);
         let navigating = self.rt.navigating(now_ns, period_ns);
         self.rt.last_camera_moving = navigating;
         self.rt.loop_demand(navigating, now_ns)
@@ -9453,6 +9458,40 @@ mod tests {
         }
         assert_eq!(views, [target], "view change after unread memory refusal must reach the worker within one display interval (wake={wake:?}, waiting={})", owner.runtime().waiting_for_worker);
         assert_eq!(owner.session().engine().metrics().stroke_memory_refusals, 1);
+    }
+
+    #[test]
+    fn a_view_change_in_post_render_batch_while_settling_reaches_the_worker_within_one_display_interval() {
+        let mut owner = super::fixture::OwnerFixture::new([1200, 800]);
+        owner.turn();
+        owner.worker.report_startup(layer_render_wgpu::StartupProgress::COMPLETE);
+        owner.worker.show_drawing();
+        owner.settle(64);
+        owner.take_frames();
+        owner.worker.settle_merge(true);
+        owner.dispatch(UiAction::Invoke { command: layer_ui::CommandId::AddLayer });
+        owner.settle(64);
+        assert!(owner.runtime().waiting_for_worker);
+        owner.worker.take_views();
+        owner.dispatch(UiAction::Invoke { command: layer_ui::CommandId::ZoomOut });
+        owner.clock.advance_frame();
+        owner.deliver();
+        let first_view = owner.session().engine().view();
+        owner.dispatch(UiAction::Invoke { command: layer_ui::CommandId::ZoomIn });
+        let wake = owner.render_now();
+        owner.worker.handle_commands();
+        let mut views = owner.worker.take_views();
+        let second_view = owner.session().engine().view();
+        assert_ne!(second_view, first_view);
+        assert_eq!(views, [first_view]);
+        let deadline = owner.clock.now_ns().saturating_add(FRAME_NS);
+        if let Some(at) = wake && at <= deadline {
+            owner.clock.advance_ns(at.saturating_sub(owner.clock.now_ns()));
+            let _ = owner.render_now();
+            owner.worker.handle_commands();
+            views.extend(owner.worker.take_views());
+        }
+        assert_eq!(views.last(), Some(&second_view), "post-render view change must reach the worker within one display interval (wake={wake:?}, waiting={})", owner.runtime().waiting_for_worker);
     }
 
     #[test]
