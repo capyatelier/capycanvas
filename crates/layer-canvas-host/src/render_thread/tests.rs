@@ -2434,6 +2434,480 @@ fn a_new_view_is_shown_before_the_commands_behind_it() {
     assert_eq!(shown, 4, "commands behind a view kept it from the screen");
 }
 
+struct PresentGate {
+    state: std::sync::Mutex<(bool, u64)>,
+    resume: std::sync::Condvar,
+}
+
+impl Default for PresentGate {
+    fn default() -> Self {
+        Self { state: std::sync::Mutex::new((false, 0)), resume: std::sync::Condvar::new() }
+    }
+}
+
+impl PresentGate {
+    fn arm_pause(&self) {
+        self.state.lock().unwrap().0 = true;
+    }
+
+    fn step(&self) {
+        let mut state = self.state.lock().unwrap();
+        state.1 = state.1.wrapping_add(1);
+        self.resume.notify_all();
+    }
+
+    fn release(&self) {
+        let mut state = self.state.lock().unwrap();
+        state.0 = false;
+        state.1 = state.1.wrapping_add(1);
+        self.resume.notify_all();
+    }
+
+    fn wait_if_paused(&self) {
+        let mut state = self.state.lock().unwrap();
+        if !state.0 { return; }
+        let seen = state.1;
+        while state.0 && state.1 == seen {
+            state = self.resume.wait(state).unwrap();
+        }
+    }
+}
+
+struct GatedQuietParent(QuietParent, Arc<PresentGate>);
+
+impl CanvasParent for GatedQuietParent {
+    fn create_surface(&self, clock: Arc<FrameClock>) -> Result<Box<dyn CanvasSurface>, String> {
+        struct GatedSurface(Box<dyn CanvasSurface>, Arc<PresentGate>);
+        impl CanvasSurface for GatedSurface {
+            fn offscreen_format(&self) -> Option<wgpu::TextureFormat> { self.0.offscreen_format() }
+            fn on_offscreen_frame(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, texture: &wgpu::Texture, extent: [u32; 2]) {
+                self.0.on_offscreen_frame(device, queue, texture, extent);
+            }
+            fn on_offscreen_present(&mut self, extent: [u32; 2]) {
+                self.0.on_offscreen_present(extent);
+                self.1.wait_if_paused();
+            }
+            fn compositor_gpu(&mut self) -> Result<Option<String>, String> { self.0.compositor_gpu() }
+            fn target(&self) -> wgpu::SurfaceTargetUnsafe { self.0.target() }
+            fn describe_hdr(&mut self) -> Result<Option<HdrOutput>, String> { self.0.describe_hdr() }
+            fn compositor_describes_wide_color(&mut self) -> Result<bool, String> { self.0.compositor_describes_wide_color() }
+            fn describe_sdr(&mut self) -> Result<crate::display_color::ViewColor, String> { self.0.describe_sdr() }
+            fn dispatch(&mut self) -> Result<(), String> { self.0.dispatch() }
+            fn take_initial_commit(&mut self) -> bool { self.0.take_initial_commit() }
+            fn screen_color(&self) -> (u64, layer_color::screen::ScreenColor) { self.0.screen_color() }
+            fn feedback_pending(&self) -> bool { self.0.feedback_pending() }
+            fn watching_display(&self) -> bool { self.0.watching_display() }
+            fn set_clock(&mut self, clock: Arc<FrameClock>) { self.0.set_clock(clock); }
+            fn has_viewport(&self) -> bool { self.0.has_viewport() }
+            fn geometry(&mut self, geometry: Geometry) -> bool { self.0.geometry(geometry) }
+            fn initial_commit(&self) { self.0.initial_commit(); }
+            fn launch_frame(&self, completion: Arc<LaunchCompletion>) { self.0.launch_frame(completion); }
+            fn feedback(&mut self, frame: u64, feedback: FrameFeedback) { self.0.feedback(frame, feedback); }
+            fn set_viewport_crop(&mut self, extent: [u32; 2], scale: OutputScale) { self.0.set_viewport_crop(extent, scale); }
+        }
+        Ok(Box::new(GatedSurface(self.0.create_surface(clock)?, self.1.clone())))
+    }
+}
+
+struct SettlingCaptureFixture {
+    worker: RenderWorker,
+    document: layer_core::Document,
+    target: SourceTarget,
+    brush: layer_core::BrushSnapshot,
+    extent: [u32; 2],
+    viewport: [u32; 2],
+    unpublished: layer_core::raster::RasterRevision,
+    presented_rx: mpsc::Receiver<()>,
+    woke_rx: mpsc::Receiver<()>,
+    texels: PresentedTexels,
+    gate: Arc<PresentGate>,
+    total_pages: usize,
+}
+
+impl SettlingCaptureFixture {
+    fn start(initial_view: ViewState, cols: u32, rows: u32) -> Self {
+        use layer_core::raster::{RasterData, RasterPlane, RasterRevision, RasterTile, TILE_SIZE, TileBlob, TileKey};
+        struct SignalWake(mpsc::Sender<()>);
+        impl WakeHost for SignalWake {
+            fn wake_canvas(&self) { let _ = self.0.send(()); }
+            fn chrome_ready(&self, _: u64) { let _ = self.0.send(()); }
+            fn brush_stamp(&self, _: u64) { let _ = self.0.send(()); }
+            fn schedule_local(&self, work: Box<dyn FnOnce() + Send>) { work(); }
+        }
+        let total_pages = (cols * rows) as usize;
+        let extent = [cols * TILE_SIZE, rows * TILE_SIZE];
+        let viewport = [256, 256];
+        let mut document = layer_core::Document::new(
+            layer_core::authored::PortableId::random(),
+            extent[0],
+            extent[1],
+            layer_core::DocumentNames { paint: "Paint".into(), paper: "Paper".into() },
+        );
+        let target = document.working.target.unwrap();
+        let descriptor = RasterPlane::Color.descriptor(document.composition().color);
+        let mut tile_visible = vec![0u8; descriptor.byte_len([TILE_SIZE; 2]).unwrap()];
+        for y in 0..TILE_SIZE as usize {
+            for x in 0..TILE_SIZE as usize {
+                let off = (y * TILE_SIZE as usize + x) * 4;
+                let px = if x < 128 { [200, 40, 40, 255] } else { [40, 40, 200, 255] };
+                tile_visible[off..off + 4].copy_from_slice(&px);
+            }
+        }
+        let visible_tile = RasterTile::backed(TileBlob::encode(descriptor, &tile_visible).unwrap());
+        let mut initial_tiles = std::collections::BTreeMap::new();
+        initial_tiles.insert(TileKey { plane: RasterPlane::Color, coordinate: [0, 0] }, visible_tile);
+        let SourceTarget::Paint(handle) = target else { unreachable!() };
+        document.artwork.paint.get_mut(handle).unwrap().raster = RasterRevision::backed(RasterData { tiles: initial_tiles.into(), watercolor: None });
+
+        let platform = CanvasPlatform::test();
+        let localization = layer_ui::Localizer::shared(layer_ui::UiLanguage::English);
+        let (presented_tx, presented_rx) = mpsc::channel();
+        let (woke_tx, woke_rx) = mpsc::channel();
+        let texels = PresentedTexels::default();
+        let gate = Arc::new(PresentGate::default());
+        let parent = GatedQuietParent(
+            QuietParent(presented_tx, Arc::default(), Arc::default(), true, Arc::default(), texels.clone()),
+            gate.clone(),
+        );
+        let mut worker = RenderWorker::new_with_host(
+            &ctk_loop::ThreadLoopHost::with_condvars(Arc::new(platform.monotonic_ns)),
+            ctk_loop::LoopStage(0),
+            platform,
+            parent,
+            None,
+            Arc::new(SignalWake(woke_tx)),
+            document.composition().color,
+            localization,
+            None,
+            None,
+        ).unwrap();
+        worker.geometry = Some(Geometry { epoch: 0, position: [0, 0], scale: OutputScale::ONE, corner_radius: 0. });
+        let setup_deadline = std::time::Instant::now() + Duration::from_secs(30);
+        while !worker.ready().unwrap() {
+            assert!(woke_rx.recv_timeout(setup_deadline.saturating_duration_since(std::time::Instant::now())).is_ok());
+        }
+        let brush = layer_core::default_brush(layer_core::DefaultBrushPreset::Paintbrush);
+        worker.prepare_startup(document.clone(), brush.clone(), false).unwrap();
+        while !worker.paint_ready(&document, &brush, false) {
+            assert!(std::time::Instant::now() < setup_deadline);
+            let _ = worker.ready().unwrap();
+            let _ = woke_rx.recv_timeout(Duration::from_millis(10));
+        }
+        let submit_blank = |worker: &mut RenderWorker, doc: &layer_core::Document, reset: bool| {
+            worker.submit(FramePacket {
+                time_seconds: 0.0,
+                view: initial_view,
+                document_extent: extent,
+                scene: doc.scene(),
+                inspect_mask: None,
+                selection_overlays: None,
+                dabs: &[],
+                dab_batches: &[],
+                restore_rasters: &[],
+                stamp_publication: None,
+                reset_layers: reset,
+                commit_rasters: true,
+                composite_all: false,
+                blend_space: Default::default(),
+            }).unwrap();
+        };
+        submit_blank(&mut worker, &document, true);
+        let chrome_status = worker.chrome_status().clone();
+        while chrome_status.value.load(Ordering::Acquire) != CHROME_READY {
+            assert!(std::time::Instant::now() < setup_deadline);
+            let _ = worker.ready().unwrap();
+            if worker.in_flight.load(Ordering::Acquire) == 0 && worker.can_submit() && worker.next_frame() == FrameDemand::Work {
+                submit_blank(&mut worker, &document, false);
+            }
+            let _ = woke_rx.recv_timeout(Duration::from_millis(10));
+        }
+        worker.start_chrome(0).unwrap();
+        assert!(presented_rx.recv_timeout(setup_deadline.saturating_duration_since(std::time::Instant::now())).is_ok());
+        worker.send(Command::Wake).unwrap();
+        while !(worker.frames_idle() && worker.next_frame() != FrameDemand::Work) {
+            assert!(std::time::Instant::now() < setup_deadline);
+            let _ = worker.ready().unwrap();
+            if worker.in_flight.load(Ordering::Acquire) == 0 && worker.can_submit() && worker.next_frame() == FrameDemand::Work {
+                submit_blank(&mut worker, &document, false);
+            }
+            let _ = woke_rx.recv_timeout(Duration::from_millis(10));
+        }
+        while presented_rx.try_recv().is_ok() {}
+        *texels.lock().unwrap() = Some(Vec::new());
+
+        let style = layer_render::DabStyle::for_brush(&brush, layer_core::StrokeTool::Brush);
+        let make_dab = |x: f32, y: f32, radius: f32, color: [f32; 4]| Dab {
+            center: layer_core::Point { x, y },
+            radii: [radius; 2],
+            rotation: [1.0, 0.0],
+            dilution: 0.0,
+            motion: [0.0; 2],
+            color_rgba_linear: color,
+            flow: 1.0,
+            hardness: 1.0,
+            texture_sign: [1.0; 2],
+            material: [0.0, 0.0, 1.0, 0.0],
+            previous: [0.0; 4],
+            contact: [0.0; 4],
+            previous_contact: [0.0; 4],
+        };
+        let mut dabs = Vec::with_capacity(total_pages);
+        dabs.push(make_dab(192.0, 128.0, 48.0, [0.02, 0.9, 0.02, 1.0]));
+        for ty in 0..rows {
+            for tx in 0..cols {
+                if tx == 0 && ty == 0 { continue; }
+                dabs.push(make_dab(tx as f32 * TILE_SIZE as f32 + 128.0, ty as f32 * TILE_SIZE as f32 + 128.0, 8.0, [0.02, 0.9, 0.02, 1.0]));
+            }
+        }
+        let unpublished = RasterRevision::pending();
+        let batch = DabBatch {
+            preview_end: None,
+            stroke_id: layer_core::StrokeId(1),
+            target,
+            kind: layer_render::DabBatchKind::Persistent,
+            stroke_start: true,
+            stroke_end: true,
+            held_preview: false,
+            first_dab: 0,
+            dab_count: dabs.len() as u32,
+            first_stroke_dab: 0,
+            style,
+            damage: layer_core::Rect { min: layer_core::Point { x: 0.0, y: 0.0 }, max: layer_core::Point { x: extent[0] as f32, y: extent[1] as f32 } },
+        };
+        gate.arm_pause();
+        worker.submit(FramePacket {
+            time_seconds: 0.0,
+            view: initial_view,
+            document_extent: extent,
+            scene: document.scene(),
+            inspect_mask: None,
+            selection_overlays: None,
+            dabs: &dabs,
+            dab_batches: &[batch],
+            restore_rasters: &[],
+            stamp_publication: Some((target, &unpublished)),
+            reset_layers: false,
+            commit_rasters: true,
+            composite_all: false,
+            blend_space: Default::default(),
+        }).unwrap();
+        assert!(presented_rx.recv_timeout(Duration::from_secs(30)).is_ok(), "pen-up frame must present while settling begins");
+        assert!(worker.has_pending_submission(), "multi-chunk stamp stroke must enter settling on pen-up");
+        assert!(unpublished.try_data().is_none());
+        texels.lock().unwrap().as_mut().unwrap().clear();
+        Self { worker, document, target, brush, extent, viewport, unpublished, presented_rx, woke_rx, texels, gate, total_pages }
+    }
+
+    fn wait_presented_sample(&self, predicate: impl Fn([u8; 4]) -> bool) -> Option<([u8; 4], bool, bool)> {
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        loop {
+            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+            if remaining.is_zero() { return None; }
+            if self.presented_rx.recv_timeout(remaining).is_err() { return None; }
+            let sample = self.texels.lock().unwrap().as_ref().unwrap().last().copied().map(|[_, px]| px);
+            let settling = self.worker.has_pending_submission();
+            let unpublished_none = self.unpublished.try_data().is_none();
+            if let Some(px) = sample && predicate(px) {
+                return Some((px, settling, unpublished_none));
+            }
+            if !settling {
+                self.gate.step();
+                let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+                if self.presented_rx.recv_timeout(remaining).is_ok() {
+                    let sample = self.texels.lock().unwrap().as_ref().unwrap().last().copied().map(|[_, px]| px);
+                    if let Some(px) = sample && predicate(px) {
+                        return Some((px, self.worker.has_pending_submission(), self.unpublished.try_data().is_none()));
+                    }
+                }
+                return None;
+            }
+            self.gate.step();
+        }
+    }
+}
+
+impl Drop for SettlingCaptureFixture {
+    fn drop(&mut self) {
+        self.gate.release();
+        let retirement = self.worker.stop();
+        let stop_until = std::time::Instant::now() + Duration::from_secs(5);
+        while !retirement.is_complete() && std::time::Instant::now() < stop_until {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+}
+
+#[test]
+fn a_pan_and_undo_while_context_capture_waits_for_a_settling_stroke_show_before_the_stroke_finishes() {
+    let initial_view = ViewState { width_px: 256, height_px: 256, document_to_surface: [1., 0., 0., 1., 0., 0.] };
+    let mut fixture = SettlingCaptureFixture::start(initial_view, 28, 28);
+
+    let control_view = ViewState { width_px: fixture.viewport[0], height_px: fixture.viewport[1], document_to_surface: [1., 0., 0., 1., -16., 0.] };
+    fixture.worker.poll_pending(control_view).unwrap();
+    fixture.gate.step();
+    assert!(fixture.presented_rx.recv_timeout(Duration::from_secs(30)).is_ok(), "control pan before capture_context must present during settling");
+    assert!(fixture.worker.has_pending_submission() && fixture.unpublished.try_data().is_none());
+    fixture.texels.lock().unwrap().as_mut().unwrap().clear();
+
+    let expected_context = fixture.worker.evaluation_context();
+    let context_capture = fixture.worker.capture_context().unwrap();
+    let panned_view = ViewState { width_px: fixture.viewport[0], height_px: fixture.viewport[1], document_to_surface: [1., 0., 0., 1., -128., 0.] };
+    fixture.worker.poll_pending(panned_view).unwrap();
+    fixture.gate.step();
+    let pan = fixture.wait_presented_sample(|px| px[1] > 150 && px[0] < 100 && px[2] < 100);
+    let capture_pending_after_pan = context_capture.0.value.get().is_none();
+    assert!(
+        matches!(pan, Some((_, true, true))) && capture_pending_after_pan,
+        "panned view must present before the settling stroke and capture finish (pan={pan:?} capture_pending={capture_pending_after_pan})"
+    );
+
+    fixture.texels.lock().unwrap().as_mut().unwrap().clear();
+    fixture.worker.set_stamp_display(layer_render::StampDisplay { hidden: Some(layer_core::StrokeId(1)) });
+    fixture.gate.step();
+    let undo = fixture.wait_presented_sample(|px| px[2] > 150 && px[0] < 100 && px[1] < 100);
+    let capture_pending_after_undo = context_capture.0.value.get().is_none();
+    assert!(
+        matches!(undo, Some((_, true, true))) && capture_pending_after_undo,
+        "undo StampDisplay must present before the settling stroke and capture finish (undo={undo:?} capture_pending={capture_pending_after_undo})"
+    );
+
+    fixture.worker.expedite_pending_merge();
+    fixture.gate.release();
+    let captured_context = pollster::block_on(context_capture.resolve()).unwrap();
+    assert_eq!(captured_context, expected_context);
+    assert!(!fixture.worker.has_pending_submission());
+    let finished = fixture.unpublished.try_data().expect("stroke must publish before capture resolves").expect("stroke publication must succeed");
+    assert_eq!(finished.tiles.len(), fixture.total_pages);
+}
+
+#[test]
+fn a_deferred_frame_followed_by_stamp_display_behind_context_capture_matches_without_capture() {
+    let run_case = |with_capture: bool, reset_layers: bool| -> [u8; 4] {
+        let view = ViewState { width_px: 256, height_px: 256, document_to_surface: [1., 0., 0., 1., -128., 0.] };
+        let mut fixture = SettlingCaptureFixture::start(view, 8, 4);
+        let capture = if with_capture {
+            Some(fixture.worker.capture_context().unwrap())
+        } else {
+            fixture.gate.release();
+            let deadline = std::time::Instant::now() + Duration::from_secs(30);
+            while fixture.worker.has_pending_submission() || fixture.unpublished.try_data().is_none() {
+                assert!(std::time::Instant::now() < deadline);
+                let _ = fixture.worker.ready().unwrap();
+                let _ = fixture.woke_rx.recv_timeout(Duration::from_millis(5));
+            }
+            None
+        };
+
+        let mut second_doc = fixture.document.clone();
+        if !reset_layers {
+            let SourceTarget::Paint(handle) = fixture.target else { unreachable!() };
+            second_doc.artwork.paint.get_mut(handle).unwrap().raster = fixture.unpublished.clone();
+        }
+        let style = layer_render::DabStyle::for_brush(&fixture.brush, layer_core::StrokeTool::Brush);
+        let dabs = [Dab {
+            center: layer_core::Point { x: 192.0, y: 128.0 },
+            radii: [48.0; 2],
+            rotation: [1.0, 0.0],
+            dilution: 0.0,
+            motion: [0.0; 2],
+            color_rgba_linear: [0.9, 0.02, 0.9, 1.0],
+            flow: 1.0,
+            hardness: 1.0,
+            texture_sign: [1.0; 2],
+            material: [0.0, 0.0, 1.0, 0.0],
+            previous: [0.0; 4],
+            contact: [0.0; 4],
+            previous_contact: [0.0; 4],
+        }];
+        let unpublished2 = layer_core::raster::RasterRevision::pending();
+        let batch = DabBatch {
+            preview_end: None,
+            stroke_id: layer_core::StrokeId(2),
+            target: fixture.target,
+            kind: layer_render::DabBatchKind::Persistent,
+            stroke_start: true,
+            stroke_end: true,
+            held_preview: false,
+            first_dab: 0,
+            dab_count: 1,
+            first_stroke_dab: 0,
+            style,
+            damage: layer_core::Rect { min: layer_core::Point { x: 128.0, y: 64.0 }, max: layer_core::Point { x: 256.0, y: 192.0 } },
+        };
+        fixture.worker.submit(FramePacket {
+            time_seconds: 0.0,
+            view,
+            document_extent: fixture.extent,
+            scene: second_doc.scene(),
+            inspect_mask: None,
+            selection_overlays: None,
+            dabs: &dabs,
+            dab_batches: &[batch],
+            restore_rasters: &[],
+            stamp_publication: Some((fixture.target, &unpublished2)),
+            reset_layers,
+            commit_rasters: true,
+            composite_all: false,
+            blend_space: Default::default(),
+        }).unwrap();
+        fixture.worker.set_stamp_display(layer_render::StampDisplay { hidden: Some(layer_core::StrokeId(2)) });
+
+        fixture.gate.release();
+        if let Some(capture) = capture {
+            let _ = pollster::block_on(capture.resolve()).unwrap();
+        }
+        let mut after_second_doc = second_doc.clone();
+        let SourceTarget::Paint(handle) = fixture.target else { unreachable!() };
+        after_second_doc.artwork.paint.get_mut(handle).unwrap().raster = unpublished2.clone();
+        let settle_deadline = std::time::Instant::now() + Duration::from_secs(30);
+        while !(fixture.worker.frames_idle()
+            && !fixture.worker.has_pending_submission()
+            && fixture.worker.next_frame() != FrameDemand::Work)
+        {
+            assert!(std::time::Instant::now() < settle_deadline);
+            let _ = fixture.worker.ready().unwrap();
+            if fixture.worker.in_flight.load(Ordering::Acquire) == 0
+                && fixture.worker.can_submit()
+                && fixture.worker.next_frame() == FrameDemand::Work
+            {
+                fixture.worker.submit(FramePacket {
+                    time_seconds: 0.0,
+                    view,
+                    document_extent: fixture.extent,
+                    scene: after_second_doc.scene(),
+                    inspect_mask: None,
+                    selection_overlays: None,
+                    dabs: &[],
+                    dab_batches: &[],
+                    restore_rasters: &[],
+                    stamp_publication: None,
+                    reset_layers: false,
+                    commit_rasters: true,
+                    composite_all: false,
+                    blend_space: Default::default(),
+                }).unwrap();
+            }
+            let _ = fixture.woke_rx.recv_timeout(Duration::from_millis(5));
+        }
+        while fixture.presented_rx.try_recv().is_ok() {}
+        fixture.texels.lock().unwrap().as_mut().unwrap().clear();
+        fixture.worker.send(Command::Present(None)).unwrap();
+        assert!(fixture.presented_rx.recv_timeout(Duration::from_secs(10)).is_ok());
+        fixture.texels.lock().unwrap().as_ref().unwrap().last().copied().unwrap()[1]
+    };
+
+    for reset_layers in [false, true] {
+        let without_capture = run_case(false, reset_layers);
+        let with_capture = run_case(true, reset_layers);
+        assert_eq!(with_capture, without_capture, "deferred Frame(reset_layers={reset_layers}) followed by StampDisplay must match without capture");
+        if reset_layers {
+            assert!(with_capture[2] > 150 && with_capture[0] < 100 && with_capture[1] < 100, "reset_layers=true must show base blue with Stroke 2 hidden (got {with_capture:?})");
+        } else {
+            assert!(with_capture[1] > 150 && with_capture[0] < 100 && with_capture[2] < 100, "reset_layers=false must show Stroke 1 green with Stroke 2 hidden (got {with_capture:?})");
+        }
+    }
+}
+
 #[test]
 fn a_launch_frame_requested_just_before_a_still_frame_is_presented() {
     let mut harness = QuietWorker::start([256, 256], false);

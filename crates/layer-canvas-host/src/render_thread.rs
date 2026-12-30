@@ -1242,7 +1242,7 @@ impl Command {
         matches!(self, Self::Thumbnail(..) | Self::QuickMaskThumbnail(_) | Self::BrushStamp(..) | Self::EffectValidation(_) | Self::Navigator(_))
     }
     fn waits_behind_a_held_frame(&self) -> bool {
-        !matches!(self, Self::Stop | Self::Park(_) | Self::CanvasTransition(_) | Self::ReducedMotion(_) | Self::Hidden(_) | Self::Wake | Self::PreparationReady)
+        !matches!(self, Self::Stop | Self::Park(_) | Self::CanvasTransition(_) | Self::ReducedMotion(_) | Self::Hidden(_) | Self::Wake | Self::PreparationReady | Self::StampDisplay(_) | Self::ExpeditePendingMerge)
     }
     fn presentation(&self) -> Option<&Presentation> {
         match self {
@@ -3412,7 +3412,7 @@ impl Worker {
                 self.complete_initial_chrome()?;
             }
             self.prepare_initial_chrome();
-            if self.initial_completion.is_some() && context_capture.is_none() {
+            if self.initial_completion.is_some() {
                 self.apply_presentation()?;
             }
             let (revision, screen) = self.child.screen_color();
@@ -3709,8 +3709,12 @@ impl Worker {
                 let _ = reply.send((pending_frames.len(), missing));
                 continue;
             }
-            if (context_capture.is_some() || self.initial_completion.is_some()) && command.waits_behind_a_held_frame() {
-                if context_capture.is_none() && let Some(presentation) = command.presentation().cloned() {
+            let waits_for_deferred_frame = matches!(command, Command::StampDisplay(_))
+                && deferred.iter().any(|earlier| matches!(earlier, Command::Frame(..)));
+            if (context_capture.is_some() || self.initial_completion.is_some())
+                && (command.waits_behind_a_held_frame() || waits_for_deferred_frame)
+            {
+                if let Some(presentation) = command.presentation().cloned() {
                     for earlier in &mut deferred {
                         earlier.take_presentation();
                     }
@@ -3747,7 +3751,8 @@ impl Worker {
                 Command::SeedContext(context) => self.renderer.seed_evaluation_context(context),
                 Command::StampDisplay(display) => {
                     self.renderer.set_stamp_display(display);
-                    if self.renderer.has_pending_submission()
+                    if self.initial_completion.is_none()
+                        && self.renderer.has_pending_submission()
                         && let Some(view) = self.last_view
                     {
                         let _ = self.renderer.poll_pending(view);
@@ -3757,7 +3762,8 @@ impl Worker {
                 }
                 Command::ExpeditePendingMerge => {
                     self.renderer.expedite_pending_merge();
-                    if self.renderer.has_pending_submission()
+                    if self.initial_completion.is_none()
+                        && self.renderer.has_pending_submission()
                         && let Some(view) = self.last_view
                     {
                         let _ = self.renderer.poll_pending(view);
