@@ -199,6 +199,29 @@ pub(crate) struct WetPickupUniform {
 }
 
 #[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct WetWalkDab {
+    pub center_radii: [f32; 4],
+    pub rot_fresh_kept: [f32; 4],
+    pub fg_hold: [f32; 4],
+    pub tip_fade: [f32; 4],
+    pub flow: f32,
+    pub step: u32,
+    pub sub_r: u32,
+    pub fold: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct WetWalkUniform {
+    pub grid_origin_dims: [i32; 4],
+    pub site_box: [u32; 4],
+    pub extent_step_count: [u32; 4],
+    pub flags: [u32; 4],
+    pub dabs: [WetWalkDab; layer_render::MAX_WET_STAMP_PLOTS],
+}
+
+#[repr(C)]
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct WetPlot {
     pub dab: CompactDab,
@@ -237,7 +260,8 @@ pub(crate) fn stamp_wet_dab_factors(style: &DabStyle, dab: &Dab, dab_index: u32,
     let load = dab.material[2].clamp(0.0, 1.0);
     let pull = dab.material[1].clamp(0.0, 1.0);
     if wm.mix_as_one {
-        return WetDabFactors { fresh: load, empty_alpha: 0.0, kept: pull, hold: 1.0 - dil };
+        let kept = if dab.wet_fold_count() > 1.5 { pull * pull } else { pull };
+        return WetDabFactors { fresh: load, empty_alpha: 0.0, kept, hold: 1.0 - dil };
     }
     let atk = wm.attack.clamp(0.0, 1.0);
     let jit = wm.wetness_jitter.clamp(0.0, 1.0);
@@ -392,6 +416,8 @@ unsafe impl PodBytes for PreviewParams {}
 unsafe impl PodBytes for PreviewDab {}
 unsafe impl PodBytes for WetPickupUniform {}
 unsafe impl PodBytes for WetPickupDab {}
+unsafe impl PodBytes for WetWalkUniform {}
+unsafe impl PodBytes for WetWalkDab {}
 unsafe impl PodBytes for WetDepositUniform {}
 
 pub(crate) fn as_bytes<T: PodBytes>(slice: &[T]) -> &[u8] {

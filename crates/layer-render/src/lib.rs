@@ -227,6 +227,10 @@ pub enum DabPreview {
 }
 
 impl Dab {
+    pub fn wet_fold_count(&self) -> f32 {
+        if self.material[3] > 1.5 { 2.0 } else { 1.0 }
+    }
+
     pub fn placed(mut self, copy: layer_core::SymmetryCopy, style: &DabStyle) -> Self {
         let turned = |v: &mut [f32]| { let [x, y] = copy.vector([v[0], v[1]]); (v[0], v[1]) = (x, y); };
         self.center = copy.point(self.center);
@@ -864,16 +868,76 @@ pub const MAX_SMUDGE_DABS_PER_BATCH: usize = 6;
 pub const MATERIAL_TILE_CELLS: u64 = 8_192;
 pub const STAMP_SLOT_SIDE: u32 = 64;
 pub const MAX_WET_STAMP_PLOTS: usize = 32;
+pub const MIX_ONE_BATCH_BUDGET: u64 = 2_048;
+
+pub fn stamp_mix_as_one_batchable(style: &DabStyle) -> bool {
+    style.wet_mix.mix_as_one && style.copies() == 1 && style.mode == DabMode::Paint
+        && style.rendering.accumulation == layer_core::BrushAccumulation::Flow
+        && style.rendering.blend_mode == layer_core::BrushBlendMode::Normal
+        && style.grain.is_none() && style.paper.is_none()
+        && style.second_brush.is_none() && style.second_color_tip.is_none()
+        && !style.has_active_tip_colors()
+}
+
+pub fn mix_one_box_samples(b: PixelBox, s: u32) -> u64 {
+    u64::from((b.2 - 1) / s - b.0 / s + 1).saturating_mul(u64::from((b.3 - 1) / s - b.1 / s + 1))
+}
+
+pub fn stamp_mix_as_one_step(style: &DabStyle, dab: &Dab, extent: [u32; 2]) -> u32 {
+    let step_for = |w: f32, h: f32, mut s: u32| {
+        let (w, h) = (f64::from(w.max(1.0)), f64::from(h.max(1.0)));
+        while ((w / f64::from(s)).ceil() as u64 + 1).saturating_mul((h / f64::from(s)).ceil() as u64 + 1) > 1_536 && s < (1 << 16) {
+            s *= 2;
+        }
+        s
+    };
+    let max_r = style.tip_bounds.iter().fold([0.0f32; 2], |acc, b| {
+        let Some([x0, y0, x1, y1]) = b.local_rect(stamp_tip_lod(dab, style, b.side(), 0)) else { return acc };
+        [acc[0].max(x1.max(-x0)), acc[1].max(y1.max(-y0))]
+    });
+    let unturned = if max_r == [0.0, 0.0] { [1.0, 1.0] } else { max_r };
+    let [uw, uh] = [0, 1].map(|a| 2.0 * (dab.radii[a].abs().max(1.0) * unturned[a] + 1.0));
+    let [hx, hy] = stamp_half_extent(dab, style, 0, style.tip_reach(dab, 0).unwrap_or([1.0, 1.0]));
+    let mut s = step_for(2.0 * hx, 2.0 * hy, step_for(uw, uh, 1));
+    if let Some(b) = stamp_dab_pixel_bounds_for_style(dab, style, extent, 0) {
+        while mix_one_box_samples(b, s) > MIX_ONE_BATCH_BUDGET && s < (1 << 16) { s *= 2; }
+    }
+    s
+}
 
 pub fn stamp_wet_dispatch_len(len: usize, k: usize, exchanged: u32) -> usize {
     let opening = k.saturating_sub(exchanged as usize).min(len);
     opening + (len - opening) / k * k
 }
 
-pub fn stamp_wet_groups<'a, T>(style: &DabStyle, dabs: &'a [T], exchanged: u32) -> impl Iterator<Item = &'a [T]> {
-    let (contact, k) = (style.copies(), style.wet_microbatch_k());
-    let (opening, rest) = dabs.split_at((k.saturating_sub(exchanged as usize) * contact).min(dabs.len()));
-    opening.chunks(contact).chain(rest.chunks(k * contact))
+pub fn stamp_wet_groups<'a>(
+    style: &DabStyle, dabs: &'a [Dab], extent: [u32; 2], exchanged: u32,
+) -> Vec<&'a [Dab]> {
+    if !style.wet_mix.mix_as_one {
+        let (contact, k) = (style.copies(), style.wet_microbatch_k());
+        let (opening, rest) = dabs.split_at((k.saturating_sub(exchanged as usize) * contact).min(dabs.len()));
+        return opening.chunks(contact).chain(rest.chunks(k * contact)).collect();
+    }
+    if !stamp_mix_as_one_batchable(style) { return dabs.chunks(style.copies()).collect(); }
+    let (mut groups, mut i) = (Vec::new(), 0);
+    while i < dabs.len() {
+        let (mut end, mut plots, mut s_min, mut ubox) = (i, 0usize, u32::MAX, None::<PixelBox>);
+        while end < dabs.len() {
+            let dab = stamp_hairline(dabs[end], style, 0);
+            let Some(b) = stamp_dab_is_fed(style.rendering.accumulation, &dab)
+                .then(|| stamp_dab_pixel_bounds_for_style(&dab, style, extent, 0)).flatten()
+            else { end += 1; continue; };
+            let next_box = ubox.map_or(b, |u| (u.0.min(b.0), u.1.min(b.1), u.2.max(b.2), u.3.max(b.3)));
+            let next_s = s_min.min(stamp_mix_as_one_step(style, &dab, extent));
+            if plots > 0 && (plots + 1 > MAX_WET_STAMP_PLOTS || mix_one_box_samples(next_box, next_s) > MIX_ONE_BATCH_BUDGET) {
+                break;
+            }
+            (ubox, s_min, plots, end) = (Some(next_box), next_s, plots + 1, end + 1);
+        }
+        groups.push(&dabs[i..end]);
+        i = end;
+    }
+    groups
 }
 
 pub fn stamp_expand_wet_dabs(style: &DabStyle, slice: &[Dab], last_dab: &mut Option<Dab>) -> Vec<Dab> {
@@ -957,6 +1021,58 @@ pub fn stamp_expand_wet_dabs(style: &DabStyle, slice: &[Dab], last_dab: &mut Opt
     out
 }
 
+pub const MIX_ONE_PAIR_MIN_SIZE_PX: f32 = 256.0;
+pub const MIX_ONE_PAIR_MAX_SHIFT_FRACTION: f32 = 0.0125;
+
+fn mix_one_pair_midpoint(a: Dab, b: Dab) -> Dab {
+    let mid = |x: f32, y: f32| 0.5 * (x + y);
+    let mid_dir = |u: [f32; 2], v: [f32; 2]| {
+        let a0 = u[1].atan2(u[0]);
+        let (s, c) = (a0 + 0.5 * layer_core::wrapped_angle_delta(a0, v[1].atan2(v[0]))).sin_cos();
+        [c, s]
+    };
+    Dab {
+        center: Point { x: mid(a.center.x, b.center.x), y: mid(a.center.y, b.center.y) },
+        radii: [mid(a.radii[0], b.radii[0]), mid(a.radii[1], b.radii[1])],
+        rotation: mid_dir(a.rotation, b.rotation),
+        motion: mid_dir(a.motion, b.motion),
+        color_rgba_linear: std::array::from_fn(|i| mid(a.color_rgba_linear[i], b.color_rgba_linear[i])),
+        flow: mid(a.flow, b.flow),
+        hardness: mid(a.hardness, b.hardness),
+        dilution: mid(a.dilution, b.dilution),
+        material: [mid(a.material[0], b.material[0]), mid(a.material[1], b.material[1]), mid(a.material[2], b.material[2]), 2.0],
+        contact: [mid(a.contact[0], b.contact[0]), mid(a.contact[1], b.contact[1]), b.contact[2], a.contact[3]],
+        ..a
+    }
+}
+
+pub fn stamp_pair_wet_dabs(
+    style: &DabStyle, dabs: &[Dab], pending: &mut Option<Dab>, started: &mut bool, flush_tail: bool,
+) -> Vec<Dab> {
+    if !stamp_mix_as_one_batchable(style) || style.ordered_stamp { return dabs.to_vec(); }
+    let mut out = Vec::with_capacity(dabs.len());
+    for &dab in dabs {
+        if !*started { *started = true; out.push(dab); continue; }
+        let size_b = 2.0 * dab.radii[0].max(dab.radii[1]);
+        if let Some(a) = pending.take() {
+            let size_a = 2.0 * a.radii[0].max(a.radii[1]);
+            let size = size_a.min(size_b);
+            let gap = (dab.center.x - a.center.x).hypot(dab.center.y - a.center.y);
+            let turn = layer_core::wrapped_angle_delta(a.rotation[1].atan2(a.rotation[0]), dab.rotation[1].atan2(dab.rotation[0])).abs();
+            if size >= MIX_ONE_PAIR_MIN_SIZE_PX
+                && gap + turn * (0.5 * size_a.max(size_b)) < MIX_ONE_PAIR_MAX_SHIFT_FRACTION * size
+            {
+                out.push(mix_one_pair_midpoint(a, dab));
+                continue;
+            }
+            out.push(a);
+        }
+        if size_b >= MIX_ONE_PAIR_MIN_SIZE_PX { *pending = Some(dab); } else { out.push(dab); }
+    }
+    if flush_tail && let Some(a) = pending.take() { out.push(a); }
+    out
+}
+
 pub fn stamp_wet_valid_dab(style: &DabStyle, dab: Dab, extent: [u32; 2]) -> Option<Dab> {
     let dab = stamp_hairline(dab, style, 0);
     let analytic = matches!(style.tip, BrushTip::AnalyticEllipse);
@@ -974,7 +1090,7 @@ pub fn stamp_wet_work(
 ) -> (usize, u64) {
     let analytic = matches!(style.tip, BrushTip::AnalyticEllipse);
     let (mut taken, mut cells) = (0usize, 0u64);
-    for group in stamp_wet_groups(style, slice, exchanged) {
+    for group in stamp_wet_groups(style, slice, extent, exchanged) {
         let (mut n, mut area) = (0u64, 0u64);
         for copy in 0..style.copies() {
             let laid = style.copy_dabs(group, copy).filter_map(|dab| stamp_dab_pixel_bounds_shifted(dab, analytic, extent, 0));
@@ -986,7 +1102,7 @@ pub fn stamp_wet_work(
             area += u64::from(x1.saturating_sub(x0)) * u64::from(y1.saturating_sub(y0));
         }
         let next_cells = if area > 0 {
-            cells.saturating_add(n * wet_load_cells(style) + area + 16_384)
+            cells.saturating_add(wet_pickup_cells(style, n) + area + 16_384)
         } else {
             cells
         };
@@ -1139,9 +1255,13 @@ fn wet_load_cells(style: &DabStyle) -> u64 {
     LOAD_CELLS * if mix.average > 0.0 { 4 } else if mix.blur > 0.0 { 3 } else { 1 }
 }
 
+fn wet_pickup_cells(style: &DabStyle, n: u64) -> u64 {
+    if n == 0 { 0 } else if style.wet_mix.mix_as_one { MIX_ONE_BATCH_BUDGET * style.copies() as u64 } else { n * wet_load_cells(style) }
+}
+
 fn wet_overhead(style: &DabStyle, n: u64, with_pickup: bool) -> u64 {
     if n == 0 { return 0; }
-    let pickup = if with_pickup { n * wet_load_cells(style) } else { 0 };
+    let pickup = if with_pickup { wet_pickup_cells(style, n) } else { 0 };
     pickup + 16_384
 }
 
@@ -1246,7 +1366,7 @@ fn stamp_pass_plan(
     let bounds_of = |dabs: &[Dab]| -> Vec<_> { dabs.iter().map(|d| stamp_step_bounds(style, second.as_ref(), d, extent)).collect() };
     let fits = |c: StampStepCost| c.pairs <= max_pairs && c.work <= max_work;
     if style.stamp_wet_mix() && !is_mask {
-        let mut groups = stamp_wet_groups(style, slice, exchanged);
+        let mut groups = stamp_wet_groups(style, slice, extent, exchanged).into_iter();
         if let Some((ts, cursor)) = resume {
             let bounds = bounds_of(groups.next().unwrap_or_default());
             let oh = wet_overhead(style, bounds.iter().flatten().count() as u64, false);
@@ -3431,6 +3551,79 @@ mod tests {
             assert_eq!(stamp_tip_lod(&wide, &ordered, 256, 0), ordered_dab_geom(&wide, &ordered, 0).tip_lod(&ordered, 256));
             let analytic = DabStyle { tip: BrushTip::AnalyticEllipse, ..style.clone() };
             assert_eq!(stamp_tip_lod(&wide, &analytic, 256, 0), 4.0);
+        }
+
+        #[test]
+        fn stamp_pair_wet_dabs_respects_size_gap_turn_and_frame_cuts() {
+            let mut brush = layer_core::default_brush(layer_core::DefaultBrushPreset::HogFlat);
+            brush.grain = None;
+            brush.second_brush = None;
+            brush.rendering.accumulation = layer_core::BrushAccumulation::Flow;
+            brush.rendering.blend_mode = layer_core::BrushBlendMode::Normal;
+            brush.wet_mix = layer_core::BrushWetMix {
+                charge: 0.09, dilution: 0.67, pull: 0.8333, mix_space: layer_core::ColorMixSpace::Classic, mix_as_one: true, ..Default::default()
+            };
+            let style = DabStyle::for_brush(&brush, layer_core::StrokeTool::Brush);
+            let mk = |x: f32, size: f32, angle: f32| {
+                let (s, c) = angle.sin_cos();
+                Dab {
+                    center: Point { x, y: 512.0 },
+                    radii: [size * 0.5, size * 0.5],
+                    rotation: [c, s],
+                    motion: [c, s],
+                    texture_sign: [1.0, 1.0],
+                    hardness: 1.0,
+                    flow: 0.8,
+                    dilution: 0.67,
+                    color_rgba_linear: [0.1, 0.3, 0.8, 1.0],
+                    previous: [0.0; 4],
+                    contact: [1.0, 0.0, x / size, 1.0],
+                    previous_contact: [0.0; 4],
+                    material: [0.0, 0.8333, 0.09, 0.0],
+                }
+            };
+            let run_all = |dabs: &[Dab]| {
+                let (mut pend, mut started) = (None, false);
+                stamp_pair_wet_dabs(&style, dabs, &mut pend, &mut started, true)
+            };
+
+            let small: Vec<Dab> = (0..6).map(|i| mk(200.0 + i as f32 * 1.0, 250.0, 0.0)).collect();
+            assert_eq!(run_all(&small), small);
+
+            let exact_edge: Vec<Dab> = (0..6).map(|i| mk(200.0 + i as f32 * 4.0, 320.0, 0.0)).collect();
+            assert_eq!(run_all(&exact_edge), exact_edge);
+
+            for size in [300.0f32, 512.0] {
+                let wide_gap: Vec<Dab> = (0..6).map(|i| mk(200.0 + i as f32 * (0.013 * size), size, 0.0)).collect();
+                assert_eq!(run_all(&wide_gap), wide_gap);
+
+                let step = 0.005 * size;
+                let gentle = vec![mk(200.0, size, 0.0), mk(200.0 + step, size, 0.0), mk(200.0 + 2.0 * step, size, 0.012)];
+                let gentle_out = run_all(&gentle);
+                assert_eq!(gentle_out.len(), 2);
+                assert_eq!(gentle_out[1].wet_fold_count(), 2.0);
+
+                let sharp = vec![mk(200.0, size, 0.0), mk(200.0 + step, size, 0.0), mk(200.0 + 2.0 * step, size, 0.018)];
+                let sharp_out = run_all(&sharp);
+                assert_eq!(sharp_out.len(), 3);
+                assert!(sharp_out.iter().all(|d| d.wet_fold_count() == 1.0));
+            }
+
+            let straight: Vec<Dab> = (0..9).map(|i| mk(200.0 + i as f32 * 2.5, 512.0, 0.0)).collect();
+            let whole = run_all(&straight);
+            assert_eq!(whole.len(), 5);
+            assert_eq!(whole[0].wet_fold_count(), 1.0);
+            assert!(whole[1..].iter().all(|d| d.wet_fold_count() == 2.0));
+            assert!((whole[1].center.x - 203.75).abs() < 1e-5);
+
+            for cuts in [&[1usize, 2, 1, 3, 2][..], &[2, 1, 1, 2, 1, 2][..], &[4, 5][..]] {
+                let (mut pend, mut started, mut off, mut sliced) = (None, false, 0, Vec::new());
+                for (ci, &len) in cuts.iter().enumerate() {
+                    sliced.extend(stamp_pair_wet_dabs(&style, &straight[off..off + len], &mut pend, &mut started, ci + 1 == cuts.len()));
+                    off += len;
+                }
+                assert_eq!(sliced, whole);
+            }
         }
     }
 

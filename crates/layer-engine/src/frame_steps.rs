@@ -11,25 +11,35 @@ pub(super) const LIVE_PREVIEW_INITIAL_CELLS: u64 = 256 << 10;
 pub(super) struct WetPending {
     pub last_dab: Option<Dab>,
     pub pending: Vec<Dab>,
+    pair_pending: Option<Dab>,
+    pair_started: bool,
     exchanged: u32,
 }
 
 impl WetPending {
+    pub fn tail_len(&self) -> usize {
+        self.pending.len() + usize::from(self.pair_pending.is_some())
+    }
+
     pub fn push(&mut self, style: &DabStyle, slice: &[Dab], extent: [u32; 2], flush_tail: bool) -> Vec<Dab> {
         let mut second_hits = Vec::new();
+        let mut expanded = Vec::new();
         if !slice.is_empty() {
             for &dab in slice {
                 if dab.is_second_tip() {
                     second_hits.push(dab);
                 }
             }
-            self.pending.extend(
+            expanded.extend(
                 layer_render::stamp_expand_wet_dabs(style, slice, &mut self.last_dab)
                     .into_iter()
                     .map(|dab| layer_render::stamp_hairline(dab, style, 0))
                     .filter(|dab| style.placements(*dab).any(|copy| layer_render::stamp_wet_valid_dab(style, copy, extent).is_some())),
             );
         }
+        self.pending.extend(layer_render::stamp_pair_wet_dabs(
+            style, &expanded, &mut self.pair_pending, &mut self.pair_started, flush_tail,
+        ));
         let take = if flush_tail {
             self.pending.len()
         } else {

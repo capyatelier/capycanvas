@@ -5633,7 +5633,7 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
                     );
                 }
             }
-            let drop_tail = active.wet.pending.len();
+            let drop_tail = active.wet.tail_len();
             self.rebuild_wet_batches(id, target, &style, None, drop_tail);
         }
     }
@@ -18398,7 +18398,7 @@ mod tests {
             .filter(|_| !wet).map(|s| layer_render::stamp_second_style(&batch.style, s));
         let clip = live.sub_range.map_or([0, 0, u32::MAX, u32::MAX], |r| r.tile_clip);
         let groups: Vec<&[Dab]> = if wet && live.tile_size.is_none() {
-            layer_render::stamp_wet_groups(&batch.style, slice, batch.first_stroke_dab as u32).collect()
+            layer_render::stamp_wet_groups(&batch.style, slice, extent, batch.first_stroke_dab as u32)
         } else {
             vec![slice]
         };

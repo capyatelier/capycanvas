@@ -26,13 +26,14 @@ struct Held {
     found: bool,
 }
 
+fn load_one_reservoir(idx: u32) -> Held {
+    let raw = reservoir_buf[idx];
+    let held = res_held(raw);
+    return Held(select(vec4<f32>(0.0), unpack_res(raw), held), held);
+}
+
 fn sample_reservoir(slot: u32, loc: vec2<f32>) -> Held {
     let base = slot * 4096u;
-    if all(loc == vec2<f32>(-1.0)) {
-        let r00 = reservoir_buf[base];
-        let held = res_held(r00);
-        return Held(select(vec4<f32>(0.0), unpack_res(r00), held), held);
-    }
     let f = clamp((loc * 0.5 + vec2<f32>(0.5)) * 64.0 - vec2<f32>(0.5), vec2<f32>(0.0), vec2<f32>(63.0));
     let p0 = vec2<u32>(floor(f));
     let p1 = min(p0 + vec2<u32>(1u), vec2<u32>(63u));
@@ -89,11 +90,6 @@ fn step_wet_cap(rule: u32, h: f32, w_in: f32, cap: f32) -> vec2<f32> {
     }
 }
 
-const WET_EMPTY_ALPHA: f32 = 1.5 / 65535.0;
-const WET_KEEP: u32 = 1u;
-const WET_SMEAR: u32 = 2u;
-const WET_MIX_AS_ONE: u32 = 3u;
-
 fn wet_source(held: vec4<f32>, fresh: vec4<f32>) -> vec4<f32> {
     let a = max(held.a, fresh.a);
     if PIGMENT && held.a >= WET_EMPTY_ALPHA {
@@ -105,31 +101,21 @@ fn wet_source(held: vec4<f32>, fresh: vec4<f32>) -> vec4<f32> {
     return vec4<f32>((held.rgb + fresh.rgb * (a - held.a)) / max(a, WET_EMPTY_ALPHA), a);
 }
 
-fn deposit_wet_pixel(state: vec4<f32>, src: vec4<f32>, w_eff: f32, blend_code: u32, is_behind: u32, mix_space: u32, transparency: u32) -> vec4<f32> {
+fn deposit_wet_pixel(state: vec4<f32>, src: vec4<f32>, w_eff: f32, blend_code: u32, is_behind: u32, mix_space: u32, transparency: u32, m_single: f32, paired: bool) -> vec4<f32> {
+    if paired && is_behind == 0u {
+        let a_next = mix(state.a, src.a, clamp(w_eff, 0.0, 1.0));
+        if a_next <= 0.0 { return vec4<f32>(0.0); }
+        if state.a <= 1e-5 { return vec4<f32>(src.rgb * a_next, a_next); }
+        let m = clamp(m_single, 0.0, 1.0);
+        let w = clamp(m * src.a, 0.0, 1.0);
+        let a1 = mix(state.a, src.a, m);
+        let den = (state.a + w) * (a1 + w);
+        let t_mix = clamp(1.0 - select(1.0, (state.a * a1) / den, den > 1e-10), 0.0, 1.0);
+        return vec4<f32>(stamp_mix_color(state.rgb / state.a, src.rgb, t_mix, mix_space) * a_next, a_next);
+    }
     let out = deposit_wet_paint(state, src, w_eff, blend_code, is_behind, mix_space, transparency);
     if transparency != WET_KEEP { return out; }
     return vec4<f32>(select(vec3<f32>(0.0), out.rgb / out.a, out.a > 1e-6) * state.a, state.a);
-}
-
-fn deposit_wet_paint(state: vec4<f32>, src: vec4<f32>, w_eff: f32, blend_code: u32, is_behind: u32, mix_space: u32, transparency: u32) -> vec4<f32> {
-    let w = clamp(w_eff * src.a, 0.0, 1.0);
-    let one_load = transparency == WET_MIX_AS_ONE;
-    let thin = transparency == WET_SMEAR || one_load;
-    if w <= 0.0 && !thin { return state; }
-    if is_behind != 0u {
-        let s = vec4<f32>(src.rgb * w, w);
-        if (blend_code & 256u) != 0u {
-            let dst_enc = working_encode(state);
-            let src_enc = working_encode(s);
-            return working_decode(dst_enc + src_enc * (1.0 - dst_enc.a));
-        }
-        return state + s * (1.0 - state.a);
-    }
-    let a_next = mix(state.a, select(max(state.a, src.a), src.a, thin), clamp(w_eff, 0.0, 1.0));
-    if a_next <= 0.0 { return vec4<f32>(0.0); }
-    if state.a <= 1e-5 { return vec4<f32>(src.rgb * a_next, a_next); }
-    let t_mix = clamp(w / max(select(a_next, state.a + w, one_load), 1e-5), 0.0, 1.0);
-    return vec4<f32>(stamp_mix_color(state.rgb / state.a, src.rgb, t_mix, mix_space) * a_next, a_next);
 }
 
 fn wet_load_h(aword_idx: u32, lane: u32, h_pair: ptr<function, vec2<f32>>, h_loaded: ptr<function, bool>, h: ptr<function, f32>) {
@@ -214,16 +200,23 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_id) lid:
             }
             if laid.strength <= 0.0 { continue; }
             let plot_idx = laid.plot;
-            wet_load_h(aword_idx, lane, &h_pair, &h_loaded, &h);
-            let stepped = wet_step(h, laid.strength, wet_dabs.plots[plot_idx].extra.color.w, laid.top, flags);
-            let sa = stepped.y;
-            if sa <= 0.0 { continue; }
             let mix_space = frame.blend_params.w & 0xffu;
             let transparency = frame.blend_params.w >> 8u;
-            let away = world - wet_dabs.plots[plot_idx].dab.c_ax.xy;
-            let load_axes = wet_dabs.plots[plot_idx].load_axes;
-            let load_loc = select(vec2<f32>(dot(away, load_axes.xy), dot(away, load_axes.zw)), vec2<f32>(-1.0), transparency == WET_MIX_AS_ONE);
-            let held = sample_reservoir(select(plot_idx, wet_dabs.plots[plot_idx].dab.ay_packed.z, WET_COPIES), load_loc);
+            let paired = transparency == WET_MIX_AS_ONE && wet_dabs.plots[plot_idx].load_axes.x > 1.5;
+            let w_step = select(laid.strength, laid.strength * (2.0 - laid.strength), paired);
+            wet_load_h(aword_idx, lane, &h_pair, &h_loaded, &h);
+            let stepped = wet_step(h, w_step, wet_dabs.plots[plot_idx].extra.color.w, laid.top, flags);
+            let sa = stepped.y;
+            if sa <= 0.0 { continue; }
+            var held: Held;
+            if transparency == WET_MIX_AS_ONE {
+                held = load_one_reservoir(select(plot_idx, wet_dabs.plots[plot_idx].dab.ay_packed.z, WET_COPIES));
+            } else {
+                let away = world - wet_dabs.plots[plot_idx].dab.c_ax.xy;
+                let load_axes = wet_dabs.plots[plot_idx].load_axes;
+                let load_loc = vec2<f32>(dot(away, load_axes.xy), dot(away, load_axes.zw));
+                held = sample_reservoir(select(plot_idx, wet_dabs.plots[plot_idx].dab.ay_packed.z, WET_COPIES), load_loc);
+            }
             var fresh = wet_dabs.plots[plot_idx].fresh;
             if !held.found && fresh.a < WET_EMPTY_ALPHA { continue; }
             fresh = wet_mix_second(fresh, held.paint.a, laid.loc, mix_space);
@@ -234,7 +227,7 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_id) lid:
                 dirty = true;
             }
             h = max(stepped.x, 1.0 / 65535.0);
-            state = deposit_wet_pixel(state, src, sa, frame.blend_params.x, frame.blend_params.z, mix_space, transparency);
+            state = deposit_wet_pixel(state, src, sa, frame.blend_params.x, frame.blend_params.z, mix_space, transparency, laid.strength, paired);
         }
 
         if dirty {

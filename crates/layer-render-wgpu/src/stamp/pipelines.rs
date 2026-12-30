@@ -1,6 +1,6 @@
 use super::binning::{
     AccumUniform, CopyParams, FinishSecondParams, PaperToothUniform, PromoteParams,
-    PromoteReducedParams, ResolveParams, SwatchReduceParams, WetDepositUniform, WetPickupUniform,
+    PromoteReducedParams, ResolveParams, SwatchReduceParams, WetDepositUniform,
 };
 use super::pool::StorageMode;
 use crate::{Deferred, PipelineDevice, bindings, compose_wgsl, working_color};
@@ -812,6 +812,74 @@ fn pack_res(v: vec4<f32>, held: bool) -> vec2<u32> {
     let a = (u32(clamp(v.w, 0.0, 1.0) * 32767.0 + 0.5) << 17u) | select(0u, 0x10000u, held);
     return vec2<u32>(pack2x16float(v.xy), b | a);
 }
+
+fn reload_ratio(fresh: f32, alpha: f32) -> vec2<f32> {
+    let reloaded = clamp(alpha + fresh * (1.0 - alpha), 0.0, 1.0);
+    return vec2<f32>(reloaded, select(1.0, fresh / reloaded, reloaded > 1e-6));
+}
+"#;
+
+const WET_DEPOSIT_MATH_WGSL: &str = r#"
+const WET_EMPTY_ALPHA: f32 = 1.5 / 65535.0;
+const WET_KEEP: u32 = 1u;
+const WET_SMEAR: u32 = 2u;
+const WET_MIX_AS_ONE: u32 = 3u;
+
+fn deposit_wet_paint(state: vec4<f32>, src: vec4<f32>, w_eff: f32, blend_code: u32, is_behind: u32, mix_space: u32, transparency: u32) -> vec4<f32> {
+    let w = clamp(w_eff * src.a, 0.0, 1.0);
+    let one_load = transparency == WET_MIX_AS_ONE;
+    let thin = transparency == WET_SMEAR || one_load;
+    if w <= 0.0 && !thin { return state; }
+    if is_behind != 0u {
+        let s = vec4<f32>(src.rgb * w, w);
+        if (blend_code & 256u) != 0u {
+            let dst_enc = working_encode(state);
+            let src_enc = working_encode(s);
+            return working_decode(dst_enc + src_enc * (1.0 - dst_enc.a));
+        }
+        return state + s * (1.0 - state.a);
+    }
+    let a_next = mix(state.a, select(max(state.a, src.a), src.a, thin), clamp(w_eff, 0.0, 1.0));
+    if a_next <= 0.0 { return vec4<f32>(0.0); }
+    if state.a <= 1e-5 { return vec4<f32>(src.rgb * a_next, a_next); }
+    let t_mix = clamp(w / max(select(a_next, state.a + w, one_load), 1e-5), 0.0, 1.0);
+    return vec4<f32>(stamp_mix_color(state.rgb / state.a, src.rgb, t_mix, mix_space) * a_next, a_next);
+}
+"#;
+
+const WET_WALK_COMMON_WGSL: &str = r#"
+struct WetWalkDab {
+    center_radii: vec4<f32>,
+    rot_fresh_kept: vec4<f32>,
+    fg_hold: vec4<f32>,
+    tip_fade: vec4<f32>,
+    flow: f32,
+    step: u32,
+    sub_r: u32,
+    fold: u32,
+}
+
+struct WetWalkUniform {
+    grid_origin_dims: vec4<i32>,
+    site_box: vec4<u32>,
+    extent_step_count: vec4<u32>,
+    flags: vec4<u32>,
+    dabs: array<WetWalkDab, 32>,
+}
+
+fn balanced_site(cx: u32, cy: u32, stride: u32) -> vec2<u32> {
+    var x = cx;
+    var y = cy;
+    var s = stride;
+    while s > 1u {
+        let a = (y ^ (x >> 1u) ^ (y >> 1u) ^ (y >> 3u) ^ (x >> 7u) ^ (y >> 7u) ^ (x >> 15u)) & 1u;
+        let b = (x ^ y ^ (x >> 1u) ^ (x >> 3u) ^ (y >> 3u) ^ (x >> 7u) ^ (y >> 15u)) & 1u;
+        x = (x << 1u) | a;
+        y = (y << 1u) | b;
+        s >>= 1u;
+    }
+    return vec2<u32>(x, y);
+}
 "#;
 
 fn two_color_wgsl(two_color: bool) -> &'static str {
@@ -841,6 +909,39 @@ fn wet_pickup_gather_wgsl(is_f32: bool) -> String {
     compose_wgsl(&[
         if is_f32 { WET_WORK_F32_READ_IO } else { WET_WORK_HDR16_READ_IO },
         include_str!("wet_pickup_gather.wgsl"),
+    ])
+    .into_owned()
+}
+
+fn wet_walk_weigh_wgsl() -> String {
+    compose_wgsl(&[
+        WET_WALK_COMMON_WGSL,
+        include_str!("../selection_clip.wgsl"),
+        TIP_WGSL,
+        include_str!("wet_walk_weigh.wgsl"),
+    ])
+    .into_owned()
+}
+
+fn wet_walk_wgsl(space: layer_core::color::RgbSpace, pigment: bool, read_io: &'static str) -> String {
+    compose_wgsl(&[
+        pigment_wgsl(pigment),
+        &working_color::source(space),
+        include_str!("../paint_mix.wgsl"),
+        WET_COMMON_WGSL,
+        WET_DEPOSIT_MATH_WGSL,
+        WET_WALK_COMMON_WGSL,
+        read_io,
+        include_str!("wet_walk.wgsl"),
+    ])
+    .into_owned()
+}
+
+fn wet_walk_gather_wgsl(is_f32: bool) -> String {
+    compose_wgsl(&[
+        WET_WALK_COMMON_WGSL,
+        if is_f32 { WET_WORK_F32_READ_IO } else { WET_WORK_HDR16_READ_IO },
+        include_str!("wet_walk_gather.wgsl"),
     ])
     .into_owned()
 }
@@ -929,6 +1030,7 @@ fn wet_deposit_wgsl(space: layer_core::color::RgbSpace, variant: usize, paper: b
         color.as_str(),
         include_str!("../paint_mix.wgsl"),
         WET_COMMON_WGSL,
+        WET_DEPOSIT_MATH_WGSL,
         if base & 1 == 1 { ACCUM_COLOR_F32_IO } else { ACCUM_COLOR_HDR16_IO },
         TIP_WGSL,
     ];
@@ -968,6 +1070,8 @@ pub(crate) struct StampPipelines {
     pub wet_seed_layout: crate::bindings::Layout,
     pub wet_pickup_layout: crate::bindings::Layout,
     pub wet_pickup_gather_layout: crate::bindings::Layout,
+    pub wet_walk_weigh_layout: crate::bindings::Layout,
+    pub wet_walk_layout: crate::bindings::Layout,
     pub wet_deposit_data_layout: crate::bindings::Layout,
     pub accum: [[Deferred<wgpu::ComputePipeline>; ACCUM_VARIANTS]; StorageMode::COUNT],
     pub accum_paper: [[Deferred<wgpu::ComputePipeline>; ACCUM_VARIANTS]; SECOND_MODES.len()],
@@ -1003,6 +1107,10 @@ pub(crate) struct StampPipelines {
     pub wet_pickup: [Deferred<wgpu::ComputePipeline>; 8],
     pub wet_pickup_gather: [Deferred<wgpu::ComputePipeline>; 2],
     pub wet_pickup_gathered: [Deferred<wgpu::ComputePipeline>; 4],
+    pub wet_walk_weigh: Deferred<wgpu::ComputePipeline>,
+    pub wet_walk: [Deferred<wgpu::ComputePipeline>; 6],
+    pub wet_walk_gather: [Deferred<wgpu::ComputePipeline>; 2],
+    pub wet_walk_gathered: [Deferred<wgpu::ComputePipeline>; 3],
     pub wet_blur_h: [Deferred<wgpu::ComputePipeline>; 2],
     pub wet_average_h: [Deferred<wgpu::ComputePipeline>; 2],
     pub wet_blur_v: [Deferred<wgpu::ComputePipeline>; 2],
@@ -1185,13 +1293,7 @@ impl StampPipelines {
             "stamp wet pickup",
             &[
                 bindings::buffer(0, wgpu::ShaderStages::COMPUTE, wgpu::BufferBindingType::Storage { read_only: true }, false, None),
-                bindings::buffer(
-                    1,
-                    wgpu::ShaderStages::COMPUTE,
-                    wgpu::BufferBindingType::Uniform,
-                    false,
-                    NonZeroU64::new(std::mem::size_of::<WetPickupUniform>() as u64),
-                ),
+                bindings::buffer(1, wgpu::ShaderStages::COMPUTE, wgpu::BufferBindingType::Uniform, false, None),
                 bindings::buffer(2, wgpu::ShaderStages::COMPUTE, wgpu::BufferBindingType::Storage { read_only: true }, false, None),
                 bindings::buffer(3, wgpu::ShaderStages::COMPUTE, wgpu::BufferBindingType::Storage { read_only: false }, false, None),
                 bindings::texture_array(4, wgpu::ShaderStages::COMPUTE, true),
@@ -1204,15 +1306,30 @@ impl StampPipelines {
             "stamp wet pickup gather",
             &[
                 bindings::buffer(0, wgpu::ShaderStages::COMPUTE, wgpu::BufferBindingType::Storage { read_only: true }, false, None),
-                bindings::buffer(
-                    1,
-                    wgpu::ShaderStages::COMPUTE,
-                    wgpu::BufferBindingType::Uniform,
-                    false,
-                    NonZeroU64::new(std::mem::size_of::<WetPickupUniform>() as u64),
-                ),
+                bindings::buffer(1, wgpu::ShaderStages::COMPUTE, wgpu::BufferBindingType::Uniform, false, None),
                 bindings::buffer(2, wgpu::ShaderStages::COMPUTE, wgpu::BufferBindingType::Storage { read_only: true }, false, None),
                 bindings::buffer(3, wgpu::ShaderStages::COMPUTE, wgpu::BufferBindingType::Storage { read_only: false }, false, None),
+            ],
+        );
+        let wet_walk_weigh_layout = bindings::layout(
+            device,
+            "stamp wet walk weigh",
+            &[
+                bindings::buffer(0, wgpu::ShaderStages::COMPUTE, wgpu::BufferBindingType::Uniform, false, None),
+                bindings::buffer(1, wgpu::ShaderStages::COMPUTE, wgpu::BufferBindingType::Storage { read_only: false }, false, None),
+                bindings::texture_array(2, wgpu::ShaderStages::COMPUTE, true),
+                bindings::sampler(3, wgpu::ShaderStages::COMPUTE, wgpu::SamplerBindingType::Filtering),
+            ],
+        );
+        let wet_walk_layout = bindings::layout(
+            device,
+            "stamp wet walk",
+            &[
+                bindings::buffer(0, wgpu::ShaderStages::COMPUTE, wgpu::BufferBindingType::Storage { read_only: true }, false, None),
+                bindings::buffer(1, wgpu::ShaderStages::COMPUTE, wgpu::BufferBindingType::Uniform, false, None),
+                bindings::buffer(2, wgpu::ShaderStages::COMPUTE, wgpu::BufferBindingType::Storage { read_only: true }, false, None),
+                bindings::buffer(3, wgpu::ShaderStages::COMPUTE, wgpu::BufferBindingType::Storage { read_only: false }, false, None),
+                bindings::buffer(4, wgpu::ShaderStages::COMPUTE, wgpu::BufferBindingType::Storage { read_only: true }, false, None),
             ],
         );
         let wet_deposit_data_layout = bindings::layout(
@@ -1254,6 +1371,8 @@ impl StampPipelines {
         let wet_seed_pl_layout = pl("stamp wet seed layout", &[Some(&wet_seed_layout)]);
         let wet_pickup_pl_layout = pl("stamp wet pickup layout", &[Some(&wet_pickup_layout), Some(target_layout)]);
         let wet_pickup_gather_pl_layout = pl("stamp wet pickup gather layout", &[Some(&wet_pickup_gather_layout)]);
+        let wet_walk_weigh_pl_layout = pl("stamp wet walk weigh layout", &[Some(&wet_walk_weigh_layout), Some(target_layout)]);
+        let wet_walk_pl_layout = pl("stamp wet walk layout", &[Some(&wet_walk_layout)]);
         let wet_deposit_pl_layout = pl("stamp wet deposit layout", &[Some(&wet_deposit_data_layout), Some(&accum_tex_layout)]);
         let wet_deposit_paper_pl_layout = pl("stamp wet deposit paper layout", &[Some(&wet_deposit_data_layout), Some(&accum_tex_paper_layout)]);
 
@@ -1397,6 +1516,29 @@ impl StampPipelines {
             let shader = Deferred::wgsl(device, "stamp wet pickup gathered", wet_pickup_wgsl(space, i & 1 != 0, i >= 2, WET_WORK_GATHERED_READ_IO));
             Deferred::compute(device, "stamp wet pickup gathered", &wet_pickup_pl_layout, &shader, "pickup_main")
         });
+        let wet_walk_weigh_shader = Deferred::wgsl(device, "stamp wet walk weigh", wet_walk_weigh_wgsl());
+        let wet_walk_weigh = Deferred::compute(device, "stamp wet walk weigh", &wet_walk_weigh_pl_layout, &wet_walk_weigh_shader, "weigh_main");
+        let wet_walk_shaders = std::array::from_fn::<_, 4, _>(|i| {
+            let io = if i & 1 == 1 { WET_WORK_F32_READ_IO } else { WET_WORK_HDR16_READ_IO };
+            Deferred::wgsl(device, "stamp wet walk", wet_walk_wgsl(space, i >= 2, io))
+        });
+        let wet_walk = std::array::from_fn(|i| {
+            let shader = &wet_walk_shaders[if i >= 4 { 2 + (i & 1) } else { i & 1 }];
+            let constants: &[(&str, f64)] = if i < 2 { &[("WALK_CLASSIC", 1.0)] } else { &[("WALK_CLASSIC", 0.0)] };
+            Deferred::compute_with_constants(device, "stamp wet walk", &wet_walk_pl_layout, shader, "walk_main", constants)
+        });
+        let wet_walk_gather = [false, true].map(|is_f32| {
+            let shader = Deferred::wgsl(device, "stamp wet walk gather", wet_walk_gather_wgsl(is_f32));
+            Deferred::compute(device, "stamp wet walk gather", &wet_pickup_gather_pl_layout, &shader, "walk_gather_main")
+        });
+        let wet_walk_gathered_shaders = [false, true].map(|pigment| {
+            Deferred::wgsl(device, "stamp wet walk gathered", wet_walk_wgsl(space, pigment, WET_WORK_GATHERED_READ_IO))
+        });
+        let wet_walk_gathered = std::array::from_fn(|i| {
+            let shader = &wet_walk_gathered_shaders[usize::from(i == 2)];
+            let constants: &[(&str, f64)] = if i == 0 { &[("WALK_CLASSIC", 1.0)] } else { &[("WALK_CLASSIC", 0.0)] };
+            Deferred::compute_with_constants(device, "stamp wet walk gathered", &wet_walk_pl_layout, shader, "walk_main", constants)
+        });
         let wet_blur_h = [0, 4].map(|i| Deferred::compute(device, "stamp wet blur h", &wet_pickup_pl_layout, &wet_pickup_shaders[i], "blur_h"));
         let wet_average_h = [0, 4].map(|i| Deferred::compute(device, "stamp wet average h", &wet_pickup_pl_layout, &wet_pickup_shaders[i], "average_h"));
         let wet_blur_v = [0, 4].map(|i| Deferred::compute(device, "stamp wet blur v", &wet_pickup_pl_layout, &wet_pickup_shaders[i], "blur_v"));
@@ -1428,6 +1570,8 @@ impl StampPipelines {
             wet_seed_layout,
             wet_pickup_layout,
             wet_pickup_gather_layout,
+            wet_walk_weigh_layout,
+            wet_walk_layout,
             wet_deposit_data_layout,
             accum,
             accum_paper,
@@ -1463,6 +1607,10 @@ impl StampPipelines {
             wet_pickup,
             wet_pickup_gather,
             wet_pickup_gathered,
+            wet_walk_weigh,
+            wet_walk,
+            wet_walk_gather,
+            wet_walk_gathered,
             wet_blur_h,
             wet_average_h,
             wet_blur_v,
@@ -1658,13 +1806,19 @@ impl StampPipelines {
 
     pub fn wet_pipelines(&self, variant: usize, spread: u8, paper: bool) -> impl Iterator<Item = &Deferred<wgpu::ComputePipeline>> {
         let base = super::wet_base_from_deposit(variant);
+        let one = spread & super::LOAD_ONE != 0;
+        let grid = !one || spread & super::LOAD_GRID != 0;
+        let pigment = base >= 4;
         [
             Some(&self.wet_seed[base & 1]),
-            Some(&self.wet_pickup[base]),
+            grid.then_some(&self.wet_pickup[base]),
+            one.then_some(&self.wet_walk_weigh),
+            one.then_some(&self.wet_walk[if pigment { 4 + (base & 1) } else { base & 1 }]),
+            (one && !pigment).then_some(&self.wet_walk[2 + (base & 1)]),
             Some(if paper { &self.wet_deposit_paper[super::wet_grained_deposit(variant)] } else { &self.wet_deposit[variant] }),
             (spread & super::LOAD_BLURRED != 0).then_some(&self.wet_blur_h[base >> 2]),
             (spread & super::LOAD_AVERAGED != 0).then_some(&self.wet_average_h[base >> 2]),
-            (spread != 0).then_some(&self.wet_blur_v[base >> 2]),
+            (spread & (super::LOAD_BLURRED | super::LOAD_AVERAGED) != 0).then_some(&self.wet_blur_v[base >> 2]),
         ]
         .into_iter()
         .flatten()
@@ -1720,6 +1874,16 @@ mod tests {
             let prev_mod = naga::front::wgsl::parse_str(&preview_wgsl(second, paper)).unwrap();
             let depth = crate::shader_limits::tests::loop_depth(&prev_mod, &prev_mod.entry_points[0].function.body);
             assert!(depth <= 2, "preview second={second} paper={paper} depth={depth}");
+        }
+        let weigh_mod = naga::front::wgsl::parse_str(&wet_walk_weigh_wgsl()).unwrap();
+        assert!(crate::shader_limits::tests::loop_depth(&weigh_mod, &weigh_mod.entry_points[0].function.body) <= 2);
+        for read_io in [WET_WORK_HDR16_READ_IO, WET_WORK_F32_READ_IO, WET_WORK_GATHERED_READ_IO] {
+            for pigment in [false, true] {
+                let walk_mod = naga::front::wgsl::parse_str(&wet_walk_wgsl(layer_core::color::RgbSpace::Srgb, pigment, read_io)).unwrap();
+                let depth = crate::shader_limits::tests::loop_depth(&walk_mod, &walk_mod.entry_points[0].function.body);
+                assert!(depth <= 2, "wet_walk pigment={pigment} depth={depth}");
+                assert!(walk_mod.global_variables.iter().all(|(_, g)| g.space != naga::AddressSpace::Private));
+            }
         }
     }
 
@@ -1782,6 +1946,13 @@ mod tests {
                 wet_pickup_gather_wgsl(true),
                 wet_pickup_wgsl(layer_core::color::RgbSpace::Srgb, false, false, WET_WORK_GATHERED_READ_IO),
                 wet_pickup_wgsl(layer_core::color::RgbSpace::Srgb, true, true, WET_WORK_GATHERED_READ_IO),
+                wet_walk_weigh_wgsl(),
+                wet_walk_wgsl(layer_core::color::RgbSpace::Srgb, false, WET_WORK_HDR16_READ_IO),
+                wet_walk_wgsl(layer_core::color::RgbSpace::Srgb, true, WET_WORK_F32_READ_IO),
+                wet_walk_wgsl(layer_core::color::RgbSpace::Srgb, false, WET_WORK_GATHERED_READ_IO),
+                wet_walk_wgsl(layer_core::color::RgbSpace::Srgb, true, WET_WORK_GATHERED_READ_IO),
+                wet_walk_gather_wgsl(false),
+                wet_walk_gather_wgsl(true),
                 wet_deposit_wgsl(layer_core::color::RgbSpace::Srgb, 0, false),
                 wet_deposit_wgsl(layer_core::color::RgbSpace::Srgb, 7, false),
                 wet_deposit_wgsl(layer_core::color::RgbSpace::Srgb, crate::stamp::WET_DEPOSIT_PLAIN_PAINT, false),

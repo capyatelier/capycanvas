@@ -78,7 +78,7 @@ fn tip_contact(dab: WetPickupDab, offset: vec2<f32>, no_aa: bool) -> f32 {
     return eval_tip(tip_local(dab, offset), dab.tip_fade.x, dab.tip_fade.y, no_aa) * tilt;
 }
 
-fn sample_work_touched(dab: WetPickupDab, pos: vec2<f32>, no_aa: bool, tap_base: u32, one_load: bool) -> Donor {
+fn sample_work_touched(dab: WetPickupDab, pos: vec2<f32>, no_aa: bool, tap_base: u32) -> Donor {
     let f = pos - vec2<f32>(0.5);
     let p0 = vec2<i32>(floor(f));
     let t = f - vec2<f32>(p0);
@@ -89,7 +89,7 @@ fn sample_work_touched(dab: WetPickupDab, pos: vec2<f32>, no_aa: bool, tap_base:
         let p = p0 + o;
         let centre = vec2<f32>(p) + vec2<f32>(0.5);
         let bilinear = select(1.0 - t.x, t.x, o.x == 1) * select(1.0 - t.y, t.y, o.y == 1);
-        let touched = one_load || tip_contact(dab, centre - dab.center_radii.xy, no_aa) > 0.0;
+        let touched = tip_contact(dab, centre - dab.center_radii.xy, no_aa) > 0.0;
         let w = select(0.0, bilinear * brush_selection_at(centre), touched);
         var tap = vec4<f32>(0.0);
         if GATHERED_TAPS {
@@ -97,52 +97,10 @@ fn sample_work_touched(dab: WetPickupDab, pos: vec2<f32>, no_aa: bool, tap_base:
         } else {
             tap = sample_work_px(p.x, p.y);
         }
-        if one_load { tap = working_encode(tap); }
         sum += tap * w;
         weight += w;
     }
     return Donor(select(vec4<f32>(0.0), sum / weight, weight > 1e-6), weight > 1e-6);
-}
-
-fn one_load_cell_weight(dab: WetPickupDab, cell: vec2<u32>, u: vec2<f32>, offset: vec2<f32>, no_aa: bool) -> f32 {
-    if clamp(1.0 - dot(offset, dab.tip_fade.zw), 0.0, 1.0) <= 0.0 {
-        return 0.0;
-    }
-    if dab.tip_fade.x < 0.0 {
-        return select(0.0, 1.0, eval_tip(u, dab.tip_fade.x, dab.tip_fade.y, no_aa) > 0.0);
-    }
-    let dims = textureDimensions(tip_tex, 0);
-    let df = vec2<f32>(dims);
-    let dmax = vec2<i32>(dims) - vec2<i32>(1);
-    let layer = i32(tip_layer(dab.tip_fade.y));
-    let disk_clip = dab.tip_fade.y < 0.0;
-    let nx = clamp((dims.x + 63u) / 64u, 1u, 4u);
-    let ny = clamp((dims.y + 63u) / 64u, 1u, 4u);
-    let total = nx * ny;
-    let cf = vec2<f32>(cell);
-    let phase_x = select(0.5, fract(cf.x * 0.75487766 + cf.y * 0.56984029), dims.x > 256u);
-    let phase_y = select(0.5, fract(cf.x * 0.56984029 + cf.y * 0.75487766), dims.y > 256u);
-    var hits = 0.0;
-    for (var i = 0u; i < total; i += 1u) {
-        let sx = f32(i % nx);
-        let sy = f32(i / nx);
-        let uv = vec2<f32>(
-            (cf.x + (sx + phase_x) / f32(nx)) / 64.0,
-            (cf.y + (sy + phase_y) / f32(ny)) / 64.0,
-        );
-        let local = uv * 2.0 - vec2<f32>(1.0);
-        if !disk_clip || dot(local, local) < 1.0 {
-            let tc = clamp(vec2<i32>(floor(uv * df)), vec2<i32>(0), dmax);
-            let v = textureLoad(tip_tex, tc, layer, 0).r;
-            if select(v > 0.0, v >= 0.5, no_aa) { hits += 1.0; }
-        }
-    }
-    return hits / f32(total);
-}
-
-fn reload_ratio(fresh: f32, alpha: f32) -> vec2<f32> {
-    let reloaded = clamp(alpha + fresh * (1.0 - alpha), 0.0, 1.0);
-    return vec2<f32>(reloaded, select(1.0, fresh / reloaded, reloaded > 1e-6));
 }
 
 fn two_color_load(fg: vec3<f32>, u: vec2<f32>, mix_space: u32) -> vec3<f32> {
@@ -159,19 +117,6 @@ fn pickup_main(@builtin(global_invocation_id) id: vec3<u32>) {
     let initialized = (flags & 256u) != 0u;
     let no_aa = (flags & 512u) != 0u;
     let u = (vec2<f32>(id.xy) + vec2<f32>(0.5)) / 64.0 * 2.0 - vec2<f32>(1.0);
-    if pickup.wet_params.z > 0.5 {
-        let dab = pickup.dabs[0];
-        let offset = turned(dab.load_pose.xy, u * dab.load_pose.zw);
-        let world = dab.center_radii.xy + offset;
-        let cell_w = one_load_cell_weight(dab, id.xy, u, offset, no_aa);
-        var donor = Donor(vec4<f32>(0.0), false);
-        if cell_w > 0.0 && brush_selection_at(world) > 0.0 {
-            donor = sample_work_touched(dab, world, no_aa, (id.y * 64u + id.x) * 4u, true);
-        }
-        store_res(0u, id.x, id.y, donor.paint, donor.found);
-        store_res(1u, id.x, id.y, vec4<f32>(cell_w, 0.0, 0.0, 0.0), donor.found);
-        return;
-    }
     var res = vec4<f32>(0.0);
     var held = false;
     if initialized {
@@ -187,7 +132,7 @@ fn pickup_main(@builtin(global_invocation_id) id: vec3<u32>) {
         let contact = tip_contact(dab, offset, no_aa) * brush_selection_at(world);
         var donor = Donor(vec4<f32>(0.0), false);
         let tap_base = (d * 4096u + id.y * 64u + id.x) * 4u;
-        if contact > 0.0 { donor = sample_work_touched(dab, world, no_aa, tap_base, false); }
+        if contact > 0.0 { donor = sample_work_touched(dab, world, no_aa, tap_base); }
         let feeding = dab.rot_fresh_kept.z > 0.0;
         var fg = dab.fg_hold.rgb;
         if TWO_COLOR && feeding {
@@ -331,50 +276,7 @@ fn blur_h(@builtin(global_invocation_id) id: vec3<u32>) {
 }
 
 @compute @workgroup_size(8, 8)
-fn average_h(
-    @builtin(global_invocation_id) id: vec3<u32>,
-    @builtin(workgroup_id) wg: vec3<u32>,
-    @builtin(num_workgroups) groups: vec3<u32>,
-    @builtin(local_invocation_index) tap: u32,
-) {
-    if pickup.wet_params.z > 0.5 {
-        let block_pass = groups.x > 1u;
-        let raw = load_raw(select(4u, 0u, block_pass), id.x, id.y);
-        var w = 0.0;
-        if res_held(raw) {
-            w = unpack_res(load_raw(select(5u, 1u, block_pass), id.x, id.y)).x;
-        }
-        var one = LoadSum();
-        one.paint = unpack_res(raw) * w;
-        one.weight = w;
-        tip_taps[tap] = one;
-        workgroupBarrier();
-        if tap == 0u {
-            let sum = sum_taps();
-            let mean = mean_paint(sum);
-            if block_pass {
-                store_res(4u, wg.x, wg.y, mean.paint, mean.held);
-                store_res(5u, wg.x, wg.y, vec4<f32>(sum.weight / f32(TIP_TAPS), 0.0, 0.0, 0.0), mean.held);
-            } else {
-                let dab = pickup.dabs[0];
-                let brush = sdr_encode(dab.fg_hold.rgb, WORKING_SPACE);
-                let n = select(brush, mean.paint.rgb / mean.paint.a, mean.held && mean.paint.a > 1e-5);
-                let m = select(0.0, mean.paint.a, mean.held);
-                let initialized = (pickup.extent_count_flags.w & 256u) != 0u;
-                let stored = load_raw(3u, 0u, 0u);
-                let prev_held = initialized && res_held(stored);
-                let prev = select(vec4<f32>(n, m), unpack_res(stored), prev_held);
-                let f = reload_ratio(dab.rot_fresh_kept.z, prev.a).y;
-                let paint = mix(prev.rgb, brush, f);
-                let t = dab.fg_hold.w + (1.0 - dab.fg_hold.w) * prev.a;
-                let out = select(vec4<f32>(0.0), vec4<f32>(sdr_decode(paint, WORKING_SPACE) * t, t), t > 1e-6);
-                store_res(0u, 0u, 0u, out, true);
-                let next = select(prev, mix(vec4<f32>(n, m), prev, dab.rot_fresh_kept.w), mean.held && prev_held);
-                store_res(3u, 0u, 0u, next, prev_held || mean.held);
-            }
-        }
-        return;
-    }
+fn average_h(@builtin(global_invocation_id) id: vec3<u32>, @builtin(local_invocation_index) tap: u32) {
     tip_taps[tap] = tap_tip(id.z, tap);
     workgroupBarrier();
     if tap == 0u { tip_mean = mean_paint(sum_taps()); }

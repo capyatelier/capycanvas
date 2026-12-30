@@ -2735,12 +2735,19 @@ impl WgpuRasterizer {
                 self.require_brush([&self.pipelines.stamp.copy_slots], &mut compiling.compute);
             }
         }
+        let one = stamp_reqs.wet_spread & stamp::LOAD_ONE != 0;
+        let grid = !one || stamp_reqs.wet_spread & stamp::LOAD_GRID != 0;
         for (base, _) in stamp_reqs.wet_gather.iter().enumerate().filter(|(_, used)| **used) {
             self.require_brush(
                 [
-                    &self.pipelines.stamp.wet_pickup_gather[base & 1],
-                    &self.pipelines.stamp.wet_pickup_gathered[base >> 1],
-                ],
+                    grid.then_some(&self.pipelines.stamp.wet_pickup_gather[base & 1]),
+                    grid.then_some(&self.pipelines.stamp.wet_pickup_gathered[base >> 1]),
+                    one.then_some(&self.pipelines.stamp.wet_walk_gather[base & 1]),
+                    one.then_some(&self.pipelines.stamp.wet_walk_gathered[if base >= 4 { 2 } else { 0 }]),
+                    (one && base < 4).then_some(&self.pipelines.stamp.wet_walk_gathered[1]),
+                ]
+                .into_iter()
+                .flatten(),
                 &mut compiling.compute,
             );
         }

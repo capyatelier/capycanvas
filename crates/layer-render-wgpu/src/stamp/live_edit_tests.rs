@@ -3973,3 +3973,167 @@ fn live_edit_mix_as_one_matches_fresh_stroke() {
         .fold(0.0_f32, f32::max);
     assert!(prev_diff <= 0.01, "live-edit preview vs settled mix_as_one mismatch: {prev_diff}");
 }
+
+#[test]
+fn live_edit_mix_as_one_narrow_picture_tip_uses_sub_range_and_matches_fresh_stroke() {
+    use layer_core::{AssetId, BrushTip, BrushWetMix, ColorMixSpace};
+
+    let (base_doc, target) = base_document_with_underpaint(SampleDepth::U8);
+    let tip_id = AssetId::from("test:mix-one-narrow-300");
+    let mut mask = vec![0u8; 256 * 256];
+    for y in 0..256 {
+        for x in 112..144 {
+            mask[y * 256 + x] = 240;
+        }
+    }
+    let mut initial = dry_brush(300.0, 1.0, 1.0);
+    initial.tip = BrushTip::Mask(tip_id.clone());
+    initial.color_rgba_linear = [0.05, 0.25, 0.85, 1.0];
+    initial.flow = 0.65;
+    initial.spacing = 0.005;
+    initial.rendering.accumulation = BrushAccumulation::Flow;
+    initial.wet_mix = BrushWetMix {
+        charge: 0.35,
+        dilution: 0.45,
+        pull: 0.85,
+        mix_space: ColorMixSpace::Classic,
+        mix_as_one: true,
+        ..Default::default()
+    };
+    let mut edited = initial.clone();
+    edited.wet_mix.charge = 0.55;
+    edited.wet_mix.dilution = 0.3;
+
+    let points = [[220.0, 220.0], [240.0, 220.0], [260.0, 220.0], [280.0, 220.0]];
+
+    let (mut p_edit, mut e_edit) = make_engine(base_doc.clone());
+    e_edit.backend_mut().upload_mask(&tip_id, 256, 256, 256, &mask).unwrap();
+    set_brush_with_contact(&mut e_edit, initial, 79);
+    push_captured_stroke(&mut p_edit, &mut e_edit, 100, &points);
+    let now = drive_until_settled(&mut e_edit, 5_000_000_000);
+
+    let mut check_style = DabStyle::for_brush(&edited, StrokeTool::Brush);
+    check_style.tip_bounds = check_style.ink_bounds(|id| e_edit.backend().tip_bounds(id));
+    assert_eq!(check_style.tip_bounds.len(), 1);
+    let extent = EXTENT;
+    let sample_dabs: Vec<layer_render::Dab> = (0..32)
+        .map(|i| layer_render::Dab {
+            dilution: edited.wet_mix.dilution,
+            material: [0.0, edited.wet_mix.pull, edited.wet_mix.charge, 0.0],
+            contact: [1.0, 0.0, i as f32 * 0.005, 1.0],
+            ..super::tests::make_dab([220.0 + i as f32 * 1.5, 220.0], 150.0, edited.color_rgba_linear, edited.flow, 1.0)
+        })
+        .collect();
+    let check_batch = layer_render::DabBatch {
+        preview_end: None, stroke_id: layer_core::StrokeId::transient(1), target, kind: layer_render::DabBatchKind::Preview,
+        stroke_start: true, stroke_end: true, held_preview: false, first_dab: 0, dab_count: sample_dabs.len() as u32,
+        first_stroke_dab: 0, style: check_style, damage: layer_core::Rect::from_extent(extent),
+    };
+    let plan = layer_render::stamp_step_plan(
+        &check_batch, &sample_dabs, extent, 0, None,
+        layer_render::LIVE_EDIT_PREVIEW_PAIRS, layer_render::LIVE_EDIT_PREVIEW_PAIRS,
+    );
+    assert!(plan.sub_range.is_some(), "narrow 300px picture tip must trigger sub_range under LIVE_EDIT_PREVIEW_PAIRS");
+
+    assert_eq!(
+        e_edit.preview_last_stroke(1, LiveBrushEdit::replace(edited.clone())),
+        LiveEditSubmitResult::Accepted
+    );
+    let now = drive_until_settled(&mut e_edit, now);
+    let preview_px = crate::test_support::canonical_pixels(e_edit.backend_mut());
+    assert_eq!(
+        e_edit.settle_last_stroke(LiveBrushEdit::replace(edited.clone())),
+        LiveEditSubmitResult::Accepted
+    );
+    let _ = drive_until_settled(&mut e_edit, now);
+    let settled_px = crate::test_support::canonical_pixels(e_edit.backend_mut());
+
+    let (mut p_fresh, mut e_fresh) = make_engine(base_doc);
+    e_fresh.backend_mut().upload_mask(&tip_id, 256, 256, 256, &mask).unwrap();
+    set_brush_with_contact(&mut e_fresh, edited, 79);
+    push_captured_stroke(&mut p_fresh, &mut e_fresh, 100, &points);
+    let _ = drive_until_settled(&mut e_fresh, 5_000_000_000);
+    let fresh_px = crate::test_support::canonical_pixels(e_fresh.backend_mut());
+
+    let max_u8 = |a: &[[f32; 4]], b: &[[f32; 4]]| {
+        a.iter().zip(b).map(|(&p, &q)| {
+            let (pu, qu) = (super::tests::premul_srgb_u8(p), super::tests::premul_srgb_u8(q));
+            (0..4).map(|c| pu[c].abs_diff(qu[c])).max().unwrap_or(0)
+        }).max().unwrap_or(0)
+    };
+    let settled_diff = max_u8(&settled_px, &fresh_px);
+    let preview_diff = max_u8(&preview_px, &fresh_px);
+    assert!(
+        settled_diff <= 1 && preview_diff <= 1,
+        "narrow 300px live-edit mismatch: settled={settled_diff}/255 preview={preview_diff}/255"
+    );
+}
+
+#[test]
+fn live_edit_mix_as_one_pairs_match_frame_cuts_and_committed_at_512_px() {
+    use layer_core::{AssetId, BrushTip, BrushWetMix, ColorMixSpace};
+
+    let (base_doc, target) = base_document_with_underpaint(SampleDepth::U8);
+    let tip_id = AssetId::from("test:mix-one-pairs-512");
+    let mut mask = vec![0u8; 128 * 128];
+    for y in 4..124 {
+        for x in 32..96 {
+            mask[y * 128 + x] = 230;
+        }
+    }
+    let mut brush = dry_brush(512.0, 1.0, 1.0);
+    brush.tip = BrushTip::Mask(tip_id.clone());
+    brush.color_rgba_linear = [0.05, 0.25, 0.85, 1.0];
+    brush.flow = 0.85;
+    brush.spacing = 0.005;
+    brush.shape.follow_direction = 1.0;
+    brush.rendering.accumulation = BrushAccumulation::Flow;
+    brush.wet_mix = BrushWetMix {
+        charge: 0.09, dilution: 0.67, pull: 0.8333, mix_space: ColorMixSpace::Classic, mix_as_one: true, ..Default::default()
+    };
+    let points = [[140.0, 260.0], [180.0, 260.0], [220.0, 260.0], [260.0, 260.0], [285.0, 300.0], [310.0, 340.0]];
+
+    let run_cut = |cuts: &[usize]| {
+        let (mut p, mut e) = make_engine(base_doc.clone());
+        e.backend_mut().upload_mask(&tip_id, 128, 128, 128, &mask).unwrap();
+        set_brush_with_contact(&mut e, brush.clone(), 80);
+        let mut cursor = 0usize;
+        let last = points.len() - 1;
+        for &count in cuts {
+            let end = (cursor + count).min(points.len());
+            for (idx, pos) in points[cursor..end].iter().enumerate() {
+                let gi = cursor + idx;
+                let phase = if gi == 0 { PenPhase::Down } else if gi == last { PenPhase::Up } else { PenPhase::Move };
+                let ts = (100 + gi as u64) * 10_000_000;
+                let ev = PenEvent {
+                    device_id: 1, sequence: 100 + gi as u64, timestamp_ns: ts, view_revision: 0,
+                    surface_position: Point { x: pos[0], y: pos[1] }, pressure: 1.0,
+                    tilt_radians: [0.0; 2], twist_radians: 0.0, distance: 0.0,
+                    phase, tool: ToolKind::Pen, flags: SampleFlags::PRIMARY,
+                };
+                p.push(ev).unwrap();
+                e.capture_queued_contact(ev);
+            }
+            cursor = end;
+            render_live_frame(&mut e, (100 + cursor as u64) * 10_000_000);
+        }
+        let now = drive_until_settled(&mut e, 5_000_000_000);
+        let live_tiles = settled_tiles(&e, target);
+        assert_eq!(e.settle_last_stroke(LiveBrushEdit::replace(brush.clone())), LiveEditSubmitResult::Accepted);
+        let _ = drive_until_settled(&mut e, now);
+        let committed_tiles = settled_tiles(&e, target);
+        (live_tiles, committed_tiles)
+    };
+
+    let (live_a, committed_a) = run_cut(&[1, 1, 1, 1, 1, 1]);
+    let (live_b, committed_b) = run_cut(&[2, 3, 1]);
+    let (live_whole, _) = run_cut(&[6]);
+    assert_tiles_eq(&committed_a, &committed_b, "512px K01 committed cuts");
+    let max_tile_diff = |a: &BTreeMap<TileKey, Vec<u8>>, b: &BTreeMap<TileKey, Vec<u8>>| {
+        assert_eq!(a.keys().collect::<Vec<_>>(), b.keys().collect::<Vec<_>>());
+        a.iter().map(|(k, va)| va.iter().zip(&b[k]).map(|(&x, &y)| x.abs_diff(y)).max().unwrap_or(0)).max().unwrap_or(0)
+    };
+    assert!(max_tile_diff(&live_a, &committed_a) <= 1, "512px K01 live vs committed");
+    assert!(max_tile_diff(&live_a, &live_b) <= 1, "512px K01 uneven frame cuts");
+    assert!(max_tile_diff(&live_a, &live_whole) <= 1, "512px K01 frame-by-frame vs whole");
+}

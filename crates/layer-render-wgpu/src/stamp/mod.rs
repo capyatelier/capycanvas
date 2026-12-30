@@ -25,7 +25,7 @@ use binning::{
     RESOLVE_HARD_CUT, RESOLVE_HAS_BASE, RESOLVE_INVERT_GRAIN, RESOLVE_MASK, RESOLVE_NO_AA, RESOLVE_ORDERED,
     RESOLVE_PER_STROKE_GRAIN, RESOLVE_PERCEPTUAL, RESOLVE_PITCH_4, RESOLVE_RECURSIVE, RESOLVE_REDUCE_PERCEPTUAL,
     RESOLVE_SHARP_GRAIN, ResolveParams, SwatchReduceParams,
-    TileJob, WetDepositUniform, WetPickupDab, WetPickupUniform, WetPlot, as_bytes,
+    TileJob, WetDepositUniform, WetPickupDab, WetPickupUniform, WetPlot, WetWalkDab, WetWalkUniform, as_bytes,
     bin_dabs_shifted, classify_batch_dabs, classify_storage, classify_storage_for, contact_uniform,
     dab_flow_cap, dab_is_fed, dab_pixel_bounds, dab_tilt_fade, encode_dab_rgb, grain_lod, grain_mode_code, hairline,
     hairlines, native_quant_params, needs_per_dab_blend, pack2x16unorm, pack_dab_grain_frame, paper_tooth_uniform, resolve_batch_grain,
@@ -1116,9 +1116,16 @@ impl PackedArena {
     }
 }
 
+struct WetWalk {
+    dabs: Vec<WetWalkDab>,
+    site_box: [u32; 4],
+    step_min: u32,
+}
+
 struct WetPickup {
     first_slot: u32,
     dabs: Vec<WetPickupDab>,
+    walk: Option<WetWalk>,
     grid_origin_dims: [i32; 4],
     slot_grid: Vec<Option<SlotRef>>,
 }
@@ -1136,6 +1143,7 @@ struct PreparedWetMicrobatch {
 }
 
 const WET_LOAD_SLOTS: u32 = 7;
+const WET_WALK_WEIGHTS_BYTES: u64 = layer_render::MAX_WET_STAMP_PLOTS as u64 * 512 * 16;
 
 fn wet_loads_bytes(style: &DabStyle) -> u64 {
     u64::from(WET_LOAD_SLOTS * SLOT_SIDE * SLOT_SIDE * 8) * style.copies() as u64
@@ -1231,6 +1239,7 @@ pub(crate) struct WetStampPreview {
     tip: wgpu::TextureView,
     second: Option<(wgpu::TextureView, f32)>,
     buffers: [wgpu::Buffer; 3],
+    walk_weights: Option<wgpu::Buffer>,
     chunks: VecDeque<(PreparedWetMicrobatch, u64)>,
     step: Option<submission::Submission>,
     decode: DecodeStamp,
@@ -1245,6 +1254,7 @@ struct WetGroupCarry {
 struct StampWetMixState {
     preview: bool,
     reservoir: wgpu::Buffer,
+    walk_weights: Option<wgpu::Buffer>,
     initialized: bool,
     cursor: WetCursor,
     pending_group: Option<WetGroupCarry>,
@@ -1264,9 +1274,18 @@ impl StampWetMixState {
             usage: wgpu::BufferUsages::STORAGE,
             mapped_at_creation: false,
         });
+        let walk_weights = style.wet_mix.mix_as_one.then(|| {
+            device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("stamp wet walk weights"),
+                size: WET_WALK_WEIGHTS_BYTES,
+                usage: wgpu::BufferUsages::STORAGE,
+                mapped_at_creation: false,
+            })
+        });
         Self {
             preview,
             reservoir,
+            walk_weights,
             initialized: false,
             cursor: WetCursor::default(),
             pending_group: None,
@@ -1342,10 +1361,15 @@ pub(crate) fn wet_variant(is_f32: bool, style: &DabStyle) -> usize {
 
 pub(crate) const LOAD_BLURRED: u8 = 1;
 pub(crate) const LOAD_AVERAGED: u8 = 2;
+pub(crate) const LOAD_ONE: u8 = 4;
+pub(crate) const LOAD_GRID: u8 = 8;
 const WET_MIX_AS_ONE_CODE: u32 = 3;
 
 pub(crate) fn load_spread(style: &DabStyle) -> u8 {
-    if style.wet_mix.average > 0.0 || style.wet_mix.mix_as_one { LOAD_AVERAGED } else if style.wet_mix.blur > 0.0 { LOAD_BLURRED } else { 0 }
+    if style.wet_mix.mix_as_one { LOAD_ONE }
+    else if style.wet_mix.average > 0.0 { LOAD_GRID | LOAD_AVERAGED }
+    else if style.wet_mix.blur > 0.0 { LOAD_GRID | LOAD_BLURRED }
+    else { LOAD_GRID }
 }
 
 pub(crate) fn wet_requirements(mode: StorageMode, style: &DabStyle) -> (usize, u8) {
@@ -1401,8 +1425,18 @@ fn build_wet_jobs(
     jobs
 }
 
+fn wet_walk_mode(style: &DabStyle) -> usize {
+    match style.wet_mix.mix_space {
+        layer_core::ColorMixSpace::Classic => 0,
+        layer_core::ColorMixSpace::Paint => 2,
+        _ => 1,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn prepare_wet_microbatch(
     style: &DabStyle,
+    space: layer_core::color::RgbSpace,
     chunk: &[Dab],
     extent: [u32; 2],
     cursor: &mut WetCursor,
@@ -1411,8 +1445,12 @@ fn prepare_wet_microbatch(
     amount_slot_for: impl Fn([u32; 2]) -> SlotRef,
 ) -> Option<(Vec<WetPickup>, Vec<WetPlot>, Vec<WetJob>)> {
     let analytic = matches!(style.tip, BrushTip::AnalyticEllipse);
+    let mix_as_one = style.wet_mix.mix_as_one;
     let copies = style.copies();
     let mut pickups = vec![Vec::new(); copies];
+    let mut walk_dabs = vec![Vec::new(); copies];
+    let mut walk_boxes: Vec<Option<layer_render::PixelBox>> = vec![None; copies];
+    let mut walk_steps = vec![u32::MAX; copies];
     let mut plots = Vec::with_capacity(binned.sources.len());
     let (mut exchange, mut unevened) = (None, 1.0);
     for (((&source, encoded), extra), radii) in binned.sources.iter().zip(&binned.encoded).zip(&binned.extras).zip(&binned.radii) {
@@ -1428,7 +1466,7 @@ fn prepare_wet_microbatch(
                 };
                 let factors = stamp_wet_dab_factors(style, dab, cursor.exchanged, travelled / layer_core::BrushWetMix::PULL_STEP_DIAMETERS);
                 unevened = wet_unevened(unevened, style.wet_mix.average, travelled);
-                let rounding_phase = if style.wet_mix.average > 0.0 && !style.wet_mix.mix_as_one { (cursor.exchanged as f32 * 0.618_034).fract() } else { 0.0 };
+                let rounding_phase = if style.wet_mix.average > 0.0 { (cursor.exchanged as f32 * 0.618_034).fract() } else { 0.0 };
                 *cursor = WetCursor { exchanged: cursor.exchanged.wrapping_add(1), distance: dab.contact[2] };
                 let step = (factors, [1.0 - unevened, rounding_phase]);
                 exchange = Some((contact, step));
@@ -1441,38 +1479,79 @@ fn prepare_wet_microbatch(
         let [rx, ry] = [x + y * sway, y + x * sway].map(|reach| reach.min(x.hypot(y)));
         let side = if style.mirrors(source as usize) { -ry } else { ry };
         let [cos, sin] = dab.motion;
-        let slot = copy as u32 * WET_LOAD_SLOTS + pickups[copy].len() as u32;
+        let slot = if mix_as_one {
+            copy as u32 * WET_LOAD_SLOTS * 4096 + walk_dabs[copy].len() as u32
+        } else {
+            copy as u32 * WET_LOAD_SLOTS + pickups[copy].len() as u32
+        };
         plots.push(WetPlot {
             dab: CompactDab { ay_packed: [encoded.ay_packed[0], encoded.ay_packed[1], slot, contact as u32], ..*encoded },
             extra: *extra,
             fresh: [r, g, b, factors.empty_alpha],
-            load_axes: [cos / rx, sin / rx, -sin / side, cos / side],
+            load_axes: if mix_as_one { [dab.wet_fold_count(), 0.0, 0.0, 0.0] } else { [cos / rx, sin / rx, -sin / side, cos / side] },
         });
         let [fx, fy] = if binned.tilt_fade {
             [extra.fade_grain_lod[0], extra.fade_grain_lod[1]]
         } else {
             [0.0; 2]
         };
-        pickups[copy].push(WetPickupDab {
-            center_radii: [dab.center.x, dab.center.y, radii[0], radii[1]],
-            rot_fresh_kept: [dab.rotation[0], dab.rotation[1], factors.fresh, factors.kept],
-            fg_hold: [r, g, b, factors.hold],
-            tip_fade: [extra.params[0], extra.params[1], fx, fy],
-            evened: [evened[0], evened[1], x / rx, y / ry],
-            load_pose: if style.wet_mix.mix_as_one { [dab.rotation[0], dab.rotation[1], radii[0], radii[1]] } else { [cos, sin, rx, side] },
-        });
+        if mix_as_one {
+            let step = layer_render::stamp_mix_as_one_step(style, dab, extent);
+            let sub_r = if step == 1 { ((64.0 / (2.0 * x.min(y)).max(1.0)).ceil() as u32).next_power_of_two().clamp(2, 32) } else { 2 };
+            if let Some(b) = layer_render::stamp_dab_pixel_bounds_for_style(dab, style, extent, 0).or_else(|| dab_pixel_bounds(dab, analytic, extent)) {
+                walk_boxes[copy] = Some(walk_boxes[copy].map_or(b, |u| (u.0.min(b.0), u.1.min(b.1), u.2.max(b.2), u.3.max(b.3))));
+            }
+            walk_steps[copy] = walk_steps[copy].min(step);
+            walk_dabs[copy].push(WetWalkDab {
+                center_radii: [dab.center.x, dab.center.y, radii[0], radii[1]],
+                rot_fresh_kept: [dab.rotation[0], dab.rotation[1], factors.fresh, factors.kept],
+                fg_hold: [
+                    space.encode(f64::from(r)) as f32,
+                    space.encode(f64::from(g)) as f32,
+                    space.encode(f64::from(b)) as f32,
+                    factors.hold,
+                ],
+                tip_fade: [extra.params[0], extra.params[1], fx, fy],
+                flow: extra.params[3],
+                step,
+                sub_r,
+                fold: if dab.wet_fold_count() > 1.5 { 2 } else { 1 },
+            });
+        } else {
+            pickups[copy].push(WetPickupDab {
+                center_radii: [dab.center.x, dab.center.y, radii[0], radii[1]],
+                rot_fresh_kept: [dab.rotation[0], dab.rotation[1], factors.fresh, factors.kept],
+                fg_hold: [r, g, b, factors.hold],
+                tip_fade: [extra.params[0], extra.params[1], fx, fy],
+                evened: [evened[0], evened[1], x / rx, y / ry],
+                load_pose: [cos, sin, rx, side],
+            });
+        }
     }
     if plots.is_empty() { return None; }
-    let pickups = pickups.into_iter().enumerate().filter(|(_, dabs)| !dabs.is_empty()).map(|(copy, dabs)| {
-        let touched: BTreeSet<[u32; 2]> = style.copy_dabs(chunk, copy).filter_map(|dab| dab_pixel_bounds(dab, analytic, extent))
-            .flat_map(|(x0, y0, x1, y1)| [[x0 / SLOT_SIDE, y0 / SLOT_SIDE], [(x1 - 1) / SLOT_SIDE, (y1 - 1) / SLOT_SIDE]]).collect();
-        let [low, high] = [u32::min, u32::max].map(|pick| touched.iter().copied().reduce(|a, b| [pick(a[0], b[0]), pick(a[1], b[1])]).unwrap_or_default());
+    let pickups = pickups.into_iter().zip(walk_dabs).enumerate().filter(|(_, (g, w))| !g.is_empty() || !w.is_empty()).map(|(copy, (dabs, wdabs))| {
+        let (walk, low, high) = if mix_as_one {
+            let (ux0, uy0, ux1, uy1) = walk_boxes[copy].unwrap_or((0, 0, 1, 1));
+            let s = walk_steps[copy].max(1);
+            let (cx0, cy0, cx1, cy1) = (ux0 / s, uy0 / s, (ux1 - 1) / s, (uy1 - 1) / s);
+            let (gw, gh) = (cx1 - cx0 + 1, cy1 - cy0 + 1);
+            debug_assert!(u64::from(gw) * u64::from(gh) <= layer_render::MIX_ONE_BATCH_BUDGET, "walk sites {gw}x{gh} exceed budget");
+            debug_assert!(wdabs.len() <= layer_render::MAX_WET_STAMP_PLOTS, "walk dabs {} exceed max plots", wdabs.len());
+            let (px0, py0) = (cx0 * s, cy0 * s);
+            let (px1, py1) = (((cx1 + 1) * s).min(extent[0]).max(px0 + 1), ((cy1 + 1) * s).min(extent[1]).max(py0 + 1));
+            (Some(WetWalk { dabs: wdabs, site_box: [cx0, cy0, gw, gh], step_min: s }), [px0 / SLOT_SIDE, py0 / SLOT_SIDE], [(px1 - 1) / SLOT_SIDE, (py1 - 1) / SLOT_SIDE])
+        } else {
+            let touched: BTreeSet<[u32; 2]> = style.copy_dabs(chunk, copy).filter_map(|dab| dab_pixel_bounds(dab, analytic, extent))
+                .flat_map(|(x0, y0, x1, y1)| [[x0 / SLOT_SIDE, y0 / SLOT_SIDE], [(x1 - 1) / SLOT_SIDE, (y1 - 1) / SLOT_SIDE]]).collect();
+            let [low, high] = [u32::min, u32::max].map(|pick| touched.iter().copied().reduce(|a, b| [pick(a[0], b[0]), pick(a[1], b[1])]).unwrap_or_default());
+            (None, low, high)
+        };
         WetPickup {
             first_slot: copy as u32 * WET_LOAD_SLOTS,
             dabs,
+            walk,
             grid_origin_dims: [low[0] as i32, low[1] as i32, (high[0] - low[0] + 1) as i32, (high[1] - low[1] + 1) as i32],
-            slot_grid: (low[1]..=high[1]).flat_map(|y| (low[0]..=high[0]).map(move |x| [x, y]))
-                .map(&slot_for).collect(),
+            slot_grid: (low[1]..=high[1]).flat_map(|y| (low[0]..=high[0]).map(move |x| [x, y])).map(&slot_for).collect(),
         }
     }).collect();
     let jobs = build_wet_jobs(binned, plots.len() as u32, |slot| slot_for(slot).expect("a deposit writes prepared slots"), amount_slot_for);
@@ -5862,6 +5941,7 @@ impl WgpuRasterizer {
         pool_buf: impl Fn(u32) -> &'a wgpu::Buffer,
         amount_buf: impl Fn(u32) -> &'a wgpu::Buffer,
         reservoir_buf: &wgpu::Buffer,
+        walk_weights: Option<&wgpu::Buffer>,
         chunks: &[PreparedWetMicrobatch],
     ) {
         if chunks.is_empty() {
@@ -5901,8 +5981,8 @@ impl WgpuRasterizer {
 
         type Slice = (u64, std::num::NonZeroU64);
         enum PackedPickup {
-            Direct { block: u32, pu: Slice, sg: Slice, k: u32 },
-            Gathered { pu: Slice, dummy_sg: Slice, tap: Slice, gathers: Vec<(u32, Slice)>, k: u32 },
+            Direct { block: u32, pu: Slice, sg: Slice, k: u32, walk_sites: u32 },
+            Gathered { pu: Slice, dummy_sg: Slice, tap: Slice, gathers: Vec<(u32, Slice)>, k: u32, walk_sites: u32 },
         }
 
         let arena_limit = limits.max_storage_buffer_binding_size.min(limits.max_buffer_size).min(8 << 20);
@@ -5919,6 +5999,7 @@ impl WgpuRasterizer {
                 let chunk = &chunks[cursor];
                 let mut need_storage = chunk.jobs.len() * 32 + storage_arena.align * 4;
                 let mut need_tap = 0u64;
+                let need_uniform = chunk.pickups.len() * 3_072 + 8_192;
                 let pickup_blocks: Vec<Vec<u32>> = chunk.pickups.iter().map(|p| {
                     let blocks: Vec<u32> = p.slot_grid.iter().flatten().map(|s| s.block).collect::<BTreeSet<_>>().into_iter().collect();
                     let grid_bytes = p.slot_grid.len() * 4 + storage_arena.align;
@@ -5926,39 +6007,53 @@ impl WgpuRasterizer {
                         need_storage += grid_bytes;
                     } else {
                         need_storage += grid_bytes * blocks.len() + 16 + storage_arena.align;
-                        need_tap += (p.dabs.len() as u64 * 4096 * 4 * 16).next_multiple_of(tap_align);
+                        let tap_len = p.walk.as_ref().map_or(p.dabs.len() as u64 * 4096 * 4 * 16, |w| u64::from(w.site_box[2] * w.site_box[3]) * 16);
+                        need_tap += tap_len.max(16).next_multiple_of(tap_align);
                     }
                     blocks
                 }).collect();
                 if !packed.is_empty()
                     && (storage_arena.bytes.len().saturating_add(need_storage) as u64 > arena_limit
-                        || uniform_arena.bytes.len().saturating_add(16_384) as u64 > arena_limit
+                        || uniform_arena.bytes.len().saturating_add(need_uniform) as u64 > arena_limit
                         || tap_cursor.saturating_add(need_tap) > arena_limit)
                 {
                     break;
                 }
                 cursor += 1;
                 let pickups: Vec<PackedPickup> = chunk.pickups.iter().zip(pickup_blocks).map(|(pickup, blocks)| {
-                    let mut dabs = [WetPickupDab::default(); 4];
-                    dabs[..pickup.dabs.len()].copy_from_slice(&pickup.dabs);
-                    let uniform = WetPickupUniform {
-                        grid_origin_dims: pickup.grid_origin_dims,
-                        extent_count_flags: [
-                            extent[0], extent[1], pickup.dabs.len() as u32,
-                            mix_space | (u32::from(chunk.initialized) << 8) | no_aa_flag | (pickup.first_slot << 16),
-                        ],
-                        wet_params: [blur * 4.5, second_lod, f32::from(mix_as_one), 0.0],
-                        dabs,
-                        second: second_color,
+                    let flags = mix_space | (u32::from(chunk.initialized) << 8) | no_aa_flag | (pickup.first_slot << 16);
+                    let (pu, k, walk_sites, tap_bytes) = if let Some(walk) = &pickup.walk {
+                        let sites = walk.site_box[2] * walk.site_box[3];
+                        debug_assert!(u64::from(sites) <= layer_render::MIX_ONE_BATCH_BUDGET, "walk sites {sites} exceed budget");
+                        debug_assert!(walk.dabs.len() <= layer_render::MAX_WET_STAMP_PLOTS, "walk dabs {} exceed max plots", walk.dabs.len());
+                        let mut dabs = [WetWalkDab::default(); layer_render::MAX_WET_STAMP_PLOTS];
+                        dabs[..walk.dabs.len()].copy_from_slice(&walk.dabs);
+                        let uniform = WetWalkUniform {
+                            grid_origin_dims: pickup.grid_origin_dims,
+                            site_box: walk.site_box,
+                            extent_step_count: [extent[0], extent[1], walk.step_min, walk.dabs.len() as u32],
+                            flags: [flags, 0, 0, 0],
+                            dabs,
+                        };
+                        (uniform_arena.push_pod(std::slice::from_ref(&uniform)), walk.dabs.len() as u32, sites, u64::from(sites) * 16)
+                    } else {
+                        let mut dabs = [WetPickupDab::default(); 4];
+                        dabs[..pickup.dabs.len()].copy_from_slice(&pickup.dabs);
+                        let uniform = WetPickupUniform {
+                            grid_origin_dims: pickup.grid_origin_dims,
+                            extent_count_flags: [extent[0], extent[1], pickup.dabs.len() as u32, flags],
+                            wet_params: [blur * 4.5, second_lod, 0.0, 0.0],
+                            dabs,
+                            second: second_color,
+                        };
+                        (uniform_arena.push_pod(std::slice::from_ref(&uniform)), pickup.dabs.len() as u32, 0, pickup.dabs.len() as u64 * 4096 * 4 * 16)
                     };
-                    let pu = uniform_arena.push_pod(std::slice::from_ref(&uniform));
-                    let k = pickup.dabs.len() as u32;
                     if blocks.len() <= 1 {
                         let flat: Vec<i32> = pickup.slot_grid.iter().map(|o| o.map_or(-1, |sr| sr.slot as i32)).collect();
-                        PackedPickup::Direct { block: blocks.first().copied().unwrap_or(0), pu, sg: storage_arena.push_pod(&flat), k }
+                        PackedPickup::Direct { block: blocks.first().copied().unwrap_or(0), pu, sg: storage_arena.push_pod(&flat), k, walk_sites }
                     } else {
                         let tap_offset = tap_cursor.next_multiple_of(tap_align);
-                        let tap_bytes = (pickup.dabs.len() as u64 * 4096 * 4 * 16).max(16);
+                        let tap_bytes = tap_bytes.max(16);
                         tap_cursor = tap_offset + tap_bytes;
                         let tap = (tap_offset, std::num::NonZeroU64::new(tap_bytes).unwrap());
                         let dummy_sg = storage_arena.push_pod(&[-1i32; 4]);
@@ -5966,7 +6061,7 @@ impl WgpuRasterizer {
                             let flat: Vec<i32> = pickup.slot_grid.iter().map(|o| o.filter(|sr| sr.block == block).map_or(-1, |sr| sr.slot as i32)).collect();
                             (block, storage_arena.push_pod(&flat))
                         }).collect();
-                        PackedPickup::Gathered { pu, dummy_sg, tap, gathers, k }
+                        PackedPickup::Gathered { pu, dummy_sg, tap, gathers, k, walk_sites }
                     }
                 }).collect();
                 let mut deposit = WetDepositUniform { second: second_color, second_lod: [second_lod, 0.0, 0.0, 0.0], plots: [WetPlot::EMPTY; _] };
@@ -6045,22 +6140,55 @@ impl WgpuRasterizer {
             };
             for (pickups, wd_slice, job_groups, tex_idx, deposit_idx, blocks_per_tile) in packed {
                 for pickup in pickups {
-                    let (work_res, pu, sg, k, gathered) = match pickup {
-                        PackedPickup::Direct { block, pu, sg, k } => (pool_buf(block).as_entire_binding(), pu, sg, k, false),
-                        PackedPickup::Gathered { pu, dummy_sg, tap, gathers, k } => {
+                    let (work_res, pu, sg, k, walk_sites, gathered) = match pickup {
+                        PackedPickup::Direct { block, pu, sg, k, walk_sites } => (pool_buf(block).as_entire_binding(), pu, sg, k, walk_sites, false),
+                        PackedPickup::Gathered { pu, dummy_sg, tap, gathers, k, walk_sites } => {
                             let tap_buffer = tap_buf.as_ref().expect("tap buffer exists");
-                            pass.set_pipeline(&self.pipelines.stamp.wet_pickup_gather[usize::from(is_f32)]);
+                            let (pl, wg) = if walk_sites > 0 {
+                                (&self.pipelines.stamp.wet_walk_gather[usize::from(is_f32)], [walk_sites.div_ceil(256), 1])
+                            } else {
+                                (&self.pipelines.stamp.wet_pickup_gather[usize::from(is_f32)], [8, 8])
+                            };
+                            pass.set_pipeline(pl);
                             for (block, sg) in gathers {
                                 let gather_bg = bindings::group(
                                     &self.device, "stamp wet pickup gather", &self.pipelines.stamp.wet_pickup_gather_layout,
                                     [pool_buf(block).as_entire_binding(), slice_res(&uniform_buf, pu), slice_res(&storage_buf, sg), slice_res(tap_buffer, tap)],
                                 );
                                 pass.set_bind_group(0, &gather_bg, &[]);
-                                pass.dispatch_workgroups(8, 8, 1);
+                                pass.dispatch_workgroups(wg[0], wg[1], 1);
                             }
-                            (slice_res(tap_buffer, tap), pu, dummy_sg, k, true)
+                            (slice_res(tap_buffer, tap), pu, dummy_sg, k, walk_sites, true)
                         }
                     };
+                    if walk_sites > 0 {
+                        let weights = walk_weights.expect("walk weights buffer exists");
+                        let weigh_bg = bindings::group(
+                            &self.device, "stamp wet walk weigh", &self.pipelines.stamp.wet_walk_weigh_layout,
+                            [
+                                slice_res(&uniform_buf, pu), weights.as_entire_binding(),
+                                wgpu::BindingResource::TextureView(tip_view), wgpu::BindingResource::Sampler(&self.sampler),
+                            ],
+                        );
+                        pass.set_pipeline(&self.pipelines.stamp.wet_walk_weigh);
+                        pass.set_bind_group(0, &weigh_bg, &[]);
+                        pass.set_bind_group(1, selection, &[0]);
+                        pass.dispatch_workgroups(if walk_sites > 1024 { 8 } else { 4 }, k, 1);
+
+                        let walk_bg = bindings::group(
+                            &self.device, "stamp wet walk", &self.pipelines.stamp.wet_walk_layout,
+                            [work_res, slice_res(&uniform_buf, pu), slice_res(&storage_buf, sg), reservoir_buf.as_entire_binding(), weights.as_entire_binding()],
+                        );
+                        let walk_mode = wet_walk_mode(style);
+                        pass.set_pipeline(if gathered {
+                            &self.pipelines.stamp.wet_walk_gathered[walk_mode]
+                        } else {
+                            &self.pipelines.stamp.wet_walk[walk_mode * 2 + usize::from(is_f32)]
+                        });
+                        pass.set_bind_group(0, &walk_bg, &[]);
+                        pass.dispatch_workgroups(1, 1, 1);
+                        continue;
+                    }
                     let pickup_bg = bindings::group(
                         &self.device, "stamp wet pickup", &self.pipelines.stamp.wet_pickup_layout,
                         [
@@ -6069,29 +6197,24 @@ impl WgpuRasterizer {
                             wgpu::BindingResource::TextureView(second_view),
                         ],
                     );
-                    if gathered {
-                        pass.set_pipeline(&self.pipelines.stamp.wet_pickup_gathered[base_wet_idx >> 1]);
+                    pass.set_pipeline(if gathered {
+                        &self.pipelines.stamp.wet_pickup_gathered[base_wet_idx >> 1]
                     } else {
-                        pass.set_pipeline(&self.pipelines.stamp.wet_pickup[base_wet_idx]);
-                    }
+                        &self.pipelines.stamp.wet_pickup[base_wet_idx]
+                    });
                     pass.set_bind_group(0, &pickup_bg, &[]);
                     pass.set_bind_group(1, selection, &[0]);
                     pass.dispatch_workgroups(8, 8, 1);
-                    if spread != 0 {
-                        let along = if spread == LOAD_AVERAGED { &self.pipelines.stamp.wet_average_h } else { &self.pipelines.stamp.wet_blur_h };
+                    if spread & (LOAD_BLURRED | LOAD_AVERAGED) != 0 {
+                        let along = if spread & LOAD_AVERAGED != 0 { &self.pipelines.stamp.wet_average_h } else { &self.pipelines.stamp.wet_blur_h };
                         pass.set_pipeline(&along[base_wet_idx >> 2]);
                         pass.set_bind_group(0, &pickup_bg, &[]);
                         pass.set_bind_group(1, selection, &[0]);
-                        if mix_as_one {
-                            pass.dispatch_workgroups(8, 8, 1);
-                            pass.dispatch_workgroups(1, 1, 1);
-                        } else {
-                            pass.dispatch_workgroups(8, 8, k);
-                            pass.set_pipeline(&self.pipelines.stamp.wet_blur_v[base_wet_idx >> 2]);
-                            pass.set_bind_group(0, &pickup_bg, &[]);
-                            pass.set_bind_group(1, selection, &[0]);
-                            pass.dispatch_workgroups(8, 8, k);
-                        }
+                        pass.dispatch_workgroups(8, 8, k);
+                        pass.set_pipeline(&self.pipelines.stamp.wet_blur_v[base_wet_idx >> 2]);
+                        pass.set_bind_group(0, &pickup_bg, &[]);
+                        pass.set_bind_group(1, selection, &[0]);
+                        pass.dispatch_workgroups(8, 8, k);
                     }
                 }
                 for (color_block, amount_block, jobs_slice, job_count) in job_groups {
@@ -6160,8 +6283,13 @@ impl WgpuRasterizer {
         let is_f32 = storage == StorageMode::ColorF32;
         if !preview {
             let base = wet_base_variant(is_f32, &style);
-            let _ = self.background_pipeline_ready(&self.pipelines.stamp.wet_pickup_gather[base & 1]);
-            let _ = self.background_pipeline_ready(&self.pipelines.stamp.wet_pickup_gathered[base >> 1]);
+            if style.wet_mix.mix_as_one {
+                let _ = self.background_pipeline_ready(&self.pipelines.stamp.wet_walk_gather[base & 1]);
+                let _ = self.background_pipeline_ready(&self.pipelines.stamp.wet_walk_gathered[wet_walk_mode(&style)]);
+            } else {
+                let _ = self.background_pipeline_ready(&self.pipelines.stamp.wet_pickup_gather[base & 1]);
+                let _ = self.background_pipeline_ready(&self.pipelines.stamp.wet_pickup_gathered[base >> 1]);
+            }
         }
         let second_view = wet_second_view(self, &style)?;
         let valid: Vec<Dab> = slice.chunks(style.copies()).filter(|contact| contact.iter().any(|&dab| layer_render::stamp_wet_valid_dab(&style, dab, extent).is_some()))
@@ -6170,7 +6298,7 @@ impl WgpuRasterizer {
         let groups: Vec<&[Dab]> = if sub_range.is_some() {
             vec![&valid]
         } else {
-            layer_render::stamp_wet_groups(&style, &valid, exchanged).collect()
+            layer_render::stamp_wet_groups(&style, &valid, extent, exchanged)
         };
         let mut binned_chunks: Vec<(&[Dab], BinnedBatch)> = Vec::new();
         let mut missing_set: BTreeSet<[u32; 2]> = BTreeSet::new();
@@ -6253,9 +6381,9 @@ impl WgpuRasterizer {
         let mut total_damage = PixelRect::EMPTY;
         let (mut batch_page_rects, mut batch_page_slots, mut batch_pages) = (IdMap::default(), IdMap::default(), BTreeSet::new());
         let mut prepared_chunks = Vec::with_capacity(binned_chunks.len());
-        let (mut initialized, mut cursor, mut pending_group, reservoir_buf) = {
+        let (mut initialized, mut cursor, mut pending_group, reservoir_buf, walk_weights) = {
             let wet = self.stamp.active.as_ref().unwrap().wet_mix.as_ref().unwrap();
-            (wet.initialized, wet.cursor, wet.pending_group.clone(), wet.reservoir.clone())
+            (wet.initialized, wet.cursor, wet.pending_group.clone(), wet.reservoir.clone(), wet.walk_weights.clone())
         };
         {
             let active = self.stamp.active.as_ref().unwrap();
@@ -6274,7 +6402,7 @@ impl WgpuRasterizer {
                     if sub.is_last { pending_group = None; }
                 } else {
                     let Some((pickups, plots, jobs)) =
-                        prepare_wet_microbatch(&style, chunk, extent, &mut cursor, &binned, slot_lookup, amount_lookup)
+                        prepare_wet_microbatch(&style, space, chunk, extent, &mut cursor, &binned, slot_lookup, amount_lookup)
                     else { continue; };
                     let accum_flags = accum_flags(&style, &binned);
                     if let Some(sub) = sub_range {
@@ -6316,7 +6444,7 @@ impl WgpuRasterizer {
                 let amount_buf = self.stamp.preview_pools[StorageMode::Scalar.index()].as_ref().map_or(&empty_pool, SlotPool::buffer);
                 self.dispatch_wet_microbatches(
                     encoder, &style, extent, is_f32, grain_tile, grain_axes, grain_depth, grain_lod, &grain_view, pt, &tip.view, second_view.as_ref(), &selection,
-                    |_| pool_buf, |_| amount_buf, &reservoir_buf, &prepared_chunks,
+                    |_| pool_buf, |_| amount_buf, &reservoir_buf, walk_weights.as_ref(), &prepared_chunks,
                 );
             } else {
                 let color_pool = self.stamp.pools[storage.index()].as_ref();
@@ -6325,7 +6453,7 @@ impl WgpuRasterizer {
                     encoder, &style, extent, is_f32, grain_tile, grain_axes, grain_depth, grain_lod, &grain_view, pt, &tip.view, second_view.as_ref(), &selection,
                     |b| color_pool.and_then(|p| p.try_buffer(b).or_else(|| p.any_buffer())).unwrap_or(&empty_pool),
                     |b| scalar_pool.and_then(|p| p.try_buffer(b).or_else(|| p.any_buffer())).unwrap_or(&empty_pool),
-                    &reservoir_buf, &prepared_chunks,
+                    &reservoir_buf, walk_weights.as_ref(), &prepared_chunks,
                 );
             }
         }
@@ -7035,6 +7163,9 @@ impl WgpuRasterizer {
         let mut style = request.style.clone();
         let (tip, grain_view, grain_extent, relief, mut grain_tile, mut grain_axes, _, grain_depth, _) =
             self.preview_sources(&mut style, None)?;
+        if style.tip_bounds.is_empty() {
+            style.tip_bounds = tip.bounds.clone();
+        }
         let paper_tooth_src = resolve_paper_tooth_source(self, &style)?;
         let second_view = wet_second_view(self, &style)?;
         let grain_lod = preview_grain_lod(grain_tile, grain_axes, grain_extent, request.bounds, request.size);
@@ -7081,6 +7212,9 @@ impl WgpuRasterizer {
         let reservoir_buf = self.preview_buf(
             "stamp wet preview reservoir", wet_loads_bytes(&style), wgpu::BufferUsages::STORAGE,
         );
+        let walk_weights = style.wet_mix.mix_as_one.then(|| {
+            self.preview_buf("stamp wet preview walk weights", WET_WALK_WEIGHTS_BYTES, wgpu::BufferUsages::STORAGE)
+        });
         let scaled: Vec<Dab> = layer_render::stamp_expand_wet_dabs(&style, &request.dabs, &mut None).into_iter().map(|out| {
             let mut out = hairline(out, &style, 0);
             out.center.x = (out.center.x - request.bounds.min.x) * sx;
@@ -7091,12 +7225,12 @@ impl WgpuRasterizer {
         }).collect();
         let space = self.device.working_space();
         let (mut initialized, mut cursor, mut prepared_chunks) = (false, WetCursor::default(), Vec::new());
-        for chunk in layer_render::stamp_wet_groups(&style, &scaled, 0) {
+        for chunk in layer_render::stamp_wet_groups(&style, &scaled, [width, height], 0) {
             let binned = bin_dabs_shifted(&style, chunk, [width, height], tip.metrics(), space,
                 StorageMode::ColorHdr16, relief, grain_tile, grain_axes, grain_extent, None, 0, Some([sx, sy]), 0, None, None);
             if binned.radii.is_empty() { continue; }
             let Some((pickups, plots, jobs)) = prepare_wet_microbatch(
-                &style, chunk, [width, height], &mut cursor, &binned,
+                &style, space, chunk, [width, height], &mut cursor, &binned,
                 |c| (c[0] < nx && c[1] < ny).then_some(SlotRef { block: 0, slot: c[1] * nx + c[0] }),
                 |c| SlotRef { block: 0, slot: c[1] * nx + c[0] },
             ) else { continue; };
@@ -7113,6 +7247,7 @@ impl WgpuRasterizer {
             grain: (grain_view, grain_tile, grain_axes, grain_depth, grain_lod),
             paper_tooth,
             tip: tip.view, second: second_view, buffers: [work_buf, amount_buf, reservoir_buf],
+            walk_weights,
             chunks: prepared_chunks.into(), step: None,
             decode: Box::new(move |data: &[u8]| {
                 let stride = if ground.is_some() { width * 4 } else { width };
@@ -7624,7 +7759,7 @@ impl WgpuRasterizer {
         let [work, amount, reservoir] = &wet.buffers;
         self.dispatch_wet_microbatches(
             &mut encoder, &wet.style, wet.extent, false, *grain_tile, *grain_axes, *grain_depth, *grain_lod,
-            grain_view, pt, &wet.tip, wet.second.as_ref(), &self.target_bind_group, |_| work, |_| amount, reservoir, &group,
+            grain_view, pt, &wet.tip, wet.second.as_ref(), &self.target_bind_group, |_| work, |_| amount, reservoir, wet.walk_weights.as_ref(), &group,
         );
         if !wet.chunks.is_empty() {
             self.last_submission = encoder.submit(&self.queue);

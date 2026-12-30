@@ -245,6 +245,12 @@ measured on low and mid tiers:
   88.6 → 90.8, Eraser 512 px 109.3 → 107.2, 1024 px 86.4 → 85.7, Brush Pen 512 px
   94.4 → 94.1, Broad Charcoal 512 px 96.1 → 96.2. With it off, G-Pen 120.0, 109.0 and
   88.4, Eraser 113.1 and 88.8. All stay above 60/s and within the spread between runs.
+- One color across the tip (2026-12-30, mixing in parts of the tip → one mixed color
+  with stamps painted in pairs from 256 px; TB336FU standing in for the TCL, photo at
+  Fit, updates/s, then due to GPU done as median and p95 in ms): 512 px Oil Paint
+  83.6 → 91.0, 33 → 38, 59 → 50; Gouache 88.6 → 100.0, 32 → 35, 50 → 46; Painting
+  Knife 80.5 → 80.7, 48 → 48, 68 → 70. 300 px Oil Paint 89.6 → 97.4, 41 → 35, 60 → 46.
+  Built-in brushes don't use it.
 - Scattered stamps without prediction (2026-12-29, `77f7b496ab` → this change; TB336FU
   standing in for the TCL, photo at Fit, two rounds, updates/s): 512 px Spray 78.4 → 78.4
   and Leafield 96.5 → 87.7, 64 px Charcoal Dust 95.2 → 90.5, control Airbrush 512 px
