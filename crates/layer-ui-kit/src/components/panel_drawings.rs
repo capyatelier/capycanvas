@@ -101,26 +101,28 @@ fn paint_word_rows<T, O>(ctx: &mut PaintCtx<'_, T, O>, theme: &CapyTheme, (ox, o
     }
 }
 
+pub(super) fn drawing_size(panel: Panel) -> [f32; 2] {
+    if panel == Panel::Color { [108.0, 108.0] } else { [136.0, 86.5] }
+}
+
 pub(super) fn paint_panel_drawing<T, O>(
     ctx: &mut PaintCtx<'_, T, O>, theme: &CapyTheme, rect: Rect, panel: Panel, visuals: QuickMenuVisuals<'_>,
 ) {
     if rect.is_empty() { return; }
     let c = &theme.palette;
-    let fit @ (ox, oy, s) = fit_box(rect, 108.0, 66.0);
+    let (left, top, s) = fit_box(rect, 88.0, 56.0);
+    let fit @ (ox, oy, _) = (left - 10.0 * s, top - 5.0 * s, s);
     let r = |x: f32, y: f32, w: f32, h: f32| Rect::new(ox + x * s, oy + y * s, w * s, h * s);
     let (soft, track, btn, loc) = (c.secondary_text.with_alpha(0.68), if c.dark { c.surround } else { Color::WHITE }, c.native_control_fill, visuals.loc);
     match panel {
         Panel::Color => {
-            let side = (s * 66.0).min(120.0).min(rect.width.min(rect.height)).max(8.0);
-            let wheel = Rect::new(rect.x + (rect.width - side) * 0.5, rect.y + (rect.height - side) * 0.5, side, side);
-            let _ = paint_color_wheel(ctx, theme, wheel, visuals.colors, visuals.headroom, visuals.rendition, ColorWheelHold { key: 0, hold: None });
+            let _ = paint_color_wheel(ctx, theme, rect, visuals.colors, visuals.headroom, visuals.rendition, ColorWheelHold { key: 0, hold: None });
         }
         Panel::Palettes => {
             let inset = theme.metrics.drawer.palette_tile_inset;
-            let (sw, gap) = (17.2, 4.3);
-            let (bx, by) = ((108.0 - (5.0 * sw + 4.0 * gap)) * 0.5, (66.0 - (3.0 * sw + 2.0 * gap)) * 0.5);
+            let (sw, gap) = (44.0 / 3.0, 11.0 / 3.0);
             for (i, &fallback) in DEFAULT_SWATCHES.iter().enumerate() {
-                let cell = r(bx + (i % 5) as f32 * (sw + gap), by + (i / 5) as f32 * (sw + gap), sw, sw);
+                let cell = r(10.0 + (i % 5) as f32 * (sw + gap), 5.0 + (56.0 - (3.0 * sw + 2.0 * gap)) * 0.5 + (i / 5) as f32 * (sw + gap), sw, sw);
                 if let Some(swatch) = visuals.palette.get(i) {
                     paint_palette_swatch_tile(ctx, theme, cell.expand(inset), Some(linear_srgb_from_rgb_color(swatch.color)), visuals.headroom, visuals.rendition, false, ctk::Interaction::default());
                 } else {
@@ -167,7 +169,7 @@ pub(super) fn paint_panel_drawing<T, O>(
             ("layer-heal-symbolic", &loc.text(MessageId::TOOL_GROUP_RETOUCH)),
         ]),
         Panel::Layers => {
-            bar(ctx, r(8.0, 4.5, 92.0, 19.0), 6.0 * s, c.selection);
+            bar(ctx, r(10.0, 5.0, 88.0, 18.0), 6.0 * s, c.selection);
             for (i, nw) in [32.0, 24.0, 28.0].into_iter().enumerate() {
                 let y = i as f32 * 19.0;
                 icon(ctx, r(14.0, 8.5 + y, 11.0, 11.0), "layer-eye-symbolic", c.text, 11.0 * s);

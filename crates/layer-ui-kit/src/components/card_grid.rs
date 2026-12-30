@@ -208,17 +208,6 @@ pub(super) fn paint_highlight_tint<T, O>(
 
 pub(super) fn card_grid_layout<I>(grid: &FormCardGrid<'_, I>, area: Rect, rtl: bool) -> (Vec<Rect>, Option<Rect>, f32, Option<Grid>) {
     let narrow = area.width < NARROW_WIDTH;
-    if grid.kind == CardGridKind::Tabs && grid.cards.len() == 1 && grid.trailing.is_some() {
-        let gap = if narrow { 12.0 } else { 14.0 };
-        if narrow {
-            let (top, add) = (Rect::new(area.x, area.y, area.width, 224.0), Rect::new(area.x, area.y + 224.0 + gap, area.width, 64.0));
-            return (vec![top], Some(add), add.max_y() - area.y, None);
-        }
-        let col_w = ((area.width - gap * 2.0) / 3.0).max(40.0);
-        let wide_w = col_w * 2.0 + gap;
-        let (cx, ax) = if rtl { (area.x + col_w + gap, area.x) } else { (area.x, area.x + wide_w + gap) };
-        return (vec![Rect::new(cx, area.y, wide_w, 262.0)], Some(Rect::new(ax, area.y, col_w, 262.0)), 262.0, None);
-    }
     let (cols, gap, row_h) = match grid.kind {
         CardGridKind::Pictures => (if narrow { 2 } else { 3 }, if narrow { 12.0 } else { 14.0 }, 148.0),
         CardGridKind::Tabs => (if narrow { 2 } else { 3 }, if narrow { 12.0 } else { 14.0 }, if narrow { 204.0 } else { 194.0 }),
@@ -390,19 +379,12 @@ fn paint_one_card<O: Copy + Eq + Hash, I: Copy + Hash>(
                         .text(card.title, ts, ink, TextAlign::Center).text_wrap(TextWrap::WordChar).max_lines(Some(3)).finish();
                 }
             }
-            CardGridKind::Pictures => {
+            CardGridKind::Pictures | CardGridKind::Tabs => {
+                let (bh, btn_area, side) = if card.button.is_some() { (30.0, 38.0, 24.0) } else { (30.0, 0.0, 8.0) };
                 if let CardPicture::TabPreview(preview) = card.picture {
-                    paint_quick_menu_tab_preview(ctx, theme, Rect::new(rect.x + 12.0, rect.y + 14.0, (rect.width - 24.0).max(8.0), 84.0), preview, visuals, 0.72);
-                }
-                paint_icon_title(ctx, theme, Rect::new(rect.x + 12.0, rect.max_y() - 36.0, (rect.width - 24.0).max(8.0), 36.0), card, visuals, ink, rtl);
-            }
-            CardGridKind::Tabs => {
-                let (bh, btn_area) = (30.0, if card.button.is_some() { 38.0 } else { 0.0 });
-                let avail_h = (rect.height - 36.0 - btn_area - 14.0).max(24.0);
-                let pic_h = avail_h.min(if rect.height > 220.0 { 124.0 } else { 84.0 });
-                let pic_y = rect.y + 10.0 + (avail_h - pic_h) * 0.5;
-                if let CardPicture::TabPreview(preview) = card.picture {
-                    paint_quick_menu_tab_preview(ctx, theme, Rect::new(rect.x + 14.0, pic_y, (rect.width - 28.0).max(8.0), pic_h), preview, visuals, if rect.height > 220.0 { 0.92 } else { 0.62 });
+                    let area = Rect::new(rect.x + side, rect.y + 8.0, (rect.width - side * 2.0).max(8.0), (rect.height - 44.0 - btn_area).max(8.0));
+                    let max_scale = if matches!(preview, QuickMenuTabPreview::Toolbar { .. }) { 0.56 } else { 1.0 };
+                    paint_quick_menu_tab_preview(ctx, theme, area, preview, visuals, max_scale);
                 }
                 paint_icon_title(ctx, theme, Rect::new(rect.x + 12.0, rect.max_y() - btn_area - 36.0, (rect.width - 24.0).max(8.0), 36.0), card, visuals, ink, rtl);
                 if let Some((label, en)) = card.button {

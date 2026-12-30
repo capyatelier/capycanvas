@@ -1032,7 +1032,7 @@ mod tests {
     }
 
     #[test]
-    fn quick_menu_restore_essentials_undo_single_tab_wide_and_picker_dimming() {
+    fn quick_menu_restore_essentials_undo_and_picker_dimming() {
         let mut m = Mounted::open(Platform::Gtk, [1400.0, 900.0], false);
         m.sync([quick_menu(QuickMenuAction::CreateMenu { tab: layer_ui::QuickMenuNewTab::Panel { panel: layer_ui::Panel::Sizes } })]);
         let custom_id = m.session.preferences().unwrap().quick_menus.detail.as_ref().unwrap().id;
@@ -1052,7 +1052,6 @@ mod tests {
         assert!(m.session.preferences().unwrap().quick_menus.can_restore_starter, "Undo reverts Restore Essentials");
 
         m.sync([preference(PreferenceAction::EditQuickMenu { menu: STARTER_QUICK_MENU_ID })]);
-        let three_col_w = m.tab_card(0).unwrap().width;
         let open_add_tab = m.click(D::QuickMenuTabs, FormTarget::Activate);
         m.sync(open_add_tab);
         let prefs = m.session.preferences().unwrap();
@@ -1062,26 +1061,22 @@ mod tests {
         }).expect("already-added panel in Add Tab picker");
         assert!(m.hit(D::QuickMenuPickerGroup(color_pos.0 as u8), FormTarget::Option(color_pos.1)).is_none(), "checked panel is unclickable");
         assert!(m.hit(D::QuickMenuPickerGroup(0), FormTarget::Option(0)).is_some(), "New Toolbar remains enabled");
+    }
 
-        m.sync([preference(PreferenceAction::CloseQuickMenuPicker)]);
-        m.sync([preference(PreferenceAction::EditQuickMenu { menu: custom_id })]);
-        let desktop_add = m.hit(D::QuickMenuTabs, FormTarget::Activate).unwrap();
-        let built = m.host.build_scene([1400.0, 900.0], 1.0, Some(false), m.t + 1);
-        let sizes_card = built.scene.display_list.commands.iter().filter_map(|c| match c {
-            ctk_scene::DrawCmd::QuadSdf { rect, .. } => {
-                let r = c.world_bounds(&built.scene.transforms);
-                (r.height > 250.0 && r.width > three_col_w * 1.8 && (r.y - desktop_add.y).abs() < 2.0).then_some(*rect)
-            }
-            _ => None,
-        }).next();
-        assert!(sizes_card.is_some(), "single-tab desktop card is wide beside Add Tab");
-
-        let mut phone = Mounted::open(Platform::Android, [390.0, 844.0], false);
-        phone.sync([quick_menu(QuickMenuAction::CreateMenu { tab: layer_ui::QuickMenuNewTab::Panel { panel: layer_ui::Panel::Sizes } })]);
-        phone.sync([preference(PreferenceAction::CancelShortcut)]);
-        let phone_add = phone.hit(D::QuickMenuTabs, FormTarget::Activate).unwrap();
-        assert!((phone_add.height - 64.0).abs() < 1.0, "phone single-tab Add Tab is 64px tall: {phone_add:?}");
-        assert!(phone_add.width > 300.0, "phone single-tab Add Tab is full width: {phone_add:?}");
+    #[test]
+    fn a_lone_tab_card_is_the_same_size_as_one_of_several() {
+        for (platform, viewport) in [(Platform::Gtk, [1400.0, 900.0]), (Platform::Android, [390.0, 844.0])] {
+            let mut m = Mounted::open(platform, viewport, false);
+            m.sync([preference(PreferenceAction::EditQuickMenu { menu: STARTER_QUICK_MENU_ID })]);
+            let one_of_several = m.tab_card(0).unwrap();
+            m.sync([preference(PreferenceAction::CloseQuickMenu)]);
+            m.sync([quick_menu(QuickMenuAction::CreateMenu { tab: layer_ui::QuickMenuNewTab::Panel { panel: layer_ui::Panel::Color } })]);
+            m.sync([preference(PreferenceAction::CancelShortcut)]);
+            let add = m.hit(D::QuickMenuTabs, FormTarget::Activate).unwrap();
+            let lone = shadows(&mut m, 0.2).into_iter().map(|(rect, ..)| rect).find(|rect| rect.y == add.y && rect.x < add.x).expect("lone card beside Add Tab");
+            assert_eq!([lone.width, lone.height], [one_of_several.width, one_of_several.height], "{platform:?}");
+            assert_eq!([add.width, add.height, add.y], [lone.width, lone.height, lone.y], "{platform:?}");
+        }
     }
 
     fn tab_key(shift: bool) -> ctk::text_edit::KeyPress {
