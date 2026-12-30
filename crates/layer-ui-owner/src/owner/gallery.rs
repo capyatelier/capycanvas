@@ -1290,6 +1290,10 @@ impl OwnerGallery {
         stored
     }
 
+    pub(super) fn parked_views(&self, parked_view: impl Fn(u64) -> Option<layer_ui::SessionCamera>) -> BTreeMap<DrawingKey, layer_ui::SessionCamera> {
+        self.tabs.iter().filter_map(|(&id, tab)| Some((tab.key, parked_view(id)?))).collect()
+    }
+
     pub(super) fn view(
         &mut self,
         live_tabs: &[u64],
@@ -12855,7 +12859,7 @@ mod tests {
     }
 
     #[test]
-    fn a_drawing_opened_from_the_gallery_lands_on_the_opening_view_the_gallery_published() {
+    fn a_drawing_opened_from_the_gallery_lands_on_the_view_the_gallery_published() {
         type Latest = Option<Arc<layer_ui::UiSnapshot>>;
         fn pump(owner: &mut OwnerFixture, latest: &mut Latest, done: impl Fn(&OwnerFixture, &layer_ui::UiSnapshot) -> bool) {
             let deadline = std::time::Instant::now() + Duration::from_secs(20);
@@ -12888,7 +12892,8 @@ mod tests {
             assert_eq!(gallery.gallery.screen, ScreenMode::Gallery);
             let target = owner.runtime().gallery.state.drawings.iter().find(|d| d.name == name).unwrap().id.clone();
             let fit = gallery.layout_input.canvas_fit([1280.0, 800.0]);
-            let predicted = gallery.camera.opening(size, fit);
+            let key = gallery.gallery.key_for(&target).unwrap();
+            let predicted = gallery.gallery.opening_camera(key, &gallery.camera, size, fit);
             owner.dispatch(UiAction::Gallery { action: GalleryAction::OpenDrawing { target: target.clone() } });
             pump(owner, latest, |_, snap| snap.gallery.screen == ScreenMode::Canvas
                 && snap.gallery.active_drawing.as_ref() == Some(&target) && snap.gallery.active_canvas_size == Some(size));
@@ -12932,6 +12937,10 @@ mod tests {
         switch_workspace(&mut owner, &mut latest, "photo");
         fits.push(open(&mut owner, &mut latest, "Square", [1200, 1200]));
         assert_eq!(fits, [layer_ui::Fit::WorkArea, layer_ui::Fit::Screen, layer_ui::Fit::WorkArea]);
+        show_gallery(&mut owner, &mut latest);
+        open(&mut owner, &mut latest, "Wide", [1920, 1080]);
+        let wide = latest.as_ref().unwrap().camera.clone();
+        assert!(wide.rotation != 0.0 && wide.flipped[0], "a drawing that stayed open keeps its turned view: {wide:?}");
         drop(owner);
         let _ = std::fs::remove_dir_all(&dir);
     }

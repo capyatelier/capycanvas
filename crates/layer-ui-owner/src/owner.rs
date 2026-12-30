@@ -1806,7 +1806,7 @@ impl OwnerRuntime {
         let active_canvas_size = active_doc.composition().size;
         (snap.navigator_generation, snap.navigator_handoff) = self.host_textures.navigator_snapshot_state();
         let active_paper_color = gallery::active_document_paper_color(active_doc);
-        let gallery = self.gallery.view(
+        let mut gallery = self.gallery.view(
             self.drawing_tabs.order(),
             self.drawing_tabs.selected(),
             active_canvas_size,
@@ -1818,6 +1818,7 @@ impl OwnerRuntime {
             },
             &self.localization,
         );
+        gallery.parked_views = self.gallery.parked_views(|tab_id| self.drawing_tabs.entries.get(&tab_id)?.parked.as_ref()?.parked_view());
         let gallery_shown = gallery.screen == layer_ui::gallery::ScreenMode::Gallery;
         self.session.set_gallery_shown(gallery_shown);
         self.shared.composed_chrome.set_canvas_hidden(gallery_shown);

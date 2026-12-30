@@ -347,6 +347,10 @@ impl<R: CanvasRenderer> UiSession<R> {
         tiles
     }
 
+    pub fn parked_view(&self) -> Option<super::session_recovery::SessionCamera> {
+        (!self.initial_fit).then(|| super::session_recovery::SessionCamera::capture(&self.state.camera))
+    }
+
     /// A host with multiple drawings retains one workspace owner. Bring its
     /// layout/history/settings forward without overwriting this drawing's view,
     /// tools, history, dirty checkpoint or color interpretation.

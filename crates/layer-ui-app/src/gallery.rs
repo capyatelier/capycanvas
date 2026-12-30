@@ -438,8 +438,8 @@ pub(crate) fn begin_open(state: &mut HostState, target: &GalleryRef, dispatch_se
     });
     let fallback = state.layout.resolved.is_none().then(|| snap.layout_input.resolve(state.last_viewport));
     let resolved = state.layout.resolved.as_deref().or(fallback.as_ref());
-    let live_camera = matches!(item, GalleryItem::Drawing(d) if d.open_tab.is_some()) && snap.gallery.active_key() == Some(key);
-    let bounds = crate::scene::gallery_canvas_bounds(state, Some(&snap), resolved, state.last_viewport, state.last_scale, live_camera);
+    let current = matches!(item, GalleryItem::Drawing(d) if d.open_tab.is_some()) && snap.gallery.active_key() == Some(key);
+    let bounds = crate::scene::gallery_canvas_bounds(state, Some(&snap), resolved, state.last_viewport, state.last_scale, (!current).then_some(key));
     if let Some(flight) = state.gallery_flight.as_mut() { flight.canvas_bounds = bounds; }
     let tile_rect = crate::scene::gallery_tile_paper_rect(state, Some(&snap), resolved, state.last_viewport, key.get(), false, true)
         .map(|r| r.scale_about_center(press_scale));
@@ -2329,7 +2329,7 @@ mod tests {
     }
 
     #[test]
-    fn cold_open_flies_straight_to_where_the_opened_drawing_lands() {
+    fn an_opened_drawing_flies_straight_to_where_it_lands() {
         layer_ui_kit::CapyTheme::install_ui_font();
         let platform = Platform::Web;
         let cases = [
@@ -2340,12 +2340,13 @@ mod tests {
             (WorkspacePreset::Photographer, [1440.0, 900.0], 1.0, [1536, 2048]),
         ];
         let beta = sample_ref("Beta");
-        let edges = |r: ctk_scene::Rect| [r.x, r.y, r.x + r.width, r.y + r.height];
+        let edges = |pose: ctk::HeroPose| [pose.rect.x, pose.rect.y, pose.rect.max_x(), pose.rect.max_y(), pose.degrees];
+        let turned_view = [CommandId::ZoomIn, CommandId::ZoomIn, CommandId::RotateRight, CommandId::FlipHorizontal];
         let period = 16_666_667u64;
         let flight_ns = layer_ui_kit::CAPY_METRICS.motion.shared_element().open.as_nanos() as u64;
         for (preset, viewport, scale, size) in cases {
-            for turned_drawing_behind in [false, true] {
-                let case = format!("{preset:?} {viewport:?}@{scale} {size:?} turned drawing behind: {turned_drawing_behind}");
+            for (turned_drawing_behind, still_open) in [(false, false), (true, false), (true, true)] {
+                let case = format!("{preset:?} {viewport:?}@{scale} {size:?} turned drawing behind: {turned_drawing_behind}, still open: {still_open}");
                 let mut window = test_session_with_preset(platform, viewport.map(|v| (v * scale).round() as u32), preset);
                 let mut base = apply_host_measurements(&mut window, viewport, scale, 1);
                 let mut beta_item = sample_drawing("Beta", false, false);
@@ -2354,7 +2355,7 @@ mod tests {
                 }
                 let mut view = GalleryView { screen: ScreenMode::Gallery, route: GalleryRoute::Root, items: vec![beta_item], ..GalleryView::default() };
                 if turned_drawing_behind {
-                    for command in [CommandId::ZoomIn, CommandId::ZoomIn, CommandId::RotateRight, CommandId::FlipHorizontal] {
+                    for command in turned_view {
                         window.dispatch(UiAction::Invoke { command }).unwrap();
                     }
                     base = snap_from(&mut window, Some(&base), 3);
@@ -2365,9 +2366,19 @@ mod tests {
                     view.can_return_to_canvas = true;
                 }
                 let mut opened_session = test_opened_drawing(&window, size);
+                if still_open {
+                    for command in turned_view {
+                        opened_session.dispatch(UiAction::Invoke { command }).unwrap();
+                    }
+                    if let Some(GalleryItem::Drawing(d)) = view.items.last_mut() {
+                        d.open_tab = Some(2);
+                    }
+                    view.parked_views.insert(test_drawing_key(&beta), opened_session.parked_view().unwrap());
+                }
                 let opened = snap_from(&mut opened_session, Some(&base), 4);
+                assert_eq!(opened.camera.rotation != 0.0, still_open, "{case}");
                 let lands = layer_ui_kit::components::gallery::canvas_hero_bounds(
-                    ctk_scene::Rect::from_size(viewport), viewport, scale, Some(size), Some(&opened.camera)).clip_rect;
+                    ctk_scene::Rect::from_size(viewport), viewport, scale, Some(size), Some(&opened.camera)).hero_pose();
 
                 let beta_index = view.items.len() - 1;
                 let mut host = WorkspaceHost::with_platform(platform);
@@ -2375,7 +2386,7 @@ mod tests {
                 let frame = |host: &mut WorkspaceHost, at: u64| {
                     host.note_animation_tick();
                     let _ = host.build_scene(viewport, scale, Some(true), at);
-                    switch_sample(host, at).hero_rect
+                    switch_sample(host, at).hero_pose()
                 };
                 let _ = frame(&mut host, 1_000_000_000);
                 let tap_at = 2_000_000_000u64;
@@ -2402,16 +2413,16 @@ mod tests {
                     if (at - period..at).contains(&ready_at) {
                         ready_canvas(&mut host, at);
                     }
-                    let Some(rect) = frame(&mut host, at) else { break };
+                    let Some(pose) = frame(&mut host, at) else { break };
                     if at >= tap_at + flight_ns + 2 * period {
-                        landed.push((at - tap_at, rect));
+                        landed.push((at - tap_at, pose));
                     }
                 }
                 assert!(landed.last().is_some_and(|(elapsed, _)| tap_at + elapsed > ready_at), "{case}: the drawing stays up until it is ready: {landed:?}");
-                for (elapsed, rect) in landed {
+                for (elapsed, pose) in landed {
                     assert!(
-                        edges(rect).into_iter().zip(edges(lands)).all(|(a, b)| (a - b).abs() <= 0.5),
-                        "{case}: {}ms after the tap the drawing shows at {rect:?}, but it opens at {lands:?}", elapsed / 1_000_000
+                        edges(pose).into_iter().zip(edges(lands)).all(|(a, b)| (a - b).abs() <= 0.5),
+                        "{case}: {}ms after the tap the drawing shows at {pose:?}, but it opens at {lands:?}", elapsed / 1_000_000
                     );
                 }
             }

@@ -2320,7 +2320,7 @@ impl WorkspaceHost {
             self.state.layout.resolved.as_deref(),
             self.state.last_viewport,
             self.state.last_scale,
-            true,
+            None,
         );
         let active_key = pending_open.map_or_else(|| self.state.snapshot.as_deref().and_then(|s| s.gallery.active_key()), |f| f.key());
         let outside_file = pending_open.is_none() && self.state.snapshot.as_deref()

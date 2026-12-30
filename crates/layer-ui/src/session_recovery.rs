@@ -39,7 +39,7 @@ impl SessionCamera {
         Self {center:[center.x,center.y],zoom:*zoom,rotation:*rotation,
             flipped:*flipped,zoom_locked:*zoom_locked,rotation_locked:*rotation_locked}
     }
-    pub(super) fn restore(&self, current: &Camera) -> Result<Camera,String> {
+    pub(crate) fn restore(&self, current: &Camera) -> Result<Camera,String> {
         if !self.center.into_iter().chain([self.zoom,self.rotation]).all(f32::is_finite)
             || !crate::camera::ZOOM_RANGE.contains(&self.zoom) {
             return Err("Invalid session camera".into());

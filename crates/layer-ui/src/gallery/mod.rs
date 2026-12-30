@@ -950,6 +950,7 @@ pub struct GalleryView {
     #[serde(skip)] pub ref_keys: Arc<BTreeMap<GalleryRef, DrawingKey>>,
     #[serde(skip)] pub live_textures: BTreeMap<DrawingKey, u64>,
     #[serde(skip)] pub paper_colors: BTreeMap<DrawingKey, [f32; 4]>,
+    #[serde(skip)] pub parked_views: BTreeMap<DrawingKey, crate::SessionCamera>,
     #[serde(skip)] pub flight: Option<GalleryFlight>,
     #[serde(skip)] pub texture_gen: u64,
     pub files: GalleryFiles,
@@ -968,6 +969,9 @@ impl GalleryView {
     }
     pub fn live_texture(&self, key: DrawingKey) -> Option<u64> { self.live_textures.get(&key).copied() }
     pub fn paper_color(&self, key: DrawingKey) -> Option<[f32; 4]> { self.paper_colors.get(&key).copied() }
+    pub fn opening_camera(&self, key: DrawingKey, window: &crate::Camera, document: [u32; 2], fit: crate::Fit) -> crate::Camera {
+        self.parked_views.get(&key).and_then(|view| view.restore(window).ok()).unwrap_or_else(|| window.opening(document, fit))
+    }
     pub fn borrowed_whole(&self, key: DrawingKey) -> Option<u64> {
         self.flight.as_ref().filter(|f| f.direction == GalleryFlightDirection::Close && f.target.key() == Some(key)).and_then(|f| f.whole)
     }
@@ -2348,6 +2352,7 @@ impl GalleryState {
             ref_keys: Arc::new(BTreeMap::new()),
             live_textures: BTreeMap::new(),
             paper_colors: BTreeMap::new(),
+            parked_views: BTreeMap::new(),
             flight: None,
             texture_gen: 0,
             files: self.files,

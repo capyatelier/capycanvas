@@ -1370,8 +1370,8 @@ pub(crate) fn update_snapshot(
                 };
             let capture_pending = !open && !live_fade && !picture_chosen && f.capture_pending;
             state.gallery_flight = None;
-            let use_live = !open || live_fade || key_val.is_some_and(|k| has_open_tab(&next, k) && state.snapshot.as_deref().is_some_and(|p| has_open_tab(p, k)));
-            let bounds = kept.map_or_else(|| gallery_canvas_bounds(state, Some(source), resolved, state.last_viewport, state.last_scale, use_live), |p| p.canvas_bounds);
+            let opening = key_val.filter(|&k| open && !(has_open_tab(&next, k) && state.snapshot.as_deref().is_some_and(|p| has_open_tab(p, k))));
+            let bounds = kept.map_or_else(|| gallery_canvas_bounds(state, Some(source), resolved, state.last_viewport, state.last_scale, opening), |p| p.canvas_bounds);
             let prev_cont = prev.filter(|_| cont && (open || same_close));
             let doc_aspect = kept.and_then(|p| p.doc_aspect)
                 .or_else(|| f.canvas_size.or_else(|| active_document_size(state, Some(source))).filter(|&[w, h]| w > 0 && h > 0).map(|[w, h]| w as f32 / h as f32))
@@ -1449,7 +1449,7 @@ pub(crate) fn update_snapshot(
                         p.geometry_epoch == next.geometry_epoch && p.applied_quarter_turns == next.applied_quarter_turns
                     });
                     if same_geometry && state.screen_switch.has_layout_motion() && (f.ready || state.snapshot.as_deref().is_some_and(|p| p.camera != next.camera)) {
-                        let bounds = gallery_canvas_bounds(state, Some(&next), resolved, state.last_viewport, state.last_scale, true);
+                        let bounds = gallery_canvas_bounds(state, Some(&next), resolved, state.last_viewport, state.last_scale, None);
                         if let Some(a) = state.gallery_flight.as_mut() { a.canvas_bounds = bounds; }
                         state.screen_switch.retarget_open_canvas(bounds.hero_pose(), now_ns, motion);
                         state.pending_full_redraw = true;
@@ -1539,8 +1539,8 @@ pub(crate) fn build_scene_inner(
         let next_turns = snapshot.as_deref().map(|s| s.applied_quarter_turns);
         let turn_quarters = next_turns.map_or(0, |next| u32::from(next.wrapping_sub(state.screen_switch_turns) % 4));
         let hero_key = state.screen_switch.hero_key().unwrap_or(0);
-        let use_live = snapshot.as_deref().is_some_and(|s| state.pending_open().is_none_or(|o| s.gallery.active_key() == o.key()));
-        let bounds = gallery_canvas_bounds(state, snapshot.as_deref(), flight_resolved, viewport, scale, use_live);
+        let opening = state.pending_open().and_then(|o| o.key()).filter(|&k| snapshot.as_deref().is_some_and(|s| s.gallery.active_key() != Some(k)));
+        let bounds = gallery_canvas_bounds(state, snapshot.as_deref(), flight_resolved, viewport, scale, opening);
         let fallback_slot_zero = state.gallery_flight.is_some_and(|f| matches!(f.target, layer_ui::gallery::GalleryFlightTarget::FirstSlot(_)));
         let tile_rect = gallery_tile_paper_rect(state, snapshot.as_deref(), flight_resolved, viewport, hero_key, fallback_slot_zero, false);
         if let Some(flight) = state.gallery_flight.as_mut() { flight.canvas_bounds = bounds; }
@@ -2278,15 +2278,15 @@ pub(crate) fn gallery_canvas_bounds(
     resolved: Option<&ResolvedLayout>,
     viewport: [f32; 2],
     scale: f32,
-    use_live_camera: bool,
+    opening: Option<layer_ui::gallery::DrawingKey>,
 ) -> layer_ui_kit::components::gallery::CanvasHeroBounds {
     let area = resolved
         .map(|r| layer_ui_kit::bounds_to_rect(r.work_area))
         .filter(|r| !r.is_empty())
         .unwrap_or_else(|| Rect::from_size(viewport));
     let doc = active_document_size(state, snap);
-    let opening = snap.zip(doc).filter(|_| !use_live_camera)
-        .map(|(s, doc)| s.camera.opening(doc, s.layout_input.canvas_fit(viewport)));
+    let opening = snap.zip(doc).zip(opening)
+        .map(|((s, doc), key)| s.gallery.opening_camera(key, &s.camera, doc, s.layout_input.canvas_fit(viewport)));
     let camera = opening.as_ref().or_else(|| snap.map(|s| s.camera.as_ref()));
     layer_ui_kit::components::gallery::canvas_hero_bounds(area, viewport, scale, doc, camera)
 }
