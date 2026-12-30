@@ -1488,3 +1488,247 @@ fn region_cache_multi_frame_heal_closes_wall_for_selection_after_commit() {
     pub_rev.wait_data().unwrap();
     f.verify_after_commit(None, "multi-frame heal");
 }
+
+#[test]
+fn region_cache_reference_transform_preview_cancel_restores_wand_wall() {
+    use layer_ui::{CommandId, LayerAction, LayerCanvasTool, UiAction};
+    use layer_engine::{PenEvent, PenPhase, SampleFlags, ToolKind};
+    let extent = [1536, 256];
+    let mut s = startup_session(extent, |x, _| {
+        if (1144..1160).contains(&x) { [0, 0, 0, 255] } else { [0; 4] }
+    });
+    let clock = std::time::Instant::now();
+    settle_ring_session(&mut s, &clock);
+
+    s.dispatch(UiAction::Layer { action: LayerAction::ReferenceSelection }).unwrap();
+    s.dispatch(UiAction::Invoke { command: CommandId::ScaleRotate }).unwrap();
+    crate::test_support::wait_until("transform must open", || {
+        let now = clock.elapsed().as_nanos() as u64;
+        s.frame(now, now).unwrap();
+        crate::test_support::complete(s.renderer_mut());
+        if s.state().layer_tools.tool == LayerCanvasTool::Transform { Ok(()) } else { Err(()) }
+    });
+    assert!(s.renderer_mut().regions.as_ref().unwrap().background_pending());
+    s.dispatch(UiAction::SetToolSetting { id: "transform_x".into(), value: 1312.0 }).unwrap();
+    assert!(s.engine().transform_preview().is_some());
+    let now = clock.elapsed().as_nanos() as u64;
+    s.frame(now, now).unwrap();
+    crate::test_support::complete(s.renderer_mut());
+    crate::test_support::wait_until("open transform must settle", || {
+        if s.renderer_mut().next_frame() != layer_render::FrameDemand::Work { return Ok(()); }
+        let now = clock.elapsed().as_nanos() as u64;
+        s.frame(now, now).unwrap();
+        crate::test_support::complete(s.renderer_mut());
+        Err(())
+    });
+
+    s.dispatch(UiAction::Invoke { command: CommandId::CancelTransform }).unwrap();
+    assert!(s.engine().transform_preview().is_none());
+    settle_ring_session(&mut s, &clock);
+    assert!(!s.renderer_mut().regions.as_ref().unwrap().background_pending());
+
+    s.dispatch(UiAction::Invoke { command: CommandId::AutoSelect }).unwrap();
+    for (sequence, phase) in [PenPhase::Down, PenPhase::Up].into_iter().enumerate() {
+        let [a, b, c, d, x, y] = s.camera().document_to_surface();
+        let now = clock.elapsed().as_nanos() as u64;
+        s.pen(PenEvent {
+            device_id: 1,
+            sequence: sequence as u64 + 1,
+            timestamp_ns: now,
+            view_revision: s.camera().revision,
+            surface_position: Point { x: a * 1060. + c * 128. + x, y: b * 1060. + d * 128. + y },
+            pressure: 1.,
+            tilt_radians: [0.; 2],
+            twist_radians: 0.,
+            distance: 0.,
+            phase,
+            tool: ToolKind::Pen,
+            flags: SampleFlags::PRIMARY,
+        });
+        s.frame(now, now).unwrap();
+        crate::test_support::complete(s.renderer_mut());
+    }
+    settle_ring_session(&mut s, &clock);
+
+    let selection = s.engine().document().working.selection.as_ref().expect("wand tap selects");
+    let layer_core::SelectionShape::Pixels(pixels) = &selection.shape else {
+        panic!("expected pixel selection from wand tap");
+    };
+    assert_eq!(value(pixels, 1060, 128), 255);
+    assert_eq!(value(pixels, 1220, 128), 0);
+}
+
+fn moved_transform(dx: f32) -> layer_core::ImageTransform {
+    layer_core::ImageTransform {
+        placement: layer_core::LayerPlacement::from_affine(Affine::translation(Point { x: dx, y: 0. })),
+        ..Default::default()
+    }
+}
+
+fn reference_wall(
+    extent: [u32; 2],
+    xs: std::ops::Range<u32>,
+    name: &str,
+) -> (Document, layer_core::authored::OccurrenceHandle, SourceTarget) {
+    let mut doc = paint_document(extent, name);
+    placement::set_source(&mut doc, layer_core::color::source::rgba8_source(extent, |x, _| {
+        if xs.contains(&x) { [0, 0, 0, 255] } else { [0; 4] }
+    }));
+    let leaf = placement::occurrence_id(&doc);
+    let paint_target = target(&doc);
+    (doc, leaf, paint_target)
+}
+
+fn reference_preparation(
+    doc: &Document,
+    leaf: layer_core::authored::OccurrenceHandle,
+) -> (RegionSource, RegionPreparation) {
+    let source = RegionSource::reference(doc.snapshot(), leaf).unwrap();
+    let prep = RegionPreparation {
+        source: source.clone(),
+        reference_count: Some(1),
+        paper: None,
+        tolerance: 0.,
+        refinement: Default::default(),
+        enclosed: false,
+    };
+    (source, prep)
+}
+
+fn reference_tap(r: &mut WgpuRasterizer, source: RegionSource, position: [u32; 2]) -> Arc<SelectionPixels> {
+    let mut query = request(source, rectangle([0, 0, 1, 1]), exact(), 0.);
+    query.enclosure = None;
+    query.reference_count = Some(1);
+    query.position = position;
+    receive_request(r, query).pixels
+}
+
+fn fit_view(extent: [u32; 2]) -> layer_render::ViewState {
+    layer_render::ViewState {
+        width_px: extent[0] / 8,
+        height_px: extent[1] / 8,
+        document_to_surface: [0.125, 0., 0., 0.125, 0., 0.],
+    }
+}
+
+#[test]
+fn region_cache_transform_preview_zoomed_cancel_restores_wall() {
+    let extent = [512, 256];
+    let (doc, leaf, paint_target) = reference_wall(extent, 120..136, "zoomed cancel");
+    let fit = fit_view(extent);
+    let mut r = WgpuRasterizer::new_native_headless(Default::default()).unwrap();
+    submit_settled(&mut r, FramePacket { view: fit, reset_layers: true, ..packet(doc.scene(), extent) });
+    let (source, prep) = reference_preparation(&doc, leaf);
+    r.prepare_regions(Some(&prep));
+    let preview = layer_render::TransformPreview::single(1, false, paint_target, None, moved_transform(160.));
+    r.set_transform_preview(Some(&preview)).unwrap();
+    submit_settled(&mut r, FramePacket { view: fit, ..packet(doc.scene(), extent) });
+
+    r.set_transform_preview(None).unwrap();
+    submit_settled(&mut r, FramePacket { view: fit, ..packet(doc.scene(), extent) });
+
+    let prepared = reference_tap(&mut r, source, [40, 128]);
+    assert_eq!(value(&prepared, 40, 128), 255);
+    assert_eq!(value(&prepared, 200, 128), 0);
+    r.prepare_regions(None);
+}
+
+#[test]
+fn region_cache_transform_preview_moved_apply_clears_previous_position() {
+    let extent = [512, 256];
+    let (mut doc, leaf, paint_target) = reference_wall(extent, 80..96, "moved apply");
+    let view = crate::test_support::view(extent);
+    let selection = rectangle([64, 0, 112, 256]);
+    let mut r = WgpuRasterizer::new_native_headless(Default::default()).unwrap();
+    submit_settled(&mut r, FramePacket { view, reset_layers: true, ..packet(doc.scene(), extent) });
+    let (_, prep) = reference_preparation(&doc, leaf);
+    r.prepare_regions(Some(&prep));
+
+    let pos_a = layer_render::TransformPreview::single(2, false, paint_target, Some(selection.clone()), moved_transform(260.));
+    r.set_transform_preview(Some(&pos_a)).unwrap();
+    submit_settled(&mut r, FramePacket { view, ..packet(doc.scene(), extent) });
+
+    let pos_b = layer_render::TransformPreview::single(2, false, paint_target, Some(selection.clone()), moved_transform(32.));
+    r.set_transform_preview(Some(&pos_b)).unwrap();
+    submit_ready(&mut r, FramePacket { view, ..packet(doc.scene(), extent) }).unwrap();
+    r.wait_idle().unwrap();
+
+    let mut coverage = layer_core::CoverageSnapshot::reveal_all(doc.artwork.coverage.next_handle(), extent, [0; 2]);
+    coverage.source.default_coverage = 0.;
+    coverage.selection = Some(selection);
+    let op = layer_core::RasterOperation {
+        placement: Affine::IDENTITY,
+        coverage,
+        kind: layer_core::RasterOperationKind::Transform(moved_transform(32.)),
+    };
+    let SourceTarget::Paint(handle) = paint_target else { unreachable!() };
+    let mut source_data = doc.artwork.paint.get(handle).unwrap().clone();
+    let pub_rev = layer_core::raster::RasterRevision::pending();
+    source_data.raster = pub_rev.clone();
+    let mut ops = source_data.operations.to_vec();
+    let op_index = ops.len() as u32;
+    ops.push(op.clone());
+    source_data.operations = ops.into();
+    doc.apply(layer_core::Edit::Paint(
+        layer_core::authored::RecordChange::replace(&doc.artwork.paint, handle, Some(source_data)).unwrap(),
+    )).unwrap();
+    r.set_transform_preview(None).unwrap();
+    let mut op_batch = batch(paint_target);
+    op_batch.kind = DabBatchKind::RasterOperation(op_index);
+    op_batch.dab_count = 0;
+    op_batch.damage = op.bounds(extent);
+    submit_ready(&mut r, FramePacket {
+        view,
+        dab_batches: &[op_batch],
+        ..packet(doc.scene(), extent)
+    }).unwrap();
+    r.wait_idle().unwrap();
+    pub_rev.wait_data().unwrap();
+
+    let (updated_source, updated_prep) = reference_preparation(&doc, leaf);
+    r.prepare_regions(Some(&updated_prep));
+    submit_settled(&mut r, FramePacket { view, ..packet(doc.scene(), extent) });
+
+    let prepared = reference_tap(&mut r, updated_source.clone(), [200, 128]);
+    let mut fresh = WgpuRasterizer::new_native_headless(Default::default()).unwrap();
+    submit_settled(&mut fresh, FramePacket { view, reset_layers: true, ..packet(doc.scene(), extent) });
+    let reference = reference_tap(&mut fresh, updated_source, [200, 128]);
+    assert_eq!(value(&reference, 450, 128), 255);
+    assert_eq!(value(&prepared, 450, 128), 255);
+    assert!(prepared == reference);
+    r.prepare_regions(None);
+}
+
+#[test]
+fn region_cache_transform_drag_does_no_preparation_work() {
+    let extent = [512, 256];
+    let (doc, leaf, paint_target) = reference_wall(extent, 120..136, "drag preparation");
+    let fit = fit_view(extent);
+    let mut r = WgpuRasterizer::new_native_headless(Default::default()).unwrap();
+    submit_settled(&mut r, FramePacket { view: fit, reset_layers: true, ..packet(doc.scene(), extent) });
+    let (_, prep) = reference_preparation(&doc, leaf);
+    r.prepare_regions(Some(&prep));
+    crate::test_support::wait_until("region shaders must compile", || {
+        if r.compilation.is_idle() { Ok(()) } else { Err(()) }
+    });
+    let committed_before = r.regions.as_ref().unwrap().raw.committed();
+
+    for step in 1..=5 {
+        let drag = layer_render::TransformPreview::single(1, true, paint_target, None, moved_transform(16. * step as f32));
+        r.set_transform_preview(Some(&drag)).unwrap();
+        submit_ready(&mut r, FramePacket { view: fit, ..packet(doc.scene(), extent) }).unwrap();
+        r.wait_idle().unwrap();
+        assert_eq!(r.regions.as_ref().unwrap().raw.committed(), committed_before);
+        assert!(r.regions.as_ref().unwrap().background_pending());
+    }
+    submit_settled(&mut r, FramePacket { view: fit, ..packet(doc.scene(), extent) });
+    assert_eq!(r.regions.as_ref().unwrap().raw.committed(), committed_before);
+    assert!(r.regions.as_ref().unwrap().background_pending());
+
+    r.set_transform_preview(None).unwrap();
+    assert_eq!(r.next_frame(), layer_render::FrameDemand::Work);
+    submit_settled(&mut r, FramePacket { view: fit, ..packet(doc.scene(), extent) });
+    assert!(!r.regions.as_ref().unwrap().background_pending());
+    assert!(r.regions.as_ref().unwrap().raw.committed() > committed_before);
+    r.prepare_regions(None);
+}

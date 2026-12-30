@@ -559,7 +559,7 @@ impl RegionRequests {
     }
     pub fn background_pending(&self)->bool {self.preparation.as_ref().is_some_and(|preparation|!preparation.recipes.ready() || self.cache.as_ref().is_none_or(|cache|!cache.ready || !cache.submitted()))}
     fn prewarm_idle(&self,r:&WgpuRasterizer)->bool {
-        !self.active() && r.compilation.is_idle() && r.compilation.check().is_ok()
+        !self.active() && r.transform_preview.is_none() && r.compilation.is_idle() && r.compilation.check().is_ok()
             && flood::fits(r.document_extent,&r.device.limits())
     }
     fn prewarm_outstanding(&self,r:&WgpuRasterizer)->Option<frame_demand::Outstanding> {
