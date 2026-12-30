@@ -1,26 +1,5 @@
 use super::*;
 
-type Preset = (u8, bool, [f64; 2], [f64; 3], [usize; 2], Point);
-const PRESETS: [Preset; 18] = [
-    (1, false, [256., 96.], [0.3, 0.35, -0.2], [1, 1], [65.02882108526619, -13.582932108078165]),
-    (2, true, [96., 256.], [0.3, 0.35, -0.2], [3, 1], [156.35795096179402, 62.543239475209624]),
-    (3, false, [96., 256.], [-0.5, 0.35, -0.2], [1, 0], [22.96925816415557, 44.88925816415558]),
-    (4, true, [256., 96.], [0.3, 0.35, -0.2], [2, 2], [150.78409944448313, 67.78746790898936]),
-    (5, false, [256., 96.], [0.3, 0.35, -0.2], [1, 0], [72.00820703909227, -38.787895012145896]),
-    (6, true, [96., 256.], [-0.5, 0.35, -0.2], [2, 0], [78.4470996024366, -45.07290039756341]),
-    (7, false, [96., 256.], [0.3, 0.35, -0.2], [3, 1], [201.4327641019919, 90.6291891106389]),
-    (8, true, [256., 96.], [0.3, 0.35, -0.2], [0, 2], [111.95733333333334, 58.77333333333333]),
-    (9, false, [256., 96.], [-0.5, 0.35, -0.2], [2, 2], [167.49037037037039, 137.33333333333331]),
-    (10, true, [96., 256.], [0.3, 0.35, -0.2], [3, 1], [180.8, 69.40444444444444]),
-    (11, false, [96., 256.], [0.3, 0.35, -0.2], [1, 0], [29.173333333333332, 182.10133333333332]),
-    (12, true, [256., 96.], [-0.5, 0.35, -0.2], [1, 2], [167.82222222222222, 32.39111111111111]),
-    (13, false, [256., 96.], [0.3, 0.35, -0.2], [1, 0], [77.79555555555555, -4.799999999999988]),
-    (14, true, [96., 256.], [0.3, 0.35, -0.2], [2, 0], [67.19999999999999, 12.799999999999994]),
-    (15, false, [96., 256.], [-0.5, 0.35, -0.2], [2, 1], [11.591111111111097, 80.35555555555555]),
-    (1, false, [256., 96.], [1., 0., 0.], [0, 0], [-96., 96.]),
-    (1, true, [96., 256.], [0., 0.35, -0.2], [1, 2], [33.06666666666666, 166.02074074074073]),
-    (15, true, [96., 256.], [-1., 0., 0.], [1, 1], [128., 85.33333333333333]),
-];
 const BOX: [f64; 4] = [10., 20., 300., 90.];
 const INK: [f64; 4] = [10., 20., 310., 110.];
 
@@ -43,12 +22,42 @@ fn tent(slope: f64) -> StepOp {
     StepOp::Grid { rect: [0., 0., 1., 1.], u: [0., 0.5, 1.].into(), v: [0., 1.].into(), controls }
 }
 
+fn reference_step(line: &str) -> Option<StepOp> {
+    let (kind, numbers) = line.split_once('\t').filter(|(kind, _)| kind.starts_with(char::is_alphabetic))?;
+    let n: Vec<f64> = numbers.split('\t').map(|n| n.parse().unwrap()).collect();
+    let rect = |at: usize| [n[at], n[at + 1], n[at + 2], n[at + 3]];
+    Some(match kind {
+        "bend" => StepOp::Bend { style: n[0] as u8, vertical: n[1] == 1., bend: n[2], hd: n[3], vd: n[4], rect: rect(5) },
+        "perspective" => StepOp::Perspective { rect: rect(0), corners: std::array::from_fn(|i| [n[4 + 2 * i], n[5 + 2 * i]]) },
+        "grid" => {
+            let (u, rest) = n[6..].split_at(n[4] as usize + 1);
+            let (v, controls) = rest.split_at(n[5] as usize + 1);
+            StepOp::Grid { rect: rect(0), u: u.into(), v: v.into(), controls: controls.chunks(2).map(|p| [p[0], p[1]]).collect() }
+        }
+        _ => panic!("{kind}"),
+    })
+}
+
 #[test]
-fn the_fifteen_bends_have_the_controls_measured_in_photocraft() {
-    for (style, vertical, [w, h], [b, hd, vd], [column, row], expected) in PRESETS {
-        let PlaneMap::Patches(patches) = map(&StepOp::Bend { style, vertical, bend: b, hd, vd, rect: [0., 0., w, h] }) else { panic!() };
-        assert!(near(patches.controls[row * 4 + column], expected, 1e-9), "{style} {vertical}: {:?} {expected:?}", patches.controls[row * 4 + column]);
+fn every_step_moves_points_to_the_places_the_format_gives() {
+    let (mut steps, mut whole, mut points): (Vec<StepOp>, _, _) = (Vec::new(), true, 0);
+    for line in include_str!("map_reference.tsv").lines() {
+        if let Some(step) = reference_step(line) {
+            if std::mem::take(&mut whole) { steps.clear(); }
+            steps.push(step);
+            continue;
+        }
+        let row: Vec<f64> = line.split('\t').filter(|field| *field != "cut").map(|n| n.parse().unwrap()).collect();
+        let found = steps.iter().try_fold([row[0], row[1]], |p, step| map(step).map(p));
+        let expected = (!line.contains("cut")).then_some([row[2], row[3]]);
+        assert!(match (found, expected) { (Some(a), Some(b)) => near(a, b, 1e-9 * length(b).max(1.)), (None, None) => true, _ => false }, "{steps:?} {line} {found:?}");
+        (whole, points) = (true, points + 1);
     }
+    assert_eq!(points, 1297);
+}
+
+#[test]
+fn a_bend_has_one_of_fifteen_styles_or_no_amount() {
     assert!(PlaneMap::new(&bend(16, false, 0.2)).is_none());
     assert!(PlaneMap::new(&bend(0, false, 0.2)).is_none());
 }
@@ -100,13 +109,9 @@ fn curves_follow_a_bend_and_stay_few() {
 }
 
 #[test]
-fn perspective_maps_its_corners_and_stops_at_the_horizon() {
+fn perspective_refuses_crossed_corners_and_stops_at_the_horizon() {
     let corners = [[0., 0.], [100., 20.], [100., 80.], [0., 100.]];
     let plane = Homography::new([0., 0., 50., 100.], corners).unwrap();
-    for (source, corner) in [[0., 0.], [50., 0.], [50., 100.], [0., 100.]].into_iter().zip(corners) {
-        assert!(near(PlaneMap::Perspective(plane).map(source).unwrap(), corner, 1e-9));
-    }
-    assert!((plane.weight([0., 0.]) - 1.).abs() < 1e-12);
     for wrong in [[[0., 0.], [0., 100.], [100., 80.], [100., 20.]], [[0., 0.], [100., 100.], [100., 0.], [0., 100.]], [[0., 0.], [50., 0.], [100., 0.], [0., 100.]]] {
         assert!(Homography::new([0., 0., 50., 100.], wrong).is_none());
     }
@@ -119,7 +124,6 @@ fn perspective_maps_its_corners_and_stops_at_the_horizon() {
     let tilted = Homography { matrix: [1., 0., 0., 0., 1., 0., -0.01, 0., 1.], least: 0.5 / 64. };
     assert_eq!(tilted, Homography::new([0., 0., 50., 100.], [[0., 0.], [100., 0.], [100., 200.], [0., 100.]]).unwrap());
     let map = PlaneMap::Perspective(tilted);
-    assert!(map.map([99.21, 0.]).is_some() && map.map([99.22, 0.]).is_none());
     let whole = vec![[0., 0.], [200., 0.], [200., 10.], [0., 10.]];
     let cut = map.map_ring(&Ring::new(whole.clone(), vec![1, 2, 3, 4]), 0.1);
     assert_eq!(cut.edge_ids, [1, CLIP_EDGE, 3, 4]);
