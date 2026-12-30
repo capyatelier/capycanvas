@@ -1460,6 +1460,65 @@ mod tests {
     }
 
     #[test]
+    fn picture_letter_placement_horizon_and_coverage_follow_spec() {
+        let arch = Arc::new(StepOp::Bend { style: 4, vertical: false, bend: 1.0, hd: 0., vd: 0., rect: [0., 0., 100., 100.] });
+        let persp = Arc::new(StepOp::Perspective {
+            rect: [0., 0., 50., 100.],
+            corners: [[0., 0.], [100., 0.], [100., 200.], [0., 100.]],
+        });
+        let constant_grid = Arc::new(StepOp::Grid {
+            rect: [0., 0., 100., 100.],
+            u: Box::from([0., 1.]),
+            v: Box::from([0., 1.]),
+            controls: Box::from([[0., 0.]; 16]),
+        });
+        let run = |d: f64, ops: &[Arc<StepOp>]| {
+            let transform = Affine64([25., 0., 0., 25., d, 0.]);
+            let picture = ResultDraw::Image { media_key: 0, transform, sampling: ImageSampling::Linear, cluster: None, glyph: None };
+            let playback = make_playback(ResultMode::SourceOutlines, vec![picture], vec![CoverageRef::Image(0)]);
+            let mut text = TextItem::new(ItemId(1), 0, 1, Frame::box_frame(100., 100.).canonical_encode().unwrap().into());
+            text.media = Box::from([2]);
+            let mut entries: Vec<StepEntry> = ops.iter().map(|op| StepEntry::Map { op: op.clone(), unknown: None }).collect();
+            entries.push(StepEntry::Contents { unknown: None });
+            entries.push(StepEntry::Paint(PaintEntry::Fill(Fill { paint: Paint::color(RgbColor::BLACK), unknown: None })));
+            text.steps = Some(Arc::new(StepList::new(entries)));
+            let plan = VectorObject::with_slots(
+                VectorObject::from_records(vec![Record::Text(Box::new(text))]).chunks().to_vec(),
+                Arc::from([Slot::TextStory(Resource::from(plain_story_bytes())), Slot::TextResult(Resource::from(playback)), Slot::Image(test_img(7))]),
+            )
+            .resolve_texts()
+            .unwrap()
+            .draw_plan();
+            let image_place = plan.ops.iter().find_map(|op| match op { PlanOp::Image { placement, .. } => Some(*placement), _ => None });
+            let fill_mask = plan.ops.iter().find_map(|op| match op { PlanOp::Paint { mask, .. } => Some(*mask), _ => None }).unwrap();
+            let rings = resolve_mask_rings(&plan, fill_mask, 0.25, &mut 1, &mut MaskCache::default(), &mut OutlineBudget::default());
+            (image_place, rings_bounds_opt(&rings))
+        };
+        let near = |got: [f64; 6], want: [f64; 6], tol: f64| {
+            for (g, w) in got.into_iter().zip(want) {
+                assert!((g - w).abs() <= tol, "got {got:?}, want {want:?}");
+            }
+        };
+
+        near(run(0., std::slice::from_ref(&arch)).0.unwrap().0, [37.5, 0., 0., 25., -25., -50.], 1e-9);
+        near(run(0., std::slice::from_ref(&persp)).0.unwrap().0, [100., 50., 0., 50., -100., -100.], 1e-9);
+        near(run(0., &[arch, persp.clone()]).0.unwrap().0, [150., 0., 0., 50., -200., -100.], 1e-9);
+
+        let (edge_img, _) = run(49.21875, std::slice::from_ref(&persp));
+        near(edge_img.expect("49.21875 stays at horizon equality").0, [409600., 204800., 0., 3200., -806500., -409600.], 1e-6);
+
+        let (past_img, past_fill) = run(50., &[persp]);
+        assert!(past_img.is_none(), "shift 50 lies past the horizon");
+        let bounds = past_fill.expect("coverage remains when picture letter is omitted");
+        for (g, w) in bounds.into_iter().zip([100., 0., 12700., 12800.]) {
+            assert!((g - w).abs() <= 1e-6, "coverage bounds {bounds:?}");
+        }
+
+        let (const_img, const_fill) = run(0., &[constant_grid]);
+        assert!(const_img.is_none() && const_fill.is_none());
+    }
+
+    #[test]
     fn forward_ordinal_across_groups_and_same_r_with_different_v19() {
         let sb = plain_story_bytes();
         let fb = Frame::box_frame(40., 20.).canonical_encode().unwrap();

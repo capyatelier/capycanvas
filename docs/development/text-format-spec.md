@@ -1210,8 +1210,14 @@ interval's unit range. Use the 4 × 4 control block starting at column 3i, row 3
 occur once. Evaluate the tensor product with basis ((1−t)³, 3t(1−t)², 3t²(1−t), t³).
 Extend the first or last patch polynomial beyond the grid for overhangs.
 
-A picture letter is not deformed by a step: it takes the place, turn, size and slant of the
-step at its middle.
+**Picture letters.** No step deforms an R8 image. Let M place it and
+p₀ = M(width/2, height/2), transparent margins included, J₀ = I. For each following active
+map or placement f in drawing order, enclosing items included, pᵢ = f(pᵢ₋₁) and
+Jᵢ = Df(pᵢ₋₁)·Jᵢ₋₁ with the exact derivative, at a grid break the one of the higher
+interval. Draw each point q of the image once at pₙ + Jₙ(M(q) − p₀) with the saved
+sampling. Leave the image out when p lies beyond a horizon (w < m/64) or J has no inverse.
+Its texels are not cut at a horizon. Where an image is coverage, its alpha region (§9) is
+mapped and cut like any other path, also when the image itself is left out.
 
 **Authoring planes.** A new A is the rectangle of the visible logical line bands including
 spaces in that step's input plane. Use the fixed box for fixed box text and entering content
@@ -1241,15 +1247,14 @@ a global inverse, a simple boundary or a determinant sign test for these two ope
    every image region. The results are joined once, after the last step. A cut before a
    step cuts each path. A stroke around joined letters is one path, expanded before
    mapping. A later stroke uses the mapped silhouette in the new plane.
-2. For a prior gradient or image use the last covering source sample in **source row order**.
+2. For a prior gradient use the last covering source sample in **source row order**.
    Of the points in the step's input plane that land on this sample, prefer greatest y,
    then greatest x. This is per painted operation, before any placement of the enclosing
-   item. For a gradient use only its painted source domain, subject to the mapped contour
-   fill above. For an image use its pixel-edge rectangle, including transparent texels.
-   Ignore collapsed regions with no area. A transparent winner stays transparent. With no
-   covering hit the result is transparent. Sample the original premultiplied value once.
-   Image coverage applies the test of §9 to the winning alpha. A gradient applied after the map
-   samples directly in the new plane.
+   item. Use only the gradient's painted source domain, subject to the mapped contour
+   fill above. Ignore collapsed regions with no area. A transparent winner stays
+   transparent. With no covering hit the result is transparent. Sample the original
+   premultiplied value once. A gradient applied after the map samples directly in the
+   new plane.
 3. A forward triangle mesh uses common source rows, top to bottom, then cells left to
    right. Split top left to bottom right, upper-right triangle first. Include both
    orientations. A zero-area triangle contributes no sample. Interpolate the source
@@ -1260,19 +1265,21 @@ a global inverse, a simple boundary or a determinant sign test for these two ope
    Composite each resolved operation once in its original drawing and isolation order.
 
 For example, take two equal patches mapping the unit square to
-(2 min(x,1−x), y + x/8). At (0.5,0.58) the sources are (0.25,0.54875) and
-(0.75,0.48625). The **left** point wins because its y is greater. One coarse triangle
+(2 min(x,1−x), y + x/8) over a gradient painted on two side-by-side halves [0,½] and
+[½,1]. At (0.5,0.58) the two gradient samples come from (0.25,0.54875) and
+(0.75,0.48625). The **left** sample wins because its y is greater. One coarse triangle
 row or finishing the entire right patch last would give the wrong sample. With no
-y shift the right point wins the tie. With both sources half opaque the winning alpha
-is ½, never ¾. These examples are for an image. The boundary of the full square in
-this two-branch fold can have winding zero.
+y shift the right sample wins the tie. With both samples half opaque the winning alpha
+is ½, never ¾.
 
 Apply this rule anew at each step, in its own input plane. A fold cannot change the order
 of R8 draws or cause a second insertion of Contents. Even a V3 with just one grid and no
 paints requires K6. Both [grid, Contents] and [Contents, grid] map the contents once.
 
-1.2 never writes a grid, and never writes a gradient in front of a step that folds. A
-version that does must resolve the winning sample as above; 1.2 only approximates it there.
+1.2 makes no grid with its own tools. It keeps and writes one that a file brought. Where
+a step folds over a gradient, 1.2 finds the winning sample only approximately, and the
+color there can depend on the zoom. The rule above is the right picture. A version that
+follows it exactly needs no new data.
 
 **Perspective.** Normalize the homogeneous denominator w to 1 at P's top left. The four
 successive corner turns must be strictly of the source orientation. Require a unique
@@ -1281,8 +1288,8 @@ nonsingular map with w > 0 on P. Let m be the least w at P's four corners. Only 
 with the same winding, including strokes, pending contents, cuts and the silhouette. A later
 stroke follows that edge. The clip belongs to playback: P, the saved contours and the carets in
 R stay whole, so removing the step brings everything back. An editor shows the crop while the
-corners move. An import that needs the cropped part keeps its finished picture. An image or
-gradient is transparent outside. A caret outside takes
+corners move. An import that needs the cropped part keeps its finished picture. A gradient
+is transparent outside. A caret outside takes
 the nearest point of the half plane. Words that reach past the horizon stay in S, compose and
 save as usual. For P from x = 0 to 50 and w = 1 − x/100, m is ½ and drawing ends at
 x = 99.21875. Finite inputs whose required playback exceeds numerical support use §1.
