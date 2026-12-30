@@ -3807,6 +3807,7 @@ impl<I: Copy + Eq + Hash> FormHost<I> {
     pub fn strip_scroll(&self) -> &ScrollView { &self.strip_scroll }
     pub fn strip_scroll_mut(&mut self) -> &mut ScrollView { &mut self.strip_scroll }
     pub fn has_contact(&self) -> bool { self.contact.is_some_and(|c| !c.label) }
+    pub fn typed_revision(&self) -> u64 { self.fields.values().fold(0, |sum, field| sum.wrapping_add(field.revision())) }
     pub fn has_slider_drag(&self) -> bool { self.sliders.is_dragging() }
     pub fn cancel_slider_drag(&mut self) -> Option<Update<FormEvent<I>>> {
         self.sliders.is_dragging().then(|| self.sliders.cancel(|id, phase, value| FormEvent::Slide(*id, phase, value)))

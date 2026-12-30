@@ -143,7 +143,7 @@ pub(crate) struct BrushLibraryHost {
     pub(crate) chips_scroll: ScrollView,
     pub(crate) search_open: bool,
     search: TextField,
-    rename: TextField,
+    pub(crate) rename: TextField,
     renaming_set: Option<SetKey>,
     swipe: SwipeReveal<LibraryItem, BrushSwipePolicy>,
     chip_reveal: ListReveal<()>,
@@ -2891,5 +2891,40 @@ mod tests {
         host.update_snapshot(snap, 500_000_000);
         let _ = host.build_scene(vp, 1.0, Some(true), 600_000_000);
         assert!(!host.ime_state().enabled, "deleting the renamed set must end the edit");
+    }
+
+    #[test]
+    fn a_phone_drawer_shows_each_letter_while_it_is_typed() {
+        use super::{BrushItem, DialogItem, FormPart};
+
+        let vp = [411.0_f32, 891.0_f32];
+        let mut session = test_session_with_preset(Platform::Android, [411, 891], WorkspacePreset::Painter);
+        let _ = apply_host_measurements(&mut session, vp, 1.0, 0);
+        let mut host = WorkspaceHost::with_platform(Platform::Android);
+        let mut now = 0;
+        let mut show = |host: &mut WorkspaceHost, session: &mut _, revision| {
+            now += 2_000_000_000;
+            host.update_snapshot(apply_host_measurements(session, vp, 1.0, revision), now);
+            let _ = host.build_scene(vp, 1.0, Some(true), now + 1_000_000_000);
+        };
+        let typed = |host: &mut WorkspaceHost, node, text: &str| {
+            for c in text.chars() { let _ = host.key_event(&KeyPress { keysym: c as u32, utf8: c.to_string(), modifiers: KeyModifiers::default() }, 20_000_000_000); }
+            let _ = host.build_scene(vp, 1.0, Some(true), 20_100_000_000);
+            host.build_accessibility_tree().nodes.into_iter().find(|(id, _)| *id == node).and_then(|(_, node)| node.value().map(str::to_owned))
+        };
+
+        session.dispatch(UiAction::Invoke { command: CommandId::NewBrushSet }).unwrap();
+        for revision in 1..4 { show(&mut host, &mut session, revision); }
+        assert_eq!(typed(&mut host, item_node(LibraryItem::SetRename, FormTarget::Field).unwrap(), "Reef").as_deref(), Some("Reef"));
+
+        session.dispatch(UiAction::BrushLibrary { action: BrushLibraryAction::CancelRenameSet }).unwrap();
+        session.dispatch(UiAction::BrushLibrary { action: BrushLibraryAction::OpenBrush { id: layer_core::DefaultBrushPreset::Pencil as u32 } }).unwrap();
+        for revision in 4..7 { show(&mut host, &mut session, revision); }
+        let node = OverlayPart::Form(FormPart { item: DialogItem::Brush(BrushItem::Setting("size")), target: FormTarget::Readout }).node().unwrap();
+        let request = accesskit::ActionRequest { action: accesskit::Action::Focus, target_tree: accesskit::TreeId::ROOT, target_node: node, data: None };
+        let _ = host.apply_accessibility_action(request, 19_000_000_000);
+        let _ = host.key_event(&KeyPress { keysym: KEYSYM_RETURN, utf8: String::new(), modifiers: KeyModifiers::default() }, 19_050_000_000);
+        let _ = host.build_scene(vp, 1.0, Some(true), 19_100_000_000);
+        assert_eq!(typed(&mut host, node, "37").as_deref(), Some("37"));
     }
 }
