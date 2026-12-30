@@ -89,27 +89,11 @@ internal fun planSafDirRecovery(
 object CtkGalleryStorage {
     private const val MIME_CAPY = "application/octet-stream"
     private const val MIME_DIR = DocumentsContract.Document.MIME_TYPE_DIR
-    private const val EXTERNAL_AUTHORITY = "com.android.externalstorage.documents"
 
     private val tempSeq = AtomicLong(1L)
     private val safWriteLock = Any()
     @Volatile private var observer: ContentObserver? = null
     private val loadingWatches = HashMap<Uri, List<AutoCloseable>>()
-
-    fun initialTreeUri(folderName: String): String =
-        DocumentsContract.buildDocumentUri(
-            EXTERNAL_AUTHORITY,
-            defaultDocumentId(folderName)
-        ).toString()
-
-    fun isDefaultTree(uri: Uri, folderName: String): Boolean =
-        uri.authority == EXTERNAL_AUTHORITY &&
-            runCatching { DocumentsContract.getTreeDocumentId(uri) == defaultDocumentId(folderName) }.getOrDefault(false)
-
-    fun externalStorageTree(uri: Uri): Boolean = uri.authority == EXTERNAL_AUTHORITY
-
-    private fun defaultDocumentId(folderName: String): String =
-        "primary:${Environment.DIRECTORY_DOCUMENTS}/$folderName"
 
     fun hasSafTree(context: Context, treeUriString: String): Boolean {
         if (treeUriString.isBlank()) return false

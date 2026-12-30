@@ -720,7 +720,7 @@ pub trait GalleryStore: SaveStore {
         Box::pin(copy_then_remove(self, from, from_rel, to, to_rel))
     }
 
-    fn begin_list<'a>(&'a self, _folder: &'a FolderId) -> GalleryFuture<'a, Result<Option<GalleryFolderKind>, GalleryBackendError>> { ready(Ok(None)) }
+    fn begin_list<'a>(&'a self, _folder: &'a FolderId) -> GalleryFuture<'a, Result<(), GalleryBackendError>> { ready(Ok(())) }
     fn end_list(&self, _folder: &FolderId) {}
     fn directory_stamp_override(&self) -> Option<u64> { None }
     fn notify_external_change(&self) {}
@@ -728,8 +728,6 @@ pub trait GalleryStore: SaveStore {
     fn fetches_whole_file_on_open(&self, _folder: &FolderId) -> bool { false }
     fn local_path(&self, _folder: &FolderId, _rel_path: &str) -> Option<PathBuf> { None }
     fn start_download<'a>(&'a self, _folder: &'a FolderId, _rel_path: &'a str) -> GalleryFuture<'a, Result<(), GalleryBackendError>> { ready(Ok(())) }
-    fn reconnect_folder<'a>(&'a self, _uri: &'a str, _name: &'a str) -> GalleryFuture<'a, Result<(), GalleryBackendError>> { ready(Ok(())) }
-    fn reconnect_initial_uri(&self) -> Option<String> { None }
     fn local_watch_roots(&self) -> Vec<PathBuf> { Vec::new() }
     fn set_added_folders(&self, _folders: &[layer_ui::SavedAddedFolder]) -> Vec<(FolderId, String)> { Vec::new() }
     fn is_primary_folder_token(&self, _token: &str) -> bool { false }
@@ -810,8 +808,6 @@ pub trait GalleryBackend: GalleryThread {
     }
     fn import_file<'a>(&'a self, folder: &'a FolderId, source_path: &'a Path, desired_name: &'a str, stack: Option<&'a str>) -> GalleryFuture<'a, Result<GalleryRef, GalleryBackendError>>;
     fn start_download<'a>(&'a self, _id: &'a GalleryRef) -> GalleryFuture<'a, Result<(), GalleryBackendError>> { ready(Ok(())) }
-    fn reconnect_folder<'a>(&'a self, _uri: &'a str, _name: &'a str) -> GalleryFuture<'a, Result<(), GalleryBackendError>> { ready(Ok(())) }
-    fn reconnect_initial_uri(&self) -> Option<String> { None }
     fn local_watch_roots(&self) -> Vec<PathBuf> { Vec::new() }
     fn set_added_folders(&self, _folders: &[layer_ui::SavedAddedFolder]) -> Vec<(FolderId, String)> { Vec::new() }
     fn is_primary_folder_token(&self, _token: &str) -> bool { false }

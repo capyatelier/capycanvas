@@ -11,7 +11,6 @@ use layer_host::gallery::{
     GalleryBackendError, Listing, android_shared_folder_name,
 };
 use layer_ui::PenDeviceInfo;
-use layer_ui::gallery::GalleryFolderKind;
 use layer_ui_owner::{CanvasHostInit, GpuApp, HostServices};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -53,21 +52,6 @@ fn parse_bridge_error(reply: &str, name: &str) -> GalleryBackendError {
 impl AndroidGalleryBridge for JniAndroidGalleryBridge {
     fn has_saf_tree(&self, tree_uri: &str) -> bool {
         ctk_android::gallery_has_saf_tree(tree_uri)
-    }
-
-    fn initial_tree_uri(&self, folder_name: &str) -> Option<String> {
-        ctk_android::gallery_initial_tree_uri(folder_name)
-    }
-
-    fn tree_kind(&self, tree_uri: &str, default_folder: &str) -> GalleryFolderKind {
-        let location = ctk_android::gallery_tree_location(tree_uri, default_folder);
-        if location.as_ref().is_some_and(Vec::is_empty) {
-            return GalleryFolderKind::LocalDocuments;
-        }
-        let mut labels = location.into_iter().flatten().map(|label| {
-            (!label.trim().is_empty()).then_some(label)
-        });
-        GalleryFolderKind::Chosen { name: labels.next().flatten(), provider: labels.next().flatten() }
     }
 
     fn list(

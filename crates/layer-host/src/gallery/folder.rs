@@ -676,24 +676,19 @@ impl<S: GalleryStore> GalleryBackend for FolderGallery<S> {
             }
             for folder in &specs {
                 let access = self.store.probe_access(&folder.id).await;
-                let listed = |access, kind: Option<_>| GalleryFolder {
-                    id: folder.id.clone(), role: folder.role, kind: kind.unwrap_or_else(|| folder.kind.clone()), access,
-                };
+                let listed = |access| GalleryFolder { id: folder.id.clone(), role: folder.role, kind: folder.kind.clone(), access };
                 if access == GalleryAccessState::Unreachable {
-                    folders.push(listed(access, None));
+                    folders.push(listed(access));
                     continue;
                 }
-                let kind = match self.store.begin_list(&folder.id).await {
-                    Ok(kind) => kind,
-                    Err(err) => {
-                        folders.push(listed(err.access_state().unwrap_or(GalleryAccessState::Unreachable), None));
-                        continue;
-                    }
-                };
+                if let Err(err) = self.store.begin_list(&folder.id).await {
+                    folders.push(listed(err.access_state().unwrap_or(GalleryAccessState::Unreachable)));
+                    continue;
+                }
                 match self.directory_tree(&folder.id, &mut stamp).await {
-                    Err(err) => folders.push(listed(err.access_state().unwrap_or(GalleryAccessState::Unreachable), kind)),
+                    Err(err) => folders.push(listed(err.access_state().unwrap_or(GalleryAccessState::Unreachable))),
                     Ok(tree) => {
-                        folders.push(listed(access, kind));
+                        folders.push(listed(access));
                         for (path, children) in tree {
                             if path == GALLERY_TRASH_DIR {
                                 self.scan_trash_dir(folder, now_ms, children, &mut entries).await;
@@ -1277,11 +1272,6 @@ impl<S: GalleryStore> GalleryBackend for FolderGallery<S> {
         })
     }
 
-    fn reconnect_folder<'a>(&'a self, uri: &'a str, name: &'a str) -> GalleryFuture<'a, Result<(), GalleryBackendError>> {
-        self.store.reconnect_folder(uri, name)
-    }
-
-    fn reconnect_initial_uri(&self) -> Option<String> { self.store.reconnect_initial_uri() }
     fn local_watch_roots(&self) -> Vec<PathBuf> { self.store.local_watch_roots() }
     fn set_added_folders(&self, folders: &[layer_ui::SavedAddedFolder]) -> Vec<(FolderId, String)> { self.store.set_added_folders(folders) }
     fn is_primary_folder_token(&self, token: &str) -> bool { self.store.is_primary_folder_token(token) }

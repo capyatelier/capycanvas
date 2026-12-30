@@ -895,22 +895,6 @@ object CtkShell {
         activity?.let { CtkGalleryStorage.hasSafTree(it, treeUri) } ?: false
 
     @JvmStatic
-    fun galleryInitialTreeUri(folderName: String): String =
-        CtkGalleryStorage.initialTreeUri(folderName)
-
-    @JvmStatic
-    fun galleryTreeLocation(treeUri: String, defaultFolder: String): Array<String>? {
-        val context = activity ?: return null
-        val uri = Uri.parse(treeUri)
-        if (CtkGalleryStorage.isDefaultTree(uri, defaultFolder)) return emptyArray()
-        val manager = context.packageManager
-        val provider = uri.authority?.takeUnless { CtkGalleryStorage.externalStorageTree(uri) }?.let { authority ->
-            runCatching { manager.resolveContentProvider(authority, 0)?.loadLabel(manager)?.toString() }.getOrNull()
-        }
-        return arrayOf(queryDisplayName(context, uri).orEmpty(), provider.orEmpty())
-    }
-
-    @JvmStatic
     fun galleryList(folderName: String, treeUri: String?): Array<String> =
         activity?.let { CtkGalleryStorage.list(it, folderName, treeUri) }
             ?: arrayOf("E:UNREACHABLE:Activity unavailable")

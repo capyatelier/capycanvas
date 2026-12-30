@@ -1122,7 +1122,7 @@ impl GalleryScreenComponent {
                 {
                     action_update(GalleryAction::ReconnectAddedFolder { folder: folder.clone() })
                 } else {
-                    action_update(GalleryAction::ReconnectFolder)
+                    Update::consumed()
                 }
             }
             GalleryPart::SidebarEntry(id) => {

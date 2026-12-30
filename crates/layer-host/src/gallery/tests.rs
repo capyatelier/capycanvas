@@ -2152,32 +2152,19 @@ fn recently_deleted_shows_only_through_its_sidebar_entry_and_the_old_home_folder
         }
         trash
     };
-    let android = |label: &str, saf: bool| {
-        let root = dir.join(label);
-        let bridge = Arc::new(android::tests::MockAndroidBridge::new(&root));
-        let roots = crate::storage::StorageRoots::within(&root.join("app"));
-        let backend = AndroidGalleryBackend::new(Arc::clone(&bridge), "Capy Canvas Test".into(), &roots);
-        if saf {
-            bridge.saf_granted.store(true, Ordering::Release);
-            pollster::block_on(backend.reconnect_folder("content://saf/tree", "Capy")).unwrap();
-            let trash = bridge.saf_dir.join(GALLERY_TRASH_DIR);
-            (backend, bridge.saf_dir.clone(), seed(trash.clone(), trash.join(GALLERY_TRASH_META_FILE)))
-        } else {
-            (backend, bridge.mediastore_dir.clone(), seed(bridge.mediastore_dir.join("_.recently-deleted"), roots.state.join("gallery-trash-meta.json")))
-        }
-    };
     let (native_dir, native_home, _, native) = home_with_private_trash("trash-out-of-default-native");
     let native_trash = seed(native_home.join(GALLERY_TRASH_DIR), native_home.join(GALLERY_TRASH_DIR).join(GALLERY_TRASH_META_FILE));
-    let (saf, saf_home, saf_trash) = android("saf", true);
-    let (mediastore, mediastore_home, mediastore_trash) = android("mediastore", false);
+    let bridge = Arc::new(android::tests::MockAndroidBridge::new(&dir.join("android")));
+    let roots = crate::storage::StorageRoots::within(&dir.join("android/app"));
+    let android = AndroidGalleryBackend::new(Arc::clone(&bridge), "Capy Canvas Test".into(), &roots);
+    let android_trash = seed(bridge.mediastore_dir.join("_.recently-deleted"), roots.state.join("gallery-trash-meta.json"));
     let memory = MemoryStore::new(false, false);
     memory.put_file(&FolderId::primary(), &join_rel(GALLERY_TRASH_DIR, "Old.capy"), old.clone(), 500);
     memory.put_file(&FolderId::primary(), &join_rel(GALLERY_TRASH_DIR, GALLERY_TRASH_META_FILE), meta.clone(), 500);
     let browser = FolderGallery::with_memory_cache(memory);
-    let cases: [(_, &dyn GalleryBackend, _); 4] = [
+    let cases: [(_, &dyn GalleryBackend, _); 3] = [
         ("native", &native, Some((native_home.as_path(), native_trash.as_path()))),
-        ("android saf", &saf, Some((saf_home.as_path(), saf_trash.as_path()))),
-        ("android mediastore", &mediastore, Some((mediastore_home.as_path(), mediastore_trash.as_path()))),
+        ("android", &android, Some((bridge.mediastore_dir.as_path(), android_trash.as_path()))),
         ("browser storage", &browser, None),
     ];
 

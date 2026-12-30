@@ -1288,9 +1288,6 @@ fn default_sidebar_subtitle_describes_the_current_save_destination() {
         (GalleryFolderKind::Browser, "In this browser"),
         (GalleryFolderKind::LocalDocuments, "Documents on this device"),
         (GalleryFolderKind::Documents { folder_name: Some("Dossiers".into()) }, "Dossiers"),
-        (GalleryFolderKind::Chosen { name: Some("Sketches".into()), provider: None }, "Sketches"),
-        (GalleryFolderKind::Chosen { name: Some("Sketches".into()), provider: Some("Drive".into()) }, "Sketches · Drive"),
-        (GalleryFolderKind::Chosen { name: None, provider: None }, "Chosen folder"),
     ] {
         state.folders[0].kind = kind;
         let entry = row(&state);

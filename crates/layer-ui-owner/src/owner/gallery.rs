@@ -293,7 +293,6 @@ pub(crate) enum GalleryDone {
         result: Result<FileChoice, ServiceError>,
     },
     SharePrepared(Vec<FileHandle>),
-    ReconnectChosen(Result<FileChoice, ServiceError>),
     AddFolderChosen {
         reconnect: Option<FolderId>,
         result: Result<FileChoice, ServiceError>,
@@ -329,7 +328,6 @@ enum GalleryMutation {
     CreateFolder { folder: FolderId, parent: Option<String>, name: String },
     DeleteFolder { dirs: Vec<(FolderId, String)>, targets: Vec<GalleryRef>, now_ms: u64 },
     MoveToLocation { targets: Vec<GalleryRef>, dest_folder: FolderId, dest_stack: Option<String> },
-    ReconnectFolder { uri: String, name: String },
 }
 
 struct MemoryGalleryFile {
@@ -384,34 +382,6 @@ impl PlatformFile for NativeOpenerGalleryFile {
         Err(std::io::Error::new(
             std::io::ErrorKind::Unsupported,
             "Gallery handle is read-only",
-        ))
-    }
-}
-
-struct UriFolderFile {
-    uri: String,
-}
-
-impl PlatformFile for UriFolderFile {
-    fn name(&self) -> &str {
-        ""
-    }
-    fn uri(&self) -> &str {
-        &self.uri
-    }
-    fn local_path(&self) -> Option<&std::path::Path> {
-        None
-    }
-    fn read(&self) -> std::io::Result<Box<dyn ReadSeek>> {
-        Err(std::io::Error::new(
-            std::io::ErrorKind::Unsupported,
-            "Folder handle is not readable",
-        ))
-    }
-    fn write(&self) -> std::io::Result<Box<dyn std::io::Write + Send>> {
-        Err(std::io::Error::new(
-            std::io::ErrorKind::Unsupported,
-            "Folder handle is not writable",
         ))
     }
 }
@@ -2493,28 +2463,6 @@ impl OwnerRuntime {
                 self.gallery.state.clear_selection();
                 self.publish_gallery_snapshot();
             }
-            GalleryAction::ReconnectFolder => {
-                if self.gallery.capabilities.folder_picker {
-                    let initial_folder = self
-                        .gallery
-                        .backend
-                        .as_ref()
-                        .and_then(|backend| backend.reconnect_initial_uri())
-                        .map(|uri| FileHandle::new(UriFolderFile { uri }));
-                    let request = FileChooserRequest {
-                        mode: FileChooserMode::OpenFolder,
-                        title: self.localization.text(MessageId::GALLERY_ACTION_CHOOSE_FOLDER),
-                        accept_label: self.localization.text(MessageId::GALLERY_ACTION_CHOOSE_FOLDER),
-                        filters: Vec::new(),
-                        folder: initial_folder, staged: None,
-                    };
-                    self.choose_folder(request, GalleryDone::ReconnectChosen);
-                } else {
-                    self.gallery.state.banner = None;
-                    self.gallery.refresh_list();
-                    self.publish_gallery_snapshot();
-                }
-            }
             GalleryAction::RetryFolder => {
                 self.gallery.state.banner = None;
                 self.gallery.refresh_list();
@@ -4370,9 +4318,6 @@ impl OwnerRuntime {
                             .move_to_location(&targets, &dest_folder, dest_stack.as_deref())
                             .await
                     }
-                    GalleryMutation::ReconnectFolder { uri, name } => {
-                        backend.reconnect_folder(&uri, &name).await.map(|()| Vec::new())
-                    }
                 }
             },
             move |outcome| {
@@ -5716,26 +5661,6 @@ impl OwnerRuntime {
                         ))));
                     }),
                 );
-            }
-            GalleryDone::ReconnectChosen(result) => {
-                self.gallery.folder_picker_in_flight = false;
-                match result {
-                    Ok(FileChoice::Selected(files)) => {
-                        if let Some(folder) = files.into_iter().next() {
-                            let uri = folder.uri().to_owned();
-                            let name = folder.name().to_owned();
-                            self.gallery.state.banner = None;
-                            self.run_gallery_mutation(
-                                Vec::new(),
-                                None,
-                                false,
-                                GalleryMutation::ReconnectFolder { uri, name },
-                            );
-                        }
-                    }
-                    Ok(FileChoice::Cancelled) => {}
-                    Err(error) => self.notify_service_failure(MessageId::GALLERY_ERROR_CHOOSER, error),
-                }
             }
             GalleryDone::AddedFolderTokenReconnected { folder, granted } => {
                 if granted {
@@ -19329,6 +19254,7 @@ mod tests {
         settings: ctk_runtime::services::SystemSettingsSource,
         open: std::sync::Mutex<Vec<ctk_runtime::services::Completion<FileChoice>>>,
         photos: std::sync::Mutex<Vec<ctk_runtime::services::Completion<FileChoice>>>,
+        released: std::sync::Mutex<Vec<String>>,
     }
 
     impl HeldFolderPicker {
@@ -19337,6 +19263,7 @@ mod tests {
                 settings: ctk_runtime::services::SystemSettingsSource::new(Default::default()),
                 open: std::sync::Mutex::new(Vec::new()),
                 photos: std::sync::Mutex::new(Vec::new()),
+                released: std::sync::Mutex::new(Vec::new()),
             })
         }
     }
@@ -19354,6 +19281,7 @@ mod tests {
             self.photos.lock().unwrap().push(done);
             ctk_runtime::services::Pending::done()
         }
+        fn release_folder_access(&self, token: &str) { self.released.lock().unwrap().push(token.to_owned()); }
         fn clipboard_kinds(&self, _: ctk_runtime::services::ClipboardSource) -> ctk_runtime::services::DataKinds {
             ctk_runtime::services::DataKinds::empty()
         }
@@ -19442,7 +19370,6 @@ mod tests {
         for _ in 0..3 {
             owner.dispatch(UiAction::Gallery { action: GalleryAction::AddFolder });
         }
-        owner.dispatch(UiAction::Gallery { action: GalleryAction::ReconnectFolder });
         for _ in 0..100 {
             owner.turn();
         }
@@ -19998,212 +19925,39 @@ mod tests {
     }
 
     #[test]
-    fn primary_saf_tree_cannot_be_added_and_removing_matching_added_folder_preserves_grant() {
-        use ctk_runtime::services::{FileChoice, FileChooserRequest, FileHandle, PersistedFolder};
-        use layer_host::gallery::{
-            AndroidGalleryBackend, AndroidGalleryBridge, AndroidRawEntry, AndroidWriteReply,
-            GalleryBackendError, Listing,
-        };
-        use std::sync::Mutex;
-
-        struct PrimarySafBridge {
-            dir: PathBuf,
-            released: Arc<Mutex<Vec<String>>>,
-        }
-        impl AndroidGalleryBridge for PrimarySafBridge {
-            fn list(&self, _: &str, _: Option<&str>) -> Result<Listing<AndroidRawEntry>, GalleryBackendError> {
-                Ok(Vec::new().into())
-            }
-            fn has_saf_tree(&self, uri: &str) -> bool {
-                !self.released.lock().unwrap().iter().any(|r| r == uri)
-                    && (uri == "content://saf/main" || uri == "content://saf/other")
-            }
-            fn initial_tree_uri(&self, _: &str) -> Option<String> { None }
-            fn open_read(&self, uri: &str) -> Result<std::fs::File, GalleryBackendError> {
-                std::fs::File::open(self.dir.join(uri)).map_err(|e| GalleryBackendError::NotFound(e.to_string()))
-            }
-            fn write_from_file(&self, _: &str, _: Option<&str>, _: &str, _: &std::path::Path, _: bool) -> Result<AndroidWriteReply, GalleryBackendError> {
-                Err(GalleryBackendError::Io("unused".into()))
-            }
-            fn rename(&self, _: &str, _: Option<&str>, _: &str, _: &str, _: bool) -> Result<(), GalleryBackendError> {
-                Ok(())
-            }
-            fn remove(&self, _: &str, _: Option<&str>, _: &str, _: bool) -> Result<(), GalleryBackendError> {
-                Ok(())
-            }
-            fn mkdir(&self, _: &str, _: Option<&str>, _: &str) -> Result<(), GalleryBackendError> {
-                Ok(())
-            }
-        }
-
-        struct SafFolderPlatform {
-            settings: ctk_runtime::services::SystemSettingsSource,
-            persisted: PersistedFolder,
-            persist_calls: Arc<std::sync::atomic::AtomicUsize>,
-            released: Arc<Mutex<Vec<String>>>,
-        }
-        impl PlatformServices for SafFolderPlatform {
-            fn choose_files(
-                &self,
-                _: FileChooserRequest,
-                done: ctk_runtime::services::Completion<FileChoice>,
-            ) -> ctk_runtime::services::Pending {
-                done(Ok(FileChoice::Selected(vec![FileHandle::local("/virtual/main")])));
-                ctk_runtime::services::Pending::done()
-            }
-            fn clipboard_kinds(&self, _: ctk_runtime::services::ClipboardSource) -> ctk_runtime::services::DataKinds {
-                ctk_runtime::services::DataKinds::empty()
-            }
-            fn read_clipboard(
-                &self,
-                _: ctk_runtime::services::ClipboardSource,
-                _: ctk_runtime::services::DataKinds,
-                done: ctk_runtime::services::Completion<Option<ctk_runtime::services::DataPayload>>,
-            ) -> ctk_runtime::services::Pending {
-                done(Ok(None));
-                ctk_runtime::services::Pending::done()
-            }
-            fn write_clipboard(
-                &self,
-                _: ctk_runtime::services::ClipboardSource,
-                _: ctk_runtime::services::DataPayload,
-                done: ctk_runtime::services::Completion<()>,
-            ) {
-                done(Ok(()));
-            }
-            fn capabilities(&self) -> ctk_runtime::services::ServiceCapabilities {
-                ctk_runtime::services::ServiceCapabilities {
-                    show_in_files: false,
-                    share_files: false,
-                    folder_picker: true,
-                    photo_picker: false,
-                    save_picker_empties_file: false,
-                    saves_download: false,
-                }
-            }
-            fn persist_folder_access(
-                &self,
-                _: &FileHandle,
-                done: ctk_runtime::services::Completion<PersistedFolder>,
-            ) {
-                self.persist_calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                done(Ok(self.persisted.clone()));
-            }
-            fn release_folder_access(&self, token: &str) {
-                self.released.lock().unwrap().push(token.to_owned());
-            }
-            fn system_settings(&self) -> &ctk_runtime::services::SystemSettingsSource {
-                &self.settings
-            }
-        }
-
-        let (dir, roots) = temp_roots("owner-saf-shared-grant");
-        let released = Arc::new(Mutex::new(Vec::new()));
-        let bridge = Arc::new(PrimarySafBridge {
-            dir: dir.clone(),
-            released: Arc::clone(&released),
+    fn the_main_folder_cannot_be_added_and_removing_a_second_entry_for_it_keeps_its_access() {
+        let (dir, roots) = temp_roots("owner-main-folder-twice");
+        let [main, other] = ["main", "comics"].map(|name| dir.join(name));
+        for folder in [&main, &other] { std::fs::create_dir_all(folder).unwrap(); }
+        let entries = [("added-same-as-main", &main), ("added-other", &other)].map(|(id, path)| {
+            layer_ui::SavedAddedFolder::new(FolderId(id.into()), id.into(), None, path.to_string_lossy().into_owned()).unwrap()
         });
-        let backend = Arc::new(AndroidGalleryBackend::new(
-            Arc::clone(&bridge),
-            "Capy Canvas Test".into(),
-            &roots,
-        ));
-        pollster::block_on(backend.reconnect_folder("content://saf/main", "Capy Canvas")).unwrap();
-        assert!(backend.is_primary_folder_token("content://saf/main"));
-        assert!(!backend.is_primary_folder_token("content://saf/other"));
+        let [same_as_main, comics] = entries.clone().map(|entry| entry.id);
+        let settings = layer_ui::Settings { gallery_added_folders: entries.into(), ..Default::default() };
+        std::fs::create_dir_all(roots.settings().parent().unwrap()).unwrap();
+        std::fs::write(roots.settings(), serde_json::to_string(&settings).unwrap()).unwrap();
+        let picker = HeldFolderPicker::new();
+        let backend = make_recovery_backend(&main, &roots.fallback_gallery(), &roots.thumbnails(), true);
+        let mut owner = OwnerFixture::with_gallery_and_platform([1200, 800], roots, backend, Arc::clone(&picker) as Arc<dyn PlatformServices>);
+        let saved = |owner: &OwnerFixture| owner.session().state().settings.gallery_added_folders.iter().map(|entry| entry.id.clone()).collect::<Vec<_>>();
+        assert!(settle_until(&mut owner, |owner| owner.runtime().gallery.state.listed));
 
-        let pre_existing_primary = FolderId("added-same-as-main".into());
-        let pre_existing_other = FolderId("added-other".into());
-        let initial_settings = layer_ui::Settings {
-            gallery_added_folders: vec![
-                layer_ui::SavedAddedFolder::new(
-                    pre_existing_primary.clone(),
-                    "Capy Canvas".into(),
-                    None,
-                    "content://saf/main".into(),
-                )
-                .unwrap(),
-                layer_ui::SavedAddedFolder::new(
-                    pre_existing_other.clone(),
-                    "Comics".into(),
-                    None,
-                    "content://saf/other".into(),
-                )
-                .unwrap(),
-            ],
-            ..layer_ui::Settings::default()
-        };
-        let settings_path = roots.settings();
-        if let Some(parent) = settings_path.parent() {
-            std::fs::create_dir_all(parent).unwrap();
-        }
-        std::fs::write(&settings_path, serde_json::to_string(&initial_settings).unwrap()).unwrap();
+        owner.dispatch(UiAction::Gallery { action: GalleryAction::RemoveAddedFolder { folder: same_as_main } });
+        assert!(settle_until(&mut owner, |owner| saved(owner) == [comics.clone()]));
+        assert!(picker.released.lock().unwrap().is_empty(), "the main folder is still in use");
 
-        let persist_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let platform: Arc<dyn PlatformServices> = Arc::new(SafFolderPlatform {
-            settings: ctk_runtime::services::SystemSettingsSource::new(Default::default()),
-            persisted: PersistedFolder {
-                label: "Capy Canvas".into(),
-                place: None,
-                token: "content://saf/main".into(),
-            },
-            persist_calls: Arc::clone(&persist_calls),
-            released: Arc::clone(&released),
-        });
-        let mut owner = OwnerFixture::with_gallery_and_platform(
-            [1200, 800],
-            roots,
-            Arc::clone(&backend) as Arc<dyn GalleryBackend>,
-            platform,
-        );
-        assert!(settle_until(&mut owner, |owner| {
-            owner.runtime().gallery.state.listed
-                && owner.runtime().gallery.state.screen == ScreenMode::Gallery
-        }));
-
-        owner.dispatch(UiAction::Gallery {
-            action: GalleryAction::RemoveAddedFolder { folder: pre_existing_primary.clone() },
-        });
-        assert!(settle_until(&mut owner, |owner| {
-            !owner
-                .session()
-                .state()
-                .settings
-                .gallery_added_folders
-                .iter()
-                .any(|entry| entry.id == pre_existing_primary)
-        }));
-        assert!(
-            released.lock().unwrap().is_empty(),
-            "removing an added folder that shares the main SAF tree must not release its grant"
-        );
-        assert!(backend.is_primary_folder_token("content://saf/main"));
-
-        let before_add = owner.session().state().settings.gallery_added_folders.len();
         let before_notice = owner.session().last_notice_id();
         owner.dispatch(UiAction::Gallery { action: GalleryAction::AddFolder });
-        assert!(
-            settle_until(&mut owner, |owner| {
-                persist_calls.load(std::sync::atomic::Ordering::SeqCst) == 1
-                    && owner.session().last_notice_id() > before_notice
-            }),
-            "refusing the main SAF tree must notify the painter"
-        );
-        assert_eq!(
-            owner.session().state().settings.gallery_added_folders.len(),
-            before_add,
-            "adding the main SAF tree as an added folder must be refused"
-        );
-        assert!(released.lock().unwrap().is_empty());
+        assert!(settle_until(&mut owner, |_| !picker.open.lock().unwrap().is_empty()));
+        let done = picker.open.lock().unwrap().pop().unwrap();
+        done(Ok(FileChoice::Selected(vec![FileHandle::local(&main)])));
+        assert!(settle_until(&mut owner, |owner| owner.session().last_notice_id() > before_notice), "the painter is told");
+        assert_eq!(saved(&owner), std::slice::from_ref(&comics));
+        assert!(picker.released.lock().unwrap().is_empty());
 
-        owner.dispatch(UiAction::Gallery {
-            action: GalleryAction::RemoveAddedFolder { folder: pre_existing_other.clone() },
-        });
-        assert!(settle_until(&mut owner, |owner| {
-            owner.session().state().settings.gallery_added_folders.is_empty()
-        }));
-        assert_eq!(released.lock().unwrap().as_slice(), &["content://saf/other"]);
-
+        owner.dispatch(UiAction::Gallery { action: GalleryAction::RemoveAddedFolder { folder: comics } });
+        assert!(settle_until(&mut owner, |owner| saved(owner).is_empty()));
+        assert_eq!(*picker.released.lock().unwrap(), [other.to_string_lossy()]);
         drop(owner);
         let _ = std::fs::remove_dir_all(&dir);
     }

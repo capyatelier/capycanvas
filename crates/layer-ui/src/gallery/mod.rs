@@ -226,10 +226,6 @@ pub enum GalleryFolderKind {
         place: Option<String>,
     },
     LocalDocuments,
-    Chosen {
-        name: Option<String>,
-        provider: Option<String>,
-    },
 }
 
 impl GalleryFolderKind {
@@ -243,8 +239,6 @@ impl GalleryFolderKind {
             Self::OnMyIPad => localization.text(MessageId::GALLERY_FOLDER_ON_MY_IPAD).to_string(),
             Self::OnMyIPhone => localization.text(MessageId::GALLERY_FOLDER_ON_MY_IPHONE).to_string(),
             Self::Added { label, .. } => label.clone(),
-            Self::Chosen { name, provider } => name.as_ref().or(provider.as_ref()).cloned()
-                .unwrap_or_else(|| localization.text(MessageId::GALLERY_SIDEBAR_CHOSEN_FOLDER).to_string()),
         }
     }
 
@@ -253,12 +247,6 @@ impl GalleryFolderKind {
             Self::OnDevice => MessageId::GALLERY_SIDEBAR_APP_STORAGE_ON_DEVICE,
             Self::Browser => MessageId::GALLERY_SIDEBAR_IN_BROWSER,
             Self::LocalDocuments => MessageId::GALLERY_SIDEBAR_DEVICE_DOCUMENTS,
-            Self::Chosen { name: Some(name), provider: Some(provider) } if name != provider => {
-                let mut args = FluentArgs::new();
-                args.set("folder", name.as_str());
-                args.set("provider", provider.as_str());
-                return localization.format(MessageId::GALLERY_SIDEBAR_FOLDER_WITH_PROVIDER, &args);
-            }
             _ => return self.place_subtitle(localization),
         };
         localization.text(message).to_string()
@@ -878,7 +866,6 @@ pub enum GalleryAction {
     ToggleSelect { target: GalleryRef },
     SelectAll,
     ClearSelection,
-    ReconnectFolder,
     RetryFolder,
     DismissNotice,
 }

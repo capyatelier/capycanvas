@@ -22,7 +22,6 @@ use std::sync::{Arc, Mutex, RwLock};
 
 const DEFAULT_FOLDER_NAME: &str = "Capy Canvas";
 const RELEASE_PACKAGE_NAMES: [&str; 2] = ["art.capycanvas", "art.capycanvas.editor"];
-const SAF_TREE_FILE: &str = "gallery-saf-tree.txt";
 const LOCAL_TRASH_META_FILE: &str = "gallery-trash-meta.json";
 const SAF_TEMP_PREFIX: &str = ".tmp-";
 const MEDIASTORE_FOLDERS_FILE: &str = "gallery-mediastore-folders.json";
@@ -129,10 +128,6 @@ pub struct AndroidWriteReply {
 pub trait AndroidGalleryBridge: Send + Sync {
     fn list(&self, folder_name: &str, tree_uri: Option<&str>) -> Result<Listing<AndroidRawEntry>, GalleryBackendError>;
     fn has_saf_tree(&self, tree_uri: &str) -> bool;
-    fn initial_tree_uri(&self, folder_name: &str) -> Option<String>;
-    fn tree_kind(&self, _tree_uri: &str, _default_folder: &str) -> GalleryFolderKind {
-        GalleryFolderKind::Chosen { name: None, provider: None }
-    }
     fn open_read(&self, uri: &str) -> Result<File, GalleryBackendError>;
     fn write_from_file(&self, folder_name: &str, tree_uri: Option<&str>, rel_path: &str, temp_path: &Path, no_replace: bool) -> Result<AndroidWriteReply, GalleryBackendError>;
     fn rename(&self, folder_name: &str, tree_uri: Option<&str>, from_rel: &str, to_rel: &str, no_replace: bool) -> Result<(), GalleryBackendError>;
@@ -181,8 +176,6 @@ pub struct SafStore<B: AndroidGalleryBridge + 'static> {
     bridge: Arc<B>,
     folder_name: String,
     state_dir: PathBuf,
-    saf_tree_file: PathBuf,
-    saved_tree_uri: RwLock<Option<String>>,
     trash_meta_file: PathBuf,
     mediastore_folders_file: PathBuf,
     temp_dir: PathBuf,
@@ -202,16 +195,9 @@ impl<B: AndroidGalleryBridge + 'static> SafStore<B> {
             id: FolderId::fallback(), role: FolderRole::Fallback,
             kind: GalleryFolderKind::OnDevice, path: roots.fallback_gallery(), access_override: None,
         };
-        let saf_tree_file = roots.state.join(SAF_TREE_FILE);
-        let initial_saved_tree = fs::read_to_string(&saf_tree_file)
-            .ok()
-            .map(|raw| raw.trim().to_owned())
-            .filter(|uri| !uri.is_empty());
         Self {
             bridge, folder_name,
             state_dir: roots.state.clone(),
-            saf_tree_file,
-            saved_tree_uri: RwLock::new(initial_saved_tree),
             trash_meta_file: roots.state.join(LOCAL_TRASH_META_FILE),
             mediastore_folders_file: roots.state.join(MEDIASTORE_FOLDERS_FILE),
             temp_dir: roots.temp.join("gallery-stage"),
@@ -277,22 +263,8 @@ impl<B: AndroidGalleryBridge + 'static> SafStore<B> {
         Ok(())
     }
 
-    fn take_mediastore_folders(&self) -> Vec<String> {
-        let mut guard = self.mediastore_folders.lock().unwrap();
-        let list = guard.get_or_insert_with(|| load_mediastore_folders(&self.mediastore_folders_file));
-        let taken = std::mem::take(list);
-        let _ = fs::remove_file(&self.mediastore_folders_file);
-        taken
-    }
-
     fn is_fallback(folder: &FolderId) -> bool { folder == &FolderId::fallback() || FsStore::is_trash_id(folder) }
 
-    fn listed_tree_uri(&self, folder: &FolderId) -> Option<String> {
-        if folder == &FolderId::primary() {
-            return self.saved_tree_uri.read().unwrap().clone();
-        }
-        self.added.read().unwrap().iter().find(|f| &f.id == folder).map(|f| f.tree_uri.clone())
-    }
     fn is_trash_meta(rel_path: &str) -> bool {
         let (dir, name) = split_rel(rel_path);
         dir == GALLERY_TRASH_DIR && name == GALLERY_TRASH_META_FILE
@@ -313,7 +285,7 @@ impl<B: AndroidGalleryBridge + 'static> SafStore<B> {
 
     fn resolve_target(&self, folder: &FolderId) -> Result<(String, Option<String>), GalleryBackendError> {
         if folder == &FolderId::primary() {
-            return Ok((self.folder_name.clone(), self.active_tree_uri()));
+            return Ok((self.folder_name.clone(), None));
         }
         let added = self.added.read().unwrap().iter().find(|f| &f.id == folder).cloned()
             .ok_or_else(|| GalleryBackendError::Unreachable("Drawings folder is unavailable".into()))?;
@@ -321,23 +293,6 @@ impl<B: AndroidGalleryBridge + 'static> SafStore<B> {
             return Err(GalleryBackendError::Unreachable("Drawings folder is unavailable".into()));
         }
         Ok((added.label, Some(added.tree_uri)))
-    }
-
-    fn active_tree_uri(&self) -> Option<String> {
-        let raw = fs::read_to_string(&self.saf_tree_file).ok()?;
-        let uri = raw.trim();
-        if uri.is_empty() {
-            *self.saved_tree_uri.write().unwrap() = None;
-            return None;
-        }
-        if self.bridge.has_saf_tree(uri) {
-            *self.saved_tree_uri.write().unwrap() = Some(uri.to_owned());
-            Some(uri.to_owned())
-        } else {
-            let _ = fs::remove_file(&self.saf_tree_file);
-            *self.saved_tree_uri.write().unwrap() = None;
-            None
-        }
     }
 
     fn next_temp_path(&self, ext: &str) -> Result<PathBuf, GalleryBackendError> {
@@ -379,7 +334,7 @@ impl<B: AndroidGalleryBridge + 'static> SafStore<B> {
             }
         }
         drop(guard);
-        if folder == &FolderId::primary() && tree_uri.is_none() {
+        if tree_uri.is_none() {
             for name in self.persisted_mediastore_folders() {
                 if !out.iter().any(|e| e.directory && names_collide(&e.rel_path, &name)) {
                     out.push(AndroidRawEntry {
@@ -545,11 +500,7 @@ impl<B: AndroidGalleryBridge + 'static> GalleryStore for SafStore<B> {
     fn folders(&self) -> Vec<StoreFolder> {
         let mut out = vec![StoreFolder {
             id: FolderId::primary(), role: FolderRole::Primary,
-            kind: if self.saved_tree_uri.read().unwrap().is_some() {
-                GalleryFolderKind::Chosen { name: None, provider: None }
-            } else {
-                GalleryFolderKind::LocalDocuments
-            },
+            kind: GalleryFolderKind::LocalDocuments,
             initial_access: GalleryAccessState::Ready,
         }];
         out.extend(self.fallback.folders());
@@ -583,9 +534,8 @@ impl<B: AndroidGalleryBridge + 'static> GalleryStore for SafStore<B> {
     fn directory_stamp_override(&self) -> Option<u64> { Some(self.stamp.load(Ordering::Relaxed)) }
     fn notify_external_change(&self) { self.stamp.fetch_add(1, Ordering::Relaxed); }
     fn fetches_whole_file_on_open(&self, folder: &FolderId) -> bool {
-        !Self::is_fallback(folder) && self.listed_tree_uri(folder).is_some_and(|uri| !on_device_provider(&uri))
+        self.added.read().unwrap().iter().any(|added| &added.id == folder && !on_device_provider(&added.tree_uri))
     }
-    fn reconnect_initial_uri(&self) -> Option<String> { self.bridge.initial_tree_uri(&self.folder_name) }
     fn local_watch_roots(&self) -> Vec<PathBuf> { self.fallback.local_watch_roots() }
     fn local_path(&self, folder: &FolderId, rel_path: &str) -> Option<PathBuf> {
         Self::is_fallback(folder).then(|| self.fallback.local_path(folder, rel_path)).flatten()
@@ -608,25 +558,17 @@ impl<B: AndroidGalleryBridge + 'static> GalleryStore for SafStore<B> {
         Vec::new()
     }
 
-    fn is_primary_folder_token(&self, token: &str) -> bool {
-        let trimmed = token.trim();
-        !trimmed.is_empty() && self.saved_tree_uri.read().unwrap().as_deref() == Some(trimmed)
-    }
-
     fn probe_access<'a>(&'a self, folder: &'a FolderId) -> GalleryFuture<'a, GalleryAccessState> {
         if Self::is_fallback(folder) { return self.fallback.probe_access(folder); }
         ready(if self.resolve_target(folder).is_ok() { GalleryAccessState::Ready } else { GalleryAccessState::Unreachable })
     }
 
-    fn begin_list<'a>(&'a self, folder: &'a FolderId) -> GalleryFuture<'a, Result<Option<GalleryFolderKind>, GalleryBackendError>> {
-        if Self::is_fallback(folder) { return ready(Ok(None)); }
+    fn begin_list<'a>(&'a self, folder: &'a FolderId) -> GalleryFuture<'a, Result<(), GalleryBackendError>> {
+        if Self::is_fallback(folder) { return ready(Ok(())); }
         ready(self.resolve_target(folder).and_then(|(folder_name, tree_uri)| {
             let listed = self.list_bridge_entries(folder, &folder_name, tree_uri.as_deref())?;
             self.scan_cache.lock().unwrap().insert(folder.clone(), listed);
-            Ok((folder == &FolderId::primary()).then(|| tree_uri.as_deref().map_or(
-                GalleryFolderKind::LocalDocuments,
-                |uri| self.bridge.tree_kind(uri, &folder_name),
-            )))
+            Ok(())
         }))
     }
 
@@ -672,8 +614,7 @@ impl<B: AndroidGalleryBridge + 'static> GalleryStore for SafStore<B> {
     fn rename_no_replace<'a>(&'a self, folder: &'a FolderId, from_rel: &'a str, to_rel: &'a str) -> GalleryFuture<'a, Result<(), GalleryBackendError>> {
         if Self::is_fallback(folder) { self.notify_external_change(); return self.fallback.rename_no_replace(folder, from_rel, to_rel); }
         ready(self.resolve_target(folder).and_then(|(folder_name, tree_uri)| {
-            let mediastore_folder_rename = folder == &FolderId::primary()
-                && tree_uri.is_none()
+            let mediastore_folder_rename = tree_uri.is_none()
                 && is_valid_mediastore_folder_name(from_rel)
                 && is_valid_mediastore_folder_name(to_rel);
             if mediastore_folder_rename && !names_collide(from_rel, to_rel) {
@@ -687,7 +628,7 @@ impl<B: AndroidGalleryBridge + 'static> GalleryStore for SafStore<B> {
             self.bridge.rename(&folder_name, tree_uri.as_deref(), &bridge_from, &bridge_to, true)?;
             if mediastore_folder_rename {
                 self.rename_mediastore_folder(from_rel, to_rel)?;
-            } else if folder == &FolderId::primary() && tree_uri.is_none() && split_rel(from_rel).0 != split_rel(to_rel).0 {
+            } else if tree_uri.is_none() && split_rel(from_rel).0 != split_rel(to_rel).0 {
                 self.record_mediastore_folder(split_rel(from_rel).0)?;
             }
             if let Some(map) = self.index.lock().unwrap().get_mut(folder) { map.clear(); }
@@ -725,7 +666,7 @@ impl<B: AndroidGalleryBridge + 'static> GalleryStore for SafStore<B> {
                 }
                 let bridge_rel = self.resolve_existing_bridge_rel(folder, &folder_name, tree_uri.as_deref(), rel_path);
                 self.bridge.remove(&folder_name, tree_uri.as_deref(), &bridge_rel, recursive)?;
-                if folder == &FolderId::primary() && tree_uri.is_none() {
+                if tree_uri.is_none() {
                     if is_valid_mediastore_folder_name(rel_path) {
                         self.forget_mediastore_folder(rel_path)?;
                     } else {
@@ -745,7 +686,7 @@ impl<B: AndroidGalleryBridge + 'static> GalleryStore for SafStore<B> {
         ready(self.resolve_target(folder).and_then(|(folder_name, tree_uri)| {
             let bridge_dir = to_bridge_rel(rel_dir, tree_uri.as_deref());
             self.bridge.mkdir(&folder_name, tree_uri.as_deref(), &bridge_dir)?;
-            if folder == &FolderId::primary() && tree_uri.is_none() {
+            if tree_uri.is_none() {
                 let clean = rel_dir.trim().trim_matches('/');
                 self.record_mediastore_folder(clean)?;
             }
@@ -753,25 +694,6 @@ impl<B: AndroidGalleryBridge + 'static> GalleryStore for SafStore<B> {
             self.notify_external_change();
             Ok(())
         }))
-    }
-
-    fn reconnect_folder<'a>(&'a self, uri: &'a str, _name: &'a str) -> GalleryFuture<'a, Result<(), GalleryBackendError>> {
-        ready((|| {
-            let trimmed = uri.trim();
-            if trimmed.is_empty() || !self.bridge.has_saf_tree(trimmed) {
-                return Err(GalleryBackendError::Unreachable("Folder permission is no longer available".into()));
-            }
-            if let Some(p) = self.saf_tree_file.parent() { fs::create_dir_all(p).map_err(|e| GalleryBackendError::Io(e.to_string()))?; }
-            atomic_replace(&self.saf_tree_file, trimmed.as_bytes()).map_err(GalleryBackendError::Io)?;
-            *self.saved_tree_uri.write().unwrap() = Some(trimmed.to_owned());
-            for dir in self.take_mediastore_folders() {
-                let _ = self.bridge.mkdir(&self.folder_name, Some(trimmed), &dir);
-            }
-            self.index.lock().unwrap().clear();
-            self.scan_cache.lock().unwrap().clear();
-            self.notify_external_change();
-            Ok(())
-        })())
     }
 
     fn stage_dir<'a>(&'a self, folder: &'a FolderId, rel_dir: &'a str) -> GalleryFuture<'a, Result<Option<PathBuf>, GalleryBackendError>> {
@@ -865,11 +787,6 @@ pub(super) mod tests {
             Ok(Listing::unfinished(entries))
         }
         fn has_saf_tree(&self, uri: &str) -> bool { uri == "content://saf/tree" && self.saf_granted.load(Ordering::Acquire) }
-        fn initial_tree_uri(&self, folder: &str) -> Option<String> { Some(format!("content://documents/primary%3ADocuments%2F{folder}")) }
-        fn tree_kind(&self, uri: &str, _: &str) -> GalleryFolderKind {
-            assert_eq!(uri, "content://saf/tree");
-            GalleryFolderKind::Chosen { name: Some("Sketches".into()), provider: Some("Drive".into()) }
-        }
         fn open_read(&self, uri: &str) -> Result<File, GalleryBackendError> {
             self.opens.fetch_add(1, Ordering::Relaxed);
             if self.offline.load(Ordering::Acquire) { return Err(GalleryBackendError::Io("offline".into())); }
@@ -915,9 +832,14 @@ pub(super) mod tests {
         let bridge = Arc::new(MockAndroidBridge::new(&root));
         bridge.saf_granted.store(true, Ordering::Release);
         let store = SafStore::new(Arc::clone(&bridge), "Capy Canvas Test".into(), &StorageRoots::within(&root.join("app")));
+        let folder = add_folder(&store);
+        (root, bridge, store, folder)
+    }
+
+    fn add_folder(store: &impl GalleryStore) -> FolderId {
         let folder = FolderId("added-1".into());
         store.set_added_folders(&[layer_ui::SavedAddedFolder::new(folder.clone(), "Sketches".into(), None, "content://saf/tree".into()).unwrap()]);
-        (root, bridge, store, folder)
+        folder
     }
 
     #[test]
@@ -1154,20 +1076,20 @@ pub(super) mod tests {
             fs::write(dir.join("Leaf.png"), b"\x89PNG").unwrap();
         }
         let backend = AndroidGalleryBackend::new(Arc::clone(&bridge), "Capy Canvas Test".into(), &roots);
-        let thumbnails = |backend: &AndroidGalleryBackend<MockAndroidBridge>| {
+        let thumbnails = |folder: &FolderId| {
             let listing = pollster::block_on(backend.list(1_000)).unwrap();
-            let drawing = &listing.entries.iter().find(|e| e.drawing.id.folder == FolderId::primary()).unwrap().drawing;
-            let image = listing.importables.iter().find(|f| f.id.folder == FolderId::primary()).unwrap();
+            let drawing = &listing.entries.iter().find(|e| &e.drawing.id.folder == folder).unwrap().drawing;
+            let image = listing.importables.iter().find(|f| &f.id.folder == folder).unwrap();
             let _ = pollster::block_on(backend.read_thumbnail(&drawing.id, drawing.modified_ms, drawing.bytes, crate::gallery::ThumbRead::WANTED));
             let source = pollster::block_on(backend.read_image_source(&image.id, image.modified_ms, image.bytes)).unwrap();
             (bridge.opens.swap(0, Ordering::Relaxed), matches!(source, ImageThumbSource::Encoded(_)))
         };
-        assert_eq!(thumbnails(&backend), (2, true));
+        assert_eq!(thumbnails(&FolderId::primary()), (2, true));
 
         bridge.saf_granted.store(true, Ordering::Release);
-        pollster::block_on(backend.reconnect_folder("content://saf/tree", "Capy Canvas Test")).unwrap();
+        let added = add_folder(backend.store());
         bridge.opens.store(0, Ordering::Relaxed);
-        assert_eq!(thumbnails(&backend), (0, false));
+        assert_eq!(thumbnails(&added), (0, false));
         let _ = fs::remove_dir_all(&root);
     }
 
@@ -1187,10 +1109,10 @@ pub(super) mod tests {
             fs::write(dir.join(".tmp-1-2.png"), b"staged").unwrap();
         }
         let backend = AndroidGalleryBackend::new(Arc::clone(&bridge), "Capy Canvas Test".into(), &roots);
-        let listed = |backend: &AndroidGalleryBackend<MockAndroidBridge>| {
+        let listed = |folder: &FolderId| {
             let listing = pollster::block_on(backend.list(1_000)).unwrap();
             let mut names: Vec<(String, Option<String>)> = listing.importables.iter()
-                .filter(|file| file.id.folder == FolderId::primary())
+                .filter(|file| &file.id.folder == folder)
                 .map(|file| (file.id.entry.0.clone(), file.stack.clone()))
                 .collect();
             names.sort();
@@ -1202,19 +1124,19 @@ pub(super) mod tests {
             ("Studies/Leaf.png".to_owned(), Some("Studies".to_owned())),
         ];
         bridge.opens.store(0, Ordering::Relaxed);
-        assert_eq!(listed(&backend), expected);
+        assert_eq!(listed(&FolderId::primary()), expected);
         assert_eq!(bridge.opens.load(Ordering::Relaxed), 0, "cold MediaStore listing opens nothing");
-        assert_eq!(listed(&backend), expected);
+        assert_eq!(listed(&FolderId::primary()), expected);
         assert_eq!(bridge.opens.load(Ordering::Relaxed), 0, "warm MediaStore listing opens nothing");
 
         bridge.saf_granted.store(true, Ordering::Release);
-        pollster::block_on(backend.reconnect_folder("content://saf/tree", "Capy Canvas Test")).unwrap();
+        let added = add_folder(backend.store());
         bridge.opens.store(0, Ordering::Relaxed);
-        assert_eq!(listed(&backend), expected);
+        assert_eq!(listed(&added), expected);
         assert_eq!(bridge.opens.load(Ordering::Relaxed), 0, "cold SAF listing opens nothing");
-        assert_eq!(listed(&backend), expected);
+        assert_eq!(listed(&added), expected);
         assert_eq!(bridge.opens.load(Ordering::Relaxed), 0, "warm SAF listing opens nothing");
-        let harbour = layer_ui::gallery::GalleryRef { folder: FolderId::primary(), entry: layer_ui::gallery::GalleryEntryId::new("Harbour.psd").unwrap() };
+        let harbour = layer_ui::gallery::GalleryRef { folder: added, entry: layer_ui::gallery::GalleryEntryId::new("Harbour.psd").unwrap() };
         let opened = pollster::block_on(backend.open_file(&harbour)).unwrap();
         let mut bytes = Vec::new();
         std::io::Read::read_to_end(&mut (opened.open_native.expect("SAF importable opens natively"))().unwrap(), &mut bytes).unwrap();
@@ -1223,12 +1145,11 @@ pub(super) mod tests {
     }
 
     #[test]
-    fn saf_store_smoke_mediastore_reconnect_saf_persistence_and_fallback_move() {
+    fn the_main_folder_saves_duplicates_and_takes_drawings_kept_in_the_app() {
         let root = std::env::temp_dir().join(format!("capy-android-smoke-{}", PortableId::random()));
         fs::create_dir_all(&root).unwrap();
         let roots = StorageRoots::within(&root.join("app"));
         let bridge = Arc::new(MockAndroidBridge::new(&root));
-        fs::write(bridge.saf_dir.join("PriorInstall.capy"), b"prior-bytes").unwrap();
 
         let backend = AndroidGalleryBackend::new(Arc::clone(&bridge), "Capy Canvas Test".into(), &roots);
         assert_eq!(pollster::block_on(backend.list(1_000)).unwrap().folders[0].access, GalleryAccessState::Ready, "a fresh install lists its empty primary folder as ready, with no banner");
@@ -1270,20 +1191,6 @@ pub(super) mod tests {
         pollster::block_on(backend.move_to_trash(std::slice::from_ref(&created), 10_000)).unwrap();
         assert!(pollster::block_on(backend.list(10_000 + GALLERY_TRASH_RETENTION_MS + 1)).unwrap().entries.iter().all(|e| e.drawing.deleted_ms.is_none()));
 
-        assert!(pollster::block_on(backend.reconnect_folder("content://saf/tree", "Capy")).is_err());
-        bridge.saf_granted.store(true, Ordering::Release);
-        pollster::block_on(backend.reconnect_folder("content://saf/tree", "Capy")).unwrap();
-        assert!(pollster::block_on(backend.list(20_000)).unwrap().entries.iter().any(|e| e.drawing.name == "PriorInstall"));
-
-        let reloaded = AndroidGalleryBackend::new(Arc::clone(&bridge), "Capy Canvas Test".into(), &roots);
-        let listing = pollster::block_on(reloaded.list(21_000)).unwrap();
-        assert!(listing.entries.iter().any(|e| e.drawing.name == "PriorInstall"));
-        assert_eq!(listing.folders[0].kind, GalleryFolderKind::Chosen { name: Some("Sketches".into()), provider: Some("Drive".into()) });
-
-        bridge.saf_granted.store(false, Ordering::Release);
-        let listing = pollster::block_on(reloaded.list(22_000)).unwrap();
-        assert!(listing.entries.iter().all(|e| e.drawing.name != "PriorInstall"));
-        assert_eq!(listing.folders[0].kind, GalleryFolderKind::LocalDocuments);
         let _ = fs::remove_dir_all(&root);
     }
 
@@ -1294,17 +1201,17 @@ pub(super) mod tests {
         let bridge = Arc::new(MockAndroidBridge::new(&root));
         bridge.saf_granted.store(true, Ordering::Release);
         let backend = AndroidGalleryBackend::new(Arc::clone(&bridge), "Capy Canvas Test".into(), &roots);
-        pollster::block_on(backend.reconnect_folder("content://saf/tree", "Capy")).unwrap();
-        pollster::block_on(backend.create_folder(&FolderId::primary(), None, "Empty")).unwrap();
-        pollster::block_on(backend.create_folder(&FolderId::primary(), None, "Holds")).unwrap();
+        let added = add_folder(backend.store());
+        pollster::block_on(backend.create_folder(&added, None, "Empty")).unwrap();
+        pollster::block_on(backend.create_folder(&added, None, "Holds")).unwrap();
         fs::write(bridge.saf_dir.join("Holds").join("notes.txt"), b"keep").unwrap();
 
-        pollster::block_on(backend.delete_empty_folder(&FolderId::primary(), "Empty")).unwrap();
+        pollster::block_on(backend.delete_empty_folder(&added, "Empty")).unwrap();
         assert!(!bridge.saf_dir.join("Empty").exists());
-        assert!(pollster::block_on(backend.delete_empty_folder(&FolderId::primary(), "Holds")).is_err());
+        assert!(pollster::block_on(backend.delete_empty_folder(&added, "Holds")).is_err());
         assert_eq!(fs::read(bridge.saf_dir.join("Holds").join("notes.txt")).unwrap(), b"keep");
         let listed = pollster::block_on(backend.list(1_000)).unwrap();
-        assert_eq!(listed.subfolders, vec![(FolderId::primary(), "Holds".to_owned())]);
+        assert_eq!(listed.subfolders, vec![(added, "Holds".to_owned())]);
         let _ = fs::remove_dir_all(&root);
     }
 
@@ -1493,7 +1400,6 @@ pub(super) mod tests {
                 Ok(out.into())
             }
             fn has_saf_tree(&self, uri: &str) -> bool { uri == "content://saf/comics" }
-            fn initial_tree_uri(&self, _: &str) -> Option<String> { None }
             fn open_read(&self, uri: &str) -> Result<File, GalleryBackendError> {
                 File::open(uri.strip_prefix("mock://").unwrap_or(uri))
                     .map_err(|e| GalleryBackendError::NotFound(e.to_string()))
@@ -1577,7 +1483,6 @@ pub(super) mod tests {
                 Ok(out.into())
             }
             fn has_saf_tree(&self, uri: &str) -> bool { uri == "content://saf/tree" }
-            fn initial_tree_uri(&self, _: &str) -> Option<String> { None }
             fn open_read(&self, uri: &str) -> Result<File, GalleryBackendError> {
                 File::open(uri.strip_prefix("mock://").unwrap_or(uri))
                     .map_err(|e| GalleryBackendError::NotFound(e.to_string()))
@@ -1635,8 +1540,8 @@ pub(super) mod tests {
             provider_suffix: Some("Sketch (1).capy".into()),
         });
         let suffix_backend = AndroidGalleryBackend::new(Arc::clone(&suffix_bridge), "Capy Canvas Test".into(), &roots);
-        pollster::block_on(suffix_backend.reconnect_folder("content://saf/tree", "Capy")).unwrap();
-        let req_target = pollster::block_on(suffix_backend.create_unique_entry(&FolderId::primary(), Some("Studies"), "Sketch")).unwrap();
+        let added = add_folder(suffix_backend.store());
+        let req_target = pollster::block_on(suffix_backend.create_unique_entry(&added, Some("Studies"), "Sketch")).unwrap();
         let saved = pollster::block_on(suffix_backend.write_package(
             &req_target,
             &layer_ui::Expected::New,
@@ -1671,7 +1576,6 @@ pub(super) mod tests {
     fn mediastore_delete_routes_through_trash_and_restores_without_exposing_sanitized_folder() {
         struct MediaStoreSanitizingBridge {
             dir: PathBuf,
-            saf_granted: AtomicBool,
         }
         impl MediaStoreSanitizingBridge {
             fn sanitize_mediastore_rel(rel: &str) -> String {
@@ -1690,24 +1594,21 @@ pub(super) mod tests {
                 MockAndroidBridge::collect(&self.dir, "", &mut out);
                 Ok(out.into())
             }
-            fn has_saf_tree(&self, uri: &str) -> bool { uri == "content://saf/tree" && self.saf_granted.load(Ordering::Acquire) }
-            fn initial_tree_uri(&self, _: &str) -> Option<String> { None }
+            fn has_saf_tree(&self, _: &str) -> bool { false }
             fn open_read(&self, uri: &str) -> Result<File, GalleryBackendError> {
                 File::open(uri.strip_prefix("mock://").unwrap_or(uri))
                     .map_err(|e| GalleryBackendError::NotFound(e.to_string()))
             }
-            fn write_from_file(&self, _: &str, tree: Option<&str>, rel: &str, temp: &Path, no_replace: bool) -> Result<AndroidWriteReply, GalleryBackendError> {
-                let stored = if tree.is_none() { Self::sanitize_mediastore_rel(rel) } else { rel.to_owned() };
-                let dst = self.dir.join(&stored);
+            fn write_from_file(&self, _: &str, _: Option<&str>, rel: &str, temp: &Path, no_replace: bool) -> Result<AndroidWriteReply, GalleryBackendError> {
+                let dst = self.dir.join(Self::sanitize_mediastore_rel(rel));
                 if no_replace && dst.exists() { return Err(GalleryBackendError::AlreadyExists(rel.to_owned())); }
                 if let Some(p) = dst.parent() { fs::create_dir_all(p).map_err(|e| GalleryBackendError::Io(e.to_string()))?; }
                 fs::copy(temp, &dst).map_err(|e| GalleryBackendError::Io(e.to_string()))?;
                 let m = fs::metadata(&dst).map_err(|e| GalleryBackendError::Io(e.to_string()))?;
                 Ok(AndroidWriteReply { size: m.len(), modified_ms: 1_000, uri: format!("mock://{}", dst.display()), actual_name: None })
             }
-            fn rename(&self, _: &str, tree: Option<&str>, from: &str, to: &str, no_replace: bool) -> Result<(), GalleryBackendError> {
-                let dst_rel = if tree.is_none() { Self::sanitize_mediastore_rel(to) } else { to.to_owned() };
-                let (src, dst) = (self.dir.join(from), self.dir.join(&dst_rel));
+            fn rename(&self, _: &str, _: Option<&str>, from: &str, to: &str, no_replace: bool) -> Result<(), GalleryBackendError> {
+                let (src, dst) = (self.dir.join(from), self.dir.join(Self::sanitize_mediastore_rel(to)));
                 if !src.exists() { return Err(GalleryBackendError::NotFound(from.to_owned())); }
                 if no_replace && dst.exists() { return Err(GalleryBackendError::AlreadyExists(to.to_owned())); }
                 if let Some(p) = dst.parent() { fs::create_dir_all(p).map_err(|e| GalleryBackendError::Io(e.to_string()))?; }
@@ -1722,19 +1623,14 @@ pub(super) mod tests {
                     fs::remove_file(&target)
                 }.map_err(|e| GalleryBackendError::Io(e.to_string()))
             }
-            fn mkdir(&self, _: &str, tree: Option<&str>, rel: &str) -> Result<(), GalleryBackendError> {
-                if tree.is_some() {
-                    fs::create_dir_all(self.dir.join(rel)).map_err(|e| GalleryBackendError::Io(e.to_string()))?;
-                }
-                Ok(())
-            }
+            fn mkdir(&self, _: &str, _: Option<&str>, _: &str) -> Result<(), GalleryBackendError> { Ok(()) }
         }
 
         let root = std::env::temp_dir().join(format!("capy-android-trash-sanitize-{}", PortableId::random()));
         let shared = root.join("Documents");
         fs::create_dir_all(&shared).unwrap();
         let roots = StorageRoots::within(&root.join("app"));
-        let bridge = Arc::new(MediaStoreSanitizingBridge { dir: shared.clone(), saf_granted: AtomicBool::new(false) });
+        let bridge = Arc::new(MediaStoreSanitizingBridge { dir: shared.clone() });
         let backend = AndroidGalleryBackend::new(Arc::clone(&bridge), "Capy Canvas Test".into(), &roots);
 
         let pkg_bytes = {
@@ -1775,15 +1671,6 @@ pub(super) mod tests {
         assert!(after_restore.entries.iter().all(|e| e.drawing.deleted_ms.is_none()));
         assert_eq!(after_restore.entries.len(), 2);
 
-        let trashed_again = pollster::block_on(backend.move_to_trash(std::slice::from_ref(&restored[0].1), 12_000)).unwrap();
-        bridge.saf_granted.store(true, Ordering::Release);
-        pollster::block_on(backend.reconnect_folder("content://saf/tree", "Capy")).unwrap();
-        let after_reconnect = pollster::block_on(backend.list(12_500)).unwrap();
-        assert!(after_reconnect.subfolders.is_empty());
-        assert_eq!(after_reconnect.entries.iter().filter(|e| e.drawing.deleted_ms.is_some()).count(), 1);
-        pollster::block_on(backend.restore_from_trash(&[trashed_again[0].1.clone()])).unwrap();
-        assert_eq!(fs::read(shared.join(&duplicate.entry.0)).unwrap(), dup_bytes);
-
         pollster::block_on(backend.move_to_trash(std::slice::from_ref(&duplicate), 13_000)).unwrap();
         pollster::block_on(backend.empty_trash()).unwrap();
         let after_empty = pollster::block_on(backend.list(13_500)).unwrap();
@@ -1794,11 +1681,9 @@ pub(super) mod tests {
     }
 
     #[test]
-    fn mediastore_empty_folder_stays_visible_across_refresh_restart_rename_and_saf_reconnect() {
+    fn mediastore_empty_folder_stays_visible_across_refresh_restart_and_rename() {
         struct MediaStoreFileOnlyBridge {
-            mediastore_dir: PathBuf,
-            saf_dir: PathBuf,
-            saf_granted: AtomicBool,
+            dir: PathBuf,
         }
         impl MediaStoreFileOnlyBridge {
             fn collect_files_only(base: &Path, prefix: &str, out: &mut Vec<AndroidRawEntry>) {
@@ -1819,43 +1704,35 @@ pub(super) mod tests {
             }
         }
         impl AndroidGalleryBridge for MediaStoreFileOnlyBridge {
-            fn list(&self, _: &str, tree: Option<&str>) -> Result<Listing<AndroidRawEntry>, GalleryBackendError> {
+            fn list(&self, _: &str, _: Option<&str>) -> Result<Listing<AndroidRawEntry>, GalleryBackendError> {
                 let mut out = Vec::new();
-                if tree.is_some() {
-                    MockAndroidBridge::collect(&self.saf_dir, "", &mut out);
-                } else {
-                    Self::collect_files_only(&self.mediastore_dir, "", &mut out);
-                }
+                Self::collect_files_only(&self.dir, "", &mut out);
                 Ok(out.into())
             }
-            fn has_saf_tree(&self, uri: &str) -> bool { uri == "content://saf/tree" && self.saf_granted.load(Ordering::Acquire) }
-            fn initial_tree_uri(&self, _: &str) -> Option<String> { None }
+            fn has_saf_tree(&self, _: &str) -> bool { false }
             fn open_read(&self, uri: &str) -> Result<File, GalleryBackendError> {
                 File::open(uri.strip_prefix("mock://").unwrap_or(uri))
                     .map_err(|e| GalleryBackendError::NotFound(e.to_string()))
             }
-            fn write_from_file(&self, _: &str, tree: Option<&str>, rel: &str, temp: &Path, no_replace: bool) -> Result<AndroidWriteReply, GalleryBackendError> {
-                let base = if tree.is_some() { &self.saf_dir } else { &self.mediastore_dir };
-                let dst = base.join(rel);
+            fn write_from_file(&self, _: &str, _: Option<&str>, rel: &str, temp: &Path, no_replace: bool) -> Result<AndroidWriteReply, GalleryBackendError> {
+                let dst = self.dir.join(rel);
                 if no_replace && dst.exists() { return Err(GalleryBackendError::AlreadyExists(rel.to_owned())); }
                 if let Some(p) = dst.parent() { fs::create_dir_all(p).map_err(|e| GalleryBackendError::Io(e.to_string()))?; }
                 fs::copy(temp, &dst).map_err(|e| GalleryBackendError::Io(e.to_string()))?;
                 let m = fs::metadata(&dst).map_err(|e| GalleryBackendError::Io(e.to_string()))?;
                 Ok(AndroidWriteReply { size: m.len(), modified_ms: 2_000, uri: format!("mock://{}", dst.display()), actual_name: None })
             }
-            fn rename(&self, _: &str, tree: Option<&str>, from: &str, to: &str, no_replace: bool) -> Result<(), GalleryBackendError> {
-                let base = if tree.is_some() { &self.saf_dir } else { &self.mediastore_dir };
-                let (src, dst) = (base.join(from), base.join(to));
+            fn rename(&self, _: &str, _: Option<&str>, from: &str, to: &str, no_replace: bool) -> Result<(), GalleryBackendError> {
+                let (src, dst) = (self.dir.join(from), self.dir.join(to));
                 if !src.exists() {
-                    return if tree.is_none() && capy_stem(from).is_none() { Ok(()) } else { Err(GalleryBackendError::NotFound(from.to_owned())) };
+                    return if capy_stem(from).is_none() { Ok(()) } else { Err(GalleryBackendError::NotFound(from.to_owned())) };
                 }
                 if no_replace && dst.exists() { return Err(GalleryBackendError::AlreadyExists(to.to_owned())); }
                 if let Some(p) = dst.parent() { fs::create_dir_all(p).map_err(|e| GalleryBackendError::Io(e.to_string()))?; }
                 fs::rename(&src, &dst).map_err(|e| GalleryBackendError::Io(e.to_string()))
             }
-            fn remove(&self, _: &str, tree: Option<&str>, rel: &str, recursive: bool) -> Result<(), GalleryBackendError> {
-                let base = if tree.is_some() { &self.saf_dir } else { &self.mediastore_dir };
-                let target = base.join(rel);
+            fn remove(&self, _: &str, _: Option<&str>, rel: &str, recursive: bool) -> Result<(), GalleryBackendError> {
+                let target = self.dir.join(rel);
                 if !target.exists() { return Ok(()); }
                 if target.is_dir() {
                     if recursive { fs::remove_dir_all(&target) } else { fs::remove_dir(&target) }
@@ -1863,25 +1740,14 @@ pub(super) mod tests {
                     fs::remove_file(&target)
                 }.map_err(|e| GalleryBackendError::Io(e.to_string()))
             }
-            fn mkdir(&self, _: &str, tree: Option<&str>, rel: &str) -> Result<(), GalleryBackendError> {
-                if tree.is_some() {
-                    fs::create_dir_all(self.saf_dir.join(rel)).map_err(|e| GalleryBackendError::Io(e.to_string()))?;
-                }
-                Ok(())
-            }
+            fn mkdir(&self, _: &str, _: Option<&str>, _: &str) -> Result<(), GalleryBackendError> { Ok(()) }
         }
 
         let root = std::env::temp_dir().join(format!("capy-android-empty-folder-{}", PortableId::random()));
         let mediastore_dir = root.join("mediastore");
-        let saf_dir = root.join("saf");
         fs::create_dir_all(&mediastore_dir).unwrap();
-        fs::create_dir_all(&saf_dir).unwrap();
         let roots = StorageRoots::within(&root.join("app"));
-        let bridge = Arc::new(MediaStoreFileOnlyBridge {
-            mediastore_dir: mediastore_dir.clone(),
-            saf_dir: saf_dir.clone(),
-            saf_granted: AtomicBool::new(false),
-        });
+        let bridge = Arc::new(MediaStoreFileOnlyBridge { dir: mediastore_dir.clone() });
         let backend = AndroidGalleryBackend::new(Arc::clone(&bridge), "Capy Canvas Test".into(), &roots);
 
         let created = pollster::block_on(backend.create_folder(&FolderId::primary(), None, "New folder")).unwrap();
@@ -1935,12 +1801,6 @@ pub(super) mod tests {
         let loaded = pollster::block_on(tolerant.list(6_000)).unwrap();
         assert_eq!(loaded.subfolders, vec![(FolderId::primary(), "Ideas".to_owned())]);
         assert_eq!(fs::read(&state_file).unwrap(), raw_fixture);
-
-        bridge.saf_granted.store(true, Ordering::Release);
-        pollster::block_on(tolerant.reconnect_folder("content://saf/tree", "Capy")).unwrap();
-        assert!(saf_dir.join("Ideas").is_dir());
-        let after_saf = pollster::block_on(tolerant.list(7_000)).unwrap();
-        assert_eq!(after_saf.subfolders, vec![(FolderId::primary(), "Ideas".to_owned())]);
 
         let _ = fs::remove_dir_all(&root);
     }
