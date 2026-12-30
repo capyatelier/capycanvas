@@ -2294,7 +2294,7 @@ impl ButtonCatalog for CapyTheme {
                 s.fill = alpha_over(c.panel_opaque, c.text, if c.dark { 0.09 } else { 0.05 });
                 s.pill = false;
                 s.text = TypeStyle { size: 14.0, line_height: 18.0, weight: 600.0 };
-                s.pad_x = m.spacing.md;
+                s.pad_x = m.spacing.xs;
             }
             CapyButton::Raised | CapyButton::AlertControl | CapyButton::WindowClose | CapyButton::Response => {
                 s.fill = match class {

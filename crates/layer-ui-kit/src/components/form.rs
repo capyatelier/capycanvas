@@ -1102,7 +1102,7 @@ impl<I: Copy + Eq + Hash> Form<'_, I> {
                 FormBlock::Picks { entries, .. } => m.entry_rows_height(ctx, theme, entries, w, Trailing::Mark),
                 FormBlock::Destinations { entries, .. } => m.entry_rows_height(ctx, theme, entries, w, Trailing::Open),
                 FormBlock::QuickMenus { list, .. } => quick_menu_rows_height(ctx, theme, list, w),
-                FormBlock::Cards { grid, .. } => card_grid_height(grid, w),
+                FormBlock::Cards { grid, .. } => card_grid_height(ctx, grid, w),
                 FormBlock::Links { entries, .. } => m.entry_rows_height(ctx, theme, entries, w, Trailing::Next),
                 FormBlock::Ordered { rows, .. } => rows.iter().map(|row| m.ordered_height(&row.entry)).sum(),
                 FormBlock::Tiles { entries, size, .. } => m.tiles_height(w, entries.len(), *size) + if boxed { m.f.image_row_top } else { 0.0 },

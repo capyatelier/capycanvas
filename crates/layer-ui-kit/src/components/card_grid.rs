@@ -27,6 +27,7 @@ const CARD_RADIUS: f32 = squircle_radius(14.0);
 const LISTEN_RADIUS: f32 = squircle_radius(18.0);
 const NARROW_WIDTH: f32 = 440.0;
 const CARD_TITLE: TypeStyle = TypeStyle { size: 14.0, line_height: 18.0, weight: 600.0 };
+const KEY_TITLE_COMPACT: TypeStyle = TypeStyle { size: 11.0, line_height: 14.0, weight: 500.0 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CardGridKind { Pictures, Tabs, Keys, Taps, Single }
@@ -206,7 +207,42 @@ pub(super) fn paint_highlight_tint<T, O>(
     }
 }
 
-pub(super) fn card_grid_layout<I>(grid: &FormCardGrid<'_, I>, area: Rect, rtl: bool) -> (Vec<Rect>, Option<Rect>, f32, Option<Grid>) {
+struct CardText { title: TypeStyle, detail: TypeStyle, pad_x: f32, title_h: f32, gap: f32, detail_h: f32, top: f32, min_picture: f32 }
+
+impl CardText {
+    const MARGIN: f32 = 14.0;
+
+    fn new<T, O>(ctx: &PaintCtx<'_, T, O>, kind: CardGridKind, card: &FormCard<'_>, width: f32) -> Self {
+        let (keys, compact) = (kind == CardGridKind::Keys, width < 120.0);
+        let (has_t, has_s) = (!card.title.is_empty(), !card.subtitle.is_empty());
+        let (title, detail) = match (keys, compact) {
+            (true, true) => (KEY_TITLE_COMPACT, TypeStyle { size: 10.0, line_height: 12.0, weight: 400.0 }),
+            (true, false) => (TypeStyle { size: 13.0, line_height: 16.0, weight: 500.0 }, TypeStyle { size: 11.0, line_height: 13.0, weight: 400.0 }),
+            (false, true) => (TypeStyle { size: 12.0, line_height: 15.0, weight: 400.0 }, TypeStyle { size: 12.0, line_height: 15.0, weight: 400.0 }),
+            (false, false) => (TypeStyle { size: 14.0, line_height: 18.0, weight: 400.0 }, TypeStyle { size: 12.0, line_height: 15.0, weight: 400.0 }),
+        };
+        let pad_x = if keys && compact { 2.0 } else { 6.0 };
+        let height = |text: &str, style: TypeStyle| {
+            if text.is_empty() { 0.0 } else { ctx.measure_text(text, style, Some((width - pad_x * 2.0).max(8.0))).height.max(style.line_height) }
+        };
+        Self {
+            title,
+            detail,
+            pad_x,
+            title_h: height(card.title, title),
+            gap: if !has_t || !has_s { 0.0 } else if keys { 2.0 } else { 4.0 },
+            detail_h: height(card.subtitle, detail),
+            top: if keys && card.remove.is_some() { 6.0 } else { 0.0 },
+            min_picture: if keys && has_s { 24.0 } else { 30.0 },
+        }
+    }
+
+    fn height(&self) -> f32 { self.title_h + self.gap + self.detail_h }
+
+    fn card_height(&self) -> f32 { self.top + self.min_picture + Self::MARGIN + self.height() }
+}
+
+pub(super) fn card_grid_layout<T, O, I>(ctx: &PaintCtx<'_, T, O>, grid: &FormCardGrid<'_, I>, area: Rect, rtl: bool) -> (Vec<Rect>, Option<Rect>, f32, Option<Grid>) {
     let narrow = area.width < NARROW_WIDTH;
     let (cols, gap, row_h) = match grid.kind {
         CardGridKind::Pictures => (if narrow { 2 } else { 3 }, if narrow { 12.0 } else { 14.0 }, 148.0),
@@ -217,14 +253,19 @@ pub(super) fn card_grid_layout<I>(grid: &FormCardGrid<'_, I>, area: Rect, rtl: b
     };
     let total = grid.cards.len() + usize::from(grid.trailing.is_some());
     if total == 0 { return (Vec::new(), None, 0.0, None); }
-    let layout = Grid::responsive_clamped(area.width, 1.0, cols, cols, gap, row_h).gap(gap, gap).rtl(rtl);
+    let of_height = |row_h: f32| Grid::responsive_clamped(area.width, 1.0, cols, cols, gap, row_h).gap(gap, gap).rtl(rtl);
+    let mut layout = of_height(row_h);
+    if matches!(grid.kind, CardGridKind::Keys | CardGridKind::Taps) {
+        let width = layout.cell(area.width, 0).width;
+        layout = of_height(grid.cards.iter().map(|card| CardText::new(ctx, grid.kind, card, width).card_height()).fold(row_h, f32::max));
+    }
     let slots = (0..grid.cards.len()).map(|i| layout.cell(area.width, i).translate(area.x, area.y)).collect();
     let trailing = grid.trailing.as_ref().map(|_| layout.cell(area.width, grid.cards.len()).translate(area.x, area.y));
     (slots, trailing, layout.height(total), Some(layout))
 }
 
-pub(super) fn card_grid_height<I>(grid: &FormCardGrid<'_, I>, width: f32) -> f32 {
-    card_grid_layout(grid, Rect::new(0.0, 0.0, width, 0.0), false).2
+pub(super) fn card_grid_height<T, O, I>(ctx: &PaintCtx<'_, T, O>, grid: &FormCardGrid<'_, I>, width: f32) -> f32 {
+    card_grid_layout(ctx, grid, Rect::new(0.0, 0.0, width, 0.0), false).2
 }
 
 fn paint_centered_label<T, O>(
@@ -235,8 +276,9 @@ fn paint_centered_label<T, O>(
         if let Some(icon) = icon {
             ctx.declare(Rect::new(rect.x + (rect.width - ic) * 0.5, top, ic, ic)).icon_id(IconId::from_static(icon), ink, Some(ic)).finish();
         }
-        ctx.declare(Rect::new(rect.x + 6.0, top + ic + 8.0, (rect.width - 12.0).max(4.0), CARD_TITLE.line_height))
-            .text(title, CARD_TITLE, ink, TextAlign::Center).max_lines(Some(1)).finish();
+        let width = (rect.width - 12.0).max(4.0);
+        let style = if ctx.measure_text(title, CARD_TITLE, None).width <= width { CARD_TITLE } else { KEY_TITLE_COMPACT };
+        ctx.declare(Rect::new(rect.x + 6.0, top + ic + 8.0, width, CARD_TITLE.line_height)).text(title, style, ink, TextAlign::Center).max_lines(Some(1)).finish();
     } else {
         let _ = paint_centered_icon_label(ctx, rect, CenteredIconLabel {
             icon,
@@ -255,20 +297,22 @@ fn paint_centered_label<T, O>(
 fn paint_icon_title<T, O>(
     ctx: &mut PaintCtx<'_, T, O>, theme: &CapyTheme, row: Rect, card: &FormCard<'_>, visuals: QuickMenuVisuals<'_>, ink: Color, rtl: bool,
 ) {
-    let (ic, gap) = (theme.metrics.icon.md, 8.0);
+    let (ic, gap, line) = (theme.metrics.icon.md, 8.0, CARD_TITLE.line_height);
     let (ix, tx, tw) = if card.icon.is_some() {
         let tw = (row.width - ic - gap).max(8.0);
         if rtl { (row.max_x() - ic, row.x, tw) } else { (row.x, row.x + ic + gap, tw) }
     } else {
         (row.x, row.x, row.width)
     };
+    let th = ctx.measure_text(card.title, CARD_TITLE, Some(tw)).height.clamp(line, line * 2.0);
+    let ty = row.y + (row.height + line) * 0.5 - th;
     if let Some(icon) = card.icon {
-        let ir = Rect::new(ix, row.y + (row.height - ic) * 0.5, ic, ic);
+        let ir = Rect::new(ix, ty + (th - ic) * 0.5, ic, ic);
         let glyph = ControlGlyph::for_icon(icon, ColorPair::new(visuals.colors, visuals.headroom, visuals.rendition));
         glyph.paint_at(ctx, theme, ir, ink, Interaction::default());
     }
-    ctx.declare(Rect::new(tx, row.y + (row.height - CARD_TITLE.line_height) * 0.5, tw, CARD_TITLE.line_height))
-        .text(card.title, CARD_TITLE, ink, TextAlign::Start).text_truncate(TextTruncate::Ellipsis).max_lines(Some(1)).finish();
+    ctx.declare(Rect::new(tx, ty, tw, th))
+        .text(card.title, CARD_TITLE, ink, TextAlign::Start).text_wrap(TextWrap::WordChar).text_truncate(TextTruncate::Ellipsis).max_lines(Some(2)).finish();
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -401,42 +445,20 @@ fn paint_one_card<O: Copy + Eq + Hash, I: Copy + Hash>(
                 }
             }
             CardGridKind::Keys | CardGridKind::Taps => {
-                let compact = rect.width < 120.0;
-                let (has_t, has_s) = (!card.title.is_empty(), !card.subtitle.is_empty());
-                let title_ts = if kind == CardGridKind::Taps {
-                    if compact { TypeStyle { size: 12.0, line_height: 15.0, weight: 400.0 } }
-                    else { TypeStyle { size: 14.0, line_height: 18.0, weight: 400.0 } }
-                } else {
-                    TypeStyle { size: if compact { 11.0 } else { 13.0 }, line_height: if compact { 14.0 } else { 16.0 }, weight: 500.0 }
-                };
-                let (sub_ts, sub_gap) = (
-                    if kind == CardGridKind::Keys {
-                        TypeStyle { size: if compact { 10.0 } else { 11.0 }, line_height: if compact { 12.0 } else { 13.0 }, weight: 400.0 }
-                    } else {
-                        TypeStyle { size: 12.0, line_height: 15.0, weight: 400.0 }
-                    },
-                    if kind == CardGridKind::Taps && has_t && has_s { 4.0 } else if has_t && has_s { 2.0 } else { 0.0 },
-                );
-                let pad_x = if kind == CardGridKind::Keys && compact { 2.0 } else { 6.0 };
-                let pic_pad_x = if kind == CardGridKind::Keys { if compact { 8.0 } else { 14.0 } } else { 6.0 };
-                let top_inset = if kind == CardGridKind::Keys && card.remove.is_some() { 6.0 } else { 0.0 };
-                let sub_h = if has_s { ctx.measure_text(card.subtitle, sub_ts, Some((rect.width - pad_x * 2.0).max(8.0))).height.clamp(sub_ts.line_height, sub_ts.line_height * 2.0) } else { 0.0 };
-                let text_h = if has_t { title_ts.line_height } else { 0.0 } + sub_gap + sub_h;
-                let min_pic = if kind == CardGridKind::Keys && has_s { 24.0 } else { 30.0 };
-                let pic_h = (rect.height - top_inset - text_h - 14.0).clamp(min_pic, 50.0);
-                let mut y = rect.y + top_inset + (rect.height - top_inset - (pic_h + if text_h > 0.0 { 4.0 + text_h } else { 0.0 })) * 0.5;
+                let text = CardText::new(ctx, kind, card, rect.width);
+                let pic_pad_x = if kind == CardGridKind::Taps { 6.0 } else if rect.width < 120.0 { 8.0 } else { 14.0 };
+                let (text_h, text_w) = (text.height(), (rect.width - text.pad_x * 2.0).max(8.0));
+                let pic_h = (rect.height - text.top - text_h - CardText::MARGIN).clamp(text.min_picture, 50.0);
+                let mut y = rect.y + text.top + (rect.height - text.top - (pic_h + if text_h > 0.0 { 4.0 + text_h } else { 0.0 })) * 0.5;
                 if let CardPicture::Opener { opener, key_parts } = card.picture {
                     paint_opener_picture(ctx, theme, Rect::new(rect.x + pic_pad_x, y, (rect.width - pic_pad_x * 2.0).max(8.0), pic_h), opener, key_parts);
                 }
                 y += pic_h + 4.0;
-                if has_t {
-                    ctx.declare(Rect::new(rect.x + pad_x, y, (rect.width - pad_x * 2.0).max(8.0), title_ts.line_height))
-                        .text(card.title, title_ts, ink, TextAlign::Center).text_truncate(TextTruncate::Ellipsis).max_lines(Some(1)).finish();
-                    y += title_ts.line_height + sub_gap;
-                }
-                if has_s {
-                    ctx.declare(Rect::new(rect.x + pad_x, y, (rect.width - pad_x * 2.0).max(8.0), sub_h))
-                        .text(card.subtitle, sub_ts, c.secondary_text, TextAlign::Center).text_wrap(TextWrap::WordChar).max_lines(Some(2)).finish();
+                for (words, style, ink, height) in [(card.title, text.title, ink, text.title_h), (card.subtitle, text.detail, c.secondary_text, text.detail_h)] {
+                    if !words.is_empty() {
+                        ctx.declare(Rect::new(rect.x + text.pad_x, y, text_w, height)).text(words, style, ink, TextAlign::Center).text_wrap(TextWrap::WordChar).finish();
+                        y += height + text.gap;
+                    }
                 }
             }
         }
@@ -474,7 +496,7 @@ pub(super) fn paint_card_grid<O: Copy + Eq + Hash, I: Copy + Eq + Hash>(
     ctx: &mut PaintCtx<'_, LocalHit, O>, theme: &CapyTheme, binding: &mut FormBinding<'_, O, I>,
     id: I, grid: &FormCardGrid<'_, I>, area: Rect, visible: Rect,
 ) {
-    let (slots, trailing, _, grid_spec) = card_grid_layout(grid, area, false);
+    let (slots, trailing, _, grid_spec) = card_grid_layout(ctx, grid, area, false);
     let keys: Vec<u64> = grid.cards.iter().map(|c| c.id).collect();
     let drag = grid.drag.and_then(|host| host.drag_for(id));
     let (scroll_y, shift) = (ctx.scroll_y(), theme.metrics.motion.list().shift);

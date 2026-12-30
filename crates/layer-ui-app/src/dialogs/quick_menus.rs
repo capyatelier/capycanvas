@@ -1628,6 +1628,47 @@ mod tests {
     }
 
     #[test]
+    fn quick_menu_card_labels_are_shown_whole_in_every_language() {
+        let mut cut = Vec::new();
+        for viewport in [[390.0, 3000.0], [1280.0, 3000.0]] {
+            for &language in layer_ui::localization::SHIPPED_LANGUAGES {
+                let mut m = Mounted::open(Platform::Ios, viewport, false);
+                m.session.set_localization(layer_ui::Localizer::shared(language));
+                let settings = layer_ui::PencilSettings { double_tap: layer_ui::PencilPreferredAction::SwitchEraser, squeeze: layer_ui::PencilPreferredAction::Ignore };
+                m.session.input(layer_ui::UiInput::PencilSettings { settings }).unwrap();
+                let menu = STARTER_QUICK_MENU_ID;
+                m.sync([preference(PreferenceAction::EditQuickMenu { menu }), preference(PreferenceAction::BeginQuickMenuOpener { menu, replace: None })]);
+                let page = m.session.preferences().unwrap().quick_menus.opener_page.unwrap();
+                let choices: Vec<_> = page.finger_taps.into_iter().chain(page.pencil_gestures).collect();
+                let mut labels: std::collections::BTreeSet<String> = choices.iter().flat_map(|choice| [choice.label.clone(), choice.detail.clone()]).collect();
+                assert!(choices.iter().any(|choice| matches!(&choice.opener, layer_ui::QuickMenuOpener::Gesture { trigger } if trigger == layer_ui::PENCIL_SQUEEZE_TRIGGER)));
+                let mut shown = std::collections::BTreeSet::new();
+                for added in [false, true] {
+                    if added {
+                        m.sync(choices.iter().map(|choice| quick_menu(QuickMenuAction::AddOpener { menu, opener: choice.opener.clone(), replace: true })));
+                        m.sync([preference(PreferenceAction::EditQuickMenu { menu })]);
+                        let page = m.session.preferences().unwrap().quick_menus;
+                        labels.extend([page.copy.add_opener, page.copy.add_tab, page.copy.edit_tools]);
+                        let detail = page.detail.unwrap();
+                        labels.extend(detail.openers.into_iter().flat_map(|opener| [opener.label, opener.detail]).chain(detail.tabs.into_iter().map(|tab| tab.title)));
+                    }
+                    let built = m.host.build_scene(viewport, 1.0, Some(false), m.t + 1);
+                    for (run, rect) in built.scene.text_runs_in_view().filter(|(run, _)| labels.contains(run.text.as_ref())) {
+                        shown.insert(run.text.to_string());
+                        let style = ctk::TypeStyle { size: run.font_size, line_height: run.font_size * run.line_height.unwrap(), weight: run.font_weight };
+                        let size = ctk::with_shared_measurer(|measurer| measurer.measure(ctk_scene::TextMeasureRequest::new(&run.text, style.into()).with_max_width(Some(rect.width))));
+                        if size.height > rect.height + 0.5 || size.width > rect.width + 0.5 {
+                            cut.push(format!("{language:?} {viewport:?} {:?} needs {:?} in {:?}", run.text, [size.width, size.height], [rect.width, rect.height]));
+                        }
+                    }
+                }
+                assert!(choices.iter().all(|choice| shown.contains(&choice.label)), "{language:?}: every gesture's card is painted");
+            }
+        }
+        assert!(cut.is_empty(), "cut card labels:\n{}", cut.join("\n"));
+    }
+
+    #[test]
     fn quick_menu_already_assigned_finger_tap_is_disabled_and_dimmed() {
         let vp = [1200.0, 900.0];
         let mut m = Mounted::open(Platform::Gtk, vp, false);
