@@ -24,6 +24,7 @@ pub(crate) const MAX_IN_FLIGHT: u32 = 2;
 pub(super) const PIECES_IN_FLIGHT: u32 = if cfg!(target_arch = "wasm32") { 8 } else { MAX_IN_FLIGHT };
 pub(crate) const SUBMISSION_MS: f64 = 4.0;
 pub(crate) const PASS_NOMINAL_MS: f64 = 0.72;
+const WINDOWS: &str = include_str!("windows.wgsl");
 const WORK_NOMINAL_MS: f64 = 62.5;
 const LEAST_SLOWNESS: f64 = 0.001;
 const MOST_SLOWNESS: f64 = 1.0;
@@ -61,7 +62,7 @@ pub(super) enum PipeKey {
 impl PipeKey {
     fn entry(self) -> &'static str {
         match self {
-            Self::Dense { .. } => "dense_4x4",
+            Self::Dense { .. } => "dense_8x4",
             Self::ConvKxk { .. } => "conv_kxk_4x4",
             Self::Dw3x3 { .. } => "dw_conv3x3_4x4",
             Self::ConvT2x2 { .. } => "conv_t2x2_4x4",
@@ -197,13 +198,13 @@ impl Pipelines {
         let core_module = Deferred::wgsl(
             device,
             "object network core",
-            format!("{core_preamble}{}", include_str!("core.wgsl")),
+            format!("{core_preamble}{WINDOWS}{}", include_str!("core.wgsl")),
         );
         let to_f32_module = Deferred::wgsl(
             device,
             "object network to_f32",
             format!(
-                "{f_preamble}{}\n{}",
+                "{f_preamble}{}\n{WINDOWS}{}",
                 crate::working_color::shader(device),
                 include_str!("to_f32.wgsl")
             ),
@@ -494,8 +495,8 @@ impl LnOp {
 
 #[derive(Clone, Copy)]
 pub(super) struct WindowAttnOp {
-    pub(super) hp: u32,
-    pub(super) wp: u32,
+    pub(super) side: u32,
+    pub(super) padded: u32,
     pub(super) win: u32,
     pub(super) heads: u32,
     pub(super) hd4: u32,
@@ -685,7 +686,7 @@ impl<'a> Builder<'a> {
 
     pub(super) fn dense(&mut self, m: u32, op: DenseOp) {
         let work = dense_work(m, op.n, op.k, self.elem_bytes);
-        self.work(WorkKind::Dense(op), m, 32, m, work);
+        self.work(WorkKind::Dense(op), m, 64, m, work);
     }
 
     pub(super) fn linear(
@@ -747,7 +748,7 @@ impl<'a> Builder<'a> {
     }
 
     pub(super) fn window_attn(&mut self, op: WindowAttnOp, a_bytes: u64) {
-        let wh_total = (op.hp / op.win) * (op.wp / op.win) * op.heads;
+        let wh_total = (op.padded / op.win).pow(2) * op.heads;
         let n_tok = op.win * op.win;
         let bytes_per_wh = u64::from(n_tok) * u64::from(n_tok.div_ceil(4)) * 16;
         let max_wh = ((a_bytes / bytes_per_wh) as u32).clamp(1, wh_total);
@@ -854,7 +855,7 @@ fn encode_work_slice(
             ctx.dispatch(
                 encoder, op.key(), params,
                 [Some(b[op.in0]), Some(w), op.in2.map(|s| b[s])],
-                b[op.out], [n4.div_ceil(8), (end - start).div_ceil(4).div_ceil(8)],
+                b[op.out], [n4.div_ceil(8), (end - start).div_ceil(64)],
             );
             1
         }
@@ -919,7 +920,7 @@ fn encode_work_slice(
             let wh_cnt = end - start;
             let n_tok = op.win * op.win;
             let q_blks = n_tok.div_ceil(4);
-            let size = [op.hp | (op.wp << 16), op.win | (op.heads << 16), op.hd4 | (q_blks << 16), start | (wh_cnt << 16)];
+            let size = [op.side | (op.padded << 16), op.win | (op.heads << 16), op.hd4 | (q_blks << 16), start | (wh_cnt << 16)];
             ctx.dispatch(
                 encoder, PipeKey::WinAttnQk,
                 Params { size, aux: [op.bias_v2, 0, 0, 0], ..Default::default() },
@@ -928,7 +929,7 @@ fn encode_work_slice(
             );
             ctx.dispatch(
                 encoder, PipeKey::AttnSoftmax,
-                Params { size: [wh_cnt, n_tok, n_tok, q_blks * 4], ..Default::default() },
+                Params { size: [wh_cnt, n_tok, n_tok, q_blks * 4], aux: [size[0], size[1], start, 0], ..Default::default() },
                 [None, None, None], b[op.scores],
                 [n_tok.div_ceil(64), wh_cnt],
             );

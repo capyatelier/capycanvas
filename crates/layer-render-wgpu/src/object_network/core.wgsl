@@ -57,101 +57,35 @@ fn unpack_f16_v4(wp: vec2<u32>) -> vec4<ACC> {
     return vec4<ACC>(vec4<f32>(unpack2x16float(wp.x), unpack2x16float(wp.y)));
 }
 
-fn mac_4x4_i8(
-    a0: vec4<F>, a1: vec4<F>, a2: vec4<F>, a3: vec4<F>,
-    wi: u32,
-    r0: ptr<function, vec4<ACC>>, r1: ptr<function, vec4<ACC>>,
-    r2: ptr<function, vec4<ACC>>, r3: ptr<function, vec4<ACC>>,
-) {
-    let wp0 = wbuf[wi];
-    let wp1 = wbuf[wi + 1u];
-    var w = vec4<ACC>(unpack4x8snorm(wp0.x));
-    *r0 = fma(vec4<ACC>(ACC(a0.x)), w, *r0);
-    *r1 = fma(vec4<ACC>(ACC(a1.x)), w, *r1);
-    *r2 = fma(vec4<ACC>(ACC(a2.x)), w, *r2);
-    *r3 = fma(vec4<ACC>(ACC(a3.x)), w, *r3);
-
-    w = vec4<ACC>(unpack4x8snorm(wp0.y));
-    *r0 = fma(vec4<ACC>(ACC(a0.y)), w, *r0);
-    *r1 = fma(vec4<ACC>(ACC(a1.y)), w, *r1);
-    *r2 = fma(vec4<ACC>(ACC(a2.y)), w, *r2);
-    *r3 = fma(vec4<ACC>(ACC(a3.y)), w, *r3);
-
-    w = vec4<ACC>(unpack4x8snorm(wp1.x));
-    *r0 = fma(vec4<ACC>(ACC(a0.z)), w, *r0);
-    *r1 = fma(vec4<ACC>(ACC(a1.z)), w, *r1);
-    *r2 = fma(vec4<ACC>(ACC(a2.z)), w, *r2);
-    *r3 = fma(vec4<ACC>(ACC(a3.z)), w, *r3);
-
-    w = vec4<ACC>(unpack4x8snorm(wp1.y));
-    *r0 = fma(vec4<ACC>(ACC(a0.w)), w, *r0);
-    *r1 = fma(vec4<ACC>(ACC(a1.w)), w, *r1);
-    *r2 = fma(vec4<ACC>(ACC(a2.w)), w, *r2);
-    *r3 = fma(vec4<ACC>(ACC(a3.w)), w, *r3);
+fn weights_i8(wi: u32) -> mat4x4<ACC> {
+    let a = wbuf[wi];
+    let b = wbuf[wi + 1u];
+    return mat4x4<ACC>(
+        vec4<ACC>(unpack4x8snorm(a.x)), vec4<ACC>(unpack4x8snorm(a.y)),
+        vec4<ACC>(unpack4x8snorm(b.x)), vec4<ACC>(unpack4x8snorm(b.y)),
+    );
 }
 
-fn mac_4x4(
-    a0: vec4<F>, a1: vec4<F>, a2: vec4<F>, a3: vec4<F>,
-    wi: u32,
-    r0: ptr<function, vec4<ACC>>, r1: ptr<function, vec4<ACC>>,
-    r2: ptr<function, vec4<ACC>>, r3: ptr<function, vec4<ACC>>,
-) {
+fn weights(wi: u32) -> mat4x4<ACC> {
     if QKIND == 3u {
-        let wp = wbuf[wi];
-        var w = vec4<ACC>(unpack4x8snorm(wp.x & 0xf0f0f0f0u));
-        *r0 = fma(vec4<ACC>(ACC(a0.x)), w, *r0);
-        *r1 = fma(vec4<ACC>(ACC(a1.x)), w, *r1);
-        *r2 = fma(vec4<ACC>(ACC(a2.x)), w, *r2);
-        *r3 = fma(vec4<ACC>(ACC(a3.x)), w, *r3);
-
-        w = vec4<ACC>(unpack4x8snorm((wp.x << 4u) & 0xf0f0f0f0u));
-        *r0 = fma(vec4<ACC>(ACC(a0.y)), w, *r0);
-        *r1 = fma(vec4<ACC>(ACC(a1.y)), w, *r1);
-        *r2 = fma(vec4<ACC>(ACC(a2.y)), w, *r2);
-        *r3 = fma(vec4<ACC>(ACC(a3.y)), w, *r3);
-
-        w = vec4<ACC>(unpack4x8snorm(wp.y & 0xf0f0f0f0u));
-        *r0 = fma(vec4<ACC>(ACC(a0.z)), w, *r0);
-        *r1 = fma(vec4<ACC>(ACC(a1.z)), w, *r1);
-        *r2 = fma(vec4<ACC>(ACC(a2.z)), w, *r2);
-        *r3 = fma(vec4<ACC>(ACC(a3.z)), w, *r3);
-
-        w = vec4<ACC>(unpack4x8snorm((wp.y << 4u) & 0xf0f0f0f0u));
-        *r0 = fma(vec4<ACC>(ACC(a0.w)), w, *r0);
-        *r1 = fma(vec4<ACC>(ACC(a1.w)), w, *r1);
-        *r2 = fma(vec4<ACC>(ACC(a2.w)), w, *r2);
-        *r3 = fma(vec4<ACC>(ACC(a3.w)), w, *r3);
-    } else if QKIND == 2u {
-        mac_4x4_i8(a0, a1, a2, a3, wi, r0, r1, r2, r3);
-    } else {
-        let wp0 = wbuf[wi];
-        let wp1 = wbuf[wi + 1u];
-        let wp2 = wbuf[wi + 2u];
-        let wp3 = wbuf[wi + 3u];
-        var w = unpack_f16_v4(wp0);
-        *r0 = fma(vec4<ACC>(ACC(a0.x)), w, *r0);
-        *r1 = fma(vec4<ACC>(ACC(a1.x)), w, *r1);
-        *r2 = fma(vec4<ACC>(ACC(a2.x)), w, *r2);
-        *r3 = fma(vec4<ACC>(ACC(a3.x)), w, *r3);
-
-        w = unpack_f16_v4(wp1);
-        *r0 = fma(vec4<ACC>(ACC(a0.y)), w, *r0);
-        *r1 = fma(vec4<ACC>(ACC(a1.y)), w, *r1);
-        *r2 = fma(vec4<ACC>(ACC(a2.y)), w, *r2);
-        *r3 = fma(vec4<ACC>(ACC(a3.y)), w, *r3);
-
-        w = unpack_f16_v4(wp2);
-        *r0 = fma(vec4<ACC>(ACC(a0.z)), w, *r0);
-        *r1 = fma(vec4<ACC>(ACC(a1.z)), w, *r1);
-        *r2 = fma(vec4<ACC>(ACC(a2.z)), w, *r2);
-        *r3 = fma(vec4<ACC>(ACC(a3.z)), w, *r3);
-
-        w = unpack_f16_v4(wp3);
-        *r0 = fma(vec4<ACC>(ACC(a0.w)), w, *r0);
-        *r1 = fma(vec4<ACC>(ACC(a1.w)), w, *r1);
-        *r2 = fma(vec4<ACC>(ACC(a2.w)), w, *r2);
-        *r3 = fma(vec4<ACC>(ACC(a3.w)), w, *r3);
+        let a = wbuf[wi];
+        return mat4x4<ACC>(
+            vec4<ACC>(unpack4x8snorm(a.x & 0xf0f0f0f0u)), vec4<ACC>(unpack4x8snorm((a.x << 4u) & 0xf0f0f0f0u)),
+            vec4<ACC>(unpack4x8snorm(a.y & 0xf0f0f0f0u)), vec4<ACC>(unpack4x8snorm((a.y << 4u) & 0xf0f0f0f0u)),
+        );
     }
+    if QKIND == 2u {
+        return weights_i8(wi);
+    }
+    return mat4x4<ACC>(
+        unpack_f16_v4(wbuf[wi]), unpack_f16_v4(wbuf[wi + 1u]),
+        unpack_f16_v4(wbuf[wi + 2u]), unpack_f16_v4(wbuf[wi + 3u]),
+    );
+}
+
+fn mac(r: vec4<ACC>, input: vec4<F>, w: mat4x4<ACC>) -> vec4<ACC> {
+    let a = vec4<ACC>(input);
+    return r + a.x * w[0] + a.y * w[1] + a.z * w[2] + a.w * w[3];
 }
 
 fn w_step_v2() -> u32 {
@@ -165,12 +99,7 @@ fn w_step_v2() -> u32 {
 }
 
 fn finish_out(val: vec4<ACC>, s: vec4<ACC>, b: vec4<ACC>, idx: u32) -> vec4<F> {
-    var v: vec4<F>;
-    if QKIND >= 2u {
-        v = vec4<F>(fma(val, s, b));
-    } else {
-        v = vec4<F>(val + b);
-    }
+    let v = vec4<F>(val * s + b);
     if RES == 1u {
         return apply_act_v4(v + in2[idx]);
     }
@@ -189,14 +118,20 @@ fn dense_in_row(m: u32, in_off: u32, out_w: u32, in_w: u32) -> u32 {
     return m + in_off;
 }
 
+fn put_dense_row(m: u32, n4: u32, r: vec4<ACC>, s: vec4<ACC>, b: vec4<ACC>) {
+    if m < p.size.y {
+        let o = ((m + ((p.size.w >> 16u) & 65535u)) * (p.size.z & 65535u)) + n4;
+        out[o] = finish_out(r, s, b, o);
+    }
+}
+
 @compute @workgroup_size(8, 8, 1)
-fn dense_4x4(@builtin(global_invocation_id) gid: vec3<u32>) {
+fn dense_8x4(@builtin(global_invocation_id) gid: vec3<u32>) {
     let pos_start = p.size.x;
     let pos_end = p.size.y;
     let n4_cnt = p.size.z & 65535u;
     let k4_cnt = (p.size.z >> 16u) & 65535u;
     let in_off = p.size.w & 65535u;
-    let out_off = (p.size.w >> 16u) & 65535u;
     let w_v2 = p.aux.x;
     let s_v2 = p.aux.y;
     let b_v2 = p.aux.z;
@@ -204,30 +139,42 @@ fn dense_4x4(@builtin(global_invocation_id) gid: vec3<u32>) {
     let in_w = (p.aux.w >> 16u) & 65535u;
 
     let n4 = gid.x;
-    let m0 = pos_start + (gid.y * 4u);
+    let m0 = pos_start + (gid.y * 8u);
     if n4 >= n4_cnt || m0 >= pos_end {
         return;
     }
     let last_m = pos_end - 1u;
-    let m1 = min(m0 + 1u, last_m);
-    let m2 = min(m0 + 2u, last_m);
-    let m3 = min(m0 + 3u, last_m);
-
     let p0 = dense_in_row(m0, in_off, out_w, in_w) * k4_cnt;
-    let p1 = dense_in_row(m1, in_off, out_w, in_w) * k4_cnt;
-    let p2 = dense_in_row(m2, in_off, out_w, in_w) * k4_cnt;
-    let p3 = dense_in_row(m3, in_off, out_w, in_w) * k4_cnt;
+    let p1 = dense_in_row(min(m0 + 1u, last_m), in_off, out_w, in_w) * k4_cnt;
+    let p2 = dense_in_row(min(m0 + 2u, last_m), in_off, out_w, in_w) * k4_cnt;
+    let p3 = dense_in_row(min(m0 + 3u, last_m), in_off, out_w, in_w) * k4_cnt;
+    let p4 = dense_in_row(min(m0 + 4u, last_m), in_off, out_w, in_w) * k4_cnt;
+    let p5 = dense_in_row(min(m0 + 5u, last_m), in_off, out_w, in_w) * k4_cnt;
+    let p6 = dense_in_row(min(m0 + 6u, last_m), in_off, out_w, in_w) * k4_cnt;
+    let p7 = dense_in_row(min(m0 + 7u, last_m), in_off, out_w, in_w) * k4_cnt;
 
     var r0 = vec4<ACC>(ACC(0.0));
     var r1 = vec4<ACC>(ACC(0.0));
     var r2 = vec4<ACC>(ACC(0.0));
     var r3 = vec4<ACC>(ACC(0.0));
+    var r4 = vec4<ACC>(ACC(0.0));
+    var r5 = vec4<ACC>(ACC(0.0));
+    var r6 = vec4<ACC>(ACC(0.0));
+    var r7 = vec4<ACC>(ACC(0.0));
 
     let ws = w_step_v2();
     let stride_w = n4_cnt * ws;
     var wi = w_v2 + (n4 * ws);
     for (var k4 = 0u; k4 < k4_cnt; k4 = k4 + 1u) {
-        mac_4x4(in0[p0 + k4], in0[p1 + k4], in0[p2 + k4], in0[p3 + k4], wi, &r0, &r1, &r2, &r3);
+        let w = weights(wi);
+        r0 = mac(r0, in0[p0 + k4], w);
+        r1 = mac(r1, in0[p1 + k4], w);
+        r2 = mac(r2, in0[p2 + k4], w);
+        r3 = mac(r3, in0[p3 + k4], w);
+        r4 = mac(r4, in0[p4 + k4], w);
+        r5 = mac(r5, in0[p5 + k4], w);
+        r6 = mac(r6, in0[p6 + k4], w);
+        r7 = mac(r7, in0[p7 + k4], w);
         wi = wi + stride_w;
     }
 
@@ -237,20 +184,14 @@ fn dense_4x4(@builtin(global_invocation_id) gid: vec3<u32>) {
         s = vec4<ACC>(w_vec4_f32(s_v2, n4));
     }
 
-    let o0 = ((m0 + out_off) * n4_cnt) + n4;
-    out[o0] = finish_out(r0, s, b, o0);
-    if (m0 + 1u) < pos_end {
-        let o1 = ((m0 + 1u + out_off) * n4_cnt) + n4;
-        out[o1] = finish_out(r1, s, b, o1);
-    }
-    if (m0 + 2u) < pos_end {
-        let o2 = ((m0 + 2u + out_off) * n4_cnt) + n4;
-        out[o2] = finish_out(r2, s, b, o2);
-    }
-    if (m0 + 3u) < pos_end {
-        let o3 = ((m0 + 3u + out_off) * n4_cnt) + n4;
-        out[o3] = finish_out(r3, s, b, o3);
-    }
+    put_dense_row(m0, n4, r0, s, b);
+    put_dense_row(m0 + 1u, n4, r1, s, b);
+    put_dense_row(m0 + 2u, n4, r2, s, b);
+    put_dense_row(m0 + 3u, n4, r3, s, b);
+    put_dense_row(m0 + 4u, n4, r4, s, b);
+    put_dense_row(m0 + 5u, n4, r5, s, b);
+    put_dense_row(m0 + 6u, n4, r6, s, b);
+    put_dense_row(m0 + 7u, n4, r7, s, b);
 }
 
 @compute @workgroup_size(8, 8, 1)
@@ -317,7 +258,11 @@ fn conv_kxk_4x4(@builtin(global_invocation_id) gid: vec3<u32>) {
 
         if y0_ok && y1_ok && x0_ok && x1_ok {
             for (var k4 = 0u; k4 < k4_cnt; k4 = k4 + 1u) {
-                mac_4x4(in0[p0 + k4], in0[p1 + k4], in0[p2 + k4], in0[p3 + k4], wi, &r0, &r1, &r2, &r3);
+                let w = weights(wi);
+                r0 = mac(r0, in0[p0 + k4], w);
+                r1 = mac(r1, in0[p1 + k4], w);
+                r2 = mac(r2, in0[p2 + k4], w);
+                r3 = mac(r3, in0[p3 + k4], w);
                 wi = wi + stride_w;
             }
         } else {
@@ -327,13 +272,11 @@ fn conv_kxk_4x4(@builtin(global_invocation_id) gid: vec3<u32>) {
             let ok3 = y1_ok && x1_ok;
             let z = vec4<F>(F(0.0));
             for (var k4 = 0u; k4 < k4_cnt; k4 = k4 + 1u) {
-                mac_4x4(
-                    select(z, in0[p0 + k4], ok0),
-                    select(z, in0[p1 + k4], ok1),
-                    select(z, in0[p2 + k4], ok2),
-                    select(z, in0[p3 + k4], ok3),
-                    wi, &r0, &r1, &r2, &r3,
-                );
+                let w = weights(wi);
+                r0 = mac(r0, select(z, in0[p0 + k4], ok0), w);
+                r1 = mac(r1, select(z, in0[p1 + k4], ok1), w);
+                r2 = mac(r2, select(z, in0[p2 + k4], ok2), w);
+                r3 = mac(r3, select(z, in0[p3 + k4], ok3), w);
                 wi = wi + stride_w;
             }
         }
@@ -346,17 +289,17 @@ fn conv_kxk_4x4(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
 
     let o0 = (((y0 * w_out) + x0) * n4_cnt) + n4;
-    out[o0] = apply_act_v4(vec4<F>(select(r0 + b, fma(r0, s, b), QKIND >= 2u)));
+    out[o0] = apply_act_v4(vec4<F>(r0 * s + b));
     if (x0 + 1u) < w_out {
         let o1 = (((y0 * w_out) + x0 + 1u) * n4_cnt) + n4;
-        out[o1] = apply_act_v4(vec4<F>(select(r1 + b, fma(r1, s, b), QKIND >= 2u)));
+        out[o1] = apply_act_v4(vec4<F>(r1 * s + b));
     }
     if (y0 + 1u) < h_out {
         let o2 = ((((y0 + 1u) * w_out) + x0) * n4_cnt) + n4;
-        out[o2] = apply_act_v4(vec4<F>(select(r2 + b, fma(r2, s, b), QKIND >= 2u)));
+        out[o2] = apply_act_v4(vec4<F>(r2 * s + b));
         if (x0 + 1u) < w_out {
             let o3 = ((((y0 + 1u) * w_out) + x0 + 1u) * n4_cnt) + n4;
-            out[o3] = apply_act_v4(vec4<F>(select(r3 + b, fma(r3, s, b), QKIND >= 2u)));
+            out[o3] = apply_act_v4(vec4<F>(r3 * s + b));
         }
     }
 }
@@ -419,10 +362,10 @@ fn dw_conv3x3_4x4(@builtin(global_invocation_id) gid: vec3<u32>) {
             let ry1 = (u32(base_y1) + ky) * w_in;
             let rx0 = u32(base_x0) + kx;
             let rx1 = u32(base_x1) + kx;
-            r0 = fma(vec4<ACC>(in0[((ry0 + rx0) * c4_cnt) + c4]), w, r0);
-            r1 = fma(vec4<ACC>(in0[((ry0 + rx1) * c4_cnt) + c4]), w, r1);
-            r2 = fma(vec4<ACC>(in0[((ry1 + rx0) * c4_cnt) + c4]), w, r2);
-            r3 = fma(vec4<ACC>(in0[((ry1 + rx1) * c4_cnt) + c4]), w, r3);
+            r0 = r0 + vec4<ACC>(in0[((ry0 + rx0) * c4_cnt) + c4]) * w;
+            r1 = r1 + vec4<ACC>(in0[((ry0 + rx1) * c4_cnt) + c4]) * w;
+            r2 = r2 + vec4<ACC>(in0[((ry1 + rx0) * c4_cnt) + c4]) * w;
+            r3 = r3 + vec4<ACC>(in0[((ry1 + rx1) * c4_cnt) + c4]) * w;
         }
     } else {
         let z = vec4<ACC>(ACC(0.0));
@@ -446,10 +389,10 @@ fn dw_conv3x3_4x4(@builtin(global_invocation_id) gid: vec3<u32>) {
             let a1 = select(z, vec4<ACC>(in0[((cy0 + cx1) * c4_cnt) + c4]), y0_ok && x1_ok);
             let a2 = select(z, vec4<ACC>(in0[((cy1 + cx0) * c4_cnt) + c4]), y1_ok && x0_ok);
             let a3 = select(z, vec4<ACC>(in0[((cy1 + cx1) * c4_cnt) + c4]), y1_ok && x1_ok);
-            r0 = fma(a0, w, r0);
-            r1 = fma(a1, w, r1);
-            r2 = fma(a2, w, r2);
-            r3 = fma(a3, w, r3);
+            r0 = r0 + a0 * w;
+            r1 = r1 + a1 * w;
+            r2 = r2 + a2 * w;
+            r3 = r3 + a3 * w;
         }
     }
 
@@ -459,14 +402,14 @@ fn dw_conv3x3_4x4(@builtin(global_invocation_id) gid: vec3<u32>) {
         s = vec4<ACC>(w_vec4_f32(s_v2, c4));
     }
 
-    out[(((y0 * w_out) + x0) * c4_cnt) + c4] = apply_act_v4(vec4<F>(select(r0 + b, fma(r0, s, b), QKIND >= 2u)));
+    out[(((y0 * w_out) + x0) * c4_cnt) + c4] = apply_act_v4(vec4<F>(r0 * s + b));
     if (x0 + 1u) < w_out {
-        out[(((y0 * w_out) + x0 + 1u) * c4_cnt) + c4] = apply_act_v4(vec4<F>(select(r1 + b, fma(r1, s, b), QKIND >= 2u)));
+        out[(((y0 * w_out) + x0 + 1u) * c4_cnt) + c4] = apply_act_v4(vec4<F>(r1 * s + b));
     }
     if (y0 + 1u) < h_out {
-        out[((((y0 + 1u) * w_out) + x0) * c4_cnt) + c4] = apply_act_v4(vec4<F>(select(r2 + b, fma(r2, s, b), QKIND >= 2u)));
+        out[((((y0 + 1u) * w_out) + x0) * c4_cnt) + c4] = apply_act_v4(vec4<F>(r2 * s + b));
         if (x0 + 1u) < w_out {
-            out[((((y0 + 1u) * w_out) + x0 + 1u) * c4_cnt) + c4] = apply_act_v4(vec4<F>(select(r3 + b, fma(r3, s, b), QKIND >= 2u)));
+            out[((((y0 + 1u) * w_out) + x0 + 1u) * c4_cnt) + c4] = apply_act_v4(vec4<F>(r3 * s + b));
         }
     }
 }
@@ -507,7 +450,11 @@ fn conv_t2x2_4x4(@builtin(global_invocation_id) gid: vec3<u32>) {
     let stride_w = n4_cnt * 2u;
     var wi = w_v2 + (((sp * k4_cnt * n4_cnt) + n4) * 2u);
     for (var k4 = 0u; k4 < k4_cnt; k4 = k4 + 1u) {
-        mac_4x4_i8(in0[p0 + k4], in0[p1 + k4], in0[p2 + k4], in0[p3 + k4], wi, &r0, &r1, &r2, &r3);
+        let w = weights_i8(wi);
+        r0 = mac(r0, in0[p0 + k4], w);
+        r1 = mac(r1, in0[p1 + k4], w);
+        r2 = mac(r2, in0[p2 + k4], w);
+        r3 = mac(r3, in0[p3 + k4], w);
         wi = wi + stride_w;
     }
 
@@ -521,25 +468,25 @@ fn conv_t2x2_4x4(@builtin(global_invocation_id) gid: vec3<u32>) {
     let y0 = m0 / w_in;
     let x0 = m0 - (y0 * w_in);
     let o0 = (((((y0 * 2u) + dy) * w_out) + (x0 * 2u) + dx) * n4_cnt) + n4;
-    out[o0] = apply_act_v4(vec4<F>(fma(r0, s, b)) + in2[o0]);
+    out[o0] = apply_act_v4(vec4<F>(r0 * s + b) + in2[o0]);
 
     if (m0 + 1u) < pos_end {
         let y1 = m1 / w_in;
         let x1 = m1 - (y1 * w_in);
         let o1 = (((((y1 * 2u) + dy) * w_out) + (x1 * 2u) + dx) * n4_cnt) + n4;
-        out[o1] = apply_act_v4(vec4<F>(fma(r1, s, b)) + in2[o1]);
+        out[o1] = apply_act_v4(vec4<F>(r1 * s + b) + in2[o1]);
     }
     if (m0 + 2u) < pos_end {
         let y2 = m2 / w_in;
         let x2 = m2 - (y2 * w_in);
         let o2 = (((((y2 * 2u) + dy) * w_out) + (x2 * 2u) + dx) * n4_cnt) + n4;
-        out[o2] = apply_act_v4(vec4<F>(fma(r2, s, b)) + in2[o2]);
+        out[o2] = apply_act_v4(vec4<F>(r2 * s + b) + in2[o2]);
     }
     if (m0 + 3u) < pos_end {
         let y3 = m3 / w_in;
         let x3 = m3 - (y3 * w_in);
         let o3 = (((((y3 * 2u) + dy) * w_out) + (x3 * 2u) + dx) * n4_cnt) + n4;
-        out[o3] = apply_act_v4(vec4<F>(fma(r3, s, b)) + in2[o3]);
+        out[o3] = apply_act_v4(vec4<F>(r3 * s + b) + in2[o3]);
     }
 }
 
@@ -593,7 +540,7 @@ fn layer_norm(@builtin(global_invocation_id) gid: vec3<u32>) {
             v = v + vec4<f32>(in2[in_base + c4]);
         }
         let d = v - vmean;
-        sq = fma(d, d, sq);
+        sq = sq + d * d;
     }
     let inv_std = inverseSqrt(((sq.x + sq.y + sq.z + sq.w) * inv_ch) + eps);
     let vinv = vec4<f32>(inv_std);
@@ -603,7 +550,7 @@ fn layer_norm(@builtin(global_invocation_id) gid: vec3<u32>) {
         if HAS_RES {
             v = v + vec4<f32>(in2[in_base + c4]);
         }
-        let y = fma((v - vmean) * vinv, w_vec4_f32(w_v2, c4), w_vec4_f32(b_v2, c4));
+        let y = (v - vmean) * vinv * w_vec4_f32(w_v2, c4) + w_vec4_f32(b_v2, c4);
         out[out_base + c4] = apply_act_v4(vec4<F>(y));
     }
 }
@@ -627,6 +574,9 @@ fn win_attn_pv(@builtin(global_invocation_id) gid: vec3<u32>) {
     let loc = gy / q_blks;
     let qb = gy - (loc * q_blks);
     let wh = wh_start + loc;
+    if queries_unused(qb * 4u, wh, p.size.x, p.size.y) {
+        return;
+    }
     let win_idx = wh / heads;
     let head = wh - (win_idx * heads);
     let n_wx = w_pad / win;
@@ -649,10 +599,10 @@ fn win_attn_pv(@builtin(global_invocation_id) gid: vec3<u32>) {
         for (var kx = 0u; kx < win; kx = kx + 1u) {
             let v = vec4<f32>(in0[v_idx]);
             let pw = w_vec4_f32(0u, sc_idx);
-            r0 = fma(vec4<f32>(pw.x), v, r0);
-            r1 = fma(vec4<f32>(pw.y), v, r1);
-            r2 = fma(vec4<f32>(pw.z), v, r2);
-            r3 = fma(vec4<f32>(pw.w), v, r3);
+            r0 = r0 + pw.x * v;
+            r1 = r1 + pw.y * v;
+            r2 = r2 + pw.z * v;
+            r3 = r3 + pw.w * v;
             v_idx = v_idx + stride_qkv;
             sc_idx = sc_idx + q_blks;
         }
@@ -708,10 +658,10 @@ fn dec_attn_pv(@builtin(global_invocation_id) gid: vec3<u32>) {
     for (var k = 0u; k < n_k; k = k + 1u) {
         let v = vec4<f32>(in0[v_idx]);
         let pw = w_vec4_f32(0u, sc_idx);
-        r0 = fma(vec4<f32>(pw.x), v, r0);
-        r1 = fma(vec4<f32>(pw.y), v, r1);
-        r2 = fma(vec4<f32>(pw.z), v, r2);
-        r3 = fma(vec4<f32>(pw.w), v, r3);
+        r0 = r0 + pw.x * v;
+        r1 = r1 + pw.y * v;
+        r2 = r2 + pw.z * v;
+        r3 = r3 + pw.w * v;
         v_idx = v_idx + inner4;
         sc_idx = sc_idx + q_blks;
     }

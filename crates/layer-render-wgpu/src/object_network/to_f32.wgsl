@@ -196,6 +196,9 @@ fn win_attn_qk(@builtin(global_invocation_id) gid: vec3<u32>) {
     let loc = gy / n_tok4;
     let k4 = gy - (loc * n_tok4);
     let wh = wh_start + loc;
+    if queries_unused(qb * 4u, wh, p.size.x, p.size.y) {
+        return;
+    }
     let win_idx = wh / heads;
     let head = wh - (win_idx * heads);
     let n_wx = w_pad / win;
@@ -258,7 +261,7 @@ fn win_attn_qk(@builtin(global_invocation_id) gid: vec3<u32>) {
         attn_bias_at(ab_v2, head, n_tok, win, qy2, qx2, ky0, kx0),
         attn_bias_at(ab_v2, head, n_tok, win, qy3, qx3, ky0, kx0),
     );
-    let v0 = fma(vec4<f32>(c0), scale, b0);
+    let v0 = vec4<f32>(c0) * scale + b0;
     let o0 = (sc_base + (k0 * q_blks) + qb) * 4u;
     out[o0] = v0.x; out[o0 + 1u] = v0.y; out[o0 + 2u] = v0.z; out[o0 + 3u] = v0.w;
 
@@ -270,7 +273,7 @@ fn win_attn_qk(@builtin(global_invocation_id) gid: vec3<u32>) {
             attn_bias_at(ab_v2, head, n_tok, win, qy2, qx2, ky1, kx1),
             attn_bias_at(ab_v2, head, n_tok, win, qy3, qx3, ky1, kx1),
         );
-        let v1 = fma(vec4<f32>(c1), scale, b1);
+        let v1 = vec4<f32>(c1) * scale + b1;
         let o1 = (sc_base + (k1 * q_blks) + qb) * 4u;
         out[o1] = v1.x; out[o1 + 1u] = v1.y; out[o1 + 2u] = v1.z; out[o1 + 3u] = v1.w;
     }
@@ -282,7 +285,7 @@ fn win_attn_qk(@builtin(global_invocation_id) gid: vec3<u32>) {
             attn_bias_at(ab_v2, head, n_tok, win, qy2, qx2, ky2, kx2),
             attn_bias_at(ab_v2, head, n_tok, win, qy3, qx3, ky2, kx2),
         );
-        let v2 = fma(vec4<f32>(c2), scale, b2);
+        let v2 = vec4<f32>(c2) * scale + b2;
         let o2 = (sc_base + (k2 * q_blks) + qb) * 4u;
         out[o2] = v2.x; out[o2 + 1u] = v2.y; out[o2 + 2u] = v2.z; out[o2 + 3u] = v2.w;
     }
@@ -294,7 +297,7 @@ fn win_attn_qk(@builtin(global_invocation_id) gid: vec3<u32>) {
             attn_bias_at(ab_v2, head, n_tok, win, qy2, qx2, ky3, kx3),
             attn_bias_at(ab_v2, head, n_tok, win, qy3, qx3, ky3, kx3),
         );
-        let v3 = fma(vec4<f32>(c3), scale, b3);
+        let v3 = vec4<f32>(c3) * scale + b3;
         let o3 = (sc_base + (k3 * q_blks) + qb) * 4u;
         out[o3] = v3.x; out[o3 + 1u] = v3.y; out[o3 + 2u] = v3.z; out[o3 + 3u] = v3.w;
     }
@@ -389,6 +392,9 @@ fn attn_softmax(@builtin(global_invocation_id) gid: vec3<u32>) {
     let q = gid.x;
     let loc = gid.y;
     if q >= n_q || loc >= n_batch {
+        return;
+    }
+    if p.aux.y > 0u && queries_unused(q & 0xfffffffcu, p.aux.z + loc, p.aux.x, p.aux.y) {
         return;
     }
     let base = (loc * n_k * q_pad) + q;

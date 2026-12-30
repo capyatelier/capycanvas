@@ -174,7 +174,7 @@ fn push_block(
     b.linear(&format!("{prefix}.attn.qkv"), [hp * hp, 3 * c, c], ACT_NONE, R_A, R_B)?;
     b.window_attn(
         WindowAttnOp {
-            hp, wp: hp, win, heads, hd4: (c / heads) / 4,
+            side, padded: hp, win, heads, hd4: (c / heads) / 4,
             bias_v2: b.get(&format!("{prefix}.attn.bias"))?.data_v2(),
             qkv: R_B, scores: R_A, out: mid,
         },
