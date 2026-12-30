@@ -1188,3 +1188,47 @@ fn partial_layer_locks_omit_defaults_round_trip_and_reject_inapplicable_targets(
         else { panic!("old fixture must open editable") };
     assert!(old_art.occurrences.iter().all(|(_, _, o)| !o.position_locked && !o.pixels_locked));
 }
+
+#[test]
+fn prepare_async_waits_for_pending_tiles_without_blocking() {
+    use std::{pin::pin, task::{Context, Poll, Waker}};
+    let mut cx = Context::from_waker(Waker::noop());
+    let base = fixture(SampleDepth::U8);
+    let color = base.compositions.get(base.root).unwrap().color;
+    let ((paint_h, paint_id, _), (mask_h, mask_id, _)) = (base.paint.iter().next().unwrap(), base.coverage.iter().next().unwrap());
+    let (paint_key, mask_key) = (TileKey { plane: RasterPlane::Color, coordinate: [0, 0] }, TileKey { plane: RasterPlane::Mask, coordinate: [0, 0] });
+    let (paint_bytes, mask_bytes) = (paint_samples(SampleDepth::U8), vec![0x33; color.coverage_descriptor().byte_len([TILE_SIZE; 2]).unwrap()]);
+    let one = |key, tile| RasterRevision::backed(RasterData { tiles: [(key, tile)].into(), watercolor: None });
+
+    let (mut art, paint_rev, paint_tile, mask_tile) = (base.clone(), RasterRevision::pending(), RasterTile::pending(color.paint_descriptor()), RasterTile::pending(color.coverage_descriptor()));
+    art.paint.get_mut(paint_h).unwrap().raster = paint_rev.clone();
+    art.coverage.get_mut(mask_h).unwrap().raster = one(mask_key, mask_tile.clone());
+    let (cap, cancel) = (capture(&art), AtomicBool::new(false));
+    let mut prepared = pin!(PreparedPackage::prepare_async(&cap, None, &cancel));
+    assert!(matches!(prepared.as_mut().poll(&mut cx), Poll::Pending));
+    paint_rev.publish(Ok(RasterData { tiles: [(paint_key, paint_tile.clone())].into(), watercolor: None })).unwrap();
+    assert!(matches!(prepared.as_mut().poll(&mut cx), Poll::Pending));
+    paint_tile.publish(Ok(TileBlob::encode(color.paint_descriptor(), &paint_bytes).unwrap())).unwrap();
+    assert!(matches!(prepared.as_mut().poll(&mut cx), Poll::Pending));
+    mask_tile.publish(Ok(TileBlob::encode(color.coverage_descriptor(), &mask_bytes).unwrap())).unwrap();
+    let Poll::Ready(Ok(pkg)) = prepared.as_mut().poll(&mut cx) else { panic!("expected Ready(Ok)") };
+    let reopened = editable(serialize(&pkg));
+    assert_eq!(reopened.paint.get(reopened.paint.resolve(paint_id).unwrap()).unwrap().raster.wait_data().unwrap().tiles[&paint_key].wait_backing().unwrap().decode_on_worker().unwrap(), paint_bytes);
+    assert_eq!(reopened.coverage.get(reopened.coverage.resolve(mask_id).unwrap()).unwrap().raster.wait_data().unwrap().tiles[&mask_key].wait_backing().unwrap().decode_on_worker().unwrap(), mask_bytes);
+
+    let (mut art, fail_tile) = (base.clone(), RasterTile::pending(color.paint_descriptor()));
+    art.paint.get_mut(paint_h).unwrap().raster = one(paint_key, fail_tile.clone());
+    let cap = capture(&art);
+    let mut failed = pin!(PreparedPackage::prepare_async(&cap, None, &cancel));
+    assert!(matches!(failed.as_mut().poll(&mut cx), Poll::Pending));
+    fail_tile.fail(crate::raster::RasterFailure::Failed("encode boom".into())).unwrap();
+    assert_eq!(failed.as_mut().poll(&mut cx).map(|r| r.map(|_| ())), Poll::Ready(Err("encode boom".into())));
+
+    let mut art = base;
+    art.paint.get_mut(paint_h).unwrap().raster = one(paint_key, RasterTile::pending(color.paint_descriptor()));
+    let cap = capture(&art);
+    let mut cancelled = pin!(PreparedPackage::prepare_async(&cap, None, &cancel));
+    assert!(matches!(cancelled.as_mut().poll(&mut cx), Poll::Pending));
+    crate::cancellable::cancel(&cancel);
+    assert!(matches!(cancelled.as_mut().poll(&mut cx), Poll::Ready(Err(err)) if err.contains("cancelled")));
+}

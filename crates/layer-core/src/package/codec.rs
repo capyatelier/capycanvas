@@ -116,15 +116,25 @@ pub(crate) fn admit_metadata(artwork:&Artwork,limits:crate::ProjectLimits)->Resu
 }
 impl PreparedPackage {
     pub fn prepare(capture:&ArtworkCapture,preview:Option<CapturedPreview>,cancelled:&AtomicBool)->Result<Self,String> {archive::ready(Self::prepare_using::<resources::ReadyResources>(capture,preview,cancelled))}
-    pub async fn prepare_async(capture:&ArtworkCapture,preview:Option<CapturedPreview>,cancelled:&AtomicBool)->Result<Self,String> {Self::prepare_using::<resources::LeasedResources>(capture,preview,cancelled).await}
-    async fn prepare_using<I:resources::ResourceInput>(capture:&ArtworkCapture, preview:Option<CapturedPreview>, cancelled:&AtomicBool) -> Result<Self,String> {
+    pub async fn prepare_async(capture:&ArtworkCapture,preview:Option<CapturedPreview>,cancelled:&AtomicBool)->Result<Self,String> {
+        let artwork=Self::check_capture(capture,cancelled)?;
+        for raster in artwork.paint.iter().map(|(_,_,s)|&s.raster).chain(artwork.coverage.iter().map(|(_,_,s)|&s.raster)) {
+            for tile in raster.await_data_cancellable(cancelled).await?.tiles.values() {tile.await_backing_cancellable(cancelled).await?;}
+        }
+        Self::prepare_using::<resources::LeasedResources>(capture,preview,cancelled).await
+    }
+    fn check_capture<'a>(capture:&'a ArtworkCapture,cancelled:&AtomicBool)->Result<&'a Artwork,String> {
         active(cancelled)?;
         if capture.checkpoint.document!=capture.artwork.id {return Err("Capture belongs to a different drawing".into());}
         let artwork=&capture.artwork;
         if artwork.paint.iter().any(|(_,_,s)|!s.operations.is_empty())||artwork.coverage.iter().any(|(_,_,s)|!s.operations.is_empty()){return Err("Wait for the current edit before saving".into());}
+        Ok(artwork)
+    }
+    async fn prepare_using<I:resources::ResourceInput>(capture:&ArtworkCapture, preview:Option<CapturedPreview>, cancelled:&AtomicBool) -> Result<Self,String> {
+        let artwork=Self::check_capture(capture,cancelled)?;
         let shape=artwork.topology()?;
         let (mut objects,mut inventory)=super::artwork_records::encode(artwork,cancelled)?;
-        crate::Document::from_artwork((**artwork).clone()).map_err(|e|e.to_string())?.admit(Default::default())?;
+        crate::Document::from_artwork(artwork.clone()).map_err(|e|e.to_string())?.admit(Default::default())?;
         for record in &objects {
             if super::registry::descriptor(record["type"].as_str().ok_or("Missing authored type")?).is_some() {
                 super::registry::validate_context(record,super::registry::RecordContext::Portable)?;
