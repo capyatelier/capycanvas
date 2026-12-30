@@ -1,12 +1,11 @@
 struct FloatNumber { mantissa:u32, exponent:i32, negative:bool }
 fn float_number(value:f32)->FloatNumber {
-    let bits=bitcast<u32>(value);let absolute=bits&0x7fffffffu;
-    if absolute==0u {return FloatNumber(0u,0,false);}
-    if absolute<0x800000u {
-        let shift=countLeadingZeros(absolute)-8u;
-        return FloatNumber(absolute<<shift,-126-i32(shift),bits>>31u!=0u);
-    }
-    return FloatNumber((absolute&0x7fffffu)|0x800000u,i32(absolute>>23u)-127,bits>>31u!=0u);
+    let bits=bitcast<u32>(value);let negative=bits>>31u!=0u;
+    let exponent=i32((bits>>23u)&0xffu);let fraction=bits&0x7fffffu;
+    if exponent!=0 {return FloatNumber(fraction|0x800000u,exponent-127,negative);}
+    if fraction==0u {return FloatNumber(0u,0,false);}
+    let shift=countLeadingZeros(fraction)-8u;
+    return FloatNumber(fraction<<shift,-126-i32(shift),negative);
 }
 
 fn packed_number(mantissa:f32,exponent:i32)->f32 {

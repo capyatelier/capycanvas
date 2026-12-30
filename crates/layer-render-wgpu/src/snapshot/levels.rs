@@ -2,7 +2,7 @@ use super::*;
 use layer_core::{ArtworkQuery,ArtworkSource,levels::LevelsStatistics};
 use wgpu::util::DeviceExt;
 
-pub(crate) const SHADER: &str = concat!(include_str!("levels.wgsl"), "\n", include_str!("levels_count.wgsl"));
+pub(crate) const SHADER: &str = concat!(include_str!("../float_number.wgsl"), "\n", include_str!("levels.wgsl"), "\n", include_str!("levels_count.wgsl"));
 
 pub(crate) struct LevelsPipeline {
     layout:crate::bindings::Layout,

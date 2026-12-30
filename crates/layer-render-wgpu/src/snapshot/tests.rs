@@ -199,6 +199,25 @@ fn roundtrip(document:&Document)->Document {
 }
 
 #[test]
+fn hdr_previews_do_not_jump_where_a_channel_turns_negative() {
+    for space in RgbSpace::ALL { for depth in [SampleDepth::F16, SampleDepth::F32] { for channel in 0..3 {
+        let [inside, outside] = [1e-3, -1e-3].map(|edge| {
+            let mut document = Document::new(PortableId::random(), 2048, 8, layer_core::DocumentNames {paint:"Paint".into(),paper:"Paper".into()});
+            document.artwork.compositions.get_mut(document.artwork.root).unwrap().color = DocumentColor {space,depth};
+            hide_paper(&mut document);
+            let mut rgb = [0.45,0.45,0.45,1.]; rgb[channel] = edge;
+            let mut fill = EffectInstance::new(crate::tests::fixture("solid_color").program());
+            fill.set("color", layer_core::EffectValue::Color(layer_core::color::RgbColor::from_linear(space,rgb).unwrap())).unwrap();
+            insert_effect(&mut document, fill, 0);
+            refresh(&mut document);
+            capture(document).unwrap().preview_document([512;2],RgbSpace::Srgb).unwrap().srgb_bytes().unwrap()
+        });
+        let step = inside.iter().zip(&outside).map(|(a,b)| a.abs_diff(*b)).max().unwrap();
+        assert!(step<=8, "{space:?} {depth:?} channel {channel}: {:?} beside {:?}", &inside[..4], &outside[..4]);
+    } } }
+}
+
+#[test]
 fn package_previews_preserve_capture_color_alpha_sdr_and_source_only_fallback() {
     use layer_core::package::{codec::{PreparedPackage, PreviewStatus, OpenOutcome, open}, ImmutableBacking, preview::MAX_PREVIEW_DIMENSION};
     let cancelled = AtomicBool::new(false);

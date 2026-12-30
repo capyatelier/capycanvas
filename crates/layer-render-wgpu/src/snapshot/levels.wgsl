@@ -7,20 +7,16 @@ var<workgroup> minima:array<vec3<u32>,64>;
 var<workgroup> maxima:array<vec3<u32>,64>;
 var<workgroup> totals:array<vec2<u32>,64>;
 fn ordered(value:f32)->u32 {let bits=bitcast<u32>(value);return select(bits^0x80000000u,~bits,(bits>>31u)!=0u);}
-fn logarithm(value:u32)->f32 {
-    var mantissa=(value&0x7fffffu)|0x800000u;var exponent=i32(value>>23u)-127;
-    if value<0x800000u {let shift=countLeadingZeros(value)-8u;mantissa=value<<shift;exponent= -126-i32(shift);}
-    return log2(f32(mantissa)/8388608.)+f32(exponent);
-}
+fn logarithm(number:FloatNumber)->f32 {return log2(f32(number.mantissa)/8388608.)+f32(number.exponent);}
 fn encoded(value:f32,alpha:f32)->f32 {
-    let bits=bitcast<u32>(value);let absolute=bits&0x7fffffffu;
-    if absolute==0u {return 0.;}
-    let magnitude=logarithm(absolute)-logarithm(bitcast<u32>(alpha));
+    let number=float_number(value);
+    if number.mantissa==0u {return 0.;}
+    let magnitude=logarithm(number)-logarithm(float_number(alpha));
     var result:f32;
     if area.space<2u {result=select(1.055*exp2(magnitude/2.4)-0.055,exp2(magnitude)*12.92,magnitude<=log2(0.0031308));}
     else if area.space==2u {result=exp2(magnitude*(256./563.));}
     else {result=select(exp2(magnitude/1.8),exp2(magnitude)*16.,magnitude<= -9.);}
-    return select(result,-result,bits>>31u!=0u);
+    return select(result,-result,number.negative);
 }
 fn valid(color:vec4<f32>)->bool {
     let bits=bitcast<vec4<u32>>(color);let absolute=bits&vec4(0x7fffffffu);
