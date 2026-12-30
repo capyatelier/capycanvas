@@ -1077,6 +1077,12 @@ steps dormant until an explicit edit replaces picture and stamp together with na
 Undo restores both. Placement, enclosing group steps and occurrence effects still apply.
 Mode 1 source outlines are pre-step like mode 0. Never apply an effect twice.
 
+**Unfinished text.** One mode 2 form means the result is still waiting to be laid out: all
+three R2 strings empty, no data hash, and empty R3, R6, R7, R8, R9 and R11. Provisional R4,
+R5 (with no primary face) and R10 are allowed. A reader may lay out only this exact form on
+open; any other empty result, including a stamped blank or one with a silhouette, is finished
+and stays as saved until an explicit edit.
+
 ### What the writer supplies
 
 - **Faces.** Record actual names, available versions, face numbers and effective axes after

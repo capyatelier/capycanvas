@@ -731,7 +731,20 @@ impl TextResult {
             fit: 1.0, hints: Box::default(), unknown_ignorable: Box::default(),
         }
     }
-    pub fn waits(&self) -> bool { self.mode() == ResultMode::SourcePixels && self.playback.ink.is_empty() }
+    pub fn waits(&self) -> bool {
+        let stamp = &self.playback.stamp;
+        stamp.mode == ResultMode::SourcePixels
+            && stamp.composer.is_empty()
+            && stamp.shaper.is_empty()
+            && stamp.unicode.is_empty()
+            && stamp.data_hash.is_none()
+            && self.faces.is_empty()
+            && self.playback.outlines.is_empty()
+            && self.playback.instances.is_empty()
+            && self.playback.ink.is_empty()
+            && self.playback.silhouette.is_empty()
+            && self.hints.is_empty()
+    }
     pub fn stamp(&self) -> &ResultStamp { &self.playback.stamp }
     pub fn mode(&self) -> ResultMode { self.playback.stamp.mode }
 }

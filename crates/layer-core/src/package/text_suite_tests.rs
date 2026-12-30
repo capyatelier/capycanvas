@@ -1206,3 +1206,85 @@ fn in_memory_result_validation_matches_wire_decode_on_samples_and_refusals() {
     bad_story.chars = Box::from([CharStyle { size: Some(-5.0), ..CharStyle::new(0) }]);
     assert!(vo.replace_text(tid, &bad_story, &frame, &good, &[], Affine64::default()).is_err());
 }
+
+#[test]
+fn waiting_result_matches_only_the_exact_pending_form() {
+    let story = Story::plain("A", FontDescriptor::new(vec![Arc::from("Sans")]), CharStyle::new(0), ParagraphStyle::default(), WritingMode::HorizontalTb).unwrap();
+    let frame = Frame::point();
+    let build = |r2_bytes: &str| {
+        let mut bytes = unhex("20 02 00 01");
+        bytes.extend(unhex(r2_bytes));
+        bytes.extend(unhex("60 01 00 80 01 01 00 a0 01 01 00 c0 01 01 00 e0 01 01 00 80 02 01 00 a0 02 01 00"));
+        bytes.extend(attr(10, 0, &q(&[1.0])));
+        bytes
+    };
+    let decode = |bytes: &[u8]| {
+        let mut st = CheckState::default();
+        let decoded = decode_result_independent(bytes, &mut st).expect("valid result");
+        assert_eq!(st.resolve(), CheckOutcome::Fine);
+        (*decoded.full.expect("full result")).clone()
+    };
+
+    let beta_pending = decode(&build("40 05 02 00 00 00 00"));
+    assert!(beta_pending.waits(), "beta pending bytes wait");
+    let (vo, _) = VectorObject::default().with_text(&story, &frame, &beta_pending, &[], Affine64::default()).unwrap();
+    assert!(vo.has_unset_texts() && vo.unset_texts().len() == 1);
+
+    let mut provisional = beta_pending.clone();
+    provisional.fragments = Box::from([ResultFragment {
+        source: ResultRef { base: TextRange::new(0, 1), aux: None },
+        origin: [0.0, 16.0], tangent: [1.0, 0.0], ascent: 12.0, descent: 4.0, row: 0, region: 0,
+    }]);
+    provisional.clusters = Box::from([ResultCluster {
+        fragment: 0, source: ResultRef { base: TextRange::new(0, 1), aux: None }, primary_face: None, bidi_level: 0,
+        origin: [0.0, 16.0], advance: [10.0, 0.0], stops: Box::default(),
+    }]);
+    provisional.fit = 0.75;
+    assert!(decode(&encode_result(&provisional)).waits(), "provisional fragments, clusters and fit stay waiting");
+
+    let stamped_blank = decode(&build("40 0f 02 0a 66 69 6e 69 73 68 65 64 2f 31 00 00 00"));
+    assert!(!stamped_blank.waits(), "stamped blank does not wait");
+    let (vo, _) = VectorObject::default().with_text(&story, &frame, &stamped_blank, &[], Affine64::default()).unwrap();
+    assert!(!vo.has_unset_texts() && vo.unset_texts().is_empty());
+
+    let mut sil_only = beta_pending.clone();
+    sil_only.playback.outlines = Box::from([TextOutline {
+        rule: FillRule::NonZero,
+        contours: Arc::from([OutlineContour {
+            start: [0.0, 0.0],
+            segments: Box::from([OutlineSegment::Line([10.0, 0.0]), OutlineSegment::Line([10.0, 10.0]), OutlineSegment::Line([0.0, 10.0])]),
+        }]),
+    }]);
+    sil_only.playback.instances = Box::from([ResultInstance { outline: 0, glyph: None, cluster: None, transform: Affine64::default() }]);
+    sil_only.playback.silhouette = Box::from([CoverageRef::Instance(0)]);
+    let sil_only = decode(&encode_result(&sil_only));
+    assert!(!sil_only.waits(), "blank with only a silhouette does not wait");
+    let (vo, _) = VectorObject::default().with_text(&story, &frame, &sil_only, &[], Affine64::default()).unwrap();
+    assert!(!vo.has_unset_texts() && vo.unset_texts().is_empty());
+
+    let mut with_shaper = beta_pending.clone();
+    with_shaper.playback.stamp.shaper = Arc::from("harfrust/0.15.0");
+    let mut with_unicode = beta_pending.clone();
+    with_unicode.playback.stamp.unicode = Arc::from("17.0");
+    let mut with_hash = beta_pending.clone();
+    with_hash.playback.stamp.data_hash = Some([7; 32]);
+    let mut with_face = beta_pending.clone();
+    with_face.faces = Box::from([ActualFace {
+        descriptor: FontDescriptor::new(vec![Arc::from("Sans")]), axes: Box::default(), synthesis: 0, reason: MatchReason::Exact,
+    }]);
+    let mut with_hint = beta_pending.clone();
+    with_hint.hints = Box::from([FaceHint {
+        digest: [3; 32], face: 0, axes: Box::default(), class: FamilyClass::Sans, x_height: Some(0.5), scripts: Box::default(),
+    }]);
+    let mut with_outline = beta_pending.clone();
+    with_outline.playback.outlines = sil_only.playback.outlines.clone();
+    let mut with_instance = with_outline.clone();
+    with_instance.playback.instances = sil_only.playback.instances.clone();
+    assert!(!with_hint.waits(), "hints disqualifies waiting");
+    for (name, res) in [
+        ("shaper", with_shaper), ("unicode", with_unicode), ("data_hash", with_hash),
+        ("faces", with_face), ("outlines", with_outline), ("instances", with_instance),
+    ] {
+        assert!(!decode(&encode_result(&res)).waits(), "{name} disqualifies waiting");
+    }
+}

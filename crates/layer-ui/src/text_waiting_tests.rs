@@ -433,3 +433,50 @@ fn words_are_readable_when_no_font_can_be_fetched_and_an_edit_brings_the_chosen_
     lay_out_with(&mut s, &fonts);
     assert_text(&s, "Dear Ada!", Some(LATE));
 }
+
+#[test]
+fn finished_blank_source_pixels_results_are_kept_until_edited() {
+    use layer_core::authored::{
+        text::{CoverageRef, OutlineContour, OutlineSegment, ResultInstance, TextOutline},
+        vector::FillRule,
+    };
+    let mut s = typing_session();
+    let font = library_font("noto-sans-cjk");
+    let chars = CharStyle { size: Some(20.), ..CharStyle::new(0) };
+    let story = Story::plain("Hello", font, chars, ParagraphStyle::default(), WritingMode::HorizontalTb).unwrap();
+
+    let mut stamped = TextResult::waiting(TextRange::new(0, 5));
+    stamped.playback.stamp.composer = Arc::from("finished/1");
+    let stamped_obj = TextObject::default().with_text(&story, &TextFrame::point(), &stamped, &[], TextPlace::default()).unwrap().0;
+    let stamped_layer = s.new_vector_layer(stamped_obj, "Stamped".into()).unwrap();
+
+    let mut sil_only = TextResult::waiting(TextRange::new(0, 5));
+    sil_only.playback.outlines = Box::from([TextOutline {
+        rule: FillRule::NonZero,
+        contours: Arc::from([OutlineContour {
+            start: [0.0, 0.0],
+            segments: Box::from([OutlineSegment::Line([10.0, 0.0]), OutlineSegment::Line([10.0, 10.0]), OutlineSegment::Line([0.0, 10.0])]),
+        }]),
+    }]);
+    sil_only.playback.instances = Box::from([ResultInstance { outline: 0, glyph: None, cluster: None, transform: TextPlace::default() }]);
+    sil_only.playback.silhouette = Box::from([CoverageRef::Instance(0)]);
+    let sil_obj = TextObject::default().with_text(&story, &TextFrame::point(), &sil_only, &[], TextPlace::default()).unwrap().0;
+    let sil_layer = s.new_vector_layer(sil_obj, "Silhouette".into()).unwrap();
+
+    assert!(unset_texts(&s).is_empty(), "neither finished blank counts as waiting");
+    assert!(s.take_text_layout().is_none(), "opening does not schedule layout for finished blanks");
+
+    let item = saved_texts(&s).into_iter().find(|t| t.0 == stamped_layer).unwrap().1;
+    s.edit_text(stamped_layer, item, None).unwrap();
+    text(&mut s, TextAction::Write { write: TextWrite::text("!") });
+    text(&mut s, TextAction::Done);
+    lay_out(&mut s);
+
+    let after = saved_texts(&s);
+    let edited = after.iter().find(|t| t.0 == stamped_layer).unwrap();
+    let untouched = after.iter().find(|t| t.0 == sil_layer).unwrap();
+    assert_eq!(edited.3.mode(), ResultMode::Native);
+    assert!(!edited.3.playback.ink.is_empty());
+    assert_eq!(untouched.3.mode(), ResultMode::SourcePixels);
+    assert!(untouched.3.playback.ink.is_empty() && untouched.3.playback.silhouette.len() == 1);
+}
