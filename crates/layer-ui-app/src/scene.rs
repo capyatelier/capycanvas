@@ -961,8 +961,8 @@ impl CapyComponent {
                         let layout = ctx.layout_arc();
                         let part = down_hit.or(hit_target).and_then(|h| layout.parts.panel_for_mount(mount, h));
                         let on_grip = matches!(part, Some(PanelPart::Local { key }) if key == crate::panels::tool_settings::BAR_EDITOR_SHEET_GRIP_KEY);
-                        if ctx.state().phone.sheet.is_held() || on_grip {
-                            return crate::phone::handle_sheet_grip_pointer(ctx.state_mut(), &layout, ev, on_grip, false);
+                        if let Some(upd) = crate::phone::handle_sheet_grip_pointer(ctx.state_mut(), &layout, ev, on_grip, false) {
+                            return upd;
                         }
                         if let Some(PanelPart::PhoneSheetFilterAction { context, target, enabled }) = part {
                             let snap = ctx.snapshot_arc();
@@ -994,7 +994,7 @@ impl CapyComponent {
                                 part.is_button().then(|| part.clone())
                             }).flatten())
                         } else { part(down_hit) };
-                        let mut update = if ctx.state().configuration_sliders.is_dragging()
+                        let mut update = if ctx.state().configuration_sliders.is_dragging_by(ev.source)
                             || matches!(p.as_ref(), Some(crate::panels::PanelPart::Slider { id: crate::SliderId::Configuration(_), .. }))
                         {
                             ctx.with_configuration_sliders(mount, |sliders, pc| crate::panels::handle_slider_group_pointer(sliders, ev, p.as_ref(), hit_rect, pc)
@@ -2397,9 +2397,6 @@ fn handle_settings_bar_drag(
 ) -> Option<Update<AppIntent>> {
     let layout = ctx.layout_arc();
     let resolved = layout.resolved.as_ref().filter(|r| r.phone.is_none())?;
-    if ctx.state().settings_bar_motion.drag.as_ref().is_some_and(|d| d.is_held() && !d.accepts(ev.source)) {
-        return Some(Update::consumed().with_capture());
-    }
     let prev_pos = ctx.state().settings_bar_motion.drag.as_ref().map(ctk::DirectDrag::target);
     let request = layout.snapshot.as_deref()
         .map(|snap| ctx.state().settings_bar_motion.request(snap.layout.workspace.layout.settings_bar_position, snap.acked_action_seq));

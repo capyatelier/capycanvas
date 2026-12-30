@@ -15,6 +15,7 @@ pub(crate) fn position_action(target: &GradientDestination, index: usize, operat
 }
 
 struct StopDrag {
+    source: ctk::PointerSource,
     target: GradientDestination,
     contact: GradientStopContact,
     origin: [f32; 2],
@@ -75,12 +76,14 @@ impl GradientEditor {
         match event.phase {
             PointerPhase::Down => {
                 let Some(PanelPart::GradientBar { target, positions, can_add, node, tap_color, .. }) = part else { return None; };
+                if self.drag.as_ref().is_some_and(|d| event.yields_to(d.source)) { return Some(Update::consumed()); }
                 let Some(contact) = GradientTrack::new(rect.width).begin(positions.iter().copied(), event.pos[0] - rect.x, *can_add) else { return Some(Update::consumed()); };
                 let (control_contact, intent) = super::begin_panel_contact(ctx, super::STREAM_GRADIENT, target.edit_action(contact.initial_edit(), Some(ContactPhase::Down)));
                 let tap_color = tap_color.as_ref()
                     .filter(|_| contact.existing_stop().is_some())
                     .map(|base| color_target(target, contact.index, base));
                 self.drag = Some(StopDrag {
+                    source: event.source,
                     target: target.clone(),
                     contact,
                     origin: event.pos,
@@ -92,7 +95,7 @@ impl GradientEditor {
                 update.merge(Update::intent(intent).with_capture().with_focus(*node));
                 Some(update)
             }
-            PointerPhase::Move => self.drag.as_mut().map(|d| {
+            PointerPhase::Move => self.drag.as_mut().filter(|d| d.source == event.source).map(|d| {
                 if !d.dragged && event.moved_past(d.origin) {
                     d.dragged = true;
                 }
@@ -102,7 +105,7 @@ impl GradientEditor {
                     Update::consumed()
                 }
             }),
-            PointerPhase::Up => self.drag.take().map(|mut d| {
+            PointerPhase::Up => self.drag.take_if(|d| d.source == event.source).map(|mut d| {
                 if !d.dragged && let Some(color_target) = d.tap_color.take() {
                     let mut update = Update::intent(d.contact_msg(ContactPhase::Up, d.origin[0])).with_release();
                     update.push_intent(UiAction::GradientColorMenu { target: color_target }.into());
@@ -111,7 +114,7 @@ impl GradientEditor {
                     Update::intent(d.contact_msg(ContactPhase::Up, event.pos[0])).with_release()
                 }
             }),
-            PointerPhase::Cancel | PointerPhase::Leave => self.drag.is_some().then(|| self.cancel()),
+            PointerPhase::Cancel | PointerPhase::Leave => self.drag.as_ref().is_some_and(|d| d.source == event.source).then(|| self.cancel()),
         }
     }
 

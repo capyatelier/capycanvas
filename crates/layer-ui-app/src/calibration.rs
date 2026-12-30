@@ -316,9 +316,9 @@ pub(crate) fn pointer(ctx: &mut CapyEventCtx<'_>, hit: Option<LocalHit>, ev: &Po
     });
     if ctx.layout().resolved.as_ref().is_some_and(|r| r.phone.is_some()) {
         let on_grip = pressed.is_some_and(|(part, _)| part.item == item(CalibrationItem::Grip));
-        if ctx.state().phone.sheet.is_held() || on_grip {
-            let layout = ctx.layout_arc();
-            return crate::phone::handle_sheet_grip_pointer(ctx.state_mut(), &layout, ev, on_grip, false);
+        let layout = ctx.layout_arc();
+        if let Some(upd) = crate::phone::handle_sheet_grip_pointer(ctx.state_mut(), &layout, ev, on_grip, false) {
+            return upd;
         }
     }
     let viewport = ctx.layout().viewport;

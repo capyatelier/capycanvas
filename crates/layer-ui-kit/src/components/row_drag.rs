@@ -62,6 +62,7 @@ impl<K: Copy + Eq + Hash, T: Clone> RowDrag<K, T> {
     pub fn point(&self) -> [f32; 2] { self.point }
     pub fn is_pulled(&self) -> bool { self.pulled }
     pub fn is_carried(&self) -> bool { self.carried.ghost().is_some() }
+    pub fn contact(&self) -> ctk::PointerSource { self.contact }
     pub fn holds(&self, event: &PointerEvent) -> bool { self.contact == event.source }
     pub fn set_list(&mut self, list: Rect) { self.grab.list = list; }
     pub fn is_inside(&self, event: &PointerEvent) -> bool { self.grab.list.contains(event.pos) }

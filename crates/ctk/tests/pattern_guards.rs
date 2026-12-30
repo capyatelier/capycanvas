@@ -42,7 +42,7 @@ const PHASE_AND_DEVICE_ALLOW: [(&str, usize, &str); 24] = [
     ("layer-ui-app/src/bubbles.rs", 1, "audit 2-3: per-phase and per-device branches move onto ctk claims and gesture tokens"),
     ("layer-ui-app/src/calibration.rs", 2, "audit 2-3: per-phase and per-device branches move onto ctk claims and gesture tokens"),
     ("layer-ui-app/src/dialogs.rs", 4, "audit 2-3: per-phase and per-device branches move onto ctk claims and gesture tokens"),
-    ("layer-ui-app/src/header.rs", 11, "audit 2-3: per-phase and per-device branches move onto ctk claims and gesture tokens"),
+    ("layer-ui-app/src/header.rs", 9, "audit 2-3: per-phase and per-device branches move onto ctk claims and gesture tokens"),
     ("layer-ui-app/src/host.rs", 1, "audit 2-3: per-phase and per-device branches move onto ctk claims and gesture tokens"),
     ("layer-ui-app/src/overlays.rs", 3, "audit 2-3: per-phase and per-device branches move onto ctk claims and gesture tokens"),
     ("layer-ui-app/src/panels/color.rs", 5, "audit 2-3: per-phase and per-device branches move onto ctk claims and gesture tokens"),

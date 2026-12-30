@@ -105,7 +105,7 @@ pub(crate) fn row_control_is_live(part: &PanelPart, snapshot: &UiSnapshot) -> bo
 
 fn swipe_action_key(document: u64, id: u64, action: &str) -> u64 { hash_key((1u8, document, id, action)) }
 
-struct EyeSweep { document: u64, first: u64, value: bool, swept: bool, visited: BTreeSet<u64> }
+struct EyeSweep { contact: ctk::PointerSource, document: u64, first: u64, value: bool, swept: bool, visited: BTreeSet<u64> }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum RowMotion { Tap, Swipe, Reorder }
@@ -161,7 +161,7 @@ impl InlineRename {
     fn node(&self) -> NodeId { self.node }
     fn is_active(&self) -> bool { self.active.is_some() }
     fn is_pending(&self) -> bool { self.pending.is_pending() }
-    fn is_selecting(&self) -> bool { self.field.is_selecting() }
+    fn is_selected_by(&self, source: ctk::PointerSource) -> bool { self.field.contact() == Some(source) }
     fn revision(&self) -> u64 { self.field.revision() }
     fn editor(&self) -> Option<(u64, &TextField)> {
         Some((self.active?, &self.field)).filter(|(_, field)| field.is_open())
@@ -400,7 +400,7 @@ impl LayersPanel {
 
     fn handle_pointer(&mut self, event: &PointerEvent, part: Option<&PanelPart>, hit_r: Rect, ctx: &mut PanelEventCtx<'_>) -> Update<AppIntent> {
         self.rename.set_scale(ctx.scale);
-        if self.rename.is_selecting() { return self.rename.pointer(event, false); }
+        if self.rename.is_selected_by(event.source) { return self.rename.pointer(event, false); }
         let document = ctx.snapshot.map_or(0, |s| s.document.document_file.epoch);
         if self.row_drag.as_ref().is_some_and(|drag| drag.document != document
             || drag.workspace.as_deref() != ctx.snapshot.and_then(|s| s.layout.workspace_id.as_deref()))
@@ -425,7 +425,8 @@ impl LayersPanel {
                             return Update::intent(layer_doc_msg(document, LayerAction::Solo { id: *id }));
                         }
                         if *id != 0 && ctk::allows_hover(event.source) {
-                            self.eye_sweep = Some(EyeSweep { document, first: *id, value: *value, swept: false, visited: BTreeSet::from([*id]) });
+                            if event.yields_to(self.eye_sweep.as_ref().map(|s| s.contact)) { return Update::consumed(); }
+                            self.eye_sweep = Some(EyeSweep { contact: event.source, document, first: *id, value: *value, swept: false, visited: BTreeSet::from([*id]) });
                             return Update::consumed().with_capture();
                         }
                     }
@@ -441,6 +442,7 @@ impl LayersPanel {
                     self.rename.pointer(event, true)
                 },
                 Some(part @ (PanelPart::LayerRow { .. } | PanelPart::LayerSwipeAction { .. })) => {
+                    if event.yields_to(self.row_drag.as_ref().and_then(|d| d.drag.contact())) { return Update::consumed(); }
                     let (id, geometry, swipe, right_swipe, tap_action) = match part {
                         PanelPart::LayerRow { id, geometry, swipe, right_swipe, .. } =>
                             (*id, Some(geometry.at_hit(hit_r)), *swipe, right_swipe.clone(), None),
@@ -490,7 +492,7 @@ impl LayersPanel {
                 _ => Update::ignored(),
             },
             PointerPhase::Move => {
-                if let Some(sweep) = self.eye_sweep.as_mut() {
+                if let Some(sweep) = self.eye_sweep.as_mut().filter(|s| s.contact == event.source) {
                     let mut resp = Update::consumed();
                     if let Some(id) = eye_target_at(ctx, sweep.document, event.pos) && sweep.visited.insert(id) {
                         if !sweep.swept {
@@ -501,7 +503,7 @@ impl LayersPanel {
                     }
                     return resp;
                 }
-                let Some(drag) = self.row_drag.as_mut() else { return Update::ignored(); };
+                let Some(drag) = self.row_drag.as_mut().filter(|d| d.drag.accepts(event.source)) else { return Update::ignored(); };
                 let mut resp = Update::consumed();
                 let origin = drag.drag.origin();
                 let dx = event.pos[0] - origin[0];
@@ -552,7 +554,7 @@ impl LayersPanel {
                 resp
             }
             PointerPhase::Up => {
-                if let Some(sweep) = self.eye_sweep.take() {
+                if let Some(sweep) = self.eye_sweep.take_if(|s| s.contact == event.source) {
                     let mut resp = Update::consumed().with_release();
                     if sweep.swept {
                         resp.push_intent(layer_doc_msg(sweep.document, LayerAction::VisibilitySweep { phase: layer_ui::ContactPhase::Up, id: None, value: sweep.value }));
@@ -561,7 +563,7 @@ impl LayersPanel {
                     }
                     return resp;
                 }
-                let Some(drag) = self.row_drag.take() else { return Update::ignored(); };
+                let Some(drag) = self.row_drag.take_if(|d| d.drag.accepts(event.source)) else { return Update::ignored(); };
                 let mut resp = Update::consumed().with_release();
                 let key = (drag.document, drag.id);
                 if drag.motion != RowMotion::Swipe && self.swipe.open_key() == Some(&key) {
@@ -619,7 +621,10 @@ impl LayersPanel {
                 if drag.motion != RowMotion::Tap { self.bump(); resp.rebuild = true; }
                 resp
             }
-            PointerPhase::Cancel | PointerPhase::Leave => self.cancel_interaction(),
+            PointerPhase::Cancel | PointerPhase::Leave => {
+                let (sweep, row) = (self.eye_sweep.take_if(|s| s.contact == event.source), self.row_drag.take_if(|d| d.drag.accepts(event.source)));
+                self.cancel_drags(sweep, row)
+            }
         }
     }
 
@@ -632,12 +637,17 @@ impl LayersPanel {
     fn cancel_interaction(&mut self) -> Update<AppIntent> {
         let mut resp = cancel_slider_group(&mut self.sliders, false);
         resp.merge(self.scroll.cancel_drag());
-        if let Some(sweep) = self.eye_sweep.take() {
-            let mut upd = Update::consumed().with_release();
-            if sweep.swept { upd.push_intent(layer_doc_msg(sweep.document, LayerAction::VisibilitySweep { phase: layer_ui::ContactPhase::Cancel, id: None, value: sweep.value })); }
-            resp.merge(upd);
+        let (sweep, row) = (self.eye_sweep.take(), self.row_drag.take());
+        resp.merge(self.cancel_drags(sweep, row));
+        resp
+    }
+    fn cancel_drags(&mut self, sweep: Option<EyeSweep>, row: Option<LayerRowDrag>) -> Update<AppIntent> {
+        let mut resp = Update::ignored();
+        if let Some(sweep) = sweep {
+            resp.merge(Update::consumed().with_release());
+            if sweep.swept { resp.push_intent(layer_doc_msg(sweep.document, LayerAction::VisibilitySweep { phase: layer_ui::ContactPhase::Cancel, id: None, value: sweep.value })); }
         }
-        if let Some(drag) = self.row_drag.take() {
+        if let Some(drag) = row {
             if self.swipe.open_key() == Some(&(drag.document, drag.id)) { self.swipe.close(); }
             self.bump();
             resp.merge(Update::consumed().with_release().with_rebuild());

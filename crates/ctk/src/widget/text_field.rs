@@ -63,7 +63,7 @@ impl TextField {
     pub fn is_open(&self) -> bool { self.editor.is_some() }
     pub fn is_composing(&self) -> bool { self.editor.as_ref().is_some_and(|e| e.is_composing()) }
     pub fn is_selecting(&self) -> bool { self.selecting.is_some() || self.clearing.is_some() }
-    pub(crate) fn contact(&self) -> Option<PointerSource> { self.clearing.or(self.selecting) }
+    pub fn contact(&self) -> Option<PointerSource> { self.clearing.or(self.selecting) }
     pub fn keyboard_request(&self) -> Option<u64> { self.is_open().then_some(self.keyboard_request) }
     pub fn revision(&self) -> u64 { self.revision }
     pub fn node(&self) -> Option<NodeId> { self.node.get() }

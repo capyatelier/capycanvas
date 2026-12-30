@@ -148,10 +148,10 @@ pub fn measure_column_drawers_action(snapshot: &UiSnapshot, viewport: [f32; 2]) 
     UiAction::MeasureColumnDrawers { measurements }
 }
 #[derive(Clone, Copy, Debug)]
-pub(crate) struct DrawerSwipe { swipe: ctk::DirectSwipe<(DrawerId, Panel)>, travel: f32 }
+pub(crate) struct DrawerSwipe { swipe: ctk::DirectSwipe<(DrawerId, Panel)>, contact: ctk::PointerSource, travel: f32 }
 impl DrawerSwipe {
-    pub(crate) fn press(id: DrawerId, panel: Panel, origin: f32, inward: f32, device_ns: u64, now_ns: u64) -> Self {
-        Self { swipe: ctk::DirectSwipe::press((id, panel), origin, inward, 0.0, device_ns, now_ns), travel: f32::MAX }
+    pub(crate) fn press(id: DrawerId, panel: Panel, contact: ctk::PointerSource, origin: f32, inward: f32, device_ns: u64, now_ns: u64) -> Self {
+        Self { swipe: ctk::DirectSwipe::press((id, panel), origin, inward, 0.0, device_ns, now_ns), contact, travel: f32::MAX }
     }
     pub(crate) fn id(&self) -> DrawerId { self.swipe.payload.0 }
     pub(crate) fn panel(&self) -> Panel { self.swipe.payload.1 }
@@ -162,6 +162,8 @@ impl DrawerSwipe {
     pub(crate) fn drag(&mut self, x: f32, device_ns: u64, now_ns: u64, reduced: bool) { let s = self.spec(); self.swipe.drag(&s, x, device_ns, now_ns, reduced); }
     pub(crate) fn release(&mut self, x: Option<f32>, device_ns: u64, now_ns: u64, reduced: bool) -> bool { let s = self.spec(); self.swipe.release(&s, x, device_ns, now_ns, reduced).unwrap_or(0.0) > 0.0 }
     pub(crate) fn held(&self) -> bool { self.swipe.is_held() }
+    pub(crate) fn contact(&self) -> ctk::PointerSource { self.contact }
+    pub(crate) fn is_owned_by(&self, source: ctk::PointerSource) -> bool { self.held() && self.contact == source }
     pub(crate) fn placed(&self) -> bool { self.travel < f32::MAX }
     pub(crate) fn settling(&self, now_ns: u64) -> bool { self.swipe.settling(now_ns) }
     fn progress(&self, now_ns: u64) -> f32 { (self.swipe.position(now_ns) / self.travel.max(1.0)).clamp(0.0, 1.0) }

@@ -102,7 +102,7 @@ impl ZoomPopoverState {
         let resolve = |numeric: &NumericControl, current: f32, fill: f32| numeric.resolve_position(f64::from(current), fill) as f32;
         let message = |field: &CameraField, _: PointerPhase, value: f32| AppIntent::from(field.action(value));
         let down = ev.phase == PointerPhase::Down;
-        if !down && self.sliders.is_dragging() { return self.sliders.handle_pointer(ev, None, seq, resolve, message); }
+        if !down && self.sliders.is_dragging_by(ev.source) { return self.sliders.handle_pointer(ev, None, seq, resolve, message); }
         match part? {
             WorkspacePart::ZoomField(field) if down => {
                 let numeric = field.numeric(snap);

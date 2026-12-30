@@ -1808,7 +1808,8 @@ impl<C: Component> Components<C> {
         event: PointerEvent, hit: Option<ComponentHit<C>>, tap_dismiss: Vec<ctk_scene::SurfaceId>,
     ) -> (Update<C::Msg>, CaptureTransition) where C::Target: Clone + PartialEq {
         let lane = ContactLane::of(event.source);
-        let event = event.with_policy(self.gesture_policy).with_double_click(self.double_click).with_display_density(self.display_density);
+        let event = event.with_policy(self.gesture_policy).with_double_click(self.double_click).with_display_density(self.display_density)
+            .with_presses(self.dispatcher.presses());
         let is_down = event.phase == PointerPhase::Down;
         let is_secondary = event.source.is_secondary();
         let prev_focused = self.focus.focused();
@@ -2484,6 +2485,7 @@ impl<Id: Eq + Hash, Meta> SliderGroup<Id, Meta> {
     pub fn revision(&self) -> u64 { self.controller.revision() }
     pub fn has_active(&self) -> bool { self.controller.has_active() }
     pub fn is_dragging(&self) -> bool { self.controller.is_dragging() }
+    pub fn is_dragging_by(&self, source: PointerSource) -> bool { self.controller.is_dragging_by(source) }
     pub fn optimistic_value(&self, id: &Id) -> Option<f32> { self.controller.optimistic_value(id) }
 
     pub fn set_optimistic_value(&mut self, id: Id, value: f32, release_seq: Option<u64>) {

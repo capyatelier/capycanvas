@@ -342,8 +342,8 @@ fn trigger_button(ctx: &mut CapyEventCtx<'_>, button: ReadingPopoverButton) -> U
 
 pub(crate) fn pointer(ctx: &mut CapyEventCtx<'_>, hit: Option<LocalHit>, ev: &PointerEvent) -> Update<AppIntent> {
     let part = hit.map_or(0, |h| h.part_key);
-    if part == PART_INPUT || ctx.state().reading.field.is_selecting() {
-        let upd = ctx.state_mut().reading.field.pointer(ev, part == PART_INPUT);
+    let upd = ctx.state_mut().reading.field.pointer(ev, part == PART_INPUT);
+    if upd.consumed {
         let out = translate_field_update(upd);
         ctx.state_mut().reading.note_paste_request(&out);
         return out;

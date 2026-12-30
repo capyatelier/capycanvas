@@ -46,8 +46,8 @@ impl PanelContentContext<'_> {
 }
 
 pub struct ColorPanel {
-    drag: Option<(ColorContactScope, Option<ColorStageContact>)>,
-    pressed_slot: Option<(ColorSlot, layer_ui::ColorEditContext)>,
+    drag: Option<(ctk::PointerSource, ColorContactScope, Option<ColorStageContact>)>,
+    pressed_slot: Option<(ctk::PointerSource, ColorSlot, layer_ui::ColorEditContext)>,
     pending_release_seq: Option<u64>,
 }
 
@@ -88,15 +88,9 @@ impl ColorPanel {
         Update::intent(menu.open(anchor, Some((ctx.panel_mount, Some(node))))).with_focus(node)
     }
 
-    fn start_drag(&mut self, scope: ColorContactScope, drag: Option<ColorStageContact>, action: ColorAction) -> Update<AppIntent> {
-        (self.drag, self.pending_release_seq) = (Some((scope, drag)), None);
+    fn start_drag(&mut self, source: ctk::PointerSource, scope: ColorContactScope, drag: Option<ColorStageContact>, action: ColorAction) -> Update<AppIntent> {
+        (self.drag, self.pending_release_seq) = (Some((source, scope, drag)), None);
         Update::intent(color_contact(scope, ContactPhase::Down, Some(action))).with_capture()
-    }
-    fn cancel_interaction(&mut self) -> Update<AppIntent> {
-        self.pressed_slot = None;
-        self.pending_release_seq = None;
-        let Some((scope, _)) = self.drag.take() else { return Update::ignored() };
-        Update::intent(color_contact(scope, ContactPhase::Cancel, None)).with_release()
     }
 }
 
@@ -149,7 +143,7 @@ impl PanelModule for ColorPanel {
             });
         }
 
-        let hold = snapshot.color_hold.as_ref().filter(|(scope, _)| self.drag.is_some_and(|(held, _)| held == *scope)).map(|(_, hold)| hold);
+        let hold = snapshot.color_hold.as_ref().filter(|(scope, _)| self.drag.is_some_and(|(_, held, _)| held == *scope)).map(|(_, hold)| hold);
         let hold = ColorWheelHold { key: ctk::hash_key(("color-panel-wheel", ctx.panel_mount)), hold };
         let caption = stage.paint_picker(&mut ctx.paint, ctx.theme, colors, headroom, rendition, ev, hdr_range, hold);
         ctx.record(ElementKind::CustomDrawing, wheel_r, None);
@@ -213,6 +207,7 @@ impl PanelModule for ColorPanel {
             PanelEvent::Pointer { event, part, hit_rect, ctx } => match event.phase {
                 PointerPhase::Down => {
                     if let Some(slot) = part.and_then(Self::editable_slot) && let Some(snap) = ctx.snapshot {
+                        if self.pressed_slot.is_some_and(|(src, ..)| event.yields_to(src)) { return Update::consumed(); }
                         let Some(context) = snap.color_menu_context.map(|live| live.edit) else { return Update::ignored(); };
                         if event.is_double_click() {
                             let live = ctx.live_snapshot.and_then(|s| s.color_menu_context).map(|receipt| receipt.edit);
@@ -222,12 +217,13 @@ impl PanelModule for ColorPanel {
                                 Update::consumed().veto_tap()
                             };
                         }
-                        self.pressed_slot = Some((slot, context));
+                        self.pressed_slot = Some((event.source, slot, context));
                         return Update::consumed().with_capture().with_long_press();
                     }
                     let Some(PanelPart::ColorWheelStage { stage_size, wheel, shape, hdr_range, hdr_sensitive, context: Some(context) }) = part else {
                         return Update::ignored();
                     };
+                    if self.drag.is_some_and(|(src, ..)| event.yields_to(src)) { return Update::consumed(); }
                     let Some(live) = ctx.live_snapshot.and_then(|s| s.color_menu_context).map(|receipt| receipt.edit) else { return Update::ignored(); };
                     let context = *context;
                     let Some(drag) = ColorStageContact::hit([hit_rect.x, hit_rect.y], *stage_size, wheel.to_array(),
@@ -241,19 +237,21 @@ impl PanelModule for ColorPanel {
                         return Update::intent(color_contact(scope, ContactPhase::Down, Some(ColorAction::HdrIntensity { stops: 0.0 })))
                             .with_intent(color_contact(scope, ContactPhase::Up, None));
                     }
-                    drag.action(event.pos).map_or_else(Update::consumed, |action| self.start_drag(scope, Some(drag), action))
+                    drag.action(event.pos).map_or_else(Update::consumed, |action| self.start_drag(event.source, scope, Some(drag), action))
                 }
                 PointerPhase::Move => {
-                    if self.pressed_slot.is_some() { return Update::consumed(); }
-                    match self.drag {
-                        Some((scope, Some(drag))) => drag.action(event.pos).map_or_else(Update::consumed, |action|
+                    if self.pressed_slot.is_some_and(|(src, ..)| src == event.source) { return Update::consumed(); }
+                    match self.drag.filter(|(src, ..)| *src == event.source) {
+                        Some((_, scope, Some(drag))) => drag.action(event.pos).map_or_else(Update::consumed, |action|
                             Update::intent(color_contact(scope, ContactPhase::Move, Some(action)))),
-                        Some((_, None)) => Update::consumed(),
+                        Some((_, _, None)) => Update::consumed(),
                         None => Update::ignored(),
                     }
                 }
                 PointerPhase::Up => {
-                    if let Some((slot, expected)) = self.pressed_slot.take() {
+                    if self.pressed_slot.is_some_and(|(src, ..)| src == event.source)
+                        && let Some((_, slot, expected)) = self.pressed_slot.take()
+                    {
                         let live = ctx.live_snapshot.and_then(|s| s.color_menu_context).map(|receipt| receipt.edit);
                         let valid = live == Some(expected) && part.and_then(Self::editable_slot) == Some(slot);
                         if valid && event.is_double_click() {
@@ -261,8 +259,11 @@ impl PanelModule for ColorPanel {
                         }
                         return if valid { Update::ignored() } else { Update::consumed().with_release().veto_tap() };
                     }
-                    let Some((scope, drag)) = self.drag.take() else {
+                    if !self.drag.is_some_and(|(src, ..)| src == event.source) {
                         return if matches!(part, Some(PanelPart::ColorWheelStage { .. })) { Update::ignored().veto_tap() } else { Update::ignored() };
+                    }
+                    let Some((_, scope, drag)) = self.drag.take() else {
+                        return Update::ignored();
                     };
                     self.pending_release_seq = Some(ctx.alloc_action_seq());
                     if event.is_double_click() && drag.is_some_and(|d| d.kind() == ColorContactKind::Intensity) {
@@ -272,11 +273,24 @@ impl PanelModule for ColorPanel {
                     }
                     Update::intent(color_contact(scope, ContactPhase::Up, None)).with_release()
                 }
-                PointerPhase::Cancel | PointerPhase::Leave => self.cancel_interaction(),
+                PointerPhase::Cancel | PointerPhase::Leave => {
+                    let mut out = Update::ignored();
+                    if self.pressed_slot.is_some_and(|(src, ..)| src == event.source) {
+                        self.pressed_slot = None;
+                        out.merge(Update::consumed().with_release());
+                    }
+                    if self.drag.is_some_and(|(src, ..)| src == event.source) {
+                        self.pending_release_seq = None;
+                        if let Some((_, scope, _)) = self.drag.take() {
+                            out.merge(Update::intent(color_contact(scope, ContactPhase::Cancel, None)).with_release());
+                        }
+                    }
+                    out
+                }
             },
             PanelEvent::SecondaryClick { event, part, hit_rect, ctx } => self.context_menu(part, hit_rect, Some(event.pos), ctx),
             PanelEvent::LongPress { event, part, hit_rect, ctx } => {
-                if let Some((_, expected)) = self.pressed_slot
+                if let Some((_, _, expected)) = self.pressed_slot
                     && !ctx.live_snapshot.and_then(|s| s.color_menu_context).is_some_and(|live| live.edit == expected)
                 {
                     return Update::ignored();

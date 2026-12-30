@@ -4621,3 +4621,661 @@ fn every_tool_list_row_selects_its_tool_from_tile_drawers_and_the_tool_set_panel
         }
     }
 }
+
+fn dispatch_and_apply(h: &mut ReproHarness, ev: PointerEvent) -> Vec<UiAction> {
+    let out = h.host.dispatch_pointer(ev);
+    let actions: Vec<UiAction> = out.into_ui_actions().collect();
+    for action in &actions {
+        h.session.dispatch_user_action(action.clone()).unwrap_or_else(|e| panic!("dispatch {action:?}: {e:?}"));
+    }
+    actions
+}
+
+fn routing_mouse(h: &mut ReproHarness, phase: PointerPhase, pos: [f32; 2]) -> Vec<UiAction> {
+    h.now += 10 * MS;
+    let ev = PointerEvent::mouse(ctk::MouseButton::Primary, phase, pos, h.viewport, h.now).with_device_ns(h.now);
+    dispatch_and_apply(h, ev)
+}
+
+fn routing_touch(h: &mut ReproHarness, id: u64, phase: PointerPhase, pos: [f32; 2]) -> Vec<UiAction> {
+    h.now += 10 * MS;
+    let ev = PointerEvent::from_source(PointerSource::Touch { id }, phase, pos, h.viewport, h.now).with_device_ns(h.now);
+    dispatch_and_apply(h, ev)
+}
+
+fn sync_repro_host(h: &mut ReproHarness) {
+    let ack = h.host.next_action_seq();
+    h.publish_ack(ack);
+    h.settle();
+}
+
+fn release_both(h: &mut ReproHarness, mouse_first: bool, mouse_at: [f32; 2], touch_at: [f32; 2]) {
+    if mouse_first { routing_mouse(h, PointerPhase::Up, mouse_at); }
+    routing_touch(h, 1, PointerPhase::Up, touch_at);
+    if !mouse_first { routing_mouse(h, PointerPhase::Up, mouse_at); }
+    sync_repro_host(h);
+    assert!(!h.host.has_pointer_capture() && !h.host.has_active_drag(), "mouse_first={mouse_first}: a released control is still held");
+}
+
+fn escape(h: &mut ReproHarness) {
+    let key = ctk::KeyPress { keysym: ctk::text_edit::KEYSYM_ESCAPE, utf8: String::new(), modifiers: ctk::KeyModifiers::default() };
+    h.now += 10 * MS;
+    for action in h.host.key_event(&key, h.now).into_ui_actions() { h.session.dispatch_user_action(action).unwrap(); }
+    h.publish();
+    h.settle();
+}
+
+fn header_points(h: &ReproHarness, find: impl Fn(&crate::header::HeaderPart) -> bool) -> Vec<[f32; 2]> {
+    let layout = h.host.latest_layout();
+    layout.hits.iter().filter(|(_, hit)| layout.parts.header(**hit).is_some_and(|part| find(&part))).map(|(r, _)| ReproHarness::center(*r)).collect()
+}
+
+fn finger_drag(h: &mut ReproHarness, from: [f32; 2], to: [f32; 2]) {
+    routing_touch(h, 2, PointerPhase::Down, from);
+    routing_touch(h, 2, PointerPhase::Move, to);
+    routing_touch(h, 2, PointerPhase::Up, to);
+    sync_repro_host(h);
+    assert!(!h.host.has_pointer_capture() && !h.host.has_active_drag(), "a later drag is still held");
+}
+
+fn panel_rect(h: &ReproHarness, find: impl Fn(layer_ui::Panel, &PanelPart, ctk_scene::Rect) -> Option<ctk_scene::Rect>) -> Option<ctk_scene::Rect> {
+    let layout = h.host.latest_layout();
+    layout.hits.iter().find_map(|(r, hit)| layout.parts.with_panel(*hit, |panel, part| find(panel, part, *r)).flatten())
+}
+
+fn form_rect(h: &ReproHarness, item: crate::dialogs::DialogItem, target: layer_ui_kit::components::form::FormTarget) -> Option<ctk_scene::Rect> {
+    let layout = h.host.latest_layout();
+    layout.hits.iter().find_map(|(r, hit)| layout.parts.form_part(*hit).is_some_and(|form| form.item == item && form.target == target).then_some(*r))
+}
+
+fn toolbar_tile_point(h: &ReproHarness) -> [f32; 2] {
+    ReproHarness::center(panel_rect(h, |panel, part, r| matches!(part, PanelPart::ToolbarTile { control, .. }
+        if panel == layer_ui::Panel::Toolbar && layer_ui::BubbleSource::tears_without_hold(*control)).then_some(r)).expect("a toolbar tile that tears off"))
+}
+
+#[test]
+fn routing_color_wheel_and_a_toolbar_tile_pull() {
+    for mouse_first in [true, false] {
+        let mut h = ReproHarness::new(Platform::Gtk, [1600.0, 1000.0], WorkspacePreset::Illustrator);
+        if let Some(group) = h.session.state().workspace.layout.panel_group(layer_ui::Panel::Color) {
+            let _ = h.session.dispatch(UiAction::SelectPanelTab { group, panel: layer_ui::Panel::Color });
+        }
+        sync_repro_host(&mut h);
+        let wheel = panel_rect(&h, |_, part, r| match part {
+            PanelPart::ColorWheelStage { wheel, .. } => Some(wheel.translate(r.x, r.y)),
+            _ => None,
+        }).expect("color wheel");
+        let ([cx, cy], reach) = (ReproHarness::center(wheel), wheel.width * 0.15);
+        let ([w0, w1], tile) = ([[cx + reach, cy - reach], [cx - reach, cy + reach]], toolbar_tile_point(&h));
+
+        routing_mouse(&mut h, PointerPhase::Down, w0);
+        routing_mouse(&mut h, PointerPhase::Move, w1);
+        routing_touch(&mut h, 1, PointerPhase::Down, tile);
+        let pulled = [tile[0], tile[1] + 30.0];
+        routing_touch(&mut h, 1, PointerPhase::Move, pulled);
+        release_both(&mut h, mouse_first, w1, pulled);
+
+        let before = h.session.state().brush.color;
+        finger_drag(&mut h, w0, w0);
+        assert_ne!(h.session.state().brush.color, before, "mouse_first={mouse_first}: the wheel no longer takes a finger");
+    }
+}
+
+#[test]
+fn routing_divider_and_a_finger_dragging_a_button_beside_it() {
+    for mouse_first in [true, false] {
+        let mut h = ReproHarness::new(Platform::Gtk, [1440.0, 720.0], WorkspacePreset::Illustrator);
+        let edge = |h: &ReproHarness| h.host.target_rect(crate::TargetQuery::RightColumnEdge).expect("right column edge");
+        let start = edge(&h);
+        let [x, y] = ReproHarness::center(start);
+        routing_mouse(&mut h, PointerPhase::Down, [x, y]);
+        routing_mouse(&mut h, PointerPhase::Move, [x - 40.0, y]);
+        sync_repro_host(&mut h);
+        let held = edge(&h);
+        assert!(held.x < start.x - 20.0, "the mouse drags the divider");
+
+        let layout = h.host.latest_layout();
+        let button = (held.y as usize..held.max_y() as usize).step_by(4).flat_map(|y| (1..20).map(move |dx| [held.max_x() + dx as f32, y as f32]))
+            .find(|at| layout.hits.routed_hit_scrolled(*at, &[]).is_some_and(|(hit, _)| matches!(layout.parts.panel(hit.target),
+                Some((_, PanelPart::Action { .. } | PanelPart::CircleAction { .. } | PanelPart::LocalButton { .. } | PanelPart::LayerBlendButton { .. } | PanelPart::LayerFooterMore { .. })))))
+            .expect("a button beside the divider");
+        let dragged = [button[0] - 30.0, button[1]];
+        routing_touch(&mut h, 1, PointerPhase::Down, button);
+        routing_touch(&mut h, 1, PointerPhase::Move, [button[0] - 15.0, button[1]]);
+        routing_touch(&mut h, 1, PointerPhase::Move, dragged);
+        for _ in 0..6 { h.now += 16 * MS; h.settle(); }
+        assert_eq!(edge(&h).x, held.x, "mouse_first={mouse_first}: a finger moved the divider the mouse holds");
+        release_both(&mut h, mouse_first, [x - 40.0, y], dragged);
+
+        let from = ReproHarness::center(edge(&h));
+        finger_drag(&mut h, from, [from[0] + 30.0, from[1]]);
+        assert!(edge(&h).x > held.x + 10.0, "mouse_first={mouse_first}: the divider no longer takes a finger");
+    }
+}
+
+#[test]
+fn routing_divider_and_a_long_pressed_toolbar_tile() {
+    for mouse_first in [true, false] {
+        let mut h = ReproHarness::new(Platform::Gtk, [1440.0, 720.0], WorkspacePreset::Illustrator);
+        let [x, y] = ReproHarness::center(h.host.target_rect(crate::TargetQuery::RightColumnEdge).expect("right column edge"));
+        let tile = toolbar_tile_point(&h);
+        routing_touch(&mut h, 1, PointerPhase::Down, [x, y]);
+        routing_touch(&mut h, 1, PointerPhase::Move, [x - 40.0, y]);
+        routing_mouse(&mut h, PointerPhase::Down, tile);
+        h.now = h.host.next_timer_ns().expect("a long press timer");
+        let _ = h.host.tick_timers(h.now);
+        let moved = [tile[0] + 30.0, tile[1] + 30.0];
+        let taken = routing_mouse(&mut h, PointerPhase::Move, moved);
+        assert!(taken.is_empty(), "mouse_first={mouse_first}: a long press took over the held divider: {taken:?}");
+        release_both(&mut h, mouse_first, moved, [x - 40.0, y]);
+    }
+}
+
+#[test]
+fn routing_library_row_swipe_and_a_click_on_search() {
+    use crate::{brush_library::LibraryItem, brush_settings::BrushItem, dialogs::DialogItem};
+    use layer_ui_kit::components::form::FormTarget;
+    let item = |item| DialogItem::Brush(BrushItem::Library(item));
+
+    let mut h = ReproHarness::new(Platform::Gtk, [1400.0, 900.0], WorkspacePreset::Painter);
+    h.session.dispatch(UiAction::Invoke { command: CommandId::BrushLibrary }).unwrap();
+    sync_repro_host(&mut h);
+    let rows: Vec<_> = h.snap.brush_settings.as_ref().unwrap().library.as_ref().unwrap().brushes.iter().take(2).map(|row| row.id).collect();
+    let row = |h: &ReproHarness, id| ReproHarness::center(form_rect(h, item(LibraryItem::Brush(id)), FormTarget::Activate).expect("brush row"));
+    let toggle = ReproHarness::center(form_rect(&h, DialogItem::Brush(BrushItem::SearchToggle), FormTarget::Activate).expect("search button"));
+    routing_mouse(&mut h, PointerPhase::Down, toggle);
+    routing_mouse(&mut h, PointerPhase::Up, toggle);
+    sync_repro_host(&mut h);
+    let search = ReproHarness::center(form_rect(&h, item(LibraryItem::Search), FormTarget::Field).expect("search field"));
+
+    let [x, y] = row(&h, rows[0]);
+    routing_touch(&mut h, 1, PointerPhase::Down, [x, y]);
+    routing_touch(&mut h, 1, PointerPhase::Move, [x - 50.0, y]);
+    routing_touch(&mut h, 1, PointerPhase::Move, [x - 90.0, y]);
+    routing_mouse(&mut h, PointerPhase::Down, search);
+    release_both(&mut h, true, search, [x - 90.0, y]);
+    assert!(form_rect(&h, item(LibraryItem::BrushSwipeAction(rows[0], 0)), FormTarget::Activate).is_some(), "the finger's swipe opens its row");
+
+    let [x, y] = row(&h, rows[1]);
+    finger_drag(&mut h, [x, y], [x - 90.0, y]);
+    assert!(form_rect(&h, item(LibraryItem::BrushSwipeAction(rows[1], 0)), FormTarget::Activate).is_some(), "the next row still swipes");
+}
+
+#[test]
+fn routing_a_tool_drag_ends_after_its_picker_closed() {
+    use crate::dialogs::DialogItem;
+    use layer_ui::{CustomizationAction, PhoneAction};
+    use layer_ui_kit::components::form::FormTarget;
+
+    let mut h = ReproHarness::new(Platform::Android, [390.0, 844.0], WorkspacePreset::Illustrator);
+    let pick = |h: &mut ReproHarness| {
+        h.session.dispatch(UiAction::Phone { action: PhoneAction::InsertTools { before: None, adoption_serial: None } }).unwrap();
+        let picker = h.session.tool_picker().unwrap();
+        h.session.dispatch(UiAction::Customize { action: CustomizationAction::PickerSelect { id: picker.id, control: picker.choices[0].control, selected: true } }).unwrap();
+        sync_repro_host(h);
+        let index = h.snap.tool_picker.as_ref().unwrap().phone_preview.as_ref().unwrap().insert_index;
+        let tile = |target| ReproHarness::center(form_rect(h, DialogItem::ToolPreview, target).expect("a preview tile"));
+        (tile(FormTarget::Grip(index)), tile(FormTarget::Option(0)))
+    };
+    let (tool, first) = pick(&mut h);
+    routing_mouse(&mut h, PointerPhase::Down, tool);
+    routing_mouse(&mut h, PointerPhase::Move, first);
+    escape(&mut h);
+    assert!(h.snap.tool_picker.is_none() && h.host.has_pointer_capture(), "the picker closes under a held tool");
+    escape(&mut h);
+    routing_mouse(&mut h, PointerPhase::Up, first);
+
+    let (tool, first) = pick(&mut h);
+    routing_mouse(&mut h, PointerPhase::Down, tool);
+    routing_mouse(&mut h, PointerPhase::Move, first);
+    let dropped = routing_mouse(&mut h, PointerPhase::Up, first);
+    assert!(dropped.iter().any(|a| matches!(a, UiAction::Customize { action: CustomizationAction::PickerInsertBefore { .. } })), "the next picker's tools no longer move: {dropped:?}");
+}
+
+#[test]
+fn routing_a_curve_drag_left_by_a_closed_calibration_does_not_block_the_next() {
+    use crate::{calibration::CalibrationItem, dialogs::DialogItem, header::HeaderPart};
+    use layer_ui_kit::components::form::FormTarget;
+
+    let mut h = ReproHarness::new(Platform::Gtk, [1400.0, 900.0], WorkspacePreset::Painter);
+    let open = |h: &mut ReproHarness| {
+        h.session.dispatch(UiAction::Invoke { command: CommandId::PenPressure }).unwrap();
+        sync_repro_host(h);
+        ReproHarness::center(form_rect(h, DialogItem::Calibration(CalibrationItem::Curve), FormTarget::Surface).expect("pressure curve"))
+    };
+    let [x, y] = open(&mut h);
+    routing_mouse(&mut h, PointerPhase::Down, [x, y]);
+    assert!(!routing_mouse(&mut h, PointerPhase::Move, [x + 10.0, y - 20.0]).is_empty(), "the mouse drags the curve");
+    escape(&mut h);
+    assert!(h.snap.pressure_calibration.is_none(), "Escape closes the calibration");
+    let menu = header_points(&h, |part| matches!(part, HeaderPart::MenuButton(_)))[0];
+    routing_touch(&mut h, 1, PointerPhase::Down, menu);
+    routing_touch(&mut h, 1, PointerPhase::Up, menu);
+    routing_mouse(&mut h, PointerPhase::Up, [x + 10.0, y - 20.0]);
+    h.host.close_menu_popup();
+
+    let [x, y] = open(&mut h);
+    let mut taken = routing_touch(&mut h, 2, PointerPhase::Down, [x, y]);
+    taken.extend(routing_touch(&mut h, 2, PointerPhase::Move, [x + 10.0, y - 20.0]));
+    assert!(!taken.is_empty(), "the next calibration's curve no longer takes a finger");
+}
+
+#[test]
+fn routing_a_title_bar_item_lifts_before_the_last_drop_is_confirmed() {
+    let mut h = ReproHarness::new(Platform::Gtk, [1400.0, 800.0], WorkspacePreset::Illustrator);
+    h.session.dispatch(layer_ui::HeaderAction::Edit { editing: true }.action()).unwrap();
+    sync_repro_host(&mut h);
+    let chips = header_points(&h, |part| matches!(part, crate::header::HeaderPart::EditorChip(_)));
+    let bar = h.host.latest_layout().header_geometry.as_ref().unwrap().zones[1];
+    let bar = [bar.x + bar.width * 0.5, bar.y + bar.height * 0.5];
+    let drag = |h: &mut ReproHarness, id, from: [f32; 2]| {
+        routing_touch(h, id, PointerPhase::Down, from);
+        routing_touch(h, id, PointerPhase::Move, [from[0], from[1] - 30.0]);
+        routing_touch(h, id, PointerPhase::Move, bar);
+        routing_touch(h, id, PointerPhase::Up, bar)
+    };
+    assert!(!drag(&mut h, 1, chips[0]).is_empty(), "the first item drops on the title bar");
+    assert!(!drag(&mut h, 2, chips[1]).is_empty(), "the second item no longer lifts");
+}
+
+#[test]
+fn routing_a_second_press_on_a_held_calibration_grip_moves_nothing() {
+    use crate::{calibration::CalibrationItem, dialogs::DialogItem};
+    use layer_ui_kit::components::form::FormTarget;
+
+    for mouse_first in [true, false] {
+        let mut h = ReproHarness::new(Platform::Android, [390.0, 844.0], WorkspacePreset::Painter);
+        h.session.dispatch(UiAction::Invoke { command: CommandId::PenPressure }).unwrap();
+        sync_repro_host(&mut h);
+        let [x, y] = ReproHarness::center(form_rect(&h, DialogItem::Calibration(CalibrationItem::Grip), FormTarget::Activate).expect("calibration grip"));
+        routing_touch(&mut h, 1, PointerPhase::Down, [x, y]);
+        routing_touch(&mut h, 1, PointerPhase::Move, [x, y - 6.0]);
+        let mut actions = routing_mouse(&mut h, PointerPhase::Down, [x, y]);
+        actions.extend(routing_mouse(&mut h, PointerPhase::Move, [x, y - 30.0]));
+        assert!(actions.is_empty(), "mouse_first={mouse_first}: the held grip took a second press: {actions:?}");
+        release_both(&mut h, mouse_first, [x, y - 30.0], [x, y - 6.0]);
+    }
+}
+
+#[test]
+fn routing_layers_opacity_and_brush_settings_size() {
+    use layer_ui::{CustomizationAction, Panel, PanelControl};
+
+    for release_mouse_first in [true, false] {
+        let vp = [1600.0, 1000.0];
+        let mut h = ReproHarness::new(Platform::Gtk, vp, WorkspacePreset::Illustrator);
+        h.session.dispatch(UiAction::Customize { action: CustomizationAction::ShowAllControls { panel: Panel::Brushes } }).unwrap();
+        if let Some(group) = h.session.state().workspace.layout.panel_group(Panel::Layers) {
+            let _ = h.session.dispatch(UiAction::SelectPanelTab { group, panel: Panel::Layers });
+        }
+        sync_repro_host(&mut h);
+        let layer_r = h.host.latest_layout().hits.iter().find_map(|(r, hit)| {
+            h.host.latest_layout().parts.with_panel(*hit, |panel, part| match part {
+                PanelPart::Slider { id: crate::SliderId::LayerOpacity(_), track_offset, .. }
+                    if panel == Panel::Layers => Some(track_offset.translate(r.x, r.y)),
+                _ => None,
+            }).flatten()
+        }).expect("Layers Opacity slider");
+        let brush_r = h.host.latest_layout().hits.iter().find_map(|(r, hit)| {
+            h.host.latest_layout().parts.with_panel(*hit, |panel, part| match part {
+                PanelPart::Slider { id: crate::SliderId::Configuration(PanelControl::BrushSize), track_offset, .. }
+                    if panel == Panel::Brushes => Some(track_offset.translate(r.x, r.y)),
+                _ => None,
+            }).flatten()
+        }).expect("expanded Brushes Size slider");
+
+        let l0 = [layer_r.x + layer_r.width * 0.80, layer_r.y + layer_r.height * 0.5];
+        let l1 = [layer_r.x + layer_r.width * 0.30, l0[1]];
+        let l2 = [layer_r.x + layer_r.width * 0.60, l0[1]];
+        let b0 = [brush_r.x + brush_r.width * 0.25, brush_r.y + brush_r.height * 0.5];
+        let b1 = [brush_r.x + brush_r.width * 0.75, b0[1]];
+        let initial_opacity = h.session.state().layers.iter().find(|l| l.editing).unwrap().opacity;
+        let initial_size = h.session.state().brush.diameter;
+
+        routing_mouse(&mut h, PointerPhase::Down, l0);
+        routing_mouse(&mut h, PointerPhase::Move, l1);
+        routing_touch(&mut h, 1, PointerPhase::Down, b0);
+        routing_touch(&mut h, 1, PointerPhase::Move, b1);
+        release_both(&mut h, release_mouse_first, l1, b1);
+        let after_opacity = h.session.state().layers.iter().find(|l| l.editing).unwrap().opacity;
+        let after_size = h.session.state().brush.diameter;
+        assert!((after_opacity - initial_opacity).abs() > 0.05, "release_mouse_first={release_mouse_first}: opacity unchanged ({initial_opacity} -> {after_opacity})");
+        assert!((after_size - initial_size).abs() > 1.0, "release_mouse_first={release_mouse_first}: size unchanged ({initial_size} -> {after_size})");
+
+        routing_touch(&mut h, 2, PointerPhase::Down, l2);
+        routing_touch(&mut h, 2, PointerPhase::Move, l0);
+        routing_touch(&mut h, 2, PointerPhase::Up, l0);
+        sync_repro_host(&mut h);
+        assert!(!h.host.has_pointer_capture() && !h.host.has_active_drag(), "release_mouse_first={release_mouse_first}: follow-up left held");
+        let follow_opacity = h.session.state().layers.iter().find(|l| l.editing).unwrap().opacity;
+        assert!((follow_opacity - after_opacity).abs() > 0.05, "release_mouse_first={release_mouse_first}: follow-up finger on opacity failed ({after_opacity} -> {follow_opacity})");
+    }
+}
+
+#[test]
+fn routing_color_wheel_and_brush_settings_size() {
+    use layer_ui::{CustomizationAction, Panel, PanelControl};
+
+    for release_mouse_first in [true, false] {
+        let vp = [1600.0, 1000.0];
+        let mut h = ReproHarness::new(Platform::Gtk, vp, WorkspacePreset::Illustrator);
+        h.session.dispatch(UiAction::Customize { action: CustomizationAction::ShowAllControls { panel: Panel::Brushes } }).unwrap();
+        if let Some(group) = h.session.state().workspace.layout.panel_group(Panel::Color) {
+            let _ = h.session.dispatch(UiAction::SelectPanelTab { group, panel: Panel::Color });
+        }
+        sync_repro_host(&mut h);
+        let (wheel_pos0, wheel_pos1, wheel_pos2) = h.host.latest_layout().hits.iter().find_map(|(r, hit)| {
+            h.host.latest_layout().parts.with_panel(*hit, |panel, part| match part {
+                PanelPart::ColorWheelStage { wheel, .. } if panel == Panel::Color => {
+                    let w = wheel.translate(r.x, r.y);
+                    let cx = w.x + w.width * 0.5;
+                    let cy = w.y + w.height * 0.5;
+                    let inner = w.width.min(w.height) * 0.15;
+                    Some(([cx + inner, cy - inner], [cx - inner, cy + inner], [cx, cy - inner]))
+                }
+                _ => None,
+            }).flatten()
+        }).expect("Color wheel stage");
+        let brush_r = h.host.latest_layout().hits.iter().find_map(|(r, hit)| {
+            h.host.latest_layout().parts.with_panel(*hit, |panel, part| match part {
+                PanelPart::Slider { id: crate::SliderId::Configuration(PanelControl::BrushSize), track_offset, .. }
+                    if panel == Panel::Brushes => Some(track_offset.translate(r.x, r.y)),
+                _ => None,
+            }).flatten()
+        }).expect("expanded Brushes Size slider");
+        let b0 = [brush_r.x + brush_r.width * 0.25, brush_r.y + brush_r.height * 0.5];
+        let b1 = [brush_r.x + brush_r.width * 0.75, b0[1]];
+        let initial_color = h.session.state().brush.color;
+        let initial_size = h.session.state().brush.diameter;
+
+        routing_mouse(&mut h, PointerPhase::Down, wheel_pos0);
+        routing_mouse(&mut h, PointerPhase::Move, wheel_pos1);
+        routing_touch(&mut h, 1, PointerPhase::Down, b0);
+        routing_touch(&mut h, 1, PointerPhase::Move, b1);
+        release_both(&mut h, release_mouse_first, wheel_pos1, b1);
+        let after_color = h.session.state().brush.color;
+        let after_size = h.session.state().brush.diameter;
+        assert_ne!(after_color, initial_color, "release_mouse_first={release_mouse_first}: color unchanged");
+        assert!((after_size - initial_size).abs() > 1.0, "release_mouse_first={release_mouse_first}: size unchanged ({initial_size} -> {after_size})");
+
+        routing_touch(&mut h, 2, PointerPhase::Down, wheel_pos2);
+        routing_touch(&mut h, 2, PointerPhase::Move, wheel_pos0);
+        routing_touch(&mut h, 2, PointerPhase::Up, wheel_pos0);
+        sync_repro_host(&mut h);
+        assert!(!h.host.has_pointer_capture() && !h.host.has_active_drag(), "release_mouse_first={release_mouse_first}: follow-up left held");
+    }
+}
+
+#[test]
+fn routing_fill_tolerance_and_settings_bar_background() {
+    use crate::panels::tool_settings::SETTINGS_BAR_SURFACE_KEY;
+
+    for release_mouse_first in [true, false] {
+        let vp = [1440.0, 960.0];
+        let mut h = ReproHarness::new(Platform::Gtk, vp, WorkspacePreset::Painter);
+        h.session.dispatch(UiAction::Invoke { command: CommandId::Fill }).unwrap();
+        sync_repro_host(&mut h);
+        let tol_r = h.host.latest_layout().hits.iter().find_map(|(r, hit)| {
+            h.host.latest_layout().parts.with_panel(*hit, |_, part| match part {
+                PanelPart::Slider { id: crate::SliderId::ToolSetting("tolerance"), track_offset, .. } => {
+                    Some(track_offset.translate(r.x, r.y))
+                }
+                PanelPart::NumericReadout { id: crate::SliderId::ToolSetting("tolerance"), .. } => Some(*r),
+                _ => None,
+            }).flatten()
+        }).expect("Fill Tolerance control in settings bar");
+        let surface_r = h.host.latest_layout().hits.iter().find_map(|(r, hit)| {
+            h.host.latest_layout().parts.with_panel(*hit, |_, part| {
+                matches!(part, PanelPart::Local { key } if *key == SETTINGS_BAR_SURFACE_KEY).then_some(*r)
+            }).flatten()
+        }).expect("settings bar surface");
+        let bg_pos = (0..surface_r.width as i32).step_by(4).find_map(|dx| {
+            let p = [surface_r.x + dx as f32 + 2.0, surface_r.y + 3.0];
+            let (_, hit, _) = h.host.latest_layout().hits.hit_test(p)?;
+            h.host.latest_layout().parts.with_panel(*hit, |_, part| {
+                matches!(part, PanelPart::Local { key } if *key == SETTINGS_BAR_SURFACE_KEY)
+            }).filter(|&ok| ok).map(|_| p)
+        }).expect("uncovered settings bar background point");
+
+        let t0 = [tol_r.x + tol_r.width * 0.25, tol_r.y + tol_r.height * 0.5];
+        let t1 = [tol_r.x + tol_r.width * 0.80, t0[1]];
+        let t2 = [tol_r.x + tol_r.width * 0.15, t0[1]];
+        let bg_moved = [bg_pos[0] + 30.0, bg_pos[1] + 20.0];
+        let tol_of = |h: &mut ReproHarness| snap_from(&mut h.session, None, 0).tool_setting("tolerance").unwrap().value;
+        let initial_tol = tol_of(&mut h);
+
+        routing_mouse(&mut h, PointerPhase::Down, t0);
+        routing_mouse(&mut h, PointerPhase::Move, t1);
+        routing_touch(&mut h, 1, PointerPhase::Down, bg_pos);
+        routing_touch(&mut h, 1, PointerPhase::Move, bg_moved);
+        release_both(&mut h, release_mouse_first, t1, bg_moved);
+        let after_tol = tol_of(&mut h);
+        assert!((after_tol - initial_tol).abs() > 0.05, "release_mouse_first={release_mouse_first}: tolerance unchanged ({initial_tol} -> {after_tol})");
+
+        routing_touch(&mut h, 2, PointerPhase::Down, t1);
+        routing_touch(&mut h, 2, PointerPhase::Move, t2);
+        routing_touch(&mut h, 2, PointerPhase::Up, t2);
+        sync_repro_host(&mut h);
+        assert!(!h.host.has_pointer_capture() && !h.host.has_active_drag(), "release_mouse_first={release_mouse_first}: follow-up left held");
+        let follow_tol = tol_of(&mut h);
+        assert!((follow_tol - after_tol).abs() > 0.05, "release_mouse_first={release_mouse_first}: follow-up tolerance failed ({after_tol} -> {follow_tol})");
+    }
+}
+
+#[test]
+fn routing_more_tolerance_and_row_grip() {
+    use crate::panels::tool_settings::SETTINGS_BAR_MORE_KEY;
+
+    for release_mouse_first in [true, false] {
+        let vp = [1440.0, 960.0];
+        let mut h = ReproHarness::new(Platform::Gtk, vp, WorkspacePreset::Painter);
+        h.session.dispatch(UiAction::Invoke { command: CommandId::Fill }).unwrap();
+        sync_repro_host(&mut h);
+        let more_r = h.host.latest_layout().hits.iter().find_map(|(r, hit)| {
+            h.host.latest_layout().parts.with_panel(*hit, |_, part| {
+                matches!(part, PanelPart::LocalButton { key } if *key == SETTINGS_BAR_MORE_KEY).then_some(*r)
+            }).flatten()
+        }).expect("settings bar More button");
+        let more_c = ReproHarness::center(more_r);
+        routing_mouse(&mut h, PointerPhase::Down, more_c);
+        routing_mouse(&mut h, PointerPhase::Up, more_c);
+        sync_repro_host(&mut h);
+
+        let popover_slot = |hit: ctk::LocalHit| {
+            h.host.latest_layout().hits.iter_owned().find_map(|(_, owner, h_id)| {
+                (*h_id == hit).then_some(matches!(owner, crate::hit::ComponentKey::Panel(crate::hit::PanelSlot::SettingsBarPopover, _)))
+            }).unwrap_or(false)
+        };
+        let tol_r = h.host.latest_layout().hits.iter().find_map(|(r, hit)| {
+            if !popover_slot(*hit) { return None; }
+            h.host.latest_layout().parts.with_panel(*hit, |_, part| match part {
+                PanelPart::Slider { id: crate::SliderId::ToolSetting("tolerance"), track_offset, .. } => {
+                    Some(track_offset.translate(r.x, r.y))
+                }
+                PanelPart::NumericReadout { id: crate::SliderId::ToolSetting("tolerance"), .. } => Some(*r),
+                _ => None,
+            }).flatten()
+        }).expect("Tolerance control in More popover");
+        let grip_r = h.host.latest_layout().hits.iter().find_map(|(r, hit)| {
+            if !popover_slot(*hit) { return None; }
+            h.host.latest_layout().parts.with_panel(*hit, |_, part| {
+                matches!(part, PanelPart::BarReorderGrip { .. }).then_some(*r)
+            }).flatten()
+        }).expect("row reorder grip in More popover");
+
+        let t0 = [tol_r.x + tol_r.width * 0.25, tol_r.y + tol_r.height * 0.5];
+        let t1 = [tol_r.x + tol_r.width * 0.80, t0[1]];
+        let t2 = [tol_r.x + tol_r.width * 0.15, t0[1]];
+        let g0 = ReproHarness::center(grip_r);
+        let g1 = [g0[0], g0[1] + 24.0];
+        let tol_of = |h: &mut ReproHarness| snap_from(&mut h.session, None, 0).tool_setting("tolerance").unwrap().value;
+        let initial_tol = tol_of(&mut h);
+
+        routing_mouse(&mut h, PointerPhase::Down, t0);
+        routing_mouse(&mut h, PointerPhase::Move, t1);
+        routing_touch(&mut h, 1, PointerPhase::Down, g0);
+        routing_touch(&mut h, 1, PointerPhase::Move, g1);
+        release_both(&mut h, release_mouse_first, t1, g1);
+        let after_tol = tol_of(&mut h);
+        assert!((after_tol - initial_tol).abs() > 0.05, "release_mouse_first={release_mouse_first}: tolerance unchanged ({initial_tol} -> {after_tol})");
+
+        routing_touch(&mut h, 2, PointerPhase::Down, t1);
+        routing_touch(&mut h, 2, PointerPhase::Move, t2);
+        routing_touch(&mut h, 2, PointerPhase::Up, t2);
+        sync_repro_host(&mut h);
+        assert!(!h.host.has_pointer_capture() && !h.host.has_active_drag(), "release_mouse_first={release_mouse_first}: follow-up left held");
+    }
+}
+
+#[test]
+fn routing_phone_pressure_curve_and_sheet_grip() {
+    use crate::brush_settings::BrushItem;
+    use crate::dialogs::DialogItem;
+    use layer_ui::PenInput;
+    use layer_ui_kit::components::form::FormTarget;
+
+    for release_mouse_first in [true, false] {
+        let vp = [390.0, 844.0];
+        let mut h = ReproHarness::new(Platform::Android, vp, WorkspacePreset::Painter);
+        h.apply_user([
+            UiAction::SelectBrush { id: 2 },
+            UiAction::Invoke { command: CommandId::EditBrush },
+            UiAction::BrushSettings { action: BrushSettingsAction::Section { section: layer_ui::BrushSettingsSection::Pen } },
+        ]);
+        if !h.snap.brush_settings.as_ref().is_some_and(|v| v.pen.active.iter().any(|a| a.input == PenInput::Pressure && a.expanded)) {
+            if h.snap.brush_settings.as_ref().is_some_and(|v| v.pen.active.iter().any(|a| a.input == PenInput::Pressure)) {
+                h.session.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::TogglePenInput { input: PenInput::Pressure } }).unwrap();
+            } else {
+                h.session.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::OpenPenInput { input: PenInput::Pressure } }).unwrap();
+            }
+        }
+        h.session.dispatch(UiAction::BrushSettings {
+            action: BrushSettingsAction::SetPenCurve { key: PenInput::Pressure.into(), points: vec![[0.0, 0.0], [0.5, 0.5], [1.0, 1.0]] },
+        }).unwrap();
+        h.publish();
+        h.settle();
+        sync_repro_host(&mut h);
+        let init_grip = h.host.latest_layout().hits.iter().find_map(|(r, hit)| {
+            matches!(
+                h.host.latest_layout().parts.form_part(*hit),
+                Some(form) if form.item == DialogItem::Brush(BrushItem::Grip)
+            ).then_some(*r)
+        }).expect("initial phone Brush Settings sheet grip");
+        let ig = ReproHarness::center(init_grip);
+        routing_touch(&mut h, 99, PointerPhase::Down, ig);
+        routing_touch(&mut h, 99, PointerPhase::Move, [ig[0], 60.0]);
+        routing_touch(&mut h, 99, PointerPhase::Up, [ig[0], 60.0]);
+        h.settle();
+        sync_repro_host(&mut h);
+        let plot_r = h.host.latest_layout().hits.iter().find_map(|(r, hit)| {
+            matches!(
+                h.host.latest_layout().parts.form_part(*hit),
+                Some(form) if form.item == DialogItem::Brush(BrushItem::Curve(PenInput::Pressure)) && form.target == FormTarget::Surface
+            ).then_some(*r)
+        }).expect("phone Brush Settings pressure curve hit");
+        let grip_r = h.host.latest_layout().hits.iter().find_map(|(r, hit)| {
+            matches!(
+                h.host.latest_layout().parts.form_part(*hit),
+                Some(form) if form.item == DialogItem::Brush(BrushItem::Grip)
+            ).then_some(*r)
+        }).expect("phone Brush Settings sheet grip");
+
+        let p0 = ReproHarness::center(plot_r);
+        let p1 = [p0[0], p0[1] - plot_r.height * 0.25];
+        let p2 = [p0[0], p0[1] + plot_r.height * 0.20];
+        let g0 = ReproHarness::center(grip_r);
+        let g1 = [g0[0], g0[1] - 24.0];
+        let mid_y = |h: &ReproHarness| {
+            h.session.state().brush_settings.as_ref().unwrap().pen.active.iter()
+                .find(|i| i.input == PenInput::Pressure).unwrap().curve.points[1][1]
+        };
+
+        let initial_y = mid_y(&h);
+        let d_actions = routing_mouse(&mut h, PointerPhase::Down, p0);
+        let m_actions = routing_mouse(&mut h, PointerPhase::Move, p1);
+        let mid_after_move = mid_y(&h);
+        assert!((mid_after_move - initial_y).abs() > 0.05, "mouse drag must move pressure curve before grip press: plot_r={plot_r:?} grip_r={grip_r:?} d={d_actions:?} m={m_actions:?} {initial_y} -> {mid_after_move}");
+        routing_touch(&mut h, 1, PointerPhase::Down, g0);
+        routing_touch(&mut h, 1, PointerPhase::Move, g1);
+        assert!(h.host.has_active_drag(), "sheet grip drag must be held");
+        let mouse_up = if release_mouse_first {
+            let up = routing_mouse(&mut h, PointerPhase::Up, p1);
+            routing_touch(&mut h, 1, PointerPhase::Up, g1);
+            up
+        } else {
+            routing_touch(&mut h, 1, PointerPhase::Up, g1);
+            routing_mouse(&mut h, PointerPhase::Up, p1)
+        };
+        assert!(!mouse_up.is_empty(), "release_mouse_first={release_mouse_first}: pressure curve Up was swallowed");
+        assert!(!h.host.has_pointer_capture(), "release_mouse_first={release_mouse_first}: capture left held");
+        assert!(!h.host.has_active_drag(), "release_mouse_first={release_mouse_first}: drag left held");
+        let after_y = mid_y(&h);
+        assert!((after_y - 0.5).abs() > 0.05, "release_mouse_first={release_mouse_first}: pressure curve unchanged ({after_y})");
+
+        h.publish();
+        h.settle();
+        sync_repro_host(&mut h);
+        routing_touch(&mut h, 2, PointerPhase::Down, p1);
+        routing_touch(&mut h, 2, PointerPhase::Move, p2);
+        routing_touch(&mut h, 2, PointerPhase::Up, p2);
+        assert!(!h.host.has_pointer_capture() && !h.host.has_active_drag(), "release_mouse_first={release_mouse_first}: follow-up left held");
+    }
+}
+
+#[test]
+fn routing_header_tool_and_zen() {
+    use layer_ui::{HeaderAction, HeaderItem, HeaderZone, ToolbarControl};
+    use layer_ui_kit::components::header::mounted::HeaderPart;
+
+    for release_tool_first in [true, false] {
+        for mouse_on_tool in [true, false] {
+            let vp = [1440.0, 960.0];
+            let mut h = ReproHarness::new(Platform::Gtk, vp, WorkspacePreset::Illustrator);
+            h.session.dispatch(HeaderAction::Add {
+                zone: HeaderZone::Left,
+                before: None,
+                item: HeaderItem::Tool { control: ToolbarControl::Command { command: CommandId::Fill } },
+            }.action()).unwrap();
+            sync_repro_host(&mut h);
+            let tool_r = h.host.latest_layout().hits.iter().find_map(|(r, hit)| {
+                matches!(
+                    h.host.latest_layout().parts.header(*hit),
+                    Some(HeaderPart::Item { item: HeaderItem::Tool { control: ToolbarControl::Command { command: CommandId::Fill } }, .. })
+                ).then_some(*r)
+            }).expect("header Fill tool");
+            let zen_r = h.host.latest_layout().hits.iter().find_map(|(r, hit)| {
+                matches!(h.host.latest_layout().parts.header(*hit), Some(HeaderPart::ZenButton)).then_some(*r)
+            }).expect("header Zen button");
+
+            let tool_c = ReproHarness::center(tool_r);
+            let zen_c = ReproHarness::center(zen_r);
+            let send = |h: &mut ReproHarness, mouse: bool, phase: PointerPhase, pos: [f32; 2]| {
+                if mouse { routing_mouse(h, phase, pos) } else { routing_touch(h, 1, phase, pos) }
+            };
+            send(&mut h, mouse_on_tool, PointerPhase::Down, tool_c);
+            send(&mut h, !mouse_on_tool, PointerPhase::Down, zen_c);
+            let tool_up_actions = if release_tool_first {
+                let a = send(&mut h, mouse_on_tool, PointerPhase::Up, tool_c);
+                let _ = send(&mut h, !mouse_on_tool, PointerPhase::Up, zen_c);
+                a
+            } else {
+                let _ = send(&mut h, !mouse_on_tool, PointerPhase::Up, zen_c);
+                send(&mut h, mouse_on_tool, PointerPhase::Up, tool_c)
+            };
+            assert!(
+                !tool_up_actions.iter().any(|a| matches!(a, UiAction::Invoke { command: CommandId::ZenMode })),
+                "release_tool_first={release_tool_first} mouse_on_tool={mouse_on_tool}: header tool Up must not toggle Zen: {tool_up_actions:?}"
+            );
+            assert!(!h.host.has_pointer_capture(), "release_tool_first={release_tool_first} mouse_on_tool={mouse_on_tool}: capture left held");
+            assert!(!h.host.has_active_drag(), "release_tool_first={release_tool_first} mouse_on_tool={mouse_on_tool}: drag left held");
+
+            sync_repro_host(&mut h);
+            let zen_before = h.session.state().workspace.zen_mode;
+            routing_touch(&mut h, 2, PointerPhase::Down, zen_c);
+            routing_touch(&mut h, 2, PointerPhase::Up, zen_c);
+            assert_ne!(h.session.state().workspace.zen_mode, zen_before,
+                "release_tool_first={release_tool_first} mouse_on_tool={mouse_on_tool}: follow-up finger on Zen must work");
+            assert!(!h.host.has_pointer_capture() && !h.host.has_active_drag());
+        }
+    }
+}

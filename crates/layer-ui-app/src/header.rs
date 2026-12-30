@@ -121,21 +121,21 @@ enum HeaderPress {
 
 #[derive(Default)]
 pub(crate) struct HeaderComponent {
-    press: Option<HeaderPress>,
+    press: Option<(PointerSource, HeaderPress)>,
     pub(crate) painted: HeaderPaintBounds,
     slide_active: bool,
 }
 impl HeaderComponent {
     fn tab_drag(&self) -> Option<&DocumentTabDragState> {
         match self.press.as_ref() {
-            Some(HeaderPress::Tab(drag)) => Some(drag),
+            Some((_, HeaderPress::Tab(drag))) => Some(drag),
             _ => None,
         }
     }
     pub(crate) fn has_active_slide(&self) -> bool { self.slide_active }
     fn edit_drag(&self) -> Option<&HeaderEditDrag> {
         match self.press.as_ref() {
-            Some(HeaderPress::Edit(drag)) => Some(drag),
+            Some((_, HeaderPress::Edit(drag))) => Some(drag),
             _ => None,
         }
     }
@@ -248,7 +248,12 @@ impl HeaderComponent {
         use ctk::PullStep as S;
         if event.phase == PointerPhase::Down {
             if event.is_double_click() {
-                self.press = None;
+                if self.press.as_ref().is_some_and(|(src, _)| *src == event.source) {
+                    self.press = None;
+                }
+                return None;
+            }
+            if self.press.as_ref().is_some_and(|(src, _)| event.yields_to(*src)) {
                 return None;
             }
             let editing = ctx.state().snapshot.as_deref().is_none_or(|snap| snap.customization.header_editing);
@@ -260,17 +265,15 @@ impl HeaderComponent {
                     Rect::new(0., 0., event.viewport[0], resolved.work_area.y)
                 }
             });
-            self.press = match (part, header, editing) {
-                (Some(HeaderPart::Item { id, item: HeaderItem::Tool { control } }), Some(header), false)
-                    if layer_ui::BubbleSource::for_control(*control).is_some() => {
-                    ctx.state_mut().bubbles.interaction.press_pull(layer_ui::BubbleGrab::Header { id: *id }, event, header);
-                    Some(HeaderPress::Pull)
-                }
-                _ => None,
-            };
+            if let (Some(HeaderPart::Item { id, item: HeaderItem::Tool { control } }), Some(header), false) = (part, header, editing)
+                && layer_ui::BubbleSource::for_control(*control).is_some()
+            {
+                ctx.state_mut().bubbles.interaction.press_pull(layer_ui::BubbleGrab::Header { id: *id }, event, header);
+                self.press = Some((event.source, HeaderPress::Pull));
+            }
             return None;
         }
-        let Some(HeaderPress::Pull) = self.press else { return None };
+        if !matches!(self.press, Some((src, HeaderPress::Pull)) if src == event.source) { return None; }
         let layout = ctx.layout_arc();
         let (step, update) = crate::bubbles::BubblesController::track_pull_in(ctx.state_mut(), &layout, event);
         if matches!(step, S::Clicked | S::Released | S::Cancelled) { self.press = None; }
@@ -281,6 +284,7 @@ impl HeaderComponent {
         &mut self, ctx: &mut CapyEventCtx<'_>, part: Option<&HeaderPart>, event: &PointerEvent, grab: Rect,
     ) -> Option<Update<AppIntent>> {
         if ctk::Pickup::Immediate.lifts(event) {
+            if self.press.as_ref().is_some_and(|(src, _)| event.yields_to(*src)) { return None; }
             let source = match part? {
                 HeaderPart::Item { id, .. } => HeaderDragSource::Item(*id),
                 HeaderPart::EditorChip(source) => *source,
@@ -294,11 +298,11 @@ impl HeaderComponent {
                 model: &model, geometry: ctx.layout().header_geometry.as_deref()?, width: event.viewport[0],
                 chrome: s.window_chrome.chrome(), metrics: &theme.metrics, status: Some(&s.system_status), order: s.window_control_order,
             }, source, event, grab)?;
-            self.press = Some(HeaderPress::Edit(Box::new(drag)));
+            self.press = Some((event.source, HeaderPress::Edit(Box::new(drag))));
             ctx.state_mut().shell.set_capture_cursor(Some(ctk_scene::CursorIcon::Grabbing));
             return Some(Update::consumed().with_capture().with_rebuild());
         }
-        let Some(HeaderPress::Edit(drag)) = self.press.as_mut().filter(|_| event.phase != PointerPhase::Down) else { return None };
+        let Some((_, HeaderPress::Edit(drag))) = self.press.as_mut().filter(|(src, _)| event.phase != PointerPhase::Down && *src == event.source) else { return None };
         if drag.is_dropped() { return None; }
         let current = ctx.state().snapshot.as_deref().is_some_and(|snap| snap.customization.header_editing && drag.is_current(
             &header_model(&snap.layout, &snap.settings, &snap.document.tabs, true, snap.workspace_switcher_options.is_some())));
@@ -315,7 +319,7 @@ impl HeaderComponent {
     ) -> Option<Update<AppIntent>> {
         match event.phase {
             PointerPhase::Down => {
-                self.press = Some(match part? {
+                let next = match part? {
                     HeaderPart::DrawingTab { id } if matches!(event.source, PointerSource::Mouse { button: MouseButton::Middle }) =>
                         HeaderPress::MiddleClose(id.clone()),
                     HeaderPart::DrawingTab { id } => {
@@ -325,21 +329,26 @@ impl HeaderComponent {
                     }
                     HeaderPart::ZenButton => HeaderPress::Zen,
                     _ => return None,
-                });
+                };
+                if self.press.as_ref().is_some_and(|(src, _)| event.yields_to(*src)) {
+                    return Some(Update::consumed());
+                }
+                self.press = Some((event.source, next));
                 Some(Update::consumed().with_capture())
             }
-            PointerPhase::Move => match self.press.as_mut()? {
-                HeaderPress::Tab(drag) => match drag.pointer_move(event) {
+            PointerPhase::Move => match self.press.as_mut().filter(|(src, _)| *src == event.source)? {
+                (_, HeaderPress::Tab(drag)) => match drag.pointer_move(event) {
                     DocumentTabDragStep::Updated => Some(Update::consumed().with_rebuild()),
                     DocumentTabDragStep::Pending => Some(Update::consumed()),
                 },
-                HeaderPress::Zen | HeaderPress::MiddleClose(_) => Some(Update::consumed()),
-                HeaderPress::Edit(_) | HeaderPress::Pull => None,
+                (_, HeaderPress::Zen | HeaderPress::MiddleClose(_)) => Some(Update::consumed()),
+                (_, HeaderPress::Edit(_) | HeaderPress::Pull) => None,
             },
             PointerPhase::Up => {
-                let press = self.press.take()?;
+                if !self.press.as_ref().is_some_and(|(src, _)| *src == event.source) { return None; }
+                let (src, press) = self.press.take()?;
                 let intent = match press {
-                    press @ (HeaderPress::Edit(_) | HeaderPress::Pull) => { self.press = Some(press); return None }
+                    press @ (HeaderPress::Edit(_) | HeaderPress::Pull) => { self.press = Some((src, press)); return None }
                     HeaderPress::MiddleClose(id) => hovered.then_some(AppIntent::Session(SessionCommand::CloseDrawingTab(id))),
                     HeaderPress::Zen => hovered.then_some(AppIntent::from(UiAction::Invoke { command: CommandId::ZenMode })),
                     HeaderPress::Tab(drag) => {
@@ -353,8 +362,12 @@ impl HeaderComponent {
                 };
                 Some(intent.map_or_else(|| Update::consumed().with_release(), |intent| Update::intent(intent).with_release()))
             }
-            PointerPhase::Cancel | PointerPhase::Leave if matches!(self.press, Some(HeaderPress::Pull)) => None,
-            PointerPhase::Cancel | PointerPhase::Leave => self.press.take().map(|_| Update::consumed().with_release()),
+            PointerPhase::Cancel | PointerPhase::Leave => {
+                if !self.press.as_ref().is_some_and(|(src, press)| *src == event.source && !matches!(press, HeaderPress::Pull)) {
+                    return None;
+                }
+                self.press.take().map(|_| Update::consumed().with_release())
+            }
         }
     }
 

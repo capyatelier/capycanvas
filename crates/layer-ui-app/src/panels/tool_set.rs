@@ -123,8 +123,9 @@ impl PanelModule for ToolSetPanel {
         let scroll = &mut self.scroll;
         match event {
             PanelEvent::Pointer { event, part, hit_rect, ctx } => {
-                let Some(press) = self.press.as_mut() else {
-                    if let Some(PanelPart::ToolChoice { key, grab, source, .. }) = part
+                let Some(press) = self.press.as_mut().filter(|press| press.drag.holds(event)) else {
+                    if !event.yields_to(self.press.as_ref().map(|press| press.drag.contact()))
+                        && let Some(PanelPart::ToolChoice { key, grab, source, .. }) = part
                         && let Some((_, list)) = ctx.hits.hit_path(event.pos, ctx.scroll_offsets).find(|(r, _)| r.owner == *source)
                         && let (row, label) = choice_row(self.panel, ctx.snapshot, *grab).unzip()
                         && let Some(drag) = LibraryRowDrag::press(RowGrab { row, label: label.unwrap_or_default(), rect: hit_rect, list, bubble: Some(*grab) }, event, ctx.bubbles)
@@ -134,7 +135,6 @@ impl PanelModule for ToolSetPanel {
                     }
                     return dispatch_standard_panel_event(Some(scroll), None, PanelEvent::Pointer { event, part, hit_rect, ctx });
                 };
-                if !press.drag.holds(event) { return Update::consumed(); }
                 if !press.drag.is_pulled() {
                     let hit = ctx.parts.panel_hit(ctx.panel_mount, &PanelPartKey::Action(press.choice_key));
                     if !hit.and_then(|h| ctx.parts.with_panel(h, |_, part| press.same_choice(part))).unwrap_or(false) {

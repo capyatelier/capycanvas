@@ -255,7 +255,7 @@ impl<K> DirectDrag<K> {
         let active = |d: &&mut Self| d.is_held() && d.accepts(event.source);
         match event.phase {
             PointerPhase::Down => {
-                if slot.as_ref().is_some_and(|d| d.is_held() && !d.accepts(event.source)) {
+                if slot.as_ref().is_some_and(|d| d.is_held() && event.yields_to(d.contact())) {
                     return None;
                 }
                 let (payload, anchor) = start()?;
@@ -1512,12 +1512,14 @@ mod tests {
             assert_eq!(track(&mut slot, &down, true), Some(DirectStep::Down));
             for other in others {
                 for phase in [PointerPhase::Down, PointerPhase::Move, PointerPhase::Up, PointerPhase::Cancel, PointerPhase::Leave] {
-                    let ev = PointerEvent::from_source(other, phase, [320.0, 120.0], vp, 16 * MS);
+                    let ev = PointerEvent::from_source(other, phase, [320.0, 120.0], vp, 16 * MS).with_presses([Some(mouse_primary), None, None]);
                     assert_eq!(track(&mut slot, &ev, true), None, "settle={settle_on_leave} {other:?} {phase:?} must be ignored");
                     assert!(slot.as_ref().is_some_and(DirectDrag::is_held));
                     assert_eq!(slot.as_ref().unwrap().current(), [100.0, 50.0]);
                 }
             }
+            let after_the_mouse_ended = PointerEvent::from_source(others[0], PointerPhase::Down, [320.0, 120.0], vp, 24 * MS);
+            assert_eq!(track(&mut slot.clone(), &after_the_mouse_ended, true), Some(DirectStep::Down));
             let mv = PointerEvent::from_source(mouse_primary, PointerPhase::Move, [160.0, 50.0], vp, 32 * MS);
             assert_eq!(track(&mut slot, &mv, false), Some(DirectStep::Move));
             assert_eq!(slot.as_ref().unwrap().current(), [160.0, 50.0]);

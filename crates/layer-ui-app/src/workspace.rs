@@ -259,7 +259,7 @@ impl WorkspaceDrag {
 }
 
 #[derive(Clone, Debug)]
-struct EdgeDrag { anchor: [f32;2], motion: Option<EdgeMotion> }
+struct EdgeDrag { contact: ctk::PointerSource, anchor: [f32;2], motion: Option<EdgeMotion> }
 
 #[derive(Clone, Debug, Default)]
 pub struct WorkspaceController {
@@ -269,7 +269,7 @@ pub struct WorkspaceController {
     pub(crate) tabs: DockTabScroll,
     size_transitions: DockLayoutMotion,
     resize_start: Option<(u32, Bounds, u64)>,
-    tile_pull: bool,
+    tile_pull: Option<ctk::PointerSource>,
 }
 impl WorkspaceController {
     pub fn new() -> Self { Self::default() }
@@ -277,9 +277,9 @@ impl WorkspaceController {
         self.size_transitions.is_active() || self.edge_drag.as_ref().and_then(|e| e.motion.as_ref()).is_some_and(EdgeMotion::moving)
     }
     pub(crate) fn advance_edge(&mut self, now_ns: u64, viewport: [f32;2], tabs: &DockTabSnapshot) -> Option<UiAction> {
-        let motion = self.edge_drag.as_mut()?.motion.as_mut().filter(|m| m.moving())?;
-        let point = motion.sample(now_ns);
-        let drag = self.drag.as_mut().filter(|d| d.is_held() && d.current() != point)?;
+        let edge = self.edge_drag.as_mut()?;
+        let point = edge.motion.as_mut().filter(|m| m.moving())?.sample(now_ns);
+        let drag = self.drag.as_mut().filter(|d| d.is_held() && d.accepts(edge.contact) && d.current() != point)?;
         drag.move_free(point, now_ns, now_ns);
         let delta = drag.delta();
         drag.payload.update_layout(point, delta, viewport);
@@ -483,6 +483,7 @@ impl WorkspaceController {
         ];
         Some(ctk::DirectionalClaim { axes, track: Box::new(move |ctx, ev, axis| {
             if !ctx.state().snapshot.as_ref().is_some_and(|s| s.edge_workspace_revision == revision) { return P::Cancelled; }
+            if ctx.state().workspace.held_by_other(ev) || ctx.state().drawer_swipe.is_some_and(|s| s.held() && ev.yields_to(s.contact())) { return P::Declined; }
             let dx = ev.pos[0] - origin[0];
             if axis == ctk::GestureAxis::Horizontal && let Some(inward) = inward.filter(|inward| *inward == dx.signum()) {
                 if !ctx.state().layout.hits.iter().any(|(r, h)| *h == pressed.target && *r == rect) { return P::Cancelled; }
@@ -491,7 +492,7 @@ impl WorkspaceController {
                     let state = ctx.state_mut();
                     let reduced = state.motion.reduced_motion();
                     state.drawer_swipe = (!reduced && state.snapshot.as_ref().is_some_and(|snap| crate::drawers::find_drawer(snap, id).is_none())).then(|| {
-                        let mut swipe = crate::drawers::DrawerSwipe::press(id, panel, origin[0], inward, down_device_ns, down_ns);
+                        let mut swipe = crate::drawers::DrawerSwipe::press(id, panel, ev.source, origin[0], inward, down_device_ns, down_ns);
                         swipe.drag(ev.pos[0], ev.device_ns, ev.now_ns, reduced);
                         swipe
                     });
@@ -521,7 +522,7 @@ impl WorkspaceController {
                         (edge == target).then_some((ctk::RoutedHit { owner: *owner, target: *hit }, *bounds))
                     });
                     let Some(binding) = binding else { return P::Cancelled };
-                    ctx.state_mut().workspace.edge_drag = Some(EdgeDrag { anchor: grab.anchor(ev.pos),
+                    ctx.state_mut().workspace.edge_drag = Some(EdgeDrag { contact: ev.source, anchor: grab.anchor(ev.pos),
                         motion: (!rail).then(|| EdgeMotion::new(*grab, ev.pos, ev.now_ns)) });
                     P::Accepted(binding)
                 }
@@ -567,15 +568,15 @@ impl WorkspaceController {
             };
             Some(start_drag(st, kind, original, ev.pos))
         };
-        let pos = state.workspace.edge_drag.as_mut().map_or(ev.pos, |edge| match ev.phase {
+        let pos = state.workspace.edge_drag.as_mut().filter(|edge| edge.contact == ev.source).map_or(ev.pos, |edge| match ev.phase {
             PointerPhase::Down => edge.anchor,
             PointerPhase::Move if let Some(motion) = &mut edge.motion => { motion.point = ev.pos; motion.sample(ev.now_ns) }
             _ => ev.pos,
         });
         let target = hit.and_then(|h| layout.parts.workspace(h));
         let on_phone_grip = matches!(target, Some(P::PhoneSheetGrip { .. }));
-        if state.phone.sheet.is_held() || on_phone_grip {
-            return crate::phone::handle_sheet_grip_pointer(state, layout, ev, on_phone_grip, false);
+        if let Some(upd) = crate::phone::handle_sheet_grip_pointer(state, layout, ev, on_phone_grip, false) {
+            return upd;
         }
         if let Some(P::PhoneSheetFilterAction { context, target, enabled }) = target {
             return crate::phone::footer_target_pointer_update((state.presented_snapshot(layout), state.snapshot.as_deref()), context, target, enabled, ev, hit, hit_rect);
@@ -601,8 +602,12 @@ impl WorkspaceController {
                 .map(CollapsedColumnPlacement::expand_action),
             _ => None,
         };
+        let held_by_other = state.workspace.held_by_other(ev);
         match ev.phase {
             PointerPhase::Down => match target {
+                Some(P::Divider { .. } | P::GroupGrip { .. } | P::TabStripDrag { .. } | P::QuickMenuTab { .. }
+                    | P::PanelTab { .. } | P::Resize { .. } | P::CollapsedColumnGrip { .. } | P::CollapsedColumnBody { .. }) if held_by_other => Update::consumed(),
+                Some(P::CollapsedColumnIcon { .. }) if held_by_other && ev.gesture == Some(ctk::GestureIntent::Hold) => Update::consumed(),
                 Some(P::Divider { id, .. }) => {
                     let Some(original) = presented_resolver() else { return Update::consumed() };
                     let original = Arc::new(original.for_divider_drag(vp));
@@ -703,7 +708,7 @@ impl WorkspaceController {
             },
             PointerPhase::Move | PointerPhase::Up => {
                 let up = ev.phase == PointerPhase::Up;
-                if up { state.workspace.edge_drag = None; }
+                if up { let _ = state.workspace.edge_drag.take_if(|e| e.contact == ev.source); }
                 let handle_target = matches!(target, Some(P::GroupGrip { .. } | P::TabStripDrag { .. } | P::CollapsedColumnGrip { .. } | P::CollapsedColumnBody { .. }));
                 if up && ev.is_double_click() && handle_target {
                     let mut out = state.workspace.cancel_interaction(ev, &layout.tabs, state.shell.next_action_seq());
@@ -711,7 +716,7 @@ impl WorkspaceController {
                     return out.with_release();
                 }
                 let reduced = state.motion.reduced_motion();
-                if let Some(swipe) = state.drawer_swipe.as_mut().filter(|swipe| swipe.held()) {
+                if let Some(swipe) = state.drawer_swipe.as_mut().filter(|swipe| swipe.is_owned_by(ev.source)) {
                     if !up {
                         swipe.drag(ev.pos[0], ev.device_ns, ev.now_ns, reduced);
                         return Update::consumed().with_rebuild();
@@ -721,8 +726,8 @@ impl WorkspaceController {
                 let mut live_offsets = Vec::new();
                 state.layout.scroll_hit_offsets(Some(state), None, &mut live_offsets);
                 let live_layout = &state.layout;
-                let Some(drag) = state.workspace.drag.as_mut().filter(|d| d.is_held()) else {
-                    return if handle_target {
+                let Some(drag) = state.workspace.drag.as_mut().filter(|d| d.is_held() && d.accepts(ev.source)) else {
+                    return if handle_target && !held_by_other {
                         if up { Update::consumed().with_release() } else { Update::consumed() }
                     } else {
                         Update::ignored()
@@ -809,8 +814,8 @@ impl WorkspaceController {
                 update.with_rebuild()
             }
             PointerPhase::Cancel | PointerPhase::Leave => {
-                state.workspace.edge_drag = None;
-                let closing = release_drawer_swipe(state, None, ev.device_ns, ev.now_ns);
+                let closing = state.drawer_swipe.is_some_and(|s| s.is_owned_by(ev.source))
+                    .then(|| release_drawer_swipe(state, None, ev.device_ns, ev.now_ns)).flatten();
                 let mut update = state.workspace.cancel_interaction(ev, &layout.tabs, state.shell.next_action_seq());
                 if let Some(action) = closing { update.push_intent(AppIntent::from(UiAction::Customize { action })); }
                 update
@@ -821,12 +826,13 @@ impl WorkspaceController {
     pub(crate) fn tile_pointer(
         state: &mut HostState, layout: &crate::host::LayoutTree, ev: &PointerEvent, pressed: Option<(Panel, u32, ToolbarControl, Rect)>,
     ) -> Option<Update<AppIntent>> {
-        if state.workspace.tile_pull && ev.phase != PointerPhase::Down {
+        if state.workspace.tile_pull == Some(ev.source) && ev.phase != PointerPhase::Down {
             let (step, update) = crate::bubbles::BubblesController::track_pull_in(state, layout, ev);
-            if !matches!(step, ctk::PullStep::Pending | ctk::PullStep::Pulled | ctk::PullStep::Following) { state.workspace.tile_pull = false; }
+            if !matches!(step, ctk::PullStep::Pending | ctk::PullStep::Pulled | ctk::PullStep::Following) { state.workspace.tile_pull = None; }
             return Some(update);
         }
         let start_tile_drag = |state: &mut HostState, contact: WorkspaceDragKind, original: Arc<LayoutResolveInput<'static>>| {
+            if state.workspace.held_by_other(ev) { return Some(Update::consumed()); }
             let kind = WorkspaceDrag::new(contact, original);
             let mut offsets = Vec::new();
             state.layout.scroll_hit_offsets(Some(state), None, &mut offsets);
@@ -853,7 +859,7 @@ impl WorkspaceController {
                         .unwrap_or(grab)
                 };
                 state.bubbles.interaction.press_pull(BubbleGrab::Tile { panel, tile }, ev, source);
-                state.workspace.tile_pull = true;
+                state.workspace.tile_pull = Some(ev.source);
                 return Some(Update::consumed().with_capture());
             }
             if quick_menu_open && !in_quick_menu {
@@ -877,8 +883,10 @@ impl WorkspaceController {
             );
         }
         state.workspace.dragged_tile()?;
-        (ev.phase != PointerPhase::Down).then(|| Self::handle_pointer_in(state, layout, ev, None, Rect::ZERO))
+        (ev.phase != PointerPhase::Down && state.workspace.drag.as_ref().is_some_and(|d| d.accepts(ev.source)))
+            .then(|| Self::handle_pointer_in(state, layout, ev, None, Rect::ZERO))
     }
+    fn held_by_other(&self, event: &PointerEvent) -> bool { self.drag.as_ref().is_some_and(|d| d.is_held() && event.yields_to(d.contact())) }
     pub(crate) fn dragged_tile(&self) -> Option<(Panel, u32, Rect)> {
         let drag = self.drag.as_ref().filter(|d| d.is_held())?;
         let (panel, tile, origin_bounds) = match drag.payload.contact {
@@ -897,12 +905,13 @@ impl WorkspaceController {
         ))
     }
     fn cancel_interaction(&mut self, event: &PointerEvent, tabs: &DockTabSnapshot, seq: u64) -> Update<AppIntent> {
-        self.edge_drag = None;
-        if self.tab_press_pending() {
+        let _ = self.edge_drag.take_if(|e| e.contact == event.source);
+        let tab_pending = self.tab_press_pending();
+        let Some(drag) = self.drag.as_mut().filter(|d| d.is_held() && d.accepts(event.source)) else { return Update::ignored() };
+        if tab_pending {
             self.drag = None;
             return Update::consumed().with_release().with_rebuild();
         }
-        let Some(drag) = self.drag.as_mut().filter(|d| d.is_held()) else { return Update::ignored() };
         let intent = drag.payload.action(ContactPhase::Cancel, event.pos, event.viewport, tabs, layer_ui::DropSurface::Canvas);
         drag.payload.cancel();
         drag.cancel(seq);

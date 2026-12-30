@@ -1615,9 +1615,9 @@ fn handle_pointer(ctx: &mut CapyEventCtx<'_>, hit: Option<LocalHit>, ev: &Pointe
         .and_then(|h| ctx.parts().with_overlay(h, |p| match p { OverlayPart::Form(part) => Some(*part), _ => None }).flatten());
     if ctx.layout().resolved.as_ref().is_some_and(|r| r.phone.is_some()) {
         let on_grip = pressed.is_some_and(|part| part.item == item(BrushItem::Grip));
-        if ctx.state().phone.sheet.is_held() || on_grip {
-            let layout = ctx.layout_arc();
-            return crate::phone::handle_sheet_grip_pointer(ctx.state_mut(), &layout, ev, on_grip, false);
+        let layout = ctx.layout_arc();
+        if let Some(upd) = crate::phone::handle_sheet_grip_pointer(ctx.state_mut(), &layout, ev, on_grip, false) {
+            return upd;
         }
     }
     let viewport = ctx.layout().viewport;

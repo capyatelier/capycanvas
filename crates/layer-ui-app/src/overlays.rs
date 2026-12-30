@@ -678,7 +678,7 @@ pub(crate) fn dialog_swipe_claim(ctx: &CapyEventCtx<'_>, leaf: &ctk::RoutedHit<L
         if axis != axis_wanted || ev.pos[along] <= origin[along] { return ctk::ClaimProgress::Declined; }
         let state = ctx.state_mut();
         let reduced = state.motion.reduced_motion();
-        state.dialogs.press_swipe(origin, travel, sheet, down_device_ns, down_ns);
+        state.dialogs.press_swipe_owned(ev.source, origin, travel, sheet, down_device_ns, down_ns);
         state.dialogs.drag_swipe(ev.pos, ev.device_ns, ev.now_ns, reduced);
         ctk::ClaimProgress::Accepted((pressed.clone(), rect))
     }) })
@@ -705,11 +705,15 @@ pub(crate) struct ToolPreviewDrag {
 
 fn tool_preview_pointer(ctx: &mut CapyEventCtx<'_>, pressed: Option<LocalHit>, ev: &PointerEvent) -> Option<Update<AppIntent>> {
     let snap = ctx.snapshot_arc()?;
-    let picker = snap.tool_picker.as_deref()?;
-    let preview = picker.phone_preview.as_ref()?;
+    let shown = snap.tool_picker.as_deref().and_then(|picker| Some((picker, picker.phone_preview.as_ref()?)));
+    let held = ctx.state_mut().phone.tool_preview.take_if(|drag| drag.reorder.contact() == ev.source);
+    if held.as_ref().is_some_and(|drag| shown.is_none_or(|(picker, _)| picker.id != drag.picker)) {
+        return Some(Update::consumed().with_release().with_rebuild());
+    }
+    let (picker, preview) = shown?;
     let insert = |before| Update::intent(AppIntent::from(UiAction::Customize { action: layer_ui::CustomizationAction::PickerInsertBefore { id: picker.id, before } }));
     let cell_at = |cells: &[Rect], pos: [f32; 2]| cells.iter().position(|cell| cell.contains(pos));
-    if let Some(mut drag) = ctx.state_mut().phone.tool_preview.take().filter(|drag| drag.picker == picker.id) {
+    if let Some(mut drag) = held {
         let step = drag.reorder.track(ev, || 0);
         let grabbed = *drag.reorder.source();
         let (mut done, mut drop) = (false, None);
@@ -745,7 +749,7 @@ fn tool_preview_pointer(ctx: &mut CapyEventCtx<'_>, pressed: Option<LocalHit>, e
         Some((index, ctx.rect_of(tile)?))
     }).collect();
     match part.target {
-        FormTarget::Grip(grabbed) if ctk::Pickup::Immediate.lifts(ev) => {
+        FormTarget::Grip(grabbed) if !ev.yields_to(ctx.state().phone.tool_preview.as_ref().map(|drag| drag.reorder.contact())) && ctk::Pickup::Immediate.lifts(ev) => {
             let cells: Vec<_> = cells.into_iter().map(|(_, rect)| rect).collect();
             let reorder = ctk::ReorderDrag::pickup(grabbed, ev, *cells.get(grabbed)?);
             ctx.state_mut().phone.tool_preview = Some(ToolPreviewDrag { reorder, picker: picker.id, cells, insert_index: preview.insert_index });
@@ -803,12 +807,12 @@ pub(crate) fn handle_popups_pointer(
             },
         );
     }
-    if ctx.state().dialogs.swiping() { return swipe_pointer(ctx, ev); }
+    if ctx.state().dialogs.swiping_by(ev.source) { return swipe_pointer(ctx, ev); }
     if let Some(update) = tool_preview_pointer(ctx, pressed_part.or(hit), ev) { return update; }
     let on_sheet_grip = hit.and_then(|h| ctx.parts().form_part(h)).is_some_and(|p| p.item == DialogItem::SheetGrip);
-    if ctx.state().phone.sheet.is_held() || on_sheet_grip {
-        let layout = ctx.layout_arc();
-        return crate::phone::handle_sheet_grip_pointer(ctx.state_mut(), &layout, ev, on_sheet_grip, false);
+    let layout = ctx.layout_arc();
+    if let Some(upd) = crate::phone::handle_sheet_grip_pointer(ctx.state_mut(), &layout, ev, on_sheet_grip, false) {
+        return upd;
     }
     if let Some(h) = hit && let Some(upd) = crate::phone::overlay_footer_pointer_update(ctx, h, ev) {
         return upd;

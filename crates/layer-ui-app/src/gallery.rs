@@ -949,13 +949,10 @@ impl GalleryScreenComponent {
         interaction: Interaction,
     ) -> Update<AppIntent> {
         let part = hit.and_then(|h| ctx.parts().gallery(h));
-        if ctx.state().gallery_rename.is_open()
-            && (part == Some(GalleryPart::RenameField) || ctx.state().gallery_rename.is_selecting())
-        {
-            let over = part == Some(GalleryPart::RenameField);
+        if ctx.state().gallery_rename.is_open() {
             let rename_id = ctx.state().gallery_rename_id;
-            let update = ctx.state_mut().gallery_rename.pointer(event, over);
-            if update.consumed || over {
+            let update = ctx.state_mut().gallery_rename.pointer(event, part == Some(GalleryPart::RenameField));
+            if update.consumed {
                 return self.translate_rename_update(rename_id, update);
             }
         }

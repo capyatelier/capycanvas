@@ -34,6 +34,8 @@ pub fn claims_swipe(event: &PointerEvent) -> bool {
 
 impl<K: Clone + PartialEq + Hash, P: Copy> SwipeReveal<K, P> {
     pub fn is_held(&self) -> bool { self.held.is_some() }
+    pub fn contact(&self) -> Option<PointerSource> { self.held.as_ref().map(|h| h.contact) }
+    pub fn is_owned_by(&self, source: PointerSource) -> bool { self.contact() == Some(source) }
 
     pub fn press(&mut self, key: K, event: &PointerEvent, policy: P, offset: fn(P, f32, f32) -> f32) {
         let origin = offset(policy, 0.0, -self.grab(key)).max(0.0);
@@ -42,7 +44,7 @@ impl<K: Clone + PartialEq + Hash, P: Copy> SwipeReveal<K, P> {
 
     pub fn step<I>(&mut self, event: &PointerEvent, offset: fn(P, f32, f32) -> f32, release: fn(P, f32, f32, bool) -> f32) -> Update<I> {
         let (Some(HeldSwipe { contact, press_x, origin, policy }), Some((key, shown))) = (self.held, self.open.clone()) else { return Update::ignored() };
-        if contact != event.source { return Update::consumed(); }
+        if contact != event.source { return Update::ignored(); }
         let at = offset(policy, origin, event.pos[0] - press_x);
         let rest = match event.phase {
             PointerPhase::Down => return Update::consumed(),
@@ -85,14 +87,16 @@ impl<K: Clone + PartialEq + Hash, P: Copy> SwipeReveal<K, P> {
         self.open = (snapped(offset) != 0.0).then_some((key, offset));
     }
 
-    pub fn close(&mut self) -> bool {
+    pub fn close(&mut self) -> bool { !self.is_held() && self.cancel() }
+
+    pub fn cancel(&mut self) -> bool {
         (self.held, self.tracking) = (None, false);
         self.open.take().is_some()
     }
 
     pub fn close_unless(&mut self, keep: impl FnOnce(&K, f32) -> bool) -> bool {
         let stale = self.open.as_ref().is_some_and(|(key, offset)| !keep(key, *offset));
-        stale && self.close()
+        stale && self.cancel()
     }
 
     pub fn presented<T, O>(&self, ctx: &mut PaintCtx<'_, T, O>, key: &K, spring: SpringParams) -> f32 {

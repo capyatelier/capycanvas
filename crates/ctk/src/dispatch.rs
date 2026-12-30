@@ -113,6 +113,7 @@ pub struct PointerEvent {
     pub viewport: [f32; 2],
     pub modifiers: KeyModifiers,
     press_grant: Cell<Option<PressGrant>>,
+    presses: [Option<PointerSource>; ContactLane::COUNT],
     pub device_ns: u64,
     pub gesture: Option<contact_gestures::Intent>,
     pub now_ns: u64,
@@ -193,7 +194,7 @@ impl PointerEvent {
             pos,
             viewport,
             modifiers: KeyModifiers { ctrl: false, shift: false, alt: false, logo: false, primary_modifier: crate::text_edit::PrimaryModifier::Control },
-            press_grant: Cell::new(None),
+            press_grant: Cell::new(None), presses: [None; ContactLane::COUNT],
             device_ns: now_ns, gesture: None,
             now_ns, policy: contact_gestures::Policy::logical(1.),
             double_click: DoubleClickPolicy { interval_ns: DEFAULT_DOUBLE_CLICK_NS, distance: DEFAULT_DOUBLE_CLICK_DIST },
@@ -281,6 +282,12 @@ impl PointerEvent {
         self
     }
 
+    pub(crate) const fn with_presses(mut self, presses: [Option<PointerSource>; ContactLane::COUNT]) -> Self { self.presses = presses; self }
+
+    pub fn yields_to(&self, holder: impl Into<Option<PointerSource>>) -> bool {
+        holder.into().is_some_and(|holder| holder != self.source && self.presses.contains(&Some(holder)))
+    }
+
     pub fn with_press_grant(self, grant: Option<PressGrant>) -> Self {
         self.press_grant.set(grant);
         self
@@ -360,7 +367,7 @@ impl PointerEvent {
             pos: self.pos,
             viewport: self.viewport,
             modifiers: self.modifiers,
-            press_grant: Cell::new(None),
+            press_grant: Cell::new(None), presses: self.presses,
             now_ns: self.now_ns, device_ns: self.device_ns, gesture: self.gesture,
             policy: self.policy, double_click: self.double_click, display_density: self.display_density, window_leave: false, palm: self.palm,
             activation: None, container: None, click_count: 0, double_click_origins: None, double_click_key: None, second_tap: None,
@@ -939,6 +946,10 @@ impl<K> Default for InputDispatcher<K> {
 impl<K> InputDispatcher<K> {
     pub(crate) fn new() -> Self {
         Self { captures: [None, None, None] }
+    }
+
+    pub(crate) fn presses(&self) -> [Option<PointerSource>; ContactLane::COUNT] {
+        self.captures.each_ref().map(|capture| capture.as_ref().map(|c| c.source))
     }
 
     pub(crate) fn has_capture(&self) -> bool {

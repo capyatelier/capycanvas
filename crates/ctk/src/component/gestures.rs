@@ -1282,6 +1282,7 @@ impl<C: Component> Components<C> {
                 if phase == Phase::Move {
                     let mut pending_dir = false;
                     if let Some(axis) = motion && let Some(claim) = g.directional.as_mut() {
+                        event = event.with_presses(self.dispatcher.presses());
                         match (claim.track)(ctx, &event, axis) {
                             ClaimProgress::Accepted(binding) => directional_accepted = Some((binding, axis)),
                             ClaimProgress::Pending => pending_dir = true,

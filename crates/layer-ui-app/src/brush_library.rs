@@ -8,7 +8,7 @@ use ctk::paint::{ButtonParent, MountedButton, MountedControl, MountedFocus, Moun
 use ctk::text_edit::{KEYSYM_DOWN, KEYSYM_ESCAPE, KEYSYM_KP_ENTER, KEYSYM_LEFT, KEYSYM_RETURN, KEYSYM_SPACE, KEYSYM_TAB, KEYSYM_UP, context_menu_key};
 use ctk::widget::RevealAlign;
 use ctk::{
-    CursorRole, DialogScrollArea, GestureAxis, GestureIntent, GestureOffers, GridHit, Interaction,
+    CursorRole, DialogScrollArea, GestureAxis, GestureOffers, GridHit, Interaction,
     KeyPress, LocalHit, MountId, PointerEvent, ScrollSpec, ScrollView,
     SwipeReveal, TextField, TextFieldEvent, TextFieldKind, TextFieldView, Update, VirtualList,
     button_pointer_update, claims_swipe, drop_slot, hash_key, in_scroll_hit_range,
@@ -260,7 +260,7 @@ impl BrushLibraryHost {
             self.set_reveal.clear();
             self.group_reveal.clear();
             self.row_reveal.clear();
-            self.swipe.close();
+            self.swipe.cancel();
             self.close_fields();
             return;
         };
@@ -281,7 +281,7 @@ impl BrushLibraryHost {
             let remembered_rows = self.picker_scroll.get(&key).copied();
             if self.last_picker.as_ref() != Some(&state_key) {
                 self.save_picker_scroll();
-                self.swipe.close();
+                self.swipe.cancel();
                 self.rows_scroll.sync_offset(remembered_rows.unwrap_or(0.0), None);
                 if remember_phone_filters {
                     if view.narrow && let Some(chips_x) = self.picker_chips_scroll.get(&tp.picker).copied() {
@@ -1354,15 +1354,19 @@ fn with_item_focus(upd: Update<AppIntent>, item: LibraryItem, target: FormTarget
 
 pub(crate) fn pointer(ctx: &mut CapyEventCtx<'_>, hit: Option<LocalHit>, ev: &PointerEvent) -> Update<AppIntent> {
     for item in [LibraryItem::Search, LibraryItem::SetRename] {
-        if ctx.state().brush_settings.library.field_mut_is_selecting(item) {
+        if ctx.state().brush_settings.library.field_is_selected_by(item, ev.source) {
             let upd = ctx.state_mut().brush_settings.library.field_mut(item).pointer(ev, false);
             return route_field_update(ctx, item, upd);
         }
     }
-    if ctx.state().brush_settings.library.swipe.is_held() {
+    if ctx.state().brush_settings.library.swipe.is_owned_by(ev.source) {
         return ctx.state_mut().brush_settings.library.swipe.step(ev, BrushSwipePolicy::offset, BrushSwipePolicy::release);
     }
-    if let Some(drag) = ctx.state_mut().brush_settings.library.drag.take() { return continue_drag(ctx, drag, ev); }
+    if ctx.state().brush_settings.library.drag.as_ref().is_some_and(|drag| drag.holds(ev))
+        && let Some(drag) = ctx.state_mut().brush_settings.library.drag.take()
+    {
+        return continue_drag(ctx, drag, ev);
+    }
 
     let lib_item = hit
         .and_then(|h| ctx.parts().with_overlay(h, |p| match p { OverlayPart::Form(f) => Some(*f), _ => None }).flatten())
@@ -1375,7 +1379,7 @@ pub(crate) fn pointer(ctx: &mut CapyEventCtx<'_>, hit: Option<LocalHit>, ev: &Po
     }
 
     if let Some((item @ (LibraryItem::Brush(_) | LibraryItem::Set(_) | LibraryItem::FontRow(_)), target)) = lib_item {
-        if matches!(ev.gesture, Some(GestureIntent::Drag(_) | GestureIntent::Hold)) { return lift_row(ctx, item, ev); }
+        if ctk::Pickup::Immediate.lifts(ev) { return lift_row(ctx, item, ev); }
         return button_pointer_update(ev, || {
             let swipe = &mut ctx.state_mut().brush_settings.library.swipe;
             let was_swiped = swipe.is_open(&item);
@@ -1408,8 +1412,9 @@ pub(crate) fn pointer(ctx: &mut CapyEventCtx<'_>, hit: Option<LocalHit>, ev: &Po
 }
 
 impl BrushLibraryHost {
-    fn field_mut_is_selecting(&self, item: LibraryItem) -> bool {
-        if item == LibraryItem::Search { self.search.is_selecting() } else { self.rename.is_selecting() }
+    fn field_is_selected_by(&self, item: LibraryItem, source: ctk::PointerSource) -> bool {
+        let field = if item == LibraryItem::Search { &self.search } else { &self.rename };
+        field.contact() == Some(source)
     }
 }
 
@@ -1430,6 +1435,8 @@ fn lift_row(ctx: &mut CapyEventCtx<'_>, item: LibraryItem, ev: &PointerEvent) ->
     let (rect, list) = (row_rect(ctx, item).unwrap_or_default(), panel_rect(ctx).unwrap_or_default());
     let state = ctx.state_mut();
     let host = &mut state.brush_settings.library;
+    if ev.yields_to(host.drag.as_ref().map(LibraryRowDrag::contact)) || ev.yields_to(host.swipe.contact()) { return Update::consumed(); }
+    host.drag = None;
     host.swipe.close_unless(|open, _| *open == item);
     if claims_swipe(ev) && let Some(policy) = swipe_policy(view, item, rect.width + host.swipe.painted_offset(&item)) {
         host.swipe.press(item, ev, policy, BrushSwipePolicy::offset);
@@ -1451,7 +1458,7 @@ fn lift_row(ctx: &mut CapyEventCtx<'_>, item: LibraryItem, ev: &PointerEvent) ->
 
 fn cancel_drag(ctx: &mut CapyEventCtx<'_>) -> Option<Update<AppIntent>> {
     let host = &mut ctx.state_mut().brush_settings.library;
-    let Some(drag) = host.drag.take() else { return (host.swipe.is_held() && host.swipe.close()).then(|| Update::consumed().with_rebuild()) };
+    let Some(drag) = host.drag.take() else { return (host.swipe.is_held() && host.swipe.cancel()).then(|| Update::consumed().with_rebuild()) };
     Some(end_drag(ctx, &drag))
 }
 

@@ -316,11 +316,8 @@ impl ToolbarInteraction {
             return Some(swipe.update());
         }
         let lane = ContactLane::of(event.source);
-        if self.brush_slider.is_dragging()
-            && self.active_contact.is_some_and(|(_, active_lane)| active_lane != lane)
-        {
-            return Some(Update::consumed());
-        }
+        let foreign = self.brush_slider.is_dragging()
+            && self.active_contact.is_some_and(|(_, active_lane)| active_lane != lane);
         if event.phase == PointerPhase::Down {
             let PanelPart::Slider { id, track_offset, vertical, numeric, value, .. } = part? else { return None };
             let tile = match id {
@@ -328,6 +325,7 @@ impl ToolbarInteraction {
                 SliderId::ToolbarStrength(id) => BrushSliderTile { id: *id, binding: ToolbarNumericBinding::BrushStrength },
                 _ => return None,
             };
+            if foreign { return Some(Update::consumed()); }
             let snap = ctx.snapshot?;
             let Some(bound) = snap.controls.resolve_toolbar_slider(tile.binding) else {
                 debug_assert!(false, "enabled toolbar slider {:?} hit without live binding", tile.binding);
@@ -381,6 +379,7 @@ impl ToolbarInteraction {
             self.bump_rev();
             return Some(out);
         }
+        if foreign { return None; }
         let (tile, _) = self.brush_slider.target()?;
         let mut out = Update::consumed();
         let change = match event.phase {

@@ -786,7 +786,7 @@ impl PhonePagerHost {
         active as f32 + self.offset_pages(now_ns)
     }
 
-    fn begin(&mut self, active: usize, count: usize, adoption_serial: u64, phone: &PhoneLayout, start: SwipeClaimStart) {
+    fn begin(&mut self, active: usize, count: usize, adoption_serial: u64, phone: &PhoneLayout, source: ctk::PointerSource, start: SwipeClaimStart) {
         (self.landscape, self.stride, self.last_count, self.last_active) = (
             phone.landscape,
             phone_pager_stride(phone),
@@ -801,7 +801,7 @@ impl PhonePagerHost {
             (false, true) => initial.max(0.0),
             (false, false) => initial,
         };
-        self.track.press_from(active, phone_pager_along(self.landscape, start.origin), 1.0, initial, start.device_ns, start.now_ns);
+        self.track.press_owned(active, source, phone_pager_along(self.landscape, start.origin), 1.0, initial, start.device_ns, start.now_ns);
         self.name_bar.borrow_mut().begin_swipe();
     }
 
@@ -1082,9 +1082,9 @@ impl PhoneHostState {
         }
     }
 
-    fn begin_pager(&mut self, snap: &UiSnapshot, active: usize, phone: &PhoneLayout, start: SwipeClaimStart) {
+    fn begin_pager(&mut self, snap: &UiSnapshot, active: usize, phone: &PhoneLayout, source: ctk::PointerSource, start: SwipeClaimStart) {
         self.name_bar_viewport = phone.viewport;
-        self.pager.begin(active, snap.phone_workspace_pages.len(), snap.workspace_adoption_serial, phone, start);
+        self.pager.begin(active, snap.phone_workspace_pages.len(), snap.workspace_adoption_serial, phone, source, start);
     }
 
     pub(crate) fn workspace_name_bar_face(
@@ -1687,15 +1687,19 @@ fn filter_try_bar_bounds(snap: &UiSnapshot, phone: &PhoneLayout) -> Option<Bound
         }, |l| l.bounds))
 }
 
-pub(crate) fn handle_sheet_grip_pointer(state: &mut HostState, layout: &LayoutTree, ev: &PointerEvent, on_grip: bool, kb: bool) -> Update<AppIntent> {
-    if !state.phone.sheet.is_held() && state.phone.menu_swipe.track.is_held() {
-        return Update::ignored();
+pub(crate) fn handle_sheet_grip_pointer(state: &mut HostState, layout: &LayoutTree, ev: &PointerEvent, on_grip: bool, kb: bool) -> Option<Update<AppIntent>> {
+    if !state.phone.sheet.is_owned_by(ev.source) {
+        if !on_grip { return None; }
+        if state.phone.sheet.is_held() || state.phone.menu_swipe.track.is_held() {
+            return ev.phase.starts_contact().then(Update::consumed);
+        }
     }
-    let Some(phone) = layout.resolved.as_ref().and_then(|r| r.phone.as_ref()) else { return Update::ignored() };
+    let phone = layout.resolved.as_ref().and_then(|r| r.phone.as_ref())?;
     let presented_serial = state.presented_snapshot(layout).map(|s| s.layout.phone.sheet_serial);
     let (kb, reduced) = (kb || state.phone.keyboard_focused, state.motion.reduced_motion());
     state.phone.follow_menu_swipe_at(ev.now_ns);
-    state.phone.sheet.handle_grip(phone, ev, on_grip, kb, reduced, presented_serial)
+    let upd = state.phone.sheet.handle_grip(phone, ev, on_grip, kb, reduced, presented_serial);
+    upd.consumed.then_some(upd)
 }
 
 pub(crate) fn sheet_scale(kind: PhoneSheetKind, snap: &UiSnapshot) -> PhoneSheetScale {
@@ -2021,7 +2025,7 @@ pub(crate) fn phone_pager_claim(ctx: &CapyEventCtx<'_>, leaf: &RoutedHit<LocalHi
         let Some(active) = snap.phone_workspace_index() else { return false };
         let (count, state) = (snap.phone_workspace_pages.len(), ctx.state_mut());
         let reduced = state.motion.reduced_motion();
-        state.phone.begin_pager(&snap, active, &phone, start);
+        state.phone.begin_pager(&snap, active, &phone, ev.source, start);
         state.phone.pager.drag(count, ev.pos, ev.device_ns, ev.now_ns, reduced);
         true
     })
@@ -2257,7 +2261,7 @@ impl PhoneComponent {
 
     pub(crate) fn handle_pointer(&mut self, ctx: &mut CapyEventCtx<'_>, hit: Option<LocalHit>, hit_rect: Rect, event: &PointerEvent, interaction: Interaction) -> Update<AppIntent> {
         let part = hit.and_then(|hit| ctx.parts().phone(hit));
-        if ctx.state().phone.pager.track.is_held() {
+        if ctx.state().phone.pager.track.is_owned_by(event.source) {
             let Some(snap) = ctx.snapshot_arc() else { return Update::consumed().with_release() };
             let reduced = ctx.state().motion.reduced_motion();
             return ctx.state_mut().phone.pager.pointer(&snap, event, reduced);
@@ -2303,11 +2307,11 @@ impl PhoneComponent {
                 _ => None,
             })
         };
-        if let Some((reorder, slot, _)) = &mut self.reorder {
+        if let Some((reorder, slot, _)) = self.reorder.as_mut().filter(|(reorder, ..)| reorder.contact() == event.source) {
             let (tile_id, from, adoption_serial) = *reorder.source();
             let dragged_control = quick_menu_open.then(|| control_for(tile_id)).flatten();
             let step = reorder.track(event, || ctx.state_mut().shell.next_action_seq());
-            if !step.consumed { return Some(Update::ignored()); }
+            if !step.consumed { return None; }
             let ghost = reorder.ghost();
             let (mut drop_to, mut finish, mut dropped_in_qm) = (None, false, false);
             let mut upd = step.flat_map(|s| match s {
@@ -2380,7 +2384,7 @@ impl PhoneComponent {
             }
             return Some(upd);
         }
-        if let Some(PhonePart::Tile(tile_id)) = part && Pickup::Hold.lifts(event)
+        if !event.yields_to(self.reorder.as_ref().map(|(drag, ..)| drag.contact())) && let Some(PhonePart::Tile(tile_id)) = part && Pickup::Hold.lifts(event)
             && let Some(from) = tiles.iter().position(|t| t.id == tile_id)
         {
             let drag = ReorderDrag::pickup((tile_id, from, snap.workspace_adoption_serial), event, hit_rect);
@@ -2594,11 +2598,10 @@ impl PhoneSlidersComponent {
         let swipe = ctx.state_mut().phone.sliders.preview_swipe_pointer(event, reduced);
         if swipe != SwipeStep::Ignored { return swipe.update(); }
 
-        if ctx.state().phone.sliders.target().is_some() || self.active_contact.is_some() {
-            let lane = ContactLane::of(event.source);
-            if ctx.state().phone.slider_held_lane.is_some_and(|active_lane| active_lane != lane) {
-                return Update::consumed();
-            }
+        let part = hit.and_then(|hit| ctx.parts().phone(hit));
+        let lane = ContactLane::of(event.source);
+        let foreign_slider = ctx.state().phone.slider_held_lane.is_some_and(|active_lane| active_lane != lane);
+        if !foreign_slider && (ctx.state().phone.sliders.target().is_some() || self.active_contact.is_some()) {
             let Some((tile, _)) = ctx.state().phone.sliders.target() else {
                 self.active_contact = None;
                 ctx.state_mut().phone.slider_held_lane = None;
@@ -2645,7 +2648,6 @@ impl PhoneSlidersComponent {
             return out;
         }
 
-        let part = hit.and_then(|hit| ctx.parts().phone(hit));
         match part {
             Some(PhonePart::SliderPreview) => return button_pointer_update(event, Update::consumed),
             Some(PhonePart::SliderBookmark(index)) => {
@@ -2657,7 +2659,10 @@ impl PhoneSlidersComponent {
         let Some(phone) = ctx.hit_layout().resolved.clone().and_then(|r| r.phone.clone()) else { return Update::ignored() };
         let Some(snap) = ctx.snapshot_arc() else { return Update::ignored() };
         if !sliders_visible(&snap, &phone) { return Update::ignored(); }
-        if event.phase != PointerPhase::Down { return Update::consumed().veto_tap(); }
+        if event.phase != PointerPhase::Down {
+            return if foreign_slider { Update::ignored() } else { Update::consumed().veto_tap() };
+        }
+        if foreign_slider { return Update::consumed(); }
         let Some(bound) = snap.controls.resolve_phone_slider(index) else {
             debug_assert!(false, "enabled phone slider {index} hit without live binding");
             return Update::ignored();
@@ -3025,9 +3030,9 @@ impl PhoneMenuComponent {
 
 pub(crate) fn handle_phone_menu_pointer(ctx: &mut CapyEventCtx<'_>, hit: Option<LocalHit>, hit_rect: Rect, event: &PointerEvent, _interaction: Interaction) -> Update<AppIntent> {
     let part = hit.and_then(|hit| ctx.parts().phone_menu(hit));
-    if ctx.state().phone.sheet.is_owned_by(event.source) {
-        let layout = ctx.layout_arc();
-        return handle_sheet_grip_pointer(ctx.state_mut(), &layout, event, part == Some(PhoneMenuPart::Grip), false);
+    let layout = ctx.layout_arc();
+    if let Some(upd) = handle_sheet_grip_pointer(ctx.state_mut(), &layout, event, part == Some(PhoneMenuPart::Grip), false) {
+        return upd;
     }
     if ctx.state().phone.menu_swipe.track.is_owned_by(event.source) {
         let reduced = ctx.state().motion.reduced_motion();
@@ -3048,13 +3053,6 @@ pub(crate) fn handle_phone_menu_pointer(ctx: &mut CapyEventCtx<'_>, hit: Option<
             }
             step => step.update(),
         };
-    }
-    if ctx.state().phone.sheet.is_held() || ctx.state().phone.menu_swipe.track.is_held() {
-        return Update::ignored();
-    }
-    if part == Some(PhoneMenuPart::Grip) {
-        let layout = ctx.layout_arc();
-        return handle_sheet_grip_pointer(ctx.state_mut(), &layout, event, true, false);
     }
     let Some(snap) = ctx.snapshot_arc() else { return Update::ignored() };
     let route = snap.layout.phone.menu_navigation.current();
