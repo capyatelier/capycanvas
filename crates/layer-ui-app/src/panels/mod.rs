@@ -722,6 +722,9 @@ impl PanelRegistry {
             active.then_some(ComponentKey::Panel(instance.slot, instance.panel))
         })
     }
+    pub(crate) fn show_under_rect(&self) -> Option<Rect> {
+        self.instances.values().find_map(|i| match &i.body { PanelBody::ToolSet(panel) => panel.show_under_rect(), _ => None })
+    }
     pub(crate) fn has_toolbar_contact(&self, mount: MountId) -> bool {
         self.instances.get(&mount).is_some_and(|i| matches!(&i.body, PanelBody::Toolbar(t) if t.has_toolbar_contact()))
     }

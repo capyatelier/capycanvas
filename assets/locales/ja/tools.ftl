@@ -712,6 +712,7 @@ brush-library-new-set = 新しいセット
 brush-library-imported-set = 読み込んだブラシ
 brush-library-set-name-taken = 同じ名前のセットがすでにあります
 brush-library-duplicate-set = セットを複製
+brush-library-show-under = 表示するツール
 brush-library-delete-set = セットを削除
 brush-library-pin = お気に入りに追加
 brush-library-unpin = お気に入りから削除

@@ -446,7 +446,7 @@ fn old_set_order(sets: &[PackSet], families: &BTreeMap<BrushSetFamily, Vec<Porta
     if families.is_empty() && layouts.is_empty() { return Vec::new(); }
     let ids: Vec<_> = (OWN_SET_FIRST..).zip(sets).collect();
     let mut memory = ToolMemory::default();
-    memory.sets.extend(ids.iter().map(|&(id, set)| (id, OwnSet { id, tool: set.tool, name: set.name.clone(), origin: set.origin, uid: Some(set.uid), generation: 0 })));
+    memory.sets.extend(ids.iter().map(|&(id, set)| (id, OwnSet { id, tool: set.tool, name: set.name.clone(), origin: set.origin, uid: Some(set.uid), generation: 0, show_under: None })));
     let local = |set: &PortableSetRef| match *set {
         PortableSetRef::Builtin(group) => Some(SetKey::Builtin(group)),
         PortableSetRef::Own(uid) => ids.iter().find(|(_, set)| set.uid == uid).map(|(id, _)| SetKey::Own(*id)),
@@ -663,6 +663,7 @@ impl ToolMemory {
             set_order: resolved.all_sets().iter().filter_map(|&set| self.portable_set_ref(set).ok()).collect(),
             members: self.members.iter().filter_map(|(&set, ids)| Some((self.portable_set_ref(set).ok()?, listed(ids)))).collect(),
             pins: listed(&self.pins),
+            show_under: self.sets.values().filter_map(|set| Some((PortableSetRef::Own(set.uid?), set.show_under?))).collect(),
             brushes: BTreeMap::new(),
         };
         for id in DefaultBrushPreset::ALL.into_iter().map(|preset| preset as u32).chain(self.brushes.keys().copied()) {
@@ -703,6 +704,7 @@ pub struct PackedBrush {
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct PackedLibrary {
     #[serde(default, deserialize_with = "lenient::vec")] pub set_order: Vec<PortableSetRef>,
+    #[serde(default, deserialize_with = "lenient::map", skip_serializing_if = "BTreeMap::is_empty")] pub show_under: BTreeMap<PortableSetRef, Tool>,
     #[serde(default, deserialize_with = "lenient::map_of_vecs", skip_serializing_if = "BTreeMap::is_empty")] pub members: BTreeMap<PortableSetRef, Vec<PortableBrushRef>>,
     #[serde(default, deserialize_with = "lenient::vec", skip_serializing_if = "Vec::is_empty")] pub pins: Vec<PortableBrushRef>,
     #[serde(default, deserialize_with = "lenient::map", skip_serializing_if = "BTreeMap::is_empty")] pub brushes: BTreeMap<PortableBrushRef, LibraryBrush>,
@@ -1242,7 +1244,7 @@ fn allocate_own_set(tools: &mut ToolMemory, tool: Tool, desired: &str, origin: O
     taken.insert(name.trim().to_lowercase());
     let id = tools.alloc_set_id()?;
     let key = SetKey::Own(id);
-    tools.sets.insert(id, OwnSet { id, tool, name, origin, uid: Some(uid), generation: 1 });
+    tools.sets.insert(id, OwnSet { id, tool, show_under: None, name, origin, uid: Some(uid), generation: 1 });
     if !tools.set_order.is_empty() {
         tools.set_order.push(key);
     }
@@ -1334,15 +1336,15 @@ pub(crate) fn apply_restore_backup(tools: &mut ToolMemory, pack: &BrushPack, mod
     let mut set_map: BTreeMap<_, _> = ToolGroup::ALL.into_iter().map(|g| (PortableSetRef::Builtin(g), SetKey::Builtin(g))).collect();
     let mut matched_sets = BTreeSet::new();
     for ps in &pack.sets {
-        let tool = library_tool(ps.tool);
+        let (tool, show_under) = (library_tool(ps.tool), library.show_under.get(&PortableSetRef::Own(ps.id)).copied());
         let id = match uid_index.resolve_set(ps.id, PortableIdentityMode::UniqueMatch).map_err(str::to_string)? {
             Some(local_id) => {
-                if let Some(ex) = tools.sets.get_mut(&local_id) && (ex.tool != tool || ex.name != ps.name || ex.origin != ps.origin) {
-                    (ex.tool, ex.name, ex.origin, ex.generation) = (tool, ps.name.clone(), ps.origin, ex.generation.wrapping_add(1));
+                if let Some(ex) = tools.sets.get_mut(&local_id) && (ex.tool != tool || ex.show_under != show_under || ex.name != ps.name || ex.origin != ps.origin) {
+                    (ex.tool, ex.show_under, ex.name, ex.origin, ex.generation) = (tool, show_under, ps.name.clone(), ps.origin, ex.generation.wrapping_add(1));
                 }
                 local_id
             }
-            None => { let id = tools.alloc_set_id()?; tools.sets.insert(id, OwnSet { id, tool, name: ps.name.clone(), origin: ps.origin, uid: Some(ps.id), generation: 1 }); id }
+            None => { let id = tools.alloc_set_id()?; tools.sets.insert(id, OwnSet { id, tool, show_under, name: ps.name.clone(), origin: ps.origin, uid: Some(ps.id), generation: 1 }); id }
         };
         matched_sets.insert(id); set_map.insert(PortableSetRef::Own(ps.id), SetKey::Own(id));
     }

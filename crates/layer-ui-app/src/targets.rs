@@ -111,6 +111,25 @@ impl ScenePartTables {
             MountedParts::Panel(panel, slot) => Some(Part::Panel(*panel, slot.hits.resolve_hit(hit)?)),
         }
     }
+    pub(crate) fn toolbar_control(&self, hit: LocalHit, snap: &layer_ui::UiSnapshot) -> Option<layer_ui::ToolbarControl> {
+        match self.resolve(hit)? {
+            Part::Header(HeaderPart::Item { item: HeaderItem::Tool { control }, .. }) if !snap.customization.header_editing => Some(*control),
+            Part::Phone(PhonePart::Tile(id)) => snap.phone_bar.as_deref()?.tiles.iter().find(|t| t.id == id)
+                .and_then(|t| match t.kind { layer_ui::PhoneTileKind::Control(c) => Some(c), _ => None }),
+            Part::Panel(_, PanelPart::ToolbarTile { control, .. }) => Some(*control),
+            _ => None,
+        }
+    }
+    pub(crate) fn show_under_target(
+        &self, hits: &SceneHits, rect_of: impl Fn(LocalHit) -> Option<Rect>, snap: &layer_ui::UiSnapshot, set: layer_ui::SetKey, pos: [f32; 2],
+    ) -> Option<(layer_ui::Tool, Rect)> {
+        snap.brush.library_destinations.iter().find(|row| row.key == set && row.can_show_under)?;
+        hits.iter_entries().find_map(|(_, _, _, &hit)| {
+            let layer_ui::ToolbarControl::Command { command } = self.toolbar_control(hit, snap)? else { return None };
+            let tool = command.paint_tool().filter(|tool| layer_ui::BrushSetFamily::Drawing.tools().contains(tool))?;
+            Some((tool, rect_of(hit).filter(|rect| rect.contains(pos))?))
+        })
+    }
     pub(crate) fn header(&self, hit: LocalHit) -> Option<HeaderPart> {
         if let Part::Header(part) = self.resolve(hit)? { Some(part.clone()) } else { None }
     }

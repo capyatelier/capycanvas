@@ -126,6 +126,9 @@ taps and list scrolling still wins along its scroll axis. Holding a brush or
 medium row without a menu arms dragging silently without consuming a still tap;
 moving after the hold drags immediately. A held toolbar tile still reorders;
 when it is released on the canvas past the 80-pixel line it takes a bubble too.
+Dropping an own brush set, from the Brushes drawer or Tool Set, on a Pen,
+Pencil, Paint Brush or Airbrush button shows the set under that tool and leaves no bubble
+(`ScenePartTables::show_under_target`).
 
 On desktop, a drag from any title-bar control moves the window after native
 slop; drawing tabs slide sideways and move the window from a steeper start

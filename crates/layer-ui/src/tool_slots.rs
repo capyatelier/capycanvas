@@ -309,7 +309,7 @@ impl ToolControlGroup {
         }
     }
     fn contains_in(self, variant: ToolVariant, faces: &crate::brush_library::LibraryFaces) -> bool {
-        use crate::brush_library::{BrushSetFamily, SetKey, library_tool};
+        use crate::brush_library::{BrushSetFamily, SetKey};
         let variant_set = match variant {
             ToolVariant::BrushGroup { group } => Some(SetKey::Builtin(group)),
             ToolVariant::BrushSet { set } => Some(set),
@@ -331,7 +331,7 @@ impl ToolControlGroup {
             } else if tool == Tool::Eraser && variant == command(CommandId::Eraser) {
                 true
             } else if let ToolVariant::BrushPreset { id } = variant {
-                faces.brush_face(id).is_some_and(|f| if tools::is_retouching(tool) { f.tool == tool } else { library_tool(f.tool) == library_tool(tool) })
+                faces.brush_face(id).is_some_and(|f| if tools::is_retouching(tool) { f.tool == tool } else { faces.brush_memory_tool(id, tool) == tool })
             } else {
                 false
             },
@@ -352,11 +352,7 @@ impl ToolControlGroup {
             Self::Navigation => matches!(state.layer_tools.tool, LayerCanvasTool::Hand | LayerCanvasTool::RotateView),
             Self::Selection => state.layer_tools.tool.selection_tool().is_some(),
             Self::Brush(tool) => state.layer_tools.tool == LayerCanvasTool::Paint
-                && if state.is_erasing() {
-                    tool == Tool::Eraser
-                } else {
-                    state.library_faces.brush_memory_tool(state.brush.preset, state.brush.tool) == tool
-                },
+                && state.shown_tool() == tool,
             Self::Drawing => state.layer_tools.tool == LayerCanvasTool::Paint
                 && !state.is_erasing()
                 && state.library_faces.brush_family(state.brush.preset, state.brush.tool) == Some(crate::BrushSetFamily::Drawing),
@@ -416,14 +412,14 @@ impl ToolSlotId {
     pub fn member_in_library(self, variant: ToolVariant, tools: &ToolMemory, resolved: &crate::brush_library::ResolvedLibrary) -> Option<ToolVariant> {
         self.member_for_resolved(
             variant,
-            |id| tools.exists(id).then(|| Some((tools.base_id(id), tools.effective_set(resolved, id)?, tools.operation_tool(id).ok()?))).flatten(),
+            |id| tools.exists(id).then(|| Some((tools.base_id(id), tools.effective_set(resolved, id)?, resolved.brush_memory_tool(tools, id).or_else(|| tools.operation_tool(id).ok())?))).flatten(),
             |set| resolved.tools_of_set(set),
         )
     }
     pub(crate) fn member_in(self, variant: ToolVariant, faces: &crate::brush_library::LibraryFaces) -> Option<ToolVariant> {
         self.member_for_resolved(
             variant,
-            |id| faces.brush_face(id).map(|f| (f.base, f.set, f.tool)).or_else(|| {
+            |id| faces.brush_face(id).map(|f| (f.base, f.set, faces.brush_memory_tool(id, f.tool))).or_else(|| {
                 let base = faces.fallback_brush(id)?;
                 Some((base, crate::brush_library::SetKey::Builtin(tools::group(base)), tools::tool(base)))
             }),
@@ -1121,8 +1117,9 @@ impl<R: CanvasRenderer> UiSession<R> {
     }
 
     fn group_tool_set(&self, group: ToolControlGroup, anchor: Option<DrawerAnchor>) -> ToolSetView {
-        let mut view = self.mark_path_brushes(tools::view_in(
+        let mut view = self.mark_path_brushes(tools::view(
             &self.state.brush,
+            self.state.shown_tool(),
             self.layer_interaction.tool,
             &self.tools,
             &self.state.library_faces.resolved,
@@ -1211,8 +1208,9 @@ impl<R: CanvasRenderer> UiSession<R> {
 
     pub(super) fn current_tool_set(&self) -> ToolSetView {
         let Some((group, anchor)) = self.active_tool_group() else {
-            let mut view = self.mark_path_brushes(tools::view_in(
+            let mut view = self.mark_path_brushes(tools::view(
                 &self.state.brush,
+                self.state.shown_tool(),
                 self.layer_interaction.tool,
                 &self.tools,
                 &self.state.library_faces.resolved,

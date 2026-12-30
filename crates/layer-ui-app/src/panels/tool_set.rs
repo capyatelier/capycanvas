@@ -39,6 +39,7 @@ enum ChoiceDragKind {
 enum ToolSetDrop {
     ReorderSet { slot: ctk::DropSlot },
     MoveBrush { set: SetKey, rect: Rect },
+    ShowUnder { set: SetKey, tool: layer_ui::Tool, rect: Rect },
 }
 
 pub struct ToolSetPanel {
@@ -64,6 +65,9 @@ impl ToolSetPanel {
         }
     }
     pub(crate) fn is_tearing(&self) -> bool { self.press.as_ref().is_some_and(|press| press.pulled) }
+    pub(super) fn show_under_rect(&self) -> Option<Rect> {
+        match self.press.as_ref()?.drop? { ToolSetDrop::ShowUnder { rect, .. } => Some(rect), _ => None }
+    }
     pub(super) fn view(panel: Panel, snapshot: &UiSnapshot) -> &ToolSetView {
         snapshot.brush.tool_panels.view(panel, &snapshot.brush.tool_set)
     }
@@ -128,7 +132,7 @@ impl PanelModule for ToolSetPanel {
                         let local = slot.rect.translate(0.0, offset);
                         paint_tool_set_chip_drop_hint(&mut ctx.paint, ctx.theme, local, slot.after);
                     }
-                    None => {}
+                    Some(ToolSetDrop::ShowUnder { .. }) | None => {}
                 }
             }
         };
@@ -232,9 +236,21 @@ impl PanelModule for ToolSetPanel {
                         };
                     }
                 }
-                if !inside && press.internal_drag {
-                    press.internal_drag = false;
-                    press.drop = None;
+                press.internal_drag = false;
+                press.drop = match (kind, ctx.snapshot) {
+                    (ChoiceDragKind::Set { key: set, .. }, Some(snap)) if !inside => ctx.parts
+                        .show_under_target(ctx.hits, |hit| ctx.hits.rect_of(ctx.scroll_offsets, &hit), snap, set, event.pos)
+                        .map(|(tool, rect)| ToolSetDrop::ShowUnder { set, tool, rect }),
+                    _ => None,
+                };
+                if let Some(ToolSetDrop::ShowUnder { set, tool, .. }) = press.drop
+                    && let Some(ctk::ReorderStep::Dropped(_)) = press.reorder.track(event, || 0).intents_iter().next()
+                {
+                    self.press = None;
+                    let mut update = Update::consumed().with_release().with_rebuild();
+                    if let Some(cancel) = ctx.bubbles.cancel_pull_intent(event.pos, event.viewport) { update.push_intent(cancel); }
+                    update.push_intent(AppIntent::from(UiAction::BrushLibrary { action: BrushLibraryAction::ShowSetUnder { set, tool: Some(tool) } }));
+                    return update;
                 }
                 let (live, placements) = ctx.snapshot.map_or((&[][..], &[][..]), |s| (&s.bubbles[..], &s.bubble_placements[..]));
                 let (step, mut update) = ctx.bubbles.track_pull(event, live, placements, || { *ctx.next_action_seq += 1; *ctx.next_action_seq - 1 });
@@ -341,7 +357,7 @@ fn paint_plus_chip(ctx: &mut PanelContentContext<'_>, rect: Rect) {
     let label = loc.text(layer_ui::MessageId::BRUSH_LIBRARY_NEW_OR_MANAGE);
     let state = ctx.interaction_for_part(&PanelPartKey::Menu(key), None);
     paint_tool_set_plus_chip(&mut ctx.paint, ctx.theme, rect, state);
-    let model = layer_ui::tool_set_plus_menu(ctx.snapshot.brush.brush.tool, loc);
+    let model = layer_ui::tool_set_plus_menu(ctx.snapshot.brush.shown_tool, loc);
     bind_context_menu(ctx, rect, key, &label, Default::default(), model);
 }
 

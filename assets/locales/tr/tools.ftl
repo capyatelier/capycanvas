@@ -714,6 +714,7 @@ brush-library-new-set = Yeni Set
 brush-library-imported-set = İçe Aktarılan Fırçalar
 brush-library-set-name-taken = Başka bir set bu adı kullanıyor
 brush-library-duplicate-set = Seti Çoğalt
+brush-library-show-under = Şunun Altında Göster
 brush-library-delete-set = Seti Sil
 brush-library-pin = Favorilere Ekle
 brush-library-unpin = Favorilerden Kaldır

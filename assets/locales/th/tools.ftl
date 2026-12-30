@@ -711,6 +711,7 @@ brush-library-new-set = ชุดใหม่
 brush-library-imported-set = แปรงนำเข้า
 brush-library-set-name-taken = มีชุดอื่นใช้ชื่อนี้อยู่แล้ว
 brush-library-duplicate-set = ทำซ้ำชุด
+brush-library-show-under = แสดงในเครื่องมือ
 brush-library-delete-set = ลบชุด
 brush-library-pin = เพิ่มในรายการโปรด
 brush-library-unpin = ลบออกจากรายการโปรด

@@ -714,6 +714,7 @@ brush-library-new-set = Neues Set
 brush-library-imported-set = Importierte Pinsel
 brush-library-set-name-taken = Ein anderes Set hat diesen Namen
 brush-library-duplicate-set = Set duplizieren
+brush-library-show-under = Anzeigen unter
 brush-library-delete-set = Set löschen
 brush-library-pin = Zu Favoriten hinzufügen
 brush-library-unpin = Aus Favoriten entfernen

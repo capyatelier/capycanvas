@@ -3361,7 +3361,10 @@ impl<R: CanvasRenderer> UiSession<R> {
             CommandId::Eraser => id.icon(),
             CommandId::ZenMode => Some(self.state.settings.zen_icon.icon()),
             CommandId::Fullscreen if self.state.fullscreen => Some("fullscreen-exit"),
-            _ => self.tools.command_preset_in(&self.state.library_faces.resolved, id, &self.state.brush, self.layer_interaction.tool).map(|preset| tools::icon(self.tools.base_id(preset))).or_else(||id.icon()),
+            _ => {
+                let resolved = &self.state.library_faces.resolved;
+                self.tools.command_preset_in(resolved, id, &self.state.brush, self.layer_interaction.tool).map(|preset| resolved.button_icon(&self.tools, preset)).or_else(|| id.icon())
+            }
         }
     }
     /// Zen keeps a column open unless it shows a panel Zen keeps visible.
@@ -9410,13 +9413,11 @@ impl<R: CanvasRenderer> UiSession<R> {
         set: crate::brush_library::SetKey,
         require_active_tool: bool,
     ) -> GateResult<(u32, bool)> {
-        if require_active_tool {
-            let active_tool = crate::brush_library::library_tool(self.state.brush.tool);
-            if self.layer_interaction.tool != LayerCanvasTool::Paint
-                || !self.state.library_faces.resolved.set_has_tool(set, active_tool)
-            {
-                return Err("This group belongs to another tool".into());
-            }
+        if require_active_tool
+            && (self.layer_interaction.tool != LayerCanvasTool::Paint
+                || !self.state.library_faces.resolved.set_has_tool(set, self.state.shown_tool()))
+        {
+            return Err("This group belongs to another tool".into());
         }
         let (id, _, notice) = self
             .tools

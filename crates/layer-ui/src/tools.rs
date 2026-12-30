@@ -1026,6 +1026,9 @@ impl crate::UiState {
     pub(crate) fn is_erasing(&self) -> bool {
         self.brush.tool == Tool::Eraser
     }
+    pub(crate) fn shown_tool(&self) -> Tool {
+        if self.is_erasing() { Tool::Eraser } else { self.library_faces.brush_memory_tool(self.brush.preset, self.brush.tool) }
+    }
     pub(crate) fn is_borrowed_eraser(&self) -> bool {
         self.is_erasing()
             && !self.library_faces.brush_face(self.brush.preset).is_some_and(|f| f.tool == Tool::Eraser)
@@ -1063,13 +1066,9 @@ pub(crate) fn is_retouching(tool: Tool) -> bool {
     matches!(tool, Tool::Clone | Tool::Heal | Tool::SpotHeal)
 }
 
-pub(crate) fn view(brush: &BrushState, canvas_tool: LayerCanvasTool, memory: &ToolMemory, show_changed: bool, localizer: &Localizer) -> ToolSetView {
-    let resolved = crate::brush_library::ResolvedLibrary::of(memory);
-    view_in(brush, canvas_tool, memory, &resolved, show_changed, localizer)
-}
-
-pub(crate) fn view_in(
+pub(crate) fn view(
     brush: &BrushState,
+    shown_tool: Tool,
     canvas_tool: LayerCanvasTool,
     memory: &ToolMemory,
     resolved: &crate::brush_library::ResolvedLibrary,
@@ -1107,7 +1106,6 @@ pub(crate) fn view_in(
         return ToolSetView { edit: None, groups: Vec::new(), subtools: vec![item] };
     }
     let active_set = resolved.set_of(brush.preset).unwrap_or_else(|| crate::brush_library::SetKey::Builtin(group(brush.base)));
-    let active_tool = crate::brush_library::library_tool(brush.tool);
     let item = |id: u32, label: Arc<str>| ToolSetItem { enabled: true, disabled_reason: None, tooltip: None,
         label,
         icon: icon(memory.base_id(id)),
@@ -1129,7 +1127,7 @@ pub(crate) fn view_in(
     {
         subtools.push(item(brush.preset, label));
     }
-    let mut visible_sets = resolved.sets_of(active_tool).to_vec();
+    let mut visible_sets = resolved.sets_of(shown_tool).to_vec();
     if !visible_sets.contains(&active_set) {
         visible_sets.push(active_set);
     }
@@ -2237,6 +2235,7 @@ impl ToolMemory {
         });
         for set in self.sets.values_mut() {
             set.tool = crate::brush_library::library_tool(set.tool);
+            set.show_under = set.show_under.filter(|tool| crate::BrushSetFamily::Drawing.tools().contains(tool));
         }
         let live_sets = &self.sets;
         self.deleted_set_uids.retain(|&id, _| {
@@ -2857,12 +2856,13 @@ mod tests {
     fn medium_icons_survive_categories_subtools_and_toolbar_customization() {
         let catalog = ui_catalog();
         let icons: std::collections::BTreeSet<_> = ToolGroup::ALL.map(ToolGroup::icon).into();
+        let memory = ToolMemory::default();
         assert_eq!(icons.len(), ToolGroup::ALL.len(), "Different media must remain distinguishable");
         for category in &catalog.brush_categories {
             assert!(crate::icon_ships(category.icon));
             for choice in &category.brushes {
                 let brush = BrushState { preset: choice.id, base: choice.id, tool: tool(choice.id), diameter: 10., opacity: 1., color: [0., 0., 0., 1.] };
-                let view = view(&brush, LayerCanvasTool::Paint, &ToolMemory::default(), false, &Localizer::shared(UiLanguage::English));
+                let view = view(&brush, brush.tool, LayerCanvasTool::Paint, &memory, &crate::ResolvedLibrary::of(&memory), false, &Localizer::shared(UiLanguage::English));
                 let selected = view.groups.iter().find(|g| g.selected).unwrap();
                 assert_eq!((&selected.label, selected.icon), (&category.label, category.icon));
                 assert_eq!(view.subtools.iter().find(|b| b.selected).unwrap().icon, choice.icon);
@@ -2873,6 +2873,7 @@ mod tests {
 
     #[test]
     fn non_painting_modes_have_distinct_packaged_icons() {
+        let memory = ToolMemory::default();
         let brush = BrushState { preset: Tool::Pen.default_preset(), base: Tool::Pen.default_preset(), tool: Tool::Pen, diameter: 10., opacity: 1., color: [0., 0., 0., 1.] };
         for tool in [
             LayerCanvasTool::Gradient {shape:layer_core::GradientShape::Linear},
@@ -2884,7 +2885,7 @@ mod tests {
             LayerCanvasTool::Ruler { kind: RulerKind::Straight },
             LayerCanvasTool::Move,
         ] {
-            let view = view(&brush, tool, &ToolMemory::default(), false, &Localizer::shared(UiLanguage::English));
+            let view = view(&brush, brush.tool, tool, &memory, &crate::ResolvedLibrary::of(&memory), false, &Localizer::shared(UiLanguage::English));
             for items in [&view.groups, &view.subtools] {
                 let unique: std::collections::BTreeSet<_> = items.iter().map(|i| i.icon).collect();
                 assert_eq!(unique.len(), items.len(), "{tool:?}: each mode needs its own meaning");
@@ -3200,6 +3201,7 @@ mod tests {
             id: 1,
             name: "Favourites".into(),
             tool: Tool::Brush,
+            show_under: None,
             origin: None,
             uid: None,
             generation: 0,

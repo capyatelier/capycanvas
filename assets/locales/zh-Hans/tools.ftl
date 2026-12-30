@@ -712,6 +712,7 @@ brush-library-new-set = 新建画笔组
 brush-library-imported-set = 已导入的画笔
 brush-library-set-name-taken = 已有同名的画笔组
 brush-library-duplicate-set = 复制画笔组
+brush-library-show-under = 归入工具
 brush-library-delete-set = 删除画笔组
 brush-library-pin = 添加到收藏
 brush-library-unpin = 从收藏移除

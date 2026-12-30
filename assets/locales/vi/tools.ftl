@@ -712,6 +712,7 @@ brush-library-new-set = Bộ mới
 brush-library-imported-set = Cọ đã nhập
 brush-library-set-name-taken = Đã có bộ khác dùng tên này
 brush-library-duplicate-set = Nhân bản bộ
+brush-library-show-under = Hiển thị trong
 brush-library-delete-set = Xóa bộ
 brush-library-pin = Thêm vào mục yêu thích
 brush-library-unpin = Xóa khỏi mục yêu thích

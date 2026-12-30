@@ -827,6 +827,9 @@ impl HostState {
     pub(crate) fn live_scroll_offset(&self, key: ScrollAreaKey) -> Option<f32> { self.scroll_views().find(|view| view.key() == key).map(ScrollView::held_offset_y) }
     #[cfg(test)]
     pub(crate) fn requested_scroll_offset(&self, key: ScrollAreaKey) -> Option<f32> { self.scroll_views().find(|view| view.key() == key).map(ScrollView::offset_y) }
+    pub(crate) fn show_under_rect(&self) -> Option<Rect> {
+        self.brush_settings.library.show_under_rect().or_else(|| self.panels.show_under_rect())
+    }
     pub(crate) fn presented_snapshot<'a>(&'a self, layout: &'a LayoutTree) -> Option<&'a UiSnapshot> {
         presented_snapshot_in(self.has_presented_scene, self.snapshot.as_deref(), layout)
     }
@@ -1270,6 +1273,7 @@ impl WorkspaceHost {
         changed && visible
     }
     #[cfg(test)] pub(crate) fn popup_viewport(&self) -> Rect { self.state.popups.viewport() }
+    #[cfg(test)] pub(crate) fn show_under_rect(&self) -> Option<Rect> { self.state.show_under_rect() }
     #[cfg(test)] pub(crate) fn has_contact(&self) -> bool { self.components.contact().is_some() }
     #[cfg(test)] pub(crate) fn has_pressed(&self) -> bool { self.components.pressed().is_some() }
     pub(crate) fn mounted_popover_scope(&self) -> Option<ctk::FocusScopeId> {
@@ -2642,15 +2646,7 @@ impl WorkspaceHost {
         };
         match animating.target() {
             ctk::ScreenTarget::Primary => {
-                let control = match (layout.parts.header(routed.target), layout.parts.phone(routed.target), layout.parts.panel(routed.target)) {
-                    (Some(HeaderPart::Item { item: layer_ui::HeaderItem::Tool { control }, .. }), _, _) if !snap.customization.header_editing => Some(control),
-                    (_, Some(layer_ui_kit::components::header::phone::PhonePart::Tile(id)), _) => snap.phone_bar.as_deref()
-                        .and_then(|bar| bar.tiles.iter().find(|t| t.id == id))
-                        .and_then(|t| match t.kind { layer_ui::PhoneTileKind::Control(c) => Some(c), _ => None }),
-                    (_, _, Some((_, crate::panels::PanelPart::ToolbarTile { control, .. }))) => Some(control),
-                    _ => None,
-                };
-                control.is_some_and(layer_ui::ToolbarControl::returns_to_gallery)
+                layout.parts.toolbar_control(routed.target, snap).is_some_and(layer_ui::ToolbarControl::returns_to_gallery)
             }
             ctk::ScreenTarget::Secondary => {
                 let Some(leaving_key) = animating.hero_key().filter(|&k| k != 0) else {

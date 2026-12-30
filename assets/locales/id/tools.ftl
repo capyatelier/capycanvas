@@ -874,6 +874,7 @@ brush-library-new-set = Set Baru
 brush-library-imported-set = Kuas Impor
 brush-library-set-name-taken = Set lain sudah memakai nama ini
 brush-library-duplicate-set = Duplikat Set
+brush-library-show-under = Tampilkan di Alat
 brush-library-delete-set = Hapus Set
 brush-library-pin = Tambahkan ke Favorit
 brush-library-unpin = Hapus dari Favorit

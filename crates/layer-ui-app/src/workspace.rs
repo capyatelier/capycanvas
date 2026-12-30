@@ -18,7 +18,7 @@ use layer_ui_kit::components::surface::{
     DockTabFrame, DockTabNodes, CollapsedRailFrame, RailIconBinding, paint_collapsed_rail,
     bind_panel_shell, declare_group_grip, dock_panel_shell, group_grip_rects, PanelShellNode, panel_bridge_surface, panel_grip, status_bubble_pill,
 };
-use layer_ui_kit::components::controls::ToolbarButton;
+use layer_ui_kit::components::controls::{ToolbarButton, tile_radii};
 use layer_ui_kit::components::dock::{ColumnGive, DockTabSnapshot, DockTabScroll, DockTabInput, MountedDockTabStrip, DockLayoutMotion, DockMotionId};
 use layer_ui_kit::{
     CapySurface, CapyTheme, bounds_to_rect,
@@ -1350,19 +1350,20 @@ pub(crate) fn build_workspace(inputs: &mut crate::scene::BuildInputs<'_, '_>, ou
     inputs.publish((mount, table), |ctx, (mount, parts)| ctx.state().parts_builder.publish(mount, crate::targets::MountedParts::Workspace(parts)));
 }
 
-fn drop_hint_rect(ctx: &CapyCtx<'_>) -> Option<Rect> {
+fn drop_hint(ctx: &CapyCtx<'_>) -> Option<(Rect, Option<ctk_scene::Radii>)> {
     let snap = ctx.frame().snapshot?;
     let hint = snap
         .customization
         .quick_menu_drag
         .as_ref()
         .and_then(|d| d.drop_hint.as_ref())
-        .or_else(|| ctx.state().workspace.drag_presentation(snap)?.drop_hint.as_ref())?;
-    let rect = bounds_to_rect(hint.bounds);
-    (!rect.is_empty()).then_some(rect)
+        .or_else(|| ctx.state().workspace.drag_presentation(snap)?.drop_hint.as_ref());
+    let shown = hint.map(|hint| (bounds_to_rect(hint.bounds), None))
+        .or_else(|| ctx.state().show_under_rect().map(|rect| (rect, Some(tile_radii(rect, None)))));
+    shown.filter(|(rect, _)| !rect.is_empty())
 }
 pub(crate) fn drop_hint_visible(ctx: &CapyCtx<'_>) -> bool {
-    drop_hint_rect(ctx).is_some()
+    drop_hint(ctx).is_some()
         || ctx.state().workspace.dragged_tile().is_some()
         || ctx.frame().snapshot.is_some_and(|s| s.customization.quick_menu_drag.is_some())
 }
@@ -1382,9 +1383,13 @@ fn carried_control(state: &HostState, snap: &UiSnapshot) -> Option<layer_ui::Too
 
 pub(crate) fn build_drop_hint(inputs: &mut crate::scene::BuildInputs<'_, '_>, out: &mut CapyPaintCtx<'_>) {
     let theme = inputs.read(|ctx| ctx.frame().theme);
-    let hint = inputs.read(drop_hint_rect);
-    let mut covered = hint.unwrap_or(Rect::ZERO);
-    if let Some(rect) = hint { ctk::DropIndicator { rect }.paint(out, &theme); }
+    let hint = inputs.read(drop_hint);
+    let mut covered = hint.map_or(Rect::ZERO, |(rect, _)| rect);
+    match hint {
+        Some((rect, Some(radii))) => ctk::DropIndicator { rect }.paint_rounded(out, &theme, radii),
+        Some((rect, None)) => ctk::DropIndicator { rect }.paint(out, &theme),
+        None => {}
+    }
     let has_overlay = inputs.read(|ctx| ctx.frame().snapshot.is_some_and(|s| s.customization.quick_menu_drag.is_some()));
     let ghost = inputs.read(|ctx| ctx.state().workspace.dragged_tile());
     if !has_overlay && ghost.is_none() {

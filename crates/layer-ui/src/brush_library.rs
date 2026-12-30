@@ -174,6 +174,8 @@ impl<'de> Deserialize<'de> for SetKey {
 pub struct OwnSet {
     pub id: u32,
     pub tool: Tool,
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::lenient::or_default")]
+    pub show_under: Option<Tool>,
     pub name: String,
     #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::lenient::or_default")]
     pub origin: Option<ToolGroup>,
@@ -304,6 +306,7 @@ pub enum BrushLibraryAction {
     RenameSet { set: SetKey, name: String },
     DuplicateSet { set: SetKey },
     DeleteSet { set: SetKey },
+    ShowSetUnder { set: SetKey, tool: Option<Tool> },
     ReorderSet { set: SetKey, to_index: usize },
     StepSet { set: SetKey, delta: i32 },
     MoveBrushes { ids: Arc<[u32]>, destination: SetKey, index: Option<usize> },
@@ -340,6 +343,7 @@ impl BrushLibraryAction {
             Self::RenameSet { set, name } => BrushLibraryOp::RenameSet { set, name },
             Self::DuplicateSet { set } => BrushLibraryOp::DuplicateSet { set },
             Self::DeleteSet { set } => BrushLibraryOp::DeleteSet { set },
+            Self::ShowSetUnder { set, tool } => BrushLibraryOp::ShowSetUnder { set, tool },
             Self::ReorderSet { set, to_index } => BrushLibraryOp::ReorderSet { set, to_index, family: None, tool: None },
             Self::StepSet { set, delta } => BrushLibraryOp::StepSet { set, delta, family: None, tool: None },
             Self::MoveBrushes { ids, destination, index } => BrushLibraryOp::MoveBrushes { ids: ids.to_vec(), destination, index },
@@ -440,8 +444,8 @@ pub(crate) fn seed_set_order_from_legacy(
     out
 }
 
-fn compute_own_set_tools(memory: &ToolMemory, members: &[u32], fallback_tool: Tool) -> (Vec<Tool>, Tool) {
-    let fallback = library_tool(fallback_tool);
+fn compute_own_set_tools(memory: &ToolMemory, members: &[u32], fallback_tool: Tool, show_under: Option<Tool>) -> (Vec<Tool>, Tool) {
+    let fallback = show_under.unwrap_or_else(|| library_tool(fallback_tool));
     if members.is_empty() {
         return (vec![fallback], fallback);
     }
@@ -461,6 +465,7 @@ fn compute_own_set_tools(memory: &ToolMemory, members: &[u32], fallback_tool: To
             best_drawing = Some((tool, count));
         }
     }
+    let best_drawing = best_drawing.map(|(tool, count)| (show_under.unwrap_or(tool), count));
     if let Some((dom_drawing, _)) = best_drawing {
         tools_list.push(dom_drawing);
     }
@@ -562,9 +567,9 @@ impl ResolvedLibrary {
                     (vec![t], t)
                 }
                 SetKey::Own(id) => {
-                    let fallback = memory.sets.get(&id).map_or(Tool::Brush, |s| s.tool);
+                    let (fallback, show_under) = memory.sets.get(&id).map_or((Tool::Brush, None), |s| (s.tool, s.show_under));
                     let members = resolved.set_brushes.get(&set).map_or(&[][..], Vec::as_slice);
-                    compute_own_set_tools(memory, members, fallback)
+                    compute_own_set_tools(memory, members, fallback, show_under)
                 }
             };
             for &t in &tools_list {
@@ -609,6 +614,9 @@ impl ResolvedLibrary {
     pub fn can_erase(&self, id: u32) -> bool { self.eraser_eligible.contains(&id) }
     pub fn set_in_family(&self, set: SetKey, family: BrushSetFamily) -> bool {
         self.sets_of_family(family).contains(&set)
+    }
+    pub fn can_show_under(&self, set: SetKey) -> bool {
+        set.is_own() && (self.brushes_of(set).is_empty() || self.set_in_family(set, BrushSetFamily::Drawing))
     }
     pub fn primary_family_of_set(&self, set: SetKey) -> Option<BrushSetFamily> {
         self.primary_tool_of_set(set).and_then(BrushSetFamily::of_tool)
@@ -658,15 +666,20 @@ impl ResolvedLibrary {
         if self.set_has_tool(set, base_tool) {
             return Some(base_tool);
         }
-        if base_tool == Tool::Eraser {
-            return None;
-        }
-        self.primary_tool_of_set(set)
+        let family = BrushSetFamily::of_tool(base_tool)?;
+        self.tools_of_set(set).iter().copied().find(|&tool| BrushSetFamily::of_tool(tool) == Some(family))
+            .or_else(|| self.primary_tool_of_set(set))
     }
     pub fn brush_memory_tool(&self, memory: &ToolMemory, id: u32) -> Option<Tool> {
         let set = memory.effective_set(self, id)?;
         let base_tool = memory.operation_tool(id).ok()?;
         self.brush_memory_tool_for(set, base_tool)
+    }
+    pub(crate) fn button_icon(&self, memory: &ToolMemory, id: u32) -> &'static str {
+        match (self.brush_memory_tool(memory, id), memory.tool_of(id)) {
+            (Some(shown), Some(own)) if shown != own => library_tool_icon(shown),
+            _ => tools::icon(memory.base_id(id)),
+        }
     }
     pub fn recent_brushes(&self, memory: &ToolMemory) -> Vec<(u32, bool)> {
         self.recent_brushes_in(memory, None)
@@ -1259,7 +1272,7 @@ fn same_recipe(id: u32, a: &OwnBrush, b: &OwnBrush) -> bool {
 }
 
 fn same_own_set(a: &OwnSet, b: &OwnSet) -> bool {
-    a.id == b.id && a.tool == b.tool && a.name == b.name && a.origin == b.origin && a.generation == b.generation
+    a.id == b.id && a.tool == b.tool && a.show_under == b.show_under && a.name == b.name && a.origin == b.origin && a.generation == b.generation
 }
 
 fn restore_remembered_map<K: Ord + Copy, V: PartialEq + Clone>(current: &mut BTreeMap<K, V>, delta: &MapDelta<K, V>, redo: bool) {
@@ -1332,6 +1345,8 @@ pub struct BrushHistoryPatch {
     pub sets: MapDelta<u32, OwnSet>,
     #[serde(default, with = "u32_map", skip_serializing_if = "BTreeMap::is_empty")]
     pub set_names: BTreeMap<u32, (String, String)>,
+    #[serde(default, with = "u32_map", skip_serializing_if = "BTreeMap::is_empty")]
+    pub set_show_under: MapDelta<u32, Tool>,
     #[serde(default, with = "u32_map", skip_serializing_if = "BTreeMap::is_empty")]
     pub set_generations: BTreeMap<u32, (u64, u64)>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -1413,6 +1428,7 @@ impl BrushHistoryPatch {
         }
         let mut sets = BTreeMap::new();
         let mut set_names = BTreeMap::new();
+        let mut set_show_under = BTreeMap::new();
         let mut set_generations = BTreeMap::new();
         for &id in before.sets.keys().chain(after.sets.keys()) {
             match (before.sets.get(&id), after.sets.get(&id)) {
@@ -1420,6 +1436,7 @@ impl BrushHistoryPatch {
                 (None, Some(a)) => { sets.entry(id).or_insert((None, Some(strip_set_uid(a.clone())))); }
                 (Some(b), Some(a)) => {
                     if b.name != a.name { set_names.entry(id).or_insert((b.name.clone(), a.name.clone())); }
+                    if b.show_under != a.show_under { set_show_under.insert(id, (b.show_under, a.show_under)); }
                     if b.generation != a.generation { set_generations.entry(id).or_insert((b.generation, a.generation)); }
                 }
                 _ => {}
@@ -1485,6 +1502,7 @@ impl BrushHistoryPatch {
             brush_names,
             sets,
             set_names,
+            set_show_under,
             set_generations,
             set_order_positions,
             set_order,
@@ -1543,6 +1561,9 @@ impl BrushHistoryPatch {
         }
         for (&id, (b, a)) in &self.set_names {
             if current.sets.get(&id).map(|s| &s.name) != Some(if redo { b } else { a }) { return false; }
+        }
+        for (&id, (b, a)) in &self.set_show_under {
+            if current.sets.get(&id).map(|s| &s.show_under) != Some(if redo { b } else { a }) { return false; }
         }
         if !check_order_deltas(
             &self.set_order_positions, redo,
@@ -1675,6 +1696,9 @@ impl BrushHistoryPatch {
         for (&id, (b, a)) in &self.set_names {
             if let Some(set) = current.sets.get_mut(&id) { set.name = if redo { a.clone() } else { b.clone() }; }
         }
+        for (&id, &(b, a)) in &self.set_show_under {
+            if let Some(set) = current.sets.get_mut(&id) { set.show_under = if redo { a } else { b }; }
+        }
         for (&id, &(bg, ag)) in &self.set_generations {
             if let Some(set) = current.sets.get_mut(&id) { step_generation(&mut set.generation, bg, ag, redo); }
         }
@@ -1734,6 +1758,7 @@ pub enum BrushLibraryOp {
     RenameSet { set: SetKey, name: String },
     DuplicateSet { set: SetKey },
     DeleteSet { set: SetKey },
+    ShowSetUnder { set: SetKey, tool: Option<Tool> },
     ReorderSet {
         set: SetKey,
         to_index: usize,
@@ -1944,6 +1969,12 @@ impl BrushLibraryOp {
                 touched.pins = deleted.iter().map(|&(id, _)| id).collect();
                 (r.changed, r.label, r.target_set) = (true, format_name_msg(l, MessageId::BRUSH_LIBRARY_STEP_DELETE, &name), Some(*set));
                 r.effect = BrushOpEffect::Deleted { brushes: deleted.clone(), source_tool: Some(source_tool), notice: format_name_msg(l, MessageId::BRUSH_SETTINGS_DELETED, &name) };
+            }
+            Self::ShowSetUnder { set, tool } => {
+                let name = ResolvedLibrary::of(tools).set_label(tools, *set, l);
+                if tools.show_set_under(*set, *tool)? {
+                    (r.changed, r.label, r.target_set) = (true, format_name_msg(l, MessageId::BRUSH_LIBRARY_STEP_MOVE, &name), Some(*set));
+                }
             }
             Self::ReorderSet { set, to_index, family, tool } => {
                 let name = ResolvedLibrary::of(tools).set_label(tools, *set, l);
@@ -2415,6 +2446,8 @@ pub struct LibrarySetDestination {
     pub label: Arc<str>,
     pub own: bool,
     pub count: usize,
+    pub show_under: Option<Tool>,
+    pub can_show_under: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -2475,6 +2508,8 @@ pub(crate) fn build_destinations(tools: &ToolMemory, resolved: &ResolvedLibrary,
         label: resolved.set_label(tools, key, l),
         own: key.is_own(),
         count: resolved.brushes_of(key).len(),
+        show_under: match key { SetKey::Own(id) => tools.sets.get(&id).and_then(|set| set.show_under), SetKey::Builtin(_) => None },
+        can_show_under: resolved.can_show_under(key),
     }).collect()
 }
 
@@ -2507,8 +2542,7 @@ impl BrushLibraryView {
     }
 
     pub fn set_menu(&self, set: SetKey, loc: &Localizer) -> Option<crate::ContextMenu> {
-        let row = self.sets.iter().find(|r| r.key == set)?;
-        build_set_context_menu(row, self.share_preferred, loc)
+        Some(build_set_context_menu(self.destinations.iter().find(|s| s.key == set)?, self.share_preferred, loc))
     }
 
     pub fn destination_submenu(&self, ids: &[u32], loc: &Localizer) -> crate::ContextMenuItem {
@@ -2616,10 +2650,10 @@ pub(crate) fn export_other_apps_menu(
 }
 
 pub(crate) fn build_set_context_menu(
-    row: &LibrarySetRow,
+    row: &LibrarySetDestination,
     share_preferred: bool,
     loc: &Localizer,
-) -> Option<crate::ContextMenu> {
+) -> crate::ContextMenu {
     let set = row.key;
     let mut sections = Vec::new();
     let mut top = Vec::new();
@@ -2627,6 +2661,16 @@ pub(crate) fn build_set_context_menu(
         top.push(crate::ContextMenuItem::command(loc.text(MessageId::BRUSH_MENU_RENAME).to_string(), lib_action(BrushLibraryAction::BeginRenameSet { set })));
     }
     top.push(crate::ContextMenuItem::command(loc.text(MessageId::BRUSH_LIBRARY_DUPLICATE_SET).to_string(), lib_action(BrushLibraryAction::DuplicateSet { set })));
+    if row.own {
+        let choice = |tool: Option<Tool>| {
+            let label = tool.map_or_else(|| loc.text(MessageId::SETTINGS_CURSOR_AUTOMATIC), |tool| library_tool_label(tool, loc));
+            crate::ContextMenuItem::command(label.to_string(), lib_action(BrushLibraryAction::ShowSetUnder { set, tool })).radio(row.show_under == tool)
+        };
+        let tools = BrushSetFamily::Drawing.tools().iter().map(|&tool| choice(Some(tool))).collect();
+        let mut show_under = crate::ContextMenuItem::submenu(&loc.text(MessageId::BRUSH_LIBRARY_SHOW_UNDER), vec![vec![choice(None)], tools]);
+        show_under.enabled = row.can_show_under;
+        top.push(show_under);
+    }
     sections.push(top);
 
     let export_msg = if share_preferred { MessageId::BRUSH_LIBRARY_SHARE_SET } else { MessageId::BRUSH_LIBRARY_EXPORT_SET };
@@ -2642,7 +2686,7 @@ pub(crate) fn build_set_context_menu(
             lib_action(BrushLibraryAction::DeleteSet { set }),
         )]);
     }
-    Some(crate::ContextMenu { title: row.label.to_string(), sections })
+    crate::ContextMenu { title: row.label.to_string(), sections }
 }
 
 fn dedup_ids(ids: &[u32]) -> Vec<u32> {
@@ -2728,7 +2772,7 @@ impl ToolMemory {
         let name = self.free_set_name(&l.text(MessageId::BRUSH_LIBRARY_NEW_SET), l);
         let id = self.alloc_set_id()?;
         let key = SetKey::Own(id);
-        self.sets.insert(id, OwnSet { id, tool, name, origin: None, uid: None, generation: 0 });
+        self.sets.insert(id, OwnSet { id, tool, show_under: None, name, origin: None, uid: None, generation: 0 });
         if !self.set_order.is_empty() {
             self.set_order.push(key);
         }
@@ -2747,17 +2791,35 @@ impl ToolMemory {
         Ok(())
     }
 
+    pub fn show_set_under(&mut self, set: SetKey, tool: Option<Tool>) -> Result<bool, String> {
+        let resolved = ResolvedLibrary::of(self);
+        if !resolved.can_show_under(set) || tool.is_some_and(|tool| !BrushSetFamily::Drawing.tools().contains(&tool)) {
+            return Err("This brush set cannot be shown under that tool".into());
+        }
+        let SetKey::Own(id) = set else { return Ok(false) };
+        let own = self.sets.get_mut(&id).ok_or("Unknown brush set")?;
+        if own.show_under == tool { return Ok(false); }
+        own.show_under = tool;
+        if let Some(brush) = self.drawing.filter(|&brush| resolved.set_of(brush) == Some(set))
+            && let Some(tool) = ResolvedLibrary::of(self).brush_memory_tool(self, brush)
+        {
+            self.tools.insert(tool, brush);
+        }
+        self.reconcile_remembered();
+        Ok(true)
+    }
+
     pub fn duplicate_set(&mut self, set: SetKey, l: &Localizer) -> Result<SetKey, String> {
         let resolved = ResolvedLibrary::of(self);
         let tool = resolved.primary_tool_of_set(set).ok_or("Unknown brush set")?;
-        let origin = match set { SetKey::Builtin(g) => Some(g), SetKey::Own(id) => self.sets.get(&id).and_then(|s| s.origin) };
+        let (origin, show_under) = match set { SetKey::Builtin(g) => (Some(g), None), SetKey::Own(id) => self.sets.get(&id).map_or((None, None), |s| (s.origin, s.show_under)) };
         let mut args = fluent_bundle::FluentArgs::new();
         args.set("name", resolved.set_label(self, set, l).chars().take(SET_NAME_LIMIT - 5).collect::<String>());
         let stem: String = l.format(MessageId::WORKSPACE_COPY_NAME, &args).chars().take(SET_NAME_LIMIT).collect();
         let name = self.free_set_name(&stem, l);
         let id = self.alloc_set_id()?;
         let new_key = SetKey::Own(id);
-        self.sets.insert(id, OwnSet { id, tool, name, origin, uid: None, generation: 0 });
+        self.sets.insert(id, OwnSet { id, tool, show_under, name, origin, uid: None, generation: 0 });
         let mut order = resolved.all_sets().to_vec();
         let insert_at = order.iter().position(|&e| e == set).map_or(order.len(), |i| i + 1);
         order.insert(insert_at, new_key);
@@ -3020,7 +3082,7 @@ impl LibraryFaces {
         }).collect();
         let destinations = build_destinations(tools, &resolved, l);
         let revision = if brushes != prev.brushes || sets != prev.sets || deleted_bases != prev.deleted_bases
-            || resolved.eraser_eligible != prev.resolved.eraser_eligible
+            || resolved.eraser_eligible != prev.resolved.eraser_eligible || resolved.set_tools != prev.resolved.set_tools
         {
             prev.revision.wrapping_add(1)
         } else { prev.revision };

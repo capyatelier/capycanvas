@@ -721,6 +721,7 @@ brush-library-new-set = Новый набор
 brush-library-imported-set = Импортированные кисти
 brush-library-set-name-taken = Набор с таким именем уже есть
 brush-library-duplicate-set = Дублировать набор
+brush-library-show-under = Показывать в
 brush-library-delete-set = Удалить набор
 brush-library-pin = Добавить в избранное
 brush-library-unpin = Убрать из избранного

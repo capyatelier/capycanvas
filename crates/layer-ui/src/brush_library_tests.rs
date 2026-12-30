@@ -3066,3 +3066,154 @@ fn importing_large_pack_preserves_order_and_deduplicates_names_once_per_set() {
     assert_eq!(names[10], "Brush 0000");
     assert_eq!(names[1024], "Brush 1014");
 }
+
+fn brush_set_painting_as_brush(s: &mut UiSession<Recorder>) -> (crate::SetKey, u32) {
+    use crate::BrushLibraryAction;
+    brush_library(s, BrushLibraryAction::NewSet { tool: Tool::Pen }).unwrap();
+    let set = *crate::ResolvedLibrary::of(&s.tools).all_sets().iter().rfind(|set| set.is_own()).unwrap();
+    let presets = [DefaultBrushPreset::Bright, DefaultBrushPreset::Scrub, DefaultBrushPreset::GPen].map(|preset| preset as u32);
+    brush_library(s, BrushLibraryAction::CopyBrushes { ids: presets.into(), destination: set, index: None }).unwrap();
+    let first = crate::ResolvedLibrary::of(&s.tools).brushes_of(set)[0];
+    (set, first)
+}
+
+fn lit_drawing_tools(s: &UiSession<Recorder>) -> Vec<CommandId> {
+    [CommandId::Pen, CommandId::Pencil, CommandId::Brush, CommandId::Airbrush].into_iter().filter(|&id| s.command(id).selected).collect()
+}
+
+#[test]
+fn a_set_shown_under_airbrush_stays_there_after_adding_brushes_saving_undo_and_a_backup() {
+    use crate::brush_pack::{BrushExportTarget, RestoreBackupMode};
+    use crate::{BrushLibraryAction, BrushSettingsAction, ResolvedLibrary, SetKey};
+
+    let loc = Localizer::shared(UiLanguage::English);
+    let shown = |tools: &ToolMemory, set: SetKey| {
+        let resolved = ResolvedLibrary::of(tools);
+        crate::BrushSetFamily::Drawing.tools().iter().copied().filter(|&tool| resolved.sets_of(tool).contains(&set)).collect::<Vec<_>>()
+    };
+    let mut s = open_brush_library(DefaultBrushPreset::GPen);
+    let (set, brush) = brush_set_painting_as_brush(&mut s);
+    assert_eq!(shown(&s.tools, set), [Tool::Brush]);
+    brush_settings(&mut s, BrushSettingsAction::Close).unwrap();
+    s.dispatch(UiAction::SelectBrush { id: brush }).unwrap();
+    assert_eq!(lit_drawing_tools(&s), [CommandId::Brush]);
+    assert_eq!(s.command(CommandId::Brush).icon, Some(tools::icon(DefaultBrushPreset::Bright as u32)));
+    let painted = s.engine.configured_brush().clone();
+
+    brush_library(&mut s, BrushLibraryAction::ShowSetUnder { set, tool: Some(Tool::Airbrush) }).unwrap();
+    assert_eq!(shown(&s.tools, set), [Tool::Airbrush]);
+    assert_eq!(lit_drawing_tools(&s), [CommandId::Airbrush]);
+    let chip = s.state.tool_set.groups.iter().find(|item| item.selected).unwrap().icon;
+    assert_eq!((s.command(CommandId::Airbrush).icon, chip), (Some(ToolGroup::Airbrush.icon()), ToolGroup::Airbrush.icon()));
+    assert_eq!((s.state.brush.preset, s.state.brush.tool), (brush, Tool::Brush), "the brush paints as before");
+    assert_eq!(*s.engine.configured_brush(), painted);
+    let airbrushes = UiAction::SelectToolGroup { group: ToolGroup::Airbrush };
+    let group_actions: Vec<_> = s.state.tool_set.groups.iter().map(|item| item.action.clone()).collect();
+    assert!(group_actions.contains(&airbrushes) && group_actions.contains(&UiAction::SelectLibrarySet { set }));
+    assert!(!group_actions.contains(&UiAction::SelectToolGroup { group: ToolGroup::Paint }));
+    s.dispatch(airbrushes).unwrap();
+    s.dispatch(UiAction::SelectBrush { id: brush }).unwrap();
+    s.dispatch(UiAction::Invoke { command: CommandId::Pen }).unwrap();
+    s.dispatch(UiAction::Invoke { command: CommandId::Airbrush }).unwrap();
+    assert_eq!(s.state.brush.preset, brush, "Airbrush returns to the brush last used under it");
+
+    let unchanged = s.brush_history.latest_step_id();
+    brush_library(&mut s, BrushLibraryAction::ShowSetUnder { set, tool: Some(Tool::Airbrush) }).unwrap();
+    assert_eq!(s.brush_history.latest_step_id(), unchanged);
+
+    brush_library(&mut s, BrushLibraryAction::OpenLibrary).unwrap();
+    brush_settings(&mut s, BrushSettingsAction::Undo).unwrap();
+    assert_eq!((shown(&s.tools, set), lit_drawing_tools(&s)), (vec![Tool::Brush], vec![CommandId::Brush]));
+    brush_settings(&mut s, BrushSettingsAction::Redo).unwrap();
+    assert_eq!((shown(&s.tools, set), lit_drawing_tools(&s)), (vec![Tool::Airbrush], vec![CommandId::Airbrush]));
+
+    let more = [DefaultBrushPreset::Bright, DefaultBrushPreset::Scrub, DefaultBrushPreset::Spotter].map(|preset| preset as u32);
+    brush_library(&mut s, BrushLibraryAction::CopyBrushes { ids: more.into(), destination: set, index: None }).unwrap();
+    assert_eq!(shown(&s.tools, set), [Tool::Airbrush]);
+
+    let saved = serde_json::to_string(&s.editing_state()).unwrap();
+    let restored = EditingState::restore(&saved, &loc);
+    assert_eq!(shown(&restored.tools, set), [Tool::Airbrush]);
+    let unreadable = EditingState::restore(&saved.replace(r#""show_under":"airbrush""#, r#""show_under":"palette knife""#), &loc);
+    assert_eq!(shown(&unreadable.tools, set), [Tool::Brush]);
+    let not_a_drawing_tool = EditingState::restore(&saved.replace(r#""show_under":"airbrush""#, r#""show_under":"blend""#), &loc);
+    assert_eq!(shown(&not_a_drawing_tool.tools, set), [Tool::Brush]);
+
+    brush_library(&mut s, BrushLibraryAction::RequestExport { target: BrushExportTarget::LibraryBackup }).unwrap();
+    let backup = s.tools.capture_brush_pack(&BrushExportTarget::LibraryBackup, &loc).unwrap();
+    let mut fresh = session(Platform::Gtk);
+    for mode in [RestoreBackupMode::Merge, RestoreBackupMode::Replace] {
+        brush_library(&mut fresh, BrushLibraryAction::CommitRestoreBackup { pack: Box::new(backup.clone()), mode, skipped: Vec::new() }).unwrap();
+        let restored_set = *ResolvedLibrary::of(&fresh.tools).all_sets().iter().find(|set| set.is_own()).unwrap();
+        assert_eq!(shown(&fresh.tools, restored_set), [Tool::Airbrush]);
+        brush_library(&mut fresh, BrushLibraryAction::ShowSetUnder { set: restored_set, tool: None }).unwrap();
+        assert_eq!(shown(&fresh.tools, restored_set), [Tool::Brush]);
+    }
+
+    brush_library(&mut s, BrushLibraryAction::RequestExport { target: BrushExportTarget::Set { set } }).unwrap();
+    let shared = s.tools.capture_brush_pack(&BrushExportTarget::Set { set }, &loc).unwrap();
+    let own_sets = |tools: &ToolMemory| tools.sets.keys().copied().collect::<Vec<_>>();
+    let before = own_sets(&s.tools);
+    brush_library(&mut s, BrushLibraryAction::CommitImportPack {
+        files: vec![crate::brush_pack::ImportPackFilePlan { source_name: "set.capybrushes".into(), pack: shared, notes: Vec::new() }],
+        skipped: Vec::new(),
+    }).unwrap();
+    let imported = own_sets(&s.tools).into_iter().find(|id| !before.contains(id)).unwrap();
+    assert_eq!((s.tools.sets[&imported].show_under, shown(&s.tools, SetKey::Own(imported))), (None, vec![Tool::Brush]));
+
+    let before = own_sets(&s.tools);
+    brush_library(&mut s, BrushLibraryAction::DuplicateSet { set }).unwrap();
+    let copy = own_sets(&s.tools).into_iter().find(|id| !before.contains(id)).unwrap();
+    assert_eq!(shown(&s.tools, SetKey::Own(copy)), [Tool::Airbrush]);
+}
+
+#[test]
+fn a_toolbar_button_shows_the_picture_of_every_built_in_brush() {
+    let tools = ToolMemory::default();
+    let resolved = crate::ResolvedLibrary::of(&tools);
+    for id in tools::brush_ids() { assert_eq!(resolved.button_icon(&tools, id), tools::icon(id), "{:?}", tools::preset(id)); }
+}
+
+#[test]
+fn show_under_offers_the_drawing_tools_for_own_sets_and_leaves_blenders_in_place() {
+    use crate::{BrushLibraryAction, BrushSetFamily, ResolvedLibrary, SetKey};
+
+    let loc = Localizer::shared(UiLanguage::English);
+    let show_under = |s: &UiSession<Recorder>, set| {
+        let menu = s.brush_library_set_menu(set).unwrap();
+        menu.sections.into_iter().flatten().find(|item| item.label == "Show Under")
+    };
+    let mut s = open_brush_library(DefaultBrushPreset::GPen);
+    let (set, brush) = brush_set_painting_as_brush(&mut s);
+    assert!(show_under(&s, SetKey::Builtin(ToolGroup::Pen)).is_none());
+    for tool in [None, Some(Tool::Pencil)] {
+        brush_library(&mut s, BrushLibraryAction::ShowSetUnder { set, tool }).unwrap();
+        let menu = show_under(&s, set).unwrap();
+        let items: Vec<_> = menu.sections.iter().flatten().map(|item| (item.label.as_str(), item.selected == Some(true))).collect();
+        assert!(menu.enabled);
+        assert_eq!(items, [("Automatic", tool.is_none()), ("Pen", false), ("Pencil", tool.is_some()), ("Paint Brush", false), ("Airbrush", false)]);
+        assert_eq!(Some(library_view(&s).set_menu(set, &loc).unwrap()), s.brush_library_set_menu(set).ok());
+    }
+
+    let smudge = DefaultBrushPreset::Smudge as u32;
+    for _ in 0..4 {
+        brush_library(&mut s, BrushLibraryAction::CopyBrushes { ids: [smudge].into(), destination: set, index: None }).unwrap();
+    }
+    let resolved = ResolvedLibrary::of(&s.tools);
+    assert_eq!(resolved.tools_of_set(set), [Tool::Pencil, Tool::Blend]);
+    assert_eq!(resolved.brush_memory_tool(&s.tools, brush), Some(Tool::Pencil), "a drawing brush stays with the drawing tool of its set");
+    assert_eq!(resolved.brush_memory_tool(&s.tools, *resolved.brushes_of(set).last().unwrap()), Some(Tool::Blend));
+
+    let (blenders, empty) = (
+        s.mutate_session(|m| m.tools.new_set(Tool::Blend, &loc)).unwrap().unwrap(),
+        s.mutate_session(|m| m.tools.new_set(Tool::Blend, &loc)).unwrap().unwrap(),
+    );
+    brush_library(&mut s, BrushLibraryAction::CopyBrushes { ids: [smudge].into(), destination: blenders, index: None }).unwrap();
+    assert!(!show_under(&s, blenders).unwrap().enabled);
+    assert!(brush_library(&mut s, BrushLibraryAction::ShowSetUnder { set: blenders, tool: Some(Tool::Pen) }).is_err());
+    assert!(brush_library(&mut s, BrushLibraryAction::ShowSetUnder { set, tool: Some(Tool::Blend) }).is_err());
+    assert!(show_under(&s, empty).unwrap().enabled);
+    brush_library(&mut s, BrushLibraryAction::ShowSetUnder { set: empty, tool: Some(Tool::Pen) }).unwrap();
+    assert!(ResolvedLibrary::of(&s.tools).sets_of(Tool::Pen).contains(&empty));
+    assert!(!ResolvedLibrary::of(&s.tools).sets_of_family(BrushSetFamily::Sculpt).contains(&empty));
+}

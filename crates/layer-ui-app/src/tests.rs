@@ -20594,6 +20594,77 @@ fn tool_set_plus_chip_set_menu_and_chip_drag() {
 }
 
 #[test]
+fn dragging_a_set_onto_a_tool_button_shows_it_under_that_tool() {
+    use crate::{brush_library::LibraryItem, brush_settings::BrushItem, dialogs::DialogItem};
+    use ctk::PointerSource::{Mouse, Pen, Touch};
+    use layer_ui::{BrushLibraryAction, BrushSettingsAction, ResolvedLibrary, SetKey, Tool, ToolbarControl};
+    use layer_ui_kit::components::form::FormTarget;
+    let viewport = [1440.0, 900.0];
+    let library = |action| UiAction::BrushLibrary { action };
+    for (from_drawer, source) in [Mouse { button: ctk::MouseButton::Primary }, Touch { id: 1 }, Pen { tool_id: 1 }].into_iter().flat_map(|source| [(true, source), (false, source)]) {
+        let mut session = test_session_with_preset(Platform::Gtk, [1440, 900], WorkspacePreset::Illustrator);
+        session.dispatch(library(BrushLibraryAction::NewSet { tool: Tool::Brush })).unwrap();
+        let set = *ResolvedLibrary::of(&session.editing_state().tools).all_sets().iter().find(|set| set.is_own()).unwrap();
+        session.dispatch(library(BrushLibraryAction::CopyBrushes { ids: [layer_core::DefaultBrushPreset::Bright as u32].into(), destination: set, index: None })).unwrap();
+        session.dispatch(UiAction::SelectLibrarySet { set }).unwrap();
+        session.dispatch(if from_drawer { library(BrushLibraryAction::OpenLibrary) } else { UiAction::BrushSettings { action: BrushSettingsAction::Close } }).unwrap();
+        let mut host = WorkspaceHost::with_platform(Platform::Gtk);
+        host.set_accessibility_active(true);
+        let mut now = 400_000_000;
+        let mut publish = |host: &mut WorkspaceHost, session: &mut UiSession<DummyRenderer>, out: crate::UiEventOutcome| {
+            for action in out.into_ui_actions() { session.dispatch(action).unwrap(); }
+            for _ in 0..2 {
+                now += 400_000_000;
+                let snap = apply_host_measurements(session, viewport, 1.0, now);
+                host.update_snapshot(snap, now);
+                for action in host.build_scene(viewport, 1.0, Some(true), now).actions {
+                    if matches!(action, UiAction::BrushSettings { .. }) { session.dispatch(action).unwrap(); }
+                }
+            }
+            now
+        };
+        let shown = |session: &UiSession<DummyRenderer>, set: SetKey| {
+            let tools = session.editing_state().tools;
+            layer_ui::BrushSetFamily::Drawing.tools().iter().copied().filter(|&tool| ResolvedLibrary::of(&tools).sets_of(tool).contains(&set)).collect::<Vec<_>>()
+        };
+        let center = |rect: ctk_scene::Rect| [rect.x + rect.width * 0.5, rect.y + rect.height * 0.5];
+        for (cancelled, expected) in [(true, Tool::Brush), (false, Tool::Airbrush)] {
+            let case = format!("drawer {from_drawer}, {source:?}, cancelled {cancelled}");
+            let mut t = publish(&mut host, &mut session, crate::UiEventOutcome::default());
+            let layout = host.latest_layout();
+            let part_rect = |wanted: &dyn Fn(&PanelPart) -> bool| layout.hits.iter()
+                .find_map(|(rect, hit)| layout.parts.with_panel(*hit, |_, part| wanted(part)).unwrap_or(false).then_some(*rect));
+            let airbrush = part_rect(&|part| matches!(part, PanelPart::ToolbarTile { control: ToolbarControl::Command { command: CommandId::Airbrush }, .. })).expect("Airbrush button");
+            let start = if from_drawer {
+                node_center(&mut host, dialog_node(DialogItem::Brush(BrushItem::Library(LibraryItem::Set(set))), FormTarget::Activate))
+            } else {
+                center(part_rect(&|part| matches!(part, PanelPart::ToolChoice { action: UiAction::SelectLibrarySet { set: chip }, .. } if *chip == set)).expect("set chip"))
+            };
+            let out = host.contact(source, ContactPhase::Down, start, viewport, t);
+            publish(&mut host, &mut session, out);
+            if from_drawer && !matches!(source, Mouse { .. }) && let Some(due) = host.next_timer_ns() { let _ = host.tick_timers(due); }
+            for point in [[start[0] - 60.0, start[1] + 5.0], [600.0, 700.0], center(airbrush)] {
+                t = publish(&mut host, &mut session, crate::UiEventOutcome::default());
+                let out = host.contact(source, ContactPhase::Move, point, viewport, t);
+                publish(&mut host, &mut session, out);
+            }
+            assert_eq!(host.show_under_rect(), Some(airbrush), "{case}");
+            let corners = layer_ui_kit::components::controls::tile_radii(airbrush, None);
+            assert!(host.build_scene(viewport, 1.0, Some(true), t).scene.display_list.commands.iter()
+                .any(|cmd| matches!(cmd, DrawCmd::QuadSdf { rect, radii, border_width, .. } if *rect == airbrush && *radii == corners && *border_width > 0.0)), "{case}");
+            assert_eq!(shown(&session, set), [Tool::Brush], "{case}");
+            t = publish(&mut host, &mut session, crate::UiEventOutcome::default());
+            let phase = if cancelled { ContactPhase::Cancel } else { ContactPhase::Up };
+            let out = host.contact(source, phase, center(airbrush), viewport, t);
+            publish(&mut host, &mut session, out);
+            assert_eq!(shown(&session, set), [expected], "{case}");
+            assert_eq!((host.show_under_rect(), session.state().workspace.layout.bubbles.bubbles.len()), (None, 0), "{case}");
+        }
+        assert!(session.command(CommandId::Airbrush).selected);
+    }
+}
+
+#[test]
 fn brush_library_touch_swipe_and_hold_menu_then_drag() {
     use crate::brush_library::LibraryItem;
     use crate::brush_settings::BrushItem as B;

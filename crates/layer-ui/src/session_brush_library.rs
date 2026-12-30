@@ -609,14 +609,14 @@ impl<R: CanvasRenderer> UiSession<R> {
             BrushLibraryAction::ReorderSet { set, to_index } => {
                 let (family, tool) = match self.brush_settings.as_ref() {
                     Some(s) => (s.family, Some(s.browsing_tool)),
-                    None => (None, Some(library_tool(self.state.brush.tool))),
+                    None => (None, Some(self.state.shown_tool())),
                 };
                 Some(BrushLibraryOp::ReorderSet { set: *set, to_index: *to_index, family, tool })
             }
             BrushLibraryAction::StepSet { set, delta } => {
                 let (family, tool) = match self.brush_settings.as_ref() {
                     Some(s) => (s.family, Some(s.browsing_tool)),
-                    None => (None, Some(library_tool(self.state.brush.tool))),
+                    None => (None, Some(self.state.shown_tool())),
                 };
                 Some(BrushLibraryOp::StepSet { set: *set, delta: *delta, family, tool })
             }
@@ -1021,23 +1021,8 @@ impl<R: CanvasRenderer> UiSession<R> {
     }
 
     pub fn brush_library_set_menu(&self, set: SetKey) -> Result<ContextMenu, String> {
-        let resolved = &self.state.library_faces.resolved;
-        let tool = resolved.primary_tool_of_set(set).ok_or("Unknown brush set")?;
-        let l = &self.state.localization;
-        let label = resolved.set_label(&self.tools, set, l);
-        let row = LibrarySetRow {
-            key: set,
-            tool,
-            label: label.clone(),
-            icon: resolved.set_icon(&self.tools, set),
-            count: resolved.brushes_of(set).len(),
-            own: set.is_own(),
-            selected: false,
-            highlighted: false,
-            accessible_name: label.to_string(),
-            swipe_actions: BrushSwipePolicy::set_actions(set, l),
-        };
-        build_set_context_menu(&row, self.share_preferred(), l).ok_or_else(|| "Unknown brush set".into())
+        let row = self.state.library_faces.destinations.iter().find(|s| s.key == set).ok_or("Unknown brush set")?;
+        Ok(build_set_context_menu(row, self.share_preferred(), &self.state.localization))
     }
 
     pub(super) fn build_brush_library_view(&self, session: &BrushSettingsSession) -> BrushLibraryView {

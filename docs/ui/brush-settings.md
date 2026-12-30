@@ -314,6 +314,9 @@ discrete edits through `SetToolSetting` and `ResetToolSetting`.
   brushes only; a tool slot shows an own brush as its base. Deleting returns
   the remembered tools and sets to the base brush, and the notice's Undo puts
   the brush back.
+- **Own sets.** A set sits under the tool most of its drawing brushes use, or the
+  one chosen with Show Under in its menu (`OwnSet::show_under`). Its brushes
+  paint the same either way.
 - **Undo and focus.** Undo and Redo in the header step through this brush's
   changes made in the editor; a slider drag is one step and choosing another
   brush starts a new history. Undo, Redo and Esc shortcuts follow focus

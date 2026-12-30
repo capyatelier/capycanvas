@@ -27,6 +27,7 @@ pub struct LayoutSnapshot {
 #[derive(Clone, Debug)]
 pub struct BrushSnapshot {
     pub brush: BrushState,
+    pub shown_tool: crate::Tool,
     pub colors: ColorState,
     pub color_library: ColorLibrary,
     pub color_picker: ColorPickerState,
@@ -388,21 +389,9 @@ impl UiSnapshot {
 
     pub fn brush_set_menu(&self, set: crate::SetKey) -> Option<crate::ContextMenu> {
         let loc = &self.settings.localization;
-        let set_dest = self.brush.library_destinations.iter().find(|s| s.key == set)?;
-        let row = crate::LibrarySetRow {
-            key: set,
-            tool: crate::Tool::Brush,
-            label: set_dest.label.clone(),
-            icon: "paint",
-            count: set_dest.count,
-            own: set_dest.own,
-            selected: false,
-            highlighted: false,
-            accessible_name: set_dest.label.to_string(),
-            swipe_actions: Vec::new(),
-        };
+        let row = self.brush.library_destinations.iter().find(|s| s.key == set)?;
         let share_preferred = matches!(self.settings.platform, crate::Platform::Android | crate::Platform::Ios);
-        crate::brush_library::build_set_context_menu(&row, share_preferred, loc)
+        Some(crate::brush_library::build_set_context_menu(row, share_preferred, loc))
     }
 
     pub fn phone_workspace_index(&self) -> Option<usize> {
@@ -586,6 +575,7 @@ impl UiSnapshot {
             }),
             brush: Arc::new(BrushSnapshot {
                 brush: state.brush.clone(),
+                shown_tool: state.shown_tool(),
                 colors: state.display_colors().clone(),
                 color_library: state.color_library.clone(),
                 color_picker: state.color_picker.clone(),
@@ -804,6 +794,7 @@ impl UiSnapshot {
             brush: if brush_dirty {
                 Arc::new(BrushSnapshot {
                     brush: state.brush.clone(),
+                    shown_tool: state.shown_tool(),
                     colors: state.display_colors().clone(),
                     color_library: state.color_library.clone(),
                     color_picker: state.color_picker.clone(),

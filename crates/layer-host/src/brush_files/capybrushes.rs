@@ -268,6 +268,9 @@ mod tests {
         BrushLibraryOp::MoveBrushes { ids: vec![own_id], destination: set_key, index: None }
             .apply(&mut tools, &mut slots, &loc)
             .unwrap();
+        BrushLibraryOp::ShowSetUnder { set: set_key, tool: Some(Tool::Airbrush) }
+            .apply(&mut tools, &mut slots, &loc)
+            .unwrap();
         BrushLibraryOp::SetPin { id: own_id, pinned: true }
             .apply(&mut tools, &mut slots, &loc)
             .unwrap();
@@ -307,6 +310,8 @@ mod tests {
         let id = again.own_brush_uids().find(|(_, uid)| *uid == own_uid).unwrap().0;
         let saved = serde_json::to_value(&again).unwrap();
         assert_eq!(saved["tips"][id.to_string()], json!({"kind": "image", "asset": layer_core::tip_masks::tip_asset_id(&checksums[&tip_id])}));
+        let shown_under: Vec<_> = saved["sets"].as_object().unwrap().values().map(|set| set["show_under"].clone()).collect();
+        assert_eq!(shown_under, [json!("airbrush")]);
 
         let mut files = unzip(&backup_bytes);
         files.retain(|(name, _)| *name != format!("images/{}.png", checksums[&tip_id]));

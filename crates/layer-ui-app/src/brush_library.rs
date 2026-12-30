@@ -109,6 +109,7 @@ enum LibraryDrop {
     BrushSlot { set: SetKey, row_id: u32, slot: DropSlot },
     SetSlot { target: SetKey, slot: DropSlot },
     IntoSet { set: SetKey },
+    ShowUnder { tool: layer_ui::Tool, rect: Rect },
 }
 
 #[derive(Clone, Debug)]
@@ -255,6 +256,10 @@ impl BrushLibraryHost {
     }
 
     fn close_all_swipes(&mut self) -> bool { self.brush_swipe.close() | self.set_swipe.close() | self.font_swipe.close() }
+
+    pub(crate) fn show_under_rect(&self) -> Option<Rect> {
+        match &self.drag { Some(LibraryDrag::SetReorder { drop: Some(LibraryDrop::ShowUnder { rect, .. }), .. }) => Some(*rect), _ => None }
+    }
 
     fn drag_cursor_default(&self) -> CursorIcon {
         match &self.drag {
@@ -1861,8 +1866,10 @@ fn continue_drag(ctx: &mut CapyEventCtx<'_>, ev: &PointerEvent) -> Update<AppInt
                 ctx.state_mut().brush_settings.library.drag = Some(drag);
                 return Update::consumed();
             };
-            *drop = None;
-            {
+            *drop = snap.as_ref().filter(|_| !panel_bounds.contains(ev.pos))
+                .and_then(|snap| ctx.parts().show_under_target(ctx.hits(), |hit| ctx.rect_of(hit), snap, set, ev.pos))
+                .map(|(tool, rect)| LibraryDrop::ShowUnder { tool, rect });
+            if drop.is_none() {
                 let fixed = fixed_set_prefix(lib);
                 let sets = ctx.state().brush_settings.library.set_rects.borrow();
                 if let Some(slot) = drop_slot(sets.iter().filter(|(idx, _, _)| *idx >= fixed).map(|&(idx, _, r)| (idx, r)), ev.pos, *horizontal)
@@ -1879,11 +1886,15 @@ fn continue_drag(ctx: &mut CapyEventCtx<'_>, ev: &PointerEvent) -> Update<AppInt
                 }
                 ReorderStep::Dropped(_) => {
                     let mut upd = Update::consumed().with_release().with_rebuild();
-                    if let Some(LibraryDrop::SetSlot { slot, .. }) = *drop {
-                        let to_index = slot.reorder_index(*from_index, lib.sets.len());
-                        if to_index != *from_index {
-                            upd.push_intent(AppIntent::from(lib_action(BrushLibraryAction::ReorderSet { set, to_index })));
+                    match *drop {
+                        Some(LibraryDrop::SetSlot { slot, .. }) => {
+                            let to_index = slot.reorder_index(*from_index, lib.sets.len());
+                            if to_index != *from_index {
+                                upd.push_intent(AppIntent::from(lib_action(BrushLibraryAction::ReorderSet { set, to_index })));
+                            }
                         }
+                        Some(LibraryDrop::ShowUnder { tool, .. }) => upd.push_intent(AppIntent::from(lib_action(BrushLibraryAction::ShowSetUnder { set, tool: Some(tool) }))),
+                        _ => {}
                     }
                     upd
                 }

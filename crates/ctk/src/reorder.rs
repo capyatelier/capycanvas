@@ -284,9 +284,14 @@ impl DropIndicator {
         if self.rect.width <= INDICATOR_LINE_MAX_THICKNESS || self.rect.height <= INDICATOR_LINE_MAX_THICKNESS {
             ctx.declare(self.rect).radii(Radii::ZERO).fill(style.indicator).finish();
         } else {
-            ctx.declare(self.rect).shape(style.shape).radius(style.indicator_radius).fill(style.indicator_fill)
-                .border(Border::new(style.indicator, style.indicator_border)).finish();
+            self.paint_rounded(ctx, theme, Radii::uniform(style.indicator_radius));
         }
+    }
+
+    pub fn paint_rounded<T, O, Th: ReorderCatalog>(self, ctx: &mut PaintCtx<'_, T, O>, theme: &Th, radii: Radii) {
+        let style = theme.reorder_style(ctx.tone);
+        ctx.declare(self.rect).shape(style.shape).radii(radii).fill(style.indicator_fill)
+            .border(Border::new(style.indicator, style.indicator_border)).finish();
     }
 }
 
