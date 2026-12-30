@@ -11876,33 +11876,10 @@ mod tests {
     #[cfg(unix)]
     fn set_tree_mode(path: &std::path::Path, mode: u32) {
         use std::os::unix::fs::PermissionsExt;
-        fn walk_before(path: &std::path::Path, mode: u32) {
-            if let Ok(entries) = std::fs::read_dir(path) {
-                for entry in entries.flatten() {
-                    let p = entry.path();
-                    if p.is_dir() {
-                        walk_before(&p, mode);
-                    }
-                }
-            }
-            let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode));
+        for entry in std::fs::read_dir(path).into_iter().flatten().flatten() {
+            set_tree_mode(&entry.path(), mode);
         }
-        fn walk_after(path: &std::path::Path, mode: u32) {
-            let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode));
-            if let Ok(entries) = std::fs::read_dir(path) {
-                for entry in entries.flatten() {
-                    let p = entry.path();
-                    if p.is_dir() {
-                        walk_after(&p, mode);
-                    }
-                }
-            }
-        }
-        if mode & 0o200 == 0 {
-            walk_before(path, mode);
-        } else {
-            walk_after(path, mode);
-        }
+        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode));
     }
 
     fn wait_recovery_ready(owner: &mut super::fixture::OwnerFixture) {
