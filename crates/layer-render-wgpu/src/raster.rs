@@ -438,6 +438,40 @@ pub(crate) fn unpadded_rows(bytes: &[u8], stride: u32, row_bytes: u32) -> Vec<u8
         .collect()
 }
 
+#[cfg(not(target_arch="wasm32"))]
+const MAX_ACTIVE_CAPTURE_CHUNKS: usize = 4;
+#[cfg(not(target_arch="wasm32"))]
+const MAX_CAPTURE_LANES: usize = 16;
+
+#[cfg(not(target_arch="wasm32"))]
+fn capture_lanes(parallelism: usize) -> usize {
+    (parallelism / 2).clamp(4, MAX_CAPTURE_LANES)
+}
+
+#[cfg(not(target_arch="wasm32"))]
+type CapturePart = Vec<(usize, std::ops::Range<usize>)>;
+
+#[cfg(not(target_arch="wasm32"))]
+fn plan_capture_waves(lanes: usize, chunk_tiles: &[usize]) -> Vec<Vec<CapturePart>> {
+    let lanes = lanes.max(1);
+    chunk_tiles.chunks(MAX_ACTIVE_CAPTURE_CHUNKS).enumerate().map(|(wave, sizes)| {
+        let base = wave * MAX_ACTIVE_CAPTURE_CHUNKS;
+        let total: usize = sizes.iter().sum();
+        let parts = if lanes > 1 && total >= 8 { lanes.min(total) } else { usize::from(total > 0) };
+        let (q, r) = total.checked_div(parts).map_or((0, 0), |q| (q, total % parts));
+        (0..parts).map(|i| {
+            let (start, end) = (i * q + i.min(r), (i + 1) * q + (i + 1).min(r));
+            let mut offset = 0;
+            sizes.iter().enumerate().filter_map(|(local, &count)| {
+                let prev = offset;
+                offset += count;
+                let (lo, hi) = (start.max(prev), end.min(offset));
+                (lo < hi).then(|| (base + local, lo - prev..hi - prev))
+            }).collect()
+        }).collect()
+    }).collect()
+}
+
 pub struct RasterCapture {
     #[cfg(not(target_arch = "wasm32"))]
     device: PipelineDevice,
@@ -453,77 +487,60 @@ impl RasterCapture {
     #[cfg(not(target_arch="wasm32"))]
     fn finish_recycling(mut self,recycle:impl Fn(wgpu::Buffer)+Sync)->Result<(),RasterFailure> {
         let result: Result<(), RasterFailure> = (|| {
-            fn finish_chunk(device:&PipelineDevice,chunk:&mut Chunk,pool:&BufferPool,lanes:usize,recycle:&(impl Fn(wgpu::Buffer)+Sync))->Result<(),RasterFailure> {
-                wait_reply(device, &chunk.ready, |cause|cause_of(&chunk.loss,cause))?;
+            let lanes = std::thread::available_parallelism().map_or(4, |n| capture_lanes(n.get()));
+            let counts: Vec<usize> = self.chunks.iter().map(|chunk| chunk.entries.len()).collect();
+            let waves = plan_capture_waves(lanes, &counts);
+            let map_chunk = |chunk: &mut Chunk| -> Result<Option<(Vec<u8>, crate::residency::Charge)>, RasterFailure> {
+                wait_reply(&self.device, &chunk.ready, |cause| cause_of(&chunk.loss, cause))?;
                 if chunk.used == 0 {
                     recycle(chunk.buffer.clone());
-                    return Ok(());
+                    return Ok(None);
                 }
-                let mapped = chunk
-                    .buffer
-                    .slice(..chunk.used)
-                    .get_mapped_range()
-                    .map_err(|e| e.to_string())?;
-                // Mapped readback memory is expensive for a compressor's repeated
-                // accesses. Copy once into cached memory, then return the GPU
-                // allocation immediately. At most four 16 MiB chunks exist here.
+                let mapped = chunk.buffer.slice(..chunk.used).get_mapped_range().map_err(|e| e.to_string())?;
                 let bytes = mapped.to_vec();
-                let _scratch = pool.working.charge(bytes.len() as u64);
+                let scratch = self.pool.working.charge(bytes.len() as u64);
                 drop(mapped);
                 chunk.buffer.unmap();
                 recycle(chunk.buffer.clone());
                 Chunk::resolve_comparisons(&mut chunk.entries, 0, &bytes)?;
-                let encode = |entries: &[Entry]| -> Result<(), String> {
-                    for entry in entries {
-                        let begin = entry.offset as usize;
-                        entry.tile.publish(TileBlob::encode(
-                            entry.descriptor,
-                            &bytes[begin..begin + entry.size as usize],
-                        ))?;
+                Ok(Some((bytes, scratch)))
+            };
+            for (wave_index, (wave_chunks, parts)) in self.chunks.chunks_mut(MAX_ACTIVE_CAPTURE_CHUNKS).zip(waves).enumerate() {
+                let cached: Vec<_> = if wave_chunks.len() == 1 {
+                    vec![map_chunk(&mut wave_chunks[0])?]
+                } else {
+                    std::thread::scope(|scope| {
+                        let jobs: Vec<_> = wave_chunks.iter_mut().map(|chunk| scope.spawn(|| map_chunk(chunk))).collect();
+                        jobs.into_iter()
+                            .map(|job| job.join().map_err(|_| RasterFailure::from("Raster compression worker panicked"))?)
+                            .collect::<Result<Vec<_>, _>>()
+                    })?
+                };
+                let entries: Vec<&[Entry]> = wave_chunks.iter().map(|chunk| chunk.entries.as_slice()).collect();
+                let base = wave_index * MAX_ACTIVE_CAPTURE_CHUNKS;
+                let encode = |part: &[(usize, std::ops::Range<usize>)]| -> Result<(), String> {
+                    for (chunk_index, range) in part {
+                        let local = *chunk_index - base;
+                        let Some((bytes, _)) = cached[local].as_ref() else { continue };
+                        for entry in &entries[local][range.clone()] {
+                            let begin = entry.offset as usize;
+                            entry.tile.publish(TileBlob::encode(entry.descriptor, &bytes[begin..begin + entry.size as usize]))?;
+                        }
                     }
                     Ok(())
                 };
-                if lanes > 1 && chunk.entries.len() >= 8 {
-                    std::thread::scope(|scope| {
-                        let mut jobs = Vec::new();
-                        for entries in chunk.entries.chunks(chunk.entries.len().div_ceil(lanes)) {
-                            jobs.push(scope.spawn(move || encode(entries)));
-                        }
-                        for job in jobs {
-                            job.join()
-                                .map_err(|_| "Raster compression worker panicked")??;
-                        }
-                        Ok::<_, String>(())
-                    })?;
+                if parts.len() <= 1 {
+                    if let Some(part) = parts.first() { encode(part)?; }
                 } else {
-                    encode(&chunk.entries)?;
+                    std::thread::scope(|scope| {
+                        let jobs: Vec<_> = parts[1..].iter().map(|part| scope.spawn(|| encode(part))).collect();
+                        let mut out = encode(&parts[0]);
+                        for job in jobs {
+                            out = out.and(job.join().map_err(|_| "Raster compression worker panicked".to_owned())?);
+                        }
+                        out
+                    })?;
                 }
-                Ok(())
-            }
-            if self.chunks.len() == 1 {
-                finish_chunk(&self.device,&mut self.chunks[0],&self.pool,4,&recycle)?;
-            } else {
-                let group_size = self.chunks.len().div_ceil(4);
-                let lanes = 4 / self.chunks.len().min(4);
-                std::thread::scope(|scope| {
-                    let mut jobs = Vec::new();
-                    for group in self.chunks.chunks_mut(group_size) {
-                        let pool = &self.pool;
-                        let device = &self.device;
-                        let recycle=&recycle;
-                        jobs.push(scope.spawn(move || {
-                            for chunk in group {
-                                finish_chunk(device,chunk,pool,lanes,recycle)?;
-                            }
-                            Ok::<_, RasterFailure>(())
-                        }));
-                    }
-                    for job in jobs {
-                        job.join()
-                            .map_err(|_| RasterFailure::from("Raster compression worker panicked"))??;
-                    }
-                    Ok::<_, RasterFailure>(())
-                })?;
             }
             Ok(())
         })();
@@ -1320,5 +1337,63 @@ mod chunk_mapping_tests {
         for (tile, before) in compared_tiles.iter().zip(predecessors) {
             assert_eq!(tile.content_version().matches(&before.into()), Some(true));
         }
+    }
+
+    #[test]
+    fn capture_lanes_scales_with_parallelism_and_clamps_bounds() {
+        for (threads, expected) in [(1, 4), (2, 4), (4, 4), (8, 4), (10, 5), (12, 6), (16, 8), (24, 12), (32, 16), (64, 16), (192, 16)] {
+            assert_eq!(capture_lanes(threads), expected, "threads={threads}");
+        }
+    }
+
+    #[test]
+    fn capture_split_covers_every_tile_once_within_four_live_chunks() {
+        for lanes in [4usize, 6, 8, 12, 16] {
+            for chunks in 1..=5usize {
+                for tiles in [1usize, 7, 8, 15, 63, 64] {
+                    let counts = vec![tiles; chunks];
+                    let waves = plan_capture_waves(lanes, &counts);
+                    let mut seen = BTreeSet::new();
+                    for (wave_index, parts) in waves.iter().enumerate() {
+                        let mut wave_chunks = BTreeSet::new();
+                        let mut part_lens = Vec::new();
+                        for part in parts {
+                            let mut part_tiles = 0usize;
+                            for (chunk, range) in part {
+                                assert!(!range.is_empty(), "empty range lanes={lanes} chunks={chunks} tiles={tiles}");
+                                assert!(*chunk < chunks);
+                                assert!(range.end <= tiles);
+                                wave_chunks.insert(*chunk);
+                                for tile in range.clone() {
+                                    assert!(seen.insert((*chunk, tile)), "duplicate tile ({chunk}, {tile})");
+                                }
+                                part_tiles += range.len();
+                            }
+                            part_lens.push(part_tiles);
+                        }
+                        assert!(wave_chunks.len() <= MAX_ACTIVE_CAPTURE_CHUNKS, "live chunks exceeded 4: {wave_chunks:?}");
+                        let wave_total: usize = counts[wave_index * MAX_ACTIVE_CAPTURE_CHUNKS..((wave_index + 1) * MAX_ACTIVE_CAPTURE_CHUNKS).min(chunks)].iter().sum();
+                        let expected_parts = if wave_total >= 8 { lanes.min(wave_total) } else { 1 };
+                        assert_eq!(parts.len(), expected_parts, "lanes={lanes} chunks={chunks} tiles={tiles} wave={wave_index}");
+                        let min_len = *part_lens.iter().min().unwrap();
+                        let max_len = *part_lens.iter().max().unwrap();
+                        assert!(max_len - min_len <= 1, "unbalanced parts {part_lens:?}");
+                    }
+                    assert_eq!(seen.len(), chunks * tiles, "lanes={lanes} chunks={chunks} tiles={tiles}");
+                }
+            }
+        }
+        let six_over_four = plan_capture_waves(6, &[64, 64, 64, 64]);
+        assert_eq!(six_over_four.len(), 1);
+        assert_eq!(six_over_four[0].len(), 6);
+        let lens: Vec<usize> = six_over_four[0].iter().map(|p| p.iter().map(|(_, r)| r.len()).sum()).collect();
+        assert_eq!(lens, vec![43, 43, 43, 43, 42, 42]);
+
+        let ragged = plan_capture_waves(12, &[64, 0, 17, 64, 3]);
+        assert_eq!(ragged.len(), 2);
+        assert_eq!(ragged[0].len(), 12);
+        assert_eq!(ragged[1].len(), 1);
+        let ragged_total: usize = ragged.iter().flat_map(|w| w.iter()).flat_map(|p| p.iter()).map(|(_, r)| r.len()).sum();
+        assert_eq!(ragged_total, 148);
     }
 }
