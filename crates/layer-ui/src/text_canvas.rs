@@ -204,34 +204,6 @@ impl<R: CanvasRenderer> UiSession<R> {
             _ => false,
         }
     }
-    pub(in crate::session) fn tap_text(&mut self, position: [f32; 2], down_ns: u64, up_ns: u64) -> Result<bool, String> {
-        let mode = self.finger_effective_mode();
-        if self.trying() || matches!(mode, FingerDrawing::Off | FingerDrawing::On | FingerDrawing::Eraser | FingerDrawing::Lasso | FingerDrawing::Blend) { return Ok(false); }
-        if self.layer_interaction.tool == LayerCanvasTool::Text {
-            if self.finger_types(position) { return Ok(false); }
-            let point = self.text_point(position);
-            self.typing.touched = true;
-            let reach = self.vector_pick_reach(ToolKind::Finger);
-            self.press_text(point, reach, 1)?;
-            self.release_text(point, reach)?;
-        } else if mode == FingerDrawing::Object
-            && (self.finger.object.is_some() || !Self::finger_object_direct_tool(self.layer_interaction.tool))
-        {
-            if !self.tap_finger_object(position, down_ns, up_ns)? { return Ok(false); }
-            if self.typing.open() { self.typing.touched = true; }
-        } else if mode == FingerDrawing::Object
-            && matches!(self.layer_interaction.tool, LayerCanvasTool::Move | LayerCanvasTool::EditPoints)
-        {
-            if !self.finger_tap_text_click(position, down_ns, up_ns)? { return Ok(false); }
-            self.typing.touched = true;
-            self.refresh_commands();
-        } else {
-            return Ok(false);
-        }
-        self.sync_text_typing_view();
-        self.layer_interaction.changed = true;
-        Ok(true)
-    }
     fn grab_text_grip(&mut self, point: [f64; 2]) -> bool {
         let reach = GRIP_REACH_PT * self.document_per_logical_point();
         let grip = self.text_grips().into_iter().min_by(|a, b| far(a.ball, point).total_cmp(&far(b.ball, point))).filter(|grip| far(grip.ball, point) <= reach);

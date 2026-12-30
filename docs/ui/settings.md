@@ -109,7 +109,10 @@ first draws, and resolves to Object after that and on desktops. Object lets one
 finger tap and drag any visible unlocked text, balloon, shape, path, image or
 ruler line while the pen, toolbar, sliders, Tool Set and hovering cursor keep
 the painter's tool and layer, and works on handles and open text without drawing
-or moving whole paint layers. Hand pans with one finger the way the Hand tool
+or moving whole paint layers. A one-finger tap on empty canvas in Object mode
+acts like a tap with the Object tool, clearing the selected object, points,
+letter or ruler across object tools without drawing, creating guides or moving
+paint layers. Hand pans with one finger the way the Hand tool
 does. Eraser, Lasso and Blend borrow those tools with their own brush and
 settings via the held-action stack without flashing the toolbar or sliders, and
 behave as Object while something waiting for an answer or Hand/Zoom/Rotate is

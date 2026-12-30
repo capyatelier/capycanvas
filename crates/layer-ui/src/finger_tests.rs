@@ -3131,3 +3131,270 @@ fn finger_in_object_mode_matches_pen_for_crop_at_panel_and_text_on_path() {
         assert!(!s2.choosing_text_path());
     }
 }
+
+fn tap_doc_as(s: &mut UiSession<Recorder>, by_finger: bool, id: u64, at: [f64; 2], ms: u64) {
+    let sp = surface_at(s, at);
+    if by_finger {
+        finger_tap(s, id, [sp.x, sp.y], ms);
+        finger_frames(s, ms + 120);
+    } else {
+        let t0 = 1_000_000_000 + ms * 1_000_000;
+        for (seq, phase, pr, dt) in [(0, ContactPhase::Down, 1., 0), (1, ContactPhase::Up, 0., 40_000_000)] {
+            let r = s.input(pointer_input(id, phase, PointerKind::Pen, PointerButton::Primary, [sp.x, sp.y], t0 + dt)).unwrap();
+            if r.paint { s.pen(PenEvent { device_id: id, sequence: seq, timestamp_ns: t0 + dt, surface_position: sp, tool: ToolKind::Pen, phase: pen_phase(phase), ..event(s, 0, pen_phase(phase), pr) }); }
+        }
+    }
+    lay_out(s);
+}
+
+#[derive(Debug, PartialEq)]
+struct TapSnap {
+    art_same: bool, rulers: usize, vec_sel: Option<VectorItemSelection>, layers: std::collections::BTreeSet<OccurrenceHandle>,
+    pts: std::collections::BTreeMap<layer_core::authored::vector::ItemId, std::collections::BTreeSet<layer_core::authored::vector::AnchorRef>>,
+    ruler_sel: bool, letters_open: bool, picked: Option<layer_core::authored::text::TextRange>, typing: bool, undo: usize,
+}
+fn tap_snap(s: &UiSession<Recorder>, art0: &layer_core::authored::Artwork) -> TapSnap {
+    TapSnap {
+        art_same: &s.engine.document().artwork == art0, rulers: s.engine.document().rulers().count(),
+        vec_sel: s.engine.document().working.vector_items.clone(), layers: s.engine.document().working.layer_selection.clone(),
+        pts: s.selected_points(), ruler_sel: s.selected_ruler().is_some(), letters_open: s.letters.open(),
+        picked: s.letters.picked(), typing: s.state.text_typing.is_some(), undo: s.engine.undo_len(),
+    }
+}
+fn ios_finger_session(mode: FingerDrawing, seen: bool) -> UiSession<Recorder> {
+    let mut s = session(Platform::Ios);
+    s.set_viewport([1600., 1000.], [1600, 1000]).unwrap();
+    s.install_text_layout(&(Arc::new(Typesetter::new(FONTS.clone())) as Arc<dyn TextLayout>));
+    (s.state.camera.zoom, s.state.camera.revision) = (1.0, s.state.camera.revision + 1);
+    (s.state.settings.finger_drawing, s.state.settings.pen_seen) = (mode, seen);
+    s
+}
+fn add_filled_box(s: &mut UiSession<Recorder>) -> OccurrenceHandle {
+    use layer_core::authored::vector::{Anchor, Fill, ItemId, Paint, PaintEntry, PathGeometry, PathItem, Style, Subpath};
+    invoke(s, CommandId::NewVectorLayer);
+    let l = s.engine.document().working.occurrence.unwrap();
+    let a = [[200., 200.], [340., 200.], [340., 280.], [200., 280.]].map(Anchor::corner);
+    put_paths(s, l, vec![PathItem::new(ItemId(40), Arc::new(PathGeometry::new(vec![Subpath::new(&a, true)]).unwrap()),
+        Arc::new(Style::new(vec![PaintEntry::Fill(Fill { paint: Paint::color(layer_core::color::RgbColor::BLACK), unknown: None })])))]);
+    l
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum EmptyTapObj { Text, Path, Balloon, Points, Image, ImageTransform, RulerMove, RulerLockedPaint, RulerTool, RulerPerspective, LettersNear, LettersFar, Correct }
+
+fn setup_empty_tap_obj(obj: EmptyTapObj, mode: FingerDrawing, seen: bool) -> (UiSession<Recorder>, [f64; 2]) {
+    use layer_core::authored::{Affine64, vector::ItemId};
+    let (mut s, mut empty) = (ios_finger_session(mode, seen), [1100., 800.]);
+    match obj {
+        EmptyTapObj::Text | EmptyTapObj::LettersNear | EmptyTapObj::LettersFar => {
+            start_text(&mut s); text(&mut s, TextAction::Look { look: TextLook::Size(48.) }); write(&mut s, "A B"); text(&mut s, TextAction::Done);
+            let l = s.engine.document().working.occurrence.unwrap();
+            let tid = s.engine.document().scene().vector_layer(l).unwrap().texts().next().unwrap().id;
+            invoke(&mut s, CommandId::Move); s.select_vector_items(l, [tid].into()).unwrap();
+            if matches!(obj, EmptyTapObj::LettersNear | EmptyTapObj::LettersFar) {
+                invoke(&mut s, CommandId::AdjustLetters);
+                let ed = s.editable_text_with_transforms(l, tid).unwrap();
+                let q = super::text_letters::build_letter_geometry(&ed.story, &ed.result).units[0].treated_quads[0];
+                tap_doc_as(&mut s, false, 1, ed.plane.map([(q[0][0] + q[2][0]) * 0.5, (q[0][1] + q[2][1]) * 0.5]).unwrap(), 20);
+                if obj == EmptyTapObj::LettersNear { let b = s.letters_bar_bounds().unwrap(); empty = [f64::from(b[2]) + 4., f64::from(b[3]) + 4.]; }
+            }
+        }
+        EmptyTapObj::Path | EmptyTapObj::Points | EmptyTapObj::Correct => {
+            let l = add_filled_box(&mut s);
+            invoke(&mut s, match obj { EmptyTapObj::Points => CommandId::EditPoints, EmptyTapObj::Correct => CommandId::CorrectLine, _ => CommandId::Move });
+            s.select_vector_items(l, [ItemId(40)].into()).unwrap();
+            if obj == EmptyTapObj::Points { tap_doc_as(&mut s, false, 1, [200., 200.], 20); }
+        }
+        EmptyTapObj::Balloon => {
+            invoke(&mut s, CommandId::Balloon);
+            let (p0, p1) = (surface_at(&s, [200., 200.]), surface_at(&s, [380., 300.]));
+            press(&mut s, 10, &[p0, p1]); write(&mut s, "Hi"); text(&mut s, TextAction::Done); invoke(&mut s, CommandId::Move);
+        }
+        EmptyTapObj::Image | EmptyTapObj::ImageTransform => {
+            let mut img = layer_core::ImageObject::new(layer_core::authored::Image::new(rgba8_source([120, 80], |_, _| [40, 120, 200, 255])));
+            img.affine = Affine64([1., 0., 0., 1., 200., 200.]);
+            let (layer, edit) = s.engine.document().create_object_layer_edit("Pic", img, None, 0).unwrap();
+            s.engine.apply_edit(edit).unwrap();
+            s.layer_action(LayerAction::SelectContent { id: occurrence_token(layer) }).unwrap();
+            invoke(&mut s, if obj == EmptyTapObj::ImageTransform { CommandId::ScaleRotate } else { CommandId::Move });
+        }
+        EmptyTapObj::RulerMove | EmptyTapObj::RulerLockedPaint | EmptyTapObj::RulerTool | EmptyTapObj::RulerPerspective => {
+            pick_ruler(&mut s, RulerKind::Straight); guide_drag(&mut s, &[[200., 300.], [500., 300.]]);
+            if obj == EmptyTapObj::RulerLockedPaint {
+                let paint = s.engine.document().working.occurrence.unwrap();
+                s.layer_action(LayerAction::Lock { id: occurrence_token(paint), value: true }).unwrap();
+                invoke(&mut s, CommandId::Move);
+            } else if obj == EmptyTapObj::RulerMove { invoke(&mut s, CommandId::Move); }
+            else if obj == EmptyTapObj::RulerPerspective { s.rulers.kind = RulerKind::Perspective; s.layer_interaction.tool = LayerCanvasTool::Ruler { kind: RulerKind::Perspective }; }
+        }
+    }
+    (s.state.settings.finger_drawing, s.state.settings.pen_seen) = (mode, seen);
+    (s, empty)
+}
+
+#[inline(never)]
+fn check_empty_tap_objects() {
+    use EmptyTapObj::*;
+    for obj in [Text, Path, Balloon, Points, Image, ImageTransform, RulerMove, RulerLockedPaint, RulerTool, RulerPerspective, LettersNear, LettersFar, Correct] {
+        let (mut spen, empty) = setup_empty_tap_obj(obj, FingerDrawing::Object, false);
+        let art_p = spen.engine.document().artwork.clone();
+        let before_pen = tap_snap(&spen, &art_p);
+        tap_doc_as(&mut spen, false, 10, empty, 300);
+        let pen_after = tap_snap(&spen, &art_p);
+        for (mode, seen, acts) in [(FingerDrawing::Object, false, true), (FingerDrawing::Auto, true, true), (FingerDrawing::MoveCanvas, false, false), (FingerDrawing::Off, false, false)] {
+            let (mut sf, empty) = setup_empty_tap_obj(obj, mode, seen);
+            let art_f = sf.engine.document().artwork.clone();
+            let before = tap_snap(&sf, &art_f);
+            tap_doc_as(&mut sf, true, 20, empty, 300);
+            assert_eq!(sf.engine.undo_len(), before.undo, "{obj:?}/{mode:?}: no undo step");
+            if !acts { assert_eq!(tap_snap(&sf, &art_f), before, "{obj:?}/{mode:?}"); }
+            else if obj == RulerPerspective { assert!(sf.selected_ruler().is_none() && sf.engine.document().rulers().count() == 1, "{obj:?}/{mode:?}"); }
+            else if obj == RulerLockedPaint { assert!(sf.selected_ruler().is_none() && sf.state.notice.is_none() && !sf.operation.active(), "{obj:?}/{mode:?}"); }
+            else {
+                assert_eq!(tap_snap(&sf, &art_f), pen_after, "{obj:?}/{mode:?}: finger matches pen");
+                if obj != Correct { assert_ne!(tap_snap(&sf, &art_f), before_pen, "{obj:?}/{mode:?}: changed state"); }
+            }
+        }
+    }
+}
+
+#[inline(never)]
+fn check_empty_tap_all_tools() {
+    use layer_core::authored::vector::ItemId;
+    for tool in [
+        LayerCanvasTool::Paint, LayerCanvasTool::Move, LayerCanvasTool::EditPoints, LayerCanvasTool::CorrectLine,
+        LayerCanvasTool::Text, LayerCanvasTool::Balloon, LayerCanvasTool::Transform, LayerCanvasTool::Crop,
+        LayerCanvasTool::Select, LayerCanvasTool::Selection { kind: SelectionTool::Rectangle },
+        LayerCanvasTool::SelectColor { source: RegionSource::Auto }, LayerCanvasTool::LassoFill,
+        LayerCanvasTool::EncloseFill { source: RegionSource::Auto }, LayerCanvasTool::PaintUnfilled { source: RegionSource::Auto },
+        LayerCanvasTool::Hand, LayerCanvasTool::Zoom, LayerCanvasTool::RotateView, LayerCanvasTool::PickVisible, LayerCanvasTool::PickLayer,
+        LayerCanvasTool::Region { fill: true, source: RegionSource::Auto }, LayerCanvasTool::Gradient { shape: layer_core::GradientShape::Linear },
+        LayerCanvasTool::Figure { shape: FigureShape::Rectangle, paint: FigurePaint::Fill },
+        LayerCanvasTool::Ruler { kind: RulerKind::Straight }, LayerCanvasTool::Ruler { kind: RulerKind::Perspective }, LayerCanvasTool::RefineEdge,
+    ] {
+        let mk = || {
+            if tool == LayerCanvasTool::RefineEdge {
+                let mut s = filled_selection_session(); s.state.settings.finger_drawing = FingerDrawing::Object; invoke(&mut s, CommandId::RefineEdge); return s;
+            }
+            let mut s = ios_finger_session(FingerDrawing::Object, false);
+            let l = add_filled_box(&mut s); s.select_vector_items(l, [ItemId(40)].into()).unwrap();
+            pick_ruler(&mut s, RulerKind::Straight); guide_drag(&mut s, &[[200., 300.], [500., 300.]]);
+            match tool {
+                LayerCanvasTool::PickVisible | LayerCanvasTool::PickLayer => { s.eyedropper.layer = tool == LayerCanvasTool::PickLayer; invoke(&mut s, CommandId::Eyedropper); }
+                LayerCanvasTool::Crop => { invoke(&mut s, CommandId::Crop); }
+                LayerCanvasTool::Ruler { kind } => { s.rulers.kind = kind; s.layer_interaction.tool = tool; s.state.layer_tools.tool = tool; }
+                _ => { s.layer_interaction.tool = tool; s.state.layer_tools.tool = tool; }
+            }
+            s
+        };
+        let (mut sp, mut sf) = (mk(), mk());
+        let (ap, af) = (sp.engine.document().artwork.clone(), sf.engine.document().artwork.clone());
+        let before = tap_snap(&sf, &af);
+        tap_doc_as(&mut sp, false, 30, [1100., 800.], 400);
+        tap_doc_as(&mut sf, true, 31, [1100., 800.], 400);
+        match tool {
+            LayerCanvasTool::Move | LayerCanvasTool::EditPoints | LayerCanvasTool::CorrectLine | LayerCanvasTool::Text
+            | LayerCanvasTool::Transform | LayerCanvasTool::Crop | LayerCanvasTool::Hand
+            | LayerCanvasTool::Zoom | LayerCanvasTool::RotateView | LayerCanvasTool::PickLayer
+            | LayerCanvasTool::Ruler { kind: RulerKind::Straight | RulerKind::Radial | RulerKind::Ellipse } => assert_eq!(tap_snap(&sf, &af), tap_snap(&sp, &ap), "{tool:?}"),
+            LayerCanvasTool::Ruler { kind: RulerKind::Perspective | RulerKind::Symmetry } => {
+                assert!(sf.selected_ruler().is_none() && sf.engine.undo_len() == before.undo && sf.engine.document().rulers().count() == 1, "{tool:?}");
+            }
+            LayerCanvasTool::Paint | LayerCanvasTool::Balloon | LayerCanvasTool::Select | LayerCanvasTool::Selection { .. }
+            | LayerCanvasTool::SelectColor { .. } | LayerCanvasTool::LassoFill | LayerCanvasTool::EncloseFill { .. }
+            | LayerCanvasTool::PaintUnfilled { .. } | LayerCanvasTool::PickVisible | LayerCanvasTool::Region { .. }
+            | LayerCanvasTool::Gradient { .. } | LayerCanvasTool::Figure { .. } | LayerCanvasTool::RefineEdge => assert_eq!(tap_snap(&sf, &af), before, "{tool:?}"),
+        }
+    }
+}
+
+#[inline(never)]
+fn check_empty_tap_modes_and_invariants() {
+    #[derive(Clone, Copy, Debug)]
+    enum Mode { Transform, Crop, Bend, Distort, PlaceImage, PerspPrompt, PerspMatch, ChoosePath, ChooseBalloon, FilterHandles }
+    for m in [Mode::Transform, Mode::Crop, Mode::Bend, Mode::Distort, Mode::PlaceImage, Mode::PerspPrompt, Mode::PerspMatch, Mode::ChoosePath, Mode::ChooseBalloon, Mode::FilterHandles] {
+        let mk = || match m {
+            Mode::Transform => { let mut s = filled_selection_session(); s.state.settings.finger_drawing = FingerDrawing::Object; invoke(&mut s, CommandId::ScaleRotate); s }
+            Mode::FilterHandles => { let mut s = painted_session(); s.state.settings.finger_drawing = FingerDrawing::Object; s.dispatch(UiAction::Effect { action: EffectAction::TryFilter { effect: "vignette".into() } }).unwrap(); s }
+            Mode::PlaceImage => {
+                let mut s = UiSession::new(Recorder { tiled_sources: true, ..Default::default() },
+                    Document::new(layer_core::authored::PortableId::random(), 1000, 1000, layer_core::DocumentNames { paint: "Ink".into(), paper: "Paper".into() }),
+                    [1600, 1000], Platform::Ios).unwrap();
+                s.state.settings.finger_drawing = FingerDrawing::Object;
+                s.place_layer_source("P", Arc::unwrap_or_clone(rgba8_source([80, 60], |_, _| [255; 4])), None).unwrap();
+                s
+            }
+            _ => {
+                let mut s = ios_finger_session(FingerDrawing::Object, false);
+                match m {
+                    Mode::Crop => { invoke(&mut s, CommandId::Crop); }
+                    Mode::Bend | Mode::Distort => { start_text(&mut s); write(&mut s, "Hi"); text(&mut s, TextAction::Done); invoke(&mut s, if matches!(m, Mode::Bend) { CommandId::BendText } else { CommandId::DistortText }); }
+                    Mode::PerspPrompt | Mode::PerspMatch => { pick_ruler(&mut s, RulerKind::Perspective); s.dispatch(UiAction::Ruler { action: if matches!(m, Mode::PerspPrompt) { RulerAction::StartAddPoint } else { RulerAction::StartMatchPicture } }).unwrap(); }
+                    Mode::ChoosePath => { start_text(&mut s); write(&mut s, "Hi"); text(&mut s, TextAction::Done); invoke(&mut s, CommandId::Move); invoke(&mut s, CommandId::TextOnPath); }
+                    Mode::ChooseBalloon => { invoke(&mut s, CommandId::Balloon); let (p0, p1) = (surface_at(&s, [200., 200.]), surface_at(&s, [380., 300.])); press(&mut s, 10, &[p0, p1]); write(&mut s, "Hi"); text(&mut s, TextAction::Done); s.dispatch(UiAction::Balloon { action: BalloonAction::CropAtPanel }).unwrap(); }
+                    Mode::Transform | Mode::FilterHandles | Mode::PlaceImage => unreachable!(),
+                }
+                s
+            }
+        };
+        let (mut sp, mut sf) = (mk(), mk());
+        let (ap, af) = (sp.engine.document().artwork.clone(), sf.engine.document().artwork.clone());
+        tap_doc_as(&mut sp, false, 40, [1100., 800.], 500);
+        tap_doc_as(&mut sf, true, 41, [1100., 800.], 500);
+        assert_eq!(tap_snap(&sf, &af), tap_snap(&sp, &ap), "mode {m:?}");
+        assert_eq!((sf.operation.active(), sf.cropping(), sf.trying(), sf.objects.placing(), sf.rulers.prompt.is_some(), sf.rulers.matching.is_some(), sf.choosing_text_path(), sf.choosing_balloon_target()),
+            (sp.operation.active(), sp.cropping(), sp.trying(), sp.objects.placing(), sp.rulers.prompt.is_some(), sp.rulers.matching.is_some(), sp.choosing_text_path(), sp.choosing_balloon_target()), "mode {m:?}");
+    }
+    for (mode, pans) in [(FingerDrawing::MoveCanvas, true), (FingerDrawing::Object, false)] {
+        let (mut s, empty) = setup_empty_tap_obj(EmptyTapObj::Text, mode, false);
+        let (cam0, p) = (s.state.camera.view(), surface_at(&s, empty));
+        finger_drag(&mut s, 50, [p.x, p.y], [p.x + 80., p.y + 30.], 400);
+        assert_eq!(s.state.camera.view() != cam0, pans, "{mode:?}: drag pan");
+        assert!(s.selected_vector_items().is_some(), "{mode:?}: drag keeps selection");
+    }
+    let (mut s, empty) = setup_empty_tap_obj(EmptyTapObj::Text, FingerDrawing::Object, false);
+    let p = surface_at(&s, empty);
+    for (id, x) in [(60, p.x), (61, p.x + 120.)] { finger_sample(&mut s, id, ContactPhase::Down, [x, p.y], 400); }
+    for (id, x) in [(60, p.x - 40.), (61, p.x + 160.)] { finger_sample(&mut s, id, ContactPhase::Move, [x, p.y], 450); }
+    for (id, x) in [(60, p.x - 40.), (61, p.x + 160.)] { finger_sample(&mut s, id, ContactPhase::Up, [x, p.y], 480); }
+    for fingers in [2u64, 3] {
+        for i in 0..fingers { finger_sample(&mut s, 70 + fingers * 10 + i, ContactPhase::Down, [p.x + i as f32 * 50., p.y], 600 + fingers * 200); }
+        for i in 0..fingers { finger_sample(&mut s, 70 + fingers * 10 + i, ContactPhase::Up, [p.x + i as f32 * 50., p.y], 640 + fingers * 200); }
+    }
+    finger_sample(&mut s, 110, ContactPhase::Down, [p.x, p.y], 1_400);
+    finger_sample(&mut s, 110, ContactPhase::Cancel, [p.x, p.y], 1_420);
+    assert!(s.selected_vector_items().is_some(), "pinch, multi-finger taps and cancel keep selection");
+
+    let (mut s, empty) = setup_empty_tap_obj(EmptyTapObj::Text, FingerDrawing::Object, false);
+    let l = s.engine.document().working.occurrence.unwrap();
+    let tid = s.engine.document().scene().vector_layer(l).unwrap().texts().next().unwrap().id;
+    let b = s.engine.document().scene().vector_layer(l).unwrap().item_bounds(tid).unwrap();
+    let mid = [(b[0] + b[2]) * 0.5, (b[1] + b[3]) * 0.5];
+    invoke(&mut s, CommandId::Brush); tap_doc_as(&mut s, true, 120, mid, 100); assert!(s.finger_object_held());
+    tap_doc_as(&mut s, true, 121, empty, 500);
+    assert!(!s.finger_object_held() && s.layer_interaction.tool == LayerCanvasTool::Paint, "borrowed object returns to brush");
+    invoke(&mut s, CommandId::Move); tap_doc_as(&mut s, true, 122, mid, 900); tap_doc_as(&mut s, true, 123, mid, 1_020);
+    assert!(s.state.text_typing.is_some(), "double tap opens text");
+    tap_doc_as(&mut s, true, 124, empty, 1_400);
+    assert!(s.state.text_typing.is_none(), "tap outside finishes typing");
+
+    let mut sb = session(Platform::Android);
+    sb.dispatch(UiAction::RestoreWorkspace { workspace: Box::new(WorkspaceState { layout: WorkspacePreset::Painter.layout(Platform::Android), ..WorkspaceState::default() }) }).unwrap();
+    (sb.state.settings.finger_drawing, sb.state.settings.pen_seen) = (FingerDrawing::Object, true);
+    invoke(&mut sb, CommandId::NewVectorLayer);
+    let id = sb.state.workspace.layout.header.entries().find(|e| e.item == HeaderItem::Tool { control: ToolbarControl::Command { command: CommandId::DrawingBrush } }).unwrap().id;
+    sb.dispatch(UiAction::MeasureHeader { height: 48.0, items: vec![HeaderItemBounds { id, bounds: Bounds { x: 800.0, y: 4.0, width: 40.0, height: 40.0 } }], menu: None }).unwrap();
+    sb.dispatch(UiAction::ActivateHeaderItem { id }).unwrap();
+    sb.dispatch(UiAction::BrushLibrary { action: crate::BrushLibraryAction::OpenBrush { id: sb.state.brush.preset } }).unwrap();
+    sb.layer_interaction.tool = LayerCanvasTool::Move;
+    assert!(sb.state.customization.drawer.is_some());
+    tap_doc_as(&mut sb, true, 130, [600., 500.], 1_600);
+    assert!(sb.state.customization.drawer.is_none(), "empty tap with nothing selected still closes anchored brush page");
+}
+
+#[test]
+fn finger_tap_on_empty_canvas_matches_pen_across_all_tools_modes_and_objects() {
+    check_empty_tap_objects();
+    check_empty_tap_all_tools();
+    check_empty_tap_modes_and_invariants();
+}

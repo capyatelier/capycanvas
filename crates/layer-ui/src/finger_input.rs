@@ -457,19 +457,61 @@ impl<R: CanvasRenderer> UiSession<R> {
         (self.finger.object.is_some() && !self.typing.open()).then(|| self.release_finger_object(true).ok()).flatten()
     }
 
-    pub(super) fn finger_tap_text_click(&mut self, position: [f32; 2], down_ns: u64, up_ns: u64) -> Result<bool, String> {
+    fn finger_tap_events(&self, position: [f32; 2], down_ns: u64, up_ns: u64) -> (layer_core::Point, [PenEvent; 2]) {
         let (p, rev) = (self.state.camera.input_transform().map(layer_core::Point { x: position[0], y: position[1] }), self.state.camera.revision);
         let make = |phase, timestamp_ns| PenEvent {
             device_id: 0, sequence: 0, timestamp_ns, view_revision: rev, surface_position: layer_core::Point { x: position[0], y: position[1] },
             pressure: if phase == PenPhase::Down { 1. } else { 0. }, tilt_radians: [0.; 2], twist_radians: 0., distance: 0.,
             phase, tool: layer_engine::ToolKind::Finger, flags: layer_engine::SampleFlags::PRIMARY,
         };
-        Ok(self.text_double_click(make(PenPhase::Down, down_ns), p)? || self.text_double_click(make(PenPhase::Up, up_ns), p)?)
+        (p, [make(PenPhase::Down, down_ns), make(PenPhase::Up, up_ns)])
+    }
+
+    fn has_object_selection(&self) -> bool {
+        self.selected_vector_items().is_some() || !self.selected_objects().is_empty()
+            || self.selected_ruler().is_some() || self.letters.open() || self.typing.open()
+    }
+
+    pub(super) fn finger_tap(&mut self, position: [f32; 2], down_ns: u64, up_ns: u64) -> Result<bool, String> {
+        let mode = self.finger_effective_mode();
+        if self.trying() || !matches!(mode, FingerDrawing::Object | FingerDrawing::MoveCanvas) { return Ok(false); }
+        let is_text = self.layer_interaction.tool == LayerCanvasTool::Text;
+        if is_text && self.finger_types(position) { return Ok(false); }
+        if !is_text && mode != FingerDrawing::Object { return Ok(false); }
+        if !is_text && !self.letters.open() && (self.finger.object.is_some() || !Self::finger_object_direct_tool(self.layer_interaction.tool)) {
+            if !self.tap_finger_object(position, down_ns, up_ns)? { return Ok(false); }
+            self.sync_text_typing_view();
+            return Ok(true);
+        }
+        let had = self.has_object_selection();
+        let (p, events) = self.finger_tap_events(position, down_ns, up_ns);
+        let mut took = false;
+        for event in events {
+            match self.object_tool_pen(event, p, true) {
+                Ok(hit) => took |= hit,
+                Err(error) => { let _ = self.cancel_layer_gesture(); self.notify(error); return Ok(true); }
+            }
+            if !is_text && self.typing.open() { break; }
+        }
+        if !took || (!is_text && !had && !self.has_object_selection()) { return Ok(false); }
+        self.refresh_document(); self.refresh_tools(); self.refresh_commands();
+        self.sync_text_typing_view();
+        self.layer_interaction.changed = true;
+        Ok(true)
     }
 
     pub(super) fn finger_object_direct_tool(tool: LayerCanvasTool) -> bool {
-        matches!(tool, LayerCanvasTool::Move | LayerCanvasTool::EditPoints | LayerCanvasTool::Ruler { .. }
-            | LayerCanvasTool::Transform | LayerCanvasTool::Crop | LayerCanvasTool::Text)
+        match tool {
+            LayerCanvasTool::Move | LayerCanvasTool::EditPoints | LayerCanvasTool::Text
+            | LayerCanvasTool::Transform | LayerCanvasTool::Crop
+            | LayerCanvasTool::Ruler { .. } | LayerCanvasTool::RefineEdge => true,
+            LayerCanvasTool::Paint | LayerCanvasTool::CorrectLine | LayerCanvasTool::Balloon
+            | LayerCanvasTool::Select | LayerCanvasTool::Selection { .. } | LayerCanvasTool::SelectColor { .. }
+            | LayerCanvasTool::LassoFill | LayerCanvasTool::EncloseFill { .. } | LayerCanvasTool::PaintUnfilled { .. }
+            | LayerCanvasTool::Hand | LayerCanvasTool::Zoom | LayerCanvasTool::RotateView
+            | LayerCanvasTool::PickVisible | LayerCanvasTool::PickLayer
+            | LayerCanvasTool::Region { .. } | LayerCanvasTool::Gradient { .. } | LayerCanvasTool::Figure { .. } => false,
+        }
     }
 
     fn with_finger_object(&mut self, f: impl FnOnce(&mut Self) -> Result<(), String>) -> Result<(), String> {
@@ -523,7 +565,10 @@ impl<R: CanvasRenderer> UiSession<R> {
                     s.layer_action(LayerAction::SelectContent { id: occurrence_token(layer) })?;
                     s.select_vector_items(layer, BTreeSet::from([item]))?;
                     if let Some((bid, bkey)) = body { s.set_active_balloon_body(layer, bid, bkey); }
-                    if body.is_some() || s.is_text(layer, item) { let _ = s.finger_tap_text_click(position, down_ns, up_ns)?; }
+                    if body.is_some() || s.is_text(layer, item) {
+                        let (p, events) = s.finger_tap_events(position, down_ns, up_ns);
+                        for e in events { if s.text_double_click(e, p)? { break; } }
+                    }
                 }
                 PickedFingerObject::Image(layer, image) => { s.rulers.selected = None; s.select_objects(layer, BTreeSet::from([image]))?; }
                 PickedFingerObject::Ruler(id) => {

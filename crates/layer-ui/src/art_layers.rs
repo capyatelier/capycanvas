@@ -2298,6 +2298,38 @@ impl<R: CanvasRenderer> UiSession<R> {
         }
         Ok(sections)
     }
+    pub(super) fn object_tool_pen(&mut self, event: PenEvent, p: Point, existing_only: bool) -> Result<bool, String> {
+        if self.text_letters_pen(event, p)? || self.text_double_click(event, p)? { return Ok(true); }
+        if event.tool == layer_engine::ToolKind::Finger && self.finger.object.is_some() && !self.typing.open() {
+            if !self.object_pen(event)? && !self.vector_move_pen(event, p)? { let _ = self.operation_ruler_pen(event, p)?; }
+            return Ok(true);
+        }
+        if self.content_bounds.moving.is_some() || self.tonal_active() || self.refining_edge()
+            || matches!(self.layer_interaction.tool, LayerCanvasTool::Selection { .. })
+        {
+            return Ok(false);
+        }
+        if matches!(self.layer_interaction.tool, LayerCanvasTool::Ruler { .. }) {
+            if !existing_only { self.ruler_pen(event, p)?; return Ok(true); }
+            if self.rulers.prompt.is_some() || self.rulers.matching.is_some() { return Ok(false); }
+            let had = self.rulers.selected.is_some();
+            return Ok(self.operation_ruler_pen(event, p)? || (had && self.rulers.selected.is_none()));
+        }
+        if self.object_pen(event)? || self.vector_move_pen(event, p)? || (!existing_only && self.vector_path_pen(event, p)?)
+            || self.vector_points_pen(event, p)? || (!existing_only && (self.vector_correct_pen(event, p)? || self.balloon_pen(event, p)?))
+            || self.text_pen(event, p)?
+        {
+            return Ok(true);
+        }
+        if self.layer_interaction.tool == LayerCanvasTool::Move && !self.operation.active() {
+            let had = self.rulers.selected.is_some();
+            if self.operation_ruler_pen(event, p)? || (existing_only && had && self.rulers.selected.is_none()) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     pub(super) fn layer_pen(&mut self, event: PenEvent) -> Result<(), String> {
         let p = self
             .state
@@ -2307,12 +2339,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         if event.phase != PenPhase::Cancel && (!p.x.is_finite() || !p.y.is_finite()) {
             return Err("Invalid canvas point".into());
         }
-        if self.text_letters_pen(event, p)? { return Ok(()); }
-        if self.text_double_click(event, p)? { return Ok(()); }
-        if event.tool == layer_engine::ToolKind::Finger && self.finger.object.is_some() && !self.typing.open() {
-            if !self.object_pen(event)? && !self.vector_move_pen(event, p)? { let _ = self.operation_ruler_pen(event, p)?; }
-            return Ok(());
-        }
+        if self.object_tool_pen(event, p, false)? { return Ok(()); }
         if let Some(moving) = &mut self.content_bounds.moving {
             match event.phase {
                 PenPhase::Move | PenPhase::Up => { moving.latest = Some((event, p)); return Ok(()); }
@@ -2326,22 +2353,11 @@ impl<R: CanvasRenderer> UiSession<R> {
         if let LayerCanvasTool::Selection { kind } = self.layer_interaction.tool {
             return self.selection_pen(event, p, kind);
         }
-        if matches!(self.layer_interaction.tool, LayerCanvasTool::Ruler { .. }) {
-            return self.ruler_pen(event, p);
-        }
-        if self.object_pen(event)? || self.vector_move_pen(event, p)? || self.vector_path_pen(event, p)? || self.vector_points_pen(event, p)? || self.vector_correct_pen(event, p)? || self.balloon_pen(event, p)? || self.text_pen(event, p)? {
-            return Ok(());
-        }
         if self.layer_interaction.tool == LayerCanvasTool::Transform || self.operation.moving_pixels() || self.operation.moving_layer() {
             return self.transform_pen(event, p);
         }
         if self.layer_interaction.tool == LayerCanvasTool::Crop {
             return self.crop_pen(event, p);
-        }
-        if self.layer_interaction.tool == LayerCanvasTool::Move
-            && self.operation_ruler_pen(event, p)?
-        {
-            return Ok(());
         }
         if event.phase == PenPhase::Down && self.layer_interaction.tool == LayerCanvasTool::Move {
             if let Some(reason) = self.move_refusal() {
