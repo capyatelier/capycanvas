@@ -48,9 +48,9 @@ fn every_step_moves_points_to_the_places_the_format_gives() {
             continue;
         }
         let row: Vec<f64> = line.split('\t').filter(|field| *field != "cut").map(|n| n.parse().unwrap()).collect();
-        let found = steps.iter().try_fold([row[0], row[1]], |p, step| map(step).map(p));
-        let expected = (!line.contains("cut")).then_some([row[2], row[3]]);
-        assert!(match (found, expected) { (Some(a), Some(b)) => near(a, b, 1e-9 * length(b).max(1.)), (None, None) => true, _ => false }, "{steps:?} {line} {found:?}");
+        let [drawn, caret] = [PlaneMap::map, PlaneMap::map_nearest_drawn].map(|place| steps.iter().try_fold([row[0], row[1]], |p, step| place(&map(step), p)));
+        let there = |found: Option<Point>| found.is_some_and(|p| near(p, [row[2], row[3]], 1e-9 * length([row[2], row[3]]).max(1.)));
+        assert!(there(caret) && if line.contains("cut") { drawn.is_none() } else { drawn == caret }, "{steps:?} {line} {drawn:?} {caret:?}");
         (whole, points) = (true, points + 1);
     }
     assert_eq!(points, 1297);

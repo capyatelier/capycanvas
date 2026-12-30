@@ -1905,9 +1905,8 @@ impl<R: CanvasRenderer> UiSession<R> {
             self.range_screen_bounds(edit, &plane, r_from, r_to)
         });
         let caret_rect = marked_rect.unwrap_or_else(|| {
-            let caret = edit.map(|map| map.caret_at(shown_selection.focus_pos()));
-            let ends = caret.map_or([[0.; 2]; 2], |caret| [caret.start_point(), caret.end_point()])
-                .map(|p| { let [x, y] = plane.map(p).unwrap_or_default(); map(Point { x: x as f32, y: y as f32 }) });
+            let ends = edit.and_then(|edit| canvas::caret_ends(edit, &plane, shown_selection.focus_pos())).unwrap_or_default()
+                .map(|[x, y]| map(Point { x: x as f32, y: y as f32 }));
             let (x, y) = (ends[0][0].min(ends[1][0]), ends[0][1].min(ends[1][1]));
             [x, y, (ends[0][0] - ends[1][0]).abs().max(1.), (ends[0][1] - ends[1][1]).abs().max(1.)]
         });

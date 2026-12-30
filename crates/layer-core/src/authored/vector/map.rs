@@ -321,6 +321,10 @@ impl Homography {
             .then_some(Self { least: least / HORIZON, ..map })
     }
     pub fn weight(&self, [x, y]: Point) -> f64 { let [.., g, h, i] = self.matrix; g * x + h * y + i }
+    fn nearest_drawn(&self, p: Point) -> Point {
+        let ([.., g, h, _], missing) = (self.matrix, self.least - self.weight(p));
+        if missing > 0. { add(p, scaled([g, h], missing / (g * g + h * h))) } else { p }
+    }
     fn project(&self, [x, y]: Point) -> Point {
         let [a, b, c, d, e, f, ..] = self.matrix;
         scaled([a * x + b * y + c, d * x + e * y + f], self.weight([x, y]).recip())
@@ -373,11 +377,11 @@ impl PlaneMap {
     }
 
     pub fn map(&self, p: Point) -> Option<Point> {
-        let mapped = match self {
-            Self::Affine(affine) => affine.map(p),
-            Self::Perspective(plane) => if plane.weight(p) < plane.least { return None } else { plane.project(p) },
-            Self::Patches(patches) => patches.map(p),
-        };
+        if let Self::Perspective(plane) = self && plane.weight(p) < plane.least { return None; }
+        self.map_nearest_drawn(p)
+    }
+    pub fn map_nearest_drawn(&self, p: Point) -> Option<Point> {
+        let mapped = self.place(if let Self::Perspective(plane) = self { plane.nearest_drawn(p) } else { p });
         mapped.iter().all(|v| v.is_finite()).then_some(mapped)
     }
 

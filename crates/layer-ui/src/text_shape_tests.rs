@@ -1,4 +1,4 @@
-use layer_core::authored::text::StepOp;
+use layer_core::authored::{text::StepOp, vector::map::PlaneMap};
 
 fn shaped_text(s: &UiSession<Recorder>) -> TextItem {
     let (layer, item, ..) = saved_texts(s).remove(0);
@@ -250,6 +250,42 @@ fn typing_inside_bent_words_finds_the_letters_and_the_bend_follows() {
         invoke(&mut s, CommandId::Undo);
         assert!(shaped_text(&s) == before);
     }
+}
+
+#[test]
+fn the_caret_waits_at_the_horizon_while_the_words_go_on() {
+    let mut s = finished_text("Sea house", TextFlow::Horizontal);
+    s.set_viewport([1000., 700.], [1000, 700]).unwrap();
+    invoke(&mut s, CommandId::DistortText);
+    if !s.command(CommandId::TransformPerspective).selected { invoke(&mut s, CommandId::TransformPerspective); }
+    pull_handle(&mut s, 1, [0., -60.]);
+    shape(&mut s, TextShapeAction::Apply);
+    let text = shaped_text(&s);
+    let [PlaneMap::Perspective(plane)] = text.maps()[..] else { panic!("no wall") };
+    let [across, .., slope, down, start] = plane.matrix;
+    assert_eq!(down, 0.);
+    let edge = text.placement.0[4] + across * (plane.least - start) / slope / plane.least;
+    invoke(&mut s, CommandId::Text);
+    let at = letter_on_canvas(&s, 4);
+    click_text(&mut s, 60, at);
+    step(&mut s, TextMove::End, TextSpan::Line, false);
+    let before = s.state.camera.translation;
+    let mut waited = 0;
+    for _ in 0..12 {
+        write(&mut s, "e");
+        let last = saved_texts(&s)[0].3.clusters.last().map(|last| last.origin[0] + last.advance[0]).unwrap();
+        let mut segments = Vec::new();
+        s.append_text_overlay(&mut segments);
+        let drawn: Vec<_> = segments.iter().filter(|segment| segment.marker == 1.).map(|segment| (segment.from, segment.to)).collect();
+        let [([x, top], [x1, bottom])] = drawn[..] else { panic!("one caret: {drawn:?}") };
+        assert_eq!(s.state.text_typing.as_ref().unwrap().caret_rect, [x, top, 1., bottom - top], "the input method is told the same place");
+        assert!(x == x1 && bottom > top && s.state.camera.translation[0] <= before[0], "the page follows the caret");
+        if plane.weight([last, 0.]) >= plane.least { continue; }
+        waited += 1;
+        let [wanted, _] = s.document_to_logical()(layer_core::Point { x: edge as f32, y: 0. });
+        assert!((x - wanted).abs() < 0.1, "{last}: {x} {wanted}");
+    }
+    assert!(waited > 3);
 }
 
 fn as_picture(s: &mut UiSession<Recorder>, frame: TextFrame, area: [f64; 4]) {

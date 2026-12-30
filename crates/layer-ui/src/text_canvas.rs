@@ -62,6 +62,10 @@ fn parts(plane: &TextPlane) -> impl Iterator<Item = f64> + Clone + use<> {
     (0..=parts).map(move |part| f64::from(part) / f64::from(parts))
 }
 fn corners([x0, y0, x1, y1]: [f64; 4]) -> [Spot; 4] { [[x0, y0], [x1, y0], [x1, y1], [x0, y1]] }
+pub(super) fn caret_ends(edit: &EditMap, plane: &TextPlane, pos: CaretPos) -> Option<[Spot; 2]> {
+    let caret = edit.caret_at(pos);
+    plane.map_caret([caret.start_point(), caret.end_point()])
+}
 
 struct NearSide { side: usize, far: f64, at: Spot }
 impl NearSide {
@@ -332,10 +336,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         }
         marks
     }
-    fn caret_stem(&self, pos: CaretPos) -> Option<[Spot; 2]> {
-        let (caret, plane) = (self.shown_laid()?.map.caret_at(pos), self.typing_plane()?);
-        Some([plane.map(caret.start_point())?, plane.map(caret.end_point())?])
-    }
+    fn caret_stem(&self, pos: CaretPos) -> Option<[Spot; 2]> { caret_ends(&self.shown_laid()?.map, &self.typing_plane()?, pos) }
     fn text_grips(&self, around: Option<LetterBox>) -> Vec<Grip> {
         let Some(visit) = self.typing.visit.as_ref().filter(|visit| self.typing.touched && !visit.shown_selection().is_empty()) else { return Vec::new() };
         if self.shown_laid().is_none_or(|shown| shown.revision == 0) { return Vec::new(); }
@@ -830,11 +831,9 @@ impl<R: CanvasRenderer> UiSession<R> {
                 }
             }
         }
-        if selection.is_empty() {
-            let caret = edit.caret_at(selection.focus_pos());
-            if let (Some(from), Some(to)) = (place(&plane, caret.start_point()), place(&plane, caret.end_point())) {
-                segments.push(CursorSegment { from, to, distance: 0., marker: 1., scale: 1. });
-            }
+        if selection.is_empty() && let Some(ends) = caret_ends(edit, &plane, selection.focus_pos()) {
+            let [from, to] = ends.map(logical);
+            segments.push(CursorSegment { from, to, distance: 0., marker: 1., scale: 1. });
         }
         self.append_letter_box(marks.around, logical, segments);
         for grip in marks.grips.iter().filter(|_| !self.moves_letters()) {

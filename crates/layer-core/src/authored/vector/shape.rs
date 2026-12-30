@@ -100,8 +100,13 @@ impl TextPlane {
     }
     pub fn from_corner(self, by: Point) -> Self { Self { by, place: self.place.compose(Affine64([1., 0., 0., 1., -by[0], -by[1]])), ..self } }
     pub fn is_flat(&self) -> bool { self.maps.is_empty() }
-    pub fn map(&self, [x, y]: Point) -> Option<Point> {
-        self.maps.iter().try_fold([x + self.by[0], y + self.by[1]], |p, (map, _)| map.map(p)).map(|p| self.place.map(p))
+    fn through(&self, [x, y]: Point, step: fn(&PlaneMap, Point) -> Option<Point>) -> Option<Point> {
+        self.maps.iter().try_fold([x + self.by[0], y + self.by[1]], |p, (map, _)| step(map, p)).map(|p| self.place.map(p))
+    }
+    pub fn map(&self, p: Point) -> Option<Point> { self.through(p, PlaneMap::map) }
+    pub fn map_caret(&self, ends: [Point; 2]) -> Option<[Point; 2]> {
+        let [from, to] = ends.map(|end| self.through(end, PlaneMap::map_nearest_drawn));
+        Some([from?, to?])
     }
     pub fn unmap(&self, p: Point) -> Option<Point> {
         let [x, y] = self.maps.iter().rev().try_fold(self.place.inverse()?.map(p), |p, (map, room)| map.unmap(p, *room))?;
