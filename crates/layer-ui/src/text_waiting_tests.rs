@@ -476,7 +476,17 @@ fn finished_blank_source_pixels_results_are_kept_until_edited() {
     let edited = after.iter().find(|t| t.0 == stamped_layer).unwrap();
     let untouched = after.iter().find(|t| t.0 == sil_layer).unwrap();
     assert_eq!(edited.3.mode(), ResultMode::Native);
+    assert_eq!(edited.3.stamp().composer.as_ref(), "capy-text/1");
     assert!(!edited.3.playback.ink.is_empty());
     assert_eq!(untouched.3.mode(), ResultMode::SourcePixels);
     assert!(untouched.3.playback.ink.is_empty() && untouched.3.playback.silhouette.len() == 1);
+
+    let mut beta_result = (*edited.3).clone();
+    beta_result.playback.stamp.composer = Arc::from("capy-text/0.1");
+    let beta_obj = TextObject::default().with_text(&edited.2, &TextFrame::point(), &beta_result, &[], TextPlace::default()).unwrap().0;
+    let beta_layer = s.new_vector_layer(beta_obj, "Beta".into()).unwrap();
+    assert!(unset_texts(&s).is_empty(), "older composer stamp never triggers re-layout");
+    assert!(s.take_text_layout().is_none());
+    let beta_saved = saved_texts(&s).into_iter().find(|t| t.0 == beta_layer).unwrap();
+    assert_eq!(beta_saved.3.stamp().composer.as_ref(), "capy-text/0.1");
 }

@@ -1174,6 +1174,7 @@ fn equal_range_treatment_edit_keeps_letter_origin_at_one_px() {
             panic!("expected Ready");
         };
         roundtrip_through_layer_core(story, &Frame::point(), &prop.result);
+        assert_eq!(prop.result.stamp().composer.as_ref(), "capy-text/1");
         prop.result.playback.instances[0].transform.0[4]
     };
     let x_before = origin_x(&base, &mut composer, &mut work);

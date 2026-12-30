@@ -680,8 +680,9 @@ its typographic ascender. C8 and the raise of C12 do not count, the smaller size
 columns the middle of the first line stands half an em from block start. Add the lanes of readings
 and emphasis marks on that side and never spare leading. Marks may stand out above the box, nothing
 is clipped there.
-The step from one baseline to the next is the largest C7 of the later line, also where its letters
-are taller. Only readings and emphasis marks widen a step, to the room they need between the letters.
+The step from one baseline to the next is the largest C7 of the later line, at least 1/100 px,
+also where its letters are taller. Only readings and emphasis marks widen a step, to the room
+they need between the letters.
 F9 auto-block wraps to width horizontally and height vertically. Measure block extent without
 a block limit, including paragraph spacing and at least an insertion line for empty text.
 Hold the top in horizontal-tb, right in vertical-rl and left in vertical-lr. For vertical-rl
@@ -1085,6 +1086,9 @@ and stays as saved until an explicit edit.
 
 ### What the writer supplies
 
+- **Stamp.** Change the composer string in R2 on any change after which the same words,
+  settings and fonts can produce a different R; record changed shaper, Unicode or break data
+  in their own R2 members. R2 is provenance only and never triggers a new layout.
 - **Faces.** Record actual names, available versions, face numbers and effective axes after
   defaults and clamping. Include D9 only for a complete file (§13). Record the primary face
   even for a space if identified. Otherwise use None. Never invent a face, axis or digest.
@@ -1206,6 +1210,9 @@ interval's unit range. Use the 4 × 4 control block starting at column 3i, row 3
 occur once. Evaluate the tensor product with basis ((1−t)³, 3t(1−t)², 3t²(1−t), t³).
 Extend the first or last patch polynomial beyond the grid for overhangs.
 
+A picture letter is not deformed by a step: it takes the place, turn, size and slant of the
+step at its middle.
+
 **Authoring planes.** A new A is the rectangle of the visible logical line bands including
 spaces in that step's input plane. Use the fixed box for fixed box text and entering content
 bounds for a group. On composition carry each A by the map that takes the previous of these
@@ -1227,8 +1234,8 @@ a global inverse, a simple boundary or a determinant sign test for these two ope
 1. Map each directed contour, including its closing edge, point by point. Map the curve
    itself through patch boundaries and overhangs. Merely mapping its Bézier controls gives
    a different curve. Fill the mapped contours together using **the same rule** as before
-   the step. Keep the original path and coverage-union boundaries between components.
-   Opposite windings of the same path can cancel. Two separate instances still union.
+   the step. Letters that touch are one shape before a step maps them, so opposite windings
+   of that shape can cancel; separate letters are mapped one by one and joined after.
    Expand a preceding stroke into its filled outline before mapping. A later stroke uses
    the mapped silhouette in the new plane.
 2. For a prior gradient or image use the last covering source sample in **source row order**.
@@ -1260,6 +1267,9 @@ this two-branch fold can have winding zero.
 Apply this rule anew at each step, in its own input plane. A fold cannot change the order
 of R8 draws or cause a second insertion of Contents. Even a V3 with just one grid and no
 paints requires K6. Both [grid, Contents] and [Contents, grid] map the contents once.
+
+1.2 never writes a grid, and never writes a gradient in front of a step that folds. A
+version that does must resolve the winning sample as above; 1.2 only approximates it there.
 
 **Perspective.** Normalize the homogeneous denominator w to 1 at P's top left. The four
 successive corner turns must be strictly of the source orientation. Require a unique

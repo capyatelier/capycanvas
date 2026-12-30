@@ -13,7 +13,7 @@ use std::sync::{
     atomic::{AtomicBool, Ordering},
 };
 
-pub const COMPOSER_STAMP: &str = "capy-text/0.1";
+pub const COMPOSER_STAMP: &str = "capy-text/1";
 pub const SHAPER_STAMP: &str = "harfrust/0.15.0";
 pub const UNICODE_STAMP: &str = "17.0";
 
