@@ -2423,11 +2423,11 @@ impl CanvasRenderer for RenderWorker {
     fn skipped_filter_previews(&self) -> u64 { self.report.filter_skips.load(Ordering::Acquire) }
     fn refused_filter_bakes(&self) -> u64 { self.report.filter_refusals.load(Ordering::Acquire) }
     fn poll_pending(&mut self, view: ViewState) -> Result<(), Self::Error> {
-        if self.report.memory_refusals.load(Ordering::Acquire) != self.memory_refusals { return Err(MEMORY_REFUSED); }
         if self.owes_view(view) && let Some(geometry) = self.geometry {
             self.send_view(view, geometry)?;
             self.view_sent = true;
         }
+        if self.report.memory_refusals.load(Ordering::Acquire) != self.memory_refusals { return Err(MEMORY_REFUSED); }
         Ok(())
     }
     fn evaluation_context(&self) -> EvaluationContext {

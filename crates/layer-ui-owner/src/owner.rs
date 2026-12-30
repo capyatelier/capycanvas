@@ -9421,6 +9421,41 @@ mod tests {
     }
 
     #[test]
+    fn a_view_change_after_a_memory_refusal_while_settling_reaches_the_worker_within_one_display_interval() {
+        let mut owner = super::fixture::OwnerFixture::new([1200, 800]);
+        owner.turn();
+        owner.worker.report_startup(layer_render_wgpu::StartupProgress::COMPLETE);
+        owner.worker.show_drawing();
+        owner.settle(64);
+        owner.take_frames();
+        owner.worker.hold_frames(true);
+        owner.dispatch(UiAction::Invoke { command: layer_ui::CommandId::AddLayer });
+        owner.turn();
+        owner.worker.settle_merge(true);
+        owner.worker.refuse_held_for_memory();
+        owner.worker.hold_frames(false);
+        owner.worker.take_views();
+        let before = owner.session().engine().view();
+        owner.dispatch(UiAction::Invoke { command: layer_ui::CommandId::ZoomIn });
+        owner.clock.advance_frame();
+        owner.deliver();
+        let wake = owner.render_now();
+        owner.worker.handle_commands();
+        let mut views = owner.worker.take_views();
+        let target = owner.session().engine().view();
+        assert_ne!(target, before);
+        let deadline = owner.clock.now_ns().saturating_add(FRAME_NS);
+        if views.is_empty() && let Some(at) = wake && at <= deadline {
+            owner.clock.advance_ns(at.saturating_sub(owner.clock.now_ns()));
+            let _ = owner.render_now();
+            owner.worker.handle_commands();
+            views.extend(owner.worker.take_views());
+        }
+        assert_eq!(views, [target], "view change after unread memory refusal must reach the worker within one display interval (wake={wake:?}, waiting={})", owner.runtime().waiting_for_worker);
+        assert_eq!(owner.session().engine().metrics().stroke_memory_refusals, 1);
+    }
+
+    #[test]
     fn each_bench_pen_down_records_whether_the_canvas_admitted_it() {
         use content_input::{Axes, BatchMeta, ContactNormalizer, DeviceFeatures, InputDevice, PenPhase, Sample, SampleFlags, ToolKind};
         let mut owner = super::fixture::OwnerFixture::new([1200, 800]);
