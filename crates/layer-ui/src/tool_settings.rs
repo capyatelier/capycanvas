@@ -296,7 +296,7 @@ impl Definition {
     fn get(&self, brush: &BrushSnapshot) -> Option<f32> { self.read(brush, &mut None) }
 
     fn read(&self, brush: &BrushSnapshot, probe: &mut Option<BrushSnapshot>) -> Option<f32> {
-        if shapes_taper(self.id) && !can_taper(brush) {
+        if shapes_taper(self.id) && !has_taper(brush) {
             return None;
         }
         match self.access {
@@ -309,7 +309,7 @@ impl Definition {
     }
 
     fn set(&self, brush: &mut BrushSnapshot, value: f32) -> bool {
-        if shapes_taper(self.id) && !can_taper(brush) {
+        if shapes_taper(self.id) && !has_taper(brush) {
             return false;
         }
         match self.access {
@@ -2096,7 +2096,7 @@ impl<'a> Offers<'a> {
 pub(crate) fn is_in_use(id: &str, brush: &BrushSnapshot) -> bool {
     let stored = stored(id, brush);
     let Some(definition) = definition(stored) else { return false };
-    let Some(current) = definition.get(brush) else { return false };
+    let Some(current) = definition.get(brush).filter(|_| reads(brush, stored)) else { return false };
     if let Some(menu) = angle_follow_of(stored).and_then(|follow| choice(follow.menu)) && current == 1.0 && menu.value(brush) != FOLLOWS_SEVERAL { return false; }
     match words::neutral(definition, brush) {
         Some(neutral) => (current - neutral).abs() > 1e-4,
@@ -2260,6 +2260,8 @@ pub(crate) fn picture_colors_blocked(target: crate::PictureColorTarget, brush: &
     }
     None
 }
+
+fn has_taper(brush: &BrushSnapshot) -> bool { can_taper(brush) || taper_blocked(brush).is_some() }
 
 pub(crate) fn taper_blocked(brush: &BrushSnapshot) -> Option<Blocked> {
     if can_taper(brush) || brush.execution != BrushExecution::Dry || imported_stamp(brush) { return None; }
@@ -2799,7 +2801,7 @@ pub(crate) fn value(brush: &BrushSnapshot, id: &str) -> Option<f32> {
         return mixes_color(brush).then_some(f32::from(brush.wet_mix.mix_space as u8));
     }
     if id == TAPER {
-        return can_taper(brush).then_some(f32::from(brush.taper.mode as u8));
+        return has_taper(brush).then_some(f32::from(brush.taper.mode as u8));
     }
     if let Some(entry) = dynamic(id) {
         return rule_value(brush, &entry);
@@ -3286,7 +3288,7 @@ pub(crate) fn edit_value(brush: &BrushSnapshot, id: &str, value: f32) -> Result<
             .into_iter()
             .find(|mode| f32::from(*mode as u8) == value)
             .ok_or("Unknown taper")?;
-        if !can_taper(brush) {
+        if !has_taper(brush) {
             return Err(NOT_TAPERING.into());
         }
         let mut next = brush.clone();
@@ -3524,7 +3526,7 @@ mod tests {
                 let taper_ids = ids.iter().filter(|id| id.starts_with("taper_") && !words::is_word(id)).count();
                 assert_eq!(taper_ids, if shown && matches!(mode, TaperMode::Fixed | TaperMode::Proportional) { 3 } else { 0 }, "{} {mode:?}", choice.label);
                 assert_eq!(ids.contains(&"corner_sharpness"), can_sharpen(&brush), "{} {mode:?}", choice.label);
-                assert_eq!(value(&brush, TAPER).is_some(), shown, "{}", choice.label);
+                assert_eq!(supports(&brush, TAPER), shown, "{}", choice.label);
             }
         }
         assert_eq!(tapering, 76);

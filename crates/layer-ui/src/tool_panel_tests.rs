@@ -232,3 +232,30 @@ fn the_shown_select_menu_stays_bound_between_a_new_selection_and_its_frame() {
         assert!(published.controls.wrap_action(ControlSurface::ToolPanel, action.clone()).is_some(), "{action:?}");
     });
 }
+
+#[test]
+fn a_brush_tapers_as_soon_as_pressure_changes_its_size() {
+    use crate::BrushSettingsAction::ResetSetting;
+    use layer_core::TaperMode;
+    let needs_pressure = |preset: &DefaultBrushPreset| {
+        let brush = crate::tools::defaults(*preset);
+        tool_settings::taper_blocked(&brush).is_some() && tool_settings::supports(&brush, "size@pressure")
+    };
+    let mut tried = 0;
+    for preset in DefaultBrushPreset::ALL.into_iter().filter(needs_pressure) {
+        let mut s = open_brush_settings(preset);
+        let set = |s: &mut UiSession<Recorder>, id: &str, value| { s.dispatch(UiAction::SetToolSetting { id: id.into(), value }).unwrap(); };
+        let (stock, before) = (s.engine.configured_brush().taper, s.tools.overrides.clone());
+        set(&mut s, "size@pressure", 0.5);
+        if !layer_engine::can_taper(s.engine.configured_brush()) { continue; }
+        tried += 1;
+        invoke(&mut s, CommandId::TaperFixed);
+        set(&mut s, "taper_start_widths", 3.0);
+        set(&mut s, "taper_pointiness", 0.75);
+        let taper = s.engine.configured_brush().taper;
+        assert_eq!((taper.mode, taper.fixed_widths[0], taper.pointiness), (TaperMode::Fixed, 3.0, 0.75), "{preset:?}");
+        for id in ["taper_start_widths", "taper_pointiness", "taper", "size@pressure"] { edit_brush(&mut s, ResetSetting { id: id.into() }); }
+        assert_eq!((s.engine.configured_brush().taper, &s.tools.overrides), (stock, &before), "{preset:?}");
+    }
+    assert!(tried > 0);
+}
