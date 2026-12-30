@@ -65,10 +65,39 @@ impl Chunks {
         grant
     }
     fn complete(&mut self, grant: Grant, ms: [f64; 2], interval_ms: f64) {
-        self.in_flight[grant.kind] -= usize::from(grant.full());
-        self.in_flight_frames = self.in_flight_frames.saturating_sub(1);
+        self.discard(grant);
         self.last_gpu_ms = Some(ms[1]);
         self.kinds[grant.kind].observe(grant, ms, interval_ms);
+    }
+    fn discard(&mut self, grant: Grant) {
+        self.in_flight[grant.kind] -= usize::from(grant.full());
+        self.in_flight_frames -= 1;
+    }
+}
+
+struct LiveFlight {
+    chunks: Arc<Mutex<Chunks>>,
+    grant: Option<Grant>,
+}
+impl LiveFlight {
+    fn new(chunks: Arc<Mutex<Chunks>>, grant: Grant) -> Self {
+        chunks.lock().unwrap().submit(grant);
+        Self { chunks, grant: Some(grant) }
+    }
+    fn complete(mut self, ms: [f64; 2], interval_ms: f64, paint_cells: u64, live_preview: bool) {
+        let Some(grant) = self.grant.take() else { return };
+        let mut guard = self.chunks.lock().unwrap();
+        guard.complete(grant, ms, interval_ms);
+        if paint_cells > 0 {
+            guard.last_paint = Some((paint_cells, ms[1], live_preview));
+        }
+    }
+}
+impl Drop for LiveFlight {
+    fn drop(&mut self) {
+        if let Some(grant) = self.grant.take() {
+            self.chunks.lock().unwrap().discard(grant);
+        }
     }
 }
 
@@ -96,15 +125,10 @@ impl FramePace {
     pub fn submitted(&mut self, encoder: &crate::submission::CommandEncoder, submitted: Instant, paint_cells: u64, live_preview: bool) {
         let (Some(grant), Some((begun, earlier))) = (self.grant.take(), self.begun.clone()) else { return };
         let cpu_ms = milliseconds(submitted.saturating_duration_since(begun));
-        let (chunks, interval_ms) = (self.chunks.clone(), self.interval_ms(grant.kind));
-        chunks.lock().unwrap().submit(grant);
+        let (flight, interval_ms) = (LiveFlight::new(self.chunks.clone(), grant), self.interval_ms(grant.kind));
         encoder.on_submitted_work_done(move || {
             let gpu_ms = busy_ms(earlier.get().copied(), submitted, Instant::now());
-            let mut guard = chunks.lock().unwrap();
-            guard.complete(grant, [cpu_ms, gpu_ms], interval_ms);
-            if paint_cells > 0 {
-                guard.last_paint = Some((paint_cells, gpu_ms, live_preview));
-            }
+            flight.complete([cpu_ms, gpu_ms], interval_ms, paint_cells, live_preview);
         });
     }
     pub fn take_paint_timing(&self) -> Option<(u64, f64, bool)> {
@@ -386,5 +410,37 @@ mod tests {
             .lock()
             .unwrap()
             .complete(g2, [0.5, 10.0], SLOWEST_INTERVAL_MS);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn discarding_or_retiring_a_submitted_encoder_releases_in_flight_frame_pace() {
+        let r = crate::WgpuRasterizer::new_native_headless(Default::default()).unwrap();
+        let mut pace = FramePace::default();
+        pace.start(&r.device, &r.queue);
+        pace.begin(true);
+        let encoder = crate::submission::CommandEncoder::new(&r.device, &Default::default());
+        pace.submitted(&encoder, Instant::now(), 0, false);
+        assert!(!pace.allow_stamp_preview());
+        drop(encoder);
+        {
+            let chunks = pace.chunks.lock().unwrap();
+            assert_eq!(chunks.in_flight, [0, 0]);
+            assert_eq!(chunks.in_flight_frames, 0);
+        }
+        assert!(pace.allow_stamp_preview());
+
+        pace.start(&r.device, &r.queue);
+        pace.begin(true);
+        let encoder = crate::submission::CommandEncoder::new(&r.device, &Default::default());
+        pace.submitted(&encoder, Instant::now(), 0, false);
+        r.device.poll_binding().retire_lost(|| {});
+        assert!(encoder.submit(&r.queue).is_none());
+        {
+            let chunks = pace.chunks.lock().unwrap();
+            assert_eq!(chunks.in_flight, [0, 0]);
+            assert_eq!(chunks.in_flight_frames, 0);
+        }
+        assert!(pace.allow_stamp_preview());
     }
 }
