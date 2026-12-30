@@ -984,6 +984,12 @@ impl AcceptedInputs {
         inputs.tiles.iter().all(|(key,_,_,_)|self.iter().filter_map(|input|input.read.as_ref())
             .any(|read|read.key.matches(key) && read.pending.iter().all(|pending|pending.ready())))
     }
+    pub(crate) fn pending(&self)->impl Iterator<Item=&Arc<PendingTile>> {
+        self.iter().filter_map(|lease|lease.read.as_ref()).flat_map(|read|&read.pending)
+    }
+    pub(crate) fn failure(&self,r:&WgpuRasterizer)->Option<String> {
+        self.pending().find_map(|pending|pending.failure(r))
+    }
     pub(crate) fn encode(&self,r:&mut WgpuRasterizer,encoder:&mut crate::submission::CommandEncoder,class:crate::residency::Class)->Result<bool,GpuRasterError> {
         for read in self.iter().filter_map(|lease|lease.read.as_ref()) {if !read.source().encode(r,encoder,class)? {return Ok(false);}}
         Ok(true)
@@ -1373,6 +1379,16 @@ impl PendingTile {
     pub fn accept_raster(&self,blob:&Arc<TileBlob>,space:RgbSpace,destination:RgbSpace,pixels:&PreparedSourcePixels)->bool {
         if !self.matches_raster(blob,space,destination) {return false;}
         self.set_prepared(Some(pixels.clone()));true
+    }
+    pub(crate) fn failure(&self,r:&WgpuRasterizer)->Option<String> {
+        if let Some(input)=self.dependency() && let Some(error)=input.failure(r) {return Some(error);}
+        match &self.pixels {
+            Pixels::Raster(blob,from,to)=>r.failed_raster_tile(blob,*from,*to),
+            Pixels::Image(source,coordinate)=>source.tiles.get(coordinate).and_then(|tile| {
+                crate::object_image_mips::image_decode_failure(&r.failed_image_tiles,tile.resource_id(),source,*coordinate,r.device.working_space()).map(str::to_owned)
+            }),
+            Pixels::Resident=>None,
+        }
     }
     pub fn prepare(&self,r:&mut WgpuRasterizer,class:crate::residency::Class)->Result<(),GpuRasterError> {
         if let Some(input)=self.dependency() {input.prepare(r,class)?;}

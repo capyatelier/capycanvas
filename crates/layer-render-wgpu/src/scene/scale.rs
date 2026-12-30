@@ -1767,10 +1767,11 @@ impl Cache {
             }
             Err(GpuRasterError::Waiting(waiting)) => { self.pages.lock().unwrap().finish_inputs(&handle);scene.discard_jobs_from(start);Ok(CellOutcome::Refused(waiting.need().clone(), self.cell_allowance(r, region))) }
             Err(error @ (GpuRasterError::NotReady | GpuRasterError::NotPublished)) => {
+                let err = if unit.sources.failure(r).is_some() { GpuRasterError::NotPublished } else { error };
                 scene.discard_jobs_from(start);
                 if ctx.atomic { self.pages.lock().unwrap().finish_inputs(&handle); }
                 else { attempt.sleeping.push((region, std::mem::take(&mut unit.waits)));self.pages.lock().unwrap().hold_inputs(&handle, std::mem::take(&mut unit.sources))?; }
-                Ok(CellOutcome::Blocked(waiting_on(scene, r, ctx.declarations, &error)))
+                Ok(CellOutcome::Blocked(waiting_on(scene, r, ctx.declarations, &err)))
             }
             Err(GpuRasterError::SourceWorkingSetExceeded) => { self.pages.lock().unwrap().finish_inputs(&handle);scene.discard_jobs_from(start);Ok(CellOutcome::Refused(outgrown(r, cell_class), self.cell_allowance(r, region))) }
             Err(error) => { scene.discard_unencoded_jobs();Err(error) }
@@ -1877,8 +1878,9 @@ impl Cache {
                     built.refusals.push((region,outgrown(r,class),allowance));
                 },
                 Ok(false) => {
+                    let err = if unit.sources.failure(r).is_some() { GpuRasterError::NotPublished } else { GpuRasterError::NotReady };
                     self.pages.lock().unwrap().finish_inputs(&handle);scene.discard_jobs_from(start);
-                    built.blocks.push((region,waiting_on(scene,r,declarations,&GpuRasterError::NotReady)));
+                    built.blocks.push((region,waiting_on(scene,r,declarations,&err)));
                 },
                 Err(GpuRasterError::Waiting(waiting)) => {
                     self.pages.lock().unwrap().finish_inputs(&handle);scene.discard_jobs_from(start);

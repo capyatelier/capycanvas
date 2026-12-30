@@ -306,9 +306,11 @@ impl TargetRestore {
         self.inputs.clone().track(encoder);
         let space=r.document_color().space;
         self.inputs.prepare(r)?;
+        if let Some(error)=self.inputs.failure(r) {return Err(GpuRasterError::Color(error));}
         for source in self.pending.iter().skip(self.next).filter(|source|!matches!(source,SourcePage::Output(_))).take(PREFETCH) {
             if let SourcePage::Raster(key,tile)=source && key.plane!=RasterPlane::Color {
                 let Some(blob)=tile.try_backing().transpose().map_err(GpuRasterError::Effect)? else {break;};
+                if let Some(error)=r.failed_raster_tile(&blob,space,space) {return Err(GpuRasterError::Color(error));}
                 if self.held(&blob).is_none() && !r.request_scalar_decode(blob,space)? {break;}
             }
         }

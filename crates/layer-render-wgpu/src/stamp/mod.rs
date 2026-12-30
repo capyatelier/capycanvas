@@ -2495,6 +2495,10 @@ impl StampEngine {
         self.frame_page_slots.clear();
     }
 
+    pub fn mark_display_dirty(&mut self) {
+        self.display_dirty = true;
+    }
+
     pub fn set_display(&mut self, display: StampDisplay) -> Vec<(SourceTarget, PixelRect)> {
         if self.display == display {
             return Vec::new();

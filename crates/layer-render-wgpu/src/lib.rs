@@ -3941,6 +3941,10 @@ impl WgpuRasterizer {
     pub(crate) fn request_scalar_decode(&mut self, blob: Arc<layer_core::raster::TileBlob>, space: layer_core::color::RgbSpace) -> Result<bool, GpuRasterError> {
         self.request_raster_preparation(blob,space,space,true,residency::Class::Authored)
     }
+    pub(crate) fn failed_raster_tile(&self, blob: &Arc<layer_core::raster::TileBlob>, source: layer_core::color::RgbSpace, destination: layer_core::color::RgbSpace) -> Option<String> {
+        let weak = Arc::downgrade(blob);
+        self.failed_raster_tiles.iter().find(|(stored, from, to, _)| stored.ptr_eq(&weak) && *from == source && *to == destination).map(|(_, _, _, error)| error.clone())
+    }
     fn request_raster_preparation(&mut self, blob: Arc<layer_core::raster::TileBlob>, source: layer_core::color::RgbSpace,destination:layer_core::color::RgbSpace,scalar:bool,class:residency::Class) -> Result<bool, GpuRasterError> {
         scene::sources::validate_raster(&blob, source)?;
         #[cfg(target_arch="wasm32")]
@@ -3953,8 +3957,7 @@ impl WgpuRasterizer {
             held.raise(class);return Ok(true);
         }
         let receipt=!scalar && self.source_receipt.as_ref().and_then(std::sync::Weak::upgrade).is_some_and(|receipt|receipt.matches_raster(&blob,source,destination));
-        let weak=Arc::downgrade(&blob);
-        if self.failed_raster_tiles.iter().any(|(stored,from,to,_)|stored.ptr_eq(&weak) && *from==source && *to==destination) {
+        if self.failed_raster_tile(&blob, source, destination).is_some() {
             return Ok(false);
         }
         let requested = self.image_decode_queue(space)?.request_raster(blob, source, destination, scalar, class, receipt);
@@ -5203,7 +5206,32 @@ impl WgpuRasterizer {
         self.background_frame = false;
         #[cfg(test)]
         let artwork_revision_before=self.artwork_revision;
-        if let Some(error)=self.take_bake_failure().or_else(||self.take_fill_edges_failure()).or_else(||self.take_restore_failure()).or_else(||self.wet_plan.failure.take()) {
+        let mut restore_failure = self.take_restore_failure();
+        if let Some((_, pub_rev)) = packet.stamp_publication
+            && let Some(error) = restore_failure.take_if(|e| matches!(e, GpuRasterError::Color(_)))
+        {
+            if pub_rev.try_data().is_none() {
+                let _ = pub_rev.publish(Err(error.to_string()));
+            }
+            self.stamp.cancel_all();
+            self.retire_restore();
+            let redraw = FramePacket {
+                dabs: &[],
+                dab_batches: &[],
+                restore_rasters: &[],
+                stamp_publication: None,
+                ..packet
+            };
+            return match self.submit_frame_inner(redraw, None, bypassed, settling, begun, frame_start) {
+                Ok(()) => Ok(()),
+                Err(err) if err.is_preparation_pending() => {
+                    self.stamp.mark_display_dirty();
+                    Ok(())
+                }
+                Err(err) => Err(err),
+            };
+        }
+        if let Some(error)=self.take_bake_failure().or_else(||self.take_fill_edges_failure()).or(restore_failure).or_else(||self.wet_plan.failure.take()) {
             if matches!(error, GpuRasterError::WholeDrawingFilter { .. }) { self.filter_refusals += 1; }
             return Err(error);
         }

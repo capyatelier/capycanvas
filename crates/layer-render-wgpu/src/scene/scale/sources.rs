@@ -530,7 +530,7 @@ impl Cache {
                         return Err(error);
                     },
                 };
-                if !ready {stream.steps[index].acquired=Some(accepted);waiting=Some(stopped(scene,r,GpuRasterError::NotReady));index+=1;continue;}
+                if !ready {let err=if accepted.failure(r).is_some() {GpuRasterError::NotPublished}else {GpuRasterError::NotReady};stream.steps[index].acquired=Some(accepted);waiting=Some(stopped(scene,r,err));index+=1;continue;}
                 if !scene.jobs.is_empty() || outer.as_deref().is_some_and(ReadyUnits::has_uncommitted) {
                     let result=match outer.as_deref_mut() {
                         Some(units)=>self.encode_ready_units(scene,r,encoder,units),
@@ -579,8 +579,9 @@ impl Cache {
                         stream.steps[index].acquired=Some(accepted);
                         match other {
                             Ok(false)=>{
+                                let err=if stream.steps[index].acquired.as_ref().is_some_and(|a|a.failure(r).is_some()) {GpuRasterError::NotPublished}else {GpuRasterError::NotReady};
                                 flush(self,scene,r,encoder,stream,&mut batch,&mut batch_jobs,&mut batch_source_jobs,&mut unit_ends,&mut index)?;
-                                waiting=Some(stopped(scene,r,GpuRasterError::NotReady));index+=1;
+                                waiting=Some(stopped(scene,r,err));index+=1;
                             },
                             Err(error@(GpuRasterError::NotReady|GpuRasterError::NotPublished|GpuRasterError::Waiting(_)))=>{
                                 flush(self,scene,r,encoder,stream,&mut batch,&mut batch_jobs,&mut batch_source_jobs,&mut unit_ends,&mut index)?;
@@ -697,7 +698,8 @@ impl Cache {
                 stopped@(Ok(false)|Err(GpuRasterError::NotReady|GpuRasterError::Waiting(_)|GpuRasterError::NotPublished))=>{
                     if prepared.waiting.is_none() {
                         let decodes=unit.sources.decodes().into_iter().filter(|key|r.decoding(key)).collect::<Vec<_>>();
-                        prepared.waiting=if decodes.is_empty() {waiting_on(scene,r,self.declarations(),&stopped.err().unwrap_or(GpuRasterError::NotReady))}
+                        let err=if unit.sources.failure(r).is_some() {GpuRasterError::NotPublished}else {stopped.err().unwrap_or(GpuRasterError::NotReady)};
+                        prepared.waiting=if decodes.is_empty() {waiting_on(scene,r,self.declarations(),&err)}
                             else {Some(crate::frame_demand::UnitWait::Input(crate::frame_demand::Producer::Decode(decodes.into()),allowance))};
                     }
                     if class.demanded() {self.pages.lock().unwrap().hold_inputs(&handle,unit.sources)?;}
