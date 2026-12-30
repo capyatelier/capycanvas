@@ -1717,7 +1717,8 @@ impl<R: CanvasRenderer> UiSession<R> {
                 let enabled = soft || value < 2;
                 crate::ToolSetItem {
                     enabled, disabled_reason: (!enabled).then(|| localization.text(MessageId::BRUSH_SETTINGS_ANTI_ALIASING_UNUSABLE)),
-                    tooltip: None, label: localization.text(label), icon: "", action: UiAction::SetToolSetting { id: choice.id.into(), value: f32::from(value) },
+                    tooltip: None, label: localization.text(label), icon: tool_settings::ANTI_ALIASING_ICONS[usize::from(value)],
+                    action: UiAction::SetToolSetting { id: choice.id.into(), value: f32::from(value) },
                     tap_action: None, selected: value == current, preview: None, changed: false,
                 }
             }).collect(),

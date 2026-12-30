@@ -178,6 +178,7 @@ fn the_edge_row_offers_only_the_levels_a_brush_can_paint() {
         if !main_page(&s).contains(&"anti_aliasing") { continue; }
         let items = edge_levels(&s);
         assert_eq!(items.iter().map(|item| &*item.label).collect::<Vec<_>>(), ["None", "Weak", "Medium", "Strong"], "{preset:?}");
+        assert_eq!(items.iter().map(|item| item.icon).collect::<Vec<_>>(), tool_settings::ANTI_ALIASING_ICONS, "{preset:?}");
         let ink = crate::BrushType::of(s.engine.configured_brush()) == Some(crate::BrushType::Ink);
         let usable = !(ink && build_up(preset));
         assert_eq!(items.iter().map(|item| item.enabled).collect::<Vec<_>>(), [true, true, usable, usable], "{preset:?}");

@@ -686,6 +686,7 @@ pub fn is_working_setting(id: &str) -> bool {
 
 pub(crate) const SCREEN_SIZE: &str = "screen_size";
 pub(crate) const ANTI_ALIASING: &str = "anti_aliasing";
+pub(crate) const ANTI_ALIASING_ICONS: [&str; 4] = ["anti-aliasing-none", "anti-aliasing-weak", "anti-aliasing-medium", "anti-aliasing-strong"];
 pub(crate) const ALWAYS_ON_MAIN: [&str; 2] = [SCREEN_SIZE, ANTI_ALIASING];
 
 pub(crate) fn needs_pixels(id: &str) -> bool { matches!(id, SCREEN_SIZE | ANTI_ALIASING) }

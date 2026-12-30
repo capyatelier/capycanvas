@@ -906,8 +906,6 @@ pub fn tool_option_icon(id: &str, option: &ToolOption) -> Option<&'static str> {
                 Some("ruler-perspective")
             } else if id == "tonal-tones" {
                 items.iter().find(|c| c.selected && !c.icon.is_empty()).map(|c| c.icon).or(Some("tonal-select"))
-            } else if id == tool_settings::ANTI_ALIASING {
-                Some("edge-smooth")
             } else {
                 items.iter().find(|c| c.selected && !c.icon.is_empty())
                     .or_else(|| items.iter().find(|c| !c.icon.is_empty()))
