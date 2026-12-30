@@ -1417,7 +1417,7 @@ fn masks_hide_vector_layers_on_screen_and_once_rasterized_or_merged() {
     }
 }
 
-struct Filtered { engine: layer_engine::CanvasEngine<WgpuRasterizer>, application: layer_core::authored::EffectHandle }
+struct Filtered { engine: Box<layer_engine::CanvasEngine<WgpuRasterizer>>, application: layer_core::authored::EffectHandle }
 impl Filtered {
     fn new(doc: &layer_core::Document, layer: OccurrenceHandle, filter: &str) -> Self {
         use layer_core::{Attachment, Occurrence, OccurrenceContent, PortableId};
@@ -1428,7 +1428,7 @@ impl Filtered {
         let effect = artwork.occurrences.insert(PortableId::random(), effect).unwrap();
         let entries = &mut artwork.stacks.get_mut(doc.scene().stack(layer).unwrap()).unwrap().entries;
         entries.insert(entries.iter().position(|entry| *entry == layer).unwrap(), effect);
-        let mut engine = engine_for(layer_core::Document::from_artwork(artwork).unwrap());
+        let mut engine = Box::new(engine_for(layer_core::Document::from_artwork(artwork).unwrap()));
         settle(&mut engine);
         Self { engine, application }
     }
