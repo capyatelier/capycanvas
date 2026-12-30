@@ -506,7 +506,7 @@ impl PaintedLooks {
         let picked = self.picked(&seen);
         let (change, area) = self.change(&seen.answer, &picked);
         let square = seen.answer.square;
-        let overtaken = self.started.1 != self.first;
+        let overtaken = self.started.1 != self.first || self.lifted && self.started.0 != self.version;
         let next = self.next_square(square, &change).filter(|_| !overtaken && square.input != LAST_INPUT);
         self.before = next.map(|next| LookBefore::new(square, &picked, &change, next));
         if self.shown.is_none() || next.is_none() && !overtaken {

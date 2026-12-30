@@ -81,6 +81,22 @@ fn a_stroke_that_runs_away_moves_the_square_before_the_first_answer() {
 }
 
 #[test]
+fn lifting_the_pen_drops_squares_chosen_from_fewer_marks() {
+    let (part, whole) = (disc([1000.0, 1000.0], 90.0), disc([1000.0, 1000.0], 900.0));
+    let mut looks = PaintedLooks::begin(PAGE, Vec::new(), true, [980.0, 1000.0, 16.0]);
+    let early = looks.next_question().unwrap();
+    stroke(&mut looks, [980.0, 1000.0], [1020.0, 1000.0], 20.0);
+    looks.lift();
+    looks.answer(answer(&early, [&whole; 4], &nothing));
+    let again = looks.next_question().unwrap();
+    assert_eq!(again.square, early.square);
+    assert_ne!(again.marks, early.marks);
+    looks.answer(answer(&again, [&part; 4], &nothing));
+    settle(&mut looks, [&part; 4], &nothing);
+    assert!(!inside(looks.area().unwrap(), [1500.0, 1000.0]));
+}
+
+#[test]
 fn the_pen_chooses_between_the_guesses_without_asking_again() {
     let part = |place: [f32; 2]| disc([1000.0, 1000.0], 60.0)(place);
     let whole = |place: [f32; 2]| part(place) || disc([1100.0, 1000.0], 60.0)(place);
