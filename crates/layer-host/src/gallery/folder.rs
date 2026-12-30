@@ -641,6 +641,7 @@ impl<S: GalleryStore> GalleryBackend for FolderGallery<S> {
             let mut entries = Vec::new();
             let mut importables = Vec::new();
             let mut stamp = 0;
+            let counted_changes = self.store.directory_stamp_override();
 
             for trash in self.private_trash_folders() {
                 let children = self.private_trash_entries(&trash.id, &mut stamp).await;
@@ -681,8 +682,7 @@ impl<S: GalleryStore> GalleryBackend for FolderGallery<S> {
                 self.store.end_list(&folder.id);
             }
 
-            let dir_stamp = self.store.directory_stamp_override().unwrap_or(stamp);
-            Ok(GalleryListing { folders, subfolders, entries, importables, dir_stamp })
+            Ok(GalleryListing { folders, subfolders, entries, importables, dir_stamp: counted_changes.unwrap_or(stamp) })
         })
     }
 
@@ -704,6 +704,8 @@ impl<S: GalleryStore> GalleryBackend for FolderGallery<S> {
             stamp
         })
     }
+
+    fn notify_external_change(&self) { self.store.notify_external_change(); }
 
     fn read_summary<'a>(&'a self, id: &'a GalleryRef) -> GalleryFuture<'a, Result<PackageSummary, GalleryBackendError>> {
         Box::pin(async move {

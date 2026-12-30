@@ -721,6 +721,7 @@ pub trait GalleryStore: SaveStore {
     fn begin_list<'a>(&'a self, _folder: &'a FolderId) -> GalleryFuture<'a, Result<Option<GalleryFolderKind>, GalleryBackendError>> { ready(Ok(None)) }
     fn end_list(&self, _folder: &FolderId) {}
     fn directory_stamp_override(&self) -> Option<u64> { None }
+    fn notify_external_change(&self) {}
     fn probe_cloud<'a>(&'a self, _folder: &'a FolderId, _rel_path: &'a str) -> GalleryFuture<'a, CloudState> { ready(CloudState::Local) }
     fn fetches_whole_file_on_open(&self, _folder: &FolderId) -> bool { false }
     fn local_path(&self, _folder: &FolderId, _rel_path: &str) -> Option<PathBuf> { None }
@@ -762,6 +763,7 @@ pub trait GalleryBackend: GalleryThread {
     fn initial_folders(&self) -> Vec<GalleryFolder> { Vec::new() }
     fn list(&self, now_ms: u64) -> GalleryFuture<'_, Result<GalleryListing, GalleryBackendError>>;
     fn directory_stamp(&self) -> GalleryFuture<'_, u64>;
+    fn notify_external_change(&self) {}
     fn read_summary<'a>(&'a self, id: &'a GalleryRef) -> GalleryFuture<'a, Result<PackageSummary, GalleryBackendError>>;
     fn read_thumbnail<'a>(&'a self, id: &'a GalleryRef, modified_ms: u64, bytes: u64, opts: ThumbRead) -> GalleryFuture<'a, ThumbnailRead>;
     fn read_image_source<'a>(&'a self, _id: &'a GalleryRef, _modified_ms: u64, _bytes: u64) -> GalleryFuture<'a, Result<ImageThumbSource, GalleryBackendError>> {

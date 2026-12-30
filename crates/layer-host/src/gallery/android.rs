@@ -285,7 +285,6 @@ impl<B: AndroidGalleryBridge + 'static> SafStore<B> {
         taken
     }
 
-    pub fn notify_external_change(&self) { self.stamp.fetch_add(1, Ordering::Relaxed); }
     fn is_fallback(folder: &FolderId) -> bool { folder == &FolderId::fallback() || FsStore::is_trash_id(folder) }
 
     fn listed_tree_uri(&self, folder: &FolderId) -> Option<String> {
@@ -573,6 +572,7 @@ impl<B: AndroidGalleryBridge + 'static> GalleryStore for SafStore<B> {
         Box::pin(super::copy_then_remove(self, from, from_rel, to, to_rel))
     }
     fn directory_stamp_override(&self) -> Option<u64> { Some(self.stamp.load(Ordering::Relaxed)) }
+    fn notify_external_change(&self) { self.stamp.fetch_add(1, Ordering::Relaxed); }
     fn fetches_whole_file_on_open(&self, folder: &FolderId) -> bool {
         !Self::is_fallback(folder) && self.listed_tree_uri(folder).is_some_and(|uri| !on_device_provider(&uri))
     }
@@ -796,7 +796,6 @@ impl<B: AndroidGalleryBridge + 'static> AndroidGalleryBackend<B> {
     pub fn new(bridge: Arc<B>, folder_name: String, roots: &crate::storage::StorageRoots) -> Self {
         FolderGallery::with_cache(SafStore::new(bridge, folder_name, roots), ThumbnailCache::new(roots.thumbnails()))
     }
-    pub fn notify_external_change(&self) { self.store().notify_external_change(); }
 }
 
 #[cfg(test)]
@@ -814,6 +813,7 @@ pub(super) mod tests {
         pub(in crate::gallery) saf_granted: AtomicBool,
         opens: std::sync::atomic::AtomicUsize,
         break_next_write: Mutex<Option<(usize, GalleryBackendError)>>,
+        while_listing: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     }
 
     impl MockAndroidBridge {
@@ -821,7 +821,7 @@ pub(super) mod tests {
             let (mediastore_dir, saf_dir) = (root.join("mediastore"), root.join("saf"));
             fs::create_dir_all(&mediastore_dir).unwrap();
             fs::create_dir_all(&saf_dir).unwrap();
-            Self { mediastore_dir, saf_dir, saf_granted: AtomicBool::new(false), opens: Default::default(), break_next_write: Mutex::new(None) }
+            Self { mediastore_dir, saf_dir, saf_granted: AtomicBool::new(false), opens: Default::default(), break_next_write: Mutex::new(None), while_listing: Mutex::new(None) }
         }
         fn dir(&self, tree: Option<&str>) -> &Path { if tree.is_some() { &self.saf_dir } else { &self.mediastore_dir } }
         fn collect(base: &Path, prefix: &str, out: &mut Vec<AndroidRawEntry>) {
@@ -844,6 +844,7 @@ pub(super) mod tests {
         fn list(&self, _: &str, tree: Option<&str>) -> Result<Vec<AndroidRawEntry>, GalleryBackendError> {
             let mut out = Vec::new();
             Self::collect(self.dir(tree), "", &mut out);
+            if let Some(happens) = self.while_listing.lock().unwrap().take() { happens(); }
             Ok(out)
         }
         fn has_saf_tree(&self, uri: &str) -> bool { uri == "content://saf/tree" && self.saf_granted.load(Ordering::Acquire) }
@@ -887,6 +888,26 @@ pub(super) mod tests {
         fn mkdir(&self, _: &str, tree: Option<&str>, rel: &str) -> Result<(), GalleryBackendError> {
             fs::create_dir_all(self.dir(tree).join(rel)).map_err(|e| GalleryBackendError::Io(e.to_string()))
         }
+    }
+
+    #[test]
+    fn a_change_from_outside_makes_the_last_list_out_of_date_even_while_it_is_read() {
+        let root = std::env::temp_dir().join(format!("capy-android-outside-change-{}", PortableId::random()));
+        let bridge = Arc::new(MockAndroidBridge::new(&root));
+        let gallery = Arc::new(AndroidGalleryBackend::new(Arc::clone(&bridge), "Capy Canvas Test".into(), &StorageRoots::within(&root.join("app"))));
+        let list = || pollster::block_on(gallery.list(1_000)).unwrap().dir_stamp;
+        let now = || pollster::block_on(gallery.directory_stamp());
+        let listed = list();
+        assert_eq!(listed, now());
+        gallery.notify_external_change();
+        assert_ne!(listed, now());
+        assert_eq!(list(), now());
+
+        let changed = Arc::clone(&gallery);
+        *bridge.while_listing.lock().unwrap() = Some(Box::new(move || changed.notify_external_change()));
+        assert_ne!(list(), now());
+        assert_eq!(list(), now());
+        let _ = fs::remove_dir_all(root);
     }
 
     #[test]

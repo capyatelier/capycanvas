@@ -3565,7 +3565,8 @@ impl OwnerRuntime {
         if !self.gallery.is_enabled() {
             return;
         }
-        self.gallery.check_directory_stamp();
+        if let Some(backend) = &self.gallery.backend { backend.notify_external_change(); }
+        if self.gallery.is_gallery_screen() { self.gallery.check_directory_stamp(); }
     }
 
     pub(super) fn poll_gallery(&mut self, now_ns: u64) -> Option<u64> {
@@ -15428,11 +15429,22 @@ mod tests {
     struct RecordingGalleryStore {
         inner: layer_host::gallery::FsStore,
         read_log: Arc<Mutex<Vec<String>>>,
+        counted_changes: Option<std::sync::atomic::AtomicU64>,
     }
 
     impl RecordingGalleryStore {
         fn new(inner: layer_host::gallery::FsStore, read_log: Arc<Mutex<Vec<String>>>) -> Self {
-            Self { inner, read_log }
+            Self { inner, read_log, counted_changes: None }
+        }
+        fn counting_changes_in(path: std::path::PathBuf) -> Self {
+            let folder = layer_host::gallery::GalleryFolderRoot {
+                id: FolderId::primary(),
+                role: layer_ui::gallery::FolderRole::Primary,
+                kind: layer_ui::gallery::GalleryFolderKind::default(),
+                path,
+                access_override: None,
+            };
+            Self { counted_changes: Some(Default::default()), ..Self::new(layer_host::gallery::FsStore::new(vec![folder]), Arc::default()) }
         }
     }
 
@@ -15453,6 +15465,10 @@ mod tests {
             self.inner.stage_write(folder, rel_dir, create_dir, write)
         }
         fn folders(&self) -> Vec<layer_host::gallery::StoreFolder> { self.inner.folders() }
+        fn directory_stamp_override(&self) -> Option<u64> { self.counted_changes.as_ref().map(|changes| changes.load(Ordering::Relaxed)) }
+        fn notify_external_change(&self) {
+            if let Some(changes) = &self.counted_changes { changes.fetch_add(1, Ordering::Relaxed); }
+        }
         fn case_insensitive(&self) -> bool { self.inner.case_insensitive() }
         fn probe_access<'a>(&'a self, folder: &'a FolderId) -> layer_host::gallery::GalleryFuture<'a, GalleryAccessState> {
             self.inner.probe_access(folder)
@@ -19743,6 +19759,52 @@ mod tests {
         assert_eq!(folder_names(&owner), ["Holds"]);
         assert_eq!(std::fs::read(gallery_dir.join("Holds").join("notes.txt")).unwrap(), b"keep");
 
+        drop(owner);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_drawing_deleted_by_another_app_leaves_the_gallery_when_the_system_says_so() {
+        let (dir, roots) = temp_roots("owner-deleted-outside");
+        let drawing = roots.fallback_gallery().join("Page.capy");
+        std::fs::create_dir_all(roots.fallback_gallery()).unwrap();
+        write_blank_capy(&drawing);
+        let store = RecordingGalleryStore::counting_changes_in(roots.fallback_gallery());
+        let mut owner = OwnerFixture::with_gallery([1200, 800], roots, Arc::new(layer_host::gallery::FolderGallery::with_memory_cache(store)));
+        assert!(settle_until(&mut owner, |owner| owner.runtime().gallery.state.drawings.len() == 1 && !owner.runtime().gallery.listing_in_flight));
+
+        std::fs::remove_file(&drawing).unwrap();
+        owner.send(OwnerMsg::GalleryWatched);
+        assert!(settle_until(&mut owner, |owner| owner.runtime().gallery.state.drawings.is_empty()));
+        drop(owner);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn changes_by_other_apps_wait_for_the_gallery_while_someone_paints() {
+        let (dir, roots) = temp_roots("owner-changed-while-painting");
+        let _ = layer_core::temp_files::set_directory(roots.temp.clone());
+        let file = |name: &str| roots.fallback_gallery().join(name);
+        std::fs::create_dir_all(roots.fallback_gallery()).unwrap();
+        write_blank_capy(&file("Page.capy"));
+        let store = RecordingGalleryStore::counting_changes_in(roots.fallback_gallery());
+        let mut owner = OwnerFixture::with_gallery([1200, 800], roots.clone(), Arc::new(layer_host::gallery::FolderGallery::with_memory_cache(store)));
+        let listed = |owner: &OwnerFixture| owner.runtime().gallery.state.drawings.iter().map(|d| d.name.clone()).collect::<Vec<_>>();
+        assert!(settle_until(&mut owner, |owner| {
+            matches!(owner.runtime().gallery.launch, Launch::Decided) && owner.runtime().recovery.as_ref().is_some_and(|r| r.is_ready()) && listed(owner) == ["Page"]
+        }));
+        let target = owner.runtime().gallery.state.drawings[0].id.clone();
+        owner.dispatch(UiAction::Gallery { action: GalleryAction::OpenDrawing { target } });
+        assert!(settle_until(&mut owner, |owner| !owner.runtime().gallery.is_gallery_screen() && !owner.runtime().gallery.listing_in_flight));
+
+        write_blank_capy(&file("Sea.capy"));
+        owner.send(OwnerMsg::GalleryWatched);
+        owner.turn();
+        let gallery = &owner.runtime().gallery;
+        assert!(!gallery.stamp_check_in_flight && !gallery.listing_in_flight, "nothing is listed on the canvas");
+
+        owner.dispatch(UiAction::Gallery { action: GalleryAction::OpenScreen });
+        assert!(settle_until(&mut owner, |owner| listed(owner).contains(&"Sea".to_owned())));
         drop(owner);
         let _ = std::fs::remove_dir_all(&dir);
     }
