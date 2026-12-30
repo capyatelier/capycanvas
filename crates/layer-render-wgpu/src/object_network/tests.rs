@@ -1410,14 +1410,23 @@ fn outline_map_admission_counts_capture_page_and_holds_reservation() {
                 ..
             }) if job.completed_passes > 1
         );
-        if on_neural && r.network_work_in_flight() {
-            if r.outline_map_outstanding() == Some(crate::frame_demand::Outstanding::Runnable) {
-                r.step_object_prefetch().unwrap();
-            }
+        if on_neural {
             break;
         }
         r.compilation.drive();
         let _ = r.device.poll(wgpu::PollType::Poll);
+    }
+    let (finish, held) = std::sync::mpsc::channel::<()>();
+    let (entered, ready) = std::sync::mpsc::channel();
+    r.device.retirement_handle().run(move || {
+        let _ = entered.send(());
+        let _ = held.recv_timeout(crate::READBACK_TIMEOUT);
+    });
+    ready.recv_timeout(std::time::Duration::from_secs(2)).unwrap();
+    while !r.network_work_in_flight() {
+        assert!(std::time::Instant::now() < deadline, "outline map submitted nothing while completions were held");
+        r.step_object_prefetch().unwrap();
+        r.compilation.drive();
     }
     r.prepare_outline_map(None);
     assert_eq!(r.outline_map_storage_bytes(), 0);
@@ -1426,6 +1435,7 @@ fn outline_map_admission_counts_capture_page_and_holds_reservation() {
         "cancelling with GPU work outstanding must hold its reservation until completion, got {}",
         budget.snapshot().reserved_bytes
     );
+    drop(finish);
     let _ = r.device.wait_queue();
     let release_deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
     while budget.snapshot().reserved_bytes != 0 {
