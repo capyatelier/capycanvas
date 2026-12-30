@@ -12301,6 +12301,103 @@ mod tests {
         let _ = std::fs::remove_dir_all(&directory);
     }
 
+    #[cfg(unix)]
+    #[derive(Clone, Copy, PartialEq)]
+    enum StaysOpen { WorkWithoutCopy, WorkspaceQuestion }
+
+    #[cfg(unix)]
+    fn quit_that_stays_open_asks_again(stays: StaysOpen, answered: bool) {
+        use layer_ui::{Panel, RestoreChoice};
+        use layer_workspace::{StoreRequest, WorkspaceStore};
+        let wait = Duration::from_secs(20);
+        let respond_later = |owner: &mut super::fixture::OwnerFixture, prompts: &[Shown]| {
+            let serial = prompts.last().unwrap().as_ref().unwrap().serial;
+            owner.send(OwnerMsg::RespondSessionRecovery { serial, choice: RestoreChoice::Later });
+        };
+        let directory = std::env::temp_dir().join(format!("capy-rec-6-stays-{}", layer_core::PortableId::random()));
+        crash_leftovers(&directory);
+        let roots = layer_host::StorageRoots::within(&directory);
+        let mut owner = super::fixture::OwnerFixture::released_detached(layer_ui::Platform::Gtk, roots.clone());
+        let mut prompts = Vec::new();
+        assert!(pump_for(&mut owner, &mut prompts, wait, |prompts| prompts.len() == 1 && prompts[0].is_some()), "a drawing is offered");
+        assert!(settle_until(&mut owner, |owner| !owner.session().workspace_read_only()), "the workspace opens");
+        open_blank(&mut owner);
+        let add_layer = |owner: &mut super::fixture::OwnerFixture| {
+            let layers = paint_layer_count(owner);
+            owner.dispatch(UiAction::Invoke { command: layer_ui::CommandId::AddLayer });
+            assert!(settle_until(owner, |owner| paint_layer_count(owner) == layers + 1), "a layer is added");
+        };
+        add_layer(&mut owner);
+
+        if stays == StaysOpen::WorkWithoutCopy {
+            set_tree_mode(&roots.sessions(), 0o555);
+        } else {
+            let manager = owner.runtime().workspaces.as_ref().unwrap().manager.clone();
+            let id = manager.active_id().unwrap();
+            let claim = manager.current_claim(&id).unwrap();
+            pollster::block_on(manager.store.execute(StoreRequest::Release { id: id.clone(), owner: claim.owner, fence: claim.fence.to_string() })).unwrap();
+            pollster::block_on(manager.store.execute(StoreRequest::Claim { id, owner: layer_workspace::Owner::fresh() })).unwrap();
+            let visible = owner.session().state().workspace.layout.panel_group(Panel::Stats).is_none();
+            owner.dispatch(UiAction::Customize { action: layer_ui::CustomizationAction::SetPanelVisible { panel: Panel::Stats, visible } });
+            assert!(settle_until(&mut owner, |_| manager.has_unsaved_workspace()), "the layout changes");
+        }
+        if answered {
+            owner.hold_lane("capy-recovery", true);
+            respond_later(&mut owner, &prompts);
+        }
+        owner.send(OwnerMsg::RequestClose);
+        assert!(settle_until(&mut owner, |owner| owner.closing()), "the close starts");
+        owner.hold_lane("capy-recovery", false);
+        if stays == StaysOpen::WorkWithoutCopy {
+            assert!(settle_until(&mut owner, |owner| !owner.closing()), "the window stays open");
+            set_tree_mode(&roots.sessions(), 0o755);
+        } else {
+            assert!(settle_until(&mut owner, |owner| owner.runtime().close_state == WindowCloseState::AwaitingWorkspaceRecovery), "the workspace question opens");
+            pump_for(&mut owner, &mut prompts, Duration::from_millis(100), |_| false);
+            assert!(prompts.last().unwrap().is_none(), "nothing is asked behind the workspace question");
+            owner.send(OwnerMsg::RespondWorkspaceCloseRecovery { discard: false });
+        }
+        assert!(pump_for(&mut owner, &mut prompts, wait, |prompts| prompts.len() > 1 && prompts.last().unwrap().is_some()), "the question comes back: {prompts:?}");
+        assert!(!owner.closing());
+
+        let deadline = Instant::now() + wait;
+        while owner.runtime().recovery.as_ref().unwrap().checkpoint_due().is_none() {
+            assert!(Instant::now() < deadline, "recovery copies go on: {prompts:?}");
+            let shown = prompts.len();
+            if prompts.last().unwrap().is_some() {
+                respond_later(&mut owner, &prompts);
+                assert!(pump_for(&mut owner, &mut prompts, wait, |prompts| prompts.len() > shown), "Later closes the question");
+            } else {
+                pump_for(&mut owner, &mut prompts, Duration::from_millis(10), |prompts| prompts.len() > shown);
+            }
+        }
+        if stays == StaysOpen::WorkWithoutCopy {
+            add_layer(&mut owner);
+            assert!(owner.runtime().unsaved_work_without_copy(), "the new layer has no copy yet");
+            assert!(settle_until(&mut owner, |owner| !owner.runtime().unsaved_work_without_copy()), "the new layer gets a recovery copy");
+        }
+        drop(owner);
+        let _ = std::fs::remove_dir_all(&directory);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rec_6_a_quit_refused_for_work_without_a_copy_asks_again_about_drawings_to_restore() {
+        quit_that_stays_open_asks_again(StaysOpen::WorkWithoutCopy, false);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rec_6_a_quit_cancelled_at_the_workspace_question_asks_again_about_drawings_to_restore() {
+        quit_that_stays_open_asks_again(StaysOpen::WorkspaceQuestion, false);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rec_6_a_drawing_that_arrives_during_a_cancelled_quit_is_still_offered() {
+        quit_that_stays_open_asks_again(StaysOpen::WorkspaceQuestion, true);
+    }
+
     #[test]
     fn bubble_release_schedules_owner_wakes_until_desk_settles_without_extra_messages() {
         use layer_ui::{BubbleAction, BubbleGrab, ContactPhase, ToolVariant};

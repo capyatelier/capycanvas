@@ -65,7 +65,7 @@ pub(super) struct OwnerRecovery {
     window: Session,
     owner: OwnerSender,
     stores: Option<SessionStores>,
-    busy: bool,
+    jobs: usize,
     restoring: bool,
     prompt: Option<(u64, Prompt)>,
     serial: u64,
@@ -93,7 +93,7 @@ impl OwnerRecovery {
     }
 
     pub(super) fn is_idle(&self) -> bool {
-        !self.restoring && !self.busy
+        !self.restoring && self.jobs == 0
     }
 
     pub(super) fn is_current(&self, id: u64, stamp: &layer_ui::SessionStamp) -> bool {
@@ -191,30 +191,29 @@ impl OwnerRecovery {
         }) as std::pin::Pin<Box<dyn std::future::Future<Output = ()>>>));
         if !started { return Err("Session recovery could not start".into()); }
         Ok(Self {
-            lane, window, owner, stores: None, busy: true, restoring: true, prompt: None, serial: 0, set_aside: VecDeque::new(), installed: BTreeSet::new(),
+            lane, window, owner, stores: None, jobs: 1, restoring: true, prompt: None, serial: 0, set_aside: VecDeque::new(), installed: BTreeSet::new(),
             closed: BTreeSet::new(), held: BTreeMap::new(), next_held_id: layer_ui::session_recovery::MAX_SESSION_DRAWING_ID, next_checkpoint: web_time::Instant::now() + interval(), closing: false, last_error: None,
             active_key: None, saved_keys: Vec::new(), active_recovered_tab: None, launch_notified: false, adopted: None, waiting: None, opens: Vec::new(),
         })
     }
 
     fn send(&mut self, job: Job) -> bool {
-        self.busy = true;
         let (window, owner) = (self.window.clone(), self.owner.clone());
         let queued = self.lane.spawn(Box::new(move || Box::pin(async move {
             let Some(mut session) = taken(&window) else { return };
             work(session.as_mut(), &owner, job).await;
             returned(&window, session);
         }) as std::pin::Pin<Box<dyn std::future::Future<Output = ()>>>));
-        if !queued { self.busy = false; }
+        self.jobs += usize::from(queued);
         queued
     }
 
     pub(super) fn checkpoint_due(&self) -> Option<web_time::Instant> {
-        (self.stores.is_some() && !self.busy && !self.restoring && !self.closing).then_some(self.next_checkpoint)
+        (self.stores.is_some() && self.jobs == 0 && !self.restoring && !self.closing).then_some(self.next_checkpoint)
     }
 
     pub(super) fn checkpointed(&self, now: web_time::Instant) -> bool {
-        !self.busy && self.checkpoint_due().is_none_or(|due| due > now)
+        self.jobs == 0 && self.checkpoint_due().is_none_or(|due| due > now)
     }
 }
 
@@ -309,14 +308,21 @@ impl OwnerRuntime {
 
     pub(super) fn resume_restoring(&mut self) {
         if self.restoring_waits() { return; }
-        if let Some(recovery) = self.recovery.as_mut() && let Some(reply) = recovery.waiting.take() { recovery.owner.send(OwnerMsg::Recovery(reply)); }
+        let open = self.close_state == WindowCloseState::Open;
+        let Some(recovery) = self.recovery.as_mut() else { return };
+        if let Some(reply) = recovery.waiting.take() {
+            recovery.owner.send(OwnerMsg::Recovery(reply));
+        } else if open && recovery.restoring && recovery.jobs == 0 && recovery.prompt.is_none() && recovery.stores.is_some() {
+            let live = self.recovery_live_keys();
+            if let Some(recovery) = self.recovery.as_mut() { recovery.send(Job::Next(live)); }
+        }
     }
 
     pub(super) fn on_recovery(&mut self, reply: RecoveryReply) {
         let waits = reply.opens_drawing() && self.restoring_waits();
         let Some(recovery) = self.recovery.as_mut() else { return };
         if waits { recovery.waiting = Some(reply); return; }
-        recovery.busy = false;
+        recovery.jobs -= 1;
         match reply.0 {
             Done::Opened { stores, set_aside, unreadable, refused, active_key, saved_keys } => {
                 recovery.set_aside.extend(set_aside);
@@ -388,6 +394,7 @@ impl OwnerRuntime {
                 self.set_recovery_prompt(Some((Prompt::Drawing(drawing.key), RecoveryOffer::Drawing { cause: prompt_cause(cause) })));
                 self.finish_gallery_recovery_launch();
             }
+            RecoveryStep::Attempt(_) | RecoveryStep::Choose(_) if !open => {}
             _ => {
                 recovery.restoring = false;
                 self.finish_gallery_recovery_launch();
