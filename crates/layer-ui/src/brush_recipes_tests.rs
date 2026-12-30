@@ -610,6 +610,24 @@ fn a_rule_keeps_its_condition_through_unsaved_and_saved_changes() {
 }
 
 #[test]
+fn a_brush_that_never_runs_dry_reads_back_from_its_file() {
+    for preset in [DefaultBrushPreset::Sumi, DefaultBrushPreset::DryScript, DefaultBrushPreset::FadingWash] {
+        let mut tools = ToolMemory::default();
+        tools.overrides.entry(preset as u32).or_default().insert("falloff_distance".into(), 0.0);
+        let brush = tools.brush(preset as u32).unwrap();
+        let recipe = from_snapshot(&brush, ID, "Wet", recipe::Tool::Brush, &picture_name).recipe;
+        assert_eq!(recipe::read(write(&recipe).as_bytes()), Reading::Recipe(Box::new(recipe.clone())), "{preset:?}");
+        let back = compile(&recipe, &picture_asset).unwrap().brush;
+        let ranges = |brush: &BrushSnapshot| [Some(&brush.mappings), brush.second_brush.as_ref().map(|second| &second.brush.mappings)].map(|rules| {
+            let mut ranges: Vec<_> = rules.into_iter().flat_map(|rules| rules.iter()).filter(|rule| rule.sensor == BrushSensor::StrokeDiameters).map(|rule| format!("{:?} {} {}", rule.target, rule.input_min, rule.input_max)).collect();
+            ranges.sort();
+            ranges
+        });
+        assert_eq!((ranges(&back), value(&back, "falloff_distance")), (ranges(&brush), Some(0.0)), "{preset:?}");
+    }
+}
+
+#[test]
 fn a_slider_step_keeps_the_prepared_motion_kernels() {
     let imported = BrushSnapshot {
         curve_evaluator: layer_core::CurveEvaluator::NaturalTable,

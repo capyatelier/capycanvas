@@ -886,7 +886,8 @@ pub(crate) fn other_tip(id: &str, brush: &BrushSnapshot) -> Option<&'static str>
         Some(entry) => dynamic_for(crate::TipTarget::Second, entry.target, entry.sensor, entry.place).filter(|_| entry.tip == crate::TipTarget::Primary),
         None => DEFINITIONS.iter().map(|d| d.id).chain(CHOICES.iter().map(|c| c.id)).find(|other| other.strip_prefix("second_") == Some(id)),
     };
-    let moves_along = |other: &str| own_texture_setting(other).is_some() || position(other) < LAYOUT.len();
+    let moves_along = |other: &str| own_texture_setting(other).is_some() || position(other) < LAYOUT.len()
+        || other == "second_falloff_distance" && of_second_tip(brush, |second| drying_rule(second).is_some()) == Some(true);
     other.filter(|other| moves_along(base_setting(other)) && supports(brush, other))
 }
 
@@ -1652,19 +1653,54 @@ pub(crate) fn set_fade_steps(brush: &mut BrushSnapshot, value: f32) -> bool {
     true
 }
 
+const NEVER_DRY: f32 = 1e6;
+
+fn output_at(rule: &BrushMapping, progress: f32) -> f32 { rule.output_bias + rule.output_scale * rule.sample(progress) }
+
+fn dries(rule: &BrushMapping, carves: bool) -> bool {
+    let [start, end] = [0.0, 1.0].map(|progress| output_at(rule, progress));
+    (rule.sensor, rule.combine) == (BrushSensor::StrokeDiameters, BrushCombine::Multiply)
+        && matches!(rule.target, BrushTarget::GrainFillGaps | BrushTarget::Flow | BrushTarget::Opacity)
+        && if carves { end - start > 0.01 } else { start.min(1.0) - end > 0.01 }
+}
+
+fn fullest_point(rule: &BrushMapping, carves: bool) -> f32 {
+    let steps = rule.heights().len().saturating_sub(1).max(1) as f32;
+    let ink = |step: f32| if carves { -output_at(rule, step / steps) } else { output_at(rule, step / steps) };
+    (1..steps as usize).map(|step| step as f32).fold(0.0, |best, step| if ink(step) > ink(best) { step } else { best }) / steps
+}
+
+fn drying_rule(brush: &BrushSnapshot) -> Option<(crate::TipTarget, usize)> {
+    let longest = |tip, carves| {
+        let rules = rules(brush, tip);
+        let last = (0..rules.len()).filter(|&at| dries(&rules[at], carves)).max_by(|&a, &b| rules[a].input_max.total_cmp(&rules[b].input_max));
+        last.map(|at| (tip, at))
+    };
+    let carved = brush.second_brush.as_ref().is_some_and(|second| second.join.combine(1.0, 1.0, 1.0) < second.join.combine(1.0, 0.0, 1.0));
+    brush.mappings.iter().rposition(falls_off).map(|at| (crate::TipTarget::Primary, at))
+        .or_else(|| longest(crate::TipTarget::Primary, false))
+        .or_else(|| longest(crate::TipTarget::Second, true).filter(|_| carved))
+}
+
 fn get_fall_off(brush: &BrushSnapshot) -> Option<f32> {
     let falls = brush.is_stamp() && brush.shape.amplitude_law != layer_core::AmplitudeLaw::OneSided;
-    falls.then(|| brush.mappings.iter().rfind(|rule| falls_off(rule)).map_or(brush.path.falloff_distance, |rule| rule.input_max))
+    let widths = |(tip, at): (_, usize)| Some(rules(brush, tip)[at].input_max).filter(|widths| *widths < NEVER_DRY).unwrap_or(0.0);
+    falls.then(|| drying_rule(brush).map_or(brush.path.falloff_distance, widths))
 }
 
 fn set_fall_off(brush: &mut BrushSnapshot, value: f32) -> bool {
-    let mut mappings = brush.mappings.to_vec();
-    match mappings.iter().rposition(falls_off) {
-        Some(at) if value > 0.0 => mappings[at].input_max = value,
-        Some(at) => { mappings.remove(at); }
-        None => { brush.path.falloff_distance = value; return true; }
+    let Some((tip, at)) = drying_rule(brush) else { brush.path.falloff_distance = value; return true; };
+    let mut mappings = rules(brush, tip).to_vec();
+    if value == 0.0 && falls_off(&mappings[at]) {
+        mappings.remove(at);
+    } else {
+        let widths = mappings[at].input_max;
+        let to = if value > 0.0 { value } else { NEVER_DRY };
+        mappings[at].change_ranges(BrushSensor::StrokeDiameters, |end| if end == widths { to } else { end.max(0.0) * to / widths });
+        let full = fullest_point(&mappings[at], tip == crate::TipTarget::Second);
+        if value == 0.0 && full > 0.0 { mappings[at].input_min = -NEVER_DRY * full / (1.0 - full); }
     }
-    brush.mappings = mappings.into();
+    if let Some(part) = part_mut(brush, tip) { part.mappings = mappings.into(); }
     true
 }
 
@@ -2938,7 +2974,7 @@ const OWN_DEFINITIONS: &[Definition] = &[
         "falloff_distance",
         MessageId::BRUSH_SETTINGS_FALL_OFF,
         SettingHome::Stroke,
-        || NumericControl { soft_max: 20.0, ..NumericControl::number(0.0, 200.0, 0.1, 1).unit("×") },
+        || NumericControl { soft_max: 60.0, mapping: crate::NumericMapping::LogMiddle { middle: 10.0 }, ..NumericControl::number(0.0, 200.0, 0.1, 1).unit("×") },
         get_fall_off,
         set_fall_off,
     ).editor().neutral(0.0),
@@ -3607,6 +3643,55 @@ mod tests {
             assert!(brush.shape.rotation_jitter < 1.0 || !panel.contains(&"angle") && !panel.contains(&ANGLE_FOLLOW), "{preset:?} turns every dab at random: {panel:?}");
         }
         assert!(missing.is_empty(), "these brushes don't use every setting they list: {missing:?}");
+    }
+
+    #[test]
+    fn a_brush_that_runs_out_by_itself_shows_a_control_for_it() {
+        use DefaultBrushPreset::*;
+        let faint = [Spotter, KneadedEraser, Chamois, DraggedCharcoal, SoftLayeredGouache, DoubleLoadedAcrylicFlat, Bright, GouacheFlat, PaintingKnife, AllaPrima];
+        for preset in DefaultBrushPreset::ALL.into_iter().filter(|&preset| !crate::tools::is_retired(preset as u32)) {
+            let brush = default_brush(preset);
+            let profile = profiles::control_profile(preset as u32, &brush);
+            let shown: Vec<_> = [profile.primary, profile.panel].concat().into_iter().filter(|id| ["falloff_distance", "charge_depletion"].contains(id)).collect();
+            assert!(shown.len() <= 1, "{preset:?} shows one job twice: {shown:?}");
+            if drying_rule(&brush).is_some() {
+                assert_eq!(shown.contains(&"falloff_distance"), !faint.contains(&preset), "{preset:?}: {shown:?}");
+                assert!(value(&brush, "falloff_distance").is_none_or(|widths| widths > 0.0), "{preset:?} runs out while Fall off says it doesn't");
+            }
+        }
+    }
+
+    #[test]
+    fn fall_off_moves_the_drying_a_brush_already_has() {
+        use DefaultBrushPreset::*;
+        let l = Localizer::shared(UiLanguage::English);
+        let shown = [Sumi, FlyingWhite, HogFlat, DryScript, Paintbrush].map(|preset| value(&default_brush(preset), "falloff_distance").unwrap().round());
+        assert_eq!(shown, [42.0, 23.0, 16.0, 7.0, 0.0]);
+        for brush in DefaultBrushPreset::ALL.map(default_brush) {
+            let Some(((tip, at), widths)) = drying_rule(&brush).zip(value(&brush, "falloff_distance")) else { continue };
+            let ink = |brush: &BrushSnapshot, distance: f32| {
+                let rule = &rules(brush, tip)[at];
+                output_at(rule, rule.progress(distance).clamp(0.0, 1.0))
+            };
+            let fullest = (0..=60).map(|part| ink(&brush, widths * part as f32 / 60.0)).reduce(if tip == crate::TipTarget::Primary { f32::max } else { f32::min }).unwrap();
+            let rest = |brush: &BrushSnapshot| [crate::TipTarget::Primary, crate::TipTarget::Second].map(|other| {
+                let mut rules = rules(brush, other).to_vec();
+                if other == tip { rules.remove(at); }
+                rules
+            });
+            let [sooner, never] = [widths * 0.5, 0.0].map(|value| edit(&brush, "falloff_distance", value, &l).unwrap());
+            let again = edit(&never, "falloff_distance", widths, &l).unwrap();
+            for share in [0.0, 0.25, 0.5, 1.0, 2.0] {
+                assert!((ink(&sooner, widths * share * 0.5) - ink(&brush, widths * share)).abs() < 1e-3, "{widths} at {share}");
+                assert!((ink(&never, widths * share) - fullest).abs() < 1e-3, "{widths} at {share}");
+                assert!((ink(&again, widths * share) - ink(&brush, widths * share)).abs() < 1e-3, "{widths} at {share}");
+            }
+            for (edited, shown) in [(&sooner, widths * 0.5), (&never, 0.0), (&again, widths)] {
+                assert_eq!(value(edited, "falloff_distance"), Some(shown));
+                assert_eq!(rest(edited), rest(&brush), "{widths}: only the drying moves");
+                assert_eq!(edited.path.falloff_distance, 0.0, "{widths}: the stroke doesn't fade away as well");
+            }
+        }
     }
 
     #[test]

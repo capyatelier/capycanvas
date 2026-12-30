@@ -1238,12 +1238,12 @@ fn in_space(mut brush: BrushSnapshot, space: layer_core::color::RgbSpace) -> Bru
 
 fn ordered_settings(values: &BTreeMap<String, f32>) -> impl Iterator<Item = (&String, &f32)> {
     const FIRST: [&str; 5] = ["watercolor_character_scale", "input_filter", "amplitude_law", "paint", "second_mode"];
-    const LAST: &str = "fade_steps";
+    const LAST: [&str; 2] = ["falloff_distance", "fade_steps"];
     FIRST
         .into_iter()
         .filter_map(|key| values.get_key_value(key))
-        .chain(values.iter().filter(|(key, _)| !FIRST.contains(&key.as_str()) && *key != LAST))
-        .chain(values.get_key_value(LAST))
+        .chain(values.iter().filter(|(key, _)| !FIRST.contains(&key.as_str()) && !LAST.contains(&tool_settings::tip_of(key).1)))
+        .chain(LAST.into_iter().flat_map(|last| values.iter().filter(move |(key, _)| tool_settings::tip_of(key).1 == last)))
 }
 
 impl ToolMemory {

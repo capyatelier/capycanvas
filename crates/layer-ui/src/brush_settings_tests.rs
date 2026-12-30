@@ -3174,6 +3174,34 @@ fn custom_watercolor_brushes_round_trip_every_focused_control() {
 }
 
 #[test]
+fn fall_off_comes_back_after_zero_and_follows_a_fade_added_by_distance() {
+    let mut s = session(Platform::Gtk);
+    let set = |s: &mut UiSession<Recorder>, id: &str, value: f32| s.dispatch(UiAction::SetToolSetting { id: id.into(), value }).unwrap();
+    let ink = |s: &UiSession<Recorder>, target| s.engine.configured_brush().mappings.iter()
+        .filter(|rule| rule.sensor == layer_core::BrushSensor::StrokeDiameters && rule.target == target).cloned().collect::<Vec<_>>();
+    s.dispatch(UiAction::SelectBrush { id: DefaultBrushPreset::Sumi as u32 }).unwrap();
+    let stock = ink(&s, layer_core::BrushTarget::GrainFillGaps);
+    set(&mut s, "falloff_distance", 0.0);
+    assert_ne!(ink(&s, layer_core::BrushTarget::GrainFillGaps), stock);
+    set(&mut s, "falloff_distance", 42.0);
+    assert_eq!(ink(&s, layer_core::BrushTarget::GrainFillGaps), stock);
+
+    s.dispatch(UiAction::SelectBrush { id: DefaultBrushPreset::DryFlat as u32 }).unwrap();
+    let both = |s: &UiSession<Recorder>| ["falloff_distance", "second_falloff_distance"].map(|id| crate::tool_settings::value(s.engine.configured_brush(), id).unwrap());
+    let stock = both(&s);
+    for (value, share) in [(stock[0] * 0.5, 0.5), (0.0, 0.0), (stock[0], 1.0)] {
+        set(&mut s, "falloff_distance", value);
+        assert!(both(&s).iter().zip(stock).all(|(now, stock)| (now - stock * share).abs() < 1e-3), "both tips dry together: {:?}", both(&s));
+    }
+
+    s.dispatch(UiAction::SelectBrush { id: DefaultBrushPreset::Paintbrush as u32 }).unwrap();
+    set(&mut s, "falloff_distance", 6.0);
+    set(&mut s, "opacity@distance", -0.6);
+    let faded = ink(&s, layer_core::BrushTarget::Opacity);
+    assert_eq!((faded.len(), faded[0].input_max, s.engine.configured_brush().path.falloff_distance), (1, 6.0, 0.0));
+}
+
+#[test]
 fn watercolor_character_scales_texture_by_preset_ratios_and_survives_duplication_and_reopen() {
     use crate::{BrushSettingsAction, BrushSettingsSection};
 
