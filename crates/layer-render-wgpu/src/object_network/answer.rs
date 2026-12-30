@@ -510,7 +510,7 @@ impl WgpuRasterizer {
     pub fn step_object_answer(&mut self, mut job: Box<AnswerJob>) -> Result<AnswerStep, GpuRasterError> {
         let progress = {
             let refs: [&wgpu::Buffer; D_SLOTS] = std::array::from_fn(|i| &job.bufs[i]);
-            job.run.step_work(self, crate::compile::Class::Visible, &refs, None, "object network answer", job.reservation.clone())?
+            job.run.step_work(self, crate::startup::ORDERED, &refs, None, "object network answer", job.reservation.clone())?
         };
         if let Some(p) = progress {
             self.metrics.command_passes += p.command_passes;

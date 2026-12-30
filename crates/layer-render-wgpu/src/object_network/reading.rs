@@ -1437,7 +1437,7 @@ impl WgpuRasterizer {
     }
 
     fn look_previous_ready(&self) -> Result<bool, GpuRasterError> {
-        self.look_previous_needs().admit(&self.compilation, compile::Class::Visible)
+        self.look_previous_needs().admit(&self.compilation, startup::ORDERED)
     }
 
     fn start_network_reading(
@@ -1594,7 +1594,7 @@ impl WgpuRasterizer {
             }
             let half = halved.then(|| self.ensure_half_page(&req, &resolved, &frame)).flatten();
             self.start_network_reading(weights.clone(), (req.side, req.region), (resolved.clone(), frame, scope), half, false, hold).map(|rjob| {
-                let _ = rjob.run.pipelines_ready(&self.compilation, compile::Class::Visible);
+                let _ = rjob.run.pipelines_ready(&self.compilation, startup::ORDERED);
                 LookJob { request: req.clone(), resolved_source: resolved, frame_eval: rjob.frame_eval.clone(), valid, reservation: None, state: LookState::Reading(rjob) }
             })
         };
@@ -1614,9 +1614,9 @@ impl WgpuRasterizer {
         match &self.network_work.active {
             Some(ActiveJob::Look(job)) if !job.source_matches(self) => Some(Outstanding::Runnable),
             Some(ActiveJob::Look(job)) => match &job.state {
-                LookState::Reading(reading) => self.reading_job_demand(reading, compile::Class::Visible),
+                LookState::Reading(reading) => self.reading_job_demand(reading, startup::ORDERED),
                 LookState::PreparePrevious => Some(if matches!(self.look_previous_ready(), Ok(false)) { Outstanding::Blocked(Input::Compile) } else { Outstanding::Runnable }),
-                LookState::Answer { job: answer, .. } => Some(if matches!(answer.pipelines_ready(&self.compilation, compile::Class::Visible), Ok(false)) { Outstanding::Blocked(Input::Compile) } else { self.gpu_wait_demand(|| answer.saturated()) }),
+                LookState::Answer { job: answer, .. } => Some(if matches!(answer.pipelines_ready(&self.compilation, startup::ORDERED), Ok(false)) { Outstanding::Blocked(Input::Compile) } else { self.gpu_wait_demand(|| answer.saturated()) }),
                 LookState::Readback(rb) => Some(self.gpu_wait_demand(|| !rb.arrived())),
             },
             other => {
@@ -1672,7 +1672,7 @@ impl WgpuRasterizer {
         let next = match job.state {
             LookState::Readback(rb) => Some(LookState::Readback(rb)),
             LookState::Reading(rjob) => {
-                let (mut rjob, outcome) = self.step_reading_job(rjob, compile::Class::Visible, "object network look reading");
+                let (mut rjob, outcome) = self.step_reading_job(rjob, startup::ORDERED, "object network look reading");
                 match outcome {
                     Ok(Some(sub)) => {
                         job.reservation = rjob.reservation.take();

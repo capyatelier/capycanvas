@@ -2143,6 +2143,34 @@ fn make_look_prev_selection() -> Arc<layer_core::Selection> {
     )))
 }
 
+#[test]
+fn a_look_builds_its_shaders_while_the_pen_moves() {
+    use layer_render::CanvasRenderer;
+    let (doc, extent) = make_look_scene_doc();
+    let mut r = WgpuRasterizer::new_native_headless(DocumentColor { space: RgbSpace::Srgb, depth: SampleDepth::F32 }).unwrap();
+    r.load_object_weights(Arc::from(shipped_selection_weights())).unwrap();
+    crate::test_support::submit_settled(&mut r, FramePacket { reset_layers: true, ..packet(doc.scene(), extent) });
+    r.prepare_look(Some(&layer_render::LookRequest {
+        id: 1,
+        stroke: 1,
+        source: layer_render::RegionSource::Scene { snapshot: doc.snapshot(), scope: SceneScope::All },
+        region: [40, 20, 280, 280],
+        side: 256,
+        points: Arc::from([layer_render::SnapPoint { x: 170.0, y: 140.0, adding: true }]),
+        marks: Arc::from([]),
+        previous: Some(make_look_prev_selection()),
+    }));
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    while r.take_look().is_none() {
+        assert!(std::time::Instant::now() < deadline, "the look waits for a quiet pen");
+        r.compilation.input();
+        r.step_object_prefetch().unwrap();
+        r.compilation.drive();
+        let _ = r.device.poll(wgpu::PollType::Poll);
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+}
+
 fn drive_look(r: &mut WgpuRasterizer, req: &layer_render::LookRequest) -> layer_render::Look {
     use layer_render::CanvasRenderer;
     r.prepare_look(Some(req));
