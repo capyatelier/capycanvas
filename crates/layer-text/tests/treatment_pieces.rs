@@ -1655,3 +1655,637 @@ fn a_combined_cell_has_the_size_of_its_largest_character() {
         VectorObject::default().with_text(&story, &frame, &made.result, &[], Affine64::default()).unwrap();
     }
 }
+
+fn gradient_box_of(style: &Style) -> Option<[f64; 4]> {
+    for e in style.entries.iter() {
+        let p = match e {
+            PaintEntry::Fill(f) => &f.paint,
+            PaintEntry::Stroke(s) => &s.paint,
+            PaintEntry::Opaque(_) => continue,
+        };
+        if let Paint::Gradient { gradient, .. } = p {
+            let [a, _, _, d, tx, ty] = gradient.transform.0;
+            return Some([tx, ty, a, d]);
+        }
+    }
+    None
+}
+
+fn aux_instances(p: &Proposal) -> Vec<(usize, &ResultCluster, &ResultInstance)> {
+    p.result
+        .playback
+        .instances
+        .iter()
+        .enumerate()
+        .filter_map(|(i, inst)| {
+            let ci = inst.cluster? as usize;
+            let cl = &p.result.clusters[ci];
+            cl.source.aux.is_some().then_some((i, cl, inst))
+        })
+        .collect()
+}
+
+fn aux_clusters(p: &Proposal) -> Vec<&ResultCluster> {
+    p.result.clusters.iter().filter(|c| c.source.aux.is_some()).collect()
+}
+
+#[test]
+fn fault3_readings_follow_common_treatments_and_hide() {
+    let fonts = shipped_fonts();
+    let mut composer = Composer::new();
+
+    let base_apart = plain("東京", "Noto Sans CJK JP", "ja", |c| c.size = Some(40.0), WritingMode::HorizontalTb)
+        .set_reading_range(
+            0,
+            6,
+            &[
+                ReadingPair { base_len: 3, text: Arc::from("とう") },
+                ReadingPair { base_len: 3, text: Arc::from("きょう") },
+            ],
+            ReadingLayout::Apart,
+        )
+        .unwrap();
+    let p0 = compose_with(&mut composer, &base_apart, &Frame::point(), &fonts);
+    let aux0 = aux_instances(&p0);
+    assert_eq!(aux0.len(), 5, "expected 5 reading glyphs for とう+きょう");
+
+    let moved = add_treatment_raw(
+        &base_apart,
+        TextRange::new(0, 6),
+        TreatmentSpan { offset: Some([Length::px(0.0), Length::px(100.0)]), ..Default::default() },
+        false,
+    );
+    let p_moved = compose_with(&mut composer, &moved, &Frame::point(), &fonts);
+    let aux_m = aux_instances(&p_moved);
+    assert_eq!(aux_m.len(), 5);
+    for ((_, c0, i0), (_, cm, im)) in aux0.iter().zip(&aux_m) {
+        assert!((im.transform.0[5] - i0.transform.0[5] - 100.0).abs() < 1e-4, "reading ink must move +100 px");
+        assert_eq!(cm.origin, c0.origin, "R5 reading cluster origin must stay in untreated coords");
+        assert_eq!(cm.advance, c0.advance, "R5 reading cluster advance must stay in untreated coords");
+        for (s0, sm) in c0.stops.iter().zip(cm.stops.iter()) {
+            assert!((sm.caret[1] - s0.caret[1] - 100.0).abs() < 1e-4, "reading caret stops must move +100 px");
+        }
+    }
+
+    let turned = add_treatment_raw(
+        &base_apart,
+        TextRange::new(0, 6),
+        TreatmentSpan { pivot: center(), transform: turn(0.4, 1.0), ..Default::default() },
+        false,
+    );
+    let p_turned = compose_with(&mut composer, &turned, &Frame::point(), &fonts);
+    let base_m = p_turned.edit_map.lines[0].clusters[0].drawn;
+    for ((_, c0, i0), (_, ct, it)) in aux0.iter().zip(aux_instances(&p_turned)) {
+        let expected = base_m.compose(i0.transform).canonical();
+        for k in 0..6 {
+            assert!((it.transform.0[k] - expected.0[k]).abs() < 1e-4, "reading turn matrix mismatch at {k}");
+        }
+        assert_eq!(ct.origin, c0.origin);
+        for (s0, st) in c0.stops.iter().zip(ct.stops.iter()) {
+            let exp_pt = base_m.map(s0.caret);
+            assert!((st.caret[0] - exp_pt[0]).abs() < 1e-4 && (st.caret[1] - exp_pt[1]).abs() < 1e-4);
+        }
+    }
+
+    let faded = add_treatment_raw(
+        &base_apart,
+        TextRange::new(0, 6),
+        TreatmentSpan { opacity: Some(0.5), ..Default::default() },
+        false,
+    );
+    let p_faded = compose_with(&mut composer, &faded, &Frame::point(), &fonts);
+    assert_eq!(p_faded.result.playback.ink.len(), 1, "reading must share whole opacity group");
+    assert!(matches!(p_faded.result.playback.ink[0], ResultDraw::Group { opacity, .. } if (opacity - 0.5).abs() < 1e-6));
+
+    let bordered = add_treatment_raw(
+        &base_apart,
+        TextRange::new(0, 6),
+        TreatmentSpan { paints: steps(vec![stroke(Paint::color(color(1.0, 0.0, 0.0, 1.0)))], vec![]), ..Default::default() },
+        false,
+    );
+    let p_border = compose_with(&mut composer, &bordered, &Frame::point(), &fonts);
+    let ResultDraw::Shape { coverage, .. } = &p_border.result.playback.ink[0] else { panic!("expected border shape") };
+    assert_eq!(coverage.len(), 7, "whole border must cover 2 bases + 5 reading glyphs");
+
+    let hidden = add_treatment_raw(
+        &base_apart,
+        TextRange::new(0, 6),
+        TreatmentSpan { hidden: Some(true), ..Default::default() },
+        false,
+    );
+    let p_hidden = compose_with(&mut composer, &hidden, &Frame::point(), &fonts);
+    assert!(aux_instances(&p_hidden).is_empty(), "hidden base must suppress reading ink");
+    assert!(p_hidden.result.playback.silhouette.is_empty(), "hidden base must suppress reading silhouette");
+    assert_eq!(aux_clusters(&p_hidden).len(), 5, "hidden base must keep reading R5 clusters and stops");
+
+    let mut red_blue = plain("新東京駅", "Noto Sans CJK JP", "ja", |c| {
+        c.size = Some(40.0);
+        c.paint = Some(Arc::new(Style::new(vec![fill(Paint::color(color(1.0, 0.0, 0.0, 1.0)))])));
+    }, WritingMode::HorizontalTb);
+    let mut blue_style = red_blue.chars[0].clone();
+    blue_style.paint = Some(Arc::new(Style::new(vec![fill(Paint::color(color(0.0, 0.0, 1.0, 1.0)))])));
+    red_blue.chars = vec![red_blue.chars[0].clone(), blue_style].into();
+    red_blue.runs = vec![(6, 0), (6, 1)].into();
+    let together = red_blue
+        .set_reading_range(
+            3,
+            9,
+            &[
+                ReadingPair { base_len: 3, text: Arc::from("とう") },
+                ReadingPair { base_len: 3, text: Arc::from("きょう") },
+            ],
+            ReadingLayout::Together,
+        )
+        .unwrap();
+    let p_tog0 = compose_with(&mut composer, &together, &Frame::point(), &fonts);
+    let style_of_inst = |p: &Proposal, target: usize| -> Option<Arc<Style>> {
+        fn find(draws: &[ResultDraw], target: usize) -> Option<Arc<Style>> {
+            for d in draws {
+                match d {
+                    ResultDraw::Shape { coverage, paints } => {
+                        if coverage.iter().any(|c| matches!(c, CoverageRef::Instance(i) if *i as usize == target)) {
+                            return Some(Arc::clone(paints));
+                        }
+                    }
+                    ResultDraw::Group { children, .. } => {
+                        if let Some(s) = find(children, target) { return Some(s); }
+                    }
+                    ResultDraw::Image { .. } => {}
+                }
+            }
+            None
+        }
+        find(&p.result.playback.ink, target)
+    };
+    let tog_aux0 = aux_instances(&p_tog0);
+    assert_eq!(tog_aux0.len(), 5);
+    assert_eq!(style_of_inst(&p_tog0, tog_aux0[0].0), red_blue.chars[0].paint, "Together pair 0 must keep its own red style");
+    assert_eq!(style_of_inst(&p_tog0, tog_aux0[2].0), red_blue.chars[1].paint, "Together pair 1 must keep its own blue style");
+
+    let tog_hide_first = add_treatment_raw(
+        &together,
+        TextRange::new(3, 3),
+        TreatmentSpan { hidden: Some(true), ..Default::default() },
+        false,
+    );
+    let p_thf = compose_with(&mut composer, &tog_hide_first, &Frame::point(), &fonts);
+    let thf_aux = aux_instances(&p_thf);
+    assert_eq!(thf_aux.len(), 3, "hiding 東 in Together must suppress とう alone and keep きょう");
+    assert_eq!(aux_clusters(&p_thf).len(), 5, "hiding 東 in Together must retain all 5 reading clusters");
+    assert!((thf_aux[0].2.transform.0[4] - tog_aux0[2].2.transform.0[4]).abs() < 1e-4, "きょう must not shift when とう is hidden");
+
+    let tog_zero_op = add_treatment_raw(
+        &add_treatment_raw(
+            &together,
+            TextRange::new(3, 6),
+            TreatmentSpan { paints: steps(vec![stroke(Paint::color(RgbColor::BLACK))], vec![]), ..Default::default() },
+            true,
+        ),
+        TextRange::new(3, 3),
+        TreatmentSpan { opacity: Some(0.0), ..Default::default() },
+        false,
+    );
+    let p_tz0 = compose_with(&mut composer, &tog_zero_op, &Frame::point(), &fonts);
+    assert_eq!(aux_instances(&p_tz0).len(), 5, "opacity 0 is not Hide and keeps reading geometry");
+
+    let shared = plain("新東京駅", "Noto Sans CJK JP", "ja", |c| c.size = Some(40.0), WritingMode::HorizontalTb)
+        .set_reading_range(
+            3,
+            9,
+            &[ReadingPair { base_len: 6, text: Arc::from("とうきょう") }],
+            ReadingLayout::Apart,
+        )
+        .unwrap();
+    let p_sh0 = compose_with(&mut composer, &shared, &Frame::point(), &fonts);
+    let sh_aux0 = aux_instances(&p_sh0);
+    assert_eq!(sh_aux0.len(), 5);
+
+    let sh_each_move = add_treatment_raw(
+        &shared,
+        TextRange::new(3, 6),
+        TreatmentSpan {
+            unit: Some(TreatmentUnit::EachLetter),
+            offset: Some([Length::px(0.0), Length::px(100.0)]),
+            opacity: Some(0.5),
+            ..Default::default()
+        },
+        false,
+    );
+    let p_she = compose_with(&mut composer, &sh_each_move, &Frame::point(), &fonts);
+    for ((_, _, i0), (_, _, ie)) in sh_aux0.iter().zip(aux_instances(&p_she)) {
+        assert!((ie.transform.0[5] - i0.transform.0[5]).abs() < 1e-4, "EachLetter on shared base must leave shared reading in place");
+    }
+
+    let sh_nested = add_treatment_raw(
+        &sh_each_move,
+        TextRange::new(0, 12),
+        TreatmentSpan { offset: Some([Length::px(0.0), Length::px(50.0)]), ..Default::default() },
+        true,
+    );
+    let p_shn = compose_with(&mut composer, &sh_nested, &Frame::point(), &fonts);
+    for ((_, _, i0), (_, _, inn)) in sh_aux0.iter().zip(aux_instances(&p_shn)) {
+        assert!((inn.transform.0[5] - i0.transform.0[5] - 50.0).abs() < 1e-4, "shared reading must follow common enclosing Whole (+50) only");
+    }
+
+    let sh_hide_one = add_treatment_raw(
+        &shared,
+        TextRange::new(3, 3),
+        TreatmentSpan { hidden: Some(true), ..Default::default() },
+        false,
+    );
+    assert_eq!(aux_instances(&compose_with(&mut composer, &sh_hide_one, &Frame::point(), &fonts)).len(), 5, "hiding one base of shared reading keeps it");
+
+    let sh_hide_both_sep = add_treatment_raw(
+        &sh_hide_one,
+        TextRange::new(6, 3),
+        TreatmentSpan { hidden: Some(true), ..Default::default() },
+        false,
+    );
+    let p_shb = compose_with(&mut composer, &sh_hide_both_sep, &Frame::point(), &fonts);
+    assert!(aux_instances(&p_shb).is_empty(), "hiding all bases separately must suppress shared reading");
+    assert_eq!(aux_clusters(&p_shb).len(), 5, "suppressed shared reading keeps R5 clusters");
+
+    let zhuyin = plain("中", "Noto Sans CJK TC", "zh-Hant", |c| c.size = Some(40.0), WritingMode::VerticalRl)
+        .set_reading_range(
+            0,
+            3,
+            &[ReadingPair { base_len: 3, text: Arc::from("ㄓㄨㄥ") }],
+            ReadingLayout::Zhuyin,
+        )
+        .unwrap();
+    let p_zh0 = compose_with(&mut composer, &zhuyin, &Frame::point(), &fonts);
+    let zh_aux0 = aux_instances(&p_zh0);
+    assert_eq!(zh_aux0.len(), 3);
+    let zh_moved = add_treatment_raw(
+        &zhuyin,
+        TextRange::new(0, 3),
+        TreatmentSpan { offset: Some([Length::px(25.0), Length::px(80.0)]), opacity: Some(0.5), ..Default::default() },
+        false,
+    );
+    let p_zhm = compose_with(&mut composer, &zh_moved, &Frame::point(), &fonts);
+    let zh_auxm = aux_instances(&p_zhm);
+    assert_eq!(zh_auxm.len(), 3);
+    assert_eq!(p_zhm.result.playback.ink.len(), 1, "Zhuyin must join base opacity group");
+    for ((_, c0, i0), (_, cm, im)) in zh_aux0.iter().zip(&zh_auxm) {
+        assert!((im.transform.0[4] - i0.transform.0[4] - (-80.0)).abs() < 1e-4, "Zhuyin x follows vertical basis descent offset");
+        assert!((im.transform.0[5] - i0.transform.0[5] - 25.0).abs() < 1e-4, "Zhuyin y follows vertical basis inline offset");
+        assert_eq!(cm.origin, c0.origin);
+    }
+    let zh_hidden = add_treatment_raw(
+        &zhuyin,
+        TextRange::new(0, 3),
+        TreatmentSpan { hidden: Some(true), ..Default::default() },
+        false,
+    );
+    let p_zhh = compose_with(&mut composer, &zh_hidden, &Frame::point(), &fonts);
+    assert!(aux_instances(&p_zhh).is_empty(), "hidden base must suppress Zhuyin ink");
+    assert_eq!(aux_clusters(&p_zhh).len(), 3, "hidden base must keep Zhuyin R5 clusters");
+}
+
+#[test]
+fn fault3_combined_cell_multiple_reading_pairs() {
+    let fonts = shipped_fonts();
+    let mut composer = Composer::new();
+
+    let mut base = plain("第12話", "Noto Sans CJK JP", "ja", |c| c.size = Some(40.0), WritingMode::VerticalRl);
+    base.paragraphs[0].upright_numbers = Some((2, true));
+
+    for layout in [ReadingLayout::Apart, ReadingLayout::Together] {
+        let s = base
+            .set_reading_range(
+                3,
+                5,
+                &[
+                    ReadingPair { base_len: 1, text: Arc::from("一") },
+                    ReadingPair { base_len: 1, text: Arc::from("二") },
+                ],
+                layout,
+            )
+            .unwrap();
+        let p = compose_with(&mut composer, &s, &Frame::point(), &fonts);
+        let aux_c = aux_clusters(&p);
+        assert_eq!(aux_c.len(), 2, "{layout:?}: expected 2 aux clusters on combined 12");
+        assert_eq!(aux_c[0].source.base, TextRange::new(3, 1));
+        assert_eq!(aux_c[1].source.base, TextRange::new(4, 1));
+        assert_eq!(aux_c[0].source.aux.unwrap().1, TextRange::new(0, 3));
+        assert_eq!(aux_c[1].source.aux.unwrap().1, TextRange::new(3, 3));
+        assert_ne!(aux_c[0].fragment, aux_c[1].fragment, "{layout:?}: each pair on combined cell keeps its own fragment");
+
+        let f0 = &p.result.fragments[aux_c[0].fragment as usize];
+        let f1 = &p.result.fragments[aux_c[1].fragment as usize];
+        assert_eq!(f0.source.base, TextRange::new(3, 1));
+        assert_eq!(f1.source.base, TextRange::new(4, 1));
+        assert_eq!(f0.source.aux.unwrap().1, TextRange::new(0, 3));
+        assert_eq!(f1.source.aux.unwrap().1, TextRange::new(3, 3));
+        let cell_12 = p.result.clusters.iter().find(|c| c.source.aux.is_none() && c.source.base == TextRange::new(3, 2)).unwrap();
+        let c0_center = aux_c[0].origin[1] + aux_c[0].advance[1] * 0.5 - cell_12.origin[1];
+        let c1_center = aux_c[1].origin[1] + aux_c[1].advance[1] * 0.5 - cell_12.origin[1];
+        assert!((c0_center - 10.0).abs() < 1e-4, "{layout:?}: first reading center expected 10 px, got {c0_center}");
+        assert!((c1_center - 30.0).abs() < 1e-4, "{layout:?}: second reading center expected 30 px, got {c1_center}");
+        let cell_mid_y = cell_12.origin[1] + cell_12.advance[1] * 0.5;
+        let seam_y = aux_c[0].origin[1] + aux_c[0].advance[1];
+        assert!((aux_c[1].origin[1] - seam_y).abs() < 1e-4, "{layout:?}: pair readings must touch");
+        let row_mid_y = 0.5 * (aux_c[0].origin[1] + aux_c[1].origin[1] + aux_c[1].advance[1]);
+        assert!((row_mid_y - cell_mid_y).abs() < 1e-4, "{layout:?}: reading row must center on combined cell");
+
+        let hide_first = add_treatment_raw(&s, TextRange::new(3, 1), TreatmentSpan { hidden: Some(true), ..Default::default() }, false);
+        let p_hf = compose_with(&mut composer, &hide_first, &Frame::point(), &fonts);
+        assert!(aux_instances(&p_hf).is_empty(), "{layout:?}: hiding first digit of 12 suppresses both readings");
+        assert_eq!(aux_clusters(&p_hf).len(), 2);
+
+        let hide_second = add_treatment_raw(&s, TextRange::new(4, 1), TreatmentSpan { hidden: Some(true), ..Default::default() }, false);
+        let p_hs = compose_with(&mut composer, &hide_second, &Frame::point(), &fonts);
+        assert_eq!(aux_instances(&p_hs).len(), 2, "{layout:?}: hiding second digit alone does not target 12");
+
+        let move_first = add_treatment_raw(&s, TextRange::new(3, 1), TreatmentSpan { offset: Some([Length::px(60.0), Length::px(0.0)]), ..Default::default() }, false);
+        let p_mf = compose_with(&mut composer, &move_first, &Frame::point(), &fonts);
+        for ((_, _, i0), (_, _, im)) in aux_instances(&p).iter().zip(aux_instances(&p_mf)) {
+            assert!((im.transform.0[5] - i0.transform.0[5] - 60.0).abs() < 1e-4);
+        }
+    }
+
+    let mut unequal = base
+        .set_reading_range(
+            3,
+            5,
+            &[
+                ReadingPair { base_len: 1, text: Arc::from("いち") },
+                ReadingPair { base_len: 1, text: Arc::from("に") },
+            ],
+            ReadingLayout::Apart,
+        )
+        .unwrap();
+    let mut spans = unequal.spans.to_vec();
+    for sp in &mut spans {
+        if let SpanBody::Reading(r) = &mut sp.body {
+            r.overhang = Some(ReadingOverhang::None);
+        }
+    }
+    unequal.spans = spans.into();
+    let p_un = compose_with(&mut composer, &unequal, &Frame::point(), &fonts);
+    let aux_un = aux_clusters(&p_un);
+    assert_eq!(aux_un.len(), 3);
+    let w0 = aux_un[0].advance[1] + aux_un[1].advance[1];
+    let w1 = aux_un[2].advance[1];
+    assert!(w0 > w1 * 1.5, "first pair reading must be wider than second");
+    let cell_12_un = p_un.result.clusters.iter().find(|c| c.source.aux.is_none() && c.source.base == TextRange::new(3, 2)).unwrap();
+    let cell_12_base = compose_with(&mut composer, &base, &Frame::point(), &fonts)
+        .result.clusters.into_iter().find(|c| c.source.aux.is_none() && c.source.base == TextRange::new(3, 2)).unwrap();
+    assert!(cell_12_un.advance[1] > cell_12_base.advance[1] + 5.0, "combined cell must widen for sum of its pair readings");
+    let seam = aux_un[1].origin[1] + aux_un[1].advance[1];
+    assert!((aux_un[2].origin[1] - seam).abs() < 1e-4, "unequal pairs must touch at actual seam");
+    let cell_mid = cell_12_un.origin[1] + cell_12_un.advance[1] * 0.5;
+    assert!((seam - cell_mid).abs() > 5.0, "seam between unequal pairs must not stay at cell midpoint");
+
+    let mut two_sides = base.clone();
+    two_sides.spans = vec![
+        Span {
+            mark: 1,
+            range: TextRange::new(3, 1),
+            body: SpanBody::Reading(ReadingSpan {
+                pairs: vec![ReadingPair { base_len: 1, text: Arc::from("いち") }].into(),
+                layout: Some(ReadingLayout::Apart),
+                style: None,
+                side: Some(ReadingSide::Over),
+                overhang: Some(ReadingOverhang::None),
+            }),
+        },
+        Span {
+            mark: 2,
+            range: TextRange::new(4, 1),
+            body: SpanBody::Reading(ReadingSpan {
+                pairs: vec![ReadingPair { base_len: 1, text: Arc::from("に") }].into(),
+                layout: Some(ReadingLayout::Apart),
+                style: None,
+                side: Some(ReadingSide::Under),
+                overhang: Some(ReadingOverhang::None),
+            }),
+        },
+    ]
+    .into();
+    two_sides.next_mark = Some(3);
+    let p_ts = compose_with(&mut composer, &two_sides, &Frame::point(), &fonts);
+    let cell_12_ts = p_ts.result.clusters.iter().find(|c| c.source.aux.is_none() && c.source.base == TextRange::new(3, 2)).unwrap();
+    assert!(
+        (cell_12_ts.advance[1] - cell_12_base.advance[1]).abs() < 1e-3,
+        "opposite-side readings on combined 12 must not sum for widening: got {} vs base {}",
+        cell_12_ts.advance[1],
+        cell_12_base.advance[1]
+    );
+
+    let mut three_digits = plain("第123話", "Noto Sans CJK JP", "ja", |c| c.size = Some(40.0), WritingMode::VerticalRl);
+    three_digits.paragraphs[0].upright_numbers = Some((3, true));
+    three_digits.spans = vec![
+        Span {
+            mark: 1,
+            range: TextRange::new(3, 1),
+            body: SpanBody::Reading(ReadingSpan {
+                pairs: vec![ReadingPair { base_len: 1, text: Arc::from("一") }].into(),
+                layout: Some(ReadingLayout::Apart),
+                style: None,
+                side: Some(ReadingSide::Over),
+                overhang: Some(ReadingOverhang::None),
+            }),
+        },
+        Span {
+            mark: 2,
+            range: TextRange::new(4, 1),
+            body: SpanBody::Reading(ReadingSpan {
+                pairs: vec![ReadingPair { base_len: 1, text: Arc::from("二") }].into(),
+                layout: Some(ReadingLayout::Apart),
+                style: None,
+                side: Some(ReadingSide::Under),
+                overhang: Some(ReadingOverhang::None),
+            }),
+        },
+        Span {
+            mark: 3,
+            range: TextRange::new(5, 1),
+            body: SpanBody::Reading(ReadingSpan {
+                pairs: vec![ReadingPair { base_len: 1, text: Arc::from("三") }].into(),
+                layout: Some(ReadingLayout::Apart),
+                style: None,
+                side: Some(ReadingSide::Over),
+                overhang: Some(ReadingOverhang::None),
+            }),
+        },
+    ]
+    .into();
+    three_digits.next_mark = Some(4);
+    let p_3d = compose_with(&mut composer, &three_digits, &Frame::point(), &fonts);
+    let aux_3d = aux_clusters(&p_3d);
+    assert_eq!(aux_3d.len(), 3);
+    let c_over1 = aux_3d.iter().find(|c| c.source.base == TextRange::new(3, 1)).unwrap();
+    let c_under2 = aux_3d.iter().find(|c| c.source.base == TextRange::new(4, 1)).unwrap();
+    let c_over3 = aux_3d.iter().find(|c| c.source.base == TextRange::new(5, 1)).unwrap();
+    assert!(
+        (c_over3.origin[1] - (c_over1.origin[1] + c_over1.advance[1])).abs() < 1e-4,
+        "non-adjacent over readings on combined 123 must form one consecutive row: over1={:?} over3={:?}",
+        c_over1.origin,
+        c_over3.origin
+    );
+    let cell_123 = p_3d.result.clusters.iter().find(|c| c.source.aux.is_none() && c.source.base == TextRange::new(3, 3)).unwrap();
+    let under2_center = c_under2.origin[1] + c_under2.advance[1] * 0.5 - cell_123.origin[1];
+    assert!((under2_center - cell_123.advance[1] * 0.5).abs() < 1e-4, "sole under reading centers on combined 123");
+    assert!(c_over1.origin[0] > c_under2.origin[0] + 20.0, "over and under readings sit on opposite sides");
+}
+
+#[test]
+fn fault3_a6_reading_and_base_gradient_boxes() {
+    let fonts = shipped_fonts();
+    let mut composer = Composer::new();
+
+    let grad_style = |mode: GradientBox| Arc::new(Style::new(vec![fill(grad(mode))]));
+
+    let inst_grad_box = |p: &Proposal, target: usize| -> [f64; 4] {
+        for d in p.result.playback.ink.iter() {
+            if let ResultDraw::Shape { coverage, paints } = d
+                && coverage.iter().any(|c| matches!(c, CoverageRef::Instance(i) if *i as usize == target))
+            {
+                return gradient_box_of(paints).expect("expected baked gradient");
+            }
+        }
+        panic!("instance {target} not found in ink");
+    };
+
+    for mode in [GradientBox::OwnPiece, GradientBox::Run, GradientBox::WholeText] {
+        let s = plain("新東京駅", "Noto Sans CJK JP", "ja", |c| {
+            c.size = Some(40.0);
+            c.paint = Some(grad_style(mode));
+        }, WritingMode::HorizontalTb)
+            .set_reading_range(
+                3,
+                9,
+                &[
+                    ReadingPair { base_len: 3, text: Arc::from("とう") },
+                    ReadingPair { base_len: 3, text: Arc::from("き") },
+                ],
+                ReadingLayout::Together,
+            )
+            .unwrap();
+        let p = compose_with(&mut composer, &s, &Frame::point(), &fonts);
+        let aux = aux_instances(&p);
+        assert_eq!(aux.len(), 3);
+        let b_to = inst_grad_box(&p, aux[0].0);
+        let b_u = inst_grad_box(&p, aux[1].0);
+        let b_ki = inst_grad_box(&p, aux[2].0);
+        let base0_i = p.result.playback.instances.iter().position(|inst| inst.cluster == Some(0)).unwrap();
+        let b_base0 = inst_grad_box(&p, base0_i);
+
+        match mode {
+            GradientBox::OwnPiece => {
+                assert!((b_to[2] - 20.0).abs() < 2.0, "reading OwnPiece width must be its own cell (~20), got {b_to:?}");
+                assert!((b_u[2] - 20.0).abs() < 2.0, "reading OwnPiece width must be its own cell (~20), got {b_u:?}");
+                assert!((b_u[0] - b_to[0]).abs() > 10.0, "adjacent reading letters must have distinct OwnPiece x");
+                assert!((b_ki[0] - b_u[0]).abs() > 10.0);
+            }
+            GradientBox::Run => {
+                assert_eq!(b_to, b_u, "both letters of pair 0 must share pair 0 Run box");
+                let expected_w0 = aux[1].1.origin[0] + aux[1].1.advance[0] - aux[0].1.origin[0];
+                assert!((b_to[0] - aux[0].1.origin[0]).abs() < 1e-4);
+                assert!((b_to[2] - expected_w0).abs() < 1e-4, "pair 0 Run box width must equal union of とう cells ({expected_w0}), got {b_to:?}");
+                assert!((b_ki[0] - aux[2].1.origin[0]).abs() < 1e-4);
+                assert!((b_ki[2] - aux[2].1.advance[0]).abs() < 1e-4, "pair 1 Run box spans き even in Together, got {b_ki:?}");
+                assert_ne!(b_to, b_ki, "Together must not merge Run boxes across pairs");
+            }
+            GradientBox::WholeText => {
+                assert_eq!(b_to, b_base0, "WholeText box on reading must match base-only WholeText box");
+                assert_eq!(b_ki, b_base0);
+                assert!((b_base0[2] - 160.0).abs() < 4.0, "base-only WholeText width for 4x40 kanji ~160, got {b_base0:?}");
+                let s_wide = plain("新東京駅", "Noto Sans CJK JP", "ja", |c| {
+                    c.size = Some(40.0);
+                    c.paint = Some(grad_style(GradientBox::WholeText));
+                }, WritingMode::HorizontalTb)
+                    .set_reading_range(
+                        3,
+                        9,
+                        &[
+                            ReadingPair { base_len: 3, text: Arc::from("とうとうとう") },
+                            ReadingPair { base_len: 3, text: Arc::from("き") },
+                        ],
+                        ReadingLayout::Together,
+                    )
+                    .unwrap();
+                let p_wide = compose_with(&mut composer, &s_wide, &Frame::point(), &fonts);
+                let bw = inst_grad_box(&p_wide, 0);
+                assert!(bw[2] > b_base0[2] + 50.0, "widened base cell from reading reservation must widen WholeText box: {bw:?} vs {b_base0:?}");
+                assert!((bw[1] - b_base0[1]).abs() < 1e-4 && (bw[3] - b_base0[3]).abs() < 1e-4, "WholeText y/h must stay base-only");
+            }
+            _ => unreachable!(),
+        }
+    }
+
+    let eszett = plain("ßa", "Adwaita Sans", "en", |c| {
+        c.size = Some(40.0);
+        c.case = Some(TextCase::Uppercase);
+        c.paint = Some(grad_style(GradientBox::OwnPiece));
+    }, WritingMode::HorizontalTb);
+    let p_ez = compose_with(&mut composer, &eszett, &Frame::point(), &fonts);
+    let s_insts: Vec<usize> = p_ez.result.playback.instances.iter().enumerate()
+        .filter_map(|(i, inst)| {
+            let cl = &p_ez.result.clusters[inst.cluster? as usize];
+            (cl.source.base == TextRange::new(0, 2)).then_some(i)
+        })
+        .collect();
+    assert_eq!(s_insts.len(), 2, "uppercase ß expands to two S glyphs");
+    let bs0 = inst_grad_box(&p_ez, s_insts[0]);
+    let bs1 = inst_grad_box(&p_ez, s_insts[1]);
+    assert_eq!(bs0, bs1, "both S cells of source letter ß must share one OwnPiece box");
+    let c0_w = p_ez.result.clusters[0].advance[0];
+    let c1_w = p_ez.result.clusters[1].advance[0];
+    assert!((bs0[2] - (c0_w + c1_w)).abs() < 1e-3, "ß OwnPiece width must span both S cells");
+
+    let one_line = plain("A", "Adwaita Sans", "en", |c| {
+        c.size = Some(40.0);
+        c.paint = Some(grad_style(GradientBox::WholeText));
+    }, WritingMode::HorizontalTb);
+    let with_break = plain("A\n", "Adwaita Sans", "en", |c| {
+        c.size = Some(40.0);
+        c.paint = Some(grad_style(GradientBox::WholeText));
+    }, WritingMode::HorizontalTb);
+    let p_ol = compose_with(&mut composer, &one_line, &Frame::point(), &fonts);
+    let p_wb = compose_with(&mut composer, &with_break, &Frame::point(), &fonts);
+    assert_eq!(inst_grad_box(&p_ol, 0), inst_grad_box(&p_wb, 0), "hard break must be excluded from WholeText box");
+
+    let many_text = "ab ".repeat(700);
+    let many_base = plain(&many_text, "Adwaita Sans", "en", |c| c.size = Some(16.0), WritingMode::HorizontalTb);
+    let many_treated = add_treatment_raw(
+        &many_base,
+        TextRange::new(0, many_text.len() as u64),
+        TreatmentSpan {
+            unit: Some(TreatmentUnit::EachLetter),
+            pivot: center(),
+            transform: turn(0.2, 1.0),
+            offset: Some([Length::px(4.0), Length::px(-3.0)]),
+            ..Default::default()
+        },
+        false,
+    );
+    let p_many = compose_with(&mut composer, &many_treated, &Frame::box_frame(600.0, 20000.0), &fonts);
+    let t0 = std::time::Instant::now();
+    let reopened_many = EditMap::from_result(&many_treated, &p_many.result);
+    let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+    assert!(elapsed_ms < 2000.0, "EditMap::from_result on 2100 treated letters must stay linear, took {elapsed_ms:.1} ms");
+    for (la, lb) in p_many.edit_map.lines.iter().zip(&reopened_many.lines) {
+        assert_eq!(la.clusters.len(), lb.clusters.len());
+        for (ca, cb) in la.clusters.iter().zip(&lb.clusters) {
+            for k in 0..6 {
+                assert!((ca.drawn.0[k] - cb.drawn.0[k]).abs() < 1e-4, "reopened drawn must match composed");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_ligature_in_a_reading_keeps_its_inner_stop() {
+    let story = plain("A", "EB Garamond", "en", |_| {}, WritingMode::HorizontalTb)
+        .set_reading_range(0, 1, &[ReadingPair { base_len: 1, text: Arc::from("fi") }], ReadingLayout::Apart)
+        .unwrap();
+    let made = compose_with(&mut Composer::new(), &story, &Frame::point(), &shipped_fonts());
+    let cells = aux_clusters(&made);
+    assert_eq!(cells.len(), 1, "one ligature");
+    let [start, middle, end] = cells[0].stops[..] else { panic!("{:?}", cells[0].stops) };
+    assert_eq!([start.offset, middle.offset, end.offset], [0, 1, 2]);
+    assert!((middle.caret[0] - 13.84).abs() < 1e-3, "{middle:?}");
+    VectorObject::default().with_text(&story, &Frame::point(), &made.result, &[], Affine64::default()).unwrap();
+}

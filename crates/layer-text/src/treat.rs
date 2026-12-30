@@ -268,6 +268,15 @@ pub struct LetterResolved {
     pub piece_len: u16,
 }
 
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ReadingTreatment {
+    pub transform: Affine64,
+    pub hidden: bool,
+    pub piece_start: u32,
+    pub piece_len: u16,
+    pub first_base: Option<usize>,
+}
+
 #[derive(Default)]
 pub struct TreatmentPlan {
     pub letters: Vec<SourceLetter>,
@@ -276,6 +285,9 @@ pub struct TreatmentPlan {
     pub span_paints: Vec<SpanPaints>,
     pub piece_pool: Vec<u32>,
     pub resolved: Vec<LetterResolved>,
+    all_app_affines: Vec<Affine64>,
+    all_app_pool: Vec<u32>,
+    letter_all_apps: Vec<(u32, u16)>,
 }
 
 fn cell_bounds(cell: &CellBox) -> [f64; 4] {
@@ -285,13 +297,33 @@ fn cell_bounds(cell: &CellBox) -> [f64; 4] {
     )
 }
 
-fn merge_bounds(a: [f64; 4], b: [f64; 4]) -> [f64; 4] {
+pub fn merge_bounds(a: [f64; 4], b: [f64; 4]) -> [f64; 4] {
     [a[0].min(b[0]), a[1].min(b[1]), a[2].max(b[2]), a[3].max(b[3])]
 }
 
 fn letters_in(letters: &[SourceLetter], range: TextRange) -> Range<usize> {
     let at = |byte: u64| letters.partition_point(|l| (l.first_base as u64) < byte);
     at(range.start)..at(range.start.saturating_add(range.len))
+}
+
+fn pack_id_pool(len: usize, pairs: Vec<(u32, u32)>) -> (Vec<(u32, u16)>, Vec<u32>) {
+    let mut ranges = vec![(0u32, 0u16); len];
+    for &(li, _) in &pairs {
+        ranges[li as usize].1 += 1;
+    }
+    let mut cursor = 0u32;
+    for r in &mut ranges {
+        r.0 = cursor;
+        cursor += u32::from(r.1);
+    }
+    let mut write_pos: Vec<u32> = ranges.iter().map(|r| r.0).collect();
+    let mut pool = vec![0u32; cursor as usize];
+    for (li, id) in pairs {
+        let p = &mut write_pos[li as usize];
+        pool[*p as usize] = id;
+        *p += 1;
+    }
+    (ranges, pool)
 }
 
 fn range_bounds_and_affine(
@@ -319,7 +351,7 @@ fn range_bounds_and_affine(
 
 impl TreatmentPlan {
     pub fn build(story: &Story, cells: &[CellBox]) -> Self {
-        if cells.is_empty() || !story.has_treatments() {
+        if cells.is_empty() {
             return Self::default();
         }
         let order = cells_by_first_base(story, cells);
@@ -344,10 +376,17 @@ impl TreatmentPlan {
             cell_to_letter[ci] = letters.len() - 1;
         }
 
+        if !story.has_treatments() {
+            return Self { letters, cell_to_letter, ..Self::default() };
+        }
+
+        let has_readings = story.spans.iter().any(|s| matches!(s.body, SpanBody::Reading(_)));
         let mut apps = Vec::new();
         let mut span_paints = Vec::new();
         let mut piece_pairs: Vec<(u32, u32)> = Vec::new();
         let mut resolved = vec![LetterResolved::default(); letters.len()];
+        let mut all_app_affines = Vec::new();
+        let mut all_pairs: Vec<(u32, u32)> = Vec::new();
 
         for sp in story.spans.iter() {
             let SpanBody::Treatment(tr) = &sp.body else { continue };
@@ -365,6 +404,16 @@ impl TreatmentPlan {
             let has_motion = tr.transform.is_some() || tr.offset.is_some();
             let mut apply = |range: Range<usize>| {
                 let (bounds, affine) = range_bounds_and_affine(tr, &letters, cells, range.clone());
+                let all_id = has_readings.then(|| {
+                    let id = all_app_affines.len() as u32;
+                    let cum = if has_motion {
+                        resolved[range.start].transform.compose(affine).canonical()
+                    } else {
+                        resolved[range.start].transform
+                    };
+                    all_app_affines.push(cum);
+                    id
+                });
                 let app_id = is_piece.then(|| {
                     let id = apps.len() as u32;
                     apps.push(TreatmentApp {
@@ -383,7 +432,9 @@ impl TreatmentPlan {
                     }
                     if let Some(id) = app_id {
                         piece_pairs.push((li as u32, id));
-                        resolved[li].piece_len += 1;
+                    }
+                    if let Some(id) = all_id {
+                        all_pairs.push((li as u32, id));
                     }
                 }
             };
@@ -396,19 +447,86 @@ impl TreatmentPlan {
             }
         }
 
-        let mut cursor = 0u32;
-        for r in &mut resolved {
-            r.piece_start = cursor;
-            cursor += u32::from(r.piece_len);
+        let (piece_ranges, piece_pool) = pack_id_pool(letters.len(), piece_pairs);
+        for (r, (s, n)) in resolved.iter_mut().zip(piece_ranges) {
+            (r.piece_start, r.piece_len) = (s, n);
         }
-        let mut write_pos: Vec<u32> = resolved.iter().map(|r| r.piece_start).collect();
-        let mut piece_pool = vec![0u32; cursor as usize];
-        for (li, app_id) in piece_pairs {
-            let p = &mut write_pos[li as usize];
-            piece_pool[*p as usize] = app_id;
-            *p += 1;
+        let (letter_all_apps, all_app_pool) = if has_readings {
+            pack_id_pool(letters.len(), all_pairs)
+        } else {
+            (Vec::new(), Vec::new())
+        };
+
+        Self {
+            letters,
+            cell_to_letter,
+            apps,
+            span_paints,
+            piece_pool,
+            resolved,
+            all_app_affines,
+            all_app_pool,
+            letter_all_apps,
         }
-        Self { letters, cell_to_letter, apps, span_paints, piece_pool, resolved }
+    }
+
+    #[inline]
+    pub fn cell_resolved(&self, cell_idx: usize) -> Option<&LetterResolved> {
+        self.resolved.get(*self.cell_to_letter.get(cell_idx)?)
+    }
+
+    #[inline]
+    pub fn letter_bounds(&self, cell_idx: usize) -> Option<[f64; 4]> {
+        self.letters.get(*self.cell_to_letter.get(cell_idx)?).map(|l| l.bounds)
+    }
+
+    #[inline]
+    pub fn cell_first_base(&self, cell_idx: usize) -> Option<usize> {
+        self.letters.get(*self.cell_to_letter.get(cell_idx)?).map(|l| l.first_base)
+    }
+
+    pub fn whole_bounds(&self) -> Option<[f64; 4]> {
+        self.letters.iter().map(|l| l.bounds).reduce(merge_bounds)
+    }
+
+    pub fn reading_treatment(&self, base_start: usize, base_end: usize) -> ReadingTreatment {
+        let lo = self.letters.partition_point(|l| l.story_end <= base_start);
+        let hi = self.letters.partition_point(|l| l.story_start < base_end);
+        if lo >= hi {
+            return ReadingTreatment::default();
+        }
+        let first_base = Some(self.letters[lo].story_start);
+        if self.resolved.is_empty() {
+            return ReadingTreatment { first_base, ..Default::default() };
+        }
+        if lo + 1 == hi {
+            let r = self.resolved[lo];
+            return ReadingTreatment {
+                transform: r.transform,
+                hidden: r.hidden,
+                piece_start: r.piece_start,
+                piece_len: r.piece_len,
+                first_base,
+            };
+        }
+        let hidden = self.resolved[lo..hi].iter().all(|r| r.hidden);
+        let all_of = |li: usize| {
+            let (s, n) = self.letter_all_apps[li];
+            &self.all_app_pool[s as usize..s as usize + n as usize]
+        };
+        let a = all_of(lo);
+        let b = all_of(hi - 1);
+        let common_a = a.iter().zip(b).take_while(|(x, y)| x == y).count();
+        let transform = if common_a > 0 {
+            self.all_app_affines[a[common_a - 1] as usize]
+        } else {
+            Affine64::default()
+        };
+        let pa = self.pieces(self.resolved[lo].piece_start, self.resolved[lo].piece_len);
+        let pb = self.pieces(self.resolved[hi - 1].piece_start, self.resolved[hi - 1].piece_len);
+        let piece_len = pa.iter().zip(pb).take_while(|(x, y)| x == y).count() as u16;
+        let piece_start = if piece_len > 0 { self.resolved[lo].piece_start } else { 0 };
+        ReadingTreatment { transform, hidden, piece_start, piece_len, first_base }
     }
 
     pub fn stack_on(&self, story: &Story, cells: &[CellBox], part: TextRange, include_own: bool) -> (Affine64, Vec<usize>) {
@@ -434,11 +552,6 @@ impl TreatmentPlan {
             }
         }
         stack
-    }
-
-    #[inline]
-    pub fn cell_resolved(&self, cell_idx: usize) -> Option<&LetterResolved> {
-        self.resolved.get(*self.cell_to_letter.get(cell_idx)?)
     }
 
     #[inline]

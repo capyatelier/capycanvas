@@ -424,6 +424,34 @@ pub fn unit_zhuyin_extra_advance(
     0.0
 }
 
+pub struct CombinedSideRow<'a> {
+    pub is_over: bool,
+    pub pairs: Vec<&'a ShapedReadingPair>,
+    pub total_len: f64,
+}
+
+pub fn combined_cell_side_rows<'a>(
+    pairs: &'a [ShapedReadingPair],
+    u_start: usize,
+    u_end: usize,
+) -> Vec<CombinedSideRow<'a>> {
+    let mut sides: [Vec<&'a ShapedReadingPair>; 2] = [Vec::new(), Vec::new()];
+    for rp in pairs {
+        if rp.layout != ReadingLayout::Zhuyin && rp.base_start >= u_start && rp.base_end <= u_end {
+            sides[usize::from(!rp.is_over)].push(rp);
+        }
+    }
+    sides
+        .into_iter()
+        .zip([true, false])
+        .filter(|(ps, _)| !ps.is_empty())
+        .map(|(ps, is_over)| {
+            let total_len = ps.iter().map(|rp| rp.natural_inline_len).sum();
+            CombinedSideRow { is_over, pairs: ps, total_len }
+        })
+        .collect()
+}
+
 pub fn reading_pair_extra_width_for_unit(
     unit_idx: usize,
     units: &[Unit],
@@ -433,57 +461,100 @@ pub fn reading_pair_extra_width_for_unit(
 ) -> (f64, f64) {
     let is_vert = writing != WritingMode::HorizontalTb;
     let u = &units[unit_idx];
-    for rp in &annotations.reading_pairs {
-        if !is_vert && rp.layout == ReadingLayout::Zhuyin {
-            continue;
-        }
-        if u.story_start < rp.base_start || u.story_end > rp.base_end {
-            continue;
-        }
-        let mut base_w = 0.0f64;
-        let mut first_u = usize::MAX;
-        let mut last_u = 0usize;
-        for (i, cand) in units.iter().enumerate() {
-            if cand.story_start >= rp.base_start && cand.story_end <= rp.base_end {
-                base_w += unit_advances[i];
-                first_u = first_u.min(i);
-                last_u = last_u.max(i);
-            }
-        }
-        let excess = (rp.natural_inline_len - base_w).max(0.0);
+    let pad_for = |reading_len: f64,
+                   base_w: f64,
+                   reading_em: f64,
+                   overhang: ReadingOverhang,
+                   rp_is_over: bool,
+                   first_u: usize,
+                   last_u: usize|
+     -> (f64, f64) {
+        let excess = (reading_len - base_w).max(0.0);
         if excess <= 1e-6 {
             return (0.0, 0.0);
         }
-        let rp_is_over = rp.layout == ReadingLayout::Zhuyin || rp.is_over;
-        let needed = match rp.overhang {
+        let needed = match overhang {
             ReadingOverhang::None => excess,
             ReadingOverhang::Auto => {
-                let max_per_side = 0.5 * rp.reading_em;
-                let left_avail = if first_u > 0 && !unit_has_same_side_reading(units[first_u - 1].story_start, rp_is_over, is_vert, annotations) {
-                    max_per_side.min(unit_advances[first_u - 1] * 0.5)
-                } else {
-                    0.0
+                let max_per_side = 0.5 * reading_em;
+                let avail = |i: usize| {
+                    let adj = &units[i];
+                    if unit_has_same_side_reading(adj.story_start, adj.story_end, rp_is_over, is_vert, annotations) {
+                        0.0
+                    } else {
+                        max_per_side.min(unit_advances[i] * 0.5)
+                    }
                 };
-                let right_avail = if last_u + 1 < units.len() && !unit_has_same_side_reading(units[last_u + 1].story_start, rp_is_over, is_vert, annotations) {
-                    max_per_side.min(unit_advances[last_u + 1] * 0.5)
-                } else {
-                    0.0
-                };
-                (excess - (left_avail + right_avail)).max(0.0)
+                let left = if first_u > 0 { avail(first_u - 1) } else { 0.0 };
+                let right = if last_u + 1 < units.len() { avail(last_u + 1) } else { 0.0 };
+                (excess - (left + right)).max(0.0)
             }
         };
         if needed <= 1e-6 {
             return (0.0, 0.0);
         }
-        let before = if unit_idx == first_u { needed * 0.5 } else { 0.0 };
-        let after = if unit_idx == last_u { needed * 0.5 } else { 0.0 };
-        return (before, after);
+        (
+            if unit_idx == first_u { needed * 0.5 } else { 0.0 },
+            if unit_idx == last_u { needed * 0.5 } else { 0.0 },
+        )
+    };
+
+    if matches!(u.kind, UnitKind::Combined(_)) {
+        let rows = combined_cell_side_rows(&annotations.reading_pairs, u.story_start, u.story_end);
+        if !rows.is_empty() {
+            let (mut before, mut after) = (0.0f64, 0.0f64);
+            for row in rows {
+                let max_em = row.pairs.iter().map(|rp| rp.reading_em).fold(0.0f64, f64::max);
+                let overhang = if row.pairs.iter().any(|rp| rp.overhang == ReadingOverhang::None) {
+                    ReadingOverhang::None
+                } else {
+                    ReadingOverhang::Auto
+                };
+                let (b, a) = pad_for(
+                    row.total_len,
+                    unit_advances[unit_idx],
+                    max_em,
+                    overhang,
+                    row.is_over,
+                    unit_idx,
+                    unit_idx,
+                );
+                before = before.max(b);
+                after = after.max(a);
+            }
+            return (before, after);
+        }
     }
-    (0.0, 0.0)
+
+    let Some(rp) = annotations.reading_pairs.iter().find(|rp| {
+        (is_vert || rp.layout != ReadingLayout::Zhuyin)
+            && rp.base_start < u.story_end
+            && rp.base_end > u.story_start
+    }) else {
+        return (0.0, 0.0);
+    };
+    let (mut base_w, mut first_u, mut last_u) = (0.0f64, usize::MAX, 0usize);
+    for (i, cand) in units.iter().enumerate() {
+        if cand.story_start < rp.base_end && cand.story_end > rp.base_start {
+            base_w += unit_advances[i];
+            first_u = first_u.min(i);
+            last_u = last_u.max(i);
+        }
+    }
+    pad_for(
+        rp.natural_inline_len,
+        base_w,
+        rp.reading_em,
+        rp.overhang,
+        rp.layout == ReadingLayout::Zhuyin || rp.is_over,
+        first_u,
+        last_u,
+    )
 }
 
 fn unit_has_same_side_reading(
-    story_byte: usize,
+    u_start: usize,
+    u_end: usize,
     is_over: bool,
     is_vert: bool,
     annotations: &ParagraphAnnotations,
@@ -491,7 +562,7 @@ fn unit_has_same_side_reading(
     annotations.reading_pairs.iter().any(|rp| {
         (is_vert || rp.layout != ReadingLayout::Zhuyin)
             && (rp.layout == ReadingLayout::Zhuyin || rp.is_over) == is_over
-            && story_byte >= rp.base_start
-            && story_byte < rp.base_end
+            && u_start < rp.base_end
+            && u_end > rp.base_start
     })
 }

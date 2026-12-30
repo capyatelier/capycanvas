@@ -1,7 +1,8 @@
 use crate::analyze::{Boundaries, Paragraph};
 use crate::annotations::{
-    ShapedReadingPair, ZHUYIN_NEUTRAL_HEIGHT_OVER_EM, is_zhuyin_neutral_tone,
-    is_zhuyin_side_tone, unit_eligible_for_emphasis, zhuyin_room_px, zhuyin_stack_metrics,
+    ShapedReadingPair, ZHUYIN_NEUTRAL_HEIGHT_OVER_EM, combined_cell_side_rows,
+    is_zhuyin_neutral_tone, is_zhuyin_side_tone, unit_eligible_for_emphasis, zhuyin_room_px,
+    zhuyin_stack_metrics,
 };
 use crate::api::{
     COMPOSER_STAMP, CaretGeometry, ClusterEditInfo, ComposeError, EditMap, LineEditInfo, Proposal,
@@ -27,7 +28,8 @@ use crate::paint::{
 };
 use crate::shape::{ShapedGlyph, ShapedParagraph, UnitKind};
 use crate::treat::{
-    CellBox, LocalBasis, TreatmentPlan, caret_correction, union_frame_bounds,
+    CellBox, LocalBasis, ReadingTreatment, TreatmentPlan, caret_correction, first_base_byte,
+    merge_bounds, union_frame_bounds,
 };
 use harfrust::GlyphId;
 use layer_core::authored::{
@@ -1002,8 +1004,13 @@ fn assemble_lines_into(
                     if let Some(Some((p, k))) = char_paints.get(ci) {
                         return (p.clone(), Arc::clone(k));
                     }
-                    let own_bounds = union_frame_bounds(std::iter::once(&cell));
-                    let grad_boxes = GradientBoxes { own_piece: own_bounds, run_box: run_bounds.bounds_at(unit.story_start), whole_text: whole_bounds };
+                    let own_bounds = plan
+                        .letter_bounds(global_cell_idx)
+                        .or_else(|| union_frame_bounds(std::iter::once(&cell)));
+                    let fb = plan
+                        .cell_first_base(global_cell_idx)
+                        .unwrap_or_else(|| first_base_byte(&story.text, unit.story_start, unit.story_end));
+                    let grad_boxes = GradientBoxes { own_piece: own_bounds, run_box: run_bounds.bounds_at(fb), whole_text: whole_bounds };
                     match &st.paint {
                         None => (Some(Arc::clone(&default_paint.0)), Arc::clone(&default_paint.1)),
                         Some(p) if p.entries.is_empty() => (None, Arc::clone(&empty_key)),
@@ -1599,491 +1606,426 @@ fn assemble_lines_into(
                     .filter(|rp| rp.base_start >= line.story_start && rp.base_end <= line.story_end)
                     .collect();
 
-                let mut pi = 0usize;
-                while pi < line_pairs.len() {
-                    let first_rp = line_pairs[pi];
-                    let mut pj = pi + 1;
-                    if first_rp.layout == ReadingLayout::Together {
-                        while pj < line_pairs.len()
-                            && line_pairs[pj].mark == first_rp.mark
-                            && line_pairs[pj].base_start == line_pairs[pj - 1].base_end
-                        {
-                            pj += 1;
-                        }
-                    }
-                    let group = &line_pairs[pi..pj];
-                    let g_base_start = group[0].base_start;
-                    let g_base_end = group[group.len() - 1].base_end;
-                    let g_aux_start = group[0].aux_start;
-                    let g_aux_end = group[group.len() - 1].aux_end;
+                struct BaseSpan {
+                    low: f64,
+                    high: f64,
+                    zhuyin_extra: f64,
+                    first_orig: [f64; 2],
+                    min_story: usize,
+                    single_comb: Option<(usize, usize)>,
+                }
+                enum ReadingGlyphPlace {
+                    Ordinary,
+                    ZhuyinBody { room_x0: f64, r_em: f64 },
+                    ZhuyinNeutral { col_x: f64, neutral_h: f64 },
+                    ZhuyinSide { tone_x0: f64, tone_x1: f64, tone_y: f64 },
+                }
+                struct ReadingCell<'a> {
+                    pair_idx: usize,
+                    rp: &'a ShapedReadingPair,
+                    unit: &'a crate::shape::Unit,
+                    orig: [f64; 2],
+                    adv: [f64; 2],
+                    bidi_level: u8,
+                    own_bounds: Option<[f64; 4]>,
+                    glyph_place: ReadingGlyphPlace,
+                }
+                struct ReadingFragPlan<'a> {
+                    group: Vec<&'a ShapedReadingPair>,
+                    origin: [f64; 2],
+                    tangent: [f64; 2],
+                    ascent: f64,
+                    descent: f64,
+                    cells: Vec<ReadingCell<'a>>,
+                }
+                struct PairMeta {
+                    rt: ReadingTreatment,
+                    first_base: usize,
+                    stacked: bool,
+                    static_paint: Option<StaticPaint>,
+                }
+                struct CombinedRun<'a> {
+                    low: f64,
+                    high: f64,
+                    pairs: Vec<&'a ShapedReadingPair>,
+                    total_len: f64,
+                }
 
-                    let mut base_low = f64::INFINITY;
-                    let mut base_high = f64::NEG_INFINITY;
-                    let mut base_zhuyin_extra = 0.0f64;
-                    let mut first_base_orig = base_origin;
-                    let mut found_base = false;
+                let base_span_of = |b_start: usize, b_end: usize| -> Option<BaseSpan> {
+                    let (mut low, mut high, mut zhuyin_extra, mut first_orig) =
+                        (f64::INFINITY, f64::NEG_INFINITY, 0.0f64, base_origin);
+                    let (mut min_story, mut single_comb, mut hits) = (usize::MAX, None, 0usize);
                     for (vi, pu) in line.visual_units.iter().enumerate() {
                         let u = &sp.units[pu.unit_index];
-                        if u.story_start >= g_base_start && u.story_end <= g_base_end {
+                        if u.story_start < b_end && u.story_end > b_start {
                             let c = &line_cells[vi];
                             let p0 = (c.basis.origin[0] - base_origin[0]) * line.tangent[0]
                                 + (c.basis.origin[1] - base_origin[1]) * line.tangent[1];
                             let p1 = p0 + pu.inline_advance + pu.extra_justify;
-                            if !found_base {
-                                first_base_orig = c.basis.origin;
-                                found_base = true;
+                            if hits == 0 {
+                                first_orig = c.basis.origin;
+                                if matches!(u.kind, UnitKind::Combined(_))
+                                    && b_start >= u.story_start
+                                    && b_end <= u.story_end
+                                {
+                                    single_comb = Some((u.story_start, u.story_end));
+                                }
+                            } else {
+                                single_comb = None;
                             }
-                            base_low = base_low.min(p0);
-                            base_high = base_high.max(p1);
-                            base_zhuyin_extra = base_zhuyin_extra.max(pu.metrics.zhuyin_extra);
+                            hits += 1;
+                            low = low.min(p0);
+                            high = high.max(p1);
+                            zhuyin_extra = zhuyin_extra.max(pu.metrics.zhuyin_extra);
+                            min_story = min_story.min(u.story_start);
                         }
                     }
+                    (hits > 0 && high >= low).then_some(BaseSpan {
+                        low, high, zhuyin_extra, first_orig, min_story, single_comb,
+                    })
+                };
 
-                    if found_base && base_high >= base_low {
-                        let r_style = &first_rp.reading_style;
-                        let (r_paint, r_pkey) = match &r_style.paint {
-                            None => (Some(Arc::clone(&default_paint.0)), Arc::clone(&default_paint.1)),
-                            Some(p) if p.entries.is_empty() => (None, Arc::clone(&empty_key)),
-                            Some(p) => {
-                                let grad_boxes = GradientBoxes {
-                                    own_piece: whole_bounds,
-                                    run_box: whole_bounds,
-                                    whole_text: whole_bounds,
-                                };
-                                let baked = bake_style(p, grad_boxes);
-                                let k = style_key(&baked);
-                                (Some(baked), k)
+                let resolve_reading_paint = |rp: &ShapedReadingPair,
+                                             own_bounds: Option<[f64; 4]>,
+                                             pair_run_bounds: Option<[f64; 4]>|
+                 -> StaticPaint {
+                    match &rp.reading_style.paint {
+                        None => (Some(Arc::clone(&default_paint.0)), Arc::clone(&default_paint.1)),
+                        Some(p) if p.entries.is_empty() => (None, Arc::clone(&empty_key)),
+                        Some(p) if !style_has_frame_gradient(p) => (Some(Arc::clone(p)), style_key(p)),
+                        Some(p) => {
+                            let baked = bake_style(
+                                p,
+                                GradientBoxes { own_piece: own_bounds, run_box: pair_run_bounds, whole_text: whole_bounds },
+                            );
+                            let k = style_key(&baked);
+                            (Some(baked), k)
+                        }
+                    }
+                };
+
+                let is_vert = writing != WritingMode::HorizontalTb;
+                fn build_ordinary_plan<'a>(
+                    base_origin: [f64; 2],
+                    tangent: [f64; 2],
+                    group: Vec<&'a ShapedReadingPair>,
+                    r_start: f64,
+                    r_gap: f64,
+                    r_ascent: f64,
+                    r_descent: f64,
+                    cross_dist: f64,
+                ) -> ReadingFragPlan<'a> {
+                    let (nx, ny) = (-tangent[1], tangent[0]);
+                    let origin = [
+                        canon_f64(base_origin[0] + tangent[0] * r_start + nx * cross_dist),
+                        canon_f64(base_origin[1] + tangent[1] * r_start + ny * cross_dist),
+                    ];
+                    let total_u: usize = group.iter().map(|rp| rp.units.len()).sum();
+                    let mut cells = Vec::with_capacity(total_u);
+                    let (mut cur, mut u_idx) = (r_start, 0usize);
+                    for (gi, &rp) in group.iter().enumerate() {
+                        for ru in &rp.units {
+                            let u_adv = ru.natural_inline_px();
+                            let orig = [
+                                canon_f64(base_origin[0] + tangent[0] * cur + nx * cross_dist),
+                                canon_f64(base_origin[1] + tangent[1] * cur + ny * cross_dist),
+                            ];
+                            let adv = [canon_f64(tangent[0] * u_adv), canon_f64(tangent[1] * u_adv)];
+                            let cell_box = CellBox {
+                                story_start: 0, story_end: 0, base_size: rp.reading_em,
+                                basis: LocalBasis::from_tangent(orig, tangent),
+                                inline_len: u_adv, ascent: r_ascent, descent: r_descent,
+                            };
+                            cells.push(ReadingCell {
+                                pair_idx: gi, rp, unit: ru, orig, adv, bidi_level: ru.bidi_level,
+                                own_bounds: union_frame_bounds(std::iter::once(&cell_box)),
+                                glyph_place: ReadingGlyphPlace::Ordinary,
+                            });
+                            cur += u_adv;
+                            u_idx += 1;
+                            if u_idx < total_u { cur += r_gap; }
+                        }
+                    }
+                    ReadingFragPlan { group, origin, tangent, ascent: r_ascent, descent: r_descent, cells }
+                }
+
+                let reading_cross = |is_over: bool, r_asc: f64, r_desc: f64| {
+                    if is_over {
+                        let base_off = line.band.ascent + line.band.over_underline + line.band.over_emphasis;
+                        if is_vert { -(base_off + r_asc) } else { -(base_off + r_desc) }
+                    } else {
+                        line.band.descent + line.band.under_underline + line.band.under_emphasis + r_asc
+                    }
+                };
+                let combined_multi_row = |rp: &ShapedReadingPair| -> Option<CombinedRun<'_>> {
+                    if rp.layout == ReadingLayout::Zhuyin { return None; }
+                    let span = base_span_of(rp.base_start, rp.base_end)?;
+                    let (us, ue) = span.single_comb?;
+                    let row = combined_cell_side_rows(&sp.annotations.reading_pairs, us, ue)
+                        .into_iter()
+                        .find(|r| r.is_over == rp.is_over)?;
+                    (row.pairs.len() >= 2).then_some(CombinedRun {
+                        low: span.low, high: span.high, pairs: row.pairs, total_len: row.total_len,
+                    })
+                };
+
+                let mut frag_plans: Vec<ReadingFragPlan<'_>> = Vec::new();
+                let mut handled = vec![false; line_pairs.len()];
+                let mut pi = 0usize;
+                while pi < line_pairs.len() {
+                    if handled[pi] {
+                        pi += 1;
+                        continue;
+                    }
+                    let first_rp = line_pairs[pi];
+                    if let Some(CombinedRun { low: base_low, high: base_high, pairs: row_pairs, total_len }) = combined_multi_row(first_rp) {
+                        for (k, &lp) in line_pairs.iter().enumerate() {
+                            if row_pairs.iter().any(|&p| std::ptr::eq(lp, p)) {
+                                handled[k] = true;
                             }
-                        };
-                        let r_stacked = r_style.overlap == Some(OverlapMode::Stacked);
+                        }
+                        let r_ascent = row_pairs.iter().map(|r| r.ascent).fold(0.0f64, f64::max);
+                        let r_descent = row_pairs.iter().map(|r| r.descent).fold(0.0f64, f64::max);
+                        let cross_dist = reading_cross(first_rp.is_over, r_ascent, r_descent);
+                        let mut cur = base_low + ((base_high - base_low) - total_len) * 0.5;
+                        for rp in row_pairs {
+                            frag_plans.push(build_ordinary_plan(base_origin, line.tangent, vec![rp], cur, 0.0, r_ascent, r_descent, cross_dist));
+                            cur += rp.natural_inline_len;
+                        }
+                        pi += 1;
+                        continue;
+                    }
 
+                    let mut pj = pi + 1;
+                    if first_rp.layout == ReadingLayout::Together {
+                        while pj < line_pairs.len()
+                            && !handled[pj]
+                            && line_pairs[pj].mark == first_rp.mark
+                            && line_pairs[pj].base_start == line_pairs[pj - 1].base_end
+                            && combined_multi_row(line_pairs[pj]).is_none()
+                        {
+                            pj += 1;
+                        }
+                    }
+                    for flag in &mut handled[pi..pj] { *flag = true; }
+                    let group = &line_pairs[pi..pj];
+                    if let Some(span) = base_span_of(group[0].base_start, group[group.len() - 1].base_end) {
                         if first_rp.layout == ReadingLayout::Zhuyin {
-                            let is_vert = writing != WritingMode::HorizontalTb;
                             let r_em = first_rp.reading_em;
                             let room_w = zhuyin_room_px(r_em);
                             let (room_x0, col_top, base_span) = if is_vert {
-                                let x0 = base_origin[0]
-                                    + line.band.ascent
-                                    + line.band.over_underline
-                                    + line.band.over_emphasis;
-                                (x0, base_origin[1] + base_low, base_high - base_low)
-                            } else {
-                                let z_w = if base_zhuyin_extra > 0.0 {
-                                    base_zhuyin_extra
-                                } else {
-                                    room_w
-                                };
-                                let base_body_w = (base_high - base_low - z_w).max(0.0);
                                 (
-                                    first_base_orig[0] + base_body_w,
-                                    first_base_orig[1] - line.band.ascent,
-                                    line.band.ascent + line.band.descent,
+                                    base_origin[0] + line.band.ascent + line.band.over_underline + line.band.over_emphasis,
+                                    base_origin[1] + span.low,
+                                    span.high - span.low,
                                 )
+                            } else {
+                                let z_w = if span.zhuyin_extra > 0.0 { span.zhuyin_extra } else { room_w };
+                                let body_w = (span.high - span.low - z_w).max(0.0);
+                                (span.first_orig[0] + body_w, span.first_orig[1] - line.band.ascent, line.band.ascent + line.band.descent)
                             };
-                            let col_x = room_x0 + r_em * 0.5;
-                            let tone_x0 = room_x0 + r_em;
-                            let tone_x1 = room_x0 + room_w;
-                            let neutral_h = r_em * ZHUYIN_NEUTRAL_HEIGHT_OVER_EM;
-
-                            let aux_frag_idx = fragments.len() as u64;
-                            fragments.push(ResultFragment {
-                                source: ResultRef {
-                                    base: TextRange::new(
-                                        (g_base_start - byte_shift) as u64,
-                                        (g_base_end - g_base_start) as u64,
-                                    ),
-                                    aux: Some((
-                                        first_rp.mark,
-                                        TextRange::new(
-                                            g_aux_start as u64,
-                                            (g_aux_end - g_aux_start) as u64,
-                                        ),
-                                    )),
-                                },
-                                origin: [canon_f64(col_x), canon_f64(col_top)],
-                                tangent: [0.0, 1.0],
-                                ascent: canon_f64(r_em * 0.5),
-                                descent: canon_f64(r_em * 0.5),
-                                row: line.row,
-                                region: line.region,
-                            });
-                            frag_line_idx.push(local_li);
-
-                            let (body_h, _) =
-                                zhuyin_stack_metrics(&first_rp.units, &first_rp.display, r_em);
+                            let (col_x, tone_x0, tone_x1, neutral_h) = (
+                                room_x0 + r_em * 0.5, room_x0 + r_em, room_x0 + room_w, r_em * ZHUYIN_NEUTRAL_HEIGHT_OVER_EM,
+                            );
+                            let (body_h, _) = zhuyin_stack_metrics(&first_rp.units, &first_rp.display, r_em);
                             let mut cur_y = col_top + (base_span - body_h) * 0.5;
                             let mut last_letter_y = cur_y;
-
+                            let mut cells = Vec::with_capacity(first_rp.units.len());
                             for ru in &first_rp.units {
                                 let ch = first_rp.display[ru.display_range.0].original_ch;
-                                let is_side = is_zhuyin_side_tone(ch);
-                                let is_neutral = is_zhuyin_neutral_tone(ch);
-                                let step_h = if is_side {
-                                    0.0
-                                } else if is_neutral {
-                                    neutral_h
-                                } else {
-                                    r_em
-                                };
-                                let (cl_x, cl_y) = if is_side {
-                                    ((tone_x0 + tone_x1) * 0.5, last_letter_y)
+                                let (is_side, is_neutral) = (is_zhuyin_side_tone(ch), is_zhuyin_neutral_tone(ch));
+                                let step_h = if is_side { 0.0 } else if is_neutral { neutral_h } else { r_em };
+                                let (cl_x, cl_y, glyph_place) = if is_side {
+                                    ((tone_x0 + tone_x1) * 0.5, last_letter_y, ReadingGlyphPlace::ZhuyinSide { tone_x0, tone_x1, tone_y: last_letter_y })
                                 } else {
                                     let y = cur_y;
-                                    if !is_neutral {
-                                        last_letter_y = y;
-                                    }
+                                    if !is_neutral { last_letter_y = y; }
                                     cur_y += step_h;
-                                    (col_x, y)
+                                    let gp = if is_neutral {
+                                        ReadingGlyphPlace::ZhuyinNeutral { col_x, neutral_h }
+                                    } else {
+                                        ReadingGlyphPlace::ZhuyinBody { room_x0, r_em }
+                                    };
+                                    (col_x, y, gp)
                                 };
-                                let u_aux_s = first_rp.aux_start + ru.story_start;
-                                let u_aux_e = first_rp.aux_start + ru.story_end;
-                                let pface = match &ru.face {
-                                    Some(inst) => Some(faces_tbl.intern(inst)?),
-                                    None => None,
+                                let orig = [canon_f64(cl_x), canon_f64(cl_y)];
+                                let cell_box = CellBox {
+                                    story_start: 0, story_end: 0, base_size: r_em,
+                                    basis: LocalBasis::from_tangent(orig, [0.0, 1.0]),
+                                    inline_len: step_h, ascent: r_em * 0.5, descent: r_em * 0.5,
                                 };
-                                let cl_orig = [canon_f64(cl_x), canon_f64(cl_y)];
-                                let cl_adv = [0.0, canon_f64(step_h)];
-                                let cl_stops = build_unit_stops(
-                                    u_aux_s as u64,
-                                    u_aux_e as u64,
-                                    &[],
-                                    0,
-                                    cl_orig,
-                                    cl_adv,
-                                    false,
-                                    Affine64::default(),
-                                );
-                                let aux_cl_idx = clusters.len() as u64;
-                                *total_stops = total_stops.saturating_add(cl_stops.len());
-                                clusters.push(ResultCluster {
-                                    fragment: aux_frag_idx,
-                                    source: ResultRef {
-                                        base: TextRange::new(
-                                            (first_rp.base_start - byte_shift) as u64,
-                                            (first_rp.base_end - first_rp.base_start) as u64,
-                                        ),
-                                        aux: Some((
-                                            first_rp.mark,
-                                            TextRange::new(
-                                                u_aux_s as u64,
-                                                (u_aux_e - u_aux_s) as u64,
-                                            ),
-                                        )),
-                                    },
-                                    primary_face: pface,
-                                    bidi_level: 0,
-                                    origin: cl_orig,
-                                    advance: cl_adv,
-                                    stops: cl_stops.into(),
+                                cells.push(ReadingCell {
+                                    pair_idx: 0, rp: first_rp, unit: ru, orig, adv: [0.0, canon_f64(step_h)],
+                                    bidi_level: 0, own_bounds: union_frame_bounds(std::iter::once(&cell_box)), glyph_place,
                                 });
-                                cluster_line_idx.push(local_li);
-
-                                if let Some(ref f_inst) = ru.face {
-                                    let upem = ru.units_per_em();
-                                    let sx = ru.face_size * ru.width_ratio * ru.scale_x;
-                                    let sy = ru.face_size * ru.scale_y;
-                                    let synth_bold = (f_inst.synthesis & 1) != 0;
-                                    let ug = *next_unit_group;
-                                    *next_unit_group += 1;
-                                    let mut pen_x = 0.0f64;
-                                    for g in &ru.glyphs {
-                                        if let Some((outline, okey)) = outline_cache.get_or_extract_with_key(
-                                            f_inst.loaded.key.0,
-                                            f_inst.loaded.face_index,
-                                            &f_inst.instance,
-                                            synth_bold,
-                                            GlyphId::new(g.gid),
-                                        ) {
-                                            let gx = f64::from(g.x_offset) / upem;
-                                            let gy = f64::from(g.y_offset) / upem;
-                                            let (tx, ty) = if is_neutral {
-                                                let [ox0, oy0, ox1, oy1] =
-                                                    outline_ink_bounds(&outline, sx, sy);
-                                                (
-                                                    col_x - (ox0 + ox1) * 0.5,
-                                                    (cl_y + neutral_h * 0.5) - (oy0 + oy1) * 0.5,
-                                                )
-                                            } else if is_side {
-                                                let [ox0, oy0, ox1, oy1] =
-                                                    outline_ink_bounds(&outline, sx, sy);
-                                                let mid_x = (tone_x0 + tone_x1) * 0.5;
-                                                (
-                                                    (mid_x - (ox0 + ox1) * 0.5).max(tone_x0 - ox0),
-                                                    last_letter_y - (oy0 + oy1) * 0.5,
-                                                )
-                                            } else {
-                                                (
-                                                    room_x0 + (pen_x + gx) * sx,
-                                                    cl_y + r_em * 0.85 - gy * sy,
-                                                )
-                                            };
-                                            let m = Affine64([sx, 0.0, 0.0, sy, tx, ty]).canonical();
-                                            let pid = pending_instances.len();
-                                            pending_instances.push(PendingInstance {
-                                                outline,
-                                                outline_key: okey,
-                                                                            glyph_face: Some(Arc::clone(f_inst)),
-                                                gid: Some(g.gid),
-                                                cluster: Some(aux_cl_idx),
-                                                transform: m,
-                                                in_silhouette: true,
-                                                line_idx: local_li,
-                                            });
-                                            silhouette_entries.push(CoverageRef::Instance(pid as u64));
-                                            let seq = *next_leaf_seq;
-                                            *next_leaf_seq += 1;
-                                            paint_leaves.push(LeafPaintItem {
-                                                kind: LeafKind::Instance(pid),
-                                                cov_ref: CoverageRef::Instance(pid as u64),
-                                                letter_coverage: true,
-                                                source_start: g_base_start - byte_shift,
-                                                is_aux: true,
-                                                seq,
-                                                stacked: r_stacked,
-                                                unit_group_id: ug,
-                                                paint: r_paint.clone(),
-                                                paint_key: Arc::clone(&r_pkey),
-                                                piece_start: 0,
-                                                piece_len: 0,
-                                            });
-                                        }
-                                        pen_x += f64::from(g.x_advance) / upem;
-                                    }
-                                }
                             }
+                            frag_plans.push(ReadingFragPlan {
+                                group: vec![first_rp],
+                                origin: [canon_f64(col_x), canon_f64(col_top)],
+                                tangent: [0.0, 1.0],
+                                ascent: r_em * 0.5,
+                                descent: r_em * 0.5,
+                                cells,
+                            });
                         } else {
-                            let is_vert = writing != WritingMode::HorizontalTb;
                             let r_ascent = group.iter().map(|r| r.ascent).fold(0.0f64, f64::max);
                             let r_descent = group.iter().map(|r| r.descent).fold(0.0f64, f64::max);
-                            let cross_dist = if first_rp.is_over {
-                                let base_off = line.band.ascent
-                                    + line.band.over_underline
-                                    + line.band.over_emphasis;
-                                if is_vert {
-                                    -(base_off + r_ascent)
-                                } else {
-                                    -(base_off + r_descent)
-                                }
+                            let cross_dist = reading_cross(first_rp.is_over, r_ascent, r_descent);
+                            let unit_count: usize = group.iter().map(|rp| rp.units.len()).sum();
+                            let r_total: f64 = group.iter().map(|rp| rp.natural_inline_len).sum();
+                            let base_span = span.high - span.low;
+                            let (r_start, r_gap) = if r_total >= base_span || unit_count <= 1 {
+                                (span.low + (base_span - r_total) * 0.5, 0.0)
                             } else {
-                                line.band.descent
-                                    + line.band.under_underline
-                                    + line.band.under_emphasis
-                                    + r_ascent
+                                let step = (base_span - r_total) / unit_count as f64;
+                                (span.low + step * 0.5, step)
                             };
-
-                            let all_r_units: Vec<(&ShapedReadingPair, &crate::shape::Unit)> = group
-                                .iter()
-                                .flat_map(|rp| rp.units.iter().map(move |u| (*rp, u)))
-                                .collect();
-                            let r_total: f64 =
-                                all_r_units.iter().map(|(_, u)| u.natural_inline_px()).sum();
-                            let base_span = base_high - base_low;
-                            let (r_start_inline, r_gap) = if r_total >= base_span || all_r_units.len() <= 1 {
-                                (base_low + (base_span - r_total) * 0.5, 0.0)
-                            } else {
-                                let spare = base_span - r_total;
-                                let step = spare / all_r_units.len() as f64;
-                                (base_low + step * 0.5, step)
-                            };
-
-                            let nx = -line.tangent[1];
-                            let ny = line.tangent[0];
-                            let frag_orig = [
-                                canon_f64(
-                                    base_origin[0]
-                                        + line.tangent[0] * r_start_inline
-                                        + nx * cross_dist,
-                                ),
-                                canon_f64(
-                                    base_origin[1]
-                                        + line.tangent[1] * r_start_inline
-                                        + ny * cross_dist,
-                                ),
-                            ];
-
-                            let aux_frag_idx = fragments.len() as u64;
-                            fragments.push(ResultFragment {
-                                source: ResultRef {
-                                    base: TextRange::new(
-                                        (g_base_start - byte_shift) as u64,
-                                        (g_base_end - g_base_start) as u64,
-                                    ),
-                                    aux: Some((
-                                        first_rp.mark,
-                                        TextRange::new(
-                                            g_aux_start as u64,
-                                            (g_aux_end - g_aux_start) as u64,
-                                        ),
-                                    )),
-                                },
-                                origin: frag_orig,
-                                tangent: line.tangent,
-                                ascent: canon_f64(r_ascent.max(0.0)),
-                                descent: canon_f64(r_descent.max(0.0)),
-                                row: line.row,
-                                region: line.region,
-                            });
-                            frag_line_idx.push(local_li);
-
-                            let mut r_cursor = r_start_inline;
-                            for (u_idx, (rp, ru)) in all_r_units.iter().enumerate() {
-                                let u_adv = ru.natural_inline_px();
-                                let cl_orig = [
-                                    canon_f64(
-                                        base_origin[0]
-                                            + line.tangent[0] * r_cursor
-                                            + nx * cross_dist,
-                                    ),
-                                    canon_f64(
-                                        base_origin[1]
-                                            + line.tangent[1] * r_cursor
-                                            + ny * cross_dist,
-                                    ),
-                                ];
-                                let cl_adv = [
-                                    canon_f64(line.tangent[0] * u_adv),
-                                    canon_f64(line.tangent[1] * u_adv),
-                                ];
-                                let u_aux_s = rp.aux_start + ru.story_start;
-                                let u_aux_e = rp.aux_start + ru.story_end;
-                                let pface = match &ru.face {
-                                    Some(inst) => Some(faces_tbl.intern(inst)?),
-                                    None => None,
-                                };
-                                let cl_stops = build_unit_stops(
-                                    u_aux_s as u64,
-                                    u_aux_e as u64,
-                                    &[],
-                                    ru.bidi_level,
-                                    cl_orig,
-                                    cl_adv,
-                                    false,
-                                    Affine64::default(),
-                                );
-                                let aux_cl_idx = clusters.len() as u64;
-                                *total_stops = total_stops.saturating_add(cl_stops.len());
-                                clusters.push(ResultCluster {
-                                    fragment: aux_frag_idx,
-                                    source: ResultRef {
-                                        base: TextRange::new(
-                                            (rp.base_start - byte_shift) as u64,
-                                            (rp.base_end - rp.base_start) as u64,
-                                        ),
-                                        aux: Some((
-                                            rp.mark,
-                                            TextRange::new(
-                                                u_aux_s as u64,
-                                                (u_aux_e - u_aux_s) as u64,
-                                            ),
-                                        )),
-                                    },
-                                    primary_face: pface,
-                                    bidi_level: ru.bidi_level,
-                                    origin: cl_orig,
-                                    advance: cl_adv,
-                                    stops: cl_stops.into(),
-                                });
-                                cluster_line_idx.push(local_li);
-
-                                if let Some(ref f_inst) = ru.face {
-                                    let upem = ru.units_per_em();
-                                    let sx = ru.face_size * ru.width_ratio * ru.scale_x;
-                                    let sy = ru.face_size * ru.scale_y;
-                                    let synth_bold = (f_inst.synthesis & 1) != 0;
-                                    let ug = *next_unit_group;
-                                    *next_unit_group += 1;
-                                    let mut pen_x = 0.0f64;
-                                    let mut pen_y = 0.0f64;
-                                    for g in &ru.glyphs {
-                                        if let Some((outline, okey)) = outline_cache.get_or_extract_with_key(
-                                            f_inst.loaded.key.0,
-                                            f_inst.loaded.face_index,
-                                            &f_inst.instance,
-                                            synth_bold,
-                                            GlyphId::new(g.gid),
-                                        ) {
-                                            let gx = f64::from(g.x_offset) / upem;
-                                            let gy = f64::from(g.y_offset) / upem;
-                                            let m = match ru.orientation {
-                                                ResolvedOrientation::Horizontal
-                                                | ResolvedOrientation::VerticalUpright => Affine64([
-                                                    sx,
-                                                    0.0,
-                                                    0.0,
-                                                    sy,
-                                                    cl_orig[0] + (pen_x + gx) * sx,
-                                                    cl_orig[1] - (pen_y + gy) * sy,
-                                                ]),
-                                                ResolvedOrientation::VerticalSideways => {
-                                                    let cs = face_line_metrics(
-                                                        Some(f_inst),
-                                                        ru.face_size,
-                                                        ru.scale_x,
-                                                        ru.scale_y,
-                                                        writing,
-                                                        ru.orientation,
-                                                    )
-                                                    .sideways_center_shift;
-                                                    let lx = (pen_x + gx) * sx;
-                                                    let ly = -(pen_y + gy) * sy;
-                                                    Affine64([
-                                                        0.0,
-                                                        sx,
-                                                        -sy,
-                                                        0.0,
-                                                        cl_orig[0] + cs - ly,
-                                                        cl_orig[1] + lx,
-                                                    ])
-                                                }
-                                            }
-                                            .canonical();
-                                            let pid = pending_instances.len();
-                                            let in_sil = !ru.is_whitespace;
-                                            pending_instances.push(PendingInstance {
-                                                outline,
-                                                outline_key: okey,
-                                                                            glyph_face: Some(Arc::clone(f_inst)),
-                                                gid: Some(g.gid),
-                                                cluster: Some(aux_cl_idx),
-                                                transform: m,
-                                                in_silhouette: in_sil,
-                                                line_idx: local_li,
-                                            });
-                                            if in_sil {
-                                                silhouette_entries
-                                                    .push(CoverageRef::Instance(pid as u64));
-                                            }
-                                            let seq = *next_leaf_seq;
-                                            *next_leaf_seq += 1;
-                                            paint_leaves.push(LeafPaintItem {
-                                                kind: LeafKind::Instance(pid),
-                                                cov_ref: CoverageRef::Instance(pid as u64),
-                                                letter_coverage: in_sil,
-                                                source_start: g_base_start - byte_shift,
-                                                is_aux: true,
-                                                seq,
-                                                stacked: r_stacked,
-                                                unit_group_id: ug,
-                                                paint: r_paint.clone(),
-                                                paint_key: Arc::clone(&r_pkey),
-                                                piece_start: 0,
-                                                piece_len: 0,
-                                            });
-                                        }
-                                        pen_x += f64::from(g.x_advance) / upem;
-                                        pen_y += f64::from(g.y_advance) / upem;
-                                    }
-                                }
-
-                                r_cursor += u_adv;
-                                if u_idx + 1 < all_r_units.len() {
-                                    r_cursor += r_gap;
-                                }
-                            }
+                            frag_plans.push(build_ordinary_plan(base_origin, line.tangent, group.to_vec(), r_start, r_gap, r_ascent, r_descent, cross_dist));
                         }
                     }
-
                     pi = pj;
+                }
+
+                for fp in frag_plans {
+                    let g_base_start = fp.group[0].base_start;
+                    let g_base_end = fp.group[fp.group.len() - 1].base_end;
+                    let g_aux_start = fp.group[0].aux_start;
+                    let g_aux_end = fp.group[fp.group.len() - 1].aux_end;
+                    let aux_frag_idx = fragments.len() as u64;
+                    fragments.push(ResultFragment {
+                        source: ResultRef {
+                            base: TextRange::new((g_base_start - byte_shift) as u64, (g_base_end - g_base_start) as u64),
+                            aux: Some((fp.group[0].mark, TextRange::new(g_aux_start as u64, (g_aux_end - g_aux_start) as u64))),
+                        },
+                        origin: fp.origin,
+                        tangent: fp.tangent,
+                        ascent: canon_f64(fp.ascent.max(0.0)),
+                        descent: canon_f64(fp.descent.max(0.0)),
+                        row: line.row,
+                        region: line.region,
+                    });
+                    frag_line_idx.push(local_li);
+
+                    let mut pair_run_bounds: Vec<Option<[f64; 4]>> = vec![None; fp.group.len()];
+                    for cell in &fp.cells {
+                        pair_run_bounds[cell.pair_idx] = match (pair_run_bounds[cell.pair_idx], cell.own_bounds) {
+                            (Some(a), Some(b)) => Some(merge_bounds(a, b)),
+                            (a, b) => a.or(b),
+                        };
+                    }
+                    let pair_meta: Vec<PairMeta> = fp
+                        .group
+                        .iter()
+                        .map(|rp| {
+                            let rt = if relative_to_line {
+                                ReadingTreatment::default()
+                            } else {
+                                plan.reading_treatment(rp.base_start, rp.base_end)
+                            };
+                            let first_base = rt
+                                .first_base
+                                .unwrap_or_else(|| base_span_of(rp.base_start, rp.base_end).map_or(rp.base_start, |s| s.min_story))
+                                - byte_shift;
+                            let has_fg = rp.reading_style.paint.as_deref().is_some_and(style_has_frame_gradient);
+                            PairMeta {
+                                rt,
+                                first_base,
+                                stacked: rp.reading_style.overlap == Some(OverlapMode::Stacked),
+                                static_paint: (!has_fg).then(|| resolve_reading_paint(rp, None, None)),
+                            }
+                        })
+                        .collect();
+
+                    for cell in fp.cells {
+                        let PairMeta { rt, first_base: pair_first_base, stacked: r_stacked, ref static_paint } = pair_meta[cell.pair_idx];
+                        let ru = cell.unit;
+                        let u_aux_s = cell.rp.aux_start + ru.story_start;
+                        let u_aux_e = cell.rp.aux_start + ru.story_end;
+                        let pface = match &ru.face {
+                            Some(inst) => Some(faces_tbl.intern(inst)?),
+                            None => None,
+                        };
+                        let inner_stops: Vec<usize> = ru.internal_stops.iter().map(|&at| cell.rp.aux_start + at).collect();
+                        let cl_stops = build_unit_stops(
+                            u_aux_s as u64, u_aux_e as u64, &inner_stops, cell.bidi_level, cell.orig, cell.adv, false, rt.transform,
+                        );
+                        let aux_cl_idx = clusters.len() as u64;
+                        *total_stops = total_stops.saturating_add(cl_stops.len());
+                        clusters.push(ResultCluster {
+                            fragment: aux_frag_idx,
+                            source: ResultRef {
+                                base: TextRange::new((cell.rp.base_start - byte_shift) as u64, (cell.rp.base_end - cell.rp.base_start) as u64),
+                                aux: Some((cell.rp.mark, TextRange::new(u_aux_s as u64, (u_aux_e - u_aux_s) as u64))),
+                            },
+                            primary_face: pface,
+                            bidi_level: cell.bidi_level,
+                            origin: cell.orig,
+                            advance: cell.adv,
+                            stops: cl_stops.into(),
+                        });
+                        cluster_line_idx.push(local_li);
+
+                        if rt.hidden { continue; }
+                        let Some(ref f_inst) = ru.face else { continue };
+                        let (r_paint, r_pkey) = match static_paint {
+                            Some((p, k)) => (p.clone(), Arc::clone(k)),
+                            None => resolve_reading_paint(cell.rp, cell.own_bounds, pair_run_bounds[cell.pair_idx]),
+                        };
+                        let upem = ru.units_per_em();
+                        let (sx, sy) = (ru.face_size * ru.width_ratio * ru.scale_x, ru.face_size * ru.scale_y);
+                        let synth_bold = (f_inst.synthesis & 1) != 0;
+                        let ug = *next_unit_group;
+                        *next_unit_group += 1;
+                        let (mut pen_x, mut pen_y) = (0.0f64, 0.0f64);
+                        for g in &ru.glyphs {
+                            if let Some((outline, okey)) = outline_cache.get_or_extract_with_key(
+                                f_inst.loaded.key.0, f_inst.loaded.face_index, &f_inst.instance, synth_bold, GlyphId::new(g.gid),
+                            ) {
+                                let (gx, gy) = (f64::from(g.x_offset) / upem, f64::from(g.y_offset) / upem);
+                                let base_m = match cell.glyph_place {
+                                    ReadingGlyphPlace::Ordinary => match ru.orientation {
+                                        ResolvedOrientation::Horizontal | ResolvedOrientation::VerticalUpright => Affine64([
+                                            sx, 0.0, 0.0, sy, cell.orig[0] + (pen_x + gx) * sx, cell.orig[1] - (pen_y + gy) * sy,
+                                        ]),
+                                        ResolvedOrientation::VerticalSideways => {
+                                            let cs = face_line_metrics(Some(f_inst), ru.face_size, ru.scale_x, ru.scale_y, writing, ru.orientation).sideways_center_shift;
+                                            let (lx, ly) = ((pen_x + gx) * sx, -(pen_y + gy) * sy);
+                                            Affine64([0.0, sx, -sy, 0.0, cell.orig[0] + cs - ly, cell.orig[1] + lx])
+                                        }
+                                    },
+                                    ReadingGlyphPlace::ZhuyinBody { room_x0, r_em } => Affine64([
+                                        sx, 0.0, 0.0, sy, room_x0 + (pen_x + gx) * sx, cell.orig[1] + r_em * 0.85 - gy * sy,
+                                    ]),
+                                    ReadingGlyphPlace::ZhuyinNeutral { col_x, neutral_h } => {
+                                        let [ox0, oy0, ox1, oy1] = outline_ink_bounds(&outline, sx, sy);
+                                        Affine64([sx, 0.0, 0.0, sy, col_x - (ox0 + ox1) * 0.5, (cell.orig[1] + neutral_h * 0.5) - (oy0 + oy1) * 0.5])
+                                    }
+                                    ReadingGlyphPlace::ZhuyinSide { tone_x0, tone_x1, tone_y } => {
+                                        let [ox0, oy0, ox1, oy1] = outline_ink_bounds(&outline, sx, sy);
+                                        Affine64([sx, 0.0, 0.0, sy, ((tone_x0 + tone_x1) * 0.5 - (ox0 + ox1) * 0.5).max(tone_x0 - ox0), tone_y - (oy0 + oy1) * 0.5])
+                                    }
+                                };
+                                let m = rt.transform.compose(base_m).canonical();
+                                let pid = pending_instances.len();
+                                let in_sil = !ru.is_whitespace;
+                                pending_instances.push(PendingInstance {
+                                    outline, outline_key: okey, glyph_face: Some(Arc::clone(f_inst)), gid: Some(g.gid),
+                                    cluster: Some(aux_cl_idx), transform: m, in_silhouette: in_sil, line_idx: local_li,
+                                });
+                                if in_sil { silhouette_entries.push(CoverageRef::Instance(pid as u64)); }
+                                let seq = *next_leaf_seq;
+                                *next_leaf_seq += 1;
+                                paint_leaves.push(LeafPaintItem {
+                                    kind: LeafKind::Instance(pid), cov_ref: CoverageRef::Instance(pid as u64),
+                                    letter_coverage: in_sil, source_start: pair_first_base, is_aux: true, seq,
+                                    stacked: r_stacked, unit_group_id: ug, paint: r_paint.clone(), paint_key: Arc::clone(&r_pkey),
+                                    piece_start: rt.piece_start, piece_len: rt.piece_len,
+                                });
+                            }
+                            pen_x += f64::from(g.x_advance) / upem;
+                            pen_y += f64::from(g.y_advance) / upem;
+                        }
+                    }
                 }
             }
         }
@@ -2148,9 +2090,9 @@ pub(crate) fn assemble_proposal(
         || shaped.iter().any(|sp| sp.annotations.reading_pairs.iter().any(|rp| rp.reading_style.paint.as_deref().is_some_and(style_has_frame_gradient)));
     let (plan, whole_bounds, run_bounds) = if needs_global_cells {
         let cells: Vec<CellBox> = flow.lines.iter().flat_map(|l| build_line_cells(l, &shaped[l.para_index], l.baseline_origin)).collect();
-        let wb = union_frame_bounds(cells.iter());
-        let rb = RunBoundsTable::build(story, &cells);
         let plan = TreatmentPlan::build(story, &cells);
+        let wb = plan.whole_bounds();
+        let rb = RunBoundsTable::build(story, &cells);
         (plan, wb, rb)
     } else {
         (TreatmentPlan::default(), None, RunBoundsTable::empty())

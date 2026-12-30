@@ -595,6 +595,8 @@ A visual treatment targets a letter if the first base of the letter lies in its 
 
 Add the pivot offsets in that basis. Subtract the pivot, scale, add shear times scaled descent to inline, rotate, restore the pivot and add the move. A whole transform acts once across all fragments with the same pivot. Apply inner transforms first. Once the shaping units are established, only fields 5 and 9 change fitting. Apply field 5 once at the logical trailing edge using the last letter's effective C2, subject to §8.
 
+Each reading pair belongs to the base letters containing its source characters. Apply the common enclosing treatments of all those letters to its reading, using the same transforms, pivots and pieces as the bases. Count each application of each-letter as a distinct whole treatment. A treatment on only some of the base letters leaves the reading in place. Suppress its ink and silhouette when all its base letters are hidden. Keep the reading cells and insertion positions. Resolve membership separately per pair even in Together and when several pairs share a combined cell. Keep the pair's own style and addresses. Transform its ink and caret positions, leaving its placed cells in the coordinates of §9. Emphasis and each portion of a decoration follow their own base.
+
 ### S7.2 · Pen and S7.3 · Fit
 
 | Kind and field | Payload | Absence and meaning |
@@ -949,7 +951,7 @@ Use U+2022 for dot and U+FE45 for sesame. When an underline, emphasis and a read
 side, reserve them in that order outward from the base without overlap. The reading can span
 several base cells. Center
 apart readings per pair and together readings across the surviving line portion, retaining
-all pair boundaries. Stack Zhuyin beside the base with its tones. For automatic overhang allow
+all pair boundaries. In Apart and Together, where several pairs lie wholly in one combined cell, set their readings consecutively in base source order as a separate row centered on the cell. Use their summed advance for overhang and widening. Keep each pair’s fragment, style, addresses and Run box. Stack Zhuyin beside the base with its tones. For automatic overhang allow
 up to half a reading em into a clear adjacent cell, never through an edge or another annotation.
 Widen the occupied advance for the remainder. A 40 px pair with a 50 px reading and no overhang
 cannot fit a 45 px column. Check again after centering and at the F12 limit. Stop before that pair.
@@ -1175,12 +1177,7 @@ using the last at the discontinuity. Extend the first and last colors to 0 and 1
   3 item and 4 absolute. S7.1 field 8 accepts 0, 2, 3, 4. R8 and Text V3 accept only
   3 and 4. An unavailable code never renumbers the rest. On Group and Path all relative
   codes address the current silhouette. Write 3 for that use.
-- When composing, take the placed advance-cell bounds of the painted piece, the relevant
-  S5 run or all consumed text respectively for 0, 1 or 2. Use frame-axis bounds of the
-  cells after placement, before visual treatment, including occupied spaces and readings.
-  Resolve before joining. For an annotation use its own styled run. With no cells use
-  the pre-paint silhouette. Extend a zero side by 1 px as above. With no bounds and no
-  coverage use the unit square at the frame origin.
+- For 0, 1 and 2 use frame-axis bounds of placed advance cells before visual treatments. Resolve before joining. Use the base cells of S7.1, including occupied spaces and hidden letters. For C3 use the source letter's cells for 0 and the cells whose first base belongs to the same S5 run for 1. For reading C3 use that reading letter's cells for 0 and all reading cells of its pair for 1, even in Together. Separate decorations and emphasis use their base's mapping. For S7.1 field 8 use the treatment's targeted base cells for 0. For 2 always use all consumed base cells. Adding a reading can change placement and fitting. With no cells use the pre-paint silhouette, or the unit square at the frame origin if coverage is also absent. Extend a zero side by 1 px as above.
 - In R8 bake 0, 1 and 2 to 4 with M′ = B × M, where B maps the unit square to that box.
   Keep 4 unchanged. Keep 3 live. It uses **all R9** bounds in R8, independent of the
   current draw, and current silhouette bounds in a live step, after preceding maps.

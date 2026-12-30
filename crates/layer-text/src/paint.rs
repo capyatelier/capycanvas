@@ -1,5 +1,5 @@
 use crate::result_wire::encode_style_bytes;
-use crate::treat::{CellBox, TreatmentPlan};
+use crate::treat::{CellBox, TreatmentPlan, first_base_byte, is_hard_break_slice};
 use layer_core::authored::{
     Affine64,
     text::{
@@ -162,7 +162,11 @@ impl RunBoundsTable {
         }
         let mut bounds: BTreeMap<usize, [f64; 4]> = BTreeMap::new();
         for cell in cells {
-            let r_idx = run_ends.partition_point(|&end| end <= cell.story_start);
+            if story.text.get(cell.story_start..cell.story_end).is_none_or(is_hard_break_slice) {
+                continue;
+            }
+            let fb = first_base_byte(&story.text, cell.story_start, cell.story_end);
+            let r_idx = run_ends.partition_point(|&end| end <= fb);
             if r_idx >= run_ends.len() {
                 continue;
             }
