@@ -3,6 +3,7 @@ use crate::*;
 use layer_core::{BrushSnapshot, DefaultBrushPreset};
 use std::{collections::BTreeMap, sync::Arc};
 use crate::localization::{Localizer, MessageId, UiLanguage};
+use crate::tool_settings::words;
 
 crate::variants! {
     #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -1224,6 +1225,23 @@ fn resolve_curves(
     brush.mappings = mappings.into();
 }
 
+fn typed(brush: BrushSnapshot, brush_type: Option<crate::BrushType>) -> BrushSnapshot {
+    match brush_type { Some(target) => crate::brush_settings::rebase_brush_for_type(&brush, target), None => brush }
+}
+
+fn styled(base: u32, brush: BrushSnapshot, values: &BTreeMap<String, f32>) -> BrushSnapshot {
+    match words::style_chosen(values, &brush) { Some(procreate) => crate::brush_recipes::in_style(base, brush, procreate), None => brush }
+}
+
+fn in_space(mut brush: BrushSnapshot, space: layer_core::color::RgbSpace) -> BrushSnapshot {
+    let transform = layer_core::color::RgbSpace::Srgb.linear_transform(space);
+    for color in [&mut brush.color_rgba_linear, &mut brush.color_dynamics.secondary_color_rgba_linear] {
+        let rgb = layer_core::color::rgb::apply(transform, [color[0] as f64, color[1] as f64, color[2] as f64]);
+        color[..3].copy_from_slice(&rgb.map(|v| v as f32));
+    }
+    brush
+}
+
 fn ordered_settings(values: &BTreeMap<String, f32>) -> impl Iterator<Item = (&String, &f32)> {
     const FIRST: [&str; 5] = ["watercolor_character_scale", "input_filter", "amplitude_law", "paint", "second_mode"];
     const LAST: &str = "fade_steps";
@@ -1389,7 +1407,7 @@ impl ToolMemory {
             let weight = |at| if at == index { value } else { tip.weight(at) };
             return self.set_tip(id, target, tip.clone().weighed(weight));
         }
-        let defaults = self.setting_defaults_in(id, layer_core::color::RgbSpace::Srgb)?;
+        let defaults = if words::is_style(setting) { self.typed(id)? } else { self.setting_defaults_in(id, layer_core::color::RgbSpace::Srgb)? };
         let setting = crate::tool_settings::stored(setting, &defaults);
         let edited = crate::tool_settings::edit(&defaults, setting, value, localizer)?;
         let default = crate::tool_settings::value(&defaults, setting).ok_or("Unknown tool setting")?;
@@ -1399,6 +1417,7 @@ impl ToolMemory {
         let values = map.entry(id).or_default();
         if let Some(follow) = crate::tool_settings::angle_follow_of(setting) { spread_angle_follow(values, &defaults, follow); }
         if !use_eraser && let Some(superseded) = crate::tool_settings::supersedes(setting) { values.remove(superseded); }
+        if setting == crate::tool_settings::INPUT_FILTER { crate::tool_settings::carry_edges(values, value == 1.0); }
         if edited == defaults || (value - default).abs() < 1e-6 { values.remove(setting); } else { values.insert(setting.into(), value); }
         if values.is_empty() { map.remove(&id); }
         if setting == crate::tool_settings::ANTI_ALIASING && crate::BrushType::of(&defaults) == Some(crate::BrushType::Ink) {
@@ -1505,10 +1524,43 @@ impl ToolMemory {
         }
         Ok(())
     }
+    pub(crate) fn set_style(&mut self, id: u32, style: Option<bool>) -> Result<(), String> {
+        let (own, before) = (self.typed(id)?, self.brush(id)?);
+        let values = self.overrides.entry(id).or_default();
+        let [from, to] = [words::style_chosen(values, &own), style].map(|style| style.unwrap_or(layer_core::recipe::is_procreate(&own)));
+        values.retain(|key, _| !words::is_style(key) && (from == to || words::stays_in(to, key)));
+        if let Some(style) = style.filter(|style| *style != words::is_procreate_style(&own)) { values.extend(words::style_values(style)); }
+        crate::tool_settings::carry_edges(values, style.unwrap_or_else(|| crate::tool_settings::value(&own, crate::tool_settings::INPUT_FILTER) == Some(1.0)));
+        if values.is_empty() { self.overrides.remove(&id); }
+        if from != to { self.curves.remove(&id); }
+        self.bump_brush_generation(id);
+        self.refresh_compiled_curves(id);
+        if from != to { self.keep_full_pressure(id, &before)?; }
+        Ok(())
+    }
+    fn keep_full_pressure(&mut self, id: u32, before: &BrushSnapshot) -> Result<(), String> {
+        let now = self.brush(id)?;
+        let mut kept = now.clone();
+        crate::brush_recipes::keep_full_pressure(before, &mut kept);
+        for setting in ["size", "flow", "opacity", "angle", "second_size", "second_size_offset", "second_flow", "second_angle"] {
+            let [Some(old), Some(new), Some(value)] = [before, &now, &kept].map(|brush| crate::tool_settings::value(brush, setting)) else { continue };
+            if (new - value).abs() > 1e-4 * new.abs().max(1.0) && crate::tool_settings::edit_value(&now, setting, value).is_ok() {
+                self.overrides.entry(id).or_default().insert(setting.into(), value);
+            }
+            if old > 0.0 && let Some(erases) = self.eraser_values.get_mut(&id).and_then(|values| values.get_mut(setting)) { *erases *= value / old; }
+        }
+        Ok(())
+    }
+    fn reset_style(&mut self, id: u32) -> Result<bool, String> {
+        let styled = self.overrides.get(&id).is_some_and(|values| values.keys().any(|id| words::is_style(id)));
+        if styled { self.set_style(id, None)?; }
+        Ok(styled)
+    }
     pub(crate) fn set_brush_type(&mut self, id: u32, brush_type: crate::BrushType) -> Result<(), String> {
         if crate::BrushType::of(&self.defaults(id)?).is_none() {
             return Err("This tool cannot change brush type".into());
         }
+        self.reset_style(id)?;
         let before = self.brush_types.get(&id).copied();
         self.settle_type(id, brush_type)?;
         let target = self.type_defaults(id)?;
@@ -1522,6 +1574,7 @@ impl ToolMemory {
         Ok(())
     }
     pub(crate) fn reset_brush_type(&mut self, id: u32) -> Result<bool, String> {
+        let styled = self.reset_style(id)?;
         let removed = self.brush_types.contains_key(&id);
         if removed {
             let target = self.defaults(id)?;
@@ -1531,7 +1584,7 @@ impl ToolMemory {
             self.reconcile_remembered();
             self.refresh_compiled_curves(id);
         }
-        Ok(removed)
+        Ok(removed || styled)
     }
     fn tips_for(&self, target: crate::TipTarget) -> &BTreeMap<u32, crate::SavedBrushTip> {
         match target {
@@ -1689,6 +1742,7 @@ impl ToolMemory {
             live: self.curves.get(&id).unwrap_or(&empty),
             saved: self.saved_curves(id).unwrap_or(&empty),
             defaults: &defaults,
+            natural: self.uses_natural_curves(id),
         }))
     }
     pub(crate) fn default_curve_points(&self, id: u32, key: crate::BrushCurveKey) -> Result<Vec<[f32; 2]>, String> {
@@ -1705,9 +1759,8 @@ impl ToolMemory {
     }
     pub(crate) fn refresh_compiled_curves(&mut self, id: u32) {
         let compiled = self.curves.get(&id).filter(|_| self.uses_natural_curves(id)).map(|live| {
-            let look = self.look(id);
-            let known = self.compiled_curves.0.get(&id).or_else(|| look?.brush.natural_curves.as_ref());
-            layer_core::CompiledCurveSet::compile_updating(known, effective_curve_entries(Some(live), look.map(|look| &look.curves)))
+            let known = self.compiled_curves.0.get(&id).or_else(|| self.look(id)?.brush.natural_curves.as_ref());
+            layer_core::CompiledCurveSet::compile_updating(known, effective_curve_entries(Some(live), self.saved_curves(id)))
         });
         match compiled {
             Some(compiled) => { self.compiled_curves.0.insert(id, compiled); }
@@ -2421,12 +2474,7 @@ impl ToolMemory {
     /// Built-in pigment definitions use linear sRGB. Resolve them once into
     /// the destination document before exposing the configured brush to edits.
     pub(crate) fn brush_in(&self, id: u32, space: layer_core::color::RgbSpace) -> Result<BrushSnapshot, String> {
-        let mut brush = self.brush(id)?;
-        let transform = layer_core::color::RgbSpace::Srgb.linear_transform(space);
-        for color in [&mut brush.color_rgba_linear, &mut brush.color_dynamics.secondary_color_rgba_linear] {
-            let rgb = layer_core::color::rgb::apply(transform, [color[0] as f64, color[1] as f64, color[2] as f64]);
-            color[..3].copy_from_slice(&rgb.map(|v| v as f32));
-        }
+        let mut brush = in_space(self.brush(id)?, space);
         if let Some(color) = self.colors.get(&id).and_then(|colors| colors.get("secondary_color")) {
             brush.color_dynamics.secondary_color_rgba_linear = color.linear_in(space)?;
         }
@@ -2457,12 +2505,10 @@ impl ToolMemory {
             .find(|(setting, value)| crate::tool_settings::edit_value(&defaults, setting, **value).is_ok_and(|brush| !brush.draws_vector_lines()))
             .map(|(setting, _)| setting.as_str())
     }
+    pub(crate) fn defaults_in(&self, id: u32, space: layer_core::color::RgbSpace) -> Result<BrushSnapshot, String> { Ok(in_space(self.defaults(id)?, space)) }
     pub(crate) fn defaults(&self, id: u32) -> Result<BrushSnapshot, String> {
-        self.defaults_in(id, layer_core::color::RgbSpace::Srgb)
-    }
-    pub(crate) fn defaults_in(&self, id: u32, space: layer_core::color::RgbSpace) -> Result<BrushSnapshot, String> {
         let base = self.base(id)?;
-        let mut brush = match self.look(id) {
+        Ok(match self.look(id) {
             Some(look) => look.brush.clone(),
             None => {
                 let empty = BTreeMap::new();
@@ -2471,13 +2517,7 @@ impl ToolMemory {
                 finalize_brush(base as u32, &mut brush, None, None, false, None, None, None);
                 brush
             }
-        };
-        let transform = layer_core::color::RgbSpace::Srgb.linear_transform(space);
-        for color in [&mut brush.color_rgba_linear, &mut brush.color_dynamics.secondary_color_rgba_linear] {
-            let rgb = layer_core::color::rgb::apply(transform, [color[0] as f64, color[1] as f64, color[2] as f64]);
-            color[..3].copy_from_slice(&rgb.map(|v| v as f32));
-        }
-        Ok(brush)
+        })
     }
     pub(crate) fn setting_defaults_in(&self, id: u32, space: layer_core::color::RgbSpace) -> Result<BrushSnapshot, String> {
         let mut defaults = self.type_defaults_in(id, space)?;
@@ -2485,17 +2525,19 @@ impl ToolMemory {
         for target in [crate::TipTarget::Primary, crate::TipTarget::Second] {
             Self::apply_saved_texture(&mut defaults, target, self.textures_for(target).get(&id));
         }
+        for (law, &value) in self.overrides.get(&id).into_iter().flatten().filter(|(id, _)| words::is_style(id)) {
+            defaults = crate::tool_settings::apply_stored(&defaults, law, value).map_err(crate::WorkspaceValidationError::diagnostic)?;
+        }
         Ok(defaults)
     }
+    pub(crate) fn type_defaults_in(&self, id: u32, space: layer_core::color::RgbSpace) -> Result<BrushSnapshot, String> { Ok(in_space(self.type_defaults(id)?, space)) }
     pub(crate) fn type_defaults(&self, id: u32) -> Result<BrushSnapshot, String> {
-        self.type_defaults_in(id, layer_core::color::RgbSpace::Srgb)
+        Ok(styled(self.base_id(id), self.typed(id)?, self.overrides.get(&id).unwrap_or(&BTreeMap::new())))
     }
-    pub(crate) fn type_defaults_in(&self, id: u32, space: layer_core::color::RgbSpace) -> Result<BrushSnapshot, String> {
-        let base = self.defaults_in(id, space)?;
-        Ok(match self.brush_types.get(&id).copied() {
-            Some(brush_type) => crate::brush_settings::rebase_brush_for_type(&base, brush_type),
-            None => base,
-        })
+    fn typed(&self, id: u32) -> Result<BrushSnapshot, String> { Ok(typed(self.defaults(id)?, self.brush_types.get(&id).copied())) }
+    pub(crate) fn restyles(&self, id: u32) -> bool {
+        let values = self.overrides.get(&id).filter(|values| values.contains_key("curve_evaluator"));
+        values.is_some_and(|values| self.typed(id).is_ok_and(|typed| words::style_chosen(values, &typed).is_some()))
     }
     pub fn brush(&self, id: u32) -> Result<BrushSnapshot, String> {
         self.brush_textured(id, self.images(id))
@@ -2515,8 +2557,8 @@ impl ToolMemory {
         let (none, brush_type) = (BTreeMap::new(), self.brush_types.get(&id).copied());
         let colors = self.colors.get(&id).unwrap_or(&none);
         if !(values.is_empty() && colors.is_empty() && images.is_empty() && brush_type.is_none()) {
-            brush = Self::apply_layer(self.base_id(id), brush, values, colors,
-                images, brush_type, None, layer_core::color::RgbSpace::Srgb)?;
+            brush = styled(self.base_id(id), typed(brush, brush_type), values);
+            brush = Self::apply_layer(self.base_id(id), brush, values, colors, images, brush_type, None, layer_core::color::RgbSpace::Srgb)?;
         }
         finalize_brush(self.base_id(id), &mut brush, Some(values), None, brush_type.is_some(),
             self.curves.get(&id), self.saved_curves(id), self.compiled_curves.0.get(&id));
@@ -2534,10 +2576,6 @@ impl ToolMemory {
         options: Option<&layer_core::BrushOptions>,
         space: layer_core::color::RgbSpace,
     ) -> Result<BrushSnapshot, String> {
-        let brush = match brush_type {
-            Some(target) => crate::brush_settings::rebase_brush_for_type(&brush, target),
-            None => brush,
-        };
         let own_flow = brush.flow;
         let mut brush = Self::apply_values(base_id, brush, values, colors, images, brush_type, options, space)?;
         if let Some(second) = brush.second_brush.as_mut() {
@@ -2645,7 +2683,7 @@ impl ToolMemory {
         options: Option<&layer_core::BrushOptions>,
         space: layer_core::color::RgbSpace,
     ) -> Result<BrushSnapshot, String> {
-        let mut brush = Self::apply_layer(base_id, brush, values, colors, images, brush_type, options, space)?;
+        let mut brush = Self::apply_layer(base_id, typed(brush, brush_type), values, colors, images, brush_type, options, space)?;
         finalize_brush(base_id, &mut brush, Some(values), saved_settings, brush_type.is_some(),
             Some(curves), saved_curves, None);
         Ok(brush)

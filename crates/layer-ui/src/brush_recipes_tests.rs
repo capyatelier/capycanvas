@@ -418,7 +418,7 @@ fn a_brush_that_draws_a_line_keeps_its_fade_as_a_distance() {
 #[test]
 fn unsaved_changes_paint_the_same_on_the_recipe() {
     let own = |id: &&str| !id.starts_with("second_") && !NEWER_THAN_RECIPES.contains(id);
-    let [saved_ids, unsaved_ids]: [Vec<_>; 2] = [crate::tool_settings::every_saved_id().into_iter().filter(own).collect(), crate::tool_settings::every_id().filter(own).collect()];
+    let [saved_ids, unsaved_ids]: [Vec<_>; 2] = [crate::tool_settings::every_saved_id().into_iter().filter(own).collect(), crate::tool_settings::every_id().filter(own).filter(|id| !words::is_style(id)).collect()];
     let mixing = [
         "pull", "pull@pressure", "pull@speed", "over_paint", "dilution", "paint", "charge", "charge_depletion", "blur", "wetness_jitter", "attack", "persistence", "color_mixing",
     ];
@@ -443,6 +443,57 @@ fn unsaved_changes_paint_the_same_on_the_recipe() {
             tools.wake(OWN);
             let what = difference("", &painted(base, &tools.brush(OWN).unwrap()), &painted(base, &before));
             wrong.extend(what.map(|what| format!("{title} with {:?}: {what}", old.woken)));
+        }
+        wrong
+    });
+    assert!(wrong.is_empty(), "{} {wrong:#?}", wrong.len());
+}
+
+fn at_full_pressure(brush: &BrushSnapshot) -> [[f32; 3]; 2] {
+    let pressed = |part: &mut BrushSnapshot| {
+        part.mappings = part.mappings.iter().filter(|rule| (rule.sensor, rule.combine) == (BrushSensor::Pressure, BrushCombine::Multiply) && matches!(rule.target, BrushTarget::Diameter | BrushTarget::Flow | BrushTarget::Opacity)).cloned().collect();
+        (part.shape.size_jitter, part.shape.rotation_jitter, part.grain) = (0.0, 0.0, None);
+    };
+    let mut brush = brush.clone();
+    pressed(&mut brush);
+    if let Some(second) = &mut brush.second_brush { pressed(&mut second.brush); }
+    let kind = |part: &BrushSnapshot| (!part.tip.is_mask(), part.opacity);
+    let parts = [kind(&brush), brush.second_brush.as_ref().map_or((true, 1.0), |second| kind(&second.brush))];
+    let point = |x: f32| StrokePoint { position: Point { x, y: 40.0 }, pressure: 1.0, tilt: [0.0; 2], twist: 0.0, elapsed_micros: x as u32 * 200 };
+    let stroke = Stroke::new(StrokeId(1), SourceTarget::Paint(PaintHandle::from_index(1)), StrokeTool::Brush, brush, vec![point(40.0), point(2000.0), point(4000.0)]).unwrap();
+    let mut dabs = Vec::new();
+    layer_engine::DabGenerator::generate(&stroke, RgbSpace::Srgb, &mut dabs);
+    [false, true].map(|second| dabs.iter().filter(|dab| dab.is_second_tip() == second).map(|dab| {
+        let ([wide, high], [cos, sin], (round, opacity)) = (dab.radii, dab.rotation, parts[usize::from(second)]);
+        [2.0 * wide.max(high), if round { 2.0 * (wide * cos).hypot(high * sin) } else { 0.0 }, dab.flow * dab.color_rgba_linear[3] * opacity]
+    }).fold([0.0_f32; 3], |most, dab: [f32; 3]| std::array::from_fn(|at| most[at].max(dab[at]))))
+}
+
+#[test]
+fn a_brush_paints_in_a_style_as_it_is_saved_and_as_large_and_strong_as_before() {
+    let l = Localizer::shared(UiLanguage::English);
+    let wrong = on_every_base(|base| {
+        let mut tools = own_brush(base, json!({}));
+        tools.wake(OWN);
+        if crate::BrushType::of(&tools.brush(OWN).unwrap()).is_none() { return Vec::new(); }
+        let mut wrong = Vec::new();
+        for (style, changes) in [(true, vec![]), (true, vec![("second_mode", 1.0)]), (false, vec![]), (true, vec![("size", 60.0), ("roundness", 0.4), ("size@pressure", 0.4), ("size@speed", 0.5), ("grain_fill_gaps", 0.6), ("tip_image_2", 3.0)])] {
+            for (id, value) in changes { let _refused = tools.set_override(OWN, id, value, &l); }
+            tools.set_brush_type(OWN, crate::BrushType::Stamp).unwrap();
+            let before = at_full_pressure(&tools.brush(OWN).unwrap());
+            tools.set_style(OWN, Some(style)).unwrap();
+            let live = tools.brush(OWN).unwrap();
+            let after = at_full_pressure(&live);
+            if before.iter().flatten().zip(after.iter().flatten()).any(|(before, after)| (after - before).abs() > 0.01 * before) { wrong.push(format!("{base:?} {style} {before:?} at full pressure, then {after:?}")); }
+            let left_out = from_snapshot(&live, ID, "Own", recipe_tool(tool(base as u32)), &picture_name).left_out;
+            if tools.has_changes(OWN) { tools.update_default(OWN, &l).unwrap(); }
+            let saved = tools.brush(OWN).unwrap();
+            assert!(recipe::is_procreate(&live) == style, "{base:?} {style}");
+            let [now, then] = [&live, &saved].map(stamps);
+            let apart = |(a, b): (&layer_render::Dab, &layer_render::Dab)| (a.radii[0] / b.radii[0] - 1.0).abs().max((a.flow - b.flow).abs()).max((a.center.x - b.center.x).abs()) > 1e-3;
+            let same = now.len() == then.len() && !now.iter().zip(&then).any(apart);
+            let found = [(style && !left_out.is_empty()).then(|| format!("{left_out:?}")), difference("", &painted(base, &live), &painted(base, &saved)), (!same).then(|| "other stamps".into())];
+            wrong.extend(found.into_iter().flatten().map(|what| format!("{base:?} {style} {what}")));
         }
         wrong
     });

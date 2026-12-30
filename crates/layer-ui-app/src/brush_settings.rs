@@ -6,13 +6,13 @@ use ctk::{
 };
 use ctk_scene::Rect;
 use layer_ui::{
-    BrushLibraryAction, BrushRowMenuItem, BrushSettingRow, BrushSettingsAction, BrushSettingsChoice,
+    BrushCurveKey, BrushLibraryAction, BrushPenPart, BrushRowMenuItem, BrushSettingRow, BrushSettingsAction, BrushSettingsChoice,
     BrushSettingsFold, BrushSettingsItem, BrushSettingsSection, BrushSettingsView, ContactId, ContactPhase, ContextMenu, ContextMenuItem,
     ControlInput, ControlSurface, BrushPictureLibrary, BrushPicturesView, BrushTipWellView, CurveEditorAction,
     LibraryPage, PenInput, TipTarget, ToolOption, UiAction, UiSnapshot,
 };
 use layer_ui_kit::components::form::{
-    BrushTypeFooter, Form, FormBlock, FormLibrary, FormPicture, FormControl, FormEntry, FormEvent, FormHost, FormNumberEye, FormNumberRow, FormOption, FormStyle, OptionFace, FormPart, FormPress, FormRow, FormSetting, FormSwatch, FormTarget, FormToggle, FormValue, SectionCollapse, ToggleInk,
+    BrushTypeFooter, Form, FormBinding, FormBlock, FormLibrary, FormPicture, FormControl, FormEntry, FormEvent, FormHost, FormNumberEye, FormNumberRow, FormOption, FormStyle, OptionFace, FormPart, FormPress, FormRow, FormSetting, FormSwatch, FormTarget, FormToggle, FormValue, SectionCollapse, ToggleInk,
 };
 use layer_ui_kit::components::curve::{CurveEditor, curve_form_actions, curve_key, curve_remove};
 use layer_ui_kit::components::header::{ids::FloatingPanelId, overlays::{FloatingPad, FloatingPanel, FloatingToggleBar, PageButton, PageButtonKind, PanelFooter, PanelHost, PanelRail, mount_panel, mount_panel_with_body}};
@@ -37,7 +37,7 @@ pub enum BrushItem {
     Setting(&'static str), Choice(&'static str), TipShape(TipTarget),
     Pictures(BrushPictureLibrary), PictureLibrary(BrushPictureLibrary), PictureImport(BrushPictureLibrary), PictureGroups(BrushPictureLibrary),
     ToolAction(layer_ui::CommandId),
-    PenAmount(&'static str), PenAdd(PenInput), PenUnused, Dynamic(&'static str), Color(&'static str), PenPopover, PenCurveLink, Curve(PenInput),
+    PenAmount(&'static str), PenAdd(PenInput), PenUnused, Dynamic(&'static str), Color(&'static str), PenPopover, PenCurveLink, PenMore, Curve(PenInput), PartCurve(BrushCurveKey),
     PenCurve(PenInput), PenSharedCurve(PenInput),
     EditLastStroke, About(usize),
     Library(LibraryItem),
@@ -56,6 +56,7 @@ pub(crate) struct BrushSettingsHost {
     dynamics: ctk::Popover<&'static str>,
     dynamics_anchor: Rect,
     pub(crate) dynamics_scroll: Option<ctk::ScrollView>,
+    dynamics_more: bool,
     touched_response: Option<&'static str>,
     last_preset: Option<u32>,
     last_page: Option<LibraryPage>,
@@ -64,7 +65,7 @@ pub(crate) struct BrushSettingsHost {
     drag: Option<ctk::DirectDrag<()>>,
     curve_points: layer_ui_kit::components::curve::CurveTapState,
     active_contact: crate::panels::ActiveContact<BrushItem>,
-    active_curve_contact: crate::panels::ActiveContact<PenInput>,
+    active_curve_contact: crate::panels::ActiveContact<BrushItem>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -72,6 +73,7 @@ pub(crate) struct BrushSettingsRetainedKey {
     search_open: bool,
     library_search_open: bool,
     dynamics: Option<&'static str>,
+    dynamics_more: bool,
     editing: Option<BrushItem>,
     typed: [u64; 4],
     form_contact: bool,
@@ -84,6 +86,7 @@ impl BrushSettingsHost {
     fn anchor_dynamics(&mut self, button: Rect) {
         self.dynamics_anchor = button.translate(0.0, self.form.scroll().presented_offset_y());
         self.dynamics_scroll = Some(ctk::ScrollView::new(OverlayScroll::PenDynamics.key()));
+        self.dynamics_more = false;
         self.touched_response = None;
     }
     pub(crate) fn flush_reveals(&mut self, motion: crate::drawers::SheetMotion) {
@@ -98,6 +101,7 @@ impl BrushSettingsHost {
             search_open: self.search_open,
             library_search_open: self.library.search_open,
             dynamics: self.dynamics.open_key(),
+            dynamics_more: self.dynamics_more,
             editing: self.numeric.editing_id().copied(),
             typed: [self.library.search_field().revision(), self.library.rename.revision(), self.numeric.editor().map_or(0, ctk::TextField::revision), self.form.typed_revision()],
             form_contact: self.form.has_contact(),
@@ -187,7 +191,7 @@ pub(crate) fn initial_focus_node(snap: Option<&UiSnapshot>) -> Option<accesskit:
 }
 
 pub(crate) fn open_pen_dynamics(state: &mut HostState, setting: &str) -> bool {
-    let Some(row) = view(state.snapshot.as_deref()).and_then(|view| view.row(setting)).filter(|row| !row.setting.details.dynamics.is_empty()) else {
+    let Some(row) = view(state.snapshot.as_deref()).and_then(|view| view.row(setting)).filter(|row| row.has_pen_settings()) else {
         return false;
     };
     let id = row.setting.id;
@@ -246,12 +250,12 @@ pub(crate) fn sync(state: &mut HostState, snap: Option<&UiSnapshot>, focused: Op
     ctk::DirectDrag::reconcile_slot(&mut state.brush_settings.drag, 0, acked);
 }
 
-fn setting_row<'a>(host: &'a BrushSettingsHost, row: &'a BrushSettingRow) -> FormBlock<'a, DialogItem> {
+fn setting_row<'a>(host: &'a BrushSettingsHost, row: &'a BrushSettingRow) -> FormNumberRow<'a, DialogItem> {
     let details = &row.setting.details;
     let brush_item = BrushItem::Setting(row.setting.id);
     let id = item(brush_item);
     let value = host.form.slider_value(id, row.setting.value);
-    FormBlock::Number(FormNumberRow {
+    FormNumberRow {
         id,
         label: &row.setting.label,
         description: &details.description,
@@ -263,14 +267,37 @@ fn setting_row<'a>(host: &'a BrushSettingsHost, row: &'a BrushSettingRow) -> For
             label: &row.panel_tooltip,
         }),
         indent: true,
-        dynamics: (!details.dynamics.is_empty()).then_some(details),
+        dynamics: row.has_pen_settings().then_some(details),
         pen_expanded: host.dynamics.open_key() == Some(row.setting.id),
         reset: row.changed.then_some(&*row.default_tooltip),
         trailing: None,
         editor: host.numeric.editing_field(&brush_item),
         enabled: row.enabled,
         pen_sets: row.pen_sets,
-    })
+    }
+}
+
+fn curve_editor(view: &layer_ui::CurveEditorView, disabled: bool) -> CurveEditor<'_> {
+    CurveEditor { view, white: None, disabled, directions: None, histogram: &[] }
+}
+
+fn remove_toggle(label: &str) -> FormToggle<'_> {
+    FormToggle { icon: "layer-window-close-symbolic", label, on: None, enabled: true, ink: ToggleInk::Input }
+}
+
+fn push_pen_part<'a>(host: &'a BrushSettingsHost, part: &'a BrushPenPart, blocks: &mut Vec<FormBlock<'a, DialogItem>>) {
+    match part {
+        BrushPenPart::Heading { label } => blocks.push(FormBlock::Heading(label)),
+        BrushPenPart::Number { row, use_shared } => blocks.push(FormBlock::Number(FormNumberRow {
+            eye: None, trailing: use_shared.as_deref().map(remove_toggle), ..setting_row(host, row)
+        })),
+        BrushPenPart::Choice { choice } => push_choice(host, choice, blocks),
+        BrushPenPart::Curve { key, curve, blocked, .. } => {
+            blocks.push(FormBlock::Curve { id: item(BrushItem::PartCurve(*key)), square: true, readouts: None, reset: &curve.controls.reset_label,
+                curve: curve_editor(curve, !blocked.is_empty()) });
+            if !blocked.is_empty() { blocks.push(FormBlock::Note(blocked)); }
+        }
+    }
 }
 
 fn mode_picture(item: &layer_ui::ToolSetItem) -> Option<layer_ui::BrushModePicture> {
@@ -431,7 +458,7 @@ fn tip_well_blocks<'a>(
 fn push_items<'a>(host: &'a BrushSettingsHost, items: &[BrushSettingsItem<'a>], blocks: &mut Vec<FormBlock<'a, DialogItem>>) {
     for entry in items {
         match *entry {
-            BrushSettingsItem::Row(row) => blocks.push(setting_row(host, row)),
+            BrushSettingsItem::Row(row) => blocks.push(FormBlock::Number(setting_row(host, row))),
             BrushSettingsItem::Choice(choice) => push_choice(host, choice, blocks),
             BrushSettingsItem::Color(color) => blocks.push(FormBlock::Setting(FormSetting {
                 row: FormRow { id: item(BrushItem::Color(color.id)), label: &color.label, description: &color.description, enabled: true,
@@ -468,7 +495,7 @@ fn body<'a>(view: &'a BrushSettingsView, host: &'a BrushSettingsHost) -> Form<'a
             reset: heading_reset,
             collapse: None,
         });
-        let fade = group.section == BrushSettingsSection::Pen && group.show_well;
+        let by_input = group.section == BrushSettingsSection::Pen && group.show_well;
         let searching = !view.query.is_empty();
         let tip_colors_id = layer_ui::PictureColorTarget::Tip.setting_id();
         let tip_colors = (!searching && group.show_well && group.section == BrushSettingsSection::Tip && view.tip_well.is_some())
@@ -478,9 +505,9 @@ fn body<'a>(view: &'a BrushSettingsView, host: &'a BrushSettingsHost) -> Form<'a
         if tip_colors.is_some() {
             items.retain(|entry| !matches!(entry, BrushSettingsItem::Choice(choice) if choice.id() == Some(tip_colors_id)));
         }
-        if searching && !fade { push_items(host, &items, &mut blocks); }
+        if searching && !by_input { push_items(host, &items, &mut blocks); }
         if group.show_well { well_blocks(host, view, group.section, tip_colors, &mut blocks); }
-        if !searching && !fade { push_items(host, &items, &mut blocks); }
+        if !searching && !by_input { push_items(host, &items, &mut blocks); }
         for more in view.more.iter().filter(|more| more.page.section == group.section) {
             blocks.push(FormBlock::More { id: item(BrushItem::More(more.fold)), label: &more.label, set: &more.set, open: more.open, tooltip: &more.tooltip });
             if more.open {
@@ -549,14 +576,12 @@ fn body<'a>(view: &'a BrushSettingsView, host: &'a BrushSettingsHost) -> Form<'a
                         control: FormControl::Menu(&curves.selected), enabled: true }));
                 }
                 blocks.push(FormBlock::Curve { id: item(BrushItem::Curve(input.input)), square: true, readouts: None, reset: &input.curve.controls.reset_label,
-                    curve: CurveEditor { view: &input.curve, white: None, disabled: false, directions: None, histogram: &[] } });
+                    curve: curve_editor(&input.curve, false) });
                 if let Some(shared) = input.curve_menu.as_ref().and_then(|curves| curves.use_shared.as_ref()) {
                     blocks.push(FormBlock::Row(FormRow { id: item(BrushItem::PenSharedCurve(input.input)), label: "", description: "",
                         control: FormControl::FlatAction(&shared.label), enabled: true }));
                 }
-                if input.input == PenInput::Fade {
-                    push_items(host, &items, &mut blocks);
-                }
+                push_items(host, &items.iter().filter(|entry| entry.pen_input() == Some(input.input)).copied().collect::<Vec<_>>(), &mut blocks);
                 for binding in &input.bindings {
                     let brush_item = BrushItem::PenAmount(binding.dynamic_id);
                     let id = item(brush_item);
@@ -571,7 +596,7 @@ fn body<'a>(view: &'a BrushSettingsView, host: &'a BrushSettingsHost) -> Form<'a
                         dynamics: None,
                         pen_expanded: false,
                         reset: None,
-                        trailing: Some(FormToggle { icon: "layer-window-close-symbolic", label: &binding.remove_tooltip, on: None, enabled: true, ink: ToggleInk::Input }),
+                        trailing: Some(remove_toggle(&binding.remove_tooltip)),
                         editor: host.numeric.editing_field(&brush_item),
                         enabled: true,
                         pen_sets: false,
@@ -1030,6 +1055,7 @@ fn activate(snap: &UiSnapshot, view: &BrushSettingsView, part: FormPart<DialogIt
         (B::Sections, T::Option(index)) => action(BrushSettingsAction::Section { section: view.sections.get(index)?.section }),
         (B::More(fold), _) => view.more.iter().find(|more| more.fold == fold).and_then(|more| action(more.action.clone())),
         (B::Setting(id), T::Reset) => scoped(BrushSettingsAction::ResetSetting { id: id.into() }),
+        (B::Setting(id), T::Toggle(_)) => edit(&view.use_shared(id)?.1),
         (B::ToolAction(command), _) => view.shown.iter().chain(&view.sections)
             .flat_map(|g| &g.actions)
             .any(|a| a.command == command && a.enabled)
@@ -1080,7 +1106,7 @@ fn activate(snap: &UiSnapshot, view: &BrushSettingsView, part: FormPart<DialogIt
                 ContextMenuItem::command(choice.label.to_string(), scope_brush_action(snap, choice.action.clone(), true)).radio(choice.selected))))
         }
         (B::PenSharedCurve(pen), _) => edit(&pen_input(view, pen)?.curve_menu.as_ref()?.use_shared.as_ref()?.action),
-        (B::Curve(pen), T::Activate) => edit(&UiAction::CurveEditor { target: pen_input(view, pen)?.curve_target.clone(), action: CurveEditorAction::Reset }),
+        (B::Curve(_) | B::PartCurve(_), T::Activate) => edit(&UiAction::CurveEditor { target: curve_of(view, brush_item)?.0.clone(), action: CurveEditorAction::Reset }),
         _ => None,
     }
 }
@@ -1127,6 +1153,7 @@ pub(crate) fn tooltip(view: &BrushSettingsView, part: FormPart<DialogItem>, loc:
         (B::Setting(id), T::Reset) => &view.row(id)?.default_tooltip,
         (B::Setting(id), T::Pen) => &view.row(id)?.setting.details.pen_tooltip,
         (B::Setting(id), T::Eye) => &view.row(id)?.panel_tooltip,
+        (B::Setting(id), T::Toggle(_)) => view.use_shared(id)?.0,
         (B::Setting(id), _) => &view.row(id)?.setting.details.description,
         (B::ToolAction(command), _) => {
             let action = view.shown.iter().chain(&view.sections)
@@ -1160,8 +1187,8 @@ pub(crate) fn tooltip(view: &BrushSettingsView, part: FormPart<DialogItem>, loc:
         (B::PenUnused, T::Option(index)) => &view.pen.unused.get(index)?.description,
         (B::PenAdd(pen), _) => &pen_input(view, pen)?.add_tooltip,
         (B::PenCurve(pen), _) => &pen_input(view, pen)?.curve_menu.as_ref()?.label,
-        (B::Curve(pen), T::Activate) => &pen_input(view, pen)?.curve.controls.reset_label,
-        (B::Curve(pen), _) => &pen_input(view, pen)?.curve.controls.help,
+        (B::Curve(_) | B::PartCurve(_), T::Activate) => &curve_of(view, brush_item)?.1.controls.reset_label,
+        (B::Curve(_) | B::PartCurve(_), _) => &curve_of(view, brush_item)?.1.controls.help,
         (B::Dynamic(id), _) => &view.sections.iter().flat_map(|group| &group.rows).flat_map(|row| &row.setting.details.dynamics)
             .find(|dynamic| dynamic.setting.id == id)?.setting.details.description,
         _ => return None,
@@ -1410,29 +1437,29 @@ fn form_update(ctx: &mut CapyEventCtx<'_>, update: Update<FormEvent<DialogItem>>
                 .with_rebuild()
         }
         FormEvent::Press(node) => click(ctx, node).unwrap_or_else(Update::consumed),
-        FormEvent::Contact { item: DialogItem::Brush(BrushItem::Curve(pen)), .. } | FormEvent::Key { item: DialogItem::Brush(BrushItem::Curve(pen)), .. } => {
-            let Some(input) = pen_input(view, pen) else { return Update::consumed() };
+        FormEvent::Contact { item: DialogItem::Brush(brush_item), .. } | FormEvent::Key { item: DialogItem::Brush(brush_item), .. } => {
+            let Some((target, curve_view)) = curve_of(view, brush_item) else { return Update::consumed() };
             let Some(snap) = snap.as_deref() else { return Update::consumed() };
-            curve_form_actions(&input.curve, &event, &mut ctx.state_mut().brush_settings.curve_points).into_iter().fold(Update::consumed(), |mut update, curve| {
+            curve_form_actions(curve_view, &event, &mut ctx.state_mut().brush_settings.curve_points).into_iter().fold(Update::consumed(), |mut update, curve| {
                 let ui = match &curve {
                     CurveEditorAction::Contact { phase, .. } => {
                         let phase = *phase;
-                        let Some(cid) = ctx.state_mut().brush_settings.active_curve_contact.step(crate::panels::STREAM_BRUSH_CURVE, &pen, phase) else {
+                        let Some(cid) = ctx.state_mut().brush_settings.active_curve_contact.step(crate::panels::STREAM_BRUSH_CURVE, &brush_item, phase) else {
                             return update;
                         };
-                        let action = UiAction::CurveEditor { target: input.curve_target.clone(), action: curve };
+                        let action = UiAction::CurveEditor { target: target.clone(), action: curve };
                         crate::panels::wrap_contact_action(ControlSurface::BrushSettings, Some(&snap.controls), snap.phone_turn_generation, phase, cid, action)
                     }
                     CurveEditorAction::RemoveAt { epoch, first_point: Some(_), pick_radius, .. } => {
                         let (epoch, pick_radius) = (*epoch, *pick_radius);
-                        let up_cid = ctx.state_mut().brush_settings.active_curve_contact.step(crate::panels::STREAM_BRUSH_CURVE, &pen, ContactPhase::Up);
-                        let remove = UiAction::CurveEditor { target: input.curve_target.clone(), action: curve };
+                        let up_cid = ctx.state_mut().brush_settings.active_curve_contact.step(crate::panels::STREAM_BRUSH_CURVE, &brush_item, ContactPhase::Up);
+                        let remove = UiAction::CurveEditor { target: target.clone(), action: curve };
                         let source = snap.controls.find_action(ControlSurface::BrushSettings, &remove)
                             .unwrap_or(layer_ui::ControlRef { revision: 0, surface: ControlSurface::BrushSettings as u32, slot: 0 });
                         let fallback = up_cid.and_then(|cid| match event {
                             FormEvent::Contact { point, rect, .. } => {
-                                let up_action = layer_ui_kit::components::curve::curve_contact(rect, input.curve.controls.inset, epoch, ContactPhase::Up, point, pick_radius);
-                                Some(ControlInput::Up { id: cid, action: Box::new(UiAction::CurveEditor { target: input.curve_target.clone(), action: up_action }) })
+                                let up_action = layer_ui_kit::components::curve::curve_contact(rect, curve_view.controls.inset, epoch, ContactPhase::Up, point, pick_radius);
+                                Some(ControlInput::Up { id: cid, action: Box::new(UiAction::CurveEditor { target: target.clone(), action: up_action }) })
                             }
                             _ => None,
                         });
@@ -1440,9 +1467,9 @@ fn form_update(ctx: &mut CapyEventCtx<'_>, update: Update<FormEvent<DialogItem>>
                     }
                     _ => {
                         if matches!(&curve, CurveEditorAction::RemoveAt { .. }) {
-                            let _ = ctx.state_mut().brush_settings.active_curve_contact.step(crate::panels::STREAM_BRUSH_CURVE, &pen, ContactPhase::Cancel);
+                            let _ = ctx.state_mut().brush_settings.active_curve_contact.step(crate::panels::STREAM_BRUSH_CURVE, &brush_item, ContactPhase::Cancel);
                         }
-                        scope_brush_action(snap, UiAction::CurveEditor { target: input.curve_target.clone(), action: curve }, true)
+                        scope_brush_action(snap, UiAction::CurveEditor { target: target.clone(), action: curve }, true)
                     }
                 };
                 update.push_intent(AppIntent::from(ui));
@@ -1455,9 +1482,17 @@ fn form_update(ctx: &mut CapyEventCtx<'_>, update: Update<FormEvent<DialogItem>>
 
 fn pen_input(view: &BrushSettingsView, pen: PenInput) -> Option<&layer_ui::BrushPenInputView> { view.pen.active.iter().find(|input| input.input == pen) }
 
-pub(crate) fn curve_epoch(snap: Option<&UiSnapshot>, pen: PenInput) -> Option<(u32, u64)> {
+fn curve_of(view: &BrushSettingsView, brush_item: BrushItem) -> Option<(&layer_ui::CurveEditorTarget, &layer_ui::CurveEditorView)> {
+    match brush_item {
+        BrushItem::Curve(pen) => pen_input(view, pen).map(|input| (&input.curve_target, &input.curve)),
+        BrushItem::PartCurve(key) => view.curve(key),
+        _ => None,
+    }
+}
+
+pub(crate) fn curve_epoch(snap: Option<&UiSnapshot>, brush_item: BrushItem) -> Option<(u32, u64)> {
     let view = view(snap)?;
-    Some((view.preset, pen_input(view, pen)?.curve.controls.epoch))
+    Some((view.preset, curve_of(view, brush_item)?.1.controls.epoch))
 }
 
 pub(crate) fn resettable_label_preset(snap: Option<&UiSnapshot>, item: BrushItem) -> Option<u32> {
@@ -1468,12 +1503,18 @@ pub(crate) fn resettable_label_preset(snap: Option<&UiSnapshot>, item: BrushItem
 fn part_update(ctx: &mut CapyEventCtx<'_>, part: FormPart<DialogItem>, hit: LocalHit) -> Update<AppIntent> {
     let node = OverlayPart::Form(part).node();
     if let (DialogItem::Brush(BrushItem::Setting(id)), FormTarget::Pen) = (part.item, part.target)
-        && view(ctx.snapshot()).and_then(|view| view.row(id)).is_some_and(|row| !row.setting.details.dynamics.is_empty())
+        && view(ctx.snapshot()).and_then(|view| view.row(id)).is_some_and(BrushSettingRow::has_pen_settings)
     {
         let anchor = ctx.rect_of(hit).unwrap_or_default();
         let host = &mut ctx.state_mut().brush_settings;
         host.anchor_dynamics(anchor);
         host.dynamics.toggle(id);
+        let update = Update::consumed().with_rebuild();
+        return match node { Some(node) => update.with_focus(node), None => update };
+    }
+    if part.item == DialogItem::Brush(BrushItem::PenMore) {
+        let more = &mut ctx.state_mut().brush_settings.dynamics_more;
+        *more = !*more;
         let update = Update::consumed().with_rebuild();
         return match node { Some(node) => update.with_focus(node), None => update };
     }
@@ -1652,17 +1693,16 @@ pub(crate) fn secondary(ctx: &mut CapyEventCtx<'_>, hit: Option<LocalHit>, rect:
     let part = hit.and_then(|h| ctx.parts().with_overlay(h, |p| match p { OverlayPart::Form(part) => Some(*part), _ => None }).flatten());
     let (Some(snap), Some(hit), Some(part)) = (ctx.snapshot(), hit, part) else { return Update::consumed() };
     let Some(view) = snap.brush_settings.as_deref() else { return Update::consumed() };
-    if let FormPart { item: DialogItem::Brush(BrushItem::Curve(pen)), target: FormTarget::Surface } = part {
-        let Some(input) = pen_input(view, pen) else { return Update::consumed() };
+    let DialogItem::Brush(brush_item) = part.item else { return Update::consumed() };
+    if let Some((target, curve)) = curve_of(view, brush_item).filter(|_| part.target == FormTarget::Surface) {
         let point = pos.unwrap_or([rect.x + rect.width * 0.5, rect.y + rect.height * 0.5]);
-        let remove = curve_remove(rect, input.curve.controls.inset, input.curve.controls.epoch, point, None, None, Some(layer_ui::CURVE_PICK_RADIUS_PRECISE));
-        let mut update = Update::intent(AppIntent::from(scope_brush_action(snap, UiAction::CurveEditor { target: input.curve_target.clone(), action: remove }, true)));
+        let remove = curve_remove(rect, curve.controls.inset, curve.controls.epoch, point, None, None, Some(layer_ui::CURVE_PICK_RADIUS_PRECISE));
+        let mut update = Update::intent(AppIntent::from(scope_brush_action(snap, UiAction::CurveEditor { target: target.clone(), action: remove }, true)));
         if let Some(node) = OverlayPart::Form(part).node() {
             update = update.with_focus(node);
         }
         return update;
     }
-    let DialogItem::Brush(brush_item) = part.item else { return Update::consumed() };
     match row_menu(view, brush_item).filter(|_| pos.is_some() || part.target != FormTarget::Reason) {
         Some(model) => Update::intent(MenuSource::Frozen(AppPopupKey::BrushSettings { item: brush_item, preset: view.preset }, std::sync::Arc::new(scope_brush_menu(snap, model)))
             .open(rect, Some((hit.mount, None)))),
@@ -1743,12 +1783,11 @@ pub(crate) fn key(ctx: &mut CapyEventCtx<'_>, key: &ctk::KeyPress) -> Update<App
         ctx.state_mut().brush_settings.search_open = true;
         return Update::consumed().with_focus(search).with_rebuild().with_ime_changed();
     }
-    let surface_curve = view(ctx.snapshot()).and_then(|view| {
-        view.pen.active.iter().find(|input| {
-            focused.is_some()
-                && OverlayPart::Form(part(BrushItem::Curve(input.input), FormTarget::Surface)).node() == focused
-        }).map(|input| (item(BrushItem::Curve(input.input)), input.curve.controls.epoch))
-    });
+    let surface_curve = focused.and_then(|node| find_form_hit(ctx, node)).filter(|(part, _)| part.target == FormTarget::Surface)
+        .and_then(|(part, _)| match part.item {
+            DialogItem::Brush(brush_item) => curve_epoch(ctx.snapshot(), brush_item).map(|(_, epoch)| (part.item, epoch)),
+            _ => None,
+        });
     if let Some((surface_item, epoch)) = surface_curve {
         if curve_key(epoch, key).is_some() {
             let now = ctx.now_ns();
@@ -1822,6 +1861,30 @@ fn mount_pen_popover(frame: &CapyCtx<'_>, out: &mut crate::retained::CapyPaintCt
     let scroll = host.dynamics_scroll.as_ref()?;
     let title = view_text(frame, layer_ui::MessageId::BRUSH_SETTINGS_PEN_DYNAMICS)?;
     let loc = &frame.frame().snapshot?.settings.localization;
+    let more = (!row.pen.is_empty() && !row.setting.details.dynamics.is_empty()).then(|| {
+        let count = |message, count: usize| {
+            let mut args = layer_ui::FluentArgs::new();
+            args.set("count", count);
+            loc.format(message, &args)
+        };
+        let set = row.pen.iter().filter(|part| part.in_use()).count();
+        if host.dynamics_more {
+            (loc.text(layer_ui::MessageId::BRUSH_SETTINGS_FEWER).to_string(), String::new())
+        } else {
+            (count(layer_ui::MessageId::BRUSH_SETTINGS_MORE, row.pen.iter().filter(|part| part.is_setting()).count()),
+                if set > 0 { count(layer_ui::MessageId::BRUSH_SETTINGS_FOLDED_SET, set) } else { String::new() })
+        }
+    });
+    let mut parts_form = Form { blocks: Vec::new() };
+    if let Some((label, set)) = &more {
+        parts_form.blocks.push(FormBlock::More { id: item(BrushItem::PenMore), label, set, open: host.dynamics_more, tooltip: "" });
+    }
+    if more.is_none() || host.dynamics_more {
+        for part in &row.pen { push_pen_part(host, part, &mut parts_form.blocks); }
+    }
+    let indent = layer_ui_kit::components::form::brush_column_indent(theme);
+    let viewport = Rect::from_size(frame.frame().viewport);
+    let parts_height = parts_form.height(out, theme, PenDynamicsPopover::line_width(theme, viewport, true) + indent, FormStyle::BrushColumn);
     let link = match curve_response(state, Some(view)) {
         Some(response) => {
             let mut args = layer_ui::FluentArgs::new();
@@ -1832,33 +1895,34 @@ fn mount_pen_popover(frame: &CapyCtx<'_>, out: &mut crate::retained::CapyPaintCt
     };
     let scope = out.begin_overlay();
     let focus = out.replace_focus_kind(ctk::FocusScopeKind::Popover);
-    let popup = PenDynamicsPopover::paint(out, theme, host.dynamics_anchor.translate(0.0, -host.form.scroll().presented_offset_y()), Rect::from_size(frame.frame().viewport), &title, &row.setting, Some(&link));
+    let popup = PenDynamicsPopover::paint(out, theme, host.dynamics_anchor.translate(0.0, -host.form.scroll().presented_offset_y()), viewport, &title, &row.setting, Some((&link, parts_height)));
     let scroll_part = OverlayPart::DialogBody(OverlayScroll::PenDynamics.key());
     let scroll_hit = parts.register_hit(mount, scroll_part.part_key(), scroll_part);
-    let mut register = |out: &mut crate::retained::CapyPaintCtx<'_>, brush_item, target| {
-        let overlay = OverlayPart::Form(part(brush_item, target));
-        let node = overlay.node();
-        let hit = parts.register_hit(mount, overlay.part_key(), overlay);
-        (hit, node, out.interaction_for_owned(&ComponentKey::BrushSettings, &hit, node))
+    let mut bind = |part: FormPart<DialogItem>, _: &str| {
+        let overlay = OverlayPart::Form(part);
+        let node = overlay.node().expect("form parts have nodes");
+        (parts.register_hit(mount, overlay.part_key(), overlay), node)
     };
-    let (surface, ..) = register(out, BrushItem::PenPopover, FormTarget::Activate);
+    let state_of = |out: &mut crate::retained::CapyPaintCtx<'_>, hit: LocalHit, node| out.interaction_for_owned(&ComponentKey::BrushSettings, &hit, Some(node));
+    let (surface, _) = bind(part(BrushItem::PenPopover, FormTarget::Activate), "");
     popup.outline.input_rects(out.corner_curve(), |rect| { out.hit_unconditional(rect, surface); });
     let area = crate::brush_library::scroll_area(frame, OverlayScroll::PenDynamics, popup.rows, popup.rows_height);
+    let mut thumb = |out: &mut crate::retained::CapyPaintCtx<'_>, part: FormPart<DialogItem>, track, fill| out.slider_thumb(&state.allocator, PropertyTarget::FormSlider(ctk::hash_key(part)), track, false, fill);
     scroll.paint(out, theme, area, scroll_hit, |out, _| {
         popup.paint_labels(out, theme, &row.setting);
         for (index, dynamic) in row.setting.details.dynamics.iter().enumerate() {
             let rect = popup.row(&theme.metrics, index);
             let brush_item = BrushItem::Dynamic(dynamic.setting.id);
             let id = item(brush_item);
-            let (slider_hit, slider_node, slider_state) = register(out, brush_item, FormTarget::Slider);
-            let (readout_hit, readout_node, readout_state) = register(out, brush_item, FormTarget::Readout);
+            let (slider_hit, slider_node) = bind(part(brush_item, FormTarget::Slider), "");
+            let (readout_hit, readout_node) = bind(part(brush_item, FormTarget::Readout), "");
+            let (slider_state, readout_state) = (state_of(out, slider_hit, slider_node), state_of(out, readout_hit, readout_node));
             let value = host.form.slider_value(id, dynamic.setting.value);
             let (fill, readout) = resolve_slider_fill_and_text(&dynamic.setting.numeric, value);
             let editor = host.numeric.editing_field(&brush_item);
             let layout = NumberRowLayout::for_control(out, theme, ToolNumberStyle::Inline, rect, &dynamic.setting.numeric, ("", editor.is_none().then_some(readout.as_str())), slider_state);
             let track = layout.track_rect.unwrap_or(layout.hit_rect);
-            let thumb = PropertyTarget::FormSlider(ctk::hash_key(part(brush_item, FormTarget::Slider)));
-            let thumb_transform = out.slider_thumb(&state.allocator, thumb, track, false, fill);
+            let thumb_transform = thumb(out, part(brush_item, FormTarget::Slider), track, fill);
             NumberRow {
                 layout, label: "", readout: &readout,
                 mode: NumberRowMode::Slider { fill, zero: zero_fill(&dynamic.setting.numeric), thumb_transform },
@@ -1867,8 +1931,8 @@ fn mount_pen_popover(frame: &CapyCtx<'_>, out: &mut crate::retained::CapyPaintCt
                 editor: editor.map(|(field, _)| field), invalid: editor.is_some_and(|(_, bad)| bad),
             }.paint(out, theme);
             MountedNumericControl {
-                slider: slider_node.map(|node| (slider_hit, node, layout.hit_rect, true)),
-                readout: readout_node.map(|node| (readout_hit, node)),
+                slider: Some((slider_hit, slider_node, layout.hit_rect, true)),
+                readout: Some((readout_hit, readout_node)),
                 readout_drags_track: false,
                 parent,
                 author: "",
@@ -1882,11 +1946,23 @@ fn mount_pen_popover(frame: &CapyCtx<'_>, out: &mut crate::retained::CapyPaintCt
                 loc,
             }.mount(out, ComponentKey::BrushSettings, popup.rows, |_, _, _| {});
         }
+        let area = Rect { x: popup.parts.x - indent, width: popup.parts.width + indent, ..popup.parts };
+        parts_form.paint(out, theme, area, FormStyle::BrushColumn, &mut FormBinding {
+            owner: ComponentKey::BrushSettings,
+            parent,
+            clip: popup.rows,
+            bind: &mut bind,
+            thumb: &mut thumb,
+            rows: None,
+            strip: None,
+            loc,
+            missing_images: None,
+            top_fade: false,
+        });
     });
-    let (link_hit, link_node, link_state) = register(out, BrushItem::PenCurveLink, FormTarget::Activate);
-    if let Some(node) = link_node {
-        popup.mount_link(out, theme, &link, (link_hit, node, link_state), (ComponentKey::BrushSettings, parent, popup.outline.rect));
-    }
+    let (link_hit, link_node) = bind(part(BrushItem::PenCurveLink, FormTarget::Activate), "");
+    let link_state = state_of(out, link_hit, link_node);
+    popup.mount_link(out, theme, &link, (link_hit, link_node, link_state), (ComponentKey::BrushSettings, parent, popup.outline.rect));
     let generation = host.dynamics.generation(PEN_POPOVER);
     out.stamp_owner(ComponentKey::BrushSettings);
     out.replace_focus_kind(focus);

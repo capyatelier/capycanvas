@@ -338,12 +338,22 @@ pub struct BrushTypeFooter<'a, I> {
     pub reset: Option<&'a str>,
 }
 
-pub fn brush_type_footer_height(theme: &CapyTheme) -> f32 {
-    let m = &theme.metrics;
-    let label_style = TypeStyle { size: m.form.quiet_label_size, ..m.typography.caption };
-    let text_h = label_style.line_height + m.typography.body.line_height;
-    let min_h = if m.drawer.tile_scale.is_some() { 44.0 } else { 32.0 };
-    (text_h + 8.0).max(min_h)
+impl<I> BrushTypeFooter<'_, I> {
+    fn button(theme: &CapyTheme) -> f32 { theme.metrics.drawer.tile_scale.map_or(32.0, |_| theme.metrics.drawer.header_button_visual.min(36.0)) }
+
+    fn value_size(&self, ctx: &PaintCtx<'_, impl Sized, impl Sized>, theme: &CapyTheme, width: f32, indented: bool) -> ctk::Size {
+        let (m, style) = (&theme.metrics, theme.metrics.typography.body);
+        let used = Self::button(theme) + m.spacing.xs + if indented { m.form.panel_nav_pad[0] } else { 0.0 }
+            + if self.reset.is_some() { m.form.change_button + m.spacing.xs } else { 0.0 };
+        let width = (width - used).max(0.0);
+        ctk::Size::new(width, ctx.measure_text(self.value, style, Some(width)).height.clamp(style.line_height, style.line_height * 2.0))
+    }
+
+    pub fn height(&self, ctx: &PaintCtx<'_, impl Sized, impl Sized>, theme: &CapyTheme, width: f32, indented: bool) -> f32 {
+        let m = &theme.metrics;
+        let min_h = if m.drawer.tile_scale.is_some() { 44.0 } else { 32.0 };
+        (m.typography.caption.line_height + self.value_size(ctx, theme, width, indented).height + 8.0).max(min_h)
+    }
 }
 
 pub fn paint_brush_type_footer<O: Copy + Eq + Hash, I: Copy + Eq + Hash>(
@@ -357,7 +367,7 @@ pub fn paint_brush_type_footer<O: Copy + Eq + Hash, I: Copy + Eq + Hash>(
     let (m, c) = (&theme.metrics, &theme.palette);
     let label_style = TypeStyle { size: m.form.quiet_label_size, ..m.typography.caption };
     let value_style = m.typography.body;
-    let btn_size = m.drawer.tile_scale.map_or(32.0, |_| m.drawer.header_button_visual.min(36.0)).min(rect.height);
+    let btn_size = BrushTypeFooter::<I>::button(theme).min(rect.height);
     let hit_size = if m.drawer.tile_scale.is_some() { btn_size.max(44.0).min(rect.height) } else { btn_size };
     let btn_rect = Rect::new(rect.max_x() - btn_size, rect.y + ((rect.height - btn_size) * 0.5).round(), btn_size, btn_size);
     let btn_hit = Rect::new(
@@ -373,9 +383,9 @@ pub fn paint_brush_type_footer<O: Copy + Eq + Hash, I: Copy + Eq + Hash>(
     }
     let pad_left = if indented { m.form.panel_nav_pad[0] } else { 0.0 };
     let text_x = rect.x + pad_left;
-    let reset_reserve = if footer.reset.is_some() { m.form.change_button + m.spacing.xs } else { 0.0 };
-    let text_w = (btn_rect.x - m.spacing.xs - text_x - reset_reserve).max(0.0);
-    let text_h = label_style.line_height + value_style.line_height;
+    let value = footer.value_size(ctx, theme, rect.width, indented);
+    let text_w = value.width;
+    let text_h = label_style.line_height + value.height;
     let text_top = rect.y + ((rect.height - text_h) * 0.5).round();
     let caption_r = Rect::new(text_x, text_top, (btn_rect.x - m.spacing.xs - text_x).max(0.0), label_style.line_height);
     ctx.declare(caption_r)
@@ -383,11 +393,11 @@ pub fn paint_brush_type_footer<O: Copy + Eq + Hash, I: Copy + Eq + Hash>(
         .text_truncate(TextTruncate::Ellipsis)
         .max_lines(Some(1))
         .finish();
-    let value_r = Rect::new(text_x, caption_r.max_y(), text_w, value_style.line_height);
+    let value_r = Rect::new(text_x, caption_r.max_y(), text_w, value.height);
     ctx.declare(value_r)
         .text(footer.value, value_style, c.text, TextAlign::Start)
         .text_truncate(TextTruncate::Ellipsis)
-        .max_lines(Some(1))
+        .max_lines(Some(2))
         .finish();
     if let Some(reset_tip) = footer.reset {
         let side = m.form.change_button;
@@ -1068,7 +1078,7 @@ impl<I: Copy + Eq + Hash> Form<'_, I> {
                 FormBlock::Row(_) if boxed && self.titles_content(index) => m.f.image_row_top * 2.0 + m.label.line_height,
                 FormBlock::Row(row) => self.row_height(ctx, theme, &m, row, w),
                 FormBlock::Flat(row) => self.row_height(ctx, theme, &m.flat(), row, w),
-                FormBlock::TypeFooter(_) => brush_type_footer_height(theme),
+                FormBlock::TypeFooter(footer) => footer.height(ctx, theme, w, false),
                 FormBlock::Break => 0.0,
                 FormBlock::Setting(setting) => self.row_height(ctx, theme, &m, &setting.row, w - m.trailing(setting)),
                 FormBlock::Number(_) | FormBlock::More { .. } => m.f.brush_slider_slots.row_height(),
@@ -2681,6 +2691,8 @@ fn mount_bound<O: Copy + Eq + Hash, I>(
         });
     }
 }
+
+pub fn brush_column_indent(theme: &CapyTheme) -> f32 { Metrics::new(theme, FormStyle::BrushColumn).indent() }
 
 fn row_target(enabled: bool) -> FormTarget { if enabled { FormTarget::Row } else { FormTarget::Reason } }
 

@@ -1043,6 +1043,8 @@ impl GrainBlendMode {
                 let th = (1.0 - g) * d;
                 if tip >= th { tip } else { tip * (1.0 - d) }
             }
+            Self::LinearBurn => mix(tip, (tip + g - 1.0).max(0.0), d),
+            Self::Divide => mix(tip, (tip / g.max(1.0 / 16384.0)).min(1.0), d),
             _ => tip * mix(1.0, g, d),
         }
     }

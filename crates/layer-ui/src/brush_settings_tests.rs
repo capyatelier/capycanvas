@@ -1309,7 +1309,7 @@ fn brush_type_switches_families_keeps_shared_notifies_dropped_and_persists() {
     assert_eq!(kind.current, BrushType::Stamp);
     assert_eq!(kind.default, BrushType::Stamp);
     assert!(!kind.changed);
-    assert_eq!(kind.options.len(), BrushType::ALL.len());
+    assert_eq!(kind.options.len(), BrushType::ALL.len() + 1);
 
     s.dispatch(UiAction::SetToolSetting { id: "size".into(), value: 84.0 }).unwrap();
     s.dispatch(UiAction::SetToolSetting { id: "scatter_along".into(), value: 2.0 }).unwrap();
@@ -3642,9 +3642,11 @@ fn brush_type_tooltips_match_approved_english_and_exist_in_every_language() {
     s.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::Open }).unwrap();
     let kind = s.state.brush_settings.as_ref().unwrap().brush_type.as_ref().unwrap();
     assert_eq!(kind.description.as_ref(), english.text(kind.current.about()).as_ref());
-    assert_eq!(kind.options.len(), BrushType::ALL.len());
+    assert_eq!(kind.options.len(), BrushType::ALL.len() + 1);
     for option in &kind.options {
-        assert_eq!(option.description.as_ref(), english.text(option.kind.about()).as_ref());
+        let procreate = matches!(option.action, UiAction::BrushSettings { action: BrushSettingsAction::SetStampStyle { procreate: true } });
+        let about = if procreate { MessageId::BRUSH_SETTINGS_TYPE_ABOUT_STAMP_PROCREATE } else { option.kind.about() };
+        assert_eq!(option.description.as_ref(), english.text(about).as_ref());
     }
 }
 
@@ -4439,7 +4441,7 @@ fn every_setting_of_a_kind_of_brush_shows_on_all_of_them_or_has_a_reason_to_be_m
                     "roundness" => ids.contains("thickness"),
                     "thickness" => ids.contains("roundness"),
                     "hardness" => !round[tip as usize],
-                    "anti_aliasing" => !tool_settings::offered(own, *preset as u32, brush),
+                    "anti_aliasing" => !tool_settings::Offers::of(*preset as u32, brush).has(own),
                     "corner_sharpness" => !layer_engine::can_sharpen(brush),
                     "edge_roughness" | "edge_size" => brush.contact.is_none_or(|contact| contact.edge_relative <= 0.0),
                     "grain_depth" | "grain_depth@random" => !tool_settings::reads_texture(brush),
@@ -4530,12 +4532,12 @@ fn a_setting_nobody_needs_shows_only_on_a_brush_that_sets_it() {
             assert_eq!((s.engine.configured_brush(), saved(&s)), (&painted, before), "opening the editor changes nothing");
             assert_eq!((&painted.grain, grain.as_ref().unwrap().scale_with_size), (&grain, f32::from(u8::from(works))));
             assert_eq!(view.row("grain_grows").map(|row| (row.setting.value, row.enabled)), works.then_some((1.0, true)));
-            assert_eq!(s.paint_setting_applies("grain_grows"), works);
+            assert_eq!(s.paint_setting_applies("grain_grows", &s.offers()), works);
             if !works { continue; }
             s.dispatch(UiAction::SetToolSetting { id: "grain_grows".into(), value: 0.0 }).unwrap();
             assert!(shows(&s, "grain_grows"), "the row stays while the page is open");
             let view = open_page(&mut s, S::Texture);
-            assert!(!shows(&s, "grain_grows") && !s.paint_setting_applies("grain_grows"));
+            assert!(!shows(&s, "grain_grows") && !s.paint_setting_applies("grain_grows", &s.offers()));
             assert_eq!((view.changes, view.group(S::Texture).unwrap().changed), (1, true), "the change still counts");
             assert_eq!(s.engine.configured_brush().grain.as_ref().unwrap().scale_with_size, 0.0);
             assert_eq!(saved(&s)["overrides"][id.to_string()]["grain_grows"], 0.0);
@@ -4549,7 +4551,7 @@ fn a_setting_nobody_needs_shows_only_on_a_brush_that_sets_it() {
     s.dispatch(UiAction::SetToolSetting { id: "grain_placement".into(), value: f32::from(layer_core::GrainPlacement::Moving as u8) }).unwrap();
     open_page(&mut s, S::Texture);
     for id in ["grain_grows", "grain_keep_size"] {
-        assert!(!shows(&s, id) && !s.paint_setting_applies(id), "{id}");
+        assert!(!shows(&s, id) && !s.paint_setting_applies(id, &s.offers()), "{id}");
     }
     for query in ["Grows with brush size", "Keep texture size"] {
         s.dispatch(UiAction::BrushSettings { action: A::Search { query: query.into() } }).unwrap();
@@ -5941,6 +5943,110 @@ fn pickup_is_on_the_mixing_page_of_every_mixing_stamp_and_changes_no_built_in_br
             assert_eq!((row.enabled, row.in_tool_panel), (brush.mixes_stamp_paint(), Some(false)), "{preset:?}");
         }
     }
+}
+
+#[test]
+fn the_engine_list_turns_the_procreate_style_on_and_off_and_a_mix_stays_a_stamp() {
+    use crate::BrushSettingsAction as A;
+    let mut s = open_brush_settings(DefaultBrushPreset::Paintbrush);
+    let engine = |s: &UiSession<Recorder>| s.state.brush_settings.as_ref().unwrap().brush_type.clone().unwrap();
+    let selected = |s: &UiSession<Recorder>| engine(s).options.iter().filter(|option| option.selected).map(|option| option.label.to_string()).collect::<Vec<_>>();
+    let pick = |s: &mut UiSession<Recorder>, label: &str| {
+        let action = engine(s).options.iter().find(|option| &*option.label == label).unwrap().action.clone();
+        s.dispatch(action).unwrap();
+    };
+    let plain = s.engine.configured_brush().clone();
+    assert_eq!(selected(&s), ["Stamp"]);
+
+    pick(&mut s, "Stamp, Procreate style");
+    assert_eq!((selected(&s), engine(&s).changed), (vec!["Stamp, Procreate style".into()], true));
+    assert!(layer_core::recipe::is_procreate(s.engine.configured_brush()));
+    let offers = |s: &UiSession<Recorder>, id: &str| s.state.brush_settings.as_ref().unwrap().row(id).is_some();
+    assert!(offers(&s, "pen_taper_start") && offers(&s, "bleed_by_pressure"));
+
+    let styled = s.engine.configured_brush().clone();
+    let rows: Vec<_> = s.state.brush_settings.as_ref().unwrap().sections.iter().filter(|group| group.section != crate::BrushSettingsSection::SecondTip)
+        .flat_map(|group| &group.rows).flat_map(|row| std::iter::once(row).chain(row.pen_rows())).map(|row| (row.setting.id, row.setting.value, row.setting.numeric.clone())).collect();
+    for (id, start, numeric) in rows {
+        let value = if start == numeric.max as f32 { numeric.min } else { numeric.max } as f32;
+        s.dispatch(UiAction::SetToolSetting { id: id.into(), value }).unwrap();
+        assert_eq!(s.state.brush_settings.as_ref().unwrap().row(id).unwrap().setting.value, value, "{id}");
+        s.dispatch(UiAction::BrushSettings { action: A::ResetSetting { id: id.into() } }).unwrap();
+        assert_eq!(*s.engine.configured_brush(), styled, "{id}");
+    }
+
+    s.dispatch(UiAction::SetToolSetting { id: "wet_edge".into(), value: 0.2 }).unwrap();
+    s.dispatch(UiAction::SetToolSetting { id: "curve_evaluator".into(), value: 0.0 }).unwrap();
+    assert_eq!(selected(&s), ["Stamp"]);
+    assert_eq!(tool_settings::value(s.engine.configured_brush(), "input_filter"), Some(1.0));
+
+    pick(&mut s, "Stamp, Procreate style");
+    s.dispatch(UiAction::BrushSettings { action: A::ResetSetting { id: "brush_type".into() } }).unwrap();
+    assert_eq!((selected(&s), engine(&s).changed), (vec!["Stamp".into()], false));
+    assert_eq!(tool_settings::value(s.engine.configured_brush(), "wet_edge_strength"), Some(0.2));
+    s.dispatch(UiAction::BrushSettings { action: A::ResetSetting { id: "wet_edge".into() } }).unwrap();
+    assert_eq!(*s.engine.configured_brush(), plain);
+
+    for label in ["Stamp, Procreate style", "Ink", "Stamp"] { pick(&mut s, label); }
+    assert_eq!((selected(&s), engine(&s).changed), (vec!["Stamp".into()], false));
+    assert_eq!(*s.engine.configured_brush(), plain);
+}
+
+#[test]
+fn undo_and_the_reset_arrow_bring_a_brush_back_from_the_procreate_style() {
+    use crate::BrushSettingsAction as A;
+    let mut s = open_brush_settings(DefaultBrushPreset::Paintbrush);
+    for preset in DefaultBrushPreset::ALL {
+        s.dispatch(UiAction::SelectBrush { id: preset as u32 }).unwrap();
+        let own = s.engine.configured_brush().clone();
+        if BrushType::of(&own).is_none() || layer_core::recipe::is_procreate(&own) { continue; }
+        for back in [A::Undo, A::ResetSetting { id: "brush_type".into() }] {
+            s.dispatch(UiAction::BrushSettings { action: A::SetStampStyle { procreate: true } }).unwrap();
+            assert!(layer_core::recipe::is_procreate(s.engine.configured_brush()), "{preset:?}");
+            s.dispatch(UiAction::BrushSettings { action: back.clone() }).unwrap();
+            assert_eq!(*s.engine.configured_brush(), own, "{preset:?} {back:?}");
+        }
+    }
+}
+
+#[test]
+fn the_notice_of_a_new_style_names_the_pen_responses_that_go() {
+    let mut s = open_brush_settings(DefaultBrushPreset::Sketcher);
+    s.dispatch(UiAction::BrushSettings { action: crate::BrushSettingsAction::SetStampStyle { procreate: true } }).unwrap();
+    assert_eq!(s.state.notice.as_ref().unwrap().text, "Switched to Stamp, Procreate style. Dropped: Taper, Brush size: Tilt.");
+}
+
+#[test]
+fn a_setting_resets_with_everything_its_pen_pop_up_holds() {
+    use crate::{BrushCurveKey, BrushPenPart, BrushSettingsAction as A, CurveEditorAction, CurveEditorTarget};
+    let mut s = open_brush_settings(DefaultBrushPreset::Paintbrush);
+    s.dispatch(UiAction::BrushSettings { action: A::SetStampStyle { procreate: true } }).unwrap();
+    let set = |s: &mut UiSession<Recorder>, id: &str, value: f32| s.dispatch(UiAction::SetToolSetting { id: id.into(), value }).map(|_| ()).unwrap();
+    let start = s.engine.configured_brush().clone();
+    for (id, value) in [("size_by_tilt", 0.5), ("size_pressure_lag", 0.3), ("tilt_start", 0.4)] { set(&mut s, id, value); }
+    let tilt_start = |s: &UiSession<Recorder>| s.state.brush_settings.as_ref().unwrap().row("size").unwrap().pen.iter().find_map(|part| match part {
+        BrushPenPart::Number { row, use_shared } if row.setting.id == "size_tilt_start" => Some((row.setting.value, use_shared.is_some())),
+        _ => None,
+    });
+    assert_eq!(tilt_start(&s), Some((0.4, false)));
+    set(&mut s, "size_tilt_start", 0.25);
+    assert_eq!(tilt_start(&s), Some((0.25, true)));
+    let action = s.state.brush_settings.as_ref().unwrap().use_shared("size_tilt_start").unwrap().1;
+    s.dispatch(action).unwrap();
+    assert_eq!(tilt_start(&s), Some((0.4, false)));
+
+    let key = BrushCurveKey::from_response_channel(layer_core::ResponseChannel::PressureSize);
+    let epoch = s.state.brush_settings.as_ref().unwrap().curve(key).unwrap().1.controls.epoch;
+    for phase in [ContactPhase::Down, ContactPhase::Up] {
+        let action = CurveEditorAction::Contact { epoch, phase, point: [50.0, 10.0], extent: [100.0, 100.0], pick_radius: None };
+        s.dispatch(UiAction::CurveEditor { target: CurveEditorTarget::BrushInput { key }, action }).unwrap();
+    }
+    let row = s.state.brush_settings.as_ref().unwrap().row("size").unwrap().clone();
+    assert!(row.changed && row.pen.iter().any(|part| matches!(part, BrushPenPart::Curve { curve, .. } if curve.modified)));
+    set(&mut s, "tilt_start", tool_settings::value(&start, "tilt_start").unwrap());
+    s.dispatch(UiAction::BrushSettings { action: A::ResetSetting { id: "size".into() } }).unwrap();
+    assert!(!s.state.brush_settings.as_ref().unwrap().row("size").unwrap().changed);
+    assert_eq!(*s.engine.configured_brush(), start);
 }
 
 #[test]

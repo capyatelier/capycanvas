@@ -153,7 +153,8 @@ fn detaches_live_edit(action: &UiAction, live_enabled: bool) -> bool {
                 | BrushSettingsAction::ToggleTipImage { .. }
                 | BrushSettingsAction::SetTipOrder { .. }
                 | BrushSettingsAction::SelectTextureImage { .. }
-                | BrushSettingsAction::SetType { .. },
+                | BrushSettingsAction::SetType { .. }
+                | BrushSettingsAction::SetStampStyle { .. },
         } => !live_enabled,
         action if configures_brush(action) => !live_enabled,
         _ => false,

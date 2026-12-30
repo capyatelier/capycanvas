@@ -120,6 +120,8 @@ fn engine_of(b: &BrushSnapshot) -> Engine {
 
 pub fn draws_a_line(b: &BrushSnapshot) -> bool { engine_of(b).draws_a_line() }
 
+pub fn is_procreate(b: &BrushSnapshot) -> bool { engine_of(b) == Engine::Procreate }
+
 #[derive(Clone, Copy)]
 struct Fade {
     steps: u32,
@@ -151,7 +153,7 @@ fn settle_imported(b: &mut BrushSnapshot) {
     b.grain = b.grain.take().filter(|grain| grain.texture.is_some() || grain.depth != 0.0);
 }
 
-fn value_of(b: &mut BrushSnapshot, setting: &Setting, beyond: &mut Vec<(&'static str, String)>) -> Option<Value> {
+pub(super) fn value_of(b: &mut BrushSnapshot, setting: &Setting, beyond: &mut Vec<(&'static str, String)>) -> Option<Value> {
     let read = match setting.field {
         Field::Slot => return None,
         Field::Number(place) => Value::Number(shortest(*place(b))),
@@ -233,7 +235,7 @@ fn tip(
         let color = (on_main && engine == Engine::Stamp)
             .then(|| tip_colors.get(i).copied().flatten())
             .flatten();
-        let own = b.tip_images.get(i);
+        let own = b.tip_images.get(i).filter(|_| engine != Engine::Procreate);
         TipImage {
             id,
             image: picture(asset),

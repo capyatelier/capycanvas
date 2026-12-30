@@ -69,7 +69,11 @@ discrete edits through `SetToolSetting` and `ResetToolSetting`.
   sits on the right. Hovering (or touch-holding when unchanged) the Engine label
   shows a titled tooltip describing the current engine (`BrushType::about`), and
   its menu shows each engine's titled tooltip beside the menu on hover or
-  touch-hold without choosing it.
+  touch-hold without choosing it. **Stamp, Procreate style** is a stamp that
+  sets five stored keys together (`BrushSettingsAction::SetStampStyle`); a brush
+  that sets only some of them shows as Stamp and keeps them. Choosing it leaves
+  the brush its saved file would hold (`brush_recipes::in_style`), and the notice
+  of an engine change names what goes.
 - **Placement, dismissal and painting.** In an anchored drawer, the Library page
   uses `DrawerDismissal::OutsideContact` (the first canvas touch dismisses the
   drawer without painting) and the Settings page uses `DrawerDismissal::Explicit`
@@ -173,7 +177,12 @@ discrete edits through `SetToolSetting` and `ResetToolSetting`.
   (`spread_angle_follow`).
 - **Rows that come and go.** Fade length shows once a setting follows Fade. Grows
   with brush size and Keep texture size when tilted show only on a brush that
-  sets them (`tool_settings::offered`); the saved value works either way.
+  sets them (`tool_settings::Offers`); the saved value works either way. The
+  settings only Procreate has (`tool_settings/words.rs`) show on Procreate style
+  brushes and on a brush that sets them, and those brushes leave out the
+  settings that do nothing for them. Each is a word of the
+  [recipe](../reference/brush-recipe.md): its range, default and stored key come
+  from the recipe table.
 - **Variations.** Strength variation, Opacity variation and Texture strength
   variation edit the Random pen mapping of their setting (`flow@random`,
   `opacity@random`, `grain_depth@random`) in place, so other mappings, their
@@ -293,7 +302,16 @@ discrete edits through `SetToolSetting` and `ResetToolSetting`.
   an amount for Pressure, Tilt, Speed and Random. Each amount is stored like
   any other setting, as `<setting>@<input>`, so changes are marked, reset with
   their setting and saved with the brush. Loading drops setting names this
-  build doesn't know, one at a time, instead of the whole tool memory.
+  build doesn't know, one at a time, instead of the whole tool memory. In the
+  editor, what else a setting does with an input stands below its amounts under
+  More settings, one group per input (`BrushSettingRow::pen`, from `PenWords`): its
+  own curve, a delay, where tilt starts, a switch. The setting's reset covers
+  them. A tilt start without a value of its own shows the one on the Dynamics
+  page, and its × returns to that one (`BrushSettingsView::use_shared`).
+- **Every word has a control.** `every_word_of_a_brush_file_can_be_set_in_the_editor`
+  rebuilds a brush from a plain one for each engine and word of the recipe table,
+  using only the editor's settings. A word without a control fails unless the
+  table says why (`no_control`), and so does a reason that no longer holds.
 - **Own brushes.** The header's ⋮ menu holds Duplicate and Save Changes as New
   Brush; Rename Brush…, Update Default (once changed) and Delete for own
   brushes; then Reset All Changes.
@@ -370,6 +388,9 @@ In `layer-ui`,
 `settings_that_cannot_work_wait_under_a_fold_with_their_reason`,
 `a_setting_nobody_needs_shows_only_on_a_brush_that_sets_it`,
 `every_setting_on_main_or_in_the_tool_panel_lives_on_one_other_page`,
+`the_engine_list_turns_the_procreate_style_on_and_off_and_a_mix_stays_a_stamp`,
+`undo_and_the_reset_arrow_bring_a_brush_back_from_the_procreate_style`,
+`a_setting_resets_with_everything_its_pen_pop_up_holds`,
 `the_tool_set_brush_menu_offers_what_each_brush_allows_and_acts_on_that_brush`,
 `duplicating_names_the_copy_in_place_beside_its_original_and_undo_removes_it`,
 `renaming_in_place_belongs_to_own_brushes_and_ends_with_the_brush`,

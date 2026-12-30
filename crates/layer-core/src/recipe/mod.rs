@@ -17,7 +17,7 @@ mod write;
 pub use change::RecipeChange;
 pub(crate) use compile::part_seed;
 pub use compile::{Compiled, compile};
-pub use convert::{Converted, RuleShape, draw_curves, draws_a_line, from_snapshot, pressure_curves, rule_shapes, smooth_curves};
+pub use convert::{Converted, RuleShape, draw_curves, draws_a_line, from_snapshot, is_procreate, pressure_curves, rule_shapes, smooth_curves};
 pub use forgive::read_saved;
 pub use needs::asleep;
 pub use pair::beside;

@@ -360,7 +360,6 @@ impl<'a> PenDynamicsButton<'a> {
 
     pub fn place_editor<T, O>(ctx: &PaintCtx<'_, T, O>, theme: &CapyTheme, caption: &mut Rect, label: &str,
         details: &'a layer_ui::ToolSettingDetails) -> Option<Self> {
-        if details.dynamics.is_empty() { return None; }
         let [height, pad_x, icon_size] = theme.metrics.form.editor_pen_button;
         Self::place_inputs_with_icon(ctx, theme, caption, label, &details.inputs, 3, (pad_x, 1.0, height, icon_size))
     }
@@ -508,22 +507,27 @@ pub struct PenDynamicsPopover {
     pub outline: ctk_scene::PopupOutline,
     pub rows: Rect,
     pub rows_height: f32,
+    pub parts: Rect,
     footer: Rect,
     first: Rect,
     label_width: f32,
     pitch: f32,
 }
 impl PenDynamicsPopover {
+    pub fn line_width(theme: &CapyTheme, viewport: Rect, editor: bool) -> f32 {
+        (if editor { 346.0_f32 } else { 280.0 + 24.0 }).min((viewport.width - 2.0 * (theme.metrics.spacing.panel_inset + 12.0)).max(220.0)) - 24.0
+    }
     pub fn paint<T, O>(ctx: &mut PaintCtx<'_, T, O>, theme: &CapyTheme, opener: Rect, viewport: Rect,
-        title: &str, setting: &layer_ui::ToolSetting, link: Option<&str>) -> Self {
+        title: &str, setting: &layer_ui::ToolSetting, editor: Option<(&str, f32)>) -> Self {
         let m = &theme.metrics;
+        let (link, parts_height) = (editor.map(|(link, _)| link), editor.map_or(0., |(_, height)| height));
         let two_lines = if setting.details.dynamics.iter().any(|d| !d.range.is_empty()) { m.typography.body.line_height + m.typography.caption.line_height } else { 0. };
         let pitch = (m.control_height + m.spacing.sm).max(two_lines + m.spacing.md);
-        let lead = ((two_lines - m.control_height) * 0.5).max(0.);
+        let lead = if setting.details.dynamics.is_empty() { m.spacing.md } else { ((two_lines - m.control_height) * 0.5).max(0.) };
         let header = m.typography.header.line_height + m.spacing.sm + m.typography.caption.line_height + m.spacing.md + lead;
         let footer_height = if link.is_some() { pitch } else { 0. };
-        let height = 10. + header + setting.details.dynamics.len() as f32 * pitch - m.spacing.sm + footer_height + 12.;
-        let width = (if link.is_some() { 346.0_f32 } else { 280.0 + 24.0 }).min((viewport.width - 2.0 * (m.spacing.panel_inset + 12.0)).max(220.0));
+        let height = 10. + header + setting.details.dynamics.len() as f32 * pitch + parts_height - m.spacing.sm + footer_height + 12.;
+        let width = Self::line_width(theme, viewport, link.is_some()) + 24.;
         let surface = PanelPopover::paint(ctx, theme, opener, viewport, width, height);
         let content = surface.content;
         let line = |y, height| Rect::new(content.x + 12., y, (content.width - 24.).max(0.), height);
@@ -537,11 +541,12 @@ impl PenDynamicsPopover {
         let label_width = dynamics.iter().flat_map(|d| [(&d.name, m.typography.body), (&d.range, m.typography.caption)])
             .map(|(text, style)| ctx.measure_text(text, style, None).width.ceil()).fold(0., f32::max).min(max_label).min(first.width);
         let bottom = content.max_y() - 12. - if link.is_some() { m.control_height } else { 0. };
-        let rows_height = lead + dynamics.len() as f32 * pitch - if link.is_some() { 0. } else { m.spacing.sm };
+        let rows_height = lead + dynamics.len() as f32 * pitch + parts_height - if link.is_some() { 0. } else { m.spacing.sm };
         let rows = Rect::new(content.x, first.y - lead, content.width, (bottom - first.y + lead).clamp(0., rows_height));
         let footer_width = link.map_or(0., |link| ctx.measure_text(link, m.typography.body, None).width.ceil() + m.spacing.sm * 3. + m.icon.chevron);
         let footer = Rect { y: rows.max_y(), width: footer_width, ..first.translate(-m.spacing.sm, 0.) };
-        Self { outline: surface.outline, rows, rows_height, footer, first, label_width, pitch }
+        let parts = Rect { height: parts_height, ..first.translate(0., dynamics.len() as f32 * pitch) };
+        Self { outline: surface.outline, rows, rows_height, parts, footer, first, label_width, pitch }
     }
     pub fn paint_labels<T, O>(&self, ctx: &mut PaintCtx<'_, T, O>, theme: &CapyTheme, setting: &layer_ui::ToolSetting) {
         let m = &theme.metrics;

@@ -9,7 +9,7 @@ use ctk::{AlertContent, AlertSpacing, DialogAlign, DialogCatalog, DialogFooter, 
 use crate::components::field::FieldMount;
 use crate::components::form::{
     BrushTypeFooter, Form, FormBinding, FormPart, FormStyle, FormTarget, StripScroll,
-    brush_type_footer_height, paint_brush_type_footer,
+    paint_brush_type_footer,
 };
 use crate::components::phone_sheet::{
     EdgeSheetSample, alert_inner_width, mount_edge_sheet_filter_footer_controls, paint_edge_sheet,
@@ -1208,7 +1208,7 @@ fn paint_page_body<O: Copy + Eq + std::hash::Hash, A, I: Copy + Eq + Hash, K: Cl
     if let (Some(side), Some(pane)) = (page.side, pane) {
         let [pad_x, pad_y] = if brush_panel { theme.metrics.form.panel_rail_pad } else { [0.0; 2] };
         let side_w = (pane.width - 2.0 * pad_x).max(0.0);
-        let footer_h = page.rail_footer.map_or(0.0, |_| brush_type_footer_height(theme));
+        let footer_h = page.rail_footer.map_or(0.0, |footer| footer.height(ctx, theme, side_w, true));
         let rail_vp = if footer_h > 0.0 {
             Rect::new(pane.x, pane.y, pane.width, (pane.height - footer_h - pad_y).max(0.0))
         } else {

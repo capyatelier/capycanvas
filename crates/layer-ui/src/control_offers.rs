@@ -924,10 +924,17 @@ impl<R: layer_render::CanvasRenderer> UiSession<R> {
             builder.push_brush_menu(target, &kind.menu);
         }
         for group in view.shown.iter().chain(&view.sections) {
-            for row in &group.rows {
+            for row in group.rows.iter().flat_map(|row| std::iter::once(row).chain(row.pen_rows())) {
                 builder.push_brush_setting(target, row.setting.id);
                 if row.in_tool_panel.is_some() { builder.push_action(target, brush(BrushSettingsAction::ShowInToolPanel { setting: row.setting.id.into() })); }
                 builder.push_brush_menu(target, &row.menu);
+                for part in &row.pen {
+                    match part {
+                        BrushPenPart::Choice { choice } => builder.push_brush_choice(target, choice),
+                        BrushPenPart::Curve { target: curve, .. } => builder.push_action(target, UiAction::CurveEditor { target: curve.clone(), action: CurveEditorAction::Reset }),
+                        BrushPenPart::Heading { .. } | BrushPenPart::Number { .. } => {}
+                    }
+                }
                 for d in &row.setting.details.dynamics {
                     builder.push_brush_setting(target, d.setting.id);
                     if d.setting.value != 0.0 { builder.push_action(target, brush(BrushSettingsAction::EditPenCurve { setting: d.setting.id.into() })); }

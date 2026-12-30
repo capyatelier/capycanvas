@@ -63,7 +63,7 @@ enum NoticeCopy {
     Object { layer: OccurrenceHandle, name: std::sync::Arc<str> }, Flatten { hidden: usize, names: Vec<std::sync::Arc<str>> },
     Vector { layer: OccurrenceHandle, name: std::sync::Arc<str>, reason: VectorRefusal },
     Rasterizing { label: MessageId, names: Vec<std::sync::Arc<str>> },
-    BrushTypeDropped { brush_type: crate::BrushType, dropped: Vec<std::sync::Arc<str>> },
+    BrushTypeDropped { label: MessageId, dropped: Vec<std::sync::Arc<str>> },
     PsdImportedClean { name: String },
     PsdFirstSaved { location: String },
     BarHidden { bar: HiddenBar, path: BarRestorePath },
@@ -116,9 +116,9 @@ impl NoticeCopy {
                 args.set("count", names.len());
                 return localization.format(MessageId::OBJECTS_MERGE_TURNS_PATHS_INTO_PIXELS, &args);
             }
-            Self::BrushTypeDropped { brush_type, dropped } => {
+            Self::BrushTypeDropped { label, dropped } => {
                 let mut args = FluentArgs::new();
-                args.set("type", localization.text(brush_type.label()).to_string());
+                args.set("type", localization.text(*label).to_string());
                 args.set("dropped", dropped.iter().map(|s| s.as_ref()).collect::<Vec<_>>().join(", "));
                 return localization.format(MessageId::BRUSH_SETTINGS_TYPE_DROPPED, &args);
             }
@@ -606,8 +606,8 @@ impl<R: CanvasRenderer> UiSession<R> {
         }
     }
 
-    pub(super) fn notify_brush_type_dropped(&mut self, brush_type: crate::BrushType, dropped: Vec<std::sync::Arc<str>>) {
-        let copy = NoticeCopy::BrushTypeDropped { brush_type, dropped };
+    pub(super) fn notify_brush_type_dropped(&mut self, label: MessageId, dropped: Vec<std::sync::Arc<str>>) {
+        let copy = NoticeCopy::BrushTypeDropped { label, dropped };
         self.raise_notice(copy.text(self.localization(), &self.tools), Vec::new());
         self.notices.copy = Some(copy);
     }

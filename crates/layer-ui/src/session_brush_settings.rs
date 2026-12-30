@@ -2,6 +2,7 @@ use std::sync::Arc;
 
 use super::*;
 use crate::brush_settings::{self, BrushSettingsAction, BrushSettingsInput, BrushSettingsSession};
+use crate::tool_settings::words;
 use crate::paper_library::BrushAssetKind;
 
 fn floating_brush_settings_scale(narrow: bool, phone: bool, scale: DrawerScale) -> Option<f32> {
@@ -371,7 +372,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                 self.on_live_brush_curve_edited(key, next_points, false, 0);
             }
             BrushSettingsAction::SetPenAmount { setting, input, amount } => {
-                let id = tool_settings::response(&setting, input)
+                let id = tool_settings::response(self.engine.configured_brush(), &setting, input)
                     .ok_or("This setting does not support that pen input")?;
                 let base = tool_settings::base_setting(id);
                 if !self.tool_setting_offered(base) || !tool_settings::supports_dynamic(self.engine.configured_brush(), base) {
@@ -384,19 +385,18 @@ impl<R: CanvasRenderer> UiSession<R> {
                 self.edit_brush([(id, amount)])?;
             }
             BrushSettingsAction::EditPenCurve { setting } => {
-                let entry = tool_settings::dynamic(&setting).ok_or("This setting does not support that pen input")?;
-                let input = crate::PenInput::of(entry.sensor);
+                let (input, key) = words::curve_by(&setting).ok_or("This setting does not support that pen input")?;
                 self.cancel_active_live_curve();
                 let session = self.brush_settings.as_mut().ok_or("Brush Settings is closed")?;
                 (session.section, session.settled) = (BrushSettingsSection::Pen, None);
                 session.query.clear();
                 session.open_inputs.insert(input);
                 session.expanded_inputs = [input].into();
-                session.curve_choice.insert(input, crate::BrushCurveKey::Setting(entry.id));
+                session.curve_choice.insert(input, key);
                 session.curve_epoch = session.curve_epoch.wrapping_add(1);
             }
             BrushSettingsAction::AddPenBinding { setting, input } => {
-                let id = tool_settings::response(&setting, input)
+                let id = tool_settings::response(self.engine.configured_brush(), &setting, input)
                     .ok_or("This setting does not support that pen input")?;
                 let base = tool_settings::base_setting(id);
                 if !self.tool_setting_offered(base) || !tool_settings::supports_dynamic(self.engine.configured_brush(), base) {
@@ -419,7 +419,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                 }
             }
             BrushSettingsAction::RemovePenBinding { setting, input } => {
-                let id = tool_settings::response(&setting, input)
+                let id = tool_settings::response(self.engine.configured_brush(), &setting, input)
                     .ok_or("This setting does not support that pen input")?;
                 let base = tool_settings::base_setting(id);
                 if !self.tool_setting_offered(base) || !tool_settings::supports_dynamic(self.engine.configured_brush(), base) {
@@ -598,28 +598,8 @@ impl<R: CanvasRenderer> UiSession<R> {
                 self.papers.record_texture_import(id, preset, target);
                 return Ok(self.changed(crate::regions::BRUSH | crate::regions::HOST, false));
             }
-            BrushSettingsAction::SetType { brush_type } => {
-                self.check_session_gate()?;
-                let preset = self.state.brush.preset;
-                let base = self.state.brush.base;
-                let before = self.engine.configured_brush().clone();
-                if brush_settings::BrushType::of(&before) != Some(brush_type) {
-                    self.try_mutate_session(|m| m.tools.set_brush_type(preset, brush_type))?;
-                    self.brush_history.break_coalescing();
-                    self.observe_brush_values(preset);
-                    let after = self.tools.brush_in_for(preset, self.engine.document().composition().color.space, self.is_erasing() && self.tools.can_erase(preset))?;
-                    self.finish_brush_definition_edit(preset)?;
-                    let dropped = brush_settings::dropped_settings_for_type(
-                        base,
-                        &before,
-                        &after,
-                        &self.state.localization,
-                    );
-                    if !dropped.is_empty() {
-                        self.notify_brush_type_dropped(brush_type, dropped);
-                    }
-                }
-            }
+            BrushSettingsAction::SetStampStyle { procreate } => self.change_brush_type(BrushType::Stamp, Some(procreate))?,
+            BrushSettingsAction::SetType { brush_type } => self.change_brush_type(brush_type, None)?,
         }
         if touches_panel && let Some(session) = self.brush_settings.as_mut() {
             session.focused = true;
@@ -627,6 +607,25 @@ impl<R: CanvasRenderer> UiSession<R> {
         }
         if refresh { self.refresh_brush_settings(); }
         Ok(self.changed(crate::regions::BRUSH | extra_regions, self.edit_last_stroke.enabled))
+    }
+
+    fn change_brush_type(&mut self, brush_type: BrushType, procreate: Option<bool>) -> GateResult<()> {
+        self.check_session_gate()?;
+        let preset = self.state.brush.preset;
+        let before = self.engine.configured_brush().clone();
+        if BrushType::of(&before) == Some(brush_type) && procreate.is_none_or(|style| style == words::is_procreate_style(&before)) { return Ok(()); }
+        self.try_mutate_session(|m| {
+            m.tools.set_brush_type(preset, brush_type)?;
+            procreate.map_or(Ok(()), |_| m.tools.set_style(preset, procreate))
+        })?;
+        self.brush_history.break_coalescing();
+        self.observe_brush_values(preset);
+        let after = self.tools.brush_in_for(preset, self.engine.document().composition().color.space, self.is_erasing() && self.tools.can_erase(preset))?;
+        self.finish_brush_definition_edit(preset)?;
+        let dropped = brush_settings::dropped_settings_for_type(self.state.brush.base, &before, &after, &self.state.localization);
+        let label = if procreate == Some(true) { MessageId::BRUSH_SETTINGS_TYPE_STAMP_PROCREATE } else { brush_type.label() };
+        if !dropped.is_empty() { self.notify_brush_type_dropped(label, dropped); }
+        Ok(())
     }
 
     fn finish_brush_definition_edit(&mut self, preset: u32) -> GateResult<()> {
@@ -1554,7 +1553,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             || self.layer_interaction.tool == LayerCanvasTool::Paint
                 && (tool_settings::choice(id).is_some_and(|choice| {
                     choice.applies(self.engine.configured_brush())
-                        && (!tool_settings::needs_pixels(id) || self.keeps_offering(id, self.engine.configured_brush()))
+                        && (!tool_settings::needs_pixels(id) || self.keeps_offering(id, &self.offers()))
                         && (!tool_settings::is_color_setting(choice.id)
                             || (!self.is_erasing()
                                 && tool_settings::paints_color_for(self.state.brush.base, self.engine.configured_brush())))
@@ -1699,7 +1698,8 @@ impl<R: CanvasRenderer> UiSession<R> {
         let raw_base = tool_settings::base_setting(id);
         let base = tool_settings::stored(raw_base, brush);
         if !self.tool_setting_offered(base) && self.bound_setting(base).is_none() { return Err("This setting is not used by the selected tool".into()); }
-        let responses: Vec<_> = tool_settings::dynamics_of(base).map(|entry| entry.id).filter(|&entry| raw_base == id || entry == id).collect();
+        let responses: Vec<_> = tool_settings::dynamics_of(base).map(|entry| entry.id).chain(words::parts_of(base).flat_map(words::PenWords::parts))
+            .filter(|&entry| raw_base == id || entry == id).collect();
         if raw_base != id && responses.is_empty() { return Err("This setting is not used by the selected tool".into()); }
         let own = match tool_settings::angle_follow(base) {
             _ if raw_base != id => &[][..],
@@ -1710,11 +1710,13 @@ impl<R: CanvasRenderer> UiSession<R> {
             .filter_map(|&id| Some((id, tool_settings::value(&defaults, id)?)))
             .filter(|&(id, default)| tool_settings::value(brush, id).is_some_and(|current| current != default))
             .map(|(id, default)| (id.to_owned(), default)).collect();
-        Ok((edits, responses.into_iter().map(crate::BrushCurveKey::Setting).collect()))
+        let curves = tool_settings::dynamics_of(base).filter(|entry| raw_base == id || entry.id == id).map(|entry| crate::BrushCurveKey::Setting(entry.id))
+            .chain(words::parts_of(base).filter(|_| raw_base == id).filter_map(|words| words.curve).map(crate::BrushCurveKey::from_response_channel).filter(|key| key.is_channel()));
+        Ok((edits, curves.collect()))
     }
 
     pub(super) fn main_option(&self, choice: &tool_settings::ChoiceSetting, brush: &layer_core::BrushSnapshot) -> ToolOption {
-        if choice.toggle { return self.switch_option(choice, brush); }
+        if choice.toggle { return choice.switch(brush, &self.state.localization); }
         if choice.id != tool_settings::ANTI_ALIASING { return self.menu_option(choice, brush, false); }
         let localization = &self.state.localization;
         let soft = tool_settings::takes_soft_edges(brush);
@@ -1750,15 +1752,6 @@ impl<R: CanvasRenderer> UiSession<R> {
             id: choice.id, label: tool_settings::short_name(choice.id, choice.label, localization), segmented,
             labeled: true, columns: None, beside: None, before: None, heading: None, reset: None, items,
         }
-    }
-
-    fn switch_option(&self, choice: &tool_settings::ChoiceSetting, brush: &layer_core::BrushSnapshot) -> ToolOption {
-        let on = choice.value(brush) == 1;
-        ToolOption::Checklist { id: choice.id, label: Arc::from(""), before: None, items: vec![crate::ToolSetItem {
-            enabled: true, disabled_reason: None, tooltip: None, label: self.state.localization.text(choice.label), icon: "",
-            action: UiAction::SetToolSetting { id: choice.id.into(), value: f32::from(u8::from(!on)) },
-            tap_action: None, selected: tool_settings::switched_on(choice.id, on), preview: None, changed: false,
-        }] }
     }
 
     pub(super) fn color_mixing_choice(&self) -> ToolOption {
@@ -1918,9 +1911,9 @@ impl<R: CanvasRenderer> UiSession<R> {
         let stroke = self.stroke_use(self.state.brush.tool, &self.state.colors);
         let authored_mode = self.tools.overrides.get(&preset).and_then(|values| values.get("second_mode")).copied()
             .unwrap_or_else(|| f32::from(tool_settings::second_mode_code(&defaults)));
-        let choices_for = |brush: &layer_core::BrushSnapshot| tool_settings::CHOICES.iter().filter(|choice| {
+        let choices_for = |brush: &layer_core::BrushSnapshot, offers: &tool_settings::Offers| tool_settings::CHOICES.iter().filter(|choice| {
             choice.id != "second_follow" && choice.applies(brush)
-                && self.keeps_offering(choice.id, brush)
+                && self.keeps_offering(choice.id, offers)
                 && (!tool_settings::is_color_setting(choice.id)
                     || (!self.is_erasing() && tool_settings::paints_color_for(self.state.brush.base, brush)))
                 && tool_settings::second_tip_shows(self.state.brush.base, choice.id, brush)
@@ -1945,7 +1938,8 @@ impl<R: CanvasRenderer> UiSession<R> {
                 }).collect()))
         }).collect::<Vec<_>>();
         choices.extend(tool_settings::taper_blocked(brush).and_then(|_| self.taper_choice()).map(|taper| (SettingHome::Smoothing, taper)));
-        choices.extend(choices_for(brush));
+        let offers = self.offers();
+        choices.extend(choices_for(brush, &offers));
         if tool_settings::color_mixing_in_settings_for(self.state.brush.base, brush) {
             choices.push((SettingHome::Mixing, self.color_mixing_choice()));
         }
@@ -2003,7 +1997,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         let round_dormant = brush.is_stamp() && brush.tip != layer_core::BrushTip::AnalyticEllipse;
         let probes = (texture_dormant || second_tip_dormant || round_dormant).then(|| {
             let mut probe = brush.clone();
-            let mut probe_defaults = if texture_dormant { raw_defaults } else { defaults.clone() };
+            let mut probe_defaults = if texture_dormant { raw_defaults.clone() } else { defaults.clone() };
             tool_settings::wake_second_tip(self.state.brush.base, &mut probe, stroke);
             tool_settings::wake_second_tip(self.state.brush.base, &mut probe_defaults, stroke);
             for (target, texture) in targets.into_iter().zip(&default_textures).zip(dormant_textures).filter_map(|(pair, dormant)| dormant.then_some(pair)) {
@@ -2023,16 +2017,17 @@ impl<R: CanvasRenderer> UiSession<R> {
             ToolOption::Choice { id, .. } | ToolOption::Checklist { id, .. } => Some(*id),
             _ => None,
         };
-        let (dormant_controls, dormant_choices) = probes.as_ref().map_or_else(Default::default, |(probe, probe_defaults)| (
-            tool_settings::controls_in_homes(self.state.brush.base, probe, localization, dormant_page).into_iter()
-                .filter(|control| self.paint_setting_applies(control.id)
-                    && !self.state.tool_settings.iter().any(|live| live.id == control.id))
+        let (dormant_controls, dormant_choices) = probes.as_ref().map_or_else(Default::default, |(probe, probe_defaults)| {
+            let dormant_offers = tool_settings::Offers::of(self.state.brush.base, probe);
+            let kept = |id: &str, home| dormant_page(id, home) && self.paint_setting_applies(id, &offers) && self.keeps_offering(id, &dormant_offers);
+            (tool_settings::controls_that(self.state.brush.base, probe, localization, kept).into_iter()
+                .filter(|control| !self.state.tool_settings.iter().any(|live| live.id == control.id))
                 .map(|control| control.with_details(probe, Some(probe_defaults), localization))
                 .collect::<Vec<_>>(),
-            choices_for(probe).into_iter()
+            choices_for(probe, &dormant_offers).into_iter()
                 .filter(|(home, option)| option_id(option).is_some_and(|id| dormant_page(id, *home) && !choices.iter().any(|(_, live)| option_id(live) == Some(id))))
-                .collect::<Vec<_>>(),
-        ));
+                .collect::<Vec<_>>())
+        });
         let (probe, probe_defaults) = probes.as_ref().map_or((brush, &defaults), |(probe, probe_defaults)| (probe, probe_defaults));
         let shown = self.shown_brush();
         let pad_ground = self.tools.preview_of(self.state.brush.preset).is_ok_and(|preview| {
@@ -2074,6 +2069,8 @@ impl<R: CanvasRenderer> UiSession<R> {
             texture_overrides: [images.texture, images.second_texture],
             default_textures: &default_textures,
             default_brush_type,
+            default_style: &base_defaults,
+            offers: &offers,
             tip_library,
             paper_library,
             papers: &self.papers,
@@ -2105,7 +2102,8 @@ impl<R: CanvasRenderer> UiSession<R> {
         let brush = self.engine.configured_brush();
         let has_binding = self.state.tool_settings.iter().any(|setting| {
             tool_settings::supports_dynamic(brush, setting.id)
-                && tool_settings::dynamics_by(setting.id, pen_input).any(|entry| tool_settings::value(brush, entry.id).is_some_and(|value| value != 0.0))
+                && tool_settings::dynamics_by(setting.id, pen_input).map(|entry| entry.id).chain(words::amount_by(brush, setting.id, pen_input))
+                    .any(|id| tool_settings::value(brush, id).is_some_and(|value| value != 0.0))
         });
         if has_binding {
             return true;

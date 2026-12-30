@@ -15432,6 +15432,66 @@ fn brush_settings_panel_drags_a_slider_resets_it_switches_sections_and_moves_wit
 }
 
 #[test]
+fn the_pen_pop_up_of_a_procreate_style_brush_edits_curves_delays_and_tilt_starts() {
+    use crate::brush_settings::BrushItem as B;
+    use crate::overlays::OverlayPart;
+    use layer_ui::{BrushCurveKey, BrushPenPart, BrushSettingsAction};
+    use layer_ui_kit::components::form::{FormPart, FormTarget as T};
+    let viewport = [1400.0, 1000.0];
+    let mut session = test_session();
+    session.dispatch(UiAction::SelectBrush { id: layer_core::DefaultBrushPreset::Paintbrush as u32 }).unwrap();
+    let edit = |session: &mut UiSession<DummyRenderer>, id: &str, value: f32| { session.dispatch(UiAction::SetToolSetting { id: id.into(), value }).unwrap(); };
+    session.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::Open }).unwrap();
+    session.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::SetStampStyle { procreate: true } }).unwrap();
+    for (id, value) in [("size_by_tilt", 0.5), ("size_tilt_start", 0.25), ("height_jitter", 0.4)] { edit(&mut session, id, value); }
+    let mut host = WorkspaceHost::new();
+    host.set_accessibility_active(true);
+    let mut snap = snap_from(&mut session, None, 1);
+    host.update_snapshot(snap.clone(), 0);
+    let _ = host.build_scene(viewport, 1.0, Some(true), 0);
+    let node = |item, target| OverlayPart::Form(FormPart { item: crate::dialogs::DialogItem::Brush(item), target }).node().unwrap();
+    let mut now = 1_000_000;
+    let mut click = |host: &mut WorkspaceHost, session: &mut UiSession<DummyRenderer>, snap: &mut Arc<UiSnapshot>, node| {
+        now += 1_000_000_000;
+        click_dialog(host, session, node, snap, now);
+        let _ = host.build_scene(viewport, 1.0, Some(true), now + 500_000_000);
+    };
+    let mounted = |host: &mut WorkspaceHost, node| host.build_accessibility_tree().nodes.iter().any(|(id, _)| *id == node);
+    let part = |session: &UiSession<DummyRenderer>, id: &str| session.state().brush_settings.as_ref().unwrap().row(id).unwrap().clone();
+
+    session.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::Search { query: "Size".into() } }).unwrap();
+    publish_dialog(&mut host, &mut session, crate::UiEventOutcome::default(), &mut snap, 500_000_000);
+    let (delay, start) = (node(B::Setting("size_pressure_lag"), T::Slider), node(B::Setting("size_tilt_start"), T::Slider));
+    click(&mut host, &mut session, &mut snap, node(B::Setting("size"), T::Pen));
+    assert!(!mounted(&mut host, start));
+    click(&mut host, &mut session, &mut snap, node(B::PenMore, T::Activate));
+    assert!([delay, start, node(B::PartCurve(BrushCurveKey::from_response_channel(layer_core::ResponseChannel::PressureSize)), T::Surface)].into_iter().all(|part| mounted(&mut host, part)));
+
+    let update = a11y_action(&mut host, accesskit::Action::SetValue, delay, Some(accesskit::ActionData::NumericValue(0.4)), 90_000_000_000);
+    publish_dialog(&mut host, &mut session, update, &mut snap, 90_500_000_000);
+    assert_eq!(part(&session, "size_pressure_lag").setting.value, 0.4);
+    let shared = |session: &UiSession<DummyRenderer>| part(session, "size").pen.iter().any(|part| matches!(part, BrushPenPart::Number { row, use_shared: None } if row.setting.id == "size_tilt_start"));
+    assert!(!shared(&session));
+    click(&mut host, &mut session, &mut snap, node(B::Setting("size_tilt_start"), T::Toggle(0)));
+    assert!(shared(&session));
+    let _ = key(&mut host, ctk::text_edit::KEYSYM_ESCAPE, "", 100_000_000_000);
+
+    session.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::Search { query: "Height variation".into() } }).unwrap();
+    publish_dialog(&mut host, &mut session, crate::UiEventOutcome::default(), &mut snap, 101_000_000_000);
+    click(&mut host, &mut session, &mut snap, node(B::Setting("height_jitter"), T::Pen));
+    assert!(!mounted(&mut host, node(B::PenMore, T::Activate)));
+    let curve = node(B::PartCurve(BrushCurveKey::from_response_channel(layer_core::ResponseChannel::ShapeRoundnessVerticalJitter)), T::Surface);
+    let rect = host.build_accessibility_tree().nodes.iter().find(|(id, _)| *id == curve).and_then(|(_, node)| node.bounds()).unwrap();
+    let at = [((rect.x0 + rect.x1) * 0.5) as f32, (rect.y0 + (rect.y1 - rect.y0) * 0.2) as f32];
+    for (phase, time) in [(ContactPhase::Down, 110_000_000_000), (ContactPhase::Up, 110_100_000_000)] {
+        let update = host.pointer_event(phase, PointerButton::Primary, at, viewport, time);
+        for action in update.into_ui_actions() { session.dispatch(action).unwrap(); }
+    }
+    let row = part(&session, "height_jitter");
+    assert!(row.changed && row.pen.iter().any(|part| matches!(part, BrushPenPart::Curve { curve, .. } if curve.modified)));
+}
+
+#[test]
 fn dlg_sheet_a_finger_drag_down_dismisses_the_frequency_separation_sheet_and_a_short_one_springs_back() {
     use layer_ui::FrequencySeparationAction;
     let viewport = [1200.0, 900.0];
@@ -25195,7 +25255,7 @@ fn brush_drawer_one_surface_header_type_footer_tooltips_and_floating_corners() {
     let edit_pt = [type_edit_rect.x + type_edit_rect.width * 0.5, type_edit_rect.y + type_edit_rect.height * 0.5];
     assert!(host.pointer_click(edit_pt, viewport, due + 10_000_000).popup_changed);
     let menu = host.active_menu_popup().expect("Types menu open").clone();
-    assert_eq!(menu.items.len(), layer_ui::BrushType::ALL.len());
+    assert!(menu.items.iter().map(|item| &*item.label).eq(kind_view.options.iter().map(|option| &*option.label)), "the menu lists every engine");
     let wc = menu.items.iter().find(|item| item.label == "Watercolor").expect("Watercolor type item");
     let wc_pt = host.menu_row_center(wc.rect);
     let hover_t = due + 20_000_000;

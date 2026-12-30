@@ -1750,12 +1750,12 @@ impl<R: CanvasRenderer> UiSession<R> {
         let snapshot = self.tools.brush(brush).ok()?;
         let base = self.tools.base_id(brush);
         let controls = tool_settings::controls(base, &snapshot, self.localization());
-        let applicable = tool_settings::applicable(base, &snapshot, self.localization());
+        let (applicable, offers) = (tool_settings::applicable(base, &snapshot, self.localization()), tool_settings::Offers::of(base, &snapshot));
         let shown: Vec<_> = self.ring_settings(brush, &snapshot, &controls, |id| tool_settings::shown(&applicable, id).cloned()).into_iter().map(|c| c.id).collect();
         let count = self.saved_ring(brush).map_or(shown.len(), |saved| saved.len());
         let rows = applicable
             .iter()
-            .filter(|c| shown.contains(&c.id) || tool_settings::shown(&controls, c.id).is_some() && tool_settings::offered(c.id, base, &snapshot))
+            .filter(|c| shown.contains(&c.id) || tool_settings::shown(&controls, c.id).is_some() && offers.has(c.id))
             .map(|c| {
                 let on = shown.contains(&c.id);
                 let mut item = ContextMenuItem::command(

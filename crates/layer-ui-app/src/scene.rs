@@ -293,14 +293,14 @@ impl Component for CapyComponent {
                     tap: Some(T::TEXT),
                 },
                 crate::overlays::OverlayPart::Form(layer_ui_kit::components::form::FormPart {
-                    item: crate::dialogs::DialogItem::Brush(crate::brush_settings::BrushItem::Curve(pen)),
+                    item: crate::dialogs::DialogItem::Brush(curve @ (crate::brush_settings::BrushItem::Curve(_) | crate::brush_settings::BrushItem::PartCurve(_))),
                     target: FormTarget::Surface,
                 }) => L {
                     gestures: part.gesture_offers(ev.source),
-                    tap: crate::brush_settings::curve_epoch(ctx.snapshot(), *pen).map(|(preset, epoch)| {
+                    tap: crate::brush_settings::curve_epoch(ctx.snapshot(), *curve).map(|(preset, epoch)| {
                         T::CONTROL
                             .within(layer_ui::CURVE_PICK_RADIUS_FINGER, layer_ui::CURVE_PICK_RADIUS_PRECISE)
-                            .keyed(ctk::hash_key(("brush-curve", *pen, preset, epoch)))
+                            .keyed(ctk::hash_key(("brush-curve", *curve, preset, epoch)))
                     }),
                 },
                 crate::overlays::OverlayPart::Form(layer_ui_kit::components::form::FormPart {

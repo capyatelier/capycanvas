@@ -167,7 +167,7 @@ pub use brush_previews::{BrushPreview, PreviewSample, PREVIEW_CANVAS, PREVIEW_PR
 pub(crate) use brush_settings::SettingHome;
 pub use brush_settings::{
     tool_action_label, BrushCurveKey, BrushMenuAction, BrushPenAddableSetting, BrushPenBindingView, BrushPenInputView, BrushPenSectionView,
-    BrushPenUnusedInput, BrushRowMenuItem, BrushSettingDynamic, BrushSettingRow,
+    BrushPenPart, BrushPenUnusedInput, BrushRowMenuItem, BrushSettingDynamic, BrushSettingRow,
     BrushNameCheck, BrushSettingsAction, BrushSettingsChoice, BrushSettingsColor, BrushSettingsFold, BrushSettingsGroup, BrushSettingsItem, BrushSettingsMore,
     BrushSettingsToolAction,
     BrushSettingsSection, BrushSettingsView, BrushTextureWellView, BrushTipShape,
@@ -228,6 +228,8 @@ mod panel_measurements;
 mod tab_measurement_tests;
 #[cfg(test)]
 mod stale_controls_tests;
+#[cfg(test)]
+mod setting_word_tests;
 mod measurement_shape;
 pub use panel_measurements::{HeightRequest,PanelHeightForWidth,PanelMeasurementIdentity,PanelMeasurementRequest,PanelMetricContext,PanelBodyMeasurement,PanelMeasurementReport,PanelMeasurementBatch};
 mod tab_drag;
@@ -2510,7 +2512,7 @@ impl UiAction {
                 | B::EditPenCurve { .. } | B::UseSharedCurve { .. } | B::SetPenAmount { .. } | B::AddPenBinding { .. } | B::RemovePenBinding { .. }
                 | B::OpenPenInput { .. } | B::TogglePenInput { .. } | B::OpenPenDynamics { .. } | B::SetTipShape { .. }
                 | B::SelectTipImage { .. } | B::ToggleTipImage { .. } | B::SetTipOrder { .. } | B::ImportTip { .. }
-                | B::SelectTextureImage { .. } | B::ClearTexture { .. } | B::ImportTexture { .. } | B::SetPictureColors { .. } | B::Pictures { .. } | B::PictureGroup { .. } | B::SetType { .. } | B::Menu { .. } => self == offered,
+                | B::SelectTextureImage { .. } | B::ClearTexture { .. } | B::ImportTexture { .. } | B::SetPictureColors { .. } | B::Pictures { .. } | B::PictureGroup { .. } | B::SetType { .. } | B::SetStampStyle { .. } | B::Menu { .. } => self == offered,
             },
             Self::Effect { action } => {
                 let inner = match action { E::Gesture { action, .. } => action.as_ref(), other => other };
@@ -2637,7 +2639,7 @@ impl UiAction {
                 | B::Rename { .. } | B::Delete | B::UpdateDefault | B::SetColor { .. } | B::SetPenCurve { .. } | B::ChooseCurve { .. } | B::UseSharedCurve { .. }
                 | B::SetPenAmount { .. } | B::AddPenBinding { .. } | B::RemovePenBinding { .. } | B::TogglePenInput { .. } | B::SetTipShape { .. }
                 | B::SelectTipImage { .. } | B::ToggleTipImage { .. } | B::SetTipOrder { .. } | B::ImportTip { .. } | B::SelectTextureImage { .. } | B::ClearTexture { .. }
-                | B::ImportTexture { .. } | B::SetPictureColors { .. } | B::SetType { .. } => false,
+                | B::ImportTexture { .. } | B::SetPictureColors { .. } | B::SetType { .. } | B::SetStampStyle { .. } => false,
             },
             Self::Control { .. } | Self::ActivateTile { .. } | Self::ActivateHeaderItem { .. } | Self::DoubleClickTool { .. } | Self::ChooseToolVariant { .. } | Self::ToolSettingContact { .. }
             | Self::SetToolSetting { .. } | Self::ResetToolSetting { .. } | Self::ToggleSliderBookmark { .. } | Self::SetBrushOpacity { .. } | Self::SetBrushStrength { .. }

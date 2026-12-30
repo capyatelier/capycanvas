@@ -1,21 +1,23 @@
 use crate::brush_pack::{BrushImportRefusal, base_of, set_or_remove};
 use crate::brush_settings::{BrushFields, rebase_brush_onto, valid_curve_choice};
 use crate::profile_library::profile_identity;
-use crate::tool_settings::{LONGEST_FADE, StrokeUse, borrow_second_tip_image, dynamic_for, every_id, fade_steps, is_second_tip_setting, paints_color_for, settle_for, value};
+use crate::tool_settings::{LONGEST_FADE, StrokeUse, borrow_second_tip_image, dynamic_for, every_id, fade_steps, is_second_tip_setting, paints_color_for, settle_for, value, words};
 use crate::tools::{OwnBrush, Tool, ToolMemory, baseline_of, defaults, finalize_brush, preset, tool};
 use crate::{BrushCurveKey, BrushType, CurveChoice, CurveOverrides, Localizer, PenInput, TipTarget};
 use layer_core::authored::PortableId;
 use layer_core::color::{RgbColor, RgbSpace};
 use layer_core::paper::{paper_asset_id, paper_id_from_asset};
 use layer_core::recipe::{
-    self, Compiled, Converted, Engine, PictureUse, Recipe, RuleShape, SavedRecipe, built_in_picture, built_in_picture_name, differences, draw_curves,
+    self, Compiled, Converted, Engine, PictureUse, Recipe, RuleShape, SavedRecipe, built_in_picture, built_in_picture_name, compile, differences, draw_curves,
     from_snapshot, pressure_curves, rule_shapes, smooth_curves, updated,
 };
 use layer_core::tip_masks::{tip_asset_id, tip_id_from_asset};
-use layer_core::{AssetId, BrushSecond, BrushSensor, BrushSnapshot, BrushTip, DefaultBrushPreset, SecondBrushJoin, TipSecondColor};
+use layer_core::{AmplitudeLaw, AssetId, BrushCombine, BrushSecond, BrushSensor, BrushSnapshot, BrushTarget, BrushTip, DefaultBrushPreset, ResponseChannel, SecondBrushJoin, TipSecondColor};
 use serde::Deserialize;
 use serde_json::{Value as Json, json};
+use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::f32::consts::FRAC_PI_2;
 use std::sync::{Arc, LazyLock, OnceLock};
 
 pub(crate) const NEEDS_NEWER: &str = "This brush requires a newer version of Capy Canvas";
@@ -198,6 +200,63 @@ pub(crate) fn brush_type(engine: Engine) -> Option<BrushType> {
         Engine::Retouch => return None,
     })
 }
+
+fn at_full_pressure(part: &BrushSnapshot, size: f32) -> [f32; 3] {
+    let full = |target, channel| {
+        let lane = part.natural_curve_sample(channel, part.natural_curve_sample(ResponseChannel::PressureOverall, 1.0));
+        let rules = part.mappings.iter().filter(|rule| (rule.target, rule.sensor, rule.combine) == (target, BrushSensor::Pressure, BrushCombine::Multiply) && rule.when().is_empty());
+        rules.map(|rule| rule.curve.sample(lane) * rule.output_scale + rule.output_bias).product::<f32>()
+    };
+    [
+        size / if part.shape.amplitude_law == AmplitudeLaw::Symmetric { part.aspect.min(1.0) } else { 1.0 } * full(BrushTarget::Diameter, ResponseChannel::PressureSize),
+        part.flow * full(BrushTarget::Flow, ResponseChannel::TransferModulation).min(1.0),
+        part.opacity * part.stamp_opacity * full(BrushTarget::Opacity, ResponseChannel::PressureOpacity).min(1.0),
+    ]
+}
+
+fn keep_part(old: &BrushSnapshot, new: &mut BrushSnapshot, sizes: [f32; 2]) -> f32 {
+    let (was, is) = (at_full_pressure(old, sizes[0]), at_full_pressure(new, sizes[1]));
+    let [size, flow, opacity] = std::array::from_fn(|at| if was[at] > 0.0 && is[at] > 0.0 { was[at] / is[at] } else { 1.0 });
+    let turns = !new.tip.is_mask() && new.aspect != 1.0 && (new.aspect < 1.0) != (new.shape.follow_tilt > 0.5);
+    let quarters = |part: &BrushSnapshot| if turns && part.shape.amplitude_law == AmplitudeLaw::Symmetric { FRAC_PI_2 } else { 0.0 };
+    (new.flow, new.opacity, new.angle_radians) = ((new.flow * flow).min(1.0), (new.opacity * opacity).min(1.0), old.angle_radians - quarters(old) + quarters(new));
+    size
+}
+
+pub(crate) fn keep_full_pressure(old: &BrushSnapshot, new: &mut BrushSnapshot) {
+    let was = new.diameter;
+    new.diameter *= keep_part(old, new, [old.diameter, was]);
+    if let Some((from, second)) = old.second_brush.as_ref().zip(new.second_brush.as_mut()) {
+        let sizes = [from.resolved_diameter(old.diameter), second.resolved_diameter(new.diameter)];
+        let size = f64::from(keep_part(&from.brush, &mut second.brush, sizes));
+        (second.size_ratio, second.size_offset, second.main_size) = (second.size_ratio * size, second.size_offset * size, None);
+        second.main_flow = second.main_flow.map(|_| new.flow);
+    }
+}
+
+type Styled = ((u32, bool, BrushSnapshot), BrushSnapshot);
+thread_local! { static LAST_STYLED: RefCell<Option<Styled>> = const { RefCell::new(None) }; }
+
+pub(crate) fn in_style(base: u32, brush: BrushSnapshot, procreate: bool) -> BrushSnapshot {
+    let asked = (base, procreate, brush);
+    let known = LAST_STYLED.with_borrow(|last| last.as_ref().filter(|(of, _)| *of == asked).map(|(_, styled)| styled.clone()));
+    known.unwrap_or_else(|| {
+        let mut brush = asked.2.clone();
+        let restyle = |part: &mut BrushSnapshot| {
+            part.mappings = part.mappings.iter().filter_map(words::rule_in_both).collect();
+            part.natural_curves = None;
+            words::set_style(part, procreate);
+        };
+        restyle(&mut brush);
+        if let Some(second) = &mut brush.second_brush { restyle(&mut second.brush); }
+        let recipe = from_snapshot(&brush, "", "", recipe_tool(tool(base)), &picture_name).recipe;
+        let mut styled = compile(&recipe, &picture_asset).map_or(brush, |compiled| compiled.brush);
+        keep_full_pressure(&asked.2, &mut styled);
+        LAST_STYLED.set(Some((asked, styled.clone())));
+        styled
+    })
+}
+
 pub(crate) fn saved_curves(recipe: &Recipe) -> CurveOverrides {
     let mut curves: CurveOverrides = pressure_curves(recipe).map(|(channel, points)| (BrushCurveKey::from_response_channel(channel), CurveChoice::Points(points))).collect();
     let (rules, second): (Vec<_>, Vec<_>) = rule_shapes(recipe).into_iter().partition(|rule| rule.on_main);
@@ -233,7 +292,7 @@ impl Look {
     }
 
     fn of(saved: SavedRecipe, recipe: &Recipe) -> Option<Self> {
-        let Compiled { brush } = recipe::compile(recipe, &picture_asset).ok()?;
+        let Compiled { brush } = compile(recipe, &picture_asset).ok()?;
         Some(Self { saved, brush, curves: saved_curves(recipe) })
     }
 }
@@ -423,7 +482,9 @@ pub fn adopt_recipes(tools: &mut Json, touched: impl IntoIterator<Item = u32>) {
 impl ToolMemory {
     pub(crate) fn look(&self, id: u32) -> Option<&Look> { self.brushes.get(&id).map(|own| own.look(id)) }
 
-    pub(crate) fn saved_curves(&self, id: u32) -> Option<&CurveOverrides> { self.look(id).map(|look| &look.curves) }
+    pub(crate) fn saved_curves(&self, id: u32) -> Option<&CurveOverrides> {
+        self.look(id).filter(|_| !self.restyles(id)).map(|look| &look.curves)
+    }
 
     pub(crate) fn recipe_with(&self, id: u32, keeps: impl Fn(&str) -> bool) -> Result<Recipe, String> {
         let base = self.base(id)? as u32;

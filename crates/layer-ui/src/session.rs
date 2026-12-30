@@ -9108,8 +9108,8 @@ impl<R: CanvasRenderer> UiSession<R> {
 
     fn bound_brush_settings(&self) -> Vec<ToolSetting> {
         if self.layer_interaction.tool != LayerCanvasTool::Paint || self.cropping() || self.operation.active() { return Vec::new(); }
-        tool_settings::applicable(self.state.brush.base, self.engine.configured_brush(), &self.state.localization)
-            .into_iter().filter(|setting| self.paint_setting_applies(setting.id)).collect()
+        let offers = self.offers();
+        tool_settings::applicable_that(self.state.brush.base, self.engine.configured_brush(), &self.state.localization, |id| self.paint_setting_applies(id, &offers))
     }
 
     fn size_setting(&self) -> &'static str {
@@ -9571,10 +9571,10 @@ impl<R: CanvasRenderer> UiSession<R> {
 
     pub(crate) fn paint_tool_settings(&self, with_details: bool) -> Vec<ToolSetting> {
         let defaults = with_details.then(|| self.paint_setting_defaults()).flatten();
-        let brush = self.engine.configured_brush();
-        tool_settings::controls(self.state.brush.base, brush, &self.state.localization)
+        let (brush, offers) = (self.engine.configured_brush(), self.offers());
+        tool_settings::controls_that(self.state.brush.base, brush, &self.state.localization,
+            |id, _| (defaults.is_some() || !tool_settings::editor_only(id)) && self.paint_setting_applies(id, &offers))
             .into_iter()
-            .filter(|control| (defaults.is_some() || !tool_settings::editor_only(control.id)) && self.paint_setting_applies(control.id))
             .map(|control| control.with_details(brush, defaults.as_ref(), &self.state.localization))
             .collect()
     }
@@ -9583,21 +9583,22 @@ impl<R: CanvasRenderer> UiSession<R> {
         self.tools.setting_defaults_in(self.state.brush.preset, self.engine.document().composition().color.space).ok()
     }
 
-    fn paint_setting_applies(&self, id: &str) -> bool {
+    fn offers(&self) -> tool_settings::Offers<'_> { tool_settings::Offers::of(self.state.brush.base, self.engine.configured_brush()) }
+
+    fn paint_setting_applies(&self, id: &str, offers: &tool_settings::Offers) -> bool {
         (id != "smoothing_strength" || self.smoothing_available())
             && (!self.is_erasing() || !tool_settings::is_color_setting(id))
+            && self.keeps_offering(id, offers)
             && self.second_tip_setting_applies(id)
             && self.applies_to_paths(id)
-            && self.keeps_offering(id, self.engine.configured_brush())
     }
 
-    pub(super) fn keeps_offering(&self, id: &str, brush: &layer_core::BrushSnapshot) -> bool {
-        let offered = tool_settings::offered(id, self.state.brush.base, brush);
-        (!tool_settings::needs_pixels(id) || self.applies_to_paths(id)) && (offered || self.brush_settings.as_ref().and_then(|session| session.settled.as_ref()).is_some_and(|(_, ids)| ids.contains(id)))
+    pub(super) fn keeps_offering(&self, id: &str, offers: &tool_settings::Offers) -> bool {
+        (!tool_settings::needs_pixels(id) || self.applies_to_paths(id)) && (offers.has(id) || self.brush_settings.as_ref().and_then(|session| session.settled.as_ref()).is_some_and(|(_, ids)| ids.contains(id)))
     }
 
     pub(super) fn second_tip_setting_applies(&self, id: &str) -> bool {
-        id == "second_mode" || !tool_settings::is_second_tip_setting(id) || !self.paints_coverage()
+        id == "second_mode" || !self.paints_coverage() || !tool_settings::is_second_tip_setting(id)
     }
 
     pub(super) fn stroke_use(&self, tool: Tool, colors: &ColorState) -> tool_settings::StrokeUse {
@@ -9909,8 +9910,9 @@ impl<R: CanvasRenderer> UiSession<R> {
             self.state.tool_extra.extend(self.taper_choice());
         }
         let shown = self.state.key_settings.as_deref().unwrap_or_default();
+        let offers = self.offers();
         let main_options = tool_settings::CHOICES.iter()
-            .filter(|choice| shown.contains(&choice.id) && self.keeps_offering(choice.id, self.engine.configured_brush()))
+            .filter(|choice| shown.contains(&choice.id) && self.keeps_offering(choice.id, &offers))
             .map(|choice| self.main_option(choice, self.engine.configured_brush())).collect::<Vec<_>>();
         self.state.tool_extra.extend(main_options);
         if self.brush_editable()

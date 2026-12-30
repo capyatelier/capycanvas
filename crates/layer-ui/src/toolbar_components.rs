@@ -912,7 +912,25 @@ pub fn tool_setting_icon(id: &str) -> &'static str {
         "persistence" => "persistence",
         "pressure_refill" => "pressure-refill",
         id if crate::tool_settings::tip_image_of(id).is_some() => "image",
-        id => id.strip_prefix("second_").map_or("settings", tool_setting_icon),
+        "min_size" | "max_size" | "grain_zoom" => "brush-size",
+        "height_jitter" => "height",
+        "width_jitter" => "width",
+        "run_out" => "pen-distance",
+        "motion_filter" | "motion_filter_expression" | "stabilization" => "edge-smooth",
+        "taper_pressure" => "taper-fixed",
+        id if id.starts_with("pen_taper_") || id.starts_with("touch_taper_") => "taper-fixed",
+        "grain_depth_min" | "grain_depth_jitter" | "grain_movement" => "grain",
+        "min_opacity" | "max_opacity" => "opacity",
+        "stamp_darkness_jitter" | "stroke_darkness_jitter" => "blend-lightness",
+        "pressure_lag" | "finger_pressure" | "finger_pressure_erasing" | "bleed_by_pressure" => "pen-pressure",
+        "tilt_start" => "pen-tilt",
+        id => match crate::tool_settings::words::part_of(id).map(|words| words.input) {
+            Some(crate::PenInput::Tilt) => "pen-tilt",
+            Some(crate::PenInput::Twist) => "pen-twist",
+            Some(crate::PenInput::Speed) => "pen-speed",
+            Some(_) => "pen-pressure",
+            None => id.strip_prefix("second_").map_or("settings", tool_setting_icon),
+        },
     }
 }
 
