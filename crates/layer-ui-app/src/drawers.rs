@@ -2577,6 +2577,53 @@ mod tests {
     }
 
     #[test]
+    fn quick_menu_reports_its_new_place_when_the_part_under_the_pointer_leaves() {
+        use crate::{hit::{ComponentKey, DrawerId, PanelSlot}, panels::PanelPart};
+        use layer_ui::{Panel, QuickMenuAction, QuickMenuTabKey, STARTER_QUICK_MENU_ID, STARTER_QUICK_MENU_TOOLBAR_ID};
+
+        let vp = [1440.0, 900.0];
+        let mut session = make_session();
+        session.set_viewport(vp, [1440, 900]).unwrap();
+        session.dispatch(UiAction::QuickMenu {
+            action: QuickMenuAction::Open {
+                menu: STARTER_QUICK_MENU_ID,
+                tab: Some(QuickMenuTabKey::Panel { panel: Panel::Color }),
+                origin: Some([680.0, 420.0]),
+            },
+        }).unwrap();
+        let mut host = WorkspaceHost::new();
+        host.set_reduced_motion(true);
+        let color = snap(&mut session, None, 1);
+        host.update_snapshot(color.clone(), 0);
+        let opened = host.build_scene(vp, 1.0, Some(false), 10_000_000);
+        let (event, facts, viewport) = opened.chrome.expect("opening reports the quick menu");
+        assert!(facts.quick_menu.is_some());
+        session.input(layer_ui::UiInput::Chrome { event, facts, viewport }).unwrap();
+
+        let wheel = host.latest_layout().hits.iter_entries().find_map(|(r, _, owner, hit)| {
+            (matches!(owner, ComponentKey::Panel(PanelSlot::Drawer(DrawerId::QuickMenu), Panel::Color))
+                && matches!(host.latest_layout().parts.panel(*hit)?.1, PanelPart::ColorWheelStage { .. }))
+            .then_some([r.x + r.width * 0.5, r.y + r.height * 0.5])
+        }).expect("quick menu color wheel");
+        host.record_submitted_scene(1);
+        host.ack_scene_presented(1);
+        let _ = host.pointer_hover(Some(wheel), 20_000_000);
+        assert!(host.hovered_owner().is_some(), "the pointer rests on the color wheel");
+
+        session.dispatch(UiAction::QuickMenu {
+            action: QuickMenuAction::SelectTab {
+                menu: STARTER_QUICK_MENU_ID,
+                panel: Panel::QuickMenuToolbar(STARTER_QUICK_MENU_TOOLBAR_ID),
+                top_left: None,
+            },
+        }).unwrap();
+        host.update_snapshot(snap(&mut session, Some(&color), 2), 30_000_000);
+        let switched = host.build_scene(vp, 1.0, Some(false), 40_000_000);
+        let shown = host.latest_layout().quick_menu_bounds().expect("quick menu stays open");
+        assert_eq!(switched.chrome.and_then(|(_, facts, _)| facts.quick_menu), Some(shown), "the session learns the new place of the quick menu");
+    }
+
+    #[test]
     fn quick_menu_resize_handles_wheel_growth_staying_open_and_real_tab_rect_drops() {
         use layer_ui::{
             BubbleAction, BubbleGrab, Panel, QuickMenuAction, QuickMenuTabKey, ResizeEdge,

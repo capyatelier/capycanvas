@@ -2560,20 +2560,26 @@ impl WorkspaceHost {
         &mut self, layout: &LayoutTree, pos: Option<[f32; 2]>, source: Option<PointerSource>,
         modifiers: KeyModifiers, now_ns: u64,
     ) -> UiEventOutcome {
+        let win = self.dispatch_hover(layout, pos, source, modifiers, now_ns);
+        self.finish_outcome(win, now_ns)
+    }
+    fn dispatch_hover(
+        &mut self, layout: &LayoutTree, pos: Option<[f32; 2]>, source: Option<PointerSource>,
+        modifiers: KeyModifiers, now_ns: u64,
+    ) -> WindowOutcome<AppIntent> {
         self.fill_scroll_offsets(layout, true);
         let drag = self.has_active_drag();
         let snap = layout.snapshot.as_deref();
         let epoch = ctk::hash_key((snap.map(|s| (s.revision, std::mem::discriminant(&s.settings.localization.language()))), layout.maximized, layout.copied));
         let style = self.state.resolved_theme(None).tooltip_style(CapyClass, SurfaceTone::Opaque);
-        let win = self.state.shell.dispatch_hover(
+        self.state.shell.dispatch_hover(
             &mut self.components, &layout.hits, drag, pos, source, modifiers, &self.scroll_offsets, epoch, now_ns, &style,
             |h| {
                 let loc = snap.map(|s| s.settings.localization.clone())
                     .unwrap_or_else(|| Localizer::shared(UiLanguage::English));
                 tooltip_for(&layout.parts, snap, *h, &loc, layout.maximized)
             },
-        );
-        self.finish_outcome(win, now_ns)
+        )
     }
     pub fn pointer_leave(&mut self, viewport: [f32; 2], now_ns: u64) -> UiEventOutcome {
         let focused = self.components.focused_node();
@@ -3756,7 +3762,15 @@ impl WorkspaceHost {
         Some(change)
     }
 
-    fn finish_outcome(&mut self, mut win: WindowOutcome<AppIntent>, now_ns: u64) -> UiEventOutcome {
+    fn finish_outcome(&mut self, win: WindowOutcome<AppIntent>, now_ns: u64) -> UiEventOutcome {
+        let mut out = self.settle_outcome(win, now_ns);
+        if let Some((event, facts, viewport)) = self.changed_session_facts() {
+            out.ops.push(AppOutputOp::Action(SessionCommand::Chrome { event, facts, viewport }));
+        }
+        out
+    }
+
+    fn settle_outcome(&mut self, mut win: WindowOutcome<AppIntent>, now_ns: u64) -> UiEventOutcome {
         win.needs_rebuild |= self.state.shell.sync_scroll_hover(&self.state.layout.scroll_bindings, now_ns);
         let reduced = self.state.motion.reduced_motion();
         if let Some(h) = self.state.phone.menu_swipe_handoff() { crate::scene::handoff_phone_menu_swipe(&mut self.components, Some(h)); }
@@ -3772,9 +3786,6 @@ impl WorkspaceHost {
         }
         let mut out = UiEventOutcome::default();
         self.merge_outcome(win, now_ns, &mut out);
-        if let Some((event, facts, viewport)) = self.changed_session_facts() {
-            out.ops.push(AppOutputOp::Action(SessionCommand::Chrome { event, facts, viewport }));
-        }
         sync_phone_timers(&mut self.components, &self.state);
         if out.ime_changed {
             let text_active = self.text_input_active();
@@ -3983,7 +3994,8 @@ impl WorkspaceHost {
         }
         if hovered && self.components.hovered().is_none() && let Some(presented) = self.presented_layout() {
             let (pos, source, modifiers) = self.state.shell.retained_hover().map_or((None, None, KeyModifiers::default()), |(pos, source, modifiers)| (Some(pos), source, modifiers));
-            let _ = self.derive_hover(&presented, pos, source, modifiers, now_ns);
+            let win = self.dispatch_hover(&presented, pos, source, modifiers, now_ns);
+            let _ = self.settle_outcome(win, now_ns);
         }
         self.sync_canvas_cursor();
         sync_phone_timers(&mut self.components, &self.state);
