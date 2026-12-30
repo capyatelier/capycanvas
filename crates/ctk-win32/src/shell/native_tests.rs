@@ -546,8 +546,8 @@ fn a_busy_window_still_draws_through_every_mouse_point() {
     struct Points(mpsc::Sender<(PointerPhase, [i32; 2], u64)>);
     impl ContentEventSink for Points {
         fn on_content_event(&self, event: RoutedContentEvent) {
-            if let RoutedContentEvent::Pointer { phase, position_physical, time_ns, .. } = event {
-                let _ = self.0.send((phase, position_physical.map(|value| value.round() as i32), time_ns));
+            if let RoutedContentEvent::Pointer { phase, position_physical, time, .. } = event {
+                let _ = self.0.send((phase, position_physical.map(|value| value.round() as i32), time.event_ns));
             }
         }
     }

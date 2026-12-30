@@ -186,7 +186,7 @@ pub enum OwnerMsg {
         phase: ContactPhase,
         button: PointerButton,
         position_physical: [f32; 2],
-        time_ns: u64,
+        time: ctk_runtime::router::InputTimestamp,
     },
     Pinch {
         phase: GesturePhase,

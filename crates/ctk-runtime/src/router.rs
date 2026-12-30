@@ -135,7 +135,7 @@ pub enum RoutedContentEvent {
         phase: PointerPhase,
         button: MouseButton,
         position_physical: [f32; 2],
-        time_ns: u64,
+        time: InputTimestamp,
     },
     PointerHover(Option<([f32; 2], u64)>),
     Touch(Vec<ContentTouch>),
@@ -259,7 +259,7 @@ impl SecondTap {
 
     fn pass(&mut self, action: RouterAction, emit: &mut impl FnMut(RouterAction)) {
         let samples: Vec<(PointerPhase, [f32; 2], u64)> = match (self.contact, &action) {
-            (Some(PointerSource::Mouse { button: pressed }), &RouterAction::ContentPointer { phase, button, position_physical, time_ns, .. }) if button == pressed => vec![(phase, position_physical, time_ns)],
+            (Some(PointerSource::Mouse { button: pressed }), &RouterAction::ContentPointer { phase, button, position_physical, time, .. }) if button == pressed => vec![(phase, position_physical, time.event_ns)],
             (Some(PointerSource::Touch { id }), RouterAction::ContentTouch(touches)) => {
                 if touches.iter().any(|touch| touch.id != id) {
                     self.deliver(emit);
@@ -535,7 +535,7 @@ pub enum RouterAction {
         phase: PointerPhase,
         button: MouseButton,
         position_physical: [f32; 2],
-        time_ns: u64,
+        time: InputTimestamp,
     },
     ContentPointerHover(Option<([f32; 2], u64)>),
     ContentTouch(Vec<ContentTouch>),
@@ -1542,7 +1542,7 @@ impl InputRouter {
             CaptureTarget::Content => emit(RouterAction::ContentPointer {
                 id: 1, phase, button,
                 position_physical: Point::<WindowLogical>::from_array(pos).to_physical(OutputScale::new(scale)).to_array(),
-                time_ns: time.receipt_ns,
+                time,
             }),
             CaptureTarget::ExclusiveUi | CaptureTarget::ContentNav | CaptureTarget::EdgeBack | CaptureTarget::PendingEdge | CaptureTarget::PendingDismiss | CaptureTarget::Menu { .. } | CaptureTarget::PopupDismissal | CaptureTarget::Suppressed | CaptureTarget::Swallowed => {}
         }
@@ -2397,7 +2397,7 @@ impl InputRouter {
                         position_physical: Point::<WindowLogical>::from_array(position_logical)
                             .to_physical(OutputScale::new(scale))
                             .to_array(),
-                        time_ns: time.receipt_ns,
+                        time,
                     }),
                     Some((CaptureTarget::ExclusiveUi | CaptureTarget::ContentNav | CaptureTarget::EdgeBack | CaptureTarget::PendingEdge | CaptureTarget::PendingDismiss | CaptureTarget::Menu { .. } | CaptureTarget::PopupDismissal | CaptureTarget::Suppressed | CaptureTarget::Swallowed, _)) => {}
                     None => self.route_idle_hover(position_logical, scale, modifiers, time, &mut emit),
@@ -2542,7 +2542,7 @@ impl InputRouter {
                             position_physical: Point::<WindowLogical>::from_array(pos)
                                 .to_physical(OutputScale::new(scale))
                                 .to_array(),
-                            time_ns: time.receipt_ns,
+                            time,
                         });
                     }
                     CaptureTarget::ExclusiveUi | CaptureTarget::ContentNav | CaptureTarget::EdgeBack | CaptureTarget::PendingEdge | CaptureTarget::PendingDismiss | CaptureTarget::Menu { .. } | CaptureTarget::PopupDismissal | CaptureTarget::Suppressed | CaptureTarget::Swallowed => {}
@@ -3222,13 +3222,13 @@ pub fn dispatch_content_action(
             phase,
             button,
             position_physical,
-            time_ns,
+            time,
         } => RoutedContentEvent::Pointer {
             id,
             phase,
             button,
             position_physical,
-            time_ns,
+            time,
         },
         RouterAction::ContentPointerHover(hover) => RoutedContentEvent::PointerHover(hover),
         RouterAction::ContentContact { batch, route } => RoutedContentEvent::Contact { batch, route },
@@ -4281,7 +4281,7 @@ mod tests {
                 phase: PointerPhase::Down,
                 button: MouseButton::Primary,
                 position_physical: [1000.0, 800.0],
-                time_ns: 55,
+                time: InputTimestamp::new(50, 55),
             }]
         );
         assert!(matches!(f.ui_rx.try_recv().unwrap(), ShellUiMsg::PointerHover {
@@ -4301,7 +4301,7 @@ mod tests {
                 phase: PointerPhase::Move,
                 button: MouseButton::Primary,
                 position_physical: [80.0, 80.0],
-                time_ns: 65,
+                time: InputTimestamp::new(60, 65),
             }]
         );
         assert!(f.ui_rx.try_recv().is_err());
@@ -4320,7 +4320,7 @@ mod tests {
                 phase: PointerPhase::Up,
                 button: MouseButton::Primary,
                 position_physical: [80.0, 80.0],
-                time_ns: 75,
+                time: InputTimestamp::new(70, 75),
             }, RouterAction::ContentPointerHover(None)]
         );
         assert!(matches!(f.ui_rx.try_recv().unwrap(), ShellUiMsg::PointerHover {

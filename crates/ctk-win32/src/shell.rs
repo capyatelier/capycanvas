@@ -59,7 +59,7 @@ use windows::Win32::UI::Input::Pointer::{
 use windows::Win32::UI::WindowsAndMessaging::{
     CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT, CreateIconFromResourceEx, CreateWindowExW,
     DefWindowProcW, DestroyCursor, DestroyWindow, DispatchMessageW, GWLP_USERDATA, GWL_STYLE,
-    GetClientRect, GetCursorPos, GetMessageW, GetWindowLongPtrW, GetWindowPlacement, GetWindowRect, HCURSOR, HTCAPTION, HTCLIENT, HTMAXBUTTON,
+    GetClientRect, GetCursorPos, GetMessageTime, GetMessageW, GetWindowLongPtrW, GetWindowPlacement, GetWindowRect, HCURSOR, HTCAPTION, HTCLIENT, HTMAXBUTTON,
     HTTOP, IDC_APPSTARTING, IDC_ARROW, IDC_CROSS, IDC_HAND, IDC_IBEAM, IDC_NO, IDC_SIZEALL, IDC_SIZENESW,
     IDC_SIZENS, IDC_SIZENWSE, IDC_SIZEWE, IsIconic, IsWindow, IsWindowArranged, IsZoomed, KillTimer, LR_DEFAULTCOLOR, LoadCursorW, MINMAXINFO, MSG,
     NCCALCSIZE_PARAMS, PM_REMOVE, PeekMessageW, PEN_FLAG_BARREL, PEN_FLAG_ERASER, PEN_FLAG_INVERTED, PEN_MASK_PRESSURE,
@@ -98,7 +98,7 @@ use crate::ime::{
     translated_text,
 };
 use crate::keys::make_key_press;
-use crate::mouse_trail::{TrailPoint, skipped_points, times_between};
+use crate::mouse_trail::{TrailPoint, latest_made_ns, skipped_points, times_between};
 use crate::protocol::{
     ContactMove, FramelessInsets, SingleInstance, arranged_edges, dwm_window_conventions, fit_to_work_area, ZOOM_IN_CUR,
     ZOOM_OUT_CUR, decode_open_paths_payload, extract_cur_resource, normalize_pen_pressure, place_popup_logical,
@@ -1709,12 +1709,18 @@ impl ShellState {
             };
             *tracking = unsafe { TrackMouseEvent(&mut tme) }.is_ok();
         }
-        let now = qpc_now_ns();
+        let time = self.mouse_message_time();
         self.mouse_client_input();
         if self.mouse_buttons_down > 0 {
-            self.follow_mouse_trail(lparam, now);
+            self.follow_mouse_trail(lparam, time);
         }
-        self.route_mouse_move(self.client_point_logical([signed_lo_word(lparam) as f32, signed_hi_word(lparam) as f32]), InputTimestamp::same(now));
+        self.route_mouse_move(self.client_point_logical([signed_lo_word(lparam) as f32, signed_hi_word(lparam) as f32]), time);
+    }
+
+    fn mouse_message_time(&self) -> InputTimestamp {
+        let now_ns = qpc_now_ns();
+        let made_ns = latest_made_ns(input_time_ns(unsafe { GetMessageTime() } as u32, now_ns), now_ns);
+        InputTimestamp::new(made_ns.max(self.mouse_trail.map_or(0, |(_, routed_ns)| routed_ns)), now_ns)
     }
 
     fn route_mouse_move(&mut self, position_logical: [f32; 2], time: InputTimestamp) {
@@ -1727,7 +1733,7 @@ impl ShellState {
         });
     }
 
-    fn follow_mouse_trail(&mut self, lparam: LPARAM, now_ns: u64) {
+    fn follow_mouse_trail(&mut self, lparam: LPARAM, time: InputTimestamp) {
         let mut at = POINT { x: signed_lo_word(lparam), y: signed_hi_word(lparam) };
         let _ = unsafe { ClientToScreen(self.hwnd, &mut at) };
         let at = MOUSEMOVEPOINT { x: at.x & 0xFFFF, y: at.y & 0xFFFF, ..Default::default() };
@@ -1735,15 +1741,15 @@ impl ShellState {
         let count = unsafe { GetMouseMovePointsEx(size_of::<MOUSEMOVEPOINT>() as u32, &at, &mut history, GMMP_USE_DISPLAY_POINTS) };
         let trail: Vec<TrailPoint> = history[..count.max(0) as usize].iter().map(|point| TrailPoint::from_history(point.x, point.y, point.time)).collect();
         let Some(newest) = trail.first() else { return };
-        let Some((routed, routed_ns)) = self.mouse_trail.replace((*newest, now_ns)) else { return };
+        let Some((routed, routed_ns)) = self.mouse_trail.replace((*newest, time.event_ns)) else { return };
         if self.mouse_buttons_down == 0 { return; }
         let skipped = skipped_points(routed, &trail);
         let Some(first) = skipped.first() else { return };
-        let begin_ns = routed_ns.max(input_time_ns(first.time_ms, now_ns));
-        for (point, event_ns) in skipped.iter().zip(times_between(begin_ns, now_ns, skipped.len())) {
+        let first_tick_ns = input_time_ns(first.time_ms, time.receipt_ns);
+        for (point, event_ns) in skipped.iter().zip(times_between(routed_ns, first_tick_ns, time.event_ns, skipped.len())) {
             let [x, y] = point.screen;
             let position = self.client_point_logical(self.screen_to_client_phys(POINT { x, y }));
-            self.route_mouse_move(position, InputTimestamp::new(event_ns, now_ns));
+            self.route_mouse_move(position, InputTimestamp { event_ns, ..time });
         }
     }
 
@@ -1757,11 +1763,11 @@ impl ShellState {
     fn handle_mouse_button(&mut self, button: MouseButton, pressed: bool, lparam: LPARAM) {
         self.mouse_client_input();
         let pos_logical = self.client_point_logical([signed_lo_word(lparam) as f32, signed_hi_word(lparam) as f32]);
-        let now = qpc_now_ns();
+        let time = self.mouse_message_time();
         let scale = self.scale.max(0.5) as f32;
         let modifiers = self.refresh_modifiers();
         self.mouse_left_at = None;
-        self.follow_mouse_trail(lparam, now);
+        self.follow_mouse_trail(lparam, time);
         let mut press_grant = None;
         if pressed {
             if self.mouse_buttons_down == 0 {
@@ -1787,7 +1793,7 @@ impl ShellState {
                 self.active_win32_grants.remove(&prev);
             }
         }
-        self.route_mouse_move(pos_logical, InputTimestamp::same(now));
+        self.route_mouse_move(pos_logical, time);
         if pressed && button == MouseButton::Secondary {
             self.sync_content_sink();
             let sink = self.content.sink();
@@ -1795,7 +1801,7 @@ impl ShellState {
                 PointerSource::Mouse { button: MouseButton::Secondary },
                 Some(pos_logical),
                 modifiers,
-                now,
+                time.event_ns,
                 |act| ctk_runtime::router::dispatch_content_action(sink, act),
             );
             if handled {
@@ -1808,7 +1814,7 @@ impl ShellState {
             scale,
             modifiers,
             press_grant,
-            time: InputTimestamp::same(now),
+            time,
         });
     }
 

@@ -18,8 +18,15 @@ pub(crate) fn skipped_points(routed: TrailPoint, newest_first: &[TrailPoint]) ->
     newest_first[..fresh].iter().skip(1).rev().copied().collect()
 }
 
-pub(crate) fn times_between(begin_ns: u64, now_ns: u64, count: usize) -> impl Iterator<Item = u64> {
-    let step = now_ns.saturating_sub(begin_ns) / (count as u64 + 1);
+const SYSTEM_TICK_NS: u64 = 16_000_000;
+
+pub(crate) fn latest_made_ns(tick_ns: u64, now_ns: u64) -> u64 {
+    tick_ns.saturating_add(SYSTEM_TICK_NS).min(now_ns)
+}
+
+pub(crate) fn times_between(routed_ns: u64, first_tick_ns: u64, end_ns: u64, count: usize) -> impl Iterator<Item = u64> {
+    let begin_ns = routed_ns.max(first_tick_ns.saturating_sub(SYSTEM_TICK_NS));
+    let step = end_ns.saturating_sub(begin_ns) / (count as u64 + 1);
     (1..=count as u64).map(move |index| begin_ns + step * index)
 }
 
@@ -53,7 +60,21 @@ mod tests {
 
     #[test]
     fn skipped_points_are_spread_between_the_routed_ones() {
-        assert_eq!(times_between(100, 500, 3).collect::<Vec<_>>(), [200, 300, 400]);
-        assert_eq!(times_between(100, 500, 0).count(), 0);
+        const MS: u64 = 1_000_000;
+        let times = |routed, first_tick, end, count| times_between(routed * MS, first_tick * MS, end * MS, count).map(|ns| ns / MS).collect::<Vec<_>>();
+        assert_eq!(times(100, 90, 140, 3), [110, 120, 130]);
+        assert_eq!(times(100, 90, 140, 0), []);
+        assert_eq!(times(100, 516, 540, 3), [510, 520, 530], "a rest before the first point stays a rest");
+        assert_eq!(times(100, 108, 108, 3), [102, 104, 106], "one clock tick covers several points");
+    }
+
+    #[test]
+    fn a_press_that_waited_leaves_time_for_the_points_after_it() {
+        const MS: u64 = 1_000_000;
+        assert_eq!(latest_made_ns(100 * MS, 105 * MS), 105 * MS);
+        let press = latest_made_ns(100 * MS, 180 * MS);
+        assert_eq!(press, 116 * MS);
+        let points: Vec<_> = times_between(press, 116 * MS, 180 * MS, 3).collect();
+        assert_eq!(points, [132 * MS, 148 * MS, 164 * MS]);
     }
 }

@@ -1042,14 +1042,14 @@ impl ContentEventSink for CapyContentSink {
                 phase,
                 button,
                 position_physical,
-                time_ns,
+                time,
             } => {
                 self.owner.send(OwnerMsg::Pointer {
                     id,
                     phase: to_contact_phase(phase),
                     button: to_pointer_button(button),
                     position_physical,
-                    time_ns,
+                    time,
                 });
             }
             RoutedContentEvent::PointerHover(hover) => {

@@ -8110,6 +8110,7 @@ mod tests {
     use super::*;
     use crate::capy_app::CapyUiEvent;
     use ctk_runtime::state::UiMsg;
+    use ctk_runtime::router::InputTimestamp;
     use crate::owner::{ContactPhase, Demand, PointerButton, WindowCloseState};
     use crate::owner::fixture::OwnerFixture;
     use layer_core::package::codec::{OpenOutcome, open as open_package};
@@ -9163,7 +9164,7 @@ mod tests {
         owner.send(OwnerMsg::RequestBrushSwatches(vec![(deferred, None)]));
         owner.send(OwnerMsg::RequestTileImages(vec![paper.clone()]));
         owner.turn();
-        owner.send(OwnerMsg::Pointer { id: 1, phase: layer_ui::ContactPhase::Down, button: layer_ui::PointerButton::Primary, position_physical: [600.0, 400.0], time_ns: 1_000_000 });
+        owner.send(OwnerMsg::Pointer { id: 1, phase: layer_ui::ContactPhase::Down, button: layer_ui::PointerButton::Primary, position_physical: [600.0, 400.0], time: InputTimestamp::same(1_000_000) });
         owner.turn();
         assert!(owner.session().engine().has_active_stroke(), "the stroke is under way while the swatch decodes");
         owner.hold_lane("capy-pixels", false);
@@ -9852,7 +9853,7 @@ mod tests {
             phase: ContactPhase::Down,
             button: PointerButton::Primary,
             position_physical: [500.0, 400.0],
-            time_ns: t0,
+            time: InputTimestamp::same(t0),
         });
         owner.turn();
         owner.send(OwnerMsg::Pointer {
@@ -9860,7 +9861,7 @@ mod tests {
             phase: ContactPhase::Move,
             button: PointerButton::Primary,
             position_physical: [620.0, 440.0],
-            time_ns: owner.clock.now_ns(),
+            time: InputTimestamp::same(owner.clock.now_ns()),
         });
         owner.turn();
         owner.send(OwnerMsg::Pointer {
@@ -9868,7 +9869,7 @@ mod tests {
             phase: ContactPhase::Up,
             button: PointerButton::Primary,
             position_physical: [660.0, 460.0],
-            time_ns: owner.clock.now_ns(),
+            time: InputTimestamp::same(owner.clock.now_ns()),
         });
         assert!(settle_until(&mut owner, |owner| {
             owner.session().state().document_file.modified && owner.frame_demand() == Demand::Wait
@@ -20462,7 +20463,7 @@ mod tests {
         assert!(settle_until(&mut owner, |owner| owner.frame_demand() == Demand::Wait));
         for (phase, at) in [(ContactPhase::Down, [500.0, 400.0]), (ContactPhase::Move, [620.0, 440.0])] {
             let time_ns = owner.clock.now_ns();
-            owner.send(OwnerMsg::Pointer { id: 1, phase, button: PointerButton::Primary, position_physical: at, time_ns });
+            owner.send(OwnerMsg::Pointer { id: 1, phase, button: PointerButton::Primary, position_physical: at, time: InputTimestamp::same(time_ns) });
             owner.turn();
         }
         owner.dispatch(UiAction::Invoke { command: CommandId::Gallery });

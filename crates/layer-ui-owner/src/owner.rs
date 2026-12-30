@@ -4402,7 +4402,7 @@ impl OwnerLoopState {
             }
             OwnerMsg::Pointer { phase, .. } if !self.rt.workspace_admits(&phase) => {}
             OwnerMsg::Chrome { event, facts, viewport } => { self.rt.chrome_input(event, facts, viewport); }
-            OwnerMsg::Pointer { id, phase, button, position_physical, time_ns } => {
+            OwnerMsg::Pointer { id, phase, button, position_physical, time } => {
                 if phase == ContactPhase::Down {
                     self.rt.stop_pan_momentum();
                     self.rt.focus_canvas_if_needed();
@@ -4413,10 +4413,10 @@ impl OwnerLoopState {
                     kind: PointerKind::Mouse,
                     button,
                     position: position_physical,
-                    time_ns,
-                }) && self.rt.apply_pointer_reply(&reply, time_ns)
+                    time_ns: time.event_ns,
+                }) && self.rt.apply_pointer_reply(&reply, time.receipt_ns)
                 {
-                    self.rt.emit_pointer_pen(phase, position_physical, time_ns, ToolKind::Mouse);
+                    self.rt.emit_pointer_pen(phase, position_physical, time.event_ns, ToolKind::Mouse);
                 }
             }
             OwnerMsg::Pinch { phase, origin_physical, delta_physical, scale, rotation, time_ns, explicit_end } => match phase {
@@ -5911,6 +5911,7 @@ fn pen_surface_contact<R: CanvasRenderer>(session: &mut UiSession<R>, sequence: 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ctk_runtime::router::InputTimestamp;
     use ctk_runtime::state::DisplayRotation;
     use layer_canvas_host::clock::FRAME_NS;
     use layer_canvas_host::pacing::FrameFeedback;
@@ -6072,14 +6073,14 @@ mod tests {
             phase: layer_ui::ContactPhase::Down,
             button: layer_ui::PointerButton::Primary,
             position_physical: [600.0, 400.0],
-            time_ns: 1_000_000,
+            time: InputTimestamp::same(1_000_000),
         });
         owner.send(OwnerMsg::Pointer {
             id: 1,
             phase: layer_ui::ContactPhase::Up,
             button: layer_ui::PointerButton::Primary,
             position_physical: [600.0, 400.0],
-            time_ns: 2_000_000,
+            time: InputTimestamp::same(2_000_000),
         });
         owner.settle(64);
         assert_eq!(owner.action_seq(), 0);
@@ -6109,7 +6110,7 @@ mod tests {
             phase: layer_ui::ContactPhase::Down,
             button: layer_ui::PointerButton::Primary,
             position_physical: [600.0, 400.0],
-            time_ns: 6_000_000,
+            time: InputTimestamp::same(6_000_000),
         });
         owner.turn();
         owner.send(OwnerMsg::DispatchAsync {
@@ -6125,7 +6126,7 @@ mod tests {
             phase: layer_ui::ContactPhase::Up,
             button: layer_ui::PointerButton::Primary,
             position_physical: [600.0, 400.0],
-            time_ns: 7_000_000,
+            time: InputTimestamp::same(7_000_000),
         });
         owner.settle(64);
         assert_eq!(owner.action_seq(), 7);
@@ -6441,7 +6442,7 @@ mod tests {
         owner.settle(64);
         let in_flight = owner.worker.frames_in_flight();
         use std::sync::atomic::AtomicUsize;
-        let pointer = |phase, x: f32, time_ns| OwnerMsg::Pointer { id: 1, phase, button: PointerButton::Primary, position_physical: [x, 400.], time_ns };
+        let pointer = |phase, x: f32, time_ns| OwnerMsg::Pointer { id: 1, phase, button: PointerButton::Primary, position_physical: [x, 400.], time: InputTimestamp::same(time_ns) };
         let now = owner.clock.now_ns();
         owner.send(pointer(ContactPhase::Down, 500., now));
         owner.turn();
@@ -10260,6 +10261,40 @@ mod tests {
     }
 
     #[test]
+    fn mouse_points_that_reach_a_busy_window_together_keep_the_times_they_were_made_at() {
+        use ctk_runtime::router::{InputRouter, RouterInput, dispatch_content_action};
+        use ctk_runtime::state::{RuntimeCore, ShellUiSender};
+        use layer_engine::recording::{self, Event, Record, StopReason};
+        struct NoopWaker;
+        impl LoopWaker for NoopWaker { fn wake(&self) {} fn wait_until(&self, _: Option<u64>) {} }
+        let mut owner = ready_to_paint(super::fixture::OwnerFixture::new([1200, 800]), layer_core::DefaultBrushPreset::GPen);
+        let recording = owner.session().engine().recording.clone();
+        recording.lock().unwrap().start("mouse").unwrap();
+        let sink: Arc<dyn ctk_runtime::router::ContentEventSink> =
+            Arc::new(crate::capy_app::CapyContentSink::new(owner.sender(), Arc::new(crate::capy_app::wayland_pen_device_info)));
+        let core = Arc::new(RuntimeCore::default());
+        core.ui.set_hit_regions(ctk_scene::HitRegionBuilder::new(ctk_scene::CornerCurve::default()).build());
+        let mut router = InputRouter::new(core, CompSender::new(mpsc::channel().0, Arc::new(NoopWaker)), ShellUiSender::from_channel(mpsc::channel().0));
+        let pressed_ns = owner.clock.now_ns();
+        owner.clock.advance_ms(64);
+        let received_ns = owner.clock.now_ns();
+        let time = |ms: u64| InputTimestamp::new(pressed_ns + ms * 1_000_000, received_ns);
+        let (scale, modifiers) = (1., ctk::KeyModifiers::default());
+        let button = |pressed, ms| RouterInput::PointerButton { button: ctk::MouseButton::Primary, pressed, scale, modifiers, press_grant: None, time: time(ms) };
+        let to = |ms: u64| RouterInput::PointerMove { buttons: None, position_logical: [400. + 5. * ms as f32, 400.], scale, modifiers, time: time(ms) };
+        for input in [to(0), button(true, 0), to(16), to(32), to(48), to(64), button(false, 64)] {
+            router.handle(input, |action| dispatch_content_action(Some(&sink), action));
+        }
+        owner.turn();
+        let mut recorder = recording.lock().unwrap();
+        recorder.stop(StopReason::Manual);
+        let made: Vec<_> = recording::read(recorder.bytes().unwrap().as_slice()).unwrap().iter()
+            .filter_map(|record| match record { Record::Predictor(Event::Sample(sample)) => Some(layer_core::StrokePoint::from(*sample).elapsed_micros / 1_000), _ => None })
+            .collect();
+        assert_eq!(made, [0, 16, 32, 48, 64, 64]);
+    }
+
+    #[test]
     fn a_pencil_double_tap_or_squeeze_switches_between_the_brush_and_the_eraser() {
         use content_input::{PencilGesture, PencilPreferredAction, PencilSettings};
         use ctk_runtime::router::{ContentEventSink, RoutedContentEvent};
@@ -12218,7 +12253,7 @@ mod tests {
             phase: ContactPhase::Down,
             button: PointerButton::Primary,
             position_physical: [x, 400.0],
-            time_ns: raf - input_lag,
+            time: InputTimestamp::same(raf - input_lag),
         });
         owner.deliver();
         let _ = owner.render_now();
@@ -12234,7 +12269,7 @@ mod tests {
                 phase: ContactPhase::Move,
                 button: PointerButton::Primary,
                 position_physical: [x, 400.0 + (step as f32 * 0.4).sin() * 12.0],
-                time_ns: raf - input_lag,
+                time: InputTimestamp::same(raf - input_lag),
             });
             owner.deliver();
             let _ = owner.render_now();
@@ -12250,7 +12285,7 @@ mod tests {
             phase: ContactPhase::Up,
             button: PointerButton::Primary,
             position_physical: [x + 12.0, 400.0],
-            time_ns: raf - input_lag,
+            time: InputTimestamp::same(raf - input_lag),
         });
         owner.deliver();
         let first_wake = owner.render_now();
@@ -14199,7 +14234,7 @@ mod tests {
             phase: layer_ui::ContactPhase::Down,
             button: layer_ui::PointerButton::Primary,
             position_physical: [600.0, 400.0],
-            time_ns: 2_000_000,
+            time: InputTimestamp::same(2_000_000),
         });
         owner.send(OwnerMsg::DispatchAsync {
             action: UiAction::SetBrushSize { value: 90.0 },
@@ -14217,7 +14252,7 @@ mod tests {
             phase: layer_ui::ContactPhase::Up,
             button: layer_ui::PointerButton::Primary,
             position_physical: [600.0, 400.0],
-            time_ns: 4_000_000,
+            time: InputTimestamp::same(4_000_000),
         });
         owner.settle(32);
 
@@ -14227,7 +14262,7 @@ mod tests {
             phase: layer_ui::ContactPhase::Down,
             button: layer_ui::PointerButton::Primary,
             position_physical: [620.0, 400.0],
-            time_ns: 5_000_000,
+            time: InputTimestamp::same(5_000_000),
         });
         owner.send(OwnerMsg::DispatchAsync {
             action: layer_ui::ControlInput::activate(r2, UiAction::SetToolSetting { id: "size".into(), value: 25.0 }),
@@ -14243,7 +14278,7 @@ mod tests {
             phase: layer_ui::ContactPhase::Up,
             button: layer_ui::PointerButton::Primary,
             position_physical: [620.0, 400.0],
-            time_ns: 7_000_000,
+            time: InputTimestamp::same(7_000_000),
         });
         owner.settle(32);
 
@@ -14368,7 +14403,7 @@ mod tests {
             phase: layer_ui::ContactPhase::Down,
             button: layer_ui::PointerButton::Primary,
             position_physical: [610.0, 410.0],
-            time_ns: 20_000_000,
+            time: InputTimestamp::same(20_000_000),
         })
         .unwrap();
         tx.send(OwnerMsg::DispatchAsync {
@@ -15109,7 +15144,7 @@ mod tests {
     }
 
     fn browser_pointer(phase: ContactPhase, x: f32, time_ns: u64) -> OwnerMsg {
-        OwnerMsg::Pointer { id: 1, phase, button: PointerButton::Primary, position_physical: [x, 400.], time_ns }
+        OwnerMsg::Pointer { id: 1, phase, button: PointerButton::Primary, position_physical: [x, 400.], time: InputTimestamp::same(time_ns) }
     }
 
     #[test]
@@ -15266,7 +15301,7 @@ mod tests {
                 pressed: true, input_ns: 0, divider: None,
             },
             OwnerMsg::Pinch { phase: GesturePhase::Begin, origin_physical: [600., 400.], delta_physical: [0.; 2], scale: 1.0, rotation: 0.0, time_ns: 0, explicit_end: false },
-            OwnerMsg::Pointer { id: 1, phase: ContactPhase::Down, button: PointerButton::Primary, position_physical: [600., 400.], time_ns: 0 },
+            OwnerMsg::Pointer { id: 1, phase: ContactPhase::Down, button: PointerButton::Primary, position_physical: [600., 400.], time: InputTimestamp::same(0) },
             OwnerMsg::Touch(vec![crate::owner_state::CanvasTouch {
                 id: 1, phase: ContactPhase::Down, position_physical: [600., 400.],
                 time: ctk_runtime::router::InputTimestamp::same(0),
@@ -16074,7 +16109,7 @@ mod tests {
                         cancel_reason: layer_ui::TouchCancelReason::Rollback, navigation_only: false,
                     }])
                 } else {
-                    OwnerMsg::Pointer { id: 1, phase, button: PointerButton::Primary, position_physical, time_ns }
+                    OwnerMsg::Pointer { id: 1, phase, button: PointerButton::Primary, position_physical, time: InputTimestamp::same(time_ns) }
                 });
                 owner.turn();
             }
@@ -19888,7 +19923,7 @@ mod tests {
                         phase,
                         button: PointerButton::Primary,
                         position_physical: pos,
-                        time_ns: h.owner.clock.now_ns(),
+                        time: InputTimestamp::same(h.owner.clock.now_ns()),
                     });
                     h.owner.turn();
                 }
@@ -21296,7 +21331,7 @@ mod tests {
                         forwarded += 1;
                         owner.send(OwnerMsg::Contact { batch, info: Arc::clone(pen_info) });
                     }
-                    RouterAction::ContentPointer { id, phase, button, position_physical, time_ns } => {
+                    RouterAction::ContentPointer { id, phase, button, position_physical, time } => {
                         forwarded += 1;
                         owner.send(OwnerMsg::Pointer {
                             id,
@@ -21313,7 +21348,7 @@ mod tests {
                                 ctk::MouseButton::Other => layer_ui::PointerButton::Other,
                             },
                             position_physical,
-                            time_ns,
+                            time,
                         });
                     }
                     RouterAction::ContentEndHeldPens => {
