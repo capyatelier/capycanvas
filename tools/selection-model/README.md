@@ -23,7 +23,7 @@ every training picture, and the weights it starts from.
 | `model.py`, `checker.py`, `shrink.py`, `train.py`, `recipe.json` | The network, 4-bit rounding, training and its settings |
 | `train_outline.py`, `outline-recipe.json`, `blend.py` | Training of the lasso part, and averaging of trainings |
 | `evaluate.py` | Scores a set of weights |
-| `scenes/` | Zones, fixed gestures, rules, and Python check for the three starter paintings |
+| `scenes/` | Zones, fixed gestures, rules, known misses, and Python check for the three starter paintings |
 | `export.py`, `make_look_fixture.py` | Pack weights into the file the app ships, and write the answers its tests expect |
 | `weights/` | The weights training starts from, and the trained ones |
 

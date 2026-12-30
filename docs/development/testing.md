@@ -105,6 +105,7 @@ host guide describes.
 | Presentation and submission | The vendored wgpu-core surface tests with `RUSTFLAGS='--cfg wgpu_validate_locks'`, with and without the `trace` feature ([vendored crates](../../vendor/README.md)); renderer `submission::tests`. Measure navigation and brush rows separately. |
 | Pen tilt | Engine `projected_tilt` and `dry_pose_keys_use_physical_inclination_independent_of_azimuth`. |
 | Panels, bridges and squircles | Shared `panel_bridges::tests` and `divider_geometry_`; renderer `panel_geometry::tests`. |
+| Paint selection on starter paintings | Hardware GPU `cargo test --locked -p layer-render-wgpu --test selection_scenes -- --nocapture` (`SELECTION_SCENES=all` runs all 7 gestures per object). |
 
 Tab sizing: `cargo test --locked -p layer-ui tab_measurement_tests`.
 

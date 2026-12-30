@@ -5,6 +5,10 @@ __pycache__/
 !recipe.json
 !outline-recipe.json
 !refiner-recipe.json
+!scenes/scenes.json
+!scenes/gestures.json
+!scenes/known-misses.json
+scenes/out/
 weights/*
 !weights/start.safetensors
 !weights/selection.safetensors

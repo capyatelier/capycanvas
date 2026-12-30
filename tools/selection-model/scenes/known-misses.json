@@ -1,0 +1,31 @@
+{
+  "architectonic": {
+    "lower right ground": [3],
+    "right pink shape": [4],
+    "top gray shape": [1, 3, 5, 6]
+  },
+  "still-life": {
+    "cucumber": [0, 1, 2, 3, 4, 5, 6],
+    "front of the ledge": [1, 2, 4],
+    "left string": [0, 1, 2, 3, 4, 5],
+    "left wall": [1, 2],
+    "melon": [3, 6],
+    "right string": [0, 1, 2, 3, 4, 5, 6]
+  },
+  "suspension-bridge": {
+    "cliff side trees": [0, 1, 2, 3, 4, 5, 6],
+    "far right tree": [0, 1, 2, 3, 4],
+    "high bird": [6],
+    "left cliff": [1, 2, 3, 4],
+    "left foliage": [1, 4],
+    "lower mountain": [1, 2, 3, 4, 5],
+    "lower ropes": [0, 1, 2, 4],
+    "middle cloud": [4, 6],
+    "middle firs": [1, 6],
+    "peach mist": [0, 1, 2, 3, 4, 5, 6],
+    "sky": [0, 1, 2, 3, 4, 5],
+    "straw load": [0, 1, 2, 3, 4, 5, 6],
+    "tall fir": [1, 2, 3, 4, 5],
+    "walkway": [0, 1, 2, 3, 4, 5, 6]
+  }
+}
