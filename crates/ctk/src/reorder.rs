@@ -1,7 +1,7 @@
 use ctk_scene::{Radii, Rect, ShapeKind};
 
 use crate::component::GestureOffers;
-use crate::dispatch::{PointerEvent, PointerPhase, PointerSource};
+use crate::dispatch::{PointerEvent, PointerPhase, PointerSource, PressId};
 use crate::drag::DirectDrag;
 use crate::paint::{OverlayScope, PaintCtx};
 use crate::style::{Border, ReorderCatalog};
@@ -78,25 +78,29 @@ pub enum PullStep { Pending, Pulled, Following, Released, Clicked, Cancelled }
 pub struct PullOut {
     origin: [f32; 2],
     source: Rect,
-    contact: PointerSource,
+    press: PressId,
     moved: bool,
     pulled: bool,
 }
 
 impl PullOut {
     pub fn press(event: &PointerEvent, source: Rect) -> Self {
-        Self { origin: event.pos, source, contact: event.source, moved: false, pulled: false }
+        Self { origin: event.pos, source, press: event.press_or_alloc(), moved: false, pulled: false }
     }
 
-    pub fn contact(&self) -> PointerSource { self.contact }
+    pub fn press_id(&self) -> PressId { self.press }
     pub fn is_pulled(&self) -> bool { self.pulled }
 
     pub fn track(&mut self, event: &PointerEvent) -> PullStep {
-        if event.source != self.contact { return PullStep::Pending; }
+        self.track_if(event, true)
+    }
+
+    pub fn track_if(&mut self, event: &PointerEvent, can_pull: bool) -> PullStep {
+        if !event.belongs_to(self.press) { return PullStep::Pending; }
         self.moved |= event.moved_past(self.origin);
         match event.phase {
             PointerPhase::Move if self.pulled => PullStep::Following,
-            PointerPhase::Move if self.moved && !self.source.contains(event.pos) => {
+            PointerPhase::Move if can_pull && self.moved && !self.source.contains(event.pos) => {
                 self.pulled = true;
                 PullStep::Pulled
             }
@@ -118,7 +122,7 @@ pub enum SpringLoad { Idle, Due(u64), Open }
 pub struct ReorderDrag<S> {
     pub drag: DirectDrag<S>,
     pub grab: Rect,
-    contact: PointerSource,
+    press: PressId,
     moved_ns: u64,
     rest: Option<(usize, u64)>,
     spring: Option<(u64, Option<u64>)>,
@@ -126,11 +130,12 @@ pub struct ReorderDrag<S> {
 
 impl<S> ReorderDrag<S> {
     pub fn pickup(source: S, event: &PointerEvent, grab: Rect) -> Self {
-        Self { drag: DirectDrag::pointer(source, event, [grab.x, grab.y]), grab, contact: event.source, moved_ns: event.now_ns, rest: None, spring: None }
+        Self { drag: DirectDrag::pointer(source, event, [grab.x, grab.y]), grab, press: event.press_or_alloc(), moved_ns: event.now_ns, rest: None, spring: None }
     }
 
     pub fn source(&self) -> &S { &self.drag.payload }
-    pub fn contact(&self) -> PointerSource { self.contact }
+    pub fn press_id(&self) -> PressId { self.press }
+    pub fn contact(&self) -> PointerSource { self.press.source }
     pub fn press(&self) -> [f32; 2] { self.drag.origin() }
     pub fn point(&self) -> [f32; 2] { self.drag.current() }
     pub fn is_released(&self) -> bool { self.drag.is_released() }
@@ -142,7 +147,7 @@ impl<S> ReorderDrag<S> {
     }
 
     pub fn track(&mut self, event: &PointerEvent, seq: impl FnOnce() -> u64) -> Update<ReorderStep> {
-        if self.drag.is_released() || self.contact != event.source { return Update::ignored(); }
+        if self.drag.is_released() || !event.belongs_to(self.press) { return Update::ignored(); }
         match event.phase {
             PointerPhase::Down => Update::consumed(),
             PointerPhase::Move => {

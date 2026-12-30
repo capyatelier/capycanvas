@@ -1,6 +1,6 @@
 use ctk_scene::CursorIcon;
 
-use crate::dispatch::PointerSource;
+use crate::dispatch::{PointerSource, PressId};
 use crate::text_edit::KeyModifiers;
 
 pub const LONG_PRESS_NS: u64 = contact_gestures::DEFAULT_HOLD_MS as u64 * 1_000_000;
@@ -100,6 +100,7 @@ pub const fn allows_long_press(source: PointerSource) -> bool {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct LongPressEvent {
     pub source: PointerSource,
+    pub press: PressId,
     pub pos: [f32; 2],
     pub modifiers: KeyModifiers,
     pub now_ns: u64,

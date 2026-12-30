@@ -1061,7 +1061,7 @@ impl PanelModule for ToolSettingsPanel {
             }
         }
         if let PanelEvent::Pointer { event: ev, part, hit_rect, ctx } = &event {
-            if let Some((source_id, drag)) = self.bar_drag.as_mut().filter(|(_, drag)| drag.is_owned_by(ev.source)) {
+            if let Some((source_id, drag)) = self.bar_drag.as_mut().filter(|(_, drag)| drag.is_owned_by(ev)) {
                 let source_id = *source_id;
                 let (mut update, step) = drag.track(ev, &mut self.scroll);
                 match step {
@@ -1089,7 +1089,7 @@ impl PanelModule for ToolSettingsPanel {
                 return update;
             }
             if let Some(PanelPart::BarReorderGrip { id, index, row_top, pitch, count, node }) = part {
-                if !ev.yields_to(self.bar_drag.as_ref().map(|(_, drag)| drag.contact())) && ctk::Pickup::Immediate.lifts(ev) {
+                if !ev.yields_to(self.bar_drag.as_ref().map(|(_, drag)| drag.press_id())) && ctk::Pickup::Immediate.lifts(ev) {
                     let geometry = OrderedListGeometry {
                         origin_y: row_top - (*index as f32) * pitch,
                         first: 0,

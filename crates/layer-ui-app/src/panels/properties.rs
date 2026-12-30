@@ -167,7 +167,7 @@ impl<'a> PropertyBinding<'a> {
 }
 
 pub(super) struct CurveDrag {
-    source: ctk::PointerSource,
+    press: ctk::PressId,
     layer_id: u64,
     key: String,
     epoch: u64,
@@ -237,9 +237,9 @@ impl PropertiesPanel {
         match event.phase {
             PointerPhase::Down => {
                 let Some(PanelPart::CurvePlot { layer_id, key, epoch, inset, points, .. }) = part else { return None };
-                if curve_drag.as_ref().is_some_and(|d| event.yields_to(d.source)) { return Some(Update::consumed()); }
+                if curve_drag.as_ref().is_some_and(|d| event.yields_to(d.press)) { return Some(Update::consumed()); }
                 let pick_radius = layer_ui_kit::pointer_kind(event.source).map(layer_ui::curve_pick_radius);
-                let mut drag = CurveDrag { source: event.source, layer_id: *layer_id, key: key.clone(), epoch: *epoch, inset: *inset, rect, points: *points, pick_radius, contact: None };
+                let mut drag = CurveDrag { press: event.press_or_alloc(), layer_id: *layer_id, key: key.clone(), epoch: *epoch, inset: *inset, rect, points: *points, pick_radius, contact: None };
                 if event.is_double_click() && let Some(first) = event.double_click_first() {
                     return Some(remove_update(last_points, &drag, None, first));
                 }
@@ -252,8 +252,8 @@ impl PropertiesPanel {
                 *curve_drag = Some(drag);
                 Some(Update::intent(msg).with_capture())
             }
-            PointerPhase::Move => curve_drag.as_ref().filter(|d| d.source == event.source).map(|d| Update::intent(d.contact_msg(ContactPhase::Move, event.pos))),
-            PointerPhase::Up => curve_drag.take_if(|d| d.source == event.source).map(|d| {
+            PointerPhase::Move => curve_drag.as_ref().filter(|d| event.belongs_to(d.press)).map(|d| Update::intent(d.contact_msg(ContactPhase::Move, event.pos))),
+            PointerPhase::Up => curve_drag.take_if(|d| event.belongs_to(d.press)).map(|d| {
                 if event.is_double_click() && let Some(first) = event.double_click_first() {
                     let fallback = d.contact.map(|id| {
                         let up_ui = UiAction::CurveEditor {
@@ -267,7 +267,7 @@ impl PropertiesPanel {
                 *last_points = d.points;
                 Update::intent(d.contact_msg(ContactPhase::Up, event.pos)).with_release()
             }),
-            PointerPhase::Cancel | PointerPhase::Leave => curve_drag.take_if(|d| d.source == event.source)
+            PointerPhase::Cancel | PointerPhase::Leave => curve_drag.take_if(|d| event.belongs_to(d.press))
                 .map(|d| Update::intent(d.contact_msg(ContactPhase::Cancel, event.pos)).with_release()),
         }
     }

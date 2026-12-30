@@ -205,6 +205,19 @@ pub(crate) fn additional_contact_reach(layout: &crate::host::LayoutTree, hit: Lo
     Some(ctk_scene::Rect::new(x - half, y - half, half * 2., half * 2.))
 }
 
+pub(crate) fn shares_chord_target(layout: &crate::host::LayoutTree, first: LocalHit, second: LocalHit) -> bool {
+    match (layout.parts.bubble(first), layout.parts.bubble(second)) {
+        (Some(a), Some(b)) => {
+            a.id() == b.id()
+                && !matches!(
+                    (a, b),
+                    (BubblePart::Ring { ring_index: i, .. }, BubblePart::Ring { ring_index: j, .. }) if i != j
+                )
+        }
+        _ => true,
+    }
+}
+
 pub(crate) fn menu_opener(id: u32) -> accesskit::NodeId {
     BubbleA11y::new(a11y::WORKSPACE_CONTAINER_NODE_ID, id, BUBBLE_NODE_BASE).root
 }
@@ -1735,6 +1748,164 @@ mod tests {
     }
 
     #[test]
+    fn bubble_tap_rejects_past_slop_inside_target_back_and_displaced_up() {
+        use super::BubblePart;
+        use ctk_scene::Rect;
+
+        let mut session = make_session();
+        let color_grab = control_grab(ToolbarControl::Color)(&mut session);
+        let face_grab = session.state().workspace.layout.panels.iter().find_map(|cfg| {
+            let layer_ui::PanelContent::Toolbar { tiles, .. } = &cfg.content else { return None };
+            tiles.iter().find(|t| t.control == ToolbarControl::Panel { panel: layer_ui::Panel::Layers })
+                .map(|t| BubbleGrab::Tile { panel: cfg.id, tile: t.id })
+        }).expect("Layers tile in Painter layout");
+        let brush_id = spawn_bubble(&mut session, face_grab, [780., 360.]);
+        let _ = session.dispatch(UiAction::Bubble { action: BubbleAction::Close { id: brush_id } });
+        let face_snapshot = snap(&mut session, None, 1);
+
+        let color_id = spawn_bubble(&mut session, color_grab, [520., 420.]);
+        let view = session.bubbles().into_iter().find(|b| b.id == color_id).unwrap();
+        session.dispatch(UiAction::Bubble { action: BubbleAction::SetOptions { id: color_id, options: layer_ui::BubbleOptions { palette: true, ..view.options } } }).unwrap();
+        let view = session.bubbles().into_iter().find(|b| b.id == color_id).unwrap();
+        let bead = view.beads.iter().find(|b| b.placement.bead == layer_ui::Bead::Palettes).expect("palettes bead").placement.center;
+        for phase in [ContactPhase::Down, ContactPhase::Up] {
+            session.dispatch(UiAction::Bubble { action: BubbleAction::Beads { id: color_id, phase, position: bead } }).unwrap();
+        }
+        let pill_snapshot = snap(&mut session, None, 2);
+
+        let build_host = |s: &Arc<UiSnapshot>| {
+            let mut host = WorkspaceHost::new();
+            host.update_snapshot(s.clone(), 0);
+            let _ = host.build_scene(VIEW, 1., Some(true), 0);
+            host
+        };
+        let pill_probe = build_host(&pill_snapshot);
+        let face_probe = build_host(&face_snapshot);
+        let find_part = |host: &WorkspaceHost, label: &str, pred: &dyn Fn(BubblePart) -> bool| -> Rect {
+            host.latest_layout().hits.iter_entries().find_map(|(r, _, _, hit)| {
+                host.latest_layout().parts.bubble(*hit).filter(|&p| pred(p)).map(|_| *r)
+            }).unwrap_or_else(|| panic!("missing bubble target rect: {label}"))
+        };
+        let name_rect = find_part(&pill_probe, "palette_name", &|p| p == BubblePart::PaletteMenu { id: color_id });
+        let prev_rect = find_part(&pill_probe, "palette_prev", &|p| p == BubblePart::PaletteStep { id: color_id, step: -1 });
+        let next_rect = find_part(&pill_probe, "palette_next", &|p| p == BubblePart::PaletteStep { id: color_id, step: 1 });
+        let face_rect = find_part(&face_probe, "blocked_face", &|p| p == BubblePart::Face { id: brush_id });
+        let (pull_pos, pull_is_header) = face_probe.latest_layout().hits.iter_entries().find_map(|(r, _, _, hit)| {
+            face_probe.latest_layout().parts.with_header(*hit, |h| match h {
+                crate::header::HeaderPart::Item { item: layer_ui::HeaderItem::Tool { control }, .. }
+                    if layer_ui::BubbleSource::for_control(*control).is_some() =>
+                {
+                    Some(([r.x + r.width * 0.5, r.y + r.height * 0.5], true))
+                }
+                _ => None,
+            }).flatten().or_else(|| {
+                face_probe.latest_layout().parts.with_panel(*hit, |_, part| match part {
+                    crate::panels::PanelPart::ToolbarTile { control, .. }
+                        if layer_ui::BubbleSource::for_control(*control).is_some() =>
+                    {
+                        Some(([r.x + r.width * 0.5, r.y + r.height * 0.5], false))
+                    }
+                    _ => None,
+                }).flatten()
+            })
+        }).expect("pullable tool tile or header tool");
+        let pull_dest = [VIEW[0] * 0.5, VIEW[1] * 0.5];
+
+        let span = |r: Rect, dx: f32| -> ([f32; 2], [f32; 2]) {
+            let cy = r.y + r.height * 0.5;
+            let start = [r.x + (r.width - dx).max(2.0) * 0.5, cy];
+            let end = [start[0] + dx, cy];
+            assert!(r.contains(start) && r.contains(end), "points {start:?}..{end:?} must stay inside {r:?}");
+            (start, end)
+        };
+        let cases = [
+            ("palette_name", &pill_snapshot, span(name_rect, 20.0), false),
+            ("palette_prev", &pill_snapshot, span(prev_rect, 12.0), false),
+            ("palette_next", &pill_snapshot, span(next_rect, 12.0), false),
+            ("blocked_face", &face_snapshot, span(face_rect, 14.0), true),
+        ];
+
+        let mut failures = Vec::new();
+        for (target_name, target_snap, (start, end), block_drag) in cases {
+            for is_touch in [false, true] {
+                let dev = if is_touch { "finger" } else { "mouse" };
+                let send = |host: &mut WorkspaceHost, phase: ContactPhase, pos: [f32; 2], now: u64| -> Vec<UiAction> {
+                    if is_touch {
+                        host.touch_event(1, phase, pos, VIEW, now)
+                    } else {
+                        host.pointer_event(phase, PointerButton::Primary, pos, VIEW, now)
+                    }.into_ui_actions().collect()
+                };
+                let start_blocker = |host: &mut WorkspaceHost, now: &mut u64| {
+                    if !block_drag { return; }
+                    *now += 10_000_000;
+                    if is_touch {
+                        let _ = host.pointer_event(ContactPhase::Down, PointerButton::Primary, pull_pos, VIEW, *now);
+                        *now += 10_000_000;
+                        let _ = host.pointer_event(ContactPhase::Move, PointerButton::Primary, pull_dest, VIEW, *now);
+                    } else {
+                        let _ = host.touch_event(2, ContactPhase::Down, pull_pos, VIEW, *now);
+                        if !pull_is_header {
+                            let due = host.next_timer_ns().unwrap_or(*now).max(*now + ctk::LONG_PRESS_NS);
+                            *now = due;
+                            let _ = host.tick_timers(*now);
+                        }
+                        *now += 10_000_000;
+                        let _ = host.touch_event(2, ContactPhase::Move, [pull_pos[0], pull_pos[1] + 24.0], VIEW, *now);
+                        *now += 10_000_000;
+                        let _ = host.touch_event(2, ContactPhase::Move, pull_dest, VIEW, *now);
+                    }
+                    assert!(host.is_dragging_bubble(), "{target_name}/{dev}: blocker pull must be dragging");
+                };
+                let triggered = |host: &WorkspaceHost, acts: &[UiAction]| -> bool {
+                    match target_name {
+                        "palette_name" => open_menu(host) == Some(layer_ui::ContextTarget::BubblePalettes { id: color_id }),
+                        "palette_prev" => acts.iter().any(|a| matches!(a, UiAction::Bubble { action: BubbleAction::Palette { id, step: -1 } } if *id == color_id)),
+                        "palette_next" => acts.iter().any(|a| matches!(a, UiAction::Bubble { action: BubbleAction::Palette { id, step: 1 } } if *id == color_id)),
+                        "blocked_face" => acts.iter().any(|a| matches!(a, UiAction::Bubble { action: BubbleAction::Tap { id, .. } } if *id == brush_id)),
+                        _ => unreachable!(),
+                    }
+                };
+
+                {
+                    let mut host = build_host(target_snap);
+                    let mut now = 1_000_000_000;
+                    start_blocker(&mut host, &mut now);
+                    now += 10_000_000;
+                    let mut acts = send(&mut host, ContactPhase::Down, start, now);
+                    now += 10_000_000;
+                    acts.extend(send(&mut host, ContactPhase::Up, start, now));
+                    if !triggered(&host, &acts) {
+                        failures.push(format!("{target_name}/{dev} (plain_tap): failed to trigger (acts={acts:?})"));
+                    }
+                }
+
+                for (kind, moves, up_pos, expect_trigger) in [
+                    ("past_slop_inside", vec![end], end, false),
+                    ("past_slop_and_back", vec![end, start], start, !block_drag),
+                    ("displaced_up_no_move", vec![], end, false),
+                ] {
+                    let mut host = build_host(target_snap);
+                    let mut now = 1_000_000_000;
+                    start_blocker(&mut host, &mut now);
+                    now += 10_000_000;
+                    let mut acts = send(&mut host, ContactPhase::Down, start, now);
+                    for p in moves {
+                        now += 10_000_000;
+                        acts.extend(send(&mut host, ContactPhase::Move, p, now));
+                    }
+                    now += 10_000_000;
+                    acts.extend(send(&mut host, ContactPhase::Up, up_pos, now));
+                    if triggered(&host, &acts) != expect_trigger {
+                        failures.push(format!("{target_name}/{dev} ({kind}): expected triggered={expect_trigger} (acts={acts:?}, menu={:?})", open_menu(&host)));
+                    }
+                }
+            }
+        }
+        assert!(failures.is_empty(), "bubble tap slop regressions:\n{}", failures.join("\n"));
+    }
+
+    #[test]
     fn a_running_stroke_fades_its_bubbles_out_of_reach_until_after_it_ends() {
         let vp = [1600., 1000.];
         let mut session = make_session();
@@ -2434,5 +2605,539 @@ mod tests {
             let _ = host.build_scene(vp, 1.0, Some(true), t);
             check_at_old_place(&host, "one second later");
         }
+    }
+
+    #[test]
+    fn second_finger_on_another_bubble_ring_does_not_pinch_or_cancel_first_ring() {
+        let vp = [1600.0, 1000.0];
+        let mut session = make_session();
+        let brush_id = spawn_bubble(
+            &mut session,
+            BubbleGrab::Variant { variant: ToolVariant::BrushPreset { id: layer_core::DefaultBrushPreset::Charcoal as u32 } },
+            [600.0, 400.0],
+        );
+        let s0 = snap(&mut session, None, 1);
+        let pres0 = s0.bubbles.iter().find(|b| b.view.id == brush_id).expect("brush bubble");
+        if pres0.view.rings.is_empty() {
+            let _ = session.dispatch(UiAction::Bubble {
+                action: BubbleAction::ToggleSliders { id: brush_id },
+            });
+        }
+        let s1 = snap(&mut session, Some(&s0), 2);
+        let pres = s1.bubbles.iter().find(|b| b.view.id == brush_id).expect("brush bubble");
+        assert!(pres.view.rings.len() >= 2 && pres.view.rings[0].enabled && pres.view.rings[1].enabled);
+        let center = s1.bubble_placements.iter().find(|p| p.id == brush_id).unwrap().center;
+        let arc0 = pres.view.rings[0].arc;
+        let arc1 = pres.view.rings[1].arc;
+        let pt = |arc: layer_ui::RingArc, t: f32| {
+            let local = arc.point(t);
+            [center[0] + local[0], center[1] + local[1]]
+        };
+        let (p0_start, p0_mid, p0_end) = (pt(arc0, 0.35), pt(arc0, 0.55), pt(arc0, 0.80));
+        let (p1_start, p1_move) = (pt(arc1, 0.35), pt(arc1, 0.65));
+
+        let mut host = WorkspaceHost::new();
+        host.update_snapshot(s1, 0);
+        let _ = host.build_scene(vp, 1.0, Some(true), 0);
+
+        let mut base_ms = 1_000u64;
+        for delay_ms in [20u64, 600u64] {
+            let mut actions = Vec::new();
+            let mut send = |finger: u64, phase: ContactPhase, pos: [f32; 2], ms: u64| {
+                actions.extend(host.touch_event(finger, phase, pos, vp, ms * 1_000_000).into_ui_actions());
+            };
+            send(1, ContactPhase::Down, p0_start, base_ms);
+            send(1, ContactPhase::Move, p0_mid, base_ms + 10);
+            send(2, ContactPhase::Down, p1_start, base_ms + delay_ms);
+            send(2, ContactPhase::Move, p1_move, base_ms + delay_ms + 15);
+            send(2, ContactPhase::Up, p1_move, base_ms + delay_ms + 30);
+            send(1, ContactPhase::Move, p0_end, base_ms + delay_ms + 45);
+            send(1, ContactPhase::Up, p0_end, base_ms + delay_ms + 60);
+
+            assert!(
+                !actions.iter().any(|a| matches!(a, UiAction::Bubble { action: BubbleAction::Drag { .. } })),
+                "delay_ms={delay_ms}: second finger on Ring 1 must not start a bubble pinch: {actions:?}"
+            );
+            assert!(
+                !actions.iter().any(|a| matches!(a, UiAction::Bubble { action: BubbleAction::Ring { phase: ContactPhase::Cancel, .. } })),
+                "delay_ms={delay_ms}: second finger on Ring 1 must not cancel Ring 0: {actions:?}"
+            );
+            let ring_phases: Vec<ContactPhase> = actions.iter().filter_map(|a| match a {
+                UiAction::Bubble { action: BubbleAction::Ring { id, phase, .. } } if *id == brush_id => Some(*phase),
+                _ => None,
+            }).collect();
+            assert_eq!(ring_phases.first(), Some(&ContactPhase::Down), "delay_ms={delay_ms}: {ring_phases:?}");
+            assert_eq!(ring_phases.last(), Some(&ContactPhase::Up), "delay_ms={delay_ms}: {ring_phases:?}");
+            assert!(
+                ring_phases.iter().filter(|&&p| p == ContactPhase::Move).count() >= 2,
+                "delay_ms={delay_ms}: Ring 0 must continue moving after second finger on Ring 1: {ring_phases:?}"
+            );
+            base_ms += 2_000;
+        }
+    }
+
+    #[test]
+    fn mouse_on_ring_zero_keeps_its_setting_when_finger_touches_ring_one() {
+        let vp = [1600.0, 1000.0];
+        let mut session = make_session();
+        let brush_id = spawn_bubble(
+            &mut session,
+            BubbleGrab::Variant { variant: ToolVariant::BrushPreset { id: layer_core::DefaultBrushPreset::Charcoal as u32 } },
+            [600.0, 400.0],
+        );
+        let s0 = snap(&mut session, None, 1);
+        if s0.bubbles.iter().find(|b| b.view.id == brush_id).unwrap().view.rings.is_empty() {
+            let _ = session.dispatch(UiAction::Bubble { action: BubbleAction::ToggleSliders { id: brush_id } });
+        }
+        let s1 = snap(&mut session, Some(&s0), 2);
+        let pres = s1.bubbles.iter().find(|b| b.view.id == brush_id).expect("brush bubble");
+        assert!(pres.view.rings.len() >= 2 && pres.view.rings[0].enabled && pres.view.rings[1].enabled);
+        let initial_fills = [pres.view.rings[0].fill, pres.view.rings[1].fill];
+        let center = s1.bubble_placements.iter().find(|p| p.id == brush_id).unwrap().center;
+        let pt = |arc: layer_ui::RingArc, t: f32| {
+            let l = arc.point(t);
+            [center[0] + l[0], center[1] + l[1]]
+        };
+        let (arc0, arc1) = (pres.view.rings[0].arc, pres.view.rings[1].arc);
+        let r0_start = pt(arc0, 0.25);
+        let r0_end = pt(arc0, 0.85);
+        let r1_start = pt(arc1, 0.20);
+        let r1_end = pt(arc1, 0.85);
+
+        let mut host = WorkspaceHost::new();
+        host.update_snapshot(s1.clone(), 0);
+        let _ = host.build_scene(vp, 1.0, Some(true), 0);
+
+        let apply = |session: &mut UiSession<StubRenderer>, out: crate::UiEventOutcome| {
+            for a in out.into_ui_actions() {
+                session.dispatch(a).unwrap();
+            }
+        };
+        let o1 = host.pointer_event(ContactPhase::Down, PointerButton::Primary, r0_start, vp, 10_000_000);
+        apply(&mut session, o1);
+        let o2 = host.touch_event(1, ContactPhase::Down, r1_start, vp, 20_000_000);
+        assert!(o2.ui_actions().next().is_none(), "second value control must not be admitted: {:?}", o2.ops);
+        let o3 = host.touch_event(1, ContactPhase::Move, r1_end, vp, 30_000_000);
+        assert!(o3.ui_actions().next().is_none());
+        let o4 = host.pointer_event(ContactPhase::Move, PointerButton::Primary, r0_end, vp, 40_000_000);
+        apply(&mut session, o4);
+        let o5 = host.pointer_event(ContactPhase::Up, PointerButton::Primary, r0_end, vp, 50_000_000);
+        apply(&mut session, o5);
+        let o6 = host.touch_event(1, ContactPhase::Up, r1_end, vp, 60_000_000);
+        assert!(o6.ui_actions().next().is_none());
+
+        let s2 = snap(&mut session, Some(&s1), 3);
+        let after = s2.bubbles.iter().find(|b| b.view.id == brush_id).unwrap();
+        assert!((after.view.rings[0].fill - 0.85).abs() < 0.08, "ring 0 must reflect mouse release: {:?}", after.view.rings[0].fill);
+        assert!((after.view.rings[1].fill - initial_fills[1]).abs() < 1e-4, "ring 1 must stay unchanged: {} vs {}", after.view.rings[1].fill, initial_fills[1]);
+    }
+
+    #[test]
+    fn two_rings_stay_apart_while_ring_and_face_pinch_and_move_in_both_orders() {
+        let vp = [1600.0, 1000.0];
+        let make_brush_bubble = || {
+            let mut session = make_session();
+            let id = spawn_bubble(
+                &mut session,
+                BubbleGrab::Variant { variant: ToolVariant::BrushPreset { id: layer_core::DefaultBrushPreset::Charcoal as u32 } },
+                [600.0, 400.0],
+            );
+            let s0 = snap(&mut session, None, 1);
+            if s0.bubbles.iter().find(|b| b.view.id == id).unwrap().view.rings.is_empty() {
+                let _ = session.dispatch(UiAction::Bubble { action: BubbleAction::ToggleSliders { id } });
+            }
+            let s1 = snap(&mut session, Some(&s0), 2);
+            let mut host = WorkspaceHost::new();
+            host.update_snapshot(s1.clone(), 0);
+            let _ = host.build_scene(vp, 1.0, Some(true), 0);
+            (session, host, id, s1)
+        };
+        let pt = |center: [f32; 2], arc: layer_ui::RingArc, t: f32| {
+            let l = arc.point(t);
+            [center[0] + l[0], center[1] + l[1]]
+        };
+
+        for (first_ring, second_ring) in [(0usize, 1usize), (1usize, 0usize)] {
+            let (mut session, mut host, id, s1) = make_brush_bubble();
+            let pres = s1.bubbles.iter().find(|b| b.view.id == id).unwrap();
+            let center = s1.bubble_placements.iter().find(|p| p.id == id).unwrap().center;
+            let initial_fills = [pres.view.rings[0].fill, pres.view.rings[1].fill];
+            let a_start = pt(center, pres.view.rings[first_ring].arc, 0.25);
+            let a_end = pt(center, pres.view.rings[first_ring].arc, 0.85);
+            let b_start = pt(center, pres.view.rings[second_ring].arc, 0.25);
+            let b_end = pt(center, pres.view.rings[second_ring].arc, 0.85);
+
+            let mut t = 1_000_000_000u64;
+            let mut send = |finger: u64, phase: ContactPhase, pos: [f32; 2], dt_ms: u64| {
+                t += dt_ms * 1_000_000;
+                for a in host.touch_event(finger, phase, pos, vp, t).into_ui_actions() {
+                    session.dispatch(a).unwrap();
+                }
+            };
+            send(1, ContactPhase::Down, a_start, 0);
+            send(2, ContactPhase::Down, b_start, 20);
+            send(1, ContactPhase::Move, a_end, 20);
+            send(2, ContactPhase::Move, b_end, 10);
+            send(2, ContactPhase::Up, b_end, 20);
+            send(1, ContactPhase::Up, a_end, 20);
+            session.step_bubbles(t + 10_000_000_000);
+
+            let s2 = snap(&mut session, Some(&s1), 3);
+            let after_center = s2.bubble_placements.iter().find(|p| p.id == id).unwrap().center;
+            assert!((after_center[0] - center[0]).hypot(after_center[1] - center[1]) < 1.0,
+                "rings ({first_ring}, {second_ring}) must not move bubble: {center:?} -> {after_center:?}");
+            let after = s2.bubbles.iter().find(|b| b.view.id == id).unwrap();
+            assert!((after.view.rings[first_ring].fill - 0.85).abs() < 0.08,
+                "first ring {first_ring} must adjust: {:?}", after.view.rings[first_ring].fill);
+            assert!((after.view.rings[second_ring].fill - initial_fills[second_ring]).abs() < 1e-4,
+                "second ring {second_ring} must stay unchanged");
+        }
+
+        for ring_first in [true, false] {
+            let (mut session, mut host, id, s1) = make_brush_bubble();
+            let pres = s1.bubbles.iter().find(|b| b.view.id == id).unwrap();
+            let center = s1.bubble_placements.iter().find(|p| p.id == id).unwrap().center;
+            let initial_fill = pres.view.rings[0].fill;
+            let ring_pt = pt(center, pres.view.rings[0].arc, 0.5);
+            let face_pt = center;
+            let (p1, p2) = if ring_first { (ring_pt, face_pt) } else { (face_pt, ring_pt) };
+
+            let mut t = 1_000_000_000u64;
+            let mut send = |finger: u64, phase: ContactPhase, pos: [f32; 2], dt_ms: u64| {
+                t += dt_ms * 1_000_000;
+                for a in host.touch_event(finger, phase, pos, vp, t).into_ui_actions() {
+                    session.dispatch(a).unwrap();
+                }
+            };
+            send(1, ContactPhase::Down, p1, 0);
+            send(2, ContactPhase::Down, p2, 20);
+            for step in 1..=6 {
+                let dx = step as f32 * 10.0;
+                let dy = step as f32 * 6.0;
+                send(1, ContactPhase::Move, [p1[0] + dx, p1[1] + dy], 10);
+                send(2, ContactPhase::Move, [p2[0] + dx, p2[1] + dy], 10);
+            }
+            send(1, ContactPhase::Up, [p1[0] + 60.0, p1[1] + 36.0], 10);
+            send(2, ContactPhase::Up, [p2[0] + 60.0, p2[1] + 36.0], 10);
+            session.step_bubbles(t + 10_000_000_000);
+
+            let s2 = snap(&mut session, Some(&s1), 3);
+            let after_center = s2.bubble_placements.iter().find(|p| p.id == id).unwrap().center;
+            assert!(after_center[0] > center[0] + 30.0 && after_center[1] > center[1] + 15.0,
+                "ring_first={ring_first}: ring + face must move bubble: {center:?} -> {after_center:?}");
+            let after_fill = s2.bubbles.iter().find(|b| b.view.id == id).unwrap().view.rings[0].fill;
+            assert!((after_fill - initial_fill).abs() < 1e-4,
+                "ring_first={ring_first}: ring + face pinch must keep ring value: {initial_fill} -> {after_fill}");
+        }
+    }
+
+    #[test]
+    fn color_wheel_and_hdr_arc_pinch_resizes_and_moves_in_both_orders() {
+        let vp = [1600.0, 1000.0];
+        for wheel_first in [true, false] {
+            let mut doc = layer_core::Document::new(layer_core::PortableId::random(), 32, 32,
+                layer_core::DocumentNames { paint: "Paint".into(), paper: "Paper".into() });
+            doc.artwork.compositions.get_mut(doc.artwork.root).unwrap().color.depth = layer_core::color::SampleDepth::F16;
+            let mut session = UiSession::new(StubRenderer { color: doc.composition().color }, doc, [1600, 1000], Platform::Gtk).unwrap();
+            session.set_host_attention(true);
+            let grab = color_tile(&mut session);
+            let id = spawn_bubble(&mut session, grab, [720.0, 450.0]);
+            let s0 = snap(&mut session, None, 1);
+            let bubble = s0.bubbles.iter().find(|b| b.view.id == id).unwrap();
+            let size = bubble.view.diameter;
+            let center = s0.bubble_placements.iter().find(|p| p.id == id).unwrap().center;
+            let arc_local = bubble.color.as_ref().unwrap().intensity.geometry.point(0.55);
+            let wheel_pt = [center[0] - 24.0, center[1]];
+            let arc_pt = [center[0] + arc_local[0], center[1] + arc_local[1]];
+            let before_color = session.state().colors.definition();
+
+            let mut host = WorkspaceHost::new();
+            host.update_snapshot(s0.clone(), 0);
+            let _ = host.build_scene(vp, 1.0, Some(true), 0);
+
+            let (p1, p2) = if wheel_first { (wheel_pt, arc_pt) } else { (arc_pt, wheel_pt) };
+            let mut t = 1_000_000_000u64;
+            let mut send = |finger: u64, phase: ContactPhase, pos: [f32; 2], dt_ms: u64| {
+                t += dt_ms * 1_000_000;
+                for a in host.touch_event(finger, phase, pos, vp, t).into_ui_actions() {
+                    session.dispatch(a).unwrap();
+                }
+            };
+            send(1, ContactPhase::Down, p1, 0);
+            send(2, ContactPhase::Down, p2, 20);
+            let mut last1 = p1;
+            let mut last2 = p2;
+            for step in 1..=6 {
+                let s = step as f32;
+                let dir = if wheel_first { 1.0 } else { -1.0 };
+                last1 = [p1[0] - dir * s * 6.0 + s * 8.0, p1[1]];
+                last2 = [p2[0] + dir * s * 6.0 + s * 8.0, p2[1]];
+                send(1, ContactPhase::Move, last1, 10);
+                send(2, ContactPhase::Move, last2, 10);
+            }
+            send(1, ContactPhase::Up, last1, 10);
+            send(2, ContactPhase::Up, last2, 10);
+            session.step_bubbles(t + 10_000_000_000);
+
+            assert_eq!(session.state().colors.definition(), before_color, "wheel_first={wheel_first}: pinch must not alter color");
+            let s1 = snap(&mut session, Some(&s0), 2);
+            let after_size = s1.bubbles.iter().find(|b| b.view.id == id).unwrap().view.diameter;
+            let after_center = s1.bubble_placements.iter().find(|p| p.id == id).unwrap().center;
+            assert!(after_size > size + 10.0, "wheel_first={wheel_first}: wheel + HDR arc must resize ({size} -> {after_size})");
+            assert!(after_center[0] > center[0] + 15.0, "wheel_first={wheel_first}: wheel + HDR arc must move ({center:?} -> {after_center:?})");
+        }
+    }
+
+    #[test]
+    fn one_pixel_drift_then_system_cancel_on_swatch_and_chooser_chooses_nothing() {
+        let vp = [1600.0, 1000.0];
+        let mut session = make_session();
+        let grab = color_tile(&mut session);
+        let color_id = spawn_bubble(&mut session, grab, [720.0, 450.0]);
+        let view0 = session.bubbles().into_iter().find(|b| b.id == color_id).unwrap();
+        session.dispatch(UiAction::Bubble {
+            action: BubbleAction::SetOptions {
+                id: color_id,
+                options: layer_ui::BubbleOptions { palette: true, ..view0.options },
+            },
+        }).unwrap();
+        let s0 = snap(&mut session, None, 1);
+        let pres = s0.bubbles.iter().find(|b| b.view.id == color_id).unwrap();
+        let center = s0.bubble_placements.iter().find(|p| p.id == color_id).unwrap().center;
+        let before_color = session.state().colors.definition();
+        let swatch = pres.view.beads.iter().find_map(|b| match b.placement.bead {
+            layer_ui::Bead::Swatch { .. } if b.color.is_some_and(|c| c != before_color) => Some(b.placement.center),
+            _ => None,
+        }).expect("alternate color bead");
+        let bead_pt = [center[0] + swatch[0], center[1] + swatch[1]];
+        let mut host = WorkspaceHost::new();
+        host.update_snapshot(s0, 0);
+        let _ = host.build_scene(vp, 1.0, Some(true), 0);
+        for (phase, pos, t) in [
+            (ContactPhase::Down, bead_pt, 10_000_000u64),
+            (ContactPhase::Move, [bead_pt[0] + 1.0, bead_pt[1]], 20_000_000),
+            (ContactPhase::Cancel, [bead_pt[0] + 1.0, bead_pt[1]], 30_000_000),
+        ] {
+            for a in host.touch_event(1, phase, pos, vp, t).into_ui_actions() {
+                session.dispatch(a).unwrap();
+            }
+        }
+        assert_eq!(session.state().colors.definition(), before_color, "1px drift then system cancel on swatch must choose nothing");
+
+        let mut session_b = make_session();
+        let brush_id = spawn_bubble(&mut session_b, BubbleGrab::Variant { variant: ToolVariant::BrushGroup { group: layer_ui::ToolGroup::Pastel } }, [720.0, 450.0]);
+        session_b.dispatch(UiAction::Bubble { action: BubbleAction::Tap { id: brush_id, position: [0.0, 0.0] } }).unwrap();
+        let sb0 = snap(&mut session_b, None, 1);
+        let bview = &sb0.bubbles.iter().find(|b| b.view.id == brush_id).unwrap().view;
+        let item = bview.chooser.iter().find(|item| !item.selected && item.enabled).expect("alternate chooser entry");
+        let before_brush = session_b.state().brush.preset;
+        let bcenter = sb0.bubble_placements.iter().find(|p| p.id == brush_id).unwrap().center;
+        let choose_pt = [bcenter[0] + item.center[0], bcenter[1] + item.center[1]];
+        let mut bhost = WorkspaceHost::new();
+        bhost.update_snapshot(sb0, 0);
+        let _ = bhost.build_scene(vp, 1.0, Some(true), 0);
+        for (phase, pos, t) in [
+            (ContactPhase::Down, choose_pt, 10_000_000u64),
+            (ContactPhase::Move, [choose_pt[0] + 1.0, choose_pt[1]], 20_000_000),
+            (ContactPhase::Cancel, [choose_pt[0] + 1.0, choose_pt[1]], 30_000_000),
+        ] {
+            for a in bhost.touch_event(2, phase, pos, vp, t).into_ui_actions() {
+                session_b.dispatch(a).unwrap();
+            }
+        }
+        assert_eq!(session_b.state().brush.preset, before_brush, "1px drift then system cancel on chooser entry must choose nothing");
+    }
+
+    #[test]
+    fn bubble_ring_moved_out_and_back_to_start_then_cancel_stays_at_start() {
+        let vp = [1600.0, 1000.0];
+        let mut session = make_session();
+        let id = spawn_bubble(
+            &mut session,
+            BubbleGrab::Variant { variant: ToolVariant::BrushPreset { id: layer_core::DefaultBrushPreset::Charcoal as u32 } },
+            [600.0, 400.0],
+        );
+        let s0 = snap(&mut session, None, 1);
+        if s0.bubbles.iter().find(|b| b.view.id == id).unwrap().view.rings.is_empty() {
+            let _ = session.dispatch(UiAction::Bubble { action: BubbleAction::ToggleSliders { id } });
+        }
+        let s1 = snap(&mut session, Some(&s0), 2);
+        let pres = s1.bubbles.iter().find(|b| b.view.id == id).unwrap();
+        let center = s1.bubble_placements.iter().find(|p| p.id == id).unwrap().center;
+        let arc = pres.view.rings[0].arc;
+        let pt = |t: f32| { let l = arc.point(t); [center[0] + l[0], center[1] + l[1]] };
+        let start = pt(0.25);
+        let excursion = pt(0.85);
+        let mut host = WorkspaceHost::new();
+        host.update_snapshot(s1.clone(), 0);
+        let _ = host.build_scene(vp, 1.0, Some(true), 0);
+
+        for (phase, pos, t) in [
+            (ContactPhase::Down, start, 10_000_000u64),
+            (ContactPhase::Move, excursion, 20_000_000),
+            (ContactPhase::Move, start, 30_000_000),
+            (ContactPhase::Cancel, start, 40_000_000),
+        ] {
+            for a in host.touch_event(1, phase, pos, vp, t).into_ui_actions() {
+                session.dispatch(a).unwrap();
+            }
+        }
+        let s2 = snap(&mut session, Some(&s1), 3);
+        let after = s2.bubbles.iter().find(|b| b.view.id == id).unwrap().view.rings[0].fill;
+        assert!((after - 0.25).abs() < 0.08, "ring moved out to 0.85 and back to 0.25 then cancelled must stay near 0.25, got {after}");
+    }
+
+    #[test]
+    fn color_wheel_drag_over_rim_into_bubble_move_then_cancel_ends_at_last_position() {
+        let vp = [1600.0, 1000.0];
+        let mut session = make_session();
+        let grab = color_tile(&mut session);
+        let id = spawn_bubble(&mut session, grab, [500.0, 400.0]);
+        let s0 = snap(&mut session, None, 1);
+        let pres = s0.bubbles.iter().find(|b| b.view.id == id).unwrap();
+        let center = s0.bubble_placements.iter().find(|p| p.id == id).unwrap().center;
+        let diameter = pres.view.diameter;
+        let wheel_start = [center[0] + 6.0, center[1]];
+        let wheel_q = [center[0] + 24.0, center[1]];
+        let over_rim = [center[0] + diameter + 20.0, center[1]];
+        let far_r = [over_rim[0] + 180.0, center[1] + 60.0];
+        let mut host = WorkspaceHost::new();
+        host.update_snapshot(s0.clone(), 0);
+        let _ = host.build_scene(vp, 1.0, Some(true), 0);
+
+        let mut t = 16_000_000u64;
+        let mut send = |session: &mut UiSession<StubRenderer>, phase: ContactPhase, pos: [f32; 2]| -> Vec<UiAction> {
+            t += 16_000_000;
+            let actions: Vec<_> = host.touch_event(1, phase, pos, vp, t).into_ui_actions().collect();
+            for a in &actions {
+                session.dispatch(a.clone()).unwrap();
+            }
+            session.step_bubbles(t);
+            actions
+        };
+        send(&mut session, ContactPhase::Down, wheel_start);
+        send(&mut session, ContactPhase::Move, wheel_q);
+        send(&mut session, ContactPhase::Move, over_rim);
+        for step in 1..=20 {
+            let f = (step as f32 / 12.0).min(1.0);
+            let pos = [over_rim[0] + (far_r[0] - over_rim[0]) * f, over_rim[1] + (far_r[1] - over_rim[1]) * f];
+            send(&mut session, ContactPhase::Move, pos);
+        }
+        let s_before = snap(&mut session, Some(&s0), 2);
+        let before_cancel = s_before.bubble_placements.iter().find(|p| p.id == id).unwrap().center;
+        let cancel_actions = send(&mut session, ContactPhase::Cancel, [0.0, 0.0]);
+        assert!(
+            cancel_actions.iter().any(|a| matches!(a, UiAction::Bubble { action: BubbleAction::Drag { grab: BubbleGrab::Rim { id: bid }, phase: ContactPhase::Up, position, .. } } if *bid == id && *position == far_r)),
+            "OS cancel after wheel-over-rim drag must finish Rim drag at last position {far_r:?}, got {cancel_actions:?}",
+        );
+        for _ in 0..30 {
+            t += 16_000_000;
+            session.step_bubbles(t);
+        }
+        let s1 = snap(&mut session, Some(&s_before), 3);
+        let after = s1.bubble_placements.iter().find(|p| p.id == id).unwrap().center;
+        let expected_x = far_r[0] - diameter * 0.5;
+        assert!(
+            before_cancel[0] > expected_x - 40.0 && (after[0] - before_cancel[0]).abs() < 20.0 && after[0] > expected_x - 40.0,
+            "color wheel drag over rim to far_r then system cancel must stay near {expected_x:.1} (before={before_cancel:?}, after={after:?})",
+        );
+    }
+
+    #[test]
+    fn bead_8px_excursion_and_chooser_slide_then_system_cancel_choose_nothing_while_intensity_keeps_value() {
+        let vp = [1600.0, 1000.0];
+        let mut session = make_session();
+        let grab = color_tile(&mut session);
+        let color_id = spawn_bubble(&mut session, grab, [720.0, 450.0]);
+        let view0 = session.bubbles().into_iter().find(|b| b.id == color_id).unwrap();
+        session.dispatch(UiAction::Bubble {
+            action: BubbleAction::SetOptions {
+                id: color_id,
+                options: layer_ui::BubbleOptions { palette: true, ..view0.options },
+            },
+        }).unwrap();
+        let s0 = snap(&mut session, None, 1);
+        let pres = s0.bubbles.iter().find(|b| b.view.id == color_id).unwrap();
+        let center = s0.bubble_placements.iter().find(|p| p.id == color_id).unwrap().center;
+        let before_color = session.state().colors.definition();
+        let swatch = pres.view.beads.iter().find_map(|b| match b.placement.bead {
+            layer_ui::Bead::Swatch { .. } if b.color.is_some_and(|c| c != before_color) => Some(b.placement.center),
+            _ => None,
+        }).expect("alternate color bead");
+        let bead_pt = [center[0] + swatch[0], center[1] + swatch[1]];
+        let away_pt = [bead_pt[0] + 8.0, bead_pt[1]];
+        let mut host = WorkspaceHost::new();
+        host.update_snapshot(s0, 0);
+        let _ = host.build_scene(vp, 1.0, Some(true), 0);
+        for (phase, pos, t) in [
+            (ContactPhase::Down, bead_pt, 10_000_000u64),
+            (ContactPhase::Move, away_pt, 20_000_000),
+            (ContactPhase::Move, bead_pt, 30_000_000),
+            (ContactPhase::Cancel, bead_pt, 40_000_000),
+        ] {
+            for a in host.touch_event(1, phase, pos, vp, t).into_ui_actions() {
+                session.dispatch(a).unwrap();
+            }
+        }
+        assert_eq!(session.state().colors.definition(), before_color, "8px away and back then system cancel on swatch bead must choose nothing");
+        for (phase, pos, t) in [(ContactPhase::Down, bead_pt, 500_000_000u64), (ContactPhase::Up, bead_pt, 520_000_000)] {
+            for a in host.touch_event(3, phase, pos, vp, t).into_ui_actions() {
+                session.dispatch(a).unwrap();
+            }
+        }
+        assert_ne!(session.state().colors.definition(), before_color, "plain tap on swatch bead must still pick its color");
+
+        let mut session_b = make_session();
+        let brush_id = spawn_bubble(&mut session_b, BubbleGrab::Variant { variant: ToolVariant::BrushGroup { group: layer_ui::ToolGroup::Pastel } }, [720.0, 450.0]);
+        session_b.dispatch(UiAction::Bubble { action: BubbleAction::Tap { id: brush_id, position: [0.0, 0.0] } }).unwrap();
+        let sb0 = snap(&mut session_b, None, 1);
+        let bview = &sb0.bubbles.iter().find(|b| b.view.id == brush_id).unwrap().view;
+        let items: Vec<_> = bview.chooser.iter().filter(|item| !item.selected && item.enabled).collect();
+        assert!(items.len() >= 2, "need at least two alternate enabled chooser entries");
+        let before_brush = session_b.state().brush.preset;
+        let bcenter = sb0.bubble_placements.iter().find(|p| p.id == brush_id).unwrap().center;
+        let entry_a = [bcenter[0] + items[0].center[0], bcenter[1] + items[0].center[1]];
+        let entry_b = [bcenter[0] + items[1].center[0], bcenter[1] + items[1].center[1]];
+        let mut bhost = WorkspaceHost::new();
+        bhost.update_snapshot(sb0, 0);
+        let _ = bhost.build_scene(vp, 1.0, Some(true), 0);
+        for (phase, pos, t) in [
+            (ContactPhase::Down, entry_a, 10_000_000u64),
+            (ContactPhase::Move, entry_b, 20_000_000),
+            (ContactPhase::Cancel, entry_b, 30_000_000),
+        ] {
+            for a in bhost.touch_event(2, phase, pos, vp, t).into_ui_actions() {
+                session_b.dispatch(a).unwrap();
+            }
+        }
+        assert_eq!(session_b.state().brush.preset, before_brush, "sliding onto another chooser entry then system cancel must choose nothing");
+
+        let mut doc = layer_core::Document::new(layer_core::PortableId::random(), 32, 32,
+            layer_core::DocumentNames { paint: "Paint".into(), paper: "Paper".into() });
+        doc.artwork.compositions.get_mut(doc.artwork.root).unwrap().color.depth = layer_core::color::SampleDepth::F16;
+        let mut hdr_session = UiSession::new(StubRenderer { color: doc.composition().color }, doc, [1600, 1000], Platform::Gtk).unwrap();
+        hdr_session.set_host_attention(true);
+        let hdr_grab = color_tile(&mut hdr_session);
+        let hdr_id = spawn_bubble(&mut hdr_session, hdr_grab, [720.0, 450.0]);
+        let hs0 = snap(&mut hdr_session, None, 1);
+        let hbubble = hs0.bubbles.iter().find(|b| b.view.id == hdr_id).unwrap();
+        let hcenter = hs0.bubble_placements.iter().find(|p| p.id == hdr_id).unwrap().center;
+        let arc = hbubble.color.as_ref().unwrap().intensity.geometry;
+        let a_start = { let l = arc.point(0.25); [hcenter[0] + l[0], hcenter[1] + l[1]] };
+        let a_end = { let l = arc.point(0.85); [hcenter[0] + l[0], hcenter[1] + l[1]] };
+        let mut hhost = WorkspaceHost::new();
+        hhost.update_snapshot(hs0, 0);
+        let _ = hhost.build_scene(vp, 1.0, Some(true), 0);
+        let mut send_hdr = |session: &mut UiSession<StubRenderer>, phase: ContactPhase, pos: [f32; 2], t: u64| {
+            for a in hhost.touch_event(1, phase, pos, vp, t).into_ui_actions() {
+                session.dispatch(a).unwrap();
+            }
+        };
+        send_hdr(&mut hdr_session, ContactPhase::Down, a_start, 10_000_000);
+        send_hdr(&mut hdr_session, ContactPhase::Move, a_end, 20_000_000);
+        let adjusted_ev = hdr_session.state().colors.hdr_intensity();
+        send_hdr(&mut hdr_session, ContactPhase::Cancel, [0.0, 0.0], 30_000_000);
+        assert!((hdr_session.state().colors.hdr_intensity() - adjusted_ev).abs() < 1e-3 && adjusted_ev.abs() > 0.2,
+            "intensity arc must keep its adjusted value on system cancel: adjusted={adjusted_ev}, after={}", hdr_session.state().colors.hdr_intensity());
     }
 }

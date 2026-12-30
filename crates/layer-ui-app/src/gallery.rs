@@ -1032,7 +1032,7 @@ impl GalleryScreenComponent {
             self.drag_select_mode = gallery.select_mode;
             return Some(self.step_drag(ctx, gallery, snap.acked_action_seq, GridEvent::Lift { key: source, moving, grab: cell, event }));
         }
-        (self.drag.contact() == Some(event.source))
+        event.belongs_to(self.drag.press_id())
             .then(|| self.step_drag(ctx, gallery, snap.acked_action_seq, GridEvent::Pointer(event)))
     }
 

@@ -67,8 +67,12 @@ pub const fn sheet_grip() -> GestureOffers {
     GestureOffers::TAP.with(GestureOffers::drag(DragClaim::Both))
 }
 
-pub const fn phone_sheet_grip() -> GestureOffers {
+pub const fn direct_press() -> GestureOffers {
     GestureOffers::drag(DragClaim::Direct)
+}
+
+pub const fn phone_sheet_grip() -> GestureOffers {
+    direct_press()
 }
 
 pub const fn swipe_handle(axis: GestureAxis) -> GestureOffers {

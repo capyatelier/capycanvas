@@ -525,7 +525,7 @@ impl<C: Copy> WindowControls<C> {
 pub struct WindowChromeInteraction {
     chrome: WindowChromeState,
     pending_move: Option<([f32; 2], PressGrant)>,
-    tracking_drag: Option<crate::PointerSource>,
+    tracking_drag: Option<crate::PressId>,
 }
 
 impl WindowChromeInteraction {
@@ -548,7 +548,7 @@ impl WindowChromeInteraction {
     }
 
     pub fn drag_region_move(&mut self, event: &PointerEvent) -> Option<Option<WindowCommand>> {
-        if self.tracking_drag.is_some_and(|c| c != event.source) { return None; }
+        if self.tracking_drag.is_some_and(|p| !event.belongs_to(p)) { return None; }
         let (origin, _) = self.pending_move.as_ref()?;
         if event.moved_past(*origin) {
             let (_, grant) = self.pending_move.take()?;
@@ -584,7 +584,7 @@ impl WindowChromeInteraction {
     ) -> Option<Update<Msg>> {
         match event.phase {
             PointerPhase::Down if is_drag_region => {
-                if self.tracking_drag.is_some_and(|c| c != event.source) { return None; }
+                if event.yields_to(self.tracking_drag) { return None; }
                 let grant = event.take_press_grant();
                 if event.is_double_click() {
                     self.clear_pending_move();
@@ -595,7 +595,7 @@ impl WindowChromeInteraction {
                     });
                 }
                 self.pending_move = grant.map(|g| (event.pos, g));
-                self.tracking_drag = Some(event.source);
+                self.tracking_drag = Some(event.press_or_alloc());
                 Some(Update::consumed().with_capture())
             }
             PointerPhase::Down if control.is_some() => {
@@ -606,7 +606,7 @@ impl WindowChromeInteraction {
             PointerPhase::Move => match self.drag_region_move(event) {
                 Some(Some(cmd)) => Some(Update::consumed().with_window_command(cmd).with_rebuild().with_release()),
                 Some(None) => Some(Update::consumed()),
-                None if self.tracking_drag == Some(event.source) => Some(Update::consumed()),
+                None if event.belongs_to(self.tracking_drag) => Some(Update::consumed()),
                 None => None,
             },
             PointerPhase::Up => {
@@ -618,14 +618,14 @@ impl WindowChromeInteraction {
                     }
                     Some(u)
                 } else {
-                    (self.tracking_drag == Some(event.source) && self.cancel()).then(|| Update::consumed().with_release())
+                    (event.belongs_to(self.tracking_drag) && self.cancel()).then(|| Update::consumed().with_release())
                 }
             }
             PointerPhase::Cancel | PointerPhase::Leave if control.is_some() => {
                 Some(Update::consumed().with_release())
             }
             PointerPhase::Cancel | PointerPhase::Leave => {
-                (self.tracking_drag == Some(event.source) && self.cancel()).then(|| Update::consumed().with_release())
+                (event.belongs_to(self.tracking_drag) && self.cancel()).then(|| Update::consumed().with_release())
             }
             _ => None,
         }
@@ -1157,17 +1157,23 @@ mod tests {
         let vp = [800.0, 600.0];
         let mut chrome = WindowChromeInteraction::new();
         let touch = PointerSource::Touch { id: 1 };
+        let pm = crate::PressId::alloc(MOUSE);
+        let pt = crate::PressId::alloc(touch);
         let down = PointerEvent::from_source(MOUSE, PointerPhase::Down, [120.0, 20.0], vp, 1)
+            .with_press_id(Some(pm))
             .with_press_grant(Some(PressGrant::from_native_boundary(crate::PressAuthority::new(1, 1))));
         let u = chrome.handle_pointer::<()>(true, None, &down, Interaction::PRESSED);
         assert!(u.is_some_and(|u| u.consumed));
 
         for phase in [PointerPhase::Down, PointerPhase::Move, PointerPhase::Up, PointerPhase::Cancel, PointerPhase::Leave] {
-            let foreign = PointerEvent::from_source(touch, phase, [300.0, 20.0], vp, 2);
+            let foreign = PointerEvent::from_source(touch, phase, [300.0, 20.0], vp, 2)
+                .with_press_id(Some(pt))
+                .with_held(pm);
             assert!(chrome.handle_pointer::<()>(true, None, &foreign, Interaction::NONE).is_none(), "touch {phase:?} must be ignored");
         }
 
-        let moved = PointerEvent::from_source(MOUSE, PointerPhase::Move, [160.0, 20.0], vp, 3);
+        let moved = PointerEvent::from_source(MOUSE, PointerPhase::Move, [160.0, 20.0], vp, 3)
+            .with_press_id(Some(pm));
         let u = chrome.handle_pointer::<()>(true, None, &moved, Interaction::PRESSED).unwrap();
         assert!(u.ops.iter().any(|op| matches!(op, crate::UpdateOp::WindowCommand(WindowCommand::StartMove(_)))), "mouse drag must still start window move");
     }

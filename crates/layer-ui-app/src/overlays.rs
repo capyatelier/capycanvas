@@ -676,7 +676,7 @@ pub(crate) fn dialog_swipe_claim(ctx: &CapyEventCtx<'_>, leaf: &ctk::RoutedHit<L
         if axis != axis_wanted || ev.pos[along] <= origin[along] { return ctk::ClaimProgress::Declined; }
         let state = ctx.state_mut();
         let reduced = state.motion.reduced_motion();
-        state.dialogs.press_swipe_owned(ev.source, origin, travel, sheet, down_device_ns, down_ns);
+        state.dialogs.press_swipe_owned(ev.press_or_alloc(), origin, travel, sheet, down_device_ns, down_ns);
         state.dialogs.drag_swipe(ev.pos, ev.device_ns, ev.now_ns, reduced);
         ctk::ClaimProgress::Accepted((pressed.clone(), rect))
     }) })
@@ -704,7 +704,7 @@ pub(crate) struct ToolPreviewDrag {
 fn tool_preview_pointer(ctx: &mut CapyEventCtx<'_>, pressed: Option<LocalHit>, ev: &PointerEvent) -> Option<Update<AppIntent>> {
     let snap = ctx.snapshot_arc()?;
     let shown = snap.tool_picker.as_deref().and_then(|picker| Some((picker, picker.phone_preview.as_ref()?)));
-    let held = ctx.state_mut().phone.tool_preview.take_if(|drag| drag.reorder.contact() == ev.source);
+    let held = ctx.state_mut().phone.tool_preview.take_if(|drag| ev.belongs_to(drag.reorder.press_id()));
     if held.as_ref().is_some_and(|drag| shown.is_none_or(|(picker, _)| picker.id != drag.picker)) {
         return Some(Update::consumed().with_release().with_rebuild());
     }
@@ -747,7 +747,7 @@ fn tool_preview_pointer(ctx: &mut CapyEventCtx<'_>, pressed: Option<LocalHit>, e
         Some((index, ctx.rect_of(tile)?))
     }).collect();
     match part.target {
-        FormTarget::Grip(grabbed) if !ev.yields_to(ctx.state().phone.tool_preview.as_ref().map(|drag| drag.reorder.contact())) && ctk::Pickup::Immediate.lifts(ev) => {
+        FormTarget::Grip(grabbed) if !ev.yields_to(ctx.state().phone.tool_preview.as_ref().map(|drag| drag.reorder.press_id())) && ctk::Pickup::Immediate.lifts(ev) => {
             let cells: Vec<_> = cells.into_iter().map(|(_, rect)| rect).collect();
             let reorder = ctk::ReorderDrag::pickup(grabbed, ev, *cells.get(grabbed)?);
             ctx.state_mut().phone.tool_preview = Some(ToolPreviewDrag { reorder, picker: picker.id, cells, insert_index: preview.insert_index });
@@ -805,7 +805,7 @@ pub(crate) fn handle_popups_pointer(
             },
         );
     }
-    if ctx.state().dialogs.swiping_by(ev.source) { return swipe_pointer(ctx, ev); }
+    if ctx.state().dialogs.swiping_by(ev) { return swipe_pointer(ctx, ev); }
     if let Some(update) = tool_preview_pointer(ctx, pressed_part.or(hit), ev) { return update; }
     let on_sheet_grip = hit.and_then(|h| ctx.parts().form_part(h)).is_some_and(|p| p.item == DialogItem::SheetGrip);
     let layout = ctx.layout_arc();
@@ -869,7 +869,7 @@ pub(crate) fn form_update(ctx: &CapyEventCtx<'_>, update: Update<FormEvent<Dialo
         }
         (FormEvent::Escape(focused), Some(dialog)) => action(dialog.escape(single_pane_in(ctx), focused.or_else(|| dialog.focused_item(ctx.focused())))),
         (FormEvent::Contact { item, phase, point, start, rect, .. }, Some(dialog)) => action(dialog.contact(item, phase, point, start, rect)),
-        (FormEvent::Slide(item, _, value), Some(dialog)) => action(dialog.number(item, f64::from(value))),
+        (FormEvent::Slide(item, _, value, _), Some(dialog)) => action(dialog.number(item, f64::from(value))),
         (FormEvent::Scrub { item, phase, pixels, modifiers }, Some(dialog)) => action(dialog.scrub(item, phase, pixels, modifiers)),
         (FormEvent::Step { item, steps, modifiers }, Some(dialog)) => action(dialog.step(item, steps, modifiers)),
         (FormEvent::Clipboard(command), Some(dialog)) => dialog.clipboard(command).map_or_else(Update::consumed, |effect| Update::consumed().with_effect(effect)),

@@ -143,6 +143,9 @@ impl Component for CapyComponent {
     fn additional_contact_reach(ctx: &CapyEventCtx<'_>, hit: &LocalHit, _rect: Rect) -> Option<Rect> {
         bubbles::additional_contact_reach(ctx.layout(), *hit)
     }
+    fn shares_chord_target(ctx: &CapyEventCtx<'_>, first: &LocalHit, second: &LocalHit) -> bool {
+        bubbles::shares_chord_target(ctx.layout(), *first, *second)
+    }
     fn holds_from_mouse(ctx: &CapyEventCtx<'_>, hit: &LocalHit) -> bool {
         let layout = ctx.layout();
         layout.parts.with_panel(*hit, |_, part| matches!(part, crate::panels::PanelPart::LayerRow { .. })) == Some(true)
@@ -942,8 +945,8 @@ impl CapyComponent {
             (Self::Popups, I::Ime(ime)) => crate::overlays::handle_popups_ime(ctx, ime),
             (Self::Popups, I::FocusLost(node)) => crate::overlays::handle_popups_focus_lost(ctx, node),
             (Self::BrushSettings, I::Pointer(ev, _)) => crate::brush_settings::pointer(ctx, hit_target, ev),
-            (Self::BrushSettings, I::SecondaryClick(ev)) => crate::brush_settings::secondary(ctx, hit_target, hit_rect, Some(ev.pos)),
-            (Self::BrushSettings, I::LongPress(_)) => crate::brush_settings::secondary(ctx, hit_target, hit_rect, None),
+            (Self::BrushSettings, I::SecondaryClick(ev)) => crate::brush_settings::secondary(ctx, hit_target, hit_rect, Some(ev.pos), None),
+            (Self::BrushSettings, I::LongPress(ev)) => crate::brush_settings::secondary(ctx, hit_target, hit_rect, None, Some(ev.press)),
             (Self::BrushSettings, I::Key(key, _)) => crate::brush_settings::key(ctx, key),
             (Self::BrushSettings, I::Ime(ime)) => crate::brush_settings::ime(ctx, ime),
             (Self::BrushSettings, I::Scroll(scroll)) => crate::brush_settings::scroll(ctx, hit_target, scroll),
@@ -1008,7 +1011,7 @@ impl CapyComponent {
                                 part.is_button().then(|| part.clone())
                             }).flatten())
                         } else { part(down_hit) };
-                        let mut update = if ctx.state().configuration_sliders.is_dragging_by(ev.source)
+                        let mut update = if ctx.state().configuration_sliders.holds(ev)
                             || matches!(p.as_ref(), Some(crate::panels::PanelPart::Slider { id: crate::SliderId::Configuration(_), .. }))
                         {
                             ctx.with_configuration_sliders(mount, |sliders, pc| crate::panels::handle_slider_group_pointer(sliders, ev, p.as_ref(), hit_rect, pc)

@@ -1,11 +1,11 @@
 use ctk::{
-    ContactLane, ImeCursorState, Interaction, PointerEvent,
+    ImeCursorState, Interaction, PointerEvent,
     PointerPhase, SliderGroup, Update, hash_key,
 };
 use ctk_scene::{CursorIcon, Rect};
 use layer_ui::{
-    Axis, ContactPhase, ControlInput, ControlSurface, MessageId, Panel,
-    TileView, ToolOptionsStyle, ToolbarContext, ToolbarControl, ToolbarNumericBinding, UiAction,
+    Axis, ContactId, ContactPhase, ControlInput, ControlSurface, MessageId, Panel,
+    TileView, ToolOptionsStyle, ToolbarControl, ToolbarNumericBinding, UiAction,
 };
 use layer_ui_kit::components::brush_slider::{
     BrushSliderContactSpec, BrushSliderEvent, BrushSliderGeometry, BrushSliderMount,
@@ -44,10 +44,9 @@ pub struct ToolbarPanel {
 }
 
 struct ToolbarInteraction {
-    brush_slider: BrushSliderState<ToolbarContext>,
+    brush_slider: BrushSliderState<super::BrushRailTarget>,
     preview_generation: u64,
     extra_rev: u64,
-    active_contact: Option<(super::BrushRailContact, ContactLane)>,
 }
 
 impl ToolbarPanel {
@@ -68,7 +67,6 @@ impl ToolbarPanel {
                 brush_slider: BrushSliderState::new(),
                 preview_generation: 0,
                 extra_rev: 0,
-                active_contact: None,
             },
             gradient: Default::default(),
         }
@@ -120,8 +118,7 @@ impl ToolbarPanel {
     pub(crate) fn invalidate_brush_context(&mut self) -> bool {
         let had_drag = self.has_toolbar_contact() || self.controls.state.editing_id().is_some();
         let had_preview = self.tiles.brush_slider.shows_preview();
-        self.tiles.brush_slider.cancel();
-        self.tiles.active_contact = None;
+        let _ = self.tiles.brush_slider.cancel();
         let _ = self.controls.state.cancel();
         let _ = super::cancel_slider_group(&mut self.sliders, true);
         let _ = self.gradient.cancel();
@@ -315,9 +312,6 @@ impl ToolbarInteraction {
             self.bump_rev();
             return Some(swipe.update());
         }
-        let lane = ContactLane::of(event.source);
-        let foreign = self.brush_slider.is_dragging()
-            && self.active_contact.is_some_and(|(_, active_lane)| active_lane != lane);
         if event.phase == PointerPhase::Down {
             let PanelPart::Slider { id, track_offset, vertical, numeric, value, .. } = part? else { return None };
             let tile = match id {
@@ -325,42 +319,37 @@ impl ToolbarInteraction {
                 SliderId::ToolbarStrength(id) => BrushSliderTile { id: *id, binding: ToolbarNumericBinding::BrushStrength },
                 _ => return None,
             };
-            if foreign { return Some(Update::consumed()); }
             let snap = ctx.snapshot?;
             let Some(bound) = snap.controls.resolve_toolbar_slider(tile.binding) else {
                 debug_assert!(false, "enabled toolbar slider {:?} hit without live binding", tile.binding);
                 return Some(Update::ignored());
             };
             if !ctx.ref_is_live(bound.edit) { return Some(Update::ignored()); }
-            let context = snap.brush.toolbar_context;
             let value = sliders.optimistic_value(id).unwrap_or(*value);
             let fill = resolve_slider_fill_and_text(numeric, value).0;
             let geom = BrushSliderGeometry::for_tile_hit(hit_rect, track_offset.translate(hit_rect.x, hit_rect.y), *vertical);
             let bookmarks = if numeric.same_rules(&tile.binding.numeric()) {
                 bookmark_values_for(&snap.settings.settings, snap.brush.brush.preset, tile.binding)
             } else { Vec::new() };
+            let setting_id = bound.field.id;
             let spec = BrushSliderContactSpec {
                 tile,
                 numeric: numeric.clone(),
-                target: context,
+                target: (setting_id, bound.reset),
                 pos: event.pos,
                 value,
                 fill,
                 geometry: geom,
             };
-            let change = self.brush_slider.begin_contact(
+            let Some((press, change)) = self.brush_slider.begin_event(
+                event,
                 spec,
-                event.source,
-                event.display_density,
-                event.policy,
                 false,
                 &bookmarks,
                 &snap.settings.localization,
-            );
+            ) else { return Some(Update::consumed()); };
             self.preview_generation = ctk::next_popover_id();
-            let setting_id = bound.field.id;
-            let contact_id = super::alloc_contact_id(super::STREAM_TOOLBAR_SLIDER);
-            self.active_contact = Some(((contact_id, setting_id, bound.reset), lane));
+            let contact_id = ContactId::new(super::STREAM_TOOLBAR_SLIDER, press.serial);
             let initial = match change {
                 BrushSliderEvent::Updated { value: next, .. } => Some(next),
                 _ => None,
@@ -379,13 +368,14 @@ impl ToolbarInteraction {
             self.bump_rev();
             return Some(out);
         }
-        if foreign { return None; }
-        let (tile, _) = self.brush_slider.target()?;
+        let press = self.brush_slider.resolve(event)?;
+        let (tile, target @ (setting_id, _)) = self.brush_slider.target_for(press)?;
+        let contact_id = ContactId::new(super::STREAM_TOOLBAR_SLIDER, press.serial);
         let mut out = Update::consumed();
         let change = match event.phase {
-            PointerPhase::Move => self.brush_slider.move_pointer(event.pos),
-            PointerPhase::Up => self.brush_slider.release(event.pos, event.is_double_click()),
-            _ => self.brush_slider.cancel(),
+            PointerPhase::Move => self.brush_slider.move_pointer(press, event.pos),
+            PointerPhase::Up => self.brush_slider.release(press, event.pos, event.is_double_click()),
+            _ => self.brush_slider.cancel_press(press),
         };
         let ended = event.phase != PointerPhase::Move;
         if ended { out = out.with_release().with_rebuild(); }
@@ -393,33 +383,28 @@ impl ToolbarInteraction {
         match change {
             BrushSliderEvent::Updated { value, commit, dragged, .. } => {
                 if dragged { out = out.veto_tap(); }
-                if let Some(((contact_id, setting_id, _), _)) = self.active_contact {
-                    let phase = if commit { ContactPhase::Up } else { ContactPhase::Move };
-                    let action = UiAction::ToolSettingContact { id: setting_id.into(), phase, value: Some(value), gesture_id: 0 };
-                    let msg = if commit {
-                        self.active_contact = None;
-                        AppIntent::from(ControlInput::up(contact_id, action))
-                    } else {
-                        AppIntent::from(ControlInput::moved(contact_id, action))
-                    };
-                    out.merge(sliders.set_value(id, value, commit.then(|| ctx.alloc_action_seq()), msg));
-                }
+                let phase = if commit { ContactPhase::Up } else { ContactPhase::Move };
+                let action = UiAction::ToolSettingContact { id: setting_id.into(), phase, value: Some(value), gesture_id: 0 };
+                let msg = if commit {
+                    AppIntent::from(ControlInput::up(contact_id, action))
+                } else {
+                    AppIntent::from(ControlInput::moved(contact_id, action))
+                };
+                out.merge(sliders.set_value(id, value, commit.then(|| ctx.alloc_action_seq()), msg));
                 self.bump_rev();
             }
             BrushSliderEvent::Reset { value } => {
                 let _ = sliders.discard_optimistic_where(|sid| sid == &id);
-                if let Some((contact, _)) = self.active_contact.take() { out.push_intent(super::brush_rail_reset(contact, value)); }
+                out.push_intent(super::brush_rail_reset(contact_id, target, value));
                 self.bump_rev();
             }
             BrushSliderEvent::Cancelled { .. } => {
                 let _ = sliders.discard_optimistic_where(|sid| sid == &id);
-                if let Some(((contact_id, _, _), _)) = self.active_contact.take() {
-                    out.push_intent(AppIntent::from(ControlInput::cancel(contact_id)));
-                }
+                out.push_intent(AppIntent::from(ControlInput::cancel(contact_id)));
                 self.bump_rev();
             }
             BrushSliderEvent::None => {
-                if ended && let Some(((contact_id, setting_id, _), _)) = self.active_contact.take() {
+                if ended {
                     out.push_intent(AppIntent::from(ControlInput::up(
                         contact_id,
                         UiAction::ToolSettingContact { id: setting_id.into(), phase: ContactPhase::Up, value: None, gesture_id: 0 },

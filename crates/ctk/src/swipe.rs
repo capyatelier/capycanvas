@@ -4,7 +4,7 @@ use std::hash::Hash;
 use contact_gestures::{Axis, Intent};
 
 use crate::anim::SpringParams;
-use crate::dispatch::{PointerEvent, PointerPhase, PointerSource};
+use crate::dispatch::{PointerEvent, PointerPhase, PressId};
 use crate::paint::PaintCtx;
 use crate::pointer::allows_drag_scroll;
 use crate::update::Update;
@@ -14,7 +14,7 @@ const REST_EPSILON: f32 = 0.1;
 fn snapped(offset: f32) -> f32 { if offset.abs() <= REST_EPSILON { 0.0 } else { offset } }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
-struct HeldSwipe<P> { contact: PointerSource, press_x: f32, origin: f32, policy: P }
+struct HeldSwipe<P> { press: PressId, press_x: f32, origin: f32, policy: P }
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct SwipeReveal<K, P = ()> {
@@ -34,19 +34,19 @@ pub fn claims_swipe(event: &PointerEvent) -> bool {
 
 impl<K: Clone + PartialEq + Hash, P: Copy> SwipeReveal<K, P> {
     pub fn is_held(&self) -> bool { self.held.is_some() }
-    pub fn contact(&self) -> Option<PointerSource> { self.held.as_ref().map(|h| h.contact) }
-    pub fn is_owned_by(&self, source: PointerSource) -> bool { self.contact() == Some(source) }
+    pub fn press_id(&self) -> Option<PressId> { self.held.as_ref().map(|h| h.press) }
+    pub fn is_owned_by(&self, event: &PointerEvent) -> bool { event.belongs_to(self.press_id()) }
 
     pub fn press(&mut self, key: K, event: &PointerEvent, policy: P, offset: fn(P, f32, f32) -> f32) {
         let origin = offset(policy, 0.0, -self.grab(key)).max(0.0);
-        self.held = Some(HeldSwipe { contact: event.source, press_x: event.pos[0], origin, policy });
+        self.held = Some(HeldSwipe { press: event.press_or_alloc(), press_x: event.pos[0], origin, policy });
     }
 
     pub fn step<I>(
         &mut self, event: &PointerEvent, offset: fn(P, f32, f32) -> f32, release: fn(P, f32, f32, bool) -> (f32, bool), pulled: impl FnOnce(K) -> Option<I>,
     ) -> Update<I> {
-        let (Some(HeldSwipe { contact, press_x, origin, policy }), Some((key, shown))) = (self.held, self.open.clone()) else { return Update::ignored() };
-        if contact != event.source { return Update::ignored(); }
+        let (Some(HeldSwipe { press, press_x, origin, policy }), Some((key, shown))) = (self.held, self.open.clone()) else { return Update::ignored() };
+        if !event.belongs_to(press) { return Update::ignored(); }
         let at = offset(policy, origin, event.pos[0] - press_x);
         let (rest, pull) = match event.phase {
             PointerPhase::Down => return Update::consumed(),

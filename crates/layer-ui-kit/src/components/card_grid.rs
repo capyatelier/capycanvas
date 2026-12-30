@@ -149,11 +149,11 @@ impl<I: Copy + Eq> CardDragHost<I> {
             }
         }
         let stored = self.layout.borrow().clone();
-        let (item, layout, grid_event) = if self.drag.contact() == Some(event.source) {
+        let (item, layout, grid_event) = if event.belongs_to(self.drag.press_id()) {
             let item = self.item?;
             let layout = stored.filter(|(i, _)| *i == item).map(|(_, l)| l);
             (item, layout, GridEvent::Pointer(event))
-        } else if event.yields_to(self.drag.contact()) {
+        } else if event.yields_to(self.drag.press_id()) {
             return None;
         } else {
             let (item, layout) = stored?;

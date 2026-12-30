@@ -43,8 +43,8 @@ pub struct TextField {
     revision: u64,
     keyboard_request: u64,
     reset_seq: u64,
-    selecting: Option<PointerSource>,
-    clearing: Option<PointerSource>,
+    selecting: Option<crate::PressId>,
+    clearing: Option<crate::PressId>,
 }
 
 impl Default for TextField {
@@ -63,7 +63,8 @@ impl TextField {
     pub fn is_open(&self) -> bool { self.editor.is_some() }
     pub fn is_composing(&self) -> bool { self.editor.as_ref().is_some_and(|e| e.is_composing()) }
     pub fn is_selecting(&self) -> bool { self.selecting.is_some() || self.clearing.is_some() }
-    pub fn contact(&self) -> Option<PointerSource> { self.clearing.or(self.selecting) }
+    pub fn press_id(&self) -> Option<crate::PressId> { self.clearing.or(self.selecting) }
+    pub fn contact(&self) -> Option<PointerSource> { self.press_id().map(|p| p.source) }
     pub fn keyboard_request(&self) -> Option<u64> { self.is_open().then_some(self.keyboard_request) }
     pub fn revision(&self) -> u64 { self.revision }
     pub fn node(&self) -> Option<NodeId> { self.node.get() }
@@ -128,18 +129,24 @@ impl TextField {
 
     pub fn pointer(&mut self, event: &PointerEvent, over: bool) -> Update<TextFieldEvent> {
         self.sync();
-        if self.editor.is_none() || self.contact().is_some_and(|c| c != event.source) { return Update::ignored(); }
+        if self.editor.is_none() { return Update::ignored(); }
+        if event.phase == PointerPhase::Down {
+            if event.yields_to(self.press_id()) { return if over { Update::consumed() } else { Update::ignored() }; }
+        } else if !event.belongs_to(self.press_id()) {
+            return Update::ignored();
+        }
         match event.phase {
             PointerPhase::Down if over && self.over_clear(event.pos) => {
-                self.clearing = Some(event.source);
+                self.selecting = None;
+                self.clearing = Some(event.press_or_alloc());
                 return Update::consumed().with_capture().veto_tap();
             }
-            PointerPhase::Up | PointerPhase::Cancel | PointerPhase::Leave if self.clearing == Some(event.source) => {
+            PointerPhase::Up | PointerPhase::Cancel | PointerPhase::Leave if event.belongs_to(self.clearing) => {
                 self.clearing = None;
                 let cleared = event.phase == PointerPhase::Up && self.over_clear(event.pos);
                 return if cleared { self.set_text("") } else { Update::consumed() }.with_release().veto_tap();
             }
-            PointerPhase::Move if self.clearing == Some(event.source) => return Update::consumed(),
+            PointerPhase::Move if event.belongs_to(self.clearing) => return Update::consumed(),
             _ => {}
         }
         let Some(editor) = self.editor.as_mut() else { return Update::ignored() };
@@ -164,15 +171,15 @@ impl TextField {
                 }
                 if was_composing { self.bump_reset(); }
                 self.clearing = None;
-                self.selecting = Some(event.source);
+                self.selecting = Some(event.press_or_alloc());
                 let out = self.edited(before).with_capture();
                 match self.request_typing() { Some(node) => out.with_focus(node), None => out }
             }
-            PointerPhase::Move if self.selecting == Some(event.source) => {
+            PointerPhase::Move if event.belongs_to(self.selecting) => {
                 editor.extend_to_point(event.pos);
                 self.changed()
             }
-            PointerPhase::Up | PointerPhase::Cancel | PointerPhase::Leave if self.selecting == Some(event.source) => {
+            PointerPhase::Up | PointerPhase::Cancel | PointerPhase::Leave if event.belongs_to(self.selecting) => {
                 self.selecting = None;
                 let out = Update::consumed().with_release();
                 match self.new_primary_selection(None) { Some(effect) => out.with_effect(effect), None => out }
@@ -445,26 +452,33 @@ mod tests {
         let vp = [400.0, 300.0];
         let mouse = PointerSource::Mouse { button: MouseButton::Primary };
         let touch = PointerSource::Touch { id: 1 };
+        let pm = crate::PressId::alloc(mouse);
+        let pt = crate::PressId::alloc(touch);
         let mut field = TextField::new(TextFieldKind::Search);
         field.open("hello world", 14.0, 1.0);
         field.place(Some(Rect::new(0.0, 0.0, 200.0, 24.0)));
         field.clear_inset.set(Some(Rect::new(176.0, 2.0, 20.0, 20.0)));
 
-        let down = field.pointer(&PointerEvent::from_source(mouse, PointerPhase::Down, [120.0, 12.0], vp, 1), true);
+        let down = field.pointer(&PointerEvent::from_source(mouse, PointerPhase::Down, [120.0, 12.0], vp, 1).with_press_id(Some(pm)), true);
         assert!(down.consumed && field.is_selecting());
         for phase in [PointerPhase::Down, PointerPhase::Move, PointerPhase::Up, PointerPhase::Cancel, PointerPhase::Leave] {
-            let foreign = field.pointer(&PointerEvent::from_source(touch, phase, [4.0, 12.0], vp, 2), true);
-            assert!(!foreign.consumed, "touch {phase:?} must be ignored while mouse selects text");
+            let foreign = field.pointer(&PointerEvent::from_source(touch, phase, [4.0, 12.0], vp, 2).with_press_id(Some(pt)).with_held(pm), true);
+            if phase == PointerPhase::Down {
+                assert!(foreign.consumed && foreign.capture == crate::dispatch::CaptureAction::None && foreign.ops.is_empty(), "touch Down over held field must refuse without capturing");
+            } else {
+                assert!(!foreign.consumed, "touch {phase:?} must be ignored while mouse selects text");
+            }
             assert!(field.is_selecting());
         }
-        let up = field.pointer(&PointerEvent::from_source(mouse, PointerPhase::Up, [60.0, 12.0], vp, 3), true);
+        let up = field.pointer(&PointerEvent::from_source(mouse, PointerPhase::Up, [60.0, 12.0], vp, 3).with_press_id(Some(pm)), true);
         assert!(up.consumed && !field.is_selecting());
 
-        let clear_down = field.pointer(&PointerEvent::from_source(mouse, PointerPhase::Down, [186.0, 12.0], vp, 4), true);
+        let pm2 = crate::PressId::alloc(mouse);
+        let clear_down = field.pointer(&PointerEvent::from_source(mouse, PointerPhase::Down, [186.0, 12.0], vp, 4).with_press_id(Some(pm2)), true);
         assert!(clear_down.consumed && field.is_selecting());
-        let foreign_up = field.pointer(&PointerEvent::from_source(touch, PointerPhase::Up, [186.0, 12.0], vp, 5), true);
+        let foreign_up = field.pointer(&PointerEvent::from_source(touch, PointerPhase::Up, [186.0, 12.0], vp, 5).with_press_id(Some(pt)).with_held(pm2), true);
         assert!(!foreign_up.consumed && field.is_selecting() && field.text() == "hello world");
-        let clear_up = field.pointer(&PointerEvent::from_source(mouse, PointerPhase::Up, [186.0, 12.0], vp, 6), true);
+        let clear_up = field.pointer(&PointerEvent::from_source(mouse, PointerPhase::Up, [186.0, 12.0], vp, 6).with_press_id(Some(pm2)), true);
         assert!(clear_up.consumed && !field.is_selecting() && field.text().is_empty());
     }
 }

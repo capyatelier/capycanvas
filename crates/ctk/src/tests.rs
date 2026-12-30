@@ -30,7 +30,7 @@ fn input_dispatcher_releases_capture_on_cancel_leave_and_popup_open() {
     let down_a = PointerEvent::touch(1, PointerPhase::Down, [20.0, 20.0], [800.0, 600.0], 1_000_000);
     let (r1, tr1) = disp.dispatch_pointer::<&str>(
         &down_a, Some(Owner::PanelA), false,
-        |owner, ev| {
+        |owner, _, ev| {
             assert_eq!(owner, Owner::PanelA);
             assert_eq!(ev.phase, PointerPhase::Down);
             Update::consumed().with_capture()
@@ -45,7 +45,7 @@ fn input_dispatcher_releases_capture_on_cancel_leave_and_popup_open() {
         PointerEvent::touch(2, PointerPhase::Down, [200.0, 20.0], [800.0, 600.0], 2_000_000);
     let (r_ignored, tr_ign) = disp.dispatch_pointer::<&str>(
         &second_touch, Some(Owner::PanelB), false,
-        |_, _| panic!("secondary touch must not steal active touch capture"),
+        |_, _, _| panic!("secondary touch must not steal active touch capture"),
     );
     assert!(!r_ignored.consumed);
     assert_eq!(tr_ign, crate::CaptureTransition::Unchanged);
@@ -55,7 +55,7 @@ fn input_dispatcher_releases_capture_on_cancel_leave_and_popup_open() {
         PointerEvent::touch(2, PointerPhase::Up, [200.0, 20.0], [800.0, 600.0], 2_500_000);
     let (r_up2, tr_up2) = disp.dispatch_pointer::<&str>(
         &second_up, None, false,
-        |_, _| panic!("second finger Up must not reach active touch owner"),
+        |_, _, _| panic!("second finger Up must not reach active touch owner"),
     );
     assert!(!r_up2.consumed);
     assert_eq!(tr_up2, crate::CaptureTransition::Unchanged);
@@ -65,7 +65,7 @@ fn input_dispatcher_releases_capture_on_cancel_leave_and_popup_open() {
         PointerEvent::touch(1, PointerPhase::Cancel, [30.0, 20.0], [800.0, 600.0], 3_000_000);
     let (_, tr_c) = disp.dispatch_pointer::<&str>(
         &cancel_a, None, false,
-        |owner, ev| {
+        |owner, _, ev| {
             cancelled.push((owner, ev.phase, ev.source));
             Update::consumed()
         },
@@ -80,7 +80,7 @@ fn input_dispatcher_releases_capture_on_cancel_leave_and_popup_open() {
     let down_b = PointerEvent::touch(3, PointerPhase::Down, [200.0, 20.0], [800.0, 600.0], 4_000_000);
     let (r_b, _) = disp.dispatch_pointer::<&str>(
         &down_b, Some(Owner::PanelB), false,
-        |owner, _| {
+        |owner, _, _| {
             assert_eq!(owner, Owner::PanelB);
             Update::consumed().with_capture()
         },
@@ -91,7 +91,7 @@ fn input_dispatcher_releases_capture_on_cancel_leave_and_popup_open() {
     let leave = PointerEvent::touch(3, PointerPhase::Leave, [0.0, 0.0], [800.0, 600.0], 5_000_000);
     let _ = disp.dispatch_pointer::<&str>(
         &leave, None, false,
-        |owner, ev| {
+        |owner, _, ev| {
             cancelled.push((owner, ev.phase, ev.source));
             Update::ignored()
         },
@@ -111,7 +111,7 @@ fn input_dispatcher_releases_capture_on_cancel_leave_and_popup_open() {
     );
     let _ = disp.dispatch_pointer::<&str>(
         &down_mouse, Some(Owner::PanelA), false,
-        |_, _| Update::consumed().with_capture(),
+        |_, _, _| Update::consumed().with_capture(),
     );
     assert!(disp.has_capture());
 
@@ -124,7 +124,7 @@ fn input_dispatcher_releases_capture_on_cancel_leave_and_popup_open() {
     );
     let (_, tr_mid) = disp.dispatch_pointer::<&str>(
         &middle_up, None, false,
-        |_, _| panic!("middle mouse Up must not terminate primary mouse capture"),
+        |_, _, _| panic!("middle mouse Up must not terminate primary mouse capture"),
     );
     assert_eq!(tr_mid, crate::CaptureTransition::Unchanged);
     assert!(disp.has_capture());
@@ -150,17 +150,21 @@ fn slider_controller_tracks_optimistic_value_and_reconciles_by_seq() {
     let track = Rect::new(10.0, 20.0, 200.0, 6.0);
 
     let mouse = PointerSource::Mouse { button: MouseButton::Primary };
-    let v0 = ctrl.begin_drag(1, track, false, 0.5, [110.0, 23.0], mouse, |f| f);
+    let ev = |phase, pos| PointerEvent::from_source(mouse, phase, pos, [400.0, 100.0], 1);
+    let p1 = crate::PressId::alloc(mouse);
+    let d1 = ev(PointerPhase::Down, [110.0, 23.0]);
+    let (drag, fill) = crate::component::TrackDrag::begin(track, false, false, &d1);
+    let v0 = ctrl.begin_drag(p1, 1, 0.5, fill, drag, |f| f);
     assert!((v0 - 0.5).abs() < 1e-4);
     assert!(ctrl.has_active());
 
     let mv = ctrl
-        .move_drag([160.0, 23.0], |_, _, f| f)
+        .move_drag(p1, &ev(PointerPhase::Move, [160.0, 23.0]), |_, _, f| f)
         .expect("move updates value");
     assert!((mv.1 - 0.75).abs() < 1e-4);
 
     let up = ctrl
-        .end_drag([160.0, 23.0], 5, |_, _, f| f)
+        .end_drag(p1, &ev(PointerPhase::Up, [160.0, 23.0]), 5, |_, _, f| f)
         .expect("end drag");
     assert!((up.1 - 0.75).abs() < 1e-4);
     assert!(ctrl.has_active());
@@ -170,8 +174,10 @@ fn slider_controller_tracks_optimistic_value_and_reconciles_by_seq() {
     assert!(ctrl.reconcile(5));
     assert!(!ctrl.has_active());
 
-    let _ = ctrl.begin_drag(2, track, false, 0.25, [110.0, 23.0], mouse, |f| f);
-    let cancelled = ctrl.cancel_drag().expect("cancel drag");
+    let p2 = crate::PressId::alloc(mouse);
+    let (drag2, fill2) = crate::component::TrackDrag::begin(track, false, false, &d1);
+    let _ = ctrl.begin_drag(p2, 2, 0.25, fill2, drag2, |f| f);
+    let cancelled = ctrl.cancel_press(p2).expect("cancel drag");
     assert_eq!(cancelled.0, 2);
     assert!((cancelled.1 - 0.25).abs() < 1e-4);
     assert!(!ctrl.has_active());
@@ -526,7 +532,7 @@ fn slider_group_and_scroll_view_handle_pointer_and_cancel_cleanly() {
             Some(SliderHit { id: &1, track, vertical: false, value: 20.0, meta: &meta }),
             || { let s = seq; seq += 1; s },
             |(lo, hi), _, frac| lo + (hi - lo) * frac,
-            |id, phase, v| (*id, phase, v),
+            |id, phase, v, _| (*id, phase, v),
         )
         .expect("slider down");
     assert_eq!(resp.capture, CaptureAction::Request);
@@ -540,7 +546,7 @@ fn slider_group_and_scroll_view_handle_pointer_and_cancel_cleanly() {
             None,
             || 0,
             |_, v, _| v,
-            |id, phase, v| (*id, phase, v),
+            |id, phase, v, _| (*id, phase, v),
         )
         .expect("slider cancel");
     assert_eq!(cancel.capture, CaptureAction::Release);
@@ -4144,7 +4150,8 @@ fn input_layouts_keep_the_published_contact_origin_across_eviction() {
     frames.submit(1, down.clone());
     frames.submit(1, std::sync::Arc::new("duplicate"));
     assert!(std::sync::Arc::ptr_eq(&frames.present(1, 1).unwrap(), &down));
-    frames.capture(1, down.clone());
+    let press = crate::PressId::alloc(PointerSource::Touch { id: 1 });
+    frames.capture_for(press, 1, down.clone());
     frames.submit(2, std::sync::Arc::new("next"));
     assert!(frames.present(3, 3).is_none());
     assert_eq!(frames.presented_seq(), 1);
@@ -5697,7 +5704,7 @@ fn fixed_capture_cursor_policy_applies_to_hovering_sources_only() {
         &PointerEvent::mouse(MouseButton::Primary, PointerPhase::Down, [10.0, 10.0], [100.0, 100.0], 0),
         Some(ToyKey::Button),
         false,
-        |_, _| Update::<()>::consumed().with_capture_cursor(CursorIcon::Grabbing),
+        |_, _, _| Update::<()>::consumed().with_capture_cursor(CursorIcon::Grabbing),
     );
     assert_eq!(tr, crate::CaptureTransition::Started(mouse, crate::CaptureCursorPolicy::Fixed(CursorIcon::Grabbing)));
 
@@ -6904,7 +6911,7 @@ fn control_double_tap_policy_windows_timings_devices_and_widgets() {
         let d2 = send_t(&mut comps, 1, mouse, PointerPhase::Down, [100.0, 14.0], 520 * ms);
         assert!(d2.is_empty());
         let u2 = send_t(&mut comps, 1, mouse, PointerPhase::Up, [100.0, 14.0], 550 * ms);
-        assert_eq!(u2, vec![NumericControlAction::DoubleTapReset { id: "size", default: Some(50.0), fallback: None }]);
+        assert_eq!(u2, vec![NumericControlAction::DoubleTapReset { id: "size", default: Some(50.0), fallback: None, press: None }]);
 
         let _ = send_t(&mut comps, 2, finger1, PointerPhase::Down, [150.0, 14.0], 2_000 * ms);
         let _ = send_t(&mut comps, 2, finger1, PointerPhase::Up, [150.0, 14.0], 2_020 * ms);
@@ -6914,7 +6921,7 @@ fn control_double_tap_policy_windows_timings_devices_and_widgets() {
         let d_reset = send_t(&mut comps, 3, finger1, PointerPhase::Down, [130.0, 14.0], 2_300 * ms);
         assert!(matches!(
             d_reset.as_slice(),
-            [NumericControlAction::DoubleTapReset { id: "size", default: None, fallback: Some(_) }]
+            [NumericControlAction::DoubleTapReset { id: "size", default: None, fallback: Some(_), press: None }]
         ));
         let u_reset = send_t(&mut comps, 3, finger1, PointerPhase::Up, [130.0, 14.0], 2_350 * ms);
         assert!(u_reset.is_empty());
@@ -8450,10 +8457,10 @@ fn an_interrupted_drag_drops_a_value_and_puts_anything_else_back() {
 
     assert_eq!(run(RAIL, [0.0, -60.0]), [PointerPhase::Up]);
     assert_eq!(run(EDGE, [0.0, -60.0]), [PointerPhase::Up]);
+    assert_eq!(run(EDGE, [64.0, -32.0]), [PointerPhase::Up], "a diagonal rail drag");
     assert_eq!(run(DIAL, [30.0, 0.0]), [PointerPhase::Up]);
     assert_eq!(run(RAIL, [0.0, 0.0]), [PointerPhase::Cancel], "a resting finger");
-    assert_eq!(run(RAIL, [60.0, 0.0]), [PointerPhase::Cancel], "a swipe across the slider");
-    assert_eq!(run(EDGE, [60.0, 4.0]), [PointerPhase::Cancel], "a swipe in from the screen edge");
+    assert_eq!(run(RAIL, [2.0, 0.0]), [PointerPhase::Cancel], "drift within tap slop");
     assert_eq!(run(TILE, [0.0, -60.0]), [PointerPhase::Cancel], "a tile that was picked up");
 }
 
@@ -8728,31 +8735,38 @@ fn scrollbar_thumb_drag_ignores_other_contacts_and_allows_same_contact_restart()
     let mut scroll = ScrollView::new(ScrollAreaKey(77));
     let mouse = PointerSource::Mouse { button: MouseButton::Primary };
     let touch = PointerSource::Touch { id: 1 };
+    let pm = crate::PressId::alloc(mouse);
+    let pt = crate::PressId::alloc(touch);
     let thumb = track.thumb(0.0);
     let start = [thumb.x + thumb.width * 0.5, thumb.y + thumb.height * 0.5];
 
-    let down: Option<Update<()>> = scroll.handle_scrollbar_pointer(&PointerEvent::from_source(mouse, PointerPhase::Down, start, vp, 1), Some(track));
+    let down: Option<Update<()>> = scroll.handle_scrollbar_pointer(&PointerEvent::from_source(mouse, PointerPhase::Down, start, vp, 1).with_press_id(Some(pm)), Some(track));
     assert!(down.is_some_and(|u| u.consumed) && scroll.has_active_drag());
-    let mv: Option<Update<()>> = scroll.handle_scrollbar_pointer(&PointerEvent::from_source(mouse, PointerPhase::Move, [start[0], start[1] + 50.0], vp, 2), Some(track));
+    let mv: Option<Update<()>> = scroll.handle_scrollbar_pointer(&PointerEvent::from_source(mouse, PointerPhase::Move, [start[0], start[1] + 50.0], vp, 2).with_press_id(Some(pm)), Some(track));
     assert!(mv.is_some_and(|u| u.consumed));
     let after_mouse = scroll.presented_offset_y();
     assert!(after_mouse > 100.0);
 
     for phase in [PointerPhase::Down, PointerPhase::Move, PointerPhase::Up, PointerPhase::Cancel, PointerPhase::Leave] {
         let foreign: Option<Update<()>> = scroll.handle_scrollbar_pointer(
-            &PointerEvent::from_source(touch, phase, [start[0], start[1] + 250.0], vp, 3),
+            &PointerEvent::from_source(touch, phase, [start[0], start[1] + 250.0], vp, 3).with_press_id(Some(pt)).with_held(pm),
             Some(track),
         );
-        assert!(foreign.is_none(), "touch {phase:?} must be ignored during mouse scrollbar drag");
+        if phase == PointerPhase::Down {
+            assert!(foreign.is_some_and(|u| u.consumed && u.capture == CaptureAction::None && u.ops.is_empty()), "touch Down on held scrollbar must refuse without capturing");
+        } else {
+            assert!(foreign.is_none(), "touch {phase:?} must be ignored during mouse scrollbar drag");
+        }
         assert!(scroll.has_active_drag(), "touch {phase:?} must keep mouse scrollbar drag active");
         assert_eq!(scroll.presented_offset_y(), after_mouse, "touch {phase:?} must not scroll");
     }
 
-    let restart: Option<Update<()>> = scroll.handle_scrollbar_pointer(&PointerEvent::from_source(mouse, PointerPhase::Down, [start[0], start[1] + 50.0], vp, 4), Some(track));
+    let pm2 = crate::PressId::alloc(mouse);
+    let restart: Option<Update<()>> = scroll.handle_scrollbar_pointer(&PointerEvent::from_source(mouse, PointerPhase::Down, [start[0], start[1] + 50.0], vp, 4).with_press_id(Some(pm2)), Some(track));
     assert!(restart.is_some_and(|u| u.consumed) && scroll.has_active_drag());
-    let mv2: Option<Update<()>> = scroll.handle_scrollbar_pointer(&PointerEvent::from_source(mouse, PointerPhase::Move, [start[0], start[1] + 90.0], vp, 5), Some(track));
+    let mv2: Option<Update<()>> = scroll.handle_scrollbar_pointer(&PointerEvent::from_source(mouse, PointerPhase::Move, [start[0], start[1] + 90.0], vp, 5).with_press_id(Some(pm2)), Some(track));
     assert!(mv2.is_some_and(|u| u.consumed) && scroll.presented_offset_y() > after_mouse);
-    let up: Option<Update<()>> = scroll.handle_scrollbar_pointer(&PointerEvent::from_source(mouse, PointerPhase::Up, [start[0], start[1] + 90.0], vp, 6), Some(track));
+    let up: Option<Update<()>> = scroll.handle_scrollbar_pointer(&PointerEvent::from_source(mouse, PointerPhase::Up, [start[0], start[1] + 90.0], vp, 6).with_press_id(Some(pm2)), Some(track));
     assert!(up.is_some_and(|u| u.consumed) && !scroll.has_active_drag());
 }
 
@@ -8763,14 +8777,16 @@ fn slider_group_drag_ignores_other_contacts_and_allows_same_contact_restart() {
     let mut group: SliderGroup<u32, ()> = SliderGroup::with_filter(|_| true);
     let mouse = PointerSource::Mouse { button: MouseButton::Primary };
     let touch = PointerSource::Touch { id: 1 };
+    let pm = crate::PressId::alloc(mouse);
+    let pt = crate::PressId::alloc(touch);
     let hit = |val| Some(SliderHit { id: &1u32, track, vertical: false, value: val, meta: &() });
 
     let down = group.handle_pointer(
-        &PointerEvent::from_source(mouse, PointerPhase::Down, [70.0, 32.0], vp, 1),
+        &PointerEvent::from_source(mouse, PointerPhase::Down, [70.0, 32.0], vp, 1).with_press_id(Some(pm)),
         hit(0.0),
         || 1,
         |_, _, f| f,
-        |id, phase, v| (*id, phase, v),
+        |id, phase, v, _| (*id, phase, v),
     );
     assert!(down.is_some_and(|u| u.consumed) && group.is_dragging());
     let after_mouse = group.optimistic_value(&1).unwrap();
@@ -8778,32 +8794,37 @@ fn slider_group_drag_ignores_other_contacts_and_allows_same_contact_restart() {
 
     for phase in [PointerPhase::Down, PointerPhase::Move, PointerPhase::Up, PointerPhase::Cancel, PointerPhase::Leave] {
         let foreign = group.handle_pointer(
-            &PointerEvent::from_source(touch, phase, [200.0, 32.0], vp, 2),
+            &PointerEvent::from_source(touch, phase, [200.0, 32.0], vp, 2).with_press_id(Some(pt)).with_held(pm),
             hit(after_mouse),
             || 2,
             |_, _, f| f,
-            |id, phase, v| (*id, phase, v),
+            |id, phase, v, _| (*id, phase, v),
         );
-        assert!(foreign.is_none(), "touch {phase:?} must be ignored while mouse drags slider");
+        if phase == PointerPhase::Down {
+            assert!(foreign.is_some_and(|u| u.consumed && u.capture == CaptureAction::None && u.ops.is_empty()), "touch Down on held slider must refuse without capturing");
+        } else {
+            assert!(foreign.is_none(), "touch {phase:?} must be ignored while mouse drags slider");
+        }
         assert!(group.is_dragging(), "touch {phase:?} must not end mouse slider drag");
         assert_eq!(group.optimistic_value(&1), Some(after_mouse), "touch {phase:?} must not alter value");
     }
 
+    let pm2 = crate::PressId::alloc(mouse);
     let restart = group.handle_pointer(
-        &PointerEvent::from_source(mouse, PointerPhase::Down, [120.0, 32.0], vp, 3),
+        &PointerEvent::from_source(mouse, PointerPhase::Down, [120.0, 32.0], vp, 3).with_press_id(Some(pm2)),
         hit(after_mouse),
         || 3,
         |_, _, f| f,
-        |id, phase, v| (*id, phase, v),
+        |id, phase, v, _| (*id, phase, v),
     );
     assert!(restart.is_some_and(|u| u.consumed) && group.is_dragging());
     assert!((group.optimistic_value(&1).unwrap() - 0.5).abs() < 1e-3);
     let up = group.handle_pointer(
-        &PointerEvent::from_source(mouse, PointerPhase::Up, [170.0, 32.0], vp, 4),
+        &PointerEvent::from_source(mouse, PointerPhase::Up, [170.0, 32.0], vp, 4).with_press_id(Some(pm2)),
         None,
         || 4,
         |_, _, f| f,
-        |id, phase, v| (*id, phase, v),
+        |id, phase, v, _| (*id, phase, v),
     );
     assert!(up.is_some_and(|u| u.consumed) && !group.is_dragging());
     assert!((group.optimistic_value(&1).unwrap() - 0.75).abs() < 1e-3);
@@ -9770,7 +9791,7 @@ fn ordinary_paint_clip_over_scrolled_slider_keeps_full_track_value_and_blocks_hi
             Some(SliderHit { id: &1, track: rect, vertical: false, value: 0.0, meta: &meta }),
             || 1,
             |(lo, hi), _, frac| lo + (hi - lo) * frac,
-            |_, _, v| v,
+            |_, _, v, _| v,
         )?;
         resp.intents_vec().into_iter().next()
     };
@@ -9868,4 +9889,535 @@ fn hit_regions_and_owned_hits_share_priority_selection_rule() {
     assert_eq!(r_blk.surface, Some(s_blk));
     assert_eq!(r_blk.priority, HitPriority::Blocker);
     let _ = s_body;
+}
+
+#[test]
+fn reused_touch_id_gets_distinct_press_serial_and_rejects_stale_press_events() {
+    let vp = [300.0, 100.0];
+    let track = Rect::new(20.0, 20.0, 200.0, 24.0);
+    let touch = PointerSource::Touch { id: 7 };
+
+    let mut group: SliderGroup<u32, ()> = SliderGroup::with_filter(|_| true);
+    let hit = |val| Some(SliderHit { id: &1u32, track, vertical: false, value: val, meta: &() });
+    let mut press_serials = Vec::new();
+
+    let p1 = crate::PressId::alloc(touch);
+    let d1 = PointerEvent::from_source(touch, PointerPhase::Down, [70.0, 32.0], vp, 1).with_press_id(Some(p1));
+    let u1 = PointerEvent::from_source(touch, PointerPhase::Up, [70.0, 32.0], vp, 2).with_press_id(Some(p1));
+    let out1 = group.handle_pointer(&d1, hit(0.0), || 1, |_, _, f| f, |_, _, _, p| p).unwrap();
+    press_serials.push(out1.intents_iter().next().copied().unwrap());
+    let _ = group.handle_pointer(&u1, None, || 2, |_, _, f| f, |_, _, _, p| p);
+    assert!(!group.is_dragging());
+
+    let p2 = crate::PressId::alloc(touch);
+    assert!(p2.serial > p1.serial);
+    let d2 = PointerEvent::from_source(touch, PointerPhase::Down, [120.0, 32.0], vp, 3).with_press_id(Some(p2));
+    let out2 = group.handle_pointer(&d2, hit(0.25), || 3, |_, _, f| f, |_, _, _, p| p).unwrap();
+    press_serials.push(out2.intents_iter().next().copied().unwrap());
+    assert_eq!(press_serials, vec![p1, p2]);
+    let value_after_d2 = group.optimistic_value(&1).unwrap();
+
+    for phase in [PointerPhase::Move, PointerPhase::Up, PointerPhase::Cancel] {
+        let stale = PointerEvent::from_source(touch, phase, [200.0, 32.0], vp, 4).with_press_id(Some(p1));
+        assert!(group.handle_pointer(&stale, None, || 4, |_, _, f| f, |_, _, _, p| p).is_none());
+        assert!(group.is_dragging());
+        assert_eq!(group.optimistic_value(&1), Some(value_after_d2));
+    }
+
+    let mut layouts = crate::retained::InputLayouts::<u32>::default();
+    layouts.capture_for(p1, 1, Arc::new(100));
+    layouts.retain_captures(|p| p != p1);
+    layouts.capture_for(p2, 2, Arc::new(200));
+    assert_eq!(layouts.captured_for(p1), None);
+    assert_eq!(layouts.captured_for(p2).map(|l| **l), Some(200));
+    layouts.retain_captures(|p| p != p1);
+    assert_eq!(layouts.captured_for(p2).map(|l| **l), Some(200));
+}
+
+#[test]
+fn cancel_matching_captures_only_cancels_matching_owner_and_preserves_other_presses() {
+    struct CaptureComp {
+        key: u8,
+        events: Arc<std::sync::Mutex<Vec<(u8, PointerPhase)>>>,
+    }
+    impl Component for CaptureComp {
+        type Key = u8;
+        type Target = u8;
+        type Msg = ();
+        type BuildCtx<'a> = ();
+        type EventCtx<'a> = ();
+        fn key(&self) -> u8 { self.key }
+        fn build(&mut self, _: &mut BuildInputs<'_, '_, Self>, _: &mut PaintCtx<'_, u8, u8>) {}
+        fn handle(&mut self, _: &mut (), _: Option<&RoutedHit<u8, u8>>, _: Rect, input: crate::ComponentInput<'_, u8, u8>) -> Update<()> {
+            let crate::ComponentInput::Pointer(ev, _) = input else { return Update::ignored() };
+            self.events.lock().unwrap().push((self.key, ev.phase));
+            match ev.phase {
+                PointerPhase::Down => Update::consumed().with_capture(),
+                PointerPhase::Move => Update::consumed(),
+                PointerPhase::Up | PointerPhase::Cancel | PointerPhase::Leave => Update::consumed().with_release(),
+            }
+        }
+    }
+
+    let vp = [400.0, 200.0];
+    let log = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let mut comps: Components<CaptureComp> = Components::new(ctk_scene::CornerCurve::SQUIRCLE);
+    comps.sync_order(&[1, 2], |k| CaptureComp { key: *k, events: Arc::clone(&log) });
+    let mut hits = OwnedHits::new(ctk_scene::CornerCurve::SQUIRCLE);
+    hits.push(Rect::new(0.0, 0.0, 100.0, 100.0), true, None, 1, 1);
+    hits.push(Rect::new(200.0, 0.0, 100.0, 100.0), true, None, 2, 2);
+
+    let mut shell: crate::WindowShell<(), (), u8, u8> =
+        crate::WindowShell::new(0, 0, [0; 3], ctk_scene::CornerCurve::SQUIRCLE);
+    let mouse_down = PointerEvent::mouse(MouseButton::Primary, PointerPhase::Down, [50.0, 50.0], vp, 1_000_000);
+    let touch_down = PointerEvent::touch(1, PointerPhase::Down, [250.0, 50.0], vp, 2_000_000);
+    let (mouse_src, touch_src) = (mouse_down.source, touch_down.source);
+    let _ = crate::dispatch_pointer_event(&mut comps, hits.resolve_press(mouse_down.pos, &[], Some(mouse_src)), &mut shell, mouse_down, |_, _| ());
+    let _ = crate::dispatch_pointer_event(&mut comps, hits.resolve_press(touch_down.pos, &[], Some(touch_src)), &mut shell, touch_down, |_, _| ());
+    let p_mouse = comps.active_press(mouse_src).unwrap();
+    let p_touch = comps.active_press(touch_src).unwrap();
+    assert!(comps.has_press_capture(p_mouse) && comps.has_press_capture(p_touch));
+
+    let mut inputs = crate::retained::InputLayouts::<u8>::default();
+    inputs.capture_for(p_mouse, 1, Arc::new(1));
+    inputs.capture_for(p_touch, 1, Arc::new(2));
+
+    let mut out = crate::WindowOutcome::default();
+    assert!(crate::cancel_matching_captures(&mut comps, &mut shell, 3_000_000, |_, owner, _| *owner == 1, &mut out, |_| ()));
+    inputs.retain_captures(|p| comps.has_press_capture(p));
+
+    assert!(!comps.has_press_capture(p_mouse));
+    assert!(comps.has_press_capture(p_touch));
+    assert_eq!(inputs.captured_for(p_mouse), None);
+    assert_eq!(inputs.captured_for(p_touch).map(|l| **l), Some(2));
+
+    let mv = PointerEvent::touch(1, PointerPhase::Move, [260.0, 50.0], vp, 4_000_000);
+    let _ = crate::dispatch_pointer_event(&mut comps, hits.resolve_press(mv.pos, &[], Some(touch_src)), &mut shell, mv, |_, _| ());
+    let up = PointerEvent::touch(1, PointerPhase::Up, [260.0, 50.0], vp, 5_000_000);
+    let _ = crate::dispatch_pointer_event(&mut comps, hits.resolve_press(up.pos, &[], Some(touch_src)), &mut shell, up, |_, _| ());
+    assert!(!comps.has_press_capture(p_touch));
+    let events = log.lock().unwrap().clone();
+    assert_eq!(
+        events,
+        vec![
+            (1, PointerPhase::Down),
+            (2, PointerPhase::Down),
+            (1, PointerPhase::Cancel),
+            (2, PointerPhase::Move),
+            (2, PointerPhase::Up),
+        ]
+    );
+}
+
+#[test]
+fn system_touch_cancel_keeps_moved_adjustment_without_seeding_tap_while_internal_cancel_restores() {
+    type AdjustLog = Arc<std::sync::Mutex<Vec<(PointerPhase, [f32; 2], bool)>>>;
+    struct AdjustComp {
+        log: AdjustLog,
+    }
+    impl Component for AdjustComp {
+        type Key = u8;
+        type Target = u8;
+        type Msg = ();
+        type BuildCtx<'a> = ();
+        type EventCtx<'a> = ();
+        fn key(&self) -> u8 { 1 }
+        fn gesture_offers(_: &(), _: &u8, _: &PointerEvent, _: Rect) -> crate::LeafOffers {
+            crate::LeafOffers::from(crate::GestureOffers::direct_surface()).with_tap(crate::TapBinding::CONTROL)
+        }
+        fn build(&mut self, _: &mut BuildInputs<'_, '_, Self>, _: &mut PaintCtx<'_, u8, u8>) {}
+        fn handle(&mut self, _: &mut (), _: Option<&RoutedHit<u8, u8>>, _: Rect, input: crate::ComponentInput<'_, u8, u8>) -> Update<()> {
+            let crate::ComponentInput::Pointer(ev, _) = input else { return Update::ignored() };
+            self.log.lock().unwrap().push((ev.phase, ev.pos, ev.is_double_click()));
+            match ev.phase {
+                PointerPhase::Down => Update::consumed().with_capture(),
+                PointerPhase::Move => Update::consumed(),
+                PointerPhase::Up | PointerPhase::Cancel | PointerPhase::Leave => Update::consumed().with_release(),
+            }
+        }
+    }
+
+    let vp = [400.0, 200.0];
+    let log = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let mut comps: Components<AdjustComp> = Components::new(ctk_scene::CornerCurve::SQUIRCLE);
+    comps.sync_order(&[1], |_| AdjustComp { log: Arc::clone(&log) });
+    let mut hits = OwnedHits::new(ctk_scene::CornerCurve::SQUIRCLE);
+    hits.push(Rect::new(0.0, 0.0, 300.0, 100.0), true, None, 1, 1);
+
+    let ms = 1_000_000u64;
+    let _ = comps.route_pointer(&mut (), &hits, PointerEvent::touch(1, PointerPhase::Down, [20.0, 20.0], vp, 10 * ms));
+    let _ = comps.route_pointer(&mut (), &hits, PointerEvent::touch(1, PointerPhase::Move, [90.0, 20.0], vp, 20 * ms));
+    let _ = comps.route_pointer(&mut (), &hits, PointerEvent::touch(1, PointerPhase::Cancel, [0.0, 0.0], vp, 30 * ms));
+    let _ = comps.route_pointer(&mut (), &hits, PointerEvent::touch(2, PointerPhase::Down, [90.0, 20.0], vp, 60 * ms));
+    let _ = comps.route_pointer(&mut (), &hits, PointerEvent::touch(2, PointerPhase::Up, [90.0, 20.0], vp, 70 * ms));
+    {
+        let recorded = log.lock().unwrap();
+        assert_eq!(recorded[2], (PointerPhase::Up, [90.0, 20.0], false));
+        assert!(!recorded[3].2 && !recorded[4].2);
+    }
+
+    log.lock().unwrap().clear();
+    let _ = comps.route_pointer(&mut (), &hits, PointerEvent::touch(3, PointerPhase::Down, [20.0, 20.0], vp, 500 * ms));
+    let _ = comps.route_pointer(&mut (), &hits, PointerEvent::touch(3, PointerPhase::Cancel, [20.0, 20.0], vp, 510 * ms));
+    assert_eq!(log.lock().unwrap().last().map(|e| e.0), Some(PointerPhase::Cancel));
+
+    log.lock().unwrap().clear();
+    let _ = comps.route_pointer(&mut (), &hits, PointerEvent::touch(4, PointerPhase::Down, [20.0, 20.0], vp, 900 * ms));
+    let _ = comps.route_pointer(&mut (), &hits, PointerEvent::touch(4, PointerPhase::Move, [90.0, 20.0], vp, 910 * ms));
+    let p4 = comps.active_press(PointerSource::Touch { id: 4 }).unwrap();
+    let _ = comps.cancel_press_now(p4, &mut (), 920 * ms);
+    assert_eq!(log.lock().unwrap().last().map(|e| e.0), Some(PointerPhase::Cancel));
+}
+
+#[test]
+fn idle_hover_and_pen_moves_leave_press_snapshot_vecs_unallocated() {
+    struct IdleComp;
+    impl Component for IdleComp {
+        type Key = u8;
+        type Target = u8;
+        type Msg = ();
+        type BuildCtx<'a> = ();
+        type EventCtx<'a> = ();
+        fn key(&self) -> u8 { 1 }
+        fn build(&mut self, _: &mut BuildInputs<'_, '_, Self>, _: &mut PaintCtx<'_, u8, u8>) {}
+        fn handle(&mut self, _: &mut (), _: Option<&RoutedHit<u8, u8>>, _: Rect, _: crate::ComponentInput<'_, u8, u8>) -> Update<()> {
+            Update::ignored()
+        }
+    }
+
+    let vp = [400.0, 200.0];
+    let mut comps: Components<IdleComp> = Components::new(ctk_scene::CornerCurve::SQUIRCLE);
+    comps.sync_order(&[1], |_| IdleComp);
+    let mut hits = OwnedHits::new(ctk_scene::CornerCurve::SQUIRCLE);
+    hits.push(Rect::new(0.0, 0.0, 200.0, 100.0), true, None, 1, 1);
+
+    for (source, pos, t) in [
+        (PointerSource::Mouse { button: MouseButton::Primary }, [40.0, 40.0], 1_000),
+        (PointerSource::Pen { tool_id: 1 }, [60.0, 40.0], 2_000),
+        (PointerSource::Mouse { button: MouseButton::Primary }, [300.0, 40.0], 3_000),
+    ] {
+        let _ = comps.route_pointer(&mut (), &hits, PointerEvent::from_source(source, PointerPhase::Move, pos, vp, t));
+        let snap = comps.interaction_snapshot();
+        assert_eq!(snap.pressed.capacity(), 0);
+        assert_eq!(snap.contact.capacity(), 0);
+        assert_eq!(comps.active_press(source), None);
+        assert!(!comps.has_capture());
+    }
+}
+
+#[test]
+fn component_input_release_cancels_every_press_owned_by_the_same_component() {
+    struct MultiCaptureComp {
+        id: u8,
+        cancelled: Vec<crate::PressId>,
+    }
+    impl Component for MultiCaptureComp {
+        type Key = u8;
+        type Target = u8;
+        type Msg = crate::PressId;
+        type BuildCtx<'a> = ();
+        type EventCtx<'a> = ();
+        fn key(&self) -> u8 { self.id }
+        fn build(&mut self, _: &mut BuildInputs<'_, '_, Self>, _: &mut PaintCtx<'_, u8, u8>) {}
+        fn handle(&mut self, _: &mut (), _: Option<&RoutedHit<u8, u8>>, _: Rect, input: crate::ComponentInput<'_, u8, u8>) -> Update<crate::PressId> {
+            match input {
+                crate::ComponentInput::Pointer(ev, _) => match ev.phase {
+                    PointerPhase::Down => Update::consumed().with_capture_cursor(ctk_scene::CursorIcon::Grabbing),
+                    PointerPhase::Move => Update::consumed(),
+                    PointerPhase::Cancel => {
+                        let press = ev.press_or_alloc();
+                        self.cancelled.push(press);
+                        Update::intent(press).with_release()
+                    }
+                    PointerPhase::Up | PointerPhase::Leave => Update::consumed().with_release(),
+                },
+                crate::ComponentInput::Key(..) => Update::consumed().with_release(),
+                _ => Update::ignored(),
+            }
+        }
+    }
+
+    let vp = [400.0, 200.0];
+    let mut comps: Components<MultiCaptureComp> = Components::new(ctk_scene::CornerCurve::SQUIRCLE);
+    comps.sync_order(&[1, 2], |k| MultiCaptureComp { id: *k, cancelled: Vec::new() });
+    let mut hits = OwnedHits::new(ctk_scene::CornerCurve::SQUIRCLE);
+    hits.push(Rect::new(0.0, 0.0, 100.0, 100.0), true, None, 1, 1);
+    hits.push(Rect::new(200.0, 0.0, 100.0, 100.0), true, None, 2, 2);
+    let mut shell: crate::WindowShell<(), (), u8, u8> =
+        crate::WindowShell::new(0, 0, [0; 3], ctk_scene::CornerCurve::SQUIRCLE);
+
+    let mouse = PointerSource::Mouse { button: MouseButton::Primary };
+    let touch = PointerSource::Touch { id: 1 };
+    for (src, pos, t) in [(mouse, [40.0, 40.0], 1_000), (touch, [60.0, 40.0], 2_000)] {
+        let ev = PointerEvent::from_source(src, PointerPhase::Down, pos, vp, t);
+        let _ = crate::dispatch_pointer_event(&mut comps, hits.resolve_press(pos, &[], Some(src)), &mut shell, ev, |_, _| ());
+    }
+    let p_mouse = comps.active_press(mouse).unwrap();
+    let p_touch = comps.active_press(touch).unwrap();
+    assert_eq!(shell.desired_cursor(), ctk_scene::CursorIcon::Grabbing);
+
+    let key = crate::KeyPress { keysym: crate::text_edit::KEYSYM_ESCAPE, utf8: String::new(), modifiers: crate::KeyModifiers::default() };
+    let out = crate::dispatch_component_input(
+        &mut comps,
+        &mut shell,
+        &1,
+        None,
+        crate::ComponentInput::Key(&key, crate::KeyPhase::Down(None)),
+        &[],
+        3_000,
+        |_, _| (),
+    );
+
+    assert!(!comps.has_press_capture(p_mouse));
+    assert!(!comps.has_press_capture(p_touch));
+    assert!(comps.pressed_of(p_mouse).is_none());
+    assert!(comps.pressed_of(p_touch).is_none());
+    assert_ne!(shell.desired_cursor(), ctk_scene::CursorIcon::Grabbing);
+    let cancelled = &comps.get(&1).unwrap().cancelled;
+    assert!(cancelled.contains(&p_mouse) && cancelled.contains(&p_touch) && cancelled.len() == 2,
+        "both presses held by component 1 must receive a real Cancel: {cancelled:?}");
+    let emitted: Vec<_> = out.ops.iter().filter_map(|op| match op {
+        crate::UpdateOp::Intent(press) => Some(*press),
+        _ => None,
+    }).collect();
+    assert!(emitted.contains(&p_mouse) && emitted.contains(&p_touch) && emitted.len() == 2,
+        "Cancel intents from both presses must be returned: {emitted:?}");
+
+    let pen = PointerSource::Pen { tool_id: 7 };
+    for (src, pos, t) in [(mouse, [40.0, 40.0], 4_000), (pen, [240.0, 40.0], 5_000)] {
+        let ev = PointerEvent::from_source(src, PointerPhase::Down, pos, vp, t);
+        let _ = crate::dispatch_pointer_event(&mut comps, hits.resolve_press(pos, &[], Some(src)), &mut shell, ev, |_, _| ());
+    }
+    let p_pen = comps.active_press(pen).unwrap();
+    let _ = crate::dispatch_component_input(
+        &mut comps,
+        &mut shell,
+        &1,
+        None,
+        crate::ComponentInput::Key(&key, crate::KeyPhase::Down(None)),
+        &[],
+        6_000,
+        |_, _| (),
+    );
+    assert!(comps.has_press_capture(p_pen));
+    assert!(comps.get(&2).unwrap().cancelled.is_empty());
+}
+
+#[test]
+fn cancelling_two_presses_at_once_releases_only_the_cancelled_sources_cursors() {
+    struct CursorComp(u8);
+    impl Component for CursorComp {
+        type Key = u8;
+        type Target = u8;
+        type Msg = ();
+        type BuildCtx<'a> = ();
+        type EventCtx<'a> = ();
+        fn key(&self) -> u8 { self.0 }
+        fn build(&mut self, _: &mut BuildInputs<'_, '_, Self>, _: &mut PaintCtx<'_, u8, u8>) {}
+        fn handle(&mut self, _: &mut (), _: Option<&RoutedHit<u8, u8>>, _: Rect, input: crate::ComponentInput<'_, u8, u8>) -> Update<()> {
+            let crate::ComponentInput::Pointer(ev, _) = input else { return Update::ignored() };
+            match ev.phase {
+                PointerPhase::Down => {
+                    if self.0 == 1 {
+                        Update::consumed().with_capture_cursor(ctk_scene::CursorIcon::Grabbing)
+                    } else {
+                        Update::consumed().with_capture()
+                    }
+                }
+                PointerPhase::Move => Update::consumed(),
+                PointerPhase::Up | PointerPhase::Cancel | PointerPhase::Leave => Update::consumed().with_release(),
+            }
+        }
+    }
+
+    let vp = [400.0, 200.0];
+    let mut hits = OwnedHits::new(ctk_scene::CornerCurve::SQUIRCLE);
+    hits.push(Rect::new(0.0, 0.0, 100.0, 100.0), true, None, 1, 1);
+    hits.push(Rect::new(200.0, 0.0, 100.0, 100.0), true, None, 2, 2);
+
+    let mut comps: Components<CursorComp> = Components::new(ctk_scene::CornerCurve::SQUIRCLE);
+    comps.sync_order(&[1, 2], |k| CursorComp(*k));
+    let mut shell: crate::WindowShell<(), (), u8, u8> =
+        crate::WindowShell::new(0, 0, [0; 3], ctk_scene::CornerCurve::SQUIRCLE);
+    let pen = PointerSource::Pen { tool_id: 2 };
+    let mouse = PointerSource::Mouse { button: MouseButton::Primary };
+    for (src, pos, t) in [(pen, [240.0, 40.0], 1_000), (mouse, [40.0, 40.0], 2_000)] {
+        let ev = PointerEvent::from_source(src, PointerPhase::Down, pos, vp, t);
+        let _ = crate::dispatch_pointer_event(&mut comps, hits.resolve_press(pos, &[], Some(src)), &mut shell, ev, |_, _| ());
+    }
+    assert_eq!(shell.desired_cursor(), ctk_scene::CursorIcon::Grabbing);
+    let mut out = crate::WindowOutcome::default();
+    crate::cancel_active_capture(&mut comps, &mut shell, 3_000, &mut out, |_| ());
+    assert!(!comps.has_capture());
+    assert_eq!(shell.desired_cursor(), ctk_scene::CursorIcon::Default);
+
+    let mut comps2: Components<CursorComp> = Components::new(ctk_scene::CornerCurve::SQUIRCLE);
+    comps2.sync_order(&[1, 2], |k| CursorComp(*k));
+    let mut shell2: crate::WindowShell<(), (), u8, u8> =
+        crate::WindowShell::new(0, 0, [0; 3], ctk_scene::CornerCurve::SQUIRCLE);
+    let touch = PointerSource::Touch { id: 5 };
+    for (src, pos, t) in [(mouse, [40.0, 40.0], 4_000), (touch, [240.0, 40.0], 5_000)] {
+        let ev = PointerEvent::from_source(src, PointerPhase::Down, pos, vp, t);
+        let _ = crate::dispatch_pointer_event(&mut comps2, hits.resolve_press(pos, &[], Some(src)), &mut shell2, ev, |_, _| ());
+    }
+    assert_eq!(shell2.desired_cursor(), ctk_scene::CursorIcon::Grabbing);
+    let mut out2 = crate::WindowOutcome::default();
+    assert!(crate::cancel_matching_captures(&mut comps2, &mut shell2, 6_000, |_, owner, _| *owner == 2, &mut out2, |_| ()));
+    assert_eq!(shell2.desired_cursor(), ctk_scene::CursorIcon::Grabbing);
+}
+
+#[test]
+fn replaced_touch_press_late_old_up_preserves_new_direct_group_for_pinch() {
+    struct DirectChord {
+        transforms: Arc<std::sync::Mutex<usize>>,
+    }
+    impl Component for DirectChord {
+        type Key = u8;
+        type Target = u8;
+        type Msg = ();
+        type BuildCtx<'a> = ();
+        type EventCtx<'a> = ();
+        fn key(&self) -> u8 { 1 }
+        fn gesture_offers(_: &(), _: &u8, _: &PointerEvent, _: Rect) -> crate::LeafOffers {
+            (crate::GestureOffers::direct_surface() | crate::GestureOffers::TRANSFORM).into()
+        }
+        fn build(&mut self, _: &mut BuildInputs<'_, '_, Self>, out: &mut PaintCtx<'_, u8, u8>) {
+            out.hit(Rect::new(0.0, 0.0, 300.0, 300.0), 1);
+        }
+        fn handle(&mut self, _: &mut (), _: Option<&RoutedHit<u8, u8>>, _: Rect, input: crate::ComponentInput<'_, u8, u8>) -> Update<()> {
+            match input {
+                crate::ComponentInput::Pointer(ev, _) => match ev.phase {
+                    PointerPhase::Down => Update::consumed().with_capture(),
+                    PointerPhase::Move => Update::consumed(),
+                    PointerPhase::Up | PointerPhase::Cancel | PointerPhase::Leave => Update::consumed().with_release(),
+                },
+                crate::ComponentInput::ContactGesture(g) => {
+                    if g.intent == contact_gestures::Intent::Transform {
+                        *self.transforms.lock().unwrap() += 1;
+                    }
+                    Update::consumed()
+                }
+                _ => Update::ignored(),
+            }
+        }
+    }
+
+    let transforms = Arc::new(std::sync::Mutex::new(0usize));
+    let mut comps = Components::new(ctk_scene::CornerCurve::SQUIRCLE);
+    comps.sync_order(&[1], |_| DirectChord { transforms: Arc::clone(&transforms) });
+    let mut shell = crate::WindowShell::<(), (), u8, u8>::new(0, 0, [0; 3], ctk_scene::CornerCurve::SQUIRCLE);
+    let vp = [300.0, 300.0];
+    let mut assembly = crate::SceneAssembly::new(ctk_scene::TransformTree::new(), vp, 1.0, 0.0, ctk_scene::CornerCurve::SQUIRCLE);
+    comps.build_selected(&(), (vp, 1.0), 0, &mut assembly.splice_target(), |_| true, |_, _, _| {});
+    let mut damage = crate::PodDamageTracker::default();
+    let mut motion = crate::CompositorMotionState::new();
+    let (_, hits) = assembly.finalize(vp, 0, true, 0, &mut damage, &mut motion);
+
+    let send = |comps: &mut Components<DirectChord>, shell: &mut crate::WindowShell<(), (), u8, u8>, ev: PointerEvent| {
+        let press = hits.resolve_press(ev.pos, &[], Some(ev.source));
+        let _ = crate::dispatch_pointer_event(comps, press, shell, ev, |_, _| ());
+    };
+    let touch1 = PointerSource::Touch { id: 1 };
+    send(&mut comps, &mut shell, PointerEvent::touch(1, PointerPhase::Down, [100.0, 150.0], vp, 10_000_000).with_device_ns(10_000_000));
+    let p1 = comps.active_press(touch1).expect("first touch press");
+    send(&mut comps, &mut shell, PointerEvent::touch(1, PointerPhase::Cancel, [100.0, 150.0], vp, 15_000_000).with_device_ns(15_000_000));
+    send(&mut comps, &mut shell, PointerEvent::touch(1, PointerPhase::Down, [100.0, 150.0], vp, 20_000_000).with_device_ns(20_000_000));
+    let p2 = comps.active_press(touch1).expect("replacement touch press");
+    assert_ne!(p1, p2);
+
+    send(&mut comps, &mut shell, PointerEvent::touch(1, PointerPhase::Up, [100.0, 150.0], vp, 25_000_000).with_device_ns(25_000_000).with_press_id(Some(p1)));
+    assert_eq!(comps.active_press(touch1), Some(p2), "stale late Up of p1 must not end p2");
+
+    send(&mut comps, &mut shell, PointerEvent::touch(2, PointerPhase::Down, [200.0, 150.0], vp, 30_000_000).with_device_ns(30_000_000));
+    for step in 1..=5 {
+        let d = step as f32 * 8.0;
+        let t = (30 + step * 10) * 1_000_000;
+        send(&mut comps, &mut shell, PointerEvent::touch(1, PointerPhase::Move, [100.0 - d, 150.0], vp, t).with_device_ns(t));
+        send(&mut comps, &mut shell, PointerEvent::touch(2, PointerPhase::Move, [200.0 + d, 150.0], vp, t + 1_000_000).with_device_ns(t + 1_000_000));
+    }
+    assert!(*transforms.lock().unwrap() > 0, "second finger must still join replacement press p2 as a pinch after stale p1 Up");
+}
+
+#[test]
+fn touch_zero_tap_does_not_end_direct_mouse_capture() {
+    use crate::{Component, ComponentInput, Components, GestureOffers};
+    use PointerPhase::{Down, Move, Up};
+
+    const DIRECT: u8 = 1;
+    const TAP: u8 = 2;
+
+    #[derive(Default)]
+    struct TouchZeroHost {
+        direct: Vec<PointerPhase>,
+        tap_activations: usize,
+    }
+    impl Component for TouchZeroHost {
+        type Key = u8;
+        type Target = u8;
+        type Msg = ();
+        type BuildCtx<'a> = ();
+        type EventCtx<'a> = ();
+
+        fn key(&self) -> u8 { 1 }
+        fn build(&mut self, _: &mut crate::BuildInputs<'_, '_, Self>, out: &mut crate::PaintCtx<'_, u8, u8>) {
+            out.hit_raw(Rect::new(0., 0., 120., 120.), None, DIRECT);
+            out.hit_raw(Rect::new(160., 0., 120., 120.), None, TAP);
+        }
+        fn gesture_offers(_: &(), target: &u8, _: &PointerEvent, _: Rect) -> crate::LeafOffers {
+            match *target {
+                DIRECT => GestureOffers::direct_surface().into(),
+                _ => GestureOffers::TAP.into(),
+            }
+        }
+        fn handle(&mut self, _: &mut (), hit: Option<&RoutedHit<u8, u8>>, _: Rect, input: ComponentInput<'_, u8, u8>) -> Update<()> {
+            let ComponentInput::Pointer(event, _) = input else { return Update::ignored() };
+            let target = hit.map(|h| h.target);
+            match target {
+                Some(DIRECT) => {
+                    self.direct.push(event.phase);
+                    match event.phase {
+                        Down => Update::consumed().with_capture(),
+                        Move => Update::consumed(),
+                        _ => Update::consumed().with_release(),
+                    }
+                }
+                Some(TAP) => {
+                    if event.phase == Up && event.activation().is_some() {
+                        self.tap_activations += 1;
+                    }
+                    match event.phase {
+                        Down => Update::consumed().with_capture(),
+                        Move => Update::consumed(),
+                        _ => Update::consumed().with_release(),
+                    }
+                }
+                _ => Update::ignored(),
+            }
+        }
+    }
+
+    let vp = [320., 160.];
+    let mut comps = Components::new(ctk_scene::CornerCurve::SQUIRCLE);
+    comps.push(TouchZeroHost::default());
+    let mut assembly = crate::SceneAssembly::new(TransformTree::new(), vp, 1., 0., ctk_scene::CornerCurve::SQUIRCLE);
+    comps.build_scene(&(), vp, 1., &mut assembly.splice_target());
+    let send = |comps: &mut Components<TouchZeroHost>, ev: PointerEvent| {
+        let hit = assembly.hits.routed_hit_scrolled(ev.pos, &[]);
+        let _ = comps.route_mounted_pointer(&mut (), &assembly.hits, &[], ev, hit);
+    };
+
+    let mouse = PointerSource::Mouse { button: MouseButton::Primary };
+    send(&mut comps, PointerEvent::mouse(MouseButton::Primary, Down, [60., 60.], vp, 10_000_000).with_device_ns(10_000_000));
+    let mouse_press = comps.active_press(mouse).expect("direct mouse capture");
+    send(&mut comps, PointerEvent::touch(0, Down, [200., 60.], vp, 20_000_000).with_device_ns(20_000_000));
+    send(&mut comps, PointerEvent::touch(0, Up, [200., 60.], vp, 30_000_000).with_device_ns(30_000_000));
+
+    assert_eq!(comps.iter().next().unwrap().tap_activations, 1, "touch 0 tap must activate");
+    assert_eq!(comps.active_press(mouse), Some(mouse_press), "touch 0 tap must not end direct mouse capture");
+    assert_eq!(comps.active_press(PointerSource::Touch { id: 0 }), None, "touch 0 must not remain captured");
+
+    send(&mut comps, PointerEvent::mouse(MouseButton::Primary, Move, [80., 60.], vp, 40_000_000).with_device_ns(40_000_000));
+    send(&mut comps, PointerEvent::mouse(MouseButton::Primary, Up, [80., 60.], vp, 50_000_000).with_device_ns(50_000_000));
+    assert_eq!(comps.iter().next().unwrap().direct, [Down, Move, Up], "direct mouse drag must continue to Move and Up");
+    assert!(!comps.has_capture(), "no capture may remain after mouse Up");
 }

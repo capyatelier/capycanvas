@@ -100,6 +100,7 @@ where
             }
             AppInput::BackGesture {
                 phase: crate::router::BackGesturePhase::Committed | crate::router::BackGesturePhase::CommittedImmediate,
+                now_ns,
                 ..
             } => {
                 let Some(owner) = self.components.focused_owner() else {
@@ -117,6 +118,7 @@ where
                     None,
                     ctk::ComponentInput::Key(&escape, ctk::KeyPhase::Down(None)),
                     &[],
+                    now_ns,
                     |_, _| (),
                 )
             }

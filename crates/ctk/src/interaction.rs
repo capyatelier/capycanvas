@@ -57,8 +57,8 @@ impl BitAnd for Interaction {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct InteractionSnapshot<O, T> {
     pub hovered: Option<(O, T)>,
-    pub pressed: Option<(O, T)>,
-    pub contact: Option<(O, T)>,
+    pub pressed: Vec<(O, T)>,
+    pub contact: Vec<(O, T)>,
     pub focused_node: Option<NodeId>,
     pub focus_visible: bool,
     pub menu_opener: Option<NodeId>,
@@ -70,7 +70,7 @@ impl<O, T> Default for InteractionSnapshot<O, T> {
 
 impl<O, T> InteractionSnapshot<O, T> {
     pub const fn empty() -> Self {
-        Self { hovered: None, pressed: None, contact: None, focused_node: None, focus_visible: false, menu_opener: None }
+        Self { hovered: None, pressed: Vec::new(), contact: Vec::new(), focused_node: None, focus_visible: false, menu_opener: None }
     }
 
     pub fn for_node(&self, node: NodeId) -> Interaction {
@@ -100,8 +100,8 @@ impl<O, T> InteractionSnapshot<O, T> {
     fn for_matching(&self, node: Option<NodeId>, matches: impl Fn(&(O, T)) -> bool) -> Interaction {
         let mut state = node.map_or(Interaction::NONE, |id| self.for_node(id));
         if self.hovered.as_ref().is_some_and(&matches) { state.insert(Interaction::HOVER); }
-        if self.pressed.as_ref().is_some_and(&matches) { state.insert(Interaction::PRESSED); }
-        if self.contact.as_ref().is_some_and(&matches) { state.insert(Interaction::CONTACT); }
+        if self.pressed.iter().any(&matches) { state.insert(Interaction::PRESSED); }
+        if self.contact.iter().any(&matches) { state.insert(Interaction::CONTACT); }
         state
     }
 }
@@ -127,8 +127,8 @@ mod tests {
         let opener = NodeId(99);
         let snap = InteractionSnapshot {
             hovered: Some((1u8, "ok")),
-            pressed: Some((1u8, "ok")),
-            contact: Some((1u8, "touch")),
+            pressed: vec![(1u8, "ok")],
+            contact: vec![(1u8, "touch")],
             focused_node: Some(node),
             focus_visible: true,
             menu_opener: Some(opener),

@@ -172,6 +172,7 @@ pub struct WindowShell<PK, PM, T, O> {
     capture_cursor: Option<CaptureCursor>,
     hover_sample: Option<HoverSample>,
     last_tooltip_key: Option<(T, Option<u64>)>,
+    before_interaction: InteractionSnapshot<O, T>,
     header_key: O,
     popup_key: O,
     window_controls: [T; 3],
@@ -212,6 +213,7 @@ impl<PK, PM, T, O> WindowShell<PK, PM, T, O> {
             capture_cursor: None,
             hover_sample: None,
             last_tooltip_key: None,
+            before_interaction: InteractionSnapshot::empty(),
             header_key,
             popup_key,
             window_controls,
@@ -361,64 +363,53 @@ impl<PK, PM, T, O> WindowShell<PK, PM, T, O> {
     ) {
         match transition {
             CaptureTransition::Started(source, policy) => {
-                if !allows_hover(source) && self.capture_cursor.is_some() {
-                    return;
-                }
+                if !allows_hover(source) && self.capture_cursor.is_some() { return; }
                 let cursor = match policy {
                     CaptureCursorPolicy::UnderPointer if allows_hover(source) => Some(CaptureCursor::UnderPointer(source)),
                     CaptureCursorPolicy::Fixed(icon) => allows_hover(source).then_some(CaptureCursor::Fixed(Some(source), icon)),
                     _ => down_cursor.or(self.hovered_cursor).map(|icon| CaptureCursor::Fixed(Some(source), icon)),
                 };
-                if self.set_capture_cursor_mode(cursor) {
-                    out.cursor_changed = true;
-                }
+                out.cursor_changed |= self.set_capture_cursor_mode(cursor);
             }
             CaptureTransition::Released(source) | CaptureTransition::Cancelled(source) => {
-                if matches!(transition, CaptureTransition::Cancelled(_)) && self.hover_sample.is_some_and(|sample| sample.tracks(source)) {
+                if matches!(transition, CaptureTransition::Cancelled(_)) && self.hover_sample.is_some_and(|s| s.tracks(source)) {
                     out.cursor_changed |= self.set_hovered_cursor(None);
                 }
-                let owns_cursor = match self.capture_cursor {
-                    Some(CaptureCursor::Fixed(Some(owner), _)) | Some(CaptureCursor::UnderPointer(owner)) => {
-                        owner.matches_continuation(source)
-                    }
+                let owns = match self.capture_cursor {
+                    Some(CaptureCursor::Fixed(Some(owner), _)) | Some(CaptureCursor::UnderPointer(owner)) => owner.matches_continuation(source),
                     Some(CaptureCursor::Fixed(None, _)) => true,
                     None => false,
                 };
-                if owns_cursor {
-                    out.cursor_changed |= self.set_capture_cursor_mode(None);
-                }
+                if owns { out.cursor_changed |= self.set_capture_cursor_mode(None); }
+            }
+            CaptureTransition::Many(items) => {
+                for item in items { self.apply_capture_transition(item, down_cursor, out); }
             }
             CaptureTransition::Unchanged => {}
         }
     }
 
-    fn invalidate_pointer_paint<C, Msg>(
-        &mut self, components: &Components<C>, before: &InteractionSnapshot<O, T>, out: &mut WindowOutcome<Msg>,
-    ) where
-        C: Component<Key = O, Target = T>,
-        O: PartialEq,
-        T: PartialEq + Hash,
-    {
+    fn invalidate_pointer_paint<C, Msg>(&mut self, components: &Components<C>, out: &mut WindowOutcome<Msg>)
+    where C: Component<Key = O, Target = T>, O: PartialEq, T: Clone + PartialEq + Hash {
         let mut rebuild = false;
-        for (old, new) in [
-            (before.hovered.as_ref(), components.hovered()),
-            (before.pressed.as_ref(), components.pressed()),
-            (before.contact.as_ref(), components.contact()),
-        ] {
-            if old == new { continue; }
-            for (owner, target) in [old, new].into_iter().flatten() {
-                if owner == &self.header_key && self.window_controls.contains(target) {
-                    self.pending_full_redraw = true;
-                    rebuild = true;
-                } else if components.target_uses_interaction(owner, target) {
-                    rebuild = true;
-                }
-            }
+        let (header_key, window_controls, pending_full) = (&self.header_key, &self.window_controls, &mut self.pending_full_redraw);
+        let mut check_pair = |owner: &O, target: &T| {
+            if owner == header_key && window_controls.contains(target) { *pending_full = true; rebuild = true; }
+            else if components.target_uses_interaction(owner, target) { rebuild = true; }
+        };
+        let (before_hovered, after_hovered) = (self.before_interaction.hovered.as_ref(), components.hovered());
+        if before_hovered != after_hovered {
+            for (o, t) in before_hovered.into_iter().chain(after_hovered) { check_pair(o, t); }
         }
-        if rebuild {
-            self.epochs.bump_interaction();
-            out.needs_rebuild = true;
+        fn diff_pairs<'a, O: PartialEq + 'a, T: PartialEq + 'a>(
+            before: &[(O, T)], after: impl Iterator<Item = &'a (O, T)> + Clone, check: &mut impl FnMut(&O, &T),
+        ) {
+            for (o, t) in before { if !after.clone().any(|(ao, at)| ao == o && at == t) { check(o, t); } }
+            for (o, t) in after { if !before.iter().any(|(bo, bt)| bo == o && bt == t) { check(o, t); } }
         }
+        diff_pairs(&self.before_interaction.pressed, components.pressed_targets(), &mut check_pair);
+        diff_pairs(&self.before_interaction.contact, components.contact_targets(), &mut check_pair);
+        if rebuild { self.epochs.bump_interaction(); out.needs_rebuild = true; }
     }
 
     pub fn set_window_chrome<C: Component<Key = O, Target = T>>(
@@ -606,7 +597,7 @@ impl<PK, PM, T, O> WindowShell<PK, PM, T, O> {
         }
         self.focus_cursor_device(source);
         let effective_pos = self.remember_hover(pos, source, modifiers);
-        let before = components.interaction_snapshot();
+        components.fill_interaction_snapshot(&mut self.before_interaction);
         let menu_open = self.popups.top_menu().is_some();
         let pt = effective_pos.filter(|_| !has_active_drag && self.capture_cursor.is_none());
         let next = pt.and_then(|p| hits.hit_and_cursor(p, scrolls, source)).filter(|(hit, _, _)| components.target_is_live(&hit.target));
@@ -626,7 +617,7 @@ impl<PK, PM, T, O> WindowShell<PK, PM, T, O> {
             }
             components.clear_hover_if(|k, _| k != &self.popup_key);
         }
-        self.invalidate_pointer_paint(components, &before, &mut out);
+        self.invalidate_pointer_paint(components, &mut out);
         out.cursor_changed = self.cursor_decision() != prev_cursor;
         let changed = if menu_open {
             if pt.is_some() || !self.popups.has_menu_tooltip() { self.close_tooltip() } else { false }
@@ -665,41 +656,44 @@ impl<PK, PM, T, O> AsMut<Self> for WindowShell<PK, PM, T, O> {
     }
 }
 
-fn cancel_active_capture_with<C, S, PK, PM>(
-    components: &mut Components<C>,
-    state: &mut S,
-    now_ns: u64,
-    window_leave: bool,
-    out: &mut WindowOutcome<C::Msg>,
+fn run_capture_cancel<C, S, PK, PM>(
+    components: &mut Components<C>, state: &mut S, out: &mut WindowOutcome<C::Msg>,
+    cancel: impl FnOnce(&mut Components<C>, &mut C::EventCtx<'_>) -> (Update<C::Msg>, CaptureTransition),
     make_ctx: impl FnOnce(&mut S) -> C::EventCtx<'_>,
-) where
-    C: Component,
-    C::Target: Clone + PartialEq + Hash,
-    S: AsMut<WindowShell<PK, PM, C::Target, C::Key>>,
-{
-    let before = components.interaction_snapshot();
-    let (upd, transition) = {
-        let mut ctx = make_ctx(state);
-        components.cancel_capture_with(&mut ctx, now_ns, window_leave)
-    };
+) where C: Component, C::Target: Clone + PartialEq + Hash, S: AsMut<WindowShell<PK, PM, C::Target, C::Key>> {
+    components.fill_interaction_snapshot(&mut state.as_mut().before_interaction);
+    let (upd, transition) = { let mut ctx = make_ctx(state); cancel(components, &mut ctx) };
     let shell = state.as_mut();
     shell.apply_capture_transition(transition, None, out);
-    shell.invalidate_pointer_paint(components, &before, out);
+    shell.invalidate_pointer_paint(components, out);
     shell.apply_update(components, upd, out);
 }
 
+fn cancel_active_capture_with<C, S, PK, PM>(
+    components: &mut Components<C>, state: &mut S, now_ns: u64, window_leave: bool,
+    out: &mut WindowOutcome<C::Msg>, make_ctx: impl FnOnce(&mut S) -> C::EventCtx<'_>,
+) where C: Component, C::Target: Clone + PartialEq + Hash, S: AsMut<WindowShell<PK, PM, C::Target, C::Key>> {
+    run_capture_cancel(components, state, out, |c, ctx| c.cancel_capture_with(ctx, now_ns, window_leave), make_ctx);
+}
+
 pub fn cancel_active_capture<C, S, PK, PM>(
-    components: &mut Components<C>,
-    state: &mut S,
-    now_ns: u64,
-    out: &mut WindowOutcome<C::Msg>,
-    make_ctx: impl FnOnce(&mut S) -> C::EventCtx<'_>,
-) where
-    C: Component,
-    C::Target: Clone + PartialEq + Hash,
-    S: AsMut<WindowShell<PK, PM, C::Target, C::Key>>,
-{
+    components: &mut Components<C>, state: &mut S, now_ns: u64,
+    out: &mut WindowOutcome<C::Msg>, make_ctx: impl FnOnce(&mut S) -> C::EventCtx<'_>,
+) where C: Component, C::Target: Clone + PartialEq + Hash, S: AsMut<WindowShell<PK, PM, C::Target, C::Key>> {
     cancel_active_capture_with(components, state, now_ns, false, out, make_ctx);
+}
+
+pub fn cancel_matching_captures<C, S, PK, PM>(
+    components: &mut Components<C>, state: &mut S, now_ns: u64,
+    mut matches: impl FnMut(&S, &C::Key, Option<MountId>) -> bool,
+    out: &mut WindowOutcome<C::Msg>, make_ctx: impl FnOnce(&mut S) -> C::EventCtx<'_>,
+) -> bool
+where C: Component, C::Target: Clone + PartialEq + Hash, S: AsMut<WindowShell<PK, PM, C::Target, C::Key>> {
+    if !components.has_capture() { return false; }
+    let presses = components.matching_captured_presses(|owner, mount| matches(state, owner, mount));
+    if presses.is_empty() { return false; }
+    run_capture_cancel(components, state, out, |c, ctx| c.cancel_presses_now(&presses, ctx, now_ns), make_ctx);
+    true
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -721,7 +715,7 @@ where
     C::Target: Clone + PartialEq + Hash,
     S: AsMut<WindowShell<PK, PM, C::Target, C::Key>>,
 {
-    if !components.holds_for_drag() { cancel_active_capture(components, state, input_ns, out, make_ctx); }
+    run_capture_cancel(components, state, out, |c, ctx| c.cancel_non_hold_captures(ctx, input_ns), make_ctx);
     let shell = state.as_mut();
     let had_menu = shell.popups.top_menu().is_some();
     shell.popups.open_menu(key, title, sections, anchor, style, input_ns);
@@ -800,14 +794,14 @@ impl PressSurfaces {
 
     #[allow(clippy::too_many_arguments)]
     pub fn finish<C: Component, S: AsMut<WindowShell<PK, PM, C::Target, C::Key>>, PK, PM>(
-        self, entries: &[ctk_scene::SurfaceEntry], components: &mut Components<C>, state: &mut S, scrolls: &[ScrollHitOffset], lane: Option<ContactLane>, all_phases: bool,
+        self, entries: &[ctk_scene::SurfaceEntry], components: &mut Components<C>, state: &mut S, scrolls: &[ScrollHitOffset], source: Option<PointerSource>, all_phases: bool,
         out: &mut WindowOutcome<C::Msg>, mut make_ctx: impl for<'b> FnMut(&'b mut S, &'b [ScrollHitOffset]) -> C::EventCtx<'b>,
     ) {
         let opened_popup = !self.popup_state.shielded
             && ((!self.had_menu && state.as_mut().popups.top_menu().is_some()) || C::opened_popup(&make_ctx(state, scrolls), &out.ops));
         let decision = if opened_popup {
             let d = ctk_scene::decide_ordinary_surfaces(entries, self.press.with_opened_popup(true), &self.popup_state);
-            if let Some(lane) = lane && !d.surface_down.is_empty() { components.clear_tap_dismiss(lane); }
+            if let Some(source) = source && !d.surface_down.is_empty() { components.clear_tap_dismiss(source); }
             d
         } else {
             self.decision
@@ -955,7 +949,7 @@ where C: Component, C::Target: Clone + PartialEq + Hash, S: AsMut<WindowShell<PK
         }
         shell.cursor_decision()
     };
-    let before = components.interaction_snapshot();
+    components.fill_interaction_snapshot(&mut state.as_mut().before_interaction);
     let (fired, idle_scroll) = {
         let mut ctx = make_ctx(state);
         (components.tick_gesture(&mut ctx, now_ns), components.release_idle_scroll(&mut ctx, now_ns))
@@ -968,7 +962,7 @@ where C: Component, C::Target: Clone + PartialEq + Hash, S: AsMut<WindowShell<PK
         shell.apply_update(components, tick.update, &mut out);
         gestures.push((tick.source, out));
     }
-    shell.invalidate_pointer_paint(components, &before, &mut general);
+    shell.invalidate_pointer_paint(components, &mut general);
     shell.apply_update(components, idle_scroll, &mut general);
     let due = components.take_due(now_ns);
     shell.apply_update(components, due, &mut general);
@@ -1059,14 +1053,14 @@ where
         }
         PointerAdmission::PenCancelTouch => {
             if components.has_lane_contact(ContactLane::Touch) {
-                let before_cancel = components.interaction_snapshot();
+                components.fill_interaction_snapshot(&mut state.as_mut().before_interaction);
                 let (cancel_upd, cancel_tr) = {
                     let mut ctx = make_ctx(state, scrolls);
                     components.interrupt_touch(&mut ctx, hits, scrolls, event.now_ns)
                 };
                 let shell = state.as_mut();
                 shell.apply_capture_transition(cancel_tr, None, &mut out);
-                shell.invalidate_pointer_paint(components, &before_cancel, &mut out);
+                shell.invalidate_pointer_paint(components, &mut out);
                 shell.apply_update(components, cancel_upd, &mut out);
             }
         }
@@ -1108,19 +1102,25 @@ where
             }
         }
     }
-    let before = components.interaction_snapshot();
+    let press_id = match event.phase {
+        PointerPhase::Down => Some(event.press_or_alloc()),
+        _ => event.press_id().or_else(|| components.active_press(event.source)),
+    };
+    let event = event.with_press_id(press_id);
+    components.fill_interaction_snapshot(&mut state.as_mut().before_interaction);
     let (source, phase) = (event.source, event.phase);
     let (upd, transition) = {
         let mut ctx = make_ctx(state, scrolls);
         components.route_mounted_pointer_with_dismiss(&mut ctx, hits, scrolls, event, hit, tap_dismiss)
     };
-    let pressed_cursor = components.pressed_in(lane)
+    let pressed_cursor = press_id.and_then(|press| components.pressed_of(press))
         .filter(|(owner, target)| current.is_none_or(|(hit, _, _)| (&hit.owner, &hit.target) != (owner, target)))
         .and_then(|(owner, target)| hits.declared_cursor(owner, target, source)).or(cursor);
     let shell = state.as_mut();
     let follow = matches!(shell.capture_cursor, Some(CaptureCursor::UnderPointer(owner)) if owner.matches_continuation(source));
+    let under_pointer = transition.started_under_pointer();
     shell.apply_capture_transition(transition, pressed_cursor, &mut out);
-    if matches!(transition, CaptureTransition::Started(_, CaptureCursorPolicy::UnderPointer))
+    if under_pointer
         || (follow && matches!(phase, PointerPhase::Move | PointerPhase::Up))
     {
         shell.set_hovered_cursor(cursor);
@@ -1129,13 +1129,13 @@ where
         shell.set_hovered_cursor(None);
         components.route_hover(None);
     }
-    shell.invalidate_pointer_paint(components, &before, &mut out);
+    shell.invalidate_pointer_paint(components, &mut out);
     if shell.cursor_decision() != prev_cursor {
         out.cursor_changed = true;
     }
     shell.apply_update(components, upd, &mut out);
     if let Some(ps) = surface_check {
-        ps.finish(press.surfaces(), components, state, scrolls, Some(lane), false, &mut out, make_ctx);
+        ps.finish(press.surfaces(), components, state, scrolls, Some(source), false, &mut out, make_ctx);
     }
     out
 }
@@ -1174,8 +1174,10 @@ where
     if !components.target_is_live(&binding.0.target) || components.has_lane_capture(lane) {
         return out;
     }
+    let press = crate::PressId::alloc(claim.source);
     let make = |phase, pos, device_ns| {
         let mut ev = PointerEvent::from_source(claim.source, phase, pos, viewport, now_ns)
+            .with_press_id(Some(press))
             .with_device_ns(device_ns)
             .with_policy(components.gesture_policy())
             .with_double_click(components.double_click_policy())
@@ -1192,25 +1194,23 @@ where
         out.popup_changed = true;
         out.a11y_changed = true;
     }
-    let before = components.interaction_snapshot();
+    components.fill_interaction_snapshot(&mut shell.before_interaction);
     let (mut upd, mut transition) = {
         let mut ctx = make_ctx(state, scrolls);
         components.route_pointer_tracked(&mut ctx, Some((hits, scrolls)), down, Some(binding.clone()), Vec::new())
     };
-    if components.has_lane_capture(lane) {
+    if components.has_press_capture(press) {
         let (step, next_tr) = {
             let mut ctx = make_ctx(state, scrolls);
             components.route_pointer_tracked(&mut ctx, Some((hits, scrolls)), moved, None, Vec::new())
         };
         upd.merge(step);
-        if transition == CaptureTransition::Unchanged && next_tr != CaptureTransition::Unchanged {
-            transition = next_tr;
-        }
+        transition.merge(next_tr);
     }
     let cursor = hits.declared_cursor(&binding.0.owner, &binding.0.target, claim.source);
     let shell = state.as_mut();
     shell.apply_capture_transition(transition, cursor, &mut out);
-    shell.invalidate_pointer_paint(components, &before, &mut out);
+    shell.invalidate_pointer_paint(components, &mut out);
     if shell.cursor_decision() != prev_cursor { out.cursor_changed = true; }
     shell.apply_update(components, upd, &mut out);
     out
@@ -1239,7 +1239,7 @@ where
     };
     cancel_active_capture_with(components, state, now_ns, true, &mut out, make_ctx);
     components.clear_double_click();
-    let before = components.interaction_snapshot();
+    components.fill_interaction_snapshot(&mut state.as_mut().before_interaction);
     components.route_hover(None);
     let shell = state.as_mut();
     shell.hover_sample = None;
@@ -1247,7 +1247,7 @@ where
     if shell.cursor_decision() != prev_cursor {
         out.cursor_changed = true;
     }
-    shell.invalidate_pointer_paint(components, &before, &mut out);
+    shell.invalidate_pointer_paint(components, &mut out);
     out
 }
 
@@ -1271,6 +1271,7 @@ where
     out
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn dispatch_component_input<C, S, PK, PM>(
     components: &mut Components<C>,
     state: &mut S,
@@ -1278,7 +1279,8 @@ pub fn dispatch_component_input<C, S, PK, PM>(
     hit: Option<ComponentHit<C>>,
     input: ComponentInput<'_, C::Target, C::Key>,
     scrolls: &[ScrollHitOffset],
-    make_ctx: impl for<'a> FnOnce(&'a mut S, &'a [ScrollHitOffset]) -> C::EventCtx<'a>,
+    now_ns: u64,
+    mut make_ctx: impl for<'a> FnMut(&'a mut S, &'a [ScrollHitOffset]) -> C::EventCtx<'a>,
 ) -> WindowOutcome<C::Msg>
 where
     C: Component,
@@ -1287,16 +1289,24 @@ where
 {
     let before = state.as_mut().popups.content_rev();
     let mut out = WindowOutcome::default();
-    let upd = {
+    let mut upd = {
         let mut ctx = make_ctx(state, scrolls);
         let (hit, rect) = hit.as_ref().map_or((None, Rect::ZERO), |(hit, rect)| (Some(hit), *rect));
         components.route_input(target_key, &mut ctx, hit, rect, input)
     };
-    if upd.capture == crate::dispatch::CaptureAction::Release && components.has_captured_owner(target_key) {
-        let previous = components.interaction_snapshot();
-        let transition = components.release_capture_for(target_key);
-        state.as_mut().apply_capture_transition(transition, None, &mut out);
-        state.as_mut().invalidate_pointer_paint(components, &previous, &mut out);
+    if upd.capture == crate::dispatch::CaptureAction::Release {
+        let presses = components.matching_captured_presses(|owner, _| owner == target_key);
+        if !presses.is_empty() {
+            components.fill_interaction_snapshot(&mut state.as_mut().before_interaction);
+            let (cancel_upd, transition) = {
+                let mut ctx = make_ctx(state, scrolls);
+                components.cancel_presses_now(&presses, &mut ctx, now_ns)
+            };
+            upd.merge(cancel_upd);
+            let shell = state.as_mut();
+            shell.apply_capture_transition(transition, None, &mut out);
+            shell.invalidate_pointer_paint(components, &mut out);
+        }
     }
     state.as_mut().apply_update(components, upd, &mut out);
     out.observe_popup(before, state.as_mut().popups.content_rev());

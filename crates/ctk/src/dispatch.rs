@@ -1,4 +1,6 @@
 use std::cell::Cell;
+use std::num::NonZeroU64;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use ctk_scene::CursorIcon;
 
@@ -84,6 +86,93 @@ impl PointerSource {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct PressId {
+    pub source: PointerSource,
+    pub serial: NonZeroU64,
+}
+
+impl PressId {
+    pub fn alloc(source: PointerSource) -> Self {
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        Self { source, serial: NonZeroU64::new(NEXT.fetch_add(1, Ordering::Relaxed)).unwrap() }
+    }
+    pub const fn lane(self) -> ContactLane { ContactLane::of(self.source) }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PressMap<T> { entries: Vec<(PressId, T)> }
+
+impl<T> Default for PressMap<T> {
+    fn default() -> Self { Self::new() }
+}
+
+impl<T> PressMap<T> {
+    pub const fn new() -> Self { Self { entries: Vec::new() } }
+    pub fn is_empty(&self) -> bool { self.entries.is_empty() }
+    pub fn len(&self) -> usize { self.entries.len() }
+    pub fn insert(&mut self, press: PressId, value: T) -> Option<T> {
+        if let Some((_, existing)) = self.entries.iter_mut().find(|(id, _)| *id == press) {
+            return Some(std::mem::replace(existing, value));
+        }
+        self.entries.push((press, value));
+        None
+    }
+    pub fn get(&self, press: PressId) -> Option<&T> {
+        self.entries.iter().find_map(|(id, v)| (*id == press).then_some(v))
+    }
+    pub fn get_mut(&mut self, press: PressId) -> Option<&mut T> {
+        self.entries.iter_mut().find_map(|(id, v)| (*id == press).then_some(v))
+    }
+    pub fn contains(&self, press: PressId) -> bool { self.entries.iter().any(|(id, _)| *id == press) }
+    pub fn take(&mut self, press: PressId) -> Option<T> {
+        let idx = self.entries.iter().position(|(id, _)| *id == press)?;
+        Some(self.entries.remove(idx).1)
+    }
+    pub fn press_for_source(&self, source: PointerSource) -> Option<PressId> {
+        self.find_source(source).map(|(id, _)| id)
+    }
+    fn find_source(&self, source: PointerSource) -> Option<(PressId, &T)> {
+        self.entries.iter().find_map(|(id, v)| id.source.matches_continuation(source).then_some((*id, v)))
+    }
+    pub fn held_by_other(&self, event: &PointerEvent) -> bool {
+        self.entries.iter().any(|(id, _)| event.yields_to(*id))
+    }
+    pub fn retain_live(&mut self, event: &PointerEvent) {
+        if event.press_id().is_some() {
+            self.entries.retain(|(id, _)| Some(*id) == event.press_id() || event.yields_to(*id));
+        }
+    }
+    pub fn replace(&mut self, press: PressId, value: T) {
+        self.entries.clear();
+        self.entries.push((press, value));
+    }
+    pub fn resolve(&self, event: &PointerEvent) -> Option<PressId> {
+        match event.press_id() {
+            Some(press) => self.contains(press).then_some(press),
+            None => self.press_for_source(event.source),
+        }
+    }
+    pub fn any_lane(&self, lane: ContactLane) -> bool { self.entries.iter().any(|(id, _)| id.lane() == lane) }
+    pub fn find_lane(&self, lane: ContactLane) -> Option<(PressId, &T)> {
+        self.entries.iter().find_map(|(id, v)| (id.lane() == lane).then_some((*id, v)))
+    }
+    pub fn take_matching(&mut self, mut pred: impl FnMut(PressId, &T) -> bool) -> Option<(PressId, T)> {
+        let idx = self.entries.iter().position(|(id, v)| pred(*id, v))?;
+        Some(self.entries.remove(idx))
+    }
+    pub fn retain(&mut self, mut keep: impl FnMut(PressId, &mut T) -> bool) {
+        self.entries.retain_mut(|(id, v)| keep(*id, v));
+    }
+    pub fn clear(&mut self) { self.entries.clear(); }
+    pub fn take_all(&mut self) -> std::vec::Drain<'_, (PressId, T)> { self.entries.drain(..) }
+    pub fn iter(&self) -> impl Iterator<Item = (PressId, &T)> + Clone { self.entries.iter().map(|(id, v)| (*id, v)) }
+    pub fn iter_mut(&mut self) -> impl Iterator<Item = (PressId, &mut T)> { self.entries.iter_mut().map(|(id, v)| (*id, v)) }
+    pub fn values(&self) -> impl Iterator<Item = &T> + Clone { self.entries.iter().map(|(_, v)| v) }
+    pub fn values_mut(&mut self) -> impl Iterator<Item = &mut T> { self.entries.iter_mut().map(|(_, v)| v) }
+    pub fn first(&self) -> Option<(PressId, &T)> { self.entries.first().map(|(id, v)| (*id, v)) }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum PointerPhase {
     Down,
     Move,
@@ -106,6 +195,8 @@ impl From<contact_gestures::Phase> for PointerPhase {
     }
 }
 
+pub const MAX_CAPTURED_PRESSES: usize = 12;
+
 pub struct PointerEvent {
     pub source: PointerSource,
     pub phase: PointerPhase,
@@ -113,7 +204,8 @@ pub struct PointerEvent {
     pub viewport: [f32; 2],
     pub modifiers: KeyModifiers,
     press_grant: Cell<Option<PressGrant>>,
-    presses: [Option<PointerSource>; ContactLane::COUNT],
+    press_id: Option<PressId>,
+    presses: [Option<NonZeroU64>; MAX_CAPTURED_PRESSES],
     pub device_ns: u64,
     pub gesture: Option<contact_gestures::Intent>,
     pub now_ns: u64,
@@ -194,7 +286,9 @@ impl PointerEvent {
             pos,
             viewport,
             modifiers: KeyModifiers { ctrl: false, shift: false, alt: false, logo: false, primary_modifier: crate::text_edit::PrimaryModifier::Control },
-            press_grant: Cell::new(None), presses: [None; ContactLane::COUNT],
+            press_grant: Cell::new(None),
+            press_id: None,
+            presses: [None; MAX_CAPTURED_PRESSES],
             device_ns: now_ns, gesture: None,
             now_ns, policy: contact_gestures::Policy::logical(1.),
             double_click: DoubleClickPolicy { interval_ns: DEFAULT_DOUBLE_CLICK_NS, distance: DEFAULT_DOUBLE_CLICK_DIST },
@@ -282,10 +376,40 @@ impl PointerEvent {
         self
     }
 
-    pub(crate) const fn with_presses(mut self, presses: [Option<PointerSource>; ContactLane::COUNT]) -> Self { self.presses = presses; self }
+    pub(crate) const fn with_presses(mut self, presses: [Option<NonZeroU64>; MAX_CAPTURED_PRESSES]) -> Self {
+        self.presses = presses;
+        self
+    }
 
-    pub fn yields_to(&self, holder: impl Into<Option<PointerSource>>) -> bool {
-        holder.into().is_some_and(|holder| holder != self.source && self.presses.contains(&Some(holder)))
+    #[cfg(test)]
+    pub(crate) fn with_held(self, holder: PressId) -> Self {
+        let mut presses = [None; MAX_CAPTURED_PRESSES];
+        presses[0] = Some(holder.serial);
+        self.with_presses(presses)
+    }
+
+    pub fn yields_to(&self, holder: impl Into<Option<PressId>>) -> bool {
+        holder.into().is_some_and(|holder| self.press_id != Some(holder) && self.presses.contains(&Some(holder.serial)))
+    }
+
+    pub fn belongs_to(&self, holder: impl Into<Option<PressId>>) -> bool {
+        holder.into().is_some_and(|holder| match self.press_id {
+            Some(press) => press == holder,
+            None => holder.source.matches_continuation(self.source),
+        })
+    }
+
+    pub const fn press_id(&self) -> Option<PressId> {
+        self.press_id
+    }
+
+    pub fn press_or_alloc(&self) -> PressId {
+        self.press_id.unwrap_or_else(|| PressId::alloc(self.source))
+    }
+
+    pub const fn with_press_id(mut self, press_id: Option<PressId>) -> Self {
+        self.press_id = press_id;
+        self
     }
 
     pub fn with_press_grant(self, grant: Option<PressGrant>) -> Self {
@@ -367,7 +491,9 @@ impl PointerEvent {
             pos: self.pos,
             viewport: self.viewport,
             modifiers: self.modifiers,
-            press_grant: Cell::new(None), presses: self.presses,
+            press_grant: Cell::new(None),
+            press_id: self.press_id,
+            presses: self.presses,
             now_ns: self.now_ns, device_ns: self.device_ns, gesture: self.gesture,
             policy: self.policy, double_click: self.double_click, display_density: self.display_density, window_leave: false, palm: self.palm,
             activation: None, container: None, click_count: 0, double_click_origins: None, double_click_key: None, second_tap: None,
@@ -650,13 +776,37 @@ pub fn press_hold_update<I>(
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CaptureCursorPolicy { PressedTarget, UnderPointer, Fixed(CursorIcon) }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub enum CaptureTransition {
     #[default]
     Unchanged,
     Started(PointerSource, CaptureCursorPolicy),
     Released(PointerSource),
     Cancelled(PointerSource),
+    Many(Vec<CaptureTransition>),
+}
+
+impl CaptureTransition {
+    pub fn merge(&mut self, next: Self) {
+        if matches!(next, Self::Unchanged) { return; }
+        if matches!(self, Self::Unchanged) { *self = next; return; }
+        if !matches!(self, Self::Many(_)) {
+            let first = std::mem::take(self);
+            *self = Self::Many(vec![first]);
+        }
+        let Self::Many(items) = self else { unreachable!() };
+        match next {
+            Self::Many(more) => items.extend(more),
+            other => items.push(other),
+        }
+    }
+    pub fn started_under_pointer(&self) -> bool {
+        match self {
+            Self::Started(_, CaptureCursorPolicy::UnderPointer) => true,
+            Self::Many(items) => items.iter().any(Self::started_under_pointer),
+            _ => false,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -676,6 +826,14 @@ impl ContactLane {
             PointerSource::Mouse { .. } => Self::Mouse,
             PointerSource::Pen { .. } => Self::Pen,
             PointerSource::Touch { .. } => Self::Touch,
+        }
+    }
+
+    pub const fn from_tap_device(device: contact_gestures::TapDevice) -> Self {
+        match device {
+            contact_gestures::TapDevice::Mouse => Self::Mouse,
+            contact_gestures::TapDevice::Pen => Self::Pen,
+            contact_gestures::TapDevice::Touch => Self::Touch,
         }
     }
 
@@ -905,7 +1063,6 @@ impl ContactArbiter {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct ActiveCapture<K> {
     owner: K,
-    source: PointerSource,
     current: [f32; 2],
     viewport: [f32; 2],
     modifiers: KeyModifiers,
@@ -914,27 +1071,28 @@ pub(crate) struct ActiveCapture<K> {
 }
 
 impl<K> ActiveCapture<K> {
-    pub(crate) fn cancel_event_at(&self, device_ns: u64, now_ns: u64, window_leave: bool) -> PointerEvent {
+    pub(crate) fn cancel_event_at(&self, press: PressId, device_ns: u64, now_ns: u64, window_leave: bool) -> PointerEvent {
         PointerEvent::from_source(
-            self.source,
+            press.source,
             PointerPhase::Cancel,
             self.current,
             self.viewport,
             now_ns,
         )
+        .with_press_id(Some(press))
         .with_device_ns(device_ns)
         .with_window_leave(window_leave)
         .with_modifiers(self.modifiers)
     }
 
-    pub(crate) fn cancel_event(&self, now_ns: u64) -> PointerEvent {
-        self.cancel_event_at(now_ns, now_ns, false)
+    pub(crate) fn cancel_event(&self, press: PressId, now_ns: u64) -> PointerEvent {
+        self.cancel_event_at(press, now_ns, now_ns, false)
     }
 }
 
 #[derive(Clone, Debug)]
 pub(crate) struct InputDispatcher<K> {
-    captures: [Option<ActiveCapture<K>>; ContactLane::COUNT],
+    captures: PressMap<ActiveCapture<K>>,
 }
 
 impl<K> Default for InputDispatcher<K> {
@@ -944,143 +1102,98 @@ impl<K> Default for InputDispatcher<K> {
 }
 
 impl<K> InputDispatcher<K> {
-    pub(crate) fn new() -> Self {
-        Self { captures: [None, None, None] }
+    pub(crate) fn new() -> Self { Self { captures: PressMap::new() } }
+    pub(crate) fn has_capture(&self) -> bool { !self.captures.is_empty() }
+    pub(crate) fn has_press_capture(&self, press: PressId) -> bool { self.captures.contains(press) }
+    pub(crate) fn has_lane_capture(&self, lane: ContactLane) -> bool { self.captures.any_lane(lane) }
+    pub(crate) fn press_for_source(&self, source: PointerSource) -> Option<PressId> { self.captures.press_for_source(source) }
+    pub(crate) fn lane_cancel_events(&self, lane: ContactLane, now_ns: u64) -> Vec<(PressId, PointerEvent)> {
+        self.captures.iter().filter(|(p, _)| p.lane() == lane).map(|(p, c)| (p, c.cancel_event(p, now_ns))).collect()
     }
-
-    pub(crate) fn presses(&self) -> [Option<PointerSource>; ContactLane::COUNT] {
-        self.captures.each_ref().map(|capture| capture.as_ref().map(|c| c.source))
+    pub(crate) fn presses(&self) -> [Option<NonZeroU64>; MAX_CAPTURED_PRESSES] {
+        let mut out = [None; MAX_CAPTURED_PRESSES];
+        debug_assert!(self.captures.len() <= MAX_CAPTURED_PRESSES);
+        for (slot, (press, _)) in out.iter_mut().zip(self.captures.iter()) {
+            *slot = Some(press.serial);
+        }
+        out
     }
-
-    pub(crate) fn has_capture(&self) -> bool {
-        self.captures.iter().any(Option::is_some)
-    }
-
-    pub(crate) fn has_lane_capture(&self, lane: ContactLane) -> bool {
-        self.captures[lane.index()].is_some()
-    }
-
-    pub(crate) fn lane_cancel_event(&self, lane: ContactLane, now_ns: u64) -> Option<PointerEvent> {
-        self.captures[lane.index()].as_ref().map(|capture| capture.cancel_event(now_ns))
-    }
-
     pub(crate) fn has_pointer_lane_capture(&self) -> bool {
-        self.captures[ContactLane::Mouse.index()].is_some() || self.captures[ContactLane::Pen.index()].is_some()
+        self.captures.any_lane(ContactLane::Mouse) || self.captures.any_lane(ContactLane::Pen)
     }
-
     pub(crate) fn has_exclusive_touch_capture(&self) -> bool {
-        self.captures[ContactLane::Touch.index()].as_ref().is_some_and(|c| c.exclusive_touch)
+        self.captures.iter().any(|(p, c)| p.lane() == ContactLane::Touch && c.exclusive_touch)
     }
-
     pub(crate) fn matches_capture_in(&self, lane: ContactLane, source: PointerSource) -> bool {
-        self.captures[lane.index()].as_ref().is_some_and(|c| c.source.matches_continuation(source))
+        self.captures.iter().any(|(p, _)| p.lane() == lane && p.source.matches_continuation(source))
     }
-
-    pub(crate) fn mark_touch_exclusive(&mut self) {
-        if let Some(cap) = self.captures[ContactLane::Touch.index()].as_mut() {
-            cap.exclusive_touch = true;
-        }
+    pub(crate) fn mark_press_exclusive_touch(&mut self, press: PressId) {
+        if let Some(cap) = self.captures.get_mut(press) { cap.exclusive_touch = true; }
     }
-
-    pub(crate) fn shows_press_in(&self, lane: ContactLane) -> bool {
-        self.captures[lane.index()].as_ref().is_none_or(|c| !c.deferred_touch_press)
+    pub(crate) fn shows_press(&self, press: PressId) -> bool { self.captures.get(press).is_none_or(|c| !c.deferred_touch_press) }
+    pub fn captured_owner(&self) -> Option<K> where K: Clone {
+        ContactLane::PRIORITY.into_iter().find_map(|lane| self.captures.find_lane(lane).map(|(_, c)| c.owner.clone()))
     }
-
-    pub fn captured_owner(&self) -> Option<K>
-    where
-        K: Clone,
-    {
-        ContactLane::PRIORITY
-            .into_iter()
-            .find_map(|lane| self.captures[lane.index()].as_ref().map(|c| c.owner.clone()))
+    pub fn captured_primary_owner(&self) -> Option<K> where K: Clone {
+        ContactLane::PRIORITY.into_iter().find_map(|lane| {
+            self.captures.iter().find(|(p, _)| p.lane() == lane && !p.source.is_secondary()).map(|(_, c)| c.owner.clone())
+        })
     }
-
-    pub fn captured_primary_owner(&self) -> Option<K>
-    where
-        K: Clone,
-    {
-        ContactLane::PRIORITY
-            .into_iter()
-            .find_map(|lane| self.captures[lane.index()].as_ref().filter(|c| !c.source.is_secondary()).map(|c| c.owner.clone()))
-    }
-
-    pub(crate) fn captured_owner_in(&self, lane: ContactLane) -> Option<K>
-    where
-        K: Clone,
-    {
-        self.captures[lane.index()].as_ref().map(|c| c.owner.clone())
-    }
-
-    pub(crate) fn captured_owners(&self) -> impl Iterator<Item = &K> {
-        self.captures.iter().flatten().map(|c| &c.owner)
-    }
-
-    pub(crate) fn take_capture_source_for(&mut self, owner: &K) -> Option<(ContactLane, PointerSource)>
-    where
-        K: PartialEq,
-    {
-        for lane in ContactLane::PRIORITY {
-            if self.captures[lane.index()].as_ref().is_some_and(|c| &c.owner == owner) {
-                return self.captures[lane.index()].take().map(|cap| (lane, cap.source));
-            }
-        }
-        None
-    }
-
+    pub(crate) fn captured_owner_of(&self, press: PressId) -> Option<K> where K: Clone { self.captures.get(press).map(|c| c.owner.clone()) }
+    pub(crate) fn captured_owner_in(&self, lane: ContactLane) -> Option<K> where K: Clone { self.captures.find_lane(lane).map(|(_, c)| c.owner.clone()) }
+    pub(crate) fn captured_owners(&self) -> impl Iterator<Item = &K> { self.captures.values().map(|c| &c.owner) }
+    pub(crate) fn captured_presses(&self) -> impl Iterator<Item = (PressId, &K)> { self.captures.iter().map(|(p, c)| (p, &c.owner)) }
     pub(crate) fn clear_capture_if(&mut self, mut pred: impl FnMut(&K) -> bool) -> bool {
-        let mut cleared = false;
-        for slot in &mut self.captures {
-            if slot.as_ref().is_some_and(|c| pred(&c.owner)) {
-                *slot = None;
-                cleared = true;
-            }
-        }
-        cleared
+        let before = self.captures.len();
+        self.captures.retain(|_, cap| !pred(&cap.owner));
+        self.captures.len() != before
     }
 
     fn install_capture(
         &mut self,
-        lane: ContactLane,
+        press: PressId,
         owner: K,
         event: &PointerEvent,
         deferred_touch_press: bool,
         cursor: CaptureCursorPolicy,
     ) -> CaptureTransition {
-        self.captures[lane.index()] = Some(ActiveCapture {
+        if !self.captures.contains(press) && self.captures.len() >= MAX_CAPTURED_PRESSES {
+            return CaptureTransition::Unchanged;
+        }
+        self.captures.insert(press, ActiveCapture {
             owner,
-            source: event.source,
             current: event.pos,
             viewport: event.viewport,
             modifiers: event.modifiers,
             deferred_touch_press,
             exclusive_touch: false,
         });
-        CaptureTransition::Started(event.source, cursor)
+        CaptureTransition::Started(press.source, cursor)
     }
 
-    pub(crate) fn start_capture(&mut self, lane: ContactLane, owner: K, event: &PointerEvent) -> CaptureTransition {
-        self.install_capture(lane, owner, event, event.source.is_touch(), CaptureCursorPolicy::PressedTarget)
+    pub(crate) fn start_capture(&mut self, press: PressId, owner: K, event: &PointerEvent) -> CaptureTransition {
+        self.install_capture(press, owner, event, event.source.is_touch(), CaptureCursorPolicy::PressedTarget)
     }
 
-    pub(crate) fn update_capture(&mut self, lane: ContactLane, event: &PointerEvent) {
-        if let Some(cap) = self.captures[lane.index()].as_mut() {
+    pub(crate) fn update_capture(&mut self, press: PressId, event: &PointerEvent) {
+        if let Some(cap) = self.captures.get_mut(press) {
             cap.current = event.pos;
             cap.viewport = event.viewport;
             cap.modifiers = event.modifiers;
         }
     }
 
-    pub(crate) fn release_capture(&mut self, lane: ContactLane, cancelled: bool) -> CaptureTransition {
-        match self.captures[lane.index()].take() {
-            Some(cap) if cancelled => CaptureTransition::Cancelled(cap.source),
-            Some(cap) => CaptureTransition::Released(cap.source),
+    pub(crate) fn release_capture(&mut self, press: PressId, cancelled: bool) -> CaptureTransition {
+        match self.captures.take(press) {
+            Some(_) if cancelled => CaptureTransition::Cancelled(press.source),
+            Some(_) => CaptureTransition::Released(press.source),
             None => CaptureTransition::Unchanged,
         }
     }
 
-    pub(crate) fn cancel_lane_with<I>(
+    pub(crate) fn cancel_press_with<I>(
         &mut self,
-        lane: ContactLane,
+        press: PressId,
         device_ns: u64,
         now_ns: u64,
         window_leave: bool,
@@ -1089,11 +1202,11 @@ impl<K> InputDispatcher<K> {
     where
         K: Clone,
     {
-        let Some(cap) = self.captures[lane.index()].take() else {
+        let Some(cap) = self.captures.take(press) else {
             return (Update::ignored(), CaptureTransition::Unchanged);
         };
-        let ev = cap.cancel_event_at(device_ns, now_ns, window_leave);
-        (cancel_fn(cap.owner, &ev), CaptureTransition::Cancelled(cap.source))
+        let ev = cap.cancel_event_at(press, device_ns, now_ns, window_leave);
+        (cancel_fn(cap.owner, &ev), CaptureTransition::Cancelled(press.source))
     }
 
     #[cfg(test)]
@@ -1101,12 +1214,20 @@ impl<K> InputDispatcher<K> {
         &mut self,
         lane: ContactLane,
         now_ns: u64,
-        cancel_fn: impl FnOnce(K, &PointerEvent) -> Update<I>,
+        mut cancel_fn: impl FnMut(K, &PointerEvent) -> Update<I>,
     ) -> (Update<I>, CaptureTransition)
     where
         K: Clone,
     {
-        self.cancel_lane_with(lane, now_ns, now_ns, false, cancel_fn)
+        let presses: Vec<PressId> = self.captures.iter().filter(|(p, _)| p.lane() == lane).map(|(p, _)| p).collect();
+        let mut combined = Update::ignored();
+        let mut transition = CaptureTransition::Unchanged;
+        for press in presses {
+            let (upd, tr) = self.cancel_press_with(press, now_ns, now_ns, false, |owner, ev| cancel_fn(owner, ev));
+            combined.merge(upd);
+            transition.merge(tr);
+        }
+        (combined, transition)
     }
 
     #[cfg(test)]
@@ -1123,9 +1244,7 @@ impl<K> InputDispatcher<K> {
         for lane in ContactLane::PRIORITY {
             let (upd, tr) = self.cancel_lane(lane, now_ns, |owner, ev| cancel_fn(owner, ev));
             combined.merge(upd);
-            if transition == CaptureTransition::Unchanged && tr != CaptureTransition::Unchanged {
-                transition = tr;
-            }
+            transition.merge(tr);
         }
         (combined, transition)
     }
@@ -1147,102 +1266,177 @@ impl<K> InputDispatcher<K> {
         event: &PointerEvent,
         hit_owner: Option<K>,
         allow_secondary: bool,
-        mut route_fn: impl FnMut(K, &PointerEvent) -> Update<I>,
+        mut route_fn: impl FnMut(K, PressId, &PointerEvent) -> Update<I>,
     ) -> (Update<I>, CaptureTransition)
     where K: Clone {
         let lane = ContactLane::of(event.source);
-        match event.phase {
+        let press = match event.phase {
             PointerPhase::Down => {
                 if matches!(event.source, PointerSource::Mouse { button: MouseButton::Other })
-                    || (event.source.is_secondary() && (!allow_secondary || self.captures[lane.index()].is_some()))
+                    || (event.source.is_secondary() && (!allow_secondary || self.captures.any_lane(lane)))
+                    || (event.source.is_touch() && self.captures.any_lane(ContactLane::Touch))
                 {
                     return (Update::ignored(), CaptureTransition::Unchanged);
                 }
-                if event.source.is_touch() && self.captures[lane.index()].is_some() {
-                    return (Update::ignored(), CaptureTransition::Unchanged);
-                }
+                event.press_or_alloc()
+            }
+            _ => match self.captures.resolve(event) {
+                Some(press) => press,
+                None => return (Update::ignored(), CaptureTransition::Unchanged),
+            },
+        };
+        let stamped = (event.press_id() != Some(press))
+            .then(|| event.with_phase(event.phase).with_press_id(Some(press)));
+        let delivered = stamped.as_ref().unwrap_or(event);
+        match event.phase {
+            PointerPhase::Down => {
                 let mut combined = Update::ignored();
-                let mut cancelled_stale = None;
-                if let Some(stale) = self.captures[lane.index()].take() {
-                    let cancel_ev = stale.cancel_event(event.now_ns);
-                    cancelled_stale = Some(stale.source);
-                    combined.merge(route_fn(stale.owner, &cancel_ev));
+                let mut transition = CaptureTransition::Unchanged;
+                if let Some((stale_press, stale)) = self.captures.take_matching(|p, _| p.lane() == lane) {
+                    let cancel_ev = stale.cancel_event(stale_press, event.now_ns);
+                    transition.merge(CaptureTransition::Cancelled(stale_press.source));
+                    combined.merge(route_fn(stale.owner, stale_press, &cancel_ev));
                 }
                 let Some(owner) = hit_owner else {
-                    let transition = cancelled_stale
-                        .map_or(CaptureTransition::Unchanged, CaptureTransition::Cancelled);
                     return (combined, transition);
                 };
-                let resp = route_fn(owner.clone(), event);
-                let transition = if resp.requests_capture() {
+                let resp = route_fn(owner.clone(), press, delivered);
+                if resp.requests_capture() {
                     let cursor = match resp.capture {
                         CaptureAction::FollowPointerCursor => CaptureCursorPolicy::UnderPointer,
                         CaptureAction::FixedCursor(icon) => CaptureCursorPolicy::Fixed(icon),
                         _ => CaptureCursorPolicy::PressedTarget,
                     };
-                    self.install_capture(
-                        lane,
+                    transition.merge(self.install_capture(
+                        press,
                         owner,
-                        event,
+                        delivered,
                         event.source.is_touch() && resp.capture == CaptureAction::Scroll,
                         cursor,
-                    )
-                } else {
-                    cancelled_stale
-                        .map_or(CaptureTransition::Unchanged, CaptureTransition::Cancelled)
-                };
+                    ));
+                }
                 combined.merge(resp);
                 (combined, transition)
             }
             PointerPhase::Move => {
-                let Some(owner) = self.captures[lane.index()]
-                    .as_ref()
-                    .filter(|cap| cap.source.matches_continuation(event.source))
-                    .map(|cap| cap.owner.clone())
-                else {
-                    return (Update::ignored(), CaptureTransition::Unchanged);
-                };
-                self.update_capture(lane, event);
-                let resp = route_fn(owner, event);
+                let owner = self.captures.get(press).unwrap().owner.clone();
+                self.update_capture(press, delivered);
+                let resp = route_fn(owner, press, delivered);
                 if resp.capture == CaptureAction::Release {
-                    let tr = self.release_capture(lane, false);
+                    let tr = self.release_capture(press, false);
                     return (resp, tr);
                 }
                 (resp, CaptureTransition::Unchanged)
             }
             PointerPhase::Up | PointerPhase::Cancel => {
-                let Some(owner) = self.captures[lane.index()]
-                    .as_ref()
-                    .filter(|cap| cap.source.matches_continuation(event.source))
-                    .map(|cap| cap.owner.clone())
-                else {
-                    return (Update::ignored(), CaptureTransition::Unchanged);
-                };
-                let tr = self.release_capture(lane, event.phase != PointerPhase::Up);
-                let resp = route_fn(owner, event);
+                let owner = self.captures.get(press).unwrap().owner.clone();
+                let tr = self.release_capture(press, event.phase != PointerPhase::Up);
+                let resp = route_fn(owner, press, delivered);
                 (resp, tr)
             }
             PointerPhase::Leave => {
-                let slot = &mut self.captures[lane.index()];
-                if slot
-                    .as_ref()
-                    .is_none_or(|cap| !cap.source.matches_continuation(event.source))
-                {
-                    return (Update::ignored(), CaptureTransition::Unchanged);
-                }
-                let cap = slot.take().unwrap();
+                let cap = self.captures.take(press).unwrap();
                 let leave_ev = PointerEvent::from_source(
-                    cap.source,
+                    press.source,
                     PointerPhase::Leave,
                     event.pos,
                     event.viewport,
                     event.now_ns,
                 )
+                .with_press_id(Some(press))
                 .with_device_ns(event.device_ns)
                 .with_window_leave(true)
                 .with_modifiers(event.modifiers);
-                (route_fn(cap.owner, &leave_ev), CaptureTransition::Cancelled(cap.source))
+                (route_fn(cap.owner, press, &leave_ev), CaptureTransition::Cancelled(press.source))
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn press_map_retains_capacity_and_stays_zero_alloc_when_idle() {
+        let mut map: PressMap<u32> = PressMap::new();
+        let p1 = PressId::alloc(PointerSource::Touch { id: 1 });
+        let p2 = PressId::alloc(PointerSource::Touch { id: 2 });
+        let ev = PointerEvent::touch(1, PointerPhase::Move, [10.0, 10.0], [200.0, 200.0], 1);
+
+        assert!(map.is_empty());
+        assert_eq!(map.len(), 0);
+        assert_eq!(map.entries.capacity(), 0);
+        assert_eq!(map.get(p1), None);
+        assert!(!map.contains(p1));
+        assert_eq!(map.press_for_source(ev.source), None);
+        assert_eq!(map.resolve(&ev), None);
+        assert!(!map.any_lane(ContactLane::Touch));
+        assert_eq!(map.find_lane(ContactLane::Touch), None);
+        assert_eq!(map.take(p1), None);
+        assert_eq!(map.entries.capacity(), 0);
+
+        assert_eq!(map.insert(p1, 10), None);
+        assert_eq!(map.insert(p2, 20), None);
+        let cap_after_insert = map.entries.capacity();
+        assert!(cap_after_insert >= 2);
+        assert_eq!(map.take(p1), Some(10));
+        assert_eq!(map.entries.capacity(), cap_after_insert);
+        map.clear();
+        assert!(map.is_empty());
+        assert_eq!(map.entries.capacity(), cap_after_insert);
+        let p3 = PressId::alloc(PointerSource::Touch { id: 1 });
+        assert_eq!(map.insert(p3, 30), None);
+        assert_eq!(map.entries.capacity(), cap_after_insert);
+    }
+
+    #[test]
+    fn twelve_captured_presses_make_thirteenth_yield_and_refuse_thirteenth_capture() {
+        let vp = [800.0, 600.0];
+        let mut dispatcher: InputDispatcher<u32> = InputDispatcher::new();
+        let mut sources = Vec::with_capacity(MAX_CAPTURED_PRESSES);
+        for id in 1..=10u64 {
+            sources.push(PointerSource::Touch { id });
+        }
+        sources.push(PointerSource::Pen { tool_id: 1 });
+        sources.push(PointerSource::Mouse { button: MouseButton::Primary });
+        assert_eq!(sources.len(), MAX_CAPTURED_PRESSES);
+
+        let mut captured = Vec::with_capacity(MAX_CAPTURED_PRESSES);
+        for (i, source) in sources.into_iter().enumerate() {
+            let press = PressId::alloc(source);
+            let down = PointerEvent::from_source(source, PointerPhase::Down, [20.0 + i as f32, 30.0], vp, i as u64)
+                .with_press_id(Some(press));
+            let tr = dispatcher.start_capture(press, i as u32, &down);
+            assert!(matches!(tr, CaptureTransition::Started(..)), "press {i} must capture");
+            captured.push(press);
+        }
+        assert_eq!(dispatcher.captures.len(), MAX_CAPTURED_PRESSES);
+
+        let thirteenth_source = PointerSource::Touch { id: 11 };
+        let thirteenth_press = PressId::alloc(thirteenth_source);
+        let thirteenth_down = PointerEvent::from_source(thirteenth_source, PointerPhase::Down, [200.0, 200.0], vp, 100)
+            .with_press_id(Some(thirteenth_press))
+            .with_presses(dispatcher.presses());
+        assert_eq!(dispatcher.start_capture(thirteenth_press, 99, &thirteenth_down), CaptureTransition::Unchanged);
+        assert!(!dispatcher.has_press_capture(thirteenth_press));
+
+        let last_holder = *captured.last().unwrap();
+        for &holder in &captured {
+            assert!(thirteenth_down.yields_to(holder), "thirteenth press must yield to every captured holder");
+        }
+        let mut slot = None;
+        let holder_down = PointerEvent::from_source(last_holder.source, PointerPhase::Down, [100.0, 50.0], vp, 12)
+            .with_press_id(Some(last_holder));
+        assert_eq!(crate::DirectDrag::track_slot(&mut slot, || Some(((), [100.0, 50.0])), &holder_down, || 0), Some(crate::DirectStep::Down));
+        assert_eq!(crate::DirectDrag::track_slot(&mut slot, || Some(((), [200.0, 200.0])), &thirteenth_down, || 0), None);
+
+        assert!(matches!(dispatcher.release_capture(last_holder, false), CaptureTransition::Released(_)));
+        let after_release = PointerEvent::from_source(thirteenth_source, PointerPhase::Down, [200.0, 200.0], vp, 101)
+            .with_press_id(Some(thirteenth_press))
+            .with_presses(dispatcher.presses());
+        assert!(!after_release.yields_to(last_holder));
+        assert!(matches!(dispatcher.start_capture(thirteenth_press, 99, &after_release), CaptureTransition::Started(..)));
+        assert_eq!(crate::DirectDrag::track_slot(&mut slot, || Some(((), [200.0, 200.0])), &after_release, || 0), Some(crate::DirectStep::Down));
     }
 }

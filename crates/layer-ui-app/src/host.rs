@@ -1447,7 +1447,7 @@ impl WorkspaceHost {
             .hit()
             .is_some_and(|(hit, _)| self.components.target_is_live(&hit.target))
     }
-    fn has_mounted_transient(&self) -> bool {
+    pub(crate) fn has_mounted_transient(&self) -> bool {
         self.mounted_popover_scope().is_some()
             || self.state.panels.transient_opener(self.state.snapshot.as_deref()).is_some()
             || self.state.phone.has_open_slider_preview()
@@ -1538,6 +1538,63 @@ impl WorkspaceHost {
     pub(crate) fn hovered_owner(&self) -> Option<ComponentKey> { self.components.hovered().map(|(owner, _)| *owner) }
     #[cfg(test)]
     pub(crate) fn workspace(&self) -> &crate::workspace::WorkspaceController { &self.state.workspace }
+    #[cfg(test)]
+    pub(crate) fn has_mouse_press(&self) -> bool { self.components.has_lane_capture(ctk::ContactLane::Mouse) }
+    #[cfg(test)]
+    pub(crate) fn has_mouse_capture(&self) -> bool { self.components.captured_owner_in(ctk::ContactLane::Mouse).is_some() }
+    #[cfg(test)]
+    pub(crate) fn has_touch_press(&self) -> bool { self.components.has_lane_capture(ctk::ContactLane::Touch) }
+    #[cfg(test)]
+    pub(crate) fn has_touch_capture(&self) -> bool { self.components.captured_owner_in(ctk::ContactLane::Touch).is_some() }
+    #[cfg(test)]
+    pub(crate) fn has_held_window_grip(&self) -> bool {
+        self.state.brush_settings.has_held_grip() || self.state.calibration.has_held_grip()
+    }
+    #[cfg(test)]
+    pub(crate) fn is_dragging_bubble(&self) -> bool {
+        self.state.bubbles.interaction.is_dragging_bubble()
+    }
+    #[cfg(test)]
+    pub(crate) fn live_target_rects(&self, target: LocalHit) -> Option<(Rect, Rect)> {
+        let mut offsets = Vec::new();
+        self.state.layout.scroll_hit_offsets(Some(&self.state), None, &mut offsets);
+        let whole = self.state.layout.hits.whole_rect_of(&offsets, &target)?;
+        let visible = self.state.layout.hits.visible_rect(&offsets, |h| *h == target)?;
+        Some((whole, visible))
+    }
+    #[cfg(test)]
+    pub(crate) fn has_open_swipe(&self) -> bool {
+        self.state.brush_settings.library.has_open_swipe() || self.state.panels.has_open_swipe()
+    }
+    #[cfg(test)]
+    pub(crate) fn cancel_active_captures(&mut self, now_ns: u64) -> UiEventOutcome {
+        let mut win = WindowOutcome::default();
+        let focused = self.components.focused_node();
+        ctk::cancel_active_capture(&mut self.components, &mut self.state, now_ns, &mut win, |state| {
+            CapyEventCtx::new(state, &[], focused, now_ns)
+        });
+        self.finish_outcome(win, now_ns)
+    }
+    #[cfg(test)]
+    pub(crate) fn blur_focus(&mut self, now_ns: u64) -> UiEventOutcome {
+        let mut win = WindowOutcome::default();
+        let focused = self.components.focused_node();
+        let upd = {
+            let mut ctx = CapyEventCtx::new(&mut self.state, &[], focused, now_ns);
+            self.components.transition_focus(&mut ctx, None, ctk::FocusModality::Pointer).1
+        };
+        self.state.apply_update(&mut self.components, upd, &mut win);
+        self.finish_outcome(win, now_ns)
+    }
+    #[cfg(test)]
+    pub(crate) fn reset_scroll_offsets(&mut self) {
+        for target in self.direct_scroll_targets() {
+            if let Some(view) = self.state.scroll_view_mut(target.key) {
+                let _ = view.stop_motion::<()>();
+                let _ = view.sync_offset(0.0, None);
+            }
+        }
+    }
     pub fn popup_surface(&self, slot: ctk::PopupSlot, dark: Option<bool>, scale: f32) -> Option<ctk::PopupSurfaceSpec> {
         self.state.popups.surface_spec(slot, scale, || self.state.frame_theme(dark).colors_fingerprint())
     }
@@ -1871,7 +1928,11 @@ impl WorkspaceHost {
         );
         if win.has_intents() { win.needs_rebuild = true; }
         let out = self.finish_outcome(win, now_ns);
-        if self.components.has_lane_capture(lane) { self.inputs.capture_for(lane, geometry_seq, layout); }
+        if let Some(press) = self.components.active_press(claim.source)
+            && self.components.has_press_capture(press)
+        {
+            self.inputs.capture_for(press, geometry_seq, layout);
+        }
         out
     }
     pub fn focus_canvas(&mut self, now_ns: u64) -> UiEventOutcome {
@@ -1912,11 +1973,14 @@ impl WorkspaceHost {
         if bar_closed {
             let mut win = WindowOutcome::default();
             let popover = ComponentKey::Panel(crate::hit::PanelSlot::SettingsBarPopover, Panel::ToolSettings);
-            if self.components.captured_owner() == Some(popover) {
-                let focused = self.components.focused_node();
-                ctk::cancel_active_capture(&mut self.components, &mut self.state, 0, &mut win,
-                    |s| CapyEventCtx::new(s, &[], focused, 0));
-                self.inputs.release();
+            let focused = self.components.focused_node();
+            if ctk::cancel_matching_captures(
+                &mut self.components, &mut self.state, 0,
+                |_, owner, _| *owner == popover,
+                &mut win,
+                |s| CapyEventCtx::new(s, &[], focused, 0),
+            ) {
+                self.inputs.retain_captures(|press| self.components.has_press_capture(press));
             }
             if let Some(mount) = self.components.mount_id(&popover) {
                 let upd = self.state.panels.cancel_settings_bar_popover(mount);
@@ -1955,17 +2019,19 @@ impl WorkspaceHost {
         }
     }
     pub fn dismiss_all_popups(&mut self, out: &mut UiEventOutcome) {
-        let captured = self.components.captured_owner();
-        let cancel_capture = matches!(captured, Some(ComponentKey::PhoneSliders))
-            || captured.and_then(|key| self.components.mount_id(&key))
-                .is_some_and(|mount| self.state.panels.has_toolbar_contact(mount));
-        if cancel_capture {
-            let mut win = WindowOutcome::default();
-            let now_ns = self.state.phone.last_now_ns();
-            let focused = self.components.focused_node();
-            ctk::cancel_active_capture(&mut self.components, &mut self.state, now_ns, &mut win,
-                |s| CapyEventCtx::new(s, &[], focused, now_ns));
-            self.inputs.release();
+        let mut win = WindowOutcome::default();
+        let now_ns = self.state.phone.last_now_ns();
+        let focused = self.components.focused_node();
+        if ctk::cancel_matching_captures(
+            &mut self.components, &mut self.state, now_ns,
+            |state, owner, mount| {
+                matches!(owner, ComponentKey::PhoneSliders)
+                    || mount.is_some_and(|m| state.panels.has_toolbar_contact(m))
+            },
+            &mut win,
+            |s| CapyEventCtx::new(s, &[], focused, now_ns),
+        ) {
+            self.inputs.retain_captures(|press| self.components.has_press_capture(press));
             self.merge_outcome(win, now_ns, None, out);
         }
         if self.state.dismiss_all_popups(&mut self.components) {
@@ -2845,8 +2911,8 @@ impl WorkspaceHost {
         let focused = self.components.focused_node();
         let focused_hit = self.components.focus().focused_entry().filter(|e| self.components.mounts().key_of(e.mount) == Some(key))
             .map(|e| LocalHit::probe(e.mount, e.part_key));
-        dispatch_component_input(&mut self.components, &mut self.state, key, hit, input, &self.scroll_offsets,
-            |state, offsets| CapyEventCtx { focused_hit, ..CapyEventCtx::with_layout(state, layout, offsets, focused, now_ns) })
+        dispatch_component_input(&mut self.components, &mut self.state, key, hit, input, &self.scroll_offsets, now_ns,
+            |state, offsets| CapyEventCtx { focused_hit, ..CapyEventCtx::with_layout(state, layout.clone(), offsets, focused, now_ns) })
     }
 
     fn focused_surface(&self, layout: &LayoutTree) -> Option<ctk_scene::SurfaceId> {
@@ -3575,21 +3641,10 @@ impl WorkspaceHost {
         }
         let workspace_changed = self.state.snapshot.as_ref().is_some_and(|prev| prev.layout.workspace_id != next.layout.workspace_id);
         let toolbar_context_changed = self.state.snapshot.as_ref().is_some_and(|prev| prev.brush.toolbar_context != next.brush.toolbar_context);
-        let captured = self.components.captured_owner();
-        let slider_captured = matches!(captured, Some(ComponentKey::PhoneSliders))
-            || captured.and_then(|key| self.components.mount_id(&key))
-                .is_some_and(|mount| self.state.panels.has_toolbar_contact(mount));
         let modal_opened = (crate::overlays::modal_open(&next)
             && !self.state.snapshot.as_deref().is_some_and(crate::overlays::modal_open))
             || (next.command_search.is_some()
                 && !self.state.snapshot.as_deref().is_some_and(|s| s.command_search.is_some()));
-        let cancel_workspace = workspace_changed && (self.components.has_mounted_contact()
-            || slider_captured
-            || matches!(captured, Some(ComponentKey::Workspace | ComponentKey::Group(..) | ComponentKey::Drawer(..))));
-        let cancel_toolbar = (toolbar_context_changed || modal_opened) && (
-            slider_captured
-            || (toolbar_context_changed && matches!(captured, Some(ComponentKey::BrushSettings)) && self.state.brush_settings.has_brush_contact())
-        );
         let active_bar_ctx = |snap: &UiSnapshot, slot: layer_ui::CanvasBarSlot| {
             snap.bar_view(slot)
                 .filter(|b| b.mode.is_keep_clear() || !snap.bar_presentation(slot).is_some_and(|p| p.suppressed))
@@ -3606,25 +3661,55 @@ impl WorkspaceHost {
             s.brush_settings.as_ref().map(|v| (v.page, v.available, v.preset)) != next.brush_settings.as_ref().map(|v| (v.page, v.available, v.preset))
         });
         let doc_changed = self.state.snapshot.as_deref().is_some_and(|s| s.document.document_file.epoch != next.document.document_file.epoch);
-        let cancel_settings_bar = matches!(captured, Some(ComponentKey::Panel(slot, Panel::ToolSettings)) if slot.is_settings_bar())
-            && self.state.snapshot.as_deref().map(|s| active_bar_ctx(s, popover_slot)) != Some(active_bar_ctx(&next, popover_slot));
+        let settings_bar_ctx_changed = self.state.snapshot.as_deref().map(|s| active_bar_ctx(s, popover_slot)) != Some(active_bar_ctx(&next, popover_slot));
         let carries_tile = self.state.bubbles.interaction.is_pulling() || self.state.workspace.dragged_tile().is_some();
-        let cancel_revoked_surface = !carries_tile && matches!(captured, Some(ComponentKey::Panel(slot, panel))
-            if crate::panel_ctx::panel_control_surface(slot, panel, popover_slot)
-                .is_some_and(|surface| self.state.snapshot.as_deref().is_some_and(|s| s.controls.surface_revocation(surface) != next.controls.surface_revocation(surface))));
         self.components.clear_double_click_if(|owner| workspace_changed
             || (bar_tap_changed && matches!(owner, ComponentKey::Panel(slot, Panel::ToolSettings) if slot.is_settings_bar()))
             || (toolbar_context_changed && matches!(owner, ComponentKey::PhoneSliders | ComponentKey::BrushSettings))
             || (brush_preset_changed && matches!(owner, ComponentKey::BrushSettings))
             || (doc_changed && matches!(owner, ComponentKey::Panel(_, Panel::Layers | Panel::Color | Panel::Proof | Panel::Properties | Panel::Adjustments | Panel::Navigator | Panel::Palettes))));
         let mut toolbar_changed = false;
-        if cancel_workspace || cancel_toolbar || cancel_settings_bar || cancel_revoked_surface {
-            let mut canceled = WindowOutcome::default();
-            let focused = self.components.focused_node();
-            ctk::cancel_active_capture(&mut self.components, &mut self.state, now_ns, &mut canceled,
-                |state| CapyEventCtx::new(state, &[], focused, now_ns));
-            toolbar_changed |= canceled.needs_rebuild;
-            self.inputs.release();
+        if self.components.has_capture() {
+            let has_mounted = self.components.has_mounted_contact();
+            let cancel_workspace = workspace_changed && (has_mounted
+                || !self.components.matching_captured_presses(|owner, mount| {
+                    matches!(owner, ComponentKey::PhoneSliders | ComponentKey::Workspace | ComponentKey::Group(..) | ComponentKey::Drawer(..))
+                        || mount.is_some_and(|m| self.state.panels.has_toolbar_contact(m))
+                }).is_empty());
+            if cancel_workspace {
+                let mut canceled = WindowOutcome::default();
+                let focused = self.components.focused_node();
+                ctk::cancel_active_capture(&mut self.components, &mut self.state, now_ns, &mut canceled,
+                    |state| CapyEventCtx::new(state, &[], focused, now_ns));
+                toolbar_changed |= canceled.needs_rebuild;
+                self.inputs.release();
+            } else {
+                let mut canceled = WindowOutcome::default();
+                let focused = self.components.focused_node();
+                let cancelled_any = ctk::cancel_matching_captures(
+                    &mut self.components, &mut self.state, now_ns,
+                    |state, owner, mount| {
+                        let is_slider = matches!(owner, ComponentKey::PhoneSliders)
+                            || mount.is_some_and(|m| state.panels.has_toolbar_contact(m));
+                        let cancel_toolbar = (toolbar_context_changed || modal_opened) && (
+                            is_slider
+                            || (toolbar_context_changed && matches!(owner, ComponentKey::BrushSettings) && state.brush_settings.has_brush_contact())
+                        );
+                        let cancel_bar = settings_bar_ctx_changed
+                            && matches!(owner, ComponentKey::Panel(slot, Panel::ToolSettings) if slot.is_settings_bar());
+                        let cancel_revoked = !carries_tile && matches!(owner, ComponentKey::Panel(slot, panel)
+                            if crate::panel_ctx::panel_control_surface(*slot, *panel, popover_slot)
+                                .is_some_and(|surface| state.snapshot.as_deref().is_some_and(|s| s.controls.surface_revocation(surface) != next.controls.surface_revocation(surface))));
+                        cancel_toolbar || cancel_bar || cancel_revoked
+                    },
+                    &mut canceled,
+                    |state| CapyEventCtx::new(state, &[], focused, now_ns),
+                );
+                if cancelled_any {
+                    toolbar_changed |= canceled.needs_rebuild;
+                    self.inputs.retain_captures(|press| self.components.has_press_capture(press));
+                }
+            }
         }
         if workspace_changed || toolbar_context_changed {
             toolbar_changed |= self.state.panels.invalidate_brush_context();
@@ -3729,7 +3814,6 @@ impl WorkspaceHost {
         (scene_seq, captured, captured_transforms): PresentedScene<'_>,
         popup_state: ctk_scene::PopupPressState,
     ) -> UiEventOutcome {
-        let lane = ctk::ContactLane::of(event.source);
         let down = event.phase == PointerPhase::Down;
         let mut reversed_press = false;
         let snapped = if down && self.state.screen_switch.has_layout_motion() {
@@ -3768,7 +3852,13 @@ impl WorkspaceHost {
             ctk::EdgeBackStep::Ignored | ctk::EdgeBackStep::Tracking => {}
         }
         let event_viewport = event.viewport;
-        let had_capture = self.components.has_lane_capture(lane);
+        let active_press_before = if down {
+            None
+        } else {
+            event.press_id().or_else(|| self.components.active_press(event.source))
+        };
+        let event = event.with_press_id(active_press_before);
+        let had_capture = active_press_before.is_some_and(|press| self.components.has_press_capture(press));
         let mut use_current_layout = snapped.is_some() || reversed_press;
         let geometry_seq = if use_current_layout || (!down && self.snapped_pointer_capture) {
             0
@@ -3802,7 +3892,11 @@ impl WorkspaceHost {
                 self.sync_popup_viewport(layout.usable_viewport);
             }
             None
-        } else { self.inputs.captured_for(lane).cloned() };
+        } else {
+            active_press_before
+                .and_then(|press| self.inputs.captured_for(press))
+                .cloned()
+        };
         let ctx_layout = layout.clone();
         let (now_ns, focused) = (event.now_ns, self.components.focused_node());
         let (press, action_surface) = if down {
@@ -3839,6 +3933,8 @@ impl WorkspaceHost {
             .then(|| self.chrome_contact(&layout, &press, event_viewport))
             .flatten();
         let allow_dismiss = self.allows_surface_dismiss(&layout, &press);
+        let press_id = if down { Some(event.press_or_alloc()) } else { active_press_before };
+        let event = event.with_press_id(press_id);
         let mut win = dispatch_pointer_event(
             &mut self.components,
             press.with_surfaces(&layout.surfaces, allow_dismiss).with_popup_state(popup_state),
@@ -3870,12 +3966,16 @@ impl WorkspaceHost {
             out.ime_changed |= had_composing;
         }
         self.prepend_dismissed(dismissed, now_ns, &mut out);
-        if down && self.components.has_lane_capture(lane) && !had_capture {
+        if down
+            && let Some(press) = press_id
+            && self.components.has_press_capture(press)
+            && self.inputs.captured_for(press).is_none()
+        {
             if use_current_layout {
                 self.snapped_pointer_capture = true;
-                self.inputs.capture_for(lane, 0, layout.clone());
+                self.inputs.capture_for(press, 0, layout.clone());
             } else {
-                self.inputs.capture_for(lane, geometry_seq, layout.clone());
+                self.inputs.capture_for(press, geometry_seq, layout.clone());
             }
         }
         if out.needs_rebuild && !was_full_dirty && !out.ime_changed {
@@ -3886,7 +3986,7 @@ impl WorkspaceHost {
                 && !self.state.pending_full_redraw
                 && self.state.popups.top_menu().is_none()
                 && self.state.popups.tooltip().is_none())
-                .then(|| self.components.captured_owner_in(lane))
+                .then(|| active_press_before.and_then(|press| self.components.captured_owner_of(press)))
                 .flatten()
                 .and_then(|owner| self.state.panels.slider_repaint_owner(owner));
             if let Some(owner) = single_owner {
@@ -4040,11 +4140,7 @@ impl WorkspaceHost {
         if let Some(h) = self.state.phone.menu_swipe_handoff() { crate::scene::handoff_phone_menu_swipe(&mut self.components, Some(h)); }
         head.needs_rebuild |= self.state.phone.sync_slider_keyboard_focus(self.components.focused_node(), now_ns, reduced);
         self.reconcile_closed_menu(&mut head);
-        for lane in ctk::ContactLane::ALL {
-            if !self.components.has_lane_capture(lane) {
-                self.inputs.release_lane(lane);
-            }
-        }
+        self.inputs.retain_captures(|press| self.components.has_press_capture(press));
         if !self.components.has_capture() {
             self.snapped_pointer_capture = false;
         }

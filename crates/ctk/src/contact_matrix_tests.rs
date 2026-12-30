@@ -195,22 +195,30 @@ impl Component for MatrixComponent {
             }
             (MatrixOwner::Slider, ComponentInput::Pointer(ev, _)) => match ev.phase {
                 PointerPhase::Down => {
-                    let v = self.slider.begin_drag(1, hit_rect, false, 0.5, ev.pos, ev.source, |f| f);
+                    let press = ev.press_or_alloc();
+                    let (drag, fill) = crate::component::TrackDrag::begin(hit_rect, false, false, ev);
+                    let v = self.slider.begin_drag(press, 1, 0.5, fill, drag, |f| f);
                     Update::intent(MatrixMsg::SliderMoved((v * 100.0).round() as i32)).with_capture()
                 }
                 PointerPhase::Move => {
-                    if let Some((_, v)) = self.slider.move_drag(ev.pos, |_, _, f| f) {
+                    if let Some(press) = self.slider.resolve(ev)
+                        && let Some((_, v)) = self.slider.move_drag(press, ev, |_, _, f| f)
+                    {
                         Update::intent(MatrixMsg::SliderMoved((v * 100.0).round() as i32))
                     } else {
                         Update::consumed()
                     }
                 }
                 PointerPhase::Up => {
-                    let _ = self.slider.end_drag(ev.pos, 0, |_, _, f| f);
+                    if let Some(press) = self.slider.resolve(ev) {
+                        let _ = self.slider.end_drag(press, ev, 0, |_, _, f| f);
+                    }
                     Update::intent(MatrixMsg::SliderFinished)
                 }
                 PointerPhase::Cancel | PointerPhase::Leave => {
-                    self.slider.cancel_drag();
+                    if let Some(press) = self.slider.resolve(ev) {
+                        let _ = self.slider.cancel_press(press);
+                    }
                     Update::intent(MatrixMsg::SliderCancelled)
                 }
             },
@@ -2104,8 +2112,8 @@ impl crate::ScrollParent<ChainEvent> for ChainSheetAdapter<'_> {
     fn unbuilt_extent_growth(&self, now_ns: u64) -> f32 {
         (self.track.sample(now_ns).max(self.open_extent) - self.built_extent.max(self.open_extent)).max(0.0)
     }
-    fn begin_chain(&mut self, _lane: crate::ContactLane, source: PointerSource, device_ns: u64, now_ns: u64) -> bool {
-        if !self.track.begin_chain(1, source, device_ns, now_ns) {
+    fn begin_chain(&mut self, event: &PointerEvent, now_ns: u64) -> bool {
+        if !self.track.begin_chain(1, event, now_ns) {
             return false;
         }
         *self.active_rev = Some(self.revision);
@@ -2677,8 +2685,11 @@ fn sheet_track_enforces_single_owning_source_across_grip_and_scroll_chain() {
         let a_down = PointerEvent::from_source(src_a, Down, [60.0, 200.0], viewport, ms(0)).with_device_ns(ms(0));
         assert!(track.begin_grip(1, &a_down, 1, -1.0), "A claims grip");
         assert!(track.is_owned_by(src_a));
-        assert!(!track.begin_chain(1, src_b, ms(8), ms(8)), "B chain rejected while A holds grip");
-        assert!(!track.begin_grip(1, &PointerEvent::from_source(src_b, Down, [60.0, 200.0], viewport, ms(8)).with_device_ns(ms(8)), 1, -1.0));
+        let mut held = [None; crate::dispatch::MAX_CAPTURED_PRESSES];
+        held[0] = track.press_id().map(|p| p.serial);
+        let b_down = PointerEvent::from_source(src_b, Down, [60.0, 200.0], viewport, ms(8)).with_device_ns(ms(8)).with_presses(held);
+        assert!(!track.begin_chain(1, &b_down, ms(8)), "B chain rejected while A holds grip");
+        assert!(!track.begin_grip(1, &b_down, 1, -1.0));
         assert_eq!(track.pre_scroll(&ctx.spec, src_b, 40.0, ms(16), ms(16), false), 0.0, "non-owner pre_scroll ignored");
         assert_eq!(track.post_scroll(&ctx.spec, src_b, -40.0, true, ms(16), ms(16), false), 0.0, "non-owner post_scroll ignored");
         assert_eq!(track.release_chain(&ctx.spec, src_b, crate::ReleaseHandoff { from: [0.0; 2], velocity: [0.0; 2], start_ns: ms(16) }, false, ms(16), false), crate::SheetTrackStep::Ignored);
@@ -2705,8 +2716,10 @@ fn sheet_track_enforces_single_owning_source_across_grip_and_scroll_chain() {
         assert!((c.get(&0).unwrap().track.sample(ms(16)) - 240.0).abs() < 1e-3);
         assert!(c.get(&0).unwrap().track.is_owned_by(src_b));
         let mut a_track = c.get(&0).unwrap().track;
-        assert!(!a_track.begin_grip(1, &PointerEvent::from_source(src_a, Down, [60.0, 200.0], viewport, ms(20)).with_device_ns(ms(20)), 1, -1.0));
-        assert_eq!(a_track.grip_pointer(&ctx.spec, &PointerEvent::from_source(src_a, Up, [60.0, 200.0], viewport, ms(24)).with_device_ns(ms(24)), false), crate::SheetTrackStep::Ignored);
+        let holder = a_track.press_id().expect("chain held by B");
+        let a_press = crate::PressId::alloc(src_a);
+        assert!(!a_track.begin_grip(1, &PointerEvent::from_source(src_a, Down, [60.0, 200.0], viewport, ms(20)).with_device_ns(ms(20)).with_press_id(Some(a_press)).with_held(holder), 1, -1.0));
+        assert_eq!(a_track.grip_pointer(&ctx.spec, &PointerEvent::from_source(src_a, Up, [60.0, 200.0], viewport, ms(24)).with_device_ns(ms(24)).with_press_id(Some(a_press)).with_held(holder), false), crate::SheetTrackStep::Ignored);
         assert!(a_track.is_owned_by(src_b), "A grip Up cannot cancel B chain as a tap");
         let _ = { let __ev = PointerEvent::from_source(src_b, Up, [btn[0], btn[1] - 40.0], viewport, ms(32)).with_device_ns(ms(32)); let __press = hits.resolve_press(__ev.pos, &[], Some(__ev.source)); dispatch_pointer_event(&mut c, __press, &mut shell, __ev, |_, _| ctx.clone()) };
         assert!(!c.get(&0).unwrap().track.is_held());

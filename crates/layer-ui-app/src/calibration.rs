@@ -31,6 +31,13 @@ pub(crate) struct CalibrationHost {
     points: layer_ui_kit::components::curve::CurveTapState,
 }
 
+impl CalibrationHost {
+    #[cfg(test)]
+    pub(crate) fn has_held_grip(&self) -> bool {
+        self.drag.as_ref().is_some_and(ctk::DirectDrag::is_held)
+    }
+}
+
 #[derive(Clone, Copy)]
 enum Calibration<'a> {
     Pressure(&'a PressureCalibrationView),

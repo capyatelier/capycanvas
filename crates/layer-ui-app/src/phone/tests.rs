@@ -9680,12 +9680,13 @@ fn a_submenu_regrab_during_its_return_starts_from_the_shown_page_and_a_slow_nudg
     let start = |x: f32, ms: u64| ctk::SwipeClaimStart { origin: [x, 400.0], lane: ctk::ContactLane::Touch, device_ns: ms * MS, now_ns: ms * MS };
     let mut swipe = super::PhoneMenuSwipeHost::default();
     let src = PointerSource::Touch { id: 1 };
+    let press = ctk::PressId::alloc(src);
     let back = || super::MenuBack { from: super::MenuInstance { sheet: 1, menu: 1, route: route.clone() }, to: route.clone(), sent: None };
-    swipe.begin(1, src, back(), width, false, 0.0, start(100.0, 0), 0);
+    swipe.begin(1, press, back(), width, false, 0.0, start(100.0, 0), 0);
     for (x, ms) in [(160.0, 16), (124.0, 32)] { swipe.track.pointer(&spec, &touch(PointerPhase::Move, x, ms), x, false); }
     swipe.track.pointer(&spec, &touch(PointerPhase::Up, 120.0, 48), 120.0, false);
     let shown = swipe.track.sample(144 * MS).clamp(0.0, width);
-    swipe.begin(1, src, back(), width, false, shown, start(200.0, 144), 144 * MS);
+    swipe.begin(1, ctk::PressId::alloc(src), back(), width, false, shown, start(200.0, 144), 144 * MS);
     assert_eq!(swipe.track.sample(144 * MS), shown, "a regrab takes the page where it shows");
     swipe.track.pointer(&spec, &touch(PointerPhase::Move, 210.0, 184), 210.0, false);
     swipe.track.pointer(&spec, &touch(PointerPhase::Up, 210.0, 192), 210.0, false);
@@ -16069,6 +16070,48 @@ fn slow_swipe_menu_right(h: &mut PhoneHarness, id: u64, start: [f32; 2], dx: f32
     }
     let _ = h.touch(id, PointerPhase::Move, [start[0] + dx, start[1]], 120);
     let _ = h.host.build_scene(h.viewport, h.scale, Some(h.dark), h.now);
+}
+
+#[test]
+fn phone_menu_swipe_rejects_second_press_sheet_scroll() {
+    let (mut h, _, win_route, _, _) = open_settled_menu_window();
+    let sheet_rect = |h: &PhoneHarness| h.menu_part_rect(PhoneMenuPart::Body).expect("menu sheet rect");
+    let page_r = sheet_rect(&h);
+    let start = [page_r.x + 24.0, page_r.max_y() - 120.0];
+    slow_swipe_menu_right(&mut h, 11, start, 100.0);
+    let built_before = h.host.build_scene(h.viewport, h.scale, Some(h.dark), h.now);
+    let x_before = menu_page_x(&h.host, &built_before.scene, &win_route);
+    let h_before = sheet_rect(&h).height;
+    assert!(x_before > 50.0, "menu swipe must be held mid-drag: x={x_before}");
+
+    let body_pt = [page_r.x + page_r.width * 0.5, page_r.y + 80.0];
+    for second in [
+        PointerSource::Mouse { button: ctk::MouseButton::Primary },
+        PointerSource::Touch { id: 12 },
+    ] {
+        for (phase, pos) in [
+            (PointerPhase::Down, body_pt),
+            (PointerPhase::Move, [body_pt[0], body_pt[1] + 24.0]),
+            (PointerPhase::Move, [body_pt[0], body_pt[1] + 120.0]),
+            (PointerPhase::Up, [body_pt[0], body_pt[1] + 120.0]),
+        ] {
+            h.now += 16 * MS;
+            let _ = h.host.dispatch_pointer(PointerEvent::from_source(second, phase, pos, h.viewport, h.now).with_device_ns(h.now));
+        }
+        let built_after = h.host.build_scene(h.viewport, h.scale, Some(h.dark), h.now);
+        let x_after = menu_page_x(&h.host, &built_after.scene, &win_route);
+        let h_after = sheet_rect(&h).height;
+        assert!(
+            (x_after - x_before).abs() < 0.5 && (h_after - h_before).abs() < 0.5,
+            "second press ({second:?}) vertical sheet scroll must not disturb held menu swipe: x {x_before}->{x_after}, h {h_before}->{h_after}"
+        );
+    }
+
+    let _ = h.touch(11, PointerPhase::Move, [start[0] + 140.0, start[1]], 16);
+    let built_cont = h.host.build_scene(h.viewport, h.scale, Some(h.dark), h.now);
+    assert!(menu_page_x(&h.host, &built_cont.scene, &win_route) > x_before + 20.0, "original touch still drives menu swipe");
+    let _ = h.touch(11, PointerPhase::Up, [start[0] + 140.0, start[1]], 16);
+    assert!(!h.host.has_pointer_capture(), "releasing original touch clears capture");
 }
 
 #[test]

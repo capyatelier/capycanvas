@@ -32,7 +32,7 @@ pub enum DialOutcome {
 
 #[derive(Clone, Copy, Debug, Default)]
 pub struct DialState {
-    active: Option<crate::PointerSource>,
+    active: Option<crate::PressId>,
     origin_deg: f64,
     last_pointer_deg: Option<f64>,
 }
@@ -44,10 +44,6 @@ impl DialState {
 
     pub fn is_dragging(&self) -> bool {
         self.active.is_some()
-    }
-
-    pub(crate) fn contact(&self) -> Option<crate::PointerSource> {
-        self.active
     }
 
     pub(crate) fn origin_degrees(&self) -> f64 {
@@ -97,11 +93,11 @@ impl DialState {
         current_deg: f64,
         default_deg: Option<f64>,
     ) -> DialOutcome {
-        if self.active.is_some_and(|c| c != event.source) {
-            return DialOutcome::Ignored;
-        }
         match event.phase {
             PointerPhase::Down => {
+                if event.yields_to(self.active) {
+                    return DialOutcome::Ignored;
+                }
                 if event.is_double_click() {
                     let fallback_deg = Self::angle_from_point(rect, event.pos, event.modifiers.shift)
                         .map_or(current_deg, |(_, snapped)| snapped);
@@ -110,7 +106,7 @@ impl DialState {
                         fallback_deg,
                     };
                 }
-                self.active = Some(event.source);
+                self.active = Some(event.press_or_alloc());
                 self.origin_deg = current_deg;
                 if let Some((raw, snapped)) = Self::angle_from_point(rect, event.pos, event.modifiers.shift) {
                     self.last_pointer_deg = Some(raw);
@@ -120,6 +116,7 @@ impl DialState {
                     DialOutcome::Changed { degrees: current_deg, commit: false }
                 }
             }
+            _ if !event.belongs_to(self.active) => DialOutcome::Ignored,
             PointerPhase::Move => {
                 if self.active.is_none() {
                     return DialOutcome::Ignored;

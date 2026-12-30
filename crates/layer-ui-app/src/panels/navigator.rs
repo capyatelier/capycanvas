@@ -21,7 +21,7 @@ use crate::panels::{
 pub use layer_ui_kit::components::charts::NavigatorOverviewSpec;
 
 pub struct NavigatorPanel {
-    overview_drag: Option<(ctk::PointerSource, Rect)>,
+    overview_drag: Option<(ctk::PressId, Rect)>,
     pending_release_seq: Option<u64>,
     last_scale: f32,
 }
@@ -85,19 +85,19 @@ impl PanelModule for NavigatorPanel {
             PanelEvent::Pointer { event, part, hit_rect, ctx } => match event.phase {
                 PointerPhase::Down => {
                     if let Some(PanelPart::NavigatorOverview) = part {
-                        if self.overview_drag.is_some_and(|(src, _)| event.yields_to(src)) { return Update::consumed(); }
-                        (self.overview_drag, self.pending_release_seq) = (Some((event.source, hit_rect)), None);
+                        if self.overview_drag.is_some_and(|(press, _)| event.yields_to(press)) { return Update::consumed(); }
+                        (self.overview_drag, self.pending_release_seq) = (Some((event.press_or_alloc(), hit_rect)), None);
                         return Update::intent(nav_msg(ContactPhase::Down, hit_rect, event.pos)).with_capture();
                     }
                     Update::ignored()
                 }
-                PointerPhase::Move => self.overview_drag.filter(|(src, _)| *src == event.source)
+                PointerPhase::Move => self.overview_drag.filter(|(press, _)| event.belongs_to(*press))
                     .map_or_else(Update::ignored, |(_, r)| Update::intent(nav_msg(ContactPhase::Move, r, event.pos))),
-                PointerPhase::Up => self.overview_drag.take_if(|(src, _)| *src == event.source).map_or_else(Update::ignored, |(_, r)| {
+                PointerPhase::Up => self.overview_drag.take_if(|(press, _)| event.belongs_to(*press)).map_or_else(Update::ignored, |(_, r)| {
                     self.pending_release_seq = Some(ctx.alloc_action_seq());
                     Update::intent(nav_msg(ContactPhase::Up, r, event.pos)).with_release()
                 }),
-                PointerPhase::Cancel | PointerPhase::Leave => self.overview_drag.take_if(|(src, _)| *src == event.source).map_or_else(Update::ignored, |_| {
+                PointerPhase::Cancel | PointerPhase::Leave => self.overview_drag.take_if(|(press, _)| event.belongs_to(*press)).map_or_else(Update::ignored, |_| {
                     self.pending_release_seq = None;
                     Update::intent(nav_msg(ContactPhase::Cancel, Rect::ZERO, [0.0, 0.0])).with_release()
                 }),

@@ -251,7 +251,7 @@ impl PalettesPanel {
     }
 
     fn handle_pointer(&mut self, event: &PointerEvent, part: Option<&PanelPart>, hit_rect: Rect, ctx: &mut PanelEventCtx<'_>) -> Option<Update<AppIntent>> {
-        if self.drag.contact() == Some(event.source) {
+        if event.belongs_to(self.drag.press_id()) {
             let (palette, geom) = (self.drag_palette?, self.live_geom.get()?);
             let keys = ctx.snapshot.map(|s| palette_keys(&s.brush.color_library, palette)).unwrap_or_default();
             return Some(self.step_drag(GridEvent::Pointer(event), palette, &keys, geom, ctx));
@@ -262,7 +262,7 @@ impl PalettesPanel {
             let Some(live) = ctx.live_snapshot.filter(|s| s.brush.color_library.active_swatch(*palette, *id).is_some()) else { return Some(Update::consumed()) };
             let (geom, keys) = (geometry.sampled(ctx.scroll_offsets), palette_keys(&live.brush.color_library, *palette));
             self.live_geom.set(Some(geom));
-            if !event.yields_to(self.drag.contact()) && matches!(event.gesture, Some(ctk::GestureIntent::Drag(_))) && keys.len() > 1 {
+            if !event.yields_to(self.drag.press_id()) && matches!(event.gesture, Some(ctk::GestureIntent::Drag(_))) && keys.len() > 1 {
                 if self.drag_palette != Some(*palette) { (self.drag, self.drag_palette) = (ctk::GridDrag::new(), Some(*palette)); }
                 return Some(self.step_drag(GridEvent::Lift { key: *id, moving: vec![*id], grab: hit_rect, event }, *palette, &keys, geom, ctx));
             }

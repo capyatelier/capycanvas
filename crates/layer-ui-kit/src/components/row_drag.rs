@@ -1,6 +1,6 @@
 use std::hash::Hash;
 
-use ctk::{GestureIntent, GridDrag, GridEvent, GridHit, GridStep, PaintCtx, Pickup, PointerEvent, PullStep, ScrollBinding, ScrollView, Update};
+use ctk::{GestureIntent, GridDrag, GridEvent, GridHit, GridStep, PaintCtx, Pickup, PointerEvent, PressId, PullStep, ScrollBinding, ScrollView, Update};
 use ctk_scene::Rect;
 use layer_ui::{BubbleGrab, BubblePlacement, BubblePresentation, DropSurface, ToolVariant};
 
@@ -42,7 +42,8 @@ impl<T> RowStep<T> {
 
 pub struct RowDrag<K, T> {
     grab: RowGrab<K>,
-    contact: ctk::PointerSource,
+    press: PressId,
+    bubble_pull: Option<PressId>,
     origin: [f32; 2],
     point: [f32; 2],
     carried: GridDrag<K>,
@@ -54,8 +55,9 @@ pub struct RowDrag<K, T> {
 impl<K: Copy + Eq + Hash, T: Clone> RowDrag<K, T> {
     fn new(grab: RowGrab<K>, event: &PointerEvent, bubbles: &mut BubbleInteraction) -> Self {
         let reorders = grab.pickup == Pickup::Immediate || grab.pickup.lifts(event);
-        if let Some(bubble) = grab.bubble { bubbles.press_pull(bubble, event, grab.list); }
-        Self { grab, contact: event.source, origin: event.pos, point: event.pos, carried: GridDrag::new(), target: None, pulled: false, reorders }
+        let bubble_pull = grab.bubble.map(|bubble| bubbles.press_pull(bubble, event, grab.list));
+        let press = bubble_pull.unwrap_or_else(|| event.press_or_alloc());
+        Self { grab, press, bubble_pull, origin: event.pos, point: event.pos, carried: GridDrag::new(), target: None, pulled: false, reorders }
     }
 
     pub fn press(grab: RowGrab<K>, event: &PointerEvent, bubbles: &mut BubbleInteraction) -> Option<Self> {
@@ -73,12 +75,13 @@ impl<K: Copy + Eq + Hash, T: Clone> RowDrag<K, T> {
     }
 
     pub fn rows(&self) -> &[K] { &self.grab.rows }
+    pub fn press_id(&self) -> PressId { self.press }
+    pub fn bubble_press_id(&self) -> Option<PressId> { self.bubble_pull }
     pub fn target(&self) -> Option<&T> { self.target.as_ref() }
     pub fn point(&self) -> [f32; 2] { self.point }
     pub fn is_pulled(&self) -> bool { self.pulled }
     pub fn is_carried(&self) -> bool { self.carried.ghost().is_some() }
-    pub fn contact(&self) -> ctk::PointerSource { self.contact }
-    pub fn holds(&self, event: &PointerEvent) -> bool { self.contact == event.source }
+    pub fn holds(&self, event: &PointerEvent) -> bool { event.belongs_to(self.press) }
     pub fn set_list(&mut self, list: Rect) { self.grab.list = list; }
     pub fn is_inside(&self, event: &PointerEvent) -> bool { self.grab.list.contains(event.pos) }
 
@@ -120,7 +123,12 @@ impl<K: Copy + Eq + Hash, T: Clone> RowDrag<K, T> {
             _ => RowStep::Ended,
         };
         let mut update = carried.flat_map(|_| Update::consumed());
-        if step.is_over() && let Some(cancel) = bubbles.cancel_pull_intent(event.pos, event.viewport) { update.push_intent(cancel); }
+        if step.is_over()
+            && let Some(press) = self.bubble_pull.take()
+            && let Some(cancel) = bubbles.cancel_pull_intent(press, event.pos, event.viewport)
+        {
+            update.push_intent(cancel);
+        }
         (step, update)
     }
 
@@ -136,8 +144,14 @@ impl<K: Copy + Eq + Hash, T: Clone> RowDrag<K, T> {
                 RowStep::Pulled
             }
             PullStep::Pending | PullStep::Following => RowStep::Held,
-            PullStep::Clicked => RowStep::Clicked,
-            PullStep::Released | PullStep::Cancelled => RowStep::Ended,
+            PullStep::Clicked => {
+                self.bubble_pull = None;
+                RowStep::Clicked
+            }
+            PullStep::Released | PullStep::Cancelled => {
+                self.bubble_pull = None;
+                RowStep::Ended
+            }
         };
         (step, if self.is_carried() { update.with_rebuild() } else { update })
     }

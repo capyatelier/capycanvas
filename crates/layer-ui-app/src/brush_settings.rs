@@ -62,8 +62,6 @@ pub(crate) struct BrushSettingsHost {
     section_reveal: layer_ui_kit::components::list_reveal::ListReveal<()>,
     drag: Option<ctk::DirectDrag<()>>,
     curve_points: layer_ui_kit::components::curve::CurveTapState,
-    active_contact: crate::panels::ActiveContact<BrushItem>,
-    active_curve_contact: crate::panels::ActiveContact<BrushItem>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -112,6 +110,10 @@ impl BrushSettingsHost {
         let id = self.numeric.editing_id()?;
         let expected = OverlayPart::Form(part(*id, FormTarget::Readout)).node()?;
         (expected == node).then(|| self.numeric.editor()).flatten()
+    }
+    #[cfg(test)]
+    pub(crate) fn has_held_grip(&self) -> bool {
+        self.drag.as_ref().is_some_and(ctk::DirectDrag::is_held)
     }
 }
 
@@ -211,8 +213,6 @@ pub(crate) fn sync(state: &mut HostState, snap: Option<&UiSnapshot>, focused: Op
         state.brush_settings.dynamics.close();
         let _ = state.brush_settings.numeric.cancel();
         state.brush_settings.form.cancel_brush_contact();
-        state.brush_settings.active_contact.clear();
-        state.brush_settings.active_curve_contact.clear();
     }
     let next_page = current.map(|v| v.page);
     if next_page != state.brush_settings.last_page {
@@ -1281,10 +1281,10 @@ fn apply_numeric(ctx: &mut CapyEventCtx<'_>, upd: NumericControlsUpdate<BrushIte
             Some(node) => Update::consumed().with_focus(node),
             None => Update::consumed(),
         },
-        NumericControlAction::SetValue { id, value, phase, commit } => {
+        NumericControlAction::SetValue { id, value, phase, commit, press } => {
             note_response(ctx, id);
             let contact = crate::panels::pointer_to_contact(phase);
-            let Some(cid) = ctx.state_mut().brush_settings.active_contact.step(crate::panels::STREAM_BRUSH_SLIDER, &id, contact) else { return Update::consumed(); };
+            let cid = layer_ui::ContactId::new(crate::panels::STREAM_BRUSH_SLIDER, press.serial);
             match (snap.as_deref(), setting_id(id)) {
                 (Some(snap), Some(setting)) => {
                     if contact == ContactPhase::Cancel {
@@ -1324,7 +1324,7 @@ fn apply_numeric(ctx: &mut CapyEventCtx<'_>, upd: NumericControlsUpdate<BrushIte
             }
             _ => Update::consumed(),
         },
-        NumericControlAction::DoubleTapReset { id, default, fallback } => {
+        NumericControlAction::DoubleTapReset { id, default, fallback, press } => {
             note_response(ctx, id);
             ctx.state_mut().brush_settings.form.discard_slider_value(&item(id));
             let Some((snap, setting)) = snap.as_deref().zip(setting_id(id)) else { return Update::consumed().with_rebuild(); };
@@ -1335,9 +1335,9 @@ fn apply_numeric(ctx: &mut CapyEventCtx<'_>, upd: NumericControlsUpdate<BrushIte
             let source = snap.controls.find_action(ControlSurface::BrushSettings, &raw)
                 .unwrap_or(layer_ui::ControlRef { revision: 0, surface: ControlSurface::BrushSettings as u32, slot: 0 });
             let fb = match fallback {
-                Some(fb_val) => match ctx.state_mut().brush_settings.active_contact.step(crate::panels::STREAM_BRUSH_SLIDER, &id, ContactPhase::Up) {
-                    Some(cid) => Some(ControlInput::Up {
-                        id: cid,
+                Some(fb_val) => match press {
+                    Some(press) => Some(ControlInput::Up {
+                        id: layer_ui::ContactId::new(crate::panels::STREAM_BRUSH_SLIDER, press.serial),
                         action: Box::new(UiAction::ToolSettingContact {
                             id: setting.into(), phase: ContactPhase::Up, value: Some(fb_val), gesture_id: 0,
                         }),
@@ -1378,10 +1378,10 @@ fn form_update(ctx: &mut CapyEventCtx<'_>, update: Update<FormEvent<DialogItem>>
     let action = |action: Option<UiAction>| action.map_or_else(Update::consumed, |action| Update::intent(AppIntent::from(action)));
     let scoped_ui = |ui: UiAction| snap.as_deref().map(|snap| scope_brush_action(snap, ui, true));
     update.flat_map(|event| match event {
-        FormEvent::Slide(DialogItem::Brush(brush_item), phase, value) => {
+        FormEvent::Slide(DialogItem::Brush(brush_item), phase, value, press) => {
             note_response(ctx, brush_item);
             let contact = crate::panels::pointer_to_contact(phase);
-            let Some(cid) = ctx.state_mut().brush_settings.active_contact.step(crate::panels::STREAM_BRUSH_SLIDER, &brush_item, contact) else { return Update::consumed(); };
+            let cid = layer_ui::ContactId::new(crate::panels::STREAM_BRUSH_SLIDER, press.serial);
             action(snap.as_deref().zip(setting_id(brush_item)).map(|(snap, id)| brush_setting_contact(snap, id, contact, value, cid)))
         }
         FormEvent::Text(DialogItem::Brush(BrushItem::Search), TextFieldEvent::Edited(query)) => action(Some(brush(BrushSettingsAction::Search { query }))),
@@ -1442,19 +1442,22 @@ fn form_update(ctx: &mut CapyEventCtx<'_>, update: Update<FormEvent<DialogItem>>
         FormEvent::Contact { item: DialogItem::Brush(brush_item), .. } | FormEvent::Key { item: DialogItem::Brush(brush_item), .. } => {
             let Some((target, curve_view)) = curve_of(view, brush_item) else { return Update::consumed() };
             let Some(snap) = snap.as_deref() else { return Update::consumed() };
+            let contact_press = match event {
+                FormEvent::Contact { press, .. } => press,
+                _ => None,
+            };
             curve_form_actions(curve_view, &event, &mut ctx.state_mut().brush_settings.curve_points).into_iter().fold(Update::consumed(), |mut update, curve| {
                 let ui = match &curve {
                     CurveEditorAction::Contact { phase, .. } => {
                         let phase = *phase;
-                        let Some(cid) = ctx.state_mut().brush_settings.active_curve_contact.step(crate::panels::STREAM_BRUSH_CURVE, &brush_item, phase) else {
-                            return update;
-                        };
+                        let Some(press) = contact_press else { return update };
+                        let cid = layer_ui::ContactId::new(crate::panels::STREAM_BRUSH_CURVE, press.serial);
                         let action = UiAction::CurveEditor { target: target.clone(), action: curve };
                         crate::panels::wrap_contact_action(ControlSurface::BrushSettings, Some(&snap.controls), snap.phone_turn_generation, phase, cid, action)
                     }
                     CurveEditorAction::RemoveAt { epoch, first_point: Some(_), pick_radius, .. } => {
                         let (epoch, pick_radius) = (*epoch, *pick_radius);
-                        let up_cid = ctx.state_mut().brush_settings.active_curve_contact.step(crate::panels::STREAM_BRUSH_CURVE, &brush_item, ContactPhase::Up);
+                        let up_cid = contact_press.map(|press| layer_ui::ContactId::new(crate::panels::STREAM_BRUSH_CURVE, press.serial));
                         let remove = UiAction::CurveEditor { target: target.clone(), action: curve };
                         let source = snap.controls.find_action(ControlSurface::BrushSettings, &remove)
                             .unwrap_or(layer_ui::ControlRef { revision: 0, surface: ControlSurface::BrushSettings as u32, slot: 0 });
@@ -1467,12 +1470,7 @@ fn form_update(ctx: &mut CapyEventCtx<'_>, update: Update<FormEvent<DialogItem>>
                         });
                         ControlInput::double_tap(source, remove, fallback)
                     }
-                    _ => {
-                        if matches!(&curve, CurveEditorAction::RemoveAt { .. }) {
-                            let _ = ctx.state_mut().brush_settings.active_curve_contact.step(crate::panels::STREAM_BRUSH_CURVE, &brush_item, ContactPhase::Cancel);
-                        }
-                        scope_brush_action(snap, UiAction::CurveEditor { target: target.clone(), action: curve }, true)
-                    }
+                    _ => scope_brush_action(snap, UiAction::CurveEditor { target: target.clone(), action: curve }, true),
                 };
                 update.push_intent(AppIntent::from(ui));
                 update
@@ -1688,9 +1686,9 @@ fn handle_pointer(ctx: &mut CapyEventCtx<'_>, hit: Option<LocalHit>, ev: &Pointe
     blur_update
 }
 
-pub(crate) fn secondary(ctx: &mut CapyEventCtx<'_>, hit: Option<LocalHit>, rect: Rect, pos: Option<[f32; 2]>) -> Update<AppIntent> {
+pub(crate) fn secondary(ctx: &mut CapyEventCtx<'_>, hit: Option<LocalHit>, rect: Rect, pos: Option<[f32; 2]>, press: Option<ctk::PressId>) -> Update<AppIntent> {
     if view(ctx.snapshot()).is_some_and(|v| v.page == LibraryPage::Library) {
-        return crate::brush_library::secondary(ctx, hit, rect, pos);
+        return crate::brush_library::secondary(ctx, hit, rect, pos, press);
     }
     let part = hit.and_then(|h| ctx.parts().with_overlay(h, |p| match p { OverlayPart::Form(part) => Some(*part), _ => None }).flatten());
     let (Some(snap), Some(hit), Some(part)) = (ctx.snapshot(), hit, part) else { return Update::consumed() };

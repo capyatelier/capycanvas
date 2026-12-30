@@ -1,7 +1,8 @@
 use accesskit::NodeId;
 use ctk::{
     ContactGesture, DirectDrag, DirectGlides, GestureIntent, GestureOffers, GlideSpec, Interaction,
-    PointerEvent, PointerPhase, PointerSource, PullDragStep, PullOut, PullStep, Update,
+    PointerEvent, PointerPhase, PointerSource, PressId, PressMap, PullDragStep, PullOut, PullStep,
+    Update,
 };
 use ctk::style::RetainedTweens;
 use ctk_scene::Rect;
@@ -31,15 +32,28 @@ enum Contact {
     Adjust(BubbleHit, BubbleAdjustment, Option<[f32; 2]>),
     Button(BubblePart),
     Pair { spread: f32, pinch: Option<(f32, f32)> },
-    Pull { grab: BubbleGrab, pull: PullOut },
 }
 impl Contact {
-    fn moves_bubble(self) -> bool { matches!(self, Self::Drag | Self::Rim | Self::Pair { .. }) || matches!(self, Self::Pull { pull, .. } if pull.is_pulled()) }
+    fn moves_bubble(self) -> bool { matches!(self, Self::Drag | Self::Rim | Self::Pair { .. }) }
     fn pinch(self) -> Option<(f32, f32)> { if let Self::Pair { pinch, .. } = self { pinch } else { None } }
 }
 
 #[derive(Clone, Copy, Debug)]
 struct BubblePress { id: Option<u32>, center: [f32; 2], scale: f32, contact: Contact }
+
+#[derive(Clone, Debug)]
+struct BubblePull {
+    grab: BubbleGrab,
+    pull: PullOut,
+    drag: DirectDrag<Option<u32>>,
+    known: Vec<(u32, [f32; 2])>,
+}
+
+#[derive(Clone, Debug, Default)]
+struct GlideMeta {
+    homing: bool,
+    pull_known: Vec<(u32, [f32; 2])>,
+}
 
 pub fn bubble_glide_spec(presented: Option<&BubblePresentation>, area: Option<Bounds>) -> GlideSpec {
     GlideSpec {
@@ -64,9 +78,10 @@ pub struct BubbleDropHooks<'a, D, N> {
 
 #[derive(Clone, Debug, Default)]
 pub struct BubbleInteraction {
-    contact: Option<DirectDrag<BubblePress>>,
-    glides: DirectGlides<Option<u32>, bool>,
-    pull_known: Vec<(u32, [f32; 2])>,
+    contacts: PressMap<DirectDrag<BubblePress>>,
+    pulls: PressMap<BubblePull>,
+    pair: Option<DirectDrag<BubblePress>>,
+    glides: DirectGlides<Option<u32>, GlideMeta>,
     lift: RetainedTweens<u32, f32>,
     fade: RetainedTweens<u32, f32>,
     motion: BubbleMotions,
@@ -86,9 +101,14 @@ impl BubbleInteraction {
     pub fn gesture_offers(down: BubbleDown<'_>, source: PointerSource, pos: [f32; 2]) -> ctk::LeafOffers {
         use GestureOffers as G;
         let hit = down.part.hit();
-        let chords = if down.presented.view.kind == BubbleKind::Color { G::TRANSFORM | G::MULTI_TAP } else { G::TRANSFORM };
+        let chords = if down.presented.view.kind == BubbleKind::Color {
+            G::TRANSFORM | G::MULTI_TAP
+        } else {
+            G::TRANSFORM
+        };
         let gestures = match source {
             PointerSource::Mouse { .. } => None,
+            _ if matches!(hit, BubbleHit::Bead | BubbleHit::Item(_) | BubbleHit::Pill) => Some(crate::drag_roles::direct_press() | chords),
             _ if hit.adjusts() => Some(G::direct_surface() | chords),
             _ => Some(crate::drag_roles::sheet_grip() | G::HOLD_DRAG | chords),
         };
@@ -98,93 +118,129 @@ impl BubbleInteraction {
         ctk::LeafOffers { gestures, tap, drag_keeps: None }
     }
 
-    pub fn has_active_interaction(&self) -> bool { self.contact.as_ref().is_some_and(DirectDrag::is_held) }
-    pub fn set_work_area(&mut self, area: Option<Bounds>) { self.work_area = area; }
-    pub fn is_pulling(&self) -> bool { self.contact.as_ref().is_some_and(|d| matches!(d.payload.contact, Contact::Pull { pull, .. } if pull.is_pulled())) }
-    pub fn is_dragging_bubble(&self) -> bool { self.contact.as_ref().is_some_and(|d| d.is_held() && d.payload.contact.moves_bubble()) }
-    pub fn pulled_grab(&self) -> Option<BubbleGrab> {
-        let drag = self.contact.as_ref().filter(|d| d.is_held() && d.payload.id.is_none())?;
-        match drag.payload.contact {
-            Contact::Pull { grab, pull } if pull.is_pulled() => Some(grab),
-            _ => None,
-        }
+    fn all_drags(&self) -> impl Iterator<Item = &DirectDrag<BubblePress>> {
+        self.contacts.values().chain(self.pair.iter())
     }
 
-    pub fn press_pull(&mut self, grab: BubbleGrab, event: &PointerEvent, source: Rect) {
-        (self.now_ns, self.pull_known) = (event.now_ns, Vec::new());
-        let press = BubblePress { id: None, center: event.pos, scale: 1.0, contact: Contact::Pull { grab, pull: PullOut::press(event, source) } };
-        self.contact = Some(DirectDrag::press(press, event.pos, event.pos, Some(event.source), event.device_ns, event.now_ns));
+    pub fn has_active_interaction(&self) -> bool {
+        self.all_drags().any(DirectDrag::is_held) || self.pulls.values().any(|p| p.drag.is_held())
     }
-    pub fn cancel_pull(&mut self) {
-        if self.contact.as_ref().is_some_and(|d| matches!(d.payload.contact, Contact::Pull { .. })) { (self.contact, self.pull_known) = (None, Vec::new()); }
+    pub fn set_work_area(&mut self, area: Option<Bounds>) { self.work_area = area; }
+    pub fn is_pulling(&self) -> bool {
+        self.pulls.values().any(|p| p.drag.is_held() && p.pull.is_pulled())
     }
-    pub fn cancel_pull_intent<I: BubbleBinding>(&mut self, position: [f32; 2], viewport: [f32; 2]) -> Option<I> {
-        let Some(Contact::Pull { grab, pull }) = self.contact.as_ref().map(|d| d.payload.contact) else { return None };
-        self.cancel_pull();
-        pull.is_pulled().then(|| I::drag(grab, ContactPhase::Cancel, position, viewport, None, DropSurface::Canvas))
+    pub fn is_dragging_bubble(&self) -> bool {
+        self.all_drags().any(|d| d.is_held() && d.payload.contact.moves_bubble()) || self.is_pulling()
+    }
+    pub fn has_pull(&self, event: &PointerEvent, pred: impl FnOnce(BubbleGrab) -> bool) -> bool {
+        self.pulls.resolve(event)
+            .and_then(|press| self.pulls.get(press))
+            .is_some_and(|entry| pred(entry.grab))
+    }
+    pub fn pulled_grab(&self) -> Option<BubbleGrab> {
+        self.pulls.values().find_map(|p| (p.drag.is_held() && p.drag.payload.is_none() && p.pull.is_pulled()).then_some(p.grab))
+    }
+
+    pub fn press_pull(&mut self, grab: BubbleGrab, event: &PointerEvent, source: Rect) -> PressId {
+        self.now_ns = event.now_ns;
+        let press = event.press_or_alloc();
+        self.pulls.retain_live(event);
+        let drag = DirectDrag::press(None, event.pos, event.pos, Some(event.source), event.device_ns, event.now_ns);
+        self.pulls.insert(press, BubblePull { grab, pull: PullOut::press(event, source), drag, known: Vec::new() });
+        press
+    }
+    pub fn cancel_pull(&mut self, press: PressId) {
+        let _ = self.pulls.take(press);
+    }
+    pub fn cancel_pull_intent<I: BubbleBinding>(&mut self, press: PressId, position: [f32; 2], viewport: [f32; 2]) -> Option<I> {
+        let entry = self.pulls.take(press)?;
+        entry.pull.is_pulled().then(|| I::drag(entry.grab, ContactPhase::Cancel, position, viewport, None, DropSurface::Canvas))
     }
     pub fn track_pull<I: BubbleBinding>(
         &mut self, event: &PointerEvent, live: &[BubblePresentation], placements: &[BubblePlacement],
         drop_at: impl Fn([f32; 2], Option<u32>) -> DropSurface, next_action_seq: impl FnOnce() -> u64,
     ) -> (PullStep, Update<I>) {
         self.now_ns = event.now_ns;
-        let Some(mut drag) = self.contact.take().filter(|d| matches!(d.payload.contact, Contact::Pull { .. })) else { return (PullStep::Cancelled, Update::consumed()) };
-        let Contact::Pull { grab, mut pull } = drag.payload.contact else { unreachable!() };
-        let id = drag.payload.id;
+        let Some(press) = self.pulls.resolve(event) else { return (PullStep::Cancelled, Update::consumed()) };
+        let Some(mut entry) = self.pulls.take(press) else { return (PullStep::Cancelled, Update::consumed()) };
+        let can_pull = !self.is_dragging_bubble();
+        let id = entry.drag.payload;
+        let grab = entry.grab;
         let spec = bubble_glide_spec(id.and_then(|id| live.iter().find(|b| b.view.id == id)), self.work_area);
         let homing = self.is_homing(id, event.pos, placements);
-        let step = drag.track_pull(&mut pull, event, &spec, self.reduced || homing, next_action_seq);
-        drag.payload.contact = Contact::Pull { grab, pull };
+        let step = entry.drag.track_pull(&mut entry.pull, event, &spec, self.reduced || homing, can_pull, next_action_seq);
         let action = |phase, velocity| {
             let under = if phase == ContactPhase::Cancel { DropSurface::Canvas } else { drop_at(event.pos, id) };
             I::drag(grab, phase, event.pos, event.viewport, velocity, under)
         };
         match step {
-            PullDragStep::Pending => { self.contact = Some(drag); (PullStep::Pending, Update::consumed()) }
+            PullDragStep::Pending => { self.pulls.insert(press, entry); (PullStep::Pending, Update::consumed()) }
             PullDragStep::Pulled => {
-                (self.pull_known, self.contact) = (placements.iter().map(|p| (p.id, p.center)).collect(), Some(drag));
+                entry.known = placements.iter().map(|p| (p.id, p.center)).collect();
+                self.pulls.insert(press, entry);
                 (PullStep::Pulled, Update::intent(action(ContactPhase::Down, None)).with_intent(action(ContactPhase::Move, None)).with_capture().with_rebuild())
             }
-            PullDragStep::Following => { self.contact = Some(drag); (PullStep::Following, Update::intent(action(ContactPhase::Move, None)).with_rebuild()) }
-            PullDragStep::Released(h) => { self.push_glide(drag, homing); (PullStep::Released, Update::intent(action(ContactPhase::Up, Some(h.velocity))).with_release().with_rebuild()) }
-            PullDragStep::Cancelled { pulled } => { self.pull_known.clear(); (PullStep::Cancelled, if pulled { Update::intent(action(ContactPhase::Cancel, None)).with_rebuild() } else { Update::consumed() }.with_release()) }
-            PullDragStep::Clicked => { self.pull_known.clear(); (PullStep::Clicked, Update::consumed().with_release()) }
+            PullDragStep::Following => { self.pulls.insert(press, entry); (PullStep::Following, Update::intent(action(ContactPhase::Move, None)).with_rebuild()) }
+            PullDragStep::Released(h) => {
+                self.push_glide(entry.drag, GlideMeta { homing, pull_known: entry.known });
+                (PullStep::Released, Update::intent(action(ContactPhase::Up, Some(h.velocity))).with_release().with_rebuild())
+            }
+            PullDragStep::Cancelled { pulled } => (PullStep::Cancelled, if pulled { Update::intent(action(ContactPhase::Cancel, None)).with_rebuild() } else { Update::consumed() }.with_release()),
+            PullDragStep::Clicked => (PullStep::Clicked, Update::consumed().with_release()),
         }
     }
     fn is_homing(&self, id: Option<u32>, pos: [f32; 2], placements: &[BubblePlacement]) -> bool {
         id.is_some_and(|id| placements.iter().any(|p| p.id == id && p.homing)) || self.work_area.is_some_and(|area| !area.contains(pos[0], pos[1]))
     }
-    fn push_glide(&mut self, drag: DirectDrag<BubblePress>, homing: bool) {
-        if let Some(id) = drag.payload.id { self.glides.retain(|key| *key != Some(id)); }
-        self.glides.push(drag.map_payload(|p| p.id), homing);
+    fn push_glide(&mut self, drag: DirectDrag<Option<u32>>, meta: GlideMeta) {
+        if let Some(id) = drag.payload { self.glides.retain(|key| *key != Some(id)); }
+        self.glides.push(drag, meta);
     }
-    fn release_contact(&mut self, point: [f32; 2], spec: &GlideSpec, device_ns: u64, now_ns: u64, placements: &[BubblePlacement], ack_floor: u64) -> [f32; 2] {
-        let mut finished = self.contact.take().unwrap();
+    fn finish_drag(&mut self, mut finished: DirectDrag<BubblePress>, point: [f32; 2], spec: &GlideSpec, (device_ns, now_ns): (u64, u64), placements: &[BubblePlacement], ack_floor: u64) -> [f32; 2] {
         let homing = self.is_homing(finished.payload.id, point, placements);
         let handoff = finished.release_at(Some(point), spec, device_ns, now_ns, self.reduced || homing, ack_floor);
-        self.push_glide(finished, homing);
+        self.push_glide(finished.map_payload(|p| p.id), GlideMeta { homing, pull_known: Vec::new() });
         handoff.velocity
     }
-    fn resolve_pull_id(&self, placements: &[BubblePlacement], settled: bool) -> Option<u32> {
+    fn resolve_pull_id(known: &[(u32, [f32; 2])], placements: &[BubblePlacement], settled: bool) -> Option<u32> {
         placements.iter().find(|p| p.lifted).map(|p| p.id).or_else(|| settled.then(||
-            placements.iter().find(|p| !self.pull_known.iter().any(|(id, _)| *id == p.id))
-                .or_else(|| placements.iter().find(|p| self.pull_known.iter().any(|(id, c)| *id == p.id && *c != p.center))).map(|p| p.id)
+            placements.iter().find(|p| !known.iter().any(|(id, _)| *id == p.id))
+                .or_else(|| placements.iter().find(|p| known.iter().any(|(id, c)| *id == p.id && *c != p.center))).map(|p| p.id)
         ).flatten())
     }
     fn bind_pull_ids(&mut self, placements: &[BubblePlacement]) {
-        if self.contact.as_ref().is_some_and(|d| d.payload.id.is_none() && d.payload.contact.moves_bubble())
-            && let Some(id) = self.resolve_pull_id(placements, false) {
-            if let Some(drag) = self.contact.as_mut() { drag.payload.id = Some(id); }
-            self.glides.retain(|key| *key != Some(id)); self.pull_known.clear();
+        let mut bound = None;
+        for entry in self.pulls.values_mut() {
+            if entry.drag.payload.is_none() && entry.pull.is_pulled() {
+                if let Some(id) = Self::resolve_pull_id(&entry.known, placements, false) {
+                    entry.drag.payload = Some(id);
+                    entry.known.clear();
+                    bound = Some(id);
+                }
+                break;
+            }
         }
-        if self.glides.any(Option::is_none) && let Some(id) = self.resolve_pull_id(placements, true) {
-            self.glides.map_keys(|key| if key.is_none() { *key = Some(id); }); self.pull_known.clear();
+        if let Some(id) = bound {
+            self.glides.retain(|key| *key != Some(id));
         }
+        self.glides.for_each_mut(|key, meta| {
+            if key.is_none() && let Some(id) = Self::resolve_pull_id(&meta.pull_known, placements, true) {
+                *key = Some(id);
+                meta.pull_known.clear();
+            }
+        });
     }
     pub fn reconcile(&mut self, acked: u64) -> bool {
         let acked = self.acked.max(acked);
         self.acked = acked;
-        DirectDrag::reconcile_slot(&mut self.contact, self.now_ns, acked) | self.glides.reconcile(acked)
+        let contacts_before = self.contacts.len();
+        self.contacts.retain(|_, drag| !drag.can_retire(self.now_ns, acked));
+        let pulls_before = self.pulls.len();
+        self.pulls.retain(|_, entry| !entry.drag.can_retire(self.now_ns, acked));
+        let retired = self.contacts.len() != contacts_before || self.pulls.len() != pulls_before;
+        retired
+            | DirectDrag::reconcile_slot(&mut self.pair, self.now_ns, acked)
+            | self.glides.reconcile(acked)
             | self.released_pinch.take_if(|&mut (_, _, floor)| acked >= floor).is_some()
     }
     fn preview_diameter(&self, id: u32, press: Option<Contact>) -> Option<f32> {
@@ -192,11 +248,18 @@ impl BubbleInteraction {
             .or_else(|| self.released_pinch.filter(|&(held, _, floor)| held == id && self.acked < floor).map(|(_, diameter, _)| diameter))
     }
     fn active_press(&self, placement: BubblePlacement) -> Option<&DirectDrag<BubblePress>> {
-        self.contact.as_ref().filter(|d| d.payload.id == Some(placement.id) || (d.payload.id.is_none() && d.payload.contact.moves_bubble() && placement.lifted))
+        self.all_drags().find(|d| d.payload.id == Some(placement.id))
     }
     fn project(&self, mut placement: BubblePlacement) -> BubblePlacement {
-        if let Some(drag) = self.active_press(placement) && drag.payload.contact.moves_bubble() { (placement.center, placement.lifted) = (drag.position(self.now_ns), drag.is_held()); }
-        else if let Some((drag, &homing)) = self.glides.find(|key| *key == Some(placement.id)) { (placement.center, placement.lifted, placement.homing) = (drag.position(self.now_ns), false, homing); }
+        if let Some(drag) = self.active_press(placement) && drag.payload.contact.moves_bubble() {
+            (placement.center, placement.lifted) = (drag.position(self.now_ns), drag.is_held());
+        } else if let Some(entry) = self.pulls.values().find(|p| {
+            p.pull.is_pulled() && (p.drag.payload == Some(placement.id) || (p.drag.payload.is_none() && placement.lifted))
+        }) {
+            (placement.center, placement.lifted) = (entry.drag.position(self.now_ns), entry.drag.is_held());
+        } else if let Some((drag, meta)) = self.glides.find(|key| *key == Some(placement.id)) {
+            (placement.center, placement.lifted, placement.homing) = (drag.position(self.now_ns), false, meta.homing);
+        }
         placement
     }
     pub fn placement_for(&self, id: u32, placements: &[BubblePlacement]) -> BubblePlacement { self.project(raw_placement(id, placements)) }
@@ -207,7 +270,9 @@ impl BubbleInteraction {
         self.glides.step(now_ns, acked, reduced, |key| {
             (*key).and_then(|id| placements.iter().find(|p| p.id == id).map(|p| (p.center, p.displaced)))
         });
-        let turning = self.contact.as_ref().filter(|d| matches!(d.payload.contact, Contact::Adjust(_, BubbleAdjustment::Beads, _))).and_then(|d| d.payload.id);
+        let turning = self.contacts.values()
+            .find(|d| matches!(d.payload.contact, Contact::Adjust(_, BubbleAdjustment::Beads, _)))
+            .and_then(|d| d.payload.id);
         self.motion.step(bubbles, turning, now_ns, reduced);
         let live = |id: &u32| placements.iter().any(|p| p.id == *id);
         self.lift.retain(live); self.fade.retain(live);
@@ -275,16 +340,16 @@ impl BubbleInteraction {
         self.now_ns = gesture.now_ns;
         let spec = bubble_glide_spec(Some(down.presented), self.work_area);
         let mut update = Update::consumed();
-        if gesture.first && let Some(pair) = gesture.pair {
+        if gesture.first && let Some(pair) = gesture.pair && !self.is_dragging_bubble() {
             let (center, scale) = super::bubble_pose(down.face, down.presented);
             let size = down.presented.view.diameter.max(1.);
             let (pinch, origin) = ((down.presented.view.kind == BubbleKind::Color).then_some((size, size)), pair_center(pair.origins));
             self.glides.retain(|key| *key != Some(id));
             let press = BubblePress { id: Some(id), center, scale, contact: Contact::Pair { spread: pair_spread(pair.origins), pinch } };
-            self.contact = Some(DirectDrag::start(press, origin, center, None, gesture.device_ns, gesture.now_ns));
+            self.pair = Some(DirectDrag::start(press, origin, center, None, gesture.device_ns, gesture.now_ns));
             update = Update::intent(I::drag(BubbleGrab::Bubble { id }, C::Down, origin, viewport, None, drop_at(origin, Some(id)))).with_rebuild();
         }
-        let Some(drag) = self.contact.as_mut().filter(|d| d.payload.id == Some(id) && d.is_held() && d.payload.contact.moves_bubble()) else { return update };
+        let Some(drag) = self.pair.as_mut().filter(|d| d.payload.id == Some(id) && d.is_held() && d.payload.contact.moves_bubble()) else { return update };
         let point = if let Some(pair) = gesture.pair {
             if let Contact::Pair { spread, pinch: Some((start, target)) } = &mut drag.payload.contact {
                 *target = pinched_size(*start, pair_spread(pair.current) / *spread);
@@ -303,11 +368,12 @@ impl BubbleInteraction {
                 });
                 let floor = next_action_seq() + 1 + u64::from(resize.is_some());
                 if let Some((diameter, _)) = resize { self.released_pinch = Some((id, diameter, floor)); }
-                let velocity = self.release_contact(point, &spec, gesture.device_ns, gesture.now_ns, placements, floor);
+                let finished = self.pair.take().unwrap();
+                let velocity = self.finish_drag(finished, point, &spec, (gesture.device_ns, gesture.now_ns), placements, floor);
                 let update = update.with_intent(I::drag(BubbleGrab::Bubble { id }, C::Up, point, viewport, Some(velocity), drop_at(point, Some(id)))).with_rebuild();
                 if let Some((_, scale)) = resize { update.with_intent(I::resize(id, scale)) } else { update }
             }
-            _ => { self.contact = None; update.with_intent(I::drag(BubbleGrab::Bubble { id }, C::Cancel, point, viewport, None, DropSurface::Canvas)).with_rebuild() }
+            _ => { self.pair = None; update.with_intent(I::drag(BubbleGrab::Bubble { id }, C::Cancel, point, viewport, None, DropSurface::Canvas)).with_rebuild() }
         }
     }
 
@@ -328,10 +394,14 @@ impl BubbleInteraction {
         self.now_ns = event.now_ns;
         let pos = event.pos;
         if event.phase == PointerPhase::Down {
+            if self.contacts.held_by_other(event) || self.pair.as_ref().is_some_and(DirectDrag::is_held) {
+                return Update::consumed();
+            }
             let Some(BubbleDown { part, face, presented }) = down else { return Update::ignored(); };
             if matches!(part, BubblePart::SurfaceBody { .. }) {
                 return Update::consumed();
             }
+            self.contacts.clear();
             let (id, hit) = (part.id(), part.hit());
             self.glides.retain(|key| *key != Some(id));
             let (center, scale) = super::bubble_pose(face, presented);
@@ -354,37 +424,43 @@ impl BubbleInteraction {
                 let reset_at = I::reset(id, hit, local).map(|_| local);
                 (Contact::Adjust(hit, adjust, reset_at), Update::intent(I::adjust(id, adjust, C::Down, local)))
             };
-            self.contact = Some(DirectDrag::press(BubblePress { id: Some(id), center, scale, contact }, pos, center, Some(event.source), event.device_ns, event.now_ns));
+            self.contacts.insert(event.press_or_alloc(), DirectDrag::press(BubblePress { id: Some(id), center, scale, contact }, pos, center, Some(event.source), event.device_ns, event.now_ns));
             return update.with_capture();
         }
-        let Some(drag) = self.contact.as_mut().filter(|d| d.is_held()) else { return Update::ignored(); };
+        let Some(press_id) = self.contacts.resolve(event) else { return Update::ignored(); };
+        let moving = self.is_dragging_bubble();
+        let Some(drag) = self.contacts.get_mut(press_id).filter(|d| d.is_held()) else { return Update::ignored(); };
         let Some(id) = drag.payload.id else { return Update::ignored(); };
         let phase = match event.phase { PointerPhase::Move => C::Move, PointerPhase::Up => C::Up, _ => C::Cancel };
         let (press, origin, presented) = (drag.payload, drag.origin(), live.iter().find(|b| b.view.id == id));
         let spec = bubble_glide_spec(presented, self.work_area);
+        let past_slop = event.moved_past(origin);
+        let tap_ok = phase == C::Up && !past_slop && event.activation().is_some();
         let update = match press.contact {
-            Contact::Face(hit) => {
-                let within_slop = !event.moved_past(origin);
-                match phase {
-                    C::Move if within_slop => return Update::consumed(),
-                    C::Move => {
-                        drag.payload.contact = Contact::Drag;
-                        drag.move_to(pos, &spec, event.device_ns, event.now_ns);
-                        *feedback = BubbleFeedback::Grabbing;
-                        let grab = BubbleGrab::Bubble { id };
-                        return Update::intent(I::drag(grab, C::Down, origin, event.viewport, None, drop_at(origin, Some(id))))
-                            .with_intent(I::drag(grab, C::Move, pos, event.viewport, None, drop_at(pos, Some(id))))
-                            .with_rebuild();
-                    }
-                    _ => {
-                        let position = local(pos, press.center, press.scale);
-                        if phase == C::Up && within_slop && presented.is_some_and(|b| b.view.accepts_face_tap(hit, position)) { Update::intent(I::tap(id, position)) } else { Update::consumed() }
+            Contact::Face(hit) => match phase {
+                C::Move if !past_slop => return Update::consumed(),
+                C::Move if moving => return Update::consumed().veto_tap(),
+                C::Move => {
+                    drag.payload.contact = Contact::Drag;
+                    drag.move_to(pos, &spec, event.device_ns, event.now_ns);
+                    *feedback = BubbleFeedback::Grabbing;
+                    let grab = BubbleGrab::Bubble { id };
+                    return Update::intent(I::drag(grab, C::Down, origin, event.viewport, None, drop_at(origin, Some(id))))
+                        .with_intent(I::drag(grab, C::Move, pos, event.viewport, None, drop_at(pos, Some(id))))
+                        .with_rebuild();
+                }
+                _ => {
+                    let position = local(pos, press.center, press.scale);
+                    if tap_ok && presented.is_some_and(|b| b.view.accepts_face_tap(hit, position)) {
+                        Update::intent(I::tap(id, position))
+                    } else {
+                        Update::consumed()
                     }
                 }
-            }
+            },
             Contact::Adjust(hit, adjust, reset_at) => {
                 let position = local(pos, press.center, press.scale);
-                if phase == C::Move && presented.is_some_and(|b| b.view.lifts_out(hit, position)) {
+                if phase == C::Move && !moving && presented.is_some_and(|b| b.view.lifts_out(hit, position)) {
                     let (radius, away) = (presented.map_or(0.0, |b| b.view.diameter * 0.5), [pos[0] - press.center[0], pos[1] - press.center[1]]);
                     let len = away[0].hypot(away[1]).max(1e-3);
                     drag.payload.contact = Contact::Rim;
@@ -408,7 +484,8 @@ impl BubbleInteraction {
                 match phase {
                     C::Move => { drag.move_to(pos, &spec, event.device_ns, event.now_ns); return Update::intent(I::drag(grab, C::Move, pos, event.viewport, None, drop_at(pos, Some(id)))).with_rebuild(); }
                     C::Up => {
-                        let velocity = self.release_contact(pos, &spec, event.device_ns, event.now_ns, placements, next_action_seq());
+                        let finished = self.contacts.take(press_id).unwrap();
+                        let velocity = self.finish_drag(finished, pos, &spec, (event.device_ns, event.now_ns), placements, next_action_seq());
                         return Update::intent(I::drag(grab, C::Up, pos, event.viewport, Some(velocity), drop_at(pos, Some(id)))).with_release().with_rebuild();
                     }
                     _ => Update::intent(I::drag(grab, phase, pos, event.viewport, None, DropSurface::Canvas)).with_rebuild(),
@@ -416,14 +493,14 @@ impl BubbleInteraction {
             }
             Contact::Button(part) => match (phase, part) {
                 (C::Move, _) => return Update::consumed(),
-                (C::Up, BubblePart::PaletteStep { id, step }) if !event.moved_past(origin) => Update::intent(I::palette(id, step)),
-                (C::Up, BubblePart::PaletteMenu { id }) if !event.moved_past(origin) => { *feedback = BubbleFeedback::Palettes(id); Update::consumed() }
+                (C::Up, BubblePart::PaletteStep { id, step }) if tap_ok => Update::intent(I::palette(id, step)),
+                (C::Up, BubblePart::PaletteMenu { id }) if tap_ok => { *feedback = BubbleFeedback::Palettes(id); Update::consumed() }
                 _ => Update::consumed(),
             },
-            Contact::Pair { .. } | Contact::Pull { .. } => return Update::consumed(),
+            Contact::Pair { .. } => return Update::consumed(),
         };
         if phase == C::Move { return update; }
-        self.contact = None;
+        let _ = self.contacts.take(press_id);
         update.with_release()
     }
 }

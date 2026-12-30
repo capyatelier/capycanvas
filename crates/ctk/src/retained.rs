@@ -8,7 +8,7 @@ use ctk_scene::{
 };
 
 use crate::a11y::{FocusPriority, TreeBuilder};
-use crate::dispatch::ContactLane;
+use crate::dispatch::{ContactLane, PressId, PressMap};
 use crate::focus::{FocusEntry, FocusManager, ModalFocus};
 use crate::hit::{HitEntry, HitRegistry, HitTargeting, OwnedHits};
 use crate::interaction::InteractionSnapshot;
@@ -23,11 +23,11 @@ use crate::tree::PodDamageTracker;
 pub struct InputLayouts<L> {
     submitted: VecDeque<(u64, Arc<L>)>,
     presented: u64,
-    captures: [Option<(u64, Arc<L>)>; ContactLane::COUNT],
+    captures: PressMap<(u64, Arc<L>)>,
 }
 
 impl<L> Default for InputLayouts<L> {
-    fn default() -> Self { Self { submitted: VecDeque::new(), presented: 0, captures: [None, None, None] } }
+    fn default() -> Self { Self { submitted: VecDeque::new(), presented: 0, captures: PressMap::new() } }
 }
 
 impl<L> InputLayouts<L> {
@@ -41,7 +41,7 @@ impl<L> InputLayouts<L> {
         self.submitted
             .iter()
             .rev()
-            .chain(self.captures.iter().flatten())
+            .chain(self.captures.values())
             .find(|(id, _)| *id == seq)
             .map(|(_, layout)| layout)
     }
@@ -60,23 +60,27 @@ impl<L> InputLayouts<L> {
 
     pub fn presented_seq(&self) -> u64 { self.presented }
     pub fn retained(&self) -> impl Iterator<Item = &Arc<L>> {
-        self.submitted.iter().map(|(_, layout)| layout).chain(self.captures.iter().flatten().map(|(_, layout)| layout))
+        self.submitted.iter().map(|(_, layout)| layout).chain(self.captures.values().map(|(_, layout)| layout))
     }
     pub fn presented(&self) -> Option<&Arc<L>> { if self.presented == 0 { None } else { self.at(self.presented) } }
     pub fn captured(&self) -> Option<&Arc<L>> {
         ContactLane::PRIORITY
             .into_iter()
-            .find_map(|lane| self.captures[lane.index()].as_ref().map(|(_, layout)| layout))
+            .find_map(|lane| self.captures.find_lane(lane).map(|(_, (_, layout))| layout))
     }
-    pub fn captured_for(&self, lane: ContactLane) -> Option<&Arc<L>> {
-        self.captures[lane.index()].as_ref().map(|(_, layout)| layout)
+    pub fn captured_for(&self, press: PressId) -> Option<&Arc<L>> {
+        self.captures.get(press).map(|(_, layout)| layout)
     }
-    pub fn capture(&mut self, seq: u64, layout: Arc<L>) { self.capture_for(ContactLane::Mouse, seq, layout); }
-    pub fn capture_for(&mut self, lane: ContactLane, seq: u64, layout: Arc<L>) {
-        self.captures[lane.index()] = Some((seq, layout));
+    pub fn capture_for(&mut self, press: PressId, seq: u64, layout: Arc<L>) {
+        self.captures.insert(press, (seq, layout));
     }
-    pub fn release(&mut self) { self.captures = [None, None, None]; }
-    pub fn release_lane(&mut self, lane: ContactLane) { self.captures[lane.index()] = None; }
+    pub fn release(&mut self) { self.captures.clear(); }
+    pub fn release_lane(&mut self, lane: ContactLane) {
+        self.captures.retain(|press, _| press.lane() != lane);
+    }
+    pub fn retain_captures(&mut self, mut keep: impl FnMut(PressId) -> bool) {
+        self.captures.retain(|press, _| keep(press));
+    }
     pub fn submitted_count(&self) -> usize { self.submitted.len() }
 }
 
@@ -442,7 +446,7 @@ pub struct SubtreeBuilder<T, O> {
     pub(crate) popups: Vec<(ctk_scene::SurfaceEntry, Option<crate::hit::SurfaceSlot>)>,
     pub(crate) popup_triggers: Vec<crate::PopupTrigger>,
     pub(crate) pen_surfaces: Vec<Rect>,
-    pub interaction: InteractionSnapshot<O, T>,
+    pub interaction: Arc<InteractionSnapshot<O, T>>,
     pub transforms: Vec<SubtreeTransform>,
     pub(crate) declared_scales: Vec<DeclaredScale>,
     pub(crate) declared_translations: Vec<(Option<ClipId>, DeclaredTranslation)>,
@@ -470,6 +474,13 @@ impl<T, O> SubtreeBuilder<T, O> {
     pub(crate) fn new(
         viewport: [f32; 2], scale: f32, declares_a11y: bool,
         interaction: InteractionSnapshot<O, T>, curve: ctk_scene::CornerCurve,
+    ) -> Self {
+        Self::with_shared_interaction(viewport, scale, declares_a11y, Arc::new(interaction), curve)
+    }
+
+    pub(crate) fn with_shared_interaction(
+        viewport: [f32; 2], scale: f32, declares_a11y: bool,
+        interaction: Arc<InteractionSnapshot<O, T>>, curve: ctk_scene::CornerCurve,
     ) -> Self {
         Self {
             list: DisplayList::new(Size::new(viewport[0], viewport[1]), scale),

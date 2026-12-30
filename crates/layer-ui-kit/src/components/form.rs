@@ -8,7 +8,7 @@ use ctk::a11y::{labeled_node, set_click_enabled, toggled};
 use ctk::paint::{MountedControl, MountedFocus, MountedHitShape};
 use ctk::text_edit::{ImeEvent, KEYSYM_DOWN, KEYSYM_UP, KeyModifiers, KeyPress};
 use ctk::{Border, BoxShadow, Button, Checkbox, DialogKey, Grid, Interaction, Pickup, ScrollAreaKey, ScrollView, ListMotion, ListRows, LocalHit, MenuButton, MenuButtonCatalog, MouseButton, PaintCtx,
-    PointerEvent, PointerPhase, PointerSource, ReorderDrag, ReorderStep, SegmentedControl, SegmentedItem, SegmentedOptions, SliderGroup, SliderHit, TextField, TextFieldEvent, TextFieldKind,
+    PointerEvent, PointerPhase, PointerSource, PressId, PressMap, ReorderDrag, ReorderStep, SegmentedControl, SegmentedItem, SegmentedOptions, SliderGroup, SliderHit, TextField, TextFieldEvent, TextFieldKind,
     TextFieldView, ToggleSwitch, TypeStyle, Update, dialog_key, hash_key};
 use ctk_scene::{Color, CursorIcon, FillStyle, GradientStops, Radii, Rect, TextAlign, TextMeasureRequest, TextStyle, TextTruncate, TextWrap, TransformId};
 
@@ -300,11 +300,12 @@ impl OrderedListDrag {
         slot.clamp(0.0, g.count as f32) as usize
     }
 
+    pub fn press_id(&self) -> ctk::PressId { self.reorder.press_id() }
     pub fn contact(&self) -> PointerSource { self.reorder.contact() }
-    pub fn is_owned_by(&self, source: PointerSource) -> bool { self.contact() == source }
+    pub fn is_owned_by(&self, event: &PointerEvent) -> bool { event.belongs_to(self.press_id()) }
 
     pub fn track<J>(&mut self, event: &PointerEvent, scroll: &mut ScrollView) -> (Update<J>, Option<OrderedListStep>) {
-        if !self.is_owned_by(event.source) {
+        if !self.is_owned_by(event) {
             return (Update::ignored(), None);
         }
         let tracked = self.reorder.track(event, || 0);
@@ -3572,12 +3573,12 @@ pub enum FormValue<'a> {
 pub enum FormEvent<I> {
     Text(I, TextFieldEvent),
     Number(I, f64),
-    Slide(I, PointerPhase, f32),
+    Slide(I, PointerPhase, f32, PressId),
     Escape(Option<(I, String)>),
     Press(NodeId),
     Reorder { item: I, from: usize, to: usize },
     ReorderCards { item: I, order: Vec<u64> },
-    Contact { item: I, phase: PointerPhase, point: [f32; 2], start: [f32; 2], rect: Rect, source: PointerSource, secondary: bool, double_first: Option<[f32; 2]> },
+    Contact { item: I, phase: PointerPhase, point: [f32; 2], start: [f32; 2], rect: Rect, source: PointerSource, secondary: bool, double_first: Option<[f32; 2]>, press: Option<PressId> },
     Reset(I),
     Scrub { item: I, phase: PointerPhase, pixels: f32, modifiers: KeyModifiers },
     Step { item: I, steps: f32, modifiers: KeyModifiers },
@@ -3585,10 +3586,10 @@ pub enum FormEvent<I> {
     Clipboard(ctk::text_edit::ClipboardCommand),
 }
 
-struct FieldPress<I> { item: I, source: PointerSource, drag: ctk::ScrubDrag }
+struct FieldPress<I> { item: I, drag: ctk::ScrubDrag }
 
 #[derive(Clone, Copy)]
-struct SurfacePress<I> { item: I, source: PointerSource, rect: Rect, start: [f32; 2], secondary: bool, label: bool }
+struct SurfacePress<I> { item: I, rect: Rect, start: [f32; 2], secondary: bool, label: bool }
 
 type Numbers<I> = HashMap<I, (NumericControl, f64)>;
 
@@ -3627,7 +3628,7 @@ pub struct FormHost<I: Eq + Hash> {
     card_drag: Box<CardDragHost<I>>,
     last_pulse: Cell<u64>,
     last_ack: u64,
-    contact: Option<SurfacePress<I>>,
+    contact: PressMap<SurfacePress<I>>,
     page: (u64, u8),
     rail_page: u64,
     direction: std::cmp::Ordering,
@@ -3636,18 +3637,18 @@ pub struct FormHost<I: Eq + Hash> {
     key_searches: HashSet<I>,
     key_searched: Option<I>,
     committed: HashMap<I, String>,
-    press: Option<FieldPress<I>>,
+    press: PressMap<FieldPress<I>>,
     swipe: Option<PageSwipeBack>,
 }
 
 #[derive(Clone, Debug)]
-struct PageSwipeBack { swipe: ctk::DirectSwipe<u64>, contact: Option<PointerSource>, spec: ctk::SettleSpec, vertical: bool, back: Option<bool> }
+struct PageSwipeBack { swipe: ctk::DirectSwipe<u64>, press: Option<PressId>, spec: ctk::SettleSpec, vertical: bool, back: Option<bool> }
 
 impl<I: Eq + Hash> Default for FormHost<I> {
     fn default() -> Self {
         Self {
-            fields: HashMap::new(), documents: HashMap::new(), numbers: HashMap::new(), sliders: SliderGroup::default(), scroll: page_scroll("form", 0), parent_scrolls: Vec::new(), drag: None, card_drag: Box::default(), last_pulse: Cell::new(0), last_ack: 0, contact: None,
-            layer_scroll: page_scroll("form-layer", 0), strip_scroll: page_scroll("form-strip", 0), page: (0, 0), rail_page: 0, direction: std::cmp::Ordering::Equal, images: ctk::AsyncResults::default(), scrubs: HashSet::new(), key_searches: HashSet::new(), key_searched: None, committed: HashMap::new(), press: None, swipe: None,
+            fields: HashMap::new(), documents: HashMap::new(), numbers: HashMap::new(), sliders: SliderGroup::default(), scroll: page_scroll("form", 0), parent_scrolls: Vec::new(), drag: None, card_drag: Box::default(), last_pulse: Cell::new(0), last_ack: 0, contact: PressMap::new(),
+            layer_scroll: page_scroll("form-layer", 0), strip_scroll: page_scroll("form-strip", 0), page: (0, 0), rail_page: 0, direction: std::cmp::Ordering::Equal, images: ctk::AsyncResults::default(), scrubs: HashSet::new(), key_searches: HashSet::new(), key_searched: None, committed: HashMap::new(), press: PressMap::new(), swipe: None,
         }
     }
 }
@@ -3686,7 +3687,7 @@ impl<I: Copy + Eq + Hash> FormHost<I> {
             self.parent_scrolls.retain(|&(_, level, _)| level < depth);
             self.swipe = self.swipe.take().filter(|swipe| swipe.back == Some(true) && swipe.swipe.payload == self.page.0);
             self.card_drag.clear();
-            let _ = self.sliders.cancel(|_, _, _| ());
+            let _ = self.sliders.cancel(|_, _, _, _| ());
             let _ = self.sliders.discard_optimistic_where(|_| true);
         }
         if self.rail_page != rail_page {
@@ -3772,7 +3773,7 @@ impl<I: Copy + Eq + Hash> FormHost<I> {
         let hit = hit.as_ref().map(|(id, track, meta, value)| SliderHit { id, track: *track, vertical: false, value: *value, meta });
         self.sliders.handle_pointer(event, hit, release_seq,
             |numeric, current, fraction| numeric.resolve_position(f64::from(current), fraction) as f32,
-            |id, phase, value| FormEvent::Slide(*id, phase, value))
+            |id, phase, value, press| FormEvent::Slide(*id, phase, value, press))
     }
 
     pub fn image(&self, key: u64) -> Option<u64> { self.images.get(&key).copied() }
@@ -3790,11 +3791,11 @@ impl<I: Copy + Eq + Hash> FormHost<I> {
         self.begin_swipe(None, origin, travel, sheet, device_ns, now_ns);
     }
 
-    pub fn press_swipe_owned(&mut self, source: PointerSource, origin: [f32; 2], travel: f32, sheet: bool, device_ns: u64, now_ns: u64) {
-        self.begin_swipe(Some(source), origin, travel, sheet, device_ns, now_ns);
+    pub fn press_swipe_owned(&mut self, press: PressId, origin: [f32; 2], travel: f32, sheet: bool, device_ns: u64, now_ns: u64) {
+        self.begin_swipe(Some(press), origin, travel, sheet, device_ns, now_ns);
     }
 
-    fn begin_swipe(&mut self, contact: Option<PointerSource>, origin: [f32; 2], travel: f32, sheet: bool, device_ns: u64, now_ns: u64) {
+    fn begin_swipe(&mut self, press: Option<PressId>, origin: [f32; 2], travel: f32, sheet: bool, device_ns: u64, now_ns: u64) {
         let motion = crate::theme::CAPY_METRICS.motion;
         let spec = if sheet {
             ctk::SettleSpec::stops(vec![0.0, travel], motion.bottom_sheet, 300.0).overshooting_below(travel * 0.1)
@@ -3802,7 +3803,7 @@ impl<I: Copy + Eq + Hash> FormHost<I> {
             ctk::SettleSpec::stops(vec![0.0, travel], motion.navigation, 300.0)
         };
         let swipe = ctk::DirectSwipe::press(self.page.0, origin[usize::from(sheet)], 1.0, 0.0, device_ns, now_ns);
-        self.swipe = Some(PageSwipeBack { swipe, contact, spec, vertical: sheet, back: None });
+        self.swipe = Some(PageSwipeBack { swipe, press, spec, vertical: sheet, back: None });
     }
 
     pub fn drag_swipe(&mut self, at: [f32; 2], device_ns: u64, now_ns: u64, reduced: bool) -> bool {
@@ -3810,7 +3811,7 @@ impl<I: Copy + Eq + Hash> FormHost<I> {
     }
 
     pub fn swipe_pointer(&mut self, event: &ctk::PointerEvent, reduced: bool) -> ctk::SwipeStep {
-        let Some(swipe) = self.swipe.as_mut().filter(|s| s.contact.is_none_or(|c| c == event.source)) else {
+        let Some(swipe) = self.swipe.as_mut().filter(|s| s.press.is_none_or(|p| event.belongs_to(p))) else {
             return ctk::SwipeStep::Ignored;
         };
         let step = swipe.swipe.pointer_immediate_cancel(&swipe.spec, event, event.pos[usize::from(swipe.vertical)], reduced);
@@ -3823,8 +3824,8 @@ impl<I: Copy + Eq + Hash> FormHost<I> {
     }
 
     pub fn swiping(&self) -> bool { self.swipe.as_ref().is_some_and(|swipe| swipe.swipe.is_held()) }
-    pub fn swiping_by(&self, source: PointerSource) -> bool {
-        self.swipe.as_ref().is_some_and(|swipe| swipe.swipe.is_held() && swipe.contact.is_none_or(|c| c == source))
+    pub fn swiping_by(&self, event: &PointerEvent) -> bool {
+        self.swipe.as_ref().is_some_and(|swipe| swipe.swipe.is_held() && swipe.press.is_none_or(|p| event.belongs_to(p)))
     }
 
     pub fn page_swipe(&self) -> ctk::PageSwipe {
@@ -3840,17 +3841,17 @@ impl<I: Copy + Eq + Hash> FormHost<I> {
     pub fn layer_scroll(&self) -> &ScrollView { &self.layer_scroll }
     pub fn strip_scroll(&self) -> &ScrollView { &self.strip_scroll }
     pub fn strip_scroll_mut(&mut self) -> &mut ScrollView { &mut self.strip_scroll }
-    pub fn has_contact(&self) -> bool { self.contact.is_some_and(|c| !c.label) }
+    pub fn has_contact(&self) -> bool { self.contact.values().any(|c| !c.label) }
     pub fn typed_revision(&self) -> u64 { self.fields.values().fold(0, |sum, field| sum.wrapping_add(field.revision())) }
     pub fn has_slider_drag(&self) -> bool { self.sliders.is_dragging() }
     pub fn cancel_slider_drag(&mut self) -> Option<Update<FormEvent<I>>> {
-        self.sliders.is_dragging().then(|| self.sliders.cancel(|id, phase, value| FormEvent::Slide(*id, phase, value)))
+        self.sliders.is_dragging().then(|| self.sliders.cancel(|id, phase, value, press| FormEvent::Slide(*id, phase, value, press)))
     }
     pub fn cancel_brush_contact(&mut self) {
-        let _ = self.sliders.cancel(|_, _, _| ());
+        let _ = self.sliders.cancel(|_, _, _, _| ());
         let _ = self.sliders.discard_optimistic_where(|_| true);
-        self.contact = None;
-        self.press = None;
+        self.contact.clear();
+        self.press.clear();
     }
     pub fn focused_field(&mut self, focused: Option<NodeId>) -> Option<&mut TextField> { focused_in(&mut self.fields, focused).map(|(_, field)| field) }
     pub fn focused(&self, focused: Option<NodeId>) -> Option<&TextField> { self.fields.values().find(|field| field.focused_by(focused)) }
@@ -3874,7 +3875,7 @@ impl<I: Copy + Eq + Hash> FormHost<I> {
             return drag;
         }
         if let Some(drag) = self.drag(event) { return drag; }
-        let lift = (!event.yields_to(self.drag.as_ref().map(|(_, drag)| drag.contact()))).then(|| pressed.as_ref().and_then(|press| match press.part.target {
+        let lift = (!event.yields_to(self.drag.as_ref().map(|(_, drag)| drag.press_id()))).then(|| pressed.as_ref().and_then(|press| match press.part.target {
             FormTarget::Grip(row) if Pickup::Immediate.lifts(event) => Some(row),
             FormTarget::Option(row) if Pickup::Hold.lifts(event) => Some(row),
             _ => None,
@@ -3886,48 +3887,57 @@ impl<I: Copy + Eq + Hash> FormHost<I> {
     }
 
     fn pointer(&mut self, pressed: Option<(FormPart<I>, Rect)>, event: &PointerEvent, focused: Option<NodeId>) -> Update<FormEvent<I>> {
-        let contact = |held: SurfacePress<I>, secondary, double_first| FormEvent::Contact {
-            item: held.item, phase: event.phase, point: event.pos, start: held.start, rect: held.rect, source: event.source, secondary, double_first,
+        let contact = |held: SurfacePress<I>, secondary, double_first, press| FormEvent::Contact {
+            item: held.item, phase: event.phase, point: event.pos, start: held.start, rect: held.rect, source: event.source, secondary, double_first, press,
         };
         if let Some((part, rect)) = pressed.filter(|(part, _)| event.phase == PointerPhase::Down && matches!(part.target, FormTarget::Surface | FormTarget::Label)) {
-            if self.contact.is_some_and(|held| event.yields_to(held.source)) { return Update::consumed(); }
+            if self.contact.held_by_other(event) { return Update::consumed(); }
+            self.contact.clear();
             let label = part.target == FormTarget::Label;
             let secondary = !label && matches!(event.source, PointerSource::Mouse { button: MouseButton::Secondary });
             if label && event.is_double_click() { return Update::intent(FormEvent::Reset(part.item)); }
             if label && event.source.contact_device().is_none() { return Update::consumed(); }
-            let held = SurfacePress { item: part.item, source: event.source, rect, start: event.pos, secondary, label };
+            let held = SurfacePress { item: part.item, rect, start: event.pos, secondary, label };
             if !label && !secondary && event.is_double_click() && let Some(first) = event.double_click_first() {
-                return Update::intent(contact(held, false, Some(first)));
+                return Update::intent(contact(held, false, Some(first), None));
             }
-            self.contact = Some(held);
-            return if label { Update::consumed() } else { Update::intent(contact(held, secondary, None)) }.with_capture();
+            let press = event.press_or_alloc();
+            self.contact.insert(press, held);
+            return if label { Update::consumed() } else { Update::intent(contact(held, secondary, None, Some(press))) }.with_capture();
         }
         if let Some(update) = self.scrub(pressed, event, focused) {
             return update;
         }
-        if let Some(held) = self.contact.filter(|held| held.source == event.source) {
+        if let Some(press) = self.contact.resolve(event)
+            && let Some(&held) = self.contact.get(press)
+        {
             return match event.phase {
-                PointerPhase::Move => if held.label { Update::consumed() } else { Update::intent(contact(held, held.secondary, None)) },
+                PointerPhase::Move => if held.label { Update::consumed() } else { Update::intent(contact(held, held.secondary, None, Some(press))) },
                 PointerPhase::Up => {
-                    self.contact = None;
+                    let _ = self.contact.take(press);
                     if held.label && !held.rect.contains(event.pos) { return Update::consumed().with_release().veto_tap(); }
                     if held.label {
                         return (if event.is_double_click() { Update::intent(FormEvent::Reset(held.item)) } else { Update::consumed() }).with_release();
                     }
                     let double_first = (!held.secondary && event.is_double_click()).then(|| event.double_click_first()).flatten();
-                    Update::intent(contact(held, held.secondary, double_first)).with_release()
+                    Update::intent(contact(held, held.secondary, double_first, Some(press))).with_release()
                 }
                 PointerPhase::Cancel | PointerPhase::Leave => {
-                    self.contact = None;
-                    if held.label { Update::consumed() } else { Update::intent(contact(held, held.secondary, None)) }.with_release()
+                    let _ = self.contact.take(press);
+                    if held.label { Update::consumed() } else { Update::intent(contact(held, held.secondary, None, Some(press))) }.with_release()
                 }
                 PointerPhase::Down => Update::consumed(),
             };
         }
         let field = pressed.filter(|(part, _)| event.phase == PointerPhase::Down && part.target == FormTarget::Field).map(|(part, _)| part.item);
         let selection = match field {
-            Some(item) => self.fields.get_mut(&item).map(|field| (item, field.pointer(event, true))),
-            None => self.fields.iter_mut().find(|(_, field)| field.contact() == Some(event.source)).map(|(item, field)| (*item, field.pointer(event, false))),
+            Some(item) => {
+                if self.press.held_by_other(event) || self.fields.values().any(|field| event.yields_to(field.press_id())) {
+                    return Update::consumed();
+                }
+                self.fields.get_mut(&item).map(|field| (item, field.pointer(event, true)))
+            }
+            None => self.fields.iter_mut().find(|(_, field)| event.belongs_to(field.press_id())).map(|(item, field)| (*item, field.pointer(event, false))),
         };
         selection.map_or_else(Update::ignored, |(item, update)| events(&self.numbers, item, update))
     }
@@ -3935,24 +3945,30 @@ impl<I: Copy + Eq + Hash> FormHost<I> {
     fn scrub(&mut self, pressed: Option<(FormPart<I>, Rect)>, event: &PointerEvent, focused: Option<NodeId>) -> Option<Update<FormEvent<I>>> {
         if event.phase == PointerPhase::Down {
             let (part, _) = pressed.filter(|(part, _)| part.target == FormTarget::Field && self.scrubs.contains(&part.item))?;
-            if self.press.as_ref().is_some_and(|p| event.yields_to(p.source)) { return Some(Update::consumed()); }
+            if self.press.held_by_other(event) { return Some(Update::consumed()); }
+            self.press.clear();
             if self.fields.get(&part.item).is_some_and(|field| field.focused_by(focused)) { return None; }
-            self.press = Some(FieldPress { item: part.item, source: event.source, drag: ctk::ScrubDrag::press(event) });
+            self.press.insert(event.press_or_alloc(), FieldPress { item: part.item, drag: ctk::ScrubDrag::press(event) });
             return Some(Update::consumed().with_capture());
         }
-        let press = self.press.as_mut().filter(|p| p.source == event.source)?;
+        let press_id = self.press.resolve(event)?;
         let scrub = |item, phase, pixels| FormEvent::Scrub { item, phase, pixels, modifiers: event.modifiers };
         match event.phase {
-            PointerPhase::Move => Some(press.drag.drag(event)
-                .map_or_else(Update::consumed, |pixels| Update::intent(scrub(press.item, event.phase, pixels)))),
+            PointerPhase::Move => {
+                let press = self.press.get_mut(press_id)?;
+                Some(press.drag.drag(event)
+                    .map_or_else(Update::consumed, |pixels| Update::intent(scrub(press.item, event.phase, pixels))))
+            }
             PointerPhase::Up => {
-                let press = self.press.take()?;
-                if press.drag.moved() { return Some(Update::intent(scrub(press.item, event.phase, press.drag.pixels(event.pos[1]))).with_release()); }
-                let node = self.fields.get_mut(&press.item).and_then(TextField::request_typing);
+                let press = self.press.take(press_id)?;
+                if press.drag.moved() {
+                    return Some(Update::intent(scrub(press.item, event.phase, press.drag.pixels(event.pos[1]))).with_release());
+                }
+                let node = event.activation().and_then(|_| self.fields.get_mut(&press.item).and_then(TextField::request_typing));
                 Some(node.map_or_else(Update::consumed, |node| Update::consumed().with_focus(node)).with_release())
             }
             PointerPhase::Cancel | PointerPhase::Leave => {
-                let press = self.press.take()?;
+                let press = self.press.take(press_id)?;
                 let upd = if press.drag.moved() {
                     Update::intent(scrub(press.item, PointerPhase::Cancel, press.drag.pixels(event.pos[1])))
                 } else {
@@ -4023,7 +4039,7 @@ impl<I: Copy + Eq + Hash> FormHost<I> {
     }
 
     fn drag(&mut self, event: &PointerEvent) -> Option<Update<FormEvent<I>>> {
-        let (item, drag) = self.drag.as_mut().filter(|(_, drag)| drag.is_owned_by(event.source))?;
+        let (item, drag) = self.drag.as_mut().filter(|(_, drag)| drag.is_owned_by(event))?;
         let item = *item;
         let (mut update, step) = drag.track(event, &mut self.scroll);
         match step {
@@ -4616,7 +4632,7 @@ mod tests {
         let _ = host.slide(Some((part, track, &control, 0.1)), &event(PointerPhase::Down, 10.0), || 40);
         let _ = host.slide(None, &event(PointerPhase::Move, 75.0), || 40);
         let released = host.slide(None, &event(PointerPhase::Up, 75.0), || 41).expect("the drag ends");
-        let dragged = match released.intents_iter().next() { Some(FormEvent::Slide(7, PointerPhase::Up, value)) => *value, other => panic!("{other:?}") };
+        let dragged = match released.intents_iter().next() { Some(FormEvent::Slide(7, PointerPhase::Up, value, _)) => *value, other => panic!("{other:?}") };
         assert!((dragged - 0.75).abs() < 0.01);
 
         assert!(!host.acknowledge(40, 0, |_| None), "a snapshot from before the release does not move the slider back");
@@ -4636,7 +4652,7 @@ mod tests {
         let _ = host.slide(Some((part, track, &control, 0.1)), &event(PointerPhase::Down, 10.0), || 40);
         let _ = host.slide(None, &event(PointerPhase::Move, 75.0), || 40);
         let released = host.slide(None, &event(PointerPhase::Up, 75.0), || 41).expect("the drag ends");
-        let dragged = match released.intents_iter().next() { Some(FormEvent::Slide(7, PointerPhase::Up, value)) => *value, other => panic!("{other:?}") };
+        let dragged = match released.intents_iter().next() { Some(FormEvent::Slide(7, PointerPhase::Up, value, _)) => *value, other => panic!("{other:?}") };
         assert_eq!(host.slider_value(7, 0.1), dragged);
 
         host.sync((11, 0), [], None, 13.);
@@ -4698,10 +4714,35 @@ mod tests {
         }
 
         let req0 = host.fields.get_mut(&0).unwrap().ime_state().unwrap().keyboard_request;
-        let _ = host.pointer(field, &primary(PointerPhase::Down, [10., 20.], 70), None);
-        let clicked = host.pointer(None, &primary(PointerPhase::Up, [10., 20.], 71), None);
+        let clicked = tap_scrub_field(&mut host, [10., 20.], [10., 20.], 70);
         assert!(clicked.ops.iter().any(|op| matches!(op, ctk::UpdateOp::Focus(focus) if *focus == node)));
         assert_ne!(host.fields.get_mut(&0).unwrap().ime_state().unwrap().keyboard_request, req0);
+    }
+
+    fn tap_scrub_field(host: &mut FormHost<u8>, down_pos: [f32; 2], up_pos: [f32; 2], t: u64) -> Update<FormEvent<u8>> {
+        struct ScrubTapComp(Rect);
+        impl ctk::Component for ScrubTapComp {
+            type Key = u8;
+            type Target = u8;
+            type Msg = FormEvent<u8>;
+            type BuildCtx<'a> = ();
+            type EventCtx<'a> = FormHost<u8>;
+            fn key(&self) -> u8 { 1 }
+            fn build(&mut self, _: &mut ctk::BuildInputs<'_, '_, Self>, _: &mut PaintCtx<'_, u8, u8>) {}
+            fn handle(&mut self, host: &mut Self::EventCtx<'_>, _: Option<&ctk::RoutedHit<u8, u8>>, _: Rect, input: ctk::ComponentInput<'_, u8, u8>) -> Update<FormEvent<u8>> {
+                let ctk::ComponentInput::Pointer(ev, _) = input else { return Update::ignored() };
+                let pressed = (ev.phase == PointerPhase::Down).then_some((FormPart { item: 0, target: FormTarget::Field }, self.0));
+                host.pointer(pressed, ev, None)
+            }
+        }
+        let rect = Rect::new(0., 0., 60., 30.);
+        let mut comps = ctk::Components::new(ctk_scene::CornerCurve::SQUIRCLE);
+        comps.push(ScrubTapComp(rect));
+        let mut hits = ctk::OwnedHits::new(ctk_scene::CornerCurve::SQUIRCLE);
+        hits.push(rect, true, None, 1, 1);
+        let primary = |phase, pos, now| PointerEvent::mouse(MouseButton::Primary, phase, pos, [400., 400.], now);
+        let _ = comps.route_pointer(host, &hits, primary(PointerPhase::Down, down_pos, t));
+        comps.route_pointer(host, &hits, primary(PointerPhase::Up, up_pos, t + 1))
     }
 
     #[test]
@@ -4720,8 +4761,7 @@ mod tests {
         let ended = host.pointer(None, &primary(PointerPhase::Up, [10., 8.], 3), None);
         assert!(matches!(ended.intents_iter().next(), Some(FormEvent::Scrub { phase: PointerPhase::Up, .. })));
         let request = host.fields.get_mut(&0).unwrap().ime_state().unwrap().keyboard_request;
-        let _ = host.pointer(field, &primary(PointerPhase::Down, [10., 20.], 4), None);
-        let clicked = host.pointer(None, &primary(PointerPhase::Up, [10., 21.], 5), None);
+        let clicked = tap_scrub_field(&mut host, [10., 20.], [10., 21.], 4);
         assert!(clicked.intents_iter().next().is_none() && clicked.ops.iter().any(|op| matches!(op, ctk::UpdateOp::Focus(focus) if *focus == node)));
         assert_ne!(host.fields.get_mut(&0).unwrap().ime_state().unwrap().keyboard_request, request);
         let up = KeyPress { keysym: KEYSYM_UP, utf8: String::new(), modifiers: KeyModifiers { shift: true, ..Default::default() } };

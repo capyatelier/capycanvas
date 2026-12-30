@@ -110,4 +110,37 @@ mod tests {
             assert_eq!((values, slot.is_none()), (Vec::from_iter(reported), true));
         }
     }
+
+    #[test]
+    fn a_second_press_never_takes_over_a_held_splitter() {
+        use crate::PressId;
+
+        let mut slot = None;
+        let mouse = PointerEvent::mouse(MouseButton::Primary, PointerPhase::Down, [50.0, 50.0], [200.0, 200.0], 0);
+        let p1 = PressId::alloc(mouse.source);
+        let p2 = PressId::alloc(crate::PointerSource::Touch { id: 1 });
+
+        let down = Splitter::track(&mut slot, || Some(edge(Axis::Vertical, 20.0)), &mouse.with_press_id(Some(p1)), || 7, |v| v).unwrap();
+        assert!(down.requests_capture());
+
+        let on_divider = PointerEvent::touch(1, PointerPhase::Down, [50.0, 50.0], [200.0, 200.0], 1)
+            .with_press_id(Some(p2))
+            .with_held(p1);
+        assert!(Splitter::track(&mut slot, || Some(edge(Axis::Vertical, 20.0)), &on_divider, || 7, |v| v).is_none());
+
+        let elsewhere = PointerEvent::touch(1, PointerPhase::Down, [120.0, 120.0], [200.0, 200.0], 2)
+            .with_press_id(Some(p2))
+            .with_held(p1);
+        assert!(Splitter::track(&mut slot, || None, &elsewhere, || 7, |v| v).is_none());
+
+        let moved = PointerEvent::mouse(MouseButton::Primary, PointerPhase::Move, [50.0, 92.0], [200.0, 200.0], 3).with_press_id(Some(p1));
+        assert!(Splitter::track(&mut slot, || None, &moved, || 7, |v| v).unwrap().consumed);
+        assert_eq!(Splitter::held(&slot), Some(6.0));
+
+        let cancelled = PointerEvent::mouse(MouseButton::Primary, PointerPhase::Cancel, [50.0, 92.0], [200.0, 200.0], 4).with_press_id(Some(p1));
+        let cancel_upd = Splitter::track(&mut slot, || None, &cancelled, || 7, |v| v).unwrap();
+        assert!(cancel_upd.releases_capture());
+        assert!(!slot.as_ref().is_some_and(DirectDrag::is_held));
+        assert_eq!(Splitter::held(&slot), Some(4.0));
+    }
 }

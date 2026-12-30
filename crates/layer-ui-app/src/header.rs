@@ -116,12 +116,11 @@ enum HeaderPress {
     Tab(Box<DocumentTabDragState>),
     MiddleClose(String),
     Zen,
-    Pull,
 }
 
 #[derive(Default)]
 pub(crate) struct HeaderComponent {
-    press: Option<(PointerSource, HeaderPress)>,
+    press: Option<(ctk::PressId, HeaderPress)>,
     pub(crate) painted: HeaderPaintBounds,
     slide_active: bool,
 }
@@ -210,8 +209,12 @@ impl HeaderComponent {
         let part = hit.and_then(|h| ctx.parts().header(h));
         let (down, hovered) = (event.phase == PointerPhase::Down, interaction.contains(Interaction::HOVER));
         if let Some(u) = self.handle_edit_drag(ctx, part.as_ref(), event, hit_rect) { return u; }
-        if let Some(u) = self.handle_press(ctx.state(), part.as_ref(), event, hovered) { return u; }
-        if let Some(u) = self.pull_tool(ctx, part.as_ref(), event) { return u; }
+        let pull_clicked = match self.pull_tool(ctx, part.as_ref(), event) {
+            Some(Some(u)) => return u,
+            Some(None) => true,
+            None => false,
+        };
+        if !pull_clicked && let Some(u) = self.handle_press(ctx.state(), part.as_ref(), event, hovered) { return u; }
         if let (Some(p), Some(hit)) = (part.as_ref(), hit)
             && !matches!(p, P::WindowControl(_) | P::DragRegion { .. })
         {
@@ -244,47 +247,37 @@ impl HeaderComponent {
             .unwrap_or_else(|| if down { Update::ignored() } else { Update::ignored().with_release() })
     }
 
-    fn pull_tool(&mut self, ctx: &mut CapyEventCtx<'_>, part: Option<&HeaderPart>, event: &PointerEvent) -> Option<Update<AppIntent>> {
+    fn pull_tool(&mut self, ctx: &mut CapyEventCtx<'_>, part: Option<&HeaderPart>, event: &PointerEvent) -> Option<Option<Update<AppIntent>>> {
         use ctk::PullStep as S;
         if event.phase == PointerPhase::Down {
-            if event.is_double_click() {
-                if self.press.as_ref().is_some_and(|(src, _)| *src == event.source) {
-                    self.press = None;
-                }
-                return None;
-            }
-            if self.press.as_ref().is_some_and(|(src, _)| event.yields_to(*src)) {
-                return None;
-            }
-            let editing = ctx.state().snapshot.as_deref().is_none_or(|snap| snap.customization.header_editing);
-            let quick_menu_open = ctx.state().snapshot.as_deref().is_some_and(|snap| snap.customization.quick_menu.is_some());
-            let header = ctx.layout().resolved.as_ref().map(|resolved| {
-                if quick_menu_open {
-                    Rect::ZERO
-                } else {
-                    Rect::new(0., 0., event.viewport[0], resolved.work_area.y)
-                }
-            });
-            if let (Some(HeaderPart::Item { id, item: HeaderItem::Tool { control } }), Some(header), false) = (part, header, editing)
-                && layer_ui::BubbleSource::for_control(*control).is_some()
-            {
-                ctx.state_mut().bubbles.interaction.press_pull(layer_ui::BubbleGrab::Header { id: *id }, event, header);
-                self.press = Some((event.source, HeaderPress::Pull));
-            }
+            if event.is_double_click() { return None; }
+            let snap = ctx.state().snapshot.as_deref()?;
+            if snap.customization.header_editing { return None; }
+            let part = part?;
+            if !control_enabled(snap, part) { return None; }
+            let HeaderPart::Item { id, item: HeaderItem::Tool { control } } = part else { return None };
+            layer_ui::BubbleSource::for_control(*control)?;
+            let header = if snap.customization.quick_menu.is_some() {
+                Rect::ZERO
+            } else {
+                Rect::new(0., 0., event.viewport[0], ctx.layout().resolved.as_ref()?.work_area.y)
+            };
+            ctx.state_mut().bubbles.interaction.press_pull(layer_ui::BubbleGrab::Header { id: *id }, event, header);
             return None;
         }
-        if !matches!(self.press, Some((src, HeaderPress::Pull)) if src == event.source) { return None; }
+        if !ctx.state().bubbles.interaction.has_pull(event, |g| matches!(g, layer_ui::BubbleGrab::Header { .. })) {
+            return None;
+        }
         let layout = ctx.layout_arc();
         let (step, update) = crate::bubbles::BubblesController::track_pull_in(ctx.state_mut(), &layout, event);
-        if matches!(step, S::Clicked | S::Released | S::Cancelled) { self.press = None; }
-        (step != S::Clicked).then_some(update)
+        Some((step != S::Clicked).then_some(update))
     }
 
     fn handle_edit_drag(
         &mut self, ctx: &mut CapyEventCtx<'_>, part: Option<&HeaderPart>, event: &PointerEvent, grab: Rect,
     ) -> Option<Update<AppIntent>> {
         if ctk::Pickup::Immediate.lifts(event) {
-            if self.press.as_ref().is_some_and(|(src, _)| event.yields_to(*src)) { return None; }
+            if self.press.as_ref().is_some_and(|(press, _)| event.yields_to(*press)) { return None; }
             let source = match part? {
                 HeaderPart::Item { id, .. } => HeaderDragSource::Item(*id),
                 HeaderPart::EditorChip(source) => *source,
@@ -298,11 +291,11 @@ impl HeaderComponent {
                 model: &model, geometry: ctx.layout().header_geometry.as_deref()?, width: event.viewport[0],
                 chrome: s.window_chrome.chrome(), metrics: &theme.metrics, status: Some(&s.system_status), order: s.window_control_order,
             }, source, event, grab)?;
-            self.press = Some((event.source, HeaderPress::Edit(Box::new(drag))));
+            self.press = Some((event.press_or_alloc(), HeaderPress::Edit(Box::new(drag))));
             ctx.state_mut().shell.set_capture_cursor(Some(ctk_scene::CursorIcon::Grabbing));
             return Some(Update::consumed().with_capture().with_rebuild());
         }
-        let Some((_, HeaderPress::Edit(drag))) = self.press.as_mut().filter(|(src, _)| event.phase != PointerPhase::Down && *src == event.source) else { return None };
+        let Some((_, HeaderPress::Edit(drag))) = self.press.as_mut().filter(|(press, _)| event.phase != PointerPhase::Down && event.belongs_to(*press)) else { return None };
         if drag.is_dropped() { return None; }
         let current = ctx.state().snapshot.as_deref().is_some_and(|snap| snap.customization.header_editing && drag.is_current(
             &header_model(&snap.layout, &snap.settings, &snap.document.tabs, true, snap.workspace_switcher_options.is_some())));
@@ -330,25 +323,25 @@ impl HeaderComponent {
                     HeaderPart::ZenButton => HeaderPress::Zen,
                     _ => return None,
                 };
-                if self.press.as_ref().is_some_and(|(src, _)| event.yields_to(*src)) {
+                if self.press.as_ref().is_some_and(|(press, _)| event.yields_to(*press)) {
                     return Some(Update::consumed());
                 }
-                self.press = Some((event.source, next));
+                self.press = Some((event.press_or_alloc(), next));
                 Some(Update::consumed().with_capture())
             }
-            PointerPhase::Move => match self.press.as_mut().filter(|(src, _)| *src == event.source)? {
+            PointerPhase::Move => match self.press.as_mut().filter(|(press, _)| event.belongs_to(*press))? {
                 (_, HeaderPress::Tab(drag)) => match drag.pointer_move(event) {
                     DocumentTabDragStep::Updated => Some(Update::consumed().with_rebuild()),
                     DocumentTabDragStep::Pending => Some(Update::consumed()),
                 },
                 (_, HeaderPress::Zen | HeaderPress::MiddleClose(_)) => Some(Update::consumed()),
-                (_, HeaderPress::Edit(_) | HeaderPress::Pull) => None,
+                (_, HeaderPress::Edit(_)) => None,
             },
             PointerPhase::Up => {
-                if !self.press.as_ref().is_some_and(|(src, _)| *src == event.source) { return None; }
-                let (src, press) = self.press.take()?;
+                if !self.press.as_ref().is_some_and(|(press, _)| event.belongs_to(*press)) { return None; }
+                let (press_id, press) = self.press.take()?;
                 let intent = match press {
-                    press @ (HeaderPress::Edit(_) | HeaderPress::Pull) => { self.press = Some((src, press)); return None }
+                    press @ HeaderPress::Edit(_) => { self.press = Some((press_id, press)); return None }
                     HeaderPress::MiddleClose(id) => hovered.then_some(AppIntent::Session(SessionCommand::CloseDrawingTab(id))),
                     HeaderPress::Zen => hovered.then_some(AppIntent::from(UiAction::Invoke { command: CommandId::ZenMode })),
                     HeaderPress::Tab(drag) => {
@@ -363,10 +356,7 @@ impl HeaderComponent {
                 Some(intent.map_or_else(|| Update::consumed().with_release(), |intent| Update::intent(intent).with_release()))
             }
             PointerPhase::Cancel | PointerPhase::Leave => {
-                if !self.press.as_ref().is_some_and(|(src, press)| *src == event.source && !matches!(press, HeaderPress::Pull)) {
-                    return None;
-                }
-                self.press.take().map(|_| Update::consumed().with_release())
+                self.press.take_if(|(press, _)| event.belongs_to(*press)).map(|_| Update::consumed().with_release())
             }
         }
     }

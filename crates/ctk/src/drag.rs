@@ -1,5 +1,5 @@
 use ctk_scene::Rect;
-use crate::dispatch::{PointerEvent, PointerPhase, PointerSource};
+use crate::dispatch::{PointerEvent, PointerPhase, PointerSource, PressId};
 use crate::reorder::{PullOut, PullStep};
 use crate::anim::{AnimProp, SpringParams, Transition};
 use crate::settle::{DragGlide, DragSettle, DragVelocity, GlideSpec, ReleaseHandoff, SettleSpec, SwipeStep, free_spec};
@@ -32,6 +32,7 @@ pub struct DirectDrag<K> {
     anchor: [f32; 2],
     current: [f32; 2],
     contact: Option<PointerSource>,
+    press: Option<PressId>,
     glide: DragGlide,
     phase: DirectDragPhase,
 }
@@ -47,7 +48,7 @@ impl<K> DirectDrag<K> {
     ) -> Self {
         let mut glide = DragGlide::at(anchor);
         glide.press_at(device_ns, now_ns);
-        Self { payload, origin, anchor, current: origin, contact, glide, phase: DirectDragPhase::Pending }
+        Self { payload, origin, anchor, current: origin, contact, press: None, glide, phase: DirectDragPhase::Pending }
     }
 
     pub fn start(
@@ -65,9 +66,18 @@ impl<K> DirectDrag<K> {
 
     pub fn pointer(payload: K, event: &PointerEvent, anchor: [f32; 2]) -> Self {
         Self::start(payload, event.pos, anchor, Some(event.source), event.device_ns, event.now_ns)
+            .with_press(event.press_or_alloc())
+    }
+
+    pub const fn with_press(mut self, press: PressId) -> Self {
+        self.press = Some(press);
+        self
     }
 
     pub fn accepts(&self, source: PointerSource) -> bool { self.contact.is_none_or(|c| c == source) }
+    pub fn is_owned_by(&self, event: &PointerEvent) -> bool {
+        self.press.map_or_else(|| self.accepts(event.source), |press| event.belongs_to(press))
+    }
     pub fn map_payload<U>(self, f: impl FnOnce(K) -> U) -> DirectDrag<U> {
         DirectDrag {
             payload: f(self.payload),
@@ -75,11 +85,13 @@ impl<K> DirectDrag<K> {
             anchor: self.anchor,
             current: self.current,
             contact: self.contact,
+            press: self.press,
             glide: self.glide,
             phase: self.phase,
         }
     }
     pub fn contact(&self) -> Option<PointerSource> { self.contact }
+    pub fn press_id(&self) -> Option<PressId> { self.press }
     pub fn origin(&self) -> [f32; 2] { self.origin }
     pub fn anchor(&self) -> [f32; 2] { self.anchor }
     pub fn current(&self) -> [f32; 2] { self.current }
@@ -252,10 +264,10 @@ impl<K> DirectDrag<K> {
         settle_on_leave: bool,
         ack_floor: impl FnOnce() -> u64,
     ) -> Option<DirectStep> {
-        let active = |d: &&mut Self| d.is_held() && d.accepts(event.source);
+        let active = |d: &&mut Self| d.is_held() && d.is_owned_by(event);
         match event.phase {
             PointerPhase::Down => {
-                if slot.as_ref().is_some_and(|d| d.is_held() && event.yields_to(d.contact())) {
+                if slot.as_ref().is_some_and(|d| d.is_held() && event.yields_to(d.press_id())) {
                     return None;
                 }
                 let (payload, anchor) = start()?;
@@ -292,10 +304,11 @@ impl<K> DirectDrag<K> {
         event: &PointerEvent,
         spec: &GlideSpec,
         reduced: bool,
+        can_pull: bool,
         ack_floor: impl FnOnce() -> u64,
     ) -> PullDragStep {
         let was_pulled = pull.is_pulled();
-        match pull.track(event) {
+        match pull.track_if(event, can_pull) {
             PullStep::Pending => PullDragStep::Pending,
             PullStep::Pulled => {
                 self.begin_drag(event.pos, event.pos, event.pos, spec, event.device_ns, event.now_ns);
@@ -314,7 +327,7 @@ impl<K> DirectDrag<K> {
     }
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 struct SettlingEntry<K, M> {
     drag: DirectDrag<K>,
     meta: M,
@@ -343,9 +356,9 @@ impl<K, M> DirectGlides<K, M> {
         self.entries.iter().any(|entry| pred(&entry.drag.payload))
     }
 
-    pub fn map_keys(&mut self, mut update: impl FnMut(&mut K)) {
+    pub fn for_each_mut(&mut self, mut update: impl FnMut(&mut K, &mut M)) {
         for entry in &mut self.entries {
-            update(&mut entry.drag.payload);
+            update(&mut entry.drag.payload, &mut entry.meta);
         }
     }
 
@@ -653,6 +666,7 @@ pub struct SheetTrack<K> {
     open: f32,
     reveal_gap: f32,
     contact: Option<PointerSource>,
+    press: Option<PressId>,
     press_pos: [f32; 2],
     moved: bool,
     axis: usize,
@@ -671,6 +685,7 @@ impl<K> SheetTrack<K> {
             open: initial.max(1.0),
             reveal_gap: 0.0,
             contact: None,
+            press: None,
             press_pos: [0.0; 2],
             moved: false,
             axis: 1,
@@ -681,6 +696,10 @@ impl<K> SheetTrack<K> {
     pub fn is_held(&self) -> bool { self.swipe.as_ref().is_some_and(DirectSwipe::is_held) }
     pub fn is_linked(&self) -> bool { self.link.is_some() }
     pub fn is_owned_by(&self, source: PointerSource) -> bool { self.is_held() && self.contact == Some(source) }
+    pub fn holds(&self, event: &PointerEvent) -> bool {
+        self.is_held() && self.press.map_or_else(|| self.contact == Some(event.source), |press| event.belongs_to(press))
+    }
+    pub fn press_id(&self) -> Option<PressId> { self.is_held().then_some(self.press).flatten() }
     pub fn motion_mode_at(&self, now_ns: u64) -> SheetMotionMode {
         if self.stop > 0 && !self.is_held() && !self.has_progress_link() && !self.settling(now_ns) { SheetMotionMode::Resize } else { self.mode }
     }
@@ -765,6 +784,7 @@ impl<K> SheetTrack<K> {
         let from = self.sample(now_ns);
         self.swipe = None;
         self.contact = None;
+        self.press = None;
         self.moved = false;
         self.chain_raw = None;
         self.settle.snap(target);
@@ -784,6 +804,7 @@ impl<K> SheetTrack<K> {
         let anchor = anchors_progress(p0).then_some((p0, current_extent));
         self.swipe = None;
         self.contact = None;
+        self.press = None;
         self.moved = false;
         self.chain_raw = None;
         self.stop = from_stop;
@@ -858,6 +879,7 @@ impl<K> SheetTrack<K> {
             self.settle = swipe.settle();
         }
         self.contact = None;
+        self.press = None;
         self.moved = false;
         self.chain_raw = None;
         if reduced {
@@ -884,6 +906,7 @@ impl<K> SheetTrack<K> {
         self.swipe = None;
         self.link = None;
         self.contact = None;
+        self.press = None;
         self.moved = false;
         self.chain_raw = None;
         self.stop = stop;
@@ -911,6 +934,7 @@ impl<K> SheetTrack<K> {
         self.settle = swipe.settle();
         self.swipe = Some(swipe);
         self.contact = None;
+        self.press = None;
         self.moved = false;
         self.chain_raw = None;
         true
@@ -920,11 +944,20 @@ impl<K> SheetTrack<K> {
         spec.reaches_full(self.sample(now_ns))
     }
 
-    pub fn begin_chain(&mut self, payload: K, source: PointerSource, device_ns: u64, now_ns: u64) -> bool {
-        if !self.press(payload, 0.0, 1.0, device_ns, now_ns) {
+    pub fn begin_chain(&mut self, payload: K, event: &PointerEvent, now_ns: u64) -> bool {
+        if event.yields_to(self.press_id()) {
             return false;
         }
-        self.contact = Some(source);
+        if self.is_held() {
+            self.swipe = None;
+            self.contact = None;
+            self.press = None;
+        }
+        if !self.press(payload, 0.0, 1.0, event.device_ns, now_ns) {
+            return false;
+        }
+        self.contact = Some(event.source);
+        self.press = Some(event.press_or_alloc());
         true
     }
 
@@ -972,6 +1005,7 @@ impl<K> SheetTrack<K> {
         let scroll_spec = began_by_scrolling.then(|| spec.clone().never_flinging_to_first_stop());
         let spec = scroll_spec.as_ref().unwrap_or(spec);
         self.contact = None;
+        self.press = None;
         self.moved = false;
         self.chain_raw = None;
         let Some(mut swipe) = self.swipe.take() else { return SheetTrackStep::Ignored };
@@ -987,6 +1021,7 @@ impl<K> SheetTrack<K> {
     pub fn finish_chain_at_full(&mut self, spec: &SettleSpec, source: PointerSource) -> bool {
         if !self.is_owned_by(source) { return false; }
         self.contact = None;
+        self.press = None;
         self.moved = false;
         self.chain_raw = None;
         self.swipe = None;
@@ -997,11 +1032,20 @@ impl<K> SheetTrack<K> {
     }
 
     pub fn begin_grip(&mut self, payload: K, event: &PointerEvent, axis: usize, sign: f32) -> bool {
+        if event.yields_to(self.press_id()) {
+            return false;
+        }
+        if self.is_held() {
+            self.swipe = None;
+            self.contact = None;
+            self.press = None;
+        }
         let axis = axis.min(1);
         if !self.press(payload, event.pos[axis], sign, event.device_ns, event.now_ns) {
             return false;
         }
         self.contact = Some(event.source);
+        self.press = Some(event.press_or_alloc());
         self.press_pos = event.pos;
         self.axis = axis;
         self.moved = matches!(event.gesture, Some(contact_gestures::Intent::Drag(_)));
@@ -1009,7 +1053,7 @@ impl<K> SheetTrack<K> {
     }
 
     pub fn grip_pointer(&mut self, spec: &SettleSpec, event: &PointerEvent, reduced: bool) -> SheetTrackStep {
-        if self.contact != Some(event.source) {
+        if !self.holds(event) {
             return SheetTrackStep::Ignored;
         }
         let Some(swipe) = self.swipe.as_mut() else { return SheetTrackStep::Ignored };
@@ -1032,6 +1076,7 @@ impl<K> SheetTrack<K> {
             }
             PointerPhase::Up => {
                 self.contact = None;
+                self.press = None;
                 let was_moved = std::mem::take(&mut self.moved);
                 if !was_moved {
                     swipe.cancel(spec, event.now_ns, reduced);
@@ -1054,6 +1099,7 @@ impl<K> SheetTrack<K> {
             }
             PointerPhase::Cancel | PointerPhase::Leave => {
                 self.contact = None;
+                self.press = None;
                 self.moved = false;
                 swipe.cancel(spec, event.now_ns, reduced);
                 self.settle = swipe.settle();
@@ -1071,6 +1117,7 @@ impl<K> SheetTrack<K> {
 
     pub fn cancel_active(&mut self, spec: &SettleSpec, now_ns: u64, reduced: bool) -> bool {
         self.contact = None;
+        self.press = None;
         self.moved = false;
         self.chain_raw = None;
         let Some(mut swipe) = self.swipe.take() else { return false };
@@ -1089,12 +1136,14 @@ impl<K> SheetTrack<K> {
                 self.stop = index;
                 self.swipe = None;
                 self.contact = None;
+                self.press = None;
                 self.moved = false;
                 self.reseat_to_settle(spec, event.now_ns, reduced);
             }
             SwipeStep::Cancelled => {
                 self.swipe = None;
                 self.contact = None;
+                self.press = None;
                 self.moved = false;
                 self.reseat_to_settle(spec, event.now_ns, reduced);
             }
@@ -1213,7 +1262,7 @@ where
 pub struct PageSwipeTrack<K> {
     settle: DragSettle,
     swipe: Option<DirectSwipe<()>>,
-    contact: Option<PointerSource>,
+    press: Option<PressId>,
     payload: Option<K>,
     committed: Option<bool>,
     generation: u64,
@@ -1225,12 +1274,13 @@ impl<K> Default for PageSwipeTrack<K> {
 
 impl<K> PageSwipeTrack<K> {
     pub fn new() -> Self {
-        Self { settle: DragSettle::at(0.0), swipe: None, contact: None, payload: None, committed: None, generation: 0 }
+        Self { settle: DragSettle::at(0.0), swipe: None, press: None, payload: None, committed: None, generation: 0 }
     }
 
     pub fn is_held(&self) -> bool { self.swipe.as_ref().is_some_and(DirectSwipe::is_held) }
-    pub fn is_owned_by(&self, source: PointerSource) -> bool {
-        self.is_held() && self.contact.is_none_or(|owner| owner == source)
+    pub fn press_id(&self) -> Option<PressId> { self.is_held().then_some(self.press).flatten() }
+    pub fn is_owned_by(&self, event: &PointerEvent) -> bool {
+        self.is_held() && self.press.is_none_or(|owner| event.belongs_to(owner))
     }
     pub fn settling(&self, now_ns: u64) -> bool { self.settle().settling(now_ns) }
     pub fn is_active(&self) -> bool { self.payload.is_some() || self.is_held() || self.settle.is_moving() }
@@ -1253,16 +1303,16 @@ impl<K> PageSwipeTrack<K> {
         let swipe = DirectSwipe::press_with_cancel((), origin, sign, initial, 0.0, device_ns, now_ns);
         self.settle = swipe.settle();
         self.swipe = Some(swipe);
-        self.contact = None;
+        self.press = None;
         self.payload = Some(payload);
         self.committed = None;
         self.generation = self.generation.wrapping_add(1);
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub fn press_owned(&mut self, payload: K, source: PointerSource, origin: f32, sign: f32, initial: f32, device_ns: u64, now_ns: u64) {
+    pub fn press_owned(&mut self, payload: K, press: PressId, origin: f32, sign: f32, initial: f32, device_ns: u64, now_ns: u64) {
         self.press_from(payload, origin, sign, initial, device_ns, now_ns);
-        self.contact = Some(source);
+        self.press = Some(press);
     }
 
     pub fn drag(&mut self, spec: &SettleSpec, along: f32, device_ns: u64, now_ns: u64, reduced: bool) -> Option<f32> {
@@ -1273,7 +1323,7 @@ impl<K> PageSwipeTrack<K> {
     }
 
     pub fn pointer(&mut self, spec: &SettleSpec, event: &PointerEvent, along: f32, reduced: bool) -> SwipeStep {
-        if let Some(owner) = self.contact && owner != event.source {
+        if let Some(owner) = self.press && !event.belongs_to(owner) {
             return SwipeStep::Ignored;
         }
         let Some(swipe) = self.swipe.as_mut() else { return SwipeStep::Ignored };
@@ -1283,13 +1333,13 @@ impl<K> PageSwipeTrack<K> {
             SwipeStep::Released { target, .. } => {
                 self.committed = Some(target != 0.0);
                 self.swipe = None;
-                self.contact = None;
+                self.press = None;
                 self.generation = self.generation.wrapping_add(1);
             }
             SwipeStep::Cancelled => {
                 self.committed = Some(false);
                 self.swipe = None;
-                self.contact = None;
+                self.press = None;
                 self.generation = self.generation.wrapping_add(1);
             }
             SwipeStep::Ignored | SwipeStep::Held | SwipeStep::Moved => {}
@@ -1299,7 +1349,7 @@ impl<K> PageSwipeTrack<K> {
 
     pub fn cancel(&mut self, spec: &SettleSpec, now_ns: u64, reduced: bool) -> bool {
         let Some(mut swipe) = self.swipe.take() else { return false };
-        self.contact = None;
+        self.press = None;
         swipe.cancel(spec, now_ns, reduced);
         self.settle = swipe.settle();
         self.committed = Some(false);
@@ -1313,7 +1363,7 @@ impl<K> PageSwipeTrack<K> {
         }
         let target = self.settle().target();
         self.swipe = None;
-        self.contact = None;
+        self.press = None;
         self.settle.snap(target);
         self.generation = self.generation.wrapping_add(1);
         true
@@ -1321,7 +1371,7 @@ impl<K> PageSwipeTrack<K> {
 
     pub fn retarget_home(&mut self, spec: &SettleSpec, now_ns: u64, reduced: bool) {
         let was_held = self.is_held();
-        self.contact = None;
+        self.press = None;
         if let Some(swipe) = self.swipe.take() {
             self.settle = swipe.settle();
         }
@@ -1339,7 +1389,7 @@ impl<K> PageSwipeTrack<K> {
     }
 
     pub fn rebase_after_commit(&mut self, delta: f32, spec: &SettleSpec, now_ns: u64, reduced: bool) {
-        self.contact = None;
+        self.press = None;
         if let Some(swipe) = self.swipe.take() {
             self.settle = swipe.settle();
         }
@@ -1360,7 +1410,7 @@ impl<K> PageSwipeTrack<K> {
 
     pub fn snap_home(&mut self) {
         self.swipe = None;
-        self.contact = None;
+        self.press = None;
         self.payload = None;
         self.committed = None;
         self.generation = self.generation.wrapping_add(1);
@@ -1500,7 +1550,8 @@ mod tests {
         ];
         for settle_on_leave in [false, true] {
             let mut slot = None;
-            let down = PointerEvent::from_source(mouse_primary, PointerPhase::Down, [100.0, 50.0], vp, 0);
+            let press = crate::PressId::alloc(mouse_primary);
+            let down = PointerEvent::from_source(mouse_primary, PointerPhase::Down, [100.0, 50.0], vp, 0).with_press_id(Some(press));
             let track = |slot: &mut Option<DirectDrag<()>>, ev: &PointerEvent, allow_start: bool| {
                 let start = || allow_start.then_some(((), [100.0, 50.0]));
                 if settle_on_leave {
@@ -1510,23 +1561,28 @@ mod tests {
                 }
             };
             assert_eq!(track(&mut slot, &down, true), Some(DirectStep::Down));
+            let mut held = [None; crate::dispatch::MAX_CAPTURED_PRESSES];
+            held[0] = Some(press.serial);
             for other in others {
                 for phase in [PointerPhase::Down, PointerPhase::Move, PointerPhase::Up, PointerPhase::Cancel, PointerPhase::Leave] {
-                    let ev = PointerEvent::from_source(other, phase, [320.0, 120.0], vp, 16 * MS).with_presses([Some(mouse_primary), None, None]);
+                    let ev = PointerEvent::from_source(other, phase, [320.0, 120.0], vp, 16 * MS).with_presses(held);
                     assert_eq!(track(&mut slot, &ev, true), None, "settle={settle_on_leave} {other:?} {phase:?} must be ignored");
                     assert!(slot.as_ref().is_some_and(DirectDrag::is_held));
                     assert_eq!(slot.as_ref().unwrap().current(), [100.0, 50.0]);
                 }
             }
-            let after_the_mouse_ended = PointerEvent::from_source(others[0], PointerPhase::Down, [320.0, 120.0], vp, 24 * MS);
+            let mut later_mouse = [None; crate::dispatch::MAX_CAPTURED_PRESSES];
+            later_mouse[0] = Some(crate::PressId::alloc(mouse_primary).serial);
+            let after_the_mouse_ended = PointerEvent::from_source(others[0], PointerPhase::Down, [320.0, 120.0], vp, 24 * MS).with_presses(later_mouse);
             assert_eq!(track(&mut slot.clone(), &after_the_mouse_ended, true), Some(DirectStep::Down));
-            let mv = PointerEvent::from_source(mouse_primary, PointerPhase::Move, [160.0, 50.0], vp, 32 * MS);
+            let mv = PointerEvent::from_source(mouse_primary, PointerPhase::Move, [160.0, 50.0], vp, 32 * MS).with_press_id(Some(press));
             assert_eq!(track(&mut slot, &mv, false), Some(DirectStep::Move));
             assert_eq!(slot.as_ref().unwrap().current(), [160.0, 50.0]);
-            let restart = PointerEvent::from_source(mouse_primary, PointerPhase::Down, [220.0, 50.0], vp, 40 * MS);
+            let restart_press = crate::PressId::alloc(mouse_primary);
+            let restart = PointerEvent::from_source(mouse_primary, PointerPhase::Down, [220.0, 50.0], vp, 40 * MS).with_press_id(Some(restart_press));
             assert_eq!(track(&mut slot, &restart, true), Some(DirectStep::Down));
             assert_eq!(slot.as_ref().unwrap().origin(), [220.0, 50.0]);
-            let up = PointerEvent::from_source(mouse_primary, PointerPhase::Up, [260.0, 50.0], vp, 48 * MS);
+            let up = PointerEvent::from_source(mouse_primary, PointerPhase::Up, [260.0, 50.0], vp, 48 * MS).with_press_id(Some(restart_press));
             assert!(matches!(track(&mut slot, &up, false), Some(DirectStep::Up(_))));
             assert!(slot.as_ref().is_some_and(DirectDrag::is_released));
         }
@@ -1824,7 +1880,8 @@ mod tests {
         let source = PointerSource::Touch { id: 1 };
         let release = |pulled: f32, began_by_scrolling: bool| {
             let mut track = SheetTrack::<u8>::new(320.0, 1);
-            assert!(track.begin_chain(1, source, 0, 0));
+            let down = PointerEvent::from_source(source, PointerPhase::Down, [0.0, 0.0], [400.0, 800.0], 0);
+            assert!(track.begin_chain(1, &down, 0));
             assert_eq!(track.post_scroll(&spec, source, -pulled, true, 8 * MS, 8 * MS, false), -pulled);
             let handoff = ReleaseHandoff { from: [320.0 - pulled, 0.0], velocity: [-3000.0, 0.0], start_ns: 16 * MS };
             match track.release_chain(&spec, source, handoff, began_by_scrolling, 16 * MS, false) {
@@ -2267,29 +2324,33 @@ mod tests {
         );
         let a = PointerSource::Touch { id: 1 };
         let b = PointerSource::Touch { id: 2 };
-        let ev = |source, phase, y, ms: u64| {
-            PointerEvent::from_source(source, phase, [100.0, y], [390.0, 844.0], ms * MS).with_device_ns(ms * MS)
+        let pa = PressId::alloc(a);
+        let pb = PressId::alloc(b);
+        let ev = |press: PressId, phase, y, ms: u64| {
+            PointerEvent::from_source(press.source, phase, [100.0, y], [390.0, 844.0], ms * MS)
+                .with_device_ns(ms * MS)
+                .with_press_id(Some(press))
         };
         let mut track = SheetTrack::new(300.0, 1);
-        track.begin_grip(1u8, &ev(a, PointerPhase::Down, 400.0, 10), 1, -1.0);
+        track.begin_grip(1u8, &ev(pa, PointerPhase::Down, 400.0, 10), 1, -1.0);
         assert!(track.is_held());
         assert_eq!(track.contact(), Some(a));
 
-        track.begin_grip(1u8, &ev(b, PointerPhase::Down, 500.0, 20), 1, -1.0);
+        track.begin_grip(1u8, &ev(pb, PointerPhase::Down, 500.0, 20).with_held(pa), 1, -1.0);
         assert_eq!(track.contact(), Some(a), "a competing begin_grip cannot take over an active drag");
 
-        assert_eq!(track.grip_pointer(&spec, &ev(b, PointerPhase::Move, 300.0, 30), true), SheetTrackStep::Ignored);
-        assert_eq!(track.grip_pointer(&spec, &ev(b, PointerPhase::Up, 300.0, 40), true), SheetTrackStep::Ignored);
+        assert_eq!(track.grip_pointer(&spec, &ev(pb, PointerPhase::Move, 300.0, 30).with_held(pa), true), SheetTrackStep::Ignored);
+        assert_eq!(track.grip_pointer(&spec, &ev(pb, PointerPhase::Up, 300.0, 40).with_held(pa), true), SheetTrackStep::Ignored);
         assert!(track.is_held());
 
-        assert_eq!(track.grip_pointer(&spec, &ev(a, PointerPhase::Move, 350.0, 50), true), SheetTrackStep::Moved);
+        assert_eq!(track.grip_pointer(&spec, &ev(pa, PointerPhase::Move, 350.0, 50), true), SheetTrackStep::Moved);
         assert!(track.sample(50 * MS) > 330.0);
-        assert!(matches!(track.grip_pointer(&spec, &ev(a, PointerPhase::Up, 350.0, 60), true), SheetTrackStep::Released { .. }));
+        assert!(matches!(track.grip_pointer(&spec, &ev(pa, PointerPhase::Up, 350.0, 60), true), SheetTrackStep::Released { .. }));
         assert!(!track.is_held());
 
         let mut bare = SheetTrack::new(300.0, 1);
         bare.press(1u8, 400.0, -1.0, 10 * MS, 10 * MS);
-        assert_eq!(bare.grip_pointer(&spec, &ev(b, PointerPhase::Up, 400.0, 20), true), SheetTrackStep::Ignored);
+        assert_eq!(bare.grip_pointer(&spec, &ev(pb, PointerPhase::Up, 400.0, 20), true), SheetTrackStep::Ignored);
         assert!(bare.is_held());
     }
 

@@ -296,6 +296,10 @@ impl<K: Copy + Eq + Hash> GridDrag<K> {
         self.held.as_ref().map(|held| (held.grabbed, held.reorder.ghost()))
     }
 
+    pub fn press_id(&self) -> Option<crate::PressId> {
+        self.held.as_ref().map(|held| held.reorder.press_id())
+    }
+
     pub fn contact(&self) -> Option<crate::PointerSource> {
         self.held.as_ref().map(|held| held.reorder.contact())
     }
