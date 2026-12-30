@@ -887,6 +887,16 @@ fn visual_visible_span(visual: &[PlacedUnit]) -> (usize, usize, f64) {
     (first_vis, last_vis + 1, w)
 }
 
+fn units_joined(units: &[Unit], left_u: usize, right_u: usize) -> bool {
+    if right_u == left_u + 1 {
+        units[left_u].joins_next || units[right_u].joins_prev
+    } else if left_u == right_u + 1 {
+        units[right_u].joins_next || units[left_u].joins_prev
+    } else {
+        false
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn apply_alignment_and_justify(
     visual: &mut [PlacedUnit],
@@ -954,8 +964,20 @@ pub(crate) fn apply_alignment_and_justify(
             && para_style.justification.unwrap_or(Justification::Auto) == Justification::Auto
         {
             let mut candidates: Vec<(usize, usize)> = (first_vis..vis_end)
-                .filter(|&i| units[visual[i].unit_index].safe_to_insert_tatweel)
-                .map(|i| (visual[i].unit_index, i))
+                .filter_map(|i| {
+                    let u_idx = visual[i].unit_index;
+                    let prev_u = u_idx.checked_sub(1)?;
+                    if !units[u_idx].safe_to_insert_tatweel
+                        || !units[prev_u].joins_next
+                        || !units[u_idx].joins_prev
+                    {
+                        return None;
+                    }
+                    let prev_vis = [i.wrapping_sub(1), i + 1]
+                        .into_iter()
+                        .find(|j| (first_vis..vis_end).contains(j) && visual[*j].unit_index == prev_u)?;
+                    Some((prev_u, prev_vis))
+                })
                 .collect();
             candidates.sort_by_key(|&(u_idx, _)| u_idx);
 
@@ -968,12 +990,13 @@ pub(crate) fn apply_alignment_and_justify(
                     .language
                     .as_deref()
                     .unwrap_or("und");
-                if let Some((growth, new_glyphs)) = probe_tatweel_growth(u, &shaped.display, lang)
-                    && growth <= slack + 1e-6
-                {
-                    visual[vis_idx].extra_justify += growth;
-                    visual[vis_idx].override_glyphs = Some(new_glyphs);
-                    slack -= growth;
+                if let Some((raw_growth, new_glyphs)) = probe_tatweel_growth(u, &shaped.display, lang) {
+                    let growth = raw_growth * visual[vis_idx].metrics.position_scale;
+                    if growth <= slack + 1e-6 {
+                        visual[vis_idx].extra_justify += growth;
+                        visual[vis_idx].override_glyphs = Some(new_glyphs);
+                        slack -= growth;
+                    }
                 }
             }
         }
@@ -993,12 +1016,11 @@ pub(crate) fn apply_alignment_and_justify(
             } else {
                 let gap_sites: Vec<usize> = (first_vis..(vis_end - 1))
                     .filter(|&i| {
-                        let u = &units[visual[i].unit_index];
-                        let nu = &units[visual[i + 1].unit_index];
-                        u.kind != UnitKind::Tab
-                            && nu.kind != UnitKind::Tab
-                            && !u.joins_next
-                            && !nu.joins_prev
+                        let li = visual[i].unit_index;
+                        let ri = visual[i + 1].unit_index;
+                        units[li].kind != UnitKind::Tab
+                            && units[ri].kind != UnitKind::Tab
+                            && !units_joined(units, li, ri)
                     })
                     .collect();
                 if !gap_sites.is_empty() {
