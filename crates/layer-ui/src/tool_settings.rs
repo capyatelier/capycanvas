@@ -115,7 +115,7 @@ impl ToolActionRow {
             Self::Flip => &[TransformFlipHorizontal, TransformFlipVertical],
             Self::Rotate => &[TransformRotateLeft, TransformRotateRight],
             Self::Completion => &[ApplyTransform, CancelTransform, CompleteSelection, CancelSelection],
-            Self::Brush => &[EditBrush, ResetBrush],
+            Self::Brush => &[ResetBrush, EditBrush],
         }
     }
     pub fn icon_only(self) -> bool { !matches!(self, Self::Completion | Self::Brush) }

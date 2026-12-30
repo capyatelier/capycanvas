@@ -9880,7 +9880,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             if self.state.command_available(CommandId::EditLastStroke) {
                 self.state.tool_actions.push(ToolSettingAction::new(CommandId::EditLastStroke, true));
             }
-            self.state.tool_actions.extend([CommandId::EditBrush, CommandId::ResetBrush].map(|command| ToolSettingAction::new(command, false)));
+            self.state.tool_actions.extend([CommandId::ResetBrush, CommandId::EditBrush].map(|command| ToolSettingAction::new(command, false)));
         }
         self.state.brush_changed = self.state.key_settings.is_some() && self.tools.has_changes(self.state.brush.preset);
         if self.layer_interaction.tool.selection_tool().is_some() && !self.selection_brush_active() {

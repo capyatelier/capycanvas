@@ -1591,7 +1591,7 @@ fn guide_bar_sits_at_the_tool_settings_place_under_ruler_and_move() {
 
     invoke(&mut s, CommandId::Brush);
     assert!(s.state.canvas_bar.is_none(), "painting tools leave the guide alone");
-    assert_eq!(actions(&s), [CommandId::SnapRulers, CommandId::EditLastStroke, CommandId::EditBrush, CommandId::ResetBrush]);
+    assert_eq!(actions(&s), [CommandId::SnapRulers, CommandId::EditLastStroke, CommandId::ResetBrush, CommandId::EditBrush]);
     invoke(&mut s, CommandId::Move);
     assert_eq!(s.state.canvas_bar.as_ref().map(|b| b.context.kind), Some(CanvasBarKind::Guide), "above the selection bar");
     assert_eq!(actions(&s), [CommandId::MoveLeaveCopy, CommandId::TransformSnapping, CommandId::ObjectAllLayers, CommandId::SnapRulers, CommandId::ShowRulers, CommandId::PauseRuler, CommandId::DeleteRuler]);

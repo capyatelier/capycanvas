@@ -502,7 +502,7 @@ fn reset_brush_ends_the_tool_panel_and_resets_with_brush_settings_closed() {
     s.dispatch(UiAction::SelectBrush { id: spray }).unwrap();
     let reset = |s: &UiSession<Recorder>| {
         let commands = s.state.tool_actions.iter().map(|action| action.command).collect::<Vec<_>>();
-        (commands.ends_with(&[CommandId::EditBrush, CommandId::ResetBrush]), s.state.commands.iter().find(|command| command.id == CommandId::ResetBrush).unwrap().enabled)
+        (commands.ends_with(&[CommandId::ResetBrush, CommandId::EditBrush]), s.state.commands.iter().find(|command| command.id == CommandId::ResetBrush).unwrap().enabled)
     };
     assert_eq!(reset(&s), (true, false));
     let spacing = |s: &UiSession<Recorder>| tool_settings::value(s.engine.configured_brush(), "spacing").unwrap();

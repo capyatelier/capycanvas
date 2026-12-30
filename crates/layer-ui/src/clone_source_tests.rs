@@ -38,8 +38,8 @@ fn clone_joins_the_sculpting_tools_with_its_options_and_a_source_in_view() {
         CommandId::CloneResetOffset,
         CommandId::CloneSourceArm,
         CommandId::EditLastStroke,
-        CommandId::EditBrush,
         CommandId::ResetBrush,
+        CommandId::EditBrush,
     ]);
     let source = s.engine.clone_source().point.unwrap();
     let [x, y, width, height] = s.state.camera.work_area;
@@ -252,7 +252,7 @@ fn healing_brushes_join_the_retouching_tools_and_spot_healing_needs_no_disc() {
     assert_eq!(s.engine.configured_brush().execution, layer_core::BrushExecution::SpotHeal);
     assert!(s.clone_disc().is_none(), "spot healing has no disc");
     let actions: Vec<_> = s.state.tool_actions.iter().map(|a| a.command).collect();
-    assert_eq!(actions, [CommandId::SelectionReference, CommandId::SelectionEditing, CommandId::EditLastStroke, CommandId::EditBrush, CommandId::ResetBrush]);
+    assert_eq!(actions, [CommandId::SelectionReference, CommandId::SelectionEditing, CommandId::EditLastStroke, CommandId::ResetBrush, CommandId::EditBrush]);
     assert!(s.command(CommandId::SelectionReference).enabled && s.command(CommandId::SelectionReference).selected);
     for command in [CommandId::CloneSourceArm, CommandId::CloneAligned, CommandId::CloneResetOffset] {
         assert!(!s.command(command).enabled);

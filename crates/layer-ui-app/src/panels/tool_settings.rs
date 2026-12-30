@@ -1951,6 +1951,34 @@ mod tests {
     }
 
     #[test]
+    fn edit_brush_stays_in_the_bottom_right_corner_of_the_tool_panel() {
+        let (mut session, mut host) = build_host();
+        session.dispatch(UiAction::SelectBrush { id: layer_core::DefaultBrushPreset::Paintbrush as u32 }).unwrap();
+        for (time, changed) in [(1, false), (2, true)] {
+            if changed { session.dispatch(UiAction::SetToolSetting { id: "hardness".into(), value: 0.3 }).unwrap(); }
+            let snap = snapshot_of(&mut session);
+            let [edit, reset] = [CommandId::EditBrush, CommandId::ResetBrush]
+                .map(|command| snap.controls.wrap_action(layer_ui::ControlSurface::ToolPanel, UiAction::Invoke { command }));
+            host.update_snapshot(Arc::new(snap), time);
+            host.build_scene([1400.0, 900.0], 1.0, Some(true), time);
+            let layout = host.latest_layout();
+            let parts: Vec<_> = layout.hits.iter().filter_map(|(rect, hit)| layout.parts.with_panel(*hit, |panel, part| {
+                (panel == Panel::ToolSettings).then(|| (*rect, part.button_action().cloned()))
+            }).flatten()).collect();
+            let find = |action: &Option<UiAction>| parts.iter().find(|(_, found)| action.is_some() && found == action).map(|(rect, _)| *rect);
+            let edit = find(&edit).unwrap();
+            let number = layout.hits.iter().filter_map(|(rect, hit)| layout.parts.with_panel(*hit, |panel, part| {
+                (panel == Panel::ToolSettings && matches!(part, PanelPart::NumericReadout { .. })).then_some(*rect)
+            }).flatten()).next().unwrap();
+            assert!((edit.max_x() - number.max_x()).abs() < 1.0, "{edit:?} ends with the numbers above it {number:?}");
+            match find(&reset) {
+                Some(reset) => assert!(changed && reset.max_x() < edit.x && reset.y == edit.y, "{reset:?} {edit:?}"),
+                None => assert!(!changed, "Reset shows once the brush has changes"),
+            }
+        }
+    }
+
+    #[test]
     fn mounted_picker_dropdown_activates_real_sample_size_and_calibration_omits_source() {
         let (mut session, mut host) = build_host();
         session.dispatch(UiAction::ColorPicker { action: ColorPickerAction::Toggle }).unwrap();

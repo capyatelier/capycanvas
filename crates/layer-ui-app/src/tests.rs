@@ -2840,7 +2840,7 @@ fn tool_panel_places_clickable_dynamics_after_the_numeric_captions() {
 }
 
 #[test]
-fn tool_panel_places_edit_brush_at_its_natural_width_and_forwards_activation() {
+fn tool_panel_places_edit_brush_at_its_natural_width_on_the_right_and_forwards_activation() {
     let (_, mut host, inv) = drawing_panel_fixture(WorkspacePreset::Illustrator);
     let panel = &inv.panels["ToolSettings"];
     let tree = host.build_accessibility_tree();
@@ -2850,7 +2850,7 @@ fn tool_panel_places_edit_brush_at_its_natural_width_and_forwards_activation() {
     let natural = natural_text_width("Edit Brush…", heading.size, heading.weight, false);
     let expected = natural + 16. + 6. + 2. * 6.;
     assert!((edit.width() - f64::from(expected)).abs() <= 1. && (edit.height() - 26.).abs() <= 1., "Edit Brush {edit:?}, natural width {expected}");
-    assert!((edit.x0 - f64::from(panel.rect[0] + layer_ui::PANEL_CONTROL_METRICS.inset)).abs() <= 1.);
+    assert!((edit.x1 - f64::from(panel.rect[0] + panel.rect[2] - layer_ui::PANEL_CONTROL_METRICS.inset)).abs() <= 1.);
     let click = a11y_action(&mut host, accesskit::Action::Click, *button, None, 1);
     assert!(click.ui_actions().any(|a| matches!(a, UiAction::Control { input: layer_ui::ControlInput::Activate { .. } })));
 }

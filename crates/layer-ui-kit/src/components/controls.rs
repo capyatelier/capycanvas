@@ -2332,7 +2332,18 @@ pub fn paint_tool_controls<T, O>(
     let m = &theme.metrics;
     let gap = m.spacing.sm;
     let count = items.len().max(1);
-    let mut next_x = rect.x;
+    let mut right = rect.max_x();
+    let mut brush_buttons: Vec<_> = items.iter().rev().filter(|_| matches!(style, ToolControlStyle::ActionRow { kind: ToolActionRow::Brush })).map(|item| {
+        let edit = item.choice.command() == Some(CommandId::EditBrush);
+        let font = if edit { m.typography.header } else { m.typography.body };
+        let text = ctx.measure_text(item.choice.label(), font, None).width.ceil();
+        let icon = if item.choice.icon().is_some() { m.icon.md + m.spacing.md } else { 0. };
+        let dot = if edit && item.choice.changed() { BRUSH_SETTING_DOT_SIZE + m.spacing.md } else { 0. };
+        let width = (text + icon + dot + 2. * PANEL_CONTROL_METRICS.field_padding).min((right - rect.x).max(0.));
+        let r = Rect::new(right - width, rect.y, width, m.control_height);
+        right = r.x - gap;
+        r
+    }).collect();
     items.iter().enumerate().map(|(index, item)| {
         let r = match style {
             ToolControlStyle::Grid { columns } => Grid::new(columns.max(1), tsm::SEG_BTN_SIZE).gap(gap, gap)
@@ -2341,17 +2352,7 @@ pub fn paint_tool_controls<T, O>(
                 let w = (rect.width / count as f32).max(tbm::OPTION_SEG_MIN_SIZE);
                 Rect::new(rect.x + index as f32 * w, rect.y, w, rect.height)
             }
-            ToolControlStyle::ActionRow { kind: ToolActionRow::Brush } => {
-                let edit = item.choice.command() == Some(CommandId::EditBrush);
-                let font = if edit { m.typography.header } else { m.typography.body };
-                let text = ctx.measure_text(item.choice.label(), font, None).width.ceil();
-                let icon = if item.choice.icon().is_some() { m.icon.md + m.spacing.md } else { 0. };
-                let dot = if edit && item.choice.changed() { BRUSH_SETTING_DOT_SIZE + m.spacing.md } else { 0. };
-                let width = (text + icon + dot + 2. * PANEL_CONTROL_METRICS.field_padding).min((rect.max_x() - next_x).max(0.));
-                let r = Rect::new(next_x, rect.y, width, m.control_height);
-                next_x = r.max_x() + gap;
-                r
-            }
+            ToolControlStyle::ActionRow { kind: ToolActionRow::Brush } => brush_buttons.pop().unwrap_or(rect),
             ToolControlStyle::ActionRow { .. } => {
                 let w = ((rect.width - gap * count.saturating_sub(1) as f32) / count as f32).max(tsm::SEG_BTN_SIZE);
                 Rect::new(rect.x + index as f32 * (w + gap), rect.y, w, rect.height)

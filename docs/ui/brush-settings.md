@@ -251,8 +251,8 @@ discrete edits through `SetToolSetting` and `ResetToolSetting`.
   each with up to two pen input glyphs, then "+n", and the pen's band. As in
   Clip Studio Paint, a row that can follow the pen but has no dynamics shows the
   faint pen instead; the glyphs or the pen open the same pop-up as in Brush
-  Settings (`ToolSettingDetails::dynamics`). A footer follows with Edit Brush…, marked with a dot while the brush
-  has changes (`UiState::brush_changed`), and, once it has changes, Reset
+  Settings (`ToolSettingDetails::dynamics`). A footer follows with Edit Brush… at the right, marked with a dot while the brush
+  has changes (`UiState::brush_changed`), and, once it has changes, Reset before it
   (`tool_action_label`; command search keeps Reset Brush), which works with the
   editor closed (`ToolActionRow::Brush` hides its disabled
   commands). The eye on each other row and on Taper shows that control in Main
