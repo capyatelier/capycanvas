@@ -133,6 +133,23 @@ impl HeldKey {
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ModifierReports { state_before_key: [bool; 4] }
+impl ModifierReports {
+    pub fn held_after(&mut self, keysym: u32, pressed: bool, mut reported: KeyModifiers) -> KeyModifiers {
+        let Some(family) = ModifierKeys::family(keysym) else { return reported };
+        let held = &mut *[&mut reported.shift, &mut reported.ctrl, &mut reported.alt, &mut reported.logo][family];
+        let state_before_key = &mut self.state_before_key[family];
+        if pressed {
+            *state_before_key |= !*held;
+            *held = true;
+        } else if std::mem::take(state_before_key) {
+            *held = false;
+        }
+        reported
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ModifierKeys { held: [bool; 4] }
 impl ModifierKeys {
     const KEYSYMS: [u32; 4] = [KEYSYM_SHIFT_L, KEYSYM_CONTROL_L, KEYSYM_ALT_L, KEYSYM_SUPER_L];
@@ -922,6 +939,21 @@ mod context_menu_keys {
         assert_eq!(routed(&mut keys_and_state, vec![held(all)]), ["m1111", "+Shift_L", "+Control_L", "+Alt_L", "+Super_L"]);
         assert_eq!(routed(&mut ModifierKeys::default(), vec![press(0xffe7, none), held(KeyModifiers { logo: true, ..none }), press(0xffed, none)]),
             ["+Super_L", "m0001", "+Hyper_L"]);
+    }
+
+    #[test]
+    fn a_modifier_ends_with_its_key_when_a_keyboard_reports_the_state_before_the_key() {
+        let shift = KeyModifiers { shift: true, ..KeyModifiers::default() };
+        let after = |keys: &[(bool, bool)]| {
+            let mut reports = ModifierReports::default();
+            keys.iter().map(|&(pressed, shift)| reports.held_after(KEYSYM_SHIFT_L, pressed, KeyModifiers { shift, ..KeyModifiers::default() }).shift).collect::<Vec<_>>()
+        };
+        assert_eq!(after(&[(true, true), (false, false)]), [true, false], "a real keyboard");
+        assert_eq!(after(&[(true, false), (false, true)]), [true, false], "one tap on the Shift of Android's keyboard");
+        assert_eq!(after(&[(true, false), (false, true), (true, true), (false, false)]), [true, false, true, false], "two taps turn its caps lock on");
+        assert_eq!(after(&[(true, false), (true, true), (false, true)]), [true, true, false], "a key that repeats while it is held");
+        assert_eq!(after(&[(true, true), (false, true)]), [true, true], "sticky keys keep Shift after it is released");
+        assert_eq!(ModifierReports::default().held_after(u32::from('a'), true, shift), shift);
     }
 
     #[test]

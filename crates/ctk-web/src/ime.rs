@@ -1,8 +1,9 @@
 use std::ops::Range;
 
 use ctk::text_edit::{
-    KEYSYM_BACKSPACE, KEYSYM_DELETE, KEYSYM_DOWN, KEYSYM_END, KEYSYM_ESCAPE, KEYSYM_HOME, KEYSYM_ISO_LEFT_TAB, KEYSYM_LEFT,
-    KEYSYM_MENU, KEYSYM_PAGE_DOWN, KEYSYM_PAGE_UP, KEYSYM_RETURN, KEYSYM_RIGHT, KEYSYM_TAB, KEYSYM_UP,
+    KEYSYM_ALT_L, KEYSYM_BACKSPACE, KEYSYM_CONTROL_L, KEYSYM_DELETE, KEYSYM_DOWN, KEYSYM_END, KEYSYM_ESCAPE, KEYSYM_HOME,
+    KEYSYM_ISO_LEFT_TAB, KEYSYM_LEFT, KEYSYM_MENU, KEYSYM_PAGE_DOWN, KEYSYM_PAGE_UP, KEYSYM_RETURN, KEYSYM_RIGHT, KEYSYM_SHIFT_L,
+    KEYSYM_SUPER_L, KEYSYM_TAB, KEYSYM_UP,
 };
 use ctk::{KeyEnd, KeyEvent, KeyModifiers, KeyPhase, KeyPress, PrimaryModifier, TextFieldKind};
 use ctk_scene::Rect;
@@ -368,6 +369,16 @@ fn physical_char(code: &str) -> Option<char> {
         "Slash" => '/',
         _ => return None,
     })
+}
+
+pub(crate) fn modifier_keysym(key: &str) -> Option<u32> {
+    match key {
+        "Shift" => Some(KEYSYM_SHIFT_L),
+        "Control" => Some(KEYSYM_CONTROL_L),
+        "Alt" => Some(KEYSYM_ALT_L),
+        "Meta" => Some(KEYSYM_SUPER_L),
+        _ => None,
+    }
 }
 
 fn named_keysym(key: &str, modifiers: KeyModifiers) -> Option<u32> {

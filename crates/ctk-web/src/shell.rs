@@ -15,10 +15,10 @@ use crate::surface_policy::{
 use crate::wheel_pinch::{PinchStep, RawWheelPinchEvent, WebWheelPinch, WheelDecision};
 use ctk_loop::{ExitNotice, Handled, LoopBody, LoopWaker, ShellJoin};
 use content_input::{Axes, DeviceFeatures, InputDevice};
-use ctk::{KeyModifiers, MouseButton};
+use ctk::{KeyModifiers, ModifierReports, MouseButton};
 use crate::ime::{
     CompositionDrop, DomText, FieldWindow, ShowFocus, TapFocus, TextareaBox, WebTextInput, FIELD_LETTER_SQUEEZE, caret_inside,
-    composition_cursor, diff_field_edit, keyboard_attributes, paragraph_window, should_blur_before_focus, textarea_layout,
+    composition_cursor, diff_field_edit, keyboard_attributes, modifier_keysym, paragraph_window, should_blur_before_focus, textarea_layout,
 };
 use ctk_runtime::ime::{ImeComposer, KeyboardRequest};
 use ctk_runtime::lifecycle::Lifecycle;
@@ -193,6 +193,7 @@ struct WebShell {
     gesture_rotation: f32,
     gesture_scale: f32,
     wheel_pinch: WebWheelPinch,
+    modifier_reports: ModifierReports,
     safe_area: Option<[web_sys::HtmlElement; 2]>,
     _listeners: Vec<Listener>,
     _resize: Option<ResizeWatch>,
@@ -282,6 +283,7 @@ impl RuntimePlatform<WebEmbedded> for WebPlatform {
             gesture_rotation: 0.0,
             gesture_scale: 1.0,
             wheel_pinch: WebWheelPinch::new(crate::browser::browser_wheel_pinch_decoder()),
+            modifier_reports: ModifierReports::default(),
             safe_area,
             _listeners: listen(&root, &document, &text),
             text,
@@ -1327,7 +1329,10 @@ impl WebShell {
         let code = event.code();
         let ended = self.wheel_pinch.on_key(&key, &code, pressed, event.ctrl_key());
         self.finish_wheel_pinch(ended);
-        let modifiers = held_modifiers(self.keyboard, [event.ctrl_key(), event.shift_key(), event.alt_key(), event.meta_key()]);
+        let mut modifiers = held_modifiers(self.keyboard, [event.ctrl_key(), event.shift_key(), event.alt_key(), event.meta_key()]);
+        if let Some(keysym) = modifier_keysym(&key) {
+            modifiers = self.modifier_reports.held_after(keysym, pressed, modifiers);
+        }
         let converted = DomText::Key {
             key: &key,
             code: &code,

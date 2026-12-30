@@ -6,6 +6,7 @@ use crate::lifecycle::{AndroidSample, Attachment, CurrentActivity, DrawableTarge
 use crate::motion::{EventQueue, MotionEvent};
 use crate::placement::pack_placement_command;
 use crate::services::{ChooserIntent, ClipContents};
+use ctk::ModifierReports;
 use ctk_runtime::ime::KeyboardRequest;
 use ctk_runtime::services::{Completion, DataPayload, DragSession, DropPhase, FileChoice, FileHandle, PlatformFile, ReadSeek, ServiceError};
 use ctk_runtime::state::{PinnedPresentation, RuntimeCore};
@@ -110,6 +111,7 @@ pub(crate) struct Host {
     inbox: Mutex<Inbox>,
     accessibility: Mutex<Weak<Mutex<AccessibilityState>>>,
     choices: Mutex<Choices>,
+    modifier_reports: Mutex<ModifierReports>,
 }
 
 static HOST: OnceLock<Host> = OnceLock::new();
@@ -705,6 +707,7 @@ fn attach(env: &mut JNIEnv, class: &JClass, surfaces: &JObjectArray) -> Result<(
         inbox: Mutex::default(),
         accessibility: Mutex::default(),
         choices: Mutex::default(),
+        modifier_reports: Mutex::default(),
     };
     HOST.set(host).map_err(|_| "The Android shell is already attached".into())
 }
@@ -1159,7 +1162,7 @@ pub extern "system" fn Java_art_capycanvas_ctk_CtkShell_nativeKey(
 ) -> jboolean {
     crate::jni_entry(0, || {
         let Some(host) = HOST.get() else { return 0 };
-        match crate::ime::key_event(key_code, unicode as u32, meta, down != 0, repeat) {
+        match crate::ime::key_event(&mut host.modifier_reports.lock().unwrap(), key_code, unicode as u32, meta, down != 0, repeat) {
             Some(key) => {
                 host.post(ShellEvent::Key(key));
                 1

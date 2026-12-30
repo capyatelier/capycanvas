@@ -1,8 +1,9 @@
 use ctk::text_edit::{
-    KEYSYM_BACKSPACE, KEYSYM_DELETE, KEYSYM_DOWN, KEYSYM_END, KEYSYM_ESCAPE, KEYSYM_HOME, KEYSYM_ISO_LEFT_TAB, KEYSYM_KP_ENTER,
-    KEYSYM_LEFT, KEYSYM_MENU, KEYSYM_PAGE_DOWN, KEYSYM_PAGE_UP, KEYSYM_RETURN, KEYSYM_RIGHT, KEYSYM_TAB, KEYSYM_UP,
+    KEYSYM_ALT_L, KEYSYM_BACKSPACE, KEYSYM_CONTROL_L, KEYSYM_DELETE, KEYSYM_DOWN, KEYSYM_END, KEYSYM_ESCAPE, KEYSYM_HOME,
+    KEYSYM_ISO_LEFT_TAB, KEYSYM_KP_ENTER, KEYSYM_LEFT, KEYSYM_MENU, KEYSYM_PAGE_DOWN, KEYSYM_PAGE_UP, KEYSYM_RETURN, KEYSYM_RIGHT,
+    KEYSYM_SHIFT_L, KEYSYM_SUPER_L, KEYSYM_TAB, KEYSYM_UP,
 };
-use ctk::{KeyEnd, KeyEvent, KeyModifiers, KeyPhase, KeyPress, TextFieldKind};
+use ctk::{KeyEnd, KeyEvent, KeyModifiers, KeyPhase, KeyPress, ModifierReports, TextFieldKind};
 use ctk_runtime::ime::{ImeComposer, ImeEdit};
 
 pub(crate) const CONNECTION_PREEDIT: i32 = 0;
@@ -41,7 +42,7 @@ pub(crate) fn connection_edit(kind: i32, text: String, before: i32, after: i32) 
     })
 }
 
-pub(crate) fn key_event(key_code: i32, unicode: u32, meta: i32, down: bool, repeat: i32) -> Option<KeyEvent> {
+pub(crate) fn key_event(reports: &mut ModifierReports, key_code: i32, unicode: u32, meta: i32, down: bool, repeat: i32) -> Option<KeyEvent> {
     let modifiers = KeyModifiers {
         shift: meta & META_SHIFT_ON != 0,
         alt: meta & META_ALT_ON != 0,
@@ -49,8 +50,15 @@ pub(crate) fn key_event(key_code: i32, unicode: u32, meta: i32, down: bool, repe
         logo: meta & META_META_ON != 0,
         ..KeyModifiers::default()
     };
-    if matches!(key_code, 57..=60 | 113 | 114 | 117 | 118) {
-        return Some(KeyEvent::Modifiers(modifiers));
+    let modifier = match key_code {
+        57 | 58 => Some(KEYSYM_ALT_L),
+        59 | 60 => Some(KEYSYM_SHIFT_L),
+        113 | 114 => Some(KEYSYM_CONTROL_L),
+        117 | 118 => Some(KEYSYM_SUPER_L),
+        _ => None,
+    };
+    if let Some(keysym) = modifier {
+        return Some(KeyEvent::Modifiers(reports.held_after(keysym, down, modifiers)));
     }
     let shortcut = modifiers.shortcut();
     let (keysym, utf8) = match named_keysym(key_code, modifiers) {
@@ -174,6 +182,8 @@ mod tests {
     fn ime_k_android_hardware_keys_become_key_events() {
         let plain = KeyModifiers::default();
         let press = |keysym, utf8: &str, modifiers| Some(KeyEvent::from(KeyPress { keysym, utf8: utf8.into(), modifiers }));
+        let mut reports = ModifierReports::default();
+        let mut key_event = |key_code, unicode, meta, down, repeat| super::key_event(&mut reports, key_code, unicode, meta, down, repeat);
         assert_eq!(key_event(66, 0, 0, true, 0), press(KEYSYM_RETURN, "", plain));
         assert_eq!(key_event(29, u32::from('a'), 0, true, 0), press(u32::from(b'a'), "a", plain));
         assert_eq!(key_event(29, u32::from('a'), 0, false, 0), Some(KeyEvent::End(KeyEnd::Released(u32::from(b'a')))));
@@ -181,12 +191,13 @@ mod tests {
         assert_eq!(key_event(31, u32::from('C'), META_CTRL_ON | META_SHIFT_ON, true, 0), press(u32::from(b'c'), "", KeyModifiers { shift: true, ..ctrl }));
         assert_eq!(key_event(33, u32::from('é'), 0, true, 0), press(0xe9, "é", plain));
         assert_eq!(key_event(33, u32::from('€'), META_ALT_ON, true, 0), press(0x0100_20ac, "€", plain));
-        assert_eq!(key_event(59, 0, META_SHIFT_ON, true, 0), Some(KeyEvent::Modifiers(KeyModifiers { shift: true, ..plain })));
-        for (key_code, meta, held) in [(57, META_ALT_ON, KeyModifiers { alt: true, ..plain }), (58, 0, plain), (113, META_CTRL_ON, KeyModifiers { ctrl: true, ..plain }), (118, 0, plain)] {
-            for down in [true, false] {
-                assert_eq!(key_event(key_code, 0, meta, down, 0), Some(KeyEvent::Modifiers(held)), "{key_code} {down}");
-            }
+        let shift = KeyModifiers { shift: true, ..plain };
+        for (key_code, meta, held) in [(57, META_ALT_ON, KeyModifiers { alt: true, ..plain }), (60, META_SHIFT_ON, shift), (113, META_CTRL_ON, ctrl), (118, META_META_ON, KeyModifiers { logo: true, ..plain })] {
+            assert_eq!(key_event(key_code, 0, meta, true, 0), Some(KeyEvent::Modifiers(held)), "{key_code}");
+            assert_eq!(key_event(key_code, 0, 0, false, 0), Some(KeyEvent::Modifiers(plain)), "{key_code}");
         }
+        assert_eq!(key_event(59, 0, 0, true, 0), Some(KeyEvent::Modifiers(shift)), "the on-screen Shift reports the state before it");
+        assert_eq!(key_event(59, 0, META_SHIFT_ON, false, 0), Some(KeyEvent::Modifiers(plain)));
         assert_eq!(key_event(4, 0, 0, true, 0), None);
         assert!(matches!(key_event(67, 0, 0, true, 2), Some(KeyEvent::Press { phase: KeyPhase::Repeat, .. })));
     }

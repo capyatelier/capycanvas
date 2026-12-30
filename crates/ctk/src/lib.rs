@@ -144,7 +144,7 @@ pub use style::{
 pub use swipe::{SwipeReveal, claims_swipe, swipe_progress};
 pub use text_edit::{
     ClipboardCommand, ImeCursorState, ImeEvent, InlineEditResult, InlineEditorGeometry, InlineTextEditor,
-    HeldKey, KeyEnd, KeyEvent, KeyModifiers, KeyName, KeyPhase, KeyPress, KeyRepeat, ModifierKeys, PrimaryModifier,
+    HeldKey, KeyEnd, KeyEvent, KeyModifiers, KeyName, KeyPhase, KeyPress, KeyRepeat, ModifierKeys, ModifierReports, PrimaryModifier,
     keysym_eq_ignore_case,
 };
 pub use tree::{
