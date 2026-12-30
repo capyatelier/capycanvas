@@ -71,9 +71,6 @@ foreach($line in $tree){
                 if($digest -ne $expected){throw "Original $key license checksum differs"}
                 Copy-Notice $notice "Cargo/$key/LICENSE-MIT"
             }
-            {$_ -in @('atomig-macro-0.4.0','simd_helpers-0.1.0')} {
-                Copy-Notice (Join-Path $repo "apps/layer-windows-gpu/packaging/notices/$key-MIT.txt") "Cargo/$key/LICENSE-MIT"
-            }
             {$_ -match '^accesskit(_\w+)?-'} {
                 Copy-Notice (Join-Path $repo 'apps/layer-windows-gpu/packaging/notices/accesskit-MIT.txt') "Cargo/$key/LICENSE-MIT"
                 Copy-Notice (Join-Path $repo 'apps/layer-windows-gpu/packaging/notices/accesskit-LICENSE.chromium') "Cargo/$key/LICENSE.chromium"
@@ -82,7 +79,11 @@ foreach($line in $tree){
             'spirv-0.4.0+sdk-1.4.341.0' {
                 Copy-Notice (Join-Path $repo 'LICENSE-APACHE') "Cargo/$key/LICENSE-APACHE"
             }
-            default {throw "No reviewed license text for $key ($license)"}
+            default {
+                $notice=Join-Path $repo "apps/layer-windows-gpu/packaging/notices/$key-MIT.txt"
+                if(!(Test-Path -LiteralPath $notice -PathType Leaf)){throw "No reviewed license text for $key ($license)"}
+                Copy-Notice $notice "Cargo/$key/LICENSE-MIT"
+            }
         }
     }
     foreach($notice in $notices){Copy-Notice $notice.FullName ("Cargo/$key/"+$notice.FullName.Substring($source.Length+1))}

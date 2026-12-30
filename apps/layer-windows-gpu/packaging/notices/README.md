@@ -15,6 +15,16 @@ entries supplement the exact locally resolved Windows dependency tree.
   SHA-256: 23f18e03dc49df91622fe2a76176497404e46ced8a715d9d2b67a7446571cca3 (LICENSE-MIT),
   845022e0c1db1abb41a6ba4cd3c4b674ec290f3359d9d3c78ae558d4c0ed9308 (LICENSE.chromium).
 
+- i_overlay 9.5.0: the MIT option at
+  [its crate source commit](https://github.com/iShape-Rust/iOverlay/blob/84c5fb14931eebbdcf52175daa81b206fadbdfce/LICENSE-MIT).
+  SHA-256: 260cc580f53a756821a0f35475e2cd6da790f8fed0efc058252fe1bed8f2689e.
+- i_key_sort 0.12.0: the MIT notice at
+  [its crate source commit](https://github.com/iShape-Rust/iKeySort/blob/688424e09b7758d04e62e350160d164c7384f54b/LICENSE).
+  SHA-256: 47e00f18b265d350a2860d3899f17dd1c7689b966545e929df8ffa7033f5acdc.
+- wuff 0.2.10: the MIT notice at
+  [its crate source commit](https://github.com/nicoburns/wuff/blob/0bb77cb3448100b8f560abf796014c8b85d75e23/LICENSE).
+  SHA-256: 4b373ba4395e35d44ba1f41202c179b57ca3c5ba5e4a1aaafa1547aede7e1eb7.
+
 The Apache entry uses the repository's unmodified Apache-2.0 license text.
 The collector also includes Rust's installed standard-library copyright report,
 NuGet license/notice files, the Visual C++ redistribution list, and the project's
