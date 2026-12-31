@@ -222,14 +222,14 @@ feedback between those six. Strength is a function of distance traveled, not sta
 count, and the averaging radius grows with its square root. Many short passes
 therefore blend about as widely as one long one.
 
-Oils and gouache carry a 64 × 64 half-float image of the paint on the tip. It
+Oils and gouache carry a 64 × 64 image of the paint on the tip. It
 turns with the brush, so one side can hold blue while the other stays yellow.
 
 Pigment mixing uses single-constant Kubelka–Munk on five spectral bands fitted to
 [Spectral.js](https://github.com/rvanwijnen/spectral.js) data. Mixing RGB values
-directly can't turn blue and yellow into green. Five bands can't represent every
-color, so the remainder travels alongside and is added back. Unmixed paint returns exactly the
-color that went in, including HDR and out-of-gamut values.
+directly can't turn blue and yellow into green. Reflectance stops at 0 and 1, so the
+part of a color outside that range travels alongside and is added back. Unmixed paint
+returns exactly the color that went in, including HDR and out-of-gamut values.
 
 ### Watercolor: two coupled solvers
 
@@ -272,7 +272,7 @@ never replays the simulation.
 
 More: [dry media](internals/dry-media.md) and
 [why it was chosen](history/brushes/dry-media-contact.md),
-[stamps](internals/stamps.md), [blenders](reference/gpu-brush-engine.md),
+[stamps](internals/stamps.md), [blending](internals/blending.md),
 [watercolor](internals/watercolor.md).
 
 ## ctk

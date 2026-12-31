@@ -158,68 +158,25 @@ The full brush retains three kinds of state.
 - motion-derived displacement;
 - conservative damage and the source region needed by filtering.
 
-Smudge and the blenders other than Dither compose one backtrace per destination pixel and
-contact chunk, then mix toward a field chosen by the blender kind:
+Smudge and the blenders other than Dither compose up to six contacts into one
+backtrace and one read of the canvas. [Blending and mixing
+paint](../internals/blending.md) gives the equations, the chunk limits and the
+fields. The kinds also keep these rules:
 
-```text
-a_i(x)        = tip_coverage_i(x) × flow_i
-exposure      = Σ a_i × |motion_i| / short_axis_diameter_i
-amount        = 1 - exp(-rate × exposure)
-trace         = x - clamp(Σ motion_i × pull × a_i × lane_i(x), 128 px)
-radius        = min(reach × diameter × sqrt(rate × exposure / amount), 112 px)
-field         = blender_field(kind, x, trace, radius)   // in the mixing space
-alpha_new(x)  = alpha_old(x) + max(alpha_field - alpha_old(x), 0) × amount
-color_share   = amount × min(alpha_field, 1) / alpha_new(x)
-color_new(x)  = mix_in_mixing_space(color_old(x), color_field, color_share)
-canvas_new(x) = color_new(x) × alpha_new(x)
-```
-
-Alpha rises toward the field's alpha at the rate the colour mixes and never
-falls, so consecutive chunks compose like one longer pass: two passes at half
-the exposure raise alpha as far as one full pass. Paint pulled into
-transparency therefore fades smoothly instead of banding at the chunk spacing.
-Colour shares account for the resulting coverage. Empty pickup leaves the
-destination unchanged; an empty destination takes the field's straight colour.
-Colour division uses the actual positive normal alpha.
-
-A kind that touches paper, with Texture strength above 0, compiles a paper
-variant of its kernel. It reads the paper once per pixel after the contact loop
-and evaluates the dry-media contact `C` with the chunk's peak pressure and the
-tip's gain, engagement and recess; `C` scales the exposure and the trace before
-the field is sampled ([decision record](../history/brushes/paper-aware-blenders.md)).
-The variant takes eleven colour taps instead of twelve, so it issues as many
-texture reads as the paper-blind kernel; the Bristle Blender's two jittered side
-samples read the nearest pixel. Smudge kernels never multiply the
-footprint by grain. Soft kernels compiled for a brush that sets a lift, which
-only the Tissue and Chamois do, lower the result by `(1 − exp(−lift · exposure)) · opacity`.
-
-Exposure counts distance travelled, so spacing changes neither how far paint
-moves nor how much it blends. The radius grows with the square root of
-exposure, so one pass averages as widely as the many short passes it replaces.
-Each kind compiles its own page kernel from
-[`material_blend.wgsl`](../../crates/layer-render-wgpu/src/material_blend.wgsl),
-selected by the module constant `BLENDER`: disc averages for Soft, Blur and Hue,
-frequency separation for Texture-Keeping,
-a clamped Catmull-Rom backtrace for the Knife, a six-sector patch average behind
-each bristle for Painterly, Voronoi cells for Crystal, curl-noise advection for
-Marbling, a structure-tensor streamline for Comb.
-The 128 px trace and 112 px radius keep
-every sample inside the page's 3×3 neighbourhood, so these kernels need no
-gather, and a sample inside the page's own texture skips the neighbourhood
-switch. Only the Tissue's and Chamois's lift lowers alpha.
-
-Texture-Keeping divides its frequency bands by their
-actual coverage. Hue preserves extended RGB until native publication, and
-Comb uses the document profile's luminance coefficients.
-Painterly drags the paint behind each bristle, then averages a patch around it
-from a blended center and twelve reads around it. Six overlapping sectors share
-the center, and the most even ones weigh most, so a patch stops at an edge.
-Variance is measured against the brightest read above 1, so HDR paint blends like
-SDR paint; paint above 1 takes a second pass. All reads go through one loop,
-because unrolled reads run many times slower on Mali. Detail sets the
-patch size and the number of bristles, and is saved as the reach: 100% down to
-6.25% of Size, halving every quarter of the slider. Strength sets how far the
-paint moves.
+- The paper variant takes eleven color taps instead of twelve, so it issues as
+  many texture reads as the paper-blind kernel. The Bristle Blender's two
+  jittered side samples read the nearest pixel.
+- Only the Tissue's and Chamois's lift lowers alpha, by
+  `(1 − exp(−lift · exposure)) · opacity`.
+- Texture-Keeping divides its frequency bands by their actual coverage. Hue
+  preserves extended RGB until native publication, and Comb uses the document
+  profile's luminance coefficients.
+- Painterly measures variance against the brightest read above 1, so HDR paint
+  blends like SDR paint; paint above 1 takes a second pass. All reads go through
+  one loop, because unrolled reads run many times slower on Mali. Detail sets
+  the patch size and the number of bristles, and is saved as the reach: 100% down
+  to 6.25% of Size, halving every quarter of the slider. Strength sets how far
+  the paint moves.
 
 Dither uses [`material_dither.wgsl`](../../crates/layer-render-wgpu/src/material_dither.wgsl).
 It samples seven fixed disc offsets with exact texel loads from stroke-start
@@ -297,14 +254,9 @@ inner band, and faint outer bleed from the wetness boundary. Overlapping wet
 regions do not create internal edges, and dry paint outside the wetness field
 is not classified as watercolor.
 
-Smudge uses deterministic chunks of at most six contacts, additionally bounded
-by 0.24 diameters of the tip's long axis or 128 px of travel, and by damage.
-Its incomplete live chunk and the predicted contacts are rendered through the
-replaceable GPU preview in one pass up to the travel limit, and become
-persistent only at a stable chunk boundary or pen-up, so results do not depend
-on display cadence. Liquify composes its coordinate map in deterministic chunks
-of at most eight contacts. Contact placement and dynamics are sequential CPU
-work; canvas sampling, coverage, material transfer, state writes and
+[Liquify](../internals/liquify.md) composes its coordinate map in deterministic
+chunks of at most eight contacts. Contact placement and dynamics are sequential
+CPU work; canvas sampling, coverage, material transfer, state writes and
 deformation are parallel GPU work.
 
 ## Read/write rule

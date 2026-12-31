@@ -706,8 +706,8 @@ Paint color mixing (`mix_color` in
 [`material_transport.wgsl`](../../crates/layer-render-wgpu/src/material_transport.wgsl):
 Smudge and blender pickups and Watercolor's
 same-layer exchange) follows the brush's Color mixing choice (`ColorMixSpace`),
-never the document's blending. The choice is a style uniform, so no brush
-pipeline is specialized for it:
+never the document's blending. A uniform selects among the first three. The
+blenders and mixing stamps compile Paint separately:
 
 - **Oklab** converts through linear sRGB/D65 (including document-white
   adaptation), uses signed cube roots, then returns to document primaries
@@ -715,14 +715,8 @@ pipeline is specialized for it:
 - **Linear light** mixes linear document RGB.
 - **Classic** mixes values encoded with the document's own transfer curve
   (`sdr_encode` and `sdr_decode` in `sdr_color.wgsl`), as Clip Studio Paint does.
-- **Paint** mixes 5-band reflectance spectra with single-constant
-  Kubelka-Munk, weighting each color by its luminance and the square of its
-  share, using a linear RGB-to-band basis with an exact colorimetric right
-  inverse and carrying out-of-gamut residual alongside so either end and
-  extended RGB come back exactly (`paint_mix.wgsl`, `layer_core::color::paint_mix`).
-  `tools/color/paint_mix_bands.py` fits the 5-band basis and weights to the
-  Spectral.js 3.0.0 base spectra. Paint blenders, averaged pickup and
-  wet-stamp top-ups average in the same spectra.
+- **Paint** mixes 5-band reflectance spectra with single-constant Kubelka–Munk
+  ([Pigment mixing](blending.md#pigment-mixing)).
 
 A mix at either endpoint returns that operand exactly in every space.
 

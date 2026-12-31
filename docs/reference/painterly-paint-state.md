@@ -49,41 +49,15 @@ restore the moving wash.
 
 ## Material transfer
 
-Each material invocation of these brushes, a compute thread, owns one destination
-pixel. It reads an immutable 3×3 neighborhood of source color pages and evaluates overlapping
-contacts in submission order:
+[Blending and mixing paint](../internals/blending.md) explains the load a mixing
+stamp carries, its exchange with the canvas and the blenders' backtrace.
 
-```text
-coverage       = tip × grain
-requested      = coverage × strength × color alpha × density × attack × remaining_charge
-next coverage  = coverage_so_far + (1-coverage_so_far) × requested
-source alpha   = opacity × (next coverage-coverage_so_far) / (1-opacity × coverage_so_far)
-pickup         = source(position - motion × pull), optionally blurred
-paint color    = pickup in the brush's Color mixing space
-color output   = premultiplied source-over(destination, paint color, source alpha)
-                 in the document's blend space
-```
-
-Transparent premultiplied source pixels do not contain a meaningful straight
-RGB value.
-
-A mixing stamp carries a 64×64 load of picked-up and fresh paint. The load turns
-with the tip but not with its random turns or flips, so paint stays on the side
-of the stroke it came from. Color pickup
-is the share of it kept over each 0.4 diameters travelled; blenders that lay no
-color of their own can show the same value as Persistence, the diameters after
-which half is left. Transparency sets the alpha it deposits: Fill only raises
-it, Keep leaves each pixel's alpha and mixes color, and Smear moves alpha toward
-the carried paint's, so an empty load thins the paint it crosses. Average pickup
-mixes each part of the load toward the average of the load under the tip, by
-that share for every 0.15 diameters travelled. Spacing changes neither.
-
-Smudge and the other blenders do not carry a load. Their page kernel
-reverse-composes the ordered contact motion into one backtrace, samples a field
-chosen by the blender kind from the immutable canvas, and mixes straight color
-in the brush's Color mixing space without lowering existing alpha. This prevents
-repeated source-edge scallops, transparent holes, and accidental selected-color
-marks.
+Color pickup is the share of the load kept over each 0.4 diameters travelled;
+blenders that lay no color of their own can show the same value as Persistence,
+the diameters after which half is left. Transparency sets the alpha a stamp
+deposits: Fill only raises it, Keep leaves each pixel's alpha and mixes color, and
+Smear moves alpha toward the carried paint's, so an empty load thins the paint it
+crosses.
 
 The CPU precomputes remaining charge as a deterministic exponential of traveled
 stroke distance measured in brush diameters. This scalar is carried in the
