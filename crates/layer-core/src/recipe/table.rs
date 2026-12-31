@@ -374,7 +374,7 @@ pub const SETTINGS: &[(&str, &[Setting])] = &[
         share("follow_twist", ALL | P, 0.0, Number(|b| &mut b.shape.follow_twist), "How closely the tip turns when you roll the pen in your fingers.")
             .needs(&[NOT_ROUND]).varies(P, |s| Setting { means: "Above 0.5 the tip turns when you roll the pen in your fingers.", ..s }),
         switch("follow_stroke_start", S, false, Switch(|b| &mut b.shape.initial_direction), "The tip keeps the direction the stroke started in.")
-            .needs(&[One(On(&["follow_direction", "scatter_along", "scatter_across", "shift_along", "shift_across"]))]).no_control(S, NOT_YET),
+            .needs(&[One(On(&["follow_direction", "scatter_along", "scatter_across", "shift_along", "shift_across"]))]),
         share("size_jitter", S | I | C | P, 0.0, Number(|b| &mut b.shape.size_jitter), "Makes each print randomly larger or smaller.")
             .varies(P, |s| Setting { means: "Makes each print randomly smaller.", ..s }).no_control(C, NOT_YET),
         share("rotation_jitter", S | I | C | P, 0.0, Number(|b| &mut b.shape.rotation_jitter),
@@ -390,8 +390,7 @@ pub const SETTINGS: &[(&str, &[Setting])] = &[
             "The gap between stamps, compared with the width of the brush.")
             .per_stamp(Target::Spacing).no_control(C, NOT_YET),
         number("spacing_offset_px", S, "px", 0.0, 16.0, 0.0, Number(|b| &mut b.path.spacing_offset_px),
-            "Widens every gap by the same few pixels at any brush size.")
-            .no_control(S, NOT_YET),
+            "Widens every gap by the same few pixels at any brush size."),
         share("spacing_jitter", S | P, 0.0, Number(|b| &mut b.path.spacing_jitter), "Makes the gaps between stamps uneven."),
         number("count", S | P, "prints", 1.0, 100.0, 1.0, Count(|b| &mut b.shape.count), "How many prints each stamp makes.")
             .whole().per_stamp(Target::Count).varies(P, |s| Setting { max: 16.0, ..s }),
@@ -442,9 +441,9 @@ pub const SETTINGS: &[(&str, &[Setting])] = &[
             .per_stamp(Target::Hardness).needs(&[One(Tip(&[Shape::Round, Shape::Rectangle]))]),
         share("tilt_gradation", S | P, 0.0, Number(|b| &mut b.shape.tilt_gradation), "Fades one side of the tip as the pen leans."),
         number("shift_along", S, "× pressed width", -16.0, 16.0, 0.0, Number(|b| &mut b.path.shift[0]), "Moves the print forward along the stroke, or back when below 0.")
-            .per_print(Target::ShiftAlong).no_control(S, NOT_YET),
+            .per_print(Target::ShiftAlong),
         number("shift_across", S, "× pressed width", -16.0, 16.0, 0.0, Number(|b| &mut b.path.shift[1]), "Moves the print to the right of the stroke, or to the left when below 0.")
-            .per_print(Target::ShiftAcross).no_control(S, NOT_YET),
+            .per_print(Target::ShiftAcross),
         share("alpha_threshold", S | M | F | L | P, 0.0, Number(|b| &mut b.rendering.alpha_threshold),
             "Cuts away the faint parts of the paint for a solid edge. With Overlap `glaze` or `maximum` the cut is this times Flow.")
             .varies(P, |s| Setting { means: "Cuts away the faint parts of the paint for a solid edge.", ..s }).no_control(M | F | L, NOT_YET),
@@ -588,16 +587,16 @@ pub const SETTINGS: &[(&str, &[Setting])] = &[
             .main_only(MainOnly::Color).needs(&[PAINTS]),
         number("hue_shift", S | I | D | C, "-1 to 1 around the color wheel", -1.0, 1.0, 0.0, Slot,
             "Moves the color around the color wheel. 1 is all the way round.")
-            .per_print(Target::Hue).main_only(MainOnly::Color).needs(&[PAINTS]).no_control(S | I | D | C, NOT_YET),
+            .per_print(Target::Hue).main_only(MainOnly::Color).needs(&[PAINTS]),
         number("saturation_shift", S | I | D | C, "-1 to 1", -1.0, 1.0, 0.0, Slot, "Makes the color more vivid, or grayer when below 0.")
-            .per_print(Target::Saturation).main_only(MainOnly::Color).needs(&[PAINTS]).no_control(S | I | D | C, NOT_YET),
+            .per_print(Target::Saturation).main_only(MainOnly::Color).needs(&[PAINTS]),
         number("lightness_shift", S | I | D | C, "-1 to 1", -1.0, 1.0, 0.0, Slot, "Makes the color lighter, or darker when below 0.")
-            .per_print(Target::Lightness).main_only(MainOnly::Color).needs(&[PAINTS]).no_control(S | I | D | C, NOT_YET),
+            .per_print(Target::Lightness).main_only(MainOnly::Color).needs(&[PAINTS]),
         share("second_color_mix", S | I | D | C, 0.0, Slot, "How much of the second color is mixed into the paint.")
-            .per_print(Target::SecondaryColor).main_only(MainOnly::Color).needs(&[PAINTS]).no_control(S | I | D | C, NOT_YET),
+            .per_print(Target::SecondaryColor).main_only(MainOnly::Color).needs(&[PAINTS]),
         switch("classic_second_color_mix", S, false, Switch(|b| &mut b.color_dynamics.classic_second_color_mix),
             "Mixes the main and second colors by their RGB numbers in the drawing's color space, as older apps do, instead of like colored light.")
-            .main_only(MainOnly::Color).needs(&[PAINTS]).since(2).no_control(S, NOT_YET),
+            .main_only(MainOnly::Color).needs(&[PAINTS]).since(2),
         choice("secondary_color_source", S | I | D | C | P, "color_panel", words!(b => b.color_dynamics.secondary_color_source, SecondColorSource { "color_panel" ColorPanel, "brush" Brush }),
             "Takes the second color from the Color panel or from the brush itself.")
             .main_only(MainOnly::Color)

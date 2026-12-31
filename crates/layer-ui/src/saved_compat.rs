@@ -348,7 +348,8 @@ fn generated_saved_documents_set_every_field() {
     assert_struct_fields("session UI",&generated,&default,SESSION_STRUCTS,&["/version"]);
     for id in brush_ids() {
         let brush=layer_core::default_brush(preset(id).unwrap());
-        for control in crate::tool_settings::controls(id,&brush,&english) {
+        let held=|id:&str|id.ends_with("@fixed") && crate::tool_settings::blocked(id,&brush).is_some();
+        for control in crate::tool_settings::controls(id,&brush,&english).into_iter().filter(|control|!held(control.id)) {
             for (key,_) in crate::tool_settings::written(control.id,control.value,&brush) {
                 let saved=if crate::tool_settings::tip_image_of(&key).is_some() {editing["tools"]["tips"][id.to_string()].get("weights")} else {editing["tools"]["overrides"][id.to_string()].get(&key)};
                 assert!(saved.is_some(),"brush {id} missing {key}");

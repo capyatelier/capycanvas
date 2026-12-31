@@ -209,3 +209,39 @@ fn moving_a_pen_response_keeps_how_its_rule_changes_the_setting() {
     let shows = |preset| tool_settings::response(&crate::tools::defaults(preset), "angle", crate::PenInput::Direction);
     assert_eq!([Preset::BroadCharcoal, Preset::Sketcher].map(shows), [Some("angle@direction"), None]);
 }
+
+#[test]
+fn a_fixed_change_is_shown_where_a_brush_has_or_can_use_one() {
+    let shown = |brush: &BrushSnapshot, setting: &str| words::pen_parts(brush, setting).flat_map(|part| part.more())
+        .filter(|id| id.contains("@") && tool_settings::supports(brush, id)).collect::<Vec<_>>();
+    let mut recipe = plain(Engine::Stamp, Shape::Round, TipTarget::Second);
+    let brush = compiled(&recipe);
+    assert_eq!(shown(&brush, "angle"), ["angle@fixed", "angle@leaning"]);
+    assert_eq!(shown(&brush, "second_angle"), ["second_angle@fixed", "second_angle@leaning"]);
+    assert!(shown(&brush, "flow").is_empty() && shown(&brush, "size").is_empty());
+    assert_eq!(shown(&crate::tools::defaults(Preset::Leafield), "flow"), ["flow@fixed"]);
+    assert!(tool_settings::blocked("angle@leaning", &brush).is_some() && tool_settings::blocked("angle@fixed", &brush).is_none());
+
+    let quarter = -std::f32::consts::FRAC_PI_2;
+    let leaning = edited(&edited(&brush, "angle@fixed", quarter), "angle@leaning", 1.0);
+    assert!(tool_settings::blocked("angle@leaning", &leaning).is_none());
+    let saved = words(&leaning);
+    let rule = saved.main.rules.iter().find(|rule| rule.target == "angle").unwrap();
+    assert_eq!((saved.main.rules.len(), rule.how), (brush.mappings.len() + 1, How::Add));
+    assert!(matches!(rule.effect, Effect::Driven(_, [-90.0, -90.0])), "{rule:?}");
+    let from = rule.when.get(&Input::Tilt).unwrap()[0].unwrap();
+    assert!((from - 0.001).abs() < 1e-6, "{from}");
+    let turned = compiled(&saved);
+    assert_eq!(["angle@fixed", "angle@leaning"].map(|id| tool_settings::is_in_use(id, &turned) || tool_settings::choice_in_use(id, &turned)), [true, true]);
+
+    recipe.main.rules.push(Rule { id: "contact".into(), target: "flow", how: How::Multiply, effect: Effect::Value(0.6), when: BTreeMap::new(), scale: None });
+    let soft = compiled(&recipe);
+    assert_eq!((shown(&soft, "flow"), tool_settings::value(&soft, "flow@fixed")), (vec!["flow@fixed"], Some(0.6)));
+    let fading = edited(&soft, "flow@distance", 0.5);
+    assert_eq!(["flow@fixed", "flow@distance"].map(|id| tool_settings::value(&fading, id)), [Some(0.6), Some(0.5)]);
+
+    let held = crate::tools::defaults(Preset::Sketcher);
+    assert_eq!(shown(&held, "angle"), ["angle@fixed"]);
+    assert!(tool_settings::blocked("angle@fixed", &held).is_some());
+    assert_eq!(edited(&held, "angle@fixed", 1.0), held);
+}

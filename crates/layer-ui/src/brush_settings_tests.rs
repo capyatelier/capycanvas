@@ -592,7 +592,7 @@ fn a_page_lists_basic_and_used_rows_and_names_the_rest_on_its_more_line() {
     let localization = s.state.localization.clone();
     let more = s.state.brush_settings.as_ref().unwrap().more.clone();
     assert_eq!((more[0].label.as_ref(), more[0].tooltip.as_ref(), more[0].open, &more[0].action),
-        ("More settings (10)", "Stroke direction, Pen tilt, Pen twist, Tilt gradation, Image 1 frequency, Image 2 frequency, Image 3 frequency, Image 4 frequency, Hardness, Squash direction", false, &A::More { section: S::Tip, fold: F::More }),
+        ("More settings (11)", "Stroke direction, Pen tilt, Pen twist, Stroke start, Tilt gradation, Image 1 frequency, Image 2 frequency, Image 3 frequency, Image 4 frequency, Hardness, Squash direction", false, &A::More { section: S::Tip, fold: F::More }),
         "the row counts the hidden rows and names them, the ones that work first");
     s.dispatch(UiAction::BrushSettings { action: more[0].action.clone() }).unwrap();
     let fewer = s.state.brush_settings.as_ref().unwrap().more.clone();
@@ -1043,7 +1043,7 @@ fn editor_controls_color_section_more_flags_and_tool_panel_items_work_end_to_end
     let color_group = view.group(BrushSettingsSection::Color).unwrap();
     assert!(color_group.choices.iter().any(|c| c.id() == Some("secondary_color_source") && c.basic));
     assert!(color_group.colors.is_empty());
-    assert_eq!(color_group.rows.len(), 8);
+    assert_eq!(color_group.rows.len(), 12);
 
     assert!(s.state.tool_panel_settings().any(|t| t.id == "smoothing_strength"));
     let size_panel = s.state.tool_panel_settings().find(|t| t.id == "size").unwrap();
@@ -4650,10 +4650,10 @@ fn second_tip_labels_drop_the_name_of_their_own_page() {
     let first = ["Mode", "Mode strength", "Strength", "Size", "Spacing", "Scatter across", "Rotation variation", "Hardness"];
     let texture = ["Apply texture to", "Texture mode", "Texture strength", "Fill gaps", "Interior streaks", "Edge softness", "Drier edges", "Paper tooth", "Texture width", "Texture length", "Texture scale", "Contrast"];
     let blending = ["Overlap", "Opacity", "Opacity variation", "Threshold"];
-    let more = ["Angle follows", "Stroke direction", "Pen tilt", "Pen twist", "Extra size", "Scatter along", "Size variation", "Spacing variation", "Tip angle", "Roundness", "Squash direction", "Density",
-        "Density variation", "Scatter bias", "Radial spray", "Flip horizontal", "Flip vertical", "Tilt gradation", "Spray while still", "Fall off", "Anti-aliasing"];
+    let more = ["Angle follows", "Stroke direction", "Pen tilt", "Pen twist", "Stroke start", "Extra size", "Scatter along", "Size variation", "Spacing variation", "Tip angle", "Roundness", "Squash direction", "Density",
+        "Density variation", "Scatter bias", "Radial spray", "Flip horizontal", "Flip vertical", "Tilt gradation", "Extra spacing", "Shift across", "Shift along", "Spray while still", "Fall off", "Anti-aliasing"];
     assert_eq!(labels, [&first[..], &texture, &blending, &["Taper type"], &more].concat());
-    assert_eq!(view.more.iter().map(|more| (&*more.label, &*more.set)).collect::<Vec<_>>(), [("Texture", "None"), ("More on Blending (4)", ""), ("More on Taper (1)", ""), ("More on the round tip (21)", "")]);
+    assert_eq!(view.more.iter().map(|more| (&*more.label, &*more.set)).collect::<Vec<_>>(), [("Texture", "None"), ("More on Blending (4)", ""), ("More on Taper (1)", ""), ("More on the round tip (25)", "")]);
     assert_eq!(view.second_tip_well.as_ref().unwrap().shape_label.as_ref(), "Shape");
     s.dispatch(UiAction::BrushSettings { action: A::Search { query: "second tip".into() } }).unwrap();
     let found = s.state.brush_settings.clone().unwrap();
@@ -5699,11 +5699,8 @@ fn imported_and_recipe_colored_tips_and_strips_keep_colors_reselect_and_show_til
 }
 
 #[test]
-fn classic_second_color_mix_has_no_control_and_survives_edits_resets_and_copies() {
+fn classic_second_color_mix_can_be_switched_and_survives_edits_resets_and_copies() {
     use crate::BrushSettingsAction as A;
-    assert!(!crate::tool_settings::defined("classic_second_color_mix"));
-    assert!(crate::tool_settings::choice("classic_second_color_mix").is_none());
-
     let mut brush = layer_core::default_brush(DefaultBrushPreset::Paintbrush);
     brush.color_dynamics.stamp_secondary_jitter = 0.15;
     brush.color_dynamics.classic_second_color_mix = true;
@@ -5715,6 +5712,10 @@ fn classic_second_color_mix_has_no_control_and_survives_edits_resets_and_copies(
     s.dispatch(UiAction::SelectBrush { id: own_id }).unwrap();
     s.dispatch(UiAction::BrushSettings { action: A::Open }).unwrap();
     let colors = |s: &UiSession<Recorder>| s.engine.configured_brush().color_dynamics;
+    for on in [false, true] {
+        s.dispatch(UiAction::SetToolSetting { id: "classic_second_color_mix".into(), value: f32::from(u8::from(on)) }).unwrap();
+        assert_eq!(colors(&s).classic_second_color_mix, on);
+    }
 
     s.dispatch(UiAction::SetToolSetting { id: "stamp_secondary_jitter".into(), value: 0.0 }).unwrap();
     s.dispatch(UiAction::BrushSettings { action: A::UpdateDefault }).unwrap();
@@ -6067,7 +6068,7 @@ fn a_choice_only_the_procreate_style_has_goes_with_it() {
 fn the_notice_of_a_new_style_names_the_pen_responses_that_go() {
     let mut s = open_brush_settings(DefaultBrushPreset::Sketcher);
     s.dispatch(UiAction::BrushSettings { action: crate::BrushSettingsAction::SetStampStyle { procreate: true } }).unwrap();
-    assert_eq!(s.state.notice.as_ref().unwrap().text, "Switched to Stamp, Procreate style. Dropped: Taper, Brush size: Tilt.");
+    assert_eq!(s.state.notice.as_ref().unwrap().text, "Switched to Stamp, Procreate style. Dropped: Tip angle: Fixed change, Taper, Brush size: Tilt.");
 }
 
 #[test]
@@ -6101,6 +6102,42 @@ fn a_setting_resets_with_everything_its_pen_pop_up_holds() {
     s.dispatch(UiAction::BrushSettings { action: A::ResetSetting { id: "size".into() } }).unwrap();
     assert!(!s.state.brush_settings.as_ref().unwrap().row("size").unwrap().changed);
     assert_eq!(*s.engine.configured_brush(), start);
+}
+
+#[test]
+fn a_fixed_change_is_kept_in_any_order_and_resets_with_its_setting() {
+    let mut s = open_brush_settings(DefaultBrushPreset::Paintbrush);
+    let start = s.engine.configured_brush().clone();
+    let steps = [("angle@leaning", 1.0), ("angle@fixed", -std::f32::consts::FRAC_PI_2)];
+    let leaning = |s: &UiSession<Recorder>| s.state.brush_settings.as_ref().unwrap().row("angle").unwrap().pen.iter().find_map(|part| match part {
+        crate::BrushPenPart::Choice { choice } if choice.id() == Some("angle@leaning") => Some((matches!(&choice.option, ToolOption::Checklist { items, .. } if items[0].selected), choice.enabled)),
+        _ => None,
+    });
+    assert_eq!(leaning(&s), Some((false, false)));
+    for order in [steps, [steps[1], steps[0]]] {
+        for (id, value) in order { s.dispatch(UiAction::SetToolSetting { id: id.into(), value }).unwrap(); }
+        let rule = s.engine.configured_brush().mappings.last().unwrap().clone();
+        assert_eq!((rule.target, rule.output_bias, rule.when().len()), (layer_core::BrushTarget::Rotation, steps[1].1, 1));
+        let view = s.state.brush_settings.as_ref().unwrap();
+        assert!(view.row("angle").unwrap().changed);
+        assert_eq!((view.changes, leaning(&s)), (1, Some((true, true))));
+        s.dispatch(UiAction::SetToolSetting { id: "angle@fixed".into(), value: 0.0 }).unwrap();
+        assert_eq!(leaning(&s), Some((true, false)));
+        s.dispatch(UiAction::BrushSettings { action: crate::BrushSettingsAction::ResetSetting { id: "angle".into() } }).unwrap();
+        assert_eq!(*s.engine.configured_brush(), start);
+    }
+}
+
+#[test]
+fn what_the_tip_angle_follows_counts_as_many_changes_as_it_saves() {
+    for preset in [DefaultBrushPreset::Paintbrush, DefaultBrushPreset::Leafield, DefaultBrushPreset::Sketcher] {
+        for value in 0..=4u8 {
+            let mut s = open_brush_settings(preset);
+            s.dispatch(UiAction::SetToolSetting { id: tool_settings::ANGLE_FOLLOW.into(), value: f32::from(value) }).unwrap();
+            let saved = s.tools.overrides.get(&(preset as u32)).map_or(0, |values| values.len());
+            assert_eq!(s.state.brush_settings.as_ref().unwrap().changes, saved, "{preset:?}: {value}");
+        }
+    }
 }
 
 #[test]

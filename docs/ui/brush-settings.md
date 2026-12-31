@@ -157,7 +157,12 @@ discrete edits through `SetToolSetting` and `ResetToolSetting`.
   curve for each, named by the range it covers, or by its dabs when it acts on
   some dabs only. Their ids count the rules in the brush's order (`size@speed`,
   `size@speed#2`, up to `RULE_PLACES`), and a saved edit of a place the brush no
-  longer has does nothing. An open input with no bindings or curve edits shows
+  longer has does nothing. A rule that no input drives is Fixed change in the pen
+  pop-up (`angle@fixed`, with Only when the pen leans as `angle@leaning`): Tip
+  angle adds it, every other setting is multiplied by it, and any other kind is
+  read only. Tip angle always shows it, Strength on a Contact texture, and other
+  settings only where the brush has such a rule.
+  An open input with no bindings or curve edits shows
   "Not used" in its heading, and folding it returns it to More inputs. Active
   search unfolds matching inputs without altering the user's fold state, which
   returns when search clears. A setting with its own curve reads "(own curve)"

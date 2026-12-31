@@ -234,6 +234,7 @@ enum Access {
         set: fn(&mut BrushSnapshot, f32) -> bool,
     },
     SecondTip(&'static Definition),
+    Fixed(BrushTarget),
     TipImage(usize),
     Word(&'static layer_core::recipe::table::Setting),
 }
@@ -304,6 +305,7 @@ impl Definition {
             Access::Custom { get, .. } => get(brush),
             Access::SecondTip(own) => of_second_tip(brush, |second| own.read(second, probe.second.get_or_insert_default()))?,
             Access::TipImage(index) => brush.is_stamp().then(|| brush.tip_images.get(index).map_or(1.0, |image| image.weight)),
+            Access::Fixed(target) => fixed_rule(brush, target).map(|rule| rule.output_bias).or(can_start_fixed(target).then_some(unchanged(target))),
             Access::Word(word) => brush.is_stamp().then(|| words::read(probe.brush.get_or_insert_with(|| brush.clone()), word)),
         }
     }
@@ -323,6 +325,7 @@ impl Definition {
             }
             Access::Custom { set, .. } => set(brush, value),
             Access::SecondTip(own) => second_brush(brush).is_some_and(|second| own.set(&mut second.brush, value)),
+            Access::Fixed(target) => set_fixed(brush, target, value),
             Access::TipImage(index) => {
                 let mut images = tip_images(brush);
                 let Some(image) = images.get_mut(index) else { return false };
@@ -488,31 +491,121 @@ macro_rules! dynamics_table {
     };
 }
 
-const DYNAMICS: [&[DynamicRow]; 2] = dynamics_table![
-    ("size", Diameter),
-    ("flow", Flow),
-    ("opacity", Opacity),
-    ("hardness", Hardness),
-    ("roundness", Aspect),
-    ("angle", Rotation),
-    ("spacing", Spacing),
-    ("count", Count),
-    ("scatter_along", ScatterAlong),
-    ("scatter_across", ScatterAcross),
-    ("stamp_hue_jitter", Hue),
-    ("stamp_saturation_jitter", Saturation),
-    ("stamp_lightness_jitter", Lightness),
-    ("stamp_secondary_jitter", SecondaryColor),
-    ("grain_depth", GrainDepth),
-    ("grain_fill_gaps", GrainFillGaps),
-    ("grain_interior_streaks", GrainInteriorStreaks),
-    ("grain_edge_softness", GrainEdgeSoftness),
-    ("grain_texture_width", GrainTextureWidth),
-    ("pull", Pull),
-    ("charge", Deposit),
-    ("dilution", Dilution),
-    ("strength", DeformStrength),
-];
+macro_rules! pen_targets {
+    ($table:ident) => {
+        $table![
+            ("size", Diameter),
+            ("flow", Flow),
+            ("opacity", Opacity),
+            ("hardness", Hardness),
+            ("roundness", Aspect),
+            ("angle", Rotation),
+            ("spacing", Spacing),
+            ("count", Count),
+            ("scatter_along", ScatterAlong),
+            ("scatter_across", ScatterAcross),
+            ("shift_along", ShiftAlong),
+            ("shift_across", ShiftAcross),
+            ("stamp_hue_jitter", Hue),
+            ("stamp_saturation_jitter", Saturation),
+            ("stamp_lightness_jitter", Lightness),
+            ("stamp_secondary_jitter", SecondaryColor),
+            ("grain_depth", GrainDepth),
+            ("grain_fill_gaps", GrainFillGaps),
+            ("grain_interior_streaks", GrainInteriorStreaks),
+            ("grain_edge_softness", GrainEdgeSoftness),
+            ("grain_texture_width", GrainTextureWidth),
+            ("pull", Pull),
+            ("charge", Deposit),
+            ("dilution", Dilution),
+            ("strength", DeformStrength),
+        ]
+    };
+}
+
+const DYNAMICS: [&[DynamicRow]; 2] = pen_targets!(dynamics_table);
+
+pub(crate) struct FixedChange {
+    pub setting: &'static str,
+    target: BrushTarget,
+    parts: [&'static str; 2],
+    leaning: ChoiceSetting,
+}
+
+macro_rules! fixed_changes {
+    ($(($setting:literal, $target:ident)),+ $(,)?) => {
+        &[$(FixedChange {
+            setting: $setting, target: BrushTarget::$target, parts: [concat!($setting, "@fixed"), concat!($setting, "@leaning")],
+            leaning: ChoiceSetting {
+                id: concat!($setting, "@leaning"), label: MessageId::BRUSH_SETTINGS_PEN_ONLY_WHEN_LEANING, home: SettingHome::Pen, toggle: true, options: Vec::new,
+                applicable: |b| can_lean(b, BrushTarget::$target),
+                get: |b| u8::from(fixed_rule(b, BrushTarget::$target).is_some_and(|rule| can_change(rule) && !rule.when().is_empty())),
+                set: |b, v| set_leaning(b, BrushTarget::$target, v == 1),
+            },
+        }),+]
+    };
+}
+
+const FIXED_CHANGES: &[FixedChange] = pen_targets!(fixed_changes);
+
+static FIXED_DEFINITIONS: std::sync::LazyLock<Vec<Definition>> = std::sync::LazyLock::new(|| FIXED_CHANGES.iter().map(|&FixedChange { setting, target, parts: [id, _], .. }| {
+    let home = OWN_DEFINITIONS.iter().find(|own| own.id == setting).map_or(SettingHome::Pen, |own| own.home);
+    let numeric = if target == BrushTarget::Rotation { turn } else { four_times };
+    Definition { id, label: MessageId::BRUSH_SETTINGS_PEN_FIXED_CHANGE, home, heading: None, numeric, access: Access::Fixed(target), editor_only: true, neutral: Some(unchanged(target)) }
+}).collect());
+
+pub(crate) fn fixed_change(id: &str) -> Option<&'static FixedChange> {
+    let setting = id.strip_suffix("@fixed").or_else(|| id.strip_suffix("@leaning"))?;
+    FIXED_CHANGES.iter().find(|change| change.setting == setting)
+}
+
+fn unchanged(target: BrushTarget) -> f32 { if target == BrushTarget::Rotation { 0. } else { 1. } }
+
+fn can_start_fixed(target: BrushTarget) -> bool { matches!(target, BrushTarget::Rotation | BrushTarget::Flow) }
+
+fn is_fixed(rule: &BrushMapping) -> bool { rule.scale().is_none() && !rule.is_starting_value() && (is_held(rule) || rule.is_constant()) }
+
+fn fixed_rule(brush: &BrushSnapshot, target: BrushTarget) -> Option<&BrushMapping> { brush.mappings.iter().find(|rule| rule.target == target && is_fixed(rule)) }
+
+fn how_fixed(target: BrushTarget) -> BrushCombine { if target == BrushTarget::Rotation { BrushCombine::Add } else { BrushCombine::Multiply } }
+
+fn can_change(rule: &BrushMapping) -> bool {
+    rule.combine == how_fixed(rule.target) && rule.when().iter().all(|when| *when == layer_core::BrushCondition::LEANING)
+}
+
+fn can_lean(brush: &BrushSnapshot, target: BrushTarget) -> bool {
+    fixed_rule(brush, target).map_or(target == BrushTarget::Rotation, |rule| can_change(rule) && (target == BrushTarget::Rotation || rule.rule.is_some()))
+}
+
+fn change_fixed(brush: &mut BrushSnapshot, target: BrushTarget, plain: bool, change: impl FnOnce(&mut BrushMapping)) -> bool {
+    let mut rules = brush.mappings.to_vec();
+    if fixed_rule(brush, target).is_none() {
+        if plain || !can_start_fixed(target) { return can_start_fixed(target); }
+        rules.push(BrushMapping::constant(target, how_fixed(target), unchanged(target)));
+    }
+    if let Some(rule) = rules.iter_mut().find(|rule| rule.target == target && is_fixed(rule)).filter(|rule| can_change(rule)) { change(rule); }
+    brush.mappings = rules.into();
+    true
+}
+
+fn set_fixed(brush: &mut BrushSnapshot, target: BrushTarget, value: f32) -> bool {
+    change_fixed(brush, target, value == unchanged(target), |rule| rule.output_bias = value)
+}
+
+fn set_leaning(brush: &mut BrushSnapshot, target: BrushTarget, on: bool) -> bool {
+    let when = if on { vec![layer_core::BrushCondition::LEANING] } else { Vec::new() };
+    change_fixed(brush, target, !on, |rule| rule.rule = Some(layer_core::BrushRule { key: 0, curve: None, when, scale: None }.into()))
+}
+
+pub(crate) fn default_value(id: &str, brush: &BrushSnapshot, defaults: &BrushSnapshot) -> Option<f32> {
+    let held = |brush| fixed_change(id).filter(|change| fixed_rule(brush, change.target).is_some_and(|rule| !can_change(rule)));
+    held(defaults).filter(|_| held(brush).is_none()).map_or_else(|| value(defaults, stored(id, brush)), |change| Some(if id == change.leaning.id { 0. } else { unchanged(change.target) }))
+}
+
+fn offers_fixed(brush: &BrushSnapshot, target: BrushTarget) -> bool {
+    !layer_core::recipe::is_procreate(brush) && (target == BrushTarget::Rotation || fixed_rule(brush, target).is_some()
+        || target == BrushTarget::Flow && brush.is_stamp() && brush.grain.as_ref().is_some_and(|grain| grain.is_contact()))
+}
 
 fn dynamics_on(tip: crate::TipTarget) -> &'static [DynamicRow] {
     static SECOND: std::sync::LazyLock<Vec<DynamicRow>> =
@@ -602,14 +695,14 @@ fn additive_scale(target: BrushTarget) -> Option<f32> {
         | BrushTarget::Saturation
         | BrushTarget::Lightness
         | BrushTarget::SecondaryColor
+        | BrushTarget::ShiftAlong
+        | BrushTarget::ShiftAcross
         | BrushTarget::GrainInteriorStreaks => Some(1.0),
         _ => None,
     }
 }
 
 pub(crate) fn numeric_of(brush: &BrushSnapshot, id: &str) -> Option<NumericControl> { definition(id).map(|d| d.numeric(brush)) }
-
-pub(crate) fn rule_value(brush: &BrushSnapshot, rule: &Dynamic) -> Option<f32> { value(brush, rule.setting).and_then(|_| dynamic_amount(brush, rule)) }
 
 pub(crate) fn dynamic_numeric(brush: &BrushSnapshot, entry: &Dynamic) -> NumericControl {
     let from = if goes_below_zero(brush, entry) { -1. } else { 0. };
@@ -687,6 +780,13 @@ fn set_starting_value(brush: &mut BrushSnapshot, target: BrushTarget, value: f32
     if brush.starting_value(target).is_some() { rules.remove(at); }
     if value != 0. { rules.insert(at, BrushMapping::constant(target, BrushCombine::Replace, value)); }
     brush.mappings = rules.into();
+}
+
+fn color_shift(brush: &BrushSnapshot, target: BrushTarget) -> Option<f32> { can_paint_color(brush).then(|| brush.starting_value(target).unwrap_or(0.)) }
+
+fn set_color_shift(brush: &mut BrushSnapshot, target: BrushTarget, value: f32) -> bool {
+    if can_paint_color(brush) { set_starting_value(brush, target, value); }
+    can_paint_color(brush)
 }
 
 fn set_scatter(brush: &mut BrushSnapshot, target: BrushTarget, field: fn(&mut layer_core::BrushPath) -> &mut f32, value: f32) -> bool {
@@ -1023,7 +1123,7 @@ fn fits_second_tip(id: &str) -> bool {
         "alpha_cutoff_mode" => "hard_threshold",
         "grain_spread_with_pressure" => "grain_texture_width",
         ANGLE_FOLLOW => "follow_direction",
-        id => id,
+        id => fixed_change(id).map_or(id, |change| change.setting),
     };
     let words = [table::setting_on(Engine::Stamp, word), table::setting_on(Engine::Procreate, word), table::procreate_setting(word).copied()];
     words.into_iter().flatten().any(|word| word.main_only.is_none()) || TIP_IMAGE_SETTINGS.contains(&id)
@@ -1031,7 +1131,7 @@ fn fits_second_tip(id: &str) -> bool {
 
 static SECOND_TIP_SETTINGS: std::sync::LazyLock<Vec<(String, &str)>> = std::sync::LazyLock::new(|| {
     let choices = OWN_CHOICES.iter().chain(words::choices().map(|(choice, _)| choice)).chain([&TAPER_CHOICE]).map(|choice| choice.id);
-    OWN_DEFINITIONS.iter().map(|own| own.id).chain(TIP_IMAGE_SETTINGS).chain(words::definitions().map(|word| word.id)).chain(choices)
+    OWN_DEFINITIONS.iter().map(|own| own.id).chain(TIP_IMAGE_SETTINGS).chain(FIXED_CHANGES.iter().flat_map(|change| change.parts)).chain(words::definitions().map(|word| word.id)).chain(choices)
         .filter(|id| fits_second_tip(id)).map(|own| (format!("second_{own}"), own)).collect()
 });
 
@@ -1403,12 +1503,9 @@ pub(crate) fn paints_color_for(base_preset: u32, brush: &BrushSnapshot) -> bool 
     if !can_paint_color(brush) {
         return false;
     }
-    if (brush.execution == BrushExecution::Watercolor || brush.is_stamp())
-        && preset.is_some_and(|p| !lays_no_pigment(&layer_core::default_brush(p)))
-    {
-        return true;
-    }
     !lays_no_pigment(brush)
+        || (brush.execution == BrushExecution::Watercolor || brush.is_stamp())
+            && preset.is_some_and(|p| !lays_no_pigment(&layer_core::default_brush(p)))
 }
 
 pub(crate) const SECOND_COLOR_SOURCE: &str = "secondary_color_source";
@@ -1426,6 +1523,7 @@ pub(crate) fn is_color_setting(id: &str) -> bool {
             | "stroke_saturation_jitter"
             | "stroke_lightness_jitter"
             | "stroke_secondary_jitter"
+            | "hue_shift" | "saturation_shift" | "lightness_shift" | "second_color_mix" | CLASSIC_COLOR_MIX
     )
 }
 
@@ -1735,6 +1833,8 @@ const SQUASH_DIRECTIONS: [(u8, MessageId); 2] = [
 pub(crate) const ANGLE_FOLLOW: &str = "angle_follow";
 pub(crate) const GRAIN_PLACEMENT: &str = "grain_placement";
 pub(crate) const FOLLOW_START: &str = "follow_stroke_start";
+const CLASSIC_COLOR_MIX: &str = "classic_second_color_mix";
+const TURNED_BY_THE_STROKE: [&str; 5] = ["follow_direction", "scatter_along", "scatter_across", "shift_along", "shift_across"];
 pub(crate) struct AngleFollow { pub menu: &'static str, pub stored: &'static str, pub amounts: [&'static str; 4] }
 const ANGLE_FOLLOW_MENUS: [AngleFollow; 2] = [
     AngleFollow { menu: ANGLE_FOLLOW, stored: ANGLE_FOLLOW, amounts: ["follow_direction", "follow_tilt", "follow_twist", FOLLOW_START] },
@@ -1782,12 +1882,16 @@ const TAPER_CHOICE: ChoiceSetting = ChoiceSetting {
 };
 
 pub(crate) static CHOICES: std::sync::LazyLock<Vec<ChoiceSetting>> = std::sync::LazyLock::new(|| {
-    let own = || OWN_CHOICES.iter().chain(words::choices().map(|(choice, _)| choice)).chain([&TAPER_CHOICE]);
+    let own = || OWN_CHOICES.iter().chain(words::choices().map(|(choice, _)| choice)).chain([&TAPER_CHOICE]).chain(FIXED_CHANGES.iter().map(|change| &change.leaning));
     let second = SECOND_TIP_SETTINGS.iter().filter_map(|(id, setting)| Some(ChoiceSetting { id, home: SettingHome::SecondTip, ..*own().find(|choice| choice.id == *setting)? }));
     own().copied().chain(second).collect()
 });
 
 const OWN_CHOICES: &[ChoiceSetting] = &[
+    ChoiceSetting { id: FOLLOW_START, label: MessageId::BRUSH_SETTINGS_ANGLE_FOLLOW_START, home: SettingHome::Tip, toggle: true, applicable: offers_stroke_start, options: Vec::new,
+        get: |b| u8::from(b.shape.initial_direction), set: |b, v| { b.shape.initial_direction = v == 1; true } },
+    ChoiceSetting { id: CLASSIC_COLOR_MIX, label: MessageId::BRUSH_SETTINGS_CLASSIC_COLOR_MIX, home: SettingHome::Color, toggle: true, applicable: |b| b.is_stamp() && can_paint_color(b), options: Vec::new,
+        get: |b| u8::from(b.color_dynamics.classic_second_color_mix), set: |b, v| { b.color_dynamics.classic_second_color_mix = v == 1; true } },
     ChoiceSetting {
         id: SECOND_COLOR_SOURCE,
         label: MessageId::BRUSH_SETTINGS_SECOND_COLOR_SOURCE,
@@ -2008,9 +2112,9 @@ const OWN_CHOICES: &[ChoiceSetting] = &[
 ];
 
 const LAYOUT: &[(&str, bool)] = &[
-    ("flow", true), ("strength", true), ("watercolor_strength", true), ("spacing", true), ("spacing_jitter", true), ("scatter_across", true), ("scatter_along", true), ("count", false), ("count_jitter", false),
+    ("flow", true), ("strength", true), ("watercolor_strength", true), ("spacing", true), ("spacing_jitter", true), ("scatter_across", true), ("scatter_along", true), ("spacing_offset_px", false), ("shift_across", false), ("shift_along", false), ("count", false), ("count_jitter", false),
     ("scatter_bias", false), ("timed_emission", false), ("falloff_distance", false), ("scatter_radial", false), ("run_out", false), ("tight_spacing", false),
-    ("tip_picture_colors", true), ("watercolor_tip", true), ("size", true), (SCREEN_SIZE, true), (THINNEST_LINE, false), ("angle_follow", true), ("follow_direction", false), ("follow_tilt", false), ("follow_twist", false),
+    ("tip_picture_colors", true), ("watercolor_tip", true), ("size", true), (SCREEN_SIZE, true), (THINNEST_LINE, false), ("angle_follow", true), ("follow_direction", false), ("follow_tilt", false), ("follow_twist", false), (FOLLOW_START, false),
     ("hardness", true), (ANTI_ALIASING, true), ("roundness", true), ("squash_direction", false), ("angle", true),
     ("size_jitter", true), ("rotation_jitter", true), ("flip_x", false), ("flip_y", false), ("tilt_gradation", false),
     ("height_jitter", false), ("width_jitter", false), ("min_size", false), ("max_size", false), ("older_tip_filter", false),
@@ -2025,12 +2129,13 @@ const LAYOUT: &[(&str, bool)] = &[
     ("second_mode", true), ("second_strength", true), ("second_flow", true), ("second_size", true), ("second_spacing", true),
     ("second_scatter_across", true), ("second_rotation_jitter", true), ("second_hardness", true),
     ("second_overlap", false), ("second_angle_follow", false), ("second_follow_direction", false), ("second_follow_tilt", false),
-    ("second_follow_twist", false), ("second_size_offset", false), ("second_scatter_along", false), ("second_size_jitter", false),
+    ("second_follow_twist", false), ("second_follow_stroke_start", false), ("second_size_offset", false), ("second_scatter_along", false), ("second_size_jitter", false),
     ("second_spacing_jitter", false), ("second_angle", false), ("second_roundness", false), ("second_squash_direction", false), ("second_count", false),
     ("second_count_jitter", false), ("second_scatter_bias", false), ("second_scatter_radial", false), ("second_flip_x", false),
     ("second_flip_y", false), ("second_tilt_gradation", false), ("second_tip_image_1", false),
     (SECOND_COLOR_SOURCE, true), ("secondary_color", true), ("stamp_hue_jitter", true), ("stamp_saturation_jitter", true),
-    ("stamp_lightness_jitter", true), ("stamp_secondary_jitter", true), ("stroke_hue_jitter", false), ("stroke_saturation_jitter", false),
+    ("stamp_lightness_jitter", true), ("stamp_secondary_jitter", true), ("hue_shift", false), ("saturation_shift", false), ("lightness_shift", false),
+    ("second_color_mix", false), (CLASSIC_COLOR_MIX, false), ("stroke_hue_jitter", false), ("stroke_saturation_jitter", false),
     ("stroke_lightness_jitter", false), ("stroke_secondary_jitter", false), ("stamp_darkness_jitter", false), ("stroke_darkness_jitter", false),
     ("blend_mode", true), ("overlap", true), ("opacity", true), ("opacity@random", true), ("flow@random", true), ("wet_edge", true), ("burnt_edge", true),
     ("alpha_threshold", false), ("alpha_cutoff_mode", false), ("min_opacity", false), ("max_opacity", false), ("bleed_by_pressure", false),
@@ -2063,6 +2168,7 @@ pub(crate) fn choice_in_use(id: &str, brush: &BrushSnapshot) -> bool {
         COLOR_MIXING => brush.wet_mix.mix_space != ColorMixSpace::LinearRgb,
         ANTI_ALIASING => choice(id).is_some_and(|c| c.value(brush) != 1),
         "squash_direction" => (brush.aspect - 1.0).abs() > 1e-4,
+        FOLLOW_START => brush.shape.initial_direction && get_angle_follow(brush) != STROKE_START,
         _ => choice(id).is_some_and(|c| f32::from(c.value(brush)) != words::plain(id).unwrap_or(0.0)),
     }
 }
@@ -2200,6 +2306,8 @@ pub(crate) fn own_label(id: &str, label: MessageId, localizer: &Localizer) -> Ar
 
 fn with_tip(id: &str, label: MessageId, second: MessageId, localizer: &Localizer) -> Arc<str> {
     let own = own_label(id, label, localizer);
+    let changed = fixed_change(tip_of(id).1).and_then(|change| definition(change.setting));
+    let own = changed.map_or(own.clone(), |setting| words::grouped(&localizer.text(setting.label), &own, localizer));
     if !is_second_tip_setting(id) { return own; }
     let mut args = crate::localization::FluentArgs::new();
     args.set("name", own.to_string());
@@ -2247,10 +2355,18 @@ impl Blocked {
     }
 }
 
-fn replaced_by_pen(id: &str, brush: &BrushSnapshot) -> Option<crate::PenInput> {
+fn replaced_by_pen(id: &str, brush: &BrushSnapshot) -> Option<Blocked> {
     brush.mappings.iter().take(layer_core::MAX_BRUSH_MAPPINGS)
         .find(|m| m.combine == BrushCombine::Replace && m.when().is_empty() && !m.is_starting_value() && crate::brush_settings::target_setting(m.target) == Some(id))
-        .map(|m| crate::PenInput::of(m.sensor))
+        .map(|m| if m.is_constant() { Blocked::Says(MessageId::BRUSH_SETTINGS_PEN_FIXED_BY_BRUSH) } else { Blocked::SetBy(crate::PenInput::of(m.sensor)) })
+}
+
+fn fixed_blocked(change: &FixedChange, id: &str, brush: &BrushSnapshot) -> Option<Blocked> {
+    match fixed_rule(brush, change.target) {
+        Some(rule) if !can_change(rule) => Some(Blocked::Says(MessageId::BRUSH_SETTINGS_PEN_FIXED_BY_BRUSH)),
+        Some(rule) if rule.output_bias != unchanged(change.target) => None,
+        _ => (id == change.leaning.id).then_some(Blocked::Says(MessageId::BRUSH_SETTINGS_PEN_NEEDS_FIXED_CHANGE)),
+    }
 }
 
 fn is_round(brush: &BrushSnapshot) -> bool { (brush.aspect - 1.0).abs() <= 1e-6 }
@@ -2263,7 +2379,7 @@ pub(crate) fn blocked(id: &str, brush: &BrushSnapshot) -> Option<Blocked> {
     use Blocked::*;
     if let Some(part) = words::part_of(id) { return part.blocked(id, brush); }
     if let Some(own) = own_setting(id) { return of_second_tip(brush, |second| blocked(own, second)).flatten(); }
-    if let Some(input) = replaced_by_pen(id, brush) { return Some(SetBy(input)); }
+    if let Some(reason) = replaced_by_pen(id, brush) { return Some(reason); }
     if id == "squash_direction" { return is_round(brush).then(|| Below(if is_rectangular(brush) { MessageId::BRUSH_SETTINGS_THICKNESS } else { MessageId::BRUSH_SETTINGS_ROUNDNESS }, "100 %")); }
     if id == TAPER { return taper_blocked(brush); }
     if id == "streak_count" && brush.contact.is_some_and(|contact| contact.fiber_strength <= 0.0) { return Some(Above(MessageId::TOOL_SETTING_WATERCOLOR_CHARACTER, "0 %")); }
@@ -2275,6 +2391,9 @@ pub(crate) fn blocked(id: &str, brush: &BrushSnapshot) -> Option<Blocked> {
         "count_jitter" if brush.shape.count <= 1 && !senses("count", brush) => Some(Above(MessageId::BRUSH_SETTINGS_COUNT, "1")),
         "scatter_bias" | "scatter_radial" if zero("scatter_across") && zero("scatter_along") =>
             Some(EitherAbove(MessageId::BRUSH_SETTINGS_SCATTER_ACROSS, MessageId::BRUSH_SETTINGS_SCATTER_ALONG)),
+        FOLLOW_START if TURNED_BY_THE_STROKE.iter().all(|id| value(brush, id) == Some(0.0) && !senses(id, brush)) => Some(Says(MessageId::BRUSH_SETTINGS_WORKS_WHEN_TURNED_BY_THE_STROKE)),
+        CLASSIC_COLOR_MIX if ["stamp_secondary_jitter", "stroke_secondary_jitter", "second_color_mix"].iter().all(|id| zero(id)) =>
+            Some(EitherAbove(MessageId::BRUSH_SETTINGS_SECOND_COLOR_AMOUNT, MessageId::BRUSH_SETTINGS_STAMP_SECONDARY_VARIATION)),
         "wet_edge" | "burnt_edge" if brush.mixes_stamp_paint() && !brush.wet_mix.in_effect().lays_paint() => Some(match brush.wet_mix.in_effect() {
             mix if mix.transparency != WetTransparency::Fill => Is(MessageId::BRUSH_SETTINGS_WET_TRANSPARENCY, MessageId::BRUSH_SETTINGS_WET_TRANSPARENCY_FILL),
             mix if !mix.mix_as_one && mix.charge <= 0.0 => Above(MessageId::TOOL_SETTING_CHARGE, "0 %"),
@@ -2479,7 +2598,16 @@ pub(crate) fn about(id: &str) -> Option<MessageId> {
         SCREEN_SIZE => MessageId::TOOL_SETTING_ABOUT_SCREEN_SIZE,
         ANTI_ALIASING => MessageId::TOOL_SETTING_ABOUT_ANTI_ALIASING,
         "squash_direction" => MessageId::TOOL_SETTING_ABOUT_SQUASH_DIRECTION,
-        ANGLE_FOLLOW | FOLLOW_START => MessageId::TOOL_SETTING_ABOUT_ANGLE_FOLLOW,
+        ANGLE_FOLLOW => MessageId::TOOL_SETTING_ABOUT_ANGLE_FOLLOW,
+        FOLLOW_START => MessageId::TOOL_SETTING_ABOUT_FOLLOW_START,
+        CLASSIC_COLOR_MIX => MessageId::TOOL_SETTING_ABOUT_CLASSIC_COLOR_MIX,
+        "spacing_offset_px" => MessageId::TOOL_SETTING_ABOUT_EXTRA_SPACING,
+        "shift_across" => MessageId::TOOL_SETTING_ABOUT_SHIFT_ACROSS,
+        "shift_along" => MessageId::TOOL_SETTING_ABOUT_SHIFT_ALONG,
+        "hue_shift" => MessageId::TOOL_SETTING_ABOUT_HUE_SHIFT,
+        "saturation_shift" => MessageId::TOOL_SETTING_ABOUT_SATURATION_SHIFT,
+        "lightness_shift" => MessageId::TOOL_SETTING_ABOUT_LIGHTNESS_SHIFT,
+        "second_color_mix" => MessageId::TOOL_SETTING_ABOUT_SECOND_COLOR_AMOUNT,
         "follow_direction" => MessageId::TOOL_SETTING_ABOUT_FOLLOW_DIRECTION,
         "follow_tilt" => MessageId::TOOL_SETTING_ABOUT_FOLLOW_TILT,
         "follow_twist" => MessageId::TOOL_SETTING_ABOUT_FOLLOW_TWIST,
@@ -2523,7 +2651,12 @@ pub(crate) fn about(id: &str) -> Option<MessageId> {
         "watercolor_ridge" => MessageId::TOOL_SETTING_ABOUT_WATERCOLOR_RIDGE,
         "point_softness" => MessageId::TOOL_SETTING_ABOUT_POINT_SOFTNESS,
         id if TIP_IMAGE_SETTINGS.contains(&id) => MessageId::BRUSH_SETTINGS_ABOUT_IMAGE_FREQUENCY,
-        id => return words::about(id).or_else(|| own_setting(id).and_then(about)),
+        id => return match fixed_change(id) {
+            Some(change) if id == change.leaning.id => Some(MessageId::TOOL_SETTING_ABOUT_PEN_ONLY_WHEN_TILTED),
+            Some(change) if change.target == BrushTarget::Rotation => Some(MessageId::TOOL_SETTING_ABOUT_PEN_FIXED_TURN),
+            Some(_) => Some(MessageId::TOOL_SETTING_ABOUT_PEN_FIXED_CHANGE),
+            None => words::about(id).or_else(|| own_setting(id).and_then(about)),
+        },
     })
 }
 
@@ -2558,14 +2691,14 @@ const V4_STAMP: &[&str] = &[
 
 pub(crate) fn is_stored_setting(id: &str) -> bool {
     V4_COMMON.contains(&id) || V4_STAMP.contains(&id)
-        || matches!(id, "pressure_smoothing" | "spacing_offset_px" | "burnt_edge" | "wet_edge")
+        || matches!(id, "pressure_smoothing" | "burnt_edge" | "wet_edge")
 }
 pub(crate) fn every_id() -> impl Iterator<Item = &'static str> {
     DEFINITIONS.iter().map(|d| d.id).chain(dynamics().map(|entry| entry.id)).chain(CHOICES.iter().map(|c| c.id)).chain([COLOR_MIXING])
 }
 #[cfg(test)]
 pub(crate) fn every_saved_id() -> std::collections::BTreeSet<&'static str> {
-    every_id().chain(V4_COMMON.iter().chain(V4_STAMP).copied()).chain(["pressure_smoothing", "spacing_offset_px", "burnt_edge", "wet_edge"]).collect()
+    every_id().chain(V4_COMMON.iter().chain(V4_STAMP).copied()).chain(["pressure_smoothing", "burnt_edge", "wet_edge"]).collect()
 }
 pub(crate) fn within(brush: &BrushSnapshot, id: &str, value: f32) -> f32 {
     let range = match dynamic(id) {
@@ -2578,7 +2711,7 @@ pub(crate) fn within(brush: &BrushSnapshot, id: &str, value: f32) -> f32 {
 pub(crate) fn supports_stored(brush: &BrushSnapshot, id: &str) -> bool {
     V4_COMMON.contains(&id) || id == "pressure_smoothing"
         || (brush.is_stamp()
-            && (V4_STAMP.contains(&id) || matches!(id, "spacing_offset_px" | "burnt_edge" | "wet_edge")))
+            && (V4_STAMP.contains(&id) || matches!(id, "burnt_edge" | "wet_edge")))
 }
 
 pub(crate) fn apply_stored(
@@ -2593,7 +2726,6 @@ pub(crate) fn apply_stored(
     let (stamp, bit) = (brush.is_stamp(), matches!(value, 0.0 | 1.0));
     match id {
         "pressure_smoothing" if (0.0..=1.0).contains(&value) => next.stabilization.pressure_smoothing = value,
-        "spacing_offset_px" if stamp && (0.0..=16.0).contains(&value) => next.path.spacing_offset_px = value,
         "burnt_edge" if stamp && (0.0..=1.0).contains(&value) => next.rendering.burnt_edge = value,
         "wet_edge" if stamp && (0.0..=1.0).contains(&value) => next.rendering.wet_edge = value,
         "min_size" if (0.0..=MAX_BRUSH_DIAMETER).contains(&value) => next.bounds.minimum_size = value,
@@ -2859,7 +2991,7 @@ pub(crate) fn value(brush: &BrushSnapshot, id: &str) -> Option<f32> {
         return mixes_color(brush).then_some(f32::from(brush.wet_mix.mix_space as u8));
     }
     if let Some(entry) = dynamic(id) {
-        return rule_value(brush, &entry);
+        return value(brush, entry.setting).and_then(|_| dynamic_amount(brush, &entry));
     }
     if let Some(choice) = choice(id) {
         return choice.applies(brush).then(|| f32::from(choice.value(brush)));
@@ -2877,7 +3009,7 @@ static TIP_IMAGE_DEFINITIONS: std::sync::LazyLock<Vec<Definition>> = std::sync::
 });
 
 static DEFINITIONS: std::sync::LazyLock<Vec<Definition>> = std::sync::LazyLock::new(|| {
-    let own = || OWN_DEFINITIONS.iter().chain(TIP_IMAGE_DEFINITIONS.iter()).chain(words::definitions());
+    let own = || OWN_DEFINITIONS.iter().chain(TIP_IMAGE_DEFINITIONS.iter()).chain(FIXED_DEFINITIONS.iter()).chain(words::definitions());
     let second = SECOND_TIP_SETTINGS.iter().filter(|(id, _)| OWN_DEFINITIONS.iter().all(|own| own.id != id)).filter_map(|(id, setting)| {
         let own = own().find(|definition| definition.id == *setting)?;
         Some(Definition { id, home: SettingHome::SecondTip, heading: Some(SettingHome::SecondTip.heading()), access: Access::SecondTip(own), editor_only: true, ..*own })
@@ -2931,6 +3063,10 @@ const OWN_DEFINITIONS: &[Definition] = &[
         NumericControl::percent,
         |b| b.is_stamp().then_some(&mut b.path.spacing_jitter),
     ).editor().neutral(0.0),
+    Definition::field("spacing_offset_px", MessageId::BRUSH_SETTINGS_EXTRA_SPACING, SettingHome::Stroke, || from_table("spacing_offset_px", NumericControl::number(0., 16., 0.1, 1).unit("px")),
+        |b| b.is_stamp().then_some(&mut b.path.spacing_offset_px)).editor().neutral(0.0),
+    Definition::field("shift_across", MessageId::BRUSH_SETTINGS_SHIFT_ACROSS, SettingHome::Stroke, || from_table("shift_across", either_way()), |b| b.is_stamp().then_some(&mut b.path.shift[1])).editor().neutral(0.0),
+    Definition::field("shift_along", MessageId::BRUSH_SETTINGS_SHIFT_ALONG, SettingHome::Stroke, || from_table("shift_along", either_way()), |b| b.is_stamp().then_some(&mut b.path.shift[0])).editor().neutral(0.0),
     Definition::custom(
         "count",
         MessageId::BRUSH_SETTINGS_COUNT,
@@ -3007,14 +3143,7 @@ const OWN_DEFINITIONS: &[Definition] = &[
         "angle",
         MessageId::TOOL_SETTING_ANGLE,
         SettingHome::Tip,
-        || NumericControl {
-            scale: 180.0 / std::f64::consts::PI,
-            step: std::f64::consts::PI / 180.0,
-            resolution: 0.0001,
-            digits: 0,
-            min: -1e4, soft_min: -std::f64::consts::PI, max: 1e4, soft_max: std::f64::consts::PI,
-            ..NumericControl::number(-std::f64::consts::PI, std::f64::consts::PI, 0.01, 2).unit("°")
-        },
+        turn,
         |b| Some(&mut b.angle_radians),
     ).neutral(0.0),
     Definition::field("taper_start_widths", MessageId::TOOL_SETTING_TAPER_START, SettingHome::Smoothing, taper_widths, |b| Some(&mut b.taper.fixed_widths[0])).neutral(0.0),
@@ -3079,25 +3208,27 @@ const OWN_DEFINITIONS: &[Definition] = &[
         },
         |b| grain(b, |g| &mut g.rotation_radians),
     ).neutral(0.0),
-    Definition::field("grain_brightness", MessageId::BRUSH_SETTINGS_TEXTURE_BRIGHTNESS, SettingHome::Texture, || NumericControl { min: -1., soft_min: -1., ..NumericControl::percent() }, |b| grain(b, |g| &mut g.brightness)).neutral(0.0),
-    Definition::field("grain_contrast", MessageId::BRUSH_SETTINGS_TEXTURE_CONTRAST, SettingHome::Texture, || NumericControl { min: -1., soft_min: -1., ..NumericControl::percent() }, |b| grain(b, |g| &mut g.contrast)).neutral(0.0),
+    Definition::field("grain_brightness", MessageId::BRUSH_SETTINGS_TEXTURE_BRIGHTNESS, SettingHome::Texture, either_way, |b| grain(b, |g| &mut g.brightness)).neutral(0.0),
+    Definition::field("grain_contrast", MessageId::BRUSH_SETTINGS_TEXTURE_CONTRAST, SettingHome::Texture, either_way, |b| grain(b, |g| &mut g.contrast)).neutral(0.0),
     Definition::field("grain_grows", MessageId::BRUSH_SETTINGS_TEXTURE_GROWS, SettingHome::Texture, NumericControl::percent, |b| grain(b, |g| &mut g.scale_with_size)).neutral(0.0),
-    Definition::field("grain_turns", MessageId::BRUSH_SETTINGS_TEXTURE_TURNS, SettingHome::Texture, || NumericControl { min: -1., soft_min: -1., ..NumericControl::percent() }, |b| grain(b, |g| &mut g.rotate_with_stroke)).neutral(0.0),
+    Definition::field("grain_turns", MessageId::BRUSH_SETTINGS_TEXTURE_TURNS, SettingHome::Texture, either_way, |b| grain(b, |g| &mut g.rotate_with_stroke)).neutral(0.0),
     Definition::field("stamp_hue_jitter", MessageId::BRUSH_SETTINGS_STAMP_HUE_VARIATION, SettingHome::Color, NumericControl::percent, |b| can_paint_color(b).then_some(&mut b.color_dynamics.stamp_hue_jitter)).editor().neutral(0.0),
     Definition::field("stamp_saturation_jitter", MessageId::BRUSH_SETTINGS_STAMP_SATURATION_VARIATION, SettingHome::Color, NumericControl::percent, |b| can_paint_color(b).then_some(&mut b.color_dynamics.stamp_saturation_jitter)).editor().neutral(0.0),
     Definition::field("stamp_lightness_jitter", MessageId::BRUSH_SETTINGS_STAMP_LIGHTNESS_VARIATION, SettingHome::Color, NumericControl::percent, |b| can_paint_color(b).then_some(&mut b.color_dynamics.stamp_lightness_jitter)).editor().neutral(0.0),
     Definition::field("stamp_secondary_jitter", MessageId::BRUSH_SETTINGS_STAMP_SECONDARY_VARIATION, SettingHome::Color, NumericControl::percent, |b| can_paint_color(b).then_some(&mut b.color_dynamics.stamp_secondary_jitter)).editor().neutral(0.0),
+    Definition::custom("hue_shift", MessageId::BRUSH_SETTINGS_HUE_SHIFT, SettingHome::Color, || NumericControl { scale: 360.0, step: 1.0 / 360.0, digits: 0, unit: "°".into(), ..either_way() }, |b| color_shift(b, BrushTarget::Hue), |b, v| set_color_shift(b, BrushTarget::Hue, v)).editor().neutral(0.0),
+    Definition::custom("saturation_shift", MessageId::BRUSH_SETTINGS_SATURATION_SHIFT, SettingHome::Color, either_way, |b| color_shift(b, BrushTarget::Saturation), |b, v| set_color_shift(b, BrushTarget::Saturation, v)).editor().neutral(0.0),
+    Definition::custom("lightness_shift", MessageId::BRUSH_SETTINGS_LIGHTNESS_SHIFT, SettingHome::Color, either_way, |b| color_shift(b, BrushTarget::Lightness), |b, v| set_color_shift(b, BrushTarget::Lightness, v)).editor().neutral(0.0),
+    Definition::custom("second_color_mix", MessageId::BRUSH_SETTINGS_SECOND_COLOR_AMOUNT, SettingHome::Color, NumericControl::percent, |b| color_shift(b, BrushTarget::SecondaryColor), |b, v| set_color_shift(b, BrushTarget::SecondaryColor, v)).editor().neutral(0.0),
     Definition::field("stroke_hue_jitter", MessageId::BRUSH_SETTINGS_STROKE_HUE_VARIATION, SettingHome::Color, NumericControl::percent, |b| can_paint_color(b).then_some(&mut b.color_dynamics.stroke_hue_jitter)).editor().neutral(0.0),
     Definition::field("stroke_saturation_jitter", MessageId::BRUSH_SETTINGS_STROKE_SATURATION_VARIATION, SettingHome::Color, NumericControl::percent, |b| can_paint_color(b).then_some(&mut b.color_dynamics.stroke_saturation_jitter)).editor().neutral(0.0),
     Definition::field("stroke_lightness_jitter", MessageId::BRUSH_SETTINGS_STROKE_LIGHTNESS_VARIATION, SettingHome::Color, NumericControl::percent, |b| can_paint_color(b).then_some(&mut b.color_dynamics.stroke_lightness_jitter)).editor().neutral(0.0),
     Definition::field("stroke_secondary_jitter", MessageId::BRUSH_SETTINGS_STROKE_SECONDARY_VARIATION, SettingHome::Color, NumericControl::percent, |b| can_paint_color(b).then_some(&mut b.color_dynamics.stroke_secondary_jitter)).editor().neutral(0.0),
-    Definition::custom("follow_direction", MessageId::TOOL_SETTING_FOLLOW_DIRECTION, SettingHome::Tip, || NumericControl { min: -1., soft_min: -1., ..NumericControl::percent() },
+    Definition::custom("follow_direction", MessageId::TOOL_SETTING_FOLLOW_DIRECTION, SettingHome::Tip, either_way,
         |b| Some(b.shape.follow_direction), |b, v| follow(b, v, |shape| &mut shape.follow_direction)).editor().neutral(0.0),
     Definition::custom("follow_tilt", MessageId::TOOL_SETTING_FOLLOW_TILT, SettingHome::Tip, NumericControl::percent,
         |b| Some(b.shape.follow_tilt), |b, v| follow(b, v, |shape| &mut shape.follow_tilt)).editor().neutral(0.0),
     Definition::field("follow_twist", MessageId::TOOL_SETTING_FOLLOW_TWIST, SettingHome::Tip, NumericControl::percent, |b| Some(&mut b.shape.follow_twist)).editor().neutral(0.0),
-    Definition::custom(FOLLOW_START, MessageId::BRUSH_SETTINGS_ANGLE_FOLLOW_START, SettingHome::Tip, NumericControl::percent,
-        |b| offers_stroke_start(b).then(|| f32::from(u8::from(b.shape.initial_direction))), |b, v| { b.shape.initial_direction = v > 0.5; true }).neutral(0.0),
     Definition::field("tilt_gradation", MessageId::BRUSH_SETTINGS_TILT_GRADATION, SettingHome::Tip, NumericControl::percent, |b| b.is_stamp().then_some(&mut b.shape.tilt_gradation)).neutral(0.0),
     Definition::field("alpha_threshold", MessageId::BRUSH_SETTINGS_THRESHOLD, SettingHome::Blending, NumericControl::percent, |b| b.is_stamp().then_some(&mut b.rendering.alpha_threshold)).neutral(0.0),
     Definition::field("paint", MessageId::TOOL_SETTING_PAINT, SettingHome::Mixing, NumericControl::percent, |b| (!b.is_stamp() && mixes_color(b)).then_some(&mut b.wet_mix.amount_of_paint)),
@@ -3108,7 +3239,7 @@ const OWN_DEFINITIONS: &[Definition] = &[
     Definition::field("charge_depletion", MessageId::TOOL_SETTING_PAINT_FADE, SettingHome::Mixing, NumericControl::percent, |b| b.is_stamp().then_some(&mut b.wet_mix.charge_depletion)).editor().neutral(0.0),
     Definition::field("blur", MessageId::TOOL_SETTING_BLUR, SettingHome::Mixing, NumericControl::percent, |b| b.is_stamp().then_some(&mut b.wet_mix.blur)).editor().neutral(0.0),
     Definition::field("wetness_jitter", MessageId::TOOL_SETTING_WETNESS_VARIATION, SettingHome::Mixing, NumericControl::percent, |b| b.is_stamp().then_some(&mut b.wet_mix.wetness_jitter)).editor().neutral(0.0),
-    Definition::field("over_paint", MessageId::TOOL_SETTING_OVER_PAINT, SettingHome::Mixing, || NumericControl { min: -1., soft_min: -1., ..NumericControl::percent() }, |b| b.is_stamp().then_some(&mut b.wet_mix.over_paint)).editor().neutral(0.0),
+    Definition::field("over_paint", MessageId::TOOL_SETTING_OVER_PAINT, SettingHome::Mixing, either_way, |b| b.is_stamp().then_some(&mut b.wet_mix.over_paint)).editor().neutral(0.0),
     Definition::field("average_pickup", MessageId::TOOL_SETTING_AVERAGE_PICKUP, SettingHome::Mixing, NumericControl::percent, |b| b.is_stamp().then_some(&mut b.wet_mix.average)).editor().neutral(0.0),
     Definition::custom("persistence", MessageId::TOOL_SETTING_PERSISTENCE, SettingHome::Mixing, four_times, get_persistence, set_persistence).neutral(0.0),
     Definition::field("pressure_refill", MessageId::TOOL_SETTING_PRESSURE_REFILL, SettingHome::Mixing, NumericControl::percent, |_| None).neutral(0.0),
@@ -3205,6 +3336,24 @@ fn blending_speed() -> NumericControl {
     NumericControl { kind: crate::NumericKind::Slider, soft_max: 100.0, mapping: crate::NumericMapping::LogMiddle { middle: 20.0 }, ..NumericControl::number(0.0, 1000.0, 1.0, 1).unit("×") }
 }
 
+fn turn() -> NumericControl {
+    NumericControl {
+        scale: 180.0 / std::f64::consts::PI,
+        step: std::f64::consts::PI / 180.0,
+        resolution: 0.0001,
+        digits: 0,
+        min: -1e4, soft_min: -std::f64::consts::PI, max: 1e4, soft_max: std::f64::consts::PI,
+        ..NumericControl::number(-std::f64::consts::PI, std::f64::consts::PI, 0.01, 2).unit("°")
+    }
+}
+
+fn from_table(word: &str, control: NumericControl) -> NumericControl {
+    let word = layer_core::recipe::table::setting_on(layer_core::recipe::Engine::Stamp, word).expect("a stamp word");
+    NumericControl { min: word.min, max: word.max, soft_min: control.soft_min.max(word.min), soft_max: control.soft_max.min(word.max), ..control }
+}
+
+fn either_way() -> NumericControl { NumericControl { min: -1., soft_min: -1., ..NumericControl::percent() } }
+
 fn four_times() -> NumericControl {
     NumericControl { max: 4., soft_max: 4., ..NumericControl::percent() }
 }
@@ -3231,11 +3380,15 @@ pub fn shapes_dab(id: &str) -> bool {
 }
 
 pub(crate) fn controls(preset: u32, brush: &BrushSnapshot, localizer: &Localizer) -> Vec<ToolSetting> {
-    settings(preset, brush, localizer, true, |_, _| true)
+    controls_that(preset, brush, localizer, |_, _| true)
 }
 
 pub(crate) fn controls_that(preset: u32, brush: &BrushSnapshot, localizer: &Localizer, keep: impl Fn(&str, SettingHome) -> bool) -> Vec<ToolSetting> {
-    settings(preset, brush, localizer, true, keep)
+    settings(preset, brush, localizer, true, DEFINITIONS.iter(), keep)
+}
+
+pub(crate) fn control(preset: u32, brush: &BrushSnapshot, id: &str, localizer: &Localizer) -> Option<ToolSetting> {
+    settings(preset, brush, localizer, true, std::iter::once(definition(id)?), |_, _| true).pop()
 }
 
 pub(crate) fn applicable(preset: u32, brush: &BrushSnapshot, localizer: &Localizer) -> Vec<ToolSetting> {
@@ -3243,16 +3396,16 @@ pub(crate) fn applicable(preset: u32, brush: &BrushSnapshot, localizer: &Localiz
 }
 
 pub(crate) fn applicable_that(preset: u32, brush: &BrushSnapshot, localizer: &Localizer, keep: impl Fn(&str) -> bool) -> Vec<ToolSetting> {
-    settings(preset, brush, localizer, false, |id, _| keep(id))
+    settings(preset, brush, localizer, false, DEFINITIONS.iter(), |id, _| keep(id))
 }
 
-fn settings(preset: u32, brush: &BrushSnapshot, localizer: &Localizer, panel: bool, keep: impl Fn(&str, SettingHome) -> bool) -> Vec<ToolSetting> {
+fn settings(preset: u32, brush: &BrushSnapshot, localizer: &Localizer, panel: bool, among: impl Iterator<Item = &'static Definition>,
+    keep: impl Fn(&str, SettingHome) -> bool) -> Vec<ToolSetting> {
     let profile = profiles::control_profile(preset, brush);
     let replaced = if carries_by_persistence(preset, brush) { "pull" } else { "persistence" };
     let joined = is_second_brush_mode(shown_second_mode(preset, brush, StrokeUse::default()));
     let mut probe = Probe::default();
-    let mut controls = DEFINITIONS
-        .iter()
+    let mut controls = among
         .enumerate()
         .filter_map(|(index, d)| {
             if !joined && matches!(d.access, Access::SecondTip(_)) || !d.applicable(brush) { return None; }
@@ -3262,7 +3415,7 @@ fn settings(preset: u32, brush: &BrushSnapshot, localizer: &Localizer, panel: bo
             if is_color_setting(d.id) && !paints_color_for(preset, brush) { return None; }
             if brush.is_stamp() && is_stamp_mixing_setting(d.id) && !paints_color_for(preset, brush)
                 && !(matches!(d.id, "pull" | "persistence" | "average_pickup") && brush.moves_paint_only()) { return None; }
-            if d.id == replaced || d.id == "spread" && get_detail(brush).is_some() || d.id == "fade_steps" && !offers_fade(brush) || tip_of(d.id).1 == FOLLOW_START { return None; }
+            if d.id == replaced || d.id == "spread" && get_detail(brush).is_some() || d.id == "fade_steps" && !offers_fade(brush) { return None; }
             let value = d.read(brush, &mut probe)?;
             let rank = match d.id {
                 "size" => Some(0),
@@ -3937,7 +4090,6 @@ mod tests {
         let all_applicable: Vec<_> = applicable(stamp_id, &stamp, &english).into_iter().map(|c| c.id).collect();
         let keys = [
             "pressure_smoothing",
-            "spacing_offset_px",
             "burnt_edge",
         ];
         for key in keys {

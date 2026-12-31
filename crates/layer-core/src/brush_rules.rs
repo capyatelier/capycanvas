@@ -133,6 +133,8 @@ impl BrushTipImage {
 }
 
 impl BrushCondition {
+    pub const LEANING: Self = Self { sensor: BrushSensor::TiltMagnitude, range: [Some(0.001_f64.to_radians() as f32), None] };
+
     fn valid(&self) -> bool { self.range.iter().flatten().all(|end| end.is_finite()) }
 
     pub fn holds(&self, input: f32) -> bool {

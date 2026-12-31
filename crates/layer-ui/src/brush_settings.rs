@@ -2205,7 +2205,9 @@ pub(crate) fn target_setting(target: BrushTarget) -> Option<&'static str> {
         BrushTarget::Pull => "pull",
         BrushTarget::DeformStrength => "strength",
         BrushTarget::Count => "count",
-        BrushTarget::Deposit | BrushTarget::Dilution | BrushTarget::ShiftAlong | BrushTarget::ShiftAcross => return None,
+        BrushTarget::ShiftAlong => "shift_along",
+        BrushTarget::ShiftAcross => "shift_across",
+        BrushTarget::Deposit | BrushTarget::Dilution => return None,
     })
 }
 
@@ -2225,7 +2227,7 @@ struct Response {
 
 impl Response {
     fn value(&self, brush: &BrushSnapshot) -> Option<f32> {
-        self.rule.map_or_else(|| tool_settings::value(brush, self.id), |rule| tool_settings::rule_value(brush, &rule))
+        self.rule.map_or_else(|| tool_settings::value(brush, self.id), |rule| tool_settings::dynamic_amount(brush, &rule))
     }
     fn numeric(&self, brush: &BrushSnapshot) -> Option<crate::NumericControl> {
         self.rule.map(|rule| tool_settings::dynamic_numeric(brush, &rule)).or_else(|| tool_settings::numeric_of(brush, self.id))
@@ -2304,7 +2306,7 @@ pub(crate) fn setting_details(
         localizer.text(MessageId::BRUSH_SETTINGS_PEN_DYNAMICS)
     };
     let default = special_setting_default(id)
-        .or_else(|| tool_settings::value(defaults, tool_settings::stored(id, brush)));
+        .or_else(|| tool_settings::default_value(id, brush, defaults));
     let changed = !tool_settings::is_working_setting(id) && default.is_some_and(|default| default != setting.value)
         || dynamics.iter().any(|dynamic| dynamic.changed);
     let mut args = FluentArgs::new();
@@ -2360,7 +2362,7 @@ pub(crate) fn choice_default(option: &ToolOption, brush: &BrushSnapshot, default
     } else if *id == tool_settings::TAPER {
         brush.taper.mode != defaults.taper.mode
     } else {
-        tool_settings::value(brush, id) != tool_settings::value(defaults, id)
+        tool_settings::value(brush, id) != tool_settings::default_value(id, brush, defaults)
     };
     let tooltip = default_choice(option, defaults, localizer).map_or_else(|| Arc::from(""), |value| {
         let mut args = FluentArgs::new();
@@ -3340,7 +3342,7 @@ pub(crate) fn view(
     }
     let row_view = |home, setting: &ToolSetting, pen: Vec<BrushPenPart>, enabled, brush: &BrushSnapshot, defaults: &BrushSnapshot| -> BrushSettingRow {
         let default = special_setting_default(setting.id)
-            .or_else(|| tool_settings::value(defaults, tool_settings::stored(setting.id, brush)))
+            .or_else(|| tool_settings::default_value(setting.id, brush, defaults))
             .unwrap_or(setting.value);
         let mut details = setting_details(brush, defaults, setting, localizer);
         if !enabled {
@@ -3386,22 +3388,19 @@ pub(crate) fn view(
     };
     let sources = CurveSources { base: input.base_preset, live: input.curves, saved: input.default_curves, defaults: input.defaults,
         natural: natural_parts(input.brush) };
-    let part_numbers = [input.brush, dormant.brush].map(|brush| std::cell::LazyCell::new(move ||
-        tool_settings::controls_that(input.base_preset, brush, localizer, |id, _| words::part_of(id).is_some())));
     let pen_view = |home, setting: &str, enabled, brush: &BrushSnapshot, defaults: &BrushSnapshot| -> Vec<BrushPenPart> {
         let shown: Vec<_> = words::pen_parts(brush, setting).filter(|part| part.curve().is_some() || part.more().next().is_some()).collect();
         if shown.is_empty() { return Vec::new(); }
-        let numbers = &part_numbers[usize::from(!enabled)];
         shown.into_iter().flat_map(|part| {
-            let curve = part.curve().map(|key| BrushPenPart::Curve {
+            let curve = part.input().zip(part.curve()).map(|(input, key)| BrushPenPart::Curve {
                 key, target: crate::CurveEditorTarget::BrushInput { key },
                 curve: brush_curve_view(sources.points(key), sources.edited(key), session.curve_selected.get(&key).copied(), session.curve_epoch,
-                    curve_range(brush, part.input(), key, &[], localizer), localizer),
+                    curve_range(brush, input, key, &[], localizer), localizer),
                 blocked: part.curve_blocked(brush).map_or_else(|| "".into(), |reason| reason.text(localizer)),
             });
-            let parts = part.more().filter_map(|id| match (numbers.iter().find(|number| number.id == id), tool_settings::choice(id)) {
+            let parts = part.more().filter_map(|id| match (tool_settings::control(input.base_preset, brush, id, localizer), tool_settings::choice(id)) {
                 (Some(number), _) => {
-                    let mut row = row_view(home, number, Vec::new(), enabled, brush, defaults);
+                    let mut row = row_view(home, &number, Vec::new(), enabled, brush, defaults);
                     row.shorten(localizer);
                     let use_shared = localizer.text(MessageId::BRUSH_SETTINGS_PEN_USE_SHARED_VALUE);
                     if words::follows_shared(id, row.default) { row.default_tooltip = use_shared.clone(); }
@@ -3409,13 +3408,13 @@ pub(crate) fn view(
                     if shared { row.setting.value = tool_settings::value(brush, words::SHARED_TILT_START).unwrap_or(number.value); }
                     Some(BrushPenPart::Number { row, use_shared: (!shared && words::can_follow_shared(id)).then_some(use_shared) })
                 }
-                (None, Some(choice)) => choice_view(home, &choice.switch(brush, localizer), enabled, brush, defaults).map(|mut choice| {
+                (None, Some(choice)) if tool_settings::supports(brush, id) => choice_view(home, &choice.switch(brush, localizer), enabled, brush, defaults).map(|mut choice| {
                     choice.shorten(localizer);
                     BrushPenPart::Choice { choice }
                 }),
                 _ => None,
             }).collect::<Vec<_>>();
-            std::iter::once(BrushPenPart::Heading { label: part.heading(localizer) }).chain(curve).chain(parts)
+            part.heading(localizer).map(|label| BrushPenPart::Heading { label }).into_iter().chain(curve).chain(parts)
         }).collect()
     };
     let control_sources = input.controls.iter().map(|setting| (setting, true, input.brush, input.defaults))
@@ -3858,7 +3857,7 @@ pub(crate) fn view(
         group(&mut sections, SettingHome::Color, localizer).changed = true;
     }
     let changes = hidden.len() + hidden_color + sections.iter().map(|group| group.rows.iter().filter(|row| row.changed && counts(row.setting.id) && row.setting.id != tool_settings::THINNEST_LINE).count()
-        + group.choices.iter().filter(|choice| choice.changed).count()
+        + group.choices.iter().filter(|choice| choice.changed && choice.id().and_then(tool_settings::angle_follow).is_none()).count()
         + group.colors.iter().filter(|color| color.changed).count()).sum::<usize>()
         + curve_changes
         + [&tip_well, &second_tip_well].into_iter().flatten().filter(|well| well.changed).count()
@@ -4104,12 +4103,13 @@ fn aliases(id: &str) -> &'static [&'static str] {
         "size" => &["diameter", "minimum diameter"],
         tool_settings::SCREEN_SIZE => &["specify by size on screen", "brush size", "zoom", "screen pixels"],
         tool_settings::ANTI_ALIASING => &["antialiasing", "anti alias", "smooth edges", "pixel", "jagged", "hard edge", "binary"],
-        "spacing" => &["gap", "interval"],
+        "spacing" | "spacing_offset_px" => &["gap", "interval"],
+        "shift_across" | "shift_along" => &["offset", "position"],
         tool_settings::TAPER => &["taper", "taper type"],
         "spacing_jitter" => &["jitter", "gap", "interval", "random spacing"],
         "roundness" => &["aspect", "thickness", "ratio", "flatness", "ellipse"],
         "squash_direction" => &["aspect", "vertical", "horizontal", "thickness"],
-        "angle_follow" | "follow_direction" | "follow_tilt" | "follow_twist" => &["rotation", "direction", "azimuth", "tilt", "twist", "barrel"],
+        "angle_follow" | "follow_direction" | "follow_tilt" | "follow_twist" | tool_settings::FOLLOW_START => &["rotation", "direction", "azimuth", "tilt", "twist", "barrel"],
         "watercolor_tip" => &["shape", "tip", "round", "flat", "mop", "rigger", "filbert", "watercolor"],
         "watercolor_character_scale" => &["character", "bristle", "blot", "texture", "ridge", "hair", "watercolor"],
         "watercolor_edge_softness" => &["edge", "softness", "hardness", "soft", "hard", "watercolor"],
@@ -4161,6 +4161,8 @@ fn aliases(id: &str) -> &'static [&'static str] {
         "stamp_saturation_jitter" => &["jitter", "saturation", "color dynamics", "color jitter", "dab"],
         "stamp_lightness_jitter" => &["jitter", "lightness", "brightness", "value", "color jitter", "dab"],
         "stamp_secondary_jitter" => &["jitter", "sub color", "secondary", "mix", "foreground background", "dab"],
+        "hue_shift" | "saturation_shift" | "lightness_shift" => &["tint", "hsl", "adjust color"],
+        "second_color_mix" | "classic_second_color_mix" => &["sub color", "secondary", "foreground background", "blend"],
         "stroke_hue_jitter" => &["jitter", "hue", "color dynamics", "stroke"],
         "stroke_saturation_jitter" => &["jitter", "saturation", "color dynamics", "stroke"],
         "stroke_lightness_jitter" => &["jitter", "lightness", "brightness", "value", "stroke"],

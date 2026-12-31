@@ -172,7 +172,7 @@ pub(super) fn choices() -> impl Iterator<Item = &'static (ChoiceSetting, Message
 struct PenWords {
     setting: &'static str,
     group: Option<MessageId>,
-    input: PenInput,
+    input: Option<PenInput>,
     amount: Option<&'static str>,
     curve: Option<Curve>,
     more: &'static [&'static str],
@@ -180,7 +180,11 @@ struct PenWords {
 
 impl PenWords {
     fn parts(&self) -> impl Iterator<Item = &'static str> + use<> { self.amount.into_iter().chain(self.more.iter().copied()) }
-    fn paints(&self, brush: &BrushSnapshot) -> bool { recipe::is_procreate(brush) || brush.options.is_some() && self.parts().any(|part| in_effect(part, brush)) }
+    fn fixed(&self) -> Option<&'static FixedChange> { self.input.is_none().then(|| fixed_change(self.more[0]))? }
+    fn paints(&self, brush: &BrushSnapshot) -> bool {
+        if let Some(change) = self.fixed() { return offers_fixed(brush, change.target); }
+        recipe::is_procreate(brush) || brush.options.is_some() && self.parts().any(|part| in_effect(part, brush))
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -190,10 +194,10 @@ pub(crate) struct PenPart {
 }
 
 impl PenPart {
-    pub fn input(self) -> PenInput { self.words.input }
-    pub fn heading(self, localizer: &Localizer) -> Arc<str> {
-        let name = localizer.text(self.words.input.label());
-        self.words.group.map_or_else(|| name.clone(), |group| grouped(&localizer.text(group), &name, localizer))
+    pub fn input(self) -> Option<PenInput> { self.words.input }
+    pub fn heading(self, localizer: &Localizer) -> Option<Arc<str>> {
+        let name = localizer.text(self.words.input?.label());
+        Some(self.words.group.map_or_else(|| name.clone(), |group| grouped(&localizer.text(group), &name, localizer)))
     }
     pub fn curve(self) -> Option<crate::BrushCurveKey> { crate::BrushCurveKey::of_channel(self.tip, self.words.curve?) }
     pub fn more(self) -> impl Iterator<Item = &'static str> { self.words.more.iter().filter_map(move |id| on_tip(self.tip, id)) }
@@ -206,6 +210,7 @@ impl PenPart {
     }
     pub fn blocked(self, id: &str, brush: &BrushSnapshot) -> Option<Blocked> {
         let (words, brush) = (self.words, part(brush, self.tip)?);
+        if let Some(change) = words.fixed() { return fixed_blocked(change, tip_of(id).1, brush); }
         match tip_of(id).1 {
             "roundness_upright" => None,
             "twist_from_start" => (brush.shape.follow_twist <= 0.5).then_some(Blocked::Above(label("follow_twist")?, "50 %")),
@@ -214,7 +219,7 @@ impl PenPart {
             _ => (!answers_to(words, brush)).then(|| self.by_pen()).flatten(),
         }
     }
-    fn by_pen(self) -> Option<Blocked> { Some(Blocked::ByPen(self.words.input, label(on_tip(self.tip, self.words.setting)?)?)) }
+    fn by_pen(self) -> Option<Blocked> { Some(Blocked::ByPen(self.words.input?, label(on_tip(self.tip, self.words.setting)?)?)) }
 }
 
 macro_rules! maybe {
@@ -224,17 +229,17 @@ macro_rules! maybe {
 
 macro_rules! pen_words {
     ($($setting:literal $input:ident $(= $amount:literal)? $(~ $curve:ident)? [$($more:literal),*];)+) => {
-        &[$(PenWords { setting: $setting, group: None, input: $input, amount: maybe!($($amount)?), curve: maybe!($(Curve::$curve)?), more: &[$($more),*] }),+]
+        &[$(PenWords { setting: $setting, group: None, input: Some($input), amount: maybe!($($amount)?), curve: maybe!($(Curve::$curve)?), more: &[$($more),*] }),+]
     };
 }
 
 macro_rules! color_words {
     ($($color:literal $setting:literal $shift:ident $jitter:ident;)+) => {
         &[$(
-            PenWords { setting: $setting, group: Some(MessageId::BRUSH_SETTINGS_SECTION_COLOR), input: Pressure, amount: None, curve: Some(Curve::$shift), more: &[] },
-            PenWords { setting: $setting, group: Some(MessageId::BRUSH_SETTINGS_SECTION_COLOR), input: Tilt, amount: None, curve: None, more: &[concat!($color, "_tilt_start")] },
-            PenWords { setting: $setting, group: Some(MessageId::RESOURCES_PARAMETER_VARIATION), input: Pressure, amount: None, curve: Some(Curve::$jitter), more: &[] },
-            PenWords { setting: $setting, group: Some(MessageId::RESOURCES_PARAMETER_VARIATION), input: Tilt, amount: None, curve: None,
+            PenWords { setting: $setting, group: Some(MessageId::BRUSH_SETTINGS_SECTION_COLOR), input: Some(Pressure), amount: None, curve: Some(Curve::$shift), more: &[] },
+            PenWords { setting: $setting, group: Some(MessageId::BRUSH_SETTINGS_SECTION_COLOR), input: Some(Tilt), amount: None, curve: None, more: &[concat!($color, "_tilt_start")] },
+            PenWords { setting: $setting, group: Some(MessageId::RESOURCES_PARAMETER_VARIATION), input: Some(Pressure), amount: None, curve: Some(Curve::$jitter), more: &[] },
+            PenWords { setting: $setting, group: Some(MessageId::RESOURCES_PARAMETER_VARIATION), input: Some(Tilt), amount: None, curve: None,
                 more: &[concat!($setting, "_with_tilt"), concat!($setting, "_tilt_start")] },
         )+]
     };
@@ -284,7 +289,10 @@ const COLOR_WORDS: &[PenWords] = color_words![
     "second_color" "stamp_secondary_jitter" SecondaryColor SecondaryColorJitter;
 ];
 
-fn pen_words() -> impl Iterator<Item = &'static PenWords> { PEN_WORDS.iter().chain(COLOR_WORDS) }
+static FIXED_WORDS: LazyLock<Vec<PenWords>> = LazyLock::new(|| FIXED_CHANGES.iter().map(|change|
+    PenWords { setting: change.setting, group: None, input: None, amount: None, curve: None, more: &change.parts }).collect());
+
+fn pen_words() -> impl Iterator<Item = &'static PenWords> { FIXED_WORDS.iter().chain(PEN_WORDS).chain(COLOR_WORDS) }
 
 fn part_text(id: &str, input: PenInput) -> (MessageId, MessageId) {
     match id {
@@ -311,12 +319,13 @@ pub(super) fn own_label(id: &str, name: &str, localizer: &Localizer) -> Option<A
 fn answers_to(words: &PenWords, brush: &BrushSnapshot) -> bool {
     let changes = |id: &str| super::value(brush, id).is_some_and(|value| value != 0.0);
     match (words.setting, words.input) {
-        ("tilt_gradation", _) | ("bleed_by_pressure", Pressure) => changes(words.setting),
-        ("roundness", Tilt) if value(brush, "roundness_upright") != 1.0 => true,
-        (setting, input) => match words.more.iter().find(|id| id.ends_with(WITH_TILT)) {
+        ("tilt_gradation", _) | ("bleed_by_pressure", Some(Pressure)) => changes(words.setting),
+        ("roundness", Some(Tilt)) if value(brush, "roundness_upright") != 1.0 => true,
+        (setting, Some(input)) => match words.more.iter().find(|id| id.ends_with(WITH_TILT)) {
             Some(gate) => choice(gate).is_some_and(|gate| gate.value(brush) == 1),
             None => words.amount.is_some_and(changes) || dynamics_by(setting, input).any(|entry| changes(entry.id)),
         },
+        (_, None) => true,
     }
 }
 
@@ -339,8 +348,8 @@ static WORDS: LazyLock<Vec<(Definition, MessageId)>> = LazyLock::new(|| {
         Some((definition(word, label, home, if id == INVERTED { 1.0 - neutral as f32 } else { neutral as f32 }), about))
     };
     let rows = NUMBERS.iter().flat_map(|&(home, words)| words.iter().map(move |&(id, label, about)| (id, label, home, about)));
-    let parts = pen_words().flat_map(|words| words.amount.iter().chain(words.more).map(move |&id| {
-        let (label, about) = part_text(id, words.input);
+    let parts = pen_words().filter_map(|words| Some((words, words.input?))).flat_map(|(words, input)| words.amount.iter().chain(words.more).map(move |&id| {
+        let (label, about) = part_text(id, input);
         let row = NUMBERS.iter().find(|(_, rows)| rows.iter().any(|row| row.0 == words.setting)).map(|(home, _)| *home);
         let home = row.or_else(|| OWN_DEFINITIONS.iter().find(|d| d.id == words.setting).map(|d| d.home)).unwrap_or(SettingHome::Pen);
         (id, label, home, about)
@@ -425,7 +434,7 @@ static FACTS: LazyLock<HashMap<&'static str, Fact>> = LazyLock::new(|| {
             plain: definition.and_then(|word| word.get(&plain)).or_else(|| choice.map(|choice| f32::from((choice.get)(&plain)))),
             idle_on_procreate: !own && match dynamic(id) {
                 Some(entry) => !table::procreate_takes(entry.target, entry.sensor),
-                None => table::setting_on(Engine::Stamp, stored).is_some() && table::setting_on(Engine::Procreate, stored).is_none(),
+                None => fixed_change(id).is_some() || table::setting_on(Engine::Stamp, stored).is_some() && table::setting_on(Engine::Procreate, stored).is_none(),
             },
         }
     };
@@ -454,7 +463,7 @@ pub(crate) fn pen_parts(brush: &BrushSnapshot, setting: &str) -> impl Iterator<I
 pub(crate) fn amount_by(brush: &BrushSnapshot, setting: &str, input: PenInput) -> Option<&'static str> {
     static AMOUNTS: LazyLock<Vec<&PenWords>> = LazyLock::new(|| pen_words().filter(|words| words.amount.is_some()).collect());
     let ((tip, setting), brush) = (tip_of(setting), part(brush, tip_of(setting).0)?);
-    let words = AMOUNTS.iter().find(|words| words.input == input && (words.amount == Some(setting) || words.setting == setting && words.paints(brush)))?;
+    let words = AMOUNTS.iter().find(|words| words.input == Some(input) && (words.amount == Some(setting) || words.setting == setting && words.paints(brush)))?;
     on_tip(tip, words.amount?)
 }
 
@@ -463,7 +472,7 @@ pub(crate) fn curve_of(id: &'static str) -> Option<crate::BrushCurveKey> {
 }
 
 pub(crate) fn curve_by(id: &str) -> Option<(PenInput, crate::BrushCurveKey)> {
-    let own = part_of(id).and_then(|part| Some((part.input(), part.curve().filter(|_| part.words.amount.is_some())?)));
+    let own = part_of(id).and_then(|part| Some((part.input()?, part.curve().filter(|_| part.words.amount.is_some())?)));
     own.or_else(|| dynamic(id).map(|entry| (PenInput::of(entry.sensor), crate::BrushCurveKey::Setting(entry.id))))
 }
 
