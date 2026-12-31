@@ -142,7 +142,7 @@ layer change and a lazy open.
 | Host | Budget queries | Pressure signals | Hard limit |
 | --- | --- | --- | --- |
 | Windows | `GlobalMemoryStatusEx` available physical memory and commit; DXGI `QueryVideoMemoryInfo` local and non-local budgets | `CreateMemoryResourceNotification` (low memory); `RegisterVideoMemoryBudgetChangeNotificationEvent` | Commit limit; job objects |
-| Linux | `MemAvailable`; the process's cgroup v2 `memory.max`, `memory.high`, `memory.current`; `VK_EXT_memory_budget` | PSI triggers on the cgroup's `memory.pressure` | cgroup limit; OOM killer |
+| Linux | `MemAvailable`; the process's cgroup v2 `memory.max`, `memory.high`, `memory.current` without the file cache in `memory.stat`; `VK_EXT_memory_budget` | PSI triggers on the cgroup's `memory.pressure` | cgroup limit; OOM killer |
 | Android | `ActivityManager.MemoryInfo` (`availMem`, `threshold`); Vulkan budget where present | `onTrimMemory`, which since API 34 reports only `UI_HIDDEN` and background levels | Low-memory killer |
 | iPadOS | `os_proc_available_memory`; Metal `recommendedMaxWorkingSetSize`, `currentAllocatedSize` | `UIApplication` memory warnings; dispatch memory-pressure source | Jetsam limit |
 | macOS | `host_statistics64`; Metal working set | Dispatch memory-pressure source | Swap and compressor |
@@ -294,10 +294,10 @@ The budget is a ceiling, not a target, and RAM holds three kinds of data:
   file pages are the cheapest memory to reclaim: the OS drops them, while
   anonymous heap has to be swapped or compressed, and LZ4 tiles barely compress.
   The page cache still uses physical RAM, and a cgroup v2 limit still charges it
-  to Capy (`memory.current`), so pressure and cgroup limits stay part of
-  admission; what changes is that the process's private memory (Task Manager's
-  private working set, iPadOS's footprint, Android's PSS) no longer carries a
-  second copy.
+  to Capy (`memory.current`), but the kernel drops it before that limit stops
+  anyone, so admission counts it as free, as `MemAvailable` does. What changes
+  is that the process's private memory (Task Manager's private working set,
+  iPadOS's footprint, Android's PSS) no longer carries a second copy.
 - **Let the page cache be eager, and plan for misses.** On a machine with free
   RAM the OS keeps the pack pages it has read or written, so a drawing often
   stays in memory and panning rarely reads the disk. That residency is

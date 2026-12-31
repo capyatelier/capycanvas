@@ -74,6 +74,13 @@ fn mount_path(value: &str) -> Option<std::path::PathBuf> {
 }
 
 #[cfg(any(target_os = "linux", target_os = "android"))]
+fn file_cache_bytes(stat: &str) -> u64 {
+    stat.lines().filter_map(|line| line.split_once(' '))
+        .filter(|(key, _)| matches!(*key, "active_file" | "inactive_file"))
+        .filter_map(|(_, bytes)| bytes.trim().parse::<u64>().ok()).sum()
+}
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
 fn cgroup_constraint(member: &str, mounts: &str, mut read: impl FnMut(&std::path::Path) -> std::io::Result<String>) -> Result<Option<(u64, u64, bool)>, ()> {
     use std::path::{Component, Path};
     let Some(member) = member.lines().find_map(|line| line.strip_prefix("0::")) else { return Ok(None); };
@@ -106,7 +113,8 @@ fn cgroup_constraint(member: &str, mounts: &str, mut read: impl FnMut(&std::path
             }
         }
         if let Some(limit) = limit {
-            let used = read(&current.join("memory.current")).map_err(|_| ())?.trim().parse::<u64>().map_err(|_| ())?;
+            let charged = read(&current.join("memory.current")).map_err(|_| ())?.trim().parse::<u64>().map_err(|_| ())?;
+            let used = charged.saturating_sub(read(&current.join("memory.stat")).map_or(0, |stat| file_cache_bytes(&stat)));
             pressure |= high.is_some_and(|high| used >= high);
             if tightest.is_none_or(|(old_limit, old_used)| limit.saturating_sub(used) < old_limit.saturating_sub(old_used)) {
                 tightest = Some((limit, used));
@@ -274,6 +282,16 @@ mod tests {
         assert_eq!(cgroup_constraint("0::/team/app\n", mount, read), Ok(Some((1000, 900, false))));
         let read = files(&[("/cg/team/memory.high", "800"), ("/cg/team/memory.current", "900")]);
         assert_eq!(cgroup_constraint("0::/team/app\n", mount, read), Ok(Some((800, 900, true))));
+    }
+
+    #[test]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    fn file_cache_leaves_room_under_a_cgroup_limit() {
+        let mount = "29 1 0:2 / /cg rw - cgroup2 cgroup rw";
+        let stat = "anon 150\nfile 790\nshmem 40\ninactive_file 600\nactive_file 150\n";
+        let group = |limit| files(&[(limit, "1000"), ("/cg/team/memory.current", "1000"), ("/cg/team/memory.stat", stat)]);
+        assert_eq!(cgroup_constraint("0::/team/app\n", mount, group("/cg/team/memory.max")), Ok(Some((1000, 250, false))));
+        assert_eq!(cgroup_constraint("0::/team/app\n", mount, group("/cg/team/memory.high")), Ok(Some((1000, 250, false))));
     }
 
     #[test]
