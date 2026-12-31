@@ -136,31 +136,97 @@ without all of the basics (proofing, effect chains, the whole enchilada).
 
 ## Building the engine
 
-We wanted to build the fastest brush and rendering engine we could, aiming for
-120+ frames per second with brushes thousands of pixels wide. And we want that
-response with physical paint, live effects and HDR too.
+### Tiled memory model
 
-We took our cue from game engines. The [brush engine](docs/engineering.md#brush-engine)
-and layer compositor are built around shaders, on top of `wgpu`. Wet paint stays
-on the GPU as the brush picks it up and mixes it into the next part of the stroke.
-The [effects](docs/engineering.md#live-effects) run there too, and compatible
-adjustments can share a shader instead of each writing out another image.
+Intelligently shuffles pixel data across VRAM, RAM and disk, to handle huge images on low-powered tablets with millisecond-level latency.
 
-Of course a fast brush is only part of it. There may be hundreds of layers to
-combine after every stroke. We [update the parts that changed](docs/engineering.md#incremental-composition)
-and keep the rest. And a layer with a few marks on it only needs paint storage
-for those areas. This matters when the same engine has to fit on a tablet.
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/engine/memory-dark.svg">
+    <source media="(prefers-color-scheme: light)" srcset="docs/assets/engine/memory-light.svg">
+    <img src="docs/assets/engine/memory-light.svg" width="880" alt="A gigapixel image is split into tiles. Tiles on screen are in VRAM, nearby and recent tiles are compressed in RAM, and the rest of the image and its undo history are on disk. Edits move down to disk and tiles coming into view move up. Undo stores only the tiles each stroke changed. A discrete GPU has separate VRAM and RAM budgets; unified memory has one budget.">
+  </picture>
+</p>
 
-We also want a brush or effect someone builds on Linux to work on the other
-platforms. The [shared engine is written in Rust](docs/engineering.md#native-apps-and-shared-core)
-and compiles for all of them, including the browser. The interface is part of
-that shared code too: one GPU-drawn toolkit, with a thin layer per platform for
-windows and input.
+- Gigapixel images, split across VRAM, RAM and disk
+- 116–120 fps pan and zoom on a gigapixel panorama, on a 120 Hz tablet
+- Tiles nearest the view load first
+- Blank canvas takes no memory
+- Undo stores only the tiles that changed, and moves to disk
+- Same design for unified memory and discrete VRAM
+- Live memory budgets that leave room for other apps
+- Under memory pressure, keeps the tiles that are slowest to rebuild
+- Recovers from crashes and GPU driver resets with undo intact
 
-There is still performance work to do. The [measurements](docs/PERFORMANCE_TARGETS.md#where-we-stand)
-show where we meet the targets and where we don't. The
-[engineering whitepaper](docs/engineering.md) goes into the design, including
-[color and HDR](docs/engineering.md#color-and-original-images).
+### Fused shader pipeline
+
+Runs brushes, layers and filters as fused GPU shaders, built for 120+ fps drawing, panning and zooming.
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/engine/pipeline-dark.svg">
+    <source media="(prefers-color-scheme: light)" srcset="docs/assets/engine/pipeline-light.svg">
+    <img src="docs/assets/engine/pipeline-light.svg" width="880" alt="Pen samples become brush dabs on the CPU. On the GPU a brush shader paints the touched tiles, a layer shader blends them between cached images of the layers above and below, and one pass draws the canvas, glass and interface. Four filters run as one shader that writes the image once. Pencil strokes finish 156, 311 and 381 updates per second on a budget, a mid-range and a high-end tablet.">
+  </picture>
+</p>
+
+- Front-buffer drawing for lower pen latency on eligible Android devices
+- Pen prediction that draws ahead of the tip
+- Pencil strokes at 120+ updates per second, even on a budget tablet
+- Every brush runs in compute shaders, wet paint mixing included
+- Adjacent filters, masks and opacity fused into one shader, to save memory bandwidth
+- Filter sliders respond without recompiling a shader
+- Cached layers above and below the active one, so a stroke on 32 layers costs the same as on 8 (Normal blend mode)
+- One engine on Vulkan, Direct3D 12, Metal and WebGPU, written in Rust on `wgpu`
+
+### Brush engine
+
+Simulates pressure, paper grain and wet paint as you draw.
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/engine/brush-dark.svg">
+    <source media="(prefers-color-scheme: light)" srcset="docs/assets/engine/brush-light.svg">
+    <img src="docs/assets/engine/brush-light.svg" width="880" alt="Dry contact in three steps. Touch: contact C grows as pressure p passes a threshold T made of tip profile R and paper depth d. Sweep: contact and pigment load L are integrated along the path under the tip into exposure E. Build up: exposure adds to dose D, and opacity is one minus the exponential of minus the dose. A sample stroke goes from grainy to solid as pressure rises. Watercolor: the brush pushes the water flow grid and exchanges paint with the paper grid; the paper sends its water depth, the flow moves water and paint, and the result is drawn into the layer. The flow solves momentum with gravity, viscosity, friction and the push of the brush; the paper uses a lattice Boltzmann step.">
+  </picture>
+</p>
+
+- One contact model for pencil, chalk and ink
+- Continuous pencil strokes, with no stamp spacing
+- Tilt shading with the point, edge and side of the tip
+- Sumi ink bristles that split and run dry
+- 16 tip shapes for a sumi brush landing
+- Color pickup across a 64×64 brush tip
+- Kubelka–Munk pigment mixing
+- Lattice Boltzmann watercolor
+- Dark edges where washes dry
+- Only wet tiles simulated
+- Simulation paced by measured GPU time
+- Adaptive stamp resolution, within 2/255 error
+
+### ctk, our interface toolkit
+
+Built from the ground up on GPU shaders, to run smooth animation and frosted glass panels at up to 120 fps from one codebase on desktop, mobile and web.
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/engine/ctk-dark.svg">
+    <source media="(prefers-color-scheme: light)" srcset="docs/assets/engine/ctk-light.svg">
+    <img src="docs/assets/engine/ctk-light.svg" width="880" alt="Input goes to interface components or to the canvas engine. Artwork, its cached blur, contrast glass and controls meet in one final render pass. White text gets lost on plain blur over bright artwork. Contrast glass leaves dark areas as they are and tones bright areas down until the text reads. Shells cover Linux, Windows, macOS, iOS, Android and the web.">
+  </picture>
+</p>
+
+- Canvas, glass and controls composited in one pass, so they always move together
+- Non-linear contrast glass that keeps panel text legible over any artwork
+- Blur that follows the canvas as it pans, instead of being recomputed every frame
+- Layout engine that rebuilds only what changed
+- Scrolling and panel animation on their own thread in native apps
+- Frames start just before each display refresh, for lower input latency
+- Multi-touch gestures, pen input and palm rejection
+- 119 fps color panel drags on a 120 Hz tablet
+- Screen reader and IME support on every platform
+
+[Engineering whitepaper](docs/engineering.md) · [Performance measurements](docs/PERFORMANCE_TARGETS.md#where-we-stand)
 
 ## Contributing
 
