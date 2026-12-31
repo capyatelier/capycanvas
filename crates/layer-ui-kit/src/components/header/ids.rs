@@ -1,6 +1,6 @@
 use accesskit::NodeId;
 use ctk::a11y::{keyed_node, slugify_camel};
-use layer_ui::CommandId;
+use layer_ui::{CommandId, RestoreChoice};
 
 pub const ROOT_NODE_ID: NodeId = NodeId(1);
 pub const HEADER_NODE_ID: NodeId = NodeId(2);
@@ -37,9 +37,7 @@ pub const PROGRESS_DIALOG_NODE_ID: NodeId = NodeId(80_300);
 pub const PROGRESS_NODE_ID: NodeId = NodeId(80_301);
 pub const PROGRESS_CANCEL_NODE_ID: NodeId = NodeId(80_302);
 pub const SESSION_RECOVERY_DIALOG_NODE_ID: NodeId = NodeId(80_110);
-pub const SESSION_RECOVERY_LATER_NODE_ID: NodeId = NodeId(80_111);
-pub const SESSION_RECOVERY_DISCARD_NODE_ID: NodeId = NodeId(80_112);
-pub const SESSION_RECOVERY_RETRY_NODE_ID: NodeId = NodeId(80_113);
+pub fn session_recovery_node(choice: RestoreChoice) -> NodeId { NodeId(SESSION_RECOVERY_DIALOG_NODE_ID.0 + 1 + choice as u64) }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum FloatingPanelId {

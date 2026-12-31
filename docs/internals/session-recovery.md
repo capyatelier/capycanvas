@@ -12,16 +12,20 @@ keeps its undo and redo steps for the next time its file is opened. A successful
 manual save changes the saved checkpoint; it does not remove the drawing from the
 session.
 
-Drawings restored after an interrupted session or from a previous checkpoint have
-“(recovered)” in their tabs until a successful manual save, including clean drawings.
-Orderly restarts preserve ordinary titles.
-A drawing that fails to open stays stored and in the session. That start offers
-it once with its cause (Retry, Discard or Later), and the next start tries it
-again on its own. A drawing whose restore was still running when the app stopped
-is not tried again on its own; it is offered until the painter retries or
-discards it. Other drawings reopen and continue checkpointing. Recovery never
-substitutes an empty drawing for a failed restore, and a restored drawing
-replaces the startup drawing only while that drawing is untouched.
+Drawings restored after an interrupted session have “(recovered)” in their tabs
+until a successful manual save, including clean drawings. Orderly restarts
+preserve ordinary titles.
+A drawing goes on in its own store only when its current checkpoint opens whole,
+with every Undo and Redo step and every text and shape layer editable. Any other
+drawing stays stored, unchanged and in the session. That start offers it once
+with its cause (Retry, Discard Unsaved Work or Later), and the next start tries
+it again on its own. When its picture can be read, the question also offers Open
+a Copy: a new unsaved drawing with its own store. A drawing whose restore was
+still running when the app stopped is not tried again on its own; it is offered
+until the painter retries or discards it. Other drawings reopen and continue
+checkpointing. Recovery never substitutes an empty drawing for a failed restore,
+and a restored drawing replaces the startup drawing only while that drawing is
+untouched.
 
 A drawing list that can't be parsed or validated is set aside by the window that
 claims it, once: native hosts rename it to `preserved-<id>` beside it and the web
@@ -143,8 +147,12 @@ Live captures retain approval separately from serialized metadata, including
 programs owned only by Undo or Redo. `SessionStore` retains that approval for its
 successfully committed current and previous generations. A fresh store has no
 custom approval. Unapproved or unsupported authored data stops restoration and
-preserves its files; it cannot trigger fallback to an older supported drawing.
-Ordinary corruption can still use a valid previous checkpoint. Embedders can use
+preserves its files; it cannot trigger a copy of an older supported drawing.
+A read that runs out of memory goes on to the same picture without its steps.
+Only proven damage leads further: to the previous checkpoint, then to the current
+picture with its unreadable tiles blank. The refusal counts what each of these
+keeps, and `SessionStore::copy` takes that or more, never less. Reading writes
+nothing to the store. Embedders can use
 `open_with_programs`, `open_parts_with_programs` and transfer
 `adopt_with_programs` with independently approved owners. Persisting an installed
 custom-filter trust catalog across application restarts remains separate work.
@@ -230,16 +238,15 @@ The shared [`SessionStore`](../../crates/layer-core/src/package/session_store.rs
 writes packs, generations and head slots.
 [Saving and history](saving.md#a-checkpoint-that-can-be-cut-anywhere) explains
 their order, how the newest complete state is found and how packs are reclaimed.
-Legacy resource files remain readable.
+Legacy resource files remain readable until a write packs them.
 
 Native pressure storage uses this same writer through `SessionStore::make_durable`.
 Tiles retain leased locations after synchronization; live, history and capture
 leases protect packs even before a head names them. Checkpoints reuse these
-locations, including aliased tile identities. Unreachable unheaded packs are
-collected when the store opens after a crash. Native range reads use the bounded
+locations, including aliased tile identities. The next checkpoint collects
+unreachable unheaded packs. Native range reads use the bounded
 `tile_io` queue and its [read cache](memory.md#a-tile-whose-bytes-can-move); Pending reads wake existing
 preparation workers, and input ranges remain leased through decode.
-Opening the previous generation after corruption is treated as recovery.
 Unsupported authored data remains unavailable until its requirements
 are satisfied. Membership has no previous-generation fallback, which
 would resurrect deliberately closed drawings. Web window lists and the list of

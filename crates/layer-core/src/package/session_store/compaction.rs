@@ -110,15 +110,9 @@ impl SessionStore {
             if self.generation_roots.get(&generation.id).is_some_and(|(known,roots)|*known==generation
                 && (!roots.resources.is_empty() || roots.identities.iter().all(|id|self.index.contains_key(id)))) {continue;}
             let metadata=self.generation_metadata(&generation,ProjectLimits::default().metadata_bytes).await?;
-            let stored=StoredGeneration::parse(&metadata,ProjectLimits::default()).map_err(|error|error.message())?;
-            let mut roots=GenerationRoots::default();
-            if let Some(locations)=&stored.locations {
-                self.index_generation_parts(&stored,&AtomicBool::new(false)).await.map_err(|error|error.message())?;
-                roots.identities.extend(locations.keys());roots.packs.extend(stored.extents.keys());
-            }else {
-                roots.resources.extend(resource_index(&stored.metadata,ProjectLimits::default()).map_err(|error|error.message())?.records.into_iter().map(|record|record.id));
-                roots.identities.extend(&roots.resources);
-            }
+            let stored=StoredGeneration::parse(&metadata,ProjectLimits::default())?;
+            let roots=stored.roots();
+            if roots.resources.is_empty() {self.index_stored(&stored,&AtomicBool::new(false)).await?;}
             self.generation_roots.insert(generation.id,(generation,roots));
         }Ok(())
     }

@@ -121,7 +121,7 @@ fn start(root: &Path, layout: Layout) -> Start {
                 RecoveryStep::Attempt(drawing) => {
                     let (ticket, begun) = recovery.begin(&drawing.key).unwrap(); begun.publish(&path).unwrap(); recovery.arm(&ticket).unwrap();
                     let restored = stores.adopt(drawing.id, &drawing.key).and_then(|_| reply(stores.restore(drawing.id, ProjectLimits::for_import())));
-                    let result = match restored { Ok(StoreResult::Restored { session: Some(_), .. }) => { live.push(drawing.clone()); Ok(drawing.id) }, Ok(_) => Err("No complete session copy".to_owned()), Err(error) => Err(error) };
+                    let result = match restored { Ok(StoreResult::Restored { session: Some(_), .. }) => { live.push(drawing.clone()); Ok(drawing.id) }, Ok(StoreResult::Refused(refusal)) => Err(refusal), Ok(_) => Err("No complete session copy".into()), Err(error) => Err(error.into()) };
                     recovery.end(&ticket, result).unwrap().publish(&path).unwrap();
                 }
                 RecoveryStep::Choose(choices) => for (drawing, _) in choices {

@@ -163,7 +163,7 @@ impl ObjectVersion {
         }else{None};
         Ok(Self {record,index})
     }
-    pub(crate) fn expanded_size(&self,chunks:&[Vec<Value>],limits:ProjectLimits)->Result<usize,String> {
+    pub(crate) fn expanded_size(&self,chunks:&[Vec<Value>],limits:ProjectLimits)->Result<usize,OpenFailure> {
         if !self.record.is_object() || !self.record["data"].is_object() {return Err("Invalid session object data".into());}
         let mut size=crate::json_len(&self.record).saturating_add(32);
         let field=indexed_field(&self.record);
@@ -177,12 +177,12 @@ impl ObjectVersion {
                 if chunk.is_empty() || chunk.len()>INDEX_CHUNK {return Err("Invalid session index chunk".into());}
                 entries=entries.saturating_add(chunk.len());size=size.saturating_add(crate::json_len(chunk));
             }
-            if limit.is_some_and(|limit|entries>limit) {return Err("Session index exceeds admission".into());}
+            if limit.is_some_and(|limit|entries>limit) {return Err(OpenFailure::Unsupported("Session index exceeds admission".into()));}
         } else if field.is_some_and(|field|self.record["data"].get(field).is_some()) {return Err("Unexpected session index".into());}
-        if size as u64>limits.metadata_bytes {return Err("Expanded session object exceeds admission".into());}
+        if size as u64>limits.metadata_bytes {return Err(OpenFailure::Unsupported("Expanded session object exceeds admission".into()));}
         Ok(size)
     }
-    pub(crate) fn expand(&self,chunks:&[Vec<Value>],limits:ProjectLimits)->Result<Value,String> {
+    pub(crate) fn expand(&self,chunks:&[Vec<Value>],limits:ProjectLimits)->Result<Value,OpenFailure> {
         self.expanded_size(chunks,limits)?;let mut record=self.record.clone();
         if let (Some(indices),Some(field))=(&self.index,indexed_field(&self.record)) {record["data"][field]=Value::Array(indices.iter().flat_map(|index|chunks[*index].iter().cloned()).collect());}
         Ok(record)
@@ -203,6 +203,26 @@ impl<R> SessionRecord<R> {
         let Self {format,version,checkpoint,next_checkpoint,next_stroke_id,layout,root,default_output,artwork_metadata,metadata,metadata_profiles,objects,index_chunks,selections,resources:_,extension_records,extension_resources,current,undo,redo}=self;
         SessionRecord {format,version,checkpoint,next_checkpoint,next_stroke_id,layout,root,default_output,artwork_metadata,metadata,metadata_profiles,objects,index_chunks,selections,resources,extension_records,extension_resources,current,undo,redo}
     }
+}
+fn keep_used<'a,T>(versions:&mut Vec<T>,uses:impl Iterator<Item=&'a mut usize>)->Result<(),OpenFailure> {
+    let mut stored=std::mem::take(versions).into_iter().map(Some).collect::<Vec<_>>();let mut kept=BTreeMap::new();
+    for index in uses {
+        if let std::collections::btree_map::Entry::Vacant(entry)=kept.entry(*index) {
+            versions.push(stored.get_mut(*index).and_then(Option::take).ok_or("Unknown session record version")?);entry.insert(versions.len()-1);
+        }
+        *index=kept[index];
+    }
+    Ok(())
+}
+pub(crate) fn picture_alone(session:Value)->Result<Value,OpenFailure> {
+    let mut record:SessionRecord=serde_json::from_value(session).map_err(|error|error.to_string())?;
+    record.undo.clear();record.redo.clear();
+    keep_used(&mut record.objects,record.current.objects.iter_mut())?;
+    keep_used(&mut record.index_chunks,record.objects.iter_mut().filter_map(|object|object.index.as_mut()).flatten())?;
+    keep_used(&mut record.selections,match &mut record.current.working.selection {Some(WorkingSelection::Index(index))=>Some(index),_=>None}.into_iter())?;
+    let needed=record.needed_resources()?;
+    record.resources.retain(|value|identity(value).is_ok_and(|id|needed.contains(&id)));
+    serde_json::to_value(record).map_err(|error|error.to_string().into())
 }
 pub(crate) fn state_selection<'a>(state:&'a Value,selections:Option<&'a [Value]>)->Option<(Option<usize>,&'a Value)> {
     let selection=state.get("working")?.get("selection")?;
@@ -237,6 +257,9 @@ fn state_reader<'a>(
     reader
 }
 
+pub(super) fn identity(resource:&Value)->Result<PortableId,String> {
+    resource["id"].as_str().ok_or("Missing session resource identity")?.parse().map_err(str::to_string)
+}
 impl SessionRecord {
     fn selection<'a>(&'a self,state:&'a StateRecord)->Result<Option<&'a Value>,String> {
         match &state.working.selection {
@@ -245,17 +268,34 @@ impl SessionRecord {
             Some(WorkingSelection::Inline(value))=>Ok(Some(value)),
         }
     }
+    fn needed_resources(&self)->Result<BTreeSet<PortableId>,OpenFailure> {
+        let nodes=ManifestLimits::default().traversal_nodes;
+        let resources=self.resources.iter().map(|value|Ok((identity(value)?,value))).collect::<Result<BTreeMap<_,_>,String>>()?;
+        let mut needed=self.extension_resources.iter().copied().collect::<BTreeSet<_>>();
+        if needed.iter().any(|id|!resources.contains_key(id)) {return Err("Missing preserved session resource".into());}
+        let inline=std::iter::once(&self.current).chain(&self.undo).chain(&self.redo)
+            .filter_map(|state|match &state.working.selection {Some(WorkingSelection::Inline(selection))=>Some(selection),_=>None});
+        let mut references=Vec::new();
+        for value in self.objects.iter().map(|object|&object.record).chain(self.index_chunks.iter().flatten()).chain(&self.selections).chain(inline)
+            .chain(&self.artwork_metadata).chain(&self.metadata_profiles).chain(needed.iter().map(|id|resources[id])) {
+            references.extend(super::references(value,nodes)?);
+        }
+        while let Some(id)=references.pop() {
+            if let Some(resource)=resources.get(&id) && needed.insert(id) {references.extend(super::references(resource,nodes)?);}
+        }
+        Ok(needed)
+    }
     fn manifest(&self,state:&StateRecord,directory:&Directory,limits:ProjectLimits)->Result<Manifest,OpenFailure> {
         #[cfg(test)]
         STATE_MANIFEST_BUILDS.with(|count| count.set(count.get() + 1));
-        if state.objects.len()>ManifestLimits::default().graph.objects {return Err("Session object graph exceeds admission".into());}
+        if state.objects.len()>ManifestLimits::default().graph.objects {return Err(OpenFailure::Unsupported("Session object graph exceeds admission".into()));}
         let mut expanded=0usize;
         for index in &state.objects {
             expanded=expanded.saturating_add(self.objects.get(*index).ok_or("Unknown session object version")?.expanded_size(&self.index_chunks,limits)?);
-            if expanded as u64>limits.metadata_bytes {return Err("Expanded session state exceeds admission".into());}
+            if expanded as u64>limits.metadata_bytes {return Err(OpenFailure::Unsupported("Expanded session state exceeds admission".into()));}
         }
-        let objects=state.objects.iter().map(|index|self.objects.get(*index).ok_or_else(||"Unknown session object version".to_string()).and_then(|object|object.expand(&self.index_chunks,limits))).collect::<Result<Vec<_>,_>>()?;
-        let resources=self.resources.iter().map(|value|Ok((value["id"].as_str().ok_or("Missing session resource identity")?.parse::<PortableId>().map_err(str::to_string)?,value))).collect::<Result<BTreeMap<_,_>,String>>()?;
+        let objects=state.objects.iter().map(|index|self.objects.get(*index).ok_or("Unknown session object version")?.expand(&self.index_chunks,limits)).collect::<Result<Vec<_>,OpenFailure>>()?;
+        let resources=self.resources.iter().map(|value|Ok((identity(value)?,value))).collect::<Result<BTreeMap<_,_>,String>>()?;
         let mut needed=std::collections::BTreeSet::new();
         let mut pending=super::references(&Value::Array(objects.clone()),ManifestLimits::default().traversal_nodes)?;
         if let Some(selection)=self.selection(state)? {pending.extend(super::references(selection,ManifestLimits::default().traversal_nodes)?);}
@@ -382,7 +422,7 @@ impl SessionDraft {
 }
 
 pub struct OpenSession {pub editor:Editor,pub metadata:SessionMetadata}
-pub(crate) struct RestoredSession {pub(crate) session:OpenSession,pub(crate) complete:bool}
+pub(crate) struct RestoredSession {pub(crate) session:OpenSession,pub(crate) locked:bool}
 pub(crate) fn validate_history_checkpoints(current:u64,next:u64,undo:impl IntoIterator<Item=u64>,redo:impl IntoIterator<Item=u64>)->Result<(),String> {
     if current>=next {return Err("Invalid session history checkpoint".into());}
     let mut previous=current;
@@ -518,44 +558,20 @@ async fn open_parts_checked_with_budget(metadata:&[u8],resource_pack:ImmutableBa
     let members=directory.members.iter().enumerate().map(|(i,m)|(m.name.as_str(),(i,m))).collect();
     let mut resource_records=BTreeMap::new();
     for value in &record.resources {
-        let id=value["id"].as_str().ok_or("Missing session resource identity")?.parse::<PortableId>().map_err(str::to_string)?;
+        let id=identity(value)?;
         if resource_records.insert(id,super::manifest::resource(value.clone(),id,&directory,&members)?).is_some() {return Err("Duplicate session resource identity".into());}
     }
-    let mut needed=record.extension_resources.iter().copied().collect::<std::collections::BTreeSet<_>>();
-    let mut references=Vec::new();
-    let mut used_chunks=std::collections::BTreeSet::new();
-    for object in &record.objects {
-        references.extend(super::references(&object.record,ManifestLimits::default().traversal_nodes)?);
-        if let Some(chunks)=&object.index {used_chunks.extend(chunks.iter().copied());}
-    }
+    let used_chunks=record.objects.iter().filter_map(|object|object.index.as_ref()).flatten().copied().collect::<BTreeSet<_>>();
     if used_chunks.len()!=record.index_chunks.len() || used_chunks.iter().any(|index|*index>=record.index_chunks.len()) {return Err("Unindexed session chunks".into());}
-    for chunk in &record.index_chunks {references.extend(super::references(&Value::Array(chunk.clone()),ManifestLimits::default().traversal_nodes)?);}
-    let mut used_selections=std::collections::BTreeSet::new();
-    for state in std::iter::once(&record.current).chain(&record.undo).chain(&record.redo) {
-        if let Some(WorkingSelection::Index(index))=state.working.selection {
-            if index>=record.selections.len() {return Err("Unindexed session selections".into());}
-            if !used_selections.insert(index) {continue;}
-        }
-        if let Some(selection)=record.selection(state)? {references.extend(super::references(selection,ManifestLimits::default().traversal_nodes)?);}
-    }
-    if used_selections.len()!=record.selections.len() {return Err("Unindexed session selections".into());}
-    if let Some(metadata)=&record.artwork_metadata {references.extend(super::references(metadata,ManifestLimits::default().traversal_nodes)?);}
-    for profile in &record.metadata_profiles {references.extend(super::references(profile,ManifestLimits::default().traversal_nodes)?);}
-    let mut pending=needed.iter().copied().collect::<Vec<_>>();
-    for id in references {if resource_records.contains_key(&id) && needed.insert(id) {pending.push(id);}}
-    while let Some(id)=pending.pop() {
-        let resource=resource_records.get(&id).ok_or("Missing preserved session resource")?;
-        for target in super::references(&resource.value,ManifestLimits::default().traversal_nodes)? {
-            if resource_records.contains_key(&target) && needed.insert(target) {pending.push(target);}
-        }
-    }
-    if needed.len()!=resource_records.len() {return Err("Unindexed session resources".into());}
+    let used_selections=states.filter_map(|state|match state.working.selection {Some(WorkingSelection::Index(index))=>Some(index),_=>None}).collect::<BTreeSet<_>>();
+    if used_selections.len()!=record.selections.len() || used_selections.iter().any(|index|*index>=record.selections.len()) {return Err("Unindexed session selections".into());}
+    if record.needed_resources()?.len()!=resource_records.len() {return Err("Unindexed session resources".into());}
     super::manifest::overlaps(&resource_records)?;
-    if resource_records.len()>ManifestLimits::default().resources {return Err("Too many session resources".into());}
+    if resource_records.len()>ManifestLimits::default().resources {return Err(OpenFailure::Unsupported("Too many session resources".into()));}
     let layout=serde_json::to_value(&record.layout).map_err(|e|e.to_string())?;
     let mut identities=std::collections::BTreeSet::from([record.checkpoint.document]);
     let slots=layout.as_object().ok_or("Invalid session handle layout")?.values().map(|value|value.as_array().ok_or("Invalid session handle slots")).collect::<Result<Vec<_>,_>>()?;
-    if slots.iter().map(|slots|slots.len()).sum::<usize>()>ManifestLimits::default().graph.objects {return Err("Session handle layout exceeds admission".into());}
+    if slots.iter().map(|slots|slots.len()).sum::<usize>()>ManifestLimits::default().graph.objects {return Err(OpenFailure::Unsupported("Session handle layout exceeds admission".into()));}
     for value in slots.into_iter().flatten() {
         let id=value.as_str().ok_or("Missing session handle identity")?.parse::<PortableId>().map_err(str::to_string)?;
         if !identities.insert(id) {return Err("Conflicting session handle identity".into());}
@@ -716,7 +732,7 @@ async fn open_parts_checked_with_budget(metadata:&[u8],resource_pack:ImmutableBa
         record.current.objects.iter().filter_map(|&i| rec_id(i).filter(|id| is_vec(i) && layout_objects.contains(id)).map(|id| (id, i))).collect()
     };
     let probed = editable_in(&record.current, &cur_idx.keys().copied().collect::<Vec<_>>()).await?;
-    let mut complete = probed.is_some();
+    let mut locked = probed.is_none();
     let mut cur_promoted = probed.unwrap_or_default();
     if !cur_promoted.is_empty() {
         let mut seen = BTreeSet::new();
@@ -728,7 +744,7 @@ async fn open_parts_checked_with_budget(metadata:&[u8],resource_pack:ImmutableBa
                 }
             }
             let editable = editable_in(state, &diff).await?;
-            complete &= editable.is_some();
+            locked |= editable.is_none();
             cur_promoted.retain(|id| !diff.contains(id) || editable.as_ref().is_some_and(|editable| editable.contains(id)));
         }
     }
@@ -736,7 +752,7 @@ async fn open_parts_checked_with_budget(metadata:&[u8],resource_pack:ImmutableBa
     let current = admitted(admission, cancel, || decode_state(&record.current, true, &layout, &mut cache, &mut profiles, &documents, &owners, &mut decoded_selections)).await;
     let current_doc = match current {
         Err(OpenFailure::MemoryBudgetExceeded) if !cur_promoted.is_empty() => {
-            complete = false;
+            locked = true;
             cache = resources::ResourceCache::default();
             decoded_selections.fill(None);
             if let (Some(admission), Some(reserved)) = (admission, base_reserved) { admission.resize(reserved); }
@@ -775,10 +791,9 @@ async fn open_parts_checked_with_budget(metadata:&[u8],resource_pack:ImmutableBa
     let mut document=documents.remove(0);document.revision=record.checkpoint.artwork_generation;document.next_stroke_id=record.next_stroke_id;
     let mut editor=Editor {document,undo,redo,checkpoint:record.checkpoint.edit_checkpoint,next_checkpoint:record.next_checkpoint,ledger:Default::default(),memory_dirty:false,amends:Vec::new(),refreshes:Vec::new()};
     editor.trim_history(crate::history_budget::byte_budget(&budget));
-    complete&=editor.undo.len()==record.undo.len() && editor.redo.len()==record.redo.len();
     editor.document.memory=crate::DocumentMemory::new(budget,cache.admission.clone());
     editor.report_memory();
-    Ok(RestoredSession {session:OpenSession {editor,metadata:SessionMetadata {value:record.metadata,profiles}},complete})
+    Ok(RestoredSession {session:OpenSession {editor,metadata:SessionMetadata {value:record.metadata,profiles}},locked})
 }
 
 pub fn open(source:ImmutableBacking,limits:ProjectLimits,cancel:&AtomicBool)->Result<OpenSession,String> {
@@ -997,7 +1012,7 @@ mod tests {
         let object=ObjectVersion {record:json!({"id":PortableId::random(),"type":"capy.paint-source/2","data":{}}),index:Some(vec![0;256])};
         let limits=ProjectLimits {metadata_bytes:32*1024,..Default::default()};
         assert!(crate::json_len(&chunk)<limits.metadata_bytes as usize);
-        assert!(object.expand(&[chunk],limits).unwrap_err().contains("exceeds admission"));
+        assert!(matches!(object.expand(&[chunk],limits),Err(OpenFailure::Unsupported(error)) if error.contains("exceeds admission")));
         let prepared=prepared(&editor());let mut record:SessionRecord=serde_json::from_slice(prepared.metadata()).unwrap();
         let original=json!({"extent":[1,1],"interpretation":{"data":"x".repeat(4096)}});record.index_chunks=vec![vec![original]];
         let mut current=Vec::new();

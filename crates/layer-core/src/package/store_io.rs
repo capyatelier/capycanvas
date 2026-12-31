@@ -27,6 +27,7 @@ pub trait FileTransport: Send+Sync {
     fn storage_facts(&self)->FileFuture<'_,super::storage_budget::StorageFacts>;
     fn open<'a>(&'a self,name:&'a str,access:FileAccess)->FileFuture<'a,Arc<dyn StoreFile>>;
     fn open_copy<'a>(&'a self,name:&'a str,access:FileAccess)->FileFuture<'a,Arc<dyn StoreFile>> {self.open(name,access)}
+    fn open_per_read<'a>(&'a self,name:&'a str)->FileFuture<'a,Arc<dyn StoreFile>> {self.open(name,FileAccess::Read)}
     fn list<'a>(&'a self,directory:&'a str)->FileFuture<'a,Vec<DirectoryEntry>>;
     fn remove<'a>(&'a self,name:&'a str)->FileFuture<'a,Removal>;
 }
@@ -48,6 +49,7 @@ mod native {
     use crate::tile_io::{read_buffer,read_exact_at,verify_crc,ReadCompletion};
     use std::{fs::{self,File,OpenOptions},path::PathBuf,sync::atomic::{AtomicBool,Ordering}};
 
+    #[derive(Clone)]
     pub struct NativeTransport {root:PathBuf}
     impl NativeTransport {
         pub fn new(root:PathBuf)->Self {Self {root}}
@@ -64,23 +66,21 @@ mod native {
         }
     }
     impl NativeTransport {
-        fn open_file<'a>(&'a self,name:&'a str,access:FileAccess,cold:bool)->FileFuture<'a,Arc<dyn StoreFile>> {
-            Box::pin(async move {
-                let path=self.member(name)?;
-                if access==FileAccess::Create {
-                    let parent=path.parent().unwrap();
-                    super::super::session_store::create_directory(parent)?;
-                    if let Some(ancestor)=parent.parent() {super::super::session_store::sync_directory(ancestor)?;}
-                }
-                let mut options=OpenOptions::new();options.read(true).write(access!=FileAccess::Read).create_new(access==FileAccess::Create);
-                #[cfg(unix)] {use std::os::unix::fs::OpenOptionsExt;options.mode(0o600);}
-                #[cfg(windows)] {use std::os::windows::fs::OpenOptionsExt;if cold {options.custom_flags(0x08000000);}}
-                let file=options.open(&path).map_err(storage_error)?;
-                #[cfg(any(target_os="macos",target_os="ios"))]
-                if cold {use std::os::fd::AsRawFd;unsafe {libc::fcntl(file.as_raw_fd(),libc::F_NOCACHE,1);}}
-                let _=cold;
-                Ok(Arc::new(NativeFile {file,path,new_name:AtomicBool::new(access==FileAccess::Create),writable:access!=FileAccess::Read}) as Arc<dyn StoreFile>)
-            })
+        fn open_file(&self,name:&str,access:FileAccess,cold:bool)->Result<NativeFile,String> {
+            let path=self.member(name)?;
+            if access==FileAccess::Create {
+                let parent=path.parent().unwrap();
+                super::super::session_store::create_directory(parent)?;
+                if let Some(ancestor)=parent.parent() {super::super::session_store::sync_directory(ancestor)?;}
+            }
+            let mut options=OpenOptions::new();options.read(true).write(access!=FileAccess::Read).create_new(access==FileAccess::Create);
+            #[cfg(unix)] {use std::os::unix::fs::OpenOptionsExt;options.mode(0o600);}
+            #[cfg(windows)] {use std::os::windows::fs::OpenOptionsExt;if cold {options.custom_flags(0x08000000);}}
+            let file=options.open(&path).map_err(storage_error)?;
+            #[cfg(any(target_os="macos",target_os="ios"))]
+            if cold {use std::os::fd::AsRawFd;unsafe {libc::fcntl(file.as_raw_fd(),libc::F_NOCACHE,1);}}
+            let _=cold;
+            Ok(NativeFile {file,path,new_name:AtomicBool::new(access==FileAccess::Create),writable:access!=FileAccess::Read})
         }
     }
     fn existing_path(mut path:&std::path::Path)->Result<&std::path::Path,String> {
@@ -178,10 +178,27 @@ mod native {
             })
         }
     }
+    struct FilePerRead {transport:NativeTransport,name:String}
+    impl FilePerRead {
+        fn open(&self)->Result<NativeFile,String> {self.transport.open_file(&self.name,FileAccess::Read,false)}
+    }
+    impl RangeReader for FilePerRead {
+        fn allocation_bytes(&self,_:u64,length:usize)->usize {crate::tile_io::buffer_class(length)}
+        fn read(&self,offset:u64,length:usize,crc:Option<u32>,completion:ReadCompletion) {
+            match self.open() {Ok(file)=>RangeReader::read(&file,offset,length,crc,completion),Err(error)=>completion.complete(Err(error))}
+        }
+    }
+    impl StoreFile for FilePerRead {
+        fn len(&self)->FileFuture<'_,u64> {Box::pin(async {let file=self.open()?;file.len().await})}
+        fn read_at(&self,offset:u64,length:usize)->FileFuture<'_,Arc<[u8]>> {Box::pin(async move {self.open()?.read(offset,length)})}
+        fn write_at<'a>(&'a self,_:u64,_:&'a [u8])->FileFuture<'a,()> {Box::pin(async {Err("Drawing store file is read only".into())})}
+        fn flush(&self)->FileFuture<'_,()> {Box::pin(async {Ok(())})}
+    }
     impl FileTransport for NativeTransport {
         fn storage_facts(&self)->FileFuture<'_,super::super::storage_budget::StorageFacts> {Box::pin(async {storage_facts(&self.root)})}
-        fn open<'a>(&'a self,name:&'a str,access:FileAccess)->FileFuture<'a,Arc<dyn StoreFile>> {self.open_file(name,access,false)}
-        fn open_copy<'a>(&'a self,name:&'a str,access:FileAccess)->FileFuture<'a,Arc<dyn StoreFile>> {self.open_file(name,access,true)}
+        fn open<'a>(&'a self,name:&'a str,access:FileAccess)->FileFuture<'a,Arc<dyn StoreFile>> {Box::pin(async move {Ok(Arc::new(self.open_file(name,access,false)?) as Arc<dyn StoreFile>)})}
+        fn open_copy<'a>(&'a self,name:&'a str,access:FileAccess)->FileFuture<'a,Arc<dyn StoreFile>> {Box::pin(async move {Ok(Arc::new(self.open_file(name,access,true)?) as Arc<dyn StoreFile>)})}
+        fn open_per_read<'a>(&'a self,name:&'a str)->FileFuture<'a,Arc<dyn StoreFile>> {Box::pin(async move {Ok(Arc::new(FilePerRead {transport:self.clone(),name:name.into()}) as Arc<dyn StoreFile>)})}
         fn list<'a>(&'a self,directory:&'a str)->FileFuture<'a,Vec<DirectoryEntry>> {
             Box::pin(async move {
                 let path=if directory.is_empty() {self.root.clone()}else {self.member(directory)?};

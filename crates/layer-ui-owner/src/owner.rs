@@ -11815,6 +11815,104 @@ mod tests {
         let _ = std::fs::remove_dir_all(&directory);
     }
 
+    pub(super) fn damaged_leftover(directory: &std::path::Path, others: usize) -> (std::path::PathBuf, std::path::PathBuf) {
+        use layer_core::package::session_store::SessionStore;
+        use layer_ui::{SessionDrawing, SessionManifest};
+        let never = AtomicBool::new(false);
+        let packed = layer_host::StorageRoots::within(directory).sessions().join("packed");
+        let store = packed.join("damaged");
+        let released = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap().join("layer-ui/tests/compat/1.1.0/drawing-a");
+        for entry in walkdir(&released) {
+            let target = store.join(entry.strip_prefix(&released).unwrap());
+            std::fs::create_dir_all(target.parent().unwrap()).unwrap();
+            std::fs::copy(&entry, target).unwrap();
+        }
+        let mut writer = pollster::block_on(SessionStore::open(&store)).unwrap();
+        let opened = pollster::block_on(writer.load(Default::default(), &never)).unwrap().unwrap();
+        let capture = opened.editor.capture_session(opened.editor.capture(1, Default::default()).unwrap()).unwrap();
+        let newest = pollster::block_on(writer.checkpoint(&capture, opened.metadata, &never)).unwrap();
+        std::fs::write(store.join("generations").join(format!("{newest}.json")), b"damaged").unwrap();
+        let mut drawings = vec![SessionDrawing { id: 1, key: "damaged".into() }];
+        drawings.extend((2..2 + others as u64).map(|id| SessionDrawing { id, key: format!("other-{id}") }));
+        let mut list = SessionManifest::default().reconcile(drawings, 1, false).unwrap();
+        list.blocked = (2..2 + others as u64).collect();
+        std::fs::write(packed.join("crashed.json"), serde_json::to_vec(&list).unwrap()).unwrap();
+        (packed.join("crashed.json"), store)
+    }
+
+    fn stored_files(store: &std::path::Path) -> BTreeMap<PathBuf, Vec<u8>> {
+        walkdir(store).into_iter().filter(|path| ![".lock", "restore-error.txt"].iter().any(|name| path.ends_with(name))).map(|path| (path.clone(), std::fs::read(path).unwrap())).collect()
+    }
+
+    #[test]
+    fn quitting_while_a_copy_is_read_leaves_the_original_for_the_next_start() {
+        let directory = std::env::temp_dir().join(format!("capy-owner-copy-quit-{}", layer_core::PortableId::random()));
+        let (list, store) = damaged_leftover(&directory, 0);
+        let kept = stored_files(&store);
+        let mut owner = super::fixture::OwnerFixture::with_storage_detached([1200, 800], Some(layer_host::StorageRoots::within(&directory)));
+        let mut prompts = Vec::new();
+        assert!(pump_for(&mut owner, &mut prompts, Duration::from_secs(20), |prompts| prompts.len() == 1 && prompts[0].is_some()), "the drawing is asked about");
+        owner.hold_lane("capy-recovery", true);
+        owner.send(OwnerMsg::RespondSessionRecovery { serial: prompts[0].as_ref().unwrap().serial, choice: layer_ui::RestoreChoice::Copy });
+        owner.send(OwnerMsg::RequestClose);
+        for _ in 0..20 { owner.turn(); }
+        owner.hold_lane("capy-recovery", false);
+        assert!(settle_until(&mut owner, |owner| owner.runtime().close_state == WindowCloseState::Closed), "the window closes once the read ends");
+        drop(owner);
+        let saved = layer_ui::SessionManifest::read(&list).unwrap().unwrap();
+        assert_eq!((saved.drawings.iter().map(|drawing| drawing.key.as_str()).collect::<Vec<_>>(), saved.clean_exit, saved.restoring.len()), (vec!["damaged"], true, 0));
+        assert_eq!(stored_files(&store), kept);
+        let _ = std::fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn a_copy_opens_unsaved_beside_the_original_and_only_where_the_list_has_room_for_it() {
+        use layer_ui::{RestoreChoice, SessionManifest, session_recovery::MAX_SESSION_DRAWINGS};
+        use layer_ui_kit::components::header::overlays::RecoveryOffer;
+        let wait = std::time::Duration::from_secs(20);
+        for (others, open_drawing, opens) in [(0, false, true), (MAX_SESSION_DRAWINGS - 2, false, true), (MAX_SESSION_DRAWINGS - 2, true, false), (MAX_SESSION_DRAWINGS - 1, false, false)] {
+            let context = format!("{others} others, another drawing open: {open_drawing}");
+            let directory = std::env::temp_dir().join(format!("capy-owner-copy-{}", layer_core::PortableId::random()));
+            let (list, store) = damaged_leftover(&directory, others);
+            let kept = stored_files(&store);
+            let mut owner = super::fixture::OwnerFixture::with_storage_detached([1200, 800], Some(layer_host::StorageRoots::within(&directory)));
+            let mut prompts = Vec::new();
+            assert!(pump_for(&mut owner, &mut prompts, wait, |prompts| prompts.len() == 1 && prompts[0].is_some()), "{context}: the drawing is asked about");
+            let prompt = prompts[0].clone().unwrap();
+            assert!(matches!(&prompt.offer, RecoveryOffer::Drawing(cause) if cause.copy().is_some()), "{context}: {prompt:?}");
+            let layers = paint_layer_count(&owner);
+            if open_drawing {
+                owner.dispatch(UiAction::Invoke { command: layer_ui::CommandId::AddLayer });
+                assert!(settle_until(&mut owner, |owner| paint_layer_count(owner) == layers + 1));
+            }
+            let before = owner.session().engine().document().artwork.id;
+            owner.send(OwnerMsg::RespondSessionRecovery { serial: prompt.serial, choice: RestoreChoice::Copy });
+            if opens {
+                assert!(pump_for(&mut owner, &mut prompts, wait, |prompts| prompts.len() == if others == 0 { 2 } else { 3 }), "{context}: {prompts:?}");
+                let shown = settle_until(&mut owner, |owner| owner.session().engine().document().artwork.id != before);
+                pump(&mut owner, &mut prompts);
+                assert!(shown, "{context}: the copy is shown: {:?} {prompts:?}", owner.host_error());
+                let file = &owner.session().state().document_file;
+                assert_eq!((file.location.is_none(), file.modified, file.title().ends_with(" copy")), (true, true, true), "{context}: {file:?}");
+                if others == 0 {
+                    wait_recovery_idle(&mut owner);
+                    owner.app_mut().rt.checkpoint_recovery_soon();
+                    let listed = || SessionManifest::read(&list).unwrap().unwrap().drawings.into_iter().map(|drawing| drawing.key).collect::<Vec<_>>();
+                    assert!(settle_until(&mut owner, |_| listed().len() == 2), "{context}: {:?}", listed());
+                    assert!(listed().contains(&"damaged".to_owned()));
+                }
+            } else {
+                assert!(pump_for(&mut owner, &mut prompts, wait, |prompts| prompts.len() == 3 && prompts[2].is_some()), "{context}: the question returns: {prompts:?}");
+                assert_eq!(prompts[2].as_ref().unwrap().offer, prompt.offer, "{context}");
+                assert_eq!(owner.session().engine().document().artwork.id, before, "{context}: no copy was taken");
+                assert!(owner.host_error().is_some_and(|error| error.contains("Too many")), "{context}: {:?}", owner.host_error());
+            }
+            assert_eq!(stored_files(&store), kept, "{context}: the original keeps every file");
+            drop(owner);
+            let _ = std::fs::remove_dir_all(&directory);
+        }
+    }
+
     #[test]
     fn rec_3_the_owner_reads_each_shipped_apps_released_settings_workspaces_and_recovery_copies() {
         use layer_host::recovery::SessionLayout;
@@ -26473,8 +26571,9 @@ mod tests {
             fn saved_keys(&self) -> Vec<String> { self.inner.saved_keys() }
             fn next(&self, live: &[&str]) -> layer_ui::session_recovery::RecoveryStep { self.inner.next(live) }
             fn begin<'a>(&'a mut self, key: &'a str) -> layer_host::recovery::Pending<'a, Result<layer_ui::session_recovery::RestoreTicket, String>> { self.inner.begin(key) }
-            fn restore<'a>(&'a mut self, ticket: &'a layer_ui::session_recovery::RestoreTicket) -> layer_host::recovery::Pending<'a, Result<Option<layer_host::recovery::Restored>, String>> { self.inner.restore(ticket) }
-            fn end<'a>(&'a mut self, ticket: &'a layer_ui::session_recovery::RestoreTicket, result: Result<u64, String>) -> layer_host::recovery::Pending<'a, Result<(), String>> { self.inner.end(ticket, result) }
+            fn restore<'a>(&'a mut self, ticket: &'a layer_ui::session_recovery::RestoreTicket) -> layer_host::recovery::Pending<'a, Result<Option<layer_host::recovery::Restored>, layer_core::package::session_store::Refusal>> { self.inner.restore(ticket) }
+            fn copy<'a>(&'a mut self, key: &'a str) -> layer_host::recovery::Pending<'a, Result<Box<layer_ui::SessionRestore>, String>> { self.inner.copy(key) }
+            fn end<'a>(&'a mut self, ticket: &'a layer_ui::session_recovery::RestoreTicket, result: Result<u64, layer_core::package::session_store::Refusal>) -> layer_host::recovery::Pending<'a, Result<(), String>> { self.inner.end(ticket, result) }
             fn end_unsaved<'a>(&'a mut self, ticket: &'a layer_ui::session_recovery::RestoreTicket) -> layer_host::recovery::Pending<'a, Result<(), String>> { self.inner.end_unsaved(ticket) }
             fn choose<'a>(&'a mut self, key: &'a str, choice: layer_ui::session_recovery::RestoreChoice) -> layer_host::recovery::Pending<'a, Result<(), String>> { self.inner.choose(key, choice) }
             fn checkpoint<'a>(&'a mut self, live: Vec<layer_ui::session_recovery::SessionDrawing>, active: u64, clean_exit: bool, captures: Vec<layer_host::recovery::Capture>) -> layer_host::recovery::Pending<'a, Result<(), String>> {
@@ -26657,8 +26756,9 @@ mod tests {
             fn saved_keys(&self) -> Vec<String> { self.inner.saved_keys() }
             fn next(&self, live: &[&str]) -> layer_ui::session_recovery::RecoveryStep { self.inner.next(live) }
             fn begin<'a>(&'a mut self, key: &'a str) -> layer_host::recovery::Pending<'a, Result<layer_ui::session_recovery::RestoreTicket, String>> { self.inner.begin(key) }
-            fn restore<'a>(&'a mut self, ticket: &'a layer_ui::session_recovery::RestoreTicket) -> layer_host::recovery::Pending<'a, Result<Option<layer_host::recovery::Restored>, String>> { self.inner.restore(ticket) }
-            fn end<'a>(&'a mut self, ticket: &'a layer_ui::session_recovery::RestoreTicket, result: Result<u64, String>) -> layer_host::recovery::Pending<'a, Result<(), String>> { self.inner.end(ticket, result) }
+            fn restore<'a>(&'a mut self, ticket: &'a layer_ui::session_recovery::RestoreTicket) -> layer_host::recovery::Pending<'a, Result<Option<layer_host::recovery::Restored>, layer_core::package::session_store::Refusal>> { self.inner.restore(ticket) }
+            fn copy<'a>(&'a mut self, key: &'a str) -> layer_host::recovery::Pending<'a, Result<Box<layer_ui::SessionRestore>, String>> { self.inner.copy(key) }
+            fn end<'a>(&'a mut self, ticket: &'a layer_ui::session_recovery::RestoreTicket, result: Result<u64, layer_core::package::session_store::Refusal>) -> layer_host::recovery::Pending<'a, Result<(), String>> { self.inner.end(ticket, result) }
             fn end_unsaved<'a>(&'a mut self, ticket: &'a layer_ui::session_recovery::RestoreTicket) -> layer_host::recovery::Pending<'a, Result<(), String>> { self.inner.end_unsaved(ticket) }
             fn choose<'a>(&'a mut self, key: &'a str, choice: layer_ui::session_recovery::RestoreChoice) -> layer_host::recovery::Pending<'a, Result<(), String>> { self.inner.choose(key, choice) }
             fn checkpoint<'a>(&'a mut self, live: Vec<layer_ui::session_recovery::SessionDrawing>, active: u64, clean_exit: bool, captures: Vec<layer_host::recovery::Capture>) -> layer_host::recovery::Pending<'a, Result<(), String>> { self.inner.checkpoint(live, active, clean_exit, captures) }
@@ -26814,8 +26914,9 @@ mod tests {
             fn stores(&self) -> &SessionStores { &self.0 }
             fn next(&self, _: &[&str]) -> RecoveryStep { RecoveryStep::Done }
             fn begin<'a>(&'a mut self, _: &'a str) -> Pending<'a, Result<RestoreTicket, String>> { Box::pin(std::future::ready(Err("unused".into()))) }
-            fn restore<'a>(&'a mut self, _: &'a RestoreTicket) -> Pending<'a, Result<Option<Restored>, String>> { Box::pin(std::future::ready(Ok(None))) }
-            fn end<'a>(&'a mut self, _: &'a RestoreTicket, _: Result<u64, String>) -> Pending<'a, Result<(), String>> { Box::pin(std::future::ready(Ok(()))) }
+            fn restore<'a>(&'a mut self, _: &'a RestoreTicket) -> Pending<'a, Result<Option<Restored>, layer_core::package::session_store::Refusal>> { Box::pin(std::future::ready(Ok(None))) }
+            fn copy<'a>(&'a mut self, _: &'a str) -> Pending<'a, Result<Box<layer_ui::SessionRestore>, String>> { Box::pin(std::future::ready(Err("unused".into()))) }
+            fn end<'a>(&'a mut self, _: &'a RestoreTicket, _: Result<u64, layer_core::package::session_store::Refusal>) -> Pending<'a, Result<(), String>> { Box::pin(std::future::ready(Ok(()))) }
             fn end_unsaved<'a>(&'a mut self, _: &'a RestoreTicket) -> Pending<'a, Result<(), String>> { Box::pin(std::future::ready(Ok(()))) }
             fn choose<'a>(&'a mut self, _: &'a str, _: RestoreChoice) -> Pending<'a, Result<(), String>> { Box::pin(std::future::ready(Ok(()))) }
             fn checkpoint<'a>(&'a mut self, _: Vec<SessionDrawing>, _: u64, _: bool, _: Vec<Capture>) -> Pending<'a, Result<(), String>> { Box::pin(std::future::ready(Ok(()))) }

@@ -1,4 +1,4 @@
-use super::tests::{Wait,Paths,open_store,control,Control,Fault,read_head};
+use super::tests::{Wait,offered,Paths,open_store,control,Control,Fault,read_head};
 use super::*;
 use crate::{Document, DocumentNames, Editor, Edit, raster::*, raster_storage::RetainedTiles};
 use std::{fs::{self,OpenOptions},io::Write,sync::mpsc};
@@ -152,16 +152,18 @@ fn unheaded_pressure_tiles_follow_history_and_capture_lifetimes() {
 }
 
 #[test]
-fn reopening_collects_unheaded_pressure_packs_without_live_roots() {
+fn the_first_checkpoint_collects_unheaded_pressure_packs_without_live_roots() {
     let directory = Directory::new(); let cancel = AtomicBool::new(false);
     let mut store = SessionStore::open(&directory.0).wait().unwrap();
     let retained = tiles(blob(43));
     store.make_durable(&retained, &cancel).wait().unwrap();
     let packs = pack_lengths(&store); assert!(!packs.is_empty());
     drop((retained, store));
-    let store = SessionStore::open(&directory.0).wait().unwrap();
+    let mut store = SessionStore::open(&directory.0).wait().unwrap();
     assert!(store.generation().is_none());
-    assert!(pack_lengths(&store).is_empty());
+    assert_eq!(pack_lengths(&store), packs, "opening deletes nothing");
+    super::tests::save(&mut store, &document_editor(blob(44)));
+    assert!(packs.keys().all(|path| !path.exists()));
 }
 
 #[test]
@@ -192,7 +194,7 @@ fn pressure_alias_only_checkpoint_reuses_the_shared_durable_location() {
     store.checkpoint(&checkpoint, serde_json::json!({}).into(), &cancel).wait().unwrap();
     assert_eq!(pack_lengths(&store), before);
     let bytes=store.generation_metadata(&store.head.as_ref().unwrap().current,ProjectLimits::default().metadata_bytes).wait().unwrap();
-    let stored=StoredGeneration::parse(&bytes,ProjectLimits::default()).unwrap_or_else(|error|panic!("{}",error.message()));let ids=stored.locations.unwrap();
+    let stored=StoredGeneration::parse(&bytes,ProjectLimits::default()).unwrap_or_else(|error|panic!("{}",error.message()));let ids=stored.records;
     assert!(ids.contains_key(&alias.resource_id()));assert!(!ids.contains_key(&original.resource_id()));
     drop((checkpoint, editor, retained, alias, original, store));
     let mut store = SessionStore::open(&directory.0).wait().unwrap();
@@ -509,8 +511,9 @@ fn paste_over_a_stored_id(restart: bool) {
         let current = store.generation_path(store.generation().unwrap());
         drop(store); store = SessionStore::open(&directory.0).wait().unwrap();
         assert!(marks(&store.load(ProjectLimits::default(), &cancel).wait().unwrap().unwrap().editor).contains(mark));
-        fs::write(current, b"damaged").unwrap();
-        assert!(marks(&store.load(ProjectLimits::default(), &cancel).wait().unwrap().unwrap().editor).contains(b"plumless"));
+        let written = fs::read(&current).unwrap(); fs::write(&current, b"damaged").unwrap();
+        assert!(marks(&offered(&mut store).1.editor).contains(b"plumless"));
+        fs::write(current, written).unwrap();
 
         undo_and_paint(&mut editor); paste(first, &mut editor);
         store.checkpoint(&captured_editor(&editor), serde_json::json!({}).into(), &cancel).wait().unwrap();
@@ -556,5 +559,5 @@ fn restore_binds_cold_tiles_checks_each_page_once_and_defers_decode_until_the_fi
     tile.compressed.read_source().unwrap().evict();
     assert!(tile.decode_on_worker().unwrap_err().contains("checksum"));
     assert_eq!(reads.calls(),2);
-    assert_eq!(store.load(ProjectLimits::default(),&cancel).wait().map(|_|()),Err(crate::tile_io::RESOURCE_CHECKSUM_FAILED.into()));
+    assert_eq!(store.load(ProjectLimits::default(),&cancel).wait().err().unwrap().cause,crate::tile_io::RESOURCE_CHECKSUM_FAILED);
 }

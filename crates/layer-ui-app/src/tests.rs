@@ -6604,6 +6604,76 @@ fn close_confirmation_and_workspace_recovery_prompts_cover_ui_keys_and_accesskit
     assert_eq!(host.focused_a11y_node(), Some(opener));
 }
 
+fn refused_drawing(copy: Option<layer_core::package::session_store::CopyOffer>) -> Arc<layer_ui_kit::components::header::overlays::RecoveryPrompt> {
+    use layer_ui_kit::components::header::overlays::{RecoveryOffer, RecoveryPrompt};
+    let refusal = layer_core::package::session_store::Refusal { cause: "Not enough memory".into(), copy };
+    Arc::new(RecoveryPrompt { serial: 7, offer: RecoveryOffer::Drawing(layer_ui::RestoreCause::Failed(refusal)) })
+}
+
+fn longest_copy_offer() -> layer_core::package::session_store::CopyOffer {
+    use layer_core::package::session_store::{CopyOffer, Steps};
+    CopyOffer { older: true, undo: Steps { kept: 200, total: 256 }, redo: Steps { kept: 200, total: 256 }, blank: 0, locked: true, damaged: true }
+}
+
+#[test]
+fn a_refused_drawing_offers_a_copy_first_and_keeps_later_on_escape() {
+    use layer_ui::RestoreChoice::{Copy, Discard, Later, Retry};
+    let mut h = A11yHarness::windows();
+    for (copy, buttons, default) in [
+        (Some(longest_copy_offer()), vec![("Later", Later), ("Discard Unsaved Work", Discard), ("Retry", Retry), ("Open a Copy", Copy)], Copy),
+        (None, vec![("Later", Later), ("Discard Unsaved Work", Discard), ("Retry", Retry)], Retry),
+    ] {
+        h.host.set_session_recovery(Some(refused_drawing(copy)));
+        let t = h.tick();
+        h.host.build_scene(h.viewport, 1.0, Some(true), t);
+        let nodes: Vec<_> = h.host.build_accessibility_tree().nodes.into_iter().filter(|(_, node)| node.role() == accesskit::Role::Button)
+            .filter_map(|(id, node)| Some((id, node.label()?.to_owned()))).collect();
+        let answered = |out: crate::UiEventOutcome| match out.ops.as_slice() {
+            [AppOutputOp::Action(SessionCommand::SessionRecovery(7, choice))] => *choice,
+            other => panic!("{other:?}"),
+        };
+        for (label, choice) in &buttons {
+            let id = nodes.iter().find(|(_, name)| name == label).unwrap_or_else(|| panic!("{label} is missing: {nodes:?}")).0;
+            let t = h.tick();
+            assert_eq!(answered(a11y_click(&mut h.host, id, t)), *choice, "{label}");
+        }
+        assert_eq!(nodes.iter().any(|(_, name)| name == "Open a Copy"), copy.is_some());
+        assert_eq!(answered(h.key(ctk::text_edit::KEYSYM_RETURN, "\r", KeyModifiers::default())), default);
+        assert_eq!(answered(h.key(ctk::text_edit::KEYSYM_ESCAPE, "", KeyModifiers::default())), Later);
+        h.host.set_session_recovery(None);
+    }
+}
+
+#[test]
+fn the_longest_question_about_a_refused_drawing_fits_a_phone_in_every_language() {
+    let mut outside = std::collections::BTreeSet::new();
+    for language in UiLanguage::ALL {
+        let _fonts = if language == UiLanguage::English { None } else { Some(lock_non_english_fonts()) };
+        ctk::with_shared_measurer(|measurer| { measurer.fonts().set_locale(language.tag()); measurer.sync_fonts(); });
+        for viewport in [[360.0_f32, 740.0], [640.0, 360.0], [667.0, 375.0], [740.0, 360.0], [852.0, 393.0], [915.0, 412.0], [1200.0, 800.0]] {
+            let mut session = UiSession::blank_localized(DummyRenderer::default(), viewport.map(|side| side as u32), Platform::Android, Localizer::shared(language)).unwrap();
+            let mut host = WorkspaceHost::with_platform(Platform::Android);
+            host.set_accessibility_active(true);
+            host.update_snapshot(apply_host_measurements(&mut session, viewport, 1.0, 1), 0);
+            host.set_session_recovery(Some(refused_drawing(Some(longest_copy_offer()))));
+            host.build_scene(viewport, 1.0, Some(true), 1_000_000_000);
+            let built = host.build_scene(viewport, 1.0, Some(true), 2_000_000_000);
+            let inside = |rect: ctk_scene::Rect| rect.x >= 0.0 && rect.y >= 0.0 && rect.max_x() <= viewport[0] && rect.max_y() <= viewport[1];
+            let kept = Localizer::shared(language).text(layer_ui::MessageId::NATIVE_DIALOG_COPY_ORIGINAL_KEPT).to_string();
+            let body = built.scene.text_runs_in_view().find(|(run, _)| run.text.ends_with(&*kept)).map(|(run, _)| run.rect);
+            if !body.is_some_and(inside) { outside.insert(format!("{language:?} {viewport:?}: text {body:?}")); }
+            let nodes: std::collections::HashMap<_, _> = host.build_accessibility_tree().nodes.into_iter().collect();
+            for choice in [layer_ui::RestoreChoice::Later, layer_ui::RestoreChoice::Discard, layer_ui::RestoreChoice::Retry, layer_ui::RestoreChoice::Copy] {
+                let node = &nodes[&crate::a11y::session_recovery_node(choice)];
+                let bounds = node.bounds().map(|bounds| ctk_scene::Rect::new(bounds.x0 as f32, bounds.y0 as f32, bounds.width() as f32, bounds.height() as f32));
+                let clear = |rect: ctk_scene::Rect| inside(rect) && body.is_none_or(|body| body.intersect(rect).is_empty());
+                if !bounds.is_some_and(clear) { outside.insert(format!("{language:?} {viewport:?}: {:?} {bounds:?}", node.label())); }
+            }
+        }
+    }
+    assert!(outside.is_empty(), "{outside:#?}");
+}
+
 fn a11y_action(
     host: &mut WorkspaceHost,
     action: accesskit::Action,

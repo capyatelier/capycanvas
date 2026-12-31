@@ -230,7 +230,7 @@ pub fn default_stack_name(existing: &[&str], localization: &Localizer) -> String
     unique_name(&base, existing)
 }
 
-fn truncate_utf8(text: &str, max_bytes: usize) -> &str {
+pub(crate) fn truncate_utf8(text: &str, max_bytes: usize) -> &str {
     if text.len() <= max_bytes {
         return text;
     }

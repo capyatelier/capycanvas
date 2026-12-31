@@ -99,7 +99,7 @@ pub(crate) fn check_inputs(directory:&Path,check:impl Fn(&str,serde_json::Value)
     drop(loaded);drop(upgraded);std::fs::remove_dir_all(&temporary).unwrap();
     let source=directory.join("unsupported-session");copy_tree(&source,&temporary);
     let mut store=pollster::block_on(SessionStore::open(&temporary)).unwrap();
-    assert!(pollster::block_on(store.load(ProjectLimits::default(),&cancel)).err().unwrap().contains("not approved"));
+    assert!(pollster::block_on(store.load(ProjectLimits::default(),&cancel)).err().unwrap().cause.contains("not approved"));
     drop(store);
     fn unchanged(source:&Path,copy:&Path) {
         for entry in std::fs::read_dir(source).unwrap() {

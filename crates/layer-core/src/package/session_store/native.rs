@@ -299,7 +299,6 @@ impl SessionStore {
         sync_directory(path)?;
         create_directory(&path.join("resources"))?;
         create_directory(&path.join("generations"))?;
-        create_directory(&path.join("packs"))?;
         Self::initialize(path.into(),owner,writer,reads).await.map(Some)
     }
 }

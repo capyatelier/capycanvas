@@ -280,7 +280,7 @@ fn set_aside_window(root: &NativeRoot, window: &Path, list: &Path, keep: &BTreeS
             to_unretire.push(entry.path());
             continue;
         }
-        if matches!(store_hint(&entry.path())?, StoreHint::Saved { .. } | StoreHint::Unneeded) { continue; }
+        if listed_file(&entry.path().join(".retired"))? || matches!(store_hint(&entry.path())?, StoreHint::Saved { .. } | StoreHint::Unneeded) { continue; }
         to_move.push(entry.path());
     }
     for path in to_unretire {

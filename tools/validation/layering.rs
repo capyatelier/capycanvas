@@ -25,7 +25,7 @@ const TIMER_ALLOWANCES: &[(&str, usize, &str)] = &[
     ("crates/layer-ui-owner/src/system_status.rs", 1, "next wall-clock minute"),
 ];
 const ID_ALLOWANCES: &[(&str, usize, &str)] = &[
-    ("crates/layer-ui-kit/src/components/header/ids.rs", 34, "kit node ID bands"),
+    ("crates/layer-ui-kit/src/components/header/ids.rs", 31, "kit node ID bands"),
     ("crates/layer-ui-app/src/a11y/mod.rs", 16, "app node ID bands"),
     ("crates/layer-ui-app/src/panel_ctx.rs", 20, "panel scroll keys"),
     ("crates/ctk-runtime/src/component_app.rs", 3, "the single-window root node"),

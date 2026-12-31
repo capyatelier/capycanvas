@@ -3699,7 +3699,7 @@ fn a_finger_tap_on_header_chrome_works_after_a_pen_stroke_with_or_without_the_pe
 #[test]
 fn crashed_drawings_are_offered_after_relaunch_and_discard_or_later_them() {
     use layer_ui::{SessionDrawing, SessionManifest};
-    use layer_ui_kit::components::header::ids::{SESSION_RECOVERY_DIALOG_NODE_ID, SESSION_RECOVERY_DISCARD_NODE_ID, SESSION_RECOVERY_LATER_NODE_ID};
+    use layer_ui_kit::components::header::ids::{SESSION_RECOVERY_DIALOG_NODE_ID, session_recovery_node};
     let directory = unique_workspaces_dir("session-recovery");
     let storage = directory.join("storage");
     let packed = layer_ui_owner::StorageRoots::within(&storage).sessions().join("packed");
@@ -3731,20 +3731,20 @@ fn crashed_drawings_are_offered_after_relaunch_and_discard_or_later_them() {
     });
 
     let headless = launch();
-    assert!(headless.wait_until(Duration::from_secs(30), || published(&headless, SESSION_RECOVERY_DISCARD_NODE_ID)), "the first crashed drawing is offered");
-    assert!(click(&headless, SESSION_RECOVERY_DISCARD_NODE_ID));
+    assert!(headless.wait_until(Duration::from_secs(30), || published(&headless, session_recovery_node(layer_ui::RestoreChoice::Discard))), "the first crashed drawing is offered");
+    assert!(click(&headless, session_recovery_node(layer_ui::RestoreChoice::Discard)));
     assert!(headless.wait_until(Duration::from_secs(30), || listed().as_deref() == Some(&["second".to_owned()][..])), "Discard drops the drawing from the saved list");
-    assert!(headless.wait_until(Duration::from_secs(30), || published(&headless, SESSION_RECOVERY_LATER_NODE_ID)), "the second crashed drawing is offered next");
+    assert!(headless.wait_until(Duration::from_secs(30), || published(&headless, session_recovery_node(layer_ui::RestoreChoice::Later))), "the second crashed drawing is offered next");
     assert!(headless.wait_until(Duration::from_secs(30), || {
-        if published(&headless, SESSION_RECOVERY_LATER_NODE_ID) { click(&headless, SESSION_RECOVERY_LATER_NODE_ID); }
+        if published(&headless, session_recovery_node(layer_ui::RestoreChoice::Later)) { click(&headless, session_recovery_node(layer_ui::RestoreChoice::Later)); }
         !published(&headless, SESSION_RECOVERY_DIALOG_NODE_ID)
     }), "Later closes the prompt it was shown on");
     assert_eq!(listed().as_deref(), Some(&["second".to_owned()][..]), "Later keeps the drawing for the next start");
     headless.close();
 
     let headless = launch();
-    assert!(headless.wait_until(Duration::from_secs(30), || published(&headless, SESSION_RECOVERY_LATER_NODE_ID)), "a drawing left for later is offered again");
-    assert!(click(&headless, SESSION_RECOVERY_LATER_NODE_ID));
+    assert!(headless.wait_until(Duration::from_secs(30), || published(&headless, session_recovery_node(layer_ui::RestoreChoice::Later))), "a drawing left for later is offered again");
+    assert!(click(&headless, session_recovery_node(layer_ui::RestoreChoice::Later)));
     assert!(headless.wait_until(Duration::from_secs(30), || !published(&headless, SESSION_RECOVERY_DIALOG_NODE_ID)));
     headless.close();
     let _ = std::fs::remove_dir_all(directory);

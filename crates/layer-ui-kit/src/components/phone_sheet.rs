@@ -569,6 +569,7 @@ impl EdgeSheetSample {
     pub fn for_alert(
         viewport: [f32; 2],
         policy: &PhoneSheetPolicy,
+        fill: bool,
         content_height: f32,
         theme: &CapyTheme,
     ) -> Self {
@@ -576,7 +577,7 @@ impl EdgeSheetSample {
         let gap = PhoneLayout::SHEET_EDGE_GAP;
         let pad_y = layout.content_padding[1] + layout.content_padding[3];
         let max_h = (viewport[1] - gap * 2.0).max(1.0);
-        let width = alert_outer_width(viewport, policy);
+        let width = alert_outer_width(viewport, policy, fill);
         let open_rect = if layout.full_page {
             bounds_to_rect(layout.full_bounds)
         } else if matches!(policy.edge, Edge::Left | Edge::Right) {
@@ -709,20 +710,23 @@ pub fn edge_sheet_retained_key(
     }
 }
 
-fn alert_outer_width(viewport: [f32; 2], policy: &PhoneSheetPolicy) -> f32 {
+fn alert_outer_width(viewport: [f32; 2], policy: &PhoneSheetPolicy, fill: bool) -> f32 {
     let layout = &policy.layout;
     let gap = PhoneLayout::SHEET_EDGE_GAP;
     if layout.full_page {
         layout.full_bounds.width
     } else if matches!(policy.edge, Edge::Left | Edge::Right) {
-        layout.open.width.max(ALERT_MIN_WIDTH).min((viewport[0] - gap * 2.0).max(1.0))
+        let full = layout.full_bounds;
+        let clear = if policy.edge == Edge::Right { full.x } else { viewport[0] - full.x - full.width }.max(gap);
+        let room = (viewport[0] - gap - clear).max(1.0);
+        if fill { room } else { layout.open.width.max(ALERT_MIN_WIDTH).min(room) }
     } else {
         layout.open.width
     }
 }
 
-pub fn alert_inner_width(viewport: [f32; 2], policy: &PhoneSheetPolicy, inset: f32) -> f32 {
-    let outer = alert_outer_width(viewport, policy);
+pub fn alert_inner_width(viewport: [f32; 2], policy: &PhoneSheetPolicy, fill: bool, inset: f32) -> f32 {
+    let outer = alert_outer_width(viewport, policy, fill);
     let pad_x = if policy.layout.full_page {
         0.0
     } else {
@@ -1695,13 +1699,13 @@ mod tests {
 
         let mut alert_policy = portrait.sheet_policy(PhoneSheetKind::Alert, None, false);
         alert_policy.layout.corner_radii = [inner; 4];
-        let alert = EdgeSheetSample::for_alert(portrait.viewport, &alert_policy, 180.0, &theme);
+        let alert = EdgeSheetSample::for_alert(portrait.viewport, &alert_policy, false, 180.0, &theme);
         assert!(!alert.show_grip && alert.grip_rect.is_none() && alert.grip_hit.is_none());
         assert_eq!(alert.content_rect.y, alert.open_rect.y);
         assert_eq!(alert.offset, [0.0, 0.0]);
         assert_eq!(alert.outer_radii, Radii::uniform(inner));
-        assert_eq!(alert_inner_width(portrait.viewport, &alert_policy, 16.0), alert.content_rect.width - 32.0);
-        assert_eq!(alert_inner_width([120.0, 200.0], &alert_policy, 200.0), ALERT_MIN_INNER_WIDTH);
+        assert_eq!(alert_inner_width(portrait.viewport, &alert_policy, false, 16.0), alert.content_rect.width - 32.0);
+        assert_eq!(alert_inner_width([120.0, 200.0], &alert_policy, false, 200.0), ALERT_MIN_INNER_WIDTH);
 
         let (_, cmds) = capture([390.0, 844.0], |ctx| {
             paint_edge_sheet(ctx, &theme, &open, ctk::SurfaceSlot(0), None, GlassMode::CanvasBlur, |_, _| ())

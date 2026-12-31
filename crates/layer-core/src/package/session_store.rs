@@ -53,6 +53,24 @@ pub async fn store_hint_io(io:&dyn super::store_io::FileTransport)->Result<Store
 
 pub enum SweepClaim<T = SessionStore> { Claimed(T), Missing, Busy }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Steps { pub kept: usize, pub total: usize }
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CopyOffer { pub older: bool, pub undo: Steps, pub redo: Steps, pub blank: usize, pub locked: bool, pub damaged: bool }
+impl CopyOffer {
+    fn whole(&self) -> bool { !self.older && self.undo.kept == self.undo.total && self.redo.kept == self.redo.total && self.blank == 0 && !self.locked }
+    fn honors(&self, agreed: &Self) -> bool {
+        self.older == agreed.older && self.undo.kept >= agreed.undo.kept && self.redo.kept >= agreed.redo.kept
+            && self.blank <= agreed.blank && self.locked <= agreed.locked
+    }
+}
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Refusal { pub cause: String, pub copy: Option<CopyOffer> }
+impl From<String> for Refusal { fn from(cause: String) -> Self { Self { cause, copy: None } } }
+impl From<&str> for Refusal { fn from(cause: &str) -> Self { cause.to_owned().into() } }
+impl From<super::session::OpenFailure> for Refusal { fn from(failure: super::session::OpenFailure) -> Self { failure.message().into() } }
+impl From<Refusal> for String { fn from(refusal: Refusal) -> Self { refusal.cause } }
+
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Head { current: Generation, previous: Option<Generation>, #[serde(default, skip_serializing_if = "Option::is_none")] mark: Option<HeadMark> }
@@ -92,6 +110,7 @@ pub fn atomic_replace(_path: &Path, _bytes: &[u8]) -> Result<(), String> {
 }
 
 pub(super) const PACK_BYTES: u64 = 64 * 1024 * 1024;
+const PACK_CUT: &str = "Recovery pack is shorter than its committed extent";
 const GENERATION_ENVELOPE_BYTES: u64 = 1024 * 1024;
 const GENERATION_ENVELOPE_NODES: usize = 65_536;
 mod head;
@@ -108,9 +127,6 @@ impl From<super::session::OpenFailure> for ImportFailure {
         super::session::OpenFailure::Invalid(error)=>Self::Invalid(error),super::session::OpenFailure::Unsupported(error)=>Self::Unsupported(error),super::session::OpenFailure::Io(error)=>Self::Io(error),super::session::OpenFailure::MemoryBudgetExceeded|super::session::OpenFailure::Uncovered=>Self::MemoryBudgetExceeded,
     }}
 }
-#[derive(Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct PackRange { pack: PortableId, offset: u64 }
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct PackedGeneration {
@@ -120,31 +136,34 @@ struct PackedGeneration {
     extents: BTreeMap<PortableId, u64>,
 }
 struct StoredGeneration {
-    metadata: Vec<u8>,
-    locations: Option<BTreeMap<PortableId, PackRange>>,
+    session: serde_json::Value,
+    records: BTreeMap<PortableId, ResourceRecord>,
     extents: BTreeMap<PortableId, u64>,
 }
 impl StoredGeneration {
     fn parse(bytes: &[u8], limits: ProjectLimits) -> Result<Self, super::session::OpenFailure> {
         let value = super::parse_json(bytes, limits.metadata_bytes.min(usize::MAX as u64) as usize)?;
         if value["format"] != "capy.session.packed" {
-            return Ok(Self { metadata: bytes.into(), locations: None, extents: BTreeMap::new() });
+            return Ok(Self { records: resource_index(&value, limits)?, session: value, extents: BTreeMap::new() });
         }
         if value["version"] != 2 {return Err(super::session::OpenFailure::Unsupported("Unsupported packed recovery format".into()));}
         let packed:PackedGeneration=serde_json::from_value(value).map_err(|error|error.to_string())?;
-        let metadata=serde_json::to_vec(&packed.session).map_err(|error|error.to_string())?;
-        let index=resource_index(&metadata,limits)?;
-        let mut locations=BTreeMap::new();let mut referenced=BTreeSet::new();
-        for (record,value) in index.records.iter().zip(packed.session["resources"].as_array().unwrap()) {
-            let name=value["location"]["pack"].as_str().ok_or("Missing recovery pack identity")?;
-            let pack=parse_pack(name)?;
+        let records=resource_index(&packed.session,limits)?;
+        let mut referenced=BTreeSet::new();
+        for record in records.values() {
+            let pack=record.pack.ok_or("Missing recovery pack identity")?;
             let extent=*packed.extents.get(&pack).ok_or("Missing recovery pack extent")?;
             if extent==0 || record.offset.checked_add(record.length).is_none_or(|end|end>extent) {return Err("Recovery range exceeds committed pack extent".into());}
-            locations.insert(record.id,PackRange {pack,offset:record.offset});referenced.insert(pack);
+            referenced.insert(pack);
         }
         if referenced.len()!=packed.extents.len() {return Err("Unreferenced recovery pack extent".into());}
 
-        Ok(Self {metadata,locations:Some(locations),extents:packed.extents})
+        Ok(Self {session:packed.session,records,extents:packed.extents})
+    }
+    fn roots(&self)->GenerationRoots {
+        let mut roots=GenerationRoots {identities:self.records.keys().copied().collect(),..Default::default()};
+        for (&id,record) in &self.records {match record.pack {Some(pack)=>roots.packs.insert(pack),None=>roots.resources.insert(id)};}
+        roots
     }
 }
 fn parse_head(bytes: &[u8]) -> Result<Head, String> {
@@ -398,8 +417,17 @@ struct StoreRoots {
 struct StoreOwner {
     _lease:Arc<dyn Send+Sync>,
     io:Arc<dyn super::store_io::FileTransport>,
-    packs:Mutex<BTreeMap<PortableId,Weak<Pack>>>,
+    packs:PackList,
+    loose:PackList,
 }
+type PackList=Mutex<BTreeMap<PortableId,Weak<Pack>>>;
+impl StoreOwner {
+    fn keeps(&self,pack:&Arc<Pack>)->bool {self.packs.lock().unwrap().get(&pack.id).is_some_and(|known|std::ptr::eq(known.as_ptr(),Arc::as_ptr(pack)))}
+}
+#[derive(Clone,Copy,PartialEq,Eq)]
+enum Part {Whole,Picture,Readable}
+struct Reading {generation:Generation,stored:StoredGeneration,resources:StoreResources,session:OpenSession,offer:CopyOffer,refusal:Option<Refusal>}
+type SessionCheck=fn(&OpenSession)->Result<(),String>;
 struct Ownership {owner:Weak<StoreOwner>,writer:Weak<()>}
 type StoreClaim=(Arc<StoreOwner>,Arc<()>);
 type TransportClaim=(Arc<dyn super::store_io::FileTransport>,Arc<dyn Send+Sync>);
@@ -411,7 +439,7 @@ fn claim_store_with(path:&Path,claim:impl FnOnce()->Result<Option<TransportClaim
     let owner=match owners.get(path).and_then(|ownership|ownership.owner.upgrade()) {
         Some(owner)=>owner,
         None=>match claim()? {
-            Some((io,lease))=>Arc::new(StoreOwner {_lease:lease,io,packs:Default::default()}),
+            Some((io,lease))=>Arc::new(StoreOwner {_lease:lease,io,packs:Default::default(),loose:Default::default()}),
             None=>return Ok(None),
         },
     };
@@ -449,29 +477,12 @@ impl SessionStore {
         if let Ok(facts)=store._owner.io.storage_facts().await {
             store.storage_scope=Some(facts.scope.clone());super::storage_budget::StorageBudget::process().publish(facts);
         }
-        if let Some(head)=&store.head {
-            for generation in std::iter::once(&head.current).chain(head.previous.as_ref()) {
-                if let Ok(bytes)=store.generation_metadata(generation,ProjectLimits::default().metadata_bytes).await
-                    && let Ok(stored)=StoredGeneration::parse(&bytes,ProjectLimits::default()) {
-                    store.recover_append(&stored.extents);break;
-                }
-            }
-        }
-        if !store.unflushed {
-            match store.resource_roots().await {
-                Ok(roots)=>store.collect_roots(roots).await?,
-                Err(_)=>{
-                    for directory in ["","generations","resources","packs"] {io::clean(&*store._owner.io,directory,&BTreeSet::new(),".unused").await?;}
-                }
-            }
-        }
         Ok(store)
     }
     pub fn path(&self) -> &Path { &self.path }
     pub fn generation(&self) -> Option<PortableId> { self.head.as_ref().map(|head| head.current.id) }
     pub fn mark(&self) -> Option<&HeadMark> { self.head.as_ref().and_then(|head| head.mark.as_ref()) }
     pub fn loaded_generation(&self) -> Option<PortableId> { self.loaded.as_ref().map(|loaded| loaded.id) }
-    pub fn recovered_previous(&self) -> bool { self.loaded_generation().is_some_and(|loaded| Some(loaded) != self.generation()) }
     pub async fn checkpoint(&mut self,capture:&super::session::EditorCapture,metadata:super::session::SessionMetadata,cancelled:&AtomicBool)->Result<PortableId,String> {
         self.checkpoint_within(capture,metadata,ProjectLimits::default().metadata_bytes,super::json::MAX_JSON_NODES,None,cancelled).await
     }
@@ -529,7 +540,7 @@ impl SessionStore {
             let location=self.index.get(id).ok_or("Missing durable resource index")?.location.range();let pack=location.pack.id;
             let extent=location.pack.extent.load(Ordering::Acquire);
             if let std::collections::btree_map::Entry::Vacant(entry) = extents.entry(pack) {
-                if location.pack.file.len().await?<extent {return Err("Recovery pack is shorter than its committed extent".into());}
+                if location.pack.file.len().await?<extent {return Err(PACK_CUT.into());}
                 entry.insert(extent);
             }
         }Ok(extents)
@@ -628,9 +639,10 @@ impl SessionStore {
         if !pending.is_empty() {self.append_inputs(pending,cancelled,&mut stored).await?;}
         Ok(stored)
     }
+    fn packed(&self,entry:&IndexedResource)->bool {self._owner.keeps(&entry.location.range().pack)}
     fn own_location(&self,input:&StoreInput)->Result<Option<Arc<StoreLocation>>,String> {
         let Payload::Tile(tile)=&input.payload else {return Ok(None);};
-        tile.compressed.healthy()?;Ok(tile.compressed.location()?.filter(|location|Arc::ptr_eq(&location.range().pack.owner,&self._owner)))
+        tile.compressed.healthy()?;Ok(tile.compressed.location()?.filter(|location|self._owner.keeps(&location.range().pack)))
     }
     async fn reusable(&mut self,location:&Arc<StoreLocation>,input:&StoreInput,cancelled:&AtomicBool)->Result<Option<Arc<StoreLocation>>,String> {
         if let Some(own)=self.own_location(input)? {return Ok(Some(if own.verify().await.is_ok() {own}else {location.clone()}));}
@@ -640,14 +652,14 @@ impl SessionStore {
     }
     fn existing(&self,input:&StoreInput)->Result<Existing,String> {
         let own=self.own_location(input)?;
-        if let Some(entry)=self.index.get(&input.id).filter(|entry|entry.location.descriptor==input.descriptor) {
+        if let Some(entry)=self.index.get(&input.id).filter(|entry|self.packed(entry) && entry.location.descriptor==input.descriptor) {
             let same=own.is_some_and(|own|Arc::ptr_eq(&own,&entry.location)) || entry.owned_by(input);
             return Ok(if same {Existing::Match(entry.location.clone())}else {Existing::Verify(entry.location.clone())});
         }
         if let Some(own)=own {return Ok(Existing::Match(own));}
         let key=input.owner_key();
         if let Some(entry)=self.by_owner.get(&key).and_then(|id|self.index.get(id))
-            && entry.owned_by(input) {
+            && self.packed(entry) && entry.owned_by(input) {
             if entry.location.descriptor!=input.descriptor {return Err("Conflicting aliased resource descriptors".into());}
             return Ok(Existing::Match(entry.location.clone()));
         }
@@ -664,7 +676,7 @@ impl SessionStore {
             let target=if let Some((id,extent))=self.append {
                 let file=self._owner.io.open(&format!("packs/{id}.bin"),FileAccess::Read).await?;
                 let length=file.len().await?;
-                if length<extent {return Err("Recovery pack is shorter than its committed extent".into());}
+                if length<extent {return Err(PACK_CUT.into());}
                 length.checked_add(inputs[first].length.max(1)).filter(|end|*end<=PACK_BYTES).map(|_|(id,length))
             }else {None};
             let (pack,start)=target.unwrap_or_else(||(PortableId::random(),0));
@@ -699,7 +711,10 @@ impl SessionStore {
             self.append=Some((pack,extent));first=last;
         }Ok(())
     }
-    fn remember(&mut self,input:StoreInput,location:Arc<StoreLocation>,stored:&mut StoredInputs)->Result<(),String> {
+    fn remember(&mut self,input:StoreInput,mut location:Arc<StoreLocation>,stored:&mut StoredInputs)->Result<(),String> {
+        if let Some(loose)=self.index.get(&input.id).filter(|entry|!self.packed(entry) && entry.location.descriptor==location.descriptor) {
+            *loose.location.range.lock().unwrap()=location.range();location=loose.location.clone();
+        }
         if let Payload::Tile(tile)=&input.payload && tile.compressed.needs_store()? {stored.bindings.push((tile.clone(),location.clone()));}
         self.by_owner.insert(input.owner_key(),input.id);
         match self.index.get_mut(&input.id) {
@@ -758,23 +773,23 @@ impl SessionStore {
             let mut damage=None;let mut loaded=false;
             for generation in std::iter::once(head.current).chain(head.previous) {
                 check_cancelled(cancelled).map_err(ImportFailure::Io)?;
-                match self.indexed_generation(&generation,limits,cancelled).await {
-                    Ok(_)=>{self.loaded=Some(generation);loaded=true;break;}
+                match self.index_generation(&generation,limits,cancelled).await {
+                    Ok(())=>{self.loaded=Some(generation);loaded=true;break;}
                     Err(failure)=>{damage.get_or_insert(failure.damage()?);}
                 }
             }
             if !loaded {return Err(ImportFailure::Invalid(damage.unwrap()));}
         }
-        let index=resource_index(metadata,limits)?;
         let mut metadata=super::parse_json(metadata,limits.metadata_bytes.min(usize::MAX as u64) as usize).map_err(|error|ImportFailure::from(super::session::OpenFailure::from(error)))?;
-        let records=metadata["resources"].as_array().ok_or_else(||ImportFailure::Invalid("Missing stored resource records".into()))?;
-        if index.records.len()!=resources.len() {return Err(ImportFailure::Invalid("Incomplete imported session resources".into()));}
-        let mut inputs=Vec::with_capacity(index.records.len());
-        for (resource,record) in index.records.into_iter().zip(records) {
-            let backing=resources.get(&resource.id).ok_or_else(||ImportFailure::Invalid("Missing imported resource".into()))?.clone();
+        let index=resource_index(&metadata,limits)?;
+        if index.len()!=resources.len() {return Err(ImportFailure::Invalid("Incomplete imported session resources".into()));}
+        let mut inputs=Vec::with_capacity(index.len());
+        for record in metadata["resources"].as_array().unwrap() {
+            let id=super::session::identity(record).map_err(ImportFailure::Invalid)?;let resource=&index[&id];
+            let backing=resources.get(&id).ok_or_else(||ImportFailure::Invalid("Missing imported resource".into()))?.clone();
             if backing.byte_len()!=resource.length {return Err(ImportFailure::Invalid("Imported resource length disagrees with its descriptor".into()));}
             let owner=backing.weak_owner();
-            let opaque=Arc::new(crate::authored::OpaqueResource::from_record(resource.id,record,backing,0,resource.length,resource.crc).map_err(ImportFailure::Invalid)?);
+            let opaque=Arc::new(crate::authored::OpaqueResource::from_record(id,record,backing,0,resource.length,resource.crc).map_err(ImportFailure::Invalid)?);
             let mut input=StoreInput::opaque(opaque).map_err(ImportFailure::Invalid)?;input.owner=owner;inputs.push(input);
         }
         let stored=self.store_inputs(inputs,cancelled).await.map_err(super::session::OpenFailure::read)?;
@@ -788,120 +803,147 @@ impl SessionStore {
     fn recover_append(&mut self,extents:&BTreeMap<PortableId,u64>) {
         self.append=extents.iter().find(|(_,extent)|**extent<PACK_BYTES).map(|(&id,&extent)|(id,extent));
     }
-    async fn stored_file(&self,directory:&str,id:PortableId)->Result<Arc<dyn super::store_io::StoreFile>,super::session::OpenFailure> {
-        use super::session::OpenFailure;
-        let leaf=format!("{id}.bin");
-        match self._owner.io.open(&format!("{directory}/{leaf}"),super::store_io::FileAccess::Read).await {
-            Ok(file)=>Ok(file),
-            Err(error)=>Err(if self._owner.io.list(directory).await.map_err(OpenFailure::Io)?.iter().any(|entry|entry.name==leaf) {OpenFailure::Io(error)}else {OpenFailure::Invalid(error)}),
+    async fn open_pack(&self,id:PortableId,loose:bool)->Result<(Arc<Pack>,u64),super::session::OpenFailure> {
+        use super::{session::OpenFailure,store_io::FileAccess};
+        let io=&self._owner.io;let leaf=format!("{id}.bin");
+        let (directory,list)=if loose {("resources",&self._owner.loose)}else {("packs",&self._owner.packs)};
+        let opened=async {
+            let listed=list.lock().map_err(|_|"Recovery pack lock failed")?.get(&id).and_then(Weak::upgrade);
+            let pack=if let Some(pack)=listed {pack}else {
+                let name=format!("{directory}/{leaf}");
+                let file=if loose {io.open_per_read(&name).await?}else {io.open(&name,FileAccess::Read).await?};
+                let pack=Arc::new(Pack::new(id,file,self._owner.clone()));
+                list.lock().map_err(|_|"Recovery pack lock failed")?.insert(id,Arc::downgrade(&pack));pack
+            };
+            let length=pack.file.len().await?;pack.extent.fetch_max(length,Ordering::Release);Ok::<_,String>((pack,length))
+        }.await;
+        match opened {
+            Ok(opened)=>Ok(opened),
+            Err(error)=>Err(if io.list(directory).await.map_err(OpenFailure::Io)?.iter().any(|entry|entry.name==leaf) {OpenFailure::Io(error)}else {OpenFailure::Invalid(error)}),
         }
     }
     async fn pack(&mut self,id:PortableId,extent:u64)->Result<Arc<Pack>,super::session::OpenFailure> {
-        let existing=self._owner.packs.lock().map_err(|_|"Recovery pack lock failed")?.get(&id).and_then(Weak::upgrade);
-        let pack=if let Some(pack)=existing {pack}else {
-            let file=self.stored_file("packs",id).await?;
-            let pack=Arc::new(Pack {id,file,owner:self._owner.clone(),source:Default::default(),extent:AtomicU64::new(extent)});
-            self._owner.packs.lock().map_err(|_|"Recovery pack lock failed")?.insert(id,Arc::downgrade(&pack));pack
-        };
-        let length=pack.file.len().await.map_err(super::session::OpenFailure::Io)?;
-        if length<extent {return Err("Recovery pack is shorter than its committed extent".into());}
-        pack.extent.fetch_max(length,Ordering::Release);Ok(pack)
+        let (pack,length)=self.open_pack(id,false).await?;
+        if length<extent {return Err(PACK_CUT.into());}
+        Ok(pack)
     }
 
-    pub async fn load(&mut self, limits: ProjectLimits, cancelled: &AtomicBool) -> Result<Option<OpenSession>, String> {
-        self.load_with_budget_mode(limits,cancelled,crate::MemoryBudget::process(),false).await
+    pub async fn load(&mut self,limits:ProjectLimits,cancelled:&AtomicBool)->Result<Option<OpenSession>,Refusal> {
+        self.load_with_budget(limits,cancelled,crate::MemoryBudget::process()).await
     }
-    pub async fn load_strict(&mut self, limits: ProjectLimits, cancelled: &AtomicBool) -> Result<Option<OpenSession>, String> {
-        self.load_with_budget_mode(limits,cancelled,crate::MemoryBudget::process(),true).await
+    pub async fn load_with_budget(&mut self,limits:ProjectLimits,cancelled:&AtomicBool,budget:crate::MemoryBudget)->Result<Option<OpenSession>,Refusal> {
+        self.load_checked(limits,cancelled,budget,|_|Ok(())).await
     }
-    pub async fn load_with_budget(&mut self,limits:ProjectLimits,cancelled:&AtomicBool,budget:crate::MemoryBudget)->Result<Option<OpenSession>,String> {
-        self.load_with_budget_mode(limits,cancelled,budget,false).await
+    pub async fn load_checked(&mut self,limits:ProjectLimits,cancelled:&AtomicBool,budget:crate::MemoryBudget,check:SessionCheck)->Result<Option<OpenSession>,Refusal> {
+        let Some(reading)=self.read(limits,cancelled,budget,check).await? else {return Ok(None);};
+        if let Some(refusal)=reading.refusal {return Err(refusal);}
+        self.index_resources(&reading.stored,&reading.resources)?;self.recover_append(&reading.stored.extents);
+        self.loaded=Some(reading.generation);
+        Ok(Some(reading.session))
     }
-    pub(super) async fn load_with_budget_mode(&mut self,limits:ProjectLimits,cancelled:&AtomicBool,budget:crate::MemoryBudget,strict:bool)->Result<Option<OpenSession>,String> {
+    pub async fn copy(&mut self,agreed:&CopyOffer,limits:ProjectLimits,cancelled:&AtomicBool,budget:crate::MemoryBudget,check:SessionCheck)->Result<OpenSession,Refusal> {
+        let reading=self.read(limits,cancelled,budget,check).await?.ok_or("Recovery generation is missing")?;
+        match reading.refusal {
+            Some(refusal) if !reading.offer.honors(agreed)=>Err(refusal),
+            _=>Ok(reading.session),
+        }
+    }
+    async fn read(&mut self,limits:ProjectLimits,cancelled:&AtomicBool,budget:crate::MemoryBudget,check:SessionCheck)->Result<Option<Reading>,Refusal> {
         check_cancelled(cancelled)?;
         self.validate_layout().await?;
-        if io::marker(&*self._owner.io,".retired").await? { return Err("This drawing was closed and its session copy was retired".into()); }
+        if io::marker(&*self._owner.io,".retired").await? {return Err("This drawing was closed and its session copy was retired".into());}
         self.refresh_head().await?;
-        let Some(head) = self.head.clone() else { return Ok(None) };
-        let mut damage = None;
-        for generation in std::iter::once(head.current).chain((!strict).then_some(head.previous).flatten()) {
-            check_cancelled(cancelled)?;
-            match self.load_generation(&generation, limits, cancelled, budget.clone()).await {
-                Ok(restored) if strict && !restored.complete => return Err(crate::MEMORY_BUDGET_EXCEEDED.into()),
-                Ok(restored) => { self.loaded = Some(generation); return Ok(Some(restored.session)); }
-                Err(failure) => { damage.get_or_insert(failure.damage()?); }
+        let Some(Head {current,previous,..})=self.head.clone() else {return Ok(None);};
+        let newest=[Part::Whole,Part::Picture].map(|part|(current.clone(),false,part));
+        let older=previous.into_iter().flat_map(|previous|[Part::Whole,Part::Picture].map(|part|(previous.clone(),true,part)));
+        let mut damage=None;
+        for (generation,older,part) in newest.into_iter().chain(older).chain([(current,false,Part::Readable)]) {
+            match self.read_generation(&generation,part,limits,cancelled,budget.clone(),check).await {
+                Ok(mut reading)=>{
+                    (reading.offer.older,reading.offer.damaged)=(older,damage.is_some());
+                    if damage.is_some() || !reading.offer.whole() {
+                        reading.refusal=Some(Refusal {cause:damage.unwrap_or_else(||crate::MEMORY_BUDGET_EXCEEDED.into()),copy:Some(reading.offer)});
+                    }
+                    return Ok(Some(reading));
+                }
+                Err(super::session::OpenFailure::MemoryBudgetExceeded|super::session::OpenFailure::Uncovered) if part==Part::Whole=>{}
+                Err(failure)=>{check_cancelled(cancelled)?;damage.get_or_insert(failure.damage()?);}
             }
         }
-        Err(damage.unwrap())
+        Err(damage.unwrap().into())
     }
 
     async fn generation_metadata(&self,generation:&Generation,limit:u64)->Result<Vec<u8>,super::session::OpenFailure> {
         let bytes=io::read_optional(&*self._owner.io,&format!("generations/{}.json",generation.id),limit).await.map_err(super::session::OpenFailure::Io)?.ok_or("Recovery generation is missing")?;
         if Generation::new(generation.id,&bytes)!=*generation {return Err("Recovery generation checksum failed".into());}Ok(bytes)
     }
-    async fn indexed_generation(&mut self,generation:&Generation,limits:ProjectLimits,cancelled:&AtomicBool)->Result<(StoredGeneration,StoreResources,serde_json::Value),super::session::OpenFailure> {
-        let metadata=self.generation_metadata(generation,limits.metadata_bytes).await?;
-        let mut stored=StoredGeneration::parse(&metadata,limits)?;
-        let index=resource_index(&stored.metadata,limits)?;
-        if stored.locations.is_none() {
-            let value:serde_json::Value=serde_json::from_slice(&stored.metadata).map_err(|error|error.to_string())?;
-            let values=value["resources"].as_array().ok_or("Missing legacy resource records")?;
-            let mut inputs=Vec::new();
-            for (record,value) in index.records.iter().zip(values) {
-                check_cancelled(cancelled)?;
-                let file=self.stored_file("resources",record.id).await?;
-                if file.len().await.map_err(super::session::OpenFailure::Io)?!=record.length {return Err("Recovery resource length changed".into());}
-                let source=self.reads.source(record.length,file);
-                let backing=ImmutableBacking::new(Arc::new(source))?;
-                let resource=Arc::new(crate::authored::OpaqueResource::from_record(record.id,value,backing,0,record.length,record.crc)?);
-                inputs.push(StoreInput::opaque(resource)?);
-            }
-            let records=self.store_inputs(inputs,cancelled).await.map_err(super::session::OpenFailure::read)?;
-            let mut value=value;value["resources"]=self.resource_values(&records.ids)?.into();records.commit()?;
-            stored.metadata=serde_json::to_vec(&value).map_err(|error|error.to_string())?;
-            let mut locations=BTreeMap::new();
-            for record in value["resources"].as_array().unwrap() {
-                let id:PortableId=record["id"].as_str().unwrap().parse().map_err(str::to_string)?;
-                let location=self.index[&id].location.range();
-                stored.extents.insert(location.pack.id,location.pack.extent.load(Ordering::Acquire));
-                locations.insert(id,PackRange {pack:location.pack.id,offset:location.offset});
-            }
-            stored.locations=Some(locations);
-        }
-        let (resources,value)=self.index_generation_parts(&stored,cancelled).await?;
-        self.recover_append(&stored.extents);
-        Ok((stored,resources,value))
+    async fn index_generation(&mut self,generation:&Generation,limits:ProjectLimits,cancelled:&AtomicBool)->Result<(),super::session::OpenFailure> {
+        let stored=StoredGeneration::parse(&self.generation_metadata(generation,limits.metadata_bytes).await?,limits)?;
+        self.index_stored(&stored,cancelled).await?;self.recover_append(&stored.extents);Ok(())
     }
-    async fn index_generation_parts(&mut self,stored:&StoredGeneration,cancelled:&AtomicBool)->Result<(StoreResources,serde_json::Value),super::session::OpenFailure> {
-        let limits=ProjectLimits::default();
-        let mut locations=BTreeMap::new();let mut extents=BTreeMap::new();
-        let mut packs=BTreeMap::new();
-        for (&id,&extent) in &stored.extents {packs.insert(id,self.pack(id,extent).await?);}
-        let value:serde_json::Value=serde_json::from_slice(&stored.metadata).map_err(|error|error.to_string())?;
-        let records=resource_index(&stored.metadata,limits)?.records;
-        for (record,value) in records.iter().zip(value["resources"].as_array().unwrap()) {
+    async fn index_stored(&mut self,stored:&StoredGeneration,cancelled:&AtomicBool)->Result<(),super::session::OpenFailure> {
+        let resources=self.locate(stored,false,cancelled).await?;
+        Ok(self.index_resources(stored,&resources)?)
+    }
+    fn index_resources(&mut self,stored:&StoredGeneration,resources:&StoreResources)->Result<(),String> {
+        for record in stored.session["resources"].as_array().unwrap() {
+            let record=StoredRecord::parse(record.clone())?;let location=resources.locations[&record.id].clone();
+            self.index.entry(record.id).or_insert_with(||IndexedResource {record,location,owners:Vec::new()});
+        }
+        Ok(())
+    }
+    async fn locate(&self,stored:&StoredGeneration,blank:bool,cancelled:&AtomicBool)->Result<StoreResources,super::session::OpenFailure> {
+        let mut resources=StoreResources::default();let mut packs=BTreeMap::new();
+        for value in stored.session["resources"].as_array().unwrap() {
             check_cancelled(cancelled)?;
-            let range=stored.locations.as_ref().unwrap().get(&record.id).ok_or("Missing recovery pack location")?;
-            let pack=packs[&range.pack].clone();
-            let location=self.index.get(&record.id).map(|entry|entry.location.clone())
-                .filter(|location|{let at=location.range();(at.pack.id,at.offset,location.descriptor)==(range.pack,range.offset,record.descriptor)})
-                .unwrap_or_else(||Arc::new(StoreLocation::new(pack.clone(),pack.source(&self.reads),range.offset,record.length,record.crc,record.descriptor)));
-            let stored_record=StoredRecord::parse(value.clone())?;
-            self.index.entry(record.id).or_insert_with(||IndexedResource {record:stored_record,location:location.clone(),owners:Vec::new()});
-            let range=location.range();extents.insert(range.pack.id,range.pack.extent.load(Ordering::Acquire));
-            locations.insert(record.id,location);
+            let id=super::session::identity(value)?;let record=&stored.records[&id];
+            let blank=blank && value["type"]=="capy.raster-tile/1";
+            let location=async {
+                let location=self.location(id,record,&mut packs).await?;
+                if blank {location.verify().await.map_err(super::session::OpenFailure::read)?;}
+                Ok(location)
+            }.await;
+            match location {
+                Ok(location)=>{
+                    let pack=location.range().pack.clone();resources.extents.insert(pack.id,pack.extent.load(Ordering::Acquire));
+                    resources.locations.insert(id,location);
+                }
+                Err(super::session::OpenFailure::Invalid(_)) if blank=>{resources.extents.insert(id,record.length);resources.unreadable.insert(id);}
+                Err(failure)=>return Err(failure),
+            }
         }
-        let resources=StoreResources {locations,extents,..Default::default()};
-        Ok((resources,value))
+        Ok(resources)
     }
-    async fn load_generation(&mut self,generation:&Generation,limits:ProjectLimits,cancelled:&AtomicBool,budget:crate::MemoryBudget)->Result<super::session::RestoredSession,super::session::OpenFailure> {
-        let (stored,mut resources,value)=self.indexed_generation(generation,limits,cancelled).await?;
-        resources.prepare(&value,&budget,cancelled).await?;
+    async fn location(&self,id:PortableId,record:&ResourceRecord,packs:&mut BTreeMap<PortableId,(Arc<Pack>,u64)>)->Result<Arc<StoreLocation>,super::session::OpenFailure> {
+        let known=self.index.get(&id).map(|entry|entry.location.clone()).filter(|known|known.descriptor==record.descriptor);
+        let (pack,offset,known)=if let Some(id)=record.pack {
+            let (pack,length)=match packs.get(&id) {
+                Some(opened)=>opened.clone(),
+                None=>{let opened=self.open_pack(id,false).await?;packs.insert(id,opened.clone());opened}
+            };
+            if record.offset+record.length>length {return Err(PACK_CUT.into());}
+            (pack,record.offset,known.filter(|known|{let at=known.range();(at.pack.id,at.offset)==(id,record.offset)}))
+        }else {
+            let (pack,length)=self.open_pack(id,true).await?;
+            if length!=record.length {return Err("Recovery resource length changed".into());}
+            (pack,0,known)
+        };
+        Ok(known.unwrap_or_else(||{let source=pack.source(&self.reads);Arc::new(StoreLocation::new(pack,source,offset,record.length,record.crc,record.descriptor))}))
+    }
+    async fn read_generation(&self,generation:&Generation,part:Part,limits:ProjectLimits,cancelled:&AtomicBool,budget:crate::MemoryBudget,check:SessionCheck)->Result<Reading,super::session::OpenFailure> {
+        let mut stored=StoredGeneration::parse(&self.generation_metadata(generation,limits.metadata_bytes).await?,limits)?;
+        let [undo,redo]=["undo","redo"].map(|steps|stored.session[steps].as_array().map_or(0,Vec::len));
+        if part!=Part::Whole {stored.session=super::session::picture_alone(stored.session)?;}
+        let mut resources=self.locate(&stored,part==Part::Readable,cancelled).await?;
+        resources.prepare(&stored.session,&budget,cancelled).await?;
         let programs=self.programs.get(&generation.id).cloned().unwrap_or_default();
-        let restored=super::session::open_stored_parts(&stored.metadata,&resources,limits,cancelled,&programs,budget).await?;
+        let metadata=serde_json::to_vec(&stored.session).map_err(|error|error.to_string())?;
+        let super::session::RestoredSession {session,locked}=super::session::open_stored_parts(&metadata,&resources,limits,cancelled,&programs,budget).await?;
         resources.verify_pending().await.map_err(super::session::OpenFailure::read)?;
-        verify_pages(&restored.session.editor.retained_tiles(),cancelled).await.map_err(super::session::OpenFailure::read)?;
-        Ok(restored)
+        verify_pages(&session.editor.retained_tiles(),cancelled).await.map_err(super::session::OpenFailure::read)?;
+        check(&session)?;
+        let offer=CopyOffer {undo:Steps {kept:session.editor.undo_len(),total:undo},redo:Steps {kept:session.editor.redo_len(),total:redo},blank:resources.unreadable.len(),locked,..Default::default()};
+        Ok(Reading {generation:generation.clone(),stored,resources,session,offer,refusal:None})
     }
 
     pub async fn retire(&mut self)->Result<(),String> {
@@ -944,11 +986,8 @@ impl SessionStore {
                 if !roots.generations.insert(generation.id) {continue;}
                 let metadata=self.generation_metadata(&generation,ProjectLimits::default().metadata_bytes).await?;
                 if self.generation_roots.get(&generation.id).is_none_or(|(known,_)|*known!=generation) {
-                    let stored=StoredGeneration::parse(&metadata,ProjectLimits::default()).map_err(|error|error.message())?;
-                    let mut current=GenerationRoots::default();
-                    if let Some(locations)=stored.locations {current.identities.extend(locations.into_keys());current.packs.extend(stored.extents.into_keys());}
-                    else {current.resources.extend(resource_index(&stored.metadata,ProjectLimits::default())?.records.into_iter().map(|record|record.id));current.identities.extend(&current.resources);}
-                    self.generation_roots.insert(generation.id,(generation.clone(),current));
+                    let stored=StoredGeneration::parse(&metadata,ProjectLimits::default())?;
+                    self.generation_roots.insert(generation.id,(generation.clone(),stored.roots()));
                 }
                 let current=&self.generation_roots[&generation.id].1;
                 roots.resources.extend(&current.resources);roots.packs.extend(&current.packs);roots.identities.extend(&current.identities);
@@ -967,10 +1006,12 @@ impl SessionStore {
         self.by_owner.retain(|_,id|self.index.contains_key(id));
     }
     async fn collect_roots(&mut self,roots:StoreRoots)->Result<(),String> {
-        let StoreRoots {generations,resources,mut packs,identities}=roots;
+        let StoreRoots {generations,mut resources,mut packs,identities}=roots;
         self.retain_index(&identities);
-        for (&id,weak) in self._owner.packs.lock().map_err(|_|"Recovery pack lock failed")?.iter() {
-            if weak.strong_count()!=0 {packs.insert(id);}
+        for (list,retained) in [(&self._owner.loose,&mut resources),(&self._owner.packs,&mut packs)] {
+            for (&id,weak) in list.lock().map_err(|_|"Recovery pack lock failed")?.iter() {
+                if weak.strong_count()!=0 {retained.insert(id);}
+            }
         }
         if self.append.is_some_and(|(id,_)|!packs.contains(&id)) {self.append=None;}
         let terminal=io::marker(&*self._owner.io,".retired").await?;
@@ -979,7 +1020,8 @@ impl SessionStore {
             if terminal && retained.is_empty() && self._owner.io.list(name).await?.is_empty() {super::storage_budget::remove(&*self._owner.io,name).await?;}
         }
         io::clean(&*self._owner.io,"",&BTreeSet::new(),".unused").await?;
-        self._owner.packs.lock().map_err(|_|"Recovery pack lock failed")?.retain(|_,pack|pack.strong_count()!=0);Ok(())
+        for list in [&self._owner.loose,&self._owner.packs] {list.lock().map_err(|_|"Recovery pack lock failed")?.retain(|_,pack|pack.strong_count()!=0);}
+        Ok(())
     }
     async fn validate_layout(&self)->Result<(),String> {self.layout_fault().await?.map_or(Ok(()),|fault|Err(fault.into()))}
     async fn layout_fault(&self)->Result<Option<&'static str>,String> {
@@ -997,53 +1039,43 @@ impl SessionStore {
 }
 
 #[derive(Clone)]
-struct ResourceRecord { id: PortableId, offset: u64, length: u64, crc: u32, descriptor: [u8; 32] }
-struct ResourceIndex {records:Vec<ResourceRecord>}
-fn resource_index(metadata: &[u8], limits: ProjectLimits) -> Result<ResourceIndex, super::session::OpenFailure> {
-    if metadata.len() as u64 > limits.metadata_bytes { return Err("Recovery metadata exceeds admission limit".into()); }
-    let value = super::parse_json(metadata, limits.metadata_bytes.min(usize::MAX as u64) as usize)?;
-    super::session::validate_format(&value)?;
-    let records = value["resources"].as_array().ok_or("Missing recovery resource inventory")?;
-    if records.len() > 262_144 { return Err("Recovery resource count exceeds admission limit".into()); }
-    let mut ids = BTreeSet::new();
-    let mut ranges = BTreeMap::<(String,u64), (u64, u32, PortableId, [u8; 32])>::new();
-    let mut legacy=true;
-    let mut output = Vec::with_capacity(records.len());
+struct ResourceRecord { pack: Option<PortableId>, offset: u64, length: u64, crc: u32, descriptor: [u8; 32] }
+fn resource_index(session: &serde_json::Value, limits: ProjectLimits) -> Result<BTreeMap<PortableId, ResourceRecord>, super::session::OpenFailure> {
+    super::session::validate_format(session)?;
+    let records = session["resources"].as_array().ok_or("Missing recovery resource inventory")?;
+    if records.len() > 262_144 { return Err(super::session::OpenFailure::Unsupported("Recovery resource count exceeds admission limit".into())); }
+    let mut ranges = BTreeMap::<(Option<PortableId>,u64), (u64, u32, [u8; 32])>::new();
+    let mut output = BTreeMap::new();
     for record in records {
         let id: PortableId = record["id"].as_str().ok_or("Invalid recovery resource identity")?.parse().map_err(str::to_string)?;
-        if !ids.insert(id) { return Err("Duplicate recovery resource identity".into()); }
         let pack=record["location"]["pack"].as_str().ok_or("Invalid recovery resource pack")?;
-        if pack!="data/tiles-1.bin" {parse_pack(pack)?;legacy=false;}
+        let pack=(pack!="data/tiles-1.bin").then(||parse_pack(pack)).transpose()?;
         let offset = super::manifest::decimal_u64(&record["location"]["offset"])?;
         let length = super::manifest::decimal_u64(&record["bytes"])?;
         let checksum = record["crc32"].as_str().ok_or("Invalid recovery checksum")?;
         if checksum.len() != 8 || !checksum.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)) { return Err("Invalid recovery checksum".into()); }
         let crc = u32::from_str_radix(checksum, 16).map_err(|e| e.to_string())?;
         let descriptor = resource_descriptor(record)?;
+        if output.insert(id, ResourceRecord { pack, offset, length, crc, descriptor }).is_some() { return Err("Duplicate recovery resource identity".into()); }
         if length == 0 {
             if crc != 0 { return Err("Invalid empty recovery resource checksum".into()); }
-            output.push(ResourceRecord { id, offset, length, crc, descriptor });
-            continue;
-        }
-        if let Some((previous_length, previous_crc, _, previous_descriptor)) = ranges.get(&(pack.to_owned(),offset)) {
-            if *previous_length != length || *previous_crc != crc || previous_descriptor != &descriptor { return Err("Conflicting recovery resource aliases".into()); }
-        } else { ranges.insert((pack.to_owned(),offset), (length, crc, id, descriptor)); }
-        output.push(ResourceRecord { id, offset, length, crc, descriptor });
+        } else if *ranges.entry((pack,offset)).or_insert((length,crc,descriptor)) != (length,crc,descriptor) { return Err("Conflicting recovery resource aliases".into()); }
     }
+    let legacy=output.values().all(|record|record.pack.is_none());
     let mut length = 0u64;
     let mut ends=BTreeMap::new();
-    for ((pack,offset),(count,_,_,_)) in ranges {
+    for ((pack,offset),(count,_,_)) in ranges {
         let end=ends.entry(pack).or_insert(0u64);
         if offset<*end || (legacy && offset!=*end) {return Err("Recovery resource pack has overlapping or missing ranges".into());}
         *end=offset.checked_add(count).ok_or("Recovery resource range overflow")?;
         length = length.checked_add(count).ok_or("Recovery resource pack overflow")?;
         let budget = limits.raster_bytes.saturating_add(limits.asset_bytes).saturating_add(512 * 1024 * 1024).saturating_mul(2);
-        if length > budget { return Err("Recovery resource pack exceeds admission limit".into()); }
+        if length > budget { return Err(super::session::OpenFailure::Unsupported("Recovery resource pack exceeds admission limit".into())); }
     }
-    if legacy && output.iter().any(|record| record.offset.checked_add(record.length).is_none_or(|end| end > length)) {
+    if legacy && output.values().any(|record| record.offset.checked_add(record.length).is_none_or(|end| end > length)) {
         return Err("Recovery resource range exceeds pack".into());
     }
-    Ok(ResourceIndex {records:output})
+    Ok(output)
 }
 
 fn resource_descriptor(record: &serde_json::Value) -> Result<[u8; 32], String> {
@@ -1056,11 +1088,12 @@ fn resource_descriptor(record: &serde_json::Value) -> Result<[u8; 32], String> {
 struct Pack {
     id:PortableId,
     file:Arc<dyn super::store_io::StoreFile>,
-    owner:Arc<StoreOwner>,
+    _owner:Arc<StoreOwner>,
     source:Mutex<crate::tile_io::WeakReadSource>,
     extent:AtomicU64,
 }
 impl Pack {
+    fn new(id:PortableId,file:Arc<dyn super::store_io::StoreFile>,owner:Arc<StoreOwner>)->Self {Self {id,file,_owner:owner,source:Default::default(),extent:AtomicU64::new(0)}}
     fn source(self:&Arc<Self>,cache:&ReadCache)->ReadSource {
         let mut current=self.source.lock().unwrap();
         let source=current.upgrade().unwrap_or_else(||cache.source(self.extent.load(Ordering::Acquire),self.clone()));
@@ -1151,6 +1184,7 @@ pub(crate) struct StoreResources {
     extents:BTreeMap<PortableId,u64>,
     pub(crate) loaded:BTreeMap<PortableId,Arc<[u8]>>,
     pub(crate) unprepared:BTreeSet<PortableId>,
+    pub(crate) unreadable:BTreeSet<PortableId>,
     pub(crate) admission:Option<crate::MemoryReservation>,
     opaque:Mutex<BTreeSet<PortableId>>,
 }
@@ -1169,6 +1203,7 @@ impl StoreResources {
             if record["type"]=="capy.raster-tile/1" && record["encoding"]=="capy.lz4-tile/1" && !(gray && super::legacy_color_mode::is_gray_tile(record)) {continue;}
             if !matches!(super::resources::resource_plan(record)?, super::resources::ResourcePlan::Load { .. }) {continue;}
             let id:PortableId=record["id"].as_str().ok_or("Missing stored resource identity")?.parse().map_err(str::to_string)?;
+            if self.unreadable.contains(&id) {continue;}
             let location=self.locations.get(&id).ok_or("Missing stored resource location")?;
             loadable.insert(id,location.length);
         }
@@ -1254,9 +1289,10 @@ impl StoreResources {
         let packs=self.extents.keys().enumerate().map(|(index,&pack)|(pack,format!("data/tiles-{}.bin",index+1))).collect::<BTreeMap<_,_>>();
         for record in records {
             let id:PortableId=record["id"].as_str().ok_or("Missing stored resource identity")?.parse().map_err(str::to_string)?;
-            let location=self.locations.get(&id).ok_or("Missing stored resource location")?;
-            let range=location.range();record["location"]["pack"]=packs[&range.pack.id].clone().into();
-            record["location"]["offset"]=range.offset.to_string().into();
+            let (pack,offset)=if self.unreadable.contains(&id) {(id,0)}else {
+                let range=self.locations.get(&id).ok_or("Missing stored resource location")?.range();(range.pack.id,range.offset)
+            };
+            record["location"]["pack"]=packs[&pack].clone().into();record["location"]["offset"]=offset.to_string().into();
         }Ok(())
     }
     pub(crate) fn directory(&self)->super::archive::Directory {
@@ -1327,6 +1363,9 @@ pub(crate) mod tests;
 
 #[cfg(test)]
 mod live_tests;
+
+#[cfg(all(test,not(target_arch="wasm32")))]
+mod copy_tests;
 
 #[cfg(test)]
 mod writer_tests;

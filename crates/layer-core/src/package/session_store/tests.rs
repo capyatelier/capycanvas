@@ -178,7 +178,7 @@
             let directory=Directory::new();let mut store=SessionStore::open(&directory.0).wait()?;
             let id=store.checkpoint(capture,metadata.into(),cancel).wait()?;
             let bytes=store.generation_metadata(&store.head.as_ref().unwrap().current,ProjectLimits::default().metadata_bytes).wait()?;
-            let session=StoredGeneration::parse(&bytes,ProjectLimits::default()).map_err(|error|error.message())?.metadata;
+            let session=serde_json::to_vec(&StoredGeneration::parse(&bytes,ProjectLimits::default())?.session).unwrap();
             assert_eq!(store.generation(),Some(id));Ok(Self {store:std::cell::RefCell::new(Some(store)),session,_directory:directory})
         }
         pub(crate) fn metadata(&self)->&[u8] {&self.session}
@@ -207,11 +207,11 @@
             if missing {fs::remove_file(path).unwrap();}else {let mut bytes=fs::read(&path).unwrap();bytes[location.range().offset as usize]^=1;fs::write(path,bytes).unwrap();}
         }
     }
-    struct Captured {editor:EditorCapture,metadata:SessionMetadata,tiles:Vec<Arc<TileBlob>>}
+    pub(super) struct Captured {editor:EditorCapture,metadata:SessionMetadata,tiles:Vec<Arc<TileBlob>>}
     fn captured(editor:&EditorCapture,metadata:impl Into<SessionMetadata>)->Captured {
         Captured {editor:editor.clone(),metadata:metadata.into(),tiles:editor.retained_tiles().blobs().unwrap()}
     }
-    fn checkpoint(store:&mut SessionStore,capture:&Captured,cancel:&AtomicBool)->Result<PortableId,String> {
+    pub(super) fn checkpoint(store:&mut SessionStore,capture:&Captured,cancel:&AtomicBool)->Result<PortableId,String> {
         store.checkpoint(&capture.editor,capture.metadata.clone(),cancel).wait()
     }
     fn interrupted_checkpoint(store:&mut SessionStore,capture:&Captured,cancel:&AtomicBool,interruption:Interrupted)->Result<PortableId,String> {
@@ -219,9 +219,9 @@
         let result=checkpoint(store,capture,cancel);*control.lock().unwrap()=Control::default();result
     }
 
-    struct Directory(PathBuf);
+    pub(super) struct Directory(pub(super) PathBuf);
     impl Directory {
-        fn new() -> Self {
+        pub(super) fn new() -> Self {
             Self(std::env::temp_dir().join(format!("capy-session-store-test-{}", PortableId::random())))
         }
     }
@@ -418,7 +418,7 @@
         control.lock().unwrap().hold_reads=false;drop(tiles[0].compressed_on_worker().unwrap());
         assert_eq!(physical(),idle+cached,"reading a parked drawing again caches its ranges");
     }
-    struct FullCacheOpen {_directory:Directory,budget:crate::MemoryBudget,cache:crate::MemoryOwner,limit:u64,opened:std::sync::mpsc::Receiver<Result<bool,String>>,worker:std::thread::JoinHandle<()>}
+    struct FullCacheOpen {_directory:Directory,budget:crate::MemoryBudget,cache:crate::MemoryOwner,limit:u64,opened:std::sync::mpsc::Receiver<Result<bool,Refusal>>,worker:std::thread::JoinHandle<()>}
     fn open_beside_a_full_cache(wake:Option<Arc<dyn Fn() -> bool + Send + Sync>>)->FullCacheOpen {
         let directory=Directory::new();let cancel=AtomicBool::new(false);
         let mut document=Document::new(PortableId::random(),64,64,DocumentNames {paint:"Paint".into(),paper:"Paper".into()});
@@ -479,27 +479,27 @@
         let file=store._owner.io.open(&format!("packs/{pack_id}.bin"),FileAccess::Create).wait().unwrap();
         file.write_at(length-1,&[0]).wait().unwrap();file.flush().wait().unwrap();
         let reads=Arc::new(AtomicU64::new(0));let cache=ReadCache::new(crate::MemoryBudget::default());
-        let pack=Arc::new(Pack {id:pack_id,file:Arc::new(CountedFile {inner:file,reads:reads.clone()}),owner:store._owner.clone(),source:Default::default(),extent:AtomicU64::new(length)});
+        let pack=Arc::new(Pack {id:pack_id,file:Arc::new(CountedFile {inner:file,reads:reads.clone()}),_owner:store._owner.clone(),source:Default::default(),extent:AtomicU64::new(length)});
         let location=Arc::new(StoreLocation::new(pack.clone(),pack.source(&cache),0,length,0,[0;32]));
         let mut resources=StoreResources {locations:[(id,location)].into(),..Default::default()};
         let metadata=json!({"resources":[{"id":id,"type":"capy.wgsl/1","encoding":"utf8","bytes":length.to_string(),"crc32":"00000000","data":{},"location":{"pack":"data/tiles-1.bin","offset":"0"}}]});
         assert!(resources.prepare(&metadata,&crate::MemoryBudget::default(),&AtomicBool::new(false)).wait().is_err());
         assert_eq!(reads.load(Ordering::Relaxed),0,"encoded bounds precede transport payload reads");
     }
-    fn copy_fixture(source: &Path, destination: &Path) {
+    pub(super) fn copy_fixture(source: &Path, destination: &Path) {
         fs::create_dir_all(destination).unwrap();
         for entry in fs::read_dir(source).unwrap().map(|entry| entry.unwrap().path()) {
             let copy = destination.join(entry.file_name().unwrap());
             if entry.is_dir() { copy_fixture(&entry, &copy); } else { fs::copy(entry, copy).unwrap(); }
         }
     }
-    fn session_history(path: &Path) -> serde_json::Value {
+    pub(super) fn session_history(path: &Path) -> serde_json::Value {
         let cancel = AtomicBool::new(false); let mut store = SessionStore::open(path).wait().unwrap();
         let mut opened = store.load(ProjectLimits::default(), &cancel).wait().unwrap().unwrap();
         assert_eq!(store.loaded_generation(), store.generation());
         restored_history(&mut opened)
     }
-    fn restored_history(opened:&mut OpenSession)->serde_json::Value {
+    pub(super) fn restored_history(opened:&mut OpenSession)->serde_json::Value {
         let cancel=AtomicBool::new(false);
         let snapshot = |editor: &Editor| {
             let capture = editor.capture_session(editor.capture(11, editor.document().output().context.clone()).unwrap()).unwrap();
@@ -561,7 +561,7 @@
         assert!(matches!(store.import_generation(Some(previous),&metadata,resources.clone(),&cancel).wait(),Err(ImportFailure::Changed)));
         assert_eq!(store.generation(),Some(current));assert_eq!(input_bytes(&directory.0,Some(&owner_lock)),before);assert!(OwnerLock::claim(&owner_lock).unwrap().is_none());
         fs::write(store.generation_path(current),b"incomplete imported generation").unwrap();
-        let mut opened=store.load(ProjectLimits::default(),&cancel).wait().unwrap().unwrap();assert_eq!(store.loaded_generation(),Some(previous));assert_eq!(restored_history(&mut opened),expected_previous);drop(opened);
+        let (offer,mut opened)=offered(&mut store);assert_eq!(offer,CopyOffer {undo:all(2),redo:all(1),..OLDER});assert_eq!(restored_history(&mut opened),expected_previous);drop(opened);
         let bad=Directory::new();let mut bad_store=SessionStore::open(&bad.0).wait().unwrap();
         let (&id,backing)=resources.first_key_value().unwrap();let mut bytes=backing.read_on_worker(0,backing.byte_len() as usize).unwrap().to_vec();bytes[0]^=1;
         resources.insert(id,ImmutableBacking::new(Arc::new(Arc::<[u8]>::from(bytes))).unwrap());
@@ -608,7 +608,7 @@
         }
         retired
     }
-    fn many_tiles(count: u32) -> Captured {
+    pub(super) fn many_tiles(count: u32) -> Captured {
         let mut document = Document::new(PortableId::random(), 50 * 256, count.div_ceil(50) * 256,
             DocumentNames { paint: "ink".into(), paper: "paper".into() });
         let descriptor = RasterPlane::Color.descriptor(Default::default());
@@ -635,10 +635,9 @@
         assert_eq!(count(&directory.0.join("resources")), 0);
         let bytes = store.generation_metadata(&store.head.as_ref().unwrap().current, ProjectLimits::default().metadata_bytes).wait().unwrap();
         let stored = StoredGeneration::parse(&bytes, ProjectLimits::default()).unwrap_or_else(|e| panic!("{}", e.message()));
-        let locations = stored.locations.unwrap();
         let mut spatial=super::super::session::SessionDraft::capture(&prepared.editor,prepared.metadata.clone(),u64::MAX,usize::MAX,&cancel).unwrap().spatial_order().into_iter().map(|(id,(_,y,x))|(id,[x,y])).collect::<Vec<_>>();spatial.sort_by_key(|(_,coordinate)|[coordinate[1],coordinate[0]]);
         assert_eq!(spatial.len(), 2_000);
-        assert!(spatial.windows(2).all(|pair| locations[&pair[0].0].offset < locations[&pair[1].0].offset));
+        assert!(spatial.windows(2).all(|pair| stored.records[&pair[0].0].offset < stored.records[&pair[1].0].offset));
         let pack = resource_owner(&store, tile_resource(&prepared).payload.resource_id(), tile_resource(&prepared).bytes);
         let bytes = fs::read(&pack.path).unwrap();
         operations.clear();
@@ -677,7 +676,7 @@
         assert_eq!(marker(&mut store), 1);
         drop(store);
         let mut store = open_store(&directory.0).wait().unwrap();
-        assert_eq!(fs::metadata(&owner.path).unwrap().len(), tail);
+        assert_eq!((fs::metadata(&owner.path).unwrap().len(), marker(&mut store)), (tail, 1));
         checkpoint(&mut store, &second, &cancel).unwrap();
         let next = resource_owner(&store, tile_resource(&second).payload.resource_id(), tile_resource(&second).bytes);
         assert_eq!(owner.path, next.path); assert!(next.range().offset >= tail);
@@ -978,7 +977,7 @@
         assert!(metadata["layout"].get("vectors").is_none());
         let mut store=SessionStore::open(&directory.0).wait().unwrap();
         let mut restored=store.load(ProjectLimits::default(),&cancel).wait().unwrap().unwrap();
-        assert_eq!(store.loaded_generation(),Some(head.current.id));assert!(!store.recovered_previous());
+        assert_eq!(store.loaded_generation(),Some(head.current.id));
         let document=restored.editor.document();
         assert_eq!(document.artwork.id.to_string(),"cb36dabee8e7459b89932a0dc0ebe7a7");
         assert_eq!(document.composition().size,[1024,1024]);assert!(document.artwork.vectors.is_empty());
@@ -1039,12 +1038,11 @@
         let first_bytes=fs::read(store.generation_path(first)).unwrap();
         let second_bytes=fs::read(store.generation_path(second)).unwrap();
         fs::write(store.generation_path(second),b"corrupt metadata").unwrap();
-        assert!(store.load(ProjectLimits::default(),&cancel).wait().unwrap().is_some());
-        assert_eq!(store.loaded_generation(),Some(first));
+        assert_eq!(offered(&mut store).0,CopyOffer {undo:all(1),..OLDER});
         fs::write(store.generation_path(second),&second_bytes).unwrap();
         drop(store);
         let mut reopened=open_store(&root.0).wait().unwrap();
-        assert!(reopened.load(ProjectLimits::default(),&cancel).wait().err().unwrap().contains("not approved"));
+        assert!(reopened.load(ProjectLimits::default(),&cancel).wait().err().unwrap().cause.contains("not approved"));
         assert_eq!(fs::read(reopened.generation_path(first)).unwrap(),first_bytes);
         assert_eq!(fs::read(reopened.generation_path(second)).unwrap(),second_bytes);
     }
@@ -1065,7 +1063,7 @@
         let metadata=fs::read(store.generation_path(generation)).unwrap();
         let head=read_head(&root.0).unwrap();drop(store);
         let mut store=SessionStore::open(&root.0).wait().unwrap();
-        assert!(store.load(ProjectLimits::default(),&cancel).wait().err().unwrap().contains("not approved"));
+        assert!(store.load(ProjectLimits::default(),&cancel).wait().err().unwrap().cause.contains("not approved"));
         assert_eq!(store.loaded_generation(),None);assert_eq!(store.generation(),Some(generation));
         assert_eq!(fs::read(store.generation_path(generation)).unwrap(),metadata);
         assert_eq!(read_head(&root.0).unwrap(),head);
@@ -1083,6 +1081,18 @@
     }
     fn marker(store: &mut SessionStore) -> u8 {
         store.load(ProjectLimits::default(), &AtomicBool::new(false)).wait().unwrap().unwrap().metadata.value["marker"].as_u64().unwrap() as u8
+    }
+
+    pub(super) const NEWEST: CopyOffer = CopyOffer { older: false, undo: Steps { kept: 0, total: 0 }, redo: Steps { kept: 0, total: 0 }, blank: 0, locked: false, damaged: false };
+    pub(super) const OLDER: CopyOffer = CopyOffer { older: true, damaged: true, ..NEWEST };
+    fn all(total: usize) -> Steps { Steps { kept: total, total } }
+    pub(super) fn agree(store: &mut SessionStore, offer: &CopyOffer, cancel: &AtomicBool, budget: crate::MemoryBudget) -> Result<OpenSession, Refusal> {
+        store.copy(offer, ProjectLimits::default(), cancel, budget, |_| Ok(())).wait()
+    }
+    pub(super) fn offered(store: &mut SessionStore) -> (CopyOffer, OpenSession) {
+        let cancel = AtomicBool::new(false);
+        let offer = store.load(ProjectLimits::default(), &cancel).wait().err().unwrap().copy.unwrap();
+        (offer, agree(store, &offer, &cancel, crate::MemoryBudget::process()).unwrap())
     }
 
     struct Interrupted { operation: usize, after: bool }
@@ -1167,6 +1177,7 @@
                 drop(store);
                 let mut restored = open_store(&directory.0).wait().unwrap();
                 assert_eq!(marker(&mut restored), if after && operation == operations { 22 } else { 11 });
+                restored.collect_garbage().wait().unwrap();
                 assert_eq!(count(&directory.0.join("generations")), if after && operation == operations { 2 } else { 1 });
                 assert_eq!(count(&directory.0.join("packs")), 1);
             }
@@ -1198,6 +1209,7 @@
             assert_eq!(status.code(), Some(87));
             let mut store = open_store(&directory.0).wait().unwrap();
             assert_eq!(marker(&mut store), 7);
+            store.collect_garbage().wait().unwrap();
             assert_eq!(count(&directory.0.join("packs")), 1);
             assert_eq!(count(&directory.0.join("generations")), 1);
             assert_eq!(count(&directory.0), if stage=="head" {6}else {5});
@@ -1254,11 +1266,11 @@
     }
 
     #[test]
-    fn corrupt_current_falls_back_and_unsupported_current_stays_preserved() {
+    fn corrupt_current_offers_the_older_drawing_and_unsupported_current_stays_preserved() {
         for corruption in 0..4 {
             let directory = Directory::new();
             let mut store = SessionStore::open(&directory.0).wait().unwrap();
-            let previous = checkpoint(&mut store, &capture(1), &AtomicBool::new(false)).unwrap();
+            checkpoint(&mut store, &capture(1), &AtomicBool::new(false)).unwrap();
             let second = capture(2);
             let generation = checkpoint(&mut store, &second, &AtomicBool::new(false)).unwrap();
             match corruption {
@@ -1289,20 +1301,14 @@
             drop(store);
             let mut store = SessionStore::open(&directory.0).wait().unwrap();
             if corruption==2 {
-                assert_eq!(store.load(ProjectLimits::default(),&AtomicBool::new(false)).wait().err().unwrap(),"Unsupported session artwork");
-                assert_eq!(store.loaded_generation(),None);assert_eq!(store.generation(),Some(generation));
-                assert_eq!(fs::read(store.generation_path(generation)).unwrap(),metadata);
-                assert_eq!(read_head(&store.path).unwrap(),head);
-                continue;
+                assert_eq!(store.load(ProjectLimits::default(),&AtomicBool::new(false)).wait().err().unwrap(),"Unsupported session artwork".into());
+            } else {
+                let (offer, copy) = offered(&mut store);
+                assert_eq!((offer, copy.metadata.value["marker"].as_u64()), (OLDER, Some(1)));
             }
-            assert_eq!(marker(&mut store), 1);
-            assert_eq!(store.loaded_generation(),Some(previous));
+            assert_eq!(store.loaded_generation(),None);assert_eq!(store.generation(),Some(generation));
             assert_eq!(fs::read(store.generation_path(generation)).unwrap(),metadata);
             assert_eq!(read_head(&store.path).unwrap(),head);
-            checkpoint(&mut store, &capture(3), &AtomicBool::new(false)).unwrap();
-            assert_eq!(marker(&mut store), 3);
-            assert_eq!(count(&directory.0.join("generations")), 2);
-            assert_eq!(count(&directory.0.join("packs")), 1);
         }
     }
 
@@ -1316,7 +1322,7 @@
         let mut head=store.head.clone().unwrap();head.current=Generation::new(generation,&metadata);
         let head=serde_json::to_vec(&head).unwrap();write_head(&store.path,&head).unwrap();drop(store);
         let mut store=SessionStore::open(&directory.0).wait().unwrap();
-        assert_eq!(store.load(ProjectLimits::default(),&cancel).wait().err().unwrap(),"Unsupported session format");
+        assert_eq!(store.load(ProjectLimits::default(),&cancel).wait().err().unwrap(),"Unsupported session format".into());
         assert_eq!(store.loaded_generation(),None);assert_eq!(store.generation(),Some(generation));
         assert_eq!(fs::read(store.generation_path(generation)).unwrap(),metadata);
         assert_eq!(read_head(&store.path).unwrap(),head);
@@ -1339,7 +1345,7 @@
         assert_eq!(fs::metadata(&path).unwrap().modified().unwrap(), modified);
         assert_eq!(fs::read(&path).unwrap(), bytes);
         let head = read_head(&directory.0).unwrap();
-        assert_eq!(store.load(ProjectLimits::default(), &AtomicBool::new(false)).wait().map(|_| ()), Err(RESOURCE_CHECKSUM_FAILED.into()));
+        assert_eq!(store.load(ProjectLimits::default(), &AtomicBool::new(false)).wait().err().unwrap().cause, RESOURCE_CHECKSUM_FAILED);
         assert_eq!(read_head(&directory.0).unwrap(), head);
     }
 
@@ -1391,7 +1397,7 @@
                 3 => { let record = value["resources"][0].clone(); value["resources"].as_array_mut().unwrap().push(record); },
                 _ => value["resources"][0]["crc32"] = "FFFFFFFF".into(),
             }
-            let error=resource_index(&serde_json::to_vec(&value).unwrap(), ProjectLimits::default()).err().expect("Malformed recovery range").message();
+            let error=resource_index(&value, ProjectLimits::default()).err().expect("Malformed recovery range").message();
             if corruption==1 {assert_eq!(error,"Recovery resource range overflow");}
         }
     }
@@ -1495,7 +1501,6 @@
         let (store, lists) = retirement(None);
         assert_eq!(store, Ok(true));
         for at in 1..=lists { assert!(retirement(Some(Fault::List(at))).0.is_err(), "list {at} of {lists}"); }
-        fs::remove_dir(path.join("packs")).unwrap();
         fs::write(path.join("packs"), b"").unwrap();
         assert_eq!(retirement(None).0, Ok(false), "a folder that is no drawing store has no copy");
     }
@@ -1518,10 +1523,10 @@
     }
 
     #[test]
-    fn valid_same_length_metadata_corruption_falls_back_before_decode_or_collection() {
+    fn valid_same_length_metadata_corruption_offers_the_older_drawing_and_collects_nothing() {
         let directory = Directory::new(); let cancel = AtomicBool::new(false);
         let mut store = SessionStore::open(&directory.0).wait().unwrap();
-        let previous = checkpoint(&mut store, &capture(1), &cancel).unwrap();
+        checkpoint(&mut store, &capture(1), &cancel).unwrap();
         let prepared = capture(2);
         let current = checkpoint(&mut store, &prepared, &cancel).unwrap();
         let original = fs::read(store.generation_path(current)).unwrap();
@@ -1535,12 +1540,8 @@
         assert_eq!(count(&directory.0.join("generations")), 2);
         drop(store);
         let mut store = SessionStore::open(&directory.0).wait().unwrap();
-        assert_eq!(marker(&mut store), 1);
-        assert_eq!(store.loaded_generation(), Some(previous));
-        assert!(store.recovered_previous());
-        checkpoint(&mut store, &capture(4), &cancel).unwrap();
-        assert_eq!(store.head.as_ref().unwrap().previous.as_ref().unwrap().id, previous);
-        assert_eq!(marker(&mut store), 4);
+        let (offer, copy) = offered(&mut store);
+        assert_eq!((offer, copy.metadata.value["marker"].as_u64()), (OLDER, Some(1)));
         assert_eq!(count(&directory.0.join("generations")), 2);
         let mut head: serde_json::Value = serde_json::from_slice(&read_head(&directory.0).unwrap()).unwrap();
         head["current"]["sha256"] = "invalid".into();
@@ -1755,14 +1756,14 @@
         let ring=(0..points).map(|i|{let a=i as f32*step;crate::Point {x:128.+offset+100.*a.cos(),y:128.+100.*a.sin()}}).collect();
         crate::Selection::polygon(ring).unwrap()
     }
-    fn tile_revision(marker:u32)->RasterRevision {
+    pub(super) fn tile_revision(marker:u32)->RasterRevision {
         let descriptor=RasterPlane::Color.descriptor(Default::default());
         let mut pixels=vec![(marker & 0xff) as u8;256*256*4];
         pixels[..4].copy_from_slice(&marker.to_le_bytes());
         let tile=RasterTile::backed(TileBlob::encode(descriptor,&pixels).unwrap());
         RasterRevision::backed(RasterData {tiles:[(TileKey {plane:RasterPlane::Color,coordinate:[0,0]},tile)].into(),..Default::default()})
     }
-    fn tile_tag(editor:&Editor)->[u8;4] {
+    pub(super) fn tile_tag(editor:&Editor)->[u8;4] {
         let target=editor.document().working.target.unwrap();
         let bytes=editor.document().scene().raster(target).unwrap().wait_data().unwrap().tiles[&TileKey {plane:RasterPlane::Color,coordinate:[0,0]}].wait_backing().unwrap().decode_on_worker().unwrap();
         bytes[..4].try_into().unwrap()
@@ -2148,7 +2149,7 @@
     }
 
     #[test]
-    fn checkpoint_marked_writes_both_slots_reuses_exact_metadata_and_load_strict_refuses_fallback_or_partial() {
+    fn checkpoint_marked_writes_both_slots_reuses_exact_metadata_and_load_refuses_an_older_drawing() {
         use super::metadata::tests::{Memory, Unflushed};
         let cancel = AtomicBool::new(false);
         let disk = Memory::default();
@@ -2198,14 +2199,15 @@
         let mut editor = Editor::new(document);
         editor.perform(crate::Edit::SetRaster { target, revision: tile_revision(2) }).unwrap();
         let cap_steps = editor.capture_session(editor.capture(1, Default::default()).unwrap()).unwrap();
-        let g_prev = store.checkpoint(&cap_steps, json!({"step": 1}).into(), &cancel).wait().unwrap();
+        store.checkpoint(&cap_steps, json!({"step": 1}).into(), &cancel).wait().unwrap();
         let g_cur = store.checkpoint_marked(&cap_steps, json!({"step": 2}).into(), mark_b.clone(), &cancel).wait().unwrap();
-        assert!(store.load_strict(ProjectLimits::default(), &cancel).wait().unwrap().is_some());
-        disk.0.lock().unwrap().files.get_mut(&format!("generations/{g_cur}.json")).unwrap().visible = b"corrupt".to_vec();
-        assert!(store.load_strict(ProjectLimits::default(), &cancel).wait().is_err());
-        let fallback = store.load(ProjectLimits::default(), &cancel).wait().unwrap().unwrap();
-        assert_eq!(store.loaded_generation(), Some(g_prev));
-        drop(fallback);
+        assert!(store.load(ProjectLimits::default(), &cancel).wait().unwrap().is_some());
+        let swap = |bytes: Vec<u8>| std::mem::replace(&mut disk.0.lock().unwrap().files.get_mut(&format!("generations/{g_cur}.json")).unwrap().visible, bytes);
+        let sound = swap(b"corrupt".to_vec());
+        let (offer, copy) = offered(&mut store);
+        assert_eq!((offer, copy.metadata.value["step"].as_u64()), (CopyOffer { undo: all(1), ..OLDER }, Some(1)));
+        drop(copy);
+        swap(sound);
 
         store.checkpoint(&cap_steps, json!({"step": 3}).into(), &cancel).wait().unwrap();
         let pack_name = disk.0.lock().unwrap().files.keys().find(|name| name.starts_with("packs/")).unwrap().clone();
@@ -2217,11 +2219,9 @@
         }
         drop(store);
         let mut reopened = open_mem(&disk).unwrap();
-        for strict in [false, true] {
-            let refused = reopened.load_with_budget_mode(ProjectLimits::default(), &cancel, crate::MemoryBudget::process(), strict).wait();
-            assert_eq!(refused.map(|_| ()), Err(RESOURCE_CHECKSUM_FAILED.into()), "strict {strict}");
-            assert_eq!(reopened.loaded_generation(), None);
-        }
+        let refused = reopened.load(ProjectLimits::default(), &cancel).wait();
+        assert_eq!(refused.err().unwrap().cause, RESOURCE_CHECKSUM_FAILED);
+        assert_eq!(reopened.loaded_generation(), None);
         drop(reopened);
 
         let slot2_disk = Memory::default();
@@ -2351,7 +2351,7 @@
         }));
         asked
     }
-    fn one_page_mask(size: u32, step: usize) -> crate::Selection {
+    pub(super) fn one_page_mask(size: u32, step: usize) -> crate::Selection {
         use crate::selection::{SelectionPageBase, SelectionPages, SelectionPixels, SELECTION_PAGE_SIZE, SELECTION_PAGE_WORDS};
         let across = (size / SELECTION_PAGE_SIZE) as usize;
         let coord = [(step % across) as u32, (step / across) as u32 % across as u32];
@@ -2361,11 +2361,11 @@
         crate::Selection::pixels(Arc::new(SelectionPixels::from_pages([size; 2], SelectionPageBase::Uniform(0),
             SelectionPages::from([(coord, (words.into(), [x, y, x + 4, y + 1]))])).unwrap()))
     }
-    fn select(editor: &mut Editor, selection: crate::Selection) {
+    pub(super) fn select(editor: &mut Editor, selection: crate::Selection) {
         let edit = editor.document().selection_edit(crate::selection::SelectionTarget::Current, selection).unwrap();
         editor.perform(edit).unwrap();
     }
-    fn selection_editor(size: u32, budget: crate::MemoryBudget, states: impl IntoIterator<Item = crate::Selection>) -> Editor {
+    pub(super) fn selection_editor(size: u32, budget: crate::MemoryBudget, states: impl IntoIterator<Item = crate::Selection>) -> Editor {
         let mut states = states.into_iter();
         let mut document = Document::new(PortableId::random(), size, size, DocumentNames { paint: "ink".into(), paper: "paper".into() });
         document.working.selection = states.next();
@@ -2373,16 +2373,16 @@
         for selection in states { select(&mut editor, selection); }
         editor
     }
-    fn save(store: &mut SessionStore, editor: &Editor) -> PortableId {
+    pub(super) fn save(store: &mut SessionStore, editor: &Editor) -> PortableId {
         let capture = editor.capture_session(editor.capture(1, Default::default()).unwrap()).unwrap();
         store.checkpoint(&capture, json!({}).into(), &AtomicBool::new(false)).wait().unwrap()
     }
-    fn walk<T>(editor: &mut Editor, redo: bool, read: impl Fn(&Editor) -> T) -> Vec<T> {
+    pub(super) fn walk<T>(editor: &mut Editor, redo: bool, read: impl Fn(&Editor) -> T) -> Vec<T> {
         let mut states = vec![read(editor)];
         while if redo { editor.redo() } else { editor.undo() }.unwrap() { states.push(read(editor)); }
         states
     }
-    fn selected(editor: &Editor) -> crate::Selection { editor.document().working.selection.clone().unwrap() }
+    pub(super) fn selected(editor: &Editor) -> crate::Selection { editor.document().working.selection.clone().unwrap() }
 
     #[test]
     fn a_start_keeps_every_selection_step_of_a_large_canvas() {
@@ -2405,7 +2405,7 @@
                 save(&mut store, &restored);
             }
             drop(restored);
-            let mut reopened = store.load_with_budget_mode(ProjectLimits::default(), &cancel, budget(), true).wait().unwrap().unwrap().editor;
+            let mut reopened = store.load_with_budget(ProjectLimits::default(), &cancel, budget()).wait().unwrap().unwrap().editor;
             assert_eq!(walk(&mut reopened, false, selected), (0..=35).rev().map(|step| one_page_mask(4096, step)).collect::<Vec<_>>());
         }
     }
@@ -2416,14 +2416,12 @@
             let directory = Directory::new();
             let mut store = SessionStore::open(&directory.0).wait().unwrap();
             save(&mut store, &selection_editor(4096, limited(2560 * MIB), (0..=33).map(|step| one_page_mask(4096, step))));
-            for strict in [false, true] {
-                let budget = limited(2560 * MIB);
-                let asked = warm_cache(&budget, MIB, Reclaim::Frees);
-                let mut restored = store.load_with_budget_mode(ProjectLimits::default(), &AtomicBool::new(false), budget, strict).wait().unwrap().unwrap().editor;
-                assert_eq!(restored.undo_len(), 33, "strict {strict}: memory that could be freed cost undo steps");
-                assert!(asked.load(Ordering::Acquire) > 0, "strict {strict}: the restore never asked for memory");
-                assert_eq!(walk(&mut restored, false, selected), (0..=33).rev().map(|step| one_page_mask(4096, step)).collect::<Vec<_>>());
-            }
+            let budget = limited(2560 * MIB);
+            let asked = warm_cache(&budget, MIB, Reclaim::Frees);
+            let mut restored = store.load_with_budget(ProjectLimits::default(), &AtomicBool::new(false), budget).wait().unwrap().unwrap().editor;
+            assert_eq!(restored.undo_len(), 33, "memory that could be freed cost undo steps");
+            assert!(asked.load(Ordering::Acquire) > 0, "the restore never asked for memory");
+            assert_eq!(walk(&mut restored, false, selected), (0..=33).rev().map(|step| one_page_mask(4096, step)).collect::<Vec<_>>());
         });
     }
 
@@ -2439,26 +2437,33 @@
             drop(live);
             let lengths = |editor: &Editor| [editor.undo_len(), editor.redo_len()];
             for (pages, kept) in [(2, [1, 0]), (5, [3, 1])] {
-                for strict in [false, true] {
-                    let load = |store: &mut SessionStore, answer: Reclaim, cancel: &AtomicBool| {
-                        let budget = limited(1024 * MIB);
-                        let asked = warm_cache(&budget, pages * PAGE_BYTES + PAGE_BYTES / 2, answer);
-                        let restored = store.load_with_budget_mode(ProjectLimits::default(), cancel, budget, strict).wait();
-                        assert!(asked.load(Ordering::Acquire) > 0, "{pages} pages, strict {strict}: the restore never asked for memory");
-                        restored.map(|session| session.unwrap().editor)
+                let read = |store: &mut SessionStore, agreed: Option<&CopyOffer>, answer: Reclaim, cancel: &AtomicBool| {
+                    let budget = limited(1024 * MIB);
+                    let asked = warm_cache(&budget, pages * PAGE_BYTES + PAGE_BYTES / 2, answer);
+                    let restored = match agreed {
+                        Some(agreed) => agree(store, agreed, cancel, budget),
+                        None => store.load_with_budget(ProjectLimits::default(), cancel, budget).wait().map(Option::unwrap),
                     };
-                    let mut restored = load(&mut store, Reclaim::Frees, &AtomicBool::new(false)).unwrap();
-                    assert_eq!(lengths(&restored), [3, 2], "{pages} pages, strict {strict}");
-                    assert_eq!(walk(&mut restored, true, selected), (3..=5).map(|step| one_page_mask(256, step)).collect::<Vec<_>>());
-                    assert_eq!(walk(&mut restored, false, selected), (0..=5).rev().map(|step| one_page_mask(256, step)).collect::<Vec<_>>());
-                    drop(restored);
-                    let refused = load(&mut store, Reclaim::Declines, &AtomicBool::new(false)).map(|editor| lengths(&editor));
-                    assert_eq!(refused, if strict { Err(crate::MEMORY_BUDGET_EXCEEDED.into()) } else { Ok(kept) }, "{pages} pages");
-                    let head = read_head(&store.path).unwrap();
+                    assert!(asked.load(Ordering::Acquire) > 0, "{pages} pages: the restore never asked for memory");
+                    restored.map(|session| session.editor)
+                };
+                let never = AtomicBool::new(false);
+                let mut restored = read(&mut store, None, Reclaim::Frees, &never).unwrap();
+                assert_eq!(lengths(&restored), [3, 2], "{pages} pages");
+                assert_eq!(walk(&mut restored, true, selected), (3..=5).map(|step| one_page_mask(256, step)).collect::<Vec<_>>());
+                assert_eq!(walk(&mut restored, false, selected), (0..=5).rev().map(|step| one_page_mask(256, step)).collect::<Vec<_>>());
+                drop(restored);
+                let offer = CopyOffer { undo: Steps { kept: kept[0], total: 3 }, redo: Steps { kept: kept[1], total: 2 }, ..NEWEST };
+                let refused = read(&mut store, None, Reclaim::Declines, &never).err().unwrap();
+                assert_eq!(refused, Refusal { cause: crate::MEMORY_BUDGET_EXCEEDED.into(), copy: Some(offer) }, "{pages} pages");
+                assert_eq!(lengths(&read(&mut store, Some(&offer), Reclaim::Declines, &never).unwrap()), kept, "{pages} pages");
+                let head = read_head(&store.path).unwrap();
+                for agreed in [None, Some(&offer)] {
                     let cancel = Arc::new(AtomicBool::new(false));
-                    assert!(load(&mut store, Reclaim::Cancels(cancel.clone()), &cancel).is_err(), "{pages} pages, strict {strict}: a cancelled restore opened");
-                    assert_eq!((store.loaded_generation(), read_head(&store.path).unwrap()), (Some(current), head));
+                    let ended = read(&mut store, agreed, Reclaim::Cancels(cancel.clone()), &cancel).err().unwrap();
+                    assert_eq!(ended.copy, None, "{pages} pages: a cancelled read offered a copy");
                 }
+                assert_eq!((store.loaded_generation(), read_head(&store.path).unwrap()), (Some(current), head));
             }
         });
     }
@@ -2493,7 +2498,7 @@
                     let control = control(&store);
                     control.lock().unwrap().fault = Some(fault);
                     let failed = store.load(ProjectLimits::default(), &cancel).wait().map(|session| session.unwrap().editor.undo_len());
-                    assert!(failed.as_ref().is_err_and(|error| error.contains("Injected")), "{label}: {failed:?}");
+                    assert!(failed.as_ref().is_err_and(|error| error.cause.contains("Injected") && error.copy.is_none()), "{label}: {failed:?}");
                     assert_eq!((store.loaded_generation(), read_head(&directory.0).unwrap()), (None, head.clone()), "{label}");
                     control.lock().unwrap().fault = None;
                     let mut restored = store.load(ProjectLimits::default(), &cancel).wait().unwrap().unwrap().editor;
@@ -2510,20 +2515,20 @@
     }
 
     #[test]
-    fn a_missing_or_cut_pack_is_damage_and_opens_the_older_drawing() {
+    fn a_missing_or_cut_pack_is_damage_and_offers_the_older_drawing() {
         for cut in [false, true] {
             let directory = Directory::new();
             let mut store = SessionStore::open(&directory.0).wait().unwrap();
-            let previous = checkpoint(&mut store, &capture(1), &AtomicBool::new(false)).unwrap();
+            checkpoint(&mut store, &capture(1), &AtomicBool::new(false)).unwrap();
             store.append = None;
             checkpoint(&mut store, &capture(2), &AtomicBool::new(false)).unwrap();
             let pack = store.pack_path(store.append.unwrap().0);
             drop(store);
             if cut { OpenOptions::new().write(true).open(&pack).unwrap().set_len(8).unwrap(); } else { fs::remove_file(&pack).unwrap(); }
             let mut store = SessionStore::open(&directory.0).wait().unwrap();
-            assert_eq!(marker(&mut store), 1, "cut {cut}");
-            assert_eq!(store.loaded_generation(), Some(previous));
-            assert!(store.recovered_previous());
+            let (offer, copy) = offered(&mut store);
+            assert_eq!((offer, copy.metadata.value["marker"].as_u64()), (OLDER, Some(1)), "cut {cut}");
+            assert_eq!(store.loaded_generation(), None);
         }
     }
 

@@ -7,14 +7,15 @@ use ctk_runtime::state::{Delivery, ShellCmd, UiMsg};
 use layer_host::recovery::{Capture, Notice, RecoverySession, ReopenQuery, Reopened, Restored, SessionLayout};
 use layer_host::session_stores::{KeepCapture, SessionStores};
 use layer_ui::gallery::DocumentOrigin;
-use layer_ui::session_recovery::{RecoveryStep, RestoreCause, RestoreChoice, RestoreTicket, SessionDrawing};
-use layer_ui::{DestinationFingerprint, DocumentLocation};
+use layer_core::package::session_store::Refusal;
+use layer_ui::session_recovery::{MAX_SESSION_DRAWINGS, RecoveryStep, RestoreChoice, RestoreTicket, SessionDrawing};
+use layer_ui::{DestinationFingerprint, DocumentLocation, SessionRestore};
 use layer_ui_kit::components::header::overlays::{RecoveryOffer, RecoveryPrompt};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, atomic::{AtomicU64, AtomicUsize, Ordering}};
 
-type RestoreOutcome = Result<Option<(Box<Restored>, Option<DestinationFingerprint>)>, String>;
+type RestoreOutcome = Result<Option<(Box<Restored>, Option<DestinationFingerprint>)>, Refusal>;
 
 pub(crate) enum PendingOpen { Path(Box<super::OpenedPath>), Gallery(Box<super::gallery::PendingGalleryOpen>) }
 
@@ -38,7 +39,8 @@ enum AfterEnd { Next(Vec<String>), Done }
 enum Job {
     Next(Vec<String>),
     Attempt(String, Vec<String>),
-    End { ticket: RestoreTicket, result: Result<u64, String>, after: AfterEnd },
+    Copy(String, Vec<String>),
+    End { ticket: RestoreTicket, result: Result<u64, Refusal>, after: AfterEnd },
     EndUnsaved { ticket: RestoreTicket, after: AfterEnd },
     Choose(String, RestoreChoice, Vec<String>),
     DiscardSetAside(PathBuf),
@@ -63,6 +65,7 @@ pub(crate) enum Done {
     },
     Step(RecoveryStep, Vec<String>),
     Restored(RestoreTicket, RestoreOutcome),
+    Copied { key: String, restore: Box<SessionRestore>, listed: Vec<String> },
     Checkpointed { clean_exit: bool, result: Result<(), String> },
     Reopened(PendingOpen, Option<Reopened>, Option<String>),
     Finished(Result<(), String>),
@@ -74,7 +77,7 @@ enum LaneReply { Done(Done), Reopened(Option<Reopened>), Missing }
 
 pub struct RecoveryReply(pub(crate) Done);
 impl RecoveryReply {
-    pub(super) fn opens_drawing(&self) -> bool { matches!(self.0, Done::Restored(..)) }
+    pub(super) fn opens_drawing(&self) -> bool { matches!(self.0, Done::Restored(..) | Done::Copied { .. }) }
 }
 
 enum Prompt { Drawing(String), SetAside(PathBuf) }
@@ -182,6 +185,10 @@ async fn work(window: &mut dyn RecoverySession, job: Job) -> Done {
                 }));
                 Done::Restored(ticket, restored)
             }
+            Err(error) => step(window, &live, Some(error)),
+        },
+        Job::Copy(key, live) => match window.copy(&key).await {
+            Ok(restore) => Done::Copied { key, restore, listed: window.saved_keys() },
             Err(error) => step(window, &live, Some(error)),
         },
         Job::End { ticket, result, after } => {
@@ -332,10 +339,6 @@ impl OwnerRecovery {
 
 fn interval_ns() -> u64 { SessionStores::checkpoint_interval_ms().saturating_mul(1_000_000) }
 
-fn prompt_cause(cause: RestoreCause) -> Option<String> {
-    match cause { RestoreCause::Failed(cause) => Some(cause), RestoreCause::Interrupted { previous } => previous }
-}
-
 impl OwnerRuntime {
     pub(super) fn start_recovery(&mut self, owner: OwnerSender) {
         let sessions = layer_host::recovery::sessions(self.services.storage_roots().ok().flatten().as_ref());
@@ -467,13 +470,23 @@ impl OwnerRuntime {
                     Ok(Some((restored, observed))) if self.close_state == WindowCloseState::Open => {
                         let result = self.adopt_recovered(*restored, observed);
                         let live = if result.is_ok() { self.recovery_live_keys() } else { live };
-                        Job::End { ticket, result, after: AfterEnd::Next(live) }
+                        Job::End { ticket, result: result.map_err(Refusal::from), after: AfterEnd::Next(live) }
                     }
-                    Ok(Some(_)) => Job::End { ticket, result: Err(layer_ui::bootstrap_view(&self.localization).editor_closed.to_string()), after: AfterEnd::Next(live) },
+                    Ok(Some(_)) => Job::End { ticket, result: Err(layer_ui::bootstrap_view(&self.localization).editor_closed.to_string().into()), after: AfterEnd::Next(live) },
                     Err(cause) => Job::End { ticket, result: Err(cause), after: AfterEnd::Next(live) },
                 };
                 if let Some(recovery) = self.recovery.as_mut() { recovery.send(job); }
             }
+            Done::Copied { key, restore, listed } if self.close_state == WindowCloseState::Open => {
+                let adopted = self.adopt_copy(&key, *restore, &listed);
+                let live = self.recovery_live_keys();
+                let job = match adopted {
+                    Ok(tab) => { self.show_adopted_gallery_tab(tab); Job::Choose(key, RestoreChoice::Copy, live) }
+                    Err(error) => { self.surface_recovery_error(error); Job::Next(live) }
+                };
+                if let Some(recovery) = self.recovery.as_mut() { recovery.send(job); }
+            }
+            Done::Copied { .. } => {}
             Done::Checkpointed { clean_exit, result } => {
                 if clean_exit {
                     recovery.closing = false;
@@ -521,7 +534,7 @@ impl OwnerRuntime {
             RecoveryStep::Attempt(drawing) if open => { recovery.send(Job::Attempt(drawing.key, live)); }
             RecoveryStep::Choose(mut choices) if open && !choices.is_empty() => {
                 let (drawing, cause) = choices.remove(0);
-                self.set_recovery_prompt(Some((Prompt::Drawing(drawing.key), RecoveryOffer::Drawing { cause: prompt_cause(cause) })));
+                self.set_recovery_prompt(Some((Prompt::Drawing(drawing.key), RecoveryOffer::Drawing(cause))));
                 self.finish_gallery_recovery_launch();
             }
             RecoveryStep::Attempt(_) | RecoveryStep::Choose(_) if !open => {}
@@ -568,11 +581,20 @@ impl OwnerRuntime {
         let Some(recovery) = self.recovery.as_mut() else { return };
         let Some((_, prompt)) = recovery.prompt.take_if(|(shown, _)| *shown == serial) else { return };
         match prompt {
-            Prompt::Drawing(key) => { recovery.send(Job::Choose(key, choice, live)); }
+            Prompt::Drawing(key) => recovery.send(if choice == RestoreChoice::Copy { Job::Copy(key, live) } else { Job::Choose(key, choice, live) }),
             Prompt::SetAside(path) => if choice == RestoreChoice::Discard { recovery.send(Job::DiscardSetAside(path)); },
         }
         self.set_recovery_prompt(None);
         self.show_next_set_aside();
+    }
+
+    fn adopt_copy(&mut self, key: &str, restore: SessionRestore, listed: &[String]) -> Result<u64, String> {
+        let placeholder = self.recovery_placeholder();
+        let unlisted = self.recovery_live_keys().iter().filter(|key| !listed.contains(key)).count()
+            + self.drawing_tabs.order().iter().filter(|&&id| Some(id) != placeholder && self.recovery_key(id).is_none()).count();
+        if listed.len() + unlisted >= MAX_SESSION_DRAWINGS { return Err("Too many session drawings".into()); }
+        let drawing = SessionDrawing { id: 0, key: key.to_owned() };
+        self.adopt_recovered(Restored { drawing, restore: Box::new(restore.into_copy(&self.localization)), recovered: false }, None)
     }
 
     fn adopt_recovered(&mut self, restored: Restored, observed: Option<DestinationFingerprint>) -> Result<u64, String> {

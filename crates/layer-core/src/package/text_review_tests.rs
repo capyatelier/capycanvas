@@ -1,6 +1,7 @@
 use super::text_frame::{encode_balloon, resolve_vector_texts};
 use super::text_result::encode_result;
 use super::text_tests::{decode_frame, decode_result, decode_story};
+use super::session_store::{CopyOffer, SessionStore, Steps};
 use super::text_wire::{SetReader, WireWriter};
 use super::values::DecodeError;
 use super::vector_records::{self, Reading};
@@ -205,7 +206,6 @@ fn review5_f02_session_store_checkpoint_close_reopen_and_two_checkpoints() {
     drop(store);
     let mut reopened = pollster::block_on(super::session_store::SessionStore::open(&p1)).unwrap();
     let loaded = pollster::block_on(reopened.load(Default::default(), &cancel)).unwrap().unwrap();
-    assert!(!reopened.recovered_previous());
     assert_eq!(loaded.editor.document().artwork.vectors.iter().count(), 1);
     assert!(!loaded.editor.document().artwork.vectors.iter().next().unwrap().2.records().next().unwrap().1.text().unwrap().state.is_settled());
 
@@ -236,7 +236,6 @@ fn review5_f02_session_store_checkpoint_close_reopen_and_two_checkpoints() {
 
     let mut reopened2 = pollster::block_on(super::session_store::SessionStore::open(&p2)).unwrap();
     let loaded2 = pollster::block_on(reopened2.load(Default::default(), &cancel)).unwrap().unwrap();
-    assert!(!reopened2.recovered_previous());
     assert_eq!(loaded2.editor.document().artwork.vectors.iter().count(), 1);
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -3167,9 +3166,10 @@ fn r10_case2_text_budget_locked_sibling_history_and_recovery() {
     let budget = crate::MemoryBudget::with_facts(crate::MemoryFacts { override_bytes: Some(1 << 30), ..Default::default() });
     let headroom = budget.import_headroom_bytes();
     let _drain = budget.admit_import(headroom.saturating_sub(640 * 1024)).unwrap();
-    let opened = pollster::block_on(store.load_with_budget(crate::ProjectLimits::default(), &cancel, budget.clone()));
+    let (offer, recovered) = recovered(&mut store, &budget);
     let _ = std::fs::remove_dir_all(&dir);
-    let recovered = opened.expect("recovery must drop oldest undo steps instead of failing when history cannot be admitted").unwrap();
+    let undo = Steps { kept: recovered.editor.undo_len(), total: e3.undo_len() };
+    assert_eq!(offer.unwrap(), CopyOffer { undo, ..Default::default() });
     assert_eq!(recovered.editor.document().artwork, e3.document().artwork);
     assert!(recovered.editor.can_undo(), "newest undo steps that fit should still be recovered");
     assert!(recovered.editor.undo_len() < e3.undo_len(), "oldest undo steps exceeding budget must be dropped");
@@ -4155,6 +4155,15 @@ fn r13_linked_text_retarget_part_group_cut_and_far_move() {
     assert!(r9_apply(&mut ep, vp.replace([(vp.find(ItemId(1)).unwrap(), Some(Record::Text(Box::new(text_only_moved))))])).is_err(), "moving only Text by 0.001 px must be refused");
 }
 
+fn locked_text(undo: usize) -> CopyOffer { CopyOffer { undo: Steps { kept: undo, total: undo }, locked: true, ..Default::default() } }
+fn recovered(store: &mut SessionStore, budget: &crate::MemoryBudget) -> (Option<CopyOffer>, super::session::OpenSession) {
+    let cancel = AtomicBool::new(false);
+    match pollster::block_on(store.load_with_budget(crate::ProjectLimits::default(), &cancel, budget.clone())) {
+        Ok(session) => (None, session.unwrap()),
+        Err(refusal) => (refusal.copy, pollster::block_on(store.copy(&refusal.copy.unwrap(), crate::ProjectLimits::default(), &cancel, budget.clone(), |_| Ok(()))).unwrap()),
+    }
+}
+
 #[test]
 fn r13_astra5_mem2_recovery_admits_current_before_history_promotion() {
     let make_vo = |s: Resource<[u8]>, r: Resource<[u8]>, id: u64| VectorObject::with_slots(
@@ -4191,9 +4200,8 @@ fn r13_astra5_mem2_recovery_admits_current_before_history_promotion() {
     for k in [200u64, 265, 338, 377, 512] {
         let budget = crate::MemoryBudget::with_facts(crate::MemoryFacts { override_bytes: Some(1 << 30), ..Default::default() });
         let _drain = budget.admit_import(budget.import_headroom_bytes().saturating_sub(k * 1024)).unwrap();
-        let recovered = pollster::block_on(store.load_with_budget(crate::ProjectLimits::default(), &cancel, budget.clone()))
-            .unwrap_or_else(|err| panic!("k={k} KiB recovery must admit current state before redo promotion: {err}"))
-            .unwrap();
+        let (offer, recovered) = recovered(&mut store, &budget);
+        assert!(offer.is_none_or(|offer| !offer.older && offer.blank == 0 && !offer.damaged), "k={k} KiB: {offer:?}");
         assert_eq!(recovered.editor.document().artwork, e.document().artwork, "k={k} KiB current artwork mismatch");
         assert!(matches!(open_outcome(save_editor(&recovered.editor)), super::codec::OpenOutcome::Candidate { .. }));
     }
@@ -4216,7 +4224,8 @@ fn r13_astra5_mem2_recovery_admits_current_before_history_promotion() {
     pollster::block_on(store2.checkpoint(&cap2, json!({}).into(), &cancel)).unwrap();
     let tight = crate::MemoryBudget::with_facts(crate::MemoryFacts { override_bytes: Some(1 << 30), ..Default::default() });
     let _drain2 = tight.admit_import(tight.import_headroom_bytes().saturating_sub(128 * 1024)).unwrap();
-    let rec2 = pollster::block_on(store2.load_with_budget(crate::ProjectLimits::default(), &cancel, tight)).unwrap().unwrap();
+    let (offer, rec2) = recovered(&mut store2, &tight);
+    assert_eq!(offer.unwrap(), locked_text(0));
     assert_eq!(rec2.editor.document().artwork.objects.iter().count(), 1, "tight memory keeps locked current object locked and opens cleanly");
     let _ = (vh, vid, &mut cur_locked_doc, &mut locked_ed, std::fs::remove_dir_all(&dir2));
 }
@@ -4570,7 +4579,9 @@ fn r14_recovery_promotes_only_current_and_keeps_sound_with_faulty_undo_safe() {
             for k in [128u64, 1024, 4096] {
                 let budget = crate::MemoryBudget::with_facts(crate::MemoryFacts { override_bytes: Some(1 << 30), ..Default::default() });
                 let _drain = budget.admit_import(budget.import_headroom_bytes().saturating_sub(k * 1024)).unwrap();
-                let mut rec = pollster::block_on(store.load_with_budget(crate::ProjectLimits::default(), &cancel, budget)).unwrap().unwrap().editor;
+                let (offer, rec) = recovered(&mut store, &budget);
+                let mut rec = rec.editor;
+                if mode == "live" { assert_eq!(offer, (pad > 0 && k < 1024).then_some(locked_text(1)), "pad={pad} k={k}"); }
                 let dir_re = std::env::temp_dir().join(format!("capy-r14-recheck-{}", PortableId::random()));
                 let mut store_re = pollster::block_on(super::session_store::SessionStore::open(&dir_re)).unwrap();
                 let cap_re = rec.capture_session(rec.capture(2, Default::default()).unwrap()).unwrap();
@@ -4601,34 +4612,35 @@ fn r14_recovery_promotes_only_current_and_keeps_sound_with_faulty_undo_safe() {
                 e.perform(select).unwrap();
                 let cap = e.capture_session(e.capture(1, Default::default()).unwrap()).unwrap();
                 pollster::block_on(store.checkpoint(&cap, json!({}).into(), &cancel)).unwrap();
-                let mut opened = |free: u64, strict: bool| {
+                let texts = |session: super::session::OpenSession| session.editor.document().artwork.vectors.iter().count();
+                let locked = |refusal: &super::session_store::Refusal| refusal.cause == crate::MEMORY_BUDGET_EXCEEDED && refusal.copy == Some(locked_text(2));
+                let mut opened = |free: u64| {
                     let budget = limited(1 << 30);
                     let _drain = budget.admit_import(budget.import_headroom_bytes() - free).unwrap();
-                    pollster::block_on(store.load_with_budget_mode(crate::ProjectLimits::default(), &cancel, budget, strict))
-                        .map(|session| session.unwrap().editor.document().artwork.vectors.iter().count())
+                    pollster::block_on(store.load_with_budget(crate::ProjectLimits::default(), &cancel, budget)).map(|session| texts(session.unwrap()))
                 };
                 let (mut short, mut enough) = (128 * 1024, 1024 * 1024);
                 while enough - short > 1 {
                     let free = u64::midpoint(short, enough);
-                    if opened(free, false) == Ok(1) { enough = free; } else { short = free; }
+                    if opened(free) == Ok(1) { enough = free; } else { short = free; }
                 }
                 for free in [128 * 1024, short] {
-                    assert_eq!(opened(free, false), Ok(0), "{free} bytes");
-                    assert_eq!(opened(free, true), Err(crate::MEMORY_BUDGET_EXCEEDED.into()), "{free} bytes: locked text isn't a complete restore");
+                    let refused = opened(free);
+                    assert!(refused.as_ref().is_err_and(locked), "{free} bytes: locked text isn't a complete restore: {refused:?}");
                 }
-                assert_eq!(opened(enough, true), Ok(1));
-                bounded(move || for strict in [false, true] {
+                assert_eq!(opened(enough), Ok(1));
+                bounded(move || {
                     let mut editable = |answer, cancel: &AtomicBool| {
                         let budget = limited(1 << 30);
                         let asked = warm_cache(&budget, 128 * 1024, answer);
-                        let restored = pollster::block_on(store.load_with_budget_mode(crate::ProjectLimits::default(), cancel, budget, strict));
-                        assert!(asked.load(std::sync::atomic::Ordering::Acquire) > 0, "strict {strict}: text was locked without asking for memory");
-                        restored.map(|session| session.unwrap().editor.document().artwork.vectors.iter().count())
+                        let restored = pollster::block_on(store.load_with_budget(crate::ProjectLimits::default(), cancel, budget));
+                        assert!(asked.load(std::sync::atomic::Ordering::Acquire) > 0, "text was locked without asking for memory");
+                        restored.map(|session| texts(session.unwrap()))
                     };
                     let (never, cancel) = (AtomicBool::new(false), Arc::new(AtomicBool::new(false)));
-                    assert_eq!(editable(Reclaim::Frees, &never), Ok(1), "strict {strict}: text stayed locked with memory that could be freed");
-                    assert_eq!(editable(Reclaim::Declines, &never), if strict { Err(crate::MEMORY_BUDGET_EXCEEDED.into()) } else { Ok(0) });
-                    assert!(editable(Reclaim::Cancels(cancel.clone()), &cancel).is_err(), "strict {strict}: a cancelled restore opened");
+                    assert_eq!(editable(Reclaim::Frees, &never), Ok(1), "text stayed locked with memory that could be freed");
+                    assert!(editable(Reclaim::Declines, &never).as_ref().is_err_and(locked));
+                    assert!(editable(Reclaim::Cancels(cancel.clone()), &cancel).is_err_and(|refusal| refusal.copy.is_none()), "a cancelled restore opened");
                 });
             }
             let _ = std::fs::remove_dir_all(&dir);

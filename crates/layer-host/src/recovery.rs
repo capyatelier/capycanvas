@@ -1,5 +1,5 @@
 use crate::session_stores::{CloseEnd, KeepCapture, SessionStores, StoreResult};
-use layer_core::{PortableId, ProjectLimits, package::session_store::{HeadMark, SessionStore, StoreHint, SweepClaim}};
+use layer_core::{PortableId, ProjectLimits, package::session_store::{CopyOffer, HeadMark, Refusal, SessionStore, StoreHint, SweepClaim}};
 use layer_ui::{DestinationFingerprint, DocumentLocation, DocumentOrigin, gallery::GalleryRef, session_recovery::{MAX_SESSION_DRAWINGS, MAX_SESSION_DRAWING_ID, RecoveryStep, RestoreChoice, RestoreTicket, SessionCapture, SessionDrawing, SessionManifest, SessionRecovery, SessionRestore, SessionStamp}};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -67,8 +67,9 @@ pub trait RecoverySession: SessionThread {
     fn saved_keys(&self) -> Vec<String> { Vec::new() }
     fn next(&self, live: &[&str]) -> RecoveryStep;
     fn begin<'a>(&'a mut self, key: &'a str) -> Pending<'a, Result<RestoreTicket, String>>;
-    fn restore<'a>(&'a mut self, ticket: &'a RestoreTicket) -> Pending<'a, Result<Option<Restored>, String>>;
-    fn end<'a>(&'a mut self, ticket: &'a RestoreTicket, result: Result<u64, String>) -> Pending<'a, Result<(), String>>;
+    fn restore<'a>(&'a mut self, ticket: &'a RestoreTicket) -> Pending<'a, Result<Option<Restored>, Refusal>>;
+    fn copy<'a>(&'a mut self, key: &'a str) -> Pending<'a, Result<Box<SessionRestore>, String>>;
+    fn end<'a>(&'a mut self, ticket: &'a RestoreTicket, result: Result<u64, Refusal>) -> Pending<'a, Result<(), String>>;
     fn end_unsaved<'a>(&'a mut self, ticket: &'a RestoreTicket) -> Pending<'a, Result<(), String>>;
     fn choose<'a>(&'a mut self, key: &'a str, choice: RestoreChoice) -> Pending<'a, Result<(), String>>;
     fn checkpoint<'a>(&'a mut self, live: Vec<SessionDrawing>, active: u64, clean_exit: bool, captures: Vec<Capture>) -> Pending<'a, Result<(), String>>;
@@ -97,8 +98,6 @@ impl SweepTarget for SessionStore {
     fn destroy(self) -> Pending<'static, Result<(), String>> { Box::pin(SessionStore::destroy(self)) }
 }
 
-pub type RestoredCopy<R> = Option<(R, bool)>;
-
 pub trait CopyOps: SessionThread {
     type Capture;
     type Keep;
@@ -106,7 +105,8 @@ pub trait CopyOps: SessionThread {
     fn restored_place(restored: &Self::Restored) -> (Option<DocumentLocation>, Option<DocumentOrigin>);
     fn check_captures(&self, live: &[SessionDrawing], captures: &[Self::Capture]) -> Result<(), String>;
     fn write_captures<'a>(&'a self, live: &'a [SessionDrawing], captures: Vec<Self::Capture>, clean_exit: bool) -> Pending<'a, Result<(), String>>;
-    fn restore_copy<'a>(&'a self, binding: u64, key: &'a str) -> Pending<'a, Result<RestoredCopy<Self::Restored>, String>>;
+    fn restore_copy<'a>(&'a self, binding: u64, key: &'a str) -> Pending<'a, Result<Option<Self::Restored>, Refusal>>;
+    fn duplicate_copy<'a>(&'a self, binding: u64, key: &'a str, agreed: CopyOffer) -> Pending<'a, Result<Self::Restored, Refusal>>;
     fn reopen_copy<'a>(&'a self, binding: u64, key: &'a str, expected_gen: PortableId, file: &'a DestinationFingerprint) -> Pending<'a, Result<Option<Self::Restored>, String>>;
     fn close_copy<'a>(&'a self, key: &'a str, end: CloseEnd<Self::Keep>) -> Pending<'a, Result<(), String>>;
     fn put_aways(&self, min_id: u64) -> Vec<(u64, String, Self::Keep)>;
@@ -115,6 +115,15 @@ pub trait CopyOps: SessionThread {
     fn has_key(&self, key: &str) -> bool;
     fn release_key(&self, key: &str);
     fn live_binding_keys(&self) -> BTreeSet<String>;
+}
+
+const UNEXPECTED_REPLY: &str = "Unexpected drawing storage reply";
+fn restored(reply: StoreResult) -> Result<Option<Box<SessionRestore>>, Refusal> {
+    match reply {
+        StoreResult::Restored { session, .. } => Ok(session),
+        StoreResult::Refused(refusal) => Err(refusal),
+        _ => Err(UNEXPECTED_REPLY.into()),
+    }
 }
 
 impl CopyOps for SessionStores {
@@ -153,20 +162,22 @@ impl CopyOps for SessionStores {
             Ok(())
         })
     }
-    fn restore_copy<'a>(&'a self, binding: u64, key: &'a str) -> Pending<'a, Result<RestoredCopy<Box<SessionRestore>>, String>> {
+    fn restore_copy<'a>(&'a self, binding: u64, key: &'a str) -> Pending<'a, Result<Option<Box<SessionRestore>>, Refusal>> {
         Box::pin(async move {
             self.adopt_listed(binding, key)?;
-            match self.restore(binding, ProjectLimits::for_import())?.await? {
-                StoreResult::Restored { session: Some(restore), recovered_previous, .. } => Ok(Some((restore, recovered_previous))),
-                StoreResult::Restored { session: None, .. } => Ok(None),
-                _ => Err("Unexpected drawing storage reply".into()),
-            }
+            restored(self.restore(binding, ProjectLimits::for_import())?.await?)
+        })
+    }
+    fn duplicate_copy<'a>(&'a self, binding: u64, key: &'a str, agreed: CopyOffer) -> Pending<'a, Result<Box<SessionRestore>, Refusal>> {
+        Box::pin(async move {
+            self.adopt_listed(binding, key)?;
+            restored(self.copy(binding, ProjectLimits::for_import(), agreed)?.await?)?.ok_or_else(|| UNEXPECTED_REPLY.into())
         })
     }
     fn reopen_copy<'a>(&'a self, binding: u64, key: &'a str, expected_gen: PortableId, file: &'a DestinationFingerprint) -> Pending<'a, Result<Option<Box<SessionRestore>>, String>> {
         Box::pin(async move {
             self.adopt_listed(binding, key)?;
-            let StoreResult::Restored { session: Some(restore), recovered_previous: false, generation, mark } = self.restore_strict(binding, ProjectLimits::for_import())?.await? else { return Ok(None); };
+            let StoreResult::Restored { session: Some(restore), generation, mark } = self.reopen(binding, ProjectLimits::for_import())?.await? else { return Ok(None); };
             let ok = generation == Some(expected_gen)
                 && matches!(mark, Some(HeadMark::Saved { bytes, sha256, .. }) if bytes == file.bytes && sha256 == file.sha256)
                 && (restore.editor.can_undo() || restore.editor.can_redo());
@@ -308,20 +319,30 @@ impl<H: WindowHost> RecoveryWindow<H> {
         let mut candidate = self.recovery.clone();
         let (ticket, _) = candidate.begin(key)?;
         if let Err(error) = self.publish(candidate, PublishKind::Attempt).await {
-            self.recovery.fail(key, error.clone())?;
+            self.recovery.fail(key, error.clone().into())?;
             return Err(error);
         }
         Ok(ticket)
     }
 
-    pub async fn restore(&mut self, ticket: &RestoreTicket) -> Result<Option<(SessionDrawing, <H::Copies as CopyOps>::Restored, bool)>, String> {
+    pub async fn restore(&mut self, ticket: &RestoreTicket) -> Result<Option<(SessionDrawing, <H::Copies as CopyOps>::Restored, bool)>, Refusal> {
         let drawing = self.recovery.arm(ticket)?;
         self.host.before_restore(&drawing.key).await?;
-        let Some((restored, recovered_previous)) = self.host.copies().restore_copy(Self::binding(ticket), &drawing.key).await? else {
+        let Some(restored) = self.host.copies().restore_copy(Self::binding(ticket), &drawing.key).await? else {
             self.host.missing_restore(&drawing.key)?;
             return Ok(None);
         };
-        Ok(Some((drawing.clone(), restored, self.unclean.contains(&drawing.key) || recovered_previous)))
+        let unclean = self.unclean.contains(&drawing.key);
+        Ok(Some((drawing, restored, unclean)))
+    }
+
+    pub async fn copy(&mut self, key: &str) -> Result<<H::Copies as CopyOps>::Restored, String> {
+        let asked = self.recovery.refusal(key).cloned().ok_or("The drawing was not refused")?;
+        let agreed = asked.copy.ok_or("The drawing has no copy to open")?;
+        let ticket = self.begin(key).await?;
+        let copied = self.host.copies().duplicate_copy(Self::binding(&ticket), key, agreed).await;
+        self.end(&ticket, Err(copied.as_ref().err().cloned().unwrap_or(asked))).await?;
+        copied.map_err(String::from)
     }
 
     async fn finish_attempt(&mut self, candidate: SessionRecovery, ticket: &RestoreTicket, live: Option<u64>) {
@@ -330,10 +351,10 @@ impl<H: WindowHost> RecoveryWindow<H> {
         self.sweep(false).await;
     }
 
-    pub async fn end(&mut self, ticket: &RestoreTicket, result: Result<u64, String>) -> Result<(), String> {
+    pub async fn end(&mut self, ticket: &RestoreTicket, result: Result<u64, Refusal>) -> Result<(), String> {
         let mut candidate = self.recovery.clone();
         candidate.end(ticket, result.clone())?;
-        if let Err(cause) = &result && let Err(error) = self.host.set_restore_cause(ticket.key(), Some(cause)) {
+        if let Err(Refusal { cause, .. }) = &result && let Err(error) = self.host.set_restore_cause(ticket.key(), Some(cause)) {
             self.warnings.push(format!("{cause}\n{error}"));
         }
         self.finish_attempt(candidate, ticket, result.as_ref().ok().copied()).await;
@@ -545,10 +566,11 @@ impl<H: WindowHost<Copies = SessionStores>> RecoverySession for RecoveryWindow<H
     fn saved_keys(&self) -> Vec<String> { self.recovery.manifest().drawings.iter().map(|d| d.key.clone()).collect() }
     fn next(&self, live: &[&str]) -> RecoveryStep { RecoveryWindow::next(self, live) }
     fn begin<'a>(&'a mut self, key: &'a str) -> Pending<'a, Result<RestoreTicket, String>> { Box::pin(RecoveryWindow::begin(self, key)) }
-    fn restore<'a>(&'a mut self, ticket: &'a RestoreTicket) -> Pending<'a, Result<Option<Restored>, String>> {
+    fn copy<'a>(&'a mut self, key: &'a str) -> Pending<'a, Result<Box<SessionRestore>, String>> { Box::pin(RecoveryWindow::copy(self, key)) }
+    fn restore<'a>(&'a mut self, ticket: &'a RestoreTicket) -> Pending<'a, Result<Option<Restored>, Refusal>> {
         Box::pin(async move { Ok(RecoveryWindow::restore(self, ticket).await?.map(|(drawing, restore, recovered)| Restored { drawing, restore, recovered })) })
     }
-    fn end<'a>(&'a mut self, ticket: &'a RestoreTicket, result: Result<u64, String>) -> Pending<'a, Result<(), String>> { Box::pin(RecoveryWindow::end(self, ticket, result)) }
+    fn end<'a>(&'a mut self, ticket: &'a RestoreTicket, result: Result<u64, Refusal>) -> Pending<'a, Result<(), String>> { Box::pin(RecoveryWindow::end(self, ticket, result)) }
     fn end_unsaved<'a>(&'a mut self, ticket: &'a RestoreTicket) -> Pending<'a, Result<(), String>> { Box::pin(RecoveryWindow::end_unsaved(self, ticket)) }
     fn choose<'a>(&'a mut self, key: &'a str, choice: RestoreChoice) -> Pending<'a, Result<(), String>> { Box::pin(RecoveryWindow::choose(self, key, choice)) }
     fn checkpoint<'a>(&'a mut self, live: Vec<SessionDrawing>, active: u64, clean_exit: bool, captures: Vec<Capture>) -> Pending<'a, Result<(), String>> {

@@ -343,7 +343,7 @@ try {
   refused = null;
   await relaunch();
   for (const waiting of [1, 0]) {
-    await pressAt(cdp, await until(control(/^Retry Storage$/), 'a drawing nobody names waits for an answer'));
+    await pressAt(cdp, await until(control(/^Retry$/), 'a drawing nobody names waits for an answer'));
     await until(`sessionStoreFixture.index('${one}').then(({current: {metadata}}) => metadata.blocked.length + metadata.restoring.length === ${waiting}, () => false)`, 'it is restored');
   }
   await until(`/A list of drawings from an earlier session could not be read/.test(document.querySelector('.ctk-a11y').outerHTML)`, 'the painter is told about the damaged list');

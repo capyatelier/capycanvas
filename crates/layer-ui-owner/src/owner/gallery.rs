@@ -4187,6 +4187,12 @@ impl OwnerRuntime {
         true
     }
 
+    pub(super) fn show_adopted_gallery_tab(&mut self, tab_id: u64) {
+        if self.gallery.is_gallery_screen() && let Some((key, identity)) = self.gallery.tabs.get(&tab_id).map(|tab| (tab.key, tab.identity)) {
+            self.activate_gallery_tab(None, None, tab_id, key, identity, false);
+        }
+    }
+
     fn begin_gallery_opening(&mut self, key: DrawingKey, target: GalleryRef, canvas_size: Option<[u32; 2]>, dispatch_seq: Option<u64>) -> OpenTicket {
         let ticket = self.gallery.begin_opening(key, target, canvas_size, dispatch_seq);
         self.show_screen(ScreenMode::Gallery);
@@ -25566,6 +25572,30 @@ mod tests {
     }
 
     #[test]
+    fn a_copy_taken_in_the_gallery_opens_on_the_canvas() {
+        use layer_ui::RestoreChoice;
+        let (dir, roots) = temp_roots("copy-from-gallery");
+        let primary = dir.join("documents");
+        std::fs::create_dir_all(&primary).unwrap();
+        crate::owner::tests::damaged_leftover(&dir, 0);
+        let backend = make_recovery_backend(&primary, &roots.fallback_gallery(), &roots.thumbnails(), true);
+        let mut owner = OwnerFixture::with_gallery([1280, 800], roots, backend);
+        let asked = std::cell::Cell::new(None);
+        assert!(settle_until(&mut owner, |owner| {
+            for message in owner.ui_messages() {
+                if let UiMsg::App(CapyUiEvent::SessionRecovery(Some(prompt)), _) = message { asked.set(Some(prompt.serial)); }
+            }
+            asked.get().is_some() && owner.runtime().gallery.state.screen == ScreenMode::Gallery
+        }), "the question comes up over the Gallery");
+        owner.send(OwnerMsg::RespondSessionRecovery { serial: asked.get().unwrap(), choice: RestoreChoice::Copy });
+        assert!(settle_until(&mut owner, |owner| owner.session().state().document_file.title().ends_with(" copy")), "the copy is taken");
+        assert!(settle_until(&mut owner, |owner| owner.runtime().gallery.state.screen == ScreenMode::Canvas), "the copy opens");
+        assert!(owner.session().state().document_file.modified);
+        drop(owner);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn recovery_restore_while_open_awaits_first_frame_publishes_adoption_and_settles_live() {
         use layer_ui::{RestoreChoice, SessionManifest};
         use layer_ui_kit::components::header::overlays::RecoveryOffer;
@@ -28209,8 +28239,9 @@ mod tests {
             fn stores(&self) -> &SessionStores { &self.0 }
             fn next(&self, _: &[&str]) -> RecoveryStep { RecoveryStep::Done }
             fn begin<'a>(&'a mut self, _: &'a str) -> Pending<'a, Result<RestoreTicket, String>> { Box::pin(std::future::ready(Err("unused".into()))) }
-            fn restore<'a>(&'a mut self, _: &'a RestoreTicket) -> Pending<'a, Result<Option<Restored>, String>> { Box::pin(std::future::ready(Ok(None))) }
-            fn end<'a>(&'a mut self, _: &'a RestoreTicket, _: Result<u64, String>) -> Pending<'a, Result<(), String>> { Box::pin(std::future::ready(Ok(()))) }
+            fn restore<'a>(&'a mut self, _: &'a RestoreTicket) -> Pending<'a, Result<Option<Restored>, layer_core::package::session_store::Refusal>> { Box::pin(std::future::ready(Ok(None))) }
+            fn copy<'a>(&'a mut self, _: &'a str) -> Pending<'a, Result<Box<layer_ui::SessionRestore>, String>> { Box::pin(std::future::ready(Err("unused".into()))) }
+            fn end<'a>(&'a mut self, _: &'a RestoreTicket, _: Result<u64, layer_core::package::session_store::Refusal>) -> Pending<'a, Result<(), String>> { Box::pin(std::future::ready(Ok(()))) }
             fn end_unsaved<'a>(&'a mut self, _: &'a RestoreTicket) -> Pending<'a, Result<(), String>> { Box::pin(std::future::ready(Ok(()))) }
             fn choose<'a>(&'a mut self, _: &'a str, _: RestoreChoice) -> Pending<'a, Result<(), String>> { Box::pin(std::future::ready(Ok(()))) }
             fn checkpoint<'a>(&'a mut self, _: Vec<SessionDrawing>, _: u64, _: bool, _: Vec<Capture>) -> Pending<'a, Result<(), String>> { Box::pin(std::future::ready(Ok(()))) }

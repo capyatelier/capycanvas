@@ -64,14 +64,19 @@ The next start follows the chain down from the head and checks every link:
   lies inside that length,
 - the CRC-32 of every tile in the drawing and its history.
 
-If one of them fails, it opens the previous generation. If both have a damaged
-tile, it opens the newer one. The last check reads all the tiles back from disk.
-Checking each tile at its first use would be cheaper, but the choice of
-generation has been made by then: a damaged tile would stay unreadable for the
-whole session while the previous generation was intact.
+Only when all of them pass does the drawing go on in this store. The last check
+reads all the tiles back from disk. Checking each tile at its first use would be
+cheaper, but by then the damaged drawing would be open and its checkpoints would
+replace the previous generation, which may be intact.
+
+If one of them fails, the store stays as it is and the start offers a copy. It
+reads the picture of the newest generation without its history, then the previous
+generation, then the newest picture with its damaged tiles left blank, and offers
+the first that can be read.
 
 A generation in a format this version doesn't know isn't treated as damage.
-Opening stops there, because falling back would silently drop newer work.
+Opening stops there, because a copy of an older one would silently drop newer
+work.
 
 A valid head may still not be durable. If only the app crashed, the next start
 can read a head that exists in the operating system's cache and not yet on the

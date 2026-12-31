@@ -590,6 +590,17 @@ native-dialog-restoring = Memulihkan gambar
 
 native-dialog-explanation = Gambar ini tidak dapat dibuka kembali. Salinan sesi tersimpan tetap disimpan. Anda dapat mencoba lagi, menundanya, atau membuangnya.
 native-dialog-list-unreadable = Daftar gambar dari sesi sebelumnya tidak dapat dibaca. Setiap gambar yang masih tersimpan ditawarkan untuk dipulihkan secara terpisah.
+native-dialog-open-copy = Buka Salinan
+native-dialog-discard-unsaved = Buang Pekerjaan yang Belum Disimpan
+native-dialog-copy-fewer-steps = Memori tidak cukup untuk membuka gambar ini dengan semua langkah Urungkan dan Ulangi. Tutup aplikasi lain lalu coba lagi, atau buka salinan dengan langkah lebih sedikit. Salinan menampilkan gambar terbaru Anda.
+native-dialog-copy-locked = Memori tidak cukup agar semua lapisan teks dan bentuk dalam gambar ini tetap bisa diedit. Tutup aplikasi lain lalu coba lagi, atau buka salinan dengan sebagian lapisan yang tidak bisa diedit.
+native-dialog-copy-damaged-steps = Beberapa langkah Urungkan dan Ulangi gambar ini rusak. Salinan membuka gambar terbaru Anda tanpa langkah-langkah tersebut.
+native-dialog-copy-older = Versi terbaru gambar ini rusak. Salinan membuka versi yang disimpan tepat sebelumnya, jadi perubahan terakhir Anda mungkin hilang.
+native-dialog-copy-incomplete = Beberapa bagian gambar ini rusak. Salinan membuka gambar terbaru Anda dan membiarkan bagian tersebut kosong.
+native-dialog-copy-undo-steps = Langkah Urungkan: { $kept } dari { $total }
+native-dialog-copy-redo-steps = Langkah Ulangi: { $kept } dari { $total }
+native-dialog-copy-has-locked = Sebagian lapisan teks dan bentuk tidak bisa diedit dalam salinan.
+native-dialog-copy-original-kept = Aslinya tetap disimpan, dan Anda akan ditanya lagi lain kali.
 
 native-dialog-loading = Memuat…
 

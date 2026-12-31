@@ -1,4 +1,4 @@
-use layer_core::{PortableId,ProjectLimits,package::session_store::{CompactionActivity,CopyPriority,DrawingStore,StoreOpener},raster_storage::RetainedTiles};
+use layer_core::{PortableId,ProjectLimits,package::session_store::{CompactionActivity,CopyOffer,CopyPriority,DrawingStore,Refusal,StoreOpener},raster_storage::RetainedTiles};
 use layer_ui::{SessionCapture,SessionStamp};
 #[cfg(not(target_arch="wasm32"))]
 use futures_util::FutureExt;
@@ -13,7 +13,7 @@ pub type StoreExecutor=Arc<dyn Fn(StoreWork)+Send+Sync>;
 #[cfg(target_arch="wasm32")]
 pub type StoreExecutor=Arc<dyn Fn(StoreWork)>;
 
-pub enum StoreResult {PackageCopy {inventory:Arc<RetainedTiles>,copy:Option<layer_core::package::session_store::PackageCopy>,progress:bool},Checkpoint(PortableId),Imported(Result<PortableId,layer_core::package::session_store::ImportFailure>),Durable(usize),StorageReady(bool),Restored {session:Option<Box<layer_ui::SessionRestore>>,recovered_previous:bool,generation:Option<PortableId>,mark:Option<layer_core::package::session_store::HeadMark>},MarkedUnneeded,Superseded}
+pub enum StoreResult {PackageCopy {inventory:Arc<RetainedTiles>,copy:Option<layer_core::package::session_store::PackageCopy>,progress:bool},Checkpoint(PortableId),Imported(Result<PortableId,layer_core::package::session_store::ImportFailure>),Durable(usize),StorageReady(bool),Restored {session:Option<Box<layer_ui::SessionRestore>>,generation:Option<PortableId>,mark:Option<layer_core::package::session_store::HeadMark>},MarkedUnneeded,Superseded,Refused(Refusal)}
 #[derive(Default)]
 struct ReplyState {result:Option<Result<StoreResult,String>>,waker:Option<Waker>,completion:Option<StoreCompletion>}
 #[derive(Clone,Default)]
@@ -48,7 +48,8 @@ impl std::future::Future for StoreReply {
 pub struct KeepCapture {pub capture:Arc<SessionCapture>,pub file:layer_ui::DestinationFingerprint,pub at_ms:u64}
 struct PutAway {id:u64,key:String,keep:KeepCapture}
 pub enum CloseEnd<K=KeepCapture> {Keep(Box<K>),Unneeded,Release}
-enum Work {Package {inventory:Arc<RetainedTiles>,copy:Option<layer_core::package::session_store::PackageCopy>,priority:CopyPriority},Checkpoint {capture:Box<SessionCapture>,stamp:Box<SessionStamp>,forced:bool},Pressure(Vec<RetainedTiles>),Import {expected:Option<PortableId>,metadata:Arc<[u8]>,resources:BTreeMap<PortableId,layer_core::package::ImmutableBacking>},ImportTiles {tiles:RetainedTiles,_reservation:Option<layer_core::MemoryReservation>},Compact,SampleStorage,Restore {limits:ProjectLimits,strict:bool},Close(CloseEnd)}
+enum RestorePurpose {Continue,Reopen,Copy(CopyOffer)}
+enum Work {Package {inventory:Arc<RetainedTiles>,copy:Option<layer_core::package::session_store::PackageCopy>,priority:CopyPriority},Checkpoint {capture:Box<SessionCapture>,stamp:Box<SessionStamp>,forced:bool},Pressure(Vec<RetainedTiles>),Import {expected:Option<PortableId>,metadata:Arc<[u8]>,resources:BTreeMap<PortableId,layer_core::package::ImmutableBacking>},ImportTiles {tiles:RetainedTiles,_reservation:Option<layer_core::MemoryReservation>},Compact,SampleStorage,Restore {limits:ProjectLimits,purpose:RestorePurpose},Close(CloseEnd)}
 struct Request {work:Work,replies:Vec<StoreReply>}
 impl Request {
     fn finish(self,result:Result<StoreResult,String>) {
@@ -58,7 +59,7 @@ impl Request {
             let value=if index+1==count {result.take().unwrap()}else {match result.as_ref().unwrap() {
                 Ok(StoreResult::Imported(result))=>Ok(StoreResult::Imported(result.clone())),Ok(StoreResult::Checkpoint(id))=>Ok(StoreResult::Checkpoint(*id)),Ok(StoreResult::Durable(bytes))=>Ok(StoreResult::Durable(*bytes)),
                 Ok(StoreResult::StorageReady(ready))=>Ok(StoreResult::StorageReady(*ready)),Ok(StoreResult::MarkedUnneeded)=>Ok(StoreResult::MarkedUnneeded),Ok(StoreResult::Superseded)=>Ok(StoreResult::Superseded),Err(error)=>Err(error.clone()),
-                Ok(StoreResult::Restored {..}|StoreResult::PackageCopy {..})=>unreachable!(),
+                Ok(StoreResult::Restored {..}|StoreResult::Refused(_)|StoreResult::PackageCopy {..})=>unreachable!(),
             }};reply.finish(value);
         }
     }
@@ -399,7 +400,7 @@ impl SessionStores {
         self.request_binding(binding.key(),BindingTarget::Supplied {binding:binding.clone(),insert:false},Work::Pressure(vec![tiles]))
     }
     pub fn restore_bound(&self,binding:&DrawingStore,limits:ProjectLimits)->Result<StoreReply,String> {
-        self.request_binding(binding.key(),BindingTarget::Supplied {binding:binding.clone(),insert:false},Work::Restore {limits,strict:false})
+        self.request_binding(binding.key(),BindingTarget::Supplied {binding:binding.clone(),insert:false},Work::Restore {limits,purpose:RestorePurpose::Continue})
     }
     pub fn adopt_binding(&self,id:u64,binding:DrawingStore)->Result<(),String> {
         if binding.path().parent()!=Some(self.0.root.as_path()) {return Err("Drawing store belongs to another session root".into());}
@@ -409,8 +410,9 @@ impl SessionStores {
     }
     pub fn import(&self,id:u64,capture:SessionCapture,stamp:SessionStamp)->Result<StoreReply,String> {self.checkpoint(id,capture,stamp,true)}
     pub fn pressure(&self,id:u64,tiles:RetainedTiles)->Result<StoreReply,String> {self.request(id,Work::Pressure(vec![tiles]))}
-    pub fn restore(&self,id:u64,limits:ProjectLimits)->Result<StoreReply,String> {self.request(id,Work::Restore {limits,strict:false})}
-    pub fn restore_strict(&self,id:u64,limits:ProjectLimits)->Result<StoreReply,String> {self.request(id,Work::Restore {limits,strict:true})}
+    pub fn restore(&self,id:u64,limits:ProjectLimits)->Result<StoreReply,String> {self.request(id,Work::Restore {limits,purpose:RestorePurpose::Continue})}
+    pub fn reopen(&self,id:u64,limits:ProjectLimits)->Result<StoreReply,String> {self.request(id,Work::Restore {limits,purpose:RestorePurpose::Reopen})}
+    pub fn copy(&self,id:u64,limits:ProjectLimits,agreed:CopyOffer)->Result<StoreReply,String> {self.request(id,Work::Restore {limits,purpose:RestorePurpose::Copy(agreed)})}
     pub fn close_copy(&self,key:&str,end:CloseEnd)->Result<StoreReply,String> {self.request_copy(key,Work::Close(end))}
     fn request_copy(&self,key:&str,work:Work)->Result<StoreReply,String> {
         layer_core::package::session_store::check_store_key(key)?;
@@ -642,19 +644,22 @@ impl DrawingWork {
                     }).await,
                     Work::ImportTiles {tiles,..}=>binding.with_store(async |store|store.make_durable(tiles,&cancelled).await.map(StoreResult::Durable)).await,
                     Work::Compact=>binding.with_store(async |store|store.compact_step(&activity).await.map(|_|StoreResult::Durable(0))).await,
-                    Work::Restore {limits,strict}=>binding.with_store(async |store| {
+                    Work::Restore {limits,purpose}=>binding.with_store(async |store| {
                         let weak=Arc::downgrade(&stores.0);let key=key.clone();
-                        let restored=if *strict {store.load_strict(*limits,&cancelled).await?}else {store.load(*limits,&cancelled).await?};
-                        if let Some(restored)=&restored {
-                            if !*strict {store.withdraw_retirement().await?;}
+                        let (budget,check)=(layer_core::MemoryBudget::process(),layer_ui::SessionRestore::validate_core);
+                        let restored=match match purpose {RestorePurpose::Copy(agreed)=>store.copy(agreed,*limits,&cancelled,budget,check).await.map(Some),_=>store.load_checked(*limits,&cancelled,budget,check).await} {
+                            Ok(restored)=>restored,Err(refusal)=>return Ok(StoreResult::Refused(refusal)),
+                        };
+                        if let Some(restored)=restored.as_ref().filter(|_|!matches!(purpose,RestorePurpose::Copy(_))) {
+                            if matches!(purpose,RestorePurpose::Continue) {store.withdraw_retirement().await?;}
                             restored.editor.document().memory().bind_storage(binding.clone())?;
                         }
-                        let session=restored.map(layer_ui::SessionRestore::from_core).transpose()?.map(|restore|if *strict {Box::new(restore)} else {Box::new(restore.on_adopted(Box::new(move |stamp:SessionStamp| {
+                        let session=restored.map(layer_ui::SessionRestore::from_core).transpose()?.map(|restore|if !matches!(purpose,RestorePurpose::Continue) {Box::new(restore)} else {Box::new(restore.on_adopted(Box::new(move |stamp:SessionStamp| {
                             if let Some(inner)=weak.upgrade() && let Some(drawing)=inner.state.lock().unwrap().drawings.get_mut(&key) {
                                 drawing.observed=Some(stamp.clone());drawing.committed=Some(stamp);drawing.committed_at=Some((inner.clock)());drawing.due=None;
                             }
                         })))});
-                        Ok(StoreResult::Restored {session,recovered_previous:store.recovered_previous(),generation:store.generation(),mark:store.mark().cloned()})
+                        Ok(StoreResult::Restored {session,generation:store.generation(),mark:store.mark().cloned()})
                     }).await,
                 }
             };

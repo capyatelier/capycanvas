@@ -19,7 +19,7 @@ use ctk::{BoxShadow, TypeStyle};
 use ctk_scene::{Edges, GlassMode, TextAlign};
 use crate::components::progress::Progress;
 use std::hash::Hash;
-use layer_ui::{PhoneLayout, PhoneSheetKind, PhoneSheetPolicy, RestoreChoice};
+use layer_ui::{PhoneLayout, PhoneSheetKind, PhoneSheetPolicy, RestoreCause, RestoreChoice};
 use ctk_scene::{Radii, Rect, TransformId};
 use layer_ui::{ALERT_RESPONSE_GAP, AlertMetrics, Bounds, COMMAND_SEARCH_STYLE, CanvasBarContext, CanvasBarMenuId, CanvasBarView,
     CloseDecision, CommandSearchView, DialogEscape, DialogPresentation, Localizer, MessageId, NoticeActionId, NoticePlacement};
@@ -93,11 +93,7 @@ impl<A, I: Hash> OverlayPart<A, I> {
                 CloseDecision::Save => a11y::CLOSE_CONFIRM_SAVE_NODE_ID,
             }),
             Self::WorkspaceCloseRecoveryAction { discard } => Some(if *discard { a11y::WORKSPACE_CLOSE_DISCARD_NODE_ID } else { a11y::WORKSPACE_CLOSE_KEEP_OPEN_NODE_ID }),
-            Self::SessionRecoveryAction { choice, .. } => Some(match choice {
-                RestoreChoice::Later => a11y::SESSION_RECOVERY_LATER_NODE_ID,
-                RestoreChoice::Discard => a11y::SESSION_RECOVERY_DISCARD_NODE_ID,
-                RestoreChoice::Retry => a11y::SESSION_RECOVERY_RETRY_NODE_ID,
-            }),
+            Self::SessionRecoveryAction { choice, .. } => Some(a11y::session_recovery_node(*choice)),
             Self::CommandSearchResult(_) => Some(ctk::a11y::keyed_node(a11y::COMMAND_RESULT_BASE, self.part_key())),
             Self::CommandSearchClose => Some(a11y::COMMAND_SEARCH_CLOSE_NODE_ID),
             Self::CommandSearchInput => Some(a11y::COMMAND_SEARCH_NODE_ID),
@@ -431,7 +427,7 @@ pub fn mount_canvas_overlay<O: Copy + Eq + std::hash::Hash, A, I: Hash>(
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum RecoveryOffer {
-    Drawing { cause: Option<String> },
+    Drawing(RestoreCause),
     SetAside,
 }
 
@@ -457,8 +453,9 @@ impl AlertPrompt {
                 .map(|decision| OverlayPart::CloseConfirmAction { id: *id, decision }).into(),
             Self::WorkspaceCloseRecovery => [false, true]
                 .map(|discard| OverlayPart::WorkspaceCloseRecoveryAction { discard }).into(),
-            Self::SessionRecovery(prompt) => match prompt.offer {
-                RecoveryOffer::Drawing { .. } => vec![RestoreChoice::Later, RestoreChoice::Discard, RestoreChoice::Retry],
+            Self::SessionRecovery(prompt) => match &prompt.offer {
+                RecoveryOffer::Drawing(cause) if cause.copy().is_some() => vec![RestoreChoice::Later, RestoreChoice::Discard, RestoreChoice::Retry, RestoreChoice::Copy],
+                RecoveryOffer::Drawing(_) => vec![RestoreChoice::Later, RestoreChoice::Discard, RestoreChoice::Retry],
                 RecoveryOffer::SetAside => vec![RestoreChoice::Later, RestoreChoice::Discard],
             }.into_iter().map(|choice| OverlayPart::SessionRecoveryAction { serial: prompt.serial, choice }).collect(),
         }
@@ -468,7 +465,7 @@ impl AlertPrompt {
         match self {
             Self::CloseConfirm { .. } => 2,
             Self::WorkspaceCloseRecovery => 0,
-            Self::SessionRecovery(prompt) => match prompt.offer { RecoveryOffer::Drawing { .. } => 2, RecoveryOffer::SetAside => 0 },
+            Self::SessionRecovery(prompt) => match &prompt.offer { RecoveryOffer::Drawing(cause) => if cause.copy().is_some() { 3 } else { 2 }, RecoveryOffer::SetAside => 0 },
         }
     }
 
@@ -2148,22 +2145,52 @@ fn resolve_alert_prompt(prompt: &AlertPrompt, loc: &Localizer) -> (String, Strin
         }
         AlertPrompt::SessionRecovery(session) => {
             let copy = layer_ui::bootstrap_view(loc);
-            let mut labels = vec![
-                (copy.recovery.later.to_string(), CapyButton::Standard),
-                (copy.recovery.discard.to_string(), CapyButton::Destructive),
-            ];
+            let labels = prompt.responses::<(), ()>().iter().enumerate().filter_map(|(index, part)| {
+                let OverlayPart::SessionRecoveryAction { choice, .. } = part else { return None };
+                let label = match (choice, &session.offer) {
+                    (RestoreChoice::Later, _) => &copy.recovery.later,
+                    (RestoreChoice::Discard, RecoveryOffer::Drawing(_)) => &copy.recovery.discard_unsaved,
+                    (RestoreChoice::Discard, RecoveryOffer::SetAside) => &copy.recovery.discard,
+                    (RestoreChoice::Retry, _) => &copy.recovery.retry,
+                    (RestoreChoice::Copy, _) => &copy.recovery.open_copy,
+                };
+                let class = match choice {
+                    RestoreChoice::Discard => CapyButton::Destructive,
+                    RestoreChoice::Retry | RestoreChoice::Copy if index == prompt.default_response() => CapyButton::Accent,
+                    _ => CapyButton::Standard,
+                };
+                Some((label.to_string(), class))
+            }).collect();
             let detail = match &session.offer {
-                RecoveryOffer::Drawing { cause } => {
-                    labels.push((copy.recovery.retry.to_string(), CapyButton::Accent));
-                    cause.as_ref().map_or_else(
-                        || copy.recovery.explanation.to_string(),
-                        |cause| format!("{}\n\n{cause}", copy.recovery.explanation),
-                    )
-                }
+                RecoveryOffer::Drawing(cause) => cause.explanation(loc),
                 RecoveryOffer::SetAside => copy.recovery.list_unreadable.to_string(),
             };
             (copy.recovery.title.to_string(), detail, a11y::SESSION_RECOVERY_DIALOG_NODE_ID, labels)
         }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct AlertColumns { responses: f32, heights: [f32; 2] }
+
+impl AlertColumns {
+    fn fitting<O: Copy + Eq + Hash>(
+        out: &PaintCtx<'_, LocalHit, O>, theme: &CapyTheme, style: &DialogStyle, content: &AlertContent<'_, CapyButton, O>, [narrow, wide]: [f32; 2], room: f32,
+    ) -> Option<Self> {
+        let [message, _, footer] = content.heights(out, style, narrow, false);
+        if !content.stacked || message + footer <= room + 0.5 { return None; }
+        let responses = content.widths(out, theme, style).responses.into_iter().fold(0.0, f32::max);
+        let [message_beside, _, _] = content.heights(out, style, (wide - responses - content.spacing.inset).max(1.0), false);
+        let columns = Self { responses, heights: [message_beside, footer - content.spacing.before_responses] };
+        (columns.height() < message + footer).then_some(columns)
+    }
+    fn height(self) -> f32 { self.heights[0].max(self.heights[1]) }
+    fn slots(self, area: Rect, spacing: &AlertSpacing) -> [Rect; 2] {
+        let [message, responses] = self.heights.map(|height| area.y + (area.height - height) * 0.5);
+        [
+            Rect::new(area.x, message, area.width - self.responses - spacing.inset, self.heights[0]),
+            Rect::new(area.max_x() - self.responses, responses - spacing.before_responses, self.responses, self.heights[1] + spacing.before_responses),
+        ]
     }
 }
 
@@ -2193,7 +2220,16 @@ fn paint_alert<O: Copy + Eq + std::hash::Hash, A, I: Hash, K>(
     content.stacked = alert.stacked;
     let frame = presented_frame(view.presentation, viewport, alert.width, spacing.inset, 0.0,
         |width| content.heights(out, &style, width, false));
-    let layout = frame.layout(content.heights(out, &style, frame.content_width(), false));
+    let wide = (metrics.natural + metrics.minimum - spacing.inset).min(view.presentation.visible().width - PhoneLayout::SHEET_EDGE_GAP * 2.0);
+    let layout = match AlertColumns::fitting(out, theme, &style, &content, [frame.content_width(), wide - padding], frame.area.height - padding) {
+        None => frame.layout(content.heights(out, &style, frame.content_width(), false)),
+        Some(columns) => {
+            let heights = [columns.height(), 0.0, 0.0];
+            let layout = presented_frame(view.presentation, viewport, wide, spacing.inset, 0.0, |_| heights).layout(heights);
+            let [header, footer] = columns.slots(layout.header, &spacing);
+            ctk::DialogLayout { header, footer, ..layout }
+        }
+    };
     DialogSurface {
         class: CapyDialog::Alert, viewport, layout, role: Role::AlertDialog, author: "", label: &heading, description: &body,
         parent: a11y::ROOT_NODE_ID, dialog, initial_focus: responses[prompt.default_response()].node, modal: true,
@@ -2673,7 +2709,7 @@ fn paint_gripless_alert_sheet<O: Copy + Eq + Hash, A, I: Hash>(
     spec: &SheetAlertFrameSpec<'_>,
     paint_body: impl FnOnce(&mut PaintCtx<'_, LocalHit, O>, &mut ctk::PartTable<OverlayPart<A, I>>, Rect),
 ) {
-    let (style, spacing, content) = prepare_sheet_alert(
+    let (style, spacing, mut content) = prepare_sheet_alert(
         out,
         owner,
         phone.viewport,
@@ -2687,10 +2723,14 @@ fn paint_gripless_alert_sheet<O: Copy + Eq + Hash, A, I: Hash>(
         spec.prefer_wide,
     );
     let policy = phone.sheet_policy(PhoneSheetKind::Alert, None, false);
-    let inner_w = alert_inner_width(phone.viewport, &policy, spacing.inset);
+    let [inner_w, wide] = [false, true].map(|fill| alert_inner_width(phone.viewport, &policy, fill, spacing.inset));
+    content.stacked |= layer_ui::alert_responses_stacked(&content.widths(out, theme, &style).responses, ALERT_RESPONSE_GAP, inner_w);
     let [msg_h, _, foot_h] = content.heights(out, &style, inner_w, spec.has_body);
-    let content_h = msg_h + spec.body_height + foot_h + spacing.inset * 2.0;
-    let sample = EdgeSheetSample::for_alert(phone.viewport, &policy, content_h, theme);
+    let edges = spacing.inset * 2.0 + policy.layout.content_padding[1] + policy.layout.content_padding[3];
+    let room = phone.viewport[1] - PhoneLayout::SHEET_EDGE_GAP * 2.0 - edges;
+    let columns = (!spec.has_body).then(|| AlertColumns::fitting(out, theme, &style, &content, [inner_w, wide], room)).flatten();
+    let content_h = columns.map_or(msg_h + spec.body_height + foot_h, AlertColumns::height) + spacing.inset * 2.0;
+    let sample = EdgeSheetSample::for_alert(phone.viewport, &policy, columns.is_some(), content_h, theme);
     let full = Rect::from_size(phone.viewport);
     out.declare(full).fill(theme.palette.scrim).finish();
     out.hit_unconditional(full, reg_overlay(parts, mount, OverlayPart::DialogScrim));
@@ -2700,6 +2740,13 @@ fn paint_gripless_alert_sheet<O: Copy + Eq + Hash, A, I: Hash>(
         out.with_modal_focus(
             ctk::ModalFocus { scope: ctk::FocusScopeId::modal(spec.dialog), initial: spec.initial },
             |out| {
+                if let Some(columns) = columns {
+                    let area = local.fixed_content_rect().inset(Edges::all(spacing.inset));
+                    for (slot, rect) in [DialogSlot::Header, DialogSlot::Footer].into_iter().zip(columns.slots(area, &spacing)) {
+                        content.paint(out, theme, &style, slot, rect);
+                    }
+                    return;
+                }
                 paint_alert_slot_rects(
                     out,
                     parts,
@@ -2857,7 +2904,7 @@ pub fn paint_page_alert_sheet<O: Copy + Eq + Hash, A, I: Copy + Eq + Hash, K: Cl
         .map_or(dialog, |r| r.node);
     let spacing = alert_spacing(theme, phone.viewport);
     let policy = phone.sheet_policy(PhoneSheetKind::Alert, None, false);
-    let inner_w = alert_inner_width(phone.viewport, &policy, spacing.inset);
+    let inner_w = alert_inner_width(phone.viewport, &policy, false, spacing.inset);
     let has_child = !page.form.blocks.is_empty();
     let form_h = if has_child { page.form.height(out, theme, inner_w, page.style) } else { 0.0 };
     paint_gripless_alert_sheet(

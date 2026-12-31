@@ -808,7 +808,7 @@ fn pressure_skips_file_package_ranges_and_releases_ram_package_backings() {
         let before=retained.resident_bytes();source.requests.lock().unwrap().clear();
         let mut store=crate::raster_storage::tests::Store::new(&crate::raster_storage::RetainedTiles::default());
         pollster::block_on(store.store.make_durable(&retained,&cancel)).unwrap();
-        let written=std::fs::read_dir(store.path.join("packs")).unwrap().map(|entry|entry.unwrap().metadata().unwrap().len()).sum::<u64>();
+        let written=std::fs::read_dir(store.path.join("packs")).into_iter().flatten().map(|entry|entry.unwrap().metadata().unwrap().len()).sum::<u64>();
         if resident {
             let deadline=std::time::Instant::now()+std::time::Duration::from_secs(10);
             while Arc::strong_count(&source)>1 {assert!(std::time::Instant::now()<deadline,"the package stays in memory after its tiles are on disk");std::thread::sleep(std::time::Duration::from_millis(1));}

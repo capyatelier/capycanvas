@@ -1409,7 +1409,6 @@ fn session_recovery_keeps_newest_edit_on_preserved_vector_layers() {
 
         let mut reopen_store = pollster::block_on(super::session_store::SessionStore::open(&store_path)).unwrap();
         let mut loaded = pollster::block_on(reopen_store.load(Default::default(), &cancel)).unwrap().unwrap();
-        assert!(!reopen_store.recovered_previous(), "{name} fell back to previous generation");
         assert_eq!(loaded.editor.document().composition().size, [224, 160]);
         assert!(loaded.editor.undo().unwrap());
         assert_eq!(loaded.editor.document().composition().size, [256, 192]);

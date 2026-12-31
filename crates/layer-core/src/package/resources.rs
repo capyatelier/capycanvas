@@ -628,6 +628,7 @@ pub struct ResourceReader<'a> {
     pub(crate) text_cache: super::text_frame::TextParseCache,
     package:super::PackageLease,
     prepared:BTreeMap<PortableId,Arc<[u8]>>,prepared_bytes:u64,
+    blanks:Vec<(Vec<u8>,Arc<TileBlob>)>,
 }
 type VectorChunkCache = BTreeMap<(PortableId, Vec<bool>), (Vec<bool>, u64, bool, Resource<VectorChunk>)>;
 type DecodedVectorAnchor = (super::vector_records::DecodedAnchor, Option<Resource<[u8]>>);
@@ -643,6 +644,7 @@ pub(crate) struct ResourceCache {
     vectors: VectorChunkCache,
     opaque: BTreeMap<PortableId, Arc<OpaqueResource>>,
     text_cache: super::text_frame::TextParseCache,
+    blanks: Vec<(Vec<u8>, Arc<TileBlob>)>,
 }
 impl<'a> ResourceReader<'a> {
     pub fn new(manifest: &'a Manifest, backing: &'a ImmutableBacking, cancelled: &'a AtomicBool, limits: crate::ProjectLimits) -> Self {
@@ -650,7 +652,7 @@ impl<'a> ResourceReader<'a> {
     }
     pub(crate) fn with_budget(manifest: &'a Manifest, backing: &'a ImmutableBacking, cancelled: &'a AtomicBool, limits: crate::ProjectLimits, budget: crate::MemoryBudget) -> Self {
         Self {admission:budget.admit_import(0),package:super::PackageLease::new(backing.clone()),prepared:Default::default(),prepared_bytes:0,manifest,backing,cancelled,limits,private:false,waits:false,
-            store:None,trusted_programs:Default::default(),bytes:BTreeMap::new(),texts:BTreeMap::new(),tiles:BTreeMap::new(),luts:BTreeMap::new(),decoded:0,verified:false,aliases:BTreeMap::new(),rasters:BTreeMap::new(),selections:BTreeMap::new(),selection_pages:HashSet::new(),images:BTreeMap::new(),programs:BTreeMap::new(),vectors:BTreeMap::new(),opaque:BTreeMap::new(),text_cache:Default::default()}
+            store:None,trusted_programs:Default::default(),bytes:BTreeMap::new(),texts:BTreeMap::new(),tiles:BTreeMap::new(),luts:BTreeMap::new(),decoded:0,verified:false,aliases:BTreeMap::new(),rasters:BTreeMap::new(),selections:BTreeMap::new(),selection_pages:HashSet::new(),images:BTreeMap::new(),programs:BTreeMap::new(),vectors:BTreeMap::new(),opaque:BTreeMap::new(),text_cache:Default::default(),blanks:Vec::new()}
     }
     pub(crate) async fn prepare_metadata(&mut self)->DecodeResult<()> {
         let gray=super::legacy_color_mode::has_gray_tiles(self.manifest.objects.values());
@@ -686,11 +688,11 @@ impl<'a> ResourceReader<'a> {
     pub(crate) fn install_cache(&mut self, cache: ResourceCache) {
         self.admission=cache.admission.or_else(||self.admission.take());
         self.bytes=cache.bytes;self.texts=cache.texts;self.tiles=cache.tiles;self.luts=cache.luts;self.decoded=cache.decoded;
-        self.aliases=cache.aliases;self.rasters=cache.rasters;self.selections=cache.selections;self.selection_pages=cache.selection_pages;self.images=cache.images;self.programs=cache.programs;self.vectors=cache.vectors;self.opaque=cache.opaque;self.text_cache=cache.text_cache;
+        self.aliases=cache.aliases;self.rasters=cache.rasters;self.selections=cache.selections;self.selection_pages=cache.selection_pages;self.images=cache.images;self.programs=cache.programs;self.vectors=cache.vectors;self.opaque=cache.opaque;self.text_cache=cache.text_cache;self.blanks=cache.blanks;
     }
     pub(crate) fn into_cache(self)->ResourceCache {
         ResourceCache {admission:self.admission,bytes:self.bytes,texts:self.texts,tiles:self.tiles,luts:self.luts,decoded:self.decoded,
-            aliases:self.aliases,rasters:self.rasters,selections:self.selections,selection_pages:self.selection_pages,images:self.images,programs:self.programs,vectors:self.vectors,opaque:self.opaque,text_cache:self.text_cache}
+            aliases:self.aliases,rasters:self.rasters,selections:self.selections,selection_pages:self.selection_pages,images:self.images,programs:self.programs,vectors:self.vectors,opaque:self.opaque,text_cache:self.text_cache,blanks:self.blanks}
     }
     pub(crate) fn require_verified(&mut self) { self.verified = true; }
     fn alias(&self, id:PortableId) -> DecodeResult<Option<PortableId>> {
@@ -1022,6 +1024,19 @@ impl<'a> ResourceReader<'a> {
         let bytes=self.bytes(values::required(fields,"resource")?,"capy.icc/1",crate::color::source::MAX_PROFILE_BYTES)?;
         if bytes.is_empty() {return Err("Empty ICC profile".into());}
         Ok(ColorProfile::Icc(bytes))
+    }
+    pub(super) fn readable(&self, reference: &Value) -> DecodeResult<bool> {
+        let id = reference_id(reference)?;
+        Ok(self.store.is_none_or(|store| !store.unreadable.contains(&id)))
+    }
+    pub(super) fn blank_tile(&mut self, descriptor: PixelDescriptor, pixel: &[u8]) -> DecodeResult<Arc<TileBlob>> {
+        if let Some((_, tile)) = self.blanks.iter().find(|(fill, tile)| fill == pixel && tile.descriptor == descriptor) { return Ok(tile.clone()); }
+        let length = descriptor.byte_len([TILE_SIZE; 2]).ok_or("Invalid tile descriptor")?;
+        let tile = Arc::new(TileBlob::encode(descriptor, &pixel.repeat(length / pixel.len()))?);
+        self.charge(tile.compressed_len() as u64)?;
+        self.decoded += tile.compressed_len() as u64;
+        self.blanks.push((pixel.into(), tile.clone()));
+        Ok(tile)
     }
     pub fn tile(&mut self, reference: &Value) -> DecodeResult<Arc<TileBlob>> {
         let (id,record)=self.record(reference,"capy.raster-tile/1")?;

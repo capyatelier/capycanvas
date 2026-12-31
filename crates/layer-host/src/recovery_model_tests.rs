@@ -1,6 +1,6 @@
-use super::{ClaimedWindow, CopyOps, ListCheck, Pending, RecoveryWindow, ReopenQuery, RestoredCopy, SweepTarget, WindowHost};
+use super::{ClaimedWindow, CopyOps, ListCheck, Pending, RecoveryWindow, ReopenQuery, SweepTarget, WindowHost};
 use crate::session_stores::CloseEnd;
-use layer_core::package::session_store::{HeadMark, SessionStore, StoreHint, SweepClaim, holds_checkpoint_io, store_hint_io};
+use layer_core::package::session_store::{CopyOffer, HeadMark, Refusal, SessionStore, StoreHint, SweepClaim, holds_checkpoint_io, store_hint_io};
 use layer_core::package::storage_budget::{StorageBudget, StorageFacts};
 use layer_core::package::store_io::{DirectoryEntry, FileAccess, FileFuture, FileTransport, Removal, StoreFile};
 use layer_core::tile_io::{RangeReader, ReadCache, ReadCompletion};
@@ -673,7 +673,7 @@ impl ModelEnv {
         }
     }
 
-    fn restore_copy(&mut self, w: usize, binding: u64, d: usize) -> Result<Option<(ModelRestored, bool)>, String> {
+    fn restore_copy(&mut self, w: usize, binding: u64, d: usize) -> Result<Option<ModelRestored>, String> {
         if self.closing[w][d] {
             return Err("This drawing is closing".into());
         }
@@ -729,7 +729,7 @@ impl ModelEnv {
                 |env| env.disk.copies[d].durable_retiring = false,
             )?;
         }
-        Ok(Some((ModelRestored { rev: slot.rev, stacks: slot.stacks, place: slot.place, file_id: None }, false)))
+        Ok(Some(ModelRestored { rev: slot.rev, stacks: slot.stacks, place: slot.place, file_id: None }))
     }
 
     fn reopen_copy(&mut self, w: usize, binding: u64, d: usize, expected_gen: PortableId, file: &DestinationFingerprint) -> Result<Option<ModelRestored>, String> {
@@ -1161,13 +1161,17 @@ impl CopyOps for ModelHost {
         })
     }
 
-    fn restore_copy<'a>(&'a self, binding: u64, key: &'a str) -> Pending<'a, Result<RestoredCopy<Self::Restored>, String>> {
+    fn restore_copy<'a>(&'a self, binding: u64, key: &'a str) -> Pending<'a, Result<Option<Self::Restored>, Refusal>> {
         let env = self.env.clone();
         let (w, d) = (self.w, draw_idx(key));
         Box::pin(async move {
             PausePoint::new(env.clone(), w).await;
-            env.lock().unwrap().restore_copy(w, binding, d)
+            env.lock().unwrap().restore_copy(w, binding, d).map_err(Refusal::from)
         })
+    }
+
+    fn duplicate_copy<'a>(&'a self, _: u64, _: &'a str, _: CopyOffer) -> Pending<'a, Result<Self::Restored, Refusal>> {
+        unreachable!("the model never refuses a whole drawing")
     }
 
     fn reopen_copy<'a>(&'a self, binding: u64, key: &'a str, expected_gen: PortableId, file: &'a DestinationFingerprint) -> Pending<'a, Result<Option<Self::Restored>, String>> {
@@ -3663,7 +3667,7 @@ fn stand_in_matches_real_session_store_across_writes_marks_takeover_and_destroy(
     assert!(matches!(pollster::block_on(store_hint_io(&real_disk)).unwrap(), StoreHint::Saved { at_ms: 99, bytes, sha256, .. } if bytes == saved_fp.bytes && sha256 == saved_fp.sha256));
     assert!(matches!(model.disk.copies[0].store_hint(), StoreHint::Saved { at_ms: 99, bytes, sha256, .. } if bytes == saved_fp.bytes && sha256 == saved_fp.sha256));
     let mut strict_store = open_real(&real_disk).unwrap();
-    let strict_loaded = pollster::block_on(strict_store.load_strict(ProjectLimits::default(), &cancel)).unwrap().unwrap();
+    let strict_loaded = pollster::block_on(strict_store.load(ProjectLimits::default(), &cancel)).unwrap().unwrap();
     assert_eq!((strict_loaded.metadata.value["rev"].as_u64().unwrap() as u8, count_undo_steps(strict_loaded.editor)), (2, 2));
     assert_eq!(strict_store.mark(), Some(&saved_mark));
     drop(strict_store);
@@ -3771,7 +3775,7 @@ fn stand_in_matches_real_session_store_across_writes_marks_takeover_and_destroy(
     let mut model_takeover = ModelEnv::new(model_unflushed.disk.clone(), Oracle::default(), true);
     model_takeover.guards[0] = Some(0);
     model_takeover.cut = Some(WriteCut { at: 1, kind: CutKind::Unconfirmed });
-    let loaded_model = model_takeover.restore_copy(0, 1, 0).unwrap().unwrap().0;
+    let loaded_model = model_takeover.restore_copy(0, 1, 0).unwrap().unwrap();
     assert_eq!((loaded_model.rev, loaded_model.stacks.undo_len), (4, 4));
     takeover_real.restart(false);
     let mut md_lost = model_takeover.disk.copies[0].clone();

@@ -210,7 +210,7 @@ fn failed_restore_copy_retires_through_its_writer_after_membership_is_removed() 
         let (saved,stamp,_,_)=capture();let bad=fixture.stores.bind(2,Some("failed")).unwrap();
         let reply=fixture.stores.checkpoint(2,saved,stamp,true).unwrap();fixture.run();assert!(reply.try_take().unwrap().is_ok());
         for generation in std::fs::read_dir(bad.path().join("generations")).unwrap() {std::fs::write(generation.unwrap().path(),b"broken checkpoint").unwrap();}
-        let restore=fixture.stores.restore(2,ProjectLimits::default()).unwrap();fixture.run();assert!(restore.try_take().unwrap().is_err());
+        let restore=fixture.stores.restore(2,ProjectLimits::default()).unwrap();fixture.run();assert!(matches!(restore.try_take(),Some(Ok(StoreResult::Refused(_)))));
         if registered {
             assert!(pollster::block_on(layer_core::package::session_store::SessionStore::try_open(bad.path())).unwrap().is_none());
         }else {let mut state=fixture.stores.0.state.lock().unwrap();state.aliases.remove(&2);state.drawings.remove(bad.key());}
@@ -224,7 +224,7 @@ fn failed_restore_copy_retires_through_its_writer_after_membership_is_removed() 
         assert_eq!(sweep_path_outcome(&path).unwrap(),crate::recovery::SweepOutcome::Deleted);
         assert!(!heads(&path).iter().any(Option::is_some));
         assert_eq!(heads(good.path()),good_head);
-        let restored=fixture.stores.restore(1,ProjectLimits::default()).unwrap();fixture.run();assert!(restored.try_take().unwrap().is_ok());
+        let restored=fixture.stores.restore(1,ProjectLimits::default()).unwrap();fixture.run();assert!(matches!(restored.try_take(),Some(Ok(StoreResult::Restored {session:Some(_),..}))));
     }
 }
 
@@ -468,7 +468,7 @@ fn restored_stamp_is_committed_at_ui_adoption() {
         let head = heads(binding.path());
         assert!(!fixture.stores.is_current(1, &stamp));
         let reply = fixture.stores.restore_bound(&binding, ProjectLimits::default()).unwrap(); fixture.run();
-        let Some(Ok(StoreResult::Restored {session: Some(restore), recovered_previous: false, ..})) = reply.try_take()
+        let Some(Ok(StoreResult::Restored {session: Some(restore), ..})) = reply.try_take()
             else {panic!("stored session must restore")};
         assert!(!fixture.stores.is_current(1, &stamp));
         let mut session = layer_ui::UiSession::from_project(crate::Renderer::default(), restore.document().clone(),
@@ -1360,7 +1360,7 @@ fn compaction_yields_its_queue_position_to_restore_pressure_and_checkpoint() {
     assert!(pending.push(request(Work::Compact)).is_empty());
     assert!(pending.push(request(Work::Checkpoint {capture:Box::new(capture),stamp:Box::new(stamp),forced:false})).is_empty());
     assert!(pending.push(request(Work::Pressure(Vec::new()))).is_empty());
-    assert!(pending.push(request(Work::Restore {limits:ProjectLimits::default(),strict:false})).is_empty());
+    assert!(pending.push(request(Work::Restore {limits:ProjectLimits::default(),purpose:RestorePurpose::Continue})).is_empty());
     assert!(matches!(pending.take().unwrap().work,Work::Restore {..}));
     assert!(matches!(pending.take().unwrap().work,Work::Pressure(_)));
     assert!(matches!(pending.take().unwrap().work,Work::Checkpoint {..}));
@@ -1768,7 +1768,7 @@ fn dropped_drawing_work_mid_await_settles_freeze_and_answers_error() {
 }
 
 #[test]
-fn close_keep_and_restore_strict_skips_on_adopted() {
+fn close_keep_and_reopen_skips_on_adopted() {
     let fixture = Fixture::new();
     let (saved, stamp, _, _) = capture();
     let key = fixture.stores.bind(1, None).unwrap().key().to_owned();
@@ -1783,18 +1783,18 @@ fn close_keep_and_restore_strict_skips_on_adopted() {
     fixture.stores.release_key(&key);
 
     let b2 = fixture.stores.adopt(2, &key).unwrap();
-    let restored = fixture.stores.restore_strict(2, ProjectLimits::default()).unwrap();
+    let restored = fixture.stores.reopen(2, ProjectLimits::default()).unwrap();
     fixture.run();
     let restore = match restored.try_take() {
-        Some(Ok(StoreResult::Restored { session: Some(restore), recovered_previous: false, generation: Some(_), mark })) => {
+        Some(Ok(StoreResult::Restored { session: Some(restore), generation: Some(_), mark })) => {
             assert_eq!(
                 mark,
                 Some(layer_core::package::session_store::HeadMark::Saved { at_ms: 555, bytes: fp.bytes, sha256: fp.sha256 })
             );
             restore
         }
-        Some(Err(err)) => panic!("expected strict restore, got Err: {err}"),
-        _ => panic!("expected strict restore"),
+        Some(Err(err)) => panic!("expected a whole drawing, got Err: {err}"),
+        _ => panic!("expected a whole drawing"),
     };
     let mut ui = layer_ui::UiSession::from_project(crate::Renderer::default(), restore.document().clone(), None, [256; 2], layer_ui::Platform::Gtk).unwrap();
     let observed = restore.state.destination.clone();
@@ -1887,7 +1887,7 @@ fn old_asset_binding_and_old_checkpoint_are_refused_after_key_reopens_without_ch
     fixture.stores.release_key(&key);
 
     let new_binding = fixture.stores.adopt(2, &key).unwrap();
-    let restore = fixture.stores.restore_strict(2, ProjectLimits::default()).unwrap();
+    let restore = fixture.stores.reopen(2, ProjectLimits::default()).unwrap();
     fixture.run();
     assert!(matches!(restore.try_take(), Some(Ok(StoreResult::Restored { session: Some(_), .. }))));
 

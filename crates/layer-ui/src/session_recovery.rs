@@ -1,5 +1,5 @@
 use super::*;
-use layer_core::{authored::ArtworkCapture, package::{ImmutableBacking, session::{EditorCapture, OpenSession, SessionMetadata}}, PortableId, ProjectLimits};
+use layer_core::{authored::ArtworkCapture, package::{ImmutableBacking, session::{EditorCapture, OpenSession, SessionMetadata}, session_store::{CopyOffer, Refusal}}, PortableId, ProjectLimits};
 #[path="session_away.rs"]
 pub mod away;
 #[path="session_import.rs"]
@@ -10,6 +10,7 @@ pub const CHECKPOINT_INTERVAL_MS: u64 = 2_000;
 pub const MAX_SESSION_DRAWINGS: usize = 1024;
 pub const MAX_SESSION_DRAWING_ID: u64 = (1u64<<53)-1;
 pub const MAX_MANIFEST_BYTES: usize = 1024 * 1024;
+const MAX_UNSAVED_NAME_BYTES: usize = 1024;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WindowClose {
@@ -149,7 +150,7 @@ impl SessionDocumentState {
     fn validate(&self)->Result<(),String> {
         if let Some(location)=&self.location {location.validate().map_err(|_|"Invalid session save destination")?;}
         if let Some(gallery)=&self.gallery {gallery.validate()?;}
-        if self.unsaved_name.as_ref().is_some_and(|name|name.len()>1024 || name.chars().any(char::is_control)) {return Err("Invalid session drawing name".into());}
+        if self.unsaved_name.as_ref().is_some_and(|name|name.len()>MAX_UNSAVED_NAME_BYTES || name.chars().any(char::is_control)) {return Err("Invalid session drawing name".into());}
         if let Some(destination)=&self.destination {destination.validate()?;}
         if let Some(last)=&self.last_export {
             last.location.validate().map_err(|_|"Invalid session export destination")?;
@@ -261,6 +262,17 @@ impl SessionRestore {
         (self.state.unpublished,self.state.recovered,self.state.pending_import,self.state.pending_import_mark_seen)=(false,false,false,false);
         (self.state.location,self.state.gallery,self.state.unsaved_name,self.state.pending_import_source)=(location,Some(origin),unsaved_name,None);
         Ok(())
+    }
+    pub fn into_copy(mut self,localization:&crate::Localizer)->Self {
+        let state=&mut self.state;
+        let mut original=crate::DocumentFileState::localized(localization);
+        (original.location,original.origin,original.unsaved_name)=(state.location.take(),state.gallery.take().unwrap_or_default(),state.unsaved_name.take());
+        let named=|stem:&str| {let mut args=crate::FluentArgs::new();args.set("name",stem);localization.format(crate::MessageId::DOCUMENTS_COPY_NAME,&args)};
+        let stem=crate::gallery::naming::truncate_utf8(crate::gallery::capy_file_stem(original.title()),MAX_UNSAVED_NAME_BYTES-named("").len());
+        state.unsaved_name=Some(named(stem));
+        (state.destination,state.last_export,state.saved_rasters,state.pending_import_source)=(None,None,None,None);
+        (state.unpublished,state.recovered,state.pending_import,state.pending_import_mark_seen)=(true,false,false,false);
+        self.last_export=None;self
     }
 }
 
@@ -544,10 +556,32 @@ impl SessionManifest {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum RestoreChoice {Retry,Discard,Later}
+pub enum RestoreChoice {Retry,Copy,Discard,Later}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub enum RestoreCause {Failed(String),Interrupted {previous:Option<String>}}
+pub enum RestoreCause {Failed(Refusal),Interrupted {previous:Option<String>}}
+impl RestoreCause {
+    pub fn copy(&self)->Option<&CopyOffer> {match self {Self::Failed(refusal)=>refusal.copy.as_ref(),Self::Interrupted {..}=>None}}
+    pub fn explanation(&self,l:&crate::Localizer)->String {
+        use crate::MessageId as M;
+        let Some(offer)=self.copy() else {
+            let explanation=l.text(M::NATIVE_DIALOG_EXPLANATION);
+            let cause=match self {Self::Failed(refusal)=>Some(&refusal.cause),Self::Interrupted {previous}=>previous.as_ref()};
+            return cause.map_or_else(||explanation.to_string(),|cause|format!("{explanation}\n\n{cause}"));
+        };
+        let steps=[(M::NATIVE_DIALOG_COPY_UNDO_STEPS,offer.undo),(M::NATIVE_DIALOG_COPY_REDO_STEPS,offer.redo)].into_iter()
+            .filter(|(_,steps)|steps.kept<steps.total).map(|(id,steps)| {
+                let mut args=crate::FluentArgs::new();args.set("kept",steps.kept);args.set("total",steps.total);l.format(id,&args)
+            }).collect::<Vec<_>>().join("\n");
+        let reason=if offer.older {M::NATIVE_DIALOG_COPY_OLDER}
+            else if offer.blank>0 {M::NATIVE_DIALOG_COPY_INCOMPLETE}
+            else if offer.damaged {M::NATIVE_DIALOG_COPY_DAMAGED_STEPS}
+            else if !steps.is_empty() {M::NATIVE_DIALOG_COPY_FEWER_STEPS}
+            else {M::NATIVE_DIALOG_COPY_LOCKED};
+        let locked=(offer.locked && reason!=M::NATIVE_DIALOG_COPY_LOCKED).then(||l.text(M::NATIVE_DIALOG_COPY_HAS_LOCKED).to_string());
+        [Some(l.text(reason).to_string()),(!steps.is_empty()).then_some(steps),locked,Some(l.text(M::NATIVE_DIALOG_COPY_ORIGINAL_KEPT).to_string())].into_iter().flatten().collect::<Vec<_>>().join("\n\n")
+    }
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum RecoveryStep {Attempt(SessionDrawing),Choose(Vec<(SessionDrawing,RestoreCause)>),Done}
@@ -569,7 +603,7 @@ pub struct SessionRecovery {
     placeholder:Option<u64>,
     previous:BTreeMap<String,String>,
     attempted:BTreeSet<String>,
-    failed:BTreeMap<String,String>,
+    failed:BTreeMap<String,Refusal>,
     later:BTreeSet<String>,
     taken:BTreeSet<u64>,
 }
@@ -629,13 +663,14 @@ impl SessionRecovery {
         self.manifest=next;self.failed.remove(key);self.attempted.insert(key.to_owned());
         Ok((RestoreTicket {owner:self.claim,key:key.to_owned(),generation:self.manifest.generation},self.manifest.clone()))
     }
-    pub fn fail(&mut self,key:&str,cause:String)->Result<(),String> {
+    pub fn refusal(&self,key:&str)->Option<&Refusal> {self.failed.get(key)}
+    pub fn fail(&mut self,key:&str,cause:Refusal)->Result<(),String> {
         self.member(key)?;self.attempted.insert(key.to_owned());self.failed.insert(key.to_owned(),cause);Ok(())
     }
     pub fn arm(&mut self,ticket:&RestoreTicket)->Result<SessionDrawing,String> {
         self.open(ticket)?;self.member(&ticket.key).cloned()
     }
-    pub fn end(&mut self,ticket:&RestoreTicket,result:Result<u64,String>)->Result<SessionManifest,String> {
+    pub fn end(&mut self,ticket:&RestoreTicket,result:Result<u64,Refusal>)->Result<SessionManifest,String> {
         let attempt=self.open(ticket)?;
         let mut manifest=self.manifest.finish_restore(attempt)?;
         match result {
@@ -657,7 +692,7 @@ impl SessionRecovery {
                 for set in [&mut self.attempted,&mut self.later] {set.remove(key);}
                 self.failed.remove(key);Ok(None)
             },
-            RestoreChoice::Later=>{self.later.insert(key.to_owned());Ok(None)},
+            RestoreChoice::Later|RestoreChoice::Copy=>{self.later.insert(key.to_owned());Ok(None)},
             RestoreChoice::Discard=>self.close(key).map(Some),
         }
     }
@@ -707,7 +742,7 @@ impl From<SessionReadError> for String {fn from(error:SessionReadError)->Self {e
 pub(crate) mod tests {
     use super::*;
     use crate::session::test_support::{session,layer,invoke,Recorder};
-    use layer_core::package::{session_store::MetadataStore,store_io::NativeTransport};
+    use layer_core::package::{session_store::{MetadataStore,Steps},store_io::NativeTransport};
     use std::sync::Arc;
     mod compat {include!("saved_compat.rs");}
     fn manifest()->SessionManifest {
@@ -785,6 +820,40 @@ pub(crate) mod tests {
         }
         source.files.destination=None;let no_expected=restore_observed(&checkpoint(&source),Some(expected));assert!(no_expected.state.document_file.modified);
         let mut blank=session(Platform::Gtk);blank.frame(0,0).unwrap();assert!(!restore_observed(&checkpoint(&blank),None).state.document_file.modified);
+    }
+    #[test]
+    fn a_copy_leaves_the_saved_drawing_alone_and_counts_as_unsaved_until_its_own_first_save() {
+        let mut source=session(Platform::Gtk);source.frame(0,0).unwrap();save(&mut source,true);
+        let saved=source.files.saved_checkpoint;
+        layer(&mut source,LayerAction::New{group:false,clipped:false});source.frame(1,1).unwrap();
+        let localization=source.localization().clone();
+        let restore=checkpoint(&source).load().into_copy(&localization);
+        let mut copy=UiSession::from_project(Recorder::default(),restore.document().clone(),None,[500,400],Platform::Gtk).unwrap();
+        copy.frame(0,0).unwrap();copy.restore_session(restore,false,None).unwrap();
+        assert_eq!((&copy.state.document_file.location,&copy.files.destination,&copy.files.last_export),(&None,&None,&None));
+        assert_eq!(copy.state.document_file.title(),"Painting copy");
+        invoke(&mut copy,CommandId::Undo);copy.frame(2,2).unwrap();
+        assert_eq!(copy.engine.checkpoint(),saved,"the picture the original was saved with");
+        assert!(copy.state.document_file.modified,"the copy itself was never saved");
+        copy.request_document_close().unwrap();assert!(!copy.state.document_file.close_ready);
+        let request=copy.state.requests.last().unwrap().id;copy.respond_document_close(request,CloseDecision::Cancel).unwrap();
+        let again=checkpoint(&copy).load();assert!(again.state.unpublished && again.state.location.is_none(),"a restart keeps it unsaved");
+        save(&mut copy,true);assert!(!copy.state.document_file.modified);
+    }
+    #[test]
+    fn a_copy_of_a_drawing_with_the_longest_name_keeps_its_ending_and_restores() {
+        let mut source=session(Platform::Gtk);source.frame(0,0).unwrap();let stored=checkpoint(&source);
+        for language in crate::UiLanguage::ALL {
+            let l=crate::Localizer::shared(language);let mut args=crate::FluentArgs::new();args.set("name","|");
+            let around=l.format(crate::MessageId::DOCUMENTS_COPY_NAME,&args);let (before,after)=around.split_once('|').unwrap();
+            for name in ["a".repeat(1024),format!("a{}","絵".repeat(341))] {
+                let mut restore=stored.load();restore.state.unsaved_name=Some(name.clone());restore.state.validate().unwrap();
+                let copy=restore.into_copy(&l);copy.state.validate().unwrap_or_else(|error|panic!("{language:?}: {error}"));
+                let copied=copy.state.unsaved_name.unwrap();
+                let stem=copied.strip_prefix(before).and_then(|name|name.strip_suffix(after)).unwrap_or_else(||panic!("{language:?}: {copied}"));
+                assert!(name.starts_with(stem) && copied.len()>1020,"{language:?}: {copied}");
+            }
+        }
     }
     fn restored_baseline(value:Option<serde_json::Value>)->UiSession<Recorder> {
         let mut source=session(Platform::Gtk);source.frame(0,0).unwrap();
@@ -1119,7 +1188,7 @@ pub(crate) mod tests {
         SessionManifest::default().reconcile(["a","b","c"].iter().zip(1..).map(|(key,id)|SessionDrawing{id,key:format!("drawing-{key}")}).collect(),2,false).unwrap()
     }
     fn claim(saved:SessionManifest)->SessionRecovery {SessionRecovery::claim(saved,BTreeMap::new(),None).unwrap()}
-    fn restore_next(recovery:&mut SessionRecovery,live:&mut Vec<String>,result:Result<u64,String>)->SessionDrawing {
+    fn restore_next(recovery:&mut SessionRecovery,live:&mut Vec<String>,result:Result<u64,Refusal>)->SessionDrawing {
         let RecoveryStep::Attempt(drawing)=recovery.next(&live.iter().map(String::as_str).collect::<Vec<_>>()) else {panic!("expected an attempt")};
         let (ticket,begun)=recovery.begin(&drawing.key).unwrap();
         assert_eq!(begun.restoring.len(),1);
@@ -1144,6 +1213,52 @@ pub(crate) mod tests {
         assert_eq!(next.next(&[]),RecoveryStep::Attempt(SessionDrawing{id:2,key:"drawing-b".into()}));
         let mut live=vec!["drawing-b".to_owned(),"drawing-c".to_owned()];
         assert_eq!(restore_next(&mut next,&mut live,Ok(1)).key,"drawing-a");
+    }
+    #[test]
+    fn a_drawing_opened_as_a_copy_stays_listed_and_is_asked_about_again_at_the_next_start() {
+        let mut recovery=claim(three());let mut live=Vec::new();
+        let offer=CopyOffer {undo:Steps {kept:1,total:3},..Default::default()};
+        let refusal=Refusal {cause:"Not enough memory".into(),copy:Some(offer)};
+        let refused=restore_next(&mut recovery,&mut live,Err(refusal.clone()));
+        for id in [1,3] {restore_next(&mut recovery,&mut live,Ok(id));}
+        assert_eq!(recovery.refusal(&refused.key),Some(&refusal));
+        assert_eq!(recovery.next(&["drawing-a","drawing-c"]),RecoveryStep::Choose(vec![(refused.clone(),RestoreCause::Failed(refusal))]));
+        assert_eq!(recovery.choose(&refused.key,RestoreChoice::Copy).unwrap(),None);
+        assert_eq!(recovery.next(&["drawing-a","drawing-c"]),RecoveryStep::Done);
+        let live=[(1,"drawing-a"),(3,"drawing-c"),(4,"the-copy")].map(|(id,key)|SessionDrawing{id,key:key.into()});
+        let saved=recovery.checkpoint(live.into(),4,true).unwrap();
+        assert!(saved.drawings.contains(&refused) && saved.drawings.len()==4);
+        let mut next=claim(saved);let mut asked=Vec::new();
+        for _ in 0..4 {asked.push(restore_next(&mut next,&mut Vec::new(),Err("again".into())).key);}
+        assert!(asked.contains(&refused.key));
+    }
+    #[test]
+    fn a_question_names_only_what_the_copy_loses_and_damage_only_when_it_is_proved() {
+        use crate::MessageId as M;
+        let l=session(Platform::Gtk).localization().clone();
+        let steps=|kept,total|Steps {kept,total};let all=CopyOffer {undo:steps(40,40),redo:steps(3,3),..Default::default()};
+        let text=|id:M|l.text(id).to_string();let [undo,redo]=["Undo steps: 12 of 40","Redo steps: 0 of 3"].map(str::to_owned);
+        for (offer,expected) in [
+            (CopyOffer {undo:steps(12,40),..all},vec![text(M::NATIVE_DIALOG_COPY_FEWER_STEPS),undo.clone()]),
+            (CopyOffer {redo:steps(0,3),..all},vec![text(M::NATIVE_DIALOG_COPY_FEWER_STEPS),redo.clone()]),
+            (CopyOffer {undo:steps(12,40),redo:steps(0,3),locked:true,..all},vec![text(M::NATIVE_DIALOG_COPY_FEWER_STEPS),format!("{undo}\n{redo}"),text(M::NATIVE_DIALOG_COPY_HAS_LOCKED)]),
+            (CopyOffer {locked:true,..all},vec![text(M::NATIVE_DIALOG_COPY_LOCKED)]),
+            (CopyOffer {undo:steps(12,40),damaged:true,..all},vec![text(M::NATIVE_DIALOG_COPY_DAMAGED_STEPS),undo.clone()]),
+            (CopyOffer {older:true,damaged:true,..all},vec![text(M::NATIVE_DIALOG_COPY_OLDER)]),
+            (CopyOffer {older:true,redo:steps(0,3),locked:true,damaged:true,..all},vec![text(M::NATIVE_DIALOG_COPY_OLDER),redo.clone(),text(M::NATIVE_DIALOG_COPY_HAS_LOCKED)]),
+            (CopyOffer {blank:7,undo:steps(12,40),damaged:true,..all},vec![text(M::NATIVE_DIALOG_COPY_INCOMPLETE),undo.clone()]),
+        ] {
+            let expected=[expected,vec![text(M::NATIVE_DIALOG_COPY_ORIGINAL_KEPT)]].concat().join("\n\n");
+            let text=RestoreCause::Failed(Refusal {cause:"internal words".into(),copy:Some(offer)}).explanation(&l);
+            assert_eq!(text,expected,"{offer:?}");
+            assert!(offer.damaged || !text.contains("damaged"),"{offer:?}: {text}");
+        }
+        let explanation=l.text(M::NATIVE_DIALOG_EXPLANATION);
+        for (cause,expected) in [
+            (RestoreCause::Failed("The disk is busy".into()),format!("{explanation}\n\nThe disk is busy")),
+            (RestoreCause::Interrupted {previous:Some("Decoding stopped".into())},format!("{explanation}\n\nDecoding stopped")),
+            (RestoreCause::Interrupted {previous:None},explanation.to_string()),
+        ] {assert!(cause.copy().is_none());assert_eq!(cause.explanation(&l),expected);}
     }
     #[test]
     fn only_the_drawing_being_restored_when_the_process_ends_is_quarantined() {

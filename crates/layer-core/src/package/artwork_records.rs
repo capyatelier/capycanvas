@@ -1,7 +1,7 @@
 use super::{effect_records, legacy_color_mode, selection_records, manifest::Manifest, resources::{ResourceInventory, ResourceReader, VectorFault, reference, reference_id}, values::{self as v, DecodeError, DecodeResult}};
 use super::RASTER_TILE_SIZE as TILE_SIZE;
-use crate::{authored::*, color::{ColorReduction, DocumentColor, TwoTone, TwoToneColors, hdr::SdrRendition, source::{SourceImage, SourceChannels, SourceInterpretation}},
-    raster::{RasterData, RasterRevision, RasterPlane, RasterWatercolor, TileKey},
+use crate::{authored::*, color::{ColorReduction, DocumentColor, SampleDepth, TwoTone, TwoToneColors, hdr::SdrRendition, source::{SourceImage, SourceChannels, SourceInterpretation}},
+    raster::{RasterData, RasterRevision, RasterPlane, RasterTile, RasterWatercolor, TileKey},
     BlendSpace, LayerBlend, Perspective, PerspectiveDirection, PerspectiveFace, PerspectiveFisheye, PerspectiveGrid, PerspectiveOff, PerspectivePoints, PhotoMetadata, RulerGeometry, SymmetryMode};
 use serde_json::{Map, Value, json};
 use std::{collections::{BTreeMap, BTreeSet}, sync::{Arc, atomic::{AtomicBool, Ordering}}};
@@ -92,7 +92,7 @@ fn encode_raster(raster:&RasterRevision, domain:[u32;2], mask:bool,color:Documen
     }
     data.insert("domain".into(),v::encode_domain(domain)?); Ok(data)
 }
-fn decode_raster(data:&Map<String,Value>,domain:[u32;2],mask:bool,color:DocumentColor,gray:bool,reader:&mut ResourceReader<'_>)->DecodeResult<RasterRevision> {
+fn decode_raster(data:&Map<String,Value>,domain:[u32;2],mask:bool,color:DocumentColor,gray:bool,blank:u8,reader:&mut ResourceReader<'_>)->DecodeResult<RasterRevision> {
     let mut raster=RasterData {tiles:Default::default(),watercolor:data.get("material").map(material).transpose()?.flatten()};
     if let Some(tiles)=data.get("tiles") {
         let tiles=list(tiles)?;
@@ -101,7 +101,8 @@ fn decode_raster(data:&Map<String,Value>,domain:[u32;2],mask:bool,color:Document
             let key=TileKey {coordinate:coordinate(v::required(tile,"coordinate")?)?,plane:parse_plane(v::required(tile,"plane")?)?};
             if raster.tiles.contains_key(&key) || key.coordinate[0]>=domain[0].div_ceil(TILE_SIZE) || key.coordinate[1]>=domain[1].div_ceil(TILE_SIZE) || mask!=(key.plane==RasterPlane::Mask) {return Err("Invalid raster tile index".into());}
             let resource=v::required(tile,"resource")?;
-            raster.tiles.insert(key,if gray && key.plane==RasterPlane::Color {reader.expanded_gray_tile(resource,color)?}else {reader.raster_tile(resource)?});
+            raster.tiles.insert(key,if !reader.readable(resource)? {RasterTile::backed_shared(reader.blank_tile(key.plane.descriptor(color),&[blank])?)}
+                else if gray && key.plane==RasterPlane::Color {reader.expanded_gray_tile(resource,color)?}else {reader.raster_tile(resource)?});
         }
     }
     raster.validate(domain,mask,color)?; Ok(RasterRevision::backed(raster))
@@ -114,6 +115,12 @@ fn encode_image_samples(source:&SourceImage,resources:&mut ResourceInventory)->R
     let mut data=json!({"extent":v::encode_size(source.extent)?,"interpretation":interpretation,"tiles":source.tiles.iter().map(|(coordinate,tile)|Ok(json!({"coordinate":coordinate,"resource":resources.tile(tile.clone())?}))).collect::<Result<Vec<_>,String>>()?});
     if let Some(resolution)=source.resolution {data["resolution"]=v::encode_resolution(resolution)?;}
     Ok(data)
+}
+fn black(interpretation:&SourceInterpretation)->Vec<u8> {
+    let full=match interpretation.depth {SampleDepth::U8=>vec![u8::MAX],SampleDepth::U16=>vec![u8::MAX;2],SampleDepth::F16=>0x3c00_u16.to_le_bytes().to_vec(),SampleDepth::F32=>1_f32.to_le_bytes().to_vec()};
+    let mut pixel=vec![0;interpretation.pixel_bytes()];
+    if interpretation.channels.has_alpha() || interpretation.channels==SourceChannels::Cmyk {let last=pixel.len()-full.len();pixel[last..].copy_from_slice(&full);}
+    pixel
 }
 fn decode_image(identity:PortableId,value:&Value,reader:&mut ResourceReader<'_>)->DecodeResult<Image> {
     if let Some((descriptor,image))=reader.images.get(&identity) {
@@ -129,14 +136,15 @@ fn decode_image(identity:PortableId,value:&Value,reader:&mut ResourceReader<'_>)
     if interpretation.depth.is_float() && (!matches!(interpretation.profile,crate::color::ColorProfile::Builtin(_)) || !matches!(channels,SourceChannels::Rgb|SourceChannels::Rgba)) {
         return Err(DecodeError::Unsupported("HDR source interpretation is unsupported".into()));
     }
-    let mut tiles=BTreeMap::new(); let records=list(v::required(data,"tiles")?)?;
+    let mut whole=true;let mut tiles=BTreeMap::new(); let records=list(v::required(data,"tiles")?)?;
     for value in records {
         let data=fields(value,&["coordinate","resource"])?; let coordinate=coordinate(v::required(data,"coordinate")?)?;
         if tiles.contains_key(&coordinate) || coordinate[0]>=extent[0].div_ceil(TILE_SIZE) || coordinate[1]>=extent[1].div_ceil(TILE_SIZE) {return Err("Invalid original tile index".into());}
-        let tile=reader.tile(v::required(data,"resource")?)?;
+        let resource=v::required(data,"resource")?;
+        let tile=if reader.readable(resource)? {reader.tile(resource)?}else {whole=false;reader.blank_tile(interpretation.descriptor(),&black(&interpretation))?};
         tiles.insert(coordinate,tile);
     }
-    let source=SourceImage {extent,interpretation,tiles,resolution:data.get("resolution").map(v::parse_resolution).transpose()?}; source.validate()?; let image=Image::with_id(identity,Arc::new(source)); reader.images.insert(identity,(value.clone(),image.clone())); Ok(image)
+    let source=SourceImage {extent,interpretation,tiles,resolution:data.get("resolution").map(v::parse_resolution).transpose()?}; source.validate()?; let image=Image::with_id(if whole {identity}else {PortableId::random()},Arc::new(source)); reader.images.insert(identity,(value.clone(),image.clone())); Ok(image)
 }
 pub(super) fn encode_image(image:&Image,resources:&mut ResourceInventory)->Result<Value,String> {
     let data=encode_image_samples(image,resources)?;
@@ -668,10 +676,11 @@ fn decode_records_into(
         art.compositions.install(art.compositions.allocated(*identity).unwrap(),c)?;
     }}
     let canvas=art.compositions.get(art.root).ok_or("Missing root composition")?.clone();
+    let inverted=known.iter().filter(|(_,kind,value)|*kind=="capy.occurrence/3" && value["mask"]["inverted"]==true).filter_map(|(_,_,value)|value["mask"]["source"]["ref"].as_str()).collect::<BTreeSet<_>>();
     for (identity,kind,value) in &known {match *kind {
         "capy.paint-source/2"=> {let data=record_fields(kind,value)?;let domain=dimension(v::required(data,"domain")?,reader)?;
             let gray=legacy_color_mode::reduction(&objects[identity])?.is_some();
-            let raster=decode_raster(data,domain,false,canvas.color,gray,reader)?;
+            let raster=decode_raster(data,domain,false,canvas.color,gray,0,reader)?;
             let base=data.get("base").map(|value| {
                 let data=fields(value,&["image","offset","policy"])?;
                 let policy=match data.get("policy").map(v::string).transpose()?.unwrap_or("source_profile") {
@@ -706,7 +715,7 @@ fn decode_records_into(
                 art.vectors.install(art.vectors.allocated(*identity).unwrap(),object)?;
             }},
         "capy.coverage-source/2"=> {let data=record_fields(kind,value)?;let domain=dimension(v::required(data,"domain")?,reader)?;
-            let raster=decode_raster(data,domain,true,canvas.color,false,reader)?;
+            let raster=decode_raster(data,domain,true,canvas.color,false,if inverted.contains(identity.to_string().as_str()) {u8::MAX}else {0},reader)?;
             let default_coverage=float_field(data,"default_coverage",1.)?;if !(0. ..=1.).contains(&default_coverage) {return Err("Invalid default coverage".into());}
             art.coverage.install(art.coverage.allocated(*identity).unwrap(),CoverageSource {domain,raster,default_coverage,operations:Arc::default()})?;},
         "capy.selection/1"=> {let selection=selection_records::decode_selection(value,reader)?;
@@ -874,7 +883,7 @@ pub(crate) fn decode_with_layout_limit(manifest:&Manifest,reader:&mut ResourceRe
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{Point, raster::RasterTile};
+    use crate::Point;
     use super::super::{ImmutableBacking, manifest::{ResourceRecord,ResourceRange}};
     use std::io::Read;
 

@@ -1,7 +1,7 @@
 use super::*;
 use super::compaction::*;
 use super::super::session::EditorCapture;
-use super::tests::{control,open_store,Fault,Paths,Wait};
+use super::tests::{control,offered,open_store,Fault,Paths,Wait,OLDER};
 use crate::{Document,DocumentNames,Editor,authored::Resource,raster::{RasterData,RasterPlane,RasterRevision,RasterTile,TileBlob,TileKey}};
 use std::fs::{self,OpenOptions};
 
@@ -126,8 +126,8 @@ fn publication_preserves_current_previous_capture_and_a_physical_read_lease() {
     let mut reopened=open_store(&directory.0).wait().unwrap();assert!(reopened.head.as_ref().unwrap()==&head);
     assert_eq!(reopened.load(ProjectLimits::default(),&AtomicBool::new(false)).wait().unwrap().unwrap().metadata.value["marker"],29);
     let current_path=reopened.generation_path(head.current.id);drop(reopened);fs::write(current_path,b"corrupt").unwrap();
-    let mut fallback=open_store(&directory.0).wait().unwrap();
-    assert_eq!(fallback.load(ProjectLimits::default(),&AtomicBool::new(false)).wait().unwrap().unwrap().metadata.value["marker"],13);
+    let (offer,older)=offered(&mut open_store(&directory.0).wait().unwrap());
+    assert_eq!((offer,older.metadata.value["marker"].as_u64()),(OLDER,Some(13)));
 }
 #[test]
 fn failed_copy_checksum_flush_and_head_publication_leave_the_old_generation_readable() {
@@ -176,7 +176,8 @@ fn output_space_is_reserved_before_any_copy_or_head_change() {
 fn reopening_recovers_the_append_pack_and_excludes_it_from_compaction() {
     let directory=Directory::new();let mut store=open_store(&directory.0).wait().unwrap();
     let saved=capture(89);checkpoint(&mut store,&saved,89);let old=sparse_dead_tail(&mut store);drop(store);
-    let mut reopened=open_store(&directory.0).wait().unwrap();assert_eq!(reopened.append.unwrap().0,old);
+    let mut reopened=open_store(&directory.0).wait().unwrap();
+    assert!(reopened.load(ProjectLimits::default(),&AtomicBool::new(false)).wait().unwrap().is_some());assert_eq!(reopened.append.unwrap().0,old);
     let head=reopened.head.clone();assert_eq!(step(&mut reopened).unwrap(),CompactionStep::Idle);
     assert!(reopened.head==head);assert_eq!(fs::read_dir(directory.0.join("packs")).unwrap().count(),1);
 }
@@ -209,8 +210,9 @@ fn restart_collects_unpublished_partial_output_and_preserves_the_head() {
     assert!(matches!(step(&mut store).unwrap(),CompactionStep::Copied(_)));
     let partial=fs::read_dir(store.path.join("packs")).unwrap().map(|entry|entry.unwrap().path()).filter(|path|*path!=store.pack_path(old)).collect::<Vec<_>>();assert_eq!(partial.len(),1);
     drop((store,resource));let mut reopened=open_store(&directory.0).wait().unwrap();
-    assert!(reopened.head==head);assert!(partial.iter().all(|path|!path.exists()));
     assert_eq!(reopened.load(ProjectLimits::default(),&AtomicBool::new(false)).wait().unwrap().unwrap().metadata.value["marker"],107);
+    assert!(partial.iter().all(|path|path.exists()));reopened.collect_garbage().wait().unwrap();
+    assert!(reopened.head==head);assert!(partial.iter().all(|path|!path.exists()));
 }
 
 #[test]
