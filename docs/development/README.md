@@ -44,56 +44,5 @@ New UI is written once, in the ctk crates, and appears on every client. The
 [parity audits](../ui/toolkit.md#parity-audits) pin it to the GTK app it
 replaced.
 
-## Working here
-
-| Guide | Covers |
-| --- | --- |
-| [Environment](environment.md) | Worktrees, build directories, build profiles, test state, ports and environment variables on a shared machine. |
-| [Devices](devices.md) | The test tablets and how to reserve them, the Windows VMs and PC, Apple hardware. |
-| [Testing](testing.md) | Which checks to run for each kind of change, and known failures on `main`. |
-| [Writing](writing.md) | Where docs belong, their style, UI text and handoffs. |
-| [Publication](publication.md) | Licensing, dependencies and distribution checks. |
-| [Releasing](releasing.md) | Versions, signing, store submissions, website deployment and handling private publishing information. |
-| [GPU benchmark workloads](gpu-raster-benchmarks.md) | Offscreen GPU workloads for comparing revisions. |
-| [Stroke recording](stroke-recording.md) | Recording tablet input, replaying it for predictor comparisons, and filming strokes or the whole app. |
-
-## Work in progress
-
-- [GPU capability fallbacks](gpu-fallbacks.md) gives every optional GPU feature
-  that is currently a hard requirement a fallback, and records which devices
-  lack each one.
-- [Illustration filters proposal](illustration-filters-proposal.md) defines the
-  filter gaps, artist controls, researched GPU approaches, package extensions and
-  coordination with the object-layer design.
-- [Paper](paper.md) defines the Paper layer, the drawing resolution model, how
-  brushes read paper, the paper library and saved data.
-- [Texture programs](texture-programs.md) defines the WGSL language for paper
-  surfaces, its bake and the programs behind the built-in papers.
-- [Saved-state rules](../ui/settings.md#saving-and-loading),
-  [version copies](../internals/storage.md#workspace-version-copies) and
-  [release fixtures](testing.md#saved-data-compatibility) cover saved data across upgrades.
-- [Phone layout](phone-layout.md) defines the phone presentation for windows
-  under 480 px on their short side: the floating tile grid with workspace
-  swiping, edge sliders, floating sheets, the ☰ menu sheet, edge Back, screen
-  rotation lock and drawing with a finger.
-- [iPhone phone layout](phone-layout-iphone.md) sets the acceptance bar and
-  host integration rules for presenting the phone layout on iPhone and narrow
-  iPad windows.
-- [Memory architecture](memory-architecture.md) keeps RAM and VRAM proportional
-  to the view instead of the document: one process-wide memory budget with a
-  Memory limit setting, a disk-backed session store, edit-ready residency, a
-  per-frame work arbiter and composition pivoted on the edit target.
-- [Vector editing roadmap](vector-roadmap.md) lists what remains of vector
-  drawing for painters and the production SVG editing milestone.
-- [Text format](text-format-spec.md) defines how drawings save text. Read the
-  [text guide](../internals/text.md) first: it introduces the data model and has the
-  reviewed designs for extending it.
-- [PSD and Clip Studio parity roadmap](psd-clip-parity.md) lists what still
-  looks or edits differently after importing Photoshop and Clip Studio files,
-  and after exporting to PSD.
-- [Brush import parity roadmap](brush-import-parity.md) lists what paints
-  differently after importing Photoshop, Clip Studio and Procreate brushes.
-- [Photo editing roadmap](photo-editing-roadmap.md) collects deferred inspection,
-  presets, export, masking, retouching and host qualification work. Current
-  measurements and remaining targets belong in the
-  [performance tier tables](../PERFORMANCE_TARGETS.md).
+The [index](../README.md#build-test-and-release) lists the guides for testing,
+devices and releases, and the [plans in progress](../README.md#work-in-progress).

@@ -28,37 +28,8 @@ accessibility the same on every client.
 - Shells never reproduce shared logic. Menu copy, command availability, numeric
   formatting and layout decisions belong to Rust; see [shared UI](shared-ui.md).
 
-## Guides
-
-- [GPU UI toolkit](toolkit.md): the `ctk` crates, Capy's components and screens,
-  the layering guards and the parity audits.
-- [Localization](localization.md): shared Fluent catalogs, message identities and
-  translation checks.
-- [Shared UI](shared-ui.md): the Rust/host boundary, docking, window chrome,
-  Zen mode, actions, input and settings flows.
-- [Default workspaces](default-workspaces.md): Sketch, Paint and Photo, the
-  workspace manager and switcher, and the design criteria.
-- [Panel customization](panel-customization.md): menus, configuration drawers,
-  tool drawers, floating panels and workspace history.
-- [Title bar](window-bar.md), [toolbar components](toolbar-components.md),
-  [compact toolbar edges](compact-toolbar-edges.md) and
-  [stacked columns](stacked-columns.md).
-- [Drag and reorder](drag-and-reorder.md): the required pickup rules.
-- [Brush Settings](brush-settings.md): every setting of the selected brush in a floating panel with a preview strip.
-- [Tool bubbles](tool-bubbles.md): tools, brushes, sliders, the color ring and
-  Layers kept on the canvas.
-- [Canvas action bar](canvas-action-bar.md), [image commands](image-commands.md),
-  [command search](command-search.md),
-  [selections](selections.md) with the [selection tools](selection-tools.md) and
-  [tonal range](tonal-selection.md), [open and import](open-and-import.md),
-  [object layers](image-objects.md), [vector layers](vector-layers.md),
-  [copy and paste](clipboard.md), [New drawing](new-drawing.md) and
-  [Drawing tabs](document-tabs.md).
-- [Settings](settings.md), [numeric controls](numeric-controls.md),
-  [theme colors](theme-colors.md), [panel transparency](panel-transparency.md)
-  and [squircle corners](squircle-corners.md).
-- [Color picking](color-picker.md), [color palettes](color-palettes.md) and the
-  [color-management journeys](color-management.md).
+The [index](../README.md#interface-behavior) lists the guide for each part of the
+interface.
 
 ## Histogram and Waveform
 

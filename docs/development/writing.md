@@ -9,7 +9,7 @@
 | Rules for all work | [`AGENTS.md`](../../AGENTS.md) | Permanent; short |
 | Setup, build, test and measurement how-tos | `docs/development/` | Current |
 | What a test or fixture checks | Its code and failure messages; a guide names it in one line | Current |
-| How one engine works and why it was built that way | One page per engine, listed under [Component designs](../engineering.md#component-designs) | Current |
+| How one engine works and why it was built that way | One page per engine, listed under [Engines](../README.md#engines) | Current |
 | How the code works, contracts and formats | `docs/architecture.md`, `internals/`, `reference/`, `ui/` | Current |
 | Performance targets and results | [`PERFORMANCE_TARGETS.md`](../PERFORMANCE_TARGETS.md) and the tier tables in `performance/` | Current numbers only |
 | A plan for work in progress | `docs/development/<plan>.md` | Deleted when the work lands |
@@ -27,8 +27,8 @@
 - State each rule once, in the guide that owns it, and link to it from elsewhere.
 - An engine's page names its algorithms, gives their equations and constants, and
   says what each choice replaced and what it costs. The
-  [whitepaper](../engineering.md) sets the tone and level of detail. A new engine
-  adds its page to the index there.
+  [whitepaper](../engineering.md) sets the tone and level of detail. Every new guide
+  gets a line in the [index](../README.md).
 
 ## Style
 

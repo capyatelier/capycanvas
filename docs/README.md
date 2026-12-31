@@ -1,58 +1,149 @@
 # Technical documentation
 
-These guides explain how Capy Canvas works and how to develop it. Start with the
-[root README](../README.md) for an introduction to the project. Instructions for
-artists belong in the [website documentation](https://capycanvas.art/docs/).
+[Project introduction](../README.md)
 
-[Performance targets](PERFORMANCE_TARGETS.md) sets the minimum frame rate for
-every tool, brush and movement. It covers three hardware tiers and records the
-newest measurements. Check changes that affect frame generation against it.
+This is the index of every guide in this repository. Help for artists is in the
+[website documentation](https://capycanvas.art/docs/).
 
-## Understand the code
+## Start here
 
-The [engineering whitepaper](engineering.md) explains why we built the brush and
-rendering stack this way, from pen input to live effects and native apps.
-[Architecture](architecture.md) introduces the shared editor and follows an input
-event through to the GPU. The guides below cover one system at a time and link to
-implementation details when they become relevant.
-
-| Topic | What it explains |
+| Guide | What it covers |
 | --- | --- |
-| [Documents and edits](internals/documents.md) | Layers, strokes, undo, editable projects and file-operation ownership. |
-| [Session recovery](internals/session-recovery.md) | Automatic restart, private history, crash-safe publication and bounded cleanup. |
-| [Workspace and UI](ui/README.md) | The editor session, commands, configurable panels, docking and Zen mode. |
-| [GPU UI toolkit](ui/toolkit.md) | The `ctk` crates, Capy's components and screens, the layering guards and the parity audits. |
-| [Settings and persistence](ui/settings.md) | Shared defaults and validation, shortcuts, saved preferences and workspace state. |
-| [Rendering and composition](internals/rendering.md) | GPU storage, incremental updates, masks, filters and readback. |
-| [Brushes](internals/brushes.md) | Brush definitions, input dynamics, dab placement and different GPU execution paths. |
-| [Input and stroke feedback](internals/input.md) | Pen history, coordinate transforms, prediction and estimated-sample corrections. |
-| [Text](internals/text.md) | The text data model step by step, its invariants, and reviewed designs for extending it. |
-| [Platform integration](platforms/README.md) | Platform shells, graphics backends and what a shell owns. |
+| [Engineering whitepaper](engineering.md) | The main algorithms, what each one replaced and what it costs. |
+| [Architecture](architecture.md) | A pen event followed from the tablet to the screen, and the crates it passes. |
+| [layer-core](../crates/layer-core/README.md) · [layer-engine](../crates/layer-engine/README.md) · [layer-render](../crates/layer-render/README.md) · [layer-render-wgpu](../crates/layer-render-wgpu/README.md) · [layer-ui](../crates/layer-ui/README.md) · [layer-host](../crates/layer-host/README.md) | What each shared crate owns. |
+| [Developer guide](development/README.md) | Building each client and finding the code to change. |
+| [Performance targets](PERFORMANCE_TARGETS.md) | Required frame rates for each hardware tier, and the latest results. |
 
-## Build and contribute
+## Engines
 
-[`AGENTS.md`](../AGENTS.md) lists the rules every change follows. The
-[developer guide](development/README.md) covers building each client, the shared
-[environment](development/environment.md) and [test devices](development/devices.md),
-[testing](development/testing.md), [writing docs](development/writing.md) and
-[publication](development/publication.md). The [commit guide](COMMIT_GUIDE.md)
-covers commits and pushing.
+One page owns the design of each engine.
 
-## Detailed references
+### Memory and files
 
-These documents assume familiarity with the concept guides above.
-
-| Area | References |
+| Engine | What its page explains |
 | --- | --- |
-| Document files | [Project format](reference/project-format.md), [authored model contract](reference/authored-model.md), [package contract](reference/capy-package.md), [text format](development/text-format-spec.md), [binary payload boundaries](internals/binary-payloads.md). |
-| Brushes | [Dab layout and raster rules](brush-renderer.md), [GPU brush stages](reference/gpu-brush-engine.md), [painterly paint state](reference/painterly-paint-state.md), [brush recipes](reference/brush-recipe.md), [Liquify sessions and deformation](internals/liquify.md). |
-| Input | [Stroke feedback and platform mapping](reference/instant-stroke-feedback.md). |
-| UI | [Shared UI contract](ui/shared-ui.md), [panel customization](ui/panel-customization.md), [numeric controls](ui/numeric-controls.md), [theme colors](ui/theme-colors.md). |
-| Filters | [Runtime filters](reference/runtime-filters.md). |
-| Distribution and performance | [Performance targets](PERFORMANCE_TARGETS.md), [Web/PWA packaging](development/web-packaging.md), [GPU benchmark workloads](development/gpu-raster-benchmarks.md). |
+| [Tile storage and GPU memory](internals/rendering.md#stored-pixels-and-the-viewport) | Where pixels live, which formats they use and who may allocate. |
+| [Zoomed-out composition](rendering/display-composition.md) | Blending at screen resolution, and where it differs from exact pixels. |
+| [Documents and undo](internals/documents.md) | What a drawing records, and how edits and history share it. |
+| [Session recovery](internals/session-recovery.md) | Checkpoints that survive a crash halfway through a write. |
+| [PSD and Clip Studio files](reference/psd-and-clip.md) | How each layer, effect and object maps in both directions. |
+
+### Rendering
+
+| Engine | What its page explains |
+| --- | --- |
+| [Layer composition](internals/rendering.md#incremental-composition) | Damage, cached branches and blend boundaries. |
+| [Filters](reference/runtime-filters.md) | Filter definitions, their color spaces and the renderer passes they use. |
+| [Resampling](internals/rendering.md#resampling) | Which kernel each transform uses and how large ones are split. |
+| [Vector layers](internals/rendering.md#vector-layers) | Drawing paths as resolution-independent coverage. |
+| [Text](internals/text.md) | The text model, from typed words to saved outlines. |
+| [Color](internals/portable-color.md) | ICC transforms, photo codecs and their memory limits. |
+| [Shader startup](internals/shared-shader-readiness.md) | Which pipelines must be ready before a tool accepts input. |
+
+### Brushes and editing
+
+| Engine | What its page explains |
+| --- | --- |
+| [Input](internals/input.md) | Pen history, coordinate transforms and corrected samples. |
+| [Prediction](reference/instant-stroke-feedback.md) | The replaceable tail of a stroke and its error limits. |
+| [From samples to dabs](internals/brushes.md) | Smoothing, tapers, pressure and dab placement. |
+| [Dry contact](internals/contact-brush-engine.md) | Pencil, charcoal, chalk and crayon. |
+| [Stamps and blenders](reference/gpu-brush-engine.md) | Read and write rules for brushes that depend on the canvas. |
+| [Pigment and watercolor](reference/painterly-paint-state.md) | Paint load, wetness and what a wash saves. |
+| [Healing and cloning](internals/brushes.md#healing-brush-and-spot-healing-brush) | Matching a copied patch to its surroundings. |
+| [Liquify](internals/liquify.md) | One composed coordinate map over the original pixels. |
+| [Selections](ui/selection-tools.md) | Selection tools, edge snapping and saved masks. |
+| [Object selection](../tools/selection-model/README.md) | The neural network behind Paint selection, its training and its checks. |
+
+### Interface
+
+| Engine | What its page explains |
+| --- | --- |
+| [ctk](ui/toolkit.md) | The toolkit crates and what each layer may know. |
+| [Glass](ui/panel-transparency.md) | Backdrop blur, contrast and cost. |
+| [Corners](ui/squircle-corners.md) | Superellipse coverage and how nested corners fit. |
+| [Docking and window controls](ui/shared-ui.md#docking) | Panel layout shared by every platform. |
+| [Platform shells](platforms/README.md) | What each operating system must provide. |
+
+## Data formats and contracts
+
+| Reference | What it defines |
+| --- | --- |
+| [`.capy` package](reference/capy-package.md) | Records, resources and what an older app does with newer data. |
+| [Text format](development/text-format-spec.md) | The bytes of saved text, field by field. |
+| [Authored model](reference/authored-model.md) | The typed objects the editor and the file format share. |
+| [Saving and captures](reference/project-format.md) | What each kind of save includes. |
+| [Brush recipe](reference/brush-recipe.md) | Every brush setting, its range and its default. |
+| [Dab layout and raster rules](brush-renderer.md) | The record a dab passes to the GPU. |
+| [Photo adjustments](reference/photo-adjustments.md) | The equations behind each adjustment. |
+| [HDR layers](internals/float32-hdr-scope.md) | Which operations keep 32-bit float pixels. |
+| [Tonal selections](internals/tonal-performance.md) | How large luminance masks are stored. |
+| [Binary payloads](internals/binary-payloads.md) | Which data may never be serialized as JSON. |
+| [File locations](internals/storage.md) | Where each platform keeps drawings, settings and caches. |
+| [Workspace ownership](internals/workspace-ownership.md) | Locks that keep two windows from writing one workspace. |
+
+## Interface behavior
+
+Start with the [UI rules](ui/README.md).
+
+| Area | Guides |
+| --- | --- |
+| Workspace | [shared UI](ui/shared-ui.md), [default workspaces](ui/default-workspaces.md), [panel customization](ui/panel-customization.md), [title bar](ui/window-bar.md), [drawing tabs](ui/document-tabs.md), [stacked columns](ui/stacked-columns.md), [compact toolbar edges](ui/compact-toolbar-edges.md) |
+| Controls | [toolbar components](ui/toolbar-components.md), [tool bubbles](ui/tool-bubbles.md), [drag and reorder](ui/drag-and-reorder.md), [numeric controls](ui/numeric-controls.md), [command search](ui/command-search.md) |
+| Canvas | [canvas action bar](ui/canvas-action-bar.md), [selections](ui/selections.md), [selection tools](ui/selection-tools.md), [tonal range](ui/tonal-selection.md), [object layers](ui/image-objects.md), [vector layers](ui/vector-layers.md), [copy and paste](ui/clipboard.md) |
+| Drawings | [new drawing](ui/new-drawing.md), [open and import](ui/open-and-import.md), [image commands](ui/image-commands.md) |
+| Brush and pen | [brush settings](ui/brush-settings.md), [pen pressure](ui/pen-pressure.md), [pen tilt](ui/pen-tilt.md) |
+| Color | [color picker](ui/color-picker.md), [color palettes](ui/color-palettes.md), [color management](ui/color-management.md) |
+| App | [settings](ui/settings.md), [theme colors](ui/theme-colors.md), [localization](ui/localization.md), [icons](ui/../../assets/icons/README.md) |
+
+## Performance
+
+| Guide | What it covers |
+| --- | --- |
+| [Top](performance/top-tier.md) · [High](performance/high-tier.md) · [Mid](performance/mid-tier.md) · [Low](performance/low-tier.md) | Results for each hardware tier. |
+| [Tier hardware](performance/hardware.md) | The devices that define the tiers. |
+| [Brush classes](performance/brush-classes.md) | The size each brush is guaranteed to run at. |
+| [Responsiveness](performance/responsiveness.md) | Latency limits for single actions. |
+| [Measuring](performance/measuring.md) | What counts as a frame and how to record one. |
+| [Known gaps](performance/known-gaps.md) | Where a target is missed or unmeasured. |
+| [Log](performance/log.md) | Earlier measurements. |
+| [GPU benchmark workloads](development/gpu-raster-benchmarks.md) | Offscreen workloads for comparing revisions. |
+
+## Build, test and release
+
+| Guide | What it covers |
+| --- | --- |
+| [Linux](development/linux.md) · [Web](development/web.md) · [Android](development/android.md) · [Apple](development/apple.md) · [Windows](development/windows.md) | Building and running each client. |
+| [Environment](development/environment.md) | Worktrees, build profiles, ports and variables on a shared machine. |
+| [Devices](development/devices.md) · [Windows VM](development/windows-vm.md) | Test hardware and how to reserve it. |
+| [Testing](development/testing.md) | Which checks each kind of change needs. |
+| [Screenshot comparison](../tools/visual/README.md) | Comparing the native clients at one viewport and scale. |
+| [Stroke recording](development/stroke-recording.md) | Recording pen input and replaying it. |
+| [Writing](development/writing.md) · [Commits](COMMIT_GUIDE.md) | Rules for docs, UI text and commit messages. |
+| [Publication](development/publication.md) · [Releasing](development/releasing.md) | Licenses, versions, signing and store submissions. |
+| [Branding](../BRANDING.md) · [Security](../SECURITY.md) · [Third-party notices](../THIRD_PARTY_NOTICES.md) | Project policies. |
+| [Web packaging](development/web-packaging.md) · [Store screenshots](development/store-screenshots.md) | The installable web app and the capture helpers. |
+
+## Work in progress
+
+Plans describe work that may not exist yet.
+
+| Plan | What it proposes |
+| --- | --- |
+| [GPU fallbacks](development/gpu-fallbacks.md) | A fallback for each optional GPU feature the app still requires. |
+| [Memory architecture](development/memory-architecture.md) | RAM and VRAM in proportion to the view. |
+| [File format and authored graph](development/capy-format.md) | One graph behind layers and nodes. |
+| [Paper](development/paper.md) | The Paper layer, drawing resolution and the paper library. |
+| [Texture programs](development/texture-programs.md) | A shader language for paper surfaces. |
+| [Phone layout](development/phone-layout.md) · [iPhone](development/phone-layout-iphone.md) | The interface for windows under 480 px on the short side. |
+| [Illustration filters](development/illustration-filters-proposal.md) | Missing filters, their controls and GPU approaches. |
+| [Vector editing](development/vector-roadmap.md) | What remains of vector drawing and SVG editing. |
+| [Brush import parity](development/brush-import-parity.md) | Making imported brushes paint as they did in their own app. |
+| [PSD and Clip Studio parity](development/psd-clip-parity.md) | Making layered files open as they looked. |
+| [Photo editing](development/photo-editing-roadmap.md) | Deferred photo features. |
 
 ## Design history
 
-[History](history/README.md) keeps research and design records that explain why
-the current design is the way it is. Their claims apply to when they were
-written; the guides above describe the application as it is now.
+[History](history/README.md) keeps research and past design decisions. A history
+page was true when it was written. The guides above describe the app as it is.

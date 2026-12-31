@@ -335,51 +335,7 @@ Backdrops that already contrast pass through unchanged.
 More: [the toolkit](ui/toolkit.md), [panel transparency](ui/panel-transparency.md)
 and [platform integration](platforms/README.md).
 
-## Component designs
+## Go deeper
 
-One page owns the design of each engine. It holds the details this paper leaves out.
-
-### Memory and files
-
-| Engine | What its page explains |
-| --- | --- |
-| [Tile storage and GPU memory](internals/rendering.md#stored-pixels-and-the-viewport) | Where pixels live, which formats they use and who may allocate. |
-| [Zoomed-out composition](rendering/display-composition.md) | Blending at screen resolution, and where it differs from exact pixels. |
-| [Documents and undo](internals/documents.md) | What a drawing records, and how edits and history share it. |
-| [Session recovery](internals/session-recovery.md) | Checkpoints that survive a crash halfway through a write. |
-| [The `.capy` format](reference/capy-package.md) | Records, resources and what an older app does with newer data. |
-| [PSD and Clip Studio files](reference/psd-and-clip.md) | How each layer, effect and object maps in both directions. |
-
-### Rendering
-
-| Engine | What its page explains |
-| --- | --- |
-| [Layer composition](internals/rendering.md#incremental-composition) | Damage, cached branches and blend boundaries. |
-| [Filters](reference/runtime-filters.md) | Filter definitions, their color spaces and the photo adjustments. |
-| [Resampling](internals/rendering.md#resampling) | Which kernel each transform uses and how large ones are split. |
-| [Vector layers](internals/rendering.md#vector-layers) | Drawing paths as resolution-independent coverage. |
-| [Text](internals/text.md) | The text model, from typed words to saved outlines. |
-| [Color](internals/portable-color.md) | ICC transforms, photo codecs and memory limits. |
-| [Shader startup](internals/shared-shader-readiness.md) | Which pipelines must be ready before a tool accepts input. |
-
-### Brushes and editing
-
-| Engine | What its page explains |
-| --- | --- |
-| [From samples to dabs](internals/brushes.md) | Smoothing, tapers, pressure and dab placement. |
-| [Prediction](reference/instant-stroke-feedback.md) | The replaceable tail of a stroke and its error limits. |
-| [Dry contact](internals/contact-brush-engine.md) | Pencil, charcoal, chalk and crayon. |
-| [Stamps and blenders](reference/gpu-brush-engine.md) | Read and write rules for brushes that depend on the canvas. |
-| [Pigment and watercolor](reference/painterly-paint-state.md) | Paint load, wetness and what a wash saves. |
-| [Healing and cloning](internals/brushes.md#healing-brush-and-spot-healing-brush) | Matching a copied patch to its surroundings. |
-| [Liquify](internals/liquify.md) | One composed coordinate map over the original pixels. |
-| [Selections](ui/selection-tools.md) | Selection tools, edge snapping and saved masks. |
-
-### Interface
-
-| Engine | What its page explains |
-| --- | --- |
-| [ctk](ui/toolkit.md) | The toolkit crates and what each layer may know. |
-| [Glass](ui/panel-transparency.md) | Backdrop blur, contrast and cost. |
-| [Docking and window controls](ui/shared-ui.md#docking) | Panel layout shared by every platform. |
-| [Platform shells](platforms/README.md) | What each operating system must provide. |
+The [documentation index](README.md#engines) lists every engine and the page that
+explains its design.
