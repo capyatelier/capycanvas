@@ -101,8 +101,8 @@ format by default. sRGB is a thing of the past.*
 To this date, the only painting app that properly supports wide gamut HDR is
 Krita. HDR is a complicated beast and is hard to get right. When you publish
 HDR and wide-gamut images online, you need to control the gain mapping so
-that it still looks good on SDR devices. Of course no photo editor is complete
-without all of the basics (proofing, effect chains, the whole enchilada).
+that it still looks good on SDR devices. Of course you need the
+basics too: proofing, effect chains, the whole enchilada.
 
 > The *Photo* workspace enables stunning visuals for a new generation of wide-gamut screens.
 
