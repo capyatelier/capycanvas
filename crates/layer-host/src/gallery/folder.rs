@@ -301,11 +301,17 @@ impl<S: GalleryStore> FolderGallery<S> {
     pub(super) async fn delete_empty_folder(&self, folder: &FolderId, name: &str) -> Result<(), GalleryBackendError> {
         self.ensure_writable(folder).await?;
         let validated = validate_stack_path(name).map_err(map_name_error)?;
-        match self.store.list(folder, &validated).await.and_then(Listing::whole) {
-            Ok(children) if children.is_empty() => {}
+        let children = match self.store.list(folder, &validated).await.and_then(Listing::whole) {
+            Ok(children) if children.iter().all(|e| !e.is_dir && matches!(e.name.as_str(), ".DS_Store" | "Thumbs.db")) => children,
             Ok(_) => return Err(GalleryBackendError::Invalid(format!("{validated} still has files in it"))),
             Err(GalleryBackendError::NotFound(_)) => return Ok(()),
             Err(err) => return Err(err),
+        };
+        for child in &children {
+            match self.store.remove(folder, &join_rel(&validated, &child.name), false).await {
+                Ok(()) | Err(GalleryBackendError::NotFound(_)) => {}
+                Err(err) => return Err(err),
+            }
         }
         match self.store.remove(folder, &validated, false).await {
             Err(GalleryBackendError::NotFound(_)) => Ok(()),

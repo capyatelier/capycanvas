@@ -401,6 +401,52 @@ fn delete_folders_tries_every_folder_and_reports_the_first_error_when_no_drawing
 }
 
 #[test]
+fn delete_empty_folder_removes_system_files_but_keeps_folders_with_other_files_or_subdirs() {
+    let dir = temp_dir("delete-empty-system-files");
+    let (primary, cache) = (dir.join("primary"), dir.join("cache"));
+    fs::create_dir_all(&primary).unwrap();
+    let b = make_backend(&primary, None, &cache);
+    for name in ["FinderOnly", "SidecarOnly", "Mixed", "DirNamedSystem"] {
+        block(b.create_folder(&FolderId::primary(), None, name)).unwrap();
+    }
+    fs::write(primary.join("FinderOnly/.DS_Store"), b"finder").unwrap();
+    fs::write(primary.join("FinderOnly/Thumbs.db"), b"win").unwrap();
+    fs::write(primary.join("SidecarOnly/._notes.txt"), b"painter notes").unwrap();
+    fs::write(primary.join("Mixed/.DS_Store"), b"finder").unwrap();
+    fs::write(primary.join("Mixed/notes.txt"), b"keep").unwrap();
+    fs::create_dir_all(primary.join("DirNamedSystem/.DS_Store")).unwrap();
+
+    block(b.delete_empty_folder(&FolderId::primary(), "FinderOnly")).unwrap();
+    assert!(!primary.join("FinderOnly").exists());
+
+    assert!(block(b.delete_empty_folder(&FolderId::primary(), "SidecarOnly")).is_err());
+    assert_eq!(fs::read(primary.join("SidecarOnly/._notes.txt")).unwrap(), b"painter notes");
+
+    assert!(block(b.delete_empty_folder(&FolderId::primary(), "Mixed")).is_err());
+    assert_eq!(fs::read(primary.join("Mixed/notes.txt")).unwrap(), b"keep");
+    assert!(primary.join("Mixed/.DS_Store").exists());
+
+    assert!(block(b.delete_empty_folder(&FolderId::primary(), "DirNamedSystem")).is_err());
+    assert!(primary.join("DirNamedSystem/.DS_Store").is_dir());
+
+    #[cfg(unix)]
+    {
+        for (folder, file, bytes) in [
+            ("BackslashName", r"._notes\Thumbs.db", b"backslash" as &[u8]),
+            ("LowercaseName", "thumbs.db", b"lowercase"),
+        ] {
+            block(b.create_folder(&FolderId::primary(), None, folder)).unwrap();
+            let path = primary.join(folder).join(file);
+            fs::write(&path, bytes).unwrap();
+            assert!(block(b.delete_empty_folder(&FolderId::primary(), folder)).is_err());
+            assert_eq!(fs::read(&path).unwrap(), bytes);
+        }
+    }
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn duplicate_is_a_new_drawing_with_the_same_layers_and_pixels() {
     let cancel = AtomicBool::new(false);
     let open_bytes = |bytes: Vec<u8>| {
