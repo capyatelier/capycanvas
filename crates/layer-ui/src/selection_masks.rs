@@ -540,6 +540,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         let tonal = self.tonal_active();
         let keep_draft = tonal && target == SelectionTarget::Current
             && self.tonal_tools.draft.as_ref().is_some_and(|d| d.target == target);
+        self.retire_for_choice_str()?;
         if !keep_draft { self.cancel_layer_gesture()?; }
         if self.selection_masks.target() != Some(target) { self.end_scoped_color_contact(); }
         if self.selection_masks.target().is_none() {

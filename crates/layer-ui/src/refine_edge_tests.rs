@@ -519,10 +519,10 @@ mod refine_edge_checks {
             mode.stroke(CommandId::EdgeKeep, 26..30);
             let slider = mode.panel_slider();
             if matches!(apply, Apply::Before | Apply::BeforeAndStopped) { invoke(&mut mode.s, CommandId::ApplyTransform); }
-            mode.press_panel_slider(slider, 1, if apply == Apply::During { 0. } else { 6. });
+            let cid = mode.press_panel_slider(slider, 1, if apply == Apply::During { 0. } else { 6. });
             if apply == Apply::BeforeAndStopped { invoke(&mut mode.s, CommandId::Undo); }
             if apply == Apply::During { invoke(&mut mode.s, CommandId::ApplyTransform); }
-            mode.s.cancel_all_control_edits();
+            mode.s.dispatch(ControlInput::cancel(cid)).unwrap();
             mode.settle();
             if mode.s.refining_edge() { invoke(&mut mode.s, CommandId::ApplyTransform); mode.settle(); }
             assert!(!mode.s.refining_edge());

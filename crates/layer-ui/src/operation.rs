@@ -401,6 +401,7 @@ impl<R: CanvasRenderer> UiSession<R> {
     }
     pub fn prepare_document_action(&mut self) -> Result<(), String> {
         if self.applying_mode() || !self.deferred_edits.is_empty() || !(self.mode_open() || self.typing.open() || self.text_edits.has_pending()) { return Ok(()); }
+        self.defer_retire_controls_str(control_offers::RetireEnd::Finish, |_, e| e.places.overlaps(control_offers::EditPlaces::DRAWING))?;
         if self.operation.active() || self.objects.placing() {
             let apply = UiAction::Invoke { command: CommandId::ApplyTransform };
             if !self.defer_document_action(&apply) {
@@ -503,6 +504,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             return Ok(());
         }
         let previous = self.layer_interaction.tool;
+        self.retire_for_choice_str()?;
         self.cancel_layer_gesture()?;
         if self.transform_writes_wet() || self.measured_target_bounds().is_none() {
             return self.request_content_bounds(super::image_geometry::ContentUse::Transform);
@@ -652,6 +654,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         self.require_document_idle()?;
         refused(self.outline_refusal())?;
         let previous = self.layer_interaction.tool;
+        self.retire_for_choice_str()?;
         self.cancel_layer_gesture()?;
         let doc = self.engine.document();
         let selection = doc.working.selection.clone().ok_or("Make a selection first")?;
@@ -677,7 +680,8 @@ impl<R: CanvasRenderer> UiSession<R> {
         if apply && self.content_bounds.baking() {
             return Err(self.localization().text(MessageId::COMMANDS_APPLYING_THE_TRANSFORM).to_string());
         }
-        let _ = self.cancel_active_tool_slider();
+        let end = if apply { control_offers::RetireEnd::Finish } else { control_offers::RetireEnd::Cancel };
+        self.defer_retire_controls_str(end, Self::holds_step_slider)?;
         if self.cropping() {
             return self.finish_crop(apply);
         }
@@ -1279,7 +1283,7 @@ impl<R: CanvasRenderer> UiSession<R> {
     }
     pub(super) fn reorient_transform(&mut self, command: CommandId) -> Result<(), String> {
         self.require_idle()?;
-        self.retire_held_step_slider();
+        self.defer_retire_controls_str(control_offers::RetireEnd::Finish, Self::holds_step_slider)?;
         if command == CommandId::ResetTransform && self.refining_edge() {
             self.reset_refine_edge();
             return Ok(());
@@ -1408,7 +1412,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         if mode == TransformMode::Warp && t.placement.as_ref().is_some_and(|p| !p.single_leaf()) {
             return Err(self.localization().text(MessageId::COMMANDS_TRANSFORM_SINGLE_WARP).to_string());
         }
-        self.retire_held_step_slider();
+        self.defer_retire_controls_str(control_offers::RetireEnd::Finish, Self::holds_step_slider)?;
         self.operation.current.as_mut().expect("transform").set_mode(mode);
         self.update_transform()
     }
@@ -1446,13 +1450,11 @@ impl<R: CanvasRenderer> UiSession<R> {
     }
     pub(super) fn set_warp_cells(&mut self, cells: [u16; 2]) -> Result<(), String> {
         self.require_idle()?;
-        self.retire_held_step_slider();
-        let t = self
-            .operation
-            .current
-            .as_mut()
-            .filter(|t| t.mode == TransformMode::Warp)
-            .ok_or("Choose Warp first")?;
+        if !self.operation.current.as_ref().is_some_and(|t| t.mode == TransformMode::Warp) {
+            return Err("Choose Warp first".into());
+        }
+        self.defer_retire_controls_str(control_offers::RetireEnd::Finish, Self::holds_step_slider)?;
+        let t = self.operation.current.as_mut().unwrap();
         if !t.set_cells(cells) {
             return Err(self.localization().text(MessageId::COMMANDS_WARP_RESET_GRID).to_string());
         }
@@ -1472,8 +1474,8 @@ impl<R: CanvasRenderer> UiSession<R> {
     }
     pub(super) fn warp_command(&mut self, command: CommandId) -> Result<(), String> {
         self.require_idle()?;
-        self.retire_held_step_slider();
         if !self.warp_command_available(command) { return Err("Choose a warp grid with room to split".into()); }
+        self.defer_retire_controls_str(control_offers::RetireEnd::Finish, Self::holds_step_slider)?;
         let t = self.operation.current.as_mut().unwrap();
         let mesh = t.geometry.mesh.as_ref().unwrap();
         if let Some(axes) = Self::warp_split_axes(command) {

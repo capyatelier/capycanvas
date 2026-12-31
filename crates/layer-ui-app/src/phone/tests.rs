@@ -70,16 +70,20 @@ impl PhoneHarness {
     }
 
     fn publish(&mut self) {
-        self.seq += 1;
-        let mut snap = snap_from(&mut self.session, Some(&self.snap), self.seq);
-        let loc = self.session.localization().clone();
-        let label = layer_ui::DocumentTabLabel::new(1, &self.session.state().document_file, &loc);
-        let selector = layer_ui::DrawingSelector::new(&[label], 1, &self.session.command(CommandId::NewDocument), &loc);
-        Arc::make_mut(&mut snap).phone_menu = self.session.phone_menu()
-            .filter(|_| self.session.state().phone.menu)
-            .map(|menu| Arc::new(menu.view(&selector, self.platform, &loc)));
-        self.snap = snap;
-        self.host.update_snapshot(self.snap.clone(), self.now);
+        for _ in 0..4 {
+            self.seq += 1;
+            let mut snap = snap_from(&mut self.session, Some(&self.snap), self.seq);
+            let loc = self.session.localization().clone();
+            let label = layer_ui::DocumentTabLabel::new(1, &self.session.state().document_file, &loc);
+            let selector = layer_ui::DrawingSelector::new(&[label], 1, &self.session.command(CommandId::NewDocument), &loc);
+            Arc::make_mut(&mut snap).phone_menu = self.session.phone_menu()
+                .filter(|_| self.session.state().phone.menu)
+                .map(|menu| Arc::new(menu.view(&selector, self.platform, &loc)));
+            self.snap = snap;
+            let actions: Vec<_> = self.host.update_snapshot(self.snap.clone(), self.now).into_ui_actions().collect();
+            if actions.is_empty() { return; }
+            for action in actions { self.session.dispatch(action).unwrap(); }
+        }
     }
 
     fn apply(&mut self, actions: impl IntoIterator<Item = UiAction>) {
@@ -11573,7 +11577,7 @@ fn steer37_phone_slop_uses_policy_for_touch_and_pen_while_keeping_mouse_3px() {
 }
 
 #[test]
-fn steer37_phone_rollback_on_all_interruptions_and_android_back_zone_follows_optimistic_knob() {
+fn steer37_phone_interruptions_follow_end_rules_and_android_back_zone_follows_optimistic_knob() {
     use ctk::text_edit::KEYSYM_ESCAPE;
 
     let mut h = PhoneHarness::new(Platform::Android, [411.0, 869.0], 1.0, WorkspacePreset::Painter);
@@ -11594,26 +11598,29 @@ fn steer37_phone_rollback_on_all_interruptions_and_android_back_zone_follows_opt
     assert!((h.snap.brush.brush.diameter - 8.0).abs() < 1e-2, "system Cancel rolls back diameter");
     assert!(!h.frame().panels.requested_toolbar_stamp, "system Cancel closes rail");
 
-    let begin_drag = |h: &mut PhoneHarness, id: u64, start_size: f32| {
+    let begin_drag = |h: &mut PhoneHarness, id: u64, start_size: f32| -> f32 {
         h.apply([UiAction::SetToolSetting { id: "size".into(), value: start_size }]);
+        assert!((h.snap.brush.brush.diameter - start_size).abs() < 1e-2, "start_size {start_size} applied (got {})", h.snap.brush.brush.diameter);
         let knob = PhoneHarness::center(h.part_rect(PhonePart::Slider(0)).expect("size knob"));
         let d: Vec<_> = h.touch(id, PointerPhase::Down, knob, 2).into_ui_actions().collect();
         let m: Vec<_> = h.touch(id, PointerPhase::Move, [knob[0], knob[1] - 60.0], 16).into_ui_actions().collect();
         h.apply(d.into_iter().chain(m));
-        assert!(h.snap.brush.brush.diameter > start_size + 10.0);
+        let dragged = h.snap.brush.brush.diameter;
+        assert!(dragged > start_size + 10.0);
         assert!(h.host.has_pointer_capture());
+        dragged
     };
 
     let mut h = PhoneHarness::new(Platform::Android, [411.0, 869.0], 1.0, WorkspacePreset::Illustrator);
     let initial_preset = h.snap.brush.brush.preset;
-    begin_drag(&mut h, 60, 20.0);
+    let dragged = begin_drag(&mut h, 60, 20.0);
     h.apply([UiAction::Invoke { command: CommandId::Eraser }]);
     assert!(!h.host.has_pointer_capture(), "tool change mid-drag must release rail capture");
     assert!(!h.frame().panels.requested_toolbar_stamp, "tool change mid-drag must close preview");
     h.apply([UiAction::SelectBrush { id: initial_preset }]);
     assert!(
-        (h.snap.brush.brush.diameter - 20.0).abs() < 1e-2,
-        "switching Brush -> Eraser mid-drag must roll back Brush's saved size to 20.0 (got {})",
+        (h.snap.brush.brush.diameter - dragged).abs() < 1e-2,
+        "switching Brush -> Eraser mid-drag finishes Brush at {dragged} (got {})",
         h.snap.brush.brush.diameter,
     );
 
@@ -11624,13 +11631,13 @@ fn steer37_phone_rollback_on_all_interruptions_and_android_back_zone_follows_opt
             _ => None,
         });
     if let Some(other_id) = other_preset {
-        begin_drag(&mut h, 59, 19.0);
+        let dragged = begin_drag(&mut h, 59, 19.0);
         h.apply([UiAction::SelectBrush { id: other_id }]);
         assert!(!h.host.has_pointer_capture(), "brush preset change mid-drag releases capture");
         h.apply([UiAction::SelectBrush { id: initial_preset }]);
         assert!(
-            (h.snap.brush.brush.diameter - 19.0).abs() < 1e-2,
-            "switching brush preset mid-drag must roll back original preset size to 19.0 (got {})",
+            (h.snap.brush.brush.diameter - dragged).abs() < 1e-2,
+            "switching brush preset mid-drag finishes original preset at {dragged} (got {})",
             h.snap.brush.brush.diameter,
         );
     }
@@ -11642,7 +11649,7 @@ fn steer37_phone_rollback_on_all_interruptions_and_android_back_zone_follows_opt
             ("paint", "Paint", WorkspacePreset::Illustrator),
         ]);
         switcher.activate(&mut ws_h, "sketch");
-        begin_drag(&mut ws_h, 58, 21.0);
+        let dragged = begin_drag(&mut ws_h, 58, 21.0);
         ws_h.apply([UiAction::Phone {
             action: PhoneAction::BeginWorkspaceSwitch { target: "paint".into(), adoption_serial: None },
         }]);
@@ -11651,23 +11658,23 @@ fn steer37_phone_rollback_on_all_interruptions_and_android_back_zone_follows_opt
         switcher.activate(&mut ws_h, "paint");
         switcher.activate(&mut ws_h, "sketch");
         assert!(
-            (ws_h.snap.brush.brush.diameter - 21.0).abs() < 1e-2,
-            "workspace switch mid-drag must roll back size to 21.0 (got {})",
+            (ws_h.snap.brush.brush.diameter - dragged).abs() < 1e-2,
+            "workspace switch mid-drag keeps dragged size {dragged} (got {})",
             ws_h.snap.brush.brush.diameter,
         );
     }
 
-    begin_drag(&mut h, 61, 22.0);
+    let dragged = begin_drag(&mut h, 61, 22.0);
     h.apply([UiAction::Phone { action: PhoneAction::Menu }]);
     assert!(!h.host.has_pointer_capture(), "opening phone menu mid-drag releases capture");
     assert!(
-        (h.snap.brush.brush.diameter - 22.0).abs() < 1e-2,
-        "opening phone menu mid-drag rolls back diameter to 22.0 (got {})",
+        (h.snap.brush.brush.diameter - dragged).abs() < 1e-2,
+        "opening phone menu mid-drag keeps dragged diameter {dragged} (got {})",
         h.snap.brush.brush.diameter,
     );
     h.apply([UiAction::Phone { action: PhoneAction::Menu }]);
 
-    begin_drag(&mut h, 62, 24.0);
+    let dragged = begin_drag(&mut h, 62, 24.0);
     let sheet_tile = h.snap.phone_bar.as_ref().unwrap().tiles.iter()
         .find(|t| matches!(t.kind, PhoneTileKind::Control(ToolbarControl::Panel { .. })))
         .map(|t| t.id)
@@ -11675,13 +11682,13 @@ fn steer37_phone_rollback_on_all_interruptions_and_android_back_zone_follows_opt
     h.apply([UiAction::Phone { action: PhoneAction::ActivateTile { id: sheet_tile } }]);
     assert!(!h.host.has_pointer_capture(), "opening phone sheet mid-drag releases capture");
     assert!(
-        (h.snap.brush.brush.diameter - 24.0).abs() < 1e-2,
-        "opening phone sheet mid-drag rolls back diameter to 24.0 (got {})",
+        (h.snap.brush.brush.diameter - dragged).abs() < 1e-2,
+        "opening phone sheet mid-drag keeps dragged diameter {dragged} (got {})",
         h.snap.brush.brush.diameter,
     );
     h.apply([UiAction::Phone { action: PhoneAction::DismissSheet { sheet: None } }]);
 
-    begin_drag(&mut h, 63, 26.0);
+    let _ = begin_drag(&mut h, 63, 26.0);
     let back_out = h.host.handle_back_gesture(BackGesture::Committed, h.now + 10 * MS);
     let back_acts: Vec<_> = back_out.into_ui_actions().collect();
     assert!(!back_acts.iter().any(|a| matches!(a, UiAction::Gallery { action: GalleryAction::OpenScreen })));
@@ -11699,14 +11706,13 @@ fn steer37_phone_rollback_on_all_interruptions_and_android_back_zone_follows_opt
     assert!(back_idle.consumed && !back_idle.ui_actions().any(|a| matches!(a, UiAction::Gallery { action: GalleryAction::OpenScreen })));
     assert!(!h.frame().panels.requested_toolbar_stamp, "Back on idle open rail closes it without going to gallery");
 
-    begin_drag(&mut h, 65, 28.0);
+    let _ = begin_drag(&mut h, 65, 28.0);
     let esc_out = h.host.key_event(&KeyPress { keysym: KEYSYM_ESCAPE, utf8: String::new(), modifiers: KeyModifiers::default() }, h.now + 10 * MS);
     let esc_acts: Vec<_> = esc_out.into_ui_actions().collect();
     h.apply(esc_acts);
     assert!(!h.host.has_pointer_capture() && (h.snap.brush.brush.diameter - 28.0).abs() < 1e-2, "Escape mid-drag rolls back");
 
-    begin_drag(&mut h, 66, 30.0);
-    let dragged = h.snap.brush.brush.diameter;
+    let dragged = begin_drag(&mut h, 66, 30.0);
     assert!(dragged > 45.0, "expected dragged size > 45, got {dragged}");
     let mut blur_out = crate::UiEventOutcome::default();
     h.host.dismiss_all_popups(&mut blur_out);
@@ -11723,13 +11729,13 @@ fn steer37_phone_rollback_on_all_interruptions_and_android_back_zone_follows_opt
     assert!(!h.host.has_pointer_capture(), "blur releases rail capture");
     assert!((h.snap.brush.brush.diameter - dragged).abs() < 1e-2, "blur keeps dragged value {dragged} (got {})", h.snap.brush.brush.diameter);
 
-    begin_drag(&mut h, 67, 32.0);
+    let dragged = begin_drag(&mut h, 67, 32.0);
     h.viewport = [869.0, 411.0];
     let _ = h.session.set_viewport(h.viewport, h.viewport.map(|v| v as u32));
     h.publish();
-    let _ = h.frame();
+    h.settle();
     assert!(!h.host.has_pointer_capture(), "rotation mid-drag releases capture");
-    assert!((h.snap.brush.brush.diameter - 32.0).abs() < 1e-2, "rotation mid-drag rolls back to 32.0 (got {})", h.snap.brush.brush.diameter);
+    assert!((h.snap.brush.brush.diameter - dragged).abs() < 1e-2, "rotation mid-drag keeps dragged value {dragged} (got {})", h.snap.brush.brush.diameter);
 }
 
 #[test]

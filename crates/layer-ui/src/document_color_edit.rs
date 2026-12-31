@@ -111,9 +111,6 @@ impl<R: CanvasRenderer> UiSession<R> {
         self.refresh_commands();
         Ok(true)
     }
-    pub(super) fn cancel_sdr_gesture(&mut self) -> Result<bool, String> {
-        self.finish_sdr_gesture(true, None)
-    }
     pub fn edit_sdr_rendition(&mut self, phase: ContactPhase, recipe: layer_core::color::hdr::SdrRendition) -> Result<UiChange, crate::ColorFeatureError> {
         self.edit_sdr_rendition_contact(phase, recipe, None)
     }
@@ -157,10 +154,8 @@ impl<R: CanvasRenderer> UiSession<R> {
         if contact.is_some() { change.control_admitted = true; }
         Ok(change)
     }
-    pub(crate) fn end_sdr_contact_by_id(&mut self, id: ContactId, cancel: bool) -> Result<Option<UiChange>, String> {
-        if !self.sdr_gesture.as_ref().is_some_and(|g| g.contact == Some(id)) {
-            return Ok(None);
-        }
+    pub(crate) fn end_sdr_contact_held(&mut self, cancel: bool) -> Result<Option<UiChange>, String> {
+        if self.sdr_gesture.is_none() { return Ok(None); }
         self.finish_sdr_gesture(cancel, None)?;
         Ok(Some(self.changed(regions::DOCUMENT | regions::COMMANDS | regions::BRUSH, true)))
     }
@@ -232,6 +227,7 @@ impl<R: CanvasRenderer> UiSession<R> {
     ) -> Result<UiChange, String> {
         self.require_document_snapshot_idle()?;
         self.require_document_idle()?;
+        self.retire_controls_teardown();
         let mut colors = self.state.colors.clone();
         colors.set_rgb_space(prepared.document().composition().color.space)?;
         colors.set_document_depth(prepared.document().composition().color.depth)?;

@@ -189,8 +189,9 @@ impl<R: EditableResponse> Calibration<R> {
         }
         true
     }
-    pub fn end_contact(&mut self, id: crate::ContactId, cancel: bool) -> bool {
-        self.finish_contact(Some(id), cancel)
+    pub(super) fn end_held(&mut self, cancel: bool) -> bool {
+        let contact = self.point_drag.as_ref().and_then(|d| d.contact);
+        self.finish_contact(contact, cancel)
     }
     pub(super) fn apply_curve_action(&mut self, action: CurveEditorAction) -> (bool, Option<crate::ContactId>) {
         let down = match &action {

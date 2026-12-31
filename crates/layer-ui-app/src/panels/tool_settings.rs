@@ -4250,7 +4250,7 @@ mod tests {
     }
 
     #[test]
-    fn settings_bar_tool_switch_by_shortcut_cancels_held_slider_and_gradient_stop() {
+    fn settings_bar_tool_switch_by_shortcut_finishes_held_slider_and_gradient_stop() {
         let viewport = [1280.0, 800.0];
         let switch_brush = |s: &mut UiSession<TestRenderer>, host: &mut WorkspaceHost, snap: &mut Arc<UiSnapshot>, rev: &mut u64| {
             let key_out = host.key_event(&key_press(b'b' as u32, "b"), *rev + 1);
@@ -4304,7 +4304,7 @@ mod tests {
         assert!(host.dispatch_pointer(PointerEvent::mouse(MouseButton::Primary, PointerPhase::Up, [tol_rect.x + tol_rect.width - 8.0, sy], viewport, 140)).into_ui_actions().next().is_none());
         assert!(s.state().notice.is_none());
         assert!(fill_enabled(&s));
-        assert!(!can_undo(&s), "no extra undo step from cancelled bar slider");
+        assert!(!can_undo(&s), "no extra undo step from finished bar slider");
 
         let (mut s, mut host, mut snap, mut rev) = sketch_host(viewport);
         sync_sketch(&mut s, &mut host, &mut snap, &mut rev, viewport, [UiAction::Layer {
@@ -4331,7 +4331,8 @@ mod tests {
         for a in gdown.into_ui_actions() { s.dispatch(a).unwrap(); }
         let gmove = host.dispatch_pointer(PointerEvent::mouse(MouseButton::Primary, PointerPhase::Move, [bar_grad.x + bar_grad.width * 0.75, gy], viewport, 220));
         for a in gmove.into_ui_actions() { s.dispatch(a).unwrap(); }
-        assert_ne!(grad_stops(&s).unwrap(), before_stops);
+        let moved_stops = grad_stops(&s).unwrap();
+        assert_ne!(moved_stops, before_stops);
         assert!(!fill_enabled(&s), "open gradient stop gesture marks session non-idle");
 
         let grad_actions = switch_brush(&mut s, &mut host, &mut snap, &mut rev);
@@ -4340,11 +4341,11 @@ mod tests {
         assert!(host.dispatch_pointer(PointerEvent::mouse(MouseButton::Primary, PointerPhase::Up, [bar_grad.x + bar_grad.width * 0.75, gy], viewport, 240)).into_ui_actions().next().is_none());
         assert!(s.state().notice.is_none());
         assert!(fill_enabled(&s), "gradient stop gesture is closed");
-        assert!(!can_undo(&s), "no extra undo step from cancelled gradient stop");
+        assert!(!can_undo(&s), "no extra undo step from finished gradient stop");
         sync_sketch(&mut s, &mut host, &mut snap, &mut rev, viewport, [UiAction::Layer {
             action: layer_ui::LayerAction::Tool { tool: layer_ui::LayerCanvasTool::Gradient { shape: layer_core::GradientShape::Linear } },
         }]);
-        assert_eq!(grad_stops(&s).unwrap(), before_stops, "cancelled gradient stop restores original stops");
+        assert_eq!(grad_stops(&s).unwrap(), moved_stops, "finished gradient stop keeps moved stops");
     }
 
     #[test]
@@ -4414,8 +4415,9 @@ mod tests {
     fn m34_command_bar_more_editors_and_held_drag_interruption() {
         #[derive(Default)]
         struct BoundsRenderer {
-            bounds: Option<layer_core::Rect>,
+            snapshot: Option<layer_render::SnapshotResult>,
             region: Option<layer_render::RegionOutput>,
+            baked: Vec<layer_core::ImageTransform>,
         }
         impl layer_render::CanvasRenderer for BoundsRenderer {
             type Error = std::io::Error;
@@ -4426,12 +4428,41 @@ mod tests {
             fn prepare_asset(&mut self, _: &layer_core::AssetId, _: layer_render::HostImage<'_>) -> Result<(), Self::Error> { Ok(()) }
             fn release_asset(&mut self, _: &layer_core::AssetId) {}
             fn submit(&mut self, _: layer_render::FramePacket<'_>) -> Result<(), Self::Error> { Ok(()) }
-            fn request_content_bounds(&mut self, _: layer_core::ContentBoundsRequest) -> Result<bool, Self::Error> {
-                self.bounds = Some(layer_core::Rect { min: layer_core::Point { x: 100.0, y: 100.0 }, max: layer_core::Point { x: 400.0, y: 400.0 } });
-                Ok(true)
+            fn request_snapshot(&mut self, request: layer_render::SnapshotRequest) -> Result<bool, Self::Error> {
+                match request {
+                    layer_render::SnapshotRequest::Bounds(_) => {
+                        self.snapshot = Some(layer_render::SnapshotResult::Bounds(layer_core::Rect {
+                            min: layer_core::Point { x: 100.0, y: 100.0 },
+                            max: layer_core::Point { x: 400.0, y: 400.0 },
+                        }));
+                        Ok(true)
+                    }
+                    layer_render::SnapshotRequest::TransformPixels(plan) => {
+                        self.baked.extend(plan.targets.iter().map(|t| t.geometry.clone()));
+                        use layer_core::raster::{RasterData, RasterPlane, RasterRevision, RasterTile, TileBlob, TileKey, TILE_SIZE};
+                        let color = plan.scene.view().composition().color;
+                        let desc = RasterPlane::Color.descriptor(color);
+                        let tile = RasterTile::backed(TileBlob::encode(desc, &vec![150u8; desc.byte_len([TILE_SIZE; 2]).unwrap()]).unwrap());
+                        let mut tiles = std::collections::BTreeMap::new();
+                        tiles.insert(TileKey { plane: RasterPlane::Color, coordinate: [0, 0] }, tile);
+                        let rev = RasterRevision::backed(RasterData { tiles: tiles.into(), watercolor: None });
+                        fn fill(edit: &mut layer_core::Edit, rev: &RasterRevision) {
+                            match edit {
+                                layer_core::Edit::Paint(c) => { if let Some(p) = c.value.as_mut() { p.raster = rev.clone(); } }
+                                layer_core::Edit::Batch(edits) => for e in edits { fill(e, rev); },
+                                _ => {}
+                            }
+                        }
+                        let mut output = plan.output;
+                        fill(&mut output, &rev);
+                        self.snapshot = Some(layer_render::SnapshotResult::TransformPixels(output));
+                        Ok(true)
+                    }
+                    _ => Ok(false),
+                }
             }
-            fn take_content_bounds(&mut self) -> Option<Result<layer_core::Rect, Self::Error>> {
-                self.bounds.take().map(Ok)
+            fn take_snapshot(&mut self) -> Option<Result<layer_render::SnapshotResult, Self::Error>> {
+                self.snapshot.take().map(Ok)
             }
             fn request_region(&mut self, request: layer_render::RegionTask) -> Result<bool, Self::Error> {
                 let request_id = match request {
@@ -4561,10 +4592,24 @@ mod tests {
         assert!(a11y_bounds(&mut host, "tool-setting-transform_x").is_none(), "Position popover closed");
         assert!(snap.bar_view(CanvasBarSlot::Command).is_some(), "Transform stays active");
 
-        for finish in ["transform-button", "escape", "undo"] {
+        let drain_undos = |s: &mut UiSession<BoundsRenderer>| {
+            let mut count = 0usize;
+            while s.command(CommandId::Undo).enabled {
+                let _ = s.dispatch(UiAction::Invoke { command: CommandId::Undo }).unwrap();
+                count += 1;
+            }
+            count
+        };
+        let baseline_undos = {
             let (mut s, mut host, mut snap, mut rev) = bounds_host(layer_ui::WorkspacePreset::Painter);
             sync_bounds(&mut s, &mut host, &mut snap, &mut rev, fill_layer.clone());
-            let undo_before = s.command(CommandId::Undo).label.clone();
+            drain_undos(&mut s)
+        };
+        let mut lifted_baked = None;
+        for finish in ["lift-then-transform-button", "transform-button", "escape", "undo"] {
+            let (mut s, mut host, mut snap, mut rev) = bounds_host(layer_ui::WorkspacePreset::Painter);
+            sync_bounds(&mut s, &mut host, &mut snap, &mut rev, fill_layer.clone());
+            let paint_before = s.state().layers[0].paint_revision;
             sync_bounds(&mut s, &mut host, &mut snap, &mut rev, vec![UiAction::Invoke { command: CommandId::ScaleRotate }]);
             open_more_editor(&mut s, &mut host, &mut rev, layer_ui::CanvasBarEditorGroup::TransformRotation);
             let angle_slider = host.latest_layout().hits.iter().find_map(|(r, hit)| {
@@ -4581,7 +4626,11 @@ mod tests {
             assert!(s.state().tool_settings.iter().find(|f| f.id == "transform_angle").unwrap().value.abs() > 0.05);
 
             match finish {
-                "transform-button" => {
+                "lift-then-transform-button" | "transform-button" => {
+                    if finish == "lift-then-transform-button" {
+                        let up = host.dispatch_pointer(PointerEvent::mouse(MouseButton::Primary, PointerPhase::Up, [angle_slider.x + angle_slider.width * 0.8, sy], viewport, 124));
+                        sync_bounds(&mut s, &mut host, &mut snap, &mut rev, up.into_ui_actions().collect());
+                    }
                     let id = s.state().workspace.layout.header.entries().find_map(|e| {
                         (e.item == layer_ui::HeaderItem::Tool { control: layer_ui::ToolbarControl::Command { command: CommandId::ScaleRotate } }).then_some(e.id)
                     }).unwrap();
@@ -4607,10 +4656,30 @@ mod tests {
                 let late_up = host.dispatch_pointer(PointerEvent::mouse(MouseButton::Primary, PointerPhase::Up, [angle_slider.x + angle_slider.width * 0.9, sy], viewport, 150));
                 sync_bounds(&mut s, &mut host, &mut snap, &mut rev, late_mv.into_ui_actions().chain(late_up.into_ui_actions()).collect());
                 assert!(s.state().tool_settings.iter().find(|f| f.id == "transform_angle").unwrap().value.abs() < 1e-3, "undo: late slider pointer ignored");
+                assert!(s.renderer_mut().baked.is_empty(), "undo: no transform baked");
+                assert_eq!(s.state().layers[0].paint_revision, paint_before, "undo: layer unchanged");
+                assert!(!s.command(CommandId::Undo).enabled, "undo: local transform history empty");
+                sync_bounds(&mut s, &mut host, &mut snap, &mut rev, vec![UiAction::Invoke { command: CommandId::CancelTransform }]);
+                assert_eq!(drain_undos(&mut s), baseline_undos, "undo: no transform step committed");
+            } else if finish == "escape" {
+                assert!(snap.bar_view(CanvasBarSlot::Command).is_none(), "escape: Transform closed");
+                assert!(s.renderer_mut().baked.is_empty(), "escape: no transform baked");
+                assert_eq!(s.state().layers[0].paint_revision, paint_before, "escape: layer unchanged");
+                assert_eq!(drain_undos(&mut s), baseline_undos, "escape: no transform step committed");
             } else {
                 assert!(snap.bar_view(CanvasBarSlot::Command).is_none(), "{finish}: Transform closed");
+                let baked = s.renderer_mut().baked.clone();
+                assert_eq!(baked.len(), 1, "{finish}: one rotated transform baked");
+                assert_ne!(s.state().layers[0].paint_revision, paint_before, "{finish}: transform updated layer");
+                if finish == "lift-then-transform-button" {
+                    lifted_baked = Some(baked);
+                } else {
+                    assert_eq!(Some(baked), lifted_baked, "transform-button while holding Rotation matches lifting first");
+                }
+                sync_bounds(&mut s, &mut host, &mut snap, &mut rev, vec![UiAction::Invoke { command: CommandId::Undo }]);
+                assert_eq!(s.state().layers[0].paint_revision, paint_before, "{finish}: single Undo restores layer");
+                assert_eq!(drain_undos(&mut s), baseline_undos, "{finish}: exactly one transform step committed");
             }
-            assert_eq!(s.command(CommandId::Undo).label, undo_before, "{finish}: no transform step committed");
         }
 
         let (mut s, mut host, mut snap, mut rev) = bounds_host(layer_ui::WorkspacePreset::Painter);

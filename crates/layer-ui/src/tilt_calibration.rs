@@ -190,9 +190,9 @@ impl<R:CanvasRenderer> UiSession<R> {
         if !dragging && self.tilt_calibration.editor.point_drag.is_some() {self.tilt_calibration.unbound_drag=Some(unbound_response);}
         self.finish_tilt_curve_edit(old.as_ref(), dragging, cancelled, reset);
     }
-    pub(crate) fn end_tilt_calibration_contact(&mut self, id: crate::ContactId, cancel: bool) -> Option<UiChange> {
+    pub(crate) fn end_tilt_calibration_contact(&mut self, cancel: bool) -> Option<UiChange> {
         let old = self.tilt_calibration.editor.source().cloned();
-        if !self.tilt_calibration.editor.end_contact(id, cancel) { return None; }
+        if !self.tilt_calibration.editor.end_held(cancel) { return None; }
         self.finish_tilt_curve_edit(old.as_ref(), true, cancel, false);
         Some(self.changed(regions::TILT_CALIBRATION, false))
     }

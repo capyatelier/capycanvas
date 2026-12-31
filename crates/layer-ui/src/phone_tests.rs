@@ -933,7 +933,9 @@ fn rotation_turns_cancel_phone_chrome_and_brush_settings_without_disturbing_stro
         )).unwrap();
         assert!(s.state.phone.slider.is_some());
         s.set_viewport_rotated(start_vp.map(|v| v as f32), start_vp, delta).unwrap();
-        assert!(s.state.phone.slider.is_none(), "delta={delta}: phone slider cancels on turn");
+        assert!(s.state.phone.slider.is_some(), "delta={delta}: host owns phone slider end on turn");
+        assert!(s.dispatch(ControlInput::cancel(cid)).unwrap().control_admitted);
+        assert!(s.state.phone.slider.is_none());
 
         invoke(&mut s, CommandId::SearchCommands);
         assert!(s.state.command_search.is_some());

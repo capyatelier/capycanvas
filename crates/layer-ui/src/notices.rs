@@ -550,8 +550,8 @@ impl<R: CanvasRenderer> UiSession<R> {
         working.inspect_mask = None;
         let edit = layer_core::Edit::Batch(vec![layer_core::Edit::Coverage(coverage),
             layer_core::Edit::Occurrence(layer_core::RecordChange::replace(&doc.artwork.occurrences, layer, Some(owner))?), layer_core::Edit::Working(working)]);
+        self.defer_retire_controls_str(control_offers::RetireEnd::Finish, Self::holds_tool)?;
         self.layer_edit(edit)?;
-        let _ = self.cancel_active_tool_slider();
         self.layer_interaction.tool = LayerCanvasTool::Paint;
         self.state.layer_tools.tool = LayerCanvasTool::Paint;
         self.refresh_tools();

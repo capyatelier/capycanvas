@@ -2556,9 +2556,13 @@ fn transform_steps_gestures_sliders_nudges_and_refusals() {
     let angle_ref4 = s.test_controls().find_action(ControlSurface::ToolPanel, &UiAction::SetToolSetting { id: "transform_angle".into(), value: 0.0 }).unwrap();
     let cid5 = UiSession::<Recorder>::test_contact_id(9105);
     s.dispatch(ControlInput::down(angle_ref4, cid5, s.state.phone.turn_generation, UiAction::ToolSettingContact { id: "transform_angle".into(), phase: ContactPhase::Down, value: Some(0.5), gesture_id: 0 })).unwrap();
+    let angled_quad = s.operation.quad();
+    assert_ne!(angled_quad, start_quad);
     invoke(&mut s, CommandId::TransformFlipHorizontal);
     assert!(s.controls.active_setting.is_none());
-    assert!(s.state.tool_settings.iter().find(|f| f.id == "transform_angle").unwrap().value.abs() < 1e-3);
+    assert_ne!(s.operation.quad(), angled_quad);
+    invoke(&mut s, CommandId::Undo);
+    assert_eq!(s.operation.quad(), angled_quad);
     invoke(&mut s, CommandId::Undo);
     assert_eq!(s.operation.quad(), start_quad);
 

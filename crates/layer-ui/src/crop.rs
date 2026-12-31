@@ -257,6 +257,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         }
         refused(self.canvas_geometry_refusal())?;
         let previous = self.layer_interaction.tool;
+        self.retire_for_choice_str()?;
         self.cancel_layer_gesture()?;
         let canvas = self.engine.document().composition().size;
         self.operation.serial = self.operation.serial.wrapping_add(1);
@@ -362,7 +363,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             return self.layer_action(LayerAction::Tool { tool: LayerCanvasTool::Crop });
         }
         if CropRatio::of(command).is_some() || command == CommandId::CropSwapOrientation {
-            self.retire_held_step_slider();
+            self.defer_retire_controls_str(control_offers::RetireEnd::Finish, Self::holds_step_slider)?;
             self.cancel_crop_fit();
         }
         let session = self.operation.crop.as_mut().ok_or("Choose the Crop tool first")?;
@@ -415,9 +416,10 @@ impl<R: CanvasRenderer> UiSession<R> {
 
     pub(super) fn reset_crop(&mut self) -> Result<(), String> {
         self.require_idle()?;
-        self.retire_held_step_slider();
+        if self.operation.crop.is_none() { return Err("Choose the Crop tool first".into()); }
+        self.defer_retire_controls_str(control_offers::RetireEnd::Finish, Self::holds_step_slider)?;
         self.cancel_crop_fit();
-        let session = self.operation.crop.as_mut().ok_or("Choose the Crop tool first")?;
+        let session = self.operation.crop.as_mut().unwrap();
         session.straighten = false;
         session.portrait = session.canvas[1] > session.canvas[0];
         let canvas = session.canvas;
@@ -722,7 +724,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             return Err("Select a straight guide first".into());
         };
         let angle = tilt((end.y - start.y).atan2(end.x - start.x));
-        self.retire_held_step_slider();
+        self.defer_retire_controls_str(control_offers::RetireEnd::Finish, Self::holds_step_slider)?;
         self.begin_crop(Some(angle))
     }
 

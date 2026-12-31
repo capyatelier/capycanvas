@@ -1722,12 +1722,14 @@ impl WorkspaceHost {
         out.ime_changed = !finish_only;
         out
     }
-    pub fn finish_canvas_text_word(&mut self, now_ns: u64) -> Option<UiEventOutcome> {
+    fn finish_canvas_text_word_raw(&mut self, now_ns: u64) -> Option<UiEventOutcome> {
         if self.typing_on_canvas() && self.canvas_text.has_open_word() {
-            let out = self.send_canvas_text_raw(layer_ui::TextAction::FinishMarked, now_ns);
-            return Some(self.finalize_batch(out, BatchEndCause::Other));
+            return Some(self.send_canvas_text_raw(layer_ui::TextAction::FinishMarked, now_ns));
         }
-        self.has_ime_preedit().then(|| self.ime_event(&ImeEvent { dropped: true, ..ImeEvent::default() }, now_ns))
+        self.has_ime_preedit().then(|| self.ime_event_raw(&ImeEvent { dropped: true, ..ImeEvent::default() }, now_ns))
+    }
+    pub fn finish_canvas_text_word(&mut self, now_ns: u64) -> Option<UiEventOutcome> {
+        self.finish_canvas_text_word_raw(now_ns).map(|out| self.finalize_batch(out, BatchEndCause::Other))
     }
     fn canvas_text_key(&mut self, key: &KeyPress, now_ns: u64) -> Option<UiEventOutcome> {
         if key.keysym == KEYSYM_ESCAPE || self.popup_takes_keys() || !self.typing_on_canvas() { return None; }
@@ -2043,7 +2045,7 @@ impl WorkspaceHost {
             self.move_focus(self.state.set_list.opener().unwrap_or(a11y::DRAWING_CANVAS_NODE_ID));
         }
     }
-    pub fn dismiss_all_popups(&mut self, out: &mut UiEventOutcome) {
+    fn dismiss_all_popups_raw(&mut self, out: &mut UiEventOutcome) {
         let mut win = WindowOutcome::default();
         let now_ns = self.state.phone.last_now_ns();
         let focused = self.components.focused_node();
@@ -2069,7 +2071,19 @@ impl WorkspaceHost {
         let transient = self.dismiss_transient_raw(None);
         out.merge_changes(&transient);
         out.ops.extend(transient.ops);
+    }
+    pub fn dismiss_all_popups(&mut self, out: &mut UiEventOutcome) {
+        self.dismiss_all_popups_raw(out);
         self.check_running_edits(&mut out.ops, BatchEndCause::Other);
+    }
+    pub fn focus_lost(&mut self, now_ns: u64) -> UiEventOutcome {
+        let mut out = self.end_key_raw(ctk::KeyEnd::Cancel, now_ns);
+        self.dismiss_all_popups_raw(&mut out);
+        if let Some(finish) = self.finish_canvas_text_word_raw(now_ns) {
+            out.merge_changes(&finish);
+            out.ops.extend(finish.ops);
+        }
+        self.finalize_batch(out, BatchEndCause::Other)
     }
     pub fn is_quick_menu_dragging_or_resizing(&self) -> bool {
         self.state.workspace.has_active_interaction()
@@ -3016,15 +3030,17 @@ impl WorkspaceHost {
         self.state.panels.held_key(entry.mount, entry.node)
     }
     pub fn update_key_modifiers(&mut self, modifiers: KeyModifiers) { self.key_modifiers = modifiers; }
-    pub fn end_key(&mut self, end: ctk::KeyEnd, now_ns: u64) -> UiEventOutcome {
+    fn end_key_raw(&mut self, end: ctk::KeyEnd, now_ns: u64) -> UiEventOutcome {
         if self.focused_held_key().is_none_or(|k| matches!(end, ctk::KeyEnd::Released(sym) if k.press.keysym != sym)) {
-            return self.empty_batch();
+            return UiEventOutcome::default();
         }
-        let Some(owner) = self.components.focused_owner() else {
-            return self.empty_batch();
-        };
+        let Some(owner) = self.components.focused_owner() else { return UiEventOutcome::default(); };
         let win = self.dispatch_focused_input(&owner, ComponentInput::KeyEnd(end), now_ns);
-        self.finish_outcome(win, now_ns)
+        self.assemble_outcomes([(None, win)], now_ns)
+    }
+    pub fn end_key(&mut self, end: ctk::KeyEnd, now_ns: u64) -> UiEventOutcome {
+        let out = self.end_key_raw(end, now_ns);
+        self.finalize_batch(out, BatchEndCause::Other)
     }
     pub fn key_event(&mut self, key: &KeyPress, now_ns: u64) -> UiEventOutcome {
         self.key_press(key, ctk::KeyPhase::Down(None), now_ns)
@@ -3516,25 +3532,24 @@ impl WorkspaceHost {
         self.ime_event(&ImeEvent { commit: Some(text), ..ImeEvent::default() }, now_ns)
     }
 
-    pub fn ime_event(&mut self, ime: &ImeEvent, now_ns: u64) -> UiEventOutcome {
+    fn ime_event_raw(&mut self, ime: &ImeEvent, now_ns: u64) -> UiEventOutcome {
         if ime.reset_seq.is_some() { let _ = self.ime_state(); }
         if self.typing_on_canvas() {
-            if ime.reset_seq.is_some_and(|seq| seq < self.ime_reset_seq) { return self.empty_batch(); }
+            if ime.reset_seq.is_some_and(|seq| seq < self.ime_reset_seq) { return UiEventOutcome::default(); }
             if ime.dropped {
-                if self.canvas_text.has_open_word() {
-                    let out = self.send_canvas_text_raw(layer_ui::TextAction::FinishMarked, now_ns);
-                    return self.finalize_batch(out, BatchEndCause::Other);
-                }
-                return self.empty_batch();
+                return if self.canvas_text.has_open_word() { self.send_canvas_text_raw(layer_ui::TextAction::FinishMarked, now_ns) } else { UiEventOutcome::default() };
             }
             let ime_reset = ime.reset_seq.map(|_| self.last_owner_reset);
-            let out = self.send_canvas_text_raw(layer_ui::TextAction::Write { write: ime_write(ime, ime_reset) }, now_ns);
-            return self.finalize_batch(out, BatchEndCause::Other);
+            return self.send_canvas_text_raw(layer_ui::TextAction::Write { write: ime_write(ime, ime_reset) }, now_ns);
         }
-        if !self.text_input_active() || ime.reset_seq.is_some_and(|seq| seq != self.ime_reset_seq) { return self.empty_batch(); }
-        let Some(owner) = self.focused_input_owner() else { return self.empty_batch(); };
+        if !self.text_input_active() || ime.reset_seq.is_some_and(|seq| seq != self.ime_reset_seq) { return UiEventOutcome::default(); }
+        let Some(owner) = self.focused_input_owner() else { return UiEventOutcome::default(); };
         let win = self.dispatch_focused_input(&owner, ComponentInput::Ime(ime), now_ns);
-        self.finish_outcome(win, now_ns)
+        self.assemble_outcomes([(None, win)], now_ns)
+    }
+    pub fn ime_event(&mut self, ime: &ImeEvent, now_ns: u64) -> UiEventOutcome {
+        let out = self.ime_event_raw(ime, now_ns);
+        self.finalize_batch(out, BatchEndCause::Other)
     }
     fn build_live_semantics(&self, transform_offset: impl Fn(ctk_scene::TransformId) -> Option<[f32; 2]> + Copy) -> ctk::component::SemanticLayout<ComponentKey> {
         let (tree, root) = a11y::new_tree_builder(&self.state);

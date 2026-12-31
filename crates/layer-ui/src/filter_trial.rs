@@ -521,11 +521,9 @@ impl<R: CanvasRenderer> UiSession<R> {
     }
 
     pub(crate) fn set_filter_trial_scope(&mut self, serial: u64, scope: FilterScope) -> Result<u32, String> {
-        let (site, edited, draft, effect_id) = {
+        {
             let Some(trial) = &self.filter_trial else { return Ok(0) };
-            if trial.serial != serial {
-                return Ok(0);
-            }
+            if trial.serial != serial { return Ok(0); }
             if trial.plan.availability.fixed {
                 return Err(self.localization().text(MessageId::RESOURCES_ERROR_INVALID_LAYER_PROPERTY).to_string());
             }
@@ -535,15 +533,16 @@ impl<R: CanvasRenderer> UiSession<R> {
             if scope == FilterScope::WholeImage && !trial.plan.availability.whole_enabled() {
                 return Err(trial.plan.availability.whole_reason.as_deref().unwrap_or("Unavailable").to_string());
             }
-            if trial.plan.scope == Some(scope) {
-                return Ok(0);
-            }
+            if trial.plan.scope == Some(scope) { return Ok(0); }
+        }
+        self.defer_retire_controls_str(control_offers::RetireEnd::Finish, |s, e| s.holds_filter_trial(e, serial))?;
+        let _ = self.cancel_filter_handle_drag();
+        let (site, edited, draft, effect_id) = {
+            let Some(trial) = &self.filter_trial else { return Ok(0) };
             let draft = trial.draft().clone();
             let effect_id = trial.edited.is_none().then(|| trial.candidate.artwork.effects.id(trial.plan.effect)).flatten();
             (trial.site.clone(), trial.edited, draft, effect_id)
         };
-        self.clear_trial_effect_gesture();
-        let _ = self.cancel_filter_handle_drag();
         let (plan, candidate) = self.replan_filter_trial(&site, edited, Some(scope), draft, effect_id)?;
         self.filter_trial_plan_generation = self.filter_trial_plan_generation.wrapping_add(1).max(1);
         let had_mask = self.filter_trial.as_ref().is_some_and(|trial| trial.plan.has_mask());
@@ -575,11 +574,12 @@ impl<R: CanvasRenderer> UiSession<R> {
     }
 
     pub(crate) fn discard_filter_trial_internal(&mut self) -> u32 {
-        let Some(trial) = self.filter_trial.take() else { return 0 };
-        let invalid = self.invalidate_controls(
+        let Some(serial) = self.filter_trial.as_ref().map(|t| t.serial) else { return 0 };
+        let cancelled = self.retire_controls(control_offers::RetireEnd::Cancel, |s, e| s.holds_filter_trial(e, serial)).map_or(0, |c| c.regions);
+        let Some(trial) = self.filter_trial.take() else { return cancelled };
+        let invalid = cancelled | self.invalidate_controls(
             control_offers::SurfaceMask::SETTINGS_BAR | control_offers::SurfaceMask::PHONE_RAILS,
         );
-        self.clear_trial_effect_gesture();
         if self.eyedropper.calibration.as_ref().is_some_and(|c| c.trial_serial == Some(trial.serial))
             || self.targeted_curve.as_ref().is_some_and(|t| t.trial_serial == Some(trial.serial))
         {
@@ -617,8 +617,8 @@ impl<R: CanvasRenderer> UiSession<R> {
                     return Ok(reconciled);
                 }
                 self.require_filter_trial_admissible()?;
+                self.defer_retire_controls_str(control_offers::RetireEnd::Finish, |s, e| s.holds_filter_trial(e, serial))?;
                 self.apply_latest_effect()?;
-                self.clear_trial_effect_gesture();
                 if let Some(trial) = self.filter_trial.as_mut() {
                     trial.handle_drag = None;
                 }

@@ -1554,9 +1554,13 @@ impl<R: CanvasRenderer> UiSession<R> {
                     && !matches!(kind, SelectionTool::Rectangle | SelectionTool::Ellipse | SelectionTool::Polygon | SelectionTool::Brush | SelectionTool::Tonal) {
                     return Err("Invalid geometric selection tool".into());
                 }
+                if let LayerCanvasTool::Figure { shape: FigureShape::Line, paint } = tool && paint != FigurePaint::Outline {
+                    return Err("Lines only support an outline".into());
+                }
                 self.objects.layer_move = false;
                 self.layer_interaction.vector_transform_return = None;
                 if matches!(tool, LayerCanvasTool::Transform | LayerCanvasTool::Move) && self.object_target_for(tool).is_some() {
+                    self.retire_for_choice_str()?;
                     self.cancel_layer_gesture()?;
                     return self.object_tool(tool);
                 }
@@ -1569,13 +1573,11 @@ impl<R: CanvasRenderer> UiSession<R> {
                 if tool == LayerCanvasTool::RefineEdge {
                     return self.begin_refine_edge();
                 }
+                self.retire_for_choice_str()?;
                 if let LayerCanvasTool::Ruler { kind } = tool {
                     self.choose_ruler_kind(kind);
                 }
                 if let LayerCanvasTool::Figure { shape, paint } = tool {
-                    if shape == FigureShape::Line && paint != FigurePaint::Outline {
-                        return Err("Lines only support an outline".into());
-                    }
                     self.layer_interaction.figure = (shape, paint);
                 }
                 self.cancel_layer_gesture()?;
@@ -1590,8 +1592,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                 if let LayerCanvasTool::Gradient {shape}=tool {
                     self.layer_interaction.gradient.shape=shape;
                 }
-                self.cancel_vector_color_scrub();
-                self.cancel_vector_width_scrub();
+                if !self.color_history.has_contact() { self.cancel_vector_color_scrub(); }
                 self.set_canvas_tool(tool);
                 self.refresh_tools();
             }
@@ -1811,7 +1812,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                         layer.alpha_locked = if let LayerAction::AlphaLock { value, .. } = lock { value } else { !layer.alpha_locked };
                     }
                     LayerAction::AddMask { replace, .. } => {
-                        let _ = self.cancel_active_tool_slider();
+                        self.defer_retire_controls_str(control_offers::RetireEnd::Finish, Self::holds_tool)?;
                         self.set_canvas_tool(LayerCanvasTool::Paint); self.refresh_tools();
                         if let Some(mask) = &layer.mask && !replace {
                             let mut working = self.engine.document().working.clone();
@@ -2586,14 +2587,11 @@ impl<R: CanvasRenderer> UiSession<R> {
     }
 
     pub(super) fn cancel_layer_gesture(&mut self) -> Result<bool, String> {
-        let tool_slider = self.cancel_active_tool_slider();
         if self.cancel_selection_contact() { return Ok(true); }
         let tonal=self.cancel_tonal();
-        let effect = self.cancel_effect_gesture()?;
         let typing_press = self.take_back_letters()? || self.typing.cancel_press();
         let sweep = self.cancel_visibility_sweep()?;
-        let sdr = self.cancel_sdr_gesture()?;
-        let transform = self.cancel_object_interaction()? || self.cancel_transform()? || self.cancel_vector_move() | self.cancel_vector_path() | self.cancel_vector_points() | self.cancel_vector_correct() | self.cancel_vector_width_scrub();
+        let transform = self.cancel_object_interaction()? || self.cancel_transform()? || self.cancel_vector_move() | self.cancel_vector_path() | self.cancel_vector_points() | self.cancel_vector_correct();
         if transform { self.typing.clear_taps(); }
         self.cancel_ruler_gesture();
         let matching = self.cancel_match_picture();
@@ -2607,7 +2605,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         self.restore_fill_cancel();
         self.layer_interaction.fill_texture = None;
         if self.layer_interaction.path.is_empty() {
-            return Ok(tool_slider || tonal || selection || region || transform || effect || typing_press || sweep || sdr || matching || prompt || shape_drag);
+            return Ok(tonal || selection || region || transform || typing_press || sweep || matching || prompt || shape_drag);
         }
         if let Some((id, original)) = self.layer_interaction.original.take() {
             self.engine

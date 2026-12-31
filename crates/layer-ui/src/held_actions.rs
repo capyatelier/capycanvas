@@ -478,7 +478,7 @@ impl<R: CanvasRenderer> UiSession<R> {
 
     pub(super) fn holds_ready(&self, target: Option<&UiAction>, settled: bool, at_front: bool) -> bool {
         let idle = if at_front { !self.paint_contact_busy() && !self.pen_contact && self.live_contact_idle(false) } else { self.require_idle().is_ok() };
-        let deferred = |action: &UiAction| if at_front { self.live_defers(action) } else { self.defers(action) };
+        let deferred = |action: &UiAction| self.conflicts(self.action_edit_places(action)) || if at_front { self.live_defers(action) } else { self.defers(action) };
         idle && !self.picking_contact() && !self.operation.active()
             && !self.interaction.pointer.is_some_and(|pointer| pointer.navigation.is_some())
             && !self.interaction.restores.iter().any(|&r| deferred(&Self::restore_action(r)))

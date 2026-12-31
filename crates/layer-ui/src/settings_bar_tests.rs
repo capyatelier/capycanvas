@@ -1498,11 +1498,12 @@ fn settings_bar_context_retirement_ends_held_contacts_and_ignores_late_cancel() 
         target.edit_action(GradientEdit::Stop { index: None, position: 0.75, color: None, remove: false }, None),
     )).unwrap();
     assert!(s.layer_interaction.gradient_before.is_some());
-    assert_ne!(s.tool_gradient().stops, before_stops);
+    let moved_stops = s.tool_gradient().stops.clone();
+    assert_ne!(moved_stops, before_stops);
 
     invoke(&mut s, CommandId::Brush);
     assert!(s.layer_interaction.gradient_before.is_none());
-    assert_eq!(s.tool_gradient().stops, before_stops);
+    assert_eq!(s.tool_gradient().stops, moved_stops);
     assert_eq!(s.engine.checkpoint(), before_checkpoint);
     assert!(!s.command(CommandId::Undo).enabled);
     let late = s.dispatch(ControlInput::cancel(cid1)).unwrap();
@@ -1512,20 +1513,21 @@ fn settings_bar_context_retirement_ends_held_contacts_and_ignores_late_cancel() 
     s.dispatch(UiAction::Layer {
         action: LayerAction::Tool { tool: LayerCanvasTool::Gradient { shape: layer_core::GradientShape::Linear } },
     }).unwrap();
+    assert_eq!(s.tool_gradient().stops, moved_stops);
     let grad_ref2 = s.test_controls().find_action(ControlSurface::SettingsBar, &target.edit_action(GradientEdit::Reset, None)).unwrap();
     let cid2 = UiSession::<Recorder>::test_contact_id(2);
     s.dispatch(ControlInput::down(
         grad_ref2,
         cid2,
         s.state.phone.turn_generation,
-        target.edit_action(GradientEdit::Stop { index: None, position: 0.5, color: None, remove: false }, None),
+        target.edit_action(GradientEdit::Stop { index: None, position: 0.4, color: None, remove: false }, None),
     )).unwrap();
     s.dispatch(ControlInput::moved(
         cid2,
-        target.edit_action(GradientEdit::Stop { index: None, position: 0.75, color: None, remove: false }, None),
+        target.edit_action(GradientEdit::Stop { index: None, position: 0.65, color: None, remove: false }, None),
     )).unwrap();
     assert!(s.layer_interaction.gradient_before.is_some());
-    let retired = s.dispatch(UiAction::Customize {
+    let _ = s.dispatch(UiAction::Customize {
         action: CustomizationAction::SetBarSettings {
             key: "gradient".into(),
             entries: vec![
@@ -1534,17 +1536,26 @@ fn settings_bar_context_retirement_ends_held_contacts_and_ignores_late_cancel() 
             ],
         },
     }).unwrap();
-    assert_ne!(retired.regions & regions::DOCUMENT, 0);
+    assert!(s.layer_interaction.gradient_before.is_some());
+    s.dispatch(ControlInput::moved(
+        cid2,
+        target.edit_action(GradientEdit::Stop { index: None, position: 0.85, color: None, remove: false }, None),
+    )).unwrap();
+    s.dispatch(ControlInput::up(
+        cid2,
+        target.edit_action(GradientEdit::Stop { index: None, position: 0.85, color: None, remove: false }, None),
+    )).unwrap();
     assert!(s.layer_interaction.gradient_before.is_none());
-    assert_eq!(s.tool_gradient().stops, before_stops);
+    let second_stops = s.tool_gradient().stops.clone();
+    assert!(second_stops.iter().any(|stop| (stop.position - 0.85).abs() < 1e-3));
     let bar_stops = s.state.settings_bar.as_ref().unwrap().items.iter().find_map(|item| match &item.option {
         ToolOption::Gradient(c) => match &c.value {
             layer_core::EffectValue::Gradient(g) => Some(g.stops.clone()),
             _ => None,
         },
         _ => None,
-    }).expect("gradient bar view after context retirement");
-    assert_eq!(bar_stops, before_stops, "retired same-key view is built from restored gradient");
+    }).expect("gradient bar view after hiding Reverse");
+    assert_eq!(bar_stops, second_stops);
     let late2 = s.dispatch(ControlInput::cancel(cid2)).unwrap();
     assert_eq!(late2.regions, 0);
 
@@ -2304,7 +2315,7 @@ fn selection_bar_changes_keep_tolerance_and_softness_live_while_transform_end_re
     sw.dispatch(ControlInput::moved(cid, UiAction::ToolSettingContact { id: "tolerance".into(), phase: ContactPhase::Move, value: Some(0.6), gesture_id: 0 })).unwrap();
     invoke(&mut sw, CommandId::Pen);
     assert!(sw.controls.active_setting.is_none());
-    assert!((sw.region_tools.tolerance - initial_tol).abs() < 1e-3, "tool switch restores held tolerance via cancel_layer_gesture");
+    assert!((sw.region_tools.tolerance - 0.6).abs() < 1e-3, "tool switch finishes held tolerance at its last value");
     let late = sw.dispatch(ControlInput::up(cid, UiAction::ToolSettingContact { id: "tolerance".into(), phase: ContactPhase::Up, value: Some(0.6), gesture_id: 0 })).unwrap();
     assert_eq!(late.regions, 0);
 
@@ -2333,6 +2344,11 @@ fn selection_bar_changes_keep_tolerance_and_softness_live_while_transform_end_re
             "undo" => { invoke(&mut s, CommandId::Undo); }
             _ => unreachable!(),
         }
+        if mode == "transform-button" && s.content_bounds.baking() {
+            let output = transform_pixels::completed_bake(&transform_pixels::frozen_plan(&s));
+            transform_pixels::bake_reply(&mut s, Ok(layer_render::SnapshotResult::TransformPixels(output)));
+            s.frame(10, 10).unwrap();
+        }
         if mode == "undo" {
             assert!(s.operation.active(), "undo: transform stays open");
             assert!(s.state.tool_settings.iter().find(|f| f.id == "transform_angle").unwrap().value.abs() < 1e-3, "undo: held angle reverted to cursor");
@@ -2341,7 +2357,8 @@ fn selection_bar_changes_keep_tolerance_and_softness_live_while_transform_end_re
             assert!(!s.operation.active(), "{mode}: transform ended");
         }
         assert!(s.controls.active_setting.is_none(), "{mode}: nothing left held");
-        assert_eq!(s.engine.undo_len(), undo_before, "{mode}: held angle reverted before finishing so no transform committed");
+        let expected_undo = undo_before + usize::from(mode == "transform-button");
+        assert_eq!(s.engine.undo_len(), expected_undo, "{mode}: transform-button applies held angle; escape and undo revert it");
         let late = s.dispatch(ControlInput::cancel(cid)).unwrap();
         assert_eq!(late.regions, 0);
     }

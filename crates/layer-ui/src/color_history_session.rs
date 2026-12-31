@@ -149,12 +149,9 @@ impl<R: CanvasRenderer> UiSession<R> {
         }
         self.paint_restored(mask)
     }
-    pub(crate) fn end_color_contact_by_id(&mut self, id: ContactId, cancel: bool) -> Result<Option<UiChange>, String> {
-        let Some(scope) = self.color_history.contact.as_ref().and_then(|c| c.scope).filter(|s| s.contact() == Some(id)) else {
-            return Ok(None);
-        };
-        let phase = if cancel { ContactPhase::Cancel } else { ContactPhase::Up };
-        let (regions, wake) = self.color_contact_owned(phase, Some(scope))?;
+    pub(crate) fn end_color_contact_held(&mut self, cancel: bool) -> Result<Option<UiChange>, String> {
+        let Some(scope) = self.color_history.contact.as_ref().map(|c| c.scope) else { return Ok(None); };
+        let (regions, wake) = self.color_contact_owned(if cancel { ContactPhase::Cancel } else { ContactPhase::Up }, scope)?;
         Ok(Some(self.changed(regions | regions::BRUSH, wake)))
     }
     pub(super) fn color_contact(&mut self, phase: ContactPhase) -> Result<(u32, bool), String> {

@@ -78,8 +78,8 @@ pub(crate) struct Bubbles {
 }
 
 impl Bubbles {
-    pub(crate) fn ring_contact(&self) -> Option<(Option<ContactId>, &'static str)> { self.ring.map(|r| (r.contact, r.setting)) }
     pub(crate) fn wheel_contact(&self) -> Option<(Option<ContactId>, bool)> { self.wheel.map(|w| (w.contact, w.part.is_some())) }
+    pub(super) fn ring_info(&self) -> Option<(u32, &'static str, u64, Option<ContactId>)> { self.ring.map(|r| (r.id, r.setting, r.gesture_id, r.contact)) }
     pub(crate) fn has_wheel(&self) -> bool { self.wheel.is_some() }
     pub(super) fn moving(&self)->bool {self.drag.is_some()||self.pending_drag.is_some()}
     pub(super) fn chrome_in_motion(&self)->bool {self.moving()||self.desk.moving()||self.ring.is_some()||self.wheel.is_some()}
@@ -238,15 +238,11 @@ impl<R: CanvasRenderer> UiSession<R> {
     }
 
     pub(crate) fn reset_bubbles(&mut self) -> Result<UiChange, String> {
-        let mut change = if let Some(ring) = self.bubble_state.ring {
-            self.bubble_ring(ring.id, ContactPhase::Cancel, [0.; 2], ring.contact)?
-        } else { UiChange::default() };
-        if let Some(restored) = self.cancel_bubble_wheel()? {
-            change.regions |= restored.regions;
-            change.canvas_wake |= restored.canvas_wake;
-            change.presentation_wake |= restored.presentation_wake;
-            change.revision = change.revision.max(restored.revision);
-        }
+        let change = match self.retire_controls(control_offers::RetireEnd::Finish, |_, e| matches!(e.owner, control_offers::Owner::Ring | control_offers::Owner::Wheel)) {
+            Ok(c) => c,
+            Err(GateError::Failed(e)) => return Err(e),
+            Err(GateError::Deferred) => UiChange::default(),
+        };
         self.bubble_state = Bubbles { stroke: self.bubble_state.stroke, ..Bubbles::default() };
         Ok(change)
     }
@@ -276,17 +272,15 @@ impl<R: CanvasRenderer> UiSession<R> {
         Ok(change)
     }
 
-    pub(crate) fn end_bubble_contact_by_id(&mut self, id: ContactId, cancel: bool) -> Result<Option<UiChange>, String> {
-        if let Some(ring) = self.bubble_state.ring.take_if(|r| r.contact == Some(id)) {
-            return Ok(Some(self.finish_bubble_ring(ring, cancel, None)?));
-        }
-        if self.bubble_state.wheel.as_ref().is_some_and(|w| w.contact == Some(id)) {
-            let phase = if cancel { ContactPhase::Cancel } else { ContactPhase::Up };
-            let mut change = self.finish_bubble_wheel(phase)?;
-            change.regions |= regions::BRUSH;
-            return Ok(Some(change));
-        }
-        Ok(None)
+    pub(super) fn end_bubble_ring(&mut self, cancel: bool) -> Result<Option<UiChange>, String> {
+        self.bubble_state.ring.take().map(|ring| self.finish_bubble_ring(ring, cancel, None)).transpose()
+    }
+
+    pub(super) fn end_bubble_wheel(&mut self, cancel: bool) -> Result<Option<UiChange>, String> {
+        if self.bubble_state.wheel.is_none() { return Ok(None); }
+        let mut change = self.finish_bubble_wheel(if cancel { ContactPhase::Cancel } else { ContactPhase::Up })?;
+        change.regions |= regions::BRUSH;
+        Ok(Some(change))
     }
 
     pub fn bubble_grab(&self, grab: BubbleGrab, held: bool) -> Option<BubbleGrab> {
@@ -370,6 +364,12 @@ impl<R: CanvasRenderer> UiSession<R> {
         let narrow = self.narrow();
         let pair = self.pair_beads();
         let hdr = self.hdr_color_bubbles();
+        if self.bubble_state.ring.is_some_and(|ring| !self.state.workspace.layout.bubbles.show_sliders || self.state.workspace.layout.bubbles.get(ring.id).is_none()) {
+            self.try_retire_controls(control_offers::RetireEnd::Finish, |_, e| e.owner == control_offers::Owner::Ring);
+        }
+        if self.bubble_state.wheel.is_some_and(|w| self.state.workspace.layout.bubbles.get(w.id).is_none()) {
+            self.try_retire_controls(control_offers::RetireEnd::Finish, |_, e| e.owner == control_offers::Owner::Wheel);
+        }
         let layout = &self.state.workspace.layout.bubbles;
         let state = &mut self.bubble_state;
         for open in [&mut state.pill, &mut state.card] {
@@ -379,9 +379,6 @@ impl<R: CanvasRenderer> UiSession<R> {
         }
         if state.halo.is_some_and(|(id, _)| !layout.show_sliders || layout.get(id).is_none()) {
             state.halo = None;
-        }
-        if state.ring.is_some_and(|ring| !layout.show_sliders || layout.get(ring.id).is_none()) {
-            state.ring = None;
         }
         if state.chooser.is_some_and(|c| layout.get(c.id).is_none()) {
             state.chooser = None;
@@ -397,8 +394,7 @@ impl<R: CanvasRenderer> UiSession<R> {
 
     pub(super) fn commit_removed_color_bubble(&mut self) -> u32 {
         if self.bubble_state.wheel.is_some_and(|wheel| self.state.workspace.layout.bubbles.get(wheel.id).is_none()) {
-            self.bubble_state.wheel = None;
-            self.commit_color_contact(None)
+            self.retire_controls(control_offers::RetireEnd::Finish, |_, e| e.owner == control_offers::Owner::Wheel).map_or(0, |c| c.regions)
         } else { 0 }
     }
 
@@ -807,15 +803,13 @@ impl<R: CanvasRenderer> UiSession<R> {
     }
 
     pub(crate) fn close_halo(&mut self) -> bool {
-        if self.bubble_state.ring.take().is_some() {
-            self.cancel_active_live_slider();
-        }
+        self.try_retire_controls(control_offers::RetireEnd::Finish, |_, e| e.owner == control_offers::Owner::Ring);
         self.bubble_state.halo.take().is_some()
     }
 
     fn set_halo(&mut self, id: Option<u32>) {
-        if self.bubble_state.ring.take().is_some() {
-            self.cancel_active_live_slider();
+        if self.bubble_state.ring.is_some_and(|r| Some(r.id) != id) {
+            self.try_retire_controls(control_offers::RetireEnd::Finish, |_, e| e.owner == control_offers::Owner::Ring);
         }
         self.bubble_state.halo = id.map(|id| (id, self.state.brush.preset));
     }
@@ -868,9 +862,12 @@ impl<R: CanvasRenderer> UiSession<R> {
                 if self.deferred_contact_ended(contact) {
                     return Ok(UiChange::default());
                 }
-                let Some(cancelled) = self.end_bubble_contact_by_id(contact, true)? else {
+                let cancelled = self.retire_controls(control_offers::RetireEnd::Cancel, |_, e| {
+                    matches!(e.owner, control_offers::Owner::Ring | control_offers::Owner::Wheel) && e.id == Some(contact)
+                })?;
+                if cancelled.regions == 0 {
                     return Ok(UiChange::default());
-                };
+                }
                 let mut next = self.bubble_action(*then)?;
                 next.regions |= cancelled.regions;
                 next.canvas_wake |= cancelled.canvas_wake;

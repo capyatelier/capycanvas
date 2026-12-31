@@ -1230,3 +1230,104 @@ fn quick_mask_overlay_opacity_cancel_restores_value_and_releases_drawing_place()
     assert!(s.dispatch(ControlInput::up(id2, act(ContactPhase::Up, 0.25))).unwrap().control_admitted);
     assert!((mask_opacity(&s) - 0.25).abs() < 1e-3);
 }
+
+#[test]
+fn filter_trial_sigma_cancel_restores_value_keeps_trial_open_and_ignores_late_lost() {
+    use crate::control_offers::{ContactId, ControlInput, ControlSurface};
+    use crate::{ContactPhase, EffectAction, NumericOperation, Platform, UiAction};
+    use layer_core::EffectValue;
+
+    let cid = |serial| ContactId::new(33, std::num::NonZeroU64::new(serial).unwrap());
+    let mut s = crate::session::test_support::session(Platform::Gtk);
+    s.frame(1, 1).unwrap();
+    s.dispatch(UiAction::Effect { action: EffectAction::TryFilter { effect: "gaussian_blur".into() } }).unwrap();
+    s.frame(2, 2).unwrap();
+    let sigma_of = |s: &crate::UiSession<crate::session::test_support::Recorder>| {
+        s.state().settings_bar.as_ref().unwrap().items.iter().find_map(|item| match &item.option {
+            crate::ToolOption::Property { layer, control, .. } if control.key == "sigma" => match control.value {
+                EffectValue::Number(v) => Some((*layer, v)),
+                _ => None,
+            },
+            _ => None,
+        }).expect("sigma property")
+    };
+    let (layer, initial_sigma) = sigma_of(&s);
+    let act = |phase, val: f64| UiAction::Effect {
+        action: EffectAction::Gesture {
+            phase,
+            action: Box::new(EffectAction::Number {
+                layer,
+                key: "sigma".into(),
+                operation: NumericOperation::Value { value: val },
+            }),
+        },
+    };
+    let sigma_ref = s.test_controls().find_action(ControlSurface::SettingsBar, &act(ContactPhase::Down, 0.0)).unwrap();
+    let id1 = cid(1);
+    assert!(s.dispatch(ControlInput::down(sigma_ref, id1, 0, act(ContactPhase::Down, 6.0))).unwrap().control_admitted);
+    assert!(s.dispatch(ControlInput::moved(id1, act(ContactPhase::Move, 14.0))).unwrap().control_admitted);
+    s.frame(50, 50).unwrap();
+    assert!((sigma_of(&s).1 - 14.0).abs() < 1e-3);
+
+    assert!(s.dispatch(ControlInput::cancel(id1)).unwrap().control_admitted);
+    assert!(s.state().settings_bar.as_ref().is_some_and(crate::CanvasBarView::is_trial));
+    assert!((sigma_of(&s).1 - initial_sigma).abs() < 1e-3);
+    assert!(!s.dispatch(ControlInput::lost(id1)).unwrap().control_admitted);
+    assert!((sigma_of(&s).1 - initial_sigma).abs() < 1e-3);
+}
+
+#[test]
+fn blur_leaves_held_size_and_wheel_alive_through_refused_strength_and_lost_ends() {
+    use crate::control_offers::{ContactId, ControlInput, ControlSurface};
+    use crate::{ColorAction, ColorContactKind, ColorContactScope, ColorWheelPart, ContactPhase, Platform, UiAction, UiInput};
+
+    let cid = |stream, serial| ContactId::new(stream, std::num::NonZeroU64::new(serial).unwrap());
+    let mut s = crate::session::test_support::session(Platform::Gtk);
+    s.frame(1, 1).unwrap();
+    let size_down = |v| UiAction::ToolSettingContact { id: "size".into(), phase: ContactPhase::Down, value: v, gesture_id: 0 };
+    let str_down = |v| UiAction::ToolSettingContact { id: "opacity".into(), phase: ContactPhase::Down, value: v, gesture_id: 0 };
+    let controls = s.test_controls();
+    let size_ref = controls.find_action(ControlSurface::Toolbar, &size_down(None)).unwrap();
+    let str_ref = controls.find_action(ControlSurface::Toolbar, &str_down(None)).unwrap();
+
+    let id_size = cid(34, 1);
+    let id_wheel = cid(35, 1);
+    let id_str = cid(36, 1);
+    let before_color = s.state().colors.definition();
+
+    assert!(s.dispatch(ControlInput::down(size_ref, id_size, 0, size_down(None))).unwrap().control_admitted);
+    assert!(s.dispatch(ControlInput::moved(id_size, UiAction::ToolSettingContact { id: "size".into(), phase: ContactPhase::Move, value: Some(46.0), gesture_id: 0 })).unwrap().control_admitted);
+    let wheel_scope = ColorContactScope::new(1, s.color_edit_context(), ColorContactKind::Wheel).with_contact(Some(id_wheel));
+    s.dispatch(UiAction::ScopedColorContact {
+        scope: wheel_scope,
+        phase: ContactPhase::Down,
+        action: Some(ColorAction::PickWheel { part: ColorWheelPart::Field, point: [85.0, 35.0], size: 120.0 }),
+    }).unwrap();
+    let moved_color = s.state().colors.definition();
+    assert_ne!(moved_color, before_color);
+
+    let opacity_before = s.state().brush.opacity;
+    assert!(!s.dispatch(ControlInput::down(str_ref, id_str, 0, str_down(Some(0.25)))).unwrap().control_admitted);
+    assert!(!s.dispatch(ControlInput::up(id_str, UiAction::ToolSettingContact { id: "opacity".into(), phase: ContactPhase::Up, value: Some(0.25), gesture_id: 0 })).unwrap().control_admitted);
+    assert!((s.state().brush.opacity - opacity_before).abs() < 1e-3);
+
+    s.input(UiInput::Blur).unwrap();
+    assert!(s.has_active_contact(id_size));
+    assert!(s.has_active_contact(id_wheel));
+    assert!((s.state().brush.diameter - 46.0).abs() < 0.5);
+    assert_eq!(s.state().colors.definition(), moved_color);
+
+    assert!(s.dispatch(ControlInput::lost(id_size)).unwrap().control_admitted);
+    assert!(s.dispatch(ControlInput::lost(id_wheel)).unwrap().control_admitted);
+    s.input(UiInput::Blur).unwrap();
+    assert!((s.state().brush.diameter - 46.0).abs() < 0.5);
+    assert_eq!(s.state().colors.definition(), moved_color);
+    assert!(!s.dispatch(ControlInput::lost(id_size)).unwrap().control_admitted);
+    assert!(!s.dispatch(ControlInput::lost(id_wheel)).unwrap().control_admitted);
+
+    let id_fresh = cid(34, 2);
+    let size_ref2 = s.test_controls().find_action(ControlSurface::Toolbar, &size_down(None)).unwrap();
+    assert!(s.dispatch(ControlInput::down(size_ref2, id_fresh, 0, size_down(Some(24.0)))).unwrap().control_admitted);
+    assert!(s.dispatch(ControlInput::up(id_fresh, UiAction::ToolSettingContact { id: "size".into(), phase: ContactPhase::Up, value: Some(24.0), gesture_id: 0 })).unwrap().control_admitted);
+    assert!((s.state().brush.diameter - 24.0).abs() < 0.5);
+}

@@ -241,6 +241,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         else { Err(DocumentTransportRefusal::SwitchOperation.message(self.localization()).to_string()) }
     }
     pub fn hold_document_switch(&mut self) -> Result<DocumentSwitch, String> {
+        self.retire_controls_teardown();
         let _ = self.discard_trial_internal();
         self.let_go_of_finger_object(true);
         self.release_switch_contacts();
@@ -283,7 +284,6 @@ impl<R: CanvasRenderer> UiSession<R> {
         self.painted_selections.renderer_replaced();
         self.discard_mode_actions();
         self.reset_filter_previews();
-        self.cancel_active_live_slider();
         self.edit_last_stroke.outline = None;
     }
 
@@ -302,7 +302,7 @@ impl<R: CanvasRenderer> UiSession<R> {
     }
 
     pub(super) fn finish_document_retirement(&mut self) {
-        self.disable_edit_last_stroke();
+        self.disable_edit_last_stroke(control_offers::RetireEnd::Finish);
         self.finish_parking_capture();
         self.release_idle_document_buffers();
         self.retire_renderer_work();
@@ -312,7 +312,7 @@ impl<R: CanvasRenderer> UiSession<R> {
     }
 
     pub fn park_document(&mut self) -> Result<layer_core::raster_storage::RetainedTiles, String> {
-        self.clear_trial_effect_gesture();
+        self.retire_controls_teardown();
         if !self.can_park_document() {
             return Err("Finish the current operation before switching drawings".into());
         }
@@ -578,6 +578,7 @@ impl<R: CanvasRenderer> UiSession<R> {
     /// has stopped new canvas input. Unsubmitted samples are discarded; only
     /// completed raster captures can supply recovery pixels.
     pub fn suspend_renderer(&mut self) -> Result<UiChange, String> {
+        self.retire_controls_teardown();
         let interrupted_selection = self.painting_selection();
         let abandoned = self.abandon_touch_contacts()?;
         let retired_regions = abandoned.change.regions | self.input(UiInput::Blur)?.change.regions;
@@ -637,6 +638,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         if self.rendering_suspended {
             self.engine.recover_failed_rasters().map_err(error)?;
         }
+        self.retire_controls_teardown();
         self.discard_render_requests();
         self.retire_renderer_work();
         let previous = self.engine.replace_backend(renderer).map_err(error)?;

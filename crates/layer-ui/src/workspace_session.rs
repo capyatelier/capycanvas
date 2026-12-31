@@ -553,6 +553,10 @@ impl<R: CanvasRenderer> UiSession<R> {
         region.last_fill = self.region_tools.last_fill;
         let requests_before = self.state.requests.len();
         self.prepare_brush_tips(&mut brush, true)?;
+        let (brush_changed, tool_changed) = (prev_preset != active_preset || prev_tool != resolved_tool || prev_brush != next_brush, self.layer_interaction.tool != state.canvas_tool);
+        if brush_changed || tool_changed {
+            self.defer_retire_controls_str(control_offers::RetireEnd::Finish, |s, e| (brush_changed && s.holds_brush(e)) || (tool_changed && s.holds_tool(e)))?;
+        }
         let paint_color = state.colors.primary_for(&brush);
         self.engine.set_brush(brush.clone()).map_err(error)?;
         self.engine.set_paint_color(paint_color);
@@ -700,6 +704,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                 .unwrap_or(layer_core::DefaultBrushPreset::Eraser as u32);
             self.activate_brush_keeping_memory(native, true)?;
             if self.brush_settings.as_ref().is_some_and(|s| s.family == Some(crate::BrushSetFamily::Eraser)) {
+                self.defer_retire_controls_str(control_offers::RetireEnd::Finish, Self::holds_brush_editor)?;
                 self.brush_settings = None;
                 let _ = self.invalidate_controls(control_offers::SurfaceMask::BRUSH_SETTINGS);
             }

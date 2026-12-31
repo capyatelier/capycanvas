@@ -168,7 +168,7 @@ fn every_way_out_of_a_text_drag_ends_its_moving_picture() {
             leave(&mut drag);
             drag.frame();
             match way {
-                "lost focus" if kind == TextDragKind::OpenColor => (),
+                "lost focus" if matches!(kind, TextDragKind::OpenColor | TextDragKind::OpenSize) => (),
                 "Cancel" | "lost focus" | "another tool" => assert!(!drag.moves(), "{kind:?}: {way} ends the moving picture at once"),
                 "another drawing" => assert!(!drag.moves() || !drag.s.can_park_document(), "{kind:?}: the drawing is not put away during the drag"),
                 _ => (),

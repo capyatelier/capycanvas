@@ -77,8 +77,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                 extra_regions |= crate::regions::COMMANDS;
             }
             BrushSettingsAction::Close => {
-                self.cancel_active_live_slider();
-                self.cancel_active_live_curve();
+                extra_regions |= self.retire_controls(control_offers::RetireEnd::Finish, Self::holds_brush_editor)?.regions;
                 let was_anchored = self.brush_settings.as_ref().is_some_and(|s| s.anchored);
                 self.brush_settings = None;
                 extra_regions |= self.invalidate_controls(control_offers::SurfaceMask::BRUSH_SETTINGS);
@@ -392,8 +391,11 @@ impl<R: CanvasRenderer> UiSession<R> {
             }
             BrushSettingsAction::EditPenCurve { setting } => {
                 let (input, key) = words::curve_by(&setting).ok_or("This setting does not support that pen input")?;
-                self.cancel_active_live_curve();
-                let session = self.brush_settings.as_mut().ok_or("Brush Settings is closed")?;
+                if self.brush_settings.is_none() { return Err("Brush Settings is closed".into()); }
+                extra_regions |= self.retire_controls(control_offers::RetireEnd::Finish, |s, e| {
+                    e.owner == control_offers::Owner::BrushCurve && s.brush_settings.as_ref().and_then(|b| b.curve_drag.as_ref()).is_none_or(|d| d.key != key)
+                })?.regions;
+                let session = self.brush_settings.as_mut().unwrap();
                 (session.section, session.settled) = (BrushSettingsSection::Pen, None);
                 session.query.clear();
                 session.open_inputs.insert(input);
@@ -463,11 +465,12 @@ impl<R: CanvasRenderer> UiSession<R> {
                 if key.input() != input {
                     return Err("That curve belongs to another pen input".into());
                 }
-                let session = self.brush_settings.as_mut().ok_or("Brush Settings is closed")?;
-                session.curve_choice.insert(input, key);
-                self.cancel_active_live_curve();
+                if self.brush_settings.is_none() { return Err("Brush Settings is closed".into()); }
+                extra_regions |= self.retire_controls(control_offers::RetireEnd::Finish, |s, e| {
+                    e.owner == control_offers::Owner::BrushCurve && s.brush_settings.as_ref().and_then(|b| b.curve_drag.as_ref()).is_none_or(|d| d.key != key)
+                })?.regions;
                 if let Some(session) = self.brush_settings.as_mut() {
-                    session.curve_drag = None;
+                    session.curve_choice.insert(input, key);
                     session.curve_epoch = session.curve_epoch.wrapping_add(1);
                 }
                 self.reconfigure_active_brush()?;
@@ -1537,19 +1540,16 @@ impl<R: CanvasRenderer> UiSession<R> {
 
     pub(crate) fn finish_brush_curve_drag(&mut self, key: crate::BrushCurveKey) -> GateResult<bool> {
         let blocked = self.rendering_suspended || self.workspace_read_only() || self.workspace_transition;
-        let Some(drag) = self.brush_settings.as_mut().and_then(|s| s.curve_drag.take_if(|d| d.key == key)) else {
-            let canceled = self.cancel_active_live_curve();
-            self.refresh_brush_settings();
-            return Ok(canceled);
-        };
         let preset = self.state.brush.preset;
-        let changed = !blocked
-            && drag.preset == preset
-            && self.tools.curve_points(preset, key).ok().is_some_and(|stored| {
-                brush_settings::same_curve_points(&stored, &drag.baseline)
-                    && !brush_settings::same_curve_points(&drag.live_points, &drag.baseline)
-            });
-        if changed {
+        let will_commit = !blocked && self.brush_settings.as_ref().and_then(|s| s.curve_drag.as_ref())
+            .is_some_and(|d| d.key == key && d.preset == preset && self.tools.curve_points(preset, key).ok().is_some_and(|stored| {
+                brush_settings::same_curve_points(&stored, &d.baseline) && !brush_settings::same_curve_points(&d.live_points, &d.baseline)
+            }));
+        if will_commit { self.check_session_gate()?; }
+        let Some(drag) = self.brush_settings.as_mut().and_then(|s| s.curve_drag.take_if(|d| d.key == key)) else {
+            return Ok(false);
+        };
+        if will_commit {
             self.commit_brush_curve(preset, key, drag.live_points)?;
         } else {
             let _ = self.reconfigure_active_brush();

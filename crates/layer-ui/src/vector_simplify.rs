@@ -118,6 +118,8 @@ impl<R: CanvasRenderer> UiSession<R> {
             SimplifyPathsAction::Apply => {
                 self.require_document_idle()?;
                 if self.vector_simplify.as_ref().is_some_and(SimplifyDraft::working) { return Ok(()); }
+                if self.vector_simplify.is_none() { return Err("Simplify is not open".into()); }
+                self.defer_retire_controls_str(control_offers::RetireEnd::Finish, |s, e| s.holds_setting(e, SIMPLIFY_AMOUNT))?;
                 let (draft, _) = self.close_simplify_paths().ok_or("Simplify is not open")?;
                 let document = self.engine.document();
                 if document.is_locked(draft.layer) {
@@ -155,13 +157,14 @@ impl<R: CanvasRenderer> UiSession<R> {
     }
 
     pub(super) fn discard_simplify_paths(&mut self) -> u32 {
-        self.close_simplify_paths().map_or(0, |(_, regions)| regions)
+        if self.vector_simplify.is_none() { return 0; }
+        let cancelled = self.retire_controls(control_offers::RetireEnd::Cancel, |s, e| s.holds_setting(e, SIMPLIFY_AMOUNT)).map_or(0, |c| c.regions);
+        cancelled | self.close_simplify_paths().map_or(0, |(_, regions)| regions)
     }
 
     fn close_simplify_paths(&mut self) -> Option<(SimplifyDraft, u32)> {
         let draft = self.vector_simplify.take()?;
         self.clear_path_preview();
-        self.cancel_active_tool_slider();
         let regions = regions::DOCUMENT | regions::BRUSH | regions::COMMANDS
             | self.retire_settings_bar() | self.invalidate_controls(control_offers::SurfaceMask::PHONE_RAILS);
         self.refresh_commands();

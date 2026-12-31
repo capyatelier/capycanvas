@@ -96,11 +96,6 @@ impl<R: CanvasRenderer> UiSession<R> {
         Some(if redo { if can_redo { LocalStepHistory::Redo } else { LocalStepHistory::Disabled } }
             else if can_undo { LocalStepHistory::Undo } else { LocalStepHistory::Disabled })
     }
-    pub(super) fn retire_held_step_slider(&mut self) {
-        if let Some(surface) = self.controls.active_setting.as_ref().filter(|e| self.is_step_setting(&e.setting_id)).map(|e| e.surface) {
-            let _ = self.invalidate_controls(surface.bit());
-        }
-    }
     pub(super) fn restore_step_cursor(&mut self) -> Result<(), String> {
         if self.operation.transforming() { self.restore_transform_cursor() }
         else if self.cropping() { self.restore_crop_cursor(); Ok(()) }
@@ -116,8 +111,8 @@ impl<R: CanvasRenderer> UiSession<R> {
             else { Ok(()) };
         match local {
             LocalStepHistory::Disabled => Ok((0, false)),
-            LocalStepHistory::UndoSlider => { self.retire_held_step_slider(); Ok((BRUSH | DOCUMENT | COMMANDS, true)) }
-            LocalStepHistory::Undo => { self.retire_held_step_slider(); step(self, false)?; Ok((BRUSH | DOCUMENT | COMMANDS, true)) }
+            LocalStepHistory::UndoSlider => { self.defer_retire_controls_str(control_offers::RetireEnd::Cancel, Self::holds_step_slider)?; Ok((BRUSH | DOCUMENT | COMMANDS, true)) }
+            LocalStepHistory::Undo => { self.defer_retire_controls_str(control_offers::RetireEnd::Cancel, Self::holds_step_slider)?; step(self, false)?; Ok((BRUSH | DOCUMENT | COMMANDS, true)) }
             LocalStepHistory::Redo => { step(self, true)?; Ok((BRUSH | DOCUMENT | COMMANDS, true)) }
         }
     }

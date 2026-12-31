@@ -231,6 +231,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         let target = self.selection_masks.target().unwrap_or(SelectionTarget::Current);
         let original = Arc::new(self.mask_coverage(target)?);
         let source = self.edge_source();
+        self.retire_for_choice_str()?;
         self.cancel_layer_gesture()?;
         let doc = self.engine.document();
         let scope = source.map_or(SceneScope::All, |h| doc.scene().source_target(h).map_or(SceneScope::RawObjects(h), SceneScope::Raw));

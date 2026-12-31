@@ -1424,6 +1424,10 @@ impl EffectGesture {
     pub(super) fn is_trial(&self) -> bool {
         matches!(self.original, PropertyBaseline::Trial { .. })
     }
+    pub(super) fn trial_serial(&self) -> Option<u64> {
+        match self.original { PropertyBaseline::Trial { serial, .. } => Some(serial), _ => None }
+    }
+    pub(super) fn is_layer_opacity(&self) -> bool { self.layer_opacity }
     pub(super) fn is_text(&self) -> bool {
         matches!(self.original, PropertyBaseline::Text { .. })
     }
@@ -1445,11 +1449,6 @@ impl EffectAction {
 
 impl<R: CanvasRenderer> UiSession<R> {
     pub(super) fn effect_preview_waiting(&self) -> bool { self.effect_gesture.as_ref().is_some_and(|gesture| gesture.latest.is_some()) }
-    pub(super) fn clear_trial_effect_gesture(&mut self) {
-        if self.effect_gesture.as_ref().is_some_and(EffectGesture::is_trial) {
-            self.effect_gesture = None;
-        }
-    }
     pub(super) fn hold_scrub_value(&mut self, action: &EffectAction) -> bool {
         let (EffectAction::Set { layer, key, .. }
             | EffectAction::Number {

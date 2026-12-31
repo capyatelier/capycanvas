@@ -1709,7 +1709,7 @@ impl<R: CanvasRenderer> UiSession<R> {
     }
 
     pub fn discard_closed_document(&mut self, document: Document) -> UiChange {
-        self.clear_trial_effect_gesture();
+        self.retire_controls_teardown();
         if let Ok(abandoned) = self.abandon_touch_contacts() {
             self.defer_publication(abandoned.change);
         }

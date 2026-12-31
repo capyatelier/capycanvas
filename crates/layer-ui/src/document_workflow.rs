@@ -276,6 +276,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         prepared: PreparedColorTransition,
         mut swap: impl FnMut(&mut R),
     ) -> Result<UiChange, String> {
+        self.retire_controls_teardown();
         swap(self.renderer_mut());
         match self.commit_document_color_transition(prepared) {
             Ok(change) => Ok(change),

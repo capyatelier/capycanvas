@@ -233,7 +233,11 @@ impl<R: CanvasRenderer> UiSession<R> {
         receipt: BrushLibraryReceipt,
     ) -> Result<UiChange, String> {
         let (active_before, active_tool_before) = (self.state.brush.preset, self.state.brush.tool);
-        let brush_before = self.tools.brush_in_for(active_before, self.engine.document().composition().color.space, active_tool_before == Tool::Eraser).ok();
+        let space = self.engine.document().composition().color.space;
+        let brush_before = self.tools.brush_in_for(active_before, space, active_tool_before == Tool::Eraser).ok();
+        if tools.as_ref().is_some_and(|t| t.brush_in_for(active_before, space, active_tool_before == Tool::Eraser).ok() != brush_before) {
+            self.defer_retire_controls_str(control_offers::RetireEnd::Finish, Self::holds_brush)?;
+        }
         let at = self.sync_accept_brush_op(tools, tool_slots, &receipt);
         let publish_regions = self.publish_brush_op(receipt, at).unwrap_or(0);
         let _ = self.finish_tools_sync(active_before, active_tool_before, brush_before, false);
@@ -243,7 +247,11 @@ impl<R: CanvasRenderer> UiSession<R> {
 
     pub fn apply_tools_reload(&mut self, tools: ToolMemory, tool_slots: ToolSlotMemory) -> Result<UiChange, String> {
         let (active, active_tool) = (self.state.brush.preset, self.state.brush.tool);
-        let before_brush = self.tools.brush_in_for(active, self.engine.document().composition().color.space, active_tool == Tool::Eraser).ok();
+        let space = self.engine.document().composition().color.space;
+        let before_brush = self.tools.brush_in_for(active, space, active_tool == Tool::Eraser).ok();
+        if tools.brush_in_for(active, space, active_tool == Tool::Eraser).ok() != before_brush {
+            self.defer_retire_controls_str(control_offers::RetireEnd::Finish, Self::holds_brush)?;
+        }
         self.sync_reload_tools(tools, tool_slots);
         self.finish_tools_sync(active, active_tool, before_brush, true)?;
         Ok(self.changed(crate::regions::BRUSH | crate::regions::COMMANDS | crate::regions::HOST, false))
@@ -311,7 +319,6 @@ impl<R: CanvasRenderer> UiSession<R> {
             let committed = self.brush_history.commit_step(redo, step_id, &self.tools, at);
             let (named, arrived) = committed.as_ref().map(|step| (step.named.clone(), step.arrived.clone())).unwrap_or_default();
             if let Some(session) = self.brush_settings.as_mut() {
-                session.curve_drag = None;
                 session.curve_epoch = session.curve_epoch.wrapping_add(1);
                 session.naming = false;
                 session.renaming = None;
@@ -702,6 +709,9 @@ impl<R: CanvasRenderer> UiSession<R> {
         if let Some(picker) = picker {
             let needs_open = self.brush_settings.as_ref().is_none_or(|s| !s.anchored || s.picker != Some(picker));
             if needs_open {
+                if self.brush_settings.is_some() && let Ok(c) = self.retire_controls(control_offers::RetireEnd::Finish, Self::holds_brush_editor) {
+                    extra |= c.regions;
+                }
                 let prev = self.brush_settings.take();
                 let mut session = BrushSettingsSession {
                     page: LibraryPage::Library,
@@ -773,6 +783,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                 extra |= crate::regions::CUSTOMIZATION;
             }
         } else if self.brush_settings.as_ref().is_some_and(|s| s.anchored) {
+            if let Ok(c) = self.retire_controls(control_offers::RetireEnd::Finish, Self::holds_brush_editor) { extra |= c.regions; }
             self.brush_settings = None;
             self.state.brush_settings = None;
             extra |= self.invalidate_controls(control_offers::SurfaceMask::BRUSH_SETTINGS);
@@ -896,12 +907,13 @@ impl<R: CanvasRenderer> UiSession<R> {
                         extra_regions |= crate::regions::COMMANDS;
                     }
                     BrushLibraryAction::BackToLibrary => {
-                        self.cancel_active_live_slider();
-                        self.cancel_active_live_curve();
+                        if self.brush_settings.is_none() { return Err("Brushes is closed".into()); }
+                        extra_regions |= self.retire_controls(control_offers::RetireEnd::Cancel, Self::holds_live_brush)?.regions;
+                        extra_regions |= self.retire_controls(control_offers::RetireEnd::Finish, Self::holds_brush_editor)?.regions;
                         let (active_tool, active_set) = self.brush_location(self.state.brush.preset);
                         let resolved = &self.state.library_faces.resolved;
-                        let s = self.brush_settings.as_mut().ok_or("Brushes is closed")?;
-                        (s.page, s.naming, s.renaming, s.curve_drag) = (LibraryPage::Library, false, None, None);
+                        let s = self.brush_settings.as_mut().unwrap();
+                        (s.page, s.naming, s.renaming) = (LibraryPage::Library, false, None);
                         if let LibrarySource::Set { set } = s.source && !resolved.has_set(set) {
                             (s.browsing_tool, s.source, s.search_return_source) = (active_tool, LibrarySource::Set { set: active_set }, None);
                         }
@@ -1177,7 +1189,6 @@ impl<R: CanvasRenderer> UiSession<R> {
 
     pub(super) fn apply_brush_window_step(&mut self, redo: bool, picked: Option<(usize, DrawingPoint)>) -> GateResult<u32> {
         self.check_session_gate()?;
-        self.cancel_active_live_slider();
         if let Some(session) = self.brush_settings.as_mut() { session.pictures.lead.clear(); }
         let op = self.brush_history.take_op(redo, picked).ok_or("There is nothing to undo in this window")?;
         let step_id = op.history_step_id();

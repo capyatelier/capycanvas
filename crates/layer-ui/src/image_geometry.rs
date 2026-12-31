@@ -696,8 +696,9 @@ impl<R: CanvasRenderer> UiSession<R> {
 
     /// Set the crop frame to `rect`, upright and with a free ratio.
     fn fit_crop(&mut self, rect: CanvasRect) -> Result<(), String> {
-        self.retire_held_step_slider();
-        let session = self.operation.crop.as_mut().ok_or("Choose the Crop tool first")?;
+        if self.operation.crop.is_none() { return Err("Choose the Crop tool first".into()); }
+        self.defer_retire_controls_str(control_offers::RetireEnd::Finish, Self::holds_step_slider)?;
+        let session = self.operation.crop.as_mut().unwrap();
         let size = rect.size.map(|v| v as f32);
         session.set_frame(CropFrame {
             center: Point { x: rect.origin[0] as f32 + size[0] / 2., y: rect.origin[1] as f32 + size[1] / 2. },

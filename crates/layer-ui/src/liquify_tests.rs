@@ -422,9 +422,11 @@ fn liquify_stale_contact_events_do_not_edit_without_a_down() {
 }
 
 #[test]
-fn liquify_preview_does_not_survive_renderer_replacement() {
+fn a_held_liquify_amount_is_kept_when_the_renderer_is_replaced() {
     let mut s = deformed();
     invoke(&mut s, CommandId::LiquifyAdjust);
+    let target = s.engine.document().working.target.unwrap();
+    let before_drag = s.engine.document().target_raster(target).unwrap().identity();
     amount_contact(&mut s, ContactPhase::Down, None);
     amount_contact(&mut s, ContactPhase::Move, Some(0.4));
     s.frame(1, 1).unwrap();
@@ -433,7 +435,10 @@ fn liquify_preview_does_not_survive_renderer_replacement() {
     s.replace_renderer(Recorder::default()).unwrap();
     assert!(s.operation.liquify.is_none());
     s.frame(2, 2).unwrap();
-    assert!(s.engine.backend().liquify_amount_batches.is_empty());
+    assert_eq!(s.engine.backend().liquify_amount_batches, vec![0.4]);
+    assert_ne!(s.engine.document().target_raster(target).unwrap().identity(), before_drag);
+    invoke(&mut s, CommandId::Undo);
+    assert_eq!(s.engine.document().target_raster(target).unwrap().identity(), before_drag);
 }
 
 #[test]

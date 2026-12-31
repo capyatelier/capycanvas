@@ -31,6 +31,7 @@ impl<R: CanvasRenderer> UiSession<R> {
 
     pub(crate) fn start_picker(&mut self) -> Result<(), String> {
         self.require_idle()?;
+        self.retire_for_choice_str()?;
         self.cancel_layer_gesture()?;
         // Contacts already resting on the canvas must not resume navigation
         // after picking. This also invalidates their pending native holds.

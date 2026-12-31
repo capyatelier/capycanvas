@@ -181,12 +181,10 @@ impl<R: CanvasRenderer> UiSession<R> {
                     if self.state.phone.sheet == Some(PhoneSheetKind::Bar { slot }) && self.state.phone.sheet_serial == serial =>
                 {
                     self.state.phone.sheet = None;
-                    self.cancel_active_live_slider();
                     changed |= regions::LAYOUT | regions::CUSTOMIZATION;
                 }
                 SurfaceKind::Drawer { .. } if self.state.customization.drawer.take().is_some() => {
                     if matches!(self.state.phone.sheet, Some(PhoneSheetKind::Drawer(_))) { self.state.phone.sheet = None; }
-                    self.cancel_active_live_slider();
                     changed |= regions::LAYOUT | regions::CUSTOMIZATION;
                 }
                 SurfaceKind::QuickMenu { .. } => changed |= self.close_quick_menu_internal(true)?,

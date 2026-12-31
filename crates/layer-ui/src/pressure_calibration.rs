@@ -87,9 +87,9 @@ impl<R: CanvasRenderer> UiSession<R> {
         if let Some(id) = admitted { self.controls.record_contact(id); }
         self.finish_pressure_curve_edit(old.as_ref());
     }
-    pub(crate) fn end_pressure_calibration_contact(&mut self, id: crate::ContactId, cancel: bool) -> Option<crate::UiChange> {
+    pub(crate) fn end_pressure_calibration_contact(&mut self, cancel: bool) -> Option<crate::UiChange> {
         let old = self.pressure_calibration.source().cloned();
-        if !self.pressure_calibration.end_contact(id, cancel) { return None; }
+        if !self.pressure_calibration.end_held(cancel) { return None; }
         self.finish_pressure_curve_edit(old.as_ref());
         Some(self.changed(crate::regions::PRESSURE_CALIBRATION, false))
     }

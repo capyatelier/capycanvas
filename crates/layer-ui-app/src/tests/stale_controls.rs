@@ -9983,6 +9983,7 @@ struct LiveDomainSnapshot {
     domain: LiveEditDomain,
     brush_diameter: f32,
     brush_opacity: f32,
+    configured_brush: layer_core::BrushSnapshot,
     tool_settings: Vec<(String, f32)>,
     brush_settings_values: Vec<(&'static str, f32)>,
     brush_settings_curves: Vec<(String, Vec<[f32; 2]>)>,
@@ -10050,6 +10051,7 @@ impl LiveDomainSnapshot {
             domain,
             brush_diameter: s.brush.diameter,
             brush_opacity: s.brush.opacity,
+            configured_brush: session.engine().configured_brush().clone(),
             tool_settings: s.tool_settings.iter().map(|t| (t.id.to_string(), t.value)).collect(),
             brush_settings_values,
             brush_settings_curves,
@@ -10085,6 +10087,7 @@ impl LiveDomainSnapshot {
             LiveEditDomain::Brush => {
                 (self.brush_diameter - before.brush_diameter).abs() > 1e-3
                     || (self.brush_opacity - before.brush_opacity).abs() > 1e-3
+                    || self.configured_brush != before.configured_brush
                     || common_settings_changed(&self.tool_settings, &before.tool_settings)
                     || common_bs_values_changed(&self.brush_settings_values, &before.brush_settings_values)
                     || common_bs_curves_changed(&self.brush_settings_curves, &before.brush_settings_curves)
@@ -10641,24 +10644,16 @@ fn run_rule_1_delivered_end_on_snapshot_menu_and_mount_loss() {
             }
 
             for (loss_name, trigger) in [("snapshot_loss", snap_loss), ("mount_loss", mount_loss)] {
-                let cancelled_by_session = matches!(
+                let session_finishes = matches!(
                     (layout_name, loss_name),
-                    ("desktop_brush", "snapshot_loss")
-                        | ("brush_settings", "mount_loss")
-                        | ("gradient", "snapshot_loss")
-                        | ("gradient", "mount_loss")
-                        | ("curves", "mount_loss")
-                        | ("phone_canvas", _)
+                    ("desktop_brush" | "gradient", "snapshot_loss") | ("brush_settings", "mount_loss")
                 ) || (layout_name == "hdr_bubbles" && loss_name == "snapshot_loss" && target.label == "Bubble::Ring");
-                if cancelled_by_session {
-                    continue;
-                }
                 for changed in [true, false] {
                     if !changed && !target.started_on_down {
                         continue;
                     }
                     let case_label = format!("{tag}/{loss_name}/changed={changed}");
-                    if let Some(err) = run_rule_1_loss_case(make_h, target, trigger, changed, &case_label) {
+                    if let Some(err) = run_rule_1_loss_case(make_h, target, trigger, changed, session_finishes, &case_label) {
                         failures.push(err);
                     }
                 }
@@ -10705,6 +10700,7 @@ fn run_rule_1_loss_case(
     target: &DiscoveredLiveTarget,
     trigger: fn(&mut ReproHarness, &mut LiveEditLedger),
     changed: bool,
+    session_finishes: bool,
     case_label: &str,
 ) -> Option<String> {
     let mut h = make_h();
@@ -10729,10 +10725,10 @@ fn run_rule_1_loss_case(
     if let Some(err) = ledger.balance_error(case_label).or_else(|| open_preview_error(&h, case_label)) {
         return Some(err);
     }
-    if changed && mid.value_changed_from(&before) && !after.value_changed_from(&before) {
+    if (changed || session_finishes) && mid.value_changed_from(&before) && !after.value_changed_from(&before) {
         return Some(format!("{case_label}: changed edit rolled back on loss"));
     }
-    if !changed {
+    if !changed && !session_finishes {
         if !held_after_trigger && after.value_changed_from(&before) {
             return Some(format!("{case_label}: unmoved edit released by loss did not restore old value"));
         }
@@ -10911,6 +10907,39 @@ fn run_rule_1_extra_cases(
             .or_else(|| ((preview_size - initial_size).abs() <= 0.5).then(|| "desktop_brush/unavailable_scene_up: Move did not change Size".to_owned()))
             .or_else(|| ((after_size - preview_size).abs() > 0.05).then(|| format!("desktop_brush/unavailable_scene_up: expected last preview {preview_size}, got {after_size}")))
             .or_else(|| (!ledger.end_order.iter().all(|(_, kind)| *kind == LiveEditEndKind::Lost)).then(|| format!("desktop_brush/unavailable_scene_up: expected Lost, got {:?}", ledger.end_order)))
+        {
+            failures.push(err);
+        } else {
+            *controls_passed += 1;
+        }
+    }
+
+    {
+        let mut h = Box::new(make_desktop_brush());
+        h.present(1);
+        let size_rect = h.host.latest_layout().hits.iter_owned().find_map(|(&r, _, &hit)| {
+            h.host.latest_layout().parts.with_panel(hit, |_, part| {
+                matches!(part, PanelPart::Slider { id: crate::SliderId::ToolbarSize(_), .. }).then_some(r)
+            }).flatten()
+        }).expect("toolbar Size");
+        let initial_size = h.session.state().brush.diameter;
+        let p0 = [size_rect.x + size_rect.width * 0.5, size_rect.y + size_rect.height * 0.5];
+        let p1 = [p0[0], size_rect.y + size_rect.height * 0.2];
+        let mut ledger = LiveEditLedger::default();
+        let mouse = PointerSource::Mouse { button: ctk::MouseButton::Primary };
+        send_live_pointer(&mut h, &mut ledger, mouse, PointerPhase::Down, p0);
+        send_live_pointer(&mut h, &mut ledger, mouse, PointerPhase::Move, p1);
+        let preview_size = h.session.state().brush.diameter;
+        h.now += 10 * MS;
+        let out = h.host.focus_lost(h.now);
+        ledger.drain_outcome(&mut h.session, out);
+        publish_and_drain_live(&mut h, &mut ledger);
+        let after_size = h.session.state().brush.diameter;
+        if let Some(err) = ledger.balance_error("desktop_brush/focus_lost")
+            .or_else(|| open_preview_error(&h, "desktop_brush/focus_lost"))
+            .or_else(|| ((preview_size - initial_size).abs() <= 0.5).then(|| "desktop_brush/focus_lost: Move did not change Size".to_owned()))
+            .or_else(|| ((after_size - preview_size).abs() > 0.05).then(|| format!("desktop_brush/focus_lost: expected {preview_size}, got {after_size}")))
+            .or_else(|| (!ledger.end_order.iter().all(|(_, kind)| *kind == LiveEditEndKind::Lost)).then(|| format!("desktop_brush/focus_lost: expected Lost, got {:?}", ledger.end_order)))
         {
             failures.push(err);
         } else {

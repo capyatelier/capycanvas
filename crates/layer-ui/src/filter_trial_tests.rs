@@ -826,7 +826,7 @@ fn m42_preview_masks_reselect_stale_apply_animation_and_scrub_cost() {
     assert_eq!(s.filter_trial.as_ref().unwrap().plan_generation, plan_gen_before);
     assert_eq!(s.engine.document().revision, base_rev);
 
-    let cancel_regions = s.cancel_held_tool_contacts();
+    let cancel_regions = s.dispatch(gesture(ContactPhase::Cancel, 8.5)).unwrap().regions;
     assert_ne!(cancel_regions & regions::SETTINGS_BAR, 0);
     assert!(s.has_filter_trial());
     let default_sigma = layer_core::EffectInstance::new(

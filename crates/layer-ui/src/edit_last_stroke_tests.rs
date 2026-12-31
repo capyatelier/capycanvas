@@ -2236,3 +2236,60 @@ fn edit_last_stroke_picture_color_toggle_and_gray_texture_swap_match_fresh_paint
     assert!(s_gray.engine.live_edit_accepted_brush().unwrap().grain.is_none());
     assert_settled_matches_fresh(&s_gray, None, panel_bg, false, gray_seed, "gray texture redo clear");
 }
+
+#[test]
+fn edit_last_stroke_tool_and_brush_choice_cancels_held_size_while_refused_choice_keeps_it() {
+    for choice in [CommandId::Pencil, CommandId::Crop] {
+        let mut s = session(Platform::Gtk);
+        select_dry_paintbrush(&mut s);
+        s.dispatch(UiAction::SetBrushSize { value: 92.0 }).unwrap();
+        s.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::Open }).unwrap();
+        invoke(&mut s, CommandId::EditLastStroke);
+        draw_live_stroke(&mut s, 10_000_000);
+        let target = s.engine.document().working.target.unwrap();
+        let raster_before = s.engine.document().target_raster(target).unwrap().identity();
+        let settles_before = s.engine.backend().live_settle_submits;
+        let undo_before = s.engine.undo_len();
+        let size_ref = test_setting_ref(&mut s, ControlSurface::Toolbar, "size");
+        let cid = UiSession::<Recorder>::test_contact_id(810);
+
+        s.dispatch(ControlInput::down(size_ref, cid, s.state.phone.turn_generation, test_setting_action("size", ContactPhase::Down, 92.0))).unwrap();
+        s.dispatch(ControlInput::moved(cid, test_setting_action("size", ContactPhase::Move, 42.0))).unwrap();
+        live_frame(&mut s, 120_000_000);
+
+        assert!(s.dispatch(UiAction::SelectBrush { id: u32::MAX }).is_err());
+        assert!(s.controls.active_setting.is_some(), "{choice:?}: refused choice keeps held slider");
+
+        invoke(&mut s, choice);
+        live_frame(&mut s, 140_000_000);
+        let lift = s.dispatch(ControlInput::up(cid, test_setting_action("size", ContactPhase::Up, 64.0))).unwrap();
+        assert!(!lift.control_admitted, "{choice:?}: lift after cancelled choice is ignored");
+        live_frame(&mut s, 160_000_000);
+
+        let space = s.engine.document().composition().color.space;
+        let saved_pb = s.tools.brush_in_for(DefaultBrushPreset::Paintbrush as u32, space, false).unwrap();
+        assert_eq!(saved_pb.diameter, 92.0, "{choice:?}: paintbrush keeps 92");
+        assert_eq!(s.engine.document().target_raster(target).unwrap().identity(), raster_before, "{choice:?}: line keeps 92");
+        assert_eq!(s.engine.backend().live_settle_submits, settles_before, "{choice:?}: no settle submitted");
+        assert!(s.engine.backend().restored_rasters.contains(&(target, raster_before)), "{choice:?}: preview restored to original line");
+        assert!(s.engine.backend().canvas_batches.is_empty(), "{choice:?}: no new persistent stroke batch");
+        assert_eq!(s.engine.undo_len(), undo_before, "{choice:?}: no extra document undo step");
+        assert!(!s.brush_history.can(false), "{choice:?}: no extra brush undo step");
+        assert!(s.controls.active_setting.is_none());
+
+        if choice == CommandId::Pencil {
+            assert_eq!(s.state.brush.preset, DefaultBrushPreset::Pencil as u32);
+            let pencil_size_ref = test_setting_ref(&mut s, ControlSurface::Toolbar, "size");
+            let cid2 = UiSession::<Recorder>::test_contact_id(811);
+            assert!(s.dispatch(ControlInput::down(pencil_size_ref, cid2, s.state.phone.turn_generation, test_setting_action("size", ContactPhase::Down, 25.0))).unwrap().control_admitted);
+            assert!(s.dispatch(ControlInput::up(cid2, test_setting_action("size", ContactPhase::Up, 33.0))).unwrap().control_admitted);
+            assert_eq!(s.engine.configured_brush().diameter, 33.0);
+        } else {
+            assert!(s.cropping());
+            let angle_ref = test_setting_ref(&mut s, ControlSurface::ToolPanel, "crop_angle");
+            let cid2 = UiSession::<Recorder>::test_contact_id(812);
+            assert!(s.dispatch(ControlInput::down(angle_ref, cid2, s.state.phone.turn_generation, test_setting_action("crop_angle", ContactPhase::Down, 0.0))).unwrap().control_admitted);
+            assert!(s.dispatch(ControlInput::up(cid2, test_setting_action("crop_angle", ContactPhase::Up, 0.2))).unwrap().control_admitted);
+        }
+    }
+}

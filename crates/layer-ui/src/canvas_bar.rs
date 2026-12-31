@@ -1707,11 +1707,6 @@ impl<R: CanvasRenderer> UiSession<R> {
         } else { 0 }
     }
 
-    fn command_bar_owns_editor(&self, kind: CanvasBarKind) -> bool {
-        self.fixed_settings_presented()
-            && !CanvasBarEditorGroup::for_bar_kind(kind).is_empty()
-    }
-
     pub(super) fn update_canvas_bar(&mut self, narrow: Option<(CanvasBarKind, bool)>) -> bool {
         if self.canvas_bar_contact() || self.operation.dragging() || self.quiet_preview_active() {
             return false;
@@ -1723,9 +1718,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             .filter(|plan| visible || plan.kind.essential())
             .filter(|plan| !plan.items.is_empty() || !plan.completion.is_empty())
         else {
-            if self.canvas_bar.key.take().is_some_and(|prev| self.command_bar_owns_editor(prev.kind)) {
-                let _ = self.cancel_held_tool_contacts();
-            }
+            self.canvas_bar.key = None;
             let removed = self.state.canvas_bar.take().is_some();
             if removed {
                 let _ = self.clear_phone_bar_sheet(CanvasBarSlot::Command);
@@ -1788,9 +1781,6 @@ impl<R: CanvasRenderer> UiSession<R> {
             p.kind != key.kind || p.toolbar != key.toolbar || p.transaction != key.transaction || p.guide != key.guide || p.narrow != key.narrow
         }) {
             if previous.as_ref().is_some_and(|p| p.kind != key.kind) { let _ = self.clear_phone_bar_sheet(CanvasBarSlot::Command); }
-            if previous.as_ref().is_some_and(|prev| self.command_bar_owns_editor(prev.kind)) {
-                let _ = self.cancel_held_tool_contacts();
-            }
             self.canvas_bar.command.generation += 1;
             let _ = self.invalidate_controls(control_offers::SurfaceMask::CANVAS_BAR);
         } else if previous.as_ref().is_some_and(|p| p.selection_bar.as_ref().map(|(_, items, _)| items) != key.selection_bar.as_ref().map(|(_, items, _)| items)) {
@@ -1989,12 +1979,11 @@ impl<R: CanvasRenderer> UiSession<R> {
         if handle_drag {
             return 0;
         }
-        let Some(mut source) = (!suppressed).then(|| self.settings_bar_source()).flatten() else {
-            let cancelled = if self.canvas_bar.settings_key.is_some() { self.cancel_held_tool_contacts() } else { 0 };
-            return cancelled | self.retire_settings_bar();
+        let Some(source) = (!suppressed).then(|| self.settings_bar_source()).flatten() else {
+            return self.retire_settings_bar();
         };
-        let mut trial = FilterBarKey::from_trial(self);
-        let mut measure_hash = settings_measure_hash(source.items.iter().chain(&source.completion));
+        let trial = FilterBarKey::from_trial(self);
+        let measure_hash = settings_measure_hash(source.items.iter().chain(&source.completion));
         let key_same = self.canvas_bar.settings_key.as_ref().is_some_and(|prev| {
             prev.key == source.key
                 && prev.language == language
@@ -2011,14 +2000,6 @@ impl<R: CanvasRenderer> UiSession<R> {
         if !key_same {
             if self.canvas_bar.settings_key.as_ref().is_some_and(|prev| prev.key != source.key) {
                 retired |= self.clear_phone_bar_sheet(CanvasBarSlot::Settings);
-            }
-            if self.canvas_bar.settings_key.is_some() {
-                retired = self.cancel_held_tool_contacts();
-                if retired != 0 && let Some(next_source) = self.settings_bar_source() {
-                    source = next_source;
-                    trial = FilterBarKey::from_trial(self);
-                    measure_hash = settings_measure_hash(source.items.iter().chain(&source.completion));
-                }
             }
             self.canvas_bar.settings_key = Some(SettingsBarKey {
                 key: source.key.clone(),

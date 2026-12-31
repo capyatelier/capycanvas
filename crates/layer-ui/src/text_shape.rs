@@ -273,6 +273,8 @@ impl<R: CanvasRenderer> UiSession<R> {
     }
     fn apply_text_shape(&mut self) -> Result<(), String> {
         self.require_document_idle()?;
+        if self.text_shape.is_none() { return Err("Bend and Distort are not open".into()); }
+        self.defer_retire_controls_str(control_offers::RetireEnd::Finish, |s, e| s.holds_setting(e, TEXT_BEND))?;
         let (draft, _) = self.close_text_shape().ok_or("Bend and Distort are not open")?;
         let shaped = draft.finished();
         if shaped == draft.original { return Ok(()); }
@@ -284,12 +286,15 @@ impl<R: CanvasRenderer> UiSession<R> {
         if self.text_shape.as_ref().is_none_or(|draft| self.filter_trial.is_none() && draft.base.matches(self)) { return 0; }
         self.discard_text_shape()
     }
-    pub(super) fn discard_text_shape(&mut self) -> u32 { self.close_text_shape().map_or(0, |(_, regions)| regions) }
+    pub(super) fn discard_text_shape(&mut self) -> u32 {
+        if self.text_shape.is_none() { return 0; }
+        let cancelled = self.retire_controls(control_offers::RetireEnd::Cancel, |s, e| s.holds_setting(e, TEXT_BEND)).map_or(0, |c| c.regions);
+        cancelled | self.close_text_shape().map_or(0, |(_, regions)| regions)
+    }
     fn close_text_shape(&mut self) -> Option<(ShapeDraft, u32)> {
         let draft = *self.text_shape.take()?;
         self.release_scene_preview(ScenePreviewOwner::TextShape);
         self.layer_interaction.changed = true;
-        self.cancel_active_tool_slider();
         let regions = regions::DOCUMENT | regions::BRUSH | regions::COMMANDS
             | self.retire_settings_bar() | self.invalidate_controls(control_offers::SurfaceMask::PHONE_RAILS);
         self.refresh_commands();

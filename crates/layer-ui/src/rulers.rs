@@ -996,12 +996,6 @@ impl<B: CanvasRenderer> UiSession<B> {
         }
         canceled
     }
-    pub(super) fn undo_ruler_preview(&mut self) -> bool {
-        if self.rulers.preview.is_none() { return false; }
-        if let Some(surface) = self.controls.active_setting.as_ref().map(|edit| edit.surface) { self.invalidate_controls(surface.bit()); }
-        self.cancel_ruler_preview();
-        true
-    }
     pub(super) fn drop_missing_ruler(&mut self) {
         if self.rulers.drag.is_some() { return; }
         let active = self.engine.document().working.occurrence;
@@ -1015,7 +1009,12 @@ impl<B: CanvasRenderer> UiSession<B> {
         });
         if matching { self.cancel_match_picture(); }
         if prompt { self.cancel_perspective_prompt(); }
-        if preview { self.undo_ruler_preview(); }
+        if preview {
+            self.try_retire_controls(control_offers::RetireEnd::Cancel, |s, e| {
+                e.owner == control_offers::Owner::Setting && s.controls.active_setting.as_ref().is_some_and(|a| a.setting_id.starts_with("ruler_") || s.rulers.preview.is_some())
+            });
+            self.cancel_ruler_preview();
+        }
         if selected { self.rulers.selected = None; }
         let switched = layer_changed && self.follow_layer_guide();
         if switched { self.layer_interaction.changed = true; }

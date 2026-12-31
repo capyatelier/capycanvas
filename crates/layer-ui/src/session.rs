@@ -2013,7 +2013,18 @@ impl<R: CanvasRenderer> UiSession<R> {
                             reply.handled = true;
                             return Ok(reply);
                         }
-                        let cancelled = self.withdraw_selection_stroke() || self.cancel_layer_gesture()? | self.cancel_perspective_rechoose() | self.cancel_vector_stroke() | self.cancel_straight_line(true);
+                        let retired = self.retire_controls_str(control_offers::RetireEnd::Cancel, |s, e| {
+                            s.holds_tool(e) || matches!(e.owner, control_offers::Owner::Effect | control_offers::Owner::Proof)
+                        })?;
+                        if retired.regions != 0 || retired.canvas_wake {
+                            reply.change = reply.change.merged(retired);
+                        }
+                        let cancelled = self.withdraw_selection_stroke()
+                            || (retired.regions != 0)
+                                | self.cancel_layer_gesture()?
+                                | self.cancel_perspective_rechoose()
+                                | self.cancel_vector_stroke()
+                                | self.cancel_straight_line(true);
                         if cancelled || !self.canvas_contact_idle() {
                             if cancelled {
                                 self.interaction.pointer = None;
@@ -2242,9 +2253,17 @@ impl<R: CanvasRenderer> UiSession<R> {
                 }
                 self.eyedropper.cancel();
                 let straight_line_cancelled = self.cancel_straight_line(false);
-                if !finger_contact && !self.stroke_contact_active() && self.cancel_layer_contact()? {
-                    reply.cancel_paint = true;
-                    reply.change = self.changed(regions::DOCUMENT, true);
+                if !finger_contact && !self.stroke_contact_active() {
+                    let retired = self.retire_controls_str(control_offers::RetireEnd::Cancel, |s, e| {
+                        e.id.is_none() && (s.holds_tool(e) || matches!(e.owner, control_offers::Owner::Effect | control_offers::Owner::Proof))
+                    })?;
+                    if retired.regions != 0 || retired.canvas_wake {
+                        reply.change = reply.change.merged(retired);
+                    }
+                    if self.cancel_layer_contact()? {
+                        reply.cancel_paint = true;
+                        reply.change = reply.change.merged(self.changed(regions::DOCUMENT, true));
+                    }
                 }
                 if straight_line_cancelled {
                     reply.cancel_paint = true;
@@ -2274,10 +2293,6 @@ impl<R: CanvasRenderer> UiSession<R> {
                 let floating = self.floating_resize.take();
                 let workspace = self.workspace_drag.take();
                 self.workspace_tab_drag = None;
-                let cancelled_setting = self.cancel_active_setting_edit();
-                if cancelled_setting != 0 {
-                    reply.change = reply.change.merged(self.changed(cancelled_setting, true));
-                }
                 if divider.is_some()
                     || floating.is_some()
                     || workspace.is_some()
@@ -3333,10 +3348,10 @@ impl<R: CanvasRenderer> UiSession<R> {
             }
             extra |= regions::LAYOUT | regions::CUSTOMIZATION;
         }
-        if !keep_brush && self.brush_settings.take().is_some() {
+        if !keep_brush && self.brush_settings.is_some() {
+            if let Ok(c) = self.retire_controls(control_offers::RetireEnd::Finish, Self::holds_brush_editor) { extra |= c.regions; }
+            self.brush_settings = None;
             self.state.brush_settings = None;
-            self.cancel_active_live_slider();
-            self.cancel_active_live_curve();
             extra |= self.invalidate_controls(control_offers::SurfaceMask::BRUSH_SETTINGS);
             extra |= regions::BRUSH | regions::COMMANDS;
         }
@@ -4328,31 +4343,6 @@ impl<R: CanvasRenderer> UiSession<R> {
         if !self.rendering_suspended && !self.workspace_read_only() && !self.workspace_transition && self.applies_open_mode(&action) { self.prepare_document_action()?; }
         if self.defer_document_action(&action) { return Ok(self.changed(regions::BRUSH | regions::COMMANDS, true)); }
         self.dispatch_admitted_action(action, transforming, cropping, revision)
-    }
-    pub(super) fn cancel_held_tool_contacts(&mut self) -> u32 {
-        let mut regions = 0;
-        if self.cancel_active_live_slider() {
-            regions |= regions::BRUSH;
-        }
-        if self.cancel_active_tool_slider() {
-            regions |= regions::BRUSH | regions::DOCUMENT;
-        }
-        if self.cancel_vector_width_scrub() {
-            regions |= regions::BRUSH | regions::DOCUMENT;
-        }
-        if self.cancel_tool_gradient_contact() {
-            regions |= regions::DOCUMENT | regions::BRUSH | regions::SETTINGS_BAR;
-        }
-        if self.effect_gesture.as_ref().is_some_and(effects::EffectGesture::is_trial)
-            && self.cancel_effect_gesture().unwrap_or(false)
-        {
-            regions |= regions::SETTINGS_BAR;
-        }
-        if self.cancel_trial_handle_drag() {
-            regions |= regions::SETTINGS_BAR;
-        }
-        regions |= self.cancel_all_control_edits();
-        regions
     }
     fn dispatch_admitted_action(&mut self, action: UiAction, transforming: bool, cropping: bool, revision: u64) -> GateResult<UiChange> {
         let action = match action {
@@ -6002,7 +5992,6 @@ impl<R: CanvasRenderer> UiSession<R> {
                 return self.dispatch_tool_setting_contact(id, phase, value, gesture_id);
             }
             UiAction::SetToolSetting { id, value } => {
-                if self.step_setting_held() { self.retire_held_step_slider(); }
                 let (regions, wake, save) = self.apply_tool_setting(id, value, true)?;
                 save_settings |= save;
                 (regions, wake)
@@ -7177,7 +7166,7 @@ impl<R: CanvasRenderer> UiSession<R> {
     }
 
     fn cancel_phone_presentation(&mut self) -> Result<u32, String> {
-        let control_dirty = self.cancel_controls_on_surface(ControlSurface::PhoneRails);
+        let control_dirty = 0;
         self.state.phone.turn_generation = self.state.phone.turn_generation.wrapping_add(1);
         if let Some(pending) = self.state.phone.pending_workspace_switch.take() {
             self.state.phone.last_workspace_switch = Some(PhoneWorkspaceSwitchEvent {
@@ -8251,7 +8240,14 @@ impl<R: CanvasRenderer> UiSession<R> {
                     return Ok((BRUSH | DOCUMENT | COMMANDS, true));
                 }
                 if !redo && self.remove_vector_path_point()? { return Ok((BRUSH | DOCUMENT | COMMANDS, true)); }
-                if !redo && (self.undo_ruler_preview() || self.stop_edge_apply()) { return Ok((BRUSH | DOCUMENT | COMMANDS, true)); }
+                if !redo && self.rulers.preview.is_some() {
+                    let ch = self.retire_controls(control_offers::RetireEnd::Cancel, |s, e| {
+                        e.owner == control_offers::Owner::Setting && s.controls.active_setting.as_ref().is_some_and(|a| a.setting_id.starts_with("ruler_"))
+                    })?;
+                    self.cancel_ruler_preview();
+                    return Ok((BRUSH | DOCUMENT | COMMANDS | ch.regions, true));
+                }
+                if !redo && self.stop_edge_apply() { return Ok((BRUSH | DOCUMENT | COMMANDS, true)); }
                 if let Some(local) = self.local_transform_history(redo) {
                     return Ok(self.invoke_local_step_history(local)?);
                 }
@@ -8873,22 +8869,25 @@ impl<R: CanvasRenderer> UiSession<R> {
         Ok(())
     }
 
-    fn load_active_brush(&mut self, id: u32, erasing: bool, cancel_gesture: bool) -> Result<(), String> {
+    fn load_active_brush(&mut self, id: u32, erasing: bool, cancel_gesture: bool) -> GateResult<()> {
         let effective_erasing = erasing || self.tools.is_native_eraser(id);
         if effective_erasing && !self.tools.can_erase(id) {
             return Err("This brush cannot be used as an eraser".into());
         }
+        if !self.tools.exists(id) {
+            return Err("Unknown brush".into());
+        }
         let switched = self.state.brush.preset != id || self.is_erasing() != effective_erasing;
+        if cancel_gesture {
+            self.retire_for_choice()?;
+        } else if switched {
+            self.defer_retire_controls(control_offers::RetireEnd::Cancel, Self::holds_live_brush)?;
+            self.defer_retire_controls(control_offers::RetireEnd::Finish, Self::holds_brush)?;
+        }
         let mut brush = self.tools.brush_in_for(id, self.engine.document().composition().color.space, effective_erasing)?;
         self.prepare_brush_tips(&mut brush, true)?;
         if cancel_gesture {
-            if self.controls.active_setting.as_ref().is_some_and(|e| matches!(e.kind, control_offers::SettingEditKind::Liquify)) {
-                match self.step_setting_edit(true, None) {
-                    Ok(released) => self.defer_publication(released),
-                    Err(GateError::Failed(error)) => return Err(error),
-                    Err(GateError::Deferred) => {}
-                }
-            } else if self.liquify_preview_active() {
+            if self.liquify_preview_active() {
                 self.liquify_contact(ContactPhase::Up)?;
             }
             self.cancel_layer_gesture()?;
@@ -8925,7 +8924,7 @@ impl<R: CanvasRenderer> UiSession<R> {
     }
 
     pub(super) fn activate_brush_keeping_memory(&mut self, id: u32, erasing: bool) -> Result<(), String> {
-        self.load_active_brush(id, erasing, false)?;
+        if let Err(GateError::Failed(error)) = self.load_active_brush(id, erasing, false) { return Err(error); }
         self.apply_brush()?;
         Ok(())
     }
@@ -10225,7 +10224,6 @@ impl<R: CanvasRenderer> UiSession<R> {
                     | control_offers::SurfaceMask::BRUSH_SETTINGS
                     | control_offers::SurfaceMask::SETTINGS_BAR,
             );
-            self.state.phone.slider = None;
             return dirty;
         }
         0
@@ -20294,9 +20292,11 @@ mod tests {
             assert_eq!(app.state.layer_properties.controls[index].value, preview);
             app.dispatch(gesture(ContactPhase::Down, 0.7, app.state.layer_properties.epoch)).unwrap();
             app.dispatch(gesture(ContactPhase::Move, 0.6, app.state.layer_properties.epoch)).unwrap();
+            let moved = app.state.layer_properties.controls[index].value.clone();
+            assert_ne!(moved, preview);
             app.suspend_renderer().unwrap();
             app.dispatch(gesture(ContactPhase::Cancel, 0.6, app.state.layer_properties.epoch)).unwrap();
-            assert_eq!(app.state.layer_properties.controls[index].value, preview);
+            assert_eq!(app.state.layer_properties.controls[index].value, moved);
             app.require_document_snapshot_idle().unwrap();
         }
     }

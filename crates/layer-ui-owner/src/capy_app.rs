@@ -1617,16 +1617,7 @@ impl CtkApp for CapyCtkApp {
                 outcome
             }
             AppInput::WindowFocus { focused, now_ns } => {
-                let mut out = if focused { UiEventOutcome::default() } else { self.host.end_key(ctk::KeyEnd::Cancel, now_ns) };
-                if !focused {
-                    self.host.dismiss_all_popups(&mut out);
-                    if let Some(finish) = self.host.finish_canvas_text_word(now_ns) {
-                        out.ops.extend(finish.ops);
-                        out.consumed |= finish.consumed;
-                        out.needs_rebuild |= finish.needs_rebuild;
-                        out.ime_changed |= finish.ime_changed;
-                    }
-                }
+                let mut out = if focused { UiEventOutcome::default() } else { self.host.focus_lost(now_ns) };
                 out.needs_rebuild |= self.host.set_window_active(focused);
                 let mut outcome = self.convert_outcome(out, now_ns);
                 if focused {

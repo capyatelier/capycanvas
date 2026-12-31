@@ -121,7 +121,7 @@ fn tone_preview_survives_edits_but_not_document_replacement() {
     assert!(edited != original && original.can_preview(&edited));
     s.edit_sdr_rendition(ContactPhase::Down,SdrRendition {exposure:2.,..Default::default()}).unwrap();
     assert!(ToneKey::current(&s).unwrap() == edited,"appearance changes reuse exact analysis");
-    s.cancel_sdr_gesture().unwrap();
+    s.edit_sdr_rendition(ContactPhase::Cancel, SdrRendition::default()).unwrap();
     let mut replacement=make();
     replacement.inherit_window_state(&s).unwrap();
     let replacement=ToneKey::current(&replacement).unwrap();

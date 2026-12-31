@@ -549,6 +549,20 @@ impl Default for ControlOfferStore {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RetireEnd { Finish, Cancel }
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Owner { Ring, Wheel, Setting, Effect, BrushCurve, Color, Proof, Pressure, Tilt }
+
+#[derive(Clone, Copy)]
+pub(crate) struct HeldEdit {
+    pub owner: Owner,
+    pub id: Option<ContactId>,
+    pub places: EditPlaces,
+    pub surface: Option<ControlSurface>,
+}
+
 impl ControlOfferStore {
     pub fn bump_adoption_serial(&mut self) { self.adoption_serial = self.adoption_serial.wrapping_add(1).max(1); }
     pub fn bump_brush_settings_serial(&mut self) { self.brush_settings_serial = self.brush_settings_serial.wrapping_add(1).max(1); }
@@ -708,13 +722,6 @@ impl<R: layer_render::CanvasRenderer> UiSession<R> {
     }
     pub(crate) fn sync_phone_bound_sliders(&mut self) { self.state.phone.bound_sliders = Some(self.bound_phone_sliders()); }
 
-    fn cancel_active_controls_in(&mut self, mask: u32) -> u32 {
-        let mut dirty = 0;
-        if self.controls.active_setting.as_ref().is_some_and(|e| mask & e.surface.bit() != 0) { dirty |= self.cancel_active_setting_edit(); }
-        if self.controls.active_effect.as_ref().is_some_and(|e| mask & e.surface.bit() != 0) { dirty |= self.cancel_active_effect_edit(); }
-        if self.controls.active_brush_curve.take_if(|e| mask & e.surface.bit() != 0).is_some() && self.cancel_active_live_curve() { dirty |= regions::BRUSH; }
-        dirty
-    }
     pub(crate) fn invalidate_controls(&mut self, mask: u32) -> u32 {
         self.controls.revoked_mask |= mask;
         for s in ControlSurface::ALL {
@@ -724,10 +731,8 @@ impl<R: layer_render::CanvasRenderer> UiSession<R> {
                 self.controls.revocations[s.index()] = self.controls.revocations[s.index()].wrapping_add(1);
             }
         }
-        self.cancel_active_controls_in(mask)
+        0
     }
-    pub(crate) fn cancel_controls_on_surface(&mut self, surface: ControlSurface) -> u32 { self.cancel_active_controls_in(surface.bit()) }
-    pub(crate) fn cancel_all_control_edits(&mut self) -> u32 { self.cancel_active_controls_in(u32::MAX) }
 
     fn tile_meaning_for_control(&self, control: ToolbarControl, anchor: DrawerAnchor) -> TileMeaning {
         let picking_color = self.state.layer_tools.tool.picks_color();
@@ -1290,14 +1295,47 @@ impl<R: layer_render::CanvasRenderer> UiSession<R> {
         }
     }
 
+    fn held_edits(&self) -> Vec<HeldEdit> {
+        let mut held = Vec::new();
+        let ring = self.bubble_state.ring_info();
+        if let Some((_, setting, _, id)) = ring {
+            held.push(HeldEdit { owner: Owner::Ring, id, places: self.setting_places(setting), surface: None });
+        }
+        if let Some((id, is_wheel)) = self.bubble_state.wheel_contact() {
+            held.push(HeldEdit { owner: Owner::Wheel, id, places: self.bubble_color_places(is_wheel), surface: None });
+        }
+        if let Some(e) = &self.controls.active_setting
+            && ring.is_none_or(|(_, _, gid, _)| e.legacy_zero || e.id.serial.get() != gid)
+        {
+            held.push(HeldEdit { owner: Owner::Setting, id: (!e.legacy_zero).then_some(e.id), places: self.setting_places(&e.setting_id), surface: Some(e.surface) });
+        }
+        if let Some(e) = &self.controls.active_effect {
+            held.push(HeldEdit { owner: Owner::Effect, id: Some(e.id), places: EditPlaces::DRAWING, surface: Some(e.surface) });
+        } else if self.effect_gesture.is_some() || self.layer_interaction.gradient_before.is_some() || self.selection_masks.quick_property_gesture.is_some() {
+            held.push(HeldEdit { owner: Owner::Effect, id: None, places: EditPlaces::DRAWING, surface: None });
+        }
+        if let Some(e) = &self.controls.active_brush_curve {
+            held.push(HeldEdit { owner: Owner::BrushCurve, id: Some(e.id), places: EditPlaces::BRUSH_CURVE, surface: Some(e.surface) });
+        } else if self.brush_settings.as_ref().is_some_and(|s| s.curve_drag.is_some()) {
+            held.push(HeldEdit { owner: Owner::BrushCurve, id: None, places: EditPlaces::BRUSH_CURVE, surface: Some(ControlSurface::BrushSettings) });
+        }
+        if self.color_history.has_contact() {
+            held.push(HeldEdit { owner: Owner::Color, id: self.color_history.active_contact_id(), places: self.color_contact_places(), surface: None });
+        }
+        if let Some(g) = &self.sdr_gesture {
+            held.push(HeldEdit { owner: Owner::Proof, id: g.contact, places: EditPlaces::DRAWING, surface: None });
+        }
+        if let Some(d) = &self.pressure_calibration.point_drag {
+            held.push(HeldEdit { owner: Owner::Pressure, id: d.contact, places: EditPlaces::PRESSURE, surface: None });
+        }
+        if let Some(d) = &self.tilt_calibration.editor.point_drag {
+            held.push(HeldEdit { owner: Owner::Tilt, id: d.contact, places: EditPlaces::TILT, surface: None });
+        }
+        held
+    }
+
     pub(crate) fn has_active_contact(&self, id: ContactId) -> bool {
-        self.controls.has_active_control_edit(id)
-            || self.color_history.active_contact_id() == Some(id)
-            || self.bubble_state.ring_contact().and_then(|(c, _)| c) == Some(id)
-            || self.bubble_state.wheel_contact().and_then(|(c, _)| c) == Some(id)
-            || self.sdr_gesture.as_ref().and_then(|g| g.contact) == Some(id)
-            || self.pressure_calibration.point_drag.as_ref().and_then(|d| d.contact) == Some(id)
-            || self.tilt_calibration.editor.point_drag.as_ref().and_then(|d| d.contact) == Some(id)
+        self.held_edits().iter().any(|e| e.id == Some(id))
     }
 
     pub(crate) fn setting_places(&self, id: &str) -> EditPlaces {
@@ -1497,47 +1535,10 @@ impl<R: layer_render::CanvasRenderer> UiSession<R> {
     }
 
     pub(crate) fn occupied_edit_places(&self, ignore_id: Option<ContactId>) -> EditPlaces {
-        let mut places = self.queued_edit_places(ignore_id);
-        if let Some(edit) = &self.controls.active_setting
-            && (edit.legacy_zero || ignore_id != Some(edit.id))
-        {
-            places = places.union(self.setting_places(&edit.setting_id));
-        }
-        if self.controls.active_effect.as_ref().is_some_and(|e| ignore_id != Some(e.id))
-            || (self.controls.active_effect.is_none()
-                && (self.effect_gesture.is_some() || self.layer_interaction.gradient_before.is_some() || self.selection_masks.quick_property_gesture.is_some()))
-        {
-            places = places.union(EditPlaces::DRAWING);
-        }
-        if self.controls.active_brush_curve.as_ref().is_some_and(|e| ignore_id != Some(e.id))
-            || (self.controls.active_brush_curve.is_none() && self.brush_settings.as_ref().is_some_and(|s| s.curve_drag.is_some()))
-        {
-            places = places.union(EditPlaces::BRUSH_CURVE);
-        }
-        if self.color_history.has_contact() && self.color_history.active_contact_id().is_none_or(|id| ignore_id != Some(id)) {
-            places = places.union(self.color_contact_places());
-        }
-        if let Some((contact, setting)) = self.bubble_state.ring_contact()
-            && contact.is_none_or(|id| ignore_id != Some(id))
-        {
-            places = places.union(self.setting_places(setting));
-        }
-        if let Some((contact, is_wheel)) = self.bubble_state.wheel_contact()
-            && contact.is_none_or(|id| ignore_id != Some(id))
-        {
-            places = places.union(self.bubble_color_places(is_wheel));
-        }
-        if self.sdr_gesture.as_ref().is_some_and(|g| g.contact.is_none_or(|id| ignore_id != Some(id)))
-            || self.trial_handle_dragging()
-        {
-            places = places.union(EditPlaces::DRAWING);
-        }
-        if self.pressure_calibration.point_drag.as_ref().is_some_and(|d| d.contact.is_none_or(|id| ignore_id != Some(id))) {
-            places = places.union(EditPlaces::PRESSURE);
-        }
-        if self.tilt_calibration.editor.point_drag.as_ref().is_some_and(|d| d.contact.is_none_or(|id| ignore_id != Some(id))) {
-            places = places.union(EditPlaces::TILT);
-        }
+        let mut places = self.held_edits().into_iter()
+            .filter(|e| e.id.is_none_or(|id| ignore_id != Some(id)))
+            .fold(self.queued_edit_places(ignore_id), |acc, e| acc.union(e.places));
+        if self.trial_handle_dragging() { places = places.union(EditPlaces::DRAWING); }
         places
     }
 
@@ -2016,92 +2017,142 @@ impl<R: layer_render::CanvasRenderer> UiSession<R> {
         Ok(UiChange::default())
     }
 
-    fn end_contact_by_id(&mut self, id: ContactId, cancel: bool) -> GateResult<UiChange> {
-        let result = if self.controls.has_active_setting(id) {
-            Some(if cancel {
+    fn end_held(&mut self, owner: Owner, cancel: bool) -> GateResult<UiChange> {
+        match owner {
+            Owner::Ring => Ok(self.end_bubble_ring(cancel)?.unwrap_or_default()),
+            Owner::Wheel => Ok(self.end_bubble_wheel(cancel)?.unwrap_or_default()),
+            Owner::Setting => if cancel {
                 let r = self.cancel_active_setting_edit();
                 Ok(if r != 0 { self.changed(r, true) } else { UiChange::default() })
             } else {
                 self.step_setting_edit(true, None)
-            })
-        } else if self.controls.active_effect.as_ref().is_some_and(|e| e.id == id) {
-            Some(if cancel {
-                let r = self.cancel_active_effect_edit();
-                Ok(if r != 0 { self.changed(r, true) } else { UiChange::default() })
-            } else {
-                self.lose_active_effect_edit()
-            })
-        } else if let Some(edit) = self.controls.active_brush_curve.take_if(|e| e.id == id) {
-            Some(if cancel {
+            },
+            Owner::Effect => self.end_effect_edit(cancel),
+            Owner::BrushCurve => if cancel {
+                self.controls.active_brush_curve = None;
                 Ok(if self.cancel_active_live_curve() { self.changed(regions::BRUSH, true) } else { UiChange::default() })
             } else {
-                match edit.target {
-                    CurveEditorTarget::BrushInput { key } => {
-                        let changed = self.finish_brush_curve_drag(key)?;
-                        Ok(if changed { self.changed(regions::BRUSH | regions::COMMANDS, true) } else { UiChange::default() })
-                    }
-                    _ => Ok(UiChange::default()),
+                let saved = self.controls.active_brush_curve.take();
+                let key = saved.as_ref().and_then(|e| match e.target { CurveEditorTarget::BrushInput { key } => Some(key), _ => None })
+                    .or_else(|| self.brush_settings.as_ref().and_then(|s| s.curve_drag.as_ref()).map(|d| d.key));
+                match key.map(|k| self.finish_brush_curve_drag(k)).transpose() {
+                    Ok(Some(true)) => Ok(self.changed(regions::BRUSH | regions::COMMANDS, true)),
+                    Ok(_) => Ok(UiChange::default()),
+                    Err(err) => { self.controls.active_brush_curve = saved; Err(err) }
                 }
-            })
-        } else if let Some(change) = self.end_color_contact_by_id(id, cancel)? {
-            Some(Ok(change))
-        } else if let Some(change) = self.end_bubble_contact_by_id(id, cancel)? {
-            Some(Ok(change))
-        } else if let Some(change) = self.end_sdr_contact_by_id(id, cancel)? {
-            Some(Ok(change))
-        } else if let Some(change) = self.end_pressure_calibration_contact(id, cancel) {
-            Some(Ok(change))
-        } else {
-            self.end_tilt_calibration_contact(id, cancel).map(Ok)
-        };
-        let Some(result) = result else { return Ok(UiChange::default()); };
+            },
+            Owner::Color => Ok(self.end_color_contact_held(cancel)?.unwrap_or_default()),
+            Owner::Proof => Ok(self.end_sdr_contact_held(cancel)?.unwrap_or_default()),
+            Owner::Pressure => Ok(self.end_pressure_calibration_contact(cancel).unwrap_or_default()),
+            Owner::Tilt => Ok(self.end_tilt_calibration_contact(cancel).unwrap_or_default()),
+        }
+    }
+
+    fn end_contact_by_id(&mut self, id: ContactId, cancel: bool) -> GateResult<UiChange> {
+        let Some(held) = self.held_edits().into_iter().find(|e| e.id == Some(id)) else { return Ok(UiChange::default()); };
+        let result = self.end_held(held.owner, cancel);
         if cancel { self.controls.last_tap = None; }
         self.note_admitted_control();
         Self::mark_admitted(result)
     }
 
-    fn lose_active_effect_edit(&mut self) -> GateResult<UiChange> {
-        let Some(edit) = self.controls.active_effect.take() else { return Ok(UiChange::default()); };
-        let (layer, key, layer_opacity, trial_serial, is_curve) = match edit.kind {
-            EffectEditKind::ToolGradient => {
-                if self.layer_interaction.gradient_before.is_none() { return Ok(UiChange::default()); }
-                self.finish_tool_gradient_contact(None)?;
-                self.refresh_document();
-                self.refresh_commands();
-                return Ok(self.changed(regions::DOCUMENT | regions::BRUSH | regions::SETTINGS_BAR, true));
+    fn end_effect_edit(&mut self, cancel: bool) -> GateResult<UiChange> {
+        let edit = self.controls.active_effect.take();
+        if matches!(edit.as_ref().map(|e| &e.kind), Some(EffectEditKind::ToolGradient))
+            || (edit.is_none() && self.layer_interaction.gradient_before.is_some())
+        {
+            if cancel {
+                return Ok(if self.cancel_tool_gradient_contact() { self.changed(regions::DOCUMENT | regions::BRUSH | regions::SETTINGS_BAR, true) } else { UiChange::default() });
             }
-            EffectEditKind::EffectProperty { layer, key, layer_opacity, trial_serial } => (layer, key, layer_opacity, trial_serial, false),
-            EffectEditKind::EffectCurve { layer, key, trial_serial } => (layer, key, false, trial_serial, true),
+            if self.layer_interaction.gradient_before.is_none() { return Ok(UiChange::default()); }
+            self.finish_tool_gradient_contact(None)?;
+            self.refresh_document(); self.refresh_commands();
+            return Ok(self.changed(regions::DOCUMENT | regions::BRUSH | regions::SETTINGS_BAR, true));
+        }
+        let (layer_opacity, open) = match &edit {
+            Some(e) => {
+                if let EffectEditKind::EffectCurve { layer, .. } = e.kind { self.property_editor_mut_for(layer).end_contact(); }
+                (matches!(e.kind, EffectEditKind::EffectProperty { layer_opacity: true, .. }), self.effect_contact_still_open(&e.kind))
+            }
+            None => (self.effect_gesture.as_ref().is_some_and(effects::EffectGesture::is_layer_opacity), self.effect_gesture.is_some() || self.selection_masks.quick_property_gesture.is_some()),
         };
-        if is_curve {
-            self.property_editor_mut_for(layer).end_contact();
+        if !open { return Ok(UiChange::default()); }
+        let base = if layer_opacity { regions::DOCUMENT } else { regions::SETTINGS_BAR | regions::DOCUMENT };
+        if cancel {
+            return Ok(if self.cancel_effect_gesture()? { self.changed(base, true) } else { UiChange::default() });
         }
-        if self.selection_masks.quick_property_gesture.as_ref().is_some_and(|(k, _)| *k == key) {
-            self.finish_quick_property_gesture(None)?;
-        } else if self.effect_gesture.as_ref().is_some_and(|g| g.matches_target(layer, &key, layer_opacity, trial_serial)) {
-            self.finish_effect_gesture(None)?;
-        } else {
-            return Ok(UiChange::default());
-        }
-        self.refresh_document();
-        self.refresh_commands();
-        let r = if layer_opacity { regions::DOCUMENT | regions::COMMANDS } else { regions::SETTINGS_BAR | regions::DOCUMENT | regions::COMMANDS };
-        Ok(self.changed(r, true))
+        if self.selection_masks.quick_property_gesture.is_some() { self.finish_quick_property_gesture(None)?; }
+        else { self.finish_effect_gesture(None)?; }
+        self.refresh_document(); self.refresh_commands();
+        Ok(self.changed(base | regions::COMMANDS, true))
     }
 
-    pub(crate) fn cancel_active_effect_edit(&mut self) -> u32 {
-        let Some(edit) = self.controls.active_effect.take() else { return 0; };
-        let (layer, layer_opacity, is_curve) = match &edit.kind {
-            EffectEditKind::ToolGradient => return if self.cancel_tool_gradient_contact() { regions::DOCUMENT | regions::BRUSH | regions::SETTINGS_BAR } else { 0 },
-            EffectEditKind::EffectProperty { layer, layer_opacity, .. } => (*layer, *layer_opacity, false),
-            EffectEditKind::EffectCurve { layer, .. } => (*layer, false, true),
-        };
-        if is_curve {
-            self.property_editor_mut_for(layer).end_contact();
+    pub(crate) fn holds_tool(&self, e: &HeldEdit) -> bool {
+        match e.owner {
+            Owner::Setting => self.controls.active_setting.as_ref().is_some_and(|s| {
+                matches!(s.kind, SettingEditKind::Liquify | SettingEditKind::VectorWidth { .. })
+                    || (matches!(s.kind, SettingEditKind::Setting { brush_preset: None, .. }) && !self.is_preference_setting(&s.setting_id))
+            }),
+            Owner::Effect => self.controls.active_effect.as_ref().is_some_and(|ef| matches!(ef.kind, EffectEditKind::ToolGradient))
+                || (self.controls.active_effect.is_none() && self.layer_interaction.gradient_before.is_some())
+                || self.effect_gesture.as_ref().is_some_and(effects::EffectGesture::is_text),
+            Owner::Ring | Owner::Color => e.places.overlaps(EditPlaces::DRAWING),
+            _ => false,
         }
-        if self.effect_contact_still_open(&edit.kind) && self.cancel_effect_gesture().unwrap_or(false) {
-            if layer_opacity { regions::DOCUMENT } else { regions::SETTINGS_BAR | regions::DOCUMENT }
-        } else { 0 }
+    }
+    pub(crate) fn holds_brush(&self, e: &HeldEdit) -> bool { e.places.overlaps(EditPlaces::BRUSH.union(EditPlaces::BRUSH_CURVE)) }
+    pub(crate) fn holds_brush_or_tool(&self, e: &HeldEdit) -> bool { self.holds_brush(e) || self.holds_tool(e) }
+    pub(crate) fn holds_step_slider(&self, e: &HeldEdit) -> bool { e.owner == Owner::Setting && self.step_setting_held() }
+    pub(crate) fn holds_brush_editor(&self, e: &HeldEdit) -> bool { e.surface == Some(ControlSurface::BrushSettings) || e.owner == Owner::BrushCurve }
+    pub(crate) fn holds_live_brush(&self, e: &HeldEdit) -> bool {
+        e.owner == Owner::BrushCurve || (matches!(e.owner, Owner::Setting | Owner::Ring) && self.has_active_live_slider())
+    }
+    pub(crate) fn holds_filter_trial(&self, e: &HeldEdit, serial: u64) -> bool {
+        e.owner == Owner::Effect && (self.controls.active_effect.as_ref().is_some_and(|ef| matches!(
+            ef.kind, EffectEditKind::EffectProperty { trial_serial: Some(s), .. } | EffectEditKind::EffectCurve { trial_serial: Some(s), .. } if s == serial
+        )) || self.effect_gesture.as_ref().is_some_and(|g| g.trial_serial() == Some(serial)))
+    }
+    pub(crate) fn holds_setting(&self, e: &HeldEdit, id: &str) -> bool {
+        e.owner == Owner::Setting && self.controls.active_setting.as_ref().is_some_and(|a| a.setting_id == id)
+    }
+
+    pub(crate) fn retire_controls(&mut self, end: RetireEnd, pick: impl Fn(&Self, &HeldEdit) -> bool) -> GateResult<UiChange> {
+        let cancel = end == RetireEnd::Cancel;
+        let owners: Vec<(Owner, Option<ControlSurface>)> = self.held_edits().into_iter().filter(|e| pick(self, e)).map(|e| (e.owner, e.surface)).collect();
+        let mut out = UiChange::default();
+        for (owner, surface) in owners {
+            let mut ch = self.end_held(owner, cancel)?;
+            if ch.regions == 0 { ch = self.changed(regions::BRUSH, false); }
+            if let Some(s) = surface { self.controls.revocations[s.index()] = self.controls.revocations[s.index()].wrapping_add(1); }
+            if cancel { self.controls.last_tap = None; }
+            out = out.merged(ch);
+        }
+        Ok(out)
+    }
+
+    pub(crate) fn defer_retire_controls(&mut self, end: RetireEnd, pick: impl Fn(&Self, &HeldEdit) -> bool) -> GateResult<()> {
+        let ch = self.retire_controls(end, pick)?;
+        if ch.regions != 0 || ch.canvas_wake { self.defer_publication(ch); }
+        Ok(())
+    }
+    pub(crate) fn retire_controls_str(&mut self, end: RetireEnd, pick: impl Fn(&Self, &HeldEdit) -> bool) -> Result<UiChange, String> {
+        match self.retire_controls(end, pick) { Ok(c) => Ok(c), Err(GateError::Failed(e)) => Err(e), Err(GateError::Deferred) => Ok(UiChange::default()) }
+    }
+    pub(crate) fn defer_retire_controls_str(&mut self, end: RetireEnd, pick: impl Fn(&Self, &HeldEdit) -> bool) -> Result<(), String> {
+        match self.defer_retire_controls(end, pick) { Err(GateError::Failed(e)) => Err(e), _ => Ok(()) }
+    }
+    pub(crate) fn retire_for_choice(&mut self) -> GateResult<()> {
+        self.defer_retire_controls(RetireEnd::Cancel, Self::holds_live_brush)?;
+        self.defer_retire_controls(RetireEnd::Finish, Self::holds_brush_or_tool)
+    }
+    pub(crate) fn retire_for_choice_str(&mut self) -> Result<(), String> {
+        match self.retire_for_choice() { Err(GateError::Failed(e)) => Err(e), _ => Ok(()) }
+    }
+    pub(crate) fn try_retire_controls(&mut self, end: RetireEnd, pick: impl Fn(&Self, &HeldEdit) -> bool) { let _ = self.defer_retire_controls(end, pick); }
+    pub(crate) fn retire_controls_teardown(&mut self) {
+        let r = self.poll_deferred_edits(false);
+        if r != 0 { self.defer_publication(UiChange { regions: r, ..Default::default() }); }
+        self.try_retire_controls(RetireEnd::Finish, |_, _| true);
     }
 
     #[cfg(test)]

@@ -307,7 +307,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         if !self.edit_last_stroke.enabled || self.edit_last_stroke_control_presented() || kept_in_library {
             return 0;
         }
-        self.disable_edit_last_stroke()
+        self.disable_edit_last_stroke(control_offers::RetireEnd::Finish)
     }
 
     pub(super) fn has_active_live_slider(&self) -> bool {
@@ -317,21 +317,20 @@ impl<R: CanvasRenderer> UiSession<R> {
         )
     }
 
-    pub(super) fn disable_edit_last_stroke(&mut self) -> u32 {
+    pub(super) fn disable_edit_last_stroke(&mut self, end: control_offers::RetireEnd) -> u32 {
         if !self.edit_last_stroke.enabled
             && !self.has_active_live_slider()
             && self.edit_last_stroke.active_curve_gesture.is_none()
         {
             return 0;
         }
+        let retired = self.retire_controls(end, Self::holds_live_brush).map_or(0, |c| c.regions);
         self.edit_last_stroke.enabled = false;
         self.edit_last_stroke.outline = None;
-        self.cancel_active_live_slider();
-        self.cancel_active_live_curve();
         self.engine.cancel_live_edit_preview(None);
         self.refresh_brush_settings();
         self.refresh_commands();
-        regions::BRUSH | regions::COMMANDS
+        retired | regions::BRUSH | regions::COMMANDS
     }
 
     pub(super) fn toggle_edit_last_stroke(&mut self) -> GateResult<(u32, bool)> {
@@ -339,7 +338,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             return Err("Update last stroke is unavailable on this platform".into());
         }
         if self.edit_last_stroke.enabled {
-            let regions = self.disable_edit_last_stroke();
+            let regions = self.disable_edit_last_stroke(control_offers::RetireEnd::Cancel);
             return Ok((regions, true));
         }
         if !self.brush_editable() {
@@ -383,8 +382,6 @@ impl<R: CanvasRenderer> UiSession<R> {
     }
 
     pub(super) fn on_live_brush_switched(&mut self) {
-        self.cancel_active_live_slider();
-        self.cancel_active_live_curve();
         self.edit_last_stroke.outline = None;
         self.invalidate_live_edit_for_brush_change();
     }
@@ -523,8 +520,6 @@ impl<R: CanvasRenderer> UiSession<R> {
     }
 
     pub(super) fn on_live_brush_replaced(&mut self) {
-        self.cancel_active_live_slider();
-        self.cancel_active_live_curve();
         if !self.edit_last_stroke.enabled {
             self.invalidate_live_edit_for_brush_change();
             return;
@@ -538,8 +533,6 @@ impl<R: CanvasRenderer> UiSession<R> {
     }
 
     pub(super) fn on_live_brush_values_step(&mut self, delta: Option<&crate::brush_library::BrushValuesDelta>) {
-        self.cancel_active_live_slider();
-        self.cancel_active_live_curve();
         if !self.edit_last_stroke.enabled {
             self.invalidate_live_edit_for_brush_change();
             return;
@@ -645,6 +638,11 @@ impl<R: CanvasRenderer> UiSession<R> {
         before_values: crate::brush_settings::BrushValues,
         effective_id: u64,
     ) -> GateResult<UiChange> {
+        if (final_value - before_value).abs() <= f32::EPSILON && !self.engine.live_edit_preview_active() {
+            self.engine.cancel_live_edit_preview(Some(effective_id));
+            self.refresh_brush_settings();
+            return Ok(self.changed(regions::BRUSH, false));
+        }
         self.check_session_gate()?;
         let edits = self.setting_edits(setting_id, final_value);
         for (id, value) in &edits {
@@ -725,13 +723,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         self.engine.cancel_live_edit_preview(Some(effective_id));
     }
 
-    pub(super) fn cancel_active_live_slider(&mut self) -> bool {
-        if self.has_active_live_slider() {
-            let _ = self.cancel_active_setting_edit();
-            return true;
-        }
-        false
-    }
+    pub(super) fn is_preference_setting(&self, id: &str) -> bool { self.preference_setting(id).is_some() }
 
     fn preference_setting(&self, id: &str) -> Option<f32> {
         let settings = &self.state.settings;
@@ -744,55 +736,20 @@ impl<R: CanvasRenderer> UiSession<R> {
         }
     }
 
-    pub(super) fn cancel_active_tool_slider(&mut self) -> bool {
-        if self.controls.active_setting.as_ref().is_some_and(|e| {
-            matches!(e.kind, SettingEditKind::Setting { brush_preset: None, .. })
-                && self.preference_setting(&e.setting_id).is_none()
-        }) {
-            let _ = self.cancel_active_setting_edit();
-            return true;
-        }
-        false
-    }
-
     fn shown_setting_value(&self, id: &str) -> Option<f32> {
         self.state.tool_settings.iter().find(|s| s.id == id).map(|s| s.value).or_else(|| self.bound_setting(id).map(|s| s.value))
     }
 
     pub(super) fn drop_held_controls(&mut self) -> bool {
-        let held = self.controls.active_setting.as_ref().and_then(|edit| match edit.kind {
-            SettingEditKind::LiveBrush { before_value, latest_value, .. } => Some((before_value, latest_value)),
-            SettingEditKind::Setting { brush_preset: None, before_value, .. } if self.preference_setting(&edit.setting_id).is_none() => {
-                Some((before_value, self.shown_setting_value(&edit.setting_id)?))
-            }
-            _ => None,
-        });
-        match held {
-            Some((before, value)) if value != before => {
-                if let Ok(released) = self.step_setting_edit(true, Some(value)) { self.defer_publication(released); }
-            }
-            Some(_) => {
-                let regions = self.cancel_active_setting_edit();
-                self.defer_publication(UiChange { regions, ..Default::default() });
-            }
-            None => {}
+        if let Ok(released) = self.retire_controls(control_offers::RetireEnd::Finish, |s, e| {
+            s.holds_live_brush(e)
+                || (e.owner == control_offers::Owner::Setting && s.controls.active_setting.as_ref().is_some_and(|a| {
+                    matches!(a.kind, control_offers::SettingEditKind::Setting { brush_preset: None, .. }) && !s.is_preference_setting(&a.setting_id)
+                }))
+        }) && (released.regions != 0 || released.canvas_wake) {
+            self.defer_publication(released);
         }
-        self.drop_held_curve();
         !self.engine.live_edit_settle_pending()
-    }
-
-    fn drop_held_curve(&mut self) {
-        let moved = self.brush_settings.as_mut().and_then(|session| {
-            let drag = session.curve_drag.take_if(|drag| drag.moved)?;
-            session.curve_epoch = session.curve_epoch.wrapping_add(1);
-            Some(drag)
-        });
-        if let Some(drag) = moved {
-            let _ = self.commit_brush_curve(drag.preset, drag.key, drag.live_points);
-            self.refresh_brush_settings();
-        } else {
-            self.cancel_active_live_curve();
-        }
     }
 
     pub(crate) fn dispatch_tool_setting_contact(&mut self, id: String, phase: ContactPhase, value: Option<f32>, gesture_id: u64) -> GateResult<UiChange> {
@@ -917,6 +874,11 @@ impl<R: CanvasRenderer> UiSession<R> {
                 }
             };
         }
+        if let Some(ActiveSettingEdit { kind: SettingEditKind::LiveBrush { before_value, latest_value, .. }, .. }) = self.controls.active_setting.as_ref()
+            && ((value.unwrap_or(*latest_value) - *before_value).abs() > f32::EPSILON || self.engine.live_edit_preview_active())
+        {
+            self.check_session_gate()?;
+        }
         let Some(edit) = self.controls.active_setting.take() else { return Ok(UiChange::default()); };
         let cleared_rail = edit.surface == ControlSurface::PhoneRails && self.state.phone.slider.take().is_some();
         match edit.kind {
@@ -963,6 +925,10 @@ impl<R: CanvasRenderer> UiSession<R> {
                         self.refresh_brush_settings();
                         let r = regions::BRUSH | if self.refresh_commands() { regions::COMMANDS } else { 0 };
                         Ok(self.changed(r, false))
+                    }
+                    None if self.is_step_setting(&edit.setting_id) => {
+                        let r = self.settle_open_step() | if cleared_rail { regions::BRUSH } else { 0 };
+                        Ok(if r != 0 { self.changed(r, false) } else { UiChange::default() })
                     }
                     None if self.commit_ruler_preview(false)? => {
                         self.refresh_tools();
