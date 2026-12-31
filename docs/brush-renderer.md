@@ -68,7 +68,7 @@ carry a spatial GPU paint load; and smudge uses ordered backtrace advection. Wat
 injects its accepted dabs into a wash that the GPU keeps simulating on the
 layer's Paper after pen-up, and paces its changes into the layer's own pages.
 The brush carries water and pigment in its own belly and tip. See
-[layer-wide watercolor](reference/painterly-paint-state.md#layer-wide-watercolor).
+[Watercolor](internals/watercolor.md).
 The optional after-stroke edge remains only for non-watercolor brushes that
 request it.
 

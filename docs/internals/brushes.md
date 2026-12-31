@@ -620,7 +620,7 @@ The engine queues the remaining input for a later frame. Watercolor has its
 own schedule. Its paper clock advances at most two simulation steps per
 frame. Accepted contacts can inject paint even on frames without a step.
 Save and history use the pixels captured from that wash. See
-[layer-wide watercolor](../reference/painterly-paint-state.md#layer-wide-watercolor).
+[Watercolor](watercolor.md).
 
 When a taper repair or renderer rebuild replays material page jobs, the
 engine captures the layer after the final window.

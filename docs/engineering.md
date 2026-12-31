@@ -253,22 +253,25 @@ enough, run two per dispatch.
 The fine grid is a five-direction (D2Q5) lattice with two relaxation rates. Paper
 height sets how much water each cell absorbs. Only the excess flows, and part of it
 bounces back at every cell face. Pigment moves as a flux both neighbors agree on,
-so what leaves one cell enters the next. Water evaporates faster at a wet boundary,
-which draws pigment outward and leaves the dark rim.
+so what leaves one cell enters the next.
+
+The edge of a wash is pinned. A dry cell opens only when the film beside it passes a
+threshold, which rises with the paper's height and falls with every wet neighbor. A
+front therefore fills its notches before it advances, and runs along the valleys.
 
 Four-pixel cells alone would give blocky edges. Each cell also stores which of its
-16 pixels the brush touched, and the final pass uses that mask.
+16 pixels the brush touched and which the water reached, and the final pass uses both.
 
 Only wet tiles are simulated, in fixed 1/60 s steps with at most two per frame.
 When the GPU falls behind, paper time slows down and the brush keeps responding.
-A wash freezes half a second after it settles, or after 20 seconds without new
-paint. Its output is ordinary layer pixels: saving records what you see, and Undo
+By default a wash freezes half a second after it settles, or after 20 seconds without
+new paint. Its output is ordinary layer pixels: saving records what you see, and Undo
 never replays the simulation.
 
 More: [dry contact](internals/contact-brush-engine.md#dry-media) and
 [why it was chosen](history/brushes/dry-media-contact.md),
 [stamps](internals/stamps.md), [blenders](reference/gpu-brush-engine.md),
-[pigment and watercolor](reference/painterly-paint-state.md).
+[watercolor](internals/watercolor.md).
 
 ## ctk
 

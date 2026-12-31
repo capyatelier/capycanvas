@@ -288,7 +288,7 @@ Watercolor carries clean paint and picked-up pigment in separate belly and
 tip compartments. Its accepted dabs exchange pigment with the paper. The wash
 keeps flowing and drying on its own clock after pen-up. For the simulation
 and its writes into the layer, see
-[layer-wide watercolor](painterly-paint-state.md#layer-wide-watercolor). A
+[Watercolor](../internals/watercolor.md). A
 layer saved with watercolor wetness keeps a sparse channel that records
 water/material membership independently of pigment density and stays wet until
 the layer is merged down or the next Watercolor stroke on it bakes the wetness
@@ -420,9 +420,7 @@ Reserved by this design, not implemented now:
 - bristle simulation;
 - pigment reactions.
 
-Watercolor moves water and pigment on 4×4-pixel paper cells. A coarser
-velocity grid carries a moving wash. On the paper grid, water spreads,
-collects at the edges and evaporates. Saved watercolor wetness remains until the layer is merged
+[Watercolor](../internals/watercolor.md) has its own simulation. Saved watercolor wetness remains until the layer is merged
 down or the next Watercolor stroke on it bakes the wetness into the layer.
 
 ## References

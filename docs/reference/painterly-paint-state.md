@@ -94,56 +94,19 @@ immediate one-contact destination ordering.
 
 ## Layer-wide watercolor
 
-Watercolor paints accepted contacts once and skips predictions. At pen-down the
-renderer opens a brush record with water and pigment in its belly and tip.
-Position, pressure, tilt and the time between samples determine where the tip
-touches the paper. The brush lays water and pigment along that path, picks up
-paint from wet paper and catches on the grain of dry paper. A moving tip pushes
-surface water and its colour sideways. Water held in the paper stays put. The
-bristles drag colour along the stroke through the surface water. A thirsty
-brush can also lift dye held in damp paper. The record tracks clean paint and
-picked-up pigment separately in each colour channel. Each dab mixes the colour
-on the tip with the wet paint it touches. The next dab uses the remaining paint
-and the colour just picked up, even in the same frame. Holding the brush still
-before lifting can leave a bead from the remaining load.
+[Watercolor](../internals/watercolor.md) explains the simulation, how it is paced,
+when a wash freezes, how it reaches the layer and what Undo restores.
 
-Each 256×256-pixel tile holds 64×64 paper cells. A coarse velocity grid carries
-the moving wash. A five-direction, two-rate lattice moves water between paper
-cells, and the selection closes its excluded faces. The wet edge can spread
-15 times per second of paper time. For fine marks, the bake distributes pigment
-over the individual pixels the tip touched. A change to a partly covered cell
-can show up to sixteen times as strongly in one pixel, which the refresh
-threshold accounts for.
+Watercolor paints accepted contacts once and skips predictions. At each boundary
+that reads or keeps the drawing (Save, Export, a command or transform that reads
+the layer, parking and quit) the engine captures the wash as the layer's root with
+`refresh_raster`, once the input queued before the request has been drawn. This adds
+no Undo step. An action that writes a wet layer first hands it over with an ending
+capture, and the wash ends at that root.
 
-The wash uses fixed 1/60-second steps and runs at most two per frame. Measured
-GPU cost sets the pace. Between strokes the renderer can turn off coarse flow
-and continue on the paper grid. It freezes the wash after half a second of
-settled paper time or after 20 seconds of paper time since the last ink. Its
-ending capture writes every tile still behind the wash. The renderer releases
-the atlas once the capture is backed.
-
-The wash writes into its layer's own live pages. A write bakes the layer's
-pixels from before the wash under the wash's paint, as an ordinary raster write
-with its intent and receipt, so dry paint under a wash keeps its color. Tiles
-that take fresh ink are written in their frame, and the rest of the wash's
-changes are paced into the layer within a per-frame budget of tiles, which
-halves after a frame that runs late and grows by one after each frame that fits.
 A reader that spans frames, such as a region request, a fill edge, a retouch
-reference, an effect input gather or a thumbnail, leases the layers it reads,
-and the wash writes no paced tile on them until the lease ends.
-
-The engine keeps a moving wash durable without adding Undo steps. At each
-boundary that reads or keeps the drawing (Save, Export, a command or transform
-that reads the layer, parking and quit) it captures the wash as the layer's root
-with `refresh_raster`, once the input queued before the request has been drawn.
-An action that writes a wet layer first hands it over with an ending capture,
-and the wash ends at that root.
-
-Starting another stroke in a moving wash records the layer as it looks at
-pen-down. Undo returns to that point. Redo returns to the point where Undo
-interrupted the wash. For recent strokes, when memory allows, the renderer also keeps the water,
-pigment and flow on the GPU so the wash can continue from either point.
-Evicting this copy leaves the exact captured pixels available in history.
+reference, an effect input gather or a thumbnail, leases the layers it reads, and
+the wash writes no paced tile on them until the lease ends.
 
 Tool Options and Brush Settings expose Brush shape under Tip (Pointed round,
 Flat, Mop, Rigger and Filbert) and promote Water load as Watercolor's primary

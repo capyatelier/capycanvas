@@ -52,7 +52,8 @@ One page owns the design of each engine.
 | [Dry contact](internals/contact-brush-engine.md) | Pencil, charcoal, chalk and crayon. |
 | [Stamp brushes](internals/stamps.md) | Buildup order, tile binning, stroke buffers and the coarse grid. |
 | [Blenders](reference/gpu-brush-engine.md) | Read and write rules for brushes that depend on the canvas. |
-| [Pigment and watercolor](reference/painterly-paint-state.md) | Paint load, wetness and what a wash saves. |
+| [Watercolor](internals/watercolor.md) | Two coupled solvers, pinned edges, pigment flux and exact brush totals. |
+| [Pigment and wetness](reference/painterly-paint-state.md) | Paint load, brush settings and what a layer saves. |
 | [Healing and cloning](internals/brushes.md#healing-brush-and-spot-healing-brush) | Matching a copied patch to its surroundings. |
 | [Liquify](internals/liquify.md) | One composed coordinate map over the original pixels. |
 | [Fills and selections](internals/selections.md) | Region labeling, gap closing, Refine Edge, edge snapping and stored coverage. |
