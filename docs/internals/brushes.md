@@ -203,10 +203,11 @@ generator keeps no corner state (`brush::corners::Corners`) and emits the exact
 dabs of an unsharpened stroke.
 
 Above 0, `Corners` tracks committed untapered contacts, detects concentrated
-turns on the outer side of a bend, and emits three swept dabs from the vertex
-contact forming a bullet that sharpens toward the visible outer edges'
-intersection (middle of the soft rim; reach capped at 4 visible radii, tangent
-to both edges even while width changes).
+turns on the outer side of a bend, and emits up to four swept dabs. The first
+widens the vertex contact until it touches both visible outer edges, measured one
+to two radii away where stabilization no longer bends the line. The others form a
+bullet that sharpens toward the edges' intersection (middle of the soft rim;
+reach capped at 4 visible radii, tangent to both edges even while width changes).
 Unsettled corners are closed into the live preview from a clone of the committed
 state, so points grow as the pen moves and lifting leaves them unchanged.
 Tapered strokes stage finished points with their slice and scale each point

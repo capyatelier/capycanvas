@@ -19723,7 +19723,7 @@ mod tests {
                     let mut shown = eng.backend().persistent.clone();
                     shown.extend_from_slice(&eng.backend().preview);
                     let shown_corners = corners_of(&shown);
-                    assert!(shown_corners.len() <= 3, "no duplicate point mode={mode:?} fb={feedback} pred={prediction} i={i} len={}", shown_corners.len());
+                    assert!(shown_corners.len() <= 4, "no duplicate point mode={mode:?} fb={feedback} pred={prediction} i={i} len={}", shown_corners.len());
                     if !prediction && (i % 6 == 0 || (44..=68).contains(&i) || i + 1 == samples.len()) {
                         let lifted = lift_at(&brush, cfg, i);
                         let lifted_corners = corners_of(&lifted);
@@ -19876,7 +19876,7 @@ mod tests {
         assert!(eng.active_stroke.is_none());
         assert!(saw_landing_corner);
         let landed_corners: Vec<Dab> = eng.backend().persistent.iter().copied().filter(is_corner_dab).collect();
-        assert_eq!(landed_corners.len(), 3);
+        assert_eq!(landed_corners.len(), 4);
         let mut generated = Vec::new();
         DabGenerator::generate(eng.completed_stroke.as_ref().unwrap(), RgbSpace::Srgb, &mut generated);
         assert_eq!(

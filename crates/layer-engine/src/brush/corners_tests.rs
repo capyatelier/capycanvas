@@ -292,3 +292,41 @@ fn landing_preview_keeps_corner_dabs_unlinked() {
     assert_eq!(orig_corners, prev_corners);
     assert!(preview.len() < full.len());
 }
+
+#[test]
+fn smoothed_corners_start_on_painted_ink_and_join_the_straight_edges() {
+    let covers = |dab: &Dab, at: [f64; 2]| (0..=64).any(|i| {
+        let left = 1.0 - f64::from(i) / 64.0;
+        let radius = f64::from(dab.radii[0]) + (f64::from(dab.previous[0]) - f64::from(dab.radii[0])) * left;
+        let center = [f64::from(dab.center.x) - f64::from(dab.motion[0]) * left, f64::from(dab.center.y) - f64::from(dab.motion[1]) * left];
+        (at[0] - center[0]).hypot(at[1] - center[1]) <= radius * (0.5 + 0.5 * f64::from(dab.hardness))
+    });
+    for preset in [DefaultBrushPreset::Monoline, DefaultBrushPreset::GPen, DefaultBrushPreset::PermanentFineMarker] {
+        for deg in [50.0f32, 90.0, 130.0] {
+            let mut brush = layer_core::default_brush(preset);
+            (brush.diameter, brush.corner_sharpness, brush.taper.mode) = (34.0, 1.0, TaperMode::Off);
+            assert!(brush.stabilization.strength > 0.0);
+            let dabs = generate_dabs(&brush, &corner_points(deg, 0.0, 160.0, 3.5, |_| 1.0));
+            let groups = corner_groups(&dabs);
+            assert_eq!(groups.len(), 1, "{preset:?} {deg}");
+            let first = groups[0][0];
+            let start = Point { x: first.center.x - first.motion[0], y: first.center.y - first.motion[1] };
+            let body: Vec<Dab> = dabs.iter().copied().filter(|dab| !is_corner_dab(dab)).collect();
+            assert!(body.iter().any(|dab| dab.center.distance(start) < 1e-3 && (dab.radii[0] - first.previous[0]).abs() < 1e-3),
+                "{preset:?} {deg}: the point starts off the line");
+            let half = f64::from(deg * 0.5).to_radians();
+            let radius = f64::from(first.previous[0]) * (0.5 + 0.5 * f64::from(first.hardness));
+            let tip = 200.0 + radius / half.sin();
+            let end = groups[0].last().unwrap();
+            let miss = (f64::from(end.center.x) - tip).hypot(f64::from(end.center.y) - 200.0) / radius;
+            assert!(miss < 0.03, "{preset:?} {deg}: the tip misses the corner by {miss:.3} radii");
+            for side in [-1.0, 1.0] {
+                for i in 1..=30 {
+                    let along = (radius / half.tan() + radius) * f64::from(i) / 30.0 + 0.1 * radius;
+                    let at = [tip - half.cos() * along - half.sin() * 0.08 * radius, 200.0 + side * (half.sin() * along - half.cos() * 0.08 * radius)];
+                    assert!(dabs.iter().any(|dab| covers(dab, at)), "{preset:?} {deg}: dent {along:.1} px from the tip");
+                }
+            }
+        }
+    }
+}

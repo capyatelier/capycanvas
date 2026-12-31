@@ -17,6 +17,7 @@ const ROOM: f64 = 0.75;
 const WAIT: f64 = 4.0;
 const KEEP: f64 = 8.0;
 const MIN_RADIUS: f64 = 0.005;
+const LEAST_STEP: f64 = 1e-3;
 
 pub fn can_sharpen(brush: &BrushSnapshot) -> bool {
     brush.execution == BrushExecution::Dry && brush.transport.is_none()
@@ -70,11 +71,11 @@ impl CornerPoint {
             (Point { x: (base[0] + self.out[0] * along * size) as f32, y: (base[1] + self.out[1] * along * size) as f32 },
                 (radius * full).max(MIN_RADIUS) as f32)
         };
-        let mut prev = circle(0);
-        for i in 1..4 {
+        let mut prev = (Point { x: self.corner[0] as f32, y: self.corner[1] as f32 }, full.max(MIN_RADIUS) as f32);
+        for i in 0..4 {
             let next = circle(i);
             let motion = [next.0.x - prev.0.x, next.0.y - prev.0.y];
-            if motion != [0.0; 2] {
+            if f64::from(motion[0].hypot(motion[1])) > LEAST_STEP * full {
                 let dab = Dab {
                     center: next.0, radii: [next.1; 2], motion,
                     previous: [prev.1, prev.1, template.rotation[0], template.rotation[1]],
@@ -143,6 +144,16 @@ impl Corners {
             width(&a.dab) * (1.0 - t) + width(&b.dab) * t)
     }
 
+    fn straight(&self, at: f64, side: f64, radius: f64, room: f64) -> f64 {
+        let bent = |away: f64| {
+            let (near, far) = (at + side * radius, at + side * away);
+            self.sum(near.min(far), near.max(far), true) >= LEAST
+        };
+        self.path.iter().map(|v| (v.at - at) * side)
+            .filter(|away| (radius..BEFORE * radius).contains(away) && bent(*away))
+            .fold(BEFORE * radius, f64::min).min(room)
+    }
+
     fn leg(&self, from: f64, to: f64) -> ([f64; 2], f64) {
         let ((a, wa), (b, wb)) = (self.sample(from), self.sample(to));
         let run = [b[0] - a[0], b[1] - a[1]];
@@ -182,11 +193,12 @@ impl Corners {
         let sharp = smooth((core / total - LOW) / (HIGH - LOW));
         if sharp <= 0.0 { return None; }
         let (corner, size) = (self.sample(vertex.at).0, width(&vertex.dab));
-        let (a0, a1, b0, b1) = (vertex.at - behind_near, vertex.at - behind_near * CORE, vertex.at + ahead_near * CORE, vertex.at + ahead_near);
         let away = |s: f64| { let p = self.sample(s).0; length([p[0] - corner[0], p[1] - corner[1]]) / radius };
-        let weight = sharp * smooth(away(b1) / READY) * smooth(away(a0) / READY);
+        let weight = sharp * smooth(away(vertex.at + ahead_near) / READY) * smooth(away(vertex.at - behind_near) / READY);
         if weight <= 0.0 || size <= 0.0 { return None; }
-        let ((into, slope_in), (from, slope_out)) = (self.leg(a0, a1), self.leg(b0, b1));
+        let (back, on) = (self.straight(vertex.at, -1.0, radius, behind), self.straight(vertex.at, 1.0, radius, ahead));
+        let (before, after) = (vertex.at - back * 0.5, vertex.at + on * 0.5);
+        let ((into, slope_in), (from, slope_out)) = (self.leg(vertex.at - back, before), self.leg(after, vertex.at + on));
         let weight = weight * smooth((1.0 - slope_in.abs().max(slope_out.abs())) / 0.3);
         if weight * slider <= 0.0 { return None; }
         let bisector = unit([into[0] - from[0], into[1] - from[1]]);
@@ -200,7 +212,7 @@ impl Corners {
         let sum = [first[0] + second[0], first[1] + second[1]];
         let out = if dot(sum, bisector) > 1e-6 { unit(sum) } else { bisector };
         let edge = |n: [f64; 2], at: f64| { let (p, w) = self.sample(at); dot(n, p) + w - size };
-        let (left, right, spread) = (edge(first, a1), edge(second, b0), cross(first, second));
+        let (left, right, spread) = (edge(first, before), edge(second, after), cross(first, second));
         let shift = if spread.abs() < 1e-6 { [0.0; 2] } else {
             [(left * second[1] - right * first[1]) / spread - corner[0], (right * first[0] - left * second[0]) / spread - corner[1]]
         };
