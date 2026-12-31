@@ -7739,6 +7739,9 @@ impl WgpuRasterizer {
             if !native && destinations.iter().any(|d| !self.can_record_raster_write(target, &d.written)) {
                 return Err(GpuRasterError::Invariant("authored publication does not match its target"));
             }
+            if native && self.raster.as_ref().and_then(|r| r.targets.get(&target)).is_some_and(|t| !t.contents.modified_coordinates().is_empty()) {
+                return Err(GpuRasterError::Invariant("captured stamp merge would drop unpublished edits"));
+            }
             if is_mask {
                 let mut record = |c, old: Option<MaskPage>| {
                     pred_mask_pages.insert(c, retain_old(c).then(|| old.clone()).flatten());

@@ -18498,6 +18498,37 @@ fn copy_pickups_shares_buckets_by_midpoint_and_keeps_canvas_one_to_one() {
 }
 
 #[test]
+fn captured_stamp_merge_fails_instead_of_dropping_unpublished_edits() {
+    let extent = [1024, 256];
+    let doc = doc_with_color(extent, DocumentColor::default());
+    let tid = target(&doc);
+    let mut r = WgpuRasterizer::new_native_headless(doc.composition().color).unwrap();
+    let style = stamp_style(BrushAccumulation::Flow, 1.0, BlendSpace::Linear, BrushBlendMode::Normal);
+    let stroke = |r: &mut WgpuRasterizer, id, x, publication| {
+        let packet = FramePacket {
+            dabs: &[make_dab([x, 128.0], 40.0, [0.9, 0.15, 0.1, 1.0], 1.0, 1.0)],
+            dab_batches: &[make_batch(tid, id, DabBatchKind::Persistent, true, true, 0, 1, style.clone(), extent)],
+            stamp_publication: publication,
+            ..packet(doc.scene(), extent)
+        };
+        let mut result = submit_ready(r, packet);
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while result.is_ok() && (r.stamp.merge_pending() || r.has_pending_submission()) {
+            assert!(Instant::now() < deadline, "stroke {id} did not finish");
+            complete(r);
+            result = r.poll_pending(packet.view);
+        }
+        result
+    };
+    stroke(&mut r, 1, 128.0, None).unwrap();
+    let painted = canonical_pixels(&mut r);
+    let revision = layer_core::raster::RasterRevision::pending();
+    let result = stroke(&mut r, 2, 896.0, Some((tid, &revision)));
+    assert!(result.is_err() || revision.failed(), "the merge must report the edits it would drop");
+    assert_eq!(canonical_pixels(&mut r), painted, "the earlier stroke stays on the layer");
+}
+
+#[test]
 fn stamp_finish_waits_for_held_transfer_switches_once_and_reads_cold_and_warm_tiles() {
     let extent = [4352, 256];
     let mut doc = doc_with_color(extent, DocumentColor::default());
@@ -22130,30 +22161,38 @@ fn idle_group_scratch_yields_to_waiting_stroke_and_grows_only_from_spare_room() 
         }
     };
 
-    let (doc_ref, _, mut r_ref) = make_renderer(512 * mib);
+    let finish_first = |doc: &mut Document, r: &mut WgpuRasterizer| {
+        let (tid, revision) = (target(doc), RasterRevision::pending());
+        let end = [make_batch(tid, 1, DabBatchKind::Persistent, false, true, 0, 0, style.clone(), extent)];
+        submit_ready(r, FramePacket { view, blend_space: BlendSpace::Perceptual, dab_batches: &end, stamp_publication: Some((tid, &revision)), ..packet(doc.scene(), extent) }).unwrap();
+        settle_merge(r);
+        crate::test_support::wait_until("the first stroke is saved", || {
+            complete(r);
+            if revision.host_backed() { Ok(()) } else { Err(()) }
+        });
+        paint_mut(doc).raster = revision;
+    };
+
+    let (mut doc_ref, _, mut r_ref) = make_renderer(512 * mib);
     let tid_ref = target(&doc_ref);
     clear_scratch(&mut r_ref);
     r_ref.scene_tiers.gpu.update_limit(r_ref.scene_tiers.gpu.used() + page_bytes + 65536);
     let b1a_ref = [make_batch(tid_ref, 1, DabBatchKind::Persistent, true, false, 0, dabs_first.len() as u32, style.clone(), extent)];
     submit_ready(&mut r_ref, FramePacket { view, blend_space: BlendSpace::Perceptual, dabs: &dabs_first, dab_batches: &b1a_ref, ..packet(doc_ref.scene(), extent) }).unwrap();
     complete(&r_ref);
-    let b1b_ref = [make_batch(tid_ref, 1, DabBatchKind::Persistent, false, true, 0, 0, style.clone(), extent)];
-    submit_ready(&mut r_ref, FramePacket { view, blend_space: BlendSpace::Perceptual, dabs: &[], dab_batches: &b1b_ref, ..packet(doc_ref.scene(), extent) }).unwrap();
-    settle_merge(&mut r_ref);
+    finish_first(&mut doc_ref, &mut r_ref);
     let b2_ref = [make_batch(tid_ref, 2, DabBatchKind::Persistent, true, true, 0, dabs_second.len() as u32, style.clone(), extent)];
     submit_ready(&mut r_ref, FramePacket { view, blend_space: BlendSpace::Perceptual, dabs: &dabs_second, dab_batches: &b2_ref, ..packet(doc_ref.scene(), extent) }).unwrap();
     settle_merge(&mut r_ref);
     let expected: Vec<_> = float_pixels(&r_ref, r_ref.scale_display.as_ref().unwrap().texture())
         .into_iter().map(|p| p.map(f32::to_bits)).collect();
 
-    let (doc, budget, mut r) = make_renderer(512 * mib);
+    let (mut doc, budget, mut r) = make_renderer(512 * mib);
     let tid = target(&doc);
     let b1a = [make_batch(tid, 1, DabBatchKind::Persistent, true, false, 0, dabs_first.len() as u32, style.clone(), extent)];
     submit_ready(&mut r, FramePacket { view, blend_space: BlendSpace::Perceptual, dabs: &dabs_first, dab_batches: &b1a, ..packet(doc.scene(), extent) }).unwrap();
     complete(&r);
-    let b1b = [make_batch(tid, 1, DabBatchKind::Persistent, false, true, 0, 0, style.clone(), extent)];
-    submit_ready(&mut r, FramePacket { view, blend_space: BlendSpace::Perceptual, dabs: &[], dab_batches: &b1b, ..packet(doc.scene(), extent) }).unwrap();
-    settle_merge(&mut r);
+    finish_first(&mut doc, &mut r);
     let idle_scratch = r.scene.as_ref().unwrap().pool_bytes();
     assert!(idle_scratch >= 12 * page_bytes, "grouping must leave idle scratch pages: {idle_scratch}");
 

@@ -1687,7 +1687,10 @@ fn a_capture_without_room_still_publishes_the_painted_revision() {
     let mut doc = restored_fixture(&mut r);
     crate::test_support::complete(&r);
     let original = backing(&paint(&doc).raster);
-    rewrite_working(&mut r, &mut doc);
+    let mask = mask_target(&doc);
+    rewrite_native_inputs(&mut r, mask);
+    *doc.target_raster_mut(mask).unwrap() = RasterRevision::pending();
+    paint_mut(&mut doc).raster = RasterRevision::pending();
     let revision = paint(&doc).raster.clone();
     let mut dab = crate::layer_tests::dab([0.2, 0.4, 0.6, 0.5]);
     dab.center = layer_core::Point { x: 80., y: 80. };
