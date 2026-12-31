@@ -4,7 +4,7 @@ use super::{ImmutableBacking, MAX_RANGE_BYTES, manifest::{Manifest, decimal_u64}
 use super::RASTER_TILE_SIZE as TILE_SIZE;
 use crate::{authored::{OpaqueResource, PortableId, Resource, ResourceEncoding, EncodedBytes, EncodedIntegrity, vector::{Slot, VectorChunk, VectorObject}}, color::{PixelDescriptor, SampleType, TransferEncoding, AlphaAssociation, ColorProfile}, raster::{TileBlob}, Lut3d};
 use serde_json::{Value, json};
-use std::{collections::{BTreeMap, BTreeSet}, sync::{Arc, atomic::{AtomicBool, Ordering}}};
+use std::{collections::{BTreeMap, BTreeSet, HashSet}, sync::{Arc, atomic::{AtomicBool, Ordering}}};
 
 pub(crate) enum VectorFault { Content(String), Picture(String), Package(DecodeError) }
 impl VectorFault {
@@ -620,6 +620,7 @@ pub struct ResourceReader<'a> {
     aliases: BTreeMap<(usize,u64,u64), (PortableId,Value)>,
     pub(super) rasters: BTreeMap<PortableId, crate::raster::RasterTile>,
     pub(crate) selections: BTreeMap<SelectionKey, Arc<crate::SelectionPixels>>,
+    selection_pages: HashSet<Arc<[u32]>>,
     pub(crate) images: BTreeMap<PortableId, (Value, crate::authored::Image)>,
     pub(crate) programs: BTreeMap<Vec<u8>, Arc<crate::EffectProgram>>,
     pub(crate) vectors: VectorChunkCache,
@@ -637,7 +638,7 @@ pub(crate) struct ResourceCache {
     bytes: BTreeMap<PortableId, Resource<[u8]>>, texts: BTreeMap<PortableId, Resource<str>>,
     tiles: BTreeMap<PortableId, Arc<TileBlob>>, luts: BTreeMap<PortableId, Arc<Lut3d>>, decoded: u64,
     aliases: BTreeMap<(usize,u64,u64), (PortableId,Value)>, rasters: BTreeMap<PortableId, crate::raster::RasterTile>,
-    selections: BTreeMap<SelectionKey, Arc<crate::SelectionPixels>>, images: BTreeMap<PortableId, (Value, crate::authored::Image)>,
+    selections: BTreeMap<SelectionKey, Arc<crate::SelectionPixels>>, selection_pages: HashSet<Arc<[u32]>>, images: BTreeMap<PortableId, (Value, crate::authored::Image)>,
     programs: BTreeMap<Vec<u8>, Arc<crate::EffectProgram>>,
     vectors: VectorChunkCache,
     opaque: BTreeMap<PortableId, Arc<OpaqueResource>>,
@@ -649,7 +650,7 @@ impl<'a> ResourceReader<'a> {
     }
     pub(crate) fn with_budget(manifest: &'a Manifest, backing: &'a ImmutableBacking, cancelled: &'a AtomicBool, limits: crate::ProjectLimits, budget: crate::MemoryBudget) -> Self {
         Self {admission:budget.admit_import(0),package:super::PackageLease::new(backing.clone()),prepared:Default::default(),prepared_bytes:0,manifest,backing,cancelled,limits,private:false,waits:false,
-            store:None,trusted_programs:Default::default(),bytes:BTreeMap::new(),texts:BTreeMap::new(),tiles:BTreeMap::new(),luts:BTreeMap::new(),decoded:0,verified:false,aliases:BTreeMap::new(),rasters:BTreeMap::new(),selections:BTreeMap::new(),images:BTreeMap::new(),programs:BTreeMap::new(),vectors:BTreeMap::new(),opaque:BTreeMap::new(),text_cache:Default::default()}
+            store:None,trusted_programs:Default::default(),bytes:BTreeMap::new(),texts:BTreeMap::new(),tiles:BTreeMap::new(),luts:BTreeMap::new(),decoded:0,verified:false,aliases:BTreeMap::new(),rasters:BTreeMap::new(),selections:BTreeMap::new(),selection_pages:HashSet::new(),images:BTreeMap::new(),programs:BTreeMap::new(),vectors:BTreeMap::new(),opaque:BTreeMap::new(),text_cache:Default::default()}
     }
     pub(crate) async fn prepare_metadata(&mut self)->DecodeResult<()> {
         let gray=super::legacy_color_mode::has_gray_tiles(self.manifest.objects.values());
@@ -685,11 +686,11 @@ impl<'a> ResourceReader<'a> {
     pub(crate) fn install_cache(&mut self, cache: ResourceCache) {
         self.admission=cache.admission.or_else(||self.admission.take());
         self.bytes=cache.bytes;self.texts=cache.texts;self.tiles=cache.tiles;self.luts=cache.luts;self.decoded=cache.decoded;
-        self.aliases=cache.aliases;self.rasters=cache.rasters;self.selections=cache.selections;self.images=cache.images;self.programs=cache.programs;self.vectors=cache.vectors;self.opaque=cache.opaque;self.text_cache=cache.text_cache;
+        self.aliases=cache.aliases;self.rasters=cache.rasters;self.selections=cache.selections;self.selection_pages=cache.selection_pages;self.images=cache.images;self.programs=cache.programs;self.vectors=cache.vectors;self.opaque=cache.opaque;self.text_cache=cache.text_cache;
     }
     pub(crate) fn into_cache(self)->ResourceCache {
         ResourceCache {admission:self.admission,bytes:self.bytes,texts:self.texts,tiles:self.tiles,luts:self.luts,decoded:self.decoded,
-            aliases:self.aliases,rasters:self.rasters,selections:self.selections,images:self.images,programs:self.programs,vectors:self.vectors,opaque:self.opaque,text_cache:self.text_cache}
+            aliases:self.aliases,rasters:self.rasters,selections:self.selections,selection_pages:self.selection_pages,images:self.images,programs:self.programs,vectors:self.vectors,opaque:self.opaque,text_cache:self.text_cache}
     }
     pub(crate) fn require_verified(&mut self) { self.verified = true; }
     fn alias(&self, id:PortableId) -> DecodeResult<Option<PortableId>> {
@@ -718,6 +719,14 @@ impl<'a> ResourceReader<'a> {
     }
     async fn charge_covered(&self, bytes: u64) -> DecodeResult<()> {
         match self.charge(bytes) { Err(DecodeError::Uncovered) => self.covering().await, result => result }
+    }
+    fn selection_page(&mut self, words: &[u32]) -> DecodeResult<Arc<[u32]>> {
+        if let Some(page) = self.selection_pages.get(words) { return Ok(page.clone()); }
+        let bytes = std::mem::size_of_val(words) as u64;
+        self.charge(bytes)?;
+        let page: Arc<[u32]> = words.into();
+        self.selection_pages.insert(page.clone()); self.decoded += bytes;
+        Ok(page)
     }
     pub(crate) async fn covering(&self) -> DecodeResult<()> {
         let Some(admission) = &self.admission else { return Ok(()) };
@@ -1138,12 +1147,12 @@ impl super::selection_records::SelectionResourceReader for ResourceReader<'_> {
         if self.verified { return Err("Missing verified selection pixels".into()); }
         let canonical=(extent,bounds,bytes,chunks.iter().map(|chunk|self.alias(chunk.id()).map(|alias|alias.unwrap_or(chunk.id()))).collect::<DecodeResult<Vec<_>>>()?);
         let pixels=if let Some(previous)=self.selections.get(&canonical) {
-            Arc::new(crate::SelectionPixels::from_verified_words(extent,bounds,bytes,previous.transfer_words().clone(),chunks.iter().map(Resource::id).collect(),Some(chunks))?)
+            Arc::new(previous.with_chunks(chunks.iter().map(Resource::id).collect(),Some(chunks)).ok_or("Invalid verified selection descriptor")?)
         } else {
-            let retained=u64::from(extent[0].div_ceil(if bytes {4}else{8}))*u64::from(extent[1])*4;
-            self.charge(retained)?;
-            let pixels=Arc::new(crate::SelectionPixels::from_package_chunks(extent,bounds,bytes,chunks)?);
-            self.decoded+=retained;
+            let flat=if bytes {0}else {u64::from(extent[0].div_ceil(8))*u64::from(extent[1])*4};
+            self.charge(flat)?;
+            let pixels=Arc::new(crate::SelectionPixels::from_package_chunks(extent,bounds,bytes,chunks,|page|self.selection_page(page))?);
+            self.decoded+=flat;
             self.selections.insert(canonical,pixels.clone()); pixels
         };
         self.selections.insert(key, pixels.clone());

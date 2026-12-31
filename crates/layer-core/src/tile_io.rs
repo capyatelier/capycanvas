@@ -140,6 +140,7 @@ impl Entry {
         self.waiters.iter().map(|waiter|waiter.distance_squared).min().unwrap_or(u64::MAX)
     }
     fn working(&self)->bool {self.waiters.iter().any(|waiter|waiter.wake.is_some())}
+    fn retryable(&self)->bool {self.waiters.is_empty() && matches!(&self.phase,Phase::Failed(error) if !damaged(error))}
 }
 enum Phase { Cold, Queued, Reading, Ready(ByteRange), Failed(String) }
 struct Source { id: u64, length: AtomicU64, reader: Arc<dyn RangeReader>, cache: ReadCache, released: Arc<AtomicBool> }
@@ -293,7 +294,7 @@ impl ReadCache {
             },
             Phase::Failed(error)=>{
                 let error=error.clone();
-                if !damaged(&error) && entry.waiters.is_empty() {state.remove(&key);}
+                if entry.retryable() {state.remove(&key);}
                 Err(error)
             },
             Phase::Cold=>{
@@ -425,6 +426,7 @@ impl ReadSource {
         static NEXT:AtomicU64=AtomicU64::new(1);
         let id=NEXT.fetch_add(1,Ordering::Relaxed);
         let mut state=self.0.cache.0.state.lock().unwrap();
+        if state.entries.get(&key).is_some_and(Entry::retryable) {state.remove(&key);}
         let existed=state.entries.get(&key).is_some_and(|entry|entry.leases>0 || !entry.waiters.is_empty());
         let ready=state.entries.get(&key).is_some_and(|entry|matches!(entry.phase,Phase::Ready(_)));
         state.clock+=1;let used=state.clock;
@@ -518,7 +520,7 @@ impl Drop for ReadWait {
         if let Some(entry)=state.entries.get_mut(&self.key) {
             entry.waiters.retain(|waiter|waiter.id!=self.id);
             let unpinned=if entry.leases==0 && entry.waiters.is_empty() && matches!(entry.phase,Phase::Ready(_)) {entry.bytes() as u64}else{0};
-            let retryable=entry.waiters.is_empty() && matches!(&entry.phase,Phase::Failed(error) if !damaged(error));
+            let retryable=entry.retryable();
             released=unpinned>0 && cache.expire_released(entry);
             state.pinned-=unpinned;state.rank(self.key);
             if retryable {state.remove(&self.key);}
@@ -1160,6 +1162,17 @@ mod tests {
         assert_eq!(cache.0.owner.reported().ram_bytes,(ACTIVE_READS as u64-1)*64);
         assert_eq!(cache.0.owner.reported().pinned_ram_bytes,(ACTIVE_READS as u64-1)*64);
         reader.finish(11);cache.drive_inner();assert_eq!(cache.0.state.lock().unwrap().running.len(),ACTIVE_READS-2);
+    }
+    #[test]
+    fn a_new_read_never_gets_the_failure_of_an_abandoned_one() {
+        let (_budget,cache,reader,source)=setup();
+        let abandoned=source.wait(0,64).unwrap();cache.drive_inner();drop(abandoned);
+        let (_,_,done)=reader.requests.lock().unwrap().pop_front().unwrap();done.complete(Err("Read failed".into()));
+        let mut wait=std::pin::pin!(source.wait(0,64).unwrap());let mut context=Context::from_waker(Waker::noop());
+        assert!(std::future::Future::poll(wait.as_mut(),&mut context).is_pending());
+        cache.drive_inner();reader.finish(29);
+        let Poll::Ready(Ok(bytes))=std::future::Future::poll(wait.as_mut(),&mut context) else {panic!("the new read has its own result")};
+        assert!(bytes.iter().all(|byte|*byte==29));
     }
     struct WakeCount(AtomicUsize);
     impl std::task::Wake for WakeCount {fn wake(self:Arc<Self>) {self.0.fetch_add(1,Ordering::Relaxed);}}

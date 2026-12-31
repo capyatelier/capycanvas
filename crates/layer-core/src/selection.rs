@@ -3,7 +3,7 @@ use super::*;
 use crate::authored::Resource;
 use std::sync::OnceLock;
 
-use crate::package::SELECTION_CHUNK_BYTES;
+use crate::package::{SELECTION_CHUNK_BYTES, values::{DecodeError, DecodeResult}};
 
 /// Painting changes coverage independently of artwork colors and compositing.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -448,6 +448,59 @@ impl PackageWindow {
     }
     pub(crate) fn words(&self) -> usize { self.rows.len() * self.columns.len() }
     pub(crate) fn chunks(&self) -> usize { (self.words() * 4).div_ceil(SELECTION_CHUNK_BYTES) }
+    fn read_rows(&self, chunks: &[Resource<[u8]>], mut read: impl FnMut(usize, usize, &[[u8; 4]]) -> DecodeResult<()>) -> DecodeResult<()> {
+        let mut remaining = self.words();
+        let (mut y, mut x) = (self.rows.start, self.columns.start);
+        let mut decoded = vec![0; SELECTION_CHUNK_BYTES];
+        for chunk in chunks {
+            if chunk.len() > lz4_flex::block::get_maximum_output_size(SELECTION_CHUNK_BYTES) {
+                return Err("Oversized selection chunk".into());
+            }
+            let length = lz4_flex::block::decompress_into(chunk, &mut decoded).map_err(|e| e.to_string())?;
+            if length != SELECTION_CHUNK_BYTES { return Err("Invalid selection chunk length".into()); }
+            let used = remaining.min(SELECTION_CHUNK_BYTES / 4) * 4;
+            if decoded[used..].iter().any(|v| *v != 0) { return Err("Nonzero selection chunk padding".into()); }
+            let mut words = decoded[..used].as_chunks::<4>().0;
+            while !words.is_empty() {
+                let (row, rest) = words.split_at(words.len().min(self.columns.end - x));
+                read(y, x, row)?;
+                words = rest;
+                x += row.len();
+                if x == self.columns.end { (y, x) = (y + 1, self.columns.start); }
+            }
+            remaining -= used / 4;
+        }
+        Ok(())
+    }
+    fn read_pages(&self, chunks: &[Resource<[u8]>], mut keep: impl FnMut(&[u32]) -> DecodeResult<Arc<[u32]>>) -> DecodeResult<SelectionPages> {
+        const SIDE: usize = SELECTION_PAGE_SIZE as usize;
+        const COLUMNS: usize = SIDE / 4;
+        let across = self.columns.start / COLUMNS..self.columns.end.div_ceil(COLUMNS);
+        let mut band = vec![0u32; across.len() * SELECTION_PAGE_WORDS];
+        let mut pages = SelectionPages::new();
+        self.read_rows(chunks, |y, start, row| {
+            let (mut x, mut row) = (start, row);
+            while !row.is_empty() {
+                let (part, rest) = row.split_at(row.len().min(COLUMNS - x % COLUMNS));
+                let at = (x / COLUMNS - across.start) * SELECTION_PAGE_WORDS + y % SIDE * COLUMNS + x % COLUMNS;
+                for (word, bytes) in band[at..].iter_mut().zip(part) { *word = u32::from_le_bytes(*bytes); }
+                x += part.len();
+                row = rest;
+            }
+            if x == self.columns.end && (y + 1 == self.rows.end || (y + 1) % SIDE == 0) {
+                for (page, words) in across.clone().zip(band.as_chunks_mut::<SELECTION_PAGE_WORDS>().0) {
+                    let ([x0, y0, x1, y1], _) = scan_byte_words_bounds([SELECTION_PAGE_SIZE; 2], words);
+                    if x0 == x1 { continue; }
+                    let coord = [page as u32, (y / SIDE) as u32];
+                    let [ox, oy] = coord.map(|page| page * SELECTION_PAGE_SIZE);
+                    pages.insert(coord, (keep(words)?, [ox + x0, oy + y0, ox + x1, oy + y1]));
+                    words.fill(0);
+                }
+            }
+            Ok(())
+        })?;
+        Ok(pages)
+    }
 }
 impl SelectionPixels {
     pub fn new(
@@ -517,8 +570,10 @@ impl SelectionPixels {
                 return Err(DocumentError::InvalidLayerOperation("Invalid selection coverage"));
             }
         }
-        let bounds = paged_bounds(extent, &base, &pages);
-        Ok(Self {
+        Ok(Self::paged(extent, paged_bounds(extent, &base, &pages), base, pages))
+    }
+    fn paged(extent: [u32; 2], bounds: [u32; 4], base: SelectionPageBase, pages: SelectionPages) -> Self {
+        Self {
             byte_coverage: true,
             extent,
             bounds,
@@ -532,7 +587,7 @@ impl SelectionPixels {
             package_chunk_ids: Arc::default(),
             words_validated: Arc::new(OnceLock::from(())),
             package_validated: Arc::default(),
-        })
+        }
     }
     fn with_coverage(
         extent: [u32; 2],
@@ -823,7 +878,8 @@ impl SelectionPixels {
     }
     pub(crate) fn from_package_chunks(
         extent: [u32; 2], bounds: [u32; 4], byte_coverage: bool, chunks: Vec<Resource<[u8]>>,
-    ) -> Result<Self, String> {
+        keep_page: impl FnMut(&[u32]) -> DecodeResult<Arc<[u32]>>,
+    ) -> DecodeResult<Self> {
         let [x0, y0, x1, y1] = bounds;
         if extent.contains(&0) || extent.iter().any(|v| *v > crate::MAX_EXTENT)
             || x0 > x1 || y0 > y1 || x1 > extent[0] || y1 > extent[1] {
@@ -831,25 +887,19 @@ impl SelectionPixels {
         }
         let window = PackageWindow::new(extent, bounds, byte_coverage);
         if window.chunks() != chunks.len() { return Err("Invalid selection chunk index".into()); }
-        let count = usize::try_from(window.stride as u64 * u64::from(extent[1])).map_err(|_| "Oversized selection coverage")?;
-        let mut words = Vec::new();
-        words.try_reserve_exact(count).map_err(|_| "Selection allocation failed")?;
-        words.resize(count, 0);
-        let mut stored = window.rows.clone().flat_map(|y| (window.columns.start..window.columns.end).map(move |x| y * window.stride + x));
-        let mut remaining = window.words();
-        let mut decoded = vec![0; SELECTION_CHUNK_BYTES];
-        for chunk in &chunks {
-            if chunk.len() > lz4_flex::block::get_maximum_output_size(SELECTION_CHUNK_BYTES) {
-                return Err("Oversized selection chunk".into());
-            }
-            let length = lz4_flex::block::decompress_into(chunk, &mut decoded).map_err(|e| e.to_string())?;
-            if length != SELECTION_CHUNK_BYTES { return Err("Invalid selection chunk length".into()); }
-            let used = remaining.min(SELECTION_CHUNK_BYTES / 4) * 4;
-            if decoded[used..].iter().any(|v| *v != 0) { return Err("Nonzero selection chunk padding".into()); }
-            for (bytes, index) in decoded[..used].as_chunks::<4>().0.iter().zip(stored.by_ref()) { words[index] = u32::from_le_bytes(*bytes); }
-            remaining -= used / 4;
-        }
-        let value = Self::with_coverage(extent, bounds, words.into(), byte_coverage).map_err(|e| e.to_string())?;
+        let value = if byte_coverage {
+            Self::paged(extent, bounds, SelectionPageBase::Uniform(0), window.read_pages(&chunks, keep_page)?)
+        } else {
+            let count = usize::try_from(window.stride as u64 * u64::from(extent[1])).map_err(|_| "Oversized selection coverage")?;
+            let mut words = Vec::new();
+            words.try_reserve_exact(count).map_err(|_| DecodeError::MemoryBudgetExceeded)?;
+            words.resize(count, 0);
+            window.read_rows(&chunks, |y, x, row| {
+                for (word, bytes) in words[y * window.stride + x..].iter_mut().zip(row) { *word = u32::from_le_bytes(*bytes); }
+                Ok(())
+            })?;
+            Self::with_coverage(extent, bounds, words.into(), byte_coverage).map_err(|e| e.to_string())?
+        };
         value.validate_package()?;
         value.package_chunks.set(chunks.into()).map_err(|_| "Selection chunk cache already initialized")?;
         Ok(value)
@@ -893,30 +943,21 @@ impl SelectionPixels {
         let chunks = self.package_chunks.get().map(|chunks| {
             chunks.iter().zip(&next_ids).map(|(c, &id)| if c.id() == id { c.clone() } else { c.alias(id) }).collect::<Vec<_>>()
         });
-        match &self.storage {
-            CoverageStorage::Flat { words, .. } => Self::from_verified_words(self.extent, self.bounds, self.byte_coverage, words.storage().clone(), next_ids, chunks).ok(),
-            CoverageStorage::Paged { .. } => {
-                if next_ids.iter().copied().collect::<std::collections::BTreeSet<_>>().len() != next_ids.len() {
-                    return None;
-                }
-                let package_chunks: Arc<OnceLock<SelectionChunks>> = Arc::default();
-                let package_validated: Arc<OnceLock<()>> = Arc::default();
-                if let Some(chunks) = chunks {
-                    let _ = package_chunks.set(chunks.into());
-                    let _ = package_validated.set(());
-                }
-                Some(Self {
-                    byte_coverage: self.byte_coverage,
-                    extent: self.extent,
-                    bounds: self.bounds,
-                    storage: self.storage.clone(),
-                    package_chunks,
-                    package_chunk_ids: Arc::new(OnceLock::from(Arc::<[crate::authored::PortableId]>::from(next_ids))),
-                    words_validated: self.words_validated.clone(),
-                    package_validated,
-                })
-            }
+        self.with_chunks(next_ids, chunks)
+    }
+    pub(crate) fn with_chunks(&self, ids: Vec<crate::authored::PortableId>, chunks: Option<Vec<Resource<[u8]>>>) -> Option<Self> {
+        if ids.iter().copied().collect::<std::collections::BTreeSet<_>>().len() != ids.len() { return None; }
+        let value = Self {
+            package_chunks: Arc::default(),
+            package_chunk_ids: Arc::new(OnceLock::from(Arc::from(ids))),
+            package_validated: Arc::default(),
+            ..self.clone()
+        };
+        if let Some(chunks) = chunks {
+            let _ = value.package_chunks.set(chunks.into());
+            let _ = value.package_validated.set(());
         }
+        Some(value)
     }
     pub(crate) fn transfer_chunk_ids_if_ready(&self) -> Option<&[crate::authored::PortableId]> {
         (self.package_chunk_ids.get().is_some() || self.package_chunks.get().is_some()).then(|| self.transfer_chunk_ids())
@@ -966,7 +1007,7 @@ impl SelectionPixels {
     /// within the stored bounds, which may be conservative. Empty when none.
     pub fn coverage_bounds(&self) -> [u32; 4] {
         match &self.storage {
-            CoverageStorage::Paged { .. } => self.bounds,
+            CoverageStorage::Paged { base, pages, .. } => paged_bounds(self.extent, base, pages),
             CoverageStorage::Flat { exact_bounds, .. } => {
                 *exact_bounds.get_or_init(|| self.coverage_bounds_in(self.bounds))
             }

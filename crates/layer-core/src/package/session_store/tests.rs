@@ -45,7 +45,7 @@
         fn read(&self,offset:u64,length:usize,crc:Option<u32>,completion:ReadCompletion) {
             let mut state=self.control.lock().unwrap();
             if matches!(&state.fault,Some(Fault::ReadPack(target)) if *target==self.name) {
-                drop(state);completion.complete(Err("Injected pack read failure".into()));return;
+                completion.complete(Err("Injected pack read failure".into()));return;
             }
             if state.hold_reads {state.reads.push_back((self.inner.clone(),offset,length,crc,completion));return;}
             drop(state);self.inner.read(offset,length,crc,completion)
@@ -1108,10 +1108,6 @@
         for step in ["open","len","read"] {
             let directory=Directory::new();let cancel=AtomicBool::new(false);
             let mut editor=Editor::new(Document::new(PortableId::random(),256,256,DocumentNames {paint:"ink".into(),paper:"paper".into()}));
-            let save=|store:&mut SessionStore,editor:&Editor| {
-                let capture=editor.capture_session(editor.capture(1,Default::default()).unwrap()).unwrap();
-                store.checkpoint(&capture,json!({}).into(),&cancel).wait().unwrap()
-            };
             let mut store=open_store(&directory.0).wait().unwrap();save(&mut store,&editor);
             let target=editor.document().working.target.unwrap();
             editor.perform(crate::Edit::SetRaster {target,revision:tile_revision(1)}).unwrap();let edited=save(&mut store,&editor);
@@ -1343,10 +1339,7 @@
         assert_eq!(fs::metadata(&path).unwrap().modified().unwrap(), modified);
         assert_eq!(fs::read(&path).unwrap(), bytes);
         let head = read_head(&directory.0).unwrap();
-        let opened = store.load(ProjectLimits::default(), &AtomicBool::new(false)).wait().unwrap().unwrap();
-        let blobs = opened.editor.retained_tiles().blobs().unwrap();
-        assert_eq!(blobs.len(), 1);
-        assert_eq!(blobs[0].decode_on_worker().unwrap_err(), "Recovery resource checksum failed");
+        assert_eq!(store.load(ProjectLimits::default(), &AtomicBool::new(false)).wait().map(|_| ()), Err(RESOURCE_CHECKSUM_FAILED.into()));
         assert_eq!(read_head(&directory.0).unwrap(), head);
     }
 
@@ -2214,7 +2207,7 @@
         assert_eq!(store.loaded_generation(), Some(g_prev));
         drop(fallback);
 
-        let g_good = store.checkpoint(&cap_steps, json!({"step": 3}).into(), &cancel).wait().unwrap();
+        store.checkpoint(&cap_steps, json!({"step": 3}).into(), &cancel).wait().unwrap();
         let pack_name = disk.0.lock().unwrap().files.keys().find(|name| name.starts_with("packs/")).unwrap().clone();
         {
             let mut state = disk.0.lock().unwrap();
@@ -2224,10 +2217,12 @@
         }
         drop(store);
         let mut reopened = open_mem(&disk).unwrap();
-        assert!(reopened.load_strict(ProjectLimits::default(), &cancel).wait().is_err());
-        let loaded = reopened.load(ProjectLimits::default(), &cancel).wait().unwrap().unwrap();
-        assert_eq!(reopened.loaded_generation(), Some(g_good));
-        drop((loaded, reopened));
+        for strict in [false, true] {
+            let refused = reopened.load_with_budget_mode(ProjectLimits::default(), &cancel, crate::MemoryBudget::process(), strict).wait();
+            assert_eq!(refused.map(|_| ()), Err(RESOURCE_CHECKSUM_FAILED.into()), "strict {strict}");
+            assert_eq!(reopened.loaded_generation(), None);
+        }
+        drop(reopened);
 
         let slot2_disk = Memory::default();
         let mut store = open_mem(&slot2_disk).unwrap();
@@ -2319,4 +2314,287 @@
             assert!(store_hint(&dir.0).is_err());
             fs::set_permissions(&locked, fs::Permissions::from_mode(0o600)).unwrap();
         }
+    }
+
+    const MIB: u64 = 1024 * 1024;
+    const PAGE_BYTES: u64 = crate::selection::SELECTION_PAGE_WORDS as u64 * 4;
+    pub(crate) fn bounded(work: impl FnOnce() + Send + 'static) {
+        let (send, ended) = std::sync::mpsc::channel::<()>();
+        let worker = std::thread::spawn(move || { let _send = send; work() });
+        assert_ne!(ended.recv_timeout(std::time::Duration::from_secs(120)), Err(std::sync::mpsc::RecvTimeoutError::Timeout), "a restore never ended");
+        worker.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+    }
+    pub(crate) fn limited(bytes: u64) -> crate::MemoryBudget {
+        crate::MemoryBudget::with_facts(crate::MemoryFacts { override_bytes: Some(bytes), ..Default::default() })
+    }
+    pub(crate) enum Reclaim { Frees, Declines, Cancels(Arc<AtomicBool>) }
+    pub(crate) fn warm_cache(budget: &crate::MemoryBudget, free: u64, answer: Reclaim) -> Arc<AtomicU64> {
+        let owner = budget.register_owner(crate::MemoryOwnerKind::Scene, crate::MemoryClass::Warm, None);
+        let demand_ram_bytes = budget.ram_limit_bytes() - free;
+        owner.report(crate::MemoryReport { ram_bytes: demand_ram_bytes, demand_ram_bytes, ..Default::default() });
+        let asked = Arc::new(AtomicU64::new(0));
+        let (cache, counted) = (owner.clone(), asked.clone());
+        owner.set_wake(Arc::new(move || {
+            let epoch = cache.reclaim_epoch();
+            if !cache.reclaim_unanswered() { return true; }
+            counted.fetch_add(1, Ordering::AcqRel);
+            match &answer {
+                Reclaim::Frees => {
+                    let ram_bytes = cache.grant().ram_bytes.min(cache.reported().ram_bytes);
+                    cache.report(crate::MemoryReport { ram_bytes, demand_ram_bytes, ..Default::default() });
+                    cache.reclaimed(epoch);
+                    true
+                }
+                Reclaim::Declines => false,
+                Reclaim::Cancels(cancel) => { crate::cancellable::cancel(cancel); true }
+            }
+        }));
+        asked
+    }
+    fn one_page_mask(size: u32, step: usize) -> crate::Selection {
+        use crate::selection::{SelectionPageBase, SelectionPages, SelectionPixels, SELECTION_PAGE_SIZE, SELECTION_PAGE_WORDS};
+        let across = (size / SELECTION_PAGE_SIZE) as usize;
+        let coord = [(step % across) as u32, (step / across) as u32 % across as u32];
+        let [x, y] = coord.map(|page| page * SELECTION_PAGE_SIZE);
+        let mut words = vec![0; SELECTION_PAGE_WORDS];
+        words[0] = u32::from_le_bytes([1, 2, 3, step as u8 + 1]);
+        crate::Selection::pixels(Arc::new(SelectionPixels::from_pages([size; 2], SelectionPageBase::Uniform(0),
+            SelectionPages::from([(coord, (words.into(), [x, y, x + 4, y + 1]))])).unwrap()))
+    }
+    fn select(editor: &mut Editor, selection: crate::Selection) {
+        let edit = editor.document().selection_edit(crate::selection::SelectionTarget::Current, selection).unwrap();
+        editor.perform(edit).unwrap();
+    }
+    fn selection_editor(size: u32, budget: crate::MemoryBudget, states: impl IntoIterator<Item = crate::Selection>) -> Editor {
+        let mut states = states.into_iter();
+        let mut document = Document::new(PortableId::random(), size, size, DocumentNames { paint: "ink".into(), paper: "paper".into() });
+        document.working.selection = states.next();
+        let mut editor = Editor::new(document.with_memory(crate::DocumentMemory::new(budget, None)));
+        for selection in states { select(&mut editor, selection); }
+        editor
+    }
+    fn save(store: &mut SessionStore, editor: &Editor) -> PortableId {
+        let capture = editor.capture_session(editor.capture(1, Default::default()).unwrap()).unwrap();
+        store.checkpoint(&capture, json!({}).into(), &AtomicBool::new(false)).wait().unwrap()
+    }
+    fn walk<T>(editor: &mut Editor, redo: bool, read: impl Fn(&Editor) -> T) -> Vec<T> {
+        let mut states = vec![read(editor)];
+        while if redo { editor.redo() } else { editor.undo() }.unwrap() { states.push(read(editor)); }
+        states
+    }
+    fn selected(editor: &Editor) -> crate::Selection { editor.document().working.selection.clone().unwrap() }
+
+    #[test]
+    fn a_start_keeps_every_selection_step_of_a_large_canvas() {
+        for facts in [
+            crate::MemoryFacts { host_default_bytes: Some(512 * MIB), ..Default::default() },
+            crate::MemoryFacts { override_bytes: Some(768 * MIB), ..Default::default() },
+        ] {
+            let budget = || crate::MemoryBudget::with_facts(facts);
+            let cancel = AtomicBool::new(false);
+            let directory = Directory::new();
+            let mut store = SessionStore::open(&directory.0).wait().unwrap();
+            let live = selection_editor(4096, budget(), (0..=33).map(|step| one_page_mask(4096, step)));
+            assert_eq!(live.undo_len(), 33);
+            save(&mut store, &live);
+            drop(live);
+            let mut restored = store.load_with_budget(ProjectLimits::default(), &cancel, budget()).wait().unwrap().unwrap().editor;
+            assert_eq!(restored.undo_len(), 33, "a start dropped undo steps that fitted while painting");
+            for step in 34..=35 {
+                select(&mut restored, one_page_mask(4096, step));
+                save(&mut store, &restored);
+            }
+            drop(restored);
+            let mut reopened = store.load_with_budget_mode(ProjectLimits::default(), &cancel, budget(), true).wait().unwrap().unwrap().editor;
+            assert_eq!(walk(&mut reopened, false, selected), (0..=35).rev().map(|step| one_page_mask(4096, step)).collect::<Vec<_>>());
+        }
+    }
+
+    #[test]
+    fn a_start_frees_warm_memory_before_it_gives_up_undo_steps() {
+        bounded(|| {
+            let directory = Directory::new();
+            let mut store = SessionStore::open(&directory.0).wait().unwrap();
+            save(&mut store, &selection_editor(4096, limited(2560 * MIB), (0..=33).map(|step| one_page_mask(4096, step))));
+            for strict in [false, true] {
+                let budget = limited(2560 * MIB);
+                let asked = warm_cache(&budget, MIB, Reclaim::Frees);
+                let mut restored = store.load_with_budget_mode(ProjectLimits::default(), &AtomicBool::new(false), budget, strict).wait().unwrap().unwrap().editor;
+                assert_eq!(restored.undo_len(), 33, "strict {strict}: memory that could be freed cost undo steps");
+                assert!(asked.load(Ordering::Acquire) > 0, "strict {strict}: the restore never asked for memory");
+                assert_eq!(walk(&mut restored, false, selected), (0..=33).rev().map(|step| one_page_mask(4096, step)).collect::<Vec<_>>());
+            }
+        });
+    }
+
+    #[test]
+    fn room_is_asked_for_at_any_step_and_a_refusal_or_a_cancel_ends_the_restore() {
+        bounded(|| {
+            let directory = Directory::new();
+            let mut store = SessionStore::open(&directory.0).wait().unwrap();
+            let mut live = selection_editor(256, limited(1024 * MIB), (0..=5).map(|step| one_page_mask(256, step)));
+            save(&mut store, &live);
+            for _ in 0..2 { assert!(live.undo().unwrap()); }
+            let current = save(&mut store, &live);
+            drop(live);
+            let lengths = |editor: &Editor| [editor.undo_len(), editor.redo_len()];
+            for (pages, kept) in [(2, [1, 0]), (5, [3, 1])] {
+                for strict in [false, true] {
+                    let load = |store: &mut SessionStore, answer: Reclaim, cancel: &AtomicBool| {
+                        let budget = limited(1024 * MIB);
+                        let asked = warm_cache(&budget, pages * PAGE_BYTES + PAGE_BYTES / 2, answer);
+                        let restored = store.load_with_budget_mode(ProjectLimits::default(), cancel, budget, strict).wait();
+                        assert!(asked.load(Ordering::Acquire) > 0, "{pages} pages, strict {strict}: the restore never asked for memory");
+                        restored.map(|session| session.unwrap().editor)
+                    };
+                    let mut restored = load(&mut store, Reclaim::Frees, &AtomicBool::new(false)).unwrap();
+                    assert_eq!(lengths(&restored), [3, 2], "{pages} pages, strict {strict}");
+                    assert_eq!(walk(&mut restored, true, selected), (3..=5).map(|step| one_page_mask(256, step)).collect::<Vec<_>>());
+                    assert_eq!(walk(&mut restored, false, selected), (0..=5).rev().map(|step| one_page_mask(256, step)).collect::<Vec<_>>());
+                    drop(restored);
+                    let refused = load(&mut store, Reclaim::Declines, &AtomicBool::new(false)).map(|editor| lengths(&editor));
+                    assert_eq!(refused, if strict { Err(crate::MEMORY_BUDGET_EXCEEDED.into()) } else { Ok(kept) }, "{pages} pages");
+                    let head = read_head(&store.path).unwrap();
+                    let cancel = Arc::new(AtomicBool::new(false));
+                    assert!(load(&mut store, Reclaim::Cancels(cancel.clone()), &cancel).is_err(), "{pages} pages, strict {strict}: a cancelled restore opened");
+                    assert_eq!((store.loaded_generation(), read_head(&store.path).unwrap()), (Some(current), head));
+                }
+            }
+        });
+    }
+
+    #[test]
+    fn a_failed_read_is_reported_and_never_opens_the_older_drawing() {
+        bounded(|| {
+            for masked in [false, true] {
+                let directory = Directory::new();
+                let cancel = AtomicBool::new(false);
+                let mut document = Document::new(PortableId::random(), 256, 256, DocumentNames { paint: "ink".into(), paper: "paper".into() });
+                let target = document.working.target.unwrap();
+                *document.target_raster_mut(target).unwrap() = tile_revision(1);
+                document.working.selection = masked.then(|| one_page_mask(256, 0));
+                let mut editor = Editor::new(document);
+                let mut store = open_store(&directory.0).wait().unwrap();
+                let paint = |editor: &mut Editor, marker| editor.perform(crate::Edit::SetRaster { target, revision: tile_revision(marker) }).unwrap();
+                paint(&mut editor, 2);
+                let previous = save(&mut store, &editor);
+                for marker in 3..=4 { paint(&mut editor, marker); }
+                let current = save(&mut store, &editor);
+                let pack = format!("packs/{}.bin", store.append.unwrap().0);
+                let metadata = format!("generations/{current}.json");
+                drop((editor, store));
+                let head = read_head(&directory.0).unwrap();
+                for fault in [
+                    Fault::ReadHead(metadata.clone(), "open"), Fault::ReadHead(metadata.clone(), "len"), Fault::ReadHead(metadata.clone(), "read"),
+                    Fault::ReadHead(pack.clone(), "open"), Fault::ReadHead(pack.clone(), "len"), Fault::ReadPack(pack.clone()),
+                ] {
+                    let label = match &fault { Fault::ReadHead(name, step) => format!("{step} {name}, masked {masked}"), _ => format!("range of {pack}, masked {masked}") };
+                    let mut store = open_store(&directory.0).wait().unwrap();
+                    let control = control(&store);
+                    control.lock().unwrap().fault = Some(fault);
+                    let failed = store.load(ProjectLimits::default(), &cancel).wait().map(|session| session.unwrap().editor.undo_len());
+                    assert!(failed.as_ref().is_err_and(|error| error.contains("Injected")), "{label}: {failed:?}");
+                    assert_eq!((store.loaded_generation(), read_head(&directory.0).unwrap()), (None, head.clone()), "{label}");
+                    control.lock().unwrap().fault = None;
+                    let mut restored = store.load(ProjectLimits::default(), &cancel).wait().unwrap().unwrap().editor;
+                    assert_eq!(store.loaded_generation(), Some(current), "{label}");
+                    assert_eq!(walk(&mut restored, false, |editor| u32::from_le_bytes(tile_tag(editor))), [4, 3, 2, 1], "{label}");
+                }
+                let mut store = open_store(&directory.0).wait().unwrap();
+                control(&store).lock().unwrap().fault = Some(Fault::ReadHead(metadata.clone(), "read"));
+                let import = store.import_generation(Some(current), b"{}", BTreeMap::new(), &cancel).wait();
+                assert!(matches!(import, Err(ImportFailure::Io(_))), "{import:?}");
+                assert_ne!(store.loaded_generation(), Some(previous), "a failed read made an import build on the older drawing");
+            }
+        });
+    }
+
+    #[test]
+    fn a_missing_or_cut_pack_is_damage_and_opens_the_older_drawing() {
+        for cut in [false, true] {
+            let directory = Directory::new();
+            let mut store = SessionStore::open(&directory.0).wait().unwrap();
+            let previous = checkpoint(&mut store, &capture(1), &AtomicBool::new(false)).unwrap();
+            store.append = None;
+            checkpoint(&mut store, &capture(2), &AtomicBool::new(false)).unwrap();
+            let pack = store.pack_path(store.append.unwrap().0);
+            drop(store);
+            if cut { OpenOptions::new().write(true).open(&pack).unwrap().set_len(8).unwrap(); } else { fs::remove_file(&pack).unwrap(); }
+            let mut store = SessionStore::open(&directory.0).wait().unwrap();
+            assert_eq!(marker(&mut store), 1, "cut {cut}");
+            assert_eq!(store.loaded_generation(), Some(previous));
+            assert!(store.recovered_previous());
+        }
+    }
+
+    #[test]
+    fn an_unknown_selection_in_the_history_never_opens_the_older_drawing() {
+        let directory = Directory::new();
+        let cancel = AtomicBool::new(false);
+        let mut store = SessionStore::open(&directory.0).wait().unwrap();
+        let mut editor = selection_editor(256, limited(1024 * MIB), [one_page_mask(256, 0)]);
+        save(&mut store, &editor);
+        for step in 1..=2 { select(&mut editor, one_page_mask(256, step)); }
+        let current = save(&mut store, &editor);
+        let mut metadata: serde_json::Value = serde_json::from_slice(&fs::read(store.generation_path(current)).unwrap()).unwrap();
+        metadata["session"]["selections"].as_array_mut().unwrap().last_mut().unwrap()["shape"]["pixels"]["depth"] = "f32".into();
+        let metadata = serde_json::to_vec(&metadata).unwrap();
+        fs::write(store.generation_path(current), &metadata).unwrap();
+        let mut head = store.head.clone().unwrap();
+        head.current = Generation::new(current, &metadata);
+        write_head(&store.path, &serde_json::to_vec(&head).unwrap()).unwrap();
+        drop(store);
+        let mut store = SessionStore::open(&directory.0).wait().unwrap();
+        assert_eq!(store.load(ProjectLimits::default(), &cancel).wait().map(|session| session.unwrap().editor.undo_len()), Err("Unknown selection depth f32".into()));
+        assert_eq!(store.loaded_generation(), None);
+    }
+
+    #[test]
+    fn restored_selection_steps_share_equal_pages_and_keep_every_authored_byte() {
+        use crate::selection::{SelectionPageBase, SelectionPages, SelectionPixels, SELECTION_PAGE_SIZE, SELECTION_PAGE_WORDS};
+        const SIZE: u32 = 1024;
+        let page = |coord: [u32; 2], seed: u32| {
+            let [x, y] = coord.map(|page| page * SELECTION_PAGE_SIZE);
+            let words = (0..SELECTION_PAGE_WORDS as u32).map(|word| (word * 0x9e37 + coord[0] + coord[1] * 4 + seed * 16) | 0x0101_0101).collect::<Vec<_>>();
+            (coord, (Arc::<[u32]>::from(words), [x, y, x + SELECTION_PAGE_SIZE, y + SELECTION_PAGE_SIZE]))
+        };
+        let coords = (0..16u32).map(|index| [index % 4, index / 4]);
+        let mut pages = coords.map(|coord| page(coord, 0)).collect::<SelectionPages>();
+        let dense = |pages: &SelectionPages| Arc::new(SelectionPixels::from_pages([SIZE; 2], SelectionPageBase::Uniform(0), pages.clone()).unwrap());
+        let mut masks = vec![dense(&pages)];
+        for step in 1..=8 {
+            pages.extend([page([step % 4, step / 4], step)]);
+            masks.push(dense(&pages));
+        }
+        masks[0].package_chunks().unwrap();
+        masks.push(Arc::new(masks[0].remap_chunk_ids(|_| PortableId::random()).unwrap()));
+        let mut words = vec![0u32; (SIZE / 4 * SIZE) as usize];
+        words[(300 * SIZE / 4 + 100) as usize] = 0x0000_7f00;
+        masks.push(Arc::new(SelectionPixels::bytes([SIZE; 2], [16, 8, 900, 700], words).unwrap()));
+        masks.push(dense(&(0..16u32).map(|index| page([index % 4, index / 4], 0)).collect()));
+        masks.push(Arc::new(SelectionPixels::new([SIZE; 2], [8, 0, 24, 2], (0..SIZE / 8 * SIZE).map(|word| if word == 1 { 0x4321_0123 } else { 0 }).collect::<Vec<_>>()).unwrap()));
+
+        let directory = Directory::new();
+        let mut store = SessionStore::open(&directory.0).wait().unwrap();
+        save(&mut store, &selection_editor(SIZE, limited(1024 * MIB), masks.iter().cloned().map(crate::Selection::pixels)));
+        let budget = limited(1024 * MIB);
+        let mut restored = store.load_with_budget(ProjectLimits::default(), &AtomicBool::new(false), budget.clone()).wait().unwrap().unwrap().editor;
+        let history = budget.snapshot().rows[crate::MemoryOwnerKind::History as usize][crate::MemoryClass::Pinned as usize].ram_bytes;
+        assert!((25 * PAGE_BYTES..26 * PAGE_BYTES).contains(&history), "twenty-five different pages take {history} bytes");
+        let mut kept = walk(&mut restored, false, |editor| match selected(editor).shape { crate::SelectionShape::Pixels(pixels) => pixels, _ => panic!("pixels") });
+        kept.reverse();
+        assert_eq!(kept.len(), masks.len());
+        for (step, (kept, mask)) in kept.iter().zip(&masks).enumerate() {
+            assert_eq!(kept, mask, "step {step}");
+            assert_eq!((kept.bounds(), kept.coverage_bounds()), (mask.bounds(), mask.coverage_bounds()), "step {step}");
+            assert_eq!(kept.transfer_chunk_ids(), mask.transfer_chunk_ids(), "step {step}");
+            assert_eq!(kept.package_chunks().unwrap(), mask.package_chunks().unwrap(), "step {step}");
+            assert_eq!(kept.is_paged(), kept.coverage_format() == 2, "step {step}");
+        }
+        assert_eq!(kept[10].coverage_bounds(), [401, 300, 402, 301]);
+        let owned = |pixels: &SelectionPixels| pixels.paged_parts().unwrap().1.values().map(|(words, _)| words.as_ptr()).collect::<Vec<_>>();
+        assert_eq!(owned(&kept[0]), owned(&kept[9]), "chunks stored once under other names keep one set of pages");
+        assert_eq!(owned(&kept[0]), owned(&kept[11]), "equal pages are kept once");
+        let distinct = kept.iter().filter(|pixels| pixels.is_paged()).flat_map(|pixels| owned(pixels)).collect::<BTreeSet<_>>();
+        assert_eq!(distinct.len(), 16 + 8 + 1);
     }

@@ -556,5 +556,5 @@ fn restore_binds_cold_tiles_checks_each_page_once_and_defers_decode_until_the_fi
     tile.compressed.read_source().unwrap().evict();
     assert!(tile.decode_on_worker().unwrap_err().contains("checksum"));
     assert_eq!(reads.calls(),2);
-    assert_eq!(store.load(ProjectLimits::default(),&cancel).wait().unwrap().unwrap().editor.document().composition().size,[256;2]);
+    assert_eq!(store.load(ProjectLimits::default(),&cancel).wait().map(|_|()),Err(crate::tile_io::RESOURCE_CHECKSUM_FAILED.into()));
 }

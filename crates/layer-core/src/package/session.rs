@@ -382,6 +382,7 @@ impl SessionDraft {
 }
 
 pub struct OpenSession {pub editor:Editor,pub metadata:SessionMetadata}
+pub(crate) struct RestoredSession {pub(crate) session:OpenSession,pub(crate) complete:bool}
 pub(crate) fn validate_history_checkpoints(current:u64,next:u64,undo:impl IntoIterator<Item=u64>,redo:impl IntoIterator<Item=u64>)->Result<(),String> {
     if current>=next {return Err("Invalid session history checkpoint".into());}
     let mut previous=current;
@@ -448,9 +449,12 @@ fn intern_artwork(art:&mut Artwork,state:&StateRecord,objects:&[ObjectVersion],d
 pub fn open_parts(metadata:&[u8],resource_pack:ImmutableBacking,limits:ProjectLimits,cancel:&AtomicBool)->Result<OpenSession,String> {
     open_parts_with_programs(metadata,resource_pack,limits,cancel,&super::TrustedPrograms::default())
 }
-pub(crate) enum OpenFailure { Invalid(String), Unsupported(String), MemoryBudgetExceeded, Uncovered }
+#[derive(Debug)]
+pub(crate) enum OpenFailure { Invalid(String), Unsupported(String), Io(String), MemoryBudgetExceeded, Uncovered }
 impl OpenFailure {
-    pub(crate) fn message(self)->String {match self {Self::Invalid(message)|Self::Unsupported(message)=>message,Self::MemoryBudgetExceeded|Self::Uncovered=>crate::MEMORY_BUDGET_EXCEEDED.into()}}
+    pub(crate) fn read(message:String)->Self {if crate::tile_io::damaged(&message) {Self::Invalid(message)}else {Self::Io(message)}}
+    pub(crate) fn damage(self)->Result<String,Self> {match self {Self::Invalid(message)=>Ok(message),failure=>Err(failure)}}
+    pub(crate) fn message(self)->String {match self {Self::Invalid(message)|Self::Unsupported(message)|Self::Io(message)=>message,Self::MemoryBudgetExceeded|Self::Uncovered=>crate::MEMORY_BUDGET_EXCEEDED.into()}}
 }
 impl From<OpenFailure> for String {fn from(error:OpenFailure)->Self {error.message()}}
 pub(crate) fn validate_format(value:&Value)->Result<(),OpenFailure> {
@@ -463,7 +467,8 @@ impl From<String> for OpenFailure {fn from(message:String)->Self {if message==cr
 impl From<&str> for OpenFailure {fn from(message:&str)->Self {Self::Invalid(message.into())}}
 impl From<super::values::DecodeError> for OpenFailure {
     fn from(error:super::values::DecodeError)->Self {match error {
-        super::values::DecodeError::Invalid(message) | super::values::DecodeError::Io(message)=>Self::Invalid(message),
+        super::values::DecodeError::Invalid(message)=>Self::Invalid(message),
+        super::values::DecodeError::Io(message)=>Self::Io(message),
         super::values::DecodeError::Unsupported(message)=>Self::Unsupported(message),
         super::values::DecodeError::MemoryBudgetExceeded=>Self::MemoryBudgetExceeded,
         super::values::DecodeError::Uncovered=>Self::Uncovered,
@@ -473,15 +478,27 @@ pub fn open_parts_with_programs(metadata:&[u8],resource_pack:ImmutableBacking,li
     open_parts_checked(metadata,resource_pack,limits,cancel,programs).map_err(OpenFailure::message)
 }
 pub(crate) fn open_parts_checked(metadata:&[u8],resource_pack:ImmutableBacking,limits:ProjectLimits,cancel:&AtomicBool,programs:&super::TrustedPrograms)->Result<OpenSession,OpenFailure> {
-    open_parts_checked_with_budget(metadata, resource_pack, limits, cancel, programs, crate::MemoryBudget::process(), None)
+    Ok(super::archive::ready(open_parts_checked_with_budget(metadata, resource_pack, limits, cancel, programs, crate::MemoryBudget::process(), None))?.session)
 }
-pub(crate) fn open_stored_parts(metadata:&[u8],store:&super::session_store::StoreResources,limits:ProjectLimits,cancel:&AtomicBool,programs:&super::TrustedPrograms,budget:crate::MemoryBudget,strict:bool)->Result<OpenSession,OpenFailure> {
+pub(crate) async fn open_stored_parts(metadata:&[u8],store:&super::session_store::StoreResources,limits:ProjectLimits,cancel:&AtomicBool,programs:&super::TrustedPrograms,budget:crate::MemoryBudget)->Result<RestoredSession,OpenFailure> {
     let empty=ImmutableBacking::new(Arc::new(Arc::<[u8]>::from([])))?;
-    open_parts_checked_with_budget(metadata,empty,limits,cancel,programs,budget,Some((store,strict)))
+    open_parts_checked_with_budget(metadata,empty,limits,cancel,programs,budget,Some(store)).await
 }
-fn open_parts_checked_with_budget(metadata:&[u8],resource_pack:ImmutableBacking,limits:ProjectLimits,cancel:&AtomicBool,programs:&super::TrustedPrograms,budget:crate::MemoryBudget,
-    store:Option<(&super::session_store::StoreResources,bool)>)->Result<OpenSession,OpenFailure> {
-    let (store,strict)=store.map_or((None,false),|(store,strict)|(Some(store),strict));
+async fn admitted<T>(admission:Option<&crate::MemoryReservation>,cancel:&AtomicBool,mut open:impl FnMut()->Result<T,OpenFailure>)->Result<T,OpenFailure> {
+    let Some(admission)=admission else {return open();};
+    let held=admission.reserved_bytes();
+    let opened=loop {
+        match open() {
+            Err(OpenFailure::Uncovered)=>if let Err(failure)=admission.covering(cancel).await {break Err(super::values::DecodeError::from(failure).into());},
+            opened=>break opened,
+        }
+    };
+    if opened.is_err() {admission.resize(held);}
+    opened
+}
+async fn open_parts_checked_with_budget(metadata:&[u8],resource_pack:ImmutableBacking,limits:ProjectLimits,cancel:&AtomicBool,programs:&super::TrustedPrograms,budget:crate::MemoryBudget,
+    store:Option<&super::session_store::StoreResources>)->Result<RestoredSession,OpenFailure> {
+    let admission=store.and_then(|store|store.admission.as_ref());
     active(cancel)?;
     let value=super::parse_json(metadata,limits.metadata_bytes.min(usize::MAX as u64) as usize)?;
     validate_format(&value)?;
@@ -609,17 +626,21 @@ fn open_parts_checked_with_budget(metadata:&[u8],resource_pack:ImmutableBacking,
     let mut decoded_selections:Vec<Option<crate::Selection>>=vec![None;record.selections.len()];
     let mut resource_limits=limits;resource_limits.raster_bytes=resource_limits.raster_bytes.saturating_add(limits.asset_bytes).saturating_add(crate::history_budget::byte_budget(&budget) as u64);
     let layout_objects: BTreeSet<PortableId> = layout.object_ids().iter().copied().collect();
-    let probe_state = |state: &StateRecord, candidates: &[PortableId]| -> Result<BTreeSet<PortableId>, OpenFailure> {
-        if candidates.is_empty() { return Ok(BTreeSet::new()); }
+    let probe_state = |state: &StateRecord, candidates: &[PortableId], cache: &mut resources::ResourceCache| -> Result<BTreeSet<PortableId>, OpenFailure> {
         active(cancel)?;
         let manifest = record.manifest(state, &directory, limits)?;
         let mut reader = state_reader(&manifest, &resource_pack, cancel, resource_limits, &budget, store, programs);
-        let Some(adm) = budget.admit_import(0) else { return Ok(BTreeSet::new()); };
-        reader.admission = Some(adm);
-        match artwork_records::editable_vector_ids(&manifest.objects, candidates, &mut reader) {
-            Ok(ed) => Ok(ed),
-            Err(super::values::DecodeError::MemoryBudgetExceeded | super::values::DecodeError::Uncovered) => Ok(BTreeSet::new()),
-            Err(err) => Err(err.into()),
+        reader.install_cache(std::mem::take(cache));
+        let editable = artwork_records::editable_vector_ids(&manifest.objects, candidates, &mut reader);
+        *cache = reader.into_cache();
+        Ok(editable?)
+    };
+    let editable_in = async |state: &StateRecord, candidates: &[PortableId]| -> Result<Option<BTreeSet<PortableId>>, OpenFailure> {
+        if candidates.is_empty() { return Ok(Some(BTreeSet::new())); }
+        let mut cache = resources::ResourceCache::default();
+        match admitted(admission, cancel, || probe_state(state, candidates, &mut cache)).await {
+            Err(OpenFailure::MemoryBudgetExceeded) => Ok(None),
+            editable => editable.map(Some),
         }
     };
     let decode_state = |state: &StateRecord, is_current: bool, layout: &super::transfer::TransferLayout, cache: &mut resources::ResourceCache, profiles: &mut Vec<crate::color::ColorProfile>, documents: &[Document], owners: &[Option<usize>], decoded_selections: &mut [Option<crate::Selection>]| -> Result<Document, OpenFailure> {
@@ -665,12 +686,12 @@ fn open_parts_checked_with_budget(metadata:&[u8],resource_pack:ImmutableBacking,
                 Some(WorkingSelection::Index(index)) => Some(match &decoded_selections[*index] {
                     Some(selection) => selection.clone(),
                     None => {
-                        let selection = selection_records::decode_selection(record.selection(state)?.unwrap(), &mut reader).map_err(|e| e.to_string())?;
+                        let selection = selection_records::decode_selection(record.selection(state)?.unwrap(), &mut reader)?;
                         decoded_selections[*index] = Some(selection.clone());
                         selection
                     }
                 }),
-                _ => record.selection(state)?.map(|s| selection_records::decode_selection(s, &mut reader)).transpose().map_err(|e| e.to_string())?,
+                _ => record.selection(state)?.map(|s| selection_records::decode_selection(s, &mut reader)).transpose()?,
             };
             document.working = state.working.with_selection(selection);
             let working = document.working.clone();
@@ -688,13 +709,15 @@ fn open_parts_checked_with_budget(metadata:&[u8],resource_pack:ImmutableBacking,
         documents.push(doc);
     };
     let base_layout = layout.clone();
-    let base_reserved = store.and_then(|s| s.admission.as_ref().map(|a| a.reserved_bytes()));
+    let base_reserved = admission.map(|admission| admission.reserved_bytes());
     let rec_id = |i: usize| record.objects[i].record["id"].as_str().and_then(|s| s.parse::<PortableId>().ok());
     let is_vec = |i: usize| record.objects[i].record["type"].as_str() == Some("capy.vector-object/1");
     let cur_idx: BTreeMap<PortableId, usize> = if layout_objects.is_empty() { BTreeMap::new() } else {
         record.current.objects.iter().filter_map(|&i| rec_id(i).filter(|id| is_vec(i) && layout_objects.contains(id)).map(|id| (id, i))).collect()
     };
-    let mut cur_promoted = probe_state(&record.current, &cur_idx.keys().copied().collect::<Vec<_>>())?;
+    let probed = editable_in(&record.current, &cur_idx.keys().copied().collect::<Vec<_>>()).await?;
+    let mut complete = probed.is_some();
+    let mut cur_promoted = probed.unwrap_or_default();
     if !cur_promoted.is_empty() {
         let mut seen = BTreeSet::new();
         for state in record.undo.iter().chain(&record.redo) {
@@ -704,30 +727,32 @@ fn open_parts_checked_with_budget(metadata:&[u8],resource_pack:ImmutableBacking,
                     if is_vec(i) { diff.push(id); } else { cur_promoted.remove(&id); }
                 }
             }
-            if !diff.is_empty() { let ed = probe_state(state, &diff)?; cur_promoted.retain(|id| !diff.contains(id) || ed.contains(id)); }
+            let editable = editable_in(state, &diff).await?;
+            complete &= editable.is_some();
+            cur_promoted.retain(|id| !diff.contains(id) || editable.as_ref().is_some_and(|editable| editable.contains(id)));
         }
     }
     layout.promote_vectors(&cur_promoted);
-    let current_doc = match decode_state(&record.current, true, &layout, &mut cache, &mut profiles, &documents, &owners, &mut decoded_selections) {
-        Ok(doc) => doc,
-        Err(OpenFailure::MemoryBudgetExceeded | OpenFailure::Uncovered) if !strict && !cur_promoted.is_empty() => {
+    let current = admitted(admission, cancel, || decode_state(&record.current, true, &layout, &mut cache, &mut profiles, &documents, &owners, &mut decoded_selections)).await;
+    let current_doc = match current {
+        Err(OpenFailure::MemoryBudgetExceeded) if !cur_promoted.is_empty() => {
+            complete = false;
             cache = resources::ResourceCache::default();
             decoded_selections.fill(None);
-            if let (Some(a), Some(r)) = (store.and_then(|s| s.admission.as_ref()), base_reserved) { let _ = a.resize(r); }
+            if let (Some(admission), Some(reserved)) = (admission, base_reserved) { admission.resize(reserved); }
             profiles.clear();
             layout = base_layout;
-            decode_state(&record.current, true, &layout, &mut cache, &mut profiles, &documents, &owners, &mut decoded_selections)?
+            admitted(admission, cancel, || decode_state(&record.current, true, &layout, &mut cache, &mut profiles, &documents, &owners, &mut decoded_selections)).await?
         }
-        Err(err) => return Err(err),
+        current => current?,
     };
     push_doc(&record.current, current_doc, &mut documents, &mut owners);
     let mut kept = [0usize; 2];
     for (slot, states) in [&record.undo, &record.redo].into_iter().enumerate() {
         for state in states {
-            match decode_state(state, false, &layout, &mut cache, &mut profiles, &documents, &owners, &mut decoded_selections) {
-                Ok(doc) => { push_doc(state, doc, &mut documents, &mut owners); kept[slot] += 1; }
-                Err(err @ (OpenFailure::MemoryBudgetExceeded | OpenFailure::Uncovered)) => if strict { return Err(err); } else { break; }
-                Err(err) => return Err(err),
+            match admitted(admission, cancel, || decode_state(state, false, &layout, &mut cache, &mut profiles, &documents, &owners, &mut decoded_selections)).await {
+                Err(OpenFailure::MemoryBudgetExceeded) => break,
+                doc => { push_doc(state, doc?, &mut documents, &mut owners); kept[slot] += 1; }
             }
         }
     }
@@ -750,10 +775,10 @@ fn open_parts_checked_with_budget(metadata:&[u8],resource_pack:ImmutableBacking,
     let mut document=documents.remove(0);document.revision=record.checkpoint.artwork_generation;document.next_stroke_id=record.next_stroke_id;
     let mut editor=Editor {document,undo,redo,checkpoint:record.checkpoint.edit_checkpoint,next_checkpoint:record.next_checkpoint,ledger:Default::default(),memory_dirty:false,amends:Vec::new(),refreshes:Vec::new()};
     editor.trim_history(crate::history_budget::byte_budget(&budget));
-    if strict && (editor.undo.len()!=record.undo.len() || editor.redo.len()!=record.redo.len()) {return Err(OpenFailure::MemoryBudgetExceeded);}
+    complete&=editor.undo.len()==record.undo.len() && editor.redo.len()==record.redo.len();
     editor.document.memory=crate::DocumentMemory::new(budget,cache.admission.clone());
     editor.report_memory();
-    Ok(OpenSession {editor,metadata:SessionMetadata {value:record.metadata,profiles}})
+    Ok(RestoredSession {session:OpenSession {editor,metadata:SessionMetadata {value:record.metadata,profiles}},complete})
 }
 
 pub fn open(source:ImmutableBacking,limits:ProjectLimits,cancel:&AtomicBool)->Result<OpenSession,String> {
@@ -787,7 +812,7 @@ pub fn open_with_budget(source:ImmutableBacking,limits:ProjectLimits,cancel:&Ato
         }
     }
     let backing=ImmutableBacking::new(Arc::new(Pack {source:source.clone(),offset:pack.offset,length:pack.length})).map_err(str::to_string)?;
-    open_parts_checked_with_budget(&metadata,backing,limits,cancel,programs,budget,None).map_err(OpenFailure::message)
+    super::archive::ready(open_parts_checked_with_budget(&metadata,backing,limits,cancel,programs,budget,None)).map(|restored|restored.session).map_err(OpenFailure::message)
 }
 
 #[cfg(test)]
@@ -895,9 +920,7 @@ mod tests {
             let mut original=editor();let paint=match original.document.working.target.unwrap(){SourceTarget::Paint(h)=>h,_=>unreachable!()};
             original.document.artwork.paint.get_mut(paint).unwrap().base=Some(PaintBase::new(Image::new(crate::color::source::rgba8_source([19,11],|_,_|[120,80,20,255]))));original
         };
-        let original=make();let damaged=prepared(&original);damaged.corrupt_payload(false);
-        let loaded=damaged.load().unwrap();let tiles=loaded.editor.retained_tiles().blobs().unwrap();
-        assert!(tiles.iter().any(|tile|tile.decode_on_worker().is_err()));
+        let original=make();let damaged=prepared(&original);damaged.corrupt_payload(false);assert!(damaged.load().is_err());
         let original=make();let missing=prepared(&original);missing.corrupt_payload(true);drop(original);missing.close();assert!(missing.load().is_err());
     }
 

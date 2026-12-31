@@ -446,7 +446,7 @@ fn photo_selection_roundtrips_binary_coverage() {
     let saved = &restored.selections.get(restored.selections.resolve(identity(13)).unwrap()).unwrap().selection;
     assert_eq!(saved, &selection);
     let SelectionShape::Pixels(a) = &saved.shape else { panic!() };
-    let limit = a.words().len() as u64 * 4;
+    let limit = a.resident_bytes() as u64;
     Document::from_artwork(restored).unwrap().validate(ProjectLimits { raster_bytes: limit, ..Default::default() }).unwrap();
     assert!(!matches!(
         open(backing(bytes), ProjectLimits { raster_bytes: 1024, ..Default::default() }, &AtomicBool::new(false)).unwrap(),

@@ -19,7 +19,7 @@ pub trait SelectionResourceReader {
     fn chunk(&mut self, reference: &Value, expected_descriptor: &Value) -> DecodeResult<Resource<[u8]>>;
     fn limits(&self) -> ProjectLimits { ProjectLimits::default() }
     fn pixels(&mut self, extent: [u32; 2], bounds: [u32; 4], bytes: bool, chunks: Vec<Resource<[u8]>>) -> DecodeResult<Arc<SelectionPixels>> {
-        Ok(Arc::new(SelectionPixels::from_package_chunks(extent, bounds, bytes, chunks)?))
+        Ok(Arc::new(SelectionPixels::from_package_chunks(extent, bounds, bytes, chunks, |page| Ok(page.into()))?))
     }
 }
 
@@ -135,6 +135,9 @@ mod tests {
     use crate::package::SELECTION_CHUNK_BYTES;
     use std::collections::BTreeMap;
 
+    fn unpack(extent: [u32; 2], bounds: [u32; 4], bytes: bool, chunks: Vec<Resource<[u8]>>) -> DecodeResult<SelectionPixels> {
+        SelectionPixels::from_package_chunks(extent, bounds, bytes, chunks, |page| Ok(page.into()))
+    }
     #[derive(Default)]
     struct Resources { chunks: BTreeMap<PortableId, (Resource<[u8]>, Value)>, reads: usize, limits: Option<ProjectLimits> }
     impl SelectionResourceWriter for Resources {
@@ -256,7 +259,7 @@ mod tests {
         assert_ne!(literal, &*pixels.package_chunks().unwrap()[0]);
         let id = PortableId::from_bytes([7; 16]);
         let chunk = Resource::with_id(id, Arc::<[u8]>::from(literal));
-        let restored = SelectionPixels::from_package_chunks([5,1], [0,0,5,1], true, vec![chunk.clone()]).unwrap();
+        let restored = unpack([5,1], [0,0,5,1], true, vec![chunk.clone()]).unwrap();
         assert_eq!(&restored, pixels.as_ref());
         assert!(restored.package_chunks().unwrap()[0].same_owner(&chunk));
         assert_eq!(restored.package_chunks().unwrap()[0].id(), id);
@@ -301,8 +304,8 @@ mod tests {
 
     #[test]
     fn malformed_words_bounds_padding_and_compression_are_rejected() {
-        fn load(raw: Vec<u8>, extent: [u32;2], bounds: [u32;4], bytes: bool) -> Result<SelectionPixels,String> {
-            SelectionPixels::from_package_chunks(extent,bounds,bytes,vec![Resource::from(lz4_flex::block::compress(&raw))])
+        fn load(raw: Vec<u8>, extent: [u32;2], bounds: [u32;4], bytes: bool) -> DecodeResult<SelectionPixels> {
+            unpack(extent,bounds,bytes,vec![Resource::from(lz4_flex::block::compress(&raw))])
         }
         let mut raw = vec![0; SELECTION_CHUNK_BYTES];
         raw[0] = 5;
@@ -320,10 +323,10 @@ mod tests {
         let compressed = lz4_flex::block::compress(&raw);
         for bytes in [compressed[..compressed.len()-1].to_vec(),
             [compressed.clone(),vec![0]].concat(),[compressed.clone(),compressed].concat(),vec![0x10,42,0,0,0]] {
-            assert!(SelectionPixels::from_package_chunks([8,1],[0,0,8,1],false,vec![Resource::from(bytes)]).is_err());
+            assert!(unpack([8,1],[0,0,8,1],false,vec![Resource::from(bytes)]).is_err());
         }
         let omitted = SelectionPixels::new([8,1],[1,0,8,1],vec![1]).unwrap();
         assert!(omitted.package_chunks().is_err());
-        assert!(SelectionPixels::from_package_chunks([8,1],[0,0,8,1],false,vec![]).is_err());
+        assert!(unpack([8,1],[0,0,8,1],false,vec![]).is_err());
     }
 }

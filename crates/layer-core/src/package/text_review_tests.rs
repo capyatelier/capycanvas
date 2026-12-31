@@ -4594,6 +4594,43 @@ fn r14_recovery_promotes_only_current_and_keeps_sound_with_faulty_undo_safe() {
                     assert_eq!(reopened_pkg.document().artwork.vectors.iter().count(), 1, "saved undo/redo object reopens editable");
                 }
             }
+            if mode == "live" && pad > 0 {
+                use super::session_store::tests::{Reclaim, bounded, limited, warm_cache};
+                let mask = crate::SelectionPixels::bytes([64; 2], [0, 0, 64, 64], vec![0x0101_0101; 16 * 64]).unwrap();
+                let select = e.document().selection_edit(crate::selection::SelectionTarget::Current, crate::Selection::pixels(Arc::new(mask))).unwrap();
+                e.perform(select).unwrap();
+                let cap = e.capture_session(e.capture(1, Default::default()).unwrap()).unwrap();
+                pollster::block_on(store.checkpoint(&cap, json!({}).into(), &cancel)).unwrap();
+                let mut opened = |free: u64, strict: bool| {
+                    let budget = limited(1 << 30);
+                    let _drain = budget.admit_import(budget.import_headroom_bytes() - free).unwrap();
+                    pollster::block_on(store.load_with_budget_mode(crate::ProjectLimits::default(), &cancel, budget, strict))
+                        .map(|session| session.unwrap().editor.document().artwork.vectors.iter().count())
+                };
+                let (mut short, mut enough) = (128 * 1024, 1024 * 1024);
+                while enough - short > 1 {
+                    let free = u64::midpoint(short, enough);
+                    if opened(free, false) == Ok(1) { enough = free; } else { short = free; }
+                }
+                for free in [128 * 1024, short] {
+                    assert_eq!(opened(free, false), Ok(0), "{free} bytes");
+                    assert_eq!(opened(free, true), Err(crate::MEMORY_BUDGET_EXCEEDED.into()), "{free} bytes: locked text isn't a complete restore");
+                }
+                assert_eq!(opened(enough, true), Ok(1));
+                bounded(move || for strict in [false, true] {
+                    let mut editable = |answer, cancel: &AtomicBool| {
+                        let budget = limited(1 << 30);
+                        let asked = warm_cache(&budget, 128 * 1024, answer);
+                        let restored = pollster::block_on(store.load_with_budget_mode(crate::ProjectLimits::default(), cancel, budget, strict));
+                        assert!(asked.load(std::sync::atomic::Ordering::Acquire) > 0, "strict {strict}: text was locked without asking for memory");
+                        restored.map(|session| session.unwrap().editor.document().artwork.vectors.iter().count())
+                    };
+                    let (never, cancel) = (AtomicBool::new(false), Arc::new(AtomicBool::new(false)));
+                    assert_eq!(editable(Reclaim::Frees, &never), Ok(1), "strict {strict}: text stayed locked with memory that could be freed");
+                    assert_eq!(editable(Reclaim::Declines, &never), if strict { Err(crate::MEMORY_BUDGET_EXCEEDED.into()) } else { Ok(0) });
+                    assert!(editable(Reclaim::Cancels(cancel.clone()), &cancel).is_err(), "strict {strict}: a cancelled restore opened");
+                });
+            }
             let _ = std::fs::remove_dir_all(&dir);
         }
     }
