@@ -1613,7 +1613,15 @@ fn live_edit_keeps_the_preview_on_screen_until_its_replacement_is_drawn() {
         }
         let id = job.id;
         engine.complete_live_edit_dab_job(id, job.run());
-        let settled = drawn_pixels(&mut engine, &mut now);
+        let renderer = engine.backend_mut();
+        renderer.background_refinement = false;
+        let ready = std::mem::take(&mut renderer.background_ready);
+        assert!(drawn_pixels(&mut engine, &mut now) == shown, "{name}: the preview stays while the graphics card is busy");
+        engine.backend_mut().background_ready = ready;
+        let mut settled = drawn_pixels(&mut engine, &mut now);
+        while settled == shown && engine.live_edit_settle_pending() {
+            settled = drawn_pixels(&mut engine, &mut now);
+        }
         assert!(settled != original, "{name}: the settled stroke replaces the preview");
         while engine.live_edit_settle_pending() {
             assert!(drawn_pixels(&mut engine, &mut now) == settled, "{name}: the settled stroke stays");
