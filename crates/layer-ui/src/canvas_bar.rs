@@ -2541,8 +2541,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                 let area = self.canvas_bar_area(resolved, viewport, widen_to);
                 let widened = !slot.is_settings() && area.width > resolved.work_area.width;
                 let obstacles = floating_obstacles(resolved);
-                let compact_edges = if slot.is_settings() || at_settings { resolved.compact_edges.clone() } else { Vec::new() };
-                (area, widened, obstacles, compact_edges)
+                (area, widened, obstacles, resolved.compact_edges.clone())
             };
             Some(CanvasBarGeometry {
                 viewport,
@@ -2608,11 +2607,12 @@ impl<R: CanvasRenderer> UiSession<R> {
                         [width, measure.height],
                         geometry.placement,
                     );
-                    if side == CanvasBarSide::BottomEdge
-                        && let Some(settings) = geometry.settings_rect
-                        && intersect(bounds, settings).is_some()
-                    {
-                        bounds.y = (settings.y - CANVAS_BAR_MARGIN - bounds.height).max(geometry.area.y + CANVAS_BAR_MARGIN);
+                    if side == CanvasBarSide::BottomEdge {
+                        let resolved = match resolved {
+                            Some(layout) => layout,
+                            None => computed.get_or_insert_with(|| self.layout(geometry.viewport)),
+                        };
+                        bounds = settings::place_edge_bar(geometry.area, geometry.widened, geometry.settings_rect, [width, measure.height], resolved);
                     }
                     (bounds, shown, side, None)
                 };

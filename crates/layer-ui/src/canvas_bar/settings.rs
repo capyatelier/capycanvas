@@ -580,9 +580,15 @@ fn place_settings_bar_slot<'a>(
 }
 
 fn place_settings_bar_in(resolved: &ResolvedLayout, obstacles: &[Bounds], size: [f32; 2], two_row: bool, position: SettingsBarPosition) -> Bounds {
+    let area = if position.is_top() { resolved.work_area } else { settings_bar_area(resolved) };
+    place_settings_bar_within(area, resolved, obstacles, size, two_row, position)
+}
+
+fn place_settings_bar_within(
+    area: Bounds, resolved: &ResolvedLayout, obstacles: &[Bounds], size: [f32; 2], two_row: bool, position: SettingsBarPosition,
+) -> Bounds {
     let toolbars = resolved.compact_edges.iter().flat_map(|strip| &strip.toolbars);
     let status = canvas_info_pill_trailing_status_obstacle(resolved, position);
-    let area = if position.is_top() { resolved.work_area } else { settings_bar_area(resolved) };
     let mut slot = settings_bar_slot_area(resolved);
     if position.horizontal() == 1 {
         (slot.y, slot.height) = (area.y, area.height);
@@ -616,6 +622,20 @@ pub fn place_settings_bar_box(size: [f32; 2], resolved: &ResolvedLayout) -> Boun
     let position = if resolved.phone.is_some() { SettingsBarPosition::BottomCenter } else { resolved.settings_bar_position };
     let obstacles = super::floating_obstacles(resolved);
     place_settings_bar_in(resolved, &obstacles, size, false, position)
+}
+
+pub(super) fn place_edge_bar(area: Bounds, widened: bool, settings: Option<Bounds>, size: [f32; 2], resolved: &ResolvedLayout) -> Bounds {
+    let obstacles = super::floating_obstacles(resolved);
+    let place = |area| if widened {
+        place_settings_bar_rect(area, &[], size, false, SettingsBarPosition::BottomCenter)
+    } else {
+        place_settings_bar_within(area, resolved, &obstacles, size, false, SettingsBarPosition::BottomCenter)
+    };
+    let bounds = place(area);
+    match settings {
+        Some(settings) if bounds.intersection(settings).is_some() => place(Bounds { height: settings.y - area.y, ..area }),
+        _ => bounds,
+    }
 }
 
 pub fn place_settings_bar_at(bar: &CanvasBarView, measure: &CanvasBarMeasure, resolved: &ResolvedLayout, position: SettingsBarPosition) -> (CanvasBarLayout, SettingsBarFit) {

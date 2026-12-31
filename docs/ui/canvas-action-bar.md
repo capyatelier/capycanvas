@@ -66,7 +66,7 @@ Every client presents the bar. Bar item menus open on every client. Every client
 - **Near object:**
   - The bar goes below the object, clear of every handle, including the rotate handle after a vertical flip. Failing that, above it.
   - It is clamped to the free work area, clear of the HUD and floating panels.
-- **Bottom edge:** used when the object is off-screen, covers more than 60% of the work area, or the work area is narrower than 600 logical pixels.
+- **Bottom edge:** used when the object is off-screen, covers more than 60% of the work area, or the work area is narrower than 600 logical pixels. The bar is centered like the [settings bar](#settings-bar): in the whole window, moving aside only for a toolbar or floating panel in its way.
 - **Stable in Zen:** placement uses the non-Zen layout, so the bar does not jump when chrome reveals.
 
 ## Behavior

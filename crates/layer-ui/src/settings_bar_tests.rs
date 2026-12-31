@@ -3411,6 +3411,54 @@ fn centered_settings_bar_in_portrait_moves_aside_only_for_brush_controls_in_its_
 }
 
 #[test]
+fn a_painted_selections_bar_is_centered_like_the_settings_bar_below_it() {
+    use crate::{Edge, EdgeAlignment as A};
+    for vp in [[1400., 900.], [820., 1180.]] {
+        for (edge, alignment) in [(Edge::Left, A::Center), (Edge::Right, A::Center), (Edge::Left, A::Start), (Edge::Left, A::End), (Edge::Right, A::End)] {
+            let mut s = sketch_with_brush_controls(Some((edge, alignment)), false);
+            s.set_viewport(vp, vp.map(|side| side as u32)).unwrap();
+            invoke(&mut s, CommandId::SelectionBrush);
+            let mut working = s.engine.document().working.clone();
+            let corners = [[50., 50.], [250., 50.], [250., 250.], [50., 250.]];
+            working.selection = Some(layer_core::Selection::polygon(corners.map(|[x, y]| Point { x, y }).to_vec()).unwrap());
+            s.layer_edit(layer_core::Edit::Working(working)).unwrap();
+            s.changed(regions::DOCUMENT, false);
+            admit_settings_bar(&mut s, 40.);
+            let label = format!("{vp:?} {edge:?} {alignment:?}");
+            for wide in [false, true] {
+                let resolved = s.layout(vp);
+                let work = resolved.work_area;
+                let bar = s.state.canvas_bar.clone().expect("selection bar");
+                assert_eq!((bar.context.kind, bar.placement), (CanvasBarKind::Selection, CanvasBarPlacement::BottomEdge));
+                let mut measure = CanvasBarMeasure {
+                    context: bar.context, label: 0., items: vec![36.; bar.items.len()], completion: vec![36.; bar.completion.len()],
+                    more: 36., height: 36., gap: 2., padding: 0.,
+                };
+                if wide {
+                    let natural = measure.items.iter().chain(&measure.completion).map(|w| w + measure.gap).sum::<f32>() + measure.more;
+                    measure.items[0] += work.width - 2. * CANVAS_BAR_MARGIN - natural;
+                }
+                s.dispatch(UiAction::MeasureCanvasBar { measure }).unwrap();
+                let settings = s.settings_bar_presentation().unwrap().layout.unwrap().bounds;
+                let layout = s.canvas_bar_presentation().unwrap().layout.unwrap();
+                let selection = layout.bounds;
+                assert_eq!(layout.items, bar.items.len(), "{label}: every item fits");
+                assert!((selection.y + selection.height + CANVAS_BAR_MARGIN - settings.y).abs() <= 0.5, "{label}: {selection:?} sits above {settings:?}");
+                let clear_by = |bar: Bounds, gap: f32| resolved.compact_edges.iter().flat_map(|strip| &strip.toolbars).all(|t| {
+                    bar.intersection(Bounds { x: t.x - gap, y: t.y - gap, width: t.width + 2. * gap, height: t.height + 2. * gap }).is_none()
+                });
+                assert!(clear_by(selection, 0.), "{label}: {selection:?}");
+                let centered = Bounds { x: (vp[0] - selection.width) * 0.5, ..selection };
+                assert!(wide || clear_by(centered, CANVAS_BAR_MARGIN), "{label}: the brush sliders are not in the way");
+                if clear_by(centered, CANVAS_BAR_MARGIN) {
+                    assert!((selection.x - centered.x).abs() <= 0.5, "{label}, wide {wide}: {selection:?} is not at {centered:?}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn widest_sketch_bar_in_a_narrow_window_stays_off_the_canvas_info_strip_in_bottom_corners() {
     use crate::{Edge, EdgeAlignment as A, SettingsBarPosition as P};
     let vp = [820., 1180.];
