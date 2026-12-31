@@ -1,4 +1,4 @@
-use super::Bounds;
+use super::{Bounds, ResolvedLayout};
 use serde::{Deserialize, Serialize};
 
 /// Where the canvas notice sits, in workspace units: hosts centre the bubble's
@@ -26,10 +26,24 @@ impl NoticePlacement {
     const BAR_REACH: f32 = 72.;
     const AVOID_BAND: f32 = 200.;
 
+    pub fn for_layout(resolved: &ResolvedLayout, avoid: &[Bounds]) -> Self {
+        if let Some(phone) = &resolved.phone { return Self::within(phone.clear_area, avoid); }
+        let slot = crate::settings_bar_slot_area(resolved);
+        Self::centered_on(slot.x + slot.width * 0.5, resolved.viewport, resolved.work_area, resolved.status, avoid)
+    }
+
     pub fn resolve(viewport: [f32; 2], work_area: Bounds, status: Bounds, avoid: &[Bounds]) -> Self {
+        Self::centered_on(work_area.x + work_area.width * 0.5, viewport, work_area, status, avoid)
+    }
+
+    fn centered_on(middle: f32, viewport: [f32; 2], work_area: Bounds, status: Bounds, avoid: &[Bounds]) -> Self {
         let floor = (work_area.y + work_area.height).min(if status.height > 0. { status.y } else { f32::INFINITY });
         let band_top = (floor - Self::AVOID_BAND).max(work_area.y);
-        let (span_x, span_w) = widest_uncovered_span(work_area.x, work_area.width, band_top, floor, avoid);
+        let (mut span_x, mut span_w) = widest_uncovered_span(work_area.x, work_area.width, band_top, floor, avoid);
+        let half = (middle - work_area.x).min(work_area.x + work_area.width - middle);
+        if span_w >= work_area.width - 0.5 && 2. * (half - Self::MARGIN) >= Self::MIN_WIDTH {
+            (span_x, span_w) = (middle - half, 2. * half);
+        }
         let room = span_w - 2. * Self::MARGIN;
         let window = room < Self::MIN_WIDTH || floor - work_area.y < Self::MIN_WIDTH * 0.5;
         let (x, y, room) = if window {
@@ -196,6 +210,26 @@ mod tests {
             assert!(notice.x - notice.max_width * 0.5 >= 0. && notice.x + notice.max_width * 0.5 <= viewport[0], "{viewport:?} {notice:?}");
             assert!(notice.y <= viewport[1], "{viewport:?} {notice:?}");
             assert!(notice.window || notice.max_width <= layout.work_area.width - 2. * NoticePlacement::MARGIN, "{viewport:?} {notice:?}");
+        }
+    }
+
+    #[test]
+    fn messages_are_centered_over_the_settings_bar_and_stay_off_the_edge_toolbars() {
+        for preset in crate::WorkspacePreset::ALL {
+            let layout = preset.layout(crate::Platform::Gtk);
+            for viewport in [[1400., 900.], [820., 1180.], [412., 900.]] {
+                let resolved = layout.resolved(viewport);
+                let notice = NoticePlacement::for_layout(&resolved, &[]);
+                let label = format!("{preset:?} {viewport:?} {notice:?}");
+                let work = resolved.work_area;
+                if notice.window { continue; }
+                let half = notice.max_width * 0.5;
+                assert!(notice.x - half >= work.x && notice.x + half <= work.x + work.width, "{label}");
+                let bar = crate::place_settings_bar_box([200., 36.], &resolved);
+                if viewport[0] > 600. {
+                    assert!((notice.x - bar.x - bar.width * 0.5).abs() <= 0.5, "{label}: settings bar {bar:?}");
+                }
+            }
         }
     }
 

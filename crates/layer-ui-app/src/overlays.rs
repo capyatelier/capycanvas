@@ -99,8 +99,7 @@ fn resolved_notice_placement(ctx: &CapyCtx<'_>) -> NoticePlacement {
     let f = ctx.frame();
     let avoid = notice_avoid_rects(ctx);
     let base = match f.resolved {
-        Some(r) if r.phone.is_some() => NoticePlacement::within(r.phone.as_ref().unwrap().clear_area, &avoid),
-        Some(r) => NoticePlacement::resolve(f.viewport, r.work_area, r.status, &avoid),
+        Some(r) => NoticePlacement::for_layout(r, &avoid),
         None => NoticePlacement::resolve(
             f.viewport,
             Bounds { x: 0., y: 0., width: f.viewport[0], height: f.viewport[1] },

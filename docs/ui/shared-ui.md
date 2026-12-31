@@ -532,8 +532,8 @@ another document becomes active. Hosts show each id once, in a bubble named by
 `Notice::name` that does not take focus when it appears; Tab reaches its actions.
 Publishing the same id refreshes its localized text and actions without
 restarting its original deadline or showing a notice that already expired.
-`ResolvedLayout::notice` places it centred at the bottom of the canvas area and no
-wider than that area, or at the window's bottom when the canvas area is too small
+`NoticePlacement::for_layout` centers it at the bottom like the tool settings bar,
+no wider than the canvas area, or at the window's bottom when the canvas area is too small
 to hold it; a canvas action bar reaching below `bar_floor` lifts it above the bar.
 The anchor follows the bar's current bounds when it returns after a contact.
 It is at most 960 pixels wide. Its actions stay beside the text while the text
