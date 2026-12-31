@@ -164,6 +164,7 @@ struct ActiveStroke {
     rests: Vec<(u32, u32)>,
     ink_changes: Vec<(u32, StrokeInk)>,
     ink_scale: f32,
+    real_events: u32,
     live_holds: Vec<(u32, u32)>,
     live_hold_anchor_silence: u32,
     live_holds_overflow: bool,
@@ -4708,19 +4709,24 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
         let len = self.builder.real_points().len();
         if len > prev {
             self.cut_ordered_destep(len - 1, event.surface_position);
-            if let Some(raw_ink) = ink && !event.flags.contains(SampleFlags::PREDICTED) && !event.flags.contains(SampleFlags::CORRECTION)
-                && let Some(active) = self.active_stroke.as_mut() && active.accepts_live_ink() && prev > 0
+            if !event.flags.contains(SampleFlags::PREDICTED) && !event.flags.contains(SampleFlags::CORRECTION)
+                && let Some(active) = self.active_stroke.as_mut()
             {
-                let (lower, upper) = active.brush.resolved_size_bounds();
-                let next = StrokeInk { diameter: (raw_ink.diameter * active.ink_scale).clamp(lower, upper).clamp(0.01, layer_core::MAX_BRUSH_DIAMETER) };
-                let current = active.ink_changes.last().map_or_else(|| StrokeInk::from_brush(&active.brush), |&(_, v)| v);
-                if next != current {
-                    let start = (prev - 1) as u32;
-                    if active.ink_changes.last().is_none_or(|&(last, _)| last < start) { active.ink_changes.push((start, current)); }
-                    for index in prev..len - 1 {
-                        active.ink_changes.push((index as u32, current.lerp(next, self.builder.filled_fraction(index).unwrap_or(0.0))));
+                active.real_events = active.real_events.saturating_add(1);
+                let ordinal = active.real_events;
+                if let Some(raw_ink) = ink && active.accepts_live_ink() && prev > 0 {
+                    let (lower, upper) = active.brush.resolved_size_bounds();
+                    let next = StrokeInk { diameter: (raw_ink.diameter * active.ink_scale).clamp(lower, upper).clamp(0.01, layer_core::MAX_BRUSH_DIAMETER) };
+                    let current = active.ink_changes.last().map_or_else(|| StrokeInk::from_brush(&active.brush), |&(_, v)| v);
+                    if next != current {
+                        let start = (prev - 1) as u32;
+                        if active.ink_changes.last().is_none_or(|&(last, _)| last < start) { active.ink_changes.push((start, current)); }
+                        for index in prev..len - 1 {
+                            active.ink_changes.push((index as u32, current.lerp(next, self.builder.filled_fraction(index).unwrap_or(0.0))));
+                        }
+                        active.ink_changes.push(((len - 1) as u32, next));
+                        self.recording.ink(ordinal, raw_ink);
                     }
-                    active.ink_changes.push(((len - 1) as u32, next));
                 }
             }
         }
@@ -5024,6 +5030,7 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
                     rests: Vec::new(),
                     ink_changes: Vec::new(),
                     ink_scale,
+                    real_events: 0,
                     live_holds: Vec::new(),
                     live_hold_anchor_silence: 0,
                     live_holds_overflow: false,
@@ -6052,6 +6059,16 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
         publication: Option<layer_core::raster::RasterRevision>,
         provisional: Option<crate::live_edit::ProvisionalLiveContact>,
     ) -> CompletedStroke {
+        let chosen_brush = if stroke.ink_changes.is_some() {
+            let peak = stroke.peak_diameter();
+            let mut chosen = chosen_brush.unwrap_or_else(|| stroke.brush.clone());
+            let scale = stroke.ordered_context.map_or(1.0, |ctx| ctx.diameter_scale(&chosen));
+            let (lo, hi) = chosen.resolved_size_bounds();
+            chosen.diameter = (peak / scale).clamp(lo, hi).clamp(0.01, layer_core::MAX_BRUSH_DIAMETER);
+            Some(chosen)
+        } else {
+            chosen_brush
+        };
         let live_contact = live_contact.unwrap_or(crate::live_edit::LiveContactMetadata {
             preset_id: 0,
             contact_generation: 0,
@@ -21196,5 +21213,237 @@ mod tests {
 
         let capped = crate::LiveEditDabJob { max_dabs: edited_dabs.len() - 1, ..job }.run().0;
         assert_eq!(capped, Err(crate::LiveEditNotice::TooManyDabs), "child hits count against live-edit budget");
+    }
+
+    #[test]
+    fn gpen_size_change_amendment_matches_replay_worker_and_scales_peak_with_single_undo() {
+        let dab_bits = |d: Dab| {
+            [
+                d.center.x, d.center.y, d.radii[0], d.radii[1], d.rotation[0], d.rotation[1],
+                d.motion[0], d.motion[1], d.color_rgba_linear[0], d.color_rgba_linear[1],
+                d.color_rgba_linear[2], d.color_rgba_linear[3], d.flow, d.hardness,
+                d.texture_sign[0], d.texture_sign[1], d.material[0], d.material[1], d.material[2],
+                d.material[3], d.previous[0], d.previous[1], d.previous[2], d.previous[3],
+                d.contact[0], d.contact[1], d.contact[2], d.contact[3],
+                d.previous_contact[0], d.previous_contact[1], d.previous_contact[2], d.previous_contact[3],
+                d.dilution,
+            ]
+            .map(f32::to_bits)
+        };
+        let (mut input, mut engine) = engine("gpen live edit size", 512, 256);
+        let mut brush = default_brush(DefaultBrushPreset::GPen);
+        brush.diameter = 8.0;
+        brush.stabilization.strength = 0.0;
+        engine.set_brush(brush.clone()).unwrap();
+        engine.set_instant_feedback(InstantFeedbackConfig { enabled: false, ..Default::default() }).unwrap();
+        engine.set_live_contact(Some(crate::LiveContactMetadata {
+            preset_id: 1,
+            contact_generation: 1,
+            primary_color_linear: brush.color_rgba_linear,
+        }));
+        let target = engine.document().working.target.unwrap();
+        let before_rev = engine.document().target_raster(target).unwrap().identity();
+        let events: Vec<_> = (0..16u64)
+            .map(|i| {
+                let phase = if i == 0 { PenPhase::Down } else if i == 15 { PenPhase::Up } else { PenPhase::Move };
+                PenEvent {
+                    surface_position: Point { x: 40.0 + i as f32 * 10.0, y: 120.0 },
+                    pressure: 1.0,
+                    timestamp_ns: 1_000_000_000 + i * 4_000_000,
+                    ..event(i + 1, phase, 40.0 + i as f32 * 10.0)
+                }
+            })
+            .collect();
+
+        let (mut replay_input, mut replay_engine) = self::engine("gpen live edit replay", 512, 256);
+        replay_engine.set_brush(brush.clone()).unwrap();
+        replay_engine.set_instant_feedback(InstantFeedbackConfig { enabled: false, ..Default::default() }).unwrap();
+        let live_batches = draw_tapered_after_push(
+            &mut replay_engine,
+            &mut replay_input,
+            &events,
+            events.len(),
+            |e, i, ev| {
+                e.capture_queued_contact(ev);
+                if i == 8 { e.queue_ink_change(ev, StrokeInk { diameter: 24.0 }); }
+            },
+            |_, _| {},
+        );
+        assert_matches_replay(&mut replay_engine, &live_batches);
+        let full_rebuild = replay_engine.backend.persistent.clone();
+
+        engine.backend_mut().hold_captures = true;
+        for (i, &ev) in events.iter().enumerate() {
+            input.push(ev).unwrap();
+            engine.capture_queued_contact(ev);
+            if i == 8 { engine.queue_ink_change(ev, StrokeInk { diameter: 24.0 }); }
+        }
+        engine.render_frame_at(1_100_000_000).unwrap();
+        assert_eq!(engine.live_edit_status(), crate::LiveEditStatus::PendingPublication);
+        assert_eq!(engine.live_edit_accepted_brush().unwrap().diameter, 24.0);
+        let orig_persistent = engine.backend.persistent.clone();
+        assert_eq!(orig_persistent.len(), full_rebuild.len());
+        for (i, (o, r)) in orig_persistent.iter().zip(&full_rebuild).enumerate() {
+            assert_eq!(dab_bits(*o), dab_bits(*r), "full rebuild dab {i}");
+        }
+
+        engine.backend_mut().hold_captures = false;
+        engine.render_frame_at(1_120_000_000).unwrap();
+        assert!(matches!(engine.live_edit_status(), crate::LiveEditStatus::Ready { .. }));
+        assert_eq!(engine.live_edit_accepted_brush().unwrap().diameter, 24.0);
+
+        let peak_brush = engine.live_edit_accepted_brush().unwrap().clone();
+        assert_eq!(engine.settle_last_stroke(crate::LiveBrushEdit::replace(peak_brush)), crate::LiveEditSubmitResult::Accepted);
+        engine.render_frame_at(1_200_000_000).unwrap();
+        let id_job = engine.take_live_edit_dab_job().expect("identity settle job");
+        let id_job_id = id_job.id;
+        let id_req = id_job.encode_request().unwrap();
+        let id_wire = crate::LiveEditDabJob::decode_reply(crate::live_edit_dabs_worker_job(id_req)).0.unwrap().0;
+        let id_output = id_job.run();
+        let id_direct = id_output.0.as_ref().unwrap().0.clone();
+        assert_eq!(orig_persistent.len(), id_direct.len());
+        assert_eq!(orig_persistent.len(), id_wire.len());
+        for (i, ((o, d), w)) in orig_persistent.iter().zip(&id_direct).zip(&id_wire).enumerate() {
+            assert_eq!(dab_bits(*o), dab_bits(*d), "identity direct dab {i}");
+            assert_eq!(dab_bits(*o), dab_bits(*w), "identity worker dab {i}");
+        }
+        engine.complete_live_edit_dab_job(id_job_id, id_output);
+        for step in 1..=6u64 {
+            render_live_frame(&mut engine, 1_200_000_000 + step * 16_000_000);
+        }
+        assert!(!engine.live_edit_settle_pending());
+
+        let mut halved = engine.live_edit_accepted_brush().unwrap().clone();
+        halved.diameter = 12.0;
+        assert_eq!(engine.settle_last_stroke(crate::LiveBrushEdit::replace(halved)), crate::LiveEditSubmitResult::Accepted);
+        engine.render_frame_at(1_400_000_000).unwrap();
+        let sc_job = engine.take_live_edit_dab_job().expect("scaled settle job");
+        let sc_id = sc_job.id;
+        let sc_wire = crate::LiveEditDabJob::decode_reply(crate::live_edit_dabs_worker_job(sc_job.encode_request().unwrap())).0.unwrap().0;
+        let sc_output = sc_job.run();
+        let sc_direct = sc_output.0.as_ref().unwrap().0.clone();
+        assert_eq!(sc_direct.len(), sc_wire.len());
+        for (a, b) in sc_direct.iter().zip(&sc_wire) { assert_eq!(dab_bits(*a), dab_bits(*b)); }
+        assert!((sc_direct.first().unwrap().radii[0] * 2.0 - 4.0).abs() < 1e-3);
+        assert!((sc_direct.last().unwrap().radii[0] * 2.0 - 12.0).abs() < 1e-3);
+        engine.complete_live_edit_dab_job(sc_id, sc_output);
+        for step in 1..=6u64 {
+            render_live_frame(&mut engine, 1_400_000_000 + step * 16_000_000);
+        }
+        assert!(!engine.live_edit_settle_pending());
+        assert_eq!(engine.live_edit_accepted_brush().unwrap().diameter, 12.0);
+        assert_eq!(engine.undo_len(), 1);
+        assert!(engine.undo().unwrap());
+        assert_eq!(engine.document().target_raster(target).unwrap().identity(), before_rev);
+    }
+
+    #[test]
+    fn repeated_constant_gpen_size_matches_ordinary_stroke_profile_dabs_recording_and_wire() {
+        let dab_bits = |d: Dab| {
+            [
+                d.center.x, d.center.y, d.radii[0], d.radii[1], d.rotation[0], d.rotation[1],
+                d.motion[0], d.motion[1], d.color_rgba_linear[0], d.color_rgba_linear[1],
+                d.color_rgba_linear[2], d.color_rgba_linear[3], d.flow, d.hardness,
+                d.texture_sign[0], d.texture_sign[1], d.material[0], d.material[1], d.material[2],
+                d.material[3], d.previous[0], d.previous[1], d.previous[2], d.previous[3],
+                d.contact[0], d.contact[1], d.contact[2], d.contact[3],
+                d.previous_contact[0], d.previous_contact[1], d.previous_contact[2], d.previous_contact[3],
+                d.dilution,
+            ]
+            .map(f32::to_bits)
+        };
+        let taper = layer_core::BrushTaper { mode: layer_core::TaperMode::Fixed, fixed_widths: [2., 3.], ..Default::default() };
+        let events = circle(80);
+        let base_doc = tapered_engine(taper, false).1.document().clone();
+        let run = |repeat_same: bool| {
+            let (mut input, mut engine) = tapered_engine(taper, false);
+            engine.replace_document_idle(base_doc.clone());
+            let mut brush = engine.brush().clone();
+            brush.diameter = 18.0;
+            engine.set_brush(brush.clone()).unwrap();
+            engine.recording.lock().unwrap().start("test").unwrap();
+            draw_tapered_after_push(
+                &mut engine,
+                &mut input,
+                &events,
+                4,
+                |engine, i, sample| {
+                    engine.capture_queued_contact(sample);
+                    if repeat_same && i > 0 { engine.queue_ink_change(sample, StrokeInk { diameter: 18.0 }); }
+                },
+                |_, _| {},
+            );
+            engine.recording.lock().unwrap().stop(crate::recording::StopReason::Manual);
+            let records = crate::recording::read(engine.recording.lock().unwrap().bytes().unwrap().as_slice()).unwrap();
+            let stroke = engine.completed_stroke.clone().unwrap();
+            let job = crate::LiveEditDabJob {
+                id: 1,
+                target_generation: 1,
+                is_settle: true,
+                stroke: Arc::new((*stroke).clone()),
+                live_holds: Arc::from([]),
+                seed_stroke_id: stroke.id,
+                brush,
+                space: engine.document().composition().color.space,
+                max_dabs: crate::MAX_LIVE_EDIT_DABS,
+            };
+            let req = job.encode_request().unwrap();
+            (stroke, engine.backend.persistent.clone(), records, req)
+        };
+
+        let (ord_stroke, ord_dabs, ord_rec, ord_req) = run(false);
+        let (rep_stroke, rep_dabs, rep_rec, rep_req) = run(true);
+        assert!(ord_stroke.ink_changes.is_none());
+        assert!(rep_stroke.ink_changes.is_none());
+        assert_eq!(ord_stroke.taper_cuts, rep_stroke.taper_cuts);
+        assert_eq!(ord_dabs.len(), rep_dabs.len());
+        for (a, b) in ord_dabs.iter().zip(&rep_dabs) { assert_eq!(dab_bits(*a), dab_bits(*b)); }
+        assert_eq!(ord_req, rep_req, "worker request bytes must match identically");
+
+        let strip_wall = |records: Vec<crate::recording::Record>| -> Vec<Vec<u8>> {
+            records
+                .into_iter()
+                .filter(|r| !matches!(r, crate::recording::Record::Footer { .. }))
+                .map(|r| {
+                    assert!(!matches!(r, crate::recording::Record::Ink { .. }));
+                    let mut buf = Vec::new();
+                    crate::recording::write_record(&mut buf, &r);
+                    buf
+                })
+                .collect()
+        };
+        assert_eq!(strip_wall(ord_rec), strip_wall(rep_rec), "recording records must match deterministically");
+
+        let (mut input, mut engine) = engine("recorded ink ordinal", 512, 512);
+        engine.set_instant_feedback(InstantFeedbackConfig { enabled: false, ..Default::default() }).unwrap();
+        let mut brush = default_brush(DefaultBrushPreset::GPen);
+        brush.diameter = 8.0;
+        brush.stabilization.strength = 0.0;
+        engine.set_brush(brush).unwrap();
+        let curve = layer_core::GuideCurve::Ellipse {
+            center: Point { x: 256., y: 256. },
+            axis_a: Point { x: 100., y: 0. },
+            axis_b: Point { x: 0., y: 100. },
+        };
+        let to = 3.5 / (100.0_f64 / (8. * layer_core::CURVE_FILL_TOLERANCE_PX)).sqrt();
+        engine.set_ruler_override(1, layer_core::RulerConstraint::curved(curve.at(0.), curve, Some(0.)));
+        engine.recording.lock().unwrap().start("test").unwrap();
+        let d = PenEvent { surface_position: curve.at(0.), pressure: 1., ..event(1, PenPhase::Down, curve.at(0.).x) };
+        let m1 = PenEvent { surface_position: curve.at(to), pressure: 1., ..event(2, PenPhase::Move, curve.at(to).x) };
+        let m2 = PenEvent { surface_position: curve.at(to * 1.5), pressure: 1., ..event(3, PenPhase::Move, curve.at(to * 1.5).x) };
+        let u = PenEvent { surface_position: curve.at(to * 1.5), pressure: 1., ..event(4, PenPhase::Up, curve.at(to * 1.5).x) };
+        for ev in [d, m1, m2, u] {
+            input.push(ev).unwrap();
+            engine.capture_queued_contact(ev);
+            if ev.sequence == 3 { engine.queue_ink_change(ev, StrokeInk { diameter: 24.0 }); }
+        }
+        engine.render_frame().unwrap();
+        engine.recording.lock().unwrap().stop(crate::recording::StopReason::Manual);
+        let records = crate::recording::read(engine.recording.lock().unwrap().bytes().unwrap().as_slice()).unwrap();
+        let inks: Vec<_> = records.iter().filter_map(|r| match *r {
+            crate::recording::Record::Ink { contact, ordinal, ink } => Some((contact, ordinal, ink)),
+            _ => None,
+        }).collect();
+        assert_eq!(inks, vec![(1, 2, StrokeInk { diameter: 24.0 })], "synthetic guide fills must not bump real Move/Up ordinal");
     }
 }

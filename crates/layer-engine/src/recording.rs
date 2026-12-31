@@ -63,6 +63,9 @@ impl Recording {
     pub fn query(&self, policy: Policy, now: u32, requested: u32) {
         self.record(|r| r.query(policy, now, requested));
     }
+    pub fn ink(&self, ordinal: u32, ink: layer_core::StrokeInk) {
+        self.record(|r| r.ink(ordinal, ink));
+    }
     pub fn end(&self, cancelled: bool) {
         self.record(|r| r.end(cancelled));
     }
@@ -97,6 +100,11 @@ pub enum Record {
     },
     Contact(String),
     Picture(Vec<u8>),
+    Ink {
+        contact: u64,
+        ordinal: u32,
+        ink: layer_core::StrokeInk,
+    },
 }
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq)]
@@ -303,6 +311,11 @@ impl Recorder {
     pub fn event(&mut self, event: Event) {
         if self.live() && self.contact_start.is_some() {
             self.append(Record::Predictor(event));
+        }
+    }
+    pub fn ink(&mut self, ordinal: u32, ink: layer_core::StrokeInk) {
+        if self.live() && self.contact_start.is_some() {
+            self.append(Record::Ink { contact: self.contacts, ordinal, ink });
         }
     }
     pub fn observe(&mut self, event: PenEvent) {

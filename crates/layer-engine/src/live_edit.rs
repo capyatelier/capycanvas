@@ -170,8 +170,10 @@ pub struct LiveEditDabOutput(pub(crate) Result<(Vec<Dab>, Rect), LiveEditNotice>
 
 impl LiveEditDabJob {
     pub fn run(self) -> LiveEditDabOutput {
+        let original_ink = self.stroke.ink_changes.as_deref()
+            .map(|changes| (layer_core::StrokeInk::from_brush(&self.stroke.brush), changes));
         LiveEditDabOutput(generate_live_dabs(
-            &self.stroke.points, &self.stroke.taper_cuts, &self.live_holds, self.stroke.pen_up,
+            &self.stroke.points, &self.stroke.taper_cuts, &self.live_holds, original_ink, self.stroke.pen_up,
             self.stroke.barrel_twist, self.stroke.ordered_context, self.seed_stroke_id, &self.brush, self.space, self.max_dabs,
         ))
     }
@@ -189,7 +191,12 @@ impl LiveEditDabJob {
             space: self.space,
             max_dabs: self.max_dabs,
         };
-        bincode::serde::encode_to_vec(&request, bincode::config::standard()).map_err(|e| e.to_string())
+        let mut bytes = bincode::serde::encode_to_vec(&request, bincode::config::standard()).map_err(|e| e.to_string())?;
+        if let Some(changes) = self.stroke.ink_changes.as_deref() {
+            let suffix = LiveEditInkSuffix { down: layer_core::StrokeInk::from_brush(&self.stroke.brush), changes: changes.to_vec() };
+            bytes.extend(bincode::serde::encode_to_vec(&suffix, bincode::config::standard()).map_err(|e| e.to_string())?);
+        }
+        Ok(bytes)
     }
 
     pub fn decode_reply(reply: Result<Vec<u8>, String>) -> LiveEditDabOutput {
@@ -840,6 +847,7 @@ fn generate_live_dabs(
     points: &[layer_core::StrokePoint],
     taper_cuts: &[u32],
     live_holds: &[(u32, u32)],
+    original_ink: Option<(layer_core::StrokeInk, &[(u32, layer_core::StrokeInk)])>,
     pen_up: bool,
     barrel_twist: bool,
     ordered_context: Option<layer_core::OrderedStrokeContext>,
@@ -848,6 +856,27 @@ fn generate_live_dabs(
     space: layer_core::color::RgbSpace,
     max_dabs: usize,
 ) -> Result<(Vec<Dab>, Rect), LiveEditNotice> {
+    let mut scaled_brush = None;
+    let mut scaled_changes = Vec::new();
+    let (brush, ink_changes): (&BrushSnapshot, &[(u32, layer_core::StrokeInk)]) = match original_ink {
+        Some((down, changes)) if !changes.is_empty() => {
+            let orig_peak = changes.iter().fold(down.diameter, |p, &(_, i)| p.max(i.diameter));
+            let req_peak = brush.resolved_diameter();
+            let mut down_brush = brush.clone();
+            if req_peak == orig_peak || orig_peak <= 0.0 {
+                down_brush.diameter = down.diameter;
+                (scaled_brush.insert(down_brush), changes)
+            } else {
+                let scale = req_peak / orig_peak;
+                let (lo, hi) = brush.resolved_size_bounds();
+                let clamp = |d: f32| (d * scale).clamp(lo, hi).clamp(0.01, layer_core::MAX_BRUSH_DIAMETER);
+                down_brush.diameter = clamp(down.diameter);
+                scaled_changes.extend(changes.iter().map(|&(idx, i)| (idx, layer_core::StrokeInk { diameter: clamp(i.diameter) })));
+                (scaled_brush.insert(down_brush), &scaled_changes)
+            }
+        }
+        _ => (brush, &[]),
+    };
     let mut generator = DabGenerator::new(space);
     let ctx = ordered_context.unwrap_or_else(|| layer_core::OrderedStrokeContext::for_view(true, brush.stabilization.input_scale, 1.0));
     generator.reset_for_stroke_with_context(seed_stroke_id, brush, ctx);
@@ -859,7 +888,7 @@ fn generate_live_dabs(
         return Ok((dabs, Rect::EMPTY));
     }
     if crate::brush::tapers(brush) {
-        let mut replica = stage_tapered_stroke(points, taper_cuts, &[], live_holds, pen_up, brush, &mut generator, Some(max_dabs))
+        let mut replica = stage_tapered_stroke(points, taper_cuts, ink_changes, live_holds, pen_up, brush, &mut generator, Some(max_dabs))
             .ok_or(LiveEditNotice::TooManyDabs)?;
         let mut exceeded = false;
         replica.release(&generator, brush, Release::All, |slice| {
@@ -874,7 +903,7 @@ fn generate_live_dabs(
         }
     } else {
         let mut exceeded = false;
-        generator.append_points_checked(points, live_holds, brush, pen_up, &mut dabs, |g, out| {
+        generator.append_points_with_ink_checked(points, 0, ink_changes, live_holds, brush, pen_up, &mut dabs, |g, out| {
             g.drain_second(out);
             exceeded = g.budget_exceeded() || out.len() > max_dabs;
             !exceeded
@@ -904,6 +933,9 @@ struct LiveEditDabRequest {
     space: layer_core::color::RgbSpace,
     max_dabs: usize,
 }
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct LiveEditInkSuffix { down: layer_core::StrokeInk, changes: Vec<(u32, layer_core::StrokeInk)> }
 
 type PackedDab = ([f32; 32], f32);
 
@@ -943,13 +975,18 @@ fn unpack_dab((w, dilution): PackedDab) -> Dab {
 }
 
 pub fn live_edit_dabs_worker_job(input: Vec<u8>) -> Result<Vec<u8>, String> {
-    let (req, _): (LiveEditDabRequest, _) =
+    let (req, consumed): (LiveEditDabRequest, _) =
         bincode::serde::decode_from_slice(&input, bincode::config::standard())
             .map_err(|e| e.to_string())?;
+    let suffix: Option<LiveEditInkSuffix> = (consumed < input.len())
+        .then(|| bincode::serde::decode_from_slice(&input[consumed..], bincode::config::standard()).map(|(s, _)| s))
+        .transpose()
+        .map_err(|e| e.to_string())?;
     let mut brush: BrushSnapshot = serde_json::from_slice(&req.brush_json).map_err(|e| e.to_string())?;
     brush.prepare_motion_kernels(None);
+    let original_ink = suffix.as_ref().map(|s| (s.down, s.changes.as_slice()));
     let result = generate_live_dabs(
-        &req.points, &req.taper_cuts, &req.live_holds, req.pen_up, req.barrel_twist,
+        &req.points, &req.taper_cuts, &req.live_holds, original_ink, req.pen_up, req.barrel_twist,
         req.ordered_context, StrokeId(req.seed_stroke_id), &brush, req.space, req.max_dabs,
     )
     .map(|(dabs, bounds)| (dabs.into_iter().map(pack_dab).collect(), bounds));
@@ -1707,5 +1744,75 @@ mod tests {
         let second_flow = dabs.iter().find(|d| d.is_second_tip()).expect("second dab").flow;
         assert!((main_flow - 0.08).abs() < 1e-4, "main flow {main_flow}");
         assert!((second_flow - 0.06).abs() < 1e-4, "second flow {second_flow}");
+    }
+
+    #[test]
+    fn live_edit_wire_round_trip_matches_gpen_size_profile_identity_and_scaled() {
+        let mut down_brush = layer_core::default_brush(layer_core::DefaultBrushPreset::GPen);
+        down_brush.diameter = 8.0;
+        down_brush.stabilization.strength = 0.0;
+        let pts: Vec<_> = (0..12u32)
+            .map(|i| layer_core::StrokePoint {
+                position: layer_core::Point { x: 40.0 + i as f32 * 8.0, y: 80.0 },
+                pressure: 1.0,
+                tilt: [0.0; 2],
+                twist: 0.0,
+                elapsed_micros: i * 4_000,
+            })
+            .collect();
+        let changes: Arc<[(u32, layer_core::StrokeInk)]> = Arc::from([
+            (4, layer_core::StrokeInk { diameter: 8.0 }),
+            (5, layer_core::StrokeInk { diameter: 24.0 }),
+        ]);
+        let stroke = Arc::new(
+            Stroke::new_with_ink(
+                StrokeId(950),
+                SourceTarget::Paint(layer_core::authored::PaintHandle::from_index(1)),
+                StrokeTool::Brush,
+                down_brush.clone(),
+                pts,
+                Some(changes),
+            )
+            .unwrap(),
+        );
+
+        let mut expected = Vec::new();
+        crate::brush::DabGenerator::generate(&stroke, layer_core::color::RgbSpace::Srgb, &mut expected);
+
+        let peak_brush = BrushSnapshot { diameter: 24.0, ..down_brush.clone() };
+        let identity_job = LiveEditDabJob {
+            id: 92,
+            target_generation: 6,
+            is_settle: true,
+            stroke: stroke.clone(),
+            live_holds: Arc::from([]),
+            seed_stroke_id: StrokeId(950),
+            brush: peak_brush,
+            space: layer_core::color::RgbSpace::Srgb,
+            max_dabs: MAX_LIVE_EDIT_DABS,
+        };
+        assert_wire_matches_run("gpen_size_profile_identity", identity_job.clone());
+        let (identity_dabs, _) = identity_job.run().0.unwrap();
+        assert_eq!(identity_dabs.len(), expected.len());
+        for (i, (a, b)) in identity_dabs.iter().zip(&expected).enumerate() {
+            assert_eq!(bits(*a), bits(*b), "identity dab {i} must match bitwise");
+        }
+
+        let halved_brush = BrushSnapshot { diameter: 12.0, ..down_brush };
+        let scaled_job = LiveEditDabJob {
+            id: 93,
+            target_generation: 6,
+            is_settle: true,
+            stroke,
+            live_holds: Arc::from([]),
+            seed_stroke_id: StrokeId(950),
+            brush: halved_brush,
+            space: layer_core::color::RgbSpace::Srgb,
+            max_dabs: MAX_LIVE_EDIT_DABS,
+        };
+        assert_wire_matches_run("gpen_size_profile_scaled_24_to_12", scaled_job.clone());
+        let (scaled_dabs, _) = scaled_job.run().0.unwrap();
+        assert!((scaled_dabs.first().unwrap().radii[0] * 2.0 - 4.0).abs() < 1e-3);
+        assert!((scaled_dabs.last().unwrap().radii[0] * 2.0 - 12.0).abs() < 1e-3);
     }
 }
