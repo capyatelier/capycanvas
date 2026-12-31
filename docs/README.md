@@ -55,7 +55,7 @@ One page owns the design of each engine.
 | [Pigment and watercolor](reference/painterly-paint-state.md) | Paint load, wetness and what a wash saves. |
 | [Healing and cloning](internals/brushes.md#healing-brush-and-spot-healing-brush) | Matching a copied patch to its surroundings. |
 | [Liquify](internals/liquify.md) | One composed coordinate map over the original pixels. |
-| [Selections](ui/selection-tools.md) | Selection tools, edge snapping and saved masks. |
+| [Fills and selections](internals/selections.md) | Region labeling, gap closing, Refine Edge, edge snapping and stored coverage. |
 | [Object selection](../tools/selection-model/README.md) | The neural network behind Paint selection, its training and its checks. |
 
 ### Interface

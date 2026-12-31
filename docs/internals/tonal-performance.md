@@ -25,12 +25,8 @@ their immutable CPU copy when needed. At 61 MP, the RGB scalar cache, readback a
 query parameters retain about 303 MB, plus at most two recent 60 MB GPU masks.
 This excludes the document's existing display/source caches and CPU history.
 
-Spatial feathering uses separable Gaussian convolution in 256-row bands with
-halos, avoiding a 241 MB float intermediate that exceeded the portable storage
-binding limit. Gaussian weights are calculated once per request, and neighboring
-pixels share vectorized tap calculations. Sampling uses
-64 histogram shards to avoid contention when a large uniform region occupies
-one luminance bin. All these paths remain shared by native and Web hosts.
+[Fills and selections](selections.md#tonal-ranges) explains the bands, the sampled
+histogram and [feathering](selections.md#growing-shrinking-and-feathering).
 
 ## Reproduction
 

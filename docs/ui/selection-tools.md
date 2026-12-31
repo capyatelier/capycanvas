@@ -129,8 +129,9 @@ separate switch. Enclose and Fill keeps whole regions inside its loop; the activ
 selection clips the final coverage without creating new closed regions. Discovery
 does not change source pixels.
 
-`RegionRequest::enclosure` uses the existing GPU classification and connected
-component pipeline. Classification covers the source before the enclosure is
+[Fills and selections](../internals/selections.md) explains how regions are
+labeled, how gaps are closed and how fills meet antialiased lines.
+`RegionRequest::enclosure` uses the same pipeline. Classification covers the source before the enclosure is
 applied; an extra pass marks exterior components. The shared asynchronous region
 queue owns source snapshots, cancellation, stale-result rejection and publication.
 Region polling drains completed raster decodes before retrying classification,
@@ -139,21 +140,13 @@ No canvas pixels are read back to classify regions. A scene source, such as the
 paths of Fill outside the paths, is captured up to 4 pages per chunk into
 separate tiles that one dispatch classifies, and a single page of vector paths draws
 straight into its tile, so classification records about one pass per page
-(`filling_outside_paths_classifies_captured_pages_in_batches`). Component labeling ([`flood.rs`](../../crates/layer-render-wgpu/src/flood.rs))
-uses windows of 512 × 512 pixels.
-Labels and exterior flags join across window borders before coverage is packed.
+(`filling_outside_paths_classifies_captured_pages_in_batches`).
 
 Reference classification, paper-grain healing, line bits, distances and bounded
 end/seal lists are cached. Reuse validates source revisions and sampled colours,
 Tolerance and paper. Choosing a region tool or changing its references prepares
 this work page by page in the background; a tap completes needed work when that
-preparation is unfinished. A tap's work is submitted in chunks of about 20 ms of
-GPU time on the slowest supported tablet: classification takes 4 pages, line
-building and floods take steps priced at their measured cost per invocation on
-that tablet, and each seal search runs in rounds of at most 4,096 steps per line
-end that resume where they stopped. A submission carries one chunk, or more while
-this GPU finishes submissions within 8 ms; at most two submissions are in flight,
-and the next is submitted when one completes. Stop at colours on this layer, seed snapping, seals,
+preparation is unfinished. Stop at colours on this layer, seed snapping, seals,
 labeling and Edges run for the current request. Decoded tiles are released between
 reference batches. Full-canvas packed planes and coverage, window scratch and
 bounded seal storage must fit the device's buffer and texture limits; a request
@@ -317,9 +310,8 @@ a Gaussian of 0.1–100 pixels; Border subtracts the shrunk selection from the
 grown one; Smooth grows r, shrinks 2r and grows r again (at most 64 pixels), with
 its shrink treating pixels beyond the canvas as selected. Soft coverage is
 preserved and, for Grow, Shrink and Border, values beyond the canvas are zero.
-Packed horizontal range extrema reduce circular refinement to O(radius) per
-pixel, including soft masks; a job keeps only the rows its next chunk reads. Pipelines compile only when their operation needs
-them. The draft captures its target and revision; another edit closes it with a
+[Growing, shrinking and feathering](../internals/selections.md#growing-shrinking-and-feathering)
+explains the algorithms. Pipelines compile only when their operation needs them. The draft captures its target and revision; another edit closes it with a
 notice, and locked destinations are refused. Transform Selection Outline moves
 only the selection's placement (see the [canvas action bar](canvas-action-bar.md#transform-outline)).
 
