@@ -85,7 +85,9 @@ replaced.
   per-frame work arbiter and composition pivoted on the edit target.
 - [Vector editing roadmap](vector-roadmap.md) lists what remains of vector
   drawing for painters and the production SVG editing milestone.
-- [Text format](text-format-spec.md) defines how drawings save text.
+- [Text format](text-format-spec.md) defines how drawings save text. Read the
+  [text guide](../internals/text.md) first: it introduces the data model and has the
+  reviewed designs for extending it.
 - [PSD and Clip Studio parity roadmap](psd-clip-parity.md) lists what still
   looks or edits differently after importing Photoshop and Clip Studio files,
   and after exporting to PSD.

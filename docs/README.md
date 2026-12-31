@@ -26,6 +26,7 @@ implementation details when they become relevant.
 | [Rendering and composition](internals/rendering.md) | GPU storage, incremental updates, masks, filters and readback. |
 | [Brushes](internals/brushes.md) | Brush definitions, input dynamics, dab placement and different GPU execution paths. |
 | [Input and stroke feedback](internals/input.md) | Pen history, coordinate transforms, prediction and estimated-sample corrections. |
+| [Text](internals/text.md) | The text data model step by step, its invariants, and reviewed designs for extending it. |
 | [Platform integration](platforms/README.md) | Platform shells, graphics backends and what a shell owns. |
 
 ## Build and contribute
@@ -43,7 +44,7 @@ These documents assume familiarity with the concept guides above.
 
 | Area | References |
 | --- | --- |
-| Document files | [Project format](reference/project-format.md), [authored model contract](reference/authored-model.md), [package contract](reference/capy-package.md), [binary payload boundaries](internals/binary-payloads.md). |
+| Document files | [Project format](reference/project-format.md), [authored model contract](reference/authored-model.md), [package contract](reference/capy-package.md), [text format](development/text-format-spec.md), [binary payload boundaries](internals/binary-payloads.md). |
 | Brushes | [Dab layout and raster rules](brush-renderer.md), [GPU brush stages](reference/gpu-brush-engine.md), [painterly paint state](reference/painterly-paint-state.md), [brush recipes](reference/brush-recipe.md), [Liquify sessions and deformation](internals/liquify.md). |
 | Input | [Stroke feedback and platform mapping](reference/instant-stroke-feedback.md). |
 | UI | [Shared UI contract](ui/shared-ui.md), [panel customization](ui/panel-customization.md), [numeric controls](ui/numeric-controls.md), [theme colors](ui/theme-colors.md). |

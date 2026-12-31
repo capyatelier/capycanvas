@@ -10,6 +10,8 @@ path you want to understand:
 - [Brushes](brushes.md) follows stroke samples into resolved marks.
 - [Rendering and composition](rendering.md) explains how those marks become the
   visible layered image.
+- [Text](text.md) introduces the text data model with an example, the rules every
+  change keeps and how to extend it.
 
 Subsystem guides:
 

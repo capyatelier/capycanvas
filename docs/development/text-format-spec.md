@@ -1,6 +1,6 @@
 # Text in a Capy drawing
 
-[Developer guide](README.md)
+[Developer guide](README.md) · [Text](../internals/text.md) introduces the data model with an example
 
 One **Text** item places one frame of one story in a vector object. A layer may contain other items too.
 The **story** (S) and **frame** (F) are the editable source. The **result** (R) freezes their complete
@@ -1698,11 +1698,8 @@ transfer. XCF painted text keeps the modified pixels until explicit recompositio
 frame backgrounds can be sibling paths. Preserve U+2028. When a mapping is unqualified retain
 authoritative outlines or pixels and report the limitation.
 
-Inline pictures, configurable tab stops, lists, drop caps and columns extend S or F with
-settled playback. Per-letter bends, word and line treatments and disjoint shared pivots
-require new span vocabulary. Picture and pattern paints need new paint kinds. Named styles use a style list resource, range bindings
-and explicit local overrides checked against the resolved C/P values. Pages and their grouping
-live outside the vector object.
+Functions the format doesn't hold yet have [reviewed designs](../internals/text.md#reviewed-designs),
+with the place each one is stored and what older readers show.
 
 ## 15. Worked bytes
 

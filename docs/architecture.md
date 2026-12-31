@@ -266,7 +266,7 @@ Shared code lives in `crates/`, the apps for each platform in `apps/`.
 | [`layer-ui`](../crates/layer-ui/README.md) | Shared tools, commands, editor state and layout. |
 | [`layer-workspace`](../crates/layer-workspace) | Saved workspace layouts. |
 | [`layer-color`](../crates/layer-color) | Color profiles and photo codecs. |
-| [`layer-text`](../crates/layer-text) | Text shaping, font selection and layout. |
+| [`layer-text`](../crates/layer-text) | [Text](internals/text.md) shaping, font selection and layout. |
 | [`layer-render`](../crates/layer-render/README.md) | Engine-to-renderer contract. |
 | [`layer-render-wgpu`](../crates/layer-render-wgpu/README.md) | GPU painting, effects and composition. |
 | [`layer-host`](../crates/layer-host/README.md) | Storage, photo decoding and other platform services. |
