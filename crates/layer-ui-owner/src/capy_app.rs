@@ -50,8 +50,8 @@ pub fn filter_preview_pool() -> TexturePoolSpec {
     TexturePoolSpec::LruPool { pool_id: TextureNamespace::FilterPreview.id(), base_texture_id: TextureNamespace::FilterPreview.texture_base(), capacity: 64 }
 }
 
-pub fn font_picture_key(pick: &layer_ui::fonts::FontPick, sample: u64, [width, height]: [u32; 2]) -> TextureKey {
-    TextureKey { namespace: TextureNamespace::FontPicture.id(), id: ctk::hash_key(pick), sub_id: 0, revision: sample << 32 | u64::from(width) << 16 | u64::from(height) }
+pub fn font_picture_key(preview: &layer_ui::fonts::FontPreview, sample: u64, [width, height]: [u32; 2]) -> TextureKey {
+    TextureKey { namespace: TextureNamespace::FontPicture.id(), id: ctk::hash_key(preview), sub_id: 0, revision: sample << 32 | u64::from(width) << 16 | u64::from(height) }
 }
 
 pub fn font_picture_pool() -> TexturePoolSpec {

@@ -580,8 +580,8 @@ impl PanelSharedData {
         let Some(image) = self.brush_swatches.peek(&id) else { return true };
         id >= layer_ui::OWN_BRUSH_FIRST && self.brush_request_generations.get(&id) != Some(&generation(image.untinted))
     }
-    pub fn font_picture(&self, pick: &layer_ui::fonts::FontPick, sample: u64) -> Option<crate::FontPictureTexture> {
-        self.font_pictures.get(&ctk::hash_key(pick)).copied().filter(|picture| picture.sample == 0 || picture.sample == sample)
+    pub fn font_picture(&self, preview: &layer_ui::fonts::FontPreview, sample: u64) -> Option<crate::FontPictureTexture> {
+        self.font_pictures.get(&ctk::hash_key(preview)).copied().filter(|picture| picture.sample == 0 || picture.sample == sample)
     }
     pub fn filter_preview_texture(&self, id: &str) -> Option<u64> {
         self.filter_preview_textures.get(&ctk::hash_key(id)).copied()

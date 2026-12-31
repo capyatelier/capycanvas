@@ -16,7 +16,7 @@ use ctk::{
 use ctk_scene::{CursorIcon, Radii, Rect};
 use layer_ui::{
     BubbleGrab, BrushLibraryAction, BrushSettingsAction, BrushSettingsView, BrushSwipeAction,
-    BrushSwipePolicy, BrushSwipeTone, ContextMenu, DrawerPicker, DrawerPickerSource,
+    BrushSwipePolicy, BrushSwipeTone, ContextMenu, DrawerPicker, DrawerPickerSetKey, DrawerPickerSource,
     DrawerPickerView, LayerDropPosition, LibraryBrushRow, LibrarySetRow, LibrarySideRow, LibrarySource,
     Localizer, MessageId, RowSteps, SetKey, ToolSlotId, ToolVariant, UiAction, UiSnapshot,
 };
@@ -599,14 +599,19 @@ impl BrushLibraryHost {
             .is_some_and(|note| !font_note_fits(out, theme, row_w, &row.item.label, note, row.favorite == Some(true))));
         state.demand.borrow_mut().requested_font_pictures = crate::FontPictureDemand { sample: tp.sample, width: font_picture_width(row_w) as u32, rows: Vec::new() };
         let selected = tp.rows.iter().position(|row| row.item.selected);
+        let group = match &tp.source {
+            DrawerPickerSource::Set { key: DrawerPickerSetKey::FontGroup { group } } => Some(*group),
+            _ => None,
+        };
         self.paint_virtual_list(
             frame_ctx, out, mount, vp, theme, tp.set_title.as_ref(), &loc.text(MessageId::FONTS_NO_MATCHES), tp.rows.len(), selected, bottom_extra, font_row_height(theme, note_below),
             |out, mount, list_node, idx, r, oy| {
                 let row = &tp.rows[idx];
                 let layer_ui::DrawerPickerRowKey::Font { pick } = &row.key else { return };
-                let picture = state.panels.shared.font_picture(pick, tp.sample);
+                let preview = pick.clone().seen_in(group);
+                let picture = state.panels.shared.font_picture(&preview, tp.sample);
                 if r.max_y() > vp.y + oy && r.y < vp.max_y() + oy {
-                    state.demand.borrow_mut().requested_font_pictures.rows.push((pick.clone(), picture.map(|picture| {
+                    state.demand.borrow_mut().requested_font_pictures.rows.push((preview, picture.map(|picture| {
                         if picture.sample == 0 { crate::FontPictureShown::ReadyMade } else { crate::FontPictureShown::Own }
                     })));
                 }

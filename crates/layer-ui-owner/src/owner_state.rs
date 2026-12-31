@@ -255,7 +255,7 @@ pub enum OwnerMsg {
     SetNavigator(Option<layer_ui_kit::components::charts::NavigatorOverviewSpec>),
     TextLaidOut(Box<layer_ui::TextLayoutReply>),
     SetFontPictureDemand(layer_ui_app::FontPictureDemand),
-    FontPicturesReady { sample: u64, pictures: Vec<(layer_ui::fonts::FontPick, layer_ui::font_pictures::FontPicture)>, waits: Option<u64> },
+    FontPicturesReady { sample: u64, pictures: Vec<(layer_ui::fonts::FontPreview, layer_ui::font_pictures::FontPicture)>, waits: Option<u64> },
     FontFileArrived,
     LatePictureRead(JobLane),
     LateFontRead(JobLane, layer_ui::font_files::InterfaceFont, Option<Arc<[u8]>>),

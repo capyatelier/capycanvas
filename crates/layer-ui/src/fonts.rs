@@ -9,7 +9,11 @@ const RECENT_FONTS: usize = 8;
 const CLOSE_ENOUGH: u8 = 3;
 const LONGEST_SAMPLE: usize = 48;
 const SHORT_SAMPLE: usize = 8;
-const SCRIPT_SAMPLES: [&str; 5] = ["夜空のムコウ", "밤하늘 별빛", "春风十里", "ليلة هادئة", "ราตรีสวัสดิ์"];
+const EAST_ASIAN_SAMPLES: [&str; 6] = ["밤하늘 별빛", "春风十里", "夜空のムコウ", "ドカッ！", "ひみつ", "明月星光"];
+const OTHER_SAMPLES: [&str; 16] = [
+    "ليلة هادئة", "ราตรีสวัสดิ์", "לילה טוב", "शुभ रात्रि", "শুভ রাত্রি", "ਸ਼ੁਭ ਰਾਤ", "શુભ રાત્રિ", "இனிய இரவு", "శుభ రాత్రి", "ಶುಭ ರಾತ್ರಿ", "ശുഭ രാത്രി", "ຝັນດີ",
+    "រាត្រីសួស្តី", "ღამე მშვიდობისა", "Բարի գիշեր", "ደህና ደር",
+];
 const SAMPLE_SIZE: f64 = 27. * crate::font_pictures::FONT_PICTURE_SCALE as f64;
 const MENU_FONT: &str = "noto-sans-cjk";
 const LATIN_OF_MENU_FONT: &str = "open-sans";
@@ -42,6 +46,19 @@ impl FontGroup {
     }
     pub fn library_fonts(self) -> &'static [String] {
         library().groups.iter().find(|(name, _)| name == self.library_name()).map_or(&[], |(_, fonts)| fonts)
+    }
+    fn lists(self, font: &str) -> bool { self.library_fonts().iter().any(|id| id == font) }
+    fn first_listing(font: &str) -> Option<Self> { Self::STYLES.into_iter().chain(Self::SCRIPTS).find(|group| group.lists(font)) }
+    fn samples(self, font: &str) -> &'static [&'static str] {
+        match self {
+            Self::Japanese => &[EAST_ASIAN_SAMPLES[2], EAST_ASIAN_SAMPLES[3], EAST_ASIAN_SAMPLES[4]],
+            Self::Korean => &[EAST_ASIAN_SAMPLES[0]],
+            Self::Chinese => &[EAST_ASIAN_SAMPLES[1], EAST_ASIAN_SAMPLES[5]],
+            Self::Arabic if font == "noto-nastaliq-urdu" => &["خاموش رات"],
+            Self::Arabic => &[OTHER_SAMPLES[0]],
+            Self::Thai => &[OTHER_SAMPLES[1]],
+            _ => &["Moon Rag 27", "27:48"],
+        }
     }
     pub fn label(self) -> MessageId {
         match self {
@@ -110,7 +127,14 @@ pub struct FontPick {
 }
 impl FontPick {
     pub fn plain(font: impl Into<Arc<str>>) -> Self { Self { font: font.into(), like: None } }
+    pub fn seen_in(self, group: Option<FontGroup>) -> FontPreview {
+        let script = group.filter(|group| FontGroup::SCRIPTS.contains(group) && group.lists(&self.font) && FontGroup::first_listing(&self.font) != Some(*group));
+        FontPreview { pick: self, script }
+    }
 }
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct FontPreview { pub pick: FontPick, pub script: Option<FontGroup> }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -196,6 +220,8 @@ fn around(line: &str, caret: usize) -> &str {
     if before == 0 { return line; }
     line[at..].find(char::is_whitespace).filter(|gap| at + gap < caret).map_or(&line[at..], |gap| line[at + gap..].trim_start())
 }
+
+fn script_of(text: &str) -> Option<FontGroup> { FontGroup::of_script(text, None, UiLanguage::English) }
 
 fn draws_itself(letter: char) -> bool {
     matches!(u32::from(letter), 0x200D | 0x2600..=0x27BF | 0xE000..=0xF8FF | 0xFE00..=0xFE0F | 0x1F000..=0x1FAFF | 0xE0000..=0x10FFFF)
@@ -314,7 +340,7 @@ impl FontShelf {
         }
     }
     pub fn rows(&self, group: FontGroup, memory: &FontMemory, language: UiLanguage) -> Vec<FontRow> {
-        let row = |pick| self.row(pick, None, memory, language);
+        let row = |pick: FontPick| self.row(pick.seen_in(Some(group)), None, memory, language);
         match group {
             FontGroup::Recent => memory.listed().into_iter().filter(|pick| self.known(&pick.font)).map(row).collect(),
             FontGroup::Own => {
@@ -329,19 +355,47 @@ impl FontShelf {
             }
         }
     }
-    fn row(&self, pick: FontPick, like: Option<Arc<str>>, memory: &FontMemory, language: UiLanguage) -> FontRow {
+    fn row(&self, preview: FontPreview, like: Option<Arc<str>>, memory: &FontMemory, language: UiLanguage) -> FontRow {
+        let sampled = self.sampled(&preview);
+        let pick = preview.pick;
         let like = like.or_else(|| library().find(pick.like.as_ref()?, Stated::default())?.stand_in.map(|row| row.original.as_str().into()));
         let fit = match self.fit(&pick.font) {
             FontFit::Some => Some(FontNote::Missing),
-            FontFit::Nothing => Some(FontNote::Sample),
-            FontFit::All => None,
+            FontFit::All | FontFit::Nothing => sampled.then_some(FontNote::Sample),
         };
         FontRow {
             name: self.name(&pick.font, language), favorite: memory.is_favorite(&pick.font),
             note: like.map(FontNote::Like).or(fit.filter(|_| self.words.typed)), pick,
         }
     }
-    pub fn sampled(&self, font: &str) -> bool { self.fit(font) == FontFit::Nothing }
+    pub fn sampled(&self, preview: &FontPreview) -> bool {
+        self.fit(&preview.pick.font) == FontFit::Nothing || self.native_words(preview).is_some_and(|native| {
+            let theirs = script_of(&self.words.text);
+            theirs.is_none() || !self.words.typed && theirs != script_of(&native)
+        })
+    }
+    fn native_words(&self, preview: &FontPreview) -> Option<Arc<str>> {
+        let font = &*preview.pick.font;
+        if library().font(font).is_some() {
+            let group = preview.script.or_else(|| FontGroup::first_listing(font));
+            return group.filter(|group| FontGroup::SCRIPTS.contains(group)).map(|group| self.words_from(group, font));
+        }
+        let is_read = self.device_family(font).is_none_or(|family| family.letters.is_some());
+        self.names(font).filter(|name| script_of(name).is_some()).find(|name| self.writes(font, name))
+            .or_else(|| self.script_sample(font).filter(|_| is_read)).map(Arc::from)
+    }
+    fn script_sample(&self, font: &str) -> Option<&'static str> {
+        let written = |samples: &[&'static str]| samples.iter().copied().find(|sample| self.writes(font, sample));
+        written(&EAST_ASIAN_SAMPLES).filter(|_| !self.writes(font, OTHER_SAMPLES[0]))
+            .or_else(|| written(&OTHER_SAMPLES).filter(|_| !self.covers(font, 'Ж')))
+    }
+    fn words_from(&self, group: FontGroup, font: &str) -> Arc<str> {
+        group.samples(font).iter().find(|sample| self.writes(font, sample)).map_or_else(|| self.name(font, UiLanguage::English), |sample| (*sample).into())
+    }
+    fn writes(&self, font: &str, words: &str) -> bool { words.chars().all(|letter| letter == ' ' || self.covers(font, letter)) }
+    fn names(&self, font: &str) -> impl Iterator<Item = &str> {
+        self.device_family(font).into_iter().flat_map(DeviceFamily::names).chain(self.added_font(font).map(|added| &*added.name))
+    }
 
     pub fn search(&self, query: &str, memory: &FontMemory, l: &Localizer) -> Vec<FontRow> {
         let needle = squeezed(query);
@@ -395,13 +449,13 @@ impl FontShelf {
             }
         }
         found.sort_by_key(|(rank, _, _)| *rank);
-        found.into_iter().map(|(_, pick, like)| self.row(pick, like, memory, l.language())).collect()
+        found.into_iter().map(|(_, pick, like)| self.row(pick.seen_in(None), like, memory, l.language())).collect()
     }
 
     pub fn place(&self, current: Option<&str>, memory: &FontMemory, language: UiLanguage) -> FontGroup {
         let current = current.filter(|id| self.known(id)).unwrap_or_else(|| first_font(language));
         let lacking: String = self.words.letters().into_iter().filter(|letter| !self.covers(current, *letter)).collect();
-        let holds = |group: FontGroup| group.library_fonts().iter().any(|id| id == current);
+        let holds = |group: FontGroup| group.lists(current);
         FontGroup::of_script(&lacking, self.words.language.as_deref(), language).filter(|_| self.words.typed)
             .or_else(|| memory.groups.get(current).copied().filter(|group| holds(*group)))
             .or_else(|| self.added_font(current).map(|_| FontGroup::Own))
@@ -420,20 +474,24 @@ impl FontShelf {
             .or_else(|| self.device_family_of(font).map(|family| family.id.clone()))
     }
     fn own_name(&self, id: &str) -> Option<Arc<str>> {
-        let Some(family) = self.device_family(id) else { return self.added_font(id).map(|added| added.name.clone()) };
-        let writes = |words: &&str| words.chars().all(|letter| letter == ' ' || self.covers(id, letter));
-        family.names().chain(SCRIPT_SAMPLES).find(writes).map(Arc::from).or_else(|| {
-            let first = |shown: fn(&char) -> bool| family.letters.iter().flat_map(Letters::iter).filter(shown).take(SHORT_SAMPLE).collect::<String>();
+        self.names(id).chain(EAST_ASIAN_SAMPLES).chain(OTHER_SAMPLES).find(|words| self.writes(id, words)).map(Arc::from).or_else(|| {
+            let letters = self.device_family(id).and_then(|family| family.letters.as_ref()).or_else(|| self.added_font(id).map(|added| &added.letters));
+            let first = |shown: fn(&char) -> bool| letters.iter().flat_map(|letters| letters.iter()).filter(shown).take(SHORT_SAMPLE).collect::<String>();
             let samples = [first(|letter| letter.is_alphabetic() && !is_combining_mark(*letter)), first(|letter| !letter.is_whitespace() && !letter.is_control())];
             samples.into_iter().find(|sample| !sample.is_empty()).map(Arc::from)
         })
     }
-    pub fn sample(&self, pick: &FontPick) -> Option<Arc<Story>> {
-        let text = if !self.sampled(&pick.font) { self.words.text.clone() } else { self.own_name(&pick.font)? };
+    pub fn sample(&self, preview: &FontPreview) -> Option<Arc<Story>> {
+        let FontPreview { pick, script } = preview;
+        if !self.sampled(preview) { return self.story(pick, &self.words.text, self.words.language.clone()); }
+        if script.is_none() && library().font(&pick.font).is_some() { return None; }
+        self.story(pick, &self.native_words(preview).or_else(|| self.own_name(&pick.font))?, None)
+    }
+    pub(crate) fn story(&self, pick: &FontPick, text: &str, language: Option<Arc<str>>) -> Option<Arc<Story>> {
         let (mut chars, mut fonts) = self.words.look.clone().map_or_else(|| (CharStyle::new(0), Vec::new()), |(look, font)| (look, vec![font]));
         self.dress(pick, &mut chars, &mut fonts);
         let font = fonts.get(chars.face as usize)?.clone();
-        let chars = CharStyle { face: 0, size: Some(SAMPLE_SIZE), language: self.words.language.clone(), case: self.words.case, ..chars };
+        let chars = CharStyle { face: 0, size: Some(SAMPLE_SIZE), language, case: self.words.case, ..chars };
         Story::plain(&text.nfc().collect::<String>(), font, chars, ParagraphStyle::default(), WritingMode::HorizontalTb).ok().map(Arc::new)
     }
 
@@ -574,20 +632,7 @@ fn first_font(language: UiLanguage) -> &'static str {
     }
 }
 
-pub fn ready_made_words(font: &str) -> Arc<str> {
-    let samples: &[&str] = match FontGroup::STYLES.into_iter().chain(FontGroup::SCRIPTS).find(|group| group.library_fonts().iter().any(|id| id == font)) {
-        Some(FontGroup::Japanese) => &[SCRIPT_SAMPLES[0], "ドカッ！", "ひみつ"],
-        Some(FontGroup::Korean) => &[SCRIPT_SAMPLES[1]],
-        Some(FontGroup::Chinese) => &[SCRIPT_SAMPLES[2], "明月星光"],
-        Some(FontGroup::Arabic) if font == "noto-nastaliq-urdu" => &["خاموش رات"],
-        Some(FontGroup::Arabic) => &[SCRIPT_SAMPLES[3]],
-        Some(FontGroup::Thai) => &[SCRIPT_SAMPLES[4]],
-        _ => &["Moon Rag 27", "27:48"],
-    };
-    let shelf = FontShelf::default();
-    samples.iter().find(|sample| sample.chars().all(|letter| letter == ' ' || shelf.covers(font, letter)))
-        .map_or_else(|| shelf.name(font, UiLanguage::English), |sample| (*sample).into())
-}
+pub fn ready_made_words(font: &str) -> Arc<str> { FontShelf::default().words_from(FontGroup::first_listing(font).unwrap_or(FontGroup::Comic), font) }
 
 #[cfg(test)]
 #[path = "fonts_tests.rs"]

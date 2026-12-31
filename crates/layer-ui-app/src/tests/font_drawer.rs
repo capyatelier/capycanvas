@@ -208,7 +208,7 @@ fn pictures_are_asked_for_the_rows_in_view_and_drawn_no_larger_than_they_are() {
     let view = drawer.view();
     assert_eq!(demand.sample, view.sample);
     let in_view = (0..view.rows.len()).filter(|&at| drawer.bounds(drawer.row(at)).is_some()).count();
-    assert!((3..view.rows.len()).contains(&in_view) && demand.rows.len() == in_view, "{:?} asked, {in_view} in view, {} rows", demand.rows.iter().map(|(pick, _)| &pick.font).collect::<Vec<_>>(), view.rows.len());
+    assert!((3..view.rows.len()).contains(&in_view) && demand.rows.len() == in_view, "{:?} asked, {in_view} in view, {} rows", demand.rows.iter().map(|(preview, _)| &*preview.pick.font).collect::<Vec<_>>(), view.rows.len());
     assert!(demand.rows.iter().all(|(_, shown)| shown.is_none()));
     let (pick, _) = demand.rows[0].clone();
     let picture = |drawer: &mut Drawer| drawer.show().scene.display_list.commands.iter().find_map(|command| match command {
@@ -222,6 +222,15 @@ fn pictures_are_asked_for_the_rows_in_view_and_drawn_no_larger_than_they_are() {
         assert!((rect.width / rect.height - size[0] / size[1]).abs() < 0.1, "{rect:?}");
         assert!(drawer.show().panels.requested_font_pictures.rows.contains(&(pick.clone(), Some(shown))));
     }
+}
+
+#[test]
+fn a_font_in_several_groups_is_shown_in_the_script_of_the_open_one() {
+    let _fonts = lock_font_epoch();
+    let mut drawer = Drawer::open(DESKTOP, UiLanguage::Korean, "Boom!");
+    let asked = drawer.show().panels.requested_font_pictures.rows.clone();
+    let script = |font: &str| asked.iter().find(|(preview, _)| *preview.pick.font == *font).unwrap().0.script;
+    assert_eq!((script("nanum-gothic"), script("noto-sans-cjk")), (None, Some(FontGroup::Korean)));
 }
 
 #[test]

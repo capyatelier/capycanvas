@@ -1,4 +1,4 @@
-use crate::{font_files::{LibraryFonts, RowFonts}, fonts::{FontPick, FontShelf, FontWords, ready_made_words}};
+use crate::{font_files::{LibraryFonts, RowFonts}, fonts::{FontPick, FontShelf, ready_made_words}};
 use layer_core::authored::{Affine64, text::{CoverageRef, Frame, OutlineSegment, ResultDraw, Story, TextResult, WritingMode}, vector::FillRule};
 use layer_text::{ComposeInput, Composer, Outcome, Proposal, ProposalMedia, Work};
 use std::sync::Arc;
@@ -136,9 +136,7 @@ fn shortened(story: &Story, whole: &TextResult, room: f64) -> Option<Story> {
 }
 
 pub fn ready_made_story(font: &str) -> Option<Arc<Story>> {
-    let mut shelf = FontShelf::default();
-    shelf.open(FontWords { text: ready_made_words(font), typed: true, ..FontWords::default() });
-    shelf.sample(&FontPick::plain(font))
+    FontShelf::default().story(&FontPick::plain(font), &ready_made_words(font), None)
 }
 
 #[cfg(test)]

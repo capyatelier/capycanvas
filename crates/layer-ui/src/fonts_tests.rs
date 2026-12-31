@@ -97,6 +97,32 @@ fn fonts_that_have_all_the_letters_come_first_and_the_others_say_why() {
 }
 
 #[test]
+fn a_font_made_for_another_script_shows_its_own_letters_until_those_are_typed() {
+    let memory = FontMemory::default();
+    let phrase = |language| {
+        let mut shelf = FontShelf::default();
+        shelf.open(FontWords::of("", 0..0, None, &Localizer::shared(language)));
+        shelf
+    };
+    let shown = |shelf: &FontShelf, id: &str, group| {
+        let preview = FontPick::plain(id).seen_in(Some(group));
+        shelf.sample(&preview).map_or_else(|| { assert_eq!(preview.script, None, "{id}"); ready_made_words(id) }, |story| story.text.clone())
+    };
+    for (shelf, note) in [(phrase(UiLanguage::English), None), (shelf("Run!"), Some(FontNote::Sample))] {
+        for group in FontGroup::SCRIPTS {
+            for id in group.library_fonts() { assert_eq!(script_of(&shown(&shelf, id, group)), Some(group), "{id} in {group:?}"); }
+            assert!(shelf.rows(group, &memory, UiLanguage::English).iter().all(|row| row.note == note), "{group:?}");
+        }
+        for (id, group) in [("oi", FontGroup::Retro), ("noto-sans-cjk", FontGroup::Plain)] { assert_eq!(shown(&shelf, id, group), shelf.words.text, "{id}"); }
+    }
+    assert_eq!(&*shown(&shelf("Run! 도망쳐"), "nanum-gothic", FontGroup::Korean), "Run! 도망쳐");
+    assert_eq!(&*shown(&shelf("山"), "dotgothic16", FontGroup::Japanese), "山");
+    let japanese = phrase(UiLanguage::Japanese);
+    assert_eq!(&*shown(&japanese, "dotgothic16", FontGroup::Japanese), "逃げろ！");
+    for id in FontGroup::Korean.library_fonts() { assert_eq!(script_of(&shown(&japanese, id, FontGroup::Korean)), Some(FontGroup::Korean), "{id}"); }
+}
+
+#[test]
 fn it_opens_at_the_font_in_use_or_at_the_script_that_font_cannot_write() {
     use FontGroup as G;
     let mut memory = FontMemory::default();
@@ -246,8 +272,8 @@ fn a_like_row_brings_its_width_capitals_region_and_features_and_takes_only_those
     assert_eq!(like("Arial"), None);
     let regions: Vec<_> = library().stand_ins().iter().filter_map(|row| row.region.as_deref()).filter(|region| region_language(region).is_none()).collect();
     assert!(regions.is_empty(), "{regions:?}");
-    let picture = shelf.sample(&FontPick { font: "arimo".into(), like: Some("Arial Narrow".into()) }).unwrap();
-    let plain = shelf.sample(&FontPick::plain("arimo")).unwrap();
+    let picture = shelf.sample(&FontPick { font: "arimo".into(), like: Some("Arial Narrow".into()) }.seen_in(None)).unwrap();
+    let plain = shelf.sample(&FontPick::plain("arimo").seen_in(None)).unwrap();
     let fonts = library_fonts();
     let width = |story| { let laid_out = lay_out(&mut Composer::new(), story, &fonts).0; laid_out.clusters.iter().map(|cluster| cluster.advance[0]).sum::<f64>() };
     assert!((width(&picture) / width(&plain) - 0.82).abs() < 0.01);
@@ -258,9 +284,9 @@ fn letters_wait_for_their_own_font_and_a_tapped_font_comes_before_the_rows_in_vi
     let shelf = shelf("Boom");
     let fonts = library_fonts();
     for row in ["oswald", "tinos"] {
-        assert_eq!(draw_font_picture(&shelf.sample(&FontPick::plain(row)).unwrap(), 200., &fonts), FontPictureReply::WaitsForFonts);
+        assert_eq!(draw_font_picture(&shelf.sample(&FontPick::plain(row).seen_in(None)).unwrap(), 200., &fonts), FontPictureReply::WaitsForFonts);
     }
-    let asked = shelf.sample(&FontPick::plain("bangers")).unwrap();
+    let asked = shelf.sample(&FontPick::plain("bangers").seen_in(None)).unwrap();
     let mut composer = Composer::new();
     assert!(matches!(composer.compose(&ComposeInput::new(asked.clone(), Arc::new(layer_core::authored::text::Frame::point())), &*fonts, &mut Work::default()), Outcome::NeedAssets(_)));
     let first = fonts.next_file().unwrap();
@@ -275,7 +301,7 @@ fn letters_wait_for_their_own_font_and_a_tapped_font_comes_before_the_rows_in_vi
 
 #[test]
 fn letters_a_font_lacks_come_from_the_library_without_loading_every_font() {
-    let story = shelf("Aعก☃").sample(&FontPick::plain("comic-neue")).unwrap();
+    let story = shelf("Aعก☃").sample(&FontPick::plain("comic-neue").seen_in(None)).unwrap();
     let (result, fetched) = lay_out(&mut Composer::new(), &story, &library_fonts());
     let used: Vec<_> = result.faces.iter().filter_map(|face| face.descriptor.catalog.as_deref()).collect();
     assert!(used.contains(&"comic-neue") && used.contains(&"noto-kufi-arabic") && used.contains(&"sarabun"), "{used:?}");
@@ -307,10 +333,10 @@ fn a_letter_in_a_name_comes_from_a_plain_upright_font_that_has_it() {
 #[test]
 fn spaces_and_letters_built_from_parts_are_drawn_as_the_font_means_them() {
     let fonts = library_fonts();
-    let (menu, _) = lay_out(&mut Composer::new(), &shelf("Moon Rag").sample(&FontPick::plain("noto-sans-cjk")).unwrap(), &fonts);
+    let (menu, _) = lay_out(&mut Composer::new(), &shelf("Moon Rag").sample(&FontPick::plain("noto-sans-cjk").seen_in(None)).unwrap(), &fonts);
     let space = &menu.clusters[4];
     assert!((0.2..0.4).contains(&(space.advance[0] / SAMPLE_SIZE)), "{space:?}");
-    let (urdu, fetched) = lay_out(&mut Composer::new(), &shelf("خاموش رات").sample(&FontPick::plain("noto-nastaliq-urdu")).unwrap(), &fonts);
+    let (urdu, fetched) = lay_out(&mut Composer::new(), &shelf("خاموش رات").sample(&FontPick::plain("noto-nastaliq-urdu").seen_in(None)).unwrap(), &fonts);
     assert_eq!(fetched, ["fonts/noto-nastaliq-urdu.woff2"]);
     assert!(urdu.clusters.iter().all(|cluster| cluster.primary_face == Some(0)));
 }
@@ -335,7 +361,7 @@ fn an_added_font_gets_its_own_group_and_is_known_again_by_its_file() {
     assert_eq!(shelf.groups(&FontMemory::default(), UiLanguage::English)[0].0, FontGroup::Own);
     assert_eq!(shelf.place(Some(&id), &FontMemory::default(), UiLanguage::English), FontGroup::Own);
     assert!(ids(&shelf.search(&added.name, &FontMemory::default(), &Localizer::shared(UiLanguage::English))).contains(&&*id));
-    let story = shelf.sample(&FontPick::plain(id.clone())).unwrap();
+    let story = shelf.sample(&FontPick::plain(id.clone()).seen_in(None)).unwrap();
     assert_eq!(shelf.worn(&story.fonts[0]), Some(id));
     assert_eq!(lay_out(&mut Composer::new(), &story, &fonts).1, [""; 0], "an added font needs no file from the app");
 }
@@ -354,7 +380,7 @@ fn chinese_characters_inside_korean_text_fall_back_uniformly_to_matching_weight(
     words.language = Some("ko".into());
     let mut shelf = FontShelf::default();
     shelf.open(words);
-    let story = shelf.sample(&FontPick::plain("nanum-gothic")).unwrap();
+    let story = shelf.sample(&FontPick::plain("nanum-gothic").seen_in(None)).unwrap();
     let (result, _) = lay_out(&mut Composer::new(), &story, &library_fonts());
     let catalogs: Vec<_> = result.faces.iter().filter_map(|face| face.descriptor.catalog.as_deref()).collect();
     assert!(catalogs.contains(&"nanum-gothic"), "{catalogs:?}");

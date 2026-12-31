@@ -1,5 +1,5 @@
 use super::*;
-use crate::{Localizer, font_files::{FontData, FontFile, FontPlace, LibraryFonts, unpack_font}, font_pictures::{FontPictureReply, draw_font_picture}, font_replacements::{device_font_note, replaced_fonts}, fonts::{Emphasis, FontGroup, FontMemory, FontPick, FontShelf, FontWords, GroupStart, tests::MENU_FONT_FILE}};
+use crate::{Localizer, font_files::{FontData, FontFile, FontPlace, LibraryFonts, unpack_font}, font_pictures::{FontPictureReply, draw_font_picture}, font_replacements::{device_font_note, replaced_fonts}, fonts::{AddedFont, Emphasis, FontGroup, FontMemory, FontPick, FontShelf, FontWords, GroupStart, KnownFonts, tests::MENU_FONT_FILE}};
 use layer_core::authored::text::{CharStyle, Frame, ParagraphStyle, Story, WritingMode};
 use layer_text::{ComposeInput, Composer, Outcome, Work};
 
@@ -102,14 +102,14 @@ fn bold_and_italic_choose_the_face_the_axis_or_a_drawn_effect() {
 fn a_font_is_read_when_it_is_drawn_and_its_name_stands_in_for_letters_it_lacks() {
     let device = Device::new();
     let mut shelf = device.shelf("한글");
-    let pick = FontPick::plain("device-komikneue");
+    let pick = FontPick::plain("device-komikneue").seen_in(None);
     let draw = |shelf: &FontShelf| draw_font_picture(&shelf.sample(&pick).unwrap(), 200., &device.fonts);
     assert_eq!(&*shelf.sample(&pick).unwrap().text, "한글");
     assert_eq!(draw(&shelf), FontPictureReply::WaitsForFonts);
     let first = device.deliver(device.fonts.next_file().unwrap());
     assert!(first.starts_with("komik-"), "{first}");
     assert!(shelf.know(&device.fonts.known()) && !shelf.know(&device.fonts.known()));
-    assert_eq!((&*shelf.sample(&pick).unwrap().text, shelf.sampled(&pick.font)), ("Komik Neue", true));
+    assert_eq!((&*shelf.sample(&pick).unwrap().text, shelf.sampled(&pick)), ("Komik Neue", true));
     device.fonts.forget_rows();
     assert!(matches!(draw(&shelf), FontPictureReply::Ready(_)) && device.fonts.next_file().is_none());
 }
@@ -122,9 +122,32 @@ fn a_font_without_our_letters_shows_some_of_its_own() {
         let letters = letters.chars().chain((sample == "ليلة هادئة").then_some('ئ')).collect();
         let family = DeviceFamily { letters: Some(letters), ..(*known.device[0]).clone() };
         let mut shelf = FontShelf::default();
-        shelf.know(&crate::fonts::KnownFonts { device: [Arc::new(family.clone())].into(), ..known.clone() });
+        shelf.know(&KnownFonts { device: [Arc::new(family.clone())].into(), ..known.clone() });
         shelf.open(FontWords { text: "Boom".into(), typed: true, ..FontWords::default() });
-        assert_eq!(&*shelf.sample(&FontPick::plain(family.id.clone())).unwrap().text, sample);
+        assert_eq!(&*shelf.sample(&FontPick::plain(family.id.clone()).seen_in(None)).unwrap().text, sample);
+    }
+}
+
+#[test]
+fn a_device_font_made_for_another_script_shows_its_own_letters() {
+    let device = Device::new();
+    let shown = |shelf: &FontShelf, id: &str| shelf.sample(&FontPick::plain(id).seen_in(None)).unwrap().text.to_string();
+    assert_eq!(shown(&device.shelf("Boom"), "device-asagothic16"), "アサヒゴシック16");
+    assert_eq!(shown(&device.shelf("山 Boom"), "device-asagothic16"), "山 Boom");
+    assert_eq!(shown(&device.shelf("Boom"), "device-qrimo"), "Boom");
+    let known = device.fonts.known();
+    let every_script = "Ж 夜空のムコウ ليلة هادئة ราตรีสวัสดิ์ לילה טוב";
+    for (letters, sample) in [
+        ("Ж 夜空のムコウ", "夜空のムコウ"), ("밤하늘 별빛 夜空", "밤하늘 별빛"), ("春风十里 夜空のムコウ", "春风十里"), ("ليلة هادئة", "ليلة هادئة"), ("ราตรีสวัสดิ์", "ราตรีสวัสดิ์"), ("לילה טוב", "לילה טוב"),
+        ("Ж ليلة هادئة", "Boom"), (every_script, "Boom"),
+    ] {
+        let letters: Letters = "Bom".chars().chain(letters.chars()).collect();
+        let family = DeviceFamily { letters: Some(letters.clone()), ..(*known.device[1]).clone() };
+        let added = AddedFont { id: "added".into(), name: "Bom".into(), letters, descriptor: family.faces[0].descriptor.clone() };
+        let mut shelf = FontShelf::default();
+        shelf.know(&KnownFonts { device: [Arc::new(family.clone())].into(), added: [added].into(), ..known.clone() });
+        shelf.open(FontWords { text: "Boom".into(), typed: true, ..FontWords::default() });
+        for id in [&*family.id, "added"] { assert_eq!(shown(&shelf, id), sample, "{id}"); }
     }
 }
 

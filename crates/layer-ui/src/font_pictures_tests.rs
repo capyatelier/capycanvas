@@ -1,5 +1,5 @@
 use super::*;
-use crate::fonts::tests::{MENU_FONT_FILE, fetch_all};
+use crate::fonts::{FontWords, tests::{MENU_FONT_FILE, fetch_all}};
 use std::path::PathBuf;
 
 fn draw(story: &Arc<Story>, width: f32, fonts: &LibraryFonts) -> FontPicture {
@@ -14,7 +14,7 @@ fn draw(story: &Arc<Story>, width: f32, fonts: &LibraryFonts) -> FontPicture {
 fn sample(font: &str, words: &str) -> Arc<Story> {
     let mut shelf = FontShelf::default();
     shelf.open(FontWords { text: words.into(), typed: true, ..FontWords::default() });
-    shelf.sample(&FontPick::plain(font)).unwrap()
+    shelf.sample(&FontPick::plain(font).seen_in(None)).unwrap()
 }
 fn ink_width(picture: &FontPicture) -> usize {
     let columns = picture.extent[0] as usize;
@@ -58,7 +58,7 @@ fn a_font_whose_letters_are_pictures_shows_them_in_shades() {
     let mut shelf = FontShelf::default();
     shelf.know(&fonts.known());
     shelf.open(FontWords { text: "😀😀".into(), typed: true, ..FontWords::default() });
-    let story = shelf.sample(&FontPick::plain(font)).unwrap();
+    let story = shelf.sample(&FontPick::plain(font).seen_in(None)).unwrap();
     let natural = draw(&story, 300., &fonts);
     let yellow = 1. - (1. - LIGHTEST_SHADE) * (0.299 + 0.587 * 220. / 255.);
     assert_eq!(natural.alpha.iter().max(), Some(&((yellow * 255.).round() as u8)));

@@ -3,20 +3,21 @@ use ctk_runtime::{platform::{JobLane, Outcome, WorkerLane}, state::CompMsg};
 use layer_host::{DeviceFonts, DeviceList, FontStore, PackagedFiles};
 use layer_render::CanvasRenderer;
 use layer_ui_app::{FontPictureDemand, FontPictureShown};
-use layer_ui::{UiSession, font_files::{EAST_ASIAN_FONT_FILE, FontData, FontPlace, LibraryFonts, font_digest, unpack_font}, font_pictures::{FontPicture, FontPictureReply, draw_font_picture}, fonts::{FontPick, KnownFonts}};
+use layer_ui::{UiSession, font_files::{EAST_ASIAN_FONT_FILE, FontData, FontPlace, LibraryFonts, font_digest, unpack_font}, font_pictures::{FontPicture, FontPictureReply, draw_font_picture}, fonts::{FontPreview, KnownFonts}};
 use std::{collections::HashSet, sync::Arc};
 
 const SETTLED_NS: u64 = 120_000_000;
 
-fn ready_made_picture(font: &str) -> Option<&'static [u8]> {
+fn ready_made_picture(preview: &FontPreview) -> Option<&'static [u8]> {
+    if preview.script.is_some() { return None; }
     let pictures: &[(&str, &'static [u8])] = include!(concat!(env!("OUT_DIR"), "/font_previews.rs"));
-    pictures.iter().find_map(|(id, bytes)| (*id == font).then_some(*bytes))
+    pictures.iter().find_map(|(id, bytes)| (*id == &*preview.pick.font).then_some(*bytes))
 }
 
-fn decode_ready_made(picks: Vec<FontPick>) -> Vec<(FontPick, FontPicture)> {
-    picks.into_iter().filter_map(|pick| {
-        let (extent, rgba) = layer_color::photo::decode_rgba8_webp(ready_made_picture(&pick.font)?).ok()?;
-        Some((pick, FontPicture { extent, alpha: rgba.as_chunks::<4>().0.iter().map(|pixel| pixel[3]).collect() }))
+fn decode_ready_made(previews: Vec<FontPreview>) -> Vec<(FontPreview, FontPicture)> {
+    previews.into_iter().filter_map(|preview| {
+        let (extent, rgba) = layer_color::photo::decode_rgba8_webp(ready_made_picture(&preview)?).ok()?;
+        Some((preview, FontPicture { extent, alpha: rgba.as_chunks::<4>().0.iter().map(|pixel| pixel[3]).collect() }))
     }).collect()
 }
 
@@ -195,12 +196,12 @@ impl FontWork {
     pub fn set_demand(&mut self, demand: FontPictureDemand, now: u64) {
         if self.demand.rows.is_empty() { self.shop.fonts.try_again(); }
         if demand.sample != self.demand.sample || demand.width != self.demand.width { self.sent.clear(); }
-        if !demand.rows.iter().map(|(pick, _)| pick).eq(self.demand.rows.iter().map(|(pick, _)| pick)) {
+        if !demand.rows.iter().map(|(preview, _)| preview).eq(self.demand.rows.iter().map(|(preview, _)| preview)) {
             self.shop.fonts.forget_rows();
             self.waiting.clear();
             self.settled = now + SETTLED_NS;
         }
-        self.sent.retain(|(id, sample)| demand.rows.iter().any(|(pick, shown)| ctk::hash_key(pick) == *id && match shown {
+        self.sent.retain(|(id, sample)| demand.rows.iter().any(|(preview, shown)| ctk::hash_key(preview) == *id && match shown {
             None => true,
             Some(FontPictureShown::ReadyMade) => *sample != 0,
             Some(FontPictureShown::Own) => false,
@@ -249,8 +250,8 @@ impl FontWork {
     }
 
     fn show_ready_made(&mut self) -> bool {
-        let ready_made: Vec<_> = self.demand.rows.iter().filter(|(pick, shown)| shown.is_none() && ready_made_picture(&pick.font).is_some() && self.sent.insert((ctk::hash_key(pick), 0)))
-            .map(|(pick, _)| pick.clone()).collect();
+        let ready_made: Vec<_> = self.demand.rows.iter().filter(|(preview, shown)| shown.is_none() && ready_made_picture(preview).is_some() && self.sent.insert((ctk::hash_key(preview), 0)))
+            .map(|(preview, _)| preview.clone()).collect();
         if ready_made.is_empty() { return false; }
         self.drawing = true;
         let owner = self.owner.clone();
@@ -264,36 +265,36 @@ impl FontWork {
     fn draw<R: CanvasRenderer>(&mut self, session: &UiSession<R>, now: u64) {
         if self.show_ready_made() { return; }
         let sample = self.demand.sample;
-        let missing = self.demand.rows.iter().find(|(pick, shown)| *shown != Some(FontPictureShown::Own) && !self.waiting.contains(&ctk::hash_key(pick)) && !self.sent.contains(&(ctk::hash_key(pick), sample)));
-        let Some((pick, _)) = missing.cloned() else { return };
+        let missing = self.demand.rows.iter().find(|(preview, shown)| *shown != Some(FontPictureShown::Own) && !self.waiting.contains(&ctk::hash_key(preview)) && !self.sent.contains(&(ctk::hash_key(preview), sample)));
+        let Some((preview, _)) = missing.cloned() else { return };
         if self.settled > now || !session.filter_previews_idle() || !self.own_fonts_known() {
             self.due = Some(self.settled.max(now + SETTLED_NS / 4));
             return;
         }
-        self.sent.insert((ctk::hash_key(&pick), sample));
+        self.sent.insert((ctk::hash_key(&preview), sample));
         self.due = Some(now);
-        let Some(story) = session.font_sample(&pick) else { return };
+        let Some(story) = session.font_sample(&preview) else { return };
         self.drawing = true;
         let (fonts, width, owner) = (self.shop.fonts.clone(), self.demand.width as f32, self.owner.clone());
         self.pixels.request(|| false, move || draw_font_picture(&story, width, &fonts), move |outcome| {
             let (pictures, waits) = match outcome {
-                Outcome::Done(FontPictureReply::Ready(picture)) => (vec![(pick, picture)], None),
-                Outcome::Done(FontPictureReply::WaitsForFonts) => (Vec::new(), Some(ctk::hash_key(&pick))),
+                Outcome::Done(FontPictureReply::Ready(picture)) => (vec![(preview, picture)], None),
+                Outcome::Done(FontPictureReply::WaitsForFonts) => (Vec::new(), Some(ctk::hash_key(&preview))),
                 Outcome::Done(FontPictureReply::Nothing) | Outcome::Cancelled | Outcome::Failed(_) => (Vec::new(), None),
             };
             owner.send(OwnerMsg::FontPicturesReady { sample, pictures, waits });
         });
     }
 
-    pub fn drawn(&mut self, sample: u64, pictures: Vec<(FontPick, FontPicture)>, waits: Option<u64>, now: u64) -> Vec<CompMsg> {
+    pub fn drawn(&mut self, sample: u64, pictures: Vec<(FontPreview, FontPicture)>, waits: Option<u64>, now: u64) -> Vec<CompMsg> {
         self.drawing = false;
         self.due = Some(now);
         if let Some(id) = waits { self.sent.remove(&(id, sample)); self.waiting.insert(id); }
         if sample != 0 && sample != self.demand.sample { return Vec::new(); }
-        pictures.into_iter().filter(|(pick, _)| self.demand.rows.iter().any(|(row, _)| row == pick)).map(|(pick, picture)| {
+        pictures.into_iter().filter(|(preview, _)| self.demand.rows.iter().any(|(row, _)| row == preview)).map(|(preview, picture)| {
             let mut rgba: Vec<u8> = picture.alpha.iter().flat_map(|&alpha| [255, 255, 255, alpha]).collect();
             premultiply_rgba8(&mut rgba);
-            CompMsg::UploadTexture { key: font_picture_key(&pick, sample, picture.extent), pool: font_picture_pool(), width: picture.extent[0], height: picture.extent[1], rgba }
+            CompMsg::UploadTexture { key: font_picture_key(&preview, sample, picture.extent), pool: font_picture_pool(), width: picture.extent[0], height: picture.extent[1], rgba }
         }).collect()
     }
 }
@@ -302,7 +303,7 @@ impl FontWork {
 mod tests {
     use super::*;
     use ctk_runtime::platform::LoopWaker;
-    use layer_ui::fonts::FontGroup;
+    use layer_ui::fonts::{FontGroup, FontPick};
     use std::time::Duration;
 
     struct NoopWaker;
@@ -317,8 +318,8 @@ mod tests {
         let fonts = Arc::new(LibraryFonts::new(layer_ui_kit::UI_FONT.fallbacks[0]));
         let shop = FontShop { fonts: fonts.clone(), store: None, device: None, worker: None, packaged: None };
         let mut work = FontWork::new(owner, crate::test_job_lane(), crate::test_job_lane(), crate::test_job_lane(), shop);
-        let korean: Vec<FontPick> = FontGroup::Korean.library_fonts().iter().map(|id| FontPick::plain(id.as_str())).collect();
-        let rows = |shown| korean.iter().cloned().chain([FontPick::plain("device-komikneue")]).map(|pick| (pick, shown)).collect();
+        let korean: Vec<FontPreview> = FontGroup::Korean.library_fonts().iter().map(|id| FontPick::plain(id.as_str()).seen_in(None)).collect();
+        let rows = |shown| korean.iter().cloned().chain([FontPick::plain("device-komikneue").seen_in(None), FontPick::plain("oi").seen_in(Some(FontGroup::Arabic))]).map(|preview| (preview, shown)).collect();
         work.set_demand(FontPictureDemand { sample: 4, width: 300, rows: rows(None) }, 0);
         assert!(work.show_ready_made());
         let OwnerMsg::FontPicturesReady { sample, pictures, waits } = replies.recv_timeout(Duration::from_secs(10)).unwrap() else { panic!("pictures") };

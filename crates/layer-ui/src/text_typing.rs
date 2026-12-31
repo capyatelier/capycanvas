@@ -2,7 +2,7 @@ use super::*;
 use super::{filter_trial::ScenePreviewOwner, text_convert::{PathsJob, PathsReply, TextToPaths}, text_layout_queue::{EditLayoutJob, EditLayoutReply, TextChange, TextEditMode}, text_letter_properties::TextPropertySnapshot, text_letters::{EditableTextItem, LetterBox, LetterGeometry}, text_look::{self, TextLook, TextNow}, text_path::cut_off, text_waiting::{SetTexts, UnsetLayer, WaitingTexts, set_texts}, text_words::{Caret, TextMove, TextSpan, Words, text_name}, transform_frame::translation};
 use layer_core::{Edit, Point, Revision, authored::{Affine64, Image, text::{CharStyle, Frame, FrameKind, BoxSizing, ParagraphStyle, ResultMode, Story, TextRange, TextResult, TextState, WritingMode}, text_edits::StoryClip, vector::{Cap, ItemId, Join, Record, TextPlane, VectorObject, origin_shift}}};
 use layer_render::CursorSegment;
-use crate::{font_files::LibraryFonts, font_replacements::replaced_fonts, fonts::{FontGroup, FontPick, FontShelf, FontWords}};
+use crate::{font_files::LibraryFonts, font_replacements::replaced_fonts, fonts::{FontGroup, FontPick, FontPreview, FontShelf, FontWords}};
 use layer_text::{AutoBlockAdjustment, Candidates, CaretPos, ComposeInput, Composer, EditMap, FaceKey, FontSource, HitResult, Load, Outcome, Proposal, ProposalMedia, Query, SelectionRange, Work};
 use std::{collections::{BTreeSet, VecDeque}, sync::{Arc, Mutex, OnceLock}, time::Duration};
 use web_time::Instant;
@@ -1248,7 +1248,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         self.refresh_brush_settings();
         self.changed(regions::BRUSH, false)
     }
-    pub fn font_sample(&self, pick: &FontPick) -> Option<Arc<Story>> { self.typing.shelf.sample(pick) }
+    pub fn font_sample(&self, preview: &FontPreview) -> Option<Arc<Story>> { self.typing.shelf.sample(preview) }
     pub(super) fn show_fonts_of(&mut self, group: FontGroup) {
         let shown = self.drawer_pickers.entry(DrawerPicker::Fonts).or_default();
         shown.set = Some(DrawerPickerSetKey::FontGroup { group });

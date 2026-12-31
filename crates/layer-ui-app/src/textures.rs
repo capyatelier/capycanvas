@@ -22,7 +22,7 @@ pub enum FontPictureShown { ReadyMade, Own }
 pub struct FontPictureDemand {
     pub sample: u64,
     pub width: u32,
-    pub rows: Vec<(layer_ui::fonts::FontPick, Option<FontPictureShown>)>,
+    pub rows: Vec<(layer_ui::fonts::FontPreview, Option<FontPictureShown>)>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
