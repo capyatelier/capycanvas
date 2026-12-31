@@ -5,13 +5,19 @@
 Paths under `artifacts/` refer to ignored local outputs, not files shipped in
 this repository. See [publication notes](../development/publication.md#publication-checks).
 
+[From pen samples to brush contacts](../internals/stroke-input.md) explains the
+committed part and its tail, smoothing, the forecast and when a frame starts.
+This page keeps the controls, the input each platform sends and the acceptance
+criteria.
+
 ## Implementation status
 
-The shared engine implements this model for every current brush execution
-class. Dry source-over prediction uses a transparent sparse GPU overlay; dry
-erase, non-normal blend, smudge, mixing stamps, and liquify use an exact
-copy-on-write branch of the touched sparse pages. Both paths invoke the same
-brush shaders as committed drawing.
+The shared engine implements this model for every brush except stamps that mix
+wet paint, which commit each sample as it arrives and have no preview. Dry
+source-over prediction uses a transparent sparse GPU overlay; dry erase,
+non-normal blend, smudge, and liquify use an exact copy-on-write branch of the
+touched sparse pages. Both paths invoke the same brush shaders as committed
+drawing.
 
 The committed generator is never rewound. A configurable timestamp-bounded
 suffix remains provisional, its generator is cloned from the finalized
@@ -38,47 +44,21 @@ Eliminating only one error is insufficient. A raw line reaches the tip but can
 look rough and move substantially when corrected; an ordinary delayed smoother
 looks clean but visibly trails the pencil.
 
-## Recommendation
+## Preview geometry
 
-Represent an active stroke as an append-only finalized prefix followed by a
-short, replaceable, **tip-locked provisional tail**:
-
-```text
-real/coalesced input -> stroke modeler -> finalized prefix -> persistent GPU pages
-                              |
-                              +-> provisional tail -> replaceable GPU preview pages
-platform/engine prediction ------------------------^
-```
-
-The CPU stroke modeler owns only sequential input, smoothing, prediction,
-dynamics, and contact placement. All provisional and persistent pixels are
-rasterized by the same GPU brush implementation.
-
-For every display frame:
-
-1. Advance points that the modeler guarantees will never change into the
-   finalized prefix.
-2. Estimate the stylus position at the expected presentation time, using
-   platform prediction when available and a short, confidence-limited engine
-   prediction otherwise.
-3. Generate the best provisional smoothed tail and smoothly constrain its
-   endpoint to that tip estimate.
-4. For a brush that sweeps one contact along the path, force terminal coverage
-   at the endpoint so contact spacing cannot leave a small hole. A brush that
-   lays separate stamps shows only the stamps the stroke will paint there, at
-   their own place, size and turn.
-5. Restore the previous preview from finalized GPU state and rasterize the new
-   tail. Dirty damage is the union of the old and new tail bounds.
-
-The endpoint correction should fade in from zero at the finalized frontier.
-This preserves position and tangent continuity while placing the final preview
-contact under the tip. Prediction should shorten rapidly at corners, reversals,
-deceleration, or low confidence. On pen-up, the modeler flushes to the final real
-position and commits that result without an intermediate blank frame.
+- For a brush that sweeps one contact along the path, force terminal coverage at
+  the endpoint so contact spacing cannot leave a small hole. A brush that lays
+  separate stamps shows only the stamps the stroke will paint there, at their own
+  place, size and turn.
+- Dirty damage is the union of the old and new tail bounds.
+- The endpoint correction fades in from zero at the finalized frontier, which
+  keeps position and tangent continuous.
+- On pen-up, the modeler flushes to the final real position and commits that
+  result without an intermediate blank frame.
 
 ## Destination-aware brushes
 
-The same model extends to smudge, mixing stamps, and liquify by treating preview as
+The same model extends to smudge and liquify by treating preview as
 a speculative branch of all mutable brush state, not merely an alpha overlay:
 
 ```text
@@ -88,9 +68,8 @@ preview state      = replay(provisional tail, fork(stable checkpoint))
 
 Each update discards the old branch, commits newly finalized contacts, and
 replays the bounded tail from the new checkpoint. Current destination-aware GPU
-preview reads committed coverage and, for mixing stamps, the carried paint,
-carries color within the provisional batch, and writes only private color
-pages. Watercolor previews sample same-layer committed pigment, use private
+preview reads committed coverage, carries color within the provisional batch,
+and writes only private color pages. Watercolor previews sample same-layer committed pigment, use private
 coverage/color/wetness page pairs, receive the same three transport stages,
 and use the same live composition edge. Only the material-state damage halo is
 copied into the recyclable wetness pages.
@@ -238,7 +217,7 @@ absent, no placeholder records are synthesized by the adapter.
 | macOS | AppKit tablet/mouse events with pressure, tilt, and rotation | none documented for tablet points | shared predictor |
 | iPadOS | `coalescedTouches(for:)` using precise locations | `predictedTouches(for:)` | shared predictor until UIKit first predicts, then shared trajectory fit when it returns none |
 | Android | `MotionEvent` history and nanosecond timestamps | framework `MotionPredictor.predict()` on pen moves (API 34+) | shared predictor when unavailable/disabled or until the first samples; shared trajectory fit when none arrive after that |
-| Web/Wasm | the active pen's coalesced samples from `pointerrawupdate`, falling back to `pointermove` where raw updates don't arrive; frame time from `performance.now()` after admission | `getPredictedEvents()` from the matching `pointermove` | shared predictor until the first predicted events, then shared trajectory fit when the list is empty |
+| Web/Wasm | the active pen's coalesced samples from `pointermove`; frame time from `performance.now()` after admission | `getPredictedEvents()` from the same `pointermove` | shared predictor until the first predicted events, then shared trajectory fit when the list is empty |
 
 UIKit estimated force/altitude/azimuth updates are a separate sensor-correction
 concern. Adapters must preserve their stable sample identity. The engine amends

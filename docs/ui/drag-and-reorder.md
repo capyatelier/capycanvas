@@ -322,7 +322,7 @@ policy without changing app code. Pen proximity is tracked only by the
 `ctk-runtime` input router, which sees every pen event; `ctk` components learn
 only the contacts routed to them, never pen hover.
 
-Default policy rules (`PalmPolicy::PenAware`):
+Default policy rules:
 
 - **Independent lanes**: Pen, Touch, and Mouse keep separate capture, gesture,
   pressed-target, and slop state. Lifting a resting touch never releases a

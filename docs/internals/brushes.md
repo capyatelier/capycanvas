@@ -78,15 +78,10 @@ Slider travel is logarithmic, with 12 at 43% of the track and 30 at 66%.
 Zero bypasses position and pressure smoothing. Each brush keeps its own choices. Selection
 and coverage-mask painting use unsmoothed positions.
 
-The shared engine uses the Curve fit model described in the
-[curve design record](../history/brushes/curve-fit-work-in-progress.md).
-It integrates a positive polynomial kernel over every delivered position and
-pressure, so width changes land where the pen made them; continuous evaluation
-between samples keeps the path smooth at low input rates. A press at the start
-of a stroke, before the pen moves, keeps the pen's peak pressure.
-Input-interval calibration keeps strength comparable across sample rates.
-The selected smoothing strength applies at every pen speed. The captured view
-scale keeps curve evaluation tolerance in surface pixels.
+[Smoothing as an exact convolution](stroke-input.md#smoothing-as-an-exact-convolution)
+explains the curve, its strength and how the line lands at pen-up. The selected
+strength applies at every pen speed. A press at the start of a stroke, before the
+pen moves, keeps the pen's peak pressure.
 
 Committed geometry depends on real samples, regardless of whether stroke preview
 is enabled. Preview continues that same curve with the full prediction lead up to
@@ -94,9 +89,7 @@ strength 10 and less lead above it, and ends with a contact at the curve's endpo
 without smoothing, so widely spaced brushes such as Liquify and Smudge follow
 the pen every frame. On pen-up, the curve completes through its held endpoint, pressure included.
 The up event's own pressure is not used: the lift continues the last measured
-fall for at most one input interval. An enabled preview lands over 32 ms before
-publication. The landing shows only the final stroke, built once at pen-up and
-drawn out to the lift point, and publication saves those same contacts. With preview off or
+fall for at most one input interval. With preview off or
 at strength zero, a pen-up waits only while its uncommitted samples still expect sensor
 updates, at most 32 ms after the latest one. Live drawing and
 replay use the same completion path, including Smudge.
@@ -106,7 +99,9 @@ available for mouse and screenless tablets without adding input prediction lead.
 
 ## Tapers
 
-Taper narrows a line's ends. Auto, Off, Fixed and Proportional are one choice that
+Taper narrows a line's ends.
+[Tapers that end at an unknown point](stroke-input.md#tapers-that-end-at-an-unknown-point)
+explains the outline and the contacts held back while drawing. Auto, Off, Fixed and Proportional are one choice that
 opens the Taper section, between Smoothing and Tip. Brushes that can taper start at
 Auto, except the presets without a springy point in `UNTAPERED_PRESETS` (markers,
 sprays, erasers, broad nibs), which start at Off; a saved choice wins.

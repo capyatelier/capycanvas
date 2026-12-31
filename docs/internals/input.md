@@ -122,10 +122,8 @@ and [AppKit](https://developer.apple.com/documentation/appkit/nsevent) do not
 identify whether a pen tablet has a display; unclassified pens keep the configured
 lead. Adapters preserve pressure, tilt and eraser identity for indirect pens.
 
-Predicted contacts affect a temporary preview, not saved artwork or undo history.
-When real samples arrive, the preview is replaced. For brushes that read existing
-paint, temporary feedback must also avoid changing committed wetness or carried
-paint state.
+Predicted contacts affect a temporary preview, not saved artwork or undo history
+([committed contacts and the replaceable tail](stroke-input.md#committed-contacts-and-the-replaceable-tail)).
 
 An estimated-sample correction is different: it updates an earlier observation,
 such as Apple Pencil pressure or position that UIKit initially estimated. The

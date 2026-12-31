@@ -49,9 +49,11 @@ One page owns the design of each engine.
 
 | Engine | What its page explains |
 | --- | --- |
-| [Input](internals/input.md) | Pen history, coordinate transforms and corrected samples. |
-| [Prediction](reference/instant-stroke-feedback.md) | The replaceable tail of a stroke and its error limits. |
-| [From samples to dabs](internals/brushes.md) | Smoothing, tapers, pressure and dab placement. |
+| [Pen input](internals/stroke-input.md) | Committed and replaceable contacts, smoothing, prediction, spacing, tapers and when a frame starts. |
+| [Input records](internals/input.md) | What each platform sends: pen history, coordinate transforms and corrected samples. |
+| [Prediction controls](reference/instant-stroke-feedback.md) | Settings, platform mappings and acceptance criteria for the preview at the pen. |
+| [Brush settings](internals/brushes.md) | Smoothing, tapers and pressure as the brush panel offers them. |
+| [Touch gestures](internals/gestures.md) | Telling strokes from gestures, moving the view with two fingers, and ignoring a palm. |
 | [Dry contact](internals/contact-brush-engine.md) | Pencil, charcoal, chalk and crayon. |
 | [Stamp brushes](internals/stamps.md) | Buildup order, tile binning, stroke buffers and the coarse grid. |
 | [Blenders](reference/gpu-brush-engine.md) | Read and write rules for brushes that depend on the canvas. |

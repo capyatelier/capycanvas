@@ -129,7 +129,7 @@ Swap Sides in the ☰ menu sheet's bottom icon strip saves
 `phone_swap_sides` per installation. Existing preferences retain their values
 when these fields are absent.
 
-**Palm rejection**, in the Touch page below Fingers on touch platforms, uses the pen's hover and contact position to ignore touches inside a hand-shaped zone behind the tip (radius `min(120 mm, 40% of the short side)`). The zone lasts while the pen hovers or draws, and after that only until the palm it caught lifts, so every touch there works as soon as the pen is away. Touches already down when the pen arrives are cancelled: in-zone ones on the pen's first hover or landing, out-of-zone ones only when it lands. A canvas pan, zoom or rotation is undone when every touch that made it ended in a cancel rather than a lift, including touches the system cancels as palms; out-of-zone touches cancelled by the pen landing keep their movement. Outside the zone, a finger that lands while the pen hovers does what it always does, on the canvas and on every control; while the pen touches the screen, new touches are ignored everywhere. **Ignore fingers on buttons and panels** (off by default) blocks all finger hits on chrome once a pen has been seen, while keeping Preferences and its entry points reachable by finger; **Drawing hand** chooses Auto (from pen tilt past 10°), Left or Right.
+**Palm rejection**, in the Touch page below Fingers on touch platforms, uses the pen's hover and contact position to ignore touches inside a hand-shaped zone behind the tip ([its shape](../internals/gestures.md#pen-and-palm)). The zone lasts while the pen hovers or draws, and after that only until the palm it caught lifts, so every touch there works as soon as the pen is away. Touches already down when the pen arrives are cancelled: in-zone ones on the pen's first hover or landing, out-of-zone ones only when it lands. A canvas pan, zoom or rotation is undone when every touch that made it ended in a cancel rather than a lift, including touches the system cancels as palms; out-of-zone touches cancelled by the pen landing keep their movement. Outside the zone, a finger that lands while the pen hovers does what it always does, on the canvas and on every control; while the pen touches the screen, new touches are ignored everywhere. **Ignore fingers on buttons and panels** (off by default) blocks all finger hits on chrome once a pen has been seen, while keeping Preferences and its entry points reachable by finger; **Drawing hand** chooses Auto (from pen tilt past 10°), Left or Right.
 
 ## Keyboard shortcuts
 
@@ -403,12 +403,9 @@ leaving taps with the operating system.
 
 A quick inward pinch fits the canvas at the nearest quarter turn to the angle
 when you lift your fingers. It keeps any reflection. A quick outward pinch
-returns to the view you had before pinching in. The turn follows the center
-of the visible part of the drawing from its starting view to its final view.
-Most of the turn happens late during fit and early on return. The largest
-change in zoom, rotation or position sets the base duration. Fit runs a
-little faster so both moves settle at about the same time. Both take
-100 to 400 ms. Reduced motion makes both moves instant.
+returns to the view you had before pinching in.
+[Quick pinch](../internals/gestures.md#quick-pinch) explains the flight between
+the two views. Reduced motion makes both moves instant.
 Other navigation leaves outward pinches as ordinary zoom. Both fingers must
 move, finish the pinch within 300 ms and lift within 100 ms of each other.
 Pans, cancellation and extra contacts cannot reset the view. Slow pinches

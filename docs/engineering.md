@@ -141,7 +141,8 @@ clones the brush state at the end of the committed part, runs it through the
 latest samples and the predicted ones, and draws the result with the same shaders
 into scratch tiles. Predicted ink can't leak into the drawing, and the finished
 stroke is identical at 60 and 120 fps. Prediction shortens as the pen slows and
-stops at a sharp corner, where a wrong guess is easiest to see.
+collapses at a sharp corner, where a wrong guess is easiest to see. Stamps that
+mix wet paint have no tail: they commit every sample as it arrives.
 
 On Android devices that support `VK_KHR_shared_presentable_image`, ink is drawn
 into the buffer the display is already scanning out. This saves about one frame of
@@ -152,8 +153,7 @@ swapchain, because a tear across the whole picture is easy to see.
 More: [incremental composition](internals/rendering.md#incremental-composition),
 [filters](internals/filters.md),
 [blend space](internals/rendering.md#blend-space), [color](internals/color.md),
-[transforms](internals/transforms.md),
-[stroke feedback](reference/instant-stroke-feedback.md) and
+[transforms](internals/transforms.md), [pen input](internals/stroke-input.md) and
 [Android presentation](platforms/README.md#android-presentation).
 
 ## Brush engine
