@@ -1515,6 +1515,13 @@ fn style_only_setting(id: &str) -> bool {
             | "watercolor_pull_scale"
             | "water_load"
             | "straight_edge"
+            | "blend_kind"
+            | "liquify_mode"
+            | "streak_fineness"
+            | "blend_lift"
+            | "blend_pressure"
+            | "blend_contact_softness"
+            | "blend_rim"
             | "edge_scale_px"
             | "streak_strength"
             | "paper_pressure"
@@ -2328,6 +2335,36 @@ fn texture_rows_wake_with_a_texture(plain: DefaultBrushPreset) {
     cold.restore_editing(s.editing_state()).unwrap();
     cold.dispatch(UiAction::SelectBrush { id }).unwrap();
     assert_eq!(cold.engine.configured_brush().grain.as_ref().map(|grain| grain.depth), Some(0.4), "the chosen texture and its values reload");
+}
+
+#[test]
+fn a_chosen_filter_or_liquify_mode_is_what_its_settings_go_back_to() {
+    use layer_core::{BlenderKind, LiquifyMode};
+    let cases = [
+        (DefaultBrushPreset::Blur, "blend_kind", BlenderKind::Sharpen as u8, "sharpness", DefaultBrushPreset::Sharpen),
+        (DefaultBrushPreset::LiquifyPush, "liquify_mode", LiquifyMode::Crystals as u8, "distortion", DefaultBrushPreset::LiquifyCrystals),
+    ];
+    for (preset, menu, choice, setting, chosen) in cases {
+        let mut s = open_brush_settings(preset);
+        let plain = s.engine.configured_brush().clone();
+        let own = tool_settings::value(&crate::tools::defaults(chosen), setting).unwrap();
+        let set = |s: &mut UiSession<Recorder>, id: &str, value: f32| s.dispatch(UiAction::SetToolSetting { id: id.into(), value }).unwrap();
+        let now = |s: &UiSession<Recorder>| tool_settings::value(s.engine.configured_brush(), setting);
+        let changed = |s: &UiSession<Recorder>| {
+            let view = s.state.brush_settings.as_ref().unwrap();
+            (view.choice(menu).unwrap().changed, view.row(setting).unwrap().changed, view.changes)
+        };
+        set(&mut s, menu, f32::from(choice));
+        assert_eq!((now(&s), changed(&s)), (Some(own), (true, false, 1)), "{menu}");
+        for value in [own * 0.5, 0.0] {
+            set(&mut s, setting, value);
+            assert_eq!((now(&s), changed(&s)), (Some(value), (true, true, 2)), "{menu}");
+        }
+        s.dispatch(UiAction::ResetToolSetting { id: setting.into() }).unwrap();
+        assert_eq!((now(&s), changed(&s)), (Some(own), (true, false, 1)), "{menu}");
+        s.dispatch(UiAction::BrushSettings { action: crate::BrushSettingsAction::ResetSetting { id: menu.into() } }).unwrap();
+        assert_eq!(*s.engine.configured_brush(), plain, "{menu}");
+    }
 }
 
 #[test]
@@ -4528,6 +4565,7 @@ fn every_setting_of_a_kind_of_brush_shows_on_all_of_them_or_has_a_reason_to_be_m
                     "edge_size" => brush.contact.is_none_or(|contact| contact.edge_relative <= 0.0),
                     "edge_scale_px" => brush.contact.is_some_and(|contact| contact.edge_relative > 0.0),
                     "grain_depth" | "grain_depth@random" => !tool_settings::reads_texture(brush),
+                    "blend_pressure" | "blend_contact_softness" | "blend_rim" => brush.grain.is_none(),
                     tool_settings::THINNEST_LINE => tool_settings::rule_of(brush, &tool_settings::dynamic(tool_settings::SIZE_BY_PRESSURE).unwrap())
                         .is_some_and(|rule| rule.curve.sample(0.0) >= rule.curve.sample(1.0)),
                     own if let Some((_, index)) = tool_settings::tip_image_of(own) => match &part.tip {

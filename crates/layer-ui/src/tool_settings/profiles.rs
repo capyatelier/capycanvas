@@ -38,36 +38,42 @@ fn keeps_its_kind(stock: &BrushSnapshot, brush: &BrushSnapshot) -> bool {
 }
 
 fn stand_in(brush: &BrushSnapshot) -> Option<DefaultBrushPreset> {
-    use DefaultBrushPreset::*;
     match brush.execution {
-        BrushExecution::Smudge => Some(match brush.blender.kind {
-            BlenderKind::Soft => SoftBlender,
-            BlenderKind::Blur => Blur,
-            BlenderKind::Sharpen => Sharpen,
-            BlenderKind::Bristle => BristleBlender,
-            BlenderKind::TextureKeeping => TextureBlender,
-            BlenderKind::Hue => HueBlender,
-            BlenderKind::Knife => BlendingKnife,
-            BlenderKind::Scatter => ScatterBlender,
-            BlenderKind::Painterly => PainterlyBlender,
-            BlenderKind::Crystal => CrystalBlender,
-            BlenderKind::Marbling => Marbling,
-            BlenderKind::Comb => CombBlender,
-            BlenderKind::Dither => DitherBlender,
-        }),
-        BrushExecution::Liquify => Some(match brush.deform.mode {
-            LiquifyMode::Push => LiquifyPush,
-            LiquifyMode::TwirlCounterclockwise => LiquifyTwirl,
-            LiquifyMode::TwirlClockwise => LiquifyTwirlClockwise,
-            LiquifyMode::Pinch => LiquifyPinch,
-            LiquifyMode::Expand => LiquifyExpand,
-            LiquifyMode::Crystals => LiquifyCrystals,
-            LiquifyMode::Edge => LiquifyEdge,
-            LiquifyMode::Reconstruct => LiquifyReconstruct,
-        }),
+        BrushExecution::Smudge => Some(blender(brush.blender.kind)),
+        BrushExecution::Liquify => LIQUIFIERS.into_iter().find(|(mode, _)| *mode == brush.deform.mode).map(|(_, preset)| preset),
         _ => None,
     }
 }
+
+pub(super) fn blender(kind: BlenderKind) -> DefaultBrushPreset {
+    use DefaultBrushPreset::*;
+    match kind {
+        BlenderKind::Soft => SoftBlender,
+        BlenderKind::Blur => Blur,
+        BlenderKind::Sharpen => Sharpen,
+        BlenderKind::Bristle => BristleBlender,
+        BlenderKind::TextureKeeping => TextureBlender,
+        BlenderKind::Hue => HueBlender,
+        BlenderKind::Knife => BlendingKnife,
+        BlenderKind::Scatter => ScatterBlender,
+        BlenderKind::Painterly => PainterlyBlender,
+        BlenderKind::Crystal => CrystalBlender,
+        BlenderKind::Marbling => Marbling,
+        BlenderKind::Comb => CombBlender,
+        BlenderKind::Dither => DitherBlender,
+    }
+}
+
+pub(super) const LIQUIFIERS: [(LiquifyMode, DefaultBrushPreset); 8] = [
+    (LiquifyMode::Push, DefaultBrushPreset::LiquifyPush),
+    (LiquifyMode::TwirlCounterclockwise, DefaultBrushPreset::LiquifyTwirl),
+    (LiquifyMode::TwirlClockwise, DefaultBrushPreset::LiquifyTwirlClockwise),
+    (LiquifyMode::Pinch, DefaultBrushPreset::LiquifyPinch),
+    (LiquifyMode::Expand, DefaultBrushPreset::LiquifyExpand),
+    (LiquifyMode::Crystals, DefaultBrushPreset::LiquifyCrystals),
+    (LiquifyMode::Edge, DefaultBrushPreset::LiquifyEdge),
+    (LiquifyMode::Reconstruct, DefaultBrushPreset::LiquifyReconstruct),
+];
 
 fn by_type(brush: &BrushSnapshot) -> (Ids, Ids) {
     match BrushType::of(brush) {

@@ -504,6 +504,7 @@ pub fn is_valid_brush_id(id: u32) -> bool {
 pub fn brush_label_localized(id: u32, localizer: &Localizer) -> Option<Arc<str>> {
     PRESETS.iter().find(|preset| preset.0 as u32 == id).map(|preset| localizer.text(preset.1))
 }
+pub(crate) fn preset_label(preset: DefaultBrushPreset) -> MessageId { PRESETS.iter().find(|row| row.0 == preset).expect("a listed preset").1 }
 fn brush_category(group: ToolGroup, localizer: &Localizer) -> BrushCategory {
     BrushCategory {
         id: group, label: group.localized_label(localizer), icon: group.icon(),
@@ -1248,7 +1249,7 @@ fn in_space(mut brush: BrushSnapshot, space: layer_core::color::RgbSpace) -> Bru
 }
 
 fn ordered_settings(values: &BTreeMap<String, f32>) -> impl Iterator<Item = (&String, &f32)> {
-    const FIRST: [&str; 5] = ["watercolor_character_scale", "input_filter", "amplitude_law", "paint", "second_mode"];
+    const FIRST: [&str; 7] = ["watercolor_character_scale", "input_filter", "amplitude_law", "paint", "second_mode", crate::tool_settings::KINDS[0], crate::tool_settings::KINDS[1]];
     const LAST: [&str; 2] = ["falloff_distance", "fade_steps"];
     FIRST
         .into_iter()
@@ -1414,7 +1415,7 @@ impl ToolMemory {
             let weight = |at| if at == index { value } else { tip.weight(at) };
             return self.set_tip(id, target, tip.clone().weighed(weight));
         }
-        let defaults = if words::is_style(setting) { self.typed(id)? } else { self.setting_defaults_in(id, layer_core::color::RgbSpace::Srgb)? };
+        let defaults = self.defaults_of(id, setting, layer_core::color::RgbSpace::Srgb)?;
         let setting = crate::tool_settings::stored(setting, &defaults);
         let edited = crate::tool_settings::edit(&defaults, setting, value, localizer)?;
         let default = crate::tool_settings::value(&defaults, setting).ok_or("Unknown tool setting")?;
@@ -2546,7 +2547,17 @@ impl ToolMemory {
         for (law, &value) in self.overrides.get(&id).into_iter().flatten().filter(|(id, _)| words::is_style(id)) {
             defaults = crate::tool_settings::apply_stored(&defaults, law, value).map_err(crate::WorkspaceValidationError::diagnostic)?;
         }
+        for kind in crate::tool_settings::KINDS {
+            if let Some(&value) = self.overrides.get(&id).and_then(|values| values.get(kind)) && crate::tool_settings::supports(&defaults, kind) {
+                defaults = crate::tool_settings::edit_value(&defaults, kind, value).map_err(crate::WorkspaceValidationError::diagnostic)?;
+            }
+        }
         Ok(defaults)
+    }
+    pub(crate) fn defaults_of(&self, id: u32, setting: &str, space: layer_core::color::RgbSpace) -> Result<BrushSnapshot, String> {
+        if words::is_style(setting) { self.typed(id) }
+        else if crate::tool_settings::KINDS.contains(&setting) { self.type_defaults_in(id, space) }
+        else { self.setting_defaults_in(id, space) }
     }
     pub(crate) fn type_defaults_in(&self, id: u32, space: layer_core::color::RgbSpace) -> Result<BrushSnapshot, String> { Ok(in_space(self.type_defaults(id)?, space)) }
     pub(crate) fn type_defaults(&self, id: u32) -> Result<BrushSnapshot, String> {

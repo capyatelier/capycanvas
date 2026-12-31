@@ -447,7 +447,7 @@ pub const SETTINGS: &[(&str, &[Setting])] = &[
             .per_print(Target::ShiftAcross),
         share("alpha_threshold", S | M | F | L | P, 0.0, Number(|b| &mut b.rendering.alpha_threshold),
             "Cuts away the faint parts of the paint for a solid edge. With Overlap `glaze` or `maximum` the cut is this times Flow.")
-            .varies(P, |s| Setting { means: "Cuts away the faint parts of the paint for a solid edge.", ..s }).no_control(M | F | L, NOT_YET),
+            .varies(P, |s| Setting { means: "Cuts away the faint parts of the paint for a solid edge.", ..s }),
         switch("anti_aliasing", S | I | P, true, Switch(|b| &mut b.rendering.anti_aliasing), "Softens the jagged pixel steps along an edge.")
             .varies(I, |s| s.since(2)),
         choice("anti_aliasing_strength", S | I, "weak", words!(b => b.rendering.anti_aliasing_strength, AntiAliasingStrength { "weak" Weak, "medium" Medium, "strong" Strong }),
@@ -649,28 +649,26 @@ pub const SETTINGS: &[(&str, &[Setting])] = &[
     ]),
     ("Blend", &[
         choice("blend_kind", M, "soft", words!(b => b.blender.kind, BlenderKind { "soft" Soft, "bristle" Bristle, "knife" Knife }),
-            "What the brush does to the paint.")
-            .no_control(M, NOT_YET),
+            "What the brush does to the paint."),
         share("spread", M, 0.15, Number(|b| &mut b.blender.reach), "How far around the tip it gathers color.")
             .needs(&[One(Not("blend_kind", &["knife"]))]),
         number("blend_rate", M | F, "×", 0.0, 1000.0, 3.0, Number(|b| &mut b.blender.rate), "How quickly colors blend as you rub."),
         share("streaks", M, 0.0, Number(|b| &mut b.blender.character), "How streaky the blended paint looks."),
         share("streak_fineness", M, 0.0, Number(|b| &mut b.blender.scale), "How fine the streaks across the brush are.")
-            .needs(&[Any(&[&[On(&["streaks"])], &[Is("blend_kind", &["knife"]), Texture]])]).no_control(M, NOT_YET),
+            .needs(&[Any(&[&[On(&["streaks"])], &[Is("blend_kind", &["knife"]), Texture]])]),
         number("blend_pressure", M, "×", 0.0, 16.0, 1.4, Number(|b| &mut b.blender.pressure_gain), "How easily pressing pushes the blender into the paper.")
-            .needs(&[TEXTURED, TEXTURE_SHOWS]).no_control(M, NOT_YET),
+            .needs(&[TEXTURED, TEXTURE_SHOWS]),
         number("blend_contact_softness", M, "0.001 to 1", 0.001, 1.0, 0.1, Number(|b| &mut b.blender.engagement),
             "How softly the blending fades where the tip lifts off the paper.")
-            .needs(&[TEXTURED, TEXTURE_SHOWS]).no_control(M, NOT_YET),
+            .needs(&[TEXTURED, TEXTURE_SHOWS]),
         share("blend_rim", M, 0.4, Number(|b| &mut b.blender.recess), "How much less the rim of the tip blends than its middle.")
-            .needs(&[TEXTURED, TEXTURE_SHOWS]).no_control(M, NOT_YET),
+            .needs(&[TEXTURED, TEXTURE_SHOWS]),
         number("blend_lift", M, "×", 0.0, 16.0, 0.0, Number(|b| &mut b.blender.lift), "How much paint it wipes off the canvas.")
-            .needs(&[One(Is("blend_kind", &["soft"]))]).no_control(M, NOT_YET),
+            .needs(&[One(Is("blend_kind", &["soft"]))]),
     ]),
     ("Filter", &[
         choice("filter_kind", F, "blur", words!(b => b.blender.kind, BlenderKind { "blur" Blur, "sharpen" Sharpen, "texture" TextureKeeping, "hue" Hue, "comb" Comb, "marbling" Marbling, "dither" Dither, "painterly" Painterly, "crystal" Crystal, "scatter" Scatter }),
-            "How the brush changes the picture under it.")
-            .no_control(F, NOT_YET),
+            "How the brush changes the picture under it."),
         share("radius", F, 0.15, Number(|b| &mut b.blender.reach), "How far around each point it looks, compared with the brush.")
             .needs(&[One(Not("filter_kind", &["marbling"]))]),
         number("cell_size", F, "px", 1.0, 50.0, 1.0, Number(|b| &mut b.blender.cell_size), "The size of the dots or grains.")
@@ -699,7 +697,7 @@ pub const SETTINGS: &[(&str, &[Setting])] = &[
     ("Liquify", &[
         choice("liquify_mode", L, "push", words!(b => b.deform.mode, LiquifyMode { "push" Push, "twirl_counterclockwise" TwirlCounterclockwise, "twirl_clockwise" TwirlClockwise, "pinch" Pinch, "expand" Expand, "crystals" Crystals, "edge" Edge, "reconstruct" Reconstruct }),
             "What the brush does to the picture: pushes, twirls, pinches or expands it, breaks it into crystals, warps along edges, or restores it.")
-            .word_needs(&[("crystals", &[One(Above("distortion"))])]).no_control(L, NOT_YET),
+            .word_needs(&[("crystals", &[One(Above("distortion"))])]),
         share("strength", L, 0.5, Number(|b| &mut b.deform.strength), "How strongly each stamp warps the picture.")
             .per_stamp(Target::DeformStrength),
         share("momentum", L, 0.0, Number(|b| &mut b.deform.momentum), "Keeps the warp moving a little after you lift the pen.")

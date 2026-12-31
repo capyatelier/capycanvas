@@ -143,6 +143,7 @@ impl BrushSettingsFold {
         let id = own.unwrap_or(id);
         match id {
             "grain_depth" | "grain_depth@random" | "grain_fill_gaps" | "grain_interior_streaks" | "grain_edge_softness" | "grain_paper_tooth" | "paper_pressure"
+            | "blend_pressure" | "blend_contact_softness" | "blend_rim"
             | "grain_gaps_stay_empty" | "grain_depth_min" | "grain_depth_jitter" | "grain_contact_gain" | "grain_contact_contrast" | "grain_contact_rim_relief" | "grain_contact_rim_fade" => Self::Paint,
             _ => Self::Picture,
         }
@@ -2892,6 +2893,7 @@ pub(crate) struct BrushSettingsInput<'a> {
     pub default_textures: &'a [SavedBrushTexture; 2],
     pub default_brush_type: Option<BrushType>,
     pub default_style: &'a BrushSnapshot,
+    pub default_kinds: &'a BrushSnapshot,
     pub offers: &'a tool_settings::Offers<'a>,
     pub tip_library: &'a [crate::paper_library::PaperEntry],
     pub paper_library: &'a [crate::paper_library::PaperEntry],
@@ -3341,6 +3343,7 @@ pub(crate) fn view(
     let choice_sources = input.choices.iter().map(|choice| (choice, true, input.brush, input.defaults))
         .chain(dormant.choices.iter().map(|choice| (choice, false, dormant.brush, dormant.defaults)));
     for (&(home, ref option), enabled, brush, defaults) in choice_sources {
+        let defaults = if tool_settings::chooses_kind(option) { input.default_kinds } else { defaults };
         let Some(choice) = choice_view(home, option, enabled, brush, defaults) else { continue };
         let target = group(&mut sections, home, localizer);
         target.changed |= choice.changed;
@@ -4108,7 +4111,7 @@ fn aliases(id: &str) -> &'static [&'static str] {
         "watercolor_capacity" => &["capacity", "holds", "reservoir", "water", "watercolor"],
         "size_jitter" => &["jitter", "random size", "size jitter", "minimum diameter", "shape dynamics"],
         "rotation_jitter" => &["jitter", "random angle", "angle jitter", "rotation jitter"],
-        "streak_count" | "streak_strength" | "watercolor_ridge" => &["bristle", "hair", "streaks", "lines"],
+        "streak_count" | "streak_strength" | "streak_fineness" | "watercolor_ridge" => &["bristle", "hair", "streaks", "lines"],
         "point_softness" => &["softness", "point", "edge", "pencil"],
         "flip_x" => &["mirror", "horizontal", "random flip"],
         "flip_y" => &["mirror", "vertical", "random flip"],
@@ -4163,10 +4166,11 @@ fn aliases(id: &str) -> &'static [&'static str] {
         "grain_depth" => &["grain", "texture", "paper", "depth", "dry brush"],
         "grain_fill_gaps" => &["contact", "fill", "gaps", "texture", "load"],
         "grain_interior_streaks" => &["contact", "streaks", "ceiling", "interior", "bristles"],
-        "grain_edge_softness" => &["contact", "edge", "softness", "width"],
-        "grain_contact_rim_relief" | "grain_contact_rim_fade" => &["contact", "edge", "dry", "rim", "relief"],
-        "grain_contact_gain" | "paper_pressure" => &["contact", "gain", "fill", "pressure"],
+        "grain_edge_softness" | "blend_contact_softness" => &["contact", "edge", "softness", "width"],
+        "grain_contact_rim_relief" | "grain_contact_rim_fade" | "blend_rim" => &["contact", "edge", "dry", "rim", "relief"],
+        "grain_contact_gain" | "paper_pressure" | "blend_pressure" => &["contact", "gain", "fill", "pressure"],
         "grain_contact_contrast" => &["contact", "contrast", "tooth", "height"],
+        "blend_kind" | "liquify_mode" => &["type", "mode", "kind", "filter"],
         "blend_rate" => &["rate", "speed", "smudge", "strength"],
         "grain_texture_width" => &["follows stroke", "width", "span", "texture"],
         "grain_spread_with_pressure" => &["follows stroke", "spread", "pressure", "width"],
@@ -4179,7 +4183,7 @@ fn aliases(id: &str) -> &'static [&'static str] {
         "opacity" | "stamp_opacity" => &["transparency"],
         "angle" => &["rotation", "direction"],
         "smoothing_strength" => &["stabilizer", "stabilization", "streamline"],
-        "pull" | "watercolor_pull_scale" => &["pull", "pickup", "smudge", "mix"],
+        "pull" | "watercolor_pull_scale" | "blend_lift" => &["pull", "pickup", "smudge", "mix"],
         "charge_depletion" => &["depletion", "fade", "run out", "charge"],
         "wetness_jitter" => &["jitter", "wetness jitter", "random wetness"],
         "dilution" => &["water", "thin", "wet mix"],

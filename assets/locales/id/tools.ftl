@@ -343,6 +343,9 @@ tool-setting-edge-width = Lebar tepi
 
 
 tool-setting-grain-depth = Kekuatan tekstur
+tool-setting-paper-contact = Kontak kertas
+tool-setting-contact-softness = Kelembutan kontak
+tool-setting-blend-less-at-edges = Kurangi baur di tepi
 
 
 
@@ -512,6 +515,8 @@ brush-settings-texture-new-position = Posisi tekstur baru tiap goresan
 brush-settings-texture-keep-size = Pertahankan ukuran tekstur saat dimiringkan
 tool-setting-spread = Jangkauan
 tool-setting-streaks = Guratan
+tool-setting-fine-streaks = Guratan halus
+tool-setting-lift-paint = Angkat cat
 tool-setting-sharpness = Ketajaman
 tool-setting-texture-kept = Tekstur dipertahankan
 tool-setting-blend-lightness = Baurkan kecerahan
@@ -659,6 +664,8 @@ brush-settings-watercolor-tip-flat = Pipih
 brush-settings-watercolor-tip-mop = Mop
 brush-settings-watercolor-tip-rigger = Rigger
 brush-settings-watercolor-tip-filbert = Filbert
+brush-settings-blender-type = Jenis pembaur
+brush-settings-liquify-mode = Mode cairkan
 brush-settings-even-edge-fade = Pudar tepi merata
 brush-settings-tip-images = Gambar
 brush-settings-tip-import = Impor gambar ujung
@@ -795,6 +802,13 @@ tool-setting-about-watercolor-edge-softness = Seberapa lembut tepi sapuan.
 tool-setting-about-watercolor-tip = Bentuk bulu kuas saat menyentuh kertas.
 tool-setting-about-watercolor-character = Seberapa jelas bekas bulu kuas pada sapuan.
 tool-setting-about-streak-count = Berapa banyak bulu yang meninggalkan guratannya sendiri.
+tool-setting-about-blender-type = Cara kuas menggerakkan dan mencampur cat di bawahnya.
+tool-setting-about-liquify-mode = Cara kuas membengkokkan gambar di bawahnya.
+tool-setting-about-fine-streaks = Membagi guratan lebar menjadi garis sehalus rambut.
+tool-setting-about-lift-paint = Seberapa banyak cat yang terhapus dari layer saat digosok.
+tool-setting-about-paper-contact = Nilai lebih tinggi membaur lebih dalam ke tekstur dengan tekanan ringan.
+tool-setting-about-contact-softness = Nilai lebih tinggi membiarkan lebih banyak tekstur terlihat.
+tool-setting-about-blend-less-at-edges = Mempertahankan lebih banyak warna asli di tepi ujung kuas.
 tool-setting-about-streak-strength = Membuat jejak tiap helai bulu lebih menonjol.
 tool-setting-about-watercolor-ridge = Seberapa jelas bulu meninggalkan garis lebih gelap pada sapuan cat air.
 tool-setting-about-distortion = Membuat lengkungan kasar dan tidak rata.

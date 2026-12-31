@@ -450,6 +450,33 @@ fn draws_ink(brush: &BrushSnapshot) -> bool { crate::BrushType::of(brush) == Som
 
 fn retouches(brush: &BrushSnapshot) -> bool { matches!(brush.execution, BrushExecution::Clone | BrushExecution::Heal | BrushExecution::SpotHeal) }
 
+fn liquifies(brush: &BrushSnapshot) -> bool { brush.execution == BrushExecution::Liquify }
+
+fn set_blender_kind(brush: &mut BrushSnapshot, value: u8) -> bool {
+    let Some(kind) = BlenderKind::ALL.into_iter().find(|kind| *kind as u8 == value) else { return false };
+    if kind != brush.blender.kind && !kind.touches_paper() {
+        let own = layer_core::default_brush(profiles::blender(kind)).blender;
+        (brush.blender.character, brush.blender.scale, brush.blender.cell_size) = (own.character, own.scale, own.cell_size);
+    }
+    brush.blender.kind = kind;
+    true
+}
+
+pub(crate) const KINDS: [&str; 2] = ["blend_kind", "liquify_mode"];
+
+pub(crate) fn chooses_kind(option: &crate::ToolOption) -> bool { matches!(option, crate::ToolOption::Choice { id, .. } if KINDS.contains(id)) }
+
+fn set_liquify_mode(brush: &mut BrushSnapshot, value: u8) -> bool {
+    let Some((mode, preset)) = profiles::LIQUIFIERS.into_iter().find(|(mode, _)| *mode as u8 == value) else { return false };
+    if mode == LiquifyMode::Crystals && brush.deform.distortion == 0.0 { brush.deform.distortion = layer_core::default_brush(preset).deform.distortion; }
+    brush.deform.mode = mode;
+    true
+}
+
+fn rubbed_paper(brush: &mut BrushSnapshot) -> Option<&mut layer_core::BrushBlender> {
+    (blender(brush, BlenderKind::touches_paper) && brush.grain.is_some()).then_some(&mut brush.blender)
+}
+
 fn ink(brush: &mut BrushSnapshot) -> Option<&mut layer_core::BrushContact> { if draws_ink(brush) { brush.contact.as_mut() } else { None } }
 
 fn wet_contact(brush: &mut BrushSnapshot) -> Option<&mut layer_core::BrushContact> { if is_wash(brush) || draws_ink(brush) { brush.contact.as_mut() } else { None } }
@@ -862,6 +889,7 @@ impl ChoiceSetting {
 pub(crate) fn paints_with(brush: &BrushSnapshot, id: &str, choice: u8) -> bool {
     brush.is_stamp() || match id {
         "overlap" => [BrushAccumulation::Flow as u8, BrushAccumulation::Uniform as u8].contains(&choice),
+        "blend_kind" => BlenderKind::ALL.into_iter().any(|kind| kind as u8 == choice && kind.touches_paper() == brush.blender.kind.touches_paper()),
         _ => true,
     }
 }
@@ -1908,6 +1936,10 @@ pub(crate) static CHOICES: std::sync::LazyLock<Vec<ChoiceSetting>> = std::sync::
 });
 
 const OWN_CHOICES: &[ChoiceSetting] = &[
+    ChoiceSetting { id: "blend_kind", label: MessageId::BRUSH_SETTINGS_BLENDER_TYPE, home: SettingHome::Blender, toggle: false, applicable: |b| b.execution == BrushExecution::Smudge,
+        options: || BlenderKind::ALL.map(|kind| (kind as u8, crate::tools::preset_label(profiles::blender(kind)))).into(), get: |b| b.blender.kind as u8, set: set_blender_kind },
+    ChoiceSetting { id: "liquify_mode", label: MessageId::BRUSH_SETTINGS_LIQUIFY_MODE, home: SettingHome::Liquify, toggle: false, applicable: liquifies,
+        options: || profiles::LIQUIFIERS.map(|(mode, preset)| (mode as u8, crate::tools::preset_label(preset))).into(), get: |b| b.deform.mode as u8, set: set_liquify_mode },
     ChoiceSetting { id: "straight_edge", label: MessageId::BRUSH_SETTINGS_EVEN_EDGE_FADE, home: SettingHome::Tip, toggle: true, applicable: |b| draws_ink(b) || retouches(b), options: Vec::new,
         get: |b| u8::from(b.contact.is_some_and(|contact| contact.linear_edge)), set: |b, v| { b.contact.get_or_insert_default().linear_edge = v == 1; true } },
     ChoiceSetting { id: EVEN_ENDS, label: MessageId::BRUSH_SETTINGS_EVEN_ENDS, home: SettingHome::Smoothing, toggle: true, applicable: has_taper, options: Vec::new,
@@ -2239,6 +2271,7 @@ pub(crate) fn is_basic(id: &str, preset: u32, brush: &BrushSnapshot) -> bool {
 pub(crate) fn stays_folded(id: &str, brush: &BrushSnapshot) -> bool {
     match id {
         "grain_contact_gain" | "grain_contact_contrast" | "grain_contact_rim_fade" | "streak_count" | "watercolor_ridge" | "point_softness"
+        | "blend_kind" | "liquify_mode" | "streak_fineness" | "blend_lift" | "blend_pressure" | "blend_contact_softness" | "blend_rim"
         | "straight_edge" | "streak_strength" | "edge_scale_px" | "ink_depletion" | "paper_pressure" | "watercolor_flow" | "watercolor_pull_scale" => true,
         "edge_roughness" => !has_relative_blots(brush),
         "blend_mode" | "overlap" => !brush.is_stamp(),
@@ -2433,6 +2466,9 @@ pub(crate) fn blocked(id: &str, brush: &BrushSnapshot) -> Option<Blocked> {
             _ => {}
         }
     }
+    if id == "streak_fineness" && brush.blender.character <= 0.0 && !(brush.blender.kind == BlenderKind::Knife && brush.grain.is_some()) {
+        return Some(Above(MessageId::TOOL_SETTING_STREAKS, "0 %"));
+    }
     if id == "straight_edge" && brush.hardness >= 1.0 { return Some(Below(MessageId::TOOL_SETTING_HARDNESS, "100 %")); }
     if !brush.is_stamp() { return blocked_texture(id, brush); }
     let zero = |id: &str| value(brush, id).is_none_or(|value| value <= 0.0) && !senses(id, brush);
@@ -2555,6 +2591,13 @@ pub(crate) fn about(id: &str) -> Option<MessageId> {
         "stamp_opacity" => MessageId::TOOL_SETTING_ABOUT_DAB_OPACITY,
         EVEN_ENDS => MessageId::TOOL_SETTING_ABOUT_EVEN_ENDS,
         "straight_edge" => MessageId::TOOL_SETTING_ABOUT_EVEN_EDGE_FADE,
+        "blend_kind" => MessageId::TOOL_SETTING_ABOUT_BLENDER_TYPE,
+        "liquify_mode" => MessageId::TOOL_SETTING_ABOUT_LIQUIFY_MODE,
+        "streak_fineness" => MessageId::TOOL_SETTING_ABOUT_FINE_STREAKS,
+        "blend_lift" => MessageId::TOOL_SETTING_ABOUT_LIFT_PAINT,
+        "blend_pressure" => MessageId::TOOL_SETTING_ABOUT_PAPER_CONTACT,
+        "blend_contact_softness" => MessageId::TOOL_SETTING_ABOUT_CONTACT_SOFTNESS,
+        "blend_rim" => MessageId::TOOL_SETTING_ABOUT_BLEND_LESS_AT_EDGES,
         "streak_strength" => MessageId::TOOL_SETTING_ABOUT_STREAK_STRENGTH,
         "edge_scale_px" => MessageId::TOOL_SETTING_ABOUT_BLOT_SIZE_PIXELS,
         "ink_depletion" => MessageId::TOOL_SETTING_ABOUT_PAINT_FADE,
@@ -3300,7 +3343,7 @@ const OWN_DEFINITIONS: &[Definition] = &[
         |b| Some(b.shape.follow_tilt), |b, v| follow(b, v, |shape| &mut shape.follow_tilt)).editor().neutral(0.0),
     Definition::field("follow_twist", MessageId::TOOL_SETTING_FOLLOW_TWIST, SettingHome::Tip, NumericControl::percent, |b| Some(&mut b.shape.follow_twist)).editor().neutral(0.0),
     Definition::field("tilt_gradation", MessageId::BRUSH_SETTINGS_TILT_GRADATION, SettingHome::Tip, NumericControl::percent, |b| b.is_stamp().then_some(&mut b.shape.tilt_gradation)).neutral(0.0),
-    Definition::field("alpha_threshold", MessageId::BRUSH_SETTINGS_THRESHOLD, SettingHome::Blending, NumericControl::percent, |b| b.is_stamp().then_some(&mut b.rendering.alpha_threshold)).neutral(0.0),
+    Definition::field("alpha_threshold", MessageId::BRUSH_SETTINGS_THRESHOLD, SettingHome::Blending, NumericControl::percent, |b| (b.is_stamp() || liquifies(b) || b.execution == BrushExecution::Smudge).then_some(&mut b.rendering.alpha_threshold)).neutral(0.0),
     Definition::field("paint", MessageId::TOOL_SETTING_PAINT, SettingHome::Mixing, NumericControl::percent, |b| (!b.is_stamp() && mixes_color(b)).then_some(&mut b.wet_mix.amount_of_paint)),
     Definition::field("dilution", MessageId::TOOL_SETTING_DILUTION, SettingHome::Mixing, NumericControl::percent, |b| mixes_color(b).then_some(&mut b.wet_mix.dilution)),
     Definition::field("charge", MessageId::TOOL_SETTING_CHARGE, SettingHome::Mixing, NumericControl::percent, |b| b.is_stamp().then_some(&mut b.wet_mix.charge)).editor().neutral(1.0),
@@ -3319,6 +3362,14 @@ const OWN_DEFINITIONS: &[Definition] = &[
     Definition::field("blend_rate", MessageId::TOOL_SETTING_BLEND_RATE, SettingHome::Blender, blending_speed, |b| blender(b, |_| true).then_some(&mut b.blender.rate)),
     Definition::field("spread", MessageId::TOOL_SETTING_SPREAD, SettingHome::Blender, NumericControl::percent, |b| blender(b, |kind| !matches!(kind, BlenderKind::Knife | BlenderKind::Marbling)).then_some(&mut b.blender.reach)),
     Definition::field("streaks", MessageId::TOOL_SETTING_STREAKS, SettingHome::Blender, NumericControl::percent, |b| blender(b, |kind| matches!(kind, BlenderKind::Soft | BlenderKind::Bristle | BlenderKind::Knife)).then_some(&mut b.blender.character)),
+    Definition::field("streak_fineness", MessageId::TOOL_SETTING_FINE_STREAKS, SettingHome::Blender, NumericControl::percent, |b| blender(b, BlenderKind::touches_paper).then_some(&mut b.blender.scale)).editor().neutral(0.0),
+    Definition::field("blend_lift", MessageId::TOOL_SETTING_LIFT_PAINT, SettingHome::Blender,
+        || from_table(Engine::Blend, "blend_lift", NumericControl { soft_max: 4.0, ..NumericControl::percent() }), |b| blender(b, BlenderKind::lifts).then_some(&mut b.blender.lift)).editor().neutral(0.0),
+    Definition::field("blend_pressure", MessageId::TOOL_SETTING_PAPER_CONTACT, SettingHome::Texture,
+        || from_table(Engine::Blend, "blend_pressure", NumericControl::percent()), |b| rubbed_paper(b).map(|blender| &mut blender.pressure_gain)).editor().neutral(1.4),
+    Definition::field("blend_contact_softness", MessageId::TOOL_SETTING_CONTACT_SOFTNESS, SettingHome::Texture,
+        || from_table(Engine::Blend, "blend_contact_softness", NumericControl::percent()), |b| rubbed_paper(b).map(|blender| &mut blender.engagement)).editor().neutral(0.1),
+    Definition::field("blend_rim", MessageId::TOOL_SETTING_BLEND_LESS_AT_EDGES, SettingHome::Texture, NumericControl::percent, |b| rubbed_paper(b).map(|blender| &mut blender.recess)).editor().neutral(0.4),
     Definition::field("sharpness", MessageId::TOOL_SETTING_SHARPNESS, SettingHome::Blender, four_times, |b| blender(b, |kind| kind == BlenderKind::Sharpen).then_some(&mut b.blender.character)),
     Definition::field("texture_kept", MessageId::TOOL_SETTING_TEXTURE_KEPT, SettingHome::Blender, NumericControl::percent, |b| blender(b, |kind| kind == BlenderKind::TextureKeeping).then_some(&mut b.blender.character)),
     Definition::field("blend_lightness", MessageId::TOOL_SETTING_BLEND_LIGHTNESS, SettingHome::Blender, NumericControl::percent, |b| blender(b, |kind| kind == BlenderKind::Hue).then_some(&mut b.blender.character)),
@@ -3550,7 +3601,7 @@ pub(crate) fn edit_value(brush: &BrushSnapshot, id: &str, value: f32) -> Result<
         let mut next = brush.clone();
         let option = (value.fract() == 0. && (0. ..=255.).contains(&value)).then_some(value as u8);
         let offered = |option: u8| if choice.toggle { option <= 1 } else {
-            let options = if matches!(choice.id, "grain_placement" | "grain_mode") { choice.options_for(brush) } else { (choice.options)() };
+            let options = if matches!(choice.id, "grain_placement" | "grain_mode" | "blend_kind") { choice.options_for(brush) } else { (choice.options)() };
             options.iter().any(|(v, _)| *v == option)
                 || (choice.id == "second_mode" && RETIRED_SECOND_MODES.contains(&option))
                 || (choice.id == "grain_mode" && brush.shape.amplitude_law == layer_core::AmplitudeLaw::OneSided

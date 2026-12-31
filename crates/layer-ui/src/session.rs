@@ -8996,9 +8996,8 @@ impl<R: CanvasRenderer> UiSession<R> {
         } else {
             self.state.brush.preset
         };
-        let brush = self.tools.setting_defaults_in(preset, layer_core::color::RgbSpace::Srgb).ok()?;
         let stored = tool_settings::stored(id, self.engine.configured_brush());
-        tool_settings::value(&brush, stored)
+        tool_settings::value(&self.tools.defaults_of(preset, stored, layer_core::color::RgbSpace::Srgb).ok()?, stored)
     }
 
     pub(crate) fn option_reset_plan(&self, option: &ToolOption) -> Option<control_offers::ResetPlan> {
@@ -9399,13 +9398,15 @@ impl<R: CanvasRenderer> UiSession<R> {
 
     fn changed_choices(&self) -> Vec<(&'static str, std::sync::Arc<str>, UiAction)> {
         if self.layer_interaction.tool != LayerCanvasTool::Paint { return Vec::new(); }
-        let Ok(defaults) = self.tools.setting_defaults_in(self.state.brush.preset, self.engine.document().composition().color.space) else { return Vec::new() };
+        let (preset, space) = (self.state.brush.preset, self.engine.document().composition().color.space);
+        let (Ok(defaults), Ok(kinds)) = (self.tools.setting_defaults_in(preset, space), self.tools.type_defaults_in(preset, space)) else { return Vec::new() };
         let brush = self.engine.configured_brush();
         let mixing = tool_settings::color_mixing_visible_for(self.state.brush.base, brush).then(|| self.color_mixing_choice());
         self.state.tool_extra.iter().chain(&mixing)
             .filter_map(|option| {
-                let (id, changed, tooltip) = crate::brush_settings::choice_default(option, brush, &defaults, self.tools.overrides.get(&self.state.brush.preset), &self.state.localization)?;
-                let default = crate::brush_settings::default_item(option, &defaults)?;
+                let defaults = if tool_settings::chooses_kind(option) { &kinds } else { &defaults };
+                let (id, changed, tooltip) = crate::brush_settings::choice_default(option, brush, defaults, self.tools.overrides.get(&preset), &self.state.localization)?;
+                let default = crate::brush_settings::default_item(option, defaults)?;
                 changed.then(|| (id, tooltip, default.action.clone()))
             })
             .collect()

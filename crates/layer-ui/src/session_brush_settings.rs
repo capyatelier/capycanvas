@@ -1688,10 +1688,10 @@ impl<R: CanvasRenderer> UiSession<R> {
     }
 
     fn setting_reset(&self, preset: u32, id: &str) -> Result<(tool_settings::SettingEdits, Vec<crate::BrushCurveKey>), String> {
-        let defaults = self.tools.setting_defaults_in(preset, layer_core::color::RgbSpace::Srgb)?;
         let brush = self.engine.configured_brush();
         let raw_base = tool_settings::base_setting(id);
         let base = tool_settings::stored(raw_base, brush);
+        let defaults = self.tools.defaults_of(preset, base, layer_core::color::RgbSpace::Srgb)?;
         if !self.tool_setting_offered(base) && self.bound_setting(base).is_none() { return Err("This setting is not used by the selected tool".into()); }
         let responses: Vec<_> = tool_settings::dynamics_of(base).map(|entry| entry.id).chain(words::parts_of(base).flat_map(words::PenPart::parts))
             .filter(|&entry| raw_base == id || entry == id).collect();
@@ -2074,6 +2074,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             default_textures: &default_textures,
             default_brush_type,
             default_style: &base_defaults,
+            default_kinds: &raw_defaults,
             offers: &offers,
             tip_library,
             paper_library,

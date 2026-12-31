@@ -26,8 +26,9 @@ fn plain_part(engine: Engine, shape: Shape) -> Part {
     let rules = matches!(engine, Engine::Stamp | Engine::Ink | Engine::DryMedia).then(|| size(Input::Pressure)).into_iter().collect();
     let image = || TipImage { id: "image".into(), image: PICTURE.into(), color: None, when: BTreeMap::new(), weight: None, rules: Vec::new() };
     let tip = Tip { shape, order: None, images: (shape == Shape::Images).then(image).into_iter().collect(), second_color: None };
+    let settings = (engine == Engine::Liquify).then_some(("distortion", Value::Number(0.5))).into_iter().collect();
     let texture = engine.textured().then(|| Texture { id: "texture".into(), picture: Picture::Image(PICTURE.into()), color: None });
-    Part { id: "main".into(), engine, settings: BTreeMap::new(), procreate: BTreeMap::new(), curves: BTreeMap::new(), tip, texture, rules }
+    Part { id: "main".into(), engine, settings, procreate: BTreeMap::new(), curves: BTreeMap::new(), tip, texture, rules }
 }
 
 fn preset(engine: Engine) -> u32 {
@@ -308,4 +309,21 @@ fn a_saved_number_never_switches_on_a_part_the_brush_has_off() {
             if let Ok(brush) = tools.brush(preset as u32) { assert_eq!(parts(&brush), plain, "{preset:?} {id}"); }
         }
     }
+}
+
+#[test]
+fn another_filter_brings_its_own_effect_and_another_blender_keeps_the_brushs() {
+    use layer_core::{BlenderKind as Kind, LiquifyMode as Mode};
+    let kinds = |brush: &BrushSnapshot| tool_settings::choice("blend_kind").unwrap().options_for(brush).len();
+    let with = |brush: &BrushSnapshot, kind: Kind| edited(brush, "blend_kind", f32::from(kind as u8));
+    let [blur, sharpen, soft, push] = [Preset::Blur, Preset::Sharpen, Preset::SoftBlender, Preset::LiquifyPush].map(crate::tools::defaults);
+    assert_eq!((kinds(&blur), kinds(&soft)), (10, 3));
+    let sharp = with(&blur, Kind::Sharpen).blender;
+    assert_eq!((sharp.kind, sharp.character, sharp.reach, sharp.rate), (Kind::Sharpen, sharpen.blender.character, blur.blender.reach, blur.blender.rate));
+    assert!(sharp.character > 0.0);
+    let gentle = edited(&with(&blur, Kind::Sharpen), "sharpness", 0.5);
+    assert_eq!(with(&gentle, Kind::Sharpen), gentle);
+    assert_eq!(with(&soft, Kind::Bristle).blender, layer_core::BrushBlender { kind: Kind::Bristle, ..soft.blender });
+    assert!(tool_settings::edit_value(&soft, "blend_kind", f32::from(Kind::Blur as u8)).is_err());
+    assert!(edited(&push, "liquify_mode", f32::from(Mode::Crystals as u8)).deform.distortion > 0.0);
 }
