@@ -1266,6 +1266,7 @@ fn selection_popover_anchor(
 fn menu_style_for_submenu(mut style: ctk::MenuStyle) -> ctk::MenuStyle {
     style.anchor_align = ctk::PlacementAlign::Start;
     style.anchor_gap = style.submenu_gap;
+    style.has_pointer = false;
     style
 }
 

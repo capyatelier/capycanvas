@@ -10697,5 +10697,13 @@ mod tests {
         let popup = host.active_menu_popup().expect("Mask side submenu");
         assert!((popup.anchor_rect.x - out0.bounds().x).abs() < 0.01 && (popup.anchor_rect.max_x() - out0.bounds().max_x()).abs() < 0.01,
             "side submenu follows held popover rect: {:?} vs {:?}", popup.anchor_rect, out0.bounds());
+        let sub_scene = host.build_scene(vp, 1.0, Some(true), rev + 22);
+        let sub_out = popover_outline(&sub_scene.scene).expect("Mask submenu outline");
+        assert!(sub_out.rect.x >= out0.rect.max_x() - 1.0, "submenu outline is to the right of the list: {:?} vs {:?}", sub_out.rect, out0.rect);
+        assert_eq!(sub_out.pointer, None, "selection list submenu draws no pointer triangle");
+        let refreshed_scene = sync_sel(&mut s, &mut host, &mut snap, &mut rev, vec![]);
+        let refreshed_out = popover_outline(&refreshed_scene.scene).expect("refreshed Mask submenu outline");
+        assert!(refreshed_out.rect.x >= out0.rect.max_x() - 1.0);
+        assert_eq!(refreshed_out.pointer, None, "refreshed selection list submenu draws no pointer triangle");
     }
 }
