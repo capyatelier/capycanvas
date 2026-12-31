@@ -610,6 +610,25 @@ fn eraser_drawer_block_and_soft_presets_and_native_pick_update_remembered_eraser
 }
 
 #[test]
+fn eraser_button_erases_when_an_own_set_also_holds_an_eraser() {
+    let (eraser, charcoal) = (DefaultBrushPreset::Eraser as u32, DefaultBrushPreset::Charcoal as u32);
+    let mut s = session(Platform::Gtk);
+    adopt_preset(&mut s, WorkspacePreset::Painter);
+    let copy = s.try_mutate_session(|m| m.tools.duplicate(eraser, m.localization)).unwrap();
+    s.dispatch(UiAction::BrushLibrary { action: BrushLibraryAction::NewSet { tool: Tool::Eraser } }).unwrap();
+    let own = ResolvedLibrary::of(&s.tools).sets_of(Tool::Eraser).iter().copied().find(|set| set.is_own()).unwrap();
+    s.dispatch(UiAction::BrushLibrary { action: BrushLibraryAction::MoveBrushes { ids: [copy].into(), destination: own, index: None } }).unwrap();
+
+    let id = s.header_view().items.iter().find(|item| item.resolved_control == Some(ToolbarControl::Command { command: CommandId::Eraser })).unwrap().id;
+    for last in [eraser, copy] {
+        s.dispatch(UiAction::SelectBrush { id: last }).unwrap();
+        s.dispatch(UiAction::SelectBrush { id: charcoal }).unwrap();
+        s.dispatch(UiAction::ActivateHeaderItem { id }).unwrap();
+        assert_eq!((s.state().brush.tool, s.state().brush.preset), (Tool::Eraser, last));
+    }
+}
+
+#[test]
 fn eraser_drawer_chamois_blends_while_erasing_and_its_copies_erase_until_their_type_changes() {
     let chamois = DefaultBrushPreset::Chamois as u32;
     let loc = Localizer::shared(UiLanguage::English);

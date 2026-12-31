@@ -326,10 +326,9 @@ impl ToolControlGroup {
             ),
             Self::Navigation => matches!(variant, ToolVariant::Command { command: CommandId::Hand | CommandId::RotateView }),
             Self::Selection => matches!(variant, ToolVariant::Command { command } if SelectionTool::ALL.iter().any(|t| t.command() == command)),
+            Self::Brush(Tool::Eraser) if variant == command(CommandId::Eraser) => true,
             Self::Brush(tool) => if self.uses_sets_in(&faces.resolved) {
                 variant_set.is_some_and(|s| faces.resolved.set_has_tool(s, tool))
-            } else if tool == Tool::Eraser && variant == command(CommandId::Eraser) {
-                true
             } else if let ToolVariant::BrushPreset { id } = variant {
                 faces.brush_face(id).is_some_and(|f| if tools::is_retouching(tool) { f.tool == tool } else { faces.brush_memory_tool(id, tool) == tool })
             } else {
