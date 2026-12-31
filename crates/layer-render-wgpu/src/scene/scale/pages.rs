@@ -597,6 +597,7 @@ impl std::ops::Deref for Held {type Target=Image;fn deref(&self)->&Image {&self.
 impl Held {
     #[cfg(test)]
     pub(super) fn image(&self)->&Arc<Image> {&self.image}
+    pub(super) fn into_pin(self)->Arc<crate::residency::RetentionPin> {self.pin}
     pub(super) fn track(self,encoder:&submission::CommandEncoder) {encoder.hold(self.pin);}
     pub(super) fn stamp(&self)->(usize,u64) {(Arc::as_ptr(&self.image) as usize,self.written_at)}
 }
@@ -1323,6 +1324,7 @@ impl Store {
         let unwanted=self.pages.iter().filter(|(_,page)|page.unwanted()).map(|(key,_)|key.clone()).collect::<Vec<_>>();
         self.release_unwanted(&unwanted);
     }
+    pub(super) fn inputs_empty(&self)->bool {self.inputs.is_empty()}
     pub(super) fn park(&mut self,kept:impl Fn(&Key)->bool) {
         self.inputs.clear();
         self.release_except(kept);
@@ -2620,6 +2622,13 @@ impl Cache {
     pub(super) fn requeue_keyless_cells(&self) {
         let mut cells=self.cells.lock().unwrap();
         for cell in cells.cells.iter_mut().filter(|cell|cell.shown.as_ref().is_some_and(|shown|shown.recorded.is_none())) {cell.invalidate();}
+    }
+    pub(super) fn requeue_pending_cells(&self) {
+        let mut cells=self.cells.lock().unwrap();
+        for cell in cells.cells.iter_mut().filter(|cell|!cell.derived) {
+            cell.release();
+            if !cell.current || cell.queued || !cell.waits.is_empty() {cell.wait=None;cell.waits.clear();cell.queued=true;}
+        }
     }
     pub(super) fn has_direct_cells(&self)->bool {
         self.cells.lock().unwrap().cells.iter().any(|cell|cell.shown.as_ref().is_some_and(|shown|shown.direct))
@@ -4230,6 +4239,17 @@ pub(super) mod query_tests {
             assert!(next.presented_page(visible).is_some_and(|page|page.covers_view()),"finished {finished}: zooming out keeps a picture that covers the view under the first cells of the new window");
             assert!(next.presented_page(near).is_some_and(|page|page.covers_view()==finished),"finished {finished}: only the finished part stands in");
         }
+        let whole=PixelRect::full(extent);
+        let zoomed_out=FramePacket {view:layer_render::ViewState {width_px:extent[0]/2,height_px:extent[1]/2,document_to_surface:[0.5,0.,0.,0.5,0.,0.]},..frame};
+        let mut detailed=Cache::new(&renderer,Request {plan:display_mips::Plan::window(extent,0,near),evaluation:Evaluation::Display},document.scene().order().len());
+        write_cells(frame,&mut detailed,&mut renderer,&mut encoder,&mut commands,usize::MAX);
+        write_cells(frame,detailed.overview.as_deref_mut().unwrap(),&mut renderer,&mut encoder,&mut commands,usize::MAX);
+        let (mut next,_)=Cache::select(Some(detailed),&renderer,zoomed_out,Request {plan:display_mips::Plan::at(extent,1),evaluation:Evaluation::Display});
+        write_cells(zoomed_out,&mut next,&mut renderer,&mut encoder,&mut commands,1);
+        next.release_previous(&renderer,zoomed_out);
+        assert!(next.presented_page(whole).is_some_and(|page|page.covers_view()),"zooming out shows the old overview under the first cells");
+        next.surrender(&renderer.source_tiles.borrow(),&renderer.device,&renderer.queue);
+        assert!(next.presented_page(whole).is_some_and(|page|page.covers_view()),"giving up memory keeps the overview that covers the zoomed-out view");
         let plan=display_mips::Plan::window(extent,1,PixelRect::new(0,0,1024,512));
         let mut shown=Cache::new(&renderer,Request {plan,evaluation:Evaluation::Display},document.scene().order().len());
         write_cells(frame,&mut shown,&mut renderer,&mut encoder,&mut commands,1);

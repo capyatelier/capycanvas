@@ -36,6 +36,7 @@ impl Heap {
         Batch::joined(retiring.iter().cloned())
     }
     pub(crate) fn evict(&self, bytes: u64, class: Class) -> u64 { self.mark(bytes, |demand, epoch| demand.keeps_from(epoch, class)) }
+    pub(crate) fn evict_all(&self) -> u64 { self.mark(u64::MAX, |_, _| false) }
     pub(crate) fn evictable(&self, class: Class) -> u64 {
         let (epoch, queue) = (self.epoch(), self.queue.lock().unwrap());
         let offered = queue.entries.iter().filter_map(|entry| Some((entry.sequence, entry.lease.upgrade()?))).collect::<Vec<_>>();

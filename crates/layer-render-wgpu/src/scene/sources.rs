@@ -923,18 +923,17 @@ impl AcceptedInputs {
         let witnesses=resident_witnesses(self.decisions.0.into_values());
         encoder.hold((placements,witnesses));
     }
-    pub(crate) fn release(self,sources:&DecodedTiles,device:&crate::PipelineDevice,queue:&wgpu::Queue,in_flight:bool) {
+    pub(crate) fn release(self,sources:&DecodedTiles,device:&crate::PipelineDevice,queue:&wgpu::Queue,in_flight:bool)->bool {
         let Self {leases,placements,decisions,..}=self;
         sources.consumed_leases(&leases);
-        if !in_flight {return;}
-        let pins=leases.into_iter().map(|lease|(lease.owner,lease._encoded)).collect::<Vec<_>>();
-        let witnesses=resident_witnesses(decisions.0.into_values());
-        if pins.is_empty() && witnesses.is_empty() && placements.is_empty() {return;}
-        let hold=sources.decoded.heap().retire();
-        device.on_queue_done(queue,move|| {
-            drop((pins,placements,witnesses));
-            drop(hold);
-        });
+        let released=!leases.is_empty() || !placements.is_empty()
+            || decisions.0.values().flat_map(|(_,choices)|choices.iter().flatten()).any(|choice|matches!(choice,Selected::Resident(..)));
+        if released && in_flight {
+            let pins=leases.into_iter().map(|lease|(lease.owner,lease._encoded)).collect::<Vec<_>>();
+            let (witnesses,hold)=(resident_witnesses(decisions.0.into_values()),sources.decoded.heap().retire());
+            device.on_queue_done(queue,move|| {drop((pins,placements,witnesses));drop(hold);});
+        }
+        released
     }
     #[expect(clippy::too_many_arguments,reason="A contact refresh names its scene, target, planes, tiles and the brush's persistent writes")]
     pub(in crate::scene) fn refresh_contact(&mut self,r:&WgpuRasterizer,scene:SceneView<'_>,target:SourceTarget,planes:&[RasterPlane],tiles:std::collections::BTreeSet<[u32;2]>,
@@ -1833,6 +1832,7 @@ impl DecodedTiles {
         #[cfg(target_arch="wasm32")]
         for value in retired { owner.send(value); }
     }
+    pub(crate) fn heap(&self) -> &Arc<crate::residency::Heap> { self.decoded.heap() }
     pub(crate) fn retired_tier(&self)->Arc<crate::residency::Tier> {self.retired_bytes.clone()}
     pub(crate) fn flush_retired(&mut self, encoder: &mut crate::submission::CommandEncoder) {
         if self.retiring.is_empty() { return; }
@@ -1898,6 +1898,10 @@ impl DecodedTiles {
     #[cfg(test)]
     pub(crate) fn format_slots(&self, format: wgpu::TextureFormat) -> usize {
         self.slots.iter().filter(|slot| slot.layer.format() == format).count()
+    }
+    #[cfg(test)]
+    pub(crate) fn prepared_texture(&self, source: &Arc<SourceImage>, coordinate: [u32; 2]) -> Option<TileTexture> {
+        self.keyed(&Key::Image(Arc::downgrade(source), coordinate)).filter(|slot| slot.ready()).map(|slot| slot.layer.texture())
     }
     fn prepared_slot(&self, key: &Key) -> Option<&wgpu::TextureView> {
         let slot = self.keyed(key).filter(|slot| slot.ready())?;

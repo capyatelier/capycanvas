@@ -3,7 +3,7 @@ pub(crate) mod pipelines;
 pub(crate) mod pool;
 pub(crate) mod qualify;
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 #[cfg(test)]
 mod live_edit_tests;
 

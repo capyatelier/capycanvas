@@ -64,7 +64,7 @@ impl Entry {
     }
 }
 #[cfg(target_arch="wasm32")]
-type RetiredEntry=(Entry,Option<crate::residency::Hold>,Arc<AtomicBool>);
+type RetiredEntry=(Entry,[Option<crate::residency::Hold>;2],Arc<AtomicBool>);
 #[cfg(target_arch="wasm32")]
 struct Landed(Arc<AtomicBool>,crate::residency::Wake);
 #[cfg(target_arch="wasm32")]
@@ -181,26 +181,38 @@ impl MovingImages {
         entry.offer();
     }
     fn idle(&self)->bool {self.entries.is_empty() && self.retiring.used()==0}
-    fn retire(&mut self,mut entry:Entry,encoder:&mut crate::submission::CommandEncoder) {
+    fn retire(&mut self,mut entry:Entry,hold:Option<crate::residency::Hold>,encoder:&mut crate::submission::CommandEncoder) {
         self.evictions+=1;
         entry.lease.hold();
         entry.charges[0]=self.retiring.charge(entry.charges[0].bytes());
-        let batch=entry.lease.take_batch();
+        let holds=[entry.lease.take_batch(),hold];
         #[cfg(not(target_arch="wasm32"))]
-        encoder.retire((entry,batch));
+        encoder.retire((entry,holds));
         #[cfg(target_arch="wasm32")]
         {
             let reaper=self.reaper.get_or_insert_with(||crate::scene::sources::WebRetirement::new(|(_,_,landed):&RetiredEntry|landed.load(Ordering::Acquire)));
             let landed=Arc::new(AtomicBool::new(false));
             encoder.hold(Landed(landed.clone(),reaper.release_wake()));
-            reaper.send((entry,batch,landed));
+            reaper.send((entry,holds,landed));
         }
+    }
+    pub(crate) fn cancel_partial(&mut self,encoder:&mut crate::submission::CommandEncoder)->u64 {
+        let (ready,partial):(Vec<_>,Vec<_>)=std::mem::take(&mut self.entries).into_iter().partition(Entry::ready);
+        self.entries=ready;
+        let mut bytes=partial.iter().map(Entry::storage_bytes).sum::<u64>();
+        if !partial.is_empty() {
+            let hold=self.live.heap().retire();
+            for entry in partial {self.retire(entry,Some(hold.clone()),encoder);}
+            self.planned=None;encoder.retain_resources();
+        }
+        if self.idle() && let Some((_,charge))=self.work.take() {bytes+=charge.bytes();}
+        bytes
     }
     pub(crate) fn retire_evicted(&mut self,encoder:&mut crate::submission::CommandEncoder)->u64 {
         let mut bytes=0;
         if self.evicted.swap(false,Ordering::AcqRel) {
             for entry in std::mem::take(&mut self.entries) {
-                if entry.lease.evicted() {bytes+=entry.storage_bytes();self.retire(entry,encoder);} else {self.entries.push(entry);}
+                if entry.lease.evicted() {bytes+=entry.storage_bytes();self.retire(entry,None,encoder);} else {self.entries.push(entry);}
             }
             if bytes!=0 {self.planned=None;}
         }
@@ -312,7 +324,7 @@ impl MovingImages {
             let requested=targets.iter().enumerate().any(|(index,target)|entry.matches_plan(target)
                 || (!ready[index] && !entry.root && !target.root && entry.matches(target.request.id,&target.request.source)
                     && entry.image.texture.format()==target.request.format));
-            if !changed && requested {entry.plan();self.entries.push(entry);} else {self.retire(entry,encoder);}
+            if !changed && requested {entry.plan();self.entries.push(entry);} else {self.retire(entry,None,encoder);}
         }
         targets.retain(|target|!self.entries.iter().any(|entry|entry.matches_plan(target)));
         if targets.is_empty() && self.idle() {self.work=None;}
@@ -321,7 +333,7 @@ impl MovingImages {
         if bytes>budget {
             let entries=std::mem::take(&mut self.entries);
             for entry in entries {
-                if entry.requested {self.entries.push(entry);} else {self.retire(entry,encoder);}
+                if entry.requested {self.entries.push(entry);} else {self.retire(entry,None,encoder);}
             }
             self.allocation_waiting=self.retiring.used()!=0;
             return Ok(MipPlan {targets:Vec::new(),waiting:self.allocation_waiting});
@@ -384,7 +396,7 @@ impl MovingImages {
         }
         let entries=std::mem::take(&mut self.entries);
         for entry in entries {
-            if !entry.ready() && !entry.requested {self.retire(entry,encoder);} else {self.entries.push(entry);}
+            if !entry.ready() && !entry.requested {self.retire(entry,None,encoder);} else {self.entries.push(entry);}
         }
         replacements.iter().for_each(Entry::plan);
         self.entries.extend(replacements);

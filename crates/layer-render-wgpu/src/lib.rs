@@ -1917,10 +1917,13 @@ impl WgpuRasterizer {
     }
     fn scratch_floor(&self,cache:Option<&scene::scale::Cache>)->usize {cache.filter(|_|self.warm.is_none()).map_or(0,scene::scale::Cache::scratch_images)}
     pub(crate) fn retire_scratch(&mut self,scene:Option<&mut scene::Scene>,cache:Option<&mut scene::scale::Cache>,encoder:&mut submission::CommandEncoder)->Option<residency::Batch> {
-        let keep=self.scratch_floor(cache.as_deref());
+        self.retire_scratch_keeping(scene,cache,self.warm.is_some(),encoder).1
+    }
+    pub(crate) fn retire_scratch_keeping(&mut self,scene:Option<&mut scene::Scene>,cache:Option<&mut scene::scale::Cache>,parked:bool,encoder:&mut submission::CommandEncoder)->(u64,Option<residency::Batch>) {
+        let keep=if parked {0} else {self.scratch_floor(cache.as_deref())};
         let pages=scene.map_or_else(Vec::new,|scene|scene.trim_scratch(keep));
-        let images=cache.map_or_else(Vec::new,|cache|cache.trim_scratch(self.warm.is_some()));
-        self.retire_scratch_surfaces(pages,images,encoder).1
+        let images=cache.map_or_else(Vec::new,|cache|cache.trim_scratch(parked));
+        self.retire_scratch_surfaces(pages,images,encoder)
     }
     pub(crate) fn retire_scratch_by(&mut self,scene:Option<&mut scene::Scene>,cache:Option<&scene::scale::Cache>,excess:u64,encoder:&mut submission::CommandEncoder)->(u64,Option<residency::Batch>) {
         let keep=self.scratch_floor(cache);

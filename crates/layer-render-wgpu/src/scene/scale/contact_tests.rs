@@ -3889,3 +3889,290 @@ fn a_page_read_in_working_color_keeps_it_beside_a_stamped_page_of_the_same_conte
         assert_eq!(read.unwrap().sampled().take(&mut true).view.texture().format(),wgpu::TextureFormat::Rgba32Float,"{coordinate:?}");
     }
 }
+
+fn pin_parent_budget(r: &mut WgpuRasterizer, leave_bytes: u64, ignore_display: bool) -> layer_core::MemoryOwner {
+    r.publish_memory();
+    let budget = r.factory.memory_budget().clone();
+    budget.flush_reports();
+    let dev = budget.snapshot().devices[0].device;
+    let other = budget.register_owner(
+        layer_core::MemoryOwnerKind::Other,
+        layer_core::MemoryClass::Pinned,
+        Some(dev),
+    );
+    let mut gpu_pin = 0u64;
+    for _ in 0..8 {
+        r.publish_memory();
+        budget.flush_reports();
+        let snap = budget.snapshot();
+        let unified = snap.devices[0].unified;
+        let display_reported: u64 = snap.rows[layer_core::MemoryOwnerKind::Scene as usize].iter().map(|row| row.gpu_bytes).sum();
+        let samples: u64 = if unified {
+            snap.rows[layer_core::MemoryOwnerKind::DecodedSamples as usize].iter().map(|row| row.ram_bytes).sum()
+        } else {
+            0
+        };
+        let extra = if ignore_display {
+            display_reported.saturating_add(samples)
+        } else {
+            display_reported.saturating_sub(r.scene_tiers.display.used())
+        };
+        let non_self = snap.rows.iter().enumerate().filter(|(kind, _)| {
+            *kind != layer_core::MemoryOwnerKind::RasterPool as usize && *kind != layer_core::MemoryOwnerKind::Other as usize
+        });
+        let gpu_other: u64 = non_self.clone().flat_map(|(_, rows)| rows.iter()).map(|row| row.gpu_bytes).sum();
+        let ram_other: u64 = non_self.flat_map(|(_, rows)| rows.iter()).map(|row| row.gpu_bytes.saturating_add(row.ram_bytes)).sum();
+        let gpu_room = snap.devices[0].limit_bytes.saturating_sub(gpu_other.saturating_sub(extra));
+        let room = if unified {
+            gpu_room.min(snap.ram_limit_bytes.saturating_sub(ram_other.saturating_sub(extra)))
+        } else {
+            gpu_room
+        };
+        let next_pin = room.saturating_sub(r.raster_tiers.raster.used()).saturating_sub(leave_bytes);
+        if next_pin == gpu_pin {
+            break;
+        }
+        gpu_pin = next_pin;
+        other.report(layer_core::MemoryReport {
+            gpu_bytes: gpu_pin,
+            pinned_gpu_bytes: gpu_pin,
+            ..Default::default()
+        });
+        budget.flush_reports();
+        r.memory.invalidate_limits();
+        r.refresh_memory_limits();
+        crate::test_support::complete(r);
+        r.device.retirement_handle().flush().unwrap();
+    }
+    other
+}
+
+fn assert_still_shown(r: &WgpuRasterizer, expected: &[[f32; 4]]) {
+    assert!(r.has_presentable_frame(), "surrender wait must never blank the screen");
+    assert_eq!(display_pixels(r), expected, "surrender wait must keep the last valid picture");
+}
+
+#[test]
+fn surrender_saves_continued_stamp_stroke_after_hide_show_and_catches_up() {
+    let extent = [4096, 2048];
+    let (mut doc, below) = over_a_photo(extent);
+    doc.working.occurrence = Some(below);
+    doc.working.target = doc.scene().source_target(below);
+    let target = doc.active_target().unwrap();
+    let base = doc.scene().paint_base(target).unwrap();
+    let photo = base.image.storage().clone();
+    let style = crate::layer_tests::preset_style(DefaultBrushPreset::Paintbrush);
+    assert!(style.is_stamp());
+    let mut frame = packet(doc.scene(), extent);
+    frame.composite_all = false;
+    frame.view = view_at(extent, 4);
+    let sweep = [[1200., 640.], [2300., 640.], [3400., 640.], [1200., 1400.], [2300., 1400.], [3400., 1400.]];
+    let restart = sweep;
+    let wide_dab = |[x, y]: [f32; 2]| layer_render::Dab { radii: [520.; 2], ..material_dab(x, y, &style) };
+    let batch_for = |dab: &layer_render::Dab, start: bool, end: bool| layer_render::DabBatch {
+        stroke_id: layer_core::StrokeId(1),
+        stroke_start: start,
+        stroke_end: end,
+        ..dab_batch(target, style.clone(), dab.bounds())
+    };
+    let cont_dab = wide_dab([420., 640.]);
+    let cont_batch = batch_for(&cont_dab, false, false);
+    let cont_packet = FramePacket { dabs: std::slice::from_ref(&cont_dab), dab_batches: std::slice::from_ref(&cont_batch), time_seconds: 0.16, ..frame };
+    let end_dab = material_dab(64., 64., &style);
+    let end_batch = batch_for(&end_dab, false, true);
+    let end_packet = FramePacket { dabs: std::slice::from_ref(&end_dab), dab_batches: std::slice::from_ref(&end_batch), time_seconds: 0.24, ..frame };
+
+    let mut twin = renderer(&doc);
+    crate::test_support::submit_settled(&mut twin, frame);
+    for (step, at) in sweep.into_iter().enumerate() {
+        let dab = wide_dab(at);
+        let batch = batch_for(&dab, step == 0, false);
+        crate::test_support::submit_ready(&mut twin, FramePacket { dabs: std::slice::from_ref(&dab), dab_batches: std::slice::from_ref(&batch), time_seconds: 0.01 * (step + 1) as f32, ..frame }).unwrap();
+    }
+    twin.set_stamp_display(layer_render::StampDisplay { hidden: Some(layer_core::StrokeId(1)) });
+    crate::test_support::submit_settled(&mut twin, FramePacket { time_seconds: 0.08, ..frame });
+    twin.set_stamp_display(layer_render::StampDisplay::default());
+    crate::test_support::submit_settled(&mut twin, FramePacket { time_seconds: 0.10, ..frame });
+    for (step, at) in restart.into_iter().enumerate() {
+        let dab = wide_dab(at);
+        let batch = batch_for(&dab, false, false);
+        crate::test_support::submit_ready(&mut twin, FramePacket { dabs: std::slice::from_ref(&dab), dab_batches: std::slice::from_ref(&batch), time_seconds: 0.11 + 0.01 * step as f32, ..frame }).unwrap();
+    }
+    crate::test_support::submit_ready(&mut twin, cont_packet).unwrap();
+    crate::test_support::submit_settled(&mut twin, FramePacket { time_seconds: 0.20, ..frame });
+    let expected_live = display_pixels(&twin);
+    crate::test_support::submit_ready(&mut twin, end_packet).unwrap();
+    crate::test_support::submit_settled(&mut twin, FramePacket { time_seconds: 1.0, ..frame });
+    let expected_final = display_pixels(&twin);
+
+    let budget = layer_core::MemoryBudget::with_facts(layer_core::MemoryFacts {
+        host_default_bytes: Some(512 << 20),
+        override_bytes: Some(512 << 20),
+        ..Default::default()
+    });
+    let facts = layer_core::DeviceMemoryFacts { budget_bytes: Some(512 << 20), unified: true, ..Default::default() };
+    let mut r = crate::memory::memory_tests::renderer_in_budget(doc.composition().color, facts, budget).unwrap();
+    layer_render::CanvasRenderer::set_working_layer(&mut r, doc.working.occurrence);
+    crate::test_support::submit_settled(&mut r, frame);
+    for (step, at) in sweep.into_iter().enumerate() {
+        let dab = wide_dab(at);
+        let batch = batch_for(&dab, step == 0, false);
+        crate::test_support::submit_ready(&mut r, FramePacket { dabs: std::slice::from_ref(&dab), dab_batches: std::slice::from_ref(&batch), time_seconds: 0.01 * (step + 1) as f32, ..frame }).unwrap();
+    }
+    r.set_stamp_display(layer_render::StampDisplay { hidden: Some(layer_core::StrokeId(1)) });
+    crate::test_support::submit_settled(&mut r, FramePacket { time_seconds: 0.08, ..frame });
+    r.set_stamp_display(layer_render::StampDisplay::default());
+    crate::test_support::submit_settled(&mut r, FramePacket { time_seconds: 0.10, ..frame });
+    for (step, at) in restart.into_iter().enumerate() {
+        let dab = wide_dab(at);
+        let batch = batch_for(&dab, false, false);
+        crate::test_support::submit_ready(&mut r, FramePacket { dabs: std::slice::from_ref(&dab), dab_batches: std::slice::from_ref(&batch), time_seconds: 0.11 + 0.01 * step as f32, ..frame }).unwrap();
+    }
+    crate::test_support::complete(&r);
+    assert!(r.scale_display.as_ref().unwrap().contact_id().is_some());
+
+    let shared_tile = [4, 2];
+    let exclusive_tile = [13, 5];
+    assert!(r.source_tiles.borrow().holds_base(base, shared_tile));
+    assert!(r.source_tiles.borrow().holds_base(base, exclusive_tile));
+    let shared_view = r.source_tiles.borrow().prepared_view(&photo, shared_tile).unwrap().clone();
+    let shared_lease = r.source_tiles.borrow().lease(&shared_view).unwrap();
+    let mut shared_reader = submission::CommandEncoder::new(&r.device, &Default::default());
+    crate::scene::sources::Lease::track(vec![shared_lease], &mut shared_reader);
+    let shared_texture = r.source_tiles.borrow().prepared_texture(&photo, shared_tile).unwrap();
+    let shared_pixels = crate::layer_tests::page_bytes(&r, &shared_texture);
+    let read = r.device.create_texture(&wgpu::TextureDescriptor {
+        label: None, size: shared_texture.size(), mip_level_count: 1, sample_count: 1, dimension: wgpu::TextureDimension::D2,
+        format: shared_texture.format(), usage: wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::COPY_SRC, view_formats: &[],
+    });
+    shared_reader.copy_texture_to_texture(shared_texture.as_image_copy(), read.as_image_copy(), shared_texture.size());
+
+    crate::stamp::tests::cap_active_pools(&mut r);
+    let need = r.plan_stamp_extra_bytes(cont_packet);
+    assert!(need > 0, "continued dab must require a new stamp block");
+    let shown_before = display_pixels(&r);
+    let _other = pin_parent_budget(&mut r, need / 4, false);
+    assert!(r.source_tiles.borrow().holds_base(base, exclusive_tile), "exclusive contact slot must survive normal trim");
+    assert!(r.source_tiles.borrow().holds_base(base, shared_tile), "shared contact slot must survive normal trim");
+
+    crate::test_support::submit_ready_before(&mut r, cont_packet, |r| assert_still_shown(r, &shown_before)).expect("surrender must admit continued dab without StrokeMemory");
+    assert!(r.take_refused_stroke().is_none());
+    assert!(!r.source_tiles.borrow().holds_base(base, exclusive_tile), "surrender must evict exclusive contact photo slot");
+    assert!(r.source_tiles.borrow().holds_base(base, shared_tile), "shared reader slot must survive surrender");
+    let validation = r.device.push_error_scope(wgpu::ErrorFilter::Validation);
+    shared_reader.submit(&r.queue);
+    crate::test_support::complete(&r);
+    assert!(pollster::block_on(validation.pop()).is_none(), "shared reader submission must remain valid");
+    assert!(crate::layer_tests::page_bytes(&r, &read) == shared_pixels, "a reader encoded before the surrender reads the photo's own pixels");
+
+    crate::test_support::submit_settled(&mut r, FramePacket { time_seconds: 0.20, ..frame });
+    assert!(max_error(&display_pixels(&r), &expected_live) < 1e-4, "display must catch up once stroke growth stops without another pen event");
+
+    crate::test_support::submit_ready(&mut r, end_packet).expect("stroke end must finish");
+    crate::test_support::submit_settled(&mut r, FramePacket { time_seconds: 1.0, ..frame });
+    assert!(max_error(&display_pixels(&r), &expected_final) < 1e-4, "finished pixels must match unlimited twin");
+}
+
+#[test]
+fn surrendered_unfinished_cells_let_go_of_their_tiles_and_finish_later() {
+    let extent = [4096, 2048];
+    let (doc, below) = over_a_photo(extent);
+    let photo_target = doc.scene().source_target(below).unwrap();
+    let base = doc.scene().paint_base(photo_target).unwrap();
+    let photo = base.image.storage().clone();
+    let mut gated_inv = (*photo).clone();
+    gated_inv.tiles.retain(|c, _| *c == [15, 7]);
+    let held_tile = crate::test_support::GatedStore::new(&layer_core::raster_storage::RetainedTiles::from_sources([&gated_inv]), false);
+
+    let mut frame = packet(doc.scene(), extent);
+    frame.composite_all = false;
+    frame.view = view_at(extent, 4);
+    let budget = layer_core::MemoryBudget::with_facts(layer_core::MemoryFacts {
+        host_default_bytes: Some(512 << 20),
+        override_bytes: Some(512 << 20),
+        ..Default::default()
+    });
+    let facts = layer_core::DeviceMemoryFacts { budget_bytes: Some(512 << 20), unified: false, ..Default::default() };
+    let mut r = crate::memory::memory_tests::renderer_in_budget(doc.composition().color, facts, budget).unwrap();
+    layer_render::CanvasRenderer::set_working_layer(&mut r, doc.working.occurrence);
+    let mut time = 0f32;
+    let shown = crate::test_support::wait_until("unfinished display cells hold decoded photo tiles", || {
+        time += 0.016;
+        let _ = crate::test_support::submit_ready(&mut r, FramePacket { time_seconds: time, ..frame });
+        crate::test_support::complete(&r);
+        let pinned = r.source_tiles.borrow().pinned_bytes();
+        let store = r.scene.as_ref().map_or(0, |s| s.retained_scale_bytes()[0]);
+        if pinned >= 15 << 20 && store >= 8 << 20 { Ok(store) } else { Err((pinned, store)) }
+    });
+    let schedule = crate::schedule::Schedule::default();
+    let unfinished = schedule.want(1, 1, crate::residency::Class::Visible, true, crate::schedule::Closure { bytes: 0, seats: 0, seat: 0 }, 0);
+    let lease = r.scene_tiers.display.heap().lease(&Default::default());
+    let image = std::sync::Arc::downgrade(&lease);
+    let cache = r.scale_display.as_ref().unwrap();
+    cache.sleep(cache.plan.bounds, vec![(lease, schedule.waiter(&unfinished))]);
+    assert!(image.upgrade().is_some(), "an unfinished cell waits for the image");
+    let (released, _) = r.surrender_display(0);
+    assert!(released);
+    crate::test_support::complete(&r);
+    assert_eq!(r.source_tiles.borrow().pinned_bytes(), 0, "unfinished cells let go of their decoded tiles");
+    assert!(r.scene.as_ref().unwrap().retained_scale_bytes()[0] < shown, "display pages are parked");
+    assert!(image.upgrade().is_none(), "no cell waits for the image any more");
+    held_tile.gate.release();
+    crate::test_support::submit_settled(&mut r, FramePacket { time_seconds: 1.0, ..frame });
+
+    let mut twin = renderer(&doc);
+    crate::test_support::submit_settled(&mut twin, frame);
+    let err = max_error(&display_pixels(&r), &display_pixels(&twin));
+    assert!(err < 1e-4, "the settled picture differs from a fresh renderer by {err}");
+}
+
+#[test]
+fn impossible_stroke_minimum_still_terminates_after_surrender() {
+    let extent = [4096, 2048];
+    let (mut doc, below) = over_a_photo(extent);
+    doc.working.occurrence = Some(below);
+    doc.working.target = doc.scene().source_target(below);
+    let target = doc.active_target().unwrap();
+    let base = doc.scene().paint_base(target).unwrap();
+    let style = crate::layer_tests::preset_style(DefaultBrushPreset::Paintbrush);
+    let mut frame = packet(doc.scene(), extent);
+    frame.composite_all = false;
+    frame.view = view_at(extent, 4);
+    let sweep = [[1200., 640.], [2300., 640.], [3400., 640.], [1200., 1400.], [2300., 1400.], [3400., 1400.]];
+    let wide_dab = |[x, y]: [f32; 2]| layer_render::Dab { radii: [520.; 2], ..material_dab(x, y, &style) };
+    let batch_for = |dab: &layer_render::Dab, start: bool, end: bool| layer_render::DabBatch {
+        stroke_id: layer_core::StrokeId(1),
+        stroke_start: start,
+        stroke_end: end,
+        ..dab_batch(target, style.clone(), dab.bounds())
+    };
+    let budget = layer_core::MemoryBudget::with_facts(layer_core::MemoryFacts {
+        host_default_bytes: Some(512 << 20),
+        override_bytes: Some(512 << 20),
+        ..Default::default()
+    });
+    let facts = layer_core::DeviceMemoryFacts { budget_bytes: Some(512 << 20), unified: true, ..Default::default() };
+    let mut r = crate::memory::memory_tests::renderer_in_budget(doc.composition().color, facts, budget).unwrap();
+    layer_render::CanvasRenderer::set_working_layer(&mut r, doc.working.occurrence);
+    crate::test_support::submit_settled(&mut r, frame);
+    for (step, at) in sweep.into_iter().enumerate() {
+        let dab = wide_dab(at);
+        let batch = batch_for(&dab, step == 0, false);
+        crate::test_support::submit_ready(&mut r, FramePacket { dabs: std::slice::from_ref(&dab), dab_batches: std::slice::from_ref(&batch), time_seconds: 0.01 * (step + 1) as f32, ..frame }).unwrap();
+    }
+    crate::test_support::complete(&r);
+    crate::stamp::tests::cap_active_pools(&mut r);
+    let cont_dab = wide_dab([420., 640.]);
+    let cont_batch = batch_for(&cont_dab, false, false);
+    let cont_packet = FramePacket { dabs: std::slice::from_ref(&cont_dab), dab_batches: std::slice::from_ref(&cont_batch), time_seconds: 0.12, ..frame };
+    let need = r.plan_stamp_extra_bytes(cont_packet);
+    assert!(need > 0);
+    let shown_before = display_pixels(&r);
+    let _other = pin_parent_budget(&mut r, need / 4, true);
+
+    let err = crate::test_support::submit_ready_before(&mut r, cont_packet, |r| assert_still_shown(r, &shown_before)).unwrap_err();
+    assert!(matches!(err, GpuRasterError::StrokeMemory), "impossible minimum must terminate in StrokeMemory, got {err:?}");
+    assert!(!r.source_tiles.borrow().holds_base(base, [13, 5]), "surrender must have released rebuildable display tiles before ending");
+    assert!(r.has_presentable_frame(), "last valid picture must remain presentable after refusal");
+    assert_eq!(display_pixels(&r), shown_before, "screen must still show the last valid picture");
+}

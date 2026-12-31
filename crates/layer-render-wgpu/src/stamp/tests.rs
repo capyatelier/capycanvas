@@ -17,6 +17,13 @@ use layer_render::{
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+pub(crate) fn cap_active_pools(r: &mut WgpuRasterizer) {
+    for pool in r.stamp.pools.iter_mut().flatten() {
+        let used = pool.first_reserved();
+        if used > 0 { pool.set_block_max_slots(used); }
+    }
+}
+
 fn step_strokes(engine: &mut layer_engine::CanvasEngine<WgpuRasterizer>, ts: &mut u64) {
     engine.backend_mut().poll_startup().unwrap();
     engine.backend_mut().wait_idle().unwrap();

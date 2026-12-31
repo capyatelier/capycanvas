@@ -340,31 +340,37 @@ impl Cache {
         }
         drop(contact.exit.set(frame));
     }
-    pub(crate) fn release_ending_stamp_contact_inputs(
-        &mut self,
-        packet: FramePacket<'_>,
-        sources: &crate::scene::sources::DecodedTiles,
-        device: &crate::PipelineDevice,
-        queue: &wgpu::Queue,
-    ) {
-        let matches = self.gesture.as_ref().is_some_and(|contact| {
-            contact.stamp_stroke.is_some()
-                && !contact.submissions.iter().any(|submission| submission.pending() && !submission.submitted())
-                && packet.dab_batches.iter().any(|batch| {
-                    batch.kind == DabBatchKind::Persistent
-                        && batch.style.is_stamp()
-                        && batch.stroke_end
-                        && batch.stroke_id == contact.stroke
-                        && batch.target == contact.target
-                })
-        });
-        if !matches {
-            return;
-        }
+    fn contact_unsubmitted(&self) -> bool {
+        self.gesture.as_ref().is_some_and(|c| c.submissions.iter().any(|s| s.pending() && !s.submitted()))
+    }
+    pub(super) fn has_unsubmitted_contact(&self) -> bool {
+        self.contact_unsubmitted()
+            || [&self.overview, &self.retired, &self.previous, &self.neighbour].into_iter().flatten().any(|level| level.has_unsubmitted_contact())
+    }
+    pub(super) fn release_contact_holds(&mut self, release_pages: bool, sources: &crate::scene::sources::DecodedTiles, device: &crate::PipelineDevice, queue: &wgpu::Queue) -> bool {
+        if self.gesture.is_none() || self.contact_unsubmitted() { return false; }
         self.exit_contact();
-        let contact = self.gesture.as_mut().unwrap();
-        let in_flight = contact.submissions.iter().any(|submission| submission.submitted() && submission.pending());
-        std::mem::take(&mut contact.inputs).release(sources, device, queue, in_flight);
+        let taken = release_pages.then(|| self.gesture.take()).flatten();
+        let active = taken.as_ref().or(self.gesture.as_ref()).unwrap().submissions.iter().any(|s| s.submitted() && s.pending());
+        let (inputs, pages) = match taken {
+            Some(c) => { if !matches!(c.exit.get(), Some(Some(_))) { self.requeue_keyless_cells(); } (c.inputs, c.pages) }
+            None => (std::mem::take(&mut self.gesture.as_mut().unwrap().inputs), Default::default()),
+        };
+        let mut released = inputs.release(sources, device, queue, active);
+        if !pages.is_empty() {
+            released = true;
+            if active {
+                let (pins, hold) = (pages.into_values().map(pages::Held::into_pin).collect::<Vec<_>>(), sources.heap().retire());
+                device.on_queue_done(queue, move || { drop(pins); drop(hold); });
+            }
+        }
+        released
+    }
+    pub(crate) fn release_ending_stamp_contact_inputs(&mut self, packet: FramePacket<'_>, sources: &crate::scene::sources::DecodedTiles, device: &crate::PipelineDevice, queue: &wgpu::Queue) {
+        if self.gesture.as_ref().is_some_and(|c| c.stamp_stroke.is_some()
+            && packet.dab_batches.iter().any(|b| b.kind == DabBatchKind::Persistent && b.style.is_stamp() && b.stroke_end && b.stroke_id == c.stroke && b.target == c.target)) {
+            self.release_contact_holds(false, sources, device, queue);
+        }
     }
     pub(crate) fn contact_stamps(&self,packet:FramePacket<'_>)->Option<Arc<PreviewStamps>> {
         let contact=self.gesture.as_ref()?;

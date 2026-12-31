@@ -737,6 +737,7 @@ impl Scene {
     pub(crate) fn store_metadata_bytes(&self)->u64 {self.scale_pages.lock().unwrap().metadata_bytes()}
     pub(crate) fn trim_pages_by(&self,deficit:u64,class:crate::residency::Class)->Option<crate::residency::Batch> {scale::trim_pages_by(&self.scale_pages,deficit,class)}
     pub(crate) fn release_pages_by(&self,deficit:u64)->Option<crate::residency::Batch> {scale::release_pages_by(&self.scale_pages,deficit)}
+    pub(crate) fn surrender_pages(&self)->(bool,Option<crate::residency::Batch>) {scale::surrender_pages(&self.scale_pages)}
     pub(crate) fn drop_work_reading(&self,evicted:&[PageSurface]) {
         if evicted.is_empty() {return;}
         let mut views=evicted.iter().map(|page|&page.view).collect::<Vec<_>>();views.sort_unstable();

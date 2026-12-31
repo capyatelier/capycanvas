@@ -385,8 +385,6 @@ impl WgpuRasterizer {
         };
         if admitted.is_err() && evict {trimmed=self.yield_to_lane(least,display);admitted=self.try_group(least,display,allowance);}
         if admitted.is_err() && (evict || required) && self.memory.unified && self.liquify_sources.as_mut().is_some_and(crate::liquify_sources::LiquifySources::release) {admitted=self.try_group(least,display,allowance);}
-        if required && trimmed.is_none() && admitted.as_ref().is_err_and(|blocked|blocked.waiting().is_none_or(crate::residency::Batch::settled))
-            && self.scale_display.as_mut().is_some_and(scene::scale::Cache::release_stand_in) {admitted=self.try_group(least,display,allowance);}
         if admitted.is_err() && required && self.close_overcommits(least.saturating_add(display)) {
             let class=crate::residency::Class::Authored;
             admitted=Ok((self.scene_tiers.display.wanting(class,display).overcommit(),self.raster_tiers.admitted.wanting(class,least).overcommit()));
@@ -482,16 +480,33 @@ impl WgpuRasterizer {
         }
         (blocked,wait,brake_until)
     }
+    pub(crate) fn surrender_display(&mut self,wanted:u64)->(bool,Option<crate::residency::Batch>) {
+        let (mut scene,mut cache)=(self.scene.take(),self.scale_display.take());
+        let mut encoder=submission::CommandEncoder::new(&self.device,&Default::default());
+        let (mut released,pages)=match cache.as_mut() {
+            Some(cache)=>cache.surrender(&self.source_tiles.borrow(),&self.device,&self.queue),
+            None=>scene.as_deref().map_or((false,None),scene::Scene::surrender_pages),
+        };
+        let (scratch_bytes,scratch)=self.retire_scratch_keeping(scene.as_deref_mut(),cache.as_mut(),true,&mut encoder);
+        released|=(scratch_bytes!=0) | (self.moving_images.cancel_partial(&mut encoder)!=0) | (self.scene_tiers.display.heap().evict_all()!=0);
+        released|=self.retire_victims(scene.as_deref_mut(),cache.as_mut(),&mut encoder);
+        if self.memory.unified {self.device.source_samples.trim_to(0);}
+        (self.scene,self.scale_display)=(scene,cache);
+        if encoder.has_work() {self.last_submission=encoder.submit(&self.queue);}
+        if released { self.memory.lend(self.raster_tiers.raster.used(),wanted,u64::MAX); self.publish_memory(); self.factory.memory_budget().flush_reports(); self.memory.invalidate_limits(); }
+        (released,crate::residency::Batch::joined(pages.into_iter().chain(scratch)))
+    }
     fn hold_lane(&mut self,blocked:crate::residency::Blocked,allowance:crate::frame_demand::Allowance,trimmed:Option<crate::residency::Batch>)->crate::residency::Blocked {
         let batch=crate::residency::Batch::joined(blocked.waiting().cloned().into_iter().chain(trimmed)
             .chain(self.raster_backing_landed()).chain(self.device.transient_display.heap().retiring())
             .chain(self.scene_tiers.display.heap().retiring()).chain(self.raster_tiers.raster.heap().retiring())
             .filter(|batch|!batch.settled()));
-        let (claimant,limit)={
-            let lane=self.memory.lane.borrow();
-            (lane.claimant,lane.owner.is_some_and(|(owner,_)|owner==lane.claimant).then_some(lane.brake_until).flatten())
-        };
-        let (blocked,wait,brake_until)=Self::hold_lane_wait(blocked,allowance,batch,self.factory.memory_budget(),self.reads_live_memory(),limit);
+        let (claimant,limit,wanted)={ let lane=self.memory.lane.borrow(); (lane.claimant,lane.owner.is_some_and(|(owner,_)|owner==lane.claimant).then_some(lane.brake_until).flatten(),lane.wanted) };
+        let (blocked,wait,brake_until)=if batch.is_none() && blocked.class().required() && claimant.is_some() && let (true,extra)=self.surrender_display(wanted) {
+            let batch=crate::residency::Batch::joined(extra.into_iter().chain(self.device.transient_display.heap().retiring()).chain(self.scene_tiers.display.heap().retiring()).filter(|batch|!batch.settled()));
+            let blocked=match batch {Some(batch)=>blocked.awaiting(batch),None=>blocked.reclaiming(None)};
+            (blocked.clone(),crate::frame_demand::UnitWait::Reclaim(blocked,crate::frame_demand::Allowance::Fresh),None)
+        } else { Self::hold_lane_wait(blocked,allowance,batch,self.factory.memory_budget(),self.reads_live_memory(),limit) };
         if matches!(wait,crate::frame_demand::UnitWait::End(_)) && claimant.is_none() {self.end_lane_wait();return blocked;}
         let generation=self.memory.next_lane_generation();
         let mut lane=self.memory.lane.borrow_mut();

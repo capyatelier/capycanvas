@@ -34,6 +34,7 @@ pub(super) use pages::Pages;
 pub(super) fn pages_within(display:&Arc<crate::residency::Tier>)->Pages {Pages::new(pages::Store::within(display))}
 pub(super) fn trim_pages_by(pages:&Pages,deficit:u64,class:Class)->Option<crate::residency::Batch> {let mut store=pages.lock().unwrap();let bytes=store.bytes();store.search(|store|store.trim(bytes.saturating_sub(deficit),class))}
 pub(super) fn release_pages_by(pages:&Pages,deficit:u64)->Option<crate::residency::Batch> {let mut store=pages.lock().unwrap();let bytes=store.bytes();store.search(|store|store.release_undemanded(bytes.saturating_sub(deficit)))}
+pub(super) fn surrender_pages(pages:&Pages)->(bool,Option<crate::residency::Batch>) {let mut store=pages.lock().unwrap();let (before,had)=(store.bytes(),!store.inputs_empty());let batch=store.search(|store|store.park(|_|false));(had || store.bytes()<before,batch)}
 
 #[derive(Clone, Default)]
 pub(crate) struct Damage {
@@ -795,6 +796,30 @@ impl Cache {
         self.previous=Some(old);
     }
     pub(crate) fn release_stand_in(&mut self)->bool {self.previous.take().is_some()}
+    fn surrender_links(&mut self,drawn:bool,visible:PixelRect,sources:&crate::scene::sources::DecodedTiles,device:&crate::PipelineDevice,queue:&wgpu::Queue)->bool {
+        let mut released=self.release_contact_holds(true,sources,device,queue);
+        let covered=drawn && self.outshone.is_none();
+        let keep_over=!covered && self.outshone.is_none() && self.overview.as_deref().is_some_and(|o|o.presentable().is_some());
+        let keep_prev=!covered && !(keep_over && self.overview.as_deref().is_some_and(|o|o.picture().is_some() && o.whole_picture_in_view().is_some())) && self.previous.as_deref().is_some_and(|p|p.presentable().is_some());
+        for (link,keep) in [(&mut self.retired,false),(&mut self.neighbour,false),(&mut self.previous,keep_prev),(&mut self.overview,keep_over)] {
+            if let Some(level)=link.as_deref_mut() {
+                let drawn=level.pixels.committed_root().is_some_and(|root|root.covers(visible));
+                released|=level.surrender_links(drawn,visible,sources,device,queue);
+                if !keep && !level.has_unsubmitted_contact() {*link=None;released=true;}
+            }
+        }
+        if self.previous.is_none() {self.outshone=None;}
+        released|=!self.staged.is_empty() || !self.paired.is_empty() || !self.cohort.is_empty();
+        (self.staged,self.paired,self.cohort,self.streaming,self.pivot_waiting,self.pivot_refusal,self.reduction_wait)=Default::default();
+        self.requeue_pending_cells();
+        released
+    }
+    pub(crate) fn surrender(&mut self,sources:&crate::scene::sources::DecodedTiles,device:&crate::PipelineDevice,queue:&wgpu::Queue)->(bool,Option<crate::residency::Batch>) {
+        let visible=self.asked.and_then(|asked|display_mips::view_bounds(asked.view,self.plan.extent,0).ok()).unwrap_or(self.plan.bounds);
+        let drawn=self.pixels.committed_root().is_some_and(|root|root.draws(visible));
+        let (links,(pages,batch))=(self.surrender_links(drawn,visible,sources,device,queue),surrender_pages(&self.pages));
+        (links || pages,batch)
+    }
     fn clear_paired(&mut self) {
         self.paired.clear();
         if let Some(overview)=self.overview.as_deref_mut() {overview.paired.clear();}
