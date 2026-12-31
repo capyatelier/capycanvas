@@ -3928,21 +3928,11 @@ fn command_bar_with_registered_key_and_rows_shares_offers_menus_resets_and_phone
     s.dispatch(UiAction::Invoke { command: CommandId::SelectAll }).unwrap();
     let settings_bar = s.state.settings_bar.clone().expect("settings bar active alongside selection");
     let mut sel = s.state.canvas_bar.clone().expect("selection command bar");
-    assert!(!sel.has_drawer() && sel.mode == BarMode::Standard);
-    let mut entries = Vec::new();
-    for (idx, mut item) in sel.items.iter().cloned().enumerate() {
-        let id = item.menu.map_or_else(|| format!("sel-{idx}"), |m| m.id().to_owned());
-        item.setting = Some(CanvasBarSetting { id: id.clone(), face: CanvasBarFace::Action, row: CanvasBarRow::Bottom, dot_roles: Vec::new() });
-        if idx == 0 {
-            item.reset_plan = Some(crate::control_offers::ResetPlan::Action(UiAction::Invoke { command: CommandId::InvertSelection }));
-        }
-        let visible = item.menu != Some(CanvasBarMenu::Refine);
-        entries.push(SettingsBarEntry { id, visible, item: Some(item), reset: None });
-    }
-    sel.key = Some("filter/selection".into());
+    assert!(sel.has_drawer() && sel.key.as_deref() == Some(SELECTION_BAR_KEY) && sel.mode == BarMode::Standard);
+    sel.entries[0].item.as_mut().unwrap().reset_plan = Some(crate::control_offers::ResetPlan::Action(UiAction::Invoke { command: CommandId::InvertSelection }));
+    if let Some(refine) = sel.entries.iter_mut().find(|e| e.id == "refine") { refine.visible = false; }
     sel.mode = BarMode::KeepClear;
-    sel.items = entries.iter().filter(|e| e.visible).filter_map(|e| e.item.clone()).collect();
-    sel.entries = entries;
+    sel.items = sel.entries.iter().filter(|e| e.visible).filter_map(|e| e.item.clone()).collect();
     sel.anchor = Some([100.0, 100.0, 400.0, 300.0]);
     assert!(sel.has_drawer() && sel.stays_in_zen() && !sel.is_trial() && !sel.mode.blocks_canvas() && !sel.mode.fits_phone_sheet());
     let sel_ctx = sel.context;
@@ -3958,8 +3948,8 @@ fn command_bar_with_registered_key_and_rows_shares_offers_menus_resets_and_phone
     assert!(snap.canvas_bar_menu(sel_ctx, CanvasBarMenuId::More).is_none(), "opted-in bar drops popup More menu");
     assert!(snap.canvas_bar_menu(sel_ctx, CanvasBarMenuId::Named(CanvasBarMenu::Copy)).is_some());
     assert!(snap.canvas_bar_menu(sel_ctx, CanvasBarMenuId::Named(CanvasBarMenu::Refine)).is_some(), "hidden row submenu published");
-    assert!(snap.controls.resolve_bar_reset(CanvasBarSlot::Command, "sel-0").is_some(), "command slot reset bound");
-    assert!(snap.controls.resolve_bar_reset(CanvasBarSlot::Settings, "sel-0").is_none(), "resets stay slot-scoped");
+    assert!(snap.controls.resolve_bar_reset(CanvasBarSlot::Command, "transform").is_some(), "command slot reset bound");
+    assert!(snap.controls.resolve_bar_reset(CanvasBarSlot::Settings, "transform").is_none(), "resets stay slot-scoped");
     assert_ne!(settings_bar.context, sel_ctx);
 
     s.dispatch(UiAction::Phone { action: PhoneAction::SettingsBar { context: Some(settings_bar.context), sheet: None } }).unwrap();
@@ -3976,8 +3966,12 @@ fn command_bar_with_registered_key_and_rows_shares_offers_menus_resets_and_phone
 
     let _ = s.retire_settings_bar();
     assert_eq!(s.state.active_phone_sheet(), Some(PhoneSheetKind::Bar { slot: CanvasBarSlot::Command }), "retiring settings bar keeps command sheet");
+    s.dispatch(UiAction::Invoke { command: CommandId::QuickMask }).unwrap();
+    assert!(!s.state.canvas_bar.as_ref().unwrap().has_drawer(), "Quick Mask keeps its popup More menu");
+    assert_eq!(s.state.active_phone_sheet(), None, "entering Quick Mask closes command bar phone sheet");
+    s.dispatch(UiAction::Invoke { command: CommandId::QuickMask }).unwrap();
     s.dispatch(UiAction::Invoke { command: CommandId::Deselect }).unwrap();
-    assert_eq!(s.state.active_phone_sheet(), None, "deselecting closes command bar phone sheet");
+    assert_eq!(s.state.active_phone_sheet(), None);
 
     let mut phone = UiSession::blank_on_screen(
         Recorder::default(), [360, 740], Platform::Android, Localizer::shared(UiLanguage::English),
@@ -3988,12 +3982,7 @@ fn command_bar_with_registered_key_and_rows_shares_offers_menus_resets_and_phone
     phone.dispatch(UiAction::Invoke { command: CommandId::RectangleSelect }).unwrap();
     phone.dispatch(UiAction::Invoke { command: CommandId::ShowToolSettingsBar }).unwrap();
     phone.dispatch(UiAction::Invoke { command: CommandId::SelectAll }).unwrap();
-    let mut psel = phone.state.canvas_bar.clone().expect("phone selection bar");
-    psel.key = Some("filter/selection".into());
-    psel.mode = BarMode::KeepClear;
-    psel.entries = vec![SettingsBarEntry { id: "sel-0".into(), visible: true, item: psel.items.first().cloned(), reset: None }];
-    let psel_ctx = psel.context;
-    phone.state.canvas_bar = Some(psel);
+    let psel_ctx = phone.state.canvas_bar.as_ref().expect("phone selection bar").context;
     phone.dispatch(UiAction::Phone { action: PhoneAction::SettingsBar { context: Some(psel_ctx), sheet: None } }).unwrap();
     assert_eq!(phone.state.active_phone_sheet(), Some(PhoneSheetKind::Bar { slot: CanvasBarSlot::Command }));
     phone.dispatch(UiAction::Invoke { command: CommandId::ShowToolSettingsBar }).unwrap();

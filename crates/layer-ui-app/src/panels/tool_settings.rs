@@ -67,14 +67,16 @@ pub(crate) const SETTINGS_BAR_SURFACE_KEY: u64 = 0x7365_7474_696e_6773;
 pub(crate) const BAR_EDITOR_SURFACE_KEY: u64 = 0x7365_7474_696e_6564;
 pub(crate) const BAR_EDITOR_SHEET_GRIP_KEY: u64 = 0x7365_7474_696e_6772;
 pub(crate) const SETTINGS_BAR_MORE_KEY: u64 = 0x7365_7474_696e_6d6f;
+const SETTINGS_BAR_ADD_DIVIDER_KEY: u64 = 0x7365_7474_696e_6164;
+const PHONE_BAR_MENU_BACK_KEY: u64 = 0x7365_7474_696e_626b;
 pub(crate) const BAR_A11Y_MOVE_UP: i32 = 1;
 pub(crate) const BAR_A11Y_MOVE_DOWN: i32 = 2;
 
-fn applicable_bar_entries(bar: &CanvasBarView) -> Vec<(usize, &layer_ui::SettingsBarEntry, &CanvasBarItem)> {
+fn applicable_bar_entries(bar: &CanvasBarView) -> Vec<(usize, &layer_ui::SettingsBarEntry)> {
     bar.entries
         .iter()
         .enumerate()
-        .filter_map(|(full_idx, entry)| entry.item.as_ref().map(|item| (full_idx, entry, item)))
+        .filter(|(_, entry)| entry.in_list())
         .collect()
 }
 
@@ -140,7 +142,7 @@ fn set_bar_entries(bar: &CanvasBarView, edit: impl FnOnce(&mut Vec<BarEntry>)) -
 }
 
 pub(crate) fn step_bar_entry(bar: &CanvasBarView, id: u64, delta: isize) -> Option<UiAction> {
-    let vis_index = applicable_bar_entries(bar).iter().position(|(_, e, _)| hash_key(e.id.as_str()) == id)?;
+    let vis_index = applicable_bar_entries(bar).iter().position(|(_, e)| hash_key(e.id.as_str()) == id)?;
     let next = usize::try_from(vis_index as isize + delta).ok()?;
     bar.move_entry(vis_index, next)
 }
@@ -164,6 +166,9 @@ fn single_bar_action(face: Option<CanvasBarFace>, option: &ToolOption) -> Option
 }
 
 fn bar_item_name(item: &CanvasBarItem) -> &str {
+    if item.menu.is_some() {
+        return &item.label;
+    }
     match &item.option {
         ToolOption::Numeric(s) => &s.label,
         ToolOption::Range { label, .. } | ToolOption::Choice { label, .. } => label,
@@ -261,11 +266,34 @@ fn bar_editor_target_live(target: BarPopoverTarget, snap: &layer_ui::UiSnapshot)
     }
 }
 
+struct PhoneBarMenuPage {
+    context: layer_ui::CanvasBarContext,
+    menu: layer_ui::CanvasBarMenuId,
+    path: Vec<(String, f32)>,
+    root_scroll: f32,
+}
+
+fn resolve_phone_bar_menu<'a>(
+    root: &'a layer_ui::ContextMenu,
+    path: &[(String, f32)],
+) -> Option<(&'a str, &'a [Vec<layer_ui::ContextMenuItem>])> {
+    let mut title = root.title.as_str();
+    let mut sections = root.sections.as_slice();
+    for (label, _) in path {
+        let child = sections.iter().flatten().find(|item| !item.sections.is_empty() && item.label == *label)?;
+        title = child.label.as_str();
+        sections = child.sections.as_slice();
+    }
+    Some((title, sections))
+}
+
 pub struct ToolSettingsPanel {
     slot: crate::hit::PanelSlot,
     bar_context: Option<layer_ui::CanvasBarContext>,
     bar_editor: ctk::Popover<BarPopoverTarget>,
     bar_drag: Option<(u64, OrderedListDrag)>,
+    phone_menu: Option<PhoneBarMenuPage>,
+    fresh_divider: Option<(String, std::cell::Cell<Option<u64>>)>,
     dynamics: ctk::Popover<&'static str>,
     pub(super) dynamics_scroll: Option<ScrollView>,
     pub(crate) sliders: AppSliderGroup,
@@ -303,6 +331,8 @@ impl ToolSettingsPanel {
             bar_context: None,
             bar_editor: ctk::Popover::default(),
             bar_drag: None,
+            phone_menu: None,
+            fresh_divider: None,
             dynamics: ctk::Popover::default(),
             dynamics_scroll: None,
             sliders: AppSliderGroup::with_filter(|id| {
@@ -380,6 +410,21 @@ impl ToolSettingsPanel {
         if !same { self.bar_editor.open(target); }
         true
     }
+    pub(super) fn step_back_phone_menu(&mut self) -> bool {
+        let Some(page) = self.phone_menu.as_mut() else { return false };
+        let restore = match page.path.pop() {
+            Some((_, scroll_y)) => scroll_y,
+            None => {
+                let root_scroll = page.root_scroll;
+                self.phone_menu = None;
+                root_scroll
+            }
+        };
+        let _ = self.scroll.sync_offset(restore, None);
+        self.controls.revision = self.controls.revision.wrapping_add(1);
+        true
+    }
+
     pub(super) fn open_command_bar_editor(&mut self, context: layer_ui::CanvasBarContext, group: layer_ui::CanvasBarEditorGroup) -> bool {
         let target = BarPopoverTarget::CommandGroup { context, group };
         let _ = self.bar_editor.close();
@@ -499,16 +544,111 @@ impl ToolSettingsPanel {
         if let Some(prev) = popup_prev { ctx.paint.end_popup(prev); }
     }
 
+    fn bind_bar_reorder_grip(&self, ctx: &mut PanelContentContext<'_>, popup: &SettingsBarPopover, grip_rect: Rect, (vis_idx, total): (usize, usize), (entry_id, label): (&str, &str)) {
+        let row_id = hash_key(entry_id);
+        let grip_node = ctx.scoped_node(accesskit::NodeId(hash_key(("settings-bar-grip", entry_id))));
+        let part = PanelPart::BarReorderGrip {
+            id: row_id, index: vis_idx, list_top: popup.list.y, pitch: popup.pitch, count: total, gap: popup.overflow_gap(), node: grip_node,
+        };
+        let grip_cursor = ctk::CursorRole::Handle { lifted: self.bar_drag.is_some() }.icon();
+        let author = format!("settings-bar-grip-{entry_id}");
+        let loc = &ctx.snapshot.settings.localization;
+        if ctx.bind_control(
+            grip_rect, part, crate::panel_ctx::MountedFocus::Button.control(grip_node, grip_cursor), None,
+            |hit, bounds| {
+                let mut node = ctk::a11y::focusable_node(accesskit::Role::Button, author, label, bounds);
+                if vis_idx > 0 {
+                    node.push_custom_action(accesskit::CustomAction {
+                        id: BAR_A11Y_MOVE_UP, description: loc.text(layer_ui::MessageId::NATIVE_HEADER_MOVE_UP).to_string(),
+                    });
+                }
+                if vis_idx + 1 < total {
+                    node.push_custom_action(accesskit::CustomAction {
+                        id: BAR_A11Y_MOVE_DOWN, description: loc.text(layer_ui::MessageId::NATIVE_HEADER_MOVE_DOWN).to_string(),
+                    });
+                }
+                if !node.custom_actions().is_empty() { node.add_action(accesskit::Action::CustomAction); }
+                (crate::targets::A11yBinding::PanelButton(hit), node)
+            },
+        ).is_some() {
+            ctx.parts.declare_tip(&PanelPartKey::BarReorderGrip(row_id), label);
+        }
+    }
+
+    fn bind_phone_bar_sheet_chrome(ctx: &mut PanelContentContext<'_>, sheet: crate::panel_ctx::PhoneSheetPanelContext<'_>, opener: Rect) -> (f32, f32) {
+        let _ = ctx.parts.register_keyed(ctx.panel_mount, PanelPartKey::Local(BAR_EDITOR_SURFACE_KEY), PanelPart::Local { key: BAR_EDITOR_SURFACE_KEY });
+        if let Some(band) = sheet.grip_band_hit {
+            let content = sheet.sample.content_rect;
+            let header = Rect { height: ctx.theme.metrics.drawer.header_height.min(content.height), ..content };
+            let hit = ctx.parts.register_keyed(ctx.panel_mount, PanelPartKey::Local(BAR_EDITOR_SHEET_GRIP_KEY), PanelPart::Local { key: BAR_EDITOR_SHEET_GRIP_KEY });
+            for shape in [header, band] { ctx.paint.hit_unconditional_cursor(shape, CursorIcon::Grab, hit); }
+        }
+        let pad = ctx.theme.metrics.drawer.padding;
+        let corner_r = sheet.sample.outer_radii.0[2].max(sheet.sample.outer_radii.0[3]);
+        let margin = (sheet.sample.open_rect.max_y() - opener.max_y()).max(0.0);
+        (pad, pad + settings_bar_phone_bottom_extra(&ctx.theme.metrics, corner_r, margin).max(sheet.sample.end_inset()))
+    }
+
+    fn paint_phone_bar_menu(&self, ctx: &mut PanelContentContext<'_>, opener: Rect, sheet: crate::panel_ctx::PhoneSheetPanelContext<'_>, title: &str, sections: &[Vec<layer_ui::ContextMenuItem>], depth: usize) {
+        let loc = &ctx.snapshot.settings.localization;
+        let (pad, bottom_extra) = Self::bind_phone_bar_sheet_chrome(ctx, sheet, opener);
+        let back_state = ctx.action_state(PHONE_BAR_MENU_BACK_KEY, true);
+        let (back_r, list_r) = SettingsBarPopover::paint_back_header(&mut ctx.paint, ctx.theme, opener, SettingsBarHeader::drawer(&ctx.theme.metrics), pad, title, back_state);
+        ctx.panel_clip = opener;
+        super::bind_panel_button(ctx, back_r, PHONE_BAR_MENU_BACK_KEY, None, &loc.text(layer_ui::MessageId::COMMON_BACK), super::PanelButtonOptions {
+            author_id: Some("settings-bar-phone-menu-back"), ..Default::default()
+        });
+        let mut specs = layer_ui_kit::components::menu::menu_sections(sections, ctx.snapshot.settings.platform, loc, |item| item.action.clone());
+        for item in specs.iter_mut().flatten() { item.shortcut = None; }
+        let style = ctx.theme.popup_menu_style(layer_ui_kit::CapyMenu::Phone, None);
+        let inline = ctk::InlineMenu::place(specs, [list_r.x, list_r.y], Some(list_r.width), &style);
+        ctx.with_scroll(list_r, inline.size.height + bottom_extra, |ctx, _| {
+            let row_key = |row: &ctk::PopupItemLayout<UiAction>| {
+                if row.has_submenu {
+                    PanelPartKey::Local(hash_key(("settings-bar-phone-submenu", depth, row.index)))
+                } else {
+                    PanelPartKey::Action(hash_key(("settings-bar-phone-leaf", depth, row.index)))
+                }
+            };
+            let states: Vec<_> = inline.rows.iter().map(|row| {
+                if !row.is_interactive() { return Interaction::DISABLED; }
+                let key = row_key(row);
+                let node = ctx.button_node(&key);
+                ctx.interaction_for_part(&key, node)
+            }).collect();
+            inline.paint(&mut ctx.paint, ctx.theme, layer_ui_kit::CapyMenu::Phone, &style, [0.0, 0.0], |idx| states[idx]);
+            for row in inline.rows.iter().filter(|row| !row.heading) {
+                let (key, action, has_popup, author) = if row.has_submenu {
+                    (hash_key(("settings-bar-phone-submenu", depth, row.index)), None, true, format!("settings-bar-phone-submenu-{}", row.index))
+                } else if let Some(action) = &row.action {
+                    (hash_key(("settings-bar-phone-leaf", depth, row.index)), Some(action.clone()), false, format!("settings-bar-phone-leaf-{}", row.index))
+                } else { continue };
+                super::bind_panel_button(ctx, row.rect, key, action, &row.label, super::PanelButtonOptions {
+                    enabled: row.enabled, has_popup, author_id: Some(&author), ..Default::default()
+                });
+            }
+        });
+    }
+
     fn paint_settings_bar_popover(&self, ctx: &mut PanelContentContext<'_>, opener: Rect) {
         let slot = ctx.bar_editor_slot;
         let Some(bar) = ctx.snapshot.bar_view(slot) else { return };
         let Some(tool_key) = bar.key.as_deref() else { return };
         let vp = ctx.usable_viewport;
         ctx.panel_clip = vp;
+        let phone_sheet = ctx.phone_sheet;
+        if let (Some(sheet), Some(page)) = (phone_sheet, self.phone_menu.as_ref().filter(|p| p.context == bar.context))
+            && let Some(root) = ctx.snapshot.canvas_bar_menu(page.context, page.menu)
+            && let Some((menu_title, sections)) = resolve_phone_bar_menu(root, &page.path)
+        {
+            self.paint_phone_bar_menu(ctx, opener, sheet, menu_title, sections, page.path.len());
+            return;
+        }
         let loc = &ctx.snapshot.settings.localization;
-        let fallback_title = loc.text(layer_ui::MessageId::WORKSPACE_PANEL_TOOL_SETTINGS);
-        let title = bar.label.as_deref().unwrap_or(fallback_title.as_ref());
+        let title = bar.drawer_title(loc);
         let reset_label = loc.text(layer_ui::MessageId::COMMON_RESET);
+        let is_selection = tool_key == layer_ui::SELECTION_BAR_KEY;
+        let add_div_label = loc.text(layer_ui::MessageId::TOOLBAR_ADD_DIVIDER);
         let rows = applicable_bar_entries(bar);
         let edit_brush = (slot == CanvasBarSlot::Settings).then(|| settings_bar_edit_brush(ctx.snapshot, tool_key)).flatten();
         let edit = edit_brush.map(|cmd| SettingsBarEditAction { icon: cmd.icon, label: &cmd.label, changed: cmd.changed });
@@ -516,36 +656,27 @@ impl ToolSettingsPanel {
         let mut options = SettingsBarPopoverOptions {
             touch_targets: ctx.snapshot.settings.platform.touch_primary(),
             edit,
+            secondary_action: is_selection.then_some(add_div_label.as_ref()),
             overflow_at,
             ..Default::default()
         };
-        let phone_sheet = ctx.phone_sheet;
         let popup_prev = phone_sheet
             .is_none()
             .then_some(ctx.bar_editor_generation)
             .flatten()
             .map(|g| ctx.paint.begin_popup(bar_editor_entry(g, slot, bar.mode.is_keep_clear())));
         let popup = if let Some(sheet) = phone_sheet {
-            let _ = ctx.parts.register_keyed(ctx.panel_mount, PanelPartKey::Local(BAR_EDITOR_SURFACE_KEY), PanelPart::Local { key: BAR_EDITOR_SURFACE_KEY });
-            if let Some(band) = sheet.grip_band_hit {
-                let content = sheet.sample.content_rect;
-                let header = Rect { height: ctx.theme.metrics.drawer.header_height.min(content.height), ..content };
-                let hit = ctx.parts.register_keyed(ctx.panel_mount, PanelPartKey::Local(BAR_EDITOR_SHEET_GRIP_KEY), PanelPart::Local { key: BAR_EDITOR_SHEET_GRIP_KEY });
-                for shape in [header, band] { ctx.paint.hit_unconditional_cursor(shape, CursorIcon::Grab, hit); }
-            }
-            let pad = ctx.theme.metrics.drawer.padding;
-            let corner_r = sheet.sample.outer_radii.0[2].max(sheet.sample.outer_radii.0[3]);
-            let margin = (sheet.sample.open_rect.max_y() - opener.max_y()).max(0.0);
-            options.bottom_extra = pad + settings_bar_phone_bottom_extra(&ctx.theme.metrics, corner_r, margin).max(sheet.sample.end_inset());
+            let (pad, bottom_extra) = Self::bind_phone_bar_sheet_chrome(ctx, sheet, opener);
+            options.bottom_extra = bottom_extra;
             let popup = SettingsBarPopover::paint_in(
-                &mut ctx.paint, ctx.theme, opener, SettingsBarHeader::drawer(&ctx.theme.metrics), [pad, pad, 0.0], title, &reset_label, rows.len(), options,
+                &mut ctx.paint, ctx.theme, opener, SettingsBarHeader::drawer(&ctx.theme.metrics), [pad, pad, 0.0], &title, &reset_label, rows.len(), options,
             );
             ctx.panel_clip = opener;
             popup
         } else {
             options.keep_clear = bar.mode.is_keep_clear().then(|| ctx.settings_bar_area.unwrap_or(vp));
             let popup = SettingsBarPopover::paint(
-                &mut ctx.paint, ctx.theme, opener, vp, title, &reset_label, rows.len(), options,
+                &mut ctx.paint, ctx.theme, opener, vp, &title, &reset_label, rows.len(), options,
             );
             ctx.panel_clip = popup.outline.bounds();
             ctx.output.settings_bar_popover = Some(popup.outline.bounds());
@@ -554,6 +685,18 @@ impl ToolSettingsPanel {
             }
             popup
         };
+        if let Some(sec_r) = popup.secondary {
+            let can_add = ctx.snapshot.bar_presentation(slot)
+                .filter(|p| p.context == bar.context)
+                .and_then(|p| p.layout?.add_divider_before)
+                .is_some();
+            let add_state = ctx.action_state(SETTINGS_BAR_ADD_DIVIDER_KEY, can_add);
+            SettingsBarPopover::paint_reset(&mut ctx.paint, ctx.theme, sec_r, &add_div_label, add_state);
+            super::bind_panel_button(
+                ctx, popup.target(sec_r), SETTINGS_BAR_ADD_DIVIDER_KEY, None, &add_div_label,
+                super::PanelButtonOptions { enabled: can_add, author_id: Some("settings-bar-add-divider"), ..Default::default() },
+            );
+        }
         let reset_key = hash_key(("settings-bar-reset", tool_key));
         let can_reset = bar.resettable;
         let reset_state = ctx.action_state(reset_key, can_reset);
@@ -578,10 +721,31 @@ impl ToolSettingsPanel {
         let drag_id = self.bar_drag.as_ref().map(|(id, _)| *id);
         let total = rows.len();
         let full_label = loc.text(layer_ui::MessageId::TOOLBAR_BAR_FULL);
+        let divider_label = loc.text(layer_ui::MessageId::WORKSPACE_TOOL_DIVIDER);
+        let remove_div_label = loc.text(layer_ui::MessageId::TOOLBAR_REMOVE_DIVIDER);
+        let show_shortcuts = is_selection && phone_sheet.is_none() && !ctx.snapshot.settings.platform.touch_primary();
         ctx.with_scroll(popup.list, popup.body_height, |ctx, _| {
             popup.paint_overflow_line(&mut ctx.paint, ctx.theme, &full_label);
-            for (vis_idx, &(full_idx, entry, item)) in rows.iter().enumerate() {
+            for (vis_idx, &(full_idx, entry)) in rows.iter().enumerate() {
                 let row_id = hash_key(entry.id.as_str());
+                if entry.is_divider() {
+                    let row = popup.row(ctx.theme, vis_idx, false, false);
+                    let remove_key = hash_key(("settings-bar-eye", entry.id.as_str()));
+                    let remove_state = ctx.action_state(remove_key, true);
+                    let fresh = self.fresh_divider.as_ref().filter(|(id, _)| id == &entry.id).map(|(_, started)| {
+                        let t0 = started.get().unwrap_or_else(|| { let now = ctx.paint.now_ns(); started.set(Some(now)); now });
+                        (hash_key(("settings-bar-fresh-divider", entry.id.as_str(), t0)), t0)
+                    });
+                    SettingsBarPopover::paint_divider_row(&mut ctx.paint, ctx.theme, &row, drag_id == Some(row_id), remove_state, fresh);
+                    let remove_author = format!("settings-bar-remove-{}", entry.id);
+                    super::bind_panel_button(
+                        ctx, row.eye, remove_key, None, &remove_div_label,
+                        super::PanelButtonOptions { icon_only: true, author_id: Some(&remove_author), ..Default::default() },
+                    );
+                    self.bind_bar_reorder_grip(ctx, &popup, row.grip, (vis_idx, total), (&entry.id, &divider_label));
+                    continue;
+                }
+                let Some(item) = entry.item.as_ref() else { continue };
                 let face = item.setting.as_ref().map(|s| s.face);
                 let single = single_bar_action(face, &item.option);
                 let icon = item.icon.or_else(|| single.and_then(|(c, _, _)| c.icon()));
@@ -618,11 +782,32 @@ impl ToolSettingsPanel {
                     ctx, row.eye, eye_key, None, label,
                     super::PanelButtonOptions { role: accesskit::Role::Switch, toggled: Some(entry.visible), icon_only: true, author_id: Some(&eye_author), ..Default::default() },
                 );
-                if let Some((key, action, tip, enabled)) = command_row {
+                if is_selection && item.menu.is_some() && let Some(d) = item.dropdown_in(true) {
+                    let (action_state, enabled) = if phone_sheet.is_some() {
+                        let enabled = d.enabled && ctx.snapshot.canvas_bar_menu(bar.context, d.menu).is_some();
+                        let key = hash_key(("settings-bar-phone-menu-open", entry.id.as_str()));
+                        super::bind_panel_button(ctx, row.action, key, None, label, super::PanelButtonOptions {
+                            enabled, has_popup: true, author_id: Some(&author), ..Default::default()
+                        });
+                        (ctx.action_state(key, enabled), enabled)
+                    } else {
+                        let key = hash_key(("settings-bar-popover-menu", entry.id.as_str()));
+                        let (state, enabled) = Self::bind_published_bar_menu(ctx, row.action, key, bar.context, &d, &author, false);
+                        (state.with(Interaction::SELECTED, ctx.open_canvas_menu == Some(d.menu)), enabled)
+                    };
+                    SettingsBarPopover::paint_command_row(&mut ctx.paint, ctx.theme, &row, SettingsBarCommandRow {
+                        icon, label, shortcut: None, has_submenu: true, visible: entry.visible,
+                        dragged: drag_id == Some(row_id), enabled, eye_state, action_state,
+                    });
+                } else if let Some((key, action, tip, enabled)) = command_row {
+                    let shortcut = show_shortcuts
+                        .then(|| ctx.snapshot.settings.settings.action_keys(&action, ctx.snapshot.settings.platform).into_iter().next())
+                        .flatten()
+                        .map(|chord| chord.localized_label(ctx.snapshot.settings.platform, loc));
                     let action_state = ctx.action_state(key, enabled);
                     SettingsBarPopover::paint_command_row(&mut ctx.paint, ctx.theme, &row, SettingsBarCommandRow {
-                        icon, label, visible: entry.visible, dragged: drag_id == Some(row_id), enabled, eye_state,
-                        action_state,
+                        icon, label, shortcut: shortcut.as_deref(), has_submenu: false, visible: entry.visible,
+                        dragged: drag_id == Some(row_id), enabled, eye_state, action_state,
                     });
                     super::bind_panel_button(
                         ctx, row.action, key, action, tip,
@@ -712,56 +897,18 @@ impl ToolSettingsPanel {
                         }
                     }
                 }
-                let grip_node = ctx.scoped_node(accesskit::NodeId(hash_key(("settings-bar-grip", entry.id.as_str()))));
-                let part = PanelPart::BarReorderGrip {
-                    id: row_id,
-                    index: vis_idx,
-                    list_top: popup.list.y,
-                    pitch: popup.pitch,
-                    count: total,
-                    gap: popup.overflow_gap(),
-                    node: grip_node,
-                };
-                let grip_cursor = ctk::CursorRole::Handle { lifted: self.bar_drag.is_some() }.icon();
-                let author = format!("settings-bar-grip-{}", entry.id);
-                let loc = &ctx.snapshot.settings.localization;
-                if ctx.bind_control(
-                    row.grip,
-                    part,
-                    crate::panel_ctx::MountedFocus::Button.control(grip_node, grip_cursor),
-                    None,
-                    |hit, bounds| {
-                        let mut node = ctk::a11y::focusable_node(accesskit::Role::Button, author, label, bounds);
-                        if vis_idx > 0 {
-                            node.push_custom_action(accesskit::CustomAction {
-                                id: BAR_A11Y_MOVE_UP,
-                                description: loc.text(layer_ui::MessageId::NATIVE_HEADER_MOVE_UP).to_string(),
-                            });
-                        }
-                        if vis_idx + 1 < total {
-                            node.push_custom_action(accesskit::CustomAction {
-                                id: BAR_A11Y_MOVE_DOWN,
-                                description: loc.text(layer_ui::MessageId::NATIVE_HEADER_MOVE_DOWN).to_string(),
-                            });
-                        }
-                        if !node.custom_actions().is_empty() {
-                            node.add_action(accesskit::Action::CustomAction);
-                        }
-                        (crate::targets::A11yBinding::PanelButton(hit), node)
-                    },
-                ).is_some() {
-                    ctx.parts.declare_tip(&PanelPartKey::BarReorderGrip(row_id), label);
-                }
+                self.bind_bar_reorder_grip(ctx, &popup, row.grip, (vis_idx, total), (&entry.id, label));
             }
         });
         if let Some(prev) = popup_prev {
             ctx.paint.end_popup(prev);
         }
         if let Some((source_id, drag)) = &self.bar_drag
-            && let Some((vis_idx, &(_, _, item))) = rows.iter().enumerate().find(|(_, (_, e, _))| hash_key(e.id.as_str()) == *source_id)
+            && let Some((vis_idx, &(_, entry))) = rows.iter().enumerate().find(|(_, (_, e))| hash_key(e.id.as_str()) == *source_id)
         {
             let state = drag.state();
-            popup.paint_drag_feedback(&mut ctx.paint, ctx.theme, vis_idx, state.to, state.offset, self.scroll.offset_y(), bar_item_name(item));
+            let ghost_label = entry.item.as_ref().map_or(divider_label.as_ref(), bar_item_name);
+            popup.paint_drag_feedback(&mut ctx.paint, ctx.theme, vis_idx, state.to, state.offset, self.scroll.offset_y(), ghost_label);
         }
         if let Some(sheet) = phone_sheet
             && let Some((bar, footer)) = sheet.filter_footer
@@ -1115,6 +1262,22 @@ impl PanelModule for ToolSettingsPanel {
                 {
                     let _ = self.bar_editor.close();
                 }
+                if self.phone_menu.as_ref().is_some_and(|page| {
+                    snapshot.active_phone_sheet != Some(layer_ui::PhoneSheetKind::Bar { slot: CanvasBarSlot::Command })
+                        || snapshot.bar_view(CanvasBarSlot::Command).is_none_or(|b| b.context != page.context)
+                        || snapshot.canvas_bar_menu(page.context, page.menu).and_then(|root| resolve_phone_bar_menu(root, &page.path)).is_none()
+                }) {
+                    self.phone_menu = None;
+                    self.controls.revision = self.controls.revision.wrapping_add(1);
+                }
+                if self.fresh_divider.as_ref().is_some_and(|(id, started)| {
+                    snapshot.bar_view(CanvasBarSlot::Command).is_none_or(|b| {
+                        b.context.kind != layer_ui::CanvasBarKind::Selection
+                            || (started.get().is_some() && !b.entries.iter().any(|e| e.id == *id))
+                    })
+                }) {
+                    self.fresh_divider = None;
+                }
             }
             if self.dynamics.open_key().is_some_and(|id|
                 !snapshot.brush.tool_panel_settings().any(|s| s.id == id && !s.details.dynamics.is_empty())) {
@@ -1134,7 +1297,7 @@ impl PanelModule for ToolSettingsPanel {
                         self.controls.revision = self.controls.revision.wrapping_add(1);
                         if let Some(bar) = ctx.bar_slot.and_then(|slot| ctx.snapshot?.bar_view(slot)) {
                             let rows = applicable_bar_entries(bar);
-                            if rows.get(from).is_some_and(|(_, e, _)| hash_key(e.id.as_str()) == source_id)
+                            if rows.get(from).is_some_and(|(_, e)| hash_key(e.id.as_str()) == source_id)
                                 && let Some(action) = bar.move_entry(from, ctk::reorder_index(from, to, rows.len()))
                             {
                                 update.push_intent(AppIntent::from(action));
@@ -1182,12 +1345,83 @@ impl PanelModule for ToolSettingsPanel {
             if *key == SETTINGS_BAR_MORE_KEY {
                 return Update::intent(AppIntent::ToggleBarDrawer { slot: CanvasBarSlot::Settings });
             }
-            if let Some(bar) = ctx.bar_slot.and_then(|slot| ctx.snapshot?.bar_view(slot))
-                && let Some((full_idx, _, _)) = applicable_bar_entries(bar).into_iter()
-                    .find(|(_, e, _)| hash_key(("settings-bar-eye", e.id.as_str())) == *key)
+            if *key == PHONE_BAR_MENU_BACK_KEY {
+                return if self.step_back_phone_menu() { Update::consumed().with_rebuild() } else { Update::consumed() };
+            }
+            if *key == SETTINGS_BAR_ADD_DIVIDER_KEY
+                && let Some(slot) = ctx.bar_slot
+                && let Some(snap) = ctx.snapshot
+                && let Some(bar) = snap.bar_view(slot)
+                && let Some(before) = snap.bar_presentation(slot).filter(|p| p.context == bar.context).and_then(|p| p.layout?.add_divider_before)
+                && let Some((id, action)) = bar.add_divider(before)
             {
-                return set_bar_entries(bar, |entries| entries[full_idx].visible = !entries[full_idx].visible)
-                    .map_or_else(Update::consumed, |a| Update::intent(AppIntent::from(a)));
+                self.fresh_divider = Some((id, std::cell::Cell::new(None)));
+                self.controls.revision = self.controls.revision.wrapping_add(1);
+                let mut upd = Update::intent(AppIntent::from(action));
+                if let Some(target_id) = bar.items.get(before).and_then(CanvasBarItem::setting_id)
+                    && let Some(vis_idx) = applicable_bar_entries(bar).iter().position(|(_, e)| e.id == target_id)
+                    && let Some(binding) = ctx.scroll_bindings.get(&self.scroll.key()).copied()
+                    && let Some(pitch) = ctx.parts.panel_hit(ctx.panel_mount, &PanelPartKey::BarReorderGrip(hash_key(target_id)))
+                        .and_then(|hit| ctx.parts.panel_for_mount(ctx.panel_mount, hit))
+                        .and_then(|p| match p { PanelPart::BarReorderGrip { pitch, .. } => Some(pitch), _ => None })
+                {
+                    upd.merge(self.scroll.reveal(vis_idx as f32 * pitch, pitch, binding));
+                }
+                return upd;
+            }
+            if let Some(page) = self.phone_menu.as_mut()
+                && let Some(snap) = ctx.snapshot
+                && let Some(root) = snap.canvas_bar_menu(page.context, page.menu)
+                && let Some((_, sections)) = resolve_phone_bar_menu(root, &page.path)
+            {
+                let depth = page.path.len();
+                if let Some(item) = sections.iter().flatten().enumerate()
+                    .find_map(|(idx, item)| (item.enabled && !item.sections.is_empty() && hash_key(("settings-bar-phone-submenu", depth, idx)) == *key).then_some(item))
+                {
+                    page.path.push((item.label.clone(), self.scroll.presented_offset_y()));
+                    let _ = self.scroll.sync_offset(0.0, None);
+                    self.controls.revision = self.controls.revision.wrapping_add(1);
+                    return Update::consumed().with_rebuild();
+                }
+            }
+            if let Some(slot) = ctx.bar_slot
+                && let Some(snap) = ctx.snapshot
+                && let Some(bar) = snap.bar_view(slot)
+            {
+                let rows = applicable_bar_entries(bar);
+                if let Some((vis_idx, &(full_idx, entry))) = rows.iter().enumerate()
+                    .find(|(_, (_, e))| hash_key(("settings-bar-eye", e.id.as_str())) == *key)
+                {
+                    if entry.is_divider() {
+                        let Some(action) = bar.remove_divider(&entry.id) else { return Update::consumed() };
+                        let mut upd = Update::intent(AppIntent::from(action));
+                        let next = rows.get(vis_idx + 1).or_else(|| vis_idx.checked_sub(1).and_then(|i| rows.get(i)));
+                        if let Some((_, next_entry)) = next
+                            && let Some(node) = crate::panel_ctx::panel_button_base_node(Panel::ToolSettings, &PanelPartKey::Local(hash_key(("settings-bar-eye", next_entry.id.as_str()))))
+                        {
+                            upd = upd.with_focus(crate::panel_ctx::scoped_panel_node(self.controls.secondary, node));
+                        }
+                        return upd;
+                    }
+                    return set_bar_entries(bar, |entries| entries[full_idx].visible = !entries[full_idx].visible)
+                        .map_or_else(Update::consumed, |a| Update::intent(AppIntent::from(a)));
+                }
+                if let Some((_, entry)) = rows.iter()
+                    .find(|(_, e)| hash_key(("settings-bar-phone-menu-open", e.id.as_str())) == *key)
+                    && let Some(d) = entry.item.as_ref().and_then(|item| item.dropdown_in(true))
+                    && d.enabled
+                    && snap.canvas_bar_menu(bar.context, d.menu).is_some()
+                {
+                    self.phone_menu = Some(PhoneBarMenuPage {
+                        context: bar.context,
+                        menu: d.menu,
+                        path: Vec::new(),
+                        root_scroll: self.scroll.presented_offset_y(),
+                    });
+                    let _ = self.scroll.sync_offset(0.0, None);
+                    self.controls.revision = self.controls.revision.wrapping_add(1);
+                    return Update::consumed().with_rebuild();
+                }
             }
             if let Some(setting) = ctx.snapshot.and_then(|s| s.brush.tool_panel_settings().find(|setting|
                 !setting.details.dynamics.is_empty() && hash_key(("tool-setting-inputs", SliderId::ToolSetting(setting.id))) == *key)) {
@@ -10039,5 +10273,225 @@ mod tests {
             let after = s.state().tool_settings.iter().find(|c| c.id == "smoothing_strength").unwrap().value;
             assert!((after - default_smoothing).abs() < 0.01, "{kind}: Reset Brush restored smoothing");
         }
+    }
+
+    #[test]
+    fn selection_bar_drawer_menus_dividers_and_phone_sheet() {
+        let vp = [1280.0, 800.0];
+        let (mut s, mut host, mut snap, mut rev) = sketch_host(vp);
+        s.set_viewport(vp, [1280, 800]).unwrap();
+        let sync_sel = |s: &mut UiSession<TestRenderer>, host: &mut WorkspaceHost, snap: &mut Arc<layer_ui::UiSnapshot>, rev: &mut u64, acts: Vec<UiAction>| {
+            sync_sketch(s, host, snap, rev, vp, acts);
+            if let Some(shown) = s.canvas_bar_presentation().copied() {
+                sync_sketch(s, host, snap, rev, vp, [UiAction::RevealCanvasBar { context: shown.context, hold: shown.hold }]);
+            }
+            let built = host.build_scene(vp, 1.0, Some(true), *rev + 10);
+            *rev += 20;
+            built
+        };
+        let click_a11y = |host: &mut WorkspaceHost, author: &str, t: u64| {
+            let (node, _) = a11y_bounds(host, author).unwrap_or_else(|| panic!("missing {author}"));
+            host.apply_accessibility_action(accesskit::ActionRequest {
+                action: accesskit::Action::Click, target_tree: accesskit::TreeId::ROOT, target_node: node, data: None,
+            }, t)
+        };
+        sync_sel(&mut s, &mut host, &mut snap, &mut rev, vec![
+            UiAction::Invoke { command: CommandId::RectangleSelect },
+            UiAction::Invoke { command: CommandId::SelectAll },
+        ]);
+        let _ = click_a11y(&mut host, "canvas-bar-more", rev + 1);
+        let built = host.build_scene(vp, 1.0, Some(true), rev + 2);
+        assert!(built.scene.display_list.commands.iter().any(|c| matches!(c, ctk_scene::DrawCmd::TextRun(r) if r.text.as_ref() == "Selection")));
+        assert!(built.scene.display_list.commands.iter().any(|c| matches!(c, ctk_scene::DrawCmd::TextRun(r) if r.text.as_ref() == "Ctrl+T")));
+        let (_, add_r) = a11y_bounds(&mut host, "settings-bar-add-divider").unwrap();
+        let (_, reset_r) = a11y_bounds(&mut host, "settings-bar-reset").unwrap();
+        assert!(add_r.max_x() < reset_r.x);
+
+        let tree = host.build_accessibility_tree();
+        let (_, mask_node) = tree.nodes.iter().find(|(_, n)| n.author_id() == Some("settings-bar-popover-mask")).unwrap();
+        assert_eq!(mask_node.label(), Some("Mask"));
+        let mr = mask_node.bounds().unwrap();
+        let mpt = [(mr.x0 + mr.x1) as f32 * 0.5, (mr.y0 + mr.y1) as f32 * 0.5];
+        host.dispatch_pointer(PointerEvent::mouse(MouseButton::Primary, PointerPhase::Move, mpt, vp, rev + 3));
+        assert!(host.active_menu_popup().is_none(), "hover never opens selection menu");
+        let opened = click_a11y(&mut host, "settings-bar-popover-mask", rev + 4);
+        assert!(opened.popup_changed && host.active_menu_popup().is_some());
+        assert_eq!(host.active_menu_popup().unwrap().placement_side, ctk::PlacementSide::Right);
+
+        let esc = key_press(ctk::text_edit::KEYSYM_ESCAPE, "");
+        host.key_event(&esc, rev + 5);
+        assert!(host.active_menu_popup().is_none(), "Escape closes submenu first");
+        assert!(a11y_bounds(&mut host, "settings-bar-reset").is_some(), "popover stays open");
+
+        click_a11y(&mut host, "settings-bar-popover-mask", rev + 6);
+        let qm_item = host.active_menu_popup().unwrap().items.iter().find(|i| i.label.contains("Quick Mask")).unwrap().rect;
+        let qm_out = host.popup_pointer_click(host.menu_row_center(qm_item));
+        assert!(qm_out.ui_actions().any(|a| matches!(a, UiAction::Control { input } if matches!(input.inner_action(), Some(UiAction::Invoke { command: CommandId::QuickMask })))));
+        sync_sel(&mut s, &mut host, &mut snap, &mut rev, qm_out.into_ui_actions().collect());
+        assert!(host.active_menu_popup().is_none() && a11y_bounds(&mut host, "settings-bar-reset").is_none());
+
+        sync_sel(&mut s, &mut host, &mut snap, &mut rev, vec![UiAction::Invoke { command: CommandId::QuickMask }]);
+        click_a11y(&mut host, "canvas-bar-more", rev + 1);
+        host.build_scene(vp, 1.0, Some(true), rev + 2);
+        let (_, mask_r) = a11y_bounds(&mut host, "settings-bar-popover-mask").unwrap();
+        let _ = host.scroll_event([mask_r.x + 10.0, mask_r.y + 10.0], [0.0, 2000.0], rev + 2);
+        host.build_scene(vp, 1.0, Some(true), rev + 3);
+        let out_check = click_a11y(&mut host, "settings-bar-popover-selection_outline", rev + 4);
+        sync_sel(&mut s, &mut host, &mut snap, &mut rev, out_check.into_ui_actions().collect());
+        assert!(a11y_bounds(&mut host, "settings-bar-reset").is_some(), "Selection Outline keeps list open");
+        let _ = host.scroll_event([mask_r.x + 10.0, mask_r.y + 10.0], [0.0, -2000.0], rev + 5);
+        host.key_event(&esc, rev + 6);
+
+        let ret = key_press(ctk::text_edit::KEYSYM_RETURN, "");
+        let home = key_press(ctk::text_edit::KEYSYM_HOME, "");
+        let down = key_press(ctk::text_edit::KEYSYM_DOWN, "");
+        for (idx, mode) in ["pointer", "touch", "key", "a11y"].into_iter().enumerate() {
+            click_a11y(&mut host, "canvas-bar-more", rev + 1);
+            host.build_scene(vp, 1.0, Some(true), rev + 2);
+            let (inv_node, inv_r) = a11y_bounds(&mut host, "settings-bar-popover-invert").unwrap();
+            let pt = [inv_r.x + inv_r.width * 0.5, inv_r.y + inv_r.height * 0.5];
+            let acts: Vec<_> = match mode {
+                "pointer" => {
+                    let mut a: Vec<_> = host.dispatch_pointer(PointerEvent::mouse(MouseButton::Primary, PointerPhase::Down, pt, vp, rev + 3)).into_ui_actions().collect();
+                    a.extend(host.dispatch_pointer(PointerEvent::mouse(MouseButton::Primary, PointerPhase::Up, pt, vp, rev + 4)).into_ui_actions());
+                    a
+                }
+                "touch" => {
+                    let mut a: Vec<_> = host.dispatch_pointer(PointerEvent::touch(10 + idx as u64, PointerPhase::Down, pt, vp, rev + 3)).into_ui_actions().collect();
+                    a.extend(host.dispatch_pointer(PointerEvent::touch(10 + idx as u64, PointerPhase::Up, pt, vp, rev + 4)).into_ui_actions());
+                    a
+                }
+                "key" => {
+                    host.set_focused_a11y_node_keyboard(Some(inv_node));
+                    host.key_event(&ret, rev + 3).into_ui_actions().collect()
+                }
+                _ => click_a11y(&mut host, "settings-bar-popover-invert", rev + 3).into_ui_actions().collect(),
+            };
+            assert!(!acts.is_empty(), "list row {mode} dispatches");
+            sync_sel(&mut s, &mut host, &mut snap, &mut rev, acts);
+            assert!(a11y_bounds(&mut host, "settings-bar-reset").is_none(), "list row {mode} closes list");
+
+            click_a11y(&mut host, "canvas-bar-more", rev + 1);
+            host.build_scene(vp, 1.0, Some(true), rev + 2);
+            click_a11y(&mut host, "settings-bar-popover-mask", rev + 3);
+            rev += 500_000_000;
+            host.build_scene(vp, 1.0, Some(true), rev + 4);
+            let leaf = host.active_menu_popup().unwrap().items.iter().find(|i| i.label.contains("Quick Mask")).unwrap().rect;
+            let lpt = host.menu_row_center(leaf);
+            let sub_acts: Vec<_> = match mode {
+                "pointer" => host.popup_pointer_click(lpt).into_ui_actions().collect(),
+                "touch" => {
+                    let src = ctk::PointerSource::Touch { id: 20 + idx as u64 };
+                    let mut a: Vec<_> = host.popup_touch(src, PointerPhase::Down, lpt, rev + 5, rev + 5).into_ui_actions().collect();
+                    a.extend(host.popup_touch(src, PointerPhase::Up, lpt, rev + 6, rev + 6).into_ui_actions());
+                    a
+                }
+                "key" => {
+                    host.key_event(&home, rev + 5);
+                    host.key_event(&down, rev + 6);
+                    host.key_event(&down, rev + 7);
+                    host.key_event(&ret, rev + 8).into_ui_actions().collect()
+                }
+                _ => {
+                    let qm_node = host.build_accessibility_tree().nodes.into_iter()
+                        .find(|(_, n)| n.role() == accesskit::Role::MenuItem && n.label().is_some_and(|l| l.contains("Quick Mask"))).unwrap().0;
+                    host.apply_accessibility_action(accesskit::ActionRequest {
+                        action: accesskit::Action::Click, target_tree: accesskit::TreeId::ROOT, target_node: qm_node, data: None,
+                    }, rev + 5).into_ui_actions().collect()
+                }
+            };
+            assert!(!sub_acts.is_empty(), "submenu row {mode} dispatches");
+            sync_sel(&mut s, &mut host, &mut snap, &mut rev, sub_acts);
+            assert!(host.active_menu_popup().is_none() && a11y_bounds(&mut host, "settings-bar-reset").is_none(), "submenu row {mode} closes both");
+            sync_sel(&mut s, &mut host, &mut snap, &mut rev, vec![UiAction::Invoke { command: CommandId::QuickMask }]);
+        }
+
+        let layer_id = s.state().layers.iter().find(|l| l.editing).unwrap().id;
+        sync_sel(&mut s, &mut host, &mut snap, &mut rev, vec![
+            UiAction::Layer { action: layer_ui::LayerAction::Lock { id: layer_id, value: true } },
+        ]);
+        click_a11y(&mut host, "canvas-bar-more", rev + 1);
+        host.build_scene(vp, 1.0, Some(true), rev + 2);
+        let (_, inv_scroll_r) = a11y_bounds(&mut host, "settings-bar-popover-invert").unwrap();
+        let _ = host.scroll_event([inv_scroll_r.x + 10.0, inv_scroll_r.y + 10.0], [0.0, 600.0], rev + 2);
+        host.build_scene(vp, 1.0, Some(true), rev + 3);
+        assert!(host.build_accessibility_tree().nodes.iter().find(|(_, n)| n.author_id() == Some("settings-bar-popover-mask_reveal")).unwrap().1.is_disabled());
+        let eye_out = click_a11y(&mut host, "settings-bar-eye-mask_reveal", rev + 4);
+        sync_sel(&mut s, &mut host, &mut snap, &mut rev, eye_out.into_ui_actions().collect());
+        assert!(snap.bar_view(CanvasBarSlot::Command).unwrap().entries.iter().find(|e| e.id == "mask_reveal").unwrap().visible);
+        let _ = host.scroll_event([inv_scroll_r.x + 10.0, inv_scroll_r.y + 10.0], [0.0, -2000.0], rev + 5);
+        host.build_scene(vp, 1.0, Some(true), rev + 6);
+
+        let add_out = click_a11y(&mut host, "settings-bar-add-divider", rev + 4);
+        let built_fresh = sync_sel(&mut s, &mut host, &mut snap, &mut rev, add_out.into_ui_actions().collect());
+        assert!(snap.bar_view(CanvasBarSlot::Command).unwrap().entries.iter().any(|e| e.id == "divider/1"));
+        assert!(built_fresh.motion.declared_opacities().iter().any(|o| o.transition.duration == std::time::Duration::from_millis(1200) && o.from == 1.0 && o.to == 0.0));
+        host.set_reduced_motion(true);
+        let add_red = click_a11y(&mut host, "settings-bar-add-divider", rev + 4);
+        let built_red = sync_sel(&mut s, &mut host, &mut snap, &mut rev, add_red.into_ui_actions().collect());
+        assert!(built_red.motion.declared_opacities().is_empty(), "reduced motion skips fresh divider fade");
+        host.set_reduced_motion(false);
+        let _ = host.scroll_event([inv_scroll_r.x + 10.0, inv_scroll_r.y + 10.0], [0.0, -2000.0], rev + 5);
+        host.build_scene(vp, 1.0, Some(true), rev + 6);
+
+        let (_, grip_r) = a11y_bounds(&mut host, "settings-bar-grip-divider/0").unwrap();
+        let before_ids: Vec<String> = snap.bar_view(CanvasBarSlot::Command).unwrap().entries.iter().map(|e| e.id.clone()).collect();
+        host.dispatch_pointer(PointerEvent::mouse(MouseButton::Primary, PointerPhase::Down, [grip_r.x + 5.0, grip_r.y + 5.0], vp, rev + 5));
+        host.dispatch_pointer(PointerEvent::mouse(MouseButton::Primary, PointerPhase::Move, [grip_r.x + 5.0, grip_r.y - 40.0], vp, rev + 6));
+        let cancelled = host.dispatch_pointer(PointerEvent::mouse(MouseButton::Primary, PointerPhase::Cancel, [grip_r.x + 5.0, grip_r.y - 40.0], vp, rev + 7));
+        assert!(cancelled.ui_actions().next().is_none(), "interrupted drag changes nothing");
+        assert_eq!(snap.bar_view(CanvasBarSlot::Command).unwrap().entries.iter().map(|e| e.id.clone()).collect::<Vec<_>>(), before_ids);
+
+        let step = step_bar_entry(snap.bar_view(CanvasBarSlot::Command).unwrap(), hash_key("divider/0"), -1).unwrap();
+        sync_sel(&mut s, &mut host, &mut snap, &mut rev, vec![step]);
+        let rm_out = click_a11y(&mut host, "settings-bar-remove-divider/0", rev + 8);
+        sync_sel(&mut s, &mut host, &mut snap, &mut rev, rm_out.into_ui_actions().collect());
+        assert!(!snap.bar_view(CanvasBarSlot::Command).unwrap().entries.iter().any(|e| e.id == "divider/0"));
+        let focused = host.focused_a11y_node().expect("removing divider moves focus to next row");
+        assert!(host.build_accessibility_tree().nodes.iter().any(|(id, n)| *id == focused && n.author_id().is_some_and(|a| a.starts_with("settings-bar-eye-"))));
+
+        let phone_vp = [360.0, 740.0];
+        let (mut ps, mut phost, mut psnap, mut pt) = preset_host(Platform::Android, layer_ui::WorkspacePreset::Painter, phone_vp);
+        sync_host_at(&mut ps, &mut phost, &mut psnap, &mut pt, phone_vp, vec![
+            UiAction::Invoke { command: CommandId::RectangleSelect },
+            UiAction::Invoke { command: CommandId::SelectAll },
+        ]);
+        let sel_ctx = ps.state().canvas_bar.as_ref().unwrap().context;
+        sync_host_at(&mut ps, &mut phost, &mut psnap, &mut pt, phone_vp, vec![
+            UiAction::Phone { action: layer_ui::PhoneAction::SettingsBar { context: Some(sel_ctx), sheet: None } },
+        ]);
+        pt += 1_000_000_000;
+        let pbuilt = phost.build_scene(phone_vp, 1.0, Some(true), pt);
+        assert!(!pbuilt.scene.display_list.commands.iter().any(|c| matches!(c, ctk_scene::DrawCmd::TextRun(r) if r.text.as_ref() == "Ctrl+T")), "no shortcuts on phone");
+
+        let (_, filter_r) = a11y_bounds(&mut phost, "settings-bar-popover-filter").unwrap();
+        let scroll_key = phost.latest_layout().scroll_bindings.iter()
+            .find(|(_, b)| b.max_scroll_y > 40.0 && b.viewport_rect.contains([filter_r.x + 10.0, filter_r.y + 10.0]))
+            .map(|(k, _)| *k)
+            .expect("phone selection sheet scroll binding");
+        let _ = phost.scroll_event([filter_r.x + 10.0, filter_r.y + 10.0], [0.0, 72.0], pt + 1);
+        let scrolled = phost.scroll_offset(scroll_key);
+        assert!(scrolled > 40.0, "phone sheet scrolled: {scrolled}");
+        phost.build_scene(phone_vp, 1.0, Some(true), pt + 2);
+        click_a11y(&mut phost, "settings-bar-popover-filter", pt + 3);
+        phost.build_scene(phone_vp, 1.0, Some(true), pt + 4);
+        assert!(a11y_bounds(&mut phost, "settings-bar-phone-menu-back").is_some());
+        click_a11y(&mut phost, "settings-bar-phone-submenu-0", pt + 5);
+        phost.build_scene(phone_vp, 1.0, Some(true), pt + 6);
+        assert!(a11y_bounds(&mut phost, "settings-bar-phone-leaf-0").is_some());
+
+        phost.key_event(&esc, pt + 7);
+        phost.build_scene(phone_vp, 1.0, Some(true), pt + 8);
+        assert!(a11y_bounds(&mut phost, "settings-bar-phone-submenu-0").is_some(), "Escape goes up one submenu level");
+        click_a11y(&mut phost, "settings-bar-phone-menu-back", pt + 9);
+        phost.build_scene(phone_vp, 1.0, Some(true), pt + 10);
+        assert!(a11y_bounds(&mut phost, "settings-bar-reset").is_some(), "Back returns to root list");
+        let restored = phost.scroll_offset(scroll_key);
+        assert!((restored - scrolled).abs() < 1.0, "root scroll restored: {restored} vs {scrolled}");
+
+        click_a11y(&mut phost, "settings-bar-popover-mask", pt + 11);
+        phost.build_scene(phone_vp, 1.0, Some(true), pt + 12);
+        let leaf_out = click_a11y(&mut phost, "settings-bar-phone-leaf-0", pt + 13);
+        assert!(leaf_out.ui_actions().any(|a| matches!(a, UiAction::Phone { action: layer_ui::PhoneAction::DismissSheet { .. } })));
     }
 }

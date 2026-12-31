@@ -585,11 +585,11 @@ fn selection_bar_follows_selection_tools_commands_and_history() {
         )).collect::<Vec<_>>(),
         [
             (Some(CommandId::ScaleRotate), "", None, true, false),
-            (Some(CommandId::CopySelectionToLayer), "Copy", Some(CanvasBarMenu::Copy), true, false),
+            (Some(CommandId::CopySelectionToLayer), "Copy and Cut", Some(CanvasBarMenu::Copy), true, false),
             (Some(CommandId::RefineEdge), "", None, true, false),
             (Some(CommandId::FillSelection), "", None, true, false),
             (Some(CommandId::ClearSelected), "", None, true, false),
-            (None, "Adjust", Some(CanvasBarMenu::Adjust), true, false),
+            (None, "Filter", Some(CanvasBarMenu::Adjust), true, false),
             (Some(CommandId::MaskSelection), "Mask", Some(CanvasBarMenu::Mask), true, false),
             (Some(CommandId::InvertSelection), "", None, true, true),
             (Some(CommandId::FeatherSelection), "Refine", Some(CanvasBarMenu::Refine), true, false),
@@ -599,13 +599,11 @@ fn selection_bar_follows_selection_tools_commands_and_history() {
     assert_eq!(bar_commands(&bar.completion), [CommandId::Deselect]);
     assert!(bar.completion[0].separated, "the exit follows a divider");
     assert_eq!(bar.items.iter().find(|i| i.menu == Some(CanvasBarMenu::Copy)).unwrap().icon, Some("copy"));
-    let menu = s.canvas_bar_menu(bar.context, bar.items.len()).unwrap();
-    let labels: Vec<&str> = menu.sections.iter().flatten().map(|i| i.label.as_str()).collect();
-    assert!(labels.contains(&"Clear Outside Selection") && labels.contains(&"Select all pixels"), "More lists the rest: {labels:?}");
-    assert!(
-        !labels.iter().any(|l| l.starts_with("Grow") || l.starts_with("Quick Mask") || l.starts_with("Deselect") || l.starts_with("Invert")),
-        "More leaves out what the bar and its menus offer: {labels:?}"
-    );
+    assert!(bar.has_drawer() && bar.key.as_deref() == Some(SELECTION_BAR_KEY) && !bar.resettable);
+    assert!(s.canvas_bar_menu(bar.context, bar.items.len()).is_none());
+    let entry_ids: Vec<&str> = bar.entries.iter().map(|e| e.id.as_str()).collect();
+    assert!(entry_ids.contains(&"clear_outside") && entry_ids.contains(&"select_all"));
+    assert!(!entry_ids.iter().any(|id| matches!(*id, "reselect" | "deselect" | "move_leave_copy")));
     invoke(&mut s, CommandId::Brush);
     assert!(s.state.canvas_bar.is_none(), "painting inside a selection shows no bar");
     invoke(&mut s, CommandId::Move);
@@ -1139,14 +1137,10 @@ fn selection_bar_menus_list_their_commands_and_refuse_stale_edits() {
         }
     }
 
-    let more = s.canvas_bar_menu(bar.context, 0).unwrap();
-    let overflow = find_item(&more.sections, "Copy").expect("an overflowed menu is a submenu of More");
-    assert_eq!(
-        overflow.sections.concat().iter().map(|i| (&i.label, &i.action)).collect::<Vec<_>>(),
-        copy.sections.concat().iter().map(|i| (&i.label, &i.action)).collect::<Vec<_>>()
-    );
-    let clear_outside = find_item(&more.sections, "Clear Outside Selection").expect("Clear Outside is in More").action.clone().unwrap();
-    assert_eq!(clear_outside, controls.wrap_action(ControlSurface::CanvasBar, UiAction::Invoke { command: CommandId::ClearOutside }).unwrap());
+    assert!(s.canvas_bar_menu(bar.context, 0).is_none(), "Selection bar uses its drawer, not a popup More menu");
+    assert!(bar.entries.iter().any(|e| e.id == "copy" && e.item.as_ref().is_some_and(|i| i.label.as_ref() == "Copy and Cut")));
+    assert!(bar.entries.iter().any(|e| e.id == "clear_outside" && e.item.is_some()));
+    let clear_outside = controls.wrap_action(ControlSurface::CanvasBar, UiAction::Invoke { command: CommandId::ClearOutside }).unwrap();
 
     assert!(controls.wrap_action(ControlSurface::CanvasBar, UiAction::Invoke { command: CommandId::ClearLayer }).is_none(), "only the bar's own actions");
     let stale = CanvasBarContext { generation: bar.context.generation + 1, ..bar.context };
@@ -2907,4 +2901,153 @@ fn transform_steps_touch_keyboard_repeats_bounds_loading_and_deferred_queue() {
     assert!(stale.operation.active());
     assert_eq!(stale.engine.undo_len(), stale_undo_before);
     assert_live_artwork_eq(stale.engine.document(), &stale_doc);
+}
+
+#[test]
+fn selection_bar_list_menus_dividers_reset_undo_and_saved_state() {
+    let mut s = filled_selection_session();
+    s.set_viewport([1600., 1000.], [1600, 1000]).unwrap();
+    invoke(&mut s, CommandId::Move);
+    let bar = s.state.canvas_bar.clone().unwrap();
+    assert_eq!(bar.key.as_deref(), Some(SELECTION_BAR_KEY));
+    assert!(!bar.resettable && bar.entries.len() == 34);
+    let ids: Vec<(&str, bool)> = bar.entries.iter().map(|e| (e.id.as_str(), e.visible)).collect();
+    assert_eq!(&ids[..10], &[
+        ("transform", true), ("copy", true), ("refine_edge", true), ("fill", true), ("clear", true),
+        ("filter", true), ("mask", true), ("divider/0", true), ("invert", true), ("refine", true),
+    ]);
+    assert!(ids[10..].iter().all(|(_, v)| !*v));
+    fn entry<'a>(b: &'a CanvasBarView, id: &str) -> &'a SettingsBarEntry {
+        b.entries.iter().find(|e| e.id == id).unwrap()
+    }
+    assert_eq!(entry(&bar, "quick_mask").item.as_ref().unwrap().icon, Some("selection-brush"));
+    assert!(matches!(entry(&bar, "quick_mask").item.as_ref().unwrap().option, ToolOption::Action { checkable: false, .. }));
+    assert!(matches!(entry(&bar, "selection_outline").item.as_ref().unwrap().option, ToolOption::Action { checkable: true, .. }));
+    assert_eq!(entry(&bar, "mask_hide").item.as_ref().unwrap().icon, Some("mask-hide"));
+    assert!(bar.entries.iter().filter_map(|e| e.item.as_ref()).all(|i| i.icon_only));
+    assert!(entry(&bar, "from_layer_opacity").item.is_some());
+    assert!(entry(&bar, "from_layer_mask").item.is_none());
+
+    invoke(&mut s, CommandId::SaveSelectionLayer);
+    invoke(&mut s, CommandId::ReturnToArtwork);
+    invoke(&mut s, CommandId::SelectAll);
+    invoke(&mut s, CommandId::Move);
+    let layer_id = s.state.layers.iter().find(|l| l.editing).unwrap().id;
+    s.dispatch(UiAction::Layer { action: LayerAction::AddMask { id: layer_id, replace: false } }).unwrap();
+    invoke(&mut s, CommandId::EditLayerContent);
+    invoke(&mut s, CommandId::SelectAll);
+    invoke(&mut s, CommandId::Move);
+    s.frame(1, 1).unwrap();
+    let bar = s.state.canvas_bar.clone().unwrap();
+    assert!(entry(&bar, "from_layer_mask").item.is_some());
+    for (id, expected) in [("mask_reveal", "Replace mask: reveal selection"), ("mask_hide", "Replace mask: hide selection")] {
+        let item = entry(&bar, id).item.as_ref().unwrap();
+        assert!(matches!(&item.option, ToolOption::Choice { items, .. } if items[0].label.as_ref() == expected));
+    }
+    for menu_id in ["copy", "adjust", "mask", "refine", "from_layer_opacity", "from_layer_mask", "load_selection", "replace_selection_layer"] {
+        let menu = s.canvas_bar_choice_menu(bar.context, menu_id).unwrap_or_else(|| panic!("{menu_id} menu"));
+        assert!(!menu.sections.is_empty(), "{menu_id} has sections");
+    }
+    let load = s.canvas_bar_choice_menu(bar.context, "load_selection").unwrap();
+    assert_eq!(load.sections[0][0].sections[0].len(), 5, "all five ways to load a selection");
+    let mask_menu = s.canvas_bar_choice_menu(bar.context, "mask").unwrap();
+    assert!(mask_menu.sections.iter().flatten().any(|i| i.label.contains("Load Selection")));
+    assert!(mask_menu.sections.iter().flatten().any(|i| i.label.contains("Replace Selection Layer")));
+
+    s.dispatch(UiAction::Layer { action: LayerAction::Lock { id: layer_id, value: true } }).unwrap();
+    s.frame(2, 2).unwrap();
+    let locked = s.state.canvas_bar.clone().unwrap();
+    assert!(entry(&locked, "mask").item.as_ref().unwrap().is_enabled(), "Mask stays enabled on locked layers");
+    assert!(!entry(&locked, "mask_reveal").item.as_ref().unwrap().is_enabled());
+    assert!(!entry(&locked, "mask_hide").item.as_ref().unwrap().is_enabled());
+    s.dispatch(UiAction::Layer { action: LayerAction::Lock { id: layer_id, value: false } }).unwrap();
+
+    let measure_bar = |s: &mut UiSession<Recorder>| {
+        let b = s.state.canvas_bar.clone().unwrap();
+        let m = CanvasBarMeasure {
+            context: b.context, label: 0.,
+            items: b.items.iter().map(|i| 36. + if i.separated { TOOLBAR_DIVIDER_SIZE + 2. } else { 0. }).collect(),
+            completion: vec![36. + TOOLBAR_DIVIDER_SIZE + 2.],
+            more: 36., height: 36., gap: 2., padding: 0.,
+        };
+        let shown = *s.canvas_bar_presentation().unwrap();
+        s.dispatch(UiAction::RevealCanvasBar { context: shown.context, hold: shown.hold }).unwrap();
+        s.dispatch(UiAction::MeasureCanvasBar { measure: m }).unwrap();
+        s.canvas_bar_presentation().unwrap().layout.unwrap()
+    };
+    let layout = measure_bar(&mut s);
+    assert_eq!(layout.add_divider_before, Some(layout.items - 1));
+    let (div1, add_act) = s.state.canvas_bar.as_ref().unwrap().add_divider(layout.add_divider_before.unwrap()).unwrap();
+    assert_eq!(div1, "divider/1");
+    s.dispatch(add_act).unwrap();
+    let bar = s.state.canvas_bar.clone().unwrap();
+    assert!(bar.resettable && bar.entries.iter().any(|e| e.id == "divider/1"));
+
+    let narrow_bar = {
+        s.set_viewport([190., 800.], [190, 800]).unwrap();
+        let l = measure_bar(&mut s);
+        s.set_viewport([1600., 1000.], [1600, 1000]).unwrap();
+        l
+    };
+    assert!(narrow_bar.items == 2 && narrow_bar.add_divider_before.is_none());
+
+    let move_top = s.state.canvas_bar.as_ref().unwrap().move_entry(
+        s.state.canvas_bar.as_ref().unwrap().entries.iter().filter(|e| e.in_list()).position(|e| e.id == "divider/0").unwrap(), 0,
+    ).unwrap();
+    s.dispatch(move_top).unwrap();
+    let moved = s.state.canvas_bar.as_ref().unwrap();
+    assert_eq!(moved.entries[0].id, "divider/0");
+    assert!(!moved.items[0].separated, "leading divider does not draw");
+
+    let all_off: Vec<BarEntry> = moved.entries.iter().filter(|e| !e.is_divider()).map(|e| BarEntry { id: e.id.clone(), visible: false }).collect();
+    s.dispatch(UiAction::Customize { action: CustomizationAction::SetBarSettings { key: SELECTION_BAR_KEY.into(), entries: all_off } }).unwrap();
+    let empty_strip = s.state.canvas_bar.as_ref().unwrap();
+    assert!(empty_strip.items.is_empty() && empty_strip.has_drawer() && empty_strip.completion[0].separated);
+
+    s.dispatch(UiAction::Customize { action: CustomizationAction::ResetBarSettings { key: SELECTION_BAR_KEY.into() } }).unwrap();
+    assert!(!s.state.canvas_bar.as_ref().unwrap().resettable);
+    let rm_only = s.state.canvas_bar.as_ref().unwrap().remove_divider("divider/0").unwrap();
+    s.dispatch(rm_only).unwrap();
+    assert!(s.state.canvas_bar.as_ref().unwrap().resettable, "removing only divider/0 is not default");
+    assert!(!s.state.canvas_bar.as_ref().unwrap().entries.iter().any(|e| e.id == "divider/0"));
+    invoke(&mut s, CommandId::UndoWorkspace);
+    assert!(!s.state.canvas_bar.as_ref().unwrap().resettable);
+    assert!(s.state.canvas_bar.as_ref().unwrap().entries.iter().any(|e| e.id == "divider/0"));
+    invoke(&mut s, CommandId::RedoWorkspace);
+    assert!(!s.state.canvas_bar.as_ref().unwrap().entries.iter().any(|e| e.id == "divider/0"));
+
+    s.adopt_workspace(
+        PreparedWorkspace::new(
+            WorkspaceCapture::from_template(&WorkspacePreset::Painter.layout(Platform::Gtk)).unwrap(),
+        ).unwrap(),
+    ).unwrap();
+    assert!(!s.state.canvas_bar.as_ref().unwrap().resettable && s.state.canvas_bar.as_ref().unwrap().entries.iter().any(|e| e.id == "divider/0"));
+
+    let mut custom = vec![
+        BarEntry { id: "transform".into(), visible: true },
+        BarEntry { id: "divider/1".into(), visible: true },
+        BarEntry { id: "divider/2".into(), visible: true },
+        BarEntry { id: "fill".into(), visible: true },
+        BarEntry { id: "future_command".into(), visible: true },
+    ];
+    s.dispatch(UiAction::Customize { action: CustomizationAction::SetBarSettings { key: SELECTION_BAR_KEY.into(), entries: custom.clone() } }).unwrap();
+    let json = serde_json::to_string(&s.state.workspace.layout).unwrap();
+    let roundtrip: DockLayout = serde_json::from_str(&json).unwrap();
+    assert_eq!(roundtrip.bar_settings.get(SELECTION_BAR_KEY), Some(&custom));
+    let resolved = crate::session::canvas_bar::resolve_selection_bar_entries(Some(&custom));
+    assert!(resolved.iter().any(|e| e.id == "divider/1") && resolved.iter().any(|e| e.id == "divider/2"));
+    assert!(!resolved.iter().any(|e| e.id == "divider/0" || e.id == "future_command"));
+    assert!(!resolved.iter().find(|e| e.id == "clear").unwrap().visible, "missing commands append off");
+
+    let defaults = crate::session::canvas_bar::resolve_selection_bar_entries(None);
+    for invalid in [
+        Vec::new(),
+        vec![BarEntry { id: "future_only".into(), visible: true }],
+        vec![BarEntry { id: "divider/0".into(), visible: true }],
+    ] {
+        assert_eq!(crate::session::canvas_bar::resolve_selection_bar_entries(Some(&invalid)), defaults);
+    }
+    custom.retain(|e| !e.id.starts_with("divider/"));
+    let no_div = crate::session::canvas_bar::resolve_selection_bar_entries(Some(&custom));
+    assert!(!no_div.iter().any(|e| is_bar_divider_id(&e.id)));
 }

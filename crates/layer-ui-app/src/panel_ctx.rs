@@ -170,6 +170,7 @@ pub(crate) fn paint_mounted_panel_with<'a>(
                 crate::panels::tool_settings::BarPopoverTarget::CommandGroup { context, group } => Some((context, group)),
                 crate::panels::tool_settings::BarPopoverTarget::Drawer { .. } => None,
             }),
+            open_canvas_menu: crate::overlays::open_canvas_menu(s),
             phone_sheet,
             end_inset,
         };
@@ -278,6 +279,7 @@ pub struct PanelContentContext<'a> {
     pub(crate) bar_editor_generation: Option<u64>,
     pub(crate) bar_editor_slot: layer_ui::CanvasBarSlot,
     pub(crate) bar_editor_group: Option<(layer_ui::CanvasBarContext, layer_ui::CanvasBarEditorGroup)>,
+    pub(crate) open_canvas_menu: Option<layer_ui::CanvasBarMenuId>,
     pub(crate) phone_sheet: Option<PhoneSheetPanelContext<'a>>,
     pub(crate) end_inset: f32,
 }

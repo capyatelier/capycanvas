@@ -24,6 +24,8 @@ pub struct SettingsBarRowDecoration<'a> {
 pub struct SettingsBarCommandRow<'a> {
     pub icon: Option<&'static str>,
     pub label: &'a str,
+    pub shortcut: Option<&'a str>,
+    pub has_submenu: bool,
     pub visible: bool,
     pub dragged: bool,
     pub enabled: bool,
@@ -33,12 +35,12 @@ pub struct SettingsBarCommandRow<'a> {
 
 #[derive(Clone, Copy, Default)]
 pub struct SettingsBarPopoverOptions<'a> {
-    pub touch_targets: bool, pub edit: Option<SettingsBarEditAction<'a>>, pub bottom_extra: f32, pub keep_clear: Option<Rect>,
-    pub overflow_at: Option<usize>,
+    pub touch_targets: bool, pub edit: Option<SettingsBarEditAction<'a>>, pub secondary_action: Option<&'a str>,
+    pub bottom_extra: f32, pub keep_clear: Option<Rect>, pub overflow_at: Option<usize>,
 }
 
 pub struct SettingsBarPopover {
-    pub outline: ctk_scene::PopupOutline, pub reset: Rect, pub list: Rect, pub edit: Option<Rect>, edit_icon_only: bool,
+    pub outline: ctk_scene::PopupOutline, pub reset: Rect, pub secondary: Option<Rect>, pub list: Rect, pub edit: Option<Rect>, edit_icon_only: bool,
     pub body_height: f32, pub pitch: f32, row_height: f32, touch_targets: bool,
     overflow_at: Option<usize>, overflow_height: f32, overflow_advance: f32,
 }
@@ -93,16 +95,16 @@ impl SettingsBarPopover {
     pub fn layout(theme: &CapyTheme, opener: Rect, viewport: Rect, count: usize, options: SettingsBarPopoverOptions<'_>) -> Size {
         let usable = Self::usable_bounds(viewport, options);
         let natural = Self::natural_height(&theme.metrics, SettingsBarHeader::popover(&theme.metrics), Self::PAD_Y, count, options);
+        let menu = theme.popup_menu_style(crate::CapyMenu::Button, None);
+        let margin = theme.metrics.spacing.panel_inset;
+        let chrome = (margin + menu.surface.border.width) * 2.0;
+        let room = (opener.y - (usable.y + margin)).max((usable.max_y() - margin) - opener.max_y());
+        let fit = (room - menu.anchor_gap - chrome).max(theme.metrics.control_height * 3.0);
         let height = if options.keep_clear.is_some() {
-            let menu = theme.popup_menu_style(crate::CapyMenu::Button, None);
-            let margin = theme.metrics.spacing.panel_inset;
-            let chrome = (margin + menu.surface.border.width) * 2.0;
-            let room = (opener.y - (usable.y + margin)).max((usable.max_y() - margin) - opener.max_y());
-            let fit = (room - menu.anchor_gap - chrome).max(theme.metrics.control_height * 3.0);
             let six = Self::natural_height(&theme.metrics, SettingsBarHeader::popover(&theme.metrics), Self::PAD_Y, Self::KEEP_CLEAR_ROWS, SettingsBarPopoverOptions::default());
             natural.min((room * 0.5).max(six).min(fit))
         } else {
-            natural
+            natural.min(fit)
         };
         Size::new(Self::WIDTH.min((usable.width - 24.0).max(240.0)), height)
     }
@@ -136,14 +138,19 @@ impl SettingsBarPopover {
         });
         let reset_end = edit.map_or(c.max_x() - pad_x, |edit| edit.x - m.spacing.sm);
         let reset = Rect::new(reset_end - reset_w, button_y, reset_w, m.control_height);
+        let secondary = options.secondary_action.map(|label| {
+            let w = theme.button_natural_width(crate::CapyButton::Ghost, ctx.tone, |s| ctx.measure_text(label, s, None).width.ceil());
+            Rect::new(reset.x - m.spacing.sm - w, button_y, w, m.control_height)
+        });
         let line = header.title.line_height;
-        let heading = Rect::new(title_x, centered(line), (reset.x - m.spacing.sm - title_x).max(0.0), line);
+        let title_right = secondary.map_or(reset.x, |r| r.x) - m.spacing.sm;
+        let heading = Rect::new(title_x, centered(line), (title_right - title_x).max(0.0), line);
         paint_text_styled(ctx, heading, title, header.title, theme.palette.text, TextAlign::Start, Some(1));
         let body_y = c.y + header.total();
         let list = Rect::new(c.x + list_pad_x, body_y, (c.width - list_pad_x * 2.0).max(0.0), (c.max_y() - body_y - pad_bottom).max(0.0));
         let overflow_at = options.overflow_at.filter(|&cut| cut < count);
         Self {
-            outline: ctk_scene::PopupOutline::rectangular(c), reset, list, edit, edit_icon_only,
+            outline: ctk_scene::PopupOutline::rectangular(c), reset, secondary, list, edit, edit_icon_only,
             body_height, pitch, row_height, touch_targets: options.touch_targets,
             overflow_at, overflow_height, overflow_advance,
         }
@@ -215,7 +222,7 @@ impl SettingsBarPopover {
         let cy = row.y + (row.height - h) * 0.5;
         let eye = Rect::new(row.x, cy, m.form.eye_width, h);
         let grip = Rect::new(row.max_x() - m.form.grip_width, cy, m.form.grip_width, h);
-        let action_x = (eye.max_x() + m.spacing.xs).min(grip.x);
+        let action_x = eye.max_x().min(grip.x);
         let action = Rect::new(action_x, row.y + 1.0, (grip.x - m.spacing.xs - action_x).max(0.0), (row.height - 2.0).max(h));
         let control_w = (146.0_f32).min((row.width * 0.44).max(96.0));
         let control = Rect::new((grip.x - gap - control_w).max(eye.max_x() + gap), cy, control_w, h);
@@ -257,12 +264,78 @@ impl SettingsBarPopover {
         if let Some(icon) = item.icon && !row.icon.is_empty() {
             ctx.declare(row.icon).icon(icon, fg, Some(m.icon.md)).finish();
         }
-        let right = row.action.max_x() - m.spacing.sm;
+        let mut right = row.action.max_x() - m.spacing.sm;
+        let aux = theme.palette.secondary_text.with_alpha(
+            theme.palette.secondary_text.0[3] * if item.enabled { 1.0 } else { m.form.disabled_opacity },
+        );
+        if item.has_submenu {
+            let chev = m.icon.chevron;
+            let x = (right - chev).max(row.label.x);
+            ctx.declare(Rect::new(x, row.action.y + (row.action.height - chev) * 0.5, chev, chev))
+                .icon(m.icons.submenu_arrow, aux, Some(chev)).finish();
+            right = (x - m.spacing.sm).max(row.label.x);
+        } else if let Some(shortcut) = item.shortcut.filter(|s| !s.is_empty()) {
+            let style = m.typography.caption;
+            let sw = ctx.measure_text(shortcut, style, None).width.ceil().min((right - row.label.x).max(0.0));
+            if sw > 0.0 {
+                let sy = row.action.y + (row.action.height - style.line_height) * 0.5;
+                paint_text_styled(ctx, Rect::new(right - sw, sy, sw, style.line_height), shortcut, style, aux, TextAlign::End, Some(1));
+                right = (right - sw - m.spacing.md).max(row.label.x);
+            }
+        }
         let label_r = Rect::new(row.label.x, row.label.y, (right - row.label.x).max(0.0), row.label.height);
         if !label_r.is_empty() {
             paint_text_styled(ctx, label_r, item.label, m.typography.body, fg, TextAlign::Start, Some(1));
         }
         super::form::paint_reorder_grip(ctx, theme, row.grip);
+    }
+
+    pub fn paint_divider_row<T, O>(
+        ctx: &mut PaintCtx<'_, T, O>, theme: &CapyTheme, row: &SettingsBarPopoverRow, dragged: bool, remove_state: Interaction, fresh: Option<(u64, u64)>,
+    ) {
+        let m = &theme.metrics;
+        let fresh_dur = m.motion.emphasized * 6;
+        if let Some((key, started_ns)) = fresh && !ctx.reduced_motion() && ctx.now_ns().saturating_sub(started_ns) < fresh_dur.as_nanos() as u64 {
+            let tr = ctk::Transition::new(ctk::AnimProp::Opacity, m.motion.ease_out, fresh_dur);
+            let effect = ctx.alloc_effect(1.0);
+            ctx.declare_opacity(ctk::DeclaredOpacity { key, effect, from: 1.0, to: 0.0, damage: row.row, transition: tr, started_ns });
+            ctx.with_effect(effect, |ctx| {
+                ctx.declare(row.row).radii(ctk_scene::Radii::uniform(m.radius.control)).fill(theme.palette.selection).finish();
+            });
+        }
+        let text = theme.palette.text;
+        let ink = if remove_state.is_hovered() || remove_state.is_pressed() { text } else { text.with_alpha(text.0[3] * m.form.toggle_fade[0]) };
+        ctx.declare(row.eye).radii(ctk_scene::Radii::uniform(m.radius.control))
+            .fill(theme.state_tint(ctk_scene::Color::TRANSPARENT, remove_state, 0.08, 0.16))
+            .focus_ring(theme.focus_ring(remove_state)).finish();
+        let size = m.icon.md;
+        ctx.declare(Rect::new(row.eye.x + (row.eye.width - size) * 0.5, row.eye.y + (row.eye.height - size) * 0.5, size, size))
+            .icon("layer-close-symbolic", ink, Some(size)).finish();
+        let (lx, lw) = (row.action.x + m.spacing.xs, (row.action.max_x() - m.spacing.xs - (row.action.x + m.spacing.xs)).max(0.0));
+        if lw > 0.0 {
+            let base = theme.palette.secondary_text;
+            let color = if dragged { base.with_alpha(base.0[3] * m.form.drag_source_opacity) } else { base };
+            ctx.declare(Rect::new(lx, (row.row.y + (row.row.height - 1.5) * 0.5).round(), lw, 1.5)).fill(color).finish();
+        }
+        super::form::paint_reorder_grip(ctx, theme, row.grip);
+    }
+
+    pub fn paint_back_header<T, O>(
+        ctx: &mut PaintCtx<'_, T, O>, theme: &CapyTheme, c: Rect, header: SettingsBarHeader, pad_x: f32, title: &str, back_state: Interaction,
+    ) -> (Rect, Rect) {
+        let (m, icon) = (&theme.metrics, theme.metrics.icon.md);
+        let back_x = (c.x + header.title_inset - m.spacing.xs).max(c.x + pad_x);
+        let back = Rect::new(back_x, c.y + header.top + (header.height - m.control_height) * 0.5, (c.max_x() - pad_x - back_x).max(0.0), m.control_height);
+        ctx.declare(back).radius(m.radius.control)
+            .fill(theme.state_tint(ctk_scene::Color::TRANSPARENT, back_state, 0.08, 0.16))
+            .focus_ring(theme.focus_ring(back_state)).finish();
+        ctx.declare(Rect::new(back.x + m.spacing.xs, back.y + (back.height - icon) * 0.5, icon, icon))
+            .icon(m.icons.submenu_back, theme.palette.text, Some(icon)).finish();
+        let (tx, lh) = (back.x + m.spacing.xs + icon + m.spacing.sm, header.title.line_height);
+        paint_text_styled(ctx, Rect::new(tx, c.y + header.top + (header.height - lh) * 0.5, (back.max_x() - tx).max(0.0), lh),
+            title, header.title, theme.palette.text, TextAlign::Start, Some(1));
+        let body_y = c.y + header.total();
+        (back, Rect::new(c.x + pad_x, body_y, (c.width - pad_x * 2.0).max(0.0), (c.max_y() - body_y).max(0.0)))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -324,8 +397,21 @@ mod tests {
         let ordinary = SettingsBarPopoverOptions::default();
         let keep_clear = SettingsBarPopoverOptions { keep_clear: Some(usable), ..ordinary };
 
+        let natural_10 = SettingsBarPopover::natural_height(&theme.metrics, SettingsBarHeader::popover(&theme.metrics), SettingsBarPopover::PAD_Y, 10, ordinary);
+        assert_eq!(SettingsBarPopover::layout(&theme, bottom_opener, usable, 10, ordinary).height, natural_10);
+
+        let mid_vp = Rect::new(0.0, 0.0, 1400.0, 900.0);
+        let center_opener = Rect::new(680.0, 400.0, 36.0, 36.0);
+        let larger_side = (center_opener.y - mid_vp.y).max(mid_vp.max_y() - center_opener.max_y());
+        let tall = SettingsBarPopover::layout(&theme, center_opener, mid_vp, 34, ordinary);
+        assert!(tall.height <= larger_side, "tall list fits on larger side: {} vs {}", tall.height, larger_side);
+        let (tall_popup, _) = capture([1400.0, 900.0], |ctx| {
+            SettingsBarPopover::paint(ctx, &theme, center_opener, mid_vp, "Selection", "Reset", 34, ordinary)
+        });
+        assert!(tall_popup.outline.rect.intersect(center_opener).is_empty(), "tall list does not cover opener: {:?} vs {:?}", tall_popup.outline.rect, center_opener);
+        assert_eq!(SettingsBarPopover::layout(&theme, center_opener, mid_vp, 6, ordinary).height, six);
+
         let natural_20 = SettingsBarPopover::natural_height(&theme.metrics, SettingsBarHeader::popover(&theme.metrics), SettingsBarPopover::PAD_Y, 20, ordinary);
-        assert_eq!(SettingsBarPopover::layout(&theme, bottom_opener, usable, 20, ordinary).height, natural_20);
 
         let full_vp = Rect::new(0.0, 0.0, 1280.0, 820.0);
         let bottom_size = SettingsBarPopover::layout(&theme, bottom_opener, full_vp, 20, keep_clear);
@@ -407,6 +493,8 @@ mod tests {
                     SettingsBarPopover::paint_command_row(ctx, &theme, &r, SettingsBarCommandRow {
                         icon: Some("reset"),
                         label: "Reset Brush",
+                        shortcut: Some("Ctrl+T"),
+                        has_submenu: false,
                         visible: false,
                         dragged: false,
                         enabled,
@@ -419,7 +507,10 @@ mod tests {
             let (row, idle_cmds) = paint_row(Interaction::NONE, true);
             assert!(row.action.contains([row.icon.x + 2.0, row.icon.y + 2.0]));
             assert!(row.action.contains([row.label.x + 20.0, row.label.y + 2.0]));
-            assert!(row.action.max_x() < row.grip.x && row.action.x > row.eye.max_x());
+            assert!(row.action.max_x() < row.grip.x && row.action.x >= row.eye.max_x());
+            assert!((row.icon.x - row.action.x - theme.metrics.spacing.sm).abs() < 0.01);
+            assert!((row.icon.x - (row.eye.max_x() + theme.metrics.spacing.sm)).abs() < 0.01);
+            assert!((row.label.x - (row.icon.max_x() + theme.metrics.spacing.sm)).abs() < 0.01);
             let icon_count = idle_cmds.iter().filter(|c| matches!(c, DrawCmd::Icon { icon, .. } if icon.as_str() == "reset")).count();
             assert_eq!(icon_count, 1, "command icon appears once, not twice");
             let hover_fill = theme.menu_style(crate::CapyMenu::Button, ctk::SurfaceTone::Opaque, Interaction::HOVER).item_fill;
@@ -430,6 +521,28 @@ mod tests {
 
             let (_, disabled_cmds) = paint_row(Interaction::HOVER, false);
             assert!(!disabled_cmds.iter().any(|c| matches!(c, DrawCmd::QuadSdf { fill, .. } if *fill == hover_fill.0)));
+            assert!(idle_cmds.iter().any(|c| matches!(c, DrawCmd::TextRun(run) if run.text.as_ref() == "Ctrl+T")));
+
+            let ((popup, back_r), extra_cmds) = capture([1280.0, 800.0], |ctx| {
+                let p = SettingsBarPopover::paint(ctx, &theme, opener, vp, "Selection", "Reset", 2, SettingsBarPopoverOptions {
+                    secondary_action: Some("Add Divider"), ..Default::default()
+                });
+                let r0 = p.row(&theme, 0, true, false);
+                SettingsBarPopover::paint_command_row(ctx, &theme, &r0, SettingsBarCommandRow {
+                    icon: Some("mask"), label: "Mask", shortcut: None, has_submenu: true, visible: true,
+                    dragged: false, enabled: true, eye_state: Interaction::NONE, action_state: Interaction::NONE,
+                });
+                let r1 = p.row(&theme, 1, false, false);
+                SettingsBarPopover::paint_divider_row(ctx, &theme, &r1, false, Interaction::NONE, Some((7, 0)));
+                let (back, _) = SettingsBarPopover::paint_back_header(ctx, &theme, Rect::new(0., 0., 360., 400.), SettingsBarHeader::drawer(&theme.metrics), 12., "Filter", Interaction::NONE);
+                (p, back)
+            });
+            assert!(popup.secondary.is_some_and(|s| s.max_x() < popup.reset.x));
+            assert!(back_r.width > 0.0);
+            assert!(extra_cmds.iter().any(|c| matches!(c, DrawCmd::QuadSdf { fill, .. } if *fill == theme.palette.selection.0)));
+            for icon in [theme.metrics.icons.submenu_arrow, "layer-close-symbolic", theme.metrics.icons.submenu_back] {
+                assert!(extra_cmds.iter().any(|c| matches!(c, DrawCmd::Icon { icon: id, .. } if id.as_str() == icon)), "missing {icon}");
+            }
         }
     }
 }

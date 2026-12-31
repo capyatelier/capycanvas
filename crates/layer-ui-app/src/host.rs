@@ -3132,6 +3132,11 @@ impl WorkspaceHost {
                     });
                 }
                 if crate::phone::active_sheet_in(snap).is_some() {
+                    if self.state.panels.step_back_phone_bar_menu() {
+                        return Some(UiEventOutcome {
+                            consumed: true, needs_rebuild: true, a11y_changed: true, ..Default::default()
+                        });
+                    }
                     return Some(UiEventOutcome {
                         ops: vec![AppOutputOp::Action(SessionCommand::ui(UiAction::Phone {
                             action: layer_ui::PhoneAction::DismissSheet { sheet: None },
@@ -4247,11 +4252,34 @@ impl WorkspaceHost {
                         }
                     }
                     AppIntent::Session(mut command) => {
+                        let dismiss_selection_list = matches!(
+                            &command,
+                            SessionCommand::Ui { action: UiAction::Control { input: layer_ui::ControlInput::Activate { source, action } }, .. }
+                                if source.surface == layer_ui::ControlSurface::CanvasBar as u32
+                                    && !matches!(action.unscoped(), UiAction::Customize { .. } | UiAction::Invoke { command: CommandId::SelectionOutline })
+                        );
                         if matches!(command, SessionCommand::CancelRequest(_)) { self.state.job_notice.settle(); }
                         if let SessionCommand::Ui { surface: target, .. } = &mut command && target.is_none() {
                             *target = session_surface;
                         }
                         out.ops.push(AppOutputOp::Action(command));
+                        if dismiss_selection_list
+                            && let Some(snap) = self.state.snapshot.clone()
+                            && snap.bar_view(layer_ui::CanvasBarSlot::Command).is_some_and(|b| b.context.kind == layer_ui::CanvasBarKind::Selection)
+                        {
+                            if snap.active_phone_sheet == Some(layer_ui::PhoneSheetKind::Bar { slot: layer_ui::CanvasBarSlot::Command }) {
+                                out.ops.push(ui(UiAction::Phone {
+                                    action: layer_ui::PhoneAction::DismissSheet { sheet: Some(snap.layout.phone.sheet_serial) },
+                                }));
+                                out.needs_rebuild = true;
+                            } else if let Some((generation, target)) = self.state.panels.bar_editor_target(&snap)
+                                && target.slot() == layer_ui::CanvasBarSlot::Command
+                            {
+                                let dismissed = self.dismiss_transient(Some(generation));
+                                out.merge_changes(&dismissed);
+                                out.ops.extend(dismissed.ops);
+                            }
+                        }
                     }
                     AppIntent::Copy { text, target } => {
                         out.ops.push(AppOutputOp::Effect(ctk::Effect::WriteClipboardText(text)));

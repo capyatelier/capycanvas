@@ -856,10 +856,11 @@ impl<'a> CanvasBarControlSpec<'a> {
             }
             ToolOption::Choice { id, items, segmented: true, .. } => {
                 for (index, choice) in items.iter().enumerate() {
+                    let icon = (!choice.icon.is_empty()).then_some(choice.icon);
                     push(Self {
                         target: CanvasBarTarget::Segment { group: id, index, last: index + 1 == items.len(), choice },
                         disabled_reason: choice.disabled_reason.as_deref(), name: &choice.label, label: &choice.label, checked: Some(choice.selected),
-                        icon: (!choice.icon.is_empty()).then_some(choice.icon), icon_only: false,
+                        icon, icon_only: item.icon_only && icon.is_some(),
                         enabled: choice.enabled, separated: index == 0 && item.separated, accent: item.accent && items.len() == 1,
                     });
                 }

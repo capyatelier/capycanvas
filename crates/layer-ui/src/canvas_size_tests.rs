@@ -151,15 +151,13 @@ fn crop_canvas_to_selection_uses_the_coverage_bounds_and_refuses_inverted_select
     assert!(s.command(crop).enabled);
     invoke(&mut s, CommandId::RectangleSelect);
     let bar = s.state.canvas_bar.clone().unwrap();
-    let more = s.canvas_bar_menu(bar.context, bar.items.len()).unwrap();
-    let item = more.sections.concat().into_iter().find(|i| matches!(
-        i.action.as_ref(),
-        Some(UiAction::Control { input }) if s.preview_control_action(input) == Some(&UiAction::Invoke { command: crop })
-    )).expect("Crop is in More");
-    assert_eq!(item.label, "Crop Canvas to Selection");
+    assert!(s.canvas_bar_menu(bar.context, bar.items.len()).is_none());
+    let entry = bar.entries.iter().find(|e| e.id == "crop").and_then(|e| e.item.as_ref()).expect("Crop is in the Selection list");
+    assert!(matches!(&entry.option, ToolOption::Action { state, .. } if state.id == crop && state.label.as_ref() == "Crop Canvas to Selection"));
+    let action = s.test_controls().wrap_action(ControlSurface::CanvasBar, UiAction::Invoke { command: crop }).unwrap();
     let before = s.engine.document().clone();
     let screen = on_screen(&s, [150., 100.]);
-    s.dispatch(item.action.unwrap()).unwrap();
+    s.dispatch(action).unwrap();
     let doc = s.engine.document();
     assert_eq!(doc.composition().size, [201, 200]);
     assert_eq!(doc.scene().occurrence(doc.working.occurrence.unwrap()).unwrap().offset, [-100, -50]);

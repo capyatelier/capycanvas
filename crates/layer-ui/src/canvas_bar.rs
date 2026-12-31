@@ -3,8 +3,8 @@
 mod settings;
 pub(crate) use settings::brush_bar_key_id;
 #[cfg(test)]
-pub(crate) use settings::text_property_bar_id;
-pub use settings::{BRUSH_GUIDES_SETTING_ID, CanvasBarFace, CanvasBarRow, CanvasBarSetting, ColorDotRole, ColorTrackKind, FittedBarRect, LevelsBarModel, LevelsMarker, LevelsMarkerRole, SettingsBarEntry, SettingsBarFit, fit_settings_bar_in, format_bar_count, is_settings_bar_key, nearest_settings_bar_position, option_setting_id, place_settings_bar, place_settings_bar_at, place_settings_bar_box, property_menu_id, resolve_bar_entries, setting_face, settings_bar_area, settings_bar_slot_area, tool_option_face, tool_option_icon};
+pub(crate) use settings::{resolve_selection_bar_entries, text_property_bar_id};
+pub use settings::{BRUSH_GUIDES_SETTING_ID, CanvasBarFace, CanvasBarRow, CanvasBarSetting, ColorDotRole, ColorTrackKind, FittedBarRect, LevelsBarModel, LevelsMarker, LevelsMarkerRole, SELECTION_BAR_KEY, SettingsBarEntry, SettingsBarFit, fit_settings_bar_in, format_bar_count, is_bar_divider_id, is_settings_bar_key, nearest_settings_bar_position, option_setting_id, place_settings_bar, place_settings_bar_at, place_settings_bar_box, property_menu_id, resolve_bar_entries, setting_face, settings_bar_area, settings_bar_slot_area, tool_option_face, tool_option_icon};
 pub(crate) use settings::{TWO_ROW_OUTER_PADDING, max_two_row_settings_bar_height};
 
 use super::{text_convert::CONVERSIONS, *};
@@ -105,6 +105,10 @@ pub enum CanvasBarMenu {
     Adjust,
     Mask,
     Refine,
+    FromLayerOpacity,
+    FromLayerMask,
+    LoadSelection,
+    ReplaceSelectionLayer,
     WarpGrid,
     EditShape,
     Symmetry,
@@ -119,6 +123,10 @@ impl CanvasBarMenu {
             Self::Adjust => "adjust",
             Self::Mask => "mask",
             Self::Refine => "refine",
+            Self::FromLayerOpacity => "from_layer_opacity",
+            Self::FromLayerMask => "from_layer_mask",
+            Self::LoadSelection => "load_selection",
+            Self::ReplaceSelectionLayer => "replace_selection_layer",
             Self::WarpGrid => "warp_grid",
             Self::EditShape => "edit_shape",
             Self::Symmetry => "symmetry",
@@ -129,10 +137,14 @@ impl CanvasBarMenu {
     }
     pub fn label(self, localizer: &Localizer) -> std::sync::Arc<str> {
         localizer.text(match self {
-            Self::Copy => MessageId::TOOLBAR_COPY,
-            Self::Adjust => MessageId::TOOLBAR_ADJUST,
+            Self::Copy => MessageId::TOOLBAR_COPY_AND_CUT,
+            Self::Adjust => MessageId::MENU_FILTER,
             Self::Mask => MessageId::TOOLBAR_MASK,
             Self::Refine => MessageId::TOOLBAR_REFINE,
+            Self::FromLayerOpacity => MessageId::RESOURCES_COVERAGE_FROM_LAYER_OPACITY,
+            Self::FromLayerMask => MessageId::RESOURCES_COVERAGE_FROM_LAYER_MASK,
+            Self::LoadSelection => MessageId::MENU_LOAD_SELECTION,
+            Self::ReplaceSelectionLayer => MessageId::TOOLBAR_REPLACE_SELECTION_LAYER,
             Self::WarpGrid => MessageId::TOOL_ACTION_GROUP_TRANSFORM_WARP_GRID,
             Self::EditShape => MessageId::TOOLBAR_EDIT_SHAPE,
             Self::Symmetry => MessageId::TOOL_RULERS_SYMMETRY,
@@ -147,6 +159,10 @@ impl CanvasBarMenu {
             Self::Adjust => Some("add-filter"),
             Self::Mask => Some("mask"),
             Self::Refine => Some("feather"),
+            Self::FromLayerOpacity => Some("opacity"),
+            Self::FromLayerMask => Some("selection-new"),
+            Self::LoadSelection => Some("selection-load"),
+            Self::ReplaceSelectionLayer => Some("save-as"),
             Self::WarpGrid => Some("warp"),
             Self::Guides => Some("ruler-snap"),
             Self::EdgeView => Some("eye"),
@@ -160,14 +176,14 @@ impl CanvasBarMenu {
             Self::Mask => Some(CommandId::MaskSelection),
             Self::Refine => Some(CommandId::FeatherSelection),
             Self::Guides => Some(CommandId::SnapRulers),
-            Self::Adjust | Self::WarpGrid | Self::EditShape | Self::Symmetry | Self::Perspective | Self::EdgeView => None,
+            Self::Adjust | Self::FromLayerOpacity | Self::FromLayerMask | Self::LoadSelection | Self::ReplaceSelectionLayer | Self::WarpGrid | Self::EditShape | Self::Symmetry | Self::Perspective | Self::EdgeView => None,
         }
     }
     /// Commands whose state the menu button shows.
     fn shown(self) -> &'static [CommandId] {
         match self {
             Self::WarpGrid => &WARP_GRIDS,
-            Self::Copy | Self::Adjust | Self::Mask | Self::Refine | Self::EditShape | Self::Symmetry | Self::Perspective | Self::Guides | Self::EdgeView => &[],
+            Self::Copy | Self::Adjust | Self::Mask | Self::Refine | Self::FromLayerOpacity | Self::FromLayerMask | Self::LoadSelection | Self::ReplaceSelectionLayer | Self::EditShape | Self::Symmetry | Self::Perspective | Self::Guides | Self::EdgeView => &[],
         }
     }
 }
@@ -193,6 +209,8 @@ pub struct CanvasBarItem {
     pub icon_only: bool,
     /// A divider precedes the item.
     pub separated: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub menu_enabled: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub setting: Option<CanvasBarSetting>,
     #[serde(skip)]
@@ -330,7 +348,7 @@ pub struct CanvasBarDropdown<'a> {
 
 impl CanvasBarItem {
     pub fn plain(option: ToolOption, label: std::sync::Arc<str>) -> Self {
-        Self { option, label, accent: false, menu: None, icon: None, icon_only: false, separated: false, setting: None, reset_plan: None }
+        Self { option, label, accent: false, menu: None, icon: None, icon_only: false, separated: false, menu_enabled: None, setting: None, reset_plan: None }
     }
 
     pub fn is_caption(&self) -> bool {
@@ -369,7 +387,7 @@ impl CanvasBarItem {
                 id, label: item.label.clone(), segmented: true, labeled: false,
                 columns: None, beside: None, before: None, heading: None, reset: None, items: vec![item],
             },
-            accent, menu: None, icon, icon_only, separated: false, setting: None, reset_plan: None,
+            accent, menu: None, icon, icon_only, separated: false, menu_enabled: None, setting: None, reset_plan: None,
         }
     }
 
@@ -385,10 +403,12 @@ impl CanvasBarItem {
 
     pub fn dropdown_in(&self, include_segmented: bool) -> Option<CanvasBarDropdown<'_>> {
         if let Some(menu) = self.menu {
-            let (enabled, tooltip) = match &self.option {
+            let (base_enabled, tooltip) = match &self.option {
                 ToolOption::Action { state, .. } => (state.enabled, state.disabled_reason.as_deref().unwrap_or(&self.label)),
                 _ => (true, self.label.as_ref()),
             };
+            let enabled = self.menu_enabled.unwrap_or(base_enabled);
+            let tooltip = if enabled { self.label.as_ref() } else { tooltip };
             return Some(CanvasBarDropdown {
                 menu: CanvasBarMenuId::Named(menu), label: &self.label, caption: &self.label, tooltip,
                 icon: self.icon.or_else(|| menu.icon()), enabled,
@@ -464,6 +484,9 @@ pub struct CanvasBarActionState<'a> {
 
 impl CanvasBarItem {
     pub fn is_enabled(&self) -> bool {
+        if let Some(enabled) = self.menu_enabled {
+            return enabled;
+        }
         match &self.option {
             ToolOption::Property { control, .. } | ToolOption::Gradient(control) => !control.disabled,
             ToolOption::Action { state, .. } => state.enabled,
@@ -499,11 +522,23 @@ impl CanvasBarView {
         self.key.as_deref().is_some_and(is_settings_bar_key) && self.entries.iter().any(|entry| entry.item.is_some())
     }
 
+    pub fn drawer_title(&self, localizer: &Localizer) -> std::borrow::Cow<'_, str> {
+        if let Some(label) = self.label.as_deref() {
+            return std::borrow::Cow::Borrowed(label);
+        }
+        let msg = if self.context.kind == CanvasBarKind::Selection {
+            MessageId::COMMANDS_SELECTION
+        } else {
+            MessageId::WORKSPACE_PANEL_TOOL_SETTINGS
+        };
+        std::borrow::Cow::Owned(localizer.text(msg).to_string())
+    }
+
     pub fn overflow_line_index(&self, is_placed: impl Fn(&str) -> bool) -> Option<usize> {
         let mut last_placed = None;
         let mut saw_missing = false;
-        for (vis_idx, entry) in self.entries.iter().filter(|e| e.item.is_some()).enumerate() {
-            if !entry.visible {
+        for (vis_idx, entry) in self.entries.iter().filter(|e| e.in_list()).enumerate() {
+            if entry.is_divider() || !entry.visible {
                 continue;
             }
             if is_placed(&entry.id) {
@@ -523,11 +558,37 @@ impl CanvasBarView {
         if from == to {
             return None;
         }
-        let full = |vis| self.entries.iter().enumerate().filter(|(_, e)| e.item.is_some()).nth(vis).map(|(i, _)| i);
+        let full = |vis| self.entries.iter().enumerate().filter(|(_, e)| e.in_list()).nth(vis).map(|(i, _)| i);
         let (from_full, to_full) = (full(from)?, full(to)?);
         let mut entries: Vec<_> = self.entries.iter().map(|e| BarEntry { id: e.id.clone(), visible: e.visible }).collect();
         let moved = entries.remove(from_full);
         entries.insert(to_full, moved);
+        Some(UiAction::Customize {
+            action: CustomizationAction::SetBarSettings { key: key.to_owned(), entries },
+        })
+    }
+
+    pub fn add_divider(&self, before_item_idx: usize) -> Option<(String, UiAction)> {
+        let key = self.key.as_deref().filter(|&k| k == SELECTION_BAR_KEY)?;
+        let target_id = self.items.get(before_item_idx)?.setting_id()?;
+        let insert_pos = self.entries.iter().position(|e| e.id == target_id)?;
+        let id = (0u32..)
+            .map(|n| format!("divider/{n}"))
+            .find(|candidate| !self.entries.iter().any(|e| e.id == *candidate))?;
+        let mut entries: Vec<_> = self.entries.iter().map(|e| BarEntry { id: e.id.clone(), visible: e.visible }).collect();
+        entries.insert(insert_pos, BarEntry { id: id.clone(), visible: true });
+        Some((id, UiAction::Customize {
+            action: CustomizationAction::SetBarSettings { key: key.to_owned(), entries },
+        }))
+    }
+
+    pub fn remove_divider(&self, id: &str) -> Option<UiAction> {
+        let key = self.key.as_deref().filter(|&k| k == SELECTION_BAR_KEY)?;
+        if !is_bar_divider_id(id) || !self.entries.iter().any(|e| e.id == id) {
+            return None;
+        }
+        let entries = self.entries.iter().filter(|e| e.id != id)
+            .map(|e| BarEntry { id: e.id.clone(), visible: e.visible }).collect();
         Some(UiAction::Customize {
             action: CustomizationAction::SetBarSettings { key: key.to_owned(), entries },
         })
@@ -660,6 +721,7 @@ pub(super) struct CanvasBarKey {
     edits_text: Option<bool>,
     balloon: Option<(super::text_balloon::BalloonFitChoice, u32, u32, bool, bool)>,
     in_vector_group: bool,
+    selection_bar: Option<(Vec<SettingsBarEntry>, Vec<CanvasBarItem>, bool)>,
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -928,25 +990,78 @@ impl<R: CanvasRenderer> UiSession<R> {
         }
         let edge = matches!(tool.selection_tool(), Some(SelectionTool::Tonal | SelectionTool::Brush))
             || self.canvas_bar.selection.as_ref().is_none_or(|s| s.1.is_none());
-        let command = PlanItem::Command;
         Some(Plan {
             kind: CanvasBarKind::Selection,
             label: None,
-            items: vec![
-                command(CommandId::ScaleRotate),
-                PlanItem::Menu(CanvasBarMenu::Copy),
-                command(CommandId::RefineEdge),
-                command(CommandId::FillSelection),
-                command(CommandId::ClearSelected),
-                PlanItem::Menu(CanvasBarMenu::Adjust),
-                PlanItem::Menu(CanvasBarMenu::Mask),
-                PlanItem::Divider,
-                command(CommandId::InvertSelection),
-                PlanItem::Menu(CanvasBarMenu::Refine),
-            ],
-            completion: vec![command(CommandId::Deselect)],
+            items: Vec::new(),
+            completion: vec![PlanItem::Command(CommandId::Deselect)],
             placement: edge.then_some(CanvasBarPlacement::BottomEdge),
         })
+    }
+
+    fn build_selection_bar(&self) -> (Vec<SettingsBarEntry>, Vec<CanvasBarItem>, bool) {
+        let (loc, doc) = (self.localization(), self.engine.document());
+        let source = self.selection_masks.artwork().or(doc.working.occurrence).and_then(|id| doc.scene().occurrence(id));
+        let has_opacity = source.is_some_and(|o| matches!(o.kind(), LayerKind::Paint | LayerKind::Object));
+        let has_mask = source.is_some_and(|o| o.mask.is_some());
+        let active_mask = doc.working.occurrence.and_then(|id| Some((id, doc.scene().occurrence(id)?.mask.is_some())));
+        let saved = self.state.workspace.layout.bar_settings.get(SELECTION_BAR_KEY).map(Vec::as_slice);
+        let entries: Vec<SettingsBarEntry> = settings::resolve_selection_bar_entries(saved)
+            .into_iter()
+            .map(|entry| {
+                if is_bar_divider_id(&entry.id) {
+                    return SettingsBarEntry { id: entry.id, visible: true, item: None, reset: None };
+                }
+                let item = settings::SELECTION_BAR_SPECS.iter().find(|s| s.id == entry.id).and_then(|spec| match spec.kind {
+                    settings::SelectionRowKind::Divider => None,
+                    settings::SelectionRowKind::Command { command, label, icon } => {
+                        let mut state = self.published_command(command).into_owned();
+                        if let Some(msg) = label { state.label = loc.text(msg); }
+                        let checkable = command == CommandId::SelectionOutline;
+                        let face = if checkable { CanvasBarFace::Toggle } else { CanvasBarFace::Action };
+                        Some(CanvasBarItem {
+                            icon: icon.or(state.icon), icon_only: true,
+                            ..CanvasBarItem::plain(ToolOption::Action { state, checkable, menu: None }, "".into())
+                        }.with_setting(spec.id, face, CanvasBarRow::Bottom))
+                    }
+                    settings::SelectionRowKind::Mask { hide } => {
+                        let cmd = self.published_command(CommandId::MaskSelection);
+                        let masked = active_mask.is_some_and(|(_, m)| m);
+                        let msg = match (hide, masked) {
+                            (false, false) => MessageId::RESOURCES_LAYER_MENU_MASK_REVEAL_SELECTION,
+                            (false, true) => MessageId::RESOURCES_LAYER_MENU_REPLACE_MASK_REVEAL_SELECTION,
+                            (true, false) => MessageId::RESOURCES_LAYER_MENU_MASK_HIDE_SELECTION,
+                            (true, true) => MessageId::RESOURCES_LAYER_MENU_REPLACE_MASK_HIDE_SELECTION,
+                        };
+                        let (layer_id, enabled) = active_mask.map_or((0, false), |(id, _)| (occurrence_token(id), cmd.enabled));
+                        let tool_item = ToolSetItem {
+                            label: loc.text(msg), icon: if hide { "mask-hide" } else { "mask" },
+                            action: UiAction::Layer { action: LayerAction::MaskSelection { id: layer_id, hide } },
+                            tap_action: None, selected: false, enabled, disabled_reason: cmd.disabled_reason.clone(),
+                            tooltip: None, preview: None, changed: false,
+                        };
+                        Some(CanvasBarItem::from_item(spec.id, tool_item, true, false).with_setting(spec.id, CanvasBarFace::Action, CanvasBarRow::Bottom))
+                    }
+                    settings::SelectionRowKind::Menu(menu) => {
+                        if (menu == CanvasBarMenu::FromLayerOpacity && !has_opacity) || (menu == CanvasBarMenu::FromLayerMask && !has_mask) {
+                            return None;
+                        }
+                        let mut item = self.canvas_bar_menu_item(menu);
+                        item.menu_enabled = Some(menu_sections_enabled(&self.canvas_bar_menu_sections(menu)));
+                        Some(item.with_setting(spec.id, CanvasBarFace::Action, CanvasBarRow::Bottom))
+                    }
+                });
+                SettingsBarEntry { id: entry.id, visible: entry.visible, item, reset: None }
+            })
+            .collect();
+        let (mut items, mut separated) = (Vec::new(), false);
+        for entry in &entries {
+            if entry.is_divider() { separated = !items.is_empty(); continue; }
+            if entry.visible && let Some(item) = &entry.item {
+                items.push(CanvasBarItem { separated: std::mem::take(&mut separated), ..item.clone() });
+            }
+        }
+        (entries, items, saved.is_some())
     }
 
     /// Quick Mask, Selection Layer editing and layer-mask editing: a label,
@@ -1280,13 +1395,6 @@ impl<R: CanvasRenderer> UiSession<R> {
         let offered = |id: &CommandId| self.state.tool_actions.iter().any(|a| a.command == *id);
         let item = |&id: &CommandId| self.bar_command_item(id);
         match kind {
-            CanvasBarKind::Selection => vec![
-                [CommandId::ClearOutside, CommandId::CropCanvasToSelection]
-                    .iter()
-                    .chain((self.layer_interaction.tool == LayerCanvasTool::Move).then_some(&CommandId::MoveLeaveCopy))
-                    .map(item)
-                    .collect(),
-            ],
             CanvasBarKind::Transform | CanvasBarKind::Placement if self.operation.active() => {
                 let interpolation: Vec<_> = ToolActionGroup::TransformInterpolation.commands().iter().filter(|id| offered(id)).map(item).collect();
                 vec![
@@ -1452,7 +1560,6 @@ impl<R: CanvasRenderer> UiSession<R> {
 
     pub(crate) fn canvas_bar_more_context_sections(&self, kind: CanvasBarKind) -> Vec<Vec<ContextMenuItem>> {
         match kind {
-            CanvasBarKind::Selection => self.selection_menu(SelectionMenu::Selection).sections,
             CanvasBarKind::QuickMask | CanvasBarKind::SelectionLayer | CanvasBarKind::LayerMask => {
                 self.application_menu(ApplicationMenu::Layer).sections
             }
@@ -1630,6 +1737,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         if !visible {
             plan.items.clear();
         }
+        let selection_bar = (plan.kind == CanvasBarKind::Selection && visible).then(|| self.build_selection_bar());
         let key = CanvasBarKey {
             sample_width: self.eyedropper.calibration.as_ref().map(|calibration| calibration.width),
             language: self.localization().language(),
@@ -1670,6 +1778,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             edits_text: plan.items.contains(&PlanItem::EditText).then(|| self.vector_paths_editable()),
             balloon: self.selected_balloon_bar_values().map(|(fit, m, em, sep, clip)| (fit, m.round().max(0.0) as u32, em.round().max(0.0) as u32, sep, clip)),
             in_vector_group: plan.completion.contains(&PlanItem::LeaveVectorGroup),
+            selection_bar: selection_bar.clone(),
         };
         if self.canvas_bar.key.as_ref() == Some(&key) {
             return false;
@@ -1684,8 +1793,13 @@ impl<R: CanvasRenderer> UiSession<R> {
             }
             self.canvas_bar.command.generation += 1;
             let _ = self.invalidate_controls(control_offers::SurfaceMask::CANVAS_BAR);
+        } else if previous.as_ref().is_some_and(|p| p.selection_bar.as_ref().map(|(_, items, _)| items) != key.selection_bar.as_ref().map(|(_, items, _)| items)) {
+            self.canvas_bar.command.geometry = None;
         }
-        let mut items: Vec<CanvasBarItem> = Vec::new();
+        let (bar_key, mut items, entries, resettable) = match selection_bar {
+            Some((entries, items, resettable)) => (Some(SELECTION_BAR_KEY.into()), items, entries, resettable),
+            None => (None, Vec::new(), Vec::new(), false),
+        };
         if visible {
             let shown: &[&str] = if plan.kind == CanvasBarKind::Picker { &["sample-size"] } else { &[] };
             for mut option in self.state.tool_options().into_iter().filter(|option| matches!(option, ToolOption::Choice { id, .. } if shown.contains(id))) {
@@ -1736,20 +1850,20 @@ impl<R: CanvasRenderer> UiSession<R> {
         }
         let mut completion: Vec<CanvasBarItem> = plan.completion.iter().map(|&item| self.canvas_bar_item(item)).collect();
         if let Some(first) = completion.first_mut() {
-            first.separated = !items.is_empty() && first.icon_only;
+            first.separated = (!items.is_empty() || bar_key.is_some()) && first.icon_only;
         }
         self.state.canvas_bar = Some(CanvasBarView {
             context: CanvasBarContext {
                 generation: self.canvas_bar.command.generation,
                 kind: plan.kind,
             },
-            key: None,
+            key: bar_key,
             mode: BarMode::Standard,
             label: plan.label.as_ref().map(|caption| caption.resolve(self.localization())),
             items,
-            entries: Vec::new(),
+            entries,
             completion,
-            resettable: false,
+            resettable,
             placement: plan.placement.unwrap_or(if visible {
                 CanvasBarPlacement::NearObject
             } else {
@@ -2096,7 +2210,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                         id: BALLOON_FIT_CHOICE, label: label.clone(), segmented: false, labeled: false,
                         columns: None, beside: None, before: None, heading: None, reset: None, items,
                     },
-                    label, accent: false, menu: None, icon: None, icon_only: false, separated: false,
+                    label, accent: false, menu: None, icon: None, icon_only: false, separated: false, menu_enabled: None,
                     setting: Some(CanvasBarSetting { id: BALLOON_FIT_CHOICE.into(), face: CanvasBarFace::ChoiceWord, row: CanvasBarRow::Bottom, dot_roles: Vec::new() }),
                     reset_plan: None,
                 };
@@ -2126,7 +2240,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                         id: BALLOON_MARGIN_CHOICE, label: label.clone(), segmented: false, labeled: false,
                         columns: None, beside: None, before: None, heading: None, reset: None, items,
                     },
-                    label, accent: false, menu: None, icon: None, icon_only: false, separated: false,
+                    label, accent: false, menu: None, icon: None, icon_only: false, separated: false, menu_enabled: None,
                     setting: Some(CanvasBarSetting { id: BALLOON_MARGIN_CHOICE.into(), face: CanvasBarFace::ChoiceWord, row: CanvasBarRow::Bottom, dot_roles: Vec::new() }),
                     reset_plan: None,
                 };
@@ -2273,6 +2387,23 @@ impl<R: CanvasRenderer> UiSession<R> {
                 }],
             ],
             CanvasBarMenu::Adjust => vec![self.selection_filter_items()],
+            CanvasBarMenu::FromLayerOpacity | CanvasBarMenu::FromLayerMask => {
+                let doc = self.engine.document();
+                let mask = menu == CanvasBarMenu::FromLayerMask;
+                self.selection_masks.artwork().or(doc.working.occurrence)
+                    .and_then(|id| doc.scene().occurrence(id).map(|occ| (id, occ)))
+                    .filter(|(_, occ)| if mask { occ.mask.is_some() } else { matches!(occ.kind(), LayerKind::Paint | LayerKind::Object) })
+                    .map(|(id, _)| vec![self.coverage_menu_items(occurrence_token(id), mask)])
+                    .unwrap_or_default()
+            }
+            CanvasBarMenu::LoadSelection => {
+                let items = self.saved_selection_menu_items();
+                if items.is_empty() { Vec::new() } else { vec![items] }
+            }
+            CanvasBarMenu::ReplaceSelectionLayer => {
+                let items = self.replace_selection_menu_items();
+                if items.is_empty() { Vec::new() } else { vec![items] }
+            }
             CanvasBarMenu::EdgeView => vec![self.edge_views().into_iter().map(|id| ContextMenuItem { label: self.bar_label(id).to_string(), ..self.bar_command_item(id) }).collect()],
             CanvasBarMenu::Symmetry => self.symmetry_menu(),
             CanvasBarMenu::Perspective => self.perspective_menu(),
@@ -2345,6 +2476,8 @@ pub struct CanvasBarLayout {
     /// Leading items shown on the bar; the rest are in More.
     pub items: usize,
     pub side: CanvasBarSide,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub add_divider_before: Option<usize>,
 }
 
 pub const CANVAS_BAR_MARGIN: f32 = 12.;
@@ -2431,6 +2564,22 @@ fn bar_width(measure: &CanvasBarMeasure, shown: usize) -> f32 {
         + measure.items[..shown].iter().map(|w| w + gap).sum::<f32>()
         + measure.more
         + measure.completion.iter().map(|w| w + gap).sum::<f32>()
+}
+
+fn add_divider_index(bar: &CanvasBarView, measure: &CanvasBarMeasure, width: f32, shown: usize) -> Option<usize> {
+    if bar.key.as_deref() != Some(SELECTION_BAR_KEY) || shown < 2 {
+        return None;
+    }
+    let extra = TOOLBAR_DIVIDER_SIZE + measure.gap;
+    (1..shown).rev().find(|&k| {
+        bar.items.get(k).is_some_and(|item| !item.separated) && bar_width(measure, k + 1) + extra <= width
+    })
+}
+
+fn menu_sections_enabled(sections: &[Vec<ContextMenuItem>]) -> bool {
+    sections.iter().flatten().any(|item| {
+        item.enabled && (item.action.is_some() || menu_sections_enabled(&item.sections))
+    })
 }
 
 pub(crate) fn floating_obstacles(resolved: &ResolvedLayout) -> Vec<Bounds> {
@@ -2603,6 +2752,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                 previous.and_then(|value| value.layout)
             }
             Some(geometry) => {
+                let avail = geometry.area.width - 2. * CANVAS_BAR_MARGIN;
                 let (bounds, shown, side, next_fit) = if slot.is_settings() {
                     let bar = self.state.settings_bar.as_ref().unwrap();
                     let resolved_ref = match resolved {
@@ -2613,7 +2763,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                     (layout.bounds, layout.items, layout.side, Some(fit))
                 } else if at_settings {
                     let measure = &geometry.measure;
-                    let (shown, width) = fitted_bar(measure, geometry.area.width - 2. * CANVAS_BAR_MARGIN);
+                    let (shown, width) = fitted_bar(measure, avail);
                     let resolved = match resolved {
                         Some(layout) => layout,
                         None => computed.get_or_insert_with(|| self.layout(geometry.viewport)),
@@ -2621,7 +2771,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                     (place_settings_bar_box([width, measure.height], resolved), shown, CanvasBarSide::BottomEdge, None)
                 } else {
                     let measure = &geometry.measure;
-                    let (shown, width) = fitted_bar(measure, geometry.area.width - 2. * CANVAS_BAR_MARGIN);
+                    let (shown, width) = fitted_bar(measure, avail);
                     let mut obstacles = geometry.obstacles.clone();
                     obstacles.extend(geometry.settings_rect);
                     let (mut bounds, side) = place_canvas_bar(
@@ -2640,10 +2790,13 @@ impl<R: CanvasRenderer> UiSession<R> {
                     }
                     (bounds, shown, side, None)
                 };
+                let add_divider_before = (!slot.is_settings())
+                    .then(|| self.state.canvas_bar.as_ref().and_then(|bar| add_divider_index(bar, &geometry.measure, avail, shown)))
+                    .flatten();
                 let state = self.canvas_bar.slot_mut(slot);
                 state.geometry = Some(geometry);
                 state.fit = next_fit;
-                Some(CanvasBarLayout { bounds, items: shown, side })
+                Some(CanvasBarLayout { bounds, items: shown, side, add_divider_before })
             }
         };
         let state = self.canvas_bar.slot_mut(slot);

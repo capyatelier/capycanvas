@@ -214,6 +214,14 @@ pub struct SettingsBarEntry {
 }
 
 impl SettingsBarEntry {
+    pub fn is_divider(&self) -> bool {
+        is_bar_divider_id(&self.id)
+    }
+
+    pub fn in_list(&self) -> bool {
+        self.item.is_some() || self.is_divider()
+    }
+
     fn bound(entry: BarEntry, item: Option<CanvasBarItem>, state: &UiState) -> Self {
         let reset = item.as_ref().and_then(|item| state.option_reset(&item.option));
         Self { id: entry.id, visible: entry.visible, item, reset }
@@ -237,6 +245,13 @@ pub struct SettingsBarFit {
 }
 
 pub const BRUSH_GUIDES_SETTING_ID: &str = "brush-guides";
+pub const SELECTION_BAR_KEY: &str = "action/selection";
+
+pub fn is_bar_divider_id(id: &str) -> bool {
+    id.strip_prefix("divider/").is_some_and(|n| {
+        !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()) && (n.len() == 1 || !n.starts_with('0')) && n.parse::<u32>().is_ok()
+    })
+}
 const DEFAULT_FILTER_SLIDERS: usize = 3;
 pub(crate) const TWO_ROW_OUTER_PADDING: f32 = 4.;
 pub(crate) const TWO_ROW_GAP: f32 = 2.;
@@ -639,7 +654,7 @@ pub fn place_settings_bar_at(bar: &CanvasBarView, measure: &CanvasBarMeasure, re
     let fit = fit_settings_bar_in(bar, measure, resolved.work_area.width - 2. * CANVAS_BAR_MARGIN, resolved.phone.is_some());
     let obstacles = super::floating_obstacles(resolved);
     let bounds = place_settings_bar_in(resolved, &obstacles, fit.size, bar_has_upper_row(bar), position);
-    (CanvasBarLayout { bounds, items: fit.items.len(), side: CanvasBarSide::BottomEdge }, fit)
+    (CanvasBarLayout { bounds, items: fit.items.len(), side: CanvasBarSide::BottomEdge, add_divider_before: None }, fit)
 }
 
 pub fn place_settings_bar(bar: &CanvasBarView, measure: &CanvasBarMeasure, resolved: &ResolvedLayout) -> (CanvasBarLayout, SettingsBarFit) {
@@ -913,8 +928,97 @@ pub(crate) fn brush_bar_key_id(key: &str) -> Option<u32> {
     (raw == id.to_string() && crate::tools::is_valid_brush_id(id)).then_some(id)
 }
 
+#[derive(Clone, Copy)]
+pub(super) enum SelectionRowKind {
+    Command { command: CommandId, label: Option<MessageId>, icon: Option<&'static str> },
+    Menu(CanvasBarMenu),
+    Mask { hide: bool },
+    Divider,
+}
+
+pub(super) struct SelectionRowSpec {
+    pub(super) id: &'static str,
+    pub(super) default_visible: bool,
+    pub(super) kind: SelectionRowKind,
+}
+
+const fn sel_cmd(id: &'static str, default_visible: bool, command: CommandId, label: Option<MessageId>, icon: Option<&'static str>) -> SelectionRowSpec {
+    SelectionRowSpec { id, default_visible, kind: SelectionRowKind::Command { command, label, icon } }
+}
+
+const fn sel_menu(id: &'static str, default_visible: bool, menu: CanvasBarMenu) -> SelectionRowSpec {
+    SelectionRowSpec { id, default_visible, kind: SelectionRowKind::Menu(menu) }
+}
+
+pub(super) const SELECTION_BAR_SPECS: &[SelectionRowSpec] = &[
+    sel_cmd("transform", true, CommandId::ScaleRotate, None, None),
+    sel_menu("copy", true, CanvasBarMenu::Copy),
+    sel_cmd("refine_edge", true, CommandId::RefineEdge, None, None),
+    sel_cmd("fill", true, CommandId::FillSelection, Some(MessageId::RESOURCES_SELECTION_MENU_FILL), None),
+    sel_cmd("clear", true, CommandId::ClearSelected, Some(MessageId::RESOURCES_SELECTION_MENU_CLEAR), None),
+    sel_menu("filter", true, CanvasBarMenu::Adjust),
+    sel_menu("mask", true, CanvasBarMenu::Mask),
+    SelectionRowSpec { id: "divider/0", default_visible: true, kind: SelectionRowKind::Divider },
+    sel_cmd("invert", true, CommandId::InvertSelection, Some(MessageId::RESOURCES_SELECTION_MENU_INVERT), None),
+    sel_menu("refine", true, CanvasBarMenu::Refine),
+    sel_cmd("clear_outside", false, CommandId::ClearOutside, None, None),
+    sel_cmd("crop", false, CommandId::CropCanvasToSelection, None, None),
+    sel_cmd("grow", false, CommandId::GrowSelection, Some(MessageId::TOOLBAR_GROW), None),
+    sel_cmd("shrink", false, CommandId::ShrinkSelection, Some(MessageId::TOOLBAR_SHRINK), None),
+    sel_cmd("feather", false, CommandId::FeatherSelection, Some(MessageId::TOOLBAR_FEATHER), None),
+    sel_cmd("border", false, CommandId::BorderSelection, Some(MessageId::TOOLBAR_BORDER), None),
+    sel_cmd("smooth", false, CommandId::SmoothSelection, Some(MessageId::TOOLBAR_SMOOTH), None),
+    sel_cmd("transform_outline", false, CommandId::TransformSelectionOutline, Some(MessageId::TOOLBAR_TRANSFORM_OUTLINE), None),
+    sel_cmd("copy_to_layer", false, CommandId::CopySelectionToLayer, None, None),
+    sel_cmd("cut_to_layer", false, CommandId::CutSelectionToLayer, None, None),
+    sel_cmd("copy_pixels", false, CommandId::Copy, None, None),
+    sel_cmd("copy_merged", false, CommandId::CopyMerged, None, None),
+    sel_cmd("cut", false, CommandId::Cut, None, None),
+    SelectionRowSpec { id: "mask_reveal", default_visible: false, kind: SelectionRowKind::Mask { hide: false } },
+    SelectionRowSpec { id: "mask_hide", default_visible: false, kind: SelectionRowKind::Mask { hide: true } },
+    sel_cmd("quick_mask", false, CommandId::QuickMask, None, Some("selection-brush")),
+    sel_cmd("save_selection_layer", false, CommandId::SaveSelectionLayer, None, None),
+    sel_cmd("select_all", false, CommandId::SelectAll, None, None),
+    sel_cmd("new_selection_layer", false, CommandId::NewSelectionLayer, None, None),
+    sel_menu("from_layer_opacity", false, CanvasBarMenu::FromLayerOpacity),
+    sel_menu("from_layer_mask", false, CanvasBarMenu::FromLayerMask),
+    sel_menu("load_selection", false, CanvasBarMenu::LoadSelection),
+    sel_menu("replace_selection_layer", false, CanvasBarMenu::ReplaceSelectionLayer),
+    sel_cmd("selection_outline", false, CommandId::SelectionOutline, Some(MessageId::TOOLBAR_SELECTION_OUTLINE), None),
+];
+
+pub(crate) fn resolve_selection_bar_entries(saved: Option<&[BarEntry]>) -> Vec<BarEntry> {
+    let saved = saved.filter(|entries| {
+        entries.iter().any(|entry| {
+            SELECTION_BAR_SPECS
+                .iter()
+                .any(|row| !matches!(row.kind, SelectionRowKind::Divider) && row.id == entry.id)
+        })
+    });
+    let mut defaults: Vec<(&str, bool)> = SELECTION_BAR_SPECS
+        .iter()
+        .filter(|row| saved.is_none() || !matches!(row.kind, SelectionRowKind::Divider))
+        .map(|row| (row.id, if saved.is_none() { row.default_visible } else { false }))
+        .collect();
+    if let Some(saved) = saved {
+        for entry in saved {
+            if is_bar_divider_id(&entry.id) && !defaults.iter().any(|(id, _)| *id == entry.id) {
+                defaults.push((entry.id.as_str(), true));
+            }
+        }
+    }
+    let mut out = resolve_bar_entries(saved, &defaults);
+    for entry in &mut out {
+        if is_bar_divider_id(&entry.id) {
+            entry.visible = true;
+        }
+    }
+    out
+}
+
 pub fn is_settings_bar_key(key: &str) -> bool {
-    TOOL_BAR_SCHEMAS.iter().any(|(name, _)| *name == key)
+    key == SELECTION_BAR_KEY
+        || TOOL_BAR_SCHEMAS.iter().any(|(name, _)| *name == key)
         || key.strip_prefix("filter/").is_some_and(|program| !program.is_empty())
         || brush_bar_key_id(key).is_some()
 }
@@ -1700,6 +1804,9 @@ impl<R: CanvasRenderer> UiSession<R> {
     }
 
     pub(crate) fn bar_list_is_default(&self, key: &str, entries: &[BarEntry]) -> bool {
+        if key == SELECTION_BAR_KEY {
+            return resolve_selection_bar_entries(Some(entries)) == resolve_selection_bar_entries(None);
+        }
         if let Some(defaults) = schema_defaults(key) {
             return resolve_bar_entries(Some(entries), defaults) == resolve_bar_entries(None, defaults);
         }

@@ -870,6 +870,12 @@ impl PanelRegistry {
             _ => None,
         }
     }
+    pub(crate) fn step_back_phone_bar_menu(&mut self) -> bool {
+        self.instances.values_mut().any(|i| match &mut i.body {
+            PanelBody::ToolSettings(settings) if i.slot == PanelSlot::SettingsBarPopover => settings.step_back_phone_menu(),
+            _ => false,
+        })
+    }
     pub(crate) fn open_command_bar_editor(&mut self, context: layer_ui::CanvasBarContext, group: layer_ui::CanvasBarEditorGroup) -> bool {
         self.instances.values_mut().find_map(|i| match &mut i.body {
             PanelBody::ToolSettings(settings) if i.slot == PanelSlot::SettingsBar => Some(settings.open_command_bar_editor(context, group)),

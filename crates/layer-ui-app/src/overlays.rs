@@ -1252,12 +1252,35 @@ fn placed_anchor(snap: &layer_ui::UiSnapshot, key: &AppPopupKey, anchor: Rect, v
     })
 }
 
-pub(crate) fn refresh_active_menu(state: &mut HostState, previous: Option<&layer_ui::UiSnapshot>, theme: Option<&layer_ui_kit::CapyTheme>) -> bool {
+fn selection_popover_anchor(
+    state: &HostState, mounts: &ctk::MountRegistry<ComponentKey>, opener: Option<(MountId, Option<NodeId>)>,
+    key: &AppPopupKey, anchor: Rect,
+) -> Option<ctk::overlay::PopupAnchor> {
+    let from_popover = opener.and_then(|(m, _)| mounts.key_of(m))
+        .is_some_and(|k| *k == ComponentKey::Panel(crate::hit::PanelSlot::SettingsBarPopover, layer_ui::Panel::ToolSettings));
+    let pop = (from_popover && matches!(key, AppPopupKey::CanvasBarMenu { context, .. } if context.kind == layer_ui::CanvasBarKind::Selection))
+        .then_some(state.layout.settings_bar_popover)??;
+    Some(ctk::overlay::PopupAnchor { rect: Rect::new(pop.x, anchor.y, pop.width, anchor.height), side: ctk::PlacementSide::Right })
+}
+
+fn menu_style_for_submenu(mut style: ctk::MenuStyle) -> ctk::MenuStyle {
+    style.anchor_align = ctk::PlacementAlign::Start;
+    style.anchor_gap = style.submenu_gap;
+    style
+}
+
+pub(crate) fn refresh_active_menu(
+    state: &mut HostState, mounts: &ctk::MountRegistry<ComponentKey>,
+    previous: Option<&layer_ui::UiSnapshot>, theme: Option<&layer_ui_kit::CapyTheme>,
+) -> bool {
     let (Some(snap), Some(key)) = (state.snapshot.as_deref(), state.popups.open_menu_key()) else { return false };
-    let style = theme.map_or_else(|| menu_style_for_state(state, Some(key)), |t| menu_style(t, Some(key)));
+    let side_anchor = state.popups.root_menu()
+        .and_then(|root| selection_popover_anchor(state, mounts, state.popups.opener(), key, root.anchor_rect));
+    let mut style = theme.map_or_else(|| menu_style_for_state(state, Some(key)), |t| menu_style(t, Some(key)));
+    if side_anchor.is_some() { style = menu_style_for_submenu(style); }
     let sections = key.model(snap, previous)
         .map(|model| menu_sections(&model, snap.settings.platform, &snap.settings.localization));
-    let anchor = state.popups.root_menu().map(|root| placed_anchor(snap, key, root.anchor_rect, state.layout.viewport));
+    let anchor = side_anchor.or_else(|| state.popups.root_menu().map(|root| placed_anchor(snap, key, root.anchor_rect, state.layout.viewport)));
     let refreshed = state.popups.refresh_menu(sections, anchor, &style);
     if refreshed {
         let HostState { shell, brush_settings, .. } = state;
@@ -1276,9 +1299,19 @@ pub(crate) fn open_menu(
         MenuSource::Published(key) => { let Some(model) = key.model(snap, None) else { return false }; (key, model) }
     };
     if !menu_is_live(state, components.mounts(), snap, key, opener, matches!(key, AppPopupKey::LayerBlend { .. }).then_some((&*state.layout.hits, &state.layout.parts))) { return false; }
+    let side_anchor = selection_popover_anchor(state, components.mounts(), opener, key, anchor);
+    if side_anchor.is_some() && state.popups.open_menu_key() == Some(key) {
+        let _ = close_menu_in(components, state, input_ns, out);
+        return false;
+    }
     let sections = menu_sections(&model, snap.settings.platform, &snap.settings.localization);
-    let style = menu_style_for_state(state, Some(key));
-    let anchor = placed_anchor(snap, key, anchor, state.layout.viewport);
+    let mut style = menu_style_for_state(state, Some(key));
+    let anchor = if let Some(side) = side_anchor {
+        style = menu_style_for_submenu(style);
+        side
+    } else {
+        placed_anchor(snap, key, anchor, state.layout.viewport)
+    };
     let pages = matches!(key, AppPopupKey::WorkspaceSwitcher | AppPopupKey::WorkspaceOptions | AppPopupKey::WorkspaceOptionsAt);
     let opened = open_menu_popup(
         components, state, key.clone(), model.title.clone(), sections,
@@ -1781,9 +1814,22 @@ mod tests {
         let out = host.apply_accessibility_action(accesskit::ActionRequest {
             action: accesskit::Action::Click, target_tree: accesskit::TreeId::ROOT, target_node: *more, data: None,
         }, BAR_READY_NS + 4_000);
-        assert!(out.popup_changed);
-        assert!(matches!(host.active_menu_popup().map(|m| &m.kind), Some(ctk::PopupKind::Menu {menu: AppPopupKey::CanvasBarMenu { id, .. }, ..}) if *id == CanvasBarMenuId::More));
+        assert!(out.consumed && host.active_menu_popup().is_none());
+        host.build_scene([1400.0, 900.0], 1.0, Some(false), BAR_READY_NS + 4_001);
+        let drawer_tree = host.build_accessibility_tree();
+        assert!(drawer_tree.nodes.iter().any(|(_, n)| n.author_id() == Some("settings-bar-add-divider")));
+        assert!(drawer_tree.nodes.iter().any(|(_, n)| n.author_id() == Some("settings-bar-reset")));
         assert_ne!(id, more);
+
+        session.dispatch(UiAction::Invoke { command: CommandId::QuickMask }).unwrap();
+        let (mut qm_host, _) = mount_canvas_bar(&mut session, true);
+        let qm_tree = qm_host.build_accessibility_tree();
+        let (qm_more, _) = qm_tree.nodes.iter().find(|(_, n)| n.author_id() == Some("canvas-bar-more")).unwrap();
+        let out = qm_host.apply_accessibility_action(accesskit::ActionRequest {
+            action: accesskit::Action::Click, target_tree: accesskit::TreeId::ROOT, target_node: *qm_more, data: None,
+        }, BAR_READY_NS + 5_000);
+        assert!(out.popup_changed);
+        assert!(matches!(qm_host.active_menu_popup().map(|m| &m.kind), Some(ctk::PopupKind::Menu { menu: AppPopupKey::CanvasBarMenu { id, .. }, .. }) if *id == CanvasBarMenuId::More));
     }
 
     #[test]
@@ -1838,7 +1884,7 @@ mod tests {
     }
 
     #[test]
-    fn canvas_bar_locking_the_layer_closes_and_disables_the_mask_menu() {
+    fn canvas_bar_mask_stays_enabled_on_locked_layer_and_empty_menu_closes() {
         let mut session = make_session();
         session.dispatch(UiAction::Invoke { command: CommandId::SelectAll }).unwrap();
         session.dispatch(UiAction::Invoke { command: CommandId::Move }).unwrap();
@@ -1855,17 +1901,39 @@ mod tests {
         session.dispatch(UiAction::Layer { action: layer_ui::LayerAction::Lock { id, value: true } }).unwrap();
         host.update_snapshot(Arc::new(snapshot_of(&mut session)), BAR_READY_NS + 3);
         host.build_scene(viewport, 1.0, Some(true), BAR_READY_NS + 4);
-        assert!(host.active_menu_popup().is_none());
+        assert!(host.active_menu_popup().is_some(), "Mask stays open on locked layer for Quick Mask");
+        let items = &host.active_menu_popup().unwrap().items;
+        assert!(items.iter().any(|i| i.label.contains("Quick Mask") && i.enabled));
+        assert!(items.iter().any(|i| i.label.contains("Mask: reveal") && !i.enabled));
         let tree = host.build_accessibility_tree();
-        let (_, disabled) = tree.nodes.iter().find(|(n, _)| n == mask).unwrap();
-        assert!(disabled.is_disabled());
-        assert_eq!(disabled.description(), session.command_disabled_reason(CommandId::MaskSelection).as_deref());
-        assert!(!disabled.supports_action(accesskit::Action::Click));
-        host.apply_accessibility_action(click(), BAR_READY_NS + 5);
-        let r = disabled.bounds().unwrap();
-        let point = [(r.x0 + r.x1) as f32 * 0.5, (r.y0 + r.y1) as f32 * 0.5];
-        host.dispatch_pointer(PointerEvent::mouse(MouseButton::Primary, PointerPhase::Down, point, viewport, BAR_READY_NS + 6));
-        host.dispatch_pointer(PointerEvent::mouse(MouseButton::Primary, PointerPhase::Up, point, viewport, BAR_READY_NS + 7));
+        assert!(!tree.nodes.iter().find(|(n, _)| n == mask).unwrap().1.is_disabled());
+        assert!(host.close_menu_popup());
+
+        session.dispatch(UiAction::Layer { action: layer_ui::LayerAction::Lock { id, value: false } }).unwrap();
+        session.dispatch(UiAction::Invoke { command: CommandId::SaveSelectionLayer }).unwrap();
+        session.dispatch(UiAction::Invoke { command: CommandId::ReturnToArtwork }).unwrap();
+        let saved_id = session.state().layers.iter().find(|l| l.selection_layer).unwrap().id;
+        session.dispatch(UiAction::Customize {
+            action: layer_ui::CustomizationAction::SetBarSettings {
+                key: layer_ui::SELECTION_BAR_KEY.into(),
+                entries: vec![layer_ui::BarEntry { id: "load_selection".into(), visible: true }],
+            },
+        }).unwrap();
+        session.dispatch(UiAction::Invoke { command: CommandId::SelectAll }).unwrap();
+        session.dispatch(UiAction::Invoke { command: CommandId::Move }).unwrap();
+        let (mut host, _) = mount_canvas_bar(&mut session, true);
+        let load = host.build_accessibility_tree().nodes.into_iter().find(|(_, n)| n.author_id() == Some("canvas-bar-menu-load_selection")).unwrap().0;
+        let click_load = || accesskit::ActionRequest {
+            action: accesskit::Action::Click, target_tree: accesskit::TreeId::ROOT, target_node: load, data: None,
+        };
+        assert!(host.apply_accessibility_action(click_load(), BAR_READY_NS + 12).popup_changed);
+        session.dispatch(UiAction::Layer { action: layer_ui::LayerAction::Delete { id: saved_id } }).unwrap();
+        host.update_snapshot(Arc::new(snapshot_of(&mut session)), BAR_READY_NS + 13);
+        host.build_scene(viewport, 1.0, Some(true), BAR_READY_NS + 14);
+        assert!(host.active_menu_popup().is_none(), "emptied Load Selection menu closes");
+        let disabled = host.build_accessibility_tree().nodes.into_iter().find(|(n, _)| *n == load).unwrap().1;
+        assert!(disabled.is_disabled() && !disabled.supports_action(accesskit::Action::Click));
+        host.apply_accessibility_action(click_load(), BAR_READY_NS + 15);
         assert!(host.active_menu_popup().is_none());
     }
 

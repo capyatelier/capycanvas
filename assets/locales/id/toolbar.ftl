@@ -22,7 +22,6 @@ toolbar-5-px-circle = Lingkaran 5 px
 
 toolbar-51-px-circle = Lingkaran 51 px
 
-toolbar-adjust = Sesuaikan
 
 toolbar-aligned = Selaras
 
@@ -34,7 +33,6 @@ toolbar-border = Bingkai…
 toolbar-cancel = Batal
 
 
-toolbar-copy = Salin
 
 
 
@@ -132,3 +130,8 @@ toolbar-layer-count = { $count } lapisan
 toolbar-edit-shape = Edit bentuk
 toolbar-snap-objects = Lekatkan objek
 toolbar-bar-full = Bilah penuh
+toolbar-copy-and-cut = Salin dan Potong
+toolbar-add-divider = Tambah Pemisah
+toolbar-remove-divider = Hapus Pemisah
+toolbar-replace-selection-layer = Ganti Lapisan Seleksi
+toolbar-selection-outline = Garis Seleksi

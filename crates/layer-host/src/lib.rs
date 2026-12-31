@@ -4316,8 +4316,11 @@ mod tests {
         let stale = layer_ui::CanvasBarContext { generation: bar.context.generation + 1, ..bar.context };
         app.dispatch(serde_json::from_value(measure(stale)).unwrap()).unwrap();
         assert_eq!(app.session.canvas_bar_presentation(), Some(&published));
-        let menu = app.query(json!({"type": "canvas_bar_menu", "context": bar.context, "shown": 0})).unwrap();
+        app.dispatch(UiAction::Invoke { command: layer_ui::CommandId::QuickMask }).unwrap();
+        let mask = app.session.state().canvas_bar.as_ref().expect("Quick Mask bar").context;
+        let menu = app.query(json!({"type": "canvas_bar_menu", "context": mask, "shown": 0})).unwrap();
         assert!(menu.to_string().contains("show_canvas_action_bar"), "{menu}");
+        let stale = layer_ui::CanvasBarContext { generation: mask.generation + 1, ..mask };
         assert!(app.query(json!({"type": "canvas_bar_menu", "context": stale, "shown": 0})).unwrap().is_null());
     }
 

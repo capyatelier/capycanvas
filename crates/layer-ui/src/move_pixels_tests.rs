@@ -91,11 +91,8 @@ mod move_pixels_checks {
         let state = s.command(CommandId::MoveLeaveCopy);
         assert!(state.checkable && state.enabled && !state.selected);
         let bar = s.state.canvas_bar.clone().unwrap();
-        let more = s.canvas_bar_menu(bar.context, bar.items.len()).unwrap();
-        assert!(more.sections.concat().iter().any(|i| matches!(
-            i.action.as_ref(),
-            Some(UiAction::Control { input }) if s.preview_control_action(input) == Some(&UiAction::Invoke { command: CommandId::MoveLeaveCopy })
-        )), "in the selection bar's More under Move");
+        assert!(s.state.tool_actions.iter().any(|a| a.command == CommandId::MoveLeaveCopy), "Leave Copy stays in Move's tool settings");
+        assert!(!bar.entries.iter().filter_map(|e| e.item.as_ref()).any(|i| bar_commands(std::slice::from_ref(i)).contains(&CommandId::MoveLeaveCopy)));
         for (leave_copy, held, keep_source) in [(false, false, false), (true, false, true), (false, true, true), (true, true, false)] {
             if s.operation.leave_copy != leave_copy {
                 invoke(&mut s, CommandId::MoveLeaveCopy);

@@ -765,8 +765,9 @@ impl Component for CapyComponent {
                         let slot = target.slot();
                         let opener = ctx.state().bar_more_rect(slot).map(|r| r.to_array().map(f32::to_bits));
                         let overflow = crate::panels::tool_settings::bar_overflow_line(s, slot, ctx.frame().settings_bar.map(|(_, fit)| fit));
+                        let add_divider = s.bar_presentation(slot).and_then(|p| p.layout?.add_divider_before);
                         (g, target, s.revision, ctx.frame().usable_viewport.to_array().map(f32::to_bits),
-                            s.controls.surface_revision(slot.control_surface()), opener, overflow)
+                            s.controls.surface_revision(slot.control_surface()), opener, overflow, add_divider)
                     }));
                     let is_phone = ctx.frame().resolved.is_some_and(|r| r.phone.is_some());
                     (face_key, loading_lang, ctx.frame().theme, scrollbars, open_menu, popover_rev, settings_key, popover_key, is_phone)
@@ -1495,7 +1496,7 @@ pub(crate) fn update_snapshot(
     }
 
     let previous = state.snapshot.replace(next);
-    let refreshed = !stale && crate::overlays::refresh_active_menu(state, previous.as_deref(), None);
+    let refreshed = !stale && crate::overlays::refresh_active_menu(state, components.mounts(), previous.as_deref(), None);
     snap_changed || reconciled || panels_rec || stale || refreshed
 }
 
@@ -1701,7 +1702,7 @@ pub(crate) fn build_scene_inner(
     damage.begin_frame();
 
     if state.popups.open_menu_key().is_some() && state.layout.theme.as_ref() != Some(&theme) {
-        crate::overlays::refresh_active_menu(state, None, Some(&theme));
+        crate::overlays::refresh_active_menu(state, components.mounts(), None, Some(&theme));
     }
     let (dark, colors_fp) = (theme.palette.dark, theme.colors_fingerprint());
     components.sync_transition_theme(colors_fp);
@@ -2583,7 +2584,11 @@ fn build_phone_settings_bar_sheet(inputs: &mut BuildInputs<'_, '_>, out: &mut cr
         ))
     });
     let _overflow = inputs.read(move |ctx| {
-        crate::panels::tool_settings::bar_overflow_line(sheet_snap(ctx, kind)?, slot, ctx.frame().settings_bar.map(|(_, fit)| fit))
+        let s = sheet_snap(ctx, kind)?;
+        Some((
+            crate::panels::tool_settings::bar_overflow_line(s, slot, ctx.frame().settings_bar.map(|(_, fit)| fit)),
+            s.bar_presentation(slot).and_then(|p| p.layout?.add_divider_before),
+        ))
     });
     let _layout_ext = inputs.read(move |ctx| {
         crate::phone::sheet_retained_key(ctx, &phone, kind, ctx.state().phone.keyboard_focused)
@@ -2636,12 +2641,11 @@ fn build_phone_settings_bar_sheet(inputs: &mut BuildInputs<'_, '_>, out: &mut cr
             },
         );
         if out.declares_a11y() && !presented.retiring {
-            let fallback = snap.settings.localization.text(layer_ui::MessageId::WORKSPACE_PANEL_TOOL_SETTINGS);
             let label = snap.bar_view(slot)
-                .and_then(|b| b.label.as_deref())
-                .unwrap_or(fallback.as_ref());
+                .map(|b| b.drawer_title(&snap.settings.localization))
+                .unwrap_or_else(|| std::borrow::Cow::Owned(snap.settings.localization.text(layer_ui::MessageId::WORKSPACE_PANEL_TOOL_SETTINGS).to_string()));
             out.a11y_owned(Some(a11y::WORKSPACE_CONTAINER_NODE_ID), a11y::settings_bar_sheet_node_id(), key, || {
-                ctk::a11y::labeled_node(accesskit::Role::Region, "settings-bar-sheet", label, Some(presented.sample.open_rect))
+                ctk::a11y::labeled_node(accesskit::Role::Region, "settings-bar-sheet", label.as_ref(), Some(presented.sample.open_rect))
             });
         }
     });

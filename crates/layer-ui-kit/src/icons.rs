@@ -172,6 +172,9 @@ mod tests {
             "layer-color-mix-linear-symbolic",
             "layer-color-mix-classic-symbolic",
             "layer-blending-symbolic",
+            "layer-deselect-symbolic",
+            "layer-mask-symbolic",
+            "layer-mask-hide-symbolic",
         ] {
             let svg = icons.svg(name).unwrap_or_else(|| panic!("{name} missing")).replace("currentColor", "#ffffff");
             let tree = resvg::usvg::Tree::from_str(&svg, &Default::default())

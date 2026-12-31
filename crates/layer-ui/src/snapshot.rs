@@ -378,14 +378,20 @@ impl UiSnapshot {
 
     pub fn canvas_bar_menu(&self, context: crate::CanvasBarContext, id: crate::CanvasBarMenuId) -> Option<&crate::ContextMenu> {
         if context.kind.is_settings() {
-            let bar = self.bar_view(crate::CanvasBarSlot::Settings).filter(|bar| bar.context == context)?;
+            let _ = self.bar_view(crate::CanvasBarSlot::Settings).filter(|bar| bar.context == context)?;
             if self.bar_presentation(crate::CanvasBarSlot::Settings).is_some_and(|p| p.suppressed) {
                 return None;
             }
-            let _ = bar;
             return self.settings_bar_menus.iter().find_map(|(key, menu)| (*key == id).then_some(menu));
         }
-        self.presented_canvas_bar(context)?;
+        let bar = self.bar_view(crate::CanvasBarSlot::Command).filter(|bar| bar.context == context)?;
+        if bar.has_drawer() {
+            if self.bar_presentation(crate::CanvasBarSlot::Command).is_some_and(|p| p.suppressed) {
+                return None;
+            }
+        } else {
+            self.presented_canvas_bar(context)?;
+        }
         self.canvas_bar_menus.iter().find_map(|(key, menu)| (*key == id).then_some(menu))
     }
 
@@ -1297,17 +1303,18 @@ impl UiSnapshot {
         };
         if !Arc::ptr_eq(&self.canvas_bar, &next.canvas_bar)
             || shown(self) != shown(&next)
-            || (mask & (regions::CANVAS_BAR | regions::COMMANDS | regions::SETTINGS)) != 0
+            || (mask & (regions::DOCUMENT | regions::CANVAS_BAR | regions::COMMANDS | regions::SETTINGS)) != 0
         {
-            if let Some(bar) = next.canvas_bar.as_ref().as_ref()
-                && let Some((_, layout)) = next.presented_canvas_bar(bar.context)
-            {
-                let mut menus = if bar.has_drawer() {
+            if let Some(bar) = next.canvas_bar.as_ref().as_ref() {
+                let menus = if bar.has_drawer() {
                     collect_menus(bar, drawer_choices(bar).collect(), true)
+                } else if let Some((_, layout)) = next.presented_canvas_bar(bar.context) {
+                    let mut m = collect_menus(bar, bar.items.iter().take(layout.items).chain(&bar.completion).collect(), false);
+                    m.extend(session.canvas_bar_menu(bar.context, layout.items).map(|menu| (crate::CanvasBarMenuId::More, menu)));
+                    m
                 } else {
-                    collect_menus(bar, bar.items.iter().take(layout.items).chain(&bar.completion).collect(), false)
+                    Vec::new()
                 };
-                menus.extend(session.canvas_bar_menu(bar.context, layout.items).map(|menu| (crate::CanvasBarMenuId::More, menu)));
                 next.canvas_bar_menus = menus.into();
             } else if !next.canvas_bar_menus.is_empty() {
                 next.canvas_bar_menus = Arc::from([]);

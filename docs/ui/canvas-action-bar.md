@@ -24,7 +24,7 @@ Every client presents the bar. Bar item menus open on every client. Every client
 | Quick Mask | Quick Mask is on | "Quick Mask" · Refine Edge, Invert, Fill, Clear, Refine ▾, Save as Selection Layer │ Exit | Bottom edge |
 | Selection Layer | A Selection Layer is being edited | "Editing *name*" · Refine Edge, Load, Invert │ Return to Artwork | Bottom edge |
 | Layer mask | A layer's mask is being edited | "Editing *layer* mask" · Invert, Enable (an eye toggle), Apply Mask │ Edit Content | Bottom edge |
-| Selection | A selection exists and a selection tool or Move is active, or a command such as Select All just made it | Transform, Copy ▾, Refine Edge, Fill, Clear, Adjust ▾, Mask ▾ │ Invert, Refine ▾ │ Deselect. More adds Clear Outside Selection, Crop Canvas to Selection and, while Move is active, Leave Copy | Beside the selection |
+| Selection | A selection exists and a selection tool or Move is active, or a command such as Select All just made it | Transform, Copy and Cut ▾, Refine Edge, Fill, Clear, Filter ▾, Mask ▾ │ Invert, Refine ▾ │ Deselect. ⋮ opens the customizable Selection list with dividers and Reset | Beside the selection |
 
 - **Precedence:** a crop, Refine Edge, transform or placement, then a polygon under construction, then vector points or paths or a recent snapped shape, then a tapped source disc, then a selected guide, then a mode, then the selection.
 - **Clone source bar:** a tap on the Clone Stamp's or Healing Brush's source disc shows it, and another tap or a change of tool closes it. Like every bar beside an object it hides during any canvas contact, including painting, and returns afterwards. Its items are those tools' Tool Options, with Flip Vertical and Reset Offset in More; Source ▾ chooses what retouching copies, independently of Wand and Fill. The Spot Healing Brush has no disc and no bar: its Tool Options hold only the source choices.
@@ -45,19 +45,19 @@ Every client presents the bar. Bar item menus open on every client. Every client
 - **Accent:** Apply and Finish are drawn in the accent color.
 - **Dropdowns:** a choice that is not segmented, such as the crop ratio, opens its items from the bar. Where the work area is narrower than 600 logical pixels the transform modes become a dropdown too, and the Refine Edge brushes an icon dropdown, which leaves room for View.
 - **Menu items:** an item can carry a menu. It opens from the bar as a dropdown, and in More it is a submenu.
-  - **Copy ▾:** Copy Selection to New Layer (the primary command) and Cut Selection to New Layer, then Copy, Copy Merged and Cut; see [copy and paste](clipboard.md).
+  - **Copy and Cut ▾:** Copy Selection to New Layer (the primary command) and Cut Selection to New Layer, then Copy, Copy Merged and Cut; see [copy and paste](clipboard.md).
   - **Refine ▾:** Grow…, Shrink…, Feather… (the primary command), Border…, Smooth…, then Transform Outline. The first five open the [Refine dialog](#refine-dialog).
-  - **Adjust ▾:** the Filter menu's categories, including Fill. An adjustment attaches to the editing layer, so it changes only that layer; fills and textures become layers of their own. Either way the new filter takes the selection as its mask and consumes it, in one undo step. A locked or ineligible editing layer gets a standalone filter instead.
+  - **Filter ▾:** the Filter menu's categories, including Fill. An adjustment attaches to the editing layer, so it changes only that layer; fills and textures become layers of their own. Either way the new filter takes the selection as its mask and consumes it, in one undo step. A locked or ineligible editing layer gets a standalone filter instead.
   - **Mask ▾:** Mask: reveal selection (the primary command) and Mask: hide selection on the editing layer, Quick Mask, then Save as Selection Layer, Load Selection ▸ and Replace Selection Layer from Current Selection ▸ when Selection Layers exist.
   - **Grid ▾** (Warp): the 3 × 3, 4 × 4 and 5 × 5 presets, the three splits and Reset Grid. The button shows the current cells.
-- **More:** lists the items that did not fit, then the context's further commands, then the context's own menu (the Select menu for selections, the Layer menu for modes), then the bar toggle. Each command appears once: the context menu leaves out every action on the bar or in its item menus, and any submenu or section that leaves empty. Escape closes an open menu before cancelling the canvas edit.
+- **More:** on bars without a customizable list, lists overflowed items, further commands, the context's own menu (the Layer menu for modes) and the bar toggle. On the selection and settings bars, opens the customizable list. Escape closes an open menu or list before cancelling the canvas edit.
 - **Copy Selection to New Layer** captures the placed layer and its mask into an
   unlocked layer, including selected pixels outside the canvas. The copy keeps
   opacity and blending, leaves clipping, and consumes the selection; Reselect
   restores it. Copying a locked source or an object layer is allowed. Cutting
   requires an unlocked paint target because it also erases the source.
-- **Crop:** Crop Canvas to Selection, in More, crops the canvas to the bounds of the selection's coverage, as metadata: pixels outside stay on their layers and reappear when the canvas grows. It is disabled, with a reason, for an inverted selection.
-- **Moving selected pixels:** a Move drag over a selection keeps the Selection context; the bar hides during the contact and returns beside the moved selection. Leave Copy, in More and Move's Tool Options, is the Move toggle described in [Selections](selections.md#moving-selected-pixels).
+- **Crop:** Crop Canvas to Selection, in the Selection list, crops the canvas to the bounds of the selection's coverage, as metadata: pixels outside stay on their layers and reappear when the canvas grows. It is disabled, with a reason, for an inverted selection.
+- **Moving selected pixels:** a Move drag over a selection keeps the Selection context; the bar hides during the contact and returns beside the moved selection. Leave Copy stays in Move's Tool Options ([Selections](selections.md#moving-selected-pixels)).
 - **Not on the bar:** Canvas Size…, Image Size…, the Rotate and Flip Image commands, Trim and Reveal All (Image; see [image commands](image-commands.md)), Layer › New › New Dodge & Burn Layer, Filter › Frequency Separation…, Discard Paint Edits, the merges (Merge Down / Merge Selected, Merge Group, Merge Visible, Stamp Visible and Flatten Image) and Image › Blending's Perceptual and Linear Light Blending have no bar item; menus and command search reach them.
 
 ## Placement
@@ -176,8 +176,8 @@ Sketch has no Tool panel. Non-brush tools show their main settings on a second b
 
 - **Shared model:** `crates/layer-ui/src/canvas_bar.rs` holds the context derivation, items, `CanvasBarEdit` validation, fitting, placement and the More menu. Transform geometry and modes live in `crates/layer-ui/src/operation.rs`, and the crop frame, its constraints and Straighten in `crates/layer-ui/src/crop.rs`. Applying a crop builds one `CanvasGeometryPlan` in `crates/layer-core/src/canvas_geometry.rs`. The crop bar takes its items from Tool Options, less Cancel and Apply; the transform bar takes the modes, the mode's own controls, Flip Horizontal and Snap from them.
 - **Mode items:** a plan item can show a command as a plain button with its own label (Exit, Return to Artwork, Edit Content, Disable/Enable), so the same command reads differently on different bars. The bar's context changes with the edited layer, the selected guide and the tool.
-- **Menu items:** `CanvasBarItem.menu` names a `CanvasBarMenu` (`copy`, `adjust`, `mask`, `refine`, `warp_grid`, `edit_shape`, `symmetry`, `perspective`).
-  - The item's `option` stays its primary command, so a host that ignores `menu` still has a working button. Adjust and Grid have no primary command; their `option` is an empty, non-segmented choice whose id is the menu id, which opens the same menu.
+- **Menu items:** `CanvasBarItem.menu` names a `CanvasBarMenu` (`copy`, `adjust`, `mask`, `refine`, `from_layer_opacity`, `from_layer_mask`, `load_selection`, `replace_selection_layer`, `warp_grid`, `edit_shape`, `symmetry`, `perspective`, `guides`, `edge_view`).
+  - The item's `option` stays its primary command, so a host that ignores `menu` still has a working button. Menus without a primary command use an empty choice with the menu id.
   - `canvas_bar_choice_menu(context, id)` serves the menu with every action wrapped in `CanvasBarEdit`, and `CanvasBarMenu::icon` names its icon.
   - A bar edit is accepted when its action is on the current bar or anywhere in one of its item menus.
 - **Disabled items** carry the command's `disabled_reason`, steady during a contact like `enabled`. Web and Windows show it as the item's hover tooltip and reveal the same tooltip when a disabled item is tapped with any device.
