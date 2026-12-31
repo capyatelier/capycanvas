@@ -4155,7 +4155,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             && !self.bubble_state.has_wheel()
             && matches!(&action, UiAction::Color { .. } | UiAction::SetColor { .. });
         let owned = if unscoped_color_body { self.color_contact_places() } else { control_offers::EditPlaces::NONE };
-        let places = self.action_edit_places(&action).without(owned);
+        let places = self.edit_action(&action).places.without(owned);
         if !places.is_empty() && self.conflicts(places) {
             return Ok(UiChange::default());
         }
@@ -4298,13 +4298,11 @@ impl<R: CanvasRenderer> UiSession<R> {
         if self.is_stale_dialog_action(&action) {
             return Ok(UiChange::default());
         }
-        if let Some(id) = Self::deferred_contact_id(&action)
-            && !Self::is_down_contact_action(&action)
-            && self.deferred_contact_ended(id)
-        {
+        let edit = self.edit_action(&action);
+        if let Some((Some(id), control_offers::EditContactPhase::Move | control_offers::EditContactPhase::End)) = edit.contact && self.deferred_contact_ended(id) {
             return Ok(UiChange::default());
         }
-        let down_id = Self::down_contact_id(&action);
+        let down_id = edit.down_id();
         if let Some(id) = down_id && !self.contact_id_fresh(id) {
             return Ok(UiChange::default());
         }
@@ -4312,11 +4310,9 @@ impl<R: CanvasRenderer> UiSession<R> {
             || (self.workspace_read_only() && !action.admitted_while_workspace_busy())
             || (self.workspace_transition && !action.is_host_report());
         if !owner_unavailable {
-            let places = self.action_edit_places(&action);
-            let setting_busy = self.action_uses_active_setting(&action)
-                && !places.is_empty()
+            let setting_busy = edit.uses_active_setting && !edit.places.is_empty()
                 && (self.controls.active_setting.is_some() || self.queued_uses_active_setting(down_id));
-            if self.conflicts_for(places, down_id) || setting_busy {
+            if self.conflicts_for(edit.places, down_id) || setting_busy {
                 if let Some(id) = down_id { self.controls.record_contact(id); }
                 return Ok(UiChange::default());
             }
