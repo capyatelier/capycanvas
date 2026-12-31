@@ -14,11 +14,7 @@ where it still misses its targets.
 ## Tiled memory model
 
 <p align="center">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="assets/engine/memory-dark.svg">
-    <source media="(prefers-color-scheme: light)" srcset="assets/engine/memory-light.svg">
-    <img src="assets/engine/memory-light.svg" width="880" alt="Tiles on screen are in VRAM, nearby tiles are in RAM, and the rest of the image and its undo history are on disk.">
-  </picture>
+  <img src="assets/engine/memory.svg" width="880" alt="Tiles on screen are in VRAM, nearby tiles are in RAM, and the rest of the image and its undo history are on disk.">
 </p>
 
 ### Immutable tiles
@@ -91,11 +87,7 @@ More: [stored pixels](internals/rendering.md#stored-pixels-and-the-viewport),
 ## Fused shader pipeline
 
 <p align="center">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="assets/engine/pipeline-dark.svg">
-    <source media="(prefers-color-scheme: light)" srcset="assets/engine/pipeline-light.svg">
-    <img src="assets/engine/pipeline-light.svg" width="880" alt="Pen samples become dabs on the CPU. The GPU paints the touched tiles, blends them between the layers above and below, and draws the screen.">
-  </picture>
+  <img src="assets/engine/pipeline.svg" width="880" alt="Pen samples become dabs on the CPU. The GPU paints the touched tiles, blends them between the layers above and below, and draws the screen.">
 </p>
 
 ### Layers as a balanced tree
@@ -165,11 +157,7 @@ More: [incremental composition](internals/rendering.md#incremental-composition),
 ## Brush engine
 
 <p align="center">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="assets/engine/brush-dark.svg">
-    <source media="(prefers-color-scheme: light)" srcset="assets/engine/brush-light.svg">
-    <img src="assets/engine/brush-light.svg" width="880" alt="The equations for dry contact in three steps, and the two linked grids of the watercolor simulation.">
-  </picture>
+  <img src="assets/engine/brush.svg" width="880" alt="The equations for dry contact in three steps, and the two linked grids of the watercolor simulation.">
 </p>
 
 The CPU handles what must happen in order: smoothing, pressure curves and brush
@@ -284,11 +272,7 @@ More: [dry contact](internals/contact-brush-engine.md#dry-media) and
 ## ctk
 
 <p align="center">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="assets/engine/ctk-dark.svg">
-    <source media="(prefers-color-scheme: light)" srcset="assets/engine/ctk-light.svg">
-    <img src="assets/engine/ctk-light.svg" width="880" alt="Input goes to the interface or the canvas. The artwork, its blur, the glass and the controls meet in one render pass.">
-  </picture>
+  <img src="assets/engine/ctk.svg" width="880" alt="Input goes to the interface or the canvas. The artwork, its blur, the glass and the controls meet in one render pass.">
 </p>
 
 ### One surface for canvas and controls

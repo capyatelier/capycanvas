@@ -1,17 +1,9 @@
 import math
-from pathlib import Path
 
 import numpy as np
 
-OUT = Path(__file__).parent
-FONT = "'Adwaita Sans',-apple-system,BlinkMacSystemFont,'Segoe UI','Noto Sans',Helvetica,Arial,sans-serif"
-PAD, CARD, FRAME, CORNER = 24, 18, 28, .2168
-THEMES = {
-    'light': dict(frame='#ededed', card='#fafafa', well='#dedede', ink='#2e2e32', soft='#64646b', accent='#2468bd', select='#c0d7f6',
-                  hot='#ed5b00', warm='#fbd3b8', mid='#a3a3aa', pale='#d6d6d9', paper='#ffffff', graphite='#2e2e32', on='#ffffff'),
-    'dark': dict(frame='#333333', card='#414141', well='#525252', ink='#fafafb', soft='#b9b9bf', accent='#3584e4', select='#40546e',
-                 hot='#ed5b00', warm='#6e4a35', mid='#8c8c93', pale='#5c5c60', paper='#fafafa', graphite='#2e2e32', on='#ffffff'),
-}
+from kit import Svg, box, cubic, paint, rounded
+
 ARTWORK = (('#0b1026', 74), ('#1d3f8f', 48), ('#0a0a12', 54), ('#0e5a5e', 44), ('#2aa198', 24), ('#ffd23f', 62), ('#fff1b8', 36), ('#ff9f68', 40), ('#ff8fc0', 52),
            ('#5a1230', 48), ('#120b18', 58), ('#33206e', 36), ('#7cc7ff', 58), ('#ffffff', 62))
 GLASS = dict(ink=.985383, side=-1, floor=.32, headroom=0, cut=0, step=0, gap=.40)
@@ -35,97 +27,8 @@ ALT = {
 }
 
 
-def rounded(points, radius):
-    parts = []
-    for index, (x, y) in enumerate(points):
-        ends = []
-        for other in (points[index - 1], points[(index + 1) % len(points)]):
-            dx, dy = other[0] - x, other[1] - y
-            length = math.hypot(dx, dy)
-            reach = min(radius, length / 2) / length
-            ends.append((x + dx * reach, y + dy * reach, x + dx * reach * CORNER, y + dy * reach * CORNER))
-        (ax, ay, bx, by), (dx, dy, cx, cy) = ends
-        parts.append(f'{"L" if parts else "M"}{ax:.4g} {ay:.4g}C{bx:.4g} {by:.4g} {cx:.4g} {cy:.4g} {dx:.4g} {dy:.4g}')
-    return ''.join(parts) + 'Z'
-
-
-def box(x, y, w, h):
-    return (x, y), (x + w, y), (x + w, y + h), (x, y + h)
-
-
-def cubic(p, t):
-    u = 1 - t
-    return tuple(u**3 * a + 3 * u * u * t * b + 3 * u * t * t * c + t**3 * d for a, b, c, d in zip(*p))
-
-
-class Svg:
-    def __init__(self, theme, width, height, title, text):
-        self.c = THEMES[theme]
-        self.size, self.title, self.text_alt, self.parts, self.defs = (width, height), title, text, [], []
-        for name in ('ink', 'hot', 'accent'):
-            self.defs.append(f'<marker id="{name}" viewBox="0 0 10 10" refX="7.5" refY="5" markerWidth="10" markerHeight="10" '
-                             f'markerUnits="userSpaceOnUse" orient="auto-start-reverse"><path d="M3.5 1L7.5 5L3.5 9" fill="none" '
-                             f'stroke="{self.c["soft" if name == "ink" else name]}" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></marker>')
-
-    def add(self, part):
-        self.parts.append(part)
-
-    def color(self, name):
-        return self.c.get(name, name)
-
-    def shape(self, points, fill, radius=CARD, stroke='none', width=1.5, opacity=1):
-        extra = f' stroke="{self.color(stroke)}" stroke-width="{width}"' if stroke != 'none' else ''
-        extra += f' fill-opacity="{opacity}"' if opacity != 1 else ''
-        self.add(f'<path d="{rounded(points, radius)}" fill="{self.color(fill)}"{extra}/>')
-
-    def rect(self, x, y, w, h, fill='card', r=CARD, stroke='none', width=1.5):
-        self.shape(box(x, y, w, h), fill, min(r, w / 2, h / 2), stroke, width)
-
-    def path(self, d, stroke='soft', fill='none', width=2, dash=None, end=None, opacity=1):
-        extra = f' stroke-dasharray="{dash}"' if dash else ''
-        extra += f' marker-end="url(#{end})"' if end else ''
-        extra += f' opacity="{opacity}"' if opacity != 1 else ''
-        self.add(f'<path d="{d}" fill="{self.color(fill)}" stroke="{self.color(stroke)}" stroke-width="{width}" '
-                 f'stroke-linecap="round" stroke-linejoin="round"{extra}/>')
-
-    def dot(self, x, y, r, fill, opacity=1):
-        extra = f' fill-opacity="{opacity}"' if opacity != 1 else ''
-        self.add(f'<circle cx="{x:.1f}" cy="{y:.1f}" r="{r:.1f}" fill="{self.color(fill)}"{extra}/>')
-
-    def arrow(self, d, tone='ink'):
-        self.path(d, {'ink': 'soft'}.get(tone, tone), end=tone)
-
-    def text(self, x, y, value, size=14, fill='soft', weight=400, anchor='start', gap=5):
-        for index, line in enumerate(value.split('\n')):
-            self.add(f'<text x="{x:g}" y="{y + index * (size + gap):g}" font-size="{size}" font-weight="{weight}" '
-                     f'fill="{self.color(fill)}" text-anchor="{anchor}">{line}</text>')
-
-    def head(self, x, y, value, more=None):
-        extra = f'<tspan dx="10" font-size="14" font-weight="400" fill="{self.c["soft"]}">{more}</tspan>' if more else ''
-        self.text(x, y, value + extra, 17, 'ink', 700)
-
-    def label(self, x, y, value, anchor='start'):
-        self.text(x, y, value, 15, 'ink', 600, anchor)
-
-    def badge(self, x, y, w, value, tone='well', ink='ink'):
-        self.rect(x, y, w, 26, tone, 13)
-        self.text(x + w / 2, y + 18, value, 14, ink, 700, 'middle')
-
-    def math(self, x, y, value, size=16, anchor='start'):
-        parts = value.replace('_{', '<tspan dy="4" font-size="11">').replace('}', '</tspan><tspan dy="-4">\u200b</tspan>').split('*')
-        self.text(x, y, ''.join(f'<tspan font-style="italic">{part}</tspan>' if index % 2 else part for index, part in enumerate(parts)), size, 'ink', 400, anchor)
-
-    def save(self, name):
-        w, h = self.size
-        body = (f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="{-PAD} {-PAD} {w + 2 * PAD} {h + 2 * PAD}" width="{w + 2 * PAD}" height="{h + 2 * PAD}" '
-                f'role="img" aria-labelledby="t d" font-family="{FONT}"><title id="t">{self.title}</title><desc id="d">{self.text_alt}</desc>'
-                f'<defs>{"".join(self.defs)}</defs><path d="{rounded(box(-PAD, -PAD, w + 2 * PAD, h + 2 * PAD), FRAME)}" fill="{self.c["frame"]}"/>'
-                f'{"".join(self.parts)}</svg>\n')
-        (OUT / name).write_text(body)
-
-
-def memory(theme):
-    s = Svg(theme, 880, 486, *ALT['memory'])
+def memory():
+    s = Svg(880, 486, *ALT['memory'])
     s.rect(0, 0, 424, 286)
     s.head(20, 33, 'Gigapixel image')
     cell, left, top = 24, 20, 50
@@ -175,11 +78,11 @@ def memory(theme):
         s.rect(x, y, w, 34, 'well', 17)
         s.text(x + w / 2, y + 22, words, fill='ink', anchor='middle')
     s.text(468, 465, 'Budgets adjust to free memory')
-    s.save(f'memory-{theme}.svg')
+    s.save('memory.svg')
 
 
-def pipeline(theme):
-    s = Svg(theme, 880, 622, *ALT['pipeline'])
+def pipeline():
+    s = Svg(880, 622, *ALT['pipeline'])
     s.rect(0, 0, 240, 250)
     s.rect(322, 0, 558, 250)
     s.badge(16, 14, 52, 'CPU')
@@ -276,7 +179,7 @@ def pipeline(theme):
         s.label(left + w + 10, y + 16, str(value))
     s.path(f'M{left + 120 * scale:g} 484V578', 'ink', width=1.5, dash='1 5')
     s.text(20, 604, 'TCL TAB 11 Gen 2, Wacom MovinkPad 11, Wacom MovinkPad Pro 14. 9 px Pencil over a photo at 25% zoom.', 13)
-    s.save(f'pipeline-{theme}.svg')
+    s.save('pipeline.svg')
 
 
 def decode(v):
@@ -320,8 +223,8 @@ def contrast_glass(rgb, ink, side, floor, headroom, cut, step, gap, falloff=.6):
     return [grey + v * (1 - over * over / (over + .15 * fit)) if over else grey + v for v in reach]
 
 
-def ctk(theme):
-    s = Svg(theme, 880, 690, *ALT['ctk'])
+def ctk():
+    s = Svg(880, 690, *ALT['ctk'])
     s.rect(392, 0, 488, 380)
     s.head(412, 33, 'Combined in one GPU render pass')
 
@@ -347,9 +250,9 @@ def ctk(theme):
         s.defs.append('<filter id="blur" x="-30%" y="-60%" width="160%" height="220%"><feGaussianBlur stdDeviation="7 4"/></filter>' if blur else '')
         s.defs.append(f'<clipPath id="plane{y}"><path d="{rounded(corners(y), 14)}"/></clipPath>')
         extra = ' filter="url(#blur)"' if blur else ''
-        s.add(f'<g clip-path="url(#plane{y})"><g{extra}><ellipse cx="522" cy="{y + 27}" rx="46" ry="17" fill="{s.c["hot"]}"/>'
-              f'<ellipse cx="606" cy="{y + 33}" rx="42" ry="15" fill="{s.c["accent"]}"/>'
-              f'<path d="M454 {y + 45}C522 {y + 8} 572 {y + 66} 662 {y + 11}" fill="none" stroke="{s.c["graphite"]}" stroke-width="5" stroke-linecap="round"/></g></g>')
+        s.add(f'<g clip-path="url(#plane{y})"><g{extra}><ellipse cx="522" cy="{y + 27}" rx="46" ry="17" {paint("hot")}/>'
+              f'<ellipse cx="606" cy="{y + 33}" rx="42" ry="15" {paint("accent")}/>'
+              f'<path d="M454 {y + 45}C522 {y + 8} 572 {y + 66} 662 {y + 11}" {paint("none", "graphite")} stroke-width="5" stroke-linecap="round"/></g></g>')
 
     rows = ((56, 'Controls and text', 'only changes redrawn'), (136, 'Contrast glass', 'keeps text readable'),
             (216, 'Blurred artwork', 'reused while panning'), (296, 'Artwork', 'the tiles on screen'))
@@ -397,7 +300,7 @@ def ctk(theme):
     s.head(4, 608, 'One codebase')
     for index, (title, words) in enumerate(shells):
         part(index * 178, 624, 168, 66, title, words)
-    s.save(f'ctk-{theme}.svg')
+    s.save('ctk.svg')
 
 
 def smooth(x):
@@ -434,8 +337,8 @@ def dry_stroke(rows, cols, texture=1.35, width=.05, hardness=.65, relief=(.04, .
     return 1 - np.exp(-6 * exposure * (1 - hard + hard * pressure**2))
 
 
-def brush(theme):
-    s = Svg(theme, 880, 606, *ALT['brush'])
+def brush():
+    s = Svg(880, 606, *ALT['brush'])
     s.head(4, 14, 'Dry contact')
     for index, (title, first, second) in enumerate((('Touch', '*T* = *R* + (1 + *R*/4) *d*', '*C* = smoothstep((*p*/2 − *T*) / *W*)'),
                                                     ('Sweep', '*L* = 1 − *H* + *H* *p*²', '*E* = (1/*ℓ*) ∫ *C* *L* d*s*'),
@@ -459,7 +362,7 @@ def brush(theme):
         s.add(f'<g clip-path="url(#frame{left})">')
         s.path(ground, 'none', 'pale', 0)
         s.path(tip, 'none', 'select', 0, opacity=.7)
-        s.add(f'<g clip-path="url(#tip{left})"><path d="{ground}" fill="{s.c["hot"]}"/></g>')
+        s.add(f'<g clip-path="url(#tip{left})"><path d="{ground}" {paint("hot")}/></g>')
         s.path('M' + 'L'.join(f'{left + w * x:.1f} {y:.1f}' for x, y in zip(xs, bowl)), 'accent', width=2.5)
         s.add('</g>')
         s.arrow(f'M{left + w / 2} 58V{58 + press}', 'accent')
@@ -468,7 +371,7 @@ def brush(theme):
     y, x0, x1 = 98, 376, 504
     s.path(f'M{x0} {y}H{x1}', 'pale', width=72)
     for x, tone in ((x0, 'mid'), ((x0 + x1) / 2, 'mid'), (x1, 'ink')):
-        s.add(f'<circle cx="{x}" cy="{y}" r="35" fill="none" stroke="{s.color(tone)}" stroke-width="2"/>')
+        s.add(f'<circle cx="{x}" cy="{y}" r="35" {paint("none", tone)} stroke-width="2"/>')
     s.path(f'M{x0 + 6} {y - 12}H{x1 - 10}', 'soft', dash='1 6', end='ink')
     half = math.sqrt(35**2 - 12**2)
     s.path(f'M{440 - half:.1f} {y + 12}H{440 + half:.1f}', 'hot', width=4)
@@ -493,7 +396,7 @@ def brush(theme):
             for start, end in zip(edges[::2], edges[1::2]):
                 runs.append(f'm{(start - at) * size} 0h{(end - start) * size}' if at else f'M{22 + start * size} {277 + row * size}h{(end - start) * size}')
                 at = end
-        s.add(f'<path d="{"".join(runs)}" fill="none" stroke="{s.c["graphite"]}" stroke-width="{size}" stroke-opacity="{level / levels:.2f}"/>')
+        s.add(f'<path d="{"".join(runs)}" {paint("none", "graphite")} stroke-width="{size}" stroke-opacity="{level / levels:.2f}"/>')
 
     top = 374
     s.head(4, top - 16, 'Watercolor')
@@ -532,7 +435,7 @@ def brush(theme):
                 tone, opacity = 'pale', .5 + .5 * small[row, col]
             else:
                 tone, opacity = 'hot', 1 if far > .82 else .28 + .5 * (1 - small[row, col])
-            s.add(f'<rect x="{x + .5:g}" y="{y + .5:g}" width="5.25" height="5.25" rx="1.6" fill="{s.c[tone]}" fill-opacity="{opacity:.2f}"/>')
+            s.add(f'<rect x="{x + .5:g}" y="{y + .5:g}" width="5.25" height="5.25" rx="1.6" {paint(tone)} fill-opacity="{opacity:.2f}"/>')
     s.label(336, top + 174, 'Paper')
     s.math(336, top + 202, "*f* ′ = *f* + Ω (*f*_{eq} − *f*)")
 
@@ -548,13 +451,10 @@ def brush(theme):
     edge = [(808 + math.cos(a) * (36 + 3 * math.sin(3 * a + 1) + 2 * math.sin(7 * a)),
              top + 100 + math.sin(a) * (62 + 4 * math.sin(2 * a + .5) + 2.5 * math.sin(5 * a + 2) + 1.5 * math.sin(9 * a))) for a in ring]
     wash = 'M' + 'L'.join(f'{x:.1f} {y:.1f}' for x, y in edge) + 'Z'
-    s.add(f'<path d="{wash}" fill="{s.c["hot"]}" fill-opacity=".38"/><path d="{wash}" fill="none" stroke="{s.c["hot"]}" stroke-width="4.5" stroke-linejoin="round"/>')
+    s.add(f'<path d="{wash}" {paint("hot")} fill-opacity=".38"/><path d="{wash}" {paint("none", "hot")} stroke-width="4.5" stroke-linejoin="round"/>')
     s.label(808, top + 212, 'Layer', 'middle')
-    s.save(f'brush-{theme}.svg')
+    s.save('brush.svg')
 
 
-for name in THEMES:
-    memory(name)
-    pipeline(name)
-    brush(name)
-    ctk(name)
+for draw in (memory, pipeline, brush, ctk):
+    draw()

@@ -141,11 +141,7 @@ basics too: proofing, effect chains, the whole enchilada.
 Intelligently shuffles pixel data across VRAM, RAM and disk, to handle huge images on low-powered tablets with millisecond-level latency.
 
 <p align="center">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/engine/memory-dark.svg">
-    <source media="(prefers-color-scheme: light)" srcset="docs/assets/engine/memory-light.svg">
-    <img src="docs/assets/engine/memory-light.svg" width="880" alt="A gigapixel image is split into tiles. Tiles on screen are in VRAM, nearby and recent tiles are compressed in RAM, and the rest of the image and its undo history are on disk. Edits move down to disk and tiles coming into view move up. Undo stores only the tiles each stroke changed. A discrete GPU has separate VRAM and RAM budgets; unified memory has one budget.">
-  </picture>
+  <img src="docs/assets/engine/memory.svg" width="880" alt="A gigapixel image is split into tiles. Tiles on screen are in VRAM, nearby and recent tiles are compressed in RAM, and the rest of the image and its undo history are on disk. Edits move down to disk and tiles coming into view move up. Undo stores only the tiles each stroke changed. A discrete GPU has separate VRAM and RAM budgets; unified memory has one budget.">
 </p>
 
 - Gigapixel images, split across VRAM, RAM and disk
@@ -163,11 +159,7 @@ Intelligently shuffles pixel data across VRAM, RAM and disk, to handle huge imag
 Runs brushes, layers and filters as fused GPU shaders, built for 120+ fps drawing, panning and zooming.
 
 <p align="center">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/engine/pipeline-dark.svg">
-    <source media="(prefers-color-scheme: light)" srcset="docs/assets/engine/pipeline-light.svg">
-    <img src="docs/assets/engine/pipeline-light.svg" width="880" alt="Pen samples become brush dabs on the CPU. On the GPU a brush shader paints the touched tiles, a layer shader blends them between cached images of the layers above and below, and one pass draws the canvas, glass and interface. Four filters run as one shader that writes the image once. Pencil strokes finish 156, 311 and 381 updates per second on a budget, a mid-range and a high-end tablet.">
-  </picture>
+  <img src="docs/assets/engine/pipeline.svg" width="880" alt="Pen samples become brush dabs on the CPU. On the GPU a brush shader paints the touched tiles, a layer shader blends them between cached images of the layers above and below, and one pass draws the canvas, glass and interface. Four filters run as one shader that writes the image once. Pencil strokes finish 156, 311 and 381 updates per second on a budget, a mid-range and a high-end tablet.">
 </p>
 
 - Front-buffer drawing for lower pen latency on eligible Android devices
@@ -182,11 +174,7 @@ Runs brushes, layers and filters as fused GPU shaders, built for 120+ fps drawin
 Simulates pressure, paper grain and wet paint as you draw.
 
 <p align="center">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/engine/brush-dark.svg">
-    <source media="(prefers-color-scheme: light)" srcset="docs/assets/engine/brush-light.svg">
-    <img src="docs/assets/engine/brush-light.svg" width="880" alt="Dry contact in three steps. Touch: contact C grows as pressure p passes a threshold T made of tip profile R and paper depth d. Sweep: contact and pigment load L are integrated along the path under the tip into exposure E. Build up: exposure adds to dose D, and opacity is one minus the exponential of minus the dose. A sample stroke goes from grainy to solid as pressure rises. Watercolor: the brush pushes the water flow grid and exchanges paint with the paper grid; the paper sends its water depth, the flow moves water and paint, and the result is drawn into the layer. The flow solves momentum with gravity, viscosity, friction and the push of the brush; the paper uses a lattice Boltzmann step.">
-  </picture>
+  <img src="docs/assets/engine/brush.svg" width="880" alt="Dry contact in three steps. Touch: contact C grows as pressure p passes a threshold T made of tip profile R and paper depth d. Sweep: contact and pigment load L are integrated along the path under the tip into exposure E. Build up: exposure adds to dose D, and opacity is one minus the exponential of minus the dose. A sample stroke goes from grainy to solid as pressure rises. Watercolor: the brush pushes the water flow grid and exchanges paint with the paper grid; the paper sends its water depth, the flow moves water and paint, and the result is drawn into the layer. The flow solves momentum with gravity, viscosity, friction and the push of the brush; the paper uses a lattice Boltzmann step.">
 </p>
 
 - Paper grain that fills in with pressure
@@ -207,11 +195,7 @@ Simulates pressure, paper grain and wet paint as you draw.
 Built from the ground up on GPU shaders, to run smooth animation and frosted glass panels at up to 120 fps from one codebase on desktop, mobile and web.
 
 <p align="center">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/engine/ctk-dark.svg">
-    <source media="(prefers-color-scheme: light)" srcset="docs/assets/engine/ctk-light.svg">
-    <img src="docs/assets/engine/ctk-light.svg" width="880" alt="Input goes to interface components or to the canvas engine. Artwork, its cached blur, contrast glass and controls meet in one final render pass. White text gets lost on plain blur over bright artwork. Contrast glass leaves dark areas as they are and tones bright areas down until the text reads. Shells cover Linux, Windows, macOS, iOS, Android and the web.">
-  </picture>
+  <img src="docs/assets/engine/ctk.svg" width="880" alt="Input goes to interface components or to the canvas engine. Artwork, its cached blur, contrast glass and controls meet in one final render pass. White text gets lost on plain blur over bright artwork. Contrast glass leaves dark areas as they are and tones bright areas down until the text reads. Shells cover Linux, Windows, macOS, iOS, Android and the web.">
 </p>
 
 - Canvas, glass and controls composited in one pass, so they always move together
