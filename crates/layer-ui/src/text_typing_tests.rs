@@ -1186,6 +1186,25 @@ fn a_look_goes_to_the_letters_selected_before_it() {
 }
 
 #[test]
+fn letters_take_the_color_alone_when_the_brush_has_an_opacity() {
+    let line = line_between([100., 400.], [700., 400.]);
+    let square = closed_rect_subpath([200., 200., 300., 200.]);
+    for (path, at) in [(None, TEXT_AT), (Some(line), [250., 402.]), (Some(square), [350., 300.])] {
+        let mut s = path.map_or_else(typing_session, |path| path_session(vec![path]).0);
+        s.dispatch(UiAction::SetBrushOpacity { value: 0.47 }).unwrap();
+        invoke(&mut s, CommandId::Text);
+        click_text(&mut s, 10, at);
+        write(&mut s, "ab");
+        let color = |s: &UiSession<Recorder>, at| super::text_letters::letter_paint_color(letter_style(&saved_texts(s)[0].2, at));
+        assert_eq!(color(&s, 0), s.state.colors.foreground, "a new text at {at:?}");
+        select_letters(&mut s, 1, 2);
+        pick_red(&mut s);
+        assert_eq!(with_red_in_brackets(&s), "a[b]", "a color picked while typing at {at:?}");
+        assert_eq!(s.state.brush.opacity, 0.47);
+    }
+}
+
+#[test]
 fn a_color_picked_again_colors_the_letters_selected_since() {
     let mut s = text_with_red("one two", 4..7);
     select_letters(&mut s, 0, 3);

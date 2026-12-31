@@ -1,6 +1,6 @@
 use super::*;
-use super::{filter_trial::ScenePreviewOwner, text_convert::{PathsJob, PathsReply, TextToPaths}, text_layout_queue::{EditLayoutJob, EditLayoutReply, TextChange, TextEditMode}, text_letter_properties::TextPropertySnapshot, text_letters::{EditableTextItem, LetterBox, LetterGeometry}, text_look::{self, TextLook, TextNow}, text_path::cut_off, text_waiting::{SetTexts, UnsetLayer, WaitingTexts, set_texts}, text_words::{Caret, TextMove, TextSpan, Words, text_name}, transform_frame::translation};
-use layer_core::{Edit, Point, Revision, authored::{Affine64, Image, text::{CharStyle, Frame, FrameKind, BoxSizing, ParagraphStyle, ResultMode, Story, TextRange, TextResult, TextState, WritingMode}, text_edits::StoryClip, vector::{Cap, ItemId, Join, Record, TextPlane, VectorObject, origin_shift}}};
+use super::{filter_trial::ScenePreviewOwner, text_convert::{PathsJob, PathsReply, TextToPaths}, text_layout_queue::{EditLayoutJob, EditLayoutReply, TextChange, TextEditMode}, text_letter_properties::TextPropertySnapshot, text_letters::{EditableTextItem, LetterBox, LetterGeometry, fill_style_for_color}, text_look::{self, TextLook, TextNow}, text_path::cut_off, text_waiting::{SetTexts, UnsetLayer, WaitingTexts, set_texts}, text_words::{Caret, TextMove, TextSpan, Words, text_name}, transform_frame::translation};
+use layer_core::{Edit, Point, Revision, authored::{Affine64, Image, text::{CharStyle, Frame, FrameKind, BoxSizing, ParagraphStyle, ResultMode, Story, TextRange, TextResult, TextState, WritingMode}, text_edits::StoryClip, vector::{ItemId, Record, TextPlane, VectorObject, origin_shift}}};
 use layer_render::CursorSegment;
 use crate::{font_files::LibraryFonts, font_replacements::replaced_fonts, fonts::{FontGroup, FontPick, FontPreview, FontShelf, FontWords}};
 use layer_text::{AutoBlockAdjustment, Candidates, CaretPos, ComposeInput, Composer, EditMap, FaceKey, FontSource, HitResult, Load, Outcome, Proposal, ProposalMedia, Query, SelectionRange, Work};
@@ -729,7 +729,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         self.open_text((None, None), translation(origin), words, Arc::new(frame), placement, None)
     }
     fn fresh_words(&mut self) -> Result<Words, String> {
-        let paint = Arc::new(self.vector_figure_style(FigurePaint::Fill, Cap::Butt, Join::Miter)?);
+        let paint = fill_style_for_color(self.state.colors.definition());
         let letters = self.text_size();
         let mut words = self.next_text()?;
         words.restyle(|chars, _| (chars.size, chars.paint) = (Some(letters), Some(paint.clone())))?;
@@ -756,16 +756,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                 .is_some_and(|b| matches!(b.kind, layer_core::authored::text::BalloonBodyKind::Cloud { .. }));
             (outer, path.balloon.is_some(), is_cloud)
         };
-        let paint = Arc::new(if is_balloon {
-            layer_core::authored::vector::Style::new(vec![
-                layer_core::authored::vector::PaintEntry::Fill(layer_core::authored::vector::Fill {
-                    paint: layer_core::authored::vector::Paint::color(layer_core::color::RgbColor::BLACK),
-                    unknown: None,
-                }),
-            ])
-        } else {
-            self.vector_figure_style(FigurePaint::Fill, Cap::Butt, Join::Miter)?
-        });
+        let paint = fill_style_for_color(if is_balloon { layer_core::color::RgbColor::BLACK } else { self.state.colors.definition() });
         let letters = self.text_size();
         let mut words = self.next_text()?;
         words.restyle(|chars, _| (chars.size, chars.paint) = (Some(letters), Some(paint.clone())))?;
@@ -1135,7 +1126,7 @@ impl<R: CanvasRenderer> UiSession<R> {
     }
     pub(super) fn recolor_text(&mut self) -> Result<(), String> {
         self.settle_queued_text()?;
-        let paint = Arc::new(self.vector_figure_style(FigurePaint::Fill, Cap::Butt, Join::Miter)?);
+        let paint = fill_style_for_color(self.state.colors.definition());
         let Some(visit) = &mut self.typing.visit else { return Ok(()) };
         visit.finish_open_word(false);
         let before = visit.words.clone();
