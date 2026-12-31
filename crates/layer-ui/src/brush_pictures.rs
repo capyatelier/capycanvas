@@ -164,6 +164,16 @@ pub struct BrushPicturesView {
 }
 
 impl BrushPicturesView {
+    pub const CLOSED_PICTURES: usize = 22;
+
+    pub const fn closed_rows(phone: bool) -> usize {
+        if phone { 1 } else { 2 }
+    }
+
+    pub const fn closed_max_cols(phone: bool) -> usize {
+        Self::CLOSED_PICTURES / Self::closed_rows(phone)
+    }
+
     pub fn shown_tile(&self, position: usize) -> Option<&BrushPictureTile> {
         self.tiles.get(*self.shown.get(position)?)
     }
@@ -194,6 +204,14 @@ impl BrushPictures {
             }
             lead
         });
+    }
+
+    pub(crate) fn closed_keep(&self, library: BrushPictureLibrary, has_none: bool) -> Option<&[String]> {
+        if self.open == Some(library) { return None; }
+        let limit = BrushPicturesView::CLOSED_PICTURES.saturating_sub(usize::from(has_none));
+        let lead = self.lead.get(&library)?;
+        let extra = usize::from(has_none && lead.iter().take(limit).any(|id| id == crate::brush_settings::NO_TEXTURE));
+        (lead.len() >= limit + extra).then(|| &lead[..limit + extra])
     }
 
     pub(crate) fn view(&self, library: BrushPictureLibrary, tiles: Vec<BrushPictureTile>, [name, note]: [Arc<str>; 2], import: (MessageId, BrushSettingsAction), localizer: &Localizer) -> Box<BrushPicturesView> {

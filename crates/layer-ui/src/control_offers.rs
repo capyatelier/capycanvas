@@ -333,9 +333,14 @@ fn hash_of(v: impl std::hash::Hash) -> u64 {
 }
 
 impl Offer {
-    fn lookup_key(&self) -> u64 {
+    pub(crate) fn lookup_key(&self) -> u64 {
+        let detail = match self.kind.template_action() {
+            Some(UiAction::BrushSettings { action }) => Some(hash_of(action.lookup_key())),
+            Some(UiAction::ChooseToolVariant { anchor, variant }) => Some(hash_of((anchor, variant))),
+            _ => None,
+        };
         let action = self.kind.template_action().map(|action| (std::mem::discriminant(action), action_control_key(action)));
-        hash_of((self.target, self.group, std::mem::discriminant(&self.kind), action))
+        hash_of((self.target, self.group, std::mem::discriminant(&self.kind), action, detail))
     }
 }
 

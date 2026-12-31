@@ -609,7 +609,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         self.edit_last_stroke.outline = None;
         match value {
             Some(v) => self.move_live_brush_edit((v - before_value).abs() > f32::EPSILON, preset, setting_id, v, effective_id)?,
-            None => self.refresh_tools(),
+            None => self.refresh_tools_inner(false),
         }
         Ok(value.unwrap_or(before_value))
     }
@@ -632,7 +632,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             }));
             self.engine.preview_last_stroke(effective_id, edit);
         }
-        self.refresh_tools();
+        self.refresh_tools_inner(false);
         Ok(())
     }
 
@@ -685,7 +685,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                 session.undo_focus = true;
             }
         }
-        self.apply_brush()?;
+        self.apply_brush_inner(false)?;
         if (final_value - before_value).abs() > f32::EPSILON
             || self.engine.live_edit_preview_active()
         {
@@ -1004,7 +1004,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                             self.state.brush.diameter = brush.diameter;
                             self.state.brush.opacity = brush.opacity;
                             let _ = self.engine.set_brush(brush);
-                            let _ = self.apply_brush();
+                            let _ = self.apply_brush_inner(false);
                         }
                         self.refresh_brush_settings();
                     }

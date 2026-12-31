@@ -1222,6 +1222,9 @@ fn tip_well_round_image_images_import_undo_reset_and_save_work_end_to_end() {
     assert_eq!(tip.shape, BrushTipShape::Image);
     assert!(tip.changed);
     assert!(s.state.brush_settings.as_ref().unwrap().group(BrushSettingsSection::Tip).unwrap().changed);
+    assert_eq!(tip.pictures.as_ref().unwrap().tiles.len(), crate::BrushPicturesView::CLOSED_PICTURES);
+    s.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::Pictures { library: crate::BrushPictureLibrary::Tip } }).unwrap();
+    let tip = s.state.brush_settings.as_ref().unwrap().tip_well.as_ref().unwrap();
     let tiles = &tip.pictures.as_ref().unwrap().tiles;
     assert_eq!(tiles.len(), layer_core::tip_masks::BUILTIN_TIPS.len());
     for tile in tiles {
@@ -2167,6 +2170,9 @@ fn texture_well_selects_imports_persists_and_gates_by_brush_support() {
         .iter()
         .filter(|paper| paper.texture.is_some())
         .count();
+    assert_eq!(well.pictures.tiles.len(), crate::BrushPicturesView::CLOSED_PICTURES);
+    s.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::Pictures { library: crate::BrushPictureLibrary::Texture } }).unwrap();
+    let well = s.state.brush_settings.as_ref().unwrap().texture_well.clone().unwrap();
     let tiles = &well.pictures.tiles;
     assert_eq!(tiles.len(), 2 + built_in_count + crate::brush_pictures::own_textures().len());
     assert_eq!((tiles[0].id.as_ref(), tiles[1].id.as_ref()), (crate::brush_settings::NO_TEXTURE, DOCUMENT_PAPER_TEXTURE));
@@ -3546,6 +3552,7 @@ fn parked_paper_sync_merges_only_completed_entry_respects_eviction_and_does_zero
     let sync = result.sync_payload(Some(&PaperRequest::ImportTip));
     let _ = tab_b.apply_parked_paper_sync(sync);
     assert_eq!(uploads.load(Ordering::Relaxed), 0, "parked sync with warm caches must do zero GPU re-uploads");
+    tab_b.dispatch(UiAction::BrushSettings { action: crate::BrushSettingsAction::Pictures { library: crate::BrushPictureLibrary::SecondTip } }).unwrap();
     let tiles = &tab_b.state.brush_settings.as_ref().unwrap().pictures(crate::BrushPictureLibrary::SecondTip).unwrap().tiles;
     assert!(tiles.iter().any(|t| t.label.as_ref() == "Sparkle"));
     assert!(tiles.iter().any(|t| t.label.as_ref() == "NewerActiveTip"), "parked sync must not clobber newer active entries");
@@ -4785,11 +4792,17 @@ fn a_closed_library_starts_with_the_chosen_the_own_and_the_recent_pictures() {
     assert!(view.shown_tile(1).unwrap().selected && view.groups.is_empty() && !view.open);
     assert_eq!((&*view.note, view.shown.len()), ("This brush's own", view.tiles.len()));
 
+    let shown_choice = view.shown_tile(4).unwrap().id.to_string();
+    let order = first_pictures(&view, view.shown.len());
+    edit_brush(&mut s, A::SelectTextureImage { target: crate::TipTarget::Primary, asset: Some(shown_choice.clone()) });
+    let view = pictures(&s, Texture);
+    assert_eq!((first_pictures(&view, view.shown.len()), view.name.is_empty()), (order.clone(), false), "tiles stay where they are while one is chosen");
+    assert!(view.tiles.iter().any(|tile| *tile.id == *shown_choice && tile.selected));
+
     let linen = layer_core::paper::paper_asset_id("linen");
-    let order = view.shown.clone();
     edit_brush(&mut s, A::SelectTextureImage { target: crate::TipTarget::Primary, asset: Some(linen.clone()) });
     let view = pictures(&s, Texture);
-    assert_eq!((&view.shown, view.name.is_empty()), (&order, false), "tiles stay where they are while one is chosen");
+    assert_eq!((first_pictures(&view, order.len()), view.name.is_empty()), (order, false), "tiles stay where they are while one is chosen");
     assert!(view.tiles.iter().any(|tile| *tile.id == *linen && tile.selected));
 
     edit_brush(&mut s, A::Pictures { library: Texture });
@@ -4885,6 +4898,7 @@ fn a_texture_from_another_brush_brings_its_two_menus_and_undoes_in_one_step() {
     let menus = |s: &UiSession<Recorder>| crate::brush_pictures::OwnTexture::menus(crate::TipTarget::Primary).map(|menu| menu.value(s.engine.configured_brush()));
     let before = (s.engine.configured_brush().clone(), menus(&s));
     let texture = crate::brush_pictures::own_textures().iter().find(|texture| texture.menu_values.iter().zip(before.1).all(|(new, old)| *new != old)).unwrap();
+    edit_brush(&mut s, A::Pictures { library: Texture });
     let tile = pictures(&s, Texture).tiles.into_iter().find(|tile| *tile.id == *texture.asset).unwrap();
     assert_eq!(tile.group, Some(BrushPictureGroup::Brushes));
     assert!(tile.tooltip.starts_with(&*tile.label) && tile.tooltip.len() > tile.label.len(), "the tooltip names the menus it sets");
@@ -5664,8 +5678,10 @@ fn imported_and_recipe_colored_tips_and_strips_keep_colors_reselect_and_show_til
     let imported_tile = tip_tile(&s, BrushPictureLibrary::Tip, &rgba_asset);
     assert!(imported_tile.selected && imported_tile.colored);
     assert_eq!(tile_preview_base(&imported_tile.preview_key), (rgba_asset.as_str(), true));
+    s.dispatch(UiAction::BrushSettings { action: A::Pictures { library: BrushPictureLibrary::Tip } }).unwrap();
     let mask_tile = tip_tile(&s, BrushPictureLibrary::Tip, layer_core::ROUGH_BLOB_TIP_ASSET);
     assert!(!mask_tile.colored && mask_tile.preview_key.as_ref() == layer_core::ROUGH_BLOB_TIP_ASSET);
+    s.dispatch(UiAction::BrushSettings { action: A::Pictures { library: BrushPictureLibrary::Tip } }).unwrap();
 
     s.dispatch(UiAction::BrushSettings { action: A::SetPictureColors { target: PictureColorTarget::Tip, enabled: false } }).unwrap();
     let off_tile = tip_tile(&s, BrushPictureLibrary::Tip, &rgba_asset);
@@ -5695,6 +5711,7 @@ fn imported_and_recipe_colored_tips_and_strips_keep_colors_reselect_and_show_til
     let mut cold = open_brush_settings(DefaultBrushPreset::Paintbrush);
     cold.set_tip_library(vec![rgba_entry]).unwrap();
     cold.dispatch(UiAction::BrushSettings { action: A::SetTipShape { target: TipTarget::Primary, shape: BrushTipShape::Image } }).unwrap();
+    cold.dispatch(UiAction::BrushSettings { action: A::Pictures { library: BrushPictureLibrary::Tip } }).unwrap();
     assert!(tip_tile(&cold, BrushPictureLibrary::Tip, &rgba_asset).colored);
     cold.dispatch(UiAction::BrushSettings { action: A::SelectTipImage { target: TipTarget::Primary, asset: rgba_asset.clone() } }).unwrap();
     assert_eq!(cold.tools.tips.get(&pb).and_then(|t| t.color_at(0)), Some(PictureColor::Picture));
@@ -6435,4 +6452,332 @@ fn pad_never_drops_twice_in_a_row_during_pausing_drag_and_still_drops_on_release
     drag(&mut s, ContactPhase::Up, val + 0.05, 42);
     let _ = s.brush_pad_stamp_at(Some(known), now + PERIOD, PERIOD).unwrap();
     assert!(s.renderer_mut().cancels > cancels_before, "pointer up must always drop an outdated strip");
+}
+
+#[test]
+fn offer_buckets_stay_small_for_every_builtin_brush_and_page() {
+    const MAX_BUCKET: usize = 32;
+    let largest_bucket = |offers: &crate::control_offers::Offers| -> usize {
+        let mut counts = std::collections::HashMap::<u64, usize>::new();
+        for entry in &offers.entries {
+            *counts.entry(entry.lookup_key()).or_default() += 1;
+        }
+        counts.into_values().max().unwrap_or(0)
+    };
+    let surfaces = [
+        ControlSurface::BrushSettings,
+        ControlSurface::ToolPanel,
+        ControlSurface::SettingsBar,
+        ControlSurface::Toolbar,
+        ControlSurface::WorkspaceTiles,
+    ];
+    let mut s = session(Platform::Gtk);
+    for &preset in DefaultBrushPreset::ALL.iter() {
+        if s.dispatch(UiAction::SelectBrush { id: preset as u32 }).is_err() {
+            continue;
+        }
+        if s.dispatch(UiAction::BrushSettings { action: crate::BrushSettingsAction::Open }).is_err() {
+            continue;
+        }
+        let sections: Vec<_> = s.state.brush_settings.as_ref().unwrap().sections.iter().map(|g| g.section).collect();
+        for section in sections {
+            s.dispatch(UiAction::BrushSettings { action: crate::BrushSettingsAction::Section { section } }).unwrap();
+            let controls = s.test_controls();
+            for surface in surfaces {
+                let largest = controls.surface(surface).map_or(0, largest_bucket);
+                assert!(largest <= MAX_BUCKET, "{preset:?}/{section:?}/{surface:?}: bucket {largest} > {MAX_BUCKET}");
+            }
+        }
+    }
+    s.dispatch(UiAction::SelectBrush { id: DefaultBrushPreset::HogFlat as u32 }).unwrap();
+    s.dispatch(UiAction::BrushSettings { action: crate::BrushSettingsAction::Open }).unwrap();
+    for library in crate::BrushPictureLibrary::ALL {
+        s.dispatch(UiAction::BrushSettings { action: crate::BrushSettingsAction::Pictures { library } }).unwrap();
+        let largest = largest_bucket(s.test_controls().surface(ControlSurface::BrushSettings).unwrap());
+        assert!(largest <= MAX_BUCKET, "HogFlat/open-{library:?}: bucket {largest} > {MAX_BUCKET}");
+    }
+}
+
+#[test]
+fn kept_library_faces_equal_fresh_build_after_every_setting_and_choice_edit_undo_and_reset() {
+    use crate::brush_library::LibraryFaces;
+    use crate::BrushSettingsAction as A;
+
+    let assert_fresh = |s: &UiSession<Recorder>, label: &str| {
+        let fresh = LibraryFaces::build(&s.tools, s.state.brush.preset, &s.state.localization, &s.state.library_faces);
+        assert_eq!(s.state.library_faces, fresh, "{label}");
+        assert_eq!(
+            s.state.brush_changed,
+            s.state.key_settings.is_some() && s.tools.has_changes(s.state.brush.preset),
+            "{label}: brush_changed"
+        );
+    };
+
+    let mut s = session(Platform::Gtk);
+    let (mut settings_checked, mut choices_checked) = (0usize, 0usize);
+    let mut undo_settings = std::collections::BTreeSet::new();
+    let mut undo_choices = std::collections::BTreeSet::new();
+    for &preset in DefaultBrushPreset::ALL.iter() {
+        if s.dispatch(UiAction::SelectBrush { id: preset as u32 }).is_err() {
+            continue;
+        }
+        if s.dispatch(UiAction::BrushSettings { action: A::Open }).is_err() {
+            continue;
+        }
+        assert_fresh(&s, &format!("{preset:?}/open"));
+        let brush_type = crate::BrushType::of(s.engine.configured_brush());
+        let view = s.state.brush_settings.as_ref().unwrap();
+        let mut seen_settings = std::collections::BTreeSet::new();
+        let mut settings = Vec::new();
+        let mut seen_choices = std::collections::BTreeSet::new();
+        let mut choices = Vec::new();
+        for group in &view.sections {
+            for row in &group.rows {
+                if row.enabled && !row.only_opens && seen_settings.insert(row.setting.id) {
+                    settings.push((row.setting.id, pick_distinct_numeric(row.setting.value, &row.setting.numeric)));
+                }
+            }
+            for choice in &group.choices {
+                if !choice.enabled {
+                    continue;
+                }
+                let Some(id) = choice.id() else { continue };
+                if !seen_choices.insert(id) {
+                    continue;
+                }
+                let (ToolOption::Choice { items, .. } | ToolOption::Checklist { items, .. }) = &choice.option else {
+                    continue;
+                };
+                if let Some(item) = items.iter().find(|item| item.enabled && !item.selected) {
+                    choices.push((id, item.action.clone()));
+                }
+            }
+        }
+
+        let mut reset_sample = None;
+        for &(id, value) in &settings {
+            let need_sample = reset_sample.is_none() && !crate::tool_settings::is_working_setting(id) && id != "drying_time" && id != "liquify_amount";
+            let need_undo = undo_settings.insert(id) || need_sample || id == "anti_aliasing";
+            if !need_undo {
+                continue;
+            }
+            let before_step = s.brush_history.latest_step_id();
+            if s.dispatch(UiAction::SetToolSetting { id: id.into(), value }).is_err() {
+                continue;
+            }
+            if reset_sample.is_none() && s.tools.has_changes(preset as u32) {
+                reset_sample = Some((id, value));
+            }
+            assert_fresh(&s, &format!("{preset:?}/open_set/{id}"));
+            if s.brush_history.latest_step_id() != before_step {
+                s.dispatch(UiAction::BrushSettings { action: A::Undo }).unwrap();
+                assert_fresh(&s, &format!("{preset:?}/undo/{id}"));
+                s.dispatch(UiAction::BrushSettings { action: A::Redo }).unwrap();
+                assert_fresh(&s, &format!("{preset:?}/redo/{id}"));
+            }
+            if s.dispatch(UiAction::BrushSettings { action: A::ResetSetting { id: id.into() } }).is_ok() {
+                assert_fresh(&s, &format!("{preset:?}/reset/{id}"));
+            }
+        }
+
+        let mut closed_choices = Vec::new();
+        for (id, action) in choices {
+            let open_only = matches!(action, UiAction::BrushSettings { .. });
+            if !open_only && !undo_choices.insert((brush_type, id)) {
+                closed_choices.push((id, action));
+                continue;
+            }
+            let before_step = s.brush_history.latest_step_id();
+            if s.dispatch(action).is_err() {
+                continue;
+            }
+            choices_checked += 1;
+            assert_fresh(&s, &format!("{preset:?}/choice/{id}"));
+            if s.brush_history.latest_step_id() != before_step {
+                s.dispatch(UiAction::BrushSettings { action: A::Undo }).unwrap();
+                assert_fresh(&s, &format!("{preset:?}/choice_undo/{id}"));
+                s.dispatch(UiAction::BrushSettings { action: A::Redo }).unwrap();
+            }
+            if s.dispatch(UiAction::BrushSettings { action: A::ResetSetting { id: id.into() } }).is_ok() {
+                assert_fresh(&s, &format!("{preset:?}/choice_reset/{id}"));
+            }
+        }
+
+        if let Some((id, value)) = reset_sample {
+            s.dispatch(UiAction::SetToolSetting { id: id.into(), value }).unwrap();
+            assert!(s.tools.has_changes(preset as u32) && s.state.brush_changed);
+            s.dispatch(UiAction::BrushSettings { action: A::ResetAll }).unwrap();
+            assert_fresh(&s, &format!("{preset:?}/reset_all"));
+            assert!(!s.state.brush_changed);
+        }
+
+        s.dispatch(UiAction::BrushSettings { action: A::Close }).unwrap();
+        let mut applied_settings = Vec::new();
+        for &(id, value) in &settings {
+            let before_resolved = std::sync::Arc::clone(&s.state.library_faces.resolved);
+            let before_types = s.tools.brush_types.clone();
+            if s.dispatch(UiAction::SetToolSetting { id: id.into(), value }).is_err() {
+                continue;
+            }
+            settings_checked += 1;
+            applied_settings.push(id);
+            assert_eq!(
+                s.state.brush_changed,
+                s.state.key_settings.is_some() && s.tools.has_changes(preset as u32),
+                "{preset:?}/set/{id}: brush_changed"
+            );
+            if id != "drying_time" && id != "liquify_amount" {
+                assert!(
+                    std::sync::Arc::ptr_eq(&before_resolved, &s.state.library_faces.resolved),
+                    "{preset:?}/set/{id}: faces rebuilt on setting edit"
+                );
+            }
+            if s.tools.brush_types != before_types {
+                assert_fresh(&s, &format!("{preset:?}/set/{id}/types"));
+            }
+        }
+        assert_fresh(&s, &format!("{preset:?}/all_settings"));
+        for id in applied_settings {
+            let _ = s.dispatch(UiAction::ResetToolSetting { id: id.into() });
+        }
+        assert_fresh(&s, &format!("{preset:?}/reset_tool_all"));
+
+        for (id, action) in closed_choices {
+            let before_resolved = std::sync::Arc::clone(&s.state.library_faces.resolved);
+            if s.dispatch(action).is_err() {
+                continue;
+            }
+            choices_checked += 1;
+            assert_eq!(
+                s.state.brush_changed,
+                s.state.key_settings.is_some() && s.tools.has_changes(preset as u32),
+                "{preset:?}/closed_choice/{id}: brush_changed"
+            );
+            assert!(
+                std::sync::Arc::ptr_eq(&before_resolved, &s.state.library_faces.resolved),
+                "{preset:?}/closed_choice/{id}: faces rebuilt on choice edit"
+            );
+            let _ = s.dispatch(UiAction::ResetToolSetting { id: id.into() });
+        }
+        assert_fresh(&s, &format!("{preset:?}/closed_choices"));
+
+        if s.dispatch(UiAction::SetBrushSize { value: 64.0 }).is_ok() {
+            assert_fresh(&s, &format!("{preset:?}/set_brush_size"));
+        }
+        if s.dispatch(UiAction::SetBrushOpacity { value: 0.5 }).is_ok() {
+            assert_fresh(&s, &format!("{preset:?}/set_brush_opacity"));
+        }
+        if let Some((id, value)) = reset_sample {
+            s.dispatch(UiAction::SetToolSetting { id: id.into(), value }).unwrap();
+            assert!(s.tools.has_changes(preset as u32) && s.state.brush_changed);
+            s.dispatch(UiAction::Invoke { command: CommandId::ResetBrush }).unwrap();
+            assert_fresh(&s, &format!("{preset:?}/reset_brush"));
+            assert!(!s.state.brush_changed);
+        }
+    }
+    assert!(settings_checked > 500 && choices_checked > 100, "settings={settings_checked} choices={choices_checked}");
+}
+
+#[test]
+fn number_edit_keeps_library_faces_while_type_name_set_and_language_refresh_them() {
+    use crate::{BrushLibraryAction, BrushSettingsAction as A, BrushType, SetKey, ToolGroup};
+    let mut s = open_brush_settings(DefaultBrushPreset::HogFlat);
+    let all = UiChange { regions: crate::regions::ALL, ..Default::default() };
+    let mut snap = UiSnapshot::from_state(&s.state, all, 0).publish_session(&mut s, all, 0);
+
+    let dest0 = std::sync::Arc::clone(&snap.brush.library_destinations);
+    let resolved0 = std::sync::Arc::clone(&s.state.library_faces.resolved);
+    for action in [
+        UiAction::SetToolSetting { id: "size".into(), value: 42.0 },
+        UiAction::SetBrushSize { value: 64.0 },
+        UiAction::SetBrushOpacity { value: 0.5 },
+    ] {
+        let change = s.dispatch(action).unwrap();
+        snap = snap.publish_session(&mut s, change, 0);
+        assert!(std::sync::Arc::ptr_eq(&dest0, &snap.brush.library_destinations));
+        assert!(std::sync::Arc::ptr_eq(&resolved0, &s.state.library_faces.resolved));
+    }
+
+    assert!(s.state.library_faces.resolved.can_erase(DefaultBrushPreset::HogFlat as u32));
+    let change = s.dispatch(UiAction::BrushSettings { action: A::SetType { brush_type: BrushType::Watercolor } }).unwrap();
+    snap = snap.publish_session(&mut s, change, 0);
+    assert!(!std::sync::Arc::ptr_eq(&dest0, &snap.brush.library_destinations));
+    assert!(!std::sync::Arc::ptr_eq(&resolved0, &s.state.library_faces.resolved));
+    assert!(!s.state.library_faces.resolved.can_erase(DefaultBrushPreset::HogFlat as u32));
+
+    let change = s.dispatch(UiAction::BrushSettings { action: A::Duplicate }).unwrap();
+    snap = snap.publish_session(&mut s, change, 0);
+    let own = s.state.brush.preset;
+    let dest1 = std::sync::Arc::clone(&snap.brush.library_destinations);
+    let change = s.dispatch(UiAction::BrushSettings { action: A::Rename { id: own, name: "Renamed Brush".into() } }).unwrap();
+    snap = snap.publish_session(&mut s, change, 0);
+    assert!(!std::sync::Arc::ptr_eq(&dest1, &snap.brush.library_destinations));
+    assert_eq!(s.state.library_faces.brush_face(own).unwrap().label, "Renamed Brush");
+
+    let dest2 = std::sync::Arc::clone(&snap.brush.library_destinations);
+    let target_set = SetKey::Builtin(ToolGroup::Ink);
+    let change = s.dispatch(UiAction::BrushLibrary {
+        action: BrushLibraryAction::MoveBrushes { ids: [own].into(), destination: target_set, index: None },
+    }).unwrap();
+    snap = snap.publish_session(&mut s, change, 0);
+    assert!(!std::sync::Arc::ptr_eq(&dest2, &snap.brush.library_destinations));
+    assert_eq!(s.state.library_faces.brush_face(own).unwrap().set, target_set);
+
+    let dest3 = std::sync::Arc::clone(&snap.brush.library_destinations);
+    let en_label = s.state.library_faces.brush_face(DefaultBrushPreset::GPen as u32).unwrap().label.clone();
+    assert!(s.set_localization(Localizer::shared(UiLanguage::Japanese)));
+    snap = snap.publish_session(&mut s, all, 0);
+    assert!(!std::sync::Arc::ptr_eq(&dest3, &snap.brush.library_destinations));
+    assert_ne!(s.state.library_faces.brush_face(DefaultBrushPreset::GPen as u32).unwrap().label, en_label);
+}
+
+#[test]
+fn closed_picture_library_builds_only_shown_rows_and_opening_shows_all_with_chosen_in_view() {
+    use crate::{BrushPictureLibrary::{self, SecondTexture, SecondTip, Texture, Tip}, BrushSettingsAction as A, TipTarget};
+    let expected_full = |lib: BrushPictureLibrary| match lib {
+        Tip => layer_core::tip_masks::BUILTIN_TIPS.len(),
+        SecondTip => 1 + layer_core::tip_masks::BUILTIN_TIPS.len(),
+        Texture | SecondTexture => {
+            2 + layer_core::paper::built_in_papers().iter().filter(|p| p.texture.is_some()).count()
+                + crate::brush_pictures::own_textures().len()
+        }
+    };
+    let mut s = open_brush_settings(DefaultBrushPreset::HogFlat);
+    for library in BrushPictureLibrary::ALL {
+        let closed = pictures(&s, library);
+        assert!(!closed.open);
+        assert_eq!(closed.tiles.len(), crate::BrushPicturesView::CLOSED_PICTURES);
+        assert_eq!(closed.shown.len(), closed.tiles.len());
+        assert!((0..2).any(|pos| closed.shown_tile(pos).is_some_and(|t| t.selected)));
+
+        edit_brush(&mut s, A::Pictures { library });
+        let opened = pictures(&s, library);
+        assert!(opened.open);
+        assert_eq!(opened.tiles.len(), expected_full(library));
+        assert_eq!(opened.shown.len(), opened.tiles.len());
+        assert!((0..2).any(|pos| opened.shown_tile(pos).is_some_and(|t| t.selected)));
+
+        edit_brush(&mut s, A::Pictures { library });
+        assert_eq!(pictures(&s, library).tiles.len(), crate::BrushPicturesView::CLOSED_PICTURES);
+    }
+
+    edit_brush(&mut s, A::Pictures { library: Tip });
+    edit_brush(&mut s, A::SelectTipImage { target: TipTarget::Primary, asset: layer_core::LEAF_TIP_ASSET.into() });
+    edit_brush(&mut s, A::Pictures { library: Tip });
+    let closed_tip = pictures(&s, Tip);
+    assert_eq!(closed_tip.tiles.len(), crate::BrushPicturesView::CLOSED_PICTURES);
+    assert_eq!(closed_tip.shown_tile(0).map(|t| (t.id.as_ref(), t.selected)), Some((layer_core::LEAF_TIP_ASSET, true)));
+
+    let linen = layer_core::paper::paper_asset_id("linen");
+    edit_brush(&mut s, A::Pictures { library: Texture });
+    edit_brush(&mut s, A::SelectTextureImage { target: TipTarget::Primary, asset: Some(linen.clone()) });
+    edit_brush(&mut s, A::Search { query: "grain".into() });
+    let after_search = pictures(&s, Texture);
+    assert!(!after_search.open && after_search.tiles.len() == crate::BrushPicturesView::CLOSED_PICTURES);
+    assert_eq!(after_search.shown_tile(1).map(|t| (t.id.as_ref(), t.selected)), Some((linen.as_str(), true)));
+
+    edit_brush(&mut s, A::Pictures { library: Texture });
+    let reopened = pictures(&s, Texture);
+    assert!(reopened.open && reopened.tiles.len() == expected_full(Texture));
+    assert_eq!(reopened.shown_tile(1).map(|t| (t.id.as_ref(), t.selected)), Some((linen.as_str(), true)));
 }

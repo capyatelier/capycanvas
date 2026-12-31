@@ -401,7 +401,15 @@ fn tiles_block<'a>(host: &'a BrushSettingsHost, pictures: &'a BrushPicturesView,
             selected: tile.selected, enabled: tile.enabled, ..entry(&tile.label)
         }, tile.order_index)
     }).unzip();
-    FormBlock::Well { id: item(BrushItem::Pictures(pictures.library)), entries, orders, multi_select: numbered, rows: (!pictures.open).then_some(if phone { 1 } else { 2 }), wide: phone, more: &pictures.toggle_label }
+    FormBlock::Well {
+        id: item(BrushItem::Pictures(pictures.library)),
+        entries,
+        orders,
+        multi_select: numbered,
+        closed: (!pictures.open).then_some([BrushPicturesView::closed_rows(phone), BrushPicturesView::closed_max_cols(phone)]),
+        wide: phone,
+        more: &pictures.toggle_label,
+    }
 }
 
 fn open_pictures(view: &BrushSettingsView) -> Option<&BrushPicturesView> {

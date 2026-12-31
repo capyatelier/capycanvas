@@ -5838,7 +5838,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                 let erasing = self.is_erasing();
                 self.try_mutate_session(|m| m.tools.set_override_for(preset, "size", value, erasing, m.localization))?;
                 self.state.brush.diameter = value;
-                self.apply_brush()?;
+                self.apply_brush_inner(false)?;
                 if self.edit_last_stroke.enabled {
                     self.on_live_brush_settings_edited(vec![("size".into(), value)], None);
                 } else {
@@ -5854,7 +5854,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                 let preset = self.state.brush.preset;
                 self.try_mutate_session(|m| m.tools.set_override(preset, "opacity", value, m.localization))?;
                 self.state.brush.opacity = value;
-                self.apply_brush()?;
+                self.apply_brush_inner(false)?;
                 if self.edit_last_stroke.enabled {
                     self.on_live_brush_settings_edited(vec![("opacity".into(), value)], None);
                 } else {
@@ -8922,7 +8922,7 @@ impl<R: CanvasRenderer> UiSession<R> {
 
     pub(super) fn activate_brush_keeping_memory(&mut self, id: u32, erasing: bool) -> Result<(), String> {
         self.load_active_brush(id, erasing, false)?;
-        self.apply_brush_inner(false)?;
+        self.apply_brush()?;
         Ok(())
     }
 
@@ -9233,7 +9233,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         if let Some(session) = self.brush_settings.as_mut() {
             session.undo_focus = true;
         }
-        self.apply_brush()?;
+        self.apply_brush_inner(false)?;
         if live_enabled {
             let second_tip_fallback = applied
                 .iter()
@@ -9252,10 +9252,10 @@ impl<R: CanvasRenderer> UiSession<R> {
     }
 
     fn apply_brush(&mut self) -> Result<(), String> {
-        self.apply_brush_inner(false)
+        self.apply_brush_inner(true)
     }
 
-    fn apply_brush_inner(&mut self, _remember: bool) -> Result<(), String> {
+    fn apply_brush_inner(&mut self, refresh_faces: bool) -> Result<(), String> {
         self.cursor.hover.reset();
         let state = &self.state.brush;
         let mut brush = self.engine.configured_brush().clone();
@@ -9269,7 +9269,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         self.engine.set_paint_color(paint_color);
         self.engine.set_tool(tool);
         self.sync_live_contact_metadata();
-        self.refresh_tools();
+        self.refresh_tools_inner(refresh_faces);
         Ok(())
     }
 
@@ -9492,8 +9492,14 @@ impl<R: CanvasRenderer> UiSession<R> {
     }
 
     fn refresh_tools(&mut self) {
+        self.refresh_tools_inner(true);
+    }
+
+    pub(super) fn refresh_tools_inner(&mut self, refresh_faces: bool) {
         if self.finger_tool_borrowing() { return; }
-        self.refresh_library_faces();
+        if refresh_faces {
+            self.refresh_library_faces();
+        }
         self.state.layer_tools.selection_tool = self.selection_tools.options.tool;
         if self.layer_interaction.vector_transform_return.is_some_and(|(layer, _)| {
             !self.fixed_settings_presented()

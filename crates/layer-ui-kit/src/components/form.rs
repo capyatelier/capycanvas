@@ -479,7 +479,7 @@ pub enum FormBlock<'a, I> {
     Strip { id: I, entries: Vec<FormEntry<'a>> },
     Tiles { id: I, entries: Vec<FormEntry<'a>>, size: TileSize },
     Library(FormLibrary<'a, I>),
-    Well { id: I, entries: Vec<FormEntry<'a>>, orders: Vec<Option<usize>>, multi_select: bool, rows: Option<usize>, wide: bool, more: &'a str },
+    Well { id: I, entries: Vec<FormEntry<'a>>, orders: Vec<Option<usize>>, multi_select: bool, closed: Option<[usize; 2]>, wide: bool, more: &'a str },
     Comparison { labels: [&'a str; 2], textures: Option<[u64; 2]>, aspect: f32 },
     Swatches { id: I, chips: Vec<FormChip<'a>>, add: Option<(&'a str, bool)>, layout: SwatchLayout, editor: Option<FormSwatchEditor<'a, I>> },
     Picker { id: I, stage: ColorStage<'a> },
@@ -747,13 +747,17 @@ impl Metrics {
         let [tile, _, gap] = self.f.icon_tile;
         Grid::fixed_cells(width, [tile, tile], [gap, gap], Some(count.max(1))).centered(true)
     }
-    fn well_grid(&self, width: f32, count: usize, wide: bool) -> Grid {
+    fn well_grid(&self, width: f32, count: usize, max_cols: Option<usize>, wide: bool) -> Grid {
         let [tile, gap, _] = self.f.well_tile;
         if wide {
-            let grid = Grid::responsive(width, tile - gap, gap, 0.0).gap(gap, gap);
+            let grid = match max_cols {
+                Some(max) => Grid::responsive_clamped(width, tile - gap, 1, max, gap, 0.0).gap(gap, gap),
+                None => Grid::responsive(width, tile - gap, gap, 0.0).gap(gap, gap),
+            };
             return grid.row_height(grid.cell_width(width));
         }
-        Grid::fixed_cells(width, [tile, tile], [gap, gap], Some(count.max(1)))
+        let limit = max_cols.map_or(count, |max| count.min(max)).max(1);
+        Grid::fixed_cells(width, [tile, tile], [gap, gap], Some(limit))
     }
     fn entry_height(&self, entry: &FormEntry<'_>) -> f32 {
         let text = self.label.line_height + if entry.detail.is_empty() { 0.0 } else { self.detail.line_height };
@@ -832,12 +836,14 @@ impl Metrics {
         let grid = self.icon_grid(area.width, count);
         (0..count).map(move |index| grid.cell(area.width, index).translate(area.x, area.y))
     }
-    fn well_tiles(&self, area: Rect, count: usize, wide: bool) -> impl Iterator<Item = Rect> {
-        let grid = self.well_grid(area.width, count, wide);
+    fn well_tiles(&self, area: Rect, count: usize, max_cols: Option<usize>, wide: bool) -> impl Iterator<Item = Rect> {
+        let grid = self.well_grid(area.width, count, max_cols, wide);
         (0..count).map(move |index| grid.cell(area.width, index).translate(area.x, area.y))
     }
-    fn well_split(&self, width: f32, entries: &[FormEntry<'_>], rows: Option<usize>, wide: bool) -> [usize; 2] {
-        let shown = rows.map_or(entries.len(), |rows| entries.len().min(rows * self.well_grid(width, entries.len(), wide).cols()));
+    fn well_split(&self, width: f32, entries: &[FormEntry<'_>], closed: Option<[usize; 2]>, wide: bool) -> [usize; 2] {
+        let shown = closed.map_or(entries.len(), |[rows, max_cols]| {
+            entries.len().min(rows * self.well_grid(width, entries.len(), Some(max_cols), wide).cols())
+        });
         let chosen = |from: usize| entries[from..].iter().filter(|entry| entry.selected).count();
         if chosen(shown) == 0 { [shown, 0] } else { [shown - 1, chosen(shown - 1)] }
     }
@@ -1134,10 +1140,11 @@ impl<I: Copy + Eq + Hash> Form<'_, I> {
                 FormBlock::Ordered { rows, .. } => rows.iter().map(|row| m.ordered_height(&row.entry)).sum(),
                 FormBlock::Tiles { entries, size, .. } => m.tiles_height(w, entries.len(), *size) + if boxed { m.f.image_row_top } else { 0.0 },
                 FormBlock::Library(_) => m.control,
-                FormBlock::Well { entries, rows, wide, .. } => {
-                    let [shown, chosen] = m.well_split(w, entries, *rows, *wide);
+                FormBlock::Well { entries, closed, wide, .. } => {
+                    let max_cols = closed.map(|[_, cols]| cols);
+                    let [shown, chosen] = m.well_split(w, entries, *closed, *wide);
                     let count = shown + usize::from(chosen > 0);
-                    if count == 0 { 0.0 } else { m.well_grid(w, count, *wide).height(count) + m.gap }
+                    if count == 0 { 0.0 } else { m.well_grid(w, count, max_cols, *wide).height(count) + m.gap }
                 }
                 FormBlock::Comparison { .. } => m.comparison_cells(width)[1].max_y(),
                 FormBlock::Swatches { id, chips, layout: SwatchLayout::Inline | SwatchLayout::Below, editor, .. } => m.swatch_height(w, chips.len())
@@ -1679,9 +1686,10 @@ impl<I: Copy + Eq + Hash> Form<'_, I> {
                     }
                 }
                 FormBlock::Library(library) => paint_library(ctx, theme, &m, library, area, binding),
-                FormBlock::Well { id, entries, orders, multi_select, rows, wide, more } => {
-                    let [shown, chosen] = m.well_split(area.width, entries, *rows, *wide);
-                    let cells: Vec<_> = m.well_tiles(area, shown + usize::from(chosen > 0), *wide).collect();
+                FormBlock::Well { id, entries, orders, multi_select, closed, wide, more } => {
+                    let max_cols = closed.map(|[_, cols]| cols);
+                    let [shown, chosen] = m.well_split(area.width, entries, *closed, *wide);
+                    let cells: Vec<_> = m.well_tiles(area, shown + usize::from(chosen > 0), max_cols, *wide).collect();
                     ctx.hit(area, (binding.bind)(FormPart { item: *id, target: FormTarget::Row }, "").0);
                     let badge_style = TypeStyle { weight: 600.0, ..m.detail };
                     for ((index, entry), cell) in entries.iter().enumerate().zip(cells.iter().copied()).take(shown) {
@@ -4368,7 +4376,7 @@ mod tests {
             fn build(&mut self, _: &mut ctk::BuildInputs<'_, '_, Self>, out: &mut PaintCtx<'_, LocalHit, u8>) {
                 let entry = |label, image, mask, icon| FormEntry { label, detail: "", icon, swatch: None, image, image_key: image, mask, selected: false, enabled: self.2, marked: false, warning: false, action: icon.is_some() };
                 let entries = vec![entry("Picture", Some(7), false, None), entry("Mask", Some(8), true, None), entry("Import", None, false, Some("list-add-symbolic"))];
-                let form = Form { blocks: vec![FormBlock::Well { id: 1u8, entries, orders: Vec::new(), multi_select: false, rows: None, wide: false, more: "" }] };
+                let form = Form { blocks: vec![FormBlock::Well { id: 1u8, entries, orders: Vec::new(), multi_select: false, closed: None, wide: false, more: "" }] };
                 let mount = out.mount_id(&1).unwrap();
                 let mut bind = |part: FormPart<u8>, _: &str| (LocalHit::probe(mount, hash_key(part)), NodeId(hash_key(part) | 1));
                 let mut thumb = |_: &mut PaintCtx<'_, LocalHit, u8>, _: FormPart<u8>, _: Rect, _: f32| TransformId::ROOT;
@@ -4411,7 +4419,7 @@ mod tests {
             fn key(&self) -> u8 { 1 }
             fn build(&mut self, _: &mut ctk::BuildInputs<'_, '_, Self>, out: &mut PaintCtx<'_, LocalHit, u8>) {
                 let m = Metrics::new(self.0, FormStyle::BrushColumn);
-                let cell = m.well_tiles(Rect::new(0.0, 0.0, 374.0, 200.0), 8, self.1).last().unwrap();
+                let cell = m.well_tiles(Rect::new(0.0, 0.0, 374.0, 200.0), 8, None, self.1).last().unwrap();
                 paint_menu_label(out, self.0, &layer_core::MAX_BRUSH_TIP_IMAGES.to_string(), cell, Interaction::default());
                 self.2 = cell;
             }

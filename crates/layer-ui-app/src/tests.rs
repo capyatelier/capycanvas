@@ -30281,3 +30281,130 @@ fn use_picture_colors_renders_below_pictures_above_order_and_folds_when_blocked(
     let (_, tex_folded_disabled) = find_node(&mut tex_host, node(B::Choice(tex_switch_id), T::Activate)).expect("folded ribbon color switch");
     assert!(tex_folded_disabled);
 }
+
+#[test]
+fn closed_picture_library_fills_every_visible_place_across_widest_layouts() {
+    use crate::brush_settings::BrushItem;
+    use crate::dialogs::DialogItem;
+    use layer_ui::{BrushPictureLibrary, BrushPicturesView, BrushSettingsAction as A, BrushSettingsSection, HeaderSize};
+    use layer_ui_kit::components::form::FormTarget;
+
+    let check_well = |host: &WorkspaceHost, snap: &UiSnapshot, lib: BrushPictureLibrary, label: &str| -> (usize, usize) {
+        let view = snap.brush_settings.as_deref().expect("Brush Settings open");
+        let pictures = view.pictures(lib).expect("closed library present");
+        assert!(!pictures.open, "{label}: expected closed library");
+        let mut tiles: Vec<(usize, ctk_scene::Rect)> = host.latest_layout().hits.iter().filter_map(|(rect, hit)| {
+            match host.latest_layout().parts.form_part(*hit) {
+                Some(p) if p.item == DialogItem::Brush(BrushItem::Pictures(lib)) => match p.target {
+                    FormTarget::Option(i) => Some((i, *rect)),
+                    _ => None,
+                },
+                _ => None,
+            }
+        }).collect();
+        tiles.sort_by_key(|(i, _)| *i);
+        tiles.dedup_by_key(|(i, _)| *i);
+        assert!(!tiles.is_empty(), "{label}: no visible picture tiles");
+        let first_tile = tiles[0].1;
+        let well_area = host.latest_layout().hits.iter().find_map(|(rect, hit)| {
+            match host.latest_layout().parts.form_part(*hit) {
+                Some(p) if p.item == DialogItem::Brush(BrushItem::Pictures(lib)) && p.target == FormTarget::Row
+                    && rect.y <= first_tile.y + 1.0 && rect.max_y() >= first_tile.max_y() - 1.0 => Some(*rect),
+                _ => None,
+            }
+        }).expect("well area");
+
+        let mut rows: Vec<(f32, usize)> = Vec::new();
+        for (_, r) in &tiles {
+            if let Some((_, count)) = rows.iter_mut().find(|(y, _)| (*y - r.y).abs() <= 1.0) {
+                *count += 1;
+            } else {
+                rows.push((r.y, 1));
+            }
+        }
+        let expected_rows = BrushPicturesView::closed_rows(view.phone);
+        let max_cols = BrushPicturesView::closed_max_cols(view.phone);
+        let cols = rows[0].1;
+        assert_eq!(rows.len(), expected_rows, "{label}: rows={rows:?} expected {expected_rows} (well={well_area:?})");
+        assert!(rows.iter().all(|&(_, count)| count == cols), "{label}: uneven closed rows {rows:?} (empty place in last row)");
+        assert!(cols <= max_cols, "{label}: cols {cols} > max_cols {max_cols}");
+        assert_eq!(tiles.len(), expected_rows * cols, "{label}: tile count mismatch");
+        assert!(pictures.tiles.len() >= tiles.len(), "{label}: built {} < visible {}", pictures.tiles.len(), tiles.len());
+
+        let [tile, gap, _] = if view.phone {
+            layer_ui_kit::CAPY_METRICS.for_phone_sheet_scale(layer_ui::PhoneSheetScale::Controls).form.well_tile
+        } else {
+            layer_ui_kit::CAPY_METRICS.form.well_tile
+        };
+        let natural_cols = if view.phone {
+            (((well_area.width + gap) / tile).floor() as usize).max(1)
+        } else {
+            (((well_area.width + gap) / (tile + gap)).floor() as usize).max(1)
+        };
+        assert_eq!(cols, natural_cols.min(max_cols), "{label}: cols={cols} vs natural={natural_cols} cap={max_cols} well_w={:.1}", well_area.width);
+        if view.phone {
+            let max_x = tiles.iter().map(|(_, r)| r.max_x()).fold(0.0f32, f32::max);
+            assert!((max_x - well_area.max_x()).abs() <= 2.0, "{label}: phone row leaves gap ({max_x:.1} vs {:.1})", well_area.max_x());
+        }
+        (expected_rows, cols)
+    };
+
+    let cases = [
+        ("desktop-wide-small", Platform::Gtk, WorkspacePreset::Illustrator, [1280.0f32, 800.0], HeaderSize::Small, false),
+        ("desktop-wide-medium", Platform::Gtk, WorkspacePreset::Painter, [1920.0, 1080.0], HeaderSize::Medium, false),
+        ("desktop-wide-large", Platform::Gtk, WorkspacePreset::Painter, [2560.0, 1440.0], HeaderSize::Large, false),
+        ("desktop-narrow-559", Platform::Gtk, WorkspacePreset::Illustrator, [559.0, 800.0], HeaderSize::Small, false),
+        ("desktop-narrow-500", Platform::Gtk, WorkspacePreset::Painter, [500.0, 800.0], HeaderSize::Medium, false),
+        ("tablet-ios", Platform::Ios, WorkspacePreset::Painter, [1024.0, 768.0], HeaderSize::Medium, false),
+        ("tablet-android", Platform::Android, WorkspacePreset::Painter, [1366.0, 1024.0], HeaderSize::Large, false),
+        ("phone-portrait-390", Platform::Ios, WorkspacePreset::Painter, [390.0, 844.0], HeaderSize::Medium, false),
+        ("phone-portrait-479", Platform::Android, WorkspacePreset::Painter, [479.0, 900.0], HeaderSize::Large, false),
+        ("phone-landscape-932", Platform::Ios, WorkspacePreset::Painter, [932.0, 430.0], HeaderSize::Medium, true),
+        ("phone-landscape-1080", Platform::Android, WorkspacePreset::Painter, [1080.0, 479.0], HeaderSize::Large, true),
+        ("phone-landscape-1600", Platform::Android, WorkspacePreset::Painter, [1600.0, 479.0], HeaderSize::Small, true),
+    ];
+
+    let mut max_visible = 0usize;
+    let mut narrow_cols = 0usize;
+    for (name, platform, preset, viewport, header_size, expand_sheet) in cases {
+        let mut session = test_session_with_preset(platform, [viewport[0] as u32, viewport[1] as u32], preset);
+        let mut ws = session.durable_workspace().clone();
+        ws.layout.header.size = header_size;
+        session.dispatch(UiAction::RestoreWorkspace { workspace: Box::new(ws) }).unwrap();
+        session.set_viewport(viewport, [viewport[0] as u32, viewport[1] as u32]).unwrap();
+        session.dispatch(UiAction::SelectBrush { id: layer_core::DefaultBrushPreset::HogFlat as u32 }).unwrap();
+        session.dispatch(UiAction::Invoke { command: CommandId::EditBrush }).unwrap();
+        let mut host = WorkspaceHost::with_platform(platform);
+        let mut now = 100_000_000u64;
+        for (section, lib) in [(BrushSettingsSection::Tip, BrushPictureLibrary::Tip), (BrushSettingsSection::Texture, BrushPictureLibrary::Texture)] {
+            session.dispatch(UiAction::BrushSettings { action: A::Section { section } }).unwrap();
+            let snap = apply_host_measurements(&mut session, viewport, 1.0, 2);
+            host.update_snapshot(snap.clone(), now);
+            now += 1_000_000_000;
+            let _ = host.build_scene(viewport, 1.0, Some(true), now);
+            let (rows, cols) = check_well(&host, &snap, lib, &format!("{name}/{lib:?}"));
+            max_visible = max_visible.max(rows * cols);
+            if name == "desktop-narrow-559" {
+                narrow_cols = narrow_cols.max(cols);
+            }
+            if expand_sheet && let Some(sheet) = host.sheet_rect(now) {
+                let pill = [sheet.x + 5.5, sheet.y + sheet.height * 0.5];
+                for (phase, pos) in [
+                    (ContactPhase::Down, pill),
+                    (ContactPhase::Move, [pill[0] - 40.0, pill[1]]),
+                    (ContactPhase::Move, [10.0, pill[1]]),
+                    (ContactPhase::Up, [10.0, pill[1]]),
+                ] {
+                    now += 16_000_000;
+                    let _ = host.touch_event(1, phase, pos, viewport, now);
+                }
+                now += 1_000_000_000;
+                let _ = host.build_scene(viewport, 1.0, Some(true), now);
+                let (erows, ecols) = check_well(&host, &snap, lib, &format!("{name}-expanded/{lib:?}"));
+                max_visible = max_visible.max(erows * ecols);
+            }
+        }
+    }
+    assert!(narrow_cols >= 10, "narrow desktop should reach at least 10 columns, got {narrow_cols}");
+    assert!(max_visible <= BrushPicturesView::CLOSED_PICTURES);
+}
