@@ -64,7 +64,7 @@ One page owns the design of each engine.
 | [Brush import](internals/brush-import.md) | Converting units, curves, textures and second tips, and reading untrusted files. |
 | [Rulers and symmetry](internals/rulers.md) | Choosing a line, curved guides, copies that meet, and perspective grids. |
 | [Healing and cloning](internals/healing.md) | The membrane, its fixed-pass solver, source search and stroke-start copies. |
-| [Liquify](internals/liquify.md) | One composed coordinate map over the original pixels. |
+| [Liquify](internals/liquify.md) | One composed map over the starting image, each mode as an equation, and dabs that never fold it. |
 | [Fills and selections](internals/selections.md) | Region labeling, gap closing, Refine Edge, edge snapping and stored coverage. |
 | [Object selection](../tools/selection-model/README.md) | The neural network behind Paint selection, its training and its checks. |
 
@@ -87,6 +87,7 @@ One page owns the design of each engine.
 | [Authored model](reference/authored-model.md) | The typed objects the editor and the file format share. |
 | [Saving and captures](reference/project-format.md) | What each kind of save includes. |
 | [Brush recipe](reference/brush-recipe.md) | Every brush setting, its range and its default. |
+| [Liquify contract](reference/liquify.md) | Session and history rules, input behavior and acceptance criteria. |
 | [Contact brushes](internals/contact-brush-engine.md) | Preset values, pen-down, previews and shader variants of dry brushes and nibs. |
 | [Dab layout and raster rules](brush-renderer.md) | The record a dab passes to the GPU. |
 | [Photo adjustments](reference/photo-adjustments.md) | The equations behind each adjustment. |

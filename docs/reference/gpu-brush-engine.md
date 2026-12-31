@@ -330,8 +330,8 @@ Liquify uses separate coordinate-map and color-reconstruction passes. Its map
 chunks read earlier immutable map tiles; color reconstruction reads the
 session's immutable starting pixels. Each pass batches the affected tiles, and
 first-touch source mip reductions share another pass. See
-[Liquify](../internals/liquify.md#performance-and-memory) for source grouping,
-display-sized prediction and memory ownership.
+[the Liquify contract](liquify.md#performance-and-memory) for source grouping,
+display-sized previews and memory ownership.
 
 When sparse storage is justified, affected regions gain a filtering halo and
 neighbor material state. The public API still reports only document-space
