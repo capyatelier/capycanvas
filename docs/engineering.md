@@ -174,7 +174,7 @@ integrate the contact along the path.
 
 ```text
 T = R + (1 + R/4)·d           threshold from tip recess R and paper depth d
-C = smoothstep((p/2 − T) / W)  contact at pressure p, with W = 0.05
+C = smoothstep((p/2 − T) / W)  contact at pressure p, W from 0.05 to 0.3
 L = 1 − H + H·p²              pigment released, for hardness H
 E = ∫ C·L ds / chord          exposure along the path under the tip
 A = 1 − exp(−D)               opacity from accumulated dose D
@@ -183,13 +183,13 @@ A = 1 − exp(−D)               opacity from accumulated dose D
 The tip shape was chosen to make that integral cheap. An elliptical tip's recess
 is a quartic polynomial along a straight sweep, and the smoothstep raises it to
 degree 12. Seven-point Gauss–Legendre quadrature is exact through degree 13. The
-shader clips the sweep to where contact changes and evaluates seven points there.
+shader clips the sweep to where contact changes and evaluates at most seven points there.
 A bitmap tip would allow any shape, but has no general closed form, so dry brushes
 don't offer one.
 
 Cutting a steady sweep into more pieces gives the same dose, so the pen's sample
-rate doesn't change how dark the line is. When tilt or pressure changes, each short
-segment uses one fixed pose, which is an approximation.
+rate doesn't change how dark the line is. When tilt changes, each short segment
+uses one fixed size and rotation, which is an approximation.
 
 Dose follows a grip rule. The first pass over a spot deposits in full. Beyond that
 only a fraction sticks, from 12% at a light touch to 100% at full pressure. Light
@@ -270,7 +270,7 @@ By default a wash freezes half a second after it settles, or after 20 seconds wi
 new paint. Its output is ordinary layer pixels: saving records what you see, and Undo
 never replays the simulation.
 
-More: [dry contact](internals/contact-brush-engine.md#dry-media) and
+More: [dry media](internals/dry-media.md) and
 [why it was chosen](history/brushes/dry-media-contact.md),
 [stamps](internals/stamps.md), [blenders](reference/gpu-brush-engine.md),
 [watercolor](internals/watercolor.md).

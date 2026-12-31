@@ -30,6 +30,8 @@ One page owns the design of each engine.
 | [Saving and history](internals/saving.md) | Checkpoints that survive a crash halfway through a write, undo by swapping, and the `.capy` file. |
 | [Session recovery](internals/session-recovery.md) | What a session keeps, who owns it, and how each platform restores it. |
 | [PSD and Clip Studio files](reference/psd-and-clip.md) | How each layer, effect and object maps in both directions. |
+| [Gallery](internals/gallery.md) | Noticing outside changes, unfinished folder lists, thumbnails, and flying from a tile to the canvas. |
+| [SVG](internals/svg.md) | Which parts stay editable, filter areas, retyping laid-out text, gradients and export. |
 
 ### Rendering
 
@@ -54,7 +56,7 @@ One page owns the design of each engine.
 | [Prediction controls](reference/instant-stroke-feedback.md) | Settings, platform mappings and acceptance criteria for the preview at the pen. |
 | [Brush settings](internals/brushes.md) | Smoothing, tapers and pressure as the brush panel offers them. |
 | [Touch gestures](internals/gestures.md) | Telling strokes from gestures, moving the view with two fingers, and ignoring a palm. |
-| [Dry contact](internals/contact-brush-engine.md) | Pencil, charcoal, chalk and crayon. |
+| [Dry media](internals/dry-media.md) | Pencil, charcoal and chalk: contact with the paper, an exact swept integral and passes over the same grain. |
 | [Stamp brushes](internals/stamps.md) | Buildup order, tile binning, stroke buffers and the coarse grid. |
 | [Blenders](reference/gpu-brush-engine.md) | Read and write rules for brushes that depend on the canvas. |
 | [Watercolor](internals/watercolor.md) | Two coupled solvers, pinned edges, pigment flux and exact brush totals. |
@@ -85,6 +87,7 @@ One page owns the design of each engine.
 | [Authored model](reference/authored-model.md) | The typed objects the editor and the file format share. |
 | [Saving and captures](reference/project-format.md) | What each kind of save includes. |
 | [Brush recipe](reference/brush-recipe.md) | Every brush setting, its range and its default. |
+| [Contact brushes](internals/contact-brush-engine.md) | Preset values, pen-down, previews and shader variants of dry brushes and nibs. |
 | [Dab layout and raster rules](brush-renderer.md) | The record a dab passes to the GPU. |
 | [Photo adjustments](reference/photo-adjustments.md) | The equations behind each adjustment. |
 | [HDR layers](internals/float32-hdr-scope.md) | Which operations keep 32-bit float pixels. |

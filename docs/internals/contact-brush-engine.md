@@ -1,6 +1,10 @@
-# Contact brush engine
+# Contact brush contract
 
 [Editor internals](README.md) · [Brush design decisions](../history/brushes/dry-media-contact.md)
+
+[Pencil, charcoal, chalk and crayon](dry-media.md) explains the contact, the swept
+integral, passes, completions and small tips. This page keeps the preset values and
+the rules for pen-down, previews, shader variants and other contact media.
 
 The shared CPU engine resolves ordered input into swept contacts. The GPU evaluates
 those contacts against stationary paper and deposits pigment into sparse pages.
@@ -9,7 +13,7 @@ Brush definitions are in [contact_presets.rs](../../crates/layer-core/src/contac
 
 ## Dry media
 
-Pencil, Pointy Pencil, Shading Pencil, Charcoal, Chalk, Pastel Block and Crayon use
+The pencils, charcoals, chalk, pastels and crayon use
 [analytic relief contact](../../crates/layer-render-wgpu/src/relief.wgsl).
 Their edge taper comes from missing paper contacts, with a narrow transition in
 pigment transfer. Contact geometry does not multiply the result by a broad opacity
@@ -30,34 +34,23 @@ The keys use physical inclination after the shared projected-angle input
 conversion, independently of tilt azimuth. Pointy Pencil's tip offset reaches its
 full writing-pose weight at the same 40° key. Brush-size previews use that key too.
 
-The accepted design defines the [analytic relief](../history/brushes/dry-media-contact.md#analytic-relief)
-and [contact and loading equations](../history/brushes/dry-media-contact.md#contact-and-loading).
-Elliptical relief rises away from the point; beveled sticks have a flat face and
-a narrow rising rim. There is no separate pressure map or support bitmap.
-Pointy Pencil offsets the relief minimum toward the stylus tip while keeping its
-elliptical outline centered. Its bias follows stylus direction, including when
-integration coordinates rotate with stroke motion. Pastel Block is square
-upright and long and narrow on its side; its writing-pose size stays the reference.
+Pointy Pencil's bias follows stylus direction, including when integration
+coordinates rotate with stroke motion. Pastel Block is square upright and long and
+narrow on its side; its writing-pose size stays the reference.
 
 Material pressure is `Strength*clamp(pen_pressure*pressure_gain,0,1)`, resolved
-on the CPU after Strength mappings. The seven dry presets use unit gain, with
+on the CPU after Strength mappings. The dry presets use unit gain, with
 Strength defaults of 70%, 70%, 63%, 85%, 75%, 85% and 70% for Pencil, Pointy Pencil,
-Shading Pencil, Charcoal, Chalk, Pastel Block and Crayon. Default material pressure
-and physical pressure-driven dimensions are unchanged.
+Shading Pencil, Charcoal, Chalk, Pastel Block and Crayon.
 Strength sets overall material pressure; at 100%, full pressure saturates every grain it reaches.
 Zero pressure or Strength deposits nothing. Increasing material pressure recruits lower paper contacts
 and increases their transfer; maximum pressure need not reach every recessed area.
 Texture strength scales the authored paper strength `S` from zero to twice the
-preset value. Engagement width `W` is fixed at `0.05` in all built-in dry brushes
-and is absent from their painting controls. Material hardness is `loading=0..1`,
-displayed as 0–100%. The CPU resolves displayed hardness `h` to `H = 1 - (1 - h)^2`
-before the GPU style upload. Pigment loading is `L = 1 - H + H*p*p`, where `p` is
-material pressure. Displayed 50% gives effective hardness 75%; both endpoints stay
-fixed. Hardness blends constant loading with material pressure squared without
-changing paper contact or brush dimensions. Contact always responds to material
-pressure. Pencil defaults to 70%, Pointy Pencil to 75%, and Shading Pencil to 65%.
-Crayon defaults to 90%, Charcoal to 55%, Pastel Block to 60%, and Chalk to 15%. All seven dry
-presets expose their material-pressure limit through their Strength defaults.
+preset value. Engagement width `W` is set per brush, from 0.05 to 0.30, and is
+absent from the painting controls. Material hardness is `loading=0..1`, displayed
+as 0–100%, and doesn't change paper contact or brush dimensions. Defaults are 65%
+for Pencil and Shading Pencil, 60% for Pointy Pencil, 55% for Charcoal, 50% for
+Pastel Block, 30% for Crayon and 5% for Chalk.
 Material hardness sets light-touch loading; at full pressure loading is one at every hardness.
 Texture strength sets how many deep valleys stay white at full pressure.
 Tilt changes the relief itself, including
@@ -68,10 +61,9 @@ Dry media do not use stamp spacing, size variation or rotation variation; their
 contact path bypasses that math. Tip angle offsets the contact's orientation.
 
 Paper is the nearest [Paper layer](../development/paper.md) at or below the
-stroke's layer, resolved at pen-down and kept with the stroke. Its texture is
-baked once into an R8 tile with one texel per document pixel; sampling depends
-only on document coordinates, so moving a layer leaves the tooth on the
-drawing. The paper strength is `paper × Texture strength × relief / 100 µm`.
+stroke's layer, unless the brush names a paper of its own. It is resolved at
+pen-down and kept with the stroke. Sampling depends only on document coordinates,
+so moving a layer leaves the tooth on the drawing.
 No bitmap is generated or uploaded during a stroke; a stroke waits for its
 paper's bake as it waits for shaders.
 
@@ -177,13 +169,8 @@ beveled and fine-contact tiles retain their full support.
 The 128-byte shared and 160-byte renderer contact records retain their sizes,
 and completion adds no persistent pixel state.
 
-Fine round completions average the analytic completion alpha over a four-point
-Gauss grid in the intersection of the contact's bounding box and the pixel, weighted
-by its area. One loop evaluates the center for blending and those four samples.
-Filtering applies fully below a
-four-pixel minor radius and blends to the point evaluator by eight pixels.
-Beveled rounded contacts use point-sampled body and completion exposure at every
-radius. Their specialized shaders omit the completion filter.
+[Tips a few pixels wide](dry-media.md#tips-a-few-pixels-wide) explains the filter
+for fine contacts.
 
 Repeated dry Flow preview contacts reuse their retained pages while the view, styles,
 source artwork and display resources remain unchanged. Persistent input, changed
@@ -194,24 +181,9 @@ flag within each preview job.
 `completion_preview_routes_select_the_committed_filter` checks per-page contact flags.
 `dry_preview_completions_use_the_ready_committed_kernel` checks preview completion readiness.
 
-For each pixel, the dry evaluator integrates `contact*loading` over the current
-segment and divides by the full geometric contact chord. Subdividing a fixed-pose
-sweep therefore preserves exposure. Ellipse relief gives a quartic engagement
-polynomial, whose cubic transfer has degree twelve. The evaluator clips empty and
-fully engaged intervals and evaluates only the remaining polynomial moments.
-A quadratic relief profile uses the shorter degree-six path. The quartic path uses
-the center and three symmetric Gauss–Legendre pairs on the clipped transition
-interval. Seven nodes integrate a polynomial of degree thirteen exactly; the
-even/odd pair identity evaluates this degree-twelve polynomial without expanding
-its square and cube. The [NIST quadrature reference](https://dlmf.nist.gov/3.5#v)
-gives the exactness criterion. This is an algebraic integral, not sparse sampling
-of the unclipped contact field. An ellipse interval that travels less than a
-quarter of the contact radius instead applies five-point Gauss–Legendre to the
-clamped transfer, skipping the four square roots that clip it. For engagement widths
-below `0.05`, the CPU reduces that travel limit in proportion to the width; sharper
-transitions use exact clipping over shorter sweeps. The quadrature tests hold this
-within two 8-bit codes of the exact integral. Blocks split at their four inner face boundaries, yielding at most five
-quadratic pieces. Flat pieces have constant contact. Neither shape uses rotated stamps.
+[Sweeping the tip along the path](dry-media.md#sweeping-the-tip-along-the-path)
+explains the integral. The quadrature tests hold the five-point form within two
+8-bit codes of the exact one.
 
 Brush recipes specialize ellipse versus block and whether any pose has quartic
 relief. Only Dry brushes may carry this contact, so the Smudge, wet, watercolor,
@@ -226,17 +198,6 @@ their squared radius, and caches motion/rim constants in the GPU contact record.
 Each piece computes its closest approach once and reuses it for the geometric,
 empty and fully engaged interval bounds.
 
-Fine elliptical contacts approximate the pixel footprint with two Gauss samples
-across the stroke normal, clipped to its support and weighted by the pixel's
-projected density, normalized to its exact trapezoid mass. Taps use four Gauss
-samples in the intersection of the contact's bounding box and the pixel, weighted
-by its area.
-Exposure and optical alpha are averaged before recovering the equivalent dose.
-Paper remains anchored to the output
-pixel. Contacts up to four pixels in minor radius use this filtering fully,
-then blend to the point evaluator at eight pixels. These fixed pixel thresholds
-control antialiasing cost independently of material softness `W`. Coarse variants
-omit the filter.
 `fine_start_cap_preserves_the_full_pass_across_partitions` checks the body full chord across sample counts and render cadences.
 `thin_filters_bound_contact_evaluations` checks the fixed body and completion sample budgets.
 
@@ -356,7 +317,7 @@ averaging texels; cold, shifted and streamed inputs retain their full-page path.
 Dry-flow prediction can render its pigment contribution over a transparent GPU
 target, then combine it with the persistent paint. This uses the same integral,
 avoiding reads of old paint during prediction. Zoomed out, prediction evaluates
-one sample per display block with the block's averaged paper, which coarsens the
+one sample per display block with the paper at the block's center, which coarsens the
 predicted head's grain until it is committed; committed paint keeps native grain.
 Alpha lock, selections and other material responses and partial-opacity strokes
 retain their existing destination path.

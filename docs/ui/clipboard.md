@@ -108,8 +108,8 @@ profiles and reduces depth afterward. It preserves original photos, masks and
 layer properties. HDR layers require an HDR destination; reducing an editable
 HDR copy to SDR is refused. Paste Into uses the rendered image with its explicit
 profile. Native data from other applications needs a
-supported raster or image-file representation; text, SVG and foreign layer
-formats are not imported as artwork.
+supported raster, SVG or image-file representation; foreign layer formats are
+not imported as artwork.
 
 ## The clip
 

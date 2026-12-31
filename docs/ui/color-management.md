@@ -479,8 +479,8 @@ side, JPEG and HDR JPEG at most 65,535 and HDR AVIF at most 32,768, so a larger
 output size disables Export with that reason; where the save picker comes first
 (Web and Android), the dialog shows the same reason when Choose File… is pressed,
 before the save picker opens or any pixels render. PNG, TIFF and OpenEXR write any drawing at full size, up
-to 131,072 pixels per side, streaming bands of rows. **SVG** encodes off the UI
-thread: vector layers become paths (constant-width strokes with caps, joins and
+to 131,072 pixels per side, streaming bands of rows. **SVG** is written in short
+steps that keep the interface responsive ([how layers map](../internals/svg.md#export)): vector layers become paths (constant-width strokes with caps, joins and
 miter limit, filled outlines for width profiles, and fills with their fill
 rule), paint layers and layers with masks or effects become embedded PNG images,
 layer opacity and CSS blend modes stay where SVG expresses them, hidden layers
