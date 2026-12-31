@@ -194,9 +194,9 @@ Simulates pressure, paper grain and wet paint as you draw.
 - One contact model for pencil, chalk and ink
 - Continuous pencil strokes, with no stamp spacing
 - Tilt shading with the point, edge and side of the tip
-- Stamp engine with up to 16 tip images and 100 stamps per step
-- 25 brush properties driven by pressure, tilt, speed and direction
-- Two full brushes in one stroke, wet or dry
+- Tile-binned GPU stamping
+- Shaders specialized by brush features
+- Brush textures that flow along the stroke
 - Color pickup across a 64×64 brush tip
 - Kubelka–Munk pigment mixing
 - Lattice Boltzmann watercolor
