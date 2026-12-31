@@ -36,7 +36,7 @@ pub struct SettingsBarCommandRow<'a> {
 #[derive(Clone, Copy, Default)]
 pub struct SettingsBarPopoverOptions<'a> {
     pub touch_targets: bool, pub edit: Option<SettingsBarEditAction<'a>>, pub secondary_action: Option<&'a str>,
-    pub bottom_extra: f32, pub keep_clear: Option<Rect>, pub overflow_at: Option<usize>,
+    pub bottom_extra: f32, pub keep_clear: Option<Rect>, pub overflow_at: Option<usize>, pub pinned_x: Option<f32>,
 }
 
 pub struct SettingsBarPopover {
@@ -113,7 +113,7 @@ impl SettingsBarPopover {
     pub fn paint<T, O>(ctx: &mut PaintCtx<'_, T, O>, theme: &CapyTheme, opener: Rect, viewport: Rect, title: &str, reset_label: &str, count: usize, options: SettingsBarPopoverOptions<'_>) -> Self {
         let usable = Self::usable_bounds(viewport, options);
         let size = Self::layout(theme, opener, viewport, count, options);
-        let surface = PanelPopover::paint(ctx, theme, opener, usable, size.width, size.height);
+        let surface = PanelPopover::paint_at_x(ctx, theme, opener, usable, size.width, size.height, options.pinned_x);
         Self { outline: surface.outline, ..Self::paint_in(ctx, theme, surface.content, SettingsBarHeader::popover(&theme.metrics), [Self::PAD_Y, 8.0, Self::PAD_Y], title, reset_label, count, options) }
     }
 

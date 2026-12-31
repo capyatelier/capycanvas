@@ -453,10 +453,14 @@ pub struct PanelPopover { pub outline: ctk_scene::PopupOutline, pub content: Rec
 
 impl PanelPopover {
     pub(super) fn paint<T, O>(ctx: &mut PaintCtx<'_, T, O>, theme: &CapyTheme, opener: Rect, viewport: Rect, width: f32, height: f32) -> Self {
+        Self::paint_at_x(ctx, theme, opener, viewport, width, height, None)
+    }
+
+    pub(super) fn paint_at_x<T, O>(ctx: &mut PaintCtx<'_, T, O>, theme: &CapyTheme, opener: Rect, viewport: Rect, width: f32, height: f32, pinned_x: Option<f32>) -> Self {
         let menu = theme.popup_menu_style(crate::CapyMenu::Button, None);
         let inset = theme.metrics.spacing.panel_inset + menu.surface.border.width;
-        let surface = ctk::PopoverSurface::place(opener, ctk_scene::Size::new(width + inset*2., height + inset*2.),
-            viewport, theme.metrics.spacing.panel_inset, &menu);
+        let surface = ctk::PopoverSurface::place_with_x(opener, ctk_scene::Size::new(width + inset*2., height + inset*2.),
+            viewport, theme.metrics.spacing.panel_inset, &menu, pinned_x);
         ctx.record_damage(surface.ink_bounds(&menu).intersect(viewport));
         surface.paint(ctx, &menu);
         Self { outline: surface.outline, content: surface.outline.rect.expand(-inset) }

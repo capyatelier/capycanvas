@@ -851,6 +851,12 @@ impl PanelRegistry {
             _ => None,
         })
     }
+    pub(crate) fn bar_editor_x(&self) -> Option<&tool_settings::BarEditorPin> {
+        self.instances.values().find_map(|i| match &i.body {
+            PanelBody::ToolSettings(settings) if i.slot == PanelSlot::SettingsBar => Some(settings.bar_editor_x()),
+            _ => None,
+        })
+    }
     pub(crate) fn toggle_bar_drawer(&mut self, slot: layer_ui::CanvasBarSlot, snap: &layer_ui::UiSnapshot) -> bool {
         self.instances.values_mut().find_map(|i| match &mut i.body {
             PanelBody::ToolSettings(settings) if i.slot == PanelSlot::SettingsBar => Some(settings.toggle_bar_drawer(slot, snap)),

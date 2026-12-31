@@ -113,11 +113,18 @@ impl PopoverSurface {
     }
 
     pub fn place(anchor: Rect, size: Size, viewport: Rect, margin: f32, style: &MenuStyle) -> Self {
+        Self::place_with_x(anchor, size, viewport, margin, style, None)
+    }
+
+    pub fn place_with_x(anchor: Rect, size: Size, viewport: Rect, margin: f32, style: &MenuStyle, x: Option<f32>) -> Self {
         let inset = margin.min((viewport.width.min(viewport.height) - 1.).max(0.) * 0.5);
         let available = viewport.expand(-inset);
         let size = Size::new(size.width.min(available.width), size.height.min(available.height));
-        let at = place_anchored(PlacementRequest::new(anchor, size, available)
+        let mut at = place_anchored(PlacementRequest::new(anchor, size, available)
             .with_align(style.anchor_align).with_gap(anchored_gap(anchor, style)));
+        if let Some(x) = x && matches!(at.side, PlacementSide::Top | PlacementSide::Bottom) {
+            at.rect.x = x.clamp(available.x, (available.max_x() - at.rect.width).max(available.x));
+        }
         Self::new(at.rect, menu_pointer(at, anchor, style), style)
     }
 
@@ -2076,6 +2083,37 @@ mod tests {
             let spans = |pt| { let mut covered = false; surface.outline.input_rects(curve, |r| covered |= r.contains(pt)); covered };
             assert!(spans(point) && !spans([body.x + 0.5, body.y + 0.5]));
         }
+    }
+
+    #[test]
+    fn anchored_popover_with_pinned_x_keeps_body_x_and_tracks_moved_anchor_with_pointer() {
+        let mut style = DefaultTheme::dark().menu_style(DefaultClass, SurfaceTone::Opaque, Interaction::NONE);
+        style.anchor_align = PlacementAlign::Center;
+        style.anchor_gap = 12.;
+        style.has_pointer = true;
+        let vp = Rect::new(0., 0., 500., 300.);
+        let size = Size::new(160., 80.);
+        let anchor0 = Rect::new(240., 260., 32., 24.);
+        let s0 = PopoverSurface::place_with_x(anchor0, size, vp, 8., &style, None);
+        let x0 = s0.outline.rect.x;
+        let tip0 = s0.outline.pointer.unwrap().tip[0];
+
+        let anchor1 = Rect::new(190., 260., 32., 24.);
+        let s1 = PopoverSurface::place_with_x(anchor1, size, vp, 8., &style, Some(x0));
+        assert_eq!(s1.outline.rect.x, x0);
+        assert_eq!(s1.outline.rect.y, s0.outline.rect.y);
+        let tip1 = s1.outline.pointer.unwrap().tip[0];
+        assert!(tip1 < tip0 && (tip1 - (anchor1.x + anchor1.width * 0.5).floor()).abs() <= 1.);
+
+        let anchor2 = Rect::new(12., 260., 32., 24.);
+        let s2 = PopoverSurface::place_with_x(anchor2, size, vp, 8., &style, Some(x0));
+        assert_eq!(s2.outline.rect.x, x0);
+        let tip2 = s2.outline.pointer.unwrap().tip[0];
+        assert!(tip2 >= s2.outline.rect.x + style.surface.radius);
+
+        let tight_vp = Rect::new(0., 0., 300., 300.);
+        let s3 = PopoverSurface::place_with_x(anchor1, size, tight_vp, 8., &style, Some(400.));
+        assert!(s3.outline.rect.max_x() <= tight_vp.max_x() - 8. + 0.01);
     }
 
     #[test]

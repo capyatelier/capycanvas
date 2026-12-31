@@ -162,6 +162,7 @@ pub(crate) fn paint_mounted_panel_with<'a>(
             settings_bar_area: slot.is_settings_bar().then(|| f.resolved.map(|r| layer_ui_kit::bounds_to_rect(layer_ui::settings_bar_area(r)))).flatten(),
             settings_bar_floating: slot.is_settings_bar() && f.resolved.is_some_and(|r| r.phone.is_none()),
             bar_editor_generation: bar_editor.map(|(generation, _)| generation),
+            bar_editor_x: bar_editor.and_then(|_| s.panels.bar_editor_x()),
             bar_editor_slot: bar_editor
                 .map(|(_, target)| target.slot())
                 .or_else(|| phone_sheet.and_then(|_| snapshot.active_phone_sheet.and_then(|k| k.bar_slot())))
@@ -277,6 +278,7 @@ pub struct PanelContentContext<'a> {
     pub(crate) settings_bar_area: Option<Rect>,
     pub(crate) settings_bar_floating: bool,
     pub(crate) bar_editor_generation: Option<u64>,
+    pub(crate) bar_editor_x: Option<&'a crate::panels::tool_settings::BarEditorPin>,
     pub(crate) bar_editor_slot: layer_ui::CanvasBarSlot,
     pub(crate) bar_editor_group: Option<(layer_ui::CanvasBarContext, layer_ui::CanvasBarEditorGroup)>,
     pub(crate) open_canvas_menu: Option<layer_ui::CanvasBarMenuId>,

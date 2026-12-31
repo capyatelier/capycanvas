@@ -287,10 +287,13 @@ fn resolve_phone_bar_menu<'a>(
     Some((title, sections))
 }
 
+pub(crate) type BarEditorPin = std::cell::Cell<Option<(f32, [f32; 4])>>;
+
 pub struct ToolSettingsPanel {
     slot: crate::hit::PanelSlot,
     bar_context: Option<layer_ui::CanvasBarContext>,
     bar_editor: ctk::Popover<BarPopoverTarget>,
+    bar_editor_x: BarEditorPin,
     bar_drag: Option<(u64, OrderedListDrag)>,
     phone_menu: Option<PhoneBarMenuPage>,
     fresh_divider: Option<(String, std::cell::Cell<Option<u64>>)>,
@@ -330,6 +333,7 @@ impl ToolSettingsPanel {
             slot,
             bar_context: None,
             bar_editor: ctk::Popover::default(),
+            bar_editor_x: std::cell::Cell::new(None),
             bar_drag: None,
             phone_menu: None,
             fresh_divider: None,
@@ -357,6 +361,15 @@ impl ToolSettingsPanel {
         let target = self.bar_editor.open_key()?;
         let generation = self.bar_editor.generation()?;
         bar_editor_target_live(target, snap).then_some((generation, target))
+    }
+
+    pub(super) fn bar_editor_x(&self) -> &BarEditorPin {
+        &self.bar_editor_x
+    }
+
+    fn close_bar_editor(&mut self) -> bool {
+        self.bar_editor_x.set(None);
+        self.bar_editor.close()
     }
 
     pub(crate) fn bar_editor_surface_entry(
@@ -406,7 +419,7 @@ impl ToolSettingsPanel {
         let Some(tool_key) = bar.key.as_deref() else { return false };
         let target = BarPopoverTarget::Drawer { slot, key: hash_key(tool_key), mode: bar.mode };
         let same = self.bar_editor.open_key() == Some(target);
-        let _ = self.bar_editor.close();
+        let _ = self.close_bar_editor();
         if !same { self.bar_editor.open(target); }
         true
     }
@@ -427,7 +440,7 @@ impl ToolSettingsPanel {
 
     pub(super) fn open_command_bar_editor(&mut self, context: layer_ui::CanvasBarContext, group: layer_ui::CanvasBarEditorGroup) -> bool {
         let target = BarPopoverTarget::CommandGroup { context, group };
-        let _ = self.bar_editor.close();
+        let _ = self.close_bar_editor();
         self.bar_editor.open(target);
         true
     }
@@ -674,10 +687,19 @@ impl ToolSettingsPanel {
             ctx.panel_clip = opener;
             popup
         } else {
+            let area = vp.to_array();
             options.keep_clear = bar.mode.is_keep_clear().then(|| ctx.settings_bar_area.unwrap_or(vp));
+            options.pinned_x = ctx.bar_editor_x.and_then(std::cell::Cell::get)
+                .filter(|&(_, saved)| saved == area)
+                .map(|(x, _)| x);
             let popup = SettingsBarPopover::paint(
                 &mut ctx.paint, ctx.theme, opener, vp, &title, &reset_label, rows.len(), options,
             );
+            if options.pinned_x.is_none()
+                && let Some(cell) = ctx.bar_editor_x
+            {
+                cell.set(Some((popup.outline.rect.x, area)));
+            }
             ctx.panel_clip = popup.outline.bounds();
             ctx.output.settings_bar_popover = Some(popup.outline.bounds());
             if ctx.bar_editor_generation.is_some() {
@@ -1125,6 +1147,7 @@ impl ToolSettingsPanel {
     pub(super) fn dismiss_popovers(&mut self, generation: Option<u64>) -> (bool, bool) {
         let dyn_closed = self.dynamics.dismiss(generation) && self.cancel_dynamics_edit();
         let bar_closed = self.bar_editor.dismiss(generation);
+        if bar_closed { self.bar_editor_x.set(None); }
         (dyn_closed || bar_closed, bar_closed)
     }
 
@@ -1260,7 +1283,7 @@ impl PanelModule for ToolSettingsPanel {
                     && let Some(target) = self.bar_editor.open_key()
                     && (crate::overlays::modal_open(snapshot) || !bar_editor_target_live(target, snapshot))
                 {
-                    let _ = self.bar_editor.close();
+                    let _ = self.close_bar_editor();
                 }
                 if self.phone_menu.as_ref().is_some_and(|page| {
                     snapshot.active_phone_sheet != Some(layer_ui::PhoneSheetKind::Bar { slot: CanvasBarSlot::Command })
@@ -1339,7 +1362,7 @@ impl PanelModule for ToolSettingsPanel {
             },
             ..
         } = &event {
-            let _ = self.bar_editor.close();
+            let _ = self.close_bar_editor();
         }
         if let PanelEvent::Activate { part: PanelPart::LocalButton { key }, ctx, .. } = &event {
             if *key == SETTINGS_BAR_MORE_KEY {
@@ -3158,6 +3181,86 @@ mod tests {
                 "{key}: the menu holds settings only, not where or whether the bar shows"
             );
         }
+    }
+
+    #[test]
+    fn tool_settings_bar_popover_keeps_x_across_eye_toggles_and_places_anew_on_resize_or_reopen() {
+        let vp = [1280.0, 800.0];
+        let (mut s, mut host, mut snap, mut rev) = sketch_host(vp);
+        sync_sketch(&mut s, &mut host, &mut snap, &mut rev, vp, [UiAction::Invoke { command: CommandId::Fill }]);
+
+        let popover_outline = |scene: &ctk_scene::SceneTransaction| {
+            scene.display_list.commands.iter().rev().find_map(|cmd| match cmd {
+                ctk_scene::DrawCmd::Popover { outline, glass: Some(ctk_scene::GlassMode::ElevatedBlur), .. } => Some(*outline),
+                _ => None,
+            })
+        };
+        let click_at = |host: &mut WorkspaceHost, pt: [f32; 2], viewport: [f32; 2], t: u64| {
+            let mut acts: Vec<UiAction> = host
+                .dispatch_pointer(PointerEvent::mouse(MouseButton::Primary, PointerPhase::Down, pt, viewport, t))
+                .into_ui_actions()
+                .collect();
+            acts.extend(
+                host.dispatch_pointer(PointerEvent::mouse(MouseButton::Primary, PointerPhase::Up, pt, viewport, t + 1))
+                    .into_ui_actions(),
+            );
+            acts
+        };
+
+        let (_, more0) = a11y_bounds(&mut host, "settings-bar-more").expect("more button");
+        let _ = click_center(&mut host, more0, rev + 1);
+        let _ = host.build_scene(vp, 1.0, Some(true), rev + 2);
+        rev += 500_000_000;
+        let scene0 = host.build_scene(vp, 1.0, Some(true), rev);
+        let out0 = popover_outline(&scene0.scene).expect("popover outline");
+        let (_, eye0) = a11y_bounds(&mut host, "settings-bar-eye-opacity").expect("opacity eye");
+        let pt = [eye0.x + eye0.width * 0.5, eye0.y + eye0.height * 0.5];
+
+        let acts1 = click_at(&mut host, pt, vp, rev + 10);
+        assert_eq!(acts1.len(), 1, "first click emits only the eye toggle: {acts1:?}");
+        assert!(matches!(&acts1[0], UiAction::Customize { action: CustomizationAction::SetBarSettings { key, entries } }
+            if key == "fill" && entries.iter().any(|e| e.id == "opacity" && e.visible)));
+        sync_sketch(&mut s, &mut host, &mut snap, &mut rev, vp, acts1);
+        let scene1 = host.build_scene(vp, 1.0, Some(true), rev + 1);
+        let out1 = popover_outline(&scene1.scene).expect("popover outline after toggle");
+        let (_, more1) = a11y_bounds(&mut host, "settings-bar-more").expect("moved more button");
+        let (_, eye1) = a11y_bounds(&mut host, "settings-bar-eye-opacity").expect("opacity eye after toggle");
+        assert!((more1.x - more0.x).abs() > 20.0, "bar resized and moved ⋮: {} -> {}", more0.x, more1.x);
+        assert!((out1.rect.x - out0.rect.x).abs() < 0.01, "popover kept x: {} -> {}", out0.rect.x, out1.rect.x);
+        assert!((eye1.x - eye0.x).abs() < 0.01, "eye kept x: {} -> {}", eye0.x, eye1.x);
+        let tip0 = out0.pointer.expect("pointer before").tip[0];
+        let tip1 = out1.pointer.expect("pointer after").tip[0];
+        assert!(tip1 > tip0, "pointer followed ⋮ right: {tip0} -> {tip1}");
+
+        let acts2 = click_at(&mut host, pt, vp, rev + 20);
+        assert_eq!(acts2.len(), 1, "second click at same point hits only the eye: {acts2:?}");
+        assert!(matches!(&acts2[0], UiAction::Customize { action: CustomizationAction::SetBarSettings { key, entries } }
+            if key == "fill" && entries.iter().any(|e| e.id == "opacity" && !e.visible)));
+        sync_sketch(&mut s, &mut host, &mut snap, &mut rev, vp, acts2);
+        let (_, eye2) = a11y_bounds(&mut host, "settings-bar-eye-opacity").expect("opacity eye after second toggle");
+        assert!((eye2.x - eye0.x).abs() < 0.01, "eye kept x after second toggle");
+
+        let acts3 = click_at(&mut host, pt, vp, rev + 30);
+        sync_sketch(&mut s, &mut host, &mut snap, &mut rev, vp, acts3);
+        let wider_vp = [1500.0, 800.0];
+        s.set_viewport(wider_vp, [1500, 800]).unwrap();
+        sync_sketch(&mut s, &mut host, &mut snap, &mut rev, wider_vp, []);
+        let scene_resized = host.build_scene(wider_vp, 1.0, Some(true), rev + 1);
+        let out_resized = popover_outline(&scene_resized.scene).expect("popover after resize");
+        assert!((out_resized.rect.x - out0.rect.x).abs() > 20.0, "window resize places popover anew: {} -> {}", out0.rect.x, out_resized.rect.x);
+
+        let _ = host.key_event(&key_press(KEYSYM_ESCAPE, ""), rev + 40);
+        rev += 500_000_000;
+        let _ = host.build_scene(wider_vp, 1.0, Some(true), rev);
+        s.set_viewport(vp, [1280, 800]).unwrap();
+        sync_sketch(&mut s, &mut host, &mut snap, &mut rev, vp, []);
+        let (_, more_reopen) = a11y_bounds(&mut host, "settings-bar-more").expect("more before reopen");
+        let _ = click_center(&mut host, more_reopen, rev + 1);
+        let _ = host.build_scene(vp, 1.0, Some(true), rev + 2);
+        rev += 500_000_000;
+        let scene_reopen = host.build_scene(vp, 1.0, Some(true), rev);
+        let out_reopen = popover_outline(&scene_reopen.scene).expect("reopened popover");
+        assert!((out_reopen.rect.x - out0.rect.x).abs() > 20.0, "reopen places anew at wider bar: {} -> {}", out0.rect.x, out_reopen.rect.x);
     }
 
     #[test]
@@ -10493,5 +10596,106 @@ mod tests {
         phost.build_scene(phone_vp, 1.0, Some(true), pt + 12);
         let leaf_out = click_a11y(&mut phost, "settings-bar-phone-leaf-0", pt + 13);
         assert!(leaf_out.ui_actions().any(|a| matches!(a, UiAction::Phone { action: layer_ui::PhoneAction::DismissSheet { .. } })));
+    }
+
+    #[test]
+    fn selection_bar_popover_keeps_x_across_eye_toggles_and_submenus_follow_held_rect() {
+        let vp = [1400.0, 900.0];
+        let (mut s, mut host, mut snap, mut rev) = sketch_host(vp);
+        s.set_viewport(vp, [1400, 900]).unwrap();
+        let sync_sel = |s: &mut UiSession<TestRenderer>, host: &mut WorkspaceHost, snap: &mut Arc<layer_ui::UiSnapshot>, rev: &mut u64, acts: Vec<UiAction>| {
+            sync_sketch(s, host, snap, rev, vp, acts);
+            if let Some(shown) = s.canvas_bar_presentation().copied() {
+                sync_sketch(s, host, snap, rev, vp, [UiAction::RevealCanvasBar { context: shown.context, hold: shown.hold }]);
+            }
+            let built = host.build_scene(vp, 1.0, Some(true), *rev + 10);
+            *rev += 20;
+            built
+        };
+        let popover_outline = |scene: &ctk_scene::SceneTransaction| {
+            scene.display_list.commands.iter().rev().find_map(|cmd| match cmd {
+                ctk_scene::DrawCmd::Popover { outline, glass: Some(ctk_scene::GlassMode::ElevatedBlur), .. } => Some(*outline),
+                _ => None,
+            })
+        };
+        let click_at = |host: &mut WorkspaceHost, pt: [f32; 2], t: u64| {
+            let mut acts: Vec<UiAction> = host
+                .dispatch_pointer(PointerEvent::mouse(MouseButton::Primary, PointerPhase::Down, pt, vp, t))
+                .into_ui_actions()
+                .collect();
+            acts.extend(
+                host.dispatch_pointer(PointerEvent::mouse(MouseButton::Primary, PointerPhase::Up, pt, vp, t + 1))
+                    .into_ui_actions(),
+            );
+            acts
+        };
+
+        sync_sel(&mut s, &mut host, &mut snap, &mut rev, vec![
+            UiAction::Invoke { command: CommandId::RectangleSelect },
+            UiAction::Invoke { command: CommandId::ZoomOut },
+            UiAction::Invoke { command: CommandId::ZoomOut },
+            UiAction::Invoke { command: CommandId::SelectAll },
+        ]);
+        let (more_node, more0) = a11y_bounds(&mut host, "canvas-bar-more").expect("selection bar more");
+        let _ = host.apply_accessibility_action(accesskit::ActionRequest {
+            action: accesskit::Action::Click, target_tree: accesskit::TreeId::ROOT, target_node: more_node, data: None,
+        }, rev + 1);
+        let _ = host.build_scene(vp, 1.0, Some(true), rev + 2);
+        rev += 500_000_000;
+        let scene0 = host.build_scene(vp, 1.0, Some(true), rev);
+        let out0 = popover_outline(&scene0.scene).expect("selection popover outline");
+        assert!(out0.rect.intersect(more0).is_empty(), "selection popover must not cover ⋮ before toggles: {:?} vs {:?}", out0.rect, more0);
+        let (_, eye0) = a11y_bounds(&mut host, "settings-bar-eye-clear").expect("Clear eye");
+        let pt = [eye0.x + eye0.width * 0.5, eye0.y + eye0.height * 0.5];
+
+        let acts1 = click_at(&mut host, pt, rev + 10);
+        assert_eq!(acts1.len(), 1, "first click emits only the eye toggle: {acts1:?}");
+        assert!(matches!(&acts1[0], UiAction::Customize { action: CustomizationAction::SetBarSettings { key, entries } }
+            if key == layer_ui::SELECTION_BAR_KEY && entries.iter().any(|e| e.id == "clear" && !e.visible)));
+        let scene1 = sync_sel(&mut s, &mut host, &mut snap, &mut rev, acts1);
+        let out1 = popover_outline(&scene1.scene).expect("selection popover outline after toggle");
+        let (_, more1) = a11y_bounds(&mut host, "canvas-bar-more").expect("moved selection bar more");
+        let (_, eye1) = a11y_bounds(&mut host, "settings-bar-eye-clear").expect("Clear eye after toggle");
+        assert!(out1.rect.intersect(more1).is_empty(), "selection popover must not cover ⋮ after toggle: {:?} vs {:?}", out1.rect, more1);
+        assert!((more1.x - more0.x).abs() > 10.0, "selection bar resized and moved ⋮: {} -> {}", more0.x, more1.x);
+        assert!((out1.rect.x - out0.rect.x).abs() < 0.01, "selection popover kept x: {} -> {}", out0.rect.x, out1.rect.x);
+        assert!((eye1.x - eye0.x).abs() < 0.01, "Clear eye kept x: {} -> {}", eye0.x, eye1.x);
+        let tip0 = out0.pointer.expect("pointer before").tip[0];
+        let tip1 = out1.pointer.expect("pointer after").tip[0];
+        assert!(tip1 < tip0, "pointer followed ⋮ left: {tip0} -> {tip1}");
+
+        let acts2 = click_at(&mut host, pt, rev + 10);
+        assert_eq!(acts2.len(), 1, "second click at same point hits only the eye: {acts2:?}");
+        assert!(matches!(&acts2[0], UiAction::Customize { action: CustomizationAction::SetBarSettings { key, entries } }
+            if key == layer_ui::SELECTION_BAR_KEY && entries.iter().any(|e| e.id == "clear" && e.visible)));
+        let scene2 = sync_sel(&mut s, &mut host, &mut snap, &mut rev, acts2);
+        let out2 = popover_outline(&scene2.scene).expect("selection popover outline after second toggle");
+        let (_, more2) = a11y_bounds(&mut host, "canvas-bar-more").expect("selection bar more after second toggle");
+        let (_, eye2) = a11y_bounds(&mut host, "settings-bar-eye-clear").expect("Clear eye after second toggle");
+        assert!(out2.rect.intersect(more2).is_empty(), "selection popover must not cover ⋮ after second toggle");
+        assert!((eye2.x - eye0.x).abs() < 0.01, "Clear eye kept x after second toggle");
+
+        let (add_node, _) = a11y_bounds(&mut host, "settings-bar-add-divider").expect("Add Divider button");
+        let add_acts: Vec<_> = host.apply_accessibility_action(accesskit::ActionRequest {
+            action: accesskit::Action::Click, target_tree: accesskit::TreeId::ROOT, target_node: add_node, data: None,
+        }, rev + 10).into_ui_actions().collect();
+        let _ = sync_sel(&mut s, &mut host, &mut snap, &mut rev, add_acts);
+        let (_, div_r) = a11y_bounds(&mut host, "settings-bar-remove-divider/1").expect("new divider row");
+        let list_vp = host.latest_layout().scroll_bindings.iter()
+            .find_map(|(_, b)| (b.max_scroll_y > 40.0 && out0.rect.contains([b.viewport_rect.x + 4.0, b.viewport_rect.y + 4.0])).then_some(b.viewport_rect))
+            .expect("shorter selection list scroll viewport");
+        assert!(div_r.y >= list_vp.y - 1.0 && div_r.max_y() <= list_vp.max_y() + 1.0,
+            "new divider row {div_r:?} must be inside visible list {list_vp:?}");
+
+        let _ = host.scroll_event([list_vp.x + 10.0, list_vp.y + 10.0], [0.0, -2000.0], rev + 10);
+        let _ = host.build_scene(vp, 1.0, Some(true), rev + 12);
+        let (mask_node, _) = a11y_bounds(&mut host, "settings-bar-popover-mask").expect("Mask row");
+        let opened = host.apply_accessibility_action(accesskit::ActionRequest {
+            action: accesskit::Action::Click, target_tree: accesskit::TreeId::ROOT, target_node: mask_node, data: None,
+        }, rev + 20);
+        assert!(opened.popup_changed);
+        let popup = host.active_menu_popup().expect("Mask side submenu");
+        assert!((popup.anchor_rect.x - out0.bounds().x).abs() < 0.01 && (popup.anchor_rect.max_x() - out0.bounds().max_x()).abs() < 0.01,
+            "side submenu follows held popover rect: {:?} vs {:?}", popup.anchor_rect, out0.bounds());
     }
 }
