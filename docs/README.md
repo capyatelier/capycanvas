@@ -36,10 +36,11 @@ One page owns the design of each engine.
 | --- | --- |
 | [Layer composition](internals/rendering.md#incremental-composition) | Damage, cached branches and blend boundaries. |
 | [Filters](reference/runtime-filters.md) | Filter definitions, their color spaces and the renderer passes they use. |
-| [Resampling](internals/rendering.md#resampling) | Which kernel each transform uses and how large ones are split. |
+| [Transforms and resampling](internals/transforms.md) | Kernels, splitting large layers, perspective, mesh warp and image objects. |
 | [Vector engine](internals/vectors.md) | Curve fitting, tiled coverage, crossings and faces, erasing and held shapes. |
 | [Text](internals/text.md) | The text model, how fonts, lines and balloon shapes are worked out, and rules for extending it. |
-| [Color](internals/portable-color.md) | ICC transforms, photo codecs and their memory limits. |
+| [Color](internals/color.md) | Encoded tiles, ICC grids, print proofs, HDR on any screen and the picker's gamut edge. |
+| [Photo codecs](internals/portable-color.md) | Formats, memory limits and ICC compatibility rules. |
 | [Shader startup](internals/shared-shader-readiness.md) | Which pipelines must be ready before a tool accepts input. |
 
 ### Brushes and editing

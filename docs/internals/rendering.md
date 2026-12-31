@@ -653,10 +653,9 @@ layer from before the drag as a scene preview and hands the edited one to
 
 ## Native SDR working color
 
-The headless native-document factory is currently a qualification route. The
-exposed factory remains sRGB8 until the complete color/photo workflows and memory/
-latency gates pass. Native integer8/integer16 documents use their selected RGB
-primaries, Float32 color working attachments and Float32 scalar coverage. Native
+[Color engine](color.md) explains what is stored encoded, what is linear and how a
+commit rounds to the document's depth. Native integer8/integer16 documents use their
+selected RGB primaries, Float32 color working attachments and Float32 scalar coverage. Native
 commit publication quantizes affected pages into the declared backing depth;
 view transformations do not change those pages.
 
@@ -1033,11 +1032,9 @@ waits for its pages, the canvas keeps the last drawn pose, and the frame that
 draws the preview recomposes every page it changes. There is
 no separate placement-drag composite or post-release settling queue.
 
-A transform job binds at most `TRANSFORM_SOURCE_PAGES` source pages.
-`ImageTransform::fits_source_pages` bounds the pages any destination pixel reads
-from its read domain, including Float32 evaluation error. Drags, transform
-operations and whole-layer Apply plans refuse a pose beyond it, so Distort keeps
-the last pose short of collapsing a corner onto its neighbours' line. Native
+A transform job binds at most `TRANSFORM_SOURCE_PAGES` [source
+pages](transforms.md#resampling-a-layer-in-pieces), and drags, transform operations
+and whole-layer Apply plans refuse a pose that needs more. Native
 previews read moved pixels only within the selection's bounds and plan every job
 for a layer and its linked mask before changing a page. A plan that still
 exceeds the binding keeps the last drawn pose without a frame error.
@@ -1078,20 +1075,9 @@ warp, including a drag released before the compile finished.
 
 ### Resampling
 
-The [transform pass](../../crates/layer-render-wgpu/src/pixel_transform.rs)
-samples premultiplied linear pixels and their selection together. `Nearest`
-takes the pixel under the sample. `Linear` is bilinear. `Bicubic` is
-Catmull-Rom over 4 × 4 taps and `Lanczos` is Lanczos-3 over 6 × 6 taps with
-normalized weights; both clamp their overshoot to the range of the four nearest
-taps, keep colour at most alpha times the brightest straight colour among them,
-and clamp scalar planes to [0, 1], so neither rings past the edges it sharpens.
-Where the map minifies, a destination pixel instead averages a grid of bilinear
-taps spread over its footprint, as many per axis as source pixels it spans. Each
-record carries a cap on that count: drag previews use at most four, and commits,
-still previews that Apply may keep, and exact capture use up to sixteen, derived
-from the map's Jacobian. A reduction to an eighth therefore averages every
-source pixel, as an area reduction would, instead of aliasing. A moving
-Bicubic or Lanczos preview draws bilinearly until it stops.
+[Transforms and resampling](transforms.md) explains the kernels, the sample counts
+where a map shrinks, and how large layers are split. This section covers program
+variants, display levels and publication.
 
 Transform programs compose shared source-access, mapping, filter and output
 helpers. Each device caches only requested affine, projective or mesh variants

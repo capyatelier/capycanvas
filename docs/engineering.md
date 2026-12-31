@@ -128,7 +128,7 @@ it runs. The renderer then walks the dependency graph backward and grows the
 requested region by each filter's reach. Reaches add along a chain, and parallel
 branches take the largest.
 
-Layer pixels are stored in linear light, but artists expect 50% black over white
+Painting and filters work in linear light, but artists expect 50% black over white
 to look middle gray. Documents set to Perceptual blend encoded values. The
 conversion happens at the edges of a fused chain, and each shader is compiled once
 per blend space rather than branching on every pixel.
@@ -150,7 +150,8 @@ swapchain, because a tear across the whole picture is easy to see.
 
 More: [incremental composition](internals/rendering.md#incremental-composition),
 [shader fusion](internals/rendering.md#shader-fusion-and-intermediate-images),
-[blend space](internals/rendering.md#blend-space),
+[blend space](internals/rendering.md#blend-space), [color](internals/color.md),
+[transforms](internals/transforms.md),
 [stroke feedback](reference/instant-stroke-feedback.md) and
 [Android presentation](platforms/README.md#android-presentation).
 
