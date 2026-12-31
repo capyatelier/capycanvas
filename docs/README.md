@@ -56,6 +56,7 @@ One page owns the design of each engine.
 | [Blenders](reference/gpu-brush-engine.md) | Read and write rules for brushes that depend on the canvas. |
 | [Watercolor](internals/watercolor.md) | Two coupled solvers, pinned edges, pigment flux and exact brush totals. |
 | [Pigment and wetness](reference/painterly-paint-state.md) | Paint load, brush settings and what a layer saves. |
+| [Rulers and symmetry](internals/rulers.md) | Choosing a line, curved guides, copies that meet, and perspective grids. |
 | [Healing and cloning](internals/healing.md) | The membrane, its fixed-pass solver, source search and stroke-start copies. |
 | [Liquify](internals/liquify.md) | One composed coordinate map over the original pixels. |
 | [Fills and selections](internals/selections.md) | Region labeling, gap closing, Refine Edge, edge snapping and stored coverage. |

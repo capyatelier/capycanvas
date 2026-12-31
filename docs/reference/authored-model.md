@@ -108,7 +108,7 @@ shared session or workspace owners.
 | `Output.sdr` | Exposure, contrast, headroom, highlight-color fraction and balance; defaults `0`, `1`, `2.3004484`, `0.3`, `0`. | All five values survive save/reopen; screen capability never changes authored intent. |
 | `Artwork.metadata` | Exact opaque Exif, XMP and IPTC blocks, initially absent. | Preserve metadata unrelated to output; placing another image does not replace drawing metadata. |
 | `Artwork.extensions` | Retained ancillary records and immutable resource ranges. | Apply copy-safety and reference-closure rules without losing original encoded bytes. |
-| `Guides.rulers` | Stable portable ruler IDs and Straight, Parallel or Radial geometry in composition pixels, initially empty. | Round-trip and undo preserve geometry and identity; stroke constraints remain transient snapshots. |
+| `Guides.rulers` | Stable portable ruler IDs and Straight, Parallel, Radial, Symmetry, Perspective or Ellipse geometry in composition pixels, initially empty. | Round-trip and undo preserve geometry and identity; stroke constraints remain transient snapshots. |
 
 ### Occurrences and paint sources
 
