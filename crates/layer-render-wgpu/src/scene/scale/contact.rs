@@ -904,8 +904,9 @@ impl Cache {
         })();
         let contact=self.gesture.as_mut().expect("live contact");
         contact.inputs=inputs;contact.cells=cells;contact.stale=stale;contact.stamp_stale_slots=stamp_stale_slots;contact.baselines=baselines;contact.cell_reads=cell_reads;
-        let (composed,blocked,fresh)=match result {Ok(done)=>done,Err(error)=>{scene.discard_jobs_from(start.min(scene.jobs.len()));return Err(error);}};
         let submission=encoder.submission();
+        contact.submissions.push(submission.clone());
+        let (composed,blocked,fresh)=match result {Ok(done)=>done,Err(error)=>{scene.discard_jobs_from(start.min(scene.jobs.len()));return Err(error);}};
         for (cell,stroked,reads) in fresh {
             if !matches!(stroked,Stroked::Level(_)) {contact.stale.remove(&cell);contact.stamp_stale_slots.remove(&cell);}
             contact.baselines.insert(cell,Baseline {submission:submission.clone(),stroked,reads});
@@ -925,7 +926,6 @@ impl Cache {
                 contact.refill.remove(&tile);store.forget(&key,region);contact.written.insert(tile,(key,region,submission.clone()));
             }
         }
-        contact.submissions.push(submission);
         Ok((composed,blocked))
     }
     pub(super) fn end_contact(&mut self,encoder:&mut submission::CommandEncoder) {

@@ -3706,6 +3706,28 @@ fn a_cold_page_shows_its_own_paint_after_a_prediction_leaves_it() {
 }
 
 #[test]
+fn a_contact_ends_after_a_frame_it_could_not_compose_is_discarded() {
+    let extent=[1024,512];
+    let pages=page_coordinates(PixelRect::full(extent)).collect::<Vec<_>>();
+    let doc=cold_paint(extent,crate::test_support::tiled_raster(document_at(extent).composition().color,&pages));
+    let (target,frame)=(primary_target(&doc),cold_frame(&doc,extent,8));
+    let style=crate::layer_tests::preset_style(DefaultBrushPreset::Paintbrush);
+    let mut r=renderer(&doc);
+    crate::test_support::submit_settled(&mut r,frame);
+    crate::test_support::evict_decoded_sources(&mut r);
+    let held=[132.,132.,132.,132.,640.,132.].into_iter().enumerate().map(|(step,tip)| {
+        let dabs=[material_dab(120.+2.*step as f32,128.,&style),material_dab(tip,128.,&style)];
+        r.test.discard_frame=step==4;
+        predicted_frame(&mut r,frame,target,&style,1,&dabs,step==0,0.01*(step+1) as f32);
+        crate::test_support::complete(&r);
+        assert!(!r.test.discard_frame,"the encoder of the frame that reaches a cold page is dropped");
+        r.scale_display.as_ref().unwrap().contact_id()
+    }).collect::<Vec<_>>();
+    assert!(held[3].is_some() && held[4]==held[3],"the contact outlives the frame it cannot compose: {held:?}");
+    assert_ne!(held[5],held[3],"the pages that frame decoded are gone, so the next frame holds them anew: {held:?}");
+}
+
+#[test]
 fn a_page_read_in_working_color_keeps_it_beside_a_stamped_page_of_the_same_content() {
     let extent=[512,256];
     let color=document_at(extent).composition().color;
