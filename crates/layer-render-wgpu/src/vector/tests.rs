@@ -685,6 +685,13 @@ fn joined_text_closed_stroke_has_no_interior_seam_and_respects_unequal_w() {
 }
 
 #[test]
+fn groups_and_cuts_keep_their_pixels_out_of_memory_shared_by_a_tile() {
+    let module = naga::front::wgsl::parse_str(include_str!("coverage.wgsl")).unwrap();
+    let shared: Vec<_> = module.global_variables.iter().filter(|(_, v)| v.space == naga::AddressSpace::WorkGroup).filter_map(|(_, v)| v.name.as_deref()).collect();
+    assert!(shared.is_empty(), "an A10X iPad cannot build this shader with {shared:?} shared by a tile, and Mali tablets draw gradients and cuts three times slower");
+}
+
+#[test]
 fn rich_isolation_aa_cuts_deep_spill_and_split_dispatches_match_exact() {
     use layer_core::authored::text::*;
 

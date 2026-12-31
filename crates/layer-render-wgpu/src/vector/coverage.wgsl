@@ -15,7 +15,7 @@ const UNIT: f32 = 1.0 / 2048.0;
 const GRID_STEP: f32 = 2.0 * UNIT;
 const LANES: vec4<f32> = vec4<f32>(0.0, 1.0, 2.0, 3.0);
 
-var<workgroup> saved: array<vec4<f32>, 768>;
+var<private> saved: array<array<vec4<f32>, 4>, 3>;
 
 fn area(command: Command, count: u32, even_odd: bool, xy: vec2<f32>) -> vec4<f32> {
     var acc = vec4<f32>(f32(command.backdrop));
@@ -592,11 +592,7 @@ fn rich(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_invocation_id) l
         let saved_levels = min(depth, 3u);
         for (var l = 0u; l < saved_levels; l++) {
             let sbase = base + (l + 1u) * 256u + px;
-            let wbase = l * 256u + px;
-            saved[wbase] = spill[sbase];
-            saved[wbase + 1u] = spill[sbase + 1u];
-            saved[wbase + 2u] = spill[sbase + 2u];
-            saved[wbase + 3u] = spill[sbase + 3u];
+            saved[l] = array<vec4<f32>, 4>(spill[sbase], spill[sbase + 1u], spill[sbase + 2u], spill[sbase + 3u]);
         }
     }
     for (var i = tile.start; i < tile.end; i++) {
@@ -605,11 +601,7 @@ fn rich(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_invocation_id) l
         let count = command.header >> 8u;
         if kind == 4u {
             if depth < 3u {
-                let wbase = depth * 256u + px;
-                saved[wbase] = c0;
-                saved[wbase + 1u] = c1;
-                saved[wbase + 2u] = c2;
-                saved[wbase + 3u] = c3;
+                saved[depth] = array<vec4<f32>, 4>(c0, c1, c2, c3);
             } else {
                 let sbase = command.start + px;
                 spill[sbase] = c0;
@@ -647,11 +639,10 @@ fn rich(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_invocation_id) l
             var p2 = vec4<f32>(0.0);
             var p3 = vec4<f32>(0.0);
             if depth < 3u {
-                let wbase = depth * 256u + px;
-                p0 = saved[wbase];
-                p1 = saved[wbase + 1u];
-                p2 = saved[wbase + 2u];
-                p3 = saved[wbase + 3u];
+                p0 = saved[depth][0];
+                p1 = saved[depth][1];
+                p2 = saved[depth][2];
+                p3 = saved[depth][3];
             } else {
                 let sbase = spill_base + px;
                 p0 = spill[sbase];
@@ -747,11 +738,10 @@ fn rich(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_invocation_id) l
         let saved_levels = min(depth, 3u);
         for (var l = 0u; l < saved_levels; l++) {
             let sbase = base + (l + 1u) * 256u + px;
-            let wbase = l * 256u + px;
-            spill[sbase] = saved[wbase];
-            spill[sbase + 1u] = saved[wbase + 1u];
-            spill[sbase + 2u] = saved[wbase + 2u];
-            spill[sbase + 3u] = saved[wbase + 3u];
+            spill[sbase] = saved[l][0];
+            spill[sbase + 1u] = saved[l][1];
+            spill[sbase + 2u] = saved[l][2];
+            spill[sbase + 3u] = saved[l][3];
         }
         return;
     }
