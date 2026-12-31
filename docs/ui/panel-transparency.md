@@ -2,6 +2,9 @@
 
 [Workspace and UI](README.md) · [Theme colors](theme-colors.md)
 
+[Glass and corners](glass.md) explains the blur, the contrast curve and the render
+pass. This page says which surfaces are glass and what each setting gives them.
+
 **Appearance → Panel transparency** offers Off, Low, Medium (the default) and
 High. It is a shared setting (`Settings::transparency`) presented on every client. The
 other levels show a blurred copy of the artwork behind panels, tab strips,
@@ -52,18 +55,9 @@ artwork beneath them:
 - Drawer and column connectors add their rectangle and concave feet from the
   shared `DrawerConnection::glass` geometry.
 
-The presenter renders the artwork again at quarter resolution, with a camera of
-four times the pixel footprint, into a dual-Kawase pyramid down to 1/8 at every
-level. The last upsample writes the finished quarter-resolution blur straight
-into a cache, over the glass interiors only. Stopping at quarter resolution
-rather than half removes the most expensive pass and a copy; a Kawase offset
-of 3.4 keeps the blur's earlier width. It draws the glass in its own pass, above the
-cursor and color picker and below Navigator overviews, which are neither blurred
-nor used as blur input. Each region's fully covered interior (the cross of a
-5×5 grid through its corners) takes one texture tap, and the viewport skips
-those pixels. Corner blocks and the antialiased outline are drawn with the
-region's superellipse or concave coverage. Title-bar glass is drawn whole by
-that pass, which sets its body as described under Colors.
+The presenter draws the glass above the cursor and color picker and below Navigator
+overviews, which are neither blurred nor used as blur input. Title-bar glass is drawn
+whole by that pass, which sets its body as described under Colors.
 The HDR color bubble uses one shared mask combining its
 circle and lower intensity arc at equal edge clearance. Its blur strength
 applies once across the whole plate, including while the bubble fades during painting.
@@ -98,21 +92,13 @@ looks unchanged over an empty canvas, and only artwork behind it shows through.
   - Each pixel keeps the backdrop's hue. Its OKLab lightness moves just far
     enough from the text's to keep the level's gap: light .21, .32 and .44
     for High, Medium and Low, dark .26, .32 and .40.
-  - Each pixel keeps the backdrop's chroma for its lightness, fading it by
-    half as much again as the glass darkens it, raising it at most one and
-    a half times as the glass lightens it, and fading to grey once the
-    lightness moves 0.6. Colors ease off from four fifths of the way to the
-    edge of sRGB and stop at .95 of it, so the strongest never flatten
-    against it.
   - Hover steps a title-bar control's whole body toward the text by a fixed
     amount that gives the hover color over the base. The switcher well rests
     at the panel color over the base in dark themes and lighter than the base by
     the tab bar's amount in light themes; over paper it drops that step and the
-    panel's chroma cut. One direction holds for the whole control: it
-    takes the other when its own would pass the .32 floor or the color range at
-    any of up to 16 × 8 probes of the blurred artwork under it. Each pixel then
-    clamps its own step to that floor and range, so a dip between probes keeps
-    the floor without reversing the step.
+    panel's chroma cut. One direction holds for the whole control, chosen from
+    up to 16 × 8 probes of the blurred artwork under it. It blends into the
+    other over one step as its own would pass the .32 floor or the color range.
   - Panel bodies, selected tabs and their feet, tab strips and hovered panel
     tabs step by the fixed amount that lands on their color over the base,
     always in that direction, so they take no probes and repaint only the
@@ -127,9 +113,6 @@ looks unchanged over an empty canvas, and only artwork behind it shows through.
   - Hovered and selected panel tabs each stay at least as far from their tab
     strip as over the base at every lightness behind them, through a floor
     and a cap on each.
-  - The final blur pass also writes the bodies of the three unprobed rules
-    covering the most glass, and glass samples them like the blur. Other
-    rules compute theirs per pixel.
   - The strip stops inside a selected tab that is flush with its end, and the
     tab and its feet reach one unit into the body and each other, so their
     soft edges never meet. A selected tab scrolled narrower than the strip's
@@ -180,19 +163,13 @@ look slightly darker at High than the opaque theme.
 
 ## Cost
 
-The blur is cached. Its input is the composite repaint plus selection paint;
-cursor, picker and overviews do not affect it. When that damage lies within the
-blur reach of cached glass, only the glass within reach of the damage is
-recomputed, from its own reach of artwork. New regions and regions that move
-beyond a 96-pixel slack recompute whole regions. While only the camera moves,
-the glass samples its cached blur through the camera change, so it moves and
-zooms with the canvas, and recomputes it every fourth frame or as soon as a
-panel would sample beyond it; blur recomputed mid-gesture keeps a 48-pixel slack
-for that. The first still frame recomputes the exact blur. A new document,
+The blur is [cached and reused](glass.md#reusing-the-blur). Its input is the
+composite repaint plus selection paint; cursor, picker and overviews do not affect it.
+A new document,
 proofing, HDR or a camera change that rebinds the display cache recomputes at
 once. While a brush stroke or canvas handle drag is in progress
 (`UiSession::hold_canvas_backdrop`), artwork damage leaves the cached blur in
-place; the first frame after release refreshes the glass it reached. A stroke that
+place. A stroke that
 begins just after a gesture keeps the moved blur until it ends. Idle views
 present nothing.
 

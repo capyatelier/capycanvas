@@ -7,10 +7,8 @@ The drawing interface rounds corners with superellipses (|x|^n + |y|^n = 1
 within each corner box) instead of circular arcs. Capy Canvas sets one app-wide
 corner curve, `CAPY_CORNER_CURVE` (`n = 3`, defined in `layer-render` and
 re-exported by `layer-ui`), while `ctk`'s default curve stays `n = 4`.
-`CornerCurve` in `display-geometry` (re-exported by `ctk-scene`) owns both the
-exact CPU curve math and the degree-5 polynomial WGSL helper snippet injected
-into `ctk-render`'s UI shaders and `layer-render-wgpu`'s backdrop blur shader,
-so drawing, glass, hit testing, popups, concave panel joins (baked at build time
+`CornerCurve` in `display-geometry` (re-exported by `ctk-scene`) owns the exact
+curve math and [its polynomial for shaders](glass.md#superellipse-corners), so drawing, glass, hit testing, popups, concave panel joins (baked at build time
 by `layer-render/build.rs`), and the phone brush rail all follow the same
 exponent from `CtkApp::corner_curve()`. A superellipse corner stays flat for
 longer and turns more tightly than a circle of the same radius, keeping the

@@ -327,10 +327,9 @@ white, and a tint strong enough for snow turns every panel opaque. Contrast glas
 works per pixel in OKLab. It moves the backdrop's lightness only as far as needed
 to stay a set distance from the text, 0.26 to 0.40 in dark themes depending on the
 transparency setting. Hue is kept and saturation fades with the distance moved.
-Backdrops that already contrast pass through unchanged.
+On title-bar controls, a backdrop that already contrasts keeps its lightness.
 
-More: [the toolkit](ui/toolkit.md), [panel transparency](ui/panel-transparency.md)
-and [platform integration](platforms/README.md).
+More: [the toolkit](ui/toolkit.md), [glass and corners](ui/glass.md) and [platform integration](platforms/README.md).
 
 ## Go deeper
 

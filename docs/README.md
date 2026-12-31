@@ -73,8 +73,7 @@ One page owns the design of each engine.
 | Engine | What its page explains |
 | --- | --- |
 | [ctk](ui/toolkit.md) | Retained components, motion without layout, frame pacing and damage. |
-| [Glass](ui/panel-transparency.md) | Backdrop blur, contrast and cost. |
-| [Corners](ui/squircle-corners.md) | Superellipse coverage and how nested corners fit. |
+| [Glass and corners](ui/glass.md) | A wide blur from three small passes, reusing it during a pan, the contrast curve and superellipse corners. |
 | [Docking and window controls](ui/shared-ui.md#docking) | Panel layout shared by every platform. |
 | [Platform shells](platforms/README.md) | What each operating system must provide. |
 
@@ -110,7 +109,7 @@ Start with the [UI rules](ui/README.md).
 | Drawings | [new drawing](ui/new-drawing.md), [open and import](ui/open-and-import.md), [image commands](ui/image-commands.md) |
 | Brush and pen | [brush settings](ui/brush-settings.md), [pen pressure](ui/pen-pressure.md), [pen tilt](ui/pen-tilt.md) |
 | Color | [color picker](ui/color-picker.md), [color palettes](ui/color-palettes.md), [color management](ui/color-management.md) |
-| App | [settings](ui/settings.md), [theme colors](ui/theme-colors.md), [localization](ui/localization.md), [icons](../assets/icons/README.md) |
+| App | [settings](ui/settings.md), [theme colors](ui/theme-colors.md), [panel transparency](ui/panel-transparency.md), [squircle corners](ui/squircle-corners.md), [localization](ui/localization.md), [icons](../assets/icons/README.md) |
 
 ## Performance
 
