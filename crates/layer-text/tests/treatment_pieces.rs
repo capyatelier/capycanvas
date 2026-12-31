@@ -2963,3 +2963,21 @@ fn a_reading_counts_the_spacing_between_the_letters_of_its_word() {
         }
     }
 }
+
+#[test]
+fn a_reading_over_spaced_right_to_left_letters_stays_in_the_box_and_over_them() {
+    for tracking in [0.2, -0.2] {
+        let story = plain("در", "Amiri", "ar", |c| c.tracking = Some(Length::em(tracking)), WritingMode::HorizontalTb)
+            .set_reading_range(0, 4, &[ReadingPair { base_len: 4, text: Arc::from("一二三四") }], ReadingLayout::Apart)
+            .unwrap();
+        let made = compose_with(&mut Composer::new(), &story, &Frame::box_frame(120.0, 200.0), &shipped_fonts());
+        let span = |cells: Vec<&ResultCluster>| {
+            let ends = cells.iter().map(|cell| [cell.origin[0], cell.origin[0] + cell.advance[0]]);
+            ends.reduce(|a, b| [a[0].min(b[0]), a[1].max(b[1])]).unwrap()
+        };
+        let reading = span(aux_clusters(&made));
+        let word = span(made.result.clusters.iter().filter(|cell| cell.source.aux.is_none()).collect());
+        assert!((reading[0] - 40.0).abs() < 1e-6 && (reading[1] - 120.0).abs() < 1e-6, "{tracking} em: reading at {reading:?}");
+        assert!((word[0] - 40.0).abs() < 1e-6 && (word[1] - 120.0).abs() < 1e-6, "{tracking} em: letters with their room at {word:?}");
+    }
+}

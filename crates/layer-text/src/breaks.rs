@@ -492,7 +492,12 @@ pub(crate) fn reorder_line_visual(
                     while i < items.len() && items[i].1 >= lvl {
                         i += 1;
                     }
-                    items[s..i].reverse();
+                    let run = &mut items[s..i];
+                    let mut gap = run[run.len() - 1].2.tracking_after;
+                    for (_, _, um) in run.iter_mut() {
+                        std::mem::swap(&mut gap, &mut um.tracking_after);
+                    }
+                    run.reverse();
                 } else {
                     i += 1;
                 }

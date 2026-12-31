@@ -3148,7 +3148,7 @@ fn readings_apart_together_wrap_long_overhang_emphasis_and_overflow() {
 
 fn square_letters() -> (Composer, MemoryFontSource) {
     let mut fonts = MemoryFontSource::new();
-    let specs: Vec<SyntheticGlyphSpec> = "あいうえ志東今日、12こころざしとうきょじゅにがつんてぶאבגד"
+    let specs: Vec<SyntheticGlyphSpec> = "あいうえ志東今日、12こころざしとうきょじゅにがつんてぶאבגדABCD "
         .chars()
         .map(|ch| SyntheticGlyphSpec { ch, h_adv: 1000, v_adv: 1000, rect: Some([100, 0, 900, 800]) })
         .collect();
@@ -3238,6 +3238,60 @@ fn assert_readings_keep_to_their_words(label: &str, setup: &mut (Composer, Memor
             }
         }
     }
+}
+
+#[test]
+fn a_gap_stays_between_the_same_two_letters_where_a_line_runs_right_to_left() {
+    let (mut composer, fonts) = square_letters();
+    let mut place = |text: &str, gaps: &[f64], frame: Frame| -> Vec<(char, f64, layer_core::authored::text::ResultCluster)> {
+        let style = CharStyle { size: Some(20.0), ..CharStyle::new(0) };
+        let plain = Story::plain(text, FontDescriptor::new(vec![Arc::from("Edges")]), style, ParagraphStyle::default(), WritingMode::HorizontalTb).unwrap();
+        let story = text.char_indices().zip(gaps).fold(plain, |story, ((at, ch), gap)| {
+            story.restyle_chars(at, at + ch.len_utf8(), |c, _| c.tracking = Some(Length::em(gap / 20.0))).unwrap()
+        });
+        let res = match composer.compose(&ComposeInput::new(Arc::new(story), Arc::new(frame)), &fonts, &mut Work::default()) {
+            Outcome::Ready(prop) => prop.result,
+            other => panic!("expected Ready, got {other:?}"),
+        };
+        let mut letters: Vec<_> = res.playback.instances.iter().map(|glyph| {
+            let cell = &res.clusters[glyph.cluster.unwrap() as usize];
+            (text[cell.source.base.start as usize..].chars().next().unwrap(), glyph.transform.0[4], cell.clone())
+        }).collect();
+        letters.sort_by(|a, b| a.2.fragment.cmp(&b.2.fragment).then(a.1.total_cmp(&b.1)));
+        letters
+    };
+    let path = layer_core::authored::vector::PathGeometry::new(vec![layer_core::authored::vector::Subpath::new(
+        &[[0.0, 50.0], [300.0, 50.0]].map(layer_core::authored::vector::Anchor::corner),
+        false,
+    )]).unwrap();
+    let frames = [("a point", Frame::point()), ("a box", Frame::box_frame(300.0, 100.0)), ("a path", Frame::path(Arc::new(path)))];
+    let growing = [2.0, 4.0, 6.0, 8.0, 10.0, 12.0, 14.0];
+    for (text, gaps, shown, expected) in [
+        ("אבגד", &[4.0; 4][..], "דגבא", &[4.0; 3][..]),
+        ("אבגד", &[0.0, 4.0, 0.0, 0.0], "דגבא", &[0.0, 4.0, 0.0]),
+        ("ABאבגCD", &growing, "ABגבאCD", &[2.0, 4.0, 8.0, 6.0, 10.0, 12.0]),
+        ("אבABגד", &growing, "דגABבא", &[10.0, 8.0, 6.0, 4.0, 2.0]),
+        ("Aאב12גB", &growing, "Aג12באB", &[2.0, 10.0, 8.0, 6.0, 4.0, 12.0]),
+    ] {
+        for sign in [1.0, -1.0] {
+            let signed = |gaps: &[f64]| gaps.iter().map(|gap| sign * gap).collect::<Vec<f64>>();
+            for (name, frame) in &frames {
+                let letters = place(text, &signed(gaps), frame.clone());
+                assert_eq!(letters.iter().map(|letter| letter.0).collect::<String>(), shown);
+                let between: Vec<f64> = letters.windows(2).map(|pair| (pair[1].1 - pair[0].1 - 20.0).round()).collect();
+                assert_eq!(between, signed(expected), "{text} on {name}");
+                for ((_, low, cell), gap) in letters.iter().zip(between.iter().chain([&0.0])) {
+                    let (source, [first, .., last]) = (cell.source.base, &cell.stops[..]) else { panic!("{:?}", cell.stops) };
+                    let (left, right) = if cell.bidi_level % 2 == 1 { (source.end().unwrap(), source.start) } else { (source.start, source.end().unwrap()) };
+                    assert_eq!((first.offset, last.offset), (left, right), "{text} on {name}");
+                    assert!((first.caret[0] - low).abs() < 1e-3 && (last.caret[0] - low - 20.0 - gap).abs() < 1e-3, "{text} on {name}: {:?} around {low}", cell.stops);
+                }
+            }
+        }
+    }
+    let wrapped = place("אב גד", &[4.0; 5], Frame::box_frame(60.0, 200.0));
+    let at: Vec<_> = wrapped.iter().filter(|letter| letter.0 != ' ').map(|letter| (letter.0, letter.1)).collect();
+    assert_eq!(at, [('ב', 16.0), ('א', 40.0), ('ד', 16.0), ('ג', 40.0)]);
 }
 
 const LONG_READING_LINES: [&[(&str, &str)]; 7] = [
