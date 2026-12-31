@@ -1,4 +1,4 @@
-use ctk::{Button, Interaction, PaintCtx, TypeStyle};
+use ctk::{Button, Interaction, MenuCatalog, PaintCtx, TypeStyle};
 use ctk_scene::{Rect, Size, TextAlign};
 
 use super::controls::{paint_text_styled, reset_dot_reserve};
@@ -6,7 +6,7 @@ use super::number_row::PanelPopover;
 use crate::theme::{CapyMetrics, CapyTheme};
 
 pub struct SettingsBarPopoverRow {
-    pub row: Rect, pub eye: Rect, pub icon: Rect, pub label: Rect, pub label_span: Rect, pub control: Rect, pub grip: Rect,
+    pub row: Rect, pub eye: Rect, pub action: Rect, pub icon: Rect, pub label: Rect, pub label_span: Rect, pub control: Rect, pub grip: Rect,
 }
 impl SettingsBarPopoverRow {
     pub fn square_control(&self) -> Rect { Rect::new(self.control.x, self.control.y, self.control.height, self.control.height) }
@@ -18,6 +18,17 @@ pub struct SettingsBarEditAction<'a> { pub icon: Option<&'static str>, pub label
 #[derive(Clone, Copy)]
 pub struct SettingsBarRowDecoration<'a> {
     pub icon: Option<&'static str>, pub label: &'a str, pub visible: bool, pub dragged: bool, pub enabled: bool, pub eye_state: Interaction,
+}
+
+#[derive(Clone, Copy)]
+pub struct SettingsBarCommandRow<'a> {
+    pub icon: Option<&'static str>,
+    pub label: &'a str,
+    pub visible: bool,
+    pub dragged: bool,
+    pub enabled: bool,
+    pub eye_state: Interaction,
+    pub action_state: Interaction,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -204,6 +215,8 @@ impl SettingsBarPopover {
         let cy = row.y + (row.height - h) * 0.5;
         let eye = Rect::new(row.x, cy, m.form.eye_width, h);
         let grip = Rect::new(row.max_x() - m.form.grip_width, cy, m.form.grip_width, h);
+        let action_x = (eye.max_x() + m.spacing.xs).min(grip.x);
+        let action = Rect::new(action_x, row.y + 1.0, (grip.x - m.spacing.xs - action_x).max(0.0), (row.height - 2.0).max(h));
         let control_w = (146.0_f32).min((row.width * 0.44).max(96.0));
         let control = Rect::new((grip.x - gap - control_w).max(eye.max_x() + gap), cy, control_w, h);
         let mut lx = eye.max_x() + gap;
@@ -213,16 +226,42 @@ impl SettingsBarPopover {
         let label_span = Rect::new(lx, label_y, (control.x - lx).max(0.0), lh);
         let reserve = if has_reset { reset_dot_reserve(theme) } else { 0.0 };
         let label = Rect::new(lx, label_y, (control.x - m.spacing.md - lx - reserve).max(0.0), lh);
-        SettingsBarPopoverRow { row, eye, icon, label, label_span, control, grip }
+        SettingsBarPopoverRow { row, eye, action, icon, label, label_span, control, grip }
+    }
+
+    fn row_foreground(theme: &CapyTheme, visible: bool, dragged: bool, enabled: bool) -> ctk_scene::Color {
+        let base = if dragged { theme.palette.text.with_alpha(theme.metrics.form.drag_source_opacity) }
+            else if visible { theme.palette.text } else { theme.palette.secondary_text };
+        if enabled { base } else { base.with_alpha(base.0[3] * theme.metrics.form.disabled_opacity) }
     }
 
     pub fn paint_row_decoration<T, O>(ctx: &mut PaintCtx<'_, T, O>, theme: &CapyTheme, row: &SettingsBarPopoverRow, item: SettingsBarRowDecoration<'_>) {
         super::form::paint_eye_toggle(ctx, theme, row.eye, item.visible, true, item.eye_state);
-        let base = if item.dragged { theme.palette.text.with_alpha(theme.metrics.form.drag_source_opacity) }
-            else if item.visible { theme.palette.text } else { theme.palette.secondary_text };
-        let fg = if item.enabled { base } else { base.with_alpha(base.0[3] * theme.metrics.form.disabled_opacity) };
+        let fg = Self::row_foreground(theme, item.visible, item.dragged, item.enabled);
         if let Some(icon) = item.icon && !row.icon.is_empty() { ctx.declare(row.icon).icon(icon, fg, Some(theme.metrics.icon.md)).finish(); }
         if !row.label.is_empty() { paint_text_styled(ctx, row.label, item.label, theme.metrics.typography.body, fg, TextAlign::Start, Some(1)); }
+        super::form::paint_reorder_grip(ctx, theme, row.grip);
+    }
+
+    pub fn paint_command_row<T, O>(ctx: &mut PaintCtx<'_, T, O>, theme: &CapyTheme, row: &SettingsBarPopoverRow, item: SettingsBarCommandRow<'_>) {
+        super::form::paint_eye_toggle(ctx, theme, row.eye, item.visible, true, item.eye_state);
+        let m = &theme.metrics;
+        let state = item.action_state.with(Interaction::DISABLED, !item.enabled);
+        let menu = theme.menu_style(crate::CapyMenu::Button, ctx.tone, state);
+        let fill = if state.is_selected() { menu.chosen_fill } else { menu.item_fill };
+        let focus = theme.focus_ring(state);
+        if fill.0[3] > 0.0 || focus.is_some() {
+            ctx.declare(row.action).radius(m.radius.control).fill(fill).focus_ring(focus).finish();
+        }
+        let fg = Self::row_foreground(theme, item.visible, item.dragged, item.enabled);
+        if let Some(icon) = item.icon && !row.icon.is_empty() {
+            ctx.declare(row.icon).icon(icon, fg, Some(m.icon.md)).finish();
+        }
+        let right = row.action.max_x() - m.spacing.sm;
+        let label_r = Rect::new(row.label.x, row.label.y, (right - row.label.x).max(0.0), row.label.height);
+        if !label_r.is_empty() {
+            paint_text_styled(ctx, label_r, item.label, m.typography.body, fg, TextAlign::Start, Some(1));
+        }
         super::form::paint_reorder_grip(ctx, theme, row.grip);
     }
 
@@ -354,5 +393,43 @@ mod tests {
         let over_r4 = ctk::PointerEvent::mouse(ctk::MouseButton::Primary, ctk::PointerPhase::Move, [r3.x + 10.0, popup.row(&theme, 4, true, false).row.max_y() - 2.0], [1280.0, 800.0], 4);
         let _ = drag.track::<()>( &over_r4, &mut scroll);
         assert_eq!(drag.state().to, 5);
+    }
+
+    #[test]
+    fn command_row_paints_icon_once_and_highlights_on_hover_in_light_and_dark() {
+        let vp = Rect::new(0.0, 0.0, 1280.0, 800.0);
+        let opener = Rect::new(500.0, 740.0, 36.0, 36.0);
+        for theme in [CapyTheme::light_default(), CapyTheme::dark_default()] {
+            let paint_row = |action_state: Interaction, enabled: bool| {
+                capture([1280.0, 800.0], |ctx| {
+                    let p = SettingsBarPopover::paint(ctx, &theme, opener, vp, "Pencil", "Reset", 2, SettingsBarPopoverOptions::default());
+                    let r = p.row(&theme, 0, true, false);
+                    SettingsBarPopover::paint_command_row(ctx, &theme, &r, SettingsBarCommandRow {
+                        icon: Some("reset"),
+                        label: "Reset Brush",
+                        visible: false,
+                        dragged: false,
+                        enabled,
+                        eye_state: Interaction::NONE,
+                        action_state,
+                    });
+                    r
+                })
+            };
+            let (row, idle_cmds) = paint_row(Interaction::NONE, true);
+            assert!(row.action.contains([row.icon.x + 2.0, row.icon.y + 2.0]));
+            assert!(row.action.contains([row.label.x + 20.0, row.label.y + 2.0]));
+            assert!(row.action.max_x() < row.grip.x && row.action.x > row.eye.max_x());
+            let icon_count = idle_cmds.iter().filter(|c| matches!(c, DrawCmd::Icon { icon, .. } if icon.as_str() == "reset")).count();
+            assert_eq!(icon_count, 1, "command icon appears once, not twice");
+            let hover_fill = theme.menu_style(crate::CapyMenu::Button, ctk::SurfaceTone::Opaque, Interaction::HOVER).item_fill;
+            assert!(!idle_cmds.iter().any(|c| matches!(c, DrawCmd::QuadSdf { fill, .. } if *fill == hover_fill.0)));
+
+            let (_, hover_cmds) = paint_row(Interaction::HOVER, true);
+            assert!(hover_cmds.iter().any(|c| matches!(c, DrawCmd::QuadSdf { rect, fill, .. } if *rect == row.action && *fill == hover_fill.0)));
+
+            let (_, disabled_cmds) = paint_row(Interaction::HOVER, false);
+            assert!(!disabled_cmds.iter().any(|c| matches!(c, DrawCmd::QuadSdf { fill, .. } if *fill == hover_fill.0)));
+        }
     }
 }

@@ -26,7 +26,8 @@ use layer_ui_kit::components::number_row::{
     NumberRow, NumberRowLayout, NumberRowMode, paint_numeric_readout_aligned,
 };
 use layer_ui_kit::components::settings_bar_popover::{
-    SettingsBarEditAction, SettingsBarHeader, SettingsBarPopover, SettingsBarPopoverOptions, SettingsBarRowDecoration,
+    SettingsBarCommandRow, SettingsBarEditAction, SettingsBarHeader, SettingsBarPopover,
+    SettingsBarPopoverOptions, SettingsBarRowDecoration,
 };
 
 use crate::SliderId;
@@ -581,113 +582,134 @@ impl ToolSettingsPanel {
             popup.paint_overflow_line(&mut ctx.paint, ctx.theme, &full_label);
             for (vis_idx, &(full_idx, entry, item)) in rows.iter().enumerate() {
                 let row_id = hash_key(entry.id.as_str());
-                let icon = item.icon;
+                let face = item.setting.as_ref().map(|s| s.face);
+                let single = single_bar_action(face, &item.option);
+                let icon = item.icon.or_else(|| single.and_then(|(c, _, _)| c.icon()));
                 let label = bar_item_name(item);
                 let row = popup.row(ctx.theme, vis_idx, icon.is_some(), entry.reset.is_some());
                 let eye_key = hash_key(("settings-bar-eye", entry.id.as_str()));
                 let eye_state = ctx.action_state(eye_key, true);
-                SettingsBarPopover::paint_row_decoration(&mut ctx.paint, ctx.theme, &row, SettingsBarRowDecoration {
-                    icon, label, visible: entry.visible, dragged: drag_id == Some(row_id), enabled: item.is_enabled(), eye_state,
-                });
+                let author = format!("settings-bar-popover-{}", entry.id);
+                let command_row: Option<(u64, UiAction, &str, bool)> = if (item.menu.is_some() && item.dropdown_in(true).is_some())
+                    || (matches!(&item.option, ToolOption::Button { .. }) && face == Some(CanvasBarFace::ChoiceWord))
+                {
+                    None
+                } else if let Some((choice, reason, false)) = single {
+                    Some((
+                        hash_key(("settings-bar-popover-action", entry.id.as_str())),
+                        choice_action(choice),
+                        reason.unwrap_or(choice.label()),
+                        choice.enabled(),
+                    ))
+                } else if let ToolOption::Property { layer, control, .. } = &item.option
+                    && let PropertyKind::Action { action } = &control.kind
+                {
+                    Some((
+                        hash_key(("settings-bar-popover-prop-action", *layer, control.key.as_str())),
+                        (**action).clone(),
+                        control.label.as_str(),
+                        !control.disabled,
+                    ))
+                } else {
+                    None
+                };
                 let eye_author = format!("settings-bar-eye-{}", entry.id);
                 super::bind_panel_button(
                     ctx, row.eye, eye_key, None, label,
                     super::PanelButtonOptions { role: accesskit::Role::Switch, toggled: Some(entry.visible), icon_only: true, author_id: Some(&eye_author), ..Default::default() },
                 );
-                let reset_dot = entry.reset.as_ref().map(|reset| {
-                    let after = label_end(ctx, row.label, label);
-                    paint_reset_dot(ctx, row.label_span, after, reset, hash_key(("settings-bar-setting-reset", entry.id.as_str())), true)
-                });
-                let row_reset = ctx.snapshot.controls.resolve_bar_reset(slot, &entry.id);
-                if let Some(binding) = row_reset {
-                    let (left, right) = (if icon.is_some() { row.icon.x } else { row.label.x }, reset_dot.map_or(row.control.x, |d| d.x));
-                    if right > left {
-                        ctx.with_bar_reset(Some(binding), |ctx| ctx.push_part_cursor(Rect { x: left, width: right - left, ..row.row }, CursorIcon::Default, PanelPart::BarSettingReset { entry_id: row_id }));
-                    }
-                }
-                let author = format!("settings-bar-popover-{}", entry.id);
-                let paint_check = |ctx: &mut PanelContentContext<'_>, key: u64, on: bool, enabled: bool, action: UiAction, tip: &str| {
-                    let box_r = row.square_control();
-                    let state = ctx.action_state(key, enabled);
-                    SettingsBarPopover::paint_check(&mut ctx.paint, ctx.theme, box_r, on, state);
-                    super::bind_panel_button(ctx, box_r, key, action, tip, super::PanelButtonOptions {
-                        enabled, role: accesskit::Role::CheckBox, toggled: Some(on), author_id: Some(&author), ..Default::default()
+                if let Some((key, action, tip, enabled)) = command_row {
+                    let action_state = ctx.action_state(key, enabled);
+                    SettingsBarPopover::paint_command_row(&mut ctx.paint, ctx.theme, &row, SettingsBarCommandRow {
+                        icon, label, visible: entry.visible, dragged: drag_id == Some(row_id), enabled, eye_state,
+                        action_state,
                     });
-                };
-                let paint_dropdown = |ctx: &mut PanelContentContext<'_>, d: &layer_ui::CanvasBarDropdown<'_>| {
-                    let key = hash_key(("settings-bar-popover-menu", entry.id.as_str()));
-                    let (state, enabled) = Self::bind_published_bar_menu(ctx, row.control, key, bar.context, d, &author, false);
-                    let both = item.both_choices(loc);
-                    ctx.with_inventory(|p, t, rec| {
-                        paint_panel_menu(p, t, layer_ui_kit::CapyMenuButton::ChoiceField, row.control, None, both.as_deref().unwrap_or(d.caption), state.with(Interaction::DISABLED, !enabled), rec);
-                    });
-                };
-                let face = item.setting.as_ref().map(|s| s.face);
-                if item.menu.is_some() && let Some(d) = item.dropdown_in(true) {
-                    paint_dropdown(ctx, &d);
-                } else if let ToolOption::Button { item: choice, .. } = &item.option
-                    && face == Some(CanvasBarFace::ChoiceWord)
-                {
-                    let key = hash_key(("settings-bar-popover-action", entry.id.as_str()));
-                    super::properties::paint_choice_button(ctx, row.control, key, (&choice.label, label), choice.action.clone(), choice.enabled, Some(&author));
-                } else if let Some((choice, reason, checkable)) = single_bar_action(face, &item.option) {
-                    let tip = reason.unwrap_or(choice.label());
-                    if checkable {
-                        ctx.with_bar_reset(row_reset, |ctx| paint_check(ctx, hash_key(("settings-bar-popover-check", entry.id.as_str())), choice.selected(), choice.enabled(), choice_action(choice), tip));
-                    } else if let Some(btn_icon) = item.icon.or_else(|| choice.icon()) {
-                        let key = hash_key(("settings-bar-popover-action", entry.id.as_str()));
-                        super::paint_panel_icon_button(
-                            ctx, row.square_control(), key, choice_action(choice), tip,
-                            super::PanelButtonOptions { enabled: choice.enabled(), author_id: Some(&author), ..Default::default() },
-                            super::PanelIcon::Standard(btn_icon),
-                        );
-                    } else {
-                        self.controls.paint_field(ctx, None, full_idx, row.control, ToolField::Buttons(ToolChoices::One(choice), ToolControlStyle::Button, 22), None);
-                    }
+                    super::bind_panel_button(
+                        ctx, row.action, key, action, tip,
+                        super::PanelButtonOptions { enabled, author_id: Some(&author), ..Default::default() },
+                    );
                 } else {
-                    match &item.option {
-                        ToolOption::Numeric(s) => { ctx.with_bar_reset(row_reset, |ctx| self.controls.paint_field(ctx, None, full_idx, row.control, ToolField::Number(s, ToolNumberStyle::Inline, None), None)); }
-                        ToolOption::Range { label, bounds: [lo, hi], .. } => { ctx.with_bar_reset(row_reset, |ctx| self.controls.paint_field(ctx, None, full_idx, row.control, ToolField::Range(label, [lo, hi], false), None)); }
-                        ToolOption::Gradient(c) => self.gradient.paint_strip(ctx, GradientBarGeometry::inset(row.control), c, !c.disabled),
-                        ToolOption::Property { layer, epoch, trial_serial, control, .. } if !control.is_choice_menu() => {
-                            let prop = super::properties::PropertyBinding { layer: *layer, epoch: *epoch, trial_serial: *trial_serial, control, enabled: !control.disabled };
-                            match &control.kind {
-                                PropertyKind::Number { numeric } => { ctx.with_bar_reset(row_reset, |ctx| self.controls.paint_number(ctx, row.control, prop.number(numeric, &control.label, ToolNumberStyle::Inline, false))); }
-                                PropertyKind::Toggle => {
-                                    let (on, action) = prop.toggle();
-                                    ctx.with_bar_reset(row_reset, |ctx| paint_check(ctx, hash_key(("settings-bar-popover-prop-toggle", *layer, control.key.as_str())), on, prop.enabled, action, &control.label));
+                    SettingsBarPopover::paint_row_decoration(&mut ctx.paint, ctx.theme, &row, SettingsBarRowDecoration {
+                        icon, label, visible: entry.visible, dragged: drag_id == Some(row_id), enabled: item.is_enabled(), eye_state,
+                    });
+                    let reset_dot = entry.reset.as_ref().map(|reset| {
+                        let after = label_end(ctx, row.label, label);
+                        paint_reset_dot(ctx, row.label_span, after, reset, hash_key(("settings-bar-setting-reset", entry.id.as_str())), true)
+                    });
+                    let row_reset = ctx.snapshot.controls.resolve_bar_reset(slot, &entry.id);
+                    if let Some(binding) = row_reset {
+                        let (left, right) = (if icon.is_some() { row.icon.x } else { row.label.x }, reset_dot.map_or(row.control.x, |d| d.x));
+                        if right > left {
+                            ctx.with_bar_reset(Some(binding), |ctx| ctx.push_part_cursor(Rect { x: left, width: right - left, ..row.row }, CursorIcon::Default, PanelPart::BarSettingReset { entry_id: row_id }));
+                        }
+                    }
+                    let paint_check = |ctx: &mut PanelContentContext<'_>, key: u64, on: bool, enabled: bool, action: UiAction, tip: &str| {
+                        let box_r = row.square_control();
+                        let state = ctx.action_state(key, enabled);
+                        SettingsBarPopover::paint_check(&mut ctx.paint, ctx.theme, box_r, on, state);
+                        super::bind_panel_button(ctx, box_r, key, action, tip, super::PanelButtonOptions {
+                            enabled, role: accesskit::Role::CheckBox, toggled: Some(on), author_id: Some(&author), ..Default::default()
+                        });
+                    };
+                    let paint_dropdown = |ctx: &mut PanelContentContext<'_>, d: &layer_ui::CanvasBarDropdown<'_>| {
+                        let key = hash_key(("settings-bar-popover-menu", entry.id.as_str()));
+                        let (state, enabled) = Self::bind_published_bar_menu(ctx, row.control, key, bar.context, d, &author, false);
+                        let both = item.both_choices(loc);
+                        ctx.with_inventory(|p, t, rec| {
+                            paint_panel_menu(p, t, layer_ui_kit::CapyMenuButton::ChoiceField, row.control, None, both.as_deref().unwrap_or(d.caption), state.with(Interaction::DISABLED, !enabled), rec);
+                        });
+                    };
+                    if item.menu.is_some() && let Some(d) = item.dropdown_in(true) {
+                        paint_dropdown(ctx, &d);
+                    } else if let ToolOption::Button { item: choice, .. } = &item.option
+                        && face == Some(CanvasBarFace::ChoiceWord)
+                    {
+                        let key = hash_key(("settings-bar-popover-action", entry.id.as_str()));
+                        super::properties::paint_choice_button(ctx, row.control, key, (&choice.label, label), choice.action.clone(), choice.enabled, Some(&author));
+                    } else if let Some((choice, reason, true)) = single {
+                        let tip = reason.unwrap_or(choice.label());
+                        ctx.with_bar_reset(row_reset, |ctx| paint_check(ctx, hash_key(("settings-bar-popover-check", entry.id.as_str())), choice.selected(), choice.enabled(), choice_action(choice), tip));
+                    } else {
+                        match &item.option {
+                            ToolOption::Numeric(s) => { ctx.with_bar_reset(row_reset, |ctx| self.controls.paint_field(ctx, None, full_idx, row.control, ToolField::Number(s, ToolNumberStyle::Inline, None), None)); }
+                            ToolOption::Range { label, bounds: [lo, hi], .. } => { ctx.with_bar_reset(row_reset, |ctx| self.controls.paint_field(ctx, None, full_idx, row.control, ToolField::Range(label, [lo, hi], false), None)); }
+                            ToolOption::Gradient(c) => self.gradient.paint_strip(ctx, GradientBarGeometry::inset(row.control), c, !c.disabled),
+                            ToolOption::Property { layer, epoch, trial_serial, control, .. } if !control.is_choice_menu() => {
+                                let prop = super::properties::PropertyBinding { layer: *layer, epoch: *epoch, trial_serial: *trial_serial, control, enabled: !control.disabled };
+                                match &control.kind {
+                                    PropertyKind::Number { numeric } => { ctx.with_bar_reset(row_reset, |ctx| self.controls.paint_number(ctx, row.control, prop.number(numeric, &control.label, ToolNumberStyle::Inline, false))); }
+                                    PropertyKind::Toggle => {
+                                        let (on, action) = prop.toggle();
+                                        ctx.with_bar_reset(row_reset, |ctx| paint_check(ctx, hash_key(("settings-bar-popover-prop-toggle", *layer, control.key.as_str())), on, prop.enabled, action, &control.label));
+                                    }
+                                    PropertyKind::Choice { .. } => {
+                                        prop.paint_button(ctx, row.control, hash_key(("settings-bar-popover-paper", *layer, control.key.as_str())), None, Some(&author));
+                                    }
+                                    PropertyKind::Color { .. } => {
+                                        prop.paint_color(ctx, row.square_control(), hash_key(("settings-bar-popover-prop-color", *layer, control.key.as_str())), Some(&author));
+                                    }
+                                    PropertyKind::Curve => {
+                                        let key = hash_key(("settings-bar-popover-curve-reset", *layer, control.key.as_str()));
+                                        let reset_tip = control.curve.as_ref().map_or(control.label.as_str(), |c| c.reset_label.as_str());
+                                        super::paint_panel_icon_button(
+                                            ctx, row.square_control(), key,
+                                            UiAction::Effect { action: EffectAction::Reset { layer: *layer, key: control.key.clone() } },
+                                            reset_tip,
+                                            super::PanelButtonOptions { enabled: prop.enabled, author_id: Some(&author), ..Default::default() },
+                                            super::PanelIcon::Standard("layer-reset-symbolic"),
+                                        );
+                                    }
+                                    PropertyKind::Action { .. } | PropertyKind::Gradient => {}
                                 }
-                                PropertyKind::Choice { .. } => {
-                                    prop.paint_button(ctx, row.control, hash_key(("settings-bar-popover-paper", *layer, control.key.as_str())), None, Some(&author));
-                                }
-                                PropertyKind::Color { .. } => {
-                                    prop.paint_color(ctx, row.square_control(), hash_key(("settings-bar-popover-prop-color", *layer, control.key.as_str())), Some(&author));
-                                }
-                                PropertyKind::Curve => {
-                                    let key = hash_key(("settings-bar-popover-curve-reset", *layer, control.key.as_str()));
-                                    let reset_tip = control.curve.as_ref().map_or(control.label.as_str(), |c| c.reset_label.as_str());
-                                    super::paint_panel_icon_button(
-                                        ctx, row.square_control(), key,
-                                        UiAction::Effect { action: EffectAction::Reset { layer: *layer, key: control.key.clone() } },
-                                        reset_tip,
-                                        super::PanelButtonOptions { enabled: prop.enabled, author_id: Some(&author), ..Default::default() },
-                                        super::PanelIcon::Standard("layer-reset-symbolic"),
-                                    );
-                                }
-                                PropertyKind::Action { .. } => {
-                                    let rect = if item.icon.is_some() { row.square_control() } else { row.control };
-                                    prop.paint_button(ctx, rect, hash_key(("settings-bar-popover-prop-action", *layer, control.key.as_str())), item.icon, Some(&author));
-                                }
-                                PropertyKind::Gradient => {}
                             }
+                            ToolOption::Levels(model) => {
+                                ctx.text(row.control, &model.summary(), TextRole::CaptionSecondary, TextAlign::End);
+                            }
+                            ToolOption::Choice { .. } | ToolOption::Checklist { .. } | ToolOption::Property { .. } => {
+                                if let Some(d) = item.dropdown_in(true) { paint_dropdown(ctx, &d); }
+                            }
+                            ToolOption::Action { .. } | ToolOption::Button { .. } => unreachable!(),
                         }
-                        ToolOption::Levels(model) => {
-                            ctx.text(row.control, &model.summary(), TextRole::CaptionSecondary, TextAlign::End);
-                        }
-                        ToolOption::Choice { .. } | ToolOption::Checklist { .. } | ToolOption::Property { .. } => {
-                            if let Some(d) = item.dropdown_in(true) { paint_dropdown(ctx, &d); }
-                        }
-                        ToolOption::Action { .. } | ToolOption::Button { .. } => unreachable!(),
                     }
                 }
                 let grip_node = ctx.scoped_node(accesskit::NodeId(hash_key(("settings-bar-grip", entry.id.as_str()))));
@@ -9958,5 +9980,64 @@ mod tests {
         sync_host_at(&mut ps, &mut phost, &mut psnap, &mut pt, landscape, vec![]);
         pt += 1_000_000_000;
         assert!(find_full_line(&mut phost, landscape, pt).is_none(), "rotating to landscape widens bar and clears line at once");
+    }
+
+    #[test]
+    fn command_row_name_activates_by_mouse_pen_and_finger_with_one_icon() {
+        let vp = [1280.0, 800.0];
+        let (mut s, mut host, mut snap, mut rev) = sketch_host(vp);
+        s.set_viewport(vp, [1280, 800]).unwrap();
+        sync_sketch(&mut s, &mut host, &mut snap, &mut rev, vp, [
+            UiAction::SelectBrush { id: layer_core::DefaultBrushPreset::Pencil as u32 },
+        ]);
+        let default_smoothing = s.state().tool_settings.iter().find(|c| c.id == "smoothing_strength").unwrap().value;
+        sync_sketch(&mut s, &mut host, &mut snap, &mut rev, vp, [
+            UiAction::SetToolSetting { id: "smoothing_strength".into(), value: 0.5 },
+        ]);
+        let (_, more_r) = a11y_bounds(&mut host, "settings-bar-more").unwrap();
+        let open = click_center(&mut host, more_r, 100);
+        sync_sketch(&mut s, &mut host, &mut snap, &mut rev, vp, open.into_ui_actions());
+
+        for (i, kind) in ["mouse", "pen", "finger"].into_iter().enumerate() {
+            sync_sketch(&mut s, &mut host, &mut snap, &mut rev, vp, [
+                UiAction::SetToolSetting { id: "smoothing_strength".into(), value: 0.5 + 0.1 * i as f32 },
+            ]);
+            rev += 10_000_000;
+            let built = host.build_scene(vp, 1.0, Some(true), rev);
+            let name_r = built.scene.display_list.commands.iter().find_map(|c| match c {
+                ctk_scene::DrawCmd::TextRun(run) if run.text.as_ref() == "Reset Brush" => Some(c.world_bounds(&built.scene.transforms)),
+                _ => None,
+            }).expect("Reset Brush name in popover");
+            let row_icons = built.scene.display_list.commands.iter().filter(|c| match c {
+                ctk_scene::DrawCmd::Icon { icon, .. } if icon.as_str() == "reset" => {
+                    let b = c.world_bounds(&built.scene.transforms);
+                    (b.y + b.height * 0.5 - (name_r.y + name_r.height * 0.5)).abs() < 12.0
+                }
+                _ => false,
+            }).count();
+            assert_eq!(row_icons, 1, "{kind}: Reset Brush shows its icon once, not twice");
+            let pt = [name_r.x + name_r.width * 0.5, name_r.y + name_r.height * 0.5];
+            let t0 = rev + 100;
+            let (down, up) = match kind {
+                "mouse" => (
+                    PointerEvent::mouse(MouseButton::Primary, PointerPhase::Down, pt, vp, t0),
+                    PointerEvent::mouse(MouseButton::Primary, PointerPhase::Up, pt, vp, t0 + 10),
+                ),
+                "pen" => (
+                    PointerEvent::pen(1, PointerPhase::Down, pt, vp, t0),
+                    PointerEvent::pen(1, PointerPhase::Up, pt, vp, t0 + 10),
+                ),
+                _ => (
+                    PointerEvent::touch(1 + i as u64, PointerPhase::Down, pt, vp, t0),
+                    PointerEvent::touch(1 + i as u64, PointerPhase::Up, pt, vp, t0 + 10),
+                ),
+            };
+            let mut acts: Vec<_> = host.dispatch_pointer(down).into_ui_actions().collect();
+            acts.extend(host.dispatch_pointer(up).into_ui_actions());
+            assert!(!acts.is_empty(), "{kind}: tapping Reset Brush name dispatches action");
+            sync_sketch(&mut s, &mut host, &mut snap, &mut rev, vp, acts);
+            let after = s.state().tool_settings.iter().find(|c| c.id == "smoothing_strength").unwrap().value;
+            assert!((after - default_smoothing).abs() < 0.01, "{kind}: Reset Brush restored smoothing");
+        }
     }
 }
