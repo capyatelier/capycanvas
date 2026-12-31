@@ -1123,6 +1123,7 @@ fn fits_second_tip(id: &str) -> bool {
         "alpha_cutoff_mode" => "hard_threshold",
         "grain_spread_with_pressure" => "grain_texture_width",
         ANGLE_FOLLOW => "follow_direction",
+        EVEN_ENDS => TAPER,
         id => fixed_change(id).map_or(id, |change| change.setting),
     };
     let words = [table::setting_on(Engine::Stamp, word), table::setting_on(Engine::Procreate, word), table::procreate_setting(word).copied()];
@@ -1881,6 +1882,8 @@ const TAPER_CHOICE: ChoiceSetting = ChoiceSetting {
     set: |b, v| TAPERS.iter().find(|taper| taper.0 as u8 == v).map(|taper| b.taper.mode = taper.0).is_some(),
 };
 
+pub(crate) const EVEN_ENDS: &str = "taper_even_ends";
+
 pub(crate) static CHOICES: std::sync::LazyLock<Vec<ChoiceSetting>> = std::sync::LazyLock::new(|| {
     let own = || OWN_CHOICES.iter().chain(words::choices().map(|(choice, _)| choice)).chain([&TAPER_CHOICE]).chain(FIXED_CHANGES.iter().map(|change| &change.leaning));
     let second = SECOND_TIP_SETTINGS.iter().filter_map(|(id, setting)| Some(ChoiceSetting { id, home: SettingHome::SecondTip, ..*own().find(|choice| choice.id == *setting)? }));
@@ -1888,6 +1891,8 @@ pub(crate) static CHOICES: std::sync::LazyLock<Vec<ChoiceSetting>> = std::sync::
 });
 
 const OWN_CHOICES: &[ChoiceSetting] = &[
+    ChoiceSetting { id: EVEN_ENDS, label: MessageId::BRUSH_SETTINGS_EVEN_ENDS, home: SettingHome::Smoothing, toggle: true, applicable: has_taper, options: Vec::new,
+        get: |b| u8::from(b.fixed_auto_taper), set: |b, v| { b.fixed_auto_taper = v == 1; true } },
     ChoiceSetting { id: FOLLOW_START, label: MessageId::BRUSH_SETTINGS_ANGLE_FOLLOW_START, home: SettingHome::Tip, toggle: true, applicable: offers_stroke_start, options: Vec::new,
         get: |b| u8::from(b.shape.initial_direction), set: |b, v| { b.shape.initial_direction = v == 1; true } },
     ChoiceSetting { id: CLASSIC_COLOR_MIX, label: MessageId::BRUSH_SETTINGS_CLASSIC_COLOR_MIX, home: SettingHome::Color, toggle: true, applicable: |b| b.is_stamp() && can_paint_color(b), options: Vec::new,
@@ -2137,12 +2142,12 @@ const LAYOUT: &[(&str, bool)] = &[
     ("stamp_lightness_jitter", true), ("stamp_secondary_jitter", true), ("hue_shift", false), ("saturation_shift", false), ("lightness_shift", false),
     ("second_color_mix", false), (CLASSIC_COLOR_MIX, false), ("stroke_hue_jitter", false), ("stroke_saturation_jitter", false),
     ("stroke_lightness_jitter", false), ("stroke_secondary_jitter", false), ("stamp_darkness_jitter", false), ("stroke_darkness_jitter", false),
-    ("blend_mode", true), ("overlap", true), ("opacity", true), ("opacity@random", true), ("flow@random", true), ("wet_edge", true), ("burnt_edge", true),
+    ("blend_mode", true), ("overlap", true), ("opacity", true), ("stamp_opacity", false), ("opacity@random", true), ("flow@random", true), ("wet_edge", true), ("burnt_edge", true),
     ("alpha_threshold", false), ("alpha_cutoff_mode", false), ("min_opacity", false), ("max_opacity", false), ("bleed_by_pressure", false),
     ("burnt_edge_blend", false), ("light_blending", false), ("recursive_mixing", false),
     (PICKUP, true), (COLOR_MIXING, true), ("paint", true), ("pull", true), ("persistence", true), ("dilution", true), ("charge", true), ("charge_depletion", true),
     ("wet_transparency", false), ("attack", false), ("blur", false), ("wetness_jitter", false), ("over_paint", false), ("average_pickup", false),
-    (TAPER, false), (TAPER_START, true), (TAPER_END, true), ("taper_pointiness", true), ("smoothing_strength", true), ("corner_sharpness", true), ("pressure_smoothing", true),
+    (TAPER, false), (TAPER_START, true), (TAPER_END, true), ("taper_pointiness", true), (EVEN_ENDS, false), ("smoothing_strength", true), ("corner_sharpness", true), ("pressure_smoothing", true),
     ("motion_filter", false), ("motion_filter_expression", false), ("stabilization", false), ("taper_by_length", false),
     ("pen_taper_start", false), ("pen_taper_end", false), ("pen_taper_size", false), ("pen_taper_opacity", false), ("pen_taper_shape", false),
     ("taper_pressure", false), ("touch_taper_start", false), ("touch_taper_end", false), ("touch_taper_size", false),
@@ -2165,6 +2170,7 @@ pub(crate) fn choice_in_use(id: &str, brush: &BrushSnapshot) -> bool {
     match id {
         SECOND_COLOR_SOURCE => brush.color_dynamics.secondary_color_source != SecondColorSource::ColorPanel || brush.uses_second_color(),
         TAPER => brush.taper.mode != TaperMode::Off,
+        EVEN_ENDS => brush.fixed_auto_taper && brush.taper.mode == TaperMode::Auto,
         COLOR_MIXING => brush.wet_mix.mix_space != ColorMixSpace::LinearRgb,
         ANTI_ALIASING => choice(id).is_some_and(|c| c.value(brush) != 1),
         "squash_direction" => (brush.aspect - 1.0).abs() > 1e-4,
@@ -2201,7 +2207,11 @@ pub(crate) fn is_basic(id: &str, preset: u32, brush: &BrushSnapshot) -> bool {
         "thickness" | "fade_steps" | "material_hardness" | "edge_roughness" | "edge_size"
             | "blend_rate" | "water_load" | "watercolor_character_scale" | "watercolor_edge_softness" | "watercolor_capacity"
             | "drying_time" | "distortion" | "momentum" | "liquify_amount"
-    ), |&(_, first)| first && !(id == "grain_contrast" && brush.grain.as_ref().is_some_and(layer_core::BrushGrain::is_contact)));
+    ), |&(_, first)| first && match id {
+        "grain_contrast" => !brush.grain.as_ref().is_some_and(layer_core::BrushGrain::is_contact),
+        "pressure_smoothing" => brush.stabilization.filter == layer_core::InputFilter::Ordered,
+        _ => true,
+    });
     first || profiles::control_profile(preset, brush).primary_rank(id).is_some()
 }
 
@@ -2382,6 +2392,7 @@ pub(crate) fn blocked(id: &str, brush: &BrushSnapshot) -> Option<Blocked> {
     if let Some(reason) = replaced_by_pen(id, brush) { return Some(reason); }
     if id == "squash_direction" { return is_round(brush).then(|| Below(if is_rectangular(brush) { MessageId::BRUSH_SETTINGS_THICKNESS } else { MessageId::BRUSH_SETTINGS_ROUNDNESS }, "100 %")); }
     if id == TAPER { return taper_blocked(brush); }
+    if id == EVEN_ENDS { return taper_blocked(brush).or_else(|| (brush.taper.mode != TaperMode::Auto).then_some(Is(MessageId::TOOL_SETTING_TAPER_TYPE, MessageId::COMMAND_TAPER_AUTO))); }
     if id == "streak_count" && brush.contact.is_some_and(|contact| contact.fiber_strength <= 0.0) { return Some(Above(MessageId::TOOL_SETTING_WATERCOLOR_CHARACTER, "0 %")); }
     if !brush.is_stamp() { return blocked_texture(id, brush); }
     let zero = |id: &str| value(brush, id).is_none_or(|value| value <= 0.0) && !senses(id, brush);
@@ -2501,6 +2512,8 @@ pub(crate) fn about(id: &str) -> Option<MessageId> {
         "flow" => MessageId::TOOL_SETTING_ABOUT_FLOW,
         "strength" => MessageId::TOOL_SETTING_ABOUT_STRENGTH,
         "opacity" => MessageId::TOOL_SETTING_ABOUT_OPACITY,
+        "stamp_opacity" => MessageId::TOOL_SETTING_ABOUT_DAB_OPACITY,
+        EVEN_ENDS => MessageId::TOOL_SETTING_ABOUT_EVEN_ENDS,
         "hardness" => MessageId::TOOL_SETTING_ABOUT_HARDNESS,
         "roundness" => MessageId::TOOL_SETTING_ABOUT_ROUNDNESS,
         "thickness" => MessageId::TOOL_SETTING_ABOUT_THICKNESS,
@@ -2691,14 +2704,14 @@ const V4_STAMP: &[&str] = &[
 
 pub(crate) fn is_stored_setting(id: &str) -> bool {
     V4_COMMON.contains(&id) || V4_STAMP.contains(&id)
-        || matches!(id, "pressure_smoothing" | "burnt_edge" | "wet_edge")
+        || matches!(id, "burnt_edge" | "wet_edge")
 }
 pub(crate) fn every_id() -> impl Iterator<Item = &'static str> {
     DEFINITIONS.iter().map(|d| d.id).chain(dynamics().map(|entry| entry.id)).chain(CHOICES.iter().map(|c| c.id)).chain([COLOR_MIXING])
 }
 #[cfg(test)]
 pub(crate) fn every_saved_id() -> std::collections::BTreeSet<&'static str> {
-    every_id().chain(V4_COMMON.iter().chain(V4_STAMP).copied()).chain(["pressure_smoothing", "burnt_edge", "wet_edge"]).collect()
+    every_id().chain(V4_COMMON.iter().chain(V4_STAMP).copied()).chain(["burnt_edge", "wet_edge"]).collect()
 }
 pub(crate) fn within(brush: &BrushSnapshot, id: &str, value: f32) -> f32 {
     let range = match dynamic(id) {
@@ -2709,7 +2722,7 @@ pub(crate) fn within(brush: &BrushSnapshot, id: &str, value: f32) -> f32 {
 }
 
 pub(crate) fn supports_stored(brush: &BrushSnapshot, id: &str) -> bool {
-    V4_COMMON.contains(&id) || id == "pressure_smoothing"
+    V4_COMMON.contains(&id)
         || (brush.is_stamp()
             && (V4_STAMP.contains(&id) || matches!(id, "burnt_edge" | "wet_edge")))
 }
@@ -2725,7 +2738,6 @@ pub(crate) fn apply_stored(
     fn pick<T>(v: f32, a: T, b: T) -> T { if v == 1.0 { b } else { a } }
     let (stamp, bit) = (brush.is_stamp(), matches!(value, 0.0 | 1.0));
     match id {
-        "pressure_smoothing" if (0.0..=1.0).contains(&value) => next.stabilization.pressure_smoothing = value,
         "burnt_edge" if stamp && (0.0..=1.0).contains(&value) => next.rendering.burnt_edge = value,
         "wet_edge" if stamp && (0.0..=1.0).contains(&value) => next.rendering.wet_edge = value,
         "min_size" if (0.0..=MAX_BRUSH_DIAMETER).contains(&value) => next.bounds.minimum_size = value,
@@ -3024,6 +3036,7 @@ const OWN_DEFINITIONS: &[Definition] = &[
     Definition::field("strength", MessageId::TOOL_SETTING_STRENGTH, SettingHome::Stroke, NumericControl::percent, |b| (b.execution == BrushExecution::Liquify).then_some(&mut b.deform.strength)),
     Definition::custom("watercolor_strength", MessageId::TOOL_SETTING_STRENGTH, SettingHome::Stroke, NumericControl::percent, watercolor_strength, set_watercolor_strength),
     Definition::field("opacity", MessageId::TOOL_SETTING_OPACITY, SettingHome::Blending, NumericControl::percent, |b| (b.execution != BrushExecution::Liquify).then_some(&mut b.opacity)),
+    Definition::field("stamp_opacity", MessageId::BRUSH_SETTINGS_DAB_OPACITY, SettingHome::Blending, NumericControl::percent, |b| (!matches!(b.execution, BrushExecution::Watercolor | BrushExecution::Smudge | BrushExecution::Liquify) && !layer_core::recipe::is_procreate(b)).then_some(&mut b.stamp_opacity)).editor().neutral(1.0),
     Definition::custom("opacity@random", MessageId::BRUSH_SETTINGS_OPACITY_VARIATION, SettingHome::Blending, NumericControl::percent,
         |b| variation(b, "opacity@random"), |b, v| set_variation(b, "opacity@random", v)).editor().neutral(0.0),
     Definition::field("wet_edge", MessageId::TOOL_SETTING_WET_EDGE, SettingHome::Blending, NumericControl::percent,
@@ -3280,7 +3293,7 @@ const OWN_DEFINITIONS: &[Definition] = &[
         |b| Some(&mut b.stabilization.strength),
     ).headed(None).neutral(0.0),
     Definition::field("pressure_smoothing", MessageId::BRUSH_SETTINGS_PRESSURE_SMOOTHING, SettingHome::Smoothing, NumericControl::percent,
-        |b| (b.stabilization.filter == layer_core::InputFilter::Ordered).then_some(&mut b.stabilization.pressure_smoothing)).headed(None).editor().neutral(0.0),
+        |b| Some(&mut b.stabilization.pressure_smoothing)).headed(None).editor().neutral(0.0),
     Definition::custom(
         "fade_steps",
         MessageId::BRUSH_SETTINGS_FADE_STEPS,
@@ -4088,16 +4101,9 @@ mod tests {
         let stamp = default_brush(DefaultBrushPreset::Paintbrush);
         let shown: Vec<_> = controls(stamp_id, &stamp, &english).into_iter().map(|c| c.id).collect();
         let all_applicable: Vec<_> = applicable(stamp_id, &stamp, &english).into_iter().map(|c| c.id).collect();
-        let keys = [
-            "pressure_smoothing",
-            "burnt_edge",
-        ];
-        for key in keys {
-            assert!(readable(key), "{key} must be readable");
-            assert!(!shown.contains(&key), "{key} must stay out of UI controls");
-            assert!(!all_applicable.contains(&key), "{key} must stay out of applicable controls");
-            assert!(edit(&stamp, key, 0.5, &english).is_err(), "{key} is not editable via UI controls");
-        }
+        assert!(readable("burnt_edge") && shown.contains(&"pressure_smoothing"));
+        assert!(!shown.contains(&"burnt_edge") && !all_applicable.contains(&"burnt_edge"));
+        assert!(edit(&stamp, "burnt_edge", 0.5, &english).is_err());
         let wash = default_brush(DefaultBrushPreset::TeaGouacheWash);
         let wash_rows: Vec<_> = controls(DefaultBrushPreset::TeaGouacheWash as u32, &wash, &english).into_iter().map(|c| c.id).collect();
         assert!([&shown, &wash_rows].iter().all(|rows| rows.contains(&"wet_edge") && !rows.contains(&"burnt_edge")), "stamps have one edge");
@@ -4108,7 +4114,7 @@ mod tests {
         let mut ordered = stamp.clone();
         ordered.stabilization.filter = layer_core::InputFilter::Ordered;
         let imported_rows: Vec<_> = controls(stamp_id, &ordered, &english).into_iter().map(|c| c.id).collect();
-        for row in ["pressure_smoothing", "wet_edge", "burnt_edge"] {
+        for row in ["wet_edge", "burnt_edge"] {
             assert!(imported_rows.contains(&row), "a brush imported from Procreate shows {row}");
         }
         let settings: std::collections::BTreeMap<String, f32> = [

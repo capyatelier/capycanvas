@@ -2963,7 +2963,7 @@ fn blender_profiles_match_primary_controls_and_default_bubbles_on_every_platform
             let mut s = session(platform);
             s.set_viewport(VIEW, [1200, 900]).unwrap();
             let id = take(&mut s, brush(preset), FAR);
-            let primary: Vec<_> = s.state.tool_settings.iter().filter(|c| c.group_id.is_empty() && !matches!(c.id, "size" | "flow" | "strength" | "watercolor_strength" | "smoothing_strength")).map(|c| c.id).collect();
+            let primary: Vec<_> = s.state.tool_settings.iter().filter(|c| c.group_id.is_empty() && !matches!(c.id, "size" | "flow" | "strength" | "watercolor_strength" | "smoothing_strength" | "pressure_smoothing")).map(|c| c.id).collect();
             assert_eq!(primary, expected, "{platform:?}/{preset:?}");
             assert_eq!(view(&s, id).rings.iter().map(|r| r.setting).collect::<Vec<_>>(), expected, "{platform:?}/{preset:?}");
             let grouped: Vec<_> = s.state.tool_settings.iter().filter(|c| !c.group_id.is_empty()).map(|c| c.group_id).collect();
@@ -3017,7 +3017,7 @@ fn hidden_ring_memberships_and_blender_values_survive_profile_projection_and_res
         assert_eq!(restored.engine.configured_brush().wet_mix.amount_of_paint, 0.23);
         assert_eq!(restored.engine.configured_brush().wet_mix.dilution, 0.41);
         restored.dispatch(UiAction::SelectBrush { id: DefaultBrushPreset::MixingBrush as u32 }).unwrap();
-        let primary: Vec<_> = restored.state.tool_settings.iter().filter(|c| c.group_id.is_empty() && !matches!(c.id, "size" | "flow" | "strength" | "watercolor_strength" | "smoothing_strength")).map(|c| c.id).collect();
+        let primary: Vec<_> = restored.state.tool_settings.iter().filter(|c| c.group_id.is_empty() && !matches!(c.id, "size" | "flow" | "strength" | "watercolor_strength" | "smoothing_strength" | "pressure_smoothing")).map(|c| c.id).collect();
         assert_eq!(primary, ["charge", "pull"]);
     }
 }

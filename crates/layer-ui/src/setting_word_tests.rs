@@ -108,7 +108,10 @@ fn differences(engine: Engine, tip: TipTarget, say: impl Fn(&mut Recipe)) -> Opt
         let built = rebuilt(preset(engine), &target, &recipe, compiled(&plain));
         let words = |brush| recipe::from_snapshot(brush, "", "", recipe.tool, &|asset| asset.0.to_string()).recipe;
         let (mut wanted, mut built) = (words(&target), words(&built));
-        if (&wanted.main, &wanted.second) == (&built.main, &built.second) { return None; }
+        if (&wanted.main, &wanted.second) == (&built.main, &built.second) {
+            if wanted != words(&compiled(&plain)) { return None; }
+            continue;
+        }
         let told = |recipe: &mut Recipe| {
             let joined = recipe.second.as_ref().map(|second| (second.combine, second.strength, second.size_ratio, second.size_offset_px));
             let part = part(recipe, tip);

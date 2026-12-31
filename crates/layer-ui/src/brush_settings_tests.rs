@@ -1412,6 +1412,14 @@ fn generate_dabs_for_brush(brush: &layer_core::BrushSnapshot, with_rest: bool) -
     dabs
 }
 
+fn generate_slow_dabs(brush: &layer_core::BrushSnapshot) -> Vec<layer_render::Dab> {
+    let mut stroke = test_stroke_for_brush(brush, false);
+    stroke.points = stroke.points.iter().map(|point| layer_core::StrokePoint { elapsed_micros: point.elapsed_micros * 100, ..*point }).collect();
+    let mut dabs = Vec::new();
+    layer_engine::DabGenerator::generate(&stroke, layer_core::color::RgbSpace::Srgb, &mut dabs);
+    dabs
+}
+
 fn generate_corner_dabs(brush: &layer_core::BrushSnapshot) -> Vec<layer_render::Dab> {
     let mut pts = Vec::new();
     for i in 0..=40 {
@@ -1591,6 +1599,10 @@ fn every_shown_brush_settings_row_changes_engine_output_across_all_presets() {
                 "grain_depth@random" => {
                     if let Some(grain) = &mut part(&mut setup).grain { grain.depth = grain.depth.max(0.5); }
                 }
+                "pressure_smoothing" => {
+                    setup.diameter = setup.diameter.min(8.0);
+                    with_rest = true;
+                }
                 "taper_start" | "taper_end" => {
                     setup.taper.mode = layer_core::TaperMode::Fixed;
                 }
@@ -1698,7 +1710,7 @@ fn every_shown_brush_settings_row_changes_engine_output_across_all_presets() {
             let mut edited = tool_settings::edit(&setup, id, target, &english)
                 .unwrap_or_else(|e| panic!("{preset:?} choice {id} edit to {target} failed: {e}"));
             tool_settings::borrow_second_tip_image(&mut edited);
-            if own == tool_settings::TAPER {
+            if matches!(own, tool_settings::TAPER | tool_settings::EVEN_ENDS) {
                 for brush in [&mut setup, &mut edited] {
                     let part = tool_settings::part_mut(brush, tip).unwrap();
                     part.taper = part.taper_for_input(false);
@@ -1727,7 +1739,7 @@ fn every_shown_brush_settings_row_changes_engine_output_across_all_presets() {
                 }
             } else {
                 let zoomed_in = layer_core::OrderedStrokeContext::for_view(true, 2., 1.);
-                let [dabs_before, dabs_after] = [setup, edited].map(|brush| generate_dabs_for_brush(&zoomed_in.sized(&brush).unwrap_or(brush), false));
+                let [dabs_before, dabs_after] = [setup, edited].map(|brush| zoomed_in.sized(&brush).unwrap_or(brush)).map(|brush| if own == tool_settings::EVEN_ENDS { generate_slow_dabs(&brush) } else { generate_dabs_for_brush(&brush, false) });
                 if dabs_before == dabs_after {
                     failures.push(format!("{preset:?} choice {id} ({current} -> {target}) did not change generated dabs"));
                 }
@@ -4471,7 +4483,7 @@ fn every_setting_of_a_kind_of_brush_shows_on_all_of_them_or_has_a_reason_to_be_m
                 let (tip, own) = tool_settings::own_setting(id).map_or((crate::TipTarget::Primary, *id), |own| (crate::TipTarget::Second, own));
                 let Some(part) = tool_settings::part(brush, tip) else { continue };
                 let missing_for_good = match own {
-                    "taper" => *preset == DefaultBrushPreset::LeanOilWash,
+                    tool_settings::TAPER | tool_settings::EVEN_ENDS => *preset == DefaultBrushPreset::LeanOilWash,
                     "fade_steps" => !brush.senses(layer_core::BrushSensor::FadeSteps),
                     "pull" => ids.contains("persistence"),
                     "persistence" => ids.contains("pull"),
@@ -4649,11 +4661,11 @@ fn second_tip_labels_drop_the_name_of_their_own_page() {
     let labels: Vec<_> = page.flat_map(|page| page.items()).map(|item| label(&item)).collect();
     let first = ["Mode", "Mode strength", "Strength", "Size", "Spacing", "Scatter across", "Rotation variation", "Hardness"];
     let texture = ["Apply texture to", "Texture mode", "Texture strength", "Fill gaps", "Interior streaks", "Edge softness", "Drier edges", "Paper tooth", "Texture width", "Texture length", "Texture scale", "Contrast"];
-    let blending = ["Overlap", "Opacity", "Opacity variation", "Threshold"];
-    let more = ["Angle follows", "Stroke direction", "Pen tilt", "Pen twist", "Stroke start", "Extra size", "Scatter along", "Size variation", "Spacing variation", "Tip angle", "Roundness", "Squash direction", "Density",
+    let blending = ["Overlap", "Opacity", "Dab opacity", "Opacity variation", "Threshold"];
+    let more = ["Even ends", "Angle follows", "Stroke direction", "Pen tilt", "Pen twist", "Stroke start", "Extra size", "Scatter along", "Size variation", "Spacing variation", "Tip angle", "Roundness", "Squash direction", "Density",
         "Density variation", "Scatter bias", "Radial spray", "Flip horizontal", "Flip vertical", "Tilt gradation", "Extra spacing", "Shift across", "Shift along", "Spray while still", "Fall off", "Anti-aliasing"];
     assert_eq!(labels, [&first[..], &texture, &blending, &["Taper type"], &more].concat());
-    assert_eq!(view.more.iter().map(|more| (&*more.label, &*more.set)).collect::<Vec<_>>(), [("Texture", "None"), ("More on Blending (4)", ""), ("More on Taper (1)", ""), ("More on the round tip (25)", "")]);
+    assert_eq!(view.more.iter().map(|more| (&*more.label, &*more.set)).collect::<Vec<_>>(), [("Texture", "None"), ("More on Blending (5)", ""), ("More on Taper (2)", ""), ("More on the round tip (25)", "")]);
     assert_eq!(view.second_tip_well.as_ref().unwrap().shape_label.as_ref(), "Shape");
     s.dispatch(UiAction::BrushSettings { action: A::Search { query: "second tip".into() } }).unwrap();
     let found = s.state.brush_settings.clone().unwrap();

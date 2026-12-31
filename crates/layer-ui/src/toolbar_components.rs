@@ -837,7 +837,7 @@ pub fn tool_setting_icon(id: &str) -> &'static str {
         "figure_corners" => "polygon",
         "figure_points" | "figure_inner_radius" => "star",
         "size_jitter" => "size-variation",
-        "opacity" | "opacity@random" | "selection_brush_opacity" => "opacity",
+        "opacity" | "opacity@random" | "stamp_opacity" | "selection_brush_opacity" => "opacity",
         "flow" | "flow@random" | "grain_contact_gain" => "flow",
         "smoothing_strength" | "pressure_smoothing" => "edge-smooth",
         "hardness" | "point_softness" | "watercolor_edge_softness" | "selection_brush_hardness" | "grain_edge_softness" => "hardness",

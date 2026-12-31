@@ -200,7 +200,7 @@ fn taper_section_follows_smoothing_with_its_choice_then_the_current_mode_sliders
         let ToolOption::Choice { label, labeled: true, segmented: true, items, heading, .. } = &options[at] else { panic!("an inline labeled bar") };
         assert_eq!((label.as_ref(), items.len()), ("Taper type", 4));
         let field = |o: &ToolOption| match o { ToolOption::Numeric(f) => Some(f.clone()), _ => None };
-        assert_eq!(field(&options[at - 1]).unwrap().id, "smoothing_strength", "the section follows Smoothing");
+        assert_eq!(field(&options[at - 1]).unwrap().id, "pressure_smoothing", "the section follows Smoothing");
         assert_eq!(options[at].anchor(), options.get(at + 1).and_then(field).map(|f| f.id), "hosts place the choice by its anchor");
         let sliders: Vec<_> = options[at + 1..].iter().map_while(field)
             .take_while(|f| f.group_id == MessageId::TOOL_SETTING_GROUP_TAPER.key()).map(|f| f.id).collect();

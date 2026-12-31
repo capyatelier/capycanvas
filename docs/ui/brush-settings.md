@@ -244,7 +244,8 @@ discrete edits through `SetToolSetting` and `ResetToolSetting`.
   without laying paint. Its stored key is `wet_edge_strength`; brushes imported
   from Procreate keep `wet_edge` and `burnt_edge`, which follow Procreate's
   curves, and show both.
-  Pressure smoothing appears on brushes using the ordered input filter.
+  Pressure smoothing is a basic row on brushes using the ordered input filter
+  and sits under More on every other brush.
 - **Pickup.** Mixing starts with the choice whether each part of the tip picks up
   its own color or the whole tip one mixed color (saved as `mix_as_one`). One
   color dims Transparency, Blur, Covering power and Average pickup; the brush

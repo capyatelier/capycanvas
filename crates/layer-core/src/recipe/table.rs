@@ -141,6 +141,7 @@ const P: Engines = Engine::Procreate.bit();
 const ALL: Engines = S | I | D | C | M | F | L | R;
 
 const NOT_YET: &str = "no control yet";
+const SAME_AS_STRENGTH: &str = "a wash paints the same with a lower Strength";
 const NO_PAINT: &str = "only draws the picture in the brush list";
 
 type Variation = (Engines, fn(Setting) -> Setting);
@@ -414,10 +415,10 @@ pub const SETTINGS: &[(&str, &[Setting])] = &[
             "Smooths shaky lines. Higher values lag further behind the pen.")
             .main_only(MainOnly::Path),
         share("pressure_smoothing", ALL | P, 0.0, Number(|b| &mut b.stabilization.pressure_smoothing), "Evens out sudden changes in how hard you press.")
-            .main_only(MainOnly::Path).no_control(ALL, NOT_YET),
+            .main_only(MainOnly::Path),
         choice("taper", S | I | D, "off", TAPERS,
             "Whether strokes start and end in points. `fixed` measures them in brush sizes, `share` as a part of the stroke. `auto` and `auto_even` add them only when you draw without pen pressure; with `auto` a fast lift gives a longer end.")
-            .needs(&[One(Mixes(false)), Any(&[&[Is("blend_mode", &["normal"])], &[Is("blend_mode", &["multiply"]), OnEngine(I)]]), Any(&[&[OnEngine(S | D)], &[Is("overlap", &["glaze"])]]), One(RuleBy("size", Input::Pressure))]).no_control(S | D, NOT_YET),
+            .needs(&[One(Mixes(false)), Any(&[&[Is("blend_mode", &["normal"])], &[Is("blend_mode", &["multiply"]), OnEngine(I)]]), Any(&[&[OnEngine(S | D)], &[Is("overlap", &["glaze"])]]), One(RuleBy("size", Input::Pressure))]),
         number("taper_start_widths", S | I | D, "× brush size", 0.0, 200.0, 5.0, Number(|b| &mut b.taper.fixed_widths[0]),
             "How long the point at the start of a stroke is, for the Fixed taper type.")
             .needs(&[One(Is("taper", &["fixed"]))]),
@@ -527,7 +528,7 @@ pub const SETTINGS: &[(&str, &[Setting])] = &[
             .per_print(Target::Flow).varies(P, |s| Setting { means: "How densely each stamp covers what is under it.", ..s }).no_control(C, NOT_YET),
         share("opacity", S | I | D | C | M | F | R | P, 1.0, Number(|b| &mut b.opacity), "How solid one stroke can get, however often it crosses itself.").no_control(C, NOT_YET),
         share("stamp_opacity", S | I | D | C | R, 1.0, Number(|b| &mut b.stamp_opacity), "How solid each stamp is. Pressure and the other pen inputs fade the stroke here.")
-            .per_stamp(Target::Opacity).no_control(S | I | D | C | R, NOT_YET),
+            .per_stamp(Target::Opacity).no_control(C, SAME_AS_STRENGTH),
         choice("overlap", S | I | R | P, "build_up", words!(b => b.rendering.accumulation, BrushAccumulation { "build_up" Flow, "glaze" Uniform, "maximum" Max, "gradual" Gradual }),
             "What happens where stamps of one stroke overlap: `build_up` gets denser each time, `glaze` stays even, `maximum` keeps the strongest stamp, `gradual` gets denser more slowly.")
             .word_needs(&[("maximum", &[One(OnEngine(S))]), ("gradual", &[One(OnEngine(S))])])
@@ -619,7 +620,7 @@ pub const SETTINGS: &[(&str, &[Setting])] = &[
             .needs(&[Any(&[&[OnEngine(C)], &[On(&["streak_strength"])]])]).no_control(I, NOT_YET),
         share("streak_strength", I, 0.0, Number(|b| &mut contact(b).fiber_strength), "How clearly the streaks of the hairs show.").no_control(I, NOT_YET),
         switch("straight_edge", I | R, false, Switch(|b| &mut contact(b).linear_edge), "Fades a soft edge evenly from solid to clear.")
-            .needs(&[One(Tip(&[Shape::Round]))]).no_control(R, NOT_YET),
+            .needs(&[One(Tip(&[Shape::Round]))]).no_control(I | R, NOT_YET),
     ]),
     ("Dry media", &[
         point("point_upright", 0, "The worn shape of the pencil point with the pencil held upright.").no_control(D, NOT_YET),

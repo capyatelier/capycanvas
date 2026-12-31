@@ -867,7 +867,7 @@ pub(crate) fn dropped_settings_for_type(
         if tool_settings::supports(before, choice.id) && tool_settings::choice_in_use(choice.id, before)
             && !(tool_settings::supports(after, choice.id) && tool_settings::choice_in_use(choice.id, after))
         {
-            let label = if tool_settings::tip_of(choice.id).1 == tool_settings::TAPER { MessageId::TOOL_SETTING_GROUP_TAPER } else { choice.label };
+            let label = if matches!(tool_settings::tip_of(choice.id).1, tool_settings::TAPER | tool_settings::EVEN_ENDS) { MessageId::TOOL_SETTING_GROUP_TAPER } else { choice.label };
             push(tool_settings::named(choice.id, label, localizer));
         }
     }
@@ -4176,7 +4176,7 @@ fn aliases(id: &str) -> &'static [&'static str] {
         "grain_repeat_across" => &["follows stroke", "repeat", "wrap", "across"],
         "grain_gaps_stay_empty" => &["contact", "gaps", "empty", "black"],
         "hardness" => &["softness", "edge"],
-        "opacity" => &["transparency"],
+        "opacity" | "stamp_opacity" => &["transparency"],
         "angle" => &["rotation", "direction"],
         "smoothing_strength" => &["stabilizer", "stabilization", "streamline"],
         "pull" => &["pull", "pickup", "smudge", "mix"],
