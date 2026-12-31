@@ -376,8 +376,8 @@ the main brush's dabs. Each hit (`Dab::second_tip`) records its path distance
 in nominal diameters. The landing reveal and refusal replay track first-tip and
 second-tip counts separately (`Refusal::drawn`, `Refusal::hits`).
 
-The renderer accumulates the second brush's hits into a separate scalar field
-`S`, applies its own per-stroke grain, Procreate wet edge, cutoff and opacity,
+The renderer accumulates the second brush's hits into a
+[separate field](stamps.md#second-tips) `S`, applies its own per-stroke grain, Procreate wet edge, cutoff and opacity,
 and joins `S` with the main mark once at stroke resolve by `SecondBrushJoin`,
 scaled by strength `k`. On Procreate-ordered brushes the main mark's own wet edge
 comes before the join. Twelve active joins are supported: `Normal`, `Multiply`

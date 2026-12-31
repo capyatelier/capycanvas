@@ -195,14 +195,15 @@ hatching therefore darkens slowly as it is layered.
 
 ### Stamp brushes: binning with an error bound
 
-The CPU sorts stamps into 16, 32 or 64 px screen tiles, picking the size that
+The CPU sorts stamps into 16, 32 or 64 px tiles, picking the size that
 minimizes the estimated work for that batch. A stamp is a 32-byte record. Each
 pixel walks its tile's list in stroke order, keeps the running result in registers
 and writes once. Order matters because buildup rules with a per-stamp cap aren't
 commutative.
 
 Ordinary colors accumulate in 16-bit integers. At 0.5% flow over 200 stamps, an
-8-bit buffer ends 44 of its 255 levels short, because each step rounds away.
+8-bit buffer ends 44 of its 255 levels short where the tip covers half a pixel,
+because each step rounds away.
 
 When a tip image is magnified at least twice, neighboring pixels are nearly equal,
 and the stamps can run on a grid 2 or 4 pixels apart. Before using it, the CPU adds
@@ -266,7 +267,7 @@ never replays the simulation.
 
 More: [dry contact](internals/contact-brush-engine.md#dry-media) and
 [why it was chosen](history/brushes/dry-media-contact.md),
-[blenders and stamps](reference/gpu-brush-engine.md),
+[stamps](internals/stamps.md), [blenders](reference/gpu-brush-engine.md),
 [pigment and watercolor](reference/painterly-paint-state.md).
 
 ## ctk

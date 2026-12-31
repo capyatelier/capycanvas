@@ -128,38 +128,11 @@ ownership remain part of the unfinished milestone 2 integration.
 
 ### Submission
 
-```text
-native coalesced samples
-        │
-        ▼
-pressure mapping + deterministic spacing          CPU, layer-engine
-        │
-        ▼
-contiguous fixed-size Dabs + batch style + damage borrowed FramePacket
-        │ one contiguous dab upload + one small style upload
-        ▼
-instanced contact quads + coverage + blend        GPU, layer-render-wgpu
-        │
-        ▼
-persistent RGBA8 layer textures
-        │ damage scissor
-        ▼
-background + visible-layer composition            GPU composite texture
-        │
-        ├──► platform surface presentation         no readback
-        └──► explicit export readback              cold path only
-```
-
-Each `DabBatch` carries its stroke ID and explicit start/end flags. Each frame
-contains only newly emitted contacts. Existing strokes are not
-replayed during normal pen movement. Undo, redo, load, cancellation, and device
-recreation explicitly request a rebuild.
-
-Paint and predicted pixels use private 256×256 `RGBA8Unorm` pages allocated only
-where contacts touch. Empty layers allocate no pixel storage. The composite is
-document-sized so presentation remains one sampled texture. Damage scissors
-bound raster and composition work, and page coordinates remain private to the
-renderer.
+Each `DabBatch` carries its stroke ID and explicit start and end flags. A frame
+contains only newly emitted contacts, so existing strokes are not replayed during
+normal pen movement. Undo, redo, load, cancellation and device recreation request
+a rebuild explicitly. Stamp brushes accumulate in buffers of their own
+([stamp engine](../internals/stamps.md)).
 
 ## Destination-aware extension
 

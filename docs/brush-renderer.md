@@ -1,8 +1,8 @@
 # Brush renderer
 
-This document specifies the brush behavior implemented in the current
-milestone. The destination-aware extension is specified in
-[gpu-brush-engine.md](reference/gpu-brush-engine.md).
+This document specifies how brushes other than stamps draw their contacts. Stamp
+brushes have [an engine of their own](internals/stamps.md). The destination-aware
+extension is specified in [gpu-brush-engine.md](reference/gpu-brush-engine.md).
 
 ## Input and placement
 

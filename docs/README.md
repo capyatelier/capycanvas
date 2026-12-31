@@ -49,7 +49,8 @@ One page owns the design of each engine.
 | [Prediction](reference/instant-stroke-feedback.md) | The replaceable tail of a stroke and its error limits. |
 | [From samples to dabs](internals/brushes.md) | Smoothing, tapers, pressure and dab placement. |
 | [Dry contact](internals/contact-brush-engine.md) | Pencil, charcoal, chalk and crayon. |
-| [Stamps and blenders](reference/gpu-brush-engine.md) | Read and write rules for brushes that depend on the canvas. |
+| [Stamp brushes](internals/stamps.md) | Buildup order, tile binning, stroke buffers and the coarse grid. |
+| [Blenders](reference/gpu-brush-engine.md) | Read and write rules for brushes that depend on the canvas. |
 | [Pigment and watercolor](reference/painterly-paint-state.md) | Paint load, wetness and what a wash saves. |
 | [Healing and cloning](internals/brushes.md#healing-brush-and-spot-healing-brush) | Matching a copied patch to its surroundings. |
 | [Liquify](internals/liquify.md) | One composed coordinate map over the original pixels. |
