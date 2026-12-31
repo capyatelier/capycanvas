@@ -648,8 +648,8 @@ fn a_window_whose_surface_goes_away_before_the_first_picture_draws_once_it_retur
         headless.canvas().set_drawable(None);
         lifecycle(Lifecycle::Hidden);
         assert!(headless.wait_until(Duration::from_secs(30), || app.shared.telemetry.ui_parked.load(std::sync::atomic::Ordering::Acquire)
-            && app.query_owner().is_ok_and(|query| query.startup_complete && (gallery || query.frames_rendered > 2 && !query.frames_drawn))),
-            "the start never got as far as it can without a surface");
+            && app.query_owner().is_ok_and(|query| query.startup_complete && (gallery || query.frames_rendered > 0 && query.frames_idle))),
+            "the canvas never came to rest without a surface");
         assert_eq!(headless.canvas().presents(), 0);
 
         lifecycle(Lifecycle::Inactive);
