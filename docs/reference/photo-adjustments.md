@@ -1,6 +1,6 @@
 # Photo adjustment mathematics
 
-[Runtime filters](runtime-filters.md) · [Properties controls](../ui/numeric-controls.md#properties-and-curves) · [Color sampling](../ui/color-picker.md#levels-and-curves)
+[Runtime filters](runtime-filters.md) · [Filter mathematics](../internals/filter-math.md) · [Properties controls](../ui/numeric-controls.md#properties-and-curves) · [Color sampling](../ui/color-picker.md#levels-and-curves)
 
 These contracts describe the shipped runtime adjustments. Parameter schemas and
 WGSL live in [`assets/filters`](../../assets/filters); shared calibration and

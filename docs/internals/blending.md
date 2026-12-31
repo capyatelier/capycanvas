@@ -166,11 +166,12 @@ k = Kⁿ      f = F·(1 − Kⁿ)/(1 − K)
 r ← k·r + (1 − k − f)·u + f·g
 ```
 
-*P* is pull, *L* the paint left on the brush, which decays exponentially with
-the length of the stroke, and *q* its response to pressure. *f* is the partial
-sum of the geometric series *F*(1 + *K* + *K*² + …). For *n* = *n₁* + *n₂* this
-gives *k* = *k₁k₂* and *f* = *k₂f₁* + *f₂*, so two short steps equal one long
-one. The first contact of a stroke has no travel and counts as one full step.
+*P* is pull, *L* the paint left on the brush, and *q* its response to pressure. Over
+a stroke of length *s*, *L* falls from the starting charge *L₀* to *L₀*·exp(−*δs*/*D*),
+with *δ* the brush's depletion. *f* is the partial sum of the geometric series
+*F*(1 + *K* + *K*² + …). For *n* = *n₁* + *n₂* this gives *k* = *k₁k₂* and *f* =
+*k₂f₁* + *f₂*, so two short steps equal one long one. The first contact of a stroke
+has no travel and counts as one full step.
 
 Where contact *c* is partial, the canvas term becomes *c*(1 − *k* − *f*) and the
 cell keeps the rest. Over existing paint of alpha *α_u*, the share *f·c·α_u*(1 −

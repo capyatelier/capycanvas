@@ -1,6 +1,6 @@
 # Runtime-defined filters
 
-[Technical documentation](../README.md)
+[Technical documentation](../README.md) · [Filter engine](../internals/filters.md) · [Filter mathematics](../internals/filter-math.md)
 
 Built-in filters use the current bundled JSON/WGSL catalog. Artwork stores their
 stable IDs, parameter-data versions and all authored keyed values. Programs that
@@ -221,7 +221,7 @@ Each parameter declares its semantic `dimension`: `scalar` (the default),
 `count`, `angle`, `time`, `source_pixels`, `composition_pixels` or `normalized`.
 Counts require whole bounds and values. Posterize Levels and Kaleidoscope Segments
 are counts. Denoise exposes Strength and uses an internal radius of two composition units;
-Domain Warp uses three internal noise octaves. The shared FBM noise and hash
+Domain Warp uses two internal noise octaves. The shared FBM noise and hash
 retain their existing evaluation. Built-in pixel lengths are
 composition units when inserted, then follow the saved effect reference mapping.
 Image resize composes that mapping and keeps authored values and reference extent;

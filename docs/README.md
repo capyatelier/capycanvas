@@ -40,6 +40,7 @@ One page owns the design of each engine.
 | --- | --- |
 | [Layer composition](internals/composition.md) | Turning a stack into an expression, two images around the working layer, page names and blend equations. |
 | [Filter engine](internals/filters.md) | Fusion, region planning, local tone, pattern filters and pacing. |
+| [Filter mathematics](internals/filter-math.md) | The equation of each built-in filter: noise, displacement, edges, dots, tone and color. |
 | [Filter definitions](reference/runtime-filters.md) | The format of a filter, its color spaces and its import contract. |
 | [Transforms and resampling](internals/transforms.md) | Kernels, splitting large layers, perspective, mesh warp and image objects. |
 | [Vector engine](internals/vectors.md) | Curve fitting, tiled coverage, crossings and faces, erasing and held shapes. |

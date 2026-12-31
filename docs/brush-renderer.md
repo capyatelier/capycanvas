@@ -15,12 +15,16 @@ is a fixed-size GPU record:
 | `center: f32x2` | Document-space contact center |
 | `radii: f32x2` | Ellipse axes after size and aspect dynamics |
 | `rotation: f32x2` | Precomputed cosine and sine |
-| `motion: f32x2` | Document-space movement for destination-aware stages |
+| `motion: f32x2` | Document-space movement since the previous contact, or the angle of the tip that carries paint |
 | `color: f32x4` | Resolved linear per-contact color and alpha |
 | `flow: f32` | Resolved pigment feed; analytic dry media use one and carry Strength-scaled pressure in contact |
 | `hardness: f32` | Analytic edge hardness |
 | `texture_sign: f32x2` | Pre-resolved horizontal and vertical tip flips |
 | `material: f32x4` | Grain depth, pull, remaining paint charge, and deform strength |
+| `previous: f32x4` | Radii and rotation of the previous contact, for swept footprints |
+| `contact: f32x4` | Pressure, tilt, distance in diameters, and stroke seed |
+| `previous_contact: f32x4` | The same values at the previous contact |
+| `dilution: f32` | Share of water in the paint |
 
 Tip identity, execution class, shared texture transforms, paint/erase mode,
 layer, per-stroke Opacity ceiling, and conservative damage are stored once per contiguous batch. Brush

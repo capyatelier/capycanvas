@@ -224,7 +224,7 @@ version describes parameter data, not shader code. Gradient Map, Gradient Fill,
 Denoise, Domain Warp, Posterize and Kaleidoscope use data version 2. Gradients
 retain explicit interpolation and stops; Posterize and Kaleidoscope require whole
 counts. Denoise authors Strength with an internal radius of two pixels; Domain
-Warp uses three internal noise octaves. Opening resolves the current bundled
+Warp uses two internal noise octaves. Opening resolves the current bundled
 implementation and editor schema once. Labels, ranges used by sliders,
 shader ABI, modules, passes, GPU preparation and fusion policy are app code;
 they are not saved for built-ins. Slight rendering changes from shader fixes

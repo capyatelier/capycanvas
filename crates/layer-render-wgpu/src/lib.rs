@@ -1,10 +1,8 @@
 //! GPU-resident implementation of Layer's GPU canvas contract.
 //!
-//! The current dry brush uses instanced quads and fixed-function blending. All
-//! paint-layer and composite pixels remain in GPU textures. Explicit export and
-//! bounded asynchronous UI thumbnails and explicit color samples are the only
-//! readbacks. Destination-aware brush stages can be added beside this
-//! fast path without changing the engine packet or duplicating pixel semantics.
+//! All paint-layer and composite pixels remain in GPU textures. Explicit export
+//! and bounded asynchronous UI thumbnails and explicit color samples are the only
+//! readbacks.
 #![cfg_attr(target_arch = "wasm32", allow(clippy::arc_with_non_send_sync))]
 #![cfg_attr(test, allow(unused_must_use))]
 

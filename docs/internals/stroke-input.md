@@ -299,6 +299,19 @@ d = max(2r · spacing + offset, ¼ px)
 What is left of *d* at a sample carries into the next segment. Splitting the same
 path into more samples doesn't move a stamp.
 
+Scatter then moves each stamp off the path by up to *A* along it and *B* across it.
+*U₁* and *U₂* are hashes of the stamp, uniform from 0 to 1, *V₁* and *V₂* the same
+from −1 to 1, and *b* is the bias from −1 to 1:
+
+```text
+round    ρ = U₁^(½·4ᵇ)                        offset = ρ·(A cos 2πU₂, B sin 2πU₂)
+axes     offset = (A·sign(V₁)|V₁|^(2ᵇ), B·sign(V₂)|V₂|^(2ᵇ))
+```
+
+At *b* = 0 both fill their area evenly: the square root in the first makes up for the
+rings of a disk growing with their radius. A positive bias gathers the stamps on the
+path, a negative one toward the edge.
+
 A brush that sweeps one contact along the path needs vertices instead, and only
 where the line bends or the pen's pose changes. Skipped samples aren't kept to
 test against. If the path from the last vertex has length *L* and its chord is

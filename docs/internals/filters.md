@@ -6,7 +6,8 @@ A filter layer never bakes its result. It runs again whenever something below it
 changes, so a stroke under five filters runs all five in every frame. One full-size
 intermediate image of a 24-megapixel photo takes 384 MB in 32-bit float, which
 rules out a texture per filter. The [whitepaper](../engineering.md#fusing-filters)
-shows what fusing filters into one shader saves.
+shows what fusing filters into one shader saves, and [Filter
+mathematics](filter-math.md) has the equation of each filter.
 
 ## Fusing a chain
 
