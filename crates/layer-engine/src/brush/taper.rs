@@ -201,8 +201,8 @@ fn thinned_output(brush: &BrushSnapshot, mapping: &BrushMapping, input: f32, tra
     transfer.apply(height(input), height).mul_add(mapping.output_scale, mapping.output_bias)
 }
 
-fn mapped_width(brush: &BrushSnapshot, mapping: &BrushMapping, pressure: f32, transfer: Option<Transfer>) -> f32 {
-    tip_diameter(brush, combine(brush.resolved_diameter(), mapping_output(brush, mapping, pressure, transfer), mapping.combine))
+fn mapped_width(brush: &BrushSnapshot, base: f32, mapping: &BrushMapping, pressure: f32, transfer: Option<Transfer>) -> f32 {
+    tip_diameter(brush, combine(base, mapping_output(brush, mapping, pressure, transfer), mapping.combine))
 }
 
 fn full_width(brush: &BrushSnapshot, mapping: &BrushMapping) -> f32 {
@@ -211,7 +211,7 @@ fn full_width(brush: &BrushSnapshot, mapping: &BrushMapping) -> f32 {
         let output = mapping_output(brush, mapping, pressure, None);
         output.is_finite() && combine(base, output, mapping.combine).is_finite()
     });
-    if finite { mapped_width(brush, mapping, 1., None) } else { tip_diameter(brush, brush.resolved_size_bounds().1) }
+    if finite { mapped_width(brush, base, mapping, 1., None) } else { tip_diameter(brush, brush.resolved_size_bounds().1) }
 }
 
 pub(crate) fn tapers(brush: &BrushSnapshot) -> bool {
@@ -1376,7 +1376,8 @@ impl DabGenerator {
         transfer: Option<Transfer>,
     ) -> f32 {
         if !plan.extra_sizes {
-            return mapped_width(brush, &brush.mappings[plan.mapping], pose.point.pressure, transfer);
+            let base = pose.base_diameter.unwrap_or_else(|| brush.resolved_diameter());
+            return mapped_width(brush, base, &brush.mappings[plan.mapping], pose.point.pressure, transfer);
         }
         let inputs = self.rule_inputs(pose, brush, record.variant, record.index);
         let mut sum = layer_core::RuleSum::new(BrushTarget::Diameter, inputs.diameter);

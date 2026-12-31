@@ -288,6 +288,7 @@ mod tests {
             crate::feedback::TipInput {
                 real: &real,
                 pending: &pending,
+                ink_changes: &[],
                 platform: &[],
                 brush: &brush,
                 feedback: crate::InstantFeedbackConfig::default(),

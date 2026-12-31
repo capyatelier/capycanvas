@@ -2815,6 +2815,13 @@ impl fmt::Display for BrushError {
 
 impl std::error::Error for BrushError {}
 
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct StrokeInk { pub diameter: f32 }
+impl StrokeInk {
+    pub fn from_brush(brush: &BrushSnapshot) -> Self { Self { diameter: brush.resolved_diameter() } }
+    pub fn lerp(self, other: Self, t: f32) -> Self { Self { diameter: self.diameter + (other.diameter - self.diameter) * t } }
+}
+
 /// Bounded contact data for live dynamics, taper and late sensor corrections.
 /// Never part of document persistence or undo history.
 #[derive(Clone, Debug, PartialEq)]
@@ -2827,6 +2834,7 @@ pub struct Stroke {
     pub pen_up: bool,
     pub taper_cuts: Arc<[u32]>,
     pub rests: Arc<[(u32, u32)]>,
+    pub ink_changes: Option<Arc<[(u32, StrokeInk)]>>,
     pub bounds: Rect,
     /// Captured at contact start; replay must not use today's alpha lock.
     pub alpha_locked: bool,
@@ -2845,12 +2853,17 @@ pub struct Stroke {
 }
 
 impl Stroke {
-    pub fn new(
+    pub fn new(id: StrokeId, target: SourceTarget, tool: StrokeTool, brush: BrushSnapshot, points: impl Into<Arc<[StrokePoint]>>) -> Result<Self, DocumentError> {
+        Self::new_with_ink(id, target, tool, brush, points, None)
+    }
+
+    pub fn new_with_ink(
         id: StrokeId,
         target: SourceTarget,
         tool: StrokeTool,
         mut brush: BrushSnapshot,
         points: impl Into<Arc<[StrokePoint]>>,
+        ink_changes: Option<Arc<[(u32, StrokeInk)]>>,
     ) -> Result<Self, DocumentError> {
         brush.validate().map_err(DocumentError::InvalidBrush)?;
         brush.prepare_motion_kernels(None);
@@ -2875,8 +2888,11 @@ impl Stroke {
             }
             points = owned.into();
         }
+        let ink_changes = ink_changes.filter(|changes| !changes.is_empty());
+        let base = brush.resolved_diameter();
+        let peak = ink_changes.as_deref().map_or(base, |c| c.iter().fold(base, |p, &(_, i)| p.max(i.diameter)));
+        let radius = if peak > base { BrushSnapshot { diameter: peak, ..brush.clone() }.conservative_radius() } else { brush.conservative_radius() };
         let mut bounds = Rect::EMPTY;
-        let radius = brush.conservative_radius();
         for point in points.iter() {
             bounds.include_circle(point.position, radius);
         }
@@ -2889,6 +2905,7 @@ impl Stroke {
             pen_up: true,
             taper_cuts: Arc::default(),
             rests: Arc::default(),
+            ink_changes,
             bounds,
             alpha_locked: false,
             barrel_twist: false,
@@ -2899,6 +2916,11 @@ impl Stroke {
             ordered_context: None,
             symmetry: None,
         })
+    }
+
+    pub fn peak_diameter(&self) -> f32 {
+        let base = self.brush.resolved_diameter();
+        self.ink_changes.as_deref().map_or(base, |c| c.iter().fold(base, |p, &(_, i)| p.max(i.diameter)))
     }
 }
 

@@ -21,6 +21,7 @@ pub(crate) struct PreviewTip {
 pub(crate) struct TipInput<'a> {
     pub real: &'a [StrokePoint],
     pub pending: &'a [StrokePoint],
+    pub ink_changes: &'a [(u32, layer_core::StrokeInk)],
     pub platform: &'a [StrokePoint],
     pub brush: &'a BrushSnapshot,
     pub feedback: InstantFeedbackConfig,
@@ -67,9 +68,12 @@ impl PreviewTip {
             input.now
         };
         let lift = self.frame_lift.take();
+        let pending_start = input.real.len().saturating_sub(input.pending.len());
         generator.preview_lift(
             input.brush,
             input.pending,
+            pending_start,
+            input.ink_changes,
             input.ending.is_some(),
             now,
             lift,
@@ -99,10 +103,11 @@ impl PreviewTip {
         output: &mut Vec<Dab>,
     ) -> Option<TipSource> {
         let latest = *input.real.last()?;
+        let pending_start = input.real.len().saturating_sub(input.pending.len());
         if *self.real_only.get_or_insert_with(|| scatters_clear_of_line(input.brush)) {
             self.predicted.clear();
             self.preview_taper = false;
-            tip.append_points(input.pending, input.brush, false, output);
+            tip.append_points_with_ink_checked(input.pending, pending_start, input.ink_changes, &[], input.brush, false, output, |_, _| true);
             self.real = Some(tip.modeled_length());
             tip.flush_contact(input.brush, output);
             return None;
@@ -145,7 +150,8 @@ impl PreviewTip {
         let field = has_field.then_some(&self.curve_preview as &dyn PositionField);
         let swept = is_swept_contact(input.brush);
         let prediction_start = output.len();
-        for point in input.pending.iter().copied() {
+        for (offset, point) in input.pending.iter().copied().enumerate() {
+            tip.advance_ink(pending_start + offset, input.ink_changes, input.brush);
             tip.append_preview(point, input.brush, field, output);
         }
         self.real = Some(tip.modeled_length());

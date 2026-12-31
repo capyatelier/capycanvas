@@ -246,7 +246,7 @@ fn held_stroke_replay_matches_live_cuts_and_end_taper_thins_corner_point() {
         replay.reset_for_stroke_with_context(StrokeId(41), &brush, ctx);
         replay.begin_taper(&brush);
         let mut replay_slices = Vec::<Vec<Dab>>::new();
-        crate::live_edit::stage_tapered_stroke(&pts, held.cuts(), &[], true, &brush, &mut replay, None)
+        crate::live_edit::stage_tapered_stroke(&pts, held.cuts(), &[], &[], true, &brush, &mut replay, None)
             .unwrap()
             .release(&replay, &brush, Release::All, |slice| replay_slices.push(slice.to_vec()));
         let split_slices = |slices: &[Vec<Dab>]| -> Vec<(Vec<Dab>, Vec<Dab>)> {

@@ -522,6 +522,10 @@ impl StrokeBuilder {
         &self.real
     }
 
+    pub(crate) fn filled_fraction(&self, index: usize) -> Option<f32> {
+        self.filled.as_deref().and_then(|filled| filled.get(index).copied()).filter(|&u| u > 0.0)
+    }
+
     pub(crate) fn record_sample_times(&mut self, recorded: bool) {
         if recorded != self.sample_ns.is_some() {
             self.sample_ns = recorded.then(|| {

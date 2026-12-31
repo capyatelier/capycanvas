@@ -315,6 +315,7 @@ fn the_start_follows_its_prefix_peak_and_the_end_its_running_peak() {
         direction_turns: 0.,
         direction_unwrapped: 0.,
         stroke_distance: d,
+        base_diameter: None,
     };
     let records: Vec<_> = [(0., 0.2, 0.2), (1., 0.3, 0.9), (2., 0.5, 0.5), (8., 0.6, 0.6), (9., 0.4, 0.7), (10., 0.1, 0.4)]
         .into_iter()
@@ -1490,7 +1491,7 @@ fn staged_and_whole(brush: &BrushSnapshot, ctx: layer_core::OrderedStrokeContext
     let mut replay = DabGenerator::new(RgbSpace::Srgb);
     start(&mut replay);
     let mut whole = Vec::new();
-    crate::live_edit::stage_tapered_stroke(points, held.cuts(), &[], true, brush, &mut replay, None)
+    crate::live_edit::stage_tapered_stroke(points, held.cuts(), &[], &[], true, brush, &mut replay, None)
         .unwrap()
         .release(&replay, brush, Release::All, |slice| whole.extend_from_slice(slice));
     Staged { live, whole, before_hold, capped }

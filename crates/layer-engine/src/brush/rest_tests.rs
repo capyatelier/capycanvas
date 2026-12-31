@@ -392,6 +392,7 @@ fn smoothing_settles_before_freezing_and_frozen_preview_has_no_continuation() {
             TipInput {
                 real: &real,
                 pending: &[],
+                ink_changes: &[],
                 platform: &[],
                 brush: &brush,
                 feedback: InstantFeedbackConfig::default(),
@@ -452,6 +453,7 @@ fn a_moving_tip_keeps_the_real_endpoint_ahead_of_its_prediction() {
                 TipInput {
                     real: &real,
                     pending: &[],
+                    ink_changes: &[],
                     platform: if platform { &predicted } else { &[] },
                     brush: &brush,
                     feedback: InstantFeedbackConfig {
@@ -699,6 +701,7 @@ fn pending_real_input_prevents_a_premature_preview_gap_freeze() {
         TipInput {
             real: &real,
             pending: &[pending],
+            ink_changes: &[],
             platform: &[],
             brush: &brush,
             feedback: InstantFeedbackConfig::default(),
@@ -732,6 +735,7 @@ fn pending_real_input_prevents_a_premature_preview_gap_freeze() {
             TipInput {
                 real: &real,
                 pending: &[pending],
+                ink_changes: &[],
                 platform: &[],
                 brush: &brush,
                 feedback: InstantFeedbackConfig::default(),
@@ -767,6 +771,7 @@ fn pending_up_preview_keeps_the_stored_up_time_when_rendered_late() {
             TipInput {
                 real: &real,
                 pending: &[up],
+                ink_changes: &[],
                 platform: &[],
                 brush: &brush,
                 feedback: InstantFeedbackConfig::default(),

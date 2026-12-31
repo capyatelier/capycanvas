@@ -15,7 +15,7 @@ use crate::input::{
 };
 use layer_core::{
     BrushError, BrushExecution, BrushSnapshot, CloneSource, Document, DocumentError, DrawingRefusal,
-    Edit, Editor, SourceTarget, Rect, Retouch, RetouchSource, Stroke, StrokeId, StrokeTool,
+    Edit, Editor, SourceTarget, Rect, Retouch, RetouchSource, Stroke, StrokeId, StrokeInk, StrokeTool,
 };
 use layer_render::{
     CanvasRenderer, Dab, DabBatch, DabBatchKind, DabStyle, FramePacket, InkMark, RetouchPreparation,
@@ -162,6 +162,8 @@ struct ActiveStroke {
     landing: Option<Landing>,
     last_real_frame_ns: Option<u64>,
     rests: Vec<(u32, u32)>,
+    ink_changes: Vec<(u32, StrokeInk)>,
+    ink_scale: f32,
     live_holds: Vec<(u32, u32)>,
     live_hold_anchor_silence: u32,
     live_holds_overflow: bool,
@@ -177,6 +179,14 @@ struct ActiveStroke {
     damage: Rect,
     wet: frame_steps::WetPending,
     waiting_up_shown: bool,
+}
+
+impl ActiveStroke {
+    fn accepts_live_ink(&self) -> bool {
+        self.tool == StrokeTool::Brush && matches!(self.target, SourceTarget::Paint(_))
+            && self.style.retouch.is_none() && self.brush.plain_dry_ink_contact()
+            && self.brush.active_second_brush().is_none()
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -244,7 +254,7 @@ impl TileRoom {
 }
 
 #[derive(Clone)]
-struct ContactSettings {
+pub struct ContactSettings {
     brush: BrushSnapshot,
     tool: StrokeTool,
     retouch: Option<RetouchSource>,
@@ -259,6 +269,47 @@ struct ContactSettings {
     live_contact: Option<crate::live_edit::LiveContactMetadata>,
     display_scale: f32,
     finger_pressure_enabled: bool,
+}
+
+impl ContactSettings {
+    pub fn brush(&self) -> &BrushSnapshot { &self.brush }
+    pub fn tool_for(&self, event: &PenEvent) -> StrokeTool {
+        if matches!(event.tool, ToolKind::Eraser) || event.flags.contains(SampleFlags::INVERTED) { StrokeTool::Eraser } else { self.tool }
+    }
+    fn set_brush(&mut self, mut brush: BrushSnapshot) -> Result<(), BrushError> {
+        brush.validate()?;
+        brush.prepare_motion_kernels(self.brush.motion_kernels.0.as_ref());
+        self.brush = brush;
+        Ok(())
+    }
+    pub fn replace_ink(
+        &mut self, brush: BrushSnapshot, tool: StrokeTool,
+        paint: Option<layer_core::color::RgbColor>, live: Option<crate::live_edit::LiveContactMetadata>,
+    ) -> Result<(), BrushError> {
+        self.set_brush(brush)?;
+        (self.tool, self.paint_color, self.live_contact) = (tool, paint, live);
+        Ok(())
+    }
+}
+
+#[derive(Default)]
+struct QueuedInkChanges { popped: u64, entries: VecDeque<(u64, StrokeInk)> }
+impl QueuedInkChanges {
+    fn clear(&mut self) { self.popped = 0; self.entries.clear(); }
+    fn push(&mut self, queued_len: usize, ink: StrokeInk) {
+        if queued_len == 0 { return; }
+        let target = self.popped.saturating_add(queued_len as u64);
+        if let Some(last) = self.entries.back_mut().filter(|(at, _)| *at == target) { last.1 = ink; }
+        else { self.entries.push_back((target, ink)); }
+    }
+    fn take_on_pop(&mut self) -> Option<StrokeInk> {
+        if self.entries.is_empty() { return None; }
+        self.popped = self.popped.saturating_add(1);
+        let mut taken = None;
+        while self.entries.front().is_some_and(|&(at, _)| at <= self.popped) { taken = self.entries.pop_front().map(|(_, ink)| ink); }
+        if self.entries.is_empty() { self.popped = 0; }
+        taken
+    }
 }
 #[derive(Clone, Debug)]
 #[allow(clippy::large_enum_variant)]
@@ -295,6 +346,7 @@ pub struct CanvasEngine<B: CanvasRenderer> {
     editor: Editor,
     input: InputConsumer<PenEvent>,
     queued_contacts: VecDeque<((u64, u64), ContactSettings, Option<crate::live_edit::ProvisionalLiveContact>)>,
+    queued_ink_changes: QueuedInkChanges,
     ruler_overrides: Vec<(u64, layer_core::RulerConstraint)>,
     contact_settings: Option<ContactSettings>,
     view: ViewState,
@@ -457,6 +509,7 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
             editor: Editor::new(document),
             input,
             queued_contacts: VecDeque::new(),
+            queued_ink_changes: QueuedInkChanges::default(),
             ruler_overrides: Vec::new(),
             contact_settings: None,
             view,
@@ -600,7 +653,7 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
     }
 
     pub fn capture_session(&self, session_generation: u64) -> Result<layer_core::package::session::EditorCapture, DocumentError> {
-        let Self {editor,settings:_,used_colors:_,recording:_,backend:_,input:_,queued_contacts:_,ruler_overrides:_,contact_settings:_,
+        let Self {editor,settings:_,used_colors:_,recording:_,backend:_,input:_,queued_contacts:_,queued_ink_changes:_,ruler_overrides:_,contact_settings:_,
             view:_,transforms:_,clone_stroke:_,retouch_points:_,prepared_retouch:_,builder:_,dab_generator:_,
             finalized_real_points:_,active_stroke:_,hover_epoch:_,paint_grant:_,live_preview_grant:_,pending_up:_,frame_clock_ns:_,completed_stroke:_,completed_publication:_,completed_extra_publications:_,retiring_publications:_,completed_before:_,
             completed_dab_limit:_,stamp_journal:_,recently_published_stamp:_,stamp_failures:_,completed_clone_start:_,late_clone:_,restore_rasters:_,handed_rasters:_,admitted_samples:_,ink:_,ink_ledger:_,preview_ink:_,ink_observed:_,unsettled_strokes:_,unpainted_tail:_,pending_frame:_,rebuild_completed:_,estimates:_,stroke_dabs:_,
@@ -709,6 +762,7 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
         self.animation_seed = elapsed;
         self.editor = Editor::new(document);
         self.queued_contacts.clear();
+        self.queued_ink_changes.clear();
         self.ruler_overrides.clear();
         self.contact_settings = None;
         self.clone_stroke = None;
@@ -1995,10 +2049,8 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
         self.apply_edit(Edit::Occurrence(layer_core::RecordChange::replace(&self.document().artwork.occurrences, id, Some(occurrence)).map_err(DocumentError::InvalidLayerOperation)?))
     }
 
-    pub fn set_brush(&mut self, mut brush: BrushSnapshot) -> Result<(), BrushError> {
-        brush.validate()?;
-        brush.prepare_motion_kernels(self.settings.brush.motion_kernels.0.as_ref());
-        self.settings.brush = brush;
+    pub fn set_brush(&mut self, brush: BrushSnapshot) -> Result<(), BrushError> {
+        self.settings.set_brush(brush)?;
         self.refresh_retouch();
         self.backend.prepare_liquify(self.liquify_targets());
         Ok(())
@@ -2520,11 +2572,7 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
     }
 
     fn stroke_tool(&self, event: &PenEvent) -> StrokeTool {
-        if matches!(event.tool, ToolKind::Eraser) || event.flags.contains(SampleFlags::INVERTED) {
-            StrokeTool::Eraser
-        } else {
-            self.settings.tool
-        }
+        self.settings.tool_for(event)
     }
 
     fn stroke_target(&self, tool: StrokeTool) -> Result<StrokeTarget, StrokeRefusal> {
@@ -4123,6 +4171,7 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
     pub fn discard_unsubmitted_input(&mut self) {
         while self.input.pop().is_some() {}
         self.queued_contacts.clear();
+        self.queued_ink_changes.clear();
         self.ruler_overrides.clear();
         self.contact_settings = None;
         self.handed_rasters = Default::default();
@@ -4272,8 +4321,13 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
                 let copies = crate::symmetry::placed_copies(&stroke.style) as u64;
                 let keep = [drawn, hits].map(|dabs| (dabs / copies).min(u64::from(u32::MAX)) as u32).into();
                 self.builder.truncate_real(samples);
-                stroke.rests.retain(|&(n, _)| (n as usize) <= self.builder.real_points().len());
-                stroke.live_holds.retain(|&(n, _)| (n as usize) <= self.builder.real_points().len());
+                let kept = self.builder.real_points().len();
+                stroke.rests.retain(|&(n, _)| (n as usize) <= kept);
+                stroke.live_holds.retain(|&(n, _)| (n as usize) <= kept);
+                stroke.ink_changes.retain(|&(index, _)| (index as usize) < kept);
+                if stroke.ink_changes.len() <= 1 || stroke.ink_changes.iter().all(|&(_, ink)| ink == StrokeInk::from_brush(&stroke.brush)) {
+                    stroke.ink_changes.clear();
+                }
                 self.commit_active(layer_core::offsets::point(self.document().target_offset(target)))?;
                 self.live_edit.invalidate_pending_original_stroke(id);
                 keep_pending_stamp = is_stamp
@@ -4343,7 +4397,9 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
         Ok(discarded)
     }
 
-    pub fn capture_queued_contact(&mut self, event: PenEvent) {
+    pub fn contact_settings(&self) -> ContactSettings { self.settings.clone() }
+    pub fn capture_queued_contact(&mut self, event: PenEvent) { self.capture_queued_contact_with(event, None); }
+    pub fn capture_queued_contact_with(&mut self, event: PenEvent, down: Option<ContactSettings>) {
         if event.flags.contains(SampleFlags::CORRECTION) || event.flags.contains(SampleFlags::PREDICTED) {
             return;
         }
@@ -4354,15 +4410,16 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
                 } else {
                     self.cancel_live_edit_preview(None);
                 }
+                let settings = down.unwrap_or_else(|| self.contact_settings());
                 let target_generation = self.live_edit.next_target_generation();
-                let contact = self.settings.live_contact.unwrap_or(crate::live_edit::LiveContactMetadata {
+                let contact = settings.live_contact.unwrap_or(crate::live_edit::LiveContactMetadata {
                     preset_id: 0,
                     contact_generation: 0,
-                    primary_color_linear: self.settings.brush.color_rgba_linear,
+                    primary_color_linear: settings.brush.color_rgba_linear,
                 });
-                let tool = self.stroke_tool(&event);
+                let tool = settings.tool_for(&event);
                 let eligible = crate::live_edit::is_live_edit_eligible(
-                    &self.settings.brush,
+                    &settings.brush,
                     tool,
                     self.document().try_drawing_target().ok(),
                 );
@@ -4375,7 +4432,7 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
                     invalidated: false,
                 });
                 self.queued_contacts
-                    .push_back(((event.device_id, event.sequence), self.settings.clone(), provisional));
+                    .push_back(((event.device_id, event.sequence), settings, provisional));
             }
             PenPhase::Up => {
                 if let Some(p) = self
@@ -4410,6 +4467,18 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
         }
     }
 
+    pub fn queue_ink_change(&mut self, event: PenEvent, ink: StrokeInk) {
+        if !event.flags.contains(SampleFlags::CORRECTION) && !event.flags.contains(SampleFlags::PREDICTED)
+            && matches!(event.phase, PenPhase::Move | PenPhase::Up) && ink.diameter.is_finite()
+        {
+            self.queued_ink_changes.push(self.input.len(), ink);
+        }
+    }
+    fn pop_input(&mut self) -> Option<(PenEvent, Option<StrokeInk>)> {
+        let event = self.input.pop()?;
+        Some((event, self.queued_ink_changes.take_on_pop()))
+    }
+
     fn sync_clone_source(&mut self, generation: u64, source: CloneSource) {
         for (_, queued, _) in &mut self.queued_contacts {
             if queued.clone_generation == generation { queued.clone_source = source; }
@@ -4422,7 +4491,7 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
         }
     }
 
-    fn process_captured_event(&mut self, event: PenEvent) -> Result<(), EngineError<B::Error>> {
+    fn process_captured_event(&mut self, event: PenEvent, ink: Option<StrokeInk>) -> Result<(), EngineError<B::Error>> {
         let mut down_provisional = None;
         if event.phase == PenPhase::Down && !event.flags.contains(SampleFlags::CORRECTION) {
             let key = (event.device_id, event.sequence);
@@ -4445,11 +4514,11 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
         }
         let down_gen = down_provisional.as_ref().map(|p| p.target_generation);
         let Some(mut settings) = self.contact_settings.take() else {
-            return self.process_event(event, down_gen);
+            return self.process_event(event, down_gen, ink);
         };
         std::mem::swap(&mut settings, &mut self.settings);
         let source = self.settings.clone_source;
-        let result = self.process_event(event, down_gen);
+        let result = self.process_event(event, down_gen, ink);
         let updated = (source != self.settings.clone_source).then_some((self.settings.clone_generation, self.settings.clone_source));
         std::mem::swap(&mut settings, &mut self.settings);
         self.contact_settings = Some(settings);
@@ -4523,11 +4592,11 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
                 if let Some(event) = next && self.contact_waits_for_refresh(&event)? {
                     break;
                 }
-                let Some(event) = self.input.pop() else {
+                let Some((event, ink)) = self.pop_input() else {
                     break;
                 };
                 let first = self.dabs.len();
-                self.process_captured_event(event)?;
+                self.process_captured_event(event, ink)?;
                 self.wet_input_consumed();
                 if !event.flags.contains(SampleFlags::CORRECTION)
                     && (event.phase == PenPhase::Up
@@ -4557,8 +4626,8 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
         let Some((up, _)) = self.pending_up else { return Ok(()); };
         for _ in 0..INPUT_BATCH {
             if !self.input.peek().is_some_and(|event| event.phase == PenPhase::Hover || event.flags.contains(SampleFlags::CORRECTION)) { break; }
-            let event = self.input.pop().unwrap();
-            self.process_captured_event(event)?;
+            let (event, ink) = self.pop_input().unwrap();
+            self.process_captured_event(event, ink)?;
             self.wet_input_consumed();
         }
         let parked = self.pending_up.unwrap().1;
@@ -4572,7 +4641,7 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
             || active.momentum.as_ref().is_some_and(|(tail, emitted)| *emitted == tail.len());
         self.advance_momentum(if finish { u32::MAX } else { settled });
         if finish && self.backend.can_capture_raster() && !self.stamp_journal.has_unpublished() {
-            self.process_captured_event(up)?;
+            self.process_captured_event(up, None)?;
         }
         Ok(())
     }
@@ -4633,11 +4702,28 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
         }
     }
 
-    fn push_event_and_observe(&mut self, event: PenEvent, transform: ViewTransform, step: Option<crate::input::CurveStep>) {
+    fn push_event_and_observe(&mut self, event: PenEvent, transform: ViewTransform, step: Option<crate::input::CurveStep>, ink: Option<StrokeInk>) {
         let prev = self.builder.real_points().len();
         self.builder.push(event, transform, self.settings.pressure.clone(), step);
         let len = self.builder.real_points().len();
-        if len > prev { self.cut_ordered_destep(len - 1, event.surface_position); }
+        if len > prev {
+            self.cut_ordered_destep(len - 1, event.surface_position);
+            if let Some(raw_ink) = ink && !event.flags.contains(SampleFlags::PREDICTED) && !event.flags.contains(SampleFlags::CORRECTION)
+                && let Some(active) = self.active_stroke.as_mut() && active.accepts_live_ink() && prev > 0
+            {
+                let (lower, upper) = active.brush.resolved_size_bounds();
+                let next = StrokeInk { diameter: (raw_ink.diameter * active.ink_scale).clamp(lower, upper).clamp(0.01, layer_core::MAX_BRUSH_DIAMETER) };
+                let current = active.ink_changes.last().map_or_else(|| StrokeInk::from_brush(&active.brush), |&(_, v)| v);
+                if next != current {
+                    let start = (prev - 1) as u32;
+                    if active.ink_changes.last().is_none_or(|&(last, _)| last < start) { active.ink_changes.push((start, current)); }
+                    for index in prev..len - 1 {
+                        active.ink_changes.push((index as u32, current.lerp(next, self.builder.filled_fraction(index).unwrap_or(0.0))));
+                    }
+                    active.ink_changes.push(((len - 1) as u32, next));
+                }
+            }
+        }
         self.record_builder_sample(event);
     }
 
@@ -4726,7 +4812,7 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
     }
 
     #[cfg_attr(target_arch="wasm32",expect(clippy::arc_with_non_send_sync,reason="Shared single-threaded Wasm ownership preserves the native Arc contract"))]
-    fn process_event(&mut self, event: PenEvent, down_gen: Option<u64>) -> Result<(), EngineError<B::Error>> {
+    fn process_event(&mut self, event: PenEvent, down_gen: Option<u64>, ink: Option<StrokeInk>) -> Result<(), EngineError<B::Error>> {
         if event.phase != PenPhase::Up || self.pending_up.is_none() || event.flags.contains(SampleFlags::CORRECTION) {
             self.metrics.input_events = self.metrics.input_events.saturating_add(1);
         }
@@ -4831,6 +4917,7 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
                 let ordered_context = self.resolve_ordered_context(&event, tool, &brush, zoom, false, guided);
                 let chosen_brush = size_for_view(&self.backend, ordered_context, &mut brush, &mut style, tool);
                 style.wide_on_screen = style.diameter * zoom >= WIDE_ON_SCREEN_PX;
+                let ink_scale = chosen_brush.as_ref().map_or(1.0, |chosen| ordered_context.diameter_scale(chosen));
                 style.alpha_locked = alpha_locked;
                 if brush.execution == BrushExecution::Liquify
                     && let SourceTarget::Paint(handle) = target
@@ -4935,6 +5022,8 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
                     landing: None,
                     last_real_frame_ns: self.frame_clock_ns,
                     rests: Vec::new(),
+                    ink_changes: Vec::new(),
+                    ink_scale,
                     live_holds: Vec::new(),
                     live_hold_anchor_silence: 0,
                     live_holds_overflow: false,
@@ -4995,7 +5084,7 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
                 }
                 let prev_len = self.builder.real_points().len();
                 let guided = self.active_stroke.as_ref().unwrap().ordered_context.guided;
-                self.push_event_and_observe(event, transform, step.map(|s| s.translated(layer_core::Point { x: -offset.x, y: -offset.y })));
+                self.push_event_and_observe(event, transform, step.map(|s| s.translated(layer_core::Point { x: -offset.x, y: -offset.y })), ink);
                 let active = self.active_stroke.as_mut().unwrap();
                 active.waiting_up_shown = false;
                 if !event.flags.contains(SampleFlags::PREDICTED) {
@@ -5020,7 +5109,7 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
                 if self.pending_up.take().is_none() && !momentum && self.builder.real_points().len()<MAX_CONTACT_POINTS {
                     let prev_len = self.builder.real_points().len();
                     let guided = self.active_stroke.as_ref().unwrap().ordered_context.guided;
-                    self.push_event_and_observe(event, transform, step.map(|s| s.translated(layer_core::Point { x: -offset.x, y: -offset.y })));
+                    self.push_event_and_observe(event, transform, step.map(|s| s.translated(layer_core::Point { x: -offset.x, y: -offset.y })), ink);
                     self.ramp_estimates_to_lift(event);
                     let active = self.active_stroke.as_ref().unwrap();
                     let settles = self.dab_generator.pen_up_settlement_micros(&active.brush, false) > 0
@@ -5028,10 +5117,12 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
                     if self.frame_clock_ns.is_some() && (settles || !self.estimates.live.is_empty()) {
                         let frozen = if crate::brush::has_completions(&active.brush) {
                             let real = self.builder.real_points();
+                            let pending_start = self.finalized_real_points.min(real.len() - 1);
                             let lift = self.dab_generator.prepare_lift(
                                 &active.brush,
-                                &real[self.finalized_real_points.min(real.len() - 1)
-                                    ..real.len() - 1],
+                                &real[pending_start..real.len() - 1],
+                                pending_start,
+                                &active.ink_changes,
                                 false,
                                 real.last().unwrap().elapsed_micros,
                             );
@@ -5089,6 +5180,7 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
             return;
         }
         let start = self.dabs.len();
+        if let Some((_, index)) = input { self.dab_generator.advance_ink(index, &active.ink_changes, &active.brush); }
         let mut damage = match input {
             Some((point, _)) if terminal && self.builder.ending() => {
                 self.dab_generator.append_end(point, &active.brush, &mut self.dabs)
@@ -5451,6 +5543,7 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
         let input = TipInput {
             real: self.builder.real_points(),
             pending: &self.builder.real_points()[self.finalized_real_points..],
+            ink_changes: &active.ink_changes,
             platform: if feedback.use_platform_prediction { self.builder.predicted_points() } else { &[] }, brush: &active.brush, feedback,
             transform: self.view.document_to_surface, now: now_elapsed, requested: requested_elapsed,
             ending: self.pending_up.and_then(|(_, parked)| self.builder.elapsed_micros_at(parked)),
@@ -5560,6 +5653,7 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
                 for (point_index, point) in stroke.points.iter().copied().enumerate() {
                     let start = if liquify { 0 } else { self.dabs.len() };
                     let last = point_index + 1 == stroke.points.len();
+                    generator.advance_ink(point_index, stroke.ink_changes.as_deref().unwrap_or(&[]), &stroke.brush);
                     let mut damage = if stroke.pen_up && last {
                         generator.append_end(point, &stroke.brush, &mut self.dabs)
                     } else {
@@ -5661,6 +5755,7 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
                 let mut rests = active.rests.as_slice();
                 for (index, point) in self.builder.real_points()[..held.fed() as usize].iter().copied().enumerate() {
                     let end = index as u32 + 1;
+                    generator.advance_ink(index, &active.ink_changes, &active.brush);
                     generator.append_committed(point, &active.brush, &mut fed);
                     generator.append_rests_after(end, &mut rests, &active.brush, &mut fed);
                     replica.stage(&mut generator, fed.drain(..), end);
@@ -5684,6 +5779,7 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
                     .enumerate()
                 {
                     let start = self.dabs.len();
+                    generator.advance_ink(point_index, &active.ink_changes, &active.brush);
                     let damage = generator.append_committed(point, &active.brush, &mut self.dabs)
                         .union(generator.append_rests_after(point_index as u32 + 1, &mut rests, &active.brush, &mut self.dabs))
                         .union(generator.drain_second(&mut self.dabs));
@@ -5783,12 +5879,14 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
         }
         let replay = active.retouch_missed;
         let alpha_locked = active.style.alpha_locked;
-        let mut stroke = Stroke::new(
+        let ink_changes = (!active.ink_changes.is_empty()).then(|| Arc::from(active.ink_changes));
+        let mut stroke = Stroke::new_with_ink(
             active.id,
             active.target,
             active.tool,
             active.brush,
             points,
+            ink_changes,
         )
         .map_err(EngineError::Document)?;
         stroke.pen_up = pen_up;
@@ -6033,7 +6131,7 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
             && !self.stamp_journal.has_unpublished()
         {
             let event=self.builder.last_event().expect("an active stroke has input");
-            self.process_captured_event(PenEvent { phase: PenPhase::Up, ..event })?;
+            self.process_captured_event(PenEvent { phase: PenPhase::Up, ..event }, None)?;
             self.metrics.input_budget_completions=self.metrics.input_budget_completions.saturating_add(1);
             return Ok(true);
         }
@@ -6069,6 +6167,7 @@ fn replay_tapered(
     let mut replica = crate::live_edit::stage_tapered_stroke(
         &stroke.points,
         &stroke.taper_cuts,
+        stroke.ink_changes.as_deref().unwrap_or(&[]),
         &stroke.rests,
         stroke.pen_up,
         &stroke.brush,
@@ -6721,6 +6820,7 @@ mod tests {
             pen_up: true,
             taper_cuts: std::sync::Arc::from([]),
             rests: std::sync::Arc::from([]),
+            ink_changes: None,
             bounds: layer_core::Rect::EMPTY,
             alpha_locked: false,
             barrel_twist: false,
@@ -6788,6 +6888,7 @@ mod tests {
             pen_up: false,
             taper_cuts: std::sync::Arc::from([]),
             rests: std::sync::Arc::from([(1, 100_000)]),
+            ink_changes: None,
             bounds: layer_core::Rect::EMPTY,
             alpha_locked: false,
             barrel_twist: false,
@@ -11065,6 +11166,134 @@ mod tests {
     }
 
     #[test]
+    fn queued_gpen_size_change_interpolates_span_and_guide_fill_before_later_config() {
+        let (mut input, mut engine) = engine("queued gpen size", 512, 512);
+        engine.set_instant_feedback(InstantFeedbackConfig { enabled: false, ..Default::default() }).unwrap();
+        let mut brush = default_brush(DefaultBrushPreset::GPen);
+        brush.diameter = 8.;
+        brush.stabilization.strength = 0.;
+        engine.set_brush(brush.clone()).unwrap();
+
+        let mut down_settings = engine.contact_settings();
+        down_settings.replace_ink(brush.clone(), StrokeTool::Brush, None, None).unwrap();
+        assert_eq!(down_settings.brush().diameter, 8.);
+
+        let down = PenEvent { pressure: 1., ..event(1, PenPhase::Down, 20.) };
+        let mv = PenEvent { pressure: 1., ..event(2, PenPhase::Move, 26.) };
+        let up = PenEvent { pressure: 1., ..event(3, PenPhase::Up, 26.) };
+        input.push(down).unwrap();
+        engine.capture_queued_contact_with(down, Some(down_settings));
+        input.push(mv).unwrap();
+        engine.capture_queued_contact(mv);
+        engine.queue_ink_change(mv, StrokeInk { diameter: 24. });
+        input.push(up).unwrap();
+        engine.capture_queued_contact(up);
+
+        let mut later = brush.clone();
+        later.diameter = 40.;
+        engine.set_brush(later).unwrap();
+        engine.render_frame().unwrap();
+
+        let stroke = engine.completed_stroke.as_ref().unwrap();
+        assert_eq!(engine.brush().diameter, 40.);
+        assert_eq!(stroke.brush.diameter, 8.);
+        assert_eq!(stroke.ink_changes.as_deref(), Some(&[(0, StrokeInk { diameter: 8. }), (1, StrokeInk { diameter: 24. })][..]));
+        let dabs = &engine.backend().persistent;
+        assert_eq!(dabs.len(), 2);
+        assert!((dabs[0].radii[0] * 2. - 8.).abs() < 1e-3);
+        assert!((dabs[1].previous[0] * 2. - 8.).abs() < 1e-3);
+        assert!((dabs[1].radii[0] * 2. - 24.).abs() < 1e-3);
+        assert!(((dabs[1].previous[0] + dabs[1].radii[0]) - 16.).abs() < 1e-3);
+        assert!(stroke.bounds.max.x - stroke.bounds.min.x >= 24. + 6.);
+
+        let (mut g_input, mut g_engine) = self::engine("queued gpen guide fill", 512, 512);
+        g_engine.set_instant_feedback(InstantFeedbackConfig { enabled: false, ..Default::default() }).unwrap();
+        g_engine.set_brush(brush.clone()).unwrap();
+        let curve = layer_core::GuideCurve::Ellipse {
+            center: Point { x: 256., y: 256. },
+            axis_a: Point { x: 100., y: 0. },
+            axis_b: Point { x: 0., y: 100. },
+        };
+        let to = 3.5 / (100.0_f64 / (8. * layer_core::CURVE_FILL_TOLERANCE_PX)).sqrt();
+        assert_eq!(curve.steps(0., to, layer_core::CURVE_FILL_TOLERANCE_PX), 4);
+        let p0 = curve.at(0.);
+        let p1 = curve.at(to);
+        g_engine.set_ruler_override(1, layer_core::RulerConstraint::curved(p0, curve, Some(0.)));
+        let g_down = PenEvent { surface_position: p0, pressure: 1., ..event(1, PenPhase::Down, p0.x) };
+        let g_mv = PenEvent { surface_position: p1, pressure: 1., ..event(2, PenPhase::Move, p1.x) };
+        let g_up = PenEvent { surface_position: p1, pressure: 1., ..event(3, PenPhase::Up, p1.x) };
+        g_input.push(g_down).unwrap();
+        g_engine.capture_queued_contact(g_down);
+        g_input.push(g_mv).unwrap();
+        g_engine.capture_queued_contact(g_mv);
+        g_engine.queue_ink_change(g_mv, StrokeInk { diameter: 24. });
+        g_input.push(g_up).unwrap();
+        g_engine.capture_queued_contact(g_up);
+        let mut later = brush;
+        later.diameter = 40.;
+        g_engine.set_brush(later).unwrap();
+        g_engine.render_frame().unwrap();
+
+        let g_stroke = g_engine.completed_stroke.as_ref().unwrap();
+        let changes = g_stroke.ink_changes.as_deref().unwrap();
+        assert_eq!(changes.len(), 5);
+        assert!((changes[0].1.diameter - 8.).abs() < 1e-4);
+        assert!((changes[1].1.diameter - 12.).abs() < 1e-4);
+        assert!((changes[2].1.diameter - 16.).abs() < 1e-4);
+        assert!((changes[3].1.diameter - 20.).abs() < 1e-4);
+        assert!((changes[4].1.diameter - 24.).abs() < 1e-4);
+        let q1 = g_stroke.points[1].position;
+        let q2 = g_stroke.points[2].position;
+        let near = |dabs: &[Dab], p: Point| *dabs.iter().find(|d| (d.center.x - p.x).hypot(d.center.y - p.y) < 1e-2).unwrap();
+        assert!((near(&g_engine.backend().persistent, q1).radii[0] * 2. - 12.).abs() < 1e-2);
+        assert!((near(&g_engine.backend().persistent, q2).radii[0] * 2. - 16.).abs() < 1e-2);
+        assert!((g_engine.backend().persistent.last().unwrap().radii[0] * 2. - 24.).abs() < 1e-2);
+    }
+
+    #[test]
+    fn swept_gpen_preserves_size_transition_endpoints_and_rest_changes_without_extra_dot() {
+        let mut brush = default_brush(DefaultBrushPreset::GPen);
+        brush.diameter = 20.;
+        brush.stabilization.strength = 0.;
+        brush.taper.mode = layer_core::TaperMode::Off;
+
+        let run = |samples: &[(f32, Option<f32>)]| {
+            let (mut input, mut engine) = engine("swept size", 256, 256);
+            engine.set_instant_feedback(InstantFeedbackConfig { enabled: false, ..Default::default() }).unwrap();
+            engine.set_brush(brush.clone()).unwrap();
+            for (i, &(x, change)) in samples.iter().enumerate() {
+                let phase = if i == 0 { PenPhase::Down } else if i + 1 == samples.len() { PenPhase::Up } else { PenPhase::Move };
+                let ev = PenEvent { surface_position: Point { x, y: 64. }, pressure: 1., ..event(i as u64 + 1, phase, x) };
+                input.push(ev).unwrap();
+                engine.capture_queued_contact(ev);
+                if let Some(d) = change { engine.queue_ink_change(ev, StrokeInk { diameter: d }); }
+            }
+            engine.render_frame().unwrap();
+            engine.backend().persistent.clone()
+        };
+
+        let moved = run(&[(0., None), (2., None), (4., None), (6., Some(40.)), (8., None)]);
+        let at_x = |dabs: &[Dab], x: f32| -> Vec<f32> {
+            dabs.iter().filter(|d| (d.center.x - x).abs() < 1e-3).map(|d| d.radii[0] * 2.).collect()
+        };
+        assert_eq!(at_x(&moved, 4.).len(), 1);
+        assert!((at_x(&moved, 4.)[0] - 20.).abs() < 1e-3, "preceding pose stays 20: {moved:?}");
+        assert_eq!(at_x(&moved, 6.).len(), 1);
+        assert!((at_x(&moved, 6.)[0] - 40.).abs() < 1e-3, "new endpoint is 40: {moved:?}");
+        assert!((moved.last().unwrap().radii[0] * 2. - 40.).abs() < 1e-3);
+
+        let rest_lift = run(&[(0., None), (2., None), (4., None), (4., Some(40.)), (4., None)]);
+        assert_eq!(at_x(&rest_lift, 4.).len(), 1, "rest change emits no extra dot: {rest_lift:?}");
+        assert!((at_x(&rest_lift, 4.)[0] - 20.).abs() < 1e-3);
+
+        let rest_depart = run(&[(0., None), (2., None), (4., None), (4., Some(40.)), (6., None), (8., None)]);
+        assert_eq!(at_x(&rest_depart, 4.).len(), 1, "rest before departure emits no extra dot: {rest_depart:?}");
+        assert!((at_x(&rest_depart, 4.)[0] - 20.).abs() < 1e-3);
+        assert_eq!(at_x(&rest_depart, 6.).len(), 1);
+        assert!((at_x(&rest_depart, 6.)[0] - 40.).abs() < 1e-3);
+    }
+
+    #[test]
     fn queued_ink_stroke_brush_change_and_stamp_stroke_never_share_a_packet() {
         for (split_steps, hold_captures) in [(false, false), (true, false), (true, true)] {
             let (mut input, mut engine) = engine("ink then stamp queued", 512, 512);
@@ -12527,16 +12756,18 @@ mod tests {
         })
     }
 
-    fn draw_tapered(
+    fn draw_tapered_after_push(
         engine: &mut CanvasEngine<RecordingRenderer>,
         input: &mut InputProducer<PenEvent>,
         events: &[PenEvent],
         every: usize,
+        mut after_push: impl FnMut(&mut CanvasEngine<RecordingRenderer>, usize, PenEvent),
         mut during: impl FnMut(&mut CanvasEngine<RecordingRenderer>, usize),
     ) -> Vec<(StrokeId, bool, bool, u32)> {
         let first = engine.backend.persistent_batches.len();
         for (i, sample) in events.iter().enumerate() {
             input.push(*sample).unwrap();
+            after_push(engine, i, *sample);
             if i % every == every - 1 || i + 1 == events.len() {
                 engine.render_frame_at(sample.timestamp_ns).unwrap();
                 during(engine, i);
@@ -12548,6 +12779,16 @@ mod tests {
             engine.render_frame_at(clock).unwrap();
         }
         engine.backend.persistent_batches[first..].to_vec()
+    }
+
+    fn draw_tapered(
+        engine: &mut CanvasEngine<RecordingRenderer>,
+        input: &mut InputProducer<PenEvent>,
+        events: &[PenEvent],
+        every: usize,
+        during: impl FnMut(&mut CanvasEngine<RecordingRenderer>, usize),
+    ) -> Vec<(StrokeId, bool, bool, u32)> {
+        draw_tapered_after_push(engine, input, events, every, |_, _, _| {}, during)
     }
 
     fn assert_matches_replay(engine: &mut CanvasEngine<RecordingRenderer>, live: &[(StrokeId, bool, bool, u32)]) {
@@ -12577,6 +12818,31 @@ mod tests {
             let width = |dab: &layer_render::Dab| dab.radii[0] * 2.;
             let persistent = &engine.backend.persistent;
             assert!(width(&persistent[0]) <= 0.15 * 18. && width(persistent.last().unwrap()) <= 0.15 * 18.);
+            assert_matches_replay(&mut engine, &live);
+
+            let (mut input, mut engine) = tapered_engine(taper, feedback);
+            let mut brush = engine.brush().clone();
+            brush.diameter = 8.;
+            engine.set_brush(brush).unwrap();
+            let live = draw_tapered_after_push(
+                &mut engine,
+                &mut input,
+                &circle(240),
+                4,
+                |engine, i, sample| {
+                    engine.capture_queued_contact(sample);
+                    if i == 121 { engine.queue_ink_change(sample, StrokeInk { diameter: 24. }); }
+                },
+                |_, _| {},
+            );
+            assert!(live.len() > 10, "changed slices are saved separately: {live:?}");
+            let stroke = engine.completed_stroke.as_ref().unwrap();
+            assert!(!stroke.taper_cuts.is_empty());
+            assert_eq!(stroke.ink_changes.as_deref(), Some(&[(120, StrokeInk { diameter: 8. }), (121, StrokeInk { diameter: 24. })][..]));
+            let persistent = &engine.backend.persistent;
+            let early = persistent[persistent.len() / 4].radii[0] * 2.;
+            let late = persistent[persistent.len() * 3 / 4].radii[0] * 2.;
+            assert!(late > early * 2.0, "second half widens 8->24: early={early} late={late}");
             assert_matches_replay(&mut engine, &live);
         }
     }

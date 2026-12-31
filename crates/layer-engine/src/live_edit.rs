@@ -783,9 +783,11 @@ pub(crate) fn resolve_live_brush_and_style(
     Some((brush, style))
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn stage_tapered_stroke(
     points: &[layer_core::StrokePoint],
     taper_cuts: &[u32],
+    ink_changes: &[(u32, layer_core::StrokeInk)],
     mut rests: &[(u32, u32)],
     pen_up: bool,
     brush: &BrushSnapshot,
@@ -803,6 +805,7 @@ pub(crate) fn stage_tapered_stroke(
     let mut staged_count = 0usize;
     for (index, &point) in points.iter().enumerate() {
         let end = index as u32 + 1;
+        generator.advance_ink(index, ink_changes, brush);
         if pen_up && end == count {
             generator.append_end(point, brush, &mut fed);
         } else {
@@ -856,7 +859,7 @@ fn generate_live_dabs(
         return Ok((dabs, Rect::EMPTY));
     }
     if crate::brush::tapers(brush) {
-        let mut replica = stage_tapered_stroke(points, taper_cuts, live_holds, pen_up, brush, &mut generator, Some(max_dabs))
+        let mut replica = stage_tapered_stroke(points, taper_cuts, &[], live_holds, pen_up, brush, &mut generator, Some(max_dabs))
             .ok_or(LiveEditNotice::TooManyDabs)?;
         let mut exceeded = false;
         replica.release(&generator, brush, Release::All, |slice| {

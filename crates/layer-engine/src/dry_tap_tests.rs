@@ -123,6 +123,94 @@ fn queued_correction_updates_the_shown_pen_up_lift() {
 }
 
 #[test]
+fn queued_correction_behind_up_keeps_gpen_size_change_and_matches_corrected_input() {
+    let setup = |name| {
+        let (input, mut engine) = engine(name, 2048, 512);
+        let mut brush = default_brush(DefaultBrushPreset::GPen);
+        brush.diameter = 8.;
+        brush.stabilization.strength = 1.;
+        engine.set_brush(brush).unwrap();
+        engine.set_instant_feedback(InstantFeedbackConfig { use_platform_prediction: false, ..Default::default() }).unwrap();
+        (input, engine)
+    };
+    let (mut input, mut engine) = setup("gpen corrected");
+    let mut last = event(1, PenPhase::Down, 100.);
+    let mut predicted_past_24 = false;
+    for index in 0..200u64 {
+        last = PenEvent {
+            sequence: index + 1,
+            timestamp_ns: 1_000_000_000 + index * 4_000_000,
+            phase: if index == 0 { PenPhase::Down } else { PenPhase::Move },
+            surface_position: Point { x: 100. + index as f32 * 4., y: 100. },
+            pressure: 0.7,
+            flags: if index == 199 { SampleFlags::ESTIMATED } else { SampleFlags::PRIMARY },
+            ..last
+        };
+        input.push(last).unwrap();
+        engine.capture_queued_contact(last);
+        if index == 190 { engine.queue_ink_change(last, StrokeInk { diameter: 24. }); }
+        dry_tap_frame(&mut engine, last.timestamp_ns);
+        if index >= 195 && engine.backend.preview.iter().any(|d| d.radii[0] * 2. > 12.) {
+            predicted_past_24 = true;
+        }
+    }
+    assert!(predicted_past_24, "prediction must extend the 24 px size");
+    let up = PenEvent {
+        sequence: last.sequence + 1,
+        timestamp_ns: last.timestamp_ns + 1_000_000,
+        phase: PenPhase::Up,
+        surface_position: Point { x: last.surface_position.x + 4., y: 100. },
+        pressure: 0.7,
+        flags: SampleFlags::PRIMARY,
+        ..last
+    };
+    let correction = PenEvent { pressure: 0.25, flags: SampleFlags::CORRECTION, ..last };
+    input.push(up).unwrap();
+    engine.capture_queued_contact(up);
+    input.push(correction).unwrap();
+    dry_tap_frame(&mut engine, up.timestamp_ns);
+    assert!(engine.pending_up.is_some());
+    assert!(!engine.backend.preview.is_empty());
+    dry_tap_frame(&mut engine, up.timestamp_ns + 20_000_000);
+    assert!((engine.builder.real_points()[199].pressure - 0.25).abs() < 1e-3);
+    let mut closed = None;
+    for ms in [52, 84, 116, 160, 220] {
+        dry_tap_frame(&mut engine, up.timestamp_ns + ms * 1_000_000);
+        closed = engine.completed_stroke.clone().or(closed);
+    }
+    let stroke = closed.expect("stroke must settle");
+    assert_eq!(stroke.ink_changes.as_deref(), Some(&[(189, StrokeInk { diameter: 8. }), (190, StrokeInk { diameter: 24. })][..]));
+
+    let (mut ref_input, mut ref_engine) = setup("gpen reference");
+    let mut ref_last = event(1, PenPhase::Down, 100.);
+    for index in 0..200u64 {
+        ref_last = PenEvent {
+            sequence: index + 1,
+            timestamp_ns: 1_000_000_000 + index * 4_000_000,
+            phase: if index == 0 { PenPhase::Down } else { PenPhase::Move },
+            surface_position: Point { x: 100. + index as f32 * 4., y: 100. },
+            pressure: if index == 199 { 0.25 } else { 0.7 },
+            flags: SampleFlags::PRIMARY,
+            ..ref_last
+        };
+        ref_input.push(ref_last).unwrap();
+        ref_engine.capture_queued_contact(ref_last);
+        if index == 190 { ref_engine.queue_ink_change(ref_last, StrokeInk { diameter: 24. }); }
+        dry_tap_frame(&mut ref_engine, ref_last.timestamp_ns);
+    }
+    let ref_up = PenEvent { pressure: 0.7, ..up };
+    ref_input.push(ref_up).unwrap();
+    ref_engine.capture_queued_contact(ref_up);
+    for ms in [0, 20, 52, 84, 116, 160, 220] {
+        dry_tap_frame(&mut ref_engine, ref_up.timestamp_ns + ms * 1_000_000);
+    }
+    assert_eq!(engine.backend.persistent, ref_engine.backend.persistent);
+    let mut replay = Vec::new();
+    DabGenerator::generate(&stroke, engine.document().composition().color.space, &mut replay);
+    assert_eq!(engine.backend.persistent, replay);
+}
+
+#[test]
 fn dry_tap_waits_for_real_release_and_ignores_prediction_pressure() {
     for preset in DRY_TAP_PRESETS { for feedback in [false, true] {
         let (mut input, mut engine) = engine("dry tap", 256, 256);

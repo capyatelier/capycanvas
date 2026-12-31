@@ -128,6 +128,7 @@ impl VectorStroke {
                 TipInput {
                     real,
                     pending: &real[self.finalized..],
+                    ink_changes: &[],
                     platform: builder.predicted_points(),
                     brush: &self.brush,
                     feedback: self.feedback,
