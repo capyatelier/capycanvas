@@ -1058,6 +1058,20 @@ impl AcceptedInputs {
         for read in self.iter().filter_map(|lease|lease.read.as_ref()) {if !read.source().encode(r,encoder,class)? {return Ok(false);}}
         Ok(true)
     }
+    pub(in crate::scene) fn load(&self,r:&mut WgpuRasterizer,encoder:&mut crate::submission::CommandEncoder,target:SourceTarget)->Result<std::collections::BTreeSet<[u32;2]>,GpuRasterError> {
+        let class=self.decode_class();
+        let pending=|result:Result<bool,GpuRasterError>|match result {Err(error) if error.is_preparation_pending()=>Ok(false),result=>result};
+        let mut waiting=Vec::new();
+        for read in self.iter().filter_map(|lease|lease.read.as_ref()).filter(|read|!read.recorded()) {
+            let mut decoded=true;
+            for tile in read.pending.iter().filter(|tile|!tile.recorded()) {decoded&=pending(tile.prepare(r,class))? && tile.ready();}
+            if !decoded || !pending(read.source().encode(r,encoder,class))? {waiting.push(&read.key);}
+        }
+        if waiting.is_empty() {return Ok(Default::default());}
+        Ok(self.decisions.0.iter().filter(|((id,..),(_,choices))|*id==target
+            && choices.iter().flatten().any(|choice|matches!(choice,Selected::Decoded(key) if waiting.iter().any(|held|held.matches(key)))))
+            .map(|((_,_,coordinate),_)|*coordinate).collect())
+    }
     pub(crate) fn raise(&mut self,r:&WgpuRasterizer,class:crate::residency::Class) {
         if self.class.is_some_and(|held|held<=class) {return;}
         self.class=Some(class);
@@ -1226,6 +1240,7 @@ impl WgpuRasterizer {
 }
 struct Read {key:Key,tile:RawTile,pending:Vec<Arc<PendingTile>>,assembly:Option<Arc<PaintBaseAssembly>>}
 impl Read {
+    fn recorded(&self)->bool {self.pending.iter().all(|tile|tile.recorded()) && self.assembly.as_ref().is_none_or(|assembly|assembly.recorded())}
     fn source(&self)->source_access::SourceRead {
         source_access::SourceRead::decoded(self.tile.clone(),self.pending.clone(),self.assembly.clone())
     }

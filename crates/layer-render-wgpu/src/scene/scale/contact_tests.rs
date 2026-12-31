@@ -3705,6 +3705,90 @@ fn a_cold_page_shows_its_own_paint_after_a_prediction_leaves_it() {
     }
 }
 
+fn held_over_stored_pages(tips:&[f32],divisor:u32,evict:bool,mut shown:impl FnMut(usize,&WgpuRasterizer)) {
+    let extent=[1024,512];
+    let pages=page_coordinates(PixelRect::full(extent)).collect::<Vec<_>>();
+    let doc=cold_paint(extent,crate::test_support::tiled_raster(document_at(extent).composition().color,&pages));
+    let (target,frame)=(primary_target(&doc),cold_frame(&doc,extent,divisor));
+    let style=crate::layer_tests::preset_style(DefaultBrushPreset::Paintbrush);
+    let mut r=renderer(&doc);
+    crate::test_support::submit_settled(&mut r,frame);
+    if evict {crate::test_support::evict_decoded_sources(&mut r);}
+    for (step,tip) in tips.iter().enumerate() {
+        let dabs=[material_dab(120.+2.*step as f32,128.,&style),material_dab(*tip,128.,&style)];
+        predicted_frame(&mut r,frame,target,&style,1,&dabs,step==0,0.01*(step+1) as f32);
+        shown(step,&r);
+        crate::test_support::complete(&r);
+    }
+}
+
+#[test]
+fn a_contact_shows_the_pages_it_has_while_others_load() {
+    for divisor in [8,4,1] {
+        let run=|evict:bool| {
+            let mut shown=Vec::new();
+            held_over_stored_pages(&[132.,132.,132.,132.,640.,640.,640.],divisor,evict,|step,r|if step>2 {
+                shown.push((r.scale_display.as_ref().unwrap().contact_id(),display_pixels(r)));
+            });
+            shown
+        };
+        let (cold,warm)=(run(true),run(false));
+        let (width,page)=((1024/divisor) as usize,(PAGE_SIZE/divisor) as usize);
+        let first=|pixels:&[[f32;4]]|pixels.chunks(width).take(page).flat_map(|row|&row[..page]).copied().collect::<Vec<_>>();
+        assert!(max_error(&first(&warm[1].1),&first(&warm[0].1))>0.01,"the stroke changes its first page as it reaches another");
+        assert!(max_error(&first(&cold[1].1),&first(&warm[1].1))<=2f32.powi(-12),"at 1/{divisor} the loaded page shows the stroke while the other page loads");
+        assert!(max_error(&cold[3].1,&warm[3].1)<=2f32.powi(-12),"at 1/{divisor} the other page follows");
+        assert!(cold[0].0.is_some() && cold.iter().all(|(contact,_)|*contact==cold[0].0),"at 1/{divisor} one contact holds the stroke");
+    }
+}
+
+struct StoredPhoto {doc:layer_core::Document,target:SourceTarget,photo:Arc<SourceImage>,style:layer_render::DabStyle}
+impl StoredPhoto {
+    const EXTENT:[u32;2]=[2048,512];
+    const TIPS:[f32;2]=[132.,1152.];
+    fn new()->Self {
+        let photo=rgba8_source(Self::EXTENT,|x,y|[(x/5) as u8,(y/3) as u8,140,255]);
+        let mut doc=document_at(Self::EXTENT);
+        let layer=paint_occurrence(&mut doc,"Photo",Some(photo.clone()));
+        set_root_entries(&mut doc,vec![layer]);
+        let target=doc.scene().source_target(layer).unwrap();
+        doc.working.occurrence=Some(layer);doc.working.target=Some(target);
+        Self {doc,target,photo,style:crate::layer_tests::preset_style(DefaultBrushPreset::Paintbrush)}
+    }
+    fn frame(&self,divisor:u32)->FramePacket<'_> {cold_frame(&self.doc,Self::EXTENT,divisor)}
+    fn settled(&self,divisor:u32)->WgpuRasterizer {let mut r=renderer(&self.doc);crate::test_support::submit_settled(&mut r,self.frame(divisor));r}
+    fn store(&self,coordinate:[u32;2])->crate::test_support::GatedStore {
+        let mut stored=(*self.photo).clone();stored.tiles.retain(|tile,_|*tile==coordinate);
+        crate::test_support::GatedStore::new(&layer_core::raster_storage::RetainedTiles::from_sources([&stored]),false)
+    }
+    fn stroke(&self,r:&mut WgpuRasterizer,divisor:u32,step:usize,tips:&[f32],lift:bool) {
+        let dabs=tips.iter().map(|x|material_dab(x+2.*step as f32,128.,&self.style)).collect::<Vec<_>>();
+        let bounds=dabs[1..].iter().fold(dabs[0].bounds(),|bounds,dab|bounds.union(dab.bounds()));
+        let batch=layer_render::DabBatch {dab_count:dabs.len() as u32,stroke_start:step==0,stroke_end:lift,..crate::test_support::dab_batch(self.target,self.style.clone(),bounds)};
+        let finished=layer_core::raster::RasterRevision::pending();
+        crate::test_support::submit_ready(r,FramePacket {dabs:&dabs,dab_batches:std::slice::from_ref(&batch),time_seconds:0.01*(step+1) as f32,
+            stamp_publication:lift.then_some((self.target,&finished)),..self.frame(divisor)}).unwrap();
+        crate::test_support::complete(r);
+    }
+}
+
+#[test]
+fn a_page_still_loading_when_its_contact_ends_is_drawn_again() {
+    let (canvas,divisor)=(StoredPhoto::new(),4);let view=canvas.frame(divisor).view;
+    let [warm,cold]=[false,true].map(|cold| {
+        let mut r=canvas.settled(divisor);
+        let store=cold.then(|| {let store=canvas.store([4,0]);crate::test_support::evict_decoded_sources(&mut r);store});
+        for step in 0..4 {canvas.stroke(&mut r,divisor,step,&StoredPhoto::TIPS[..2.min(step+1)],false);}
+        assert!(r.scale_display.as_ref().unwrap().contact_id().is_some(),"a contact holds the stroke");
+        canvas.stroke(&mut r,divisor,4,&StoredPhoto::TIPS[..1],true);
+        if let Some(store)=&store {store.gate.release();}
+        crate::test_support::finish_pending(&mut r,view).unwrap();
+        display_pixels(&r)
+    });
+    let error=max_error(&cold,&warm);
+    assert!(error<=2f32.powi(-12),"the page that arrived after its contact ended shows the stroke: {error}");
+}
+
 #[test]
 fn a_contact_ends_after_a_frame_it_could_not_compose_is_discarded() {
     let extent=[1024,512];

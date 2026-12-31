@@ -794,8 +794,8 @@ impl Cache {
         reduced.extend(&contact.refill);
         let mut inputs=std::mem::take(&mut contact.inputs);
         let cells=std::mem::take(&mut contact.cells);
-        let stale=std::mem::take(&mut contact.stale);
-        let stamp_stale_slots=std::mem::take(&mut contact.stamp_stale_slots);
+        let mut stale=std::mem::take(&mut contact.stale);
+        let mut stamp_stale_slots=std::mem::take(&mut contact.stamp_stale_slots);
         let mut baselines=std::mem::take(&mut contact.baselines);
         let cell_reads=std::mem::take(&mut contact.cell_reads);
         let tip=pointwise_reach(packet,plan,&contact.frame,target,contact.drawn_directly,&[DabBatchKind::Preview]);
@@ -816,8 +816,21 @@ impl Cache {
             Witness {contact:id,reads:reads.clone(),versions:versions.clone(),stamp,
                 predicted:reads.iter().any(|read|predicted.iter().chain(stamp_preview_now.iter()).any(|tile|!page_rect(*tile).intersect(*read).is_empty())),tip}
         });
-        let reductions=contact.level.into_iter().flat_map(|level|reductions(&scene.scale_sources.entries[&target],r,target,level,&reduced))
+        let mut reductions=contact.level.into_iter().flat_map(|level|reductions(&scene.scale_sources.entries[&target],r,target,level,&reduced))
             .filter_map(|(key,region,tile)|contact.pages.get(&key).map(|page|(key,region,tile,page.clone()))).collect::<Vec<_>>();
+        let loading=if reductions.is_empty() {Ok(BTreeSet::new())}else {inputs.load(r,encoder,target)};
+        let (wet,extent)=(contact.guard.watercolor.is_some(),packet.scene.target_extent(target));
+        let (mut late,mut absent)=(BTreeSet::new(),BTreeSet::new());
+        if let Ok(loading)=&loading && !loading.is_empty() {reductions.retain(|(_,_,tile,_)| {
+            let native=|tile:[u32;2]|native_tiles(page_rect(tile).into(),frame.phase,extent);
+            let blocked=members(wet,std::iter::once(*tile)).into_iter().flat_map(native).any(|tile|loading.contains(&tile));
+            if blocked {
+                if contact.refill.contains(tile) {&mut absent}else {&mut late}.extend(native(*tile));
+                contact.written.remove(tile);
+                stale.entry(*tile).or_insert_with(|| {stamp_stale_slots.insert(*tile,0xffff);page_rect(*tile)});
+            }
+            !blocked
+        });}
         let recorded=contact.guard.watercolor.is_none() && frame.phase==[0;2] && !r.has_stamp_overlay(target) && !(r.preview_contribution && r.has_preview_layer(target));
         let mut parts=stale.clone();
         let witnessed=reductions.iter().map(|(_,_,tile,_)| {
@@ -833,6 +846,7 @@ impl Cache {
         for &tile in &contact.refill {slot_masks.insert(tile,0xffff);}
         let start=scene.jobs.len();
         let result=(|| {
+            loading?;
             let handle=packet.scene.source_owner(target).ok_or(GpuRasterError::NotReady)?;
             let mut reads=Unit::default();
             let mut grouped: Vec<(&pages::Key, &pages::Held, Vec<[u32; 2]>)> = Vec::new();
@@ -859,10 +873,13 @@ impl Cache {
                 result?;
             }
             let input=self.input_plan(packet.scene);
-            let mut units=Vec::new();let mut composed=Vec::new();let mut blocked=Vec::new();let mut fresh=Vec::new();
+            let mut units=Vec::new();let mut composed=Vec::new();let mut blocked=Vec::new();let mut fresh=Vec::new();let mut lagging=Vec::new();
             for (region,(drawn,lag)) in composes.into_iter().zip(shown) {
                 let start=scene.jobs.len();let mut unit=Unit::default();
                 let cell=[region.min_x()/span,region.min_y()/span];
+                let reads=|tiles:&BTreeSet<[u32;2]>|!tiles.is_empty() && cell_reads.get(&cell).is_none_or(|reads|reads.iter().any(|read|touches_any(*read,tiles)));
+                if reads(&absent) {blocked.push(region);continue;}
+                let lags=reads(&late);
                 let before=baselines.remove(&cell);
                 let result=(|| {
                     let (_,declared,node)=cells.iter().find(|(cell,..)|*cell==region).ok_or(GpuRasterError::Invariant("a contact cell has no declared inputs"))?;
@@ -888,9 +905,10 @@ impl Cache {
                         if let Some(texels)=texels {crop(&mut scene.jobs[start..],texels);}
                         if let Some((stroked,reads))=now {fresh.push((cell,stroked,reads));}
                         let written=texels.map_or(region,|[x,y,width,height]|display_mips::texel_to_doc(PixelRect::new(x,y,x+width,y+height),[region.min_x(),region.min_y()],plan.level,region));
-                        for write in &mut unit.window {write.witness=witness(cell); write.region=written;}
+                        for write in &mut unit.window {write.witness=witness(cell).filter(|_|!lags); write.region=written;}
                         unit.work=scene.planned_work(start);units.push(unit);
                         composed.push((written,lag.map_or(written,|lag|written.intersect(lag))));
+                        if lags {lagging.push(region);}
                     },
                     Err(GpuRasterError::NotReady|GpuRasterError::Waiting(_)|GpuRasterError::NotPublished|GpuRasterError::SourceWorkingSetExceeded)=>{scene.discard_jobs_from(start);blocked.push(region);},
                     Err(error)=>return Err(error),
@@ -900,6 +918,8 @@ impl Cache {
             let encoded = self.encode_units(scene,r,encoder,units);
             if let Some(phase) = compose_phase { r.telemetry.phase_end(phase, encoder); }
             encoded?;
+            if !lagging.is_empty() {self.invalidate_cells(lagging.iter().flat_map(|region:&PixelRect|self.reached_cells((*region).into())).collect(),None);}
+            blocked.extend(lagging);
             Ok((composed,blocked,fresh))
         })();
         let contact=self.gesture.as_mut().expect("live contact");
