@@ -172,11 +172,9 @@ Runs brushes, layers and filters as fused GPU shaders, built for 120+ fps drawin
 
 - Front-buffer drawing for lower pen latency on eligible Android devices
 - Pen prediction that draws ahead of the tip
-- Pencil strokes at 120+ updates per second, even on a budget tablet
-- Every brush runs in compute shaders, wet paint mixing included
 - Adjacent filters, masks and opacity fused into one shader, to save memory bandwidth
 - Filter sliders respond without recompiling a shader
-- Cached layers above and below the active one, so a stroke on 32 layers costs the same as on 8 (Normal blend mode)
+- Same stroke cost on 8 or 32 Normal-mode layers
 - One engine on Vulkan, Direct3D 12, Metal and WebGPU, written in Rust on `wgpu`
 
 ### Brush engine
@@ -191,19 +189,18 @@ Simulates pressure, paper grain and wet paint as you draw.
   </picture>
 </p>
 
-- One contact model for pencil, chalk and ink
+- Paper grain that fills in with pressure
 - Continuous pencil strokes, with no stamp spacing
-- Tilt shading with the point, edge and side of the tip
 - Tile-binned GPU stamping
 - Shaders specialized by brush features
 - Brush textures that flow along the stroke
-- Color pickup across a 64×64 brush tip
+- Adaptive stamp resolution, within 2/255 error
+- Color pickup that varies across the brush tip
 - Kubelka–Munk pigment mixing
 - Lattice Boltzmann watercolor
+- MacCormack advection for sharp pigment edges
 - Dark edges where washes dry
-- Only wet tiles simulated
-- Simulation paced by measured GPU time
-- Adaptive stamp resolution, within 2/255 error
+- Sparse watercolor simulation, paced by measured GPU time
 
 ### ctk, our interface toolkit
 
