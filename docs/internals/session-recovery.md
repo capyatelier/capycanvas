@@ -225,13 +225,10 @@ closes a row, and explicit validated `remap` changes runtime identities while
 preserving durable keys when restoration races with new work.
 
 The shared [`SessionStore`](../../crates/layer-core/src/package/session_store.rs)
-appends compressed resources to packs of about 64 MiB, synchronizes each touched
-pack, then publishes generation metadata and a checksummed, sequenced head slot. Oversized
-resources have dedicated sealed packs. Generation metadata contains the unchanged
-private session plus resource locations and each pack's committed extent. Readers
-validate ranges and checksums and share immutable file handles; later appends never
-overwrite earlier ranges. Failed appends can leave unused tails. Legacy resource
-files remain readable, and portable `.capy` files keep their existing layout.
+writes packs, generations and head slots.
+[Saving and history](saving.md#a-checkpoint-that-can-be-cut-anywhere) explains
+their order, how the newest complete state is found and how packs are reclaimed.
+Legacy resource files remain readable.
 
 Native pressure storage uses this same writer through `SessionStore::make_durable`.
 Tiles retain leased locations after synchronization; live, history and capture
@@ -240,11 +237,8 @@ locations, including aliased tile identities. Unreachable unheaded packs are
 collected when the store opens after a crash. Native range reads use the bounded
 `tile_io` queue and its [read cache](memory.md#a-tile-whose-bytes-can-move); Pending reads wake existing
 preparation workers, and input ranges remain leased through decode.
-The head retains current and previous generation identities and SHA-256 checksums
-of their exact metadata bytes. Decode and cleanup verify these checksums before
-using metadata references. Interrupted publication leaves
-a complete old or new checkpoint; validated fallback after corruption is treated
-as recovery. Unsupported authored data remains unavailable until its requirements
+Opening the previous generation after corruption is treated as recovery.
+Unsupported authored data remains unavailable until its requirements
 are satisfied. Membership has no previous-generation fallback, which
 would resurrect deliberately closed drawings. Web window lists and the list of
 put-away drawings write the same head into both slots, so either slot may be lost.

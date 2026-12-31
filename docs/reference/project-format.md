@@ -92,6 +92,7 @@ Web workers use the shared resource transfer and stream to private browser
 storage before publication, preserving the original Blob for unsupported files.
 
 Recovery publication is separate from manual-save acknowledgement.
+[Saving and history](../internals/saving.md) explains how both are written.
 [`Editor::capture_session`](../../crates/layer-core/src/package/session.rs)
 freezes working state, bounded Undo/Redo and edit/stroke identities alongside the
 artwork capture. Workers encode private complete checkpoint metadata with shared

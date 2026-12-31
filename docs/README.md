@@ -27,7 +27,8 @@ One page owns the design of each engine.
 | [Stored pixels](internals/rendering.md#stored-pixels-and-the-viewport) | Layer pages, formats, layer extents and merges. |
 | [Zoomed-out composition](rendering/display-composition.md) | Blending at screen resolution, and where it differs from exact pixels. |
 | [Documents and undo](internals/documents.md) | What a drawing records, and how edits and history share it. |
-| [Session recovery](internals/session-recovery.md) | Checkpoints that survive a crash halfway through a write. |
+| [Saving and history](internals/saving.md) | Checkpoints that survive a crash halfway through a write, undo by swapping, and the `.capy` file. |
+| [Session recovery](internals/session-recovery.md) | What a session keeps, who owns it, and how each platform restores it. |
 | [PSD and Clip Studio files](reference/psd-and-clip.md) | How each layer, effect and object maps in both directions. |
 
 ### Rendering
@@ -56,6 +57,7 @@ One page owns the design of each engine.
 | [Blenders](reference/gpu-brush-engine.md) | Read and write rules for brushes that depend on the canvas. |
 | [Watercolor](internals/watercolor.md) | Two coupled solvers, pinned edges, pigment flux and exact brush totals. |
 | [Pigment and wetness](reference/painterly-paint-state.md) | Paint load, brush settings and what a layer saves. |
+| [Brush import](internals/brush-import.md) | Converting units, curves, textures and second tips, and reading untrusted files. |
 | [Rulers and symmetry](internals/rulers.md) | Choosing a line, curved guides, copies that meet, and perspective grids. |
 | [Healing and cloning](internals/healing.md) | The membrane, its fixed-pass solver, source search and stroke-start copies. |
 | [Liquify](internals/liquify.md) | One composed coordinate map over the original pixels. |
