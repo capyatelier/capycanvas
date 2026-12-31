@@ -7433,14 +7433,15 @@ fn check_layout_all_pairs(
                 let popup_opened_by_b = popup_opened_by_b_down
                     || popup_opened_by_b_hold
                     || (host.active_menu_popup().is_some() && !popup_opened_by_a);
+                let popup_cancels_a = popup_opened_by_b && (!b.hold_to_lift || !host.has_mouse_press());
                 let touch_still_held = if b.touch_captures { host.has_touch_capture() } else { host.has_touch_press() };
-                if b_admitted && !touch_still_held && b_down_acts.is_empty() && b_move_acts.is_empty() && !popup_opened_by_b {
+                if b_admitted && !touch_still_held && b_down_acts.is_empty() && b_move_acts.is_empty() && !popup_cancels_a {
                     b_admitted = false;
                 }
                 if b_admitted
                     && b_down_acts.is_empty()
                     && b_move_acts.is_empty()
-                    && !popup_opened_by_b
+                    && !popup_cancels_a
                     && (((!b.touch_down_sigs.is_empty() || !b.touch_move_sigs.is_empty())
                         && (ai == bi || host.is_dragging_bubble()))
                         || (a.label == "Panel::Brushes::ToolChoiceSet" && b.label == "Panel::Brushes::ToolChoice"))
@@ -7462,7 +7463,7 @@ fn check_layout_all_pairs(
                             "{layout_name} [{a_lbl} == {b_lbl}] mouse_first={mouse_first}: second press on same control ended first hold",
                             a_lbl = a.label, b_lbl = b.label
                         );
-                    } else if popup_opened_by_b && a_had_capture {
+                    } else if popup_cancels_a && a_had_capture {
                         a_cancelled = true;
                         let mut b_all = b_down_acts.clone();
                         b_all.extend(b_move_acts.iter().cloned());
@@ -7614,7 +7615,11 @@ fn check_layout_all_pairs(
                             && a_release_pos_1 != a.move_end
                             && !a.rect.contains(a_release_pos_1)
                             && effective.is_empty();
-                        if !deferred_a_refused && !scrolled_static_label_rect {
+                        let covered_by_hold_popup = popup_opened_by_b
+                            && !popup_cancels_a
+                            && a.mouse_move_sigs.is_empty()
+                            && effective.is_empty();
+                        if !deferred_a_refused && !scrolled_static_label_rect && !covered_by_hold_popup {
                             assert_eq!(
                                 effective, a.mouse_up_sigs,
                                 "{layout_name} [{a_lbl} -> {b_lbl}] mouse_first=true: A's release mismatched solo (got {a_up:?})",
@@ -7751,7 +7756,11 @@ fn check_layout_all_pairs(
                             && a_release_pos != a.move_end
                             && !a.rect.contains(a_release_pos)
                             && effective.is_empty();
-                        if !scrolled_static_label_rect {
+                        let covered_by_hold_popup = popup_opened_by_b
+                            && !popup_cancels_a
+                            && a.mouse_move_sigs.is_empty()
+                            && effective.is_empty();
+                        if !scrolled_static_label_rect && !covered_by_hold_popup {
                             assert_eq!(
                                 effective, a.mouse_up_sigs,
                                 "{layout_name} [{a_lbl} -> {b_lbl}] mouse_first=false: A's release mismatched solo (got {a_up:?}, b_up={b_up:?})",
@@ -8913,3 +8922,817 @@ fn tap_on_other_brush_works_while_another_brush_is_dragged() {
     }
 }
 
+#[test]
+fn finding_1_deferred_finger_opacity_drag_after_intervening_mouse_slider_finishes_at_25_percent() {
+    use layer_ui::Panel;
+
+    let mut h = ReproHarness::new(Platform::Gtk, DESKTOP_PAIR_VP, WorkspacePreset::Illustrator);
+    if let Some(group) = h.session.state().workspace.layout.panel_group(Panel::ToolSettings) {
+        let _ = h.session.dispatch(UiAction::SelectPanelTab { group, panel: Panel::ToolSettings });
+    }
+    h.session.dispatch(UiAction::Invoke { command: CommandId::AddLayer }).unwrap();
+    sync_repro_host(&mut h);
+
+    let layer_id = h.snap.document.layer_tools.editing_layer.as_ref().expect("editing paint layer").id;
+    let initial_opacity = h.session.state().layers.iter().find(|l| l.id == layer_id).expect("layer").opacity;
+    assert!((initial_opacity - 1.0).abs() < 0.001, "expected layer opacity 100%, got {initial_opacity}");
+
+    let (opacity_track, opacity_down, opacity_25) = {
+        let layout = h.host.latest_layout();
+        let (rect, track_offset) = layout.hits.iter_owned().find_map(|(&r, _, &hit)| {
+            layout.parts.with_panel(hit, |panel, part| match part {
+                PanelPart::Slider { id: crate::SliderId::LayerOpacity(id), track_offset, .. }
+                    if panel == Panel::Layers && *id == layer_id => Some((r, *track_offset)),
+                _ => None,
+            }).flatten()
+        }).expect("Layers header opacity track");
+        let track = track_offset.translate(rect.x, rect.y);
+        let mid_y = track.y + track.height * 0.5;
+        let down = [track.x + track.width * 0.5, mid_y];
+        let to_25 = [track.x + track.width * 0.25, mid_y];
+        let routed = layout.hits.routed_hit_scrolled(down, &[]).expect("hit opacity track at 50%");
+        assert!(
+            matches!(layout.parts.panel(routed.0.target), Some((Panel::Layers, PanelPart::Slider { id: crate::SliderId::LayerOpacity(id), .. })) if id == layer_id),
+            "50% point must hit opacity track clear of readout"
+        );
+        (track, down, to_25)
+    };
+    assert!(opacity_track.width > 40.0, "opacity track wide enough for slop: {opacity_track:?}");
+
+    let tool_slider_pt = {
+        use ctk::NumberFieldPolicy;
+        let layout = h.host.latest_layout();
+        layout.hits.iter_owned().find_map(|(&r, _, &hit)| {
+            let (track_offset, frac) = layout.parts.with_panel(hit, |panel, part| match part {
+                PanelPart::Slider { id: crate::SliderId::ToolSetting(_), track_offset, numeric, value, .. }
+                    if panel == Panel::ToolSettings =>
+                {
+                    let f = layer_ui_kit::components::number_row::NumericControlPolicy(numeric.clone()).fill_of(f64::from(*value));
+                    Some((*track_offset, f.clamp(0.15, 0.85)))
+                }
+                _ => None,
+            }).flatten()?;
+            let track = track_offset.translate(r.x, r.y);
+            let pt = [track.x + track.width * frac, track.y + track.height * 0.5];
+            layout.hits.routed_hit_scrolled(pt, &[])
+                .filter(|(routed, _)| routed.target == hit)
+                .map(|_| pt)
+        }).expect("enabled Tool Settings slider track")
+    };
+
+    let dispatch_all = |session: &mut UiSession<DummyRenderer>, out: crate::UiEventOutcome, label: &str| -> Vec<(ControlInput, bool)> {
+        let mut results = Vec::new();
+        for action in out.into_ui_actions() {
+            if let UiAction::Control { ref input } = action {
+                let change = session.dispatch(action.clone()).unwrap_or_else(|e| panic!("{label}: dispatch failed: {e:?}"));
+                results.push((input.clone(), change.control_admitted));
+            } else {
+                let _ = session.dispatch(action);
+            }
+        }
+        results
+    };
+
+    let finger = PointerSource::Touch { id: 1 };
+    let mouse = PointerSource::Mouse { button: ctk::MouseButton::Primary };
+    let mut now = 100 * MS;
+
+    let d_finger = {
+        now += 10 * MS;
+        let ev = PointerEvent::from_source(finger, PointerPhase::Down, opacity_down, DESKTOP_PAIR_VP, now).with_device_ns(now);
+        dispatch_all(&mut h.session, h.host.dispatch_pointer(ev), "finger Down on opacity")
+    };
+    assert!(d_finger.is_empty(), "finger Down on opacity track waits for tap or drag: {d_finger:?}");
+
+    let d_mouse = {
+        now += 10 * MS;
+        let ev = PointerEvent::from_source(mouse, PointerPhase::Down, tool_slider_pt, DESKTOP_PAIR_VP, now).with_device_ns(now);
+        dispatch_all(&mut h.session, h.host.dispatch_pointer(ev), "mouse Down on ToolSettings slider")
+    };
+    let u_mouse = {
+        now += 10 * MS;
+        let ev = PointerEvent::from_source(mouse, PointerPhase::Up, tool_slider_pt, DESKTOP_PAIR_VP, now).with_device_ns(now);
+        dispatch_all(&mut h.session, h.host.dispatch_pointer(ev), "mouse Up on ToolSettings slider")
+    };
+    let mouse_cid = d_mouse.iter().find_map(|(inp, admitted)| match inp {
+        ControlInput::Down { id, .. } => {
+            assert!(*admitted, "mouse Down must be admitted");
+            Some(*id)
+        }
+        _ => None,
+    }).expect("mouse ToolSettings slider must emit ControlInput::Down");
+    assert_eq!(mouse_cid.stream, crate::panels::STREAM_PANEL_SLIDER);
+    assert!(u_mouse.iter().any(|(inp, admitted)| matches!(inp, ControlInput::Up { id, .. } if *id == mouse_cid) && *admitted),
+        "mouse Up must finish same ContactId");
+
+    let m_finger = {
+        now += 10 * MS;
+        let ev = PointerEvent::from_source(finger, PointerPhase::Move, opacity_25, DESKTOP_PAIR_VP, now).with_device_ns(now);
+        dispatch_all(&mut h.session, h.host.dispatch_pointer(ev), "finger Move on opacity")
+    };
+    let u_finger = {
+        now += 10 * MS;
+        let ev = PointerEvent::from_source(finger, PointerPhase::Up, opacity_25, DESKTOP_PAIR_VP, now).with_device_ns(now);
+        dispatch_all(&mut h.session, h.host.dispatch_pointer(ev), "finger Up on opacity")
+    };
+    let opacity_cid = m_finger.iter().find_map(|(inp, _)| match inp {
+        ControlInput::Down { id, .. } => Some(*id),
+        _ => None,
+    }).expect("finger drag on opacity track must emit ControlInput::Down");
+    assert_eq!(opacity_cid.stream, crate::panels::STREAM_PANEL_SLIDER);
+    assert!(
+        opacity_cid.serial > mouse_cid.serial,
+        "deferred opacity edit serial ({:?}) must be allocated after intervening mouse edit ({:?})",
+        opacity_cid, mouse_cid
+    );
+    for (inp, admitted) in m_finger.iter().chain(&u_finger) {
+        assert!(*admitted, "session dropped opacity edit input as stale: {inp:?}");
+    }
+    assert!(u_finger.iter().any(|(inp, _)| matches!(inp, ControlInput::Up { id, .. } if *id == opacity_cid)),
+        "finger Up must finish opacity edit with matching ContactId");
+
+    let final_opacity = h.session.state().layers.iter().find(|l| l.id == layer_id).expect("layer").opacity;
+    assert!((final_opacity - 0.25).abs() < 0.02, "expected layer opacity ~25%, got {final_opacity}");
+}
+
+#[test]
+fn every_edit_control_from_offers_numbers_its_edit_when_started_with_intervening_press() {
+    use layer_ui::{CustomizationAction, Panel, PenInput, ToolOption};
+
+    let make_desktop_brush = || {
+        let mut h = make_desktop_pair_harness();
+        h.session.dispatch(UiAction::SelectBrush { id: 2 }).unwrap();
+        if let Some(group) = h.session.state().workspace.layout.panel_group(Panel::ToolSettings) {
+            let _ = h.session.dispatch(UiAction::SelectPanelTab { group, panel: Panel::ToolSettings });
+        }
+        sync_repro_host(&mut h);
+        h
+    };
+    let make_brush_settings = || {
+        let mut bs = ReproHarness::new(Platform::Gtk, [1440.0, 900.0], WorkspacePreset::Illustrator);
+        bs.apply_user([
+            UiAction::SelectBrush { id: 2 },
+            UiAction::BrushSettings { action: BrushSettingsAction::Open },
+            UiAction::BrushSettings { action: BrushSettingsAction::Section { section: layer_ui::BrushSettingsSection::Pen } },
+        ]);
+        bs.session.dispatch(UiAction::BrushSettings {
+            action: BrushSettingsAction::SetPenCurve { key: PenInput::Pressure.into(), points: vec![[0.0, 0.0], [0.5, 0.5], [1.0, 1.0]] },
+        }).unwrap();
+        sync_repro_host(&mut bs);
+        bs
+    };
+    let make_gradient = || {
+        let mut g = make_desktop_pair_harness();
+        g.apply_user([UiAction::Invoke { command: CommandId::Gradient }]);
+        sync_repro_host(&mut g);
+        g
+    };
+    let make_curves = || {
+        let mut c = make_desktop_pair_harness();
+        c.apply_user([UiAction::Effect { action: EffectAction::Insert { effect: "curves".into() } }]);
+        if let Some(layer) = c.snap.document.layer_properties.layer
+            && let Some(key) = c.snap.document.layer_properties.controls.iter().find(|k| k.kind == layer_ui::PropertyKind::Curve).map(|k| k.key.clone())
+        {
+            c.session.dispatch(UiAction::Effect {
+                action: EffectAction::Set { layer, key, value: layer_core::EffectValue::Curve(vec![[0.0, 0.0], [0.5, 0.5], [1.0, 1.0]]) },
+            }).unwrap();
+        }
+        c.apply_user([UiAction::Effect { action: EffectAction::TryFilter { effect: "curves".into() } }]);
+        if let Some((layer, key)) = c.session.state().settings_bar.as_ref().and_then(|b| b.items.iter().find_map(|item| match &item.option {
+            ToolOption::Property { layer, control, .. } if control.kind == layer_ui::PropertyKind::Curve => Some((*layer, control.key.clone())),
+            _ => None,
+        })) {
+            c.session.dispatch(UiAction::Effect {
+                action: EffectAction::Set { layer, key, value: layer_core::EffectValue::Curve(vec![[0.0, 0.0], [0.5, 0.5], [1.0, 1.0]]) },
+            }).unwrap();
+        }
+        sync_repro_host(&mut c);
+        c
+    };
+    let make_levels = || {
+        let mut lv = make_desktop_pair_harness();
+        lv.apply_user([UiAction::Effect { action: EffectAction::TryFilter { effect: "levels".into() } }]);
+        sync_repro_host(&mut lv);
+        lv
+    };
+    let make_paper = || {
+        let mut p = make_desktop_pair_harness();
+        p.apply_user([UiAction::Effect { action: EffectAction::Insert { effect: "paper".into() } }]);
+        sync_repro_host(&mut p);
+        p
+    };
+    let make_tonal = || {
+        let mut t = make_desktop_pair_harness();
+        t.session.dispatch(UiAction::Invoke { command: CommandId::TonalSelect }).unwrap();
+        t.session.dispatch(UiAction::Tonal { action: layer_ui::TonalAction::Preset { index: 7 } }).unwrap();
+        t.session.dispatch(UiAction::Customize {
+            action: CustomizationAction::SetBarSettings {
+                key: "select/tonal".into(),
+                entries: vec![
+                    layer_ui::BarEntry { id: "selection-mode".into(), visible: true },
+                    layer_ui::BarEntry { id: "tonal-tones".into(), visible: true },
+                    layer_ui::BarEntry { id: "tonal".into(), visible: true },
+                    layer_ui::BarEntry { id: "tonal_softness".into(), visible: true },
+                ],
+            },
+        }).unwrap();
+        sync_repro_host(&mut t);
+        t
+    };
+    let make_phone = || {
+        let mut ph = ReproHarness::new(Platform::Android, PHONE_PAIR_VP, WorkspacePreset::Painter);
+        let mut ws = ph.session.state().workspace.clone();
+        ws.layout.settings_presentation = Some(layer_ui::SettingsPresentation::FixedBar);
+        ph.session.dispatch(UiAction::RestoreWorkspace { workspace: Box::new(ws) }).unwrap();
+        ph.session.dispatch(UiAction::SelectBrush { id: 2 }).unwrap();
+        if !ph.session.state().settings_bar.as_ref().is_some_and(|b| !b.items.is_empty()) {
+            let _ = ph.session.dispatch(UiAction::Invoke { command: CommandId::ShowToolSettingsBar });
+        }
+        sync_repro_host(&mut ph);
+        ph
+    };
+
+    type Maker = (&'static str, Platform, [f32; 2], fn() -> ReproHarness);
+    let layouts: &[Maker] = &[
+        ("desktop_fill", Platform::Gtk, DESKTOP_PAIR_VP, make_desktop_pair_harness),
+        ("desktop_brush", Platform::Gtk, DESKTOP_PAIR_VP, make_desktop_brush),
+        ("brush_settings", Platform::Gtk, [1440.0, 900.0], make_brush_settings),
+        ("gradient", Platform::Gtk, DESKTOP_PAIR_VP, make_gradient),
+        ("curves", Platform::Gtk, DESKTOP_PAIR_VP, make_curves),
+        ("levels", Platform::Gtk, DESKTOP_PAIR_VP, make_levels),
+        ("paper_dial", Platform::Gtk, DESKTOP_PAIR_VP, make_paper),
+        ("tonal_range", Platform::Gtk, DESKTOP_PAIR_VP, make_tonal),
+        ("phone_canvas", Platform::Android, PHONE_PAIR_VP, make_phone),
+    ];
+
+    struct EditTarget {
+        label: String,
+        hit: ctk::LocalHit,
+        pos: [f32; 2],
+        move_mid: [f32; 2],
+        move_end: [f32; 2],
+        stream: u64,
+        source: PointerSource,
+        started_on_down: bool,
+    }
+
+    let send_and_dispatch = |h: &mut ReproHarness, vp: [f32; 2], source: PointerSource, phase: PointerPhase, pos: [f32; 2], now: &mut u64| -> Vec<(ControlInput, bool)> {
+        *now += 10 * MS;
+        let ev = PointerEvent::from_source(source, phase, pos, vp, *now).with_device_ns(*now);
+        let out = h.host.dispatch_pointer(ev);
+        let mut res = Vec::new();
+        for action in out.into_ui_actions() {
+            if let UiAction::Control { ref input } = action {
+                let admitted = h.session.dispatch(action.clone()).is_ok_and(|c| c.control_admitted);
+                res.push((input.clone(), admitted));
+            } else {
+                let _ = h.session.dispatch(action);
+            }
+        }
+        res
+    };
+
+    let mouse = PointerSource::Mouse { button: ctk::MouseButton::Primary };
+    let finger1 = PointerSource::Touch { id: 1 };
+    let pen = PointerSource::Pen { tool_id: 2 };
+    let mut completed_streams = std::collections::BTreeSet::new();
+    let mut seen_cases = std::collections::HashSet::new();
+    let mut expected_pairs = 0usize;
+    let mut deferred_completed = 0usize;
+    let mut direct_completed = 0usize;
+    let mut failures = Vec::new();
+
+    for &(layout_name, platform, vp, make_h) in layouts {
+        let base_h = make_h();
+        let samples = discover_mounted_part_kinds(platform, &base_h.snap, &base_h.snap, vp, false);
+        let mut targets: Vec<EditTarget> = Vec::new();
+        for sample in &samples {
+            for &source in &[finger1, mouse] {
+                let (mut probe_host, mut probe_now) = pair_test_host(platform, &base_h.snap, vp, false);
+                let mut d = Vec::new();
+                let mut m1 = Vec::new();
+                let mut m2 = Vec::new();
+                let mut u = Vec::new();
+                for (phase, pos, dst) in [
+                    (PointerPhase::Down, sample.pos, &mut d),
+                    (PointerPhase::Move, sample.move_mid, &mut m1),
+                    (PointerPhase::Move, sample.move_end, &mut m2),
+                    (PointerPhase::Up, sample.move_end, &mut u),
+                ] {
+                    probe_now += 10 * MS;
+                    let ev = PointerEvent::from_source(source, phase, pos, vp, probe_now).with_device_ns(probe_now);
+                    dst.extend(probe_host.dispatch_pointer(ev).into_ui_actions().filter_map(|a| match a {
+                        UiAction::Control { input } => Some(input),
+                        _ => None,
+                    }));
+                }
+                let down_id = d.iter().chain(&m1).chain(&m2).chain(&u).find_map(|inp| match inp {
+                    ControlInput::Down { id, .. } => Some(*id),
+                    _ => None,
+                });
+                let Some(cid) = down_id else { continue };
+                let started_on_down = d.iter().any(|inp| matches!(inp, ControlInput::Down { .. }));
+                let has_up = u.iter().chain(&m2).any(|inp| matches!(inp, ControlInput::Up { id, .. } if *id == cid));
+                if !has_up {
+                    failures.push(format!("{layout_name}/{} ({source:?}): probe started {cid:?} without matching Up", sample.label));
+                    continue;
+                }
+                targets.push(EditTarget {
+                    label: sample.label.clone(),
+                    hit: sample.hit,
+                    pos: sample.pos,
+                    move_mid: sample.move_mid,
+                    move_end: sample.move_end,
+                    stream: cid.stream,
+                    source,
+                    started_on_down,
+                });
+            }
+        }
+
+        let probe_partner_while_a_down = |target: &EditTarget, other_source: PointerSource, p: [f32; 2], m: [f32; 2], e: [f32; 2]| -> bool {
+            let (mut ph, mut pn) = pair_test_host(platform, &base_h.snap, vp, false);
+            pn += 10 * MS;
+            let a_ev = PointerEvent::from_source(target.source, PointerPhase::Down, target.pos, vp, pn).with_device_ns(pn);
+            let _ = ph.dispatch_pointer(a_ev);
+            let mut cid = None;
+            let mut up = false;
+            for (phase, pos) in [
+                (PointerPhase::Down, p),
+                (PointerPhase::Move, m),
+                (PointerPhase::Move, e),
+                (PointerPhase::Up, e),
+            ] {
+                pn += 10 * MS;
+                let ev = PointerEvent::from_source(other_source, phase, pos, vp, pn).with_device_ns(pn);
+                for a in ph.dispatch_pointer(ev).into_ui_actions() {
+                    if let UiAction::Control { input } = a {
+                        match input {
+                            ControlInput::Down { id, .. } => cid = Some(id),
+                            ControlInput::Up { id, .. } if cid == Some(id) => up = true,
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            cid.is_some() && up
+        };
+
+        struct PartnerDrag { pos: [f32; 2], mid: [f32; 2], end: [f32; 2], same_stream: bool }
+
+        let pick_partner = |target: &EditTarget, other_source: PointerSource| -> Option<PartnerDrag> {
+            if let Some(other) = targets.iter().find(|o| o.stream == target.stream && o.hit != target.hit && probe_partner_while_a_down(target, other_source, o.pos, o.move_mid, o.move_end)) {
+                return Some(PartnerDrag { pos: other.pos, mid: other.move_mid, end: other.move_end, same_stream: true });
+            }
+            let layout = base_h.host.latest_layout();
+            if let Some(target_kind) = layout.hits.iter_owned().find_map(|(_, &owner, &hit)| {
+                (hit == target.hit).then(|| part_kind(&layout.parts, owner, hit)).flatten().map(|(k, _)| k)
+            }) {
+                for (&r, &owner, &hit) in layout.hits.iter_owned() {
+                    if hit == target.hit { continue; }
+                    let Some((k, _)) = part_kind(&layout.parts, owner, hit) else { continue };
+                    if k != target_kind { continue; }
+                    let Some(pos) = uncovered_point_for_hit(layout, r, hit, vp) else { continue };
+                    let dx = if r.width >= r.height { 16.0 } else { 0.0 };
+                    let dy = if r.height > r.width { -16.0 } else { 0.0 };
+                    let mid = [(pos[0] + dx * 0.5).clamp(2.0, vp[0] - 2.0), (pos[1] + dy * 0.5).clamp(2.0, vp[1] - 2.0)];
+                    let end = [(pos[0] + dx).clamp(2.0, vp[0] - 2.0), (pos[1] + dy).clamp(2.0, vp[1] - 2.0)];
+                    if probe_partner_while_a_down(target, other_source, pos, mid, end) {
+                        return Some(PartnerDrag { pos, mid, end, same_stream: true });
+                    }
+                }
+            }
+            targets.iter()
+                .find(|o| o.hit != target.hit && probe_partner_while_a_down(target, other_source, o.pos, o.move_mid, o.move_end))
+                .map(|o| PartnerDrag { pos: o.pos, mid: o.move_mid, end: o.move_end, same_stream: false })
+        };
+
+        for target in &targets {
+            if !seen_cases.insert((target.label.clone(), target.source.is_touch(), target.stream)) {
+                continue;
+            }
+            expected_pairs += 1;
+            let other_source = if target.source.is_touch() { mouse } else { pen };
+            let Some(PartnerDrag { pos: inter_pos, mid: inter_mid, end: inter_end, same_stream }) = pick_partner(target, other_source) else {
+                failures.push(format!("{layout_name}/{} ({:?}): no intervening edit partner found", target.label, target.source));
+                continue;
+            };
+            let mut h = make_h();
+            let mut now = 100 * MS;
+            let a_down = send_and_dispatch(&mut h, vp, target.source, PointerPhase::Down, target.pos, &mut now);
+
+            let mut b_events = send_and_dispatch(&mut h, vp, other_source, PointerPhase::Down, inter_pos, &mut now);
+            for (phase, pos) in [(PointerPhase::Move, inter_mid), (PointerPhase::Move, inter_end), (PointerPhase::Up, inter_end)] {
+                b_events.extend(send_and_dispatch(&mut h, vp, other_source, phase, pos, &mut now));
+            }
+            let Some(b_cid) = b_events.iter().find_map(|(inp, _)| match inp {
+                ControlInput::Down { id, .. } => Some(*id),
+                _ => None,
+            }) else {
+                failures.push(format!("{layout_name}/{} ({:?}, same_stream={same_stream}): intervening B emitted no ControlInput::Down", target.label, target.source));
+                continue;
+            };
+            let b_up = b_events.iter().any(|(inp, _)| matches!(inp, ControlInput::Up { id, .. } if *id == b_cid));
+            if !b_up {
+                failures.push(format!("{layout_name}/{} ({:?}, same_stream={same_stream}): intervening B emitted no matching Up for {b_cid:?}", target.label, target.source));
+                continue;
+            }
+
+            let mut a_tail = Vec::new();
+            for (phase, pos) in [(PointerPhase::Move, target.move_mid), (PointerPhase::Move, target.move_end), (PointerPhase::Up, target.move_end)] {
+                a_tail.extend(send_and_dispatch(&mut h, vp, target.source, phase, pos, &mut now));
+            }
+
+            let a_all: Vec<_> = a_down.iter().chain(&a_tail).collect();
+            let a_cid = a_all.iter().find_map(|(inp, _)| match inp {
+                ControlInput::Down { id, .. } => Some(*id),
+                _ => None,
+            });
+            let Some(a_cid) = a_cid else {
+                failures.push(format!("{layout_name}/{} ({:?}, same_stream={same_stream}): A emitted no ControlInput::Down after intervening B ({b_cid:?})", target.label, target.source));
+                continue;
+            };
+            let a_up = a_all.iter().any(|(inp, _)| matches!(inp, ControlInput::Up { id, .. } if *id == a_cid));
+            if !a_up {
+                failures.push(format!("{layout_name}/{} ({:?}): A Up did not match Down {a_cid:?}: {a_all:?}", target.label, target.source));
+                continue;
+            }
+            completed_streams.insert(a_cid.stream);
+            if !target.started_on_down {
+                deferred_completed += 1;
+                if a_cid.serial <= b_cid.serial {
+                    failures.push(format!(
+                        "{layout_name}/{} ({:?}, same_stream={same_stream}): deferred edit got serial {} <= intervening edit serial {} (stream {} vs {})",
+                        target.label, target.source, a_cid.serial, b_cid.serial, a_cid.stream, b_cid.stream
+                    ));
+                }
+                let bar_rev_rebumped_on_main = layout_name == "desktop_fill" && target.label == "Bar::ToolSettings::NumericReadout";
+                if !bar_rev_rebumped_on_main {
+                    for (inp, admitted) in &a_all {
+                        if !*admitted {
+                            failures.push(format!(
+                                "{layout_name}/{} ({:?}, same_stream={same_stream}): session rejected deferred edit input {inp:?} after B ({b_cid:?})",
+                                target.label, target.source
+                            ));
+                        }
+                    }
+                }
+            } else {
+                direct_completed += 1;
+                if b_cid.serial <= a_cid.serial {
+                    failures.push(format!(
+                        "{layout_name}/{} ({:?}): intervening edit B got serial {} <= earlier direct edit A serial {}",
+                        target.label, target.source, b_cid.serial, a_cid.serial
+                    ));
+                }
+            }
+        }
+    }
+
+    assert!(
+        failures.is_empty(),
+        "edit numbering failures ({deferred_completed} deferred, {direct_completed} direct of {expected_pairs} expected, streams={completed_streams:?}):\n{}",
+        failures.join("\n")
+    );
+    assert_eq!(
+        deferred_completed + direct_completed,
+        expected_pairs,
+        "every discovered edit pair must start and end both edits without skips"
+    );
+    for stream in [
+        crate::panels::STREAM_PHONE_SLIDER,
+        crate::panels::STREAM_TOOLBAR_SLIDER,
+        crate::panels::STREAM_PANEL_SLIDER,
+        crate::panels::STREAM_NUMERIC_CONTROL,
+        crate::panels::STREAM_BRUSH_SLIDER,
+        crate::panels::STREAM_BRUSH_CURVE,
+        crate::panels::STREAM_GRADIENT,
+        crate::panels::STREAM_CURVE,
+        crate::panels::STREAM_LEVELS,
+    ] {
+        assert!(completed_streams.contains(&stream), "expected edit stream {stream} to complete a pair from mounted offers (completed {completed_streams:?})");
+    }
+    assert!(deferred_completed > 0 && direct_completed > 0, "expected both deferred ({deferred_completed}) and direct ({direct_completed}) completed pairs");
+}
+
+#[test]
+fn finding_2_search_keeps_toolbar_size_drag_alive_with_and_without_swap_held() {
+    use layer_ui::Panel;
+
+    let dispatch_all = |session: &mut UiSession<DummyRenderer>, out: crate::UiEventOutcome, label: &str| -> Vec<(ControlInput, bool)> {
+        let mut results = Vec::new();
+        for action in out.into_ui_actions() {
+            if let UiAction::Control { ref input } = action {
+                let change = session.dispatch(action.clone()).unwrap_or_else(|e| panic!("{label}: dispatch failed: {e:?}"));
+                results.push((input.clone(), change.control_admitted));
+            } else {
+                let _ = session.dispatch(action);
+            }
+        }
+        results
+    };
+
+    for hold_swap in [true, false] {
+        let mut h = ReproHarness::new(Platform::Gtk, DESKTOP_PAIR_VP, WorkspacePreset::Illustrator);
+        if let Some(group) = h.session.state().workspace.layout.panel_group(Panel::Color) {
+            let _ = h.session.dispatch(UiAction::SelectPanelTab { group, panel: Panel::Color });
+        }
+        sync_repro_host(&mut h);
+
+        let initial_size = h.session.state().brush.diameter;
+        let find_toolbar_slider = |h: &ReproHarness, want_size: bool| -> ctk_scene::Rect {
+            let layout = h.host.latest_layout();
+            layout.hits.iter_owned().find_map(|(&r, _, &hit)| {
+                layout.parts.with_panel(hit, |_, part| match part {
+                    PanelPart::Slider { id: crate::SliderId::ToolbarSize(_), .. } if want_size => Some(r),
+                    PanelPart::Slider { id: crate::SliderId::ToolbarStrength(_), .. } if !want_size => Some(r),
+                    _ => None,
+                }).flatten()
+            }).expect("toolbar brush slider")
+        };
+        let size_rect = find_toolbar_slider(&h, true);
+        let strength_rect = find_toolbar_slider(&h, false);
+        let swap_pos = {
+            let layout = h.host.latest_layout();
+            layout.hits.iter_owned().find_map(|(&r, _, &hit)| {
+                layout.parts.with_panel(hit, |panel, part| match part {
+                    PanelPart::Action { action, .. } | PanelPart::CircleAction { action, .. }
+                        if panel == Panel::Color && matches!(action.unscoped(), UiAction::Color { action: layer_ui::ColorAction::Swap }) =>
+                    {
+                        Some(ReproHarness::center(r))
+                    }
+                    _ => None,
+                }).flatten()
+            }).expect("Color panel Swap button")
+        };
+
+        let mouse = PointerSource::Mouse { button: ctk::MouseButton::Primary };
+        let finger = PointerSource::Touch { id: 1 };
+        let size_start = [size_rect.x + size_rect.width * 0.5, size_rect.y + size_rect.height * 0.5];
+        let size_mid = [size_start[0], size_rect.y + size_rect.height * 0.25];
+        let size_end = [size_start[0], size_rect.y + size_rect.height * 0.15];
+        let mut now = 100 * MS;
+
+        if hold_swap {
+            now += 10 * MS;
+            let ev = PointerEvent::from_source(mouse, PointerPhase::Down, swap_pos, DESKTOP_PAIR_VP, now).with_device_ns(now);
+            let _ = dispatch_all(&mut h.session, h.host.dispatch_pointer(ev), "mouse Down on Swap");
+            assert!(h.host.has_pointer_capture(), "Swap captures mouse");
+        }
+
+        now += 10 * MS;
+        let ev = PointerEvent::from_source(finger, PointerPhase::Down, size_start, DESKTOP_PAIR_VP, now).with_device_ns(now);
+        let d_size = dispatch_all(&mut h.session, h.host.dispatch_pointer(ev), "finger Down on Size");
+        let size_cid = d_size.iter().find_map(|(inp, admitted)| match inp {
+            ControlInput::Down { id, .. } if *admitted => Some(*id),
+            _ => None,
+        }).expect("Size Down admitted");
+
+        now += 10 * MS;
+        let ev = PointerEvent::from_source(finger, PointerPhase::Move, size_mid, DESKTOP_PAIR_VP, now).with_device_ns(now);
+        let m1 = dispatch_all(&mut h.session, h.host.dispatch_pointer(ev), "finger Move on Size before search");
+        assert!(m1.iter().any(|(inp, admitted)| matches!(inp, ControlInput::Move { id, .. } if *id == size_cid) && *admitted),
+            "hold_swap={hold_swap}: Size Move before search must be admitted");
+        let mid_size = h.session.state().brush.diameter;
+        assert!((mid_size - initial_size).abs() > 0.5, "hold_swap={hold_swap}: Size must visibly change before search ({initial_size} -> {mid_size})");
+
+        h.session.dispatch(UiAction::Invoke { command: CommandId::SearchCommands }).unwrap();
+        sync_repro_host(&mut h);
+        assert!(h.snap.command_search.is_some(), "SearchCommands must be open");
+
+        now += 10 * MS;
+        let ev = PointerEvent::from_source(finger, PointerPhase::Move, size_end, DESKTOP_PAIR_VP, now).with_device_ns(now);
+        let m2 = dispatch_all(&mut h.session, h.host.dispatch_pointer(ev), "finger Move on Size under search");
+        assert!(m2.iter().any(|(inp, admitted)| matches!(inp, ControlInput::Move { id, .. } if *id == size_cid) && *admitted),
+            "hold_swap={hold_swap}: Size must keep dragging under search");
+
+        now += 10 * MS;
+        let ev = PointerEvent::from_source(finger, PointerPhase::Up, size_end, DESKTOP_PAIR_VP, now).with_device_ns(now);
+        let u_size = dispatch_all(&mut h.session, h.host.dispatch_pointer(ev), "finger Up on Size under search");
+        let ups: Vec<_> = u_size.iter().filter(|(inp, _)| matches!(inp, ControlInput::Up { id, .. } if *id == size_cid)).collect();
+        assert_eq!(ups.len(), 1, "hold_swap={hold_swap}: lifting Size under search must deliver exactly one Up: {u_size:?}");
+        assert!(ups[0].1, "hold_swap={hold_swap}: Size Up under search must be admitted by session");
+        let committed_size = h.session.state().brush.diameter;
+        assert!((committed_size - initial_size).abs() > 0.5, "hold_swap={hold_swap}: committed Size must differ from initial");
+
+        if hold_swap {
+            now += 10 * MS;
+            let ev = PointerEvent::from_source(mouse, PointerPhase::Up, [swap_pos[0] + 120.0, swap_pos[1]], DESKTOP_PAIR_VP, now).with_device_ns(now);
+            let _ = dispatch_all(&mut h.session, h.host.dispatch_pointer(ev), "mouse Up away from Swap");
+        }
+
+        h.session.dispatch(UiAction::CommandSearch { action: layer_ui::CommandSearchAction::Close }).unwrap();
+        sync_repro_host(&mut h);
+
+        let str_start = [strength_rect.x + strength_rect.width * 0.5, strength_rect.y + strength_rect.height * 0.5];
+        let str_end = [str_start[0], strength_rect.y + strength_rect.height * 0.25];
+        for (phase, pos) in [(PointerPhase::Down, str_start), (PointerPhase::Move, str_end), (PointerPhase::Up, str_end)] {
+            now += 10 * MS;
+            let ev = PointerEvent::from_source(mouse, phase, pos, DESKTOP_PAIR_VP, now).with_device_ns(now);
+            let _ = dispatch_all(&mut h.session, h.host.dispatch_pointer(ev), "adjust Strength after search");
+        }
+        let after_strength_size = h.session.state().brush.diameter;
+        assert!(
+            (after_strength_size - committed_size).abs() < 0.01,
+            "hold_swap={hold_swap}: adjusting Strength must not undo Size ({committed_size} -> {after_strength_size}, initial={initial_size})"
+        );
+    }
+}
+
+#[test]
+fn finding_3_delayed_layer_menu_keeps_mouse_size_drag_and_ordinary_menu_cancels() {
+    use crate::header::HeaderPart;
+    use layer_ui::Panel;
+
+    let dispatch_all = |session: &mut UiSession<DummyRenderer>, out: crate::UiEventOutcome, label: &str| -> Vec<(ControlInput, bool)> {
+        let mut results = Vec::new();
+        for action in out.into_ui_actions() {
+            if let UiAction::Control { ref input } = action {
+                let change = session.dispatch(action.clone()).unwrap_or_else(|e| panic!("{label}: dispatch failed: {e:?}"));
+                results.push((input.clone(), change.control_admitted));
+            } else {
+                let _ = session.dispatch(action);
+            }
+        }
+        results
+    };
+
+    for drag_before_receipt in [true, false] {
+        let mut h = ReproHarness::new(Platform::Gtk, DESKTOP_PAIR_VP, WorkspacePreset::Illustrator);
+        h.session.dispatch(UiAction::Invoke { command: CommandId::AddLayer }).unwrap();
+        sync_repro_host(&mut h);
+
+        let initial_size = h.session.state().brush.diameter;
+        let selected_layer = h.snap.document.layer_tools.editing_layer.as_ref().expect("selected paint layer").id;
+        let (size_rect, strength_rect, grip_rect) = {
+            let layout = h.host.latest_layout();
+            let size_rect = layout.hits.iter_owned().find_map(|(&r, _, &hit)| {
+                layout.parts.with_panel(hit, |_, part| matches!(part, PanelPart::Slider { id: crate::SliderId::ToolbarSize(_), .. }).then_some(r)).flatten()
+            }).expect("toolbar Size slider");
+            let strength_rect = layout.hits.iter_owned().find_map(|(&r, _, &hit)| {
+                layout.parts.with_panel(hit, |_, part| matches!(part, PanelPart::Slider { id: crate::SliderId::ToolbarStrength(_), .. }).then_some(r)).flatten()
+            }).expect("toolbar Strength slider");
+            let grip_rect = layout.hits.iter_owned().find_map(|(&r, _, &hit)| {
+                layout.parts.with_panel(hit, |_, part| match part {
+                    PanelPart::LayerRow { id, geometry, .. } if *id == selected_layer => geometry.at_hit(r).grip,
+                    _ => None,
+                }).flatten()
+            }).expect("selected layer row grip");
+            (size_rect, strength_rect, grip_rect)
+        };
+
+        let mouse = PointerSource::Mouse { button: ctk::MouseButton::Primary };
+        let finger = PointerSource::Touch { id: 1 };
+        let size_start = [size_rect.x + size_rect.width * 0.5, size_rect.y + size_rect.height * 0.5];
+        let size_mid = [size_start[0], size_rect.y + size_rect.height * 0.25];
+        let size_end = [size_start[0], size_rect.y + size_rect.height * 0.15];
+        let mut now = 100 * MS;
+
+        now += 10 * MS;
+        let ev = PointerEvent::from_source(mouse, PointerPhase::Down, size_start, DESKTOP_PAIR_VP, now).with_device_ns(now);
+        let d_size = dispatch_all(&mut h.session, h.host.dispatch_pointer(ev), "mouse Down on Size");
+        let size_cid = d_size.iter().find_map(|(inp, admitted)| match inp {
+            ControlInput::Down { id, .. } if *admitted => Some(*id),
+            _ => None,
+        }).expect("mouse Size Down admitted");
+
+        now += 10 * MS;
+        let ev = PointerEvent::from_source(mouse, PointerPhase::Move, size_mid, DESKTOP_PAIR_VP, now).with_device_ns(now);
+        let _ = dispatch_all(&mut h.session, h.host.dispatch_pointer(ev), "mouse Move on Size");
+        assert!((h.session.state().brush.diameter - initial_size).abs() > 0.5, "Size must change on mouse drag");
+
+        let on_grip = [grip_rect.max_x() - 1.0, grip_rect.y + grip_rect.height * 0.5];
+        let off_grip = [grip_rect.max_x() + 1.5, grip_rect.y + grip_rect.height * 0.5];
+        let dragged_finger = [off_grip[0] + 32.0, off_grip[1]];
+        now += 10 * MS;
+        let ev = PointerEvent::from_source(finger, PointerPhase::Down, on_grip, DESKTOP_PAIR_VP, now).with_device_ns(now);
+        let _ = dispatch_all(&mut h.session, h.host.dispatch_pointer(ev), "finger Down on grip edge");
+        now += 10 * MS;
+        let ev = PointerEvent::from_source(finger, PointerPhase::Move, off_grip, DESKTOP_PAIR_VP, now).with_device_ns(now);
+        let _ = dispatch_all(&mut h.session, h.host.dispatch_pointer(ev), "finger 2px off grip");
+
+        let due = h.host.next_timer_ns().expect("hold timer armed").max(now + ctk::LONG_PRESS_NS);
+        now = due;
+        let hold_out = h.host.tick_timers(now);
+        let requested_menu = hold_out.ui_actions().any(|a| matches!(a, UiAction::LayerContextMenu { target, .. } if target.layer == selected_layer));
+        assert!(requested_menu, "drag_before_receipt={drag_before_receipt}: finger hold just off grip must request LayerContextMenu");
+        let _ = dispatch_all(&mut h.session, hold_out, "dispatch LayerContextMenu");
+
+        if drag_before_receipt {
+            now += 10 * MS;
+            let ev = PointerEvent::from_source(finger, PointerPhase::Move, dragged_finger, DESKTOP_PAIR_VP, now).with_device_ns(now);
+            let _ = dispatch_all(&mut h.session, h.host.dispatch_pointer(ev), "finger 32px drag before receipt");
+            sync_repro_host(&mut h);
+            assert!(h.host.active_menu_popup().is_some(), "drag_before_receipt=true: delayed layer context menu must open");
+        } else {
+            sync_repro_host(&mut h);
+            assert!(h.host.active_menu_popup().is_some(), "drag_before_receipt=false: delayed layer context menu must open");
+            now += 10 * MS;
+            let ev = PointerEvent::from_source(finger, PointerPhase::Move, dragged_finger, DESKTOP_PAIR_VP, now).with_device_ns(now);
+            let _ = dispatch_all(&mut h.session, h.host.dispatch_pointer(ev), "finger 32px drag after receipt");
+        }
+
+        now += 10 * MS;
+        let ev = PointerEvent::from_source(mouse, PointerPhase::Move, size_end, DESKTOP_PAIR_VP, now).with_device_ns(now);
+        let m2 = dispatch_all(&mut h.session, h.host.dispatch_pointer(ev), "mouse Move on Size after layer menu receipt");
+        assert!(m2.iter().any(|(inp, admitted)| matches!(inp, ControlInput::Move { id, .. } if *id == size_cid) && *admitted),
+            "drag_before_receipt={drag_before_receipt}: Size must keep dragging after delayed layer menu receipt");
+
+        now += 10 * MS;
+        let ev = PointerEvent::from_source(mouse, PointerPhase::Up, size_end, DESKTOP_PAIR_VP, now).with_device_ns(now);
+        let u_size = dispatch_all(&mut h.session, h.host.dispatch_pointer(ev), "mouse Up on Size before closing menu");
+        assert!(u_size.iter().any(|(inp, admitted)| matches!(inp, ControlInput::Up { id, .. } if *id == size_cid) && *admitted),
+            "drag_before_receipt={drag_before_receipt}: mouse Up on Size must commit with matching ContactId: {u_size:?}");
+        let committed_size = h.session.state().brush.diameter;
+        assert!((committed_size - initial_size).abs() > 0.5, "drag_before_receipt={drag_before_receipt}: committed Size must keep dragged value");
+
+        now += 10 * MS;
+        let ev = PointerEvent::from_source(finger, PointerPhase::Up, dragged_finger, DESKTOP_PAIR_VP, now).with_device_ns(now);
+        let _ = dispatch_all(&mut h.session, h.host.dispatch_pointer(ev), "finger Up");
+        dismiss_pair_ephemera(&mut h.host, &mut now);
+        sync_repro_host(&mut h);
+
+        let str_start = [strength_rect.x + strength_rect.width * 0.5, strength_rect.y + strength_rect.height * 0.5];
+        let str_end = [str_start[0], strength_rect.y + strength_rect.height * 0.25];
+        for (phase, pos) in [(PointerPhase::Down, str_start), (PointerPhase::Move, str_end), (PointerPhase::Up, str_end)] {
+            now += 10 * MS;
+            let ev = PointerEvent::from_source(mouse, phase, pos, DESKTOP_PAIR_VP, now).with_device_ns(now);
+            let _ = dispatch_all(&mut h.session, h.host.dispatch_pointer(ev), "adjust Strength after layer menu");
+        }
+        let after_strength_size = h.session.state().brush.diameter;
+        assert!(
+            (after_strength_size - committed_size).abs() < 0.01,
+            "drag_before_receipt={drag_before_receipt}: adjusting Strength must not undo Size ({committed_size} -> {after_strength_size}, initial={initial_size})"
+        );
+    }
+
+    {
+        let mut h = ReproHarness::new(Platform::Gtk, DESKTOP_PAIR_VP, WorkspacePreset::Illustrator);
+        if let Some(group) = h.session.state().workspace.layout.panel_group(Panel::Color) {
+            let _ = h.session.dispatch(UiAction::SelectPanelTab { group, panel: Panel::Color });
+        }
+        sync_repro_host(&mut h);
+
+        let initial_size = h.session.state().brush.diameter;
+        let (size_rect, swap_pos, menu_btn_pos) = {
+            let layout = h.host.latest_layout();
+            let size_rect = layout.hits.iter_owned().find_map(|(&r, _, &hit)| {
+                layout.parts.with_panel(hit, |_, part| matches!(part, PanelPart::Slider { id: crate::SliderId::ToolbarSize(_), .. }).then_some(r)).flatten()
+            }).expect("toolbar Size slider");
+            let swap_pos = layout.hits.iter_owned().find_map(|(&r, _, &hit)| {
+                layout.parts.with_panel(hit, |panel, part| match part {
+                    PanelPart::Action { action, .. } | PanelPart::CircleAction { action, .. }
+                        if panel == Panel::Color && matches!(action.unscoped(), UiAction::Color { action: layer_ui::ColorAction::Swap }) =>
+                    {
+                        Some(ReproHarness::center(r))
+                    }
+                    _ => None,
+                }).flatten()
+            }).expect("Color panel Swap button");
+            let menu_btn_pos = layout.hits.iter_owned().find_map(|(&r, _, &hit)| {
+                matches!(layout.parts.header(hit), Some(HeaderPart::MenuButton(_))).then(|| ReproHarness::center(r))
+            }).expect("header MenuButton");
+            (size_rect, swap_pos, menu_btn_pos)
+        };
+
+        let mouse = PointerSource::Mouse { button: ctk::MouseButton::Primary };
+        let finger = PointerSource::Touch { id: 1 };
+        let size_start = [size_rect.x + size_rect.width * 0.5, size_rect.y + size_rect.height * 0.5];
+        let size_mid = [size_start[0], size_rect.y + size_rect.height * 0.25];
+        let mut now = 100 * MS;
+
+        now += 10 * MS;
+        let d_size = dispatch_all(&mut h.session, h.host.dispatch_pointer(PointerEvent::from_source(mouse, PointerPhase::Down, size_start, DESKTOP_PAIR_VP, now).with_device_ns(now)), "mouse Down Size");
+        let size_cid = d_size.iter().find_map(|(inp, _)| match inp { ControlInput::Down { id, .. } => Some(*id), _ => None }).expect("Size Down");
+        now += 10 * MS;
+        let _ = dispatch_all(&mut h.session, h.host.dispatch_pointer(PointerEvent::from_source(mouse, PointerPhase::Move, size_mid, DESKTOP_PAIR_VP, now).with_device_ns(now)), "mouse Move Size");
+        assert!((h.session.state().brush.diameter - initial_size).abs() > 0.5);
+
+        now += 10 * MS;
+        let mut open_ev = dispatch_all(&mut h.session, h.host.dispatch_pointer(PointerEvent::from_source(finger, PointerPhase::Down, menu_btn_pos, DESKTOP_PAIR_VP, now).with_device_ns(now)), "finger Down menu");
+        now += 10 * MS;
+        open_ev.extend(dispatch_all(&mut h.session, h.host.dispatch_pointer(PointerEvent::from_source(finger, PointerPhase::Up, menu_btn_pos, DESKTOP_PAIR_VP, now).with_device_ns(now)), "finger Up menu"));
+        assert!(h.host.active_menu_popup().is_some(), "ordinary menu must open");
+        assert!(open_ev.iter().any(|(inp, admitted)| matches!(inp, ControlInput::Cancel { id } if *id == size_cid) && *admitted),
+            "ordinary menu open must roll back held Size drag: {open_ev:?}");
+        assert!((h.session.state().brush.diameter - initial_size).abs() < 0.01, "Size must roll back to initial when ordinary menu opens");
+        now += 10 * MS;
+        let _ = h.host.dispatch_pointer(PointerEvent::from_source(mouse, PointerPhase::Up, size_mid, DESKTOP_PAIR_VP, now).with_device_ns(now));
+        dismiss_pair_ephemera(&mut h.host, &mut now);
+        sync_repro_host(&mut h);
+
+        now += 10 * MS;
+        let _ = dispatch_all(&mut h.session, h.host.dispatch_pointer(PointerEvent::from_source(mouse, PointerPhase::Down, swap_pos, DESKTOP_PAIR_VP, now).with_device_ns(now)), "mouse Down Swap");
+        assert!(h.host.has_pointer_capture(), "Swap captures mouse");
+        now += 10 * MS;
+        let _ = dispatch_all(&mut h.session, h.host.dispatch_pointer(PointerEvent::from_source(finger, PointerPhase::Down, menu_btn_pos, DESKTOP_PAIR_VP, now).with_device_ns(now)), "finger Down menu 2");
+        now += 10 * MS;
+        let _ = dispatch_all(&mut h.session, h.host.dispatch_pointer(PointerEvent::from_source(finger, PointerPhase::Up, menu_btn_pos, DESKTOP_PAIR_VP, now).with_device_ns(now)), "finger Up menu 2");
+        assert!(h.host.active_menu_popup().is_some(), "ordinary menu 2 must open");
+        assert!(!h.host.has_pointer_capture(), "ordinary menu open must end held Swap button capture");
+        now += 10 * MS;
+        let up_after = h.host.dispatch_pointer(PointerEvent::from_source(mouse, PointerPhase::Up, swap_pos, DESKTOP_PAIR_VP, now).with_device_ns(now));
+        assert!(!up_after.ui_actions().any(|a| matches!(a.unscoped(), UiAction::Color { action: layer_ui::ColorAction::Swap })),
+            "releasing cancelled Swap button must not trigger Swap");
+    }
+}

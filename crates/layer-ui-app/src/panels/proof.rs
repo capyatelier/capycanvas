@@ -1,4 +1,4 @@
-use ctk::{PointerPhase, PressMap, ScrollAreaKey, ScrollView, SliderGroup, Update, hash_key};
+use ctk::{PointerPhase, PressMap, ScrollAreaKey, ScrollView, Update, hash_key};
 use ctk_scene::{CursorIcon, Rect, TextAlign};
 use layer_core::color::hdr::SdrRendition;
 use layer_ui::parameter_pad::ParameterDialGeometry;
@@ -54,7 +54,7 @@ pub struct ProofPanel {
 impl Default for ProofPanel { fn default() -> Self { Self::new(crate::panel_ctx::scroll_keys::PROOF) } }
 impl ProofPanel {
     pub fn new(scroll_key: ScrollAreaKey) -> Self {
-        let sliders = SliderGroup::with_filter(|id| matches!(id, SliderId::ProofNumber { .. }));
+        let sliders = AppSliderGroup::with_filter(|id| matches!(id, SliderId::ProofNumber { .. }));
         Self { sliders, scroll: ScrollView::new(scroll_key), dial_drag: PressMap::new(), optimistic_sdr: ctk::OptimisticValue::new(), document_epoch: None, revision: 0 }
     }
     pub(crate) fn optimistic_sdr(&self) -> Option<SdrRendition> { self.optimistic_sdr.get().copied() }

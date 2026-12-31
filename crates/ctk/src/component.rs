@@ -973,6 +973,7 @@ impl<C: Component> Components<C> {
         self.caches.get(key).map(|cache| cache.subtree.revision)
     }
     pub fn has_mounted_contact(&self) -> bool { self.gestures.values().any(|g| !g.is_direct()) }
+    pub fn holds_for_drag(&self) -> bool { self.gestures.values().any(|g| g.held_for_drag()) }
     pub fn has_mounted_contact_for(&self, press: PressId) -> bool { self.gestures.get(press).is_some_and(|g| !g.is_direct()) }
     pub fn has_mounted_contact_in(&self, lane: ContactLane) -> bool { self.gestures.iter().any(|(p, g)| p.lane() == lane && !g.is_direct()) }
     pub fn has_capture(&self) -> bool { self.has_mounted_contact() || self.dispatcher.has_capture() }
@@ -2353,18 +2354,6 @@ impl<C: Component> Components<C> {
 
     pub fn cancel_capture_now<'p>(&mut self, ctx: &mut C::EventCtx<'p>, now_ns: u64) -> (Update<C::Msg>, CaptureTransition) {
         self.cancel_capture_with(ctx, now_ns, false)
-    }
-
-    pub fn cancel_non_hold_captures<'p>(&mut self, ctx: &mut C::EventCtx<'p>, now_ns: u64) -> (Update<C::Msg>, CaptureTransition) {
-        let presses = self.collect_presses(|press, _| !self.gestures.get(press).is_some_and(gestures::MountedContacts::held_for_drag));
-        if presses.is_empty() { return (Update::ignored(), CaptureTransition::Unchanged); }
-        for lane in ContactLane::PRIORITY {
-            if presses.iter().any(|p| p.lane() == lane) {
-                self.interaction.clicks[lane.index()].clear();
-                self.interaction.clear_drained_lane(lane);
-            }
-        }
-        self.cancel_presses_with(&presses, ctx, now_ns, now_ns, false)
     }
 
     pub fn route_accessibility_action<'p>(

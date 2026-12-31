@@ -1,7 +1,7 @@
 use accesskit::{NodeId, Role};
 use ctk::a11y::focusable_node;
 use ctk::{
-    ImeCursorState, PointerEvent, PointerPhase, ScrollAreaKey, ScrollView, SliderGroup, Update,
+    ImeCursorState, PointerEvent, PointerPhase, ScrollAreaKey, ScrollView, Update,
     hash_key,
 };
 use ctk_scene::{CursorIcon, Rect, TextAlign};
@@ -203,7 +203,7 @@ pub struct PropertiesPanel {
 
 impl PropertiesPanel {
     pub fn new(scroll_key: ScrollAreaKey, secondary: Option<ctk::MountId>) -> Self {
-        let sliders = SliderGroup::with_filter(|id| matches!(id, SliderId::LayerOpacity(_) | SliderId::LayerProperty { .. } | SliderId::GradientPosition { target: layer_ui::GradientDestination::Effect { .. }, .. }));
+        let sliders = AppSliderGroup::with_filter(|id| matches!(id, SliderId::LayerOpacity(_) | SliderId::LayerProperty { .. } | SliderId::GradientPosition { target: layer_ui::GradientDestination::Effect { .. }, .. }));
         Self { sliders, scroll: ScrollView::new(scroll_key), curve_drag: None, curve_points: 0, gradient: Default::default(), numbers: NumericPanelControls::new(Panel::Properties, secondary).with_surface(layer_ui::ControlSurface::LayerProperties) }
     }
 

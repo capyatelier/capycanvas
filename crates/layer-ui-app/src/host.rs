@@ -739,7 +739,7 @@ impl HostState {
             bar_more_rects: [Cell::new(None), Cell::new(None)],
             window_active: true,
             configuration_scroll: ScrollView::new(ScrollAreaKey(ctk::hash_key("panel-configuration"))),
-            configuration_sliders: ctk::SliderGroup::with_filter(|id| matches!(id, crate::SliderId::Configuration(_))),
+            configuration_sliders: crate::panels::AppSliderGroup::with_filter(|id| matches!(id, crate::SliderId::Configuration(_))),
             demand: RefCell::default(),
             retained_demand: RefCell::default(),
             screen_switch: ctk::ScreenSwitch::new(ctk::ScreenTarget::Primary),
@@ -3689,11 +3689,10 @@ impl WorkspaceHost {
                 let cancelled_any = ctk::cancel_matching_captures(
                     &mut self.components, &mut self.state, now_ns,
                     |state, owner, mount| {
-                        let is_slider = matches!(owner, ComponentKey::PhoneSliders)
-                            || mount.is_some_and(|m| state.panels.has_toolbar_contact(m));
-                        let cancel_toolbar = (toolbar_context_changed || modal_opened) && (
-                            is_slider
-                            || (toolbar_context_changed && matches!(owner, ComponentKey::BrushSettings) && state.brush_settings.has_brush_contact())
+                        let cancel_toolbar = toolbar_context_changed && (
+                            matches!(owner, ComponentKey::PhoneSliders)
+                            || mount.is_some_and(|m| state.panels.has_toolbar_contact(m))
+                            || (matches!(owner, ComponentKey::BrushSettings) && state.brush_settings.has_brush_contact())
                         );
                         let cancel_bar = settings_bar_ctx_changed
                             && matches!(owner, ComponentKey::Panel(slot, Panel::ToolSettings) if slot.is_settings_bar());

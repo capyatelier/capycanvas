@@ -37,7 +37,26 @@ use {
     tool_set::ToolSetPanel, tool_settings::ToolSettingsPanel, toolbar::ToolbarPanel,
 };
 
-pub type AppSliderGroup = SliderGroup<SliderId, NumericControl>;
+pub struct AppSliderGroup {
+    inner: SliderGroup<SliderId, NumericControl>,
+    contacts: PressContacts,
+}
+impl AppSliderGroup {
+    pub fn with_filter(filter: fn(&SliderId) -> bool) -> Self {
+        Self { inner: SliderGroup::with_filter(filter), contacts: PressContacts::default() }
+    }
+    pub fn with_hold_precision(mut self) -> Self {
+        self.inner = self.inner.with_hold_precision();
+        self
+    }
+}
+impl std::ops::Deref for AppSliderGroup {
+    type Target = SliderGroup<SliderId, NumericControl>;
+    fn deref(&self) -> &Self::Target { &self.inner }
+}
+impl std::ops::DerefMut for AppSliderGroup {
+    fn deref_mut(&mut self) -> &mut Self::Target { &mut self.inner }
+}
 
 #[derive(Debug)]
 pub enum SessionCommand {
@@ -600,7 +619,7 @@ impl StandardPanel {
     fn new(panel: Panel, key: ScrollAreaKey) -> Self {
         Self { panel,
             scroll: matches!(panel, Panel::Sizes | Panel::FilterTypes | Panel::Stats | Panel::Histogram | Panel::Waveform).then(|| ScrollView::new(key)),
-            sliders: (panel == Panel::Sizes).then(|| SliderGroup::with_filter(|id| matches!(id, SliderId::ToolSetting(_)))),
+            sliders: (panel == Panel::Sizes).then(|| AppSliderGroup::with_filter(|id| matches!(id, SliderId::ToolSetting(_)))),
         }
     }
 }
@@ -689,7 +708,7 @@ impl PanelBody {
         }.into_iter().flatten()
     }
     fn revision(&self) -> u64 {
-        controls_revision(self.as_module().extra_revision(), self.sliders(), self.scroll())
+        controls_revision(self.as_module().extra_revision(), self.sliders().map(|s| &**s), self.scroll())
     }
     fn reconcile(&mut self, snapshot: &UiSnapshot, scale: f32, allow_rename: bool) {
         match self {
@@ -1022,7 +1041,7 @@ impl PanelRegistry {
         let ComponentKey::Panel(slot, panel) = captured else { return None };
         self.instances.values().find(|i| {
             i.slot == slot && i.panel == panel
-                && (i.body.sliders().is_some_and(SliderGroup::has_active)
+                && (i.body.sliders().is_some_and(|s| s.has_active())
                     || matches!(&i.body, PanelBody::Layers(p) if p.numbers.state.has_active_drag())
                     || matches!(&i.body, PanelBody::Properties(p) if p.numbers.state.has_active_drag())
                     || matches!(&i.body, PanelBody::ToolSettings(p) if p.controls.state.has_active_drag())
@@ -1065,7 +1084,7 @@ impl PanelRegistry {
     pub fn has_any_active_interaction(&self) -> bool {
         self.instances.values().any(|i| {
             i.body.as_module().has_extra_interaction()
-                || i.body.sliders().is_some_and(SliderGroup::has_active)
+                || i.body.sliders().is_some_and(|s| s.has_active())
                 || i.body.scrolls().any(ScrollView::has_active_drag)
         })
     }
@@ -1290,6 +1309,27 @@ pub(crate) fn alloc_contact_id(stream: u64) -> layer_ui::ContactId {
     layer_ui::ContactId::new(stream, std::num::NonZeroU64::new(serial).unwrap())
 }
 
+#[derive(Default)]
+pub(crate) struct PressContacts(ctk::PressMap<layer_ui::ContactId>);
+
+impl PressContacts {
+    pub(crate) fn begin(&mut self, stream: u64, press: ctk::PressId) -> layer_ui::ContactId {
+        let cid = alloc_contact_id(stream);
+        self.0.insert(press, cid);
+        cid
+    }
+    pub(crate) fn get(&self, press: ctk::PressId) -> Option<layer_ui::ContactId> { self.0.get(press).copied() }
+    pub(crate) fn take(&mut self, press: ctk::PressId) -> Option<layer_ui::ContactId> { self.0.take(press) }
+    pub(crate) fn step(&mut self, stream: u64, phase: ContactPhase, press: ctk::PressId) -> Option<layer_ui::ContactId> {
+        match phase {
+            ContactPhase::Down => Some(self.begin(stream, press)),
+            ContactPhase::Move => self.get(press),
+            ContactPhase::Up | ContactPhase::Cancel => self.take(press),
+        }
+    }
+    pub(crate) fn clear(&mut self) { self.0.clear(); }
+}
+
 pub(crate) fn wrap_contact_action(
     surface: layer_ui::ControlSurface, controls: Option<&layer_ui::ControlOffers>, turn: u64,
     phase: ContactPhase, cid: layer_ui::ContactId, action: UiAction,
@@ -1393,14 +1433,15 @@ pub fn handle_slider_group_pointer(
         _ => None,
     };
     let mut reset_id = None;
-    let upd = sliders.handle_pointer(event, slider_hit, || ctx.alloc_action_seq(), |n, value, pos| n.resolve_position(f64::from(value), pos) as f32,
+    let upd = sliders.inner.handle_pointer(event, slider_hit, || ctx.alloc_action_seq(), |n, value, pos| n.resolve_position(f64::from(value), pos) as f32,
         |id, phase, val, press| {
             let contact = pointer_to_contact(phase);
             let bar_reset = parts.bar_reset_for_key(panel_mount, &PanelPartKey::Slider(id.clone()));
             if let Some(surface) = slider_surface(ctx_surface, id)
                 && let AppIntent::Session(SessionCommand::Ui { action, .. }) = slider_msg_with_gesture(id, contact, val, 0)
             {
-                let cid = layer_ui::ContactId::new(STREAM_PANEL_SLIDER, press.serial);
+                let cid = sliders.contacts.step(STREAM_PANEL_SLIDER, contact, press)
+                    .unwrap_or_else(|| alloc_contact_id(STREAM_PANEL_SLIDER));
                 if contact == ContactPhase::Up && event.is_double_click()
                     && let Some(reset) = bar_reset.filter(|r| live_controls.is_none_or(|c| c.has_ref(r.control)))
                 {
@@ -1418,9 +1459,12 @@ pub fn handle_slider_group_pointer(
     upd
 }
 pub fn cancel_slider_group(sliders: &mut AppSliderGroup, scoped: bool) -> Update<AppIntent> {
-    sliders.cancel(|id, _, val, press| {
+    sliders.inner.cancel(|id, _, val, press| {
+        if let Some(cid) = sliders.contacts.take(press) {
+            return AppIntent::from(layer_ui::ControlInput::cancel(cid));
+        }
         if scoped || slider_surface(None, id).is_some() {
-            return AppIntent::from(layer_ui::ControlInput::cancel(layer_ui::ContactId::new(STREAM_PANEL_SLIDER, press.serial)));
+            return AppIntent::from(layer_ui::ControlInput::cancel(alloc_contact_id(STREAM_PANEL_SLIDER)));
         }
         slider_msg_with_gesture(id, ContactPhase::Cancel, val, press.serial.get())
     })
@@ -1430,10 +1474,15 @@ pub(crate) struct NumericPanelControls {
     pub state: ctk::NumericControlsState<SliderId, layer_ui_kit::components::number_row::NumericControlPolicy>,
     pub revision: u64,
     bar_resets: ctk::PressMap<layer_ui::SettingResetBinding>,
+    contacts: PressContacts,
 }
 impl NumericPanelControls {
     pub fn new(panel: Panel, secondary: Option<MountId>) -> Self {
-        Self { panel, secondary, surface: None, state: ctk::NumericControlsState::new(), revision: 0, bar_resets: ctk::PressMap::new() }
+        Self { panel, secondary, surface: None, state: ctk::NumericControlsState::new(), revision: 0, bar_resets: ctk::PressMap::new(), contacts: PressContacts::default() }
+    }
+    pub(crate) fn clear_contacts(&mut self) {
+        self.contacts.clear();
+        self.bar_resets.clear();
     }
     pub fn with_surface(mut self, surface: layer_ui::ControlSurface) -> Self { self.surface = Some(surface); self }
 
@@ -1491,16 +1540,20 @@ impl NumericPanelControls {
                     ContactPhase::Move => self.bar_resets.get(press).copied(),
                     ContactPhase::Up | ContactPhase::Cancel => self.bar_resets.take(press),
                 };
-                let cid = layer_ui::ContactId::new(STREAM_NUMERIC_CONTROL, press.serial);
+                if contact == ContactPhase::Cancel {
+                    let _ = sliders.discard_optimistic_where(|s| s == &id);
+                }
                 let msg = if let Some(surface) = slider_surface(self.surface, &id)
                     && let AppIntent::Session(SessionCommand::Ui { action: ui, .. }) = slider_msg_with_gesture(&id, contact, value, 0)
                 {
+                    let Some(cid) = self.contacts.step(STREAM_NUMERIC_CONTROL, contact, press) else {
+                        return Update::consumed().with_rebuild();
+                    };
                     AppIntent::from(wrap_contact_action_in_group(surface, controls, reset.map(|r| r.entry_id), turn, contact, cid, ui))
                 } else {
-                    slider_msg_with_gesture(&id, contact, value, cid.serial.get())
+                    slider_msg_with_gesture(&id, contact, value, press.serial.get())
                 };
                 if contact == ContactPhase::Cancel {
-                    let _ = sliders.discard_optimistic_where(|s| s == &id);
                     Update::intent(msg).with_rebuild()
                 } else {
                     sliders.set_value(id, value, commit.then(&mut *alloc_seq), msg)
@@ -1560,13 +1613,15 @@ impl NumericPanelControls {
                     .unwrap_or(layer_ui::ControlRef { revision: 0, surface: surface as u32, slot: 0 });
                 let fb = match fallback {
                     Some(fb_val) => match press {
-                        Some(press) => match slider_msg_with_gesture(&id, ContactPhase::Up, fb_val, 0) {
-                            AppIntent::Session(SessionCommand::Ui { action: ui, .. }) => Some(layer_ui::ControlInput::Up {
-                                id: layer_ui::ContactId::new(STREAM_NUMERIC_CONTROL, press.serial),
-                                action: Box::new(ui),
-                            }),
-                            _ => None,
-                        },
+                        Some(press) => self.contacts.take(press).and_then(|cid| {
+                            match slider_msg_with_gesture(&id, ContactPhase::Up, fb_val, 0) {
+                                AppIntent::Session(SessionCommand::Ui { action: ui, .. }) => Some(layer_ui::ControlInput::Up {
+                                    id: cid,
+                                    action: Box::new(ui),
+                                }),
+                                _ => None,
+                            }
+                        }),
                         None => match slider_direct_msg(&id, fb_val) {
                             AppIntent::Session(SessionCommand::Ui { action: ui, .. }) => {
                                 let fb_source = controls.and_then(|c| {

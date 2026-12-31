@@ -1,6 +1,6 @@
 use ctk::{
     ImeCursorState, Interaction,
-    PointerPhase, ScrollAreaKey, ScrollView, SliderGroup,
+    PointerPhase, ScrollAreaKey, ScrollView,
     Update, hash_key,
 };
 use ctk_scene::{CursorIcon, Rect, TextAlign};
@@ -274,7 +274,7 @@ impl ToolSettingsPanel {
             bar_drag: None,
             dynamics: ctk::Popover::default(),
             dynamics_scroll: None,
-            sliders: SliderGroup::with_filter(|id| {
+            sliders: AppSliderGroup::with_filter(|id| {
                 matches!(
                     id,
                     SliderId::ToolSetting(_)

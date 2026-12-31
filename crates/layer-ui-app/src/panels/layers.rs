@@ -5,7 +5,7 @@ use ctk::a11y::{labeled_node};
 use ctk::{
     GestureAxis,
     ImeCursorState, ImeEvent, TextField, TextFieldEvent, Interaction, KeyPress, PointerEvent, PointerPhase, ScrollAreaKey,
-    ScrollView, SliderGroup, SwipeReveal, Update, VirtualList, allows_drag_scroll,
+    ScrollView, SwipeReveal, Update, VirtualList, allows_drag_scroll,
     hash_key, in_scroll_hit_range, swipe_progress,
 };
 use ctk_scene::{CursorIcon, Rect};
@@ -318,7 +318,7 @@ fn thumbnail_target(snapshot: Option<&UiSnapshot>, document: u64, shift: bool, a
 impl LayersPanel {
     pub fn new(scroll_key: ScrollAreaKey, secondary: Option<ctk::MountId>) -> Self {
         Self {
-            sliders: SliderGroup::with_filter(|id| matches!(id, SliderId::LayerOpacity(_))),
+            sliders: AppSliderGroup::with_filter(|id| matches!(id, SliderId::LayerOpacity(_))),
             scroll: ScrollView::new(scroll_key),
             row_drag: None, eye_sweep: None, swipe: SwipeReveal::default(),
             numbers: NumericPanelControls::new(layer_ui::Panel::Layers, secondary),

@@ -715,7 +715,7 @@ where
     C::Target: Clone + PartialEq + Hash,
     S: AsMut<WindowShell<PK, PM, C::Target, C::Key>>,
 {
-    run_capture_cancel(components, state, out, |c, ctx| c.cancel_non_hold_captures(ctx, input_ns), make_ctx);
+    if !components.holds_for_drag() { cancel_active_capture(components, state, input_ns, out, make_ctx); }
     let shell = state.as_mut();
     let had_menu = shell.popups.top_menu().is_some();
     shell.popups.open_menu(key, title, sections, anchor, style, input_ns);

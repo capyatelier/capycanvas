@@ -1023,6 +1023,7 @@ pub(crate) struct PhoneHostState {
     pub(crate) menu_nav: ctk::InlineMenuNav,
     pub(crate) drawer_scroll: ScrollView,
     pub(crate) sliders: PhoneEdgeSliderController<crate::panels::BrushRailTarget>,
+    slider_contacts: crate::panels::PressContacts,
     pub(crate) rail_reveal: RailReveal,
     slider_optimistic: [ctk::OptimisticValue<f32>; 2],
     slider_preview_generation: u64,
@@ -1056,6 +1057,7 @@ impl PhoneHostState {
             menu_nav: ctk::InlineMenuNav::new(OverlayScroll::PhoneMenu.key()),
             drawer_scroll: ScrollView::new(OverlayScroll::PhoneDrawer.key()),
             sliders: PhoneEdgeSliderController::new(),
+            slider_contacts: crate::panels::PressContacts::default(),
             rail_reveal: RailReveal::Withheld,
             slider_optimistic: Default::default(),
             slider_preview_generation: 0,
@@ -1331,6 +1333,7 @@ impl PhoneHostState {
             handoff(None);
             self.menu_swipe.clear_active();
             let _ = self.sliders.cancel(now_ns, reduced);
+            self.slider_contacts.clear();
             self.slider_optimistic = Default::default();
         }
         (self.last_phone_active, self.last_landscape, self.phone_sheet_geom) = (
@@ -1436,6 +1439,7 @@ impl PhoneHostState {
                     self.invalidated_lanes[lane.index()] = true;
                 }
                 let _ = self.sliders.cancel(now_ns, reduced);
+                self.slider_contacts.clear();
             } else {
                 let _ = self.sliders.dismiss_preview(now_ns, reduced);
             }
@@ -2601,7 +2605,6 @@ impl PhoneSlidersComponent {
                 return Update::consumed().with_release().with_rebuild();
             };
             let idx = (tile.id as usize).min(1);
-            let contact_id = layer_ui::ContactId::new(crate::panels::STREAM_PHONE_SLIDER, press.serial);
             let (result, released) = match event.phase {
                 PointerPhase::Move => (ctx.state_mut().phone.sliders.move_pointer(press, event.pos), false),
                 PointerPhase::Up => (
@@ -2611,25 +2614,38 @@ impl PhoneSlidersComponent {
                 PointerPhase::Cancel | PointerPhase::Leave => (ctx.state_mut().phone.sliders.cancel_press(press, event.now_ns, reduced), true),
                 PointerPhase::Down => (BrushSliderEvent::None, false),
             };
+            let contact_id = if released {
+                ctx.state_mut().phone.slider_contacts.take(press)
+            } else {
+                ctx.state_mut().phone.slider_contacts.get(press)
+            };
             let mut out = if released { Update::consumed().with_release().with_rebuild() } else { Update::consumed().with_rebuild() };
             match result {
                 BrushSliderEvent::Updated { value, commit, dragged, .. } => {
                     if dragged { out = out.veto_tap(); }
                     let seq = commit.then(|| ctx.state_mut().shell.next_action_seq());
                     ctx.state_mut().phone.slider_optimistic[idx].set(value, seq);
-                    let phase = if commit { ContactPhase::Up } else { ContactPhase::Move };
-                    out.push_intent(crate::panels::wrap_contact_tail(Some(contact_id), phase, phone_contact(setting_id, phase, Some(value))));
+                    if let Some(contact_id) = contact_id {
+                        let phase = if commit { ContactPhase::Up } else { ContactPhase::Move };
+                        out.push_intent(crate::panels::wrap_contact_tail(Some(contact_id), phase, phone_contact(setting_id, phase, Some(value))));
+                    }
                 }
                 BrushSliderEvent::Reset { value } => {
                     ctx.state_mut().phone.slider_optimistic[idx].clear();
-                    out.push_intent(crate::panels::brush_rail_reset(contact_id, target, value));
+                    if let Some(contact_id) = contact_id {
+                        out.push_intent(crate::panels::brush_rail_reset(contact_id, target, value));
+                    }
                 }
                 BrushSliderEvent::Cancelled { .. } => {
                     ctx.state_mut().phone.slider_optimistic[idx].clear();
-                    out.push_intent(AppIntent::from(ControlInput::cancel(contact_id)));
+                    if let Some(contact_id) = contact_id {
+                        out.push_intent(AppIntent::from(ControlInput::cancel(contact_id)));
+                    }
                 }
                 BrushSliderEvent::None if released => {
-                    out.push_intent(AppIntent::from(ControlInput::up(contact_id, phone_contact(setting_id, ContactPhase::Up, None))));
+                    if let Some(contact_id) = contact_id {
+                        out.push_intent(AppIntent::from(ControlInput::up(contact_id, phone_contact(setting_id, ContactPhase::Up, None))));
+                    }
                 }
                 _ => {}
             }
@@ -2667,7 +2683,7 @@ impl PhoneSlidersComponent {
             event, index, phone.sliders_peek, spec, &bookmarks, &snap.settings.localization, reduced,
         ) else { return Update::consumed(); };
         ctx.state_mut().phone.slider_preview_generation = ctk::next_popover_id();
-        let contact_id = layer_ui::ContactId::new(crate::panels::STREAM_PHONE_SLIDER, press.serial);
+        let contact_id = ctx.state_mut().phone.slider_contacts.begin(crate::panels::STREAM_PHONE_SLIDER, press);
         let initial = match change {
             BrushSliderEvent::Updated { value: next, .. } => {
                 ctx.state_mut().phone.slider_optimistic[index].set(next, None);
