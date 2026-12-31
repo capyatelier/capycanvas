@@ -1170,9 +1170,14 @@ impl<S: GalleryStore> GalleryBackend for FolderGallery<S> {
                 }
             }
             let moved = if drawings.is_empty() { Vec::new() } else { self.move_to_trash(drawings, now_ms).await? };
+            let mut first_err = None;
             for (folder, path) in dirs {
-                let removed = self.delete_empty_folder(folder, path).await;
-                if drawings.is_empty() { removed?; }
+                if let Err(err) = self.delete_empty_folder(folder, path).await && first_err.is_none() {
+                    first_err = Some(err);
+                }
+            }
+            if drawings.is_empty() && let Some(err) = first_err {
+                return Err(err);
             }
             Ok(moved)
         })

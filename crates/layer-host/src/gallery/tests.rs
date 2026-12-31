@@ -380,6 +380,27 @@ fn delete_empty_folder_on_disk_refuses_a_folder_with_a_file_and_removes_an_empty
 }
 
 #[test]
+fn delete_folders_tries_every_folder_and_reports_the_first_error_when_no_drawings_move() {
+    let b = FolderGallery::with_memory_cache(MemoryStore::new(false, false));
+    let primary = FolderId::primary();
+    for name in ["Holds", "EmptyA", "EmptyB"] {
+        block(b.create_folder(&primary, None, name)).unwrap();
+    }
+    b.store().put_file(&primary, "Holds/notes.txt", b"keep".to_vec(), 10);
+
+    let dirs = vec![
+        (primary.clone(), "Holds".into()),
+        (primary.clone(), "EmptyA".into()),
+        (primary.clone(), "EmptyB".into()),
+    ];
+    let err = block(b.delete_folders(&dirs, &[], 1_000)).unwrap_err();
+    assert!(err.to_string().contains("Holds"), "expected first error for Holds, got {err}");
+    assert!(b.store().has_dir(&primary, "Holds"));
+    assert!(!b.store().has_dir(&primary, "EmptyA"));
+    assert!(!b.store().has_dir(&primary, "EmptyB"));
+}
+
+#[test]
 fn duplicate_is_a_new_drawing_with_the_same_layers_and_pixels() {
     let cancel = AtomicBool::new(false);
     let open_bytes = |bytes: Vec<u8>| {

@@ -837,6 +837,7 @@ pub enum GalleryAction {
     Stack { targets: Vec<GalleryRef>, into_stack: Option<String> },
     Unstack { targets: Vec<GalleryRef> },
     Delete { targets: Vec<GalleryRef> },
+    DeleteSelected,
     DeleteStack {
         name: String,
         #[serde(default)]
@@ -1215,20 +1216,29 @@ impl GalleryView {
     }
 
     pub fn selection_context_menu(&self, platform: Platform, localization: &Localizer) -> Option<ContextMenu> {
-        let targets: Vec<GalleryRef> = self.selected.iter().cloned().collect();
-        if targets.is_empty() {
+        if self.selected_count < 2 {
             return None;
         }
-        let cmd = |label: String, action: GalleryAction| {
-            ContextMenuItem::command(label, UiAction::Gallery { action })
+        let targets: Vec<GalleryRef> = self.selected.iter().cloned().collect();
+        let has_drawings = !targets.is_empty();
+        let cmd = |label: String, action: GalleryAction, enabled: bool| {
+            ContextMenuItem { enabled, ..ContextMenuItem::command(label, UiAction::Gallery { action }) }
         };
         let _ = platform;
         let existing_folders = self.available_folder_names();
-        let move_item = move_to_folder_menu_item(&targets, &existing_folders, localization);
+        let move_item = ContextMenuItem {
+            enabled: has_drawings,
+            ..move_to_folder_menu_item(&targets, &existing_folders, localization)
+        };
         let share_label = localization.text(if self.capabilities.share_files {
             MessageId::GALLERY_ACTION_SHARE
         } else {
             MessageId::GALLERY_ACTION_EXPORT
+        });
+        let delete_label = localization.text(if matches!(self.route, GalleryRoute::Trash) {
+            MessageId::GALLERY_ACTION_DELETE_PERMANENTLY
+        } else {
+            MessageId::GALLERY_ACTION_DELETE
         });
         Some(ContextMenu {
             title: self.title().to_owned(),
@@ -1238,15 +1248,18 @@ impl GalleryView {
                     cmd(
                         localization.text(MessageId::GALLERY_ACTION_DUPLICATE).to_string(),
                         GalleryAction::Duplicate { targets: targets.clone() },
+                        has_drawings,
                     ),
                     cmd(
                         share_label.to_string(),
-                        GalleryAction::Share { targets: targets.clone() },
+                        GalleryAction::Share { targets },
+                        has_drawings,
                     ),
                 ],
                 vec![cmd(
-                    localization.text(MessageId::GALLERY_ACTION_DELETE).to_string(),
-                    GalleryAction::Delete { targets },
+                    delete_label.to_string(),
+                    GalleryAction::DeleteSelected,
+                    true,
                 )],
             ],
         })
@@ -1283,7 +1296,7 @@ impl GalleryView {
         platform: Platform,
         localization: &Localizer,
     ) -> Option<ContextMenu> {
-        if self.select_mode && self.selected.len() > 1 {
+        if self.select_mode && self.selected_count > 1 {
             return self.selection_context_menu(platform, localization);
         }
         let item = self.items.get(index)?;
@@ -2052,7 +2065,7 @@ impl GalleryState {
         }
     }
 
-    fn selected_refs(&self) -> BTreeSet<GalleryRef> {
+    pub fn selected_refs(&self) -> BTreeSet<GalleryRef> {
         let mut refs = self.selected.clone();
         for name in &self.selected_folders {
             refs.extend(self.drawings_within(name).into_iter().map(|drawing| drawing.id.clone()));
@@ -2105,6 +2118,14 @@ impl GalleryState {
     pub fn clear_selection(&mut self) {
         self.selected.clear();
         self.selected_folders.clear();
+    }
+
+    pub fn show_location(&mut self, location: Option<FolderId>) {
+        self.active_location = location;
+        self.route = GalleryRoute::Root;
+        self.rename = None;
+        self.select_mode = false;
+        self.clear_selection();
     }
 
     pub fn prune_selection(&mut self) {

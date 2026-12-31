@@ -1170,6 +1170,68 @@ fn path_click_actions_and_context_menus_follow_platform_and_item_rules() {
     let multi_menu = multi.item_context_menu(0, Platform::Gtk, &en).unwrap();
     let m_labels: Vec<&str> = multi_menu.sections.iter().flatten().map(|i| i.label.as_str()).collect();
     assert_eq!(m_labels, vec!["Move to folder…", "Duplicate", "Export…", "Delete"]);
+    assert_eq!(
+        multi_menu.sections[1][0].action,
+        Some(UiAction::Gallery { action: GalleryAction::DeleteSelected })
+    );
+}
+
+#[test]
+fn selection_context_menu_counts_folders_disables_drawing_only_items_and_uses_delete_selected() {
+    let en = Localizer::shared(UiLanguage::English);
+    let caps = GalleryCapabilities { show_in_files: true, share_files: false, folder_picker: true, photo_picker: false };
+    let primary = FolderId::primary();
+    let mut state = GalleryState {
+        screen: ScreenMode::Gallery,
+        route: GalleryRoute::Root,
+        select_mode: true,
+        folders: vec![GalleryFolder {
+            id: primary.clone(),
+            role: FolderRole::Primary,
+            kind: GalleryFolderKind::OnDevice,
+            access: GalleryAccessState::Ready,
+        }],
+        subdirectories: vec![
+            (primary.clone(), "EmptyA".into()),
+            (primary.clone(), "EmptyB".into()),
+            (primary.clone(), "Work".into()),
+        ],
+        drawings: vec![
+            drawing(primary.clone(), "Loose.capy", "Loose", None, 400),
+            drawing(primary.clone(), "Work/One.capy", "One", Some("Work"), 300),
+            drawing(primary.clone(), "Work/Two.capy", "Two", Some("Work"), 200),
+        ],
+        ..Default::default()
+    };
+
+    state.selected_folders.insert("Work".into());
+    let one_folder = state.view(caps, false, &en);
+    assert_eq!(one_folder.selected_count, 1);
+    assert_eq!(one_folder.selected.len(), 2);
+    assert!(one_folder.selection_context_menu(Platform::Gtk, &en).is_none());
+    let work_idx = one_folder.items.iter().position(|item| item.name() == "Work").unwrap();
+    let folder_menu = one_folder.item_context_menu(work_idx, Platform::Gtk, &en).unwrap();
+    assert!(folder_menu.sections.iter().flatten().any(|item| item.label == "Rename"));
+
+    state.clear_selection();
+    state.selected_folders.insert("EmptyA".into());
+    state.selected_folders.insert("EmptyB".into());
+    let empty_folders = state.view(caps, false, &en);
+    assert_eq!(empty_folders.selected_count, 2);
+    assert!(empty_folders.selected.is_empty());
+    let empty_menu = empty_folders.item_context_menu(0, Platform::Gtk, &en).unwrap();
+    let items: Vec<(&str, bool)> = empty_menu.sections.iter().flatten().map(|i| (i.label.as_str(), i.enabled)).collect();
+    assert_eq!(items, vec![("Move to folder…", false), ("Duplicate", false), ("Export…", false), ("Delete", true)]);
+    assert_eq!(empty_menu.sections[1][0].action, Some(UiAction::Gallery { action: GalleryAction::DeleteSelected }));
+
+    state.clear_selection();
+    state.selected_folders.insert("EmptyA".into());
+    state.selected.insert(state.drawings[0].id.clone());
+    let mixed = state.view(caps, false, &en);
+    let mixed_menu = mixed.item_context_menu(0, Platform::Gtk, &en).unwrap();
+    let mixed_items: Vec<(&str, bool)> = mixed_menu.sections.iter().flatten().map(|i| (i.label.as_str(), i.enabled)).collect();
+    assert_eq!(mixed_items, vec![("Move to folder…", true), ("Duplicate", true), ("Export…", true), ("Delete", true)]);
+    assert_eq!(mixed_menu.sections[1][0].action, Some(UiAction::Gallery { action: GalleryAction::DeleteSelected }));
 }
 
 #[test]

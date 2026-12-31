@@ -322,7 +322,6 @@ enum GalleryMutation {
     MoveToStack { targets: Vec<GalleryRef>, stack_name: String },
     Unstack { targets: Vec<GalleryRef> },
     Ungroup { folders: Vec<(FolderId, String)> },
-    MoveToTrash { targets: Vec<GalleryRef>, now_ms: u64 },
     RestoreFromTrash { targets: Vec<GalleryRef> },
     DeletePermanently { targets: Vec<GalleryRef> },
     EmptyTrash,
@@ -2152,11 +2151,7 @@ impl OwnerRuntime {
                 self.publish_gallery_snapshot();
             }
             GalleryAction::SelectLocation { folder } => {
-                self.gallery.state.active_location = folder;
-                self.gallery.state.route = GalleryRoute::Root;
-                self.gallery.state.rename = None;
-                self.gallery.state.select_mode = false;
-                self.gallery.state.clear_selection();
+                self.gallery.state.show_location(folder);
                 self.gallery.plan_gallery_thumbs(None);
                 self.publish_gallery_snapshot();
             }
@@ -2406,7 +2401,18 @@ impl OwnerRuntime {
                 self.stack_gallery_targets(targets, into_stack);
             }
             GalleryAction::Unstack { targets } => self.unstack_gallery_targets(targets),
-            GalleryAction::Delete { targets } => self.delete_gallery_targets(targets),
+            GalleryAction::Delete { targets } => self.delete_gallery_items(targets, &[]),
+            GalleryAction::DeleteSelected => {
+                let targets: Vec<GalleryRef> = self.gallery.state.selected_refs().into_iter().collect();
+                if matches!(self.gallery.state.route, GalleryRoute::Trash) {
+                    if !targets.is_empty() {
+                        self.delete_permanently_gallery_targets(targets);
+                    }
+                } else {
+                    let folders: Vec<String> = self.gallery.state.selected_folders.iter().cloned().collect();
+                    self.delete_gallery_items(targets, &folders);
+                }
+            }
             GalleryAction::DeleteStack { name, location } => {
                 if self.gallery.state.active_location != location {
                     return;
@@ -2418,13 +2424,7 @@ impl OwnerRuntime {
                     .into_iter()
                     .map(|drawing| drawing.id.clone())
                     .collect();
-                let dirs = self.gallery.state.stack_dirs_within(&name);
-                self.run_gallery_mutation(
-                    targets.clone(),
-                    None,
-                    true,
-                    GalleryMutation::DeleteFolder { dirs, targets, now_ms: wall_now_ms() },
-                );
+                self.delete_gallery_items(targets, &[name]);
             }
             GalleryAction::Restore { targets } => self.restore_gallery_targets(targets),
             GalleryAction::DeletePermanently { targets } => {
@@ -4366,9 +4366,6 @@ impl OwnerRuntime {
                         }
                         Ok(remaps)
                     }
-                    GalleryMutation::MoveToTrash { targets, now_ms } => {
-                        backend.move_to_trash(&targets, now_ms).await
-                    }
                     GalleryMutation::RestoreFromTrash { targets } => {
                         backend.restore_from_trash(&targets).await
                     }
@@ -4525,17 +4522,19 @@ impl OwnerRuntime {
         self.run_gallery_mutation(Vec::new(), None, true, GalleryMutation::Unstack { targets });
     }
 
-    fn delete_gallery_targets(&mut self, targets: Vec<GalleryRef>) {
-        if targets.is_empty() {
+    fn delete_gallery_items(&mut self, targets: Vec<GalleryRef>, folders: &[String]) {
+        let dirs: Vec<(FolderId, String)> = folders
+            .iter()
+            .flat_map(|name| self.gallery.state.stack_dirs_within(name))
+            .collect();
+        if targets.is_empty() && dirs.is_empty() {
             return;
         }
-        let close_tabs = targets.clone();
-        let now_ms = wall_now_ms();
         self.run_gallery_mutation(
-            close_tabs,
+            targets.clone(),
             None,
             true,
-            GalleryMutation::MoveToTrash { targets, now_ms },
+            GalleryMutation::DeleteFolder { dirs, targets, now_ms: wall_now_ms() },
         );
     }
 
@@ -5682,8 +5681,7 @@ impl OwnerRuntime {
                 if granted {
                     let saved = self.session.state().settings.gallery_added_folders.clone();
                     self.spawn_apply_added_folders(saved);
-                    self.gallery.state.active_location = Some(folder);
-                    self.gallery.state.route = GalleryRoute::Root;
+                    self.gallery.state.show_location(Some(folder));
                     self.remember_last_view();
                     self.publish_gallery_snapshot();
                 } else {
@@ -5807,12 +5805,8 @@ impl OwnerRuntime {
                         id
                     };
                     self.apply_saved_added_folders(saved);
-                    self.gallery.state.active_location = Some(active_id);
-                    self.gallery.state.route = GalleryRoute::Root;
+                    self.gallery.state.show_location(Some(active_id));
                     self.remember_last_view();
-                    self.gallery.state.rename = None;
-                    self.gallery.state.select_mode = false;
-                    self.gallery.state.clear_selection();
                     self.publish_gallery_snapshot();
                 }
                 Err(error) => self.notify_service_failure(MessageId::GALLERY_ERROR_ADD_FOLDER, error),
@@ -10515,6 +10509,15 @@ mod tests {
             now_ms: u64,
         ) -> layer_host::gallery::GalleryFuture<'a, Result<Vec<(GalleryRef, GalleryRef)>, GalleryBackendError>> {
             self.inner.move_to_trash(ids, now_ms)
+        }
+
+        fn delete_folders<'a>(
+            &'a self,
+            dirs: &'a [(FolderId, String)],
+            drawings: &'a [GalleryRef],
+            now_ms: u64,
+        ) -> layer_host::gallery::GalleryFuture<'a, Result<Vec<(GalleryRef, GalleryRef)>, GalleryBackendError>> {
+            self.inner.delete_folders(dirs, drawings, now_ms)
         }
 
         fn restore_from_trash<'a>(
@@ -19773,6 +19776,55 @@ mod tests {
     }
 
     #[test]
+    fn delete_selected_deletes_selected_folders_nested_folders_and_loose_drawings_together() {
+        let (dir, roots) = temp_roots("owner-delete-selected-mixed");
+        let gallery_dir = roots.fallback_gallery();
+        std::fs::create_dir_all(gallery_dir.join("Empty")).unwrap();
+        std::fs::create_dir_all(gallery_dir.join("Full")).unwrap();
+        std::fs::create_dir_all(gallery_dir.join("Nested/Sub")).unwrap();
+        std::fs::create_dir_all(gallery_dir.join("Holds")).unwrap();
+        write_blank_capy(&gallery_dir.join("Loose.capy"));
+        write_blank_capy(&gallery_dir.join("Full/Page.capy"));
+        write_blank_capy(&gallery_dir.join("Nested/Sub/Deep.capy"));
+        std::fs::write(gallery_dir.join("Holds/notes.txt"), b"keep").unwrap();
+        let mut owner = OwnerFixture::with_storage([1200, 800], Some(roots));
+        assert!(settle_until(&mut owner, |owner| {
+            folder_names(owner) == ["Empty", "Full", "Holds", "Nested", "Nested/Sub"]
+                && owner.runtime().gallery.state.drawings.len() == 3
+        }));
+
+        let loose = owner.runtime().gallery.state.drawings.iter().find(|d| d.name == "Loose").unwrap().id.clone();
+        owner.dispatch(UiAction::Gallery { action: GalleryAction::ToggleSelectMode });
+        owner.dispatch(UiAction::Gallery { action: GalleryAction::ToggleSelect { target: loose } });
+        for folder in ["Empty", "Full", "Nested", "Holds"] {
+            owner.dispatch(UiAction::Gallery { action: GalleryAction::ToggleSelectFolder { name: folder.into() } });
+        }
+        owner.dispatch(UiAction::Gallery { action: GalleryAction::DeleteSelected });
+        assert!(settle_until(&mut owner, |owner| {
+            owner.runtime().gallery.mutations_in_flight == 0
+                && folder_names(owner) == ["Holds"]
+                && owner.runtime().gallery.state.trash_count() == 3
+        }));
+        assert!(!gallery_dir.join("Empty").exists());
+        assert!(!gallery_dir.join("Full").exists());
+        assert!(!gallery_dir.join("Nested").exists());
+        assert!(!gallery_dir.join("Loose.capy").exists());
+        assert_eq!(std::fs::read(gallery_dir.join("Holds/notes.txt")).unwrap(), b"keep");
+        assert!(!owner.runtime().gallery.state.select_mode);
+
+        owner.dispatch(UiAction::Gallery { action: GalleryAction::EnterTrash });
+        owner.dispatch(UiAction::Gallery { action: GalleryAction::ToggleSelectMode });
+        owner.dispatch(UiAction::Gallery { action: GalleryAction::SelectAll });
+        owner.dispatch(UiAction::Gallery { action: GalleryAction::DeleteSelected });
+        assert!(settle_until(&mut owner, |owner| {
+            owner.runtime().gallery.mutations_in_flight == 0 && owner.runtime().gallery.state.trash_count() == 0
+        }));
+
+        drop(owner);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn a_folder_that_is_still_loading_is_not_deleted_and_the_painter_is_told() {
         let (dir, roots) = temp_roots("owner-delete-loading-folder");
         let studies = roots.fallback_gallery().join("Studies");
@@ -21212,6 +21264,62 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         assert!(!opened_wrong_rename, "stale Primary BeginRename(Studies) opened rename in Client Work");
         assert!(client_piece_exists, "stale Primary DeleteStack/Ungroup(Studies) mutated Client Work/Studies/ClientPiece.capy on disk");
+    }
+
+    #[test]
+    fn reconnecting_another_location_clears_selection_so_delete_selected_leaves_both_studies_folders() {
+        let (dir, roots) = temp_roots("reconnect-clears-selection");
+        let primary_dir = roots.fallback_gallery();
+        let added_dir = dir.join("External");
+        std::fs::create_dir_all(primary_dir.join("Studies")).unwrap();
+        std::fs::create_dir_all(added_dir.join("Studies")).unwrap();
+
+        let added_id = FolderId("added-external".into());
+        let mut settings = layer_ui::Settings::default();
+        settings.gallery_added_folders.push(layer_ui::SavedAddedFolder {
+            id: added_id.clone(),
+            label: "External".into(),
+            place: None,
+            token: added_dir.to_string_lossy().into_owned(),
+        });
+        let settings_file = roots.settings();
+        if let Some(parent) = settings_file.parent() {
+            std::fs::create_dir_all(parent).unwrap();
+        }
+        std::fs::write(&settings_file, serde_json::to_vec(&settings).unwrap()).unwrap();
+
+        let mut owner = OwnerFixture::with_storage([1200, 800], Some(roots));
+        assert!(settle_until(&mut owner, |o| {
+            o.runtime().gallery.state.listed
+                && o.runtime().gallery.state.subdirectories.iter().any(|(f, n)| *f != added_id && n == "Studies")
+                && o.runtime().gallery.state.subdirectories.iter().any(|(f, n)| *f == added_id && n == "Studies")
+        }));
+        owner.dispatch(UiAction::Gallery { action: GalleryAction::OpenScreen });
+        assert!(settle_until(&mut owner, |o| o.runtime().gallery.state.screen == ScreenMode::Gallery));
+
+        owner.dispatch(UiAction::Gallery { action: GalleryAction::ToggleSelectMode });
+        owner.dispatch(UiAction::Gallery { action: GalleryAction::ToggleSelectFolder { name: "Studies".into() } });
+        assert!(settle_until(&mut owner, |o| o.runtime().gallery.state.selected_folders.contains("Studies")));
+
+        owner.send(OwnerMsg::Gallery(GalleryReply(GalleryDone::AddedFolderTokenReconnected {
+            folder: added_id.clone(),
+            granted: true,
+        })));
+        assert!(settle_until(&mut owner, |o| {
+            o.runtime().gallery.state.active_location.as_ref() == Some(&added_id)
+                && !o.runtime().gallery.listing_in_flight
+        }));
+        assert!(!owner.runtime().gallery.state.select_mode);
+        assert!(owner.runtime().gallery.state.selected_folders.is_empty());
+
+        owner.dispatch(UiAction::Gallery { action: GalleryAction::DeleteSelected });
+        owner.settle(48);
+        assert!(settle_until(&mut owner, |o| o.runtime().gallery.mutations_in_flight == 0));
+
+        assert!(primary_dir.join("Studies").is_dir(), "primary Studies must survive");
+        assert!(added_dir.join("Studies").is_dir(), "reconnected location Studies must survive");
+        drop(owner);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

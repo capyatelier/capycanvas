@@ -797,7 +797,10 @@ pub trait GalleryBackend: GalleryThread {
     fn create_folder<'a>(&'a self, _folder: &'a FolderId, _parent: Option<&'a str>, _name: &'a str) -> GalleryFuture<'a, Result<String, GalleryBackendError>> {
         ready(Err(GalleryBackendError::Invalid("Folder creation is unavailable".into())))
     }
-    fn delete_folders<'a>(&'a self, _dirs: &'a [(FolderId, String)], _drawings: &'a [GalleryRef], _now_ms: u64) -> GalleryFuture<'a, Result<Vec<(GalleryRef, GalleryRef)>, GalleryBackendError>> {
+    fn delete_folders<'a>(&'a self, dirs: &'a [(FolderId, String)], drawings: &'a [GalleryRef], now_ms: u64) -> GalleryFuture<'a, Result<Vec<(GalleryRef, GalleryRef)>, GalleryBackendError>> {
+        if dirs.is_empty() {
+            return self.move_to_trash(drawings, now_ms);
+        }
         ready(Err(GalleryBackendError::Invalid("Folder removal is unavailable".into())))
     }
     fn ungroup_folder<'a>(&'a self, _folder: &'a FolderId, _path: &'a str) -> GalleryFuture<'a, Result<Vec<(GalleryRef, GalleryRef)>, GalleryBackendError>> {

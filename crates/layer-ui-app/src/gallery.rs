@@ -1186,14 +1186,7 @@ impl GalleryScreenComponent {
                 names: gallery.selected_folders.iter().cloned().collect(),
                 location: gallery.active_location.clone(),
             }),
-            GalleryPart::BulkDelete => {
-                let targets = selected_targets(gallery);
-                if matches!(gallery.route, GalleryRoute::Trash) {
-                    action_update(GalleryAction::DeletePermanently { targets })
-                } else {
-                    action_update(GalleryAction::Delete { targets })
-                }
-            }
+            GalleryPart::BulkDelete => action_update(GalleryAction::DeleteSelected),
             GalleryPart::EmptyTrash => action_update(GalleryAction::EmptyTrash),
             GalleryPart::BannerPrimary => self.dispatch_banner_action(gallery, 0),
             GalleryPart::BannerSecondary => self.dispatch_banner_action(gallery, 1),
@@ -5265,6 +5258,45 @@ mod tests {
                 "{source:?}: a folder in the selection moves with it and never nests: {:?}",
                 contact.actions
             );
+        }
+    }
+
+    #[test]
+    fn holding_a_folder_then_pressing_bar_delete_sends_delete_selected_for_mouse_touch_and_pen() {
+        let viewport = [1200.0_f32, 800.0_f32];
+        let mut view = selecting(2);
+        view.select_mode = false;
+        view.items.insert(1, studies_stack(0));
+        let mut folder_selected = view.clone();
+        folder_selected.select_mode = true;
+        folder_selected.selected_folders = BTreeSet::from(["Studies".to_owned()]);
+        folder_selected.selected_count = 1;
+        let sources = [
+            ctk::PointerSource::Mouse { button: ctk::MouseButton::Primary },
+            ctk::PointerSource::Touch { id: 1 },
+            ctk::PointerSource::Pen { tool_id: 0 },
+        ];
+        for source in sources {
+            let mut host = gallery_host(viewport, view.clone());
+            let folder = rect_center(gallery_part_rect(&host, item_part(&host, 1)));
+            let mut contact = Contact::new(source, viewport);
+            contact.hold(&mut host, folder);
+            contact.send(&mut host, ctk::PointerPhase::Up, folder);
+            assert_eq!(
+                contact.actions,
+                vec![GalleryAction::StartSelecting { item: GalleryItemKey::Folder { name: "Studies".into() } }],
+                "{source:?}"
+            );
+
+            let snap = (**host.snapshot().expect("gallery snapshot")).clone();
+            host.update_snapshot(gallery_snapshot(&snap, folder_selected.clone()), contact.now + 1_000_000);
+            let _ = host.build_scene(viewport, 1.0, Some(false), contact.now + 2_000_000);
+
+            let delete_btn = rect_center(gallery_part_rect(&host, GalleryPart::BulkDelete));
+            contact.actions.clear();
+            contact.send(&mut host, ctk::PointerPhase::Down, delete_btn);
+            contact.send(&mut host, ctk::PointerPhase::Up, delete_btn);
+            assert_eq!(contact.actions, vec![GalleryAction::DeleteSelected], "{source:?}");
         }
     }
 
