@@ -469,18 +469,26 @@ fn luma_at(point: vec2<f32>) -> f32 {
     return dot(paint.rgb, WORKING_LUMA) + (1.0 - paint.a) * 0.5;
 }
 
+fn tensor_cell(a: f32, b: f32, c: f32, d: f32) -> vec3<f32> {
+    let gx = (b + d - a - c) * 0.5;
+    let gy = (c + d - a - b) * 0.5;
+    return vec3<f32>(gx * gx, gy * gy, gx * gy);
+}
+
 fn strand(world: vec2<f32>, step: f32) -> Strand {
-    var tensor = vec3<f32>(0.0);
-    for (var cell = 0u; cell < 4u; cell += 1u) {
-        let corner = world + (vec2<f32>(f32(cell & 1u), f32(cell >> 1u)) - 1.0) * step;
-        let a = luma_at(corner);
-        let b = luma_at(corner + vec2<f32>(step, 0.0));
-        let c = luma_at(corner + vec2<f32>(0.0, step));
-        let d = luma_at(corner + vec2<f32>(step, step));
-        let gx = (b + d - a - c) * 0.5;
-        let gy = (c + d - a - b) * 0.5;
-        tensor += vec3<f32>(gx * gx, gy * gy, gx * gy);
-    }
+    let l00 = luma_at(world + vec2<f32>(-step, -step));
+    let l10 = luma_at(world + vec2<f32>(0.0, -step));
+    let l20 = luma_at(world + vec2<f32>(step, -step));
+    let l01 = luma_at(world + vec2<f32>(-step, 0.0));
+    let l11 = luma_at(world);
+    let l21 = luma_at(world + vec2<f32>(step, 0.0));
+    let l02 = luma_at(world + vec2<f32>(-step, step));
+    let l12 = luma_at(world + vec2<f32>(0.0, step));
+    let l22 = luma_at(world + vec2<f32>(step, step));
+    let tensor = tensor_cell(l00, l10, l01, l11)
+        + tensor_cell(l10, l20, l11, l21)
+        + tensor_cell(l01, l11, l02, l12)
+        + tensor_cell(l11, l21, l12, l22);
     let difference = tensor.x - tensor.y;
     let root = sqrt(difference * difference + 4.0 * tensor.z * tensor.z);
     var tangent = vec2<f32>(tensor.y - tensor.x + root, -2.0 * tensor.z);
