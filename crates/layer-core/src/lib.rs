@@ -1772,8 +1772,8 @@ impl BrushWetMix {
         if spacing >= Self::SHARED_PICKUP_SPAN_DIAMETERS { 1 } else { 3 }
     }
 
-    pub fn substeps(spacing: f32) -> usize {
-        if spacing > 0.06 && spacing <= 0.35 { (spacing / 0.05).ceil().clamp(1.0, 4.0) as usize } else { 1 }
+    pub fn substeps(spacing: f32, pull: f32) -> usize {
+        if pull > 0.0 && spacing > 0.06 && spacing <= 0.35 { (spacing / 0.05).ceil().clamp(1.0, 4.0) as usize } else { 1 }
     }
 
     pub fn in_effect(self) -> Self {

@@ -3278,7 +3278,7 @@ fn abr_mixer_and_sut_watercolor_map_onto_stamp_wet_mix() {
 #[test]
 fn clip_studio_mixing_keeps_the_density_and_the_amount_of_paint_apart() {
     let mixing = |amount, density, stretch, spacing| {
-        let bare = sut::mixing::TipPrint::round(1.0).bare_canvas(spacing, 0.0);
+        let bare = sut::mixing::TipPrint::round(1.0).bare_canvas(spacing, 0.0, stretch);
         let values = sut::mixing::paint_mixing(amount, density, stretch, spacing, bare).map(|(_, value)| value);
         assert!(values.iter().all(|value| (-1.0..=1.0).contains(value)), "{values:?}");
         values
@@ -3303,7 +3303,7 @@ fn clip_studio_mixing_keeps_the_density_and_the_amount_of_paint_apart() {
 #[test]
 fn clip_studio_mixing_settles_as_opaque_as_in_clip_studio() {
     let settled = |tip: &sut::mixing::TipPrint, density: f32, stretch: f32, spacing: f32| {
-        let bare = tip.bare_canvas(spacing, 0.0);
+        let bare = tip.bare_canvas(spacing, 0.0, stretch);
         let [charge, dilution, pull, ..] = sut::mixing::paint_mixing(0.5, density, stretch, spacing, bare).map(|(_, value)| value);
         let fresh = charge * (1.0 - dilution) * (1.0 - 0.8 * pull);
         let picked_up = (1.0 - fresh) * (1.0 - pull) * bare.weighted;
@@ -3319,7 +3319,7 @@ fn clip_studio_mixing_settles_as_opaque_as_in_clip_studio() {
     let hairs: Vec<u8> = (0..48 * 16).map(|at| if at / 16 % 4 == 0 { 230 } else { 20 }).collect();
     let hairs = sut::mixing::TipPrint::of_image(16, 48, &hairs);
     for spacing in [0.02, 0.03, 0.1] {
-        let bare = hairs.bare_canvas(spacing, 0.0).whole_footprint;
+        let bare = hairs.bare_canvas(spacing, 0.0, 0.25).whole_footprint;
         close(settled(&hairs, 0.33, 0.25, spacing), 0.33 / (0.33 + 0.67 * bare));
         assert!(settled(&hairs, 0.33, 0.25, spacing) < 0.75, "faint hairs pick up the bare canvas between them");
     }

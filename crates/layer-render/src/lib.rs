@@ -589,7 +589,7 @@ impl DabStyle {
     }
 
     pub fn wet_substeps(&self) -> usize {
-        if self.wet_mix.mix_as_one { 1 } else { layer_core::BrushWetMix::substeps(self.spacing) }
+        if self.wet_mix.mix_as_one { 1 } else { layer_core::BrushWetMix::substeps(self.spacing, self.wet_mix.pull) }
     }
 
     pub fn wet_microbatch_k(&self) -> usize {
@@ -706,6 +706,7 @@ impl DabStyle {
             wet_mix: layer_core::BrushWetMix {
                 charge: brush.target_range(layer_core::BrushTarget::Deposit).1.clamp(0.0, 1.0),
                 dilution: brush.target_range(layer_core::BrushTarget::Dilution).0.clamp(0.0, 1.0),
+                pull: if brush.is_stamp() { brush.target_range(layer_core::BrushTarget::Pull).1.clamp(0.0, 1.0) } else { brush.wet_mix.pull },
                 ..brush.wet_mix.in_effect()
             },
             transport: brush.transport.clone(),
@@ -3644,6 +3645,29 @@ mod tests {
                 }
                 assert_eq!(sliced, whole);
             }
+        }
+
+        #[test]
+        fn only_a_brush_that_picks_up_color_gets_stamps_between_its_own() {
+            use layer_core::{BrushCombine, BrushMapping, BrushTarget, BrushWetMix, DefaultBrushPreset};
+            let steps = |brush: &layer_core::BrushSnapshot| DabStyle::for_brush(brush, layer_core::StrokeTool::Brush).wet_substeps();
+            let mut spatter = layer_core::default_brush(DefaultBrushPreset::Spatter);
+            assert!(spatter.wet_mix.pull == 0.0 && BrushWetMix::substeps(spatter.spacing, 1.0) > 1);
+            for wet_mix in [
+                BrushWetMix { dilution: 0.01, ..spatter.wet_mix }, BrushWetMix { charge: 0.99, ..spatter.wet_mix },
+                BrushWetMix { attack: 0.99, ..spatter.wet_mix }, BrushWetMix { blur: 0.01, ..spatter.wet_mix },
+                BrushWetMix { charge_depletion: 0.01, ..spatter.wet_mix }, BrushWetMix { wetness_jitter: 0.01, ..spatter.wet_mix },
+            ] {
+                let thinned = layer_core::BrushSnapshot { wet_mix, ..spatter.clone() };
+                assert!(thinned.mixes_stamp_paint());
+                assert_eq!(steps(&thinned), 1, "{wet_mix:?}");
+            }
+            spatter.mappings = [BrushMapping {
+                target: BrushTarget::Pull, combine: BrushCombine::Add, ..BrushMapping::pressure_size()
+            }].into();
+            assert!(steps(&spatter) > 1);
+            let knife = layer_core::default_brush(DefaultBrushPreset::PaletteKnife);
+            assert_eq!(steps(&knife), BrushWetMix::substeps(knife.spacing, 1.0));
         }
 
         #[test]

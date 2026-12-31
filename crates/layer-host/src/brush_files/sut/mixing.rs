@@ -85,7 +85,7 @@ impl TipPrint {
         row(top) + (row(top + 1.0) - row(top)) * (y - top)
     }
 
-    pub(in crate::brush_files) fn bare_canvas(&self, spacing: f32, heading: f32) -> BareCanvas {
+    pub(in crate::brush_files) fn bare_canvas(&self, spacing: f32, heading: f32, stretch: f32) -> BareCanvas {
         let bare = |spacing: f32, at_once: u32| {
             let step = spacing * PRINT_SIDE as f32;
             let (sin, cos) = heading.sin_cos();
@@ -100,7 +100,7 @@ impl TipPrint {
                 (ink, all / at_once as f32)
             })
         };
-        let step = spacing / BrushWetMix::substeps(spacing) as f32;
+        let step = spacing / BrushWetMix::substeps(spacing, stretch) as f32;
         let (kept, inked) = bare(step, BrushWetMix::stamps_at_once(step) as u32).fold((0.0, 0.0), |(kept, inked), (ink, missed)| (kept + ink * ink * missed, inked + ink));
         let (whole, touched) = bare(spacing, 1).fold((0.0, 0.0), |(whole, touched), (_, missed)| (whole + missed, touched + 1.0));
         BareCanvas { weighted: kept / inked.max(f32::EPSILON), whole_footprint: whole / f32::max(touched, 1.0) }
@@ -140,7 +140,7 @@ impl SubTool<'_> {
         draft.set("spacing", spacing);
         let angle = draft.get("angle").unwrap_or(0.0);
         let headings = if draft.get("angle_follow") == Some(1.0) { vec![angle] } else { vec![angle, angle + FRAC_PI_2] };
-        let bare = BareCanvas::mean(prints.iter().flat_map(|print| headings.iter().map(|&heading| print.bare_canvas(spacing, heading))));
+        let bare = BareCanvas::mean(prints.iter().flat_map(|print| headings.iter().map(|&heading| print.bare_canvas(spacing, heading, stretch))));
         draft.set_all(paint_mixing(amount, density, stretch, spacing, bare));
         if density == 0.0 { draft.set("wet_transparency", WetTransparency::Smear as u8 as f32); }
         if density > 0.0 && mode != SMEAR && let Some(eff) = self.effector("brushmixalphaeffector") {
