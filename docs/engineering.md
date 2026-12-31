@@ -335,20 +335,6 @@ Backdrops that already contrast pass through unchanged.
 More: [the toolkit](ui/toolkit.md), [panel transparency](ui/panel-transparency.md)
 and [platform integration](platforms/README.md).
 
-## What this doesn't solve
-
-- **Large wet and blending brushes** fall behind the pen at 512 px. Their cost
-  grows with the area they read, and binning doesn't help.
-- **Gigapixel navigation** runs at 116–120 fps on our fastest tablet and 6–20 fps
-  on the two Windows laptops we tested.
-- **Stacks of non-Normal blend modes** gain little from the layer tree.
-- **Shader time isn't latency.** Input can wait in a queue while the GPU is idle.
-  We measure presented frames, the gaps between them and
-  [response to the pen](performance/responsiveness.md) on real tablets.
-
-[Known gaps](performance/known-gaps.md) has the measurements. To change something,
-start with the [developer guide](development/README.md#find-the-right-place-to-change).
-
 ## Component designs
 
 One page owns the design of each engine. It holds the details this paper leaves out.
