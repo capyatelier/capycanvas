@@ -14206,16 +14206,17 @@ mod tests {
         let _ = layer_core::temp_files::set_directory(roots.temp.clone());
         let primary = dir.join("documents");
         std::fs::create_dir_all(&primary).unwrap();
-        let backend = || make_recovery_backend(&primary, &roots.fallback_gallery(), &roots.thumbnails(), true);
-        let mut owner = OwnerFixture::with_gallery([1200, 800], roots.clone(), backend());
+        let backend = ControlledGalleryBackend::new(make_recovery_backend(&primary, &roots.fallback_gallery(), &roots.thumbnails(), true));
+        let mut owner = OwnerFixture::with_gallery([1200, 800], roots.clone(), backend.clone());
         assert!(settle_until(&mut owner, |owner| {
             matches!(owner.runtime().gallery.launch, Launch::Decided) && owner.runtime().recovery.as_ref().is_some_and(|r| r.is_ready())
         }));
         let saved = create_saved_drawing(&mut owner, "Beta");
         let size = owner.runtime().gallery.state.drawings.iter().find(|d| d.id == saved).and_then(|d| d.canvas_size);
+        assert!(settle_until(&mut owner, |_| backend.thumbnails_written() == 1));
         drop(owner);
         assert!(size.is_some());
-        let relisted = pollster::block_on(backend().list(0)).unwrap();
+        let relisted = pollster::block_on(make_recovery_backend(&primary, &roots.fallback_gallery(), &roots.thumbnails(), true).list(0)).unwrap();
         assert_eq!(relisted.entries.iter().find(|e| e.drawing.id == saved).and_then(|e| e.drawing.canvas_size), size);
         let _ = std::fs::remove_dir_all(&dir);
     }
