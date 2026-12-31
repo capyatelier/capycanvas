@@ -3370,9 +3370,6 @@ impl Worker {
                 self.complete_initial_chrome()?;
             }
             self.prepare_initial_chrome();
-            if self.initial_completion.is_some() {
-                self.apply_presentation()?;
-            }
             let (revision, screen) = self.child.screen_color();
             if self.screen_reported != Some(revision) {
                 self.screen_reported = Some(revision);
@@ -3422,7 +3419,7 @@ impl Worker {
                     startup_input = None;
                 }
             }
-            if self.initial_completion.is_none() && let Some(view) = self.last_view {
+            if let Some(view) = self.last_view {
                 let had_pending = self.renderer.has_pending_submission();
                 match self.renderer.poll_pending(view) {
                     Err(refused) if WgpuRasterizer::is_memory_refusal(&refused) => while let Some(refusal) = self.renderer.take_refused_stroke() {
@@ -3453,7 +3450,7 @@ impl Worker {
                 let request = frame_barrier.take().unwrap();
                 request.value.complete(Ok(()));
             }
-            let deferred_open = frame_barrier.is_none() && self.initial_completion.is_none() && document_drawn;
+            let deferred_open = frame_barrier.is_none() && document_drawn;
             let queued = if reserve {
                 None
             } else if deferred_open && deferred.front().is_some_and(|command| command.ready_after_frames(!pending_frames.is_empty())) {
@@ -3542,7 +3539,7 @@ impl Worker {
                 &pending_frames,
                 &startup_progress,
             );
-            let between_frames = !frame_admissible && self.initial_completion.is_none() && frame_barrier.is_none();
+            let between_frames = !frame_admissible && frame_barrier.is_none();
             let quiet_eligible = between_frames && !self.renderer.has_pending_submission();
             let quiet = last_canvas_frame.saturating_add(CANVAS_QUIET.as_nanos() as u64);
             let quiet_ready = queued.is_none() && quiet_eligible && self.runtime.now_ns() >= quiet;
@@ -3563,8 +3560,7 @@ impl Worker {
                         thumbnail_progress = true;
                         thumbnail_waiting = false;
                     }
-                    if self.initial_completion.is_none()
-                        && !(thumbnail_ready && thumbnail_progress)
+                    if !(thumbnail_ready && thumbnail_progress)
                         && !receiver.frame_due()
                         && self.renderer.drain_ready_decodes().map_err(error)?
                         && thumbnail_waiting
@@ -3669,7 +3665,7 @@ impl Worker {
             }
             let waits_for_deferred_frame = matches!(command, Command::StampDisplay(_))
                 && deferred.iter().any(|earlier| matches!(earlier, Command::Frame(..)));
-            if (frame_barrier.is_some() || self.initial_completion.is_some())
+            if frame_barrier.is_some()
                 && (command.waits_behind_a_held_frame() || waits_for_deferred_frame)
             {
                 if let Some(presentation) = command.presentation().cloned() {
@@ -3678,10 +3674,7 @@ impl Worker {
                     }
                     self.pending_presentation = Some(presentation);
                     self.apply_presentation()?;
-                    if self.initial_completion.is_none() {
-                        self.pending_present = true;
-                        self.flush_owed_present(!pending_frames.is_empty(), report, #[cfg(any(test, feature = "test-support"))] count)?;
-                    }
+                    self.flush_owed_present(!pending_frames.is_empty(), report, #[cfg(any(test, feature = "test-support"))] count)?;
                 }
                 deferred.push_back(command);
                 continue;
@@ -3712,8 +3705,7 @@ impl Worker {
                 Command::PendingDependency(_) => unreachable!(),
                 Command::StampDisplay(display) => {
                     self.renderer.set_stamp_display(display);
-                    if self.initial_completion.is_none()
-                        && self.renderer.has_pending_submission()
+                    if self.renderer.has_pending_submission()
                         && let Some(view) = self.last_view
                     {
                         let _ = self.renderer.poll_pending(view);
@@ -4719,7 +4711,6 @@ impl Worker {
         startup: &layer_render_wgpu::StartupProgress,
     ) -> bool {
         !frame_barrier
-            && self.initial_completion.is_none()
             && startup.canvas_ready
             && pending_frames.front().is_some_and(|frame| {
                 (frame.dabs.is_empty() || startup.brush_ready)
@@ -4740,7 +4731,7 @@ impl Worker {
     }
     fn head(&self, frame: &Frame, startup: &layer_render_wgpu::StartupProgress, frame_barrier: bool) -> Head {
         let eligible = startup.canvas_ready && (frame.dabs.is_empty() || startup.brush_ready);
-        let held = (self.initial_completion.is_some() || frame_barrier).then_some(Input::Gpu)
+        let held = frame_barrier.then_some(Input::Gpu)
             .or_else(|| (frame.waits_for_raster() && !self.renderer.raster_ready()).then_some(Input::Name))
             .or(frame.held.input(self.preparation_notices()));
         Head::of(self.renderer.can_submit(), eligible, held)
@@ -4905,7 +4896,6 @@ impl Worker {
     fn complete_initial_chrome(&mut self) -> Result<bool, String> {
         if !self.chrome.initial_applied() { return Ok(false); }
         self.child.synchronize()?;
-        self.initial_completion = None;
         self.presented_chrome.publish(self.chrome.published);
         notify_chrome_ready(&self.wake, &self.presented_chrome);
         Ok(true)
@@ -4915,6 +4905,7 @@ impl Worker {
         if let Some(done) = &self.initial_completion {
             if done.load(Ordering::Acquire) {
                 self.chrome.ready();
+                self.initial_completion = None;
                 self.presented_chrome.value.store(CHROME_READY, Ordering::Release);
                 notify_chrome_ready(&self.wake, &self.presented_chrome);
             }

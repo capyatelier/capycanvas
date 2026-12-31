@@ -4574,6 +4574,36 @@ fn composed_first_frame_handoff_applies_resize_presentation_in_both_orders() {
 }
 
 #[test]
+fn a_camera_move_during_the_first_frame_handoff_still_shows_the_drawing() {
+    let extent = [4096; 2];
+    for camera_first in [true, false] {
+        for document_to_surface in [[1., 0., 0., 1., -3900., -3900.], [0.03, 0., 0., 0.03, -60., 0.]] {
+            let mut harness = QuietWorker::start_until_chrome_ready(extent, [128; 2], false, CanvasPlatform::test(), 0, true, None);
+            *harness.texels.lock().unwrap() = Some(Vec::new());
+            harness.view.document_to_surface = document_to_surface;
+            if camera_first { harness.submit_doc(&[], false); }
+            harness.worker.start_chrome(0).unwrap();
+            if !camera_first { harness.submit_doc(&[], false); }
+            let visible = crate::glass::ChromeState::Visible(harness.worker.chrome_status().owner, 0);
+            let deadline = std::time::Instant::now() + Duration::from_secs(10);
+            loop {
+                let _ = harness.worker.ready().unwrap();
+                let (state, in_flight) = (harness.worker.chrome_status().state(), harness.worker.in_flight.load(Ordering::Acquire));
+                let shown = harness.texels.lock().unwrap().as_ref().is_some_and(|samples| samples.last().is_some_and(|&[_, center]| center[2] > 150 && center[0] < 90));
+                if state == visible && in_flight == 0 && shown { break; }
+                if in_flight == 0 && harness.worker.can_submit() && harness.worker.next_frame() == FrameDemand::Work { harness.submit_doc(&[], false); }
+                if std::time::Instant::now() >= deadline {
+                    harness.stop();
+                    panic!("camera_first={camera_first} {document_to_surface:?}: the drawing never appeared at the new camera: state={state:?} in_flight={in_flight} shown={shown}");
+                }
+                let _ = harness.woke_rx.recv_timeout(Duration::from_millis(10));
+            }
+            harness.stop();
+        }
+    }
+}
+
+#[test]
 fn drawing_presented_waits_for_showing_drawing_present_and_resets_on_document_switch() {
     let localization = layer_ui::Localizer::shared(layer_ui::UiLanguage::English);
     let gpu = pollster::block_on(layer_host::gpu::process_gpu_headless(
