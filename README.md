@@ -151,7 +151,7 @@ Intelligently shuffles pixel data across VRAM, RAM and disk, to handle huge imag
 - Gigapixel images, split across VRAM, RAM and disk
 - 116–120 fps pan and zoom on a gigapixel panorama, on a 120 Hz tablet
 - Tiles nearest the view load first
-- Blank canvas takes no memory
+- Empty areas take no paint memory
 - Undo stores only the tiles that changed, and moves to disk
 - Same design for unified memory and discrete VRAM
 - Live memory budgets that leave room for other apps
