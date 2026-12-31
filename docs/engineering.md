@@ -296,8 +296,8 @@ In return, one implementation runs on all five platforms:
 
 In the native apps, input, layout, interface compositing and the canvas have
 separate threads. Layout publishes an immutable scene. The compositor thread owns
-scroll offsets and running animations, so a list keeps scrolling while layout is
-busy. The web app runs the same stages on the browser's event loop and has no such
+scroll offsets and running animations, so a flicked list keeps gliding while layout
+is busy. The web app runs the same stages on the browser's event loop and has no such
 protection.
 
 ### Contrast glass
