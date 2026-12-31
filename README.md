@@ -25,7 +25,7 @@
   <a href="https://capycanvas.art/download/"><img src="docs/assets/badges/flatpak.png" height="40" align="middle" alt="Get it with Flatpak"></a>
   <a href="https://play.google.com/store/apps/details?id=art.capycanvas.editor"><img src="docs/assets/badges/google-play.png" height="40" align="middle" alt="Get it on Google Play"></a>
   <a href="https://apps.apple.com/app/id6819141246"><img src="docs/assets/badges/app-store.svg" height="40" align="middle" alt="Download on the App Store"></a>
-  <a href="https://capycanvas.art/download/"><img src="docs/assets/badges/mac-app-store.svg" height="40" align="middle" alt="Download on the Mac App Store"></a>
+  <a href="https://apps.apple.com/app/id6819141246?platform=mac"><img src="docs/assets/badges/mac-app-store.svg" height="40" align="middle" alt="Download on the Mac App Store"></a>
   <a href="https://apps.microsoft.com/detail/9N1DDPKRFXHK"><img src="docs/assets/badges/microsoft-store.svg" height="40" align="middle" alt="Download from the Microsoft Store"></a>
 </p>
 <br>
@@ -33,9 +33,9 @@
 Capy Canvas is free, GPU-accelerated painting and photo editing software.
 
 This project started from the simple idea of using GPU shaders to simulate
-physical media. Equations that model graphite rubbing on paper, or ink
-soaking into the page. Wrapped in a customizable UI that can be as
-minimal or complex as you like.
+physical media. Equations that model graphite rubbing on paper or ink
+soaking into the page, wrapped in a customizable UI that can be as
+simple or complex as you like.
 
 We want artists to build their own tools. We envision a world where painters
 build their own brush engine, and photographers write their effect shaders.
@@ -49,7 +49,7 @@ this to be a community of builders and creatives.
 ## Sketch
 
 *My first foray into the digital art world (like many others) was with Procreate
-over a decade ago. Back when the apple pencil first came out, it was magic.
+over a decade ago. Back when the Apple Pencil first came out, it was magic.
 Even though the hardware was slow by today's standards, it was so well done
 that it gave a real pen-to-paper feeling.*
 
@@ -61,19 +61,11 @@ then became the industry standard for all modern drawing apps.
 > The *Sketch* workspace is a tribute to our roots. The place where
 everyone starts out.
 
-<p>
-  <a href="docs/assets/sketch-workspace-light.webp#gh-light-mode-only">
-    <picture>
-      <source type="image/webp" media="(prefers-reduced-motion: no-preference)" srcset="docs/assets/sketch-workspace-light.webp">
-      <img src="docs/assets/sketch-workspace-light.svg" width="1920" alt="An ink drawing of a train beneath a large tree in Sketch, with the drawing filling the screen and tools at the edges.">
-    </picture>
-  </a>
-  <a href="docs/assets/sketch-workspace-dark.webp#gh-dark-mode-only">
-    <picture>
-      <source type="image/webp" media="(prefers-reduced-motion: no-preference)" srcset="docs/assets/sketch-workspace-dark.webp">
-      <img src="docs/assets/sketch-workspace-dark.svg" width="1920" alt="An ink drawing of a train beneath a large tree in Sketch, with the drawing filling the screen and tools at the edges.">
-    </picture>
-  </a>
+<p align="center">
+  <picture>
+    <source type="image/webp" media="(prefers-reduced-motion: no-preference)" srcset="docs/assets/sketch.webp">
+    <img src="docs/assets/sketch-still.webp" width="1280" alt="A misty lake on a tablet and a phone. The tablet pulls out a color wheel while the phone picks a dark blue. The tools disappear on both, and the same ink circle is painted on both at once.">
+  </picture>
 </p>
 
 ## Paint
@@ -82,8 +74,8 @@ everyone starts out.
 Lasso fill is your best friend, and you learn to live with the necessary evil of masks.*
 
 There are many tools out there for professional illustration workflows, CSP and
-medibang are often what people learn first. And they are great, easy-to-use and
-inuitive software. All you have to do is follow the process and it usually
+MediBang are often what people learn first. And they are great, easy-to-use and
+intuitive software. All you have to do is follow the process and it usually
 turns out OK.
 
 While they are true workhorses, they are slow, built for an era where all
@@ -93,48 +85,32 @@ like Fresco and Rebelle.
 
 > The *Paint* workspace brings simulated physical media to digital illustration.
 
-<p>
-  <a href="docs/assets/paint-workspace-light.webp#gh-light-mode-only">
-    <picture>
-      <source type="image/webp" media="(prefers-reduced-motion: no-preference)" srcset="docs/assets/paint-workspace-light.webp">
-      <img src="docs/assets/paint-workspace-light.svg" width="1920" alt="An oil painting of a house by the sea at sunset in Paint, with brushes, colors and layers beside the canvas.">
-    </picture>
-  </a>
-  <a href="docs/assets/paint-workspace-dark.webp#gh-dark-mode-only">
-    <picture>
-      <source type="image/webp" media="(prefers-reduced-motion: no-preference)" srcset="docs/assets/paint-workspace-dark.webp">
-      <img src="docs/assets/paint-workspace-dark.svg" width="1920" alt="An oil painting of a house by the sea at sunset in Paint, with brushes, colors and layers beside the canvas.">
-    </picture>
-  </a>
+<p align="center">
+  <picture>
+    <source type="image/webp" media="(prefers-reduced-motion: no-preference)" srcset="docs/assets/paint.webp">
+    <img src="docs/assets/paint-still.webp" width="1280" alt="Short takes: pencil shading, watercolor bleeding, paint stripes mixing into new colors, thick paint, a moon under a halftone, and a flower painted through a kaleidoscope.">
+  </picture>
 </p>
 
 ## Photo
 
 *Mobile devices are becoming more capable every day. It seems like OLED screens
 are everywhere, and my old phone saves its images in P3 HDR
-format by default. SRGB is a thing of the past.*
+format by default. sRGB is a thing of the past.*
 
 To this date, the only painting app that properly supports wide gamut HDR is
 Krita. HDR is a complicated beast and is hard to get right. When you publish
 HDR and wide-gamut images online, you need to control the gain mapping so
 that it still looks good on SDR devices. Of course no photo editor is complete
-without the all of the basics (proofing, effect chains, the whole enchilada)
+without all of the basics (proofing, effect chains, the whole enchilada).
 
 > The *Photo* workspace enables stunning visuals for a new generation of wide-gamut screens.
 
-<p>
-  <a href="docs/assets/photo-workspace-light.webp#gh-light-mode-only">
-    <picture>
-      <source type="image/webp" media="(prefers-reduced-motion: no-preference)" srcset="docs/assets/photo-workspace-light.webp">
-      <img src="docs/assets/photo-workspace-light.svg" width="1920" alt="A terrarium photograph in Photo, with the subject saved as a selection layer above the photo.">
-    </picture>
-  </a>
-  <a href="docs/assets/photo-workspace-dark.webp#gh-dark-mode-only">
-    <picture>
-      <source type="image/webp" media="(prefers-reduced-motion: no-preference)" srcset="docs/assets/photo-workspace-dark.webp">
-      <img src="docs/assets/photo-workspace-dark.svg" width="1920" alt="A terrarium photograph in Photo, with the subject saved as a selection layer above the photo.">
-    </picture>
-  </a>
+<p align="center">
+  <picture>
+    <source type="image/webp" media="(prefers-reduced-motion: no-preference)" srcset="docs/assets/photo.webp">
+    <img src="docs/assets/photo-still.webp" width="1280" alt="A photo of a planted glass tank opens from a gallery of artwork. Curves and Bloom make it glow, and the gallery shows the brighter picture.">
+  </picture>
 </p>
 
 ## Features

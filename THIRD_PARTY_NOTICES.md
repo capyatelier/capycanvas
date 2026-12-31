@@ -248,6 +248,14 @@ grants, and their use does not imply endorsement.
   Flatpak project. The logo file states CC BY-SA 4.0 (the press page says CC BY
   3.0), so this badge is shared under CC BY-SA 4.0.
 
+## README videos
+
+`sketch.webp`, `paint.webp`, `photo.webp` and their stills in `docs/assets/` show
+pictures by other artists. Each picture, with its artist, source and license, is
+listed on the [credits page](https://capycanvas.art/credits/). The wallpapers from
+Fedora and KDE Plasma are CC BY-SA 4.0, and the videos and stills are shared under
+the same license.
+
 ## Compact ICC Profiles — CC0 1.0 Universal
 
 `assets/profiles/CGATS001Compat-v2-micro.icc` is an unmodified default input-only
