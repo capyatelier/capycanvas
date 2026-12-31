@@ -255,9 +255,28 @@ The [document guide](internals/documents.md) explains this contract. Platform
 storage APIs differ, so a shared request does not by itself establish that every
 client implements the corresponding UI or provides the same storage guarantees.
 
+## Package layout
+
+Shared code lives in `crates/`, the apps for each platform in `apps/`.
+
+| Package | Responsibility |
+| --- | --- |
+| [`layer-core`](../crates/layer-core/README.md) | Artwork, undoable edits and `.capy` files. |
+| [`layer-engine`](../crates/layer-engine/README.md) | Pen input, brush dynamics and stroke generation. |
+| [`layer-ui`](../crates/layer-ui/README.md) | Shared tools, commands, editor state and layout. |
+| [`layer-workspace`](../crates/layer-workspace) | Saved workspace layouts. |
+| [`layer-color`](../crates/layer-color) | Color profiles and photo codecs. |
+| [`layer-render`](../crates/layer-render/README.md) | Engine-to-renderer contract. |
+| [`layer-render-wgpu`](../crates/layer-render-wgpu/README.md) | GPU painting, effects and composition. |
+| [`layer-host`](../crates/layer-host/README.md) | Storage, photo decoding and other platform services. |
+| [`ctk`](../crates/ctk) | The GPU UI toolkit: components, layout, input and accessibility, with `ctk-scene`, `ctk-render`, `ctk-runtime` and `ctk-loop` beneath it. |
+| [`layer-ui-kit`](../crates/layer-ui-kit), [`layer-ui-app`](../crates/layer-ui-app), [`layer-ui-owner`](../crates/layer-ui-owner) | Capy's components, its screens, and the loop that runs the editor behind them. |
+| `ctk-wayland`, `ctk-win32`, `ctk-android`, `ctk-apple`, `ctk-web` | One shell per platform: windows, native input and system services. |
+| [`layer-bench`](../crates/layer-bench/README.md) | GPU benchmarks and brush previews. |
+| [`apps/`](../apps) | `layer-linux-gpu`, `layer-windows-gpu`, `layer-android`, `layer-apple-gpu` and `layer-web-gpu` start the app on each shell. |
+
 ## Where to read next
 
 - [Workspace and UI](ui/README.md) follows a command from a control to shared state; the [GPU UI toolkit](ui/toolkit.md) lists the crates.
 - [Brushes](internals/brushes.md) follows pen samples through stroke generation.
 - [Platform integration](platforms/README.md) describes the native boundaries.
-- The [package table](../README.md#package-layout) links to each crate's entry point.

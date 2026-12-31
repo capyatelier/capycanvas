@@ -1,6 +1,6 @@
 # layer-engine
 
-[Package overview](../../README.md#package-layout) · [Architecture](../../docs/architecture.md)
+[Package overview](../../docs/architecture.md#package-layout) · [Architecture](../../docs/architecture.md)
 
 `layer-engine` turns ordered input samples into document edits and drawing work.
 It uses the document types from [`layer-core`](../layer-core/README.md) and submits

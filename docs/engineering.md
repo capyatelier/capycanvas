@@ -234,7 +234,7 @@ and shader pair.
 
 The [runtime filter contract](reference/runtime-filters.md#definitions-and-ownership)
 describes filter programs. For brushes, see [changing a brush](internals/brushes.md#changing-a-brush).
-The [package map](../README.md#package-layout) links to the source entry points.
+The [package map](architecture.md#package-layout) links to the source entry points.
 
 ## Measuring the result
 

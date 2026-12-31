@@ -1,6 +1,6 @@
 # layer-bench
 
-[Package overview](../../README.md#package-layout) · [Architecture](../../docs/architecture.md)
+[Package overview](../../docs/architecture.md#package-layout) · [Architecture](../../docs/architecture.md)
 
 `layer-bench` provides the `gpu-bench` executable for repeatable drawing workloads
 and runtime brush previews. It drives `CanvasEngine` with a headless

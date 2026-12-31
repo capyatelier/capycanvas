@@ -1,6 +1,6 @@
 # layer-render-wgpu
 
-[Package overview](../../README.md#package-layout) · [Architecture](../../docs/architecture.md)
+[Package overview](../../docs/architecture.md#package-layout) · [Architecture](../../docs/architecture.md)
 
 `layer-render-wgpu` implements painting and layer composition on the GPU.
 `WgpuRasterizer` consumes the frame packets defined by

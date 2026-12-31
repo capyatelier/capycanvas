@@ -1,6 +1,6 @@
 # layer-core
 
-[Package overview](../../README.md#package-layout) · [Architecture](../../docs/architecture.md)
+[Package overview](../../docs/architecture.md#package-layout) · [Architecture](../../docs/architecture.md)
 
 `layer-core` owns authored artwork, working state, reversible edits, brushes and
 the `.capy` package codec. The engine edits these records; renderers borrow typed

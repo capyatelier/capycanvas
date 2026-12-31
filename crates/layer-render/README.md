@@ -1,6 +1,6 @@
 # layer-render
 
-[Package overview](../../README.md#package-layout) · [Architecture](../../docs/architecture.md)
+[Package overview](../../docs/architecture.md#package-layout) · [Architecture](../../docs/architecture.md)
 
 `layer-render` defines what the engine sends to a renderer and what it can request
 back. It depends on [`layer-core`](../layer-core/README.md), but contains no `wgpu`

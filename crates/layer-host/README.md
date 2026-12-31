@@ -1,6 +1,6 @@
 # layer-host
 
-[Package overview](../../README.md#package-layout) · [Architecture](../../docs/architecture.md)
+[Package overview](../../docs/architecture.md#package-layout) · [Architecture](../../docs/architecture.md)
 
 `layer-host` holds the native services every client shares: storage roots and
 stores, photo decoding, GPU device creation with failure watching, export and

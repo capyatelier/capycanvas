@@ -1,6 +1,6 @@
 # layer-ui
 
-[Package overview](../../README.md#package-layout) · [Architecture](../../docs/architecture.md)
+[Package overview](../../docs/architecture.md#package-layout) · [Architecture](../../docs/architecture.md)
 
 `layer-ui` implements editor behavior shared by the native and web clients. It
 coordinates tools, commands, camera movement, workspace layout, preferences and

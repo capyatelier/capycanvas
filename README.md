@@ -228,47 +228,11 @@ Built from the ground up on GPU shaders, to run smooth animation and frosted gla
 
 ## Contributing
 
-The idea of artists building their own tools is something we want people to
-actually try. Building a new brush engine involves the shared code; the
-[brush guide](docs/internals/brushes.md#changing-a-brush) points to that.
+We'd love your help!
 
-We also need help with interface design and testing the app with actual drawings.
-If a tool gets in the way of how you work, [tell us](https://github.com/capyatelier/capycanvas/issues)
-what you were trying to do.
-
-## Development
-
-Painting requires a hardware GPU.
-
-The [download page](https://capycanvas.art/download/) lists available builds.
-To build from source, choose a platform in the
-[developer guide](docs/development/README.md#build-a-client). It also covers the
-checks to run when making changes.
-
-## Package layout
-
-<details>
-<summary>Shared Rust crates and platform clients</summary>
-
-Shared code lives in `crates/`, the apps for each platform in `apps/`.
-
-| Package | Responsibility |
-| --- | --- |
-| [`layer-core`](crates/layer-core/README.md) | Artwork, undoable edits and `.capy` files. |
-| [`layer-engine`](crates/layer-engine/README.md) | Pen input, brush dynamics and stroke generation. |
-| [`layer-ui`](crates/layer-ui/README.md) | Shared tools, commands, editor state and layout. |
-| [`layer-workspace`](crates/layer-workspace) | Saved workspace layouts. |
-| [`layer-color`](crates/layer-color) | Color profiles and photo codecs. |
-| [`layer-render`](crates/layer-render/README.md) | Engine-to-renderer contract. |
-| [`layer-render-wgpu`](crates/layer-render-wgpu/README.md) | GPU painting, effects and composition. |
-| [`layer-host`](crates/layer-host/README.md) | Storage, photo decoding and other platform services. |
-| [`ctk`](crates/ctk) | The GPU UI toolkit: components, layout, input and accessibility, with `ctk-scene`, `ctk-render`, `ctk-runtime` and `ctk-loop` beneath it. |
-| [`layer-ui-kit`](crates/layer-ui-kit), [`layer-ui-app`](crates/layer-ui-app), [`layer-ui-owner`](crates/layer-ui-owner) | Capy's components, its screens, and the loop that runs the editor behind them. |
-| `ctk-wayland`, `ctk-win32`, `ctk-android`, `ctk-apple`, `ctk-web` | One shell per platform: windows, native input and system services. |
-| [`layer-bench`](crates/layer-bench/README.md) | GPU benchmarks and brush previews. |
-| [`apps/`](apps) | `layer-linux-gpu`, `layer-windows-gpu`, `layer-android`, `layer-apple-gpu` and `layer-web-gpu` start the app on each shell. |
-
-</details>
+- **Tell us what's broken or missing.** [Open an issue](https://github.com/capyatelier/capycanvas/issues/new). The text tool, PSD support and the gallery were all requests.
+- **Try the [beta](https://capycanvas.art/download/beta/).** It gets new features first. Tell us how it runs on your device.
+- **Send a pull request.** Coding agents are fine. We use them too. Here's [how to build the app](docs/development/README.md).
 
 ## License and branding
 
