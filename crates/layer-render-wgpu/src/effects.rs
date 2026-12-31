@@ -228,6 +228,18 @@ impl std::ops::Deref for Effects {
     type Target = Recipes;
     fn deref(&self) -> &Self::Target { &self.recipes }
 }
+fn holds_chain(pipelines: &[PipelineRecipe], scene: SceneView<'_>, layers: &[OccurrenceHandle], execution: Execution, space: layer_core::BlendSpace) -> bool {
+    if pipelines.is_empty() {return false;}
+    let requested=(execution, space, normal_chain(scene,layers), identity_chain(scene,layers));
+    let programs: Vec<_> = layers.iter().filter_map(|&h| scene.effect(h).map(|e| e.program)).collect();
+    pipelines.iter().any(|(chain, stage, pipeline, _)| *stage == requested
+        && chain.iter().map(Arc::as_ref).eq(programs.iter().copied()) && pipeline.ready())
+}
+impl Recipes {
+    pub(super) fn shares_chain(&self, scene: SceneView<'_>, layers: &[OccurrenceHandle], execution: Execution, space: layer_core::BlendSpace) -> bool {
+        holds_chain(&self.pipelines.lock().unwrap(), scene, layers, execution, space)
+    }
+}
 impl Effects {
     pub(crate) fn needs(&self) -> crate::compile::Needs {
         let mut needs=crate::compile::Needs::default();
@@ -237,12 +249,7 @@ impl Effects {
         needs.compute.extend(self.preparation.pipelines.iter().map(|(_,p)|p.clone()));needs
     }
     pub(super) fn chain_ready(&self, scene: SceneView<'_>, layers: &[OccurrenceHandle], execution: Execution, space: layer_core::BlendSpace) -> bool {
-        if self.pipelines.is_empty() {return false;}
-        let requested=(execution, space, normal_chain(scene,layers), identity_chain(scene,layers));
-        let programs: Vec<_> = layers.iter().filter_map(|&h| scene.effect(h).map(|e| e.program)).collect();
-        self.pipelines.iter().any(|(chain, stage, pipeline, _)| *stage == requested
-            && chain.iter().map(Arc::as_ref).eq(programs.iter().copied()) && pipeline.ready())
-            && self.preparation.pipelines.iter().all(|(_, p)| p.ready())
+        holds_chain(&self.pipelines, scene, layers, execution, space) && self.preparation.pipelines.iter().all(|(_, p)| p.ready())
     }
     /// Queue missing variants without starting compilation on the render path.
     /// The same cache serves document rendering and visible filter previews.
@@ -1134,6 +1141,27 @@ mod tests {
         pub(crate) fn storage_bytes(&self) -> u64 {
             self.instances.values().map(|i| i.buffer.size()).sum()
         }
+    }
+    #[test]
+    fn opening_a_drawing_leaves_the_effects_only_a_capture_draws_to_the_compiler() {
+        let document = layer_core::Document::new(layer_core::PortableId::random(), 64, 64,
+            layer_core::DocumentNames { paint: "Paint".into(), paper: "Paper".into() });
+        let (shown, captured) = crate::scene::shown_and_captured_chains(document.scene());
+        assert!(shown.is_empty() && !captured.is_empty(), "a plain background color is drawn by captures alone");
+        let color = document.composition().color;
+        let reference = WgpuRasterizer::new_native_headless(color).unwrap();
+        let mut canvas = crate::test_support::staged_renderer(&reference, color);
+        let held = canvas.hold_compiles();
+        canvas.prepare_startup(&document, &layer_core::default_brush(layer_core::DefaultBrushPreset::GPen), false).unwrap();
+        assert_eq!(canvas.recipes.effects.get().map_or(0, |recipes| recipes.pipelines.lock().unwrap().len()), 0,
+            "opening the drawing checked an effect shader itself");
+        drop(held);
+        canvas.shader_idle(true, true);
+        crate::test_support::wait_until("the compiler prepares the captured effects", || {
+            canvas.poll_startup().unwrap();
+            canvas.recipes.effects.get().is_some_and(|recipes| captured.iter().all(|(layers, execution)|
+                recipes.shares_chain(document.scene(), layers, *execution, document.composition().blend))).then_some(()).ok_or(())
+        });
     }
     #[test]
     fn builtin_shaders_and_saved_fixture_compile_with_the_current_catalog() {

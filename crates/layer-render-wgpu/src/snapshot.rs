@@ -337,7 +337,7 @@ impl SnapshotRenderer {
             && let Some((sheet, _)) = layer_core::paper::lit_paper(view)
             && let Some(surface) = layer_core::paper::surface(view, sheet)
         {
-            required.render.push(r.paper_export.get_or_insert_with(||r.recipes.paper_export.get_or_init(||Arc::new(paper::ExportShade::new(&r.device))).clone()).pipeline.clone());
+            required.render.push(r.paper_export.get_or_insert_with(||r.recipes.paper_export(&r.device)).pipeline.clone());
             let binding = layer_core::paper::PaperBinding { surface: Arc::new(surface), target_offset: [0; 2] };
             let id = r.papers.require(&r.device, Some(&r.compilation), &binding, startup::OTHER)?;
             r.papers.require_slope(&r.device, Some(&r.compilation), &id, startup::OTHER);
@@ -849,7 +849,8 @@ impl SnapshotRenderer {
     ) -> Result<Vec<[f32; 4]>, GpuRasterError> {
         self.prepare_effect_analysis_async(scene::Output::Artwork(None)).await.map_err(GpuRasterError::Effect)?;
         let readback = self.capture_region_gpu(region, 0, RegionReadback::copy).await?;
-        self.finish_region(readback).await
+        let mapped = readback.map(&self.renderer.device);
+        self.finish_region(mapped).await
     }
 
     /// Capture complete tile rows when the dependency budget permits. Sixteen
@@ -893,24 +894,10 @@ impl SnapshotRenderer {
         }
     }
 
-    async fn finish_region(&mut self, readback: RegionReadback) -> Result<Vec<[f32; 4]>, GpuRasterError> {
-        #[cfg(not(target_arch = "wasm32"))]
-        let (tx, rx) = mpsc::channel();
-        #[cfg(target_arch = "wasm32")]
-        let (tx, rx) = futures_channel::oneshot::channel();
-        readback
-            .buffer
-            .slice(..)
-            .map_async(wgpu::MapMode::Read, {let callback=move |result:Result<(),wgpu::BufferAsyncError>| {
-                let _ = tx.send(result.map_err(|e| e.to_string()));
-            }; self.renderer.device.callback(callback)});
-        #[cfg(not(target_arch = "wasm32"))]
-        crate::raster::wait_mapping(&self.renderer.device, &rx)
-            .map_err(GpuRasterError::MapFailed)?;
-        #[cfg(target_arch = "wasm32")]
-        rx.await
-            .map_err(|e| GpuRasterError::MapFailed(e.to_string()))?
-            .map_err(GpuRasterError::MapFailed)?;
+    async fn finish_region(&mut self, (readback, mapped): (RegionReadback, submission::Completion)) -> Result<Vec<[f32; 4]>, GpuRasterError> {
+        #[cfg(test)]
+        crate::test_support::readback_awaited();
+        mapped.wait(&self.renderer.device).await.map_err(GpuRasterError::MapFailed)?;
         let RegionReadback {
             buffer,
             stride,
@@ -970,6 +957,13 @@ impl RegionReadback {
             target.size(),
         );
         Self { buffer, stride, width, height }
+    }
+    fn map(self, device: &PipelineDevice) -> (Self, submission::Completion) {
+        #[cfg(test)]
+        crate::test_support::readback_mapped();
+        let (done, mapped) = submission::Completion::new();
+        self.buffer.slice(..).map_async(wgpu::MapMode::Read, device.callback(|result: Result<(), wgpu::BufferAsyncError>| done(result.map_err(|e| e.to_string()))));
+        (self, mapped)
     }
 }
 

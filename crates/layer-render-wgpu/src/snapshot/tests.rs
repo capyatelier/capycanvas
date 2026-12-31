@@ -324,26 +324,39 @@ fn package_previews_of_many_full_layers_match_their_composite() {
 
 #[test]
 fn package_previews_of_masked_wet_and_object_layers_match_their_export() {
-    let document = layered_painting([2048, 1536], 48, true);
-    let checkpoint = CaptureCheckpoint {document:document.artwork.id,owner:document.owner,session_generation:0,artwork_generation:0,working_generation:0,edit_checkpoint:0};
-    let preview = gpu().package_preview(&document.artwork.capture(checkpoint).unwrap(), &AtomicBool::new(false)).expect("a preview within its memory budget");
-    assert_eq!(preview.preview.size(), [512, 384]);
-    let expected = capture(document).unwrap().preview_document([512; 2], RgbSpace::Srgb).unwrap().srgb_bytes().unwrap();
-    for (index, (actual, expected)) in preview.preview.pixels().as_chunks::<4>().0.iter().zip(expected.as_chunks::<4>().0).enumerate() {
-        assert!(actual.iter().zip(expected).all(|(a, b)| a.abs_diff(*b) <= 1), "preview pixel {index}: {actual:?} != {expected:?}");
-    }
+    assert_preview_matches_export(layered_painting([2048, 1536], 48, true), [512, 384]);
 }
 
 #[test]
 fn package_previews_of_layers_that_end_inside_a_page_match_their_export() {
-    let document = layered_painting([3072, 1926], 8, true);
+    assert_preview_matches_export(layered_painting([3072, 1926], 8, true), [512, 321]);
+}
+
+#[test]
+fn package_previews_of_watercolor_draw_one_row_at_a_time_to_fit_their_memory() {
+    for (tiles, painted_rows) in [(&[0][..], 2), (&[0, 4], 4)] {
+        let mut document = layered_painting([1920, 1080], 1, false);
+        let color = document.composition().color;
+        let tile = |plane, descriptor, texel: &[u8], coordinate| (TileKey {plane, coordinate}, RasterTile::backed(TileBlob::encode(descriptor, &texel.repeat(65536)).unwrap()));
+        let tiles: std::collections::BTreeMap<_, _> = tiles.iter().map(|&row| [row; 2]).flat_map(|at| [
+            tile(RasterPlane::Color, color.paint_descriptor(), &layered_pixel(0, at), at), tile(RasterPlane::WatercolorWetness, color.coverage_descriptor(), &[177], at)]).collect();
+        paint_mut(&mut document).raster = RasterRevision::backed(RasterData {tiles: tiles.into(), watercolor: Some(RasterWatercolor {wet_edge: 0.5, burnt_edge: 0.2, edge_width: 4.})});
+        refresh(&mut document);
+        assert_eq!(assert_preview_matches_export(document, [512, 288]), 1 + painted_rows, "the backdrop and each painted row are read back before more is drawn");
+    }
+}
+
+fn assert_preview_matches_export(document: Document, size: [u32; 2]) -> u64 {
     let checkpoint = CaptureCheckpoint {document:document.artwork.id,owner:document.owner,session_generation:0,artwork_generation:0,working_generation:0,edit_checkpoint:0};
+    let before = crate::test_support::PassCounts::snapshot();
     let preview = gpu().package_preview(&document.artwork.capture(checkpoint).unwrap(), &AtomicBool::new(false)).expect("a preview within its memory budget");
-    assert_eq!(preview.preview.size(), [512, 321]);
+    let waits = crate::test_support::PassCounts::snapshot().delta(before).gpu_waits;
+    assert_eq!(preview.preview.size(), size);
     let expected = capture(document).unwrap().preview_document([512; 2], RgbSpace::Srgb).unwrap().srgb_bytes().unwrap();
     for (index, (actual, expected)) in preview.preview.pixels().as_chunks::<4>().0.iter().zip(expected.as_chunks::<4>().0).enumerate() {
         assert!(actual.iter().zip(expected).all(|(a, b)| a.abs_diff(*b) <= 1), "preview pixel {index}: {actual:?} != {expected:?}");
     }
+    waits
 }
 
 #[test]
@@ -382,6 +395,81 @@ fn package_previews_cost_what_is_painted_not_the_size_of_the_canvas() {
         }
         assert!(costs.iter().all(|cost| *cost == costs[0] && *cost <= 16), "submissions by canvas size: {costs:?}");
     }
+}
+
+#[test]
+fn package_previews_draw_the_next_row_while_a_row_is_read_back() {
+    let document = layered_painting([2048; 2], 1, false);
+    let checkpoint = CaptureCheckpoint {document:document.artwork.id,owner:document.owner,session_generation:0,artwork_generation:0,working_generation:0,edit_checkpoint:0};
+    let saved = document.artwork.capture(checkpoint).unwrap();
+    let gpu = gpu();
+    let before = crate::test_support::PassCounts::snapshot();
+    gpu.package_preview(&saved, &AtomicBool::new(false)).unwrap();
+    assert_eq!(crate::test_support::PassCounts::snapshot().delta(before).gpu_waits, 1, "only the last of 8 rows has nothing left to draw meanwhile");
+}
+
+#[test]
+fn the_first_saved_picture_needs_no_pipeline_the_idle_canvas_has_not_compiled() {
+    let document = lit_paper_document(layer_core::paper::built_in_paper("rough").unwrap().texture.clone(), 150.);
+    let reference = WgpuRasterizer::new_native_headless(document.composition().color).unwrap();
+    let mut canvas = crate::test_support::staged_renderer(&reference, document.composition().color);
+    crate::test_support::start_up(&mut canvas, &document, &layer_core::default_brush(layer_core::DefaultBrushPreset::GPen), false);
+    canvas.shader_idle(true, true);
+    crate::test_support::wait_until("idle warming ends", || {
+        canvas.poll_startup().unwrap();
+        match crate::compile::tests::queued_recipes(&canvas.context_compilation) { 0 => Ok(()), queued => Err(queued) }
+    });
+    let checkpoint = CaptureCheckpoint {document:document.artwork.id,owner:document.owner,session_generation:0,artwork_generation:0,working_generation:0,edit_checkpoint:0};
+    let saved = document.artwork.capture(checkpoint).unwrap();
+    let before = crate::test_support::PassCounts::snapshot();
+    canvas.snapshot_gpu().package_preview(&saved, &AtomicBool::new(false)).unwrap();
+    assert_eq!(crate::test_support::PassCounts::snapshot().delta(before).compiled, 0);
+}
+
+fn bake_canvas_paper(canvas: &mut WgpuRasterizer, document: &Document) -> layer_core::AssetId {
+    let binding = paper_binding(document);
+    let id = paper::PaperTile::id_for(&binding).unwrap();
+    canvas.require_paper_slope(&binding, startup::OTHER).unwrap();
+    crate::test_support::wait_until("the canvas bakes its paper", || {
+        canvas.advance_papers(true, None).unwrap();
+        canvas.papers.slope(&id).map(|_| ()).ok_or(&id)
+    });
+    id
+}
+
+fn exported(gpu: &SnapshotGpu, document: &Document, prepared: impl FnOnce(&SnapshotRenderer)) -> Vec<[f32; 4]> {
+    let mut snapshot = gpu.capture_scene(document.snapshot(), SceneScope::All, CaptureControl::default()).unwrap();
+    pollster::block_on(snapshot.prepare_scene_pipelines()).unwrap();
+    prepared(&snapshot);
+    let mut pixels = Vec::new();
+    pollster::block_on(snapshot.read_back_async(|(_, band)| pixels.extend(band))).unwrap();
+    pixels
+}
+
+#[test]
+fn a_capture_uses_the_paper_the_canvas_baked() {
+    for texture in [layer_core::paper::built_in_paper("rough").unwrap().texture.clone().unwrap(), sample_image_paper()] {
+        let document = lit_paper_document(Some(texture), 150.);
+        let mut canvas = WgpuRasterizer::new_native_headless(document.composition().color).unwrap();
+        let alone = exported(&canvas.snapshot_gpu(), &document, |_| {});
+        let id = bake_canvas_paper(&mut canvas, &document);
+        assert_eq!(exported(&canvas.snapshot_gpu(), &document, |snapshot| {
+            assert_eq!(snapshot.renderer.papers.view(&id), canvas.papers.view(&id), "the capture baked its own paper");
+            assert_eq!(snapshot.renderer.papers.slope(&id), canvas.papers.slope(&id));
+        }), alone);
+    }
+}
+
+#[test]
+fn an_export_of_another_drawing_bakes_its_own_image_of_the_same_id() {
+    let image = PortableId::random();
+    let [upright, level] = [[63, 0], [0, 63]].map(|steps| lit_paper_document(Some(image_paper(image, |x, y| (x * steps[0] + y * steps[1]) % 251)), 150.));
+    let mut canvas = WgpuRasterizer::new_native_headless(level.composition().color).unwrap();
+    let alone = exported(&canvas.snapshot_gpu(), &level, |_| {});
+    let id = bake_canvas_paper(&mut canvas, &upright);
+    assert_eq!(paper::PaperTile::id_for(&paper_binding(&level)), Some(id));
+    assert_ne!(exported(&canvas.snapshot_gpu(), &upright, |_| {}), alone);
+    assert!(exported(&canvas.snapshot_gpu(), &level, |_| {}) == alone, "the export is lit by the grain of the drawing on the canvas");
 }
 
 #[test]
@@ -1984,7 +2072,9 @@ fn lit_paper_document(texture: Option<layer_core::TextureSource>, relief: f32) -
     document
 }
 
-fn sample_image_paper() -> layer_core::TextureSource {
+fn sample_image_paper() -> layer_core::TextureSource { image_paper(PortableId::random(), |x, y| (x * 29 + y * 67) % 251) }
+
+fn image_paper(id: PortableId, sample: impl Fn(u32, u32) -> u32) -> layer_core::TextureSource {
     let interpretation = SourceInterpretation {
         channels: SourceChannels::Gray,
         depth: SampleDepth::U8,
@@ -1993,11 +2083,11 @@ fn sample_image_paper() -> layer_core::TextureSource {
     };
     let mut builder = SourceBuilder::new([32, 32], interpretation, 1 << 20).unwrap();
     for y in 0..32 {
-        builder.push_row(&(0..32).map(|x| ((x * 29 + y * 67) % 251) as u8).collect::<Vec<_>>()).unwrap();
+        builder.push_row(&(0..32).map(|x| sample(x, y) as u8).collect::<Vec<_>>()).unwrap();
     }
     let mut source = builder.finish().unwrap();
     source.resolution = Some(layer_core::ImageResolution::ppi(300));
-    layer_core::TextureSource::Image(layer_core::Image::new(Arc::new(source)))
+    layer_core::TextureSource::Image(layer_core::Image::with_id(id, Arc::new(source)))
 }
 
 fn paper_binding(doc: &Document) -> layer_core::paper::PaperBinding {
@@ -2026,6 +2116,7 @@ fn async_export_shades_lit_program_and_image_paper_matching_native() {
         let mut async_pixels = Vec::new();
         pollster::block_on(async_snap.read_back_async(|(_, pixels)| async_pixels.extend(pixels))).unwrap();
         assert!(async_snap.renderer.papers.slope(&tile_id).is_some(), "{label}: async export must prepare paper slope");
+        drop(async_snap);
 
         let mut native_snap = gpu.capture_scene(lit_doc.snapshot(), SceneScope::All, CaptureControl::default()).unwrap();
         native_snap.renderer.require_paper_slope(&binding, startup::OTHER).unwrap();
@@ -2072,7 +2163,8 @@ fn async_paper_preparation_yields_in_small_steps_and_respects_cancel() {
     let doc = lit_paper_document(layer_core::paper::built_in_paper("rough").unwrap().texture.clone(), 150.);
     let binding = paper_binding(&doc);
     let control = CaptureControl::default();
-    let mut snapshot = gpu().capture_scene(doc.snapshot(), SceneScope::All, control.clone()).unwrap();
+    let gpu = WgpuRasterizer::new_native_headless(Default::default()).unwrap().snapshot_gpu();
+    let mut snapshot = gpu.capture_scene(doc.snapshot(), SceneScope::All, control.clone()).unwrap();
     let id = snapshot.renderer.papers.require(&snapshot.renderer.device, Some(&snapshot.renderer.compilation), &binding, startup::OTHER).unwrap();
     snapshot.renderer.papers.require_slope(&snapshot.renderer.device, Some(&snapshot.renderer.compilation), &id, startup::OTHER);
     let pipelines = snapshot.renderer.papers.slope_pipelines(&id);

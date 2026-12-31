@@ -226,7 +226,7 @@ impl Scope {
                     owner: self.0.id,
                     generation: None,
                     class,
-                    wait: true,
+                    wait: class.required(),
                 },
                 false,
                 || work,

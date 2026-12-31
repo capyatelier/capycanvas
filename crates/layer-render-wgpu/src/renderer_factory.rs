@@ -231,6 +231,9 @@ pub(super) struct Recipes {
     _portable: Arc<portable_blend::Pipelines>,
 }
 impl Recipes {
+    pub fn paper_export(&self, device: &PipelineDevice) -> Arc<paper::ExportShade> {
+        self.paper_export.get_or_init(|| Arc::new(paper::ExportShade::new(device))).clone()
+    }
     pub fn presentation(&self, device: &PipelineDevice, queue: &wgpu::Queue, format: wgpu::TextureFormat, color: SdrSurfaceColor) -> Arc<present::Recipes> {
         let choice = {
             let mut surfaces = self.surfaces.lock().unwrap();

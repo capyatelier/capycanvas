@@ -439,6 +439,24 @@ fn a_capture_requests_its_cold_decodes_at_the_class_its_inputs_were_admitted_at(
     assert_eq!(r.moving_decode.as_ref().unwrap().1.outstanding_classes(),[Class::Refinement],"a refinement capture decodes ahead of the view");
 }
 
+#[cfg(not(target_arch="wasm32"))]
+#[test]
+fn a_capture_waits_for_its_cold_decodes_not_for_an_idle_gpu() {
+    let mut fixture=cold_photo();
+    let (r,frame)=fixture.frame();
+    let region=PixelRect::full(frame.document_extent);
+    let mut scene=Scene::new(r).unwrap();
+    pollster::block_on(compile::Needs::capture_scene(r,frame.scene,false).prepare(&r.compilation)).unwrap();
+    pollster::block_on(r.compilation.prepare_all([&r.scene_pipelines.source.pipeline,&r.scene_pipelines.source.integer])).unwrap();
+    let mut encoder=submission::CommandEncoder::new(&r.device,&Default::default());
+    let before=crate::test_support::PassCounts::snapshot();
+    let mut captured=0;
+    pollster::block_on(scene.capture_query_tiles(r,frame,region,Output::Artwork(None),false,1,None,&mut encoder,|_,_,_,_| {captured+=1;Ok(())})).unwrap();
+    r.uploads.finish(&encoder);
+    encoder.submit(&r.queue);
+    assert_eq!((captured,crate::test_support::PassCounts::snapshot().delta(before).gpu_waits),(1,0));
+}
+
 #[test]
 fn capture_plans_consume_held_decodes_after_the_worker_finishes() {
     use crate::{object_image_mips::{PreparedImageWork,PreparedMipTile,prepare_image_tile},scene::sources::SourceUse};

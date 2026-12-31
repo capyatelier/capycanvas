@@ -1,10 +1,17 @@
 use super::*;
+use std::collections::VecDeque;
 use layer_core::color::RgbSpace;
 use layer_core::package::{codec::CapturedPreview, preview::{MAX_PREVIEW_DIMENSION, Preview}};
 
 pub(super) const PREVIEW_PIXEL_BYTES: u64 = 128 * 1024 * 1024;
 const REGIONS_IN_FLIGHT: usize = 4;
 const REGION_TARGET_BYTES: u64 = 3 * scene::sources::NORMALIZED_PAGE_BYTES;
+
+struct Row<'a> {
+    samples: Vec<[f32; 4]>,
+    strip: Option<((RegionReadback, submission::Completion), u64)>,
+    painted: &'a [bool],
+}
 
 /// Regions of one or two painted pages, as wide as the regions of a band.
 fn painted_regions(painted: &[bool], [top, bottom]: [u32; 2], width: u32) -> Vec<PixelRect> {
@@ -90,23 +97,37 @@ impl SnapshotRenderer {
             None => [0.; 4],
         };
         let width = extent[0].div_ceil(step) as usize;
-        for (top, painted) in (0..extent[1]).step_by(PAGE_SIZE as usize).zip(pages.chunks_exact(columns as usize)) {
+        let (mut in_flight, mut previous) = (VecDeque::new(), None::<Row>);
+        for row in (0..extent[1]).step_by(PAGE_SIZE as usize).zip(pages.chunks_exact(columns as usize)).map(Some).chain([None]) {
             check()?;
-            let bottom = (top + PAGE_SIZE).min(extent[1]);
-            let regions = painted_regions(painted, [top, bottom], extent[0]);
-            let mut samples = if regions.is_empty() { vec![backdrop; width * (bottom - top).div_ceil(step) as usize] }
-                else { self.reduce_regions(regions, level, &check).await? };
-            for row in samples.chunks_exact_mut(width) {
-                for (pixels, _) in row.chunks_mut((PAGE_SIZE / step) as usize).zip(painted).filter(|(_, painted)| !**painted) {
+            let next = if let Some((top, painted)) = row {
+                let bottom = (top + PAGE_SIZE).min(extent[1]);
+                let regions = painted_regions(painted, [top, bottom], extent[0]);
+                Some(if regions.is_empty() { Row { samples: vec![backdrop; width * (bottom - top).div_ceil(step) as usize], strip: None, painted } } else {
+                    let strip = self.reduce_regions(regions, level, &mut in_flight, previous.as_mut(), &check).await?;
+                    Row { samples: Vec::new(), strip: Some(strip), painted }
+                })
+            } else { None };
+            let Some(mut row) = std::mem::replace(&mut previous, next) else { continue };
+            self.read_back(&mut row).await?;
+            for samples in row.samples.chunks_exact_mut(width) {
+                for (pixels, _) in samples.chunks_mut((PAGE_SIZE / step) as usize).zip(row.painted).filter(|(_, painted)| !**painted) {
                     pixels.fill(backdrop);
                 }
-                reduction.push(row)?;
+                reduction.push(samples)?;
             }
         }
         reduction.finish()
     }
 
-    async fn reduce_regions(&mut self, mut regions: Vec<PixelRect>, level: u32, check: &impl Fn() -> Result<(), String>) -> Result<Vec<[f32; 4]>, String> {
+    async fn read_back(&mut self, row: &mut Row<'_>) -> Result<bool, String> {
+        let Some((strip, _)) = row.strip.take() else { return Ok(false) };
+        row.samples = self.finish_region(strip).await.map_err(|e| e.to_string())?;
+        Ok(true)
+    }
+
+    async fn reduce_regions(&mut self, mut regions: Vec<PixelRect>, level: u32, in_flight: &mut VecDeque<submission::Completion>,
+        mut previous: Option<&mut Row<'_>>, check: &impl Fn() -> Result<(), String>) -> Result<((RegionReadback, submission::Completion), u64), String> {
         let [top, bottom] = [regions[0].min_y(), regions[0].max_y()];
         let device = self.renderer.device.clone();
         let queue = self.renderer.queue.clone();
@@ -114,11 +135,12 @@ impl SnapshotRenderer {
         self.renderer.compilation.prepare_all([&pipelines.reduce]).await?;
         let plan = display_mips::Plan::at([self.extent[0], bottom - top], level as i32);
         let mut strip = display_mips::Image::with_device(&device, plan, level);
-        let reserved = strip.storage_bytes() + REGIONS_IN_FLIGHT as u64 * REGION_TARGET_BYTES;
+        let one_row = strip.storage_bytes() + REGIONS_IN_FLIGHT as u64 * REGION_TARGET_BYTES;
         regions.reverse();
-        let mut submitted = 0;
         while let Some(region) = regions.pop() {
             check()?;
+            if in_flight.len() == REGIONS_IN_FLIGHT { in_flight.pop_front().unwrap().wait(&device).await?; }
+            let reserved = one_row + previous.as_ref().and_then(|row| row.strip.as_ref()).map_or(0, |(_, bytes)| *bytes);
             let result = self.capture_region_gpu([region.min_x(), region.min_y(), region.width(), region.height()], reserved, |device, target, encoder| {
                 for page in page_coordinates(region) {
                     let part = page_rect(page).intersect(region);
@@ -126,19 +148,23 @@ impl SnapshotRenderer {
                     strip.copy_to_scratch(encoder, target, local, [0, part.min_y() - top])?;
                     if part.max_y() == bottom { strip.reduce_scratch(device, &pipelines, encoder, [page[0], 0])?; }
                 }
-                Ok::<_, GpuRasterError>(())
+                Ok::<_, GpuRasterError>(encoder.completion())
             }).await.flatten();
-            match (result, halves(region)) {
-                (Err(GpuRasterError::CaptureBudget { .. }), Some([first, second])) => { regions.extend([second, first]); continue; }
-                (result, _) => result.map_err(|e| e.to_string())?,
+            if matches!(result, Err(GpuRasterError::CaptureBudget { .. })) && let Some(row) = previous.as_deref_mut() && self.read_back(row).await? {
+                for drawn in in_flight.drain(..) { drawn.wait(&device).await?; }
+                regions.push(region);
+                continue;
             }
-            submitted += 1;
-            if submitted % REGIONS_IN_FLIGHT == 0 { crate::local_tone::wait_async(&device, &queue).await?; }
+            match (result, halves(region)) {
+                (Err(GpuRasterError::CaptureBudget { .. }), Some([first, second])) => regions.extend([second, first]),
+                (result, _) => in_flight.push_back(result.map_err(|e| e.to_string())?),
+            }
         }
         let mut encoder = submission::CommandEncoder::new(&device, &Default::default());
         let readback = RegionReadback::copy(&device, &strip.texture, &mut encoder);
         encoder.submit(&queue);
-        self.finish_region(readback).await.map_err(|e| e.to_string())
+        let bytes = strip.storage_bytes() + readback.buffer.size();
+        Ok((readback.map(&device), bytes))
     }
 }
 

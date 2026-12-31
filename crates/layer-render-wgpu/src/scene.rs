@@ -2456,7 +2456,7 @@ impl Scene {
         if !self.jobs.is_empty() { self.jobs_ready(r,0); }
         let (materialization,effects)=(r.transforms.as_ref().unwrap().materialization_needs(),self.effects.needs());
         let capture_pending=|scene:&Self,r:&WgpuRasterizer| scene.exact_object_results.pending()
-            || r.held_result_ready() || r.moving_decode.as_ref().is_some_and(|(_,queue)|queue.pending());
+            || r.decode_outstanding();
         let outstanding=released || r.compilation.pending()!=0 || r.compilation.finished()!=self.capture_shaders_finished || [&materialization,&self.pending_pipelines,&effects].into_iter().any(|needs|!needs.ready())
             || capture_pending(self,r);
         materialization.prepare(&r.compilation).await.map_err(GpuRasterError::Effect)?;
@@ -2472,15 +2472,16 @@ impl Scene {
             }
             if r.victims_marked() {self.retire_capture_memory(r).await?;}
             let mut encoder=crate::submission::CommandEncoder::new(&r.device,&Default::default());
+            let progress=r.preparation_progress;
             r.drain_image_decodes(&mut encoder)?;
             let mut objects=std::mem::replace(&mut self.exact_object_results,object_cache::ObjectCache::new(&self.tiers,Default::default(),false));
             let result=objects.advance_with_memory(r,self,&mut encoder,|_|crate::frame_pace::IDLE_TAPS);
             self.exact_object_results=objects;
             let idle=result? == 0 && !encoder.has_work();
             r.uploads.finish(&encoder);
-            if idle && r.image_decode_waiting() { encoder.submit(&r.queue); r.await_image_decode().await?; continue; }
+            if idle && (r.preparation_progress!=progress || r.image_decode_waiting()) { encoder.submit(&r.queue); r.await_image_decode().await?; continue; }
             if idle && !r.victims_marked() && self.exact_object_results.pending()
-                && !r.held_result_ready() && !r.moving_decode.as_ref().is_some_and(|(_,queue)|queue.pending()) {
+                && !r.decode_outstanding() {
                 r.scene_tiers.display.end_frame();
                 r.scene_tiers.display.settle();
                 if self.exact_object_results.demand(r,|input|r.waits_on(input)).is_none() {
@@ -2530,7 +2531,8 @@ impl Scene {
             }
             let idle=!encoder.has_work();
             r.uploads.finish(encoder);
-            r.submit_capture(std::mem::replace(encoder,crate::submission::CommandEncoder::new(&r.device,&Default::default())),idle).await?;
+            let finished=std::mem::replace(encoder,crate::submission::CommandEncoder::new(&r.device,&Default::default()));
+            if idle && r.decode_outstanding() {finished.submit(&r.queue);} else {r.submit_capture(finished,idle).await?;}
             if let Err(error)=&result && !self.capture_can_resume(r,error).await? {return result;}
         }
         }.await;
@@ -3568,6 +3570,9 @@ impl Pipelines {
         self.scale.display(format).chain([self.resample.area(wgpu::TextureFormat::Rgba32Float)])
             .chain((format!=wgpu::TextureFormat::Rgba32Float).then(||self.resample.area(format)))
     }
+    pub fn capture_scale_pipelines(&self) -> impl Iterator<Item = &Deferred<wgpu::ComputePipeline>> {
+        self.scale.capture().into_iter().chain([self.resample.area(wgpu::TextureFormat::Rgba32Float)])
+    }
     pub fn effects(&self, r: &WgpuRasterizer) -> effects::Effects {
         effects::Effects::new(r, &self.uniforms)
     }
@@ -3736,14 +3741,22 @@ fn fuses_after(scene: SceneView<'_>, head: OccurrenceHandle, next: OccurrenceHan
 }
 pub(super) enum EffectPreparation { Display, Capture }
 
-pub(super) fn effect_chains(scene: SceneView<'_>, preparation:EffectPreparation) -> Vec<(Vec<OccurrenceHandle>, effects::Execution)> {
-    let mut result = Vec::new();
+pub(super) type EffectChain = (Vec<OccurrenceHandle>, effects::Execution);
+
+pub(super) fn effect_chains(scene: SceneView<'_>, preparation:EffectPreparation) -> Vec<EffectChain> {
+    let (mut shown, captured) = shown_and_captured_chains(scene);
+    if matches!(preparation,EffectPreparation::Capture) { shown.extend(captured); }
+    shown
+}
+
+pub(super) fn shown_and_captured_chains(scene: SceneView<'_>) -> (Vec<EffectChain>, Vec<EffectChain>) {
+    let (mut shown, mut captured) = (Vec::new(), Vec::new());
     let mut parents = std::collections::BTreeSet::new();
     for &handle in scene.order() {
         parents.insert(scene.evaluation_parent(handle));
         if !scene.visible(handle) { continue; }
-        if let Some(effect) = scene.effect(handle).filter(|effect| effect.constant_color().is_none()
-            || matches!(preparation,EffectPreparation::Capture) || stack::support(scene,0)!=Some(0)) {
+        if let Some(effect) = scene.effect(handle) {
+            let result = if effect.constant_color().is_none() || stack::support(scene,0)!=Some(0) { &mut shown } else { &mut captured };
             if effect.program.image_boundary() {
                 for pass in 0..effect.program.passes.len().max(1) { result.push((vec![handle], effects::Execution::Image(pass))); }
                 if effect.program.passes.is_empty() && effect.program.resolution==layer_core::EffectResolution::Display {
@@ -3767,10 +3780,10 @@ pub(super) fn effect_chains(scene: SceneView<'_>, preparation:EffectPreparation)
             while let Some(next) = siblings.peek().filter(|next| fuses_after(scene, handle, **next, chain.len())) {
                 chain.push(*next); siblings.next();
             }
-            if chain.len() > 1 { result.push((chain, effects::Execution::Fused)); }
+            if chain.len() > 1 { shown.push((chain, effects::Execution::Fused)); }
         }
     }
-    result
+    (shown, captured)
 }
 
 /// Bind groups by the views they bind, kept while the current or previous

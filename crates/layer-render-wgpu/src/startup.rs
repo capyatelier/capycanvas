@@ -255,6 +255,12 @@ impl Needs {
         if uses.fill { self.fill(r, Some(document.scene())); }
         if let Some(operation) = uses.operation { self.operation(r, operation); }
     }
+    fn saved_picture(r: &WgpuRasterizer, view: SceneView<'_>) -> Self {
+        let mut needs = Self::capture_scene(r, view, has_watercolor(view));
+        needs.render.extend([r.layer_masks.initialize.clone(), r.recipes.paper_export(&r.device).pipeline.clone()]);
+        needs.compute.extend(r.selection_clip.pipelines().into_iter().cloned());
+        needs
+    }
     fn filter_apply(r: &WgpuRasterizer, filter: &layer_render::FilterPreparation) -> Result<Self, GpuRasterError> {
         let Some((scene, handle)) = &filter.scene else { return Ok(Self::default()); };
         let view = scene.view();
@@ -283,7 +289,7 @@ impl Needs {
         required.render.extend(r.scene_pipelines.for_scene(r,view,&[]).cloned());
         required.compute.extend([r.scene_pipelines.constant.2.clone(),r.scene_pipelines.fold.pipeline.clone()]);
         required.compute.extend([r.recipes.display.reduce.clone(),r.recipes.display.fused_reduce.clone()]);
-        required.compute.extend(r.scene_pipelines.scale_pipelines(wgpu::TextureFormat::Rgba32Float).cloned());
+        required.compute.extend(r.scene_pipelines.capture_scale_pipelines().cloned());
         required.compute.extend(r.transforms.as_ref().unwrap().placement_pipelines());
         if r.device.portable_blend() { required.compute.extend(r.portable_blend.pipelines.iter().cloned()); }
         if watercolor {
@@ -423,6 +429,7 @@ impl Needs {
         }
     }
 }
+type EffectsJob = (mpsc::Receiver<Result<effects::Effects, String>>, u64);
 pub(super) struct Startup {
     pub compiler: crate::compile::Scope,
     pub(super) masks: builtin_masks::Masks,
@@ -434,7 +441,7 @@ pub(super) struct Startup {
     pub(super) current: Needs,
     pub(super) strokes: Needs,
     pub(crate) papers: Vec<(layer_core::paper::PaperBinding, AssetId)>,
-    effects: Option<(mpsc::Receiver<Result<effects::Effects, String>>, u64)>,
+    effects: Option<EffectsJob>,
     effects_ready: bool,
     pub(super) host_catalog_pending: bool,
     pub(super) finished: bool,
@@ -719,6 +726,7 @@ impl WgpuRasterizer {
         idle[4].fill(self, Some(document.scene()));
         idle[5].regions(self, context.regions, false, true, true);
         idle[6].vectors(self, has_vectors(document.scene()));
+        Needs::saved_picture(self, document.scene()).warm(&self.context_compilation, ORDERED, generation);
         next.warm(&self.context_compilation, ANTICIPATED, generation);
         for filter in context.filters {
             if let Ok(needs) = Needs::filter_apply(self, &filter) {
@@ -769,66 +777,69 @@ impl WgpuRasterizer {
             required.require(&startup.compiler, DOCUMENT);
             startup.document = required;
             startup.document_key = Some(Arc::new(shader));
-            let chains = scene::effect_chains(document.scene(), scene::EffectPreparation::Display);
+            let (chains, captured) = scene::shown_and_captured_chains(document.scene());
             let cached = self.scene.as_ref().map(|s| &s.effects).or(self.validated_effects.as_ref());
             let blend_space = document.composition().blend;
-            if !chains.iter().all(|(layers, execution)| cached.is_some_and(|cache| cache.chain_ready(document.scene(), layers, *execution, blend_space))) {
-                let mut candidate = self
-                    .scene
-                    .as_ref()
-                    .map(|s| s.effects.fork())
-                    .or_else(|| self.validated_effects.as_ref().map(effects::Effects::fork))
-                    .unwrap_or_else(|| self.scene_pipelines.effects(self));
-                let gpu = effects::Context { device: self.device.for_compilation() };
-                let (tx, rx) = mpsc::channel();
-                let snapshot = document.snapshot();
-                let work = move || {
-                    let result = (|| {
-                        for (layers, execution) in chains {
-                            candidate.prepare(
-                                &gpu,
-                                snapshot.view(),
-                                &layers,
-                                execution,
-                                0.,
-                                0,
-                                blend_space,
-                            )?;
-                        }
-                        Ok::<_, GpuRasterError>(())
-                    })()
-                    .map_err(|e| e.to_string());
-                    #[cfg(not(target_arch = "wasm32"))]
-                    {
-                        candidate.compile();
-                        let _ = tx.send(result.map(|()| candidate.fork()));
-                        Ok(())
-                    }
-                    #[cfg(target_arch = "wasm32")]
-                    {
-                        let compilation = candidate.compile_async();
-                        Box::pin(async move {
-                            let compiled = compilation.await;
-                            let _ = tx.send(result.and(compiled).map(|()| candidate.fork()));
-                            Ok(())
-                        })
-                            as std::pin::Pin<
-                                Box<dyn std::future::Future<Output = Result<(), String>>>,
-                            >
-                    }
-                };
-                #[cfg(not(target_arch = "wasm32"))]
-                let job = startup.compiler.enqueue(DOCUMENT, work);
-                #[cfg(target_arch = "wasm32")]
-                let job = startup.compiler.enqueue_async(DOCUMENT, work);
-                startup.effects = Some((rx, job));
-                startup.effects_ready = false;
-            } else {
-                startup.effects = None;
-                startup.effects_ready = true;
+            startup.effects_ready = chains.iter().all(|(layers, execution)| cached.is_some_and(|cache| cache.chain_ready(document.scene(), layers, *execution, blend_space)));
+            startup.effects = (!startup.effects_ready).then(|| self.prepare_effects(&startup.compiler, DOCUMENT, document, chains));
+            let shared = self.recipes.effects.get();
+            if !captured.iter().all(|(layers, execution)| shared.is_some_and(|recipes| recipes.shares_chain(document.scene(), layers, *execution, blend_space))) {
+                self.prepare_effects(&self.context_compilation, ANTICIPATED, document, captured);
             }
         }
         Ok(())
+    }
+
+    fn prepare_effects(&self, compiler: &compile::Scope, class: Class, document: &Document, chains: Vec<scene::EffectChain>) -> EffectsJob {
+        let mut candidate = self
+            .scene
+            .as_ref()
+            .map(|s| s.effects.fork())
+            .or_else(|| self.validated_effects.as_ref().map(effects::Effects::fork))
+            .unwrap_or_else(|| self.scene_pipelines.effects(self));
+        let gpu = effects::Context { device: self.device.for_compilation() };
+        let (tx, rx) = mpsc::channel();
+        let (snapshot, blend_space) = (document.snapshot(), document.composition().blend);
+        let work = move || {
+            let result = (|| {
+                for (layers, execution) in chains {
+                    candidate.prepare(
+                        &gpu,
+                        snapshot.view(),
+                        &layers,
+                        execution,
+                        0.,
+                        0,
+                        blend_space,
+                    )?;
+                }
+                Ok::<_, GpuRasterError>(())
+            })()
+            .map_err(|e| e.to_string());
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                candidate.compile();
+                let _ = tx.send(result.map(|()| candidate.fork()));
+                Ok(())
+            }
+            #[cfg(target_arch = "wasm32")]
+            {
+                let compilation = candidate.compile_async();
+                Box::pin(async move {
+                    let compiled = compilation.await;
+                    let _ = tx.send(result.and(compiled).map(|()| candidate.fork()));
+                    Ok(())
+                })
+                    as std::pin::Pin<
+                        Box<dyn std::future::Future<Output = Result<(), String>>>,
+                    >
+            }
+        };
+        #[cfg(not(target_arch = "wasm32"))]
+        let job = compiler.enqueue(class, work);
+        #[cfg(target_arch = "wasm32")]
+        let job = compiler.enqueue_async(class, work);
+        (rx, job)
     }
 
     fn prepare_startup_paint(
@@ -1684,9 +1695,10 @@ mod gpu_tests {
         let mut selected = layer_core::Selection::empty();
         selected.inverted = true;
         next.brush(&r, &document, &brush, Some(Arc::new(selected)));
-        let expected: std::collections::HashSet<_> = next.render.iter().map(Deferred::identity)
-            .chain(next.compute.iter().map(Deferred::identity)).collect();
-        assert!(!expected.is_empty());
+        let saved = Needs::saved_picture(&r, document.scene());
+        let expected: std::collections::HashSet<_> = [&next, &saved].into_iter().flat_map(|needs| needs.render.iter().map(Deferred::identity)
+            .chain(needs.compute.iter().map(Deferred::identity))).collect();
+        assert!(!next.compute.is_empty());
         r.shader_idle(true, false);
         r.prepare_context(&document, &brush, context);
         r.startup = Some(Startup::new(r.compilation.clone()).unwrap());

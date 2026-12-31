@@ -151,9 +151,10 @@ fn context_background_is_exactly_the_idle_family_union() {
         families[4].fill(renderer, Some(document.scene()));
         families[5].regions(renderer, context.regions, false, true, true);
         families[6].vectors(renderer, false);
-        let expected: HashSet<_> = families.iter().flat_map(identities).collect();
+        let saved = identities(&Needs::saved_picture(renderer, document.scene()));
+        let expected: HashSet<_> = families.iter().flat_map(identities).chain(saved.iter().copied()).collect();
         renderer.prepare_context(document, brush, context.clone());
-        assert!(demanded(renderer, ANTICIPATED).is_empty());
+        assert_eq!(demanded(renderer, ANTICIPATED), saved);
         assert_eq!(demanded(renderer, BACKGROUND), expected);
         let actual = compile::tests::ordered_demands(&renderer.context_compilation, BACKGROUND);
         let queued: HashSet<_> = actual.iter().copied().collect();
@@ -281,7 +282,8 @@ fn context_replacement_cancels_optional_demands_but_keeps_required_promotions() 
             next: PreparationUses { operation: Some(OperationUse::Gradient), ..Default::default() },
             ..Default::default()
         });
-        let anticipated = demanded(renderer, ANTICIPATED);
+        let saved = identities(&Needs::saved_picture(renderer, document.scene()));
+        let anticipated = &demanded(renderer, ANTICIPATED) - &saved;
         assert!(!anticipated.is_empty());
         let batches = [operation_batch(document, OperationUse::Gradient)];
         assert!(renderer.brush_batches_wait(FramePacket { dab_batches: &batches,
@@ -290,7 +292,7 @@ fn context_replacement_cancels_optional_demands_but_keeps_required_promotions() 
         assert!(anticipated.is_subset(&required));
         crate::layer_tests::placement::paint_mut(document).operations = Arc::new(Vec::new());
         renderer.prepare_context(document, brush, PreparationContext::default());
-        assert!(demanded(renderer, ANTICIPATED).is_empty());
+        assert_eq!(demanded(renderer, ANTICIPATED), saved);
         assert!(anticipated.is_disjoint(&demanded(renderer, BACKGROUND)));
         assert!(required.is_subset(&compile::tests::demands(&renderer.compilation, DOCUMENT)));
         renderer.prepare_context(document, brush, PreparationContext {

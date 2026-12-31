@@ -138,6 +138,7 @@ impl Pipelines {
         [&working.reduce,&working.reduce_phased,&window.reduce_pair,&working.compose].into_iter()
             .chain((format!=wgpu::TextureFormat::Rgba32Float).then_some([&window.reduce,&window.compose,&window.project]).into_iter().flatten())
     }
+    pub fn capture(&self)->[&Deferred<wgpu::ComputePipeline>;3] {[&self.full.reduce,&self.full.reduce_phased,&self.full.compose]}
 }
 
 pub(super) struct Encoding<'a> {

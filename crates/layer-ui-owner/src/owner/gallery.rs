@@ -2993,6 +2993,22 @@ impl OwnerRuntime {
                 pending_closing: None,
             },
         );
+        let reply = move |result, preview_thumb| {
+            owner.send(OwnerMsg::Gallery(GalleryReply(GalleryDone::Saved {
+                write_id,
+                key,
+                tab_id,
+                identity,
+                checkpoint: cp,
+                canvas_size,
+                has_import_report,
+                has_import_notes,
+                mark_seen_doc,
+                result,
+                preview_thumb,
+            })));
+        };
+        let unfinished = reply.clone();
         lane.request_async(
             || false,
             move || async move {
@@ -3017,13 +3033,7 @@ impl OwnerRuntime {
                     .map(|preview| decoded_thumb_from_preview(&preview.preview));
                 let (write, packaged) = match gallery_package_writer(&capture, preview, cancelled).await {
                     Ok(prepared) => prepared,
-                    Err(error) => {
-                        return (
-                            token,
-                            Err(GalleryBackendError::Io(error)),
-                            preview_thumb,
-                        );
-                    }
+                    Err(error) => return reply(Err(GalleryBackendError::Io(error)), preview_thumb),
                 };
                 let (target, expected) = match existing_ref {
                     Some(target) => (target, layer_ui::Expected::Known(known_fps)),
@@ -3032,39 +3042,23 @@ impl OwnerRuntime {
                         .await
                     {
                         Ok(target) => (target, layer_ui::Expected::New),
-                        Err(error) => {
-                            return (token, Err(error), preview_thumb);
-                        }
+                        Err(error) => return reply(Err(error), preview_thumb),
                     },
                 };
                 let result = backend
                     .write_package(&target, &expected, &device_name, write)
                     .await;
-                if let Ok(saved) = &result {
+                let written = result.as_ref().ok().map(|saved| (saved.id.clone(), saved.modified_ms, saved.bytes));
+                reply(result.map(|saved| (saved, token)), preview_thumb);
+                if let Some((id, modified_ms, bytes)) = written {
                     let meta = ThumbMeta { canvas_size: Some(canvas_size), has_import_report, has_import_notes };
-                    backend.put_thumbnail(&saved.id, saved.modified_ms, saved.bytes, meta, packaged, true).await;
+                    backend.put_thumbnail(&id, modified_ms, bytes, meta, packaged, true).await;
                 }
-                (token, result, preview_thumb)
             },
-            move |outcome| {
-                let (result, preview_thumb) = match outcome {
-                    Outcome::Done((token, result, preview_thumb)) => (result.map(|saved| (saved, token)), preview_thumb),
-                    Outcome::Cancelled => (Err(GalleryBackendError::Io("The drawing was not saved".into())), None),
-                    Outcome::Failed(error) => (Err(GalleryBackendError::Io(error)), None),
-                };
-                owner.send(OwnerMsg::Gallery(GalleryReply(GalleryDone::Saved {
-                    write_id,
-                    key,
-                    tab_id,
-                    identity,
-                    checkpoint: cp,
-                    canvas_size,
-                    has_import_report,
-                    has_import_notes,
-                    mark_seen_doc,
-                    result,
-                    preview_thumb,
-                })));
+            move |outcome| match outcome {
+                Outcome::Done(()) => {}
+                Outcome::Cancelled => unfinished(Err(GalleryBackendError::Io("The drawing was not saved".into())), None),
+                Outcome::Failed(error) => unfinished(Err(GalleryBackendError::Io(error)), None),
             },
         );
         true
@@ -10154,6 +10148,9 @@ mod tests {
         released_writes: HashSet<usize>,
         hold_reads: bool,
         held_reads: Vec<std::task::Waker>,
+        hold_thumbnails: bool,
+        held_thumbnails: Vec<std::task::Waker>,
+        thumbnails_written: usize,
         writes_started: usize,
         writes_finished: usize,
         reads_finished: usize,
@@ -10182,6 +10179,9 @@ mod tests {
                     released_writes: HashSet::new(),
                     hold_reads: false,
                     held_reads: Vec::new(),
+                    hold_thumbnails: false,
+                    held_thumbnails: Vec::new(),
+                    thumbnails_written: 0,
                     writes_started: 0,
                     writes_finished: 0,
                     reads_finished: 0,
@@ -10246,6 +10246,32 @@ mod tests {
                     return std::task::Poll::Ready(());
                 }
                 state.held_reads.push(cx.waker().clone());
+                std::task::Poll::Pending
+            })
+            .await;
+        }
+
+        fn set_hold_thumbnails(&self, hold: bool) {
+            let mut state = self.state.lock().unwrap();
+            state.hold_thumbnails = hold;
+            state.held_thumbnails.drain(..).for_each(std::task::Waker::wake);
+        }
+
+        fn thumbnail_waits(&self) -> bool {
+            !self.state.lock().unwrap().held_thumbnails.is_empty()
+        }
+
+        fn thumbnails_written(&self) -> usize {
+            self.state.lock().unwrap().thumbnails_written
+        }
+
+        async fn thumbnail_released(&self) {
+            std::future::poll_fn(|cx| {
+                let mut state = self.state.lock().unwrap();
+                if !state.hold_thumbnails {
+                    return std::task::Poll::Ready(());
+                }
+                state.held_thumbnails.push(cx.waker().clone());
                 std::task::Poll::Pending
             })
             .await;
@@ -10321,7 +10347,12 @@ mod tests {
         }
 
         fn put_thumbnail<'a>(&'a self, id: &'a GalleryRef, modified_ms: u64, bytes: u64, meta: ThumbMeta, image: Option<ThumbImage>, evict: bool) -> layer_host::gallery::GalleryFuture<'a, ThumbCacheWrite> {
-            self.inner.put_thumbnail(id, modified_ms, bytes, meta, image, evict)
+            Box::pin(async move {
+                self.thumbnail_released().await;
+                let written = self.inner.put_thumbnail(id, modified_ms, bytes, meta, image, evict).await;
+                self.state.lock().unwrap().thumbnails_written += 1;
+                written
+            })
         }
 
         fn thumbnail_cache_has(&self, id: &GalleryRef, modified_ms: u64, bytes: u64) -> bool {
@@ -10692,6 +10723,29 @@ mod tests {
         assert_eq!(capy_layer_count(&dir.join("documents/Alpha.capy")), 3);
         drop(owner);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_verified_save_clears_the_unsaved_dot_before_the_gallery_picture_is_written() {
+        for start in [OwnerFixture::with_gallery, OwnerFixture::with_gallery_on_browser_lanes] {
+            let (dir, backend, mut owner) = controlled_gallery_owner("saved-before-picture", start);
+            create_saved_drawing(&mut owner, "Alpha");
+            owner.settle(64);
+            owner.dispatch(UiAction::Invoke { command: CommandId::AddLayer });
+            assert!(settle_until(&mut owner, |owner| owner.session().state().document_file.modified));
+            let written = backend.thumbnails_written();
+            backend.set_hold_thumbnails(true);
+            owner.dispatch(UiAction::Invoke { command: CommandId::SaveDocument });
+            assert!(settle_until(&mut owner, |_| backend.thumbnail_waits()));
+            assert!(settle_until(&mut owner, |owner| !owner.session().state().document_file.modified), "the file is saved, only its gallery picture is missing");
+            assert!(owner.runtime().gallery.in_flight_writes.is_empty());
+            assert_eq!(capy_layer_count(&dir.join("documents/Alpha.capy")), 3);
+            assert_eq!(backend.thumbnails_written(), written);
+            backend.set_hold_thumbnails(false);
+            assert!(settle_until(&mut owner, |_| backend.thumbnails_written() == written + 1));
+            drop(owner);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
     }
 
     fn capy_files_named(root: &std::path::Path, stem: &str) -> Vec<PathBuf> {

@@ -343,11 +343,33 @@ impl SlopePrograms {
     }
 }
 
+#[derive(Clone, PartialEq)]
+struct BakeKey {
+    id: AssetId,
+    image: Option<layer_core::raster::ContentStamp>,
+}
+impl BakeKey {
+    fn new(id: &AssetId, surface: &PaperSurface) -> Self {
+        let image = match &surface.texture {
+            TextureSource::Image(image) => Some(image.content_version().identity()),
+            TextureSource::Program(_) => None,
+        };
+        Self { id: id.clone(), image }
+    }
+}
+
+struct Baked {
+    key: BakeKey,
+    view: wgpu::TextureView,
+    relief: f32,
+    slope: std::sync::OnceLock<wgpu::TextureView>,
+}
+
 enum Stage {
     Waiting,
     Probing { readback: wgpu::Buffer, state: Arc<AtomicU8>, image: wgpu::TextureView },
     Baking { texture: wgpu::Texture, group: wgpu::BindGroup, next: u32, relief: f32 },
-    Ready { view: wgpu::TextureView, relief: f32 },
+    Ready(Arc<Baked>),
 }
 
 struct ImageInput {texture:wgpu::Texture,uploaded:Vec<bool>,count:usize}
@@ -364,11 +386,14 @@ struct Bake {
     stage: Stage,
     image: Option<ImageInput>,
     wants_slope: bool,
-    slope: Option<wgpu::TextureView>,
 }
 impl Bake {
+    fn baked(&self) -> Option<&Baked> {
+        match &self.stage { Stage::Ready(baked) => Some(baked), _ => None }
+    }
+    fn slope(&self) -> Option<&wgpu::TextureView> { self.baked()?.slope.get() }
     fn complete(&self) -> bool {
-        matches!(self.stage, Stage::Ready { .. }) && (!self.wants_slope || self.slope.is_some())
+        self.baked().is_some() && (!self.wants_slope || self.slope().is_some())
     }
 }
 
@@ -379,6 +404,7 @@ pub(super) struct Recipes {
     empty_image: wgpu::TextureView,
     programs: std::sync::Mutex<Vec<Arc<Programs>>>,
     slope: std::sync::OnceLock<Arc<SlopePrograms>>,
+    baked: std::sync::Mutex<Vec<std::sync::Weak<Baked>>>,
 }
 pub(super) struct Papers {
     recipes: Arc<Recipes>,
@@ -416,7 +442,19 @@ impl Recipes {
             ..Default::default()
         });
         let empty_image = Papers::image_texture(device, [1, 1]).create_view(&Default::default());
-        Self { layout, pipeline_layout, sampler, empty_image, programs: Default::default(), slope: Default::default() }
+        Self { layout, pipeline_layout, sampler, empty_image, programs: Default::default(), slope: Default::default(), baked: Default::default() }
+    }
+
+    fn baked(&self, key: &BakeKey) -> Option<Arc<Baked>> {
+        self.baked.lock().unwrap().iter().filter_map(std::sync::Weak::upgrade).find(|baked| baked.key == *key)
+    }
+
+    fn share(&self, key: BakeKey, view: wgpu::TextureView, relief: f32) -> Arc<Baked> {
+        let baked = Arc::new(Baked { key, view, relief, slope: Default::default() });
+        let mut shared = self.baked.lock().unwrap();
+        shared.retain(|baked| baked.strong_count() > 0);
+        shared.push(Arc::downgrade(&baked));
+        baked
     }
 }
 impl Papers {
@@ -568,10 +606,11 @@ impl Papers {
             usage: wgpu::BufferUsages::STORAGE,
         })?;
         self.bakes.retain(|b| !(matches!(b.stage, Stage::Waiting) && b.priority == priority && priority != startup::BRUSH && priority != startup::STARTUP_BRUSH && b.surface.texture == binding.surface.texture));
-        self.bakes.push(Bake { id: id.clone(), program, surface: binding.surface.clone(), tile, data, priority, startup_generation: generation, used: clock, stage: Stage::Waiting, image: None,
-            wants_slope: false, slope: None });
+        let stage = self.recipes.baked(&BakeKey::new(&id, &binding.surface)).map_or(Stage::Waiting, Stage::Ready);
+        self.bakes.push(Bake { id: id.clone(), program, surface: binding.surface.clone(), tile, data, priority, startup_generation: generation, used: clock, stage, image: None,
+            wants_slope: false });
         while self.bakes.len() > CACHED_BAKES {
-            let Some(oldest) = self.bakes.iter().enumerate().filter(|(_, b)| matches!(b.stage, Stage::Ready { .. } | Stage::Waiting))
+            let Some(oldest) = self.bakes.iter().enumerate().filter(|(_, b)| matches!(b.stage, Stage::Ready(_) | Stage::Waiting))
                 .min_by_key(|(_, b)| b.used).map(|(i, _)| i) else { break };
             self.bakes.remove(oldest);
         }
@@ -608,7 +647,7 @@ impl Papers {
     }
 
     pub fn slope(&self, id: &AssetId) -> Option<&wgpu::TextureView> {
-        self.bakes.iter().find(|b| b.id == *id)?.slope.as_ref()
+        self.bakes.iter().find(|b| b.id == *id)?.slope()
     }
 
     pub fn slope_pipelines(&self, id: &AssetId) -> Vec<Deferred<wgpu::RenderPipeline>> {
@@ -622,7 +661,7 @@ impl Papers {
     }
 
     fn eligible(bake: &Bake, held: Option<&TextureSource>) -> bool {
-        !bake.complete() && (matches!(bake.stage, Stage::Ready { .. }) || held != Some(&bake.surface.texture))
+        !bake.complete() && (matches!(bake.stage, Stage::Ready(_)) || held != Some(&bake.surface.texture))
     }
 
     pub fn awaits_gpu(&self) -> bool {
@@ -665,8 +704,8 @@ impl Papers {
     fn ready_to_step(&self, bake: &Bake) -> bool {
         if matches!(bake.stage, Stage::Waiting) && !Self::image_complete(bake) { return false; }
         if matches!(&bake.stage, Stage::Probing { state, .. } if state.load(Ordering::Acquire) == MAPPING) { return false; }
-        if matches!(bake.stage, Stage::Ready { .. }) {
-            bake.wants_slope && bake.slope.is_none() && self.slope_programs.as_ref().is_some_and(|p| p.ready())
+        if matches!(bake.stage, Stage::Ready(_)) {
+            bake.wants_slope && bake.slope().is_none() && self.slope_programs.as_ref().is_some_and(|p| p.ready())
         } else {
             let program = self.programs.iter().find(|p| p.id == bake.program).expect("prepared paper program");
             program.probe.ready() && program.bake.ready() && self.slope_programs.as_ref().is_some_and(|p| p.height_mip.ready())
@@ -678,7 +717,7 @@ impl Papers {
     }
 
     pub fn view(&self, id: &AssetId) -> Option<&wgpu::TextureView> {
-        self.bakes.iter().find_map(|b| match &b.stage { Stage::Ready { view, .. } if b.id == *id => Some(view), _ => None })
+        self.bakes.iter().find(|b| b.id == *id)?.baked().map(|baked| &baked.view)
     }
 
     pub fn nearest_slope(&self, surface: &PaperSurface, tile: &PaperTile) -> Option<(&wgpu::TextureView, f32)> {
@@ -686,14 +725,14 @@ impl Papers {
         let area = tile.pixels[0] * tile.pixels[1];
         self.bakes.iter()
             .filter(|b| b.surface.texture == surface.texture && orientation(&b.surface, &b.tile) == orientation(surface, tile))
-            .filter_map(|b| Some(((b.tile.pixels[0] * b.tile.pixels[1] / area).ln().abs(), b.slope.as_ref()?,
+            .filter_map(|b| Some(((b.tile.pixels[0] * b.tile.pixels[1] / area).ln().abs(), b.slope()?,
                 if b.tile.turned.is_some() { 1. } else { (b.tile.pixels[0] / tile.pixels[0]) as f32 })))
             .min_by(|a, b| a.0.total_cmp(&b.0))
             .map(|(_, view, stretch)| (view, stretch))
     }
 
     pub fn relief(&self, id: &AssetId) -> Option<f32> {
-        self.bakes.iter().find_map(|b| match &b.stage { Stage::Ready { relief, .. } if b.id == *id => Some(*relief), _ => None })
+        self.bakes.iter().find(|b| b.id == *id)?.baked().map(|baked| baked.relief)
     }
 
     pub fn advance(&mut self, device: &PipelineDevice, queue: &wgpu::Queue, wait: bool, held: Option<&TextureSource>, wake: Option<&Wake>) -> Result<(), GpuRasterError> {
@@ -737,12 +776,12 @@ impl Papers {
 
     fn step(&mut self, index: usize, device: &PipelineDevice, queue: &wgpu::Queue, wait: bool, wake: Option<&Wake>) -> Result<bool, GpuRasterError> {
         if !wait && !self.ready_to_step(&self.bakes[index]) { return Ok(false); }
-        if let Stage::Ready { view, relief } = &self.bakes[index].stage {
-            let bake = &self.bakes[index];
-            let Some(programs) = self.slope_programs.as_ref().filter(|_| bake.wants_slope && bake.slope.is_none()) else { return Ok(false) };
-            let scale = bake.tile.slope_texel_mm().map(|mm| relief * REFERENCE_RELIEF_UM / (mm as f32 * 1000.));
-            let slope = programs.encode(device, queue, view, scale)?;
-            self.bakes[index].slope = Some(slope);
+        let bake = &self.bakes[index];
+        if let Some(baked) = bake.baked() {
+            let Some(programs) = self.slope_programs.as_ref().filter(|_| bake.wants_slope && bake.slope().is_none()) else { return Ok(false) };
+            let scale = bake.tile.slope_texel_mm().map(|mm| baked.relief * REFERENCE_RELIEF_UM / (mm as f32 * 1000.));
+            let slope = programs.encode(device, queue, &baked.view, scale)?;
+            let _ = baked.slope.set(slope);
             return Ok(true);
         }
         let programs = self.programs.iter().find(|p| p.id == self.bakes[index].program).expect("prepared paper program");
@@ -864,9 +903,9 @@ impl Papers {
                 {
                     slope.encode_height_mips(device, queue, texture, levels)?;
                 }
-                Stage::Ready { view: texture.create_view(&Default::default()), relief: *relief }
+                Stage::Ready(self.recipes.share(BakeKey::new(&bake.id, &bake.surface), texture.create_view(&Default::default()), *relief))
             }
-            Stage::Ready { .. } => return Ok(false),
+            Stage::Ready(_) => return Ok(false),
         };
         bake.stage = next;
         Ok(true)
@@ -962,17 +1001,16 @@ impl Papers {
             priority: startup::BRUSH,
             startup_generation: None,
             used,
-            stage: Stage::Ready { view, relief: 1.0 },
+            stage: Stage::Ready(self.recipes.share(BakeKey::new(&id, &binding.surface), view, 1.)),
             image: None,
             wants_slope: false,
-            slope: None,
         });
         Ok(id)
     }
 
     pub(crate) fn read_baked_level0(&self, device: &PipelineDevice, queue: &wgpu::Queue, id: &AssetId) -> (Vec<u8>, [u32; 2]) {
         let bake = self.bakes.iter().find(|b| b.id == *id).expect("baked paper");
-        let Stage::Ready { view, .. } = &bake.stage else { panic!("unfinished bake") };
+        let view = &bake.baked().expect("unfinished bake").view;
         let [width, height] = bake.tile.texels;
         let row = width.div_ceil(256) * 256;
         let readback = device.create_buffer(&wgpu::BufferDescriptor {
@@ -1114,8 +1152,7 @@ mod tests {
             std::thread::yield_now();
         }
         let bake = renderer.papers.bakes.iter().find(|b| b.id == id).unwrap();
-        let Stage::Ready { relief, .. } = &bake.stage else { panic!("unfinished bake") };
-        let (extent, relief) = (bake.tile.texels, *relief);
+        let (extent, relief) = (bake.tile.texels, bake.baked().expect("unfinished bake").relief);
         (read_baked_heights(renderer, &id), extent, relief)
     }
 
@@ -1145,12 +1182,12 @@ mod tests {
         renderer.advance_papers(false,None).unwrap();
         assert_eq!(started(&renderer.papers), [hot], "one bake advances, the most recently requested first");
         renderer.advance_papers(true,None).unwrap();
-        assert!(renderer.papers.bakes.iter().all(|b| matches!(b.stage, Stage::Ready { .. })));
+        assert!(renderer.papers.bakes.iter().all(|b| matches!(b.stage, Stage::Ready(_))));
     }
 
     fn read_baked_heights(renderer: &WgpuRasterizer, id: &AssetId) -> Vec<u8> {
         let bake = renderer.papers.bakes.iter().find(|b| b.id == *id).unwrap();
-        let Stage::Ready { view, .. } = &bake.stage else { panic!("unfinished bake") };
+        let view = &bake.baked().expect("unfinished bake").view;
         let [width, height] = bake.tile.texels;
         let row = width.div_ceil(256) * 256;
         let readback = renderer.device.create_buffer(&wgpu::BufferDescriptor { label: None, size: u64::from(row * height),
@@ -1212,7 +1249,7 @@ mod tests {
         let rough = layer_core::paper::built_in_paper("rough").unwrap().texture.clone().unwrap();
         bake_binding(&mut renderer, scaled(&rough, 1., false));
         let id = renderer.papers.require(&renderer.device, None, &scaled(&rough, 3., false), startup::OTHER).unwrap();
-        let stage = |papers: &Papers| papers.bakes.iter().find(|b| b.id == id).map(|b| match b.stage { Stage::Waiting => 0, Stage::Probing { .. } => 1, Stage::Baking { next, .. } => 2 + next, Stage::Ready { .. } => u32::MAX }).unwrap();
+        let stage = |papers: &Papers| papers.bakes.iter().find(|b| b.id == id).map(|b| match b.stage { Stage::Waiting => 0, Stage::Probing { .. } => 1, Stage::Baking { next, .. } => 2 + next, Stage::Ready(_) => u32::MAX }).unwrap();
         renderer.advance_papers(false,None).unwrap();
         assert_eq!(stage(&renderer.papers), 1);
         assert!(!renderer.papers.submitted.load(Ordering::Acquire), "the probe is still in flight");

@@ -386,6 +386,8 @@ impl Uploads {
 impl WgpuRasterizer {
     async fn submit_capture(&mut self,encoder:submission::CommandEncoder,idle:bool)->Result<(),GpuRasterError> {
         if cfg!(target_arch="wasm32") && !idle && self.uploads.memory_bytes()[1]<=16*1024*1024 {encoder.submit(&self.queue);return Ok(());}
+        #[cfg(test)]
+        if idle {test_support::PassCounts {gpu_waits:1,..Default::default()}.record();}
         encoder.submit_and_wait(&self.device,&self.queue).await.map_err(GpuRasterError::Color)
     }
 }
@@ -2432,7 +2434,7 @@ impl WgpuRasterizer {
         let Some(surface) = layer_core::paper::surface(scene, sheet) else { return Ok(None) };
         let binding = layer_core::paper::PaperBinding { surface: Arc::new(surface), target_offset: [0; 2] };
         let tile = paper::PaperTile::new(&binding.surface)?;
-        let export = self.paper_export.get_or_insert_with(|| self.recipes.paper_export.get_or_init(|| Arc::new(paper::ExportShade::new(&self.device))).clone());
+        let export = self.paper_export.get_or_insert_with(|| self.recipes.paper_export(&self.device));
         let slope = self.papers.slope(&tile.id(&binding.surface))
             .ok_or_else(|| GpuRasterError::Effect("Paper texture was not prepared for export".into()))?;
         let offset = scene.evaluation_offset64();
@@ -3677,6 +3679,9 @@ impl WgpuRasterizer {
     }
     pub(crate) fn decoding(&self,key:&object_image_mips::DecodeKey)->bool {
         self.moving_decode.as_ref().is_some_and(|(_,queue)|queue.decodes(key)) || self.source_results.iter().any(|(_,result,_)|result.decodes(key))
+    }
+    pub(crate) fn decode_outstanding(&self) -> bool {
+        self.held_result_ready() || self.moving_decode.as_ref().is_some_and(|(_,queue)|queue.pending())
     }
     pub(crate) fn image_decode_waiting(&self) -> bool {
         if self.held_result_ready() {return false;}

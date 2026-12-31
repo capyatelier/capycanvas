@@ -4,6 +4,28 @@
 //! and submit each chunk in order before materializing the next one.
 use std::ops::{Deref, DerefMut};
 
+pub(crate) struct Completion {
+    #[cfg(not(target_arch="wasm32"))]
+    result: std::sync::mpsc::Receiver<Result<(),String>>,
+    #[cfg(target_arch="wasm32")]
+    result: futures_channel::oneshot::Receiver<Result<(),String>>,
+}
+impl Completion {
+    pub fn new()->(impl FnOnce(Result<(),String>)+Send+'static,Self) {
+        #[cfg(not(target_arch="wasm32"))]
+        let (sender,result)=std::sync::mpsc::channel();
+        #[cfg(target_arch="wasm32")]
+        let (sender,result)=futures_channel::oneshot::channel();
+        (move|done| {let _=sender.send(done);},Self {result})
+    }
+    pub async fn wait(self,device:&crate::PipelineDevice)->Result<(),String> {
+        #[cfg(not(target_arch="wasm32"))]
+        {crate::raster::wait_mapping(device,&self.result)}
+        #[cfg(target_arch="wasm32")]
+        {let _=device;self.result.await.map_err(|error|error.to_string())?}
+    }
+}
+
 /// A cached GPU value is usable in queue order while its producing commands
 /// are pending. Discarding recorded commands must invalidate the CPU cache key.
 pub(crate) struct CacheWrite {
@@ -422,16 +444,14 @@ impl CommandEncoder {
         index
     }
     pub async fn submit_and_wait(self,device:&crate::PipelineDevice,queue:&wgpu::Queue)->Result<(),String> {
-        #[cfg(not(target_arch="wasm32"))]
-        let (done,completed)=std::sync::mpsc::channel();
-        #[cfg(target_arch="wasm32")]
-        let (done,completed)=futures_channel::oneshot::channel();
-        self.on_submitted_work_done(move|| {let _=done.send(Ok(()));});
+        let completion=self.completion();
         self.submit(queue);
-        #[cfg(not(target_arch="wasm32"))]
-        {crate::raster::wait_mapping(device,&completed)}
-        #[cfg(target_arch="wasm32")]
-        {let _=device;completed.await.map_err(|error|error.to_string())?}
+        completion.wait(device).await
+    }
+    pub fn completion(&self)->Completion {
+        let (done,completion)=Completion::new();
+        self.on_submitted_work_done(move||done(Ok(())));
+        completion
     }
     pub fn on_submitted_work_done(&self,callback:impl FnOnce()+Send+'static) {self.completions.borrow_mut().push(Box::new(callback));}
     pub fn release(&self,textures:impl IntoIterator<Item=wgpu::Texture>) {self.released.borrow_mut().extend(textures.into_iter().map(Released));}

@@ -28,7 +28,9 @@ behind Required, and finally native writeback at Validation. A later Required
 demand (HDR or presenter replacement, open transform, paper lighting or document
 switch) preempts queued brush work, and a brush switch drops unstarted demands
 from the older generation. The physical eraser's own kernels compile at Visible priority and deferred
-watercolor kernels at Ordered priority. The launch cover waits for the drawing
+watercolor kernels at Ordered priority. What a saved picture needs is prepared at
+Ordered priority too, after the brush and before optional tools; its effects at
+Anticipated priority. The launch cover waits for the drawing
 and glass, not the brush. Native document dependencies include the display
 hierarchy's reduction kernels. Transform, warp, region tools and other brushes
 prepare on first use. Unused filter programs retain recipes. Shared pipeline
@@ -231,7 +233,7 @@ and at preview priority, with the relief's own bake, while the Scale preview is
 shown. Paper bakes advance one at a time,
 most urgent first, one step per completed GPU submission, and a newer request
 drops unstarted bakes of the same paper at its priority. While Scale moves, bakes of a paper that already has one wait
-until release.
+until release. Renderers of one factory share finished bakes, so a save or an export takes the canvas's.
 
 Frame readiness covers each batch's actual dependencies. For every distinct
 batch style, `raster_dependencies_ready` requests the style's Paper bake and tip

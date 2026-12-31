@@ -201,6 +201,7 @@ fn an_owner_compiles_while_a_recipe_it_awaits_is_queued_or_running() {
     while completed.try_recv().is_ok() {}
     let batch=scope.batch();
     scope.warm(&Deferred::new(||1u32),Class::Visible,scope.generation());
+    scope.enqueue(Class::Anticipated,||Ok(()));
     assert!(!scope.outstanding(),"speculative warming is not awaited");
     let recipe=Deferred::new(||2u32);
     assert!(!scope.require([&recipe],Class::Required));

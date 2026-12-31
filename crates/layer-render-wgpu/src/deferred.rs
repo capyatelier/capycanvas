@@ -39,6 +39,8 @@ impl<T> Compilation<T> {
 }
 #[cfg(not(target_arch = "wasm32"))]
 fn scoped<T>(device: &wgpu::Device, label: Option<&str>, create: impl FnOnce() -> T) -> Compilation<T> {
+    #[cfg(test)]
+    crate::test_support::PassCounts { compiled: 1, ..Default::default() }.record();
     let build = label.and_then(crate::shader_trail::Build::begin);
     let internal = device.push_error_scope(wgpu::ErrorFilter::Internal);
     let memory = device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
