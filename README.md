@@ -187,7 +187,6 @@ Simulates pressure, paper grain and wet paint as you draw.
 - Kubelka–Munk pigment mixing
 - Lattice Boltzmann watercolor
 - MacCormack advection for sharp pigment edges
-- Dark edges where washes dry
 - Sparse watercolor simulation, paced by measured GPU time
 
 ### ctk, our interface toolkit
