@@ -2927,3 +2927,39 @@ fn stage5_curved_readings_combined_digits_and_color_glyphs() {
         "bitmap emoji 😀 inside combined cell must emit R8 Image draw"
     );
 }
+
+#[test]
+fn spaces_before_the_first_letter_do_not_empty_a_path() {
+    let path = straight_path_frame([0.0, 0.0], [75.0, 0.0], 0);
+    for (words, placed) in [("ABCD", 2), (" ABCD", 3), ("  ABCD", 4), (" ", 1), ("  ", 2)] {
+        let story = plain(words, "Adwaita Sans", "en", |_| {}, WritingMode::HorizontalTb);
+        let made = compose_with(&mut Composer::new(), &story, &path, &shipped_fonts());
+        assert_eq!((made.result.consumed.len, made.result.clusters.len()), (placed, placed as usize), "{words:?}");
+    }
+}
+
+#[test]
+fn a_reading_counts_the_spacing_between_the_letters_of_its_word() {
+    let pair = |base_len, text| ReadingPair { base_len, text: Arc::from(text) };
+    let (whole, split) = ([pair(6, "一二三四五六")], [pair(3, "一二三"), pair(3, "四五六")]);
+    for (writing, axis) in [(WritingMode::HorizontalTb, 0usize), (WritingMode::VerticalRl, 1)] {
+        for (tracking, len, lines) in [(-0.2, 112.0, [0, 2]), (-0.2, 120.0, [1, 1]), (0.2, 118.0, [0, 2]), (0.2, 120.0, [1, 1])] {
+            for (reading, layout, lines) in [(&whole[..], ReadingLayout::Apart, lines[0]), (&split, ReadingLayout::Together, lines[1])] {
+                let story = plain("東京", "Noto Sans CJK JP", "ja", |c| c.tracking = Some(Length::em(tracking)), writing)
+                    .set_reading_range(0, 6, reading, layout)
+                    .unwrap();
+                let frame = if axis == 0 { Frame::box_frame(len, 4000.0) } else { Frame::box_frame(4000.0, len) };
+                let made = compose_with(&mut Composer::new(), &story, &frame, &shipped_fonts());
+                let (mut low, mut high) = (0.0f64, 0.0f64);
+                for cell in aux_clusters(&made) {
+                    low = low.min(cell.origin[axis]);
+                    high = high.max(cell.origin[axis] + cell.advance[axis]);
+                }
+                let placed = made.result.fragments.iter().filter(|line| line.source.aux.is_none()).count();
+                let label = format!("{writing:?} {layout:?} {tracking} em in {len}: {placed} lines, reading {low}..{high}");
+                assert_eq!(placed, lines, "{label}");
+                assert!(low >= -1e-6 && high <= len + 1e-6, "{label}");
+            }
+        }
+    }
+}

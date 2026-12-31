@@ -1,6 +1,5 @@
 use crate::annotations::{
-    ParagraphAnnotations, reading_pair_extra_width_for_unit, unit_eligible_for_emphasis,
-    unit_zhuyin_extra_advance,
+    ParagraphAnnotations, unit_eligible_for_emphasis, unit_zhuyin_extra_advance, widen_for_readings,
 };
 use crate::display::{DisplayChar, ResolvedOrientation};
 use crate::east_asian::{p15_punctuation_inline_advance, p16_gap_beside_latin};
@@ -31,9 +30,27 @@ pub struct UnitMetrics {
     pub sideways_center_shift: f64,
     pub position_scale: f64,
     pub leading: f64,
-    pub reading_pad_before: f64,
-    pub reading_pad_after: f64,
+    pub reading_pad: [f64; 2],
+    pub reading_over: [f64; 2],
     pub zhuyin_extra: f64,
+}
+
+impl UnitMetrics {
+    pub(crate) fn reserve_reading_side(&mut self, side: usize, needed: f64, over: f64) {
+        let reach = needed.max(self.reading_pad[side] + self.reading_over[side]);
+        self.set_reading_pad(side, self.reading_pad[side].max(needed - over));
+        self.reading_over[side] = reach - self.reading_pad[side];
+    }
+
+    pub(crate) fn set_reading_pad(&mut self, side: usize, pad: f64) {
+        self.inline_advance += pad - self.reading_pad[side];
+        self.reading_pad[side] = pad;
+    }
+
+    pub(crate) fn stand_at_line_edge(&mut self, side: usize) {
+        let over = std::mem::take(&mut self.reading_over[side]);
+        self.set_reading_pad(side, self.reading_pad[side] + over);
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -391,8 +408,8 @@ pub fn measure_unit(
         sideways_center_shift: fm.sideways_center_shift,
         position_scale: pos_scale,
         leading,
-        reading_pad_before: 0.0,
-        reading_pad_after: 0.0,
+        reading_pad: [0.0; 2],
+        reading_over: [0.0; 2],
         zhuyin_extra: 0.0,
     }
 }
@@ -413,16 +430,7 @@ pub fn apply_annotation_unit_widths(
             unit_metrics[i].inline_advance += z;
         }
     }
-    let raw_advances: Vec<f64> = unit_metrics.iter().map(|m| m.inline_advance).collect();
-    for (i, um) in unit_metrics.iter_mut().enumerate().take(units.len()) {
-        let (before, after) =
-            reading_pair_extra_width_for_unit(i, units, &raw_advances, annotations, writing);
-        if before > 0.0 || after > 0.0 {
-            um.reading_pad_before = before;
-            um.reading_pad_after = after;
-            um.inline_advance += before + after;
-        }
-    }
+    widen_for_readings(units, unit_metrics, annotations, writing);
 }
 
 fn underline_side_is_right(side: UnderlineSide, lang: &str) -> bool {

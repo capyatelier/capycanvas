@@ -1132,7 +1132,7 @@ fn try_fill_row_at(
                 && (pieces_spec.is_empty()
                     || (target.axis.is_box && sp.units[u_cur].break_before == BreakKind::Emergency));
             let Some((end, ended_hard)) = find_next_line_break(
-                &sp.units, &prep.unit_metrics, u_cur, Some(avail), edge, prep.hanging_stops,
+                &sp.units, &prep.unit_metrics, u_cur, u_cur + 1, Some(avail), edge, prep.hanging_stops,
                 &prep.stop_ink_ends, piece_emergency,
             ) else {
                 continue;

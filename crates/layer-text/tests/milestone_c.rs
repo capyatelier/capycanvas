@@ -5,7 +5,7 @@ use layer_core::authored::{
     PortableId, Resource,
     text::{
         CharStyle, CoverageRef, DigitStyle, Emphasis, EmphasisKind, EmphasisSide, FontDescriptor,
-        Frame, GlyphOrientation, HangingStops, Hyphens, Kerning, Length, OpticalSize, OverlapMode, ParagraphStyle,
+        Frame, GlyphOrientation, HangingStops, Hyphens, Kerning, Length, LineBreaks, OpticalSize, OverlapMode, ParagraphStyle,
         PunctuationWidth, ReadingLayout, ReadingOverhang, ReadingPair, ReadingSpan, ResultDraw,
         Span, SpanBody, StandIn, StepEntry, StepList, Story, TextAlign, TextCase, TextDirection,
         Tag4, TextRange, TextResult, TextState, TreatmentSpan, UnderlineSide, UprightMode, UprightSpan,
@@ -3144,4 +3144,194 @@ fn readings_apart_together_wrap_long_overhang_emphasis_and_overflow() {
         Frame::box_frame(45.0, 26.0),
     );
     assert!(overflowed.consumed.len < "東京今日".len() as u64);
+}
+
+fn square_letters() -> (Composer, MemoryFontSource) {
+    let mut fonts = MemoryFontSource::new();
+    let specs: Vec<SyntheticGlyphSpec> = "あいうえ志東今日、12こころざしとうきょじゅにがつんてぶאבגד"
+        .chars()
+        .map(|ch| SyntheticGlyphSpec { ch, h_adv: 1000, v_adv: 1000, rect: Some([100, 0, 900, 800]) })
+        .collect();
+    let opts = SyntheticFontOpts { family: "Edges".into(), include_vmtx: true, ..Default::default() };
+    fonts.add_font_bytes(build_synthetic_ttf(&opts, &specs), 0, Some("edges"), FontOrigin::Library, false);
+    (Composer::new(), fonts)
+}
+
+fn compose_words((composer, fonts): &mut (Composer, MemoryFontSource), words: &[(&str, &str)], layout: ReadingLayout, para: &ParagraphStyle, writing: WritingMode, frame: &Frame) -> TextResult {
+    let text: String = words.iter().map(|(base, _)| *base).collect();
+    let mut story = Story::plain(
+        &text,
+        FontDescriptor::new(vec![Arc::from("Edges")]),
+        CharStyle { size: Some(20.0), language: Some(Arc::from("ja")), ..CharStyle::new(0) },
+        ParagraphStyle { upright_numbers: Some((2, false)), ..para.clone() },
+        writing,
+    )
+    .unwrap();
+    if words.iter().any(|(_, reading)| !reading.is_empty()) {
+        let pairs: Vec<ReadingPair> = words
+            .iter()
+            .map(|(base, reading)| ReadingPair { base_len: base.len() as u64, text: Arc::from(*reading) })
+            .collect();
+        story = story.set_reading_range(0, text.len(), &pairs, layout).unwrap();
+    }
+    match composer.compose(&ComposeInput::new(Arc::new(story), Arc::new(frame.clone())), fonts, &mut Work::default()) {
+        Outcome::Ready(prop) => prop.result,
+        other => panic!("expected Ready, got {other:?}"),
+    }
+}
+
+fn base_letters(res: &TextResult) -> Vec<(usize, &layer_core::authored::text::ResultCluster)> {
+    res.clusters.iter().enumerate().filter(|(_, c)| c.source.aux.is_none()).collect()
+}
+
+fn base_fragments(res: &TextResult) -> Vec<(u64, std::ops::Range<usize>)> {
+    let ranges = res.fragments.iter().enumerate().filter(|(_, f)| f.source.aux.is_none());
+    ranges.map(|(i, f)| (i as u64, f.source.base.start as usize..f.source.base.end().unwrap() as usize)).collect()
+}
+
+fn assert_readings_keep_to_their_words(label: &str, setup: &mut (Composer, MemoryFontSource), words: &[(&str, &str)], writing: WritingMode, res: &TextResult, rooms: &[[f64; 2]]) {
+    let axis = usize::from(writing != WritingMode::HorizontalTb);
+    let bare_words: Vec<_> = words.iter().map(|&(base, _)| (base, "")).collect();
+    let bare = compose_words(setup, &bare_words, ReadingLayout::Apart, &ParagraphStyle::default(), writing, &Frame::point());
+    let ink_at = |res: &TextResult, cluster: usize| {
+        res.playback.instances.iter().find(|i| i.cluster == Some(cluster as u64)).unwrap().transform.0[4 + axis]
+    };
+    let letters: Vec<_> = base_letters(res)
+        .into_iter()
+        .map(|(i, c)| {
+            let (bare_i, bare_c) = base_letters(&bare).into_iter().find(|(_, b)| b.source == c.source).unwrap();
+            let low = ink_at(res, i) - (ink_at(&bare, bare_i) - bare_c.origin[axis]);
+            (c.fragment, c.source.base, [low, low + 20.0])
+        })
+        .collect();
+    let mut readings: Vec<(Vec<usize>, [f64; 2])> = Vec::new();
+    let mut row_fragment = None;
+    for c in res.clusters.iter().filter(|c| c.source.aux.is_some()) {
+        let (from, to) = (c.source.base.start, c.source.base.end().unwrap());
+        let bases: Vec<usize> = (0..letters.len()).filter(|&i| letters[i].1.start < to && letters[i].1.end().unwrap() > from).collect();
+        let span = [c.origin[axis], c.origin[axis] + c.advance[axis]];
+        match readings.last_mut().filter(|(last, _)| *last == bases || row_fragment == Some(c.fragment)) {
+            Some((word, row)) => {
+                word.extend(bases.into_iter().filter(|i| !word.contains(i)).collect::<Vec<_>>());
+                *row = [row[0].min(span[0]), row[1].max(span[1])];
+            }
+            None => readings.push((bases, span)),
+        }
+        row_fragment = Some(c.fragment);
+    }
+    for (bases, [low, high]) in &readings {
+        assert!(
+            rooms.iter().any(|room| *low >= room[0] - 1e-3 && *high <= room[1] + 1e-3),
+            "{label}: reading {low}..{high} leaves {rooms:?}"
+        );
+        let mut lows: Vec<f64> = bases.iter().map(|&i| letters[i].2[0]).collect();
+        lows.sort_by(f64::total_cmp);
+        assert!(lows.windows(2).all(|w| w[1] - w[0] < 20.0 + 1e-3), "{label}: the word under {low}..{high} is torn apart: {lows:?}");
+        let word_low = bases.iter().map(|&i| letters[i].2[0]).fold(f64::INFINITY, f64::min);
+        let word_high = bases.iter().map(|&i| letters[i].2[1]).fold(f64::NEG_INFINITY, f64::max);
+        assert!((low + high - word_low - word_high).abs() < 2e-3, "{label}: reading {low}..{high} is not over {word_low}..{word_high}");
+        for (i, (fragment, _, [letter_low, letter_high])) in letters.iter().enumerate() {
+            if *fragment == letters[bases[0]].0 && !bases.contains(&i) {
+                let may_cover = if readings.iter().any(|(other, _)| other.contains(&i)) { 0.0 } else { 5.0 };
+                let covered = high.min(*letter_high) - low.max(*letter_low);
+                assert!(covered <= may_cover + 1e-3, "{label}: reading {low}..{high} covers {covered} of {letter_low}..{letter_high}");
+            }
+        }
+    }
+}
+
+const LONG_READING_LINES: [&[(&str, &str)]; 7] = [
+    &[("志", "こころざし"), ("あ", ""), ("い", ""), ("う", ""), ("え", "")],
+    &[("あ", ""), ("い", ""), ("志", "こころざし"), ("う", ""), ("え", "")],
+    &[("あ", ""), ("い", ""), ("う", ""), ("え", ""), ("志", "こころざし")],
+    &[("あ", ""), ("東", "とう"), ("志", "こころざし"), ("い", ""), ("志", "こころざし"), ("東", "とう")],
+    &[("志", "こころざし"), ("志", "こころざし"), ("志", "こころざし")],
+    &[("今日", "きょうきょうと"), ("あ", ""), ("今日", "きょうきょうと"), ("い", "")],
+    &[("12", "じゅうにがつ"), ("あ", ""), ("い", ""), ("12", "じゅうにがつ"), ("う", ""), ("12", "に")],
+];
+const RIGHT_TO_LEFT_LINE: &[(&str, &str)] = &[("אב", "とうきょうと"), ("ג", ""), ("ד", ""), ("אב", "とうきょうと"), ("ג", "")];
+const TWO_READINGS_IN_ONE_CELL: &[(&str, &str)] = &[("1", "いちい"), ("2", "にに"), ("あ", ""), ("い", ""), ("1", "いちい"), ("2", "にに")];
+
+#[test]
+fn a_reading_longer_than_its_word_stays_in_the_box_and_over_its_word() {
+    let mut setup = square_letters();
+    let width_of = |res: &TextResult, fragment: u64, axis: usize| -> f64 {
+        base_letters(res).iter().filter(|(_, c)| c.fragment == fragment).map(|(_, c)| c.advance[axis]).sum()
+    };
+    for (writing, axis, own_line) in [
+        (WritingMode::HorizontalTb, 0usize, RIGHT_TO_LEFT_LINE),
+        (WritingMode::VerticalRl, 1, TWO_READINGS_IN_ONE_CELL),
+    ] {
+        for (words, layout) in LONG_READING_LINES.into_iter().chain([own_line]).flat_map(|w| [(w, ReadingLayout::Apart), (w, ReadingLayout::Together)]) {
+            for (len, alignment, breaks) in (60..=200).step_by(5).flat_map(|len| {
+                [TextAlign::Start, TextAlign::End].into_iter().flat_map(move |a| [LineBreaks::Ordinary, LineBreaks::Even].map(|b| (f64::from(len), a, b)))
+            }) {
+                let label = format!("{writing:?} {words:?} {layout:?} in {len} {alignment:?} {breaks:?}");
+                let para = ParagraphStyle { alignment: Some(alignment), breaks: Some(breaks), ..ParagraphStyle::default() };
+                let frame = if axis == 0 { Frame::box_frame(len, 4000.0) } else { Frame::box_frame(4000.0, len) };
+                let res = compose_words(&mut setup, words, layout, &para, writing, &frame);
+                assert_readings_keep_to_their_words(&label, &mut setup, words, writing, &res, &[[0.0, len]]);
+
+                let mut at = 0usize;
+                let starts: Vec<usize> = words.iter().map(|(base, _)| { at += base.len(); at - base.len() }).collect();
+                let mut alone = |from: usize, to: usize| {
+                    let line = compose_words(&mut setup, &words[from..to], layout, &para, writing, &Frame::point());
+                    width_of(&line, 0, axis)
+                };
+                for (fragment, range) in base_fragments(&res) {
+                    let (from, to) = (starts.partition_point(|&s| s < range.start), starts.partition_point(|&s| s < range.end));
+                    let (width, by_itself) = (width_of(&res, fragment, axis), alone(from, to));
+                    assert!(width <= len + 1e-3, "{label}: line {from}..{to} takes {width}");
+                    assert!((width - by_itself).abs() < 1e-3, "{label}: line {from}..{to} takes {width}, by itself {by_itself}");
+                    if breaks == LineBreaks::Ordinary && to < words.len() && words[to].0 != "2" {
+                        let next = if words[to].0 == "1" { to + 2 } else { to + 1 };
+                        assert!(alone(from, next) > len, "{label}: the next word still fits on line {from}..{to}");
+                    }
+                }
+                if res.consumed.len < at as u64 {
+                    let stopped = starts.partition_point(|&s| (s as u64) < res.consumed.len);
+                    assert!(alone(stopped, stopped + 1) > len, "{label}: stopped before word {stopped}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn a_long_reading_stays_in_its_piece_of_a_row_on_a_path_and_beside_a_hanging_stop() {
+    use layer_core::authored::text::{Exclusion, Operand};
+    use layer_core::authored::vector::{Anchor, FillRule, PathGeometry, Subpath};
+    let shape = |points: &[[f64; 2]], closed| Arc::new(PathGeometry::new(vec![Subpath::new(&points.iter().map(|&p| Anchor::corner(p)).collect::<Vec<_>>(), closed)]).unwrap());
+    let hanging = ParagraphStyle { hanging_stops: Some(HangingStops::WhenNeeded), ..ParagraphStyle::default() };
+    let mut setup = square_letters();
+    for (writing, axis) in [(WritingMode::HorizontalTb, 0usize), (WritingMode::VerticalRl, 1)] {
+        let turned = |[along, across]: [f64; 2]| if axis == 0 { [along, across] } else { [across, along] };
+        for words in LONG_READING_LINES {
+            for len in (60..=200).step_by(5).map(f64::from) {
+                let [w, h] = turned([2.0 * len + 30.0, 4000.0]);
+                let mut split = Frame::box_frame(w, h);
+                let hole = [[len, 0.0], [len + 30.0, 0.0], [len + 30.0, 4000.0], [len, 4000.0]].map(turned);
+                split.exclusions = Some([Exclusion {
+                    operand: Operand::Owned { geometry: shape(&hole, true), rule: FillRule::NonZero, transform: Default::default() },
+                    distance: 0.0,
+                }].into());
+                let res = compose_words(&mut setup, words, ReadingLayout::Apart, &ParagraphStyle::default(), writing, &split);
+                assert_readings_keep_to_their_words(&format!("{writing:?} {words:?} in two pieces of {len}"), &mut setup, words, writing, &res, &[[0.0, len], [len + 30.0, 2.0 * len + 30.0]]);
+
+                let path = Frame::path(shape(&[[0.0, 50.0], [len, 50.0]].map(turned), false));
+                let res = compose_words(&mut setup, words, ReadingLayout::Apart, &ParagraphStyle::default(), writing, &path);
+                assert_readings_keep_to_their_words(&format!("{writing:?} {words:?} on a path of {len}"), &mut setup, words, writing, &res, &[[0.0, len]]);
+            }
+        }
+        for words in [
+            &[("あ", ""), ("東", "とう"), ("志", "こころざし"), ("、", ""), ("い", "")][..],
+            &[("あ", ""), ("い", ""), ("う", ""), ("、", "てんてん"), ("え", "")],
+        ] {
+            for len in (60..=200).step_by(5).map(f64::from) {
+                let [w, h] = turned([len, 4000.0]);
+                let res = compose_words(&mut setup, words, ReadingLayout::Apart, &hanging, writing, &Frame::box_frame(w, h));
+                assert_readings_keep_to_their_words(&format!("{writing:?} {words:?} hanging in {len}"), &mut setup, words, writing, &res, &[[0.0, len]]);
+            }
+        }
+    }
 }

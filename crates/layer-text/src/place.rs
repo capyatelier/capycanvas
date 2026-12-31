@@ -181,7 +181,7 @@ fn assembly_cache_key(para_key: [u64; 2], lines_p: &[PlacedLine], para_start: us
             let UnitMetrics {
                 inline_advance: m_adv, tracking_after: m_trk, ascent: m_asc, descent: m_desc,
                 baseline_shift, sideways_center_shift, position_scale, leading: _,
-                reading_pad_before, reading_pad_after, zhuyin_extra,
+                reading_pad, reading_over, zhuyin_extra,
             } = *metrics;
             let flags = u64::from(*is_trailing_ws)
                 | (u64::from(*bidi_level) << 1)
@@ -191,7 +191,7 @@ fn assembly_cache_key(para_key: [u64; 2], lines_p: &[PlacedLine], para_start: us
                 *unit_index as u64, f(*inline_offset), f(*inline_advance), f(*tracking_after),
                 f(*extra_justify), f(*path_normal_shift), f(m_adv), f(m_trk), f(m_asc), f(m_desc),
                 f(baseline_shift), f(sideways_center_shift), f(position_scale),
-                f(reading_pad_before), f(reading_pad_after), f(zhuyin_extra), flags,
+                f(reading_pad[0]), f(reading_pad[1]), f(reading_over[0]), f(reading_over[1]), f(zhuyin_extra), flags,
             ] { h.u64(v); }
             if let Some(gs) = override_glyphs {
                 h.u64(gs.len() as u64);
@@ -1014,6 +1014,8 @@ fn assemble_lines_into(
                     canon_f64(tan[0] * cell.inline_len),
                     canon_f64(tan[1] * cell.inline_len),
                 ];
+                let [pad_before, pad_after] = pu.metrics.reading_pad;
+                let word_orig = [orig[0] + tan[0] * pad_before, orig[1] + tan[1] * pad_before];
 
                 let primary_face = match &unit.face {
                     Some(inst) => Some(sink.faces_tbl.intern(inst)?),
@@ -1047,7 +1049,7 @@ fn assemble_lines_into(
                     for &(byte_off, cx) in &comb.stop_x_offsets {
                         st.push(CaretStop {
                             offset: (byte_off - byte_shift) as u64,
-                            caret: map_pt(comb_to_frame.map([x_start + cx, pu.metrics.reading_pad_before + 0.5 * comb.em_size])),
+                            caret: map_pt(comb_to_frame.map([x_start + cx, pad_before + 0.5 * comb.em_size])),
                             affinity: CaretAffinity::Downstream,
                         });
                     }
@@ -1202,8 +1204,8 @@ fn assemble_lines_into(
                     UnitKind::Tab | UnitKind::HardBreak => {}
                     UnitKind::Combined(comb) => {
                         let comb_slot = GlyphSlot { in_silhouette: true, ..slot };
-                        let bx = orig[0] + tan[1] * shift_toward_ascent;
-                        let by = orig[1] - tan[0] * shift_toward_ascent;
+                        let bx = word_orig[0] + tan[1] * shift_toward_ascent;
+                        let by = word_orig[1] - tan[0] * shift_toward_ascent;
                         let comb_ink_to_frame = Affine64([tan[1], -tan[0], tan[0], tan[1], bx, by]);
                         let x_start = -0.5 * comb.total_h_advance * comb.compress_x;
                         let y_base = comb.em_size * comb.baseline_y_frac;
@@ -1295,14 +1297,14 @@ fn assemble_lines_into(
                                 writing,
                                 unit.orientation == ResolvedOrientation::VerticalSideways,
                                 pu.path_normal_shift + shift_toward_ascent,
-                                -cell.inline_len * 0.5,
+                                -cell.inline_len * 0.5 + pad_before,
                                 0.0,
                                 sx,
                                 sy,
                             ))
                         } else {
-                            let bx = orig[0] + tan[1] * shift_toward_ascent;
-                            let by = orig[1] - tan[0] * shift_toward_ascent;
+                            let bx = word_orig[0] + tan[1] * shift_toward_ascent;
+                            let by = word_orig[1] - tan[0] * shift_toward_ascent;
                             if unit.orientation == ResolvedOrientation::VerticalSideways {
                                 Affine64([0.0, sx, -sy, 0.0, bx, by])
                             } else {
@@ -1331,14 +1333,14 @@ fn assemble_lines_into(
                                 writing,
                                 unit.orientation == ResolvedOrientation::VerticalSideways,
                                 pu.path_normal_shift + shift_toward_ascent,
-                                -cell.inline_len * 0.5,
+                                -cell.inline_len * 0.5 + pad_before,
                                 0.0,
                                 sx,
                                 sy,
                             ))
                         } else {
-                            let bx = orig[0] + tan[1] * shift_toward_ascent;
-                            let by = orig[1] - tan[0] * shift_toward_ascent;
+                            let bx = word_orig[0] + tan[1] * shift_toward_ascent;
+                            let by = word_orig[1] - tan[0] * shift_toward_ascent;
                             if unit.orientation == ResolvedOrientation::VerticalSideways {
                                 Affine64([0.0, sx, -sy, 0.0, bx, by])
                             } else {
@@ -1388,19 +1390,18 @@ fn assemble_lines_into(
                             let gy_adv = f64::from(g.y_advance) / upem;
 
                             let build_base_m = |adj_dx: f64, adj_dy: f64| -> Affine64 {
-                                let pad_b = pu.metrics.reading_pad_before;
                                 if let Some(sample) = pu.path_sample {
                                     let is_sideways =
                                         unit.orientation == ResolvedOrientation::VerticalSideways;
                                     let (ldx, ldy) = if writing == WritingMode::HorizontalTb || is_sideways {
                                         (
-                                            -cell.inline_len * 0.5 + pad_b + (pen_x + gx_off + adj_dx) * sx,
+                                            -cell.inline_len * 0.5 + pad_before + (pen_x + gx_off + adj_dx) * sx,
                                             (-(pen_y + gy_off) + adj_dy) * sy,
                                         )
                                     } else {
                                         (
                                             (pen_x + gx_off + adj_dx) * sx,
-                                            -cell.inline_len * 0.5 + pad_b + (-(pen_y + gy_off) + adj_dy) * sy,
+                                            -cell.inline_len * 0.5 + pad_before + (-(pen_y + gy_off) + adj_dy) * sy,
                                         )
                                     };
                                     Affine64(curve_cell_transform(
@@ -1414,8 +1415,8 @@ fn assemble_lines_into(
                                         sy,
                                     ))
                                 } else {
-                                    let bx = orig[0] + tan[0] * pad_b + tan[1] * shift_toward_ascent;
-                                    let by = orig[1] + tan[1] * pad_b - tan[0] * shift_toward_ascent;
+                                    let bx = word_orig[0] + tan[1] * shift_toward_ascent;
+                                    let by = word_orig[1] - tan[0] * shift_toward_ascent;
                                     match unit.orientation {
                                         ResolvedOrientation::Horizontal
                                         | ResolvedOrientation::VerticalUpright => Affine64([
@@ -1486,7 +1487,7 @@ fn assemble_lines_into(
                     } else {
                         line.band.descent + line.band.under_underline + lane_h * 0.5
                     };
-                    let center_inline = (cell.inline_len - pu.metrics.zhuyin_extra) * 0.5;
+                    let center_inline = (cell.inline_len + pad_before - pad_after - pu.metrics.zhuyin_extra) * 0.5;
                     let anchor_pt = cell.basis.matrix_local_to_frame().map([center_inline, cross]);
                     let synth_bold = (em_face.synthesis & 1) != 0;
                     let emph_slot = GlyphSlot { cluster: None, in_silhouette: false, stacked: false, ..slot };
@@ -1639,6 +1640,7 @@ fn assemble_lines_into(
                     let (mut low, mut high, mut zhuyin_extra, mut first_orig, mut first_tan) =
                         (f64::INFINITY, f64::NEG_INFINITY, 0.0f64, base_origin, line.tangent);
                     let (mut min_story, mut single_comb, mut hits) = (usize::MAX, None, 0usize);
+                    let mut over = [0.0f64; 2];
                     for (vi, pu) in line.visual_units.iter().enumerate() {
                         let u = &sp.units[pu.unit_index];
                         if u.story_start < b_end && u.story_end > b_start {
@@ -1646,6 +1648,7 @@ fn assemble_lines_into(
                             let p0 = pu.inline_offset;
                             let p1 = p0 + pu.inline_advance + pu.extra_justify;
                             if hits == 0 {
+                                over[0] = pu.metrics.reading_over[0];
                                 first_orig = c.basis.origin;
                                 first_tan = c.basis.inline_dir;
                                 if matches!(u.kind, UnitKind::Combined(_))
@@ -1658,14 +1661,16 @@ fn assemble_lines_into(
                                 single_comb = None;
                             }
                             hits += 1;
+                            over[1] = pu.metrics.reading_over[1];
                             low = low.min(p0);
                             high = high.max(p1);
                             zhuyin_extra = zhuyin_extra.max(pu.metrics.zhuyin_extra);
                             min_story = min_story.min(u.story_start);
                         }
                     }
+                    let word_shift = 0.5 * (over[1] - over[0]);
                     (hits > 0 && high >= low).then_some(BaseSpan {
-                        low, high, zhuyin_extra, first_orig, first_tan, min_story, single_comb,
+                        low: low + word_shift, high: high + word_shift, zhuyin_extra, first_orig, first_tan, min_story, single_comb,
                     })
                 };
 
@@ -2398,7 +2403,7 @@ mod tests {
             metrics: UnitMetrics {
                 inline_advance: 12.0, tracking_after: 1.0, ascent: 14.0, descent: 4.0, baseline_shift: 0.0,
                 sideways_center_shift: 0.0, position_scale: 1.0, leading: 20.0,
-                reading_pad_before: 0.0, reading_pad_after: 0.0, zhuyin_extra: 0.0,
+                reading_pad: [0.0; 2], reading_over: [0.0; 2], zhuyin_extra: 0.0,
             },
             path_sample: None, path_normal_shift: 0.0, override_glyphs: None,
         };
@@ -2427,7 +2432,8 @@ mod tests {
         check("inline_advance", |l| l.visual_units[0].inline_advance = 14.0);
         check("tracking_after", |l| l.visual_units[0].tracking_after = 2.5);
         check("position_scale", |l| l.visual_units[0].metrics.position_scale = 0.65);
-        check("reading_pad_before", |l| l.visual_units[0].metrics.reading_pad_before = 4.0);
+        check("reading_pad", |l| l.visual_units[0].metrics.reading_pad[0] = 4.0);
+        check("reading_over", |l| l.visual_units[0].metrics.reading_over[1] = 4.0);
         check("zhuyin_extra", |l| l.visual_units[0].metrics.zhuyin_extra = 6.0);
         check("sideways_baseline_shift", |l| l.band.sideways_baseline_shift = 2.0);
         check("is_last_line_of_para", |l| l.is_last_line_of_para = false);

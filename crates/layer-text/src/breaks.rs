@@ -1,4 +1,5 @@
 use crate::analyze::{BreakKind, Paragraph};
+use crate::annotations::close_up_together_words;
 use crate::api::{AutoBlockAdjustment, ComposeError, Work};
 use crate::curve::{CurveSample, MeasuredCurve, frame_curve, path_alignment_shift, path_anchor_offset};
 use crate::east_asian::{unit_is_hanging_stop, unit_placed_ink_inline_end};
@@ -255,7 +256,8 @@ pub(crate) fn prepare_para_metrics(
         sp.units
             .iter()
             .map(|u| {
-                if unit_is_hanging_stop(u, &sp.display) {
+                let has_reading = || sp.annotations.reading_pairs.iter().any(|rp| rp.base_start < u.story_end && rp.base_end > u.story_start);
+                if unit_is_hanging_stop(u, &sp.display) && !has_reading() {
                     if has_drawn_edge {
                         unit_placed_ink_inline_end(
                             u,
@@ -309,7 +311,8 @@ pub(crate) fn build_placed_line(
 ) -> PlacedLine {
     let para_style = &story.paragraphs[para.para_style];
     let trimmed_end = logical_trimmed_end(&sp.units, start, end);
-    let visual_raw = reorder_line_visual(sp, unit_metrics, start, end, para.paragraph_level);
+    let avail = measure.map(|w| w - indents.0 - indents.1);
+    let visual_raw = reorder_line_visual(sp, unit_metrics, start, end, para.paragraph_level, avail);
     let mut visual_units: Vec<PlacedUnit> = visual_raw
         .into_iter()
         .map(|(u_idx, lvl, um)| PlacedUnit {
@@ -433,6 +436,7 @@ pub(crate) fn reorder_line_visual(
     start: usize,
     end: usize,
     para_level: u8,
+    avail: Option<f64>,
 ) -> Vec<(usize, u8, UnitMetrics)> {
     if start >= end {
         return Vec::new();
@@ -443,6 +447,15 @@ pub(crate) fn reorder_line_visual(
             (u_idx, u.bidi_level, unit_metrics[u_idx])
         })
         .collect();
+
+    let last_visible = |end: usize| (start..end).rev().find(|&i| is_visible(&shaped.units[i]));
+    let last_stop_hangs = avail.is_some_and(|w| measure_span_trimmed(&shaped.units, unit_metrics, start, end) > w + 1e-6);
+    let last = last_visible(end).and_then(|i| if last_stop_hangs { last_visible(i) } else { Some(i) });
+    items[0].2.stand_at_line_edge(0);
+    if let Some(i) = last {
+        items[i - start].2.stand_at_line_edge(1);
+    }
+    close_up_together_words(&shaped.units[start..end], &mut items, &shaped.annotations.reading_pairs);
 
     for item in items.iter_mut().rev() {
         let u = &shaped.units[item.0];
@@ -467,6 +480,10 @@ pub(crate) fn reorder_line_visual(
         }
     }
     if min_odd <= max_level {
+        for (_, _, um) in items.iter_mut().filter(|(_, lvl, _)| lvl % 2 == 1) {
+            um.reading_pad.swap(0, 1);
+            um.reading_over.swap(0, 1);
+        }
         for lvl in (min_odd..=max_level).rev() {
             let mut i = 0usize;
             while i < items.len() {
@@ -485,24 +502,33 @@ pub(crate) fn reorder_line_visual(
     items
 }
 
+fn is_visible(unit: &Unit) -> bool {
+    !unit.is_whitespace && unit.kind != UnitKind::HardBreak
+}
+
+#[derive(Clone, Copy, Default)]
+struct LineExtent {
+    pen: f64,
+    visible: f64,
+}
+
+impl LineExtent {
+    fn with_unit(self, units: &[Unit], unit_metrics: &[UnitMetrics], start: usize, i: usize) -> Self {
+        let um = &unit_metrics[i];
+        let gap = if i > start { unit_metrics[i - 1].tracking_after } else { um.reading_over[0] };
+        let pen = self.pen + gap + um.inline_advance;
+        let visible = if is_visible(&units[i]) { self.visible.max(pen + um.reading_over[1]) } else { self.visible };
+        Self { pen, visible }
+    }
+}
+
 fn measure_span_trimmed(
     units: &[Unit],
     unit_metrics: &[UnitMetrics],
     start: usize,
     end: usize,
 ) -> f64 {
-    let mut acc = 0.0f64;
-    let mut max_ext = 0.0f64;
-    for i in start..end {
-        if i > start {
-            acc += unit_metrics[i - 1].tracking_after;
-        }
-        acc += unit_metrics[i].inline_advance;
-        if !units[i].is_whitespace && units[i].kind != UnitKind::HardBreak {
-            max_ext = max_ext.max(acc);
-        }
-    }
-    max_ext
+    (start..end).fold(LineExtent::default(), |line, i| line.with_unit(units, unit_metrics, start, i)).visible
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -510,6 +536,7 @@ pub(crate) fn find_next_line_break(
     units: &[Unit],
     unit_metrics: &[UnitMetrics],
     start: usize,
+    first_end: usize,
     measure: Option<f64>,
     box_edge_inline: Option<f64>,
     hanging_stops: HangingStops,
@@ -539,8 +566,7 @@ pub(crate) fn find_next_line_break(
     let max_w = measure.unwrap();
     let mut last_allowed_end: Option<usize> = None;
     let mut last_emergency_end: Option<usize> = None;
-    let mut acc = 0.0f64;
-    let mut max_ext = 0.0f64;
+    let mut line = LineExtent::default();
 
     for i in start..n {
         let u = &units[i];
@@ -548,15 +574,15 @@ pub(crate) fn find_next_line_break(
             return Some((i + 1, true));
         }
 
-        if i > start {
+        if i >= first_end {
             match u.break_before {
                 BreakKind::Allowed => {
-                    if max_ext <= max_w + 1e-6 {
+                    if line.visible <= max_w + 1e-6 {
                         last_allowed_end = Some(i);
                     }
                 }
                 BreakKind::Emergency => {
-                    if allow_emergency && max_ext <= max_w + 1e-6 {
+                    if allow_emergency && line.visible <= max_w + 1e-6 {
                         last_emergency_end = Some(i);
                     }
                 }
@@ -567,23 +593,14 @@ pub(crate) fn find_next_line_break(
             }
         }
 
-        let trk = if i > start {
-            unit_metrics[i - 1].tracking_after
-        } else {
-            0.0
-        };
-        let next_acc = acc + trk + unit_metrics[i].inline_advance;
-        let next_ext = if u.is_whitespace {
-            max_ext
-        } else {
-            max_ext.max(next_acc)
-        };
+        let longer = line.with_unit(units, unit_metrics, start, i);
 
-        if !u.is_whitespace && next_ext > max_w + 1e-6 {
+        if !u.is_whitespace && longer.visible > max_w + 1e-6 {
+            let gap = if i > start { unit_metrics[i - 1].reading_over[1] + unit_metrics[i - 1].tracking_after } else { 0.0 };
             let can_hang = hanging_stops == HangingStops::WhenNeeded
-                && max_ext <= max_w + 1e-6
+                && line.visible <= max_w + 1e-6
                 && stop_ink_ends[i].is_some_and(|ink_end| {
-                    box_edge_inline.is_none_or(|edge| acc + trk + ink_end <= edge + 1e-6)
+                    box_edge_inline.is_none_or(|edge| line.pen + gap + ink_end <= edge + 1e-6)
                 })
                 && (i + 1 == n
                     || units[i + 1].kind == UnitKind::HardBreak
@@ -617,11 +634,10 @@ pub(crate) fn find_next_line_break(
             return None;
         }
 
-        acc = next_acc;
-        max_ext = next_ext;
+        line = longer;
     }
 
-    if max_ext <= max_w + 1e-6 {
+    if line.visible <= max_w + 1e-6 {
         return Some((n, false));
     }
     if let Some(allowed) = last_allowed_end {
@@ -805,6 +821,7 @@ fn find_even_segment_breaks(
             units,
             unit_metrics,
             cur,
+            cur + 1,
             Some(w),
             edge,
             hanging_stops,
@@ -1167,48 +1184,10 @@ fn flow_path(
         });
     }
 
-    let mut end = 0usize;
-    let mut last_allowed_end: Option<usize> = None;
-    let mut last_emergency_end: Option<usize> = None;
-    let mut has_non_ws = false;
-    let mut acc = 0.0f64;
-    let mut max_ext = 0.0f64;
-    for (i, u) in sp.units.iter().enumerate() {
-        if u.kind == UnitKind::HardBreak {
-            end = i + 1;
-            break;
-        }
-        if i > 0 && has_non_ws && max_ext <= avail + 1e-6 {
-            match u.break_before {
-                BreakKind::Allowed => last_allowed_end = Some(i),
-                BreakKind::Emergency => last_emergency_end = Some(i),
-                BreakKind::Forbidden | BreakKind::Hard => {}
-            }
-        }
-        let trk = if i > 0 {
-            unit_metrics[i - 1].tracking_after
-        } else {
-            0.0
-        };
-        let next_acc = acc + trk + unit_metrics[i].inline_advance;
-        let next_ext = if u.is_whitespace {
-            max_ext
-        } else {
-            max_ext.max(next_acc)
-        };
-        if !u.is_whitespace && next_ext > avail + 1e-6 {
-            end = last_allowed_end.or(last_emergency_end).unwrap_or(0);
-            break;
-        }
-        if !u.is_whitespace {
-            has_non_ws = true;
-        }
-        acc = next_acc;
-        max_ext = next_ext;
-        end = i + 1;
-    }
-
-    if end == 0 {
+    let first_letter = sp.units.iter().position(|u| !u.is_whitespace).unwrap_or(0);
+    let Some((end, _)) =
+        find_next_line_break(&sp.units, &unit_metrics, 0, first_letter + 1, Some(avail), None, HangingStops::Off, &[], true)
+    else {
         return Ok(FlowLayout {
             lines: Vec::new(),
             consumed_end: 0,
@@ -1216,7 +1195,7 @@ fn flow_path(
             has_single_letter_line: false,
             path_curve: None,
         });
-    }
+    };
 
     let band = compute_band_metrics(
         &sp.units,
@@ -1231,7 +1210,7 @@ fn flow_path(
     let normal_shift = path_alignment_shift(path_align, flip_normal, band.ascent, band.descent);
 
     let trimmed_end = logical_trimmed_end(&sp.units, 0, end);
-    let visual_raw = reorder_line_visual(sp, &unit_metrics, 0, end, para.paragraph_level);
+    let visual_raw = reorder_line_visual(sp, &unit_metrics, 0, end, para.paragraph_level, None);
     let mut visual_units: Vec<PlacedUnit> = visual_raw
         .into_iter()
         .map(|(u_idx, lvl, um)| PlacedUnit {
@@ -1550,6 +1529,7 @@ pub(crate) fn flow_story_opts(
                     &sp.units,
                     &unit_metrics,
                     cursor,
+                    cursor + 1,
                     avail_inline,
                     edge_inline,
                     hanging_stops,

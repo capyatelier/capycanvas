@@ -5,7 +5,7 @@ use crate::api::{
 use crate::combine::is_punctuation_only_str;
 use crate::display::DisplayChar;
 use crate::fonts::FontSession;
-use crate::metrics::face_line_metrics;
+use crate::metrics::{UnitMetrics, face_line_metrics};
 use crate::shape::{ShapeOutcome, Unit, UnitKind, shape_paragraph_inner};
 use layer_core::authored::text::{
     CharStyle, EmphasisKind, EmphasisSide, ParagraphStyle, ReadingLayout, ReadingOverhang,
@@ -452,104 +452,92 @@ pub fn combined_cell_side_rows<'a>(
         .collect()
 }
 
-pub fn reading_pair_extra_width_for_unit(
-    unit_idx: usize,
+pub fn widen_for_readings(
     units: &[Unit],
-    unit_advances: &[f64],
+    unit_metrics: &mut [UnitMetrics],
     annotations: &ParagraphAnnotations,
     writing: WritingMode,
-) -> (f64, f64) {
+) {
     let is_vert = writing != WritingMode::HorizontalTb;
-    let u = &units[unit_idx];
-    let pad_for = |reading_len: f64,
-                   base_w: f64,
-                   reading_em: f64,
-                   overhang: ReadingOverhang,
-                   rp_is_over: bool,
-                   first_u: usize,
-                   last_u: usize|
-     -> (f64, f64) {
-        let excess = (reading_len - base_w).max(0.0);
-        if excess <= 1e-6 {
-            return (0.0, 0.0);
+    let pairs = &annotations.reading_pairs;
+    let advances: Vec<f64> = unit_metrics.iter().map(|m| m.inline_advance).collect();
+    for (at, rp) in pairs.iter().enumerate().filter(|(_, rp)| is_vert || rp.layout != ReadingLayout::Zhuyin) {
+        let first = units.partition_point(|u| u.story_end <= rp.base_start);
+        let end = units.partition_point(|u| u.story_start < rp.base_end);
+        if first >= end {
+            continue;
         }
-        let needed = match overhang {
-            ReadingOverhang::None => excess,
-            ReadingOverhang::Auto => {
-                let max_per_side = 0.5 * reading_em;
-                let avail = |i: usize| {
-                    let adj = &units[i];
-                    if unit_has_same_side_reading(adj.story_start, adj.story_end, rp_is_over, is_vert, annotations) {
-                        0.0
-                    } else {
-                        max_per_side.min(unit_advances[i] * 0.5)
-                    }
-                };
-                let left = if first_u > 0 { avail(first_u - 1) } else { 0.0 };
-                let right = if last_u + 1 < units.len() { avail(last_u + 1) } else { 0.0 };
-                (excess - (left + right)).max(0.0)
-            }
+        let cell = &units[first];
+        let cell_rows = if matches!(cell.kind, UnitKind::Combined(_)) {
+            combined_cell_side_rows(pairs, cell.story_start, cell.story_end)
+        } else {
+            Vec::new()
         };
-        if needed <= 1e-6 {
-            return (0.0, 0.0);
+        let row = cell_rows
+            .into_iter()
+            .find(|row| row.pairs.iter().any(|&p| std::ptr::eq(p, rp)))
+            .unwrap_or_else(|| CombinedSideRow {
+                is_over: rp.layout == ReadingLayout::Zhuyin || rp.is_over,
+                pairs: vec![rp],
+                total_len: rp.natural_inline_len,
+            });
+        let spacing: f64 = unit_metrics[first..end - 1].iter().map(|m| m.tracking_after).sum();
+        let excess = row.total_len - advances[first..end].iter().sum::<f64>() - spacing;
+        let joined = first.checked_sub(1).filter(|_| at > 0 && continues_reading(&pairs[at - 1], rp) && cell.story_start == rp.base_start);
+        let gap_before = joined.map_or(0.0, |i| unit_metrics[i].tracking_after);
+        if excess.max(excess - gap_before) <= 1e-6 {
+            continue;
         }
-        (
-            if unit_idx == first_u { needed * 0.5 } else { 0.0 },
-            if unit_idx == last_u { needed * 0.5 } else { 0.0 },
-        )
-    };
-
-    if matches!(u.kind, UnitKind::Combined(_)) {
-        let rows = combined_cell_side_rows(&annotations.reading_pairs, u.story_start, u.story_end);
-        if !rows.is_empty() {
-            let (mut before, mut after) = (0.0f64, 0.0f64);
-            for row in rows {
-                let max_em = row.pairs.iter().map(|rp| rp.reading_em).fold(0.0f64, f64::max);
-                let overhang = if row.pairs.iter().any(|rp| rp.overhang == ReadingOverhang::None) {
-                    ReadingOverhang::None
-                } else {
-                    ReadingOverhang::Auto
-                };
-                let (b, a) = pad_for(
-                    row.total_len,
-                    unit_advances[unit_idx],
-                    max_em,
-                    overhang,
-                    row.is_over,
-                    unit_idx,
-                    unit_idx,
-                );
-                before = before.max(b);
-                after = after.max(a);
-            }
-            return (before, after);
-        }
-    }
-
-    let Some(rp) = annotations.reading_pairs.iter().find(|rp| {
-        (is_vert || rp.layout != ReadingLayout::Zhuyin)
-            && rp.base_start < u.story_end
-            && rp.base_end > u.story_start
-    }) else {
-        return (0.0, 0.0);
-    };
-    let (mut base_w, mut first_u, mut last_u) = (0.0f64, usize::MAX, 0usize);
-    for (i, cand) in units.iter().enumerate() {
-        if cand.story_start < rp.base_end && cand.story_end > rp.base_start {
-            base_w += unit_advances[i];
-            first_u = first_u.min(i);
-            last_u = last_u.max(i);
+        let half_excess = 0.5 * excess.max(0.0);
+        let may_overhang = row.pairs.iter().all(|p| p.overhang == ReadingOverhang::Auto);
+        let ends = [
+            (first, first.checked_sub(1), row.pairs[0]),
+            (end - 1, Some(end), row.pairs[row.pairs.len() - 1]),
+        ];
+        for (side, (unit, beside, outer)) in ends.into_iter().enumerate() {
+            let over = beside
+                .filter(|&i| {
+                    may_overhang
+                        && units.get(i).is_some_and(|adj| {
+                            adj.bidi_level == units[unit].bidi_level
+                                && !unit_has_same_side_reading(adj.story_start, adj.story_end, row.is_over, is_vert, annotations)
+                        })
+                })
+                .map_or(0.0, |i| half_excess.min(0.5 * outer.reading_em).min(0.5 * advances[i]));
+            let over = if joined.is_some() && side == 0 { half_excess - (excess - gap_before - half_excess).max(0.0) } else { over };
+            unit_metrics[unit].reserve_reading_side(side, half_excess, over);
         }
     }
-    pad_for(
-        rp.natural_inline_len,
-        base_w,
-        rp.reading_em,
-        rp.overhang,
-        rp.layout == ReadingLayout::Zhuyin || rp.is_over,
-        first_u,
-        last_u,
-    )
+}
+
+fn continues_reading(before: &ShapedReadingPair, pair: &ShapedReadingPair) -> bool {
+    pair.layout == ReadingLayout::Together && before.mark == pair.mark && before.base_end == pair.base_start
+}
+
+pub fn close_up_together_words(units: &[Unit], line: &mut [(usize, u8, UnitMetrics)], pairs: &[ShapedReadingPair]) {
+    for row in pairs.chunk_by(continues_reading) {
+        let (from, to) = (row[0].base_start, row[row.len() - 1].base_end);
+        let word = units.partition_point(|u| u.story_end <= from)..units.partition_point(|u| u.story_start < to);
+        let stands_apart = |u: &Unit| {
+            u.bidi_level != units[word.start].bidi_level
+                || pairs.iter().filter(|p| p.base_start < u.story_end && p.base_end > u.story_start).count() > 1
+        };
+        if row.len() < 2 || word.is_empty() || units[word.clone()].iter().any(stands_apart) {
+            continue;
+        }
+        let letters = &mut line[word];
+        let last = letters.len() - 1;
+        let mut reach = letters[0].2.reading_over[0] + letters[last].2.reading_over[1];
+        for (_, _, um) in letters.iter_mut() {
+            reach += um.reading_pad[0] + um.reading_pad[1];
+            um.set_reading_pad(0, 0.0);
+            um.set_reading_pad(1, 0.0);
+        }
+        for (side, i) in [0, last].into_iter().enumerate() {
+            let um = &mut letters[i].2;
+            um.set_reading_pad(side, 0.5 * reach - um.reading_over[side]);
+        }
+    }
 }
 
 fn unit_has_same_side_reading(
