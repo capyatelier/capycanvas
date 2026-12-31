@@ -610,10 +610,8 @@ cell sizes and spread use square-root mapping for finer control of small values.
 Crystallize assigns each pixel to an irregular cell and copies the native pixel
 at its site. Cell size defaults to 16 px and Stretch to 25%; negative Stretch
 lengthens cells vertically, positive horizontally. Each axis grows by at most
-two. Sites remain within the central half of their grid cells. In normalized
-coordinates, the current cell's site is at most `sqrt(2) × .75` away, whereas
-any site outside the surrounding 3 × 3 grid is at least 1.25 away. Nine fixed
-candidates therefore find the true nearest site; ties use row-major order.
+two. [Nine fixed candidates](../internals/filters.md#crystallize) find the nearest
+site; ties use row-major order.
 Crystallize uses a fixed pattern; its only controls are Cell size and Stretch.
 Scatter saves Variation with every other parameter.
 

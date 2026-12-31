@@ -35,7 +35,8 @@ One page owns the design of each engine.
 | Engine | What its page explains |
 | --- | --- |
 | [Layer composition](internals/rendering.md#incremental-composition) | Damage, cached branches and blend boundaries. |
-| [Filters](reference/runtime-filters.md) | Filter definitions, their color spaces and the renderer passes they use. |
+| [Filter engine](internals/filters.md) | Fusion, region planning, local tone, pattern filters and pacing. |
+| [Filter definitions](reference/runtime-filters.md) | The format of a filter, its color spaces and its import contract. |
 | [Transforms and resampling](internals/transforms.md) | Kernels, splitting large layers, perspective, mesh warp and image objects. |
 | [Vector engine](internals/vectors.md) | Curve fitting, tiled coverage, crossings and faces, erasing and held shapes. |
 | [Text](internals/text.md) | The text model, how fonts, lines and balloon shapes are worked out, and rules for extending it. |

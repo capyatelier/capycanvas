@@ -114,7 +114,7 @@ image or blend pass. Group opacity, masks, clipping and non-normal blends
 remain expression boundaries. Exact and reduced composition share blend formulas
 and document-depth flags, including clipped layers and extended float colors.
 The document blend space invalidates composed branches and selects the shared
-blend formulas. Pointwise effects decode and encode at their fused boundary;
+blend formulas. A fused effect that reads linear light decodes and encodes around itself;
 image-boundary effects receive their declared linear or document-blending inputs.
 Linear effects encode their final output for a perceptual composite; effects
 already operating on encoded values retain that representation.
@@ -361,25 +361,13 @@ before composition. After that frame publishes its backing, the source cache
 acknowledges the same pixels under their new backing identity. Capture-only work,
 restored rasters and external replacements retain normal source invalidation.
 
-Once the view and artwork stop changing, the renderer refines up to sixteen native pages
-per idle submission through the same region executor used by exact queries.
-It reduces the exact composite into the retained display window and overview,
-then updates the adjacent presentation mip. Composition renders into the bounded
-working image and copies each rectangle from its window-relative origin into a
-resident native hierarchy. Pages that fit the image share one command sequence;
-the next page waits for another submission when its combined bounds exceed the
-working image. Neighborhood filters retain a maximum of four pages and prepare the batch's
-combined halo once. Before adding a page, the batch counts output pixels and
-dependency-window pixels per image pass against four pages of pixel work, or
-1.5 times the first page's work when its halo already exceeds that limit.
-One page with its complete halo is the minimum batch. Spatial effects evaluate
-pages separated by a gap in different batches. Without spatial effects, explicit
-page regions fill the bounded working image. The image allowance can also reduce it.
-Only one refinement batch may remain in flight. Idle comparisons include fill
+Once the view and artwork stop changing, the renderer composes exact pages outward
+from the center of the view, as far as the frame's work allowance reaches. [Exact
+pages at rest](../internals/filters.md#exact-pages-at-rest) explains the order and
+the cost estimate. Idle comparisons include fill
 visibility and opacity, so unchanged constant-fill contributions do not enqueue
-empty work behind that batch.
-Fresh artwork can prepare and submit behind that batch without waiting
-for its completion. Required raster work keeps submission backpressure, and
+empty work. Fresh artwork can prepare and submit without waiting for refinement to
+complete. Required raster work keeps submission backpressure, and
 each held batch owns its completion token. Dependent painting still waits for
 Healing publication.
 Intermediate idle batches do not require a present; completion and new

@@ -1211,19 +1211,11 @@ for implementing a filter.
 
 ## Shader fusion and intermediate images
 
-A pointwise adjustment computes each output pixel from the input at that position.
-Compatible chains of these adjustments are fused into one shader invocation by
-the compute or fragment variants in
-[`effects.rs`](../../crates/layer-render-wgpu/src/effects.rs). Each adjustment can
-consume the previous one's result without writing it to a texture first. Ordinary
-aligned masks can be sampled in the same shader, preserving each effect's mask,
-opacity and blend rules. Binding limits and incompatible operations can split a
-chain into separate passes.
-
-This reduces intermediate allocations, memory traffic and pass setup. Some
-composition steps can also be folded into the effect shader, and tile draws that
-share an attachment can share a render pass. Fusion changes execution, not the
-order or scope of the layer operations.
+[Filter engine](filters.md) explains how chains of filters fuse into one shader, how
+regions are planned and how filter work is paced. Some composition steps can also be
+folded into the effect shader, and tile draws that share an attachment can share a
+render pass. Fusion changes execution, not the order or scope of the layer
+operations.
 
 Filters that sample neighboring pixels need a different path. The
 [image-stage implementation](../../crates/layer-render-wgpu/src/scene_images.rs)

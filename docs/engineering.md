@@ -119,9 +119,9 @@ adjustments only need the pixel they are changing. For a chain of those we gener
 one WGSL shader that calls each filter in turn, applies its mask and opacity, and
 writes once: 2 MiB.
 
-The shader is keyed by the list of filters and the blend space. Slider values live
-in a buffer, so dragging one never compiles anything. Adding or reordering a
-filter does.
+The shader is keyed by the list of filters, the blend space and whether every filter
+blends Normal. Slider values live in a buffer, so dragging one never compiles
+anything. Adding or reordering a filter does.
 
 A blur ends the fused chain, because its neighbors must exist in a texture before
 it runs. The renderer then walks the dependency graph backward and grows the
@@ -129,9 +129,10 @@ requested region by each filter's reach. Reaches add along a chain, and parallel
 branches take the largest.
 
 Painting and filters work in linear light, but artists expect 50% black over white
-to look middle gray. Documents set to Perceptual blend encoded values. The
-conversion happens at the edges of a fused chain, and each shader is compiled once
-per blend space rather than branching on every pixel.
+to look middle gray. Documents set to Perceptual blend encoded values. A
+filter that models light decodes its input and encodes its result inside the fused
+shader, and each shader is compiled once per blend space rather than branching on
+every pixel.
 
 ### From pen to glass
 
@@ -149,7 +150,7 @@ panels included, before it is copied over. Panning and zooming use the ordinary
 swapchain, because a tear across the whole picture is easy to see.
 
 More: [incremental composition](internals/rendering.md#incremental-composition),
-[shader fusion](internals/rendering.md#shader-fusion-and-intermediate-images),
+[filters](internals/filters.md),
 [blend space](internals/rendering.md#blend-space), [color](internals/color.md),
 [transforms](internals/transforms.md),
 [stroke feedback](reference/instant-stroke-feedback.md) and
