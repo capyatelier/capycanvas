@@ -360,9 +360,93 @@ def spacing():
     s.save('stroke-input-spacing.svg')
 
 
+def motion_kernel(amount, expression, rate=240):
+    a = amount ** .01
+    cutoff = rate * (1 - a) + a / 16
+    wanted = rate / cutoff * (1 + 7 * expression)
+    size = min(1024, max(2, 2 ** math.ceil(math.log2(math.ceil(wanted)))))
+    span = min(wanted, size - 1)
+    index = np.arange(int(span))
+    phase = 2 * math.pi * index / span
+    window = .35875 - .48829 * np.cos(phase) + .14128 * np.cos(2 * phase) - .01168 * np.cos(3 * phase)
+    taps = np.sinc((index + 1 - span / 2) * 2 * cutoff / rate) * window
+    centered = np.fft.fftshift(np.fft.irfft(np.abs(np.fft.rfft(taps, size)), size))
+    return np.arange(size) - size // 2, centered / centered.sum()
+
+
+def reflected(values, reach):
+    head = 2 * values[0] - values[reach:0:-1]
+    tail = 2 * values[-1] - values[-2:-reach - 2:-1]
+    return np.concatenate([head, values, tail])
+
+
+def destepped(points, support=12):
+    gaps = np.r_[0, np.hypot(*np.diff(points, axis=0).T)]
+    arc, result = np.cumsum(gaps), points.astype(float).copy()
+    for index in range(1, len(points) - 1):
+        radius = min(support, arc[index] - arc[0], arc[-1] - arc[index])
+        away = arc - arc[index]
+        near = np.abs(away) <= radius
+        weight = 1 - np.abs(away[near]) / (radius + 1)
+        if near.sum() < 4:
+            continue
+        powers = np.stack([away[near] ** power for power in range(3)], 1)
+        fit = np.linalg.solve(powers.T @ (weight[:, None] * powers), powers.T @ (weight[:, None] * (points[near] - points[index])))
+        along = fit[1] / np.hypot(*fit[1])
+        shift = fit[0] @ along, fit[0] @ np.array([-along[1], along[0]])
+        shift = np.clip(shift[0], -math.sqrt(.5), math.sqrt(.5)), np.clip(shift[1], -.5, .5)
+        scale = np.clip((4 - max(gaps[index], gaps[index + 1])) / 2, 0, 1)
+        result[index] += scale * (along * shift[0] + np.array([-along[1], along[0]]) * shift[1])
+    return result
+
+
+def ordered():
+    s = Svg(880, 262, 'Filters of imported brushes', 'Left, two centered smoothing kernels, one plain and one longer that keeps more of the shape. Middle, samples reflected through the end point so that the smoothed line still ends there. Right, whole-pixel samples and the smooth line fitted through them.')
+    for card, name in enumerate(('Motion', 'Ends', 'Pixel steps')):
+        s.rect(card * 300, 0, 280, 262)
+        s.head(card * 300 + 20, 34, name)
+    for expression, tone, width in ((0, 'mid', 2.5), (1, 'accent', 3)):
+        offset, weights = motion_kernel(.08, expression)
+        shown = np.abs(offset) <= 72
+        s.path(polyline(np.stack([140 + offset[shown] * 1.66, 208 - weights[shown] / weights.max() * 142], 1)), tone, width=width)
+    s.path('M20 208H260', 'pale', width=1.5)
+    for at in (-60, 0, 60):
+        s.text(140 + at * 1.66, 236, f'{at / .24:.0f} ms'.replace('-', '−') if at else '0', 14, 'soft', 400, 'middle')
+
+    rng = np.random.default_rng(5)
+    along = np.linspace(0, 1, 22)
+    samples = np.stack([330 + 150 * along, 206 - 92 * along ** 1.7], 1) + rng.normal(0, 3.4, (22, 2))
+    reach = 7
+    extended = reflected(samples, reach)
+    smooth = np.stack([np.convolve(extended[:, axis], np.ones(2 * reach + 1) / (2 * reach + 1), 'valid') for axis in range(2)], 1)
+    assert np.allclose(smooth[-1], samples[-1]) and np.allclose(smooth[0], samples[0])
+    for x, y in samples:
+        s.dot(x, y, 3.2, 'mid')
+    for x, y in extended[-reach:]:
+        ring(s, x, y, 3.4, 'mid', 'card', 1.6)
+    s.path(polyline(smooth), 'accent', width=3)
+    s.dot(*samples[-1], 5.5, 'hot')
+
+    x = np.arange(0, 25)
+    points = np.stack([x, np.round(9.4 - 6.8 * np.sin(x / 11.5) - x * .06)], 1)
+    dense = [points[0]]
+    for point in points[1:]:
+        while np.hypot(*(point - dense[-1])) > 1.5:
+            dense.append(dense[-1] + np.sign(point - dense[-1]) * [0, 1])
+        dense.append(point)
+    points = np.array(dense)
+    placed = lambda values: np.stack([622 + values[:, 0] * 9.8, 74 + values[:, 1] * 15.5], 1)
+    s.path(polyline(placed(points)), 'mid', width=2)
+    for px, py in placed(points):
+        s.dot(px, py, 3.2, 'mid')
+    s.path(polyline(placed(destepped(points))), 'accent', width=3)
+    s.save('stroke-input-ordered.svg')
+
+
 if __name__ == '__main__':
     tail()
     smoothing()
+    ordered()
     print(prediction())
     frames()
     spacing()

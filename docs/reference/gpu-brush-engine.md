@@ -75,10 +75,9 @@ Readiness keys include the blend mode, which selects the material module;
 returning to a blend reuses its prepared pipelines.
 The selected pipeline is prepared before pen-down:
 
-- dry analytic paint or erase uses an instanced graphics pass and fixed-function
-  blending in a Linear light document;
+- dry paint and erase run in compute kernels over the tiles a batch touches;
 - a single-mask dry brush uses one filtered R8 sample;
-- grain brushes use a separate bounded textured-coverage pipeline;
+- grain brushes use a separate kernel;
 - a destination-aware step uses a source/destination GPU pass over its affected
   pages.
 
@@ -292,8 +291,8 @@ inside `layer-render-wgpu`.
 
 ## Ordering and batching
 
-Dry contacts may be instanced together because fixed-function blending preserves
-their draw order.
+Dry contacts are [sorted into tiles](../internals/stamps.md) in stroke order, and each
+tile applies its own contacts in that order.
 Smudge contacts are reverse-composed in deterministic chunks of at most six;
 distance-normalized influence keeps strength stable when spacing changes, while
 short chunks bound the visual approximation to sequential destination feedback.

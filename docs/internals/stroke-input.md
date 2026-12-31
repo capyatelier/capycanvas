@@ -130,6 +130,59 @@ further samples, so the preview leaves the committed line with the same position
 tangent and curvature. Up to strength 10 the whole forecast is shown. Above it,
 the forecast is shortened as the smoothing delay grows.
 
+## Filters of imported brushes
+
+<p align="center"><img src="../assets/engine/stroke-input-ordered.svg" width="880" alt="Left, two centered kernels, a short one and a longer one with side lobes. Middle, samples reflected through the end point, where the smoothed line still ends. Right, whole-pixel samples and the line fitted through them."></p>
+
+Some brush files carry settings for input filters of their own. Such a brush runs
+its samples through these four stages, in this order, instead of the convolution
+above.
+
+**Motion** resamples the input at 240 Hz for a pen and 120 Hz for a finger or mouse,
+then applies a windowed sinc. With *R* that rate, *m* the amount and *e* the
+expression setting:
+
+```text
+f  = R(1 − m^0.01) + m^0.01/16  Hz                cutoff
+hᵢ = sinc(2f(i + 1 − L/2)/R) · blackmanHarris(i/L)      L = (R/f)(1 + 7e)
+k  = F⁻¹(|F(h)|) / Σ                              at most 1,024 taps
+```
+
+Taking the magnitude of the spectrum removes the phase, so the kernel is centered and
+doesn't shift the line along the stroke. A higher *e* gives a longer window and a
+steeper cutoff, which keeps more of the gesture at the same cutoff.
+
+**Streamline** eases position and pressure toward each sample:
+
+```text
+x ← x + (sample − x)·(1 − r^(R·Δt))      r = 0.96 s^(1/8)     position
+                                         r = 0.999 p^(1/16)   pressure
+```
+
+The small exponents put most of a slider's effect near its low end. A queue holds
+back the newest 50 ms. When the stroke ends, the easing over those samples rises
+toward 1, and the line arrives at the pen.
+
+**Stabilization** is a centered mean of 2*h* + 1 samples, *h* = ⌊120·*a*^2.2⌋ for the
+amount *a*.
+
+A centered filter needs samples past both ends of the stroke. They are made by point
+reflection, *x*(*n* + *i*) = 2*x*(*n*) − *x*(*n* − *i*). Every pair then averages to the
+end point, so the smoothed line starts and ends exactly at the pen. Repeating the last
+sample instead would pull the end back into the stroke.
+
+**Pixel steps** come last. A mouse reports whole pixels, and a slow diagonal becomes a
+staircase that the stages above follow when they are set low. Within 12 screen pixels
+of a point, a quadratic in arc length is fitted to the path with triangular weights,
+and the point moves to its value there. The move is limited to what rounding can cause:
+half a pixel across the path and √½ along it. It fades out as samples get 2 to 4 px
+apart.
+
+A centered filter isn't known until later samples arrive, so the preview runs the same
+stages on a copy, adds the forecast and drains them. The queues store full blocks of 64
+samples behind shared pointers, which makes the copy independent of the stroke's
+length.
+
 ## A forecast with an error budget
 
 <p align="center"><img src="../assets/engine/stroke-input-prediction.svg" width="880" alt="Left, samples of a pen that has started to turn. A 128 ms fit misses them, and a 64 ms fit follows them and continues ahead of the pen inside a widening band. Right, the standard deviation of the forecast grows with time and is cut where it crosses the budget."></p>
@@ -170,6 +223,10 @@ shorter window can move that stop closer only if every window from the chosen on
 down shows a deceleration of more than two standard deviations. The same
 two-sigma test on the newest three reports alone fires on about 2% of the frames
 of steady motion, and each false alarm pulls the tip back for one frame.
+
+A shorter horizon applies at once. A longer one is approached by 1 − e^(−Δ*t*/*T*) per
+sample, *T* being the look-ahead asked for, so the tip doesn't jump out again after a
+turn.
 
 **What is drawn.** Inside that horizon the path comes from a quadratic fitted to
 the last 40 ms, and it looks about 0.36 rad into a turn at most. To keep the tail
@@ -307,6 +364,7 @@ follow = 1 − exp(−Δt · min(φ/15°, 1) / 40 ms)
 | Committing, previews and pen-up | [canvas.rs](../../crates/layer-engine/src/canvas.rs) |
 | Late sensor values | [corrections.rs](../../crates/layer-engine/src/corrections.rs) |
 | Smoothing | [curve.rs](../../crates/layer-engine/src/brush/smoothing/curve.rs), [preview.rs](../../crates/layer-engine/src/brush/smoothing/preview.rs) |
+| Filters of imported brushes | [ordered_filter.rs](../../crates/layer-engine/src/brush/ordered_filter.rs), [brush_options.rs](../../crates/layer-core/src/brush_options.rs) |
 | Prediction | [feedback.rs](../../crates/layer-engine/src/feedback.rs), [motion_fit.rs](../../crates/layer-engine/src/feedback/motion_fit.rs), [local_motion.rs](../../crates/layer-engine/src/feedback/local_motion.rs), [output.rs](../../crates/layer-engine/src/feedback/output.rs) |
 | Contact spacing | [brush.rs](../../crates/layer-engine/src/brush.rs) |
 | Tapers | [taper.rs](../../crates/layer-engine/src/brush/taper.rs) |

@@ -257,7 +257,7 @@ for growing or shrinking. Where the two networks disagree over an area, *w* = 0.
 Every term of the loss is weighted by *w*. For one guess with *p* = σ(*M*):
 
 ```math
-L_g = 20\,\overline{|p-t|^2\,\mathrm{BCE}(p,t)} \;+\; 1 - \frac{2\sum pt + 1}{\sum p + \sum t + 1} \;+\; \overline{\mathrm{BCE}(p,t)}_{\,\text{points}}
+L_g = 20\,\mathrm{mean}\big(|p-t|^2\,\mathrm{BCE}(p,t)\big) \;+\; 1 - \frac{2\sum pt + 1}{\sum p + \sum t + 1} \;+\; \underset{\mathrm{points}}{\mathrm{mean}}\ \mathrm{BCE}(p,t)
 ```
 
 The first two terms, focal and Dice, see the *S*/4 grid, where a thin gap hardly
@@ -303,13 +303,14 @@ target at distance *d* from an outline and the loss are
 
 ```math
 g(d) = e^{-(d/0.8)^2/2} \qquad
-L = \overline{\mathrm{BCE}}_{|d|<1.5} + \overline{\mathrm{BCE}}_{1.5 \le |d| < 14} + 0.5\,\overline{\mathrm{BCE}}_\mathrm{inside} + 0.2\,\overline{\mathrm{BCE}}_\mathrm{outside}
+L = B_{|d|<1.5} + B_{1.5 \le |d| < 14} + 0.5\,B_\mathrm{inside} + 0.2\,B_\mathrm{outside}
 ```
 
-*Inside* and *outside* are the pixels at least 14 px from the outline. Each band has
-its own average because outline pixels are a tiny share of a picture. A mark
-inside an object is a fold or a stripe and weighs more than one outside, where
-other objects have outlines that this label doesn't show.
+*B* is the mean cross-entropy over one band of pixels, and *inside* and *outside*
+are those at least 14 px from the outline. Each band has its own mean because
+outline pixels are a tiny share of a picture. A mark inside an object is a fold or
+a stripe and weighs more than one outside, where other objects have outlines that
+this label doesn't show.
 
 In one row of the lasso's strip, let *q* be the map's peak divided by 0.3 and
 capped at 1, and *m* the map divided by the average peak of nearby rows. The map

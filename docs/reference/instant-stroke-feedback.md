@@ -69,10 +69,8 @@ preview state      = replay(provisional tail, fork(stable checkpoint))
 Each update discards the old branch, commits newly finalized contacts, and
 replays the bounded tail from the new checkpoint. Current destination-aware GPU
 preview reads committed coverage, carries color within the provisional batch,
-and writes only private color pages. Watercolor previews sample same-layer committed pigment, use private
-coverage/color/wetness page pairs, receive the same three transport stages,
-and use the same live composition edge. Only the material-state damage halo is
-copied into the recyclable wetness pages.
+and writes only private color pages. Watercolor has no preview of its own: a predicted
+contact adds nothing to the [wash](../internals/watercolor.md), which keeps flowing.
 Preview deliberately does not advance the committed paint load or deposit
 persistent material state. Future time-evolving water/pigment fields must gain
 equivalent private preview state.

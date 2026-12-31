@@ -29,11 +29,10 @@ stroke ID.
 
 ## GPU raster
 
-`layer-render-wgpu` uploads the contiguous contacts once. One four-vertex
-instanced quad bounds each rotated contact. The fragment stage either evaluates
-analytic elliptical coverage or samples a filterable `R8Unorm` tip. An explicit
-textured-dry pipeline handles moving/canvas grain without adding texture work to
-ordinary ink. Contacts outside the ellipse are discarded.
+`layer-render-wgpu` uploads the contiguous contacts once, sorts them into the tiles
+they touch and paints them in [compute kernels](internals/stamps.md). A kernel either
+evaluates analytic elliptical coverage or samples an `R8Unorm` tip. Brushes with grain
+have their own kernel, so ordinary ink does no texture work.
 
 Ordinary contact accumulation is:
 
