@@ -45,7 +45,7 @@ One page owns the design of each engine.
 | [Text](internals/text.md) | The text model, how fonts, lines and balloon shapes are worked out, and rules for extending it. |
 | [Color](internals/color.md) | Encoded tiles, ICC grids, print proofs, HDR on any screen and the picker's gamut edge. |
 | [Photo codecs](internals/portable-color.md) | Formats, memory limits and ICC compatibility rules. |
-| [Shader startup](internals/shared-shader-readiness.md) | Which pipelines must be ready before a tool accepts input. |
+| [Shader startup](internals/shader-startup.md) | What the app waits for, one compile queue, broader stand-in kernels and pipelines saved between runs. |
 
 ### Brushes and editing
 
@@ -88,6 +88,7 @@ One page owns the design of each engine.
 | [Brush recipe](reference/brush-recipe.md) | Every brush setting, its range and its default. |
 | [Liquify contract](reference/liquify.md) | Session and history rules, input behavior and acceptance criteria. |
 | [GPU brush stages](reference/gpu-brush-engine.md) | Read and write rules for brushes that depend on the canvas, and Dither's stored state. |
+| [Shader readiness](internals/shared-shader-readiness.md) | What each feature must prepare before it draws, and what hosts must do. |
 | [Contact brushes](internals/contact-brush-engine.md) | Preset values, pen-down, previews and shader variants of dry brushes and nibs. |
 | [Dab layout and raster rules](brush-renderer.md) | The record a dab passes to the GPU. |
 | [Photo adjustments](reference/photo-adjustments.md) | The equations behind each adjustment. |

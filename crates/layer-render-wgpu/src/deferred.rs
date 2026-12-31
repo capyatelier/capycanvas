@@ -1,4 +1,4 @@
-//! In-process pipeline recipes. No disk cache; each device starts uncompiled.
+//! In-process pipeline recipes.
 use std::sync::{Arc, Mutex, OnceLock};
 
 /// Recipes choose the native/immediate API or a real browser compilation

@@ -120,7 +120,7 @@ its temporary input, output and diagnostics are anonymous files in the existing
 temp folder. Managed paper reloads continue to use their local PNG reader.
 
 On adapters with pipeline-cache support, the native process GPU loads and saves
-its pipeline cache in `shaders/`, one checked file per backend, GPU and driver, kept across app updates and rewritten
+its [pipeline cache](shader-startup.md#what-a-restart-repeats) in `shaders/`, one checked file per backend, GPU and driver, kept across app updates and rewritten
 after idle. Entries are reused for unchanged shaders and compilers; unreadable
 or foreign data is discarded. Metal has no pipeline cache in wgpu, so Apple
 relies on the system shader cache and writes no file there.

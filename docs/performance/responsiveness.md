@@ -36,8 +36,8 @@ These timings predate the caption delay and external-interaction follow-ups.
 Startup prepares the document and selected brush, then the physical eraser. Other brushes,
 transform and warp prepare on first use and retain their shader handles. The
 reference-tier startup and first-use rows remain unqualified for this policy.
-The historical measurements below predate removal of the app's opaque driver
-pipeline-cache persistence. Cold and repeated-process startup need fresh
+The historical measurements below predate the app's current [saved
+pipelines](../internals/shader-startup.md#what-a-restart-repeats). Cold and repeated-process startup need fresh
 reference-tier measurements; driver-owned caches remain outside app control.
 On 2026-10-25, the deleted GTK app at `0e35d2beb` stalled before canvas readiness when a cold
 backdrop deferred its display recipes. Admitting those recipes before submission

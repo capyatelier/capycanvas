@@ -1543,12 +1543,8 @@ feature requirements.
 ## Startup
 
 GPU preparation is staged so the platform can display its controls first.
-Startup prepares the canvas, then the open document, then the selected brush; the
-physical eraser compiles right after, and unused brushes and filters compile on first use
-([shader readiness](shared-shader-readiness.md)). Required
-dependencies are ready before drawing uses them, so pipeline creation never lands
-in a small stroke update. A contact that begins before its brush is ready follows
-the shared input admission policy.
+[Shader startup](shader-startup.md) explains the order, and [shader
+readiness](shared-shader-readiness.md) what each feature must prepare.
 Frame admission includes the display-scale recipes used by the first backdrop.
 They prepare before its submission, allowing hosts to present that backdrop
 before starting document and brush preparation.
@@ -1564,10 +1560,7 @@ Headless capture compiles the dependencies its requested regions execute.
 Creating a read-only snapshot does not compile paint-publication kernels.
 Interactive brush readiness still prepares those kernels before accepting paint.
 
-On Web, GPU initialization waits for the workspace (at most 1 s), and pipelines
-are created through the asynchronous WebGPU APIs, a few at a time: synchronous
-creation blocks Chrome's GPU process and display callbacks even when JavaScript
-yields between jobs. Each recipe shares one asynchronous preparation result;
+On Web, GPU initialization waits for the workspace (at most 1 s). Each recipe shares one asynchronous preparation result;
 encoding requires that result to be ready. Edits wait in the existing ordered
 input queue, and snapshot jobs prepare their dependencies before encoding.
 The Web `--pipeline-readiness` journey checks this contract on page and worker

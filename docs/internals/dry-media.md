@@ -260,7 +260,7 @@ sections.
 
 Shaders are compiled per tip shape, degree of recess, small tips, completions and
 one-color batches. Each page uses the smallest variant that covers the contacts on
-its list. If that one is still compiling, a ready variant with more features takes
+its list. If that one is [still compiling](shader-startup.md#drawing-with-a-broader-kernel), a ready variant with more features takes
 its place.
 
 ## Nibs without grain

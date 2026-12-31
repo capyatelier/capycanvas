@@ -1,9 +1,11 @@
-# Shared shader readiness
+# Shader readiness contract
 
 [Editor internals](README.md)
 
-Every host uses the same demand-driven dependency tracking and input admission
-policy in `layer-render-wgpu`.
+[Shader startup](shader-startup.md) explains the two gates, the compile queue,
+kernel variants and saved pipelines. This page lists what each feature must prepare
+and what hosts must do. Every host uses the same dependency tracking and input
+admission policy in `layer-render-wgpu`.
 
 Compiler failures retain the first reported cause, including a native worker's
 panic payload. Dry-material labels identify the target, shader entry, operation
@@ -18,11 +20,11 @@ failures on pipelines requested by a later transform frame.
 
 ## Order
 
-Every host declares startup dependencies in one batch and generation advance:
-full presenter glass (base plus quarters for glass themes; base Required with
-quarters warmed at Ordered for opaque or high-contrast themes), then the drawing display set (scene,
-display effects, paper lighting and the current lit/unlit viewport pipeline),
-then live transform and retouch, then the selected brush's stroke kernels,
+Every host declares startup dependencies in one batch and generation advance: the
+drawing display set (scene, display effects, paper lighting and the current
+lit/unlit viewport pipeline), then presenter glass (base plus quarters for glass
+themes; base Required with quarters warmed at Ordered for opaque or high-contrast
+themes), then live transform and retouch, then the selected brush's stroke kernels,
 helpers, masks and brush papers in a generation-scoped startup-brush class
 behind Required, and finally native writeback at Validation. A later Required
 demand (HDR or presenter replacement, open transform, paper lighting or document
@@ -62,15 +64,13 @@ entries with the same captured contact flags. Vertex bounds remain dynamic.
 Native paint requires tile decoding before document readiness, including drawings
 without imported images: restoration and Undo consume that same decoder.
 
-A dry brush prepares only the kernels its next stroke can select. Each batch
-chooses fine-tip filtering when a dab semi-axis is under 8 px and a single-pigment
-kernel when all its dabs share one color. `dry_material::Reach` bounds the tip size
-and color variation from the brush's size range, poses, mappings and jitter; the
-document's selection and alpha lock rule out single-pigment batches. Changing
-size, opacity, selection or alpha lock prepares again before the next contact,
-never during one, and debug builds assert that once a brush is ready, every
-kernel its strokes select was prepared. Kernels without fine-tip filtering omit
-its shader code. Once the brush is ready and speculative work is admitted, every
+A dry brush [prepares only the kernels its next stroke can
+select](shader-startup.md#drawing-with-a-broader-kernel). The document's selection and
+alpha lock rule out single-pigment batches. Changing size, opacity, selection or
+alpha lock prepares again before the next contact, never during one, and debug builds
+assert that once a brush is ready, every kernel its strokes select was prepared.
+
+Once the brush is ready and speculative work is admitted, every
 host prepares the other tip size, visible toolbar brushes, Transform, selection
 paint, fill draws, region kernels and the plain vector pipelines in that
 Background order. With a vector layer in the drawing, the rich vector pipeline
@@ -106,27 +106,13 @@ The native compiler workers and browser task runner share the registry and
 admission policy in `compile/`. Renderer scopes cancel their queued demand when dropped.
 Only real dependency requests hold readiness and wake their owner on completion;
 warming keeps its scheduling class without requesting another frame.
-Every host runs at most three eighths of its processor threads, rounded up and
-clamped to one through six, required jobs at once. Browsers report the threads as
-`navigator.hardwareConcurrency`. Native hosts add one thread for an optional
-pipeline compile. Only independent required recipes, pipelines and
-built-in brush tips, compile concurrently
+Only independent required recipes, pipelines and built-in brush tips compile
+concurrently
 (`brush_tips_are_generated_while_an_unrelated_pipeline_is_still_compiling`).
-Other generic recipes,
-effect preparation, validation and optional work run alone; ordered jobs retain
-queue order. Optional work waits for required jobs to finish, but required work
-never waits for an in-flight optional pipeline compile: native hosts start it on
-another thread, and browsers start its batch while the optional promise resolves.
-Required canvas/brush dependencies and explicit package validation retain
-priority and progress while input arrives. Visible optional previews wait for
-200 ms without input; Anticipated and Background wait one second and also require
-no continuous canvas work. Host reports, such as layout
-measurements and system theme changes, are not input; a panel that remeasures
-while it updates must not postpone optional preparation. Required compilation renews the
-quiet interval on completion. Strokes, held gestures, queued input, pending
-edits and settings keep optional work parked. Native workers sleep on their
-existing condition variable; browsers use a host timer. An in-flight driver call
-cannot be interrupted; admission happens between jobs.
+Other generic recipes, effect preparation, validation and optional work run alone;
+ordered jobs retain queue order. Host reports, such as layout measurements and system theme changes, are not input; a panel that remeasures
+while it updates must not postpone optional preparation. Open settings keep optional
+work parked.
 
 Selected-pixel standby uses the same optional admission. It requests source
 decoding, selection and reduction pipelines, and the transform and display
@@ -134,14 +120,7 @@ resample pipelines the Move drag draws with, before capturing pixels; a frame
 skips standby until those handles are ready. Selecting pixels on a reduced view
 does not compile pipelines on the render owner or block the current canvas.
 
-The browser starts one optional pipeline at a time and one required pipeline
-after each presented frame, up to that limit: with four of the largest brush
-shaders at once, Chrome's graphics process crashed on a Mali-G52 tablet close to
-the number of memory mappings a process may hold. While no frame waits to be
-presented, one required pipeline runs at a time, and up to two once a second has passed
-since the last presented frame and 200 ms since the last input: WebKit holds back
-a frame until every pipeline in flight is ready. Requested brush masks publish when
-their generation jobs finish. Brush readiness includes their upload. Startup
+Requested brush masks publish when their generation jobs finish. Brush readiness includes their upload. Startup
 completion describes current dependencies and host catalog admission, not the entire
 tool catalog.
 Retouch shader handles survive tool changes; unused source pixels and healing
@@ -158,12 +137,10 @@ only when backdrop regions are configured.
 Surface creation declares the bound viewport variant, surround, cursor and
 held-canvas recipes. Once startup has prepared the drawing, which applies its
 paper lighting, the presenter requires the viewport entry it will show, the lit
-one for lit paper, before the first canvas frame. A frame requires the pair's
-stand-in entry only while the presented page has a stand-in; otherwise that
-entry compiles at Visible priority once input pauses. Prediction and encoding share the display-source selector,
-including retained display backups. The first ready canvas frame declares the
-other viewport variants at Validation priority, which runs without idle admission
-behind required work. A later source change promotes only its bound variant.
+one for lit paper, before the first canvas frame. While the lit entry shows, the unlit
+one compiles at Anticipated priority. A later source change promotes only its bound
+variant. Prediction and encoding share the display-source selector, including retained
+display backups.
 Shared native composition declares configured chrome before presentation. A visible
 in-surface Navigator does not join that gate: its overview, like layer thumbnails,
 compiles at Visible priority once input pauses, so it never delays the first
@@ -216,9 +193,9 @@ the current dependencies, so a previous tool's ready flag cannot authorize the
 new tool. Hosts pass every sample to `UiSession::pen`. A contact begun before
 `CanvasRenderer::paint_ready` holds whole in the session's ordered edit queue,
 with its drawing and camera, and is delivered once the current document and
-brush are prepared. Only unfinished contacts expire after 5 s; completed contacts
-wait for preparation. The queue remains bounded to 4096 samples, and a Cancel
-discards its held contact. Tool and brush changes made after the contact began
+brush are prepared. A contact holds up to 131,072 samples and the queue twice that.
+Only a wait for the brush's tip or paper images expires, after 1 s. A Cancel discards
+its held contact. Tool and brush changes made after the contact began
 queue behind it, so the stroke keeps the brush it began with. While samples are
 held, document snapshots such as Save wait, and parking, suspension and renderer
 replacement retire them with the queue, so they never reach another drawing.
@@ -250,12 +227,6 @@ Effect-chain inspection borrows layers and computes its variant key once per cac
 search; only compiler jobs clone owned inputs.
 
 Android and Linux no longer reload their already embedded filter package during
-startup. Android also stops packaging that redundant asset copy. Prepared
-pipeline recipes remain in process for reuse. On adapters with pipeline-cache support (not Metal), the
-native process GPU loads and saves its pipeline cache in `shaders/`, one checked file per backend, GPU and driver, kept across app updates
-and rewritten when nothing in the queue may compile at that moment, including
-when no frame follows and while a playing filter holds back optional work.
-Entries are reused for unchanged shaders and compilers;
-unreadable or foreign data is discarded. Web relies on the browser's caches.
-Native startup completes after required
-dependencies and host catalog admission, without a disk-cache finalization job.
+startup. Android also stops packaging that redundant asset copy. Native startup
+completes after required dependencies and host catalog admission, without waiting for
+the [saved pipelines](shader-startup.md#what-a-restart-repeats) to be written.
