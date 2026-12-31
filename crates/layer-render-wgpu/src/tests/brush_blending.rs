@@ -237,8 +237,8 @@ fn dry_flow_batch_dose_matches_ordered_contacts_and_closed_form() {
                         write.value().copy_from(&base.texture,base.texture.size(),encoder);
                         { let mut pass = encoder.begin_compute_pass(&Default::default());
                             let pipeline = r.pipelines.dry_material.selected_kernel(&batch.style, MaterialOperation::Deposit, false, if enabled && !reference {8192} else {0});
-                            pollster::block_on(r.compilation.prepare_all([pipeline])).unwrap();
-                            pass.set_pipeline(pipeline);
+                            pollster::block_on(r.compilation.prepare_all([&pipeline])).unwrap();
+                            pass.set_pipeline(&pipeline);
                             pass.set_bind_group(0, &binding, &[0]);
                             pass.set_bind_group(1, r.paint_target_binding(&batch.style), &[0]);
                             pass.set_bind_group(2, &sources, &[0]);
@@ -647,8 +647,8 @@ fn independent_full_page_dispatch_preserves_contact_hull_pixels() {
                 write.value().copy_from(&base.texture,base.texture.size(),encoder);
                 {let mut pass=encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {label:Some("full independent page"),timestamp_writes:None});
                     let pipeline = kernels.selected_kernel(&style,MaterialOperation::Deposit,false,if aggregate {8192}else{0}|if fine{16384}else{0});
-                    pollster::block_on(r.compilation.prepare_all([pipeline])).unwrap();
-                    pass.set_pipeline(pipeline);
+                    pollster::block_on(r.compilation.prepare_all([&pipeline])).unwrap();
+                    pass.set_pipeline(&pipeline);
                     pass.set_bind_group(0,&binding,&[0]);pass.set_bind_group(1,r.paint_target_binding(&style),&[0]);pass.set_bind_group(2,&sources,&[0]);
                     pass.set_bind_group(3,&r.texture_sets.iter().find(|s|s.key==key).unwrap().bind_group,&[]);pass.dispatch_workgroups(8,128,1);}
                 write.encoded(output_name).publish(&encoder.submission());

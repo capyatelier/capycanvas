@@ -209,7 +209,7 @@ impl Needs {
             if pointwise(&style) && !style.is_stamp() {
                 for extra in reach.any_size().batch_variants(&style).filter(|&extra| !reach.required_variants(&style).any(|required| required == extra)) {
                     for coverage in [Some(plan.coverage), plan.coverage.then_some(false)].into_iter().flatten() {
-                        self.compute.push(r.pipelines.dry_material.selected_kernel(&style, plan.material, coverage, extra).clone());
+                        self.compute.push(r.pipelines.dry_material.selected_kernel(&style, plan.material, coverage, extra));
                     }
                 }
             }
@@ -377,9 +377,9 @@ impl Needs {
         if pointwise(style) {
             let pipelines = &r.pipelines.dry_material;
             for extra in reach.required_variants(style) {
-                self.compute.push(pipelines.selected_kernel(style, plan.material, plan.coverage, extra).clone());
+                self.compute.push(pipelines.selected_kernel(style, plan.material, plan.coverage, extra));
                 if preview && plan.coverage {
-                    self.compute.push(pipelines.selected_kernel(style, plan.material, false, extra).clone());
+                    self.compute.push(pipelines.selected_kernel(style, plan.material, false, extra));
                 }
             }
         }
@@ -1826,10 +1826,11 @@ mod gpu_tests {
                 .pipelines()
                 .all(|p| !p.ready())
         );
-        let dry = &renderer.pipelines.dry_material.kernels;
-        assert!(!dry.deposit.ready() && dry.coverage.iter().all(|p| !p.ready()) && dry.clone.iter().flatten().all(|p| !p.ready()));
-        let mut document = Document::new(layer_core::authored::PortableId::random(), 128, 128, layer_core::DocumentNames { paint: "Current ink".into(), paper: "Paper".into() });
         let brush = layer_core::default_brush(layer_core::DefaultBrushPreset::GPen);
+        let style = layer_render::DabStyle::for_brush(&brush, StrokeTool::Brush);
+        let plan = BrushPassPlan::for_style(&style);
+        assert!(!renderer.pipelines.dry_material.selected_kernel(&style, plan.material, plan.coverage, 0).ready());
+        let mut document = Document::new(layer_core::authored::PortableId::random(), 128, 128, layer_core::DocumentNames { paint: "Current ink".into(), paper: "Paper".into() });
         renderer.shader_idle(false, false);
         renderer.prepare_startup(&document, &brush, false).unwrap();
         let deadline = std::time::Instant::now() + Duration::from_secs(30);
@@ -2548,7 +2549,7 @@ mod gpu_tests {
         assert!(r.pipelines.dry_material.selected_kernel(&style,MaterialOperation::Deposit,false,AGGREGATE|FINE_TIP|COMPLETION).ready());
         let exact=Reach::of(&brush).any_size().batch_variants(&style)
             .filter(|extra| !Reach::of(&brush).required_variants(&style).any(|required| required == *extra)).map(|extra|
-            r.pipelines.dry_material.selected_kernel(&style,MaterialOperation::Deposit,false,extra).clone()).collect::<Vec<_>>();
+            r.pipelines.dry_material.selected_kernel(&style,MaterialOperation::Deposit,false,extra)).collect::<Vec<_>>();
         assert!(!exact.is_empty());
         crate::test_support::submit_published(&mut r,crate::test_support::packet(doc.scene(),[128;2]));
         let mut presenter=crate::ViewportPresenter::for_surface(&r,wgpu::TextureFormat::Rgba8UnormSrgb,crate::SdrSurfaceColor::Srgb).unwrap();
@@ -2570,7 +2571,7 @@ mod gpu_tests {
         ]).unwrap());
         doc.revision+=1;
         let selected=brush_style(&doc,&brush,StrokeTool::Brush);
-        let mixed=r.pipelines.dry_material.selected_kernel(&selected,MaterialOperation::Deposit,false,FINE_TIP|COMPLETION).clone();
+        let mixed=r.pipelines.dry_material.selected_kernel(&selected,MaterialOperation::Deposit,false,FINE_TIP|COMPLETION);
         assert!(!mixed.ready(),"a clipped brush needs the other pigment route");
         r.prepare_startup(&doc,&brush,false).unwrap();
         assert!(r.raster_dependencies_ready(crate::test_support::packet(doc.scene(),[128;2]),None),"an empty frame does not wait for the selected brush");
@@ -2597,8 +2598,8 @@ mod gpu_tests {
         required.style(&r,&style,Reach::of(&brush).any_size(),false,true);
         pollster::block_on(required.prepare(&r.compilation)).unwrap();
         for (radius,extra,class) in [(3.,AGGREGATE|FINE_TIP,AGGREGATE|FINE_TIP|COMPLETION),(12.,AGGREGATE,AGGREGATE|COMPLETION)] {
-            let class=r.pipelines.dry_material.selected_kernel(&style,MaterialOperation::Deposit,false,class).clone();
-            let preferred=r.pipelines.dry_material.selected_kernel(&style,MaterialOperation::Deposit,false,extra).clone();
+            let class=r.pipelines.dry_material.selected_kernel(&style,MaterialOperation::Deposit,false,class);
+            let preferred=r.pipelines.dry_material.selected_kernel(&style,MaterialOperation::Deposit,false,extra);
             assert!(!preferred.ready(),"exact {extra:#x} starts cold");
             let selected=r.pipelines.dry_material.dispatch_kernel(&style,MaterialOperation::Deposit,false,extra);
             assert!(std::ptr::eq(selected.compile(),class.compile()),"cold exact {extra:#x} uses its own tip class");

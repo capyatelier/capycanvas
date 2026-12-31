@@ -648,7 +648,8 @@ fn native_alpha_reuse_only_read_write_dry_kernels_bind_writable_cells() {
         let expected = if start == Start::Stored { vec![(Some("changed_cells".into()), Some((0, 3)))] } else { vec![] };
         assert_eq!(writable(&kernel), expected, "{start:?} dry kernel cell flags");
     }
-    let pipeline = r.compilation.blocking(||r.pipelines.dry_material.kernels.get(MaterialOperation::Deposit, false).compile());
+    let pipeline = r.pipelines.dry_material.selected_kernel(&crate::layer_tests::preset_style(DefaultBrushPreset::GPen), MaterialOperation::Deposit, false, 0);
+    r.compilation.blocking(||pipeline.compile());
     r.device.create_bind_group(&wgpu::BindGroupDescriptor { label: Some("material cell binding contract"), layout: &pipeline.get_bind_group_layout(0), entries: &[
         wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
             buffer: &r.style_buffer, offset: 0, size: NonZeroU64::new(mem::size_of::<StyleGpu>() as u64),

@@ -320,8 +320,9 @@ contact loop, selected by the existing batch marker. They compile separate
 variants so ordered compositing does not increase the fast path's register
 requirements. The small-contact antialiasing variant also remains separate. Dry
 kernels for other blend modes have the same contact variants except the
-aggregate ones; contact flags outside the variant set use one module that
-evaluates every feature.
+aggregate ones. Preparing a brush creates the kernels for its own mix of
+contact flags; no dry kernel evaluates every feature, because the Metal
+compiler on an A10X iPad cannot build such a module.
 
 Inside the contact loop, erasing multiplies the paint by the contact's
 transparency and every other mode deposits through the blend. The loop computes
