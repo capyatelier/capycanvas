@@ -13,6 +13,10 @@ pub(crate) struct ColorHistories {
 }
 impl ColorHistories {
     pub(super) fn has_contact(&self) -> bool { self.contact.is_some() }
+    pub(crate) fn active_contact_id(&self) -> Option<ContactId> { self.contact.as_ref().and_then(|c| c.scope).and_then(ColorContactScope::contact) }
+    pub(crate) fn has_unscoped_contact(&self) -> bool { self.contact.as_ref().is_some_and(|c| c.scope.is_none()) }
+    pub(crate) fn contact_mask(&self) -> Option<bool> { self.contact.as_ref().map(|c| c.mask) }
+    pub(crate) fn contact_started_transparent(&self) -> Option<bool> { self.contact.as_ref().map(|c| c.start.transparent()) }
     pub(super) fn open_text_before_contact(&self) -> Option<(OccurrenceHandle, VectorObject)> { self.contact.as_ref()?.open_text_before.clone() }
 }
 
@@ -163,10 +167,6 @@ impl<R: CanvasRenderer> UiSession<R> {
         let mask = self.paint_mask();
         match phase {
             ContactPhase::Down => {
-                if scope.is_some() || self.color_history.contact.as_ref().is_some_and(|c| c.scope.is_some()) {
-                    self.end_color_contact();
-                    let _ = self.commit_vector_color_scrub();
-                }
                 self.color_history.contact = Some(ColorHistoryContact { mask, start: self.paints(mask).1.clone(), scope, held: ColorHeld::default(), open_text_before: self.open_text_layer() });
                 if !mask { self.begin_vector_color_scrub(); }
                 Ok((0, false))
@@ -205,16 +205,18 @@ impl<R: CanvasRenderer> UiSession<R> {
             (phase @ (ContactPhase::Down | ContactPhase::Move), Some(action))
                 if scope.accepts(&action) && active == (phase == ContactPhase::Move) =>
             {
-                let retired_bubble = if phase == ContactPhase::Down {
+                let places = self.color_places(Some(&action));
+                if phase == ContactPhase::Down {
                     self.color_contact_owned(phase, Some(scope))?;
-                    self.retire_bubble_color_contact()
-                } else { false };
-                let mut result = apply(self, action);
-                if let Ok(change) = &mut result {
-                    if retired_bubble { change.regions |= regions::BUBBLES; }
-                } else if phase == ContactPhase::Down {
-                    self.color_history.contact.take();
-                    self.cancel_vector_color_scrub();
+                }
+                let result = self.within_owned_edit(places, |s| apply(s, action));
+                if phase == ContactPhase::Down {
+                    if result.is_ok() {
+                        if let Some(id) = scope.contact() { self.controls.record_contact(id); }
+                    } else {
+                        self.color_history.contact.take();
+                        self.cancel_vector_color_scrub();
+                    }
                 }
                 result
             }

@@ -92,7 +92,13 @@ pub fn apply<R: layer_render::CanvasRenderer>(session: &mut crate::UiSession<R>,
             }
             let recipe = session.effective_sdr_rendition();
             let geom = crate::parameter_pad::ParameterDialGeometry::new(size).ok_or("Invalid Proof dial size")?;
-            let Some(part) = sdr_dial_part(&geom, origin) else { return session.edit_sdr_rendition_contact(crate::ContactPhase::Cancel, recipe, contact); };
+            let Some(part) = sdr_dial_part(&geom, origin) else {
+                if phase == crate::ContactPhase::Down {
+                    if let Some(id) = contact && session.controls.serial_acceptable(id) { session.controls.record_contact(id); }
+                    return Ok(crate::UiChange::default());
+                }
+                return session.edit_sdr_rendition_contact(crate::ContactPhase::Cancel, recipe, contact);
+            };
             let recipe = sdr_dial_recipe(&geom, recipe, part, point)?;
             session.edit_sdr_rendition_contact(phase, recipe, contact)
         }
@@ -105,6 +111,9 @@ fn commit_control<R: layer_render::CanvasRenderer>(session: &mut crate::UiSessio
     recipe.validate().map_err(|_| crate::ColorFeatureError::ProofInvalidRendition)?;
     if let Some(phase) = phase {
         return session.edit_sdr_rendition_contact(phase, recipe, contact);
+    }
+    if session.conflicts(crate::control_offers::EditPlaces::DRAWING) {
+        return Ok(crate::UiChange::default());
     }
     let down = session.edit_sdr_rendition(crate::ContactPhase::Down, recipe)?;
     Ok(down.merged(session.edit_sdr_rendition(crate::ContactPhase::Up, recipe)?))

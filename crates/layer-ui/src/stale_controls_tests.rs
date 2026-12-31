@@ -531,3 +531,702 @@ fn lost_settles_color_bubbles_proof_calibration_and_deferred_queue() {
     assert!(ds.scoped_color_hold().is_none());
     assert!(!ds.dispatch(ControlInput::lost(mid_id)).unwrap().control_admitted);
 }
+
+#[test]
+fn occupied_place_refuses_second_press_while_disjoint_places_run_together() {
+    use crate::control_offers::{ContactId, ControlInput, ControlSurface};
+    use crate::proof_panel::{ProofAction, SdrControlEdit};
+    use crate::session::test_support::Recorder;
+    use crate::{
+        BubbleAction, BubbleGrab, ColorAction, ColorContactKind, ColorContactScope, ColorLibraryAction,
+        ColorShape, ColorSlot, ColorWheelPart, CommandId, ContactPhase, CurveEditorAction,
+        CurveEditorTarget, DropSurface, EffectAction, GradientDestination, GradientEdit, LayerAction,
+        Platform, UiAction, UiSession,
+    };
+    use layer_core::Point;
+    use layer_engine::{PenEvent, PenPhase, SampleFlags, ToolKind};
+
+    let cid = |stream, serial| ContactId::new(stream, std::num::NonZeroU64::new(serial).unwrap());
+    let sz = |phase, value| UiAction::ToolSettingContact { id: "size".into(), phase, value, gesture_id: 0 };
+    let op = |phase, value| UiAction::ToolSettingContact { id: "opacity".into(), phase, value, gesture_id: 0 };
+    let pen_ev = |s: &UiSession<Recorder>, seq: u64, phase: PenPhase, x: f32| PenEvent {
+        device_id: 1, sequence: seq, timestamp_ns: seq * 1_000_000, view_revision: s.state().camera.revision,
+        surface_position: Point { x, y: 120.0 }, pressure: if phase == PenPhase::Up { 0.0 } else { 0.6 },
+        tilt_radians: [0.0, 0.0], twist_radians: 0.0, distance: 0.0, phase, tool: ToolKind::Pen, flags: SampleFlags::PRIMARY,
+    };
+
+    {
+        let mut s = crate::session::test_support::session(Platform::Gtk);
+        s.frame(1, 1).unwrap();
+        let before_size = s.state().brush.diameter;
+        let before_opacity = s.state().brush.opacity;
+        let controls = s.test_controls();
+        let size_ref = controls.find_action(ControlSurface::Toolbar, &sz(ContactPhase::Down, None)).unwrap();
+        let op_ref = controls.find_action(ControlSurface::Toolbar, &op(ContactPhase::Down, None))
+            .or_else(|| controls.find_action(ControlSurface::ToolPanel, &op(ContactPhase::Down, None)))
+            .unwrap();
+        let id1 = cid(1, 1);
+        let id2 = cid(1, 2);
+        let id3 = cid(1, 3);
+        assert!(s.dispatch(ControlInput::down(size_ref, id1, 0, sz(ContactPhase::Down, Some(before_size)))).unwrap().control_admitted);
+        s.dispatch(ControlInput::moved(id1, sz(ContactPhase::Move, Some(52.0)))).unwrap();
+        assert!(!s.dispatch(ControlInput::down(op_ref, id2, 0, op(ContactPhase::Down, Some(0.3)))).unwrap().control_admitted);
+        assert!((s.state().brush.opacity - before_opacity).abs() < 1e-3);
+        assert!(!s.dispatch(ControlInput::moved(id2, op(ContactPhase::Move, Some(0.2)))).unwrap().control_admitted);
+        assert!(!s.dispatch(ControlInput::up(id2, op(ContactPhase::Up, Some(0.2)))).unwrap().control_admitted);
+        assert!(!s.dispatch(ControlInput::cancel(id2)).unwrap().control_admitted);
+        assert!(!s.dispatch(ControlInput::lost(id2)).unwrap().control_admitted);
+        assert!((s.state().brush.diameter - 52.0).abs() < 0.5, "first drag undisturbed");
+
+        s.dispatch(UiAction::SetToolSetting { id: "opacity".into(), value: 0.25 }).unwrap();
+        s.dispatch(UiAction::StepToolSetting { id: "size".into(), steps: 2.0 }).unwrap();
+        s.dispatch(UiAction::ResetToolSetting { id: "size".into() }).unwrap();
+        s.dispatch(UiAction::SetBrushOpacity { value: 0.15 }).unwrap();
+        assert!((s.state().brush.opacity - before_opacity).abs() < 1e-3);
+        assert!((s.state().brush.diameter - 52.0).abs() < 0.5);
+
+        assert!(s.dispatch(ControlInput::up(id1, sz(ContactPhase::Up, Some(52.0)))).unwrap().control_admitted);
+        assert!((s.state().brush.diameter - 52.0).abs() < 0.5);
+
+        assert!(!s.dispatch(ControlInput::down(op_ref, id2, 0, op(ContactPhase::Down, Some(0.3)))).unwrap().control_admitted);
+        assert!(!s.dispatch(ControlInput::up(id2, op(ContactPhase::Up, Some(0.3)))).unwrap().control_admitted);
+        let reset_ref = s.test_controls().find_action(ControlSurface::Toolbar, &UiAction::ResetToolSetting { id: "size".into() }).unwrap();
+        s.dispatch(ControlInput::tap(reset_ref)).unwrap();
+        let dt_refused = ControlInput::double_tap(
+            reset_ref,
+            UiAction::ResetToolSetting { id: "size".into() },
+            Some(ControlInput::Up { id: id2, action: Box::new(sz(ContactPhase::Up, Some(10.0))) }),
+        );
+        assert!(!s.dispatch(dt_refused).unwrap().control_admitted);
+        assert!((s.state().brush.diameter - 52.0).abs() < 0.5, "refused ID double-tap never resets even after release");
+
+        assert!(s.dispatch(ControlInput::down(op_ref, id3, 0, op(ContactPhase::Down, Some(0.35)))).unwrap().control_admitted);
+        assert!(s.dispatch(ControlInput::up(id3, op(ContactPhase::Up, Some(0.35)))).unwrap().control_admitted);
+        assert!((s.state().brush.opacity - 0.35).abs() < 0.02);
+    }
+
+    for wheel_first in [false, true] {
+        let mut s = crate::session::test_support::session(Platform::Gtk);
+        s.frame(1, 1).unwrap();
+        s.dispatch(UiAction::Color { action: ColorAction::Shape { shape: ColorShape::Circle } }).unwrap();
+        let before_size = s.state().brush.diameter;
+        let before_col = s.state().colors.definition();
+        let size_ref = s.test_controls().find_action(ControlSurface::Toolbar, &sz(ContactPhase::Down, None)).unwrap();
+        let id_sz = cid(2, 10);
+        let id_col = cid(3, 10);
+        let scope = ColorContactScope::new(1, s.color_edit_context(), ColorContactKind::Wheel).with_contact(Some(id_col));
+        let start_size = |s: &mut UiSession<Recorder>| {
+            assert!(s.dispatch(ControlInput::down(size_ref, id_sz, 0, sz(ContactPhase::Down, Some(before_size)))).unwrap().control_admitted);
+        };
+        let start_wheel = |s: &mut UiSession<Recorder>| {
+            let ch = s.dispatch(UiAction::ScopedColorContact {
+                scope, phase: ContactPhase::Down,
+                action: Some(ColorAction::PickWheel { part: ColorWheelPart::Field, point: [55.0, 55.0], size: 160.0 }),
+            }).unwrap();
+            assert_ne!(ch.regions, 0);
+        };
+        if wheel_first { start_wheel(&mut s); start_size(&mut s); } else { start_size(&mut s); start_wheel(&mut s); }
+        s.dispatch(ControlInput::moved(id_sz, sz(ContactPhase::Move, Some(68.0)))).unwrap();
+        s.dispatch(UiAction::ScopedColorContact {
+            scope, phase: ContactPhase::Move,
+            action: Some(ColorAction::PickWheel { part: ColorWheelPart::Field, point: [110.0, 40.0], size: 160.0 }),
+        }).unwrap();
+        assert!((s.state().brush.diameter - 68.0).abs() < 0.5, "wheel_first={wheel_first}");
+        assert_ne!(s.state().colors.definition(), before_col, "wheel_first={wheel_first}");
+        let held_col = s.state().colors.definition();
+        let swatch_id = s.state().color_library.active_palette().swatches.first().map(|sw| sw.id);
+        s.dispatch(UiAction::SetColor { rgba: [0.1, 0.9, 0.2, 1.0] }).unwrap();
+        if let Some(sw) = swatch_id {
+            s.dispatch(UiAction::Color { action: ColorAction::Library { action: ColorLibraryAction::Use { id: sw } } }).unwrap();
+        }
+        assert_eq!(s.state().colors.definition(), held_col, "color swatch/setter refused while wheel runs");
+        s.dispatch(ControlInput::up(id_sz, sz(ContactPhase::Up, Some(68.0)))).unwrap();
+        s.dispatch(UiAction::ScopedColorContact { scope, phase: ContactPhase::Up, action: None }).unwrap();
+        assert!((s.state().brush.diameter - 68.0).abs() < 0.5);
+        assert_eq!(s.state().colors.definition(), held_col);
+    }
+
+    for opacity_first in [false, true] {
+        let mut s = crate::session::test_support::session(Platform::Gtk);
+        s.frame(1, 1).unwrap();
+        s.dispatch(UiAction::Invoke { command: CommandId::AddLayer }).unwrap();
+        let layer_id = s.state().layer_tools.editing_layer.as_ref().unwrap().id;
+        let lay_op = |phase, opacity| UiAction::Effect {
+            action: EffectAction::Gesture { phase, action: Box::new(EffectAction::LayerOpacity { layer: layer_id, opacity }) },
+        };
+        let controls = s.test_controls();
+        let size_ref = controls.find_action(ControlSurface::Toolbar, &sz(ContactPhase::Down, None)).unwrap();
+        let op_ref = controls.find_action(ControlSurface::LayerProperties, &lay_op(ContactPhase::Down, 1.0)).unwrap();
+        let id_sz = cid(4, 1);
+        let id_op = cid(5, 1);
+        if opacity_first {
+            assert!(s.dispatch(ControlInput::down(op_ref, id_op, 0, lay_op(ContactPhase::Down, 1.0))).unwrap().control_admitted);
+            assert!(s.dispatch(ControlInput::down(size_ref, id_sz, 0, sz(ContactPhase::Down, Some(24.0)))).unwrap().control_admitted);
+        } else {
+            assert!(s.dispatch(ControlInput::down(size_ref, id_sz, 0, sz(ContactPhase::Down, Some(24.0)))).unwrap().control_admitted);
+            assert!(s.dispatch(ControlInput::down(op_ref, id_op, 0, lay_op(ContactPhase::Down, 1.0))).unwrap().control_admitted);
+        }
+        s.dispatch(ControlInput::moved(id_sz, sz(ContactPhase::Move, Some(58.0)))).unwrap();
+        s.dispatch(ControlInput::moved(id_op, lay_op(ContactPhase::Move, 0.45))).unwrap();
+        s.dispatch(UiAction::SetLayerOpacity { id: Some(layer_id), opacity: 0.9 }).unwrap();
+        let cur_op = s.state().layers.iter().find(|l| l.id == layer_id).unwrap().opacity;
+        assert!((cur_op - 0.45).abs() < 1e-3, "opacity_first={opacity_first}: SetLayerOpacity refused while dragging");
+        s.dispatch(ControlInput::up(id_op, lay_op(ContactPhase::Up, 0.45))).unwrap();
+        s.dispatch(ControlInput::up(id_sz, sz(ContactPhase::Up, Some(58.0)))).unwrap();
+        assert!((s.state().brush.diameter - 58.0).abs() < 0.5);
+        assert!((s.state().layers.iter().find(|l| l.id == layer_id).unwrap().opacity - 0.45).abs() < 1e-3);
+    }
+
+    {
+        let mut s = crate::session::test_support::session(Platform::Gtk);
+        s.frame(1, 1).unwrap();
+        s.dispatch(UiAction::Color { action: ColorAction::Shape { shape: ColorShape::Circle } }).unwrap();
+        let controls = s.test_controls();
+        let size_ref = controls.find_action(ControlSurface::Toolbar, &sz(ContactPhase::Down, None)).unwrap();
+        let id1 = cid(6, 1);
+        let id2 = cid(6, 2);
+        let id_col = cid(7, 1);
+        let scope = ColorContactScope::new(1, s.color_edit_context(), ColorContactKind::Wheel).with_contact(Some(id_col));
+        s.renderer_mut().painting_unready = true;
+        s.pen(pen_ev(&s, 1, PenPhase::Down, 100.0));
+        s.pen(pen_ev(&s, 2, PenPhase::Up, 110.0));
+        assert!(s.dispatch(ControlInput::down(size_ref, id1, 0, sz(ContactPhase::Down, Some(30.0)))).unwrap().control_admitted);
+        assert!(!s.dispatch(ControlInput::down(size_ref, id2, 0, sz(ContactPhase::Down, Some(90.0)))).unwrap().control_admitted);
+        s.dispatch(UiAction::ScopedColorContact {
+            scope, phase: ContactPhase::Down,
+            action: Some(ColorAction::PickWheel { part: ColorWheelPart::Field, point: [50.0, 50.0], size: 160.0 }),
+        }).unwrap();
+        assert!(s.dispatch(ControlInput::moved(id1, sz(ContactPhase::Move, Some(44.0)))).unwrap().control_admitted);
+        assert!(s.dispatch(ControlInput::up(id1, sz(ContactPhase::Up, Some(44.0)))).unwrap().control_admitted);
+        assert!(!s.dispatch(ControlInput::moved(id1, sz(ContactPhase::Move, Some(99.0)))).unwrap().control_admitted);
+        assert!(!s.dispatch(ControlInput::cancel(id1)).unwrap().control_admitted);
+        assert!(!s.dispatch(ControlInput::lost(id1)).unwrap().control_admitted);
+        s.dispatch(UiAction::ScopedColorContact { scope, phase: ContactPhase::Up, action: None }).unwrap();
+        s.renderer_mut().painting_unready = false;
+        for f in 2..40 { s.frame(f * 10_000_000, f * 10_000_000).unwrap(); }
+        assert!((s.state().brush.diameter - 44.0).abs() < 0.5, "queued Up value kept, post-end Move/Cancel ignored");
+        assert!(!s.dispatch(ControlInput::down(size_ref, id2, 0, sz(ContactPhase::Down, Some(77.0)))).unwrap().control_admitted);
+        let id4 = cid(6, 4);
+        assert!(s.dispatch(ControlInput::down(size_ref, id4, 0, sz(ContactPhase::Down, Some(77.0)))).unwrap().control_admitted);
+        assert!(s.dispatch(ControlInput::up(id4, sz(ContactPhase::Up, Some(77.0)))).unwrap().control_admitted);
+        assert!((s.state().brush.diameter - 77.0).abs() < 0.5);
+
+        let strength_binding = s.test_controls().resolve_toolbar_slider(ToolbarNumericBinding::BrushStrength).unwrap().clone();
+        let strength_id = strength_binding.field.id;
+        let strength_ref = strength_binding.edit;
+        let initial_strength = strength_binding.field.value;
+        let st = |phase, value| UiAction::ToolSettingContact { id: strength_id.into(), phase, value, gesture_id: 0 };
+        let size_ref2 = s.test_controls().find_action(ControlSurface::Toolbar, &sz(ContactPhase::Down, None)).unwrap();
+        let (id_a, id_b, id_c, id_d) = (cid(6, 10), cid(6, 11), cid(6, 12), cid(6, 13));
+        s.renderer_mut().painting_unready = true;
+        s.pen(pen_ev(&s, 3, PenPhase::Down, 120.0));
+        s.pen(pen_ev(&s, 4, PenPhase::Up, 130.0));
+        assert!(s.dispatch(ControlInput::down(size_ref2, id_a, 0, sz(ContactPhase::Down, Some(24.0)))).unwrap().control_admitted);
+        assert!(s.dispatch(ControlInput::up(id_a, sz(ContactPhase::Up, Some(24.0)))).unwrap().control_admitted);
+        assert!(s.dispatch(ControlInput::down(size_ref2, id_b, 0, sz(ContactPhase::Down, Some(42.0)))).unwrap().control_admitted);
+        assert!(s.dispatch(ControlInput::up(id_b, sz(ContactPhase::Up, Some(42.0)))).unwrap().control_admitted);
+        s.renderer_mut().painting_unready = false;
+        for f in 40..80 { s.frame(f * 10_000_000, f * 10_000_000).unwrap(); }
+        assert!((s.state().brush.diameter - 42.0).abs() < 0.5, "second queued Size drag after first Up commits 42");
+
+        let size_ref3 = s.test_controls().find_action(ControlSurface::Toolbar, &sz(ContactPhase::Down, None)).unwrap();
+        s.renderer_mut().painting_unready = true;
+        s.pen(pen_ev(&s, 5, PenPhase::Down, 140.0));
+        s.pen(pen_ev(&s, 6, PenPhase::Up, 150.0));
+        assert!(s.dispatch(ControlInput::down(size_ref3, id_c, 0, sz(ContactPhase::Down, Some(30.0)))).unwrap().control_admitted);
+        assert!(!s.dispatch(ControlInput::down(strength_ref, id_d, 0, st(ContactPhase::Down, Some(0.25)))).unwrap().control_admitted);
+        assert!(s.dispatch(ControlInput::up(id_c, sz(ContactPhase::Up, Some(30.0)))).unwrap().control_admitted);
+        s.renderer_mut().painting_unready = false;
+        for f in 80..120 { s.frame(f * 10_000_000, f * 10_000_000).unwrap(); }
+        assert!((s.state().brush.diameter - 30.0).abs() < 0.5);
+        let after_strength = s.state().tool_settings.iter().find(|t| t.id == strength_id).unwrap().value;
+        assert!((after_strength - initial_strength).abs() < 1e-3, "open queued Size without end still refuses Strength");
+    }
+
+    {
+        let mut s = crate::session::test_support::session(Platform::Gtk);
+        s.frame(1, 1).unwrap();
+        s.dispatch(UiAction::Layer { action: LayerAction::NewVector }).unwrap();
+        assert!(!s.state().colors.transparent());
+        let size_ref = s.test_controls().find_action(ControlSurface::Toolbar, &sz(ContactPhase::Down, None)).unwrap();
+        let id_sz = cid(8, 1);
+        assert!(s.dispatch(ControlInput::down(size_ref, id_sz, 0, sz(ContactPhase::Down, None))).unwrap().control_admitted);
+        s.dispatch(UiAction::Color { action: ColorAction::ToggleTransparent }).unwrap();
+        assert!(!s.state().colors.transparent(), "ToggleTransparent refused on vector layer while BRUSH edit runs");
+        s.dispatch(UiAction::Color { action: ColorAction::Select { slot: ColorSlot::Transparent } }).unwrap();
+        assert!(!s.state().colors.transparent(), "Select(Transparent) refused on vector layer while BRUSH edit runs");
+        s.dispatch(ControlInput::up(id_sz, sz(ContactPhase::Up, Some(18.0)))).unwrap();
+        s.dispatch(UiAction::Color { action: ColorAction::ToggleTransparent }).unwrap();
+        assert!(s.state().colors.transparent(), "ToggleTransparent succeeds after lift");
+    }
+
+    {
+        let mut doc = layer_core::Document::new(
+            layer_core::authored::PortableId::random(), 64, 64,
+            layer_core::DocumentNames { paint: "Paint".into(), paper: "Paper".into() },
+        );
+        doc.artwork.compositions.get_mut(doc.artwork.root).unwrap().color.depth = layer_core::color::SampleDepth::F16;
+        let mut s = UiSession::new(Recorder { color: doc.composition().color, ..Default::default() }, doc, [1000, 1000], Platform::Gtk).unwrap();
+        s.frame(1, 1).unwrap();
+        let p1 = cid(9, 1);
+        let p2 = cid(9, 2);
+        crate::proof_panel::apply(&mut s, ProofAction::Number { key: "exposure".into(), value: 0.7, phase: Some(ContactPhase::Down), document_epoch: None, contact: Some(p1) }).unwrap();
+        let held_exp = s.effective_sdr_rendition().exposure;
+        assert!((held_exp - 0.7).abs() < 1e-3);
+        let r2 = crate::proof_panel::apply(&mut s, ProofAction::Number { key: "exposure".into(), value: -0.5, phase: Some(ContactPhase::Down), document_epoch: None, contact: Some(p2) }).unwrap();
+        assert!(!r2.control_admitted);
+        crate::proof_panel::apply(&mut s, ProofAction::Control { part: 1, edit: SdrControlEdit::Reset, phase: None, document_epoch: None }).unwrap();
+        assert!((s.effective_sdr_rendition().exposure - held_exp).abs() < 1e-3, "discrete Proof control refused while held");
+        assert!(s.dispatch(ControlInput::lost(p1)).unwrap().control_admitted);
+        assert!(!crate::proof_panel::apply(&mut s, ProofAction::Number { key: "exposure".into(), value: -0.5, phase: Some(ContactPhase::Down), document_epoch: None, contact: Some(p2) }).unwrap().control_admitted);
+        assert!((s.effective_sdr_rendition().exposure - held_exp).abs() < 1e-3);
+
+        s.dispatch(UiAction::Invoke { command: CommandId::PenPressure }).unwrap();
+        let cal_id = s.state().pressure_calibration.as_ref().unwrap().id;
+        let epoch = s.state().pressure_calibration.as_ref().unwrap().editor.controls.epoch;
+        let before_cal = s.state().pressure_calibration.as_ref().unwrap().editor.points.len();
+        let c1 = cid(10, 1);
+        let c2 = cid(10, 2);
+        s.dispatch(UiAction::CurveEditor {
+            target: CurveEditorTarget::Pressure { id: cal_id },
+            action: CurveEditorAction::Contact { epoch, phase: ContactPhase::Down, point: [50.0, 50.0], extent: [100.0, 100.0], pick_radius: None, contact: Some(c1) },
+        }).unwrap();
+        let after_c1 = s.state().pressure_calibration.as_ref().unwrap().editor.points.clone();
+        assert_eq!(after_c1.len(), before_cal + 1);
+        s.dispatch(UiAction::CurveEditor {
+            target: CurveEditorTarget::Pressure { id: cal_id },
+            action: CurveEditorAction::Contact { epoch, phase: ContactPhase::Down, point: [25.0, 25.0], extent: [100.0, 100.0], pick_radius: None, contact: Some(c2) },
+        }).unwrap();
+        assert_eq!(s.state().pressure_calibration.as_ref().unwrap().editor.points, after_c1, "second calibration Down refused");
+        s.dispatch(UiAction::CurveEditor {
+            target: CurveEditorTarget::Pressure { id: cal_id },
+            action: CurveEditorAction::RemoveAt { epoch, point: [50.0, 50.0], extent: [100.0, 100.0], point_count: Some(after_c1.len()), first_point: Some([50.0, 50.0]), pick_radius: None, contact: Some(c2) },
+        }).unwrap();
+        assert_eq!(s.state().pressure_calibration.as_ref().unwrap().editor.points, after_c1, "refused ID RemoveAt ignored");
+        s.dispatch(ControlInput::lost(c1)).unwrap();
+        s.dispatch(UiAction::CurveEditor {
+            target: CurveEditorTarget::Pressure { id: cal_id },
+            action: CurveEditorAction::RemoveAt { epoch, point: [50.0, 50.0], extent: [100.0, 100.0], point_count: Some(after_c1.len()), first_point: Some([50.0, 50.0]), pick_radius: None, contact: Some(c2) },
+        }).unwrap();
+        assert_eq!(s.state().pressure_calibration.as_ref().unwrap().editor.points, after_c1, "refused ID RemoveAt still ignored after release");
+    }
+
+    {
+        let mut s = crate::session::test_support::session(Platform::Gtk);
+        s.frame(1, 1).unwrap();
+        let grab = BubbleGrab::Variant { variant: crate::ToolVariant::BrushPreset { id: s.state().brush.preset } };
+        for phase in [ContactPhase::Down, ContactPhase::Up] {
+            s.dispatch(UiAction::Bubble {
+                action: BubbleAction::Drag { grab, phase, position: [400.0, 300.0], viewport: [800.0, 600.0], velocity: None, drop_under: DropSurface::Canvas },
+            }).unwrap();
+        }
+        let bubble = s.bubbles().into_iter().next().unwrap();
+        if bubble.rings.is_empty() {
+            s.dispatch(UiAction::Bubble { action: BubbleAction::ToggleSliders { id: bubble.id } }).unwrap();
+        }
+        let bubble = s.bubbles().into_iter().next().unwrap();
+        let arc = bubble.rings[0].arc;
+        let size_ref = s.test_controls().find_action(ControlSurface::Toolbar, &sz(ContactPhase::Down, None)).unwrap();
+        let sz_id = cid(11, 1);
+        let ring_id = cid(11, 2);
+        s.dispatch(ControlInput::down(size_ref, sz_id, 0, sz(ContactPhase::Down, Some(60.0)))).unwrap();
+        let ring_down = s.dispatch(UiAction::Bubble {
+            action: BubbleAction::Ring { id: bubble.id, phase: ContactPhase::Down, position: arc.point(0.2), contact: Some(ring_id) },
+        }).unwrap();
+        assert!(!ring_down.control_admitted);
+        s.dispatch(ControlInput::up(sz_id, sz(ContactPhase::Up, Some(60.0)))).unwrap();
+        let after_cancel = s.dispatch(UiAction::Bubble {
+            action: BubbleAction::AfterCancel {
+                contact: ring_id,
+                then: Box::new(BubbleAction::ResetRing { id: bubble.id, position: arc.point(0.2) }),
+            },
+        }).unwrap();
+        assert!(!after_cancel.control_admitted, "AfterCancel for refused ring ID ignored even after Size lifted");
+        assert!((s.state().brush.diameter - 60.0).abs() < 0.5, "refused AfterCancel did not reset brush size");
+
+        s.dispatch(UiAction::Invoke { command: CommandId::Gradient }).unwrap();
+        s.dispatch(UiAction::Invoke { command: CommandId::AddLayer }).unwrap();
+        let layer_id = s.state().layer_tools.editing_layer.as_ref().unwrap().id;
+        let doc_epoch = s.state().document_file.epoch;
+        let grad_dest = GradientDestination::Tool { epoch: doc_epoch };
+        let grad_down_act = grad_dest.edit_action(GradientEdit::Stop { index: Some(0), position: 0.0, color: None, remove: false }, Some(ContactPhase::Down));
+        let lay_op_down = UiAction::Effect {
+            action: EffectAction::Gesture { phase: ContactPhase::Down, action: Box::new(EffectAction::LayerOpacity { layer: layer_id, opacity: 0.8 }) },
+        };
+        let controls = s.test_controls();
+        let op_ref = controls.find_action(ControlSurface::LayerProperties, &lay_op_down).unwrap();
+        let grad_ref = controls.find_action(ControlSurface::SettingsBar, &grad_dest.edit_action(GradientEdit::Reset, None))
+            .or_else(|| controls.find_action(ControlSurface::Toolbar, &grad_dest.edit_action(GradientEdit::Reset, None)))
+            .or_else(|| controls.find_action(ControlSurface::ToolPanel, &grad_dest.edit_action(GradientEdit::Reset, None)))
+            .unwrap();
+        let op_id = cid(12, 1);
+        let grad_refused = cid(12, 2);
+        let grad_fresh = cid(12, 3);
+        let original = s.state().tool_extra.iter().find_map(|option| match option {
+            crate::ToolOption::Gradient(control) => match &control.value {
+                layer_core::EffectValue::Gradient(def) => Some(def.clone()),
+                _ => None,
+            },
+            _ => None,
+        }).unwrap();
+        let menu_target = crate::GradientColorTarget {
+            document_epoch: doc_epoch,
+            destination: grad_dest.clone(),
+            index: 0,
+            original,
+            trial_serial: None,
+        };
+        let menu_up = grad_dest.edit_action(GradientEdit::OpenColorMenu { target: Box::new(menu_target) }, Some(ContactPhase::Up));
+        assert!(s.dispatch(ControlInput::down(op_ref, op_id, 0, lay_op_down)).unwrap().control_admitted);
+        assert!(!s.dispatch(ControlInput::down(grad_ref, grad_refused, 0, grad_down_act.clone())).unwrap().control_admitted);
+        s.dispatch(ControlInput::up(op_id, UiAction::Effect {
+            action: EffectAction::Gesture { phase: ContactPhase::Up, action: Box::new(EffectAction::LayerOpacity { layer: layer_id, opacity: 0.8 }) },
+        })).unwrap();
+        let reqs_before = s.state().requests.len();
+        assert!(!s.dispatch(ControlInput::up(grad_refused, menu_up.clone())).unwrap().control_admitted);
+        assert_eq!(s.state().requests.len(), reqs_before, "refused gradient stop tap never opens color menu");
+        assert!(s.dispatch(ControlInput::down(grad_ref, grad_fresh, 0, grad_down_act)).unwrap().control_admitted);
+        assert!(s.dispatch(ControlInput::up(grad_fresh, menu_up)).unwrap().control_admitted);
+        assert_eq!(s.state().requests.len(), reqs_before + 1, "admitted gradient stop tap opens color menu");
+    }
+
+    {
+        use crate::{BrushCurveKey, BrushSettingsAction, BrushSettingsSection, PenInput};
+        let mut s = crate::session::test_support::session(Platform::Gtk);
+        s.frame(1, 1).unwrap();
+        s.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::Open }).unwrap();
+        s.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::Section { section: BrushSettingsSection::Pen } }).unwrap();
+        let key = BrushCurveKey::Input(PenInput::Pressure);
+        let target = CurveEditorTarget::BrushInput { key };
+        let pressure_view = |s: &UiSession<Recorder>| {
+            let pen = s.state().brush_settings.as_ref().unwrap().pen.active.iter()
+                .find(|p| p.input == PenInput::Pressure).unwrap();
+            let binding = &pen.bindings[0];
+            (pen.curve.controls.epoch, pen.curve.points.clone(), binding.dynamic_id, binding.amount.value)
+        };
+        let (epoch, curve_before, amount_id, amount_before) = pressure_view(&s);
+        let target_amount = if amount_before > 0.5 { 0.2 } else { 0.8 };
+        let amount_act = |phase, value| UiAction::ToolSettingContact {
+            id: amount_id.into(), phase, value, gesture_id: 0,
+        };
+        let controls = s.test_controls();
+        let curve_ref = controls.find_action(ControlSurface::BrushSettings, &UiAction::CurveEditor {
+            target: target.clone(),
+            action: CurveEditorAction::Reset,
+        }).unwrap();
+        let amount_ref = controls.find_action(ControlSurface::BrushSettings, &amount_act(ContactPhase::Down, None)).unwrap();
+        let curve_pt = |phase, point| UiAction::CurveEditor {
+            target: target.clone(),
+            action: CurveEditorAction::Contact { epoch, phase, point, extent: [100.0, 100.0], pick_radius: None, contact: None },
+        };
+        let c_id = cid(13, 1);
+        let a_id = cid(14, 1);
+        assert!(s.dispatch(ControlInput::down(curve_ref, c_id, 0, curve_pt(ContactPhase::Down, [50.0, 50.0]))).unwrap().control_admitted);
+        assert!(s.dispatch(ControlInput::moved(c_id, curve_pt(ContactPhase::Move, [50.0, 20.0]))).unwrap().control_admitted);
+
+        assert!(s.dispatch(ControlInput::down(amount_ref, a_id, 0, amount_act(ContactPhase::Down, Some(amount_before)))).unwrap().control_admitted);
+        assert!(s.dispatch(ControlInput::moved(a_id, amount_act(ContactPhase::Move, Some(target_amount)))).unwrap().control_admitted);
+        assert!(s.dispatch(ControlInput::up(a_id, amount_act(ContactPhase::Up, Some(target_amount)))).unwrap().control_admitted);
+        let (_, _, _, amount_after) = pressure_view(&s);
+        assert!((amount_after - target_amount).abs() < 0.05, "Amount slider runs while brush curve is held");
+
+        let reset_all_ref = s.test_controls().find_action(
+            ControlSurface::BrushSettings,
+            &UiAction::BrushSettings { action: BrushSettingsAction::ResetAll },
+        ).unwrap();
+        assert!(!s.dispatch(ControlInput::activate(
+            reset_all_ref,
+            UiAction::BrushSettings { action: BrushSettingsAction::ResetAll },
+        )).unwrap().control_admitted);
+        s.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::ResetAll }).unwrap();
+        assert!((pressure_view(&s).3 - amount_after).abs() < 1e-3, "Reset All is refused while brush curve is held");
+
+        assert!(s.dispatch(ControlInput::moved(c_id, curve_pt(ContactPhase::Move, [50.0, 15.0]))).unwrap().control_admitted);
+        assert!(s.dispatch(ControlInput::up(c_id, curve_pt(ContactPhase::Up, [50.0, 15.0]))).unwrap().control_admitted);
+        assert_ne!(pressure_view(&s).1, curve_before, "held brush curve finishes and commits");
+
+        let reset_all_ref2 = s.test_controls().find_action(
+            ControlSurface::BrushSettings,
+            &UiAction::BrushSettings { action: BrushSettingsAction::ResetAll },
+        ).unwrap();
+        assert!(s.dispatch(ControlInput::activate(
+            reset_all_ref2,
+            UiAction::BrushSettings { action: BrushSettingsAction::ResetAll },
+        )).unwrap().control_admitted);
+        assert!((pressure_view(&s).3 - amount_before).abs() < 1e-3, "Reset All runs after brush curve lifts");
+        assert_eq!(pressure_view(&s).1, curve_before);
+    }
+}
+
+#[test]
+fn double_tap_removes_owned_curve_point_and_malformed_ends_cancel_only_owner() {
+    use crate::control_offers::{ContactId, ControlInput, ControlSurface};
+    use crate::{
+        BrushCurveKey, BrushSettingsAction, CommandId, ContactPhase, CurveEditorAction,
+        CurveEditorTarget, EffectAction, PenInput, Platform, UiAction,
+    };
+
+    let cid = |stream, serial| ContactId::new(stream, std::num::NonZeroU64::new(serial).unwrap());
+
+    let mut s = crate::session::test_support::session(Platform::Gtk);
+    s.frame(1, 1).unwrap();
+    s.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::Open }).unwrap();
+    let key = BrushCurveKey::Input(PenInput::Pressure);
+    let target = CurveEditorTarget::BrushInput { key };
+    let curve_view = |s: &UiSession<Recorder>| {
+        s.state().brush_settings.as_ref().unwrap().pen.active.iter().find_map(|p| {
+            (p.input == PenInput::Pressure).then(|| (p.curve.controls.epoch, p.curve.points.clone()))
+        }).unwrap()
+    };
+    let (epoch, before_knot) = curve_view(&s);
+    let curve_ref = s.test_controls().find_action(ControlSurface::BrushSettings, &UiAction::CurveEditor {
+        target: target.clone(),
+        action: CurveEditorAction::Reset,
+    }).unwrap();
+    let add_id = cid(20, 1);
+    let curve_pt = |phase, point| UiAction::CurveEditor {
+        target: target.clone(),
+        action: CurveEditorAction::Contact { epoch, phase, point, extent: [100.0, 100.0], pick_radius: None, contact: None },
+    };
+    s.dispatch(ControlInput::down(curve_ref, add_id, 0, curve_pt(ContactPhase::Down, [50.0, 35.0]))).unwrap();
+    s.dispatch(ControlInput::up(add_id, curve_pt(ContactPhase::Up, [50.0, 35.0]))).unwrap();
+    let (epoch2, with_knot) = curve_view(&s);
+    assert_eq!(with_knot.len(), before_knot.len() + 1, "inner knot added");
+
+    let curve_ref2 = s.test_controls().find_action(ControlSurface::BrushSettings, &UiAction::CurveEditor {
+        target: target.clone(),
+        action: CurveEditorAction::Reset,
+    }).unwrap();
+    let tap1 = cid(20, 2);
+    let tap2 = cid(20, 3);
+    let curve_pt2 = |phase, point| UiAction::CurveEditor {
+        target: target.clone(),
+        action: CurveEditorAction::Contact { epoch: epoch2, phase, point, extent: [100.0, 100.0], pick_radius: None, contact: None },
+    };
+    s.dispatch(ControlInput::down(curve_ref2, tap1, 0, curve_pt2(ContactPhase::Down, [50.0, 35.0]))).unwrap();
+    s.dispatch(ControlInput::up(tap1, curve_pt2(ContactPhase::Up, [50.0, 35.0]))).unwrap();
+    s.dispatch(ControlInput::down(curve_ref2, tap2, 0, curve_pt2(ContactPhase::Down, [50.0, 35.0]))).unwrap();
+    let remove = UiAction::CurveEditor {
+        target: target.clone(),
+        action: CurveEditorAction::RemoveAt {
+            epoch: epoch2, point: [50.0, 35.0], extent: [100.0, 100.0],
+            point_count: Some(with_knot.len()), first_point: Some([50.0, 35.0]), pick_radius: None, contact: None,
+        },
+    };
+    let fb = ControlInput::Up { id: tap2, action: Box::new(curve_pt2(ContactPhase::Up, [50.0, 35.0])) };
+    assert!(s.dispatch(ControlInput::double_tap(curve_ref2, remove, Some(fb))).unwrap().control_admitted);
+    let (_, after_remove) = curve_view(&s);
+    assert_eq!(after_remove.len(), before_knot.len(), "double-tap on inner knot removes it instead of only cancelling");
+    s.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::Undo }).unwrap();
+    assert_eq!(curve_view(&s).1, with_knot, "one Undo step restores the removed knot");
+
+    s.dispatch(UiAction::Invoke { command: CommandId::AddLayer }).unwrap();
+    let layer_id = s.state().layer_tools.editing_layer.as_ref().unwrap().id;
+    let sz = |phase, value| UiAction::ToolSettingContact { id: "size".into(), phase, value, gesture_id: 0 };
+    let lay_op = |phase, opacity| UiAction::Effect {
+        action: EffectAction::Gesture { phase, action: Box::new(EffectAction::LayerOpacity { layer: layer_id, opacity }) },
+    };
+    let controls = s.test_controls();
+    let size_ref = controls.find_action(ControlSurface::Toolbar, &sz(ContactPhase::Down, None)).unwrap();
+    let reset_ref = controls.find_action(ControlSurface::Toolbar, &UiAction::ResetToolSetting { id: "size".into() }).unwrap();
+    let op_ref = controls.find_action(ControlSurface::LayerProperties, &lay_op(ContactPhase::Down, 1.0)).unwrap();
+
+    let id_mismatch = cid(21, 1);
+    s.dispatch(ControlInput::down(size_ref, id_mismatch, 0, sz(ContactPhase::Down, Some(30.0)))).unwrap();
+    let fb_up = ControlInput::Up { id: id_mismatch, action: Box::new(sz(ContactPhase::Up, Some(48.0))) };
+    assert!(s.dispatch(ControlInput::double_tap(reset_ref, UiAction::ResetToolSetting { id: "size".into() }, Some(fb_up))).unwrap().control_admitted);
+    assert!((s.state().brush.diameter - 48.0).abs() < 0.5, "tap mismatch commits fallback Up");
+
+    let before_size = s.state().brush.diameter;
+    let id_bad_up = cid(21, 2);
+    let id_op = cid(22, 1);
+    s.dispatch(ControlInput::down(op_ref, id_op, 0, lay_op(ContactPhase::Down, 1.0))).unwrap();
+    s.dispatch(ControlInput::moved(id_op, lay_op(ContactPhase::Move, 0.5))).unwrap();
+    s.dispatch(ControlInput::down(size_ref, id_bad_up, 0, sz(ContactPhase::Down, Some(before_size)))).unwrap();
+    s.dispatch(ControlInput::moved(id_bad_up, sz(ContactPhase::Move, Some(72.0)))).unwrap();
+    s.dispatch(ControlInput::up(id_bad_up, UiAction::ToolSettingContact { id: "opacity".into(), phase: ContactPhase::Up, value: Some(0.2), gesture_id: 0 })).unwrap();
+    assert!((s.state().brush.diameter - before_size).abs() < 0.5, "malformed Up cancels and restores size");
+    assert!(!s.has_active_contact(id_bad_up), "malformed Up does not leave ID open");
+    assert!(s.has_active_contact(id_op), "malformed Up on BRUSH does not touch DRAWING edit");
+
+    let id_stale_dt = cid(21, 3);
+    s.dispatch(ControlInput::down(size_ref, id_stale_dt, 0, sz(ContactPhase::Down, Some(before_size)))).unwrap();
+    s.dispatch(ControlInput::moved(id_stale_dt, sz(ContactPhase::Move, Some(66.0)))).unwrap();
+    let stale_ref = crate::control_offers::ControlRef { revision: 999_999, surface: ControlSurface::Toolbar as u32, slot: 0 };
+    let fb_stale = ControlInput::Up { id: id_stale_dt, action: Box::new(sz(ContactPhase::Up, Some(66.0))) };
+    s.dispatch(ControlInput::double_tap(stale_ref, UiAction::ResetToolSetting { id: "size".into() }, Some(fb_stale))).unwrap();
+    assert!((s.state().brush.diameter - before_size).abs() < 0.5, "stale DoubleTap cancels its owner");
+    assert!(!s.has_active_contact(id_stale_dt));
+    assert!(s.has_active_contact(id_op), "stale DoubleTap on BRUSH does not touch DRAWING edit");
+    s.dispatch(ControlInput::up(id_op, lay_op(ContactPhase::Up, 0.5))).unwrap();
+    assert!((s.state().layers.iter().find(|l| l.id == layer_id).unwrap().opacity - 0.5).abs() < 1e-3);
+}
+
+#[test]
+fn canvas_stroke_and_trial_handle_are_never_refused_by_held_controls() {
+    use crate::control_offers::{ContactId, ControlInput, ControlSurface};
+    use crate::session::test_support::Recorder;
+    use crate::{
+        CommandId, ContactPhase, EffectAction, NumericOperation, Platform,
+        PointerButton, PointerKind, UiAction, UiInput, UiSession,
+    };
+    use layer_core::Point;
+    use layer_engine::{PenEvent, PenPhase, SampleFlags, ToolKind};
+
+    let cid = |stream, serial| ContactId::new(stream, std::num::NonZeroU64::new(serial).unwrap());
+    let pen_ev = |s: &UiSession<Recorder>, seq: u64, phase: PenPhase, x: f32| PenEvent {
+        device_id: 1, sequence: seq, timestamp_ns: seq * 1_000_000, view_revision: s.state().camera.revision,
+        surface_position: Point { x, y: 120.0 }, pressure: if phase == PenPhase::Up { 0.0 } else { 0.6 },
+        tilt_radians: [0.0, 0.0], twist_radians: 0.0, distance: 0.0, phase, tool: ToolKind::Pen, flags: SampleFlags::PRIMARY,
+    };
+
+    {
+        let mut s = crate::session::test_support::session(Platform::Gtk);
+        s.frame(1, 1).unwrap();
+        let layer_id = s.state().layer_tools.editing_layer.as_ref().unwrap().id;
+        let lay_op = |phase, opacity| UiAction::Effect {
+            action: EffectAction::Gesture { phase, action: Box::new(EffectAction::LayerOpacity { layer: layer_id, opacity }) },
+        };
+        let op_ref = s.test_controls().find_action(ControlSurface::LayerProperties, &lay_op(ContactPhase::Down, 1.0)).unwrap();
+        let target = s.engine().document().working.target.unwrap();
+        let raster_before = s.engine().document().target_raster(target).unwrap().identity();
+        let strokes_before = s.engine().metrics().committed_strokes;
+
+        let id1 = cid(30, 1);
+        s.dispatch(ControlInput::down(op_ref, id1, 0, lay_op(ContactPhase::Down, 1.0))).unwrap();
+        s.dispatch(ControlInput::moved(id1, lay_op(ContactPhase::Move, 0.4))).unwrap();
+        assert!((s.state().layers.iter().find(|l| l.id == layer_id).unwrap().opacity - 0.4).abs() < 1e-3);
+
+        s.pen(pen_ev(&s, 1, PenPhase::Down, 100.0));
+        s.pen(pen_ev(&s, 2, PenPhase::Move, 140.0));
+        s.pen(pen_ev(&s, 3, PenPhase::Up, 180.0));
+        for f in 2..15 { s.frame(f * 10_000_000, f * 10_000_000).unwrap(); }
+        assert!(s.engine().metrics().committed_strokes > strokes_before, "pen stroke is never refused");
+        assert_ne!(s.engine().document().target_raster(target).unwrap().identity(), raster_before);
+
+        assert!(s.dispatch(ControlInput::lost(id1)).unwrap().control_admitted);
+        for f in 15..25 { s.frame(f * 10_000_000, f * 10_000_000).unwrap(); }
+        let strokes_after = s.engine().metrics().committed_strokes;
+        assert!(strokes_after > strokes_before);
+
+        let opacity_after_lost = s.state().layers.iter().find(|l| l.id == layer_id).unwrap().opacity;
+        assert!((opacity_after_lost - 0.4).abs() < 1e-3);
+        s.dispatch(UiAction::Invoke { command: CommandId::Undo }).unwrap();
+        for f in 25..35 { s.frame(f * 10_000_000, f * 10_000_000).unwrap(); }
+        let after_first_undo_raster = s.engine().document().target_raster(target).unwrap().identity();
+        let after_first_undo_op = s.state().layers.iter().find(|l| l.id == layer_id).unwrap().opacity;
+        assert_ne!(after_first_undo_raster, raster_before, "first Undo leaves the stroke in the drawing");
+        assert!((after_first_undo_op - 1.0).abs() < 1e-3, "first Undo reverts Layer Opacity alone");
+        s.dispatch(UiAction::Invoke { command: CommandId::Undo }).unwrap();
+        for f in 35..45 { s.frame(f * 10_000_000, f * 10_000_000).unwrap(); }
+        let after_second_undo_raster = s.engine().document().target_raster(target).unwrap().identity();
+        let after_second_undo_op = s.state().layers.iter().find(|l| l.id == layer_id).unwrap().opacity;
+        assert_eq!(after_second_undo_raster, raster_before, "second Undo removes the stroke alone");
+        assert!((after_second_undo_op - 1.0).abs() < 1e-3);
+
+        let id2 = cid(30, 2);
+        let op_ref2 = s.test_controls().find_action(ControlSurface::LayerProperties, &lay_op(ContactPhase::Down, 1.0)).unwrap();
+        assert!(s.dispatch(ControlInput::down(op_ref2, id2, 0, lay_op(ContactPhase::Down, 0.7))).unwrap().control_admitted);
+        assert!(s.dispatch(ControlInput::up(id2, lay_op(ContactPhase::Up, 0.7))).unwrap().control_admitted);
+        assert!((s.state().layers.iter().find(|l| l.id == layer_id).unwrap().opacity - 0.7).abs() < 1e-3);
+    }
+
+    {
+        let mut s = crate::session::test_support::session(Platform::Gtk);
+        s.frame(1, 1).unwrap();
+        s.dispatch(UiAction::Effect { action: EffectAction::TryFilter { effect: "vignette".into() } }).unwrap();
+        s.frame(2, 2).unwrap();
+        let handle = s.filter_handle_overlay().expect("vignette trial handle").handles[0].logical;
+        let (layer, prop_key) = s.state().settings_bar.as_ref().unwrap().items.iter().find_map(|item| match &item.option {
+            crate::ToolOption::Property { layer, control, .. } if matches!(control.kind, crate::PropertyKind::Number { .. }) => {
+                Some((*layer, control.key.clone()))
+            }
+            _ => None,
+        }).expect("radial blur numeric property");
+        let num = |phase, val: f64| UiAction::Effect {
+            action: EffectAction::Gesture {
+                phase,
+                action: Box::new(EffectAction::Number {
+                    layer,
+                    key: prop_key.clone(),
+                    operation: NumericOperation::Value { value: val },
+                }),
+            },
+        };
+        let strength_ref = s.test_controls().find_action(ControlSurface::SettingsBar, &num(ContactPhase::Down, 0.0)).unwrap();
+
+        let id1 = cid(31, 1);
+        assert!(s.dispatch(ControlInput::down(strength_ref, id1, 0, num(ContactPhase::Down, 12.0))).unwrap().control_admitted);
+        s.dispatch(ControlInput::moved(id1, num(ContactPhase::Move, 20.0))).unwrap();
+        let moved_handle = [handle[0] + 40.0, handle[1] + 20.0];
+        let ptr = |phase, position| UiInput::Pointer {
+            id: 7, kind: PointerKind::Pen, button: PointerButton::Primary, phase, position, time_ns: 1_000_000,
+        };
+        assert!(s.input(ptr(ContactPhase::Down, handle)).unwrap().handled, "trial handle press on canvas is never refused");
+        let id_blocked = cid(31, 2);
+        assert!(!s.dispatch(ControlInput::down(strength_ref, id_blocked, 0, num(ContactPhase::Down, 5.0))).unwrap().control_admitted);
+        s.input(ptr(ContactPhase::Move, moved_handle)).unwrap();
+        s.input(ptr(ContactPhase::Up, moved_handle)).unwrap();
+        let handle_after = s.filter_handle_overlay().expect("radial blur trial handle after").handles[0].logical;
+        assert!((handle_after[0] - handle[0]).hypot(handle_after[1] - handle[1]) > 5.0, "handle moved on canvas");
+        s.dispatch(ControlInput::lost(id1)).unwrap();
+        let id3 = cid(31, 3);
+        let strength_ref2 = s.test_controls().find_action(ControlSurface::SettingsBar, &num(ContactPhase::Down, 0.0)).unwrap();
+        assert!(s.dispatch(ControlInput::down(strength_ref2, id3, 0, num(ContactPhase::Down, 15.0))).unwrap().control_admitted);
+        assert!(s.dispatch(ControlInput::up(id3, num(ContactPhase::Up, 15.0))).unwrap().control_admitted);
+    }
+}
+
+#[test]
+fn quick_mask_overlay_opacity_cancel_restores_value_and_releases_drawing_place() {
+    use crate::control_offers::{ContactId, ControlInput, ControlSurface, EditPlaces};
+    use crate::{CommandId, ContactPhase, EffectAction, NumericOperation, Platform, UiAction};
+    use layer_core::EffectValue;
+
+    let cid = |serial| ContactId::new(32, std::num::NonZeroU64::new(serial).unwrap());
+    let mut s = crate::session::test_support::session(Platform::Gtk);
+    s.frame(1, 1).unwrap();
+    s.dispatch(UiAction::Invoke { command: CommandId::QuickMask }).unwrap();
+    let mask_opacity = |s: &crate::UiSession<crate::session::test_support::Recorder>| {
+        s.state().layer_properties.controls.iter().find_map(|c| {
+            (c.key == "mask_opacity").then(|| match c.value {
+                EffectValue::Number(v) => v,
+                _ => panic!("expected numeric mask_opacity"),
+            })
+        }).expect("mask_opacity control")
+    };
+    assert!((mask_opacity(&s) - 0.5).abs() < 1e-3);
+
+    let act = |phase, value| UiAction::Effect {
+        action: EffectAction::Gesture {
+            phase,
+            action: Box::new(EffectAction::Number {
+                layer: 0,
+                key: "mask_opacity".into(),
+                operation: NumericOperation::Value { value },
+            }),
+        },
+    };
+    let op_ref = s.test_controls().find_action(ControlSurface::LayerProperties, &act(ContactPhase::Down, 0.5)).unwrap();
+    let id1 = cid(1);
+    assert!(s.dispatch(ControlInput::down(op_ref, id1, 0, act(ContactPhase::Down, 0.35))).unwrap().control_admitted);
+    assert!((mask_opacity(&s) - 0.35).abs() < 1e-3);
+    assert!(s.dispatch(ControlInput::moved(id1, act(ContactPhase::Move, 0.70))).unwrap().control_admitted);
+    assert!((mask_opacity(&s) - 0.70).abs() < 1e-3);
+    assert!(s.dispatch(ControlInput::cancel(id1)).unwrap().control_admitted);
+
+    assert!((mask_opacity(&s) - 0.5).abs() < 1e-3, "Cancel restores 50% overlay opacity");
+    assert!(!s.has_active_contact(id1));
+    assert!(!s.conflicts(EditPlaces::DRAWING), "Cancel clears Quick Mask gesture so DRAWING is idle");
+
+    assert!(!s.dispatch(ControlInput::up(id1, act(ContactPhase::Up, 0.80))).unwrap().control_admitted);
+    assert!(!s.dispatch(ControlInput::lost(id1)).unwrap().control_admitted);
+    assert!((mask_opacity(&s) - 0.5).abs() < 1e-3);
+
+    let id2 = cid(2);
+    let op_ref2 = s.test_controls().find_action(ControlSurface::LayerProperties, &act(ContactPhase::Down, 0.5)).unwrap();
+    assert!(s.dispatch(ControlInput::down(op_ref2, id2, 0, act(ContactPhase::Down, 0.25))).unwrap().control_admitted);
+    assert!((mask_opacity(&s) - 0.25).abs() < 1e-3);
+    assert!(s.dispatch(ControlInput::up(id2, act(ContactPhase::Up, 0.25))).unwrap().control_admitted);
+    assert!((mask_opacity(&s) - 0.25).abs() < 1e-3);
+}

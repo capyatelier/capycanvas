@@ -119,10 +119,21 @@ impl<R: CanvasRenderer> UiSession<R> {
     }
     pub(crate) fn edit_sdr_rendition_contact(&mut self, phase: ContactPhase, recipe: layer_core::color::hdr::SdrRendition, contact: Option<ContactId>) -> Result<UiChange, crate::ColorFeatureError> {
         if phase == ContactPhase::Down {
+            if let Some(id) = contact && !self.contact_id_fresh(id) {
+                return Ok(self.changed(0, false));
+            }
+            if self.conflicts_for(crate::control_offers::EditPlaces::DRAWING, contact) {
+                if let Some(id) = contact { self.controls.record_contact(id); }
+                return Ok(self.changed(0, false));
+            }
             self.require_proof_idle()?;
             if !self.engine.document().composition().color.depth.is_float() {
                 return Err(crate::ColorFeatureError::ProofHdrArtwork);
             }
+            if recipe.validate().is_err() {
+                return Err(crate::ColorFeatureError::ProofInvalidRendition);
+            }
+            if let Some(id) = contact { self.controls.record_contact(id); }
             self.sdr_gesture = Some(SdrGesture { original: self.engine.document().output().sdr, contact });
         } else if !self.sdr_gesture.as_ref().is_some_and(|g| g.contact == contact) {
             return Ok(self.changed(0, false));
@@ -142,7 +153,9 @@ impl<R: CanvasRenderer> UiSession<R> {
                 self.refresh_commands();
             }
         }
-        Ok(self.changed(regions::DOCUMENT | regions::COMMANDS | regions::BRUSH, true))
+        let mut change = self.changed(regions::DOCUMENT | regions::COMMANDS | regions::BRUSH, true);
+        if contact.is_some() { change.control_admitted = true; }
+        Ok(change)
     }
     pub(crate) fn end_sdr_contact_by_id(&mut self, id: ContactId, cancel: bool) -> Result<Option<UiChange>, String> {
         if !self.sdr_gesture.as_ref().is_some_and(|g| g.contact == Some(id)) {

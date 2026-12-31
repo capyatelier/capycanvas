@@ -28,6 +28,10 @@ impl StopDrag {
         let cid = edits.get(self.press)?;
         Some(super::wrap_contact_tail(Some(cid), phase, self.target.edit_action(self.contact.moved_edit(x - self.origin[0]), Some(phase))))
     }
+    fn end_msg(&self, edits: &crate::host::RunningEdits, edit: GradientEdit) -> Option<AppIntent> {
+        let cid = edits.get(self.press)?;
+        Some(super::wrap_contact_tail(Some(cid), ContactPhase::Up, self.target.edit_action(edit, Some(ContactPhase::Up))))
+    }
 }
 
 fn color_target(
@@ -117,12 +121,12 @@ impl GradientEditor {
             }),
             PointerPhase::Up => self.drag.take_if(|d| event.belongs_to(d.press)).map(|mut d| {
                 let mut update = Update::consumed().with_release();
-                if !d.dragged && let Some(color_target) = d.tap_color.take() {
-                    if let Some(msg) = d.contact_msg(ctx.edits, ContactPhase::Up, d.origin[0]) {
-                        update.push_intent(msg);
-                    }
-                    update.push_intent(UiAction::GradientColorMenu { target: color_target }.into());
-                } else if let Some(msg) = d.contact_msg(ctx.edits, ContactPhase::Up, event.pos[0]) {
+                let msg = if !d.dragged && let Some(color_target) = d.tap_color.take() {
+                    d.end_msg(ctx.edits, GradientEdit::OpenColorMenu { target: Box::new(color_target) })
+                } else {
+                    d.contact_msg(ctx.edits, ContactPhase::Up, event.pos[0])
+                };
+                if let Some(msg) = msg {
                     update.push_intent(msg);
                 }
                 update

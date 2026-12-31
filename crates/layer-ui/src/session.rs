@@ -4136,11 +4136,18 @@ impl<R: CanvasRenderer> UiSession<R> {
         let Some(swap) = color_history_session::paint_edit(&action).filter(|_| !self.defers(&action)) else {
             return self.dispatch_action(action);
         };
-        self.end_scoped_color_contact();
+        let unscoped_color_body = self.color_history.has_unscoped_contact()
+            && !self.bubble_state.has_wheel()
+            && matches!(&action, UiAction::Color { .. } | UiAction::SetColor { .. });
+        let owned = if unscoped_color_body { self.color_contact_places() } else { control_offers::EditPlaces::NONE };
+        let places = self.action_edit_places(&action).without(owned);
+        if !places.is_empty() && self.conflicts(places) {
+            return Ok(UiChange::default());
+        }
         let context = self.color_edit_context();
         let wheel_motion = matches!(&action, UiAction::Color { action: ColorAction::PickWheel { .. } });
         let before = self.paint_before();
-        let result = self.dispatch_action(action);
+        let result = self.within_owned_edit(owned, |s| s.dispatch_action(action));
         if result.is_ok() && !wheel_motion && context != self.color_edit_context() && self.end_color_contact() {
             return result;
         }
@@ -4276,6 +4283,29 @@ impl<R: CanvasRenderer> UiSession<R> {
         if self.is_stale_dialog_action(&action) {
             return Ok(UiChange::default());
         }
+        if let Some(id) = Self::deferred_contact_id(&action)
+            && !Self::is_down_contact_action(&action)
+            && self.deferred_contact_ended(id)
+        {
+            return Ok(UiChange::default());
+        }
+        let down_id = Self::down_contact_id(&action);
+        if let Some(id) = down_id && !self.contact_id_fresh(id) {
+            return Ok(UiChange::default());
+        }
+        let owner_unavailable = (self.rendering_suspended && !Self::action_without_renderer(&action))
+            || (self.workspace_read_only() && !action.admitted_while_workspace_busy())
+            || (self.workspace_transition && !action.is_host_report());
+        if !owner_unavailable {
+            let places = self.action_edit_places(&action);
+            let setting_busy = self.action_uses_active_setting(&action)
+                && !places.is_empty()
+                && (self.controls.active_setting.is_some() || self.queued_uses_active_setting(down_id));
+            if self.conflicts_for(places, down_id) || setting_busy {
+                if let Some(id) = down_id { self.controls.record_contact(id); }
+                return Ok(UiChange::default());
+            }
+        }
         if !action.is_host_report() {
             self.engine.complete_liquify_momentum();
             self.engine.backend_mut().shader_input();
@@ -4358,7 +4388,6 @@ impl<R: CanvasRenderer> UiSession<R> {
         if let UiAction::Notice { id, accept, action } = action {
             return self.notice_action(id, accept, action);
         }
-        self.finish_liquify_contact(&action)?;
         // An interrupted property contact still needs to restore its preview.
         // The gesture handler cancels it when editing is no longer available.
         let continuing_effect_gesture = matches!(&action,UiAction::Effect{action:
@@ -4914,33 +4943,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                 }
                 (0, false)
             }
-            UiAction::GradientColorMenu { target } => {
-                self.require_idle()?;
-                let mut reg = HOST;
-                if let Some((color, select)) = self.gradient_color_target(&target, false) {
-                    if select {
-                        match &target.destination {
-                            GradientDestination::Tool { .. } => {
-                                self.layer_interaction.gradient_stop = target.index;
-                                self.refresh_document();
-                                reg |= DOCUMENT | SETTINGS_BAR;
-                            }
-                            GradientDestination::Effect { layer, key, .. } => {
-                                self.property_editor_mut_for(*layer).select_stop(key, target.index);
-                                if self.filter_trial_serial_for(*layer).is_some() {
-                                    self.refresh_trial_properties();
-                                } else {
-                                    self.refresh_document();
-                                    reg |= DOCUMENT;
-                                }
-                                reg |= SETTINGS_BAR;
-                            }
-                        }
-                    }
-                    self.request(HostRequestKind::GradientColor { target, color })?;
-                }
-                (reg, false)
-            }
+            UiAction::GradientColorMenu { target } => (self.open_gradient_color_menu(target)?, false),
             UiAction::GradientColorValue { target, color } => {
                 if self.gradient_color_target(&target, true).is_some() {
                     let position = target.original.stops[target.index].position;
@@ -5192,14 +5195,6 @@ impl<R: CanvasRenderer> UiSession<R> {
             UiAction::Effect { action } if self.hold_scrub_value(&action) => (0, true),
             UiAction::Effect { action } => {
                 let trial_target = action.property_owner().is_some_and(|(layer, _)| self.is_filter_trial_target(layer));
-                if let EffectAction::CurveRemoveAt { layer, key, epoch, .. } = &action
-                    && self.curve_action_target(*layer, key, *epoch)
-                    && self.property_editor_for(*layer).contact_index(key).is_some()
-                    && !self.paint_contact_busy()
-                {
-                    self.property_editor_mut_for(*layer).end_contact();
-                    self.cancel_effect_gesture()?;
-                }
                 if !continuing_effect_gesture {
                     self.require_idle()?;
                 }
@@ -8887,6 +8882,15 @@ impl<R: CanvasRenderer> UiSession<R> {
         let mut brush = self.tools.brush_in_for(id, self.engine.document().composition().color.space, effective_erasing)?;
         self.prepare_brush_tips(&mut brush, true)?;
         if cancel_gesture {
+            if self.controls.active_setting.as_ref().is_some_and(|e| matches!(e.kind, control_offers::SettingEditKind::Liquify)) {
+                match self.step_setting_edit(true, None) {
+                    Ok(released) => self.defer_publication(released),
+                    Err(GateError::Failed(error)) => return Err(error),
+                    Err(GateError::Deferred) => {}
+                }
+            } else if self.liquify_preview_active() {
+                self.liquify_contact(ContactPhase::Up)?;
+            }
             self.cancel_layer_gesture()?;
         }
         self.engine.set_brush(brush.clone()).map_err(error)?;

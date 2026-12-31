@@ -496,12 +496,14 @@ fn hdr_bubble_intensity_commits_cancels_and_retires_with_its_color_context() {
         wheel_contact(&mut s, id, ContactPhase::Up, ColorWheelPart::Field, [20., -10.]).unwrap();
         assert_eq!(s.state.colors.hdr_intensity(), 3.);
         change(&mut s, ContactPhase::Down, 4.);
+        let held = s.state.colors.clone();
         s.dispatch(UiAction::Color { action: ColorAction::Select { slot: ColorSlot::Background } }).unwrap();
-        let background = s.state.colors.clone();
+        assert_eq!(s.state.colors, held, "slot change is refused while intensity contact is held");
         change(&mut s, ContactPhase::Move, 6.);
         change(&mut s, ContactPhase::Cancel, 6.);
-        assert_eq!(s.state.colors, background);
+        assert_eq!(s.state.colors.hdr_intensity(), 3.);
         assert_eq!(s.engine.checkpoint(), checkpoint);
+        s.dispatch(UiAction::Color { action: ColorAction::Select { slot: ColorSlot::Background } }).unwrap();
         act(&mut s, BubbleAction::SetIntensity { id, stops: 12. }).unwrap();
         let [low, high] = HdrIntensityArc::range(12., depth);
         let presentation = s.bubble_presentations().into_iter().find(|packet| packet.view.id == id).unwrap().color.unwrap();
@@ -593,7 +595,9 @@ fn bubble_wheel_replacement_cannot_restore_a_previous_context_color() {
     for replacement in ["slot","shape","document","workspace"] {
         let mut s = desk();
         let id = take_ring(&mut s,FAR);
+        let original = s.state.colors.definition();
         wheel_contact(&mut s,id,ContactPhase::Down,ColorWheelPart::Field,[20.,-10.]).unwrap();
+        let held = s.state.colors.definition();
         match replacement {
             "slot" => {s.dispatch(UiAction::Color {action:ColorAction::Select {slot:ColorSlot::Background}}).unwrap();}
             "shape" => {s.dispatch(UiAction::Color {action:ColorAction::Shape {shape:ColorShape::Square}}).unwrap();}
@@ -603,6 +607,12 @@ fn bubble_wheel_replacement_cannot_restore_a_previous_context_color() {
         }
         let color=RgbColor::new(RgbSpace::Srgb,[0.15,0.7,0.3,1.]).unwrap();
         s.dispatch(UiAction::Color {action:ColorAction::Definition {color}}).unwrap();
+        if matches!(replacement, "slot" | "shape") {
+            assert_eq!(s.state.colors.definition(), held, "{replacement}: color actions refused while wheel contact is held");
+            wheel_contact(&mut s,id,ContactPhase::Cancel,ColorWheelPart::Field,[-10.,20.]).unwrap();
+            assert_eq!(s.state.colors.definition(), original, "{replacement}: Cancel restores original");
+            continue;
+        }
         for phase in [ContactPhase::Move,ContactPhase::Cancel,ContactPhase::Up] {
             wheel_contact(&mut s,id,phase,ColorWheelPart::Field,[-10.,20.]).unwrap();
             assert_eq!(s.state.colors.definition(),color,"{replacement}: {phase:?} cannot retarget the old contact");
@@ -711,8 +721,10 @@ fn bubble_wheel_rejects_invalid_contacts_and_preserves_transparent_and_mask_pain
         s.dispatch(UiAction::Color {action:ColorAction::Select {slot:ColorSlot::Transparent}}).unwrap();
         let original=s.state.display_colors().definition();
         wheel_contact(&mut s,id,ContactPhase::Down,ColorWheelPart::Field,[20.,-10.]).unwrap();
-        assert_ne!(s.state.display_colors().definition(),original);
-        assert!(wheel_contact(&mut s,id,ContactPhase::Down,ColorWheelPart::Hue,[0.;2]).is_err());
+        let picked = s.state.display_colors().definition();
+        assert_ne!(picked,original);
+        assert_eq!(wheel_contact(&mut s,id,ContactPhase::Down,ColorWheelPart::Hue,[0.;2]).unwrap().regions, 0);
+        assert_eq!(s.state.display_colors().definition(), picked);
         assert!(wheel_contact(&mut s,id,ContactPhase::Move,ColorWheelPart::Field,[0.,f32::INFINITY]).is_err());
         wheel_contact(&mut s,id,ContactPhase::Cancel,ColorWheelPart::Field,[0.;2]).unwrap();
         assert_eq!(s.state.display_colors().definition(),original,"mask={mask}");
@@ -3107,21 +3119,33 @@ fn put_back_all_follows_bubbles_torn_from_the_selected_tool() {
 fn scoped_panel_replacement_retires_old_bubble_color_continuations() {
     let mut s = desk();
     let id = take_ring(&mut s, FAR);
+    let original = s.state.colors.clone();
     wheel_contact(&mut s, id, ContactPhase::Down, ColorWheelPart::Field, [20., -10.]).unwrap();
-    let before = s.state.colors.clone();
-    let scope = ColorContactScope::new(1, s.color_edit_context(), ColorContactKind::Wheel);
-    s.dispatch(UiAction::ScopedColorContact { scope, phase: ContactPhase::Down,
+    let held = s.state.colors.clone();
+    let cid = UiSession::<Recorder>::test_contact_id(81);
+    let scope = ColorContactScope::new(1, s.color_edit_context(), ColorContactKind::Wheel).with_contact(Some(cid));
+    let refused = s.dispatch(UiAction::ScopedColorContact { scope, phase: ContactPhase::Down,
         action: Some(ColorAction::PickWheel { part: ColorWheelPart::Field, point: [58., 88.], size: 160. }) }).unwrap();
-    let picked = s.state.colors.clone();
-    assert_ne!(picked, before);
-    for phase in [ContactPhase::Move, ContactPhase::Cancel, ContactPhase::Up] {
-        wheel_contact(&mut s, id, phase, ColorWheelPart::Field, [-10., 20.]).unwrap();
-        assert_eq!(s.state.colors, picked);
+    assert_eq!(refused.regions, 0);
+    assert_eq!(s.state.colors, held);
+    for (phase, action) in [
+        (ContactPhase::Move, Some(ColorAction::PickWheel { part: ColorWheelPart::Field, point: [40., 40.], size: 160. })),
+        (ContactPhase::Cancel, None),
+        (ContactPhase::Up, None),
+    ] {
+        assert_eq!(s.dispatch(UiAction::ScopedColorContact { scope, phase, action }).unwrap().regions, 0);
+        assert_eq!(s.state.colors, held);
     }
-    s.dispatch(UiAction::ScopedColorContact { scope, phase: ContactPhase::Cancel, action: None }).unwrap();
-    assert_eq!(s.state.colors, before);
-    wheel_contact(&mut s, id, ContactPhase::Down, ColorWheelPart::Field, [20., -10.]).unwrap();
     wheel_contact(&mut s, id, ContactPhase::Cancel, ColorWheelPart::Field, [20., -10.]).unwrap();
+    assert_eq!(s.state.colors, original);
+    assert_eq!(s.dispatch(UiAction::ScopedColorContact { scope, phase: ContactPhase::Down,
+        action: Some(ColorAction::PickWheel { part: ColorWheelPart::Field, point: [58., 88.], size: 160. }) }).unwrap().regions, 0);
+    let fresh = ColorContactScope::new(2, s.color_edit_context(), ColorContactKind::Wheel).with_contact(Some(UiSession::<Recorder>::test_contact_id(82)));
+    s.dispatch(UiAction::ScopedColorContact { scope: fresh, phase: ContactPhase::Down,
+        action: Some(ColorAction::PickWheel { part: ColorWheelPart::Field, point: [58., 88.], size: 160. }) }).unwrap();
+    assert_ne!(s.state.colors, original);
+    s.dispatch(UiAction::ScopedColorContact { scope: fresh, phase: ContactPhase::Cancel, action: None }).unwrap();
+    assert_eq!(s.state.colors, original);
 }
 
 #[test]

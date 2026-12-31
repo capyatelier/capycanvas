@@ -16,6 +16,7 @@ pub enum GradientEdit {
     Reverse,
     UseCurrentColor {index:usize},
     Reset,
+    OpenColorMenu {target:Box<GradientColorTarget>},
 }
 impl GradientDestination {
     pub fn edit_action(&self, edit: GradientEdit, phase: Option<ContactPhase>) -> UiAction {
@@ -119,6 +120,34 @@ impl<R:CanvasRenderer> UiSession<R> {
         vec![ToolOption::Choice {id:"gradient-shape",label:self.localization().text(MessageId::RESOURCES_PARAMETER_GRADIENT_FILL_STYLE),
             segmented:true, labeled:false,columns:None,beside:None,before:None,heading:None,reset:None,items:self.group_choices(ToolControlGroup::Slot(ToolSlotId::Gradient),None).into_iter().map(|(_,item)|item).collect()},ToolOption::Gradient(Box::new(control))]
     }
+    pub(in crate::session) fn open_gradient_color_menu(&mut self, target: GradientColorTarget) -> Result<u32, String> {
+        self.require_idle()?;
+        let mut reg = regions::HOST;
+        if let Some((color, select)) = self.gradient_color_target(&target, false) {
+            if select {
+                match &target.destination {
+                    GradientDestination::Tool { .. } => {
+                        self.layer_interaction.gradient_stop = target.index;
+                        self.refresh_document();
+                        reg |= regions::DOCUMENT | regions::SETTINGS_BAR;
+                    }
+                    GradientDestination::Effect { layer, key, .. } => {
+                        self.property_editor_mut_for(*layer).select_stop(key, target.index);
+                        if self.filter_trial_serial_for(*layer).is_some() {
+                            self.refresh_trial_properties();
+                        } else {
+                            self.refresh_document();
+                            reg |= regions::DOCUMENT;
+                        }
+                        reg |= regions::SETTINGS_BAR;
+                    }
+                }
+            }
+            self.request(HostRequestKind::GradientColor { target, color })?;
+        }
+        Ok(reg)
+    }
+
     pub(super) fn gradient_action(&mut self,target:GradientDestination,edit:GradientEdit)->Result<(),String> {
         let mut gradient=match &target {
             GradientDestination::Tool {epoch}=> {
@@ -138,7 +167,7 @@ impl<R:CanvasRenderer> UiSession<R> {
             GradientEdit::UseCurrentColor {index}|GradientEdit::Position {index,..}|GradientEdit::Stop {index:Some(index),remove:false,..}=>Some(*index),
             GradientEdit::Stop {index:Some(index),remove:true,..}=>Some(if *index>0 && index+1<count {index-1} else {*index}),
             GradientEdit::Stop {index:None,position,..}=>Some(gradient.stops.partition_point(|stop|stop.position<position.clamp(0.,1.))),
-            GradientEdit::Interpolation {..}|GradientEdit::Reset=>None,
+            GradientEdit::Interpolation {..}|GradientEdit::Reset|GradientEdit::OpenColorMenu {..}=>None,
         };
         match edit {
             GradientEdit::Reverse=>gradient.reverse(),

@@ -4739,6 +4739,7 @@ fn classify_op_edit(op: &AppOutputOp) -> Option<OpEditEvent> {
                     | layer_ui::BubbleAction::Wheel { phase, contact: Some(id), .. }
                     | layer_ui::BubbleAction::Intensity { phase, contact: Some(id), .. },
             } => Some(phase_event(*phase, *id)),
+            UiAction::Bubble { action: layer_ui::BubbleAction::AfterCancel { contact, .. } } => Some(OpEditEvent::Cancel(*contact)),
             UiAction::CurveEditor { target: layer_ui::CurveEditorTarget::Pressure { .. } | layer_ui::CurveEditorTarget::Tilt { .. }, action } => match action {
                 layer_ui::CurveEditorAction::Contact { phase, contact: Some(id), .. } => Some(phase_event(*phase, *id)),
                 layer_ui::CurveEditorAction::RemoveAt { contact: Some(id), .. } => Some(OpEditEvent::End(*id)),

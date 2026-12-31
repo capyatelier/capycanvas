@@ -3434,7 +3434,13 @@ mod tests {
         tap_actions.extend(host.dispatch_pointer(PointerEvent::mouse(MouseButton::Primary, PointerPhase::Down, [stop_x, mid_y], viewport, 200)).into_ui_actions());
         tap_actions.extend(host.dispatch_pointer(PointerEvent::mouse(MouseButton::Primary, PointerPhase::Move, [stop_x + 1.0, mid_y], viewport, 210)).into_ui_actions());
         tap_actions.extend(host.dispatch_pointer(PointerEvent::mouse(MouseButton::Primary, PointerPhase::Up, [stop_x + 1.0, mid_y], viewport, 220)).into_ui_actions());
-        assert!(tap_actions.iter().any(|a| matches!(a, UiAction::GradientColorMenu { target } if target.index == 1)), "tapping middle stop opens color editor for stop 1: {tap_actions:?}");
+        let is_stop_menu = |a: &UiAction, idx: usize| matches!(
+            a,
+            UiAction::Control { input: layer_ui::ControlInput::Up { action, .. } }
+                if matches!(action.as_ref(), UiAction::Effect { action: layer_ui::EffectAction::Gesture { phase: ContactPhase::Up, action } }
+                    if matches!(action.as_ref(), layer_ui::EffectAction::Gradient { edit: layer_ui::GradientEdit::OpenColorMenu { target }, .. } if target.index == idx))
+        );
+        assert!(tap_actions.iter().any(|a| is_stop_menu(a, 1)), "tapping middle stop opens color editor for stop 1: {tap_actions:?}");
         sync_sketch(&mut s, &mut host, &mut snap, &mut rev, viewport, tap_actions);
         assert!((tool_grad(&s).stops[1].position - before_pos).abs() < 1e-4, "tap within slop does not move stop");
 
@@ -3503,7 +3509,7 @@ mod tests {
         let mut pop_tap = Vec::new();
         pop_tap.extend(host.dispatch_pointer(PointerEvent::mouse(MouseButton::Primary, PointerPhase::Down, [pop_stop_x, pop_stop_y], viewport, 460)).into_ui_actions());
         pop_tap.extend(host.dispatch_pointer(PointerEvent::mouse(MouseButton::Primary, PointerPhase::Up, [pop_stop_x, pop_stop_y], viewport, 470)).into_ui_actions());
-        assert!(pop_tap.iter().any(|a| matches!(a, UiAction::GradientColorMenu { target } if target.index == 1)), "tapping stop in ⋮ opens color editor");
+        assert!(pop_tap.iter().any(|a| is_stop_menu(a, 1)), "tapping stop in ⋮ opens color editor: {pop_tap:?}");
 
         let (_, interp_rect) = a11y_bounds(&mut host, "settings-bar-popover-gradient-interpolation").expect("Blend colors in");
         let _ = host.dispatch_pointer(PointerEvent::mouse(MouseButton::Primary, PointerPhase::Down, [interp_rect.x + 8.0, interp_rect.y + 8.0], viewport, 500));

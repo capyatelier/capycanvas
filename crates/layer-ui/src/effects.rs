@@ -1533,24 +1533,31 @@ impl<R: CanvasRenderer> UiSession<R> {
         &mut self,
         phase: ContactPhase,
         action: EffectAction,
-    ) -> Result<(), String> {
+    ) -> Result<u32, String> {
         if let EffectAction::Gradient {target,..}=&action {
             let accepted=match target {
                 GradientDestination::Tool {epoch}=>*epoch==self.state.document_file.epoch && matches!(self.layer_interaction.tool,LayerCanvasTool::Gradient {..}),
                 GradientDestination::Effect {layer,epoch,..}=>self.property_editor_for(*layer).accepts(*layer,*epoch),
             };
-            if !accepted {return Ok(());}
+            if !accepted {return Ok(0);}
         }
         if matches!(&action,EffectAction::Gradient {target:GradientDestination::Tool {..},..}) {
             if phase==ContactPhase::Down {self.require_idle()?;self.layer_interaction.gradient_before=Some(self.layer_interaction.gradient.clone());}
-            else if self.layer_interaction.gradient_before.is_none() {return Ok(());}
-            if phase==ContactPhase::Cancel || self.workspace_read_only() || self.workspace_transition || self.rendering_suspended {self.cancel_effect_gesture()?;return Ok(());}
-            if phase==ContactPhase::Up { return self.finish_tool_gradient_contact(Some(action)); }
+            else if self.layer_interaction.gradient_before.is_none() {return Ok(0);}
+            if phase==ContactPhase::Cancel || self.workspace_read_only() || self.workspace_transition || self.rendering_suspended {self.cancel_effect_gesture()?;return Ok(0);}
+            if phase==ContactPhase::Up {
+                if let EffectAction::Gradient { edit: GradientEdit::OpenColorMenu { target }, .. } = action {
+                    self.finish_tool_gradient_contact(None)?;
+                    return self.open_gradient_color_menu(*target);
+                }
+                self.finish_tool_gradient_contact(Some(action))?;
+                return Ok(0);
+            }
             if let Err(reason)=self.effect_action_ungated(action) {self.cancel_effect_gesture()?;return Err(reason);}
-            return Ok(());
+            return Ok(0);
         }
         if let EffectAction::CurveNumber{layer,key,epoch,..}=&action
-            && !self.curve_action_target(*layer,key,*epoch) {return Ok(());}
+            && !self.curve_action_target(*layer,key,*epoch) {return Ok(0);}
         let layer_opacity = matches!(&action, EffectAction::LayerOpacity {..});
         let (layer, key) = match &action {
             EffectAction::LayerOpacity {layer,..} => (*layer, "opacity".into()),
@@ -1570,18 +1577,18 @@ impl<R: CanvasRenderer> UiSession<R> {
                 self.require_idle()?;
                 self.selection_masks.quick_property_gesture = Some((key.clone(), self.selection_masks.quick_properties.clone()));
             } else if self.selection_masks.quick_property_gesture.as_ref().is_none_or(|(k, _)| *k != key) {
-                return Ok(());
+                return Ok(0);
             }
             if phase == ContactPhase::Cancel || self.workspace_read_only() || self.workspace_transition || self.rendering_suspended {
                 self.cancel_effect_gesture()?;
-                return Ok(());
+                return Ok(0);
             }
-            if phase == ContactPhase::Up { return self.finish_quick_property_gesture(Some(action)); }
+            if phase == ContactPhase::Up { self.finish_quick_property_gesture(Some(action))?; return Ok(0); }
             if let Err(error) = self.effect_action_ungated(action) {
                 self.cancel_effect_gesture()?;
                 return Err(error);
             }
-            return Ok(());
+            return Ok(0);
         }
         if phase == ContactPhase::Down {
             self.require_idle()?;
@@ -1626,12 +1633,12 @@ impl<R: CanvasRenderer> UiSession<R> {
                         _ => true,
                     }
             }) {
-                return Ok(());
+                return Ok(0);
             }
         }
         if self.workspace_read_only() || self.workspace_transition || self.rendering_suspended {
             self.cancel_effect_gesture()?;
-            return Ok(());
+            return Ok(0);
         }
         let is_trial = self.effect_gesture.as_ref().is_some_and(EffectGesture::is_trial);
         let is_text_prop = matches!(
@@ -1649,6 +1656,10 @@ impl<R: CanvasRenderer> UiSession<R> {
                 self.effect_gesture.as_mut().unwrap().latest = Some(action);
             }
             ContactPhase::Up => {
+                if let EffectAction::Gradient { edit: GradientEdit::OpenColorMenu { target }, .. } = action {
+                    self.finish_effect_gesture(None)?;
+                    return self.open_gradient_color_menu(*target);
+                }
                 self.finish_effect_gesture(Some(action))?;
             }
             ContactPhase::Down | ContactPhase::Move => {
@@ -1668,7 +1679,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                 }
             }
         }
-        Ok(())
+        Ok(0)
     }
 
     pub(crate) fn finish_tool_gradient_contact(&mut self, action: Option<EffectAction>) -> Result<(), String> {
@@ -2236,6 +2247,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             | EffectAction::TrialScope { .. }
             | EffectAction::ApplyTrial { .. }
             | EffectAction::DiscardTrial { .. } => Ok(0),
+            EffectAction::Gesture { phase, action } => Ok(self.effect_gesture_action(phase, *action)?),
             other => {
                 self.effect_action_ungated(other)?;
                 Ok(0)
@@ -2344,8 +2356,6 @@ impl<R: CanvasRenderer> UiSession<R> {
             }
             EffectAction::CurveRemoveAt { layer, key, epoch, point, extent, point_count, first_point, pick_radius } => {
                 if !self.curve_action_target(layer, &key, epoch) { return Ok(()); }
-                self.property_editor_mut_for(layer).end_contact();
-                self.cancel_effect_gesture()?;
                 let EffectValue::Curve(points) = self.effect_parameter(layer, &key)? else { return Ok(()); };
                 if point_count.is_some_and(|count| count != points.len()) { return Ok(()); }
                 let radius = pick_radius.unwrap_or(curves::CURVE_PICK_RADIUS_PRECISE);
@@ -2370,7 +2380,6 @@ impl<R: CanvasRenderer> UiSession<R> {
                     return Ok(());
                 };
                 if phase == ContactPhase::Down {
-                    self.cancel_effect_gesture()?;
                     let radius = pick_radius.unwrap_or(curves::CURVE_PICK_RADIUS_PRECISE);
                     let index = curves::hit_within(&points, point, extent, radius)
                         .or_else(|| layer_core::curves::curve_reusable_knot(&points, point[0] / extent[0]));
@@ -2379,7 +2388,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                         return self.effect_gesture_action(
                             phase,
                             EffectAction::CurvePoint { layer, key, index: Some(index), point: points[index], remove: false },
-                        );
+                        ).map(|_| ());
                     }
                     let graph = [(point[0] / extent[0]).clamp(0., 1.), (1. - point[1] / extent[1]).clamp(0., 1.)];
                     if points.len() >= 32 || graph[0] <= 0. || graph[0] >= 1. {
@@ -2442,7 +2451,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                 let phase=if self.property_editor_for(layer).key()==Some(key_event.as_str()){ContactPhase::Move}else{ContactPhase::Down};
                 let mut point=points[index];point[axis]+=(if modifiers.shift{10.}else{1.})*direction/255.;
                 if axis==0 {let Some(x)=curves::point_between(point[0],points[index-1][0],points[index+1][0]) else{return Ok(());};point[0]=x;}else{point[1]=point[1].clamp(0.,1.);}
-                self.property_editor_mut_for(layer).press_key(&key_event);return self.effect_gesture_action(phase,action(point,false));
+                self.property_editor_mut_for(layer).press_key(&key_event);return self.effect_gesture_action(phase,action(point,false)).map(|_| ());
             }
             EffectAction::UseCurrentColor { layer, ref key }
             | EffectAction::Number { layer, ref key, .. }
@@ -2473,7 +2482,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                 };
                 return self.effect_action_ungated(EffectAction::Set { layer, key: key.clone(), value });
             }
-            EffectAction::Gesture { phase, action } => return self.effect_gesture_action(phase, *action),
+            EffectAction::Gesture { phase, action } => return self.effect_gesture_action(phase, *action).map(|_| ()),
             EffectAction::Gradient {target,edit}=>return self.gradient_action(target,edit),
             EffectAction::CurvePoint {
                 layer,

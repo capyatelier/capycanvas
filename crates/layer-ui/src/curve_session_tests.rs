@@ -456,27 +456,105 @@ fn curve_double_tap_uses_shared_positional_pick_across_effects_brush_and_calibra
                 }
             }
         };
-        let send_contact = |app: &mut UiSession<Recorder>, epoch: u64, phase: ContactPhase, point: [f32; 2], pick_radius: Option<f32>| {
-            let action = CurveEditorAction::Contact { epoch, phase, point, extent, pick_radius, contact: None };
+        let next_serial = std::cell::Cell::new(0u64);
+        let active_id = std::cell::Cell::new(None::<crate::ContactId>);
+        let active_offer = std::cell::Cell::new(None::<crate::ControlRef>);
+        let offer_for = |app: &mut UiSession<Recorder>| -> Option<crate::ControlRef> {
             match backend {
-                Backend::Effects => app.dispatch(UiAction::Effect { action: action.effect(layer, &key) }).unwrap(),
-                Backend::BrushInput => app.dispatch(UiAction::CurveEditor { target: CurveEditorTarget::BrushInput { key: PenInput::Pressure.into() }, action }).unwrap(),
-                Backend::Calibration => {
-                    let id = app.state.tilt_calibration.as_ref().unwrap().panel.id;
-                    app.dispatch(UiAction::CurveEditor { target: CurveEditorTarget::Tilt { id }, action }).unwrap()
+                Backend::Effects => Some(
+                    app.test_controls()
+                        .find_action(
+                            crate::ControlSurface::LayerProperties,
+                            &UiAction::CurveEditor {
+                                target: CurveEditorTarget::Effect { layer, key: key.clone() },
+                                action: CurveEditorAction::Reset,
+                            },
+                        )
+                        .unwrap(),
+                ),
+                Backend::BrushInput => Some(
+                    app.test_controls()
+                        .find_action(
+                            crate::ControlSurface::BrushSettings,
+                            &UiAction::CurveEditor {
+                                target: CurveEditorTarget::BrushInput { key: PenInput::Pressure.into() },
+                                action: CurveEditorAction::Reset,
+                            },
+                        )
+                        .unwrap(),
+                ),
+                Backend::Calibration => None,
+            }
+        };
+        let curve_target = |app: &UiSession<Recorder>| match backend {
+            Backend::Effects => CurveEditorTarget::Effect { layer, key: key.clone() },
+            Backend::BrushInput => CurveEditorTarget::BrushInput { key: PenInput::Pressure.into() },
+            Backend::Calibration => CurveEditorTarget::Tilt { id: app.state.tilt_calibration.as_ref().unwrap().panel.id },
+        };
+        let send_contact = |app: &mut UiSession<Recorder>, epoch: u64, phase: ContactPhase, point: [f32; 2], pick_radius: Option<f32>| {
+            let id = match phase {
+                ContactPhase::Down => {
+                    let serial = next_serial.get() + 1;
+                    next_serial.set(serial);
+                    let id = crate::ContactId::new(1, std::num::NonZeroU64::new(serial).unwrap());
+                    active_id.set(Some(id));
+                    id
                 }
+                ContactPhase::Move => active_id.get().expect("active press"),
+                ContactPhase::Up | ContactPhase::Cancel => active_id.take().expect("active press"),
             };
+            let target = curve_target(app);
+            match backend {
+                Backend::Effects | Backend::BrushInput => {
+                    let inner = UiAction::CurveEditor {
+                        target,
+                        action: CurveEditorAction::Contact { epoch, phase, point, extent, pick_radius, contact: None },
+                    };
+                    let wrapped = match phase {
+                        ContactPhase::Down => {
+                            let offer = offer_for(app).unwrap();
+                            active_offer.set(Some(offer));
+                            ControlInput::down(offer, id, 0, inner)
+                        }
+                        ContactPhase::Move => ControlInput::moved(id, inner),
+                        ContactPhase::Up => {
+                            active_offer.set(None);
+                            ControlInput::up(id, inner)
+                        }
+                        ContactPhase::Cancel => {
+                            active_offer.set(None);
+                            ControlInput::cancel(id)
+                        }
+                    };
+                    app.dispatch(wrapped).unwrap();
+                }
+                Backend::Calibration => {
+                    let action = CurveEditorAction::Contact { epoch, phase, point, extent, pick_radius, contact: Some(id) };
+                    app.dispatch(UiAction::CurveEditor { target, action }).unwrap();
+                }
+            }
         };
         let send_remove = |app: &mut UiSession<Recorder>, epoch: u64, point: [f32; 2], point_count: Option<usize>, first_point: Option<[f32; 2]>, pick_radius: Option<f32>| {
-            let action = CurveEditorAction::RemoveAt { epoch, point, extent, point_count, first_point, pick_radius, contact: None };
+            let id = active_id.take().expect("active press");
+            let target = curve_target(app);
             match backend {
-                Backend::Effects => app.dispatch(UiAction::Effect { action: action.effect(layer, &key) }).unwrap(),
-                Backend::BrushInput => app.dispatch(UiAction::CurveEditor { target: CurveEditorTarget::BrushInput { key: PenInput::Pressure.into() }, action }).unwrap(),
-                Backend::Calibration => {
-                    let id = app.state.tilt_calibration.as_ref().unwrap().panel.id;
-                    app.dispatch(UiAction::CurveEditor { target: CurveEditorTarget::Tilt { id }, action }).unwrap()
+                Backend::Effects | Backend::BrushInput => {
+                    let offer = active_offer.take().unwrap_or_else(|| offer_for(app).unwrap());
+                    let remove = UiAction::CurveEditor {
+                        target: target.clone(),
+                        action: CurveEditorAction::RemoveAt { epoch, point, extent, point_count, first_point, pick_radius, contact: None },
+                    };
+                    let up = UiAction::CurveEditor {
+                        target,
+                        action: CurveEditorAction::Contact { epoch, phase: ContactPhase::Up, point, extent, pick_radius, contact: None },
+                    };
+                    app.dispatch(ControlInput::double_tap(offer, remove, Some(ControlInput::Up { id, action: Box::new(up) }))).unwrap();
                 }
-            };
+                Backend::Calibration => {
+                    let action = CurveEditorAction::RemoveAt { epoch, point, extent, point_count, first_point, pick_radius, contact: Some(id) };
+                    app.dispatch(UiAction::CurveEditor { target, action }).unwrap();
+                }
+            }
         };
 
         set_points(&mut app, vec![[0.0, 0.0], [0.5, 0.5], [1.0, 1.0]]);

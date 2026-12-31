@@ -1205,6 +1205,10 @@ pub enum BubbleAction {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         contact: Option<crate::ContactId>,
     },
+    AfterCancel {
+        contact: crate::ContactId,
+        then: Box<BubbleAction>,
+    },
     SetIntensity { id: u32, stops: f32 },
     ResetRing { id: u32, position: [f32; 2] },
     Beads { id: u32, phase: ContactPhase, position: [f32; 2] },

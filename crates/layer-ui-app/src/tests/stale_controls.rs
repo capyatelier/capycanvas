@@ -3437,7 +3437,11 @@ fn review11e_valid_double_tap_pairs_across_all_control_families() {
     for a in h.tap_scene(mouse, ring_pt, 14) { h.dispatch_user(a); }
     h.now += 80 * MS;
     let bubble_acts = h.tap_scene(mouse, ring_pt, 14);
-    assert!(bubble_acts.iter().any(|a| matches!(a, UiAction::Bubble { action: BubbleAction::ResetRing { id, .. } } if *id == bubble_id)), "bubble ring double-click must emit BubbleAction::ResetRing: {bubble_acts:?}");
+    assert!(bubble_acts.iter().any(|a| matches!(
+        a,
+        UiAction::Bubble { action: BubbleAction::AfterCancel { then, .. } }
+            if matches!(then.as_ref(), BubbleAction::ResetRing { id, .. } if *id == bubble_id)
+    )), "bubble ring double-click must emit ResetRing bound to Cancel: {bubble_acts:?}");
     for a in bubble_acts { h.dispatch_user(a); }
 }
 
@@ -6083,6 +6087,7 @@ fn mouse_toolbar_size_and_finger_panel_strength_follow_session_rule() {
     h.now += 10 * MS;
     let m_m2 = h.host.dispatch_pointer(PointerEvent::mouse(ctk::MouseButton::Primary, PointerPhase::Move, s2, vp, h.now));
     apply(&mut h, m_m2);
+    let size_at_s2 = h.session.state().brush.diameter;
     let u_t = h.touch(1, PointerPhase::Up, st1, 10);
     apply(&mut h, u_t);
     h.now += 10 * MS;
@@ -6091,9 +6096,22 @@ fn mouse_toolbar_size_and_finger_panel_strength_follow_session_rule() {
     h.publish();
     let final_size = h.snap.brush.brush.diameter;
     let final_strength = h.snap.tool_setting(strength_id).expect("strength setting").value;
-    assert!((mid_size - initial_size).abs() > 1.0, "mouse drag must move Size before finger drags panel Strength: {initial_size} -> {mid_size}");
-    assert!((final_size - initial_size).abs() < 1e-4, "panel Strength replaces toolbar Size contact, rolling Size back to initial: {initial_size} -> {final_size}");
-    assert!((final_strength - initial_strength).abs() > 0.05, "panel strength must commit: {initial_strength} -> {final_strength}");
+    assert!((mid_size - initial_size).abs() > 1.0, "mouse drag must move Size before finger presses panel Strength: {initial_size} -> {mid_size}");
+    assert!(size_at_s2 > mid_size + 0.5, "mouse Size drag must continue to s2: {mid_size} -> {size_at_s2}");
+    assert!((final_size - size_at_s2).abs() < 1e-4, "mouse Size drag must keep its s2 value: {size_at_s2} -> {final_size}");
+    assert!((final_strength - initial_strength).abs() < 1e-4, "refused finger Strength press must leave Strength unchanged: {initial_strength} -> {final_strength}");
+
+    let d_t2 = h.touch(2, PointerPhase::Down, st0, 10);
+    apply(&mut h, d_t2);
+    let m_t2 = h.touch(2, PointerPhase::Move, st1, 10);
+    apply(&mut h, m_t2);
+    let u_t2 = h.touch(2, PointerPhase::Up, st1, 10);
+    apply(&mut h, u_t2);
+    h.publish();
+    let after_size = h.snap.brush.brush.diameter;
+    let after_strength = h.snap.tool_setting(strength_id).expect("strength setting").value;
+    assert!((after_strength - initial_strength).abs() > 0.05, "fresh Strength press after both lift must commit: {initial_strength} -> {after_strength}");
+    assert!((after_size - final_size).abs() < 1e-4, "fresh Strength press must leave Size alone: {final_size} -> {after_size}");
 }
 
 #[test]
@@ -9810,6 +9828,10 @@ impl LiveEditLedger {
                 ..
             } => phase_of(*phase, *id),
             crate::SessionCommand::Ui {
+                action: UiAction::Bubble { action: BubbleAction::AfterCancel { contact, .. } },
+                ..
+            } => (None, Some((LiveEditKey::Control(*contact), LiveEditEndKind::Cancel)), false),
+            crate::SessionCommand::Ui {
                 action: UiAction::CurveEditor {
                     target: CurveEditorTarget::Pressure { .. } | CurveEditorTarget::Tilt { .. },
                     action: CurveEditorAction::Contact { phase, contact: Some(id), .. },
@@ -11584,4 +11606,110 @@ fn rule_3_late_cancel_for_retired_edit_spares_active_edit() {
         failures.len(),
         failures.join("\n")
     );
+}
+
+#[test]
+fn host_runs_disjoint_edits_together_and_drops_refused_bound_follow_ups() {
+    let mouse = PointerSource::Mouse { button: ctk::MouseButton::Primary };
+    let pen = PointerSource::Pen { tool_id: 41 };
+
+    for wheel_first in [false, true] {
+        let mut h = Box::new(make_desktop_pair_harness());
+        h.session.dispatch(UiAction::Color { action: layer_ui::ColorAction::Shape { shape: layer_ui::ColorShape::Circle } }).unwrap();
+        sync_repro_host(&mut h);
+        let targets = discover_live_edit_targets(&h, Platform::Gtk, DESKTOP_PAIR_VP);
+        let size_t = targets.iter().find(|t| t.domain == LiveEditDomain::Brush && !t.source.is_touch()).expect("Size slider target").clone();
+        let wheel_t = targets.iter().find(|t| t.key_kind == 20 && !t.source.is_touch()).expect("Color wheel target").clone();
+        let before_brush = LiveDomainSnapshot::capture(&h.session, LiveEditDomain::Brush);
+        let before_color = LiveDomainSnapshot::capture(&h.session, LiveEditDomain::Color);
+        let mut ledger = LiveEditLedger::default();
+        if wheel_first {
+            send_live_pointer(&mut h, &mut ledger, mouse, PointerPhase::Down, wheel_t.pos);
+            send_live_pointer(&mut h, &mut ledger, pen, PointerPhase::Down, size_t.pos);
+        } else {
+            send_live_pointer(&mut h, &mut ledger, pen, PointerPhase::Down, size_t.pos);
+            send_live_pointer(&mut h, &mut ledger, mouse, PointerPhase::Down, wheel_t.pos);
+        }
+        send_live_pointer(&mut h, &mut ledger, mouse, PointerPhase::Move, wheel_t.move_end);
+        send_live_pointer(&mut h, &mut ledger, pen, PointerPhase::Move, size_t.move_end);
+        send_live_pointer(&mut h, &mut ledger, mouse, PointerPhase::Up, wheel_t.move_end);
+        send_live_pointer(&mut h, &mut ledger, pen, PointerPhase::Up, size_t.move_end);
+        publish_and_drain_live(&mut h, &mut ledger);
+        assert!(LiveDomainSnapshot::capture(&h.session, LiveEditDomain::Brush).value_changed_from(&before_brush), "wheel_first={wheel_first}: Size changed");
+        assert!(LiveDomainSnapshot::capture(&h.session, LiveEditDomain::Color).value_changed_from(&before_color), "wheel_first={wheel_first}: Color changed");
+        assert_eq!(ledger.balance_error("disjoint_wheel_and_size"), None);
+        assert_eq!(open_preview_error(&h, "disjoint_wheel_and_size"), None);
+    }
+
+    {
+        let mut h = Box::new(make_desktop_pair_harness());
+        h.session.dispatch(UiAction::Invoke { command: CommandId::Gradient }).unwrap();
+        h.session.dispatch(UiAction::Invoke { command: CommandId::AddLayer }).unwrap();
+        sync_repro_host(&mut h);
+        let grad_rect = h.host.latest_layout().hits.iter().find_map(|(r, hit)| {
+            h.host.latest_layout().parts.with_panel(*hit, |_, part| match part {
+                crate::panels::PanelPart::GradientBar { tap_color: Some(_), .. } => Some(*r),
+                _ => None,
+            }).flatten()
+        }).expect("gradient bar");
+        let track = layer_ui::GradientTrack::new(grad_rect.width);
+        let stop0 = [grad_rect.x + track.x(0.0), grad_rect.y + grad_rect.height * 0.5];
+        let layer_id = h.session.state().layer_tools.editing_layer.as_ref().unwrap().id;
+        let op_down = UiAction::Effect {
+            action: layer_ui::EffectAction::Gesture {
+                phase: ContactPhase::Down,
+                action: Box::new(layer_ui::EffectAction::LayerOpacity { layer: layer_id, opacity: 0.7 }),
+            },
+        };
+        let op_ref = h.snap.controls.find_action(layer_ui::ControlSurface::LayerProperties, &op_down).unwrap();
+        let op_id = layer_ui::ContactId::new(88, std::num::NonZeroU64::new(1).unwrap());
+        assert!(h.session.dispatch(ControlInput::down(op_ref, op_id, 0, op_down)).unwrap().control_admitted);
+        let reqs_before = h.session.state().requests.len();
+
+        let mut ledger = LiveEditLedger::default();
+        send_live_pointer(&mut h, &mut ledger, mouse, PointerPhase::Down, stop0);
+        h.session.dispatch(ControlInput::lost(op_id)).unwrap();
+        send_live_pointer(&mut h, &mut ledger, mouse, PointerPhase::Up, stop0);
+        publish_and_drain_live(&mut h, &mut ledger);
+        assert_eq!(h.session.state().requests.len(), reqs_before, "refused gradient stop tap never opens color menu even after blocker lifts");
+
+        let mut fresh = LiveEditLedger::default();
+        send_live_pointer(&mut h, &mut fresh, mouse, PointerPhase::Down, stop0);
+        send_live_pointer(&mut h, &mut fresh, mouse, PointerPhase::Up, stop0);
+        publish_and_drain_live(&mut h, &mut fresh);
+        assert_eq!(h.session.state().requests.len(), reqs_before + 1, "fresh gradient stop tap opens color menu");
+    }
+
+    {
+        let mut h = Box::new(ReproHarness::new(Platform::Gtk, DESKTOP_PAIR_VP, WorkspacePreset::Illustrator));
+        let _ = spawn_ring_bubble_for(&mut h, 1, [560.0, 420.0]);
+        sync_repro_host(&mut h);
+        let id_a = h.snap.bubbles[0].view.id;
+        if h.snap.bubbles[0].view.rings.is_empty() {
+            h.session.dispatch(UiAction::Bubble { action: layer_ui::BubbleAction::ToggleSliders { id: id_a } }).unwrap();
+            sync_repro_host(&mut h);
+        }
+        let b = h.snap.bubbles.iter().find(|b| b.view.id == id_a).unwrap();
+        let c = h.snap.bubble_placements.iter().find(|p| p.id == id_a).unwrap().center;
+        let arc_pt = b.view.rings[0].arc.point(0.8);
+        let ring_pt = [c[0] + arc_pt[0], c[1] + arc_pt[1]];
+
+        let mut first = LiveEditLedger::default();
+        send_live_pointer(&mut h, &mut first, mouse, PointerPhase::Down, ring_pt);
+        send_live_pointer(&mut h, &mut first, mouse, PointerPhase::Up, ring_pt);
+        publish_and_drain_live(&mut h, &mut first);
+        let changed_size = h.session.state().brush.diameter;
+
+        let sz_down = UiAction::ToolSettingContact { id: "size".into(), phase: ContactPhase::Down, value: Some(changed_size), gesture_id: 0 };
+        let sz_ref = h.snap.controls.find_action(layer_ui::ControlSurface::Toolbar, &sz_down).unwrap();
+        let block_id = layer_ui::ContactId::new(89, std::num::NonZeroU64::new(1).unwrap());
+        assert!(h.session.dispatch(ControlInput::down(sz_ref, block_id, 0, sz_down)).unwrap().control_admitted);
+
+        let mut second = LiveEditLedger::default();
+        send_live_pointer(&mut h, &mut second, mouse, PointerPhase::Down, ring_pt);
+        h.session.dispatch(ControlInput::lost(block_id)).unwrap();
+        send_live_pointer(&mut h, &mut second, mouse, PointerPhase::Up, ring_pt);
+        publish_and_drain_live(&mut h, &mut second);
+        assert!((h.session.state().brush.diameter - changed_size).abs() < 0.5, "refused bubble double-tap never resets ring even after blocker lifts");
+    }
 }

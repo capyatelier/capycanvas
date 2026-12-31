@@ -12928,14 +12928,21 @@ fn mounted_color_drag_cannot_retarget_or_cancel_a_replacement_contact() {
     let down = host.pointer_event(ContactPhase::Down, PointerButton::Primary, world([0.7, 0.6]), viewport, 2);
     assert!(down.consumed && host.has_pointer_capture());
     dispatch(&mut session, down);
-    assert_ne!(session.state().display_colors(), &initial_color);
+    let after_down = session.state().display_colors().clone();
+    assert_ne!(&after_down, &initial_color);
     session.dispatch(UiAction::Color { action: ColorAction::Select { slot: ColorSlot::Background } }).unwrap();
-    let selected = session.state().display_colors().clone();
-    let stale = host.pointer_event(ContactPhase::Move, PointerButton::Primary, world([0.3, 0.2]), viewport, 3);
-    dispatch(&mut session, stale);
-    assert_eq!(session.state().display_colors(), &selected, "held wheel cannot retarget to another slot");
-    let delayed = host.pointer_leave(viewport, 4);
-    assert!(delayed.ui_actions().next().is_some());
+    assert_eq!(session.state().display_colors().slot, ColorSlot::Foreground, "held wheel refuses slot change");
+    let moved = host.pointer_event(ContactPhase::Move, PointerButton::Primary, world([0.3, 0.2]), viewport, 3);
+    dispatch(&mut session, moved);
+    let after_move = session.state().display_colors().clone();
+    assert_ne!(after_move.foreground, after_down.foreground, "held wheel keeps moving Foreground");
+    assert_eq!(after_move.background, initial_color.background, "Background stays unchanged while wheel runs");
+    let delayed: Vec<_> = host.pointer_leave(viewport, 4).into_ui_actions().collect();
+    assert!(!delayed.is_empty());
+    for action in delayed.clone() { session.dispatch(action).unwrap(); }
+    assert_eq!(session.state().display_colors(), &after_move, "pointer leave after move settles at last color");
+    session.dispatch(UiAction::Color { action: ColorAction::Select { slot: ColorSlot::Background } }).unwrap();
+    assert_eq!(session.state().display_colors().slot, ColorSlot::Background);
     let newer = snap_from(&mut session, Some(&initial), 10);
     host.update_snapshot(newer, 5);
     host.build_scene(viewport, 1., Some(true), 6);
@@ -12951,7 +12958,7 @@ fn mounted_color_drag_cannot_retarget_or_cancel_a_replacement_contact() {
     dispatch(&mut session, new_down);
     let picked = session.state().display_colors().clone();
     assert_ne!(&picked, &before_replacement);
-    dispatch(&mut session, delayed);
+    for action in delayed { session.dispatch(action).unwrap(); }
     assert_eq!(session.state().display_colors(), &picked, "late cancel must not restore successor");
     let new_cancel = host.pointer_leave(viewport, 9);
     dispatch(&mut session, new_cancel);

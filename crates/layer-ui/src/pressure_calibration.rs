@@ -83,7 +83,8 @@ impl<R: CanvasRenderer> UiSession<R> {
             self.pressure_action(PressureCalibrationAction::Cancel); return;
         }
         let old = self.pressure_calibration.source().cloned();
-        self.pressure_calibration.action(action);
+        let (_, admitted) = self.pressure_calibration.apply_curve_action(action);
+        if let Some(id) = admitted { self.controls.record_contact(id); }
         self.finish_pressure_curve_edit(old.as_ref());
     }
     pub(crate) fn end_pressure_calibration_contact(&mut self, id: crate::ContactId, cancel: bool) -> Option<crate::UiChange> {

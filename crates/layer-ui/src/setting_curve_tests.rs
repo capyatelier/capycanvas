@@ -193,7 +193,7 @@ fn a_setting_that_rejoins_the_shared_curve_paints_with_the_curve_the_editor_show
 }
 
 #[test]
-fn resetting_a_pen_amount_mid_drag_drops_the_drag_on_its_curve() {
+fn resetting_a_pen_amount_mid_drag_is_refused_until_the_curve_drag_ends() {
     use crate::{BrushSettingsAction, CurveEditorAction, PenInput};
     let mut s = open_brush_settings(DefaultBrushPreset::Paintbrush);
     let paintbrush = DefaultBrushPreset::Paintbrush as u32;
@@ -208,8 +208,10 @@ fn resetting_a_pen_amount_mid_drag_drops_the_drag_on_its_curve() {
     s.dispatch(contact(ContactPhase::Down, [50.0, 50.0])).unwrap();
     s.dispatch(contact(ContactPhase::Move, [55.0, 80.0])).unwrap();
     s.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::ResetSetting { id: "flow@pressure".into() } }).unwrap();
-    let _ = s.dispatch(contact(ContactPhase::Up, [55.0, 80.0]));
-    assert!(!s.tools.curves.get(&paintbrush).is_some_and(|curves| curves.contains_key(&flow)), "a reset ends the drag on that curve");
+    s.dispatch(contact(ContactPhase::Up, [55.0, 80.0])).unwrap();
+    assert!(s.tools.curves.get(&paintbrush).is_some_and(|curves| curves.contains_key(&flow)), "refused reset leaves the drag to store its curve");
+    s.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::ResetSetting { id: "flow@pressure".into() } }).unwrap();
+    assert!(!s.tools.curves.get(&paintbrush).is_some_and(|curves| curves.contains_key(&flow)), "reset after release removes the curve");
 }
 
 #[test]

@@ -14852,6 +14852,14 @@ mod tests {
         owner.turn();
         assert_eq!(owner.session().engine().brush().diameter, 33.0);
         assert_eq!(owner.session().engine().configured_brush().diameter, 77.0);
+        owner.send(OwnerMsg::DispatchAsync {
+            action: layer_ui::ControlInput::up(cid(5), size_contact(layer_ui::ContactPhase::Up, 77.0)),
+            seq: 6,
+            accepted_ns: 11_000_000,
+            surface: None,
+        });
+        owner.turn();
+        assert_eq!(owner.session().engine().configured_brush().diameter, 77.0);
 
         let moved_same_a = OwnerMsg::DispatchAsync {
             action: layer_ui::ControlInput::moved(cid(9), size_contact(layer_ui::ContactPhase::Move, 12.0)),

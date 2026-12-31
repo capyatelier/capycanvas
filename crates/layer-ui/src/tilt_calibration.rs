@@ -185,7 +185,8 @@ impl<R:CanvasRenderer> UiSession<R> {
         let old=self.tilt_calibration.editor.source().cloned();let reset=matches!(action,CurveEditorAction::Reset);
         let dragging=self.tilt_calibration.editor.point_drag.is_some();
         let unbound_response=self.tilt_calibration.unbound_response;
-        let cancelled=self.tilt_calibration.editor.action(action);
+        let (cancelled, admitted) = self.tilt_calibration.editor.apply_curve_action(action);
+        if let Some(id) = admitted { self.controls.record_contact(id); }
         if !dragging && self.tilt_calibration.editor.point_drag.is_some() {self.tilt_calibration.unbound_drag=Some(unbound_response);}
         self.finish_tilt_curve_edit(old.as_ref(), dragging, cancelled, reset);
     }

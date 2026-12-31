@@ -801,21 +801,21 @@ impl<R: CanvasRenderer> UiSession<R> {
         let matches = |e: &ActiveSettingEdit| e.setting_id == id && if legacy_zero { e.legacy_zero } else { !e.legacy_zero && e.id == cid };
         match phase {
             ContactPhase::Down => {
-                if !legacy_zero && !self.controls.serial_acceptable(cid) { return Ok(UiChange::default()); }
                 if id != "liquify_amount" && !self.tool_setting_offered(&id) && self.bound_setting(&id).is_none() {
                     return Err("This setting is not used by the selected tool".into());
                 }
-                if !legacy_zero { self.controls.record_contact(cid); }
-                self.begin_setting_edit(ControlSurface::Toolbar, id, cid, value, legacy_zero, crate::control_offers::BarTap::default())
+                let result = self.begin_setting_edit(ControlSurface::Toolbar, id, cid, value, legacy_zero, crate::control_offers::BarTap::default());
+                if !legacy_zero && !matches!(result, Err(GateError::Deferred)) {
+                    self.controls.record_contact(cid);
+                }
+                result
             }
             ContactPhase::Move => {
                 if self.controls.active_setting.as_ref().is_some_and(matches) { return self.step_setting_edit(false, value); }
-                if legacy_zero && id != "liquify_amount" && value.is_some() { return self.dispatch_tool_setting_contact(id, ContactPhase::Down, value, 0); }
                 Ok(UiChange::default())
             }
             ContactPhase::Up => {
                 if self.controls.active_setting.as_ref().is_some_and(matches) { return self.step_setting_edit(true, value); }
-                if legacy_zero && id != "liquify_amount" && let Some(v) = value { return Ok(self.dispatch(UiAction::SetToolSetting { id, value: v })?); }
                 Ok(UiChange::default())
             }
             ContactPhase::Cancel => {
@@ -823,16 +823,12 @@ impl<R: CanvasRenderer> UiSession<R> {
                     let r = self.cancel_active_setting_edit();
                     return Ok(if r != 0 { self.changed(r, true) } else { UiChange::default() });
                 }
-                if legacy_zero && self.controls.active_setting.is_none() && id != "liquify_amount" && let Some(v) = value {
-                    return Ok(self.dispatch(UiAction::SetToolSetting { id, value: v })?);
-                }
                 Ok(UiChange::default())
             }
         }
     }
 
     pub(crate) fn begin_setting_edit(&mut self, surface: ControlSurface, setting_id: String, id: ContactId, initial_value: Option<f32>, legacy_zero: bool, tap: crate::control_offers::BarTap) -> GateResult<UiChange> {
-        let _ = self.cancel_active_setting_edit();
         let shown = self.shown_setting_value(&setting_id);
         let open_text_before = self.open_text_layer();
         let (kind, mut change) = if setting_id == "size" && (self.selected_vector_outline_width().is_some() || self.vector_moves.width_scrub.is_some()) {
@@ -939,15 +935,18 @@ impl<R: CanvasRenderer> UiSession<R> {
             SettingEditKind::LiveBrush { preset, before_value, latest_value, before_values, engine_gesture_id } => self.acting_on(edit.surface, |s| {
                 s.finish_live_brush_edit(preset, &edit.setting_id, before_value, value.unwrap_or(latest_value), *before_values, engine_gesture_id)
             }),
-            SettingEditKind::Setting { brush_preset, before_value, .. } => {
+            SettingEditKind::Setting { brush_preset, before, before_value } => {
                 let preference = self.preference_setting(&edit.setting_id);
                 match value {
                     Some(v) => {
                         let is_step = self.is_step_setting(&edit.setting_id);
-                        let (mut r, wake, save) = match self.acting_on(edit.surface, |s| s.apply_tool_setting(edit.setting_id, v, true)) {
+                        let (mut r, wake, save) = match self.acting_on(edit.surface, |s| s.apply_tool_setting(edit.setting_id.clone(), v, true)) {
                             Ok(applied) => applied,
                             Err(err) => {
                                 if is_step { let _ = self.restore_step_cursor(); }
+                                else if let Some((preset, erasing)) = brush_preset && !before.is_empty() {
+                                    self.restore_brush_setting_overrides(preset, erasing, &before);
+                                }
                                 return Err(err);
                             }
                         };
@@ -996,20 +995,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             }
             SettingEditKind::Setting { brush_preset: Some((preset, erasing)), before, .. } => {
                 if !before.is_empty() {
-                    let _ = self.try_mutate_session(|m| {
-                        before.iter().try_for_each(|(id, value)| m.tools.set_override_for(preset, id, *value, erasing, m.localization))
-                    });
-                    if self.state.brush.preset == preset && self.is_erasing() == erasing {
-                        let space = self.engine.document().composition().color.space;
-                        if let Ok(mut brush) = self.tools.brush_in_for(preset, space, erasing) {
-                            let _ = self.prepare_brush_tips(&mut brush, true);
-                            self.state.brush.diameter = brush.diameter;
-                            self.state.brush.opacity = brush.opacity;
-                            let _ = self.engine.set_brush(brush);
-                            let _ = self.apply_brush_inner(false);
-                        }
-                        self.refresh_brush_settings();
-                    }
+                    self.restore_brush_setting_overrides(preset, erasing, &before);
                 }
                 regions::BRUSH
             }
@@ -1027,6 +1013,23 @@ impl<R: CanvasRenderer> UiSession<R> {
                     regions::BRUSH | regions::DOCUMENT | if preference.is_some() { regions::SETTINGS } else { 0 }
                 }
             }
+        }
+    }
+
+    fn restore_brush_setting_overrides(&mut self, preset: u32, erasing: bool, before: &[(String, f32)]) {
+        let _ = self.try_mutate_session(|m| {
+            before.iter().try_for_each(|(id, value)| m.tools.set_override_for(preset, id, *value, erasing, m.localization))
+        });
+        if self.state.brush.preset == preset && self.is_erasing() == erasing {
+            let space = self.engine.document().composition().color.space;
+            if let Ok(mut brush) = self.tools.brush_in_for(preset, space, erasing) {
+                let _ = self.prepare_brush_tips(&mut brush, true);
+                self.state.brush.diameter = brush.diameter;
+                self.state.brush.opacity = brush.opacity;
+                let _ = self.engine.set_brush(brush);
+                let _ = self.apply_brush_inner(false);
+            }
+            self.refresh_brush_settings();
         }
     }
 

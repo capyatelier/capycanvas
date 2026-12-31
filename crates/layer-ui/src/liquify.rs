@@ -122,16 +122,6 @@ impl<R: CanvasRenderer> UiSession<R> {
         Ok(())
     }
 
-    pub(super) fn finish_liquify_contact(&mut self, action: &UiAction) -> Result<(), String> {
-        if action.is_host_report() || matches!(action,
-            UiAction::ToolSettingContact { id, .. } | UiAction::SetToolSetting { id, .. }
-            | UiAction::StepToolSetting { id, .. } | UiAction::ResetToolSetting { id } if id == "liquify_amount") { return Ok(()); }
-        if self.operation.liquify.as_ref().is_some_and(|a| a.gesture.is_some()) {
-            self.liquify_contact(ContactPhase::Up)?;
-        }
-        Ok(())
-    }
-
     pub(super) fn liquify_preview_active(&self) -> bool {
         self.operation.liquify.as_ref().is_some_and(|a| a.gesture.is_some())
     }

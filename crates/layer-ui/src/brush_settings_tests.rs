@@ -1158,6 +1158,10 @@ fn pen_section_curves_bindings_and_additive_dynamics_work_and_persist() {
     }).unwrap();
     s.dispatch(UiAction::CurveEditor {
         target: CurveEditorTarget::BrushInput { key: PenInput::Pressure.into() },
+        action: CurveEditorAction::Contact { epoch, phase: ContactPhase::Cancel, point: [50.0, 20.0], extent: [100.0, 100.0], pick_radius: None, contact: None },
+    }).unwrap();
+    s.dispatch(UiAction::CurveEditor {
+        target: CurveEditorTarget::BrushInput { key: PenInput::Pressure.into() },
         action: CurveEditorAction::Reset,
     }).unwrap();
     assert!(!s.state.brush_settings.as_ref().unwrap().pen.active.iter().find(|i| i.input == PenInput::Pressure).unwrap().curve_changed);

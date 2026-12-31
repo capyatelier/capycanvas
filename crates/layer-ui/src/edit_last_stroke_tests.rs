@@ -312,7 +312,7 @@ fn edit_last_stroke_slider_drag_records_one_brush_undo_step_and_one_document_ste
 
 #[test]
 fn edit_last_stroke_keeps_each_released_preview_until_its_settled_stroke_is_drawn() {
-    use layer_render::LiveEditFrameMode::{Preview, Settle};
+    use layer_render::LiveEditFrameMode::{Preview, Restore, Settle};
     let mut s = session(Platform::Gtk);
     select_dry_paintbrush(&mut s);
     s.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::Open }).unwrap();
@@ -393,20 +393,37 @@ fn edit_last_stroke_keeps_each_released_preview_until_its_settled_stroke_is_draw
     invoke(&mut s, CommandId::EditLastStroke);
 
     let key = crate::BrushCurveKey::Input(crate::PenInput::Pressure);
-    let curve = |s: &mut UiSession<Recorder>, action: fn(u64) -> crate::CurveEditorAction| {
+    let curve_target = crate::CurveEditorTarget::BrushInput { key };
+    let curve_ref = s.test_controls().find_action(ControlSurface::BrushSettings, &UiAction::CurveEditor {
+        target: curve_target.clone(),
+        action: crate::CurveEditorAction::Reset,
+    }).unwrap();
+    for (i, use_reset) in [false, true].into_iter().enumerate() {
         let epoch = s.brush_settings.as_ref().unwrap().curve_epoch;
-        s.dispatch(UiAction::CurveEditor { target: crate::CurveEditorTarget::BrushInput { key }, action: action(epoch) }).unwrap();
-    };
-    let press = |epoch| curve_contact(epoch, ContactPhase::Down, 25.0);
-    let drag = |epoch| curve_contact(epoch, ContactPhase::Move, 15.0);
-    let lift = |epoch| curve_contact(epoch, ContactPhase::Up, 15.0);
-    let reset = |_| crate::CurveEditorAction::Reset;
-    for release in [lift as fn(u64) -> crate::CurveEditorAction, reset] {
-        curve(&mut s, press);
-        curve(&mut s, drag);
+        let cid = UiSession::<Recorder>::test_contact_id(1010 + i as u64);
+        if use_reset { s.dispatch(ControlInput::tap(curve_ref)).unwrap(); }
+        s.dispatch(ControlInput::down(curve_ref, cid, s.state.phone.turn_generation, UiAction::CurveEditor {
+            target: curve_target.clone(), action: curve_contact(epoch, ContactPhase::Down, 25.0),
+        })).unwrap();
+        s.dispatch(ControlInput::moved(cid, UiAction::CurveEditor {
+            target: curve_target.clone(), action: curve_contact(epoch, ContactPhase::Move, 15.0),
+        })).unwrap();
         live_frame(&mut s, 0);
-        curve(&mut s, release);
-        assert_eq!(settle(&mut s), (Some(Preview), Some(Settle)), "response curve");
+        if use_reset {
+            let fb = ControlInput::Up {
+                id: cid,
+                action: Box::new(UiAction::CurveEditor { target: curve_target.clone(), action: curve_contact(epoch, ContactPhase::Up, 15.0) }),
+            };
+            s.dispatch(ControlInput::double_tap(curve_ref, UiAction::CurveEditor {
+                target: curve_target.clone(), action: crate::CurveEditorAction::Reset,
+            }, Some(fb))).unwrap();
+        } else {
+            s.dispatch(ControlInput::up(cid, UiAction::CurveEditor {
+                target: curve_target.clone(), action: curve_contact(epoch, ContactPhase::Up, 15.0),
+            })).unwrap();
+        }
+        let expected = if use_reset { (Some(Restore), Some(Settle)) } else { (Some(Preview), Some(Settle)) };
+        assert_eq!(settle(&mut s), expected, "response curve use_reset={use_reset}");
     }
 
     for action in [

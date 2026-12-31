@@ -172,6 +172,12 @@ pub(super) fn configures_brush(action: &UiAction) -> bool {
         action,
         UiAction::SetBrushSize { .. } | UiAction::SetBrushOpacity { .. } | UiAction::SetBrushStrength { .. }
             | UiAction::SetColor { .. } | UiAction::Color { .. } | UiAction::ColorEdit { .. } | UiAction::ColorContact { .. } | UiAction::ScopedColorContact { .. }
+            | UiAction::Bubble {
+                action: BubbleAction::Ring { .. }
+                    | BubbleAction::Wheel { .. }
+                    | BubbleAction::Intensity { .. }
+                    | BubbleAction::AfterCancel { .. },
+            }
             | UiAction::SetToolSetting { .. } | UiAction::StepToolSetting { .. } | UiAction::ToolSettingContact { .. }
             | UiAction::ResetToolSetting { .. }
             | UiAction::Invoke { command: CommandId::SelectionNew | CommandId::SelectionAdd | CommandId::SelectionSubtract | CommandId::SelectionIntersect
@@ -1077,19 +1083,140 @@ impl<R: CanvasRenderer> UiSession<R> {
         }
         self.deferrable(action) && self.edits_pending(action)
     }
-    fn deferred_contact_id(action: &UiAction) -> Option<ContactId> {
+    pub(crate) fn deferred_contact_id(action: &UiAction) -> Option<ContactId> {
         match action {
-            UiAction::Control { input } => input.contact_id(),
+            UiAction::Control { input } => input.contact_id().or_else(|| match input {
+                ControlInput::DoubleTap { fallback, .. } | ControlInput::DoubleTapReset { fallback, .. } => {
+                    fallback.as_deref().and_then(ControlInput::contact_id)
+                }
+                _ => None,
+            }),
+            UiAction::ToolSettingContact { gesture_id, .. } if *gesture_id != 0 => {
+                Some(ContactId::new(u64::MAX - (*gesture_id >> 56), std::num::NonZeroU64::new(*gesture_id).unwrap()))
+            }
             UiAction::ScopedColorContact { scope, .. } => scope.contact(),
-            UiAction::Bubble { action: BubbleAction::Ring { contact, .. } | BubbleAction::Wheel { contact, .. } | BubbleAction::Intensity { contact, .. } } => *contact,
-            UiAction::CurveEditor { action: CurveEditorAction::Contact { contact, .. }, .. } => *contact,
+            UiAction::Bubble {
+                action: BubbleAction::Ring { contact, .. }
+                    | BubbleAction::Wheel { contact, .. }
+                    | BubbleAction::Intensity { contact, .. },
+            } => *contact,
+            UiAction::Bubble { action: BubbleAction::AfterCancel { contact, .. } } => Some(*contact),
+            UiAction::CurveEditor {
+                action: CurveEditorAction::Contact { contact, .. } | CurveEditorAction::RemoveAt { contact, .. },
+                ..
+            } => *contact,
             _ => None,
         }
+    }
+    pub(crate) fn is_down_contact_action(action: &UiAction) -> bool {
+        matches!(
+            action,
+            UiAction::Control { input: ControlInput::Down { .. } }
+                | UiAction::ToolSettingContact { phase: ContactPhase::Down, .. }
+                | UiAction::ScopedColorContact { phase: ContactPhase::Down, .. }
+                | UiAction::ColorContact { phase: ContactPhase::Down }
+                | UiAction::Bubble {
+                    action: BubbleAction::Ring { phase: ContactPhase::Down, .. }
+                        | BubbleAction::Wheel { phase: ContactPhase::Down, .. }
+                        | BubbleAction::Intensity { phase: ContactPhase::Down, .. },
+                }
+                | UiAction::CurveEditor {
+                    action: CurveEditorAction::Contact { phase: ContactPhase::Down, .. }
+                        | CurveEditorAction::Gesture { phase: ContactPhase::Down, .. },
+                    ..
+                }
+                | UiAction::Effect {
+                    action: EffectAction::Gesture { phase: ContactPhase::Down, .. }
+                        | EffectAction::CurveContact { phase: ContactPhase::Down, .. },
+                }
+        )
+    }
+    pub(crate) fn down_contact_id(action: &UiAction) -> Option<ContactId> {
+        Self::is_down_contact_action(action).then(|| Self::deferred_contact_id(action)).flatten()
+    }
+    fn is_terminal_contact_action(action: &UiAction) -> bool {
+        match action {
+            UiAction::Control { input } => matches!(
+                input,
+                ControlInput::Up { .. }
+                    | ControlInput::Cancel { .. }
+                    | ControlInput::Lost { .. }
+                    | ControlInput::DoubleTap { fallback: Some(_), .. }
+                    | ControlInput::DoubleTapReset { fallback: Some(_), .. }
+            ),
+            UiAction::ToolSettingContact { phase: ContactPhase::Up | ContactPhase::Cancel, .. }
+            | UiAction::ScopedColorContact { phase: ContactPhase::Up | ContactPhase::Cancel, .. }
+            | UiAction::ColorContact { phase: ContactPhase::Up | ContactPhase::Cancel }
+            | UiAction::Bubble {
+                action: BubbleAction::Ring { phase: ContactPhase::Up | ContactPhase::Cancel, .. }
+                    | BubbleAction::Wheel { phase: ContactPhase::Up | ContactPhase::Cancel, .. }
+                    | BubbleAction::Intensity { phase: ContactPhase::Up | ContactPhase::Cancel, .. }
+                    | BubbleAction::AfterCancel { .. },
+            }
+            | UiAction::CurveEditor {
+                action: CurveEditorAction::Contact { phase: ContactPhase::Up | ContactPhase::Cancel, .. }
+                    | CurveEditorAction::Gesture { phase: ContactPhase::Up | ContactPhase::Cancel, .. }
+                    | CurveEditorAction::RemoveAt { .. },
+                ..
+            }
+            | UiAction::Effect {
+                action: EffectAction::Gesture { phase: ContactPhase::Up | ContactPhase::Cancel, .. }
+                    | EffectAction::CurveContact { phase: ContactPhase::Up | ContactPhase::Cancel, .. }
+                    | EffectAction::CurveRemoveAt { .. },
+            } => true,
+            _ => false,
+        }
+    }
+    pub(crate) fn live_queued_actions(&self) -> impl Iterator<Item = &UiAction> {
+        self.deferred_edits.iter()
+            .filter(|edit| !self.deferred_edit_retired(edit))
+            .filter_map(|edit| match &edit.input {
+                EditInput::Action(action) => Some(action),
+                EditInput::Pen { .. } => None,
+            })
+            .chain(self.queued_brush_actions())
     }
     pub(crate) fn has_deferred_contact(&self, id: ContactId) -> bool {
         self.deferred_edits.iter().any(|edit| {
             !self.deferred_edit_retired(edit)
                 && matches!(&edit.input, EditInput::Action(action) if Self::deferred_contact_id(action) == Some(id))
+        })
+    }
+    pub(crate) fn has_queued_brush_contact(&self, id: ContactId) -> bool {
+        self.queued_brush_actions().any(|action| Self::deferred_contact_id(action) == Some(id))
+    }
+    pub(crate) fn deferred_contact_ended(&self, id: ContactId) -> bool {
+        self.live_queued_actions().any(|action| {
+            Self::deferred_contact_id(action) == Some(id) && Self::is_terminal_contact_action(action)
+        })
+    }
+    fn open_queued_downs(&self) -> Vec<(Option<ContactId>, &UiAction)> {
+        let mut open = Vec::new();
+        for action in self.live_queued_actions() {
+            let cid = Self::deferred_contact_id(action);
+            if Self::is_down_contact_action(action) {
+                open.push((cid, action));
+            } else if Self::is_terminal_contact_action(action) {
+                open.retain(|(entry_id, _)| *entry_id != cid);
+            }
+        }
+        open
+    }
+    pub(crate) fn queued_edit_places(&self, ignore_id: Option<ContactId>) -> crate::control_offers::EditPlaces {
+        let mut places = crate::control_offers::EditPlaces::NONE;
+        for (cid, action) in self.open_queued_downs() {
+            if ignore_id.is_some() && cid == ignore_id { continue; }
+            let inner = match action {
+                UiAction::Control { input: ControlInput::Down { action, .. } } => action.as_ref(),
+                other => other,
+            };
+            places = places.union(self.action_edit_places(inner));
+        }
+        places
+    }
+    pub(crate) fn queued_uses_active_setting(&self, ignore_id: Option<ContactId>) -> bool {
+        self.open_queued_downs().into_iter().any(|(cid, action)| {
+            !(ignore_id.is_some() && cid == ignore_id) && self.action_uses_active_setting(action)
         })
     }
     pub(crate) fn defer_control_tail(&mut self, original: UiAction) {
@@ -1114,6 +1241,9 @@ impl<R: CanvasRenderer> UiSession<R> {
             Err(cause) => { self.notify(cause); return true; }
         };
         if !pending && capture.is_none() { return false; }
+        if let Some(id) = Self::down_contact_id(original) {
+            self.controls.record_contact(id);
+        }
         self.defer_captured(EditInput::Action(original.clone()), capture.map(|capture| (capture, None)));
         self.sync_stamp_display();
         self.refresh_commands();
@@ -1213,7 +1343,7 @@ impl<R: CanvasRenderer> UiSession<R> {
     }
     fn deferred_action_preview<'a>(&'a self, action: &'a UiAction) -> Option<&'a UiAction> {
         match action {
-            UiAction::Control { input } => self.preview_control_action(input),
+            UiAction::Control { input } => self.preview_deferred_control_action(input),
             other => Some(other),
         }
     }
@@ -1222,7 +1352,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             &edit.input,
             EditInput::Action(UiAction::Control { input })
                 if !matches!(input, ControlInput::Down { .. })
-                    && input.contact_id().is_some_and(|id| self.controls.has_active_contact(id))
+                    && input.contact_id().is_some_and(|id| self.has_active_contact(id))
         ) {
             return false;
         }
@@ -1311,11 +1441,14 @@ impl<R: CanvasRenderer> UiSession<R> {
                     };
                     let applying = mode_command(&action) == Some(CommandId::ApplyTransform);
                     let previous_seq = self.active_dispatch_seq;
+                    let previous_resuming = self.controls.resuming_down;
                     self.active_dispatch_seq = edit.action_seq;
+                    self.controls.resuming_down = Self::down_contact_id(&action);
                     let result = match capture {
                         Some(capture) => self.with_wet_capture(capture, |session| session.dispatch(action)),
                         None => self.dispatch(action),
                     };
+                    self.controls.resuming_down = previous_resuming;
                     self.active_dispatch_seq = previous_seq;
                     match result {
                         Ok(change) => changed |= change.regions,

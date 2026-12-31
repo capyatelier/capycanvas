@@ -19,6 +19,7 @@ pub trait BubbleBinding: Sized {
     fn tap(id: u32, local: [f32; 2]) -> Self;
     fn drag(grab: BubbleGrab, phase: ContactPhase, position: [f32; 2], viewport: [f32; 2], velocity: Option<[f32; 2]>, drop_under: DropSurface) -> Self;
     fn adjust(id: u32, part: BubbleAdjustment, phase: ContactPhase, local: [f32; 2], contact: Option<layer_ui::ContactId>) -> Self;
+    fn cancel_then(contact: Option<layer_ui::ContactId>, then: Self) -> Self;
     fn reset(id: u32, hit: BubbleHit, local: [f32; 2]) -> Option<Self>;
     fn resize(id: u32, scale: f32) -> Self;
     fn palette(id: u32, step: i32) -> Self;
@@ -468,17 +469,16 @@ impl BubbleInteraction {
             Contact::Adjust(hit, adjust, reset_at) => {
                 let position = local(pos, press.center, press.scale);
                 if phase == C::Move && !moving && presented.is_some_and(|b| b.view.lifts_out(hit, position)) {
+                    let Some(contact) = adjust_contact(press_id, adjust, C::Cancel) else {
+                        return Update::consumed();
+                    };
                     let (radius, away) = (presented.map_or(0.0, |b| b.view.diameter * 0.5), [pos[0] - press.center[0], pos[1] - press.center[1]]);
                     let len = away[0].hypot(away[1]).max(1e-3);
                     drag.payload.contact = Contact::Rim;
                     drag.begin_drag([pos[0] - away[0] / len * radius, pos[1] - away[1] / len * radius], pos, pos, &spec, event.device_ns, event.now_ns);
                     *feedback = BubbleFeedback::Grabbing;
-                    let mut upd = Update::consumed();
-                    if let Some(contact) = adjust_contact(press_id, adjust, C::Cancel) {
-                        upd.push_intent(I::adjust(id, adjust, C::Cancel, position, contact));
-                    }
-                    return upd
-                        .with_intent(I::drag(BubbleGrab::Rim { id }, C::Down, pos, event.viewport, None, drop_at(pos, Some(id))))
+                    let rim = I::drag(BubbleGrab::Rim { id }, C::Down, pos, event.viewport, None, drop_at(pos, Some(id)));
+                    return Update::intent(I::cancel_then(contact, rim))
                         .with_rebuild()
                         .veto_tap();
                 }
@@ -492,7 +492,7 @@ impl BubbleInteraction {
                     && let Some(reset_intent) = reset_at.and_then(|at| I::reset(id, hit, at))
                 {
                     match adjust_contact(press_id, adjust, C::Cancel) {
-                        Some(contact) => Update::intent(I::adjust(id, adjust, C::Cancel, position, contact)).with_intent(reset_intent),
+                        Some(contact) => Update::intent(I::cancel_then(contact, reset_intent)),
                         None => Update::consumed(),
                     }
                 } else {

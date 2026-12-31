@@ -37,6 +37,16 @@ impl BubbleBinding for AppIntent {
     fn adjust(id: u32, part: BubbleAdjustment, phase: ContactPhase, local: [f32; 2], contact: Option<layer_ui::ContactId>) -> Self {
         Self::from(UiAction::Bubble { action: part.action(id, phase, local, contact) })
     }
+    fn cancel_then(contact: Option<layer_ui::ContactId>, then: Self) -> Self {
+        if let Some(contact) = contact
+            && let AppIntent::Session(crate::SessionCommand::Ui { action: UiAction::Bubble { action: then_action }, .. }) = then
+        {
+            return Self::from(UiAction::Bubble {
+                action: BubbleAction::AfterCancel { contact, then: Box::new(then_action) },
+            });
+        }
+        then
+    }
     fn reset(id: u32, hit: BubbleHit, local: [f32; 2]) -> Option<Self> {
         hit.reset_action(id, local).map(|action| Self::from(UiAction::Bubble { action }))
     }
@@ -1115,17 +1125,25 @@ mod tests {
 
         let _ = host.pointer_event(ContactPhase::Down, PointerButton::Primary, p_start, vp, 1_000_000_000);
         let _ = host.pointer_event(ContactPhase::Up, PointerButton::Primary, p_start, vp, 1_010_000_000);
-        let resets = |actions: &[UiAction]| actions.iter().any(|a| matches!(a, UiAction::Bubble { action: BubbleAction::ResetRing { .. } }));
+        let resets = |actions: &[UiAction]| actions.iter().any(|a| match a {
+            UiAction::Bubble { action: BubbleAction::ResetRing { .. } } => true,
+            UiAction::Bubble { action: BubbleAction::AfterCancel { then, .. } } => matches!(then.as_ref(), BubbleAction::ResetRing { .. }),
+            _ => false,
+        });
         let dbl: Vec<_> = host.pointer_event(ContactPhase::Down, PointerButton::Primary, p_start, vp, 1_060_000_000).into_ui_actions().collect();
         assert!(!resets(&dbl), "the second press resets only when it lifts");
         let lift = host.pointer_event(ContactPhase::Up, PointerButton::Primary, p_start, vp, 1_070_000_000);
-        assert!(lift.ui_actions().any(|a| matches!(
-            a,
-            UiAction::Bubble { action: BubbleAction::ResetRing { id, position } }
-                if *id == brush_id
-                    && (position[0] - p_start_local[0]).abs() < 1.0
-                    && (position[1] - p_start_local[1]).abs() < 1.0
-        )));
+        assert!(lift.ui_actions().any(|a| match a {
+            UiAction::Bubble { action: BubbleAction::ResetRing { id, position } } => {
+                *id == brush_id && (position[0] - p_start_local[0]).abs() < 1.0 && (position[1] - p_start_local[1]).abs() < 1.0
+            }
+            UiAction::Bubble { action: BubbleAction::AfterCancel { then, .. } } => matches!(
+                then.as_ref(),
+                BubbleAction::ResetRing { id, position }
+                    if *id == brush_id && (position[0] - p_start_local[0]).abs() < 1.0 && (position[1] - p_start_local[1]).abs() < 1.0
+            ),
+            _ => false,
+        }));
 
         let touch = |host: &mut WorkspaceHost, finger: u64, phase: ContactPhase, p: [f32; 2], ms: u64| -> Vec<UiAction> {
             host.touch_event(finger, phase, p, vp, ms * 1_000_000).into_ui_actions().collect()
@@ -1574,23 +1592,38 @@ mod tests {
     }
 
     fn outcome(actions: &[UiAction], menu: Option<layer_ui::ContextTarget>, id: u32) -> Outcome {
-        let phases = |want: BubbleGrab| actions.iter().filter_map(|a| match a {
-            UiAction::Bubble { action: BubbleAction::Drag { grab, phase, .. } } if *grab == want => Some(*phase),
+        let mut flat: Vec<&BubbleAction> = Vec::new();
+        let mut cancelled_before_rim = false;
+        for a in actions {
+            if let UiAction::Bubble { action } = a {
+                if let BubbleAction::AfterCancel { then, .. } = action {
+                    if matches!(then.as_ref(), BubbleAction::Drag { grab: BubbleGrab::Rim { id: bid }, phase: ContactPhase::Down, .. } if *bid == id) {
+                        cancelled_before_rim = true;
+                    }
+                    flat.push(then);
+                } else {
+                    flat.push(action);
+                }
+            }
+        }
+        let phases = |want: BubbleGrab| flat.iter().filter_map(|a| match a {
+            BubbleAction::Drag { grab, phase, .. } if *grab == want => Some(*phase),
             _ => None,
         }).collect::<Vec<_>>();
         let ended = |p: &[ContactPhase]| p.first() == Some(&ContactPhase::Down) && p.last() == Some(&ContactPhase::Up);
-        let wheel_raw: Vec<_> = actions.iter().filter_map(|a| match a {
-            UiAction::Bubble { action: BubbleAction::Wheel { id: w, phase, .. } } if *w == id => Some(*phase), _ => None,
+        let wheel_raw: Vec<_> = flat.iter().filter_map(|a| match a {
+            BubbleAction::Wheel { id: w, phase, .. } if *w == id => Some(*phase), _ => None,
         }).collect();
-        let wheel_cancelled_before_rim = wheel_raw.first() == Some(&ContactPhase::Down) && wheel_raw.last() == Some(&ContactPhase::Cancel);
-        let wheel = if wheel_raw.last() == Some(&ContactPhase::Cancel) { Vec::new() } else { wheel_raw };
-        let tap = actions.iter().any(|a| matches!(a, UiAction::Bubble { action: BubbleAction::Tap { id: t, .. } } if *t == id));
-        let resize = actions.iter().any(|a| matches!(a, UiAction::Bubble { action: BubbleAction::Resize { id: r, .. } } if *r == id));
+        let wheel_cancelled_before_rim = wheel_raw.first() == Some(&ContactPhase::Down)
+            && (wheel_raw.last() == Some(&ContactPhase::Cancel) || cancelled_before_rim);
+        let wheel = if wheel_raw.last() == Some(&ContactPhase::Cancel) || cancelled_before_rim { Vec::new() } else { wheel_raw };
+        let tap = flat.iter().any(|a| matches!(a, BubbleAction::Tap { id: t, .. } if *t == id));
+        let resize = flat.iter().any(|a| matches!(a, BubbleAction::Resize { id: r, .. } if *r == id));
         let (moved, rim) = (phases(BubbleGrab::Bubble { id }), phases(BubbleGrab::Rim { id }));
         let still = moved.is_empty() && rim.is_empty();
         let picked = wheel.first() == Some(&ContactPhase::Down);
-        let steps: Vec<_> = actions.iter().filter_map(|a| match a {
-            UiAction::Bubble { action: BubbleAction::Palette { id: p, step } } if *p == id => Some(*step), _ => None,
+        let steps: Vec<_> = flat.iter().filter_map(|a| match a {
+            BubbleAction::Palette { id: p, step } if *p == id => Some(*step), _ => None,
         }).collect();
         let quiet = still && !tap && wheel.is_empty() && steps.is_empty();
         if quiet && menu == Some(layer_ui::ContextTarget::Bubble { id }) { return Outcome::Menu; }
@@ -1601,14 +1634,14 @@ mod tests {
         }
         if ended(&moved) && rim.is_empty() && !tap && wheel.is_empty() { return if resize { Outcome::Resizes } else { Outcome::Moves }; }
         if tap && still && wheel.is_empty() { return Outcome::Taps; }
-        let ring: Vec<_> = actions.iter().filter_map(|a| match a {
-            UiAction::Bubble { action: BubbleAction::Ring { id: r, phase, .. } } if *r == id => Some(*phase), _ => None,
+        let ring: Vec<_> = flat.iter().filter_map(|a| match a {
+            BubbleAction::Ring { id: r, phase, .. } if *r == id => Some(*phase), _ => None,
         }).collect();
-        let reset = actions.iter().any(|a| matches!(a, UiAction::Bubble { action: BubbleAction::ResetRing { id: r, .. } } if *r == id));
+        let reset = flat.iter().any(|a| matches!(a, BubbleAction::ResetRing { id: r, .. } if *r == id));
         if reset && still && !tap { return Outcome::Resets; }
         if ended(&ring) && ring.contains(&ContactPhase::Move) && still && !tap { return Outcome::Adjusts; }
         if picked && wheel.last() == Some(&ContactPhase::Up) && still { return Outcome::Picks; }
-        if menu.is_none() && !actions.iter().any(|a| matches!(a, UiAction::Bubble { .. })) { return Outcome::Nothing; }
+        if menu.is_none() && flat.is_empty() { return Outcome::Nothing; }
         Outcome::Other
     }
 

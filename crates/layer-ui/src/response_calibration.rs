@@ -39,7 +39,7 @@ impl EditableResponse for TiltResponse {
     fn sensitivity(&mut self,more:bool)->usize { self.sensitivity(more);self.points().len()-1 }
 }
 
-pub(super) struct PointDrag<R> { baseline: R, index: Option<usize>, press: [f32; 2], extent: [f32; 2], contact: Option<crate::ContactId> }
+pub(super) struct PointDrag<R> { baseline: R, index: Option<usize>, press: [f32; 2], extent: [f32; 2], pub(super) contact: Option<crate::ContactId> }
 
 #[derive(Clone, Copy, Default)]
 pub(crate) struct ResponseArea { pub bounds: Bounds, pub caption_buttons: [Bounds; 2] }
@@ -192,6 +192,15 @@ impl<R: EditableResponse> Calibration<R> {
     pub fn end_contact(&mut self, id: crate::ContactId, cancel: bool) -> bool {
         self.finish_contact(Some(id), cancel)
     }
+    pub(super) fn apply_curve_action(&mut self, action: CurveEditorAction) -> (bool, Option<crate::ContactId>) {
+        let down = match &action {
+            CurveEditorAction::Contact { phase: ContactPhase::Down, contact, .. } => *contact,
+            _ => None,
+        };
+        let cancelled = self.action(action);
+        let admitted = down.filter(|id| self.point_drag.as_ref().is_some_and(|d| d.contact == Some(*id)));
+        (cancelled, admitted)
+    }
     pub fn action(&mut self, action: CurveEditorAction) -> bool {
         let Some(draft) = &mut self.draft else { return false; };
         let mut cancelled=false;
@@ -200,7 +209,7 @@ impl<R: EditableResponse> Calibration<R> {
                 if epoch != self.epoch || point.iter().any(|v| !v.is_finite()) { return false; }
                 match phase {
                     ContactPhase::Down => {
-                        if extent.iter().any(|v| !v.is_finite() || *v <= 0.) { return false; }
+                        if self.point_drag.is_some() || extent.iter().any(|v| !v.is_finite() || *v <= 0.) { return false; }
                         let baseline = draft.clone();
                         let radius = pick_radius.unwrap_or(super::effects::curves::CURVE_PICK_RADIUS_PRECISE);
                         let index = super::effects::curves::hit_within(&draft.points(), point, extent, radius)
