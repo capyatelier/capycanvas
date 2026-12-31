@@ -48,7 +48,13 @@ pub async fn store_hint_io(io:&dyn super::store_io::FileTransport)->Result<Store
         return Ok(if entries.iter().all(|entry|matches!(entry.name.as_str(),".retired"|".lock")) {StoreHint::Keep}else {StoreHint::Deletable});
     }
     if entries.iter().any(|entry|entry.name==".retiring") {return Ok(StoreHint::Deletable);}
-    Ok(match head::read_or_legacy_checked(io).await? {head::HeadRead::Ready(head,_)=>hint_from_head(head),head::HeadRead::Corrupt(_)=>StoreHint::Keep})
+    Ok(match head::read_or_legacy_checked(io).await? {
+        head::HeadRead::Ready(None,_) if holds_generation(io).await?=>StoreHint::Keep,
+        head::HeadRead::Ready(head,_)=>hint_from_head(head),head::HeadRead::Corrupt(_)=>StoreHint::Keep,
+    })
+}
+async fn holds_generation(io:&dyn super::store_io::FileTransport)->Result<bool,String> {
+    Ok(io.list("generations").await?.iter().any(|entry|entry.name.ends_with(".json")))
 }
 
 pub enum SweepClaim<T = SessionStore> { Claimed(T), Missing, Busy }
@@ -963,8 +969,8 @@ impl SessionStore {
                 let marked=Head {mark:Some(HeadMark::Unneeded),..head.clone()};
                 self.publish_head(base,Some(head),marked,true).await?;Ok(())
             }
-            head::HeadRead::Ready(None,_)=>Ok(()),
-            head::HeadRead::Corrupt(_)=>{
+            head::HeadRead::Ready(None,_) if !holds_generation(&*self._owner.io).await?=>Ok(()),
+            head::HeadRead::Ready(None,_)|head::HeadRead::Corrupt(_)=>{
                 if !io::marker(&*self._owner.io,".retiring").await? {io::create(&*self._owner.io,".retiring",b"retiring\n",&AtomicBool::new(false)).await?;}
                 Ok(())
             }

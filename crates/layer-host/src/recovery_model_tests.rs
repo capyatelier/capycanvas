@@ -1,4 +1,4 @@
-use super::{ClaimedWindow, CopyOps, ListCheck, Pending, RecoveryWindow, ReopenQuery, SweepTarget, WindowHost};
+use super::{ClaimedWindow, CopyOps, ListCheck, Pending, RecoveryWindow, ReopenQuery, SweepHost, SweepTarget, WindowHost};
 use crate::session_stores::CloseEnd;
 use layer_core::package::session_store::{CopyOffer, HeadMark, Refusal, SessionStore, StoreHint, SweepClaim, holds_checkpoint_io, store_hint_io};
 use layer_core::package::storage_budget::{StorageBudget, StorageFacts};
@@ -223,7 +223,8 @@ impl CopyDisk {
             return StoreHint::Deletable;
         }
         match self.best_visible() {
-            Ok(None) => StoreHint::Deletable,
+            Ok(None) if self.visible_revs == 0 => StoreHint::Deletable,
+            Ok(None) => StoreHint::Keep,
             Ok(Some(slot)) => match slot.mark {
                 Some(ModelMark::Unneeded) => StoreHint::Unneeded,
                 Some(ModelMark::Saved { file_id, at_ms }) => {
@@ -908,8 +909,8 @@ impl ModelEnv {
                 self.store_unflushed[w][d] = false;
                 Ok(())
             }
-            Ok(None) => Ok(()),
-            Err(_) => {
+            Ok(None) if self.disk.copies[d].visible_revs == 0 => Ok(()),
+            Ok(None) | Err(_) => {
                 if !self.disk.copies[d].visible_retiring {
                     self.do_write(
                         |env| env.disk.copies[d].visible_retiring = true,
@@ -1243,8 +1244,6 @@ impl CopyOps for ModelHost {
 impl WindowHost for ModelHost {
     type Guard = ModelGuard;
     type Copies = Self;
-    type SweepClaim = ModelSweepClaim;
-    type ListGate = ModelListGate;
     fn copies(&self) -> &Self { self }
 
     fn acquire_guard<'a>(&'a self, key: &'a str) -> Pending<'a, Result<Option<Self::Guard>, String>> {
@@ -1297,6 +1296,11 @@ impl WindowHost for ModelHost {
         let Some(place) = (0..MAX_DRAWINGS as u8).find(|&p| model_loc(p) == *loc) else { return false };
         self.env.lock().unwrap().disk.saved_files[place as usize].is_some_and(|sf| model_fp(sf.file_id) == query.file)
     }
+}
+
+impl SweepHost for ModelHost {
+    type SweepClaim = ModelSweepClaim;
+    type ListGate = ModelListGate;
 
     fn claim_for_sweep<'a>(&'a self, key: &'a str) -> Pending<'a, Result<SweepClaim<Self::SweepClaim>, String>> {
         let env = self.env.clone();
@@ -1966,6 +1970,7 @@ impl LiveRun {
                 first_sweep_due: win.first_sweep_due,
                 pending_release: win.pending_release.clone(),
                 sweep_retry: win.sweep_retry.clone(),
+                unclaimed: Vec::new(),
                 warnings: win.warnings.clone(),
                 put_away_cutoff: win.put_away_cutoff,
                 yield_sweep: Arc::new(std::sync::atomic::AtomicUsize::new(win.yield_sweep.load(std::sync::atomic::Ordering::Acquire))),

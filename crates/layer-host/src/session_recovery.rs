@@ -1,4 +1,4 @@
-use crate::recovery::{ClaimedWindow, ListCheck, Notice, OpenFailure, Opened, Opening, Pending, RecoverySession, RecoveryWindow, SessionLayout, WindowHost};
+use crate::recovery::{ClaimedWindow, ListCheck, Notice, OpenFailure, Opened, Opening, Pending, RecoverySession, RecoveryWindow, SessionLayout, SweepHost, SweepOutcome, UnclaimedHeads, WindowHost, sweep_copy};
 use crate::session_stores::SessionStores;
 use layer_core::authored::PortableId;
 use layer_core::package::{session_store::{AtomicReplaceError, OwnerLock, SessionStore, StoreHint, SweepClaim, check_store_key, claim_sweep_path, create_directory, holds_checkpoint,
@@ -23,6 +23,19 @@ fn listed_file(path: &Path) -> Result<bool, String> {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
         Err(error) => Err(format!("{}: {error}", path.display())),
     }
+}
+
+fn store_heads(folder: &Path, skip: &BTreeSet<String>) -> Result<Vec<(String, StoreHint)>, String> {
+    let mut heads = Vec::new();
+    for entry in std::fs::read_dir(folder).map_err(|e| e.to_string())? {
+        let entry = entry.map_err(|e| e.to_string())?;
+        if !entry.file_type().map_err(|e| e.to_string())?.is_dir() { continue; }
+        let Some(key) = entry.file_name().to_str().map(str::to_owned) else { continue };
+        if check_store_key(&key).is_err() || skip.contains(&key) { continue; }
+        heads.push((key, store_hint(&entry.path()).unwrap_or(StoreHint::Keep)));
+    }
+    heads.sort_by(|a, b| a.0.cmp(&b.0));
+    Ok(heads)
 }
 
 fn check_window_name(key: &str) -> Result<(), String> {
@@ -53,6 +66,8 @@ pub trait SessionStorage {
     fn claim_for_sweep(&self, lease: &Self::Lease, key: &str) -> Result<SweepClaim, String>;
     fn acquire_list_gate(&self, lease: &Self::Lease) -> Result<Option<Self::ListGate>, String>;
     fn confirmed_list_names(&self, lease: &Self::Lease, gate: &Self::ListGate, strict: bool) -> Result<ListCheck, String>;
+    fn unclaimed_heads(&self, _own: &Self::Lease) -> Result<UnclaimedHeads, String> { Ok(Vec::new()) }
+    fn claim_unclaimed(&self, _window: &str) -> Result<Option<Self::Lease>, String> { Ok(None) }
     fn restore_cause(&self, lease: &Self::Lease, drawing: &str) -> Result<Option<String>, String>;
     fn record_restore_cause(&self, lease: &Self::Lease, drawing: &str, cause: Option<&str>) -> Result<(), String>;
 }
@@ -100,7 +115,7 @@ fn named(manifest: Option<&SessionManifest>) -> BTreeSet<String> {
     manifest.into_iter().flat_map(|manifest| manifest.drawings.iter().map(|drawing| drawing.key.clone())).collect()
 }
 
-struct NativeWindow<O> { root: Arc<NativeRoot>, key: String, manifest: PathBuf, stores: PathBuf, _owner: O }
+struct NativeWindow<O> { root: Arc<NativeRoot>, key: String, manifest: PathBuf, stores: PathBuf, _owner: O, unclaimed: Option<OwnerLock> }
 
 impl NativeRoot {
     fn saved_names(&self, window: &str, stores: &Path, manifest: &Path, set_aside_refuses: bool) -> Result<BTreeSet<String>, String> {
@@ -171,10 +186,10 @@ impl<O: Send + Sync + 'static> NativeSessionStorage<O> {
         if Arc::ptr_eq(&self.root, &scan.root) { Ok(()) } else { Err("This scan belongs to another session storage".into()) }
     }
 
-    fn lease(&self, key: &str, owner: O) -> NativeLease<O> {
+    fn lease(&self, key: &str, owner: O, unclaimed: Option<OwnerLock>) -> NativeLease<O> {
         let NativeRoot { packed, layout, .. } = &*self.root;
         NativeLease(Arc::new(NativeWindow {
-            root: self.root.clone(), key: key.to_owned(), manifest: layout.manifest_path(packed, key), stores: layout.stores_path(packed, key), _owner: owner,
+            root: self.root.clone(), key: key.to_owned(), manifest: layout.manifest_path(packed, key), stores: layout.stores_path(packed, key), _owner: owner, unclaimed,
         }))
     }
 
@@ -360,7 +375,7 @@ fn remove_retired_shell(path: &Path) {
 impl<O: Send + Sync + 'static> SessionStorage for NativeSessionStorage<O> {
     type Lease = NativeLease<O>;
     type Scan = NativeScan;
-    type ListGate = OwnerLock;
+    type ListGate = Option<OwnerLock>;
 
     fn scan(&self) -> Result<NativeScan, String> {
         let scan = NativeScan { root: self.root.clone(), _gate: self.root.shared_gate()? };
@@ -385,8 +400,9 @@ impl<O: Send + Sync + 'static> SessionStorage for NativeSessionStorage<O> {
         self.scanned(scan)?;
         check_window_name(key)?;
         let lock = self.root.layout.lock_path(&self.root.packed, key);
+        let _sweeping = self.root.layout.per_window.then(|| self.root.gate()).transpose()?;
         let owner = (self.claim)(&lock).map_err(|error| format!("{}: {error}", lock.display()))?;
-        Ok(owner.map(|owner| self.lease(key, owner)))
+        Ok(owner.map(|owner| self.lease(key, owner, None)))
     }
 
     fn create(&self, key: &str) -> Result<Self::Lease, String> {
@@ -394,7 +410,7 @@ impl<O: Send + Sync + 'static> SessionStorage for NativeSessionStorage<O> {
         let NativeRoot { packed, layout, .. } = &*self.root;
         if layout.per_window { create_directory(&layout.stores_path(packed, key))?; }
         let owner = (self.claim)(&layout.lock_path(packed, key))?.ok_or("Session storage is already open")?;
-        Ok(self.lease(key, owner))
+        Ok(self.lease(key, owner, None))
     }
 
     fn key<'a>(&self, lease: &'a Self::Lease) -> &'a str { &lease.0.key }
@@ -466,29 +482,46 @@ impl<O: Send + Sync + 'static> SessionStorage for NativeSessionStorage<O> {
     }
 
     fn unlisted_heads(&self, lease: &Self::Lease, skip: &BTreeSet<String>) -> Result<Vec<(String, StoreHint)>, String> {
-        let window = self.owns(lease)?;
+        store_heads(&self.owns(lease)?.stores, skip)
+    }
+
+    fn unclaimed_heads(&self, own: &Self::Lease) -> Result<UnclaimedHeads, String> {
+        let NativeRoot { packed, layout, .. } = &*self.root;
         let mut heads = Vec::new();
-        for entry in std::fs::read_dir(&window.stores).map_err(|e| e.to_string())? {
+        if !layout.per_window { return Ok(heads); }
+        for entry in std::fs::read_dir(packed).map_err(|e| e.to_string())? {
             let entry = entry.map_err(|e| e.to_string())?;
-            if !entry.file_type().map_err(|e| e.to_string())?.is_dir() { continue; }
-            let Some(key) = entry.file_name().to_str().map(str::to_owned) else { continue };
-            if check_store_key(&key).is_err() || skip.contains(&key) { continue; }
-            heads.push((key, store_hint(&entry.path()).unwrap_or(StoreHint::Keep)));
+            let Some(window) = entry.file_name().into_string().ok().filter(|name| *name != own.0.key && !name.starts_with(SET_ASIDE)) else { continue };
+            if !entry.file_type().is_ok_and(|kind| kind.is_dir()) { continue; }
+            heads.extend(store_heads(&entry.path(), &BTreeSet::new()).unwrap_or_default().into_iter().map(|(key, hint)| (window.clone(), key, hint)));
         }
-        heads.sort_by(|a, b| a.0.cmp(&b.0));
         Ok(heads)
+    }
+
+    fn claim_unclaimed(&self, window: &str) -> Result<Option<Self::Lease>, String> {
+        check_window_name(window)?;
+        let gate = self.root.gate()?;
+        let owner = (self.claim)(&self.root.layout.lock_path(&self.root.packed, window))?;
+        Ok(owner.map(|owner| self.lease(window, owner, Some(gate))))
     }
 
     fn claim_for_sweep(&self, lease: &Self::Lease, key: &str) -> Result<SweepClaim, String> {
         claim_sweep_path(&self.owns(lease)?.stores.join(key))
     }
 
-    fn acquire_list_gate(&self, lease: &Self::Lease) -> Result<Option<OwnerLock>, String> { Ok(Some(self.owns(lease)?.root.gate()?)) }
+    fn acquire_list_gate(&self, lease: &Self::Lease) -> Result<Option<Self::ListGate>, String> {
+        let window = self.owns(lease)?;
+        window.unclaimed.is_none().then(|| window.root.gate()).transpose().map(Some)
+    }
 
-    fn confirmed_list_names(&self, lease: &Self::Lease, _gate: &OwnerLock, strict: bool) -> Result<ListCheck, String> {
+    fn confirmed_list_names(&self, lease: &Self::Lease, _gate: &Self::ListGate, strict: bool) -> Result<ListCheck, String> {
         let window = self.owns(lease)?;
         sync_directory(if window.root.layout.per_window { &window.stores } else { &window.root.packed })?;
-        Ok(ListCheck::Names(window.root.saved_names(&window.key, &window.stores, &window.manifest, strict)?))
+        let mut names = window.root.saved_names(&window.key, &window.stores, &window.manifest, strict)?;
+        if window.unclaimed.is_some() && listed_file(&window.manifest)? {
+            names.extend(named(SessionManifest::read(&window.manifest).map_err(|error| format!("{}: {error}", window.manifest.display()))?.as_ref()));
+        }
+        Ok(ListCheck::Names(names))
     }
 
     fn restore_cause(&self, lease: &Self::Lease, drawing: &str) -> Result<Option<String>, String> {
@@ -503,11 +536,31 @@ impl<O: Send + Sync + 'static> SessionStorage for NativeSessionStorage<O> {
 pub struct NativeHost<S: SessionStorage> { storage: S, lease: S::Lease, stores: SessionStores }
 fn ready<'a, T: 'a>(value: T) -> Pending<'a, T> { Box::pin(std::future::ready(value)) }
 
+struct LeasedWindow<'a, S: SessionStorage>(&'a S, &'a S::Lease);
+
+impl<S: SessionStorage> SweepHost for LeasedWindow<'_, S> where S::ListGate: Send {
+    type SweepClaim = SessionStore;
+    type ListGate = S::ListGate;
+    fn claim_for_sweep<'a>(&'a self, key: &'a str) -> Pending<'a, Result<SweepClaim, String>> { ready(self.0.claim_for_sweep(self.1, key)) }
+    fn acquire_list_gate<'a>(&'a self) -> Pending<'a, Result<Option<S::ListGate>, String>> { ready(self.0.acquire_list_gate(self.1)) }
+    fn confirmed_list_names<'a>(&'a self, gate: &'a S::ListGate, strict: bool) -> Pending<'a, Result<ListCheck, String>> {
+        ready(self.0.confirmed_list_names(self.1, gate, strict))
+    }
+}
+
+impl<S: SessionStorage> SweepHost for NativeHost<S> where S::ListGate: Send {
+    type SweepClaim = SessionStore;
+    type ListGate = S::ListGate;
+    fn claim_for_sweep<'a>(&'a self, key: &'a str) -> Pending<'a, Result<SweepClaim, String>> { ready(self.storage.claim_for_sweep(&self.lease, key)) }
+    fn acquire_list_gate<'a>(&'a self) -> Pending<'a, Result<Option<S::ListGate>, String>> { ready(self.storage.acquire_list_gate(&self.lease)) }
+    fn confirmed_list_names<'a>(&'a self, gate: &'a S::ListGate, strict: bool) -> Pending<'a, Result<ListCheck, String>> {
+        ready(self.storage.confirmed_list_names(&self.lease, gate, strict))
+    }
+}
+
 impl<S: SessionStorage + Send> WindowHost for NativeHost<S> where S::Lease: Send, S::ListGate: Send {
     type Guard = ();
     type Copies = SessionStores;
-    type SweepClaim = SessionStore;
-    type ListGate = S::ListGate;
     fn copies(&self) -> &SessionStores { &self.stores }
     fn acquire_guard<'a>(&'a self, _key: &'a str) -> Pending<'a, Result<Option<()>, String>> { ready(Ok(Some(()))) }
     fn write_list<'a>(&'a self, manifest: &'a SessionManifest) -> Pending<'a, Result<(), String>> { ready(self.storage.publish(&self.lease, manifest).map_err(|f| f.error)) }
@@ -515,10 +568,12 @@ impl<S: SessionStorage + Send> WindowHost for NativeHost<S> where S::Lease: Send
     fn unlisted_heads<'a>(&'a self, skip: &'a BTreeSet<String>) -> Pending<'a, Result<Vec<(String, StoreHint)>, String>> {
         ready(self.storage.unlisted_heads(&self.lease, skip))
     }
-    fn claim_for_sweep<'a>(&'a self, key: &'a str) -> Pending<'a, Result<SweepClaim, String>> { ready(self.storage.claim_for_sweep(&self.lease, key)) }
-    fn acquire_list_gate<'a>(&'a self) -> Pending<'a, Result<Option<S::ListGate>, String>> { ready(self.storage.acquire_list_gate(&self.lease)) }
-    fn confirmed_list_names<'a>(&'a self, gate: &'a S::ListGate, strict: bool) -> Pending<'a, Result<ListCheck, String>> {
-        ready(self.storage.confirmed_list_names(&self.lease, gate, strict))
+    fn unclaimed_heads(&self) -> Pending<'_, Result<UnclaimedHeads, String>> { ready(self.storage.unclaimed_heads(&self.lease)) }
+    fn sweep_unclaimed<'a>(&'a self, window: &'a str, key: &'a str) -> Pending<'a, Result<SweepOutcome, String>> {
+        Box::pin(async move {
+            let Some(lease) = self.storage.claim_unclaimed(window)? else { return Ok(SweepOutcome::Busy) };
+            sweep_copy(&LeasedWindow(&self.storage, &lease), key, &BTreeSet::new()).await
+        })
     }
     fn discard_set_aside<'a>(&'a self, list: &'a Path) -> Pending<'a, Result<(), String>> { ready(self.storage.discard_set_aside(list)) }
 }

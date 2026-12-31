@@ -202,18 +202,25 @@ impl CopyOps for SessionStores {
     fn live_binding_keys(&self) -> BTreeSet<String> { self.bindings().into_iter().map(|(_, store)| store.key().to_owned()).collect() }
 }
 
-pub trait WindowHost: SessionThread + Sized {
-    type Guard: SessionThread;
-    type Copies: CopyOps;
+pub type UnclaimedHeads = Vec<(String, String, StoreHint)>;
+
+pub trait SweepHost {
     type SweepClaim: SweepTarget;
     type ListGate: SessionThread;
+    fn claim_for_sweep<'a>(&'a self, key: &'a str) -> Pending<'a, Result<SweepClaim<Self::SweepClaim>, String>>;
+    fn acquire_list_gate<'a>(&'a self) -> Pending<'a, Result<Option<Self::ListGate>, String>>;
+    fn confirmed_list_names<'a>(&'a self, gate: &'a Self::ListGate, strict: bool) -> Pending<'a, Result<ListCheck, String>>;
+}
+
+pub trait WindowHost: SweepHost + SessionThread + Sized {
+    type Guard: SessionThread;
+    type Copies: CopyOps;
     fn copies(&self) -> &Self::Copies;
     fn acquire_guard<'a>(&'a self, key: &'a str) -> Pending<'a, Result<Option<Self::Guard>, String>>;
     fn write_list<'a>(&'a self, manifest: &'a SessionManifest) -> Pending<'a, Result<(), String>>;
     fn unlisted_heads<'a>(&'a self, skip: &'a BTreeSet<String>) -> Pending<'a, Result<Vec<(String, StoreHint)>, String>>;
-    fn claim_for_sweep<'a>(&'a self, key: &'a str) -> Pending<'a, Result<SweepClaim<Self::SweepClaim>, String>>;
-    fn acquire_list_gate<'a>(&'a self) -> Pending<'a, Result<Option<Self::ListGate>, String>>;
-    fn confirmed_list_names<'a>(&'a self, gate: &'a Self::ListGate, strict: bool) -> Pending<'a, Result<ListCheck, String>>;
+    fn unclaimed_heads(&self) -> Pending<'_, Result<UnclaimedHeads, String>> { Box::pin(std::future::ready(Ok(Vec::new()))) }
+    fn sweep_unclaimed<'a>(&'a self, _window: &'a str, _key: &'a str) -> Pending<'a, Result<SweepOutcome, String>> { Box::pin(std::future::ready(Ok(SweepOutcome::Kept))) }
     fn place_still_holds(&self, location: Option<&DocumentLocation>, origin: Option<&DocumentOrigin>, query: &ReopenQuery) -> bool {
         #[cfg(not(target_arch = "wasm32"))]
         if let Some(path) = location.and_then(DocumentLocation::local_path) {
@@ -255,6 +262,7 @@ pub struct RecoveryWindow<H: WindowHost> {
     first_sweep_due: bool,
     pending_release: BTreeSet<String>,
     sweep_retry: BTreeSet<String>,
+    unclaimed: Vec<(String, String)>,
     warnings: Vec<String>,
     put_away_cutoff: u64,
     yield_sweep: Arc<AtomicUsize>,
@@ -265,7 +273,7 @@ impl<H: WindowHost> RecoveryWindow<H> {
         let recovery = SessionRecovery::claim(claimed.manifest, claimed.causes, placeholder)?;
         Ok(Self {
             host: claimed.host, key: claimed.key, recovery, guards: claimed.guards, unclean: claimed.unclean,
-            durable: claimed.confirmed, first_sweep_due: true, pending_release: BTreeSet::new(), sweep_retry: BTreeSet::new(), warnings: claimed.warnings, put_away_cutoff: 0, yield_sweep: Arc::new(AtomicUsize::new(0)),
+            durable: claimed.confirmed, first_sweep_due: true, pending_release: BTreeSet::new(), sweep_retry: BTreeSet::new(), unclaimed: Vec::new(), warnings: claimed.warnings, put_away_cutoff: 0, yield_sweep: Arc::new(AtomicUsize::new(0)),
         })
     }
 
@@ -524,6 +532,10 @@ impl<H: WindowHost> RecoveryWindow<H> {
                 }
                 Err(warning) => self.warnings.push(warning),
             }
+            match self.host.unclaimed_heads().await {
+                Ok(hints) => self.unclaimed = hints.into_iter().filter(|(_, _, hint)| matches!(hint, StoreHint::Deletable | StoreHint::Unneeded)).map(|(window, key, _)| (window, key)).collect(),
+                Err(warning) => self.warnings.push(warning),
+            }
         }
         let mut iter = pending.into_iter();
         while let Some(key) = iter.next() {
@@ -538,12 +550,15 @@ impl<H: WindowHost> RecoveryWindow<H> {
                 Err(warning) => self.warnings.push(warning),
             }
         }
+        while !self.sweep_yielding() && let Some((window, key)) = self.unclaimed.pop() {
+            if let Err(warning) = self.host.sweep_unclaimed(&window, &key).await { self.warnings.push(warning); }
+        }
     }
 
     pub async fn discard_set_aside(&self, list: &Path) -> Result<(), String> { self.host.discard_set_aside(list).await }
 }
 
-pub async fn sweep_copy<H: WindowHost>(host: &H, key: &str, own_live: &BTreeSet<String>) -> Result<SweepOutcome, String> {
+pub async fn sweep_copy<H: SweepHost>(host: &H, key: &str, own_live: &BTreeSet<String>) -> Result<SweepOutcome, String> {
     if own_live.contains(key) { return Ok(SweepOutcome::Kept); }
     let claim = match host.claim_for_sweep(key).await? {
         SweepClaim::Claimed(claim) => claim,

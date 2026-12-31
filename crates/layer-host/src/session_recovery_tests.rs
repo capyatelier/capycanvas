@@ -39,27 +39,9 @@ impl<S: SessionStorage + Send> RecoveryWindow<S> where S::Lease: Send, S::ListGa
     fn take_warnings(&mut self) -> Vec<String> { self.0.take_warnings() }
 }
 
-struct SweepHost<'a, S: SessionStorage>(&'a S, &'a S::Lease);
-
-impl<S: SessionStorage + Sync> WindowHost for SweepHost<'_, S> where S::Lease: Sync, S::ListGate: Send {
-    type Guard = ();
-    type Copies = SessionStores;
-    type SweepClaim = SessionStore;
-    type ListGate = S::ListGate;
-    fn copies(&self) -> &SessionStores { unreachable!() }
-    fn acquire_guard<'a>(&'a self, _: &'a str) -> Pending<'a, Result<Option<()>, String>> { unreachable!() }
-    fn write_list<'a>(&'a self, _: &'a SessionManifest) -> Pending<'a, Result<(), String>> { unreachable!() }
-    fn unlisted_heads<'a>(&'a self, skip: &'a BTreeSet<String>) -> Pending<'a, Result<Vec<(String, StoreHint)>, String>> { ready(self.0.unlisted_heads(self.1, skip)) }
-    fn claim_for_sweep<'a>(&'a self, key: &'a str) -> Pending<'a, Result<SweepClaim, String>> { ready(self.0.claim_for_sweep(self.1, key)) }
-    fn acquire_list_gate<'a>(&'a self) -> Pending<'a, Result<Option<S::ListGate>, String>> { ready(self.0.acquire_list_gate(self.1)) }
-    fn confirmed_list_names<'a>(&'a self, gate: &'a S::ListGate, strict: bool) -> Pending<'a, Result<ListCheck, String>> {
-        ready(self.0.confirmed_list_names(self.1, gate, strict))
-    }
-}
-
-trait TestCollect: SessionStorage + Sync + Sized where Self::Lease: Sync, Self::ListGate: Send {
+trait TestCollect: SessionStorage + Sized where Self::ListGate: Send {
     fn sweep_one(&self, lease: &Self::Lease, key: &str, own_live: &BTreeSet<String>) -> Result<SweepOutcome, String> {
-        pollster::block_on(crate::recovery::sweep_copy(&SweepHost(self, lease), key, own_live))
+        pollster::block_on(crate::recovery::sweep_copy(&LeasedWindow(self, lease), key, own_live))
     }
     fn collect(&self, lease: &Self::Lease, live: &BTreeSet<String>, cancel: &AtomicBool) -> Result<usize, String> {
         let mut deleted = 0;
@@ -70,7 +52,7 @@ trait TestCollect: SessionStorage + Sync + Sized where Self::Lease: Sync, Self::
         Ok(deleted)
     }
 }
-impl<S: SessionStorage + Sync> TestCollect for S where S::Lease: Sync, S::ListGate: Send {}
+impl<S: SessionStorage> TestCollect for S where S::ListGate: Send {}
 
 fn sweep_dir_for_test(dir: &Path, named: &BTreeSet<String>) -> usize {
     let mut deleted = 0;
@@ -176,7 +158,7 @@ impl Scripted {
 impl SessionStorage for Scripted {
     type Lease = NativeLease<OwnerLock>;
     type Scan = NativeScan;
-    type ListGate = OwnerLock;
+    type ListGate = Option<OwnerLock>;
     fn scan(&self) -> Result<NativeScan, String> { self.inner.scan() }
     fn windows(&self, scan: &NativeScan) -> Result<Vec<String>, String> { self.inner.windows(scan) }
     fn claim(&self, scan: &NativeScan, key: &str) -> Result<Option<Self::Lease>, String> { self.inner.claim(scan, key) }
@@ -211,8 +193,8 @@ impl SessionStorage for Scripted {
     }
     fn unlisted_heads(&self, lease: &Self::Lease, skip: &BTreeSet<String>) -> Result<Vec<(String, StoreHint)>, String> { self.inner.unlisted_heads(lease, skip) }
     fn claim_for_sweep(&self, lease: &Self::Lease, key: &str) -> Result<SweepClaim, String> { self.inner.claim_for_sweep(lease, key) }
-    fn acquire_list_gate(&self, lease: &Self::Lease) -> Result<Option<OwnerLock>, String> { self.inner.acquire_list_gate(lease) }
-    fn confirmed_list_names(&self, lease: &Self::Lease, gate: &OwnerLock, strict: bool) -> Result<ListCheck, String> {
+    fn acquire_list_gate(&self, lease: &Self::Lease) -> Result<Option<Self::ListGate>, String> { self.inner.acquire_list_gate(lease) }
+    fn confirmed_list_names(&self, lease: &Self::Lease, gate: &Self::ListGate, strict: bool) -> Result<ListCheck, String> {
         if strict && let Some(error) = &self.sweep_error { return Err(error.clone()); }
         self.inner.confirmed_list_names(lease, gate, strict)
     }
@@ -328,8 +310,8 @@ fn shared_store_collection_keeps_every_listed_drawing_and_stops_at_an_unreadable
     assert!(storage.claim(&storage.scan().unwrap(), "own").unwrap().is_none());
     let packed = storage.packed().to_path_buf();
     let orphan = packed.join("orphan");
-    std::fs::remove_file(orphan.join("head.1")).unwrap();
-    opened(&orphan);
+    std::fs::remove_dir_all(&orphan).unwrap();
+    torn(&orphan);
     std::fs::write(SessionLayout::GTK.manifest_path(&packed, "broken"), b"{not json").unwrap();
     assert!(storage.collect(&own, &BTreeSet::new(), &AtomicBool::new(false)).is_err(), "an unreadable window stops collection");
     assert!(!packed.join("orphan").join(".retired").exists() && packed.join(&key).join("head.1").exists());
@@ -1373,9 +1355,7 @@ fn a_window_dropped_before_its_list_is_flushed_keeps_only_its_drawings_from_sibl
     assert!(window.close("first").is_err());
     drop(window);
     let orphan = sessions.join("packed").join("orphan");
-    copy_tree(&compat("1.1.0").join("drawing-a"), &orphan);
-    std::fs::remove_file(orphan.join("head.1")).unwrap();
-    opened(&orphan);
+    torn(&orphan);
     let sibling = NativeSessionStorage::open(&sessions, SessionLayout::GTK).unwrap();
     let lease = sibling.create("sibling").unwrap();
     assert_eq!(sibling.collect(&lease, &BTreeSet::new(), &AtomicBool::new(false)).unwrap(), 1, "siblings keep cleaning up");
@@ -1540,6 +1520,8 @@ fn torn(store: &Path) {
     copy_tree(&compat("1.1.0").join("drawing-a"), store);
     opened(store);
     std::fs::remove_file(store.join("head.1")).unwrap();
+    std::fs::remove_dir_all(store.join("generations")).unwrap();
+    std::fs::create_dir(store.join("generations")).unwrap();
 }
 
 fn offered<S: SessionStorage + Send>(window: &RecoveryWindow<S>) -> Vec<String> where S::Lease: Send, S::ListGate: Send {
@@ -2041,7 +2023,7 @@ fn closing_and_discarding_work_below_storage_headroom() {
     impl SessionStorage for LowSpaceStorage {
         type Lease = NativeLease<OwnerLock>;
         type Scan = NativeScan;
-        type ListGate = OwnerLock;
+        type ListGate = Option<OwnerLock>;
         fn scan(&self) -> Result<Self::Scan, String> { self.inner.scan() }
         fn windows(&self, scan: &Self::Scan) -> Result<Vec<String>, String> { self.inner.windows(scan) }
         fn claim(&self, scan: &Self::Scan, key: &str) -> Result<Option<Self::Lease>, String> { self.inner.claim(scan, key) }
@@ -2602,6 +2584,7 @@ fn rev12_sweep_yields_to_opening_before_discovery_and_after_current_folder() {
         inner: NativeSessionStorage,
         unlisted_calls: Arc<AtomicUsize>,
         sweep_calls: Arc<AtomicUsize>,
+        unclaimed_calls: Arc<AtomicUsize>,
         yield_counter: Arc<AtomicUsize>,
         trigger_on_first_sweep: Arc<AtomicBool>,
     }
@@ -2634,6 +2617,11 @@ fn rev12_sweep_yields_to_opening_before_discovery_and_after_current_folder() {
         }
         fn acquire_list_gate(&self, lease: &Self::Lease) -> Result<Option<Self::ListGate>, String> { self.inner.acquire_list_gate(lease) }
         fn confirmed_list_names(&self, lease: &Self::Lease, gate: &Self::ListGate, strict: bool) -> Result<ListCheck, String> { self.inner.confirmed_list_names(lease, gate, strict) }
+        fn unclaimed_heads(&self, own: &Self::Lease) -> Result<Vec<(String, String, StoreHint)>, String> { self.inner.unclaimed_heads(own) }
+        fn claim_unclaimed(&self, window: &str) -> Result<Option<Self::Lease>, String> {
+            if self.unclaimed_calls.fetch_add(1, Ordering::AcqRel) == 0 { self.yield_counter.fetch_add(1, Ordering::AcqRel); }
+            self.inner.claim_unclaimed(window)
+        }
         fn restore_cause(&self, lease: &Self::Lease, drawing: &str) -> Result<Option<String>, String> { self.inner.restore_cause(lease, drawing) }
         fn record_restore_cause(&self, lease: &Self::Lease, drawing: &str, cause: Option<&str>) -> Result<(), String> { self.inner.record_restore_cause(lease, drawing, cause) }
     }
@@ -2650,6 +2638,9 @@ fn rev12_sweep_yields_to_opening_before_discovery_and_after_current_folder() {
     }
     let remaining = || keys.iter().filter(|k| has_head(&stores_dir.join(k))).count();
     assert_eq!(remaining(), 50);
+    let unlisted = SessionLayout::WINDOWS.stores_path(&sessions.join("packed"), "unlisted");
+    for k in &keys[..3] { unneeded_copy(&unlisted.join(k)); }
+    let unclaimed = || keys[..3].iter().filter(|k| has_head(&unlisted.join(k))).count();
 
     let unlisted_calls = Arc::new(AtomicUsize::new(0));
     let sweep_calls = Arc::new(AtomicUsize::new(0));
@@ -2659,6 +2650,7 @@ fn rev12_sweep_yields_to_opening_before_discovery_and_after_current_folder() {
         inner: NativeSessionStorage::open(&sessions, SessionLayout::WINDOWS).unwrap(),
         unlisted_calls: Arc::clone(&unlisted_calls),
         sweep_calls: Arc::clone(&sweep_calls),
+        unclaimed_calls: Arc::default(),
         yield_counter: Arc::clone(&yield_counter),
         trigger_on_first_sweep: Arc::clone(&trigger),
     };
@@ -2679,8 +2671,12 @@ fn rev12_sweep_yields_to_opening_before_discovery_and_after_current_folder() {
     yield_counter.store(0, Ordering::Release);
     window.checkpoint(Vec::new(), 0, false, Vec::new()).unwrap();
     assert_eq!(unlisted_calls.load(Ordering::Acquire), 1, "resumed sweep uses sweep_retry without redoing discovery");
-    assert_eq!(sweep_calls.load(Ordering::Acquire), 50);
-    assert_eq!(remaining(), 0);
+    assert_eq!(sweep_calls.load(Ordering::Acquire), 51);
+    assert_eq!((remaining(), unclaimed()), (0, 2), "the walk through the other folders yields after one copy");
+
+    yield_counter.store(0, Ordering::Release);
+    window.checkpoint(Vec::new(), 0, false, Vec::new()).unwrap();
+    assert_eq!((unlisted_calls.load(Ordering::Acquire), unclaimed()), (1, 0), "the next sweep finishes the other folders");
     drop(window);
     std::fs::remove_dir_all(sessions).unwrap();
 }
@@ -2895,4 +2891,117 @@ fn closing_an_unlisted_key_waits_for_accepted_work_and_refuses_old_bindings() {
     assert!(window.stores().bindings().is_empty());
     drop(window);
     std::fs::remove_dir_all(sessions).unwrap();
+}
+
+const PER_WINDOW: [SessionLayout; 3] = [SessionLayout::WINDOWS, SessionLayout::APPLE, SessionLayout::ANDROID];
+
+fn stored_copy(store: &Path) {
+    copy_tree(&compat("1.1.0").join("drawing-a"), store);
+    opened(store);
+}
+
+fn unneeded_copy(store: &Path) {
+    stored_copy(store);
+    pollster::block_on(pollster::block_on(SessionStore::open(store)).unwrap().mark_unneeded()).unwrap();
+}
+
+fn leftovers(window: &Path, tag: &str) -> [PathBuf; 4] {
+    let copies = ["unneeded", "retired", "saved", "unmarked"].map(|kind| window.join(format!("{tag}-{kind}")));
+    let [unneeded, retired, saved, unmarked] = &copies;
+    unneeded_copy(unneeded);
+    for store in [retired, unmarked] { stored_copy(store); }
+    std::fs::write(retired.join(".retired"), b"").unwrap();
+    let file = DestinationFingerprint::read(&b"saved"[..]).unwrap();
+    let (capture, _) = capture_with_step(None, None, &file);
+    let mark = layer_core::package::session_store::HeadMark::Saved { at_ms: 1, bytes: file.bytes, sha256: file.sha256 };
+    pollster::block_on(capture.checkpoint_marked(&mut pollster::block_on(SessionStore::open(saved)).unwrap(), mark, &AtomicBool::new(false))).unwrap();
+    copies
+}
+
+fn destroyed(store: &Path) -> bool {
+    store.join(".retired").exists() && !has_head(store) && ["generations", "resources", "packs"].iter().all(|folder| !store.join(folder).exists())
+}
+
+fn start_and_sweep(sessions: &Path, layout: SessionLayout) -> String {
+    let (mut window, _) = RecoveryWindow::open(NativeSessionStorage::open(sessions, layout).unwrap(), None).unwrap();
+    window.checkpoint(Vec::new(), 0, false, Vec::new()).unwrap();
+    window.key().to_owned()
+}
+
+#[test]
+fn four_starts_clear_only_the_marked_copies_in_folders_no_window_claims() {
+    for layout in PER_WINDOW {
+        let sessions = scratch("unclaimed");
+        let packed = sessions.join("packed");
+        let own = listed_store(&sessions, layout, "own", &[(1, "first")]).remove(0);
+        place(&sessions, layout, "damaged", b"{not json", &[]);
+        let damaged = leftovers(&layout.stores_path(&packed, "damaged"), "damaged");
+        let unlisted = leftovers(&layout.stores_path(&packed, "unlisted"), "unlisted");
+        for _ in 0..4 { start_and_sweep(&sessions, layout); }
+        for [unneeded, retired, saved, _] in [&damaged, &unlisted] {
+            assert!(destroyed(unneeded) && destroyed(retired), "{layout:?}: discarded copies are cleaned up");
+            assert!(has_head(saved), "{layout:?}: a saved drawing's steps stay");
+        }
+        assert!(has_head(&own) && has_head(&unlisted[3]), "{layout:?}: a copy without a mark is never deleted");
+        let offered = std::fs::read_dir(&packed).unwrap().flatten().any(|window| has_head(&window.path().join("damaged-unmarked")));
+        assert!(offered, "{layout:?}: the damaged list's drawing is offered in a window of its own");
+        std::fs::remove_dir_all(sessions).unwrap();
+    }
+}
+
+#[test]
+fn another_windows_folder_is_swept_only_unlocked_and_by_its_own_list() {
+    for layout in PER_WINDOW {
+        let sessions = scratch("unclaimed-listed");
+        let packed = sessions.join("packed");
+        let listed = listed_store(&sessions, layout, "other", &[(1, "listed")]).remove(0);
+        listed_store(&sessions, layout, "a-own", &[(1, "first")]);
+        let leftover = layout.stores_path(&packed, "other").join("leftover");
+        unneeded_copy(&leftover);
+        pollster::block_on(pollster::block_on(SessionStore::open(&listed)).unwrap().mark_unneeded()).unwrap();
+        let open_elsewhere = OwnerLock::claim(&layout.lock_path(&packed, "other")).unwrap().unwrap();
+        assert_eq!(start_and_sweep(&sessions, layout), "a-own");
+        assert!(has_head(&leftover), "{layout:?}: an open window cleans up its own folder");
+        drop(open_elsewhere);
+        assert_eq!(start_and_sweep(&sessions, layout), "a-own");
+        assert!(destroyed(&leftover) && has_head(&listed), "{layout:?}: a listed drawing outweighs its mark");
+        std::fs::write(layout.manifest_path(&packed, "other"), b"{not json").unwrap();
+        let storage = NativeSessionStorage::open(&sessions, layout).unwrap();
+        let lease = storage.claim_unclaimed("other").unwrap().unwrap();
+        assert!(storage.sweep_one(&lease, "listed", &BTreeSet::new()).is_err() && has_head(&listed), "{layout:?}: a list that can't be read keeps everything");
+        drop(lease);
+        std::fs::remove_dir_all(sessions).unwrap();
+    }
+}
+
+#[test]
+fn a_start_waits_for_the_clean_up_instead_of_taking_its_window_for_open() {
+    let sessions = scratch("unclaimed-start");
+    listed_store(&sessions, SessionLayout::WINDOWS, "window", &[(1, "first")]);
+    let [cleaning, starting] = [(); 2].map(|()| NativeSessionStorage::open(&sessions, SessionLayout::WINDOWS).unwrap());
+    let cleaned = cleaning.claim_unclaimed("window").unwrap().unwrap();
+    let start = std::thread::spawn(move || starting.claim(&starting.scan().unwrap(), "window").unwrap().is_some());
+    std::thread::sleep(Duration::from_millis(50));
+    drop(cleaned);
+    assert!(start.join().unwrap(), "the window is claimed with its drawings");
+    std::fs::remove_dir_all(sessions).unwrap();
+}
+
+#[test]
+fn a_copy_that_lost_its_head_is_deleted_only_after_an_explicit_discard() {
+    for layout in LAYOUTS {
+        let sessions = scratch("lost-head");
+        let own = listed_store(&sessions, layout, "own", &[(1, "first")]).remove(0);
+        let headless = own.with_file_name("headless");
+        stored_copy(&headless);
+        std::fs::remove_file(headless.join("head.1")).unwrap();
+        for _ in 0..2 { start_and_sweep(&sessions, layout); }
+        assert!(std::fs::read_dir(headless.join("generations")).unwrap().next().is_some(), "{layout:?}: a missing head proves nothing");
+        let (window, _) = RecoveryWindow::open(NativeSessionStorage::open(&sessions, layout).unwrap(), None).unwrap();
+        window.stores().close_copy("headless", CloseEnd::Unneeded).unwrap().wait_on_worker().unwrap();
+        drop(window);
+        start_and_sweep(&sessions, layout);
+        assert!(destroyed(&headless), "{layout:?}: the discarded copy goes");
+        std::fs::remove_dir_all(sessions).unwrap();
+    }
 }

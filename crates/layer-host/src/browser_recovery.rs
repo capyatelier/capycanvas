@@ -1,7 +1,7 @@
 #[cfg(target_arch = "wasm32")]
 pub mod legacy_import;
 
-use crate::recovery::{ClaimedWindow, ListCheck, Notice, Opening, Pending, PublishKind, RecoveryWindow, SessionThread, WindowHost};
+use crate::recovery::{ClaimedWindow, ListCheck, Notice, Opening, Pending, PublishKind, RecoveryWindow, SessionThread, SweepHost, WindowHost};
 use crate::session_stores::SessionStores;
 use layer_core::{PortableId, package::{session_store::{MetadataStore, SessionStore, StoreHint, SweepClaim, check_store_key, holds_checkpoint_io}, store_io::FileTransport}};
 use layer_ui::session_recovery::{MAX_MANIFEST_BYTES, SessionDrawing, SessionManifest, away::AwayList, import::merge_window};
@@ -210,8 +210,6 @@ pub struct BrowserHost<W: WebStoreHost> {
 impl<W: WebStoreHost> WindowHost for BrowserHost<W> {
     type Guard = DrawingGuard;
     type Copies = SessionStores;
-    type SweepClaim = SessionStore;
-    type ListGate = Arc<dyn FileTransport>;
     fn copies(&self) -> &SessionStores { &self.stores }
     fn acquire_guard<'a>(&'a self, key: &'a str) -> Pending<'a, Result<Option<DrawingGuard>, String>> { self.web.claim_drawing(key) }
     fn write_list<'a>(&'a self, manifest: &'a SessionManifest) -> Pending<'a, Result<(), String>> { Box::pin(publish_window_list(&self.window.store, manifest)) }
@@ -228,6 +226,11 @@ impl<W: WebStoreHost> WindowHost for BrowserHost<W> {
     fn unlisted_heads<'a>(&'a self, skip: &'a BTreeSet<String>) -> Pending<'a, Result<Vec<(String, StoreHint)>, String>> {
         self.web.read_heads(skip)
     }
+}
+
+impl<W: WebStoreHost> SweepHost for BrowserHost<W> {
+    type SweepClaim = SessionStore;
+    type ListGate = Arc<dyn FileTransport>;
     fn claim_for_sweep<'a>(&'a self, key: &'a str) -> Pending<'a, Result<SweepClaim, String>> {
         Box::pin(async move {
             if !self.adopted { return Ok(SweepClaim::Missing); }

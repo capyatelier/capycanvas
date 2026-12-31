@@ -292,8 +292,10 @@ drawing alone that its window doesn't list. The intent
 and terminal markers count by presence, whatever they contain, so a close
 interrupted while writing its marker still completes. Discarding a directory that
 is not a valid store leaves it untouched and still removes the drawing.
-Cleanup only removes unindexed stores with that intent, proven retired, or without
-a published head; an unexplained head is preserved. Only a typed file-not-found
+Cleanup only removes unindexed stores with that intent, proven retired, or with
+neither a published head nor a generation; an unexplained head or generation is
+preserved. After the window's own folder it goes through the folders that no open
+window holds, each under that window's lock. Only a typed file-not-found
 error establishes absence. Cleanup never reports an error: it skips a store it
 can't claim, read or retire and leaves it for the next sweep. Lock files remain
 to avoid replacing a lock inode under another process. After readers release retired resources, cleanup removes
