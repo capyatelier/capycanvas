@@ -15,7 +15,7 @@ comic lettering and motion programs, and every function found fits as an additio
 | Need | Section |
 | --- | --- |
 | Understand | [The idea](#the-idea) · [One text, step by step](#one-text-step-by-step) · [Data model](#data-model) · [Terms](#terms) |
-| Work on it | [From an edit to the canvas](#from-an-edit-to-the-canvas) · [Where the code is](#where-the-code-is) · [Invariants](#invariants) |
+| Work on it | [From an edit to the canvas](#from-an-edit-to-the-canvas) · [How the composer works](#how-the-composer-works) · [Where the code is](#where-the-code-is) · [Invariants](#invariants) |
 | Extend it | [What 1.2 does with later additions](#what-12-does-with-later-additions) · [Adding a function](#adding-a-function) · [Reviewed designs](#reviewed-designs) · [Decisions](#decisions) |
 
 ## The idea
@@ -224,7 +224,7 @@ edit.
 2. The host takes the job with `UiSession::take_text_layout` and runs it on a worker.
 3. The composer finds paragraphs, directions and break opportunities, shapes the letters
    with their fonts, breaks the lines, places everything and builds the ink. It asks for
-   fonts that aren't loaded yet.
+   fonts that aren't loaded yet. [How the composer works](#how-the-composer-works) has the details.
 4. `UiSession::finish_text_layout` takes the reply and drops it if the text changed in
    the meantime. A commit replaces story, frame and result in one document edit, and undo
    puts all three back.
@@ -232,6 +232,177 @@ edit.
 Opening, zooming, exporting and installing fonts run none of this. Moving a text doesn't
 either, unless its frame uses a shape that stays behind. The one exception is a result
 marked as still waiting for its first layout (§9).
+
+## How the composer works
+
+[§8](../development/text-format-spec.md#8-composition) and
+[§13](../development/text-format-spec.md#13-fonts) say what a layout must come out as. This
+section names the algorithms that get there, their constants and their cost. All of it is
+CPU code, and the same words, frame and fonts give the same result on every platform.
+
+### Letters
+
+The Unicode algorithms for direction, letter clusters, words and line breaks run first, on
+the ICU data of `parley_engine`. Punctuation, digits and marks belong to no script. They
+take the script of the letter before them, else of the letter after them, else of the
+paragraph's language. A pair of brackets shares one script.
+
+HarfRust then turns each run of one font, size, direction and script into glyphs. A run gets
+the letters on both sides as context, so Arabic letters still join where the color or the
+size changes.
+
+If a font has no bold or italic face, the composer makes one. Bold grows an outline by 0.014
+em on each side, but by no more than a third of the gap it faces, so holes stay open. The
+letter becomes 0.0275 em wider. Italic is a slant of 12°.
+
+### Fonts
+
+The font asked for is matched in this order. A later row counts only if no earlier one has a
+font.
+
+| | Match |
+| --- | --- |
+| 1 | The same file: hash and face number |
+| 2 | The same catalog ID |
+| 3 | The same PostScript name |
+| 4 | The same family name, in the order asked |
+
+Within a row the font that lacks the fewest requested axes wins, then the nearest slant,
+width and weight, then the catalog order. The order in which a device lists its fonts never
+counts. If nothing matches, `replaced_fonts` picks a bundled stand-in and stores it in the
+style, so the text keeps it on a device that has the original.
+
+A font can also lack single letters. The composer looks those up by script, a whole cluster
+or joined group at a time, so an accent or joined Arabic letters never mix fonts. A font has
+a letter only if its glyph draws something or the letter is one that may be empty. Emoji go
+to the color emoji font unless the chosen font has them in color.
+
+Only bundled fonts fill in for missing letters, in the order of `HELPERS` in
+[`font_files.rs`](../../crates/layer-ui/src/font_files.rs) and `fallback_priority` in
+[`fonts.rs`](../../crates/layer-text/src/fonts.rs). A font of the device is used only when
+the text asks for it by name. This gives up letters that only the device could draw. In
+return, an edit on another device finds the same font for them. A version that changes these
+orders would change such letters at the next edit of an old text. It first has to pass the
+recorded fonts as `ComposeInput::previous`, which the composer reads and the app leaves
+empty.
+
+### Lines
+
+Every place between two letters is one of four kinds: a hard break, an allowed break, an
+emergency break inside a word, or no break. The Unicode line breaks give the allowed ones.
+The composer then forbids breaks after opening brackets, before closing punctuation, before
+a combining mark and inside `……` and `——`. Strict Japanese also keeps small kana, `ー` and
+`〜` off the start of a line. Korean breaks between words unless the paragraph asks for
+syllables.
+
+**Ordinary lines** use greedy first fit: a line ends at the last allowed break that fits.
+Spaces at its end don't count. A stop or comma may hang past the edge if the line fits
+without it. An emergency break is used only for a word that fits no empty line. The cost is
+one pass over the letters.
+
+**Even lines** use dynamic programming. Greedy first fit gives the number of lines, and the
+breaks are then chosen to make this sum as small as possible:
+
+```text
+cost = Σ (1 − used / room)²      over all lines, the last one included
+```
+
+Among equal sums the later break wins. Unlike Knuth and Plass's paragraph breaker, this
+never stretches spaces, hyphenates or changes the number of lines. The spaces stay as they
+were set, and in return some lines stay shorter than others. In a balloon, lines of a single
+letter are avoided as long as the words still fit. With `n` lines and `m` allowed breaks it
+takes `n·m` states and at most `n·m²/2` steps, fewer in practice because a line that is too
+long ends its search. A layout above 2²⁰ states or 2²² steps is refused.
+
+**Justified lines** first lengthen the joins of Arabic letters while a longer join still
+fits. The rest is shared equally among the spaces. A line without spaces shares it among the
+gaps between letters that don't join. Tabs never stretch.
+
+**Line distance** is the largest one its letters ask for, 1.2 times their size unless set.
+Readings and emphasis marks get lanes of their own above or below the letters. Next to a
+lane the distance grows until lanes and letters don't touch. An emphasis lane is 0.6 of the
+mark's size, an underline beside a lane 0.06 em.
+
+### East Asian text
+
+A column asks the Unicode vertical orientation of each letter: upright letters stay upright,
+the others turn as a run. The language of a letter decides where its punctuation stands:
+
+| | Japanese | Mainland Chinese | Taiwan and Hong Kong |
+| --- | --- | --- | --- |
+| Stops and commas | Corner | Corner | Center |
+| `！？` and `：；` | Center | Corner | Center |
+| Gap beside Latin | 0.25 em | 0.125 em | 0.125 em |
+
+A font may be drawn for another region. So the composer measures the ink of each mark and
+moves it only if it clearly stands elsewhere, for a centered mark more than 0.12 em off.
+Moving every mark would shift it twice in a font that has the right form.
+
+Furigana is half the size of its word, Zhuyin three tenths of its letter. A reading longer
+than its word takes half of the excess on each side. It may reach over a neighbor on the
+same line by up to half a reading em and half of that neighbor, never past the end of the
+line. The rest widens the word. This is settled as each line is measured, because a neighbor
+on the next line has no room to give.
+
+### Shapes and balloons
+
+Outlines become polygons with an error of at most 0.35 px. The shapes of one region are
+joined, and cuts and shapes to flow around are taken away. A frame with several regions
+fills them in turn. An equal margin is an erosion by a disk: each edge removes the strip
+beside it and each inward corner a round wedge. Margins set side by side sweep a rectangle
+along the outline instead. Bursts, clouds and wavy balloons give their words the smooth
+ellipse inside their bumps, because a row between two spikes would be split.
+
+A row is as high as its letters and lanes. Every part of the outline inside that height
+blocks the stretch it covers, and words go into the open stretches between. No letter's cell
+can cross the outline this way, which measuring the width at the baseline alone wouldn't
+ensure. If taller letters come into the row, its height is measured again, up to four times.
+
+A row starts at the normal line distance. If no word fits there, it moves down to the first
+place where one does. The places tried are those just past each turning point of the
+outline, and steps of a quarter of the row's height, between 1.5 and 4 px. A word is broken
+only if it fits whole nowhere further on.
+
+**Centering** has to repeat the layout, because moving the words up or down in an oval
+changes how wide their rows are. Each round lays the words out again at the height that
+would center the last result, for up to four rounds, and the best-centered one without lost
+words is kept. If a round loses words, four halvings search between it and the last good
+one. Where `n` rows sit too high and `n + 1` too low, even lines may spread over one more
+row.
+
+### Fitting
+
+| Balloon setting | What changes | Range in the app | Search |
+| --- | --- | --- | --- |
+| Shrink | The size of the letters | 0.4 to 1 | Up to 12 halvings, to 0.1% |
+| Grow | The balloon around its pin | 1 to 8 | Up to 10 halvings, to 0.2% |
+
+Both try the unchanged size first, so a text that fits needs no search. They then bisect,
+first without breaking words and only then with. Shrinking shapes the letters again at each
+size, while growing shapes them once. Bisection assumes that words which fit at one size
+also fit at every easier one. A hole or a narrow neck can break that, so the result always
+fits but may not be the closest possible size. Lines are made even only at the size found.
+If even the last size is too small, the words left over stay in the story as overset.
+
+### Text on a path
+
+The line is broken as in a box as long as the path. The middle of each letter's cell is then
+placed at its distance along the curve and turned to the tangent there. Letters stay stiff:
+they turn but don't bend. What doesn't fit is overset, by whole words where possible.
+
+### What is kept between layouts
+
+Each paragraph keeps its glyphs under a hash of what changes the letters themselves: words,
+fonts, features, language and spans. Size, spacing and line distance aren't in it, and the
+glyphs are scaled instead. So typing shapes one paragraph and dragging a size shapes none,
+unless the font picks its shapes by size. What the last two layouts didn't use is dropped,
+which is enough for undo and redo. Texts above 64 KiB aren't kept.
+
+A kept result must equal a fresh one byte for byte.
+`random_300_rich_edits_warm_matches_cold_byte_for_byte` and
+`cached_layout_matches_fresh_across_200_sizes_and_spacing_drags` check this.
+`Story::shaping_style_tables` lists every style field, so a new one doesn't compile until it
+is on one side or the other.
 
 ## Where the code is
 
@@ -260,7 +431,7 @@ last column names tests that cover the rule.
 | 5 | **Unknown data is never guessed.** §1 and §11 say for each kind whether it is ignored, settles the text or locks the layer, and what an edit keeps of it. A settled text keeps its source, its bindings and the items it links to. | `astra_190_outcome_cases` |
 | 6 | **Story, frame and result name nothing outside themselves.** Pictures go through the media table and items through the link table. Links stay inside one layer. | `astra_190_outcome_cases`, `review5_f03_protected_v22_target_delete_or_modify_refused` |
 | 7 | **Addresses are UTF-8 byte offsets on whole characters**, into the words or into the string of one reading span. | `astra_190_outcome_cases`, `story_tokyo_and_kyou_reading_examples` |
-| 8 | **The font asked for and the font used are stored apart.** A missing font never rewrites a request, and a drawing contains no font files. The next layout keeps the recorded font of letters whose words and font settings didn't change. | `the_font_row_names_a_missing_font_and_gives_it_back_once_it_is_here`, `a_font_that_stands_in_stays_when_the_drawing_is_opened_and_edited_with_the_original_installed` |
+| 8 | **The font asked for and the font used are stored apart.** A missing font never rewrites a request, and a drawing contains no font files. The font that stands in for a missing one is stored in the style and stays, also where the original is installed. | `the_font_row_names_a_missing_font_and_gives_it_back_once_it_is_here`, `a_font_that_stands_in_stays_when_the_drawing_is_opened_and_edited_with_the_original_installed` |
 | 9 | **Equal stories are not linked stories.** Editing a text leaves its duplicate alone. | `several_picked_texts_change_together_and_a_layer_with_paths_stays_a_vector_layer` |
 
 ### Editing

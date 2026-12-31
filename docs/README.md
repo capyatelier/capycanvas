@@ -37,7 +37,7 @@ One page owns the design of each engine.
 | [Filters](reference/runtime-filters.md) | Filter definitions, their color spaces and the renderer passes they use. |
 | [Resampling](internals/rendering.md#resampling) | Which kernel each transform uses and how large ones are split. |
 | [Vector layers](internals/rendering.md#vector-layers) | Drawing paths as resolution-independent coverage. |
-| [Text](internals/text.md) | The text model, from typed words to saved outlines. |
+| [Text](internals/text.md) | The text model, how fonts, lines and balloon shapes are worked out, and rules for extending it. |
 | [Color](internals/portable-color.md) | ICC transforms, photo codecs and their memory limits. |
 | [Shader startup](internals/shared-shader-readiness.md) | Which pipelines must be ready before a tool accepts input. |
 
