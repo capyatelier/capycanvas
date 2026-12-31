@@ -18,7 +18,7 @@ pub fn menu_sections<A>(
         let tooltip = item.tooltip.as_deref().filter(|s| !s.is_empty()).map(|text| ctk::TooltipContent::titled(item.label.as_str(), text));
         PopupItemSpec {
             label: item.label.clone(), detail: item.detail.as_deref().map(str::to_owned), picture: None, icon: item.icon.as_deref().filter(|s| !s.is_empty()).map(IconId::intern),
-            filled_icon_choice: item.filled_icon_choice,
+            icon_mark: item.icon_mark.as_deref().map(str::to_owned), filled_icon_choice: item.filled_icon_choice,
             shortcut, tooltip, enabled: item.enabled, selected: item.selected.map(if item.exclusive { ChoiceIndicator::Radio } else { ChoiceIndicator::Check }),
             heading: false, keep_open: item.keep_open(),
             has_submenu: !submenu.is_empty(), submenu, action: bind(item),

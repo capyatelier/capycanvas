@@ -47,6 +47,7 @@ pub struct PopupItemSpec<A> {
     pub detail: Option<String>,
     pub picture: Option<PopupPicture>,
     pub icon: Option<IconId>,
+    pub icon_mark: Option<String>,
     pub filled_icon_choice: bool,
     pub shortcut: Option<String>,
     pub tooltip: Option<TooltipContent>,
@@ -69,6 +70,7 @@ impl<A> PopupItemSpec<A> {
             detail: None,
             picture: None,
             icon: None,
+            icon_mark: None,
             filled_icon_choice: false,
             shortcut: None,
             tooltip: None,
@@ -1928,7 +1930,7 @@ impl PopupA11yIds {
             let mut node = Node::new(role);
             node.set_author_id(item_author_id(item));
             node.set_label(item.label.as_str());
-            if let Some(detail) = &item.detail { node.set_description(detail.as_str()); }
+            if let Some(text) = item.detail.as_ref().or(item.icon_mark.as_ref()) { node.set_description(text.as_str()); }
             let bounds = item.rect.translate(frame.placed.x, frame.placed.y - popup.scroll_y).intersect(view);
             if !bounds.is_empty() {
                 node.set_bounds(ak_rect(bounds.scale(frame.scale).translate(frame.translation[0], frame.translation[1])));

@@ -939,7 +939,14 @@ impl UiSnapshot {
 
     pub fn main_menu(&self) -> Option<ContextMenu> {
         let mut menu = self.application_menu(ApplicationMenu::Primary)?.clone();
-        let (name, save) = (self.drawing_selector_menu.as_deref().and_then(ContextMenu::drawings_row), menu.save_row());
+        let (mut name, mut save) = (self.drawing_selector_menu.as_deref().and_then(ContextMenu::drawings_row), menu.save_row());
+        let header = &self.layout.workspace.layout.header_presentation;
+        if self.unsaved_mark(&header.items, header.menu) == Some(UnsavedMark::MainMenu)
+            && let (Some(name), Some(save)) = (&mut name, &mut save)
+            && let Some(title) = name.label.strip_prefix(crate::document_sessions::UNSAVED_PREFIX) {
+            name.label = title.to_owned();
+            save.icon_mark = Some(self.settings.localization.text(crate::MessageId::DOCUMENTS_UNSAVED_DRAWING));
+        }
         menu.sections.insert(0, name.into_iter().chain(save).collect());
         Some(menu)
     }

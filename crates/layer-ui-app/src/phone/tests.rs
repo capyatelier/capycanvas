@@ -463,14 +463,22 @@ fn the_phone_menu_button_marks_unsaved_work_and_its_menu_starts_with_the_name_an
         assert_eq!(bar(unsaved), bar(clean), "{preset:?} {viewport:?}: the tiles stay where they are");
         h.apply([UiAction::Invoke { command: CommandId::Undo }]);
         commands(&mut h, false);
-        h.apply([UiAction::Invoke { command: CommandId::AddLayer }]);
-
+        let save_mark = |h: &mut PhoneHarness| {
+            h.apply([UiAction::Phone { action: PhoneAction::Menu }]);
+            h.settle();
+            let icons = crate::tests::marked_icons(&h.frame().scene.display_list.commands).into_iter().map(str::to_owned).collect::<Vec<_>>();
+            let tree = h.host.build_accessibility_tree();
+            let save = tree.nodes.iter().find(|(_, node)| node.role() == accesskit::Role::MenuItem && node.label() == Some("Save")).unwrap();
+            (icons, save.1.description().map(str::to_owned))
+        };
+        assert_eq!(save_mark(&mut h), (vec![], None), "{preset:?} {viewport:?}: nothing to save");
         h.apply([UiAction::Phone { action: PhoneAction::Menu }]);
         h.settle();
-        let _ = h.frame();
+        h.apply([UiAction::Invoke { command: CommandId::AddLayer }]);
+        assert_eq!(save_mark(&mut h), (vec!["layer-save-document-symbolic".to_owned()], Some("Unsaved drawing".to_owned())), "{preset:?} {viewport:?}");
         let page = &h.snap.phone_menu.as_ref().unwrap().pages[0];
         let [name, save] = &page.sections[0][..] else { panic!("two rows: {:?}", page.sections[0]) };
-        assert!(name.label.starts_with("• ") && name.target.is_some(), "{name:?}");
+        assert!(!name.label.contains('•') && name.target.is_some(), "{name:?}");
         assert_eq!((save.label.as_str(), save.icon.as_deref(), save.enabled), ("Save", Some("layer-save-document-symbolic"), true));
         let list = h.host.latest_layout().scroll_bindings.get(&crate::panel_ctx::scroll_keys::OverlayScroll::PhoneMenu.key()).unwrap().viewport_rect;
         let rows = [[0, 0], [0, 1]].map(|row| h.menu_part_rect(PhoneMenuPart::Row(row)).unwrap());

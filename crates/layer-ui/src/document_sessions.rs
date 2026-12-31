@@ -510,9 +510,12 @@ impl DocumentTabLabel {
     }
 }
 
+pub(crate) const UNSAVED_PREFIX: &str = "• ";
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct DrawingSelector {
     pub label: String,
+    pub unsaved: Option<std::sync::Arc<str>>,
     pub count: String,
     pub page: crate::ContextMenuItem,
     pub order: Vec<crate::ContextMenuItem>,
@@ -537,7 +540,8 @@ impl DrawingSelector {
         crate::ContextMenu { title: self.page.label.clone(), sections }
     }
     pub fn new(labels: &[DocumentTabLabel], current: u64, new: &crate::CommandState, localization: &Localizer) -> Self {
-        let caption = |label: &DocumentTabLabel| format!("{}{}", if label.modified { "• " } else { "" }, label.title);
+        let caption = |label: &DocumentTabLabel| format!("{}{}", if label.modified { UNSAVED_PREFIX } else { "" }, label.title);
+        let shown = labels.iter().find(|label| label.id == current);
         let rows = labels.iter().map(|label| {
             let mut row = crate::ContextMenuItem::command(caption(label), crate::UiAction::Phone { action: crate::PhoneAction::Drawing { id: label.id, close: false } }).radio(label.id == current);
             row.hint = crate::NativeCaption::CloseDrawing { title: label.title.clone() }.message(localization);
@@ -549,7 +553,8 @@ impl DrawingSelector {
         create.bindings = new.bindings.clone();
         let mut page = crate::ContextMenuItem::submenu(&localization.text(MessageId::NATIVE_HEADER_DRAWINGS), vec![rows, vec![create]]);
         page.page = Some(crate::MenuPageId::Drawings);
-        Self { label: labels.iter().find(|label| label.id == current).map(caption).unwrap_or_default(),
+        Self { label: shown.map(|label| label.title.clone()).unwrap_or_default(),
+            unsaved: shown.filter(|label| label.modified).map(|_| localization.text(MessageId::DOCUMENTS_UNSAVED_DRAWING)),
             count: if labels.len() > 1 { labels.len().to_string() } else { String::new() },
             page, order: Vec::new() }
     }

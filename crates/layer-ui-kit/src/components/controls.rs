@@ -429,11 +429,6 @@ pub(super) fn paint_tool_group_marker<T, O>(
 const OPEN_SHEET_UNDERLINE: [f32; 2] = [18.0, 2.5];
 const OPEN_SHEET_UNDERLINE_INSET: f32 = 4.0;
 
-pub(crate) fn paint_unsaved_dot<T, O>(ctx: &mut PaintCtx<'_, T, O>, theme: &CapyTheme, tile: Rect) {
-    let [side, inset] = [8.0, 7.0].map(|part| (tile.height / part).round());
-    ctx.declare(Rect::new(tile.max_x() - inset - side, tile.y + inset, side, side)).circle().fill(theme.palette.text).finish();
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TileSurface { Toolbar, Glass { on_title_bar: bool } }
 
@@ -496,7 +491,7 @@ impl<'a> TileButton<'a> {
             glyph => glyph.paint_in(ctx, theme, glyph_box, symbol_size, tint, self.state),
         };
         let marker = self.variant_marker.map(|content| paint_tool_group_marker(ctx, theme, content, c.text));
-        if self.unsaved { paint_unsaved_dot(ctx, theme, self.rect); }
+        if self.unsaved { ctx.corner_dot(self.rect, theme.palette.text); }
         if self.sheet_open {
             let [w, h] = [OPEN_SHEET_UNDERLINE[0].min(self.rect.width), OPEN_SHEET_UNDERLINE[1].min(self.rect.height)];
             let underline = Rect::new(self.rect.x + (self.rect.width - w) * 0.5, self.rect.max_y() - OPEN_SHEET_UNDERLINE_INSET - h, w, h);

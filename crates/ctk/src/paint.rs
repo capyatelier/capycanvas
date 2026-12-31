@@ -388,6 +388,11 @@ impl<'a, T, O> PaintCtx<'a, T, O> {
         }
     }
 
+    pub fn corner_dot(&mut self, tile: Rect, color: Color) {
+        let [side, inset] = [8.0, 7.0].map(|part| (tile.height / part).round());
+        self.declare(Rect::new(tile.max_x() - inset - side, tile.y + inset, side, side)).circle().fill(color).finish();
+    }
+
     pub fn active_scroll(&self) -> Option<ActiveScroll> { self.scroll }
     pub fn scroll_y(&self) -> f32 { self.scroll.map_or(0.0, |s| s.axis.vector(s.offset)[1]) }
     pub fn declares_a11y(&self) -> bool { self.out.declares_a11y() }

@@ -323,16 +323,17 @@ shows the finger icon and opens its page of eight choices (choosing one
 returns to the root); Gallery, Preferences and Search close the menu and open
 their screen or sheet; Zen closes the menu and hides the controls.
 
-The scrolling list starts with the workspace switcher row (pills in the
-switcher well with ⋮ opening **Window → Workspaces** in place; switching keeps
-the menu open), followed by the current drawing's unsaved dot, name and open
-count (opening **Drawings** in place) and **Save**, which is **File → Save** for
-that drawing. When Sketch's fixed-settings mode omits Select or Filters from the
-grid, those pickers appear above the separator that precedes File through
-Window. Choosing a panel in Window opens that panel as a sheet.
+The scrolling list starts with the workspace switcher row (pills in the switcher
+well with ⋮ opening **Window → Workspaces** in place; switching keeps the menu
+open), followed by the current drawing's name and open count (opening
+**Drawings** in place) and **Save**, which is **File → Save** for that drawing.
+When Sketch's fixed-settings mode omits Select or Filters from the grid, those
+pickers appear above the separator that precedes File through Window. Choosing a
+panel in Window opens that panel as a sheet.
 
-While the current drawing is unsaved, the ☰ tile carries the same dot in its
-upper right corner ([unsaved mark](../ui/document-tabs.md#unsaved-mark)).
+While the current drawing is unsaved, the ☰ tile and the **Save** icon carry a
+dot in their upper right corner ([unsaved
+mark](../ui/document-tabs.md#unsaved-mark)).
 
 **Drawings** lists documents in tab order with the current check in the gutter,
 unsaved dots, middle-ellipsized titles and a close button per row (keeping the

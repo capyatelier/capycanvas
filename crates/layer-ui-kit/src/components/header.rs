@@ -253,7 +253,7 @@ fn paint_header_menu_bar<T, O>(
         if let Some((size, unsaved)) = compact {
             let size = size.min(r.height - 2.0 * m.header_chrome_pad).max(m.icon.sm);
             ctx.declare(r).icon(m.icons.menu, fg, Some(size)).finish();
-            if unsaved { super::controls::paint_unsaved_dot(ctx, theme, r); }
+            if unsaved { ctx.corner_dot(r, theme.palette.text); }
         } else {
             let width = (r.width - m.spacing.lg * 2.0).max(8.0);
             let height = m.typography.label.line_height;

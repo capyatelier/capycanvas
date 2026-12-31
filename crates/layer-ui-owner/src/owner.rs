@@ -12133,7 +12133,9 @@ mod tests {
             expect(&mut owner, None, None, "a second, clean drawing beside the unsaved one");
             expect(&mut owner, Some(CommandId::AddLayer), Some(place), "an edit in the second drawing");
             let rows = owner.runtime().snapshot.main_menu().unwrap().sections.swap_remove(0);
-            assert_eq!(rows.iter().map(|row| (row.label.as_str(), row.hint.starts_with('2'))).collect::<Vec<_>>(), [("• Untitled 2", true), ("Save", false)]);
+            let marked = place == UnsavedMark::MainMenu;
+            assert_eq!(rows.iter().map(|row| (row.label.as_str(), row.hint.starts_with('2'), row.icon_mark.is_some())).collect::<Vec<_>>(),
+                [(if marked { "Untitled 2" } else { "• Untitled 2" }, true, false), ("Save", false, marked)]);
             let saved = std::fs::read(files.join("first.capy")).unwrap();
             choose("second.capy");
             owner.dispatch(rows[1].action.clone().unwrap());

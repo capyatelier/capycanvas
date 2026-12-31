@@ -2281,6 +2281,7 @@ pub struct PhoneMenuSwitcher {
 pub struct PhoneMenuRow {
     pub label: String,
     pub icon: Option<std::sync::Arc<str>>,
+    pub icon_mark: Option<std::sync::Arc<str>>,
     pub filled_icon_choice: bool,
     pub selected: Option<bool>,
     pub action: Option<crate::UiAction>,
@@ -2327,6 +2328,9 @@ pub struct PhoneMenuView {
 impl PhoneMenu {
     pub fn view(&self, drawings: &crate::DrawingSelector, platform: crate::Platform, localization: &crate::Localizer) -> PhoneMenuView {
         let mut menu = self.list.clone();
+        if let Some(save) = menu.sections[0].first_mut() {
+            save.icon_mark = drawings.unsaved.clone();
+        }
         menu.sections[0].insert(0, drawings.page.clone());
         let mut pages = PhoneMenuNavigation::pages(&menu);
         pages.push(PhoneMenuPage {
@@ -2384,6 +2388,7 @@ impl PhoneMenu {
                                     is_heading,
                                     label: item.label,
                                     icon: item.icon,
+                                    icon_mark: item.icon_mark,
                                     filled_icon_choice: item.filled_icon_choice,
                                     selected: item.selected,
                                     action,

@@ -369,6 +369,16 @@ pub(super) fn unsaved_dot(command: &DrawCmd) -> Option<ctk_scene::Rect> {
     }
 }
 
+pub(super) fn marked_icons(commands: &[DrawCmd]) -> Vec<&str> {
+    commands.iter().filter_map(|command| match command {
+        DrawCmd::QuadSdf { rect, radii, .. } if [rect.width, rect.height] == [4., 4.] && radii.0 == [2.; 4] => Some(rect),
+        _ => None,
+    }).filter_map(|dot| commands.iter().find_map(|command| match command {
+        DrawCmd::Icon { rect, icon, .. } if (dot.x..dot.max_x()).contains(&rect.max_x()) && (dot.y..=dot.max_y()).contains(&rect.y) => Some(icon.as_str()),
+        _ => None,
+    })).collect()
+}
+
 pub(super) fn snapshot_of(session: &mut UiSession<DummyRenderer>) -> UiSnapshot {
     published_snapshot(session, None, 0)
 }

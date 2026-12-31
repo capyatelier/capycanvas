@@ -213,7 +213,11 @@ pub(super) fn paint_menu_item<C: Copy, A, T, O, Th: MenuCatalog<Class = C>>(
     }
     if let Some(icon) = item.icon {
         let dx = if item.indicator_gutter { style.icon_size + style.gutter_gap } else { 0. };
-        ctx.declare(first_r.translate(dx, 0.)).icon_id(icon, icon_tint, None).finish();
+        let icon_r = first_r.translate(dx, 0.);
+        ctx.declare(icon_r).icon_id(icon, icon_tint, None).finish();
+        if item.icon_mark.is_some() {
+            ctx.corner_dot(Rect::new(icon_r.x + (icon_r.width - item_rect.height) * 0.5, item_rect.y, item_rect.height, item_rect.height), icon_tint);
+        }
     }
     let indent = style.check_row.map_or(0.0, |row| row.label_indent);
     let label_x = item_rect.x + style.label_offset(slots) + if slots == 0 { indent } else { 0.0 };

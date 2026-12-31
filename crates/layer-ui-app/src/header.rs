@@ -1600,17 +1600,25 @@ mod tests {
 
     #[test]
     fn the_main_menu_starts_with_the_selected_drawing_and_its_save() {
-        for viewport in [[1180_u32, 820], [820, 1180], [960, 600]] {
+        let unnamed = [[1180_u32, 820], [820, 1180], [960, 600]].into_iter().flat_map(|viewport| [(viewport, false, false), (viewport, false, true)]);
+        for (viewport, named, modified) in unnamed.chain([([1180, 820], true, true)]) {
             let mut session = crate::tests::test_session_with_preset(Platform::Android, viewport, layer_ui::WorkspacePreset::Painter);
-            let snap = two_drawings(&mut session, true);
+            if named { session.dispatch(HeaderAction::Add { zone: HeaderZone::Left, before: None, item: HeaderItem::DocumentTitle }.action()).unwrap(); }
+            let measured = crate::measure_header_action(&snapshot_of(&mut session), viewport[0] as f32);
+            session.dispatch(measured).unwrap();
+            let snap = two_drawings(&mut session, modified);
+            let case = format!("{viewport:?}, name in the header {named}, unsaved {modified}");
+            let marked = modified && !named;
             let file = snap.application_menu(ApplicationMenu::File).unwrap().sections.concat();
             let save = file.into_iter().find(|item| item.action == Some(UiAction::Invoke { command: CommandId::SaveDocument })).unwrap();
             let menu = snap.main_menu().unwrap();
             let [name, row] = &menu.sections[0][..] else { panic!("two rows: {:?}", menu.sections[0]) };
-            assert_eq!((name.label.as_str(), name.hint.as_str()), (format!("• {}", "Forest ".repeat(30)).as_str(), "2"));
+            let title = format!("{}{}", if modified && named { "• " } else { "" }, "Forest ".repeat(30));
+            assert_eq!((name.label.as_str(), name.hint.as_str()), (title.as_str(), "2"), "{case}");
+            assert_eq!(row.icon_mark.as_deref(), marked.then_some("Unsaved drawing"), "{case}");
             assert_eq!(name.sections, snap.drawing_selector_menu.as_ref().unwrap().sections);
             assert_eq!(row.icon.as_deref(), Some("layer-save-document-symbolic"));
-            assert_eq!(layer_ui::ContextMenuItem { icon: None, ..row.clone() }, save, "Save is the row of the File menu, lit or dimmed as it is there");
+            assert_eq!(layer_ui::ContextMenuItem { icon: None, icon_mark: None, ..row.clone() }, save, "Save is the row of the File menu, lit or dimmed as it is there");
             assert_eq!(menu.sections[1..], snap.application_menu(ApplicationMenu::Primary).unwrap().sections);
 
             let mut host = WorkspaceHost::new();
@@ -1623,7 +1631,9 @@ mod tests {
             let popup = host.active_menu_popup().unwrap();
             let rows: Vec<_> = popup.items.iter().take(3).map(|item| (item.label.as_str(), item.rect)).collect();
             assert_eq!([rows[1].0, rows[2].0], ["Save", "File"], "{viewport:?}");
-            assert!(rows[0].0.starts_with("• Forest"), "{viewport:?}: {rows:?}");
+            assert_eq!(rows[0].0, title, "{case}");
+            let painted = host.menu_scene(Some(true), 1.0).unwrap();
+            assert_eq!(crate::tests::marked_icons(&painted.display_list.commands), if marked { vec!["layer-save-document-symbolic"] } else { vec![] }, "{case}");
             let body = host.target_rect(TargetQuery::PopupMenu).unwrap();
             assert!(body.width <= viewport[0] && body.y + rows[1].1.max_y() <= viewport[1], "{viewport:?}: {body:?} {rows:?}");
             let actions: Vec<_> = host.popup_pointer_click(host.menu_row_center(rows[1].1)).into_ui_actions().collect();

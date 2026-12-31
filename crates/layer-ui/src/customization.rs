@@ -728,6 +728,7 @@ pub enum CustomizationAction {
 pub struct ContextMenuItem {
     pub page: Option<crate::MenuPageId>,
     pub icon: Option<std::sync::Arc<str>>,
+    pub icon_mark: Option<std::sync::Arc<str>>,
     pub filled_icon_choice: bool,
     pub picture: Option<crate::BrushModePicture>,
     pub label: String,
@@ -744,9 +745,10 @@ pub struct ContextMenuItem {
 impl Serialize for ContextMenuItem {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         use serde::ser::SerializeStruct;
-        let mut fields = serializer.serialize_struct("ContextMenuItem", 9 + usize::from(self.exclusive) + usize::from(self.icon.is_some()) + usize::from(self.filled_icon_choice) + usize::from(self.page.is_some()) + usize::from(self.tooltip.is_some()) + usize::from(self.picture.is_some()) + usize::from(self.detail.is_some()))?;
+        let mut fields = serializer.serialize_struct("ContextMenuItem", 9 + usize::from(self.exclusive) + usize::from(self.icon.is_some()) + usize::from(self.icon_mark.is_some()) + usize::from(self.filled_icon_choice) + usize::from(self.page.is_some()) + usize::from(self.tooltip.is_some()) + usize::from(self.picture.is_some()) + usize::from(self.detail.is_some()))?;
         if let Some(page) = &self.page { fields.serialize_field("page", page)?; }
         if let Some(icon) = &self.icon { fields.serialize_field("icon", icon)?; }
+        if let Some(mark) = &self.icon_mark { fields.serialize_field("icon_mark", mark)?; }
         if self.filled_icon_choice { fields.serialize_field("filled_icon_choice", &true)?; }
         if let Some(picture) = &self.picture { fields.serialize_field("picture", picture)?; }
         fields.serialize_field("label", &self.label)?;
@@ -826,6 +828,7 @@ impl ContextMenuItem {
             label: label.into(),
             detail: None,
             icon: None,
+            icon_mark: None,
             filled_icon_choice: false,
             tooltip: None,
             selected: None,

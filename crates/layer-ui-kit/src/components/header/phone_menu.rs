@@ -187,7 +187,7 @@ impl PhoneMenuPageCache {
         for (s, section) in current.sections.iter().enumerate() {
             h = hash_key((h, s, section.len()));
             for (i, r) in section.iter().enumerate() {
-                h = hash_key((h, i, r.label.as_str(), r.icon.as_deref(), r.selected, r.enabled, r.hint.as_str(), r.count.as_str(), r.is_heading, r.target.is_some(), r.filled_icon_choice));
+                h = hash_key((h, i, r.label.as_str(), r.icon.as_deref(), r.selected, r.enabled, r.hint.as_str(), r.count.as_str(), r.is_heading, r.target.is_some(), r.filled_icon_choice, r.icon_mark.as_deref()));
             }
         }
         h
@@ -319,6 +319,7 @@ fn page_rows(view: &PhoneMenuView, page: &PhoneMenuPageView) -> (Vec<Vec<PopupIt
             let detail = if row.count.is_empty() { row.hint.clone() } else { row.count.clone() };
             rows.push(PopupItemSpec {
                 icon: row.icon.as_deref().filter(|icon| !icon.is_empty()).map(IconId::intern),
+                icon_mark: row.icon_mark.as_deref().map(str::to_owned),
                 filled_icon_choice: row.filled_icon_choice,
                 shortcut: (!detail.is_empty()).then_some(detail),
                 enabled: row.enabled,
@@ -617,7 +618,7 @@ pub fn mount_phone_menu_content<O: Copy + Eq + std::hash::Hash, K: Clone + Eq + 
                                             continue;
                                         }
                                         let (rect, close) = split_row_close(part, row.rect, current, content.close_width);
-                                        let label = row.label.clone();
+                                        let (label, mark) = (row.label.clone(), row.icon_mark.clone());
                                         states[row.index] = controls.button(part, row.enabled).bind_with_focus_owner(
                                             out,
                                             owner,
@@ -633,6 +634,7 @@ pub fn mount_phone_menu_content<O: Copy + Eq + std::hash::Hash, K: Clone + Eq + 
                                                     },
                                                 );
                                                 node.set_label(label);
+                                                if let Some(mark) = mark { node.set_description(mark); }
                                                 node.set_bounds(ak_rect(rect));
                                                 node
                                             },
@@ -807,6 +809,7 @@ mod tests {
                 sections: vec![vec![PhoneMenuRow {
                     label: row_label.to_owned(),
                     icon: row_icon.map(Arc::from),
+                    icon_mark: None,
                     filled_icon_choice: false,
                     selected: None,
                     action: None,
