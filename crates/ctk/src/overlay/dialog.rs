@@ -1006,6 +1006,7 @@ pub enum SearchKeyAction {
 pub struct SearchDialogState {
     field: TextField,
     param_key: Option<String>,
+    clear_on_escape: bool,
     results: ScrollView,
     reveal: Cell<bool>,
     stop_motion: Cell<bool>,
@@ -1015,7 +1016,12 @@ pub struct SearchDialogState {
 
 impl SearchDialogState {
     pub fn new(results: ScrollAreaKey) -> Self {
-        Self { field: TextField::new(TextFieldKind::Search), param_key: None, results: ScrollView::new(results), reveal: Cell::new(false), stop_motion: Cell::new(false), body_height: Cell::new(0.0), revealed: Cell::new(None) }
+        Self { field: TextField::new(TextFieldKind::Search), param_key: None, clear_on_escape: false, results: ScrollView::new(results), reveal: Cell::new(false), stop_motion: Cell::new(false), body_height: Cell::new(0.0), revealed: Cell::new(None) }
+    }
+
+    pub fn with_clear_on_escape(mut self) -> Self {
+        self.clear_on_escape = true;
+        self
     }
 
     pub fn sync(&mut self, open: bool, param: Option<&str>, initial: &str, font_size: f32) -> Option<bool> {
@@ -1071,7 +1077,15 @@ impl SearchDialogState {
         if !self.field.is_composing() && matches!(key.keysym, KEYSYM_UP | KEYSYM_DOWN) {
             return allow_move.then(|| Update::intent(SearchKeyAction::Move(if key.keysym == KEYSYM_UP { -1 } else { 1 })));
         }
-        Some(Self::action(self.field.key(key)))
+        let update = self.field.key(key);
+        if self.clear_on_escape
+            && self.param_key.is_none()
+            && matches!(update.intents_iter().next(), Some(TextFieldEvent::Cancelled))
+            && !self.field.text().is_empty()
+        {
+            return Some(Self::action(self.field.set_text("")));
+        }
+        Some(Self::action(update))
     }
 
     pub fn handle_ime(&mut self, ime: &ImeEvent) -> Option<Update<SearchKeyAction>> {
@@ -2447,6 +2461,29 @@ mod tests {
         assert_eq!(intent(state.handle_ime(&ImeEvent::default())), Some(SearchKeyAction::QueryEdited));
         assert_eq!(state.query_text(), "");
         assert!(!state.field().is_composing());
+    }
+
+    #[test]
+    fn search_dialog_escape_clears_query_only_when_configured_and_outside_parameters() {
+        let escape = KeyPress { keysym: crate::text_edit::KEYSYM_ESCAPE, utf8: String::new(), modifiers: Default::default() };
+        let intent = |update: Option<Update<SearchKeyAction>>| update.and_then(|u| u.into_intents().next());
+
+        let mut clearing = SearchDialogState::new(ScrollAreaKey(3)).with_clear_on_escape();
+        assert_eq!(clearing.sync(true, None, "new set", 13.0), Some(true));
+        assert_eq!(clearing.field_mut().ime_state().unwrap().cursor_byte, 7);
+        assert_eq!(intent(clearing.handle_key(&escape, true)), Some(SearchKeyAction::QueryEdited));
+        assert_eq!(clearing.query_text(), "");
+        assert_eq!(clearing.field_mut().ime_state().unwrap().cursor_byte, 0);
+        assert_eq!(intent(clearing.handle_key(&escape, true)), Some(SearchKeyAction::Back));
+
+        assert_eq!(clearing.sync(true, Some("brush-size"), "24", 13.0), Some(true));
+        assert_eq!(intent(clearing.handle_key(&escape, false)), Some(SearchKeyAction::Back));
+        assert_eq!(clearing.query_text(), "24");
+
+        let mut closing = SearchDialogState::new(ScrollAreaKey(3));
+        assert_eq!(closing.sync(true, None, "new set", 13.0), Some(true));
+        assert_eq!(intent(closing.handle_key(&escape, true)), Some(SearchKeyAction::Back));
+        assert_eq!(closing.query_text(), "new set");
     }
 
     #[test]

@@ -184,7 +184,6 @@ pub enum CommandSearchAction {
         value: Option<String>,
     },
     Back,
-    Dismiss { search_focused: bool, text: String },
     Close,
 }
 
@@ -1735,14 +1734,6 @@ impl<R: CanvasRenderer> UiSession<R> {
         if self.command_search.epoch != self.state.document_file.epoch {
             return Err(l.text(MessageId::COMMANDS_THIS_COMMAND_SEARCH_BELONGS_TO_A_PREVIOUS_DRAWING).to_string());
         }
-        if let A::Dismiss { search_focused, text } = action {
-            let parameter = self.state.command_search.as_ref().unwrap().parameter.is_some();
-            return self.command_search_action(match crate::dialog_escape(parameter, search_focused && !parameter, !text.is_empty()) {
-                crate::DialogEscape::Back => A::Back,
-                crate::DialogEscape::ClearSearch => A::Query { text: String::new() },
-                crate::DialogEscape::Cancel => A::Close,
-            });
-        }
         let search_only = matches!(&action, A::Search { .. });
         match action {
             A::Commit { text } | A::Search { text } => {
@@ -1835,7 +1826,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                     }
                 }
             }
-            A::Close | A::Focus { .. } | A::Dismiss { .. } => unreachable!(),
+            A::Close | A::Focus { .. } => unreachable!(),
         }
         if let Some(view) = &mut self.state.command_search {
             view.refresh_detail();

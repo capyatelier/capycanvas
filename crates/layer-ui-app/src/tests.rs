@@ -7890,9 +7890,37 @@ fn command_search_ime_owns_composition_and_first_escape_with_accessibility_inact
     assert_eq!(start.cursor_byte, 0);
     let at_start = h.host.build_scene(h.viewport, 1.0, Some(true), t + 1).scene;
     assert!((cursor_x(&at_start) - start.cursor_rect.x).abs() < 1.0);
+    let end_move = h.key(ctk::text_edit::KEYSYM_END, "", KeyModifiers::default());
+    assert!(end_move.consumed && h.host.ime_state().cursor_byte == "Zoom".len() as u32);
     let escape = h.key(ctk::text_edit::KEYSYM_ESCAPE, "", KeyModifiers::default());
     h.sync(escape.into_ui_actions());
     assert_eq!(h.snap.command_search.as_ref().as_ref().map(|search| search.query.as_str()), Some(""), "CS-2: like GTK, the first Escape clears the query");
+    let cleared = h.host.ime_state();
+    assert_eq!(cleared.cursor_byte, 0, "the first Escape moves the caret to the start");
+    let t = h.tick();
+    let cleared_scene = h.host.build_scene(h.viewport, 1.0, Some(true), t).scene;
+    assert!((cursor_x(&cleared_scene) - start.cursor_rect.x).abs() < 1.0);
+    let field_text = |scene: &ctk_scene::SceneTransaction| scene.display_list.commands.iter().find_map(|cmd| {
+        let DrawCmd::TextRun(run) = cmd else { return None };
+        let rect = world_rect_of_cmd(scene, run.rect, run.transform);
+        input.contains([rect.x, rect.y + rect.height * 0.5]).then(|| run.text.to_string())
+    });
+    let placeholder = h.session.localization().text(layer_ui::MessageId::NATIVE_SEARCH_SEARCH_COMMANDS).to_string();
+    assert_eq!(field_text(&cleared_scene).as_deref(), Some(placeholder.as_str()), "the first Escape empties the painted field");
+    for ch in "fit".chars() {
+        let typed = h.key(u32::from(ch), &ch.to_string(), KeyModifiers::default());
+        h.sync(typed.into_ui_actions());
+    }
+    let refiltered = h.snap.command_search.as_ref().as_ref().unwrap();
+    assert_eq!(refiltered.query, "fit");
+    assert!(refiltered.results.iter().any(|r| r.id == "command.fit_canvas"), "typing after Escape filters from an empty field: {:?}", refiltered.results);
+    let t = h.tick();
+    let refiltered_scene = h.host.build_scene(h.viewport, 1.0, Some(true), t).scene;
+    assert_eq!(field_text(&refiltered_scene).as_deref(), Some("fit"));
+    let escape = h.key(ctk::text_edit::KEYSYM_ESCAPE, "", KeyModifiers::default());
+    h.sync(escape.into_ui_actions());
+    assert_eq!(h.snap.command_search.as_ref().as_ref().map(|search| search.query.as_str()), Some(""));
+    assert_eq!(h.host.ime_state().cursor_byte, 0);
     let escape = h.key(ctk::text_edit::KEYSYM_ESCAPE, "", KeyModifiers::default());
     h.sync(escape.into_ui_actions());
     assert!(h.snap.command_search.is_none() && !h.host.ime_state().enabled);

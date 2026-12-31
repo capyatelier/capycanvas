@@ -711,7 +711,7 @@ impl HostState {
             last_zen_mode: false, zen_opacity: 1.0, zen_fade: ctk::StyleTweens::new(),
             launch: Default::default(),
             workspace_close_recovery_open: false, copied: None, session_recovery: None,
-            command_search: SearchDialogState::new(crate::panel_ctx::scroll_keys::OverlayScroll::CommandResults.key()),
+            command_search: SearchDialogState::new(crate::panel_ctx::scroll_keys::OverlayScroll::CommandResults.key()).with_clear_on_escape(),
             dialogs: Default::default(),
             brush_settings: Default::default(),
             calibration: Default::default(),

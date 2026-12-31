@@ -1136,8 +1136,7 @@ pub(crate) fn search_update(state: &HostState, update: Option<Update<SearchKeyAc
     let query = || state.command_search.query_text();
     let mut out = update.flat_map(|action| {
         let action = match action {
-            SearchKeyAction::Back => CommandSearchAction::Dismiss { search_focused: true,
-                text: state.snapshot.as_deref().and_then(|s| s.command_search.as_ref().as_ref()).map_or_else(String::new, |view| view.query.clone()) },
+            SearchKeyAction::Back => CommandSearchAction::Back,
             SearchKeyAction::Commit if phone => CommandSearchAction::Search { text: query() },
             SearchKeyAction::Commit => CommandSearchAction::Commit { text: query() },
             SearchKeyAction::Move(delta) => CommandSearchAction::Move { delta },
