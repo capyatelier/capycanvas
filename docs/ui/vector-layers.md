@@ -3,7 +3,7 @@
 [Workspace and UI](README.md) · [Vector editing roadmap](../development/vector-roadmap.md)
 
 A vector layer stores paths instead of pixels
-([model](../reference/authored-model.md), [rendering](../internals/rendering.md#vector-layers)).
+([model](../reference/authored-model.md), [engine](../internals/vectors.md)).
 **New vector layer** is the second button in the Layers panel footer, the item
 after New layer in **Layer › New**, the last row of the Pen drawer on a paint
 layer, and a command with Ctrl+Alt+Shift+N that
@@ -53,18 +53,9 @@ Tools that need pixels, such as Gradient, offer **New Paint Layer Below** and
 Rasterize Layer; the new layer sits directly under the vector layer and, when
 the vector layer is clipped, clips to the same base.
 
-The line is fitted while it is drawn, a bounded amount each frame, so pen-up
-fits only its last segments. Each segment reaches as far as one cubic stays
-within the tolerance, with a minimax refinement when least squares narrowly
-misses it. The tolerance holds between samples too: each chord's farthest
-point from the curve is solved exactly, and chords beside a sharp turn are
-also checked for overshoot. Each smooth anchor is placed by trying the last few points before
-that reach and a few tangents between the arriving and leaving directions, and
-keeping the one that lets the next segment reach farthest. A decision that
-would depend on input not yet drawn waits, and late pressure updates undo only
-the decisions that saw the changed samples, so the result matches fitting the
-whole line at pen-up. Width points are the fewest that keep every sample within
-the tolerance, found as a shortest path.
+The line is fitted while it is drawn, a bounded amount each frame, so pen-up fits
+only its last segments. [Fitting a pen line](../internals/vectors.md#fitting-a-pen-line)
+explains the fit, its width points and how late pressure changes it.
 
 ## Figures
 

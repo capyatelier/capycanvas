@@ -523,17 +523,9 @@ recall chunks the frame still references and remap them before the frame submits
 
 ### Vector layers
 
-Vector layers render on the GPU with the tiled coverage kernel in
-[`vector/`](../../crates/layer-render-wgpu/src/vector/). For each path and
-display level the CPU derives the 16-pixel tiles it covers and their fill
-segments or stroke capsules; the per-layer cache in
-[`scene/vectors.rs`](../../crates/layer-render-wgpu/src/scene/vectors.rs) keeps
-this geometry in a shared GPU pool, a 256-pixel grid of paths and the layer's
-last rendered root. Each frame compares the root's chunks with that root and
-records which paths were added, removed, changed or reordered. A stale page
-then either draws appended front paths over its previous pixels or copies them
-and redraws only the tiles the changed paths cover, gathering just the paths
-that reach those tiles; a page where most tiles change renders whole.
+[Vector engine](vectors.md) explains how paths become tiles, how the coverage kernel
+draws them and how an edit repaints only the tiles it changed. This section covers
+when that work runs: display windows, bakes, submissions and motion.
 
 Display windows derive new geometry for at most 6 ms per frame. A window that
 runs out draws the paths it has once and waits; later frames derive its
