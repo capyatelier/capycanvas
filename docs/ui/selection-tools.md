@@ -181,8 +181,9 @@ Keep machine-specific logs and screenshots in ignored `artifacts/`, not Git.
 With Snap on, a Paint selection stroke selects the thing it was painted over, or
 takes it off. A small neural network on the device decides which pixels belong to
 it. It only selects: it never makes or changes pixels, and nothing leaves the
-device. [`tools/selection-model`](../../tools/selection-model/README.md) holds the
-network's weights, the scripts that train it and its scores.
+device. [Object selection](../internals/object-selection.md) explains the network and
+the edge solver, and [`tools/selection-model`](../../tools/selection-model/README.md)
+holds the weights, the scripts that train it and its scores.
 
 - `region_tools.rs` asks for `assets/models/selection.bin` when Snap is in hand
   (`HostRequestKind::LoadSelectionModel`); hosts read it as a

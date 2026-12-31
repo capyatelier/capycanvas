@@ -5,7 +5,8 @@ device. It looks at the picture around the pen and at what you painted, and answ
 question: which pixels belong to the thing you painted over. The lasso tools use the same
 network to find outlines: a small extra part marks where things in the picture end,
 and the line you draw follows those marks. It never makes or changes pixels, and
-nothing leaves the device.
+nothing leaves the device. [Object selection](../../docs/internals/object-selection.md)
+explains the network layer by layer, with its equations.
 
 This folder holds everything needed to train it again: the scripts, the list of
 every training picture, and the weights it starts from.
@@ -235,19 +236,10 @@ learns finer edges than it sees. `recipe.json` has the shares.
 
 ### Finding what the stroke is on
 
-A dab doesn't tell how large the thing under it is. So the app first looks at the whole
-drawing, then at a square half as wide around the stroke, and so on down to about 160
-pixels. The drawing is shrunk or enlarged to 640 pixels, each square to 384. It takes
-the answer that the network rates best. A rating counts less when the outline would move
-much with a slightly stricter or looser limit, like SAM 2's stability score: such answers
-are often patchy. An answer that runs out of its square, or that changes nothing, counts only
-when there is no other. A square whose better answer runs
-out on one side is moved that way and looked at again, at most twice. Then it looks at
-the found area once more from up close, at up to 768 pixels, for the edges and gaps.
-That look doesn't count if it cuts the area off. Squares at least four times as wide as
-the network's input are read from a half-size copy of the drawing, which is made once.
-On 113 large pictures this changed nothing certain.
-`selecting.py` does the same with finished strokes.
+`selecting.py` chooses the views and the answer as the app does; the design page
+explains [how](../../docs/internals/object-selection.md#choosing-where-to-look). Large
+squares are read from a half-size copy of the drawing. On 113 large pictures this
+changed nothing certain.
 
 ### How the lasso part is trained
 
@@ -269,10 +261,8 @@ lines on sharp edges and slightly worse ones where the edge is soft or drawn loo
 The shipped part is an average: a quarter from a training that doesn't redraw them,
 three quarters from one that does.
 
-When the view rests, the app reads the part of the drawing that is on screen, in the
-layers the lasso looks at, and keeps the map. The lasso then looks for the cheapest
-path near the pen: along color steps, where the map agrees, and not far from the
-hand. Without a map it uses the colors alone.
+The lasso adds this map to
+[the cost of its path](../../docs/internals/object-selection.md#the-outline-map-for-the-lassos).
 
 ## Where the pictures come from
 

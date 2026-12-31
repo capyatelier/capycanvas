@@ -223,9 +223,10 @@ than a pixel, and a second pass at 1 px searches 1.5 of those columns either
 side of the first answer.
 
 Paint selection also has Snap, but traces no line: a small
-[neural network](../../tools/selection-model/README.md) decides which pixels
-belong to the object under the stroke. The same network marks outlines for the
-lassos, which reweight the edge strengths above.
+[neural network](object-selection.md) decides which pixels
+belong to the object under the stroke. The same network also marks outlines,
+and those marks [change the edge strengths](object-selection.md#the-outline-map-for-the-lassos)
+above.
 
 ## Storing coverage
 

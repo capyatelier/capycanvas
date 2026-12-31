@@ -66,7 +66,7 @@ One page owns the design of each engine.
 | [Healing and cloning](internals/healing.md) | The membrane, its fixed-pass solver, source search and stroke-start copies. |
 | [Liquify](internals/liquify.md) | One composed map over the starting image, each mode as an equation, and dabs that never fold it. |
 | [Fills and selections](internals/selections.md) | Region labeling, gap closing, Refine Edge, edge snapping and stored coverage. |
-| [Object selection](../tools/selection-model/README.md) | The neural network behind Paint selection, its training and its checks. |
+| [Object selection](internals/object-selection.md) | The network behind Paint selection layer by layer, choosing a view, the exact edge and the losses. Its [training guide](../tools/selection-model/README.md) has the scripts and scores. |
 
 ### Interface
 
