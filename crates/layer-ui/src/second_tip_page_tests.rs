@@ -333,6 +333,8 @@ fn the_other_engines_fold_their_authors_settings_away() {
         (DefaultBrushPreset::WatercolorWash, S::Watercolor, "watercolor_ridge", "Darker lines", 2.0),
         (DefaultBrushPreset::WatercolorWash, S::Tip, "streak_count", "Number of streaks", 60.0),
         (DefaultBrushPreset::Pencil, S::Material, "point_softness", "Point softness", 0.4),
+        (DefaultBrushPreset::Pencil, S::Material, "point_corner", "Point corners", 0.5),
+        (DefaultBrushPreset::Pencil, S::Material, "point_shift", "Shift shading", -0.5),
         (DefaultBrushPreset::SoftBlender, S::Blender, "blend_lift", "Lift paint", 0.5),
         (DefaultBrushPreset::BristleBlender, S::Blender, "streak_fineness", "Fine streaks", 0.15),
         (DefaultBrushPreset::BlendingKnife, S::Texture, "blend_pressure", "Paper contact", 0.5),
@@ -572,4 +574,43 @@ fn a_second_tip_tapers_by_its_own_choice_once_pressure_changes_its_size() {
     assert_eq!((first, second.mode, second.fixed_widths[0], second.pointiness), (stock[0], TaperMode::Fixed, 3.0, 0.75));
     for id in [ids[2], ids[3], ids[1], ids[0]] { act(&mut s, A::ResetSetting { id: id.into() }); }
     assert_eq!((tapers(&s), &s.tools.overrides), (stock, &before));
+}
+
+#[test]
+fn the_point_of_a_pencil_shows_one_tilt_at_a_time_and_resets_all_three() {
+    use crate::BrushSettingsSection as S;
+    let mut s = open_brush_settings(DefaultBrushPreset::Pencil);
+    let own = s.engine.configured_brush().clone();
+    open_page(&mut s, S::Material);
+    let row = |s: &UiSession<Recorder>| s.state.brush_settings.as_ref().unwrap().row("point_shape").cloned().unwrap();
+    let shown = |row: &crate::BrushSettingRow| row.pen_rows().map(|part| part.setting.id).collect::<Vec<_>>();
+    let tilt = |s: &mut UiSession<Recorder>, tilt| s.dispatch(UiAction::BrushSettings { action: crate::BrushSettingsAction::PointTilt { tilt } });
+    let start = row(&s);
+    assert_eq!(shown(&start), ["point_upright_length", "point_upright_width", "point_upright_lighten_mark", "point_upright_lighten_edge", "point_upright_edge_fade"]);
+    assert_eq!((start.only_opens, start.basic, start.changed, start.in_tool_panel), (true, false, false, None));
+    tilt(&mut s, 2).unwrap();
+    assert_eq!(shown(&row(&s))[..2], ["point_side_length", "point_side_width"]);
+    s.dispatch(UiAction::SetToolSetting { id: "point_side_width".into(), value: 0.25 }).unwrap();
+    assert_eq!(row(&s).pen_rows().map(|part| (part.setting.id, part.setting.value)).nth(1), Some(("point_side_width", 0.25)));
+    tilt(&mut s, 0).unwrap();
+    let back = row(&s);
+    assert_eq!((shown(&back), back.changed), (shown(&start), true));
+    assert!(back.pen_rows().all(|part| !part.changed));
+    s.dispatch(UiAction::BrushSettings { action: crate::BrushSettingsAction::ResetSetting { id: "point_shape".into() } }).unwrap();
+    assert_eq!(s.engine.configured_brush(), &own);
+    assert!(!row(&s).changed);
+    assert!(tilt(&mut s, 3).is_err());
+    assert!(!s.state.tool_settings.iter().any(|setting| setting.id == "point_shape"));
+}
+
+#[test]
+fn a_point_with_corners_of_its_own_shifts_its_shading_once_they_are_gone() {
+    let mut s = open_brush_settings(DefaultBrushPreset::PastelBlock);
+    let point = |s: &UiSession<Recorder>| ["point_corner", "point_shift"].map(|id| tool_settings::value(s.engine.configured_brush(), id).unwrap());
+    let [corners, _] = point(&s);
+    assert!(corners > 0.0);
+    for (id, value, shown) in [("point_corner", 0.0, [0.0, 0.0]), ("point_shift", 0.3, [0.0, 0.3]), ("point_corner", 0.5, [0.5, 0.0]), ("point_corner", 0.0, [0.0, 0.3])] {
+        s.dispatch(UiAction::SetToolSetting { id: id.into(), value }).unwrap();
+        assert_eq!(point(&s), shown, "{id} {value}");
+    }
 }

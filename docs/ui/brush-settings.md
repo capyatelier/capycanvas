@@ -318,7 +318,10 @@ discrete edits through `SetToolSetting` and `ResetToolSetting`.
   More settings, one group per input (`BrushSettingRow::pen`, from `PenWords`): its
   own curve, a delay, where tilt starts, a switch. The setting's reset covers
   them. A tilt start without a value of its own shows the one on the Dynamics
-  page, and its × returns to that one (`BrushSettingsView::use_shared`).
+  page, and its × returns to that one (`BrushSettingsView::use_shared`). A
+  pencil's Point shape… opens the same pop-up from a button
+  (`BrushSettingRow::only_opens`): a Tilt menu picks which of the three tilts its
+  five sliders set, and is not saved.
 - **Every word has a control.** `every_word_of_a_brush_file_can_be_set_in_the_editor`
   rebuilds a brush from a plain one for each engine and word of the recipe table,
   on the first and the second tip, using only the editor's settings. A word without a control fails unless the

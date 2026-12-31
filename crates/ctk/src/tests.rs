@@ -3728,6 +3728,7 @@ fn popover_surface_suppresses_background_tooltips_and_keeps_popover_tooltips() {
     use crate::{Component, Components, DefaultClass, DefaultTheme, PaintCtx, SurfaceTone, TooltipCatalog};
     struct PopupComp {
         bg_rect: Rect,
+        opener_rect: Rect,
         pop_rect: Rect,
         preset: Option<ctk_scene::SurfacePreset>,
     }
@@ -3740,9 +3741,11 @@ fn popover_surface_suppresses_background_tooltips_and_keeps_popover_tooltips() {
         fn key(&self) -> ToyKey { ToyKey::Button }
         fn can_reuse(&self) -> bool { false }
         fn build(&mut self, _inputs: &mut crate::BuildInputs<'_, '_, Self>, paint: &mut PaintCtx<'_, ToyTarget, ToyKey>) {
+            const OPENER: ctk_scene::SteerKey = ctk_scene::SteerKey::hashed(1, b"opener");
             paint.hit(self.bg_rect, ToyTarget::ButtonHit(7));
+            paint.with_steer(Some(ctk_scene::SteerTarget::keep(OPENER)), |paint| paint.hit(self.opener_rect, ToyTarget::ButtonHit(9)));
             if let Some(preset) = self.preset {
-                let entry = ctk_scene::SurfaceEntry::new(ctk_scene::SurfaceId::popover(42), preset);
+                let entry = ctk_scene::SurfaceEntry::new(ctk_scene::SurfaceId::popover(42), preset).with_steered_by(ctk_scene::SteerKeys::one(OPENER));
                 paint.in_popup(entry, |paint| { paint.hit(self.pop_rect, ToyTarget::ButtonHit(8)); });
             }
         }
@@ -3759,11 +3762,20 @@ fn popover_surface_suppresses_background_tooltips_and_keeps_popover_tooltips() {
     let bg_rect = Rect::new(10.0, 10.0, 80.0, 24.0);
     let pop_rect = Rect::new(10.0, 44.0, 160.0, 40.0);
     let mut comps = Components::new(ctk_scene::CornerCurve::SQUIRCLE);
-    comps.push(PopupComp { bg_rect, pop_rect, preset: Some(ctk_scene::SurfacePreset::POPUP_PASS_THROUGH) });
+    let opener_rect = Rect::new(110.0, 10.0, 80.0, 24.0);
+    comps.push(PopupComp { bg_rect, opener_rect, pop_rect, preset: None });
     let mouse = PointerSource::Mouse { button: MouseButton::Primary };
     let style = DefaultTheme::dark().tooltip_style(DefaultClass, SurfaceTone::Opaque);
 
+    let closed = build(&mut comps);
+    assert!(shell.open_tooltip(ToyTarget::ButtonHit(9), "Opener".into(), opener_rect, &style, 10));
+    assert!(!shell.reconcile_tooltip(&comps, &closed), "an opener keeps its tooltip while its popover is closed");
+    comps.get_mut(&ToyKey::Button).unwrap().preset = Some(ctk_scene::SurfacePreset::POPUP_PASS_THROUGH);
     let pass_through = build(&mut comps);
+    assert!(shell.reconcile_tooltip(&comps, &pass_through) && shell.popups.tooltip().is_none(), "opening a popover closes its opener's tooltip");
+    let _ = shell.dispatch_hover::<PopupComp, ToyMsg>(&mut comps, &pass_through, false, Some([120.0, 20.0]), Some(mouse),
+        crate::KeyModifiers::default(), &[], 0, 5, &style, |_| Some("Opener".into()));
+    assert!(!shell.popups.tick_tooltip(5 + crate::TOOLTIP_DELAY_NS + 1, &style), "an opener shows no tooltip while its popover is open");
     assert!(shell.open_tooltip(ToyTarget::ButtonHit(7), "Background".into(), bg_rect, &style, 10));
     assert!(!shell.reconcile_tooltip(&comps, &pass_through), "a non-modal popover keeps tooltips outside it");
     assert!(shell.popups.tooltip().is_some());

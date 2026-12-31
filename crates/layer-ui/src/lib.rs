@@ -2528,7 +2528,7 @@ impl UiAction {
                 | B::ResetAll | B::ShowInToolPanel { .. } | B::Duplicate | B::SaveAsNew | B::BeginRename | B::CancelRename
                 | B::Delete | B::UpdateDefault | B::SetColor { .. } | B::SetPenCurve { .. } | B::ChooseCurve { .. }
                 | B::EditPenCurve { .. } | B::UseSharedCurve { .. } | B::SetPenAmount { .. } | B::AddPenBinding { .. } | B::RemovePenBinding { .. }
-                | B::OpenPenInput { .. } | B::TogglePenInput { .. } | B::OpenPenDynamics { .. } | B::SetTipShape { .. }
+                | B::OpenPenInput { .. } | B::TogglePenInput { .. } | B::OpenPenDynamics { .. } | B::PointTilt { .. } | B::SetTipShape { .. }
                 | B::SelectTipImage { .. } | B::ToggleTipImage { .. } | B::SetTipOrder { .. } | B::ImportTip { .. }
                 | B::SelectTextureImage { .. } | B::ClearTexture { .. } | B::ImportTexture { .. } | B::SetPictureColors { .. } | B::Pictures { .. } | B::PictureGroup { .. } | B::SetType { .. } | B::SetStampStyle { .. } | B::Menu { .. } => self == offered,
             },
@@ -2652,7 +2652,7 @@ impl UiAction {
             },
             Self::BrushSettings { action } => match action {
                 B::Open | B::Close | B::Section { .. } | B::More { .. } | B::Search { .. } | B::PadSize { .. } | B::Drag { .. } | B::Measure { .. }
-                | B::Focus { .. } | B::CancelRename | B::OpenPenInput { .. } | B::OpenPenDynamics { .. } | B::EditPenCurve { .. } | B::Pictures { .. } | B::PictureGroup { .. } | B::Menu { .. } => true,
+                | B::Focus { .. } | B::CancelRename | B::OpenPenInput { .. } | B::OpenPenDynamics { .. } | B::PointTilt { .. } | B::EditPenCurve { .. } | B::Pictures { .. } | B::PictureGroup { .. } | B::Menu { .. } => true,
                 B::ResetSetting { .. } | B::Undo | B::Redo | B::ResetAll | B::ShowInToolPanel { .. } | B::Duplicate | B::SaveAsNew | B::BeginRename
                 | B::Rename { .. } | B::Delete | B::UpdateDefault | B::SetColor { .. } | B::SetPenCurve { .. } | B::ChooseCurve { .. } | B::UseSharedCurve { .. }
                 | B::SetPenAmount { .. } | B::AddPenBinding { .. } | B::RemovePenBinding { .. } | B::TogglePenInput { .. } | B::SetTipShape { .. }

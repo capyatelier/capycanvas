@@ -140,7 +140,6 @@ const R: Engines = Engine::Retouch.bit();
 const P: Engines = Engine::Procreate.bit();
 const ALL: Engines = S | I | D | C | M | F | L | R;
 
-const NOT_YET: &str = "no control yet";
 const SAME_AS_STRENGTH: &str = "a wash paints the same with a lower Strength";
 const NO_PAINT: &str = "only draws the picture in the brush list";
 
@@ -371,7 +370,7 @@ pub const SETTINGS: &[(&str, &[Setting])] = &[
             "How closely the tip turns with the stroke. Below 0 it turns the other way.")
             .needs(&[NOT_ROUND]),
         share("follow_tilt", ALL | P, 0.0, Number(|b| &mut b.shape.follow_tilt), "How closely the tip turns toward the side the pen leans to.")
-            .needs(&[NOT_ROUND]).varies(P, |s| Setting { means: "Above 0.5 the tip turns toward the side the pen leans to.", ..s }).no_control(D, NOT_YET),
+            .needs(&[NOT_ROUND]).varies(P, |s| Setting { means: "Above 0.5 the tip turns toward the side the pen leans to.", ..s }).no_control(D, "the point already turns with the pen"),
         share("follow_twist", ALL | P, 0.0, Number(|b| &mut b.shape.follow_twist), "How closely the tip turns when you roll the pen in your fingers.")
             .needs(&[NOT_ROUND]).varies(P, |s| Setting { means: "Above 0.5 the tip turns when you roll the pen in your fingers.", ..s }),
         switch("follow_stroke_start", S, false, Switch(|b| &mut b.shape.initial_direction), "The tip keeps the direction the stroke started in.")
@@ -623,16 +622,16 @@ pub const SETTINGS: &[(&str, &[Setting])] = &[
             .needs(&[One(Tip(&[Shape::Round]))]),
     ]),
     ("Dry media", &[
-        point("point_upright", 0, "The worn shape of the pencil point with the pencil held upright.").no_control(D, NOT_YET),
-        point("point_writing", 1, "The worn shape of the pencil point with the pencil held as for writing (40° lean).").no_control(D, NOT_YET),
-        point("point_side", 2, "The worn shape of the pencil point with the pencil on its side (60° lean).").no_control(D, NOT_YET),
+        point("point_upright", 0, "The worn shape of the pencil point with the pencil held upright."),
+        point("point_writing", 1, "The worn shape of the pencil point with the pencil held as for writing (40° lean)."),
+        point("point_side", 2, "The worn shape of the pencil point with the pencil on its side (60° lean)."),
         number("point_softness", D, "0.005 to 0.8", 0.005, 0.8, 0.1, Number(|b| &mut dry(b).softness),
             "How softly the mark fades where the point lifts off the paper."),
         share("material_hardness", D, 0.5, Number(|b| &mut dry(b).loading), "Harder leads and chalks need more pressure to go dark."),
-        share("point_corner", D, 0.0, Number(|b| &mut dry(b).corner), "Cuts the round point into a flat one with corners, like a chalk stick.").no_control(D, NOT_YET),
+        share("point_corner", D, 0.0, Number(|b| &mut dry(b).corner), "Cuts the round point into a flat one with corners, like a chalk stick."),
         number("point_shift", D, "× half the brush size", -1.0, 1.0, 0.0, Number(|b| &mut dry(b).relief_offset),
             "Moves the darkest part of the mark off the middle of the stroke.")
-            .needs(&[Strict(Off(&["point_corner"]))]).no_control(D, NOT_YET),
+            .needs(&[Strict(Off(&["point_corner"]))]),
     ]),
     ("Watercolor", &[
         choice("watercolor_tip", C, "round", words!(b => b.shape.watercolor_tip, WatercolorTip { "round" Round, "flat" Flat, "mop" Mop, "rigger" Rigger, "filbert" Filbert }),

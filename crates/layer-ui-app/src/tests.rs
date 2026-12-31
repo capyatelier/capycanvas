@@ -20008,6 +20008,40 @@ fn the_pen_popover_link_follows_the_amount_set_last_however_it_is_set() {
 }
 
 #[test]
+fn a_row_that_opens_a_popover_lines_up_and_the_next_click_closes_it_without_a_tooltip() {
+    use crate::brush_settings::BrushItem as B;
+    use crate::dialogs::DialogItem;
+    use layer_ui::{BrushSettingsAction, BrushSettingsFold, BrushSettingsSection};
+    use layer_ui_kit::components::form::FormTarget as T;
+    let node = |item, target| dialog_node(DialogItem::Brush(item), target);
+    let mut session = test_session();
+    session.dispatch(UiAction::SelectBrush { id: layer_core::DefaultBrushPreset::Pencil as u32 }).unwrap();
+    session.dispatch(UiAction::Invoke { command: CommandId::EditBrush }).unwrap();
+    session.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::Section { section: BrushSettingsSection::Material } }).unwrap();
+    session.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::More { section: BrushSettingsSection::Material, fold: BrushSettingsFold::More } }).unwrap();
+    let mut host = WorkspaceHost::new();
+    host.set_accessibility_active(true);
+    let mut snap = snap_from(&mut session, None, 1);
+    host.update_snapshot(snap.clone(), 0);
+    let _ = host.build_scene([1200.0, 900.0], 1.0, Some(true), 0);
+    publish_dialog(&mut host, &mut session, crate::UiEventOutcome::default(), &mut snap, 1_000_000);
+
+    let opener = node(B::Setting("point_shape"), T::Activate);
+    let shown = |host: &WorkspaceHost| host.build_accessibility_tree().nodes.iter().any(|(id, _)| *id == node(B::Setting("point_upright_length"), T::Slider));
+    let at = node_center(&mut host, opener);
+    assert_eq!(node_bounds(&host, opener).x, node_bounds(&host, node(B::More(BrushSettingsFold::More), T::Activate)).x);
+    let mut now = 1_000_000_000;
+    for open in [false, true, false] {
+        if open || shown(&host) { click_dialog(&mut host, &mut session, opener, &mut snap, now); }
+        assert_eq!(shown(&host), open);
+        let _ = host.pointer_hover(Some(at), now + 100_000_000);
+        let _ = host.tick_timers(now + 100_000_000 + ctk::TOOLTIP_DELAY_NS + 10_000_000);
+        assert_eq!(host.active_tooltip_popup().is_some(), !open);
+        now += 2_000_000_000;
+    }
+}
+
+#[test]
 fn brush_settings_space_activation_type_menu_disabled_eye_rebound_shortcut_and_section_icons() {
     use crate::brush_settings::BrushItem as B;
     use crate::dialogs::DialogItem;

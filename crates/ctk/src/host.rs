@@ -473,6 +473,7 @@ impl<PK, PM, T, O> WindowShell<PK, PM, T, O> {
             || popups.iter().rev()
                 .find(|entry| entry.preset == ctk_scene::SurfacePreset::POPUP_MODAL)
                 .is_some_and(|entry| hits.surface_of(target) != Some(entry.id))
+            || hits.steer_of(target).is_some_and(|opener| popups.iter().any(|entry| entry.preset.is_popup() && entry.steered_by.contains(opener)))
     }
 
     pub fn reconcile_tooltip<C: Component<Target = T, Key = O>>(&mut self, components: &Components<C>, hits: &OwnedHits<T, O>) -> bool where T: PartialEq {

@@ -444,6 +444,63 @@ fn set_thinnest_line(brush: &mut BrushSnapshot, value: f32) -> bool {
     dynamic(SIZE_BY_PRESSURE).is_some_and(|entry| set_dynamic(brush, &entry, response))
 }
 
+pub(crate) const POINT_SHAPE: &str = "point_shape";
+pub(crate) const POINT_TILTS: [MessageId; 3] = [MessageId::BRUSH_SETTINGS_PEN_UPRIGHT, MessageId::BRUSH_SETTINGS_POINT_WRITING, MessageId::BRUSH_SETTINGS_POINT_ON_ITS_SIDE];
+
+const POINT_PARTS: [(MessageId, MessageId); 5] = [
+    (MessageId::TOOL_SETTING_POINT_LENGTH, MessageId::TOOL_SETTING_ABOUT_POINT_LENGTH),
+    (MessageId::TOOL_SETTING_POINT_WIDTH, MessageId::TOOL_SETTING_ABOUT_POINT_WIDTH),
+    (MessageId::TOOL_SETTING_LIGHTEN_MARK, MessageId::TOOL_SETTING_ABOUT_LIGHTEN_MARK),
+    (MessageId::TOOL_SETTING_LIGHTEN_EDGE, MessageId::TOOL_SETTING_ABOUT_LIGHTEN_EDGE),
+    (MessageId::TOOL_SETTING_OUTER_EDGE_FADE, MessageId::TOOL_SETTING_ABOUT_OUTER_EDGE_FADE),
+];
+
+macro_rules! point_definitions {
+    ($($pose:literal $tilt:literal),+) => { [$(
+        point_definition::<0>(concat!("point_", $tilt, "_length"), |b| dry_media(b).map(|dry| &mut dry.poses[$pose].radii[0])),
+        point_definition::<1>(concat!("point_", $tilt, "_width"), |b| dry_media(b).map(|dry| &mut dry.poses[$pose].radii[1])),
+        point_definition::<2>(concat!("point_", $tilt, "_lighten_mark"), |b| dry_media(b).map(|dry| &mut dry.poses[$pose].relief[0])),
+        point_definition::<3>(concat!("point_", $tilt, "_lighten_edge"), |b| dry_media(b).map(|dry| &mut dry.poses[$pose].relief[1])),
+        point_definition::<4>(concat!("point_", $tilt, "_edge_fade"), |b| dry_media(b).map(|dry| &mut dry.poses[$pose].relief[2]))
+    ),+] };
+}
+
+static POINT_DEFINITIONS: [Definition; 15] = point_definitions![0 "upright", 1 "writing", 2 "side"];
+
+const fn point_definition<const PART: usize>(id: &'static str, field: fn(&mut BrushSnapshot) -> Option<&mut f32>) -> Definition {
+    Definition::field(id, POINT_PARTS[PART].0, SettingHome::Material, point_range::<PART>, field).editor()
+}
+
+fn point_range<const PART: usize>() -> NumericControl {
+    let [min, max] = layer_core::recipe::table::POINT_ENDS[PART];
+    let (soft_max, mapping) = if min > 0.0 { (max, crate::NumericMapping::Log) } else { (1.0, crate::NumericMapping::Linear) };
+    NumericControl { min, max, soft_min: min, soft_max, mapping, ..NumericControl::percent() }
+}
+
+static POINT_OPENER: Definition = Definition::custom(POINT_SHAPE, MessageId::BRUSH_SETTINGS_POINT_SHAPE, SettingHome::Material, NumericControl::percent, |b| point_corner(b).map(|_| 0.0), |_, _| false).editor();
+
+pub(crate) fn only_opens(id: &str) -> bool { id == POINT_SHAPE }
+
+pub(crate) fn point_place(id: &str) -> Option<usize> { POINT_DEFINITIONS.iter().position(|own| own.id == id) }
+
+pub(crate) fn point_differs(brush: &BrushSnapshot, other: &BrushSnapshot) -> bool {
+    POINT_DEFINITIONS.iter().any(|own| own.get(brush) != own.get(other))
+}
+
+fn dry_media(brush: &mut BrushSnapshot) -> Option<&mut layer_core::BrushDryMedia> { brush.contact.as_mut()?.dry.as_mut() }
+
+fn point_corner(brush: &BrushSnapshot) -> Option<f32> { brush.contact.and_then(|contact| contact.dry).map(|dry| dry.corner) }
+
+fn set_point_corner(brush: &mut BrushSnapshot, value: f32) -> bool {
+    dry_media(brush).map(|dry| { dry.corner = value; if value > 0.0 { dry.relief_offset = 0.0; } }).is_some()
+}
+
+fn point_shift(brush: &BrushSnapshot) -> Option<f32> { brush.contact.and_then(|contact| contact.dry).map(|dry| dry.relief_offset) }
+
+fn set_point_shift(brush: &mut BrushSnapshot, value: f32) -> bool {
+    dry_media(brush).map(|dry| if dry.corner <= 0.0 { dry.relief_offset = value; }).is_some()
+}
+
 fn is_wash(brush: &BrushSnapshot) -> bool { brush.execution == BrushExecution::Watercolor }
 
 fn draws_ink(brush: &BrushSnapshot) -> bool { crate::BrushType::of(brush) == Some(crate::BrushType::Ink) }
@@ -2271,7 +2328,7 @@ pub(crate) fn is_basic(id: &str, preset: u32, brush: &BrushSnapshot) -> bool {
 pub(crate) fn stays_folded(id: &str, brush: &BrushSnapshot) -> bool {
     match id {
         "grain_contact_gain" | "grain_contact_contrast" | "grain_contact_rim_fade" | "streak_count" | "watercolor_ridge" | "point_softness"
-        | "blend_kind" | "liquify_mode" | "streak_fineness" | "blend_lift" | "blend_pressure" | "blend_contact_softness" | "blend_rim"
+        | "point_corner" | "point_shift" | POINT_SHAPE | "blend_kind" | "liquify_mode" | "streak_fineness" | "blend_lift" | "blend_pressure" | "blend_contact_softness" | "blend_rim"
         | "straight_edge" | "streak_strength" | "edge_scale_px" | "ink_depletion" | "paper_pressure" | "watercolor_flow" | "watercolor_pull_scale" => true,
         "edge_roughness" => !has_relative_blots(brush),
         "blend_mode" | "overlap" => !brush.is_stamp(),
@@ -2460,6 +2517,7 @@ pub(crate) fn blocked(id: &str, brush: &BrushSnapshot) -> Option<Blocked> {
             "streak_count" if contact.fiber_strength <= 0.0 =>
                 return Some(Above(if is_wash(brush) { MessageId::TOOL_SETTING_WATERCOLOR_CHARACTER } else { MessageId::TOOL_SETTING_STREAK_STRENGTH }, "0 %")),
             "edge_scale_px" if contact.edge_roughness <= 0.0 => return Some(Above(MessageId::TOOL_SETTING_BLOTS, "0 %")),
+            "point_shift" if contact.dry.is_some_and(|dry| dry.corner > 0.0) => return Some(Says(MessageId::BRUSH_SETTINGS_WORKS_WITHOUT_POINT_CORNERS)),
             "straight_edge" if contact.rectangular => return Some(Is(MessageId::BRUSH_SETTINGS_TIP_SHAPE, round)),
             "paper_pressure" if contact.paper <= 0.0 && contact.dry.is_none() => return Some(Above(MessageId::TOOL_SETTING_GRAIN_DEPTH, "0 %")),
             "angle" | "rotation_jitter" if is_wash(brush) && !chisel(brush) => return Some(Says(MessageId::BRUSH_SETTINGS_WORKS_WITH_FLAT_TIPS)),
@@ -2577,7 +2635,7 @@ pub(crate) fn choice(id: &str) -> Option<&'static ChoiceSetting> {
 }
 
 fn definition(id: &str) -> Option<&'static Definition> {
-    static BY_ID: std::sync::LazyLock<HashMap<&str, &Definition>> = std::sync::LazyLock::new(|| DEFINITIONS.iter().map(|d| (d.id, d)).collect());
+    static BY_ID: std::sync::LazyLock<HashMap<&str, &Definition>> = std::sync::LazyLock::new(|| DEFINITIONS.iter().chain([&POINT_OPENER]).map(|d| (d.id, d)).collect());
     BY_ID.get(id).copied()
 }
 
@@ -2592,6 +2650,10 @@ pub(crate) fn about(id: &str) -> Option<MessageId> {
         EVEN_ENDS => MessageId::TOOL_SETTING_ABOUT_EVEN_ENDS,
         "straight_edge" => MessageId::TOOL_SETTING_ABOUT_EVEN_EDGE_FADE,
         "blend_kind" => MessageId::TOOL_SETTING_ABOUT_BLENDER_TYPE,
+        "point_corner" => MessageId::TOOL_SETTING_ABOUT_POINT_CORNERS,
+        "point_shift" => MessageId::TOOL_SETTING_ABOUT_SHIFT_SHADING,
+        POINT_SHAPE => MessageId::TOOL_SETTING_ABOUT_POINT_SHAPE,
+        id if point_place(id).is_some() => POINT_PARTS[point_place(id)? % POINT_PARTS.len()].1,
         "liquify_mode" => MessageId::TOOL_SETTING_ABOUT_LIQUIFY_MODE,
         "streak_fineness" => MessageId::TOOL_SETTING_ABOUT_FINE_STREAKS,
         "blend_lift" => MessageId::TOOL_SETTING_ABOUT_LIFT_PAINT,
@@ -2797,7 +2859,7 @@ pub(crate) fn is_stored_setting(id: &str) -> bool {
         || matches!(id, "burnt_edge" | "wet_edge")
 }
 pub(crate) fn every_id() -> impl Iterator<Item = &'static str> {
-    DEFINITIONS.iter().map(|d| d.id).chain(dynamics().map(|entry| entry.id)).chain(CHOICES.iter().map(|c| c.id)).chain([COLOR_MIXING])
+    DEFINITIONS.iter().map(|d| d.id).chain(dynamics().map(|entry| entry.id)).chain(CHOICES.iter().map(|c| c.id)).chain([COLOR_MIXING, POINT_SHAPE])
 }
 #[cfg(test)]
 pub(crate) fn every_saved_id() -> std::collections::BTreeSet<&'static str> {
@@ -3111,7 +3173,7 @@ static TIP_IMAGE_DEFINITIONS: std::sync::LazyLock<Vec<Definition>> = std::sync::
 });
 
 static DEFINITIONS: std::sync::LazyLock<Vec<Definition>> = std::sync::LazyLock::new(|| {
-    let own = || OWN_DEFINITIONS.iter().chain(TIP_IMAGE_DEFINITIONS.iter()).chain(FIXED_DEFINITIONS.iter()).chain(words::definitions());
+    let own = || OWN_DEFINITIONS.iter().chain(TIP_IMAGE_DEFINITIONS.iter()).chain(FIXED_DEFINITIONS.iter()).chain(&POINT_DEFINITIONS).chain(words::definitions());
     let second = SECOND_TIP_SETTINGS.iter().filter(|(id, _)| OWN_DEFINITIONS.iter().all(|own| own.id != id)).filter_map(|(id, setting)| {
         let own = own().find(|definition| definition.id == *setting)?;
         Some(Definition { id, home: SettingHome::SecondTip, heading: Some(SettingHome::SecondTip.heading()), access: Access::SecondTip(own), editor_only: true, ..*own })
@@ -3264,6 +3326,8 @@ const OWN_DEFINITIONS: &[Definition] = &[
     Definition::field("flip_x", MessageId::BRUSH_SETTINGS_FLIP_HORIZONTAL, SettingHome::Tip, NumericControl::percent, |b| b.is_stamp().then_some(&mut b.shape.flip_x_probability)).editor().neutral(0.0),
     Definition::field("flip_y", MessageId::BRUSH_SETTINGS_FLIP_VERTICAL, SettingHome::Tip, NumericControl::percent, |b| b.is_stamp().then_some(&mut b.shape.flip_y_probability)).editor().neutral(0.0),
     Definition::field("material_hardness", MessageId::TOOL_SETTING_MATERIAL_HARDNESS, SettingHome::Material, NumericControl::percent, |b| b.contact.as_mut()?.dry.as_mut().map(|d| &mut d.loading)),
+    Definition::custom("point_corner", MessageId::TOOL_SETTING_POINT_CORNERS, SettingHome::Material, NumericControl::percent, point_corner, set_point_corner).editor().neutral(0.0),
+    Definition::custom("point_shift", MessageId::TOOL_SETTING_SHIFT_SHADING, SettingHome::Material, either_way, point_shift, set_point_shift).editor().neutral(0.0),
     Definition::field("point_softness", MessageId::TOOL_SETTING_POINT_SOFTNESS, SettingHome::Material,
         || NumericControl { min: 0.005, soft_min: 0.005, max: 0.8, soft_max: 0.8, ..NumericControl::percent() }, |b| b.contact.as_mut()?.dry.as_mut().map(|d| &mut d.softness)).editor().neutral(0.1),
     Definition::field("streak_count", MessageId::TOOL_SETTING_STREAK_COUNT, SettingHome::Tip,

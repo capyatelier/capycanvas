@@ -61,6 +61,7 @@ pub enum FormControl<'a, I> {
     FlatMenu(&'a str),
     Action(&'a str),
     FlatAction(&'a str),
+    Opener { steer: ctk_scene::SteerKey, open: bool },
     Accent(&'a str),
     Icon { icon: &'static str, label: &'a str },
     Button { label: &'a str, icon: Option<&'static str>, destructive: bool, tip: &'a str },
@@ -168,6 +169,10 @@ impl<'a, I> From<FormRow<'a, I>> for FormCell<'a, I> {
 pub struct PreviewSize { pub bounds: [f32; 2], pub fit: [f32; 2] }
 
 impl<I> FormRow<'_, I> {
+    fn steer(&self) -> Option<ctk_scene::SteerTarget> {
+        if let FormControl::Opener { steer, .. } = self.control { Some(ctk_scene::SteerTarget::keep(steer)) } else { None }
+    }
+
     fn subtitle(&self) -> &str {
         match self.control { FormControl::MenuBelow(value) if self.description.is_empty() => value, _ => self.description }
     }
@@ -186,7 +191,7 @@ impl<I> FormRow<'_, I> {
             | FormControl::Color(_) | FormControl::Next | FormControl::Expander(_) | FormControl::ExpanderDetail { .. }
             | FormControl::Detail { .. } | FormControl::MenuBelow(_) | FormControl::Check(_)
             | FormControl::Toggle { .. } | FormControl::Status { .. } | FormControl::Badge(_) | FormControl::Tile(_)
-            | FormControl::Pair { .. } | FormControl::Patch(_) | FormControl::Summary(_) | FormControl::Card(_) => false,
+            | FormControl::Pair { .. } | FormControl::Patch(_) | FormControl::Summary(_) | FormControl::Card(_) | FormControl::Opener { .. } => false,
         }
     }
 }
@@ -925,6 +930,7 @@ impl<I: Copy + Eq + Hash> Form<'_, I> {
             FormControl::Number { numeric, .. } => numeric.width_samples(false).iter().fold(text(SPIN_MIN_TEXT), |width, sample| width.max(text(sample))) + m.f.entry_pad * 2.0,
             FormControl::Color(_) => m.control * 2.0,
             FormControl::Next | FormControl::Expander(_) | FormControl::MenuBelow(_) => theme.metrics.icon.md,
+            FormControl::Opener { .. } => 0.0,
             FormControl::Check(_) => m.check().1,
             FormControl::Affixed { prefix, unit, chars, menu, .. } => m.affixed_width(ctx, prefix, unit, *chars, *menu),
             FormControl::Toggle { .. } => m.f.toggle_width,
@@ -1511,7 +1517,8 @@ impl<I: Copy + Eq + Hash> Form<'_, I> {
                         if slot.edges[1] { radius } else { 0.0 }, if slot.edges[1] { radius } else { 0.0 });
                     if m.brush_column {
                         let full = Rect::new(rect.x, area.y, rect.width, area.height);
-                        ctx.hit(full, (binding.bind)(FormPart { item: setting.row.id, target: row_target(setting.row.enabled) }, setting.row.description).0);
+                        let hit = (binding.bind)(FormPart { item: setting.row.id, target: row_target(setting.row.enabled) }, setting.row.description).0;
+                        ctx.with_steer(setting.row.steer(), |ctx| ctx.hit(full, hit));
                     }
                     let pad = if m.boxed && !setting.toggles.is_empty() {
                         if setting.toggles.last().is_some_and(|t| matches!(t.ink, ToggleInk::Menu(_))) {
@@ -1978,12 +1985,24 @@ impl<I: Copy + Eq + Hash> Form<'_, I> {
             ctx.declare(badge).fill(c.warning).circle().finish();
             ctx.declare(badge).text("!", TypeStyle { size: 10.0, line_height: 10.0, weight: 700.0 }, badge_ink, TextAlign::Center).finish();
         }
+        if let FormControl::Opener { open, .. } = row.control {
+            let height = m.control.min(area.height);
+            let button = Rect::new(label.x - BRUSH_MORE_PAD, area.y + (area.height - height) * 0.5, label_natural.min(label.width) + BRUSH_MORE_PAD * 2.0, height);
+            let part = FormPart { item: row.id, target: FormTarget::Activate };
+            let state = ctx.with_steer(row.steer(), |ctx| bind_tipped_control(ctx, binding, part, button, row.enabled, MountedFocus::Button, row.description, |r| {
+                let mut node = labeled_node(Role::Button, "", row.label, Some(r));
+                node.set_has_popup(accesskit::HasPopup::Dialog);
+                node.set_expanded(open);
+                node
+            }));
+            paint_text_button_background(ctx, theme, button, state);
+        }
         if wraps {
             ctx.declare(label).text(row.label, m.label, text_ink, TextAlign::Start).max_lines(None).finish();
         } else {
             ctx.declare(label).text(row.label, m.label, text_ink, TextAlign::Start).text_truncate(TextTruncate::Ellipsis).max_lines(Some(1)).finish();
         }
-        if reset.is_some() && row.enabled {
+        if reset.is_some() && row.enabled && row.steer().is_none() {
             let text = label_natural.min(label_width);
             ctx.hit(Rect::new(label.x, label.y, text, label.height), (binding.bind)(FormPart { item: row.id, target: FormTarget::Label }, "").0);
         }
@@ -2246,6 +2265,7 @@ impl<I: Copy + Eq + Hash> Form<'_, I> {
                     |r| labeled_node(Role::Button, "", *label, Some(r)));
                 Button::new(if m.panel { CapyButton::Standard } else { m.action() }, control).label(label).state(state).paint(ctx, theme);
             }
+            FormControl::Opener { .. } => {}
             FormControl::FlatAction(label) => {
                 let state = bind_control(ctx, binding, part(FormTarget::Activate), control, row.enabled, MountedFocus::Button,
                     |r| labeled_node(Role::Button, "", *label, Some(r)));
@@ -2894,6 +2914,13 @@ pub fn paint_reorder_feedback<T, O>(ctx: &mut PaintCtx<'_, T, O>, theme: &CapyTh
     });
 }
 
+fn paint_text_button_background<O: Copy + Eq + Hash>(ctx: &mut PaintCtx<'_, LocalHit, O>, theme: &CapyTheme, button: Rect, state: Interaction) {
+    let fill = theme.state_tint(Color::TRANSPARENT, state, 0.08, 0.16);
+    if fill.0[3] <= 0.0 && !state.is_focus_visible() { return; }
+    let border = if state.is_focus_visible() { Border::new(theme.palette.accent, theme.metrics.border.selected) } else { Border::NONE };
+    ctx.declare(button).radii(Radii::uniform(theme.metrics.radius.control)).fill(fill).border(border).finish();
+}
+
 struct MoreRow<'a, I> {
     id: I,
     label: &'a str,
@@ -2919,11 +2946,7 @@ fn paint_more_row<O: Copy + Eq + Hash, I: Copy + Eq + Hash>(
         node.set_expanded(open);
         node
     });
-    let fill = theme.state_tint(Color::TRANSPARENT, state, 0.08, 0.16);
-    if fill.0[3] > 0.0 || state.is_focus_visible() {
-        let border = if state.is_focus_visible() { Border::new(theme.palette.accent, theme.metrics.border.selected) } else { Border::NONE };
-        ctx.declare(button).radii(Radii::uniform(theme.metrics.radius.control)).fill(fill).border(border).finish();
-    }
+    paint_text_button_background(ctx, theme, button, state);
     let tx = button.x + BRUSH_MORE_PAD;
     let text_r = Rect::new(tx, button.y + (button.height - m.label.line_height) * 0.5, text_w.min((button.max_x() - tx - set_w - icon_size - m.f.cell_gap).max(0.0)), m.label.line_height);
     ctx.declare(text_r).text(label, m.label, m.dim, TextAlign::Start).text_truncate(TextTruncate::Ellipsis).max_lines(Some(1)).finish();

@@ -1515,6 +1515,8 @@ fn style_only_setting(id: &str) -> bool {
             | "watercolor_pull_scale"
             | "water_load"
             | "straight_edge"
+            | "point_corner"
+            | "point_shift"
             | "blend_kind"
             | "liquify_mode"
             | "streak_fineness"
@@ -1588,7 +1590,7 @@ fn every_shown_brush_settings_row_changes_engine_output_across_all_presets() {
             layer_core::StrokeTool::Brush
         };
 
-        let rows: Vec<_> = view.sections.iter().flat_map(|g| &g.rows).filter(|row| row.enabled).collect();
+        let rows: Vec<_> = view.sections.iter().flat_map(|g| &g.rows).filter(|row| row.enabled && !row.only_opens).collect();
         for row in rows {
             let id = row.setting.id;
             if id == "drying_time" {
@@ -1974,7 +1976,7 @@ fn pad_matches_canvas_stroke_dabs_for_every_shown_row_across_all_presets() {
         s.dispatch(UiAction::SelectBrush { id: preset as u32 }).unwrap();
         let preview = s.tools.preview_of(preset as u32).unwrap();
         let view = s.state.brush_settings.clone().unwrap();
-        let rows: Vec<_> = view.sections.iter().flat_map(|g| &g.rows).filter(|row| row.enabled).cloned().collect();
+        let rows: Vec<_> = view.sections.iter().flat_map(|g| &g.rows).filter(|row| row.enabled && !row.only_opens).cloned().collect();
         let choices: Vec<_> = view.sections.iter().flat_map(|g| &g.choices).filter(|choice| choice.enabled).cloned().collect();
         let colors: Vec<_> = view.sections.iter().flat_map(|g| &g.colors).cloned().collect();
 

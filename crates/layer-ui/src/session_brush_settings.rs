@@ -15,8 +15,8 @@ fn floating_brush_settings_scale(narrow: bool, phone: bool, scale: DrawerScale) 
 
 impl<R: CanvasRenderer> UiSession<R> {
     pub(super) fn brush_settings_action(&mut self, action: BrushSettingsAction) -> GateResult<UiChange> {
-        use BrushSettingsAction::{BeginRename, CancelRename, Close, EditPenCurve, More, Open, OpenPenInput, Search, Section, TogglePenInput};
-        let refresh = matches!(action, Open | Close | Section { .. } | More { .. } | Search { .. } | BeginRename | CancelRename | OpenPenInput { .. } | EditPenCurve { .. } | TogglePenInput { .. }
+        use BrushSettingsAction::{BeginRename, CancelRename, Close, EditPenCurve, More, Open, OpenPenInput, PointTilt, Search, Section, TogglePenInput};
+        let refresh = matches!(action, Open | Close | Section { .. } | More { .. } | Search { .. } | BeginRename | CancelRename | OpenPenInput { .. } | EditPenCurve { .. } | TogglePenInput { .. } | PointTilt { .. }
             | BrushSettingsAction::Pictures { .. } | BrushSettingsAction::PictureGroup { .. } | BrushSettingsAction::Duplicate | BrushSettingsAction::SaveAsNew);
         let touches_panel = !matches!(
             action,
@@ -101,6 +101,10 @@ impl<R: CanvasRenderer> UiSession<R> {
                     Some(index) => { session.more.remove(index); }
                     None => session.more.push((section, fold)),
                 }
+            }
+            BrushSettingsAction::PointTilt { tilt } => {
+                if tilt >= tool_settings::POINT_TILTS.len() { return Err("A pencil point has three tilts".into()); }
+                self.brush_settings.as_mut().ok_or("Brush Settings is closed")?.point_tilt = tilt;
             }
             BrushSettingsAction::Search { query } => {
                 let session = self.brush_settings.as_mut().ok_or("Brush Settings is closed")?;
@@ -1545,9 +1549,10 @@ impl<R: CanvasRenderer> UiSession<R> {
     }
 
     pub(super) fn tool_setting_offered(&self, id: &str) -> bool {
-        tool_settings::shown(&self.state.tool_settings, tool_settings::base_setting(id)).is_some()
+        let base = tool_settings::base_setting(id);
+        tool_settings::shown(&self.state.tool_settings, base).is_some()
             || self.layer_interaction.tool == LayerCanvasTool::Paint
-                && (tool_settings::choice(id).is_some_and(|choice| {
+                && (tool_settings::only_opens(base) && tool_settings::supports(self.engine.configured_brush(), base) || tool_settings::choice(id).is_some_and(|choice| {
                     tool_settings::supports(self.engine.configured_brush(), choice.id)
                         && (!tool_settings::needs_pixels(id) || self.keeps_offering(id, &self.offers()))
                         && (!tool_settings::is_color_setting(choice.id)

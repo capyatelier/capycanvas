@@ -518,23 +518,23 @@ impl PenDynamicsPopover {
         (if editor { 346.0_f32 } else { 280.0 + 24.0 }).min((viewport.width - 2.0 * (theme.metrics.spacing.panel_inset + 12.0)).max(220.0)) - 24.0
     }
     pub fn paint<T, O>(ctx: &mut PaintCtx<'_, T, O>, theme: &CapyTheme, opener: Rect, viewport: Rect,
-        title: &str, setting: &layer_ui::ToolSetting, editor: Option<(&str, f32)>) -> Self {
+        (title, sub_title): (&str, &str), setting: &layer_ui::ToolSetting, editor: Option<(Option<&str>, f32)>) -> Self {
         let m = &theme.metrics;
-        let (link, parts_height) = (editor.map(|(link, _)| link), editor.map_or(0., |(_, height)| height));
+        let (link, parts_height) = (editor.and_then(|(link, _)| link), editor.map_or(0., |(_, height)| height));
         let two_lines = if setting.details.dynamics.iter().any(|d| !d.range.is_empty()) { m.typography.body.line_height + m.typography.caption.line_height } else { 0. };
         let pitch = (m.control_height + m.spacing.sm).max(two_lines + m.spacing.md);
         let lead = if setting.details.dynamics.is_empty() { m.spacing.md } else { ((two_lines - m.control_height) * 0.5).max(0.) };
         let header = m.typography.header.line_height + m.spacing.sm + m.typography.caption.line_height + m.spacing.md + lead;
         let footer_height = if link.is_some() { pitch } else { 0. };
         let height = 10. + header + setting.details.dynamics.len() as f32 * pitch + parts_height - m.spacing.sm + footer_height + 12.;
-        let width = Self::line_width(theme, viewport, link.is_some()) + 24.;
+        let width = Self::line_width(theme, viewport, editor.is_some()) + 24.;
         let surface = PanelPopover::paint(ctx, theme, opener, viewport, width, height);
         let content = surface.content;
         let line = |y, height| Rect::new(content.x + 12., y, (content.width - 24.).max(0.), height);
         let heading = line(content.y + 10., m.typography.header.line_height);
         let sub = line(heading.max_y() + m.spacing.sm, m.typography.caption.line_height);
         super::controls::paint_text_styled(ctx, heading, title, m.typography.header, theme.palette.text, TextAlign::Start, Some(1));
-        super::controls::paint_text_styled(ctx, sub, &setting.label, m.typography.caption, theme.palette.secondary_text, TextAlign::Start, Some(1));
+        super::controls::paint_text_styled(ctx, sub, sub_title, m.typography.caption, theme.palette.secondary_text, TextAlign::Start, Some(1));
         let first = line(sub.max_y() + m.spacing.md + lead, m.control_height);
         let max_label = ctx.measure_text("0", m.typography.body, None).width * 14.;
         let dynamics = &setting.details.dynamics;

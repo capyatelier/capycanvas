@@ -52,7 +52,8 @@ fn controls(preset: u32, brush: &BrushSnapshot) -> BTreeSet<&'static str> {
     let offers = tool_settings::Offers::of(preset, brush);
     let offered = |id: &&'static str| offers.has(id);
     let choices = tool_settings::CHOICES.iter().filter(|choice| choice.applies(brush)).map(|choice| choice.id);
-    let numbers: BTreeSet<_> = tool_settings::controls(preset, brush, &localizer).into_iter().map(|setting| setting.id).collect();
+    let numbers: BTreeSet<_> = tool_settings::controls(preset, brush, &localizer).into_iter()
+        .chain(tool_settings::control(preset, brush, tool_settings::POINT_SHAPE, &localizer)).map(|setting| setting.id).collect();
     let part = |id: &&'static str| numbers.contains(id) || tool_settings::choice(id).is_some_and(|choice| choice.applies(brush));
     numbers.iter().copied().filter(offered)
         .flat_map(|id| PenInput::ALL.into_iter().filter_map(move |input| tool_settings::response(brush, id, input))
@@ -326,4 +327,13 @@ fn another_filter_brings_its_own_effect_and_another_blender_keeps_the_brushs() {
     assert_eq!(with(&soft, Kind::Bristle).blender, layer_core::BrushBlender { kind: Kind::Bristle, ..soft.blender });
     assert!(tool_settings::edit_value(&soft, "blend_kind", f32::from(Kind::Blur as u8)).is_err());
     assert!(edited(&push, "liquify_mode", f32::from(Mode::Crystals as u8)).deform.distortion > 0.0);
+}
+
+#[test]
+fn point_corners_leave_no_shifted_shading() {
+    let shifted = edited(&edited(&crate::tools::defaults(Preset::Pencil), "point_corner", 0.0), "point_shift", 0.3);
+    assert!(tool_settings::blocked("point_shift", &shifted).is_none());
+    let flat = edited(&shifted, "point_corner", 0.5);
+    assert_eq!((tool_settings::value(&flat, "point_shift"), tool_settings::blocked("point_shift", &flat).is_some()), (Some(0.0), true));
+    assert_eq!(edited(&flat, "point_shift", 0.3), flat);
 }

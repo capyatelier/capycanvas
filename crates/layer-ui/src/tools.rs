@@ -1426,7 +1426,8 @@ impl ToolMemory {
         if let Some(follow) = crate::tool_settings::angle_follow_of(setting) { spread_angle_follow(values, &defaults, follow); }
         if !use_eraser && let Some(superseded) = crate::tool_settings::supersedes(setting) { values.remove(superseded); }
         if setting == crate::tool_settings::INPUT_FILTER { crate::tool_settings::carry_edges(values, value == 1.0); }
-        if edited == defaults || (value - default).abs() < 1e-6 { values.remove(setting); } else { values.insert(setting.into(), value); }
+        let idle = edited == defaults && crate::tool_settings::blocked(setting, &defaults).is_none();
+        if idle || (value - default).abs() < 1e-6 { values.remove(setting); } else { values.insert(setting.into(), value); }
         if values.is_empty() { map.remove(&id); }
         if setting == crate::tool_settings::ANTI_ALIASING && crate::BrushType::of(&defaults) == Some(crate::BrushType::Ink) {
             self.settle_type(id, crate::BrushType::Ink)?;

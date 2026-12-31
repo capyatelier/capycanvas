@@ -269,7 +269,7 @@ fn setting_row<'a>(host: &'a BrushSettingsHost, row: &'a BrushSettingRow) -> For
         indent: true,
         dynamics: row.has_pen_settings().then_some(details),
         pen_expanded: host.dynamics.open_key() == Some(row.setting.id),
-        pen_steer: (!details.dynamics.is_empty()).then(|| brush_dynamics_steer(row.setting.id)),
+        pen_steer: row.has_pen_settings().then(|| brush_dynamics_steer(row.setting.id)),
         reset: row.changed.then_some(&*row.default_tooltip),
         trailing: None,
         editor: host.numeric.editing_field(&brush_item),
@@ -459,6 +459,13 @@ fn tip_well_blocks<'a>(
 fn push_items<'a>(host: &'a BrushSettingsHost, items: &[BrushSettingsItem<'a>], blocks: &mut Vec<FormBlock<'a, DialogItem>>) {
     for entry in items {
         match *entry {
+            BrushSettingsItem::Row(row) if row.only_opens => blocks.push(FormBlock::Setting(FormSetting {
+                row: FormRow { id: item(BrushItem::Setting(row.setting.id)), label: &row.setting.label, description: &row.setting.details.description, enabled: row.enabled,
+                    control: FormControl::Opener { steer: brush_dynamics_steer(row.setting.id), open: host.dynamics.open_key() == Some(row.setting.id) } },
+                eye: None,
+                reset: row.changed.then_some(&*row.default_tooltip),
+                toggles: Vec::new(),
+            })),
             BrushSettingsItem::Row(row) => blocks.push(FormBlock::Number(setting_row(host, row))),
             BrushSettingsItem::Choice(choice) => push_choice(host, choice, blocks),
             BrushSettingsItem::Color(color) => blocks.push(FormBlock::Setting(FormSetting {
@@ -1513,8 +1520,8 @@ pub(crate) fn resettable_label_preset(snap: Option<&UiSnapshot>, item: BrushItem
 
 fn part_update(ctx: &mut CapyEventCtx<'_>, part: FormPart<DialogItem>, hit: LocalHit) -> Update<AppIntent> {
     let node = OverlayPart::Form(part).node();
-    if let (DialogItem::Brush(BrushItem::Setting(id)), FormTarget::Pen) = (part.item, part.target)
-        && view(ctx.snapshot()).and_then(|view| view.row(id)).is_some_and(BrushSettingRow::has_pen_settings)
+    if let (DialogItem::Brush(BrushItem::Setting(id)), FormTarget::Pen | FormTarget::Activate) = (part.item, part.target)
+        && view(ctx.snapshot()).and_then(|view| view.row(id)).is_some_and(|row| row.has_pen_settings() && (part.target == FormTarget::Pen || row.only_opens))
     {
         let anchor = ctx.rect_of(hit).unwrap_or_default();
         let state = ctx.state_mut();
@@ -1903,7 +1910,8 @@ fn mount_pen_popover(frame: &CapyCtx<'_>, out: &mut crate::retained::CapyPaintCt
     let entry = dynamics_surface_entry(state, snap, None)?;
     let row = view.row(host.dynamics.open_key()?)?;
     let scroll = host.dynamics_scroll.as_ref()?;
-    let title = view_text(frame, layer_ui::MessageId::BRUSH_SETTINGS_PEN_DYNAMICS)?;
+    let title = if row.only_opens { row.setting.label.trim_end_matches('…').trim_end().into() } else { view_text(frame, layer_ui::MessageId::BRUSH_SETTINGS_PEN_DYNAMICS)? };
+    let sub_title = if row.only_opens { &row.setting.details.description } else { &row.setting.label };
     let loc = &snap.settings.localization;
     let more = (!row.pen.is_empty() && !row.setting.details.dynamics.is_empty()).then(|| {
         let count = |message, count: usize| {
@@ -1929,18 +1937,18 @@ fn mount_pen_popover(frame: &CapyCtx<'_>, out: &mut crate::retained::CapyPaintCt
     let indent = layer_ui_kit::components::form::brush_column_indent(theme);
     let viewport = Rect::from_size(frame.frame().viewport);
     let parts_height = parts_form.height(out, theme, PenDynamicsPopover::line_width(theme, viewport, true) + indent, FormStyle::BrushColumn);
-    let link = match curve_response(state, Some(view)) {
+    let link = (!row.only_opens).then(|| match curve_response(state, Some(view)) {
         Some(response) => {
             let mut args = layer_ui::FluentArgs::new();
             args.set("input", response.name.to_string());
             loc.format(layer_ui::MessageId::BRUSH_SETTINGS_PEN_EDIT_CURVE, &args)
         }
         None => loc.text(layer_ui::MessageId::BRUSH_SETTINGS_PEN_OPEN_PAGE).to_string(),
-    };
+    });
     let scope = out.begin_overlay();
     let focus = out.replace_focus_kind(ctk::FocusScopeKind::Popover);
     let popup_rect = out.in_popup(entry, |out| {
-        let popup = PenDynamicsPopover::paint(out, theme, host.dynamics_anchor.translate(0.0, -host.form.scroll().presented_offset_y()), viewport, &title, &row.setting, Some((&link, parts_height)));
+        let popup = PenDynamicsPopover::paint(out, theme, host.dynamics_anchor.translate(0.0, -host.form.scroll().presented_offset_y()), viewport, (&title, sub_title), &row.setting, Some((link.as_deref(), parts_height)));
         let scroll_part = OverlayPart::DialogBody(OverlayScroll::PenDynamics.key());
         let scroll_hit = parts.register_hit(mount, scroll_part.part_key(), scroll_part);
         let mut bind = |part: FormPart<DialogItem>, _: &str| {
@@ -2005,9 +2013,11 @@ fn mount_pen_popover(frame: &CapyCtx<'_>, out: &mut crate::retained::CapyPaintCt
                 top_fade: false,
             });
         });
-        let (link_hit, link_node) = bind(part(BrushItem::PenCurveLink, FormTarget::Activate), "");
-        let link_state = state_of(out, link_hit, link_node);
-        popup.mount_link(out, theme, &link, (link_hit, link_node, link_state), (ComponentKey::BrushSettings, parent, popup.outline.rect));
+        if let Some(link) = &link {
+            let (link_hit, link_node) = bind(part(BrushItem::PenCurveLink, FormTarget::Activate), "");
+            let link_state = state_of(out, link_hit, link_node);
+            popup.mount_link(out, theme, link, (link_hit, link_node, link_state), (ComponentKey::BrushSettings, parent, popup.outline.rect));
+        }
         popup.outline.rect
     });
     out.stamp_owner(ComponentKey::BrushSettings);

@@ -170,6 +170,7 @@ pub enum BrushSettingsAction {
         #[serde(default)]
         fold: BrushSettingsFold,
     },
+    PointTilt { tilt: usize },
     Search { query: String },
     PadSize { size: [f32; 2], scale: f32, text: [[f32; 4]; 2] },
     Drag { phase: crate::ContactPhase, position: [f32; 2], viewport: [f32; 2] },
@@ -287,6 +288,7 @@ pub(crate) struct BrushSettingsSession {
     pub library_sheet: Option<crate::brush_library::BrushLibrarySheet>,
     pub section: BrushSettingsSection,
     pub query: String,
+    pub point_tilt: usize,
     pub more: Vec<(BrushSettingsSection, BrushSettingsFold)>,
     pub naming: bool,
     pub open_inputs: std::collections::BTreeSet<PenInput>,
@@ -582,6 +584,8 @@ pub struct BrushSettingRow {
     pub in_use: bool,
     pub enabled: bool,
     pub pen_sets: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub only_opens: bool,
     pub in_tool_panel: Option<bool>,
     pub panel_tooltip: Arc<str>,
     pub menu: Vec<BrushRowMenuItem>,
@@ -2352,6 +2356,18 @@ pub struct BrushSettingsChoice {
     pub menu: Vec<BrushRowMenuItem>,
 }
 
+fn point_tilts(shown: usize, enabled: bool, localizer: &Localizer) -> BrushSettingsChoice {
+    let items = tool_settings::POINT_TILTS.into_iter().enumerate().map(|(tilt, label)| crate::ToolSetItem {
+        enabled: true, disabled_reason: None, tooltip: None, label: localizer.text(label), icon: "", action: crate::UiAction::BrushSettings { action: BrushSettingsAction::PointTilt { tilt } },
+        tap_action: None, selected: tilt == shown, preview: None, changed: false,
+    }).collect();
+    let label = localizer.text(MessageId::BRUSH_SETTINGS_INPUT_TILT);
+    BrushSettingsChoice {
+        option: ToolOption::Choice { id: "point_tilt", label, segmented: false, labeled: true, columns: None, beside: None, before: None, heading: None, reset: None, items },
+        description: "".into(), note: "".into(), changed: false, basic: true, in_use: false, enabled, in_tool_panel: None, panel_tooltip: "".into(), default_tooltip: "".into(), menu: Vec::new(),
+    }
+}
+
 fn choice_value(action: &crate::UiAction) -> Option<f32> {
     match action {
         crate::UiAction::SetToolSetting { value, .. } => Some(*value),
@@ -3361,9 +3377,10 @@ pub(crate) fn view(
             details.description = tool_settings::paper_tooth_fallback(localizer);
         }
         let (disabled, default_tooltip) = (details.disabled, details.default_tooltip.clone());
-        let changed = details.changed || pen.iter().any(BrushPenPart::changed);
+        let only_opens = tool_settings::only_opens(setting.id);
+        let changed = details.changed || pen.iter().any(BrushPenPart::changed) || only_opens && tool_settings::point_differs(brush, defaults);
         let part = words::part_of(setting.id).is_some();
-        let in_tool_panel = (!part && !tool_settings::always_in_panel(setting.id)).then(|| input.panel.contains(&tool_settings::panel_item(setting.id)));
+        let in_tool_panel = (!part && !only_opens && !tool_settings::always_in_panel(setting.id)).then(|| input.panel.contains(&tool_settings::panel_item(setting.id)));
         let panel_label = match in_tool_panel {
             None => MessageId::BRUSH_SETTINGS_ALWAYS_IN_TOOL_PANEL,
             Some(true) => MessageId::BRUSH_SETTINGS_HIDE_FROM_TOOL_PANEL,
@@ -3373,7 +3390,7 @@ pub(crate) fn view(
         let menu = [
             changed.then(|| command(MessageId::BRUSH_SETTINGS_RESET_SETTING, action(BrushSettingsAction::ResetSetting { id: setting.id.into() }))),
             in_tool_panel.map(|_| command(panel_label, action(BrushSettingsAction::ShowInToolPanel { setting: setting.id.into() }))),
-            (!details.dynamics.is_empty() || !pen.is_empty()).then(|| BrushRowMenuItem::PenDynamics { label: localizer.text(MessageId::BRUSH_SETTINGS_PEN_DYNAMICS_MENU) }),
+            (!only_opens && (!details.dynamics.is_empty() || !pen.is_empty())).then(|| BrushRowMenuItem::PenDynamics { label: localizer.text(MessageId::BRUSH_SETTINGS_PEN_DYNAMICS_MENU) }),
         ].into_iter().flatten().collect();
         let works = enabled && !disabled;
         let pen_sets = enabled && tool_settings::set_by_pen(setting.id, brush);
@@ -3389,6 +3406,7 @@ pub(crate) fn view(
             in_use,
             enabled: works,
             pen_sets,
+            only_opens,
             in_tool_panel,
             panel_tooltip: localizer.text(panel_label),
             menu,
@@ -3407,7 +3425,9 @@ pub(crate) fn view(
                     curve_range(brush, input, key, &[], localizer), localizer),
                 blocked: part.curve_blocked(brush).map_or_else(|| "".into(), |reason| reason.text(localizer)),
             });
-            let parts = part.more().filter_map(|id| match (tool_settings::control(input.base_preset, brush, id, localizer), tool_settings::choice(id)) {
+            let tilts = (setting == tool_settings::POINT_SHAPE).then(|| BrushPenPart::Choice { choice: point_tilts(session.point_tilt, enabled, localizer) });
+            let shown = part.more().filter(|id| tool_settings::point_place(id).is_none_or(|place| place / 5 == session.point_tilt));
+            let parts = shown.filter_map(|id| match (tool_settings::control(input.base_preset, brush, id, localizer), tool_settings::choice(id)) {
                 (Some(number), _) => {
                     let mut row = row_view(home, &number, Vec::new(), enabled, brush, defaults);
                     row.shorten(localizer);
@@ -3423,10 +3443,11 @@ pub(crate) fn view(
                 }),
                 _ => None,
             }).collect::<Vec<_>>();
-            part.heading(localizer).map(|label| BrushPenPart::Heading { label }).into_iter().chain(curve).chain(parts)
+            part.heading(localizer).map(|label| BrushPenPart::Heading { label }).into_iter().chain(curve).chain(tilts).chain(parts)
         }).collect()
     };
-    let control_sources = input.controls.iter().map(|setting| (setting, true, input.brush, input.defaults))
+    let opener = tool_settings::control(input.base_preset, input.brush, tool_settings::POINT_SHAPE, localizer);
+    let control_sources = input.controls.iter().chain(&opener).map(|setting| (setting, true, input.brush, input.defaults))
         .chain(dormant.controls.iter().map(|setting| (setting, false, dormant.brush, dormant.defaults)));
     for (setting, enabled, brush, defaults) in control_sources {
         let Some(home) = setting.details.home else { continue };
@@ -4112,7 +4133,7 @@ fn aliases(id: &str) -> &'static [&'static str] {
         "size_jitter" => &["jitter", "random size", "size jitter", "minimum diameter", "shape dynamics"],
         "rotation_jitter" => &["jitter", "random angle", "angle jitter", "rotation jitter"],
         "streak_count" | "streak_strength" | "streak_fineness" | "watercolor_ridge" => &["bristle", "hair", "streaks", "lines"],
-        "point_softness" => &["softness", "point", "edge", "pencil"],
+        "point_softness" | "point_corner" | "point_shift" | tool_settings::POINT_SHAPE => &["softness", "point", "edge", "pencil", "tilt", "lead"],
         "flip_x" => &["mirror", "horizontal", "random flip"],
         "flip_y" => &["mirror", "vertical", "random flip"],
         "count" => &["count", "particles", "dabs", "spray", "scatter count"],

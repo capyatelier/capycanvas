@@ -183,6 +183,7 @@ impl PenWords {
     fn fixed(&self) -> Option<&'static FixedChange> { self.input.is_none().then(|| fixed_change(self.more[0]))? }
     fn paints(&self, brush: &BrushSnapshot) -> bool {
         if let Some(change) = self.fixed() { return offers_fixed(brush, change.target); }
+        if self.setting == POINT_SHAPE { return point_corner(brush).is_some(); }
         recipe::is_procreate(brush) || brush.options.is_some() && self.parts().any(|part| in_effect(part, brush))
     }
 }
@@ -289,8 +290,11 @@ const COLOR_WORDS: &[PenWords] = color_words![
     "second_color" "stamp_secondary_jitter" SecondaryColor SecondaryColorJitter;
 ];
 
-static FIXED_WORDS: LazyLock<Vec<PenWords>> = LazyLock::new(|| FIXED_CHANGES.iter().map(|change|
-    PenWords { setting: change.setting, group: None, input: None, amount: None, curve: None, more: &change.parts }).collect());
+static FIXED_WORDS: LazyLock<Vec<PenWords>> = LazyLock::new(|| {
+    static POINT_IDS: LazyLock<Vec<&str>> = LazyLock::new(|| POINT_DEFINITIONS.iter().map(|own| own.id).collect());
+    FIXED_CHANGES.iter().map(|change| (change.setting, &change.parts[..])).chain([(POINT_SHAPE, &POINT_IDS[..])])
+        .map(|(setting, more)| PenWords { setting, group: None, input: None, amount: None, curve: None, more }).collect()
+});
 
 fn pen_words() -> impl Iterator<Item = &'static PenWords> { FIXED_WORDS.iter().chain(PEN_WORDS).chain(COLOR_WORDS) }
 

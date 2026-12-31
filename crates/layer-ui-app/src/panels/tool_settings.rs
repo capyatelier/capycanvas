@@ -1053,7 +1053,7 @@ impl PanelModule for ToolSettingsPanel {
             let vp = Rect::from_size(ctx.viewport);
             ctx.with_overlay(|ctx| ctx.with_popup(entry, |ctx| {
                 let title = loc.text(layer_ui::MessageId::BRUSH_SETTINGS_PEN_DYNAMICS);
-                let popup = layer_ui_kit::components::number_row::PenDynamicsPopover::paint(&mut ctx.paint, ctx.theme, anchor, vp, &title, setting, None);
+                let popup = layer_ui_kit::components::number_row::PenDynamicsPopover::paint(&mut ctx.paint, ctx.theme, anchor, vp, (&title, &setting.label), setting, None);
                 ctx.bind_popover_surface(popup.outline, DYNAMICS_SURFACE);
                 ctx.panel_clip = popup.outline.bounds();
                 ctx.with_scroll_view(scroll, popup.rows, popup.rows_height, None, |ctx, _| {

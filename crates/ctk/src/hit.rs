@@ -954,6 +954,10 @@ impl<T, O> OwnedHits<T, O> {
         self.inner.targets.iter().zip(&self.inner.surfaces).rev().find_map(|(hit, &s)| (&hit.target == target).then_some(s).flatten())
     }
 
+    pub fn steer_of(&self, target: &T) -> Option<ctk_scene::SteerKey> where T: PartialEq {
+        self.inner.targets.iter().zip(&self.inner.steers).rev().find_map(|(hit, &steer)| if &hit.target == target { steer?.steer() } else { None }).map(|steer| steer.key)
+    }
+
     pub fn hit_path<'a>(&'a self, point: [f32; 2], scrolls: &'a [ScrollHitOffset]) -> impl Iterator<Item = (&'a RoutedHit<T, O>, Rect)> + 'a {
         self.hit_path_for(point, scrolls, None)
     }
